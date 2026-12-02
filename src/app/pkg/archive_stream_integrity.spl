@@ -3,7 +3,7 @@
 # objects are not authorization. The registry wrapper requires a trusted plan.
 use app.pkg.archive.{PackageArchiveLimits}
 use app.pkg.archive_descriptor.{validate_package_archive_descriptor}
-use app.pkg.archive_integrity.{INTEGRITY_MAX_BYTES, INTEGRITY_MAX_PAYLOAD_FILES, INTEGRITY_SCHEMA, require_package_member_layout_v1}
+use app.pkg.archive_integrity.{INTEGRITY_MAX_BYTES, INTEGRITY_MAX_PAYLOAD_FILES, INTEGRITY_SCHEMA}
 use app.pkg.archive_paths.{PackageArchivePathSetV1}
 use app.pkg.archive_selection.{PackageArchiveSelection}
 use app.pkg.archive_spool.{PackageArchiveSpoolV1}
@@ -65,8 +65,10 @@ pub class PackageIntegrityStreamV1:
                 if self.phase != PackageIntegrityStreamPhaseV1.Between:
                     return Err("Package stream contains overlapping entries")
                 val count = self.paths.len()
-                val previous = if count > 2: self.paths[count - 1].path else: ""
-                require_package_member_layout_v1(header, count, previous)?
+                if count >= INTEGRITY_MAX_PAYLOAD_FILES + 2: return Err("Package payload member limit exceeded")
+                if count == 0 and header.path != "metadata/package.sdn": return Err("Package descriptor must be first")
+                if count == 1 and header.path != "metadata/integrity.sdn": return Err("Package integrity table must be second")
+                if header.size < 0: return Err("Negative package member length")
                 var inventory = self.path_inventory
                 val accepted_path = inventory.accept(header.path)
                 self.path_inventory = inventory
@@ -74,6 +76,8 @@ pub class PackageIntegrityStreamV1:
                 self.paths.push(UstarFile(path: header.path, mode: header.mode, data: []))
                 self.remaining = header.size
                 if count < 2:
+                    val cap = if count == 0: 65536 else: INTEGRITY_MAX_BYTES
+                    if header.size > cap: return Err("Package metadata byte limit exceeded")
                     self.metadata = []
                     self.phase = PackageIntegrityStreamPhaseV1.Metadata
                 else:

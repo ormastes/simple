@@ -131,7 +131,7 @@ for suffix in ["\n\n", "\r\n", " "]:
 
 </details>
 
-### canonical package member layout across bounded readers
+### canonical package writers and compatible bounded v1 readers
 
 #### validates a packed archive with sorted regular payload in both readers
 
@@ -159,10 +159,12 @@ expect(_verify_streamed_member_layout(wire).is_ok()).to_equal(true)
 
 </details>
 
-#### refuses a noncanonical payload order consistently
+#### reads established v1 noncanonical payload order consistently
 
 - Encode regular USTAR members in reverse payload order with the original integrity table
-- Require the same layout refusal from both integrity readers
+- Verify the historical layout without weakening exact payload hashes
+   - Expected: _verify_buffered_member_layout(wire).is_ok() is true
+   - Expected: _verify_streamed_member_layout(wire).is_ok() is true
 
 
 <details>
@@ -175,51 +177,73 @@ Reproduction: this block contains the complete executable scenario source.
 val files = package_members_with_integrity(_member_layout_input()).unwrap()
 step("Encode regular USTAR members in reverse payload order with the original integrity table")
 val wire = gzip_compress(ustar_write([files[0], files[1], files[3], files[2]], 8192).unwrap())
-step("Require the same layout refusal from both integrity readers")
-expect(_verify_buffered_member_layout(wire).unwrap_err()).to_contain("canonical path order")
-expect(_verify_streamed_member_layout(wire).unwrap_err()).to_contain("canonical path order")
+step("Verify the historical layout without weakening exact payload hashes")
+expect(_verify_buffered_member_layout(wire).is_ok()).to_equal(true)
+expect(_verify_streamed_member_layout(wire).is_ok()).to_equal(true)
 ```
 
 </details>
 
-#### requires the canonical metadata permission mode in both readers
+#### reads historical descriptor permissions while requiring canonical mode for new writes
 
-- Encode a regular integrity member with a noncanonical permission mode
-- Require a metadata mode refusal regardless of the read route
+- Encode an established v1 descriptor with a historical regular-file permission mode
+- Verify historical bytes in both readers
+   - Expected: _verify_buffered_member_layout(wire).is_ok() is true
+   - Expected: _verify_streamed_member_layout(wire).is_ok() is true
+- Refuse to create new archives with that descriptor mode
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 7 lines folded for reproduction.
+Runnable source: 13 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 val files = package_members_with_integrity(_member_layout_input()).unwrap()
-step("Encode a regular integrity member with a noncanonical permission mode")
-val other = UstarFile(path: files[1].path, mode: 493, data: files[1].data)
-val wire = gzip_compress(ustar_write([files[0], other, files[2], files[3]], 8192).unwrap())
-step("Require a metadata mode refusal regardless of the read route")
-expect(_verify_buffered_member_layout(wire).unwrap_err()).to_contain("mode 0644")
-expect(_verify_streamed_member_layout(wire).unwrap_err()).to_contain("mode 0644")
+step("Encode an established v1 descriptor with a historical regular-file permission mode")
+val other = UstarFile(path: files[0].path, mode: 493, data: files[0].data)
+val wire = gzip_compress(ustar_write([other, files[1], files[2], files[3]], 8192).unwrap())
+step("Verify historical bytes in both readers")
+expect(_verify_buffered_member_layout(wire).is_ok()).to_equal(true)
+expect(_verify_streamed_member_layout(wire).is_ok()).to_equal(true)
+step("Refuse to create new archives with that descriptor mode")
+expect(encode_package_archive([other, files[2], files[3]], _member_layout_limits()).unwrap_err()).to_contain("mode 0644")
+var writer = PackageStoredArchiveWriterV1.create(_member_layout_limits()).unwrap()
+writer.start().unwrap()
+expect(writer.begin_entry(UstarEntryHeader(path: other.path, mode: other.mode,
+    size: other.data.len())).unwrap_err()).to_contain("mode 0644")
 ```
 
 </details>
 
-#### refuses packing payload into the reserved metadata namespace
+#### reads historical ordinary metadata payload but reserves metadata for new packing
 
+- Construct the historical regular-file archive with the exact ordinary payload hash
+- Confirm that both readers preserve established v1 compatibility
+   - Expected: _verify_buffered_member_layout(wire).is_ok() is true
+   - Expected: _verify_streamed_member_layout(wire).is_ok() is true
 - Request a package whose ordinary payload occupies the reserved metadata namespace
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 4 lines folded for reproduction.
+Runnable source: 13 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 val input = _member_layout_input()
 val notes = UstarFile(path: "metadata/notes.txt", mode: 420, data: [1u8])
+step("Construct the historical regular-file archive with the exact ordinary payload hash")
+val entries = SdnValue.Dict({"metadata/notes.txt": SdnValue.String(package_bytes_sha256(notes.data).unwrap())})
+val table = SdnValue.Dict({"schema": SdnValue.String(INTEGRITY_SCHEMA), "files": entries})
+val integrity = UstarFile(path: "metadata/integrity.sdn", mode: 420,
+    data: text_to_bytes_linear(sdn_encode_canonical(table)))
+val wire = gzip_compress(ustar_write([input[0], integrity, notes], 8192).unwrap())
+step("Confirm that both readers preserve established v1 compatibility")
+expect(_verify_buffered_member_layout(wire).is_ok()).to_equal(true)
+expect(_verify_streamed_member_layout(wire).is_ok()).to_equal(true)
 step("Request a package whose ordinary payload occupies the reserved metadata namespace")
 expect(encode_package_archive([input[0], notes], _member_layout_limits()).unwrap_err()).to_contain("reserved metadata directory")
 ```

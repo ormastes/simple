@@ -18,14 +18,16 @@ array is allocated. Descriptor bytes are capped at 65536; integrity bytes at
 4194304; payload count at8192. Only metadata, empty-data path records and bounded
 hash/destination inventories survive between decoder events.
 
-The canonical regular-file package layout requires `metadata/package.sdn` first
+New canonical regular-file package writers require `metadata/package.sdn` first
 and `metadata/integrity.sdn` second, both nonempty and mode 0644. Subsequent
 payload members use strictly increasing canonical SDN path order and cannot
-occupy the reserved metadata directory. The streaming writer, buffered pack
-and integrity verification, and incremental integrity verification share the
-same member-layout owner and byte/count limits. Structural inspection alone
-does not establish integrity. Streamed metadata must equal the canonical SDN
-encoder output, allowing exactly one terminal LF. The descriptor must match both plan and spool
+occupy the reserved metadata directory. Buffered and streaming packing share
+one member-layout owner and its byte/count limits. Established v1 readers keep
+their prior regular-file compatibility, including historical descriptor modes,
+payload order and ordinary files in the metadata directory, while retaining
+their original digest, metadata, path and budget validation. Structural
+inspection alone does not establish integrity. Streamed metadata must equal
+the canonical SDN encoder output, allowing exactly one terminal LF. The descriptor must match both plan and spool
 identity/variant. The integrity schema has exactly `schema` and `files` keys,
 valid lowercase SHA-256 strings and exact coverage of every payload entry.
 Each regular-file member hashes incrementally; truncation, surplus data,
@@ -55,8 +57,9 @@ parity. It has not been executed in this lane; no native build was started.
 
 The focused `test/01_unit/app/pkg/archive_stream_spec.spl` scenarios pack real
 gzip/USTAR bytes and verify them through both bounded integrity readers. They
-also require consistent refusal of noncanonical member order and metadata
-mode, and refusal to pack a payload into the reserved metadata namespace. The generated acceptance manual is under
+also verify established v1 layouts constructed through the low-level tar and
+gzip owners, and refusal to create new archives with noncanonical descriptor
+mode or reserved metadata payload. The generated acceptance manual is under
 `doc/06_spec/01_unit/app/pkg/archive_stream_spec.md`. These new executable
 scenarios remain pending an admitted FullCLI; they do not qualify PAX,
 additional gzip profiles, transport resume or live registry installation.

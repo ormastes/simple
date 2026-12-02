@@ -14,10 +14,10 @@ val INTEGRITY_SCHEMA = "simple-package-integrity/1"
 val INTEGRITY_MAX_BYTES = 4194304
 val INTEGRITY_MAX_PAYLOAD_FILES = 8192
 
-# Shared canonical regular-member contract. The writer and both integrity
-# readers apply this before advancing the accepted member inventory.
+# Shared canonical regular-member production contract. Established v1 readers
+# continue to accept historical member modes and ordering.
 @allow(primitive_api) # reason: exact bounded regular USTAR member ordinal
-fn require_package_member_layout_v1(entry: UstarEntryHeader, ordinal: i64, previous_payload: text) -> Result<(), text>:
+fn require_package_writer_member_layout_v1(entry: UstarEntryHeader, ordinal: i64, previous_payload: text) -> Result<(), text>:
     if ordinal < 0 or ordinal >= INTEGRITY_MAX_PAYLOAD_FILES + 2:
         return Err("Package payload member limit exceeded")
     if ordinal == 0 and entry.path != "metadata/package.sdn":
@@ -40,13 +40,13 @@ fn require_package_member_layout_v1(entry: UstarEntryHeader, ordinal: i64, previ
                 return Err("Package payload members must be in canonical path order")
     Ok(())
 
-fn validate_package_member_layout_v1(files: [UstarFile]) -> Result<(), text>:
+fn validate_package_writer_member_layout_v1(files: [UstarFile]) -> Result<(), text>:
     if files.len() < 2:
         return Err("Package archive requires descriptor and integrity members")
     var previous_payload = ""
     for index in 0..files.len():
         val file = files[index]
-        require_package_member_layout_v1(UstarEntryHeader(path: file.path, mode: file.mode,
+        require_package_writer_member_layout_v1(UstarEntryHeader(path: file.path, mode: file.mode,
             size: file.data.len()), index, previous_payload)?
         if index >= 2: previous_payload = file.path
     Ok(())
@@ -78,7 +78,7 @@ fn package_members_with_integrity(files: [UstarFile]) -> Result<[UstarFile], tex
     var result = [files[0], metadata]
     for file in payload:
         result.push(file)
-    validate_package_member_layout_v1(result)?
+    validate_package_writer_member_layout_v1(result)?
     Ok(result)
 
 fn package_payload_in_canonical_order(files: [UstarFile]) -> Result<[UstarFile], text>:
@@ -104,7 +104,12 @@ fn validate_package_archive_integrity(files: [UstarFile]) -> Result<(), text>:
 # Exact verified payload hashes in input order, excluding the metadata files.
 # Staging can retain this evidence without hashing the same bytes again.
 fn verified_package_payload_digests(files: [UstarFile]) -> Result<[text], text>:
-    validate_package_member_layout_v1(files)?
+    if files.len() < 2:
+        return Err("Package archive requires metadata/integrity.sdn as its second member")
+    if files[1].path != INTEGRITY_METADATA_PATH:
+        return Err("Package archive requires metadata/integrity.sdn as its second member")
+    if files.len() - 2 > INTEGRITY_MAX_PAYLOAD_FILES:
+        return Err("Package integrity payload member limit exceeded")
     val limits = SdnStrictLimitsV1(max_source_bytes: INTEGRITY_MAX_BYTES, max_depth: 4, max_nodes: 65536,
         max_rows: 0, max_cells: 0, max_columns: 0)
     val table = match sdn_parse_strict_bytes_v1(files[1].data, limits):
