@@ -12,7 +12,7 @@ enrolled-host specs, replacing the placeholder fixtures it can produce.
 ## Compatibility and limitations
 Keys are fresh OS-entropy Ed25519 seeds written as OpenSSH private files by the canonical encoder; each
 run uses new keys under a private temp root and nothing is a real secret. Fixture classes that need a
-live enrolled Host (V6 attach/invoke/detach) or a producer not yet written (installer parent, host-config encoder, live template measurements) report
+live enrolled Host (V6 attach/invoke/detach) or a producer not yet written (installer parent) report
 `pending("BLOCKED: ...")` with the exact missing input, never a skip.
 ## Verification guidance and troubleshooting
 A refusal case that reports Ok means a forged, swapped or wrongly formatted fixture would be accepted by
@@ -31,6 +31,8 @@ use std.common.contracts.orchestration.host_linux_service_enrollment_v3.{host_li
 use app.orchestrator.host_identity_key_v1.host_identity_private_public_v1
 use app.orchestrator.controller_gateway_v1.controller_gateway_request_decode_v1
 use test.fixtures.orchestrator.enrolled_host_signed_fixture_v1.*
+use test.fixtures.orchestrator.enrolled_host_template_measure_v1.enrolled_fixture_measure_broker_v1
+use std.common.contracts.orchestration.host_config_v1.{decode_host_config, encode_host_config_v1}
 use std.common.contracts.container.machine_policy_v1.{machine_container_policy_decode_v1, machine_container_policy_bytes_v1}
 use std.common.contracts.container.linux_fresh_epoch_v1.{linux_fresh_epoch_profile_decode_v1, linux_fresh_epoch_provider_matches_v1,
     linux_fresh_epoch_workload_terminal_mode_v1, linux_fresh_epoch_workload_build_root_prefix_v1}
@@ -58,7 +60,7 @@ fn fixture_host_profile_v1() -> EnrolledFixtureHostProfileInputsV1:
     EnrolledFixtureHostProfileInputsV1(authority_id: "fixture-authority", service_name: "simple-orch", service_uid: 1001,
         service_gid: 1001, subid_start: 200000, subid_count: 65536, host_unit: "simple-orchestrator-host.service",
         provider_unit: "simple-podman.service", provider_socket_unit: "simple-podman.socket",
-        partition_cgroup: "/sys/fs/cgroup/simple.slice", provider_executable: "/usr/bin/podman",
+        partition_cgroup: "/simple.slice", provider_executable: "/usr/bin/podman",
         provider_executable_sha256: sha256_text("fixture-podman"), broker_executable: "/opt/simple/bin/simple",
         broker_executable_sha256: sha256_text("fixture-broker"), graph_root: "/var/lib/simple-host/podman/graph",
         run_root: "/run/simple-host/podman", partition_cpu_millis: 6000, partition_memory_bytes: 6442450944,
@@ -298,7 +300,7 @@ describe "Enrolled Linux Host signed fixtures from the canonical encoders":
         if broker.is_err() or agent.is_err() or remote.is_err():
             fail("template generation failed: " + (if broker.is_err(): broker.unwrap_err() elif agent.is_err(): agent.unwrap_err() else: remote.unwrap_err()))
             return
-        val pins = [sha256_text("host-config-not-generated"), sha256_text(engine), sha256_text(broker.unwrap()),
+        val pins = [sha256_text(enrolled_fixture_host_config_v1(inputs).unwrap()), sha256_text(engine), sha256_text(broker.unwrap()),
             sha256_text(agent.unwrap()), sha256_text(remote.unwrap())]
         val binding = enrolled_fixture_binding_v1(inputs, authority.policy_bytes, pins).unwrap()
         expect(binding.engine_policy_digest).to_equal(sha256_text(engine))
@@ -315,8 +317,77 @@ describe "Enrolled Linux Host signed fixtures from the canonical encoders":
         swapped.agent_helper_template_digest = sha256_text(remote.unwrap())
         expect(host_linux_service_agent_helper_template_v4(swapped, remote.unwrap()).is_err()).to_equal(true)
 
-    it "reports host-config.sdn as blocked on a missing canonical encoder":
-        pending("BLOCKED: no canonical HostConfig encoder (host_config_v1 has decode_host_config only, todo 484); binding.sdn needs all five pins, so the guest binding stays blocked until it exists")
+    it "generates host-config.sdn from the canonical encoder with the values the installed Host checks":
+        val parent = secure_temp_dir("/tmp", "orch-signed-fixture-").unwrap()
+        val inputs = fixture_inputs_v1(parent, parent + "/host")
+        val bytes = enrolled_fixture_host_config_v1(inputs)
+        if bytes.is_err():
+            fail("host-config generation failed: " + bytes.unwrap_err())
+            return
+        step("The bytes are canonical: decode and re-encode is the identity")
+        val config = decode_host_config(bytes.unwrap()).unwrap()
+        expect(encode_host_config_v1(config).unwrap()).to_equal(bytes.unwrap())
+        step("Every field host_linux_service_static_check_v4 and the host claim compare matches the binding")
+        expect(config.physical_host_id).to_equal(inputs.physical_host_id)
+        expect(config.service_scope_id).to_equal(inputs.service_scope_id)
+        expect(config.controller_ref).to_equal(inputs.controller_id)
+        expect(config.runtime_class_ref).to_equal("podman-rootless")
+        expect(config.journal_root).to_equal("journal")
+        expect(config.exclusive_device_ids.len()).to_equal(0)
+        expect(config.cpu_ceiling_millis).to_equal(inputs.physical_cpu_millis)
+        expect(config.memory_ceiling_bytes).to_equal(inputs.physical_memory_bytes)
+        step("The binding pins sha256 of exactly these bytes")
+        val dir = parent + "/input-host-config"
+        assert(mkdir_p(dir))
+        for name in ENROLLED_FIXTURE_PINNED_INPUTS_V1:
+            val content = if name == "host-config.sdn": bytes.unwrap() else: "fixture: \"" + name + "\"\n"
+            assert(file_create_exclusive(dir + "/" + name, content))
+        val authority = enrolled_fixture_authority_v1(inputs).unwrap()
+        val binding = enrolled_fixture_binding_v1(inputs, authority.policy_bytes, enrolled_fixture_pins_v1(dir).unwrap()).unwrap()
+        expect(binding.config_digest).to_equal(sha256_text(bytes.unwrap()))
 
-    it "reports the helper and broker template measurements as blocked on a live installed Host":
-        pending("BLOCKED: the three template generators above need the installed broker cgroup's device, inode and generation, its policy digest and the helper/broker executable digests, which only the live Root owner measures; no producer of those measurements exists yet (todo 484)")
+    it "builds the helper and broker templates from a live broker measurement and refuses a wrong reserve":
+        val parent = secure_temp_dir("/tmp", "orch-signed-fixture-").unwrap()
+        val inputs = fixture_inputs_v1(parent, parent + "/host")
+        val host = fixture_host_profile_v1()
+        val engine = linux_oci_engine_policy_encode_v1(enrolled_fixture_engine_policy_v1(host)).unwrap()
+        val machine = machine_container_policy_bytes_v1(enrolled_fixture_machine_policy_v1(inputs, host, engine)).unwrap()
+        step("A measurement shaped like the Host's own bind readback becomes the pinned broker budget")
+        val measured = EnrolledFixtureBrokerMeasurementV1(device: 35, inode: 4242, cpu_quota_us: 100000,
+            cpu_period_us: 100000, memory_bytes: inputs.reserved_memory_bytes)
+        val t = enrolled_fixture_template_inputs_v1(inputs, host, machine, measured)
+        if t.is_err():
+            fail("template inputs refused: " + t.unwrap_err())
+            return
+        expect(t.unwrap().broker_cgroup).to_equal("/sys/fs/cgroup/simple.slice/simple-orchestrator-host.service/supervisor")
+        expect(t.unwrap().broker_device).to_equal(35)
+        expect(t.unwrap().broker_inode).to_equal(4242)
+        expect(t.unwrap().broker_generation).to_equal(ENROLLED_FIXTURE_FIRST_EPOCH_GENERATION_V1)
+        expect(t.unwrap().broker_policy_digest).to_equal(sha256_text(machine))
+        expect(t.unwrap().producer_digest).to_equal(host.provider_executable_sha256)
+        expect(t.unwrap().broker_digest).to_equal(host.broker_executable_sha256)
+        val broker = enrolled_fixture_broker_policy_v1(inputs, t.unwrap(), ["--output"]).unwrap()
+        val agent = enrolled_fixture_agent_helper_template_v1(inputs, t.unwrap()).unwrap()
+        val remote = enrolled_fixture_remote_build_template_v1(inputs, t.unwrap()).unwrap()
+        val pins = [sha256_text(enrolled_fixture_host_config_v1(inputs).unwrap()), sha256_text(engine), sha256_text(broker),
+            sha256_text(agent), sha256_text(remote)]
+        val binding = enrolled_fixture_binding_v1(inputs, enrolled_fixture_authority_v1(inputs).unwrap().policy_bytes, pins).unwrap()
+        expect(host_linux_service_agent_helper_template_v4(binding, agent).is_ok()).to_equal(true)
+        expect(host_linux_service_remote_build_template_v4(binding, remote).is_ok()).to_equal(true)
+        val inner = group_process_stream_template_decode_v3(fixture_template_field_v1(broker)).unwrap()
+        expect(inner.profile_v3.unwrap().broker.device).to_equal(35)
+        expect(inner.profile_v3.unwrap().broker.inode).to_equal(4242)
+        step("A cpu.max or memory.max that is not the binding's reserve is refused, as the Host refuses it at bind")
+        var cpu = measured
+        cpu.cpu_quota_us = 50000
+        expect(enrolled_fixture_template_inputs_v1(inputs, host, machine, cpu).unwrap_err()).to_equal("fixture-broker-reserved-limit-readback")
+        var memory = measured
+        memory.memory_bytes = inputs.reserved_memory_bytes + 4096
+        expect(enrolled_fixture_template_inputs_v1(inputs, host, machine, memory).is_err()).to_equal(true)
+        var unmeasured = measured
+        unmeasured.inode = 0
+        expect(enrolled_fixture_template_inputs_v1(inputs, host, machine, unmeasured).is_err()).to_equal(true)
+        step("The live producer reports an absent supervisor cgroup by name instead of inventing values")
+        val absent = enrolled_fixture_measure_broker_v1("/sys/fs/cgroup/simple-fixture-absent.slice/supervisor")
+        expect(absent.is_err()).to_equal(true)
+        expect(absent.unwrap_err().starts_with("fixture-broker-cgroup-absent:")).to_equal(true)

@@ -1,4 +1,4 @@
-# Writes the Enrolled Linux Host signed fixtures that the canonical encoders can produce without a live Host.
+# Writes the Enrolled Linux Host signed fixtures from the canonical encoders, plus the live broker measurements.
 # Run in the guest as root with the self-hosted binary (check-linux-orchestrator-host-qemu.shs --run-specs):
 #   SIMPLE_ORCH_FIXTURE_KEY_STORE=<dir> SIMPLE_ORCH_FIXTURE_DISPATCH_ROOT=<dir> SIMPLE_ORCH_FIXTURE_HOST_ROOT=<dir> \
 #   SIMPLE_ORCH_FIXTURE_MACHINE_PARENT=<dir> SIMPLE_ORCH_FIXTURE_INPUT_DIR=<dir> \
@@ -12,7 +12,11 @@
 #   SIMPLE_ORCH_FIXTURE_SERVICE_NAME, _SERVICE_UID, _SERVICE_GID, _PODMAN_PATH, _PODMAN_SHA256, _BROKER_SHA256 (no
 #   defaults; absent = BLOCKED) and _RUN_ROOT, _GRAPH_ROOT, _PARTITION_CGROUP, _HOST_UNIT, _PROVIDER_UNIT,
 #   _PROVIDER_SOCKET_UNIT, _BROKER_PATH, _SUBID_START/_COUNT, _WORKLOAD_BUILD_ROOT_PREFIX, _WORKLOAD_TERMINAL_MODE
-#   (defaults match the guest wrapper). engine-policy.sdn is written to SIMPLE_ORCH_FIXTURE_INPUT_DIR.
+#   (defaults match the guest wrapper; _PARTITION_CGROUP is relative to /sys/fs/cgroup, as the Host opens it).
+# Pinned inputs (todo 484) in SIMPLE_ORCH_FIXTURE_INPUT_DIR: engine-policy.sdn, host-config.sdn (canonical HostConfig
+#   encoder) and, once the installed Host supervisor cgroup /sys/fs/cgroup<partition>/<host unit>/supervisor exists with
+#   its reserved cpu.max/memory.max, broker-policy.sdn and both helper templates from that live measurement;
+#   with all five present binding.sdn is written.
 # Each produced class prints `FIXTURE OK <class> <path>`; a class whose inputs are absent prints
 # `FIXTURE BLOCKED <class>: <reason>`; a refusal or an unset required variable prints
 # `FIXTURE ERROR <class>: <reason>`; the last line is always `FIXTURE DONE`.
@@ -24,6 +28,9 @@ use std.nogc_sync_mut.sffi.fs.file_atomic_write_mode
 use std.common.contracts.orchestration.host_linux_service_enrollment_v3.host_linux_service_enrollment_encode_v3
 use std.nogc_sync_mut.orchestration.controller_dispatch_config_v1.controller_dispatch_grant_clock_v1
 use test.fixtures.orchestrator.enrolled_host_signed_fixture_v1.*
+use test.fixtures.orchestrator.enrolled_host_template_measure_v1.enrolled_fixture_measure_broker_v1
+use std.nogc_async_mut.container.providers.linux.engine_policy_v1.linux_oci_engine_policy_encode_v1
+use std.common.contracts.container.machine_policy_v1.machine_container_policy_bytes_v1
 
 fn gen_env_v1(key: text, fallback: text) -> text:
     val value = env_get(key)
@@ -81,7 +88,7 @@ fn gen_host_profile_v1() -> Result<EnrolledFixtureHostProfileInputsV1, text>:
         host_unit: gen_env_v1("SIMPLE_ORCH_FIXTURE_HOST_UNIT", "simple-orchestrator-host.service"),
         provider_unit: gen_env_v1("SIMPLE_ORCH_FIXTURE_PROVIDER_UNIT", "simple-podman.service"),
         provider_socket_unit: gen_env_v1("SIMPLE_ORCH_FIXTURE_PROVIDER_SOCKET_UNIT", "simple-podman.socket"),
-        partition_cgroup: gen_env_v1("SIMPLE_ORCH_FIXTURE_PARTITION_CGROUP", "/sys/fs/cgroup/system.slice"),
+        partition_cgroup: gen_env_v1("SIMPLE_ORCH_FIXTURE_PARTITION_CGROUP", "/system.slice"),
         provider_executable: gen_required_v1("SIMPLE_ORCH_FIXTURE_PODMAN_PATH")?,
         provider_executable_sha256: gen_required_v1("SIMPLE_ORCH_FIXTURE_PODMAN_SHA256")?,
         broker_executable: gen_env_v1("SIMPLE_ORCH_FIXTURE_BROKER_PATH", "/opt/simple/bin/simple"),
@@ -138,11 +145,49 @@ fn gen_authority_v1(inputs: EnrolledFixtureInputsV1) -> Result<EnrolledFixtureAu
     print "FIXTURE OK authority " + parent_policy
     Ok(authority)
 
+
+# host-config.sdn and, when the installed broker cgroup can be measured, the three template inputs (todo 484).
+# Written into the input dir before the binding so gen_binding_v1 pins all five. A template class whose live
+# measurement is unavailable is BLOCKED with the measurement's own reason, never filled with a placeholder.
+fn gen_pinned_inputs_v1(inputs: EnrolledFixtureInputsV1):
+    val dir = env_get("SIMPLE_ORCH_FIXTURE_INPUT_DIR")
+    match enrolled_fixture_host_config_v1(inputs):
+        case Ok(bytes): gen_write_public_v1("host-config", dir + "/host-config.sdn", bytes)
+        case Err(reason): print "FIXTURE ERROR host-config: " + reason
+    val host = gen_host_profile_v1()
+    if host.is_err():
+        print "FIXTURE BLOCKED helper-templates: " + host.unwrap_err()
+        return
+    val engine = linux_oci_engine_policy_encode_v1(enrolled_fixture_engine_policy_v1(host.unwrap()))
+    if engine.is_err():
+        print "FIXTURE ERROR helper-templates: " + engine.unwrap_err()
+        return
+    val machine = machine_container_policy_bytes_v1(enrolled_fixture_machine_policy_v1(inputs, host.unwrap(), engine.unwrap()))
+    if machine.is_err():
+        print "FIXTURE ERROR helper-templates: " + machine.unwrap_err()
+        return
+    val cgroup = enrolled_fixture_broker_cgroup_v1(host.unwrap())
+    val measured = enrolled_fixture_measure_broker_v1(cgroup)
+    if measured.is_err():
+        print "FIXTURE BLOCKED helper-templates: " + measured.unwrap_err() + " (the installed Host's supervisor cgroup must exist with its reserved cpu.max/memory.max before the binding pins it)"
+        return
+    print "FIXTURE OK broker-measurement " + cgroup + " device=" + str(measured.unwrap().device) + " inode=" + str(measured.unwrap().inode)
+    val t = enrolled_fixture_template_inputs_v1(inputs, host.unwrap(), machine.unwrap(), measured.unwrap())
+    if t.is_err():
+        print "FIXTURE ERROR helper-templates: " + t.unwrap_err()
+        return
+    for item in [("broker-policy", enrolled_fixture_broker_policy_v1(inputs, t.unwrap(), ["--output"])),
+            ("agent-helper-template", enrolled_fixture_agent_helper_template_v1(inputs, t.unwrap())),
+            ("remote-build-helper-template", enrolled_fixture_remote_build_template_v1(inputs, t.unwrap()))]:
+        if item.1.is_err():
+            print "FIXTURE ERROR " + item.0 + ": " + item.1.unwrap_err()
+            return
+        if not gen_write_public_v1(item.0, dir + "/" + item.0 + ".sdn", item.1.unwrap()): return
 fn gen_binding_v1(inputs: EnrolledFixtureInputsV1, authority: EnrolledFixtureAuthorityV1):
     val dir = env_get("SIMPLE_ORCH_FIXTURE_INPUT_DIR")
     val pins = enrolled_fixture_pins_v1(dir)
     if pins.is_err():
-        print "FIXTURE BLOCKED binding: " + pins.unwrap_err() + " (host-config encoder and live template measurements missing, todo 484)"
+        print "FIXTURE BLOCKED binding: " + pins.unwrap_err() + " (see the host-config / helper-templates lines above)"
         return
     match enrolled_fixture_binding_v1(inputs, authority.policy_bytes, pins.unwrap()):
         case Ok(binding):
@@ -178,14 +223,13 @@ fn gen_main_v1():
                         print "FIXTURE OK provider-identity " + identity
                     case Err(_): print "FIXTURE BLOCKED provider-identity: SIMPLE_ORCH_FIXTURE_PODMAN_VERSION unset; the machine policy and binding keep SIMPLE_ORCH_FIXTURE_PROVIDER_DIGEST, which is not the observed engine identity"
             gen_profiles_v1(inputs)
+            gen_pinned_inputs_v1(inputs)
             match gen_authority_v1(inputs):
                 case Ok(authority): gen_binding_v1(inputs, authority)
                 case Err(reason): print "FIXTURE ERROR authority: " + reason
         case Err(reason): print "FIXTURE ERROR authority: " + reason
     print "FIXTURE BLOCKED v6-requests: attach/invoke/detach need the live Host association, plan and pane binding (todo 485)"
-    print "FIXTURE BLOCKED installer-parent: needs binding + credential plus host-config and the helper templates of todo 484 (todo 486)"
-    print "FIXTURE BLOCKED host-config: no canonical HostConfig encoder; host_config_v1 has decode_host_config only (todo 484)"
-    print "FIXTURE BLOCKED helper-templates: broker-policy, agent-helper-template and remote-build-helper-template need the live broker cgroup device/inode/generation, its policy digest and the helper/broker executable digests; no producer measures them (todo 484)"
+    print "FIXTURE BLOCKED installer-parent: the signed installer fixture parent (fixture-enrollment, fixture-credential over the five pinned inputs) has no producer yet (todo 486)"
     # Completion sentinel: the wrapper treats its absence (crash, timeout) as FAIL.
     print "FIXTURE DONE"
 

@@ -1,6 +1,7 @@
 # Administrative intent only. These values neither enroll nor attest a host.
 use std.common.string_core.str_len
 use std.common.sdn.value.{SdnValue, SdnSpan}
+use std.common.sdn.encode.sdn_encode_canonical
 use std.common.contracts.orchestration.resource_v1.{ObjectMetaV1, RejectionV1,
     ORCHESTRATION_API_VERSION_V1, decode_resource_envelope, resource_envelope_path,
     decode_meta, as_dict, as_array, as_int, require, only_known, reject,
@@ -96,3 +97,43 @@ pub fn decode_host_config(source: text) -> Result<HostConfigV1, RejectionV1>:
             message: "HostConfig source exceeds 1 MiB byte limit", line: 0, col: 0))
     val parsed = parse_resource_document(source)?
     decode_host_config_value(parsed.0, parsed.1, "")
+
+fn host_config_text_values_v1(values: [text]) -> SdnValue:
+    var items: [SdnValue] = []
+    for value in values: items.push(SdnValue.String(value))
+    SdnValue.Array(items)
+
+# Canonical source for a typed HostConfig: the exact inverse of
+# decode_host_config. CPU is emitted as millicores (`<n>m`), memory as exact
+# bytes, metadata.namespace always and metadata.labels only when nonempty;
+# keys are in canonical byte order and the document ends in one newline. The
+# enrollment binding pins sha256 of these bytes, so the result is decoded and
+# re-encoded before it is returned: a value the strict decoder refuses, or one
+# that does not reproduce the same bytes, is refused here instead of emitted.
+fn host_config_bytes_v1(config: HostConfigV1) -> text:
+    var meta: Dict<text, SdnValue> = {"name": SdnValue.String(config.meta.name), "namespace": SdnValue.String(config.meta.ns)}
+    if config.meta.labels.len() > 0:
+        var labels: Dict<text, SdnValue> = {}
+        for key in config.meta.labels.keys(): labels[key] = SdnValue.String(config.meta.labels[key])
+        meta["labels"] = SdnValue.Dict(labels)
+    val budget: Dict<text, SdnValue> = {"cpu": SdnValue.String(str(config.cpu_ceiling_millis) + "m"),
+        "memory": SdnValue.String(str(config.memory_ceiling_bytes)),
+        "exclusiveDeviceIds": host_config_text_values_v1(config.exclusive_device_ids)}
+    val spec: Dict<text, SdnValue> = {"physicalHostId": SdnValue.String(config.physical_host_id),
+        "serviceScopeId": SdnValue.String(config.service_scope_id), "controllerRef": SdnValue.String(config.controller_ref),
+        "enrollmentCredentialRef": SdnValue.String(config.enrollment_credential_ref),
+        "runtimeClassRef": SdnValue.String(config.runtime_class_ref), "journalRoot": SdnValue.String(config.journal_root),
+        "workspaceRoots": host_config_text_values_v1(config.workspace_roots), "budget": SdnValue.Dict(budget),
+        "maintenanceIntervalMs": SdnValue.Int(config.maintenance_interval_ms),
+        "maximumJournalEvents": SdnValue.Int(config.maximum_journal_events)}
+    val top: Dict<text, SdnValue> = {"apiVersion": SdnValue.String(ORCHESTRATION_API_VERSION_V1),
+        "kind": SdnValue.String("HostConfig"), "metadata": SdnValue.Dict(meta), "spec": SdnValue.Dict(spec)}
+    sdn_encode_canonical(SdnValue.Dict(top)) + "\n"
+
+pub fn encode_host_config_v1(config: HostConfigV1) -> Result<text, RejectionV1>:
+    val bytes = host_config_bytes_v1(config)
+    val decoded = decode_host_config(bytes)?
+    if host_config_bytes_v1(decoded) != bytes:
+        return Err(RejectionV1(kind: "host_config_noncanonical", path: "document",
+            message: "HostConfig value does not survive its strict decode", line: 0, col: 0))
+    Ok(bytes)
