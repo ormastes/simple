@@ -1,0 +1,555 @@
+# M6 qualification spec: frontend/backend pair receipts, output-role & IR-capability
+# matching, BackendPortV1 compatibility, versioned retained-domain-IR routing,
+# cancellation, batch/buffer lifetimes, and lightweight target analysis.
+
+use std.spec.*
+use std.spec.step
+use std.io.{process_run}
+use std.nogc_sync_mut.test_runner.test_kinds.{test_kind_c_compiler}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io_runtime.{
+    dir_remove_all, file_exists, file_hash_sha256_or_empty,
+    file_read, file_write, host_os
+}
+use common.plugin.iface_id.{IfaceId, ParamHeader}
+use compiler.common.backend_plugin.model.{
+    BACKEND_PLUGIN_ABI_VERSION_V1, BACKEND_PLUGIN_DESCRIPTOR_MIN_SIZE_V1,
+    BackendRole, BackendCapability, BackendPluginRequestV1, BackendPluginDescriptorV1,
+    backend_plugin_vtable_v1_all_operations,
+    backend_capability_attestation_confirmed_baseline_v2
+}
+use compiler.common.backend_plugin.pairing.{
+    PAIR_RECEIPT_SCHEMA_VERSION_V1, NORMAL_MIR_SCHEMA_ID_V1, NORMAL_MIR_ABI_DIGEST_V1,
+    OutputIrRouteKind, FrontendOutputRole, PairAdmissionStage, PairAdmissionMode,
+    RetainedDomainIrRouteV1, BackendDomainIrCapabilityV1,
+    FrontendOutputContractV1, TargetProbeEvidenceV1,
+    PairAdmissionError, FrontendBackendPairReceiptV1,
+    backend_plugin_target_matches_v1,
+    backend_domain_ir_capability_from_v1_descriptor,
+    frontend_output_contract_normal_mir_v1,
+    frontend_output_contract_retained_domain_ir_v1,
+    target_probe_evidence_unprobed_v1, target_probe_evidence_confirmed_v1,
+    analyze_lightweight_target_pair_v1,
+    admit_frontend_backend_pair_v1,
+    verify_pair_receipt_pre_emission_v1
+}
+use compiler.backend.backend.backend_types.{
+    BackendKind, CompileError, compileerror_backend_error, compileoptions_default_options
+}
+use compiler.backend.backend_port.{
+    BACKEND_PORT_IFACE_NAME, BACKEND_PORT_IFACE_MAJOR, BACKEND_PORT_IFACE_DIGEST,
+    BackendDescV1, BackendPortV1, CodegenParamsV1,
+    backend_port_header, backend_port_host_iface, codegen_params_v1
+}
+use compiler.backend.codegen_types.{CodegenOutput}
+use compiler.backend.static_backend_llvm_port.{llvm_backend_port_v1}
+use compiler.backend.static_backend_cranelift_port.{cranelift_backend_port_v1}
+use compiler.backend.backend_plugin.registry.{
+    BUILTIN_MIR_ABI_DIGEST_V1, llvm_builtin_descriptor
+}
+use compiler.backend.backend_plugin.transport.{
+    BackendPluginBatchBridgeV1, BackendOwnedResultBufferV1,
+    backend_plugin_envelope_encode_v1, backend_plugin_envelope_decode_v1
+}
+use compiler.backend.backend_plugin.session.{BackendSession}
+use compiler.backend.backend_plugin.session_authority_v2.{
+    BackendSessionAuthorityV2, BackendSessionAuthorityErrorV2,
+    BackendSessionAuthorityStateV2,
+    backend_session_authority_open_v2,
+    backend_session_authority_use_acquire_v2,
+    backend_session_authority_compile_module_v2,
+    backend_session_authority_use_release_v2,
+    backend_session_authority_cancel_v2,
+    backend_session_authority_close_v2,
+    backend_session_authority_release_v2,
+    backend_session_authority_project_v2
+}
+use compiler.backend.backend_plugin.pairing.{
+    RetainedDomainIrEnvelopeV1,
+    VHDL_CATALOG_IR_SCHEMA_ID_V1, VHDL_CATALOG_IR_SCHEMA_VERSION_V1,
+    VHDL_CATALOG_IR_SCHEMA_DIGEST_V1, VHDL_CATALOG_OP_COMPILE_V1,
+    vhdl_retained_domain_ir_frontend_contract_v1,
+    vhdl_retained_domain_ir_capability_v1,
+    backend_port_v1_capability_v1,
+    admit_backend_pair_for_port_v1,
+    run_paired_backend_port_v1,
+    load_paired_backend_v1,
+    load_paired_backend_with_descriptor_v2,
+    session_compile_retained_domain_ir_v1
+}
+use compiler.driver.driver_backend_plugin_selection.{
+    driver_normal_mir_frontend_contract_v1,
+    driver_retained_domain_ir_frontend_contract_v1,
+    driver_lightweight_target_pair_check_v1
+}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir.*
+use compiler.mir.vhdl_catalog_request_v1.{VhdlCatalogRequestV1}
+use compositions.kernel_llvm_cranelift.compiler.driver.bootstrap_k1_selected.{
+    install_selected_k1_backend_table_v1
+}
+
+var _port_emit_count: i64 = 0
+var _domain_emit_count: i64 = 0
+
+fn _probe_mir_module() -> MirModule:
+    val function = MirFunction(
+        symbol: SymbolId(id: 1),
+        name: "m6_pairing_probe",
+        signature: MirSignature(
+            params: [], return_type: MirType.unit(), is_variadic: false),
+        locals: [],
+        blocks: [MirBlock(
+            id: BlockId.entry(), label: Some("entry"), instructions: [],
+            terminator: MirTerminator.Ret(nil)
+        )],
+        entry_block: BlockId.entry(),
+        span: Span.empty(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false
+    )
+    var functions: Dict<SymbolId, MirFunction> = {}
+    functions[function.symbol] = function
+    MirModule(
+        name: "m6_pairing_probe_module",
+        functions: functions, statics: {}, constants: {}, types: {})
+
+fn _mock_port_desc() -> BackendDescV1:
+    BackendDescV1(
+        ParamHeader("simple.codegen.BackendDescV1", 1, 0, 0),
+        "mock-v1", ["host", "x86_64"], ["emit-object"], "mock-v1-cache", [])
+
+fn _mock_port_run(params: CodegenParamsV1, module: MirModule) -> Result<CodegenOutput, CompileError>:
+    _port_emit_count = _port_emit_count + 1
+    Ok(CodegenOutput.object(module.name, [0x7F, 0x45, 0x4C, 0x46]))
+
+fn _mock_port_supports(cap: text) -> bool:
+    cap == "emit-object"
+
+fn _mock_backend_port_v1(iface: IfaceId = backend_port_host_iface()) -> BackendPortV1:
+    BackendPortV1(
+        backend_port_header(), iface, _mock_port_desc, _mock_port_run, _mock_port_supports, [])
+
+fn _domain_ir_emit_handler(envelope: RetainedDomainIrEnvelopeV1) -> Result<CodegenOutput, CompileError>:
+    _domain_emit_count = _domain_emit_count + 1
+    Ok(CodegenOutput.text(envelope.diagnostic_context, "-- vhdl domain ir emitted\n"))
+
+fn _request_v1(
+    role: BackendRole = BackendRole.CompilerAot,
+    backend_name: text = "llvm",
+    target: text = "host",
+    caps: [BackendCapability] = [BackendCapability.ObjectEmit],
+    plugin_path: text = ""
+) -> BackendPluginRequestV1:
+    BackendPluginRequestV1(
+        role, backend_name, target, "generic", [], "o2",
+        BUILTIN_MIR_ABI_DIGEST_V1, caps, plugin_path, plugin_path != "")
+
+fn _dyn_provider_c_source() -> text:
+    var lines: [text] = []
+    lines.push("#include \"simple_backend_plugin_v1.h\"")
+    lines.push("#include <stdlib.h>")
+    lines.push("#include <string.h>")
+    lines.push("static int32_t p_open(const simple_backend_request_v1 *r, uint64_t *s) {{ (void)r; *s = 1; return 0; }}")
+    lines.push("static int32_t p_compile(uint64_t s, simple_backend_slice_v1 m, simple_backend_compile_result_v1 *o) {{ (void)s; (void)m; (void)o; return 0; }}")
+    lines.push("static int32_t p_finalize(uint64_t s, simple_backend_compile_result_v1 *o) {{")
+    lines.push("    (void)s;")
+    lines.push("    uint8_t *obj = (uint8_t *)malloc(4);")
+    lines.push("    obj[0] = 0x7Fu; obj[1] = 0x45u; obj[2] = 0x4Cu; obj[3] = 0x46u;")
+    lines.push("    o->abi_version = 1; o->struct_size = sizeof(*o); o->result_kind = 2; o->status = 0;")
+    lines.push("    o->payload = (simple_backend_owned_buffer_v1){{obj, 4, (uint64_t)(uintptr_t)obj}};")
+    lines.push("    return 0;")
+    lines.push("}}")
+    lines.push("static int32_t p_diag(uint64_t s, simple_backend_owned_buffer_v1 *o) {{ (void)s; *o = (simple_backend_owned_buffer_v1){{NULL, 0, 0}}; return 0; }}")
+    lines.push("static int32_t p_release(uint64_t s, simple_backend_owned_buffer_v1 b) {{ (void)s; free((void *)(uintptr_t)b.owner_token); return 0; }}")
+    lines.push("static int32_t p_close(uint64_t s) {{ (void)s; return 0; }}")
+    lines.push("static const simple_backend_vtable_v1 vt = {{1, sizeof(vt), p_open, p_compile, p_finalize, p_diag, p_close, p_release}};")
+    lines.push("static const uint8_t id[] = \"dyn-m6\", ver[] = \"1.2.0\", build[] = \"dyn-m6-build\", digest[] = \"simple-mir-v1\", targets[] = \"6:x86_64\";")
+    lines.push("static const simple_backend_descriptor_v1 desc = {{1, sizeof(desc), {{id, sizeof(id)-1}}, {{ver, sizeof(ver)-1}}, {{build, sizeof(build)-1}}, {{digest, sizeof(digest)-1}}, 3, 15, {{targets, sizeof(targets)-1}}, &vt}};")
+    lines.push("SIMPLE_BACKEND_PLUGIN_EXPORT const simple_backend_descriptor_v1 *simple_backend_plugin_v1(void) {{ return &desc; }}")
+    lines.join("\n") + "\n"
+
+fn _build_dyn_provider_dll(work_dir: text) -> text:
+    val src_path = work_dir + "/m6_provider.c"
+    expect(file_write(src_path, _dyn_provider_c_source())).to_equal(true)
+    if host_os() == "windows":
+        val dll_path = work_dir + "/m6_provider.dll"
+        val (_out, _err, code) = process_run(test_kind_c_compiler(), [
+            "-std=c11", "-shared", "-Isrc/compiler/70.backend/backend_plugin/abi",
+            src_path, "-o", dll_path])
+        expect(code).to_equal(0)
+        expect(file_exists(dll_path)).to_equal(true)
+        return dll_path
+    if host_os() == "macos":
+        val dylib_path = work_dir + "/m6_provider.dylib"
+        val (_out, _err, code) = process_run("clang", [
+            "-std=c11", "-dynamiclib", "-Isrc/compiler/70.backend/backend_plugin/abi",
+            src_path, "-o", dylib_path])
+        expect(code).to_equal(0)
+        expect(file_exists(dylib_path)).to_equal(true)
+        return dylib_path
+    val so_path = work_dir + "/m6_provider.so"
+    val (_out, _err, code) = process_run("cc", [
+        "-std=c11", "-fPIC", "-shared", "-Isrc/compiler/70.backend/backend_plugin/abi",
+        src_path, "-o", so_path])
+    expect(code).to_equal(0)
+    expect(file_exists(so_path)).to_equal(true)
+    so_path
+
+fn _vhdl_catalog_fixture() -> VhdlCatalogRequestV1:
+    val mod = _probe_mir_module()
+    var modules: Dict<text, MirModule> = {}
+    modules[mod.name] = mod
+    VhdlCatalogRequestV1(
+        design_name: "m6_vhdl_unit",
+        root_modules: [mod.name],
+        modules: modules,
+        declarations: {},
+        hardware_metadata: [])
+
+describe "M6 frontend/backend pairing, capability matching, and lifecycle contracts":
+    it "admits static Normal-MIR pairs for LLVM and Cranelift with deterministic receipts":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        val aot_contract = driver_normal_mir_frontend_contract_v1(
+            BackendRole.CompilerAot, BUILTIN_MIR_ABI_DIGEST_V1, [BackendCapability.ObjectEmit])
+        val aot_req = _request_v1(BackendRole.CompilerAot, "llvm", "host", [BackendCapability.ObjectEmit])
+        var llvm_session = load_paired_backend_v1(
+            aot_contract, aot_req, None, target_probe_evidence_unprobed_v1()).ok().unwrap()
+        expect(llvm_session.has_pair_receipt()).to_equal(true)
+        val llvm_pair = llvm_session.pair_receipt.unwrap()
+        expect(llvm_pair.schema_version).to_equal(PAIR_RECEIPT_SCHEMA_VERSION_V1)
+        expect(llvm_pair.stage.name()).to_equal("final")
+        expect(llvm_pair.admission_origin).to_equal("static-builtin")
+        expect(llvm_pair.route_kind.name()).to_equal("normal_mir")
+        expect(llvm_pair.output_role.name()).to_equal("codegen_object")
+        expect(llvm_pair.backend_provider_identity).to_equal("llvm")
+        expect(llvm_pair.hash().len()).to_equal(64)
+        expect(llvm_session.close()).to_equal(true)
+
+        val jit_contract = driver_normal_mir_frontend_contract_v1(
+            BackendRole.InterpreterJit, BUILTIN_MIR_ABI_DIGEST_V1, [BackendCapability.JitExecute])
+        val jit_req = _request_v1(
+            BackendRole.InterpreterJit, "cranelift", "host", [BackendCapability.JitExecute])
+        var jit_session = load_paired_backend_v1(
+            jit_contract, jit_req, None, target_probe_evidence_unprobed_v1()).ok().unwrap()
+        val jit_pair = jit_session.pair_receipt.unwrap()
+        expect(jit_pair.backend_provider_identity).to_equal("cranelift")
+        expect(jit_pair.output_role.name()).to_equal("jit_execute")
+        expect(jit_session.close()).to_equal(true)
+
+    it "preserves BackendPortV1 compatibility and rejects ABI or route mismatches before emission":
+        _port_emit_count = 0
+        val mock_port = _mock_backend_port_v1()
+        val aot_contract = driver_normal_mir_frontend_contract_v1(
+            BackendRole.CompilerAot, BUILTIN_MIR_ABI_DIGEST_V1, [BackendCapability.ObjectEmit])
+        val req = _request_v1(BackendRole.CompilerAot, "mock-v1", "x86_64-unknown-linux-gnu", [BackendCapability.ObjectEmit])
+        val receipt = admit_backend_pair_for_port_v1(
+            mock_port, aot_contract, req, target_probe_evidence_unprobed_v1()).ok().unwrap()
+        expect(receipt.admission_origin).to_equal("static-port-v1")
+        expect(receipt.backend_provider_identity).to_equal("mock-v1")
+
+        val params = codegen_params_v1(
+            "x86_64-unknown-linux-gnu", "o2", "generic", compileoptions_default_options())
+        val out = run_paired_backend_port_v1(
+            mock_port, receipt, aot_contract, params, _probe_mir_module()).ok().unwrap()
+        expect(out.has_object_code).to_equal(true)
+        expect(_port_emit_count).to_equal(1)
+
+        step("Verify real static BackendPortV1 providers remain compatible")
+        val llvm_port_caps = backend_port_v1_capability_v1(llvm_backend_port_v1()).ok().unwrap()
+        expect(llvm_port_caps.0.provider_identity).to_equal("llvm")
+        val cranelift_port_caps = backend_port_v1_capability_v1(cranelift_backend_port_v1()).ok().unwrap()
+        expect(cranelift_port_caps.0.provider_identity).to_equal("cranelift")
+
+        step("Reject BackendPortV1 major ABI mismatch and RetainedDomainIr attempts without invoking run_fn")
+        val bad_iface = IfaceId(BACKEND_PORT_IFACE_NAME, 2, 0, BACKEND_PORT_IFACE_DIGEST)
+        val bad_port = _mock_backend_port_v1(bad_iface)
+        expect(admit_backend_pair_for_port_v1(
+            bad_port, aot_contract, req, target_probe_evidence_unprobed_v1()).err().unwrap().code()).to_equal(
+            "BACKEND_PLUGIN_ABI_MISMATCH")
+
+        val domain_contract = vhdl_retained_domain_ir_frontend_contract_v1()
+        val domain_req = _request_v1(
+            BackendRole.CompilerAot, "mock-v1", "host", [BackendCapability.SourceEmit])
+        expect(admit_backend_pair_for_port_v1(
+            mock_port, domain_contract, domain_req, target_probe_evidence_unprobed_v1()).err().unwrap().code()).to_equal(
+            "PAIR_OUTPUT_ROLE_UNSUPPORTED")
+        val bad_run = run_paired_backend_port_v1(
+            mock_port, receipt, domain_contract, params, _probe_mir_module())
+        expect(bad_run.is_err()).to_equal(true)
+        expect(_port_emit_count).to_equal(1)
+
+    it "admits versioned RetainedDomainIr routes and enforces provisional-to-final probe contracts":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        _domain_emit_count = 0
+        val vhdl_contract = vhdl_retained_domain_ir_frontend_contract_v1(true)
+        val vhdl_caps = vhdl_retained_domain_ir_capability_v1()
+        val vhdl_desc = BackendPluginDescriptorV1(
+            BACKEND_PLUGIN_ABI_VERSION_V1,
+            BACKEND_PLUGIN_DESCRIPTOR_MIN_SIZE_V1,
+            "vhdl-hdl",
+            "1.0.0",
+            "vhdl-hdl-build-1",
+            "simple-portable-mir-sdn-v1",
+            [BackendRole.CompilerAot],
+            ["host"],
+            [BackendCapability.SourceEmit],
+            backend_plugin_vtable_v1_all_operations(),
+            backend_capability_attestation_confirmed_baseline_v2(["host"], ["generic"]))
+        val vhdl_req = BackendPluginRequestV1(
+            BackendRole.CompilerAot, "vhdl-hdl", "host", "generic", [], "o2",
+            "simple-portable-mir-sdn-v1", [BackendCapability.SourceEmit], "", false)
+
+        step("Unprobed final admission fails closed when environment probe is required")
+        expect(admit_frontend_backend_pair_v1(
+            vhdl_contract, vhdl_req, vhdl_desc, vhdl_caps,
+            target_probe_evidence_unprobed_v1(), "static-descriptor-v2",
+            PairAdmissionMode.RequireFinal).err().unwrap().code()).to_equal("PAIR_PROBE_REQUIRED")
+
+        step("Provisional receipt is rejected pre-emission")
+        val provisional = admit_frontend_backend_pair_v1(
+            vhdl_contract, vhdl_req, vhdl_desc, vhdl_caps,
+            target_probe_evidence_unprobed_v1(), "static-descriptor-v2",
+            PairAdmissionMode.AllowProvisional).ok().unwrap()
+        expect(provisional.stage.name()).to_equal("provisional")
+        expect(verify_pair_receipt_pre_emission_v1(
+            provisional, vhdl_contract, "vhdl-hdl", "host").err().unwrap().code()).to_equal(
+            "PAIR_PROBE_REQUIRED")
+
+        step("Confirmed probe elevates to Final receipt and emits retained domain IR")
+        val probe = target_probe_evidence_confirmed_v1(
+            "host", "generic", [BackendCapability.SourceEmit], [],
+            [VHDL_CATALOG_OP_COMPILE_V1], "ghdl-probe-sha256")
+        val llvm_desc_for_session = BackendPluginDescriptorV1(
+            BACKEND_PLUGIN_ABI_VERSION_V1,
+            BACKEND_PLUGIN_DESCRIPTOR_MIN_SIZE_V1,
+            "llvm",
+            "1.0.0",
+            "llvm-hdl-build-1",
+            BUILTIN_MIR_ABI_DIGEST_V1,
+            [BackendRole.CompilerAot],
+            ["host"],
+            [BackendCapability.SourceEmit, BackendCapability.ObjectEmit],
+            backend_plugin_vtable_v1_all_operations(),
+            backend_capability_attestation_confirmed_baseline_v2(["host"], ["generic"]))
+        val llvm_req_for_session = _request_v1(
+            BackendRole.CompilerAot, "llvm", "host", [BackendCapability.SourceEmit])
+        var session = load_paired_backend_with_descriptor_v2(
+            vhdl_contract, llvm_req_for_session, llvm_desc_for_session,
+            Some(vhdl_caps), probe).ok().unwrap()
+        val envelope = RetainedDomainIrEnvelopeV1.from_vhdl_catalog(_vhdl_catalog_fixture()).ok().unwrap()
+        val emitted = session_compile_retained_domain_ir_v1(
+            session, vhdl_contract, envelope, _domain_ir_emit_handler).ok().unwrap()
+        expect(emitted.has_text_output).to_equal(true)
+        expect(_domain_emit_count).to_equal(1)
+
+        step("Normal-MIR compile_module is rejected on a RetainedDomainIr-paired session")
+        expect(session.compile_module(_probe_mir_module()).is_err()).to_equal(true)
+        expect(session.close()).to_equal(true)
+
+    it "fails closed pre-emission on wrong identity, missing capability, incompatible IR, and unsupported target":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        _domain_emit_count = 0
+        val llvm_desc = llvm_builtin_descriptor()
+        val llvm_caps = backend_domain_ir_capability_from_v1_descriptor(llvm_desc)
+        val aot_contract = driver_normal_mir_frontend_contract_v1(
+            BackendRole.CompilerAot, BUILTIN_MIR_ABI_DIGEST_V1, [BackendCapability.ObjectEmit])
+
+        step("Wrong provider identity")
+        val wrong_id_req = _request_v1(BackendRole.CompilerAot, "cranelift", "host", [BackendCapability.ObjectEmit])
+        expect(analyze_lightweight_target_pair_v1(
+            aot_contract, wrong_id_req, llvm_desc, llvm_caps).err().unwrap().code()).to_equal(
+            "PAIR_PROVIDER_IDENTITY_MISMATCH")
+
+        step("Unsupported output role and missing required capability")
+        val gpu_contract = driver_normal_mir_frontend_contract_v1(
+            BackendRole.CompilerAot, BUILTIN_MIR_ABI_DIGEST_V1, [BackendCapability.GpuEmit])
+        val llvm_req = _request_v1(BackendRole.CompilerAot, "llvm", "host", [BackendCapability.ObjectEmit])
+        expect(analyze_lightweight_target_pair_v1(
+            gpu_contract, llvm_req, llvm_desc, llvm_caps).err().unwrap().code()).to_equal(
+            "PAIR_OUTPUT_ROLE_UNSUPPORTED")
+        val missing_cap_contract = driver_normal_mir_frontend_contract_v1(
+            BackendRole.CompilerAot, BUILTIN_MIR_ABI_DIGEST_V1,
+            [BackendCapability.ObjectEmit, BackendCapability.IncrementalCompilation])
+        expect(analyze_lightweight_target_pair_v1(
+            missing_cap_contract, llvm_req, llvm_desc, llvm_caps).err().unwrap().code()).to_equal(
+            "PAIR_CAPABILITY_MISMATCH")
+
+        step("Unsupported target")
+        val arm_req = _request_v1(BackendRole.CompilerAot, "cranelift", "arm", [BackendCapability.ObjectEmit])
+        expect(load_paired_backend_v1(
+            aot_contract, arm_req, None, target_probe_evidence_unprobed_v1()).err().unwrap().code()).to_equal(
+            "PAIR_TARGET_UNSUPPORTED")
+
+        step("Incompatible IR schema and version")
+        val bad_mir_digest = driver_normal_mir_frontend_contract_v1(
+            BackendRole.CompilerAot, "incompatible-mir-v9", [BackendCapability.ObjectEmit])
+        expect(analyze_lightweight_target_pair_v1(
+            bad_mir_digest, llvm_req, llvm_desc, llvm_caps).err().unwrap().code()).to_equal(
+            "PAIR_IR_SCHEMA_MISMATCH")
+
+        val masquerade_domain = frontend_output_contract_retained_domain_ir_v1(
+            "simple.domain.fake", "1.0", "fake.profile",
+            FrontendOutputRole.CodegenObject,
+            VHDL_CATALOG_IR_SCHEMA_ID_V1, 1, NORMAL_MIR_ABI_DIGEST_V1,
+            [BackendCapability.ObjectEmit], [])
+        expect(analyze_lightweight_target_pair_v1(
+            masquerade_domain, llvm_req, llvm_desc, llvm_caps).err().unwrap().code()).to_equal(
+            "PAIR_IR_SCHEMA_MISMATCH")
+
+        val vhdl_caps = vhdl_retained_domain_ir_capability_v1()
+        val vhdl_desc = BackendPluginDescriptorV1(
+            BACKEND_PLUGIN_ABI_VERSION_V1, BACKEND_PLUGIN_DESCRIPTOR_MIN_SIZE_V1,
+            "vhdl-hdl", "1.0.0", "b1", "simple-portable-mir-sdn-v1",
+            [BackendRole.CompilerAot], ["host"], [BackendCapability.SourceEmit],
+            backend_plugin_vtable_v1_all_operations())
+        val vhdl_req = BackendPluginRequestV1(
+            BackendRole.CompilerAot, "vhdl-hdl", "host", "generic", [], "o2",
+            "simple-portable-mir-sdn-v1", [BackendCapability.SourceEmit], "", false)
+        val v2_vhdl_contract = driver_retained_domain_ir_frontend_contract_v1(
+            "simple.domain.vhdl", "2.0.0", "simple.domain.vhdl.hwir",
+            FrontendOutputRole.HardwareArtifact,
+            VHDL_CATALOG_IR_SCHEMA_ID_V1, 2, VHDL_CATALOG_IR_SCHEMA_DIGEST_V1,
+            [BackendCapability.SourceEmit], [VHDL_CATALOG_OP_COMPILE_V1])
+        expect(analyze_lightweight_target_pair_v1(
+            v2_vhdl_contract, vhdl_req, vhdl_desc, vhdl_caps).err().unwrap().code()).to_equal(
+            "PAIR_IR_VERSION_MISMATCH")
+
+        val bad_op_contract = driver_retained_domain_ir_frontend_contract_v1(
+            "simple.domain.vhdl", "1.0.0", "simple.domain.vhdl.hwir",
+            FrontendOutputRole.HardwareArtifact,
+            VHDL_CATALOG_IR_SCHEMA_ID_V1, 1, VHDL_CATALOG_IR_SCHEMA_DIGEST_V1,
+            [BackendCapability.SourceEmit], ["unsupported_op"])
+        expect(analyze_lightweight_target_pair_v1(
+            bad_op_contract, vhdl_req, vhdl_desc, vhdl_caps).err().unwrap().code()).to_equal(
+            "PAIR_DOMAIN_OP_UNSUPPORTED")
+        expect(_domain_emit_count).to_equal(0)
+
+    it "pairs real dynamic provider DLLs on static-parity descriptor paths and rejects invalid pairs":
+        _ = dir_create_all("build/test-artifacts")
+        val work_dir = secure_temp_dir_raw("build/test-artifacts", "m6-dyn-pair")
+        expect(work_dir == "").to_equal(false)
+        val dll_path = _build_dyn_provider_dll(work_dir)
+        val dll_digest = file_hash_sha256_or_empty(dll_path)
+
+        val aot_contract = driver_normal_mir_frontend_contract_v1(
+            BackendRole.CompilerAot, BUILTIN_MIR_ABI_DIGEST_V1, [BackendCapability.ObjectEmit])
+        val dyn_req = _request_v1(
+            BackendRole.CompilerAot, "dyn-m6", "x86_64", [BackendCapability.ObjectEmit], dll_path)
+        var dyn_v1_session = load_paired_backend_v1(
+            aot_contract, dyn_req, None, target_probe_evidence_unprobed_v1()).ok().unwrap()
+        expect(dyn_v1_session.pair_receipt.unwrap().admission_origin).to_equal("dynamic-v1")
+        expect(dyn_v1_session.pair_receipt.unwrap().backend_build_id).to_equal(dll_digest)
+        expect(dyn_v1_session.close()).to_equal(true)
+
+        val dyn_v2_desc = BackendPluginDescriptorV1(
+            BACKEND_PLUGIN_ABI_VERSION_V1, BACKEND_PLUGIN_DESCRIPTOR_MIN_SIZE_V1,
+            "dyn-m6", "1.2.0", dll_digest, BUILTIN_MIR_ABI_DIGEST_V1,
+            [BackendRole.CompilerAot], ["x86_64"],
+            [BackendCapability.ObjectEmit, BackendCapability.SourceEmit],
+            backend_plugin_vtable_v1_all_operations(),
+            backend_capability_attestation_confirmed_baseline_v2(["x86_64"], ["generic"]))
+        val vhdl_caps = vhdl_retained_domain_ir_capability_v1()
+        val vhdl_contract = vhdl_retained_domain_ir_frontend_contract_v1(false)
+        val dyn_domain_req = _request_v1(
+            BackendRole.CompilerAot, "dyn-m6", "x86_64", [BackendCapability.SourceEmit], dll_path)
+        var dyn_v2_session = load_paired_backend_with_descriptor_v2(
+            vhdl_contract, dyn_domain_req, dyn_v2_desc, Some(vhdl_caps),
+            target_probe_evidence_unprobed_v1()).ok().unwrap()
+        expect(dyn_v2_session.pair_receipt.unwrap().admission_origin).to_equal("dynamic-descriptor-v2")
+
+        _domain_emit_count = 0
+        val envelope = RetainedDomainIrEnvelopeV1.from_vhdl_catalog(_vhdl_catalog_fixture()).ok().unwrap()
+        val res = session_compile_retained_domain_ir_v1(
+            dyn_v2_session, vhdl_contract, envelope, _domain_ir_emit_handler)
+        expect(res.is_ok()).to_equal(true)
+        expect(_domain_emit_count).to_equal(1)
+
+        step("Closed dynamic session rejects retained-domain-IR emission pre-handler")
+        expect(dyn_v2_session.close()).to_equal(true)
+        val after_close = session_compile_retained_domain_ir_v1(
+            dyn_v2_session, vhdl_contract, envelope, _domain_ir_emit_handler)
+        expect(after_close.is_err()).to_equal(true)
+        expect(_domain_emit_count).to_equal(1)
+        expect(dir_remove_all(work_dir)).to_equal(true)
+
+    it "enforces cancellation, batching, and single-release result-buffer contracts":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        val aot_contract = driver_normal_mir_frontend_contract_v1(
+            BackendRole.CompilerAot, BUILTIN_MIR_ABI_DIGEST_V1, [BackendCapability.ObjectEmit])
+        val aot_req = _request_v1(BackendRole.CompilerAot, "llvm", "host", [BackendCapability.ObjectEmit])
+        var session = load_paired_backend_v1(
+            aot_contract, aot_req, None, target_probe_evidence_unprobed_v1()).ok().unwrap()
+        expect(session.cancel()).to_equal(true)
+        expect(session.is_cancelled()).to_equal(true)
+        expect(session.is_open()).to_equal(false)
+        expect(session.compile_module(_probe_mir_module()).is_err()).to_equal(true)
+        expect(session.compile_module_batch([_probe_mir_module()]).is_err()).to_equal(true)
+        expect(session.compile_aot_module(
+            _probe_mir_module(), false, 0, "generic", []).is_err()).to_equal(true)
+        expect(session.close()).to_equal(true)
+        expect(session.close_count).to_equal(1)
+
+        step("Batch bridge refuses compile and finalize after cancel()")
+        var batch = BackendPluginBatchBridgeV1(1, false, BUILTIN_MIR_ABI_DIGEST_V1, false)
+        expect(batch.cancel()).to_equal(true)
+        expect(batch.is_cancelled()).to_equal(true)
+        expect(batch.compile(_probe_mir_module()).reason).to_equal("batch-session-cancelled")
+        expect(batch.finalize().reason).to_equal("batch-session-cancelled")
+
+        step("SessionAuthorityV2 cancel moves Accepting to Closing and blocks unused compile tokens")
+        var owner = BackendSessionAuthorityV2.create()
+        val token = backend_session_authority_open_v2(owner, aot_req).ok().unwrap()
+        val use_tok = backend_session_authority_use_acquire_v2(owner, token).ok().unwrap()
+        expect(backend_session_authority_cancel_v2(owner, token)).to_equal(Ok(()))
+        expect(backend_session_authority_project_v2(owner, token).ok().unwrap().state).to_equal(
+            BackendSessionAuthorityStateV2.Closing)
+        expect(backend_session_authority_compile_module_v2(
+            owner, token, use_tok, _probe_mir_module()).err().unwrap()).to_equal(
+            BackendSessionAuthorityErrorV2.NotAccepting)
+        expect(backend_session_authority_use_release_v2(owner, token, use_tok)).to_equal(Ok(()))
+        expect(backend_session_authority_close_v2(owner, token)).to_equal(Ok(()))
+        expect(backend_session_authority_release_v2(owner, token)).to_equal(Ok(()))
+
+        step("Result buffer releases exactly once and refuses post-release copies")
+        val wire = backend_plugin_envelope_encode_v1(0, 2, [0x7F, 0x45, 0x4C, 0x46], "")
+        val decoded = backend_plugin_envelope_decode_v1(wire)
+        var rbuf = BackendOwnedResultBufferV1.from_envelope(decoded).ok().unwrap()
+        expect(rbuf.byte_len()).to_equal(4)
+        var small: [u8] = [0, 0]
+        expect(rbuf.copy_into(small).is_err()).to_equal(true)
+        var exact: [u8] = [0, 0, 0, 0]
+        expect(rbuf.copy_into(exact)).to_equal(Ok(4))
+        expect(exact).to_equal([0x7F, 0x45, 0x4C, 0x46])
+        expect(rbuf.release()).to_equal(true)
+        expect(rbuf.release()).to_equal(false)
+        expect(rbuf.is_released()).to_equal(true)
+        expect(rbuf.byte_len()).to_equal(0)
+        expect(rbuf.copy_into(exact)).to_equal(Err("result-buffer-released"))
+
+    it "keeps lightweight target analysis free of heavy backend emission dependencies":
+        val common_pairing = file_read("src/compiler/00.common/backend_plugin/pairing.spl")
+        val driver_sel = file_read("src/compiler/80.driver/driver_backend_plugin_selection.spl")
+        for forbidden in ["llvm_codegen_adapter", "cranelift_codegen_adapter", "codegen_factory", "mir_instructions", "plugins.backend_"]:
+            expect(common_pairing.contains(forbidden)).to_equal(false)
+            expect(driver_sel.contains(forbidden)).to_equal(false)
+        expect(backend_plugin_target_matches_v1(["x86_64"], "x86_64-unknown-linux-gnu")).to_equal(true)
+        expect(backend_plugin_target_matches_v1(["host"], "x86_64-pc-windows-msvc")).to_equal(false)
+        val llvm_desc = llvm_builtin_descriptor()
+        val llvm_caps = backend_domain_ir_capability_from_v1_descriptor(llvm_desc)
+        val aot_contract = driver_normal_mir_frontend_contract_v1(
+            BackendRole.CompilerAot, BUILTIN_MIR_ABI_DIGEST_V1, [BackendCapability.ObjectEmit])
+        val ok_req = _request_v1(BackendRole.CompilerAot, "llvm", "x86_64-unknown-linux-gnu", [BackendCapability.ObjectEmit])
+        expect(driver_lightweight_target_pair_check_v1(
+            aot_contract, ok_req, llvm_desc, llvm_caps)).to_equal(Ok(true))

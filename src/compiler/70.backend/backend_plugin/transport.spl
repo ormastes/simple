@@ -68,11 +68,21 @@ class BackendPluginBatchBridgeV1:
     handle: i64
     closed: bool
     mir_abi_digest: text
+    cancelled: bool = false
+
+    me cancel() -> bool:
+        self.cancelled = true
+        true
+
+    fn is_cancelled() -> bool:
+        self.cancelled
 
     @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in compile", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
     fn compile(module: MirModule) -> BackendPluginBridgeEnvelopeV1:
         if self.closed or self.handle <= 0:
             return backend_plugin_bridge_invalid_v1("batch-session-closed")
+        if self.cancelled:
+            return backend_plugin_bridge_invalid_v1("batch-session-cancelled")
         val mir_bytes = match backend_plugin_mir_wire_payload_v1(self.mir_abi_digest, module):
             case Ok(value): value
             case Err(reason): return backend_plugin_bridge_invalid_v1(reason)
@@ -84,6 +94,8 @@ class BackendPluginBatchBridgeV1:
     fn finalize() -> BackendPluginBridgeEnvelopeV1:
         if self.closed or self.handle <= 0:
             return backend_plugin_bridge_invalid_v1("batch-session-closed")
+        if self.cancelled:
+            return backend_plugin_bridge_invalid_v1("batch-session-cancelled")
         val response = unsafe(capabilities: [ffi]):
             spl_backend_plugin_batch_finalize_v1(self.handle)
         backend_plugin_envelope_decode_v1(response)
@@ -374,7 +386,7 @@ fn backend_plugin_open_admitted_batch_v1(
             backend_plugin_provider_handle_encode_v1(provider_handle), request_bytes)
     if handle <= 0:
         return Err("provider batch open status " + (-handle).to_string())
-    Ok(BackendPluginBatchBridgeV1(handle, false, request.mir_abi_digest))
+    Ok(BackendPluginBatchBridgeV1(handle, false, request.mir_abi_digest, false))
 
 # The provider's real descriptor as reported by spl_backend_plugin_describe_v1.
 # `target_entries` are the decoded targets_wire entries, never request-derived.
@@ -498,11 +510,68 @@ fn backend_plugin_copy_payload_v1(
         index = index + 1
     Ok(envelope.payload.len())
 
+pub class BackendOwnedResultBufferV1:
+    """Single-release ownership wrapper around an admitted backend result buffer."""
+    payload: [u8]
+    result_kind: i64
+    released: bool
+    release_count: i64
+
+    @allow(missing_reserve)  # reason: copies bounded payload bytes out of decoded bridge envelope
+    pub static fn from_envelope(
+        envelope: BackendPluginBridgeEnvelopeV1
+    ) -> Result<BackendOwnedResultBufferV1, text>:
+        if not envelope.valid:
+            return Err(envelope.reason)
+        if envelope.status != 0:
+            return Err("provider status " + envelope.status.to_string())
+        var copied: [u8] = []
+        for byte in envelope.payload:
+            copied.push(byte)
+        Ok(BackendOwnedResultBufferV1(
+            payload: copied,
+            result_kind: envelope.result_kind,
+            released: false,
+            release_count: 0))
+
+    @allow(primitive_api)  # reason: returns byte length of the retained buffer (0 after release)
+    pub fn byte_len() -> i64:
+        if self.released:
+            return 0
+        self.payload.len()
+
+    @allow(primitive_api)  # reason: boolean predicate indicating whether this single-release buffer was released
+    pub fn is_released() -> bool:
+        self.released
+
+    @allow(const_ref_default)  # reason: caller supplies pre-allocated byte slice output buffer matching backend_plugin_copy_payload_v1
+    @allow(panic_free)  # reason: loop bounds index < self.payload.len() and capacity check guarantees index < output.len()
+    pub fn copy_into(output: [u8]) -> Result<i64, text>:
+        if self.released:
+            return Err("result-buffer-released")
+        if output.len() < self.payload.len():
+            return Err("output capacity " + output.len().to_string()
+                + " is smaller than required " + self.payload.len().to_string())
+        var index = 0
+        while index < self.payload.len():
+            output[index] = self.payload[index]
+            index = index + 1
+        Ok(self.payload.len())
+
+    @allow(primitive_api)  # reason: returns true on first release and false on any subsequent release attempt
+    pub me release() -> bool:
+        if self.released:
+            return false
+        self.payload = []
+        self.released = true
+        self.release_count = self.release_count + 1
+        true
+
 export BACKEND_PLUGIN_BRIDGE_MAGIC_V1, BACKEND_PLUGIN_BRIDGE_VERSION_V1
 export BACKEND_PLUGIN_BRIDGE_HEADER_SIZE_V1, BACKEND_PLUGIN_REQUEST_SIZE_V1
 export BACKEND_PLUGIN_PROVIDER_HANDLE_MAGIC_V1, BACKEND_PLUGIN_PROVIDER_HANDLE_SIZE_V1
 export BackendPluginBridgeEnvelopeV1
-export BackendPluginBatchBridgeV1
+export BackendPluginBatchBridgeV1, BackendOwnedResultBufferV1
 export backend_plugin_request_encode_v1, backend_plugin_request_decode_v1, backend_plugin_provider_handle_encode_v1
 export backend_plugin_mir_wire_payload_v1
 export backend_plugin_envelope_encode_v1, backend_plugin_envelope_decode_v1

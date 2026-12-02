@@ -1,0 +1,739 @@
+# Lightweight frontend/backend pair contracts, target/IR capability matching,
+# and deterministic pair receipts (DSL Plugin Plan M6, §11).
+#
+# Layer invariant: 00.common must stay free of heavy backend emission imports
+# (no LLVM, Cranelift, MirModule, or CodegenFactory dependencies) so frontend
+# and driver target-analysis checks remain lightweight.
+
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.backend_plugin.model.{
+    BackendRole, BackendCapability, BackendCapabilityAttestationKindV2,
+    BackendPluginRequestV1, BackendPluginDescriptorV1,
+    backend_plugin_supports_role, backend_plugin_supports_target,
+    backend_plugin_has_capability
+}
+use compiler.common.backend_plugin.receipt.{
+    BackendPluginError, BackendProviderReceipt, admit_backend_plugin_descriptor
+}
+
+pub val PAIR_RECEIPT_SCHEMA_VERSION_V1: i64 = 1
+pub val NORMAL_MIR_SCHEMA_ID_V1: text = "simple.mir"
+pub val NORMAL_MIR_SCHEMA_VERSION_V1: i64 = 1
+pub val NORMAL_MIR_ABI_DIGEST_V1: text = "simple-mir-v1"
+pub val PORTABLE_MIR_ABI_DIGEST_CONST_V1: text = "simple-portable-mir-sdn-v1"
+
+pub enum OutputIrRouteKind:
+    NormalMir
+    RetainedDomainIr
+
+impl OutputIrRouteKind:
+    @allow(primitive_api)  # reason: canonical wire identifier used in receipts and diagnostics
+    pub fn name() -> text:
+        match self:
+            case OutputIrRouteKind.NormalMir: "normal_mir"
+            case OutputIrRouteKind.RetainedDomainIr: "retained_domain_ir"
+
+pub enum FrontendOutputRole:
+    CodegenObject
+    JitExecute
+    SourceEmit
+    GpuKernelEmit
+    HardwareArtifact
+    ProofModelCheck
+    QuerySchemaArtifact
+
+impl FrontendOutputRole:
+    @allow(primitive_api)  # reason: canonical output role identifier used in receipts and diagnostics
+    pub fn name() -> text:
+        match self:
+            case FrontendOutputRole.CodegenObject: "codegen_object"
+            case FrontendOutputRole.JitExecute: "jit_execute"
+            case FrontendOutputRole.SourceEmit: "source_emit"
+            case FrontendOutputRole.GpuKernelEmit: "gpu_kernel_emit"
+            case FrontendOutputRole.HardwareArtifact: "hardware_artifact"
+            case FrontendOutputRole.ProofModelCheck: "proof_model_check"
+            case FrontendOutputRole.QuerySchemaArtifact: "query_schema_artifact"
+
+    pub fn required_backend_role() -> BackendRole:
+        match self:
+            case FrontendOutputRole.JitExecute: BackendRole.InterpreterJit
+            case _("all non-JIT frontend output roles execute on an AOT compiler backend"): BackendRole.CompilerAot
+
+pub enum PairAdmissionStage:
+    Provisional
+    Final
+
+impl PairAdmissionStage:
+    @allow(primitive_api)  # reason: canonical stage identifier used in receipts and diagnostics
+    pub fn name() -> text:
+        match self:
+            case PairAdmissionStage.Provisional: "provisional"
+            case PairAdmissionStage.Final: "final"
+
+pub enum PairAdmissionMode:
+    RequireFinal
+    AllowProvisional
+
+pub struct RetainedDomainIrRouteV1:
+    schema_id: text
+    schema_version: i64
+    schema_digest: text
+    supported_roles: [FrontendOutputRole]
+    supported_ops: [text]
+
+pub struct BackendDomainIrCapabilityV1:
+    supports_normal_mir: bool
+    normal_mir_digests: [text]
+    retained_ir_routes: [RetainedDomainIrRouteV1]
+    supported_output_roles: [FrontendOutputRole]
+
+pub struct FrontendOutputContractV1:
+    frontend_provider_id: text
+    frontend_provider_version: text
+    profile_id: text
+    output_role: FrontendOutputRole
+    route_kind: OutputIrRouteKind
+    ir_schema_id: text
+    ir_schema_version: i64
+    ir_schema_digest: text
+    required_capabilities: [BackendCapability]
+    required_domain_ops: [text]
+    requires_environment_probe: bool = false
+
+pub struct TargetProbeEvidenceV1:
+    probed: bool
+    target: text
+    cpu: text
+    confirmed_capabilities: [BackendCapability]
+    confirmed_features: [text]
+    confirmed_domain_ops: [text]
+    probe_digest: text
+
+pub enum PairAdmissionError:
+    WrongProviderIdentity(detail: text)
+    UnsupportedTarget(detail: text)
+    MissingCapability(detail: text)
+    IncompatibleOutputRole(detail: text)
+    IncompatibleIrSchema(detail: text)
+    IncompatibleIrVersion(detail: text)
+    UnsupportedIrRoute(detail: text)
+    MissingDomainOp(detail: text)
+    ProbeRequired(detail: text)
+    SessionUnavailable(detail: text)
+    SessionCancelled(detail: text)
+    BackendRejected(error: BackendPluginError)
+
+impl PairAdmissionError:
+    @allow(primitive_api)  # reason: stable machine-readable diagnostic error code
+    pub fn code() -> text:
+        match self:
+            case PairAdmissionError.WrongProviderIdentity(_): "PAIR_PROVIDER_IDENTITY_MISMATCH"
+            case PairAdmissionError.UnsupportedTarget(_): "PAIR_TARGET_UNSUPPORTED"
+            case PairAdmissionError.MissingCapability(_): "PAIR_CAPABILITY_MISMATCH"
+            case PairAdmissionError.IncompatibleOutputRole(_): "PAIR_OUTPUT_ROLE_UNSUPPORTED"
+            case PairAdmissionError.IncompatibleIrSchema(_): "PAIR_IR_SCHEMA_MISMATCH"
+            case PairAdmissionError.IncompatibleIrVersion(_): "PAIR_IR_VERSION_MISMATCH"
+            case PairAdmissionError.UnsupportedIrRoute(_): "PAIR_IR_ROUTE_UNSUPPORTED"
+            case PairAdmissionError.MissingDomainOp(_): "PAIR_DOMAIN_OP_UNSUPPORTED"
+            case PairAdmissionError.ProbeRequired(_): "PAIR_PROBE_REQUIRED"
+            case PairAdmissionError.SessionUnavailable(_): "PAIR_SESSION_UNAVAILABLE"
+            case PairAdmissionError.SessionCancelled(_): "PAIR_SESSION_CANCELLED"
+            case PairAdmissionError.BackendRejected(error): error.code()
+
+    @allow(primitive_api)  # reason: human-readable diagnostic message for pairing failure
+    pub fn diagnostic() -> text:
+        match self:
+            case PairAdmissionError.WrongProviderIdentity(detail): detail
+            case PairAdmissionError.UnsupportedTarget(detail): detail
+            case PairAdmissionError.MissingCapability(detail): detail
+            case PairAdmissionError.IncompatibleOutputRole(detail): detail
+            case PairAdmissionError.IncompatibleIrSchema(detail): detail
+            case PairAdmissionError.IncompatibleIrVersion(detail): detail
+            case PairAdmissionError.UnsupportedIrRoute(detail): detail
+            case PairAdmissionError.MissingDomainOp(detail): detail
+            case PairAdmissionError.ProbeRequired(detail): detail
+            case PairAdmissionError.SessionUnavailable(detail): detail
+            case PairAdmissionError.SessionCancelled(detail): detail
+            case PairAdmissionError.BackendRejected(error): error.diagnostic()
+
+pub struct FrontendBackendPairReceiptV1:
+    schema_version: i64
+    stage: PairAdmissionStage
+    admission_origin: text
+    frontend_provider_id: text
+    frontend_provider_version: text
+    profile_id: text
+    output_role: FrontendOutputRole
+    route_kind: OutputIrRouteKind
+    ir_schema_id: text
+    ir_schema_version: i64
+    ir_schema_digest: text
+    backend_provider_identity: text
+    backend_provider_version: text
+    backend_build_id: text
+    backend_receipt_hash: text
+    target: text
+    effective_capabilities: [BackendCapability]
+    probe_digest: text
+
+fn _pair_frame(value: text) -> text:
+    value.len().to_string() + ":" + value
+
+fn _pair_has_text(items: [text], needle: text) -> bool:
+    for item in items:
+        if item == needle:
+            return true
+    false
+
+fn _pair_sorted_texts(values: [text]) -> [text]:
+    var out = [v for v in values]
+    var i = 1
+    while i < out.len():
+        var index = i
+        while index > 0:
+            val cur = out.get(index) ?? ""
+            val prior = out.get(index - 1) ?? ""
+            if cur >= prior:
+                break
+            out.set(index - 1, cur)
+            out.set(index, prior)
+            index = index - 1
+        i = i + 1
+    out
+
+fn _pair_canonical_caps(capabilities: [BackendCapability]) -> text:
+    var names: [text] = []
+    for cap in capabilities:
+        val name = cap.name()
+        if not _pair_has_text(names, name):
+            names.push(name)
+    var framed: [text] = []
+    for name in _pair_sorted_texts(names):
+        framed.push(_pair_frame(name))
+    framed.join("")
+
+impl FrontendBackendPairReceiptV1:
+    @allow(primitive_api)  # reason: length-prefixed canonical serialization of receipt fields
+    pub fn canonical_text() -> text:
+        ("FrontendBackendPairReceiptV1"
+            + _pair_frame(self.schema_version.to_string())
+            + _pair_frame(self.stage.name())
+            + _pair_frame(self.admission_origin)
+            + _pair_frame(self.frontend_provider_id)
+            + _pair_frame(self.frontend_provider_version)
+            + _pair_frame(self.profile_id)
+            + _pair_frame(self.output_role.name())
+            + _pair_frame(self.route_kind.name())
+            + _pair_frame(self.ir_schema_id)
+            + _pair_frame(self.ir_schema_version.to_string())
+            + _pair_frame(self.ir_schema_digest)
+            + _pair_frame(self.backend_provider_identity)
+            + _pair_frame(self.backend_provider_version)
+            + _pair_frame(self.backend_build_id)
+            + _pair_frame(self.backend_receipt_hash)
+            + _pair_frame(self.target)
+            + _pair_frame(_pair_canonical_caps(self.effective_capabilities))
+            + _pair_frame(self.probe_digest))
+
+    @allow(primitive_api)  # reason: hex SHA-256 digest of canonical receipt text
+    @allow(bare_text_domain)  # reason: returns canonical hex sha256_text digest matching BackendProviderReceipt.hash()
+    pub fn hash() -> text:
+        sha256_text(self.canonical_text())
+
+fn _pairing_canonical_triple(triple: text) -> text:
+    if triple.starts_with("amd64-"):
+        return "x86_64-" + triple.substring(6, triple.byte_len())
+    if triple.starts_with("x64-"):
+        return "x86_64-" + triple.substring(4, triple.byte_len())
+    if triple.starts_with("arm64-"):
+        return "aarch64-" + triple.substring(6, triple.byte_len())
+    triple
+
+fn _pairing_macos_alias(canonical: text) -> text:
+    if canonical == "aarch64-apple-darwin" or canonical == "aarch64-apple-macos":
+        return "aarch64-macos"
+    if canonical == "x86_64-apple-darwin" or canonical == "x86_64-apple-macos":
+        return "x86_64-macos"
+    canonical
+
+fn _pairing_target_arch(target: text) -> text:
+    val lowered = target.trim().lower()
+    if lowered == "" or lowered == "host" or lowered == "native":
+        return ""
+    if lowered == "simpleos" or lowered == "simpleos-x86_64":
+        return "x86_64"
+    val dash = lowered.index_of("-")
+    val arch = if dash >= 0: lowered.substring(0, dash) else: lowered
+    if arch.starts_with("riscv64") or arch.starts_with("rv64"):
+        return "riscv64"
+    if arch.starts_with("riscv32") or arch.starts_with("rv32"):
+        return "riscv32"
+    if arch.starts_with("armv") or arch.starts_with("thumbv"):
+        return "arm"
+    match arch:
+        case "amd64" | "x64" | "x86_64": "x86_64"
+        case "arm64" | "aarch64": "aarch64"
+        case "i386" | "i486" | "i586" | "i686" | "x86": "x86"
+        case "arm": "arm"
+        case _("unrecognized arch selector stays literal"): arch
+
+fn _entry_has_dash(entry: text) -> bool:
+    entry.contains("-")
+
+@allow(primitive_api)  # reason: target selector admission predicate shared across lightweight common checks without heavy backend imports
+pub fn backend_plugin_target_matches_v1(
+    supported_targets: [text], requested_target: text
+) -> bool:
+    val raw = requested_target.trim().lower()
+    if raw == "":
+        return false
+    val want_canon = _pairing_canonical_triple(raw)
+    val want_macos = _pairing_macos_alias(want_canon)
+    val want_arch = _pairing_target_arch(raw)
+    for candidate in supported_targets:
+        val entry = candidate.trim().lower()
+        if entry == "":
+            continue
+        if entry == "*":
+            return true
+        if entry == "host":
+            if raw == "host":
+                return true
+            continue
+        if entry == "native":
+            if raw == "native":
+                return true
+            continue
+        val entry_canon = _pairing_canonical_triple(entry)
+        val entry_macos = _pairing_macos_alias(entry_canon)
+        if entry_canon == want_canon or entry_macos == want_macos:
+            return true
+        if not _entry_has_dash(entry) and want_arch != "":
+            if _pairing_target_arch(entry) == want_arch:
+                return true
+    false
+
+fn _has_output_role(roles: [FrontendOutputRole], target: FrontendOutputRole) -> bool:
+    val target_name = target.name()
+    for role in roles:
+        if role.name() == target_name:
+            return true
+    false
+
+fn _has_capability(caps: [BackendCapability], target: BackendCapability) -> bool:
+    val target_name = target.name()
+    for cap in caps:
+        if cap.name() == target_name:
+            return true
+    false
+
+pub fn backend_domain_ir_capability_from_v1_descriptor(
+    descriptor: BackendPluginDescriptorV1
+) -> BackendDomainIrCapabilityV1:
+    var roles: [FrontendOutputRole] = []
+    if backend_plugin_supports_role(descriptor, BackendRole.InterpreterJit) and
+            backend_plugin_has_capability(descriptor, BackendCapability.JitExecute):
+        if not _has_output_role(roles, FrontendOutputRole.JitExecute):
+            roles.push(FrontendOutputRole.JitExecute)
+    if backend_plugin_supports_role(descriptor, BackendRole.CompilerAot):
+        if backend_plugin_has_capability(descriptor, BackendCapability.ObjectEmit):
+            if not _has_output_role(roles, FrontendOutputRole.CodegenObject):
+                roles.push(FrontendOutputRole.CodegenObject)
+        if backend_plugin_has_capability(descriptor, BackendCapability.SourceEmit):
+            if not _has_output_role(roles, FrontendOutputRole.SourceEmit):
+                roles.push(FrontendOutputRole.SourceEmit)
+        if backend_plugin_has_capability(descriptor, BackendCapability.GpuEmit):
+            if not _has_output_role(roles, FrontendOutputRole.GpuKernelEmit):
+                roles.push(FrontendOutputRole.GpuKernelEmit)
+    var digests: [text] = []
+    if descriptor.mir_abi_digest != "":
+        digests.push(descriptor.mir_abi_digest)
+    BackendDomainIrCapabilityV1(
+        supports_normal_mir: true,
+        normal_mir_digests: digests,
+        retained_ir_routes: [],
+        supported_output_roles: roles)
+
+@allow(primitive_api)  # reason: convenience constructor over canonical frontend metadata fields
+pub fn frontend_output_contract_normal_mir_v1(
+    frontend_provider_id: text,
+    frontend_provider_version: text,
+    profile_id: text,
+    output_role: FrontendOutputRole,
+    mir_abi_digest: text,
+    required_capabilities: [BackendCapability]
+) -> FrontendOutputContractV1:
+    FrontendOutputContractV1(
+        frontend_provider_id: frontend_provider_id,
+        frontend_provider_version: frontend_provider_version,
+        profile_id: profile_id,
+        output_role: output_role,
+        route_kind: OutputIrRouteKind.NormalMir,
+        ir_schema_id: NORMAL_MIR_SCHEMA_ID_V1,
+        ir_schema_version: NORMAL_MIR_SCHEMA_VERSION_V1,
+        ir_schema_digest: mir_abi_digest,
+        required_capabilities: required_capabilities,
+        required_domain_ops: [],
+        requires_environment_probe: false)
+
+@allow(primitive_api)  # reason: convenience constructor for versioned retained-domain-IR contracts
+@allow(bare_bool)  # reason: requires_environment_probe flag directly configures contract probe policy
+@allow(too_many_arguments)  # reason: flat constructor avoids extra intermediate builder struct across common boundary
+pub fn frontend_output_contract_retained_domain_ir_v1(
+    frontend_provider_id: text,
+    frontend_provider_version: text,
+    profile_id: text,
+    output_role: FrontendOutputRole,
+    ir_schema_id: text,
+    ir_schema_version: i64,
+    ir_schema_digest: text,
+    required_capabilities: [BackendCapability],
+    required_domain_ops: [text],
+    requires_environment_probe: bool = false
+) -> FrontendOutputContractV1:
+    FrontendOutputContractV1(
+        frontend_provider_id: frontend_provider_id,
+        frontend_provider_version: frontend_provider_version,
+        profile_id: profile_id,
+        output_role: output_role,
+        route_kind: OutputIrRouteKind.RetainedDomainIr,
+        ir_schema_id: ir_schema_id,
+        ir_schema_version: ir_schema_version,
+        ir_schema_digest: ir_schema_digest,
+        required_capabilities: required_capabilities,
+        required_domain_ops: required_domain_ops,
+        requires_environment_probe: requires_environment_probe)
+
+pub fn target_probe_evidence_unprobed_v1() -> TargetProbeEvidenceV1:
+    TargetProbeEvidenceV1(
+        probed: false,
+        target: "",
+        cpu: "",
+        confirmed_capabilities: [],
+        confirmed_features: [],
+        confirmed_domain_ops: [],
+        probe_digest: "")
+
+# reason: construct attested environment probe evidence from confirmed target/capabilities/ops
+@allow(primitive_api)
+pub fn target_probe_evidence_confirmed_v1(
+    target: text,
+    cpu: text,
+    confirmed_capabilities: [BackendCapability],
+    confirmed_features: [text],
+    confirmed_domain_ops: [text],
+    probe_digest: text
+) -> TargetProbeEvidenceV1:
+    TargetProbeEvidenceV1(
+        probed: true,
+        target: target,
+        cpu: cpu,
+        confirmed_capabilities: confirmed_capabilities,
+        confirmed_features: confirmed_features,
+        confirmed_domain_ops: confirmed_domain_ops,
+        probe_digest: probe_digest)
+
+fn _validate_normal_mir_route_v1(
+    frontend: FrontendOutputContractV1,
+    request: BackendPluginRequestV1,
+    descriptor: BackendPluginDescriptorV1,
+    backend_caps: BackendDomainIrCapabilityV1
+) -> Result<bool, PairAdmissionError>:
+    if not backend_caps.supports_normal_mir:
+        return Err(PairAdmissionError.UnsupportedIrRoute(
+            "backend '" + descriptor.provider_identity + "' does not support normal MIR emission"))
+    if frontend.ir_schema_id != NORMAL_MIR_SCHEMA_ID_V1:
+        return Err(PairAdmissionError.IncompatibleIrSchema(
+            "normal MIR route requires schema_id '" + NORMAL_MIR_SCHEMA_ID_V1
+                + "', got '" + frontend.ir_schema_id + "'"))
+    if frontend.ir_schema_version != NORMAL_MIR_SCHEMA_VERSION_V1:
+        return Err(PairAdmissionError.IncompatibleIrVersion(
+            "normal MIR route requires version 1, got " + frontend.ir_schema_version.to_string()))
+    if frontend.ir_schema_digest == "":
+        return Err(PairAdmissionError.IncompatibleIrSchema(
+            "normal MIR route requires a non-empty MIR ABI digest"))
+    if request.mir_abi_digest != frontend.ir_schema_digest:
+        return Err(PairAdmissionError.IncompatibleIrSchema(
+            "request MIR ABI digest '" + request.mir_abi_digest
+                + "' differs from frontend contract '" + frontend.ir_schema_digest + "'"))
+    if descriptor.mir_abi_digest != frontend.ir_schema_digest:
+        return Err(PairAdmissionError.IncompatibleIrSchema(
+            "backend MIR ABI digest '" + descriptor.mir_abi_digest
+                + "' is incompatible with frontend '" + frontend.ir_schema_digest + "'"))
+    if not backend_caps.normal_mir_digests.contains(frontend.ir_schema_digest):
+        return Err(PairAdmissionError.IncompatibleIrSchema(
+            "backend does not declare normal MIR digest '" + frontend.ir_schema_digest + "'"))
+    Ok(true)
+
+fn _validate_retained_domain_ir_route_v1(
+    frontend: FrontendOutputContractV1,
+    descriptor: BackendPluginDescriptorV1,
+    backend_caps: BackendDomainIrCapabilityV1
+) -> Result<bool, PairAdmissionError>:
+    if frontend.ir_schema_id == "" or frontend.ir_schema_id == NORMAL_MIR_SCHEMA_ID_V1:
+        return Err(PairAdmissionError.IncompatibleIrSchema(
+            "retained domain IR route must declare a domain schema_id distinct from normal MIR"))
+    if frontend.ir_schema_version < 1:
+        return Err(PairAdmissionError.IncompatibleIrVersion(
+            "retained domain IR schema version must be >= 1"))
+    if (frontend.ir_schema_digest == "" or
+            frontend.ir_schema_digest == NORMAL_MIR_ABI_DIGEST_V1 or
+            frontend.ir_schema_digest == PORTABLE_MIR_ABI_DIGEST_CONST_V1):
+        return Err(PairAdmissionError.IncompatibleIrSchema(
+            "retained domain IR cannot reuse a normal/portable MIR ABI digest"))
+    if backend_caps.retained_ir_routes.len() == 0:
+        return Err(PairAdmissionError.UnsupportedIrRoute(
+            "backend '" + descriptor.provider_identity
+                + "' declares no retained domain IR routes for '" + frontend.ir_schema_id + "'"))
+    var matching_schema: RetainedDomainIrRouteV1? = None
+    var saw_version_mismatch = false
+    for route in backend_caps.retained_ir_routes:
+        if route.schema_id == frontend.ir_schema_id:
+            if route.schema_version == frontend.ir_schema_version:
+                matching_schema = Some(route)
+            else:
+                saw_version_mismatch = true
+    val matched = match matching_schema:
+        case Some(value): value
+        case None:
+            if saw_version_mismatch:
+                return Err(PairAdmissionError.IncompatibleIrVersion(
+                    "backend '" + descriptor.provider_identity
+                        + "' does not support version " + frontend.ir_schema_version.to_string()
+                        + " of domain IR '" + frontend.ir_schema_id + "'"))
+            return Err(PairAdmissionError.IncompatibleIrSchema(
+                "backend '" + descriptor.provider_identity
+                    + "' does not support domain IR schema '" + frontend.ir_schema_id + "'"))
+    if matched.schema_digest != frontend.ir_schema_digest:
+        return Err(PairAdmissionError.IncompatibleIrSchema(
+            "domain IR digest '" + frontend.ir_schema_digest
+                + "' differs from provider route '" + matched.schema_digest + "'"))
+    if not _has_output_role(matched.supported_roles, frontend.output_role):
+        return Err(PairAdmissionError.IncompatibleOutputRole(
+            "retained domain IR route '" + matched.schema_id
+                + "' does not support output role '" + frontend.output_role.name() + "'"))
+    for required_op in frontend.required_domain_ops:
+        if not _pair_has_text(matched.supported_ops, required_op):
+            return Err(PairAdmissionError.MissingDomainOp(
+                "domain IR route '" + matched.schema_id
+                    + "' lacks required operation '" + required_op + "'"))
+    Ok(true)
+
+pub fn analyze_lightweight_target_pair_v1(
+    frontend: FrontendOutputContractV1,
+    request: BackendPluginRequestV1,
+    descriptor: BackendPluginDescriptorV1,
+    backend_caps: BackendDomainIrCapabilityV1
+) -> Result<bool, PairAdmissionError>:
+    """Lightweight pre-emission pairing validation without backend emission dependencies."""
+    if frontend.frontend_provider_id == "" or frontend.frontend_provider_version == "" or frontend.profile_id == "":
+        return Err(PairAdmissionError.IncompatibleIrSchema(
+            "frontend output contract requires provider id, version, and profile id"))
+    if request.backend_name == "" or descriptor.provider_identity == "":
+        return Err(PairAdmissionError.WrongProviderIdentity(
+            "both request backend_name and descriptor provider_identity are required"))
+    if descriptor.provider_identity != request.backend_name:
+        return Err(PairAdmissionError.WrongProviderIdentity(
+            "provider identity '" + descriptor.provider_identity
+                + "' does not match requested backend '" + request.backend_name + "'"))
+    if not backend_plugin_target_matches_v1(descriptor.targets, request.target):
+        return Err(PairAdmissionError.UnsupportedTarget(
+            "provider '" + descriptor.provider_identity
+                + "' does not support target '" + request.target + "'"))
+    if not backend_plugin_supports_role(descriptor, frontend.output_role.required_backend_role()):
+        return Err(PairAdmissionError.IncompatibleOutputRole(
+            "provider '" + descriptor.provider_identity
+                + "' does not support required backend role '"
+                + frontend.output_role.required_backend_role().name() + "'"))
+    if not _has_output_role(backend_caps.supported_output_roles, frontend.output_role):
+        return Err(PairAdmissionError.IncompatibleOutputRole(
+            "provider '" + descriptor.provider_identity
+                + "' does not support output role '" + frontend.output_role.name() + "'"))
+    for required_cap in frontend.required_capabilities:
+        if not backend_plugin_has_capability(descriptor, required_cap):
+            return Err(PairAdmissionError.MissingCapability(
+                "provider '" + descriptor.provider_identity
+                    + "' lacks frontend-required capability '" + required_cap.name() + "'"))
+    for required_cap in request.required_capabilities:
+        if not backend_plugin_has_capability(descriptor, required_cap):
+            return Err(PairAdmissionError.MissingCapability(
+                "provider '" + descriptor.provider_identity
+                    + "' lacks request-required capability '" + required_cap.name() + "'"))
+    match frontend.route_kind:
+        case OutputIrRouteKind.NormalMir:
+            _validate_normal_mir_route_v1(frontend, request, descriptor, backend_caps)
+        case OutputIrRouteKind.RetainedDomainIr:
+            _validate_retained_domain_ir_route_v1(frontend, descriptor, backend_caps)
+
+fn _descriptor_with_matched_target_for_admission(
+    descriptor: BackendPluginDescriptorV1,
+    requested_target: text
+) -> BackendPluginDescriptorV1:
+    if backend_plugin_supports_target(descriptor, requested_target):
+        return descriptor
+    # For unattested V1/port descriptors that list "*" or an arch selector like
+    # "x86_64", retain the matched selector and add the resolved request target
+    # so admit_backend_plugin_descriptor runs all ABI/vtable/capability checks.
+    var can_project = false
+    match descriptor.attestation.kind:
+        case BackendCapabilityAttestationKindV2.Unknown:
+            can_project = true
+        case _("attested descriptor preserves its exact signed target list"):
+            can_project = false
+    if not can_project:
+        return descriptor
+    var expanded_targets = [entry for entry in descriptor.targets]
+    expanded_targets.push(requested_target)
+    BackendPluginDescriptorV1(
+        descriptor.abi_version,
+        descriptor.descriptor_size,
+        descriptor.provider_identity,
+        descriptor.provider_version,
+        descriptor.build_id,
+        descriptor.mir_abi_digest,
+        descriptor.roles,
+        expanded_targets,
+        descriptor.capabilities,
+        descriptor.vtable,
+        descriptor.attestation)
+
+fn _pair_error_from_backend_plugin_error(error: BackendPluginError) -> PairAdmissionError:
+    match error:
+        case BackendPluginError.TargetUnsupported(detail):
+            PairAdmissionError.UnsupportedTarget(detail)
+        case BackendPluginError.CapabilityMismatch(detail):
+            PairAdmissionError.MissingCapability(detail)
+        case BackendPluginError.MirDigestMismatch(detail):
+            PairAdmissionError.IncompatibleIrSchema(detail)
+        case BackendPluginError.RoleUnsupported(detail):
+            PairAdmissionError.IncompatibleOutputRole(detail)
+        case _("remaining BackendPluginError variants map directly into BackendRejected"):
+            PairAdmissionError.BackendRejected(error)
+
+fn _collect_effective_capabilities(
+    frontend: FrontendOutputContractV1,
+    request: BackendPluginRequestV1
+) -> [BackendCapability]:
+    var out: [BackendCapability] = []
+    for cap in frontend.required_capabilities:
+        if not _has_capability(out, cap):
+            out.push(cap)
+    for cap in request.required_capabilities:
+        if not _has_capability(out, cap):
+            out.push(cap)
+    out
+
+@allow(primitive_api)  # reason: admission_origin is a canonical provenance tag ("static-builtin", "static-port-v1", "dynamic-v1", "dynamic-descriptor-v2")
+pub fn admit_frontend_backend_pair_v1(
+    frontend: FrontendOutputContractV1,
+    request: BackendPluginRequestV1,
+    descriptor: BackendPluginDescriptorV1,
+    backend_caps: BackendDomainIrCapabilityV1,
+    probe: TargetProbeEvidenceV1,
+    admission_origin: text,
+    mode: PairAdmissionMode = PairAdmissionMode.RequireFinal
+) -> Result<FrontendBackendPairReceiptV1, PairAdmissionError>:
+    val _pair_ok = analyze_lightweight_target_pair_v1(frontend, request, descriptor, backend_caps)?
+    val effective_descriptor = _descriptor_with_matched_target_for_admission(
+        descriptor, request.target)
+    val backend_receipt = match admit_backend_plugin_descriptor(request, effective_descriptor):
+        case Ok(value): value
+        case Err(error): return Err(_pair_error_from_backend_plugin_error(error))
+    var stage = PairAdmissionStage.Final
+    var probe_digest = "unprobed"
+    if probe.probed:
+        if not backend_plugin_target_matches_v1([probe.target], request.target):
+            return Err(PairAdmissionError.UnsupportedTarget(
+                "probe target '" + probe.target
+                    + "' does not match request target '" + request.target + "'"))
+        for required_cap in frontend.required_capabilities:
+            if not _has_capability(probe.confirmed_capabilities, required_cap):
+                return Err(PairAdmissionError.MissingCapability(
+                    "target probe did not confirm required capability '" + required_cap.name() + "'"))
+        for required_op in frontend.required_domain_ops:
+            if not _pair_has_text(probe.confirmed_domain_ops, required_op):
+                return Err(PairAdmissionError.MissingDomainOp(
+                    "target probe did not confirm domain operation '" + required_op + "'"))
+        for requested_feat in request.features:
+            if not _pair_has_text(probe.confirmed_features, requested_feat):
+                return Err(PairAdmissionError.MissingCapability(
+                    "target probe did not confirm CPU feature '" + requested_feat + "'"))
+        if probe.probe_digest == "":
+            return Err(PairAdmissionError.ProbeRequired(
+                "confirmed target probe evidence requires a non-empty probe_digest"))
+        probe_digest = probe.probe_digest
+    elif frontend.requires_environment_probe:
+        match mode:
+            case PairAdmissionMode.RequireFinal:
+                return Err(PairAdmissionError.ProbeRequired(
+                    "final pair admission for '" + frontend.profile_id
+                        + "' requires target probe evidence"))
+            case PairAdmissionMode.AllowProvisional:
+                stage = PairAdmissionStage.Provisional
+                probe_digest = "pending-probe"
+    val origin = if admission_origin == "": "unknown" else: admission_origin
+    Ok(FrontendBackendPairReceiptV1(
+        schema_version: PAIR_RECEIPT_SCHEMA_VERSION_V1,
+        stage: stage,
+        admission_origin: origin,
+        frontend_provider_id: frontend.frontend_provider_id,
+        frontend_provider_version: frontend.frontend_provider_version,
+        profile_id: frontend.profile_id,
+        output_role: frontend.output_role,
+        route_kind: frontend.route_kind,
+        ir_schema_id: frontend.ir_schema_id,
+        ir_schema_version: frontend.ir_schema_version,
+        ir_schema_digest: frontend.ir_schema_digest,
+        backend_provider_identity: descriptor.provider_identity,
+        backend_provider_version: descriptor.provider_version,
+        backend_build_id: descriptor.build_id,
+        backend_receipt_hash: backend_receipt.hash(),
+        target: request.target,
+        effective_capabilities: _collect_effective_capabilities(frontend, request),
+        probe_digest: probe_digest))
+
+@allow(primitive_api)  # reason: expected_backend_identity and target are canonical selector strings checked pre-emission
+pub fn verify_pair_receipt_pre_emission_v1(
+    receipt: FrontendBackendPairReceiptV1,
+    frontend: FrontendOutputContractV1,
+    expected_backend_identity: text,
+    target: text
+) -> Result<bool, PairAdmissionError>:
+    if receipt.schema_version != PAIR_RECEIPT_SCHEMA_VERSION_V1:
+        return Err(PairAdmissionError.IncompatibleIrVersion(
+            "unsupported pair receipt schema version " + receipt.schema_version.to_string()))
+    match receipt.stage:
+        case PairAdmissionStage.Provisional:
+            return Err(PairAdmissionError.ProbeRequired(
+                "provisional pair receipt cannot authorize backend emission"))
+        case PairAdmissionStage.Final:
+            val _stage_final_ok = true
+    if receipt.backend_provider_identity != expected_backend_identity:
+        return Err(PairAdmissionError.WrongProviderIdentity(
+            "pair receipt binds backend '" + receipt.backend_provider_identity
+                + "', not '" + expected_backend_identity + "'"))
+    if not backend_plugin_target_matches_v1([receipt.target], target):
+        return Err(PairAdmissionError.UnsupportedTarget(
+            "pair receipt target '" + receipt.target
+                + "' does not admit '" + target + "'"))
+    if receipt.output_role.name() != frontend.output_role.name():
+        return Err(PairAdmissionError.IncompatibleOutputRole(
+            "pair receipt output role '" + receipt.output_role.name()
+                + "' differs from '" + frontend.output_role.name() + "'"))
+    if receipt.route_kind.name() != frontend.route_kind.name():
+        return Err(PairAdmissionError.UnsupportedIrRoute(
+            "pair receipt IR route '" + receipt.route_kind.name()
+                + "' differs from '" + frontend.route_kind.name() + "'"))
+    if receipt.ir_schema_id != frontend.ir_schema_id or receipt.ir_schema_digest != frontend.ir_schema_digest:
+        return Err(PairAdmissionError.IncompatibleIrSchema(
+            "pair receipt IR schema '" + receipt.ir_schema_id + ":" + receipt.ir_schema_digest
+                + "' differs from '" + frontend.ir_schema_id + ":" + frontend.ir_schema_digest + "'"))
+    if receipt.ir_schema_version != frontend.ir_schema_version:
+        return Err(PairAdmissionError.IncompatibleIrVersion(
+            "pair receipt IR version " + receipt.ir_schema_version.to_string()
+                + " differs from " + frontend.ir_schema_version.to_string()))
+    for cap in frontend.required_capabilities:
+        if not _has_capability(receipt.effective_capabilities, cap):
+            return Err(PairAdmissionError.MissingCapability(
+                "pair receipt lacks required capability '" + cap.name() + "'"))
+    Ok(true)

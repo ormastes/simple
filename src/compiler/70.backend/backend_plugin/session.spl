@@ -6,6 +6,9 @@
 
 use compiler.common.backend_plugin.model.{BackendPluginDescriptorV1, BackendPluginRequestV1}
 use compiler.common.backend_plugin.receipt.{BackendProviderReceipt}
+use compiler.common.backend_plugin.pairing.{
+    FrontendBackendPairReceiptV1, OutputIrRouteKind, PairAdmissionStage
+}
 use compiler.mir.mir_instructions.{MirModule}
 use compiler.backend.backend.backend_types.{
     BackendKind, CodegenTarget, CompiledModule, CompileError,
@@ -32,6 +35,8 @@ class BackendSession:
     handle: i64
     closed: bool
     close_count: i64
+    cancelled: bool = false
+    pair_receipt: FrontendBackendPairReceiptV1? = None
 
     static fn admitted(
         descriptor: BackendPluginDescriptorV1,
@@ -41,7 +46,18 @@ class BackendSession:
         handle: i64
     ) -> BackendSession:
         BackendSession(descriptor, request, receipt, Some(adapter), None,
-            handle, false, 0)
+            handle, false, 0, false, None)
+
+    static fn admitted_paired(
+        descriptor: BackendPluginDescriptorV1,
+        request: BackendPluginRequestV1,
+        receipt: BackendProviderReceipt,
+        pair_receipt: FrontendBackendPairReceiptV1,
+        adapter: BuiltinBackendCompileAdapter,
+        handle: i64
+    ) -> BackendSession:
+        BackendSession(descriptor, request, receipt, Some(adapter), None,
+            handle, false, 0, false, Some(pair_receipt))
 
     static fn dynamic_admitted(
         descriptor: BackendPluginDescriptorV1,
@@ -51,7 +67,18 @@ class BackendSession:
         handle: i64
     ) -> BackendSession:
         BackendSession(descriptor, request, receipt, None, Some(adapter),
-            handle, false, 0)
+            handle, false, 0, false, None)
+
+    static fn dynamic_admitted_paired(
+        descriptor: BackendPluginDescriptorV1,
+        request: BackendPluginRequestV1,
+        receipt: BackendProviderReceipt,
+        pair_receipt: FrontendBackendPairReceiptV1,
+        adapter: DynamicBackendAdapter,
+        handle: i64
+    ) -> BackendSession:
+        BackendSession(descriptor, request, receipt, None, Some(adapter),
+            handle, false, 0, false, Some(pair_receipt))
 
     fn provider_name() -> text:
         self.descriptor.provider_identity
@@ -76,19 +103,41 @@ class BackendSession:
         backend_target_list_supports_v1(self.descriptor.targets, target.to_text())
 
     fn is_open() -> bool:
-        if self.closed:
+        if self.closed or self.cancelled:
             return false
         if val dynamic = self.dynamic_adapter:
             return not dynamic.closed and dynamic.lease.is_open()
         true
 
+    me cancel() -> bool:
+        self.cancelled = true
+        true
+
+    fn is_cancelled() -> bool:
+        self.cancelled
+
+    fn has_pair_receipt() -> bool:
+        self.pair_receipt.is_some()
+
+    fn _pre_emission_error(requires_normal_mir: bool) -> text:
+        if self.closed:
+            return "backend session is closed"
+        if self.cancelled:
+            return "backend session is cancelled"
+        if val pair = self.pair_receipt:
+            if pair.stage.name() != PairAdmissionStage.Final.name():
+                return "pair admission is not final"
+            if pair.backend_provider_identity != self.descriptor.provider_identity:
+                return "pair receipt provider identity mismatch"
+            if requires_normal_mir and pair.route_kind.name() != OutputIrRouteKind.NormalMir.name():
+                return "pair receipt is not admitted for normal MIR emission"
+        ""
+
     fn compile_module(module: MirModule) -> Result<CodegenOutput, CompileError>:
         """Compile through the retained admitted provider, never a fallback."""
-        if self.closed:
-            return Err(compileerror_backend_error(
-                BackendKind.Compiler,
-                "backend session is closed"
-            ))
+        val guard_err = self._pre_emission_error(true)
+        if guard_err != "":
+            return Err(compileerror_backend_error(BackendKind.Compiler, guard_err))
         if val dynamic = self.dynamic_adapter:
             return dynamic.compile_module(module)
         if val builtin = self.adapter:
@@ -98,8 +147,14 @@ class BackendSession:
             "backend session has no compile adapter"))
 
     fn compile_vhdl_catalog(catalog: VhdlCatalogRequestV1) -> Result<CodegenOutput, CompileError>:
-        if self.closed:
-            return Err(compileerror_backend_error(BackendKind.Compiler, "backend session is closed"))
+        val guard_err = self._pre_emission_error(false)
+        if guard_err != "":
+            return Err(compileerror_backend_error(BackendKind.Compiler, guard_err))
+        if val pair = self.pair_receipt:
+            if pair.route_kind.name() == OutputIrRouteKind.RetainedDomainIr.name():
+                if pair.ir_schema_id != "simple.hwir.vhdl_catalog" or pair.ir_schema_version != 1:
+                    return Err(compileerror_backend_error(BackendKind.Vhdl,
+                        "pair receipt retained domain IR schema is incompatible with VHDL catalog"))
         if val dynamic = self.dynamic_adapter:
             return dynamic.compile_vhdl_catalog(catalog)
         Err(compileerror_backend_error(BackendKind.Compiler,
@@ -107,9 +162,9 @@ class BackendSession:
 
     fn compile_module_batch(modules: [MirModule]) -> Result<[CodegenOutput], CompileError>:
         """Compile a module batch through one admitted retained session."""
-        if self.closed:
-            return Err(compileerror_backend_error(
-                BackendKind.Compiler, "backend session is closed"))
+        val guard_err = self._pre_emission_error(true)
+        if guard_err != "":
+            return Err(compileerror_backend_error(BackendKind.Compiler, guard_err))
         if val dynamic = self.dynamic_adapter:
             return dynamic.compile_module_batch(modules)
         var outputs: [CodegenOutput] = []
@@ -127,11 +182,9 @@ class BackendSession:
         storage_bindings: [MirStorageViewSiteBindingV1]
     ) -> Result<CompiledModule, CompileError>:
         """Compile one prepared AOT input through this admitted provider."""
-        if self.closed:
-            return Err(compileerror_backend_error(
-                BackendKind.Compiler,
-                "backend session is closed"
-            ))
+        val guard_err = self._pre_emission_error(true)
+        if guard_err != "":
+            return Err(compileerror_backend_error(BackendKind.Compiler, guard_err))
         if val dynamic = self.dynamic_adapter:
             return dynamic.compile_aot_module(
                 module, is_release, opt_level, target_cpu, storage_bindings)
@@ -147,8 +200,9 @@ class BackendSession:
         storage_bindings: [MirStorageViewSiteBindingV1], object_path: text,
         diagnostic_path: text
     ) -> i64:
-        if self.closed:
-            backend_aot_write_diagnostic(diagnostic_path, "backend session is closed")
+        val guard_err = self._pre_emission_error(true)
+        if guard_err != "":
+            backend_aot_write_diagnostic(diagnostic_path, guard_err)
             return 1
         if val dynamic = self.dynamic_adapter:
             return dynamic.compile_aot_into_path(
