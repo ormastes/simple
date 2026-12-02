@@ -51,3 +51,24 @@ This is executable semantic acceptance for the plan's section 3. It does not
 claim timing, peak memory, native-code provenance, or unavailable-platform
 success. Actual target-specific failing-output redirection, maximum argument
 lengths, lifecycle measurements and cross-target qualification remain deferred.
+
+## Named lifecycle measurement
+
+Use the shared direct-launch controller for each independently built native
+artifact, after verifying the fixture contract:
+
+```sh
+python3 scripts/check/lib/startup_process_measure.py --runs 30 --timeout 10 --format lifecycle-samples --stdout-hex 48656c6c6f20576f726c640a --stderr-hex "" -- /absolute/path/minimal_app_m10
+```
+
+Each elapsed sample validates exact stdout, stderr and exit status. Memory
+is collected in a separate run with the same contract. Windows reports
+`peak_working_set_bytes` and `peak_pagefile_usage_bytes` from the retained
+child handle; these are distinct counters, not both resident RAM. Linux
+reports `peak_lifecycle_rss_kib` from GNU time, which can include an
+inherited accounting floor and must not be presented as an exact small
+image resident peak. A failed, zero or unavailable counter is explicitly
+unavailable; partial Windows observations preserve the available counter
+without claiming a complete measurement. Legacy `samples` output is
+unchanged. Keep artifact identity, producer, sample count, OS and cold/warm
+state with the measured receipt.

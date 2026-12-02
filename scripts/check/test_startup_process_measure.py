@@ -2,6 +2,7 @@
 """Executable controls for direct startup sample admission."""
 
 import os
+import signal
 import shutil
 import time
 from pathlib import Path
@@ -97,6 +98,91 @@ class StartupProcessMeasureTests(unittest.TestCase):
         rss = tokens["max_rss_kb"]
         self.assertTrue(rss == "unavailable" or int(rss) > 0)
 
+
+    def test_named_lifecycle_metrics_require_actual_child_observation(self):
+        child = "import sys; b=bytearray(8*1024*1024); b[::4096]=b'x'*2048; sys.stdout.buffer.write(b'ok')"
+        result = self.python_child(child, [
+            "--format", "lifecycle-samples", "--stdout-hex", "6f6b", "--stderr-hex", "",
+        ])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        tokens = dict(field.split("=", 1) for field in result.stdout.split())
+        self.assertEqual(tokens["sample"], "1")
+        self.assertGreater(float(tokens["elapsed_s"]), 0)
+        if os.name == "nt":
+            self.assertEqual(tokens["memory_status"], "valid")
+            self.assertEqual(tokens["memory_collector"], "windows-GetProcessMemoryInfo")
+            self.assertGreater(int(tokens["peak_working_set_bytes"]), 0)
+            self.assertGreater(int(tokens["peak_pagefile_usage_bytes"]), 0)
+            self.assertEqual(tokens["peak_lifecycle_rss_kib"], "unavailable")
+        elif sys.platform.startswith("linux") and os.access("/usr/bin/time", os.X_OK):
+            self.assertEqual(tokens["memory_status"], "valid")
+            self.assertEqual(tokens["memory_collector"], "gnu-time-child-lifecycle")
+            self.assertGreater(int(tokens["peak_lifecycle_rss_kib"]), 0)
+            self.assertEqual(tokens["peak_working_set_bytes"], "unavailable")
+        else:
+            self.assertEqual(tokens["memory_status"], "unavailable")
+
+    def test_named_lifecycle_memory_separate_run_requires_output_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = str(Path(directory) / "first-run")
+            child = ("from pathlib import Path; import sys; p=Path(sys.argv[1]); "
+                     "sys.stdout.buffer.write(b'bad' if p.exists() else b'good'); p.touch()")
+            result = self.python_child(child, [
+                "--format", "lifecycle-samples", "--stdout-hex", "676f6f64",
+            ], [marker])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        tokens = dict(field.split("=", 1) for field in result.stdout.split())
+        self.assertEqual(tokens["memory_status"], "unavailable")
+        for metric in ("peak_working_set_bytes", "peak_pagefile_usage_bytes", "peak_lifecycle_rss_kib"):
+            self.assertEqual(tokens[metric], "unavailable")
+
+    def test_windows_failed_zero_and_partial_counters_are_not_success(self):
+        # Exercise the formatter with explicit counter observations; the positive
+        # control above uses the real platform API, not this failure-control seam.
+        sys.path.insert(0, str(CONTROLLER.parent))
+        from startup_process_measure import windows_counter_observation
+        for counters in (None, (0, 0)):
+            observed = windows_counter_observation(counters)
+            self.assertEqual(observed["memory_status"], "unavailable")
+            self.assertEqual(observed["peak_working_set_bytes"], "unavailable")
+            self.assertEqual(observed["peak_pagefile_usage_bytes"], "unavailable")
+        observed = windows_counter_observation((4096, 0))
+        self.assertEqual(observed["memory_status"], "partial")
+        self.assertEqual(observed["peak_working_set_bytes"], 4096)
+        self.assertEqual(observed["peak_pagefile_usage_bytes"], "unavailable")
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows inherited std handles")
+    def test_windows_memory_timeout_does_not_wait_for_inherited_output_handles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "first-run"
+            pid_file = Path(directory) / "descendant-pid"
+            child = (
+                "from pathlib import Path\n"
+                "import subprocess,sys,time\n"
+                "marker=Path(sys.argv[1]); pid_file=Path(sys.argv[2])\n"
+                "if not marker.exists():\n"
+                "    marker.touch(); sys.stdout.buffer.write(b'good'); sys.stdout.flush()\n"
+                "else:\n"
+                "    descendant=subprocess.Popen([sys.executable,'-c','import time;time.sleep(90)'])\n"
+                "    pid_file.write_text(str(descendant.pid))\n"
+                "    time.sleep(90)\n"
+            )
+            try:
+                result = subprocess.run([
+                    sys.executable, str(CONTROLLER), "--format", "lifecycle-samples",
+                    "--timeout", "15", "--stdout-hex", "676f6f64", "--stderr-hex", "",
+                    "--", sys.executable, "-c", child, str(marker), str(pid_file),
+                ], capture_output=True, text=True, timeout=45)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(pid_file.exists(), "memory-only descendant was never started")
+                self.assertIn("memory_status=unavailable", result.stdout)
+            finally:
+                # This is the exact descendant that the controlled fixture created.
+                if pid_file.exists():
+                    try:
+                        os.kill(int(pid_file.read_text()), signal.SIGTERM)
+                    except OSError:
+                        pass
 
     @unittest.skipUnless(os.name == "posix" and os.access("/usr/bin/time", os.X_OK), "requires POSIX GNU time")
     def test_rss_requires_the_separate_run_to_match_output(self):
