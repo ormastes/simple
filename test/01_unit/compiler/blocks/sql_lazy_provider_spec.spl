@@ -1,0 +1,88 @@
+# Purpose: M3 lazy SQL provider loading - ordinary block registry construction
+# recognizes `"sql"` via `LazySqlBlock` without eagerly importing
+# `builtin_blocks_sql.spl` (or its `sql_query_profile` / `sql_parser` closure).
+#
+# Seed limitation: `doc/08_tracking/bug/seed_use_lazy_loads_eagerly_2026-11-29.md`
+# records that while the Rust seed interpreter lane defers `use lazy` until
+# first use (matching the pure-Simple interpreter), the Rust seed's JIT, compile,
+# and native-build lanes still flatten the entire import closure eagerly at load
+# time. This spec pins both the static import-boundary contract and the runtime
+# behavior of `LazySqlBlock` through `default_block_registry()`.
+
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{file_read}
+use compiler.blocks.default_composition.{default_block_registry}
+use compiler.blocks.definition.{BlockDefinition}
+use compiler.blocks.context.{BlockContext}
+use compiler.frontend.block_types.{LexerMode}
+use compiler.common.diagnostics.span.{Span}
+
+fn sql_ctx() -> BlockContext:
+    BlockContext(source: "x", block_kind: "sql", span: Span.empty(), payload_span: Span.empty())
+
+fn has_non_comment_line_containing(src: text, needle: text) -> bool:
+    for raw in src.split("\n"):
+        val line = raw.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        if line.contains(needle):
+            return true
+    false
+
+describe "M3 lazy SQL provider loading":
+    it "default_composition imports SqlBlockDef via use lazy and registers LazySqlBlock":
+        val src = file_read("src/compiler/15.blocks/blocks/default_composition.spl")
+        expect(src.len()).to_be_greater_than(0)
+        expect(src).to_contain("use lazy compiler.blocks.builtin_blocks_sql.\{SqlBlockDef}")
+        expect(has_non_comment_line_containing(src, "use compiler.blocks.builtin_blocks_sql")).to_equal(false)
+        expect(src).to_contain("struct LazySqlBlock:")
+        expect(src).to_contain("LazySqlBlock.new()")
+        expect(src).to_contain("fn kind() -> text:")
+
+    it "builtin_blocks_data does not define SqlBlockDef or import sql_query_profile":
+        val src = file_read("src/compiler/15.blocks/blocks/builtin_blocks_data.spl")
+        expect(src.len()).to_be_greater_than(0)
+        expect(has_non_comment_line_containing(src, "SqlBlockDef")).to_equal(false)
+        expect(has_non_comment_line_containing(src, "sql_query_profile")).to_equal(false)
+        expect(has_non_comment_line_containing(src, "builtin_blocks_sql")).to_equal(false)
+
+    it "15.blocks re-export surfaces do not eagerly pull SqlBlockDef or builtin_blocks_sql":
+        val surfaces = [
+            "src/compiler/15.blocks/__init__.spl",
+            "src/compiler/15.blocks/blocks.spl",
+            "src/compiler/15.blocks/blocks/builtin.spl",
+            "src/compiler/15.blocks/blocks/builtin_blocks_defs.spl",
+            "src/compiler/15.blocks/blocks/mod.spl"
+        ]
+        for path in surfaces:
+            val src = file_read(path)
+            expect(src.len()).to_be_greater_than(0)
+            expect(has_non_comment_line_containing(src, "SqlBlockDef")).to_equal(false)
+            expect(has_non_comment_line_containing(src, "builtin_blocks_sql")).to_equal(false)
+
+    it "source_inventory.lock records builtin_blocks_sql.spl":
+        val lock = file_read("src/compiler/source_inventory.lock")
+        expect(lock.len()).to_be_greater_than(0)
+        expect(lock).to_contain("15.blocks/blocks/builtin_blocks_sql.spl")
+
+    it "default_block_registry recognizes sql keyword via LazySqlBlock":
+        val reg = default_block_registry()
+        expect(reg.is_block_keyword("sql")).to_equal(true)
+        match reg.lookup("sql"):
+            case Some(blk):
+                expect(blk.kind()).to_equal("sql")
+            case None:
+                expect("missing sql block").to_equal("registered")
+
+    it "LazySqlBlock delegates parse_payload and metadata on first real SQL use":
+        val reg = default_block_registry()
+        match reg.lookup("sql"):
+            case Some(blk):
+                expect(blk.lexer_mode() == LexerMode.Raw).to_equal(true)
+                expect(blk.description()).to_contain("SQL")
+                expect(blk.parse_payload("SELECT a FROM t WHERE id = $1", sql_ctx()).is_ok()).to_equal(true)
+                expect(blk.parse_payload("SELECT 'abc FROM t", sql_ctx()).is_err()).to_equal(true)
+                expect(blk.highlight("SELECT a FROM t").len()).to_be_greater_than(0)
+                expect(blk.completions("", 0).len()).to_be_greater_than(0)
+            case None:
+                expect("missing sql block").to_equal("registered")

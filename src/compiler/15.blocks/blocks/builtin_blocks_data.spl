@@ -1,14 +1,13 @@
-use compiler.blocks.unicode_classification_v17.{block_text_is_alphabetic_v17, block_text_is_alphanumeric_v17, block_text_is_whitespace_v17, block_text_is_digit_v17}
 use compiler.blocks.definition.{HoverInfo, SignatureHelp, block_default_lex_v1, block_default_skip_policy_v1, block_default_highlight_v1, block_default_completions_v1, block_default_hover_v1, block_default_signature_help_v1, block_default_validate_v1, block_default_eval_const_v1, block_default_result_type_v1, block_default_outline_kind_v1, block_default_examples_v1}
 # Builtin Data Block Definitions
 #
 # Data-format block types:
-# - SQL blocks (sql{...}): SQL query parsing
+# - (SQL block moved to builtin_blocks_sql.spl)
 # - Regex blocks (re{...}): Regular expression patterns
 # - JSON blocks (json{...}): JSON parsing
 
 use compiler.blocks.definition.{BlockDefinition}
-use compiler.blocks.value.{BlockValue, SqlQuery, SqlKind, SqlParam, RegexPattern}
+use compiler.blocks.value.{BlockValue, RegexPattern}
 use compiler.frontend.block_types.{LexerMode, SyntaxFeatures, PreLexInfo, BlockSkipPolicy, BlockOutlineInfo, BlockToken, BlockTokenKind, TextSpan}
 use compiler.blocks.context.{BlockContext, BlockError}
 use compiler.blocks.definition.{ConstValue}
@@ -19,186 +18,8 @@ use compiler.blocks.definition.{ConstValue}
 # `[hir-callable-dep-origin-unresolved] owner=compiler.blocks.builtin_blocks_data`
 # and then as hard `unresolved type:`/`unresolved name:` errors against
 # importing modules (Stage 3 log, 2026-08-24).
-use compiler.blocks.definition.{BlockExample, HighlightToken, HighlightKind, Completion, CompletionKind, BlockType}
-use compiler.blocks.builtin_blocks_helpers.{sql_keywords, validate_regex, parse_json, json_to_const}
-use compiler.blocks.sql_query_profile.{sql_query_profile}
-
-# ============================================================================
-# SQL Block (sql{})
-# ============================================================================
-
-struct SqlBlockDef:
-    r"""SQL query block: write SQL queries.
-
-    Features:
-    - Raw text capture
-    - SQL syntax highlighting
-    - Parameter placeholders ($1, :name)
-    - Query validation
-
-    Example:
-        val users = sql{ SELECT * FROM users WHERE age > 18 }
-        val result = sql{ INSERT INTO logs (msg) VALUES ($1) }
-    """
-
-pub fn sql_block_def_new() -> SqlBlockDef:
-    SqlBlockDef()
-
-impl SqlBlockDef:
-    static fn new() -> SqlBlockDef:
-        SqlBlockDef()
-
-impl BlockDefinition for SqlBlockDef:
-    fn kind() -> text:
-        "sql"
-
-    fn parse_payload(payload: text, ctx: BlockContext) -> Result<BlockValue, BlockError>:
-        val trimmed = payload.trim()
-        if trimmed.is_empty():
-            return Err(BlockError.parse("Empty SQL query"))
-
-        # Parse SQL query
-        val profile = sql_query_profile(trimmed, "block", "")
-        if profile.diagnostics.len() > 0:
-            return Err(BlockError.parse(profile.diagnostics[0]))
-        val query = profile.query
-        Ok(BlockValue.Sql(query))
-
-    fn lexer_mode() -> LexerMode:
-        LexerMode.Raw
-
-    fn syntax_features() -> SyntaxFeatures:
-        SyntaxFeatures.default()
-
-    fn description() -> text:
-        "SQL query with parameter support"
-
-    fn examples() -> [BlockExample]:
-        [
-            BlockExample(
-                code: "sql\{ SELECT * FROM users }",
-                description: "Simple select",
-                has_output: false,
-                output: ""
-            ),
-            BlockExample(
-                code: "sql\{ SELECT name, age FROM users WHERE id = $1 }",
-                description: "Parameterized query",
-                has_output: false,
-                output: ""
-            ),
-            BlockExample(
-                code: "sql\{\n    INSERT INTO users (name, email)\n    VALUES ($1, $2)\n    RETURNING id\n}",
-                description: "Insert with returning",
-                has_output: false,
-                output: ""
-            )
-        ]
-
-    fn validate(value: BlockValue, ctx: BlockContext) -> [BlockError]:
-        match value:
-            case Sql(query):
-                var errors: [BlockError] = []
-                # Check for SQL injection patterns
-                val raw = query.raw.lower()
-                if "'; --" in raw or "1=1" in raw:
-                    errors = errors.push(
-                        BlockError.validation("Potential SQL injection pattern")
-                            .with_note("Use parameterized queries instead")
-                    )
-                errors
-            case _:
-                []
-
-    fn highlight(payload: text) -> [HighlightToken]:
-        var tokens: [HighlightToken] = []
-        val keywords = sql_keywords()
-
-        # Simple word-based highlighting
-        var i = 0
-        while i < payload.len():
-            # Skip whitespace
-            while i < payload.len() and block_text_is_whitespace_v17(payload[i]):
-                i = i + 1
-
-            if i >= payload.len():
-                break
-
-            # String literals
-            if payload[i] == '\'':
-                val start = i
-                i = i + 1
-                while i < payload.len() and payload[i] != '\'':
-                    i = i + 1
-                tokens = tokens.push(HighlightToken(
-                    start: start,
-                    end: i + 1,
-                    kind: HighlightKind.String
-                ))
-                i = i + 1
-                continue
-
-            # Parameters ($1, :name)
-            if payload[i] == '$' or payload[i] == ':':
-                val start = i
-                i = i + 1
-                while i < payload.len() and (block_text_is_alphanumeric_v17(payload[i]) or payload[i] == '_'):
-                    i = i + 1
-                tokens = tokens.push(HighlightToken(
-                    start: start,
-                    end: i,
-                    kind: HighlightKind.Variable
-                ))
-                continue
-
-            # Numbers
-            if block_text_is_digit_v17(payload[i]):
-                val start = i
-                while i < payload.len() and (block_text_is_digit_v17(payload[i]) or payload[i] == '.'):
-                    i = i + 1
-                tokens = tokens.push(HighlightToken(
-                    start: start,
-                    end: i,
-                    kind: HighlightKind.Number
-                ))
-                continue
-
-            # Words (check for keywords)
-            if block_text_is_alphabetic_v17(payload[i]):
-                val start = i
-                while i < payload.len() and (block_text_is_alphanumeric_v17(payload[i]) or payload[i] == '_'):
-                    i = i + 1
-                val word = payload[start:i].upper()
-                if word in keywords:
-                    tokens = tokens.push(HighlightToken(
-                        start: start,
-                        end: i,
-                        kind: HighlightKind.Keyword
-                    ))
-                continue
-
-            # Operators
-            if payload[i] == '=' or payload[i] == '<' or payload[i] == '>' or payload[i] == '*':
-                tokens = tokens.push(HighlightToken(
-                    start: i,
-                    end: i + 1,
-                    kind: HighlightKind.Operator
-                ))
-
-            i = i + 1
-
-        tokens
-
-    fn completions(payload: text, cursor: i64) -> [Completion]:
-        # Basic SQL completions
-        [
-            Completion(label: "SELECT" + "", kind: CompletionKind.Keyword, has_detail: true, detail: "Query data" + "", has_insert_text: true, insert_text: "SELECT " + "", has_documentation: true, documentation: "Select columns from a table" + ""),
-            Completion(label: "FROM" + "", kind: CompletionKind.Keyword, has_detail: true, detail: "Specify table" + "", has_insert_text: true, insert_text: "FROM " + "", has_documentation: false, documentation: ""),
-            Completion(label: "WHERE" + "", kind: CompletionKind.Keyword, has_detail: true, detail: "Filter results" + "", has_insert_text: true, insert_text: "WHERE " + "", has_documentation: false, documentation: ""),
-            Completion(label: "INSERT INTO" + "", kind: CompletionKind.Snippet, has_detail: true, detail: "Insert data" + "", has_insert_text: true, insert_text: "INSERT INTO $\{1:table} ($\{2:columns}) VALUES ($\{3:values})", has_documentation: false, documentation: ""),
-            Completion(label: "UPDATE" + "", kind: CompletionKind.Keyword, has_detail: true, detail: "Update data" + "", has_insert_text: true, insert_text: "UPDATE " + "", has_documentation: false, documentation: ""),
-            Completion(label: "DELETE FROM" + "", kind: CompletionKind.Snippet, has_detail: true, detail: "Delete data" + "", has_insert_text: true, insert_text: "DELETE FROM $\{1:table} WHERE $\{2:condition}", has_documentation: false, documentation: "")
-        ]
+use compiler.blocks.definition.{BlockExample, HighlightToken, HighlightKind, BlockType}
+use compiler.blocks.builtin_blocks_helpers.{validate_regex, parse_json, json_to_const}
 
 # ============================================================================
 # Regex Block (re{})
