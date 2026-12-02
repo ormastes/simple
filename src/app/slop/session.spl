@@ -8,6 +8,8 @@ use app.slop.evidence.{slop_evidence_text}
 use app.slop.source.{slop_source_slice}
 use app.slop.projection.{SlopAlias, slop_aliases, slop_draw_edges}
 use app.slop.view.{slop_build_tree}
+use app.slop.matrix.{SlopMatrixStateV1, SlopPropertySummaryV1}
+use app.traceability.query_scenario_matrix_v1.{FeatureLayerCellV1, ScenarioMatrixProjectionV1}
 use common.ui.draw_ir.{DrawEdge}
 use common.ui.widget.{UIEvent}
 use nogc_sync_mut.ui.session.{UISession}
@@ -27,6 +29,8 @@ class SlopSession:
     event_status: text
     evidence_status: text
     qualification: TraceQualification?
+    matrix_state: SlopMatrixStateV1
+    defect_summary: text
     ui: UISession
 
     static fn new(graph: TraceGraph, prefix: text) -> SlopSession:
@@ -35,24 +39,68 @@ class SlopSession:
         val aliases = slop_aliases(page, prefix)
         val source_status = "Select a source location; pinned source has not been requested"
         val evidence_status = "Execution qualification unavailable; graph links do not prove test execution"
+        val mstate = SlopMatrixStateV1.new()
         val tree = slop_build_tree(prefix, graph, page, aliases, [], "", nil, source_status, evidence_status)
         SlopSession(prefix: prefix, graph: graph, page: page,
             active_query: TraceQuery(snapshot_id: TraceSnapshotIdV1(value: graph.subject.snapshot_id), selected_id: None, direction: TraceQueryDirectionV1.All, limit: TracePageLimitV1(value: 200), cursor: None),
             aliases: aliases, collapsed: [],
             selected_id: "", focused_alias: "", source: nil, source_status: source_status,
             source_pending: false, event_status: "",
-            evidence_status: evidence_status, qualification: nil, ui: UISession.new(tree))
+            evidence_status: evidence_status, qualification: nil, matrix_state: mstate, defect_summary: "", ui: UISession.new(tree))
 
     me refresh():
         if val qualification = me.qualification:
             me.evidence_status = slop_evidence_text(qualification, me.selected_id)
+        val m_opt: SlopMatrixStateV1? = if me.matrix_state.attempts.len() > 0: Some(me.matrix_state) else: None
         val tree = slop_build_tree(me.prefix, me.graph, me.page, me.aliases, me.collapsed,
-            me.selected_id, me.source, me.source_status, me.evidence_status, me.focused_alias, me.event_status)
+            me.selected_id, me.source, me.source_status, me.evidence_status, me.focused_alias, me.event_status, m_opt, me.defect_summary)
         var ui = me.ui
         ui.update_tree(tree)
         val focus_target = if me.focused_alias != "": me.focused_alias else: me.prefix
         ui.dispatch(UIEvent.FocusEvent(focus_target, "focus"))
         me.ui = ui
+
+    me attach_defect_summary(summary: text):
+        me.defect_summary = summary
+        me.refresh()
+
+    me attach_matrix(attempts: [ScenarioMatrixProjectionV1], properties: [SlopPropertySummaryV1] = []):
+        me.matrix_state = SlopMatrixStateV1.new(attempts, properties)
+        me.matrix_state.set_active_revision(me.graph.subject.revision_id)
+        me.refresh()
+
+    me select_attempt(attempt_id: text) -> Result<text, text>:
+        val res = me.matrix_state.select_attempt(attempt_id)
+        if res.is_ok():
+            me.event_status = "Selected attempt " + attempt_id
+            me.refresh()
+        res
+
+    me accept_late_matrix_update(update: ScenarioMatrixProjectionV1) -> Result<text, text>:
+        val res = me.matrix_state.accept_late_update(update)
+        match res:
+            case Ok(_): me.event_status = "Updated attempt " + update.attempt_id
+            case Err(reason): me.event_status = reason
+        me.refresh()
+        res
+
+    fn cell(feature_id: text, layer_id: text) -> FeatureLayerCellV1:
+        me.matrix_state.cell(feature_id, layer_id)
+
+    fn unique_executed_ids() -> [text]:
+        me.matrix_state.unique_executed_ids()
+
+    me open_property(property_id: text) -> SlopPropertySummaryV1?:
+        val found = me.matrix_state.open_property(property_id)
+        me.refresh()
+        found
+
+    fn selected_receipt_attempt() -> text:
+        me.matrix_state.selected_receipt_attempt()
+
+    me select_transition_step(step: i64):
+        val _ = me.matrix_state.select_transition_step(step)
+        me.refresh()
 
     me accept_qualification(qualification: TraceQualification) -> Result<text, text>:
         if qualification.subject_id != me.graph.subject.snapshot_id:

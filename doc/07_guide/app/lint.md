@@ -698,3 +698,15 @@ Lint is the canonical default owner (`D07`) of symbolic complexity composition, 
 - `PERF-FIX-001` represents a disabled refactoring candidate (`PerfFixApplicability.Unavailable`) with an explicit unmet-obligation reason, not a warning on the user's loop.
 - `PERF-CONTRACT-001` (refuted contract) is an Error in the contract's enforcement profile; `PERF-CONTRACT-002` (unproved contract) warns by default and becomes an Error only in an explicit strict-verification profile, always stating `"unproved"` rather than `"violated"`.
 - Intentional suppressions require file-scoped `@allow(named_rule) # reason: <description>` (`LINTALLOW001` rejects missing reasons or wildcard suppressions).
+
+
+---
+
+## Advisory Implementation Comment Review (`IMPC001`)
+
+Implemented in `src/compiler/35.semantics/lint/implementation_comment.spl`, `src/compiler/90.tools/lint/_LintMain/entry_and_fixes.spl`, `src/lib/nogc_sync_mut/lsp/lsp_comment_extract.spl`, `src/lib/common/diagnostics/comment_finding_history_v1.spl`, and `src/app/llm_caret/finish_review_v1.spl`.
+
+- **Scope & Exemptions**: Uses a lexer-accurate string/triple-quote/comment scanner and visibility/scope tracker. Implementation comments inside function/method bodies trigger `IMPC001` (`implementation_comment`, default advisory `warn`). Preserves attached public API docstrings (`"""..."""`), executable SDoctests, file-top licenses, `@generated` headers, tool directives, existing `REQC001`–`REQC004` required rationales (`REQC` precedence), and inline SSpec scenario comments (`describe`/`context`/`it` bodies, while adjacent helper functions follow source rules).
+- **Changed-Range & Whole-Tree Modes**: Incremental LSP / CLI lint checks changed line ranges (`SIMPLE_LINT_CHANGED_RANGES`); explicit whole-tree audit runs via `SIMPLE_LINT_WHOLE_TREE_COMMENTS=1`.
+- **Safe Predicate Extraction (`extract_private_predicate`)**: LSP code actions operate on unsaved `DocumentSnapshot` buffers via `EditTransaction`, withhold automatic edits on mutation, effectful calls, `await`, volatile state, shadowing, name collisions, incomplete parses, or stale document versions, and verify the re-parsed/re-checked candidate before application.
+- **Finding History & Dispositions**: Stored in `simple.comment.finding-history/v1` SDN (`CommentFindingRecordV1`). Cosmetic line movement preserves unambiguous prior dispositions while semantic context changes or policy bumps reopen findings. Deleting a comment without modifying code structure records `FindingDispositionV1.ProseCleanup` with `structural_credit = false`.

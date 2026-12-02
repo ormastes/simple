@@ -3,7 +3,7 @@
 use std.nogc_sync_mut.io.env_ops.{env_get}
 use std.nogc_sync_mut.spec.evidence_path.{test_evidence_path_v1}
 use std.nogc_sync_mut.io.file_ops.{file_append}
-use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, classify_test_failure_code, TestEventAtMicros, TestFailureSummary, TestHostTriple, TestBackendName, TestFailureCode, encode_trace_case_event}
+use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TraceTransitionEventV1, classify_test_failure_code, TestEventAtMicros, TestFailureSummary, TestHostTriple, TestBackendName, TestFailureCode, encode_trace_case_event}
 use std.nogc_sync_mut.io.env_ops.{host_arch, host_os}
 use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure}
 use std.nogc_sync_mut.spec.env_detect.{get_runtime_mode}
@@ -11,6 +11,8 @@ use std.nogc_sync_mut.spec.env_detect.{get_runtime_mode}
 # host/backend are process constants: resolve once (host_arch/host_os may shell out).
 var _trace_host_cache: text = ""
 var _trace_backend_cache: text = ""
+var _trace_module_hits_cache: [text] = []
+var _trace_transitions_cache: [TraceTransitionEventV1] = []
 
 # At most 240 bytes, cut on a character boundary so a multibyte character is
 # dropped whole instead of leaving invalid UTF-8 that would corrupt the stream.
@@ -39,8 +41,40 @@ fn _trace_facts(failure: text) -> TraceCaseFacts:
     if failure != "":
         summary = Some(TestFailureSummary(value: clip_failure_summary(failure)))
         code = Some(classify_test_failure_code(failure))
+    val attempt_id = env_get("SIMPLE_TRACE_ATTEMPT_ID") ?? ""
+    val param_digest = env_get("SIMPLE_TRACE_PARAM_DIGEST") ?? ""
+    val hits_enabled = (env_get("SIMPLE_TRACE_MODULE_HITS") ?? "") == "1"
+    val comp: text? = if hits_enabled: Some("complete") else: None
+    val aid_opt: text? = if attempt_id != "": Some(attempt_id) else: None
+    val pd_opt: text? = if param_digest != "": Some(param_digest) else: None
     TraceCaseFacts(at: at, failure: summary, host: Some(TestHostTriple(value: _trace_host_cache)),
-        backend: Some(TestBackendName(value: _trace_backend_cache)), failure_code: code)
+        backend: Some(TestBackendName(value: _trace_backend_cache)), failure_code: code,
+        attempt_id: aid_opt, parameter_digest: pd_opt, capture_completeness: comp,
+        module_hits: if hits_enabled: _trace_module_hits_cache else: [])
+
+pub fn active_trace_attempt_id_v1() -> text:
+    env_get("SIMPLE_TRACE_ATTEMPT_ID") ?? ""
+
+pub fn reset_trace_attempt_buffers_v1():
+    _trace_module_hits_cache = []
+    _trace_transitions_cache = []
+
+pub fn record_trace_module_hit_v1(module_id: text):
+    if (env_get("SIMPLE_TRACE_MODULE_HITS") ?? "") != "1":
+        return
+    if module_id != "" and not _trace_module_hits_cache.contains(module_id):
+        _trace_module_hits_cache.push(module_id)
+
+pub fn trace_module_hits_snapshot_v1() -> [text]:
+    _trace_module_hits_cache
+
+pub fn record_trace_transition_v1(transition: TraceTransitionEventV1):
+    if (env_get("SIMPLE_TRACE_TRANSITIONS") ?? "") != "1":
+        return
+    _trace_transitions_cache.push(transition)
+
+pub fn trace_transitions_snapshot_v1() -> [TraceTransitionEventV1]:
+    _trace_transitions_cache
 
 # `failure` is the failed attempt's error summary; "" when there is none.
 pub fn emit_trace_case_event(case_name: text, phase: text, outcome: text, failure: text = ""):

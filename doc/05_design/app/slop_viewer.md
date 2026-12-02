@@ -167,3 +167,13 @@ Native edge attachment scans page nodes for each edge (O(E*N), N capped at
 layout and cancellation still need implementation and measured evidence.
 The existing DrawIR APIs expose edge commands; actual backend edge rendering
 and labels remain runtime acceptance checks, not source-review conclusions.
+
+
+---
+
+## Selected-Scenario Matrix, Property Detail & Defect Lifecycle Integration
+
+Implemented in `src/app/slop/matrix.spl`, `src/app/slop/session.spl`, `src/app/slop/view.spl`, and `src/app/slop/defect_lifecycle_v1.spl`:
+
+- **Shared `SlopMatrixStateV1` Reducer**: GUI widgets (`slop_matrix_widget_nodes_v1`), wide/narrow TUI renderers (`slop_render_matrix_tui_v1`), and SPipe summaries (`slop_render_matrix_table_v1`) share identical attempt selection, stale-revision worker guard (`accept_late_update` rejecting old revisions as superseded), feature × layer cells, `open_property`, transition step inspection (`select_transition_step`), TLC bounds summary, trace-replay status, and staleness reason fields.
+- **Defect Lifecycle Ledger (`simple.slop.defect-lifecycle/v1`)**: `DefectLifecycleLedgerV1` connects findings (`IMPC001`, stubs, weak/hollow tests, arch violations, formal gaps) -> diagnostic -> diff digest -> affected scenarios (`query_reverse_module_impact_v1`) -> validation attempt -> preventive regression check -> recurrence history, strictly separating `StructuralRefactor`/`BehaviorCorrection`/`NewGuard` credit from zero-credit `ProseCleanup` deletions.

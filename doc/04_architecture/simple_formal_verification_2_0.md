@@ -377,3 +377,14 @@ Status values describe current main, not the normative destination.
 | NFR-FV2-008 | Frozen interfaces v1; migration rejection | Interfaces and migration rejection implemented; execution blocked |
 | NFR-FV2-009 | Independent replay; Sail authority | Planned/blocked |
 | NFR-FV2-010 | Obligation DAG/cache scheduling | Recursive dependency-bound work scheduling and measured commit validation implemented; scalar worker execution blocked |
+
+
+---
+
+## Scenario Property Bindings, TLC Analytic Provider & Freshness Invalidation
+
+Added for `release/1.0.0` (design details in [`scenario_property_bindings.md`](../05_design/infra/sspec/scenario_property_bindings.md)):
+
+- **SDN Property Sidecar & SSpec Helper**: `src/compiler/00.common/assurance/scenario_property_v1.spl` (`simple.verification.scenario-property/v1`, `PropertyKindV1`, `ClaimClassV1`, `FormalOutcomeV1`, `ScenarioPropertySpecV1`) and `src/lib/nogc_sync_mut/spec/property_link.spl` (`ScenarioPropertyLinkV1`, `ScenarioPropertyRegistryV1` with `bind_case` and `properties_for_scenario`) bind SSpec cases to formal obligations without adding new core syntax.
+- **Writer Coverage & Axiom Audits**: `src/compiler/50.mir/scenario_property_binding_v1.spl` evaluates initializer/writer coverage (`evaluate_property_binding_v1`, `run_spipe_property_gate_v1`), rejects comment-only waivers, enforces target-gated runtime monitors, audits Lean axioms/sorry via `audit_lean_axiom_report`, and keeps `scenario_outcome`, `formal_outcome`, and `gate_outcome` distinct.
+- **TLC Provider & Trace Replay**: `src/compiler/90.tools/verify/tlc_runner.spl` (`parse_tlc_output_v1`, `run_tlc_model_check_v1`), `src/compiler/90.tools/verify/tlc_trace_replay.spl` (`TlaActionMappingV1`, `replay_trace_against_publication_model_v1`), and `src/compiler/90.tools/verify/verification_freshness_v1.spl` (`VerificationFreshnessInputsV1`, `evaluate_receipt_freshness_v1`) keep model checking an independently loadable analytic tool and mark receipts `FormalOutcomeV1.Stale` when `property_digest`, `implementation_digest`, `target_profile`, `model_digest`, `config_digest`, `import_digests`, `tool_version`, or `trust_and_mapping_digest` change.

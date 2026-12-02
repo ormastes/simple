@@ -1,0 +1,523 @@
+# Safe private predicate extraction behind LSP code actions (REQ-IMPC-LSP-001).
+# Operates strictly on unsaved DocumentSnapshots and applies exclusively through
+# EditTransaction so stale versions, hash mismatches, and overlapping edits
+# leave the buffer untouched.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.diagnostics.span.{Span}
+use std.common.diagnostics.diagnostic_v1.{DiagnosticFixConfidence, FixReplacement, FixPrecondition}
+use std.common.diagnostics.diagnostic_batch.{FixCandidate}
+use std.common.diagnostics.fix_transaction.{DocumentSnapshot, EditTransaction, ApplyResult, ApplyStatus}
+use std.common.diagnostics.source_position.{LineStartTable, span_to_range}
+use std.common.json.serializer.{json_escape_string}
+use std.common.string_core.{char_from_code}
+use compiler.core.parser.{parse_module_silent_checked, parser_has_errors, parser_set_had_error}
+use compiler.semantics.lint.implementation_comment.{
+    ImplementationCommentFinding, CommentCueKind, ChangedLineRange, check_implementation_comments_v1
+}
+
+enum CommentExtractStatus:
+    Ready
+    Withheld
+
+struct CommentExtractPreview:
+    status: CommentExtractStatus
+    withhold_reason: text
+    helper_name: text
+    helper_visibility: text
+    expected_source_hash: text
+    candidate: FixCandidate
+    preview_body: text
+    workspace_edit_json: text
+
+struct _CapturedBinding:
+    name: text
+    type_name: text
+    is_mutable: bool
+
+fn _withheld_preview(reason: text, name: text, version: i64) -> CommentExtractPreview:
+    val cand = FixCandidate.new(
+        "IMPC001:extract_private_predicate",
+        "Extract private predicate '" + name + "'",
+        reason,
+        DiagnosticFixConfidence.Uncertain,
+        version
+    ).disabled(reason)
+    CommentExtractPreview(
+        status: CommentExtractStatus.Withheld,
+        withhold_reason: reason,
+        helper_name: name,
+        helper_visibility: "private",
+        expected_source_hash: "",
+        candidate: cand,
+        preview_body: "",
+        workspace_edit_json: ""
+    )
+
+fn _lce_is_ident_char(ch: text) -> bool:
+    if ch.byte_len() != 1:
+        return false
+    val c = ch.char_code_at(0)
+    (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95
+
+fn _lce_is_ident_start(ch: text) -> bool:
+    if ch.byte_len() != 1:
+        return false
+    val c = ch.char_code_at(0)
+    (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95
+
+fn _lce_line_offsets(source: text) -> [i64]:
+    var starts: [i64] = [0]
+    var i = 0
+    val n = source.byte_len()
+    while i < n:
+        if source.byte_at(i) == 10:
+            starts.push(i + 1)
+        i = i + 1
+    starts
+
+fn _lce_line_end_offset(source: text, starts: [i64], line_0based: i64) -> i64:
+    if line_0based + 1 < starts.len():
+        return starts[line_0based + 1]
+    source.byte_len()
+
+fn _lce_extract_fn_header_line(lines: [text], before_line_1based: i64, owner: text) -> i64:
+    var i = before_line_1based - 2
+    while i >= 0:
+        val t = lines[i].trim()
+        if t.starts_with("pub fn " + owner + "(") or t.starts_with("fn " + owner + "(") or t.starts_with("pub static fn " + owner + "(") or t.starts_with("static fn " + owner + "(") or t.starts_with("pub fn " + owner + "<") or t.starts_with("fn " + owner + "<"):
+            return i + 1
+        i = i - 1
+    0
+
+fn _lce_parse_params(header_line: text) -> [_CapturedBinding]:
+    var out: [_CapturedBinding] = []
+    val open = header_line.find("(")
+    val close = header_line.find(")")
+    if open < 0 or close <= open:
+        return out
+    val inner = header_line.substring(open + 1, close).trim()
+    if inner == "":
+        return out
+    for raw_param in inner.split(","):
+        val p = raw_param.trim()
+        if p == "" or p == "self":
+            continue
+        val eq_pos = p.find("=")
+        val no_default = if eq_pos >= 0: p.substring(0, eq_pos).trim() else: p
+        val colon = no_default.find(":")
+        if colon > 0:
+            val pname = no_default.substring(0, colon).trim()
+            val ptype = no_default.substring(colon + 1, no_default.byte_len()).trim()
+            out.push(_CapturedBinding(name: pname, type_name: ptype, is_mutable: false))
+        else:
+            out.push(_CapturedBinding(name: no_default, type_name: "text", is_mutable: false))
+    out
+
+fn _lce_collect_body_bindings(lines: [text], fn_line_1based: i64, target_line_1based: i64) -> ([_CapturedBinding], [text]):
+    var bindings: [_CapturedBinding] = []
+    var shadowed: [text] = []
+    var i = fn_line_1based
+    val stop = target_line_1based - 1
+    while i < lines.len() and i < stop:
+        val t = lines[i].trim()
+        var is_mut = false
+        var rest = ""
+        if t.starts_with("val "):
+            rest = t.substring(4, t.byte_len()).trim()
+        elif t.starts_with("var "):
+            rest = t.substring(4, t.byte_len()).trim()
+            is_mut = true
+        if rest != "":
+            val eq = rest.find("=")
+            val lhs = if eq > 0: rest.substring(0, eq).trim() else: ""
+            val colon = lhs.find(":")
+            val bname = if colon > 0: lhs.substring(0, colon).trim() else: lhs
+            val btype = if colon > 0: lhs.substring(colon + 1, lhs.byte_len()).trim() else: ""
+            if bname != "" and _lce_is_ident_start(bname.substring(0, 1)):
+                for prev in bindings:
+                    if prev.name == bname and not shadowed.contains(bname):
+                        shadowed.push(bname)
+                bindings.push(_CapturedBinding(name: bname, type_name: btype, is_mutable: is_mut))
+        i = i + 1
+    (bindings, shadowed)
+
+fn _lce_scan_identifiers(expr: text) -> [text]:
+    var ids: [text] = []
+    var i = 0
+    var in_double = false
+    var in_single = false
+    val n = expr.byte_len()
+    while i < n:
+        val ch = expr.substring(i, i + 1)
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i = i + 2
+                continue
+            if ch == "\"":
+                in_double = false
+            i = i + 1
+            continue
+        if in_single:
+            if ch == "\\" and i + 1 < n:
+                i = i + 2
+                continue
+            if ch == "'":
+                in_single = false
+            i = i + 1
+            continue
+        if ch == "\"":
+            in_double = true
+            i = i + 1
+            continue
+        if ch == "'":
+            in_single = true
+            i = i + 1
+            continue
+        if _lce_is_ident_start(ch):
+            var end = i + 1
+            while end < n and _lce_is_ident_char(expr.substring(end, end + 1)):
+                end = end + 1
+            val word = expr.substring(i, end)
+            val is_kw = word == "and" or word == "or" or word == "not" or word == "true" or word == "false" or word == "nil" or word == "if" or word == "else"
+            val preceded_by_dot = i > 0 and expr.substring(i - 1, i) == "."
+            if not is_kw and not preceded_by_dot and not ids.contains(word):
+                ids.push(word)
+            i = end
+            continue
+        i = i + 1
+    ids
+
+fn _lce_has_unsafe_mutation_op(expr: text) -> bool:
+    if expr.contains("+=") or expr.contains("-=") or expr.contains("*=") or expr.contains("/="):
+        return true
+    var i = 0
+    var in_double = false
+    var in_single = false
+    val n = expr.byte_len()
+    while i < n:
+        val ch = expr.substring(i, i + 1)
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i = i + 2
+                continue
+            if ch == "\"": in_double = false
+            i = i + 1
+            continue
+        if in_single:
+            if ch == "\\" and i + 1 < n:
+                i = i + 2
+                continue
+            if ch == "'": in_single = false
+            i = i + 1
+            continue
+        if ch == "\"": in_double = true; i = i + 1; continue
+        if ch == "'": in_single = true; i = i + 1; continue
+        if ch == "=":
+            val prev = if i > 0: expr.substring(i - 1, i) else: ""
+            val next = if i + 1 < n: expr.substring(i + 1, i + 2) else: ""
+            if prev != "=" and prev != "!" and prev != "<" and prev != ">" and next != "=":
+                return true
+        i = i + 1
+    false
+
+fn _lce_pure_method_whitelisted(method_name: text) -> bool:
+    method_name == "len" or method_name == "trim" or method_name == "lower" or method_name == "upper" or method_name == "starts_with" or method_name == "ends_with" or method_name == "contains" or method_name == "is_empty" or method_name == "byte_len"
+
+fn _lce_check_expr_purity(expr: text) -> text:
+    val trimmed = expr.trim()
+    if trimmed == "":
+        return "empty expression"
+    if _lce_has_unsafe_mutation_op(trimmed):
+        return "mutation inside expression blocks automatic predicate extraction"
+    if trimmed.contains("await ") or trimmed.contains("await("):
+        return "suspension (await) inside expression blocks automatic extraction"
+    if trimmed.contains("volatile") or trimmed.contains("mmio") or trimmed.contains("panic(") or trimmed.contains("throw "):
+        return "unmodeled effect or panic blocks automatic extraction"
+    if trimmed.contains("return ") or trimmed.contains("break") or trimmed.contains("continue"):
+        return "control-flow jump blocks automatic extraction"
+    if trimmed.contains("pass_todo") or trimmed.contains("pass_do_nothing") or trimmed.contains("todo("):
+        return "placeholder node blocks automatic extraction"
+    # Check balanced parentheses/brackets
+    var paren_depth = 0
+    var bracket_depth = 0
+    var i = 0
+    val n = trimmed.byte_len()
+    while i < n:
+        val ch = trimmed.substring(i, i + 1)
+        if ch == "(": paren_depth = paren_depth + 1
+        elif ch == ")": paren_depth = paren_depth - 1
+        elif ch == "[": bracket_depth = bracket_depth + 1
+        elif ch == "]": bracket_depth = bracket_depth - 1
+        if paren_depth < 0 or bracket_depth < 0:
+            return "incomplete or unbalanced expression"
+        if ch == ".":
+            var j = i + 1
+            while j < n and _lce_is_ident_char(trimmed.substring(j, j + 1)):
+                j = j + 1
+            val mname = trimmed.substring(i + 1, j)
+            var k = j
+            while k < n and trimmed.substring(k, k + 1) == " ":
+                k = k + 1
+            if k < n and trimmed.substring(k, k + 1) == "(":
+                if not _lce_pure_method_whitelisted(mname):
+                    return "receiver method call '." + mname + "(...)' may have side effects; extraction withheld"
+        i = i + 1
+    if paren_depth != 0 or bracket_depth != 0:
+        return "incomplete parse: unbalanced delimiter in expression"
+    ""
+
+fn _lce_parse_clean(source: text, path: text) -> bool:
+    val prev = parser_has_errors()
+    val failed = parse_module_silent_checked(source, path)
+    parser_set_had_error(prev)
+    not failed
+
+fn _lce_declared_names(source: text) -> [text]:
+    var names: [text] = []
+    for raw in source.split("\n"):
+        val t = raw.trim()
+        for kw in ["pub fn ", "fn ", "pub static fn ", "static fn ", "me ", "pub me "]:
+            if t.starts_with(kw):
+                val rest = t.substring(kw.byte_len(), t.byte_len()).trim()
+                var end = 0
+                while end < rest.byte_len() and _lce_is_ident_char(rest.substring(end, end + 1)):
+                    end = end + 1
+                if end > 0:
+                    val nm = rest.substring(0, end)
+                    if not names.contains(nm):
+                        names.push(nm)
+    names
+
+fn _lce_parse_target_statement(line: text) -> (text, i64, i64):
+    # Returns (expr_text, rel_start_col, rel_end_col) or ("", -1, -1)
+    val t = line.trim()
+    val lead = line.byte_len() - line.trim_start().byte_len()
+    if t.starts_with("return "):
+        val expr = t.substring(7, t.byte_len()).trim()
+        val rel_s = lead + 7 + (t.substring(7, t.byte_len()).byte_len() - t.substring(7, t.byte_len()).trim_start().byte_len())
+        return (expr, rel_s, rel_s + expr.byte_len())
+    if t.starts_with("if ") and t.ends_with(":"):
+        val expr = t.substring(3, t.byte_len() - 1).trim()
+        val rel_s = lead + 3 + (t.substring(3, t.byte_len() - 1).byte_len() - t.substring(3, t.byte_len() - 1).trim_start().byte_len())
+        return (expr, rel_s, rel_s + expr.byte_len())
+    if t.starts_with("elif ") and t.ends_with(":"):
+        val expr = t.substring(5, t.byte_len() - 1).trim()
+        val rel_s = lead + 5 + (t.substring(5, t.byte_len() - 1).byte_len() - t.substring(5, t.byte_len() - 1).trim_start().byte_len())
+        return (expr, rel_s, rel_s + expr.byte_len())
+    if t.starts_with("val "):
+        val eq = t.find("=")
+        if eq > 0:
+            val rhs_raw = t.substring(eq + 1, t.byte_len())
+            val expr = rhs_raw.trim()
+            val rel_s = lead + eq + 1 + (rhs_raw.byte_len() - rhs_raw.trim_start().byte_len())
+            return (expr, rel_s, rel_s + expr.byte_len())
+    ("", -1, -1)
+
+fn _lce_build_workspace_edit_json(snapshot: DocumentSnapshot, cand: FixCandidate, uri: text) -> text:
+    val lb = char_from_code(123)
+    val rb = char_from_code(125)
+    val table = LineStartTable.build(snapshot.body)
+    var edits_json: [text] = []
+    for r in cand.replacements:
+        match span_to_range(snapshot.body, table, r.span.start, r.span.end):
+            Some(rg):
+                val start_json = lb + "\"line\":" + rg.start.line.to_text() + ",\"character\":" + rg.start.character.to_text() + rb
+                val end_json = lb + "\"line\":" + rg.end.line.to_text() + ",\"character\":" + rg.end.character.to_text() + rb
+                val range_json = lb + "\"start\":" + start_json + ",\"end\":" + end_json + rb
+                edits_json.push(lb + "\"range\":" + range_json + ",\"newText\":\"" + json_escape_string(r.new_text) + "\"" + rb)
+            None:
+                return ""
+    val doc_json = lb + "\"uri\":\"" + json_escape_string(uri) + "\",\"version\":" + snapshot.version.to_text() + rb
+    val doc_change = lb + "\"textDocument\":" + doc_json + ",\"edits\":[" + edits_json.join(",") + "]" + rb
+    lb + "\"documentChanges\":[" + doc_change + "]" + rb
+
+fn _lce_infer_workspace_root(file_path: text, explicit_root: text) -> text:
+    if explicit_root != "":
+        return explicit_root
+    val norm = file_path.replace("\\", "/")
+    val slash = norm.last_index_of("/")
+    if slash <= 0:
+        return "/"
+    norm.substring(0, slash)
+
+fn analyze_extract_private_predicate_v1(
+    snapshot: DocumentSnapshot,
+    finding: ImplementationCommentFinding,
+    proposed_name: text = "",
+    workspace_root: text = ""
+) -> CommentExtractPreview:
+    val requested_name = if proposed_name.trim() != "": proposed_name.trim() else: "matches_condition"
+    if not _lce_parse_clean(snapshot.body, snapshot.file):
+        return _withheld_preview("incomplete parse in unsaved editor buffer", requested_name, snapshot.version)
+    if finding.cue == CommentCueKind.ExternalConstraint:
+        return _withheld_preview("external/hardware constraint rationale should be retained rather than extracted", requested_name, snapshot.version)
+    if finding.cue == CommentCueKind.CallerPrecondition:
+        return _withheld_preview("caller precondition implies an API contract or guard type; review callers separately", requested_name, snapshot.version)
+    if finding.cue == CommentCueKind.CalculationBlock:
+        return _withheld_preview("multi-step calculation block requires manual extraction", requested_name, snapshot.version)
+    if not finding.inside_body or finding.owner == "<module>":
+        return _withheld_preview("comment is not inside an extractable function body", requested_name, snapshot.version)
+
+    val lines = snapshot.body.split("\n")
+    val offsets = _lce_line_offsets(snapshot.body)
+    val fn_line = _lce_extract_fn_header_line(lines, finding.start_line, finding.owner)
+    if fn_line <= 0:
+        return _withheld_preview("could not locate enclosing function '" + finding.owner + "'", requested_name, snapshot.version)
+
+    # Locate next non-blank code line after comment group
+    var target_line = finding.end_line + 1
+    while target_line <= lines.len():
+        val t = lines[target_line - 1].trim()
+        if t != "" and not t.starts_with("#"):
+            break
+        target_line = target_line + 1
+    if target_line > lines.len():
+        return _withheld_preview("no target expression found after comment", requested_name, snapshot.version)
+
+    val raw_target = lines[target_line - 1]
+    val target_clean = if raw_target.ends_with("\r"): raw_target.substring(0, raw_target.byte_len() - 1) else: raw_target
+    val (expr, rel_s, rel_e) = _lce_parse_target_statement(target_clean)
+    if expr == "" or rel_s < 0:
+        return _withheld_preview("target statement is not a single extractable expression", requested_name, snapshot.version)
+
+    val purity_err = _lce_check_expr_purity(expr)
+    if purity_err != "":
+        return _withheld_preview(purity_err, requested_name, snapshot.version)
+
+    val fn_params = _lce_parse_params(lines[fn_line - 1])
+    val (body_locals, shadowed) = _lce_collect_body_bindings(lines, fn_line, target_line)
+    val used_ids = _lce_scan_identifiers(expr)
+
+    var all_bindings: [_CapturedBinding] = []
+    for p in fn_params:
+        all_bindings.push(p)
+    for b in body_locals:
+        all_bindings.push(b)
+
+    var captured_params: [text] = []
+    var captured_args: [text] = []
+    for id in used_ids:
+        if shadowed.contains(id):
+            return _withheld_preview("captured identifier '" + id + "' is shadowed in scope", requested_name, snapshot.version)
+        var found_binding: _CapturedBinding? = None
+        for b in all_bindings:
+            if b.name == id:
+                found_binding = Some(b)
+        if val b = found_binding:
+            if b.is_mutable:
+                return _withheld_preview("cannot auto-capture mutable variable '" + id + "'", requested_name, snapshot.version)
+            val ptype = if b.type_name != "": b.type_name else: "text"
+            captured_params.push(b.name + ": " + ptype)
+            captured_args.push(b.name)
+
+    val declared = _lce_declared_names(snapshot.body)
+    var helper_name = requested_name
+    if proposed_name.trim() != "":
+        if declared.contains(helper_name):
+            return _withheld_preview("name collision: '" + helper_name + "' already exists", helper_name, snapshot.version)
+        for b in all_bindings:
+            if b.name == helper_name:
+                return _withheld_preview("name collision: '" + helper_name + "' collides with local or parameter", helper_name, snapshot.version)
+    else:
+        var suffix = 2
+        while declared.contains(helper_name):
+            helper_name = requested_name + "_" + suffix.to_text()
+            suffix = suffix + 1
+
+    # Always generate a private, non-inline boolean predicate function.
+    val helper_def = "fn " + helper_name + "(" + captured_params.join(", ") + ") -> bool:\n    " + expr + "\n\n"
+    val call_expr = helper_name + "(" + captured_args.join(", ") + ")"
+
+    val fn_insert_off = offsets[fn_line - 1]
+    val expr_start_off = offsets[target_line - 1] + rel_s
+    val expr_end_off = offsets[target_line - 1] + rel_e
+
+    var cand = FixCandidate.new(
+        "IMPC001:extract_private_predicate:" + helper_name,
+        "Extract private predicate '" + helper_name + "'",
+        "Extracts pure condition into private predicate fn " + helper_name,
+        DiagnosticFixConfidence.Safe,
+        snapshot.version
+    )
+    cand = cand.with_replacement(snapshot.file, Span(start: fn_insert_off, end: fn_insert_off), helper_def, "")
+    # Remove the single comment line when it immediately precedes the extracted call
+    val c_start_off = offsets[finding.start_line - 1]
+    val c_end_off = _lce_line_end_offset(snapshot.body, offsets, finding.end_line - 1)
+    if finding.start_line == finding.end_line and c_end_off <= expr_start_off and finding.start_col <= 16:
+        val c_expected = snapshot.body.substring(c_start_off, c_end_off)
+        cand = cand.with_replacement(snapshot.file, Span(start: c_start_off, end: c_end_off), "", c_expected)
+    val expr_expected = snapshot.body.substring(expr_start_off, expr_end_off)
+    cand = cand.with_replacement(snapshot.file, Span(start: expr_start_off, end: expr_end_off), call_expr, expr_expected)
+
+    val root = _lce_infer_workspace_root(snapshot.file, workspace_root)
+    val tx = EditTransaction.new(root, snapshot.source_hash)
+        .with_document(snapshot)
+        .expect_document_revision(snapshot.file, snapshot.version, snapshot.source_hash)
+    val sim = tx.apply(cand)
+    if not sim.applied():
+        return _withheld_preview(sim.reason, helper_name, snapshot.version)
+    val next_body = sim.text_of(snapshot.file)
+    if not _lce_parse_clean(next_body, snapshot.file):
+        return _withheld_preview("extracted candidate failed re-parse validation", helper_name, snapshot.version)
+
+    val uri = if snapshot.file.starts_with("file://"): snapshot.file else: "file:///" + snapshot.file.replace("\\", "/")
+    val ws_json = _lce_build_workspace_edit_json(snapshot, cand, uri)
+    CommentExtractPreview(
+        status: CommentExtractStatus.Ready,
+        withhold_reason: "",
+        helper_name: helper_name,
+        helper_visibility: "private",
+        expected_source_hash: snapshot.source_hash,
+        candidate: cand,
+        preview_body: next_body,
+        workspace_edit_json: ws_json
+    )
+
+fn apply_comment_extract_v1(snapshot: DocumentSnapshot, preview: CommentExtractPreview, workspace_root: text = "") -> ApplyResult:
+    val root = _lce_infer_workspace_root(snapshot.file, workspace_root)
+    val expected_hash = if preview.expected_source_hash != "": preview.expected_source_hash else: snapshot.source_hash
+    val tx = EditTransaction.new(root, expected_hash)
+        .with_document(snapshot)
+        .expect_document_revision(snapshot.file, preview.candidate.required_document_version, expected_hash)
+    tx.apply(preview.candidate)
+
+fn lsp_comment_extract_actions_for_snapshot_v1(
+    snapshot: DocumentSnapshot,
+    line_0based: i64,
+    proposed_name: text = ""
+) -> [text]:
+    val line_1based = line_0based + 1
+    val findings = check_implementation_comments_v1(
+        snapshot.file,
+        snapshot.body,
+        [ChangedLineRange(start_line: line_1based, end_line: line_1based)],
+        false
+    )
+    val lb = char_from_code(123)
+    val rb = char_from_code(125)
+    var actions: [text] = []
+    for f in findings:
+        val preview = analyze_extract_private_predicate_v1(snapshot, f, proposed_name)
+        match preview.status:
+            case CommentExtractStatus.Ready:
+                actions.push(
+                    lb + "\"title\":\"" + json_escape_string(preview.candidate.title) + "\""
+                    + ",\"kind\":\"refactor.extract\""
+                    + ",\"isPreferred\":true"
+                    + ",\"edit\":" + preview.workspace_edit_json
+                    + rb
+                )
+            case CommentExtractStatus.Withheld:
+                actions.push(
+                    lb + "\"title\":\"Extract private predicate (" + json_escape_string(preview.helper_name) + ")\""
+                    + ",\"kind\":\"refactor.extract\""
+                    + ",\"isPreferred\":false"
+                    + ",\"disabled\":" + lb + "\"reason\":\"" + json_escape_string(preview.withhold_reason) + "\"" + rb
+                    + rb
+                )
+    actions
+
+export CommentExtractStatus, CommentExtractPreview
+export analyze_extract_private_predicate_v1, apply_comment_extract_v1
+export lsp_comment_extract_actions_for_snapshot_v1

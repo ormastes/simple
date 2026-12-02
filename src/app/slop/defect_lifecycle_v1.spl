@@ -1,0 +1,300 @@
+#![allow(primitive_api)]
+# reason: Internal Slop/Caret defect lifecycle tracker mirrors UI/trace ID strings and counters without changing public compiler ABI.
+# Integrated defect lifecycle tracking for Slop & Caret (M5 / S3).
+# Links findings (IMPC001, stubs, weak/hollow tests, arch violations, formal
+# gaps) -> diagnostics -> diff digest -> affected scenarios (via bounded
+# reverse module impact) -> validation attempt -> preventive regression check ->
+# recurrence history. Enforces that prose-only comment deletions earn zero
+# structural-fix credit.
+
+use std.common.diagnostics.comment_finding_history_v1.{FindingDispositionV1}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use app.traceability.query_scenario_matrix_v1.{
+    ScenarioMatrixProjectionV1, query_reverse_module_impact_v1
+}
+
+pub enum DefectClassV1:
+    ImplementationComment
+    StubOrIncomplete
+    WeakOrHollowTest
+    ArchViolation
+    FormalGap
+    RuntimeBehavior
+
+impl DefectClassV1:
+    fn name() -> text:
+        match self:
+            case DefectClassV1.ImplementationComment: "implementation_comment"
+            case DefectClassV1.StubOrIncomplete: "stub_or_incomplete"
+            case DefectClassV1.WeakOrHollowTest: "weak_or_hollow_test"
+            case DefectClassV1.ArchViolation: "arch_violation"
+            case DefectClassV1.FormalGap: "formal_gap"
+            case DefectClassV1.RuntimeBehavior: "runtime_behavior"
+
+pub struct DefectLifecycleEntryV1:
+    defect_id: text
+    rule_id: text
+    defect_class: DefectClassV1
+    module_id: text
+    source_owner: text
+    location: text
+    diagnostic_message: text
+    diff_digest: text
+    affected_scenarios: [text]
+    validation_attempt_id: text
+    validation_outcome: text
+    disposition: FindingDispositionV1
+    structural_credit: bool
+    regression_check_id: text
+    regression_verified: bool
+    recurrence_count: i64
+    reopened: bool
+    reverted_quick_fix: bool
+
+pub struct DefectLifecycleLedgerV1:
+    entries: [DefectLifecycleEntryV1]
+
+impl DefectLifecycleLedgerV1:
+    static fn new() -> DefectLifecycleLedgerV1:
+        DefectLifecycleLedgerV1(entries: [])
+
+    fn record_finding(
+        defect_id: text,
+        rule_id: text,
+        defect_class: DefectClassV1,
+        module_id: text,
+        source_owner: text,
+        location: text,
+        diagnostic_message: text,
+        projections: [ScenarioMatrixProjectionV1] = []
+    ) -> DefectLifecycleLedgerV1:
+        var affected: [text] = []
+        if module_id != "" and projections.len() > 0:
+            val rev = query_reverse_module_impact_v1(projections, module_id)
+            var seen_scenarios: Dict<text, bool> = {}
+            for m in rev.matches:
+                val label = m.scenario_id + "@" + m.attempt_id
+                if not seen_scenarios.contains_key(label):
+                    seen_scenarios[label] = true
+                    affected.push(label)
+
+        var updated: [DefectLifecycleEntryV1] = []
+        var replaced = false
+        for e in self.entries:
+            if e.defect_id == defect_id or (e.rule_id == rule_id and e.module_id == module_id and e.location == location):
+                val was_resolved = e.validation_outcome == "pass" or e.regression_verified
+                val next_rec = if was_resolved: e.recurrence_count + 1 else: e.recurrence_count
+                val next_reopened = e.reopened or was_resolved
+                updated.push(DefectLifecycleEntryV1(
+                    defect_id: e.defect_id,
+                    rule_id: rule_id,
+                    defect_class: defect_class,
+                    module_id: module_id,
+                    source_owner: source_owner,
+                    location: location,
+                    diagnostic_message: diagnostic_message,
+                    diff_digest: e.diff_digest,
+                    affected_scenarios: if affected.len() > 0: affected else: e.affected_scenarios,
+                    validation_attempt_id: e.validation_attempt_id,
+                    validation_outcome: "open",
+                    disposition: FindingDispositionV1.Defer,
+                    structural_credit: e.structural_credit,
+                    regression_check_id: e.regression_check_id,
+                    regression_verified: false,
+                    recurrence_count: next_rec,
+                    reopened: next_reopened,
+                    reverted_quick_fix: e.reverted_quick_fix
+                ))
+                replaced = true
+            else:
+                updated.push(e)
+
+        if not replaced:
+            updated.push(DefectLifecycleEntryV1(
+                defect_id: defect_id,
+                rule_id: rule_id,
+                defect_class: defect_class,
+                module_id: module_id,
+                source_owner: source_owner,
+                location: location,
+                diagnostic_message: diagnostic_message,
+                diff_digest: "",
+                affected_scenarios: affected,
+                validation_attempt_id: "",
+                validation_outcome: "open",
+                disposition: FindingDispositionV1.Defer,
+                structural_credit: false,
+                regression_check_id: "",
+                regression_verified: false,
+                recurrence_count: 0,
+                reopened: false,
+                reverted_quick_fix: false
+            ))
+        DefectLifecycleLedgerV1(entries: updated)
+
+    fn resolve_with_disposition(
+        defect_id: text,
+        disposition: FindingDispositionV1,
+        diff_digest: text,
+        validation_attempt_id: text,
+        validation_outcome: text,
+        regression_check_id: text,
+        regression_verified: bool,
+        code_changed: bool
+    ) -> DefectLifecycleLedgerV1:
+        # ProseCleanup or any fix with code_changed == false earns zero
+        # structural-fix credit even if a comment was deleted.
+        val grants_credit = disposition.grants_structural_credit() and code_changed and diff_digest != ""
+        var updated: [DefectLifecycleEntryV1] = []
+        for e in self.entries:
+            if e.defect_id == defect_id:
+                updated.push(DefectLifecycleEntryV1(
+                    defect_id: e.defect_id,
+                    rule_id: e.rule_id,
+                    defect_class: e.defect_class,
+                    module_id: e.module_id,
+                    source_owner: e.source_owner,
+                    location: e.location,
+                    diagnostic_message: e.diagnostic_message,
+                    diff_digest: diff_digest,
+                    affected_scenarios: e.affected_scenarios,
+                    validation_attempt_id: validation_attempt_id,
+                    validation_outcome: validation_outcome,
+                    disposition: disposition,
+                    structural_credit: grants_credit,
+                    regression_check_id: regression_check_id,
+                    regression_verified: regression_verified,
+                    recurrence_count: e.recurrence_count,
+                    reopened: e.reopened,
+                    reverted_quick_fix: e.reverted_quick_fix
+                ))
+            else:
+                updated.push(e)
+        DefectLifecycleLedgerV1(entries: updated)
+
+    fn mark_reverted(defect_id: text) -> DefectLifecycleLedgerV1:
+        var updated: [DefectLifecycleEntryV1] = []
+        for e in self.entries:
+            if e.defect_id == defect_id:
+                updated.push(DefectLifecycleEntryV1(
+                    defect_id: e.defect_id,
+                    rule_id: e.rule_id,
+                    defect_class: e.defect_class,
+                    module_id: e.module_id,
+                    source_owner: e.source_owner,
+                    location: e.location,
+                    diagnostic_message: e.diagnostic_message,
+                    diff_digest: e.diff_digest,
+                    affected_scenarios: e.affected_scenarios,
+                    validation_attempt_id: e.validation_attempt_id,
+                    validation_outcome: "reverted",
+                    disposition: e.disposition,
+                    structural_credit: false,
+                    regression_check_id: e.regression_check_id,
+                    regression_verified: false,
+                    recurrence_count: e.recurrence_count + 1,
+                    reopened: true,
+                    reverted_quick_fix: true
+                ))
+            else:
+                updated.push(e)
+        DefectLifecycleLedgerV1(entries: updated)
+
+    fn structural_fixes_count() -> i64:
+        var n: i64 = 0
+        for e in self.entries:
+            if e.structural_credit:
+                n = n + 1
+        n
+
+    fn behavior_fixes_count() -> i64:
+        var n: i64 = 0
+        for e in self.entries:
+            if e.disposition == FindingDispositionV1.BehaviorCorrection and e.structural_credit:
+                n = n + 1
+        n
+
+    fn prose_cleanups_count() -> i64:
+        var n: i64 = 0
+        for e in self.entries:
+            if e.disposition == FindingDispositionV1.ProseCleanup:
+                n = n + 1
+        n
+
+    fn reopened_count() -> i64:
+        var n: i64 = 0
+        for e in self.entries:
+            if e.reopened:
+                n = n + 1
+        n
+
+    fn reverted_quick_fixes_count() -> i64:
+        var n: i64 = 0
+        for e in self.entries:
+            if e.reverted_quick_fix:
+                n = n + 1
+        n
+
+    fn recurrence_by_class(class_name: text) -> i64:
+        var n: i64 = 0
+        for e in self.entries:
+            if e.defect_class.name() == class_name:
+                n = n + e.recurrence_count
+        n
+
+    fn inspect_module(module_id: text) -> [DefectLifecycleEntryV1]:
+        var res: [DefectLifecycleEntryV1] = []
+        for e in self.entries:
+            if e.module_id == module_id:
+                res.push(e)
+        res
+
+    fn summary_text() -> text:
+        "defects=" + self.entries.len().to_text() +
+        " structural_fixes=" + self.structural_fixes_count().to_text() +
+        " behavior_fixes=" + self.behavior_fixes_count().to_text() +
+        " prose_cleanups=" + self.prose_cleanups_count().to_text() +
+        " reopened=" + self.reopened_count().to_text() +
+        " reverted=" + self.reverted_quick_fixes_count().to_text()
+
+    fn encode_sdn() -> text:
+        val rows: [SdnValue] = [_entry_to_sdn(e) for e in self.entries]
+        var root: Dict<text, SdnValue> = {}
+        root["schema"] = SdnValue.String("simple.slop.defect-lifecycle/v1")
+        root["structural_fixes_count"] = SdnValue.Int(self.structural_fixes_count())
+        root["prose_cleanups_count"] = SdnValue.Int(self.prose_cleanups_count())
+        root["reopened_count"] = SdnValue.Int(self.reopened_count())
+        root["reverted_quick_fixes"] = SdnValue.Int(self.reverted_quick_fixes_count())
+        root["entries"] = SdnValue.Array(rows)
+        sdn_encode_canonical(SdnValue.Dict(root))
+
+fn _entry_to_sdn(e: DefectLifecycleEntryV1) -> SdnValue:
+    var m: Dict<text, SdnValue> = {}
+    m["defect_id"] = SdnValue.String(e.defect_id)
+    m["rule_id"] = SdnValue.String(e.rule_id)
+    m["defect_class"] = SdnValue.String(e.defect_class.name())
+    m["module_id"] = SdnValue.String(e.module_id)
+    m["disposition"] = SdnValue.String(e.disposition.name())
+    m["structural_credit"] = SdnValue.Bool(e.structural_credit)
+    m["validation_attempt_id"] = SdnValue.String(e.validation_attempt_id)
+    m["validation_outcome"] = SdnValue.String(e.validation_outcome)
+    m["regression_check_id"] = SdnValue.String(e.regression_check_id)
+    m["regression_verified"] = SdnValue.Bool(e.regression_verified)
+    m["recurrence_count"] = SdnValue.Int(e.recurrence_count)
+    m["reopened"] = SdnValue.Bool(e.reopened)
+    m["reverted_quick_fix"] = SdnValue.Bool(e.reverted_quick_fix)
+    SdnValue.Dict(m)
+
+pub fn build_slop_defect_summary_v1(ledger: DefectLifecycleLedgerV1, module_id: text = "") -> text:
+    if module_id == "":
+        return ledger.summary_text()
+    val matching = ledger.inspect_module(module_id)
+    if matching.len() == 0:
+        return ledger.summary_text() + " module=" + module_id + " (no recorded defects)"
+    val first = matching[0]
+    ledger.summary_text() +
+    " module=" + module_id +
+    " latest=" + first.defect_id +
+    " reg=" + first.regression_check_id +
+    " outcome=" + first.validation_outcome

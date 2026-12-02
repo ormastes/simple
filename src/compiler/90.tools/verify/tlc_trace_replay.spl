@@ -1,0 +1,232 @@
+# Implementation-event projection & TLA+ trace replay (REQ-FV2-TLC-REPLAY-001).
+# Maps implementation transition events to versioned TLA+ actions (including
+# 1-to-1, 2-steps-to-1-commit, stuttering, and error paths), detects ambiguous
+# interleaving, dropped events, and unmapped writers, and emits attempt-scoped
+# replay receipts (`simple.verification.tlc-trace-receipt/v1`).
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.traceability.case_events.{
+    TraceAttemptObservationBundleV1, TraceCaptureCompletenessV1, TraceTransitionEventV1
+}
+
+enum TlcReplayStatusV1:
+    Matched
+    Violated
+    IncompleteTrace
+    AmbiguousInterleaving
+    UnmappedWriter
+    StaleInputDigest
+
+impl TlcReplayStatusV1:
+    fn name() -> text:
+        match self:
+            case TlcReplayStatusV1.Matched: "matched"
+            case TlcReplayStatusV1.Violated: "violated"
+            case TlcReplayStatusV1.IncompleteTrace: "incomplete_trace"
+            case TlcReplayStatusV1.AmbiguousInterleaving: "ambiguous_interleaving"
+            case TlcReplayStatusV1.UnmappedWriter: "unmapped_writer"
+            case TlcReplayStatusV1.StaleInputDigest: "stale_input_digest"
+
+struct TlaActionMappingRuleV1:
+    impl_action: text
+    tla_action: text
+    is_commit_point: bool
+    is_stuttering: bool
+    is_error_path: bool
+
+struct TlaActionMappingV1:
+    version: text
+    rules: [TlaActionMappingRuleV1]
+    known_writers: [text]
+
+impl TlaActionMappingV1:
+    fn digest() -> text:
+        var parts: [text] = [self.version]
+        for r in self.rules:
+            parts.push(r.impl_action + "->" + r.tla_action + ":" + r.is_commit_point.to_text() + ":" + r.is_stuttering.to_text())
+        sha256_text(parts.join("|"))
+
+    fn find_rule(impl_action: text) -> TlaActionMappingRuleV1?:
+        for r in self.rules:
+            if r.impl_action == impl_action:
+                return Some(r)
+        None
+
+struct TlcTraceReplayReceiptV1:
+    schema: text
+    run_id: text
+    attempt_id: text
+    input_digest: text
+    mapping_digest: text
+    status: TlcReplayStatusV1
+    replayed_steps: i64
+    projected_actions: [text]
+    diagnostic: text
+    qualifies_only_observed_attempt: bool
+
+fn _parse_rev_token(state_str: text, key: text) -> text:
+    for part in state_str.split(","):
+        val trimmed = part.trim()
+        val eq = trimmed.find("=")
+        if eq > 0 and trimmed.substring(0, eq).trim() == key:
+            return trimmed.substring(eq + 1, trimmed.byte_len()).trim()
+    ""
+
+fn replay_trace_against_publication_model_v1(
+    attempt: TraceAttemptObservationBundleV1,
+    mapping: TlaActionMappingV1,
+    expected_input_digest: text,
+    actual_input_digest: text,
+    guard_enabled: bool = true
+) -> TlcTraceReplayReceiptV1:
+    val map_digest = mapping.digest()
+    if expected_input_digest != "" and actual_input_digest != expected_input_digest:
+        return TlcTraceReplayReceiptV1(
+            schema: "simple.verification.tlc-trace-receipt/v1",
+            run_id: attempt.run_id,
+            attempt_id: attempt.attempt_id,
+            input_digest: actual_input_digest,
+            mapping_digest: map_digest,
+            status: TlcReplayStatusV1.StaleInputDigest,
+            replayed_steps: 0,
+            projected_actions: [],
+            diagnostic: "async trace result rejected: input digest mismatch",
+            qualifies_only_observed_attempt: true
+        )
+
+    if attempt.capture_completeness != TraceCaptureCompletenessV1.Complete or attempt.dropped_events > 0 or attempt.transitions.len() == 0:
+        return TlcTraceReplayReceiptV1(
+            schema: "simple.verification.tlc-trace-receipt/v1",
+            run_id: attempt.run_id,
+            attempt_id: attempt.attempt_id,
+            input_digest: actual_input_digest,
+            mapping_digest: map_digest,
+            status: TlcReplayStatusV1.IncompleteTrace,
+            replayed_steps: attempt.transitions.len(),
+            projected_actions: [],
+            diagnostic: "trace replay incomplete: capture missing, dropped events, or empty transition stream",
+            qualifies_only_observed_attempt: true
+        )
+
+    # Check causal ordering across distinct workers: concurrent events without causal_parent
+    var prev_seq = -1
+    var prev_worker = ""
+    for tr in attempt.transitions:
+        if prev_seq >= 0 and tr.worker_id != prev_worker and tr.causal_parent < 0 and tr.sequence == prev_seq:
+            return TlcTraceReplayReceiptV1(
+                schema: "simple.verification.tlc-trace-receipt/v1",
+                run_id: attempt.run_id,
+                attempt_id: attempt.attempt_id,
+                input_digest: actual_input_digest,
+                mapping_digest: map_digest,
+                status: TlcReplayStatusV1.AmbiguousInterleaving,
+                replayed_steps: 0,
+                projected_actions: [],
+                diagnostic: "ambiguous interleaving between workers '" + prev_worker + "' and '" + tr.worker_id + "' at seq " + tr.sequence.to_text(),
+                qualifies_only_observed_attempt: true
+            )
+        prev_seq = tr.sequence
+        prev_worker = tr.worker_id
+
+    var projected: [text] = []
+    var head = "0"
+    var shown = "none"
+    var pending: Dict<text, text> = {}
+    var steps_done = 0
+
+    for tr in attempt.transitions:
+        if tr.module_id != "" and not mapping.known_writers.contains(tr.module_id):
+            return TlcTraceReplayReceiptV1(
+                schema: "simple.verification.tlc-trace-receipt/v1",
+                run_id: attempt.run_id,
+                attempt_id: attempt.attempt_id,
+                input_digest: actual_input_digest,
+                mapping_digest: map_digest,
+                status: TlcReplayStatusV1.UnmappedWriter,
+                replayed_steps: steps_done,
+                projected_actions: projected,
+                diagnostic: "unmapped writer module '" + tr.module_id + "' at step " + tr.step.to_text(),
+                qualifies_only_observed_attempt: true
+            )
+
+        val rule = match mapping.find_rule(tr.action):
+            case Some(r): r
+            case None:
+                return TlcTraceReplayReceiptV1(
+                    schema: "simple.verification.tlc-trace-receipt/v1",
+                    run_id: attempt.run_id,
+                    attempt_id: attempt.attempt_id,
+                    input_digest: actual_input_digest,
+                    mapping_digest: map_digest,
+                    status: TlcReplayStatusV1.UnmappedWriter,
+                    replayed_steps: steps_done,
+                    projected_actions: projected,
+                    diagnostic: "unmapped implementation action '" + tr.action + "'",
+                    qualifies_only_observed_attempt: true
+                )
+
+        steps_done = steps_done + 1
+        if rule.is_stuttering:
+            projected.push("UNCHANGED")
+            continue
+        if not rule.is_commit_point:
+            # Preparatory step in a 2-step -> 1-action projection; wait for commit point.
+            continue
+
+        projected.push(rule.tla_action)
+        if rule.tla_action == "Start":
+            pending[tr.worker_id] = head
+        elif rule.tla_action == "Edit":
+            val next_h = _parse_rev_token(tr.after_state, "head")
+            head = if next_h != "": next_h else: "1"
+            shown = "none"
+        elif rule.tla_action == "Finish":
+            if rule.is_error_path:
+                continue
+            val cand = if pending.contains_key(tr.worker_id): pending[tr.worker_id] else: head
+            if not guard_enabled or cand == head:
+                shown = cand
+            if shown != "none" and shown != head:
+                return TlcTraceReplayReceiptV1(
+                    schema: "simple.verification.tlc-trace-receipt/v1",
+                    run_id: attempt.run_id,
+                    attempt_id: attempt.attempt_id,
+                    input_digest: actual_input_digest,
+                    mapping_digest: map_digest,
+                    status: TlcReplayStatusV1.Violated,
+                    replayed_steps: steps_done,
+                    projected_actions: projected,
+                    diagnostic: "Fresh invariant violated on Finish(" + tr.worker_id + "): shown=" + shown + " != head=" + head,
+                    qualifies_only_observed_attempt: true
+                )
+
+    TlcTraceReplayReceiptV1(
+        schema: "simple.verification.tlc-trace-receipt/v1",
+        run_id: attempt.run_id,
+        attempt_id: attempt.attempt_id,
+        input_digest: actual_input_digest,
+        mapping_digest: map_digest,
+        status: TlcReplayStatusV1.Matched,
+        replayed_steps: steps_done,
+        projected_actions: projected,
+        diagnostic: "",
+        qualifies_only_observed_attempt: true
+    )
+
+fn encode_tlc_trace_replay_sdn_v1(r: TlcTraceReplayReceiptV1) -> text:
+    var f: Dict<text, SdnValue> = {}
+    f["schema"] = SdnValue.String(r.schema)
+    f["run_id"] = SdnValue.String(r.run_id)
+    f["attempt_id"] = SdnValue.String(r.attempt_id)
+    f["input_digest"] = SdnValue.String(r.input_digest)
+    f["mapping_digest"] = SdnValue.String(r.mapping_digest)
+    f["status"] = SdnValue.String(r.status.name())
+    f["replayed_steps"] = SdnValue.Int(r.replayed_steps)
+    f["diagnostic"] = SdnValue.String(r.diagnostic)
+    f["qualifies_only_observed_attempt"] = SdnValue.Bool(r.qualifies_only_observed_attempt)
+    sdn_encode_canonical(SdnValue.Dict(f))
+
+export TlcReplayStatusV1, TlaActionMappingRuleV1, TlaActionMappingV1, TlcTraceReplayReceiptV1
+export replay_trace_against_publication_model_v1, encode_tlc_trace_replay_sdn_v1

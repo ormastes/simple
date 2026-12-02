@@ -1,0 +1,247 @@
+# Slop Feature x Layer Scenario Matrix, Timeline Inspector, and Revision Guard (REQ-TRC-MATRIX-UI-001).
+# Shared reducer for GUI (SlopSession), TUI (wide & narrow), and SPipe tables.
+
+use common.ui.builder.{row, column, panel, text_widget, button}
+use common.ui.widget.{WidgetNode}
+use std.common.traceability.case_events.{TraceTransitionEventV1, trace_capture_completeness_name}
+use app.traceability.query_scenario_matrix_v1.{
+    CellHitStatusV1, FeatureLayerCellV1, ScenarioMatrixProjectionV1, cell_hit_status_name
+}
+
+struct SlopPropertySummaryV1:
+    property_id: text
+    formal_status: text
+    attempt_id: text
+    receipt_summary: text
+    counterexample_summary: text
+    assumptions_summary: text
+    tlc_bounds_summary: text = ""
+    trace_replay_summary: text = ""
+    stale_reason: text = ""
+
+struct SlopMatrixStateV1:
+    attempts: [ScenarioMatrixProjectionV1]
+    selected_attempt_id: text
+    selected_revision_id: text
+    selected_property_id: text
+    selected_step: i64
+    properties: [SlopPropertySummaryV1]
+    last_rejection: text
+
+impl SlopMatrixStateV1:
+    static fn new(
+        attempts: [ScenarioMatrixProjectionV1] = [],
+        properties: [SlopPropertySummaryV1] = []
+    ) -> SlopMatrixStateV1:
+        var aid = ""
+        var rid = ""
+        if attempts.len() > 0:
+            aid = attempts[0].attempt_id
+            rid = attempts[0].revision_id
+        SlopMatrixStateV1(
+            attempts: attempts,
+            selected_attempt_id: aid,
+            selected_revision_id: rid,
+            selected_property_id: "",
+            selected_step: -1,
+            properties: properties,
+            last_rejection: ""
+        )
+
+    fn active_matrix() -> ScenarioMatrixProjectionV1?:
+        for a in self.attempts:
+            if a.attempt_id == self.selected_attempt_id:
+                return Some(a)
+        if self.attempts.len() > 0:
+            return Some(self.attempts[0])
+        None
+
+    me select_attempt(attempt_id: text) -> Result<text, text>:
+        for a in self.attempts:
+            if a.attempt_id == attempt_id:
+                self.selected_attempt_id = a.attempt_id
+                self.selected_revision_id = a.revision_id
+                self.selected_step = -1
+                return Ok(a.attempt_id)
+        Err("unknown attempt: " + attempt_id)
+
+    me set_active_revision(revision_id: text):
+        self.selected_revision_id = revision_id
+
+    me accept_late_update(update: ScenarioMatrixProjectionV1) -> Result<text, text>:
+        if self.selected_revision_id != "" and update.revision_id != self.selected_revision_id:
+            self.last_rejection = "superseded: stale revision '" + update.revision_id + "' (active '" + self.selected_revision_id + "')"
+            return Err(self.last_rejection)
+        var updated: [ScenarioMatrixProjectionV1] = []
+        var replaced = false
+        for a in self.attempts:
+            if a.attempt_id == update.attempt_id:
+                updated.push(update)
+                replaced = true
+            else:
+                updated.push(a)
+        if not replaced:
+            updated.push(update)
+        self.attempts = updated
+        self.selected_attempt_id = update.attempt_id
+        Ok(update.attempt_id)
+
+    fn cell(feature_id: text, layer_id: text) -> FeatureLayerCellV1:
+        match self.active_matrix():
+            case Some(m): m.cell(feature_id, layer_id)
+            case None: FeatureLayerCellV1(feature_id: feature_id, layer_id: layer_id, hit_status: CellHitStatusV1.Empty, modules: [])
+
+    fn unique_executed_ids() -> [text]:
+        match self.active_matrix():
+            case Some(m): m.unique_executed_ids
+            case None: []
+
+    me open_property(property_id: text) -> SlopPropertySummaryV1?:
+        self.selected_property_id = property_id
+        for p in self.properties:
+            if p.property_id == property_id and p.attempt_id == self.selected_attempt_id:
+                return Some(p)
+        for p in self.properties:
+            if p.property_id == property_id:
+                return Some(p)
+        None
+
+    fn selected_receipt_attempt() -> text:
+        for p in self.properties:
+            if p.property_id == self.selected_property_id and p.attempt_id == self.selected_attempt_id:
+                return p.attempt_id
+        for p in self.properties:
+            if p.property_id == self.selected_property_id:
+                return p.attempt_id
+        ""
+
+    me select_transition_step(step: i64) -> TraceTransitionEventV1?:
+        self.selected_step = step
+        match self.active_matrix():
+            case Some(m):
+                for tr in m.transitions:
+                    if tr.step == step:
+                        return Some(tr)
+                None
+            case None: None
+
+fn _format_cell_summary(cell: FeatureLayerCellV1) -> text:
+    if cell.modules.len() == 0:
+        return "—"
+    var parts: [text] = []
+    for m in cell.modules:
+        var flags: [text] = []
+        if m.executed: flags.push("executed")
+        elif m.declared: flags.push(cell.status_name())
+        if m.changed: flags.push("changed")
+        if m.arch_violation: flags.push("arch_violation")
+        if m.failed_check: flags.push("failed_check")
+        parts.push(m.canonical_id + " · " + flags.join(", "))
+    parts.join("; ")
+
+fn slop_render_matrix_table_v1(matrix: ScenarioMatrixProjectionV1) -> text:
+    var lines: [text] = []
+    lines.push("Scenario: " + matrix.scenario_id + " | Attempt: " + matrix.attempt_id + " | Revision: " + matrix.revision_id + " | Target: " + matrix.target + " | Backend: " + matrix.backend)
+    lines.push("Capture: " + trace_capture_completeness_name(matrix.capture_completeness) + " | Test: " + matrix.test_outcome + " | Formal: " + matrix.formal_status)
+    lines.push("| Feature / Layer | " + matrix.layers.join(" | ") + " |")
+    for f in matrix.features:
+        var row_cells: [text] = []
+        for l in matrix.layers:
+            row_cells.push(_format_cell_summary(matrix.cell(f, l)))
+        lines.push("| " + f + " | " + row_cells.join(" | ") + " |")
+    lines.push("Unique executed (" + matrix.unique_executed_ids.len().to_text() + "): " + matrix.unique_executed_ids.join(", "))
+    lines.join("\n")
+
+fn slop_render_matrix_tui_v1(
+    matrix: ScenarioMatrixProjectionV1,
+    terminal_width: i64,
+    selected_step: i64 = -1,
+    properties: [SlopPropertySummaryV1] = []
+) -> text:
+    var lines: [text] = []
+    lines.push("Scenario: " + matrix.scenario_id + " [" + matrix.attempt_id + ", rev=" + matrix.revision_id + ", " + matrix.target + "]")
+    lines.push("Status: test=" + matrix.test_outcome + " formal=" + matrix.formal_status + " capture=" + trace_capture_completeness_name(matrix.capture_completeness))
+    if terminal_width >= 80:
+        lines.push(slop_render_matrix_table_v1(matrix))
+    else:
+        # Narrow terminal fallback: feature -> layer -> module hierarchy
+        for f in matrix.features:
+            lines.push("Feature: " + f)
+            for l in matrix.layers:
+                val c = matrix.cell(f, l)
+                if c.modules.len() > 0:
+                    lines.push("  Layer: " + l + " [" + c.status_name() + "]")
+                    for m in c.modules:
+                        lines.push("    - " + m.canonical_id + " (exec=" + m.executed.to_text() + ", changed=" + m.changed.to_text() + ")")
+    if matrix.transitions.len() > 0:
+        lines.push("Timeline:")
+        for tr in matrix.transitions:
+            val marker = if tr.step == selected_step: "* " else: "  "
+            lines.push(marker + "step " + tr.step.to_text() + " [worker=" + tr.worker_id + " seq=" + tr.sequence.to_text() + "] " + tr.action + " (" + tr.before_state + " -> " + tr.after_state + ") @ " + tr.source_locator)
+    for p in properties:
+        if p.attempt_id == matrix.attempt_id:
+            lines.push("Property " + p.property_id + ": " + p.formal_status + " (" + p.receipt_summary + ")")
+            if p.tlc_bounds_summary != "":
+                lines.push("  TLC scope: " + p.tlc_bounds_summary)
+            if p.trace_replay_summary != "":
+                lines.push("  Trace replay: " + p.trace_replay_summary)
+            if p.stale_reason != "":
+                lines.push("  Stale reason: " + p.stale_reason)
+            if p.counterexample_summary != "":
+                lines.push("  Counterexample: " + p.counterexample_summary)
+    lines.join("\n")
+
+fn slop_matrix_widget_nodes_v1(
+    prefix: text,
+    state: SlopMatrixStateV1,
+    selected_id: text
+) -> [WidgetNode]:
+    match state.active_matrix():
+        case None:
+            return []
+        case Some(matrix):
+            var rows: [WidgetNode] = []
+            rows.push(text_widget(
+                prefix + ".matrix.header",
+                "Scenario " + matrix.scenario_id + " | attempt=" + matrix.attempt_id + " | rev=" + matrix.revision_id + " | backend=" + matrix.backend + " | target=" + matrix.target + " | capture=" + trace_capture_completeness_name(matrix.capture_completeness) + " | test=" + matrix.test_outcome + " | formal=" + matrix.formal_status
+            ))
+            for f in matrix.features:
+                var layer_widgets: [WidgetNode] = []
+                for l in matrix.layers:
+                    val c = matrix.cell(f, l)
+                    val summary = _format_cell_summary(c)
+                    var cell_btn = button(
+                        prefix + ".matrix.cell." + f + "." + l,
+                        l + ": " + summary,
+                        "slop.matrix.cell:" + f + ":" + l
+                    )
+                    cell_btn = cell_btn.set_prop("hit_status", c.status_name())
+                    cell_btn = cell_btn.set_prop("executed_ids", c.executed_ids().join(","))
+                    layer_widgets.push(cell_btn)
+                rows.push(row(prefix + ".matrix.row." + f, layer_widgets))
+            rows.push(text_widget(
+                prefix + ".matrix.unique",
+                "Unique executed modules (" + matrix.unique_executed_ids.len().to_text() + "): " + matrix.unique_executed_ids.join(", ")
+            ))
+            for tr in matrix.transitions:
+                val mark = if tr.step == state.selected_step: "[active] " else: ""
+                rows.push(button(
+                    prefix + ".matrix.step." + tr.step.to_text(),
+                    mark + "step " + tr.step.to_text() + " " + tr.worker_id + " " + tr.action + " " + tr.before_state + " -> " + tr.after_state,
+                    "slop.matrix.step:" + tr.step.to_text()
+                ))
+            for p in state.properties:
+                if p.attempt_id == matrix.attempt_id:
+                    rows.push(text_widget(
+                        prefix + ".matrix.prop." + p.property_id,
+                        p.property_id + " [" + p.attempt_id + "] " + p.formal_status + ": " + p.receipt_summary
+                    ))
+                    if p.tlc_bounds_summary != "" or p.trace_replay_summary != "" or p.counterexample_summary != "":
+                        rows.push(text_widget(
+                            prefix + ".matrix.prop." + p.property_id + ".formal_detail",
+                            "tlc=" + p.tlc_bounds_summary + " | trace=" + p.trace_replay_summary + " | ce=" + p.counterexample_summary + " | stale=" + p.stale_reason
+                        ))
+            [panel(prefix + ".matrix", "Feature x Layer Matrix", rows)]
+
+export SlopPropertySummaryV1, SlopMatrixStateV1
+export slop_render_matrix_table_v1, slop_render_matrix_tui_v1, slop_matrix_widget_nodes_v1
