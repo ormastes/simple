@@ -23,6 +23,21 @@ def file_digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def verify_installed_closure(installed_compiler, share):
+    assert installed_compiler.parent.name == "bin"
+    generation = installed_compiler.parent.parent
+    expected_members = {"bin/simple.exe", "share/simple/LICENSE", "share/simple/THIRD_PARTY_NOTICES.md",
+                        "metadata/package.sdn", "metadata/integrity.sdn"}
+    actual_members = set()
+    for path in generation.rglob("*"):
+        assert not path.is_symlink(), path
+        if path.is_file():
+            actual_members.add(path.relative_to(generation).as_posix())
+    assert actual_members == expected_members, (actual_members, expected_members)
+    for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+        assert (generation / "share/simple" / name).read_bytes() == (share / name).read_bytes()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("client", type=Path)
@@ -33,6 +48,11 @@ def main():
     parser.add_argument("--package-epoch", type=int, required=True)
     parser.add_argument("--legacy-bootstrap-archive", type=Path, required=True)
     parser.add_argument("--temp-parent", type=Path)
+    parser.add_argument("--strict-closure", action="store_true")
+    parser.add_argument("--expected-client-sha256")
+    parser.add_argument("--expected-legacy-sha256")
+    parser.add_argument("--toolchain-version", type=Path)
+    parser.add_argument("--expected-toolchain-sha256")
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("This fixture runs an exact Windows/MSVC compiler payload")
@@ -44,6 +64,16 @@ def main():
         parser.error("Compiler digest differs from the selected evidence")
 
     repository = Path(__file__).resolve().parents[3]
+    legacy = args.legacy_bootstrap_archive.resolve(strict=True)
+    toolchain = (args.toolchain_version or repository / "release/version.sdn").resolve(strict=True)
+    if args.strict_closure:
+        for label, path, expected in (
+            ("package client", client, args.expected_client_sha256),
+            ("original notice archive", legacy, args.expected_legacy_sha256),
+            ("toolchain manifest", toolchain, args.expected_toolchain_sha256),
+        ):
+            if expected is None or file_digest(path) != expected:
+                parser.error(f"Missing or mismatched independently approved {label} digest")
     root = Path(tempfile.mkdtemp(prefix="pkg-phase4-install-", dir=args.temp_parent)).resolve()
     payload = root / "payload"
     (payload / "bin").mkdir(parents=True)
@@ -54,7 +84,7 @@ def main():
     share = payload / "share/simple"
     share.mkdir(parents=True)
     notices = {"LICENSE", "THIRD_PARTY_NOTICES.md"}
-    with tarfile.open(args.legacy_bootstrap_archive, "r|gz") as old:
+    with tarfile.open(legacy, "r|gz") as old:
         for entry in old:
             parts = entry.name.split("/")
             if len(parts) == 2 and parts[1] in notices:
@@ -86,7 +116,8 @@ def main():
     env.pop("SIMPLE_LIB", None)
 
     def run(label, command, cwd=root):
-        result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, timeout=1200)
+        result = subprocess.run(command, cwd=cwd, env=env, capture_output=True,
+                                timeout=300 if args.strict_closure else 1200)
         (root / f"{label}.log").write_bytes(result.stdout + result.stderr)
         if result.returncode:
             raise RuntimeError(f"{label} failed with exit {result.returncode}; evidence in {root}")
@@ -112,11 +143,13 @@ def main():
                        package_version=args.version, package_kind="compiler", release_sidecar=sidecar)
     installed = json.loads(run("install", [client, "pkg", "install", f"{PACKAGE}@{args.version}",
         f"--registry={REGISTRY}", f"--registry-binding={snapshot / 'binding.sdn'}",
-        f"--registry-snapshot-dir={snapshot}", f"--toolchain-version={repository / 'release/version.sdn'}",
+        f"--registry-snapshot-dir={snapshot}", f"--toolchain-version={toolchain}",
         "--kind=compiler", "--phase=4", "--json"]))
     assert installed == {"status": "activated", "archive_sha256": digest}
     (installed_compiler,) = long_path(store).rglob("simple.exe")
     assert file_digest(installed_compiler) == args.expected_sha256
+    if args.strict_closure:
+        verify_installed_closure(installed_compiler, share)
     assert run("version", [installed_compiler, "--version"]).strip() == f"Simple v{args.version}".encode()
 
     project = root / "project"
@@ -127,7 +160,12 @@ def main():
     run("git-add", ["git", "add", "--", "src/hello.spl"], project)
     run("git-commit", ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
         "-c", "core.hooksPath=NUL", "-c", "commit.gpgsign=false", "commit", "-qm", "Add Hello"], project)
-    assert b"PACKAGED_COMPILER_HELLO" in run("hello", [installed_compiler, "run", "src/hello.spl"], project)
+    hello = run("hello", [installed_compiler, "run", "src/hello.spl"], project)
+    if args.strict_closure:
+        assert b"PACKAGED_COMPILER_HELLO" in hello.splitlines()
+        print(f"PASS exact installed compiler closure payload={args.expected_sha256} members=5")
+    else:
+        assert b"PACKAGED_COMPILER_HELLO" in hello
     print(f"PASS signed Phase 4 preview, archive={digest}, payload={args.expected_sha256}, {root}")
 
 
