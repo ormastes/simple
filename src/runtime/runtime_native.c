@@ -6708,8 +6708,8 @@ int64_t spl_ordered_key_cmp(int64_t left, int64_t right) {
     RtCoreUInt* right_uint = rt_core_as_heap_uint(right);
     if (left_uint || right_uint) {
         if (left_int || right_int) return 2;
-        int64_t left_signed = left_uint ? 0 : rt_core_numeric_arg(left);
-        int64_t right_signed = right_uint ? 0 : rt_core_numeric_arg(right);
+        int64_t left_signed = left_uint ? 0 : left;
+        int64_t right_signed = right_uint ? 0 : right;
         if ((!left_uint && left_signed < 0) || (!right_uint && right_signed < 0)) {
             if (!left_uint && left_signed < 0 && !right_uint && right_signed < 0)
                 return left_signed < right_signed ? -1 :
@@ -6721,13 +6721,11 @@ int64_t spl_ordered_key_cmp(int64_t left, int64_t right) {
         return a < b ? -1 : (a > b ? 1 : 0);
     }
     if (left_int || right_int) {
-        int64_t a = left_int ? left_int->value : rt_core_numeric_arg(left);
-        int64_t b = right_int ? right_int->value : rt_core_numeric_arg(right);
+        int64_t a = left_int ? left_int->value : left;
+        int64_t b = right_int ? right_int->value : right;
         return a < b ? -1 : (a > b ? 1 : 0);
     }
-    int64_t a = rt_core_numeric_arg(left);
-    int64_t b = rt_core_numeric_arg(right);
-    return a < b ? -1 : (a > b ? 1 : 0);
+    return left < right ? -1 : (left > right ? 1 : 0);
 }
 
 /* `.hash()` on an erased generic value (`key.hash()` with `key: K`, e.g.
@@ -6775,11 +6773,12 @@ int64_t spl_erased_key_hash(int64_t value) {
     }
     RtCoreUInt* boxed_uint = rt_core_as_heap_uint(value);
     if (boxed_uint) return (int64_t)boxed_uint->value;
-    if (rt_core_as_heap_int(value)) return rt_core_numeric_arg(value);
+    RtCoreWideInt* boxed_int = rt_core_as_heap_int(value);
+    if (boxed_int) return boxed_int->value;
     /* A registered leaf the decoders above did not accept (an untagged
      * string pointer, say) would otherwise hash its address. */
     if (registered_leaf) spl_erased_key_hash_refuse("undecoded registered leaf", 0);
-    return rt_core_numeric_arg(value);
+    return value;
 }
 
 /* Shared telemetry uses this runtime owner for text, builders, and nil. */
