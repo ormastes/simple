@@ -12,6 +12,7 @@ use super::{
     // Enum functions
     rt_enum_new,
     rt_enum_payload,
+    rt_enum_release_fresh,
     rt_object_class_id,
     rt_object_field_count,
     rt_object_field_get,
@@ -797,4 +798,21 @@ fn none_variant_stamp_is_read_only_by_rt_is_none_variant() {
     let cloned = q_none.clone_for_isolated_thread().expect("enum clones");
     assert!(cloned.0 != q_none.0 && rt_is_none_variant(cloned));
     assert!(!rt_is_none_variant(col_red.clone_for_isolated_thread().expect("enum clones")));
+}
+
+/// `rt_enum_release_fresh` (twin of the C selfcheck
+/// src/runtime/test/rt_enum_release_fresh_selfcheck.c): frees a fresh box
+/// once, refuses a double release, unit payloads and non-enum values.
+#[test]
+fn enum_release_fresh_frees_once_and_refuses_shared_shapes() {
+    let fresh = rt_enum_new(0, 0, RuntimeValue::from_int(123_456));
+    assert_eq!(rt_enum_payload(fresh).as_int(), 123_456);
+    assert_eq!(rt_enum_release_fresh(fresh), 1);
+    assert_eq!(rt_enum_release_fresh(fresh), 0, "double release is refused");
+    let none = rt_enum_new(1, 1, RuntimeValue::NIL);
+    assert_eq!(rt_enum_release_fresh(none), 0, "nil payload is refused");
+    let ok_true = rt_enum_new(0, 0, RuntimeValue::from_bool(true));
+    assert_eq!(rt_enum_release_fresh(ok_true), 0, "bool payload is refused");
+    assert_eq!(rt_enum_release_fresh(RuntimeValue::from_int(42)), 0, "non-enum is refused");
+    assert_eq!(rt_enum_release_fresh(RuntimeValue::NIL), 0);
 }

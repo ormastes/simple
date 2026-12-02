@@ -34,7 +34,16 @@
 //!   never assigned. The copy is an `rt_alloc` block nobody else holds.
 //!
 //! Calls are NOT admitted as leaves (no transitive freshness yet), and
-//! neither are generic, method, `Result`/`Option` or class results.
+//! neither are generic, method or class results.
+//!
+//! `Result<S, E>` / `Option<S>` returns ([`compute_fresh_wrapped_returns`]):
+//! every leaf is `Ok(p)` / `Some(p)` with `p` fresh by the rule above, a
+//! scalar `Err(..)`, or `None`. The same two caller shapes apply; in (b) the
+//! local may also be the argument of a variant test (`is_ok` ...) or of an
+//! `unwrap()` that roots a field chain. The release reads the payload word,
+//! frees the box through `rt_enum_release_fresh` (the box may be interned or
+//! a singleton, which that call refuses), then frees the payload's outer
+//! block behind the heap-tag check.
 //!
 //! Bug: doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md
 //! ("Fix (2026-12-01, Lane T)" section).
@@ -44,7 +53,7 @@ use std::collections::{HashMap, HashSet};
 use crate::hir::{HirExpr, HirExprKind, HirFunction, HirStmt, TypeId};
 
 use super::array_move::{
-    borrow_summary_def_ok, borrow_summary_name_ok, child_stmt_lists, count_mentions_stmt, expr_children,
+    borrow_summary_def_ok, borrow_summary_def_ok_with, borrow_summary_name_ok, child_stmt_lists, count_mentions_stmt, expr_children,
     is_bdd_example_start, local_escapes_except, return_leaves, stmt_direct_exprs, EscapeExempt,
 };
 
@@ -60,6 +69,9 @@ pub(crate) struct StructReturnReleases {
     /// (b) exit edges: a `return` statement (by address) lexically after the
     /// `Let` of each listed local, in that local's declaring list.
     pub exit_releases: HashMap<usize, Vec<usize>>,
+    /// The `release_locals` that hold a `Result`/`Option` from a
+    /// `compute_fresh_wrapped_returns` callee (released as a wrapper).
+    pub wrapped_locals: HashSet<usize>,
 }
 
 /// Functions whose every result is a fresh struct block of the recorded
@@ -103,6 +115,23 @@ fn def_returns_fresh(def: &HirFunction, ret: TypeId, param_copied: &dyn Fn(&HirF
     let Some(leaves) = return_leaves(&def.body) else {
         return false;
     };
+    let leaf_ptrs: HashSet<*const HirExpr> = leaves.iter().map(|l| *l as *const HirExpr).collect();
+    leaves
+        .iter()
+        .all(|leaf| fresh_struct_leaf(def, leaf, ret, param_copied, &leaf_ptrs))
+}
+
+/// `leaf` evaluates to a struct block of type `ret` that nobody else holds:
+/// a struct literal, a local bound once to one, or a parameter that receives
+/// the site-J entry copy. `leaf_ptrs` are the result expressions of `def`
+/// (the mentions that hand the block out).
+fn fresh_struct_leaf(
+    def: &HirFunction,
+    leaf: &HirExpr,
+    ret: TypeId,
+    param_copied: &dyn Fn(&HirFunction, usize) -> bool,
+    leaf_ptrs: &HashSet<*const HirExpr>,
+) -> bool {
     let nparams = def.params.len();
     let local_ty = |idx: usize| {
         if idx < nparams {
@@ -111,40 +140,129 @@ fn def_returns_fresh(def: &HirFunction, ret: TypeId, param_copied: &dyn Fn(&HirF
             def.locals.get(idx - nparams).map(|l| l.ty)
         }
     };
-    let leaf_ptrs: HashSet<*const HirExpr> = leaves.iter().map(|l| *l as *const HirExpr).collect();
-    for leaf in &leaves {
-        match &leaf.kind {
-            HirExprKind::StructInit { ty, .. } if *ty == ret => {}
-            HirExprKind::Local(idx) if local_ty(*idx) == Some(ret) => {
-                let idx = *idx;
-                let let_stmt = if idx < nparams {
-                    if !param_copied(def, idx) {
-                        return false;
-                    }
-                    None
-                } else {
-                    let Some(stmt) = find_let(&def.body, idx) else {
-                        return false;
-                    };
-                    match stmt {
-                        HirStmt::Let { value: Some(v), .. } if matches!(v.kind, HirExprKind::StructInit { ty, .. } if ty == ret) =>
-                            {}
-                        _ => return false,
-                    }
-                    Some(stmt as *const HirStmt)
-                };
-                let ex = EscapeExempt {
-                    exprs: leaf_ptrs.clone(),
-                    let_stmt,
-                };
-                if local_escapes_except(&def.body, idx, &ex) {
+    match &leaf.kind {
+        HirExprKind::StructInit { ty, .. } => *ty == ret,
+        HirExprKind::Local(idx) if local_ty(*idx) == Some(ret) => {
+            let idx = *idx;
+            let let_stmt = if idx < nparams {
+                if !param_copied(def, idx) {
                     return false;
                 }
+                None
+            } else {
+                let Some(stmt) = find_let(&def.body, idx) else {
+                    return false;
+                };
+                match stmt {
+                    HirStmt::Let { value: Some(v), .. } if matches!(v.kind, HirExprKind::StructInit { ty, .. } if ty == ret) =>
+                        {}
+                    _ => return false,
+                }
+                Some(stmt as *const HirStmt)
+            };
+            let ex = EscapeExempt {
+                exprs: leaf_ptrs.clone(),
+                let_stmt,
+            };
+            !local_escapes_except(&def.body, idx, &ex)
+        }
+        _ => false,
+    }
+}
+
+/// How a `Result`/`Option` return type wraps its value: the payload struct
+/// type of `Ok`/`Some`, and whether it is an `Option`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WrappedStruct {
+    pub payload: TypeId,
+    pub is_option: bool,
+}
+
+/// A builtin wrapper constructor leaf: `Ok(x)`, `Some(x)`, `Err(x)`.
+fn wrapper_ctor(e: &HirExpr) -> Option<(&str, &[HirExpr])> {
+    let HirExprKind::Call { func, args } = &e.kind else {
+        return None;
+    };
+    let HirExprKind::Global(name) = &func.kind else {
+        return None;
+    };
+    matches!(name.as_str(), "Ok" | "Some" | "Err").then_some((name.as_str(), args.as_slice()))
+}
+
+/// Payload types whose boxed form is never a heap handle (`BoxInt` shifts,
+/// `bool` is a special), so a heap-tag check on the payload word can only
+/// match an `Ok`/`Some` struct block.
+fn scalar_payload(ty: TypeId) -> bool {
+    matches!(
+        ty,
+        TypeId::BOOL | TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32
+    )
+}
+
+/// Functions whose every result is a freshly built `Result`/`Option` whose
+/// `Ok`/`Some` payload is a fresh struct block (same leaf rule as
+/// [`compute_fresh_struct_returns`]) and whose `Err` payload is a scalar
+/// (`None` carries nil). The wrapper BOX may still be shared -- `rt_enum_new`
+/// interns boxes by payload and keeps unit-payload singletons -- so the
+/// caller frees it only through the fail-closed `rt_enum_release_fresh`.
+/// `wrapped(ty)` names the builtin wrapper types with a value-struct payload.
+pub(crate) fn compute_fresh_wrapped_returns(
+    functions: &[HirFunction],
+    excluded: &dyn Fn(&str) -> bool,
+    wrapped: &dyn Fn(TypeId) -> Option<WrappedStruct>,
+    param_copied: &dyn Fn(&HirFunction, usize) -> bool,
+) -> HashMap<String, TypeId> {
+    let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+    for func in functions {
+        by_name.entry(func.name.as_str()).or_default().push(func);
+    }
+    let mut fresh = HashMap::new();
+    'names: for (name, defs) in &by_name {
+        if !borrow_summary_name_ok(name) || excluded(name) {
+            continue;
+        }
+        let ret = defs[0].return_type;
+        let Some(shape) = wrapped(ret) else {
+            continue;
+        };
+        for def in defs {
+            // `@representation_boundary` is a review directive; it never
+            // wraps or defers the call.
+            if def.return_type != ret
+                || !borrow_summary_def_ok_with(def, &|a| a == "representation_boundary")
+                || def.params.iter().any(|p| p.name == "self")
+                || !def_returns_fresh_wrapped(def, shape, param_copied)
+            {
+                continue 'names;
             }
+        }
+        fresh.insert((*name).to_string(), ret);
+    }
+    fresh
+}
+
+fn def_returns_fresh_wrapped(
+    def: &HirFunction,
+    shape: WrappedStruct,
+    param_copied: &dyn Fn(&HirFunction, usize) -> bool,
+) -> bool {
+    let Some(leaves) = return_leaves(&def.body) else {
+        return false;
+    };
+    let mut payloads = Vec::new();
+    for leaf in &leaves {
+        match wrapper_ctor(leaf) {
+            Some(("Ok", [x])) if !shape.is_option => payloads.push(x),
+            Some(("Some", [x])) if shape.is_option => payloads.push(x),
+            Some(("Err", [x])) if !shape.is_option && scalar_payload(x.ty) => {}
+            None if shape.is_option && matches!(leaf.kind, HirExprKind::Nil) => {}
             _ => return false,
         }
     }
-    true
+    let payload_ptrs: HashSet<*const HirExpr> = payloads.iter().map(|p| *p as *const HirExpr).collect();
+    payloads
+        .iter()
+        .all(|p| fresh_struct_leaf(def, p, shape.payload, param_copied, &payload_ptrs))
 }
 
 /// The first `Let` of `idx`, searching nested lists and block expressions
@@ -270,7 +388,7 @@ pub(super) fn has_transient_scope_control(stmts: &[HirStmt]) -> bool {
 pub(super) fn collect_discarded_calls(
     stmts: &[HirStmt],
     value_dead_after: bool,
-    fresh: &HashMap<String, TypeId>,
+    fresh: &dyn Fn(&HirExpr) -> bool,
     out: &mut HashSet<usize>,
 ) {
     for (i, stmt) in stmts.iter().enumerate() {
@@ -279,7 +397,7 @@ pub(super) fn collect_discarded_calls(
                 .iter()
                 .any(|s| matches!(s, HirStmt::Expr(_) | HirStmt::Return(_)));
         if let HirStmt::Expr(e) = stmt {
-            if dead_after && fresh_call_name(e, fresh).is_some() {
+            if dead_after && fresh(e) {
                 out.insert(stmt as *const HirStmt as usize);
             }
         }
@@ -306,7 +424,7 @@ pub(super) fn collect_discarded_calls(
                         && list[j + 1..]
                             .iter()
                             .any(|t| matches!(t, HirStmt::Expr(_) | HirStmt::Return(_)))
-                        && matches!(s, HirStmt::Expr(e) if fresh_call_name(e, fresh).is_some())
+                        && matches!(s, HirStmt::Expr(e) if fresh(e))
                     {
                         out.insert(s as *const HirStmt as usize);
                     }
@@ -316,7 +434,7 @@ pub(super) fn collect_discarded_calls(
     }
 }
 
-fn fresh_call_name<'e>(e: &'e HirExpr, fresh: &HashMap<String, TypeId>) -> Option<&'e str> {
+pub(super) fn fresh_call_name<'e>(e: &'e HirExpr, fresh: &HashMap<String, TypeId>) -> Option<&'e str> {
     let HirExprKind::Call { func, .. } = &e.kind else {
         return None;
     };
@@ -331,9 +449,10 @@ fn fresh_call_name<'e>(e: &'e HirExpr, fresh: &HashMap<String, TypeId>) -> Optio
 pub(crate) fn compute_struct_return_releases(
     func: &HirFunction,
     fresh: &HashMap<String, TypeId>,
+    wrapped: &HashMap<String, TypeId>,
 ) -> StructReturnReleases {
     let mut plan = StructReturnReleases::default();
-    if fresh.is_empty() {
+    if fresh.is_empty() && wrapped.is_empty() {
         return plan;
     }
     let nparams = func.params.len();
@@ -347,7 +466,7 @@ pub(crate) fn compute_struct_return_releases(
     collect_discarded_calls(
         &func.body,
         func.return_type == TypeId::VOID,
-        fresh,
+        &|e| fresh_call_name(e, fresh).is_some() || fresh_call_name(e, wrapped).is_some(),
         &mut plan.discarded_calls,
     );
     visit_lists(&func.body, &mut |list| {
@@ -370,11 +489,16 @@ pub(crate) fn compute_struct_return_releases(
                     let Some(local) = func.locals.get(l - nparams) else {
                         continue;
                     };
-                    if fresh_call_name(v, fresh).is_none() || local.ty != v.ty {
+                    let is_wrapped = fresh_call_name(v, wrapped).is_some();
+                    if (fresh_call_name(v, fresh).is_none() && !is_wrapped) || local.ty != v.ty {
                         continue;
                     }
                     let ex = EscapeExempt {
-                        exprs: HashSet::new(),
+                        exprs: if is_wrapped {
+                            wrapped_read_exempt(&func.body, l)
+                        } else {
+                            HashSet::new()
+                        },
                         let_stmt: Some(stmt as *const HirStmt),
                     };
                     if local_escapes_except(&func.body, l, &ex) {
@@ -391,6 +515,9 @@ pub(crate) fn compute_struct_return_releases(
                         continue;
                     }
                     plan.release_locals.insert(l);
+                    if is_wrapped {
+                        plan.wrapped_locals.insert(l);
+                    }
                     let mut rets = Vec::new();
                     collect_returns(&list[i + 1..], &mut rets);
                     for r in rets {
@@ -402,4 +529,73 @@ pub(crate) fn compute_struct_return_releases(
         }
     });
     plan
+}
+
+/// Builtins that only test which variant `args[0]` holds
+/// (`is_ok`/`is_err`/`is_some`/`is_none`).
+const VARIANT_TESTS: &[&str] = &["rt_enum_check_variant", "rt_is_some", "rt_is_none"];
+
+/// Mentions of the wrapped local `l` that neither keep the wrapper nor hand
+/// out its payload block: the argument of a variant test, the argument of a
+/// `.unwrap()` (`rt_unwrap_or_trap`) that is the root of a field chain, and a
+/// cast of such a field chain (a field VALUE, never the block's address).
+/// Every other mention stays an escape for `local_escapes_except`.
+fn wrapped_read_exempt(body: &[HirStmt], l: usize) -> HashSet<*const HirExpr> {
+    fn unwrap_of_local(e: &HirExpr, l: usize) -> Option<&HirExpr> {
+        match &e.kind {
+            HirExprKind::BuiltinCall { name, args } if name == "rt_unwrap_or_trap" && args.len() == 1 => {
+                matches!(args[0].kind, HirExprKind::Local(i) if i == l).then_some(&args[0])
+            }
+            _ => None,
+        }
+    }
+    /// The `Local(l)` under `x.unwrap().f1...fn` (at least one field).
+    fn chain_local(e: &HirExpr, l: usize) -> Option<&HirExpr> {
+        let HirExprKind::FieldAccess { receiver, .. } = &e.kind else {
+            return None;
+        };
+        let mut base: &HirExpr = receiver;
+        while let HirExprKind::FieldAccess { receiver, .. } = &base.kind {
+            base = receiver;
+        }
+        unwrap_of_local(base, l)
+    }
+    fn walk(e: &HirExpr, l: usize, out: &mut HashSet<*const HirExpr>) {
+        match &e.kind {
+            HirExprKind::BuiltinCall { name, args }
+                if VARIANT_TESTS.contains(&name.as_str())
+                    && matches!(args.first().map(|a| &a.kind), Some(HirExprKind::Local(i)) if *i == l) =>
+            {
+                out.insert(&args[0] as *const HirExpr);
+            }
+            HirExprKind::FieldAccess { .. } => {
+                if let Some(local) = chain_local(e, l) {
+                    out.insert(local as *const HirExpr);
+                }
+            }
+            HirExprKind::Cast { expr, .. } if chain_local(expr, l).is_some() => {
+                out.insert(e as *const HirExpr);
+            }
+            // A deferred body may outlive the frame: its mentions stay escapes.
+            HirExprKind::Lambda { .. }
+            | HirExprKind::GeneratorCreate { .. }
+            | HirExprKind::FutureCreate { .. }
+            | HirExprKind::ActorSpawn { .. } => return,
+            _ => {}
+        }
+        let mut children = Vec::new();
+        expr_children(e, &mut children);
+        for c in children {
+            walk(c, l, out);
+        }
+    }
+    let mut out = HashSet::new();
+    visit_lists(body, &mut |list| {
+        for stmt in list {
+            for e in stmt_direct_exprs(stmt) {
+                walk(e, l, &mut out);
+            }
+        }
+    });
+    out
 }

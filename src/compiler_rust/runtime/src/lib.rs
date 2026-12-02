@@ -1054,6 +1054,7 @@ pub use value::{
     rt_is_none_variant,
     rt_enum_register_name,
     rt_enum_payload,
+    rt_enum_release_fresh,
     rt_option_float_bits,
     rt_option_float_pack,
     rt_option_float_tag,

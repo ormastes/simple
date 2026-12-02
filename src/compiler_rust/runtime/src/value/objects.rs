@@ -543,6 +543,36 @@ pub extern "C" fn rt_enum_new_none(enum_id: u32, discriminant: u32, payload: Run
     enum_new_with_flags(enum_id, discriminant, payload, RT_ENUM_FLAG_NONE_VARIANT)
 }
 
+/// Free the box of an enum value the compiler proved the caller drops (a
+/// `Result`/`Option` a call returned). Twin of `rt_enum_release_fresh` in
+/// src/runtime/runtime_native.c, with the same fail-closed contract: returns
+/// 0 and frees nothing for an unregistered value (also a double release), a
+/// unit payload (the C runtime shares those as singletons), or while a
+/// transient scope or session heap that may own the box is live. Otherwise
+/// unregisters and frees the box, never its payload, and returns 1.
+/// Bug: doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md
+#[no_mangle]
+pub extern "C" fn rt_enum_release_fresh(value: RuntimeValue) -> i64 {
+    let Some(ptr) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) else {
+        return 0;
+    };
+    let payload = unsafe { (*ptr).payload };
+    if payload.is_nil() || payload.to_raw() == 0 || payload.is_bool() {
+        return 0;
+    }
+    if super::collections::transient_or_session_heap_live() {
+        return 0;
+    }
+    if !super::heap::unregister_heap_ptr_checked(ptr as *mut HeapHeader) {
+        return 0;
+    }
+    unsafe {
+        let layout = std::alloc::Layout::from_size_align(std::mem::size_of::<RuntimeEnum>(), 8).unwrap();
+        std::alloc::dealloc(ptr as *mut u8, layout);
+    }
+    1
+}
+
 /// `rt_enum_new` with the header flags of the enum being copied.
 #[inline]
 pub(crate) fn enum_new_with_flags(enum_id: u32, discriminant: u32, payload: RuntimeValue, flags: u16) -> RuntimeValue {

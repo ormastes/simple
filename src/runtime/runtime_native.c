@@ -13497,6 +13497,29 @@ int64_t rt_enum_new_none(int32_t enum_id, int32_t discriminant, int64_t payload)
     return value;
 }
 
+/* Free the box of an enum value the compiler proved the caller drops: a
+ * `Result`/`Option` a call returned (bug native_struct_arg_per_call_leak_2026-12-01,
+ * "Result/Option wrappers"). The compiler cannot prove the BOX is private,
+ * only that no Simple code reads this handle again, so this refuses -- and
+ * returns 0 -- for every box another holder may share:
+ *   - not a registered enum (also catches a double release);
+ *   - a unit-payload singleton (None, Ok(true), Err(0), ...);
+ *   - the interned box for its key: rt_enum_new hands the same pointer to
+ *     every later construction with an equal payload (Err(-9) every call);
+ *   - owned by a transient scope or session heap, whose end frees it.
+ * Otherwise it unregisters and frees the box (never its payload) and
+ * returns 1. */
+int64_t rt_enum_release_fresh(int64_t value) {
+    RtCoreEnum* e = rt_core_as_enum(value);
+    if (!e) return 0;
+    if (enum_payload_is_unit(e->payload)) return 0;
+    if (e->transient_scope_id != 0) return 0;
+    if (enum_intern_find((int32_t)e->enum_id, (int32_t)e->discriminant, e->payload) == value) return 0;
+    if (!rt_core_unregister_immortal_ptr(e)) return 0;
+    free(e);
+    return 1;
+}
+
 int64_t rt_enum_discriminant(int64_t value) {
     RtCoreEnum* e = rt_core_as_enum(value);
     return e ? (int64_t)e->discriminant : -1;

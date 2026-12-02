@@ -1766,7 +1766,11 @@ impl<'a> MirLowerer<'a> {
                     .contains(&(stmt as *const HirStmt as usize))
                     && self.is_plain_fresh_struct_call(expr, vreg)
                 {
-                    self.emit_guarded_struct_free(vreg)?;
+                    if self.is_wrapped_fresh_call(expr) {
+                        self.emit_wrapped_release(vreg)?;
+                    } else {
+                        self.emit_guarded_struct_free(vreg)?;
+                    }
                     self.last_expr_value = None;
                     return Ok(());
                 }
@@ -3233,11 +3237,44 @@ impl<'a> MirLowerer<'a> {
         let HirExprKind::Global(name) = &func.kind else {
             return false;
         };
-        self.fresh_struct_returns.get(name) == Some(&expr.ty)
+        (self.fresh_struct_returns.get(name) == Some(&expr.ty) || self.fresh_wrapped_returns.get(name) == Some(&expr.ty))
             && self
                 .last_plain_call
                 .as_ref()
                 .is_some_and(|(n, r)| n == name && *r == result)
+    }
+
+    /// `expr` calls a `fresh_wrapped_returns` function (a `Result`/`Option`
+    /// around a fresh struct), not a plain fresh-struct one.
+    fn is_wrapped_fresh_call(&self, expr: &HirExpr) -> bool {
+        matches!(&expr.kind, HirExprKind::Call { func, .. }
+            if matches!(&func.kind, HirExprKind::Global(name) if self.fresh_wrapped_returns.get(name) == Some(&expr.ty)))
+    }
+
+    /// Release a dropped `Result`/`Option` from a `fresh_wrapped_returns`
+    /// callee: read its payload word, free the box through the fail-closed
+    /// `rt_enum_release_fresh` (which keeps interned, singleton and
+    /// scope-owned boxes), then free the payload's OUTER block behind the
+    /// heap-tag check. The callee's `Err`/`None` payloads are scalars or nil,
+    /// so only an `Ok`/`Some` struct block passes that check.
+    fn emit_wrapped_release(&mut self, value: VReg) -> MirLowerResult<()> {
+        let payload = self.with_func(|func, current_block| {
+            let payload = func.new_vreg();
+            let released = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(payload),
+                target: CallTarget::from_name("rt_enum_payload"),
+                args: vec![value],
+            });
+            block.instructions.push(MirInst::Call {
+                dest: Some(released),
+                target: CallTarget::from_name("rt_enum_release_fresh"),
+                args: vec![value],
+            });
+            payload
+        })?;
+        self.emit_guarded_struct_free(payload)
     }
 
     /// Free the OUTER block of a struct handle in `value` with `rt_free`,
@@ -3315,7 +3352,11 @@ impl<'a> MirLowerer<'a> {
             block.instructions.push(MirInst::Load { dest: value, addr, ty });
             value
         })?;
-        self.emit_guarded_struct_free(value)
+        if self.struct_return_releases.wrapped_locals.contains(&local_index) {
+            self.emit_wrapped_release(value)
+        } else {
+            self.emit_guarded_struct_free(value)
+        }
     }
 
     /// Returned-struct release (b), list fall-through: free each

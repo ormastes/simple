@@ -258,7 +258,8 @@ freshness), generic callees (#13438 copies at the call site; not admitted),
 methods, closures, a tail statement-level `if` (`return_leaves` declines it),
 `Result`/`Option` wrappers (the struct is extracted and bound, so the payload
 escapes the wrapper; `descriptor_stat_snapshot_v1` is unchanged at 299 B/call
-on both seeds, identical binary), and nested blocks of a freed struct.
+on both seeds, identical binary; handled since, see the Lane W section
+below), and nested blocks of a freed struct.
 
 Evidence (seed, `compile --native`, cranelift, aarch64, 1M calls, base
 `5a9149b3b3d82fb0` -> fixed `62e239f9a7c79682`, sha256 prefixes):
@@ -322,6 +323,134 @@ Pure-Simple twin (NOT implemented in this lane; needs Stage 2):
   with list-end and `return` exits hooked the way `emit_pending_resource_drops`
   is (7 of 15 `terminate_return` sites are hooked today; see "Remaining").
   The twin's per-backend aggregate representation (see "Remaining") applies.
+
+## Result/Option wrappers (2026-12-02, Lane W)
+
+The Lane T release did not reach `Result<Struct, E>` / `Option<Struct>`
+returns. The seed now frees the wrapper box and the outer payload block of
+such a result when the caller drops it. The caller shapes are the same as
+Lane T: (a) a dropped call statement, or (b) `val r = f(..)` where every
+other mention of `r` is one of these:
+
+- a variant test (`is_ok`/`is_err`/`is_some`/`is_none`, lowered to
+  `rt_enum_check_variant`/`rt_is_some`/`rt_is_none`);
+- `r.unwrap()` (`rt_unwrap_or_trap`) as the root of a field chain;
+- a cast of such a field chain.
+
+These shapes keep everything: a bare `unwrap()`, `unwrap_err()`, `match`,
+`?`, a store, a return, a pass, or a capture.
+
+**The wrapper box is not provably private.** A plain `rt_free` would be a
+use-after-free on the C runtime. `rt_enum_new` interns boxes by
+`(enum_id, discriminant, payload)` while its 4096-entry table has room, so
+`Err(-9)` is the same box on every call. Unit payloads (`None`, `Ok(true)`,
+`Err(0)`) are process singletons. Every box is also registered in the
+immortal registry, so a freed one would stay a "registered enum" at an
+address malloc reuses.
+
+The box is therefore released through a new fail-closed runtime call,
+`rt_enum_release_fresh`:
+
+- C: `src/runtime/runtime_native.c`, next to `rt_enum_new`.
+- Rust twin: `runtime/src/value/objects.rs`.
+
+It returns 0 and frees nothing for any of these:
+
+- a value that is not a registered enum (this also catches a double
+  release);
+- a unit payload;
+- the interned box for its key;
+- a box owned by a transient scope or session. The Rust twin refuses
+  whenever a scope or session is live.
+
+Otherwise it unregisters and frees the box, never the payload.
+
+The payload outer block is freed behind the Lane T heap-tag check. This is
+exact only because the callee summary (`compute_fresh_wrapped_returns`)
+admits a function only when every result leaf is one of these:
+
+- `Ok(p)` / `Some(p)`, where `p` is fresh by the Lane T rule (struct
+  literal, once-bound local, site-J-copied parameter);
+- `Err(x)` with `x` of type `bool`/`i8..i64`/`u8..u32`;
+- `None`.
+
+`BoxInt` shifts and `bool` is a special, so an `Err`/`None` payload word is
+never heap-tagged. `Err(text)` and `Err(u64)` (which can box to the heap)
+are therefore not admitted. If the box is interned and kept, freeing its
+fresh payload is still sound: no other holder can have built `Ok(p)` for a
+pointer the callee just allocated, and a later `Ok(p')` at the reused
+address gets back a box whose payload equals `p'`.
+
+Not admitted, so these still leak:
+
+- a callee carrying any attribute other than the review-only
+  `@representation_boundary`;
+- a call leaf;
+- a generic, class, nested (`Option<Result<..>>`) or user-enum payload;
+- `match` / `if val` bindings and `val s = r.unwrap()`. The payload is
+  bound there, so it escapes under this rule.
+  `native_tool_metadata_v1` (`match observed: Ok(value): value`) is in this
+  group.
+
+Evidence. Seed `compile --native`, C runtime, aarch64. Base sha256 prefix
+`2e2214c024fdec73` to fixed `f56298320423fefb`; the probe binaries are byte-identical to those from the measurement seed, which also carried an env-gated sabotage switch, since removed:
+
+| probe | base | fixed |
+|---|---|---|
+| `Ok(Memo{text, i64, Inner})`, `is_ok` + `unwrap().length`, 1M calls | 295 B/call | 131 B/call (the nested `Inner` and text, as Lane T) |
+| `descriptor_stat_snapshot_v1(1)`, `is_ok` + `unwrap().size as i64`, 100k | 299 B/call | 149 B/call (`SIMPLE_MEM_HARDEN=1`: 331 -> 182) |
+
+Use-after-free probe. 6000 iterations, more than the 4096 intern entries.
+Each iteration does these, with 8 struct allocations between each free and
+the next read:
+
+- dropped `Ok`/`Err(-9)`/`Some`/`None` results;
+- field reads after `churn`;
+- alias callees: `Ok(G_MEMO)`, a global `Result`, `Ok(<stashed local>)`;
+- a `kept` payload.
+
+It prints byte-identical output on the base and fixed seeds in every
+mode:
+
+- plain native;
+- `SIMPLE_MEM_HARDEN=1`;
+- glibc `libc_malloc_debug.so.0` with
+  `GLIBC_TUNABLES=glibc.malloc.check=3:glibc.malloc.perturb=165`;
+- `MALLOC_CHECK_=3 MALLOC_PERTURB_=165`;
+- the seed JIT lane (`SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1`,
+  Rust runtime).
+
+Positive control: a seed with the callee summary sabotaged to admit every
+wrapped return SEGVs (rc 139) in all native modes and aborts on the JIT
+lane (`free(): double free detected`).
+
+Tests and checks:
+
+- Seed tests: `compiler/tests/returned_result_free.rs` (6 tests). On the
+  base lowering 3 failed and 3 passed (red). The sabotage fails the 2
+  alias/escape tests.
+- C selfcheck: `src/runtime/test/rt_enum_release_fresh_selfcheck.c`, wired
+  into `check-runtime-hotpath-selfchecks.shs`.
+- Rust unit test:
+  `enum_release_fresh_frees_once_and_refuses_shared_shapes`.
+
+Cross-language suite: all 17 workloads compile to byte-identical
+disassembly on both seeds (about 37-103 KB, C runtime), with identical
+checksums for all 17. No `peer_ratio_budgets` row moved, so none was
+tightened.
+
+Pure-Simple twin (NOT implemented; needs Stage 2):
+
+- callee summary over the HIR functions, next to the Lane T one (see
+  above). The leaf constructors are lowered at
+  `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl:3710`
+  (`Ok`) / `:3755`.
+- caller (a) and (b): `src/compiler/50.mir/mir_lowering_stmts.spl:2307`
+  (`HirStmtKind.Expr`) / `:2311` (`Let`).
+- the read shapes it must recognise: `rt_unwrap_or_trap` at
+  `switch_operators_calls.spl:1123` and `rt_enum_check_variant` at
+  `_MirLoweringExpr/expr_dispatch.spl:3708`.
+- the release calls the same C `rt_enum_release_fresh`.
 
 ## Remaining
 

@@ -467,6 +467,12 @@ pub fn transient_heap_scope_paused() -> bool {
     TRANSIENT_HEAP_SCOPE.with(|slot| slot.borrow().as_ref().is_some_and(|scope| scope.paused))
 }
 
+/// A transient heap scope or a session heap exists on this thread, so a fresh
+/// heap object may be owned by it (`track_transient_heap`).
+pub(crate) fn transient_or_session_heap_live() -> bool {
+    TRANSIENT_HEAP_SCOPE.with(|slot| slot.borrow().is_some()) || SESSION_HEAP.with(|slot| slot.borrow().is_some())
+}
+
 fn allocation_uses_session_v1(alloc_depth: i32, module_running: bool) -> bool {
     alloc_depth > 0 || !module_running
 }
