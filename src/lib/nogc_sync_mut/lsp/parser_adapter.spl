@@ -84,43 +84,81 @@ class ParserAdapter:
         """Parse source text and return diagnostics."""
         match self.backend:
             case TreeSitter:
-                # Delegate to tree-sitter (handled by existing LspServer code)
-                # This path is not used directly; the adapter is for the core path
-                ParseResult(success: true, diagnostics: [], semantic_tokens: [])
+                # Never return false success:true when TreeSitter SFFI is unavailable here.
+                ParseResult(
+                    success: false,
+                    diagnostics: [ParseDiagnostic(
+                        line: 0, column: 0, end_line: 0, end_column: 0,
+                        message: "TreeSitter parser is unavailable in this adapter",
+                        severity: 1
+                    )],
+                    semantic_tokens: []
+                )
             case CoreParser:
                 self.parse_with_core(source)
 
     fn parse_with_core(source: text) -> ParseResult:
         """Parse using the core Simple lexer/parser.
 
-        Performs lexing and parsing, collecting any syntax errors
-        as diagnostics. Does not require SFFI.
+        Performs lexing and structural delimiter/string checking, collecting any
+        errors as diagnostics. Does not require SFFI.
         """
         var diagnostics: [ParseDiagnostic] = []
-
-        # Simple line-based error detection
-        # The full core parser (src/compiler/10.frontend/core/parser.spl) would be used in
-        # a compiled build; here we do basic syntax checking
+        var total_paren_depth = 0
+        var total_bracket_depth = 0
+        var total_brace_depth = 0
         var line_num = 0
         val lines = source.split("\n")
         for line in lines:
             val trimmed = line.trim()
 
-            # Check for common syntax errors
             if trimmed.len() > 0 and not trimmed.starts_with("#"):
-                # Unmatched parentheses (simple check)
                 var paren_depth = 0
                 var bracket_depth = 0
+                var brace_depth = 0
+                var quote = ""
+                var escaped = false
                 for i in 0..trimmed.len():
                     val ch = trimmed[i:i + 1]
+                    if quote != "":
+                        if escaped:
+                            escaped = false
+                        elif ch == "\\":
+                            escaped = true
+                        elif ch == quote:
+                            quote = ""
+                        continue
+                    if ch == "#":
+                        break
+                    if ch == "\"" or ch == "'":
+                        quote = ch
+                        continue
                     if ch == "(":
                         paren_depth = paren_depth + 1
+                        total_paren_depth = total_paren_depth + 1
                     elif ch == ")":
                         paren_depth = paren_depth - 1
+                        total_paren_depth = total_paren_depth - 1
                     elif ch == "[":
                         bracket_depth = bracket_depth + 1
+                        total_bracket_depth = total_bracket_depth + 1
                     elif ch == "]":
                         bracket_depth = bracket_depth - 1
+                        total_bracket_depth = total_bracket_depth - 1
+                    elif ch == "{":
+                        brace_depth = brace_depth + 1
+                        total_brace_depth = total_brace_depth + 1
+                    elif ch == "}":
+                        brace_depth = brace_depth - 1
+                        total_brace_depth = total_brace_depth - 1
+
+                if quote != "":
+                    diagnostics = diagnostics.push(ParseDiagnostic(
+                        line: line_num, column: 0,
+                        end_line: line_num, end_column: trimmed.len(),
+                        message: "Unterminated string literal",
+                        severity: 1
+                    ))
 
                 if paren_depth < 0:
                     val diag = ParseDiagnostic(
@@ -140,7 +178,32 @@ class ParserAdapter:
                     )
                     diagnostics = diagnostics.push(diag)
 
+                if brace_depth < 0:
+                    diagnostics = diagnostics.push(ParseDiagnostic(
+                        line: line_num, column: 0,
+                        end_line: line_num, end_column: trimmed.len(),
+                        message: "Unmatched closing brace",
+                        severity: 1
+                    ))
+
             line_num = line_num + 1
+
+        val last_line = if lines.len() > 0: lines.len() - 1 else: 0
+        if total_paren_depth > 0:
+            diagnostics = diagnostics.push(ParseDiagnostic(
+                line: last_line, column: 0, end_line: last_line, end_column: 1,
+                message: "Unclosed parenthesis '('", severity: 1
+            ))
+        if total_bracket_depth > 0:
+            diagnostics = diagnostics.push(ParseDiagnostic(
+                line: last_line, column: 0, end_line: last_line, end_column: 1,
+                message: "Unclosed bracket '['", severity: 1
+            ))
+        if total_brace_depth > 0:
+            diagnostics = diagnostics.push(ParseDiagnostic(
+                line: last_line, column: 0, end_line: last_line, end_column: 1,
+                message: "Unclosed brace '{'", severity: 1
+            ))
 
         ParseResult(
             success: diagnostics.len() == 0,
