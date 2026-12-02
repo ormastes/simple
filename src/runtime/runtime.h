@@ -670,6 +670,8 @@ int64_t  rt_string_concat(int64_t left, int64_t right);
 int64_t  rt_tls_client_connect(int64_t host, int64_t port);
 int64_t  rt_tls_client_connect_with_sni(int64_t host, int64_t port, int64_t server_name);
 int64_t  rt_tls_client_connect_address_with_sni_timeout(int64_t address, int64_t port, int64_t server_name, int64_t timeout_ms);
+/* STARTTLS: wrap an already-connected rt_io_tcp fd; owns it only on success. */
+int64_t  rt_tls_client_upgrade_tcp(int64_t tcp_fd, int64_t server_name);
 int64_t  rt_tls_client_write(int64_t handle, int64_t data);
 int64_t  rt_tls_client_write_timeout(int64_t handle, int64_t data, int64_t timeout_ms);
 int64_t  rt_tls_client_read(int64_t handle, int64_t max_bytes);
@@ -929,6 +931,7 @@ int64_t  rt_io_socket_send_nosigpipe(int64_t fd, int64_t data);
 int64_t  rt_io_tcp_write_text(int64_t fd, int64_t text);
 int64_t  rt_io_tcp_write_bytes(int64_t fd, int64_t data);
 bool     rt_io_tcp_flush(int64_t fd);
+int64_t  rt_io_tcp_probe_peer(int64_t fd);  /* 0=Alive 1=Closed 2=DataPending 3=Unsupported */
 bool     rt_io_tcp_close(int64_t fd);
 int64_t  rt_io_tcp_local_addr(int64_t fd);
 int64_t  rt_io_tcp_peer_addr(int64_t fd);

@@ -21,6 +21,8 @@ export use std.nogc_sync_mut.io.tls_stream_client.{rt_tls_client_connect_address
 extern fn rt_tls_client_connect(host: text, port: i64) -> i64
 @unsafe(reason: "raw rustls SNI connection-handle ABI; negative sentinel means validation, TCP, TLS, or trust failure", capabilities: [ffi])
 extern fn rt_tls_client_connect_with_sni(host: text, port: i64, server_name: text) -> i64
+@unsafe(reason: "raw rustls STARTTLS upgrade-handle ABI; negative sentinel means not an open TCP stream, invalid server name, or handshake/trust failure, and leaves the TCP handle open and caller-owned", capabilities: [ffi])
+extern fn rt_tls_client_upgrade_tcp(tcp_fd: i64, server_name: text) -> i64  # Consumes tcp_fd on success
 @unsafe(reason: "raw rustls write-count ABI; negative sentinel means contract or I/O failure", capabilities: [ffi])
 extern fn rt_tls_client_write(conn: i64, data: text) -> i64
 @unsafe(reason: "raw rustls read ABI; nil means contract or I/O failure, empty text means clean EOF", capabilities: [ffi])
@@ -125,6 +127,29 @@ fn tls_connect_with_sni(host: text, port: i64, server_name: text) -> Result<TlsC
     if is_invalid_handle(handle):
         return Err("TLS SNI connect failed: {host}:{port}")
     Ok(TlsClientConnection(handle: handle, host: host, port: port, is_valid: true))
+
+fn tls_upgrade_tcp(tcp_fd: i64, server_name: text) -> Result<TlsClientConnection, text>:
+    """Wrap an already-connected plaintext TCP stream in a TLS client session
+    (client side of STARTTLS: SMTP 587, IMAP 143, POP3 STLS).
+
+    Call after the server's go-ahead reply (`220` / tagged `OK` / `+OK`) and
+    with no unread plaintext buffered: the handshake starts with the next
+    bytes on the wire. `server_name` is the SNI and certificate-verification
+    hostname. On success `tcp_fd` is consumed and must not be used again; on
+    failure it is left open and still owned by the caller.
+
+    Example:
+        fd = rt_io_tcp_connect_timeout("192.0.2.1:587", 5000)
+        conn = tls_upgrade_tcp(fd, "smtp.example.com")
+    """
+    if tcp_fd < 0:
+        return Err("TLS upgrade: invalid TCP handle")
+    var handle: i64 = -1
+    unsafe(capabilities: [ffi]):
+        handle = rt_tls_client_upgrade_tcp(tcp_fd, server_name)
+    if is_invalid_handle(handle):
+        return Err("TLS upgrade failed: {server_name}")
+    Ok(TlsClientConnection(handle: handle, host: server_name, port: 0, is_valid: true))
 
 fn tls_write(conn: TlsClientConnection, data: text) -> Result<i64, text>:
     """Write data to TLS connection
@@ -326,11 +351,11 @@ fn tls_is_handshake_complete(conn: TlsClientConnection) -> Result<bool, text>:
 
 export TlsClientConnection, TlsServerConnection, TlsServer
 export TlsConnectionInfo
-export tls_connect, tls_connect_with_sni, tls_write, tls_read, tls_read_timeout, tls_close
+export tls_connect, tls_connect_with_sni, tls_upgrade_tcp, tls_write, tls_read, tls_read_timeout, tls_close
 export tls_server_create, tls_server_accept, tls_server_write, tls_server_read
 export tls_server_close_connection, tls_server_shutdown, tls_server_upgrade_tcp
 export tls_get_connection_info, tls_is_handshake_complete
-export rt_tls_client_connect, rt_tls_client_connect_with_sni
+export rt_tls_client_connect, rt_tls_client_connect_with_sni, rt_tls_client_upgrade_tcp
 export rt_tls_client_write
 export rt_tls_client_read_checked, rt_tls_client_read_timeout_checked, rt_tls_get_protocol_version
 export rt_tls_server_create, rt_tls_server_accept, rt_tls_server_write

@@ -23373,6 +23373,37 @@ bool rt_io_tcp_flush(int64_t fd) {
     return setsockopt((int)fd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag)) == 0;
 }
 
+/* Non-consuming peer probe: 0=Alive 1=Closed 2=DataPending 3=Unsupported.
+ * Never blocks and never consumes bytes (poll + MSG_PEEK). */
+int64_t rt_io_tcp_probe_peer(int64_t fd) {
+    if (fd < 0 || fd > 2147483647) return 3;
+    struct pollfd pfd;
+    memset(&pfd, 0, sizeof(pfd));
+    pfd.fd = (int)fd;
+    pfd.events = POLLIN;
+    int ready = poll(&pfd, 1, 0);
+    if (ready < 0 || (pfd.revents & POLLNVAL)) return 3;
+    if (ready == 0) return 0;
+#if defined(_WIN32)
+    u_long avail = 0;
+    if (ioctlsocket((SOCKET)fd, FIONREAD, &avail) != 0) {
+        int err = WSAGetLastError();
+        return (err == WSAENOTSOCK || err == WSAEBADF || err == WSANOTINITIALISED) ? 3 : 1;
+    }
+    if (avail > 0) return 2;
+    if (pfd.revents & (POLLHUP | POLLERR)) return 1;
+    return 0;
+#else
+    char byte;
+    ssize_t n = recv((int)fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (n > 0) return 2;
+    if (n == 0) return 1;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
+    if (errno == EBADF || errno == ENOTSOCK) return 3;
+    return 1;
+#endif
+}
+
 bool rt_io_tcp_close(int64_t fd) {
     return close((int)fd) == 0;
 }

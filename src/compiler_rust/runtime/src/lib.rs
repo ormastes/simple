@@ -566,6 +566,7 @@ fn runtime_symbol_table_excludes_disabled_tls_providers() {
         "rt_tls_server_read_checked",
         "rt_tls_server_shutdown",
         "rt_tls_server_upgrade_tcp",
+        "rt_tls_client_upgrade_tcp",
         "rt_tls_server_write",
         "rt_tls_server_write_bytes",
     ];
@@ -1201,6 +1202,7 @@ pub use value::{
     rt_browser_http_job_cancel, rt_browser_http_job_free, rt_browser_http_job_poll, rt_browser_http_job_start,
     rt_browser_http_job_start_public_limited, rt_browser_http_job_take_error, rt_browser_http_job_take_response,
     rt_dns_lookup, rt_dns_lookup_timeout_ms, rt_io_tcp_connect, rt_io_tcp_connect_timeout, rt_io_tcp_drain_line, rt_io_tcp_flush,
+    rt_io_tcp_probe_peer,
     rt_io_tcp_local_addr, rt_io_tcp_peer_addr, rt_io_tcp_read, rt_io_tcp_read_exact, rt_io_tcp_read_exact_len,
     rt_io_tcp_read_line, rt_io_tcp_set_nodelay, rt_io_tcp_set_read_timeout, rt_io_tcp_set_write_timeout,
     rt_io_tcp_shutdown, rt_io_tcp_write, rt_io_tcp_write_text, rt_io_tcp_write_text_read_exact_len, rt_io_udp_bind,
@@ -1216,7 +1218,7 @@ pub use value::{
     rt_tls_client_write, rt_tls_client_write_timeout, rt_tls_get_cipher_suite, rt_tls_get_negotiated_alpn,
     rt_tls_get_protocol_version, rt_tls_is_handshake_complete, rt_tls_server_accept, rt_tls_server_close_connection,
     rt_tls_server_create, rt_tls_server_create_from_der, rt_tls_server_read_checked, rt_tls_server_shutdown,
-    rt_tls_server_upgrade_tcp, rt_tls_server_write, rt_tls_server_write_bytes,
+    rt_tls_client_upgrade_tcp, rt_tls_server_upgrade_tcp, rt_tls_server_write, rt_tls_server_write_bytes,
 };
 
 // Re-export contract violation types and SFFI functions (CTR-050-054)

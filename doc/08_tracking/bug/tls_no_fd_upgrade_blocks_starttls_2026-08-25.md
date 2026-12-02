@@ -67,3 +67,54 @@ the runtime has no in-place TLS upgrade (missing rt_tls_client_from_fd; ...)".
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 runtime feature gap (fd upgrade); owner: TLS facade lane.
+## 2026-11-30 lane p3-y2: runtime upgrade implemented; infra_mail wiring remains
+
+The missing runtime entry point now exists in every lane. It is named
+`rt_tls_client_upgrade_tcp(tcp_fd, server_name) -> i64`, mirroring the
+server-side `rt_tls_server_upgrade_tcp` that already shipped. On success it
+consumes the TCP handle. On failure it returns -1 and leaves the socket open
+and owned by the caller.
+
+- Rust runtime (`value/net_tls.rs`): `rt_tls_client_upgrade_tcp`, plus
+  `tls_client_upgrade_stream` for the interpreter. The handshake runs eagerly,
+  like `rt_tls_client_connect`, under the same platform verifier. The
+  registration and handshake code is shared with the connect path
+  (`register_tls_client_and_handshake`).
+- Interpreter (`interpreter_native_net.rs`): `rt_tls_client_upgrade_tcp_interp`
+  over the interpreter's socket table. It is registered in
+  `interpreter_extern/mod.rs`, and the symbol is listed in `runtime_symbols.rs`,
+  `lib.rs` and `value/mod.rs`.
+- C runtime (`runtime_https_openssl_core.c`, `runtime.h`): `simple_tls_connect_impl`
+  takes an `existing_fd`. The upgrade sets `O_NONBLOCK`, which the
+  deadline-polled TLS I/O expects. On failure it restores the caller's flags and
+  does not close the fd. There is also a `-1` stub for builds without OpenSSL or
+  on Windows. Because of this twin, the symbol is not single-lane.
+- Facade (`src/lib/nogc_sync_mut/io/tls_sffi.spl`): the
+  `tls_upgrade_tcp(tcp_fd, server_name) -> Result<TlsClientConnection, text>`
+  facade and the backed extern, both exported.
+
+Verification:
+
+- `cargo test -p simple-runtime --features runtime-tls --lib server_upgrade_tests`
+  passes 6/6. `client_starttls_upgrade_wraps_the_registered_plain_stream` runs a
+  real SMTP-style exchange (`220` / `STARTTLS` / `220`), upgrades the client in
+  place against the fixture CA, does a ping/pong echo, and checks that the TCP
+  handle is consumed. `failed_client_upgrade_returns_minus_one_and_keeps_the_plain_stream`
+  covers the failure path.
+- The fresh seed (`C:/dev/lanes/p3-y2-simple.exe`) passes 3/3 on
+  `test/01_unit/lib/nogc_sync_mut/io/tls_upgrade_tcp_spec.spl`: an invalid handle
+  is refused, a listener is refused and stays registered, and a handshake against
+  a non-TLS peer that hangs up returns Err while the plain socket can still be
+  closed.
+
+**Status: open (partially fixed).** The recorded symptom still reproduces at this commit (`mail_send` refuses 587), so the remaining work is implementation, not verification:
+
+1. `app.llm_caret.infra_mail` still refuses `smtp_port: 587` before connecting.
+   `starttls_begin`/`starttls_feed` are not yet driven over a live socket and
+   handed to `tls_upgrade_tcp`. `infra_mail_starttls.spl` and its spec still name
+   the old `rt_tls_client_from_fd` gap text (`STARTTLS_MISSING_RUNTIME_SYMBOL`,
+   spec `:139`/`:141`). These must change together with the wiring.
+2. A live-row check needs a STARTTLS server whose certificate the platform
+   verifier trusts (`check-llm-caret-infra-live.shs`). None is available here.
+3. The C twin was checked by review only, because this Windows host has no POSIX
+   or OpenSSL headers.

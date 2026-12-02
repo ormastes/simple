@@ -654,6 +654,50 @@ pub extern "C" fn rt_io_tcp_flush(handle: i64) -> bool {
     native_tcp_flush(handle) == NetError::Success as i64
 }
 
+/// Non-consuming peer probe: 0=Alive 1=Closed 2=DataPending 3=Unsupported.
+/// Never blocks and never consumes bytes. Unix peeks with `MSG_DONTWAIT`, so
+/// the socket's blocking mode is untouched; elsewhere the probe briefly
+/// switches the stream non-blocking and restores the runtime default
+/// (blocking), since std cannot query the previous mode.
+pub fn tcp_probe_peer_stream(stream: &TcpStream) -> i64 {
+    let mut byte = [0u8; 1];
+    #[cfg(unix)]
+    let peeked: std::io::Result<usize> = {
+        use std::os::unix::io::AsRawFd;
+        let n = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                byte.as_mut_ptr() as *mut libc::c_void,
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n as usize) }
+    };
+    #[cfg(not(unix))]
+    let peeked: std::io::Result<usize> = {
+        if stream.set_nonblocking(true).is_err() {
+            return 3;
+        }
+        let result = stream.peek(&mut byte);
+        if stream.set_nonblocking(false).is_err() {
+            return 3;
+        }
+        result
+    };
+    match peeked {
+        Ok(0) => 1,
+        Ok(_) => 2,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => 0,
+        Err(_) => 1,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rt_io_tcp_probe_peer(handle: i64) -> i64 {
+    with_socket!(handle, TcpStream, |_| 3, stream => tcp_probe_peer_stream(stream))
+}
+
 #[no_mangle]
 pub extern "C" fn rt_io_tcp_close(handle: i64) -> bool {
     native_tcp_close(handle) == NetError::Success as i64
