@@ -141,13 +141,18 @@ receiver is still evaluated first (`mkw(g).m(b: g.next(), a: g.next())` gives 32
   `StructInit` is still the last instruction before the consuming call. The
   literal therefore stays the direct, unbound argument that `TempWalk` registers
   and `release_temp_objects` confirms from the emitted call, and it is still freed.
+- **Slot-0 direct call.** Bindings that land in a slot-0 direct call go inside
+  its first argument, so a fresh-factory result there
+  (`w.plus(b: Pt(x: g.next(), y: 4), a: mk(g.next()))`) stays the direct
+  argument the todo 611 temporary release frees.
 - **No-conflict calls** are unchanged, so `h.plus(b: Pt(..), a: q)` frees exactly as before.
-- **Overtaken fresh-factory result** (`w.plus(b: mk(g.next()), a: mk(g.next()))`):
-  the call is impure and must run in order, so it is bound to a `LetIn` local.
+- **Overtaken fresh-factory result or `var` class local**
+  (`w.plus(b: mk(g.next()), a: mk(g.next()))` or `w.plus(b: p, a: Pt(x: g.next(), y: 2))`):
+  the overtaken argument is bound to (or mentioned by) a `LetIn` local.
   `LetIn` locals are disqualified from every release proof (`array_move.rs`
-  scan and `bad` sets), and the argument becomes `Local(t)`, which `is_temp`
-  rejects. The result is never freed: a **documented leak**. It is never a
-  double free or a use-after-free, because no path frees it.
+  scan and `bad` sets), and `Local(t)` is rejected by `is_temp`. The instance
+  is never freed: a **documented leak**. It is never a double free or a
+  use-after-free, because no path frees it.
 - **Leak size**, measured by `test/fixtures/jit_named_arg_eval_order/rss.spl`
   over 500,000 calls: see "Evidence (evaluation order)" below.
 
@@ -157,35 +162,45 @@ receiver is still evaluated first (`mkw(g).m(b: g.next(), a: g.next())` gives 32
   the JIT example and the hardened example failed, the interpreter and RSS examples passed.
   The new Rust tests `hir/lower/tests/named_arg_eval_order_tests.rs` gave 3 failed and 3
   passed against the unpatched `calls.rs`. The 3 that passed are the "call unchanged" cases.
-- **Green.** Staged seed `/home/yoon/.cache/seed-stage-argorder/simple`, sha256 `99ac8f5673e9af50`
-  (`.seed-rev` 778a89b8836, matching the fix commit, `vulkan,cuda`).
-  - The spec gives `passed=4 failed=0`, plain and with `SIMPLE_MEM_HARDEN=1`.
+- **Green.** Staged seed `/home/yoon/.cache/seed-stage-argorder/simple`, sha256 `fc5bec30696578dcd613e30c17e281f27b22642b64ab760d8c6dd7731d2b4ad1`
+  (`.seed-rev` `ab64c432151984e0d28b38d488b35206c467af1e`, `vulkan,cuda`).
+  - `test/01_unit/compiler/driver/jit_named_arg_eval_order_spec.spl` gives `passed=5 failed=0`, plain and with `SIMPLE_MEM_HARDEN=1`.
   - Every fixture line matches the interpreter on `engine=cranelift-jit demoted=no`.
-  - The Rust tests give 6/6.
-- **todo 611 release specs**, plain and hardened, on base and after:
-  - `jit_temporary_object_release_spec` 14/0
-  - `jit_factory_object_release_spec` 15/0
-  - `jit_receiver_object_release_spec` 12/0
-  - `jit_block_object_release_spec` 11/0
+  - Rust unit tests (`simple-compiler`): `named_arg_eval_order_tests` 7/7,
+    `control_flow_tests::named_*` 7/7, `positional_before_named_fills_slot_the_name_left_free` 1/1,
+    `imported_default_metadata_tests::named_call_*` 3/3.
+- **Verification specs**, both plain and `SIMPLE_MEM_HARDEN=1`:
+  - `jit_named_arg_eval_order_spec` 5/0
   - `jit_named_method_args_spec` 4/0
+  - `jit_lambda_early_return_spec` 6/0
+  - `jit_two_trait_vtable_spec` 3/0
+  - `jit_trait_class_body_method_spec` 4/0
+  - `jit_block_object_release_spec` 11/0
+  - `jit_receiver_object_release_spec` 12/0
+  - `jit_factory_object_release_spec` 15/0
+  - `jit_temporary_object_release_spec` 14/0
+  - `harden_double_free_spec` 3/0
 
-  All are identical before and after. No run exited 86 (double free).
+  All are identical plain and hardened. No run exited 86 (double free).
 - **RSS** (`rss.spl`, 500,000 calls, JIT):
-  - pure reorder: 0 kB
-  - conflicting constructor literals: 0 kB (still freed)
-  - overtaken fresh-factory result: about 46-64 MB, roughly 100-130 B per call. This is the
-    documented leak. The baseline freed that shape (0 kB), but evaluated it in the wrong order.
-- **`jit_*` sweep**, 77 specs, run before and after: 62 OK and 15 ERROR both times.
+  - pure reorder: 0 kB (hardened: 0 kB / -1372 kB)
+  - conflicting constructor literals: 0 kB / -1344 kB (still freed)
+  - slot-0 fresh-factory result: 0 kB plain, 4 kB hardened (still freed)
+  - overtaken fresh-factory result: ~31936-31944 kB (~64 B per call, documented leak)
+  - overtaken `var` class local: ~30908-32012 kB (~62-64 B per call, documented leak)
+- **GPU frame-memory** (`test/05_perf/gui/gui_retained_vulkan_frame_memory_spec.spl` with
+  `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json`): `1/0` (`frames=30 capacity_kb_per_frame=307 rss_kb_per_frame=-140 frame_kb=8000 mismatches=0 kept_changed=0 non_device=0 fallbacks=0 engines=1`).
+- **`jit_*` sweep**, 77 specs, run before and after on `778a89b8836`: 62 OK and 15 ERROR both times.
   - Two specs changed verdict. The new spec went from ERROR to OK.
   - `test/01_unit/lib/nogc_sync_mut/jit/jit_sandbox_host_survival_spec.spl` failed 17/1 once on
     the new seed ("returns a memory trap for every allocation size the guest picks too large").
   - Rerun alone, that spec passed 18/0 in 5 of 6 runs on the new seed and 5 of 5 on the base.
     It is a huge-allocation timing case that does not use named arguments, so it was
     recorded as a flake and not treated as a regression from this change.
-- **Remaining leak (open).** An overtaken fresh-factory class result in a conflicting named
-  call is bound to a `LetIn` local and never released. Closing it means teaching the
-  todo 611 temporary plan (`object_borrow.rs` `TempWalk`) to admit a single-use `LetIn`
-  local bound to a fresh value and lent at a borrowed position.
+- **Remaining leak (open).** An overtaken fresh-factory class result or `var` class local in a
+  conflicting named call is bound to (or mentioned by) a `LetIn` local and never released. Closing
+  it means teaching the todo 611 temporary plan (`object_borrow.rs` `TempWalk`) to admit a
+  single-use `LetIn` local bound to a fresh value and lent at a borrowed position.
 
 ## Evidence
 
