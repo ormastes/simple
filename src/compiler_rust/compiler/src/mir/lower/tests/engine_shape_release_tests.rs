@@ -110,6 +110,9 @@ const PRELUDE: &str = "class Eng:
     fn hand_out():
         sink(self.buf)
 
+    fn park_alias():
+        g_items = g_alias
+
     me keep_self():
         g_engs.push(self)
 
@@ -137,6 +140,7 @@ fn mut_fn(mut e: Eng) -> i64:
     e.w
 
 var g_items: [i64] = [0]
+var g_alias: [i64] = [0]
 var g_rows: [[i64]] = []
 var g_eng: Eng = Eng(buf: [1], aux: [2], w: 3)
 var g_engs: [Eng] = []
@@ -452,4 +456,69 @@ fn interpreter_lane_frees_nothing() {
         false,
     );
     assert_eq!(counts_in(&mir, "f"), (0, 0));
+}
+
+// ---- bare receiver-field reads ------------------------------------------------
+
+/// The HIR of `PRELUDE` + `body` with `Eng.park_alias` rewritten to read the
+/// field bare: `g_items = buf`. The strict frontend used here rejects a bare
+/// field read (`UnknownVariable`), while the lenient one the JIT lane uses
+/// leaves it as a `Global` named after the field, so the node is put in by
+/// hand.
+fn hir_with_bare_field_read(body: &str) -> hir::HirModule {
+    let source = format!("{PRELUDE}{body}");
+    let mut parser = Parser::new(&source);
+    let ast = parser.parse().expect("parse failed");
+    let mut module = hir::lower(&ast).expect("hir lower failed");
+    let func = module
+        .functions
+        .iter_mut()
+        .find(|f| f.name == "Eng.park_alias")
+        .expect("Eng.park_alias");
+    let mut rewritten = 0;
+    for stmt in &mut func.body {
+        if let hir::HirStmt::Assign { value, .. } = stmt {
+            if matches!(&value.kind, hir::HirExprKind::Global(name) if name == "g_alias") {
+                value.kind = hir::HirExprKind::Global("buf".to_string());
+                rewritten += 1;
+            }
+        }
+    }
+    assert_eq!(rewritten, 1, "the alias read was not found");
+    module
+}
+
+fn dirty_fields_of_park_alias(module: &hir::HirModule) -> Vec<usize> {
+    let func = module.functions.iter().find(|f| f.name == "Eng.park_alias").unwrap();
+    let gates = crate::mir::lower::object_borrow::OwnedFieldGates {
+        registry: &module.types,
+        class_ok: &|_| true,
+    };
+    let uses = crate::mir::lower::object_borrow::param_field_uses(func, 0, func.params[0].ty, &gates);
+    assert!(!uses.whole);
+    let mut removed: Vec<usize> = uses.removed.into_iter().collect();
+    removed.sort();
+    removed
+}
+
+const PARK_ALIAS: &str = "        val e = Eng.create(4)\n        e.park_alias()\n        acc = acc + e.w\n";
+
+#[test]
+fn bare_field_read_marks_the_field_dirty() {
+    // Control: storing an unrelated global holds no field.
+    let source = format!("{PRELUDE}{}", loop_fn(PARK_ALIAS));
+    let mut parser = Parser::new(&source);
+    let plain = hir::lower(&parser.parse().expect("parse failed")).expect("hir lower failed");
+    assert_eq!(dirty_fields_of_park_alias(&plain), Vec::<usize>::new());
+    // `g_items = buf`: field 0 (`buf`) is held, `aux` is not.
+    let bare = hir_with_bare_field_read(&loop_fn(PARK_ALIAS));
+    assert_eq!(dirty_fields_of_park_alias(&bare), vec![0]);
+}
+
+#[test]
+fn bare_field_read_keeps_that_field_in_the_caller() {
+    assert_eq!(jit(PARK_ALIAS), BOTH);
+    let bare = hir_with_bare_field_read(&loop_fn(PARK_ALIAS));
+    let mir = lower_to_mir_jit(&bare).expect("mir lower failed");
+    assert_eq!(counts_in(&mir, "f"), (1, 1));
 }

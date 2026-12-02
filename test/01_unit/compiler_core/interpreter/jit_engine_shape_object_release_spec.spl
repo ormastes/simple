@@ -19,14 +19,25 @@
 # (128 MB if kept). Negative examples: the field value is held, replaced or
 # already freed somewhere. It must NOT be freed with the instance: after the
 # loop, fresh same-size arrays are allocated (`churn`), and every kept value
-# must still read its own contents. With SIMPLE_MEM_HARDEN=1 a double free
-# aborts with exit 86.
+# must still read its own contents.
+#
+# Run it three ways (bin/simple test <this file>):
+#   plain                             values and RSS budgets
+#   SIMPLE_MEM_HARDEN=1               a double rt_free of an instance block
+#                                     aborts with exit 86
+#   SIMPLE_ARRAY_FREE_QUARANTINE=1    a second rt_array_free of one buffer,
+#                                     or a read of a freed one, aborts with
+#                                     exit 134 and an [array-free-quarantine]
+#                                     HIT line. HARDEN does not see those, so
+#                                     this mode is what makes the "shutdown
+#                                     already frees the field" examples
+#                                     behavioural.
 #
 # @jit_spec_entry
 # RSS only moves on the JIT lane; the interpreter never leaked.
 
 use std.spec.step
-use std.io_runtime.{file_exists, file_read}
+use std.io_runtime.{file_exists, file_read, env_get}
 
 @unsafe(reason: "raw runtime ABI for rt_array_free; frees the array's buffer", capabilities: [ffi])
 extern fn rt_array_free<T>(array: [T])
@@ -73,6 +84,14 @@ fn _rss_kb() -> i64:
                 if kb > 0:
                     return kb
     -1
+
+# The RSS budget. The quarantine keeps every freed buffer on purpose, so
+# under SIMPLE_ARRAY_FREE_QUARANTINE=1 only the values and the absence of
+# a HIT are checked.
+fn _growth_ok(before: i64, after: i64) -> bool:
+    if env_get("SIMPLE_ARRAY_FREE_QUARANTINE") == "1":
+        return true
+    after - before < 16384
 
 fn frames(n: i64) -> i64:
     var i = 0
@@ -179,8 +198,15 @@ class Sm:
     me free_buf():
         unsafe(capabilities: [ffi]): rt_array_free(self.buf)
 
+    # The same through a helper: the field is passed on and freed there.
+    me free_buf_through():
+        release_array(self.buf)
+
     fn first() -> i64:
         self.buf[0] + self.aux[0]
+
+fn release_array(a: [i64]):
+    unsafe(capabilities: [ffi]): rt_array_free(a)
 
 var g_cached: Sm = Sm(buf: [500, 7, 8, 9], aux: [500, 1, 2, 3], n: 1)
 
@@ -349,6 +375,17 @@ fn n_shutdown_already_frees_field() -> i64:
         i = i + 1
     acc + churn()
 
+fn n_shutdown_frees_field_through_helper() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        var e = Sm.create(i)
+        e.touch(i)
+        acc = acc + e.first()
+        e.free_buf_through()
+        i = i + 1
+    acc + churn()
+
 fn n_lent_function_parks_field() -> i64:
     var i = 0
     var acc = 0
@@ -370,7 +407,7 @@ describe "seed JIT releases the buffers of a factory-built engine object per fra
         expect(acc).to_equal(19900 + 12800 + 1999000 + 128000)
         expect(before > 0).to_equal(true)
         print "[rss] engine frames x2000: before_kb={before} after_kb={after}"
-        expect(after - before < 16384).to_equal(true)
+        expect(_growth_ok(before, after)).to_equal(true)
 
     it "an engine lent to a borrowing function":
         var acc = frames_lent_to_function(200)
@@ -379,7 +416,7 @@ describe "seed JIT releases the buffers of a factory-built engine object per fra
         val after = _rss_kb()
         expect(acc).to_equal(19900 + 200 * 4160 + 1999000 + 2000 * 4160)
         print "[rss] engine lent to function x2000: before_kb={before} after_kb={after}"
-        expect(after - before < 16384).to_equal(true)
+        expect(_growth_ok(before, after)).to_equal(true)
 
     it "an engine from a factory that calls a factory, drawn by a me method that calls a me method":
         var acc = frames_factory_chain(200)
@@ -388,7 +425,7 @@ describe "seed JIT releases the buffers of a factory-built engine object per fra
         val after = _rss_kb()
         expect(acc).to_equal(2 * 19900 + 12800 + 2 * 1999000 + 128000)
         print "[rss] engine factory chain x2000: before_kb={before} after_kb={after}"
-        expect(after - before < 16384).to_equal(true)
+        expect(_growth_ok(before, after)).to_equal(true)
 
     it "an engine from a factory that builds, clears and returns a local":
         var acc = frames_factory_local(200)
@@ -397,7 +434,7 @@ describe "seed JIT releases the buffers of a factory-built engine object per fra
         val after = _rss_kb()
         expect(acc).to_equal(200 * 71 + 19900 + 2000 * 71 + 1999000)
         print "[rss] engine factory local x2000: before_kb={before} after_kb={after}"
-        expect(after - before < 16384).to_equal(true)
+        expect(_growth_ok(before, after)).to_equal(true)
 
 describe "seed JIT keeps a field value that is held, replaced or freed elsewhere":
     it "a me method that stores the field into a global":
@@ -436,8 +473,13 @@ describe "seed JIT keeps a field value that is held, replaced or freed elsewhere
     it "a me method that replaces the field with a shared array":
         expect(n_me_replaces_field_with_shared()).to_equal(1000 + 20000 + 41 + 44)
 
+    # Behavioural under SIMPLE_ARRAY_FREE_QUARANTINE=1: a release that also
+    # freed the field would be the second rt_array_free of that buffer.
     it "a shutdown method that already frees the field":
         expect(n_shutdown_already_frees_field()).to_equal(999000 + 20000)
+
+    it "a shutdown method that frees the field through a helper":
+        expect(n_shutdown_frees_field_through_helper()).to_equal(999000 + 20000)
 
     it "a borrowing function that stores the field into a global":
         expect(n_lent_function_parks_field()).to_equal(1000 + 20000 + 999 + 7 + 9)

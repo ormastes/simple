@@ -1453,6 +1453,16 @@ pub(super) fn param_field_uses(func: &HirFunction, idx: usize, ty: TypeId, g: &O
     out
 }
 
+/// Every `Global` in `stmts` that names one of `fields`, by field index.
+///
+/// Soundness of the bare-field rule rests on this walk reaching EVERY
+/// expression: it descends through `stmt_direct_exprs`, `child_stmt_lists`
+/// and `expr_children`, plus the two block kinds `expr_children` leaves to
+/// its callers. `expr_children` is an exhaustive `match` on `HirExprKind`
+/// (no wildcard arm), so a new expression kind does not compile until it
+/// is listed there. A sub-expression that walk skipped would hide a held
+/// field and become a wrong free. Pinned by
+/// `engine_shape_release_tests::bare_field_read_*`.
 fn bare_field_names(stmts: &[HirStmt], fields: &[(String, TypeId)], out: &mut HashSet<usize>) {
     fn expr(e: &HirExpr, fields: &[(String, TypeId)], out: &mut HashSet<usize>) {
         match &e.kind {
