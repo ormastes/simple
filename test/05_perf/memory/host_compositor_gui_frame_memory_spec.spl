@@ -117,8 +117,12 @@ fn new_host() -> HostCompositor:
     expect(comp.attach_window_gui_tree(1, scene_tree(true))).to_equal(true)
     comp
 
-# [capacity KB per frame over the render calls, mismatched px, frames not rendered]
-fn drive(comp: HostCompositor, lane: text, executor_backend: text, oracle_backend: text) -> [i64]:
+# [capacity KB per frame over the render calls, mismatched px, frames not rendered,
+#  frames whose GUI content receipt is not a device frame of `content_backend`]
+# `full_damage` false leaves the damage to what replacing the tree reports,
+# as a running host does; the retained-damage arms then run.
+# `content_backend` "" skips the per-frame receipt check.
+fn drive(comp: HostCompositor, lane: text, executor_backend: text, oracle_backend: text, full_damage: bool, content_backend: text) -> [i64]:
     var c = comp
     val oracle_on = oracle_pixels(true, oracle_backend)
     val oracle_off = oracle_pixels(false, oracle_backend)
@@ -128,11 +132,13 @@ fn drive(comp: HostCompositor, lane: text, executor_backend: text, oracle_backen
     var grown: i64 = 0
     var mismatches: i64 = 0
     var refused: i64 = 0
+    var off_lane: i64 = 0
     var n: i64 = 0
     while n < WARM_FRAMES + STEADY_FRAMES:
         val on = (n % 2) == 0
         expect(c.attach_window_gui_tree(1, scene_tree(on))).to_equal(true)
-        c.dirty.add_full_screen(DESK_W, DESK_H)
+        if full_damage:
+            c.dirty.add_full_screen(DESK_W, DESK_H)
         val before = heap_array_capacity_bytes()
         if executors.len() > 0:
             if not c.render_frame_engine2d(executors[0]):
@@ -140,6 +146,13 @@ fn drive(comp: HostCompositor, lane: text, executor_backend: text, oracle_backen
         else:
             c.render_frame()
         val after = heap_array_capacity_bytes()
+        if content_backend != "":
+            if c.gui_content_receipts.len() != 1:
+                off_lane = off_lane + 1
+            elif (c.gui_content_receipts[0].resolved_backend != content_backend or
+                  c.gui_content_receipts[0].readback_source != "device_readback" or
+                  c.gui_content_receipts[0].gpu_fallback_reason != ""):
+                off_lane = off_lane + 1
         if n >= WARM_FRAMES:
             grown = grown + (after - before)
         mismatches = mismatches + content_mismatches(
@@ -150,8 +163,8 @@ fn drive(comp: HostCompositor, lane: text, executor_backend: text, oracle_backen
         executors[0].shutdown()
     val cap_kb = grown / 1024 / STEADY_FRAMES
     val frame_kb = (CONTENT_W.to_i64() * CONTENT_H.to_i64() * 8) / 1024
-    print "[host-frame-memory] lane={lane} {CONTENT_W}x{CONTENT_H}: frames={STEADY_FRAMES} capacity_kb_per_frame={cap_kb} frame_kb={frame_kb} mismatches={mismatches} refused={refused}"
-    [cap_kb, mismatches, refused]
+    print "[host-frame-memory] lane={lane} {CONTENT_W}x{CONTENT_H}: frames={STEADY_FRAMES} capacity_kb_per_frame={cap_kb} frame_kb={frame_kb} mismatches={mismatches} refused={refused} off_lane={off_lane}"
+    [cap_kb, mismatches, refused, off_lane]
 
 describe "Hosted compositor GUI-session frames":
     it "keeps array capacity flat over 50 direct render_frame frames":
@@ -160,7 +173,7 @@ describe "Hosted compositor GUI-session frames":
         expect(is_jit).to_equal(true)
         val _theme = install_default_host_wm_theme()
         step("50 steady frames on the direct lane, GUI content on the CPU engine")
-        val got = drive(new_host(), "direct", "", "cpu")
+        val got = drive(new_host(), "direct", "", "cpu", true, "")
         expect(got[1]).to_equal(0)
         expect(got[0] < MAX_CAPACITY_KB_PER_FRAME).to_equal(true)
         reset_wm_chrome_theme()
@@ -169,7 +182,7 @@ describe "Hosted compositor GUI-session frames":
         # @req REQ-2D-OFFLOAD-002
         val _theme = install_default_host_wm_theme()
         step("50 steady frames through a software Draw IR executor")
-        val got = drive(new_host(), "engine2d-software", "software", "software")
+        val got = drive(new_host(), "engine2d-software", "software", "software", true, "")
         expect(got[2]).to_equal(0)
         expect(got[1]).to_equal(0)
         expect(got[0] < MAX_DRAW_IR_SOFTWARE_KB_PER_FRAME).to_equal(true)
@@ -182,7 +195,8 @@ describe "Hosted compositor GUI-session frames":
         else:
             val _theme = install_default_host_wm_theme()
             step("50 steady frames through a Vulkan Draw IR executor")
-            val got = drive(new_host(), "engine2d-vulkan", "vulkan", "software")
+            val got = drive(new_host(), "engine2d-vulkan", "vulkan", "software", true, "vulkan")
+            expect(got[3]).to_equal(0)
             expect(got[2]).to_equal(0)
             expect(got[1]).to_equal(0)
             expect(got[0] < MAX_DRAW_IR_VULKAN_KB_PER_FRAME).to_equal(true)

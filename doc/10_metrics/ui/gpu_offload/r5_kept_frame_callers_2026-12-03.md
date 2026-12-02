@@ -32,7 +32,7 @@ Red is the same spec on the tree without the release; 0 px on every run.
 |---|---|---|---|---|---|
 | host, direct `render_frame` | 2,146 | 2,362 | 216 | 216, rc 0 | 216, rc 0 |
 | host, Draw IR software executor | 2,146 (desktop 8,000) | 20,345 | 10,199 | 10,199, rc 0 | 10,199, rc 0 |
-| host, Draw IR Vulkan executor | 2,146 (desktop 8,000) | 12,422 | 2,277-2,606 | 2,277, rc 0 | 2,277, rc 0 |
+| host, Draw IR Vulkan executor | 2,146 (desktop 8,000) | 12,422 | 2,277 (2,606 in 2 unchecked runs) | 2,277, rc 0 | 2,277, rc 0 |
 | native host, IDE 960x600 | 4,500 | 4,847 | 347 | 347, rc 0 | 347, rc 0 |
 | native host, Office (Word) 960x600 | 4,500 | 9,085 | 4,585 | 4,585, rc 0 | 4,585, rc 0 |
 
@@ -86,6 +86,30 @@ runs, 0 px, no exit 86, and the same capacity per frame as on `a02ac5ab`
 So #13847 does not free any array this change releases, and it does not
 remove the Office or Draw IR residue. The 4K timing table was not repeated
 on this seed.
+
+## Review follow-up (same day)
+
+- **Releases are gated by backend.** `engine2d_readback_pixels_are_callers`
+  (`engine2d/backend.spl`) admits software, cpu and vulkan, the backends run
+  here under quarantine. DirectX returns its `native_cached_pixels` field
+  from a readback, so an ungated release would free the backend's cache;
+  metal, cuda, cuda_vulkan and opencl were not run. On those the hosts keep
+  the frame as before.
+- **The Vulkan lane is now checked per frame**: the GUI content receipt must
+  be `vulkan` + `device_readback` with no fallback (0 of 50 frames off lane,
+  2,277 KB). The earlier 2,606 runs did not check this.
+- **Window damage only** (`host_compositor_gui_window_damage_memory_spec.spl`,
+  no forced full-screen damage): direct 216, Draw IR software 10,209-10,211,
+  0 px. It is a separate file because five lanes in one process exceed the
+  12G cgroup under quarantine (rc 137, OOM kill in the journal, not a fault).
+- With the gate, on seed `35d215c0`: both host specs and the native spec,
+  plain, hardened and quarantined, rc 0 on all nine runs, same numbers.
+- Existing specs under quarantine on `35d215c0`:
+  `gui_content_retained_engine_spec` 5 of 5 (two windows, resize, close),
+  `simpleos_compositor_gui_frame_memory_spec` 1 of 1.
+- `ide_office_native_gui_spec` could not be used as a check: it fails to
+  compile on both seeds (`E1003` in `src/lib/common/crypto/sha1.spl`,
+  `_sha1_load_be_word`), a file this change does not touch.
 
 ## Not covered
 
