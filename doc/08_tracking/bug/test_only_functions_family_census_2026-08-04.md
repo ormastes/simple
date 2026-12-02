@@ -536,7 +536,7 @@ other hits are `type/tests/async_default_integration.rs`), `has_lint_warnings`,
 any class-(ii) predicate, is a wiring-or-delete owner decision, not "clearly dead".
 The `.spl` arm (2,030 `TEST_ONLY`) was not re-run in full.
 
-**Fixed (seed commit, held for review):** the 2026-08-04 "Fixed in this change"
+**Fixed (seed commit, Carbon/Pro review):** the 2026-08-04 "Fixed in this change"
 deletion that did not survive is re-applied in
 `src/compiler_rust/compiler/src/hir/lower/memory_warning.rs`. The five
 convenience wrappers `warn_shared_mutation`, `warn_unique_copied`,
