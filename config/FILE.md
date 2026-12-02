@@ -27,6 +27,7 @@ Configuration files for build, test, packaging, and tooling.
 | `process.sdn` | Process configuration |
 | `README_DOCKER.md` | Docker readme |
 | `resources` | Resource files |
+| `script_compile.sdn` | Background script compilation and packed library cache configuration |
 | `sdoctest.sdn` | Documentation test configuration |
 | `simple.intensive.sdn` | Intensive test configuration |
 | `simple.test.sdn` | Test configuration |

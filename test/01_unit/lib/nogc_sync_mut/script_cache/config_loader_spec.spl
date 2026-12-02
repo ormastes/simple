@@ -1,0 +1,183 @@
+# Unit tests for std.nogc_sync_mut.script_cache.config_loader
+use std.spec
+use std.io_runtime.{
+    env_get_nullable,
+    env_set,
+    env_remove_process,
+    getpid,
+    dir_create_all,
+    dir_remove_all,
+    file_write
+}
+use std.common.script_host.script_compile_config.{ScriptArtifactFormat}
+use std.nogc_sync_mut.script_cache.config_loader.{
+    script_compile_config_load,
+    script_compile_config_load_from_paths,
+    script_compile_config_user_path
+}
+
+fn _fmt_name(fmt: ScriptArtifactFormat) -> text:
+    match fmt:
+        case ScriptArtifactFormat.Auto: "auto"
+        case ScriptArtifactFormat.Smf: "smf"
+        case ScriptArtifactFormat.Dynlib: "dynlib"
+
+fn _restore_env(name: text, prev: text?):
+    match prev:
+        case Some(v):
+            env_set(name, v)
+        case None:
+            env_remove_process(name)
+
+fn _clear_script_envs():
+    env_remove_process("SIMPLE_SCRIPT_FORMAT")
+    env_remove_process("SIMPLE_SCRIPT_BG_COMPILE")
+    env_remove_process("SIMPLE_SCRIPT_PACK_LIBS")
+
+describe "script_cache.config_loader":
+    """Verifies layered file, env, and CLI config loading and fail-closed validation."""
+
+    describe "precedence and provenance":
+        """Tests default, repo_config, user_config, env, and cli layers."""
+        it "returns default provenance when no repo or user files exist and no overrides are set":
+            step("save env and load from non-existent paths")
+            val prev_fmt = env_get_nullable("SIMPLE_SCRIPT_FORMAT")
+            val prev_bg = env_get_nullable("SIMPLE_SCRIPT_BG_COMPILE")
+            val prev_pack = env_get_nullable("SIMPLE_SCRIPT_PACK_LIBS")
+            _clear_script_envs()
+
+            val pid = getpid()
+            val missing_repo = "/tmp/simple_script_cfg_missing_{pid}/repo.sdn"
+            val missing_user = "/tmp/simple_script_cfg_missing_{pid}/user.sdn"
+            val res = script_compile_config_load_from_paths(repo_config_path: missing_repo, user_config_path: missing_user, cli_args: [])
+
+            _restore_env("SIMPLE_SCRIPT_FORMAT", prev_fmt)
+            _restore_env("SIMPLE_SCRIPT_BG_COMPILE", prev_bg)
+            _restore_env("SIMPLE_SCRIPT_PACK_LIBS", prev_pack)
+
+            assert_true(res.is_ok())
+            match res:
+                case Ok(cfg):
+                    expect(cfg.source).to_equal("default")
+                    expect(_fmt_name(cfg.artifact_format)).to_equal("auto")
+                    expect(cfg.web_hostile_format).to_equal("jir_smf")
+                case Err(e):
+                    expect(e).to_equal("")
+
+        it "loads repo config/script_compile.sdn and layers user override, env, and CLI in precedence order":
+            step("create isolated temp dir with repo and user SDN files")
+            val prev_fmt = env_get_nullable("SIMPLE_SCRIPT_FORMAT")
+            val prev_bg = env_get_nullable("SIMPLE_SCRIPT_BG_COMPILE")
+            val prev_pack = env_get_nullable("SIMPLE_SCRIPT_PACK_LIBS")
+            val prev_home = env_get_nullable("HOME")
+            _clear_script_envs()
+
+            val pid = getpid()
+            val root = "/tmp/simple_script_cfg_test_{pid}"
+            dir_create_all("{root}/.config/simple")
+            val repo_path = "{root}/repo_script_compile.sdn"
+            val user_path = "{root}/.config/simple/script_compile.sdn"
+
+            file_write(repo_path, "script_compile:\n  artifact_format: auto\n  pack_libraries: true\n  background: true\n  cache_dir: .build/repo_cache\n  leaf_script_bg_min_runs: 4\n  max_bg_workers: 3\n  web_hostile_format: jir_smf\n")
+
+            # 1. Repo config only
+            val r_repo = script_compile_config_load_from_paths(repo_config_path: repo_path, user_config_path: "{root}/absent_user.sdn", cli_args: [])
+            assert_true(r_repo.is_ok())
+            match r_repo:
+                case Ok(cfg):
+                    expect(cfg.source).to_equal("repo_config")
+                    expect(cfg.cache_dir).to_equal(".build/repo_cache")
+                    expect(cfg.leaf_script_bg_min_runs).to_equal(4)
+                    expect(cfg.max_bg_workers).to_equal(3)
+                case Err(e):
+                    expect(e).to_equal("")
+
+            # 2. User override only replaces specified keys and preserves repo values
+            file_write(user_path, "script_compile:\n  artifact_format: smf\n  pack_libraries: false\n")
+            val r_user = script_compile_config_load_from_paths(repo_config_path: repo_path, user_config_path: user_path, cli_args: [])
+            assert_true(r_user.is_ok())
+            match r_user:
+                case Ok(cfg):
+                    expect(cfg.source).to_equal("user_config")
+                    expect(_fmt_name(cfg.artifact_format)).to_equal("smf")
+                    expect_not(cfg.pack_libraries)
+                    expect(cfg.cache_dir).to_equal(".build/repo_cache")
+                    expect(cfg.leaf_script_bg_min_runs).to_equal(4)
+                case Err(e):
+                    expect(e).to_equal("")
+
+            # 3. Env overrides user + repo
+            env_set("SIMPLE_SCRIPT_FORMAT", "dynlib")
+            env_set("SIMPLE_SCRIPT_BG_COMPILE", "0")
+            val r_env = script_compile_config_load_from_paths(repo_config_path: repo_path, user_config_path: user_path, cli_args: [])
+            assert_true(r_env.is_ok())
+            match r_env:
+                case Ok(cfg):
+                    expect(cfg.source).to_equal("env")
+                    expect(_fmt_name(cfg.artifact_format)).to_equal("dynlib")
+                    expect_not(cfg.background)
+                case Err(e):
+                    expect(e).to_equal("")
+
+            # 4. CLI overrides env + user + repo
+            val r_cli = script_compile_config_load_from_paths(
+                repo_config_path: repo_path,
+                user_config_path: user_path,
+                cli_args: ["--script-format=smf", "--script-bg-compile", "--script-pack-libs=true"]
+            )
+            assert_true(r_cli.is_ok())
+            match r_cli:
+                case Ok(cfg):
+                    expect(cfg.source).to_equal("cli")
+                    expect(_fmt_name(cfg.artifact_format)).to_equal("smf")
+                    assert_true(cfg.background)
+                    assert_true(cfg.pack_libraries)
+                case Err(e):
+                    expect(e).to_equal("")
+
+            # 5. Live script_compile_config_load reads repo config/script_compile.sdn when HOME has no override
+            _clear_script_envs()
+            env_set("HOME", root)
+            expect(script_compile_config_user_path()).to_equal(user_path)
+            dir_remove_all("{root}/.config")
+            val r_live = script_compile_config_load([])
+            assert_true(r_live.is_ok())
+            match r_live:
+                case Ok(cfg):
+                    expect(cfg.source).to_equal("repo_config")
+                    expect(_fmt_name(cfg.artifact_format)).to_equal("auto")
+                    expect(cfg.cache_dir).to_equal(".build/script_cache")
+                    expect(cfg.leaf_script_bg_min_runs).to_equal(2)
+                    expect(cfg.max_bg_workers).to_equal(2)
+                    expect(cfg.web_hostile_format).to_equal("jir_smf")
+                case Err(e):
+                    expect(e).to_equal("")
+
+            _restore_env("HOME", prev_home)
+            _restore_env("SIMPLE_SCRIPT_FORMAT", prev_fmt)
+            _restore_env("SIMPLE_SCRIPT_BG_COMPILE", prev_bg)
+            _restore_env("SIMPLE_SCRIPT_PACK_LIBS", prev_pack)
+            dir_remove_all(root)
+
+    describe "fail-closed security":
+        """Rejects unsafe web_hostile_format overrides in user config."""
+        it "fails closed when user config sets web_hostile_format to dynlib":
+            val prev_fmt = env_get_nullable("SIMPLE_SCRIPT_FORMAT")
+            val prev_bg = env_get_nullable("SIMPLE_SCRIPT_BG_COMPILE")
+            val prev_pack = env_get_nullable("SIMPLE_SCRIPT_PACK_LIBS")
+            _clear_script_envs()
+
+            val pid = getpid()
+            val root = "/tmp/simple_script_cfg_fail_{pid}"
+            dir_create_all(root)
+            val bad_user = "{root}/bad_user.sdn"
+            file_write(bad_user, "script_compile:\n  web_hostile_format: dynlib\n")
+
+            val res = script_compile_config_load_from_paths(repo_config_path: "config/script_compile.sdn", user_config_path: bad_user, cli_args: [])
+
+            _restore_env("SIMPLE_SCRIPT_FORMAT", prev_fmt)
+            _restore_env("SIMPLE_SCRIPT_BG_COMPILE", prev_bg)
+            _restore_env("SIMPLE_SCRIPT_PACK_LIBS", prev_pack)
+            dir_remove_all(root)
+
+            assert_true(res.is_err())
