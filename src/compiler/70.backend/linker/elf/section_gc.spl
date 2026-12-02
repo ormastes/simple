@@ -8,8 +8,12 @@ use compiler.backend.linker.sym_resolver.{SymResolution}
 
 val SHN_COMMON_GC: i64 = 0xfff2
 val SHF_ALLOC_GC: i64 = 0x2
+val SHF_LINK_ORDER_GC: i64 = 0x80
 val SHF_GNU_RETAIN_GC: i64 = 0x200000
 val SHT_NOTE_GC: i64 = 7
+val SHT_INIT_ARRAY_GC: i64 = 14
+val SHT_FINI_ARRAY_GC: i64 = 15
+val SHT_PREINIT_ARRAY_GC: i64 = 16
 
 struct ElfSectionGc:
     live: [[bool]]
@@ -26,6 +30,7 @@ class _GcState:
     var work_obj: [i64]
     var work_sec: [i64]
     var commons: {text: bool}
+    var start_stop_targets: {text: bool}
 
     me mark(oi: i64, si: i64):
         if oi < 0 or oi >= self.bases.len() or si <= 0 or si >= self.counts[oi] or self.marks[self.bases[oi] + si]:
@@ -35,7 +40,13 @@ class _GcState:
         self.work_sec.push(si)
 
     me mark_name(res: SymResolution, name: text):
-        if name == "" or not res.defined.has(name):
+        if name == "":
+            return
+        if not res.defined.has(name):
+            if name.starts_with("__start_") and name.byte_len() > 8:
+                self.start_stop_targets[name.substring(8)] = true
+            elif name.starts_with("__stop_") and name.byte_len() > 7:
+                self.start_stop_targets[name.substring(7)] = true
             return
         val e = res.defined[name]
         if e.section_idx == SHN_COMMON_GC:
@@ -69,6 +80,8 @@ class _GcState:
         if eh_si < 0 or not self.marks[self.bases[oi] + eh_si]:
             return
         val sec = obj.sections[eh_si]
+        if sec.sh_addr < 0 or sec.sh_addr + sec.sh_size > obj.raw.len():
+            return
         var offsets: [i64] = []
         var ends: [i64] = []
         var cie_offsets: [i64] = []
@@ -200,6 +213,20 @@ fn _gc_reloc_ranges(obj: ElfObject) -> [i64]:
         i = i + 1
     ranges
 
+fn _gc_is_retained_root(sec_type: i64, sec_flags: i64, name: text) -> bool:
+    if sec_flags & SHF_ALLOC_GC == 0:
+        return false
+    (sec_type == SHT_NOTE_GC or
+     sec_type == SHT_INIT_ARRAY_GC or
+     sec_type == SHT_FINI_ARRAY_GC or
+     sec_type == SHT_PREINIT_ARRAY_GC or
+     sec_flags & SHF_GNU_RETAIN_GC != 0 or
+     name == ".init" or name == ".fini" or name == ".jcr" or name == ".eh_frame" or
+     name.starts_with(".init_array") or name.starts_with(".fini_array") or
+     name.starts_with(".preinit_array") or
+     name == ".ctors" or name.starts_with(".ctors.") or
+     name == ".dtors" or name.starts_with(".dtors."))
+
 fn elf_section_gc(objects: [ElfObject], res: SymResolution, entry: text,
         retained: [text], root_patterns: [text]) -> ElfSectionGc:
     var marks: [bool] = []
@@ -210,7 +237,7 @@ fn elf_section_gc(objects: [ElfObject], res: SymResolution, entry: text,
         counts.push(obj.sections.len())
         for _ in obj.sections:
             marks.push(false)
-    var state = _GcState(marks: marks, bases: bases, counts: counts, work_obj: [], work_sec: [], commons: {})
+    var state = _GcState(marks: marks, bases: bases, counts: counts, work_obj: [], work_sec: [], commons: {}, start_stop_targets: {})
 
     state.mark_name(res, entry)
     for name in retained:
@@ -238,10 +265,7 @@ fn elf_section_gc(objects: [ElfObject], res: SymResolution, entry: text,
             for pattern in root_patterns:
                 if _gc_glob(pattern, name): pattern_root = true
             if sec.sh_flags & SHF_ALLOC_GC != 0 and
-                    (sec.sh_type == SHT_NOTE_GC or
-                     sec.sh_flags & SHF_GNU_RETAIN_GC != 0 or name == ".init" or name == ".fini" or
-                     name.starts_with(".init_array") or name.starts_with(".fini_array") or
-                     name.starts_with(".preinit_array") or name == ".eh_frame" or pattern_root):
+                    (_gc_is_retained_root(sec.sh_type, sec.sh_flags, name) or pattern_root):
                 state.mark(oi, si)
             si = si + 1
         eh_sec_idx.push(eh_si)
@@ -259,11 +283,11 @@ fn elf_section_gc(objects: [ElfObject], res: SymResolution, entry: text,
                 continue
             # workaround: doc/08_tracking/bug/native_array_copy_leaks_2026-10-20.md
             # Index ranges[oi] directly: binding the row to a val copies it.
-            if ranges[oi][0] == -2:
+            if ranges[oi].len() > 0 and ranges[oi][0] == -2:
                 for reloc in obj.relocations:
                     if reloc.target_section_idx == si:
                         state.mark_reloc_target(obj, oi, reloc, res)
-            elif ranges[oi][si * 2] >= 0:
+            elif si * 2 + 1 < ranges[oi].len() and ranges[oi][si * 2] >= 0:
                 var ri = ranges[oi][si * 2]
                 val stop = ranges[oi][si * 2 + 1]
                 while ri < stop:
@@ -273,21 +297,25 @@ fn elf_section_gc(objects: [ElfObject], res: SymResolution, entry: text,
         # .eh_frame is a root whose edges are conditional on the FDE's
         # function being live; newly kept LSDAs/personalities can reach more.
         val before = state.work_obj.len()
+        val has_start_stop = state.start_stop_targets.keys().len() > 0
         oi = 0
         while oi < objects.len():
             if eh_sec_idx[oi] >= 0:
                 state.mark_eh_frame_at(objects[oi], oi, eh_sec_idx[oi], res)
-            # ARM .ARM.exidx (SHF_LINK_ORDER) is never a root: lld keeps an
-            # exidx input exactly when the section its sh_link names is live.
-            if objects[oi].header.e_machine == 40:
-                var xi: i64 = 1
-                while xi < objects[oi].sections.len():
-                    if objects[oi].sections[xi].sh_type == 0x70000001 and
-                            not state.marks[state.bases[oi] + xi]:
+            # SHF_LINK_ORDER sections (ARM .ARM.exidx, XRay xray_instr_map /
+            # xray_fn_idx, .stack_sizes) are kept when their sh_link parent is live.
+            var xi: i64 = 1
+            while xi < objects[oi].sections.len():
+                val xsec = objects[oi].sections[xi]
+                if not state.marks[state.bases[oi] + xi] and xsec.sh_flags & SHF_ALLOC_GC != 0:
+                    if has_start_stop and state.start_stop_targets.has(elf_section_name(objects[oi], xi)):
+                        state.mark(oi, xi)
+                    elif (xsec.sh_flags & SHF_LINK_ORDER_GC != 0) or
+                            (objects[oi].header.e_machine == 40 and xsec.sh_type == 0x70000001):
                         val ln = elf_section_link(objects[oi], xi)
                         if ln > 0 and ln < objects[oi].sections.len() and state.marks[state.bases[oi] + ln]:
                             state.mark(oi, xi)
-                    xi = xi + 1
+                xi = xi + 1
             oi = oi + 1
         scanning = state.work_obj.len() > before
     ElfSectionGc(live: state.rows(), common_live: state.commons)

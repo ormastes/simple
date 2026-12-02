@@ -1,0 +1,51 @@
+use std.spec
+use std.nogc_sync_mut.io.file_ops.{file_read}
+
+fn _count_use_statements(src: text) -> i64:
+    var count: i64 = 0
+    for line in src.split("\n"):
+        if line.starts_with("use ") or line.starts_with("pub use "):
+            count = count + 1
+    count
+
+describe "driver_aot_native_output slimming boundary":
+    it "keeps direct imports reduced and delegates optional packaging and pools":
+        val native = file_read("src/compiler/80.driver/driver_aot_native_output.spl")
+        val packaging = file_read("src/compiler/80.driver/driver_aot_optional_packaging_v1.spl")
+        val pool = file_read("src/compiler/80.driver/driver_aot_codegen_pool_v1.spl")
+        val runtime_std = file_read("src/compiler/80.driver/driver_aot_runtime_std_packaging_v1.spl")
+        val cold_producer = file_read("src/compiler/80.driver/cache/cold_full_index_producer_v1.spl")
+
+        expect(_count_use_statements(native)).to_be_less_than(80)
+        expect(native).to_contain("driver_aot_optional_packaging_v1")
+        expect(native).to_contain("driver_aot_codegen_pool_v1")
+        expect(native).to_contain("pub use compiler.driver.driver_aot_codegen_pool_v1.{driver_native_capsule_inputs_valid_v1}")
+        expect(native).to_contain("pub use compiler.driver.driver_aot_optional_packaging_v1.{driver_native_entry_object_copy_v1}")
+        expect(cold_producer).to_contain("compiler.driver.driver_aot_runtime_std_packaging_v1")
+        expect(packaging).to_contain("pub fn driver_aot_emit_archive_v1")
+        expect(packaging).to_contain("pub fn driver_aot_package_native_group_v1")
+        expect(pool).to_contain("pub fn _driver_codegen_pool_prefetch_v1")
+        expect(runtime_std).to_contain("pub fn driver_runtime_std_compile_native_action_v2")
+
+    it "preserves core AOT compile, link, M3 manifest, and demand SCC entrypoints":
+        val native = file_read("src/compiler/80.driver/driver_aot_native_output.spl")
+        expect(native).to_contain("me compile_to_native(")
+        expect(native).to_contain("fn link_objects(")
+        expect(native).to_contain("pub fn compile_bootstrap_context_to_native(")
+        expect(native).to_contain("fn driver_publish_demand_scc_outputs_v1(")
+        expect(native).to_contain("fn driver_emit_phase2_compatibility_manifest_v1(")
+        expect(native).to_contain("fn driver_materialize_phase2_native_v1(")
+
+    it "prunes dead helpers and keeps raw runtime env/process out of new companion modules":
+        val native = file_read("src/compiler/80.driver/driver_aot_native_output.spl")
+        val packaging = file_read("src/compiler/80.driver/driver_aot_optional_packaging_v1.spl")
+        val pool = file_read("src/compiler/80.driver/driver_aot_codegen_pool_v1.spl")
+        val runtime_std = file_read("src/compiler/80.driver/driver_aot_runtime_std_packaging_v1.spl")
+
+        expect(native.contains("fn driver_native_shadow_witness_v1(")).to_equal(false)
+        expect(native.contains("fn driver_native_leading_spaces(")).to_equal(false)
+        expect(native.contains("fn driver_native_count_char(")).to_equal(false)
+        for src in [packaging, pool, runtime_std]:
+            expect(src.contains("rt_env_get(")).to_equal(false)
+            expect(src.contains("rt_process_run(")).to_equal(false)
+            expect(src.contains("rt_process_run_timeout(")).to_equal(false)
