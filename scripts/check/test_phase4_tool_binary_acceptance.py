@@ -464,6 +464,49 @@ class LspWorkerReceiptTests(unittest.TestCase):
             self.exercise(False, {"process_group": "none"})
 
 
+class GdbMiReceiptAdmissionTests(unittest.TestCase):
+    # Retained provider run46308612411, artifact15329481492; no GDB execution.
+    RETAINED_SHA256 = "f848089e5c35c2792957d7795f98fdc6bceab32b7547f69f453c1ff5764de522"
+    RETAINED = b'D:\\a\\simple\\simple\\build\\phase4-gdb-provider\\windows-x86_64-gnu-gdb\\prefix\\ucrt64\\bin\\gdb.exe: \xe2\x9a\xa0\xef\xb8\x8f warning: Couldn\'t determine a path for the index cache directory.\r\n=thread-group-added,id="i1"\n~"GNU gdb (GDB) 18.1\\n"\n~"Copyright (C) 2026 Free Software Foundation, Inc.\\n"\n~"License GPLv3+: GNU GPL version 3 or later <http://gnu.org/licenses/gpl.html>\\nThis is free software: you are free to change and redistribute it.\\nThere is NO WARRANTY, to the extent permitted by law."\n~"\\nType \\""\n~"show copying\\" and \\"show warranty\\" for details.\\n"\n~"This GDB was configured as \\"x86_64-w64-mingw32\\".\\n"\n~"Type \\"show configuration\\" for configuration details.\\n"\n~"For bug reporting instructions, please see:\\n"\n~"<https://www.gnu.org/software/gdb/bugs/>.\\n"\n~"\\n"\n1^done\n2^done,features=["frozen-varobjs","pending-breakpoints","thread-info","data-read-memory-bytes","breakpoint-notifications","ada-task-info","language-option","info-gdb-mi-command","undefined-command-error-code","exec-run-start-option","data-disassemble-a-option","simple-values-ref-types","python"]\n3^exit\n'
+
+    def test_retained_native_transcript_and_line_endings(self):
+        import hashlib
+        self.assertEqual(hashlib.sha256(self.RETAINED).hexdigest(), self.RETAINED_SHA256)
+        # Collector combined stderr/stdout; the first CRLF line is the retained
+        # index-cache warning, not an MI record. Do not silently admit it.
+        combined = self.RETAINED.decode("utf-8")
+        self.assertFalse(acceptance.mcpgdb_gdb_mi_receipts_valid_v1(combined))
+        warning, separator, transcript = combined.partition("\r\n")
+        self.assertTrue(separator and warning.endswith("Couldn't determine a path for the index cache directory."))
+        self.assertTrue(acceptance.mcpgdb_gdb_mi_receipts_valid_v1(transcript))
+        lf = transcript.replace("\r\n", "\n")
+        self.assertTrue(acceptance.mcpgdb_gdb_mi_receipts_valid_v1(lf.replace("\n", "\r\n")))
+        self.assertTrue(acceptance.mcpgdb_gdb_mi_receipts_valid_v1(
+            '=thread-group-added,id="i1"\n~"markers 1^error 3^exit"\n*stopped,reason="done"\n'
+            '+download,section="x"\n(gdb) \n1^done\n2^done,features=[]\n3^exit'))
+
+        self.assertTrue(acceptance.mcpgdb_gdb_mi_receipts_valid_v1(
+            '~"GDB café 日本語 🐛 1^error"\r\n1^done\r\n2^done\r\n3^exit\r\n'))
+
+    def test_stream_markers_cannot_replace_result_records(self):
+        for text in ('~"1^done 2^done 3^exit"\n', '@"1^done"\n&"2^done 3^exit"\n',
+                     '1^done\n~"2^done"\n3^exit\n'):
+            with self.subTest(text=text):
+                self.assertFalse(acceptance.mcpgdb_gdb_mi_receipts_valid_v1(text))
+
+    def test_every_unexpected_or_malformed_result_is_rejected(self):
+        good = "1^done\n2^done\n3^exit\n"
+        for text in ("", "1^done\n2^done\n", "2^done\n1^done\n3^exit\n",
+                     good + "1^done\n", "1^error\n" + good, good + "4^unknown\n",
+                     good + "^done\n", good + "4^done\n", good + "1^\n"):
+            with self.subTest(text=text):
+                self.assertFalse(acceptance.mcpgdb_gdb_mi_receipts_valid_v1(text))
+        for header in ("01^done", "11^done", "+1^done", "-1^done", " 1^done", "1^done_extra",
+                       "1^doneSuffix", "1^done ", "1^done;value", "1^done^error", "1^error", "1^running", "１^done", "1^döne", "1^done🐛"):
+            with self.subTest(header=header):
+                self.assertFalse(acceptance.mcpgdb_gdb_mi_receipts_valid_v1(header + "\n2^done\n3^exit\n"))
+
+
 class ProductAcceptanceGapTests(unittest.TestCase):
     """Python subprocess fixtures exercise harness contracts, never native admission."""
     def test_t32_cli_checks_filtered_and_empty_catalogues(self):
