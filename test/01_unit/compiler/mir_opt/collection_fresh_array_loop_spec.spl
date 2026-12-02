@@ -1,0 +1,175 @@
+# @cover src/compiler/60.mir_opt/mir_opt/collection_fresh_array_loop.spl 80%
+# @cover src/compiler/60.mir_opt/mir_opt/collection_opt.spl 50%
+# @req REQ-SSPEC-COMPILER
+# codex-system-test
+"""# Fresh-local checked array length hoisting
+
+Exercise the real collection optimizer and its narrow ownership proof on a
+typed byte loop. This is MIR-transform evidence, not a claim that the driver
+has admitted the runtime provider or that an integrated artifact is faster.
+"""
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_data.{MirBuilder}
+use compiler.mir.mir_instructions.{MirBlock, MirFunction}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirBinOp, MirCallOrigin, MirOperand, MirOperandKind, mir_operand_copy, mir_operand_const_int}
+use compiler.mir.mir_types.{LocalId, LocalKind, MirConstValue, MirSignature, MirType, MirTypeKind}
+use compiler.mir_opt.collection_opt.{create_collection_opt_pass}
+
+fn fresh_fixture_call(name: text, params: [MirType], result: MirType, origin: MirCallOrigin) -> MirOperand:
+    val signature = MirSignature(params: params, return_type: result, is_variadic: false, params_known: true)
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Str(name), MirType(kind: MirTypeKind.FuncPtr(signature))),
+        call_origin: origin)
+
+fn fresh_fixture(owner: text, loop_mode: text, exit_mode: text) -> MirFunction:
+    val integer = MirType.i64()
+    val bytes = MirType(kind: MirTypeKind.Array(MirType(kind: MirTypeKind.U8), 0))
+    val params = if owner == "argument": [bytes] else: []
+    val result = if exit_mode == "escape": bytes else: integer
+    val signature = MirSignature(params: params, return_type: result, is_variadic: false, params_known: true)
+    var builder = MirBuilder.new()
+    builder.begin_function(SymbolId(id: 1), "fresh_byte_loop", signature, Span.empty())
+    var receiver = LocalId(id: -1)
+    if owner == "argument":
+        for local in builder.locals:
+            if local.kind == LocalKind.Arg(0): receiver = local.id
+    else:
+        val origin = if owner == "foreign-allocator": MirCallOrigin.Foreign else: MirCallOrigin.Runtime
+        val ctor = fresh_fixture_call("rt_array_new", [integer], bytes, origin)
+        val capacity = builder.emit_const_int(3)
+        receiver = builder.emit_call_value(ctor, [mir_operand_copy(capacity)], bytes)
+        val append = fresh_fixture_call("rt_array_push", [bytes, integer], MirType(kind: MirTypeKind.I8), MirCallOrigin.Runtime)
+        val item = builder.emit_const_int(1)
+        builder.emit_call_value(append, [mir_operand_copy(receiver), mir_operand_copy(item)], MirType(kind: MirTypeKind.I8))
+        if owner == "entry-alias":
+            val alias = builder.new_temp(bytes)
+            builder.emit_copy(alias, receiver)
+
+    val starting_index = if loop_mode == "zero-trip": 9 else: 0
+    val index = builder.emit_const_int(starting_index)
+    val sum = builder.emit_const_int(0)
+    val header = builder.new_block(Some("header"))
+    val body = builder.new_block(Some("body"))
+    val exit = builder.new_block(Some("exit"))
+    builder.terminate_goto(header)
+    builder.switch_to_block(header)
+    if loop_mode == "non-first-query":
+        builder.emit_const_int(0)
+    val length_origin = if loop_mode == "foreign-length": MirCallOrigin.Foreign else: MirCallOrigin.Runtime
+    val length_fn = fresh_fixture_call("rt_array_len", [bytes], integer, length_origin)
+    val length = builder.emit_call_value(length_fn, [mir_operand_copy(receiver)], integer)
+    val cond = builder.emit_binop(MirBinOp.Lt, mir_operand_copy(index), mir_operand_copy(length), MirType.bool())
+    builder.terminate_if(mir_operand_copy(cond), body, exit)
+    builder.switch_to_block(body)
+    val getter_name = if loop_mode == "unchecked": "rt_typed_bytes_u8_unchecked" else: "rt_bytes_u8_at"
+    val getter_params = if loop_mode == "wrong-abi": [bytes] else: [bytes, integer]
+    val getter = fresh_fixture_call(getter_name, getter_params, integer, MirCallOrigin.Runtime)
+    val read_index = if loop_mode == "sentinel-index": mir_operand_const_int(1000) else: mir_operand_copy(index)
+    val item = builder.emit_call_value(getter, [mir_operand_copy(receiver), read_index], integer)
+    val total = builder.emit_binop(MirBinOp.Add, mir_operand_copy(sum), mir_operand_copy(item), integer)
+    builder.emit_copy(sum, total)
+    if loop_mode == "grow":
+        val append = fresh_fixture_call("rt_array_push", [bytes, integer], MirType(kind: MirTypeKind.I8), MirCallOrigin.Runtime)
+        builder.emit_call_value(append, [mir_operand_copy(receiver), mir_operand_const_int(3)], MirType(kind: MirTypeKind.I8))
+    if loop_mode == "foreign-callback":
+        val callback = fresh_fixture_call("mutate", [bytes], integer, MirCallOrigin.Foreign)
+        builder.emit_call_value(callback, [mir_operand_copy(receiver)], integer)
+    if loop_mode == "receiver-reassign":
+        val ctor = fresh_fixture_call("rt_array_new", [integer], bytes, MirCallOrigin.Runtime)
+        val other = builder.emit_call_value(ctor, [mir_operand_const_int(1)], bytes)
+        builder.emit_copy(receiver, other)
+    if loop_mode == "length-write":
+        builder.emit_copy(length, index)
+    val next_index = builder.emit_binop(MirBinOp.Add, mir_operand_copy(index), mir_operand_const_int(1), integer)
+    builder.emit_copy(index, next_index)
+    builder.terminate_goto(header)
+    builder.switch_to_block(exit)
+    builder.terminate_return(Some(mir_operand_copy(if exit_mode == "escape": receiver else: sum)))
+    builder.end_function()
+
+fn fresh_count_call(block: MirBlock, expected: text) -> i64:
+    var count = 0
+    for inst in block.instructions:
+        match inst.kind:
+            case MirInstKind.Call(_, callee, _):
+                match callee.kind:
+                    case MirOperandKind.Const(MirConstValue.Str(name), _):
+                        if name == expected: count += 1
+                    case _: ()
+            case _: ()
+    count
+
+fn fresh_owner_names() -> [text]:
+    ["rt_array_new", "rt_array_push", "rt_array_len", "rt_bytes_u8_at"]
+
+describe "Fresh-local checked byte array loop":
+    it "moves the mandatory first checked length to the unique entry":
+        step("Admit the exact constructor/append/length/read owner and run the production pass")
+        var opt = create_collection_opt_pass()
+        opt.admit_fresh_byte_loop_runtime_owner(fresh_owner_names())
+        val original = fresh_fixture("new", "read", "scalar")
+        val before_entry = original.blocks[0].instructions.len()
+        val before_header = original.blocks[1].instructions.len()
+        val lowered = opt.optimize_function(original)
+        expect(lowered.blocks[0].instructions.len()).to_equal(before_entry + 1)
+        expect(lowered.blocks[1].instructions.len()).to_equal(before_header - 1)
+        expect(fresh_count_call(lowered.blocks[0], "rt_array_len")).to_equal(1)
+        expect(fresh_count_call(lowered.blocks[1], "rt_array_len")).to_equal(0)
+        expect(fresh_count_call(lowered.blocks[2], "rt_bytes_u8_at")).to_equal(1)
+        expect(original.blocks[0].instructions.len()).to_equal(before_entry)
+        expect(original.blocks[1].instructions.len()).to_equal(before_header)
+        expect(opt.calls_hoisted).to_equal(1)
+        match lowered.blocks[0].instructions[before_entry].kind:
+            case MirInstKind.Call(_, callee, _):
+                match callee.kind:
+                    case MirOperandKind.Const(MirConstValue.Str(name), _): expect(name).to_equal("rt_array_len")
+                    case _: fail("Expected original exact runtime length call at end of entry")
+            case _: fail("Expected length call at end of entry")
+
+    it "preserves the first query on zero-trip and the checked sentinel-read operation":
+        step("Check zero-trip and invalid byte access MIR without introducing unchecked reads")
+        for mode in ["zero-trip", "sentinel-index"]:
+            var opt = create_collection_opt_pass()
+            opt.admit_fresh_byte_loop_runtime_owner(fresh_owner_names())
+            val lowered = opt.optimize_function(fresh_fixture("new", mode, "scalar"))
+            expect(fresh_count_call(lowered.blocks[0], "rt_array_len")).to_equal(1)
+            expect(fresh_count_call(lowered.blocks[1], "rt_array_len")).to_equal(0)
+            expect(fresh_count_call(lowered.blocks[2], "rt_bytes_u8_at")).to_equal(1)
+            expect(fresh_count_call(lowered.blocks[2], "rt_typed_bytes_u8_unchecked")).to_equal(0)
+            expect(opt.calls_hoisted).to_equal(1)
+
+    it "declines absent or incomplete runtime-owner authority":
+        step("Default and partial admission must keep the original loop")
+        var opt = create_collection_opt_pass()
+        val original = fresh_fixture("new", "read", "scalar")
+        val default_result = opt.optimize_function(original)
+        expect(fresh_count_call(default_result.blocks[1], "rt_array_len")).to_equal(1)
+        opt.admit_fresh_byte_loop_runtime_owner(fresh_owner_names())
+        opt.admit_fresh_byte_loop_runtime_owner(["rt_array_len", "rt_bytes_u8_at"])
+        val partial = opt.optimize_function(original)
+        expect(fresh_count_call(partial.blocks[1], "rt_array_len")).to_equal(1)
+        expect(opt.calls_hoisted).to_equal(0)
+
+    it "rejects nonfresh, aliased, foreign, mutated and escaping receivers":
+        step("The mandatory query is retained for every failed ownership/effect proof")
+        for owner in ["argument", "entry-alias", "foreign-allocator"]:
+            var opt = create_collection_opt_pass()
+            opt.admit_fresh_byte_loop_runtime_owner(fresh_owner_names())
+            val lowered = opt.optimize_function(fresh_fixture(owner, "read", "scalar"))
+            expect(fresh_count_call(lowered.blocks[0], "rt_array_len")).to_equal(0)
+            expect(fresh_count_call(lowered.blocks[1], "rt_array_len")).to_equal(1)
+            expect(opt.calls_hoisted).to_equal(0)
+        for mode in ["non-first-query", "foreign-length", "grow", "foreign-callback", "receiver-reassign", "length-write", "unchecked", "wrong-abi"]:
+            var opt = create_collection_opt_pass()
+            opt.admit_fresh_byte_loop_runtime_owner(fresh_owner_names())
+            val lowered = opt.optimize_function(fresh_fixture("new", mode, "scalar"))
+            expect(fresh_count_call(lowered.blocks[0], "rt_array_len")).to_equal(0)
+            expect(fresh_count_call(lowered.blocks[1], "rt_array_len")).to_equal(1)
+            expect(opt.calls_hoisted).to_equal(0)
+        var escaping = create_collection_opt_pass()
+        escaping.admit_fresh_byte_loop_runtime_owner(fresh_owner_names())
+        val escaped = escaping.optimize_function(fresh_fixture("new", "read", "escape"))
+        expect(fresh_count_call(escaped.blocks[1], "rt_array_len")).to_equal(1)
+        expect(escaping.calls_hoisted).to_equal(0)

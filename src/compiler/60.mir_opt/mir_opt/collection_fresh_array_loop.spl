@@ -1,0 +1,217 @@
+# Narrow ownership proof for hoisting the existing checked array-length call.
+# This does not replace indexed reads or remove any per-access bounds check.
+use compiler.mir.mir_instruction_graph.{MirBlock, MirFunction, MirInst}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirCallOrigin, MirOperand, MirOperandKind, MirTerminator}
+use compiler.mir.mir_types.{LocalId, LocalKind, MirConstValue, MirLocal, MirType, MirTypeKind}
+
+fn fresh_loop_local(locals: [MirLocal], id: LocalId) -> MirLocal?:
+    if id.id < 0 or id.id >= locals.len(): return None
+    val slot = locals[id.id]
+    if slot.id.id != id.id: return None
+    Some(slot)
+
+fn fresh_loop_scalar_type(type_: MirType) -> bool:
+    match type_.kind:
+        case MirTypeKind.I8 | MirTypeKind.I16 | MirTypeKind.I32 | MirTypeKind.I64 |
+                MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32 | MirTypeKind.U64 |
+                MirTypeKind.Bool: true
+        case _: false
+
+fn fresh_loop_scalar_local(locals: [MirLocal], id: LocalId) -> bool:
+    if val slot = fresh_loop_local(locals, id):
+        return fresh_loop_scalar_type(slot.type_)
+    false
+
+fn fresh_loop_scalar_const(value: MirConstValue, type_: MirType) -> bool:
+    if not fresh_loop_scalar_type(type_): return false
+    match value:
+        case MirConstValue.Int(_) | MirConstValue.Bool(_) | MirConstValue.Zero: true
+        case _: false
+
+fn fresh_loop_scalar_operand(locals: [MirLocal], operand: MirOperand) -> bool:
+    match operand.kind:
+        case MirOperandKind.Copy(id): fresh_loop_scalar_local(locals, id)
+        case MirOperandKind.Const(value, type_): fresh_loop_scalar_const(value, type_)
+        case _: false
+
+fn fresh_loop_scalar_write(locals: [MirLocal], dest: LocalId, receiver: LocalId, length: LocalId) -> bool:
+    dest.id != receiver.id and dest.id != length.id and fresh_loop_scalar_local(locals, dest)
+
+fn fresh_loop_scalar_inst(inst: MirInst, locals: [MirLocal], receiver: LocalId, length: LocalId) -> bool:
+    match inst.kind:
+        case MirInstKind.Const(dest, value, type_):
+            fresh_loop_scalar_write(locals, dest, receiver, length) and fresh_loop_scalar_const(value, type_)
+        case MirInstKind.Copy(dest, src):
+            fresh_loop_scalar_write(locals, dest, receiver, length) and fresh_loop_scalar_local(locals, src)
+        case MirInstKind.BinOp(dest, _, left, right):
+            fresh_loop_scalar_write(locals, dest, receiver, length) and
+                fresh_loop_scalar_operand(locals, left) and fresh_loop_scalar_operand(locals, right)
+        case MirInstKind.Cast(dest, value, type_):
+            fresh_loop_scalar_write(locals, dest, receiver, length) and
+                fresh_loop_scalar_type(type_) and fresh_loop_scalar_operand(locals, value)
+        case MirInstKind.Nop: true
+        case _: false
+
+fn fresh_loop_dynamic_bytes(type_: MirType) -> bool:
+    match type_.kind:
+        case MirTypeKind.Array(element, size):
+            if size != 0: return false
+            match element.kind:
+                case MirTypeKind.U8: true
+                case _: false
+        case _: false
+
+fn fresh_loop_i64_type(type_: MirType) -> bool:
+    match type_.kind:
+        case MirTypeKind.I64: true
+        case _: false
+
+fn fresh_loop_array_handle_param(type_: MirType) -> bool:
+    match type_.kind:
+        case MirTypeKind.Ptr(_, _): true
+        case _: fresh_loop_dynamic_bytes(type_)
+
+fn fresh_loop_runtime_call(callee: MirOperand, name: text, arity: i64) -> bool:
+    if arity < 1 or arity > 2 or callee.call_origin != MirCallOrigin.Runtime: return false
+    match callee.kind:
+        case MirOperandKind.Const(MirConstValue.Str(symbol), type_):
+            if symbol != name: return false
+            match type_.kind:
+                case MirTypeKind.FuncPtr(signature):
+                    if signature.params.len() != arity or signature.is_variadic:
+                        return false
+                    if name == "rt_array_new":
+                        return fresh_loop_i64_type(signature.params[0]) and fresh_loop_dynamic_bytes(signature.return_type)
+                    if not fresh_loop_array_handle_param(signature.params[0]): return false
+                    if arity == 2 and not fresh_loop_i64_type(signature.params[1]): return false
+                    if name == "rt_array_push":
+                        match signature.return_type.kind:
+                            case MirTypeKind.I8: return true
+                            case _: return false
+                    fresh_loop_i64_type(signature.return_type)
+                case _: false
+        case _: false
+
+fn fresh_loop_receiver_copy(operand: MirOperand, receiver: LocalId) -> bool:
+    match operand.kind:
+        case MirOperandKind.Copy(id): id.id == receiver.id
+        case _: false
+
+fn fresh_loop_is_owned_byte_local(locals: [MirLocal], receiver: LocalId) -> bool:
+    if val slot = fresh_loop_local(locals, receiver):
+        if slot.short_borrow or slot.short_mutable or slot.short_boundary >= 0: return false
+        match slot.kind:
+            case LocalKind.Var | LocalKind.Temp:
+                return fresh_loop_dynamic_bytes(slot.type_)
+            case _: ()
+    false
+
+fn fresh_loop_entry_proves_allocation(entry: MirBlock, locals: [MirLocal], receiver: LocalId, length: LocalId) -> bool:
+    # Before allocation, scalar-only instructions are sufficient; after it the
+    # sole handle may only be used by the admitted append operation. A source
+    # alias, escape, pointer extraction, unknown call, or receiver rewrite
+    # declines the whole transform.
+    var allocated = false
+    for inst in entry.instructions:
+        match inst.kind:
+            case MirInstKind.Call(dest, callee, args):
+                if fresh_loop_runtime_call(callee, "rt_array_new", 1):
+                    if allocated or args.len() != 1: return false
+                    if val local = dest:
+                        if local.id != receiver.id or not fresh_loop_scalar_operand(locals, args[0]):
+                            return false
+                        allocated = true
+                    else:
+                        return false
+                elif fresh_loop_runtime_call(callee, "rt_array_push", 2):
+                    if not allocated or args.len() != 2: return false
+                    if not fresh_loop_receiver_copy(args[0], receiver) or
+                            not fresh_loop_scalar_operand(locals, args[1]): return false
+                    if val result = dest:
+                        if not fresh_loop_scalar_write(locals, result, receiver, length): return false
+                else:
+                    return false
+            case _:
+                if not fresh_loop_scalar_inst(inst, locals, receiver, length): return false
+    allocated
+
+fn fresh_loop_checked_body(insts: [MirInst], first: i64, locals: [MirLocal], receiver: LocalId, length: LocalId) -> bool:
+    var index = first
+    while index < insts.len():
+        val inst = insts[index]
+        match inst.kind:
+            case MirInstKind.Call(dest, callee, args):
+                if not fresh_loop_runtime_call(callee, "rt_bytes_u8_at", 2) or args.len() != 2:
+                    return false
+                if not fresh_loop_receiver_copy(args[0], receiver) or
+                        not fresh_loop_scalar_operand(locals, args[1]): return false
+                if val result = dest:
+                    if not fresh_loop_scalar_write(locals, result, receiver, length): return false
+                else:
+                    return false
+            case _:
+                if not fresh_loop_scalar_inst(inst, locals, receiver, length): return false
+        index += 1
+    true
+
+fn colopt_hoist_fresh_byte_array_length(func: MirFunction, owner_admitted: bool) -> MirFunction?:
+    if not owner_admitted: return None
+    # This proof consumes the existing MIR graph. The sole entry always reaches
+    # the first header query, including zero-trip loops. No speculative query.
+    if func.blocks.len() != 4: return None
+    val entry = func.blocks[0]
+    val header = func.blocks[1]
+    val body = func.blocks[2]
+    val exit = func.blocks[3]
+    if entry.id.id != func.entry_block.id or header.instructions.len() == 0: return None
+    if entry.id.id == header.id.id or entry.id.id == body.id.id or entry.id.id == exit.id.id or
+            header.id.id == body.id.id or header.id.id == exit.id.id or body.id.id == exit.id.id:
+        return None
+    match entry.terminator:
+        case MirTerminator.Goto(target):
+            if target.id != header.id.id: return None
+        case _: return None
+    match header.terminator:
+        case MirTerminator.If(cond, then_block, else_block):
+            if then_block.id != body.id.id or else_block.id != exit.id.id or
+                    not fresh_loop_scalar_operand(func.locals, cond): return None
+        case _: return None
+    match body.terminator:
+        case MirTerminator.Goto(target):
+            if target.id != header.id.id: return None
+        case _: return None
+    match exit.terminator:
+        case MirTerminator.Ret(value):
+            if val returned = value:
+                if not fresh_loop_scalar_operand(func.locals, returned): return None
+        case _: return None
+    val query = header.instructions[0]
+    match query.kind:
+        case MirInstKind.Call(dest, callee, args):
+            if not fresh_loop_runtime_call(callee, "rt_array_len", 1) or args.len() != 1: return None
+            if val length = dest:
+                if not fresh_loop_scalar_local(func.locals, length): return None
+                match args[0].kind:
+                    case MirOperandKind.Copy(receiver):
+                        if receiver.id == length.id or not fresh_loop_is_owned_byte_local(func.locals, receiver):
+                            return None
+                        if not fresh_loop_entry_proves_allocation(entry, func.locals, receiver, length):
+                            return None
+                        if not fresh_loop_checked_body(header.instructions, 1, func.locals, receiver, length) or
+                                not fresh_loop_checked_body(body.instructions, 0, func.locals, receiver, length):
+                            return None
+                        # No escape on exit either: only scalar operations may
+                        # observe the loop result after the final query.
+                        for inst in exit.instructions:
+                            if not fresh_loop_scalar_inst(inst, func.locals, receiver, length): return None
+                        val new_entry = MirBlock(id: entry.id, label: entry.label,
+                            instructions: entry.instructions + [query], terminator: entry.terminator)
+                        val new_header = MirBlock(id: header.id, label: header.label,
+                            instructions: header.instructions.slice(1, header.instructions.len()), terminator: header.terminator)
+                        return Some(MirFunction.with_blocks(func, [new_entry, new_header, body, exit]))
+                    case _: ()
+        case _: ()
+    None
+
+export colopt_hoist_fresh_byte_array_length
