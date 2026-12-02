@@ -79,6 +79,7 @@ use os.desktop.shell_process.{
 use os.compositor.engine2d_wm_frame_executor.{Engine2dWmFrameExecutor}
 use os.compositor.rv64_process_owned_scene.{Rv64ProcessOwnedScene, rv64_process_owned_scene}
 use std.gc_async_mut.ui.web_render_pixel_backend.{WebRenderPixelArtifactCache}
+use std.nogc_sync_mut.memory.heap_release.{heap_release_sole_u32_array}
 use os.desktop.wm_runtime_bridge.{simpleos_wm_pointer_runtime_command, simpleos_wm_apply_pointer}
 use os.desktop.wm_pointer_decode.{wm_pointer_button_from_code, wm_pointer_kind_from_code}
 use common.ui.host_input_event.{HostInputEvent}
@@ -96,8 +97,15 @@ use os.desktop.shell_types.{
     KeyboardShortcut, _default_shortcuts,
     ShellProcessRow,
     APP_ID_BROWSER_DEMO, APP_ID_HELLO_WORLD, APP_ID_FILE_MANAGER,
-    APP_ID_SHELL, APP_ID_EDITOR, APP_ID_SIMPLE_BROWSER
+    APP_ID_SHELL, APP_ID_EDITOR, APP_ID_SIMPLE_BROWSER,
+    APP_ID_APPS_LAUNCHER, APP_ID_CALCULATOR, APP_ID_SYSTEM_MONITOR, APP_ID_SETTINGS
 }
+use os.apps.terminal.terminal.{Terminal}
+use os.apps.calculator.calculator.{Calculator}
+use os.apps.editor.editor.{TextEditor}
+use os.apps.file_manager.file_manager.{FileManager}
+use os.apps.system_monitor.system_monitor.{SystemMonitor}
+use os.apps.settings.settings_app.{SettingsApp}
 
 extern fn serial_println(msg: text)
 
@@ -110,7 +118,7 @@ val TASKBAR_PIN_LAYOUT_PATH: text = "/SYS/TASKBAR.PIN"
 # never built when off. Does NOT cover [wm-pointer-irq]/[wm-pointer-state]/
 # [wm-pointer-frame]/[wm-input-irq] — those are the evidence receipts the
 # fullscreen wrapper correlates on and must always print.
-val _WM_TRACE: bool = false
+pub val _WM_TRACE: bool = false
 
 fn _simpleos_revision_mix_i64(seed: i64, value: i64) -> i64:
     ((seed * 131 + value) % 2147483647) + 1
@@ -343,6 +351,15 @@ class DesktopShell:
     tracked_widths: [i32]
     tracked_heights: [i32]
     outbound_wm_events: [ShellOutboundWmEvent]
+    terminal_tool: Terminal
+    calculator_tool: Calculator
+    editor_tool: TextEditor
+    file_manager_tool: FileManager
+    system_monitor_tool: SystemMonitor
+    settings_tool: SettingsApp
+    last_gui_content_action: text
+    last_cursor_render_x: i32
+    last_cursor_render_y: i32
 
 impl DesktopShell:
 
@@ -378,14 +395,18 @@ impl DesktopShell:
             pinned_app_ids: [
                 APP_ID_HELLO_WORLD,
                 APP_ID_SHELL,
-                APP_ID_SIMPLE_BROWSER
+                APP_ID_SIMPLE_BROWSER,
+                APP_ID_APPS_LAUNCHER,
+                APP_ID_CALCULATOR
             ],
             pinned_display_names: [
                 "Hello World",
                 "Terminal",
-                "Simple Browser"
+                "Simple Browser",
+                "Apps",
+                "Calculator"
             ],
-            pinned_icons: ["H", "T", "W"],
+            pinned_icons: ["H", "T", "W", "A", "C"],
             pinned_layout_loaded: false,
             pinned_layout_persisted: false,
             pinned_layout_error_count: 0,
@@ -414,7 +435,16 @@ impl DesktopShell:
             tracked_process_ids: [],
             tracked_widths: [],
             tracked_heights: [],
-            outbound_wm_events: []
+            outbound_wm_events: [],
+            terminal_tool: Terminal.new(80, 24),
+            calculator_tool: Calculator.new(),
+            editor_tool: TextEditor.new(),
+            file_manager_tool: FileManager.new("/"),
+            system_monitor_tool: SystemMonitor.new(),
+            settings_tool: SettingsApp.new(),
+            last_gui_content_action: "",
+            last_cursor_render_x: -1,
+            last_cursor_render_y: -1
         )
 
     me install_baremetal_event_poller(poll_event: fn() -> HostInputEvent?):

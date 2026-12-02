@@ -7,14 +7,43 @@ use common.ui.widget.{WidgetNode, UITree}
 use nogc_sync_mut.ui.session.{UISession}
 use common.ui.builder.{column, row, panel, text_widget, button, label, statusbar, build_tree_with_title, with_height, with_width, with_flex, with_background}
 
+val TERMINAL_MAX_HISTORY_LINES: i64 = 32
+
 class Terminal:
     cols: i32
     rows: i32
     input_buffer: text
     output_buffer: text
+    history_lines: [text]
+    current_line: text
+    cwd: text
+    uptime_ticks: i64
 
     static fn new(cols: i32, rows: i32) -> Terminal:
-        Terminal(cols: cols, rows: rows, input_buffer: "", output_buffer: "")
+        Terminal(
+            cols: cols,
+            rows: rows,
+            input_buffer: "",
+            output_buffer: "",
+            history_lines: [
+                "SimpleOS Terminal v0.1 — type 'help' for commands",
+                "simple$ uname -m",
+                "aarch64"
+            ],
+            current_line: "",
+            cwd: "/home/user",
+            uptime_ticks: 1
+        )
+
+    me _push_line(line: text):
+        me.history_lines.push(line)
+        if me.history_lines.len() > TERMINAL_MAX_HISTORY_LINES:
+            var trimmed: [text] = []
+            var i: i64 = me.history_lines.len() - TERMINAL_MAX_HISTORY_LINES
+            while i < me.history_lines.len():
+                trimmed.push(me.history_lines[i])
+                i = i + 1
+            me.history_lines = trimmed
 
     me write_string(s: text):
         """Append transport-visible output."""
@@ -30,7 +59,13 @@ class Terminal:
 
     me read_input() -> text:
         """Consume one complete input line, preserving later buffered commands."""
-        val newline = me.input_buffer.find_str("\n")
+        var newline: i64 = -1
+        var scan: i64 = 0
+        while scan < me.input_buffer.len():
+            if me.input_buffer.char_at(scan) == "\n":
+                newline = scan
+                break
+            scan = scan + 1
         if newline >= 0:
             val pos = newline
             val input = me.input_buffer.slice(0, pos + 1)
@@ -46,6 +81,84 @@ class Terminal:
         me.output_buffer = ""
         output
 
+    me execute_command(raw_cmd: text) -> text:
+        val cmd = raw_cmd.trim()
+        me.uptime_ticks = me.uptime_ticks + 1
+        me._push_line("simple$ {cmd}")
+        if cmd == "":
+            return ""
+        var out = ""
+        if cmd == "help":
+            out = "commands: help ls uname pwd echo clear ps mem uptime"
+        elif cmd == "ls" or cmd.starts_with("ls "):
+            out = "Documents  Downloads  Pictures  THEME.CSS  EDITOR.TXT"
+        elif cmd == "uname" or cmd == "uname -m":
+            out = "aarch64"
+        elif cmd == "uname -a":
+            out = "SimpleOS 1.0.0 aarch64 SimpleOS Kernel"
+        elif cmd == "pwd":
+            out = me.cwd
+        elif cmd.starts_with("echo "):
+            out = cmd.slice(5, cmd.len())
+        elif cmd == "echo":
+            out = ""
+        elif cmd == "clear":
+            me.history_lines = []
+            me.write_string("\n")
+            return ""
+        elif cmd == "ps":
+            out = "1 init | 2 compositor | 3 desktop_shell | 4 terminal"
+        elif cmd == "mem":
+            out = "RAM: SimpleOS baremetal heap healthy (bounded WM cache)"
+        elif cmd == "uptime":
+            out = "uptime ticks={me.uptime_ticks}"
+        else:
+            out = "sh: {cmd}: command not found (try 'help')"
+        if out != "":
+            me._push_line(out)
+            me.write_string("{out}\n")
+        out
+
+    me handle_key(key: text) -> bool:
+        if key == "" :
+            return false
+        if key == "\n" or key == "\r" or key == "enter" or key == "Enter":
+            val line = me.current_line
+            me.current_line = ""
+            val _out = me.execute_command(line)
+            return true
+        if key == "\b" or key == "backspace" or key == "Backspace":
+            if me.current_line.len() > 0:
+                me.current_line = me.current_line.slice(0, me.current_line.len() - 1)
+                return true
+            return false
+        if key == "\t":
+            me.current_line = "{me.current_line}    "
+            return true
+        me.current_line = "{me.current_line}{key}"
+        true
+
+    me handle_action(action: text) -> bool:
+        if action == "terminal.clear":
+            me.history_lines = []
+            me.current_line = ""
+            return true
+        if action == "terminal.new_tab":
+            me._push_line("--- new terminal session ---")
+            return true
+        if action == "terminal.help":
+            val _out = me.execute_command("help")
+            return true
+        false
+
+    fn render_html() -> text:
+        var body = ""
+        var i: i64 = 0
+        while i < me.history_lines.len():
+            body = "{body}{me.history_lines[i]}\n"
+            i = i + 1
+        "<pre>{body}simple$ {me.current_line}_</pre>"
+
     me build_ui() -> UISession:
         val toolbar = row("toolbar",
             [button("btn_new", "New Tab", "terminal.new_tab"),
@@ -55,25 +168,18 @@ class Terminal:
              with_flex(label("spacer", ""), 1),
              button("btn_settings", "Settings", "terminal.settings")])
 
-        val output_lines = column("output",
-            [text_widget("line1", "SimpleOS Terminal v0.1 — type 'help' for commands"),
-             text_widget("line2", ""),
-             text_widget("line3", "$ ls -la /home/user"),
-             text_widget("line4", "total 48"),
-             text_widget("line5", "drwxr-xr-x  5 user user 4096 May  7 10:22 ."),
-             text_widget("line6", "drwxr-xr-x 12 root root 4096 May  7 09:00 .."),
-             text_widget("line7", "-rw-r--r--  1 user user  220 May  7 09:00 .bash_logout"),
-             text_widget("line8", "-rw-r--r--  1 user user 3526 May  7 09:00 .bashrc"),
-             text_widget("line9", "drwxr-xr-x  2 user user 4096 May  7 10:15 Documents"),
-             text_widget("line10", "drwxr-xr-x  2 user user 4096 May  7 09:30 Downloads"),
-             text_widget("line11", "drwxr-xr-x  2 user user 4096 May  7 09:00 Pictures"),
-             text_widget("line12", ""),
-             text_widget("line13", "$ uname -a"),
-             text_widget("line14", "SimpleOS 0.1.0 x86_64 SimpleOS Kernel")])
+        var line_widgets: [WidgetNode] = []
+        var i: i64 = 0
+        while i < me.history_lines.len():
+            line_widgets.push(text_widget("line_{i}", me.history_lines[i]))
+            i = i + 1
+        if line_widgets.len() == 0:
+            line_widgets.push(text_widget("line_0", "SimpleOS Terminal v0.1 — type 'help' for commands"))
+        val output_lines = column("output", line_widgets)
 
         val prompt_row = row("prompt_row",
-            [label("prompt_label", "$ "),
-             with_flex(text_widget("input_line", "_"), 1)])
+            [label("prompt_label", "simple$ "),
+             with_flex(text_widget("input_line", "{me.current_line}_"), 1)])
 
         val main_area = column("main_area",
             [with_flex(panel("output_panel", "Output", [output_lines]), 1),

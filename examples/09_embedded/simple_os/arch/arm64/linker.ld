@@ -20,7 +20,7 @@ OUTPUT_FORMAT("elf64-littleaarch64")
 ENTRY(_start)
 
 MEMORY {
-    RAM (rwx) : ORIGIN = 0x40000000, LENGTH = 256M
+    RAM (rwx) : ORIGIN = 0x40000000, LENGTH = 1024M
 }
 
 SECTIONS {
@@ -44,9 +44,11 @@ SECTIONS {
         __simple_sandbox_end = .;
     } > RAM
 
-    /* Initialized read-write data */
+    /* Initialized read-write data + GOT (must precede NOLOAD .bss so the flat
+     * binary image does not materialize hundreds of megabytes of .bss zeros) */
     .data : ALIGN(4K) {
         *(.data*)
+        *(.got*)
     } > RAM
 
     /* End of the LOADED image (everything past this point is NOLOAD).
