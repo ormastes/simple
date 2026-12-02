@@ -637,6 +637,31 @@ describe "var reassignment analysis":
         expect(result.phi_required_count).to_equal(1)
         expect(result.phi_required_locals[0]).to_equal(0)
 
+    it "preserves phi local order for large ascending and arbitrary predecessor writes":
+        step("construct an ordinary forward diamond and verify all overlapping write IDs")
+        for count in [31, 32, 33, 64]:
+            for reverse in [false, true]:
+                var left_writes: [MirInst] = []
+                var right_writes: [MirInst] = []
+                for i in 0..count:
+                    val left_id = if reverse: count - 1 - i else: i
+                    left_writes = left_writes.push(inst(MirInstKind.Const(local(left_id), MirConstValue.Int(1), MirType.i64())))
+                    right_writes = right_writes.push(inst(MirInstKind.Const(local(i + 1), MirConstValue.Int(2), MirType.i64())))
+                # A repeated write must not create a repeated phi.
+                if reverse:
+                    left_writes = left_writes.push(inst(MirInstKind.Const(local(count - 1), MirConstValue.Int(3), MirType.i64())))
+                val entry = MirBlock(id: BlockId.new(0), label: "entry", instructions: [], terminator: MirTerminator.If(copy_operand(100), BlockId.new(1), BlockId.new(2)))
+                val then_block = MirBlock(id: BlockId.new(1), label: "then", instructions: left_writes, terminator: MirTerminator.Goto(BlockId.new(3)))
+                val else_block = MirBlock(id: BlockId.new(2), label: "else", instructions: right_writes, terminator: MirTerminator.Goto(BlockId.new(3)))
+                val join = MirBlock(id: BlockId.new(3), label: "join", instructions: [], terminator: MirTerminator.Ret(Some(copy_operand(1))))
+                val plans = ssa_phi_plans_for_blocks([entry, then_block, else_block, join])
+                expect(plans.len()).to_equal(count - 1)
+                for i in 0..(count - 1):
+                    val expected = if reverse: count - 1 - i else: i + 1
+                    expect(plans[i].original_local_id).to_equal(expected)
+                    expect(plans[i].join_block_id).to_equal(3)
+                    expect(plans[i].pred_block_ids).to_equal([1, 2])
+
     it "builds a concrete phi insertion plan for an if/else merge":
         # @req REQ-SSPEC-COMPILER
         step("builds a concrete phi insertion plan for an if/else merge")
