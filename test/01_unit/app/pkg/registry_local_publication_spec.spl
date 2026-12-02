@@ -1,6 +1,22 @@
 # AUTHORED_UNRUN: Linux filesystem cases require the admitted Linux runtime. Public fixture
 # signatures only; the production publication planner accepts no private seeds.
-use std.spec.{describe, it, expect}
+"""
+Protected local registry snapshot publication.
+
+## Overview
+
+Linux filesystem qualification is pending an admitted runtime. This scenario inventory is not an execution receipt.
+
+## Examples
+
+Run the focused scenario file with the admitted Linux FullCLI and `--mode=interpreter --assert-ran`.
+
+**Requirements:** N/A
+**Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
+**Design:** doc/05_design/infra/registry_local_publication_v1.md
+**Research:** N/A
+"""
+use std.spec.{describe, it, expect, step}
 use app.pkg.registry_snapshot_publication.{PackageSnapshotPublicationApprovalV1, PackageRegistryPublicationStateV1,
     PackageRegistrySnapshotPublicationPlanV1, plan_package_snapshot_publication_v1}
 use app.pkg.registry_snapshot_signing.{PackageSnapshotSigningScope, PackageSnapshotRoleSeeds,
@@ -118,10 +134,12 @@ fn _fixture_approval(roots: PackageLocalPublicationRootsV1, window: PackageLocal
 @when(os="linux"):
 describe "protected local registry publication":
     it "rejects a publication or state root directly beneath the filesystem root":
+        step("Prepare a signed fixture and a bounded publication window")
         val fixture = _publication_fixture()
         val now = fixture.approval.signing_scope.now_unix_seconds
         val window = PackageLocalPublicationWindowV1(not_before_unix_seconds: now, expires_unix_seconds: now + 60)
         val empty = PackageRegistryPublicationStateV1.Uninitialized
+        step("Reject roots directly under the filesystem root")
         for roots in [PackageLocalPublicationRootsV1(public_root: "/registry", private_root: "/srv/state"),
                 PackageLocalPublicationRootsV1(public_root: "/srv/registry", private_root: "/registry-state")]:
             val result = publish_package_snapshot_locally_v1(roots, window, fixture.unsigned, fixture.signed, fixture.approval, empty)
@@ -129,17 +147,20 @@ describe "protected local registry publication":
 
     it "requires private approval, refuses a held lock or stale base, then activates and replays exact bytes":
         val roots = _local_fixture_roots().unwrap()
+        step("Prepare a signed fixture and a bounded publication window")
         val fixture = _publication_fixture()
         val now = fixture.approval.signing_scope.now_unix_seconds
         val window = PackageLocalPublicationWindowV1(not_before_unix_seconds: now, expires_unix_seconds: now + 60)
         val empty = PackageRegistryPublicationStateV1.Uninitialized
         expect(publish_package_snapshot_locally_v1(roots, window, fixture.unsigned, fixture.signed, fixture.approval, empty).is_err()).to_be(true)
+        step("Create a private approval and hold the publication lock")
         val approval = _fixture_approval(roots, window, fixture, empty).unwrap()
         val blocked = file_lock(roots.public_root + "/.publication.lock", 0)
         expect(blocked >= 0).to_be(true)
         val busy = publish_package_snapshot_locally_v1(roots, window, fixture.unsigned, fixture.signed, approval, empty)
         expect(file_unlock(blocked)).to_be(true)
         expect(busy.is_err()).to_be(true)
+        step("Activate the approved snapshot and verify its exact bytes")
         val applied = publish_package_snapshot_locally_v1(roots, window, fixture.unsigned, fixture.signed, approval, empty).unwrap()
         val head = match applied:
             case PackageLocalPublicationOutcomeV1.Activated(value): value
@@ -147,6 +168,7 @@ describe "protected local registry publication":
         val recorded = file_read_under_root_bytes(roots.public_root, "snapshot.sdn", 1048576).unwrap()
         expect(recorded).to_equal(fixture.unsigned.snapshot.bytes)
         expect(publish_package_snapshot_locally_v1(roots, window, fixture.unsigned, fixture.signed, approval, empty).is_err()).to_be(true)
+        step("Replay the identical approval without replacing the snapshot")
         val current = PackageRegistryPublicationStateV1.Published(head)
         val repeat_approval = _fixture_approval(roots, window, fixture, current).unwrap()
         match publish_package_snapshot_locally_v1(roots, window, fixture.unsigned, fixture.signed, repeat_approval, current).unwrap():
@@ -154,6 +176,7 @@ describe "protected local registry publication":
                 expect(value.snapshot_sha256).to_equal(head.snapshot_sha256)
             case _: panic("exact approved repeat attempted to activate")
         expect(file_read_under_root_bytes(roots.public_root, "snapshot.sdn", 1048576).unwrap()).to_equal(recorded)
+        step("Refuse an altered immutable signature without changing the active snapshot")
         val object = "objects/sha256/" + head.snapshot_sha256 + ".ed25519"
         expect(file_write_bytes_under_root(roots.public_root, object, [0u8])).to_be(true)
         expect(publish_package_snapshot_locally_v1(roots, window, fixture.unsigned, fixture.signed, repeat_approval, current).is_err()).to_be(true)
@@ -161,6 +184,7 @@ describe "protected local registry publication":
 
     it "activates a second generation and refuses a competing approval before writing its objects":
         val roots = _local_fixture_roots().unwrap()
+        step("Activate and verify the initial generation")
         val first = _publication_fixture()
         val now = first.approval.signing_scope.now_unix_seconds
         val window = PackageLocalPublicationWindowV1(not_before_unix_seconds: now, expires_unix_seconds: now + 600)
@@ -173,6 +197,7 @@ describe "protected local registry publication":
             case _: panic("approved first generation did not activate")
         expect(first_head.generation).to_equal(1)
 
+        step("Prepare competing approvals against the initial generation")
         val base = PackageRegistryPublicationStateV1.Published(first_head)
         val second = _publication_fixture(2)
         val contender = _publication_fixture(2, "https://mirror.example/releases/greeting.spk")
@@ -180,6 +205,7 @@ describe "protected local registry publication":
         val contender_plan = _publication_plan(contender, base)
         val second_approval = _fixture_approval(roots, window, second, base).unwrap()
         val contender_approval = _fixture_approval(roots, window, contender, base).unwrap()
+        step("Activate the second generation and verify the retained objects")
         val second_result = publish_package_snapshot_locally_v1(roots, window, second.unsigned, second.signed, second_approval, base).unwrap()
         val second_head = match second_result:
             case PackageLocalPublicationOutcomeV1.Activated(value): value
@@ -200,6 +226,7 @@ describe "protected local registry publication":
                 contender_only_paths.push(put.object.relative_path)
         expect(contender_only_paths.len()).to_be_greater_than(0)
 
+        step("Reject the stale contender before publishing any of its objects")
         val stale = publish_package_snapshot_locally_v1(roots, window, contender.unsigned, contender.signed, contender_approval, base)
         expect(stale.unwrap_err()).to_equal("local_current_snapshot_corrupt_or_stale")
         for path in contender_only_paths:
