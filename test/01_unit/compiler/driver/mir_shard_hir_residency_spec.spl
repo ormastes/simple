@@ -16,6 +16,7 @@
 #   4. the held set: after the claim loop a worker holds full bodies for
 #      exactly {entry} + claimed and interface-only HIR for every other module.
 use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_read}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.frontend.parser_types.{Module}
 use compiler.common.config.{Logger}
@@ -436,3 +437,17 @@ describe "held module set after the claim loop":
         expect(mir_shard_hir_residency_arm_v1("not-mir-shard-worker")).to_equal(false)
         expect(mir_shard_hir_residency_armed_v1()).to_equal(false)
         mir_shard_hir_residency_reset_v1()
+
+    it "gates bootstrap_flat_rows and skips flat store copy outside whole-program mode while clamping mir shard count":
+        val lowering_src = file_read("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        val helpers_src = file_read("src/compiler/20.hir/hir_lowering/_Items/lowering_helpers.spl")
+        val build_src = file_read("src/compiler/20.hir/hir_lowering/_Items/module_build.spl")
+        val cli_src = file_read("src/app/cli/native_build_main.spl")
+
+        expect(lowering_src).to_contain("env_get(\"SIMPLE_BOOTSTRAP\") == \"1\" and env_get(\"SIMPLE_BOOTSTRAP_STAGE4\") != \"1\" and (env_get(\"SIMPLE_BOOTSTRAP_WHOLE_PROGRAM\") ?? \"\") == \"1\"")
+        expect(helpers_src).to_contain("(_sffi_env_get(\"SIMPLE_MIR_SHARD\") ?? \"\") != \"\" or")
+        expect(helpers_src).to_contain("(_sffi_env_get(\"SIMPLE_BOOTSTRAP_WHOLE_PROGRAM\") ?? \"\") != \"1\"")
+        expect(build_src).to_contain("(hir_module_env_get(\"SIMPLE_MIR_SHARD\") ?? \"\") != \"\" or")
+        expect(build_src).to_contain("(hir_module_env_get(\"SIMPLE_BOOTSTRAP_WHOLE_PROGRAM\") ?? \"\") != \"1\"")
+        expect(cli_src).to_contain("val closure = native_build_closure_selected_count_v1()")
+        expect(cli_src).to_contain("if closure > 0 and raw > closure: closure else: raw")
