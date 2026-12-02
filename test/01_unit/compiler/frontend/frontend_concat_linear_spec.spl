@@ -1,0 +1,106 @@
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler/10.frontend/core/interpreter/module_loader_lazy.spl
+# @cover src/compiler/10.frontend/core/source_facts.spl
+# @cover src/compiler/10.frontend/core/interpreter/_EvalOps/call_method_eval.spl
+"""
+# Linear string assembly in frontend source_facts and module_loader_lazy
+
+Regression spec for Wave 2 Lane B (`doc/08_tracking/bug/native_text_concat_reassign_leak_2026-12-01.md`):
+- `simple_code_lines` pads columns and assembles per-line tokens without per-space
+  or per-token quadratic `current = current + " "` / `lines[i] = current + piece` chains.
+- `load_module_lazy` / `lazy_scan_probe` and `[text].join` preserve exact delimiter
+  joins without leading/trailing separators across empty, single, and large inputs.
+"""
+
+# @tag: unit, compiler, frontend, memory
+
+use std.spec.*
+use compiler.frontend.core.source_facts.{simple_code_lines}
+use compiler.core.interpreter.module_loader_core.{module_loader_init}
+use compiler.core.interpreter.module_loader_lazy.{
+    lazy_fn_slice,
+    lazy_loader_reset,
+    lazy_module_decl_names,
+    lazy_module_fn_count,
+    lazy_module_fn_names,
+    lazy_scan_probe,
+    load_module_lazy
+}
+
+fn spec_file_path() -> text:
+    "test/01_unit/compiler/frontend/frontend_concat_linear_spec.spl"
+
+describe "frontend linear string assembly (Wave 2 Lane B)":
+
+    it "preserves exact column padding across arbitrary widths in simple_code_lines":
+        # Exercises padding fast paths (0, 1, 2, 4, 8) and binary-doubling odd/wide
+        # counts (3, 5, 7, 15, 64, 137) without per-space string reallocation.
+        var widths = [0, 1, 2, 3, 4, 5, 7, 8, 15, 64, 137]
+        var src_lines: [text] = []
+        for w in widths:
+            var spaces = ""
+            var i: i64 = 0
+            while i < w:
+                spaces = spaces + " "
+                i = i + 1
+            src_lines.push("{spaces}val x = 1")
+        val src = src_lines.join("\n")
+        val out = simple_code_lines(src)
+        expect(out.len()).to_equal(widths.len())
+        var idx: i64 = 0
+        while idx < widths.len():
+            val w = widths[idx]
+            expect(out[idx].len()).to_equal(w + 9)
+            expect(out[idx].trim()).to_equal("val x = 1")
+            expect(out[idx].ends_with("val x = 1")).to_equal(true)
+            idx = idx + 1
+
+    it "keeps byte-exact spacing across wide multi-token lines and multiple strings":
+        var tok_parts: [text] = []
+        var ti: i64 = 0
+        while ti < 120:
+            tok_parts.push("a{ti}")
+            ti = ti + 1
+        val wide_expr = "val sum = " + tok_parts.join(" + ")
+        val str_line = "val pair = \"hello world\" + \"\" + \"abc\""
+        val out = simple_code_lines(wide_expr + "\n" + str_line + "\n")
+        expect(out.len()).to_equal(3)
+        expect(out[0]).to_equal(wide_expr)
+        expect(out[1]).to_equal("val pair = \"\"            + \"\" + \"\"")
+        expect(out[2]).to_equal("")
+
+    it "preserves array.join semantics across empty, single, and many-item arrays":
+        val empty_arr: [text] = []
+        expect(empty_arr.join("\n")).to_equal("")
+        expect(empty_arr.join(", ")).to_equal("")
+        expect(["only"].join("\n")).to_equal("only")
+        expect(["only"].join(" ")).to_equal("only")
+        var items: [text] = []
+        var i: i64 = 0
+        while i < 200:
+            items.push("fn_{i}")
+            i = i + 1
+        val joined = items.join("\n")
+        val parts = joined.split("\n")
+        expect(parts.len()).to_equal(200)
+        expect(parts[0]).to_equal("fn_0")
+        expect(parts[199]).to_equal("fn_199")
+        expect(joined.starts_with("\n")).to_equal(false)
+        expect(joined.ends_with("\n")).to_equal(false)
+
+    it "preserves module_loader_lazy fn/decl surfaces and lazy_scan_probe output":
+        module_loader_init()
+        lazy_loader_reset()
+        val mod_name = "test.fixtures.module_loader_lazy.stable_surface"
+        val ok = load_module_lazy(mod_name, spec_file_path())
+        expect(ok).to_equal(1)
+        val fn_names = lazy_module_fn_names(mod_name)
+        val decl_names = lazy_module_decl_names(mod_name)
+        expect(lazy_module_fn_count(mod_name)).to_equal(2)
+        expect(fn_names).to_equal(["stable_escape", "stable_identity"])
+        expect(decl_names.contains("stable_escape")).to_equal(true)
+        expect(decl_names.contains("stable_identity")).to_equal(true)
+        expect(lazy_fn_slice(mod_name, "stable_escape").ends_with("\n")).to_equal(true)
+        val probe = lazy_scan_probe("test/fixtures/module_loader_lazy/stable_surface.spl")
+        expect(probe).to_equal("ok: stable_escape stable_identity")
+        lazy_loader_reset()
