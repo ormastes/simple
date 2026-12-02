@@ -871,6 +871,20 @@ validate_test_runner_json_log() {
   [ "$validated_status" -eq 0 ]
 }
 
+# The native suite wrapper validates its own text transcript and retained
+# objects before publishing this receipt. Only consume positive counts from
+# that fresh receipt; native runner output never has a terminal JSON verdict.
+native_aot_assertion_count() {
+  native_receipt=$1
+  [ -f "$native_receipt" ] && [ ! -L "$native_receipt" ] || return 91
+  awk '
+    /^schema=/ { schemas++; if ($0 != "schema=simple-native-aot-suite-evidence-v1") invalid=1 }
+    /^file_count=/ { files++; sub(/^file_count=/, ""); if ($0 !~ /^[1-9][0-9]*$/) invalid=1; file_count=$0 }
+    /^assertions_passed=/ { counts++; sub(/^assertions_passed=/, ""); if ($0 !~ /^[1-9][0-9]*$/) invalid=1; passed=$0 }
+    END { if (invalid || schemas != 1 || files != 1 || counts != 1 || passed+0 < file_count+0) exit 91; print passed }
+  ' "$native_receipt"
+}
+
 run_task() {
   task=$1
   shift
@@ -878,6 +892,7 @@ run_task() {
   task_command_owner_receipt=""
   task_stage4_tooling_receipt=""
   require_test_json=0
+  task_native_aot_evidence=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --verification-expect-executable=*)
@@ -890,6 +905,10 @@ run_task() {
         ;;
       --verification-stage4-tooling-receipt=*)
         task_stage4_tooling_receipt=${1#*=}
+        shift
+        ;;
+      --verification-native-aot-evidence=*)
+        task_native_aot_evidence=${1#*=}
         shift
         ;;
       --verification-require-test-json)
@@ -960,7 +979,7 @@ run_task() {
   test_passed=not-applicable
   test_failed=not-applicable
   test_skipped=not-applicable
-  if [ "$require_test_json" -eq 1 ]; then
+  if [ "$require_test_json" -eq 1 ] || [ -n "$task_native_aot_evidence" ]; then
     executed=0
     test_passed=0
     test_failed=0
@@ -1158,6 +1177,19 @@ run_task() {
     fi
     if [ "$phase" = stage1 ] && [ "$status" -eq 0 ]; then
       bootstrap_phase1_validate_invocation "${1:-}" "$task" "$log.phase1-after.env" >>"$log" 2>&1 || status=89
+    fi
+  fi
+  if [ -n "$task_native_aot_evidence" ]; then
+    test_executed=0
+    if [ "$status" -eq 0 ]; then
+      native_assertions=$(native_aot_assertion_count "$task_native_aot_evidence") || status=$?
+      if [ "$status" -eq 0 ]; then
+        test_executed=$native_assertions
+        test_passed=$native_assertions
+      else
+        printf 'bootstrap-phase-verification: native AOT verdict receipt missing or invalid: %s\n' \
+          "$task_native_aot_evidence" >>"$log"
+      fi
     fi
   fi
   if [ "$status" -eq 0 ] && [ "$require_test_json" -eq 1 ]; then
@@ -2607,7 +2639,7 @@ run_native_aot_suite() {
     die "cannot create fresh native AOT suite directory"
   native_status=0
   run_matrix_task "$native_task" --verification-command-owner-receipt="$command_owner_receipt" \
-    --verification-require-test-json \
+    --verification-native-aot-evidence="$native_dir/evidence.tsv" \
     sh "$source_root/scripts/bootstrap/run-native-aot-suite.shs" \
       "$source_root" "$verification_backend" "$compiler_cli" "$compiler_cli_sha" \
       "$test_runner" "$native_suite" "$native_dir" "$build_threads" "$runtime_path" \
