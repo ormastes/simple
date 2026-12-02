@@ -4,7 +4,7 @@ use std.spec.step
 
 use std.spec
 use std.spec.step
-use compiler.frontend.core.aop.{WeavingConfig, WeavingRule, AdviceForm, weave_function, weavingconfig_all_rules, MirBlockInfo, InstructionInfo, matches_predicate, predicate_specificity, JoinPointContext}
+use compiler.frontend.core.aop.{WeavingConfig, WeavingRule, AdviceForm, weave_function, weavingconfig_all_rules, MirBlockInfo, InstructionInfo, detect_join_points, JoinPointKind, matches_predicate, predicate_specificity, JoinPointContext}
 
 describe "AOP Weaving Config":
     # @manual scenario evidence
@@ -93,3 +93,51 @@ describe "AOP Weaving Config":
             val blocks = [MirBlockInfo(id: 0, instruction_kinds: [InstructionInfo(index: 0, kind_tag: "call")])]
             val result = weave_function(config, "other_fn", "mod", [], [], blocks)
             expect(result.advices_inserted).to_equal(0)
+
+        it "keeps execution-only weaving independent of instruction inventory":
+            val blocks = [MirBlockInfo(id: 2, instruction_kinds: [InstructionInfo(index: 1, kind_tag: "call"), InstructionInfo(index: 2, kind_tag: "comparison"), InstructionInfo(index: 3, kind_tag: "assignment")])]
+            val cfg = WeavingConfig.from_rules([
+                WeavingRule(predicate_text: "execution(* run(..))", advice_function: "trace_run", form: AdviceForm.Before, priority: 2),
+                WeavingRule(predicate_text: "other", advice_function: "unused", form: AdviceForm.AfterError, priority: 5)])
+            step("public join point inventory still includes the instructions")
+            expect(detect_join_points(cfg, "run", "app", [], [], blocks).len()).to_equal(4)
+            step("execution-only rules do not create instruction calls")
+            val r = weave_function(cfg, "run", "app", [], [], blocks)
+            expect(r.advices_inserted).to_equal(1)
+            expect(r.join_points_woven).to_equal(1)
+            expect(r.advice_calls[0].advice_function).to_equal("trace_run")
+            expect(r.advice_calls[0].join_point_kind).to_equal(JoinPointKind.Execution)
+            expect(r.diagnostics.len()).to_equal(2)
+            expect(r.diagnostics[0].predicate).to_equal("other")
+            expect(r.diagnostics[0].location).to_equal("run")
+
+        it "preserves advice order and warning order with mixed context and instruction rules":
+            val blocks = [MirBlockInfo(id: 3, instruction_kinds: [InstructionInfo(index: 1, kind_tag: "call"), InstructionInfo(index: 2, kind_tag: "assignment"), InstructionInfo(index: 3, kind_tag: "comparison")])]
+            val cfg = WeavingConfig.from_rules([
+                WeavingRule(predicate_text: "*", advice_function: "z_all", form: AdviceForm.Before, priority: 1),
+                WeavingRule(predicate_text: "run", advice_function: "a_run", form: AdviceForm.AfterSuccess, priority: 1),
+                WeavingRule(predicate_text: "run", advice_function: "b_run", form: AdviceForm.Before, priority: 1),
+                WeavingRule(predicate_text: " join:call ", advice_function: "log_call", form: AdviceForm.Before, priority: 4),
+                WeavingRule(predicate_text: "join:assignment", advice_function: "log_assign", form: AdviceForm.AfterError, priority: 4),
+                WeavingRule(predicate_text: "missing", advice_function: "unused", form: AdviceForm.Around, priority: 7)])
+            val r = weave_function(cfg, "run", "app", [], [], blocks)
+            step("specificity and lexical tie break order remain unchanged")
+            expect(r.advices_inserted).to_equal(5)
+            expect(r.join_points_woven).to_equal(3)
+            expect(r.advice_calls[0].advice_function).to_equal("a_run")
+            expect(r.advice_calls[0].form).to_equal(AdviceForm.AfterSuccess)
+            expect(r.advice_calls[1].advice_function).to_equal("b_run")
+            expect(r.advice_calls[2].advice_function).to_equal("z_all")
+            step("trimmed explicit call and assignment selectors still weave")
+            expect(r.advice_calls[3].advice_function).to_equal("log_call")
+            expect(r.advice_calls[3].block_id).to_equal(3)
+            expect(r.advice_calls[3].instruction_index).to_equal(1)
+            expect(r.advice_calls[4].advice_function).to_equal("log_assign")
+            expect(r.advice_calls[4].instruction_index).to_equal(2)
+            step("original grouped-rule diagnostics remain ordered")
+            expect(r.diagnostics.len()).to_equal(3)
+            expect(r.diagnostics[0].message).to_contain("E1504")
+            expect(r.diagnostics[0].message).to_contain("'b_run' and 'a_run'")
+            expect(r.diagnostics[1].predicate).to_equal("missing")
+            expect(r.diagnostics[1].message).to_contain("unused")
+            expect(r.diagnostics[2].message).to_equal("Woven 5 advice calls at 3 join points")
