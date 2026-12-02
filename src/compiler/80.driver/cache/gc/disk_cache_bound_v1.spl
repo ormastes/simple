@@ -19,8 +19,8 @@ use std.nogc_sync_mut.io_runtime.{file_exists, file_size_signed,
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_lock, file_unlock, file_modified_time}
 use std.nogc_sync_mut.io.time_ops.{time_now_seconds}
 use std.nogc_sync_mut.io.disk_bound.{disk_bound_forget,
-    disk_bound_build_epoch_secs, DISK_BOUND_STALE_TMP_AGE_SECS,
-    DISK_BOUND_STALE_CANDIDATE_AGE_SECS}
+    disk_bound_build_epoch_secs, disk_bound_is_tmp_name_v1,
+    DISK_BOUND_STALE_TMP_AGE_SECS, DISK_BOUND_STALE_CANDIDATE_AGE_SECS}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use compiler.driver.cache.metadata.cache_limits.{CacheRetentionLimitsV1}
 
@@ -52,7 +52,7 @@ fn _dcb_is_flat_entry_name(name: text) -> bool:
             name.starts_with("mir-queue-") or
             name.starts_with("closure-request-")):
         return false
-    if (name.ends_with(".tmp") or name.ends_with(".peak_kib") or
+    if (disk_bound_is_tmp_name_v1(name) or name.ends_with(".peak_kib") or
             name == "mir-run-latest" or
             (name.starts_with("candidate-") and name.ends_with(".receipt"))):
         return false
@@ -74,7 +74,7 @@ fn _dcb_cleanup_used_markers(dir: text) -> i64:
 fn _dcb_maybe_reap_orphan_file(dir: text, path: text, name: text, now_secs: i64) -> bool:
     if dir_exists(path):
         return false
-    val is_tmp = name.ends_with(".tmp")
+    val is_tmp = disk_bound_is_tmp_name_v1(name)
     val is_cand = name.starts_with("candidate-") and name.ends_with(".receipt")
     if not is_tmp and not is_cand:
         return false
@@ -114,6 +114,20 @@ fn _dcb_measure_flat(dir: text, reap: bool) -> i64:
 
 fn disk_cache_dir_bytes_v1(dir: text) -> i64:
     _dcb_measure_flat(dir, false)
+
+fn disk_cache_reap_orphans_at_v1(dir: text, now_secs: i64) -> i64:
+    if not dir_exists(dir):
+        return 0
+    var reaped: i64 = 0
+    for entry in dir_list_or_empty(dir):
+        val name = _dcb_basename(entry)
+        if name == "" or name == "." or name == "..":
+            continue
+        val path = dir + "/" + name
+        if not _dcb_is_flat_entry_name(name):
+            if _dcb_maybe_reap_orphan_file(dir, path, name, now_secs):
+                reaped = reaped + 1
+    reaped + _dcb_cleanup_used_markers(dir)
 
 fn disk_cache_sweep_v1(dir: text, target_bytes: i64) -> i64:
     if not dir_exists(dir):
@@ -258,6 +272,7 @@ fn disk_cache_admit_v1(dir: text, write_bytes: i64, known_total: i64,
 
 export DiskCacheAdmitV1
 export disk_cache_dir_bytes_v1
+export disk_cache_reap_orphans_at_v1
 export disk_cache_sweep_v1
 export disk_cache_source_record_v1
 export disk_cache_admit_v1

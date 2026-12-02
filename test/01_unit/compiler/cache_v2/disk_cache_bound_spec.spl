@@ -2,9 +2,12 @@
 
 use std.spec.*
 use compiler.driver.cache.gc.disk_cache_bound_v1.{disk_cache_source_record_v1,
-    disk_cache_sweep_v1, disk_cache_admit_v1, disk_cache_dir_bytes_v1}
+    disk_cache_sweep_v1, disk_cache_admit_v1, disk_cache_dir_bytes_v1,
+    disk_cache_reap_orphans_at_v1}
 use compiler.driver.cache.metadata.cache_limits.{CacheRetentionLimitsV1}
 use std.nogc_sync_mut.io.disk_bound.{disk_bound_mark_used}
+use std.nogc_sync_mut.io.time_ops.{time_now_seconds}
+use app.io.env_ops.{env_get, env_set, env_unset}
 use std.io_runtime.{dir_remove_all, getpid, time_now_unix_micros, file_write, file_read, file_exists, dir_create}
 
 fn bound_limits(versions: i64, per_source_bytes: i64, storage: i64) -> CacheRetentionLimitsV1:
@@ -109,4 +112,31 @@ describe "disk cache bounds":
         expect(disk_cache_sweep_v1(dir, 0)).to_equal(1)
         expect(file_exists(dir + "/queue-123-0/owners/big.receipt")).to_equal(true)
         expect(file_exists(dir + "/mir-queue-123-0/claim.claim")).to_equal(true)
+        dir_remove_all(dir)
+
+    it "excludes atomic-write *.parser-v4.hir.tmp.<pid>.<seq> from flat HIR measure, admit, and sweep, and reaps once stale":
+        val saved_epoch = env_get("SPL_CACHE_BUILD_EPOCH_SECS") ?? ""
+        env_unset("SPL_CACHE_BUILD_EPOCH_SECS")
+        val dir = bound_dir("flat_atomic_tmp")
+        val limits = bound_limits(10, 1000000, 30)
+        file_write(dir + "/d56b.parser-v4.hir", "0123456789")
+        file_write(dir + "/d56b.parser-v4.hir.tmp.529858.42", "0123456789012345678901234567890123456789")
+        file_write(dir + "/archive.a.tmp.529858", "01234567890123456789")
+        expect(disk_cache_dir_bytes_v1(dir)).to_equal(10)
+        val admitted = disk_cache_admit_v1(dir, 15, -1, limits)
+        expect(admitted.admitted).to_equal(true)
+        expect(admitted.total).to_equal(25)
+        expect(disk_cache_sweep_v1(dir, 0)).to_equal(1)
+        expect(file_exists(dir + "/d56b.parser-v4.hir")).to_equal(false)
+        expect(file_exists(dir + "/d56b.parser-v4.hir.tmp.529858.42")).to_equal(true)
+        expect(file_exists(dir + "/archive.a.tmp.529858")).to_equal(true)
+        val now_s = time_now_seconds()
+        expect(disk_cache_reap_orphans_at_v1(dir, now_s)).to_equal(0)
+        expect(file_exists(dir + "/d56b.parser-v4.hir.tmp.529858.42")).to_equal(true)
+        expect(file_exists(dir + "/archive.a.tmp.529858")).to_equal(true)
+        expect(disk_cache_reap_orphans_at_v1(dir, now_s + 7200)).to_equal(2)
+        expect(file_exists(dir + "/d56b.parser-v4.hir.tmp.529858.42")).to_equal(false)
+        expect(file_exists(dir + "/archive.a.tmp.529858")).to_equal(false)
+        if saved_epoch != "":
+            val _restored = env_set("SPL_CACHE_BUILD_EPOCH_SECS", saved_epoch)
         dir_remove_all(dir)
