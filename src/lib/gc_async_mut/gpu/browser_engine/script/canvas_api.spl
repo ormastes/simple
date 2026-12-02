@@ -426,6 +426,8 @@ pub class CanvasContext2D:
     _path_ys: [f64]
     _path_closed: [bool]
     _path_starts: [i32]
+    line_dash: [f64]
+    line_dash_offset: f64
     _clip: [u8]
     _clip_stack: [[u8]]
     _grads: [CanvasGradient]
@@ -574,6 +576,29 @@ pub class CanvasContext2D:
             self.miter_limit = m
 
     @allow(primitive_api)  # Canvas 2D state setter mirrors the DOM API
+    # DOM setLineDash: ignored when any value is negative or not finite; an odd-length
+    # array is repeated so the stored pattern always has even length.
+    me set_line_dash(segs: [f64]):
+        var out: [f64] = []
+        for v in segs:
+            if v < 0.0 or v != v or v > 1.0e300:
+                return
+            out.push(v)
+        if out.len() % 2 == 1:
+            val n = out.len()
+            var i = 0
+            while i < n:
+                out.push(out[i])
+                i = i + 1
+        self.line_dash = out
+
+    me get_line_dash() -> [f64]:
+        self.line_dash
+
+    me set_line_dash_offset(o: f64):
+        if o == o and o < 1.0e300 and o > -1.0e300:
+            self.line_dash_offset = o
+
     me set_transform(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64):
         self._commands.push("setTransform {a} {b} {c} {d} {e} {f}")
         self._m = [a, b, c, d, e, f]
@@ -588,6 +613,11 @@ pub class CanvasContext2D:
         self.font = font_desc
 
     me save():
+        self._save_stack.push("{self.line_dash_offset}")
+        var ds = ""
+        for v in self.line_dash:
+            ds = ds + "{v} "
+        self._save_stack.push(ds)
         self._clip_stack.push(self._clip)
         self._save_stack.push("{self._m[0]} {self._m[1]} {self._m[2]} {self._m[3]} {self._m[4]} {self._m[5]}")
         self._save_stack.push("{self.miter_limit}")
@@ -602,7 +632,7 @@ pub class CanvasContext2D:
 
     me restore():
         val n = self._save_stack.len()
-        if n < 10:
+        if n < 12:
             return
         self.text_align = self._save_stack[n - 1]
         self.font = self._save_stack[n - 2]
@@ -614,13 +644,20 @@ pub class CanvasContext2D:
         self.line_cap = self._save_stack[n - 8]
         self.miter_limit = self._save_stack[n - 9].to_f64()
         val mp = self._save_stack[n - 10].split(" ")
+        val dsp = self._save_stack[n - 12].trim().split(" ")
+        var dash: [f64] = []
+        for tok in dsp:
+            if tok != "":
+                dash.push(tok.to_f64())
+        self.line_dash = dash
+        self.line_dash_offset = self._save_stack[n - 11].to_f64()
         self._m = [mp[0].to_f64(), mp[1].to_f64(), mp[2].to_f64(), mp[3].to_f64(), mp[4].to_f64(), mp[5].to_f64()]
         if self._clip_stack.len() > 0:
             self._clip = self._clip_stack[self._clip_stack.len() - 1]
             self._clip_stack.pop()
         var new_stack: [text] = []
         var i = 0
-        while i < n - 10:
+        while i < n - 12:
             new_stack.push(self._save_stack[i])
             i = i + 1
         self._save_stack = new_stack
@@ -1096,6 +1133,78 @@ pub class CanvasContext2D:
                 self._stroke_join(pieces, px[j], py[j], ux, uy, ex / elen, ey / elen, hw)
             si = si + 1
 
+    me _dash_total(scale: f64) -> f64:
+        var t = 0.0
+        for v in self.line_dash:
+            t = t + v * scale
+        t
+
+    # Split one contour into dash runs (device space) and collect each run as an
+    # open polyline, so caps apply to every dash and joins survive inside a run.
+    # A closed contour is walked as its perimeter, starting at its first vertex.
+    me _stroke_dashed(pieces: [Engine2dPathPoly], xs: [f64], ys: [f64], closed: bool, hw: f64, scale: f64):
+        var px: [f64] = xs
+        var py: [f64] = ys
+        if closed and xs.len() > 0:
+            px.push(xs[0])
+            py.push(ys[0])
+        val np = px.len()
+        if np < 2:
+            return
+        var pat: [f64] = []
+        for v in self.line_dash:
+            pat.push(v * scale)
+        val pn = pat.len()
+        val total = self._dash_total(scale)
+        var phase = self.line_dash_offset * scale
+        phase = phase - total * (phase / total).floor()
+        var idx = 0
+        var rem = pat[0]
+        while phase > 0.0:
+            if phase >= rem:
+                phase = phase - rem
+                idx = (idx + 1) % pn
+                rem = pat[idx]
+            else:
+                rem = rem - phase
+                phase = 0.0
+        var run_x: [f64] = []
+        var run_y: [f64] = []
+        if idx % 2 == 0:
+            run_x.push(px[0])
+            run_y.push(py[0])
+        var si = 0
+        while si < np - 1:
+            val dx = px[si + 1] - px[si]
+            val dy = py[si + 1] - py[si]
+            val seg = (dx * dx + dy * dy).sqrt()
+            if seg > 0.0:
+                val ux = dx / seg
+                val uy = dy / seg
+                var pos = 0.0
+                while seg - pos > rem:
+                    pos = pos + rem
+                    val qx = px[si] + ux * pos
+                    val qy = py[si] + uy * pos
+                    if idx % 2 == 0:
+                        run_x.push(qx)
+                        run_y.push(qy)
+                        self._stroke_collect(pieces, run_x, run_y, false, hw)
+                        run_x = []
+                        run_y = []
+                    else:
+                        run_x = [qx]
+                        run_y = [qy]
+                    idx = (idx + 1) % pn
+                    rem = pat[idx]
+                rem = rem - (seg - pos)
+                if idx % 2 == 0:
+                    run_x.push(px[si + 1])
+                    run_y.push(py[si + 1])
+            si = si + 1
+        if idx % 2 == 0 and run_x.len() >= 2:
+            self._stroke_collect(pieces, run_x, run_y, false, hw)
+
     # Stroke of one contour (device space), e.g. strokeRect.
     me _raster_stroke_path(xs: [f64], ys: [f64], closed: bool):
         self._raster_stroke_contours(xs, ys, [0], [closed])
@@ -1121,7 +1230,10 @@ pub class CanvasContext2D:
                 sx.push(xs[q])
                 sy.push(ys[q])
                 q = q + 1
-            self._stroke_collect(pieces, sx, sy, closeds[ci], hw)
+            if self.line_dash.len() > 0 and self._dash_total(scale) > 0.0:
+                self._stroke_dashed(pieces, sx, sy, closeds[ci], hw, scale)
+            else:
+                self._stroke_collect(pieces, sx, sy, closeds[ci], hw)
             ci = ci + 1
         if pieces.len() == 0:
             return
@@ -1898,6 +2010,8 @@ pub fn canvas_create(w: i32, h: i32) -> CanvasContext2D:
         _path_ys: [],
         _path_closed: [],
         _path_starts: [],
+        line_dash: [],
+        line_dash_offset: 0.0,
         _clip: [],
         _clip_stack: [],
         _grads: [],
