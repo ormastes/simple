@@ -1,0 +1,300 @@
+# Independently loadable TLA+/TLC Analytic Provider (REQ-FV2-TLC-001).
+# Never imported by ordinary compiler/startup paths. Computes real input
+# SHA-256 digests, invokes SANY/TLC when java + tla2tools.jar exist, returns
+# truthful ToolUnavailable otherwise, and never elevates Lean/artifact status.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use app.io.mod.{shell}
+
+enum TlcCheckStatusV1:
+    Passed
+    InvariantViolated
+    ParseError
+    PropertyDisabled
+    VacuousAction
+    CutoffReached
+    Cancelled
+    ToolUnavailable
+
+impl TlcCheckStatusV1:
+    fn name() -> text:
+        match self:
+            case TlcCheckStatusV1.Passed: "passed"
+            case TlcCheckStatusV1.InvariantViolated: "invariant_violated"
+            case TlcCheckStatusV1.ParseError: "parse_error"
+            case TlcCheckStatusV1.PropertyDisabled: "property_disabled"
+            case TlcCheckStatusV1.VacuousAction: "vacuous_action"
+            case TlcCheckStatusV1.CutoffReached: "cutoff_reached"
+            case TlcCheckStatusV1.Cancelled: "cancelled"
+            case TlcCheckStatusV1.ToolUnavailable: "tool_unavailable"
+
+struct TlcCounterexampleStateV1:
+    state_num: i64
+    action_label: text
+    variables: Dict<text, text>
+
+struct TlcModelConfigV1:
+    workers: i64
+    exploration_mode: text
+    bounds: text
+    fairness: text
+    reductions: text
+    timeout_ms: i64
+    state_limit: i64
+
+struct TlcModelCheckReceiptV1:
+    schema: text
+    model_path: text
+    config_path: text
+    model_sha256: text
+    import_digests: [text]
+    config_sha256: text
+    property_name: text
+    property_digest: text
+    tool_version: text
+    jar_sha256: text
+    config: TlcModelConfigV1
+    status: TlcCheckStatusV1
+    states_generated: i64
+    distinct_states: i64
+    queue_remaining: i64
+    search_depth: i64
+    counterexample: [TlcCounterexampleStateV1]
+    raw_output_digest: text
+    diagnostic: text
+    formal_promotion_allowed: bool
+
+fn _tlc_extract_leading_int(segment: text) -> i64:
+    val trimmed = segment.trim()
+    var end = 0
+    while end < trimmed.len():
+        val ch = trimmed.substring(end, end + 1)
+        val c = ch.char_code_at(0)
+        if c >= 48 and c <= 57:
+            end = end + 1
+        else:
+            break
+    if end == 0:
+        return 0
+    trimmed.substring(0, end).to_i64()
+
+fn _tlc_parse_stats_line(line: text) -> (i64, i64, i64):
+    # Matches: "59 states generated, 25 distinct states found, 0 states left on queue."
+    var gen = 0
+    var distinct = 0
+    var queue = 0
+    val gen_idx = line.find(" states generated")
+    if gen_idx > 0:
+        gen = _tlc_extract_leading_int(line.substring(0, gen_idx))
+    val dist_idx = line.find(" distinct states")
+    if dist_idx > 0:
+        val comma = line.find(",")
+        if comma >= 0 and comma < dist_idx:
+            distinct = _tlc_extract_leading_int(line.substring(comma + 1, dist_idx))
+    val q_idx = line.find(" states left on queue")
+    if q_idx > 0:
+        val seg = line.substring(0, q_idx)
+        val last_comma = seg.last_index_of(",")
+        if last_comma >= 0:
+            queue = _tlc_extract_leading_int(seg.substring(last_comma + 1, seg.len()))
+    (gen, distinct, queue)
+
+fn _tlc_parse_counterexample(output: text) -> [TlcCounterexampleStateV1]:
+    var states: [TlcCounterexampleStateV1] = []
+    var in_state = false
+    var cur_num = 0
+    var cur_action = ""
+    var cur_vars: Dict<text, text> = {}
+    for raw in output.split("\n"):
+        val line = raw.trim()
+        if line.starts_with("State "):
+            if in_state:
+                states.push(TlcCounterexampleStateV1(state_num: cur_num, action_label: cur_action, variables: cur_vars))
+            val colon = line.find(":")
+            cur_num = if colon > 6: _tlc_extract_leading_int(line.substring(6, colon)) else: states.len() + 1
+            val lt = line.find("<")
+            val gt = line.find(">")
+            cur_action = if lt >= 0 and gt > lt: line.substring(lt + 1, gt) else: line
+            cur_vars = {}
+            in_state = true
+        elif in_state and line.starts_with("/\\"):
+            val body = line.substring(2, line.len()).trim()
+            val eq = body.find("=")
+            if eq > 0:
+                val k = body.substring(0, eq).trim()
+                val v = body.substring(eq + 1, body.len()).trim()
+                cur_vars[k] = v
+        elif in_state and (line == "" or line.contains("states generated")):
+            states.push(TlcCounterexampleStateV1(state_num: cur_num, action_label: cur_action, variables: cur_vars))
+            in_state = false
+    if in_state:
+        states.push(TlcCounterexampleStateV1(state_num: cur_num, action_label: cur_action, variables: cur_vars))
+    states
+
+fn parse_tlc_output_v1(
+    model_path: text,
+    config_path: text,
+    model_sha256: text,
+    import_digests: [text],
+    config_sha256: text,
+    property_name: text,
+    property_digest: text,
+    jar_sha256: text,
+    config: TlcModelConfigV1,
+    exit_code: i64,
+    stdout: text,
+    stderr: text = ""
+) -> TlcModelCheckReceiptV1:
+    val combined = stdout + "\n" + stderr
+    val raw_digest = sha256_text(combined)
+    var tool_ver = "unknown"
+    var gen = 0
+    var distinct = 0
+    var queue = 0
+    var depth = 0
+    for raw in combined.split("\n"):
+        val line = raw.trim()
+        if line.starts_with("TLC2 Version "):
+            tool_ver = line
+        if line.contains(" states generated"):
+            val (g, d, q) = _tlc_parse_stats_line(line)
+            gen = g
+            distinct = d
+            queue = q
+        if line.starts_with("The depth of the complete state graph search is "):
+            val tail = line.substring(47, line.len())
+            depth = _tlc_extract_leading_int(tail)
+
+    var status = TlcCheckStatusV1.Passed
+    var diag = ""
+    var ce: [TlcCounterexampleStateV1] = []
+    val lower = combined.lower()
+
+    if exit_code == 130 or exit_code == 143 or lower.contains("cancelled") or lower.contains("canceled"):
+        status = TlcCheckStatusV1.Cancelled
+        diag = "TLC run cancelled"
+    elif lower.contains("parse error") or lower.contains("lexical error") or lower.contains("semantic errors") or lower.contains("sany"):
+        status = TlcCheckStatusV1.ParseError
+        diag = "TLA+/SANY parse or semantic error"
+    elif lower.contains("invariant") and lower.contains("is violated"):
+        status = TlcCheckStatusV1.InvariantViolated
+        ce = _tlc_parse_counterexample(combined)
+        diag = "TLC invariant violated (" + ce.len().to_text() + " witness states)"
+    elif ((lower.contains("property") or lower.contains("invariant")) and lower.contains("disabled")) or lower.contains("no invariant"):
+        status = TlcCheckStatusV1.PropertyDisabled
+        diag = "Requested property is disabled or absent in TLC config"
+    elif lower.contains("0 times") or lower.contains("vacuous") or lower.contains("unreachable"):
+        status = TlcCheckStatusV1.VacuousAction
+        diag = "Vacuous or unreachable action detected in model coverage"
+    elif lower.contains("depth limit") or lower.contains("state limit") or lower.contains("timeout") or lower.contains("timed out"):
+        status = TlcCheckStatusV1.CutoffReached
+        diag = "TLC exploration cutoff reached before exhaustive completion"
+    elif exit_code != 0:
+        status = TlcCheckStatusV1.InvariantViolated
+        ce = _tlc_parse_counterexample(combined)
+        diag = "TLC exited with code " + exit_code.to_text()
+
+    TlcModelCheckReceiptV1(
+        schema: "simple.verification.tlc-receipt/v1",
+        model_path: model_path,
+        config_path: config_path,
+        model_sha256: model_sha256,
+        import_digests: import_digests,
+        config_sha256: config_sha256,
+        property_name: property_name,
+        property_digest: property_digest,
+        tool_version: tool_ver,
+        jar_sha256: jar_sha256,
+        config: config,
+        status: status,
+        states_generated: gen,
+        distinct_states: distinct,
+        queue_remaining: queue,
+        search_depth: depth,
+        counterexample: ce,
+        raw_output_digest: raw_digest,
+        diagnostic: diag,
+        # A finite TLC check NEVER promotes a Lean or artifact proof status.
+        formal_promotion_allowed: false
+    )
+
+fn run_tlc_model_check_v1(
+    model_path: text,
+    config_path: text,
+    property_name: text,
+    property_digest: text,
+    config: TlcModelConfigV1,
+    jar_path_override: text = "",
+    import_paths: [text] = []
+) -> TlcModelCheckReceiptV1:
+    val model_text = if file_exists(model_path): file_read(model_path) else: ""
+    val cfg_text = if file_exists(config_path): file_read(config_path) else: ""
+    val model_sha = sha256_text(model_text)
+    val cfg_sha = sha256_text(cfg_text)
+    var imp_digests: [text] = []
+    for ip in import_paths:
+        val itext = if file_exists(ip): file_read(ip) else: ""
+        imp_digests.push(sha256_text(itext))
+
+    val jar_path = if jar_path_override != "": jar_path_override else: (env_get("TLA2TOOLS_JAR") ?? "")
+    val jar_sha = if jar_path != "" and file_exists(jar_path): sha256_text(file_read(jar_path)) else: ""
+    val java_probe = shell("java -version 2>&1")
+    if java_probe.exit_code != 0 or jar_path == "" or not file_exists(jar_path):
+        return TlcModelCheckReceiptV1(
+            schema: "simple.verification.tlc-receipt/v1",
+            model_path: model_path,
+            config_path: config_path,
+            model_sha256: model_sha,
+            import_digests: imp_digests,
+            config_sha256: cfg_sha,
+            property_name: property_name,
+            property_digest: property_digest,
+            tool_version: "unavailable",
+            jar_sha256: jar_sha,
+            config: config,
+            status: TlcCheckStatusV1.ToolUnavailable,
+            states_generated: 0,
+            distinct_states: 0,
+            queue_remaining: 0,
+            search_depth: 0,
+            counterexample: [],
+            raw_output_digest: sha256_text("tool_unavailable"),
+            diagnostic: "TLC unavailable: java runtime or tla2tools.jar not found on host",
+            formal_promotion_allowed: false
+        )
+
+    val cmd = "java -cp \"" + jar_path + "\" tlc2.TLC -workers " + config.workers.to_text() + " -config \"" + config_path + "\" \"" + model_path + "\" 2>&1"
+    val run_res = shell(cmd)
+    parse_tlc_output_v1(
+        model_path, config_path, model_sha, imp_digests, cfg_sha,
+        property_name, property_digest, jar_sha, config,
+        run_res.exit_code, run_res.stdout, run_res.stderr
+    )
+
+fn encode_tlc_receipt_sdn_v1(r: TlcModelCheckReceiptV1) -> text:
+    var f: Dict<text, SdnValue> = {}
+    f["schema"] = SdnValue.String(r.schema)
+    f["model_path"] = SdnValue.String(r.model_path)
+    f["config_path"] = SdnValue.String(r.config_path)
+    f["model_sha256"] = SdnValue.String(r.model_sha256)
+    f["config_sha256"] = SdnValue.String(r.config_sha256)
+    f["property_name"] = SdnValue.String(r.property_name)
+    f["property_digest"] = SdnValue.String(r.property_digest)
+    f["tool_version"] = SdnValue.String(r.tool_version)
+    f["jar_sha256"] = SdnValue.String(r.jar_sha256)
+    f["status"] = SdnValue.String(r.status.name())
+    f["states_generated"] = SdnValue.Int(r.states_generated)
+    f["distinct_states"] = SdnValue.Int(r.distinct_states)
+    f["queue_remaining"] = SdnValue.Int(r.queue_remaining)
+    f["search_depth"] = SdnValue.Int(r.search_depth)
+    f["raw_output_digest"] = SdnValue.String(r.raw_output_digest)
+    f["diagnostic"] = SdnValue.String(r.diagnostic)
+    f["formal_promotion_allowed"] = SdnValue.Bool(r.formal_promotion_allowed)
+    sdn_encode_canonical(SdnValue.Dict(f))
+
+export TlcCheckStatusV1, TlcCounterexampleStateV1, TlcModelConfigV1, TlcModelCheckReceiptV1
+export parse_tlc_output_v1, run_tlc_model_check_v1, encode_tlc_receipt_sdn_v1
