@@ -1,0 +1,306 @@
+#!/bin/sh
+# Unit/contract tests for:
+# 1. Small-host Phase C single-unit low-memory routing (<= 12 GiB cap on 16 GiB CI runners)
+# 2. End-to-end integration against real tree-rss-policy.shs + product-frontend-policy.shs
+# 3. Windows path-matrix synthetic --root fixture without scripts/lib/host.shs
+# 4. Phase-ladder incremental cache (fail-closed cache_save_safe, transient cleanup,
+#    lower-phase pruning, 12 GiB bound) & linux-aarch64 selfhost_threads=2 contract
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+. "$root/scripts/bootstrap/phase-c-backend-commands.shs"
+
+parent=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)
+tmp=$(mktemp -d "$parent/phase-c-small-host.XXXXXXXX")
+cleanup() { rm -rf -- "$tmp"; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+mkdir -p "$tmp/scripts/bootstrap/lib"
+cat > "$tmp/scripts/bootstrap/lib/tree-rss-policy.shs" <<'EOF'
+bootstrap_tree_rss_resolve() {
+  bootstrap_tree_rss_cap_kib=${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB:-9684432}
+  bootstrap_tree_rss_ceiling_kib=58720256
+}
+EOF
+cat > "$tmp/scripts/bootstrap/lib/product-frontend-policy.shs" <<'EOF'
+bootstrap_product_frontend_fanout_host() { return 1; }
+bootstrap_product_frontend_policy() {
+  [ "$3" = enforce ] || [ "$3" = monitor ] || return 1
+  share=3000000
+  [ "${SIMPLE_FILE_WORKERS:-0}" != 1 ] || share=$2
+  printf '%s\n' SIMPLE_SHARD_MEM_CLAMP=1 SIMPLE_HIR_SHARD_WORKER_KB=3000000 \
+    "SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$share"
+}
+EOF
+
+source_root=$tmp
+pure_tool_threads=1
+hash_stream() { sha256sum | awk '{print $1}'; }
+bootstrap_tree_rss_row_cap_enter() { return 0; }
+bootstrap_tree_rss_row_cap_leave() { return 0; }
+run_matrix_task() {
+  bootstrap_phase_c_apply_frontend_policy || return 88
+  printf 'fixture_file_workers=%s\nfixture_single=%s\n' \
+    "${SIMPLE_FILE_WORKERS:-absent}" "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY:-absent}"
+}
+run_tool() {
+  pure_tool_threads=$1
+  bootstrap_phase_c_run_tool_build cranelift compiler_cli_build /fixture/compiler \
+    src/app/cli/_CliMain/main_and_help.spl /fixture/full-cli /fixture/cache "$1"
+}
+assert_line() {
+  grep -Fxq -- "$1" "$2" || {
+    echo "FAIL: missing expected line '$1' in $2" >&2
+    cat "$2" >&2
+    exit 1
+  }
+}
+assert_no_line() {
+  if grep -Fxq -- "$1" "$2"; then
+    echo "FAIL: unexpected line '$1' in $2" >&2
+    cat "$2" >&2
+    exit 1
+  fi
+}
+
+unset SIMPLE_FILE_WORKERS SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY SIMPLE_FILE_WORKER_UNIT \
+  SIMPLE_MIR_SHARDING SIMPLE_HIR_SHARDING SIMPLE_PARSE_SHARDING SIMPLE_HIR_CACHE \
+  SIMPLE_BOOTSTRAP_WHOLE_PROGRAM SIMPLE_SHARD_MEM_CLAMP SIMPLE_BOOTSTRAP_RSS_CAP_MODE \
+  BOOTSTRAP_PHASE_C_SINGLE_UNIT_DIAGNOSTIC BOOTSTRAP_PHASE_C_PRIOR_MIR_REFUSAL_LOG \
+  SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE \
+  SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND SIMPLE_BOOTSTRAP_FRONTEND_MEMORY_BUDGET_KIB \
+  SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB SIMPLE_HIR_SHARD_WORKER_KB SIMPLE_PARSE_SHARD_WORKER_KB \
+  SIMPLE_PARSE_SHARD_MAX SIMPLE_MIR_SHARD_WORKER_KB
+
+# 1. Small-host 16 GiB windows-latest scenario (cap 9684432 KiB <= 12 GiB, threads=1):
+(
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=9684432
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
+  export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
+  run_tool 1 > "$tmp/small.log"
+  assert_line 'verification_memory_mode=small-host-single-unit-low-memory' "$tmp/small.log"
+  assert_line 'verification_frontend_policy=SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=9684432' "$tmp/small.log"
+  assert_line 'fixture_file_workers=1' "$tmp/small.log"
+  assert_line 'fixture_single=1' "$tmp/small.log"
+  [ -z "${SIMPLE_FILE_WORKERS+x}" ] || { echo 'FAIL: SIMPLE_FILE_WORKERS leaked' >&2; exit 1; }
+  [ -z "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY+x}" ] || { echo 'FAIL: SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY leaked' >&2; exit 1; }
+)
+
+# 1b. Clean-boot 16 GiB runner at 12 GiB ceiling (cap = 12582912 KiB) + small-host-one-worker-temp:
+(
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=12582912
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker-temp
+  export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
+  run_tool 1 > "$tmp/small12.log"
+  assert_line 'verification_memory_mode=small-host-single-unit-low-memory' "$tmp/small12.log"
+  assert_line 'verification_frontend_policy=SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=12582912' "$tmp/small12.log"
+  assert_line 'fixture_file_workers=1' "$tmp/small12.log"
+  assert_line 'fixture_single=1' "$tmp/small12.log"
+)
+
+# 2. Boundary: cap > 12582912 KiB does NOT activate small-host single-unit mode.
+(
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=12582913
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
+  export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
+  run_tool 1 > "$tmp/boundary.log"
+  assert_line 'fixture_file_workers=0' "$tmp/boundary.log"
+  assert_line 'fixture_single=absent' "$tmp/boundary.log"
+  assert_line 'verification_frontend_policy=SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=3000000' "$tmp/boundary.log"
+  assert_no_line 'verification_memory_mode=small-host-single-unit-low-memory' "$tmp/boundary.log"
+)
+
+# 3. Non-phase-policy cap source does NOT activate small-host single-unit mode.
+(
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=9684432
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=explicit-env
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
+  export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
+  run_tool 1 > "$tmp/nonpolicy.log"
+  assert_line 'fixture_file_workers=0' "$tmp/nonpolicy.log"
+  assert_line 'fixture_single=absent' "$tmp/nonpolicy.log"
+)
+
+# 4. Explicit caller SIMPLE_FILE_WORKERS=0 still wins and is preserved.
+(
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=9684432
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
+  export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
+  export SIMPLE_FILE_WORKERS=0
+  run_tool 1 > "$tmp/optout.log"
+  assert_line 'fixture_file_workers=0' "$tmp/optout.log"
+  assert_line 'fixture_single=absent' "$tmp/optout.log"
+  [ "$SIMPLE_FILE_WORKERS" = 0 ] || { echo 'FAIL: explicit SIMPLE_FILE_WORKERS=0 not restored' >&2; exit 1; }
+)
+
+# 5. All guard opt-outs prevent small-host single-unit activation:
+#    monitor mode, clamp=0, MIR/HIR/parse sharding=0, HIR cache=0, whole-program=1, unit=1.
+for guard_pair in \
+    SIMPLE_BOOTSTRAP_RSS_CAP_MODE=monitor \
+    SIMPLE_SHARD_MEM_CLAMP=0 \
+    SIMPLE_MIR_SHARDING=0 \
+    SIMPLE_HIR_CACHE=0 \
+    SIMPLE_PARSE_SHARDING=0 \
+    SIMPLE_HIR_SHARDING=0 \
+    SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 \
+    SIMPLE_FILE_WORKER_UNIT=1; do
+  (
+    export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=9684432
+    export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
+    export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
+    export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
+    export "$guard_pair"
+    run_tool 1 > "$tmp/guard.log"
+    assert_line 'fixture_file_workers=0' "$tmp/guard.log"
+    assert_line 'fixture_single=absent' "$tmp/guard.log"
+    assert_no_line 'verification_memory_mode=small-host-single-unit-low-memory' "$tmp/guard.log"
+  )
+done
+
+# 5b. pcb_threads=2 uses normal 2-worker path (never sets SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY).
+(
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=10485760
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
+  export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
+  run_tool 2 > "$tmp/threads2.log"
+  assert_line 'fixture_file_workers=1' "$tmp/threads2.log"
+  assert_line 'fixture_single=absent' "$tmp/threads2.log"
+  assert_no_line 'verification_memory_mode=small-host-single-unit-low-memory' "$tmp/threads2.log"
+)
+
+# 5c. Explicit diagnostic mode takes precedence over small-host normal mode.
+(
+  printf '%s\n' 'error: MIR shard aggregate failure (memory budget cannot fit an explicitly requested MIR worker alongside the coordinator); link and artifact publication blocked' > "$tmp/prior.log"
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=9684432
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
+  export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
+  export BOOTSTRAP_PHASE_C_SINGLE_UNIT_DIAGNOSTIC=1
+  export BOOTSTRAP_PHASE_C_PRIOR_MIR_REFUSAL_LOG="$tmp/prior.log"
+  run_tool 1 > "$tmp/diag.log"
+  assert_line 'verification_memory_mode=monitored-single-unit-diagnostic' "$tmp/diag.log"
+  assert_no_line 'verification_memory_mode=small-host-single-unit-low-memory' "$tmp/diag.log"
+)
+
+# 6. Ambient SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1 is still rejected even on a small host.
+(
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=9684432
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
+  export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
+  export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
+  export SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1
+  if run_tool 1 > "$tmp/ambient.log" 2>&1; then
+    echo 'FAIL: ambient SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1 was accepted' >&2
+    exit 1
+  fi
+  grep -Fq 'requires the explicit diagnostic owner' "$tmp/ambient.log" || {
+    echo 'FAIL: missing diagnostic owner refusal message' >&2
+    cat "$tmp/ambient.log" >&2
+    exit 1
+  }
+)
+
+# 6b. Real end-to-end policy check against production tree-rss-policy.shs,
+#     product-frontend-policy.shs, and command-snapshot.shs on a simulated
+#     16 GiB Windows host (only OS memory sensor replaced, matching existing
+#     windows-verification-file-worker-policy-test.shs convention).
+(
+  source_root=$root
+  . "$root/scripts/check/lib/bootstrap-stage3/command-snapshot.shs"
+  . "$root/scripts/bootstrap/lib/tree-rss-policy.shs"
+  . "$root/scripts/bootstrap/lib/product-frontend-policy.shs"
+  uname() { printf '%s\n' MINGW64_NT; }
+  export BOOTSTRAP_TREE_RSS_TEST_FIXTURE=1 BOOTSTRAP_TREE_RSS_TEST_PLATFORM=MINGW64_NT
+  export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
+  export SIMPLE_HOST_CONFIG="$tmp/no-host.sdn" SIMPLE_HOST_ENV_FILE="$tmp/no-host.env"
+  printf 'MemTotal: 16777216 kB\nMemAvailable: 12912576 kB\n' > "$tmp/win16"
+  BOOTSTRAP_TREE_RSS_MEMINFO_PATH="$tmp/win16"
+  bootstrap_tree_rss_probe_host() {
+    bootstrap_tree_rss_host_total_kib=$(bootstrap_tree_rss_meminfo_total "$BOOTSTRAP_TREE_RSS_MEMINFO_PATH")
+    bootstrap_tree_rss_host_available_kib=$(bootstrap_tree_rss_meminfo_available "$BOOTSTRAP_TREE_RSS_MEMINFO_PATH")
+    bootstrap_tree_rss_host_total_source=fixture
+  }
+  bootstrap_tree_rss_whole_build_export 2 "$root"
+  [ "$BOOTSTRAP_VERIFY_BUILD_THREADS" = 1 ]
+  [ "$SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB" = 9684432 ]
+  [ "$SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE" = phase-policy ]
+  [ "$SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND" = small-host-one-worker ]
+  # Verify production bootstrap_phase_c_run_tool_build + real product-frontend-policy.shs
+  run_matrix_task() {
+    rows=$(bootstrap_product_frontend_policy qualified "$SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB" enforce "$bootstrap_tree_rss_ceiling_kib")
+    printf '%s\n' "$rows"
+    printf 'real_fw=%s\nreal_single=%s\n' "$SIMPLE_FILE_WORKERS" "$SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY"
+  }
+  bootstrap_phase_c_run_tool_build cranelift compiler_cli_build /fixture/compiler \
+    src/app/cli/_CliMain/main_and_help.spl /fixture/full-cli /fixture/cache "$BOOTSTRAP_VERIFY_BUILD_THREADS" > "$tmp/real-e2e.log"
+  assert_line 'SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=9684432' "$tmp/real-e2e.log"
+  assert_line 'real_fw=1' "$tmp/real-e2e.log"
+  assert_line 'real_single=1' "$tmp/real-e2e.log"
+)
+
+# 7. check-bootstrap-path-matrix-windows.shs handles synthetic --root without scripts/lib/host.shs.
+mkdir -p "$tmp/win-fixture/scripts/bootstrap/lib"
+cp "$root/scripts/bootstrap/build-phase3-phase4.shs" \
+   "$root/scripts/bootstrap/build-phase3-phase4.bat" \
+   "$root/scripts/bootstrap/stage3-native-host-link-policy.shs" \
+   "$root/scripts/bootstrap/stage3-native-host-link-policy.sdn" \
+   "$tmp/win-fixture/scripts/bootstrap/"
+cp "$root/scripts/bootstrap/lib/run-timeout.shs" "$tmp/win-fixture/scripts/bootstrap/lib/"
+[ ! -e "$tmp/win-fixture/scripts/lib/host.shs" ]
+sh "$root/scripts/check/check-bootstrap-path-matrix-windows.shs" --fast --root "$tmp/win-fixture" > "$tmp/win-matrix.log"
+grep -Fq 'PASS — windows bootstrap path-alive matrix verified' "$tmp/win-matrix.log" || {
+  echo 'FAIL: synthetic --root Windows path matrix did not PASS' >&2
+  cat "$tmp/win-matrix.log" >&2
+  exit 1
+}
+
+# 8. Phase-ladder rung workflow contract: linux-aarch64 selfhost_threads=2, 12 GiB cache cap,
+#    fail-closed cache_save_safe, transient cleanup, lower-phase pruning.
+rung_yml="$root/.github/workflows/phase-ladder-rung.yml"
+grep -Fq 'platform: linux-aarch64, os: ubuntu-24.04-arm, threads: 4, selfhost_threads: 2,' "$rung_yml" || {
+  echo 'FAIL: linux-aarch64 selfhost_threads=2 missing in phase-ladder-rung.yml' >&2; exit 1
+}
+grep -Fq 'SIMPLE_CACHE_MAX_BYTES: 12884901888' "$rung_yml" || {
+  echo 'FAIL: SIMPLE_CACHE_MAX_BYTES: 12884901888 missing in phase-ladder-rung.yml' >&2; exit 1
+}
+grep -Fq 'uses: actions/cache/restore@v4' "$rung_yml" || {
+  echo 'FAIL: actions/cache/restore@v4 missing in phase-ladder-rung.yml' >&2; exit 1
+}
+grep -Fq 'uses: actions/cache/save@v4' "$rung_yml" || {
+  echo 'FAIL: actions/cache/save@v4 missing in phase-ladder-rung.yml' >&2; exit 1
+}
+grep -Fq "if: steps.sel.outputs.on == 'true' && !inputs.fresh" "$rung_yml" || {
+  echo 'FAIL: cache restore must skip when inputs.fresh is true' >&2; exit 1
+}
+grep -Fq "steps.climb.outputs.cache_save_safe == 'true'" "$rung_yml" || {
+  echo 'FAIL: cache prep/save must fail-closed on cache_save_safe == true' >&2; exit 1
+}
+grep -Fq 'set -o pipefail' "$rung_yml" || {
+  echo 'FAIL: non-Linux climb branch must use pipefail so tee cannot mask step failures' >&2; exit 1
+}
+grep -Fq '!cancelled()' "$rung_yml" || {
+  echo 'FAIL: cache save must skip cancelled runs' >&2; exit 1
+}
+grep -Fq 'closure-request-*' "$rung_yml" || {
+  echo 'FAIL: cache prep must strip closure-request-* directories' >&2; exit 1
+}
+grep -Fq 'candidate-*.receipt' "$rung_yml" || {
+  echo 'FAIL: cache prep must strip candidate-*.receipt files' >&2; exit 1
+}
+grep -Fq -- "-name '*.tmp'" "$rung_yml" || {
+  echo 'FAIL: cache prep must strip *.tmp files' >&2; exit 1
+}
+grep -Fq 'rm -rf build/ladder/cache/seed-phase1 build/ladder/cache/phase2 build/ladder/cache/phase3' "$rung_yml" || {
+  echo 'FAIL: cache prep must prune superseded lower-phase cache directories' >&2; exit 1
+}
+grep -Fq '12582912' "$rung_yml" || {
+  echo 'FAIL: cache prep must enforce 12 GiB size bound' >&2; exit 1
+}
+
+printf '%s\n' 'PASS: small-host Phase C single-unit low-memory routing (incl. real e2e policy), synthetic Windows matrix --root, and fail-closed phase-ladder incremental cache contracts'
