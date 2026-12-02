@@ -41,6 +41,7 @@ jobs:
           - { platform: darwin-arm64, os: macos-15, threads: 3, selfhost_threads: 1, mem_reserve_bytes: 536870912 }
           - { platform: darwin-x86_64, os: macos-15-intel, threads: 4, selfhost_threads: 2, mem_reserve_bytes: 1073741824 }
           - { platform: windows-x86_64, os: windows-2025, threads: 4, selfhost_threads: 2, mem_reserve_bytes: 1073741824 }
+          - { platform: windows-x86_64-msvc, os: windows-2025, threads: 4, selfhost_threads: 1, mem_reserve_bytes: 1073741824 }
     defaults:
       run:
         shell: bash
@@ -194,8 +195,7 @@ jobs:
           echo "DYLD_LIBRARY_PATH=$prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
           echo "$prefix/bin" >> "$GITHUB_PATH"
       # Windows default lane: MinGW UCRT (pinned llvm-mingw: clang + lld, no
-      # GCC, no Visual Studio), Rust host x86_64-pc-windows-gnullvm. MSVC stays
-      # available through SIMPLE_WINDOWS_ABI=msvc but CI builds gnu only.
+      # GCC, no Visual Studio), Rust host x86_64-pc-windows-gnullvm.
       - name: MinGW UCRT toolchain (windows-x86_64)
         if: steps.sel.outputs.on == 'true' && matrix.platform == 'windows-x86_64'
         run: |
@@ -204,6 +204,73 @@ jobs:
           channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' src/compiler_rust/rust-toolchain.toml)
           rustup set default-host x86_64-pc-windows-gnullvm
           rustup toolchain install "$channel" --profile minimal
+      - name: Cache LLVM 23.1.1 (windows-x86_64-msvc)
+        if: steps.sel.outputs.on == 'true' && matrix.platform == 'windows-x86_64-msvc'
+        id: llvm-cache-msvc
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}\.toolchains\llvm-23.1.1
+          key: llvm-${{ runner.os }}-${{ runner.arch }}-23.1.1-c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462
+      - name: Install LLVM 23.1.1 (windows-x86_64-msvc)
+        if: steps.sel.outputs.on == 'true' && matrix.platform == 'windows-x86_64-msvc' && steps.llvm-cache-msvc.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvmRoot = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1'
+          $archiveName = 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $archive = Join-Path $env:RUNNER_TEMP $archiveName
+          $staging = Join-Path $env:RUNNER_TEMP 'simple-llvm-23.1.1-extract'
+          $uri = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.1/clang%2Bllvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri $uri -OutFile $archive
+          $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne 'c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462') {
+            throw "LLVM archive SHA-256 mismatch: $actualHash"
+          }
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          & 7z x $archive "-o$staging" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "failed to decompress LLVM archive: exit $LASTEXITCODE" }
+          $tar = Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar'
+          & 7z x $tar "-o$staging" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "failed to extract LLVM archive: exit $LASTEXITCODE" }
+          $sourceRoot = Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc'
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $llvmRoot) | Out-Null
+          if (Test-Path -LiteralPath $llvmRoot) { Remove-Item -Recurse -Force -LiteralPath $llvmRoot }
+          Move-Item -LiteralPath $sourceRoot -Destination $llvmRoot
+      - name: Setup MSVC (windows-x86_64-msvc)
+        if: steps.sel.outputs.on == 'true' && matrix.platform == 'windows-x86_64-msvc'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Bind MSVC LLVM 23.1.1 toolchain (windows-x86_64-msvc)
+        if: steps.sel.outputs.on == 'true' && matrix.platform == 'windows-x86_64-msvc'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvmRoot = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1'
+          $binDir = Join-Path $llvmRoot 'bin'
+          foreach ($tool in @('clang.exe', 'clang-cl.exe', 'llvm-ar.exe', 'lld-link.exe')) {
+            if (!(Test-Path -LiteralPath (Join-Path $binDir $tool) -PathType Leaf)) {
+              throw "missing LLVM 23.1.1 tool: $tool"
+            }
+          }
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "SIMPLE_LLVM_WIN_ROOT_23=$llvmRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LLVM_ROOT=$llvmRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LLVM_PATH=$binDir\LLVM-C.dll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CC=$binDir\clang-cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CC_x86_64_pc_windows_msvc=$binDir\clang-cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LD=$binDir\lld-link.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_WINDOWS_ABI=msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LINKER_FLAVOR=msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_NATIVE_BUILD_TARGET=x86_64-pc-windows-msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MSYS2_ENV_CONV_EXCL=CL=" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_SCV_FREEZE_FALLBACK=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Hide Git link.exe (windows-x86_64-msvc)
+        if: steps.sel.outputs.on == 'true' && matrix.platform == 'windows-x86_64-msvc'
+        run: |
+          if [ -f /usr/bin/link ]; then
+            mv /usr/bin/link /usr/bin/link.bak
+          fi
       - name: Climb one phase
         id: climb
         if: steps.sel.outputs.on == 'true'
@@ -224,6 +291,9 @@ jobs:
             . scripts/setup/windows-gitbash-bootstrap-env.shs
             clang --version | head -1
             ld.lld --version
+          elif [ "${{ matrix.platform }}" = windows-x86_64-msvc ]; then
+            clang-cl --version | head -1
+            lld-link --version
           fi
           mkdir -p build/ladder/in build/ladder/out build/ladder/evidence
           case "${{ matrix.platform }}" in linux-*) ulimit -c unlimited || true ;; esac

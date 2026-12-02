@@ -127,6 +127,54 @@ class NextPhaseSourceRoots(unittest.TestCase):
                 self.assertEqual(captured["single"], expected_single)
                 self.assertEqual(captured["cache"], expected_cache)
 
+    def test_windows_msvc_selects_target_bundle_and_env(self):
+        git_bash = Path("C:/Program Files/Git/bin/bash.exe")
+        bash = str(git_bash) if git_bash.is_file() else shutil.which("bash")
+        self.assertIsNotNone(bash, "Bash is required for the actual shell recipe")
+        with tempfile.TemporaryDirectory(prefix="next-phase-win-msvc-") as temp:
+            root = Path(temp).resolve()
+            owner = root / "scripts/bootstrap"
+            owner.mkdir(parents=True)
+            shutil.copyfile(REPO / "scripts/bootstrap/build-next-phase-ci.shs",
+                            owner / "build-next-phase-ci.shs")
+            (owner / "resolve-bootstrap-compiler.shs").write_text(
+                '#!/bin/sh\nprintf "%s 3\\n" "$(pwd)/fixture-compiler"\n',
+                encoding="utf-8", newline="\n")
+            compiler = root / "fixture-compiler"
+            compiler.write_text(
+                '#!/bin/sh\n'
+                'printf "%s\\n" "$@" > captured-argv\n'
+                'printf "target=%s\\n" "${SIMPLE_NATIVE_BUILD_TARGET-unset}" > captured-env\n'
+                'printf "flavor=%s\\n" "${SIMPLE_LINKER_FLAVOR-unset}" >> captured-env\n'
+                'printf "abi=%s\\n" "${SIMPLE_WINDOWS_ABI-unset}" >> captured-env\n'
+                'printf "bundle=%s\\n" "${SIMPLE_NATIVE_RUNTIME_BUNDLE-unset}" >> captured-env\n'
+                'exit 17\n', encoding="utf-8", newline="\n")
+            compiler.chmod(0o755)
+            env = dict(os.environ)
+            for key in ("BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS",
+                        "SIMPLE_NATIVE_BUILD_TARGET", "SIMPLE_LINKER_FLAVOR",
+                        "SIMPLE_WINDOWS_ABI", "SIMPLE_NATIVE_RUNTIME_BUNDLE"):
+                env.pop(key, None)
+            if git_bash.is_file():
+                env["PATH"] = str(git_bash.parent.parent / "usr/bin") + os.pathsep + str(git_bash.parent)
+            env["GITHUB_ENV"] = str(root / "github-env")
+            env["GITHUB_OUTPUT"] = str(root / "github-output")
+            result = subprocess.run(
+                [bash, "--noprofile", "--norc", "scripts/bootstrap/build-next-phase-ci.shs",
+                 "windows-x86_64-msvc", "2"],
+                cwd=root, env=env, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            args = (root / "captured-argv").read_text().splitlines()
+            self.assertEqual(args[args.index("--target") + 1], "x86_64-pc-windows-msvc")
+            self.assertEqual(args[args.index("--runtime-bundle") + 1], "core-c-bootstrap")
+            self.assertEqual(args[args.index("--output") + 1], "build/bootstrap/stage4/simple.exe")
+            captured = dict(line.split("=", 1) for line in (root / "captured-env").read_text().splitlines())
+            self.assertEqual(captured["target"], "x86_64-pc-windows-msvc")
+            self.assertEqual(captured["flavor"], "msvc")
+            self.assertEqual(captured["abi"], "msvc")
+            self.assertEqual(captured["bundle"], "core-c-bootstrap")
+
 
 if __name__ == "__main__":
     unittest.main()
