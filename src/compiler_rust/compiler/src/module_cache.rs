@@ -1880,6 +1880,11 @@ pub(crate) fn enum_name_owned_elsewhere(name: &str, owner: &str) -> bool {
     ENUM_NAME_OWNERS.with(|t| t.borrow().get(name).is_some_and(|owners| owners.iter().any(|o| **o != *owner)))
 }
 
+/// Whether any module is recorded as declaring an enum named `name`.
+pub(crate) fn enum_name_declared(name: &str) -> bool {
+    ENUM_NAME_OWNERS.with(|t| t.borrow().contains_key(name))
+}
+
 /// Whether `owner` is recorded as a declarer of enum `name`.
 pub(crate) fn enum_declared_by(name: &str, owner: &str) -> bool {
     ENUM_NAME_OWNERS.with(|t| t.borrow().get(name).is_some_and(|owners| owners.iter().any(|o| **o == *owner)))
@@ -2338,6 +2343,11 @@ pub fn resolve_class_in_scope(
     let owner = current_owner();
     if let Some(def) = scoped_walk(&owner, name) {
         return Ok(Some(def));
+    }
+    // The caller's `name` is an enum another module's class shares the name
+    // with: no class is in scope, so `Name.m(..)` reaches the enum's statics.
+    if enum_name_declared(name) && owner_module_enum(name).is_some() {
+        return Ok(None);
     }
     if !class_name_is_shared(name) {
         // One owner at most: the flat table, else that owner's definition

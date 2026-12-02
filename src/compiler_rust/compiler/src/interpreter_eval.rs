@@ -1827,10 +1827,17 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                 if let Value::Dict(exports) = &value {
                                     // The entry's own import: bind each named item to its declaring
                                     // module under `<entry>`, the owner a call from the entry resolves
-                                    // through (`use m.{Name}` of an enum several modules declare).
+                                    // through (`use m.{Name}` of an enum several modules declare,
+                                    // or of a class an already-loaded module's enum shares the
+                                    // name with).
                                     let source_owner = crate::interpreter::module_cache::module_exports_owner(&value);
                                     let bind_entry = |local: &str, source_name: &str, imported: &Value| {
-                                        if let (Some(owner), Value::EnumType { .. }) = (&source_owner, imported) {
+                                        let binds = match imported {
+                                            Value::EnumType { .. } => true,
+                                            Value::Constructor { .. } => crate::interpreter::enum_name_declared(source_name),
+                                            _ => false,
+                                        };
+                                        if let (Some(owner), true) = (&source_owner, binds) {
                                             crate::interpreter::record_owner_binding(
                                                 Arc::from("<entry>"),
                                                 local.to_owned(),
