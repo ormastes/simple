@@ -385,6 +385,9 @@ pub struct MirLowerer<'a> {
     pub(super) fresh_obj_pending: std::collections::HashSet<usize>,
     /// Todo 611: result locals of that factory; their lends are re-checked.
     pub(super) fresh_obj_result_locals: std::collections::HashSet<usize>,
+    /// Todo 611: owned fields the summary promises for the factory being
+    /// lowered; each literal result source must have stored them raw.
+    pub(super) fresh_obj_owned: Vec<super::object_borrow::OwnedField>,
     /// Todo 611: unbound class temporaries of the function being lowered
     /// (`object_borrow::compute_temp_object_releases`; empty unless
     /// `block_array_release`).
@@ -562,6 +565,7 @@ impl<'a> MirLowerer<'a> {
             borrowed_obj_params: std::collections::HashSet::new(),
             fresh_obj_pending: std::collections::HashSet::new(),
             fresh_obj_result_locals: std::collections::HashSet::new(),
+            fresh_obj_owned: Vec::new(),
             temp_object_releases: Default::default(),
             temp_object_regs: HashMap::new(),
             fresh_struct_returns: HashMap::new(),
@@ -641,6 +645,7 @@ impl<'a> MirLowerer<'a> {
             borrowed_obj_params: std::collections::HashSet::new(),
             fresh_obj_pending: std::collections::HashSet::new(),
             fresh_obj_result_locals: std::collections::HashSet::new(),
+            fresh_obj_owned: Vec::new(),
             temp_object_releases: Default::default(),
             temp_object_regs: HashMap::new(),
             fresh_struct_returns: HashMap::new(),
@@ -2960,6 +2965,13 @@ impl<'a> MirLowerer<'a> {
                     },
                 );
                 self.borrow_summary.set_fresh_objects(fresh);
+                // Todo 611: the fields each of those factories fills with
+                // fresh values (freed with a released result).
+                let owned =
+                    super::object_borrow::compute_fresh_owned(&hir.functions, registry, &self.borrow_summary, &|ty| {
+                        self.owned_field_class_ok(registry, ty)
+                    });
+                self.borrow_summary.set_fresh_owned(owned);
             }
         }
 
@@ -3282,6 +3294,7 @@ impl<'a> MirLowerer<'a> {
             .map(|params| params.iter().enumerate().filter(|(_, p)| p.is_some()).map(|(i, _)| i).collect())
             .unwrap_or_default();
         self.arm_fresh_object_checks(func)?;
+        self.check_field_keep_summary(func)?;
         // Return scopes are per function body; never inherit a stale one.
         self.lambda_frames.clear();
         self.example_scopes.clear();

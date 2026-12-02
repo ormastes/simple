@@ -647,12 +647,23 @@ impl<'a> MirLowerer<'a> {
                         self.block_release_ready.insert(local_idx, effective_declared_ty);
                         // Todo 611 (heap fields): the field values this literal
                         // created and stored raw are freed with the block.
-                        if fresh_object_vreg == Some(vreg) && matches!(val.kind, HirExprKind::StructInit { .. }) {
+                        // A fresh-factory result (`fresh_object_vreg` confirmed
+                        // the plain call above) carries the factory's summarized
+                        // owned fields; the factory's own lowering confirmed
+                        // each was stored raw (`confirm_fresh_object_source`).
+                        if fresh_object_vreg == Some(vreg) {
+                            let literal = matches!(val.kind, HirExprKind::StructInit { .. });
                             let owned = self
                                 .array_move_sites
                                 .block_release_owned_fields
                                 .get(&local_idx)
-                                .map(|plan| self.confirm_owned_fields(plan, vreg))
+                                .map(|plan| {
+                                    if literal {
+                                        self.confirm_owned_fields(plan, vreg)
+                                    } else {
+                                        plan.clone()
+                                    }
+                                })
                                 .unwrap_or_default();
                             if !owned.is_empty() {
                                 self.block_release_owned.insert(local_idx, owned);
