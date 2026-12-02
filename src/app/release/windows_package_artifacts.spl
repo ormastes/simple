@@ -13,7 +13,7 @@ use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
 use std.common.crypto.sha256.{sha256_stream_v1_new}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.nogc_sync_mut.io.file_ops.{file_hash_sha256, file_read_regular_no_follow_bounded_bytes}
-use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open, retained_file_read_at, retained_file_identity_unchanged}
+use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open, retained_file_read_exact_at, retained_file_identity_unchanged}
 
 pub val WINDOWS_RC1_PACKAGE_NAME = "simple-1.0.0-rc.1-phase4-x86_64-pc-windows-msvc-release.spk"
 pub val WINDOWS_RC1_SIDECAR_NAME = "simple-1.0.0-rc.1-phase4-x86_64-pc-windows-msvc-release.spk.release.sdn"
@@ -22,6 +22,19 @@ pub struct WindowsRc1PackageFileEvidence:
     sha256: text
     @allow(primitive_api) # reason: exact retained artifact byte length checked against the admitted release sidecar
     length: i64
+
+# An observation of the selected bytes, not permission to publish. A later
+# consumer must check a private staging inventory against persisted admission.
+pub struct WindowsRc1PromotionEvidence:
+    candidate_identity: text
+    state_digest: text
+    commit_sha: text
+    artifact_manifest_sha256: text
+    qualification_sha256: text
+    artifact_names: [text]
+    artifact_sha256: [text]
+    @allow(primitive_api) # reason: exact observed package byte length without a new release identity
+    package_length: i64
 
 pub fn windows_rc1_package_artifact_names() -> [text]:
     var names = windows_rc1_artifact_names()
@@ -102,11 +115,13 @@ fn _check_package_sidecar(data: [u8], sidecar_sha256: text,
 @allow(primitive_api) # reason: immutable candidate attempt number preserves existing persisted release lookup protocol
 pub fn check_windows_rc1_packaged_local_artifacts(root: text, version: text, attempt: i64,
         state_digest: text, target: text, artifact_dir: text) -> ReleaseCheck:
-    _package_check(_check_packaged_local_artifacts(root, version, attempt, state_digest, target, artifact_dir))
+    match plan_windows_rc1_packaged_artifact_promotion(root, version, attempt, state_digest, target, artifact_dir):
+        case Ok(_): ReleaseCheck(valid: true, reason: "")
+        case Err(reason): ReleaseCheck(valid: false, reason: reason)
 
 @allow(primitive_api) # reason: exact persisted candidate attempt counter, not new admission authority
-fn _check_packaged_local_artifacts(root: text, version: text, attempt: i64,
-        state_digest: text, target: text, artifact_dir: text) -> Result<(), text>:
+pub fn plan_windows_rc1_packaged_artifact_promotion(root: text, version: text, attempt: i64,
+        state_digest: text, target: text, artifact_dir: text) -> Result<WindowsRc1PromotionEvidence, text>:
     if version != "1.0.0-rc.1" or target != "x86_64-pc-windows-msvc" or artifact_dir == "":
         return Err("Windows RC1 package profile requires RC1, Windows MSVC and an artifact directory")
     val promotion = plan_persisted_candidate_promotion(root, version, attempt, state_digest)
@@ -153,6 +168,27 @@ fn _check_packaged_local_artifacts(root: text, version: text, attempt: i64,
     _check_package_sidecar(sidecar, sidecar_sha256, archive, manifest)?
     val final_plan = plan_persisted_candidate_promotion(root, version, attempt, state_digest)
     if not final_plan.valid: return Err(final_plan.reason)
+    Ok(WindowsRc1PromotionEvidence(candidate_identity: status.candidate_identity, state_digest: status.state_digest,
+        commit_sha: status.candidate.commit_sha, artifact_manifest_sha256: status.admission.artifact_manifest_sha256,
+        qualification_sha256: status.admission.qualification_receipt_sha256, artifact_names: windows_rc1_package_artifact_names(),
+        artifact_sha256: digests, package_length: archive.length))
+
+# Re-read the same persisted authority and observe the actual staging files.
+# This does not retain file handles or confer authorization to mutate a remote
+# release; a publishing owner must protect and consume the verified bytes.
+@allow(primitive_api) # reason: existing exact attempt lookup counter
+pub fn verify_windows_rc1_staged_promotion(root: text, version: text, attempt: i64,
+        state_digest: text, target: text, staging_dir: text, expected: WindowsRc1PromotionEvidence) -> Result<(), text>:
+    val actual = plan_windows_rc1_packaged_artifact_promotion(root, version, attempt, state_digest, target, staging_dir)?
+    if expected.candidate_identity != actual.candidate_identity or expected.state_digest != actual.state_digest or
+            expected.commit_sha != actual.commit_sha or expected.artifact_manifest_sha256 != actual.artifact_manifest_sha256 or
+            expected.qualification_sha256 != actual.qualification_sha256 or expected.package_length != actual.package_length:
+        return Err("Windows RC1 staged promotion evidence differs from the selected admission or package")
+    if expected.artifact_names.len() != actual.artifact_names.len() or expected.artifact_sha256.len() != actual.artifact_sha256.len():
+        return Err("Windows RC1 staged promotion inventory is incomplete")
+    for index in 0..actual.artifact_names.len():
+        if expected.artifact_names[index] != actual.artifact_names[index] or expected.artifact_sha256[index] != actual.artifact_sha256[index]:
+            return Err("Windows RC1 staged promotion inventory differs from the selected artifact bytes")
     Ok(())
 
 fn _observe_package_file(path: text) -> Result<WindowsRc1PackageFileEvidence, text>:
@@ -168,7 +204,7 @@ fn _hash_package_file(owner: RetainedFile) -> Result<WindowsRc1PackageFileEviden
     while offset < owner.size:
         val remaining = owner.size - offset
         val count = if remaining < 65536u64: remaining as i64 else: 65536
-        val bytes = retained_file_read_at(owner, offset, count)?
+        val bytes = retained_file_read_exact_at(owner, offset, count)?
         if bytes.len() != count or not hash.update(bytes): return Err("Cannot hash retained Windows package archive")
         offset = offset + (count as u64)
     retained_file_identity_unchanged(owner)?
@@ -178,3 +214,4 @@ fn _hash_package_file(owner: RetainedFile) -> Result<WindowsRc1PackageFileEviden
 
 export windows_rc1_package_artifact_names, check_windows_rc1_package_checksum_records
 export check_windows_rc1_package_sidecar_bytes, check_windows_rc1_packaged_local_artifacts
+export WindowsRc1PromotionEvidence, plan_windows_rc1_packaged_artifact_promotion, verify_windows_rc1_staged_promotion
