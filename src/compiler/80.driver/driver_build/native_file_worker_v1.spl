@@ -75,6 +75,8 @@ pub struct NativeFileWorkerReceiptV1:
     obj_done_ms: i64
     status: text
     object: text
+    # Empty for historical, split, batched or unproved source attribution.
+    source_path: text = ""
 
 # The coordinator selects the file-worker pool only when the resolved
 # SIMPLE_FILE_WORKERS value is 1 (unset => NATIVE_PER_FILE_PIPELINE_DEFAULT_V1).
@@ -321,7 +323,8 @@ pub fn native_file_worker_mir_count_v1(scheduled: i64, batch: i64) -> i64:
     if count > 0: count else: 1
 
 pub fn native_file_worker_receipt_encode_v1(r: NativeFileWorkerReceiptV1) -> text:
-    "module={r.module}\nhir_start_ms={r.hir_start_ms}\nhir_done_ms={r.hir_done_ms}\ndeps_ready_ms={r.deps_ready_ms}\nmir_done_ms={r.mir_done_ms}\nobj_done_ms={r.obj_done_ms}\nstatus={r.status}\nobject={r.object}\n"
+    val base = "module={r.module}\nhir_start_ms={r.hir_start_ms}\nhir_done_ms={r.hir_done_ms}\ndeps_ready_ms={r.deps_ready_ms}\nmir_done_ms={r.mir_done_ms}\nobj_done_ms={r.obj_done_ms}\nstatus={r.status}\nobject={r.object}\n"
+    if r.source_path == "": base else: base + "source_path={r.source_path}\n"
 
 fn native_file_worker_status_valid_v1(status: text) -> bool:
     status == "PASS" or status == "FAILED" or status == "CLOSURE-INCOMPLETE"
@@ -349,7 +352,21 @@ pub fn native_file_worker_receipt_parse_v1(content: text) -> Result<NativeFileWo
     if hs < -1 or hd < -1 or dr < -1 or md < -1 or od < -1:
         return Err("receipt timestamp malformed")
     Ok(NativeFileWorkerReceiptV1(module: fields["module"], hir_start_ms: hs, hir_done_ms: hd,
-        deps_ready_ms: dr, mir_done_ms: md, obj_done_ms: od, status: status, object: fields["object"]))
+        deps_ready_ms: dr, mir_done_ms: md, obj_done_ms: od, status: status, object: fields["object"],
+        source_path: if fields.contains_key("source_path"): fields["source_path"] else: ""))
+
+# Pure positive attribution proof for the opt-in wall-time receipt. Claim lists
+# belong to the sealed unit owners. The recorded_source is the existing MIR
+# source-path sidecar, which must agree exactly with the HIR claim.
+# reason: unit_ok is a pure diagnostic proof of the already checked worker terminal decision
+@allow(primitive_api)
+pub fn native_file_worker_rank_source_v1(hir_claimed: [text], mir_claimed: [text],
+        module_name: text, recorded_source: text, unit_ok: bool) -> text:
+    if not unit_ok or hir_claimed.len() != 1 or mir_claimed.len() != 1:
+        return ""
+    if module_name != mir_claimed[0] or recorded_source == "" or recorded_source != hir_claimed[0]:
+        return ""
+    recorded_source
 
 # Acceptance proof of per-file overlap: some module's object was done before
 # another module's HIR started. Unobserved (-1) stamps never count.
@@ -365,7 +382,7 @@ pub fn native_file_worker_receipt_path_v1(queue: text, key: text) -> text:
     "{queue}/{sha256_text(key)}.receipt"
 
 pub fn native_file_worker_receipt_publish_v1(queue: text, r: NativeFileWorkerReceiptV1) -> bool:
-    if r.module == "" or r.module.contains("\n") or r.object.contains("\n"):
+    if r.module == "" or r.module.contains("\n") or r.object.contains("\n") or r.source_path.contains("\n") or r.source_path.contains("\r"):
         return false
     val path = native_file_worker_receipt_path_v1(queue, r.module)
     file_atomic_write(path, native_file_worker_receipt_encode_v1(r))
