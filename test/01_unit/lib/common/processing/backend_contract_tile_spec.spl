@@ -1,0 +1,100 @@
+"""Tile-typed backend contract and exhaustive target dispatch tests (TL2-A)."""
+
+use std.spec.*
+use std.common.processing.tile_ir.{ProcessingTileF16View, ProcessingTileGemmIr}
+use std.common.processing.backend_contract.{
+    ProcessingBackendTarget, ProcessingTileBackendArtifact,
+    processing_backend_tile_target_supported,
+    processing_backend_tile_semantic_key, processing_backend_tile_concrete_key,
+    processing_backend_tile_artifact_for_target,
+    processing_backend_tile_artifact_validate
+}
+
+fn _sample_tile_gemm(relu: bool) -> ProcessingTileGemmIr:
+    val left = ProcessingTileF16View(
+        values: [0x3c00u16, 0x3c00u16, 0x3c00u16, 0x3c00u16],
+        rows: 2, cols: 2, offset: 0, row_stride: 2)
+    val right = ProcessingTileF16View(
+        values: [0x3c00u16, 0x3c00u16, 0x3c00u16, 0x3c00u16],
+        rows: 2, cols: 2, offset: 0, row_stride: 2)
+    ProcessingTileGemmIr(left: left, right: right, tile_rows: 2, tile_cols: 2, inner_step: 2, relu: relu)
+
+describe "tile-typed ProcessingIR backend contract":
+    it "computes a target-neutral semantic key and target-scoped concrete key":
+        val ir = _sample_tile_gemm(false)
+        val ir_relu = _sample_tile_gemm(true)
+        val sem = processing_backend_tile_semantic_key(ir)
+        expect(sem).to_contain("tile-gemm-ir-v")
+        expect(sem == processing_backend_tile_semantic_key(ir_relu)).to_equal(false)
+        val cuda_key = processing_backend_tile_concrete_key(ir, ProcessingBackendTarget.CudaPtx, "native")
+        val vulkan_key = processing_backend_tile_concrete_key(ir, ProcessingBackendTarget.VulkanSpirv, "native")
+        expect(cuda_key).to_contain(sem)
+        expect(vulkan_key).to_contain(sem)
+        expect(cuda_key == vulkan_key).to_equal(false)
+
+    it "builds and validates artifacts for supported tile targets":
+        val ir = _sample_tile_gemm(true)
+        val cuda = processing_backend_tile_artifact_for_target(
+            ir, ProcessingBackendTarget.CudaPtx, "cutlass_aot", "tile_gemm_f16", ".entry tile_gemm_f16", [])
+        expect(cuda.valid).to_equal(true)
+        expect(cuda.format).to_equal("ptx")
+        expect(processing_backend_tile_artifact_validate(ir, cuda)).to_equal("ok")
+
+        val vulkan = processing_backend_tile_artifact_for_target(
+            ir, ProcessingBackendTarget.VulkanSpirv, "native", "main", "", [3u8, 2u8, 35u8, 7u8])
+        expect(vulkan.valid).to_equal(true)
+        expect(vulkan.format).to_equal("spirv")
+        expect(processing_backend_tile_artifact_validate(ir, vulkan)).to_equal("ok")
+
+    it "rejects unsupported targets without emitting another format's artifact":
+        val ir = _sample_tile_gemm(false)
+        expect(processing_backend_tile_target_supported(ProcessingBackendTarget.DirectXHlsl)).to_equal(false)
+        expect(processing_backend_tile_target_supported(ProcessingBackendTarget.MetalMsl)).to_equal(false)
+
+        val dx = processing_backend_tile_artifact_for_target(
+            ir, ProcessingBackendTarget.DirectXHlsl, "native", "main", "hlsl_src", [3u8, 2u8, 35u8, 7u8])
+        expect(dx.valid).to_equal(false)
+        expect(dx.reason).to_equal("tile-backend-unsupported-target")
+        expect(dx.format).to_equal("")
+        expect(dx.source).to_equal("")
+        expect(dx.binary.len()).to_equal(0)
+
+        val metal = processing_backend_tile_artifact_for_target(
+            ir, ProcessingBackendTarget.MetalMsl, "native", "main", "msl_src", [])
+        expect(metal.valid).to_equal(false)
+        expect(metal.reason).to_equal("tile-backend-unsupported-target")
+        expect(metal.format).to_equal("")
+        expect(metal.source).to_equal("")
+        expect(metal.binary.len()).to_equal(0)
+
+    it "rejects forged unsupported-target artifacts and mismatched keys or formats":
+        val ir = _sample_tile_gemm(false)
+        val forged_dx = ProcessingTileBackendArtifact(
+            target: ProcessingBackendTarget.DirectXHlsl,
+            format: "hlsl", producer: "native", entry_point: "main",
+            source: "", binary: [3u8, 2u8, 35u8, 7u8],
+            semantic_key: processing_backend_tile_semantic_key(ir),
+            concrete_key: processing_backend_tile_concrete_key(ir, ProcessingBackendTarget.DirectXHlsl, "native"),
+            tile_rows: 2, tile_cols: 2, inner_step: 2, relu: false,
+            valid: true, reason: "ok")
+        expect(processing_backend_tile_artifact_validate(ir, forged_dx)).to_equal("tile-backend-unsupported-target")
+
+        val wrong_format = ProcessingTileBackendArtifact(
+            target: ProcessingBackendTarget.VulkanSpirv,
+            format: "ptx", producer: "native", entry_point: "main",
+            source: "", binary: [3u8, 2u8, 35u8, 7u8],
+            semantic_key: processing_backend_tile_semantic_key(ir),
+            concrete_key: processing_backend_tile_concrete_key(ir, ProcessingBackendTarget.VulkanSpirv, "native"),
+            tile_rows: 2, tile_cols: 2, inner_step: 2, relu: false,
+            valid: true, reason: "ok")
+        expect(processing_backend_tile_artifact_validate(ir, wrong_format)).to_equal("artifact-format-mismatch")
+
+        val stale_sem = ProcessingTileBackendArtifact(
+            target: ProcessingBackendTarget.CudaPtx,
+            format: "ptx", producer: "native", entry_point: "main",
+            source: "ptx", binary: [],
+            semantic_key: "stale",
+            concrete_key: processing_backend_tile_concrete_key(ir, ProcessingBackendTarget.CudaPtx, "native"),
+            tile_rows: 2, tile_cols: 2, inner_step: 2, relu: false,
+            valid: true, reason: "ok")
+        expect(processing_backend_tile_artifact_validate(ir, stale_sem)).to_equal("artifact-semantic-key-mismatch")
