@@ -3,8 +3,9 @@
 # box every value in the interpreter hot loop.
 #![allow(primitive_api)]
 # Per-interpreter cache of decoded + instantiated wasm modules, keyed by the
-# JS module object id, plus the JS <-> slot value conversions the JS host
-# bridge needs. Keeps the host-side hook in interpreter_native.spl small.
+# JS instance object id (or module id for module-level probes), plus the
+# JS <-> slot value conversions the JS host bridge needs. Keeps the
+# host-side hook in interpreter_native.spl small.
 
 use std.nogc_sync_mut.js.wasm.wasm_module.*
 use std.nogc_sync_mut.js.wasm.wasm_decode.{wasm_decode_module, wasm_hex_to_bytes}
@@ -12,44 +13,112 @@ use std.nogc_sync_mut.js.wasm.wasm_exec.*
 use std.nogc_sync_mut.js.wasm.wasm_numeric.{wasm_wrap32, wasm_f64, wasm_f64_bits, wasm_f32_to_f64, wasm_f64_to_f32_bits, wasm_trunc_f64}
 
 class WasmEngineStore:
-    module_ids: [i64]
+    instance_ids: [i64]
     instances: [WasmInstance]
     rejected_ids: [i64]
     rejected_reasons: [text]
+    export_fn_ids: [i64]
+    export_fn_instance_ids: [i64]
     last_slot: i64
 
     static fn create() -> WasmEngineStore:
-        WasmEngineStore(module_ids: [], instances: [], rejected_ids: [], rejected_reasons: [], last_slot: -1)
+        WasmEngineStore(instance_ids: [], instances: [], rejected_ids: [], rejected_reasons: [], export_fn_ids: [], export_fn_instance_ids: [], last_slot: -1)
 
-    me find(module_id: i64) -> i64:
+    me register_export_fn(fn_id: i64, instance_id: i64):
+        self.export_fn_ids.push(fn_id)
+        self.export_fn_instance_ids.push(instance_id)
+
+    fn instance_for_export_fn(fn_id: i64) -> i64:
+        var i = 0
+        while i < self.export_fn_ids.len():
+            if self.export_fn_ids[i] == fn_id:
+                return self.export_fn_instance_ids[i]
+            i = i + 1
+        -1
+
+    me find(instance_id: i64) -> i64:
         val last = self.last_slot
-        if last >= 0 and last < self.module_ids.len() and self.module_ids[last] == module_id:
+        if last >= 0 and last < self.instance_ids.len() and self.instance_ids[last] == instance_id:
             return last
         var i = 0
-        while i < self.module_ids.len():
-            if self.module_ids[i] == module_id:
+        while i < self.instance_ids.len():
+            if self.instance_ids[i] == instance_id:
                 self.last_slot = i
                 return i
             i = i + 1
         return -1
 
-    fn rejection(module_id: i64) -> text:
+    fn rejection(instance_id: i64) -> text:
         var i = 0
         while i < self.rejected_ids.len():
-            if self.rejected_ids[i] == module_id:
+            if self.rejected_ids[i] == instance_id:
                 return self.rejected_reasons[i]
             i = i + 1
         ""
 
-    me reject(module_id: i64, reason: text):
-        self.rejected_ids.push(module_id)
+    me reject(instance_id: i64, reason: text):
+        self.rejected_ids.push(instance_id)
         self.rejected_reasons.push(reason)
 
-    me add(module_id: i64, inst: WasmInstance) -> i64:
-        self.module_ids.push(module_id)
+    me add(instance_id: i64, inst: WasmInstance) -> i64:
+        self.instance_ids.push(instance_id)
         self.instances.push(inst)
-        self.last_slot = self.module_ids.len() - 1
+        self.last_slot = self.instance_ids.len() - 1
         self.last_slot
+
+    # Drop entries whose JS owner object id is in `freed`, returning how many
+    # instantiated WasmInstance stores were reclaimed.
+    me sweep_freed(freed: [bool]) -> i64:
+        var keep_ids: [i64] = []
+        var keep_instances: [WasmInstance] = []
+        var removed = 0
+        var i = 0
+        while i < self.instance_ids.len():
+            val oid = self.instance_ids[i]
+            val is_dead = oid < 0 or (oid < freed.len() and freed[oid])
+            if is_dead:
+                removed = removed + 1
+            else:
+                keep_ids.push(oid)
+                keep_instances.push(self.instances[i])
+            i = i + 1
+        if removed > 0:
+            self.instance_ids = keep_ids
+            self.instances = keep_instances
+            self.last_slot = -1
+        var keep_rej_ids: [i64] = []
+        var keep_rej_reasons: [text] = []
+        var rej_removed = false
+        var ri = 0
+        while ri < self.rejected_ids.len():
+            val oid = self.rejected_ids[ri]
+            val is_dead = oid < 0 or (oid < freed.len() and freed[oid])
+            if is_dead:
+                rej_removed = true
+            else:
+                keep_rej_ids.push(oid)
+                keep_rej_reasons.push(self.rejected_reasons[ri])
+            ri = ri + 1
+        if rej_removed:
+            self.rejected_ids = keep_rej_ids
+            self.rejected_reasons = keep_rej_reasons
+        var keep_fn_ids: [i64] = []
+        var keep_fn_insts: [i64] = []
+        var fn_removed = false
+        var fi = 0
+        while fi < self.export_fn_ids.len():
+            val oid = self.export_fn_instance_ids[fi]
+            val is_dead = oid < 0 or (oid < freed.len() and freed[oid])
+            if is_dead:
+                fn_removed = true
+            else:
+                keep_fn_ids.push(self.export_fn_ids[fi])
+                keep_fn_insts.push(oid)
+            fi = fi + 1
+        if fn_removed:
+            self.export_fn_ids = keep_fn_ids
+            self.export_fn_instance_ids = keep_fn_insts
+        removed
 
 # Outcome of one engine call made on behalf of a JS export.
 class WasmJsCall:
