@@ -31,6 +31,7 @@ use std.common.debug.service_v1.{
 }
 
 use std.io_runtime.{process_is_running, process_kill, time_now_unix_micros}
+use std.nogc_sync_mut.io.process_ops.{process_wait}
 use app.io.process_env_ops.{process_spawn_async_env}
 use std.nogc_sync_mut.storage_roots.tooling_paths.{tooling_child_environment}
 
@@ -387,6 +388,28 @@ fn dap_session_supports(session: DapSession, capability: text) -> bool:
         if entry == capability:
             return true
     false
+
+fn _dap_sessions_snapshot() -> [DapSession]:
+    DAP_SESSIONS
+
+fn _dap_sessions_clear():
+    DAP_SESSIONS = []
+
+pub fn dap_cleanup_all_sessions():
+    """Terminate and reap all active DAP subprocesses on MCP server exit."""
+    val sessions = _dap_sessions_snapshot()
+    if sessions.len() == 0:
+        return
+    for s in sessions:
+        val changed = s.pid > 0
+        if s.pid > 0:
+            val _killed = process_kill(s.pid)
+            val _reaped = process_wait(s.pid, 200)
+        if s.debug_session_id != "":
+            val debug_id = DebugSessionId(value: s.debug_session_id)
+            central_debug_service_v1_record(debug_id, DebugRootOperationV1.Control, DebugPerturbationV1.Cooperative, "mcp.dap.transport.close", true, changed, "")
+            central_debug_service_v1_close(debug_id)
+    _dap_sessions_clear()
 
 pub fn dap_sessions_promote():
     val _p = transient_promote(DAP_SESSIONS)

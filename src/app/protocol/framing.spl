@@ -9,6 +9,9 @@
 #
 # Behaviour is fixed by test/01_unit/app/protocol/jsonrpc_framing_spec.spl.
 
+const FRAME_MAX_CONTENT_LENGTH: i64 = 67108864
+const FRAME_MAX_HEADER_LINES: i64 = 64
+
 # Strip a single trailing line terminator (CRLF, LF, or bare CR).
 # Only one terminator is removed; interior newlines are preserved.
 fn frame_strip_line_end(line: text) -> text:
@@ -26,8 +29,10 @@ fn frame_strip_line_end(line: text) -> text:
 # colon. Scalars, arrays and malformed JSON must reach the envelope parser so
 # it can return an error and still read the next message.
 fn frame_line_is_jsonl_payload(line: text) -> bool:
+    if line.byte_len() > FRAME_MAX_CONTENT_LENGTH:
+        return false
     val content = frame_strip_line_end(line).trim_start()
-    if content.len() == 0:
+    if content.byte_len() == 0:
         return false
     var i = 0
     while i < content.byte_len():
@@ -82,14 +87,29 @@ fn frame_parse_decimal(s: text) -> i64:
         i = i + 1
     result
 
+fn _frame_starts_with_content_length_ci(line: text) -> bool:
+    val target = "content-length:"
+    val tlen = target.byte_len()
+    if line.byte_len() < tlen:
+        return false
+    var i = 0
+    while i < tlen:
+        var b = line.byte_at(i)
+        if b >= 65 and b <= 90:
+            b = b + 32
+        if b != target.byte_at(i):
+            return false
+        i = i + 1
+    true
+
 # Return the declared body length for a header line, or -1 when the line is not
 # a Content-Length header. Callers ignore -1 so that unrelated headers
 # (Content-Type, vendor extensions) are tolerated rather than fatal.
 fn frame_content_length_of(line: text) -> i64:
     val stripped = frame_strip_line_end(line)
-    if not stripped.starts_with("Content-Length:"):
+    if not _frame_starts_with_content_length_ci(stripped):
         return -1
-    frame_parse_decimal(stripped.replace("Content-Length:", "").trim())
+    frame_parse_decimal(stripped.substring(15, stripped.byte_len()).trim())
 
 # Canonical header-part policy (LSP 3.17 / MCP stdio): scan the header lines of
 # ONE message and return the declared body length, or -1 when no Content-Length
@@ -106,6 +126,8 @@ fn frame_scan_headers(lines: [text]) -> i64:
     var declared: i64 = -1
     var i = 0
     while i < lines.len():
+        if i >= FRAME_MAX_HEADER_LINES:
+            return -1
         val stripped = frame_strip_line_end(lines[i])
         if stripped == "":
             return declared
@@ -119,4 +141,5 @@ fn frame_scan_headers(lines: [text]) -> i64:
 fn frame_encode(body: text) -> text:
     "Content-Length: " + str(body.byte_len()) + "\r\n\r\n" + body
 
+export FRAME_MAX_CONTENT_LENGTH, FRAME_MAX_HEADER_LINES
 export frame_strip_line_end, frame_line_is_jsonl_payload, frame_parse_decimal, frame_content_length_of, frame_scan_headers, frame_encode

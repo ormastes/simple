@@ -3,6 +3,7 @@
 # Uses shared mcp_sdk for JSON building and JSON-RPC framing.
 
 use .json_helpers.{LB, RB, Q, SB_L, SB_R, jp, js, jo1, jo2, jo3, escape_json, jsonrpc_result}
+use std.nogc_sync_mut.sffi.transient.{transient_promote}
 
 # NOTE: These caches used to live in main.spl but cross-module var
 # references don't resolve correctly in native builds - the reference
@@ -13,9 +14,26 @@ var _PROTOCOL_TOOLS_CACHE = ""
 val _PROTOCOL_SERVER_NAME = "simple-lsp-mcp"
 val _PROTOCOL_SERVER_VERSION = "0.9.8"
 
+fn _proto_init_cache_get() -> text:
+    _PROTOCOL_INIT_CACHE
+
+fn _proto_init_cache_set(v: text):
+    _PROTOCOL_INIT_CACHE = v
+
+fn _proto_tools_cache_get() -> text:
+    _PROTOCOL_TOOLS_CACHE
+
+fn _proto_tools_cache_set(v: text):
+    _PROTOCOL_TOOLS_CACHE = v
+
+fn lsp_protocol_promote():
+    val _p1 = transient_promote(_PROTOCOL_INIT_CACHE)
+    val _p2 = transient_promote(_PROTOCOL_TOOLS_CACHE)
+
 fn make_init_response(id: text) -> text:
-    if _PROTOCOL_INIT_CACHE != "":
-        return jsonrpc_result(id, _PROTOCOL_INIT_CACHE)
+    val cached = _proto_init_cache_get()
+    if cached != "":
+        return jsonrpc_result(id, cached)
 
     val tools_cap = jo1(jp("listChanged", "false"))
     val resources_cap = jo1(jp("listChanged", "false"))
@@ -38,22 +56,26 @@ fn make_init_response(id: text) -> text:
     var result = LB()
     result = result + jp("protocolVersion", js("2025-06-18"))
     result = result + "," + jp("capabilities", caps)
-    result = result + "," + jp("instructions", js("Simple LSP MCP - backed by lsp_query.spl and simple check. Provides 13 LSP tools."))
+    result = result + "," + jp("instructions", js("Simple LSP MCP backed by lsp_query.spl and simple check. Provides 25 LSP, visibility, SAML, and performance-agent tools."))
     result = result + "," + jp("serverInfo", server_info)
     result = result + RB()
 
-    _PROTOCOL_INIT_CACHE = result
+    _proto_init_cache_set(result)
     return jsonrpc_result(id, result)
 
 fn make_tools_list(id: text) -> text:
-    if _PROTOCOL_TOOLS_CACHE != "":
-        return jsonrpc_result(id, _PROTOCOL_TOOLS_CACHE)
+    val cached = _proto_tools_cache_get()
+    if cached != "":
+        return jsonrpc_result(id, cached)
 
     var tools = SB_L()
     tools = tools + make_tool_schema("lsp_definition", "Find where a symbol is defined in a Simple source file.")
     tools = tools + "," + make_tool_schema("lsp_references", "Find symbol references in Simple source.")
-    tools = tools + "," + make_tool_schema("lsp_hover", "Get hover information for a symbol in Simple source.")
-    tools = tools + "," + make_tool_schema("lsp_symbols", "List symbols in a Simple source file.")
+    tools = tools + "," + make_tool_schema("lsp_hover", "Get hover information for a symbol in Simple source, with MDSOC visibility relative to the requester location.")
+    tools = tools + "," + make_tool_schema("lsp_symbols", "Public-view symbols of a Simple source file (MDSOC+): default visibility=public inside an __init__.spl boundary; hidden symbols are summarized in-band in a trailing entry named `⋯ N hidden (...) — reveal: ...` with the exact `visibility` value to pass. Classes: public, feature_private, layer_private, module_private.")
+    tools = tools + "," + make_tool_schema("lsp_workspace_symbols", "MDSOC+ workspace public view: by `feature` (one capsule across its layers), by `layer` (one layer across features) or by `query`; same `visibility` reveal levels and in-band hidden summary as lsp_symbols. `root` bounds the walk (default src).")
+    tools = tools + "," + make_tool_schema("lsp_visibility", "MDSOC two-set view for a requester location: layerPublic and featurePublic symbols of `file` (default: the requester's file), each with symbol/kind/module|feature/why.")
+    tools = tools + "," + make_tool_schema("simple_set_visibility", "Set the session MDSOC+ view for lsp_symbols/lsp_workspace_symbols: public (default), feature_private, layer_private, all, with optional feature/layer scope. A private view auto-reverts to public after 3 requests (SIMPLE_VISIBILITY_AUTO_REVERT) or on visibility=public; every symbol result states its view in content[1]. A per-request visibility on a symbol tool serves one request and does not change the session.")
     tools = tools + "," + make_tool_schema("lsp_diagnostics", "Run lightweight diagnostics via simple check.")
     tools = tools + "," + make_tool_schema("lsp_completion", "Get code completions at a position in a Simple source file.")
     tools = tools + "," + make_tool_schema("lsp_type_at", "Get the inferred type of a symbol at a position.")
@@ -61,8 +83,9 @@ fn make_tools_list(id: text) -> text:
     tools = tools + "," + make_tool_schema("lsp_implementation", "Go to implementation of a trait or interface.")
     tools = tools + "," + make_tool_schema("lsp_document_highlight", "Highlight all occurrences of a symbol in the same file.")
     tools = tools + "," + make_tool_schema("lsp_type_definition", "Navigate to the type definition of a symbol.")
-    tools = tools + "," + make_tool_schema("lsp_incoming_calls", "Callers of the function at a position, with resolution labels.")
-    tools = tools + "," + make_tool_schema("lsp_outgoing_calls", "Callees of the function at a position, with resolution labels.")
+    tools = tools + "," + make_tool_schema("lsp_incoming_calls", "Callers of the function at a position (one `caller|file|def_line|site_line|site_col|resolution` edge per line; textual hits are labelled heuristic, never exact).")
+    tools = tools + "," + make_tool_schema("lsp_outgoing_calls", "Callees invoked by the function at a position (same edge format and resolution labels as lsp_incoming_calls).")
+    tools = tools + "," + make_tool_schema("saml_analyze", "Analyze a SAML (.saml) module: per-function schema reach, prompt binding, evidence state, and warnings. Returns the shared analysis report text. Optional spec_dir folds in spec-derived external coverage.")
     tools = tools + "," + make_tool_schema("explain_diagnostic", "Explain a diagnostic with rule rationale, symbolic cost evidence, assumptions, and fix candidates.")
     tools = tools + "," + make_tool_schema("get_cost_summary", "Get the parameterized symbolic cost summary and input sizes for a symbol and semantic revision.")
     tools = tools + "," + make_tool_schema("get_cost_contributions", "Get the caller-to-callee cost provenance chain (C07) for a symbol and semantic revision.")
@@ -73,15 +96,36 @@ fn make_tools_list(id: text) -> text:
     tools = tools + "," + make_tool_schema("validate_fix", "Validate post-apply snapshot hash, obligations, and semantic_fingerprint currency for a change_id.")
     tools = tools + SB_R()
     val result = jo1(jp("tools", tools))
-    _PROTOCOL_TOOLS_CACHE = result
+    _proto_tools_cache_set(result)
     return jsonrpc_result(id, result)
+
+fn _proto_requester_prop_json() -> text:
+    jp("requester", jo2(jp("type", js("string")), jp("description", js("Optional requester location `path[:line]` that visibility is computed FROM. Omitted: the last location a position tool (lsp_hover/lsp_definition/...) was called with in this server session; if none, no requester (never the file itself)."))))
+
+fn _proto_visibility_prop_json() -> text:
+    jp("visibility", jo2(jp("type", js("string")), jp("description", js("MDSOC+ reveal level: public (default inside an __init__.spl boundary), feature_private, layer_private, all. Each level adds one class; a hidden count is reported in-band with the exact reveal handle."))))
+
+fn _proto_feature_layer_props_json() -> text:
+    jp("feature", jo2(jp("type", js("string")), jp("description", js("Feature capsule id or directory: keep only this feature (across all its layers)")))) + "," +
+        jp("layer", jo2(jp("type", js("string")), jp("description", js("Layer directory name such as 10.core or 35.semantics: keep only this layer (across all features)"))))
 
 fn make_tool_schema(name: text, description: text) -> text:
     var props = LB() + RB()
     var req = "[]"
 
-    if name == "lsp_symbols":
-        props = jo1(jp("file", jo2(jp("type", js("string")), jp("description", js("Path to the source file")))))
+    if name == "lsp_symbols" or name == "lsp_visibility":
+        props = LB() + jp("file", jo2(jp("type", js("string")), jp("description", js("Path to the source file whose symbols are classified")))) + "," + _proto_requester_prop_json() + "," + _proto_visibility_prop_json() + "," + _proto_feature_layer_props_json() + RB()
+        req = if name == "lsp_symbols": SB_L() + js("file") + SB_R() else: SB_L() + SB_R()
+    elif name == "lsp_workspace_symbols":
+        props = LB() + jp("query", jo2(jp("type", js("string")), jp("description", js("Case-insensitive name filter; may be empty when feature or layer is given")))) + "," + _proto_visibility_prop_json() + "," + _proto_feature_layer_props_json() + "," + jp("root", jo2(jp("type", js("string")), jp("description", js("Directory bounding the walk, default src")))) + RB()
+        req = SB_L() + SB_R()
+    elif name == "simple_set_visibility":
+        props = LB() + _proto_visibility_prop_json() + "," + _proto_feature_layer_props_json() + RB()
+        req = SB_L() + js("visibility") + SB_R()
+    elif name == "saml_analyze":
+        props = jo2(
+            jp("file", jo2(jp("type", js("string")), jp("description", js("Path to the .saml source file")))),
+            jp("spec_dir", jo2(jp("type", js("string")), jp("description", js("Optional: directory of spec files (.spl/.md) to fold in as external coverage evidence, forwarded as --specs <spec_dir>. Omit or leave empty to use the analyzer's default.")))))
         req = SB_L() + js("file") + SB_R()
     elif name == "lsp_diagnostics":
         var dp = LB()
@@ -137,6 +181,8 @@ fn make_tool_schema(name: text, description: text) -> text:
         p = p + jp("file", jo2(jp("type", js("string")), jp("description", js("Path to the source file"))))
         p = p + "," + jp("line", jo2(jp("type", js("integer")), jp("description", js("0-indexed line number"))))
         p = p + "," + jp("character", jo2(jp("type", js("integer")), jp("description", js("0-indexed character offset"))))
+        if name == "lsp_hover":
+            p = p + "," + _proto_requester_prop_json()
         p = p + RB()
         props = p
         req = SB_L() + js("file") + "," + js("line") + "," + js("character") + SB_R()
@@ -163,4 +209,4 @@ fn make_tool_schema(name: text, description: text) -> text:
     tool_obj = tool_obj + RB()
     tool_obj
 
-export make_init_response, make_tools_list, make_tool_schema
+export make_init_response, make_tools_list, make_tool_schema, lsp_protocol_promote

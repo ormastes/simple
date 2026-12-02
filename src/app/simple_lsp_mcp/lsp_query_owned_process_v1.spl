@@ -195,10 +195,11 @@ fn lsp_query_owned_run_observations_v1(
         index = index + 1
         elapsed = elapsed + launch.poll_wait_ms
         if obs.runtime_error != 0:
+            val cancel_cnt = if obs.live or not obs.terminal: 1 else: 0
             return _run(LspQueryOwnedOutcomeV1.Failed,
                 "owned_process_runtime_error_" + obs.runtime_error.to_text(),
                 obs.exit_code, obs.stdout_bytes, obs.stderr_bytes, true,
-                index, 0, 1, elapsed)
+                index, cancel_cnt, 1, elapsed)
         if obs.timed_out:
             return _run(LspQueryOwnedOutcomeV1.TimedOut, "child_timed_out",
                 obs.exit_code, obs.stdout_bytes, obs.stderr_bytes, true,
@@ -245,14 +246,18 @@ fn lsp_query_owned_run_live_v1(
     val receipt = match pin.start(launch.args, [], launch.timeout_ms,
         launch.term_grace_ms, launch.max_output_bytes):
         Ok(r) => r
-        Err(e) => return lsp_query_owned_unavailable_v1("owned_process_start_rejected")
+        Err(e) =>
+            val _closed_err = pin.close()
+            return lsp_query_owned_unavailable_v1("owned_process_start_rejected")
     if not receipt.accepted:
+        val _closed_unaccepted = pin.close()
         return lsp_query_owned_unavailable_v1("owned_process_start_not_accepted")
 
     var lease = receipt.lease()
     var elapsed: i64 = 0
     var polls: i64 = 0
     var cancels: i64 = 0
+    var needs_cancel = false
     var outcome = LspQueryOwnedOutcomeV1.Failed
     var reason = "observations_exhausted"
     var exit_code: i64 = -1
@@ -265,6 +270,7 @@ fn lsp_query_owned_run_live_v1(
             Err(e) =>
                 outcome = LspQueryOwnedOutcomeV1.Failed
                 reason = "owned_process_poll_rejected"
+                needs_cancel = true
                 done = true
             Ok(polled) =>
                 polls = polls + 1
@@ -274,10 +280,13 @@ fn lsp_query_owned_run_live_v1(
                 if polled.runtime_error != 0:
                     outcome = LspQueryOwnedOutcomeV1.Failed
                     reason = "owned_process_runtime_error_" + polled.runtime_error.to_text()
+                    if polled.live or not polled.terminal:
+                        needs_cancel = true
                     done = true
                 elif polled.timed_out:
                     outcome = LspQueryOwnedOutcomeV1.TimedOut
                     reason = "child_timed_out"
+                    needs_cancel = true
                     done = true
                 elif polled.terminal:
                     outcome = LspQueryOwnedOutcomeV1.Completed
@@ -286,9 +295,10 @@ fn lsp_query_owned_run_live_v1(
                 elif elapsed >= launch.timeout_ms:
                     outcome = LspQueryOwnedOutcomeV1.TimedOut
                     reason = "launcher_deadline_exceeded"
+                    needs_cancel = true
                     done = true
 
-    if outcome == LspQueryOwnedOutcomeV1.TimedOut or reason == "observations_exhausted":
+    if needs_cancel or outcome == LspQueryOwnedOutcomeV1.TimedOut or reason == "observations_exhausted":
         cancels = 1
         val _cancelled = lease.cancel()
     var collect_failed = false
