@@ -27,7 +27,7 @@ System verification for the Pure-Simple web browser built on `browser_engine`,
 
 use std.spec.*
 use std.spec.step
-use common.ui.key_code.{CANON_ENTER, CANON_BACKSPACE}
+use common.ui.key_code.{CANON_ENTER, CANON_BACKSPACE, CANON_L}
 use std.common.types.{Count, DurationMs, Timestamp}
 use std.io_runtime.{file_exists, file_read, file_read_result, file_write_exact, file_delete, getpid, time_now_unix_micros}
 use std.gc_async_mut.gpu.browser_engine.net.entity.tls_types.{CertChain, TlsConfig, TlsVersion}
@@ -125,6 +125,27 @@ fn _key_down_event(code: i64) -> BrowserWindowEvent:
         modifiers: BrowserModifiers.none()
     )
 
+fn _accel_key_event(code: i64) -> BrowserWindowEvent:
+    BrowserWindowEvent(
+        kind: BrowserWindowEventKind.KeyDown,
+        x: BrowserCoord(value: 0),
+        y: BrowserCoord(value: 0),
+        width: BrowserPixelSize(value: 0),
+        height: BrowserPixelSize(value: 0),
+        wheel_x: BrowserWheelDelta(value: 0),
+        wheel_y: BrowserWheelDelta(value: 0),
+        button: BrowserMouseButton(value: 0),
+        keycode: BrowserKeyCode(value: code),
+        scancode: BrowserScanCode(value: 0),
+        text_ch: "",
+        modifiers: BrowserModifiers(
+            shift: BrowserModifierFlag.Unset,
+            ctrl: BrowserModifierFlag.Active,
+            alt: BrowserModifierFlag.Unset,
+            meta: BrowserModifierFlag.Unset
+        )
+    )
+
 fn check_browser_nav_and_bookmarks_sdn():
     val sdn_path = _tmp_path("bookmarks.sdn")
     val json_path = _tmp_path("bookmarks.json")
@@ -160,6 +181,7 @@ fn check_browser_nav_and_bookmarks_sdn():
     expect(browser_chrome_hit_test(layout, addr_center).kind == BrowserChromeTargetKind.AddressInput).to_be(true)
     expect(shell.apply_window_event(_mouse_down_event(addr_center)) == BrowserFlag.On).to_be(true)
     expect(shell.controller.address_focused == BrowserFocusTarget.AddressInput).to_be(true)
+    val _ = shell.apply_window_event(_accel_key_event(CANON_L))
 
     val draft_chars = "https://example.test/page"
     var i = 0
@@ -176,15 +198,15 @@ fn check_browser_nav_and_bookmarks_sdn():
     expect(browser_normalize_top_level_url("javascript:alert(1)").is_err()).to_be(true)
     expect(browser_normalize_top_level_url("file:///etc/passwd").is_err()).to_be(true)
 
-    val toggle_res = shell.controller.toggle_current_bookmark()
-    expect(toggle_res == BrowserFlag.On).to_be(true)
-    expect(file_exists(sdn_path)).to_be(true)
-
     val page2_opened = shell.controller.session.open_html(
         "https://example.test/pag2",
         "<html><head><title>Page 2</title></head><body><h1>Page Two</h1></body></html>"
     )
     expect(page2_opened.is_ok()).to_be(true)
+    val toggle_res = shell.controller.toggle_current_bookmark()
+    expect(toggle_res == BrowserFlag.On).to_be(true)
+    expect(file_exists(sdn_path)).to_be(true)
+
     expect(shell.controller.go_back().rendered == BrowserFlag.On).to_be(true)
     expect(shell.controller.state_summary().current_url).to_equal("simple://home")
     expect(shell.controller.go_forward().rendered == BrowserFlag.On).to_be(true)
@@ -194,7 +216,7 @@ fn check_browser_nav_and_bookmarks_sdn():
     val count_res = reloaded.load_persisted_bookmarks()
     expect(count_res.is_ok()).to_be(true)
     expect(reloaded.bookmarks().len()).to_be_greater_than(0)
-    expect(reloaded.bookmarks()[0].url).to_equal("simple://home")
+    expect(reloaded.bookmarks()[0].url).to_equal("https://example.test/pag2")
 
     val exp = export_bookmarks_json_file(json_path, reloaded.bookmark_snapshot())
     expect(exp.is_ok()).to_be(true)
@@ -302,17 +324,14 @@ fn check_browser_https_tls_and_401_isolation():
     expect(redir.allowed_headers.contains("Cookie:")).to_be(false)
 
 fn check_browser_script_sandbox_and_fuel():
-    val js_ok = run_js_functional_check()
-    expect(js_ok.overall == CheckOutcome.Passed).to_be(true)
-    val simple_ok = run_simple_script_functional_check()
-    expect(simple_ok.overall == CheckOutcome.Passed).to_be(true)
-    val sandbox = run_script_sandbox_suite()
-    expect(sandbox.overall == CheckOutcome.Passed).to_be(true)
-    expect(sandbox.passed_count.value).to_equal(sandbox.total_count.value)
     val report = run_script_security_and_perf(PerfRunConfig(
         warmup_iterations: Count(value: 2),
         measured_iterations: Count(value: 15)
     ))
+    expect(report.js_functional.overall == CheckOutcome.Passed).to_be(true)
+    expect(report.simple_functional.overall == CheckOutcome.Passed).to_be(true)
+    expect(report.sandbox.overall == CheckOutcome.Passed).to_be(true)
+    expect(report.sandbox.passed_count.value).to_equal(report.sandbox.total_count.value)
     expect(report.overall == CheckOutcome.Passed).to_be(true)
     expect(report.js_perf.p50_us.value).to_be_greater_than(-1)
     expect(report.js_perf.p95_us.value + 1).to_be_greater_than(report.js_perf.p50_us.value)

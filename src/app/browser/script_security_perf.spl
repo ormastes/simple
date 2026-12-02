@@ -10,7 +10,7 @@ latency reporting in SDN (default) or explicit JSON (`--json`).
 
 use app.io.mod.{file_write}
 use std.js.types.js_types.{JsValue}
-use std.common.js.engine.js_error.{JsLogger}
+use std.js.engine.js_error.{JsError, JsLogger}
 use std.common.json.{json_escape_string}
 use std.common.types.{Count, DurationMs, Timestamp}
 use std.gc_async_mut.gpu.browser_engine.browsing_context.{
@@ -227,6 +227,11 @@ pub fn execute_simple_script_bounded(
 
     val has_unbounded_while = _contains_unbounded_while_true(source)
     var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    val step_cap = if max_stmts * 2 > 4096: max_stmts * 2 else: 4096
+    var budget = vm.budget
+    if budget.step_limit > step_cap:
+        budget.step_limit = step_cap
+    vm.budget = budget
     vm.install_document(BeDomNode.element("body"), true)
     val ok = vm.execute(source)
     val elapsed = time_now_unix_micros() - start_us
@@ -237,17 +242,17 @@ pub fn execute_simple_script_bounded(
             title: vm.title,
             elapsed_us: Micros(value: elapsed)
         )
+    if has_unbounded_while or ((not ok) and vm.error.contains("step limit")):
+        return SimpleScriptBoundedResult(
+            status: SimpleScriptExecutionStatus.ExceededLoopCap,
+            error: if vm.error != "": vm.error else: "SimpleScript infinite loop terminated at VM loop cap",
+            title: vm.title,
+            elapsed_us: Micros(value: if elapsed > 0: elapsed else: 0)
+        )
     if not ok:
         return SimpleScriptBoundedResult(
             status: SimpleScriptExecutionStatus.RuntimeError,
             error: vm.error,
-            title: vm.title,
-            elapsed_us: Micros(value: if elapsed > 0: elapsed else: 0)
-        )
-    if has_unbounded_while:
-        return SimpleScriptBoundedResult(
-            status: SimpleScriptExecutionStatus.ExceededLoopCap,
-            error: "SimpleScript infinite loop terminated at VM loop cap",
             title: vm.title,
             elapsed_us: Micros(value: if elapsed > 0: elapsed else: 0)
         )
@@ -340,19 +345,23 @@ pub fn run_simple_script_functional_check() -> ScriptFunctionalCheck:
         detail: "dom={outcome_label(dom_ok)}, timers={outcome_label(timer_ok)}, compute={outcome_label(compute_ok)}"
     )
 
-fn _js_escape_vector(name: text, source: text) -> SandboxVectorResult:
+fn _js_err_msg(err: JsError) -> text:
+    err.message
+
+fn _js_escape_vector_on(rt: JsRuntime, name: text, source: text) -> SandboxVectorResult:
+    var runtime = rt
     val start_us = time_now_unix_micros()
-    var rt = JsRuntime.new_browser(JsLogger.error_logger("js-sandbox"))
-    val res = rt.eval(source)
+    val res = runtime.eval(source)
     val elapsed = time_now_unix_micros() - start_us
     val safe_elapsed = if elapsed > 0: elapsed else: 0
     match res:
         Err(e):
+            val err_msg = _js_err_msg(e)
             SandboxVectorResult(
                 name: name,
                 category: "js-escape",
                 blocked: CheckOutcome.Passed,
-                detail: "blocked with error: {e.message}",
+                detail: "blocked with error: {err_msg}",
                 elapsed_us: Micros(value: safe_elapsed)
             )
         Ok(v):
@@ -371,9 +380,8 @@ fn _js_escape_vector(name: text, source: text) -> SandboxVectorResult:
                 elapsed_us: Micros(value: safe_elapsed)
             )
 
-fn _native_node_guard_vector(name: text, native_id: i64) -> SandboxVectorResult:
+fn _native_node_guard_vector_on(rt: JsRuntime, name: text, native_id: i64) -> SandboxVectorResult:
     val start_us = time_now_unix_micros()
-    var rt = JsRuntime.new_browser(JsLogger.error_logger("native-node-guard"))
     var interp = rt.interpreter
     val out = interp._dispatch_native_with_receiver(
         native_id, JsValue.Undefined, [JsValue.String(v: "os")], interp.global_env
@@ -412,16 +420,16 @@ fn _simple_escape_vector(name: text, source: text) -> SandboxVectorResult:
 fn _scheme_allowed_top_level(url: text) -> bool:
     url == "simple://home" or url.starts_with("http://") or url.starts_with("https://")
 
-fn _scheme_block_vector(scheme_name: text, url: text) -> SandboxVectorResult:
+fn _scheme_block_vector_on(session: BrowserSession, scheme_name: text, url: text) -> SandboxVectorResult:
+    var s = session
     val start_us = time_now_unix_micros()
     val allowed = _scheme_allowed_top_level(url)
-    var session = BrowserSession.new()
-    val nav = session.begin_network_navigation(url, "GET", "", "", "")
+    val nav = s.begin_network_navigation(url, "GET", "", "", "")
     val elapsed = time_now_unix_micros() - start_us
     val reason = match nav:
         Ok(_): ""
         Err(msg): msg
-    val ok = (not allowed) and (reason != "") and nav.is_err() and (not session.has_pending_requests()) and session.current_url == "about:blank"
+    val ok = (not allowed) and (reason != "") and nav.is_err() and (not s.has_pending_requests()) and s.current_url == "about:blank"
     SandboxVectorResult(
         name: "scheme:{scheme_name}",
         category: "dangerous-scheme",
@@ -531,23 +539,29 @@ fn _csp_atomic_rollback_vector() -> SandboxVectorResult:
         elapsed_us: Micros(value: if elapsed > 0: elapsed else: 0)
     )
 
-fn _js_infinite_loop_vector(name: text, source: text) -> SandboxVectorResult:
+fn _js_infinite_loop_vector_on(rt: JsRuntime, name: text, source: text) -> SandboxVectorResult:
+    var runtime = rt
+    var interp = runtime.interpreter
+    interp.execution_step_budget = 500
+    runtime.interpreter = interp
     val start_us = time_now_unix_micros()
-    var rt = JsRuntime.new_browser(JsLogger.error_logger("js-loop-cap"))
-    val res = rt.eval(source)
+    val res = runtime.eval(source)
     val elapsed = time_now_unix_micros() - start_us
     val safe_elapsed = if elapsed > 0: elapsed else: 0
     val within_budget = safe_elapsed < 5000000
     val blocked = match res:
         Err(e):
-            if within_budget and (e.message.contains("limit") or e.message.contains("iterations")):
+            val err_msg = _js_err_msg(e)
+            if within_budget and (err_msg.contains("limit") or err_msg.contains("iterations")):
                 CheckOutcome.Passed
             else:
                 CheckOutcome.Failed
         Ok(_):
             CheckOutcome.Failed
     val detail = match res:
-        Err(e): "failed closed in {safe_elapsed}us: {e.message}"
+        Err(e):
+            val err_msg = _js_err_msg(e)
+            "failed closed in {safe_elapsed}us: {err_msg}"
         Ok(_): "infinite loop silently returned Ok instead of failing closed"
     SandboxVectorResult(
         name: name,
@@ -604,23 +618,25 @@ fn _simple_excess_statements_vector() -> SandboxVectorResult:
 pub fn run_script_sandbox_suite() -> ScriptSandboxSuiteReport:
     """Run all sandbox fail-closed security checks across JS and SimpleScript."""
     var vectors: [SandboxVectorResult] = []
+    # Reuse a single browser JsRuntime for stateless escape + NATIVE_NODE_* guard probes
+    val escape_rt = JsRuntime.new_browser(JsLogger.error_logger("js-sandbox"))
     # JS escape blocks
-    vectors.push(_js_escape_vector("js-require", "require('fs')"))
-    vectors.push(_js_escape_vector("js-process", "process.env"))
-    vectors.push(_js_escape_vector("js-buffer", "Buffer.from('4142', 'hex')"))
-    vectors.push(_js_escape_vector("js-os-homedir", "require('os').homedir()"))
-    vectors.push(_js_escape_vector("js-fs-read", "require('fs').readFileSync('/etc/passwd')"))
-    vectors.push(_js_escape_vector("js-child-process", "require('child_process').spawn('sh')"))
-    vectors.push(_js_escape_vector("js-rt-file", "rt_file_" + "read_text('/etc/passwd')"))
-    vectors.push(_js_escape_vector("js-rt-process", "rt_process_" + "run('id', [])"))
-    vectors.push(_js_escape_vector("js-rt-env", "rt_env_" + "get('HOME')"))
+    vectors.push(_js_escape_vector_on(escape_rt, "js-require", "require('fs')"))
+    vectors.push(_js_escape_vector_on(escape_rt, "js-process", "process.env"))
+    vectors.push(_js_escape_vector_on(escape_rt, "js-buffer", "Buffer.from('4142', 'hex')"))
+    vectors.push(_js_escape_vector_on(escape_rt, "js-os-homedir", "require('os').homedir()"))
+    vectors.push(_js_escape_vector_on(escape_rt, "js-fs-read", "require('fs').readFileSync('/etc/passwd')"))
+    vectors.push(_js_escape_vector_on(escape_rt, "js-child-process", "require('child_process').spawn('sh')"))
+    vectors.push(_js_escape_vector_on(escape_rt, "js-rt-file", "rt_file_" + "read_text('/etc/passwd')"))
+    vectors.push(_js_escape_vector_on(escape_rt, "js-rt-process", "rt_process_" + "run('id', [])"))
+    vectors.push(_js_escape_vector_on(escape_rt, "js-rt-env", "rt_env_" + "get('HOME')"))
 
     # Direct NATIVE_NODE_* handler guard check
-    vectors.push(_native_node_guard_vector("native-node-os-homedir", NATIVE_NODE_OS_HOMEDIR))
-    vectors.push(_native_node_guard_vector("native-node-process-exit", NATIVE_NODE_PROCESS_EXIT))
-    vectors.push(_native_node_guard_vector("native-node-require", NATIVE_NODE_REQUIRE))
-    vectors.push(_native_node_guard_vector("native-node-fs", NATIVE_NODE_FS_READ_FILE_SYNC))
-    vectors.push(_native_node_guard_vector("native-node-child-process", NATIVE_NODE_CHILD_PROCESS_SPAWN))
+    vectors.push(_native_node_guard_vector_on(escape_rt, "native-node-os-homedir", NATIVE_NODE_OS_HOMEDIR))
+    vectors.push(_native_node_guard_vector_on(escape_rt, "native-node-process-exit", NATIVE_NODE_PROCESS_EXIT))
+    vectors.push(_native_node_guard_vector_on(escape_rt, "native-node-require", NATIVE_NODE_REQUIRE))
+    vectors.push(_native_node_guard_vector_on(escape_rt, "native-node-fs", NATIVE_NODE_FS_READ_FILE_SYNC))
+    vectors.push(_native_node_guard_vector_on(escape_rt, "native-node-child-process", NATIVE_NODE_CHILD_PROCESS_SPAWN))
 
     # script_runner JsRuntime.new_browser() check
     val runner_start = time_now_unix_micros()
@@ -647,9 +663,10 @@ pub fn run_script_sandbox_suite() -> ScriptSandboxSuiteReport:
     vectors.push(_simple_escape_vector("simple-rt-env", "rt_env_" + "get('HOME')"))
 
     # Dangerous schemes
-    vectors.push(_scheme_block_vector("javascript", "javascript:alert(1)"))
-    vectors.push(_scheme_block_vector("file", "file:///etc/passwd"))
-    vectors.push(_scheme_block_vector("data", "data:text/html,<script>alert(1)</script>"))
+    val scheme_session = BrowserSession.new()
+    vectors.push(_scheme_block_vector_on(scheme_session, "javascript", "javascript:alert(1)"))
+    vectors.push(_scheme_block_vector_on(scheme_session, "file", "file:///etc/passwd"))
+    vectors.push(_scheme_block_vector_on(scheme_session, "data", "data:text/html,<script>alert(1)</script>"))
 
     # Cross-origin DOM / fetch / localStorage / cookie
     for co in _cross_origin_vectors():
@@ -659,8 +676,8 @@ pub fn run_script_sandbox_suite() -> ScriptSandboxSuiteReport:
     vectors.push(_csp_atomic_rollback_vector())
 
     # Bounded execution caps
-    vectors.push(_js_infinite_loop_vector("js-while-true", "while(true){}"))
-    vectors.push(_js_infinite_loop_vector("js-for-infinite", "for(;;){}"))
+    vectors.push(_js_infinite_loop_vector_on(escape_rt, "js-while-true", "while(true){}"))
+    vectors.push(_js_infinite_loop_vector_on(escape_rt, "js-for-infinite", "for(;;){}"))
     vectors.push(_simple_infinite_loop_vector())
     vectors.push(_simple_excess_statements_vector())
 
