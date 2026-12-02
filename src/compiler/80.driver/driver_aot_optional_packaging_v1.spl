@@ -250,16 +250,19 @@ pub fn driver_native_collection_link_inputs_current_v1(
     collection_native_link_inputs_valid_v1(bindings, objects)
 
 fn _native_relocatable_linker_resolve(plan: NativeRelocatableLink) -> Result<text, text>:
-    for candidate in plan.linker_candidates:
+    val configured = env_get_nullable("SIMPLE_RELOCATABLE_LD") ?? ""
+    val candidates = if configured != "": [configured] else: plan.candidates
+    if not plan.requires_bfd:
+        return Ok(candidates[0])
+    var rejected: [text] = []
+    for candidate in candidates:
         val probe = sosix_run(candidate, ["--version"])
-        if probe.exit_code == 0:
-            val combined = probe.stdout + "\n" + probe.stderr
-            val version_err = native_relocatable_linker_version_admissible(
-                candidate, combined)
-            if version_err == "":
-                return Ok(candidate)
-            return Err(version_err)
-    Err("emit-object relocatable link requires {plan.linker_candidates.join(\" or \")}")
+        if probe.exit_code == 0 and native_relocatable_linker_version_admissible(true, probe.stdout):
+            return Ok(candidate)
+        val first_line = probe.stdout.split("\n")[0].trim()
+        rejected = rejected.push("{candidate} (exit {probe.exit_code}: {first_line})")
+    val rejected_text = rejected.join("; ")
+    Err("emit-object COFF relocatable link needs GNU BFD ld (LLD has no COFF -r); rejected: {rejected_text}; install binutils (e.g. MSYS2 mingw-w64 binutils) or set SIMPLE_RELOCATABLE_LD")
 
 # reason: extracted optional entry-object emission step
 @allow(primitive_api)
