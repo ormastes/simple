@@ -60,12 +60,27 @@ def find_installed_compiler(store, executable):
 def verify_installed_closure(installed_compiler, inventory, executable="bin/simple.exe"):
     assert installed_compiler.parent.name == "bin"
     generation = installed_compiler.parent.parent
-    actual_members = {}
-    for path in generation.rglob("*"):
-        assert not path.is_symlink(), path
-        if path.is_file():
-            actual_members[path.relative_to(generation).as_posix()] = (path.stat().st_size, file_digest(path))
     assert set(inventory) == expected_members(executable)
+    expected_directories = {parent.as_posix() for name in inventory
+                            for parent in Path(name).parents if parent != Path(".")}
+    actual_members = {}
+    actual_directories = set()
+    pending = [generation]
+    root_info = generation.lstat()
+    assert stat.S_ISDIR(root_info.st_mode) and not getattr(root_info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    while pending:
+        for path in pending.pop().iterdir():
+            relative = path.relative_to(generation).as_posix()
+            info = path.lstat()
+            assert not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT, path
+            if stat.S_ISDIR(info.st_mode):
+                assert relative in expected_directories, path
+                actual_directories.add(relative)
+                pending.append(path)
+            else:
+                assert stat.S_ISREG(info.st_mode) and relative in inventory, path
+                actual_members[relative] = (info.st_size, file_digest(path))
+    assert actual_directories == expected_directories
     assert actual_members == inventory, (actual_members, inventory)
     if executable == "bin/simple":
         assert stat.S_IMODE(installed_compiler.stat().st_mode) == 0o755
@@ -106,6 +121,22 @@ def closure_selfcheck():
             target.unlink()
             refuses()
             target.write_bytes(original)
+        extra_dir = generation / "share/simple/extra"
+        extra_dir.mkdir()
+        refuses()
+        extra_dir.rmdir()
+        if hasattr(os, "mkfifo"):
+            fifo = generation / "unexpected.pipe"
+            os.mkfifo(fifo)
+            refuses()
+            fifo.unlink()
+            notice = generation / "share/simple/LICENSE"
+            original = notice.read_bytes()
+            notice.unlink()
+            os.mkfifo(notice)
+            refuses()
+            notice.unlink()
+            notice.write_bytes(original)
         (generation / "extra").write_bytes(b"unexpected")
         refuses()
     with tempfile.TemporaryDirectory(prefix="pkg-posix-mode-oracle-") as temporary:
