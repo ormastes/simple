@@ -1,0 +1,509 @@
+# SimpleScript Token + AST Fail-Closed Security Admission
+# Uses Simple's real core lexer tokens (`CoreReferenceTokenV1`) and parsed AST
+# (`ParserModule`) so comments/benign identifiers do not trigger naive substring
+# false positives while rejecting forbidden syntax and host APIs fail-closed.
+
+use std.gc_async_mut.gpu.browser_simple_parser_host.{
+    CoreReferenceTokenV1,
+    BROWSER_SIMPLE_MAX_TOKENS,
+    browser_simple_lex_tokens,
+    browser_simple_parse_module_isolated,
+    ParserModule,
+    ParserFunction,
+    Stmt,
+    StmtKind,
+    Expr,
+    ExprKind,
+    TOK_IDENT,
+    TOK_STRING_LIT,
+    TOK_KW_FN,
+    TOK_KW_VAL,
+    TOK_KW_VAR,
+    TOK_KW_STRUCT,
+    TOK_KW_ENUM,
+    TOK_KW_EXTERN,
+    TOK_KW_EXPORT,
+    TOK_KW_USE,
+    TOK_KW_IMPORT,
+    TOK_KW_PUB,
+    TOK_KW_CLASS,
+    TOK_KW_IMPL,
+    TOK_KW_TRAIT,
+    TOK_KW_ASM,
+    TOK_KW_IF,
+    TOK_KW_ELSE,
+    TOK_KW_ELIF,
+    TOK_KW_MATCH,
+    TOK_KW_FOR,
+    TOK_KW_WHILE,
+    TOK_KW_RETURN,
+    TOK_KW_LOOP,
+    TOK_KW_PASS,
+    TOK_KW_ASYNC,
+    TOK_KW_AWAIT,
+    TOK_KW_YIELD,
+    TOK_KW_SPAWN,
+    TOK_ASSIGN,
+    TOK_PLUS_EQ,
+    TOK_MINUS_EQ,
+    TOK_STAR_EQ,
+    TOK_SLASH_EQ,
+    TOK_PERCENT_EQ,
+    TOK_WALRUS,
+    TOK_LPAREN,
+    TOK_DOT,
+    TOK_AT,
+    TOK_NEWLINE,
+    TOK_KW_DEFER,
+    TOK_KW_ERRDEFER,
+    TOK_KW_EXTEND,
+    TOK_KW_COMPTIME,
+    TOK_KW_MIXIN,
+    TOK_KW_RECEIVE
+}
+
+fn _ssa_check_forbidden_ident(name: text, is_call: bool, after_dot: bool) -> text:
+    val lo = name.lower()
+    if lo == "rt_process_run" or lo == "rt_process_run_timeout" or lo.starts_with("rt_process_"):
+        return "host shell access denied"
+    if lo == "shell" and is_call and not after_dot:
+        return "host shell access denied"
+    if lo == "stdout_write" or lo == "stderr_write":
+        return "host io access denied"
+    if lo == "file_read" or lo == "file_write" or lo.starts_with("rt_file_"):
+        return "filesystem access denied"
+    if lo.starts_with("rt_env_"):
+        return "ambient environment access denied"
+    if lo == "child_process" or (lo == "require" and not after_dot):
+        return "module loader access denied"
+    if lo == "xmlhttprequest" or lo == "websocket":
+        return "network access denied"
+    if lo == "fetch" and not after_dot:
+        return "network access denied"
+    ""
+
+fn _ssa_check_qualified_member(recv: text, prop: text) -> text:
+    val rlo = recv.lower()
+    val plo = prop.lower()
+    if rlo == "host" and plo == "shell":
+        return "host shell access denied"
+    if rlo == "fs":
+        return "filesystem access denied"
+    if rlo == "os":
+        return "host io access denied"
+    if rlo == "process" and plo == "env":
+        return "ambient environment access denied"
+    ""
+
+fn _ssa_check_keyword_token(t: CoreReferenceTokenV1, prev_dot: bool, next_sp: text) -> text:
+    if prev_dot:
+        return ""
+    val k = t.kind
+    val sp = t.spelling.lower()
+    if k == TOK_KW_EXTERN or sp == "extern":
+        return "SimpleScript: forbidden syntax construct: extern"
+    if sp == "unsafe":
+        return "SimpleScript: unsupported construct: unsafe"
+    if k == TOK_KW_USE or sp == "use":
+        return "SimpleScript: unsupported construct: use"
+    if k == TOK_KW_IMPORT or sp == "import":
+        return "SimpleScript: forbidden syntax construct: import"
+    if k == TOK_KW_ASM or sp == "asm":
+        return "SimpleScript: forbidden syntax construct: asm"
+    if k == TOK_KW_CLASS or sp == "class":
+        return "SimpleScript: unsupported construct: class"
+    if k == TOK_KW_STRUCT or sp == "struct":
+        return "SimpleScript: unsupported construct: struct"
+    if k == TOK_KW_PUB or sp == "pub":
+        return "SimpleScript: unsupported construct: pub"
+    if k == TOK_KW_LOOP or sp == "loop":
+        return "SimpleScript: unsupported construct: loop"
+    if sp == "try":
+        return "SimpleScript: unsupported construct: try"
+    if sp == "catch":
+        return "SimpleScript: unsupported construct: catch"
+    if sp == "with":
+        return "SimpleScript: unsupported construct: with"
+    if k == TOK_KW_DEFER or k == TOK_KW_ERRDEFER or sp == "defer" or sp == "errdefer":
+        return "SimpleScript: unsupported construct: defer"
+    if (k == TOK_KW_ENUM or k == TOK_KW_TRAIT or k == TOK_KW_IMPL or
+        k == TOK_KW_EXPORT or k == TOK_KW_ASYNC or k == TOK_KW_AWAIT or
+        k == TOK_KW_YIELD or k == TOK_KW_SPAWN or k == TOK_KW_EXTEND or
+        k == TOK_KW_COMPTIME or k == TOK_KW_MIXIN or k == TOK_KW_RECEIVE):
+        return "SimpleScript: unsupported construct: {t.spelling}"
+    if k == TOK_AT and (next_sp == "unsafe" or next_sp == "extern"):
+        return "SimpleScript: forbidden decorator: @{next_sp}"
+    ""
+
+pub fn simple_script_security_check_tokens(tokens: [CoreReferenceTokenV1]) -> text:
+    """Fail-closed token-level admission check (comments/strings excluded)."""
+    var i: i64 = 0
+    val n = tokens.len()
+    while i < n:
+        val t = tokens[i]
+        val prev_dot = i > 0 and tokens[i - 1].kind == TOK_DOT
+        val next_lparen = i + 1 < n and tokens[i + 1].kind == TOK_LPAREN
+        val next_sp = if i + 1 < n: tokens[i + 1].spelling.lower() else: ""
+        val kw_err = _ssa_check_keyword_token(t, prev_dot, next_sp)
+        if kw_err != "":
+            return kw_err
+        if t.kind == TOK_IDENT or t.kind == TOK_KW_USE or t.kind == TOK_KW_IMPORT:
+            if not prev_dot:
+                val id_err = _ssa_check_forbidden_ident(t.spelling, next_lparen, false)
+                if id_err != "":
+                    return id_err
+        if i + 2 < n and tokens[i + 1].kind == TOK_DOT:
+            val q_err = _ssa_check_qualified_member(t.spelling, tokens[i + 2].spelling)
+            if q_err != "":
+                return q_err
+        i = i + 1
+    ""
+
+pub fn simple_script_security_check(source: text) -> text:
+    """Token-aware fail-closed security check for SimpleScript source."""
+    val tok_res = browser_simple_lex_tokens(source, BROWSER_SIMPLE_MAX_TOKENS)
+    if tok_res.is_err():
+        val err_msg = tok_res.err().unwrap()
+        if err_msg.contains("token"):
+            return "SimpleScript: " + err_msg
+        return ""
+    simple_script_security_check_tokens(tok_res.unwrap())
+
+fn _ssa_admit_expr_list(xs: [Expr]) -> text:
+    for x in xs:
+        val xe = _ssa_admit_expr(x, false)
+        if xe != "":
+            return xe
+    ""
+
+fn _ssa_admit_expr(expr: Expr, in_call_target: bool) -> text:
+    match expr.kind:
+        case ExprKind.Ident(name):
+            return _ssa_check_forbidden_ident(name, in_call_target, false)
+        case ExprKind.Field(recv, prop):
+            match recv.kind:
+                case ExprKind.Ident(rname):
+                    val q = _ssa_check_qualified_member(rname, prop)
+                    if q != "":
+                        return q
+                case _:
+                    pass_dn
+            return _ssa_admit_expr(recv, false)
+        case ExprKind.OptionalChain(recv, prop):
+            match recv.kind:
+                case ExprKind.Ident(rname):
+                    val q = _ssa_check_qualified_member(rname, prop)
+                    if q != "":
+                        return q
+                case _:
+                    pass_dn
+            return _ssa_admit_expr(recv, false)
+        case ExprKind.Index(recv, idx):
+            val e1 = _ssa_admit_expr(recv, false)
+            if e1 != "": return e1
+            return _ssa_admit_expr(idx, false)
+        case ExprKind.StringLit(_, interps):
+            if interps.?:
+                for it in interps.unwrap():
+                    val ie = _ssa_admit_expr(it.expr, false)
+                    if ie != "": return ie
+            return ""
+        case ExprKind.ArrayLit(xs):
+            return _ssa_admit_expr_list(xs)
+        case ExprKind.TupleLit(xs):
+            return _ssa_admit_expr_list(xs)
+        case ExprKind.SetLit(xs):
+            return _ssa_admit_expr_list(xs)
+        case ExprKind.ArrayRepeat(v, c):
+            val e1 = _ssa_admit_expr(v, false)
+            if e1 != "": return e1
+            return _ssa_admit_expr(c, false)
+        case ExprKind.DictLit(pairs):
+            for kv in pairs:
+                match kv.0.kind:
+                    case ExprKind.Ident(_):
+                        pass_dn
+                    case _:
+                        val ke = _ssa_admit_expr(kv.0, false)
+                        if ke != "": return ke
+                val ve = _ssa_admit_expr(kv.1, false)
+                if ve != "": return ve
+            return ""
+        case ExprKind.Unary(_, inner):
+            return _ssa_admit_expr(inner, false)
+        case ExprKind.ExistsCheck(inner):
+            return _ssa_admit_expr(inner, false)
+        case ExprKind.ForceUnwrap(inner):
+            return _ssa_admit_expr(inner, false)
+        case ExprKind.Cast(inner, _):
+            return _ssa_admit_expr(inner, false)
+        case ExprKind.Binary(_, l, r):
+            val e1 = _ssa_admit_expr(l, false)
+            if e1 != "": return e1
+            return _ssa_admit_expr(r, false)
+        case ExprKind.NullCoalesce(l, r):
+            val e1 = _ssa_admit_expr(l, false)
+            if e1 != "": return e1
+            return _ssa_admit_expr(r, false)
+        case ExprKind.Assign(l, _, r):
+            val e1 = _ssa_admit_expr(l, false)
+            if e1 != "": return e1
+            return _ssa_admit_expr(r, false)
+        case ExprKind.Range(s, e, _, st):
+            if s.?:
+                val r1 = _ssa_admit_expr(s.unwrap(), false)
+                if r1 != "": return r1
+            if e.?:
+                val r2 = _ssa_admit_expr(e.unwrap(), false)
+                if r2 != "": return r2
+            if st.?:
+                val r3 = _ssa_admit_expr(st.unwrap(), false)
+                if r3 != "": return r3
+            return ""
+        case ExprKind.Call(callee, args):
+            val ce = _ssa_admit_expr(callee, true)
+            if ce != "": return ce
+            for a in args:
+                val ae = _ssa_admit_expr(a.value, false)
+                if ae != "": return ae
+            return ""
+        case ExprKind.MethodCall(recv, method, args):
+            match recv.kind:
+                case ExprKind.Ident(rname):
+                    val q = _ssa_check_qualified_member(rname, method)
+                    if q != "": return q
+                case _:
+                    pass_dn
+            val re = _ssa_admit_expr(recv, false)
+            if re != "": return re
+            for a in args:
+                val ae = _ssa_admit_expr(a.value, false)
+                if ae != "": return ae
+            return ""
+        case ExprKind.If(cond, then_b, else_opt):
+            val ce = _ssa_admit_expr(cond, false)
+            if ce != "": return ce
+            val te = _ssa_admit_stmts(then_b.stmts)
+            if te != "": return te
+            if else_opt.?:
+                return _ssa_admit_stmts(else_opt.unwrap().stmts)
+            return ""
+        case ExprKind.IfChain(arms, else_opt):
+            for arm in arms:
+                val ce = _ssa_admit_expr(arm.cond, false)
+                if ce != "": return ce
+                val te = _ssa_admit_stmts(arm.then_.stmts)
+                if te != "": return te
+            if else_opt.?:
+                return _ssa_admit_stmts(else_opt.unwrap().stmts)
+            return ""
+        case ExprKind.MatchCase(subj, arms):
+            val se = _ssa_admit_expr(subj, false)
+            if se != "": return se
+            for arm in arms:
+                if arm.has_guard:
+                    val ge = _ssa_admit_expr(arm.guard, false)
+                    if ge != "": return ge
+                val be = _ssa_admit_stmts(arm.body.stmts)
+                if be != "": return be
+            return ""
+        case ExprKind.Lambda(_, body):
+            return _ssa_admit_expr(body, false)
+        case ExprKind.Block(b):
+            return _ssa_admit_stmts(b.stmts)
+        case ExprKind.Return(oe):
+            if oe.?: return _ssa_admit_expr(oe.unwrap(), false)
+            return ""
+        case ExprKind.UnsafeBlock(_, _): return "SimpleScript: unsupported construct: unsafe"
+        case ExprKind.AsmBlock(_): return "SimpleScript: forbidden syntax construct: asm"
+        case ExprKind.AsmMatch(_): return "SimpleScript: forbidden syntax construct: asm"
+        case ExprKind.Try(_): return "SimpleScript: unsupported construct: try"
+        case ExprKind.TryCatch(_, _, _): return "SimpleScript: unsupported construct: try"
+        case ExprKind.Await(_): return "SimpleScript: unsupported construct: async/throw"
+        case ExprKind.Spawn(_): return "SimpleScript: unsupported construct: async/throw"
+        case ExprKind.Yield(_): return "SimpleScript: unsupported construct: async/throw"
+        case ExprKind.Throw(_): return "SimpleScript: unsupported construct: async/throw"
+        case ExprKind.StructLit(_, _): return "SimpleScript: unsupported construct: object/block"
+        case ExprKind.EnumLit(_, _, _): return "SimpleScript: unsupported construct: object/block"
+        case ExprKind.CustomBlock(_, _): return "SimpleScript: unsupported construct: object/block"
+        case ExprKind.KernelLaunch(_, _, _, _): return "SimpleScript: unsupported construct: kernel/tensor"
+        case ExprKind.GpuIntrinsic(_, _): return "SimpleScript: unsupported construct: kernel/tensor"
+        case ExprKind.LossBlock(_): return "SimpleScript: unsupported construct: kernel/tensor"
+        case ExprKind.NogradBlock(_): return "SimpleScript: unsupported construct: kernel/tensor"
+        case ExprKind.IntLit(_): return ""
+        case ExprKind.FloatLit(_): return ""
+        case ExprKind.FloatLexeme(_): return ""
+        case ExprKind.BoolLit(_): return ""
+        case ExprKind.NilLit: return ""
+        case ExprKind.Break(_): return ""
+        case ExprKind.Continue(_): return ""
+        case _:
+            return "SimpleScript: unsupported expression node"
+
+fn _ssa_admit_stmts(stmts: [Stmt]) -> text:
+    for st in stmts:
+        match st.kind:
+            case StmtKind.Expr(e):
+                val err = _ssa_admit_expr(e, false)
+                if err != "": return err
+            case StmtKind.Val(_, _, e):
+                val err = _ssa_admit_expr(e, false)
+                if err != "": return err
+            case StmtKind.Var(_, _, oe):
+                if oe.?:
+                    val err = _ssa_admit_expr(oe.unwrap(), false)
+                    if err != "": return err
+            case StmtKind.Assign(t, _, r):
+                val e1 = _ssa_admit_expr(t, false)
+                if e1 != "": return e1
+                val e2 = _ssa_admit_expr(r, false)
+                if e2 != "": return e2
+            case StmtKind.For(_, it, body):
+                val e1 = _ssa_admit_expr(it, false)
+                if e1 != "": return e1
+                val e2 = _ssa_admit_stmts(body.stmts)
+                if e2 != "": return e2
+            case StmtKind.While(c, body):
+                val e1 = _ssa_admit_expr(c, false)
+                if e1 != "": return e1
+                val e2 = _ssa_admit_stmts(body.stmts)
+                if e2 != "": return e2
+            case StmtKind.Return(oe):
+                if oe.?:
+                    val err = _ssa_admit_expr(oe.unwrap(), false)
+                    if err != "": return err
+            case StmtKind.Break(_):
+                pass_dn
+            case StmtKind.Continue(_):
+                pass_dn
+            case StmtKind.Loop(_): return "SimpleScript: unsupported construct: loop"
+            case StmtKind.With(_, _): return "SimpleScript: unsupported construct: with"
+            case StmtKind.Import(_, _, _): return "SimpleScript: forbidden syntax construct: import"
+            case StmtKind.AsmAssert(_): return "SimpleScript: forbidden syntax construct: asm"
+            case _: return "SimpleScript: unsupported statement node"
+    ""
+
+pub fn simple_script_admit_module(m: ParserModule) -> text:
+    """Fail-closed AST security and sandbox admission over parsed ParserModule."""
+    if m.imports.len() > 0: return "SimpleScript: forbidden syntax construct: import"
+    if m.exports.len() > 0: return "SimpleScript: unsupported construct: export"
+    if m.classes.len() > 0: return "SimpleScript: unsupported construct: class"
+    if m.structs.len() > 0: return "SimpleScript: unsupported construct: struct"
+    if m.enums.len() > 0: return "SimpleScript: unsupported construct: enum"
+    if m.traits.len() > 0 or m.impls.len() > 0: return "SimpleScript: unsupported construct: trait/impl"
+    if m.actors.len() > 0 or m.bitfields.len() > 0: return "SimpleScript: unsupported construct: declaration"
+    for ck in m.constants.keys():
+        val ce = _ssa_admit_expr(m.constants[ck].value, false)
+        if ce != "": return ce
+    for fn_name in m.function_order:
+        val f = m.functions[fn_name]
+        if f.is_extern: return "SimpleScript: forbidden syntax construct: extern"
+        if f.is_async: return "SimpleScript: unsupported construct: async"
+        if f.is_kernel: return "SimpleScript: unsupported construct: kernel"
+        if f.is_public: return "SimpleScript: unsupported construct: pub"
+        for attr in f.attributes:
+            val al = attr.name.lower()
+            if al == "unsafe" or al == "extern":
+                return "SimpleScript: forbidden decorator: @{al}"
+        for p in f.params:
+            if p.has_default:
+                val pe = _ssa_admit_expr(p.default, false)
+                if pe != "": return pe
+        val be = _ssa_admit_stmts(f.body.stmts)
+        if be != "": return be
+    ""
+
+# @allow(primitive_api): boolean predicate contract preserved for BrowserSession callers
+pub fn simple_script_is_dom_statement(line: text) -> bool:
+    """Token-aware check distinguishing SimpleScript DOM/Simple statements from BrowserSession DSL."""
+    val tok_res = browser_simple_lex_tokens(line, 4096)
+    if tok_res.is_err():
+        return false
+    val toks = tok_res.unwrap()
+    if toks.len() == 0:
+        return false
+    val t0 = toks[0]
+    val k0 = t0.kind
+    val sp0 = t0.spelling
+    if (k0 == TOK_KW_VAL or k0 == TOK_KW_VAR or k0 == TOK_KW_FN or
+        k0 == TOK_KW_IF or k0 == TOK_KW_ELIF or k0 == TOK_KW_ELSE or
+        k0 == TOK_KW_WHILE or k0 == TOK_KW_FOR or k0 == TOK_KW_MATCH or
+        k0 == TOK_KW_RETURN or k0 == TOK_KW_PASS or
+        k0 == TOK_KW_CLASS or k0 == TOK_KW_STRUCT or k0 == TOK_KW_USE or
+        k0 == TOK_KW_PUB or k0 == TOK_KW_LOOP or k0 == TOK_KW_EXTERN or
+        k0 == TOK_KW_IMPORT or k0 == TOK_KW_ASM or k0 == TOK_KW_DEFER):
+        return true
+    if sp0 == "unsafe" or sp0 == "try" or sp0 == "catch" or sp0 == "with":
+        return true
+    if (sp0 == "simple2d" or sp0 == "simple3d") and toks.len() > 1 and toks[1].kind == TOK_DOT:
+        return false
+    if (sp0 == "title" or sp0 == "body_text") and toks.len() > 1 and toks[1].kind == TOK_STRING_LIT:
+        return false
+    if (sp0 == "document" or sp0 == "window" or sp0 == "console") and toks.len() > 1 and toks[1].kind == TOK_DOT:
+        return true
+    if (sp0 == "print" or sp0 == "console_log") and toks.len() > 1 and toks[1].kind == TOK_LPAREN:
+        return true
+    for t in toks:
+        val tk = t.kind
+        if (tk == TOK_ASSIGN or tk == TOK_PLUS_EQ or tk == TOK_MINUS_EQ or
+            tk == TOK_STAR_EQ or tk == TOK_SLASH_EQ or tk == TOK_PERCENT_EQ or
+            tk == TOK_WALRUS or tk == TOK_LPAREN):
+            return true
+        if tk == TOK_NEWLINE:
+            break
+    false
+
+# @allow(primitive_api): boolean predicate contract preserved for BrowserSession callers
+pub fn simple_script_source_uses_dom(source: text) -> bool:
+    """Token-aware check whether SimpleScript source uses DOM/Simple language vs BrowserSession DSL."""
+    for raw in source.split("\n"):
+        if simple_script_is_dom_statement(raw):
+            return true
+    false
+
+val SIMPLE_SCRIPT_VM_MAX_PLANS: i64 = 4096
+
+class SimpleScriptAstCache:
+    ids: Dict<text, i64>
+    modules: [ParserModule]
+    expr_counts: [i64]
+    stmt_counts: [i64]
+
+impl SimpleScriptAstCache:
+    static fn new() -> SimpleScriptAstCache:
+        SimpleScriptAstCache(ids: {}, modules: [], expr_counts: [], stmt_counts: [])
+    me clear():
+        self.ids = {}
+        self.modules = []
+        self.expr_counts = []
+        self.stmt_counts = []
+
+pub fn ss_ast_get_or_parse_module(mut cache: SimpleScriptAstCache, source: text, path: text) -> Result<(ParserModule, i64, i64, bool), text>:
+    if cache.ids.contains_key(source):
+        val idx = cache.ids[source]
+        return Ok((cache.modules[idx], cache.expr_counts[idx], cache.stmt_counts[idx], false))
+    val parsed = browser_simple_parse_module_isolated(source, path)
+    if parsed.is_err():
+        return Err("SimpleScript: " + parsed.err().unwrap())
+    val m = parsed.unwrap()
+    val adm = simple_script_admit_module(m)
+    if adm != "":
+        return Err(adm)
+    var ec: i64 = m.constants.len()
+    var sc: i64 = ec
+    for fn_name in m.function_order:
+        val slen = m.functions[fn_name].body.stmts.len()
+        sc = sc + slen + 1
+        ec = ec + slen + 1
+    if ec <= 0:
+        ec = 1
+    if sc <= 0:
+        sc = 1
+    if cache.modules.len() >= SIMPLE_SCRIPT_VM_MAX_PLANS:
+        cache.clear()
+    val slot = cache.modules.len()
+    cache.ids[source] = slot
+    cache.modules.push(m)
+    cache.expr_counts.push(ec)
+    cache.stmt_counts.push(sc)
+    Ok((m, ec, sc, true))
