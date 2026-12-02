@@ -97,9 +97,9 @@ useful for correctness and existing ratchets, with these scope differences.
 | A10 structured parser | json_parse_serialize | Match schema, accepted/rejected inputs and outcomes |
 | A11 BFS | Matched csr_bfs (legacy dijkstra_graph remains separate) | Large graph scaling, physical array representation and timing |
 | A12 allocation | binary_trees (related) | Live-set size, traversal/release and named memory metrics |
-| A13 FP64 dot | spectral_norm (related) | Dedicated strict FP dot product and numeric oracle |
+| A13 FP64 dot | Matched dot_f64 (spectral_norm separate) | Native representation and kernel-only timing; general inexact FP error policy separate |
 | A14 blocked matrix multiply | matmul | Matched tile/block sizes, strict FP policy |
-| A15 recursion | queens and other recursive controls | Runtime-param recursion with declared call-count contract |
+| A15 recursion | Matched fib_i64 (queens separate) | Actual generated call path and native/JIT timing |
 | A16 workers | check-cross-language-perf.shs fanout/worker controls | Fixed total work and deterministic scaling matrix |
 
 The original two executable numerical SSpecs live at
@@ -136,6 +136,33 @@ input construction, algorithm and result reporting. Physical Simple storage
 and kernel-only/steady-state qualification remain separate evidence. Modern
 SSpecs `matched_sieve_u8_spec.spl` and `matched_search_i32_spec.spl` cover
 small/equality/square/boundary/duplicate/mixed query oracles independently.
+
+### A13 and A15 matched complete-task rows
+
+A13 `dot_f64_16k`, `dot_f64_256k`, and `dot_f64_8m` prepare two f64 arrays
+of 1,024, 16,384, and 524,288 elements (total logical payload 16 KiB,
+256 KiB, 8 MiB), from runtime count. Entries are (i mod 31 - 15)/8 and
+((7*i) mod 29 - 14)/16. Accumulate left-to-right in f64, report exact signed
+integer result scaled by 128. All intermediate products and partial sums are
+binary-exact and below 2^53 after scaling, so the oracle is independent integer
+arithmetic and fused contraction cannot change the result. The C fixture
+requires binary64 double and disables contraction; no fast-math flags are
+requested. General inexact reduction order/FMA/tolerance behavior is a
+separate experiment. Rust/Simple indexing stays checked.
+
+A15 `fib_i64_20`, `fib_i64_25`, `fib_i64_30`, and `fib_i64_32` use
+runtime n and naive two-call recursion F(n)=F(n-1)+F(n-2), F(0)=0, F(1)=1.
+No memoization, constant input, or global call counter. The n<=32 bound keeps
+every value exact in signed i64 and JS Number; JS Number/Python integer
+representation is disclosed rather than claiming hardware i64 equivalence.
+The source recurrence's mathematical call count is 2*F(n+1)-1; actual
+executed calls can differ due compiler optimization and require a diagnostic
+witness. The oracle computes F iteratively outside timing.
+
+Both families require exact LF output, include allocation/input construction,
+kernel and result reporting in the complete-task row, and do not establish
+kernel-only or warm JIT performance. Modern SSpec controls live in
+`matched_dot_f64_spec.spl` and `matched_fib_i64_spec.spl`.
 
 ### Additional initial matched workload cases
 
