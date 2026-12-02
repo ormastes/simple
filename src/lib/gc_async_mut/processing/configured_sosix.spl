@@ -192,6 +192,40 @@ fn _with_provider_origin(result: ProcessingSosixResult, origin: ProcessingProvid
         ))
     )
 
+fn _prepare_vulkan_portable_db_u32(owner: _VulkanProfileOwner,
+        operation: ProcessingCpuOperation) -> Result<PreparedSosixPlan, text>:
+    val checked = processing_prepare_cpu(owner.ring.binding, operation)?
+    if not owner.ring.strict_scan:
+        return Ok(PreparedSosixPlan.VulkanHostLegacy(checked))
+    match checked.operation:
+        case ProcessingCpuOperation.SortU32(ir):
+            val layout = processing_db_rank_u32_sort_layout(ir)?
+            if layout.limit > 0:
+                _ = owner.ring.prepare_db_words(owner.expected_device_token,
+                    ProcessingVulkanProgramKey.RankU32, layout.total_words)?
+        case ProcessingCpuOperation.TopKU32(ir):
+            val layout = processing_db_rank_u32_top_k_layout(ir)?
+            if layout.limit > 0:
+                _ = owner.ring.prepare_db_words(owner.expected_device_token,
+                    ProcessingVulkanProgramKey.RankU32, layout.total_words)?
+        case ProcessingCpuOperation.GroupU32Count(ir):
+            val layout = processing_vulkan_group_u32_validate(ir)?
+            if ir.keys.values.len() > 0:
+                _ = owner.ring.prepare_db_words(owner.expected_device_token,
+                    ProcessingVulkanProgramKey.GroupU32Count, layout.total_words)?
+        case ProcessingCpuOperation.WindowU32Sum(ir):
+            val layout = processing_vulkan_window_u32_validate(ir)?
+            if ir.column.values.len() > 0:
+                _ = owner.ring.prepare_db_words(owner.expected_device_token,
+                    ProcessingVulkanProgramKey.WindowU32Sum, layout.total_words)?
+        case ProcessingCpuOperation.DistinctU32(ir):
+            val layout = processing_vulkan_distinct_u32_layout(ir)?
+            if ir.keys.values.len() > 0:
+                _ = owner.ring.prepare_db_words(owner.expected_device_token,
+                    ProcessingVulkanProgramKey.GroupU32Count, layout.total_words)?
+        case _: return Err("processing-plan-profile-mismatch")
+    Ok(PreparedSosixPlan.VulkanDbPortable(checked))
+
 class ConfiguredSosixProcessingExecutor:
     provider: _SosixProfileOwner
     provider_origin: ProcessingProviderOrigin
@@ -422,40 +456,16 @@ class ConfiguredSosixProcessingExecutor:
                         Ok(PreparedSosixPlan.VulkanDbPortable(checked))
                     case ProcessingCpuOperation.TileStore(_):
                         Err(processing_tile_cpu_only_reason(operation))
-                    case ProcessingCpuOperation.GroupU32Count(_) | ProcessingCpuOperation.WindowU32Sum(_) |
-                            ProcessingCpuOperation.DistinctU32(_) |
-                            ProcessingCpuOperation.SortU32(_) | ProcessingCpuOperation.TopKU32(_):
-                        val checked = processing_prepare_cpu(owner.ring.binding, operation)?
-                        if not owner.ring.strict_scan:
-                            return Ok(PreparedSosixPlan.VulkanHostLegacy(checked))
-                        match checked.operation:
-                            case ProcessingCpuOperation.SortU32(ir):
-                                val layout = processing_db_rank_u32_sort_layout(ir)?
-                                if layout.limit > 0:
-                                    _ = owner.ring.prepare_db_words(owner.expected_device_token,
-                                        ProcessingVulkanProgramKey.RankU32, layout.total_words)?
-                            case ProcessingCpuOperation.TopKU32(ir):
-                                val layout = processing_db_rank_u32_top_k_layout(ir)?
-                                if layout.limit > 0:
-                                    _ = owner.ring.prepare_db_words(owner.expected_device_token,
-                                        ProcessingVulkanProgramKey.RankU32, layout.total_words)?
-                            case ProcessingCpuOperation.GroupU32Count(ir):
-                                val layout = processing_vulkan_group_u32_validate(ir)?
-                                if ir.keys.values.len() > 0:
-                                    _ = owner.ring.prepare_db_words(owner.expected_device_token,
-                                        ProcessingVulkanProgramKey.GroupU32Count, layout.total_words)?
-                            case ProcessingCpuOperation.WindowU32Sum(ir):
-                                val layout = processing_vulkan_window_u32_validate(ir)?
-                                if ir.column.values.len() > 0:
-                                    _ = owner.ring.prepare_db_words(owner.expected_device_token,
-                                        ProcessingVulkanProgramKey.WindowU32Sum, layout.total_words)?
-                            case ProcessingCpuOperation.DistinctU32(ir):
-                                val layout = processing_vulkan_distinct_u32_layout(ir)?
-                                if ir.keys.values.len() > 0:
-                                    _ = owner.ring.prepare_db_words(owner.expected_device_token,
-                                        ProcessingVulkanProgramKey.GroupU32Count, layout.total_words)?
-                            case _: return Err("processing-plan-profile-mismatch")
-                        Ok(PreparedSosixPlan.VulkanDbPortable(checked))
+                    case ProcessingCpuOperation.GroupU32Count(_):
+                        _prepare_vulkan_portable_db_u32(owner, operation)
+                    case ProcessingCpuOperation.WindowU32Sum(_):
+                        _prepare_vulkan_portable_db_u32(owner, operation)
+                    case ProcessingCpuOperation.DistinctU32(_):
+                        _prepare_vulkan_portable_db_u32(owner, operation)
+                    case ProcessingCpuOperation.SortU32(_):
+                        _prepare_vulkan_portable_db_u32(owner, operation)
+                    case ProcessingCpuOperation.TopKU32(_):
+                        _prepare_vulkan_portable_db_u32(owner, operation)
                     case ProcessingCpuOperation.Legacy(_):
                         if owner.ring.strict_scan:
                             return Err("processing-vulkan-strict-operation-unsupported")

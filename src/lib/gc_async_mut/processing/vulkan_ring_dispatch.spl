@@ -738,10 +738,10 @@ class ProcessingVulkanRingDispatch:
             layout.probe_values_offset, layout.probe_mask_offset, layout.header_offset,
             layout.expected_pairs * 2, layout.total_words)
 
-    me _submit_join(probe: ProcessingDbJoinU32Column, build: ProcessingDbJoinU32Column, join: _VulkanJoinLayout,
+    me _submit_join(probe: ProcessingDbJoinU32Column, build: ProcessingDbJoinU32Column, join_layout: _VulkanJoinLayout,
             probe_offset: i64, probe_mask_offset: i64, header: i64, output_words: i64,
             total_words: i64) -> ProcessingVulkanRingDispatchOutcome:
-        val rank = _join_rank(join)
+        val rank = _join_rank(join_layout)
         if not self.is_ready(ProcessingVulkanProgramKey.InnerJoinU32) or
            (rank.rows > 0 and not self._companion_ready(ProcessingVulkanProgramKey.RankU32)):
             return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-inner-join-u32-program-pair-unavailable")
@@ -763,7 +763,7 @@ class ProcessingVulkanRingDispatch:
                 return self._reject_payload(self._reason("upload-failed"))
         if not vulkan_upload_words_at(self.buffer, [0xffffffffu32], header):
             return self._reject_payload(self._reason("upload-failed"))
-        self._submit_pair_payload([], 0, Some(join))
+        self._submit_pair_payload([], 0, Some(join_layout))
 
     me submit_selection_tile(scan: ProcessingDbFilterU32Ir, left: [u16], right: [u16],
             relu: bool) -> ProcessingVulkanRingDispatchOutcome:
@@ -846,9 +846,9 @@ class ProcessingVulkanRingDispatch:
         self._submit_payload(self.active.unwrap(), push, 1, false, false)
 
     me _submit_pair_payload(push: [u32], groups: i64,
-            join: _VulkanJoinLayout? = None) -> ProcessingVulkanRingDispatchOutcome:
+            join_layout: _VulkanJoinLayout? = None) -> ProcessingVulkanRingDispatchOutcome:
         val program = self.active.unwrap()
-        val with_companion = match join:
+        val with_companion = match join_layout:
             case None: true
             case Some(layout): _join_rank(layout).rows > 0
         var companion: i64 = 0
@@ -859,14 +859,14 @@ class ProcessingVulkanRingDispatch:
             companion = self.standby.unwrap().pipeline
             self.companion_descriptor = vulkan_sffi_create_descriptor_set(companion)
             if self.companion_descriptor <= 0 or not vulkan_sffi_bind_buffer(self.companion_descriptor, 0, self.buffer):
-                val source = if join.is_some(): "rank-descriptor-failed" else: "scan-descriptor-failed"
+                val source = if join_layout.is_some(): "rank-descriptor-failed" else: "scan-descriptor-failed"
                 return self._reject_payload(self._reason(source))
         val token = self.ring.acquire()
         if token <= 0:
             return self._reject_payload(self._reason("acquire-failed"))
         self.token = token
         val cmd = self.ring.command(token)
-        if cmd <= 0 or not self._record_pair_payload(cmd, program.pipeline, companion, push, groups, join) or
+        if cmd <= 0 or not self._record_pair_payload(cmd, program.pipeline, companion, push, groups, join_layout) or
            not vulkan_sffi_end_compute(cmd):
             self.poisoned = true
             return ProcessingVulkanRingDispatchOutcome.Unknown(token)
@@ -876,11 +876,11 @@ class ProcessingVulkanRingDispatch:
         ProcessingVulkanRingDispatchOutcome.Pending(token)
 
     fn _record_pair_payload(cmd: i64, pipeline: i64, companion: i64, push: [u32], groups: i64,
-            join: _VulkanJoinLayout?) -> bool:
+            join_layout: _VulkanJoinLayout?) -> bool:
         if companion > 0 and (not vulkan_sffi_bind_pipeline(cmd, companion) or
            not vulkan_sffi_bind_descriptors(cmd, self.companion_descriptor)):
             return false
-        if val layout = join:
+        if val layout = join_layout:
             val rank = _join_rank(layout)
             for pass_index in 0..rank.passes:
                 if not vulkan_push_words(cmd, companion, processing_db_rank_u32_push(rank, pass_index)) or
@@ -892,7 +892,7 @@ class ProcessingVulkanRingDispatch:
                 return false
         if not vulkan_sffi_bind_pipeline(cmd, pipeline) or not vulkan_sffi_bind_descriptors(cmd, self.descriptor):
             return false
-        if val layout = join:
+        if val layout = join_layout:
             val phases: [i64] = match layout:
                 case _VulkanJoinLayout.Existence(existence): [existence.match_phase, 5, 6]
                 case _VulkanJoinLayout.Full(_): [7, 8, 9, 10, 11, 12]
