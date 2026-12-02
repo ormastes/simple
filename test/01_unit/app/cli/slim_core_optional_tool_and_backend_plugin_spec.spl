@@ -1,0 +1,174 @@
+use std.spec.*
+use app.cli.optional_tool_dispatch_v1.{
+    OPTIONAL_TOOL_UNINSTALLED_EXIT_CODE,
+    optional_tool_find_spec_v1,
+    optional_tool_is_registered_v1,
+    optional_tool_candidate_names_v1,
+    optional_tool_search_dirs_v1,
+    optional_tool_resolve_executable_v1,
+    optional_tool_refusal_message_v1,
+    optional_tool_dispatch_v1
+}
+use compositions.core_host_slim.composition.{
+    core_host_slim_composition_name_v1,
+    core_host_slim_admitted_host_backends_v1,
+    core_host_slim_is_host_backend_v1
+}
+use compositions.core_host_slim.plugins.backend_registry.full_static_backend_registry.{
+    install_full_static_backends_for_k1_policy_v1,
+    full_static_backend_table_for_k1_policy_v1
+}
+use compositions.kernel_llvm_cranelift.compiler.driver.bootstrap_k1_selected.{
+    install_selected_k1_backend_table_v1,
+    selected_k1_backend_policy_v1
+}
+use compiler.backend.static_backend_registry.{
+    select_static_backend_v1,
+    active_static_backend_table_v1
+}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+describe "Slim-core optional tool dispatch (CORE-08, CORE-15)":
+    it "classifies optional heavyweight suites separately from core commands":
+        val optional_cmds = [
+            "office", "ide", "play", "ui", "t32", "jj", "itf", "stats",
+            "doc-coverage", "browser", "debug-ui", "theme-sync", "sbom",
+            "robust", "check-arch", "arch", "bug-prevention", "check-dbs",
+            "fix-dbs", "doc", "ast-link", "trace", "counterpart",
+            "check-capsule", "watch-daemon", "test-daemon", "lint",
+            "fmt", "fix", "duplicate-check", "leak-check", "orchestrator",
+            "os", "simpleos"
+        ]
+        for cmd in optional_cmds:
+            expect(optional_tool_is_registered_v1(cmd)).to_equal(true)
+
+        val core_cmds = [
+            "run", "compile", "native-build", "check", "test", "build", "init", "lex", "info"
+        ]
+        for cmd in core_cmds:
+            expect(optional_tool_is_registered_v1(cmd)).to_equal(false)
+
+    it "builds deterministic binary candidates and prioritized search dirs":
+        val lint_spec = optional_tool_find_spec_v1("lint").unwrap()
+        expect(lint_spec.binary_stem).to_equal("lint")
+        expect(lint_spec.package_name).to_equal("simple-lint")
+
+        val cov_candidates = optional_tool_candidate_names_v1("doc-coverage")
+        expect(cov_candidates).to_contain("simple_doc-coverage")
+        val fmt_candidates = optional_tool_candidate_names_v1("fmt")
+        expect(fmt_candidates).to_contain("simple_lint")
+
+        val dirs = optional_tool_search_dirs_v1("/opt/simple/bin", "/custom/tools:/extra/tools", "/usr/bin")
+        expect(dirs.len()).to_be_greater_than(4)
+        expect(dirs[0]).to_equal("/custom/tools")
+        expect(dirs[1]).to_equal("/extra/tools")
+        expect(dirs[2]).to_equal("/opt/simple/bin")
+        expect(dirs[3]).to_equal("/opt/simple/bin/../essentials")
+        expect(dirs[4]).to_equal("/opt/simple/bin/../tools")
+
+    it "formats actionable CORE-15 refusal when uninstalled and returns exit 2":
+        val resolved = optional_tool_resolve_executable_v1(
+            "office", "/nonexistent_exe_dir_xyz", "/nonexistent_tool_dir_xyz", "/nonexistent_path_xyz")
+        expect(resolved).to_equal("")
+
+        val msg = optional_tool_refusal_message_v1("office")
+        expect(msg).to_contain("CORE-E-OPTIONAL-TOOL")
+        expect(msg).to_contain("office")
+        expect(msg).to_contain("simple-office")
+        expect(msg).to_contain("simple_office")
+        expect(msg).to_contain("SIMPLE_TOOL_DIR")
+        expect(OPTIONAL_TOOL_UNINSTALLED_EXIT_CODE).to_equal(2)
+
+    it "cuts optional suite static imports from main_and_help and app.io while keeping core commands":
+        val main_help = rt_file_read_text("src/app/cli/_CliMain/main_and_help.spl") ?? ""
+        val removed_imports = [
+            "use app.office.mod",
+            "use app.ide.main",
+            "use app.play.main",
+            "use app.ui.cli_entry",
+            "use app.t32_cli.mod",
+            "use app.jj.main",
+            "use app.devhub.main",
+            "use app.stats.",
+            "use app.cli.browser",
+            "use app.cli.debug_ui",
+            "use app.cli.theme_sync",
+            "use app.cli.sbom_command",
+            "use app.cli.robust_command",
+            "use app.cli.arch_check",
+            "use lazy app.cli.arch_cli",
+            "use app.cli.check_dbs",
+            "use app.cli.fix_dbs",
+            "use lazy app.cli.doc_links",
+            "use lazy app.cli.ast_link",
+            "use lazy app.traceability.",
+            "use app.counterpart.",
+            "use app.cli.check_capsule",
+            "use app.cli.orchestrator_entry_v1",
+            "use lazy compiler.tools.leak_check",
+            "use lazy compiler.tools.duplicate_check",
+            "use os.cli.",
+            "use app.io.cli_lint_commands."
+        ]
+        for imp in removed_imports:
+            expect(main_help.contains(imp)).to_equal(false)
+
+        expect(main_help).to_contain("use app.cli.optional_tool_dispatch_v1.")
+        expect(main_help).to_contain("return run_check(check_args)")
+        expect(main_help).to_contain("return run_test_cli()")
+        expect(main_help).to_contain("return cli_compile(filtered_args)")
+        expect(main_help).to_contain("return cli_native_build(args)")
+        expect(main_help).to_contain("return handle_build(build_args)")
+        expect(main_help).to_contain("return cli_run_repl(flags.gc_log, flags.gc_off)")
+
+        val io_init = rt_file_read_text("src/app/io/__init__.spl") ?? ""
+        expect(io_init.contains("mod cli_lint_commands")).to_equal(false)
+        expect(io_init.contains("compile_cuda")).to_equal(false)
+        expect(io_init.contains("compile_opencl")).to_equal(false)
+        expect(io_init.contains("compile_vhdl")).to_equal(false)
+
+describe "Slim-core host-only backend composition & BackendPortV1 isolation (CORE-09)":
+    it "registers only host CPU backends under core_host_slim":
+        expect(core_host_slim_composition_name_v1()).to_equal("core_host_slim")
+        val host_backends = core_host_slim_admitted_host_backends_v1()
+        expect(host_backends).to_equal(["llvm", "cranelift", "interpreter"])
+        expect(core_host_slim_is_host_backend_v1("llvm")).to_equal(true)
+        expect(core_host_slim_is_host_backend_v1("cranelift")).to_equal(true)
+        expect(core_host_slim_is_host_backend_v1("interpreter")).to_equal(true)
+        expect(core_host_slim_is_host_backend_v1("cuda")).to_equal(false)
+        expect(core_host_slim_is_host_backend_v1("wasm")).to_equal(false)
+        expect(core_host_slim_is_host_backend_v1("vhdl")).to_equal(false)
+
+        val policy = selected_k1_backend_policy_v1()
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        expect(install_full_static_backends_for_k1_policy_v1(policy)).to_equal(true)
+        val table = full_static_backend_table_for_k1_policy_v1(policy)
+        expect(select_static_backend_v1("llvm", table).is_ok()).to_equal(true)
+        expect(select_static_backend_v1("cranelift", table).is_ok()).to_equal(true)
+        expect(select_static_backend_v1("interpreter", table).is_ok()).to_equal(true)
+
+        val non_host = [
+            "c", "cuda", "hip", "opencl", "vulkan", "vhdl",
+            "wasm", "lua", "lean", "metal", "tla"
+        ]
+        for backend in non_host:
+            val res = select_static_backend_v1(backend, active_static_backend_table_v1())
+            expect(res.is_err()).to_equal(true)
+            expect(res.unwrap_err().code()).to_equal("PLUG-E-NOTFOUND")
+
+    it "enforces dynamic BackendPortV1 lookup and PLUG-E-NOTFOUND refusal in driver & CLI":
+        val driver_aot = rt_file_read_text("src/compiler/80.driver/driver_aot_pipeline.spl") ?? ""
+        expect(driver_aot).to_contain("resolve_backend_plugin_path_v1")
+        expect(driver_aot).to_contain("PLUG-E-NOTFOUND:")
+        expect(driver_aot).to_contain("simple_backend_plugin_v1")
+
+        val cli_compile = rt_file_read_text("src/app/io/_CliCompile/compile_opt_and_driver.spl") ?? ""
+        expect(cli_compile.contains("aot_cuda_file")).to_equal(false)
+        expect(cli_compile.contains("aot_opencl_file")).to_equal(false)
+        expect(cli_compile.contains("aot_vhdl_file")).to_equal(false)
+        expect(cli_compile.contains("aot_c_file")).to_equal(false)
+        expect(cli_compile).to_contain("_cli_non_host_canonical_backend_v1")
+
+        val plugin_registry = rt_file_read_text("src/compositions/core_host_slim/plugins/backend_registry/full_static_backend_registry.spl") ?? ""
+        expect(plugin_registry).to_contain("compositions.backends_host_only.plugins.backend_registry.full_static_backend_registry")

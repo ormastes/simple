@@ -1,0 +1,201 @@
+# Thin installed-tool dispatcher for optional heavyweight CLI suites (CORE-08, CORE-15).
+#
+# Keeps optional ecosystem suites out of the default core binary's static closure.
+# Searches sibling executables (`simple_<tool>`, `simple-<tool>`), `SIMPLE_TOOL_DIR`,
+# and `PATH`, forwarding argv/stdio/exit cleanly; when uninstalled, prints an
+# explicit actionable refusal naming the command, required tool/package, and
+# remediation, and returns exit code 2.
+#
+# Uses only sanctioned app.io.* facades so direct-env-runtime-guard.shs passes.
+
+use app.io.env_ops.{env_get, host_os}
+use app.io.process_ops.{process_run_inherit, eprint}
+use app.io.file_ops.{file_exists}
+use app.io.cli_ops.{cli_current_exe_path}
+
+val OPTIONAL_TOOL_UNINSTALLED_EXIT_CODE: i64 = 2
+
+struct OptionalToolSpecV1:
+    command: text
+    binary_stem: text
+    package_name: text
+    script_fallback: text
+
+fn _optional_tool_specs_v1() -> [OptionalToolSpecV1]:
+    [
+        OptionalToolSpecV1(command: "office", binary_stem: "office", package_name: "simple-office", script_fallback: "src/app/office/mod.spl"),
+        OptionalToolSpecV1(command: "ide", binary_stem: "ide", package_name: "simple-ide", script_fallback: "src/app/ide/main.spl"),
+        OptionalToolSpecV1(command: "play", binary_stem: "play", package_name: "simple-play", script_fallback: "src/app/play/main.spl"),
+        OptionalToolSpecV1(command: "ui", binary_stem: "ui", package_name: "simple-ui", script_fallback: "src/app/ui/cli_entry.spl"),
+        OptionalToolSpecV1(command: "t32", binary_stem: "t32", package_name: "simple-t32", script_fallback: "src/app/t32_cli/mod.spl"),
+        OptionalToolSpecV1(command: "jj", binary_stem: "jj", package_name: "simple-jj", script_fallback: "src/app/jj/main.spl"),
+        OptionalToolSpecV1(command: "itf", binary_stem: "itf", package_name: "simple-devhub", script_fallback: "src/app/devhub/main.spl"),
+        OptionalToolSpecV1(command: "stats", binary_stem: "stats", package_name: "simple-tools", script_fallback: "src/app/stats/dynamic.spl"),
+        OptionalToolSpecV1(command: "doc-coverage", binary_stem: "doc_coverage", package_name: "simple-tools", script_fallback: "src/app/stats/doc_coverage_dynamic.spl"),
+        OptionalToolSpecV1(command: "browser", binary_stem: "browser", package_name: "simple-browser", script_fallback: "src/app/cli/browser.spl"),
+        OptionalToolSpecV1(command: "debug-ui", binary_stem: "debug_ui", package_name: "simple-ide", script_fallback: "src/app/cli/debug_ui.spl"),
+        OptionalToolSpecV1(command: "theme-sync", binary_stem: "theme_sync", package_name: "simple-ui", script_fallback: "src/app/cli/theme_sync.spl"),
+        OptionalToolSpecV1(command: "sbom", binary_stem: "sbom", package_name: "simple-tools", script_fallback: "src/app/cli/sbom_command.spl"),
+        OptionalToolSpecV1(command: "robust", binary_stem: "robust", package_name: "simple-tools", script_fallback: "src/app/cli/robust_command.spl"),
+        OptionalToolSpecV1(command: "check-arch", binary_stem: "check_arch", package_name: "simple-tools", script_fallback: "src/app/cli/arch_check_entry.spl"),
+        OptionalToolSpecV1(command: "arch", binary_stem: "arch", package_name: "simple-tools", script_fallback: "src/app/cli/arch_cli.spl"),
+        OptionalToolSpecV1(command: "bug-prevention", binary_stem: "bug_prevention", package_name: "simple-tools", script_fallback: "src/app/cli/arch_cli.spl"),
+        OptionalToolSpecV1(command: "check-dbs", binary_stem: "check_dbs", package_name: "simple-tools", script_fallback: "src/app/cli/check_dbs.spl"),
+        OptionalToolSpecV1(command: "fix-dbs", binary_stem: "fix_dbs", package_name: "simple-tools", script_fallback: "src/app/cli/fix_dbs.spl"),
+        OptionalToolSpecV1(command: "doc", binary_stem: "doc", package_name: "simple-tools", script_fallback: "src/app/cli/doc_links.spl"),
+        OptionalToolSpecV1(command: "ast-link", binary_stem: "ast_link", package_name: "simple-tools", script_fallback: "src/app/cli/ast_link.spl"),
+        OptionalToolSpecV1(command: "trace", binary_stem: "trace", package_name: "simple-tools", script_fallback: "src/app/traceability/query_main.spl"),
+        OptionalToolSpecV1(command: "counterpart", binary_stem: "counterpart", package_name: "simple-tools", script_fallback: "src/app/counterpart/main.spl"),
+        OptionalToolSpecV1(command: "check-capsule", binary_stem: "check_capsule", package_name: "simple-tools", script_fallback: "src/app/cli/check_capsule.spl"),
+        OptionalToolSpecV1(command: "watch-daemon", binary_stem: "watch_daemon", package_name: "simple-tools", script_fallback: ""),
+        OptionalToolSpecV1(command: "test-daemon", binary_stem: "test_daemon", package_name: "simple-tools", script_fallback: "src/app/test_daemon/main.spl"),
+        OptionalToolSpecV1(command: "lint", binary_stem: "lint", package_name: "simple-lint", script_fallback: "src/app/cli/lint_entry.spl"),
+        OptionalToolSpecV1(command: "fmt", binary_stem: "fmt", package_name: "simple-lint", script_fallback: "src/app/cli/lint_entry.spl"),
+        OptionalToolSpecV1(command: "fix", binary_stem: "fix", package_name: "simple-lint", script_fallback: "src/app/cli/lint_entry.spl"),
+        OptionalToolSpecV1(command: "duplicate-check", binary_stem: "duplicate_check", package_name: "simple-tools", script_fallback: "src/compiler/90.tools/duplicate_check/main.spl"),
+        OptionalToolSpecV1(command: "leak-check", binary_stem: "leak_check", package_name: "simple-tools", script_fallback: "src/compiler/90.tools/leak_check/main.spl"),
+        OptionalToolSpecV1(command: "orchestrator", binary_stem: "orchestrator", package_name: "simple-orchestrator", script_fallback: "src/app/orchestrator/main.spl"),
+        OptionalToolSpecV1(command: "os", binary_stem: "os", package_name: "simple-os", script_fallback: "src/app/os/main.spl"),
+        OptionalToolSpecV1(command: "simpleos", binary_stem: "simpleos", package_name: "simple-os", script_fallback: "src/app/os/main.spl")
+    ]
+
+pub fn optional_tool_find_spec_v1(command: text) -> OptionalToolSpecV1?:
+    val norm = command.trim().lower()
+    for spec in _optional_tool_specs_v1():
+        if spec.command == norm:
+            return Some(spec)
+    None
+
+# reason: boolean predicate classifying optional heavyweight commands routed via optional_tool_dispatch_v1
+@allow(primitive_api)
+pub fn optional_tool_is_registered_v1(command: text) -> bool:
+    optional_tool_find_spec_v1(command).is_some()
+
+fn _exe_suffix_v1() -> text:
+    val os_name = host_os().trim().lower()
+    if os_name == "windows" or os_name.starts_with("win"):
+        return ".exe"
+    ""
+
+fn _dir_of_path_v1(path: text) -> text:
+    val norm = path.replace("\\", "/")
+    val slash = norm.rfind("/")
+    if slash <= 0:
+        return ""
+    norm.substring(0, slash)
+
+fn _join_dir_v1(dir: text, name: text) -> text:
+    if dir == "":
+        return name
+    val clean = if dir.ends_with("/") or dir.ends_with("\\"):
+        dir.substring(0, dir.byte_len() - 1)
+    else:
+        dir
+    clean + "/" + name
+
+fn _split_path_entries_v1(raw: text) -> [text]:
+    var out: [text] = []
+    if raw == "":
+        return out
+    val is_win = _exe_suffix_v1() == ".exe"
+    val sep = if is_win: ";" else: ":"
+    for part in raw.split(sep):
+        val trimmed = part.trim()
+        if trimmed != "":
+            out.push(trimmed)
+    out
+
+pub fn optional_tool_candidate_names_v1(binary_stem: text) -> [text]:
+    val hyphen_stem = binary_stem.replace("_", "-")
+    val ext = _exe_suffix_v1()
+    var names: [text] = [
+        "simple_" + binary_stem + ext,
+        "simple-" + hyphen_stem + ext
+    ]
+    if hyphen_stem != binary_stem:
+        names.push("simple-" + binary_stem + ext)
+    if binary_stem == "fmt" or binary_stem == "fix":
+        names.push("simple_lint" + ext)
+        names.push("simple-lint" + ext)
+    names
+
+pub fn optional_tool_search_dirs_v1(exe_dir: text, tool_dir_env: text, path_env: text) -> [text]:
+    var dirs: [text] = []
+    if tool_dir_env.trim() != "":
+        for d in _split_path_entries_v1(tool_dir_env):
+            if not dirs.contains(d):
+                dirs.push(d)
+    if exe_dir.trim() != "":
+        val clean_exe = exe_dir.trim()
+        val sibling_dirs = [
+            clean_exe,
+            _join_dir_v1(clean_exe, "../essentials"),
+            _join_dir_v1(clean_exe, "../tools")
+        ]
+        for sd in sibling_dirs:
+            if not dirs.contains(sd):
+                dirs.push(sd)
+    if path_env.trim() != "":
+        for pd in _split_path_entries_v1(path_env):
+            if not dirs.contains(pd):
+                dirs.push(pd)
+    dirs
+
+pub fn optional_tool_resolve_executable_v1(
+    command: text,
+    exe_dir: text,
+    tool_dir_env: text,
+    path_env: text
+) -> text:
+    val spec_opt = optional_tool_find_spec_v1(command)
+    if spec_opt.is_none():
+        return ""
+    val spec = spec_opt.unwrap()
+    val candidates = optional_tool_candidate_names_v1(spec.binary_stem)
+    val dirs = optional_tool_search_dirs_v1(exe_dir, tool_dir_env, path_env)
+    for dir in dirs:
+        for name in candidates:
+            val candidate = _join_dir_v1(dir, name)
+            if file_exists(candidate):
+                return candidate
+    ""
+
+pub fn optional_tool_refusal_message_v1(command: text) -> text:
+    val spec_opt = optional_tool_find_spec_v1(command)
+    val (binary_name, pkg_name, script_hint) = match spec_opt:
+        case Some(spec):
+            val ext = _exe_suffix_v1()
+            ("simple_" + spec.binary_stem + ext, spec.package_name, spec.script_fallback)
+        case None:
+            ("simple_" + command.replace("-", "_"), "simple-" + command, "")
+    val fallback_note = if script_hint != "":
+        " (or run source entry '{script_hint}' directly if present)"
+    else:
+        ""
+    "CORE-E-OPTIONAL-TOOL: optional command '{command}' is not installed in this slim-core binary; " +
+        "install package '{pkg_name}' providing '{binary_name}' into SIMPLE_TOOL_DIR, next to the 'simple' executable, or on PATH{fallback_note}"
+
+fn _forward_args_for_executable_v1(exe_path: text, command: text, args: [text]) -> [text]:
+    val norm = exe_path.replace("\\", "/")
+    val slash = norm.rfind("/")
+    val base = if slash >= 0: norm.substring(slash + 1) else: norm
+    if base.starts_with("simple_lint") or base.starts_with("simple-lint"):
+        var out: [text] = [command]
+        for a in args:
+            out.push(a)
+        return out
+    args
+
+# reason: CLI process exit code matches app.cli main entry contract
+@allow(primitive_api)
+pub fn optional_tool_dispatch_v1(command: text, args: [text]) -> i64:
+    val exe_path = cli_current_exe_path()
+    val exe_dir = _dir_of_path_v1(exe_path)
+    val tool_dir_env = env_get("SIMPLE_TOOL_DIR") ?? ""
+    val path_env = env_get("PATH") ?? ""
+    val resolved = optional_tool_resolve_executable_v1(command, exe_dir, tool_dir_env, path_env)
+    if resolved != "":
+        val forward = _forward_args_for_executable_v1(resolved, command, args)
+        return process_run_inherit(resolved, forward)
+    eprint(optional_tool_refusal_message_v1(command))
+    OPTIONAL_TOOL_UNINSTALLED_EXIT_CODE
