@@ -550,6 +550,19 @@ impl<'a> MirLowerer<'a> {
                                 }
                                 _ => None,
                             },
+                            // A method factory `recv.m(..)`: the register is
+                            // the `MethodCallStatic` of the fresh `T.m`.
+                            HirExprKind::MethodCall { .. } => self
+                                .type_registry
+                                .and_then(|registry| super::object_borrow::method_factory_key(registry, val))
+                                .filter(|key| {
+                                    self.borrow_summary.returns_fresh_object(key) == Some(effective_declared_ty)
+                                        && self
+                                            .last_method_result
+                                            .as_ref()
+                                            .is_some_and(|(n, r)| n == key && *r == vreg)
+                                })
+                                .map(|_| vreg),
                             _ => None,
                         }
                     } else {
@@ -632,6 +645,19 @@ impl<'a> MirLowerer<'a> {
                         && self.array_move_sites.block_release_locals.contains(&local_idx)
                     {
                         self.block_release_ready.insert(local_idx, effective_declared_ty);
+                        // Todo 611 (heap fields): the field values this literal
+                        // created and stored raw are freed with the block.
+                        if fresh_object_vreg == Some(vreg) && matches!(val.kind, HirExprKind::StructInit { .. }) {
+                            let owned = self
+                                .array_move_sites
+                                .block_release_owned_fields
+                                .get(&local_idx)
+                                .map(|plan| self.confirm_owned_fields(plan, vreg))
+                                .unwrap_or_default();
+                            if !owned.is_empty() {
+                                self.block_release_owned.insert(local_idx, owned);
+                            }
+                        }
                     }
 
                     self.with_func(|func, current_block| {
@@ -3034,6 +3060,15 @@ impl<'a> MirLowerer<'a> {
             // A struct/class literal is an `rt_alloc` block tagged with bit
             // 0 (`compile_struct_init`, vtable header included); field access
             // masks `!0x7`. Load the slot as a raw word, untag, `rt_free`.
+            // Todo 611 (heap fields): first the field values the literal
+            // created (`block_release_owned`), read while the block is live.
+            if let Some(owned) = self.block_release_owned.get(&local_index).cloned() {
+                let root = HirExpr {
+                    kind: HirExprKind::Local(local_index),
+                    ty,
+                };
+                self.emit_owned_field_releases(&root, &owned)?;
+            }
             return self.with_func(|func, current_block| {
                 let addr = func.new_vreg();
                 let value = func.new_vreg();

@@ -135,6 +135,38 @@ pub(super) fn receiver_method_key(registry: &TypeRegistry, ty: TypeId, method: &
     object_type_name(registry, ty).map(|name| format!("{name}.{method}"))
 }
 
+/// Shape of a factory name the fresh-object summary may hold: a plain
+/// function, or `T.m` (a static or instance method of object type `T`).
+/// `m` must not be a name lowering or codegen may bind to a builtin
+/// (`RECEIVER_DENY`), nor one of the suffix-matched conversion/trim
+/// intrinsics of `codegen/instr/body.rs`.
+pub(super) fn fresh_factory_name_ok(name: &str) -> bool {
+    match name.split_once('.') {
+        None => borrow_summary_name_ok(name),
+        Some((owner, method)) => {
+            !owner.is_empty()
+                && !method.is_empty()
+                && !owner.contains(['.', ':', '$'])
+                && !method.contains(['.', ':', '$'])
+                && !RECEIVER_DENY.contains(&method)
+                && !method.starts_with("to_")
+                && !matches!(
+                    method,
+                    "trim" | "trim_start" | "trim_end" | "appended" | "prepended" | "unwrap_or_else" | "then"
+                )
+        }
+    }
+}
+
+/// `T.m` key of a method-factory call `recv.m(..)` whose result the summary
+/// may know as fresh (todo 611).
+pub(super) fn method_factory_key(registry: &TypeRegistry, e: &HirExpr) -> Option<String> {
+    let HirExprKind::MethodCall { receiver, method, .. } = &e.kind else {
+        return None;
+    };
+    receiver_method_key(registry, receiver.ty, method).filter(|key| fresh_factory_name_ok(key))
+}
+
 /// (function or `T.m` name, position, argument count incl. `self`, type).
 type Lend = (String, usize, usize, TypeId);
 
@@ -416,7 +448,7 @@ pub(super) fn fresh_object_def<'e>(
         match &e.kind {
             HirExprKind::StructInit { ty, .. } if *ty == ret => {}
             HirExprKind::Call { func, .. } => match &func.kind {
-                HirExprKind::Global(name) if borrow_summary_name_ok(name) => out.calls.push(name.clone()),
+                HirExprKind::Global(name) if fresh_factory_name_ok(name) => out.calls.push(name.clone()),
                 _ => return false,
             },
             _ => return false,
@@ -475,6 +507,7 @@ pub(crate) fn compute_fresh_objects(
     excluded: &dyn Fn(&str) -> bool,
     eligible: &dyn Fn(TypeId) -> bool,
     borrows: &dyn Fn(&str, usize, usize, TypeId) -> bool,
+    method_static: &dyn Fn(&str, &str, usize) -> bool,
 ) -> HashMap<String, TypeId> {
     let tails = QualifiedTails::new(functions);
     let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
@@ -484,12 +517,37 @@ pub(crate) fn compute_fresh_objects(
     let mut fresh: HashMap<String, TypeId> = HashMap::new();
     let mut deps: HashMap<String, Vec<String>> = HashMap::new();
     'names: for (name, defs) in &by_name {
-        if !borrow_summary_name_ok(name) || excluded(name) || tails.conflicts(name) {
+        if !fresh_factory_name_ok(name) || excluded(name) || tails.conflicts(name) {
             continue;
         }
         let ret = defs[0].return_type;
         if object_type_name(registry, ret).is_none() || !eligible(ret) {
             continue;
+        }
+        // `T.m` (static or method factory): `T` names an object type. An
+        // instance method takes `self` of exactly `T`, is keyed the way a
+        // caller keys its receiver, and is bound statically by lowering (no
+        // trait vtable). Every definition agrees on having `self`.
+        if let Some((owner, method)) = name.split_once('.') {
+            if !registry.lookup(owner).is_some_and(|ty| object_type_name(registry, ty) == Some(owner)) {
+                continue;
+            }
+            let has_self = |def: &HirFunction| def.params.first().is_some_and(|p| p.name == "self");
+            let instance = has_self(defs[0]);
+            for def in defs {
+                if has_self(def) != instance {
+                    continue 'names;
+                }
+                if instance {
+                    let self_ty = def.params[0].ty;
+                    if object_type_name(registry, self_ty) != Some(owner)
+                        || receiver_method_key(registry, self_ty, method).as_deref() != Some(*name)
+                        || !method_static(owner, method, def.params.len() - 1)
+                    {
+                        continue 'names;
+                    }
+                }
+            }
         }
         let mut calls = Vec::new();
         for def in defs {
@@ -1008,7 +1066,7 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
     /// Free the `rt_alloc` block of a class handle held in `reg` (tagged
     /// with bit 0, `compile_struct_init`): untag and `rt_free`, the same
     /// sequence as the block-end release of a local.
-    fn emit_object_release_reg(&mut self, reg: crate::mir::VReg) -> super::lowering_core::MirLowerResult<()> {
+    pub(super) fn emit_object_release_reg(&mut self, reg: crate::mir::VReg) -> super::lowering_core::MirLowerResult<()> {
         self.with_func(|func, current_block| {
             let mask = func.new_vreg();
             let base = func.new_vreg();
@@ -1029,5 +1087,365 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
                 args: vec![base],
             });
         })
+    }
+}
+
+/// Todo 611 (heap fields): what a freed instance's field value is, and so
+/// how it is released with the block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OwnedKind {
+    /// A scalar-element array literal: `rt_array_free`.
+    Array,
+    /// A fresh string (`is_fresh_string_expr`): `Drop`.
+    Str,
+    /// A nested class literal: its own owned fields, then `rt_free`.
+    Object(Vec<OwnedField>),
+}
+
+/// One field of a constructor literal whose value that literal created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnedField {
+    pub index: usize,
+    pub ty: TypeId,
+    pub kind: OwnedKind,
+}
+
+pub(super) struct OwnedFieldGates<'x> {
+    pub registry: &'x TypeRegistry,
+    /// A class whose literal is one `rt_alloc` block stored by handle: not a
+    /// value struct (copied on store) and no `@inject` constructor.
+    pub class_ok: &'x dyn Fn(TypeId) -> bool,
+}
+
+impl OwnedFieldGates<'_> {
+    fn scalar_array(&self, ty: TypeId) -> bool {
+        matches!(self.registry.get(ty), Some(HirType::Array { element, .. })
+            if super::array_move::is_release_scalar(*element))
+    }
+
+    fn same_scalar_array(&self, a: TypeId, b: TypeId) -> bool {
+        match (self.registry.get(a), self.registry.get(b)) {
+            (Some(HirType::Array { element: ea, .. }), Some(HirType::Array { element: eb, .. })) => {
+                ea == eb && super::array_move::is_release_scalar(*ea)
+            }
+            _ => false,
+        }
+    }
+
+    fn fields_of(&self, ty: TypeId) -> Option<&[(String, TypeId)]> {
+        object_type_name(self.registry, ty)?;
+        match self.registry.get(ty) {
+            Some(HirType::Struct { fields, .. }) => Some(fields.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+/// Fields of the constructor literal `value` whose initializer is itself a
+/// fresh value of exactly the declared field type: a scalar array literal, a
+/// fresh string, or a nested class literal (recursively). A local, parameter,
+/// global, place, call result or plain string literal is never owned: the
+/// literal shares it.
+pub(super) fn owned_literal_fields(value: &HirExpr, g: &OwnedFieldGates<'_>) -> Vec<OwnedField> {
+    let HirExprKind::StructInit { ty, fields } = &value.kind else {
+        return Vec::new();
+    };
+    let Some(decl) = g.fields_of(*ty).filter(|decl| *ty == value.ty && decl.len() == fields.len()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (index, (arg, (_, field_ty))) in fields.iter().zip(decl).enumerate() {
+        // A literal `[a, b, c]` is typed `[T; 3]` where the field declares
+        // `[T]`: the same runtime array, so only the element must agree.
+        if arg.ty != *field_ty && !g.same_scalar_array(arg.ty, *field_ty) {
+            continue;
+        }
+        let kind = if *field_ty == TypeId::STRING {
+            super::array_move::is_fresh_string_expr(arg).then_some(OwnedKind::Str)
+        } else if g.scalar_array(*field_ty) {
+            match &arg.kind {
+                HirExprKind::Array(items) => items.iter().all(|it| super::array_move::is_release_scalar(it.ty)),
+                HirExprKind::ArrayRepeat { value: item, .. } => super::array_move::is_release_scalar(item.ty),
+                _ => false,
+            }
+            .then_some(OwnedKind::Array)
+        } else if g.fields_of(*field_ty).is_some()
+            && (g.class_ok)(*field_ty)
+            && matches!(&arg.kind, HirExprKind::StructInit { ty, .. } if ty == field_ty)
+        {
+            Some(OwnedKind::Object(owned_literal_fields(arg, g)))
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            out.push(OwnedField {
+                index,
+                ty: *field_ty,
+                kind,
+            });
+        }
+    }
+    out
+}
+
+/// Todo 611 (heap fields): the field values a released object local owns.
+///
+/// `idx` is a `block_release_locals` member of type `ty` with `mentions`
+/// mentions in `body`. Its fields are owned only when
+///
+/// * its `Let` binds a constructor literal (`owned_literal_fields`);
+/// * every mention is the root of a field chain typed as declared: the
+///   local is never lent, bound, stored or returned whole;
+/// * a chain that yields a non-scalar is consumed in place: the base of a
+///   scalar index read or write on a scalar array, or the receiver of
+///   `len` / `char_count` / `byte_len` on a scalar array or a string. Any
+///   other non-scalar chain (bound, stored, returned, passed, a receiver, an
+///   assignment target) removes the field it starts with.
+///
+/// A scalar read or write through a chain never holds a field value.
+pub(super) fn owned_fields_of_local(
+    body: &[HirStmt],
+    idx: usize,
+    ty: TypeId,
+    mentions: usize,
+    g: &OwnedFieldGates<'_>,
+) -> Vec<OwnedField> {
+    let Some(HirStmt::Let { value: Some(value), .. }) = super::returned_struct_free::find_let(body, idx) else {
+        return Vec::new();
+    };
+    if value.ty != ty {
+        return Vec::new();
+    }
+    let mut fields = owned_literal_fields(value, g);
+    if fields.is_empty() {
+        return fields;
+    }
+    let mut walk = OwnedFieldUse {
+        idx,
+        ty,
+        g,
+        seen: 0,
+        whole: false,
+        removed: HashSet::new(),
+    };
+    walk.stmts(body);
+    // Every mention must have been classified by this walk.
+    // (`mentions` counts the `Let` itself once.)
+    if walk.whole || walk.seen + 1 != mentions {
+        return Vec::new();
+    }
+    fields.retain(|f| !walk.removed.contains(&f.index));
+    fields
+}
+
+struct OwnedFieldUse<'x, 'g> {
+    idx: usize,
+    ty: TypeId,
+    g: &'x OwnedFieldGates<'g>,
+    /// Mentions classified so far.
+    seen: usize,
+    /// The local is mentioned outside a well-typed field chain.
+    whole: bool,
+    /// Top-level fields whose value may be held elsewhere or was replaced.
+    removed: HashSet<usize>,
+}
+
+/// A mention of the local through `e`: `Whole` (bare, or an ill-typed
+/// chain), or a chain starting at top-level field `0`.
+enum ChainUse {
+    Whole,
+    Field(usize),
+}
+
+impl OwnedFieldUse<'_, '_> {
+    /// `e` is a field chain rooted at the local: its first field, checked
+    /// step by step against the declared field types. `None` when `e` is no
+    /// chain of this local.
+    fn chain(&self, e: &HirExpr) -> Option<ChainUse> {
+        match &e.kind {
+            HirExprKind::Local(i) if *i == self.idx => Some(ChainUse::Whole),
+            HirExprKind::FieldAccess { receiver, field_index } => {
+                let inner = self.chain(receiver)?;
+                let declared = self
+                    .g
+                    .fields_of(receiver.ty)
+                    .and_then(|fields| fields.get(*field_index))
+                    .is_some_and(|(_, field_ty)| *field_ty == e.ty);
+                let rooted = !matches!(receiver.kind, HirExprKind::Local(_)) || receiver.ty == self.ty;
+                Some(match inner {
+                    _ if !declared || !rooted => ChainUse::Whole,
+                    ChainUse::Whole if matches!(receiver.kind, HirExprKind::Local(_)) => ChainUse::Field(*field_index),
+                    other => other,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn note(&mut self, chain: ChainUse, held: bool) {
+        self.seen += 1;
+        match chain {
+            ChainUse::Whole => self.whole = true,
+            ChainUse::Field(f) => {
+                if held {
+                    self.removed.insert(f);
+                }
+            }
+        }
+    }
+
+    fn stmts(&mut self, stmts: &[HirStmt]) {
+        for stmt in stmts {
+            match stmt {
+                HirStmt::Assign { target, value } => {
+                    self.place(target);
+                    self.expr(value, false);
+                }
+                _ => {
+                    for e in stmt_direct_exprs(stmt) {
+                        self.expr(e, false);
+                    }
+                }
+            }
+            for list in child_stmt_lists(stmt) {
+                self.stmts(list);
+            }
+        }
+    }
+
+    /// An assignment target: a scalar field store or a scalar element store
+    /// into a scalar-array field keeps every field value where it is.
+    fn place(&mut self, target: &HirExpr) {
+        if let Some(chain) = self.chain(target) {
+            let scalar = super::array_move::is_release_scalar(target.ty);
+            self.note(chain, !scalar);
+            return;
+        }
+        if let HirExprKind::Index { receiver, index } = &target.kind {
+            if let Some(chain) = self.chain(receiver) {
+                let in_place = self.g.scalar_array(receiver.ty)
+                    && super::array_move::is_release_scalar(target.ty)
+                    && super::array_move::is_release_index_ty(index.ty);
+                self.note(chain, !in_place);
+                self.expr(index, false);
+                return;
+            }
+        }
+        self.expr(target, false);
+    }
+
+    /// `consumed`: the parent reads `e` in place and keeps nothing of it.
+    fn expr(&mut self, e: &HirExpr, consumed: bool) {
+        if let Some(chain) = self.chain(e) {
+            let held = !(consumed || super::array_move::is_release_scalar(e.ty));
+            self.note(chain, held);
+            return;
+        }
+        match &e.kind {
+            HirExprKind::Index { receiver, index } => {
+                let in_place = self.g.scalar_array(receiver.ty)
+                    && super::array_move::is_release_scalar(e.ty)
+                    && super::array_move::is_release_index_ty(index.ty);
+                self.expr(receiver, in_place);
+                self.expr(index, false);
+            }
+            HirExprKind::MethodCall {
+                receiver, method, args, ..
+            } => {
+                let in_place = args.is_empty()
+                    && matches!(method.as_str(), "len" | "char_count" | "byte_len")
+                    && super::array_move::is_release_index_ty(e.ty)
+                    && (receiver.ty == TypeId::STRING || self.g.scalar_array(receiver.ty));
+                self.expr(receiver, in_place);
+                for arg in args {
+                    self.expr(arg, false);
+                }
+            }
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => self.stmts(stmts),
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                for child in children {
+                    self.expr(child, false);
+                }
+            }
+        }
+    }
+}
+
+impl<'a> super::lowering_core::MirLowerer<'a> {
+    /// Todo 611 (heap fields): keep the planned owned fields of the
+    /// `StructInit` that produced `dest` whose value was stored exactly as
+    /// its initializer lowered (`struct_init_raw_fields`). A nested object
+    /// field must itself be a recorded `StructInit` (never an `@inject`
+    /// constructor call). Anything unconfirmed is dropped from the plan: a
+    /// leak, never a wrong free.
+    pub(super) fn confirm_owned_fields(&self, plan: &[OwnedField], dest: crate::mir::VReg) -> Vec<OwnedField> {
+        let Some(raw) = self.struct_init_raw_fields.get(&dest) else {
+            return Vec::new();
+        };
+        plan.iter()
+            .filter_map(|field| {
+                let reg = raw.get(field.index).copied().flatten()?;
+                match &field.kind {
+                    OwnedKind::Array | OwnedKind::Str => Some(field.clone()),
+                    OwnedKind::Object(sub) => self.struct_init_raw_fields.contains_key(&reg).then(|| OwnedField {
+                        index: field.index,
+                        ty: field.ty,
+                        kind: OwnedKind::Object(self.confirm_owned_fields(sub, reg)),
+                    }),
+                }
+            })
+            .collect()
+    }
+
+    /// Free the owned field values of the object `base` evaluates to, before
+    /// its block is freed. Each field is read through ordinary field-access
+    /// lowering, so the layout (vtable header included) is the one every
+    /// other read uses. Children first.
+    pub(super) fn emit_owned_field_releases(
+        &mut self,
+        base: &HirExpr,
+        fields: &[OwnedField],
+    ) -> super::lowering_core::MirLowerResult<()> {
+        for field in fields {
+            let access = HirExpr {
+                kind: HirExprKind::FieldAccess {
+                    receiver: Box::new(base.clone()),
+                    field_index: field.index,
+                },
+                ty: field.ty,
+            };
+            match &field.kind {
+                OwnedKind::Object(sub) => {
+                    self.emit_owned_field_releases(&access, sub)?;
+                    let reg = self.lower_expr(&access)?;
+                    self.emit_object_release_reg(reg)?;
+                }
+                OwnedKind::Array => {
+                    let reg = self.lower_expr(&access)?;
+                    self.with_func(|func, current_block| {
+                        func.block_mut(current_block).unwrap().instructions.push(crate::mir::MirInst::Call {
+                            dest: None,
+                            target: crate::mir::CallTarget::from_name("rt_array_free"),
+                            args: vec![reg],
+                        });
+                    })?;
+                }
+                OwnedKind::Str => {
+                    let reg = self.lower_expr(&access)?;
+                    self.with_func(|func, current_block| {
+                        func.block_mut(current_block)
+                            .unwrap()
+                            .instructions
+                            .push(crate::mir::MirInst::Drop {
+                                value: reg,
+                                ty: TypeId::STRING,
+                            });
+                    })?;
+                }
+            }
+        }
+        Ok(())
     }
 }

@@ -70,6 +70,12 @@ pub(crate) struct ArrayMoveSites {
     /// concatenations and never escape; non-self-referential `Assign`s may
     /// drop the replaced value immediately after storing the new one.
     pub string_overwrite_locals: HashSet<usize>,
+    /// Todo 611 (heap fields): for a `block_release_locals` object local
+    /// bound to a constructor literal and never lent, the field values that
+    /// literal created and nothing else can hold
+    /// (`object_borrow::owned_fields_of_local`). They are freed with the
+    /// block, once lowering confirmed each was stored raw.
+    pub block_release_owned_fields: HashMap<usize, Vec<super::object_borrow::OwnedField>>,
 }
 
 /// True when `e` evaluates to a freshly heap-allocated `RuntimeString`
@@ -720,6 +726,7 @@ pub(crate) fn compute_array_move_sites(
                 sites.exit_release_locals,
                 sites.field_store_move_stmts,
             ) = a.block_release_locals(func, &sites.let_locals, &sites.field_store_locals);
+            sites.block_release_owned_fields = a.owned_field_plans(func, &sites.block_release_locals);
             sites.string_overwrite_locals = a.string_overwrite_locals(func);
             return sites;
         }
@@ -1501,7 +1508,7 @@ impl<'a> Analysis<'a> {
 /// shallow free would leak every box. Measured: a 2,000,000-iteration
 /// `[1.5, 2.5, 3.5]` loop peaks at 212 MB with the release against 39 MB for
 /// the empty loop.
-fn is_release_scalar(ty: TypeId) -> bool {
+pub(super) fn is_release_scalar(ty: TypeId) -> bool {
     matches!(
         ty,
         TypeId::BOOL
@@ -1515,7 +1522,7 @@ fn is_release_scalar(ty: TypeId) -> bool {
     )
 }
 
-fn is_release_index_ty(ty: TypeId) -> bool {
+pub(super) fn is_release_index_ty(ty: TypeId) -> bool {
     matches!(
         ty,
         TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64
@@ -1902,6 +1909,18 @@ impl ReleaseScan<'_, '_> {
                     && matches!(&value.kind, HirExprKind::Call { func, .. }
                         if matches!(&func.kind, HirExprKind::Global(name)
                             if self.a.borrow.and_then(|b| b.returns_fresh_object(name)) == Some(slot_ty)))
+                {
+                    self.obj_init_ok.insert(*local_index);
+                }
+                // Todo 611: the result of a METHOD factory `recv.m(..)` whose
+                // statically bound `T.m` returns a fresh block of exactly the
+                // slot's type. Lowering confirms the stored register is the
+                // `MethodCallStatic` of that name (`last_method_result`).
+                if self.object_mode()
+                    && value.ty == slot_ty
+                    && self.release_object_fields(slot_ty).is_some()
+                    && super::object_borrow::method_factory_key(self.a.registry, value)
+                        .is_some_and(|key| self.a.borrow.and_then(|b| b.returns_fresh_object(&key)) == Some(slot_ty))
                 {
                     self.obj_init_ok.insert(*local_index);
                 }
@@ -2347,6 +2366,36 @@ fn stmt_has_loop_exit(stmt: &HirStmt) -> bool {
 }
 
 impl Analysis<'_> {
+    /// Todo 611 (heap fields): the owned-field plan of every released
+    /// object local (see `ArrayMoveSites::block_release_owned_fields`).
+    fn owned_field_plans(
+        &self,
+        func: &HirFunction,
+        released: &HashSet<usize>,
+    ) -> HashMap<usize, Vec<super::object_borrow::OwnedField>> {
+        let mut plans = HashMap::new();
+        if released.is_empty() {
+            return plans;
+        }
+        let mut uses = Vec::new();
+        for stmt in &func.body {
+            collect_local_uses_stmt(stmt, &mut uses);
+        }
+        let gates = super::object_borrow::OwnedFieldGates {
+            registry: self.registry,
+            class_ok: &|ty| !self.is_value_struct(ty) && !self.has_inject_ctor(ty),
+        };
+        for &idx in released {
+            let mentions = uses.iter().filter(|u| **u == idx).count();
+            let fields =
+                super::object_borrow::owned_fields_of_local(&func.body, idx, self.local_ty(idx), mentions, &gates);
+            if !fields.is_empty() {
+                plans.insert(idx, fields);
+            }
+        }
+        plans
+    }
+
     /// S1 result set: see the section comment above. `moved` are the `Let`s
     /// lowering turns into moves (their slot does not hold a private copy).
     fn block_release_locals(
@@ -2923,7 +2972,7 @@ fn collect_locals_expr(e: &HirExpr, out: &mut HashSet<usize>) {
 }
 
 /// Every local mentioned (read, written, captured, bound) by `stmt`.
-fn collect_local_uses_stmt(stmt: &HirStmt, out: &mut Vec<usize>) {
+pub(super) fn collect_local_uses_stmt(stmt: &HirStmt, out: &mut Vec<usize>) {
     match stmt {
         HirStmt::Let { local_index, value, .. } => {
             out.push(*local_index);

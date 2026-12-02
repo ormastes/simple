@@ -259,7 +259,10 @@ impl<'a> MirLowerer<'a> {
                     .collect();
                 let lent = (!lent.is_empty()).then_some(lent);
                 let temps = self.consumes_temp_objects(expr);
-                if lent.is_some() || temps {
+                // A method-factory `Let` confirms its register through
+                // `last_method_result` (JIT release lane only).
+                let track = lent.is_some() || temps || self.block_array_release;
+                if track {
                     self.last_plain_method = None;
                 }
                 let reg = match self.try_lower_dict_stored_fn_call(receiver, method, args, expr_ty)? {
@@ -268,11 +271,12 @@ impl<'a> MirLowerer<'a> {
                         self.lower_method_call_expr_with_generics(receiver, method, args, dispatch, generic_args)?
                     }
                 };
-                let plain = if lent.is_some() || temps {
+                let plain = if track {
                     self.last_plain_method.take()
                 } else {
                     None
                 };
+                self.last_method_result = plain.clone().filter(|(_, r)| *r == reg);
                 if let Some(lent) = lent {
                     self.check_object_lend(
                         &format!("method call `.{method}`"),
