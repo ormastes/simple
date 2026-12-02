@@ -1,0 +1,64 @@
+# Purpose: Slim-core default block composition specification (SC-01).
+# Verifies default_composition keeps ONLY SHS (`sh`) built-in and excludes
+# optional domain blocks (`m`, `loss`, `nograd`, `md`, `re`, `json`, `sql`, `ui`)
+# unless explicitly registered via `legacy_optional_blocks_composition`.
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io_runtime.{file_read}
+use compiler.blocks.default_composition.{default_block_registry, default_session_catalog}
+use compiler.blocks.legacy_optional_blocks_composition.{legacy_optional_block_registry, legacy_optional_session_catalog}
+use compiler.blocks.builtin_blocks_markdown.{MarkdownBlockDef}
+use compiler.blocks.definition.{BlockDefinition}
+
+fn _has_code_line(src: text, needle: text) -> bool:
+    for raw in src.split("\n"):
+        val line = raw.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        if line.contains(needle):
+            return true
+    false
+
+describe "Slim core default block composition (Simple + SDN + SHS only)":
+    it "registers only sh in default_block_registry and excludes optional domain implementations":
+        step("inspect slim default_block_registry keywords")
+        val reg = default_block_registry()
+        expect(reg.is_block_keyword("sh")).to_equal(true)
+        expect(reg.all_keywords().len()).to_equal(1)
+
+        val optional_kinds = ["m", "loss", "nograd", "md", "re", "json", "sql", "ui"]
+        for k in optional_kinds:
+            expect(reg.is_block_keyword(k)).to_equal(false)
+
+        step("verify default_session_catalog mirrors slim core without active domains")
+        val cat = default_session_catalog(1)
+        expect(cat.frozen).to_equal(true)
+        expect(cat.has_active_domains()).to_equal(false)
+        expect(cat.is_block_keyword("sh")).to_equal(true)
+        for k in optional_kinds:
+            expect(cat.is_block_keyword(k)).to_equal(false)
+
+    it "registers optional domain blocks only when legacy_optional_blocks_composition is used":
+        val opt_reg = legacy_optional_block_registry()
+        val expected_kinds = ["sh", "m", "loss", "nograd", "md", "re", "json", "sql", "ui"]
+        for k in expected_kinds:
+            expect(opt_reg.is_block_keyword(k)).to_equal(true)
+
+        val opt_cat = legacy_optional_session_catalog(2)
+        expect(opt_cat.is_block_keyword("md")).to_equal(true)
+        expect(opt_cat.is_block_keyword("sql")).to_equal(true)
+        expect(MarkdownBlockDef.new().kind()).to_equal("md")
+
+    it "keeps builtin_blocks_shell free of Markdown and default_composition free of optional providers":
+        val sh_src = file_read("src/compiler/15.blocks/blocks/builtin_blocks_shell.spl")
+        expect(_has_code_line(sh_src, "MarkdownBlockDef")).to_equal(false)
+        expect(_has_code_line(sh_src, "builtin_blocks_helpers")).to_equal(false)
+        expect(_has_code_line(sh_src, "builtin_blocks_markdown")).to_equal(false)
+
+        val dc_src = file_read("src/compiler/15.blocks/blocks/default_composition.spl")
+        expect(_has_code_line(dc_src, "builtin_blocks_math")).to_equal(false)
+        expect(_has_code_line(dc_src, "builtin_blocks_data")).to_equal(false)
+        expect(_has_code_line(dc_src, "builtin_blocks_sql")).to_equal(false)
+        expect(_has_code_line(dc_src, "builtin_blocks_ui")).to_equal(false)
+        expect(_has_code_line(dc_src, "builtin_blocks_markdown")).to_equal(false)
