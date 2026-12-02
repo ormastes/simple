@@ -20,7 +20,12 @@
 use std.common.sdn.parser.{parse_with_issues}
 use std.common.sdn.value.{SdnValue}
 use std.common.diagnostics.span.{Span}
-use compiler.common.extension_sdk.dsl_profile_catalog.{DslProfileDescriptor, dsl_profile_by_id}
+use compiler.common.extension_sdk.dsl_profile_catalog.{
+    DslProfileDescriptor, dsl_profile_by_id,
+    dsl_profile_for_block_kind, dsl_profile_for_extension,
+    dsl_extension_for_block_kind, dsl_block_kind_for_extension,
+    dsl_block_aliases_for_extension
+}
 
 pub const DOMAIN_VERIFICATION_CONTRACT_V1: text = "simple.domain-verification/v1"
 const DOMAIN_VERIFICATION_HELPER_ABI_V2: i64 = 2
@@ -56,6 +61,62 @@ impl ResolvedAttachmentKeyV1:
             return false
         true
 
+enum DomainVerificationStageV1:
+    Syntax
+    Typing
+    Effects
+    Safety
+    Capability
+    Lowering
+
+impl DomainVerificationStageV1:
+    fn name() -> text:
+        match self:
+            case DomainVerificationStageV1.Syntax: "syntax"
+            case DomainVerificationStageV1.Typing: "typing"
+            case DomainVerificationStageV1.Effects: "effects"
+            case DomainVerificationStageV1.Safety: "safety"
+            case DomainVerificationStageV1.Capability: "capability"
+            case DomainVerificationStageV1.Lowering: "lowering"
+
+    fn order() -> i64:
+        match self:
+            case DomainVerificationStageV1.Syntax: 0
+            case DomainVerificationStageV1.Typing: 1
+            case DomainVerificationStageV1.Effects: 2
+            case DomainVerificationStageV1.Safety: 3
+            case DomainVerificationStageV1.Capability: 4
+            case DomainVerificationStageV1.Lowering: 5
+
+    fn default_diagnostic_code() -> text:
+        match self:
+            case DomainVerificationStageV1.Syntax: "DSL-V1-SYNTAX"
+            case DomainVerificationStageV1.Typing: "DSL-V1-TYPING"
+            case DomainVerificationStageV1.Effects: "DSL-V1-EFFECTS"
+            case DomainVerificationStageV1.Safety: "DSL-V1-SAFETY"
+            case DomainVerificationStageV1.Capability: "DSL-V1-CAPABILITY"
+            case DomainVerificationStageV1.Lowering: "DSL-V1-LOWERING"
+
+fn verification_stage_from_text(raw: text) -> DomainVerificationStageV1?:
+    val norm = raw.trim()
+    if norm == "syntax": return Some(DomainVerificationStageV1.Syntax)
+    if norm == "typing": return Some(DomainVerificationStageV1.Typing)
+    if norm == "effects": return Some(DomainVerificationStageV1.Effects)
+    if norm == "safety": return Some(DomainVerificationStageV1.Safety)
+    if norm == "capability": return Some(DomainVerificationStageV1.Capability)
+    if norm == "lowering": return Some(DomainVerificationStageV1.Lowering)
+    None
+
+fn all_verification_stages_v1() -> [DomainVerificationStageV1]:
+    [
+        DomainVerificationStageV1.Syntax,
+        DomainVerificationStageV1.Typing,
+        DomainVerificationStageV1.Effects,
+        DomainVerificationStageV1.Safety,
+        DomainVerificationStageV1.Capability,
+        DomainVerificationStageV1.Lowering
+    ]
+
 enum DomainVerificationRuleKindV1:
     DeclaredConstantTag
     TypedNamedFields
@@ -63,6 +124,8 @@ enum DomainVerificationRuleKindV1:
     FiniteEnum
     BoundedCount
     RequiredField
+    RequiredCapability
+    LoweringContract
 
 impl DomainVerificationRuleKindV1:
     fn name() -> text:
@@ -73,6 +136,8 @@ impl DomainVerificationRuleKindV1:
             case DomainVerificationRuleKindV1.FiniteEnum: "finite_enum"
             case DomainVerificationRuleKindV1.BoundedCount: "bounded_count"
             case DomainVerificationRuleKindV1.RequiredField: "required_field"
+            case DomainVerificationRuleKindV1.RequiredCapability: "required_capability"
+            case DomainVerificationRuleKindV1.LoweringContract: "lowering_contract"
 
 fn rule_kind_from_text(raw: text) -> DomainVerificationRuleKindV1?:
     val norm = raw.trim()
@@ -82,7 +147,31 @@ fn rule_kind_from_text(raw: text) -> DomainVerificationRuleKindV1?:
     if norm == "finite_enum": return Some(DomainVerificationRuleKindV1.FiniteEnum)
     if norm == "bounded_count": return Some(DomainVerificationRuleKindV1.BoundedCount)
     if norm == "required_field": return Some(DomainVerificationRuleKindV1.RequiredField)
+    if norm == "required_capability": return Some(DomainVerificationRuleKindV1.RequiredCapability)
+    if norm == "lowering_contract": return Some(DomainVerificationRuleKindV1.LoweringContract)
     None
+
+fn default_stage_for_rule_kind_v1(kind: DomainVerificationRuleKindV1) -> DomainVerificationStageV1:
+    match kind:
+        case DomainVerificationRuleKindV1.DeclaredConstantTag: DomainVerificationStageV1.Syntax
+        case DomainVerificationRuleKindV1.RequiredField: DomainVerificationStageV1.Syntax
+        case DomainVerificationRuleKindV1.TypedNamedFields: DomainVerificationStageV1.Typing
+        case DomainVerificationRuleKindV1.FiniteEnum: DomainVerificationStageV1.Typing
+        case DomainVerificationRuleKindV1.DeclaredCallbackContract: DomainVerificationStageV1.Effects
+        case DomainVerificationRuleKindV1.BoundedCount: DomainVerificationStageV1.Safety
+        case DomainVerificationRuleKindV1.RequiredCapability: DomainVerificationStageV1.Capability
+        case DomainVerificationRuleKindV1.LoweringContract: DomainVerificationStageV1.Lowering
+
+fn default_diagnostic_code_for_rule_kind_v1(kind: DomainVerificationRuleKindV1) -> text:
+    match kind:
+        case DomainVerificationRuleKindV1.DeclaredConstantTag: "DSL-V1-CONST-TAG"
+        case DomainVerificationRuleKindV1.TypedNamedFields: "DSL-V1-FIELD-TYPE"
+        case DomainVerificationRuleKindV1.DeclaredCallbackContract: "DSL-V1-CALLBACK"
+        case DomainVerificationRuleKindV1.FiniteEnum: "DSL-V1-ENUM"
+        case DomainVerificationRuleKindV1.BoundedCount: "DSL-V1-COUNT"
+        case DomainVerificationRuleKindV1.RequiredField: "DSL-V1-REQUIRED"
+        case DomainVerificationRuleKindV1.RequiredCapability: "DSL-V1-CAPABILITY"
+        case DomainVerificationRuleKindV1.LoweringContract: "DSL-V1-LOWERING"
 
 struct DomainVerificationRuleV1:
     rule_id: text
@@ -95,6 +184,18 @@ struct DomainVerificationRuleV1:
     required: bool
     callback_param: text
     message: text
+    stage: text = ""
+    diagnostic_code: text = ""
+
+struct DomainVerifierRuleDescriptorV1:
+    rule_id: text
+    stage: DomainVerificationStageV1
+    stage_name: text
+    kind: DomainVerificationRuleKindV1
+    kind_name: text
+    diagnostic_code: text
+    required: bool
+    summary: text
 
 struct DomainVerificationSpecV1:
     contract_version: text
@@ -112,6 +213,7 @@ struct DomainVerificationDiagnosticV1:
     attachment_symbol: text
     message: text
     span: Span
+    stage: text = ""
 
 struct DomainVerificationInputV1:
     resolved_module: text
@@ -127,6 +229,9 @@ struct DomainVerificationInputV1:
     callback_executed: bool
     callback_param_name: text
     span: Span
+    granted_capabilities: [text] = []
+    lowering_target: text = ""
+    available_lowerings: [text] = []
 
 struct DomainVerificationResultV1:
     matched: bool
@@ -139,6 +244,7 @@ struct VerificationHelperDescriptorV2:
     abi_version: i64
     supports_batch: bool
     is_mandatory: bool
+    supported_stages: [text] = []
 
 struct VerificationSessionV2:
     session_id: text
@@ -186,8 +292,71 @@ fn _dv_diag(code: text, rule_id: text, profile_id: text, sym: text, msg: text, s
         profile_id: profile_id,
         attachment_symbol: sym,
         message: msg,
-        span: span
+        span: span,
+        stage: ""
     )
+
+fn _dv_diag_staged(code: text, rule_id: text, profile_id: text, sym: text, msg: text, span: Span, stage: text) -> DomainVerificationDiagnosticV1:
+    DomainVerificationDiagnosticV1(
+        code: code,
+        rule_id: rule_id,
+        profile_id: profile_id,
+        attachment_symbol: sym,
+        message: msg,
+        span: span,
+        stage: stage
+    )
+
+fn effective_rule_stage_v1(rule: DomainVerificationRuleV1) -> DomainVerificationStageV1:
+    if rule.stage.trim() != "":
+        match verification_stage_from_text(rule.stage):
+            case Some(st): return st
+            case None: pass
+    default_stage_for_rule_kind_v1(rule.kind)
+
+fn effective_rule_diagnostic_code_v1(rule: DomainVerificationRuleV1) -> text:
+    if rule.diagnostic_code.trim() != "":
+        return rule.diagnostic_code.trim()
+    default_diagnostic_code_for_rule_kind_v1(rule.kind)
+
+fn describe_v1_rule(rule: DomainVerificationRuleV1) -> DomainVerifierRuleDescriptorV1:
+    val st = effective_rule_stage_v1(rule)
+    val code = effective_rule_diagnostic_code_v1(rule)
+    val summary = if rule.message != "": rule.message else: rule.kind.name() + " check at stage '" + st.name() + "'"
+    DomainVerifierRuleDescriptorV1(
+        rule_id: rule.rule_id,
+        stage: st,
+        stage_name: st.name(),
+        kind: rule.kind,
+        kind_name: rule.kind.name(),
+        diagnostic_code: code,
+        required: rule.required,
+        summary: summary
+    )
+
+fn _descriptor_comes_before(lhs: DomainVerifierRuleDescriptorV1, rhs: DomainVerifierRuleDescriptorV1) -> bool:
+    val lo = lhs.stage.order()
+    val ro = rhs.stage.order()
+    if lo != ro:
+        return lo < ro
+    lhs.rule_id < rhs.rule_id
+
+fn describe_v1_rule_descriptors(spec: DomainVerificationSpecV1) -> [DomainVerifierRuleDescriptorV1]:
+    """Return deterministic rule descriptors ordered by pipeline stage then rule_id."""
+    var out: [DomainVerifierRuleDescriptorV1] = []
+    for rule in spec.rules:
+        val item = describe_v1_rule(rule)
+        var inserted = false
+        var next: [DomainVerifierRuleDescriptorV1] = []
+        for existing in out:
+            if not inserted and _descriptor_comes_before(item, existing):
+                next.push(item)
+                inserted = true
+            next.push(existing)
+        if not inserted:
+            next.push(item)
+        out = next
+    out
 
 fn _dv_list_contains(items: [text], target: text) -> bool:
     for item in items:
@@ -300,6 +469,13 @@ fn load_domain_verification_v1_from_sdn(sdn_source: text) -> Result<DomainVerifi
                                     val max_c = _sdn_i64(rd, "max_count", 256)
                                     if min_c < 0 or max_c < min_c:
                                         return Err(_dv_diag("DSL-04", rule_id, profile_id, att_sym, "invalid bounded_count bounds", empty_span))
+                                    val stage_raw = _sdn_str(rd, "stage", "")
+                                    if stage_raw.trim() != "":
+                                        match verification_stage_from_text(stage_raw):
+                                            case Some(_): pass
+                                            case None:
+                                                return Err(_dv_diag("DSL-04", rule_id, profile_id, att_sym, "unknown V1 verifier stage '" + stage_raw + "'", empty_span))
+                                    val explicit_code = _sdn_str(rd, "diagnostic_code", _sdn_str(rd, "code", ""))
                                     parsed_rules.push(DomainVerificationRuleV1(
                                         rule_id: rule_id,
                                         kind: kind,
@@ -310,7 +486,9 @@ fn load_domain_verification_v1_from_sdn(sdn_source: text) -> Result<DomainVerifi
                                         max_count: max_c,
                                         required: _sdn_bool(rd, "required", true),
                                         callback_param: _sdn_str(rd, "callback_param", ""),
-                                        message: _sdn_str(rd, "message", "")
+                                        message: _sdn_str(rd, "message", ""),
+                                        stage: stage_raw.trim(),
+                                        diagnostic_code: explicit_code.trim()
                                     ))
                                 case None:
                                     return Err(_dv_diag("DSL-04", rule_id, profile_id, att_sym, "rule entry must be a mapping", empty_span))
@@ -348,39 +526,42 @@ fn evaluate_domain_verification_v1(
     val sym = spec.attachment.canonical_id()
 
     if input.callback_executed:
-        diags.push(_dv_diag(
+        diags.push(_dv_diag_staged(
             "CORE-10",
             "callback-no-exec",
             spec.profile_id,
             sym,
             "frontend verifier must inspect callbacks symbolically without executing user callbacks",
-            input.span
+            input.span,
+            "effects"
         ))
 
     for rule in spec.rules:
+        val rule_stage = effective_rule_stage_v1(rule).name()
+        val rule_code = effective_rule_diagnostic_code_v1(rule)
         match rule.kind:
             case DomainVerificationRuleKindV1.DeclaredConstantTag:
                 if not input.tag_is_constant or input.tag_value.trim() == "":
                     val msg = if rule.message != "": rule.message else: "domain tag must be a declared compile-time constant"
-                    diags.push(_dv_diag("DSL-V1-CONST-TAG", rule.rule_id, spec.profile_id, sym, msg, input.span))
+                    diags.push(_dv_diag_staged(rule_code, rule.rule_id, spec.profile_id, sym, msg, input.span, rule_stage))
                 elif not rule.allowed_values.is_empty() and not _dv_list_contains(rule.allowed_values, input.tag_value):
                     val msg = if rule.message != "": rule.message else: "undeclared constant tag '" + input.tag_value + "'"
-                    diags.push(_dv_diag("DSL-V1-CONST-TAG", rule.rule_id, spec.profile_id, sym, msg, input.span))
+                    diags.push(_dv_diag_staged(rule_code, rule.rule_id, spec.profile_id, sym, msg, input.span, rule_stage))
 
             case DomainVerificationRuleKindV1.TypedNamedFields:
                 if rule.target_field != "" and input.field_types.contains_key(rule.target_field):
                     val actual_ty = input.field_types[rule.target_field]
                     if rule.expected_type != "" and actual_ty != rule.expected_type:
                         val msg = if rule.message != "": rule.message else: "field '" + rule.target_field + "' expects type '" + rule.expected_type + "' but got '" + actual_ty + "'"
-                        diags.push(_dv_diag("DSL-V1-FIELD-TYPE", rule.rule_id, spec.profile_id, sym, msg, input.span))
+                        diags.push(_dv_diag_staged(rule_code, rule.rule_id, spec.profile_id, sym, msg, input.span, rule_stage))
 
             case DomainVerificationRuleKindV1.DeclaredCallbackContract:
                 if rule.required and not input.has_callback:
                     val msg = if rule.message != "": rule.message else: "missing required declared callback contract"
-                    diags.push(_dv_diag("DSL-V1-CALLBACK", rule.rule_id, spec.profile_id, sym, msg, input.span))
+                    diags.push(_dv_diag_staged(rule_code, rule.rule_id, spec.profile_id, sym, msg, input.span, rule_stage))
                 elif input.has_callback and rule.callback_param != "" and input.callback_param_name != rule.callback_param:
                     val msg = if rule.message != "": rule.message else: "callback parameter must declare contract binding '" + rule.callback_param + "'"
-                    diags.push(_dv_diag("DSL-V1-CALLBACK", rule.rule_id, spec.profile_id, sym, msg, input.span))
+                    diags.push(_dv_diag_staged(rule_code, rule.rule_id, spec.profile_id, sym, msg, input.span, rule_stage))
 
             case DomainVerificationRuleKindV1.FiniteEnum:
                 val field_val = if rule.target_field == "":
@@ -391,17 +572,39 @@ fn evaluate_domain_verification_v1(
                     ""
                 if field_val != "" and not _dv_list_contains(rule.allowed_values, field_val):
                     val msg = if rule.message != "": rule.message else: "value '" + field_val + "' is outside finite enum domain"
-                    diags.push(_dv_diag("DSL-V1-ENUM", rule.rule_id, spec.profile_id, sym, msg, input.span))
+                    diags.push(_dv_diag_staged(rule_code, rule.rule_id, spec.profile_id, sym, msg, input.span, rule_stage))
 
             case DomainVerificationRuleKindV1.BoundedCount:
                 if input.item_count < rule.min_count or input.item_count > rule.max_count:
                     val msg = if rule.message != "": rule.message else: "item count {input.item_count} outside [{rule.min_count}, {rule.max_count}]"
-                    diags.push(_dv_diag("DSL-V1-COUNT", rule.rule_id, spec.profile_id, sym, msg, input.span))
+                    diags.push(_dv_diag_staged(rule_code, rule.rule_id, spec.profile_id, sym, msg, input.span, rule_stage))
 
             case DomainVerificationRuleKindV1.RequiredField:
                 if rule.required and rule.target_field != "" and not input.fields.contains_key(rule.target_field):
                     val msg = if rule.message != "": rule.message else: "missing required field '" + rule.target_field + "'"
-                    diags.push(_dv_diag("DSL-V1-REQUIRED", rule.rule_id, spec.profile_id, sym, msg, input.span))
+                    diags.push(_dv_diag_staged(rule_code, rule.rule_id, spec.profile_id, sym, msg, input.span, rule_stage))
+
+            case DomainVerificationRuleKindV1.RequiredCapability:
+                if not rule.allowed_values.is_empty():
+                    for req_cap in rule.allowed_values:
+                        if not _dv_list_contains(input.granted_capabilities, req_cap):
+                            val msg = if rule.message != "": rule.message else: "missing required capability '" + req_cap + "'"
+                            diags.push(_dv_diag_staged(rule_code, rule.rule_id, spec.profile_id, sym, msg, input.span, rule_stage))
+                elif rule.required and rule.target_field != "" and not _dv_list_contains(input.granted_capabilities, rule.target_field):
+                    val msg = if rule.message != "": rule.message else: "missing required capability '" + rule.target_field + "'"
+                    diags.push(_dv_diag_staged(rule_code, rule.rule_id, spec.profile_id, sym, msg, input.span, rule_stage))
+
+            case DomainVerificationRuleKindV1.LoweringContract:
+                if not rule.allowed_values.is_empty():
+                    if input.lowering_target == "" and rule.required:
+                        val msg = if rule.message != "": rule.message else: "missing required lowering target"
+                        diags.push(_dv_diag_staged(rule_code, rule.rule_id, spec.profile_id, sym, msg, input.span, rule_stage))
+                    elif input.lowering_target != "" and not _dv_list_contains(rule.allowed_values, input.lowering_target):
+                        val msg = if rule.message != "": rule.message else: "unsupported lowering target '" + input.lowering_target + "'"
+                        diags.push(_dv_diag_staged(rule_code, rule.rule_id, spec.profile_id, sym, msg, input.span, rule_stage))
+                if rule.target_field != "" and not _dv_list_contains(input.available_lowerings, rule.target_field):
+                    val msg = if rule.message != "": rule.message else: "missing required lowering operation '" + rule.target_field + "'"
+                    diags.push(_dv_diag_staged(rule_code, rule.rule_id, spec.profile_id, sym, msg, input.span, rule_stage))
 
     DomainVerificationResultV1(
         matched: true,
@@ -456,6 +659,18 @@ fn verify_helper_contract_compatibility_v2(
                     "DSL-04: expected mandatory helper '" + spec.mandatory_helper_id + "' but got '" + desc.helper_id + "'",
                     empty_span
                 ))
+            for st_name in desc.supported_stages:
+                match verification_stage_from_text(st_name):
+                    case Some(_): pass
+                    case None:
+                        return Err(_dv_diag(
+                            "DSL-04",
+                            "helper-stage",
+                            spec.profile_id,
+                            sym,
+                            "DSL-04: helper '" + desc.helper_id + "' declared unknown verifier stage '" + st_name + "'",
+                            empty_span
+                        ))
             Ok(Some(helper))
 
 fn run_domain_verification_session_v2(
@@ -498,13 +713,115 @@ fn validate_spec_against_profile_catalog_v1(spec: DomainVerificationSpecV1) -> R
         case None:
             Err(_dv_diag("DSL-04", "profile", spec.profile_id, spec.attachment.canonical_id(), "undeclared profile_id '" + spec.profile_id + "' in dsl_profile_catalog", empty_span))
 
+struct DomainProfileVerificationContractV1:
+    profile_id: text
+    owner_module: text
+    block_kind: text
+    block_aliases: [text]
+    file_extension: text
+    is_core_builtin: bool
+    verification_contract: text
+    mandatory_helper_id: text
+    stages: [text]
+    rule_descriptors: [DomainVerifierRuleDescriptorV1]
+
+fn _collect_contract_stages(descriptors: [DomainVerifierRuleDescriptorV1]) -> [text]:
+    if descriptors.is_empty():
+        var defaults: [text] = []
+        for st in all_verification_stages_v1():
+            defaults.push(st.name())
+        return defaults
+    var stages: [text] = []
+    for desc in descriptors:
+        if not _dv_list_contains(stages, desc.stage_name):
+            stages.push(desc.stage_name)
+    stages
+
+fn _contract_from_descriptor_v1(
+    desc: DslProfileDescriptor,
+    spec_opt: DomainVerificationSpecV1?
+) -> Result<DomainProfileVerificationContractV1, DomainVerificationDiagnosticV1>:
+    val empty_span = Span.empty()
+    var rule_descs: [DomainVerifierRuleDescriptorV1] = []
+    var contract_ver = desc.verification_contract
+    var helper_id = desc.mandatory_helper_id
+    match spec_opt:
+        case Some(spec):
+            if spec.contract_version != DOMAIN_VERIFICATION_CONTRACT_V1:
+                return Err(_dv_diag("DSL-04", "contract", desc.profile_id, spec.attachment.canonical_id(), "invalid verification contract version", empty_span))
+            if spec.profile_id != desc.profile_id:
+                return Err(_dv_diag("DSL-04", "profile", desc.profile_id, spec.attachment.canonical_id(), "spec profile_id '" + spec.profile_id + "' does not match '" + desc.profile_id + "'", empty_span))
+            rule_descs = describe_v1_rule_descriptors(spec)
+            contract_ver = spec.contract_version
+            if spec.mandatory_helper_id != "":
+                helper_id = spec.mandatory_helper_id
+        case None:
+            pass
+    val block_kind = if desc.canonical_block_kind != "": desc.canonical_block_kind elif desc.inline_aliases.len() > 0: desc.inline_aliases[0] else: ""
+    val file_ext = if desc.canonical_file_ext != "": "." + desc.canonical_file_ext elif desc.file_extensions.len() > 0: "." + desc.file_extensions[0] else: ""
+    val aliases = if file_ext != "": dsl_block_aliases_for_extension(file_ext) else: desc.inline_aliases
+    Ok(DomainProfileVerificationContractV1(
+        profile_id: desc.profile_id,
+        owner_module: desc.owner_module,
+        block_kind: block_kind,
+        block_aliases: aliases,
+        file_extension: file_ext,
+        is_core_builtin: desc.is_core_builtin,
+        verification_contract: contract_ver,
+        mandatory_helper_id: helper_id,
+        stages: _collect_contract_stages(rule_descs),
+        rule_descriptors: rule_descs
+    ))
+
+fn build_profile_verification_contract_v1(
+    profile_id: text,
+    spec_opt: DomainVerificationSpecV1?
+) -> Result<DomainProfileVerificationContractV1, DomainVerificationDiagnosticV1>:
+    val empty_span = Span.empty()
+    match dsl_profile_by_id(profile_id):
+        case Some(desc):
+            _contract_from_descriptor_v1(desc, spec_opt)
+        case None:
+            Err(_dv_diag("DSL-04", "profile", profile_id, "", "undeclared profile_id '" + profile_id + "' in dsl_profile_catalog", empty_span))
+
+fn resolve_verification_contract_for_extension_v1(ext: text) -> Result<DomainProfileVerificationContractV1, DomainVerificationDiagnosticV1>:
+    val empty_span = Span.empty()
+    match dsl_profile_for_extension(ext):
+        case Some(desc):
+            _contract_from_descriptor_v1(desc, None)
+        case None:
+            Err(_dv_diag("DSL-04", "extension", "", ext, "unregistered file extension '" + ext + "' in dsl_profile_catalog", empty_span))
+
+fn resolve_verification_contract_for_block_kind_v1(kind: text) -> Result<DomainProfileVerificationContractV1, DomainVerificationDiagnosticV1>:
+    val empty_span = Span.empty()
+    match dsl_profile_for_block_kind(kind):
+        case Some(desc):
+            _contract_from_descriptor_v1(desc, None)
+        case None:
+            Err(_dv_diag("DSL-04", "block-kind", "", kind, "unregistered alias{} block kind '" + kind + "' in dsl_profile_catalog", empty_span))
+
+fn verification_block_extension_round_trip_v1(kind: text) -> (text, text):
+    val ext = dsl_extension_for_block_kind(kind)
+    val rt_kind = if ext != "": dsl_block_kind_for_extension(ext) else: ""
+    (ext, rt_kind)
+
 export DOMAIN_VERIFICATION_CONTRACT_V1, DOMAIN_VERIFICATION_HELPER_ABI_V2
 export domain_verification_contract_v1, domain_verification_helper_abi_v2
+export DomainVerificationStageV1, verification_stage_from_text, all_verification_stages_v1
 export ResolvedAttachmentKeyV1, DomainVerificationRuleKindV1, rule_kind_from_text
-export DomainVerificationRuleV1, DomainVerificationSpecV1, DomainVerificationDiagnosticV1
+export default_stage_for_rule_kind_v1, default_diagnostic_code_for_rule_kind_v1
+export DomainVerificationRuleV1, DomainVerifierRuleDescriptorV1
+export effective_rule_stage_v1, effective_rule_diagnostic_code_v1
+export describe_v1_rule, describe_v1_rule_descriptors
+export DomainVerificationSpecV1, DomainVerificationDiagnosticV1
 export DomainVerificationInputV1, DomainVerificationResultV1
 export VerificationHelperDescriptorV2, VerificationSessionV2, VerificationBatchItemV2, VerificationBatchReportV2
 export DomainVerificationHelperV2
+export DomainProfileVerificationContractV1
 export load_domain_verification_v1_from_sdn, evaluate_domain_verification_v1
 export verify_helper_contract_compatibility_v2, run_domain_verification_session_v2
 export validate_spec_against_profile_catalog_v1
+export build_profile_verification_contract_v1
+export resolve_verification_contract_for_extension_v1
+export resolve_verification_contract_for_block_kind_v1
+export verification_block_extension_round_trip_v1
