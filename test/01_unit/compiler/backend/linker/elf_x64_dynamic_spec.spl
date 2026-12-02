@@ -17,10 +17,11 @@
 # @cover src/compiler/70.backend/linker/elf/reloc_scan.spl
 
 use compiler.backend.linker.elf.elf_static_link.{
-    elf_link, elf_link_structural, ElfLinkRequest,
+    elf_link, elf_link_structural, elf_link_with_operations, ElfLinkRequest,
     ELF_LINK_STATIC_EXEC, ELF_LINK_DYNAMIC_EXEC, ELF_LINK_DYNAMIC_PIE
 }
 use compiler.backend.linker.reloc_engine.{RelocArch}
+use compiler.backend.linker.elf.elf_operation_bindings.{elf_builtin_file_operations_v1}
 use compiler.backend.linker.elf.shared_object.{
     elf_parse_shared, elf_shared_effective_soname, elf_shared_symbol_visible,
     elf_shared_symbol_binding_linkable}
@@ -254,6 +255,82 @@ describe "elf_link - x86_64 dynamic gate":
         expect(dyn_tag_count(b, DT_NEEDED)).to_equal(1)
         expect(cstr(b, sec_off(b, ".dynstr") + dyn_tag(b, DT_NEEDED))).to_equal(
             "libadd_x64.so")
+
+    it "does not read optional system math when explicit providers satisfy live imports":
+        # Structural operations have no byte source, so any attempted optional
+        # read fails. Explicit constructor-only DSOs are retained.
+        val b = elf_link_structural(ElfLinkRequest(
+            objects: [load_path("{FIX}/pic_start_x64.o")], archives: [],
+            shared: [file_read_bytes("{FIX}/libadd_x64.so.1"),
+                file_read_bytes("{FIX}/libctor_x64.so.1")], entry: "_start",
+            target: RelocArch.X86_64, mode: ELF_LINK_DYNAMIC_EXEC,
+            interp: INTERP, optional_system_math: "not-a-real-dso")).unwrap()
+        expect(dyn_tag_count(b, DT_NEEDED)).to_equal(2)
+
+    it "admits an optional provider only for a live unresolved symbol after explicit libraries":
+        # The synthetic libadd stands in for system libm. libctor is explicit
+        # and must remain in DT_NEEDED even though its exports are unused.
+        val ops = elf_builtin_file_operations_v1().unwrap()
+        val linked = elf_link_with_operations(ElfLinkRequest(
+            objects: [load_path("{FIX}/pic_start_x64.o")], archives: [],
+            shared: [file_read_bytes("{FIX}/libctor_x64.so.1")], entry: "_start",
+            target: RelocArch.X86_64, mode: ELF_LINK_DYNAMIC_EXEC,
+            interp: INTERP, optional_system_math: "{FIX}/libadd_x64.so.1"),
+            false, [], ops).unwrap()
+        var b: [i64] = []
+        for byte in linked.image: b.push(byte as i64)
+        expect(dyn_tag_count(b, DT_NEEDED)).to_equal(2)
+        val first = dyn_tag_entry(b, DT_NEEDED)
+        expect(cstr(b, sec_off(b, ".dynstr") + rd64(b, first + 8))).to_equal("libctor_x64.so.1")
+        expect(rd64(b, first + 16)).to_equal(DT_NEEDED)
+        expect(cstr(b, sec_off(b, ".dynstr") + rd64(b, first + 24))).to_equal("libadd_x64.so")
+
+    it "keeps the unresolved error if the optional provider does not export the symbol":
+        val ops = elf_builtin_file_operations_v1().unwrap()
+        val linked = elf_link_with_operations(ElfLinkRequest(
+            objects: [load_path("{FIX}/pic_start_x64.o")], archives: [],
+            shared: [], entry: "_start", target: RelocArch.X86_64,
+            mode: ELF_LINK_DYNAMIC_EXEC, interp: INTERP,
+            optional_system_math: "{FIX}/libtls_x64.so.1"), false, [], ops)
+        expect(linked.is_err()).to_equal(true)
+        expect(linked.unwrap_err()).to_contain("add_val")
+
+    it "does not read optional math for a dead strong undefined relocation":
+        val b = elf_link_structural(ElfLinkRequest(
+            objects: [load_path("{FIX}/gc_sections_x64.o")], archives: [],
+            shared: [], entry: "_start", target: RelocArch.X86_64,
+            mode: ELF_LINK_DYNAMIC_EXEC, interp: INTERP,
+            optional_system_math: "not-a-real-dso")).unwrap()
+        expect(dyn_tag_count(b, DT_NEEDED)).to_equal(0)
+
+    it "does not read optional math for a weak-only undefined relocation":
+        # Make the existing add_val import weak in a copy of its ELF symbol
+        # table. The structural lane has no byte-source operation; any read
+        # of the intentionally nonexistent optional DSO must fail.
+        var obj = load_path("{FIX}/pic_start_x64.o")
+        val symtab = sec_off(obj, ".symtab")
+        val end = symtab + sec_size(obj, ".symtab")
+        val strtab = sec_off(obj, ".strtab")
+        var pos = symtab
+        var replaced = false
+        while pos < end:
+            if cstr(obj, strtab + rd32(obj, pos)) == "add_val":
+                obj[pos + 4] = (obj[pos + 4] & 15) | 32
+                replaced = true
+            pos = pos + 24
+        expect(replaced).to_equal(true)
+        val b = elf_link_structural(ElfLinkRequest(
+            objects: [obj], archives: [], shared: [], entry: "_start",
+            target: RelocArch.X86_64, mode: ELF_LINK_DYNAMIC_EXEC,
+            interp: INTERP, optional_system_math: "not-a-real-dso")).unwrap()
+        expect(dyn_tag_count(b, DT_NEEDED)).to_equal(0)
+    it "rejects an optional system DSO path on a static image":
+        val linked = elf_link(ElfLinkRequest(objects: [], archives: [],
+            shared: [], entry: "_start", target: RelocArch.X86_64,
+            mode: ELF_LINK_STATIC_EXEC, interp: "",
+            optional_system_math: "not-a-real-dso"))
+        expect(linked.is_err()).to_equal(true)
+        expect(linked.unwrap_err()).to_contain("optional system math library")
 
     it "emits only the selected dynamic symbol hash table":
         val gnu = elf_link_structural(ElfLinkRequest(

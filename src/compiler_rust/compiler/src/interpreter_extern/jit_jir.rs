@@ -1498,10 +1498,23 @@ impl FunctionLowering<'_> {
         block
     }
 
+    /// Load a register and explicitly widen narrow `i32` operands to 64 bits
+    /// before `BinOp::Div`/`BinOp::Mod`/`BinOp::Eq` so `compile_binop`'s
+    /// `coerce_binop_operands` never zero-extends a signed `i32`.
+    fn load_widened_int(&mut self, reg: u32, ty: TypeId) -> VReg {
+        let val = self.load_as(reg, ty);
+        match ty {
+            TypeId::I32 => self.cast(val, TypeId::I32, TypeId::I64),
+            TypeId::U32 => self.cast(val, TypeId::U32, TypeId::U64),
+            _ => val,
+        }
+    }
+
     /// Branch to the trap block for `code` when `reg == value`; lowering
     /// continues in the fall-through block.
     fn trap_if_equal(&mut self, reg: u32, value: i64, code: i64) {
-        let operand = self.load(reg);
+        let ty = mir_type(self.reg_types[reg as usize]);
+        let operand = self.load_widened_int(reg, ty);
         let constant = self.const_int(value);
         let cond = self.binop(BinOp::Eq, operand, constant);
         let trap = self.trap_block(code);
@@ -1578,7 +1591,7 @@ impl FunctionLowering<'_> {
         }
         if op == OP_DIV_S {
             // MIN / -1 has no signed quotient: trap instead of wrapping.
-            let divisor = self.load(b);
+            let divisor = self.load_widened_int(b, operand_type);
             let minus_one = self.const_int(-1);
             let is_minus_one = self.binop(BinOp::Eq, divisor, minus_one);
             let check_min = self.func.new_block();
@@ -1589,7 +1602,7 @@ impl FunctionLowering<'_> {
                 else_block: divide,
             });
             self.current = check_min;
-            let dividend = self.load(a);
+            let dividend = self.load_widened_int(a, operand_type);
             let min = self.const_int(if is_i32 { i64::from(i32::MIN) } else { i64::MIN });
             let is_min = self.binop(BinOp::Eq, dividend, min);
             let trap = self.trap_block(TRAP_INT_OVERFLOW);
@@ -1603,7 +1616,7 @@ impl FunctionLowering<'_> {
         if op == OP_REM_S {
             // x % -1 is 0 for every x, and MIN % -1 faults a raw x86_64
             // `idiv`: answer it here rather than rely on the backend's select.
-            let divisor = self.load(b);
+            let divisor = self.load_widened_int(b, operand_type);
             let minus_one = self.const_int(-1);
             let is_minus_one = self.binop(BinOp::Eq, divisor, minus_one);
             let zero_block = self.func.new_block();
@@ -1619,16 +1632,25 @@ impl FunctionLowering<'_> {
             self.store(dst, zero);
             self.terminate(Terminator::Jump(join));
             self.current = remainder;
-            let left = self.load_as(a, operand_type);
-            let right = self.load_as(b, operand_type);
+            let left = self.load_widened_int(a, operand_type);
+            let right = self.load_widened_int(b, operand_type);
             let result = self.binop(BinOp::Mod, left, right);
             self.store(dst, result);
             self.terminate(Terminator::Jump(join));
             self.current = join;
             return;
         }
-        let left = self.load_as(a, operand_type);
-        let mut right = self.load_as(b, operand_type);
+        let div_or_rem = matches!(op, OP_DIV_S | OP_DIV_U | OP_REM_S | OP_REM_U);
+        let left = if div_or_rem {
+            self.load_widened_int(a, operand_type)
+        } else {
+            self.load_as(a, operand_type)
+        };
+        let mut right = if div_or_rem {
+            self.load_widened_int(b, operand_type)
+        } else {
+            self.load_as(b, operand_type)
+        };
         if matches!(op, OP_SHL | OP_SHR_S | OP_SHR_U) {
             let mask = self.const_int(if is_i32 { 31 } else { 63 });
             right = self.binop(BinOp::BitAnd, right, mask);
