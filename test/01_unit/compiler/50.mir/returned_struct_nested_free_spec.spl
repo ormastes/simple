@@ -27,7 +27,7 @@ use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir.mir_instructions.*
 
-val NESTED_FREE_SOURCE = "struct Inner:\n    v: i64\n\nstruct Memo:\n    content: text\n    length: i64\n    inner: Inner\n\nclass Cell:\n    n: i64\n\nclass CMemo:\n    n: i64\n    inner: Inner\n\nval G_INNER = Inner(v: 7)\n\nvar STASH_INNER: [Inner] = []\n\nfn make(n: i64) -> Memo:\n    Memo(content: \"m\", length: n, inner: Inner(v: n))\n\nfn relay(x: Memo) -> Memo:\n    x\n\nfn make_from_param(i: Inner) -> Memo:\n    Memo(content: \"p\", length: 1, inner: i)\n\nfn make_from_global() -> Memo:\n    Memo(content: \"g\", length: 1, inner: G_INNER)\n\nfn make_from_local(n: i64) -> Memo:\n    val i = Inner(v: n)\n    Memo(content: \"l\", length: n, inner: i)\n\nfn make_shared(n: i64) -> Memo:\n    val i = Inner(v: n)\n    STASH_INNER.push(i)\n    Memo(content: \"s\", length: n, inner: i)\n\nfn make_class(n: i64) -> CMemo:\n    CMemo(n: n, inner: Inner(v: n))\n\nfn drop_make() -> i64:\n    make(1)\n    0\n\nfn drop_relay(m: Memo) -> i64:\n    relay(m)\n    0\n\nfn drop_from_param(i: Inner) -> i64:\n    make_from_param(i)\n    0\n\nfn drop_from_global() -> i64:\n    make_from_global()\n    0\n\nfn drop_from_local() -> i64:\n    make_from_local(1)\n    0\n\nfn drop_shared() -> i64:\n    make_shared(1)\n    0\n\nfn read_scalar() -> i64:\n    val r = make(2)\n    r.inner.v + r.length\n\nfn inner_returned() -> Inner:\n    val r = make(3)\n    r.inner\n\nfn inner_stored() -> i64:\n    val r = make(4)\n    val k = r.inner\n    STASH_INNER.push(k)\n    0\n\nfn inner_passed() -> i64:\n    val r = make(5)\n    take_inner(r.inner)\n\nfn take_inner(i: Inner) -> i64:\n    STASH_INNER.push(i)\n    i.v\n\nfn two_outers_one_inner(i: Inner) -> i64:\n    make_from_param(i)\n    make_from_param(i)\n    0\n\nfn drop_class() -> i64:\n    make_class(1)\n    0\n"
+val NESTED_FREE_SOURCE = "struct Inner:\n    v: i64\n\nstruct Memo:\n    content: text\n    length: i64\n    inner: Inner\n\nclass Cell:\n    n: i64\n\nclass CMemo:\n    n: i64\n    inner: Inner\n\nval G_INNER = Inner(v: 7)\n\nvar STASH_INNER: [Inner] = []\n\nfn make(n: i64) -> Memo:\n    Memo(content: \"m\", length: n, inner: Inner(v: n))\n\nfn relay(x: Memo) -> Memo:\n    x\n\nfn relay_leak(x: Memo) -> Memo:\n    STASH_INNER.push(x.inner)\n    x\n\nfn relay_reslot(x: Memo) -> Memo:\n    val k = x.inner\n    STASH_INNER.push(k)\n    x\n\nfn drop_relay_leak(m: Memo) -> i64:\n    relay_leak(m)\n    0\n\nfn drop_relay_reslot(m: Memo) -> i64:\n    relay_reslot(m)\n    0\n\nfn make_from_param(i: Inner) -> Memo:\n    Memo(content: \"p\", length: 1, inner: i)\n\nfn make_from_global() -> Memo:\n    Memo(content: \"g\", length: 1, inner: G_INNER)\n\nfn make_from_local(n: i64) -> Memo:\n    val i = Inner(v: n)\n    Memo(content: \"l\", length: n, inner: i)\n\nfn make_shared(n: i64) -> Memo:\n    val i = Inner(v: n)\n    STASH_INNER.push(i)\n    Memo(content: \"s\", length: n, inner: i)\n\nfn make_class(n: i64) -> CMemo:\n    CMemo(n: n, inner: Inner(v: n))\n\nfn drop_make() -> i64:\n    make(1)\n    0\n\nfn drop_relay(m: Memo) -> i64:\n    relay(m)\n    0\n\nfn drop_from_param(i: Inner) -> i64:\n    make_from_param(i)\n    0\n\nfn drop_from_global() -> i64:\n    make_from_global()\n    0\n\nfn drop_from_local() -> i64:\n    make_from_local(1)\n    0\n\nfn drop_shared() -> i64:\n    make_shared(1)\n    0\n\nfn read_scalar() -> i64:\n    val r = make(2)\n    r.inner.v + r.length\n\nfn inner_returned() -> Inner:\n    val r = make(3)\n    r.inner\n\nfn inner_stored() -> i64:\n    val r = make(4)\n    val k = r.inner\n    STASH_INNER.push(k)\n    0\n\nfn inner_passed() -> i64:\n    val r = make(5)\n    take_inner(r.inner)\n\nfn take_inner(i: Inner) -> i64:\n    STASH_INNER.push(i)\n    i.v\n\nfn two_outers_one_inner(i: Inner) -> i64:\n    make_from_param(i)\n    make_from_param(i)\n    0\n\nfn drop_class() -> i64:\n    make_class(1)\n    0\n"
 
 fn lower_source_to_mir(src: text, enabled: bool) -> MirModule:
     val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
@@ -94,7 +94,14 @@ describe "inline-literal inner free of a dropped fresh struct":
     it "keeps two outers sharing one inner at outer-only frees":
         expect(rt_free_calls_in(nested_free_mir(), "two_outers_one_inner") <= 2).to_equal(true)
 
-    it "never frees a class outer and keeps relay at outer-only":
+    it "never frees a class outer":
+        expect(rt_free_calls_in(nested_free_mir(), "drop_class")).to_equal(0)
+
+    it "frees outer + deep-copied inner of a dropped relay result":
+        # relay returns its kept entry copy; the copy's inner is a block of its own.
+        expect(rt_free_calls_in(nested_free_mir(), "drop_relay")).to_equal(2)
+
+    it "never frees the inner of a relay whose param inner is read out":
         val mir = nested_free_mir()
-        expect(rt_free_calls_in(mir, "drop_class")).to_equal(0)
-        expect(rt_free_calls_in(mir, "drop_relay") <= 1).to_equal(true)
+        expect(rt_free_calls_in(mir, "drop_relay_leak") <= 1).to_equal(true)
+        expect(rt_free_calls_in(mir, "drop_relay_reslot") <= 1).to_equal(true)
