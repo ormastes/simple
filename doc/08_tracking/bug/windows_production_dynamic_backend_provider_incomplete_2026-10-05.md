@@ -36,6 +36,7 @@ execution was not available in this Windows run. Items 2–5 remain open.
    make these operations execute. The Rust interpreter extern at
    `src/compiler_rust/compiler/src/interpreter_extern/wsffi.rs:254` also returns
    status 102 on non-Unix; it is not an alternate Windows implementation.
+   - **Update 2026-12-02 (`#13777` + `#13811` merged onto `release/1.0.0`):** `spl_backend_plugin_describe_v1` (`#13777`) and `spl_backend_plugin_run_v1` (`#13811`) in `wsffi.rs` are now enabled for `#[cfg(any(unix, windows))]` using `open_backend_library`/`lookup_backend_symbol`/`close_backend_library`, and `_dynlib_lifetime_gate_v1` in `src/lib/nogc_sync_mut/sffi/dynlib_lifetime_owner_v1.spl` was repaired (`#13811`). Rebuilt Windows seed (`845c6d58184`) passes `wsffi` 12/12 (clean `PATH` without `CC`), `dynamic_real_descriptor_spec.spl` 2/2, `dynamic_aot_admitted_parity_spec.spl` 3/3, and `dynamic_loader_spec.spl` 7/7 (with `SIMPLE_ALLOW_UNRESOLVED_IMPORTS=1`). Production codegen providers (items 2–5) remain open.
 2. **No production provider entry definition/build recipe was found.**
    Bounded searches of owned `src`, `test`, `scripts`, and `tools`, excluding
    vendor and target trees, found `simple_backend_plugin_v1(...)` definitions

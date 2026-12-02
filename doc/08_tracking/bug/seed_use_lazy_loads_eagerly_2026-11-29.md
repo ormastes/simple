@@ -214,16 +214,24 @@ sets each item's span, so the error reads `lm_broken.spl:3:5`, like eager.
 
 ## Still open
 
-- **JIT (default) lane.** It still loads `use lazy` eagerly, as
+- **JIT (default) lane (deferred 2026-12-02 after cross-crate audit).** It still loads `use lazy` eagerly, as
   `doc/00_llm_process/layer_expert/app/skill.md` documents ("the JIT lane
   flattens the whole import closure before codegen, so `use lazy` is loaded
   eagerly"). Deferring there would turn every function that touches a lazy
   name into a codegen failure (`GlobalLoad: unresolved identifier`), followed
   by an interpreter fallback.
+  - Audited 2026-12-02 at `2c3f0bfb480`: verified that swapping `load_module_with_imports` /
+    `load_module_with_imports_for_target` (`pipeline/execution.rs:121,412,569,765,1048`,
+    `exec_core.rs:1244`) to `load_module_with_imports_deferring_lazy` cannot work locally
+    and requires a 4-layer cross-crate architecture change:
+    1. HIR `Lowerer` (`hir/lower/module_lowering/module_pass.rs:2348,2371,2920,2937`) unconditionally calls `load_imported_types` (`import_loader.rs:1419,1434`) across the transitive closure; skipping `is_lazy` breaks struct/enum/const/namespace type resolution.
+    2. MIR & `apply_hybrid_transform` (`exec_core.rs:1461-1494`) only rewrite `extern_fn_names` and lack demand-load hooks for `GlobalLoad`, `StructInit`, `FieldGet`/`FieldSet`, `EnumUnit`, or `MethodCallStatic`.
+    3. Cranelift `JitCompiler::compile_module` (`codegen/jit.rs:200-405`) is single-shot static-link (`finalize_definitions()` before `execute`), demoting unresolved imports to whole-module `run_file_interpreted_with_args`.
+    4. `run_file_jit_inner` does not initialize `init_interpreter_state`, and `interp_call_handler` (`interpreter_sffi.rs:605-821`) has no `force_lazy_import_*` integration and separate globals/object layouts.
   - The zero-cost policy-off path therefore holds only where the compiler runs
     interpreted (`SIMPLE_EXECUTION_MODE=interpret`, the interpreter-preferred
     entries such as lint/fix/fmt, and specs).
-  - The default `simple run` lane needs either a JIT-side deferral design or
+  - The default `simple run` lane needs either a coordinated multi-layer JIT deferral design or
     for the policy chain to live behind a separate entry.
 - **Trigger limits.**
   - A frame-local definition with the same name wins.
