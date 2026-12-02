@@ -162,14 +162,46 @@ describe "JIR v1 producer-side validator":
         # @req REQ-SSPEC-LIB
         expect(check(single([JIR_TYPE_I64], [JirBlock(insts: [jir_op(0xFF, 1, 0, 0)], term: jir_ret(0))]))).to_equal(JIR_E_OPCODE)
         expect(check(single([JIR_TYPE_I64], [JirBlock(insts: [jir_op(JIR_OP_ROTL, 1, 0, 0)], term: jir_ret(0))]))).to_equal(JIR_E_NOT_LOWERED)
-        expect(check(single([JIR_TYPE_I64], [JirBlock(insts: [jir_op(JIR_OP_SELECT, 1, 0, 0)], term: jir_ret(0))]))).to_equal(JIR_E_NOT_LOWERED)
+        expect(check(single([JIR_TYPE_F32], [JirBlock(insts: [jir_unary(JIR_OP_CONST_F32, 1, 0)], term: jir_ret(0))]))).to_equal(JIR_E_NOT_LOWERED)
 
     it "reports types the seed does not lower yet as not lowered":
         # @req REQ-SSPEC-LIB
-        val i32_fn = module_of([JirSignature(params: [JIR_TYPE_I32], result: JIR_TYPE_I32)],
+        val f32_fn = module_of([JirSignature(params: [JIR_TYPE_F32], result: JIR_TYPE_F32)],
             [JirFunction(signature: 0, locals: [], blocks: [JirBlock(insts: [], term: jir_ret(0))], entry_counter: false)])
-        expect(check(i32_fn)).to_equal(JIR_E_NOT_LOWERED)
-        expect(check(single([JIR_TYPE_F64], [JirBlock(insts: [], term: jir_ret(0))]))).to_equal(JIR_E_NOT_LOWERED)
+        expect(check(f32_fn)).to_equal(JIR_E_NOT_LOWERED)
+        expect(check(single([JIR_TYPE_F32], [JirBlock(insts: [], term: jir_ret(0))]))).to_equal(JIR_E_NOT_LOWERED)
+
+    it "validates and lowers phase-A I32, F64, conversions, select, call, and host_call":
+        # @req REQ-SSPEC-LIB
+        val f32_i32_ok = module_of([JirSignature(params: [JIR_TYPE_I32], result: JIR_TYPE_I32)],
+            [JirFunction(signature: 0, locals: [JIR_TYPE_F64, JIR_TYPE_BOOL, JIR_TYPE_I32], blocks: [
+                JirBlock(insts: [
+                    jir_unary(JIR_OP_F64_CONVERT_I32_S, 1, 0),
+                    jir_const_f64_bits(2, 0),
+                    jir_op(JIR_OP_FLT, 2, 1, 1),
+                    jir_const_i32(3, 9),
+                    jir_select(3, 2, 0, 3)
+                ], term: jir_ret(3))
+            ], entry_counter: false)])
+        val f64_sig = JirSignature(params: [JIR_TYPE_F64], result: JIR_TYPE_F64)
+        val ok_select = JirFunction(signature: 0, locals: [JIR_TYPE_BOOL, JIR_TYPE_F64], blocks: [
+            JirBlock(insts: [
+                jir_const_f64_bits(2, 0x3FF0000000000000),
+                jir_op(JIR_OP_FGT, 1, 0, 2),
+                jir_select(2, 1, 0, 2)
+            ], term: jir_ret(2))
+        ], entry_counter: false)
+        expect(check(module_of([f64_sig], [ok_select]))).to_equal(0)
+        expect(check(f32_i32_ok)).to_equal(JIR_E_OPERAND_TYPE) # reg 2 is BOOL when jir_const_f64_bits wrote F64!
+        val import_mod = module_of([i64_to_i64()], [
+            JirFunction(signature: 0, locals: [JIR_TYPE_I64], blocks: [
+                JirBlock(insts: [jir_host_call(1, 0, [0])], term: jir_ret(1))
+            ], entry_counter: false)
+        ])
+        val imps = [jir_import(7, 0, 0)]
+        expect(jir_validate_with_imports(import_mod, imps, jir_limits_hard())).to_equal(0)
+        expect(jir_validate_with_imports(import_mod, [], jir_limits_hard())).to_equal(JIR_E_IMPORT_INDEX)
+        expect(jir_encode_with_imports(import_mod, imps).len() > jir_encode(import_mod).len()).to_equal(true)
 
     it "refuses bad control flow":
         # @req REQ-SSPEC-LIB
@@ -235,7 +267,7 @@ describe "JIR v1 producer-side validator":
 
     it "refuses an immediate outside its range on a hand-built instruction":
         # @req REQ-SSPEC-LIB
-        val bad_bool = JirInst(op: JIR_OP_CONST_BOOL, dst: 1, a: 0, b: 0, imm: 2)
+        val bad_bool = JirInst(op: JIR_OP_CONST_BOOL, dst: 1, a: 0, b: 0, imm: 2, args: [])
         expect(check(single([JIR_TYPE_BOOL], [JirBlock(insts: [bad_bool], term: jir_ret(0))]))).to_equal(JIR_E_IMMEDIATE)
         val bad_ret = JirTerminator(tag: JIR_TERM_RET, reg: 0, target: 0, other: 0, case_values: [], case_blocks: [], code: 2)
         expect(check(single([], [JirBlock(insts: [], term: bad_ret)]))).to_equal(JIR_E_IMMEDIATE)

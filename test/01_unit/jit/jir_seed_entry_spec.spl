@@ -45,6 +45,16 @@ extern fn rt_jit_ir_function_count(handle: i64, module_id: i64) -> i64
 extern fn rt_jit_call_desc(handle: i64, module_id: i64, function_index: i64, desc: [u8], args: [i64]) -> [i64]
 @unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
 extern fn rt_jit_entry_count(handle: i64, module_id: i64, function_index: i64) -> i64
+@unsafe(reason: "raw native JIT sandbox provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_create(imports: text) -> i64
+@unsafe(reason: "raw native JIT sandbox provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_set_budget(handle: i64, steps: i64, task_micros: i64, memory_bytes: i64) -> i64
+@unsafe(reason: "raw native JIT sandbox provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_error(handle: i64) -> text
+@unsafe(reason: "raw native JIT sandbox provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_steps_used(handle: i64) -> i64
+@unsafe(reason: "raw native JIT sandbox provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_cleanup(handle: i64) -> i64
 
 fn i64_to_i64() -> JirSignature:
     JirSignature(params: [JIR_TYPE_I64], result: JIR_TYPE_I64)
@@ -182,3 +192,45 @@ describe "seed IR entry":
         expect(rt_jit_call_desc(handle, 1, 0, desc, [0])).to_equal([0, 44])
         expect(rt_jit_call_desc(handle, 1, 0, desc, [-2])).to_equal([0, 99])
         rt_jit_cleanup(handle)
+
+    it "compiles and executes JIR inside a fuelled sandbox handle without SIMPLE_JIT_IR_UNFUELLED":
+        # @req REQ-SSPEC-LIB
+        val sb = rt_jit_sandbox_create("jir:1=rt_math_gcd jir:2=rt_math_abs")
+        expect(sb > 0).to_equal(true)
+        rt_jit_sandbox_set_budget(sb, 100000, 0, 0)
+        val sum_mod = sum_to_module(true)
+        expect(rt_jit_compile_ir(sb, 1, jir_encode(sum_mod), [])).to_equal("")
+        val desc = jir_call_descriptor(i64_to_i64())
+        expect(rt_jit_call_desc(sb, 1, 0, desc, [10])).to_equal([0, 55])
+        expect(rt_jit_entry_count(sb, 1, 0)).to_equal(1)
+        expect(rt_jit_sandbox_steps_used(sb) > 0).to_equal(true)
+
+        # Module with native host import (gcd) and 3-arg multi-arg descriptor (TODO 664)
+        val s_gcd = JirSignature(params: [JIR_TYPE_I64, JIR_TYPE_I64], result: JIR_TYPE_I64)
+        val s_3arg = JirSignature(params: [JIR_TYPE_I64, JIR_TYPE_I64, JIR_TYPE_I64], result: JIR_TYPE_I64)
+        val f_gcd = JirFunction(signature: 0, locals: [JIR_TYPE_I64], blocks: [
+            JirBlock(insts: [jir_host_call(2, 0, [0, 1])], term: jir_ret(2))
+        ], entry_counter: false)
+        val f_sum3 = JirFunction(signature: 1, locals: [JIR_TYPE_I64], blocks: [
+            JirBlock(insts: [jir_op(JIR_OP_ADD, 3, 0, 1), jir_op(JIR_OP_ADD, 3, 3, 2)], term: jir_ret(3))
+        ], entry_counter: false)
+        val host_mod = JirModule(language: 3, semantic_version: 1, target_id: 5, host_abi_id: 6,
+            signatures: [s_gcd, s_3arg], functions: [f_gcd, f_sum3])
+        val imps = [jir_import(1, 0, 0)]
+        expect(rt_jit_compile_ir(sb, 2, jir_encode_with_imports(host_mod, imps), [])).to_equal("")
+        expect(rt_jit_call_desc(sb, 2, 0, jir_call_descriptor(s_gcd), [48, 18])).to_equal([0, 6])
+        expect(rt_jit_call_desc(sb, 2, 1, jir_call_descriptor(s_3arg), [10, 20, 12])).to_equal([0, 42])
+        rt_jit_sandbox_cleanup(sb)
+
+    it "traps an infinite JIR loop cleanly on a fuelled sandbox handle":
+        # @req REQ-SSPEC-LIB
+        val sb = rt_jit_sandbox_create("")
+        rt_jit_sandbox_set_budget(sb, 250, 0, 0)
+        val spin = JirModule(language: 3, semantic_version: 1, target_id: 5, host_abi_id: 6,
+            signatures: [i64_to_i64()],
+            functions: [JirFunction(signature: 0, locals: [], blocks: [JirBlock(insts: [], term: jir_jump(0))], entry_counter: false)])
+        expect(rt_jit_compile_ir(sb, 1, jir_encode(spin), [])).to_equal("")
+        expect(rt_jit_call_desc(sb, 1, 0, jir_call_descriptor(i64_to_i64()), [0])).to_equal([1, 0])
+        expect(rt_jit_sandbox_error(sb)).to_equal("script execution step limit reached")
+        expect(rt_jit_sandbox_steps_used(sb)).to_equal(250)
+        rt_jit_sandbox_cleanup(sb)

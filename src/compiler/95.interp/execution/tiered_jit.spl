@@ -18,6 +18,18 @@ use compiler.mir_opt.general_patterns.{
     BackendOptimizationDecision,
     backend_optimization_plan_for_budget_with_facts
 }
+use std.common.exec_contract.abi.{AbiDescriptor, AbiValueKind, AbiEnvironmentKind, AbiTrapBehavior}
+use std.common.exec_contract.function_unit.{
+    ExecLanguage, ExecTier, GcContract, CompileBudget, IrHandle, FunctionUnit,
+    RecoveryCapability, TierEligibility, function_unit_eligibility
+}
+use std.common.exec_contract.profile_key.{
+    ProfileKey, ProfileInstrumentation, ProfileCounterKind, profile_key_for_unit
+}
+use std.common.exec_contract.hotspot_service.{
+    SharedExecTier, HotspotServiceConfig, SharedHotspotDecision, HotspotService,
+    hotspot_service_config, shared_exec_tier_code
+}
 
 # ============================================================================
 # Configuration
@@ -1043,3 +1055,70 @@ fn release_config() -> TieredJitConfig:
 
 fn eager_config() -> TieredJitConfig:
     TieredJitConfig(tier1_threshold: 8, tier2_threshold: 128, debug_mode: true)
+
+# ============================================================================
+# Shared Hotspot Execution Service Bridge (`exec_contract`)
+# ============================================================================
+
+fn jit_hotspot_shared_service_create(config: TieredJitConfig) -> HotspotService:
+    val bc = if config.tier1_threshold > 8: 8 elif config.tier1_threshold > 1: config.tier1_threshold / 2 else: 1
+    var svc_cfg = hotspot_service_config(bc, config.tier1_threshold)
+    HotspotService.create(svc_cfg)
+
+fn jit_hotspot_profile_to_unit(profile: FunctionProfile, function_index: i64) -> FunctionUnit:
+    val validated = profile.source != ""
+    FunctionUnit(
+        module_id: 1u64,
+        language: ExecLanguage.Simple,
+        semantic_version: 1u32,
+        function_index: function_index as u32,
+        site_count: 1u32,
+        ir: IrHandle(id: (function_index + 1) as u64, validated: validated),
+        abi: AbiDescriptor(
+            params: [AbiValueKind.I64],
+            result: AbiValueKind.I64,
+            environment: AbiEnvironmentKind.NoEnvironment,
+            traps: AbiTrapBehavior.NoTrap
+        ),
+        gc: GcContract.NoManagedRefs,
+        required_features: 0u64,
+        host_imports: [],
+        dependencies: [],
+        budget_hint: CompileBudget(compile_ns: 50_000_000, code_bytes: 262_144, transient_bytes: 2_097_152),
+        debug_name: profile.name,
+        source_map: 0u64
+    )
+
+fn jit_hotspot_profile_key(profile: FunctionProfile, function_index: i64, language: ExecLanguage, epoch: u64) -> ProfileKey:
+    val unit = FunctionUnit(
+        module_id: 1u64,
+        language: language,
+        semantic_version: 1u32,
+        function_index: function_index as u32,
+        site_count: 1u32,
+        ir: IrHandle(id: (function_index + 1) as u64, validated: profile.source != ""),
+        abi: AbiDescriptor(
+            params: [AbiValueKind.I64],
+            result: AbiValueKind.I64,
+            environment: AbiEnvironmentKind.NoEnvironment,
+            traps: AbiTrapBehavior.NoTrap
+        ),
+        gc: GcContract.NoManagedRefs,
+        required_features: 0u64,
+        host_imports: [],
+        dependencies: [],
+        budget_hint: CompileBudget(compile_ns: 50_000_000, code_bytes: 262_144, transient_bytes: 2_097_152),
+        debug_name: profile.name,
+        source_map: 0u64
+    )
+    profile_key_for_unit(unit, 1u64, 1u32, 1u64, ProfileInstrumentation.Counter, 1u32, epoch)
+
+fn jit_hotspot_unit_eligibility(unit: FunctionUnit, recovery: RecoveryCapability) -> TierEligibility:
+    function_unit_eligibility(unit, recovery)
+
+fn jit_tier_from_shared(tier: SharedExecTier) -> JitTier:
+    match tier:
+        case SharedExecTier.Interpreted: JitTier.Interpreted
+        case SharedExecTier.Bytecode: JitTier.Interpreted
+        case SharedExecTier.SandboxedJit: JitTier.Fast
+        case SharedExecTier.OptimizingJit: JitTier.Optimized

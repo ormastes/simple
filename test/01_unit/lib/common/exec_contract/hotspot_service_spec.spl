@@ -1,0 +1,154 @@
+#![allow(primitive_api)]
+# Shared Hotspot Execution Service unit specification:
+# Verifies ProfileKey-keyed Call/Backedge counters across ExecLanguage.{Simple, SimpleScript, Js, Wasm},
+# tier transition policy (Interpreted -> Bytecode -> SandboxedJit),
+# RecoveryCapability-based eligibility (no safe_deopt), CodeVersion lifecycle,
+# BenefitInput inequality, FailureRecord negative caching, and converged TieredJitManager.
+#
+# Run: bin/simple test test/01_unit/lib/common/exec_contract/hotspot_service_spec.spl
+
+use std.spec.*
+use std.common.exec_contract.abi.{AbiDescriptor, AbiValueKind, AbiEnvironmentKind, AbiTrapBehavior}
+use std.common.exec_contract.host_operation.{HostOperation, HostThreadAffinity, HostSyncKind}
+use std.common.exec_contract.function_unit.{
+    ExecLanguage, ExecTier, GcContract, CompileBudget, IrHandle, FunctionUnit,
+    RecoveryCapability, TierEligibility, function_unit_eligibility
+}
+use std.common.exec_contract.profile_key.{
+    ProfileKey, ProfileInstrumentation, PROFILE_SITE_WHOLE_FUNCTION, profile_key_for_unit
+}
+use std.common.exec_contract.hotspot_service.{
+    SharedExecTier, CodeVersionState, CodeVersion, FailureRecord, BenefitInput,
+    HotspotServiceConfig, SharedHotspotDecision, HotspotService,
+    shared_exec_tier_code, code_version_state_code, hotspot_benefit_allows_compile,
+    hotspot_service_config
+}
+
+fn make_unit(lang: ExecLanguage, mod_id: u64, fn_idx: u32, gc: GcContract, deps: [u64]) -> FunctionUnit:
+    FunctionUnit(
+        module_id: mod_id,
+        language: lang,
+        semantic_version: 1u32,
+        function_index: fn_idx,
+        site_count: 1u32,
+        ir: IrHandle(id: 1u64, validated: true),
+        abi: AbiDescriptor(
+            params: [AbiValueKind.I64],
+            result: AbiValueKind.I64,
+            environment: AbiEnvironmentKind.NoEnvironment,
+            traps: AbiTrapBehavior.NoTrap
+        ),
+        gc: gc,
+        required_features: 0u64,
+        host_imports: [],
+        dependencies: deps,
+        budget_hint: CompileBudget(compile_ns: 20_000_000, code_bytes: 65_536, transient_bytes: 1_048_576),
+        debug_name: "hot_fn",
+        source_map: 0u64
+    )
+
+fn make_key(unit: FunctionUnit, epoch: u64) -> ProfileKey:
+    profile_key_for_unit(unit, 1u64, 1u32, 1u64, ProfileInstrumentation.Counter, 1u32, epoch)
+
+describe "Shared Hotspot Execution Service":
+    it "transitions Interpreted -> Bytecode -> SandboxedJit identically for Simple, Page-Simple, and Web JS":
+        for lang in [ExecLanguage.Simple, ExecLanguage.SimpleScript, ExecLanguage.Js]:
+            var svc = HotspotService.create(hotspot_service_config(4, 10))
+            val unit = make_unit(lang, 10u64, 0u32, GcContract.NoManagedRefs, [])
+            val key = make_key(unit, 1u64)
+            expect(svc.register_unit(unit, key, RecoveryCapability.LocalSlowPath, [])).to_equal("")
+            expect(shared_exec_tier_code(svc.get_tier(key))).to_equal(shared_exec_tier_code(SharedExecTier.Interpreted))
+
+            # 3 calls stay Interpreted.
+            for _ in 0..3:
+                val d = svc.record_call(key)
+                expect(shared_exec_tier_code(d.to_tier)).to_equal(shared_exec_tier_code(SharedExecTier.Interpreted))
+
+            # 4th unit (1 call -> total 4) triggers Bytecode transition.
+            val d4 = svc.record_call(key)
+            expect(shared_exec_tier_code(d4.to_tier)).to_equal(shared_exec_tier_code(SharedExecTier.Bytecode))
+            expect(shared_exec_tier_code(svc.get_tier(key))).to_equal(shared_exec_tier_code(SharedExecTier.Bytecode))
+
+            # 6 loop backedges push hotness to 10 -> triggers SandboxedJit compilation request.
+            val d_loop = svc.record_backedge(key, 6)
+            expect(d_loop.total_hotness).to_equal(10)
+            expect(d_loop.should_compile).to_equal(true)
+            expect(shared_exec_tier_code(d_loop.to_tier)).to_equal(shared_exec_tier_code(SharedExecTier.SandboxedJit))
+
+            val ver = svc.publish(key, 1, 0)
+            expect(code_version_state_code(ver.state)).to_equal(code_version_state_code(CodeVersionState.Current))
+            expect(shared_exec_tier_code(svc.get_tier(key))).to_equal(shared_exec_tier_code(SharedExecTier.SandboxedJit))
+
+    it "isolates ProfileKey counters across language, semantic_version, and context_epoch":
+        var svc = HotspotService.create(hotspot_service_config(2, 5))
+        val u_simple = make_unit(ExecLanguage.Simple, 1u64, 0u32, GcContract.NoManagedRefs, [])
+        val u_js = make_unit(ExecLanguage.Js, 1u64, 0u32, GcContract.NoManagedRefs, [])
+        val k_simple = make_key(u_simple, 1u64)
+        val k_js_e1 = make_key(u_js, 1u64)
+        val k_js_e2 = make_key(u_js, 2u64)
+        expect(svc.register_unit(u_simple, k_simple, RecoveryCapability.FrameState, [])).to_equal("")
+        expect(svc.register_unit(u_js, k_js_e1, RecoveryCapability.FrameState, [])).to_equal("")
+        expect(svc.register_unit(u_js, k_js_e2, RecoveryCapability.FrameState, [])).to_equal("")
+
+        for _ in 0..5:
+            svc.record_call(k_js_e1)
+        expect(svc.get_calls(k_js_e1)).to_equal(5)
+        expect(svc.get_calls(k_js_e2)).to_equal(0)
+        expect(svc.get_calls(k_simple)).to_equal(0)
+
+    it "computes TierEligibility from FunctionUnit and RecoveryCapability without safe_deopt":
+        var svc = HotspotService.create(hotspot_service_config(2, 4))
+        val dep_unit = make_unit(ExecLanguage.Js, 2u64, 0u32, GcContract.NoManagedRefs, [99u64])
+        val key_no_rec = make_key(dep_unit, 1u64)
+        expect(svc.register_unit(dep_unit, key_no_rec, RecoveryCapability.NoRecovery, [])).to_equal("")
+        for _ in 0..5:
+            val d = svc.record_call(key_no_rec)
+            expect(d.should_compile).to_equal(false)
+        expect(svc.eligibility_for_key(key_no_rec).reason).to_equal("dependency-needs-recovery")
+
+        val key_with_rec = make_key(dep_unit, 2u64)
+        expect(svc.register_unit(dep_unit, key_with_rec, RecoveryCapability.FrameState, [])).to_equal("")
+        var promoted = false
+        for _ in 0..4:
+            val d = svc.record_call(key_with_rec)
+            if d.should_compile:
+                promoted = true
+        expect(promoted).to_equal(true)
+
+    it "tracks CodeVersion states, FailureRecord negative caching, and BenefitInput cleanly":
+        var svc = HotspotService.create(hotspot_service_config(2, 4))
+        val unit = make_unit(ExecLanguage.SimpleScript, 3u64, 0u32, GcContract.NoManagedRefs, [])
+        val key = make_key(unit, 1u64)
+        expect(svc.register_unit(unit, key, RecoveryCapability.LocalSlowPath, [])).to_equal("")
+
+        svc.record_failure(key, "E-JIR-013: import denied")
+        expect(svc.has_failed(key)).to_equal(true)
+        for _ in 0..6:
+            val d = svc.record_call(key)
+            expect(d.should_compile).to_equal(false)
+
+        val key2 = make_key(unit, 2u64)
+        expect(svc.register_unit(unit, key2, RecoveryCapability.LocalSlowPath, [])).to_equal("")
+        val v1 = svc.publish(key2, 1, 0)
+        val v2 = svc.publish(key2, 2, 0)
+        expect(v2.version_id > v1.version_id).to_equal(true)
+        expect(code_version_state_code(svc.active_version(key2)!.state)).to_equal(code_version_state_code(CodeVersionState.Current))
+        svc.invalidate(key2, "assumption-changed")
+        expect(svc.active_version(key2).?).to_equal(false)
+        expect(shared_exec_tier_code(svc.get_tier(key2))).to_equal(shared_exec_tier_code(SharedExecTier.Interpreted))
+
+        # Benefit inequality saturates without overflow and rejects unamortized compiles.
+        expect(hotspot_benefit_allows_compile(BenefitInput(
+            expected_remaining_calls: 1000,
+            lower_tier_call_ns: 5000,
+            target_tier_call_ns: 200,
+            compile_ns: 1_000_000,
+            margin_ns: 100_000
+        ))).to_equal(true)
+        expect(hotspot_benefit_allows_compile(BenefitInput(
+            expected_remaining_calls: 5,
+            lower_tier_call_ns: 500,
+            target_tier_call_ns: 400,
+            compile_ns: 1_000_000,
+            margin_ns: 100_000
+        ))).to_equal(false)
