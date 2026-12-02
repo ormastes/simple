@@ -5,7 +5,7 @@ use app.pkg.archive_selection.{PackageArchiveSelection}
 use app.pkg.archive_stage.{_package_stage_bytes_equal}
 use app.pkg.archive_files.{publish_package_bytes_noreplace}
 use app.pkg.registry_graph_resolver.{PackageRegistryGraph, PackageRegistryGraphEdge, _graph_same_identity}
-use app.pkg.registry_dependency.{encode_registry_dependency, decode_registry_dependency}
+use app.pkg.registry_dependency.{encode_registry_dependency, decode_registry_dependency, registry_dependency_applies_to_host}
 use app.pkg.registry_version.{parse_registry_version, registry_version_satisfies}
 use app.pkg.register.{validate_registration_registry_id, validate_registration_package, registration_component}
 use app.pkg.release_sidecar.{_decode_release_artifact, _release_text, _release_mapping}
@@ -78,14 +78,23 @@ fn _graph_lock_source(graph: PackageRegistryGraph, inputs: text) -> Result<[u8],
     if not sha256_lower_hex_valid(inputs) or graph.nodes.len() == 0 or graph.nodes.len() > 128 or graph.edges.len() > 4096:
         return Err("Graph lock exceeds its input or graph bounds")
     var nodes: Dict<text, SdnValue> = {}
+    val root_variant = graph.root.artifact.variant
     for selection in graph.nodes:
         if nodes.contains_key(selection.identity.name):
             return Err("Graph lock contains duplicate package names")
+        val variant = selection.artifact.variant
+        if variant.host != root_variant.host or variant.profile != root_variant.profile or
+                variant.package_epoch != root_variant.package_epoch:
+            return Err("Graph lock node differs from the root host, profile or package epoch")
         nodes[selection.identity.name] = _lock_selection(selection)
     var ordered: [SdnValue] = []
     for name in sdn_canonical_key_order(nodes.keys()): ordered.push(nodes[name])
     var edges: Dict<text, SdnValue> = {}
     for edge in graph.edges:
+        if not registry_dependency_applies_to_host(edge.dependency, root_variant.host):
+            return Err("Graph lock contains an inactive dependency for the root host")
+        if edge.dependency.kind == "compiler":
+            return Err("Graph lock compiler dependency requires an explicit phase contract")
         val record = SdnValue.Dict({"source": _lock_identity(edge.source), "dependency": encode_registry_dependency(edge.dependency)?})
         val key = sdn_encode_canonical(record)
         if edges.contains_key(key):

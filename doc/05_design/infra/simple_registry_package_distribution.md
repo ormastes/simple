@@ -278,6 +278,11 @@ budget, then contribute one canonical graph edge to solving and frozen replay.
 The signed sidecar data and digest stay unchanged. Different ranges or host
 lists remain distinct declarations, and all active constraints are intersected.
 `--registry-lock=FILE` records and replays the selected graph.
+The canonical graph lock uses the same single host, profile and package epoch
+as ordinary resolution. It refuses mixed selected variants, edges whose host
+conditions exclude that host, and compiler dependency edges until an explicit
+dependency phase contract is supported. These checks apply both when encoding
+and when validating the canonical decoded lock before frozen replay.
 `--frozen` requires that absolute lock path before snapshot discovery and uses
 the locked variants under the applicable signed policy. The managed activation
 receipt records the selected archive digests.
