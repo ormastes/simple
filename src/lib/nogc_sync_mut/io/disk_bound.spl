@@ -3,7 +3,7 @@
 Shared by every cache writer that lives outside the CAS store (HIR, warm
 artifacts, runtime objects): measure a directory and sweep its oldest files
 (by mtime, then path) down to a target. Files under `.by-source/` (per-source
-indexes) and `*.tmp` (in-flight publishes) are never counted or removed.
+indexes) and `*.tmp` / `*.tmp.*` (in-flight publishes) are never counted or removed.
 
 A sweep never removes an entry written or used since the running build started
 (`SPL_CACHE_BUILD_EPOCH_SECS`, latched by the top-level build and inherited
@@ -110,6 +110,10 @@ fn _disk_bound_is_coordination_rel(rel: text) -> bool:
         i = i + 1
     false
 
+fn _disk_bound_is_tmp_name(name: text) -> bool:
+    # Matches legacy `*.tmp` and `rt_file_atomic_write` / staging `*.tmp.<pid>.<seq>` or `*.tmp.<suffix>`.
+    name.ends_with(".tmp") or (name.contains(".tmp.") and not name.ends_with("."))
+
 fn _disk_bound_is_entry(dir: text, path: text) -> bool:
     val rel = _disk_bound_rel_path(dir, path)
     val name = _disk_bound_basename(rel)
@@ -117,7 +121,7 @@ fn _disk_bound_is_entry(dir: text, path: text) -> bool:
     # queue-*/mir-queue-*/closure-request-* and *.peak_kib/mir-run-latest
     # belong to active shard coordination with their own retention windows.
     not _disk_bound_is_coordination_rel(rel) and
-        not name.ends_with(".tmp") and
+        not _disk_bound_is_tmp_name(name) and
         not name.ends_with(".peak_kib") and
         name != "mir-run-latest" and
         not (name.starts_with("candidate-") and name.ends_with(".receipt"))
@@ -141,7 +145,7 @@ fn _disk_bound_maybe_reap_orphan_file(dir: text, path: text, now_secs: i64,
     if _disk_bound_is_coordination_rel(rel) or dir_exists(path):
         return false
     val name = _disk_bound_basename(rel)
-    val is_tmp = name.ends_with(".tmp")
+    val is_tmp = _disk_bound_is_tmp_name(name)
     val is_cand = name.starts_with("candidate-") and name.ends_with(".receipt")
     if not is_tmp and not is_cand:
         return false
@@ -156,7 +160,7 @@ fn _disk_bound_maybe_reap_orphan_file(dir: text, path: text, now_secs: i64,
         return true
     false
 
-# Reap dangling `.used/*` markers and stale crashed-worker `*.tmp` / `candidate-*.receipt`
+# Reap dangling `.used/*` markers and stale crashed-worker `*.tmp` / `*.tmp.*` / `candidate-*.receipt`
 # files older than the configured grace ages. Returns the number of orphans removed.
 # reason: directory path, unix-second timestamp, and age thresholds match disk_bound_keep_newest_dirs
 @allow(primitive_api)
