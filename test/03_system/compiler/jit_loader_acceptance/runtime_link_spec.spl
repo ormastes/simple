@@ -1,0 +1,230 @@
+# AUTHORED_UNRUN: private-byte relocation acceptance, not native execution.
+# @req REQ-05 REQ-06
+# These scenarios call the production facade and its shared encoders. Expected
+# bytes are fixed independent ABI examples, not a second relocation evaluator.
+# Module closure, executable publication and native ABI execution remain their
+# own acceptance gates; no CLI currently exposes this private-image operation.
+
+use std.spec.{describe, it, expect, step, fail}
+use std.common.linker.runtime_image_v1.{
+    RuntimeLinkTargetV1, RuntimeRelocationV1, RuntimeRelocationImageV1}
+use compiler.backend.linker.runtime_link.{runtime_link_relocate_v1}
+
+fn jit_link_target_v1(arch: text, width: i64) -> RuntimeLinkTargetV1:
+    RuntimeLinkTargetV1(arch: arch, os: "linux", abi: "gnu", subarch: "",
+        cpu_tier: "", object_format: "elf", endian: "little", address_width: width)
+
+fn jit_link_edge_v1(offset: i64, kind: i64, address: i64, addend: i64) -> RuntimeRelocationV1:
+    RuntimeRelocationV1(offset: offset, kind: kind, symbol_address: address,
+        addend: addend, provenance: "acceptance.o:.text")
+
+fn jit_link_image_v1(target: RuntimeLinkTargetV1, base: i64, bytes: [i64],
+        edges: [RuntimeRelocationV1]) -> RuntimeRelocationImageV1:
+    RuntimeRelocationImageV1(target: target, base_address: base,
+        bytes: bytes, relocations: edges)
+
+fn jit_link_expect_bytes_v1(result: Result<RuntimeRelocationImageV1, text>, expected: [i64]):
+    match result:
+        case Err(reason):
+            fail("Private relocation unexpectedly failed: {reason}")
+            return
+        case Ok(image):
+            expect(image.bytes.len()).to_equal(expected.len())
+            if image.bytes.len() != expected.len(): return
+            for index in 0..expected.len():
+                expect(image.bytes[index]).to_equal(expected[index])
+
+fn jit_link_expect_error_v1(result: Result<RuntimeRelocationImageV1, text>, expected: text):
+    match result:
+        case Ok(_):
+            fail("Private relocation unexpectedly accepted input requiring: {expected}")
+            return
+        case Err(reason): expect(reason).to_contain(expected)
+
+describe "REQ-05 shared runtime-link facade private image acceptance":
+    it "should encode an x86-64 PC-relative binding into independent expected bytes":
+        step("Provide an already resolved target binding and private code bytes")
+        val target = jit_link_target_v1("x86_64", 64)
+        val image = jit_link_image_v1(target, 4096, [0, 0, 0, 0],
+            [jit_link_edge_v1(0, 2, 8192, -4)])
+        step("Relocate through the public facade and shared ELF encoder")
+        val result = runtime_link_relocate_v1(image, target)
+        step("Read the expected FC 0F 00 00 displacement and preserved source")
+        jit_link_expect_bytes_v1(result, [252, 15, 0, 0])
+        expect(image.bytes[0]).to_equal(0)
+
+    it "should encode an AArch64 call while preserving its opcode":
+        step("Place BL at 4096 and bind its destination at 4104")
+        val target = jit_link_target_v1("aarch64", 64)
+        val image = jit_link_image_v1(target, 4096, [0, 0, 0, 148],
+            [jit_link_edge_v1(0, 283, 4104, 0)])
+        step("Inspect the independently expected BL immediate of two instructions")
+        jit_link_expect_bytes_v1(runtime_link_relocate_v1(image, target), [2, 0, 0, 148])
+        expect(image.bytes[0]).to_equal(0)
+
+    it "should encode ARM32 absolute data using target byte order":
+        step("Bind a 32-bit ARM absolute field to address 0x12345678")
+        val target = jit_link_target_v1("arm", 32)
+        val image = jit_link_image_v1(target, 4096, [0, 0, 0, 0],
+            [jit_link_edge_v1(0, 2, 305419896, 0)])
+        step("Read little-endian 78 56 34 12 from the returned private image")
+        jit_link_expect_bytes_v1(runtime_link_relocate_v1(image, target), [120, 86, 52, 18])
+
+    it "should accept an empty private image without fabricating code":
+        step("Submit an explicit target with zero bytes and zero relocations")
+        val target = jit_link_target_v1("x86_64", 64)
+        val image = jit_link_image_v1(target, 4096, [], [])
+        step("Observe an empty successful result rather than native-entry evidence")
+        jit_link_expect_bytes_v1(runtime_link_relocate_v1(image, target), [])
+        expect(image.bytes.len()).to_equal(0)
+
+    it "should preserve all bytes when an ELF NONE marker is at image end":
+        step("Place a zero-width NONE relocation after the last byte")
+        val target = jit_link_target_v1("x86_64", 64)
+        val image = jit_link_image_v1(target, 4096, [7, 8, 9],
+            [jit_link_edge_v1(3, 0, 0, 0)])
+        step("Verify neither the marker nor streaming changes the image length")
+        jit_link_expect_bytes_v1(runtime_link_relocate_v1(image, target), [7, 8, 9])
+
+    it "should retain original place addresses across separate nonzero patch offsets":
+        step("Prepare PC32 at offset four and ABS32 at offset ten with gaps")
+        val target = jit_link_target_v1("x86_64", 64)
+        val original = [7, 8, 9, 10, 0, 0, 0, 0, 99, 88, 0, 0, 0, 0, 77, 66]
+        val image = jit_link_image_v1(target, 4096, original,
+            [jit_link_edge_v1(4, 2, 8192, -4), jit_link_edge_v1(10, 10, 305419896, 0)])
+        step("Read independent displacements, untouched gaps and untouched tail")
+        jit_link_expect_bytes_v1(runtime_link_relocate_v1(image, target),
+            [7, 8, 9, 10, 248, 15, 0, 0, 99, 88, 120, 86, 52, 18, 77, 66])
+        expect(original[4]).to_equal(0)
+        expect(original[10]).to_equal(0)
+        expect(image.bytes[4]).to_equal(0)
+
+    it "should reject an unknown later relocation without partially changing caller bytes":
+        step("Place a valid first field before a deliberately unknown relocation")
+        val target = jit_link_target_v1("x86_64", 64)
+        val original = [0, 0, 0, 0, 0, 0, 0, 0]
+        val image = jit_link_image_v1(target, 4096, original,
+            [jit_link_edge_v1(0, 10, 12, 0), jit_link_edge_v1(4, 999, 0, 0)])
+        step("Require whole-transaction refusal and inspect the original fields")
+        jit_link_expect_error_v1(runtime_link_relocate_v1(image, target), "unsupported context-free")
+        expect(original[0]).to_equal(0)
+        expect(original[4]).to_equal(0)
+        expect(image.bytes[0]).to_equal(0)
+
+    it "should reject overlapping patch ranges before output construction":
+        step("Request two four-byte patches whose extents overlap")
+        val target = jit_link_target_v1("x86_64", 64)
+        val image = jit_link_image_v1(target, 4096, [0, 0, 0, 0, 0, 0, 0, 0],
+            [jit_link_edge_v1(0, 10, 12, 0), jit_link_edge_v1(2, 10, 16, 0)])
+        step("Require an overlap diagnostic and preserve the source image")
+        jit_link_expect_error_v1(runtime_link_relocate_v1(image, target), "overlap")
+        expect(image.bytes[0]).to_equal(0)
+
+    it "should reject a field that extends beyond the private image":
+        step("Place a four-byte patch at offset two in a four-byte image")
+        val target = jit_link_target_v1("x86_64", 64)
+        val image = jit_link_image_v1(target, 4096, [1, 2, 3, 4],
+            [jit_link_edge_v1(2, 10, 12, 0)])
+        step("Require a range diagnostic instead of a truncated write")
+        jit_link_expect_error_v1(runtime_link_relocate_v1(image, target), "outside image")
+        expect(image.bytes[2]).to_equal(3)
+
+    it "should reject context-dependent GOT bindings without a graph contract":
+        step("Submit GOTPCREL as if a raw symbol address were sufficient")
+        val target = jit_link_target_v1("x86_64", 64)
+        val image = jit_link_image_v1(target, 4096, [0, 0, 0, 0],
+            [jit_link_edge_v1(0, 9, 8192, 0)])
+        step("Require explicit unsupported semantics instead of guessing a GOT entry")
+        jit_link_expect_error_v1(runtime_link_relocate_v1(image, target), "unsupported context-free")
+
+describe "REQ-06 target width and relocation boundary acceptance":
+    it "should preserve the largest unsigned RV32 address in a four-byte field":
+        step("Bind an RV32 absolute field to 0xFFFFFFFF")
+        val target = jit_link_target_v1("riscv32", 32)
+        val image = jit_link_image_v1(target, 4096, [0, 0, 0, 0],
+            [jit_link_edge_v1(0, 1, 4294967295, 0)])
+        step("Observe all four address bytes without sign loss or truncation")
+        jit_link_expect_bytes_v1(runtime_link_relocate_v1(image, target), [255, 255, 255, 255])
+
+    it "should preserve an RV64 address beyond the 32-bit range":
+        step("Bind an eight-byte RV64 field to 0x100000000")
+        val target = jit_link_target_v1("riscv64", 64)
+        val image = jit_link_image_v1(target, 4096, [0, 0, 0, 0, 0, 0, 0, 0],
+            [jit_link_edge_v1(0, 2, 4294967296, 0)])
+        step("Observe the fifth byte rather than a wrapped zero address")
+        jit_link_expect_bytes_v1(runtime_link_relocate_v1(image, target), [0, 0, 0, 0, 1, 0, 0, 0])
+
+    it "should preserve the largest address in the facade signed-i64 domain":
+        step("Bind an x86-64 absolute field to 0x7FFFFFFFFFFFFFFF")
+        val target = jit_link_target_v1("x86_64", 64)
+        val image = jit_link_image_v1(target, 4096, [0, 0, 0, 0, 0, 0, 0, 0],
+            [jit_link_edge_v1(0, 1, 9223372036854775807, 0)])
+        step("Read the complete eight-byte value in the supported address domain")
+        jit_link_expect_bytes_v1(runtime_link_relocate_v1(image, target), [255, 255, 255, 255, 255, 255, 255, 127])
+
+    it "should admit a 32-bit image ending exactly at the address-space boundary":
+        step("Place four ARM bytes at addresses 0xFFFFFFFC through 0xFFFFFFFF")
+        val target = jit_link_target_v1("arm", 32)
+        val image = jit_link_image_v1(target, 4294967292, [0, 0, 0, 0],
+            [jit_link_edge_v1(0, 2, 4660, 0)])
+        step("Require the final valid extent and independently expected 34 12 bytes")
+        jit_link_expect_bytes_v1(runtime_link_relocate_v1(image, target), [52, 18, 0, 0])
+
+    it "should encode the exact negative PC32 displacement boundary":
+        step("Place the field at 0x80000000 and bind its destination to zero")
+        val target = jit_link_target_v1("x86_64", 64)
+        val image = jit_link_image_v1(target, 2147483648, [0, 0, 0, 0],
+            [jit_link_edge_v1(0, 2, 0, 0)])
+        step("Observe two-complement 00 00 00 80 at the signed lower bound")
+        jit_link_expect_bytes_v1(runtime_link_relocate_v1(image, target), [0, 0, 0, 128])
+
+    it "should encode the exact positive PC32 displacement boundary":
+        step("Bind a destination exactly 0x7FFFFFFF bytes after the field")
+        val target = jit_link_target_v1("x86_64", 64)
+        val image = jit_link_image_v1(target, 4096, [0, 0, 0, 0],
+            [jit_link_edge_v1(0, 2, 2147487743, 0)])
+        step("Observe FF FF FF 7F without rejecting the inclusive boundary")
+        jit_link_expect_bytes_v1(runtime_link_relocate_v1(image, target), [255, 255, 255, 127])
+
+    it "should reject 32-bit address and field overflow across both data models":
+        step("Submit a 33-bit target address to an RV32 image")
+        val rv32 = jit_link_target_v1("riscv32", 32)
+        val narrow_address = jit_link_image_v1(rv32, 4096, [0, 0, 0, 0],
+            [jit_link_edge_v1(0, 1, 4294967296, 0)])
+        jit_link_expect_error_v1(runtime_link_relocate_v1(narrow_address, rv32), "target address range")
+        step("Submit the same value to a 32-bit field in an otherwise RV64 image")
+        val rv64 = jit_link_target_v1("riscv64", 64)
+        val narrow_field = jit_link_image_v1(rv64, 4096, [0, 0, 0, 0],
+            [jit_link_edge_v1(0, 1, 4294967296, 0)])
+        jit_link_expect_error_v1(runtime_link_relocate_v1(narrow_field, rv64), "unsigned 32-bit field")
+
+    it "should reject a mismatched target width and a changed ABI identity":
+        step("Declare an RV32 image with a 64-bit address-width projection")
+        val wrong_width = jit_link_target_v1("riscv32", 64)
+        val image = jit_link_image_v1(wrong_width, 4096, [0, 0, 0, 0], [])
+        jit_link_expect_error_v1(runtime_link_relocate_v1(image, wrong_width), "architecture/address-width")
+        step("Request a different ABI for an otherwise matching x86-64 image")
+        val original = jit_link_target_v1("x86_64", 64)
+        val other_abi = RuntimeLinkTargetV1(arch: "x86_64", os: "linux", abi: "musl", subarch: "",
+            cpu_tier: "", object_format: "elf", endian: "little", address_width: 64)
+        jit_link_expect_error_v1(runtime_link_relocate_v1(
+            jit_link_image_v1(original, 4096, [], []), other_abi), "differs from requested target")
+
+    it "should reject 64-bit evaluator overflow before changing any input":
+        step("Request an absolute address one above the signed-i64 maximum")
+        val target = jit_link_target_v1("x86_64", 64)
+        val original = [0, 0, 0, 0, 0, 0, 0, 0]
+        val image = jit_link_image_v1(target, 4096, original,
+            [jit_link_edge_v1(0, 1, 9223372036854775807, 1)])
+        jit_link_expect_error_v1(runtime_link_relocate_v1(image, target), "symbol/addend overflow")
+        step("Require refusal and inspect the caller's unchanged field")
+        expect(original[0]).to_equal(0)
+        expect(image.bytes[7]).to_equal(0)
+
+    it "should reject a 32-bit image whose final byte exceeds target address space":
+        step("Place a four-byte image one byte beyond the last valid starting point")
+        val target = jit_link_target_v1("arm", 32)
+        val image = jit_link_image_v1(target, 4294967293, [1, 2, 3, 4], [])
+        step("Require extent refusal without interpreting the host pointer width")
+        jit_link_expect_error_v1(runtime_link_relocate_v1(image, target), "extent exceeds target address range")
+        expect(image.bytes[3]).to_equal(4)

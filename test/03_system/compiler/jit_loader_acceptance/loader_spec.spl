@@ -1,0 +1,522 @@
+# AUTHORED_UNRUN. Each scenario calls production owners; no native result is
+# asserted by the existence of this file. Scope is host loader/file-cache
+# behavior, not JIT-provider emission, active native frames, zero compiler jobs
+# on a persistent native cache hit, or measured overhead/RSS qualification.
+# Native fixture bodies are explicitly x86-64 zero-argument integer functions.
+# Unsupported host/provider setup is a failing prerequisite, never a skip/pass.
+use std.spec.{describe, it, expect, step, fail}
+use std.io_runtime.{dir_create_all, file_write_bytes}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.sffi.system_hosted_extras.{compiled_host_arch_v1}
+use std.nogc_sync_mut.sffi.platform.{platform_name_raw}
+use compiler.backend.linker.smf_writer.{SmfWriter, SmfWriterSymbol,
+    SmfWriterSymbolBinding, SmfWriterSymbolType, SmfRelocation,
+    RelocationType, DataSectionKind}
+use compiler.backend.linker.smf_enums.{Platform, Arch}
+use compiler.loader.loader.module_loader.{LazyModuleLoader, lazymoduleloader_with_defaults,
+    moduleloader_try_unload_v1, moduleloader_try_destroy_v1,
+    moduleloader_any_heavy_service_created}
+use compiler.loader.loader.smf_group_batch_load.{moduleloader_load_native_batch_v1}
+use compiler.loader.loader.object_mapper.{SharedExecMapper, SharedExecMapperConfig}
+use compiler.loader.loader.smf_cache.{SmfCache}
+use compiler.loader.loader.smf_mmap_native.{native_call_function_0,
+    native_exec_memory_count, native_mmap_read_bytes}
+
+fn loader_acceptance_directory_v1() -> Result<text, text>:
+    if not dir_create_all("build/test-artifacts"):
+        return Err("loader acceptance could not create its fixture parent")
+    # Exclusive creation belongs to the existing production file owner. Keep
+    # artifacts for diagnosis; never recursively delete a computed path.
+    secure_temp_dir("build/test-artifacts", "jit-loader-acceptance")
+
+fn loader_acceptance_platform_v1() -> Result<Platform, text>:
+    # Runtime compile-time ISA evidence describes this executing process even
+    # under emulation; environment variables/uname fallback cannot authorize a
+    # raw native call. This is not a physical-hardware qualification receipt.
+    match compiled_host_arch_v1():
+        case Some(arch):
+            if arch != "x86_64":
+                return Err("native loader fixture requires an x86_64 process; {arch} remains unqualified")
+        case None:
+            return Err("native loader fixture cannot establish the executing process ISA")
+    val os = platform_name_raw()
+    if os == "windows": return Ok(Platform.Windows)
+    if os == "linux": return Ok(Platform.Linux)
+    if os == "freebsd": return Ok(Platform.FreeBSD)
+    Err("native loader fixture has no qualified batch provider for {os}")
+
+fn loader_acceptance_symbol_v1(name: text, kind: SmfWriterSymbolType,
+        section: i64, size: i64) -> SmfWriterSymbol:
+    SmfWriterSymbol(name: name, binding: SmfWriterSymbolBinding.Global,
+        sym_type: kind, section_index: section, value: 0, size: size,
+        layout_phase: 0, is_event_loop_anchor: false, layout_pinned: false)
+
+fn loader_acceptance_bytes_v1(words: [i64]) -> [u8]:
+    var bytes: [u8] = []
+    for word in words:
+        bytes.push(word as u8)
+    bytes
+
+fn loader_acceptance_le_v1(address: i64) -> [u8]:
+    var bytes: [u8] = []
+    var shift = 0
+    while shift < 64:
+        bytes.push(((address >> shift) & 255) as u8)
+        shift = shift + 8
+    bytes
+
+fn loader_acceptance_read_v1(address: i64, size: i64) -> [u8]:
+    # Callers supply a live published owner or an un-evicted file-cache mapping;
+    # all comparisons finish before release. No stale handle is read afterward.
+    unsafe(capabilities: [raw_ptr]):
+        native_mmap_read_bytes(address, 0, size)
+
+fn loader_acceptance_code_owner_v1(loader: LazyModuleLoader, path: text,
+        name: text, address: i64) -> bool:
+    if address <= 0 or not loader.modules.has(path) or not loader.jit_cell.has(0):
+        return false
+    val module = loader.modules[path]
+    if not module.symbols.has(name) or module.symbols[name].address != address:
+        return false
+    val mapper = loader.jit_cell[0].exec_mapper
+    val record = mapper.get_record(name)
+    if record.is_none() or not mapper.owner_is_retained(path): return false
+    if record!.owner_id != path or record!.address != address: return false
+    if not mapper.retained_generations.has(name): return false
+    mapper.retained_generations[name] == record!.generation
+
+fn loader_acceptance_data_owner_v1(loader: LazyModuleLoader, path: text,
+        name: text, address: i64) -> bool:
+    if address <= 0 or not loader.modules.has(path) or not loader.jit_cell.has(0):
+        return false
+    val module = loader.modules[path]
+    if not module.symbols.has(name) or module.symbols[name].address != address:
+        return false
+    if not loader.jit_cell[0].exec_mapper.owner_is_retained(path) or
+            not loader.native_group_data_sections.has(path):
+        return false
+    for section in loader.native_group_data_sections[path]:
+        if section.address == address and section.size >= 8: return true
+    false
+
+fn loader_acceptance_image_v1(platform: Platform, own: text, result: i64,
+        imported: text = "", overflow: bool = false) -> Result<[u8], text>:
+    if result < 0 or result > 255:
+        return Err("loader fixture return value is outside its admitted encoding")
+    var writer = SmfWriter.create_target(platform, Arch.X86_64)
+    # mov eax, imm32; ret. Zero-extension gives the same positive i64 result
+    # for the declared no-argument entry on the admitted hosted x86-64 ABIs.
+    writer.add_code_section(".text", [184, result, 0, 0, 0, 195])
+    writer.add_symbol(loader_acceptance_symbol_v1(own,
+        SmfWriterSymbolType.Function, 0, 6))
+    if imported != "":
+        writer.add_data_section(".data", [0, 0, 0, 0, 0, 0, 0, 0],
+            DataSectionKind.Mutable)
+        writer.add_symbol(loader_acceptance_symbol_v1(own + "_edge",
+            SmfWriterSymbolType.Object, 1, 8))
+        writer.add_symbol(loader_acceptance_symbol_v1(imported,
+            SmfWriterSymbolType.Function, -1, 0))
+        writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 2,
+            reloc_type: if overflow: RelocationType.Abs32 else: RelocationType.Abs64,
+            addend: if overflow: 4294967296 else: 0,
+            source_section_index: 1))
+    val image = writer.write()
+    if image.is_err(): return Err(image.unwrap_err())
+    Ok(loader_acceptance_bytes_v1(image.unwrap()))
+
+fn loader_acceptance_write_v1(path: text, platform: Platform, own: text,
+        result: i64, imported: text = "", overflow: bool = false) -> Result<[u8], text>:
+    val bytes = loader_acceptance_image_v1(platform, own, result, imported, overflow)?
+    if not file_write_bytes(path, bytes):
+        return Err("loader acceptance fixture write failed: {path}")
+    Ok(bytes)
+
+describe "Simple loader acceptance with explicit native and cache scope":
+    describe "REQ-08: retained executable and dependency ownership":
+        # @req REQ-08
+        it "should keep both callable owners and cyclic data edges after refused unload":
+            step("Create two target-pinned native functions with reciprocal data relocations")
+            val directory = loader_acceptance_directory_v1()
+            if directory.is_err():
+                fail(directory.unwrap_err())
+                return
+            val platform = loader_acceptance_platform_v1()
+            if platform.is_err():
+                fail(platform.unwrap_err())
+                return
+            val a = directory.unwrap() + "/a.smf"
+            val b = directory.unwrap() + "/b.smf"
+            val image_a = loader_acceptance_write_v1(a, platform.unwrap(), "acceptance_a", 7, "acceptance_b")
+            val image_b = loader_acceptance_write_v1(b, platform.unwrap(), "acceptance_b", 11, "acceptance_a")
+            if image_a.is_err():
+                fail(image_a.unwrap_err())
+                return
+            if image_b.is_err():
+                fail(image_b.unwrap_err())
+                return
+            val loader = lazymoduleloader_with_defaults()
+            val before = native_exec_memory_count()
+            if before < 0:
+                fail("native executable ownership counter is unavailable")
+                return
+            val loaded = moduleloader_load_native_batch_v1(loader, [a, b], 2)
+            if loaded.is_err():
+                fail(loaded.unwrap_err())
+                return
+            if not loader.modules.has(a) or not loader.modules.has(b):
+                fail("successful batch omitted a required module owner")
+                return
+            if not loader.modules[a].symbols.has("acceptance_a") or
+                    not loader.modules[a].symbols.has("acceptance_a_edge") or
+                    not loader.modules[b].symbols.has("acceptance_b") or
+                    not loader.modules[b].symbols.has("acceptance_b_edge"):
+                fail("successful batch omitted a required code/data binding")
+                return
+            val fn_a = loader.modules[a].symbols["acceptance_a"].address
+            val fn_b = loader.modules[b].symbols["acceptance_b"].address
+            val data_a = loader.modules[a].symbols["acceptance_a_edge"].address
+            val data_b = loader.modules[b].symbols["acceptance_b_edge"].address
+            val resident = native_exec_memory_count()
+            if resident <= before:
+                fail("native ownership counter did not observe the mapped executable resources")
+                return
+            if not loader_acceptance_code_owner_v1(loader, a, "acceptance_a", fn_a) or
+                    not loader_acceptance_code_owner_v1(loader, b, "acceptance_b", fn_b) or
+                    not loader_acceptance_data_owner_v1(loader, a, "acceptance_a_edge", data_a) or
+                    not loader_acceptance_data_owner_v1(loader, b, "acceptance_b_edge", data_b):
+                fail("batch did not publish the expected retained code/data owners")
+                return
+            step("Call the published native entries and verify both relocated dependencies")
+            val called_a = unsafe(capabilities: [raw_ptr]): native_call_function_0(fn_a)
+            val called_b = unsafe(capabilities: [raw_ptr]): native_call_function_0(fn_b)
+            if called_a.is_err():
+                fail(called_a.unwrap_err())
+                return
+            if called_b.is_err():
+                fail(called_b.unwrap_err())
+                return
+            expect(called_a.is_ok()).to_equal(true)
+            expect(called_b.is_ok()).to_equal(true)
+            if called_a.is_ok(): expect(called_a.unwrap()).to_equal(7)
+            if called_b.is_ok(): expect(called_b.unwrap()).to_equal(11)
+            expect(loader_acceptance_read_v1(data_a, 8)).to_equal(loader_acceptance_le_v1(fn_b))
+            expect(loader_acceptance_read_v1(data_b, 8)).to_equal(loader_acceptance_le_v1(fn_a))
+            step("Refuse unload without draining evidence and keep the same code and data callable")
+            val released_a = moduleloader_try_unload_v1(loader, a)
+            if released_a.is_ok():
+                fail("unexpected successful unload: saved code/data addresses must not be reused")
+                return
+            if not released_a.unwrap_err().starts_with("SMF-E-LIFETIME-UNQUALIFIED:"):
+                fail(released_a.unwrap_err())
+                return
+            val released_b = moduleloader_try_unload_v1(loader, b)
+            if released_b.is_ok():
+                fail("unexpected successful unload: saved code/data addresses must not be reused")
+                return
+            if not released_b.unwrap_err().starts_with("SMF-E-LIFETIME-UNQUALIFIED:"):
+                fail(released_b.unwrap_err())
+                return
+            if not loader_acceptance_code_owner_v1(loader, a, "acceptance_a", fn_a) or
+                    not loader_acceptance_code_owner_v1(loader, b, "acceptance_b", fn_b) or
+                    not loader_acceptance_data_owner_v1(loader, a, "acceptance_a_edge", data_a) or
+                    not loader_acceptance_data_owner_v1(loader, b, "acceptance_b_edge", data_b) or
+                    native_exec_memory_count() != resident:
+                fail("refused unload changed live resource identity or allocation ownership")
+                return
+            expect(released_a.is_err()).to_equal(true)
+            expect(released_b.is_err()).to_equal(true)
+            if released_a.is_err(): expect(released_a.unwrap_err()).to_start_with("SMF-E-LIFETIME-UNQUALIFIED:")
+            if released_b.is_err(): expect(released_b.unwrap_err()).to_start_with("SMF-E-LIFETIME-UNQUALIFIED:")
+            expect(loader.modules[a].symbols["acceptance_a"].address).to_equal(fn_a)
+            expect(loader.modules[b].symbols["acceptance_b"].address).to_equal(fn_b)
+            expect(native_exec_memory_count()).to_equal(resident)
+            expect(loader_acceptance_read_v1(data_a, 8)).to_equal(loader_acceptance_le_v1(fn_b))
+            expect(loader_acceptance_read_v1(data_b, 8)).to_equal(loader_acceptance_le_v1(fn_a))
+            val called_again = unsafe(capabilities: [raw_ptr]): native_call_function_0(fn_a)
+            expect(called_again.is_ok()).to_equal(true)
+            if called_again.is_ok(): expect(called_again.unwrap()).to_equal(7)
+
+        # @req REQ-08
+        it "should leave services cold when unloading an absent module":
+            step("Create an empty loader without executable mappings")
+            val loader = lazymoduleloader_with_defaults()
+            expect(moduleloader_any_heavy_service_created(loader)).to_equal(false)
+            step("Unload a missing module through the production typed API")
+            val released = moduleloader_try_unload_v1(loader, "absent.smf")
+            expect(released.is_ok()).to_equal(true)
+            if released.is_ok(): expect(released.unwrap()).to_equal(false)
+            expect(moduleloader_any_heavy_service_created(loader)).to_equal(false)
+            expect(loader.modules.len()).to_equal(0)
+
+        # @req REQ-08
+        it "should reject a raw import address without a lifetime owner before mapping":
+            step("Create a real artifact whose import has an address but no retained module owner")
+            val directory = loader_acceptance_directory_v1()
+            if directory.is_err():
+                fail(directory.unwrap_err())
+                return
+            val platform = loader_acceptance_platform_v1()
+            if platform.is_err():
+                fail(platform.unwrap_err())
+                return
+            val path = directory.unwrap() + "/unowned.smf"
+            val image = loader_acceptance_write_v1(path, platform.unwrap(), "acceptance_unowned", 7, "lost_owner")
+            if image.is_err():
+                fail(image.unwrap_err())
+                return
+            val loader = lazymoduleloader_with_defaults()
+            # Deliberately invalid input to the real preflight owner. This word
+            # is never mapped or called; accepting it would fail the scenario.
+            loader.global_symbol_addresses["lost_owner"] = 1234
+            val before = native_exec_memory_count()
+            if before < 0:
+                fail("native executable ownership counter is unavailable")
+                return
+            step("Require an ownership refusal without allocating executable memory")
+            val loaded = moduleloader_load_native_batch_v1(loader, [path], 1)
+            expect(loaded.is_err()).to_equal(true)
+            if loaded.is_err(): expect(loaded.unwrap_err()).to_contain("lifetime owner is unavailable")
+            expect(moduleloader_any_heavy_service_created(loader)).to_equal(false)
+            expect(loader.modules.len()).to_equal(0)
+            expect(native_exec_memory_count()).to_equal(before)
+
+    describe "REQ-10: file-mapping cache reuse and explicit invalidation, not native-cache admission":
+        # @req REQ-10
+        it "should reuse the same file mapping and preserve complete artifact bytes on a hit":
+            step("Write a valid SMF into a fresh exclusively owned directory")
+            val directory = loader_acceptance_directory_v1()
+            if directory.is_err():
+                fail(directory.unwrap_err())
+                return
+            val path = directory.unwrap() + "/cached.smf"
+            val image = loader_acceptance_write_v1(path, Platform.Any, "cache_entry", 7)
+            if image.is_err():
+                fail(image.unwrap_err())
+                return
+            val cache = SmfCache.new()
+            val first = cache.get(path)
+            if first.is_err():
+                fail(first.unwrap_err())
+                return
+            step("Read the same artifact again through the production cache")
+            val second = cache.get(path)
+            if second.is_err():
+                cache.clear()
+                fail(second.unwrap_err())
+                return
+            if second.unwrap().address <= 0 or second.unwrap().size != image.unwrap().len():
+                cache.clear()
+                fail("cache returned an invalid owned mapping extent")
+                return
+            expect(second.unwrap().address).to_equal(first.unwrap().address)
+            expect(cache.get_stats().cache_misses).to_equal(1)
+            expect(cache.get_stats().cache_hits).to_equal(1)
+            expect(cache.cached_count()).to_equal(1)
+            expect(loader_acceptance_read_v1(second.unwrap().address, second.unwrap().size)).to_equal(image.unwrap())
+            step("Release the owned file mapping after all byte comparisons")
+            cache.clear()
+            expect(cache.cached_count()).to_equal(0)
+            expect(cache.get_stats().total_memory).to_equal(0)
+
+        # @req REQ-10
+        it "should reload changed artifact bytes after an explicit cache eviction":
+            step("Cache the original file and release its mapping before replacing owned bytes")
+            val directory = loader_acceptance_directory_v1()
+            if directory.is_err():
+                fail(directory.unwrap_err())
+                return
+            val path = directory.unwrap() + "/changed.smf"
+            val old_image = loader_acceptance_write_v1(path, Platform.Any, "cache_changed", 7)
+            if old_image.is_err():
+                fail(old_image.unwrap_err())
+                return
+            val cache = SmfCache.new()
+            val first = cache.get(path)
+            if first.is_err():
+                fail(first.unwrap_err())
+                return
+            if not cache.evict(path):
+                fail("cache could not release its owned mapping before fixture replacement")
+                return
+            expect(cache.is_cached(path)).to_equal(false)
+            val new_image = loader_acceptance_write_v1(path, Platform.Any, "cache_changed", 11)
+            if new_image.is_err():
+                fail(new_image.unwrap_err())
+                return
+            step("Map the changed file and compare against its new complete bytes")
+            val refreshed = cache.get(path)
+            if refreshed.is_err():
+                fail(refreshed.unwrap_err())
+                return
+            if refreshed.unwrap().address <= 0 or refreshed.unwrap().size != new_image.unwrap().len():
+                cache.clear()
+                fail("cache returned an invalid refreshed mapping extent")
+                return
+            val actual = loader_acceptance_read_v1(refreshed.unwrap().address, refreshed.unwrap().size)
+            expect(actual).to_equal(new_image.unwrap())
+            expect(actual == old_image.unwrap()).to_equal(false)
+            expect(cache.get_stats().cache_misses).to_equal(2)
+            expect(cache.get_stats().cache_hits).to_equal(0)
+            cache.clear()
+            expect(cache.cached_count()).to_equal(0)
+
+        # @req REQ-10
+        it "should return a cache miss error without retaining a missing file mapping":
+            step("Select an absent child path inside a fresh owned directory")
+            val directory = loader_acceptance_directory_v1()
+            if directory.is_err():
+                fail(directory.unwrap_err())
+                return
+            val path = directory.unwrap() + "/not-created.smf"
+            val cache = SmfCache.new()
+            step("Request the missing file through the production cache owner")
+            val missing = cache.get(path)
+            expect(missing.is_err()).to_equal(true)
+            expect(cache.is_cached(path)).to_equal(false)
+            expect(cache.cached_count()).to_equal(0)
+            expect(cache.get_stats().cache_misses).to_equal(1)
+            expect(cache.get_stats().total_memory).to_equal(0)
+
+    describe "REQ-11: explicit admission bounds and owned executable resources":
+        # @req REQ-11
+        it "should admit a one-module batch at its bound and retain its callable resource":
+            step("Create one native function within the explicit one-module admission bound")
+            val directory = loader_acceptance_directory_v1()
+            if directory.is_err():
+                fail(directory.unwrap_err())
+                return
+            val platform = loader_acceptance_platform_v1()
+            if platform.is_err():
+                fail(platform.unwrap_err())
+                return
+            val path = directory.unwrap() + "/bounded.smf"
+            val image = loader_acceptance_write_v1(path, platform.unwrap(), "bounded_entry", 23)
+            if image.is_err():
+                fail(image.unwrap_err())
+                return
+            val loader = lazymoduleloader_with_defaults()
+            val before = native_exec_memory_count()
+            if before < 0:
+                fail("native executable ownership counter is unavailable")
+                return
+            val loaded = moduleloader_load_native_batch_v1(loader, [path], 1)
+            if loaded.is_err():
+                fail(loaded.unwrap_err())
+                return
+            if not loader.modules.has(path) or not loader.modules[path].symbols.has("bounded_entry"):
+                fail("successful bounded batch omitted its executable binding")
+                return
+            expect(loader.modules.len()).to_equal(1)
+            val address = loader.modules[path].symbols["bounded_entry"].address
+            val resident = native_exec_memory_count()
+            if resident <= before:
+                fail("native ownership counter did not observe the mapped executable resource")
+                return
+            if not loader_acceptance_code_owner_v1(loader, path, "bounded_entry", address):
+                fail("bounded batch did not publish its expected retained executable owner")
+                return
+            step("Call the admitted entry and refuse destruction without a drain proof")
+            val called = unsafe(capabilities: [raw_ptr]): native_call_function_0(address)
+            if called.is_err():
+                fail(called.unwrap_err())
+                return
+            expect(called.is_ok()).to_equal(true)
+            if called.is_ok(): expect(called.unwrap()).to_equal(23)
+            val destroyed = moduleloader_try_destroy_v1(loader)
+            if destroyed.is_ok():
+                fail("unexpected successful destroy: saved executable address must not be reused")
+                return
+            if not destroyed.unwrap_err().starts_with("SMF-E-LIFETIME-UNQUALIFIED:"):
+                fail(destroyed.unwrap_err())
+                return
+            if not loader_acceptance_code_owner_v1(loader, path, "bounded_entry", address) or
+                    native_exec_memory_count() != resident:
+                fail("refused destroy changed retained executable resource ownership")
+                return
+            expect(destroyed.is_err()).to_equal(true)
+            if destroyed.is_err(): expect(destroyed.unwrap_err()).to_start_with("SMF-E-LIFETIME-UNQUALIFIED:")
+            expect(loader.modules[path].symbols["bounded_entry"].address).to_equal(address)
+            expect(native_exec_memory_count()).to_equal(resident)
+
+        # @req REQ-11
+        it "should refuse generation exhaustion before allocating or recording new code":
+            step("Place the real mapper at its declared generation-capacity boundary")
+            val mapper = SharedExecMapper.new(SharedExecMapperConfig.default())
+            # Boundary-state injection exercises the real admission branch. It
+            # is not a claim that billions of native generations were executed.
+            mapper.generation = 2147483647
+            val before = native_exec_memory_count()
+            if before < 0:
+                fail("native executable ownership counter is unavailable")
+                return
+            val code: [u8] = [184, 7, 0, 0, 0, 195]
+            step("Request one further mapping and keep allocation and ownership unchanged")
+            val mapped = mapper.map_symbol("capacity-owner", "capacity_entry", code, false)
+            if mapped.is_ok():
+                # No address was published or called. Keep an unexpected
+                # admission failure from leaking this test-owned candidate.
+                mapper.clear()
+                fail("generation capacity unexpectedly admitted a new executable mapping")
+                return
+            expect(mapped.is_err()).to_equal(true)
+            if mapped.is_err(): expect(mapped.unwrap_err()).to_start_with("SMF-E-LIFETIME-CAPACITY:")
+            expect(mapper.records.len()).to_equal(0)
+            expect(mapper.total_bytes).to_equal(0)
+            expect(native_exec_memory_count()).to_equal(before)
+
+        # @req REQ-11
+        it "should reject an invalid batch bound before initializing loader services":
+            step("Create a cold loader and submit an invalid zero-module capacity")
+            val loader = lazymoduleloader_with_defaults()
+            val before = native_exec_memory_count()
+            if before < 0:
+                fail("native executable ownership counter is unavailable")
+                return
+            val loaded = moduleloader_load_native_batch_v1(loader, ["not-opened.smf"], 0)
+            expect(loaded.is_err()).to_equal(true)
+            if loaded.is_err(): expect(loaded.unwrap_err()).to_contain("module bound is invalid")
+            step("Confirm admission did not start services or allocate executable resources")
+            expect(moduleloader_any_heavy_service_created(loader)).to_equal(false)
+            expect(loader.modules.len()).to_equal(0)
+            expect(native_exec_memory_count()).to_equal(before)
+
+        # @req REQ-11
+        it "should release unpublished code and data when a mapped batch fails relocation":
+            step("Build two real artifacts with an overflowing data relocation in the second")
+            val directory = loader_acceptance_directory_v1()
+            if directory.is_err():
+                fail(directory.unwrap_err())
+                return
+            val platform = loader_acceptance_platform_v1()
+            if platform.is_err():
+                fail(platform.unwrap_err())
+                return
+            val a = directory.unwrap() + "/rollback-a.smf"
+            val b = directory.unwrap() + "/rollback-b.smf"
+            val image_a = loader_acceptance_write_v1(a, platform.unwrap(), "rollback_a", 7, "rollback_b")
+            val image_b = loader_acceptance_write_v1(b, platform.unwrap(), "rollback_b", 11, "rollback_a", true)
+            if image_a.is_err():
+                fail(image_a.unwrap_err())
+                return
+            if image_b.is_err():
+                fail(image_b.unwrap_err())
+                return
+            val loader = lazymoduleloader_with_defaults()
+            val before = native_exec_memory_count()
+            if before < 0:
+                fail("native executable ownership counter is unavailable")
+                return
+            step("Let the production relocation owner reject the overflowing Abs32 value")
+            val loaded = moduleloader_load_native_batch_v1(loader, [a, b], 2)
+            expect(loaded.is_err()).to_equal(true)
+            if loaded.is_err(): expect(loaded.unwrap_err()).to_contain("relocation failed")
+            step("Verify rollback removed every unpublished module, data section and code record")
+            expect(loader.modules.len()).to_equal(0)
+            expect(loader.global_symbols.len()).to_equal(0)
+            expect(loader.global_symbol_addresses.len()).to_equal(0)
+            expect(loader.native_group_data_sections.len()).to_equal(0)
+            if not loader.jit_cell.has(0):
+                fail("relocation failure did not reach the mapped-resource rollback path")
+                return
+            expect(loader.jit_cell[0].exec_mapper.records.len()).to_equal(0)
+            expect(native_exec_memory_count()).to_equal(before)
