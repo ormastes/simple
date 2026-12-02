@@ -1,0 +1,103 @@
+#!/bin/sh
+# Fail-closed verification & inventory gate for Simple Host Access through SoSIX and HAL.
+# Verdict is ALWAYS the last stdout line: PASS (0) / FAIL (1) / ERROR (2).
+
+set -u
+
+ANALYTIC=0
+INVENTORY_ONLY=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --analytic) ANALYTIC=1; shift ;;
+        --inventory-only) INVENTORY_ONLY=1; shift ;;
+        *) echo "ERROR - unknown argument: $1"; exit 2 ;;
+    esac
+done
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+cd "$ROOT" || { echo "ERROR - cannot cd to repo root"; exit 2; }
+
+find_simple_compiler() {
+    for c in \
+        "${SIMPLE_BIN:-}" \
+        "$ROOT/bin/simple" \
+        "/home/yoon/.simple/prov/linux-release-d6f53351c75/candidate/stage2/x86_64-unknown-linux-gnu/simple" \
+        "/home/yoon/.local/bin/simple-bootstrap"
+    do
+        if [ -n "$c" ] && [ -x "$c" ]; then
+            printf '%s\n' "$c"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Measure pinned-revision candidate inventory across core scopes (read-only).
+measure_scope_inventory() {
+    scope_dir="$1"
+    if [ ! -d "$scope_dir" ]; then
+        printf '%s: missing\n' "$scope_dir"
+        return 0
+    fi
+    files_cnt=$(find "$scope_dir" -type f -name '*.spl' 2>/dev/null | wc -l | tr -d ' ')
+    sosix_cnt=$(grep -rnE '\b(rt_file_|rt_fd_|rt_mmap|rt_munmap|rt_mprotect|rt_process_|rt_env_|rt_socket_|rt_net_)[a-z0-9_]*[[:space:]]*\(' "$scope_dir" --include='*.spl' 2>/dev/null | wc -l | tr -d ' ')
+    hal_cnt=$(grep -rnE '\b(rt_mmio_|rt_volatile_|rt_port_|syscall_raw)[a-z0-9_]*[[:space:]]*\(' "$scope_dir" --include='*.spl' 2>/dev/null | wc -l | tr -d ' ')
+    extern_cnt=$(grep -rnE '^[[:space:]]*(pub[[:space:]]+)?extern fn ' "$scope_dir" --include='*.spl' 2>/dev/null | wc -l | tr -d ' ')
+    printf '  %-14s files=%s sosix_call_sites=%s hal_call_sites=%s extern_decls=%s\n' \
+        "$scope_dir" "$files_cnt" "$sosix_cnt" "$hal_cnt" "$extern_cnt"
+}
+
+REV=$(git rev-parse --short HEAD 2>/dev/null || printf 'unknown')
+echo "=== Host-Access SoSIX/HAL Baseline Inventory (rev=${REV}, analytic=${ANALYTIC}) ==="
+measure_scope_inventory "src/lib"
+measure_scope_inventory "src/compiler"
+measure_scope_inventory "src/app"
+measure_scope_inventory "src/os"
+
+if [ "$INVENTORY_ONLY" -eq 1 ]; then
+    echo "PASS - host-access inventory collected at rev=${REV}"
+    exit 0
+fi
+
+COMPILER=$(find_simple_compiler) || {
+    echo "ERROR - no pure-Simple compiler found for native contract verification"
+    exit 2
+}
+echo "Using pure-Simple compiler: $COMPILER"
+
+WORK_BIN_DIR=$(mktemp -d /tmp/host_access_verify.XXXXXX) || {
+    echo "ERROR - mktemp failed"
+    exit 2
+}
+trap 'rm -rf "$WORK_BIN_DIR"' EXIT
+
+CONTRACT_BIN="$WORK_BIN_DIR/host_access_native_contract_check"
+
+echo "--- Compiling host_access_native_contract_check.spl ---"
+if ! "$COMPILER" native-build --source "$ROOT/src/compiler" --source "$ROOT/src/lib" \
+    --entry "$ROOT/test/01_unit/compiler/lint/host_access/host_access_native_contract_check.spl" \
+    --output "$CONTRACT_BIN" >"$WORK_BIN_DIR/contract_build.log" 2>&1; then
+    tail -n 40 "$WORK_BIN_DIR/contract_build.log"
+    echo "FAIL - native build of host_access_native_contract_check.spl failed"
+    exit 1
+fi
+
+echo "--- Running host_access_native_contract_check ---"
+CONTRACT_OUT=$("$CONTRACT_BIN" 2>&1)
+CONTRACT_RC=$?
+printf '%s\n' "$CONTRACT_OUT"
+if [ "$CONTRACT_RC" -ne 0 ]; then
+    echo "FAIL - host_access_native_contract_check exited nonzero ($CONTRACT_RC)"
+    exit 1
+fi
+if printf '%s\n' "$CONTRACT_OUT" | grep -q "(0 assertions passed)"; then
+    echo "FAIL - vacuous 0 assertions passed"
+    exit 1
+fi
+if ! printf '%s\n' "$CONTRACT_OUT" | grep -q "^PASS: host_access_native_contract_check"; then
+    echo "FAIL - missing PASS verdict from host_access_native_contract_check"
+    exit 1
+fi
+
+echo "PASS - host-access SoSIX/HAL native contract & RAW-RT regression checks passed (rev=${REV})"
+exit 0

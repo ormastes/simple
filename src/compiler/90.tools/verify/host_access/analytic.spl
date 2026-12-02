@@ -1,0 +1,353 @@
+# Analytic Build Verification for Host Access (SoSIX and HAL)
+#
+# Whole-program reachability, startup transition verification, native ABI
+# import inspection, cache key invalidation, and PR fingerprint diffing.
+# Kept outside the normal compiler link closure (90.tools/verify).
+# Architecture: doc/04_architecture/runtime/rt_api/host_access_sosix_hal.md
+
+use compiler.common.host_access.policy.{
+    HostAccessPolicy, HostAccessRequest, HostAccessDecision,
+    classify_native_origin, evaluate_host_access_grant
+}
+
+# reason: analytic call graph edge carries target_known and boundary metadata flags
+@allow(primitive_api)
+pub struct CallGraphEdge:
+    caller_module: text
+    caller_fn: text
+    callee_symbol: text
+    edge_kind: text
+    target_known: bool
+    is_public_provider_boundary: bool
+    declared_tag_id: text
+
+# reason: analytic graph finding carries grouped transitive suppression count
+@allow(primitive_api)
+pub struct GraphHostAccessFinding:
+    rule_id: text
+    first_repairable_edge: text
+    callee_symbol: text
+    origin_kind: text
+    decision_status: text
+    suppressed_transitive_count: i64
+    reason: text
+
+# reason: analytic graph result carries pass/fail status and grouped count
+@allow(primitive_api)
+pub struct GraphHostAccessResult:
+    passed: bool
+    findings: [GraphHostAccessFinding]
+    grouped_count: i64
+
+pub struct StartupTransitionStep:
+    actor_role: text
+    state_before: text
+    action: text
+    state_after: text
+    operation: text
+
+# reason: startup state-machine verdict carries pass/fail status and step index
+@allow(primitive_api)
+pub struct StartupVerificationResult:
+    passed: bool
+    violation_code: text
+    violation_step: i64
+    reason: text
+
+# reason: native artifact inspection input carries opaque/asm/evidence booleans
+@allow(primitive_api)
+pub struct NativeImportRecord:
+    artifact_kind: text
+    target_abi: text
+    raw_symbol: text
+    module_owner: text
+    is_opaque_archive: bool
+    has_inline_asm_or_mmio: bool
+    has_origin_trust_evidence: bool
+
+pub struct NativeInspectionResult:
+    policy_compliance: text
+    inventory_coverage: text
+    normalized_symbols: [text]
+    violations: [text]
+    incomplete_reasons: [text]
+
+# reason: PR fingerprint ratchet diff carries pass/fail boolean
+@allow(primitive_api)
+pub struct FingerprintDiff:
+    passed: bool
+    added: [text]
+    removed: [text]
+
+# reason: analytic report summary carries findings and incomplete counts
+@allow(primitive_api)
+pub struct AnalyticHostAccessReport:
+    policy_compliance: text
+    inventory_coverage: text
+    formal_status: text
+    cache_key: text
+    findings_count: i64
+    incomplete_count: i64
+
+fn _haa_list_contains(items: [text], target: text) -> bool:
+    for item in items:
+        if item == target:
+            return true
+    false
+
+pub fn analyze_host_access_graph(
+    edges: [CallGraphEdge],
+    policy: HostAccessPolicy,
+    execution_domain: text,
+    target: text,
+    phase: text,
+    today_iso: text
+) -> GraphHostAccessResult:
+    """Walk cross-module/indirect edges, stopping at approved public provider boundaries
+    and grouping repeated transitive findings under the first repairable edge."""
+    var findings: [GraphHostAccessFinding] = []
+    var seen_edge_keys: [text] = []
+    var grouped_count: i64 = 0
+
+    for edge in edges:
+        if edge.is_public_provider_boundary:
+            # Stop consumer diagnostics at an approved public provider contract boundary;
+            # provider internals are audited separately under their own binding.
+            continue
+
+        if edge.edge_kind == "fn_ptr" or edge.edge_kind == "dynamic_lookup" or edge.edge_kind == "jit_table":
+            if not edge.target_known:
+                val key = "{edge.caller_module}.{edge.caller_fn}->{edge.callee_symbol}"
+                if _haa_list_contains(seen_edge_keys, key):
+                    grouped_count = grouped_count + 1
+                    continue
+                seen_edge_keys.push(key)
+                findings.push(GraphHostAccessFinding(
+                    rule_id: "HOST-ACCESS-003",
+                    first_repairable_edge: key,
+                    callee_symbol: edge.callee_symbol,
+                    origin_kind: "dynamic_lookup",
+                    decision_status: "Unresolved",
+                    suppressed_transitive_count: 0,
+                    reason: "indirect {edge.edge_kind} target `{edge.callee_symbol}` is unbounded; require bounded registry or trust record"
+                ))
+                continue
+
+        val origin = classify_native_origin(edge.callee_symbol, true, edge.edge_kind == "asm", false)
+        val req = HostAccessRequest(
+            module_binding: edge.caller_module,
+            symbol: edge.callee_symbol,
+            origin_kind: origin,
+            execution_domain: execution_domain,
+            target: target,
+            phase: phase,
+            entry: edge.caller_fn,
+            declared_tag_id: edge.declared_tag_id,
+            today_iso: today_iso
+        )
+        val dec = evaluate_host_access_grant(policy, req)
+        if dec.status != "Approved":
+            val edge_key = "{edge.caller_module}.{edge.caller_fn}->{edge.callee_symbol}"
+            if _haa_list_contains(seen_edge_keys, edge_key):
+                grouped_count = grouped_count + 1
+                continue
+            seen_edge_keys.push(edge_key)
+            findings.push(GraphHostAccessFinding(
+                rule_id: dec.rule_id,
+                first_repairable_edge: edge_key,
+                callee_symbol: edge.callee_symbol,
+                origin_kind: origin,
+                decision_status: dec.status,
+                suppressed_transitive_count: 0,
+                reason: dec.reason
+            ))
+
+    GraphHostAccessResult(
+        passed: findings.len() == 0,
+        findings: findings,
+        grouped_count: grouped_count
+    )
+
+pub fn verify_startup_transitions(steps: [StartupTransitionStep]) -> StartupVerificationResult:
+    """Verify bounded startup/prefetch/mapping/handoff state transitions."""
+    var handed_off = false
+    var idx: i64 = 0
+    for step in steps:
+        idx = idx + 1
+        if step.actor_role == "pure_launch_plan":
+            if step.action == "io" or step.action == "map_image" or step.action == "exec_image":
+                return StartupVerificationResult(
+                    passed: false,
+                    violation_code: "HOST-ACCESS-006",
+                    violation_step: idx,
+                    reason: "pure launch plan attempted `{step.action}` ({step.operation}); launch planning must stay pure"
+                )
+        if step.action == "prefetch" and (step.state_after == "executing" or step.operation == "exec_image" or step.operation == "map_executable"):
+            return StartupVerificationResult(
+                passed: false,
+                violation_code: "HOST-ACCESS-006",
+                violation_step: idx,
+                reason: "hover/startup prefetch attempted to execute or map callable code"
+            )
+        if step.action == "map_image":
+            if handed_off or step.state_before == "post_handoff":
+                return StartupVerificationResult(
+                    passed: false,
+                    violation_code: "HOST-ACCESS-006",
+                    violation_step: idx,
+                    reason: "post-handoff code attempted re-entry into pre_runtime early mapping"
+                )
+            if step.actor_role != "startup_adapter":
+                return StartupVerificationResult(
+                    passed: false,
+                    violation_code: "HOST-ACCESS-006",
+                    violation_step: idx,
+                    reason: "actor role `{step.actor_role}` cannot perform initial image mapping"
+                )
+        if step.action == "handoff" or step.state_after == "post_handoff":
+            handed_off = true
+    StartupVerificationResult(
+        passed: true,
+        violation_code: "",
+        violation_step: 0,
+        reason: "all startup, prefetch, failure/retry, and handoff invariants satisfied"
+    )
+
+pub fn normalize_native_import_symbol(target_abi: text, raw_symbol: text) -> text:
+    """Normalize PE (MinGW/MSVC), Mach-O, ELF, and WASM symbol decorations to canonical identity."""
+    var sym = raw_symbol.trim()
+    if sym == "":
+        return ""
+    if target_abi == "windows-msvc" or target_abi == "windows-gnu" or target_abi.contains("windows"):
+        if sym.starts_with("__imp_"):
+            sym = sym.substring(6, sym.byte_len())
+        if sym.starts_with("_") and not sym.starts_with("__"):
+            sym = sym.substring(1, sym.byte_len())
+        val at_pos = sym.find("@")
+        if at_pos > 0:
+            sym = sym.substring(0, at_pos)
+        return sym
+    if target_abi.contains("darwin") or target_abi.contains("macos"):
+        if sym.starts_with("_") and not sym.starts_with("__"):
+            sym = sym.substring(1, sym.byte_len())
+        return sym
+    if target_abi.contains("wasm"):
+        val colon_pos = sym.find(":")
+        if colon_pos >= 0 and colon_pos + 1 < sym.byte_len():
+            sym = sym.substring(colon_pos + 1, sym.byte_len())
+        return sym
+    # ELF / Linux / FreeBSD / SimpleOS versioned symbols (e.g. mmap@GLIBC_2.2.5)
+    val ver_pos = sym.find("@")
+    if ver_pos > 0:
+        sym = sym.substring(0, ver_pos)
+    sym
+
+pub fn inspect_native_imports(
+    records: [NativeImportRecord],
+    policy: HostAccessPolicy,
+    target: text,
+    phase: text,
+    today_iso: text
+) -> NativeInspectionResult:
+    """Inspect normalized native object/image imports and flag opaque/asm evidence gaps."""
+    var normalized: [text] = []
+    var violations: [text] = []
+    var incomplete: [text] = []
+
+    for rec in records:
+        if (rec.is_opaque_archive or rec.has_inline_asm_or_mmio) and not rec.has_origin_trust_evidence:
+            val kind = if rec.is_opaque_archive: "opaque_archive" else: "inline_asm_or_mmio"
+            incomplete.push("{rec.module_owner}: {kind} `{rec.raw_symbol}` missing origin/trust evidence")
+            continue
+
+        val canon = normalize_native_import_symbol(rec.target_abi, rec.raw_symbol)
+        normalized.push(canon)
+        val origin = classify_native_origin(canon, true, rec.has_inline_asm_or_mmio, false)
+        if origin == "pure_simple" or origin == "pure_foreign_math":
+            continue
+
+        val req = HostAccessRequest(
+            module_binding: rec.module_owner,
+            symbol: canon,
+            origin_kind: origin,
+            execution_domain: "target_runtime",
+            target: target,
+            phase: phase,
+            entry: "",
+            declared_tag_id: "",
+            today_iso: today_iso
+        )
+        val dec = evaluate_host_access_grant(policy, req)
+        if dec.status != "Approved":
+            violations.push("[{dec.rule_id}] {rec.module_owner} imports `{canon}` (raw `{rec.raw_symbol}`): {dec.reason}")
+
+    val compliance = if violations.len() == 0: "Compliant" else: "NonCompliant"
+    val coverage = if incomplete.len() == 0: "Complete" else: "Incomplete"
+    NativeInspectionResult(
+        policy_compliance: compliance,
+        inventory_coverage: coverage,
+        normalized_symbols: normalized,
+        violations: violations,
+        incomplete_reasons: incomplete
+    )
+
+pub fn compute_analytic_cache_key(
+    source_digest: text,
+    dep_summaries_digest: text,
+    target_abi: text,
+    build_flags: text,
+    policy_hash: text,
+    extractor_id: text,
+    toolchain_id: text
+) -> text:
+    """Deterministic cache identity; mutating any input invalidates cached qualification."""
+    "ha_cache_v1|src={source_digest}|deps={dep_summaries_digest}|abi={target_abi}|flags={build_flags}|policy={policy_hash}|ext={extractor_id}|tc={toolchain_id}"
+
+fn _haa_count_in(items: [text], target: text) -> i64:
+    var count: i64 = 0
+    for item in items:
+        if item == target:
+            count = count + 1
+    count
+
+pub fn compare_host_access_fingerprints(base_fps: [text], head_fps: [text]) -> FingerprintDiff:
+    """Compare site fingerprint multisets; any new violation fails even if another disappears."""
+    var unique_all: [text] = []
+    for fp in base_fps:
+        if not _haa_list_contains(unique_all, fp):
+            unique_all.push(fp)
+    for fp in head_fps:
+        if not _haa_list_contains(unique_all, fp):
+            unique_all.push(fp)
+
+    var added: [text] = []
+    var removed: [text] = []
+    for fp in unique_all:
+        val b_cnt = _haa_count_in(base_fps, fp)
+        val h_cnt = _haa_count_in(head_fps, fp)
+        if h_cnt > b_cnt:
+            var d = h_cnt - b_cnt
+            while d > 0:
+                added.push(fp)
+                d = d - 1
+        elif b_cnt > h_cnt:
+            var d = b_cnt - h_cnt
+            while d > 0:
+                removed.push(fp)
+                d = d - 1
+
+    FingerprintDiff(
+        passed: added.len() == 0,
+        added: added,
+        removed: removed
+    )
+
+pub fn format_analytic_report_sdn(report: AnalyticHostAccessReport) -> text:
+    """Emit SDN report with separate policy_compliance, inventory_coverage, and formal_status."""
+    "host_access_analytic_report:\n" +
+    "  policy_compliance: \"{report.policy_compliance}\"\n" +
+    "  inventory_coverage: \"{report.inventory_coverage}\"\n" +
+    "  formal_status: \"{report.formal_status}\"\n" +
+    "  cache_key: \"{report.cache_key}\"\n" +
+    "  findings_count: {report.findings_count}\n" +
+    "  incomplete_count: {report.incomplete_count}\n"

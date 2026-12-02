@@ -1,0 +1,772 @@
+# Shared Host-Access Policy & Grant Evaluator (SoSIX and HAL)
+#
+# Pure policy model (zero I/O, zero externs) shared by ordinary compilation,
+# local lint / LSP, and analytic verification.
+# Architecture: doc/04_architecture/runtime/rt_api/host_access_sosix_hal.md
+
+pub val CAP_NONE: i64 = 0
+pub val CAP_SOSIX_FS: i64 = 1
+pub val CAP_SOSIX_PROC: i64 = 2
+pub val CAP_SOSIX_ENV: i64 = 4
+pub val CAP_SOSIX_NET: i64 = 8
+pub val CAP_STARTUP_VM: i64 = 16
+pub val CAP_HAL_MMIO: i64 = 32
+pub val CAP_HAL_PORT: i64 = 64
+pub val CAP_HAL_ASM: i64 = 128
+pub val CAP_DYNAMIC_LOOKUP: i64 = 256
+
+# reason: host-access grant capability mask and metadata are canonical policy fields
+@allow(primitive_api)
+pub struct HostAccessGrant:
+    id: text
+    owner: text
+    role: text
+    binding: text
+    execution_domain: text
+    target: text
+    phase: text
+    operation: text
+    native_bindings: [text]
+    permitted_entry: [text]
+    capability_mask: i64
+    lifetime: text
+    reason: text
+    evidence: text
+    expires_on: text
+
+# reason: host-access replacement descriptor carries safe_autofix boolean flag
+@allow(primitive_api)
+pub struct HostAccessReplacement:
+    symbol: text
+    domain: text
+    wrapper: text
+    import_module: text
+    safe_autofix: bool
+    note: text
+
+pub struct HostAccessForbiddenType:
+    type_name: text
+    replacement: text
+    note: text
+
+pub struct HostAccessPolicy:
+    policy_version: text
+    authority: text
+    mode: text
+    baseline_revision: text
+    grants: [HostAccessGrant]
+    replacements: [HostAccessReplacement]
+    forbidden_public_types: [HostAccessForbiddenType]
+
+pub struct HostAccessRequest:
+    module_binding: text
+    symbol: text
+    origin_kind: text
+    execution_domain: text
+    target: text
+    phase: text
+    entry: text
+    declared_tag_id: text
+    today_iso: text
+
+# reason: host-access policy decision carries safe_autofix boolean flag
+@allow(primitive_api)
+pub struct HostAccessDecision:
+    status: text
+    rule_id: text
+    grant_id: text
+    reason: text
+    replacement: text
+    import_module: text
+    safe_autofix: bool
+    note: text
+
+# reason: capability bitmask lookup for fast host-access pre-filtering
+@allow(primitive_api)
+pub fn capability_mask_for_origin(origin_kind: text, symbol: text) -> i64:
+    if origin_kind == "pure_simple" or origin_kind == "pure_foreign_math":
+        return CAP_NONE
+    if origin_kind == "hal_mmio":
+        return CAP_HAL_MMIO
+    if origin_kind == "hal_port_io":
+        return CAP_HAL_PORT
+    if origin_kind == "hal_asm_syscall":
+        return CAP_HAL_ASM
+    if origin_kind == "dynamic_lookup":
+        return CAP_DYNAMIC_LOOKUP
+    if symbol.starts_with("rt_mmap") or symbol.starts_with("rt_munmap") or
+       symbol == "rt_mprotect" or symbol.starts_with("rt_madvise") or
+       symbol.starts_with("rt_msync") or symbol == "rt_mlock" or symbol == "rt_munlock" or
+       symbol == "rt_open_fd" or symbol == "rt_close_fd" or symbol == "mmap" or
+       symbol == "munmap" or symbol == "mprotect" or symbol == "VirtualAlloc" or
+       symbol == "VirtualProtect":
+        return CAP_STARTUP_VM
+    if symbol.starts_with("rt_process_") or symbol == "fork" or symbol == "execve" or
+       symbol == "posix_spawn" or symbol == "CreateProcessW":
+        return CAP_SOSIX_PROC
+    if symbol.starts_with("rt_env_") or symbol == "getenv" or symbol == "setenv":
+        return CAP_SOSIX_ENV
+    if symbol.starts_with("rt_socket_") or symbol.starts_with("rt_net_") or
+       symbol == "socket" or symbol == "connect":
+        return CAP_SOSIX_NET
+    if symbol.starts_with("rt_file_") or symbol.starts_with("rt_fd_") or
+       symbol.starts_with("rt_dir_") or symbol.starts_with("rt_io_") or
+       symbol == "open" or symbol == "openat" or symbol == "read" or
+       symbol == "pread" or symbol == "write" or symbol == "pwrite" or
+       symbol == "close" or symbol == "CreateFileA" or symbol == "CreateFileW" or
+       symbol == "ReadFile" or symbol == "WriteFile":
+        return CAP_SOSIX_FS
+    if origin_kind == "sosix_intrinsic" or origin_kind == "libc_os_sffi":
+        return CAP_SOSIX_FS
+    CAP_NONE
+
+fn _ha_list_contains(items: [text], target: text) -> bool:
+    for item in items:
+        if item == target:
+            return true
+    false
+
+fn _ha_list_intersect(a: [text], b: [text]) -> [text]:
+    var out: [text] = []
+    for item in a:
+        if _ha_list_contains(b, item) and not _ha_list_contains(out, item):
+            out.push(item)
+    out
+
+fn _ha_capability_mask_for_bindings(role: text, bindings: [text]) -> i64:
+    var mask: i64 = 0
+    for sym in bindings:
+        val kind = classify_native_origin(sym, true, false, false)
+        mask = mask | capability_mask_for_origin(kind, sym)
+    if role == "startup_adapter":
+        mask = mask | CAP_STARTUP_VM
+    mask
+
+# reason: boolean origin flags classify extern/asm/local Simple call sites
+@allow(primitive_api)
+pub fn classify_native_origin(symbol: text, is_extern: bool, is_asm: bool, is_local_simple_fn: bool) -> text:
+    """Classify a symbol or site into a deterministic host-access origin kind."""
+    if is_local_simple_fn and not is_extern and not is_asm:
+        return "pure_simple"
+    if is_asm or symbol == "syscall_raw" or symbol == "rt_syscall_raw" or
+       symbol == "syscall" or symbol == "rt_syscall":
+        return "hal_asm_syscall"
+    if not is_extern and not is_asm:
+        # Unresolved call candidate: still inspect known raw/HAL/libc names if
+        # not shadowed by a local pure Simple fn.
+        if not symbol.starts_with("rt_") and not symbol.starts_with("mmio_") and
+           not symbol.starts_with("volatile_") and not symbol.starts_with("port_") and
+           symbol != "open" and symbol != "openat" and symbol != "pread" and
+           symbol != "pwrite" and symbol != "mmap" and symbol != "munmap" and
+           symbol != "mprotect" and symbol != "ioctl" and symbol != "dlopen" and
+           symbol != "dlsym" and symbol != "dlclose" and symbol != "getenv" and
+           symbol != "setenv" and symbol != "fork" and symbol != "execve" and
+           symbol != "posix_spawn" and symbol != "CreateFileW" and symbol != "CreateFileA":
+            return "pure_simple"
+    if symbol == "sin" or symbol == "cos" or symbol == "tan" or symbol == "sqrt" or
+       symbol == "fma" or symbol == "floor" or symbol == "ceil" or symbol == "fabs" or
+       symbol == "pow" or symbol == "exp" or symbol == "log" or symbol == "log2" or
+       symbol == "log10" or symbol == "round" or symbol == "trunc" or
+       symbol == "sinf" or symbol == "cosf" or symbol == "sqrtf" or symbol == "fabsf":
+        return "pure_foreign_math"
+    if symbol.starts_with("rt_mmio_") or symbol.starts_with("rt_volatile_") or
+       symbol.starts_with("mmio_read") or symbol.starts_with("mmio_write") or
+       symbol.starts_with("volatile_read") or symbol.starts_with("volatile_write"):
+        return "hal_mmio"
+    if symbol.starts_with("rt_port_in") or symbol.starts_with("rt_port_out") or
+       symbol == "rt_inb" or symbol == "rt_outb" or symbol == "rt_inw" or
+       symbol == "rt_outw" or symbol == "rt_inl" or symbol == "rt_outl" or
+       symbol.starts_with("port_in") or symbol.starts_with("port_out"):
+        return "hal_port_io"
+    if symbol == "dlopen" or symbol == "dlsym" or symbol == "dlclose" or
+       symbol == "rt_dlopen" or symbol == "rt_dlsym" or
+       symbol == "LoadLibraryA" or symbol == "LoadLibraryW" or symbol == "GetProcAddress":
+        return "dynamic_lookup"
+    if symbol.starts_with("rt_file_") or symbol.starts_with("rt_fd_") or
+       symbol == "rt_open_fd" or symbol == "rt_close_fd" or
+       symbol.starts_with("rt_mmap") or symbol.starts_with("rt_munmap") or
+       symbol == "rt_mprotect" or symbol.starts_with("rt_madvise") or
+       symbol.starts_with("rt_msync") or symbol == "rt_mlock" or symbol == "rt_munlock" or
+       symbol.starts_with("rt_process_") or symbol.starts_with("rt_env_") or
+       symbol.starts_with("rt_socket_") or symbol.starts_with("rt_net_") or
+       symbol.starts_with("rt_dir_") or symbol.starts_with("rt_time_") or
+       symbol.starts_with("rt_io_") or symbol == "rt_secure_temp_dir" or
+       symbol == "rt_current_task_id" or symbol == "spl_thread_current_id" or
+       symbol.starts_with("rt_ptr_") or symbol == "rt_array_data_ptr" or
+       symbol.starts_with("rt_call_ptr_") or symbol == "rt_bytes_from_raw":
+        return "sosix_intrinsic"
+    if symbol == "open" or symbol == "openat" or symbol == "read" or symbol == "pread" or
+       symbol == "write" or symbol == "pwrite" or symbol == "close" or
+       symbol == "mmap" or symbol == "munmap" or symbol == "mprotect" or
+       symbol == "ioctl" or symbol == "fork" or symbol == "execve" or
+       symbol == "posix_spawn" or symbol == "getenv" or symbol == "setenv" or
+       symbol == "socket" or symbol == "connect" or
+       symbol == "CreateFileA" or symbol == "CreateFileW" or
+       symbol == "ReadFile" or symbol == "WriteFile" or
+       symbol == "VirtualAlloc" or symbol == "VirtualProtect" or symbol == "CreateProcessW":
+        return "libc_os_sffi"
+    if is_extern:
+        return "unknown"
+    "pure_simple"
+
+fn _ha_strip_quotes(s: text) -> text:
+    val t = s.trim()
+    val blen = t.byte_len()
+    if blen >= 2 and t.starts_with("\"") and t.ends_with("\""):
+        return t.substring(1, blen - 1)
+    t
+
+fn _ha_split_csv_row(line: text) -> [text]:
+    var fields: [text] = []
+    var current = ""
+    var in_quotes = false
+    var i = 0
+    val blen = line.byte_len()
+    while i < blen:
+        val ch = line.substring(i, i + 1)
+        if ch == "\"":
+            in_quotes = not in_quotes
+            current = current + ch
+        elif ch == "," and not in_quotes:
+            fields.push(_ha_strip_quotes(current))
+            current = ""
+        else:
+            current = current + ch
+        i = i + 1
+    fields.push(_ha_strip_quotes(current))
+    fields
+
+fn _ha_split_semicolon_list(raw: text) -> [text]:
+    var out: [text] = []
+    val trimmed = raw.trim()
+    if trimmed == "":
+        return out
+    for part in trimmed.split(";"):
+        val p = part.trim()
+        if p != "":
+            out.push(p)
+    out
+
+pub fn parse_host_access_policy_sdn(sdn_text: text) -> HostAccessPolicy:
+    """Parse reviewed SDN policy tables into a HostAccessPolicy struct."""
+    var policy_version = "1"
+    var authority = "root"
+    var mode = "ratchet"
+    var baseline_revision = ""
+    var grants: [HostAccessGrant] = []
+    var replacements: [HostAccessReplacement] = []
+    var forbidden_types: [HostAccessForbiddenType] = []
+
+    var section = ""
+    for raw_line in sdn_text.split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        if trimmed.starts_with("policy_meta "):
+            section = "policy_meta"
+            continue
+        if trimmed.starts_with("host_access_grants "):
+            section = "grants"
+            continue
+        if trimmed.starts_with("host_access_replacements "):
+            section = "replacements"
+            continue
+        if trimmed.starts_with("host_access_forbidden_public_types "):
+            section = "forbidden_types"
+            continue
+
+        val cols = _ha_split_csv_row(trimmed)
+        if section == "policy_meta" and cols.len() >= 2:
+            if cols[0] == "policy_version":
+                policy_version = cols[1]
+            elif cols[0] == "authority":
+                authority = cols[1]
+            elif cols[0] == "mode":
+                mode = cols[1]
+            elif cols[0] == "baseline_revision":
+                baseline_revision = cols[1]
+        elif section == "grants" and cols.len() >= 14:
+            val bindings = _ha_split_semicolon_list(cols[8])
+            val entries = _ha_split_semicolon_list(cols[9])
+            grants.push(HostAccessGrant(
+                id: cols[0],
+                owner: cols[1],
+                role: cols[2],
+                binding: cols[3],
+                execution_domain: cols[4],
+                target: cols[5],
+                phase: cols[6],
+                operation: cols[7],
+                native_bindings: bindings,
+                permitted_entry: entries,
+                capability_mask: _ha_capability_mask_for_bindings(cols[2], bindings),
+                lifetime: cols[10],
+                reason: cols[11],
+                evidence: cols[12],
+                expires_on: cols[13]
+            ))
+        elif section == "replacements" and cols.len() >= 6:
+            replacements.push(HostAccessReplacement(
+                symbol: cols[0],
+                domain: cols[1],
+                wrapper: cols[2],
+                import_module: cols[3],
+                safe_autofix: cols[4] == "true",
+                note: cols[5]
+            ))
+        elif section == "forbidden_types" and cols.len() >= 3:
+            forbidden_types.push(HostAccessForbiddenType(
+                type_name: cols[0],
+                replacement: cols[1],
+                note: cols[2]
+            ))
+
+    HostAccessPolicy(
+        policy_version: policy_version,
+        authority: authority,
+        mode: mode,
+        baseline_revision: baseline_revision,
+        grants: grants,
+        replacements: replacements,
+        forbidden_public_types: forbidden_types
+    )
+
+fn _ha_find_grant_by_id(grants: [HostAccessGrant], grant_id: text) -> HostAccessGrant?:
+    for g in grants:
+        if g.id == grant_id:
+            return Some(g)
+    None
+
+fn _ha_narrow_target(parent_target: text, child_target: text) -> text:
+    if parent_target == "*":
+        return child_target
+    if child_target == parent_target:
+        return parent_target
+    ""
+
+fn _ha_earlier_expiry(parent_exp: text, child_exp: text) -> text:
+    if parent_exp == "":
+        return child_exp
+    if child_exp == "":
+        return parent_exp
+    if child_exp < parent_exp:
+        return child_exp
+    parent_exp
+
+pub fn narrow_host_access_policy(parent: HostAccessPolicy, child: HostAccessPolicy) -> HostAccessPolicy:
+    """Intersect child policy against parent so narrowing can never increase authority."""
+    var narrowed_grants: [HostAccessGrant] = []
+    for cg in child.grants:
+        val maybe_pg = _ha_find_grant_by_id(parent.grants, cg.id)
+        match maybe_pg:
+            case None:
+                continue
+            case Some(pg):
+                if pg.role != cg.role or pg.binding != cg.binding or
+                   pg.execution_domain != cg.execution_domain or
+                   pg.operation != cg.operation:
+                    continue
+                val eff_target = _ha_narrow_target(pg.target, cg.target)
+                if eff_target == "":
+                    continue
+                if pg.phase != "*" and pg.phase != cg.phase:
+                    continue
+                val eff_bindings = _ha_list_intersect(pg.native_bindings, cg.native_bindings)
+                if eff_bindings.len() == 0:
+                    continue
+                val eff_entries = _ha_list_intersect(pg.permitted_entry, cg.permitted_entry)
+                if eff_entries.len() == 0:
+                    continue
+                val eff_exp = _ha_earlier_expiry(pg.expires_on, cg.expires_on)
+                narrowed_grants.push(HostAccessGrant(
+                    id: pg.id,
+                    owner: pg.owner,
+                    role: pg.role,
+                    binding: pg.binding,
+                    execution_domain: pg.execution_domain,
+                    target: eff_target,
+                    phase: cg.phase,
+                    operation: pg.operation,
+                    native_bindings: eff_bindings,
+                    permitted_entry: eff_entries,
+                    capability_mask: pg.capability_mask & cg.capability_mask,
+                    lifetime: pg.lifetime,
+                    reason: pg.reason,
+                    evidence: pg.evidence,
+                    expires_on: eff_exp
+                ))
+    HostAccessPolicy(
+        policy_version: parent.policy_version,
+        authority: "child_narrowed",
+        mode: parent.mode,
+        baseline_revision: parent.baseline_revision,
+        grants: narrowed_grants,
+        replacements: parent.replacements,
+        forbidden_public_types: parent.forbidden_public_types
+    )
+
+pub fn find_replacement_for_symbol(policy: HostAccessPolicy, symbol: text) -> HostAccessReplacement?:
+    for rep in policy.replacements:
+        if rep.symbol == symbol:
+            return Some(rep)
+    None
+
+pub fn is_forbidden_public_raw_type(policy: HostAccessPolicy, type_name: text) -> HostAccessForbiddenType?:
+    for ft in policy.forbidden_public_types:
+        if ft.type_name == type_name:
+            return Some(ft)
+    None
+
+fn _ha_binding_matches(grant_binding: text, module_binding: text) -> bool:
+    if grant_binding == module_binding:
+        return true
+    if module_binding.ends_with("/" + grant_binding) or module_binding.ends_with(grant_binding):
+        if grant_binding.contains("/") or grant_binding.contains("."):
+            return true
+    false
+
+fn _ha_target_matches(grant_target: text, req_target: text) -> bool:
+    if grant_target == "*" or req_target == "*":
+        return grant_target == "*" or req_target == grant_target
+    grant_target == req_target
+
+fn _ha_entry_matches(entries: [text], req_entry: text) -> bool:
+    if entries.len() == 0:
+        return false
+    if req_entry == "":
+        return true
+    for e in entries:
+        if e == "*" or e == req_entry:
+            return true
+    false
+
+fn _ha_is_expired(expires_on: text, today_iso: text) -> bool:
+    if expires_on == "" or today_iso == "":
+        return false
+    today_iso > expires_on
+
+fn _ha_denied_rule_for_origin(origin_kind: text) -> text:
+    if origin_kind == "hal_mmio" or origin_kind == "hal_port_io" or origin_kind == "hal_asm_syscall":
+        return "HOST-ACCESS-002"
+    if origin_kind == "dynamic_lookup" or origin_kind == "unknown":
+        return "HOST-ACCESS-003"
+    "HOST-ACCESS-001"
+
+fn _ha_denied_decision(rule_id: text, reason: text, policy: HostAccessPolicy, symbol: text) -> HostAccessDecision:
+    val maybe_rep = find_replacement_for_symbol(policy, symbol)
+    match maybe_rep:
+        case Some(rep):
+            HostAccessDecision(
+                status: "Denied",
+                rule_id: rule_id,
+                grant_id: "",
+                reason: reason,
+                replacement: rep.wrapper,
+                import_module: rep.import_module,
+                safe_autofix: rep.safe_autofix,
+                note: rep.note
+            )
+        case None:
+            HostAccessDecision(
+                status: "Denied",
+                rule_id: rule_id,
+                grant_id: "",
+                reason: reason,
+                replacement: "",
+                import_module: "",
+                safe_autofix: false,
+                note: reason
+            )
+
+fn _ha_check_grant_against_request(grant: HostAccessGrant, req: HostAccessRequest, policy: HostAccessPolicy, req_cap: i64) -> HostAccessDecision:
+    if not _ha_binding_matches(grant.binding, req.module_binding):
+        return _ha_denied_decision(
+            "HOST-ACCESS-004",
+            "grant `{grant.id}` is bound to `{grant.binding}`, not `{req.module_binding}` (copied or misplaced tag confers no authority)",
+            policy,
+            req.symbol
+        )
+    if grant.execution_domain != req.execution_domain:
+        return _ha_denied_decision(
+            "HOST-ACCESS-005",
+            "grant `{grant.id}` execution_domain `{grant.execution_domain}` does not match `{req.execution_domain}`",
+            policy,
+            req.symbol
+        )
+    if not _ha_target_matches(grant.target, req.target):
+        return _ha_denied_decision(
+            "HOST-ACCESS-005",
+            "grant `{grant.id}` target `{grant.target}` does not match `{req.target}`",
+            policy,
+            req.symbol
+        )
+    if grant.phase != "*" and req.phase != "" and grant.phase != req.phase:
+        return _ha_denied_decision(
+            "HOST-ACCESS-006",
+            "grant `{grant.id}` phase `{grant.phase}` is invalid in phase `{req.phase}`",
+            policy,
+            req.symbol
+        )
+    if not _ha_entry_matches(grant.permitted_entry, req.entry):
+        return _ha_denied_decision(
+            "HOST-ACCESS-006",
+            "entry `{req.entry}` is outside permitted_entry for grant `{grant.id}`",
+            policy,
+            req.symbol
+        )
+    if _ha_is_expired(grant.expires_on, req.today_iso):
+        return _ha_denied_decision(
+            "HOST-ACCESS-007",
+            "temporary migration waiver `{grant.id}` expired on {grant.expires_on}",
+            policy,
+            req.symbol
+        )
+    # Fast capability-bit rejection filter, followed by exact binding grant check.
+    if req_cap != CAP_NONE and (grant.capability_mask & req_cap) == 0:
+        return _ha_denied_decision(
+            _ha_denied_rule_for_origin(req.origin_kind),
+            "grant `{grant.id}` capability mask rejects `{req.symbol}`",
+            policy,
+            req.symbol
+        )
+    if not _ha_list_contains(grant.native_bindings, req.symbol):
+        return _ha_denied_decision(
+            _ha_denied_rule_for_origin(req.origin_kind),
+            "native operation `{req.symbol}` is not listed in grant `{grant.id}`",
+            policy,
+            req.symbol
+        )
+    HostAccessDecision(
+        status: "Approved",
+        rule_id: "",
+        grant_id: grant.id,
+        reason: "matched exact active grant `{grant.id}`",
+        replacement: "",
+        import_module: "",
+        safe_autofix: false,
+        note: grant.reason
+    )
+
+pub fn evaluate_host_access_grant(policy: HostAccessPolicy, req: HostAccessRequest) -> HostAccessDecision:
+    """Evaluate a host/HAL access request against the active reviewed policy."""
+    if req.origin_kind == "pure_simple" or req.origin_kind == "pure_foreign_math":
+        return HostAccessDecision(
+            status: "Approved",
+            rule_id: "",
+            grant_id: "",
+            reason: "pure operation does not access host or hardware",
+            replacement: "",
+            import_module: "",
+            safe_autofix: false,
+            note: ""
+        )
+
+    # Unknown origins can never become approved through aliasing or tags.
+    if req.origin_kind == "unknown":
+        return HostAccessDecision(
+            status: "Unresolved",
+            rule_id: "HOST-ACCESS-003",
+            grant_id: "",
+            reason: "unclassified foreign origin `{req.symbol}` requires explicit classification or trust record",
+            replacement: "",
+            import_module: "",
+            safe_autofix: false,
+            note: "classify the foreign contract or bind it through a reviewed SoSIX/HAL provider"
+        )
+
+    val req_cap = capability_mask_for_origin(req.origin_kind, req.symbol)
+
+    if req.declared_tag_id != "":
+        val maybe_g = _ha_find_grant_by_id(policy.grants, req.declared_tag_id)
+        match maybe_g:
+            case None:
+                return _ha_denied_decision(
+                    "HOST-ACCESS-004",
+                    "unknown @host_access grant id `{req.declared_tag_id}`",
+                    policy,
+                    req.symbol
+                )
+            case Some(g):
+                return _ha_check_grant_against_request(g, req, policy, req_cap)
+
+    if req.origin_kind == "dynamic_lookup":
+        return HostAccessDecision(
+            status: "Unresolved",
+            rule_id: "HOST-ACCESS-003",
+            grant_id: "",
+            reason: "dynamic lookup `{req.symbol}` requires a bounded registry or reviewed grant",
+            replacement: "",
+            import_module: "",
+            safe_autofix: false,
+            note: "replace unbounded dynamic lookup with a bounded provider registry"
+        )
+
+    # Untagged candidate: allow only if policy directly owns this module binding
+    # and all domain/target/phase/entry/expiry/binding checks pass.
+    var best_mismatch: HostAccessDecision? = None
+    for g in policy.grants:
+        if _ha_binding_matches(g.binding, req.module_binding) and _ha_list_contains(g.native_bindings, req.symbol):
+            val res = _ha_check_grant_against_request(g, req, policy, req_cap)
+            if res.status == "Approved":
+                return res
+            best_mismatch = Some(res)
+
+    match best_mismatch:
+        case Some(mismatch):
+            return mismatch
+        case None:
+            return _ha_denied_decision(
+                _ha_denied_rule_for_origin(req.origin_kind),
+                "direct {req.origin_kind} access to `{req.symbol}` in `{req.module_binding}` has no active grant",
+                policy,
+                req.symbol
+            )
+
+pub fn host_access_site_fingerprint(owner_module: text, resolved_target: text, operation: text, anchor: text) -> text:
+    """Stable PR-ratchet fingerprint: owner|resolved_target|operation|anchor."""
+    "{owner_module}|{resolved_target}|{operation}|{anchor}"
+
+fn _ha_make_grant(
+    id: text, owner: text, role: text, binding: text, execution_domain: text,
+    target: text, phase: text, operation: text, native_bindings: [text],
+    permitted_entry: [text], reason: text, evidence: text, expires_on: text
+) -> HostAccessGrant:
+    HostAccessGrant(
+        id: id,
+        owner: owner,
+        role: role,
+        binding: binding,
+        execution_domain: execution_domain,
+        target: target,
+        phase: phase,
+        operation: operation,
+        native_bindings: native_bindings,
+        permitted_entry: permitted_entry,
+        capability_mask: _ha_capability_mask_for_bindings(role, native_bindings),
+        lifetime: if expires_on == "": "architectural" else: "waiver",
+        reason: reason,
+        evidence: evidence,
+        expires_on: expires_on
+    )
+
+pub fn default_host_access_policy() -> HostAccessPolicy:
+    """Precompiled root policy table (zero-I/O fast path matching host_access_policy.sdn)."""
+    var grants: [HostAccessGrant] = []
+    grants.push(_ha_make_grant(
+        "sosix.posix.file_ops", "sosix-runtime", "sosix_provider",
+        "src/lib/nogc_async_mut/sosix/posix.spl", "target_runtime", "*", "runtime",
+        "fs.positioned_io",
+        ["rt_file_open", "rt_file_close", "rt_fd_pread", "rt_fd_pwrite"],
+        ["sosix_posix_open", "sosix_posix_close", "sosix_posix_pread", "sosix_posix_pwrite"],
+        "canonical hosted SoSIX positioned file I/O provider", "sosix_posix_spec", ""
+    ))
+    grants.push(_ha_make_grant(
+        "sosix.sffi.fs", "sosix-runtime", "sosix_provider",
+        "src/lib/nogc_async_mut/sffi/fs.spl", "target_runtime", "*", "runtime",
+        "fs.descriptor_io",
+        ["rt_file_open", "rt_file_close", "rt_fd_pread", "rt_fd_pwrite"],
+        ["file_open", "file_close", "file_pread_fd", "file_pwrite_fd"],
+        "canonical SoSIX SFFI file descriptor owner", "sosix_posix_spec", ""
+    ))
+    grants.push(_ha_make_grant(
+        "sosix.io.file_ops", "sosix-runtime", "sosix_provider",
+        "src/lib/nogc_sync_mut/io/file_ops.spl", "target_runtime", "*", "runtime",
+        "fs.file_ops",
+        [
+            "rt_file_exists", "rt_file_fsync", "rt_file_is_regular_no_follow",
+            "rt_file_read_regular_no_follow_bounded_bytes",
+            "rt_file_read_regular_no_follow_last_failure",
+            "rt_file_write_text_at", "rt_file_lock", "rt_file_unlock",
+            "rt_file_mmap_read_bytes", "rt_file_hash_sha256",
+            "rt_mmap", "rt_munmap", "rt_madvise", "rt_msync",
+            "rt_secure_temp_dir", "rt_file_publish_noreplace"
+        ],
+        ["file_exists", "file_read", "file_write"],
+        "canonical SoSIX/io file operations facade owner", "sosix_posix_spec", ""
+    ))
+    grants.push(_ha_make_grant(
+        "startup.linux.map_image", "runtime-loader", "startup_adapter",
+        "src/compiler/99.loader/smf_mmap_native.spl", "target_runtime", "x86_64-linux-gnu",
+        "pre_runtime", "vm.map_initial_image",
+        [
+            "rt_mmap_raw", "rt_munmap_raw", "rt_mprotect", "rt_madvise_raw",
+            "rt_msync_flags", "rt_mlock", "rt_munlock", "rt_open_fd", "rt_close_fd",
+            "rt_call_ptr_0", "rt_call_ptr_1", "rt_call_ptr_2", "rt_call_ptr_3",
+            "rt_array_data_ptr", "rt_ptr_write_bytes_raw", "rt_ptr_write_u8",
+            "rt_ptr_write_i32", "rt_ptr_write_i64", "rt_bytes_from_raw"
+        ],
+        ["native_image_entry"],
+        "initial image mapping precedes SoSIX initialization", "host_access_sosix_hal_spec", ""
+    ))
+    grants.push(_ha_make_grant(
+        "hal.baremetal.mmio", "hal-baremetal", "hal_provider",
+        "src/lib/nogc_async_mut_noalloc/baremetal/mmio.spl", "target_runtime", "baremetal",
+        "runtime", "hal.mmio_rw",
+        [
+            "rt_mmio_read_u8", "rt_mmio_read_u16", "rt_mmio_read_u32", "rt_mmio_read_u64",
+            "rt_mmio_write_u8", "rt_mmio_write_u16", "rt_mmio_write_u32", "rt_mmio_write_u64"
+        ],
+        [
+            "mmio_read_u8", "mmio_read_u16", "mmio_read_u32", "mmio_read_u64",
+            "mmio_write_u8", "mmio_write_u16", "mmio_write_u32", "mmio_write_u64"
+        ],
+        "bare-metal HAL MMIO register primitive provider", "host_access_sosix_hal_spec", ""
+    ))
+    grants.push(_ha_make_grant(
+        "hal.volatile.ops", "hal-volatile", "hal_provider",
+        "src/lib/nogc_async_mut/io/volatile_ops.spl", "target_runtime", "*",
+        "runtime", "hal.volatile_mmio",
+        [
+            "rt_volatile_read_u8", "rt_volatile_read_u16", "rt_volatile_read_u32", "rt_volatile_read_u64",
+            "rt_volatile_write_u8", "rt_volatile_write_u16", "rt_volatile_write_u32", "rt_volatile_write_u64"
+        ],
+        [
+            "volatile_read_u8", "volatile_read_u16", "volatile_read_u32", "volatile_read_u64",
+            "volatile_write_u8", "volatile_write_u16", "volatile_write_u32", "volatile_write_u64"
+        ],
+        "canonical volatile memory-mapped I/O HAL provider", "host_access_sosix_hal_spec", ""
+    ))
+    grants.push(_ha_make_grant(
+        "hal.rt_hal.boundary", "hal-rt", "hal_provider",
+        "src/lib/nogc_sync_mut/rt_hal/boundary.spl", "target_runtime", "*",
+        "runtime", "hal.task_identity",
+        ["rt_current_task_id", "spl_thread_current_id"],
+        ["rt_hal_boundary_current_owner_id"],
+        "RT-safe HAL owner identity boundary", "host_access_sosix_hal_spec", ""
+    ))
+
+    var replacements: [HostAccessReplacement] = []
+    replacements.push(HostAccessReplacement(symbol: "rt_file_open", domain: "sosix", wrapper: "sosix_posix_open", import_module: "std.nogc_async_mut.sosix.posix", safe_autofix: true, note: "route descriptor open through SoSIX POSIX facade"))
+    replacements.push(HostAccessReplacement(symbol: "rt_file_close", domain: "sosix", wrapper: "sosix_posix_close", import_module: "std.nogc_async_mut.sosix.posix", safe_autofix: true, note: "route descriptor close through SoSIX POSIX facade"))
+    replacements.push(HostAccessReplacement(symbol: "rt_fd_pread", domain: "sosix", wrapper: "sosix_posix_pread", import_module: "std.nogc_async_mut.sosix.posix", safe_autofix: true, note: "route positioned read through SoSIX POSIX facade"))
+    replacements.push(HostAccessReplacement(symbol: "rt_fd_pwrite", domain: "sosix", wrapper: "sosix_posix_pwrite", import_module: "std.nogc_async_mut.sosix.posix", safe_autofix: true, note: "route positioned write through SoSIX POSIX facade"))
+    replacements.push(HostAccessReplacement(symbol: "rt_file_read_text", domain: "sosix", wrapper: "file_read", import_module: "std.io_runtime", safe_autofix: true, note: "route synchronous whole-file text read through std.io_runtime.file_read"))
+    replacements.push(HostAccessReplacement(symbol: "rt_file_exists", domain: "sosix", wrapper: "file_exists", import_module: "std.nogc_sync_mut.io.file_ops", safe_autofix: true, note: "route file existence check through std.nogc_sync_mut.io.file_ops.file_exists"))
+    replacements.push(HostAccessReplacement(symbol: "rt_process_run", domain: "sosix", wrapper: "process_run", import_module: "app.io.mod", safe_autofix: true, note: "route subprocess execution through app.io.mod.process_run"))
+    replacements.push(HostAccessReplacement(symbol: "rt_env_get", domain: "sosix", wrapper: "env_get", import_module: "app.io.mod", safe_autofix: true, note: "route environment read through app.io.mod.env_get"))
+    replacements.push(HostAccessReplacement(symbol: "rt_env_set", domain: "sosix", wrapper: "env_set", import_module: "app.io.mod", safe_autofix: true, note: "route environment write through app.io.mod.env_set"))
+    replacements.push(HostAccessReplacement(symbol: "rt_mmap_raw", domain: "sosix", wrapper: "sosix_file_map", import_module: "std.nogc_async_mut.sosix.file_map", safe_autofix: false, note: "memory mapping affects lifetime and W^X permissions; review required"))
+    replacements.push(HostAccessReplacement(symbol: "open", domain: "sosix", wrapper: "sosix_posix_open", import_module: "std.nogc_async_mut.sosix.posix", safe_autofix: false, note: "libc open differs on flags, errno, and handle ownership; review required"))
+    replacements.push(HostAccessReplacement(symbol: "mmap", domain: "sosix", wrapper: "sosix_file_map", import_module: "std.nogc_async_mut.sosix.file_map", safe_autofix: false, note: "libc mmap requires explicit capability/lifetime review"))
+    replacements.push(HostAccessReplacement(symbol: "rt_mmio_read_u32", domain: "hal", wrapper: "mmio_read_u32", import_module: "std.nogc_async_mut_noalloc.baremetal.mmio", safe_autofix: true, note: "route baremetal MMIO read through baremetal.mmio HAL provider"))
+    replacements.push(HostAccessReplacement(symbol: "rt_mmio_write_u32", domain: "hal", wrapper: "mmio_write_u32", import_module: "std.nogc_async_mut_noalloc.baremetal.mmio", safe_autofix: true, note: "route baremetal MMIO write through baremetal.mmio HAL provider"))
+    replacements.push(HostAccessReplacement(symbol: "rt_volatile_read_u32", domain: "hal", wrapper: "volatile_read_u32", import_module: "std.nogc_async_mut.io.volatile_ops", safe_autofix: true, note: "route volatile MMIO read through volatile_ops HAL provider"))
+    replacements.push(HostAccessReplacement(symbol: "rt_volatile_write_u32", domain: "hal", wrapper: "volatile_write_u32", import_module: "std.nogc_async_mut.io.volatile_ops", safe_autofix: true, note: "route volatile MMIO write through volatile_ops HAL provider"))
+    replacements.push(HostAccessReplacement(symbol: "syscall_raw", domain: "hal", wrapper: "hal_syscall_boundary", import_module: "std.nogc_sync_mut.rt_hal", safe_autofix: false, note: "raw syscall/asm requires explicit HAL or startup_adapter grant review"))
+
+    var forbidden: [HostAccessForbiddenType] = []
+    forbidden.push(HostAccessForbiddenType(type_name: "RawFd", replacement: "SosixDescriptor", note: "do not leak raw OS file descriptors in public portable APIs"))
+    forbidden.push(HostAccessForbiddenType(type_name: "RawHandle", replacement: "SosixCapabilityRef", note: "do not leak raw host handles in public portable APIs"))
+    forbidden.push(HostAccessForbiddenType(type_name: "MmioPtr", replacement: "HalDeviceRegion", note: "do not leak raw MMIO addresses in public portable APIs"))
+    forbidden.push(HostAccessForbiddenType(type_name: "UnsafeRawPtr", replacement: "SosixBufferRef", note: "do not leak raw pointers across portable contract boundaries"))
+    forbidden.push(HostAccessForbiddenType(type_name: "LibcHandle", replacement: "SosixCapabilityRef", note: "do not leak libc handles in public portable APIs"))
+
+    HostAccessPolicy(
+        policy_version: "1",
+        authority: "root",
+        mode: "ratchet",
+        baseline_revision: "3141a55a04c",
+        grants: grants,
+        replacements: replacements,
+        forbidden_public_types: forbidden
+    )
