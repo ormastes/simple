@@ -1,0 +1,136 @@
+# Shared parsing, formatting, and snapshot row helpers for simple mem CLI tools.
+
+use std.io_runtime.{file_read, file_exists}
+
+struct MemRow:
+    tag: text
+    name: text
+    live: i64
+    peak: i64
+    allocs: i64
+
+# Workaround: native codegen string == is broken (length-only comparison),
+# matching the idiom already used in app/cli/_CliMain/main_and_help.spl.
+pub fn mem_str_eq(a: text, b: text) -> bool:
+    a.len() == b.len() and a.starts_with(b)
+
+pub fn mem_min_i64(a: i64, b: i64) -> i64:
+    if a < b:
+        a
+    else:
+        b
+
+# Decimal parser over short tokens. Deliberately avoids `parse_int() ?? -1`
+# style: `??` on a raw i64 corrupts the value 3 (nil sentinel collision).
+pub fn mem_parse_dec(s: text) -> i64:
+    var i = 0
+    var n = 0
+    var found = false
+    val len = s.byte_len()
+    while i < len:
+        val c = s.char_code_at(i)
+        if c >= 48 and c <= 57:
+            found = true
+            n = n * 10 + (c - 48)
+        elif found:
+            return n
+        i = i + 1
+    if found:
+        return n
+    -1
+
+pub fn mem_pad_right(s: text, width: i64) -> text:
+    var out = s
+    while out.len() < width:
+        out = out + " "
+    out
+
+pub fn mem_pad_left(s: text, width: i64) -> text:
+    var out = s
+    while out.len() < width:
+        out = " " + out
+    out
+
+# Parses a v1 snapshot TSV into a flat list of OWNER/KIND rows (RSS and the
+# header row are skipped; accepts both 4-field KIND rows and 5-field OWNER rows).
+pub fn mem_parse_snapshot(path: text) -> [MemRow]:
+    var rows: [MemRow] = []
+    if not file_exists(path):
+        return rows
+    val content = file_read(path)
+    for line in content.split("\n"):
+        if line.trim() == "":
+            continue
+        val parts = line.split("\t")
+        if parts.len() < 1:
+            continue
+        val tag = parts[0]
+        if mem_str_eq(tag, "OWNER") or mem_str_eq(tag, "KIND"):
+            if parts.len() == 4 and mem_str_eq(tag, "KIND"):
+                val kind_live = mem_parse_dec(parts[2])
+                rows = rows.push(MemRow(
+                    tag: tag,
+                    name: parts[1],
+                    live: kind_live,
+                    peak: kind_live,
+                    allocs: mem_parse_dec(parts[3])
+                ))
+                continue
+            if parts.len() < 5:
+                continue
+            rows = rows.push(MemRow(
+                tag: tag,
+                name: parts[1],
+                live: mem_parse_dec(parts[2]),
+                peak: mem_parse_dec(parts[3]),
+                allocs: mem_parse_dec(parts[4])
+            ))
+    rows
+
+pub fn mem_filter_tag(rows: [MemRow], tag: text) -> [MemRow]:
+    var out: [MemRow] = []
+    for r in rows:
+        if mem_str_eq(r.tag, tag):
+            out = out.push(r)
+    out
+
+# In-place selection sort descending by live bytes. Snapshot row counts are
+# small (owner/kind cardinality), so O(n^2) avoids generic sort dependencies.
+pub fn mem_sort_rows_desc(rows: [MemRow]) -> [MemRow]:
+    var arr = rows
+    val n = arr.len()
+    var i = 0
+    while i < n:
+        var max_idx = i
+        var j = i + 1
+        while j < n:
+            if arr[j].live > arr[max_idx].live:
+                max_idx = j
+            j = j + 1
+        if max_idx != i:
+            val tmp = arr[i]
+            arr[i] = arr[max_idx]
+            arr[max_idx] = tmp
+        i = i + 1
+    arr
+
+pub fn mem_cli_positional_args(all: [text]) -> [text]:
+    var rest: [text] = []
+    var seen_script = false
+    var i = 1
+    while i < all.len():
+        val a = all[i]
+        if seen_script:
+            rest = rest.push(a)
+        elif a.ends_with(".spl"):
+            seen_script = true
+        i = i + 1
+    if not seen_script:
+        rest = []
+        i = 1
+        while i < all.len():
+            rest = rest.push(all[i])
+            i = i + 1
+    if rest.len() > 0 and mem_str_eq(rest[0], "--"):
+        return rest[1:]
+    rest
