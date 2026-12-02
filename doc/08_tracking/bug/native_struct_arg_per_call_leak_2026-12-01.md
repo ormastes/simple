@@ -677,3 +677,18 @@ mention of the param to be a scalar field read (`mentions_scalar_except`), so
 nothing reads an inner block out. Negatives: `relay_inner_pushed_to_stash_not_freed`,
 `relay_inner_bound_then_stashed_not_freed`. `returned_struct_free.rs`
 `drop_relay` 2->4 and `read_in_loop` 1->2 are the intended inner frees.
+
+## Relay inner free twin (2026-12-03)
+
+Pure-Simple twin of seed PR #13869. `rsf_def_inner_indices_v1`
+(`returned_struct_free_v1.spl`) now also admits a result leaf that is a by-value
+param (`Var`/`NamedVar`). The function is already in `fresh_struct_returns`, and
+`rsf_def_returns_fresh_v1` proved the param keeps the site-J entry copy
+(`rsf_param_keeps_entry_copy_v1`, re-checked by `rsf_relay_param_index_v1`), so
+the param's value-struct fields are blocks of their own. The leaf contributes
+`rsf_entry_copy_inner_indices_v1` (top-level fields only, mirroring
+`copy_struct_value_recursive`; nested ones are not freed). Soundness needs every
+other mention of the param to be a scalar field chain
+(`rsf_field_chains_all_scalar_v1`). Specs: `drop_relay` frees outer+inner (2);
+negatives `drop_relay_leak` (`STASH_INNER.push(x.inner)`) and `drop_relay_reslot`
+(`val k = x.inner`) stay at outer-only. MIR level only; no Stage 2 build.
