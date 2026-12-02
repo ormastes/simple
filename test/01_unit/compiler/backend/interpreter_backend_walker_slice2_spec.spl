@@ -18,7 +18,7 @@ use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 use compiler.backend.backend_types.*
-use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter.{InterpreterBackendImpl, interp_block_has_value}
 use compiler.backend.env.{EvalContext, Environment}
 use compiler.common.config.{Logger}
 use compiler.common.diagnostics.span.{Span}
@@ -113,3 +113,52 @@ describe "HIR interpreter option, enum and method idioms":
 
     it "calls a trait method on a struct":
         expect(ws2_run("trait Named:\n    fn name() -> text\n\nstruct Cat:\n    age: i64\n\nimpl Named for Cat:\n    fn name() -> text:\n        \"cat\{self.age\}\"\n\nfn main() -> text:\n    val c = Cat(age: 2)\n    c.name()\n")).to_equal("string:cat2")
+
+    it "evaluates HirStmtKind.Block nil-safely, rejects nil HirBinOp, and compares Value lists":
+        val sp = Span.empty()
+        val module = parse_full_frontend("fn main() -> i64:\n    0\n", "ws2_blk.spl", "ws2_blk", Logger(level: 0))
+        var lowering = HirLowering.with_filename("ws2_blk.spl")
+        val hir = lowering.lower_module(module)
+        var backend = InterpreterBackendImpl.new()
+        var names: Dict<i64, text> = {}
+        names[201] = "x"
+        var env = Environment.new()
+        env.define("x", Value.Int(1))
+        val ctx = EvalContext(env: env, module: hir, backend: backend, names: names)
+        val unit_ty = HirType(kind: HirTypeKind.Unit, span: sp)
+        val x_ref = HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: 201), "x"), has_type_: false, type_: unit_ty, span: sp)
+        val seven = HirExpr(kind: HirExprKind.IntLit(7, None), has_type_: false, type_: unit_ty, span: sp)
+        val nil_val_block = HirBlock(stmts: [], has: true, value: nil, span: sp)
+        val no_val_block = HirBlock(stmts: [], has: false, value: seven, span: sp)
+        val with_val_block = HirBlock(stmts: [], has: true, value: seven, span: sp)
+        expect(interp_block_has_value(nil_val_block)).to_equal(false)
+        expect(interp_block_has_value(no_val_block)).to_equal(false)
+        expect(interp_block_has_value(with_val_block)).to_equal(true)
+        expect(backend.exec_stmt(HirStmt(kind: HirStmtKind.Block(nil_val_block), span: sp), ctx).is_ok()).to_equal(true)
+        expect(backend.eval_block(nil_val_block, ctx).is_ok()).to_equal(true)
+
+        val assign_expr = HirExpr(kind: HirExprKind.Block(HirBlock(
+            stmts: [HirStmt(kind: HirStmtKind.Assign(x_ref, None, seven), span: sp)],
+            has: true,
+            value: seven,
+            span: sp
+        )), has_type_: false, type_: unit_ty, span: sp)
+        val blk_stmt = HirStmt(kind: HirStmtKind.Block(HirBlock(
+            stmts: [],
+            has: true,
+            value: assign_expr,
+            span: sp
+        )), span: sp)
+        expect(backend.exec_stmt(blk_stmt, ctx).is_ok()).to_equal(true)
+        expect(ctx.env.lookup("x")?.as_int() ?? -1).to_equal(7)
+
+        val bad_bin = HirExpr(kind: HirExprKind.Binary(nil, seven, seven), has_type_: false, type_: unit_ty, span: sp)
+        val bad_msg = match backend.eval_expr(bad_bin, ctx):
+            case Ok(_): "ok"
+            case Err(e): e.message
+        expect(bad_msg).to_contain("missing HIR binary operator")
+
+        expect(backend.values_equal(Value.Array([Value.Int(1), Value.String("a")]), Value.Array([Value.Int(1), Value.String("a")]))).to_equal(true)
+        expect(backend.values_equal(Value.Array([Value.Int(1)]), Value.Array([Value.Int(1), Value.Int(2)]))).to_equal(false)
+        expect(backend.values_equal(Value.Tuple([Value.Int(2), Value.Bool(true)]), Value.Tuple([Value.Int(2), Value.Bool(true)]))).to_equal(true)
+        expect(backend.values_equal(Value.Tuple([Value.Int(2), Value.Bool(true)]), Value.Tuple([Value.Int(2), Value.Bool(false)]))).to_equal(false)
