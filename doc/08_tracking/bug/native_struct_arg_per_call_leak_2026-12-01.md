@@ -608,3 +608,38 @@ free counts, red today) and live negatives pinning the outer-only counts for
 inner-from-param, inner-from-global, inner-in-array, inner read into an
 escaping local (returned / stored / passed), inner shared by two outers, and a
 class-field outer. The negatives must stay green when the free lands.
+
+## Inline-literal inner free (2026-12-03) -- implemented, literal slice only
+
+Probe on the tip seed (native and interp agree): building an outer struct
+deep-copies a value-struct field (`copy_if_value_type` -> `AggregateCopy`
+with `deep_fields`, site F), so `Outer(inner: x)` never shares `x`'s block;
+relay and `val k = r.inner` copy too. The inner block of a fresh result is
+therefore owned by the outer block alone whenever the callee cannot have read
+it out. Slice landed (seed only):
+
+- Callee (`compute_fresh_inner_fields`): every result leaf of every
+  definition is a struct literal written directly as the result (no local, so
+  no callee mention), and field `i` is an inline struct literal of a
+  value-struct type. One level; overloads must agree.
+- Caller: a discarded call, or a `release_locals` local whose every mention
+  is a field chain ending in a primitive scalar
+  (`mentions_are_scalar_field_reads`). `r.inner`, `val k = r.inner`,
+  `take(r.inner)`, `r.inner.method()` keep the inner.
+- Emit (`emit_guarded_struct_free_with_inner`): inside the outer's heap-tag
+  branch, `FieldGet` each listed field (owner name from the registry; no
+  name -> outer-only) and free it behind its own heap-tag check, then the
+  outer.
+
+Not admitted (leak kept, negatives pin it): inner from a param / global /
+local / array, relay entry copies (`drop_relay` stays in-development),
+`Result`/`Option` payloads, inner levels below the first.
+
+Evidence: probe `uaf.spl` (200k iterations: discarded / branch / scalar
+reads / early return / escaping `val k = r.inner` / returned inner) prints
+identical output on base and new seeds under plain native,
+`SIMPLE_MEM_HARDEN=1`, and `MALLOC_CHECK_=3 MALLOC_PERTURB_=165`; RSS
+289,128 -> 148,240 KiB, 1.07 -> 0.78 s. Sabotage control (caller check forced
+true) corrupts `acc` in all three modes. 17 cross-language workloads:
+identical `simple_native` checksums, 0 failures. Pure-Simple twin: not
+ported (`src/compiler/50.mir/` returned-struct free sites, see #13573).
