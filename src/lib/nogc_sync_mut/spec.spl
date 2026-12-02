@@ -27,7 +27,8 @@ use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.spec.evidence_path.{test_evidence_path_v1}
 export use std.nogc_sync_mut.spec.evidence_path.{set_test_evidence_path_v1}
 use std.nogc_sync_mut.sffi.fs.{file_create_excl}
-use std.io_runtime.{exit, file_append_text, file_exists, file_read}
+use std.io_runtime.{exit, file_append_text, file_exists, file_read, env_set, env_remove_process, get_args}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded_spec_child, process_runtime_is_aot_native_v1}
 use std.nogc_sync_mut.fs.host_path.{host_path_is_absolute}
 use std.nogc_sync_mut.spec.trace_events.{emit_trace_case_event}
 
@@ -475,6 +476,8 @@ fn _write_test_result_evidence(passed: i64, failed: i64):
     write is not visible to callees until the writing function returns, so
     reading them here recorded the totals from BEFORE the test that just ran —
     which meant a failing final test could leave false-green evidence behind."""
+    if _spec_panic_is_child():
+        return
     val path = test_evidence_path_v1()
     if path != "":
         val _ = file_write(path, "simple-bdd-v1\n{passed}\n{failed}\n")
@@ -520,12 +523,16 @@ pub fn context(name: text, block: fn()):
     if _aggregate_active():
         val _ = _aggregate_context_parts.pop()
 
+fn _spec_emit_trace_case_event(case_name: text, phase: text, outcome: text, failure: text = ""):
+    if not _spec_panic_is_child():
+        emit_trace_case_event(case_name, phase, outcome, failure)
+
 fn _execute_it(name: text, block: fn()) -> text:
     val indent = "  ".repeat(indent_level)
     var full_name = "{current_suite} > {name}"
     if current_context != "":
         full_name = "{current_suite} > {current_context} > {name}"
-    emit_trace_case_event(full_name, "started", "not_finished")
+    _spec_emit_trace_case_event(full_name, "started", "not_finished")
 
     # Preserve the shared array identity across nested calls; rebinding here
     # can leave matchers mutating a stale value under global writeback.
@@ -569,7 +576,7 @@ fn _execute_it(name: text, block: fn()) -> text:
         print "{indent}  it {name} ... skipped"
         # The trace vocabulary has no skipped outcome; pending is the
         # neither-pass-nor-fail one.
-        emit_trace_case_event(full_name, "finished", "pending")
+        _spec_emit_trace_case_event(full_name, "finished", "pending")
         return "skip"
 
     # Check result via Option pattern
@@ -581,7 +588,7 @@ fn _execute_it(name: text, block: fn()) -> text:
     ):
         # pending(reason); return marks this example without inflating passes.
         _write_test_result_evidence(passed, failed)
-        emit_trace_case_event(full_name, "finished", "pending")
+        _spec_emit_trace_case_event(full_name, "finished", "pending")
         return "pending"
     elif current_test_errors.len() == 0:
         passed = passed + 1
@@ -591,7 +598,7 @@ fn _execute_it(name: text, block: fn()) -> text:
         # snapshot and stale the local tally under interpreter writeback.
         _write_test_result_evidence(passed, failed)
         print "{indent}  it {name} ... ok"
-        emit_trace_case_event(full_name, "finished", "passed")
+        _spec_emit_trace_case_event(full_name, "finished", "passed")
         return "pass"
     else:
         # A failing example has one outcome: failure wins over an earlier
@@ -609,7 +616,7 @@ fn _execute_it(name: text, block: fn()) -> text:
         val current_test_error = current_test_errors.join("; ")
         print "{indent}    Error: {current_test_error}"
         test_errors.push("{full_name}: {current_test_error}")
-        emit_trace_case_event(full_name, "finished", "failed", current_test_error)
+        _spec_emit_trace_case_event(full_name, "finished", "failed", current_test_error)
         return "fail"
 
 fn _aggregate_run_case(name: text, kind: text, block: fn()):
@@ -1902,10 +1909,18 @@ pub class ExpectHelper:
 pub fn note_expectation():
     _expectations_evaluated = _expectations_evaluated + 1
 
+var _native_fallback_failures: [text] = []
+
 pub fn fail_assertion(message: text):
     if _aggregate_active() and _aggregate_in_test.len() == 0:
         _aggregate_errors.push("assertion outside a case")
     elif not _aggregate_active() and _case_depth.len() == 0:
+        if process_runtime_is_aot_native_v1():
+            print ""
+            print "    {message}"
+            expect(false).to_equal(true)
+            _native_fallback_failures.push(message)
+            return
         # Outside aggregate mode nothing consumes current_test_errors unless an
         # example is running, so a top-level failure (a comment doctest, a
         # `simple run` script, a describe-level or before_all body) used to
@@ -1940,15 +1955,251 @@ pub fn fail(message: text):
 #
 # The catch lives in spec_catch_panic. Both interpreters intercept that name
 # (seed: interpreter_call/bdd.rs; self-hosted: 70.backend interpreter_calls.spl
-# `call_spec_catch_panic`). The body below is the natively compiled lane,
-# which has no panic catch boundary: there a panic still terminates the
-# process (spl_panic -> exit 1), which is loud and never a false green.
+# `call_spec_catch_panic`). On the natively compiled lane `spl_panic` exits the
+# process (exit 1, no rt_exception_frame_*), so `spec_catch_panic` isolates the
+# probe by re-running the compiled binary in a child process with
+# `SIMPLE_SPEC_PANIC_TARGET` selecting the exact probe invocation.
+
+val _SPEC_PANIC_TARGET_ENV: text = "SIMPLE_SPEC_PANIC_TARGET"
+val _SPEC_PANIC_REPLAY_ENV: text = "SIMPLE_SPEC_PANIC_REPLAY"
+val _SPEC_PANIC_NO_PANIC_MARKER: text = "__SIMPLE_SPEC_PANIC_COMPLETED_NORMALLY_V1__"
+val _SPEC_PANIC_CHILD_TIMEOUT_MS: i64 = 30000
+val _SPEC_PANIC_CHILD_MAX_OUTPUT_BYTES: i64 = 1048576
+val _SPEC_PANIC_MAX_NESTING_DEPTH: i64 = 16
+
+var _spec_panic_prefix_stack: [text] = []
+var _spec_panic_ordinal_stack: [i64] = [0]
+var _spec_panic_replay_loaded: [i64] = []
+var _spec_panic_replay_ids: [text] = []
+var _spec_panic_replay_kinds: [text] = []
+var _spec_panic_replay_msgs: [text] = []
+var _spec_panic_recorded_rows: [text] = []
+
+fn _spec_panic_env(key: text) -> text:
+    val v = env_get(key)
+    if v == nil:
+        return ""
+    v
+
+fn _spec_panic_target() -> text:
+    _spec_panic_env(_SPEC_PANIC_TARGET_ENV)
+
+fn _spec_panic_is_child() -> bool:
+    _spec_panic_target() != ""
+
+fn _spec_panic_escape(s: text) -> text:
+    var out = ""
+    for ch in s.chars():
+        if ch == "\\":
+            out = out + "\\\\"
+        elif ch == "\n":
+            out = out + "\\n"
+        elif ch == "\r":
+            out = out + "\\r"
+        elif ch == "\t":
+            out = out + "\\t"
+        else:
+            out = out + ch
+    out
+
+fn _spec_panic_unescape(s: text) -> text:
+    var out = ""
+    var escaped = false
+    for ch in s.chars():
+        if escaped:
+            if ch == "n":
+                out = out + "\n"
+            elif ch == "r":
+                out = out + "\r"
+            elif ch == "t":
+                out = out + "\t"
+            elif ch == "\\":
+                out = out + "\\"
+            else:
+                out = out + "\\" + ch
+            escaped = false
+        elif ch == "\\":
+            escaped = true
+        else:
+            out = out + ch
+    if escaped:
+        out = out + "\\"
+    out
+
+fn _spec_panic_load_replay():
+    if _spec_panic_replay_loaded.len() > 0:
+        return
+    _spec_panic_replay_loaded.push(1)
+    val raw = _spec_panic_env(_SPEC_PANIC_REPLAY_ENV)
+    if raw == "":
+        return
+    for line in raw.split("\n"):
+        if line == "":
+            continue
+        val cols = line.split("\t")
+        if cols.len() >= 3:
+            _spec_panic_replay_ids.push(cols[0])
+            _spec_panic_replay_kinds.push(cols[1])
+            val payload = cols[2]
+            val msg = if payload.starts_with("v:") and payload.len() > 2: _spec_panic_unescape(payload.slice(2, payload.len())) else: ""
+            _spec_panic_replay_msgs.push(msg)
+            _spec_panic_recorded_rows.push(line)
+
+fn _spec_panic_find_replay(probe_id: text) -> i64:
+    var i = 0
+    while i < _spec_panic_replay_ids.len():
+        if _spec_panic_replay_ids[i] == probe_id:
+            return i
+        i = i + 1
+    -1
+
+fn _spec_panic_record_outcome(probe_id: text, outcome: text?):
+    var row = ""
+    match outcome:
+        case Some(msg):
+            row = "{probe_id}\tS\tv:{_spec_panic_escape(msg)}"
+        case None:
+            row = "{probe_id}\tN\tv:"
+    _spec_panic_recorded_rows.push(row)
+
+fn _spec_panic_next_id() -> text:
+    if _spec_panic_ordinal_stack.len() == 0:
+        _spec_panic_ordinal_stack.push(0)
+    val depth_idx = _spec_panic_ordinal_stack.len() - 1
+    val ord = _spec_panic_ordinal_stack[depth_idx]
+    _spec_panic_ordinal_stack[depth_idx] = ord + 1
+    if _spec_panic_prefix_stack.len() == 0:
+        return "{ord}"
+    val prefix = _spec_panic_prefix_stack[_spec_panic_prefix_stack.len() - 1]
+    "{prefix}.{ord}"
+
+fn _spec_panic_enter_scope(probe_id: text):
+    _spec_panic_prefix_stack.push(probe_id)
+    _spec_panic_ordinal_stack.push(0)
+
+fn _spec_panic_exit_scope():
+    if _spec_panic_prefix_stack.len() > 0:
+        val _ = _spec_panic_prefix_stack.pop()
+    if _spec_panic_ordinal_stack.len() > 1:
+        val _ = _spec_panic_ordinal_stack.pop()
+
+fn _spec_panic_strip_cr(s: text) -> text:
+    if s.ends_with("\r") and s.len() > 0:
+        return s.slice(0, s.len() - 1)
+    s
+
+fn _spec_panic_has_no_panic_marker(stdout_text: text) -> bool:
+    for raw_line in stdout_text.split("\n"):
+        if _spec_panic_strip_cr(raw_line) == _SPEC_PANIC_NO_PANIC_MARKER:
+            return true
+    false
+
+fn _spec_panic_extract_message(stderr_text: text) -> text?:
+    val lines = stderr_text.split("\n")
+    var collecting = false
+    var msg_lines: [text] = []
+    var i = 0
+    while i < lines.len():
+        val line = _spec_panic_strip_cr(lines[i])
+        if not collecting:
+            if line.starts_with("PANIC: ") or line.starts_with("panic: "):
+                collecting = true
+                val first = if line.len() > 7: line.slice(7, line.len()) else: ""
+                msg_lines.push(first)
+        else:
+            if line.starts_with("[crash] report written to "):
+                break
+            if i == lines.len() - 1 and line == "":
+                break
+            msg_lines.push(line)
+        i = i + 1
+    if not collecting:
+        return None
+    Some(msg_lines.join("\n"))
+
+fn _spec_panic_restore_env(key: text, prev: text):
+    if prev == "":
+        val _ = env_remove_process(key)
+    else:
+        val _ = env_set(key, prev)
+
+fn _spec_panic_run_child(probe_id: text) -> text?:
+    if _spec_panic_prefix_stack.len() >= _SPEC_PANIC_MAX_NESTING_DEPTH:
+        fail_assertion("spec_catch_panic exceeded maximum nesting depth ({_SPEC_PANIC_MAX_NESTING_DEPTH})")
+        return None
+    val raw_args = get_args()
+    if raw_args.len() == 0 or raw_args[0] == "":
+        fail_assertion("spec_catch_panic could not determine executable path from get_args()")
+        return None
+    val exe = raw_args[0]
+    var child_args: [text] = []
+    var idx = 1
+    while idx < raw_args.len():
+        child_args.push(raw_args[idx])
+        idx = idx + 1
+    val prev_target = _spec_panic_env(_SPEC_PANIC_TARGET_ENV)
+    val prev_replay = _spec_panic_env(_SPEC_PANIC_REPLAY_ENV)
+    val replay_payload = _spec_panic_recorded_rows.join("\n")
+    if not env_set(_SPEC_PANIC_TARGET_ENV, probe_id):
+        _spec_panic_restore_env(_SPEC_PANIC_TARGET_ENV, prev_target)
+        fail_assertion("spec_catch_panic failed to set {_SPEC_PANIC_TARGET_ENV}")
+        return None
+    if replay_payload == "":
+        val _ = env_remove_process(_SPEC_PANIC_REPLAY_ENV)
+    elif not env_set(_SPEC_PANIC_REPLAY_ENV, replay_payload):
+        _spec_panic_restore_env(_SPEC_PANIC_TARGET_ENV, prev_target)
+        _spec_panic_restore_env(_SPEC_PANIC_REPLAY_ENV, prev_replay)
+        fail_assertion("spec_catch_panic failed to set {_SPEC_PANIC_REPLAY_ENV}")
+        return None
+    val (stdout_text, stderr_text, exit_code) = process_run_bounded_spec_child(
+        exe, child_args, _SPEC_PANIC_CHILD_TIMEOUT_MS, _SPEC_PANIC_CHILD_MAX_OUTPUT_BYTES
+    )
+    _spec_panic_restore_env(_SPEC_PANIC_TARGET_ENV, prev_target)
+    _spec_panic_restore_env(_SPEC_PANIC_REPLAY_ENV, prev_replay)
+    if exit_code == 0 and _spec_panic_has_no_panic_marker(stdout_text):
+        return None
+    match _spec_panic_extract_message(stderr_text):
+        case Some(msg):
+            return Some(msg)
+        case None:
+            if exit_code == 0:
+                fail_assertion("spec_catch_panic child exited 0 prematurely without completing or panicking")
+            else:
+                fail_assertion("spec_catch_panic child failed without panic (exit {exit_code}): {stderr_text.trim()}")
+            return None
 
 pub fn spec_catch_panic(block: fn()) -> text?:
     """Run block(); Some(message) if it panicked, None if it completed.
-    Interpreter lanes intercept this name; this body is the native fallback."""
-    block()
-    None
+    Interpreter lanes intercept this name; this native body runs each probe
+    in an isolated child process of the compiled spec binary."""
+    _spec_panic_load_replay()
+    val probe_id = _spec_panic_next_id()
+    val target = _spec_panic_target()
+
+    val replay_idx = _spec_panic_find_replay(probe_id)
+    if replay_idx >= 0:
+        if _spec_panic_replay_kinds[replay_idx] == "N":
+            return None
+        return Some(_spec_panic_replay_msgs[replay_idx])
+
+    if target != "" and probe_id == target:
+        _spec_panic_enter_scope(probe_id)
+        block()
+        _spec_panic_exit_scope()
+        print "\n{_SPEC_PANIC_NO_PANIC_MARKER}"
+        exit(0)
+        return None
+
+    if target != "" and target.starts_with(probe_id + "."):
+        _spec_panic_enter_scope(probe_id)
+        block()
+        _spec_panic_exit_scope()
+        exit(2)
+        return None
+
+    val outcome = _spec_panic_run_child(probe_id)
+    _spec_panic_record_outcome(probe_id, outcome)
+    outcome
 
 pub fn expect_panic(block: fn()) -> text:
     """Expect block to panic. Returns the panic message ("" on failure)."""
@@ -2054,7 +2305,7 @@ pub fn print_summary():
             idx = idx + 1
 
 pub fn get_exit_code() -> i64:
-    if rt_bdd_failed_total() > 0:
+    if rt_bdd_failed_total() > 0 or _native_fallback_failures.len() > 0:
         return 1
     return 0
 

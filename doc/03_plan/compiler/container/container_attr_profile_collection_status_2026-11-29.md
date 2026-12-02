@@ -17,7 +17,7 @@ No earlier plan doc held a status for these stages, so this file is the status r
 ## Still open (NOT landed)
 - P5 fixtures and S1/S2/S3 (native lane).
 - Native arena proof for P2/P7: attempted 2026-12-02 on the native lane (`scripts/check/check-native-collection-arena-proof.shs`). `linear` passes (identical MIR on both entry points, arena promote, Dict-identical transcript); `hash` segfaults in MIR lowering and `ordered` panics on i64 keys: `doc/08_tracking/bug/native_collection_selection_hash_segv_ordered_panic_2026-12-02.md`. Selection stays experiments-only.
-- Native `expect_panic` variant.
+- Native `expect_panic` variant (implemented via subprocess probe isolation on `work/native-expect-panic-subprocess-20261202`; pending merge to `release/1.0.0`).
 - `use lazy` deferral covers the interpreter lane only; the JIT lane is still eager.
 - Filed bugs: `interpreter_generic_overload_candidate_never_scores_2026-11-30.md`, `seed_call_arg_operator_index_may_run_twice_2026-11-30.md`.
 - Fable re-review of Opus-only PRs after Dec 4.
@@ -29,7 +29,7 @@ No earlier plan doc held a status for these stages, so this file is the status r
 - Reviews by Opus while Fable is rate-limited until Dec 4; Fable re-reviews landed PRs afterwards.
 
 ## Blocked by environment
-- Needs a native compile lane / deployed pure-Simple full-CLI binary: S1/S2/S3, pointer layouts, P5 fixtures, native arena proof for P2/P7, `expect_panic` native.
+- Needs a native compile lane / deployed pure-Simple full-CLI binary: S1/S2/S3, pointer layouts, P5 fixtures, native arena proof for P2/P7.
 - Linux (review-only from this host): container N1 Podman.
 - macOS (review-only): Seatbelt variant.
 - QEMU + board (board-runnable rule): container N4 SimpleOS, Phase 3 SimpleOS pages.
@@ -60,3 +60,18 @@ Stage2 rebuild from release tip `4753ac2a05c` with `SIMPLE_RUNTIME_PATH` pointin
 - Run output (`C:/dev/lanes/nscope_out/dir_sync_smoke.exe`):
   `sosix dir_sync native smoke` / `returns true for an existing directory pass` / `returns false for a missing path pass` / `returns false for a regular file pass` / `3 examples, 0 failures`, `run rc=0`.
 - Interpreter check (`SIMPLE_LIB=C:/dev/lanes/native-scope/src C:/dev/keep/seeds/simple-local-20261201-jitstatic.exe run C:/dev/lanes/native-scope/test/05_perf/compiler/native/dir_sync_native_smoke.spl --mode=interpreter`): `3 examples, 0 failures`, `outcome=OK`.
+
+## Native `expect_panic` subprocess implementation & evidence (2026-12-02)
+- Decision: keep exit-on-panic on the native lane (`spl_panic` exits `1`; no `rt_exception_frame_*`) and implement `spec_catch_panic` (`src/lib/nogc_sync_mut/spec.spl`, re-exported by `gc_async_mut`, `gc_sync_mut`, `nogc_async_mut`) by re-invoking the compiled spec binary (`get_args()`) via `process_run_bounded_spec_child` with `SIMPLE_SPEC_PANIC_TARGET` and length/escape-framed `SIMPLE_SPEC_PANIC_REPLAY` so prior probes replay without re-panicking and nested probes recurse cleanly. Native `fail_assertion` routes through `expect(false).to_equal(true)` (`rt_bdd_expect_eq_rv`) when `_case_depth` is empty under seed-lowered `it` blocks.
+- Build command (sourced `scripts/setup/windows-gitbash-bootstrap-env.shs` under Git Bash):
+  - Positive: `SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_BOOTSTRAP=1 SIMPLE_NO_STUB_FALLBACK=0 SIMPLE_NO_DEPRECATED_WARNINGS=1 SIMPLE_ABI_POLICY=v1 SIMPLE_BINARY="C:/dev/keep/seeds/simple-local-20261201-jitstatic.exe" "C:/dev/keep/seeds/simple-local-20261201-jitstatic.exe" native-build --backend cranelift --runtime-bundle core-c-bootstrap --source test/05_perf/compiler/native --source src/lib --entry-closure --threads 3 --cache-dir "C:/dev/lanes/nscope_out/cache_expect_panic" --entry test/05_perf/compiler/native/expect_panic_native_smoke.spl -o "C:/dev/lanes/nscope_out/expect_panic_smoke.exe"` (`91` modules, `0` failed, `0` stubbed, `1.9s compile + 7.3s link = 9.3s total`, 2468 KB).
+  - Negative: same recipe for `test/fixture/spec/expect_panic_native_negative_fixture.spl` -> `C:/dev/lanes/nscope_out/expect_panic_negative_smoke.exe` (`1` compiled, `90` cached, `0` failed, `0` stubbed, `0.5s compile + 7.6s link = 8.1s total`, 2464 KB).
+- Native run results:
+  - Positive (`expect_panic_smoke.exe`): `7 examples, 0 failures`, `rc 0` (direct panic, nested-call panic, multiple `expect_panic` calls per example, nested `expect_panic`, `expect_panic_with`, `spec_catch_panic` `None` and `Some`).
+  - Negative (`expect_panic_negative_smoke.exe`): `4 examples, 3 failures`, `rc 1` (`NO PANIC MUST FAIL`, `NO PANIC WITH FRAGMENT MUST FAIL`, `WRONG FRAGMENT MUST FAIL`, and `POSITIVE CONTROL PASSES`).
+- Interpreter verification (`SIMPLE_LIB=src C:/dev/keep/seeds/simple-local-20261201-jitstatic.exe test ... --mode=interpreter`):
+  - `test/01_unit/lib/std/spec/expect_panic_spec.spl`: `18 total, 18 passed, 0 failed` (`outcome=OK`).
+  - `test/01_unit/lib/std/spec/package_print_summary_surface_spec.spl`: `2 total, 2 passed, 0 failed` (`outcome=OK`).
+  - `test/01_unit/lib/nogc_sync_mut/src/collections/coverage/adaptive_map_panic_mcdc_spec.spl`: `5 total, 5 passed, 0 failed` (`outcome=OK`).
+  - `test/01_unit/lib/nogc_sync_mut/src/collections/coverage/adaptive_text_containers_panic_mcdc_spec.spl`: `5 total, 5 passed, 0 failed` (`outcome=OK`).
+  - `test/01_unit/lib/nogc_sync_mut/src/collections/coverage/ordered_map_panic_mcdc_spec.spl`: `2 total, 2 passed, 0 failed` (`outcome=OK`).
