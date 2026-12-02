@@ -1,0 +1,185 @@
+"""
+TDD Spec (Subsystem 1: Build Runner Parallelism & Lockless Verification)
+
+Failing-first specification verifying:
+1. `remote_test_runner_v1` enables multi-worker parallel test execution by default
+   for multi-path remote tasks (and scales `SIMPLE_NATIVE_BUILD_THREADS`), while
+   respecting explicit `--sequential`, `--no-parallel`, `--max-workers=1`, and
+   single-path serial fast paths.
+2. Read-only `builder_cli_verify_v1` and `build_runner_verify_settled_v1` in
+   `app.buildrunner.cli` run locklessly without contending on `manager.lock`.
+3. `native_group_effective_threads_v1` scales past the artificial cap of 2 when
+   CPUs and memory allow, and `native_group_verify_v1` verifies locklessly even
+   while another process holds `manager.lock`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.common.build_manager.grouped_native_contract.{
+    NativeGroupMemberV1, NativeGroupManifestV1, NativeGroupResourceV1,
+    NativeGroupRunV1, native_group_scc_set_id_v1
+}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{
+    dir_create_all, dir_remove_all, file_write, file_read, file_exists, getpid,
+    process_spawn_async, time_now_unix_micros, thread_sleep
+}
+use std.nogc_sync_mut.io.process_ops.{process_kill, process_wait}
+use std.nogc_sync_mut.test_runner.test_executor_parsing.{find_simple_binary}
+use std.test_runner.test_runner_args.{parse_test_args}
+use std.common.build_manager.contracts.{BuildRunV1}
+use app.buildrunner.remote_test_runner_v1.{
+    remote_test_execution_plan_v1
+}
+use app.buildrunner.cli.{
+    builder_cli_verify_v1, build_runner_verify_settled_v1
+}
+use app.bootstrap_builder.cli_args.{BuilderCliV1}
+use app.bootstrap_builder.process_port.{
+    BuilderProcessPortV1, builder_process_portable_v1
+}
+use app.bootstrap_builder.grouped_native_run.{
+    native_group_effective_threads_v1, native_group_verify_v1
+}
+
+fn _fresh_br_dir(tag: text) -> text:
+    val dir = "build/test_tmp/br_parallel_lockless_{tag}_{getpid()}_{time_now_unix_micros()}"
+    val _rm = dir_remove_all(dir)
+    val _mk = dir_create_all(dir)
+    dir
+
+fn _spawn_lock_holder(simple_bin: text, work_dir: text, lock_path: text) -> (i64, text):
+    val ready_path = "{work_dir}/lock_ready_{getpid()}_{time_now_unix_micros()}.flag"
+    val script_path = "{work_dir}/hold_lock_{getpid()}_{time_now_unix_micros()}.spl"
+    val script =
+        "use std.nogc_sync_mut.io.file_ops.\{file_lock, file_unlock\}\n" +
+        "use std.io_runtime.\{file_write, thread_sleep\}\n" +
+        "val fd = file_lock(\"{lock_path}\", 5)\n" +
+        "assert fd >= 0\n" +
+        "file_write(\"{ready_path}\", \"locked\")\n" +
+        "thread_sleep(5000)\n" +
+        "file_unlock(fd)\n"
+    expect(file_write(script_path, script)).to_equal(true)
+    val pid = process_spawn_async(simple_bin, ["run", script_path])
+    expect(pid > 0).to_equal(true)
+    var waited = 0
+    while waited < 100 and not file_exists(ready_path):
+        thread_sleep(50)
+        waited = waited + 1
+    expect(file_exists(ready_path)).to_equal(true)
+    (pid, script_path)
+
+fn _sample_native_group_manifest(max_threads: i64, mem_limit: i64, member_count: i64) -> NativeGroupManifestV1:
+    var members: [NativeGroupMemberV1] = []
+    var idx = 0
+    while idx < member_count:
+        members = members.push(NativeGroupMemberV1(
+            "m{idx}", "scc-{idx}", "src/m{idx}.spl", "a".repeat(64),
+            "OBJECT", "objects/m{idx}.o"))
+        idx = idx + 1
+    NativeGroupManifestV1(
+        "1".repeat(64), "2".repeat(64), "9".repeat(64), "c".repeat(64),
+        "build/routes/g1.route", "f".repeat(64), "3".repeat(64), "4".repeat(64),
+        "phase4", "llvm", "x86_64-unknown-linux-gnu", "group-1",
+        native_group_scc_set_id_v1(members), 1, 1, "5".repeat(64),
+        member_count, mem_limit, max_threads, members)
+
+describe "remote_test_runner_v1 parallel execution admission":
+    it "enables parallel multi-worker execution across multiple paths by default":
+        val paths = ["test/a_spec.spl", "test/b_spec.spl", "test/c_spec.spl", "test/d_spec.spl"]
+        val args = ["--native-backend=llvm", "test/a_spec.spl", "test/b_spec.spl", "test/c_spec.spl", "test/d_spec.spl"]
+        val opts = parse_test_args(args)
+        val plan = remote_test_execution_plan_v1(args, opts, paths, 8)
+        expect(plan.parallel).to_equal(true)
+        expect(plan.workers >= 2).to_equal(true)
+        expect(plan.workers).to_equal(4)
+        expect(plan.native_build_threads >= 1).to_equal(true)
+
+    it "respects explicit --sequential, --no-parallel, and --max-workers=1":
+        val paths = ["test/a_spec.spl", "test/b_spec.spl"]
+        val seq_args = ["--native-backend=llvm", "--sequential", "test/a_spec.spl", "test/b_spec.spl"]
+        val seq_plan = remote_test_execution_plan_v1(seq_args, parse_test_args(seq_args), paths, 8)
+        expect(seq_plan.parallel).to_equal(false)
+        expect(seq_plan.workers).to_equal(1)
+
+        val np_args = ["--native-backend=llvm", "--no-parallel", "test/a_spec.spl", "test/b_spec.spl"]
+        val np_plan = remote_test_execution_plan_v1(np_args, parse_test_args(np_args), paths, 8)
+        expect(np_plan.parallel).to_equal(false)
+        expect(np_plan.workers).to_equal(1)
+
+        val mw_args = ["--native-backend=llvm", "--max-workers=1", "test/a_spec.spl", "test/b_spec.spl"]
+        val mw_plan = remote_test_execution_plan_v1(mw_args, parse_test_args(mw_args), paths, 8)
+        expect(mw_plan.parallel).to_equal(false)
+        expect(mw_plan.workers).to_equal(1)
+
+    it "keeps single-path runs serial across paths while allowing multi-thread native compilation":
+        val paths = ["test/only_spec.spl"]
+        val args = ["--native-backend=llvm", "test/only_spec.spl"]
+        val plan = remote_test_execution_plan_v1(args, parse_test_args(args), paths, 8)
+        expect(plan.parallel).to_equal(false)
+        expect(plan.workers).to_equal(1)
+        expect(plan.native_build_threads >= 2).to_equal(true)
+
+describe "buildrunner read-only verification does not contend on manager.lock":
+    it "runs builder_cli_verify_v1 and build_runner_verify_settled_v1 without manager.lock":
+        val dir = _fresh_br_dir("verify_lockless")
+        val state_dir = "{dir}/state"
+        val out_dir = "{dir}/out"
+        val src_dir = "{dir}/src"
+        expect(dir_create_all(state_dir)).to_equal(true)
+        expect(dir_create_all(out_dir)).to_equal(true)
+        expect(dir_create_all(src_dir)).to_equal(true)
+        val lock_path = "{state_dir}/manager.lock"
+        val simple_bin = find_simple_binary()
+        val (holder_pid, _script) = _spawn_lock_holder(simple_bin, dir, lock_path)
+
+        val verify_cfg = BuilderCliV1(
+            command: "verify", manifest: "{dir}/run.sdn", state: state_dir,
+            source_root: src_dir, output_root: out_dir, request: "",
+            attempt_root: "", host: "", error: "", trace_stages: false)
+        val settled_cfg = BuilderCliV1(
+            command: "verify-settled", manifest: "{dir}/run.sdn", state: state_dir,
+            source_root: src_dir, output_root: out_dir, request: "",
+            attempt_root: "", host: "", error: "", trace_stages: false)
+        val dummy_run = BuildRunV1(tasks: [], hosts: [], keep_going: false, max_attempts: 1)
+        val dummy_process = builder_process_portable_v1()
+        # While another OS process holds manager.lock, read-only verify must NOT
+        # block on lock and must report journal-level error ("no such file" / missing journal),
+        # NOT "builder: another manager owns this state directory" or lock failure.
+        val verify_rc = builder_cli_verify_v1(dummy_run, verify_cfg, dummy_process)
+        expect(verify_rc).to_equal(2)
+        val settled_rc = build_runner_verify_settled_v1(dummy_run, settled_cfg, dummy_process)
+        expect(settled_rc).to_equal(2)
+        val cli_src = file_read("src/app/buildrunner/cli.spl")
+        # Both read-only verifiers must not call file_lock on manager.lock
+        val settled_idx = cli_src.index_of("fn build_runner_verify_settled_v1(") ?? -1
+        val verify_idx = cli_src.index_of("fn builder_cli_verify_v1(") ?? -1
+        expect(settled_idx >= 0).to_equal(true)
+        expect(verify_idx > settled_idx).to_equal(true)
+        val settled_body = cli_src.substring(settled_idx, verify_idx)
+        val verify_end = cli_src.index_of("fn builder_cli_verify_locked_v1(") ?? cli_src.len()
+        val verify_body = cli_src.substring(verify_idx, verify_end)
+        expect(settled_body.contains("file_lock(")).to_equal(false)
+        expect(verify_body.contains("file_lock(")).to_equal(false)
+
+        val _killed = process_kill(holder_pid)
+        val _reaped = process_wait(holder_pid, 5000)
+        val _clean = dir_remove_all(dir)
+
+describe "grouped_native_run thread scaling and lockless verification":
+    it "scales native_group_effective_threads_v1 beyond 2 when host CPUs and memory allow":
+        val manifest = _sample_native_group_manifest(16, 10 * 1024 * 1024 * 1024, 12)
+        val resource = NativeGroupResourceV1(
+            "group-1", 1, 10 * 1024 * 1024 * 1024, 10 * 1024 * 1024 * 1024,
+            10 * 1024 * 1024 * 1024, true, 1024 * 1024 * 1024, 1024 * 1024 * 1024)
+        val threads = native_group_effective_threads_v1(manifest, resource, 16)
+        expect(threads >= 4).to_equal(true)
+        expect(threads).to_equal(9)
+
+    it "does not block native_group_verify_v1 behind manager.lock":
+        val gnr_src = file_read("src/app/bootstrap_builder/grouped_native_run.spl")
+        val verify_idx = gnr_src.index_of("fn native_group_verify_v1(") ?? -1
+        expect(verify_idx >= 0).to_equal(true)
+        val tail = gnr_src.substring(verify_idx, gnr_src.len())
+        val export_idx = tail.index_of("export ") ?? tail.len()
+        val verify_body = tail.substring(0, export_idx)
+        expect(verify_body.contains("file_lock(")).to_equal(false)

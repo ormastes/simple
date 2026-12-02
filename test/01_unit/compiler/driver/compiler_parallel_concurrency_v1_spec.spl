@@ -1,0 +1,129 @@
+"""
+TDD Spec (Subsystem 2: Simple Compiler Parallelism & Lockless Index Reads)
+
+Failing-first specification verifying:
+1. `_driver_codegen_pool_lane_reason_v1` unlocks parallel LLVM codegen pooling inside
+   native group manifest lanes and release `"auto"` builds when built-in LLVM is used,
+   while preserving existing serialization for custom plugins and Cranelift sessions.
+2. `driver_aot_native_output.spl` configures `ParallelBuilder.set_spawn_dispatch` and
+   runtime/std + demand-compile `BuildPoolBudgetV1` pools scale > 1 on multi-core hosts.
+3. `package_module_index_read_current_lockless_v1` executes completely locklessly without blocking
+   on `CURRENT.lock`, even while another OS child process holds `CURRENT.lock`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{
+    dir_create_all, dir_remove_all, file_write, file_exists, file_read, getpid,
+    process_spawn_async, time_now_unix_micros, thread_sleep, env_set
+}
+use std.nogc_sync_mut.io_runtime.{env_get_nullable}
+use std.nogc_sync_mut.io.env_ops.{env_unset}
+use std.nogc_sync_mut.io.process_ops.{process_kill, process_wait}
+use std.nogc_sync_mut.test_runner.test_executor_parsing.{find_simple_binary}
+use compiler.driver.driver_aot_native_output.{
+    _driver_codegen_pool_lane_reason_v1, driver_runtime_std_pool_concurrency_v1
+}
+use compiler.driver.action_graph.coordinator.{BuildActionPoolV1}
+use compiler.driver.action_graph.demand_compile_integration.{
+    demand_compile_pool_budgets_v1
+}
+use compiler.driver.cache.package_module_index.{
+    PackageModuleIndexEntryV1, PackageModuleIndexGenerationV1,
+    package_module_index_storage_dir_v1, package_module_index_publish_v1,
+    package_module_index_read_current_lockless_v1,
+    package_module_index_entry_action_digest_v1
+}
+
+fn _fresh_compiler_dir(tag: text) -> text:
+    val dir = "build/test_tmp/compiler_par_{tag}_{getpid()}_{time_now_unix_micros()}"
+    val _rm = dir_remove_all(dir)
+    val _mk = dir_create_all(dir)
+    dir
+
+fn _restore_env(name: text, old: text?):
+    match old:
+        case Some(v): val _s = env_set(name, v)
+        case None: val _u = env_unset(name)
+
+describe "driver_aot_native_output parallel pool and dispatch wiring":
+    it "admits built-in LLVM pool in release auto builds and native group manifests":
+        val old_req = env_get_nullable("SIMPLE_NATIVE_GROUP_REQUEST")
+        val _s = env_set("SIMPLE_NATIVE_GROUP_REQUEST", "/tmp/fake_group_request.sdn")
+        val group_reason = _driver_codegen_pool_lane_reason_v1("llvm", false, true, "")
+        _restore_env("SIMPLE_NATIVE_GROUP_REQUEST", old_req)
+        expect(group_reason == "native group manifest lane").to_equal(false)
+
+        val auto_rel_reason = _driver_codegen_pool_lane_reason_v1("auto", true, false, "")
+        expect(auto_rel_reason == "backend auto is not the built-in llvm lane").to_equal(false)
+
+        # Preserve existing contract: external plugins and non-LLVM backend_session stay serial
+        expect(_driver_codegen_pool_lane_reason_v1("llvm", false, true, "/tmp/custom.so")).to_equal("backend session owns codegen")
+        expect(_driver_codegen_pool_lane_reason_v1("cranelift", false, true, "")).to_equal("backend session owns codegen")
+
+    it "wires runtime/std codegen prefetch and scales BuildPoolBudgetV1 above 1":
+        val aot_src = file_read("src/compiler/80.driver/driver_aot_native_output.spl")
+        expect(aot_src.contains("_compile_frozen_module_capsule_prefetched_v1(")).to_equal(true)
+        expect(aot_src.contains("BuildPoolBudgetV1(action!.pool, 1,")).to_equal(false)
+        expect(driver_runtime_std_pool_concurrency_v1(8, 0) > 1).to_equal(true)
+        expect(driver_runtime_std_pool_concurrency_v1(8, 0)).to_equal(8)
+        expect(driver_runtime_std_pool_concurrency_v1(8, 1)).to_equal(1)
+
+    it "scales MIR/LLVM/Cranelift action graph pool budgets above 1 on multi-core hosts":
+        val budgets = demand_compile_pool_budgets_v1(8, 4294967296)
+        var mir_max = 0
+        var ll_max = 0
+        var cl_max = 0
+        for b in budgets:
+            if b.pool == BuildActionPoolV1.mir: mir_max = b.max_running
+            elif b.pool == BuildActionPoolV1.llvm: ll_max = b.max_running
+            elif b.pool == BuildActionPoolV1.cranelift: cl_max = b.max_running
+        expect(mir_max > 1).to_equal(true)
+        expect(ll_max > 1).to_equal(true)
+        expect(cl_max > 1).to_equal(true)
+
+describe "package_module_index_read_current_lockless_v1 lockless reads":
+    it "reads immutable SHA-256 verified generation even while CURRENT.lock is held by a peer":
+        val dir = _fresh_compiler_dir("pkg_idx")
+        val d = sha256_text("alpha-mod")
+        val draft_entry = PackageModuleIndexEntryV1(
+            "pkg.alpha", "pkg.alpha", "alpha/mod.spl", d, d,
+            d, d, d, d, d, d, "scc-a", [], [], "")
+        var gen = PackageModuleIndexGenerationV1(
+            2, sha256_text("prod-sha"), "root-gen-1", "rev-1", "commit-1", "tree-1",
+            sha256_text("inv-sha"), [draft_entry], sha256_text("var-sha"), "")
+        var fixed_entry = gen.entries[0]
+        fixed_entry.action_digest = package_module_index_entry_action_digest_v1(gen, fixed_entry)
+        gen.entries = [fixed_entry]
+        expect(package_module_index_publish_v1(dir, gen)).to_equal(true)
+
+        val storage_dir = package_module_index_storage_dir_v1(dir)
+        val lock_path = "{storage_dir}/CURRENT.lock"
+        val ready_path = "{dir}/locked.flag"
+        val script_path = "{dir}/hold_current_lock.spl"
+        val script =
+            "use std.nogc_sync_mut.io.file_ops.\{file_lock, file_unlock\}\n" +
+            "use std.io_runtime.\{file_write, thread_sleep\}\n" +
+            "val fd = file_lock(\"{lock_path}\", 5)\n" +
+            "assert fd >= 0\n" +
+            "file_write(\"{ready_path}\", \"1\")\n" +
+            "thread_sleep(5000)\n" +
+            "file_unlock(fd)\n"
+        expect(file_write(script_path, script)).to_equal(true)
+        val simple_bin = find_simple_binary()
+        val pid = process_spawn_async(simple_bin, ["run", script_path])
+        expect(pid > 0).to_equal(true)
+        var tries = 0
+        while tries < 100 and not file_exists(ready_path):
+            thread_sleep(50)
+            tries = tries + 1
+        expect(file_exists(ready_path)).to_equal(true)
+
+        val read_res = package_module_index_read_current_lockless_v1(dir)
+        val _killed = process_kill(pid)
+        val _reaped = process_wait(pid, 5000)
+
+        expect(read_res.valid).to_equal(true)
+        expect(read_res.reason).to_equal("ok")
+        expect(read_res.generation.is_some()).to_equal(true)
+        val _clean = dir_remove_all(dir)

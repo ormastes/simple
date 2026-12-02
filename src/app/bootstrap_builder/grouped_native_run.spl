@@ -948,10 +948,16 @@ fn native_group_effective_threads_v1(manifest: NativeGroupManifestV1,
     if host_cpus >= 2 and manifest.max_threads >= 2 and
             manifest.members.len() >= 2 and resource.measured_thread_bytes > 0 and
             resource.thread_reserve_bytes > 0 and
-            manifest.memory_limit_bytes > resource.thread_reserve_bytes and
-            (manifest.memory_limit_bytes - resource.thread_reserve_bytes) /
-                resource.measured_thread_bytes >= 2:
-        return 2
+            manifest.memory_limit_bytes > resource.thread_reserve_bytes:
+        val by_mem = (manifest.memory_limit_bytes - resource.thread_reserve_bytes) /
+            resource.measured_thread_bytes
+        if by_mem >= 2:
+            var threads = by_mem
+            if host_cpus < threads: threads = host_cpus
+            if manifest.max_threads < threads: threads = manifest.max_threads
+            if manifest.members.len() < threads: threads = manifest.members.len()
+            if threads >= 1:
+                return threads
     1
 
 fn native_group_active_charges_v1(run: NativeGroupRunV1,
@@ -1307,17 +1313,24 @@ fn native_group_verify_locked_v1(input: NativeGroupRunV1) -> NativeGroupedRunOut
     if summary != native_group_completion_json_v1(run, true):
         return NativeGroupedRunOutcomeV1(2, "completion summary differs from verified ledger",
             run.inventory_count, native_group_accounted_v1(run))
+    val current_ledger = match file_read_regular_no_follow_bounded(input.state_root + "/ledger.sdn", 16777216):
+        Ok(value): value
+        Err(reason): return NativeGroupedRunOutcomeV1(2, reason, input.inventory_count, 0)
+    val current_summary = match file_read_regular_no_follow_bounded(input.state_root + "/completion.json", 65536):
+        Ok(value): value
+        Err(reason): return NativeGroupedRunOutcomeV1(2, reason, input.inventory_count, 0)
+    if current_ledger != payload or current_summary != summary:
+        return NativeGroupedRunOutcomeV1(2, "native group state changed during verification",
+            run.inventory_count, native_group_accounted_v1(run))
     NativeGroupedRunOutcomeV1(0, "all native group outputs and process reaps verified",
         run.inventory_count, native_group_accounted_v1(run))
 
+# Lockless optimistic verification: reads immutable receipts and verifies that
+# `ledger.sdn` and `completion.json` did not change during verification.
 fn native_group_verify_v1(input: NativeGroupRunV1) -> NativeGroupedRunOutcomeV1:
     val invalid = native_group_run_validate_v1(input)
     if invalid != "": return NativeGroupedRunOutcomeV1(2, invalid, input.inventory_count, 0)
-    val lock = file_lock(input.state_root + "/manager.lock", 1)
-    if lock < 0: return NativeGroupedRunOutcomeV1(2, "another native group manager owns state", input.inventory_count, 0)
-    val outcome = native_group_verify_locked_v1(input)
-    val _unlocked = file_unlock(lock)
-    outcome
+    native_group_verify_locked_v1(input)
 
 export NativeGroupedRunOutcomeV1, NativeGroupedCapacityV1, NativeGroupedCapacitySampleV1
 export native_group_run_v1, native_group_verify_v1, native_group_completion_json_v1

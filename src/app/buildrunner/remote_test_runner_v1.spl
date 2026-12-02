@@ -16,9 +16,249 @@ use std.common.crypto.sha256.sha256_text
 use std.test_runner.test_runner_args.{parse_test_args, test_args_validation_error}
 use std.test_runner.test_runner_types.{TestExecutionMode, TestOptions, test_file_result_outcome_class}
 use std.test_runner.test_runner_execute.run_test_file_native
+use app.test_runner_new.sdn_worker_protocol.{TestRunnerSdnMessage, validate_test_runner_sdn_message}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.io.sysinfo_ops.{cpu_count}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_wait, process_kill}
+use std.io_runtime.{env_get, file_delete, getpid, thread_sleep, time_now_monotonic_ms}
 use app.io.env_ops.env_set
 use app.io.file_ops.{file_read_regular_no_follow_bounded, file_hash_sha256,
     file_atomic_write, path_absolute}
+
+struct RemoteTestExecutionPlanV1:
+    parallel: bool
+    workers: i64
+    native_build_threads: i64
+
+fn _remote_test_explicit_serial_v1(args: [text], options: TestOptions) -> bool:
+    # Note: parse_test_args leaves options.sequential = true as a legacy default
+    # when neither --sequential nor --parallel was passed; treat only explicit
+    # serial flags or max_workers == 1 as explicit serial requests.
+    if options.max_workers == 1:
+        return true
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--sequential" or a == "-s" or a == "--no-parallel" or
+                a == "--max-workers=1" or a == "--threads=1":
+            return true
+        if (a == "--max-workers" or a == "--threads" or a == "-j") and i + 1 < args.len():
+            if args[i + 1] == "1":
+                return true
+        i = i + 1
+    false
+
+# reason: host CPU count integer parameter for remote parallel execution plan
+@allow(primitive_api)
+pub fn remote_test_execution_plan_v1(
+    args: [text],
+    options: TestOptions,
+    paths: [text],
+    cpus: i64
+) -> RemoteTestExecutionPlanV1:
+    val safe_cpus = if cpus > 1: cpus else: 1
+    if _remote_test_explicit_serial_v1(args, options):
+        return RemoteTestExecutionPlanV1(parallel: false, workers: 1, native_build_threads: 1)
+    if paths.len() <= 1:
+        val single_threads = if options.max_workers > 1: options.max_workers else: safe_cpus
+        return RemoteTestExecutionPlanV1(parallel: false, workers: 1, native_build_threads: single_threads)
+    val requested = if options.max_workers > 1: options.max_workers else: safe_cpus
+    val workers = if requested < paths.len(): requested else: paths.len()
+    val per_worker_threads = if safe_cpus / workers >= 1: safe_cpus / workers else: 1
+    RemoteTestExecutionPlanV1(
+        parallel: workers > 1,
+        workers: workers,
+        native_build_threads: per_worker_threads)
+
+fn _remote_sdn_dict_field(fields: Dict<text, SdnValue>, name: text) -> SdnValue?:
+    if fields.contains_key(name): Some(fields[name]) else: None
+
+fn _remote_sdn_text(fields: Dict<text, SdnValue>, name: text) -> text:
+    match _remote_sdn_dict_field(fields, name):
+        case Some(SdnValue.String(v)): v
+        case _: ""
+
+fn _remote_sdn_int(fields: Dict<text, SdnValue>, name: text) -> i64:
+    match _remote_sdn_dict_field(fields, name):
+        case Some(SdnValue.Int(v)): v
+        case _: -1
+
+fn _remote_sdn_bool(fields: Dict<text, SdnValue>, name: text, default_val: bool) -> bool:
+    match _remote_sdn_dict_field(fields, name):
+        case Some(SdnValue.Bool(v)): v
+        case _: default_val
+
+fn _remote_worker_trace_from_sdn_v1(
+    work: text,
+    path: text,
+    sdn_path: text
+) -> Result<TraceCaseEventFile, text>:
+    val payload = match file_read_regular_no_follow_bounded(sdn_path, 1048576):
+        Ok(value): value
+        Err(_): return Err("REMOTE_TEST_EXECUTION_INCOMPLETE")
+    val msg = match validate_test_runner_sdn_message(payload):
+        Ok(value): value
+        Err(_): return Err("REMOTE_TEST_EXECUTION_INCOMPLETE")
+    val output = match msg:
+        case TestRunnerSdnMessage.Output(out): out
+        case TestRunnerSdnMessage.Failure(_): return Err("REMOTE_TEST_EXECUTION_INCOMPLETE")
+    if not output.success:
+        return Err("REMOTE_TEST_EXECUTION_INCOMPLETE")
+    val files_val = match output.spec:
+        case SdnValue.Dict(spec_fields):
+            match _remote_sdn_dict_field(spec_fields, "files"):
+                case Some(SdnValue.Array(items)): items
+                case _: return Err("REMOTE_TEST_EXECUTION_INCOMPLETE")
+        case _: return Err("REMOTE_TEST_EXECUTION_INCOMPLETE")
+    if files_val.len() != 1:
+        return Err("REMOTE_TEST_EXECUTION_INCOMPLETE")
+    val file_fields = match files_val[0]:
+        case SdnValue.Dict(f): f
+        case _: return Err("REMOTE_TEST_EXECUTION_INCOMPLETE")
+    val cached = _remote_sdn_bool(file_fields, "cached", true)
+    val failed = _remote_sdn_int(file_fields, "failed")
+    val skipped = _remote_sdn_int(file_fields, "skipped")
+    val pending = _remote_sdn_int(file_fields, "pending")
+    val blocked = _remote_sdn_int(file_fields, "blocked")
+    val unsupported = _remote_sdn_int(file_fields, "unsupported")
+    val timed_out = _remote_sdn_bool(file_fields, "timed_out", true)
+    val err = _remote_sdn_text(file_fields, "error")
+    val degraded = _remote_sdn_text(file_fields, "degraded_reason")
+    val mcdc_skip = _remote_sdn_text(file_fields, "mcdc_skip_reason")
+    val trace_sdn = _remote_sdn_text(file_fields, "trace_case_events_sdn")
+    if cached or failed != 0 or skipped != 0 or pending != 0 or blocked != 0 or unsupported != 0 or
+            timed_out or err != "" or degraded != "" or mcdc_skip != "" or trace_sdn == "":
+        return Err("REMOTE_TEST_EXECUTION_INCOMPLETE")
+    Ok(TraceCaseEventFile(path, decode_trace_case_events(trace_sdn)?))
+
+fn _remote_worker_spawn_args_v1(
+    work: text,
+    path: text,
+    options: TestOptions,
+    sdn_path: text
+) -> [text]:
+    var args = [
+        "run", work + "/src/app/test_runner_new/main.spl",
+        path,
+        "--native-backend=" + options.native_backend,
+        "--sequential", "--no-cache", "--no-db", "--no-session-daemon",
+        "--assert-ran",
+        "--timeout", "{options.timeout}",
+        "--test-sdn-worker",
+        "--test-sdn-result=" + sdn_path
+    ]
+    if options.library_mode != "":
+        args.push("--library-mode")
+        args.push(options.library_mode)
+    for root in options.native_source_roots:
+        args.push("--native-source")
+        args.push(root)
+    if options.gc_log: args.push("--gc-log")
+    if options.gc_off: args.push("--gc=off")
+    args
+
+fn _remote_run_paths_parallel_v1(
+    compiler_path: text,
+    work: text,
+    attempt_root: text,
+    paths: [text],
+    options: TestOptions,
+    workers: i64
+) -> Result<[TraceCaseEventFile], text>:
+    val old_auth = env_get("SIMPLE_TEST_SDN_WORKER_AUTH") ?? ""
+    if not env_set("SIMPLE_TEST_SDN_WORKER_AUTH", "1"):
+        return Err("REMOTE_TEST_EVENT_TRANSPORT_UNAVAILABLE")
+    var results: [TraceCaseEventFile?] = []
+    for _p in paths:
+        results.push(None)
+    var next_idx = 0
+    var live_pids: [i64] = []
+    var live_indices: [i64] = []
+    var live_sdns: [text] = []
+    var live_deadlines: [i64] = []
+    val timeout_ms = if options.timeout > 0: options.timeout * 1000 else: 900000
+    var err_msg = ""
+    val pid_tag = getpid()
+
+    while err_msg == "" and (next_idx < paths.len() or live_pids.len() > 0):
+        while live_pids.len() < workers and next_idx < paths.len():
+            val idx = next_idx
+            next_idx = next_idx + 1
+            val sdn_path = "{attempt_root}/remote_test_{pid_tag}_{idx}.sdn"
+            val _rm = file_delete(sdn_path)
+            val spawn_args = _remote_worker_spawn_args_v1(work, paths[idx], options, sdn_path)
+            val child_pid = process_spawn_async(compiler_path, spawn_args)
+            if child_pid <= 0:
+                err_msg = "REMOTE_TEST_EXECUTION_INCOMPLETE"
+                break
+            live_pids.push(child_pid)
+            live_indices.push(idx)
+            live_sdns.push(sdn_path)
+            live_deadlines.push(time_now_monotonic_ms() + timeout_ms)
+
+        if err_msg != "":
+            break
+
+        var next_pids: [i64] = []
+        var next_indices: [i64] = []
+        var next_sdns: [text] = []
+        var next_deadlines: [i64] = []
+        var reaped_any = false
+        val now = time_now_monotonic_ms()
+        var j = 0
+        while j < live_pids.len():
+            val cpid = live_pids[j]
+            val cidx = live_indices[j]
+            val csdn = live_sdns[j]
+            val cdead = live_deadlines[j]
+            val rc = process_wait(cpid, 1)
+            if rc == -2:
+                if now > cdead:
+                    val _k = process_kill(cpid)
+                    val _w = process_wait(cpid, 5000)
+                    val _del = file_delete(csdn)
+                    err_msg = "REMOTE_TEST_EXECUTION_INCOMPLETE"
+                else:
+                    next_pids.push(cpid)
+                    next_indices.push(cidx)
+                    next_sdns.push(csdn)
+                    next_deadlines.push(cdead)
+            else:
+                reaped_any = true
+                if rc != 0:
+                    val _del = file_delete(csdn)
+                    err_msg = "REMOTE_TEST_EXECUTION_INCOMPLETE"
+                else:
+                    match _remote_worker_trace_from_sdn_v1(work, paths[cidx], csdn):
+                        Ok(tf):
+                            results[cidx] = Some(tf)
+                        Err(e):
+                            err_msg = e
+                    val _del = file_delete(csdn)
+            j = j + 1
+        live_pids = next_pids
+        live_indices = next_indices
+        live_sdns = next_sdns
+        live_deadlines = next_deadlines
+        if err_msg == "" and not reaped_any and live_pids.len() > 0:
+            thread_sleep(10)
+
+    for k in 0..live_pids.len():
+        val _k = process_kill(live_pids[k])
+        val _w = process_wait(live_pids[k], 5000)
+        val _del = file_delete(live_sdns[k])
+    if old_auth != "":
+        val _s = env_set("SIMPLE_TEST_SDN_WORKER_AUTH", old_auth)
+    else:
+        val _u = env_set("SIMPLE_TEST_SDN_WORKER_AUTH", "")
+    if err_msg != "":
+        return Err(err_msg)
+    var ordered: [TraceCaseEventFile] = []
+    for item in results:
+        match item:
+            case Some(tf): ordered.push(tf)
+            case None: return Err("REMOTE_TEST_EXECUTION_INCOMPLETE")
+    Ok(ordered)
 
 fn remote_test_options_v1(args: [text], paths: [text]) -> Result<TestOptions, text>:
     val args_error = test_args_validation_error(args)
@@ -110,13 +350,14 @@ fn remote_test_run_owned_v1(task: BuildTaskV1, policy: RemoteEvidencePolicyV1,
     # The shared runner treats an empty selector as discovery even when a
     # resolved binary is present. This private resolved selector keeps its
     # existing explicit-binary arm; it is never exposed as a CLI selector.
+    val plan_exec = remote_test_execution_plan_v1(task.args, options, paths, cpu_count())
     options.compiler = "remote-pinned"
     options.force_rebuild = true
     options.assert_ran = true
     options.no_db = true
-    options.parallel = false
-    options.sequential = true
-    options.max_workers = 1
+    options.parallel = plan_exec.parallel
+    options.sequential = not plan_exec.parallel
+    options.max_workers = plan_exec.workers
     # This is the dedicated producer's own process environment. The parent
     # controller/host environment is never mutated by this entrypoint.
     if not env_set("SIMPLE_TRACE_CASE_EVENTS", "1") or not env_set("SIMPLE_BINARY", compiler_path) or
@@ -124,20 +365,25 @@ fn remote_test_run_owned_v1(task: BuildTaskV1, policy: RemoteEvidencePolicyV1,
             not env_set("SIMPLE_LIB", work + "/src") or
             not env_set("SIMPLE_NO_STUB_FALLBACK", "1") or
             not env_set("SIMPLE_NO_BOOTSTRAP_DELEGATE", "1") or
-            not env_set("SIMPLE_NATIVE_BUILD_THREADS", "1") or
+            not env_set("SIMPLE_NATIVE_BUILD_THREADS", "{plan_exec.native_build_threads}") or
             not env_set("SIMPLE_MCDC_MODE", "off") or
             not env_set("SIMPLE_COVERAGE_FALLBACK", "") or
             not env_set("SIMPLE_MCDC_MANIFEST_ABSENT", "error"):
         return Err("REMOTE_TEST_EVENT_TRANSPORT_UNAVAILABLE")
-    var actual: [TraceCaseEventFile] = []
     for path in paths:
         val _safe_path = remote_capture_path_v1(work, path)?
-        val executed = run_test_file_native(path, options)
-        if executed.cached or test_file_result_outcome_class(executed) != "OK" or
-                executed.skipped != 0 or executed.pending != 0 or executed.trace_case_events_sdn == "" or
-                executed.degraded_reason != "" or executed.mcdc_skip_reason != "":
-            return Err("REMOTE_TEST_EXECUTION_INCOMPLETE")
-        actual = actual.push(TraceCaseEventFile(path, decode_trace_case_events(executed.trace_case_events_sdn)?))
+    var actual: [TraceCaseEventFile] = []
+    if plan_exec.parallel and paths.len() > 1:
+        actual = _remote_run_paths_parallel_v1(
+            compiler_path, work, attempt_root, paths, options, plan_exec.workers)?
+    else:
+        for path in paths:
+            val executed = run_test_file_native(path, options)
+            if executed.cached or test_file_result_outcome_class(executed) != "OK" or
+                    executed.skipped != 0 or executed.pending != 0 or executed.trace_case_events_sdn == "" or
+                    executed.degraded_reason != "" or executed.mcdc_skip_reason != "":
+                return Err("REMOTE_TEST_EXECUTION_INCOMPLETE")
+            actual = actual.push(TraceCaseEventFile(path, decode_trace_case_events(executed.trace_case_events_sdn)?))
     val after = builder_worker_verify_inputs_v1(task, attempt_root)
     if after != "": return Err(after)
     val report = remote_test_report_from_events_v1(task, policy, plan, actual)?
@@ -176,4 +422,4 @@ fn main() -> i64:
     remote_test_runner_main_v1()
 
 export remote_test_run_owned_v1, remote_test_runner_main_v1
-export remote_test_options_v1
+export remote_test_options_v1, RemoteTestExecutionPlanV1, remote_test_execution_plan_v1

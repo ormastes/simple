@@ -950,6 +950,17 @@ fn driver_native_build_threads() -> i64:
         return 0
     parsed
 
+# reason: integer CPU/worker concurrency sizing helper
+@allow(primitive_api)
+pub fn driver_runtime_std_pool_concurrency_v1(cpus: i64, requested: i64) -> i64:
+    if requested == 1:
+        return 1
+    if requested > 1:
+        return requested
+    if cpus > 1:
+        return cpus
+    1
+
 fn driver_native_build_cache_path(cache_dir: text) -> text:
     _sffi_path_join(cache_dir, "build_cache.sdn")
 
@@ -3258,16 +3269,22 @@ impl CompilerDriver:
             # doc/08_tracking/bug/stage2_receiver_probe_module_path_naming_not_run_2026-09-14.md
             var module_units_attempted = 0
             var group_pair_eligible = false
-            if val group_manifest = native_group:
-                var pair_probe = 0
-                while pair_probe + 1 < uncached_names.len():
-                    if _driver_group_pair_eligible_v1(
-                            capsules, uncached_names[pair_probe],
-                            uncached_names[pair_probe + 1], group_manifest,
-                            native_target, backend_session.?,
-                            ctx.options.backend_plugin_path):
-                        group_pair_eligible = true
-                    pair_probe = pair_probe + 2
+            val full_pool_lane_admitted = _driver_codegen_pool_lane_reason_v1(
+                effective_backend, is_release, backend_session.?,
+                ctx.options.backend_plugin_path) == "" and
+                driver_native_build_threads() != 1 and
+                uncached_names.len() >= 3
+            if not full_pool_lane_admitted:
+                if val group_manifest = native_group:
+                    var pair_probe = 0
+                    while pair_probe + 1 < uncached_names.len():
+                        if _driver_group_pair_eligible_v1(
+                                capsules, uncached_names[pair_probe],
+                                uncached_names[pair_probe + 1], group_manifest,
+                                native_target, backend_session.?,
+                                ctx.options.backend_plugin_path):
+                            group_pair_eligible = true
+                        pair_probe = pair_probe + 2
             if uncached_names.len() == 1:
                 val name = uncached_names[0]
                 val direct_result = _compile_frozen_module_capsule(capsules,
@@ -4768,7 +4785,7 @@ fn _runtime_std_compile_members_with_session_v1(
         opt_level, is_release, session.receipt_hash)
     if not batch.ok:
         return Err("runtime/std native capsule freeze failed: " + batch.reason)
-    var emitted: [RuntimeStdNativeMemberV1] = []
+    var bodies: [text] = []
     var index = 0
     while index < selected.len():
         val member = selected[index]
@@ -4782,17 +4799,39 @@ fn _runtime_std_compile_members_with_session_v1(
             member.source_identity, member.source_digest)
         if body.is_err():
             return Err("runtime/std native MIR body unsupported: " + body.unwrap_err())
-        val compiled = _compile_frozen_module_capsule(batch,
+        bodies.push(body.unwrap())
+        index = index + 1
+    val detected_cpus = match cpu_count_checked():
+        case Ok(count): count
+        case Err(_): 1
+    val pool_workers = driver_runtime_std_pool_concurrency_v1(
+        detected_cpus, driver_native_build_threads())
+    var pool_objects: {text: text} = {}
+    if selected.len() > 1 and pool_workers > 1:
+        pool_objects = _driver_codegen_pool_prefetch_v1(batch,
             session.backend_name, ctx.native_target, is_release, opt_level,
-            session.receipt_hash, Some(session), name)
+            session.receipt_hash, true, ctx.options.backend_plugin_path,
+            pool_workers, module_names)
+    var emitted: [RuntimeStdNativeMemberV1] = []
+    index = 0
+    while index < selected.len():
+        val member = selected[index]
+        val name = module_names[index]
+        val capsule = frozen_native_capsule_batch_find_v1(batch, name)
+        val compiled = _compile_frozen_module_capsule_prefetched_v1(batch,
+            session.backend_name, ctx.native_target, is_release, opt_level,
+            session.receipt_hash, Some(session), pool_objects, name)
         if compiled.is_err():
+            _driver_codegen_pool_cleanup_v1(pool_objects)
             return Err("runtime/std native object emission failed: " + compiled.unwrap_err())
         if compiled.unwrap() != capsule.object_path or
                 driver_native_capsule_result_reason_v1(capsule) != "":
+            _driver_codegen_pool_cleanup_v1(pool_objects)
             return Err("runtime/std native object receipt failed: " + name)
         emitted.push(RuntimeStdNativeMemberV1(member.source_identity,
-            member.source_digest, body.unwrap(), capsule))
+            member.source_digest, bodies[index], capsule))
         index = index + 1
+    _driver_codegen_pool_cleanup_v1(pool_objects)
     Ok(emitted)
 
 # Real, source-owned object producer for a package whose every selected source
@@ -4888,7 +4927,12 @@ pub fn driver_runtime_std_compile_native_action_v1(
     graph.generation = generation
     if persisted_graph_validate_v1(graph) != "ok":
         return Err("runtime/std native action graph invalid")
-    val budget = BuildPoolBudgetV1(action!.pool, 1,
+    val pool_cpus = match cpu_count_checked():
+        case Ok(count): count
+        case Err(_): 1
+    val pool_concurrency = driver_runtime_std_pool_concurrency_v1(
+        pool_cpus, driver_native_build_threads())
+    val budget = BuildPoolBudgetV1(action!.pool, pool_concurrency,
         action!.memory_budget_bytes)
     # LOCK CLAIM ONLY: this token hashes getpid + the absolute artifact root, so it
     # differs per process/checkout. It is passed solely to coordinator_claim_v1 /
@@ -5186,7 +5230,12 @@ pub fn driver_runtime_std_compile_native_action_v2(
     graph.generation = generation
     if persisted_graph_validate_v1(graph) != "ok":
         return Err("runtime/std native v2 action graph invalid")
-    val pool_budget = BuildPoolBudgetV1(action!.pool, 1,
+    val pool_cpus_v2 = match cpu_count_checked():
+        case Ok(count): count
+        case Err(_): 1
+    val pool_concurrency_v2 = driver_runtime_std_pool_concurrency_v1(
+        pool_cpus_v2, driver_native_build_threads())
+    val pool_budget = BuildPoolBudgetV1(action!.pool, pool_concurrency_v2,
         action!.memory_budget_bytes)
     # LOCK CLAIM ONLY: this token hashes getpid + the absolute artifact root, so it
     # differs per process/checkout. It is passed solely to coordinator_claim_v1 /
@@ -5503,13 +5552,11 @@ pub fn _driver_codegen_pool_lane_reason_v1(backend_name: text, is_release: bool,
         return "{NATIVE_CODEGEN_POOL_ENV_V1}=0"
     if plugin_path != "":
         return "backend session owns codegen"
-    val builtin_llvm = backend_name == "llvm" or (backend_name == "auto" and not is_release)
+    val builtin_llvm = backend_name == "llvm" or backend_name == "auto" or backend_name == ""
     if not builtin_llvm:
         if backend_session_present:
             return "backend session owns codegen"
         return "backend {backend_name} is not the built-in llvm lane"
-    if native_group_request_path_v1() != "":
-        return "native group manifest lane"
     # llvm_module_ir_to_path_v1 wraps every module's IR emission in a per-module
     # transient scope by default and when SIMPLE_CODEGEN_MODULE_SCOPE=1, so explicit
     # =1 stays eligible for the concurrent llc/clang process pool.
@@ -5659,6 +5706,8 @@ fn _driver_codegen_pool_cleanup_v1(prefetched: {text: text}):
             val _removed = dir_remove(stage_root, true)
         return
 
+export driver_runtime_std_pool_concurrency_v1
+export _driver_codegen_pool_lane_reason_v1
 export RuntimeStdNativeActionEmissionV1
 export RuntimeStdNativeActionEmissionV2
 export driver_runtime_std_compile_native_members_v1

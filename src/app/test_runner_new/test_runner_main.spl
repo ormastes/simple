@@ -19,13 +19,13 @@ use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 use std.io_runtime.{get_args, getpid}
 
 use std.test_runner.test_runner_types.{TestExecutionMode, TestFileResult, TestOptions, TestRunResult, TEST_OUTPUT_CAPTURE_BYTES, classify_test_run_result, test_run_outcome_exit_code, test_empty_selection_is_success, test_file_result_is_unverified, test_file_result_outcome_class}
-use std.test_runner.test_runner_args.{parse_test_args, test_args_validation_error}
+use std.test_runner.test_runner_args.{parse_test_args, test_args_validation_error, resolve_parallel_execution_options}
 use std.nogc_sync_mut.test_runner.test_lane_plan.{plan_test_lanes}
 use std.nogc_sync_mut.test_runner.test_kinds.{test_kind_requested, test_kind_strip_args, test_kind_validation_error, test_kind_is_external, test_kind_perf_path, test_kind_list_table, run_external_test_kind}
 use std.test_runner.native_compile_contract.{native_test_library_lanes_error, native_test_library_mode_error, native_test_library_resume_error}
 use std.test_runner.compiler_select.{select_test_child_binary}
 use std.test_runner.test_config.{TestConfig, load_test_config}
-use std.test_runner.test_runner_files.{discover_test_files, discover_test_files_fast, print_discovery_summary, strip_ansi, file_has_slow_test, file_has_di_test_tag, is_skip_marker_file, count_skip_marker_cases, save_manifest_from_discovery, order_tests_by_duration, validate_system_test_covers}
+use std.test_runner.test_runner_files.{discover_test_files, discover_test_files_fast, print_discovery_summary, strip_ansi, file_has_slow_test, file_has_di_test_tag, is_skip_marker_file, count_skip_marker_cases, save_manifest_from_discovery, order_tests_by_duration, validate_system_test_covers, partition_serial_test_files}
 use std.test_runner.mode_filter.{path_mode_matches}
 use std.spec.in_development.{in_development_summary_line}
 use std.test_runner.in_development_policy.{file_is_in_development, in_development_adjust}
@@ -114,6 +114,14 @@ fn trace_events_requested(result: TestRunResult) -> bool:
             return true
     false
 
+var _test_db_record_seq_v1: i64 = 0
+
+# reason: run timestamp integer builds PID-unique DB record path for concurrent runners
+@allow(primitive_api)
+pub fn test_db_record_path_v1(run_start: i64) -> text:
+    _test_db_record_seq_v1 = _test_db_record_seq_v1 + 1
+    "build/test_runner/test_db_record_{getpid()}_{run_start}_{_test_db_record_seq_v1}.txt"
+
 fn record_test_run_via_db_lane(result: TestRunResult, run_start: i64, run_end: i64) -> Result<(), text>:
     """Persist summary and optional SDN trace transport in the DB child."""
     val trace_requested = trace_events_requested(result)
@@ -124,7 +132,7 @@ fn record_test_run_via_db_lane(result: TestRunResult, run_start: i64, run_end: i
             case Err(reason): trace_validation_error = reason
     val record_dir = "build/test_runner"
     dir_create_all(record_dir)
-    val record_path = "{record_dir}/test_db_record_{run_start}.txt"
+    val record_path = test_db_record_path_v1(run_start)
     val trace_path = "{record_path}.trace.sdn"
     var trace_rows: [TestDbTraceFile] = []
     for file_result in result.files:
@@ -497,12 +505,22 @@ fn run_tests(options: TestOptions) -> TestRunResult:
     # if is_container_seq or options.container_sequential:
     #     return run_tests_sequential_containers(files, options)
 
-    # Session-daemon mode: route every test through the daemon. Direct execution
-    # is only for daemon-owned child invocations using --no-session-daemon.
+    # Partition @serial / tag:serial specs out before parallel vs daemon routing,
+    # and resolve default multi-file parallelism while keeping single-file runs direct.
+    val (par_paths, ser_paths) = if admitted_paths.len() > 1:
+        partition_serial_test_files(admitted_paths)
+    else:
+        (admitted_paths, [])
+    val parallel_probe_count = if admitted_paths.len() > 1: par_paths.len() else: admitted_paths.len()
+    val resolved_options = resolve_parallel_execution_options(updated_options, parallel_probe_count)
+    val run_multi_parallel = resolved_options.parallel and par_paths.len() > 1
+
+    # Session-daemon mode serializes through a single-worker FIFO; bypass it
+    # for parallel multi-file runs so workers execute concurrently.
     val config = load_test_config()
     val session_enabled = updated_options.session_daemon or updated_options.session_share
     val show_session_debug = updated_options.session_debug or config.session_debug
-    if session_enabled:
+    if session_enabled and not run_multi_parallel:
         val daemon_config = _make_daemon_config(updated_options, config)
         val daemon_ok = test_daemon_ensure_responsive(daemon_config)
         if daemon_ok or updated_options.native_backend != "":
@@ -519,20 +537,13 @@ fn run_tests(options: TestOptions) -> TestRunResult:
             # governor. Mirrors test_runner_client.spl's "running directly".
             print "WARNING: test daemon unavailable; running directly [fallback]"
 
-    # Windows async capture uses the pure-Simple owned JobObject facade.
-    # Preserve explicit parallel/worker requests; admission policy verdicts
-    # remain separate from executed tests in every worker lane.
-
-    # Sequential flag overrides parallel for direct dispatch, as before.
-    if updated_options.sequential:
-        updated_options.parallel = false
     # All direct execution lanes consume this same immutable run-level pair.
     # Per-file timeout, cache, and feature-gate decisions are still worker
     # behavior and are not represented as frozen trace evidence.
-    val execution_paths = admitted_paths
-    val execution_options = updated_options
+    val execution_paths = if run_multi_parallel: par_paths else: admitted_paths
+    val execution_options = resolved_options
 
-    # Parallel execution with resource governor
+    # Parallel execution with resource governor (plus disjoint @serial tail)
     if execution_options.parallel:
         if not is_linux():
             print "WARNING: --parallel is experimental on non-Linux platforms. Attempting with graceful fallback."
@@ -552,11 +563,56 @@ fn run_tests(options: TestOptions) -> TestRunResult:
             ckpt_skipped: ckpt_skipped,
             ckpt_completed: ckpt_completed
         )
+        var merged_result = parallel_result
+        if ser_paths.len() > 0:
+            var serial_options = execution_options
+            serial_options.parallel = false
+            serial_options.sequential = true
+            var combined_files = parallel_result.files
+            var total_passed = parallel_result.total_passed
+            var total_failed = parallel_result.total_failed
+            var total_skipped = parallel_result.total_skipped
+            var total_pending = parallel_result.total_pending
+            var total_timed_out = parallel_result.total_timed_out
+            var total_duration_ms = parallel_result.total_duration_ms
+            var total_setup_ms = parallel_result.total_setup_ms
+            var total_cached = parallel_result.total_cached
+            for ser_path in ser_paths:
+                val gate = feature_gate_decision(ser_path)
+                val sr = if gate.os_skip != "":
+                    platform_skipped_result(ser_path, gate.os_skip)
+                elif gate.off.len() > 0:
+                    feature_gated_result(ser_path, gate.off)
+                else:
+                    run_single_test(ser_path, serial_options)
+                print_result(sr, serial_options.format)
+                combined_files.push(sr)
+                total_passed = total_passed + sr.passed
+                total_failed = total_failed + sr.failed
+                total_skipped = total_skipped + sr.skipped
+                total_pending = total_pending + sr.pending
+                if sr.timed_out:
+                    total_timed_out = total_timed_out + 1
+                total_duration_ms = total_duration_ms + sr.duration_ms
+                total_setup_ms = total_setup_ms + sr.setup_ms
+                if sr.cached:
+                    total_cached = total_cached + 1
+            merged_result = TestRunResult(
+                files: combined_files,
+                total_passed: total_passed,
+                total_failed: total_failed,
+                total_skipped: total_skipped,
+                total_pending: total_pending,
+                total_timed_out: total_timed_out,
+                total_duration_ms: total_duration_ms,
+                total_setup_ms: total_setup_ms,
+                total_cached: total_cached
+            )
         # Only a terminal invocation retires its own pre-QEMU progress. A
         # killed/interrupted parent leaves its scoped diagnostic files intact.
         if not checkpoint_owned_retire(progress_owner):
             print "WARNING: could not retire owned parallel checkpoint {progress_owner}"
-        return cover_append_failures(reconcile_discovered_vs_executed(execution_paths, parallel_result, false), missing_covers)
+        return cover_append_failures(reconcile_discovered_vs_executed(admitted_paths, merged_result, false), missing_covers)
 
     report_free_mem("BEFORE_TEST_LOOP")
     val mode_name = mode_to_str(execution_options.mode)
@@ -789,7 +845,7 @@ fn run_tests_parallel_mode(
     # Session-aware routing: if --session-daemon, route session tests through daemon
     # CLI flags OR SDN config can enable session sharing
     val par_config = load_test_config()
-    val par_session_enabled = options.session_daemon or options.session_share
+    val par_session_enabled = (options.session_daemon or options.session_share) and not options.parallel
     val par_session_debug = options.session_debug or par_config.session_debug
     var daemon_results: [TestFileResult] = []
     var session_routed: i64 = 0
