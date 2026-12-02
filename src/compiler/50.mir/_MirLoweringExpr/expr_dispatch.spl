@@ -5581,14 +5581,14 @@ impl MirLowering:
                 case _:
                     ()
             has_base_mir_type = true
-        val gpu_raw_pointer = raw_pointer_base and (self.current_gpu_kernel_target == "vulkan" or self.current_gpu_kernel_target == "cuda")
+        val gpu_raw_pointer = raw_pointer_base and self.current_gpu_lowering_caps.uses_raw_buffer_params
         # Runtime-array bounds are emitted after resolving the element type.
         # A typed `[u8]` read must preserve `rt_bytes_u8_at`'s checked contract
         # (including zero for an invalid index), whereas the generic MIR
         # bounds intrinsic traps before the byte owner can apply that policy.
         # Raw GPU pointers keep their target-specific index normalization.
-        if gpu_raw_pointer and self.current_gpu_kernel_target == "vulkan":
-            index_local = self.vulkan_u32_local(index_local)
+        if gpu_raw_pointer and self.current_gpu_lowering_caps.prefers_u32_indexing:
+            index_local = self.gpu_u32_local(index_local)
         var is_tuple_base = false
         var base_had_unit_elem = false
         var tuple_field_mir_types: [MirType] = []
@@ -8065,7 +8065,7 @@ impl MirLowering:
                 # value type to match the pointee (u32 + u32 stored to [u32]).
                 # Vulkan keeps its own u32 promotion below.
                 var same_unsigned_arithmetic = false
-                if self.current_gpu_kernel_target == "" or self.current_gpu_kernel_target == "cuda":
+                if self.current_gpu_lowering_caps.preserves_narrow_unsigned_binops:
                     match op:
                         case Add | Sub | Mul:
                             match left_binop_type.kind:
@@ -8091,13 +8091,13 @@ impl MirLowering:
                 match op:
                     case Lt | LtEq | Gt | GtEq: ordered_comparison = true
                     case _: ()
-                var vulkan_u32_numeric = false
-                if self.current_gpu_kernel_target == "vulkan":
+                var gpu_u32_numeric = false
+                if self.current_gpu_lowering_caps.prefers_u32_indexing:
                     if left_binop_type.kind == MirTypeKind.U32 or right_binop_type.kind == MirTypeKind.U32:
-                        vulkan_u32_numeric = true
-                if vulkan_u32_numeric:
-                    left_binop = self.vulkan_u32_local(left_binop)
-                    right_binop = self.vulkan_u32_local(right_binop)
+                        gpu_u32_numeric = true
+                if gpu_u32_numeric:
+                    left_binop = self.gpu_u32_local(left_binop)
+                    right_binop = self.gpu_u32_local(right_binop)
                     b = self.builder
                     if not comparison:
                         result_type = MirType(kind: MirTypeKind.U32)
@@ -8153,7 +8153,7 @@ impl MirLowering:
                 val integer_numeric_op = match op:
                     case Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor | Shl | Shr | Eq | NotEq | Is | IsNot | Lt | LtEq | Gt | GtEq: true
                     case _: false
-                val integer_common_type = if integer_numeric_op and left_binop_type_known and right_binop_type_known and not same_unsigned_arithmetic and self.current_gpu_kernel_target == "" and not self.is_runtime_value_local(left_binop.id) and not self.is_runtime_value_local(right_binop.id):
+                val integer_common_type = if integer_numeric_op and left_binop_type_known and right_binop_type_known and not same_unsigned_arithmetic and not self.current_gpu_lowering_caps.is_gpu_kernel and not self.is_runtime_value_local(left_binop.id) and not self.is_runtime_value_local(right_binop.id):
                     mir_narrow_unsigned_integer_common_type(left_binop_type, right_binop_type)
                 else: None
                 if val widened_integer_type = integer_common_type:
