@@ -496,6 +496,7 @@ fn summary_marks_only_borrowing_parameters() {
         registry,
         &|_| false,
         &|_, _, _| true,
+        &|_| true,
     );
     let borrowed = |name: &str| {
         summary
@@ -625,6 +626,7 @@ fn fresh_object_summary_admits_only_fresh_factories() {
         registry,
         &|_| false,
         &|_, _, _| true,
+        &|_| true,
     );
     let fresh = crate::mir::lower::object_borrow::compute_fresh_objects(
         &hir_module.functions,

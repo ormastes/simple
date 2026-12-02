@@ -7582,3 +7582,29 @@ Wall time of the 10-cell probe render on the seed interpreter: 7.6 s -> 20.7 s (
   - animation 16 = tiny round dots (4x4 px AA ring: Chrome `df 6a 6a df`, Simple `e6 6f 6f e6`), shape AA.
   - forms-media 10 = check-mark and `x` glyph edge AA (shape/glyph AA).
   - css-layout 68 = pill corner caps, shape AA (the `draw_ir_box_effects.spl` ring lane is another owner's).
+
+## 2026-12-03 canvas 2D PR 3: subpaths, fill rules, clip, gradients (Chrome 159 CPU raster)
+
+`CanvasContext2D` now keeps multiple subpaths (`moveTo` starts a contour; `closePath` flags it; a segment after `closePath` restarts at the closed contour's first point), fills them with non-zero or even-odd (`fill()` / `fill_with_rule("evenodd")`), strokes all contours in one accumulation, supports `clip()` / `clip_with_rule()` with a coverage mask that intersects across `save/restore`, and `createLinearGradient` / `createRadialGradient` (two-circle) + `add_color_stop` + `set_fill_gradient` / `set_stroke_gradient`. The gradient colour is evaluated per pixel centre through the inverse transform; stops interpolate unpremultiplied.
+
+- **Winding choice.** Per pixel, sum each contour's SIGNED clipped area (new `engine2d_path_band_pixel_signed_area`, same Sutherland-Hodgman band clip as PR 1) = the integral of the winding number over the pixel. Non-zero = min(|S|,1); even-odd = triangle wave of |S| with period 2. Exact whenever a pixel mixes two adjacent winding levels (every boundary pixel, same-direction donut hole edge, opposite-direction hole edge, self-overlap edges); only a pixel where three levels meet (a pentagram vertex) is approximate. Chosen over per-pixel centre sampling because it keeps AA on every edge with one helper and no new rasterizer.
+- **Arc directions** now follow Chromium's `Path::AddArc` end-angle adjustment (an anticlockwise 0..2pi arc is a full circle; the old code produced a zero sweep).
+- **Fast paths off under clip/gradient:** `fillRect` skips the solid-span interior when a clip or gradient is active (every pixel goes through the masked blend). `clearRect` and `fillText` ignore the clip.
+- **Trap:** PR 2 (#13871) merged with `@allow(primitive_api)` lines on class FIELDS, which the seed parser rejects (`expected Fn, found Identifier`), so `canvas_api.spl` did not compile on release/1.0.0 until this PR; the required CI job does not run Simple. The annotation now sits on the class. Always re-run the specs after the last commit, including "lint-only" ones.
+
+Probe `canvas_chrome/canvas_clip_grad_probe.html` (320x40, 40x40 cells at x4 coordinates); spec `canvas_clip_grad_chrome_spec.spl`. px off = pixels with any channel |diff| > 8 of 1600 (gradients compare R,G,B, others alpha):
+
+| cell | before px off (max) | after px off (max) |
+|---|---|---|
+| donut even-odd | 736 (255) | 85 (54) |
+| donut non-zero, same direction (hole filled) | 614 (255) | 56 (54) |
+| donut non-zero, opposite direction | 614 (255) | 87 (54) |
+| star non-zero | 36 (14) | 36 (14) |
+| star even-odd | 136 (255) | 44 (14) |
+| clip circle over fillRect | 996 (255) | 52 (46) |
+| linear gradient | 1600 (255) | 0 (1) |
+| radial gradient | 1600 (255) | 0 (1) |
+
+Star non-zero was already close before because the single self-overlapping contour was filled by abs area. Wall time of the 8-cell probe on the seed interpreter: 11.7 s (API stubs, nothing rasterized) -> 21.6 s. The 85-87 px-off donut cells and 52 clip cell are the circle-edge quantisation seen since PR 1 (max 46-54 levels at near-horizontal arc edges), not geometry. PR 1, PR 2 specs unchanged and green; `canvas_api_spec` 65/71 (same 6 pre-existing f64 text-format failures).
+
+Follow-ups: Draw IR route (Vulkan parity), dashes, pattern fills, clip for clearRect/fillText, three-level winding exactness, non-uniform-scale strokes, Skia AA model.

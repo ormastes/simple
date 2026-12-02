@@ -1,7 +1,7 @@
 # TODO: GPU offload follow-ups after the 2026-12-01 replan
 
 Owner order (2026-12-01): every open GPU offload follow-up is tracked here and
-in `todo_db.sdn` (rows 511-526 and 800-803), lands on `release/1.0.0`, and is fixed. Plan
+in `todo_db.sdn` (rows 511-526, 800-803 and 860), lands on `release/1.0.0`, and is fixed. Plan
 of record: [gpu_offload_replan_for_fable_2026-12-01.md](../../03_plan/ui/gpu_offload/gpu_offload_replan_for_fable_2026-12-01.md).
 
 Each section repeats its row description verbatim so
@@ -130,6 +130,14 @@ Record: `doc/10_metrics/ui/gpu_offload/rebaseline_seed_a02ac5ab_2026-12-03.md`.
 chrome_event_animation_gpu_compare_spec fails 2 of 3 runs on the Chrome side: the Electron capture of ev01_scroll_0 is missing and the suite reports UnknownVizError; every GPU lane frame is 0 px. Owner lane: unassigned
 
 Record: `doc/10_metrics/ui/gpu_offload/rebaseline_seed_a02ac5ab_2026-12-03.md`.
+
+## 860
+
+Web auto band 1280x720 to 1920x1080 has no clear vulkan win on seed a02ac5ab after the software text and readback cuts: sparse page loses at 1920x1080 (1.25-1.53x, already before the cuts), text page ties (0.81-1.07x), list page ties or loses; owner decision whether unpinned web stays on software at every size. Owner lane: unassigned
+
+Record: `doc/10_metrics/ui/gpu_offload/web_4k_small_page_2026-12-03.md` ("In-band sizes after the cuts"). The 4K
+end of the band was measured in the same lane and stays at 1920x1080
+(`test/05_perf/gui/offload_4k/gpu_offload_web_4k_perf_spec.spl`).
 
 ## Further evidence
 

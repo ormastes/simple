@@ -1133,6 +1133,30 @@ was removed: it discarded value-returning `merge` results. Bug:
   says "running directly"; a spec factory named `mk` is never summarized
   (use `make_pt`).
 
+- Fix 6 (2026-12-03, factory-built and lent instances). Three summaries in
+  `object_borrow.rs`: (a) the `self` of a `me` method on a class handle is
+  a borrower (`compute_object_borrows`, `class_handle`); (b)
+  `compute_field_dirty`: per borrowed parameter, the top-level fields the
+  body or a callee it lends to may hold or replace (least fixpoint, the
+  `OwnedFieldUse` walk rooted at the parameter, lends included); (c)
+  `compute_fresh_owned`: per fresh factory, the fields every result leaf
+  fills with a fresh value (meet over leaves and definitions, greatest
+  fixpoint). `owned_fields_of_local` = source fields (literal or factory)
+  minus own dirty uses minus the dirty set of every lend. Lowering:
+  `check_field_keep_summary` re-runs the walk on the tree actually lowered,
+  `confirm_fresh_object_source` requires the promised fields stored raw;
+  both are `internal:` errors, never a wrong free. Pins:
+  `tests/engine_shape_release_tests.rs`; spec:
+  `jit_engine_shape_object_release_spec.spl`.
+- Fix 6 traps: `clear` was in `RECEIVER_DENY`, so `eng.clear(..)` was
+  never a lend (removed: codegen's `rt_clear` table is used only when no
+  `T.clear` function exists); a method body may read a field bare (`buf`
+  for `self.buf`, a `Global` until lowering), so a `Global` that names a
+  receiver field counts as holding it; the MIR test harness rejects bare
+  field reads (`UnknownVariable`), so that rule has no MIR pin; the
+  product `Engine2D` one-shot frame is NOT reached (factory returns
+  through `match` on a `Result`, buffer behind a trait-typed field,
+  `shutdown()` does `self.buf = []`).
 ## 2026-12-01 — `return` inside a lambda or an inlined `it` is scoped to it
 
 Two lowering contexts look like a function body but are not one. (1) A lambda
