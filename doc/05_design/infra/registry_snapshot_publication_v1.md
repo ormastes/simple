@@ -62,6 +62,31 @@ client deadline.
 Run this check after immutable writes. The check returns the verified plan
 for the hosted publisher, which still owns the fresh authorization, expiry
 and compare-and-exchange checks immediately before advancing the pointer.
+
+After the protected writer commits, call `verify_hosted_package_snapshot_pointer_v1`
+with the reviewed signed export, authenticated approval and state, and the same
+client binding. It rebuilds the signature-verified plan, reads `snapshot.sdn`
+from the configured HTTPS endpoint, verifies its exact length and digest, and
+then checks the expected detached signature at the snapshot's content-addressed
+path. A second pointer read detects an observed newer or stale pointer during
+the signature read. All reads and planning share one monotonic deadline. Exact
+signature-byte verification binds the served signature to the signature already
+verified by the planner. The result records observation only and mutates neither
+the client's rollback state nor the published registry. Treat a failure after
+commit as uncertain externally served state requiring reconciliation; do not
+reverse or blindly repeat the pointer write.
+
+Hosted qualification still requires an authenticated operator approval binding
+the concrete serving origin and exact writer/provider, durable conditional
+activation, current authorization and expiry under the publication lock,
+approved signing trust, and a real provider TLS/framing round trip. No origin is
+inferred from development configuration. Test both preactivation immutable
+readback and postactivation pointer readback against the approved host, including
+missing/corrupted dependencies, stale pointer, expiry before CAS, and replay;
+then verify live publisher admission, moderation, and installation. The added
+step-based local SSpec exercises pointer path, digest, signature reference and
+binding refusals. Native SSpec and live provider verification remain pending.
+
 The plan is ordinary data. The publisher must obtain it from this check in
 the same operation and rely on immutable serving storage to preserve the
 checked dependencies through activation. The publisher controls object
