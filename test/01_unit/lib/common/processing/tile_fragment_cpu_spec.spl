@@ -1,0 +1,209 @@
+"""CPU reference parity and edge cases for Fragment<f32> + MMA."""
+
+use std.common.binary_io.{f32_to_bits}
+use std.common.processing.tile_ir.{
+    ProcessingTileF16View, ProcessingTileF32Accumulator, ProcessingTileF32OutputView,
+    ProcessingTileGemmIr, ProcessingTileOutputRegion,
+    processing_tile_accumulator_cpu, processing_tile_fragment_mma_cpu,
+    processing_tile_gemm_cpu_execute
+}
+use std.gc_async_mut.gpu.tile as gpu
+use std.spec.*
+
+fn expect_bits_equal(actual: [f32], expected: [f32]):
+    expect(actual.len()).to_equal(expected.len())
+    var i: i64 = 0
+    while i < actual.len().to_i64():
+        expect(f32_to_bits(actual[i])).to_equal(f32_to_bits(expected[i]))
+        i = i + 1
+
+fn execute_fragment_gemm_loop(left: ProcessingTileF16View, right: ProcessingTileF16View,
+        tile_rows: i64, tile_cols: i64, inner_step: i64, relu: bool) -> Result<[f32], text>:
+    val m = left.rows
+    val n = right.cols
+    val k_total = left.cols
+    var init_values: [f32] = []
+    var idx: i64 = 0
+    while idx < m * n:
+        init_values.push(0.0 as f32)
+        idx = idx + 1
+    var output = ProcessingTileF32OutputView(
+        values: init_values, rows: m, cols: n, offset: 0, row_stride: n
+    )
+    if m == 0 or n == 0:
+        return Ok(output.values)
+
+    val domain = gpu.tiles(rows: m, cols: n, tile_rows: tile_rows, tile_cols: tile_cols)
+    val k_range = gpu.pipeline(0, k_total, step: inner_step, stages: 2)
+    var row: i64 = 0
+    while row < domain.rows:
+        var col: i64 = 0
+        while col < domain.cols:
+            var acc = gpu.fragment<f32>(tile_rows, tile_cols, 0.0 as f32)?
+            var step_idx: i64 = 0
+            while step_idx < k_range.iterations():
+                val k = k_range.start + step_idx * k_range.step
+                val x = left.load_tile_cpu(row, k, tile_rows, inner_step, 0u16)?
+                val y = right.load_tile_cpu(k, col, inner_step, tile_cols, 0u16)?
+                acc = acc.mma(x, y)?
+                step_idx = step_idx + 1
+            if relu:
+                acc = acc.relu()?
+            output = acc.store(output, row, col)?
+            col = col + tile_cols
+        row = row + tile_rows
+    Ok(output.values)
+
+describe "Fragment<f32> CPU reference":
+    it "matches processing_tile_gemm_cpu_execute bit-for-bit on odd strided tiles with and without ReLU":
+        # @req TILE-01
+        # @req TILE-03
+        # @req TILE-04
+        val left = ProcessingTileF16View(
+            values: [
+                0x7c00u16,
+                0x3c00u16, 0x4000u16, 0x4200u16, 0x7c00u16,
+                0xbc00u16, 0u16, 0x4000u16, 0x7c00u16,
+                0x4000u16, 0x3c00u16, 0u16
+            ],
+            rows: 3, cols: 3, offset: 1, row_stride: 4
+        )
+        val right = ProcessingTileF16View(
+            values: [
+                0x7c00u16,
+                0x3c00u16, 0u16, 0x4000u16, 0x7c00u16,
+                0xbc00u16, 0x4000u16, 0x3c00u16, 0x7c00u16,
+                0u16, 0xc000u16, 0x3c00u16
+            ],
+            rows: 3, cols: 3, offset: 1, row_stride: 4
+        )
+        val relu_ref = processing_tile_gemm_cpu_execute(ProcessingTileGemmIr(
+            left: left, right: right, tile_rows: 2, tile_cols: 2, inner_step: 2, relu: true
+        ))
+        val relu_frag = execute_fragment_gemm_loop(left, right, 2, 2, 2, true)
+        expect(relu_ref.valid).to_equal(true)
+        expect(relu_frag.is_ok()).to_equal(true)
+        expect_bits_equal(relu_frag.unwrap(), relu_ref.values)
+
+        val plain_ref = processing_tile_gemm_cpu_execute(ProcessingTileGemmIr(
+            left: left, right: right, tile_rows: 2, tile_cols: 2, inner_step: 2, relu: false
+        ))
+        val plain_frag = execute_fragment_gemm_loop(left, right, 2, 2, 2, false)
+        expect(plain_ref.valid).to_equal(true)
+        expect(plain_frag.is_ok()).to_equal(true)
+        expect_bits_equal(plain_frag.unwrap(), plain_ref.values)
+
+    it "matches processing_tile_gemm_cpu_execute bit-for-bit on rectangular multi-K-tile shapes":
+        # @req TILE-03
+        # @req TILE-04
+        # 5x7 * 7x3 with tile 2x3 and inner_step 2
+        val pattern: [u16] = [0x3c00u16, 0xbc00u16, 0x4000u16, 0x3800u16, 0x0000u16, 0x4200u16, 0xb800u16]
+        var a_vals: [u16] = []
+        var i: i64 = 0
+        while i < 35:
+            a_vals.push(pattern[i % 7])
+            i = i + 1
+        var b_vals: [u16] = []
+        var j: i64 = 0
+        while j < 21:
+            b_vals.push(pattern[(j * 3 + 1) % 7])
+            j = j + 1
+        val left = gpu.matrix_f16_bits(a_vals, 5, 7)
+        val right = gpu.matrix_f16_bits(b_vals, 7, 3)
+
+        val ref = processing_tile_gemm_cpu_execute(ProcessingTileGemmIr(
+            left: left, right: right, tile_rows: 2, tile_cols: 3, inner_step: 2, relu: true
+        ))
+        val frag = execute_fragment_gemm_loop(left, right, 2, 3, 2, true)
+        expect(ref.valid).to_equal(true)
+        expect(frag.is_ok()).to_equal(true)
+        expect_bits_equal(frag.unwrap(), ref.values)
+
+    it "preserves rounding order, subnormals, signed zero and NaNs bit-for-bit":
+        # @req TILE-03
+        # @req TILE-07
+        # 2^24 + 1 - 2^24 across K tiles rounds 2^24 + 1 to 2^24
+        val left_round = gpu.matrix_f16_bits([0x6c00u16, 0x3c00u16, 0x6c00u16], 1, 3)
+        val right_round = gpu.matrix_f16_bits([0x6c00u16, 0x3c00u16, 0xec00u16], 3, 1)
+        val ref_round = processing_tile_gemm_cpu_execute(ProcessingTileGemmIr(
+            left: left_round, right: right_round, tile_rows: 1, tile_cols: 1, inner_step: 2, relu: false
+        ))
+        val frag_round = execute_fragment_gemm_loop(left_round, right_round, 1, 1, 2, false)
+        expect(frag_round.is_ok()).to_equal(true)
+        expect_bits_equal(frag_round.unwrap(), ref_round.values)
+
+        # Subnormal + NaN + negative zero
+        val left_edge = gpu.matrix_f16_bits([1u16, 0x7e00u16, 0x8000u16], 3, 1)
+        val right_edge = gpu.matrix_f16_bits([0x3c00u16], 1, 1)
+        val ref_edge = processing_tile_gemm_cpu_execute(ProcessingTileGemmIr(
+            left: left_edge, right: right_edge, tile_rows: 2, tile_cols: 1, inner_step: 1, relu: true
+        ))
+        val frag_edge = execute_fragment_gemm_loop(left_edge, right_edge, 2, 1, 1, true)
+        expect(frag_edge.is_ok()).to_equal(true)
+        expect_bits_equal(frag_edge.unwrap(), ref_edge.values)
+
+    it "handles K=0, M=0, N=0 and non-zero fill seeds":
+        # @req TILE-03
+        val left_zero_k = gpu.matrix_f16_bits([], 3, 0)
+        val right_zero_k = gpu.matrix_f16_bits([], 0, 2)
+        val ref_zk = processing_tile_gemm_cpu_execute(ProcessingTileGemmIr(
+            left: left_zero_k, right: right_zero_k, tile_rows: 2, tile_cols: 2, inner_step: 2, relu: true
+        ))
+        val frag_zk = execute_fragment_gemm_loop(left_zero_k, right_zero_k, 2, 2, 2, true)
+        expect(frag_zk.is_ok()).to_equal(true)
+        expect_bits_equal(frag_zk.unwrap(), ref_zk.values)
+
+        val empty_m = gpu.matrix_f16_bits([], 0, 2)
+        val empty_n = gpu.matrix_f16_bits([], 2, 0)
+        val non_empty_a = gpu.matrix_f16_bits([0x3c00u16, 0x3c00u16, 0x3c00u16, 0x3c00u16], 2, 2)
+        val non_empty_b = gpu.matrix_f16_bits([0x3c00u16, 0x3c00u16, 0x3c00u16, 0x3c00u16], 2, 2)
+        val frag_zm = execute_fragment_gemm_loop(empty_m, non_empty_b, 2, 2, 2, true)
+        val frag_zn = execute_fragment_gemm_loop(non_empty_a, empty_n, 2, 2, 2, true)
+        expect(frag_zm.is_ok()).to_equal(true)
+        expect(frag_zm.unwrap().len()).to_equal(0)
+        expect(frag_zn.is_ok()).to_equal(true)
+        expect(frag_zn.unwrap().len()).to_equal(0)
+
+        # Non-zero fill seed via fragment_f32 + processing_tile_fragment_mma_cpu
+        val seeded = gpu.fragment_f32(2, 2, 1.5 as f32).unwrap()
+        val x = non_empty_a.load_tile_cpu(0, 0, 2, 2, 0u16).unwrap()
+        val y = non_empty_b.load_tile_cpu(0, 0, 2, 2, 0u16).unwrap()
+        val after = seeded.mma(x, y).unwrap()
+        val expected_seeded: [f32] = [3.5, 3.5, 3.5, 3.5]
+        expect_bits_equal(after.values, expected_seeded)
+
+        val raw_acc = processing_tile_accumulator_cpu(2, 2, 1.5 as f32).unwrap()
+        val raw_after = processing_tile_fragment_mma_cpu(raw_acc, x, y).unwrap()
+        expect_bits_equal(raw_after.values, expected_seeded)
+
+    it "clips stores to output bounds without disturbing sentinel padding":
+        # @req TILE-04
+        val sentinel: f32 = -999.0
+        var out_vals: [f32] = [
+            sentinel, sentinel, sentinel, sentinel,
+            sentinel, 0.0, 0.0, sentinel,
+            sentinel, 0.0, 0.0, sentinel,
+            sentinel, sentinel, sentinel, sentinel
+        ]
+        val out = ProcessingTileF32OutputView(
+            values: out_vals, rows: 2, cols: 2, offset: 5, row_stride: 4
+        )
+        val frag = gpu.fragment_f32(3, 3, 7.0 as f32).unwrap()
+        val stored = frag.store(out, 1, 1).unwrap()
+        expect(f32_to_bits(stored.values[10])).to_equal(f32_to_bits(7.0 as f32))
+        expect(f32_to_bits(stored.values[5])).to_equal(f32_to_bits(0.0 as f32))
+        expect(f32_to_bits(stored.values[6])).to_equal(f32_to_bits(0.0 as f32))
+        expect(f32_to_bits(stored.values[9])).to_equal(f32_to_bits(0.0 as f32))
+        expect(f32_to_bits(stored.values[11])).to_equal(f32_to_bits(sentinel))
+        expect(f32_to_bits(stored.values[14])).to_equal(f32_to_bits(sentinel))
+
+    it "rejects invalid fragment shapes and mismatched MMA operands":
+        # @req TILE-01
+        expect(gpu.fragment_f32(-1, 2, 0.0 as f32).is_err()).to_equal(true)
+        expect(gpu.fragment<f32>(2, -1, 0.0 as f32).is_err()).to_equal(true)
+        val acc = gpu.fragment_f32(2, 2, 0.0 as f32).unwrap()
+        val left = gpu.matrix_f16_bits([0x3c00u16, 0x3c00u16], 1, 2).load_tile_cpu(0, 0, 1, 2, 0u16).unwrap()
+        val right = gpu.matrix_f16_bits([0x3c00u16, 0x3c00u16], 2, 1).load_tile_cpu(0, 0, 2, 1, 0u16).unwrap()
+        expect(acc.mma(left, right).is_err()).to_equal(true)
+        val bad_frag = gpu.Fragment<f32>(values: [0.0], rows: 2, cols: 2)
+        expect(bad_frag.relu().is_err()).to_equal(true)

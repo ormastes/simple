@@ -7,7 +7,8 @@ use std.common.processing.tile_ir.{
     ProcessingTileRowReductionKind, ProcessingTileRowReductionIr, ProcessingTileRowReductionResult,
     ProcessingTileF32OutputView, ProcessingTileF32Accumulator, ProcessingTileStoreIr,
     ProcessingTileF16View, ProcessingTileGemmIr, ProcessingTileOutputRegion, processing_tile_gemm_output_region,
-    ProcessingTileRowPrefixIr, ProcessingTileRowPrefixKind, ProcessingTileF32RowPrefix, ProcessingTileLoadedF16
+    ProcessingTileRowPrefixIr, ProcessingTileRowPrefixKind, ProcessingTileF32RowPrefix, ProcessingTileLoadedF16,
+    processing_tile_accumulator_cpu, processing_tile_fragment_mma_cpu, tile_accumulator_shape_valid
 }
 use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor}
 
@@ -188,6 +189,50 @@ pub struct Fragment<T>:
     fn len() -> i64:
         """Number of logical elements."""
         self.values.len()
+
+impl Fragment<f32>:
+    fn mma(left: ProcessingTileLoadedF16, right: ProcessingTileLoadedF16) -> Result<Fragment<f32>, text>:
+        """Multiply-accumulate two loaded binary16 tiles into this binary32 fragment."""
+        val acc = ProcessingTileF32Accumulator(rows: self.rows, cols: self.cols, values: self.values)
+        val next = processing_tile_fragment_mma_cpu(acc, left, right)?
+        Ok(Fragment<f32>(values: next.values, rows: next.rows, cols: next.cols))
+
+    fn relu() -> Result<Fragment<f32>, text>:
+        """Apply scalar GEMM ReLU elementwise to this binary32 fragment."""
+        val acc = ProcessingTileF32Accumulator(rows: self.rows, cols: self.cols, values: self.values)
+        val next = acc.relu_cpu()?
+        Ok(Fragment<f32>(values: next.values, rows: next.rows, cols: next.cols))
+
+    # reason: public Fragment<f32>.store exposes i64 output tile coordinates (row, col) per TL1-D spec.
+    # @allow(primitive_api)
+    fn store(destination: ProcessingTileF32OutputView, row: i64, col: i64) -> Result<ProcessingTileF32OutputView, text>:
+        """Write in-bounds lanes of this binary32 fragment into destination at (row, col)."""
+        val acc = ProcessingTileF32Accumulator(rows: self.rows, cols: self.cols, values: self.values)
+        destination.store_cpu(acc, row, col)
+
+    fn store_region(destination: ProcessingTileF32OutputView, region: ProcessingTileOutputRegion) -> Result<ProcessingTileF32OutputView, text>:
+        """Write an explicit output region from the top-left lanes of this binary32 fragment."""
+        val acc = ProcessingTileF32Accumulator(rows: self.rows, cols: self.cols, values: self.values)
+        destination.store_region_cpu(acc, region)
+
+# reason: public fragment constructor exposes i64 extent dimensions per TL0-B/TL1-D spec.
+# @allow(primitive_api)
+pub fn fragment<T>(rows: i64, cols: i64, fill: T) -> Result<Fragment<T>, text>:
+    """Allocate a logical fragment of shape rows x cols filled with the given value."""
+    if not tile_accumulator_shape_valid(rows, cols):
+        return Err("tile-accumulator-invalid-shape")
+    val count = rows * cols
+    var values: [T] = []
+    for _ in 0..count:
+        values.push(fill)
+    Ok(Fragment<T>(values: values, rows: rows, cols: cols))
+
+# reason: public f32 fragment fill constructor exposes i64 extent dimensions per TL1-D spec.
+# @allow(primitive_api)
+pub fn fragment_f32(rows: i64, cols: i64, fill: f32 = 0.0 as f32) -> Result<Fragment<f32>, text>:
+    """Allocate a binary32 logical fragment initialized from a scalar binary32 fill value."""
+    val acc = processing_tile_accumulator_cpu(rows, cols, fill)?
+    Ok(Fragment<f32>(values: acc.values, rows: acc.rows, cols: acc.cols))
 
 # reason: public PipelineRange exposes i64 bounds, step, stages, and iterations() per TL0-B spec.
 # @allow(primitive_api)
