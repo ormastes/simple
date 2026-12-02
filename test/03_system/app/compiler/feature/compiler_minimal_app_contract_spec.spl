@@ -14,6 +14,7 @@ use std.spec.*
 use std.nogc_sync_mut.io.env_ops.{env_get}
 use std.nogc_sync_mut.io.file_ops.{file_exists}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded_bytes}
+use std.io_runtime.{process_run}
 
 val USAGE = "usage: expected exactly one application argument\n"
 val MISMATCH = "argument must equal World\n"
@@ -44,6 +45,18 @@ fn expect_run(path: text, args: [text], expected_stdout: text,
     expect(stdout).to_equal(expected_stdout.bytes())
     expect(stderr).to_equal(expected_stderr.bytes())
 
+fn expect_output_failure(path: text, args: [text]):
+    if path == "":
+        return
+    var command = ["scripts/check/lib/startup_process_measure.py", "--format", "write-error-check",
+                   "--timeout", "10", "--exit-code", "1", "--stderr-hex", "", "--", path]
+    for arg in args:
+        command = command.push(arg)
+    val (out, err, status) = process_run("python3", command)
+    expect(status).to_equal(0)
+    expect(out).to_contain("status=complete exit_code=1 stdout_target=unwritable")
+    expect(err).to_equal("")
+
 describe "M00 empty main":
     it "exits normally with zero stdout and stderr bytes":
         step("Run the independently built M00 artifact")
@@ -53,6 +66,10 @@ describe "M10 checked Hello World output":
     it "writes exactly twelve bytes including LF":
         step("Run the independently built M10 artifact")
         expect_run(fixture_path("minimal_app_m10"), [], "Hello World\n", "", 0)
+
+    it "does not report success when its inherited stdout is unwritable":
+        step("Run M10 with a real read-only stdout handle and require its checked write failure")
+        expect_output_failure(fixture_path("minimal_app_m10"), [])
 
 describe "M20 consumes one argument without success output":
     it "checks the runtime argument rather than emitting a constant":
@@ -77,6 +94,10 @@ describe "M30 consumes and prints one argument":
         expect_run(path, ["안녕"], "Hello 안녕\n", "", 0)
         expect_run(path, ["café 😀"], "Hello café 😀\n", "", 0)
         expect_run(path, ["e\u{0301}"], "Hello e\u{0301}\n", "", 0)
+
+    it "reports failure when the argument greeting cannot be written":
+        step("Run the argument greeting with a real read-only stdout handle")
+        expect_output_failure(fixture_path("minimal_app_m30"), ["World"])
 
     it "preserves empty, spaced, hyphen and quoted arguments":
         step("Check direct argv transport without a shell")

@@ -42,15 +42,18 @@ byte capture, with distinct stdout and stderr checked against expected UTF-8 byt
 identity and artifact admission are measured by the existing performance
 campaign; this spec checks application observations only.
 
-The seven SSpec scenarios check M00's no-output exit, M10's exact 12-byte output,
+The nine SSpec scenarios check M00's no-output exit, M10's exact 12-byte output,
 M20 valid/mismatch/count cases, and M30 varied ASCII/UTF-8, empty, quoted,
 whitespace and leading-hyphen/count cases. The expected Unicode input includes a
 supplementary scalar and a combining sequence. Unmodified M00 has no output event.
+The separate M10 and M30 unwritable-output cases use actual read-only inherited
+stdout handles and require status 1 with empty stderr. They are correctness-only
+observations, not timing samples.
 
 This is executable semantic acceptance for the plan's section 3. It does not
 claim timing, peak memory, native-code provenance, or unavailable-platform
-success. Actual target-specific failing-output redirection, maximum argument
-lengths, lifecycle measurements and cross-target qualification remain deferred.
+success. Maximum argument lengths, lifecycle measurements and cross-target
+qualification remain deferred until the target artifacts are admitted.
 
 ## Named lifecycle measurement
 
@@ -72,3 +75,28 @@ unavailable; partial Windows observations preserve the available counter
 without claiming a complete measurement. Legacy `samples` output is
 unchanged. Keep artifact identity, producer, sample count, OS and cold/warm
 state with the measured receipt.
+
+## Useful-output milestones and write-error controls
+
+The optional `milestone-samples` observer measures first stdout byte, complete
+expected stdout and direct-child exit with a monotonic clock and nonblocking
+stdout/stderr pipes. It requires both exact byte expectations, drains through
+EOF, and fails on unexpected bytes or exit status. The observer requests a
+1 ms poll interval; scheduling and polling are included, so these diagnostic
+observations are not clean direct-launch samples. Observed output at or after
+observed exit is ambiguous: the controller may receive buffered direct-child
+bytes or bytes written by a descendant sharing the pipe. The raw diagnostic
+timestamps remain in `observed_first_byte_s` and `observed_useful_output_s`,
+but affected admitted fields report `unavailable-after-exit` with
+`output_attribution=ambiguous-after-exit`. No timestamp is clamped or replaced
+with zero. Empty stdout contracts report `not-applicable` for both milestones.
+
+```sh
+python3 scripts/check/lib/startup_process_measure.py --runs 30 --timeout 10 --format milestone-samples --stdout-hex 48656c6c6f20576f726c640a --stderr-hex "" -- /absolute/path/minimal_app_m10
+python3 scripts/check/lib/startup_process_measure.py --format write-error-check --exit-code 1 --stderr-hex "" -- /absolute/path/minimal_app_m10
+```
+
+The write-error check inherits a real read-only stdout handle and verifies that
+the file remains empty. Unlike the timing rows it produces only correctness
+status. Positive ordinary output cases must also pass, so an always-failing
+fixture cannot be admitted by the write-error case alone.

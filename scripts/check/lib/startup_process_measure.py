@@ -11,6 +11,98 @@ import sys
 import tempfile
 import time
 
+OBSERVER_POLL_SECONDS = 0.001
+
+
+class ObserverUnavailable(RuntimeError):
+    pass
+
+
+def run_milestone_sample(command, stdin, expected_stdout, expected_stderr, expected_exit, timeout):
+    """Observe exact output and direct-child exit independently, without reader threads."""
+    if expected_stdout is None or expected_stderr is None:
+        raise ValueError("milestone-expectations-required")
+    expected = {"stdout": expected_stdout, "stderr": expected_stderr}
+    seen = {name: 0 for name in expected}
+    mismatch = {name: False for name in expected}
+    first_byte = useful_output = complete = None
+    # An inherited input file avoids blocking on a child that never reads stdin.
+    # Input preparation is deliberately outside the observer timing interval.
+    with tempfile.TemporaryFile() as input_file:
+        input_file.write(stdin)
+        input_file.seek(0)
+        start = time.monotonic_ns()
+        with subprocess.Popen(command, stdin=input_file, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              start_new_session=os.name == "posix") as process:
+            streams = {"stdout": process.stdout.fileno(), "stderr": process.stderr.fileno()}
+            try:
+                for fd in streams.values():
+                    os.set_blocking(fd, False)
+            except (AttributeError, NotImplementedError, OSError) as error:
+                stop_child(process)
+                raise ObserverUnavailable("nonblocking-pipe-unsupported") from error
+            try:
+                while streams or complete is None:
+                    now = time.monotonic_ns()
+                    if (now - start) / 1_000_000_000 >= timeout:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    if complete is None and process.poll() is not None:
+                        complete = time.monotonic_ns() - start
+                    progressed = False
+                    for name, fd in list(streams.items()):
+                        try:
+                            chunk = os.read(fd, 65536)
+                        except (BlockingIOError, InterruptedError):
+                            continue
+                        progressed = True
+                        if not chunk:
+                            del streams[name]
+                            continue
+                        observed = time.monotonic_ns() - start
+                        if name == "stdout" and first_byte is None:
+                            first_byte = observed
+                        end = seen[name] + len(chunk)
+                        if end > len(expected[name]) or expected[name][seen[name]:end] != chunk:
+                            mismatch[name] = True
+                        seen[name] = end
+                        if (name == "stdout" and expected_stdout and useful_output is None
+                                and end == len(expected_stdout) and not mismatch[name]):
+                            useful_output = observed
+                    if (streams or complete is None) and not progressed:
+                        time.sleep(OBSERVER_POLL_SECONDS)
+            except (OSError, subprocess.TimeoutExpired):
+                stop_child(process)
+                raise
+            status = process.returncode
+    if status != expected_exit:
+        raise ValueError(f"exit:{status}")
+    for name in expected:
+        if mismatch[name] or seen[name] != len(expected[name]):
+            raise ValueError(f"{name}-mismatch")
+    if complete <= 0:
+        raise ValueError("non-positive-clock-interval")
+    # Bytes observed at/after observed direct exit might be buffered output, or
+    # might have been written by a descendant sharing the pipe. Keep the raw
+    # diagnostic timestamps but never admit them as attributable milestones.
+    def admitted(value):
+        if value is None:
+            return None
+        return "unavailable-after-exit" if value >= complete else value
+
+    attributed_first = admitted(first_byte)
+    attributed_useful = admitted(useful_output)
+    attribution = "not-applicable" if not expected_stdout else "observed-before-exit"
+    if attributed_first == "unavailable-after-exit" or attributed_useful == "unavailable-after-exit":
+        attribution = "ambiguous-after-exit"
+    return {
+        "complete_ns": complete,
+        "first_byte_ns": attributed_first,
+        "useful_output_ns": attributed_useful,
+        "observed_first_byte_ns": first_byte,
+        "observed_useful_output_ns": useful_output,
+        "output_attribution": attribution,
+    }
+
 
 def run_sample(command, stdin, expected_stdout, expected_stderr, expected_exit, timeout):
     # Resolve input bytes and command arguments before entering here.
@@ -187,11 +279,38 @@ def collect_lifecycle_memory(command, stdin, expected_stdout, expected_stderr, e
     return empty_lifecycle_observation("unsupported-host")
 
 
+def run_write_error_check(command, stdin, expected_stderr, expected_exit, timeout):
+    """Correctness-only run with an actual non-writable inherited stdout handle."""
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "unwritable-stdout")
+        with open(path, "wb"):
+            pass
+        with open(path, "rb") as stdout, tempfile.TemporaryFile() as input_file, tempfile.TemporaryFile() as stderr:
+            input_file.write(stdin)
+            input_file.seek(0)
+            with subprocess.Popen(command, stdin=input_file, stdout=stdout, stderr=stderr,
+                                  start_new_session=os.name == "posix") as process:
+                try:
+                    status = process.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    stop_child(process)
+                    raise
+            if status != expected_exit:
+                raise ValueError(f"exit:{status}")
+            stderr.seek(0)
+            if stderr.read() != expected_stderr:
+                raise ValueError("stderr-mismatch")
+            stdout.seek(0)
+            if stdout.read(1):
+                raise ValueError("stdout-write-unexpected")
+    return status
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--timeout", type=float, default=30)
-    parser.add_argument("--format", choices=("ms-ceil", "mean-ms", "samples", "lifecycle-samples"), required=True)
+    parser.add_argument("--format", choices=("ms-ceil", "mean-ms", "samples", "lifecycle-samples", "milestone-samples", "write-error-check"), required=True)
     parser.add_argument("--stdin-hex", type=bytes.fromhex, default=b"")
     parser.add_argument("--stdout-hex", type=bytes.fromhex)
     parser.add_argument("--stderr-hex", type=bytes.fromhex)
@@ -203,11 +322,24 @@ def main():
         command = command[1:]
     if args.runs < 1 or not math.isfinite(args.timeout) or args.timeout <= 0 or not command:
         parser.error("positive runs, timeout and a direct command are required")
+    if args.format == "milestone-samples" and (args.stdout_hex is None or args.stderr_hex is None):
+        parser.error("milestone-samples requires --stdout-hex and --stderr-hex")
+    if args.format == "write-error-check" and (args.runs != 1 or args.exit_code == 0
+                                                or args.stderr_hex is None or args.stdout_hex):
+        parser.error("write-error-check requires one run, nonzero expected exit, exact stderr and no expected stdout bytes")
     try:
+        if args.format == "write-error-check":
+            status = run_write_error_check(command, args.stdin_hex, args.stderr_hex, args.exit_code, args.timeout)
+            print(f"status=complete exit_code={status} stdout_target=unwritable")
+            return 0
+        sample_fn = run_milestone_sample if args.format == "milestone-samples" else run_sample
         samples = [
-            run_sample(command, args.stdin_hex, args.stdout_hex, args.stderr_hex, args.exit_code, args.timeout)
+            sample_fn(command, args.stdin_hex, args.stdout_hex, args.stderr_hex, args.exit_code, args.timeout)
             for _ in range(args.runs)
         ]
+    except ObserverUnavailable as error:
+        print(f"status=unavailable reason={error}")
+        return 2
     except FileNotFoundError:
         print("status=unavailable reason=executable-not-found")
         return 2
@@ -221,7 +353,20 @@ def main():
         print(f"status=failed reason={error}")
         return 1
 
-    if args.format == "ms-ceil":
+    if args.format == "milestone-samples":
+        def seconds(value):
+            if value is None:
+                return "not-applicable"
+            return value if isinstance(value, str) else f"{value / 1_000_000_000:.9f}"
+        for number, sample in enumerate(samples, 1):
+            print(f"sample={number} complete_s={seconds(sample['complete_ns'])} "
+                  f"first_byte_s={seconds(sample['first_byte_ns'])} "
+                  f"useful_output_s={seconds(sample['useful_output_ns'])} "
+                  f"observed_first_byte_s={seconds(sample['observed_first_byte_ns'])} "
+                  f"observed_useful_output_s={seconds(sample['observed_useful_output_ns'])} "
+                  f"output_attribution={sample['output_attribution']} observer=nonblocking-pipe-poll "
+                  f"observer_poll_us={int(OBSERVER_POLL_SECONDS * 1_000_000)}")
+    elif args.format == "ms-ceil":
         for elapsed in samples:
             print((elapsed + 999_999) // 1_000_000)
     elif args.format == "mean-ms":

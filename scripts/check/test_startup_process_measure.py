@@ -184,6 +184,139 @@ class StartupProcessMeasureTests(unittest.TestCase):
                     except OSError:
                         pass
 
+    def test_milestones_separate_observed_first_byte_useful_output_and_exit(self):
+        child = ("import sys,time; sys.stdout.buffer.write(b'he'); sys.stdout.flush(); "
+                 "time.sleep(1); sys.stdout.buffer.write(b'llo'); sys.stdout.flush(); "
+                 "time.sleep(1); sys.stderr.buffer.write(b'err'); sys.stderr.flush()")
+        result = self.python_child(child, [
+            "--format", "milestone-samples", "--stdout-hex", "68656c6c6f",
+            "--stderr-hex", "657272", "--timeout", "15",
+        ])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        tokens = dict(field.split("=", 1) for field in result.stdout.split())
+        first = float(tokens["first_byte_s"])
+        useful = float(tokens["useful_output_s"])
+        complete = float(tokens["complete_s"])
+        self.assertGreater(first, 0)
+        self.assertGreater(useful - first, 0.1)
+        self.assertGreater(complete - useful, 0.1)
+        self.assertEqual(tokens["observer"], "nonblocking-pipe-poll")
+        self.assertEqual(tokens["observer_poll_us"], "1000")
+
+    def test_milestone_empty_output_not_applicable(self):
+        result = self.python_child("pass", [
+            "--format", "milestone-samples", "--stdout-hex", "", "--stderr-hex", "",
+        ])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        tokens = dict(field.split("=", 1) for field in result.stdout.split())
+        self.assertGreater(float(tokens["complete_s"]), 0)
+        self.assertEqual(tokens["first_byte_s"], "not-applicable")
+        self.assertEqual(tokens["useful_output_s"], "not-applicable")
+
+    def test_milestones_reject_wrong_bytes_or_exit(self):
+        controls = [
+            ("import sys; sys.stdout.buffer.write(b'hello\\n')", "stdout-mismatch"),
+            ("import sys; sys.stderr.buffer.write(b'err')", "stderr-mismatch"),
+            ("raise SystemExit(1)", "exit:1"),
+        ]
+        for child, reason in controls:
+            with self.subTest(reason=reason):
+                result = self.python_child(child, [
+                    "--format", "milestone-samples", "--stdout-hex", "", "--stderr-hex", "",
+                ])
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("status=failed reason=" + reason, result.stdout)
+                self.assertNotIn("sample=", result.stdout)
+
+    def test_milestones_require_both_exact_output_contracts(self):
+        result = self.python_child("pass", ["--format", "milestone-samples", "--stdout-hex", ""])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("milestone-samples requires --stdout-hex and --stderr-hex", result.stderr)
+
+    def test_milestone_output_after_observed_exit_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "descendant-pid"
+            child = (
+                "from pathlib import Path\n"
+                "import subprocess,sys\n"
+                "descendant=subprocess.Popen([sys.executable,'-c',"
+                "'import sys,time;time.sleep(3);sys.stdout.buffer.write(b\\'late\\');sys.stdout.flush()'])\n"
+                "Path(sys.argv[1]).write_text(str(descendant.pid))\n"
+            )
+            completed = False
+            try:
+                result = subprocess.run([
+                    sys.executable, str(CONTROLLER), "--format", "milestone-samples",
+                    "--timeout", "30", "--stdout-hex", "6c617465", "--stderr-hex", "",
+                    "--", sys.executable, "-c", child, str(pid_file),
+                ], capture_output=True, text=True, timeout=45)
+                self.assertTrue(pid_file.exists(), "late-output descendant was not started")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                completed = True  # EOF and exact bytes checked; descendant has closed the pipe.
+                tokens = dict(field.split("=", 1) for field in result.stdout.split())
+                self.assertGreater(float(tokens["complete_s"]), 0)
+                self.assertEqual(tokens["first_byte_s"], "unavailable-after-exit")
+                self.assertEqual(tokens["useful_output_s"], "unavailable-after-exit")
+                self.assertEqual(tokens["output_attribution"], "ambiguous-after-exit")
+                self.assertGreater(float(tokens["observed_first_byte_s"]), float(tokens["complete_s"]))
+                self.assertGreater(float(tokens["observed_useful_output_s"]), float(tokens["complete_s"]))
+            finally:
+                if not completed and pid_file.exists():
+                    try:
+                        os.kill(int(pid_file.read_text()), signal.SIGTERM)
+                    except OSError:
+                        pass
+
+    def test_milestone_timeout_with_descendant_inherited_output_handles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "descendant-pid"
+            child = (
+                "from pathlib import Path\n"
+                "import subprocess,sys,time\n"
+                "descendant=subprocess.Popen([sys.executable,'-c','import time;time.sleep(90)'])\n"
+                "Path(sys.argv[1]).write_text(str(descendant.pid))\n"
+                "sys.stdout.buffer.write(b'good'); sys.stdout.flush()\n"
+            )
+            try:
+                result = subprocess.run([
+                    sys.executable, str(CONTROLLER), "--format", "milestone-samples",
+                    "--timeout", "15", "--stdout-hex", "676f6f64", "--stderr-hex", "",
+                    "--", sys.executable, "-c", child, str(pid_file),
+                ], capture_output=True, text=True, timeout=45)
+                self.assertTrue(pid_file.exists(), "owned descendant never started")
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stdout.strip(), "status=failed reason=timeout")
+            finally:
+                if pid_file.exists():
+                    try:
+                        os.kill(int(pid_file.read_text()), signal.SIGTERM)
+                    except OSError:
+                        pass
+
+    def test_write_error_check_uses_real_unwritable_stdout(self):
+        child = (
+            "import os\n"
+            "try:\n"
+            "    os.write(1,b'hello')\n"
+            "except OSError:\n"
+            "    raise SystemExit(1)\n"
+        )
+        result = self.python_child(child, [
+            "--format", "write-error-check", "--exit-code", "1", "--stderr-hex", "",
+        ])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.strip(), "status=complete exit_code=1 stdout_target=unwritable")
+
+    def test_write_error_check_rejects_noop_success_and_missing_error_contract(self):
+        no_output_success = self.python_child("pass", [
+            "--format", "write-error-check", "--exit-code", "1", "--stderr-hex", "",
+        ])
+        self.assertEqual(no_output_success.returncode, 1)
+        self.assertEqual(no_output_success.stdout.strip(), "status=failed reason=exit:0")
+        missing_error = self.python_child("pass", ["--format", "write-error-check", "--stderr-hex", ""])
+        self.assertEqual(missing_error.returncode, 2)
+        self.assertIn("write-error-check requires one run, nonzero expected exit", missing_error.stderr)
+
     @unittest.skipUnless(os.name == "posix" and os.access("/usr/bin/time", os.X_OK), "requires POSIX GNU time")
     def test_rss_requires_the_separate_run_to_match_output(self):
         with tempfile.TemporaryDirectory() as directory:
