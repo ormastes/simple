@@ -1,6 +1,6 @@
 # SStack State: dsl-frontend-backend-plugin
 
-## Status: HOST-IMPLEMENTABLE MILESTONES COMPLETE (M1–M7 landed; M0/M6 seed & M8 full-CLI cross-host baselines gated) — 2026-12-02 (base `release/1.0.0`)
+## Status: HOST-IMPLEMENTABLE MILESTONES COMPLETE (M1–M7 landed including M6; M0/M8 full-CLI cross-host baselines gated) — 2026-12-02 (base `release/1.0.0`)
 
 ## User Request
 > with spipe skill, on release/1.0.0 impl dsl, front and backend plugin complete.
@@ -29,25 +29,29 @@ feature
 - [x] AC-4 (#5): compiler and LSP consume the same catalog, parse services, source
       maps, semantic identities and diagnostics; complete-source analysis agrees
       (LSP-01, LSP-02, LSP-08; `#13610`, 56/56 across 6 LSP specs).
-- [ ] AC-5 (#6, #7): host pair admission uses actual descriptors, rejects wrong
+- [x] AC-5 (#6, #7): host pair admission uses actual descriptors, rejects wrong
       identity/target/IR before emission, and V1 fixtures still pass (PAIR-01,
-      ABI-01; `#13449`, `#13479`, `#13611`). Remaining: deploy post-Dec-4 seed
-      exporting `spl_backend_plugin_describe_v1`, flip `SIMPLE_BACKEND_PLUGIN_DESCRIBE=1`
-      default on, un-tag `dynamic_real_descriptor_spec.spl`.
+      ABI-01; `#13449`, `#13479`, `#13611`, `#13777`, `#13782`). `wsffi.rs`
+      Windows `spl_backend_plugin_describe_v1` (`#13777`), rebuilt local seed
+      `simple-local-20261202-carbon.exe` (`79c37ff9937`), default-ON flip and
+      un-tagged `dynamic_real_descriptor_spec.spl` `2/2` (`#13782`),
+      `dynamic_aot_admitted_parity_spec.spl` `3/3`, and
+      `m6_frontend_backend_pairing_spec.spl` `7/7` all pass (Unix host
+      `describe` execution remains Unix CI / Linux verification).
 - [ ] AC-6 (#9): unit, parity, LSP, catalog, and pairing specs pass (`#13545`,
-      `#13580`, `#13585`, `#13603`, `#13610`, `#13611`, `#13630`); full-CLI
-      binary closure, link-map, runtime load-trace, and startup/RSS/incremental
-      benchmarks vs M0 (`M0`/`M8`) remain open until full CLI deploy + post-Dec-4
-      seed rebuild.
+      `#13580`, `#13585`, `#13603`, `#13610`, `#13611`, `#13630`, `#13777`,
+      `#13782`); full-CLI binary closure, link-map, runtime load-trace, and
+      startup/RSS/incremental benchmarks vs M0 (`M0`/`M8`) remain open until
+      deployed pure-Simple full CLI & cross-host perf baselines.
 
 ## Phase Checklist
 - [x] 1-dev — 2026-12-01 (plan doc saved verbatim)
 - [x] 2-research — 2026-12-01/02 M0, M2, M3, M4, M5, M7 inventories (`doc/01_research/compiler/dsl_plugin/*.md`)
 - [x] 3/4-arch+design — plan doc + per-milestone contracts (`#13397`, `#13463`, `#13580`, `#13585`, `#13610`, `#13611`, `#13630`)
-- [x] 5-implement — host-implementable M1–M7 slices landed (`#13500`, `#13545`, `#13580`, `#13585`, `#13603`, `#13610`, `#13611`, `#13630`)
+- [x] 5-implement — host-implementable M1–M7 slices landed (`#13500`, `#13545`, `#13580`, `#13585`, `#13603`, `#13610`, `#13611`, `#13630`, `#13777`, `#13782`)
 - [x] 6-refactor — unified `dsl_profile_catalog.spl`, `region_kinds.spl`, `language_service.spl` (`#13630`)
-- [ ] 7-verify — unit/contract specs green; full-CLI M0/M8 closure & Linux/seed M6 re-verify pending seed/CLI deploy
-- [ ] 8-ship — pending M6 seed flip + M8 cross-host closure/perf gates
+- [ ] 7-verify — unit/contract/M6 specs green; full-CLI M0/M8 closure & Linux `describe` / cross-host perf baselines pending deployed full CLI
+- [ ] 8-ship — pending M0/M8 deployed pure-Simple full-CLI closure & cross-host perf gates
 
 ## Milestones
 | M | Status | PRs | Notes |
@@ -58,6 +62,6 @@ feature
 | M3 | complete | #13500, #13545 | shared `sql_query_profile` inline/file parity (`13/13`) + `builtin_blocks_sql.spl` + `use lazy` `LazySqlBlock` (`sql_lazy_provider_spec` 6/6; Rust seed eager `use lazy` tracked in `seed_use_lazy_loads_eagerly_2026-11-29.md`) |
 | M4 | complete | #13585 | bounded `config/compiler/ui_element_rules.sdn`, pure `std.common.ui.element`, `ui_element_profile.spl` / `ui_simple_validator.spl`, lazy `query_engine.spl` context completions/hover (`ui_element_profile_spec` 13/13) |
 | M5 | complete | #13610 | shared `language_service.spl` (bounded cache w/ defensive cloning, `AnalysisCompletenessV1`), lazy passive `sql_language_provider.spl`, `lsp_dsl_service.spl`, `has_potential_domain_region_v1` fast-path (`dsl_language_service_spec` 6/6, `lsp_dsl_routing_spec` 6/6, 56/56 across 6 LSP specs) |
-| M6 | host complete / seed-gated | #13449, #13479, #13611 | C bridge `targets_wire`, opt-in `describe_v1`, host pairing receipt, Normal-MIR + `BackendPortV1` + Retained-Domain-IR (`simple.hwir.vhdl_catalog` v1), pre-emission checks, cancellation & `BackendOwnedResultBufferV1` (`m6_frontend_backend_pairing_spec` 7/7). Remaining: post-Dec-4 seed rebuild/redeploy exporting `spl_backend_plugin_describe_v1`, flip default on, un-tag `dynamic_real_descriptor_spec`, Unix `describe` check |
+| M6 | complete | #13449, #13479, #13611, #13777, #13782 | C bridge `targets_wire`, `wsffi.rs` Windows `spl_backend_plugin_describe_v1` (`#13777`), rebuilt local seed `simple-local-20261202-carbon.exe` (`79c37ff9937`), default-ON flip + un-tagged `dynamic_real_descriptor_spec.spl` `2/2` (`#13782`), host pairing receipt, Normal-MIR + `BackendPortV1` + Retained-Domain-IR (`simple.hwir.vhdl_catalog` v1), pre-emission checks, cancellation & `BackendOwnedResultBufferV1` (`dynamic_aot_admitted_parity_spec.spl` `3/3`, `m6_frontend_backend_pairing_spec.spl` `7/7`; Unix host `describe` execution remains Unix CI / Linux verification) |
 | M7 | complete | #13419, #13486, #13487, #13630 | 29-entry `dsl_profile_catalog.spl` (`m7_migration_inventory_2026-12-02.md`), core/LSP table migration, math `SyntaxFeatures`/`LexerConfig` moved to `builtin_blocks_math.spl`, explicit legacy compat profiles (`m7_dsl_profile_migration_spec` 5/5, 10 specs 58/58) |
-| M8 | open (CLI/seed-gated) | | requires deployed full CLI (`bin/simple build`) + post-Dec-4 seed for slim/dynamic binary closure, load-trace, cold/warm/incremental perf benchmarks vs M0 (proposed `scripts/check/check-dsl-plugin-closure` / Linux CI) |
+| M8 | open (CLI-gated) | | requires deployed pure-Simple full CLI (`bin/simple build`) for slim/dynamic binary closure, load-trace, and cold/warm/incremental cross-host perf benchmarks vs M0 (proposed `scripts/check/check-dsl-plugin-closure` / Linux CI) |

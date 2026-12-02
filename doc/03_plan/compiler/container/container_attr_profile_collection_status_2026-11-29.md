@@ -15,26 +15,30 @@ No earlier plan doc held a status for these stages, so this file is the status r
 - #13540 L2 stage2 native-build smoke evidence + `config.rs` silent-fallback bug record.
 - #13543 L5 `dir_sync` native smoke (`dir_sync_native_smoke.spl`, 3/3 rc=0 native + interpreter).
 - #13566 Native arena proof harness (`check-native-collection-arena-proof.shs`, `collection_arena_probe.spl`, fail-closed).
-- #13583 Seed `config.rs` fail-closed `simple-native-all` cargo fallback (+ 3 unit tests, seed binary rebuild pending post-Dec-4 Fable review).
+- #13583 Seed `config.rs` fail-closed `simple-native-all` cargo fallback (+ 3 unit tests; rebuilt in `C:/dev/keep/seeds/simple-local-20261202-carbon.exe`).
 - #13606 Native `expect_panic` / `expect_panic_with` via subprocess probe isolation (`expect_panic_smoke` 8/8 rc=0 incl. multi-byte UTF-8, `expect_panic_negative_smoke` 4 ex/3 fail rc=1, interpreter 32/32 across 5 specs).
 - #13626 Native arena proof for P2/P7 fixed across all 4 policies (`off`, `linear`, `hash`, `ordered`): `Map.hash_key` compiled dispatch + `spl_ordered_key_cmp`/`spl_erased_key_hash` raw `int64_t` fix in `runtime_native.c`, 4589 MIR bytes identical, Dict parity + arena promote PASS (`PASS - 4 policies`). Selection stays experiments-only until native point-op throughput (`linear` 1405–15082, `hash` 742–1207, `ordered` 1072–2053 ns/op vs `Dict` 16–29 ns/op) is competitive.
 - #13665 Windows native S1/S3 `PeakWorkingSet64` measurements (`K32GetProcessMemoryInfo` + `Win32_Process` tree peak) and frozen P5 fixture set (4 fixtures, 274,399 baseline HIR+MIR bytes, byte-identical `cmp -s` PASS across all 6 active layout switches).
-- Supporting: #12769 decision/condition coverage gate; #12822 `expect_panic` matchers; #12851 panic-branch MC/DC specs; seed fixes #12941 (args evaluated once), #12957 and #12984 (`use lazy`), #13074 (option-shape guard undo log), #13125 (imported generic fn accepts class argument).
+- 2026-12-02 Carbon/Pro-reviewed closeout PRs:
+  - #13735 (W1), #13737 (Z1), #13750 (Y1), #13758 (Y2): held seed & compiler fixes landed.
+  - #13770 (`bodyless-block-parity`): parser parity verified across Rust and pure-Simple for shapes A–D; `check-bodyless-block-parity.shs` non-vacuity hardened.
+  - #13773 (`seed-extern-registry`): 64 existing C-backed `rt_*` externs registered and 172 stale baseline rows pruned (`0` new, `0` stale).
+  - #13777 (`wsffi` Windows `describe_v1`): Windows dynlib loading in `spl_backend_plugin_describe_v1`.
+  - #13782 (M6 default flip): `SIMPLE_BACKEND_PLUGIN_DESCRIBE` flipped default ON and `dynamic_real_descriptor_spec` un-tagged.
+- Fresh rebuilt Windows seed `C:/dev/keep/seeds/simple-local-20261202-carbon.exe` (`SEED_REV=79c37ff993725aff4de254acf59cf04a4c600957`, `71,053,824` bytes, SHA-256 `C51EC2EB5FF1C6575ADDEBDAF6E238EE3E77E54A850DEC7BBAB7023290EF7846`) containing `#13583` fail-closed `config.rs`, verified on smoke specs: `bare_module_const_assign_owner_spec` 3/3, `bare_module_const_assign_transitive_spec` 3/3, `tcp_peer_probe_spec` 4/4, `tls_upgrade_tcp_spec` 3/3, `async_ssr_peer_probe_contract_spec` 2/2, `dynamic_real_descriptor_spec` 2/2.
+- Supporting: #12769 decision/condition coverage gate; #12822 `expect_panic` matchers; #12851 panic-branch MC/DC specs; seed fixes #12941 (args evaluated once), #12957 and #12984 (`use lazy`), #13074 (option-shape guard undo log), #13125 (imported generic fn accepts class argument), #13175 (`seed_call_arg_operator_index_may_run_twice`), #13185 (`interpreter_generic_overload_candidate_never_scores`), #13378 (`any-relay`).
 
 ## Still open (NOT landed)
 - S2 Linux `/proc/<pid>/status` `VmRSS` shard-worker totals (proposed `check-process-tree-rss.shs`): Linux-host-only (`review-only from Windows`; Windows S1/S3 + P5 landed in #13665).
 - `AttributeStoreV1<i64>` (`extra`, `op`) on Cranelift native (`native_erased_generic_optional_return_2026-11-15`): fails `expr_attr_i64_round_trips` and stays fail-closed on `direct` (`s_val` `AttributeStoreV1<text>` activates cleanly natively).
 - Pointer layouts: language-blocked on stable element handle across growth/rehash.
-- Seed binary rebuild containing #13583 fail-closed `config.rs` fix (held for post-Dec-4 Fable review).
 - `use lazy` deferral covers the interpreter lane only; the JIT lane is still eager.
-- Filed bugs: `interpreter_generic_overload_candidate_never_scores_2026-11-30.md`, `seed_call_arg_operator_index_may_run_twice_2026-11-30.md`.
-- Fable re-review of Opus/Pro-only PRs after Dec 4.
 
-## Owner decisions (2026-11-29)
+## Owner decisions (2026-11-29, updated 2026-12-02)
 - Panic-only branches stay in the 95% decision-coverage denominator and are tested via `expect_panic`.
 - P8 = compact optional record `cold: FunctionColdAttrsV1?`; no side table.
 - Off-path RSS is fixed through seed lazy loading; AdaptiveMap is kept.
-- Reviews by Opus while Fable is rate-limited until Dec 4; Fable re-reviews landed PRs afterwards.
+- Replaced post-Dec-4 Fable hold with Carbon/Pro exact-head review per 2026-12-02 owner directive.
 
 ## Blocked by environment
 - Needs a native compile lane / deployed pure-Simple full-CLI binary: pointer layouts (also language-blocked on stable element handle), full-CLI multi-module S1/S2 builds; probe-shaped Windows native measurements for P2/P7, `expect_panic` (#13606), and S1/S3/P5 are unblocked on Windows.
