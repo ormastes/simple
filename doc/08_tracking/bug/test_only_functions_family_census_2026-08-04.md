@@ -520,20 +520,19 @@ Triage 2026-11-04: of the two seed instances, should_keep_selective_export is go
 
 Shard `doc/08_tracking/bug/db/test_only_functions_family_census_2026-08-04.sdn` created (`status = open`, `updated_at = 2026-11-29`).
 
-## Update 2026-11-30 — lane p3-z1 (Windows): census refresh + memory_warning deletion re-applied
+## Update 2026-12-02 — lane p3-z1 (Windows): release/1.0.0 census refresh + memory_warning deletion
 
-**Refresh at `c307391b76f`** (`git grep -c -w`, owned `.rs` + `.spl`). Every named
-class-(ii) item and every dead module is still present, with no new production caller:
-`should_keep_selective_export` (`module_loader.rs`, 11 hits in one file;
-another lane owns this, do not wire), `filter_glob_import`, `can_call_unverified`
-and `enter_ghost` (`hir/types/verification.rs`), `statement_needs_await` (the only
-other hits are `type/tests/async_default_integration.rs`), `has_lint_warnings`,
-`validate_bug_record`, `is_actor_builtin`, `quarantine_contains` (class iii) and
-`can_start_module`. All 8 wholly dead modules remain: `pattern_analysis.rs`,
-`effects_cache.rs`, `pipeline_parallel.rs`, `codegen/wasm_bindgen_gen.rs`,
-`simd/src/intrinsics.rs`, `runtime/src/value/primitive_sort.rs`,
-`gpu/src/optimize.rs` and `mock.rs`. They are left in place: removing a module, or
-any class-(ii) predicate, is a wiring-or-delete owner decision, not "clearly dead".
+**Refresh at `da3618d33f3` (`origin/release/1.0.0`)** (`git grep` over owned `src/compiler_rust`):
+- **Resolved since 2026-08-04 (wired or deleted on `release/1.0.0`):**
+  - `### 1`: `WasiConfig::with_capability_table` and `WasiCapabilityTable::from_sandbox_lowering_sdn` (`wasm-runtime/src/wasi_env.rs:252,93`) are wired via `WasiConfig::with_sandbox_policy` (`wasi_env.rs:269`) at `driver/src/exec_core.rs:935`.
+  - `### 2`: `check_escape` (`compiler/src/hir/lifetime.rs:432`) is wired at `compiler/src/hir/lower/stmt_lowering.rs:1214`.
+  - `### 3`: `check_circular_dependencies` (`compiler/src/module_resolver/resolution.rs`) is deleted (only comments remain in `resolution.rs:1170-1176`, `import_loader.rs:1373`, `hir/lower/mod.rs:55`, and `tests/import_cycle_detection.rs:6`); sibling `di.rs:1328` `check_circular` remains test-only.
+  - 2 of the 8 modules in the 2026-08-04 table are wired in production: `compiler/src/pattern_analysis.rs` (`check_enum_exhaustiveness`/`analyze_match` in `compiler/src/interpreter/expr/control.rs:268,282`) and `runtime/src/value/primitive_sort.rs` (`sort_runtime_values` in `runtime/src/value/collections.rs:8059,8110`).
+- **Remaining unwired / test-only items:**
+  - `### 4`: `FunctionDef` decorator-introspection helpers in `parser/src/ast/nodes/definitions.rs` (`is_test`, `is_property_test`, `is_snapshot_test`, `property_test_config`, `snapshot_test_config`, `has_simd_decorator`, `has_effects`) still have 0 Rust production callers (only `is_generated` is called at `driver/src/cli/analysis.rs:78,209`).
+  - `### 5`: `should_keep_selective_export` (`interpreter_module/module_loader.rs:460`, unit tests only — another lane owns this, do not wire) and `filter_glob_import` (`module_resolver/resolution.rs:1193`, test caller in `module_resolver/mod.rs:834` only).
+  - `### 6`: `can_call_unverified` and `enter_ghost` (`hir/types/verification.rs:46,178`), `statement_needs_await` (`type/src/effects.rs:343`; other hits are `type/tests/async_default_integration.rs:133-134`), `has_lint_warnings` (`pipeline/core.rs:179`), `validate_bug_record` (`driver/src/bug_db.rs:516`), and `is_actor_builtin` (`compiler/src/compilability.rs:1075`); plus non-class-(ii) items `quarantine_contains` (`interpreter_extern/memory.rs:127`, class iii observer) and `can_start_module` (`pipeline_parallel.rs:288`).
+  - Remaining 6 modules from the 2026-08-04 table have no external production callers of their items (`effects_cache.rs`, `pipeline_parallel.rs`, `codegen/wasm_bindgen_gen.rs`, `simd/src/intrinsics.rs`, `gpu/src/optimize.rs`, and `compiler/src/mock.rs` which is test infrastructure; `gpu/src/lib.rs:52` and `simd/src/lib.rs:36` only wildcard-reexport `optimize::*` / `intrinsics::*`). They are left in place: removing a module or class-(ii) predicate is a wiring-or-delete owner decision.
 The `.spl` arm (2,030 `TEST_ONLY`) was not re-run in full.
 
 **Fixed (seed commit, Carbon/Pro review):** the 2026-08-04 "Fixed in this change"
@@ -547,8 +546,7 @@ same codes inline, with richer context text. `test_collector_basic` and
 `test_collector_summary` now build warnings through `MemoryWarning::new(...)`
 plus `collector.warn(...)`, as production does, and keep their exact count,
 `w1001` and `w1002` assertions.
-Verification: `CARGO_TARGET_DIR=C:/dev/lanes/p3-z1-target cargo test -p simple-compiler
---lib memory_warning` gives `test result: ok. 6 passed; 0 failed`, and
-`rustfmt --check` is clean. The sabotage run was not repeated this pass. The
-2026-08-04 sabotage evidence above covers the same rewritten assertions.
-Status stays `open`, because the census is a floor and its class-(ii) items are still unfiled.
+Verification: `cargo +stable-x86_64-pc-windows-gnu test -p simple-compiler --lib memory_warning`
+gives `test result: ok. 6 passed; 0 failed`. The sabotage run was not repeated
+this pass; the 2026-08-04 sabotage evidence above covers the same rewritten assertions.
+Status stays `open`, because the census is a floor and remaining class-(ii) items are still unfiled.
