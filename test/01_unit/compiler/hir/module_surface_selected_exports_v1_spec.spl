@@ -1,6 +1,6 @@
 # Real parser -> module surfaces -> configured freeze -> selected binding API.
 # Authored regression scenarios; execution remains unqualified until recorded.
-use std.spec.{describe, it, expect}
+use std.spec.{describe, it, expect, step}
 use compiler.common.driver_core_types.{SourceFile}
 use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
 use compiler.hir.hir_lowering.module_surface.{ModuleSurfaceBuilder}
@@ -136,3 +136,33 @@ describe "typed selected export provenance":
         expect(first.selected_exports_v1.snapshot_digest).to_equal(repeated.selected_exports_v1.snapshot_digest)
         expect(first.selected_exports_v1.snapshot_digest == rerouted.selected_exports_v1.snapshot_digest).to_equal(false)
         expect(first.generation == repeated.generation).to_equal(false)
+
+    it "propagates glob chains and diamonds in stable route order":
+        step("Build from a leaf with two typed names, through two glob chains")
+        val names = ["provider", "left", "right", "middle", "facade"]
+        val bodies = ["pub fn first() -> i64:\n    1\npub fn later() -> i64:\n    2\n", "export use provider.*\n", "export use provider.*\n", "export use right.*\n", "export use left.*\nexport use middle.*\n"]
+        val registry = selected_registry_fixture_v1(names, bodies)
+        step("Both retained routes point to the same physical terminal")
+        for name in ["first", "later"]:
+            val chosen = selected_function_v1(registry, 4, name)
+            expect(chosen.state).to_equal(ModuleSurfaceExportSelectionStateV1.Selected)
+            expect(chosen.terminal_surface).to_equal(0)
+            expect(chosen.hop_count).to_equal(2)
+            expect(module_surface_selected_export_hop_v1(registry, chosen, 0).unwrap().target_surface).to_equal(1)
+            expect(module_surface_selected_export_hop_v1(registry, chosen, 1).unwrap().target_surface).to_equal(3)
+        val repeated = selected_registry_fixture_v1(names, bodies)
+        expect(registry.selected_exports_v1.snapshot_digest).to_equal(repeated.selected_exports_v1.snapshot_digest)
+
+    it "discovers late glob rows without turning a conflicting diamond into a selected terminal":
+        step("Add two distinct terminal declarations along differently deep routes")
+        val names = ["first", "second", "middle", "facade"]
+        val bodies = ["pub fn item() -> i64:\n    1\n", "pub fn item() -> i64:\n    2\n", "export use second.*\n", "export use first.*\nexport use middle.*\n"]
+        val registry = selected_registry_fixture_v1(names, bodies)
+        expect(selected_function_v1(registry, 3, "item").state).to_equal(ModuleSurfaceExportSelectionStateV1.Ambiguous)
+        expect(registry.surfaces[3].semantic_cacheable).to_equal(false)
+        step("A freshly rebuilt graph with no second declaration selects the first")
+        val changed = selected_registry_fixture_v1(names, [bodies[0], "pub fn unrelated() -> i64:\n    3\n", bodies[2], bodies[3]])
+        val selected = selected_function_v1(changed, 3, "item")
+        expect(selected.state).to_equal(ModuleSurfaceExportSelectionStateV1.Selected)
+        expect(selected.terminal_surface).to_equal(0)
+        expect(registry.selected_exports_v1.snapshot_digest == changed.selected_exports_v1.snapshot_digest).to_equal(false)
