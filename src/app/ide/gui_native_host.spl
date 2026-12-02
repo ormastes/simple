@@ -46,6 +46,7 @@ use std.nogc_sync_mut.io.tcp.{
     tcp_fd_close
 }
 use std.io_runtime.{thread_sleep}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
 
 val IDE_WIN_W: i32 = 960
 val IDE_WIN_H: i32 = 600
@@ -214,6 +215,21 @@ fn _ide_present(renderer: GuiRenderer, frame: IdeGuiFrame) -> bool:
     val xrgb = argb_u32_to_xrgb_i64(frame.pixels)
     renderer.present_rgba(frame.width.to_i64(), frame.height.to_i64(), xrgb)
 
+pub fn ide_native_host_adopt(held: IdeNativeState, next: IdeNativeState) -> IdeNativeState:
+    """Replace the state a host loop holds with the result of one input.
+
+    Only for the single holder of `held` (the window loop and its HTTP
+    handler): once `next` carries a newer frame, nothing reads
+    `held.last_frame` again and its pixels are released. Presenting and
+    capturing copy the frame, they do not keep it. The pure
+    `ide_native_*` functions never release: a caller may apply them to
+    one state more than once.
+    """
+    if next.render_count != held.render_count:
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(held.last_frame.pixels)
+    next
+
 fn _ide_handle_http(fd: i64, state: IdeNativeState, renderer: GuiRenderer) -> IdeNativeState:
     var s = state
     val req = native_http_read_request(fd)
@@ -233,7 +249,7 @@ fn _ide_handle_http(fd: i64, state: IdeNativeState, renderer: GuiRenderer) -> Id
         val x = json_field_int(req.body, "x", -1)
         val y = json_field_int(req.body, "y", -1)
         val res = ide_native_click(s, x, y)
-        s = res.0
+        s = ide_native_host_adopt(s, res.0)
         val hit = res.1
         _ = _ide_present(renderer, s.last_frame)
         val body = "{" + [
@@ -249,7 +265,7 @@ fn _ide_handle_http(fd: i64, state: IdeNativeState, renderer: GuiRenderer) -> Id
 
     if req.method == "POST" and http_path_matches(req.path, "/api/test/ui/type"):
         val typed = json_field_text(req.body, "text")
-        s = ide_native_type(s, typed)
+        s = ide_native_host_adopt(s, ide_native_type(s, typed))
         _ = _ide_present(renderer, s.last_frame)
         val buf = s.session.active_buffer()
         val body = "{" + [
@@ -347,15 +363,15 @@ pub fn run_ide_native_gui(session: EditSession, profile: text, backend: text, ac
                 val lx = gui_coord_to_i64(ev.x)
                 val ly = gui_coord_to_i64(ev.y)
                 val click_res = ide_native_click(state, lx, ly)
-                state = click_res.0
+                state = ide_native_host_adopt(state, click_res.0)
                 dirty = true
             elif ev.kind == GUI_EVT_TEXT_INPUT and ev.text_ch != "":
-                state = ide_native_type(state, ev.text_ch)
+                state = ide_native_host_adopt(state, ide_native_type(state, ev.text_ch))
                 dirty = true
             elif ev.kind == GUI_EVT_KEYBOARD and ev.pressed:
                 val key_res = ide_native_handle_key(state, ev.keycode)
                 if key_res.1:
-                    state = key_res.0
+                    state = ide_native_host_adopt(state, key_res.0)
                     dirty = true
             ev = renderer.poll_event()
 

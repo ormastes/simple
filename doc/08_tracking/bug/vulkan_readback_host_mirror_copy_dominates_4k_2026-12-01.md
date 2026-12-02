@@ -157,3 +157,23 @@ separate item.
 (~10 ms), 0 px vs software, RSS flat over 30 frames. Met with released frames
 (9.2-10.8 ms, <= 67 KB per frame over 12 frames); not met for kept frames, see
 above.
+
+## Consumer changes (R5, 2026-12-03)
+
+Status stays OPEN. Four product callers now release the frame they replace:
+the hosted compositor's GUI-session content frames and its Draw IR result
+frame, and the IDE and Office native host loops. Numbers, binary identity and
+the red runs: `doc/10_metrics/ui/gpu_offload/r5_kept_frame_callers_2026-12-03.md`.
+
+- A holder that keeps the latest 4K frame and releases the one it replaces
+  runs scene2d on Vulkan at 25-27 ms median against 46-49 ms on software in 3
+  of 3 alternated pairs, 0 px, without per-frame growth.
+- A holder that keeps every frame still costs one fresh mapping per frame; no
+  caller change can alter that case.
+- Flat over 50 frames: the direct compositor lane (216 KB per frame, frame
+  2,146 KB) and the IDE host (347 KB, frame 4,500 KB). Not flat: both Draw IR
+  compositor lanes and the Office host, for reasons that are not kept frames:
+  `host_compositor_draw_ir_frame_residue_2026-12-03.md`.
+- Callers audited and not changed (SimpleOS `DesktopShell`, Caret Suite host,
+  browser shell, host-GPU daemon) are listed there with the reason for each.
+- Not yet run on a seed that contains #13847.
