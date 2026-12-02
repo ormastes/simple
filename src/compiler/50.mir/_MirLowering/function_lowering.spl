@@ -53,7 +53,12 @@ use compiler.common.attributes.{FunctionAttr, ExportAttr}
 use compiler.common._Attributes.decl_attrs.{OptimizationReqLevel, OptimizationBackend, optimization_backend_wire_name}
 use compiler.common.assurance.policy_names.{normalize_profile_name}
 use compiler.common.assurance.policy_schema.{AssuranceStrictness}
-use compiler.common.gpu_target_metadata.{normalize_gpu_backend_order_metadata, normalize_gpu_target_metadata_name}
+use compiler.common.gpu_target_metadata.{
+    normalize_gpu_backend_order_metadata,
+    normalize_gpu_target_metadata_name,
+    gpu_kernel_lowering_caps,
+    gpu_kernel_lowering_caps_none
+}
 use compiler.mir.mir_types.{MirConstant}
 
 @unsafe(reason: "raw tagged HIR type discriminant ABI", capabilities: [ffi])
@@ -813,6 +818,10 @@ impl MirLowering:
         var gpu_kernel_target = ""
         if is_gpu_kernel:
             gpu_kernel_target = normalize_gpu_target_metadata_name(gpu_target)
+        val gpu_caps = if is_gpu_kernel:
+            gpu_kernel_lowering_caps(gpu_kernel_target)
+        else:
+            gpu_kernel_lowering_caps_none()
         var params: [MirType] = []
         var pmi = 0
         while pmi < fn_.params.len():
@@ -822,9 +831,9 @@ impl MirLowering:
             self.type_transport_param_index = pmi
             self.type_transport_caller_disc = _sffi_hir_type_discriminant(
                 signature_param_type.kind)
-            val lowered_param = if gpu_kernel_target == "vulkan":
+            val lowered_param = if gpu_caps.requires_u32_buffer_abi:
                 self.lower_vulkan_kernel_param_type(signature_param)
-            elif gpu_kernel_target == "cuda":
+            elif gpu_caps.uses_raw_buffer_params:
                 self.lower_cuda_kernel_param_type(signature_param)
             else:
                 # TWO-SIDED TAG PROBE (2026-09-02, OFF unless
@@ -1128,7 +1137,7 @@ impl MirLowering:
                     # element as an untyped runtime value; `.kind` then remains
                     # a raw pointer and comparisons such as `kind == "rect"`
                     # fail in native code.
-                    if gpu_kernel_target != "vulkan" and gpu_kernel_target != "cuda":
+                    if not gpu_caps.uses_raw_buffer_params:
                         self.runtime_array_locals[local.id] = true
                         self.mark_runtime_value_local(local.id)
                         match element_type.kind:
@@ -1322,7 +1331,9 @@ impl MirLowering:
         val previous_has_vhdl_metadata = self.current_has_vhdl_metadata
         self.current_has_vhdl_metadata = cold_has_vhdl_metadata_v1(fn_.cold)
         val previous_gpu_kernel_target = self.current_gpu_kernel_target
+        val previous_gpu_lowering_caps = self.current_gpu_lowering_caps
         self.current_gpu_kernel_target = gpu_kernel_target
+        self.current_gpu_lowering_caps = gpu_caps
 
         # Only the program entry configures its recorder. Library functions
         # named main remain ordinary callees; static-off emits no setup.
@@ -1440,6 +1451,7 @@ impl MirLowering:
             print "[mir-lower] real-lower:body-done {fn_.name}"
         self.current_has_vhdl_metadata = previous_has_vhdl_metadata
         self.current_gpu_kernel_target = previous_gpu_kernel_target
+        self.current_gpu_lowering_caps = previous_gpu_lowering_caps
 
         # Return result (copy-modify-reassign for interpreter)
         if bootstrap_trace:
