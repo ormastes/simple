@@ -25,10 +25,152 @@ use os.smf.dynsmf_trust_registry.{
 }
 use os.smf.dynsmf_lifecycle.{dynsmf_session_close}
 use app.startup.dynsmf_component_bridge.{dynsmf_component_startup_plan}
-use app.io.mod.{env_get, process_spawn_async, file_exists, file_read_text,
-    read_file_text_result, time_now_micros}
+use app.io.mod.{env_get, process_spawn_async, process_is_running, file_exists,
+    file_read_text, file_delete, file_create_exclusive, file_lock, file_unlock,
+    dir_create_all, dir_list, getpid, read_file_text_result, time_now_micros}
 
-fn dynsmf_dispatch_background_compiles(session: DynSmfSession, manifest: [DynSmfManifestEntry]) -> DynSmfSession:
+fn _dynsmf_sh_quote(s: text) -> text:
+    "'" + s.replace("'", "'\"'\"'") + "'"
+
+fn _dynsmf_parent_dir(path: text) -> text:
+    val idx = path.last_index_of("/") ?? -1
+    if idx <= 0:
+        return "."
+    path.substring(0, idx)
+
+fn _dynsmf_lock_pid(content: text) -> i64:
+    val lines = content.split("\n")
+    var li = 0
+    while li < lines.len():
+        val line = (lines.get(li) ?? "").trim()
+        if line.starts_with("pid="):
+            return line.substring(4, line.byte_len()).trim().to_i64() ?? -1
+        li = li + 1
+    -1
+
+fn _dynsmf_lock_pid_running(lock_path: text) -> bool:
+    if not file_exists(lock_path):
+        return false
+    val pid = _dynsmf_lock_pid(file_read_text(lock_path))
+    pid > 0 and process_is_running(pid)
+
+fn _dynsmf_reclaim_stale_lock_guarded(lock_path: text) -> bool:
+    val handle = file_lock(lock_path + ".break", 1)
+    if handle < 0:
+        return false
+    if not file_exists(lock_path):
+        file_unlock(handle)
+        return true
+    val judged = file_read_text(lock_path)
+    val pid = _dynsmf_lock_pid(judged)
+    var freed = false
+    if (pid <= 0 or not process_is_running(pid)) and file_read_text(lock_path) == judged:
+        freed = file_delete(lock_path)
+    file_unlock(handle)
+    freed
+
+fn _dynsmf_active_inflight_workers(lock_dir: text) -> i64:
+    if not file_exists(lock_dir):
+        return 0
+    val entries = dir_list(lock_dir)
+    var active: i64 = 0
+    var i = 0
+    while i < entries.len():
+        val name = entries.get(i) ?? ""
+        if name.ends_with(".inflight.lock"):
+            val full = lock_dir + "/" + name
+            if _dynsmf_lock_pid_running(full):
+                active = active + 1
+            else:
+                _ = _dynsmf_reclaim_stale_lock_guarded(full)
+        i = i + 1
+    active
+
+fn _dynsmf_try_claim_inflight(lock_path: text) -> bool:
+    val lock_payload = "pid=" + getpid().to_text() + "\nts=" + time_now_micros().to_text() + "\n"
+    if file_create_exclusive(lock_path, lock_payload):
+        return true
+    val handle = file_lock(lock_path + ".break", 1)
+    if handle < 0:
+        return false
+    var acquired = false
+    if not file_exists(lock_path):
+        acquired = file_create_exclusive(lock_path, lock_payload)
+    else:
+        val judged = file_read_text(lock_path)
+        val pid = _dynsmf_lock_pid(judged)
+        if (pid <= 0 or not process_is_running(pid)) and file_read_text(lock_path) == judged:
+            if file_delete(lock_path):
+                acquired = file_create_exclusive(lock_path, lock_payload)
+    file_unlock(handle)
+    acquired
+
+fn _dynsmf_resolve_bg_kind(entry_kind: text, artifact_format: text) -> text:
+    if artifact_format == "dynlib":
+        return "precompiled_dynlib"
+    if artifact_format == "smf":
+        return "precompiled_smf"
+    if entry_kind == "precompiled_dynlib":
+        return "precompiled_dynlib"
+    "precompiled_smf"
+
+pub fn dynsmf_bg_compile_command_for_entry(entry: DynSmfManifestEntry, artifact_format: text = "auto") -> text:
+    """Build the atomic temp->verify->mv->sidecars background compile shell command."""
+    val found_source = dynsmf_manifest_source_path(entry)
+    if found_source == "" or entry.path == "":
+        return ""
+    val current_hash = dynsmf_source_hash_current(found_source)
+    val current_iface_hash = dynsmf_interface_hash_current(found_source)
+    val effective_kind = _dynsmf_resolve_bg_kind(entry.artifact_kind, artifact_format)
+    _dynsmf_build_atomic_bg_cmd(
+        effective_kind, found_source, entry.path, entry.abi_version,
+        current_hash, current_iface_hash, entry.path + ".inflight.lock")
+
+fn _dynsmf_build_atomic_bg_cmd(
+    effective_kind: text,
+    found_source: text,
+    found_path: text,
+    found_abi: text,
+    current_hash: i64,
+    current_iface_hash: i64,
+    lock_path: text
+) -> text:
+    val tmp_path = found_path + ".tmp"
+    val srchash_sidecar = dynsmf_srchash_path(found_path)
+    val ifacehash_sidecar = dynsmf_ifacehash_path(found_path)
+    val abi_sidecar = dynsmf_abi_path(found_path)
+    val compile_cmd = if effective_kind == "precompiled_dynlib":
+        "bin/simple native-build " + _dynsmf_sh_quote(found_source) + " --emit-shared -o " + _dynsmf_sh_quote(tmp_path)
+    else:
+        "bin/simple compile " + _dynsmf_sh_quote(found_source) + " -o " + _dynsmf_sh_quote(tmp_path)
+    val magic_check = if effective_kind == "precompiled_dynlib":
+        "MAGIC=$(dd if=" + _dynsmf_sh_quote(tmp_path) + " bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \\n\\r\\t'); " +
+        "case \"$MAGIC\" in 7f454c46|cffaedfe|feedfacf|cafebabe|bebafeca|cefaedfe|feedface|4d5a*) ;; *) exit 1 ;; esac"
+    else:
+        "MAGIC=$(dd if=" + _dynsmf_sh_quote(tmp_path) + " bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \\n\\r\\t'); " +
+        "[ \"$MAGIC\" = \"534d4600\" ]"
+    # Sidecars are written only after compiling to .tmp, verifying magic, and
+    # atomically renaming .tmp over found_path so failed/partial compiles never
+    # publish corrupt artifacts or fresh-looking sidecars.
+    "LOCK_PATH=" + _dynsmf_sh_quote(lock_path) +
+        "; TMP_PATH=" + _dynsmf_sh_quote(tmp_path) +
+        "; OUT_PATH=" + _dynsmf_sh_quote(found_path) +
+        "; trap 'rm -f \"$TMP_PATH\" \"$LOCK_PATH\"' EXIT" +
+        "; printf 'pid=%s\\nts=%s\\n' \"$$\" \"$(date +%s)000000\" > \"$LOCK_PATH.tmp.$$\" && mv -f \"$LOCK_PATH.tmp.$$\" \"$LOCK_PATH\"" +
+        "; (" + compile_cmd + ") && " + magic_check +
+        " && mv -f \"$TMP_PATH\" \"$OUT_PATH\"" +
+        " && printf %s " + _dynsmf_sh_quote(current_hash.to_text()) + " > " + _dynsmf_sh_quote(srchash_sidecar) +
+        " && printf %s " + _dynsmf_sh_quote(current_iface_hash.to_text()) + " > " + _dynsmf_sh_quote(ifacehash_sidecar) +
+        " && printf %s " + _dynsmf_sh_quote(found_abi) + " > " + _dynsmf_sh_quote(abi_sidecar) +
+        " && rm -f \"$LOCK_PATH\""
+
+# @allow(primitive_api) reason: optional max_bg_workers integer caps concurrent background compile children
+pub fn dynsmf_dispatch_background_compiles(
+    session: DynSmfSession,
+    manifest: [DynSmfManifestEntry],
+    artifact_format: text = "auto",
+    max_bg_workers: i64 = 4
+) -> DynSmfSession:
     var out = session
     val queued_evidence_count = out.evidence.len()
     var queued_index = 0
@@ -52,32 +194,41 @@ fn dynsmf_dispatch_background_compiles(session: DynSmfSession, manifest: [DynSmf
             var found_source = ""
             var found_path = ""
             var found_abi = ""
-            if manifest_indices.has(row.library_id):
-                val mid = manifest_indices[row.library_id]
-                found_source = dynsmf_manifest_source_path(manifest[mid])
-                found_path = manifest[mid].path
-                found_abi = manifest[mid].abi_version
+            var found_kind = "precompiled_smf"
+            if val mid = manifest_indices.get(row.library_id):
+                val entry = manifest[mid]
+                found_source = dynsmf_manifest_source_path(entry)
+                found_path = entry.path
+                found_abi = entry.abi_version
+                found_kind = entry.artifact_kind
             if found_source != "" and found_path != "":
-                val current_hash = dynsmf_source_hash_current(found_source)
-                val current_iface_hash = dynsmf_interface_hash_current(found_source)
-                val srchash_sidecar = dynsmf_srchash_path(found_path)
-                val ifacehash_sidecar = dynsmf_ifacehash_path(found_path)
-                val abi_sidecar = dynsmf_abi_path(found_path)
-                # Sidecars are written only after a successful compile so a
-                # failed/partial compile never leaves a fresh-looking status.
-                val shell_cmd = "bin/simple compile " + found_source + " -o " + found_path +
-                    " && printf %s " + current_hash.to_text() + " > " + srchash_sidecar +
-                    " && printf %s " + current_iface_hash.to_text() + " > " + ifacehash_sidecar +
-                    " && printf %s " + found_abi + " > " + abi_sidecar
-                val pid = process_spawn_async("sh", ["-c", shell_cmd])
-                if pid > 0:
-                    out.evidence.push(DynSmfEvidenceRow(library_id: row.library_id, action: dynsmf_background_compile_action(), policy_source: out.policy.source, status: "dispatched", handle: pid, generation: out.generation, reason: "spawned_pid:" + pid.to_text()))
+                val parent_dir = _dynsmf_parent_dir(found_path)
+                dir_create_all(parent_dir)
+                val lock_path = found_path + ".inflight.lock"
+                if _dynsmf_lock_pid_running(lock_path):
+                    out.evidence.push(DynSmfEvidenceRow(library_id: row.library_id, action: dynsmf_background_compile_action(), policy_source: out.policy.source, status: "skipped", handle: 0, generation: out.generation, reason: "already_inflight"))
                 else:
-                    out.evidence.push(DynSmfEvidenceRow(library_id: row.library_id, action: dynsmf_background_compile_action(), policy_source: out.policy.source, status: "failed", handle: 0, generation: out.generation, reason: "spawn_failed"))
+                    val active = _dynsmf_active_inflight_workers(parent_dir)
+                    if max_bg_workers > 0 and active >= max_bg_workers:
+                        out.evidence.push(DynSmfEvidenceRow(library_id: row.library_id, action: dynsmf_background_compile_action(), policy_source: out.policy.source, status: "skipped", handle: 0, generation: out.generation, reason: "deferred_worker_cap"))
+                    else:
+                        if not _dynsmf_try_claim_inflight(lock_path):
+                            out.evidence.push(DynSmfEvidenceRow(library_id: row.library_id, action: dynsmf_background_compile_action(), policy_source: out.policy.source, status: "skipped", handle: 0, generation: out.generation, reason: "already_inflight"))
+                        else:
+                            val current_hash = dynsmf_source_hash_current(found_source)
+                            val current_iface_hash = dynsmf_interface_hash_current(found_source)
+                            val effective_kind = _dynsmf_resolve_bg_kind(found_kind, artifact_format)
+                            val shell_cmd = _dynsmf_build_atomic_bg_cmd(
+                                effective_kind, found_source, found_path, found_abi,
+                                current_hash, current_iface_hash, lock_path)
+                            val pid = process_spawn_async("sh", ["-c", shell_cmd])
+                            if pid > 0:
+                                out.evidence.push(DynSmfEvidenceRow(library_id: row.library_id, action: dynsmf_background_compile_action(), policy_source: out.policy.source, status: "dispatched", handle: pid, generation: out.generation, reason: "spawned_pid:" + pid.to_text()))
+                            else:
+                                file_delete(lock_path)
+                                out.evidence.push(DynSmfEvidenceRow(library_id: row.library_id, action: dynsmf_background_compile_action(), policy_source: out.policy.source, status: "failed", handle: 0, generation: out.generation, reason: "spawn_failed"))
         idx = idx + 1
     out
-
-export dynsmf_dispatch_background_compiles
 
 fn _dynsmf_startup_queue_missing_without_artifact_read(session: DynSmfSession,
         manifest: [DynSmfManifestEntry]) -> DynSmfSession:

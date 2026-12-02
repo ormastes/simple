@@ -1,0 +1,210 @@
+# @cover src/lib/nogc_sync_mut/script_cache/packed_lib_builder.spl 80%
+"""
+Packed Library Cache Builder Unit Specification.
+
+Verifies switchable output between packed .lsm (real LibSmfBuilder + LibSmfReader
+roundtrip) and single grouped native dynlib (ELF/Mach-O/PE magic + .meta.sdn),
+as well as incremental N-1 module cache reuse when 1 of N modules changes.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_delete, file_write, getpid}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use compiler.backend.linker.lib_smf_reader.{LibSmfReader}
+use std.nogc_sync_mut.script_cache.bg_cache_builder.{script_cache_verify_magic_v1}
+use std.nogc_sync_mut.script_cache.packed_lib_builder.{
+    PackedLibPolicy,
+    PackedLibModuleInput,
+    PackedLibModCacheEntry,
+    packed_lib_default_policy,
+    script_lib_pack_lsm_v1,
+    script_lib_pack_dynlib_v1,
+    script_lib_pack_v1,
+    script_lib_load_plan_v1
+}
+
+var _spec_compile_calls: i64 = 0
+var _spec_compiled_names: [text] = []
+var _spec_link_calls: i64 = 0
+var _spec_emit_bad_link_magic: bool = false
+
+fn _pl_reset_counters():
+    _spec_compile_calls = 0
+    _spec_compiled_names = []
+    _spec_link_calls = 0
+    _spec_emit_bad_link_magic = false
+
+fn _pl_test_root(tag: text) -> text:
+    "/tmp/simple_packed_lib_spec_" + getpid().to_text() + "_" + tag
+
+fn _pl_mock_compile_smf(mod_in: PackedLibModuleInput, out_smf_path: text) -> i64:
+    _spec_compile_calls = _spec_compile_calls + 1
+    _spec_compiled_names.push(mod_in.module_name)
+    val tag_byte = (mod_in.module_name.byte_at(0) & 255).to_u8()
+    val payload: [u8] = [83u8, 77u8, 70u8, 0u8, 1u8, 0u8, tag_byte, (mod_in.module_sha256.len() & 255).to_u8()]
+    if file_write_bytes(out_smf_path, payload):
+        return 0
+    1
+
+fn _pl_mock_link_dynlib(lib_id: text, entries: [PackedLibModCacheEntry], out_dynlib_path: text) -> i64:
+    _spec_link_calls = _spec_link_calls + 1
+    if _spec_emit_bad_link_magic:
+        val bad: [u8] = [66u8, 65u8, 68u8, 33u8]
+        if file_write_bytes(out_dynlib_path, bad):
+            return 0
+        return 1
+    val elf: [u8] = [127u8, 69u8, 76u8, 70u8, 2u8, 1u8, 1u8, 0u8]
+    if file_write_bytes(out_dynlib_path, elf):
+        return 0
+    1
+
+fn _pl_sample_modules(beta_sha: text) -> [PackedLibModuleInput]:
+    [
+        PackedLibModuleInput(module_name: "pkg/alpha", source_path: "alpha.spl", module_sha256: "sha_alpha_v1", obj_path: ""),
+        PackedLibModuleInput(module_name: "pkg/beta", source_path: "beta.spl", module_sha256: beta_sha, obj_path: ""),
+        PackedLibModuleInput(module_name: "pkg/gamma", source_path: "gamma.spl", module_sha256: "sha_gamma_v1", obj_path: "")
+    ]
+
+describe "Packed library cache builder":
+    it "packs modules into a single .lsm archive round-trippable via LibSmfReader":
+        _pl_reset_counters()
+        val root = _pl_test_root("lsm")
+        dir_remove_all(root)
+        var policy = packed_lib_default_policy(root)
+        policy.artifact_format = "smf"
+
+        val mods = _pl_sample_modules("sha_beta_v1")
+        val res = script_lib_pack_lsm_v1(
+            policy, "stdlib_core", mods, root + "/out/stdlib_core.lsm",
+            "1", "aarch64-unknown-linux-gnu", _pl_mock_compile_smf)
+        expect(res.ok).to_equal(true)
+        expect(res.format).to_equal("smf")
+        expect(res.total_modules).to_equal(3)
+        expect(res.rebuilt_modules).to_equal(3)
+        expect(res.reused_modules).to_equal(0)
+        expect(_spec_compile_calls).to_equal(3)
+        expect(file_exists(res.artifact_path)).to_equal(true)
+        expect(file_exists(res.meta_path)).to_equal(true)
+        expect(script_cache_verify_magic_v1("lsm", res.artifact_path)).to_equal(true)
+
+        val reader = LibSmfReader.open(res.artifact_path).unwrap()
+        expect(reader.module_count()).to_equal(3)
+        expect(reader.has_module("pkg/alpha")).to_equal(true)
+        expect(reader.has_module("pkg/beta")).to_equal(true)
+        expect(reader.has_module("pkg/gamma")).to_equal(true)
+        val alpha_bytes = reader.get_module("pkg/alpha").unwrap()
+        expect(alpha_bytes.len()).to_equal(8)
+        expect(alpha_bytes[0]).to_equal(83u8)
+        expect(alpha_bytes[1]).to_equal(77u8)
+        expect(alpha_bytes[2]).to_equal(70u8)
+        expect(alpha_bytes[3]).to_equal(0u8)
+        reader.close()
+
+        val plan = script_lib_load_plan_v1("smf", res.artifact_path, ["pkg/alpha", "pkg/gamma"])
+        expect(plan.ok).to_equal(true)
+        expect(plan.modules.len()).to_equal(3)
+
+        val missing_plan = script_lib_load_plan_v1("smf", res.artifact_path, ["pkg/missing"])
+        expect(missing_plan.ok).to_equal(false)
+
+        dir_remove_all(root)
+
+    it "switches to one grouped native dynlib artifact with magic check and meta manifest":
+        _pl_reset_counters()
+        val root = _pl_test_root("dynlib")
+        dir_remove_all(root)
+        var policy = packed_lib_default_policy(root)
+        policy.artifact_format = "dynlib"
+
+        val mods = _pl_sample_modules("sha_beta_v1")
+        val res = script_lib_pack_v1(
+            policy, "ui_pack", mods, "",
+            "1", "aarch64-unknown-linux-gnu",
+            _pl_mock_compile_smf, _pl_mock_link_dynlib)
+        expect(res.ok).to_equal(true)
+        expect(res.format).to_equal("dynlib")
+        expect(_spec_link_calls).to_equal(1)
+        expect(res.artifact_path.contains("libui_pack-")).to_equal(true)
+        expect(file_exists(res.artifact_path)).to_equal(true)
+        expect(file_exists(res.meta_path)).to_equal(true)
+        expect(script_cache_verify_magic_v1("dynlib", res.artifact_path)).to_equal(true)
+
+        val plan = script_lib_load_plan_v1("dynlib", res.artifact_path, ["pkg/alpha", "pkg/beta", "pkg/gamma"])
+        expect(plan.ok).to_equal(true)
+        expect(plan.format).to_equal("dynlib")
+        expect(plan.modules.len()).to_equal(3)
+
+        # Bad magic from link callback must fail closed before publishing
+        _spec_emit_bad_link_magic = true
+        val bad_res = script_lib_pack_dynlib_v1(
+            policy, "bad_pack", mods, root + "/bad/libbad.so",
+            "1", "aarch64-unknown-linux-gnu",
+            _pl_mock_compile_smf, _pl_mock_link_dynlib)
+        expect(bad_res.ok).to_equal(false)
+        expect(bad_res.status).to_equal("bad_magic")
+        expect(file_exists(root + "/bad/libbad.so")).to_equal(false)
+
+        # Hostile web page must refuse dynlib pack
+        _spec_emit_bad_link_magic = false
+        val refused = script_lib_pack_v1(
+            policy, "hostile_pack", mods, "",
+            "1", "aarch64-unknown-linux-gnu",
+            _pl_mock_compile_smf, _pl_mock_link_dynlib, "hostile_web_page")
+        expect(refused.ok).to_equal(false)
+        expect(refused.status).to_equal("refused")
+        expect(refused.reason).to_equal("hostile_web_page_forbids_os_dynlib")
+
+        dir_remove_all(root)
+
+    it "reuses N-1 unchanged module .smf caches when 1 module changes and rejects corrupt cached modules":
+        _pl_reset_counters()
+        val root = _pl_test_root("incr")
+        dir_remove_all(root)
+        var policy = packed_lib_default_policy(root)
+        policy.artifact_format = "smf"
+
+        val mods_v1 = _pl_sample_modules("sha_beta_v1")
+        val r1 = script_lib_pack_lsm_v1(
+            policy, "incr_lib", mods_v1, "",
+            "1", "aarch64-unknown-linux-gnu", _pl_mock_compile_smf)
+        expect(r1.ok).to_equal(true)
+        expect(r1.rebuilt_modules).to_equal(3)
+        expect(r1.reused_modules).to_equal(0)
+
+        # Second identical run reuses all 3 modules (0 compiles)
+        _pl_reset_counters()
+        val r2 = script_lib_pack_lsm_v1(
+            policy, "incr_lib", mods_v1, "",
+            "1", "aarch64-unknown-linux-gnu", _pl_mock_compile_smf)
+        expect(r2.ok).to_equal(true)
+        expect(r2.rebuilt_modules).to_equal(0)
+        expect(r2.reused_modules).to_equal(3)
+        expect(_spec_compile_calls).to_equal(0)
+
+        # Change only pkg/beta -> rebuilds 1, reuses 2
+        _pl_reset_counters()
+        val mods_v2 = _pl_sample_modules("sha_beta_v2")
+        val r3 = script_lib_pack_lsm_v1(
+            policy, "incr_lib", mods_v2, "",
+            "1", "aarch64-unknown-linux-gnu", _pl_mock_compile_smf)
+        expect(r3.ok).to_equal(true)
+        expect(r3.rebuilt_modules).to_equal(1)
+        expect(r3.reused_modules).to_equal(2)
+        expect(_spec_compile_calls).to_equal(1)
+        expect(_spec_compiled_names[0]).to_equal("pkg/beta")
+
+        # Corrupt pkg/alpha cached .smf -> detected by magic check and rebuilt
+        val alpha_cached = r3.module_entries[0].cached_smf_path
+        file_write_bytes(alpha_cached, [1u8, 2u8, 3u8, 4u8])
+        _pl_reset_counters()
+        val r4 = script_lib_pack_lsm_v1(
+            policy, "incr_lib", mods_v2, "",
+            "1", "aarch64-unknown-linux-gnu", _pl_mock_compile_smf)
+        expect(r4.ok).to_equal(true)
+        expect(r4.rebuilt_modules).to_equal(1)
+        expect(r4.reused_modules).to_equal(2)
+        expect(_spec_compile_calls).to_equal(1)
+        expect(_spec_compiled_names[0]).to_equal("pkg/alpha")
+
+        dir_remove_all(root)

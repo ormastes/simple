@@ -1,0 +1,398 @@
+# @cover src/lib/nogc_sync_mut/script_cache/bg_cache_builder.spl 80%
+"""
+Background Script Cache Builder Unit Specification.
+
+Verifies run-counter gating (1 vs 2 runs and elapsed_ms >= 50), hostile web page
+fail-closed refusal for OS dynlib, magic verification, checked lookup against
+.meta.sdn, atomic temp->verify->rename publishing, single-flight inflight locks,
+worker cap enforcement with stale PID reclamation, and non-blocking async spawn.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{
+    file_exists, file_delete, file_write, file_read_bytes,
+    read_file_text, getpid, time_now_unix_micros
+}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{
+    process_spawn_async, process_wait, process_kill, process_is_running
+}
+use std.nogc_sync_mut.io.time_ops.{sleep_ms}
+use os.smf.dynsmf_session.{
+    DynSmfManifestEntry,
+    DynSmfEvidenceRow,
+    dynsmf_policy_default,
+    dynsmf_session_new,
+    dynsmf_session_add_evidence,
+    dynsmf_background_compile_action,
+    dynsmf_srchash_path,
+    dynsmf_ifacehash_path,
+    dynsmf_abi_path
+}
+use app.startup.dynsmf_autoload.{
+    dynsmf_dispatch_background_compiles,
+    dynsmf_bg_compile_command_for_entry
+}
+use std.nogc_sync_mut.script_cache.bg_cache_builder.{
+    ScriptCachePolicy,
+    ScriptCacheArtifactSpec,
+    script_cache_default_policy,
+    script_cache_resolve_format_v1,
+    script_cache_verify_magic_bytes_v1,
+    script_cache_verify_magic_v1,
+    script_cache_record_run_v1,
+    script_cache_lookup_v1,
+    script_cache_publish_artifact_v1,
+    script_cache_promote_staged_v1,
+    script_cache_enqueue_bg_v1,
+    script_cache_artifact_path,
+    script_cache_meta_path,
+    script_cache_inflight_lock_path,
+    script_cache_runs_path
+}
+
+fn _bg_test_root(tag: text) -> text:
+    "/tmp/simple_bg_cache_spec_" + getpid().to_text() + "_" + tag
+
+fn _bg_cleanup(root: text):
+    if file_exists(root):
+        dir_remove_all(root)
+    dir_remove_all(root)
+
+fn _bg_policy(cache_dir: text) -> ScriptCachePolicy:
+    ScriptCachePolicy(
+        artifact_format: "smf",
+        pack_libraries: true,
+        background: true,
+        cache_dir: cache_dir,
+        leaf_script_bg_min_runs: 2,
+        max_bg_workers: 2,
+        web_hostile_format: "jir_smf"
+    )
+
+fn _bg_spec(key: text, target_kind: text, elapsed_ms: i64) -> ScriptCacheArtifactSpec:
+    ScriptCacheArtifactSpec(
+        key: key,
+        target_kind: target_kind,
+        format: "",
+        source_path: "/tmp/nonexistent_src_" + key + ".spl",
+        source_sha256: "sha_" + key,
+        dep_digest: "dep_v1",
+        target_triple: "aarch64-unknown-linux-gnu",
+        abi_version: "1",
+        elapsed_ms: elapsed_ms
+    )
+
+fn _smf_stub_bytes() -> [u8]:
+    [83u8, 77u8, 70u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+
+fn _elf_stub_bytes() -> [u8]:
+    [127u8, 69u8, 76u8, 70u8, 2u8, 1u8, 1u8, 0u8]
+
+describe "Script cache background builder":
+    it "gates leaf scripts by run count 1 vs 2 and elapsed_ms while trusted libraries are immediately eligible":
+        val root = _bg_test_root("runs")
+        dir_remove_all(root)
+        val policy = _bg_policy(root)
+
+        val d1 = script_cache_record_run_v1(policy, "leaf_fast", "leaf_script", 5)
+        expect(d1.observed_runs).to_equal(1)
+        expect(d1.eligible).to_equal(false)
+
+        val d2 = script_cache_record_run_v1(policy, "leaf_fast", "leaf_script", 5)
+        expect(d2.observed_runs).to_equal(2)
+        expect(d2.eligible).to_equal(true)
+        expect(file_exists(script_cache_runs_path(root))).to_equal(true)
+
+        val d_slow = script_cache_record_run_v1(policy, "leaf_slow", "leaf_script", 50)
+        expect(d_slow.observed_runs).to_equal(1)
+        expect(d_slow.eligible).to_equal(true)
+
+        val d_lib = script_cache_record_run_v1(policy, "trusted_mod", "trusted_library", 0)
+        expect(d_lib.observed_runs).to_equal(1)
+        expect(d_lib.eligible).to_equal(true)
+
+        dir_remove_all(root)
+
+    it "fails closed when hostile_web_page resolves to dynlib":
+        val root = _bg_test_root("hostile")
+        dir_remove_all(root)
+        var dyn_policy = _bg_policy(root)
+        dyn_policy.artifact_format = "dynlib"
+        val spec = _bg_spec("page_script", "hostile_web_page", 100)
+
+        val enq = script_cache_enqueue_bg_v1(dyn_policy, spec, "true")
+        expect(enq.status).to_equal("refused")
+        expect(enq.reason).to_equal("hostile_web_page_forbids_os_dynlib")
+        expect(enq.pid <= 0).to_equal(true)
+
+        val pub_res = script_cache_publish_artifact_v1(dyn_policy, spec, _elf_stub_bytes())
+        expect(pub_res.status).to_equal("refused")
+        expect(pub_res.reason).to_equal("hostile_web_page_forbids_os_dynlib")
+
+        val look = script_cache_lookup_v1(dyn_policy, spec)
+        expect(look.hit).to_equal(false)
+        expect(look.reason).to_equal("hostile_web_page_forbids_os_dynlib")
+
+        var auto_policy = _bg_policy(root)
+        auto_policy.artifact_format = "auto"
+        expect(script_cache_resolve_format_v1(auto_policy, "hostile_web_page")).to_equal("jir_smf")
+
+        dir_remove_all(root)
+
+    it "validates magic headers for smf, lsm, and dynlib formats":
+        expect(script_cache_verify_magic_bytes_v1("smf", [83u8, 77u8, 70u8, 0u8])).to_equal(true)
+        expect(script_cache_verify_magic_bytes_v1("jir_smf", [83u8, 77u8, 70u8, 0u8])).to_equal(true)
+        expect(script_cache_verify_magic_bytes_v1("smf", [83u8, 77u8, 70u8])).to_equal(false)
+        expect(script_cache_verify_magic_bytes_v1("lsm", [76u8, 83u8, 77u8, 70u8])).to_equal(true)
+        expect(script_cache_verify_magic_bytes_v1("lsm", [83u8, 77u8, 70u8, 0u8])).to_equal(false)
+        expect(script_cache_verify_magic_bytes_v1("dynlib", [127u8, 69u8, 76u8, 70u8])).to_equal(true)
+        expect(script_cache_verify_magic_bytes_v1("dynlib", [207u8, 250u8, 237u8, 254u8])).to_equal(true)
+        expect(script_cache_verify_magic_bytes_v1("dynlib", [254u8, 237u8, 250u8, 207u8])).to_equal(true)
+        expect(script_cache_verify_magic_bytes_v1("dynlib", [202u8, 254u8, 186u8, 190u8])).to_equal(true)
+        expect(script_cache_verify_magic_bytes_v1("dynlib", [77u8, 90u8])).to_equal(true)
+        expect(script_cache_verify_magic_bytes_v1("dynlib", [83u8, 77u8, 70u8, 0u8])).to_equal(false)
+
+    it "fails closed on missing artifact, corrupt magic, missing meta, and meta mismatch":
+        val root = _bg_test_root("lookup")
+        dir_remove_all(root)
+        val policy = _bg_policy(root)
+        val spec = _bg_spec("checked_key", "leaf_script", 10)
+
+        val miss = script_cache_lookup_v1(policy, spec)
+        expect(miss.hit).to_equal(false)
+        expect(miss.reason).to_equal("missing")
+
+        val bad_pub = script_cache_publish_artifact_v1(policy, spec, [1u8, 2u8, 3u8, 4u8])
+        expect(bad_pub.status).to_equal("invalid_artifact")
+        expect(bad_pub.reason).to_equal("bad_magic")
+        expect(file_exists(script_cache_artifact_path(policy, spec))).to_equal(false)
+
+        val good_pub = script_cache_publish_artifact_v1(policy, spec, _smf_stub_bytes())
+        expect(good_pub.status).to_equal("published")
+        expect(script_cache_lookup_v1(policy, spec).hit).to_equal(true)
+
+        # Corrupt artifact magic on disk -> bad_magic
+        val art_path = good_pub.artifact_path
+        file_write_bytes(art_path, [99u8, 99u8, 99u8, 99u8])
+        val bad_magic = script_cache_lookup_v1(policy, spec)
+        expect(bad_magic.hit).to_equal(false)
+        expect(bad_magic.reason).to_equal("bad_magic")
+
+        # Restore valid bytes, verify sha256/dep/abi/triple mismatch fails closed
+        file_write_bytes(art_path, _smf_stub_bytes())
+        var stale_sha = spec
+        stale_sha.source_sha256 = "changed_sha"
+        expect(script_cache_lookup_v1(policy, stale_sha).hit).to_equal(false)
+        expect(script_cache_lookup_v1(policy, stale_sha).reason).to_equal("meta_mismatch")
+
+        var stale_dep = spec
+        stale_dep.dep_digest = "dep_v2"
+        expect(script_cache_lookup_v1(policy, stale_dep).hit).to_equal(false)
+        expect(script_cache_lookup_v1(policy, stale_dep).reason).to_equal("meta_mismatch")
+
+        var stale_abi = spec
+        stale_abi.abi_version = "2"
+        expect(script_cache_lookup_v1(policy, stale_abi).hit).to_equal(false)
+        expect(script_cache_lookup_v1(policy, stale_abi).reason).to_equal("meta_mismatch")
+
+        var stale_triple = spec
+        stale_triple.target_triple = "x86_64-unknown-linux-gnu"
+        expect(script_cache_lookup_v1(policy, stale_triple).hit).to_equal(false)
+        expect(script_cache_lookup_v1(policy, stale_triple).reason).to_equal("meta_mismatch")
+
+        # Delete meta -> missing_meta
+        file_delete(good_pub.meta_path)
+        val no_meta = script_cache_lookup_v1(policy, spec)
+        expect(no_meta.hit).to_equal(false)
+        expect(no_meta.reason).to_equal("missing_meta")
+
+        dir_remove_all(root)
+
+    it "does not promote temp file on nonzero compile rc":
+        val root = _bg_test_root("rc_fail")
+        dir_remove_all(root)
+        val policy = _bg_policy(root)
+        val spec = _bg_spec("fail_key", "trusted_library", 0)
+        val art_path = script_cache_artifact_path(policy, spec)
+        val staged_tmp = art_path + ".tmp.1234"
+        dir_create_all(root + "/artifacts")
+        file_write_bytes(staged_tmp, _smf_stub_bytes())
+
+        val res = script_cache_promote_staged_v1(policy, spec, staged_tmp, 1)
+        expect(res.status).to_equal("compile_failed")
+        expect(file_exists(staged_tmp)).to_equal(false)
+        expect(file_exists(art_path)).to_equal(false)
+        expect(file_exists(script_cache_meta_path(art_path))).to_equal(false)
+
+        dir_remove_all(root)
+
+    it "enforces single-flight inflight lock deduplication, max_bg_workers cap, and stale PID reclaim":
+        val root = _bg_test_root("inflight")
+        dir_remove_all(root)
+        var policy = _bg_policy(root)
+        policy.max_bg_workers = 1
+        dir_create_all(root + "/inflight")
+
+        val sleeper_pid = process_spawn_async("sh", ["-c", "sleep 3"])
+        expect(sleeper_pid > 0).to_equal(true)
+        val lock_a = script_cache_inflight_lock_path(root, "key_a")
+        file_write(lock_a, "pid=" + sleeper_pid.to_text() + "\nts=100\n")
+
+        val spec_a = _bg_spec("key_a", "trusted_library", 0)
+        val dup = script_cache_enqueue_bg_v1(policy, spec_a, "true")
+        expect(dup.status).to_equal("already_inflight")
+
+        val spec_b = _bg_spec("key_b", "trusted_library", 0)
+        val capped = script_cache_enqueue_bg_v1(policy, spec_b, "true")
+        expect(capped.status).to_equal("deferred_worker_cap")
+
+        # Clean up live sleeper and plant a dead-PID stale lock -> must be reclaimed
+        process_kill(sleeper_pid)
+        file_delete(lock_a)
+        val stale_lock = script_cache_inflight_lock_path(root, "stale_key")
+        file_write(stale_lock, "pid=999999\nts=100\n")
+
+        val build_cmd = "printf 'SMF\\000\\001\\000\\000\\000' > \"$SIMPLE_CACHE_OUT\""
+        val dis = script_cache_enqueue_bg_v1(policy, spec_b, build_cmd)
+        expect(dis.status).to_equal("dispatched")
+        expect(dis.pid > 0).to_equal(true)
+        expect(file_exists(stale_lock)).to_equal(false)
+
+        # Wait briefly for async child to finish publishing
+        var waited = 0
+        while waited < 40 and process_is_running(dis.pid):
+            sleep_ms(50)
+            waited = waited + 1
+        val rc = process_wait(dis.pid, 2000)
+        expect(rc == 0 or file_exists(dis.artifact_path)).to_equal(true)
+
+        val hit = script_cache_lookup_v1(policy, spec_b)
+        expect(hit.hit).to_equal(true)
+        expect(file_exists(dis.lock_path)).to_equal(false)
+
+        dir_remove_all(root)
+
+    it "cleans up temp files and inflight lock when background compile fails or emits corrupt magic":
+        val root = _bg_test_root("bg_fail")
+        dir_remove_all(root)
+        val policy = _bg_policy(root)
+        val spec = _bg_spec("bad_bg", "trusted_library", 0)
+
+        val fail_cmd = "printf 'BAD!' > \"$SIMPLE_CACHE_OUT\" && false"
+        val dis = script_cache_enqueue_bg_v1(policy, spec, fail_cmd)
+        expect(dis.status).to_equal("dispatched")
+        expect(dis.pid > 0).to_equal(true)
+        val rc = process_wait(dis.pid, 2000)
+        expect(rc != 0).to_equal(true)
+        expect(file_exists(dis.artifact_path)).to_equal(false)
+        expect(file_exists(dis.meta_path)).to_equal(false)
+        expect(file_exists(dis.lock_path)).to_equal(false)
+
+        dir_remove_all(root)
+
+fn _queued_file_io_session(name: text) -> DynSmfSession:
+    var sess = dynsmf_session_new(name, dynsmf_policy_default())
+    dynsmf_session_add_evidence(sess, DynSmfEvidenceRow(
+        library_id: "file_io",
+        action: dynsmf_background_compile_action(),
+        policy_source: "default",
+        status: "queued",
+        handle: 0,
+        generation: 1,
+        reason: "queued:test"))
+
+describe "dynsmf_dispatch_background_compiles upgrade":
+    it "preserves 2-arg back-compat, enforces inflight lock & worker cap, and cleans up failed async compiles":
+        val root = _bg_test_root("dynsmf_bg")
+        dir_remove_all(root)
+        dir_create_all(root)
+        val art_path = root + "/file_io.smf"
+        val manifest = [
+            DynSmfManifestEntry(
+                id: "file_io",
+                path: art_path,
+                source_module: "std.io",
+                artifact_kind: "precompiled_smf",
+                abi_version: "1",
+                default_autoload: false,
+                exports: ["open", "close"])
+        ]
+
+        # 2-arg call with no queued compiles returns immediately
+        val empty_sess = dynsmf_session_new("spec-empty", dynsmf_policy_default())
+        val no_op = dynsmf_dispatch_background_compiles(empty_sess, manifest)
+        expect(no_op.evidence.len()).to_equal(0)
+
+        # Live inflight lock blocks duplicate concurrent spawn (2-arg signature)
+        val sleeper_pid = process_spawn_async("sh", ["-c", "sleep 3"])
+        expect(sleeper_pid > 0).to_equal(true)
+        val lock_path = art_path + ".inflight.lock"
+        file_write(lock_path, "pid=" + sleeper_pid.to_text() + "\nts=100\n")
+
+        val dup_sess = dynsmf_dispatch_background_compiles(_queued_file_io_session("spec-dup"), manifest)
+        expect(dup_sess.evidence.len()).to_equal(2)
+        expect(dup_sess.evidence[1].status).to_equal("skipped")
+        expect(dup_sess.evidence[1].reason).to_equal("already_inflight")
+
+        # Worker cap (4-arg signature) defers when another worker holds a live lock
+        file_delete(lock_path)
+        val other_lock = root + "/other.inflight.lock"
+        file_write(other_lock, "pid=" + sleeper_pid.to_text() + "\nts=100\n")
+        val cap_sess = dynsmf_dispatch_background_compiles(_queued_file_io_session("spec-cap"), manifest, "auto", 1)
+        expect(cap_sess.evidence.len()).to_equal(2)
+        expect(cap_sess.evidence[1].status).to_equal("skipped")
+        expect(cap_sess.evidence[1].reason).to_equal("deferred_worker_cap")
+
+        # Stale lock (dead PID) is reclaimed; spawned child cleans temp/lock on failure without sidecars
+        process_kill(sleeper_pid)
+        file_delete(other_lock)
+        file_write(lock_path, "pid=999999\nts=100\n")
+        val disp_sess = dynsmf_dispatch_background_compiles(_queued_file_io_session("spec-disp"), manifest)
+        expect(disp_sess.evidence.len()).to_equal(2)
+        expect(disp_sess.evidence[1].status).to_equal("dispatched")
+        val child_pid = disp_sess.evidence[1].handle
+        expect(child_pid > 0).to_equal(true)
+        val _ = process_wait(child_pid, 5000)
+        expect(file_exists(art_path + ".tmp")).to_equal(false)
+        expect(file_exists(lock_path)).to_equal(false)
+        expect(file_exists(art_path)).to_equal(false)
+        expect(file_exists(dynsmf_srchash_path(art_path))).to_equal(false)
+        expect(file_exists(dynsmf_ifacehash_path(art_path))).to_equal(false)
+        expect(file_exists(dynsmf_abi_path(art_path))).to_equal(false)
+
+        dir_remove_all(root)
+
+    it "builds atomic .tmp->verify->mv commands supporting precompiled_dynlib vs precompiled_smf":
+        val smf_entry = DynSmfManifestEntry(
+            id: "file_io",
+            path: "/tmp/test_file_io.smf",
+            source_module: "std.io",
+            artifact_kind: "precompiled_smf",
+            abi_version: "1",
+            default_autoload: false,
+            exports: ["open"])
+        val dyn_entry = DynSmfManifestEntry(
+            id: "file_io",
+            path: "/tmp/test_file_io.so",
+            source_module: "std.io",
+            artifact_kind: "precompiled_dynlib",
+            abi_version: "1",
+            default_autoload: false,
+            exports: ["open"])
+
+        val smf_cmd = dynsmf_bg_compile_command_for_entry(smf_entry)
+        expect(smf_cmd).to_contain("bin/simple compile")
+        expect(smf_cmd).to_contain("/tmp/test_file_io.smf.tmp")
+        expect(smf_cmd).to_contain("534d4600")
+        expect(smf_cmd.index_of("mv -f \"$TMP_PATH\" \"$OUT_PATH\"") < smf_cmd.index_of(".srchash")).to_equal(true)
+
+        val dyn_cmd = dynsmf_bg_compile_command_for_entry(dyn_entry)
+        expect(dyn_cmd).to_contain("--emit-shared")
+        expect(dyn_cmd).to_contain("/tmp/test_file_io.so.tmp")
+        expect(dyn_cmd).to_contain("7f454c46")
+        expect(dyn_cmd.index_of("mv -f \"$TMP_PATH\" \"$OUT_PATH\"") < dyn_cmd.index_of(".abi")).to_equal(true)
+
+        val override_cmd = dynsmf_bg_compile_command_for_entry(smf_entry, "dynlib")
+        expect(override_cmd).to_contain("--emit-shared")
