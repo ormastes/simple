@@ -1,0 +1,115 @@
+"""Backend provider admission: descriptor, capability vocabulary and the
+admit decision. Pure data/logic; the expected ABI version is supplied by the caller."""
+
+# Core names mirror compiler.common.backend_plugin.model.BackendCapability.name().
+# @allow(primitive_api) reason: Plain ABI-versioned provider descriptor matching existing build_targets contract (abi_version: i64).
+pub struct BackendProviderDescriptor:
+    group: text
+    abi_version: i64
+    host_triple: text
+    capabilities: [text]
+
+pub fn backend_provider_capability_names() -> [text]:
+    """Core compiler backend capability vocabulary (non-tile builds use only this)."""
+    [
+        "jit_execute", "object_emit", "debug_info",
+        "optimization", "cross_target", "incremental_compilation"
+    ]
+
+pub fn tile_op_capability_names() -> [text]:
+    """STile operation capability names."""
+    [
+        "tile.op.gemm", "tile.op.reduce_row", "tile.op.reduce_col",
+        "tile.op.elementwise", "tile.op.load", "tile.op.store"
+    ]
+
+pub fn tile_dtype_capability_names() -> [text]:
+    """STile data-type capability names."""
+    [
+        "tile.dtype.f16", "tile.dtype.f16f32",
+        "tile.dtype.bf16f32", "tile.dtype.f32"
+    ]
+
+pub fn tile_layout_capability_names() -> [text]:
+    """STile memory-layout capability names."""
+    [
+        "tile.layout.row_major", "tile.layout.col_major", "tile.layout.strided"
+    ]
+
+pub fn tile_route_capability_names() -> [text]:
+    """STile lowering/execution route capability names."""
+    [
+        "tile.route.portable", "tile.route.cuda_native_ptx", "tile.route.vulkan_ring",
+        "tile.route.cuda_tile_ir", "tile.route.cuda_tile_cpp",
+        "tile.route.cutlass_aot", "tile.route.cute_aot",
+        "tile.route.cublas_tile_aot", "tile.route.tilelang"
+    ]
+
+pub fn tile_hw_capability_names() -> [text]:
+    """STile hardware target capability names."""
+    [
+        "tile.hw.sm80", "tile.hw.sm90", "tile.hw.sm121"
+    ]
+
+pub fn tile_capability_names() -> [text]:
+    """Full STile tile capability vocabulary across op/dtype/layout/route/hw."""
+    var out: [text] = []
+    for c in tile_op_capability_names(): out.push(c)
+    for c in tile_dtype_capability_names(): out.push(c)
+    for c in tile_layout_capability_names(): out.push(c)
+    for c in tile_route_capability_names(): out.push(c)
+    for c in tile_hw_capability_names(): out.push(c)
+    out
+
+pub fn all_backend_provider_capability_names() -> [text]:
+    """Combined core + STile capability vocabulary accepted by admission."""
+    var out: [text] = []
+    for c in backend_provider_capability_names(): out.push(c)
+    for c in tile_capability_names(): out.push(c)
+    out
+
+# @allow(primitive_api) reason: Vocabulary membership predicate returning bool for tile.* capability names.
+pub fn is_tile_capability(cap: text) -> bool:
+    """True when `cap` belongs to the STile `tile.*` capability vocabulary."""
+    tile_capability_names().contains(cap)
+
+# @allow(primitive_api) reason: Vocabulary membership predicate returning bool for core + tile.* capability names.
+pub fn is_known_backend_provider_capability(cap: text) -> bool:
+    """True when `cap` belongs to either core or STile capability vocabulary."""
+    backend_provider_capability_names().contains(cap) or tile_capability_names().contains(cap)
+
+fn _unknown_capability(caps: [text]) -> text:
+    val known = all_backend_provider_capability_names()
+    for c in caps:
+        if not known.contains(c):
+            return c
+    ""
+
+fn _unknown_capability_refusal(group: text, cap: text) -> text:
+    "SPL-PROVIDER-ABI-001: backend-admission: unknown-capability: " + group + ": " + cap
+
+# @allow(primitive_api) reason: Caller supplies expected_abi integer matching BACKEND_PLUGIN_ABI_VERSION_V1 (i64).
+pub fn admit_backend_provider_abi(d: BackendProviderDescriptor, expected_abi: i64, host_triple: text, required_caps: [text]) -> text:
+    """Empty text = admitted; otherwise the first stable refusal code."""
+    if d.abi_version != expected_abi:
+        return "SPL-PROVIDER-ABI-001: backend-admission: abi-mismatch: " + d.group + ": " + d.abi_version.to_string() + " != " + expected_abi.to_string()
+    if d.host_triple != host_triple:
+        return "SPL-PROVIDER-ABI-001: backend-admission: triple-mismatch: " + d.group + ": " + d.host_triple + " != " + host_triple
+    val bad_decl = _unknown_capability(d.capabilities)
+    if bad_decl.len() > 0:
+        return _unknown_capability_refusal(d.group, bad_decl)
+    val bad_req = _unknown_capability(required_caps)
+    if bad_req.len() > 0:
+        return _unknown_capability_refusal(d.group, bad_req)
+    var i = 0
+    while i < required_caps.len():
+        var found = false
+        var j = 0
+        while j < d.capabilities.len():
+            if d.capabilities[j] == required_caps[i]:
+                found = true
+            j = j + 1
+        if not found:
+            return "SPL-PROVIDER-ABI-001: backend-admission: missing-capability: " + d.group + ": " + required_caps[i]
+        i = i + 1
+    ""

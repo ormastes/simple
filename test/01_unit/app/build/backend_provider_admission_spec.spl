@@ -9,7 +9,8 @@ Audience: compiler and tooling engineers who maintain backend build groups.
 
 use app.build.targets.build_targets.{
     parse_targets_text, default_group_targets, BackendProviderDescriptor,
-    admit_backend_provider, select_backend_group, BACKEND_PROVIDER_ABI_VERSION
+    admit_backend_provider, select_backend_group, BACKEND_PROVIDER_ABI_VERSION,
+    tile_capability_names
 }
 use std.spec.step
 
@@ -57,3 +58,18 @@ describe "backend provider admission":
         val sel = default_group_targets(parse_targets_text(SRC))
         expect(sel.len()).to_equal(1)  # oracle: 1 — only the host compiler
         expect(sel[0]).to_equal("compiler")
+
+    it "admits and refuses tile capabilities through app.build delegation":
+        val tile_src = "group host:\n    default: true\n    members: compiler\n\ngroup tile:\n    default: false\n    members: //backend:tile_cuda\n\ntarget compiler:\n    kind: binary\n    entry: src/main.spl\n\ntarget //backend:tile_cuda:\n    kind: shared\n    entry: src/tile_cuda.spl\n"
+        val caps = [
+            "tile.op.gemm", "tile.dtype.f16f32", "tile.layout.row_major",
+            "tile.route.cuda_tile_ir", "tile.hw.sm121"
+        ]
+        val d = BackendProviderDescriptor(group: "tile", abi_version: BACKEND_PROVIDER_ABI_VERSION, host_triple: HOST, capabilities: caps)
+        expect(tile_capability_names().contains("tile.op.gemm")).to_equal(true)
+        expect(admit_backend_provider(d, HOST, ["tile.op.gemm", "tile.hw.sm121"])).to_equal("")
+        val sel = select_backend_group(parse_targets_text(tile_src), "tile", d, HOST, ["tile.op.gemm"])
+        expect(sel.len()).to_equal(1)
+        expect(sel[0]).to_equal("//backend:tile_cuda")
+        expect(admit_backend_provider(d, HOST, ["tile.op.reduce_row"])).to_equal("SPL-PROVIDER-ABI-001: backend-admission: missing-capability: tile: tile.op.reduce_row")
+        expect(admit_backend_provider(d, HOST, ["tile.op.unknown_op"]).contains("unknown-capability")).to_equal(true)
