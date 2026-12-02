@@ -1045,8 +1045,158 @@ fn _e2d_box_ring_side(engine: Engine2D, x: i32, y: i32, w: i32, h: i32, color: u
     eng.draw_image_blend(x, y0, w, y1 - y0, pixels)
     eng
 
+# Chop conic `(p0, p1, p2, w)` `level` times (SkConic::chopIntoQuadsPOW2) and
+# sample each quadratic leaf into interleaved `[x0, y0, x1, y1, ...]` points
+# matching Skia's corner arc flattening (`conicQuads` + `quadPts`).
+fn _e2d_append_arc_conic(
+    pts: [f64],
+    p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64,
+    w: f64, level: i32
+) -> [f64]:
+    var out = pts
+    if level <= 0:
+        var dx = (p0x + p2x) * 0.5 - p1x
+        var dy = (p0y + p2y) * 0.5 - p1y
+        if dx < 0.0:
+            dx = 0.0 - dx
+        if dy < 0.0:
+            dy = 0.0 - dy
+        val dist = if dx > dy: dx else: dy
+        val n = if dist > 4.0: 16 elif dist > 1.0: 8 elif dist > 0.25: 4 else: 2
+        var i = 1
+        # cpu-lane-loop-ok: at most 16 points per quad leaf
+        while i <= n:
+            val t = i.to_f64() / n.to_f64()
+            val mt = 1.0 - t
+            val qx = if i == n: p2x else: mt * mt * p0x + 2.0 * mt * t * p1x + t * t * p2x
+            val qy = if i == n: p2y else: mt * mt * p0y + 2.0 * mt * t * p1y + t * t * p2y
+            out.push(qx)
+            out.push(qy)
+            i = i + 1
+        return out
+    val scale = 1.0 / (1.0 + w)
+    val mx = (p0x + 2.0 * w * p1x + p2x) * scale * 0.5
+    val my = (p0y + 2.0 * w * p1y + p2y) * scale * 0.5
+    val nw = (0.5 + w * 0.5).sqrt()
+    out = _e2d_append_arc_conic(
+        out, p0x, p0y, (p0x + w * p1x) * scale, (p0y + w * p1y) * scale, mx, my, nw, level - 1)
+    _e2d_append_arc_conic(
+        out, mx, my, (w * p1x + p2x) * scale, (w * p1y + p2y) * scale, p2x, p2y, nw, level - 1)
+
+# Build the monotone top-left corner arc polyline from `(0, ry)` to `(rx, 0)`
+# for an axis-aligned corner ellipse `(rx, ry)`. Empty when `rx <= 0 or ry <= 0`.
+fn _e2d_build_corner_arc_pts(rx_i: i32, ry_i: i32) -> [f64]:
+    if rx_i <= 0 or ry_i <= 0:
+        return []
+    val rx = rx_i.to_f64()
+    val ry = ry_i.to_f64()
+    val max_r = if rx_i > ry_i: rx_i else: ry_i
+    val pow2 = if max_r > 128: 3 elif max_r > 32: 2 else: 1
+    val w = 0.7071067811865475
+    var pts: [f64] = [0.0, ry]
+    _e2d_append_arc_conic(pts, 0.0, ry, 0.0, 0.0, rx, 0.0, w, pow2)
+
+# Exact monotone analytic pixel coverage (0..256) inside `[lx, lx+1] x [ly, ly+1]`
+# for the corner interior `{x >= ox, y >= oy, above-left boundary = pts}`,
+# where `pts` starts at `(0, ry)` and ends at `(rx, 0)`. Fast-rejects interior
+# and exterior pixels outside the arc band so only perimeter pixels integrate.
+fn _e2d_mono_arc_cov_tl(lx: i32, ly: i32, ox: i32, oy: i32, pts: [f64]) -> i32:
+    val npts = pts.len()
+    if npts < 4:
+        return if lx >= ox and ly >= oy: 256 else: 0
+    val x0 = (lx - ox).to_f64()
+    val x1 = x0 + 1.0
+    val y0 = (ly - oy).to_f64()
+    val y1 = y0 + 1.0
+    if x1 <= 0.0 or y1 <= 0.0:
+        return 0
+    val rx = pts[npts - 2]
+    val ry = pts[1]
+    if x0 >= rx or y0 >= ry:
+        if x0 >= 0.0 and y0 >= 0.0:
+            return 256
+    val cx_min = if x1 < rx: (rx - x1) / rx else: 0.0
+    val cy_min = if y1 < ry: (ry - y1) / ry else: 0.0
+    if cx_min * cx_min + cy_min * cy_min >= 1.01:
+        return 0
+    if x0 >= 0.0 and y0 >= 0.0:
+        val cx_max = if x0 < rx: (rx - x0) / rx else: 0.0
+        val cy_max = if y0 < ry: (ry - y0) / ry else: 0.0
+        if cx_max * cx_max + cy_max * cy_max <= 0.99:
+            return 256
+    val cx0 = if x0 > 0.0: x0 else: 0.0
+    val cy0 = if y0 > 0.0: y0 else: 0.0
+    val ux1 = if x1 < rx: x1 else: rx
+    val uy1 = if y1 < ry: y1 else: ry
+    var area = 0.0
+    if x1 > rx and x1 > cx0 and y1 > cy0:
+        val rx_start = if cx0 > rx: cx0 else: rx
+        area = area + (x1 - rx_start) * (y1 - cy0)
+    if y1 > ry and cx0 < ux1 and y1 > cy0:
+        val ry_start = if cy0 > ry: cy0 else: ry
+        area = area + (ux1 - cx0) * (y1 - ry_start)
+    if cx0 < ux1 and cy0 < uy1:
+        var idx = 0
+        # cpu-lane-loop-ok: walks one corner's monotone arc polyline segments (<= 128)
+        while idx + 3 < npts:
+            val ax = pts[idx]
+            val ay = pts[idx + 1]
+            val bx = pts[idx + 2]
+            val by = pts[idx + 3]
+            val sx0 = if cx0 > ax: cx0 else: ax
+            val sx1 = if ux1 < bx: ux1 else: bx
+            if sx1 > sx0 and bx > ax:
+                val slope = (by - ay) / (bx - ax)
+                val ya = ay + (sx0 - ax) * slope
+                val yb = ay + (sx1 - ax) * slope
+                var mx0 = sx0
+                var mx1 = sx1
+                if slope < 0.0:
+                    if ya > uy1:
+                        if yb >= uy1:
+                            mx0 = sx1
+                        else:
+                            val x_uy = sx0 + (uy1 - ya) / slope
+                            if x_uy > mx0:
+                                mx0 = x_uy
+                    if mx0 < mx1 and yb < cy0:
+                        if ya <= cy0:
+                            area = area + (uy1 - cy0) * (mx1 - mx0)
+                            mx0 = mx1
+                        else:
+                            val x_cy = sx0 + (cy0 - ya) / slope
+                            if x_cy < mx1:
+                                area = area + (uy1 - cy0) * (mx1 - x_cy)
+                                mx1 = x_cy
+                    if mx0 < mx1:
+                        val ca = ay + (mx0 - ax) * slope
+                        val cb = ay + (mx1 - ax) * slope
+                        area = area + (uy1 - 0.5 * (ca + cb)) * (mx1 - mx0)
+                else:
+                    val yc = if ya > uy1: uy1 elif ya < cy0: cy0 else: ya
+                    area = area + (uy1 - yc) * (sx1 - sx0)
+            idx = idx + 2
+    var cov = (area * 256.0 + 0.5) as i32
+    if cov < 0:
+        cov = 0
+    elif cov > 256:
+        cov = 256
+    cov
+
+# Scale `color`'s alpha by coverage `cov` in 0..256.
+fn _e2d_scale_color_cov(color: u32, cov: i32) -> u32:
+    if cov <= 0:
+        return 0u32
+    if cov >= 256:
+        return color
+    val ca = (color >> 24u32) & 0xFFu32
+    val na = ((cov as u32) * ca + 128u32) / 256u32
+    if na == 0u32:
+        return 0u32
+    (na << 24u32) | (color & 0x00FFFFFFu32)
+
 # Classify and blend the ring pixels of the sub-rect (sx, sy, sw, sh) of the
-# border box (box-relative coordinates).
+# border box (box-relative coordinates) with Skia-matching analytic arc AA.
 fn _e2d_box_ring_strip(
     engine: Engine2D, x: i32, y: i32, width: i32, height: i32,
     widths: [i32], colors: [u32], corners: Engine2dDrawIrCornerRadii,
@@ -1068,19 +1218,19 @@ fn _e2d_box_ring_strip(
     val r_tr = _e2d_box_corner_radius(corners.top_right, width, height)
     val r_br = _e2d_box_corner_radius(corners.bottom_right, width, height)
     val r_bl = _e2d_box_corner_radius(corners.bottom_left, width, height)
+    val outer_tl_pts = _e2d_build_corner_arc_pts(r_tl, r_tl)
+    val outer_tr_pts = if r_tr == r_tl: outer_tl_pts else: _e2d_build_corner_arc_pts(r_tr, r_tr)
+    val outer_br_pts = if r_br == r_tl: outer_tl_pts elif r_br == r_tr: outer_tr_pts else: _e2d_build_corner_arc_pts(r_br, r_br)
+    val outer_bl_pts = if r_bl == r_tl: outer_tl_pts elif r_bl == r_tr: outer_tr_pts elif r_bl == r_br: outer_br_pts else: _e2d_build_corner_arc_pts(r_bl, r_bl)
+    val inner_tl_pts = _e2d_build_corner_arc_pts(r_tl - lw, r_tl - tw)
+    val inner_tr_pts = if r_tr == r_tl and rw == lw: inner_tl_pts else: _e2d_build_corner_arc_pts(r_tr - rw, r_tr - tw)
+    val inner_br_pts = if r_br == r_tl and rw == lw and bw == tw: inner_tl_pts elif r_br == r_tr and bw == tw: inner_tr_pts else: _e2d_build_corner_arc_pts(r_br - rw, r_br - bw)
+    val inner_bl_pts = if r_bl == r_tl and bw == tw: inner_tl_pts elif r_bl == r_br and lw == rw: inner_br_pts else: _e2d_build_corner_arc_pts(r_bl - lw, r_bl - bw)
     var pixels: [u32] = [0u32; ((sw as i64) * (sh as i64)) as i32]
-    # The per-pixel tests below are _e2d_box_inside_corners and
-    # _e2d_box_inside_inner with the radii resolved once, their row terms
-    # hoisted, and each corner helper called only inside its own corner square
-    # (~67 us a pixel at device scale 4 before); same predicates, same f64
-    # operations.
     val wf = width.to_f64()
     val hf = height.to_f64()
-    val tl_f = r_tl.to_f64()
-    val tr_f = r_tr.to_f64()
-    val br_f = r_br.to_f64()
-    val bl_f = r_bl.to_f64()
     var row = sy
+    # cpu-lane-loop-ok: rows of one corner strip of a rounded border box
     while row < sy + sh:
         val cy = row.to_f64() + 0.5
         val top_half = row * 2 < height
@@ -1088,39 +1238,48 @@ fn _e2d_box_ring_strip(
         val hw = if top_half: tw else: bw
         val row_inner = row >= tw and row < height - bw
         var column = sx
+        # cpu-lane-loop-ok: columns of one corner strip row of a rounded border box
         while column < sx + sw:
-            var outer = true
+            var outer_cov = 256
             if column < r_tl and row < r_tl:
-                outer = _e2d_box_inside_corner(r_tl - 1 - column, r_tl - 1 - row, r_tl)
+                outer_cov = _e2d_mono_arc_cov_tl(column, row, 0, 0, outer_tl_pts)
             elif column >= width - r_tr and row < r_tr:
-                outer = _e2d_box_inside_corner(column - (width - r_tr), r_tr - 1 - row, r_tr)
+                outer_cov = _e2d_mono_arc_cov_tl(width - 1 - column, row, 0, 0, outer_tr_pts)
             elif column >= width - r_br and row >= height - r_br:
-                outer = _e2d_box_inside_corner(column - (width - r_br), row - (height - r_br), r_br)
+                outer_cov = _e2d_mono_arc_cov_tl(width - 1 - column, height - 1 - row, 0, 0, outer_br_pts)
             elif column < r_bl and row >= height - r_bl:
-                outer = _e2d_box_inside_corner(r_bl - 1 - column, row - (height - r_bl), r_bl)
-            var inner = false
-            val cx = column.to_f64() + 0.5
-            if outer and row_inner and column >= lw and column < width - rw:
-                val rcx = wf - cx
-                val bcy = hf - cy
-                inner = true
-                if cx < tl_f and cy < tl_f:
-                    inner = _e2d_box_inner_corner_ok(cx, cy, tl_f, r_tl - lw, r_tl - tw)
-                if inner and rcx < tr_f and cy < tr_f:
-                    inner = _e2d_box_inner_corner_ok(rcx, cy, tr_f, r_tr - rw, r_tr - tw)
-                if inner and rcx < br_f and bcy < br_f:
-                    inner = _e2d_box_inner_corner_ok(rcx, bcy, br_f, r_br - rw, r_br - bw)
-                if inner and cx < bl_f and bcy < bl_f:
-                    inner = _e2d_box_inner_corner_ok(cx, bcy, bl_f, r_bl - lw, r_bl - bw)
-            if outer and not inner:
+                outer_cov = _e2d_mono_arc_cov_tl(column, height - 1 - row, 0, 0, outer_bl_pts)
+            var inner_cov = 0
+            if outer_cov > 0 and row_inner and column >= lw and column < width - rw:
+                inner_cov = 256
+                if column < r_tl and row < r_tl:
+                    val c = _e2d_mono_arc_cov_tl(column, row, lw, tw, inner_tl_pts)
+                    if c < inner_cov:
+                        inner_cov = c
+                if inner_cov > 0 and column >= width - r_tr and row < r_tr:
+                    val c = _e2d_mono_arc_cov_tl(width - 1 - column, row, rw, tw, inner_tr_pts)
+                    if c < inner_cov:
+                        inner_cov = c
+                if inner_cov > 0 and column >= width - r_br and row >= height - r_br:
+                    val c = _e2d_mono_arc_cov_tl(width - 1 - column, height - 1 - row, rw, bw, inner_br_pts)
+                    if c < inner_cov:
+                        inner_cov = c
+                if inner_cov > 0 and column < r_bl and row >= height - r_bl:
+                    val c = _e2d_mono_arc_cov_tl(column, height - 1 - row, lw, bw, inner_bl_pts)
+                    if c < inner_cov:
+                        inner_cov = c
+            val cov = outer_cov - inner_cov
+            if cov > 0:
+                val cx = column.to_f64() + 0.5
                 val left_half = column * 2 < width
                 val ux = if left_half: cx else: wf - cx
                 val vw = if left_half: lw else: rw
                 val horizontal = vw <= 0 or (hw > 0 and _e2d_box_horizontal_side(ux, uy, hw, vw))
-                pixels[(row - sy) * sw + (column - sx)] = if horizontal:
+                val side_color = if horizontal:
                     (if top_half: colors[0] else: colors[2])
                 else:
                     (if left_half: colors[3] else: colors[1])
+                pixels[(row - sy) * sw + (column - sx)] = _e2d_scale_color_cov(side_color, cov)
             column = column + 1
         row = row + 1
     eng.draw_image_blend(x + sx, y + sy, sw, sh, pixels)

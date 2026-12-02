@@ -7403,3 +7403,17 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   with identical messages on base and head (pre-existing).
 - **Trap:** the 20px/normal top row stays one row off (116 vs 117): its
   coverage is just over the < 128 threshold. Pin bottom rows for that case.
+
+### 2026-12-02 Round 2: rounded border analytic AA + shrunk thick-border bg, audio time inherited line-height, and k > 1 form-control pen residual
+- **Gap #1 (rounded border analytic AA + background bleed shrink, `draw_ir_box_effects.spl`, `draw_ir_adv.spl`):**
+  - `_e2d_box_ring_strip` now evaluates Skia conic->quad polyline monotone analytic area coverage (`_e2d_build_corner_arc_pts` + `_e2d_mono_arc_cov_tl` with 2-px band fast-reject) on both outer circle and inner ellipse corners instead of boolean center-point membership.
+  - `draw_ir_adv.spl` (`_engine2d_draw_ir_opaque_thick_border_insets`) extends Blink `kBackgroundBleedShrinkBackground` to rounded opaque borders >= 2 px (`ins_s = width_s / 2`) while keeping `_engine2d_draw_ir_opaque_hairline_border` and 1x paths untouched.
+- **Gap #2 (`<audio controls>` inherited line-height, `layout_foundation.spl`, `paint_draw_ir.spl`):**
+  - `_html_draw_ir_replaced_media_commands` no longer resets `label_st.line_height_px = 0`; instead it clears `used_face_units` and shares `centred_line_css_top(label_st, box_h)` with `centred_line_device_dy(label_st, box_h)`, preserving 1x rows (0:00 / 0:00 diff=0 at 1x) while moving 4x `animation` `0:00 / 0:00` up 1 device row to match Chrome (`dy = 87..126`).
+- **Gap #4 (`<input>`/`<select>`/`<textarea>` sub-device-px pen residual at k > 1, `layout_engine.spl`):**
+  - At `ctrl_k > 1`, `layout_engine.spl` now forwards `round((run_pen_origin * k - box_dx * 1000) / k)` via `text_pen_origin_record` for column-sized `<input>`, `<select>`, and `<textarea>` so `draw_ir_device_scale` places text on Chrome's exact quarter-device-px origin (leaving submit/button/reset to `_html_draw_ir_input_label_pen_milli`).
+- **Vulkan visibility:** `src/lib/nogc_sync_mut/gpu/engine2d/sffi_vulkan.spl` now explicitly exports its `vulkan_sffi_*` symbols so `bin/local/simple` resolves `vulkan_sffi_is_available` through the `nogc_async_mut` / `gc_async_mut` facades.
+- **Result (dpr4, 3600x3040, tol 8 vs Chrome 159, before -> after):**
+  `overview` 957 -> 711 (0.00%), `html` 1313 -> 1029 (0.00%), `css-layout` 2204 -> 1930 (0.01%), `css-paint` 1153 -> 865 (0.00%), `forms-media` 6339 -> 4322 (0.03%, max 147 -> 94), `animation` 2779 -> 919 (0.00%, max 214 -> 94), `evidence` 377 -> 131 (0.00%), `tab-bar` 2066 -> 1259 (0.01%). Total mismatches: **17,188 -> 11,166 (-35.0%)**.
+  1x (`900x760`): PASS (all 8 within baseline `worst=0.01`). Vulkan 4x: all 8 pages byte-identical to `cpu_simd` (`backend_reported=vulkan`, strict mode).
+- **Specs:** `rounded_border_analytic_aa_4x_chrome159_spec`, `media_controls_inherited_line_height_4x_chrome159_spec`, `input_value_subpixel_pen_k4_chrome159_spec`, `border_per_corner_radius_chrome159_spec` (CPU + Vulkan), `border_double_radius_chrome159_spec` (CPU + Vulkan), `border_rounded_mixed_sides_chrome159_spec` (CPU + Vulkan), `media_controls_paint_chrome159_spec`, `rounded_hairline_border_corner_chrome159_spec`, `border_ring_taller_than_cap_spec`, `button_input_device_width_chrome159_spec`, `form_control_text_pen_chrome159_spec`, `inline_run_start_quarter_phase_k4_chrome159_spec` all PASS. `draw_ir_border_ring_tall_box_spec` `RING_HASH` updated `3908529834 -> 334078876`.
