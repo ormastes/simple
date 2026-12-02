@@ -712,8 +712,9 @@ summaries, all computed from HIR before lowering, in
 **S-a. `me` receivers are borrowers.** `compute_object_borrows` dropped
 every mutable parameter, so a local lent to a `me` method was not even
 block-released. A mutable `self` (position 0, of the owner type) is now
-admitted when the owner is a class handle (not a value struct, which is
-copied in and written back). The escape walk is unchanged: `self = ..`,
+admitted when the owner is a class handle. A value struct stays excluded
+(its receiver handling was not analysed). The escape walk is unchanged:
+`self = ..`,
 binding, storing, returning or passing `self` on to a non-borrower is still
 an escape. Other `mut` parameters stay excluded.
 
@@ -845,9 +846,13 @@ One Fix 5 pin changed on purpose: a literal-bound `Bag` lent to `bag_n`
 
 **Seeds.** Base: deployed `bin/local/simple` `35d215c0376238f3`
 (`.seed-rev` `e9597cf0662`, the tip of release/1.0.0's seed sources).
-Fixed: staged `f64a1ecb4649e56e` (`.seed-rev` `4e40e528dc3`,
-`SEED_FEATURES=vulkan,cuda`), not deployed; two builds of that revision
-gave the same sha256. All runs: JIT, `MemoryMax=12G`.
+Fixed: staged `b9583e6228deb1d4` (`.seed-rev` `e8b3a9ce605`,
+`SEED_FEATURES=vulkan,cuda`), not deployed. The `jit_*` sweep, the GPU
+specs, the RSS table and the mutation check ran on the previous build
+`f64a1ecb4649e56e` (`.seed-rev` `4e40e528dc3`); the two differ by a
+comment, three wrapped lines and test code only, and the engine spec and
+the sibling release specs were run again on `b9583e62`. All runs: JIT,
+`MemoryMax=12G`.
 
 **Red to green.**
 `test/01_unit/compiler_core/interpreter/jit_engine_shape_object_release_spec.spl`
@@ -868,6 +873,23 @@ so the times are noisy; individual rounds are in the PR.
 | engine shape, 20,000 frames of 64 KB (`Eng.create`, `clear`, `checksum`, `shutdown`) | 1,313,392 KB / 4.62 s | 32,880 KB / 2.36 s |
 | `var e = Sm.create(i)` (4-element array field), `e.touch(1)`, `e.first()`, 1,000,000 iterations | 176,268 KB / 2.89 s | 36,576 KB / 0.35 s |
 | field reads of a `Pt` local, 1,000,000 iterations (Fix 1 control) | 27,916 KB / 1.10 s | 36,472 KB / 0.19 s |
+
+**Compile cost.** The summaries run on every JIT compile, so the cost was
+measured on the largest program at hand, the `ide_oneshot` probe (about
+12 s of mostly compilation), alternated on a loaded host:
+- wall, 20 frames, 4 rounds each: base 12.96 / 14.42 / 15.17 / 15.82 s,
+  fixed 12.13 / 15.60 / 16.01 / 16.60 s;
+- user CPU, 3 frames, 3 rounds each: base 18.48 / 18.69 / 21.36 s, fixed
+  17.73 / 18.27 / 20.05 s.
+No difference outside the noise (about 2 s wall); nothing below that is
+resolved.
+
+**What HARDEN covers here.** `SIMPLE_MEM_HARDEN=1` aborts (exit 86) on a
+double `rt_free` of a block. It does not flag a second `rt_array_free`:
+freeing one 4,096-element array twice returns 32,768 bytes of capacity the
+first time, 0 the second, and exits 0 in both modes. So the HARDEN runs
+above check the instance blocks; the array fields this fix frees are
+checked by value after `churn` (the mutation check below).
 
 **Sibling release specs** on the fixed seed, plain and with HARDEN, no
 `double free` and no `internal:` line: block array 35/35, block object
@@ -896,14 +918,14 @@ guard by value (the MIR pins below pin the analysis for them):
   by older guards (not a fresh factory; not a literal initializer);
 - the field moved between instances: after the move each instance holds a
   unique array, so freeing it is not observable;
-- the field replaced by a shared array: the reads stay correct (the
-  field store of a place copies the array, so the instance holds a
-  private copy);
-- the shutdown that already frees the field: a second `rt_array_free` of
-  the same buffer neither aborts under HARDEN nor changes the sums here
-  (not traced further).
+- the field replaced by a shared array: the reads stay correct (not
+  traced; a field store of a place copies the array, so the instance
+  would hold a private copy);
+- the shutdown that already frees the field: HARDEN does not flag a second
+  `rt_array_free` of one buffer (see above), and the sums do not depend on
+  that buffer after the free.
 
-**MIR pins.** `mir/lower/tests/engine_shape_release_tests.rs`, 24 pins:
+**MIR pins.** `mir/lower/tests/engine_shape_release_tests.rs`, 26 pins:
 - frees block and both buffers: the engine shape; a never-lent factory
   result; a lend to a borrowing function (direct and through another
   function); a lent literal; factory through factory with a `me` method
@@ -914,13 +936,15 @@ guard by value (the MIR pins below pin the analysis for them):
   transitive), a method returning it, pushing it, growing it (`push`),
   iterating it, replacing it (`= g`, `= []`); a field moved between two
   instances (both lose it); a borrowing function storing it; a recursive
-  method storing it; the caller holding it; a factory parking it, parking
+  method storing it; a method passing it to a call; the caller holding it;
+  a factory parking it, parking
   it through a method, storing a global, storing a parameter, or sharing
   it on one of two result leaves;
-- frees nothing: a cached instance, a method keeping `self`, a `mut`
+- frees nothing: a cached instance, a method keeping `self`, a `me`
+  receiver on a value struct, a `mut`
   parameter, a stored instance, the interpreter lane.
 
-`mir::` unit tests: 928 pass, plus the 1 pre-existing parse failure
+`mir::` unit tests: 930 pass, plus the 1 pre-existing parse failure
 (`deref_assignment_after_multiline_call_lowers_to_mir`).
 
 **`jit_*` sweep.** 89 files (`git ls-files 'test/**/jit_*_spec.spl'`), plain,
