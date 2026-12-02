@@ -285,30 +285,35 @@ impl JsInterpreter:
     me _native_id_of_fn(fn_id: i64) -> i64:
         self._lookup_native_id(fn_id)
 
-    me _create_pending_promise_object() -> i64:
+    me _ensure_promise_proto() -> i64:
+        if self.promise_proto_id >= 0:
+            return self.promise_proto_id
+        val proto_id = self.create_object()
+        self._define_method_on(proto_id, "then", NATIVE_PROMISE_THEN)
+        self._define_method_on(proto_id, "catch", NATIVE_PROMISE_CATCH)
+        self._define_method_on(proto_id, "finally", NATIVE_PROMISE_FINALLY)
+        self.promise_proto_id = proto_id
+        proto_id
+
+    me _create_promise_with_state(state: text, value: JsValue) -> i64:
         var promise_id = self.create_object()
         while _get_obj_id(JsValue.Object(id: promise_id)) != promise_id or promise_id % 10 == 9:
             promise_id = self.create_object()
-        self.set_object_property(promise_id, "__proto__", JsValue.Object(id: -1))
-        self.set_object_property(promise_id, "__simple_promise_host", JsValue.Boolean(v: true))
-        self.set_object_property(promise_id, "__simple_state", JsValue.String(v: "pending"))
-        self.set_object_property(promise_id, "__simple_value", JsValue.Undefined)
-        val handlers_id = self.create_object()
-        self.set_object_property(handlers_id, "length", JsValue.Number(v: 0.0))
-        self.set_object_property(promise_id, "__simple_handlers", JsValue.Array(id: handlers_id))
-        self._define_method_on(promise_id, "then", NATIVE_PROMISE_THEN)
-        self._define_method_on(promise_id, "catch", NATIVE_PROMISE_CATCH)
-        self._define_method_on(promise_id, "finally", NATIVE_PROMISE_FINALLY)
+        val proto_id = self._ensure_promise_proto()
+        self.object_store.sync_prop_slots()
+        self.object_store.append_hidden_slot(promise_id, "__proto__", JsValue.Object(id: proto_id))
+        self.object_store.append_hidden_slot(promise_id, "__simple_promise_host", JsValue.Boolean(v: true))
+        self.object_store.append_hidden_slot(promise_id, "__simple_state", JsValue.String(v: state))
+        self.object_store.append_hidden_slot(promise_id, "__simple_value", value)
+        self.object_store.sync_prop_slots()
         promise_id
 
+    me _create_pending_promise_object() -> i64:
+        self._create_promise_with_state("pending", JsValue.Undefined)
+
     me _create_settled_promise_object(value: JsValue, rejected: bool) -> i64:
-        val promise_id = self._create_pending_promise_object()
-        if rejected:
-            self.set_object_property(promise_id, "__simple_state", JsValue.String(v: "rejected"))
-        else:
-            self.set_object_property(promise_id, "__simple_state", JsValue.String(v: "fulfilled"))
-        self.set_object_property(promise_id, "__simple_value", value)
-        promise_id
+        val state = if rejected: "rejected" else: "fulfilled"
+        self._create_promise_with_state(state, value)
 
     me _create_response_object(url: text, status: i32, headers: text, body: text, error: text) -> i64:
         val response_id = self.create_object()
@@ -327,40 +332,80 @@ impl JsInterpreter:
         self._define_method_on(response_id, "arrayBuffer", NATIVE_RESPONSE_ARRAY_BUFFER)
         response_id
 
+    me _reset_promise_handler_storage():
+        self.promise_handler_live_count = 0
+        self.promise_handlers = []
+        self.promise_handler_registrations = []
+        self.promise_handler_free_slots = []
+        self.promise_reg_heads = []
+        self.promise_reg_tails = []
+        self.promise_reg_prev = []
+        self.promise_reg_next = []
+
     me _create_promise_handler(on_fulfilled: i64, on_rejected: i64, next_promise_id: i64, kind: text) -> i64:
-        if self.promise_handlers.len() >= MAX_PENDING_PROMISE_HANDLERS:
+        if self.promise_handler_live_count >= MAX_PENDING_PROMISE_HANDLERS:
             self._settle_promise(
                 next_promise_id,
                 JsValue.String(v: "Promise handler limit reached"),
                 true
             )
             return -1
-        val handler_id = self.next_promise_handler_id
-        self.next_promise_handler_id = self.next_promise_handler_id + 1
-        self.promise_handlers.push(PromiseHandlerRecord.create(handler_id, on_fulfilled, on_rejected, next_promise_id, kind))
+        var slot = -1
+        if self.promise_handler_free_slots.len() > 0:
+            slot = self.promise_handler_free_slots[self.promise_handler_free_slots.len() - 1]
+            self.promise_handler_free_slots.pop()
+        else:
+            slot = self.promise_handlers.len()
+        val seq = self.next_promise_handler_id
+        self.next_promise_handler_id = seq + 1
+        # Encode the backing slot index inside handler_id so lookups stay O(1) while seq preserves uniqueness.
+        val handler_id = seq * MAX_PENDING_PROMISE_HANDLERS + slot
+        val record = PromiseHandlerRecord.create(handler_id, on_fulfilled, on_rejected, next_promise_id, kind)
+        val placeholder = PromiseHandlerRegistration.create(-1, handler_id, on_fulfilled, on_rejected, next_promise_id, kind)
+        if slot < self.promise_handlers.len():
+            self.promise_handlers[slot] = record
+            self.promise_handler_registrations[slot] = placeholder
+            self.promise_reg_prev[slot] = -1
+            self.promise_reg_next[slot] = -1
+        else:
+            self.promise_handlers.push(record)
+            self.promise_handler_registrations.push(placeholder)
+            self.promise_reg_prev.push(-1)
+            self.promise_reg_next.push(-1)
+        self.promise_handler_live_count = self.promise_handler_live_count + 1
         handler_id
 
     me _append_handler(promise_id: i64, handler_id: i64):
-        if handler_id < 0:
+        if handler_id < 0 or promise_id < 0:
             return
         self._mark_rejection_handled(promise_id)
-        var on_fulfilled = -1
-        var on_rejected = -1
-        var next_promise_id = -1
-        var kind = "then"
-        var hi = 0
-        while hi < self.promise_handlers.len():
-            val handler = self.promise_handlers[hi]
-            if handler.id == handler_id:
-                on_fulfilled = handler.on_fulfilled
-                on_rejected = handler.on_rejected
-                next_promise_id = handler.next_promise_id
-                kind = handler.kind
-                hi = self.promise_handlers.len()
-            hi = hi + 1
+        val slot = handler_id % MAX_PENDING_PROMISE_HANDLERS
+        if slot < 0 or slot >= self.promise_handlers.len():
+            return
+        val handler = self.promise_handlers[slot]
+        if handler.id != handler_id:
+            return
         # The registration is the only record: per-handler object props cost
         # a full slot reindex on removal (O(all props) per reaction).
-        self.promise_handler_registrations.push(PromiseHandlerRegistration.create(promise_id, handler_id, on_fulfilled, on_rejected, next_promise_id, kind))
+        self.promise_handler_registrations[slot] = PromiseHandlerRegistration.create(
+            promise_id,
+            handler_id,
+            handler.on_fulfilled,
+            handler.on_rejected,
+            handler.next_promise_id,
+            handler.kind
+        )
+        while self.promise_reg_heads.len() <= promise_id:
+            self.promise_reg_heads.push(-1)
+            self.promise_reg_tails.push(-1)
+        val tail = self.promise_reg_tails[promise_id]
+        self.promise_reg_prev[slot] = tail
+        self.promise_reg_next[slot] = -1
+        if tail >= 0:
+            self.promise_reg_next[tail] = slot
+        else:
+            self.promise_reg_heads[promise_id] = slot
+        self.promise_reg_tails[promise_id] = slot
 
     me _promise_id_for_request_id(request_id: text) -> i64:
         var obj_id = 0
@@ -380,20 +425,36 @@ impl JsInterpreter:
         self.pending_promise_tasks.push(PendingPromiseTask.create(promise_id, handler_id))
 
     me _remove_promise_handler(promise_id: i64, handler_id: i64):
-        var handlers: [PromiseHandlerRecord] = []
-        for handler in self.promise_handlers:
-            if handler.id != handler_id:
-                handlers.push(handler)
-        self.promise_handlers = handlers
-
-        var registrations: [PromiseHandlerRegistration] = []
-        for registration in self.promise_handler_registrations:
-            if (
-                registration.promise_id != promise_id or
-                registration.handler_id != handler_id
-            ):
-                registrations.push(registration)
-        self.promise_handler_registrations = registrations
+        if handler_id < 0:
+            return
+        val slot = handler_id % MAX_PENDING_PROMISE_HANDLERS
+        if slot < 0 or slot >= self.promise_handlers.len():
+            return
+        if self.promise_handlers[slot].id != handler_id:
+            return
+        val reg_p = self.promise_handler_registrations[slot].promise_id
+        if reg_p >= 0 and reg_p != promise_id:
+            return
+        if reg_p >= 0 and reg_p < self.promise_reg_heads.len():
+            val prev_s = self.promise_reg_prev[slot]
+            val next_s = self.promise_reg_next[slot]
+            if prev_s >= 0:
+                self.promise_reg_next[prev_s] = next_s
+            elif self.promise_reg_heads[reg_p] == slot:
+                self.promise_reg_heads[reg_p] = next_s
+            if next_s >= 0:
+                self.promise_reg_prev[next_s] = prev_s
+            elif self.promise_reg_tails[reg_p] == slot:
+                self.promise_reg_tails[reg_p] = prev_s
+        self.promise_handler_live_count = self.promise_handler_live_count - 1
+        if self.promise_handler_live_count <= 0:
+            self._reset_promise_handler_storage()
+            return
+        self.promise_handlers[slot] = PromiseHandlerRecord.create(-1, -1, -1, -1, "")
+        self.promise_handler_registrations[slot] = PromiseHandlerRegistration.create(-1, -1, -1, -1, -1, "")
+        self.promise_reg_prev[slot] = -1
+        self.promise_reg_next[slot] = -1
+        self.promise_handler_free_slots.push(slot)
 
     me _invoke_promise_callback(fn_id: i64, arg_vals: [JsValue]) -> JsBrowserResult<JsValue>:
         if fn_id < 0 or fn_id >= self.functions.len():
@@ -407,49 +468,7 @@ impl JsInterpreter:
             return Ok(self._co_resume_native(fn_id, native_id, arg_vals))
         if native_id != 0:
             return Ok(self._dispatch_native_with_fn(native_id, fn_id, JsValue.Undefined, arg_vals, self.global_env))
-        val js_fn = self.functions[fn_id]
-        val fn_env = self.env_stack.create_env(js_fn.closure_env)
-        var gi = 0
-        while gi < self.global_var_names.len():
-            self.env_stack.define_var(fn_env, self.global_var_names[gi], self.global_var_values[gi])
-            gi = gi + 1
-        var pi = 0
-        while pi < js_fn.params.len():
-            var pv = JsValue.Undefined
-            if pi < arg_vals.len():
-                pv = arg_vals[pi]
-            self.env_stack.define_var(fn_env, js_fn.params[pi], pv)
-            pi = pi + 1
-        if not js_fn.is_arrow and js_fn.uses_arguments:
-            self.env_stack.set_pending_args(fn_env, arg_vals)
-        self.env_stack.define_var(fn_env, "this", JsValue.Undefined)
-        val co_kind = js_coroutine_kind(js_fn.body)
-        if co_kind != JS_CO_NONE:
-            return Ok(self._co_start(co_kind, fn_id, fn_env, JsValue.Undefined))
-        val frame = CallFrame(function_name: js_fn.name, env_id: fn_env, line: 0, this_value: JsValue.Undefined)
-        self.call_stack.push(frame)
-        val saved = self.control_return
-        self.control_return = false
-        var result = JsValue.Undefined
-        var bi = 0
-        while bi < js_fn.body.len():
-            val step = self.exec_statement(js_fn.body[bi], fn_env)
-            if step.is_err():
-                self.call_stack.pop()  # the frame must not leak on Err
-                self.control_return = saved
-                self._release_call_frames(fn_env)
-                return step
-            result = step?
-            if self.control_return:
-                result = self.return_value
-                break
-            if self.control_thrown:
-                break
-            bi = bi + 1
-        self.call_stack.pop()
-        self.control_return = saved
-        self._release_call_frames(fn_env)
-        Ok(result)
+        self._invoke_function_with_this(fn_id, arg_vals, self.global_env, JsValue.Undefined)
 
     # Settle the promise derived by `then` from its reaction's outcome. A
     # rejection never adopts; a fulfilment value goes through the Promise
@@ -486,13 +505,15 @@ impl JsInterpreter:
         )
         self.set_object_property(promise_id, "__simple_value", value)
         var reactions = 0
-        var i = 0
-        while i < self.promise_handler_registrations.len():
-            val registration = self.promise_handler_registrations[i]
-            if registration.promise_id == promise_id:
-                self._enqueue_promise_task(promise_id, registration.handler_id)
-                reactions = reactions + 1
-            i = i + 1
+        if promise_id >= 0 and promise_id < self.promise_reg_heads.len():
+            var cur = self.promise_reg_heads[promise_id]
+            while cur >= 0:
+                val next_cur = self.promise_reg_next[cur]
+                val registration = self.promise_handler_registrations[cur]
+                if registration.promise_id == promise_id:
+                    self._enqueue_promise_task(promise_id, registration.handler_id)
+                    reactions = reactions + 1
+                cur = next_cur
         if rejected and reactions == 0:
             self._track_unhandled_rejection(promise_id)
 
@@ -513,16 +534,14 @@ impl JsInterpreter:
                         var on_fulfilled = -1
                         var on_rejected = -1
                         var next_promise_id = -1
-                        var hi = 0
-                        while hi < self.promise_handler_registrations.len():
-                            val registration = self.promise_handler_registrations[hi]
+                        val slot = if handler_id >= 0: handler_id % MAX_PENDING_PROMISE_HANDLERS else: -1
+                        if slot >= 0 and slot < self.promise_handler_registrations.len():
+                            val registration = self.promise_handler_registrations[slot]
                             if registration.promise_id == promise_id and registration.handler_id == handler_id:
                                 handler_kind = registration.kind
                                 on_fulfilled = registration.on_fulfilled
                                 on_rejected = registration.on_rejected
                                 next_promise_id = registration.next_promise_id
-                                hi = self.promise_handler_registrations.len()
-                            hi = hi + 1
                         self._remove_promise_handler(promise_id, handler_id)
 
                         var callback_id = -1
