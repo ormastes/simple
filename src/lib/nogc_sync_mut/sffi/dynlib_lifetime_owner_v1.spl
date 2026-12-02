@@ -4,7 +4,10 @@
 # last admitted call returns. Identities never repeat within this process.
 
 # Integer-sentinel exclusion gates use the non-generic runtime-equivalent owner.
-use std.nogc_sync_mut.concurrent.mutex.{Mutex, mutex_new, mutex_lock_gate, mutex_unlock}
+use std.nogc_sync_mut.concurrent.mutex.{Mutex, mutex_new_gate, mutex_lock_gate, mutex_unlock_gate}
+use std.nogc_sync_mut.sffi.concurrent.{
+    atomic_int_new, atomic_int_compare_exchange, atomic_int_store
+}
 
 @unsafe(reason: "releases the native library after its final admitted use", capabilities: [ffi])
 extern fn spl_dlclose(handle: i64) -> i64
@@ -29,12 +32,33 @@ fn _dynlib_lifetime_initial_v1() -> _DynlibLifetimeStateV1:
     _DynlibLifetimeStateV1(next_identity: 1u64, entries: [],
         result_identity: 0u64, result_handle: 0, result_accepted: false)
 
-# Exclusion gate only; the state stays Simple-side (same fix as
+# Lazy, thread-safe exclusion gate; the state stays Simple-side (same fix as
 # nvfs_device_identity_owner_v1): a struct protected value comes back nil
 # through the interpreter's rt_mutex value bridge, which can fault with the
-# real lock held and block every later owner call.
-var _dynlib_lifetime_gate_v1: Mutex = mutex_new(0)
+# real lock held and block every later owner call. Lazy creation avoids eager
+# module-init Mutex allocation failures in the Rust seed interpreter while
+# the atomic state machine prevents two threads from racing on first use.
+var _dynlib_lifetime_gate_init_v1: i64 = atomic_int_new(0)
+var _dynlib_lifetime_gate_v1: Mutex? = None
 var _dynlib_lifetime_state_v1: _DynlibLifetimeStateV1 = _dynlib_lifetime_initial_v1()
+
+fn _dynlib_lifetime_gate_acquire_v1() -> Mutex:
+    match _dynlib_lifetime_gate_v1:
+        case Some(active):
+            val _ = mutex_lock_gate(active)
+            active
+        case None:
+            while not atomic_int_compare_exchange(_dynlib_lifetime_gate_init_v1, 0, 1):
+                pass
+            if _dynlib_lifetime_gate_v1 == None:
+                _dynlib_lifetime_gate_v1 = Some(mutex_new_gate(0))
+            val gate = _dynlib_lifetime_gate_v1.unwrap()
+            atomic_int_store(_dynlib_lifetime_gate_init_v1, 0)
+            val _ = mutex_lock_gate(gate)
+            gate
+
+fn _dynlib_lifetime_gate_release_v1(gate: Mutex):
+    val _ = mutex_unlock_gate(gate, 0)
 
 fn _dynlib_lifetime_index_v1(state: _DynlibLifetimeStateV1, identity: u64) -> i64:
     var first = 0
@@ -50,7 +74,7 @@ fn _dynlib_lifetime_index_v1(state: _DynlibLifetimeStateV1, identity: u64) -> i6
 # Zero means no ownership was accepted. The caller must close the raw handle.
 pub(package) fn dynlib_lifetime_register_v1(handle: i64) -> u64:
     if handle <= 0: return 0u64
-    val _ = mutex_lock_gate(_dynlib_lifetime_gate_v1)
+    val _gate = _dynlib_lifetime_gate_acquire_v1()
     var state: _DynlibLifetimeStateV1 = _dynlib_lifetime_state_v1
     state.result_identity = 0u64
     if state.next_identity != 0u64 and
@@ -65,13 +89,13 @@ pub(package) fn dynlib_lifetime_register_v1(handle: i64) -> u64:
             retiring: false))
         state.result_identity = identity
     _dynlib_lifetime_state_v1 = state
-    val _ = mutex_unlock(_dynlib_lifetime_gate_v1, 0)
+    _dynlib_lifetime_gate_release_v1(_gate)
     state.result_identity
 
 # Returns the native handle only after reserving one use. Zero refuses stale
 # identities and prevents callers from resolving or invoking an unloaded map.
 pub(package) fn dynlib_lifetime_begin_v1(identity: u64) -> i64:
-    val _ = mutex_lock_gate(_dynlib_lifetime_gate_v1)
+    val _gate = _dynlib_lifetime_gate_acquire_v1()
     var state: _DynlibLifetimeStateV1 = _dynlib_lifetime_state_v1
     state.result_handle = 0
     val index = _dynlib_lifetime_index_v1(state, identity)
@@ -82,11 +106,11 @@ pub(package) fn dynlib_lifetime_begin_v1(identity: u64) -> i64:
             state.entries[index] = entry
             state.result_handle = entry.handle
     _dynlib_lifetime_state_v1 = state
-    val _ = mutex_unlock(_dynlib_lifetime_gate_v1, 0)
+    _dynlib_lifetime_gate_release_v1(_gate)
     state.result_handle
 
 pub(package) fn dynlib_lifetime_end_v1(identity: u64):
-    val _ = mutex_lock_gate(_dynlib_lifetime_gate_v1)
+    val _gate = _dynlib_lifetime_gate_acquire_v1()
     var state: _DynlibLifetimeStateV1 = _dynlib_lifetime_state_v1
     state.result_handle = 0
     val index = _dynlib_lifetime_index_v1(state, identity)
@@ -100,7 +124,7 @@ pub(package) fn dynlib_lifetime_end_v1(identity: u64):
             else:
                 state.entries[index] = entry
     _dynlib_lifetime_state_v1 = state
-    val _ = mutex_unlock(_dynlib_lifetime_gate_v1, 0)
+    _dynlib_lifetime_gate_release_v1(_gate)
     if state.result_handle > 0:
         unsafe(capabilities: [ffi]):
             spl_dlclose(state.result_handle)
@@ -108,7 +132,7 @@ pub(package) fn dynlib_lifetime_end_v1(identity: u64):
 # True only for the first live-to-retiring transition. A later close through
 # another DynLib copy cannot close the same native handle twice.
 pub(package) fn dynlib_lifetime_retire_v1(identity: u64) -> bool:
-    val _ = mutex_lock_gate(_dynlib_lifetime_gate_v1)
+    val _gate = _dynlib_lifetime_gate_acquire_v1()
     var state: _DynlibLifetimeStateV1 = _dynlib_lifetime_state_v1
     state.result_handle = 0
     state.result_accepted = false
@@ -124,19 +148,19 @@ pub(package) fn dynlib_lifetime_retire_v1(identity: u64) -> bool:
             else:
                 state.entries[index] = entry
     _dynlib_lifetime_state_v1 = state
-    val _ = mutex_unlock(_dynlib_lifetime_gate_v1, 0)
+    _dynlib_lifetime_gate_release_v1(_gate)
     if state.result_handle > 0:
         unsafe(capabilities: [ffi]):
             spl_dlclose(state.result_handle)
     state.result_accepted
 
 pub(package) fn dynlib_lifetime_live_v1(identity: u64) -> bool:
-    val _ = mutex_lock_gate(_dynlib_lifetime_gate_v1)
+    val _gate = _dynlib_lifetime_gate_acquire_v1()
     var state: _DynlibLifetimeStateV1 = _dynlib_lifetime_state_v1
     state.result_accepted = false
     val index = _dynlib_lifetime_index_v1(state, identity)
     if index >= 0 and not state.entries[index].retiring:
         state.result_accepted = true
     _dynlib_lifetime_state_v1 = state
-    val _ = mutex_unlock(_dynlib_lifetime_gate_v1, 0)
+    _dynlib_lifetime_gate_release_v1(_gate)
     state.result_accepted
