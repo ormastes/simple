@@ -1,0 +1,145 @@
+# @cover src/lib/nogc_sync_mut/js/engine/interpreter_async.spl 60%
+# @cover src/lib/nogc_sync_mut/js/engine/vm_object_store.spl 60%
+"""
+## Purpose and audience
+Pins O(1) promise-handler registration/removal, shared Promise.prototype
+methods, short-object ObjectStore dictionary bypass, and bounded handler-slot
+recycling so long Promise reaction chains run with zero whole-store scans.
+Readers: engine maintainers working on async performance and GC heap bounds.
+Category: Runtime.
+## Operator workflow
+bin/simple test test/01_unit/lib/nogc_sync_mut/js/engine/async/js_promise_chain_perf_spec.spl
+## Compatibility and limitations
+Runs purely in memory without wall-clock timing; verifies structural complexity
+invariants (scan_ops, handler array length, and shared prototype identity).
+"""
+# @manual_section: primary
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.js.engine.vm_object_store.{ObjectStore}
+use std.js.types.js_types.{JsValue}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+use std.nogc_sync_mut.js.engine.interpreter_async.*
+
+fn eval_promise_script(src: text) -> JsInterpreter:
+    val logger = JsLogger.new("js-promise-chain-perf", LogLevel.Error)
+    var interp = JsInterpreter.new(logger)
+    interp.node_compat_enabled = false
+    interp.setup_globals()
+    val parser = JsParser.new(src, logger)
+    match parser.parse_program():
+        Ok(statements):
+            val ran = interp.execute(statements)
+            expect(ran.is_ok()).to_equal(true)
+            val looped = interp.run_until_idle(10000)
+            expect(looped.is_ok()).to_equal(true)
+        Err(e):
+            expect(e.message).to_equal("")
+    interp
+
+describe "Promise reaction chain O(1) dispatch and ObjectStore short-object bypass":
+    it "shares Promise.prototype methods without own enumerable keys":
+        # @req JSASYNC-PERF-001
+        step("Check Promise.prototype.then/catch/finally identity and empty Object.keys")
+        val src = r"var p = Promise.resolve(1); var res = (Promise.prototype.then === p.then) + '|' + (Promise.prototype.catch === p.catch) + '|' + (Promise.prototype.finally === p.finally) + '|' + Object.keys(p).length;"
+        val interp = eval_promise_script(src)
+        match interp.lookup_global_value("res"):
+            Some(v): expect(js_to_string(v)).to_equal("true|true|true|0")
+            None: expect("missing res").to_equal("")
+
+    it "bypasses prop_slot_index Dict for short objects and backfills on promotion or unlisted writes":
+        # @req JSASYNC-PERF-002
+        step("Create short allocated objects, promote one past OBJ_SHORT_SLOT_LIMIT, then add an unlisted id")
+        var store = ObjectStore.create()
+        val id1 = store.alloc_object()
+        val id2 = store.alloc_object()
+        var k = 0
+        while k < 4:
+            store.append_hidden_slot(id1, "k{k}", JsValue.Number(v: k.to_f64()))
+            k = k + 1
+        store.append_hidden_slot(id2, "x0", JsValue.Number(v: 42.0))
+        store.sync_prop_slots()
+
+        expect(store.unlisted_slot_count).to_equal(0)
+        expect(store.obj_slot_counts[id1]).to_equal(4)
+        expect(store.prop_slot_index.has("{id1}:k0")).to_equal(false)
+        expect(store.prop_slot_index.has("{id2}:x0")).to_equal(false)
+        match store.get_property(id1, "k3"):
+            JsValue.Number(v): expect(v).to_equal(3.0)
+            _: expect("wrong k3").to_equal("")
+        expect(store.scan_ops).to_equal(0)
+
+        var m = 4
+        while m < 9:
+            store.append_hidden_slot(id1, "k{m}", JsValue.Number(v: m.to_f64()))
+            m = m + 1
+        store.sync_prop_slots()
+        expect(store.obj_slot_counts[id1]).to_equal(9)
+        expect(store.prop_slot_index.has("{id1}:k0")).to_equal(true)
+        expect(store.prop_slot_index.has("{id1}:k8")).to_equal(true)
+        expect(store.prop_slot_index.has("{id2}:x0")).to_equal(false)
+        match store.get_property(id1, "k8"):
+            JsValue.Number(v): expect(v).to_equal(8.0)
+            _: expect("wrong k8").to_equal("")
+        expect(store.scan_ops).to_equal(0)
+
+        store.append_slot(999, "u0", JsValue.Number(v: 7.0))
+        store.sync_prop_slots()
+        expect(store.unlisted_slot_count).to_equal(1)
+        expect(store.prop_slot_index.has("{id2}:x0")).to_equal(true)
+        match store.get_property(id2, "x0"):
+            JsValue.Number(v): expect(v).to_equal(42.0)
+            _: expect("wrong x0").to_equal("")
+        expect(store.scan_ops).to_equal(0)
+
+    it "keeps zero scan_ops on dropped keys across double array truncation and regrowth":
+        # @req JSASYNC-PERF-005
+        step("Grow array past OBJ_SHORT_SLOT_LIMIT, truncate twice across short limit, regrow, and query dropped key")
+        var store = ObjectStore.create()
+        val arr_id = store.alloc_object()
+        var idx = 0
+        while idx < 10:
+            store.append_slot(arr_id, "{idx}", JsValue.Number(v: idx.to_f64()))
+            idx = idx + 1
+        store.sync_prop_slots()
+        store.truncate_array(arr_id, 6)
+        store.truncate_array(arr_id, 3)
+        var extra = 0
+        while extra < 7:
+            store.append_slot(arr_id, "e{extra}", JsValue.Number(v: extra.to_f64()))
+            extra = extra + 1
+        store.sync_prop_slots()
+        match store.get_property(arr_id, "4"):
+            JsValue.Undefined: expect(store.scan_ops).to_equal(0)
+            _: expect("expected Undefined for truncated key 4").to_equal("")
+        expect(store.scan_ops).to_equal(0)
+
+    it "runs a 2500-step Promise.then chain with zero ObjectStore scans and empty handler storage":
+        # @req JSASYNC-PERF-003
+        step("Chain 2500 sequential Promise.then reactions and verify O(1) store and full handler release")
+        val src = r"var n = 0; function nextTick(v) { n = v; if (v < 2500) { Promise.resolve(v + 1).then(nextTick); } return v; } Promise.resolve(0).then(nextTick);"
+        val interp = eval_promise_script(src)
+        match interp.lookup_global_value("n"):
+            Some(v): expect(js_to_string(v)).to_equal("2500")
+            None: expect("missing n").to_equal("")
+        expect(interp.object_store.scan_ops).to_equal(0)
+        expect(interp.promise_handler_live_count).to_equal(0)
+        expect(interp.promise_handlers.len()).to_equal(0)
+        expect(interp.promise_handler_registrations.len()).to_equal(0)
+
+    it "recycles freed handler slots while another pending promise remains retained":
+        # @req JSASYNC-PERF-004
+        step("Retain one unsettled promise handler while draining 5000 sequential reactions past MAX_PENDING_PROMISE_HANDLERS")
+        val src = r"var hold = new Promise(function() {}); hold.then(function() {}); var hits = 0; function step(i) { hits = i; if (i < 5000) { Promise.resolve(i + 1).then(step); } return i; } Promise.resolve(1).then(step);"
+        val interp = eval_promise_script(src)
+        match interp.lookup_global_value("hits"):
+            Some(v): expect(js_to_string(v)).to_equal("5000")
+            None: expect("missing hits").to_equal("")
+        expect(interp.object_store.scan_ops).to_equal(0)
+        expect(interp.promise_handler_live_count).to_equal(1)
+        expect(interp.promise_handlers.len()).to_be_less_than(8)
+        expect(interp.promise_handler_registrations.len()).to_be_less_than(8)

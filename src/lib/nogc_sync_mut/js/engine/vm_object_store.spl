@@ -124,7 +124,6 @@ impl ObjectStore:
             if obj_id == DEAD_SLOT_OWNER:
                 i = i + 1
                 continue
-            self.prop_slot_index[_prop_slot_key(obj_id, self.prop_keys[i])] = i
             if obj_id >= 1 and obj_id < self.next_id + n:
                 while self.obj_slots_by_id.len() <= obj_id:
                     self.obj_slots_by_id.push([])
@@ -132,9 +131,36 @@ impl ObjectStore:
                 var slots: [i64] = self.obj_slots_by_id[obj_id]
                 slots.push(i)
                 self.obj_slots_by_id[obj_id] = slots
-                self.obj_slot_counts[obj_id] = self.obj_slot_counts[obj_id] + 1
+                val new_count = self.obj_slot_counts[obj_id] + 1
+                self.obj_slot_counts[obj_id] = new_count
+                if self.unlisted_slot_count > 0:
+                    self.prop_slot_index[_prop_slot_key(obj_id, self.prop_keys[i])] = i
+                elif new_count == OBJ_SHORT_SLOT_LIMIT + 1:
+                    # Promote this object into prop_slot_index once it crosses the short-object cap.
+                    var bi = 0
+                    while bi < slots.len():
+                        val bs = slots[bi]
+                        self.prop_slot_index[_prop_slot_key(obj_id, self.prop_keys[bs])] = bs
+                        bi = bi + 1
+                elif new_count > OBJ_SHORT_SLOT_LIMIT + 1:
+                    self.prop_slot_index[_prop_slot_key(obj_id, self.prop_keys[i])] = i
             else:
+                if self.unlisted_slot_count == 0:
+                    # Once any unlisted slot exists, _slot_lists_complete() turns false,
+                    # so backfill earlier short-object slots into prop_slot_index once.
+                    var prev_id = 1
+                    while prev_id < self.obj_slots_by_id.len():
+                        if self.obj_slot_counts[prev_id] > 0 and self.obj_slot_counts[prev_id] <= OBJ_SHORT_SLOT_LIMIT:
+                            val prev_slots = self.obj_slots_by_id[prev_id]
+                            var pi = 0
+                            while pi < prev_slots.len():
+                                val ps = prev_slots[pi]
+                                if self.prop_obj_ids[ps] == prev_id:
+                                    self.prop_slot_index[_prop_slot_key(prev_id, self.prop_keys[ps])] = ps
+                                pi = pi + 1
+                        prev_id = prev_id + 1
                 self.unlisted_slot_count = self.unlisted_slot_count + 1
+                self.prop_slot_index[_prop_slot_key(obj_id, self.prop_keys[i])] = i
             i = i + 1
         self.prop_slot_indexed = n
 
@@ -180,8 +206,12 @@ impl ObjectStore:
             val slot = self.prop_slot_index.get(_prop_slot_key(obj_id, key)) ?? -1
             if slot < 0:
                 return -1
-            if slot < n and self.prop_obj_ids[slot] == obj_id and self.prop_keys[slot] == key:
-                return slot
+            if slot < n:
+                val owner = self.prop_obj_ids[slot]
+                if owner == DEAD_SLOT_OWNER:
+                    return -1
+                if owner == obj_id and self.prop_keys[slot] == key:
+                    return slot
         var i = n - 1
         while i >= 0:
             self.scan_ops = self.scan_ops + 1
@@ -398,7 +428,7 @@ impl ObjectStore:
         self.prop_enumerables.push(enumerable)
         self.prop_configurables.push(true)
 
-    me get_property(obj_id: i64, key: text) -> JsValue:
+    fn get_property(obj_id: i64, key: text) -> JsValue:
         # Writes append rather than update in place (see JsInterpreter.set_object_property),
         # so a property can have multiple entries with the latest appended last. Scan from
         # the end so host-side reads observe the most recent write — matching the
@@ -439,7 +469,8 @@ impl ObjectStore:
         for s in slots:
             val idx = self.prop_keys[s].parse_int() ?? -1
             if idx >= new_len and self.prop_keys[s] == "{idx}":
-                self.prop_slot_index[_prop_slot_key(arr_id, self.prop_keys[s])] = -1
+                if slots.len() > OBJ_SHORT_SLOT_LIMIT or self.unlisted_slot_count > 0:
+                    self.prop_slot_index[_prop_slot_key(arr_id, self.prop_keys[s])] = -1
                 self.prop_obj_ids[s] = DEAD_SLOT_OWNER
                 dropped = dropped + 1
             else:
