@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,8 @@ from verify_offline_stream_install import long_path
 
 PACKAGE = "@fixture/phase4-preview"
 TARGET = "x86_64-pc-windows-msvc"
+EXPECTED_MEMBERS = {"bin/simple.exe", "share/simple/LICENSE", "share/simple/THIRD_PARTY_NOTICES.md",
+                    "metadata/package.sdn", "metadata/integrity.sdn"}
 
 
 def file_digest(path):
@@ -23,37 +26,97 @@ def file_digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def verify_installed_closure(installed_compiler, share):
+def packed_closure_inventory(packed_tar):
+    inventory = {}
+    for member in packed_tar:
+        assert member.isfile() and member.name in EXPECTED_MEMBERS and member.name not in inventory, member.name
+        digest = hashlib.sha256()
+        size = 0
+        with packed_tar.extractfile(member) as stream:
+            while chunk := stream.read(65536):
+                size += len(chunk)
+                digest.update(chunk)
+        assert size == member.size, member.name
+        inventory[member.name] = (size, digest.hexdigest())
+    assert set(inventory) == EXPECTED_MEMBERS
+    return inventory
+
+
+def verify_installed_closure(installed_compiler, inventory):
     assert installed_compiler.parent.name == "bin"
     generation = installed_compiler.parent.parent
-    expected_members = {"bin/simple.exe", "share/simple/LICENSE", "share/simple/THIRD_PARTY_NOTICES.md",
-                        "metadata/package.sdn", "metadata/integrity.sdn"}
-    actual_members = set()
+    actual_members = {}
     for path in generation.rglob("*"):
         assert not path.is_symlink(), path
         if path.is_file():
-            actual_members.add(path.relative_to(generation).as_posix())
-    assert actual_members == expected_members, (actual_members, expected_members)
-    for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
-        assert (generation / "share/simple" / name).read_bytes() == (share / name).read_bytes()
+            actual_members[path.relative_to(generation).as_posix()] = (path.stat().st_size, file_digest(path))
+    assert set(inventory) == EXPECTED_MEMBERS
+    assert actual_members == inventory, (actual_members, inventory)
+
+
+def closure_selfcheck():
+    with tempfile.TemporaryDirectory(prefix="pkg-closure-oracle-") as temporary:
+        root = Path(temporary)
+        archive = root / "fixture.tar.gz"
+        generation = root / "installed"
+        with tarfile.open(archive, "w:gz") as packed:
+            for name in sorted(EXPECTED_MEMBERS):
+                contents = name.encode("ascii")
+                member = tarfile.TarInfo(name)
+                member.size = len(contents)
+                packed.addfile(member, io.BytesIO(contents))
+                target = generation / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(contents)
+        with tarfile.open(archive, "r:gz") as packed:
+            assert packed.getmember("bin/simple.exe").isfile()
+            inventory = packed_closure_inventory(packed)
+        exe = generation / "bin/simple.exe"
+        verify_installed_closure(exe, inventory)
+
+        def refuses():
+            try:
+                verify_installed_closure(exe, inventory)
+            except AssertionError:
+                return
+            raise AssertionError("Closure oracle accepted changed installed bytes")
+
+        for name in ("metadata/package.sdn", "metadata/integrity.sdn", "share/simple/LICENSE"):
+            target = generation / name
+            original = target.read_bytes()
+            target.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+            refuses()
+            target.unlink()
+            refuses()
+            target.write_bytes(original)
+        (generation / "extra").write_bytes(b"unexpected")
+        refuses()
+    print("PASS strict closure oracle; no native compiler executed")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("client", type=Path)
-    parser.add_argument("compiler", type=Path)
-    parser.add_argument("--expected-sha256", required=True)
-    parser.add_argument("--version", required=True)
-    parser.add_argument("--compiler-abi", type=int, required=True)
-    parser.add_argument("--package-epoch", type=int, required=True)
-    parser.add_argument("--legacy-bootstrap-archive", type=Path, required=True)
+    parser.add_argument("client", type=Path, nargs="?")
+    parser.add_argument("compiler", type=Path, nargs="?")
+    parser.add_argument("--expected-sha256")
+    parser.add_argument("--version")
+    parser.add_argument("--compiler-abi", type=int)
+    parser.add_argument("--package-epoch", type=int)
+    parser.add_argument("--legacy-bootstrap-archive", type=Path)
     parser.add_argument("--temp-parent", type=Path)
     parser.add_argument("--strict-closure", action="store_true")
     parser.add_argument("--expected-client-sha256")
     parser.add_argument("--expected-legacy-sha256")
     parser.add_argument("--toolchain-version", type=Path)
     parser.add_argument("--expected-toolchain-sha256")
+    parser.add_argument("--self-check", action="store_true")
     args = parser.parse_args()
+    if args.self_check:
+        closure_selfcheck()
+        return
+    if (not args.client or not args.compiler or not args.expected_sha256 or not args.version
+            or args.compiler_abi is None or args.package_epoch is None or not args.legacy_bootstrap_archive):
+        parser.error("client, compiler, expected digest, version, compatibility epochs and notice archive are required")
     if os.name != "nt":
         parser.error("This fixture runs an exact Windows/MSVC compiler payload")
     client = args.client.resolve(strict=True)
@@ -132,8 +195,15 @@ def main():
     assert f"length: {archive.stat().st_size}".encode("ascii") in packed
     with tarfile.open(archive, "r:gz") as packed_tar:
         assert packed_tar.getmember("bin/simple.exe").mode == 0o755
-        with packed_tar.extractfile("bin/simple.exe") as stream:
-            assert hashlib.file_digest(stream, "sha256").hexdigest() == args.expected_sha256
+        if args.strict_closure:
+            inventory = packed_closure_inventory(packed_tar)
+            assert inventory["bin/simple.exe"] == (target.stat().st_size, args.expected_sha256)
+            for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+                source = share / name
+                assert inventory[f"share/simple/{name}"] == (source.stat().st_size, file_digest(source))
+        else:
+            with packed_tar.extractfile("bin/simple.exe") as stream:
+                assert hashlib.file_digest(stream, "sha256").hexdigest() == args.expected_sha256
 
     snapshot = root / "snapshot"
     # The CLI emits the canonical release sidecar on stdout.
@@ -149,7 +219,7 @@ def main():
     (installed_compiler,) = long_path(store).rglob("simple.exe")
     assert file_digest(installed_compiler) == args.expected_sha256
     if args.strict_closure:
-        verify_installed_closure(installed_compiler, share)
+        verify_installed_closure(installed_compiler, inventory)
     assert run("version", [installed_compiler, "--version"]).strip() == f"Simple v{args.version}".encode()
 
     project = root / "project"

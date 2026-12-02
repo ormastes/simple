@@ -1,6 +1,6 @@
 # package_native_closure_spec
 
-> The operator supplies independently approved compiler, package client, legacy notice archive and toolchain manifest bytes under one fixture root. The expected record itself has an independently supplied SHA-256. The existing Python fixture is an independent archive and process oracle; it invokes the real package client and the installed product with isolated stores. No network installation or artifact discovery is needed.
+> The operator supplies independently approved compiler, package client, legacy notice archive and toolchain manifest bytes under one fixture root. The expected record itself has an independently supplied SHA-256. The existing Python fixture is an independent archive and process oracle; it invokes the real package client and the installed product with isolated stores. No network installation or artifact discovery is needed. The fixtures directory excludes this suite from ordinary test discovery; selecting its exact path runs the case and enforces its prerequisites.
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
@@ -11,7 +11,7 @@
 
 # package_native_closure_spec
 
-The operator supplies independently approved compiler, package client, legacy notice archive and toolchain manifest bytes under one fixture root. The expected record itself has an independently supplied SHA-256. The existing Python fixture is an independent archive and process oracle; it invokes the real package client and the installed product with isolated stores. No network installation or artifact discovery is needed.
+The operator supplies independently approved compiler, package client, legacy notice archive and toolchain manifest bytes under one fixture root. The expected record itself has an independently supplied SHA-256. The existing Python fixture is an independent archive and process oracle; it invokes the real package client and the installed product with isolated stores. No network installation or artifact discovery is needed. The fixtures directory excludes this suite from ordinary test discovery; selecting its exact path runs the case and enforces its prerequisites.
 
 ## At a Glance
 
@@ -23,7 +23,7 @@ The operator supplies independently approved compiler, package client, legacy no
 | Plan | doc/03_plan/sys_test/package_native_closure.md |
 | Design | doc/05_design/infra/simple_registry_package_distribution.md |
 | Research | N/A |
-| Source | `test/03_system/app/pkg/feature/package_native_closure_spec.spl` |
+| Source | `test/03_system/app/pkg/feature/fixtures/package_native_closure_spec.spl` |
 | Updated | 2026-12-02 |
 | Generator | `simple spipe-docgen` (Simple) |
 
@@ -35,6 +35,8 @@ record itself has an independently supplied SHA-256. The existing Python
 fixture is an independent archive and process oracle; it invokes the real
 package client and the installed product with isolated stores. No network
 installation or artifact discovery is needed.
+The fixtures directory excludes this suite from ordinary test discovery;
+selecting its exact path runs the case and enforces its prerequisites.
 
 ## Examples
 
@@ -55,7 +57,7 @@ runner. Missing inputs, hash mismatch and unsuccessful execution are errors.
 
 - Read the digest-approved fixture record containing every native input identity
 - Create an isolated scratch root and select the explicit approved oracle executable
-- Pack and install the signed native fixture with the real package client, verify all installed members, and execute version and Hello
+- Pack and install the signed native fixture with the real package client, verify every installed member length and digest against the archive, and execute version and Hello
    - Exec capture: after_step
    - Evidence: execution result verified by 2 expected checks
    - Expected: run.limit_exceeded is false
@@ -104,7 +106,7 @@ val arguments = match native_closure_arguments(repository, fixture, scratch, rec
     case Err(reason):
         fail(reason)
         return
-step("Pack and install the signed native fixture with the real package client, verify all installed members, and execute version and Hello")
+step("Pack and install the signed native fixture with the real package client, verify every installed member length and digest against the archive, and execute version and Hello")
 val run = match process_run_bounded_environment_v1(oracle, arguments, native_closure_environment(), 3300000, 65536):
     case Ok(value): value
     case Err(reason):
