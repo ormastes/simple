@@ -220,12 +220,25 @@ impl HirLowering:
             return declared
         transported
 
+    # Declared type of `field_name` on a resolved struct/class symbol (`owner_raw`).
+    # Reads only the module-qualified `module.Name` key of struct_field_types_by_name
+    # so construction-site bare-name array rewrites never leak back.
+    fn binding_declared_field_type(owner_raw: i64, field_name: text, span: Span) -> HirType:
+        val unknown = HirType(kind: HirTypeKind.Error, span: span)
+        if owner_raw < 0:
+            return unknown
+        if val owner = self.symbols.get_symbol_raw(owner_raw):
+            if owner.kind != SymbolKind.Struct and owner.kind != SymbolKind.Class:
+                return unknown
+            if val owner_module = owner.defining_module:
+                val canonical_name: text = owner_module + "." + owner.name
+                if self.struct_field_types_by_name.has(canonical_name):
+                    val canonical_fields = self.struct_field_types_by_name[canonical_name]
+                    if canonical_fields.has(field_name): return canonical_fields[field_name]
+        unknown
+
     # Declared type of `base.field` when `base` is a binding typed
-    # Named(struct). Only the module-qualified `module.Name` key of
-    # struct_field_types_by_name is read: it is written from declarations and
-    # imports only, while the bare-name key is also rewritten from
-    # construction-site array literals (try_register_local_struct_type maps a
-    # `[]` argument to `[i64]`), which would hand back a wrong but settled type.
+    # Named(struct). Delegates to binding_declared_field_type after resolving owner_raw.
     fn binding_field_type(base_kind: HirExprKind, field_name: text, span: Span) -> HirType:
         val unknown = HirType(kind: HirTypeKind.Error, span: span)
         var owner_raw: i64 = -1
@@ -242,15 +255,7 @@ impl HirLowering:
                 if struct_symbol.is_valid(): owner_raw = struct_symbol.id
         if owner_raw < 0:
             return unknown
-        if val owner = self.symbols.get_symbol_raw(owner_raw):
-            if owner.kind != SymbolKind.Struct and owner.kind != SymbolKind.Class:
-                return unknown
-            if val owner_module = owner.defining_module:
-                val canonical_name: text = owner_module + "." + owner.name
-                if self.struct_field_types_by_name.has(canonical_name):
-                    val canonical_fields = self.struct_field_types_by_name[canonical_name]
-                    if canonical_fields.has(field_name): return canonical_fields[field_name]
-        unknown
+        self.binding_declared_field_type(owner_raw, field_name, span)
 
     # Settled element type `T` of an array/slice receiver `xs` (a typed
     # binding or a declared field such as `self.items`), Error otherwise.
