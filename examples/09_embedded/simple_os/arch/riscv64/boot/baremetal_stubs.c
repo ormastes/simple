@@ -722,6 +722,27 @@ RuntimeValue rt_enum_new(RuntimeValue enum_id_rv, RuntimeValue disc_rv, RuntimeV
     return ENCODE_PTR(e);
 }
 
+RuntimeValue rt_enum_new_none(RuntimeValue enum_id_rv, RuntimeValue disc_rv, RuntimeValue payload)
+{
+    return rt_enum_new(enum_id_rv, disc_rv, payload);
+}
+
+void rt_enum_register_name(uint32_t enum_id, uint32_t discriminant, const uint8_t *name_ptr, int64_t name_len, int64_t arity)
+{
+    (void)enum_id;
+    (void)discriminant;
+    (void)name_ptr;
+    (void)name_len;
+    (void)arity;
+}
+
+RuntimeValue rt_value_not_callable(RuntimeValue callee)
+{
+    (void)callee;
+    uart_puts("[rv64-rt] error: non-callable callee\r\n");
+    return NIL_VALUE;
+}
+
 RuntimeValue rt_enum_payload(RuntimeValue value)
 {
     if (!IS_HEAP(value)) return value;
@@ -2704,6 +2725,14 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val);
 RuntimeValue rt_string_new_literal(RuntimeValue data, RuntimeValue len_val)
 {
     return rt_string_new(data, len_val);
+}
+
+/* Drop-glue string release (i64 -> i64: 1 = reclaimed, 0 = refused). The
+ * freestanding boot heap is a bump allocator so memory is not reclaimed. */
+RuntimeValue rt_string_free(RuntimeValue value)
+{
+    (void)value;
+    return 0;
 }
 
 /* Pure-Simple driver ABI adapters. Hardware ownership remains in the shared
