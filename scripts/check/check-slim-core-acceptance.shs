@@ -1,0 +1,983 @@
+#!/bin/sh
+# check-slim-core-acceptance.shs — Slim-Core CORE-01..09 & CORE-15 acceptance harness.
+#
+# Runs automated smoke and negative gates against a slim-core Release binary
+# (and optional Debug/Spy binary), writes an SDN receipt, and fails closed on
+# any Rust seed / pre-Phase-3 compiler, XRay leak in Release, missing XRay
+# symbols/sections in Debug/Spy, broken core execution/SDN/SHS/SSpec routes,
+# or missing fail-closed refusals for uninstalled optional tools and non-host
+# backends.
+#
+# Usage:
+#   sh scripts/check/check-slim-core-acceptance.shs [OPTIONS]
+#
+# Options:
+#   --compiler <path>        Release slim Simple binary (default: auto-discover)
+#   --debug-compiler <path>  Optional Debug/Spy binary to verify --xray presence
+#                            in Debug/Spy and smaller stripped Release size
+#   --root <repo-root>       Repository root (default: inferred from script location)
+#   --results-dir <dir>      Directory for logs and SDN receipt
+#                            (default: <root>/build/slim-core-acceptance)
+#   --dry-run                Validate compilers, print planned checks, write SDN receipt
+#   --selftest               Run isolated mock-compiler self-tests and exit
+#   -h, --help               Show this help text
+#
+# Verdict (last stdout line):
+#   PASS  — <passed>/<total> slim-core acceptance check(s) passed (...)   exit 0
+#   FAIL  — <failed>/<total> slim-core acceptance check(s) failed: ...     exit 1
+#   ERROR — nothing was checked (<reason>)                                 exit 2
+set -u
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P) || {
+    echo "ERROR — nothing was checked (cannot resolve script directory)"
+    exit 2
+}
+DEFAULT_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." 2>/dev/null && pwd -P) || {
+    echo "ERROR — nothing was checked (cannot resolve repo root)"
+    exit 2
+}
+
+COMPILER_ARG=""
+DEBUG_COMPILER_ARG=""
+ROOT="$DEFAULT_ROOT"
+RESULTS_DIR=""
+DRY_RUN=0
+SELFTEST=0
+
+usage() {
+    cat <<'USAGE'
+usage: sh scripts/check/check-slim-core-acceptance.shs [OPTIONS]
+
+Options:
+  --compiler <path>        Path to Release slim Simple binary
+  --debug-compiler <path>  Optional Debug/Spy Simple binary for --xray parity check
+  --root <repo-root>       Repository root (default: inferred from script location)
+  --results-dir <dir>      Directory for logs and SDN receipt
+                           (default: <root>/build/slim-core-acceptance)
+  --dry-run                Validate compilers, print planned checks, write SDN receipt
+  --selftest               Run isolated mock-compiler self-tests and exit
+  -h, --help               Show this help text
+
+Checks covered (CORE-01..09, CORE-15):
+  1. core01_version_size           --version/--help and binary byte size (stat -c%s)
+  2. core12_xray_check             Release has 0 --xray symbols/sections; optional
+                                   --debug-compiler has --xray and larger size
+  3. core02_simple_run             `simple run` core script execution
+  4. core06_passive_sdn            Passive SDN parse and malformed input rejection
+  5. core07_shs_smoke              `sh{}` block check and portable `.shs` smoke
+  6. core08_offline_sspec          Offline `simple test <fixture_spec.spl> --no-db`
+  7. core15_optional_tool_refusal  `office`/`t32` with empty SIMPLE_TOOL_DIR & filtered
+                                   PATH exits 2 with CORE-E-OPTIONAL-TOOL on stderr
+  8. core09_nonhost_backend        `compile --backend=cuda|vhdl` fails non-zero with
+                                   PLUG-E-NOTFOUND / explicit unsupported refusal
+USAGE
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --compiler)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (--compiler requires a value)"; exit 2; }
+            COMPILER_ARG=$2; shift 2 ;;
+        --compiler=*)
+            COMPILER_ARG=${1#*=}; shift ;;
+        --debug-compiler)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (--debug-compiler requires a value)"; exit 2; }
+            DEBUG_COMPILER_ARG=$2; shift 2 ;;
+        --debug-compiler=*)
+            DEBUG_COMPILER_ARG=${1#*=}; shift ;;
+        --root)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (--root requires a value)"; exit 2; }
+            ROOT=$2; shift 2 ;;
+        --root=*)
+            ROOT=${1#*=}; shift ;;
+        --results-dir)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (--results-dir requires a value)"; exit 2; }
+            RESULTS_DIR=$2; shift 2 ;;
+        --results-dir=*)
+            RESULTS_DIR=${1#*=}; shift ;;
+        --dry-run)
+            DRY_RUN=1; shift ;;
+        --selftest)
+            SELFTEST=1; shift ;;
+        -h|--help)
+            usage; exit 0 ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument '$1')"
+            usage >&2
+            exit 2 ;;
+    esac
+done
+
+sdn_escape() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\r\n' '  '
+}
+
+to_lower() {
+    printf '%s' "$1" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz'
+}
+
+canonical_file_path() {
+    _cf_in=$1
+    [ -e "$_cf_in" ] || return 1
+    _cf_dir=$(CDPATH= cd -- "$(dirname -- "$_cf_in")" 2>/dev/null && pwd -P) || return 1
+    printf '%s/%s' "$_cf_dir" "$(basename -- "$_cf_in")"
+}
+
+file_byte_size() {
+    _fbs_path=$1
+    if stat -c%s "$_fbs_path" >/dev/null 2>&1; then
+        stat -c%s "$_fbs_path"
+        return $?
+    fi
+    if stat -f%z "$_fbs_path" >/dev/null 2>&1; then
+        stat -f%z "$_fbs_path"
+        return $?
+    fi
+    wc -c < "$_fbs_path" | tr -d ' \t\r\n'
+}
+
+host_release_triples() {
+    _os=$(uname -s 2>/dev/null || echo unknown)
+    _arch=$(uname -m 2>/dev/null || echo unknown)
+    case "$_arch" in
+        amd64|x86_64) _arch=x86_64 ;;
+        arm64|aarch64) _arch=aarch64 ;;
+    esac
+    case "$_os" in
+        Linux)
+            printf '%s\n' "${_arch}-unknown-linux-gnu" "${_arch}-unknown-linux-musl" ;;
+        Darwin)
+            printf '%s\n' "${_arch}-apple-darwin" ;;
+        FreeBSD)
+            printf '%s\n' "${_arch}-unknown-freebsd" ;;
+        MINGW*|MSYS*|CYGWIN*)
+            printf '%s\n' "${_arch}-pc-windows-msvc" "${_arch}-pc-windows-gnu" "${_arch}-pc-windows-gnullvm" ;;
+        *)
+            printf '%s\n' "" ;;
+    esac
+}
+
+is_forbidden_compiler_path() {
+    _fp_lc=$(to_lower "$1")
+    case "$_fp_lc" in
+        *seed*|*/compiler_rust/target/*|*\\compiler_rust\\target\\*)
+            return 0 ;;
+        */stage1/*|*/stage2/*|*/phase1/*|*/phase2/*|*/p1/*|*/p2/*)
+            return 0 ;;
+        *\\stage1\\*|*\\stage2\\*|*\\phase1\\*|*\\phase2\\*|*\\p1\\*|*\\p2\\*)
+            return 0 ;;
+    esac
+    return 1
+}
+
+read_phase_stamp() {
+    _rps_bin=$1
+    _rps_dir=$(dirname -- "$_rps_bin")
+    _rps_parent=$(dirname -- "$_rps_dir")
+    _rps_val=""
+    if [ -r "$_rps_dir/PHASE" ]; then
+        IFS= read -r _rps_val < "$_rps_dir/PHASE" || _rps_val=""
+    elif [ -r "$_rps_parent/PHASE" ]; then
+        IFS= read -r _rps_val < "$_rps_parent/PHASE" || _rps_val=""
+    fi
+    _rps_val=$(printf '%s' "$_rps_val" | tr -cd '0-9')
+    printf '%s' "$_rps_val"
+}
+
+validate_compiler_binary() {
+    _vcb_raw=$1
+    _vcb_role=$2
+    VALIDATED_COMPILER=""
+    VALIDATED_VERSION=""
+    VALIDATED_BYTES=0
+
+    if [ -z "$_vcb_raw" ]; then
+        echo "ERROR — nothing was checked (missing $_vcb_role compiler path)"
+        return 2
+    fi
+    if is_forbidden_compiler_path "$_vcb_raw"; then
+        echo "ERROR — nothing was checked (refusing Rust seed or pre-Phase-3 $_vcb_role compiler path: $_vcb_raw)"
+        return 2
+    fi
+    if [ ! -f "$_vcb_raw" ]; then
+        echo "ERROR — nothing was checked ($_vcb_role compiler not found: $_vcb_raw)"
+        return 2
+    fi
+    if [ ! -x "$_vcb_raw" ]; then
+        echo "ERROR — nothing was checked ($_vcb_role compiler is not executable: $_vcb_raw)"
+        return 2
+    fi
+
+    _vcb_abs=$(canonical_file_path "$_vcb_raw") || {
+        echo "ERROR — nothing was checked (cannot canonicalize $_vcb_role compiler path: $_vcb_raw)"
+        return 2
+    }
+    if is_forbidden_compiler_path "$_vcb_abs"; then
+        echo "ERROR — nothing was checked (refusing Rust seed or pre-Phase-3 $_vcb_role compiler target: $_vcb_abs)"
+        return 2
+    fi
+
+    _vcb_phase=$(read_phase_stamp "$_vcb_abs")
+    if [ -n "$_vcb_phase" ] && [ "$_vcb_phase" -lt 3 ]; then
+        echo "ERROR — nothing was checked (refusing Phase $_vcb_phase $_vcb_role compiler: $_vcb_abs)"
+        return 2
+    fi
+
+    _vcb_bytes=$(file_byte_size "$_vcb_abs")
+    case "$_vcb_bytes" in
+        ''|*[!0-9]*|0)
+            echo "ERROR — nothing was checked (invalid $_vcb_role compiler byte size '$_vcb_bytes': $_vcb_abs)"
+            return 2 ;;
+    esac
+
+    _vcb_ver_out=$("$_vcb_abs" --version 2>&1)
+    _vcb_ver_rc=$?
+    if [ "$_vcb_ver_rc" -ne 0 ]; then
+        echo "ERROR — nothing was checked ($_vcb_role compiler --version failed rc=$_vcb_ver_rc: $_vcb_abs)"
+        return 2
+    fi
+    _vcb_ver_line=$(printf '%s\n' "$_vcb_ver_out" | sed -n '1p' | tr -d '\r')
+    if [ -z "$_vcb_ver_line" ]; then
+        echo "ERROR — nothing was checked ($_vcb_role compiler --version produced empty output: $_vcb_abs)"
+        return 2
+    fi
+    _vcb_ver_lc=$(to_lower "$_vcb_ver_line")
+    case "$_vcb_ver_lc" in
+        *seed*|*simple-bootstrap*)
+            echo "ERROR — nothing was checked (refusing seed/bootstrap-only $_vcb_role compiler '$_vcb_ver_line': $_vcb_abs)"
+            return 2 ;;
+    esac
+
+    VALIDATED_COMPILER=$_vcb_abs
+    VALIDATED_VERSION=$_vcb_ver_line
+    VALIDATED_BYTES=$_vcb_bytes
+    return 0
+}
+
+resolve_release_compiler() {
+    _rrc_root=$1
+    if [ -n "$COMPILER_ARG" ]; then
+        validate_compiler_binary "$COMPILER_ARG" "release"
+        return $?
+    fi
+    if [ -n "${SIMPLE_COMPILER:-}" ]; then
+        validate_compiler_binary "$SIMPLE_COMPILER" "release"
+        return $?
+    fi
+
+    _rrc_triples=$(host_release_triples)
+    for _rrc_t in $_rrc_triples; do
+        [ -n "$_rrc_t" ] || continue
+        for _rrc_ext in "" ".exe"; do
+            _rrc_cand="$_rrc_root/bin/release/$_rrc_t/simple$_rrc_ext"
+            if [ -f "$_rrc_cand" ] && [ -x "$_rrc_cand" ]; then
+                validate_compiler_binary "$_rrc_cand" "release"
+                return $?
+            fi
+        done
+    done
+
+    for _rrc_cand in "$_rrc_root"/bin/release/*/simple "$_rrc_root"/bin/release/*/simple.exe; do
+        if [ -f "$_rrc_cand" ] && [ -x "$_rrc_cand" ]; then
+            validate_compiler_binary "$_rrc_cand" "release"
+            return $?
+        fi
+    done
+
+    echo "ERROR — nothing was checked (no Release slim Simple binary found; pass --compiler <path>)"
+    return 2
+}
+
+is_elf_binary() {
+    _ieb_magic=$(head -c 4 "$1" 2>/dev/null | od -An -c 2>/dev/null | tr -d ' \t\r\n')
+    [ "$_ieb_magic" = "177ELF" ]
+}
+
+# Inspect a binary or mock script for XRay instrumentation markers.
+# Sets XRAY_HIT_COUNT, XRAY_INSPECT_TOOL, XRAY_HIT_DETAIL.
+inspect_xray_markers() {
+    _ixm_bin=$1
+    _ixm_tmp=$2
+    XRAY_HIT_COUNT=0
+    XRAY_INSPECT_TOOL=""
+    XRAY_HIT_DETAIL=""
+
+    _ixm_hits="$_ixm_tmp/xray_hits.txt"
+    : > "$_ixm_hits"
+
+    if is_elf_binary "$_ixm_bin"; then
+        _ixm_readelf=""
+        if command -v llvm-readelf >/dev/null 2>&1; then
+            _ixm_readelf="llvm-readelf"
+        elif command -v readelf >/dev/null 2>&1; then
+            _ixm_readelf="readelf"
+        fi
+
+        _ixm_nm=""
+        if command -v llvm-nm >/dev/null 2>&1; then
+            _ixm_nm="llvm-nm"
+        elif command -v nm >/dev/null 2>&1; then
+            _ixm_nm="nm"
+        fi
+
+        if [ -n "$_ixm_readelf" ]; then
+            XRAY_INSPECT_TOOL="$_ixm_readelf"
+            "$_ixm_readelf" -S --wide "$_ixm_bin" 2>/dev/null | \
+                awk '/\]/ { for (i = 1; i <= NF; i++) if ($i ~ /xray/) print "section:" $i }' >> "$_ixm_hits"
+        fi
+        if [ -n "$_ixm_nm" ]; then
+            if [ -n "$XRAY_INSPECT_TOOL" ]; then
+                XRAY_INSPECT_TOOL="$XRAY_INSPECT_TOOL+$_ixm_nm"
+            else
+                XRAY_INSPECT_TOOL="$_ixm_nm"
+            fi
+            "$_ixm_nm" -a "$_ixm_bin" 2>/dev/null | \
+                awk '{ n = $NF; if (n ~ /^(__xray_|__simple_xray|simple_xray_)/) print "symbol:" n }' >> "$_ixm_hits"
+            "$_ixm_nm" -D "$_ixm_bin" 2>/dev/null | \
+                awk '{ n = $NF; if (n ~ /^(__xray_|__simple_xray|simple_xray_)/) print "dynsym:" n }' >> "$_ixm_hits"
+        fi
+
+        if [ -z "$_ixm_readelf" ] && [ -z "$_ixm_nm" ]; then
+            if command -v strings >/dev/null 2>&1; then
+                XRAY_INSPECT_TOOL="strings"
+                strings "$_ixm_bin" 2>/dev/null | \
+                    grep -E '(xray_instr_map|\.simple_xray_map|xray_fn_idx|__xray_FunctionEntry|__xray_FunctionExit|__simple_xray_trampoline|simple_xray_native_handler)' \
+                    >> "$_ixm_hits" || true
+            else
+                echo "ERROR — nothing was checked (missing llvm-readelf/readelf, nm, and strings for ELF inspection)"
+                return 2
+            fi
+        fi
+    else
+        if command -v strings >/dev/null 2>&1; then
+            XRAY_INSPECT_TOOL="strings"
+            strings "$_ixm_bin" 2>/dev/null | \
+                grep -E '(xray_instr_map|\.simple_xray_map|xray_fn_idx|__xray_|__simple_xray|simple_xray_|--xray-instrumented)' \
+                >> "$_ixm_hits" || true
+        else
+            XRAY_INSPECT_TOOL="grep"
+            grep -aE '(xray_instr_map|\.simple_xray_map|xray_fn_idx|__xray_|__simple_xray|simple_xray_|--xray-instrumented)' "$_ixm_bin" \
+                >> "$_ixm_hits" 2>/dev/null || true
+        fi
+    fi
+
+    XRAY_HIT_COUNT=$(sort -u "$_ixm_hits" | wc -l | tr -d ' \t\r\n')
+    XRAY_HIT_DETAIL=$(sort -u "$_ixm_hits" | head -n 5 | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+    return 0
+}
+
+# Build a filtered PATH that removes any directory containing optional tool binaries
+# (`simple_office`, `simple-office`, `simple_t32`, `simple-t32`) and the compiler's own
+# directory, while keeping standard POSIX utilities when present.
+build_filtered_path() {
+    _bfp_empty=$1
+    _bfp_comp_dir=$(dirname -- "$2")
+    _bfp_out="$_bfp_empty"
+    _bfp_old_ifs=$IFS
+    IFS=:
+    for _bfp_dir in ${PATH:-}; do
+        [ -n "$_bfp_dir" ] || continue
+        [ "$_bfp_dir" = "$_bfp_comp_dir" ] && continue
+        if [ -e "$_bfp_dir/simple_office" ] || [ -e "$_bfp_dir/simple-office" ] || \
+           [ -e "$_bfp_dir/simple_t32" ] || [ -e "$_bfp_dir/simple-t32" ] || \
+           [ -e "$_bfp_dir/simple_office.exe" ] || [ -e "$_bfp_dir/simple-office.exe" ] || \
+           [ -e "$_bfp_dir/simple_t32.exe" ] || [ -e "$_bfp_dir/simple-t32.exe" ]; then
+            continue
+        fi
+        _bfp_out="$_bfp_out:$_bfp_dir"
+    done
+    IFS=$_bfp_old_ifs
+    printf '%s' "$_bfp_out"
+}
+
+run_in_root_env() {
+    _rir_root=$1
+    shift
+    if [ -n "${SIMPLE_LIB:-}" ]; then
+        (CDPATH= cd -- "$_rir_root" && "$@")
+    elif [ -d "$_rir_root/src/lib" ]; then
+        (CDPATH= cd -- "$_rir_root" && SIMPLE_LIB="$_rir_root/src" "$@")
+    else
+        (CDPATH= cd -- "$_rir_root" && "$@")
+    fi
+}
+
+run_acceptance() {
+    _ra_root=$1
+    _ra_out=$2
+    _ra_dry=$3
+
+    if [ ! -d "$_ra_root" ]; then
+        echo "ERROR — nothing was checked (root directory does not exist: $_ra_root)"
+        return 2
+    fi
+    _ra_root=$(CDPATH= cd -- "$_ra_root" && pwd -P) || {
+        echo "ERROR — nothing was checked (cannot resolve root directory: $_ra_root)"
+        return 2
+    }
+
+    resolve_release_compiler "$_ra_root" || return 2
+    RELEASE_COMPILER=$VALIDATED_COMPILER
+    RELEASE_VERSION=$VALIDATED_VERSION
+    RELEASE_BYTES=$VALIDATED_BYTES
+
+    DEBUG_COMPILER=""
+    DEBUG_VERSION=""
+    DEBUG_BYTES=0
+    if [ -n "$DEBUG_COMPILER_ARG" ]; then
+        validate_compiler_binary "$DEBUG_COMPILER_ARG" "debug" || return 2
+        DEBUG_COMPILER=$VALIDATED_COMPILER
+        DEBUG_VERSION=$VALIDATED_VERSION
+        DEBUG_BYTES=$VALIDATED_BYTES
+    fi
+
+    mkdir -p "$_ra_out" || {
+        echo "ERROR — nothing was checked (cannot create results directory: $_ra_out)"
+        return 2
+    }
+    _ra_out=$(CDPATH= cd -- "$_ra_out" && pwd -P) || {
+        echo "ERROR — nothing was checked (cannot resolve results directory: $_ra_out)"
+        return 2
+    }
+
+    _ra_work=$(mktemp -d "${TMPDIR:-/tmp}/slim-core-accept.XXXXXX") || {
+        echo "ERROR — nothing was checked (cannot create scratch directory)"
+        return 2
+    }
+    trap 'rm -rf "$_ra_work"' EXIT INT TERM
+
+    mkdir -p "$_ra_work/empty_bin"
+    _ra_filtered_path=$(build_filtered_path "$_ra_work/empty_bin" "$RELEASE_COMPILER")
+
+    # Prepare isolated inline/fixture inputs inside $_ra_work.
+    cat > "$_ra_work/core_run_smoke.spl" <<'EOF'
+fn main() -> i64:
+    val xs = [1, 2, 3, 4]
+    var total = 0
+    for x in xs:
+        total = total + x
+    if total != 10:
+        return 1
+    print "SLIM_CORE_RUN_OK"
+    0
+EOF
+
+    cat > "$_ra_work/core_sdn_smoke.spl" <<'EOF'
+use std.common.sdn.parser.{parse}
+use std.common.sdn.value.{SdnValue}
+
+fn main() -> i64:
+    val ok_doc = "# passive sdn\nprofile: \"slim-core\"\ncount: 3\nitems: [1, 2, 3]\n"
+    match parse(ok_doc):
+        case Err(e):
+            print "SDN_ERR:{e}"
+            return 1
+        case Ok(v):
+            match v:
+                case SdnValue.Dict(fields):
+                    if fields.len() != 3:
+                        return 2
+                case _:
+                    return 3
+    val bad_doc = "broken: \"unterminated\n"
+    match parse(bad_doc):
+        case Ok(_):
+            return 4
+        case Err(_):
+            print "SLIM_CORE_SDN_OK"
+            return 0
+EOF
+
+    cat > "$_ra_work/core_shs_block.spl" <<'EOF'
+fn shs_block_smoke() -> i64:
+    val cmd = sh{ echo SLIM_CORE_SHS_BLOCK_OK | tr a-z A-Z }
+    0
+EOF
+
+    cat > "$_ra_work/core_shs_smoke.shs" <<'EOF'
+#!/bin/sh
+set -eu
+out=$(printf 'slim-core-shs\n' | tr 'a-z-' 'A-Z_')
+[ "$out" = "SLIM_CORE_SHS" ]
+printf 'SLIM_CORE_SHS_OK\n'
+EOF
+    chmod +x "$_ra_work/core_shs_smoke.shs"
+
+    if [ -f "$_ra_root/test/fixtures/phase7_coverage_probe_spec.spl" ]; then
+        _ra_spec_target="test/fixtures/phase7_coverage_probe_spec.spl"
+    else
+        cat > "$_ra_work/core_sspec_smoke_spec.spl" <<'EOF'
+use std.spec.*
+
+describe "Slim core offline SSpec smoke":
+    it "evaluates basic assertions offline":
+        expect(2 + 2).to_equal(4)
+        expect("slim-core").to_contain("slim")
+EOF
+        _ra_spec_target="$_ra_work/core_sspec_smoke_spec.spl"
+    fi
+
+    cat > "$_ra_work/backend_probe.spl" <<'EOF'
+fn main() -> i64:
+    0
+EOF
+
+    _ra_rows="$_ra_work/rows.sdn"
+    : > "$_ra_rows"
+
+    _ra_total=0
+    _ra_passed=0
+    _ra_failed=0
+    _ra_failed_list=""
+    _ra_xray_rel_cnt=0
+    _ra_xray_dbg_cnt=0
+    _ra_dry_bool=false
+    [ "$_ra_dry" -eq 1 ] && _ra_dry_bool=true
+
+    record_check() {
+        _rc_id=$1
+        _rc_gate=$2
+        _rc_st=$3
+        _rc_code=$4
+        _rc_dur=$5
+        _rc_det=$6
+        _ra_total=$((_ra_total + 1))
+        if [ "$_rc_st" = "pass" ] || [ "$_rc_st" = "dry-run" ]; then
+            _ra_passed=$((_ra_passed + 1))
+        else
+            _ra_failed=$((_ra_failed + 1))
+            _ra_failed_list="$_ra_failed_list $_rc_id"
+        fi
+        _rc_det_e=$(sdn_escape "$_rc_det")
+        printf '    %s, %s, %s, %s, %s, "%s"\n' \
+            "$_rc_id" "$_rc_gate" "$_rc_st" "$_rc_code" "$_rc_dur" "$_rc_det_e" >> "$_ra_rows"
+    }
+
+    if [ "$_ra_dry" -eq 1 ]; then
+        printf '[dry-run] release=%s (%s bytes, version=%s)\n' "$RELEASE_COMPILER" "$RELEASE_BYTES" "$RELEASE_VERSION"
+        [ -n "$DEBUG_COMPILER" ] && printf '[dry-run] debug=%s (%s bytes, version=%s)\n' "$DEBUG_COMPILER" "$DEBUG_BYTES" "$DEBUG_VERSION"
+        record_check "core01_version_size" "CORE-01" "dry-run" 0 0 "bytes=$RELEASE_BYTES version=$RELEASE_VERSION"
+        record_check "core12_xray_check" "CORE-12" "dry-run" 0 0 "release=$RELEASE_COMPILER debug=${DEBUG_COMPILER:-none}"
+        record_check "core02_simple_run" "CORE-02" "dry-run" 0 0 "$RELEASE_COMPILER run $_ra_work/core_run_smoke.spl"
+        record_check "core06_passive_sdn" "CORE-06" "dry-run" 0 0 "$RELEASE_COMPILER run $_ra_work/core_sdn_smoke.spl"
+        record_check "core07_shs_smoke" "CORE-07" "dry-run" 0 0 "$RELEASE_COMPILER check $_ra_work/core_shs_block.spl + .shs"
+        record_check "core08_offline_sspec" "CORE-08" "dry-run" 0 0 "$RELEASE_COMPILER test $_ra_spec_target --no-db --mode=interpreter"
+        record_check "core15_optional_tool_refusal" "CORE-15" "dry-run" 0 0 "SIMPLE_TOOL_DIR='' $RELEASE_COMPILER office|t32 -> rc=2 + CORE-E-OPTIONAL-TOOL"
+        record_check "core09_nonhost_backend" "CORE-09" "dry-run" 0 0 "$RELEASE_COMPILER compile --backend=cuda|vhdl -> PLUG-E-NOTFOUND"
+    else
+        # 1. CORE-01: --version, --help, stat -c%s byte size
+        _t0=$(date +%s 2>/dev/null || echo 0)
+        _c1_log="$_ra_out/core01_version_size.log"
+        "$RELEASE_COMPILER" --help >"$_c1_log" 2>&1
+        _c1_rc=$?
+        _t1=$(date +%s 2>/dev/null || echo 0)
+        _dur=$((_t1 - _t0)); [ "$_dur" -ge 0 ] || _dur=0
+        if [ "$_c1_rc" -eq 0 ] && [ "$RELEASE_BYTES" -gt 0 ]; then
+            record_check "core01_version_size" "CORE-01" "pass" 0 "$_dur" "bytes=$RELEASE_BYTES version=$RELEASE_VERSION"
+        else
+            record_check "core01_version_size" "CORE-01" "fail" "$_c1_rc" "$_dur" "help_rc=$_c1_rc bytes=$RELEASE_BYTES"
+        fi
+
+        # 2. CORE-12: Release has 0 xray markers; optional Debug/Spy has >0 xray markers and larger size
+        _t0=$(date +%s 2>/dev/null || echo 0)
+        _c2_log="$_ra_out/core12_xray_check.log"
+        inspect_xray_markers "$RELEASE_COMPILER" "$_ra_work" || return 2
+        _ra_xray_rel_cnt=$XRAY_HIT_COUNT
+        _c2_rel_tool=$XRAY_INSPECT_TOOL
+        _c2_rel_det=$XRAY_HIT_DETAIL
+        _c2_st="pass"
+        _c2_rc=0
+        _c2_msg="release_xray=$_ra_xray_rel_cnt tool=$_c2_rel_tool bytes=$RELEASE_BYTES"
+        if [ "$_ra_xray_rel_cnt" -ne 0 ]; then
+            _c2_st="fail"
+            _c2_rc=1
+            _c2_msg="release_xray_leak=$_ra_xray_rel_cnt tool=$_c2_rel_tool hits=$_c2_rel_det"
+        elif [ -n "$DEBUG_COMPILER" ]; then
+            inspect_xray_markers "$DEBUG_COMPILER" "$_ra_work" || return 2
+            _ra_xray_dbg_cnt=$XRAY_HIT_COUNT
+            _c2_dbg_tool=$XRAY_INSPECT_TOOL
+            _c2_dbg_det=$XRAY_HIT_DETAIL
+            if [ "$_ra_xray_dbg_cnt" -eq 0 ]; then
+                _c2_st="fail"
+                _c2_rc=1
+                _c2_msg="debug_xray_missing=0 tool=$_c2_dbg_tool"
+            elif [ "$RELEASE_BYTES" -ge "$DEBUG_BYTES" ]; then
+                _c2_st="fail"
+                _c2_rc=1
+                _c2_msg="release_not_smaller release_bytes=$RELEASE_BYTES debug_bytes=$DEBUG_BYTES"
+            else
+                _c2_msg="release_xray=0 debug_xray=$_ra_xray_dbg_cnt release_bytes=$RELEASE_BYTES debug_bytes=$DEBUG_BYTES tool=$_c2_dbg_tool"
+            fi
+        fi
+        printf '%s\n' "$_c2_msg" > "$_c2_log"
+        _t1=$(date +%s 2>/dev/null || echo 0)
+        _dur=$((_t1 - _t0)); [ "$_dur" -ge 0 ] || _dur=0
+        record_check "core12_xray_check" "CORE-12" "$_c2_st" "$_c2_rc" "$_dur" "$_c2_msg"
+
+        # 3. CORE-02: simple run core script
+        _t0=$(date +%s 2>/dev/null || echo 0)
+        _c3_log="$_ra_out/core02_simple_run.log"
+        run_in_root_env "$_ra_root" "$RELEASE_COMPILER" run "$_ra_work/core_run_smoke.spl" >"$_c3_log" 2>&1
+        _c3_rc=$?
+        _t1=$(date +%s 2>/dev/null || echo 0)
+        _dur=$((_t1 - _t0)); [ "$_dur" -ge 0 ] || _dur=0
+        if [ "$_c3_rc" -eq 0 ] && grep -Fq "SLIM_CORE_RUN_OK" "$_c3_log"; then
+            record_check "core02_simple_run" "CORE-02" "pass" 0 "$_dur" "SLIM_CORE_RUN_OK"
+        else
+            record_check "core02_simple_run" "CORE-02" "fail" "$_c3_rc" "$_dur" "rc=$_c3_rc missing SLIM_CORE_RUN_OK"
+        fi
+
+        # 4. CORE-06: passive SDN parse & malformed rejection
+        _t0=$(date +%s 2>/dev/null || echo 0)
+        _c4_log="$_ra_out/core06_passive_sdn.log"
+        run_in_root_env "$_ra_root" "$RELEASE_COMPILER" run "$_ra_work/core_sdn_smoke.spl" >"$_c4_log" 2>&1
+        _c4_rc=$?
+        _t1=$(date +%s 2>/dev/null || echo 0)
+        _dur=$((_t1 - _t0)); [ "$_dur" -ge 0 ] || _dur=0
+        if [ "$_c4_rc" -eq 0 ] && grep -Fq "SLIM_CORE_SDN_OK" "$_c4_log"; then
+            record_check "core06_passive_sdn" "CORE-06" "pass" 0 "$_dur" "SLIM_CORE_SDN_OK"
+        else
+            record_check "core06_passive_sdn" "CORE-06" "fail" "$_c4_rc" "$_dur" "rc=$_c4_rc missing SLIM_CORE_SDN_OK"
+        fi
+
+        # 5. CORE-07: SHS shell check (sh{} block + .shs smoke)
+        _t0=$(date +%s 2>/dev/null || echo 0)
+        _c5_log="$_ra_out/core07_shs_smoke.log"
+        run_in_root_env "$_ra_root" "$RELEASE_COMPILER" check "$_ra_work/core_shs_block.spl" >"$_c5_log" 2>&1
+        _c5a_rc=$?
+        sh -n "$_ra_work/core_shs_smoke.shs" >>"$_c5_log" 2>&1
+        _c5b_rc=$?
+        sh "$_ra_work/core_shs_smoke.shs" >>"$_c5_log" 2>&1
+        _c5c_rc=$?
+        _t1=$(date +%s 2>/dev/null || echo 0)
+        _dur=$((_t1 - _t0)); [ "$_dur" -ge 0 ] || _dur=0
+        if [ "$_c5a_rc" -eq 0 ] && [ "$_c5b_rc" -eq 0 ] && [ "$_c5c_rc" -eq 0 ] && grep -Fq "SLIM_CORE_SHS_OK" "$_c5_log"; then
+            record_check "core07_shs_smoke" "CORE-07" "pass" 0 "$_dur" "sh{} check + .shs smoke OK"
+        else
+            _c5_rc=$_c5a_rc
+            [ "$_c5_rc" -eq 0 ] && _c5_rc=$_c5b_rc
+            [ "$_c5_rc" -eq 0 ] && _c5_rc=$_c5c_rc
+            record_check "core07_shs_smoke" "CORE-07" "fail" "$_c5_rc" "$_dur" "sh_check_rc=$_c5a_rc shs_syntax_rc=$_c5b_rc shs_exec_rc=$_c5c_rc"
+        fi
+
+        # 6. CORE-08: offline SSpec run
+        _t0=$(date +%s 2>/dev/null || echo 0)
+        _c6_log="$_ra_out/core08_offline_sspec.log"
+        run_in_root_env "$_ra_root" "$RELEASE_COMPILER" test "$_ra_spec_target" --no-db --mode=interpreter >"$_c6_log" 2>&1
+        _c6_rc=$?
+        _t1=$(date +%s 2>/dev/null || echo 0)
+        _dur=$((_t1 - _t0)); [ "$_dur" -ge 0 ] || _dur=0
+        if [ "$_c6_rc" -eq 0 ]; then
+            record_check "core08_offline_sspec" "CORE-08" "pass" 0 "$_dur" "spec=$_ra_spec_target"
+        else
+            record_check "core08_offline_sspec" "CORE-08" "fail" "$_c6_rc" "$_dur" "spec=$_ra_spec_target rc=$_c6_rc"
+        fi
+
+        # 7. CORE-15: uninstalled optional tool negative test (office & t32 -> rc=2 + CORE-E-OPTIONAL-TOOL on stderr)
+        _t0=$(date +%s 2>/dev/null || echo 0)
+        _c7_out="$_ra_out/core15_optional_tool.out"
+        _c7_err="$_ra_out/core15_optional_tool.err"
+        : > "$_c7_out"
+        : > "$_c7_err"
+        _c7_st="pass"
+        _c7_bad_rc=0
+        _c7_msg=""
+        for _c7_cmd in office t32; do
+            _c7_one_err="$_ra_work/opt_${_c7_cmd}.err"
+            env SIMPLE_TOOL_DIR="" PATH="$_ra_filtered_path" "$RELEASE_COMPILER" "$_c7_cmd" --help >>"$_c7_out" 2>"$_c7_one_err"
+            _c7_rc=$?
+            cat "$_c7_one_err" >> "$_c7_err"
+            if [ "$_c7_rc" -ne 2 ]; then
+                _c7_st="fail"
+                _c7_bad_rc=$_c7_rc
+                _c7_msg="${_c7_msg}${_c7_cmd}:rc=$_c7_rc(expected_2) "
+            elif ! grep -Fq "CORE-E-OPTIONAL-TOOL" "$_c7_one_err"; then
+                _c7_st="fail"
+                _c7_bad_rc=1
+                _c7_msg="${_c7_msg}${_c7_cmd}:missing_CORE-E-OPTIONAL-TOOL_on_stderr "
+            fi
+        done
+        _t1=$(date +%s 2>/dev/null || echo 0)
+        _dur=$((_t1 - _t0)); [ "$_dur" -ge 0 ] || _dur=0
+        if [ "$_c7_st" = "pass" ]; then
+            record_check "core15_optional_tool_refusal" "CORE-15" "pass" 0 "$_dur" "office,t32 rc=2 + CORE-E-OPTIONAL-TOOL"
+        else
+            record_check "core15_optional_tool_refusal" "CORE-15" "fail" "$_c7_bad_rc" "$_dur" "$_c7_msg"
+        fi
+
+        # 8. CORE-09: uninstalled non-host backend negative test (--backend=cuda / vhdl)
+        _t0=$(date +%s 2>/dev/null || echo 0)
+        _c8_log="$_ra_out/core09_nonhost_backend.log"
+        : > "$_c8_log"
+        _c8_st="pass"
+        _c8_bad_rc=0
+        _c8_msg=""
+        for _c8_be in cuda vhdl; do
+            _c8_one="$_ra_work/be_${_c8_be}.log"
+            run_in_root_env "$_ra_root" env SIMPLE_TOOL_DIR="" "$RELEASE_COMPILER" compile \
+                "$_ra_work/backend_probe.spl" "--backend=$_c8_be" -o "$_ra_work/backend_${_c8_be}.out" >"$_c8_one" 2>&1
+            _c8_rc=$?
+            cat "$_c8_one" >> "$_c8_log"
+            if [ "$_c8_rc" -eq 0 ]; then
+                _c8_st="fail"
+                _c8_bad_rc=1
+                _c8_msg="${_c8_msg}${_c8_be}:unexpected_rc_0 "
+            elif ! grep -Eqi '(PLUG-E-NOTFOUND|PLUG-E-UNSUPPORTED|unsupported.*backend|not built into|not linked)' "$_c8_one"; then
+                _c8_st="fail"
+                _c8_bad_rc=$_c8_rc
+                _c8_msg="${_c8_msg}${_c8_be}:missing_refusal_diagnostic "
+            fi
+        done
+        _t1=$(date +%s 2>/dev/null || echo 0)
+        _dur=$((_t1 - _t0)); [ "$_dur" -ge 0 ] || _dur=0
+        if [ "$_c8_st" = "pass" ]; then
+            record_check "core09_nonhost_backend" "CORE-09" "pass" 0 "$_dur" "cuda,vhdl fail-closed with PLUG-E-NOTFOUND/refusal"
+        else
+            record_check "core09_nonhost_backend" "CORE-09" "fail" "$_c8_bad_rc" "$_dur" "$_c8_msg"
+        fi
+    fi
+
+    _ra_summary_status="pass"
+    if [ "$_ra_failed" -gt 0 ]; then
+        _ra_summary_status="fail"
+    elif [ "$_ra_dry" -eq 1 ]; then
+        _ra_summary_status="dry-run"
+    fi
+
+    _ra_receipt="$_ra_out/slim-core-acceptance.sdn"
+    _ra_root_e=$(sdn_escape "$_ra_root")
+    _ra_comp_e=$(sdn_escape "$RELEASE_COMPILER")
+    _ra_ver_e=$(sdn_escape "$RELEASE_VERSION")
+    _ra_dbg_e=$(sdn_escape "$DEBUG_COMPILER")
+    {
+        cat <<EOF
+# Slim-core acceptance receipt (SDN)
+slim_core_acceptance:
+  schema: simple-slim-core-acceptance-v1
+  dry_run: $_ra_dry_bool
+  root: "$_ra_root_e"
+  compiler: "$_ra_comp_e"
+  compiler_version: "$_ra_ver_e"
+  compiler_bytes: $RELEASE_BYTES
+  debug_compiler: "$_ra_dbg_e"
+  debug_compiler_bytes: $DEBUG_BYTES
+  xray_release_markers: $_ra_xray_rel_cnt
+  xray_debug_markers: $_ra_xray_dbg_cnt
+  total_checks: $_ra_total
+  passed_checks: $_ra_passed
+  failed_checks: $_ra_failed
+  status: $_ra_summary_status
+
+slim_core_acceptance_checks |id, gate, status, exit_code, duration_s, detail|
+EOF
+        cat "$_ra_rows"
+    } > "$_ra_receipt"
+
+    rm -rf "$_ra_work"
+    trap - EXIT INT TERM
+
+    if [ "$_ra_failed" -gt 0 ]; then
+        echo "FAIL — $_ra_failed/$_ra_total slim-core acceptance check(s) failed:$_ra_failed_list (receipt: $_ra_receipt)"
+        return 1
+    fi
+    if [ "$_ra_dry" -eq 1 ]; then
+        echo "PASS — $_ra_total/$_ra_total slim-core acceptance check(s) dry-run verified (bytes=$RELEASE_BYTES, receipt: $_ra_receipt)"
+        return 0
+    fi
+    echo "PASS — $_ra_passed/$_ra_total slim-core acceptance check(s) passed (bytes=$RELEASE_BYTES, receipt: $_ra_receipt)"
+    return 0
+}
+
+run_selftest() {
+    _st_dir=$(mktemp -d "${TMPDIR:-/tmp}/slim-core-acceptance-st.XXXXXX") || {
+        echo "ERROR — nothing was checked (cannot create selftest scratch dir)"
+        exit 2
+    }
+    trap 'rm -rf "$_st_dir"' EXIT INT TERM
+
+    _st_self="$SCRIPT_DIR/$(basename -- "$0")"
+    _st_checks=0
+    _st_fails=0
+
+    st_expect_rc() {
+        _se_label=$1
+        _se_want=$2
+        shift 2
+        _st_checks=$((_st_checks + 1))
+        "$@" >"$_st_dir/last.out" 2>"$_st_dir/last.err"
+        _se_got=$?
+        if [ "$_se_got" -ne "$_se_want" ]; then
+            echo "selftest FAIL [$_se_label]: expected rc=$_se_want, got rc=$_se_got" >&2
+            sed -n '1,12p' "$_st_dir/last.out" "$_st_dir/last.err" >&2
+            _st_fails=$((_st_fails + 1))
+        fi
+    }
+
+    st_expect_grep() {
+        _sg_label=$1
+        _sg_file=$2
+        _sg_pat=$3
+        _st_checks=$((_st_checks + 1))
+        if ! grep -Fq "$_sg_pat" "$_sg_file"; then
+            echo "selftest FAIL [$_sg_label]: missing '$_sg_pat' in $_sg_file" >&2
+            sed -n '1,20p' "$_sg_file" >&2
+            _st_fails=$((_st_fails + 1))
+        fi
+    }
+
+    # Mock repo layout
+    mkdir -p "$_st_dir/repo/src/lib" "$_st_dir/repo/test/fixtures"
+    cat > "$_st_dir/repo/test/fixtures/phase7_coverage_probe_spec.spl" <<'EOF'
+use std.spec.*
+describe "Mock probe":
+    it "passes":
+        expect(1).to_equal(1)
+EOF
+
+    # Mock 1: Valid Release slim compiler (no xray, smaller size, handles all core routes)
+    mkdir -p "$_st_dir/rel_ok"
+    cat > "$_st_dir/rel_ok/simple" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+    --version) echo "simple 1.0.0-slim"; exit 0 ;;
+    --help) echo "usage: simple [command]"; exit 0 ;;
+    run)
+        case "${2:-}" in
+            *core_run_smoke*) echo "SLIM_CORE_RUN_OK"; exit 0 ;;
+            *core_sdn_smoke*) echo "SLIM_CORE_SDN_OK"; exit 0 ;;
+            *) exit 0 ;;
+        esac ;;
+    check) exit 0 ;;
+    test) echo "1 passed, 0 failed"; exit 0 ;;
+    office|t32)
+        if [ -n "${MOCK_OPT_TOOL_ERR:-}" ]; then
+            printf '%s\n' "$MOCK_OPT_TOOL_ERR" >&2
+        elif [ -z "${MOCK_OPT_TOOL_SILENT:-}" ]; then
+            printf 'CORE-E-OPTIONAL-TOOL: optional command %s is not installed\n' "$1" >&2
+        fi
+        exit "${MOCK_OPT_TOOL_RC:-2}" ;;
+    compile)
+        case "$*" in
+            *--backend=cuda*|*--backend=vhdl*)
+                if [ "${MOCK_BACKEND_ALLOW:-0}" -eq 1 ]; then
+                    exit 0
+                fi
+                printf 'PLUG-E-NOTFOUND: non-host backend is not built into the host-only binary\n' >&2
+                exit 1 ;;
+        esac
+        exit 0 ;;
+esac
+exit 0
+EOF
+    chmod +x "$_st_dir/rel_ok/simple"
+
+    # Mock 2: Valid Debug/Spy compiler (contains xray instrumentation markers and larger byte size)
+    mkdir -p "$_st_dir/dbg_ok"
+    cp "$_st_dir/rel_ok/simple" "$_st_dir/dbg_ok/simple"
+    cat >> "$_st_dir/dbg_ok/simple" <<'EOF'
+# Debug/Spy instrumentation metadata:
+# section: xray_instr_map .simple_xray_map xray_fn_idx
+# symbol: __xray_FunctionEntry __xray_FunctionExit __simple_xray_trampoline_v1
+# padding-for-debug-symbols-0123456789abcdef0123456789abcdef0123456789abcdef
+# padding-for-debug-symbols-0123456789abcdef0123456789abcdef0123456789abcdef
+# padding-for-debug-symbols-0123456789abcdef0123456789abcdef0123456789abcdef
+EOF
+    chmod +x "$_st_dir/dbg_ok/simple"
+
+    # Mock 3: Release compiler leaking --xray instrumentation markers
+    mkdir -p "$_st_dir/rel_xray_leak"
+    cp "$_st_dir/rel_ok/simple" "$_st_dir/rel_xray_leak/simple"
+    printf '# LEAK: xray_instr_map __xray_FunctionEntry\n' >> "$_st_dir/rel_xray_leak/simple"
+    chmod +x "$_st_dir/rel_xray_leak/simple"
+
+    # Mock 4: Forbidden seed compiler path
+    mkdir -p "$_st_dir/seed_dir"
+    cp "$_st_dir/rel_ok/simple" "$_st_dir/seed_dir/simple-seed"
+    chmod +x "$_st_dir/seed_dir/simple-seed"
+
+    # 1. CLI & seed validation (fail-closed rc=2)
+    st_expect_rc "unknown-flag" 2 sh "$_st_self" --bogus-flag
+    st_expect_rc "missing-compiler-val" 2 sh "$_st_self" --compiler
+    st_expect_rc "reject-seed-path" 2 sh "$_st_self" --compiler "$_st_dir/seed_dir/simple-seed" --root "$_st_dir/repo" --dry-run
+    st_expect_grep "reject-seed-msg" "$_st_dir/last.out" "refusing Rust seed"
+
+    # 2. --dry-run PASS case
+    st_expect_rc "dry-run-pass" 0 sh "$_st_self" \
+        --compiler "$_st_dir/rel_ok/simple" \
+        --debug-compiler "$_st_dir/dbg_ok/simple" \
+        --root "$_st_dir/repo" \
+        --results-dir "$_st_dir/out_dry" \
+        --dry-run
+    st_expect_grep "dry-run-verdict" "$_st_dir/last.out" "PASS"
+    st_expect_grep "dry-run-sdn-status" "$_st_dir/out_dry/slim-core-acceptance.sdn" "status: dry-run"
+    st_expect_grep "dry-run-sdn-flag" "$_st_dir/out_dry/slim-core-acceptance.sdn" "dry_run: true"
+
+    # 3. Full live PASS case (with Debug/Spy compiler)
+    st_expect_rc "live-pass-with-debug" 0 sh "$_st_self" \
+        --compiler "$_st_dir/rel_ok/simple" \
+        --debug-compiler "$_st_dir/dbg_ok/simple" \
+        --root "$_st_dir/repo" \
+        --results-dir "$_st_dir/out_pass"
+    st_expect_grep "live-pass-verdict" "$_st_dir/last.out" "PASS — 8/8"
+    st_expect_grep "live-pass-sdn-status" "$_st_dir/out_pass/slim-core-acceptance.sdn" "status: pass"
+    st_expect_grep "live-pass-sdn-xray-rel" "$_st_dir/out_pass/slim-core-acceptance.sdn" "xray_release_markers: 0"
+
+    # 4. Live PASS case without --debug-compiler
+    st_expect_rc "live-pass-release-only" 0 sh "$_st_self" \
+        --compiler "$_st_dir/rel_ok/simple" \
+        --root "$_st_dir/repo" \
+        --results-dir "$_st_dir/out_pass_rel_only"
+    st_expect_grep "live-pass-rel-only-verdict" "$_st_dir/last.out" "PASS — 8/8"
+
+    # 5. Wrong optional-tool exit code FAIL-closed (rc=1 instead of 2)
+    st_expect_rc "wrong-optional-tool-rc" 1 env MOCK_OPT_TOOL_RC=1 sh "$_st_self" \
+        --compiler "$_st_dir/rel_ok/simple" \
+        --root "$_st_dir/repo" \
+        --results-dir "$_st_dir/out_bad_tool_rc"
+    st_expect_grep "wrong-opt-rc-verdict" "$_st_dir/last.out" "FAIL"
+    st_expect_grep "wrong-opt-rc-sdn" "$_st_dir/out_bad_tool_rc/slim-core-acceptance.sdn" "core15_optional_tool_refusal, CORE-15, fail"
+
+    # 6. Optional-tool rc=2 but missing CORE-E-OPTIONAL-TOOL on stderr FAIL-closed
+    st_expect_rc "missing-optional-tool-msg" 1 env MOCK_OPT_TOOL_SILENT=1 sh "$_st_self" \
+        --compiler "$_st_dir/rel_ok/simple" \
+        --root "$_st_dir/repo" \
+        --results-dir "$_st_dir/out_bad_tool_msg"
+    st_expect_grep "missing-opt-msg-verdict" "$_st_dir/last.out" "FAIL"
+
+    # 7. --xray leak in Release FAIL-closed
+    st_expect_rc "xray-leak-in-release" 1 sh "$_st_self" \
+        --compiler "$_st_dir/rel_xray_leak/simple" \
+        --root "$_st_dir/repo" \
+        --results-dir "$_st_dir/out_xray_leak"
+    st_expect_grep "xray-leak-verdict" "$_st_dir/last.out" "FAIL"
+    st_expect_grep "xray-leak-sdn" "$_st_dir/out_xray_leak/slim-core-acceptance.sdn" "core12_xray_check, CORE-12, fail"
+
+    # 8. Non-host backend silent rc=0 FAIL-closed
+    st_expect_rc "nonhost-backend-allow-fail" 1 env MOCK_BACKEND_ALLOW=1 sh "$_st_self" \
+        --compiler "$_st_dir/rel_ok/simple" \
+        --root "$_st_dir/repo" \
+        --results-dir "$_st_dir/out_bad_backend"
+    st_expect_grep "nonhost-backend-verdict" "$_st_dir/last.out" "FAIL"
+    st_expect_grep "nonhost-backend-sdn" "$_st_dir/out_bad_backend/slim-core-acceptance.sdn" "core09_nonhost_backend, CORE-09, fail"
+
+    rm -rf "$_st_dir"
+    trap - EXIT INT TERM
+
+    if [ "$_st_fails" -gt 0 ]; then
+        echo "FAIL — check-slim-core-acceptance selftest failed ($_st_fails/$_st_checks checks failed)"
+        exit 1
+    fi
+    echo "PASS — check-slim-core-acceptance selftest verified ($_st_checks checks)"
+    exit 0
+}
+
+if [ "$SELFTEST" -eq 1 ]; then
+    run_selftest
+fi
+
+if [ -z "$RESULTS_DIR" ]; then
+    RESULTS_DIR="$ROOT/build/slim-core-acceptance"
+fi
+
+run_acceptance "$ROOT" "$RESULTS_DIR" "$DRY_RUN"
+exit $?
