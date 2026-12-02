@@ -11854,7 +11854,7 @@ int64_t rt_tls_wire_from_bytes(int64_t bytes_value) {
 }
 
 int64_t rt_array_len(SplArray* a) {
-    RtCoreArray* array = rt_core_array_ptr(a);
+    RtCoreArray* array = rt_core_array_ptr_hot(a);
     return array ? array->len : 0;
 }
 
@@ -13017,7 +13017,7 @@ static inline __attribute__((always_inline)) int64_t* rt_typed_words_slot_at(
         SplArray* a, int64_t idx, RtCoreArray** out_array) {
     RtCoreArray* array = rt_core_array_ptr_hot(a);
     if (!array) return NULL;
-    /* Readers decode BYTES before calling this, so only a writer gets here. */
+    /* Typed word writers reject byte-backed arrays. */
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) rt_typed_words_byte_write_trap();
     if (idx < 0) idx = array->len + idx;
     if (idx < 0 || idx >= array->len) return NULL;
@@ -13025,18 +13025,24 @@ static inline __attribute__((always_inline)) int64_t* rt_typed_words_slot_at(
     return &((int64_t*)array->data)[idx];
 }
 
-static int typed_words_byte_at(SplArray* a, int64_t idx, int64_t* out) {
+static inline __attribute__((always_inline)) RtCoreArray* rt_typed_words_read_at(
+        SplArray* a, int64_t idx, int64_t* value) {
     RtCoreArray* array = rt_core_array_ptr_hot(a);
-    if (!array || !(array->flags & RT_CORE_ARRAY_FLAG_BYTES)) return 0;
+    if (!array) return NULL;
     if (idx < 0) idx = array->len + idx;
-    *out = (idx < 0 || idx >= array->len) ? 0 : ((const uint8_t*)array->data)[idx];
-    return 1;
+    if (idx < 0 || idx >= array->len) return NULL;
+    if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
+        *value = ((const uint8_t*)array->data)[idx];
+    } else {
+        *value = ((const int64_t*)array->data)[idx];
+    }
+    return array;
 }
 
 static int64_t* rt_typed_words_slot_push(SplArray* a, RtCoreArray** out_array) {
     RtCoreArray* array = rt_core_array_ptr_hot(a);
     if (!array) return NULL;
-    /* Readers decode BYTES before calling this, so only a writer gets here. */
+    /* Typed word writers reject byte-backed arrays. */
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) rt_typed_words_byte_write_trap();
     /* An integer word is not a float: same type error as a generic store. */
     if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) rt_typed_f64_store_type_trap();
@@ -13046,12 +13052,10 @@ static int64_t* rt_typed_words_slot_push(SplArray* a, RtCoreArray** out_array) {
 }
 
 int64_t rt_typed_words_u32_at(SplArray* a, int64_t idx) {
-    RtCoreArray* array;
-    int64_t byte;
-    if (typed_words_byte_at(a, idx, &byte)) return byte;
-    int64_t* slot = rt_typed_words_slot_at(a, idx, &array);
-    if (!slot) return 0;
-    int64_t value = *slot;
+    int64_t value;
+    RtCoreArray* array = rt_typed_words_read_at(a, idx, &value);
+    if (!array) return 0;
+    if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) return value;
     if (!(array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED)) value = rt_core_numeric_arg(value);
     return value & 0xffffffffLL;
 }
@@ -13076,12 +13080,11 @@ int8_t rt_typed_words_u32_set(SplArray* a, int64_t idx, int64_t val) {
 }
 
 int64_t rt_typed_words_u64_at(SplArray* a, int64_t idx) {
-    RtCoreArray* array;
-    int64_t byte;
-    if (typed_words_byte_at(a, idx, &byte)) return byte;
-    int64_t* slot = rt_typed_words_slot_at(a, idx, &array);
-    if (!slot) return 0;
-    return (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) ? *slot : rt_value_as_u64(*slot);
+    int64_t value;
+    RtCoreArray* array = rt_typed_words_read_at(a, idx, &value);
+    if (!array) return 0;
+    if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) return value;
+    return (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) ? value : rt_value_as_u64(value);
 }
 
 int8_t rt_typed_words_u64_push(SplArray* a, int64_t val) {
@@ -13107,12 +13110,11 @@ int8_t rt_typed_words_u64_set(SplArray* a, int64_t idx, int64_t val) {
  * (gc_flags LAZY_WORDS) to stop leaking one heap box per store. A U64_PACKED
  * array holds raw words and is read/written as such. */
 int64_t rt_typed_words_i64_at(SplArray* a, int64_t idx) {
-    RtCoreArray* array;
-    int64_t byte;
-    if (typed_words_byte_at(a, idx, &byte)) return byte;
-    int64_t* slot = rt_typed_words_slot_at(a, idx, &array);
-    if (!slot) return 0;
-    return (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) ? *slot : rt_value_unbox_int(*slot);
+    int64_t value;
+    RtCoreArray* array = rt_typed_words_read_at(a, idx, &value);
+    if (!array) return 0;
+    if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) return value;
+    return (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) ? value : rt_value_unbox_int(value);
 }
 
 int8_t rt_typed_words_i64_push(SplArray* a, int64_t val) {
