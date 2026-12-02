@@ -11940,7 +11940,7 @@ SPL_ARRAY_OWNER_WEAK int64_t rt_array_bytes_store_checked(int64_t value, const u
 #undef SPL_ARRAY_OWNER_WEAK
 
 int64_t rt_array_get(SplArray* a, int64_t idx) {
-    RtCoreArray* array = rt_core_array_ptr(a);
+    RtCoreArray* array = rt_core_array_ptr_hot(a);
     if (!array) return 3;
     /* Native array ABI matches the Rust runtime: indices are raw i64 values. */
     if (idx < 0) idx = array->len + idx;
@@ -12079,7 +12079,7 @@ static void spl_core_store_element(RtCoreArray* array, int64_t idx, int64_t val)
 }
 
 int8_t rt_array_set(SplArray* a, int64_t idx, int64_t val) {
-    RtCoreArray* array = rt_core_array_ptr(a);
+    RtCoreArray* array = rt_core_array_ptr_hot(a);
     if (!array) return 0;
     if (idx < 0) idx = array->len + idx;
     if (idx < 0 || idx >= array->len) return 0;

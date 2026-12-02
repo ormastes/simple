@@ -124,6 +124,51 @@ static void check_cost_and_values(void) {
     rt_array_free(a[2]);
 }
 
+static void check_generic_hot_access(void) {
+    SplArray* a = rt_array_new(2);
+    CHECK(a && rt_array_push(a, rt_value_int(11)) && rt_array_push(a, rt_value_int(-9)),
+        "create a generic array");
+    SplArray* alias = (SplArray*)((uintptr_t)a & ~(uintptr_t)RT_VALUE_TAG_MASK);
+    CHECK(rt_value_unbox_int(rt_array_get(alias, 0)) == 11, "generic read through raw alias");
+    CHECK(rt_array_set(alias, -1, rt_value_int(7)), "generic set through raw alias");
+    CHECK(rt_value_unbox_int(rt_array_get(a, 1)) == 7, "tagged handle sees generic mutation");
+    CHECK(rt_array_get(a, INT64_MIN) == rt_core_nil() &&
+        rt_array_get(a, INT64_MAX) == rt_core_nil(), "extreme generic reads are refused");
+    CHECK(!rt_array_set(a, -3, rt_value_int(1)) &&
+        !rt_array_set(a, 2, rt_value_int(1)), "out-of-bounds generic stores are refused");
+    RtCoreArray* header = rt_core_array_ptr(a);
+    int64_t prior_cap = header->cap;
+    for (int64_t i = 2; i <= prior_cap; ++i) {
+        CHECK(rt_array_push(a, rt_value_int(19)), "append through capacity");
+    }
+    CHECK(rt_array_len(alias) == prior_cap + 1 && header->cap > prior_cap,
+        "growth remains visible through the cached alias");
+    CHECK(rt_value_unbox_int(rt_array_get(alias, -1)) == 19, "read after growth sees the new data");
+
+    SplArray* b = rt_byte_array_new(2);
+    CHECK(b && rt_typed_bytes_u8_push(b, 1) && rt_typed_bytes_u8_push(b, 2), "create packed bytes");
+    CHECK(rt_array_set(b, -1, rt_value_int(255)), "generic byte store");
+    CHECK(rt_array_get(b, 0) == 1 && rt_array_get(b, -1) == 255, "generic byte read is raw");
+
+    SplArray* u = rt_array_new_with_cap_u64(1);
+    CHECK(u && rt_typed_words_u64_push(u, 1), "create packed words");
+    CHECK(rt_array_set(u, 0, (int64_t)UINT64_MAX), "generic packed word store");
+    CHECK((uint64_t)rt_array_get(u, 0) == UINT64_MAX, "generic packed word read is raw");
+
+    SplArray* f = rt_array_new_with_cap_f64(1);
+    CHECK(f && rt_typed_f64_push(f, 1.5), "create packed floats");
+    CHECK(rt_value_as_float(rt_array_get(f, 0)) == 1.5, "generic packed float reads boxed value");
+    CHECK(rt_array_set(f, 0, rt_value_float(-7.5)) && rt_typed_f64_at(f, 0) == -7.5,
+        "generic packed float store decodes the boxed value");
+
+    rt_array_free(b);
+    rt_array_free(u);
+    rt_array_free(f);
+    rt_array_free(a);
+    CHECK(rt_array_get(alias, 0) == rt_core_nil() && !rt_array_set(alias, 0, rt_value_int(1)),
+        "generic access refuses a freed cached alias");
+}
+
 static void check_cached_non_array(void) {
     /* A registered header of another kind, and an array header whose len
      * exceeds cap: both are in the cache, both must be refused. */
@@ -138,6 +183,8 @@ static void check_cached_non_array(void) {
     CHECK(rt_core_is_registered_immortal_ptr(&fake), "the fake header is cached");
     CHECK(!rt_typed_words_i64_set((SplArray*)&fake, 0, 5), "a cached non-array handle is refused");
     CHECK(rt_array_len((SplArray*)&fake) == 0, "length refuses a cached non-array");
+    CHECK(rt_array_get((SplArray*)&fake, 0) == rt_core_nil() &&
+        !rt_array_set((SplArray*)&fake, 0, rt_value_int(1)), "generic access refuses a cached non-array");
     CHECK(rt_typed_words_u32_at((SplArray*)&fake, 0) == 0 &&
         rt_typed_words_u64_at((SplArray*)&fake, 0) == 0, "unsigned reads refuse a cached non-array");
     CHECK(rt_typed_words_i64_at((SplArray*)&fake, 0) == 0, "a cached non-array handle reads 0");
@@ -214,10 +261,16 @@ static void check_second_thread(void) {
     before = probes();
     CHECK(rt_array_len(a) == 8, "length reads remain correct with a second thread alive");
     CHECK(probes() > before, "multi-threaded length uses the registry");
+    before = probes();
+    CHECK(rt_core_numeric_arg(rt_array_get(a, 0)) == 2, "generic read with a second thread alive");
+    CHECK(rt_array_set(a, 0, rt_value_int(3)), "generic store with a second thread alive");
+    CHECK(probes() > before, "multi-threaded generic access uses the registry");
     atomic_store(&phase, 1);
     await_phase(2);
     CHECK(!rt_typed_words_i64_set(a, 0, 4), "an array another thread freed must be refused");
     CHECK(rt_array_len(a) == 0, "length refuses an array freed by a second thread");
+    CHECK(rt_array_get(a, 0) == rt_core_nil() && !rt_array_set(a, 0, rt_value_int(1)),
+        "generic access refuses an array freed by a second thread");
     pthread_join(thread, NULL);
 }
 
@@ -266,6 +319,7 @@ static void check_registry(void) {
 
 int main(void) {
     check_cost_and_values();
+    check_generic_hot_access();
     check_cached_non_array();
     check_flat_scalars();
     check_bytes_trap();
