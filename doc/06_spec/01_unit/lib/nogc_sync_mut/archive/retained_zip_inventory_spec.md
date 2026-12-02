@@ -1,17 +1,17 @@
 # retained_zip_inventory_spec
 
-> Read bounded metadata through a single retained handle. STORE payload ranges are inventoried only after exact central and local coverage. The scenarios exercise archive files on disk and do not authorize extraction or promotion.
+> Read bounded metadata through a single retained handle. STORE payload ranges are inventoried only after exact central and local coverage. The scenarios exercise archive files on disk, authenticate exact archive bytes, and return member SHA-256 readback evidence without authorizing extraction or promotion.
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 4 | 4 | 0 | 0 |
+| 7 | 7 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
 
 # retained_zip_inventory_spec
 
-Read bounded metadata through a single retained handle. STORE payload ranges are inventoried only after exact central and local coverage. The scenarios exercise archive files on disk and do not authorize extraction or promotion.
+Read bounded metadata through a single retained handle. STORE payload ranges are inventoried only after exact central and local coverage. The scenarios exercise archive files on disk, authenticate exact archive bytes, and return member SHA-256 readback evidence without authorizing extraction or promotion.
 
 ## At a Glance
 
@@ -31,7 +31,7 @@ Read bounded metadata through a single retained handle. STORE payload ranges are
 
 Read bounded metadata through a single retained handle. STORE payload ranges
 are inventoried only after exact central and local coverage. The scenarios
-exercise archive files on disk and do not authorize extraction or promotion.
+exercise archive files on disk, authenticate exact archive bytes, and return member SHA-256 readback evidence without authorizing extraction or promotion.
 
 ## Examples
 
@@ -235,12 +235,116 @@ expect(_verify_large(changed).unwrap_err()).to_equal("ZIP_RETAINED_PAYLOAD_CRC")
 
 </details>
 
+### Authenticated retained ZIP member readback evidence
+
+#### binds exact approved archive bytes to each binary member digest
+
+- Supply the independently calculated digest and byte count for the standard binary fixture
+- Compare each member name, byte count and independent SHA-256 vector
+   - Expected: result.len() equals `2`
+   - Expected: result[0].name equals `a.bin`
+   - Expected: result[0].size equals `3u64`
+   - Expected: result[0].sha256 equals `30839c5ca1457fbfcc1eb092105577319fe48cb01ba11aee56736d17f2d2d406`
+   - Expected: result[1].name equals `b.sha`
+   - Expected: result[1].size equals `2u64`
+   - Expected: result[1].sha256 equals `247a8d4ce5bdc3b3a5bbf4fbd392899c7b96d931553e2386b51e18373e33ef95`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 11 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Supply the independently calculated digest and byte count for the standard binary fixture")
+val digest = "99f84d0081959e7dc537427a4921f31cfd50272788331ce93d81ca6f42a303f4"
+val result = _bind(_fixture(), ["a.bin", "b.sha"], _limits(), 199u64, digest).unwrap()
+step("Compare each member name, byte count and independent SHA-256 vector")
+expect(result.len()).to_equal(2)
+expect(result[0].name).to_equal("a.bin")
+expect(result[0].size).to_equal(3u64)
+expect(result[0].sha256).to_equal("30839c5ca1457fbfcc1eb092105577319fe48cb01ba11aee56736d17f2d2d406")
+expect(result[1].name).to_equal("b.sha")
+expect(result[1].size).to_equal(2u64)
+expect(result[1].sha256).to_equal("247a8d4ce5bdc3b3a5bbf4fbd392899c7b96d931553e2386b51e18373e33ef95")
+```
+
+</details>
+
+#### authenticates a multi-chunk member and empty member without moving the retained cursor
+
+- Bind the standard large fixture with exact expansion budget and independently computed archive digest
+- Check SHA-256 covers the complete large member and exactly zero bytes for the empty member
+   - Expected: result[0].size equals `65539u64`
+   - Expected: result[0].sha256 equals `d4f9bcbd9be765d114b85ab79d16c218fb5c1e03315f689603d48eed00bff97f`
+   - Expected: result[1].size equals `0u64`
+   - Expected: result[1].sha256 equals `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 9 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Bind the standard large fixture with exact expansion budget and independently computed archive digest")
+val limits = RetainedZipLimits(max_metadata_bytes: 194u64, max_member_bytes: 65539u64, max_total_expanded_bytes: 65539u64)
+val digest = "29a6c56412d3159b3d57bc64c490da8043d04b79fdf9c3200b6947fa754c9365"
+val result = _bind(_large_fixture(), ["a.bin", "b.sha"], limits, 65733u64, digest).unwrap()
+step("Check SHA-256 covers the complete large member and exactly zero bytes for the empty member")
+expect(result[0].size).to_equal(65539u64)
+expect(result[0].sha256).to_equal("d4f9bcbd9be765d114b85ab79d16c218fb5c1e03315f689603d48eed00bff97f")
+expect(result[1].size).to_equal(0u64)
+expect(result[1].sha256).to_equal("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+```
+
+</details>
+
+#### refuses absent or mismatched archive authority and inconsistent payload CRC
+
+- Reject missing digest, different byte count and different exact member set
+   - Expected: _bind(_fixture(), ["a.bin", "b.sha"], _limits(), 199u64, "").unwrap_err() equals `ZIP_RETAINED_ARCHIVE_DIGEST_REQUIRED`
+   - Expected: _bind(_fixture(), ["a.bin", "b.sha"], _limits(), 198u64, digest).unwrap_err() equals `ZIP_RETAINED_ARCHIVE_SIZE`
+   - Expected: _bind(_fixture(), ["a.bin", "other.sha"], _limits(), 199u64, digest).unwrap_err() equals `ZIP_RETAINED_MEMBER_ALLOWLIST`
+- Reject a different valid archive digest even though all payload CRCs pass
+   - Expected: _bind(_fixture(), ["a.bin", "b.sha"], _limits(), 199u64, wrong).unwrap_err() equals `ZIP_RETAINED_ARCHIVE_DIGEST`
+- Reject a modified payload even if its exact archive SHA-256 was supplied
+   - Expected: _bind(changed, ["a.bin", "b.sha"], limits, 65733u64, changed_digest).unwrap_err() equals `ZIP_RETAINED_PAYLOAD_CRC`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 14 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Reject missing digest, different byte count and different exact member set")
+val digest = "99f84d0081959e7dc537427a4921f31cfd50272788331ce93d81ca6f42a303f4"
+expect(_bind(_fixture(), ["a.bin", "b.sha"], _limits(), 199u64, "").unwrap_err()).to_equal("ZIP_RETAINED_ARCHIVE_DIGEST_REQUIRED")
+expect(_bind(_fixture(), ["a.bin", "b.sha"], _limits(), 198u64, digest).unwrap_err()).to_equal("ZIP_RETAINED_ARCHIVE_SIZE")
+expect(_bind(_fixture(), ["a.bin", "other.sha"], _limits(), 199u64, digest).unwrap_err()).to_equal("ZIP_RETAINED_MEMBER_ALLOWLIST")
+step("Reject a different valid archive digest even though all payload CRCs pass")
+val wrong = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+expect(_bind(_fixture(), ["a.bin", "b.sha"], _limits(), 199u64, wrong).unwrap_err()).to_equal("ZIP_RETAINED_ARCHIVE_DIGEST")
+step("Reject a modified payload even if its exact archive SHA-256 was supplied")
+val limits = RetainedZipLimits(max_metadata_bytes: 194u64, max_member_bytes: 65539u64, max_total_expanded_bytes: 65539u64)
+var changed = _large_fixture()
+changed[65571] = 1u8
+val changed_digest = "f53e1586d4b19aec0873deafcff7b9af5916ce89de08e9598601f9d67bbff96a"
+expect(_bind(changed, ["a.bin", "b.sha"], limits, 65733u64, changed_digest).unwrap_err()).to_equal("ZIP_RETAINED_PAYLOAD_CRC")
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 4 |
-| Active scenarios | 4 |
+| Total scenarios | 7 |
+| Active scenarios | 7 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
