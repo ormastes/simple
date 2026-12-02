@@ -21,6 +21,13 @@ use compiler.driver.driver_admitted_epoch.{driver_admitted_epoch_active_v1,
     driver_admitted_epoch_read_v1, driver_admitted_epoch_root_v1, driver_admitted_epoch_retain_failure_v1,
     driver_admitted_epoch_normalize_v1, driver_admitted_epoch_declares_path_v1}
 use compiler.driver.driver_tldr_import_route_v1.{tldr_closure_walk_check_v1, tldr_imports_enabled_v1}
+use compiler.driver.driver_entry_closure_attribution_v1.{
+    ClosureAttributionActivationV1, ClosureAttributionReasonKindV1,
+    driver_closure_attribution_ledger_active_v1,
+    driver_closure_attribution_ledger_begin_v1,
+    driver_closure_attribution_ledger_record_resolved_v1,
+    driver_closure_attribution_ledger_take_sdn_v1
+}
 
 use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 @unsafe(reason: "bound epoch owner-check scratch to this worker", capabilities: [ffi])
@@ -2292,10 +2299,33 @@ pub fn driver_resolve_closure_import_v1(
         match tldr_closure_walk_check_v1(true, "driver_resolve_closure_import_v1"):
             case Err(msg): panic(msg)
             case Ok(_): pass
-    driver_closure_file_from_selection_v1(
+    val resolved = driver_closure_file_from_selection_v1(
         _driver_resolve_source_root_entry_import_from_v1(
             module_path, source_roots, importer_dir),
         module_path, importer_dir)
+    if driver_closure_attribution_ledger_active_v1():
+        match resolved:
+            case SourceRootResolutionV1.Found(path):
+                driver_closure_attribution_ledger_record_resolved_v1(
+                    importer_dir, path, module_path,
+                    ClosureAttributionReasonKindV1.ResolvedImport)
+            case SourceRootResolutionV1.Missing:
+                driver_closure_attribution_ledger_record_resolved_v1(
+                    importer_dir, "", module_path,
+                    ClosureAttributionReasonKindV1.ConservativeUnresolved)
+            case SourceRootResolutionV1.Ambiguous(_):
+                pass
+    resolved
+
+pub fn driver_closure_attribution_opt_in_begin_v1(
+    entry: text, composition_id: text, profile: text, host: text
+) -> ClosureAttributionActivationV1:
+    """Activate opt-in closure attribution when SIMPLE_CLOSURE_ATTRIBUTION=1."""
+    driver_closure_attribution_ledger_begin_v1(entry, composition_id, profile, host)
+
+pub fn driver_closure_attribution_opt_in_finish_sdn_v1() -> text:
+    """Drain any active opt-in closure attribution ledger as SDN ("" when disabled)."""
+    driver_closure_attribution_ledger_take_sdn_v1()
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _driver_file_natively_owns_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn _driver_file_natively_owns_v1(path: text, module_name: text) -> bool:
