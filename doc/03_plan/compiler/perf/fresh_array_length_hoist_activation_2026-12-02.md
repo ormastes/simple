@@ -21,3 +21,15 @@ Retain TODO for the actual hosted runtime/ABI authority to flow from admitted na
 ## Evidence
 
 Modern SSpec collection_fresh_array_loop_spec.spl drives the real optimizer with explicit admission, positive/zero-trip/sentinel and negative ownership/effect/ABI controls. Retained provisional Linux P1 LLVM producer compiled the exact production proof helper with minimal MIR fixture types and actual runtime; 25 structural controls (three positive transforms with four assertions each, twelve rejection cases, absent authority) passed. This is component proof, not integrated pass qualification or actual compiled loop execution evidence. Current-source SSpec and native codegen/startup measurement remain deferred until the admitted compiler is available. Evidence: C:/dev/wt-perf/remaining-fresh-array-hoist-component.txt and reproducible local driver C:/dev/wt-perf/remaining-fresh-array-hoist-component.py.
+
+## Link owner handoff after PR 13799
+
+The receiver requires a qualified defining-object SHA-256 and a final, unique binding for each of the four operations. The managed runtime snapshot pins archive content. The native linker still accepts separate input objects and selects a link engine after MIR optimization. Grouped native compilation can publish reusable objects before final linking. These paths cannot establish final bindings at optimization time.
+
+A supported production lane needs three owners:
+
+1. The native link planner identifies a sealed static executable lane and qualifies the defining object against the four-operation runtime ABI. It binds the ordered inputs, archive member selection, linker identity and resolution options to the plan. Overrideable symbols and object-only output decline admission.
+2. The native compile driver carries the plan digest into the module and object cache keys for both optimizer dispatch paths. Objects compiled under that plan stay private until validation. Cache hits must carry the identical plan digest.
+3. The final linker verifies the actual selected defining objects and non-interposable symbol bindings for all four operations before publishing the executable. Missing, duplicate, substituted or stale evidence discards the provisional output. A retry uses ordinary checked compilation with its own cache key.
+
+A production qualification needs positive final-link evidence, substitution and cache-replay rejection controls, and executable bounds/sentinel checks. Pending that evidence, ordinary compilation retains the checked path.
