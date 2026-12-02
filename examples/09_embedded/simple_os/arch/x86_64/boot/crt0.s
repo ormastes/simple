@@ -22,14 +22,19 @@
 .align 4
 
 .set MB_MAGIC, 0x1BADB002
-.set MB_FLAGS, 0x00000003
+.set MB_FLAGS, 0x00000007     /* ALIGN | MEMINFO | VIDEO_MODE (linear graphics; required by UEFI Limine multiboot1) */
 
 .global _multiboot_header
 _multiboot_header:
     .long MB_MAGIC
     .long MB_FLAGS
-    .long 0xE4524FFB          /* checksum: -(magic + flags) & 0xFFFFFFFF */
-    .long 0                   /* video mode: linear graphics */
+    .long -(MB_MAGIC + MB_FLAGS)  /* checksum: 0xE4524FF7 */
+    .long 0                   /* header_addr (unused, bit 16 = 0) */
+    .long 0                   /* load_addr (unused) */
+    .long 0                   /* load_end_addr (unused) */
+    .long 0                   /* bss_end_addr (unused) */
+    .long 0                   /* entry_addr (unused) */
+    .long 0                   /* mode_type: 0 = linear graphics */
     .long 1024                /* framebuffer width */
     .long 768                 /* framebuffer height */
     .long 32                  /* framebuffer depth */

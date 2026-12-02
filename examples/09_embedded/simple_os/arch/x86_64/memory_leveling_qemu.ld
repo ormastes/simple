@@ -12,7 +12,7 @@ SECTIONS
         *(.text)
         *(.text.*)
     }
-    _entry32 = ADDR(.text) + 28;
+    PROVIDE(_entry32 = ADDR(.text) + 48);
     _start = _entry32;
 
     .rodata ALIGN(4K) :

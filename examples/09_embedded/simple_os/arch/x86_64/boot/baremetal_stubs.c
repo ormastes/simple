@@ -1077,6 +1077,110 @@ RuntimeValue rt_raw_u64_to_string(RuntimeValue raw)
     return ENCODE_PTR(s);
 }
 
+RuntimeValue rt_raw_i64_to_string(RuntimeValue raw)
+{
+    return _int_to_string((int64_t)raw);
+}
+
+static int _is_in_baremetal_heap(uintptr_t p, size_t min_bytes)
+{
+    uintptr_t base = (uintptr_t)_heap;
+    uintptr_t end  = base + sizeof(_heap);
+    if (min_bytes > sizeof(_heap)) return 0;
+    return p >= base && p <= end - min_bytes;
+}
+
+static int _is_heap_string_val(RuntimeValue v)
+{
+    if (!IS_HEAP(v)) return 0;
+    uintptr_t p = (uintptr_t)DECODE_PTR(v);
+    if (!_is_in_baremetal_heap(p, sizeof(RuntimeString))) return 0;
+    HeapHeader *h = (HeapHeader *)p;
+    if (h->type != HEAP_STRING) return 0;
+    RuntimeString *s = (RuntimeString *)p;
+    uintptr_t end = (uintptr_t)_heap + sizeof(_heap);
+    size_t avail = (size_t)(end - (p + sizeof(RuntimeString)));
+    return s->len < avail;
+}
+
+extern char _kernel_start[];
+extern char _kernel_end[];
+
+static int _is_valid_raw_cstr_val(RuntimeValue v)
+{
+    int64_t sv = (int64_t)v;
+    /* Reject negative values and low non-pointer integers. */
+    if (sv < 0x100000LL) return 0;
+    uintptr_t p = (uintptr_t)sv;
+    uintptr_t kstart = (uintptr_t)_kernel_start;
+    uintptr_t kend = (uintptr_t)_kernel_end;
+    /* All x86_64 .rodata/.data/.bss/_heap addresses lie within [_kernel_start, _kernel_end). */
+    if (kstart < kend) {
+        if (p < kstart || p >= kend) return 0;
+    } else if (sv >= 0x100000000LL) {
+        return 0;
+    }
+    /* Do not reinterpret a tagged non-string heap object as a raw C string. */
+    if (IS_HEAP(v) && _is_in_baremetal_heap((uintptr_t)DECODE_PTR(v), sizeof(HeapHeader))) {
+        return 0;
+    }
+    return 1;
+}
+
+const char *rt_interp_cstr(RuntimeValue v)
+{
+    if (_is_heap_string_val(v)) {
+        RuntimeString *s = (RuntimeString *)DECODE_PTR(v);
+        return s->data;
+    }
+    if (!_is_valid_raw_cstr_val(v)) return (const char *)0;
+    return (const char *)(uintptr_t)v;
+}
+
+RuntimeValue rt_strcat_tagged(RuntimeValue a, RuntimeValue b)
+{
+    const char *la_ptr = "";
+    size_t la = 0;
+    if (_is_heap_string_val(a)) {
+        RuntimeString *sa = (RuntimeString *)DECODE_PTR(a);
+        la_ptr = sa->data;
+        la = (size_t)sa->len;
+    } else if (_is_valid_raw_cstr_val(a)) {
+        la_ptr = (const char *)(uintptr_t)a;
+        la = _cstr_len(la_ptr);
+    }
+
+    const char *lb_ptr = "";
+    size_t lb = 0;
+    if (_is_heap_string_val(b)) {
+        RuntimeString *sb = (RuntimeString *)DECODE_PTR(b);
+        lb_ptr = sb->data;
+        lb = (size_t)sb->len;
+    } else if (_is_valid_raw_cstr_val(b)) {
+        lb_ptr = (const char *)(uintptr_t)b;
+        lb = _cstr_len(lb_ptr);
+    }
+
+    size_t max_payload = sizeof(_heap) - sizeof(RuntimeString) - 1;
+    if (la > max_payload || lb > max_payload - la) return NIL_VALUE;
+    size_t total = la + lb;
+    RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + total + 1);
+    if (!r) return NIL_VALUE;
+    r->hdr.type = HEAP_STRING;
+    r->hdr.size = (uint32_t)(sizeof(RuntimeString) + total + 1);
+    r->len = (uint64_t)total;
+    if (la > 0) __builtin_memcpy(r->data, la_ptr, la);
+    if (lb > 0) __builtin_memcpy(r->data + la, lb_ptr, lb);
+    r->data[total] = '\0';
+    return ENCODE_PTR(r);
+}
+
+int64_t rt_string_free(RuntimeValue value)
+{
+    (void)value;
+    return 0;
+}
+
 RuntimeValue rt_value_to_string(RuntimeValue val)
 {
     /* 1. Tagged integer (BoxInt: low 3 bits = 0, TAG_INT) */
@@ -8164,7 +8268,14 @@ RuntimeValue rt_profiler_record_call(RuntimeValue a, RuntimeValue b) { (void)a;(
 RuntimeValue rt_profiler_record_return(RuntimeValue a) { (void)a; return NIL_VALUE; }
 
 RuntimeValue serial_println(RuntimeValue val) {
-    rt_print(val);
+    if (_is_heap_string_val(val)) {
+        RuntimeString *s = (RuntimeString *)DECODE_PTR(val);
+        for (uint64_t i = 0; i < s->len; i++) serial_putchar(s->data[i]);
+    } else if (_is_valid_raw_cstr_val(val)) {
+        serial_puts((const char *)(uintptr_t)val);
+    } else {
+        rt_print(val);
+    }
     serial_puts("\r\n");
     return NIL_VALUE;
 }
