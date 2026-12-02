@@ -7,6 +7,9 @@
 # Exit: 0 PASS, 1 FAIL/TIMEOUT, 2 usage/ERROR.
 set -u
 
+_css_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+. "$_css_root/scripts/lib/host.shs"
+
 json_str() {
     # JSON string literal of $1 (escapes \ " and control characters).
     printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | awk 'BEGIN { ORS = "" ; printf "\"" }
@@ -28,7 +31,7 @@ json_file() {
     fi
 }
 
-sha_of() { sha256sum < "$1" | awk '{ print $1 }'; }
+sha_of() { host_sha256_file "$1"; }
 
 check() {
     seed_in=$1 output=$2 limit=${3:-30}
@@ -36,12 +39,12 @@ check() {
         echo "ERROR — nothing was checked (seed not found: $seed_in)" >&2
         return 2
     fi
-    seed=$(cd "$(dirname "$seed_in")" && pwd -P)/$(basename "$seed_in")
-    if command -v cygpath > /dev/null 2>&1; then seed=$(cygpath -w "$seed"); fi
+    seed_posix=$(cd "$(dirname "$seed_in")" && pwd -P)/$(basename "$seed_in")
+    seed=$(host_path_native "$seed_posix" w 2>/dev/null || printf '%s' "$seed_posix")
     mkdir -p "$(dirname "$output")"
-    before=$(sha_of "$seed")
+    before=$(sha_of "$seed_posix")
     work=$(mktemp -d)
-    timeout "$limit" "$seed" --version > "$work/out" 2> "$work/err"
+    host_timeout "$limit" "$seed" --version > "$work/out" 2> "$work/err"
     code=$?
     status=FAIL
     if [ "$code" -eq 124 ]; then
@@ -55,7 +58,7 @@ check() {
             status=PASS
         fi
     fi
-    after=$(sha_of "$seed")
+    after=$(sha_of "$seed_posix")
     [ "$before" = "$after" ] || status=FAIL
     {
         printf '{\n  "schema": "simple-native-seed-startup-v1",\n'
@@ -99,15 +102,14 @@ int main(int argc, char **argv) {
   return 0;
 }
 EOF
-    ext=""
-    case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) ext=.exe ;; esac
+    ext=$(host_exe_suffix 2>/dev/null || printf '')
     "$cc" "$root/fixture.c" -o "$root/fixture$ext" || { rm -rf "$root"; echo "ERROR — fixture build failed"; return 2; }
     fails=0 n=0
     for row in "good PASS 0 0" "fail FAIL 3 1" "invalid FAIL 0 1" "hang TIMEOUT null 1"; do
         set -- $row
         name=$1 want=$2 want_code=$3 want_rc=$4
         cp "$root/fixture$ext" "$root/$name$ext"
-        limit=5; [ "$name" = hang ] && limit=0.3
+        limit=5; [ "$name" = hang ] && limit=1
         check "$root/$name$ext" "$root/$name.json" "$limit" > /dev/null
         rc=$?
         n=$((n + 1))

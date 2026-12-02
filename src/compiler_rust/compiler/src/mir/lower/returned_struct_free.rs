@@ -72,6 +72,10 @@ pub(crate) struct StructReturnReleases {
     /// The `release_locals` that hold a `Result`/`Option` from a
     /// `compute_fresh_wrapped_returns` callee (released as a wrapper).
     pub wrapped_locals: HashSet<usize>,
+    /// `release_locals` whose callee has `fresh_inner_fields` and whose every
+    /// mention is a field chain ending in a primitive scalar: the listed inner
+    /// blocks are freed with the outer one (see `compute_fresh_inner_fields`).
+    pub inner_locals: HashMap<usize, String>,
 }
 
 /// Functions whose every result is a fresh struct block of the recorded
@@ -450,6 +454,7 @@ pub(crate) fn compute_struct_return_releases(
     func: &HirFunction,
     fresh: &HashMap<String, TypeId>,
     wrapped: &HashMap<String, TypeId>,
+    inner: &HashMap<String, Vec<(usize, TypeId)>>,
 ) -> StructReturnReleases {
     let mut plan = StructReturnReleases::default();
     if fresh.is_empty() && wrapped.is_empty() {
@@ -517,6 +522,10 @@ pub(crate) fn compute_struct_return_releases(
                     plan.release_locals.insert(l);
                     if is_wrapped {
                         plan.wrapped_locals.insert(l);
+                    } else if let Some(name) = fresh_call_name(v, fresh) {
+                        if inner.contains_key(name) && mentions_are_scalar_field_reads(&func.body, l) {
+                            plan.inner_locals.insert(l, name.to_string());
+                        }
                     }
                     let mut rets = Vec::new();
                     collect_returns(&list[i + 1..], &mut rets);
@@ -598,4 +607,117 @@ fn wrapped_read_exempt(body: &[HirStmt], l: usize) -> HashSet<*const HirExpr> {
         }
     });
     out
+}
+
+/// Inner value-struct fields of a `fresh` callee's result that only the
+/// result block holds: every result leaf of every definition is a struct
+/// literal written directly as the result (never a local, so nothing in the
+/// callee can have read the inner block out), and field `i` of each is itself
+/// an inline struct literal of a value-struct type (`value_struct`, the site-F
+/// copy gate: `lower_struct_init_expr` snapshots it into a block of its own,
+/// and the literal it copies has no other holder). One level only.
+pub(crate) fn compute_fresh_inner_fields(
+    functions: &[HirFunction],
+    fresh: &HashMap<String, TypeId>,
+    value_struct: &dyn Fn(TypeId) -> bool,
+) -> HashMap<String, Vec<(usize, TypeId)>> {
+    let mut out: HashMap<String, Vec<(usize, TypeId)>> = HashMap::new();
+    let mut rejected: HashSet<String> = HashSet::new();
+    for def in functions {
+        let Some(&ret) = fresh.get(def.name.as_str()) else {
+            continue;
+        };
+        if rejected.contains(&def.name) {
+            continue;
+        }
+        let fields = return_leaves(&def.body).and_then(|leaves| {
+            let mut common: Option<Vec<(usize, TypeId)>> = None;
+            for leaf in leaves {
+                let HirExprKind::StructInit { ty, fields } = &leaf.kind else {
+                    return None;
+                };
+                if *ty != ret {
+                    return None;
+                }
+                let here: Vec<(usize, TypeId)> = fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| matches!(f.kind, HirExprKind::StructInit { ty, .. } if ty == f.ty) && value_struct(f.ty))
+                    .map(|(i, f)| (i, f.ty))
+                    .collect();
+                common = Some(match common {
+                    None => here,
+                    Some(c) => c.into_iter().filter(|x| here.contains(x)).collect(),
+                });
+            }
+            common
+        });
+        match fields {
+            Some(f) if !f.is_empty() => {
+                // Overloads under one name must all agree.
+                let entry = out.entry(def.name.clone()).or_insert_with(|| f.clone());
+                entry.retain(|x| f.contains(x));
+                if entry.is_empty() {
+                    out.remove(&def.name);
+                    rejected.insert(def.name.clone());
+                }
+            }
+            _ => {
+                out.remove(&def.name);
+                rejected.insert(def.name.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Every mention of local `l` in `body` is a field chain rooted at `l` whose
+/// value is a primitive scalar (`r.inner.v`, `r.length`): no mention hands
+/// out the inner block (`r.inner`, `r.inner.method()`, `take(r.inner)`), so
+/// freeing it with the outer block cannot dangle anything. A `Let` binding of
+/// `l` is not an expression mention.
+pub(super) fn mentions_are_scalar_field_reads(body: &[HirStmt], l: usize) -> bool {
+    fn primitive(ty: TypeId) -> bool {
+        matches!(
+            ty,
+            TypeId::BOOL
+                | TypeId::I8
+                | TypeId::I16
+                | TypeId::I32
+                | TypeId::I64
+                | TypeId::U8
+                | TypeId::U16
+                | TypeId::U32
+                | TypeId::U64
+                | TypeId::F32
+                | TypeId::F64
+        )
+    }
+    fn root_is(e: &HirExpr, l: usize) -> bool {
+        let mut base = e;
+        while let HirExprKind::FieldAccess { receiver, .. } = &base.kind {
+            base = receiver;
+        }
+        matches!(base.kind, HirExprKind::Local(i) if i == l)
+    }
+    fn ok(e: &HirExpr, l: usize) -> bool {
+        match &e.kind {
+            HirExprKind::FieldAccess { .. } if root_is(e, l) => primitive(e.ty),
+            HirExprKind::Local(i) if *i == l => false,
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                children.into_iter().all(|c| ok(c, l))
+            }
+        }
+    }
+    let mut all = true;
+    visit_lists(body, &mut |list| {
+        for stmt in list {
+            for e in stmt_direct_exprs(stmt) {
+                all &= ok(e, l);
+            }
+        }
+    });
+    all
 }

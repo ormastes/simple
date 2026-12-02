@@ -7501,3 +7501,23 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
 - **Results (px > 8 vs Chrome CPU, 4x, interim seed f43f68c218e).** overview 721 -> 651, html 981 -> 933, css-layout 1623 -> 1591, css-paint 673 -> 614, forms-media 4178 -> 4112, animation 775 -> 639, evidence 131 -> 61, tab-bar 1259 -> 1116. 1x (catalog gate, vs Chrome CPU): identical before and after on all 8 pages (overview 11, css-layout 104, forms-media 10, animation 16, others 0). Simple Vulkan is byte-identical to cpu_simd (`cmp` of the 8 PPMs).
 - **Trap: the GPU ratchet column rises.** Simple cpu vs Chrome GPU frame: overview 709 -> 765, html 981 -> 1039, css-layout 1748 -> 1806, forms-media 3836 -> 3974, animation 596 -> 824, evidence 56 -> 112, tab-bar 1000 -> 1048. Chrome's GPU raster (Ganesh) draws the same ring differently from its CPU raster, and the fix follows the CPU frame the 4x gate and the specs use. `check-chrome-gpu-three-way.shs` therefore also FAILs animation (824 > 620) and evidence (112 > 56) on top of the existing overview row; its baseline was not edited. css-paint's Chrome GPU frame failed to capture in the run (`no-gpu-frame`, the software-start trap above).
 - **Not understood / not fixed.** The model still leaves 64 px off in the 52x52 corner (the inner arc diagonal; Skia's AAA quarter-pixel y snapping lowered the model's sum from 1442 to 1223, not applied). The rule above is fitted at 4x only; at 1x/2x the fits disagreed (e.g. 1x r 12 preferred 4 quads), because the engine has no device scale in the ring painter. Pre-existing failure: `draw_ir_border_ring_tall_box_spec` fails before and after.
+
+## 2026-12-03 RenderDoc capture at device scale 4
+
+`src/app/test/renderdoc_web_page_capture.spl` now takes `PAGE_DEVICE_SCALE=k`
+(default 1), the same contract as `examples/06_io/ui/web_render_page_ppm.spl`:
+`PAGE_W`/`PAGE_H` stay CSS px, the Vulkan Engine2D frame is (W*k)x(H*k), and k>1
+renders through `simple_web_layout_render_html_pixels_engine2d_at_device_scale`
+(no second scaling path). Sizing lives in `src/app/test/renderdoc_web_frame_size.spl`,
+pinned host-independently by `test/01_unit/app/renderdoc_web_frame_size_spec.spl`
+(red: module missing; green: 900x760 at 4 -> 3600x3040).
+
+Recipe (same as the 1x steps above, plus the ICD, strict backend and scale):
+`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json VK_ADD_IMPLICIT_LAYER_PATH=$R/etc/vulkan/implicit_layer.d LD_LIBRARY_PATH=$R/lib SIMPLE_EXECUTION_MODE=interpret SIMPLE_2D_BACKEND_STRICT=1 PAGE_DEVICE_SCALE=4 RDOC_HTML_PATH=<page> $R/bin/renderdoccmd capture -d <repo> -c <out>/web -w $SIMPLE_BIN run src/app/test/renderdoc_web_page_capture.spl`
+(wrap in `systemd-run --user --scope -p MemoryMax=16G`).
+
+Measured on evidence.html (900x760 CSS, k=4): `size=3600x3040`, `backend=vulkan`,
+`pixels=10944000`, `num_captures=1`, `web_capture.rdc` 564,523 bytes (1x: 208,485),
+magic `RDOC`; `renderdoccmd convert -c xml` names Vulkan and `NVIDIA GB10`. The XML
+has no explicit 3600x3040 image extent (compute path); the frame size shows as a
+43,776,000-byte (3600*3040*4) buffer `size`/`allocationSize` (23 hits).

@@ -632,6 +632,7 @@ fn fresh_object_summary_admits_only_fresh_factories() {
         &|name| name == "ext_pt",
         &|_| true,
         &|name, pos, nargs, ty| crate::mir::lower::object_borrow::borrows(&borrows, name, pos, nargs, ty),
+        &|_, _, _| true,
     );
     for name in ["mk", "mk_local", "mk_via", "mk_rec", "mk_branch"] {
         assert!(fresh.contains_key(name), "{name} returns a fresh instance");

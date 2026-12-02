@@ -10,18 +10,18 @@
 # Usage: sh scripts/ci/prepare-mail-config-helper.shs | --selftest
 set -u
 
+_pmch_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+. "$_pmch_root/scripts/lib/host.shs"
+
 refuse() { echo "MAIL_CI_PHASE2_UNAVAILABLE: $1" >&2; exit 1; }
 
-# macOS runners ship shasum, not sha256sum / timeout (coreutils: gtimeout).
 sha_of() {
-    if command -v sha256sum > /dev/null 2>&1; then sha256sum < "$1"; else shasum -a 256 < "$1"; fi | awk '{ print $1 }'
+    host_sha256_file "$1"
 }
 
 bounded() { # bounded <seconds> <command...>
     limit=$1; shift
-    if command -v timeout > /dev/null 2>&1; then timeout "$limit" "$@"
-    elif command -v gtimeout > /dev/null 2>&1; then gtimeout "$limit" "$@"
-    else "$@"; fi
+    host_timeout "$limit" "$@"
 }
 
 fetch_https() { # fetch_https <url> <dest>
@@ -30,7 +30,7 @@ fetch_https() { # fetch_https <url> <dest>
 fetch=fetch_https
 
 windows=0
-case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) windows=1 ;; esac
+if [ "$(host_os 2>/dev/null || printf unknown)" = windows ]; then windows=1; fi
 
 # contained <relative>: fail unless the path stays inside its staging root.
 contained() {
@@ -57,7 +57,7 @@ provision() { # provision <destination>; uses $entry; sets $compiler
     bundle=$1/producer
     mkdir "$bundle"
     kind=$(field '.format // "file"')
-    default_exe=simple; [ "$windows" = 1 ] && default_exe=simple.exe
+    default_exe="simple$(host_exe_suffix 2>/dev/null || printf '')"
     executable=$(field ".compiler // \"$default_exe\"")
     contained "$executable"
     compiler=$bundle/$executable
@@ -84,10 +84,10 @@ provision() { # provision <destination>; uses $entry; sets $compiler
 }
 
 main() {
-    machine=$(uname -m | tr 'A-Z' 'a-z')
-    case "$machine" in amd64) machine=x86_64 ;; aarch64) machine=arm64 ;; esac
-    case "$(uname -s)" in
-        Linux) system=linux ;; Darwin) system=darwin ;; MINGW*|MSYS*|CYGWIN*) system=windows ;; *) system=None ;;
+    machine=$(host_arch 2>/dev/null || printf unknown)
+    case "$machine" in aarch64) machine=arm64 ;; esac
+    case "$(host_os 2>/dev/null || printf None)" in
+        linux) system=linux ;; macos) system=darwin ;; windows) system=windows ;; *) system=None ;;
     esac
     host=$system-$machine
     profiles=${MAIL_CI_PHASE2_PRODUCERS_JSON:-}
@@ -102,7 +102,7 @@ main() {
     mkdir -p "$destination"
     provision "$destination"
     producer_digest=$(sha_of "$compiler")
-    helper=$destination/simple-mail-credentials; [ "$windows" = 1 ] && helper=$helper.exe
+    helper="$destination/simple-mail-credentials$(host_exe_suffix 2>/dev/null || printf '')"
     export SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_NO_BOOTSTRAP_DELEGATE=1 SIMPLE_NATIVE_BUILD_THREADS=2
     set -- native-build src/app/mail_credentials/main.spl
     [ "$windows" = 1 ] && set -- "$@" --source src/providers/windows_native/lib
@@ -129,8 +129,7 @@ main() {
     jq -n --arg p "$host" --arg ps "$producer_digest" --arg hs "$helper_digest" \
         '{platform: $p, producer_sha256: $ps, helper_sha256: $hs, compiler_rebuilt: false, actual_parser_controls: 2}' \
         > "$destination/evidence.json"
-    helper_posix=$helper
-    if command -v cygpath > /dev/null 2>&1; then helper_posix=$(cygpath -m "$helper"); fi
+    helper_posix=$(host_path_native "$helper" m 2>/dev/null || printf '%s' "$helper")
     printf 'MAIL_CONFIG_BIN=%s\n' "$helper_posix" >> "$GITHUB_ENV"
     echo "Prepared real mail SDN helper for $host; producer=$producer_digest; helper=$helper_digest"
 }

@@ -364,6 +364,19 @@ pub struct MirLowerer<'a> {
     /// of `lower_method_call_expr_with_generics`: (func_name, result). A lent
     /// object receiver (`check_object_lend`) must come out exactly there.
     pub(super) last_plain_method: Option<(String, crate::mir::VReg)>,
+    /// Todo 611: the `MethodCallStatic` the last `MethodCall` expression
+    /// lowered to, when its result is that expression's register: (func_name,
+    /// result). A `Let` treats a method-factory result as fresh only when
+    /// it is exactly this register.
+    pub(super) last_method_result: Option<(String, crate::mir::VReg)>,
+    /// Todo 611 (heap fields): for each `StructInit` emitted in this
+    /// function, the field registers that were stored exactly as their
+    /// initializer expression lowered (no boxing, unboxing or value copy).
+    /// Filled only when the function has an owned-field plan.
+    pub(super) struct_init_raw_fields: HashMap<crate::mir::VReg, Vec<Option<crate::mir::VReg>>>,
+    /// Todo 611 (heap fields): released object locals whose `Let` confirmed
+    /// the field values their literal created; freed with the block.
+    pub(super) block_release_owned: HashMap<usize, Vec<super::object_borrow::OwnedField>>,
     /// Todo 611: parameters of the function being lowered that the object
     /// borrow summary says it only borrows. Every lend of one is re-checked.
     pub(super) borrowed_obj_params: std::collections::HashSet<usize>,
@@ -385,6 +398,9 @@ pub struct MirLowerer<'a> {
     /// Functions whose every result is a fresh `Result`/`Option` around a
     /// fresh struct block (all lanes); see `returned_struct_free`.
     pub(super) fresh_wrapped_returns: HashMap<String, TypeId>,
+    /// `fresh_struct_returns` members whose result's listed inner value-struct
+    /// fields are inline literals only it holds (`compute_fresh_inner_fields`).
+    pub(super) fresh_inner_fields: HashMap<String, Vec<(usize, TypeId)>>,
     /// Per-function plan for freeing returned struct blocks the caller drops.
     pub(super) struct_return_releases: super::returned_struct_free::StructReturnReleases,
     /// `struct_return_releases.release_locals` whose `Let` stored the call's
@@ -540,6 +556,9 @@ impl<'a> MirLowerer<'a> {
             borrow_summary: Default::default(),
             last_plain_call: None,
             last_plain_method: None,
+            last_method_result: None,
+            struct_init_raw_fields: HashMap::new(),
+            block_release_owned: HashMap::new(),
             borrowed_obj_params: std::collections::HashSet::new(),
             fresh_obj_pending: std::collections::HashSet::new(),
             fresh_obj_result_locals: std::collections::HashSet::new(),
@@ -547,6 +566,7 @@ impl<'a> MirLowerer<'a> {
             temp_object_regs: HashMap::new(),
             fresh_struct_returns: HashMap::new(),
             fresh_wrapped_returns: HashMap::new(),
+            fresh_inner_fields: HashMap::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             trait_infos: None,
@@ -615,6 +635,9 @@ impl<'a> MirLowerer<'a> {
             borrow_summary: Default::default(),
             last_plain_call: None,
             last_plain_method: None,
+            last_method_result: None,
+            struct_init_raw_fields: HashMap::new(),
+            block_release_owned: HashMap::new(),
             borrowed_obj_params: std::collections::HashSet::new(),
             fresh_obj_pending: std::collections::HashSet::new(),
             fresh_obj_result_locals: std::collections::HashSet::new(),
@@ -622,6 +645,7 @@ impl<'a> MirLowerer<'a> {
             temp_object_regs: HashMap::new(),
             fresh_struct_returns: HashMap::new(),
             fresh_wrapped_returns: HashMap::new(),
+            fresh_inner_fields: HashMap::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             trait_infos: None,
@@ -2909,6 +2933,11 @@ impl<'a> MirLowerer<'a> {
                                 .is_some_and(|name| this.inject_functions.contains_key(&format!("{name}.new")))
                     },
                     &|name, pos, nargs, ty| this.borrow_summary.object_param_borrows(name, pos, nargs, ty),
+                    // A method factory `T.m` must be bound statically, as
+                    // for the borrow summary above.
+                    &|type_name: &str, method: &str, nargs: usize| {
+                        this.find_trait_for_method_on_receiver(method, Some(type_name), nargs).is_none()
+                    },
                 );
                 self.borrow_summary.set_fresh_objects(fresh);
             }
@@ -2947,6 +2976,12 @@ impl<'a> MirLowerer<'a> {
             )
         } else {
             (HashMap::new(), HashMap::new())
+        };
+        self.fresh_inner_fields = {
+            let this = &self;
+            super::returned_struct_free::compute_fresh_inner_fields(&hir.functions, &this.fresh_struct_returns, &|ty| {
+                this.copies_as_value_struct(ty)
+            })
         };
 
         let mut dup_def_counters: HashMap<&str, usize> = HashMap::new();
@@ -3218,6 +3253,9 @@ impl<'a> MirLowerer<'a> {
         self.block_release_ready.clear();
         self.last_plain_call = None;
         self.last_plain_method = None;
+        self.last_method_result = None;
+        self.struct_init_raw_fields.clear();
+        self.block_release_owned.clear();
         self.borrowed_obj_params = self
             .borrow_summary
             .object_params_of(&func.name)
@@ -3245,6 +3283,7 @@ impl<'a> MirLowerer<'a> {
                 func,
                 &self.fresh_struct_returns,
                 &self.fresh_wrapped_returns,
+                &self.fresh_inner_fields,
             );
         self.temp_object_regs.clear();
         self.temp_object_releases = match self.type_registry {
