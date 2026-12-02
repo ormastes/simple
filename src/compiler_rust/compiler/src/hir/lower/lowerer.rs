@@ -360,6 +360,9 @@ pub struct Lowerer {
     /// claimed `add_one: i64` -- MIR then `BoxInt`ed the code pointer and the
     /// cranelift backend had no signature to build its `$boxed` entry from.
     pub(super) imported_function_value_types: HashMap<String, TypeId>,
+    /// `Owner.method` keys whose imported definitions disagreed on parameter
+    /// types (or used variadics); excluded from `imported_method_param_types`.
+    pub(super) imported_method_param_collisions: HashSet<String>,
     /// `HirType::Function` of each free function DECLARED in this unit, recorded
     /// at registration so a module-level `val G = f` (lowered before any body)
     /// is typed as a function value rather than ANY.
@@ -611,6 +614,7 @@ impl Lowerer {
             extern_fn_names: HashSet::new(),
             imported_function_names: HashSet::new(),
             imported_function_value_types: HashMap::new(),
+            imported_method_param_collisions: HashSet::new(),
             declared_function_value_types: HashMap::new(),
             generic_identity_param: HashMap::new(),
             unannotated_return_fns: HashMap::new(),
@@ -730,6 +734,7 @@ impl Lowerer {
             extern_fn_names: HashSet::new(),
             imported_function_names: HashSet::new(),
             imported_function_value_types: HashMap::new(),
+            imported_method_param_collisions: HashSet::new(),
             declared_function_value_types: HashMap::new(),
             generic_identity_param: HashMap::new(),
             unannotated_return_fns: HashMap::new(),
@@ -872,6 +877,7 @@ impl Lowerer {
             extern_fn_names: HashSet::new(),
             imported_function_names: HashSet::new(),
             imported_function_value_types: HashMap::new(),
+            imported_method_param_collisions: HashSet::new(),
             declared_function_value_types: HashMap::new(),
             generic_identity_param: HashMap::new(),
             unannotated_return_fns: HashMap::new(),
