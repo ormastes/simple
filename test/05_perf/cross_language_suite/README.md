@@ -38,6 +38,20 @@ sh test/05_perf/cross_language_suite/run_suite.shs --only lcg_u32_10k,lcg_u32_1m
 | A02 | array_u32_16k | 123456789 4096 | array_u32=8722138007552,2088,4096 |
 | A02 | array_u32_256k | 123456789 65536 | array_u32=140418704506880,32913,65536 |
 | A02 | array_u32_8m | 123456789 2097152 | array_u32=4501846744891392,1048478,2097152 |
+| A04 | sort_i32_1k | 1000 0 | sort_i32=680599310,32695031 |
+| A04 | sort_i32_100k | 100000 0 | sort_i32=632159975,3279745263 |
+| A04 | sort_i32_1m | 1000000 0 | sort_i32=37696466,32769289013 |
+| A04 | sort_i32_100k_sorted | 100000 1 | sort_i32=325818768,4999950000 |
+| A04 | sort_i32_100k_reversed | 100000 2 | sort_i32=325818768,4999950000 |
+| A04 | sort_i32_100k_dupes | 100000 3 | sort_i32=419998599,750591 |
+| A11 | csr_bfs_1k | 1000 8 | csr_bfs=150583494,875,5 |
+| A11 | csr_bfs_100k | 100000 8 | csr_bfs=373171844,87500,8 |
+| A07 | string_bytes_10k | 10000 | text_bytes=21669 hash=293933419 |
+| A07 | string_bytes_100k | 100000 | text_bytes=216669 hash=484439445 |
+| A07 | string_bytes_1m | 1000000 | text_bytes=2166669 hash=778743294 |
+| A08 | utf8_scalar_10k | 10000 | scalar_count=11667 hash=631155506 hits=1667 last=11664 |
+| A08 | utf8_scalar_100k | 100000 | scalar_count=116667 hash=806221454 hits=16667 last=116664 |
+| A08 | utf8_scalar_1m | 1000000 | scalar_count=1166667 hash=119414541 hits=166667 last=1166664 |
 
 A01 uses state = (state * 1664525 + 1013904223) modulo 2^32. The
 oracles were calculated by independent modular-affine exponentiation.
@@ -74,25 +88,55 @@ useful for correctness and existing ratchets, with these scope differences.
 | A01 recurrence | Matched lcg_u32 | Rebuilt native and JIT artifact timing/representation |
 | A02 array reduction | Matched array_u32 | Rebuilt native typed array representation and timing |
 | A03 sieve | sieve | Equivalent byte/bitset representation, size ladder, bitmap digest |
-| A04 sorting | sort_int64 | Independent matched algorithm, distributions, permutation control |
+| A04 sorting | Matched sort_i32 (legacy sort_int64 remains separate) | Native layout, kernel-only measurements and scaling |
 | A05 search | No dedicated matched workload | Pinned binary/linear search and hit/miss corpus |
 | A06 map | word_freq_hash | Matched integer/text key load-factor/probe semantics |
-| A07 string building | No dedicated matched workload | Full-content byte consumption and fragment size ladder |
-| A08 UTF-8 traversal | No dedicated matched workload | Unicode scalar/search semantics and valid-text corpus |
+| A07 string building | Matched string_bytes | Idiomatic String/rope lane, real materialization policy and timing |
+| A08 UTF-8 traversal | Matched utf8_scalar | Physical runtime byte storage, invalid-text policy and timing |
 | A09 byte hash | sha256_throughput | Audit actual provider, match algorithms and size ladder |
 | A10 structured parser | json_parse_serialize | Match schema, accepted/rejected inputs and outcomes |
-| A11 BFS | dijkstra_graph (related) | BFS over deterministic CSR input with distances oracle |
+| A11 BFS | Matched csr_bfs (legacy dijkstra_graph remains separate) | Large graph scaling, physical array representation and timing |
 | A12 allocation | binary_trees (related) | Live-set size, traversal/release and named memory metrics |
 | A13 FP64 dot | spectral_norm (related) | Dedicated strict FP dot product and numeric oracle |
 | A14 blocked matrix multiply | matmul | Matched tile/block sizes, strict FP policy |
 | A15 recursion | queens and other recursive controls | Runtime-param recursion with declared call-count contract |
 | A16 workers | check-cross-language-perf.shs fanout/worker controls | Fixed total work and deterministic scaling matrix |
 
-The two executable numerical SSpecs live at
+The original two executable numerical SSpecs live at
 `test/05_perf/cross_language_suite/matched_lcg_u32_spec.spl` and
 `test/05_perf/cross_language_suite/matched_array_u32_spec.spl`.
 Their full execution and the end-to-end Simple fixture receipts require
 the admitted rebuilt release runtime. An RC73 diagnostic run of the
 standalone A01 kernel passed with an explicit interpreter receipt. RC73
-crashed during HIR lowering of the standalone A02 source, so no A02
-Simple result is yet qualified.
+crashed during HIR lowering of the standalone A02 source. Separately,
+existing Linux P1 LLVM diagnostic object compilation and project-runtime
+linking executed exact A01/A02 kernel controls successfully. This proves
+component correctness, not admission of rebuilt release CLI artifacts.
+
+### Additional initial matched workload cases
+
+A04 uses iterative signed 32-bit heapsort with random, ascending, reversed
+and duplicate-heavy distributions; the result must be ordered and agree
+with a pinned order-sensitive digest and sum. A11 traverses a deterministic
+directed CSR graph from one source with cyclic and unreachable vertices;
+its oracle includes distance digest, reachable count and largest distance.
+A07 assembles deterministic mixed UTF-8 fragments into a preallocated byte
+buffer and consumes the complete byte result with a hash. This is the
+matched byte-buffer lane, separate from idiomatic string/rope APIs. A08
+decodes Unicode scalars from the same byte corpus and verifies count,
+hash and search positions. The corpus includes ASCII, Korean,
+supplementary characters and a combining sequence.
+
+All six initial matched plan workloads are opt-in. For example:
+
+```sh
+sh test/05_perf/cross_language_suite/run_suite.shs --only sort_i32_1k,sort_i32_100k,sort_i32_1m,sort_i32_100k_sorted,sort_i32_100k_reversed,sort_i32_100k_dupes,csr_bfs_1k,csr_bfs_100k,string_bytes_10k,string_bytes_100k,string_bytes_1m,utf8_scalar_10k,utf8_scalar_100k,utf8_scalar_1m --runs 3 --warmups 1
+```
+
+These cases return a successful row only when the exact pinned oracle
+matches the complete output. Correctness-only component execution and
+reference peer smoke results do not establish Simple execution speed or
+memory parity. Full modern SSpec runtime execution, rebuilt release
+fixture artifacts, actual native/JIT/interpreter admission, warmup,
+kernel timing, OS memory metrics and cross-target qualification remain
+deferred until the release build lane is ready.
