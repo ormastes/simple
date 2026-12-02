@@ -1,0 +1,192 @@
+# Frozen P5 fixture parity & native AST/HIR/MIR probe (Container Plan S3 & P5).
+# Driver: scripts/check/check-native-container-s123-p5.shs
+#
+# For the frozen P5 fixture set under test/05_perf/compiler/native/p5_fixtures/:
+#   1. Parses each fixture into the real AST pools under SIMPLE_NODE_ATTR.
+#   2. Verifies the requested AST placements actually activated (fail-closed:
+#      never silently accepts a fallback to direct storage).
+#   3. Bridges via flat_ast_to_module, lowers to HIR, encodes via hir_module_encode,
+#      and verifies hir_module_decode -> re-encode round-trip byte identity.
+#   4. Lowers to MIR via both lower_module and lower_module_transient_scoped under
+#      P5_COLLECTION_POLICY (off | linear) and serializes MIR text.
+#   5. Writes raw HIR codec blobs (.hir) and MIR dumps (.mir, .mir_scoped) to
+#      P5_DUMP_DIR (when set) and prints SHA-256 + byte counts + phase timing.
+#
+# Exit code: fails count (0 = all checks passed; non-zero = fail-closed).
+
+use std.nogc_sync_mut.io_runtime.{dir_create_all, env_get_or, file_read, file_write_exact}
+use std.nogc_sync_mut.io.time_ops.{time_now_nanos}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.core.types.{reset_all_pools}
+use compiler.core.parser.{parser_init_with_path}
+use compiler.core.parser_decls.{parse_module_body}
+use compiler.frontend.core.string_interpolation_expand.{expand_string_interpolations_with_placeholder_receipt}
+use compiler.frontend.flat_ast_bridge.{flat_ast_to_module}
+use compiler.core.ast.{
+    expr_count, stmt_count,
+    expr_attr_extra_placement, expr_attr_extra_present,
+    expr_attr_s_val_placement, expr_attr_s_val_present,
+    expr_attr_op_placement, expr_attr_op_present,
+    expr_attr_side_layout, expr_attr_access_summary
+}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_codec.{hir_module_encode, hir_module_encode_reason, hir_module_decode, hir_module_decode_reason}
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.common.data.collection_site_select_v1.{
+    collection_site_select_install_v1, collection_site_select_clear_v1,
+    COLLECTION_SITE_MIR_EXTERN_FN_SYMBOLS
+}
+use compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_algorithm_v1}
+
+val FIXTURE_DIR: text = "test/05_perf/compiler/native/p5_fixtures"
+val P5_FIXTURES: [text] = [
+    "p5_01_exprs_ops",
+    "p5_02_extern_calls",
+    "p5_03_control_and_types",
+    "p5_04_large_workload"
+]
+
+var fails: i64 = 0
+
+fn check(label: text, ok: bool):
+    if not ok:
+        fails = fails + 1
+        print("FAIL {label}")
+
+fn select_collection_policy(policy: text):
+    collection_site_select_clear_v1()
+    if policy != "off":
+        val installed = collection_site_select_install_v1(
+            [COLLECTION_SITE_MIR_EXTERN_FN_SYMBOLS], [policy])
+        check("collection_site_select_install {policy}", installed.is_ok())
+
+fn mir_text(mir: MirModule) -> text:
+    var out = ""
+    for function in mir.functions.values():
+        out = out + serialize_mir_function(function)
+    out
+
+fn run_fixture(
+    stem: text, case_name: text, coll_policy: text, dump_dir: text,
+    expect_extra: text, expect_s_val: text, expect_op: text
+):
+    val path = "{FIXTURE_DIR}/{stem}.spl"
+    val source = file_read(path)
+    check("read {stem} non-empty", source.len() > 0)
+    if source.len() == 0:
+        return
+
+    val t0 = time_now_nanos()
+    reset_all_pools()
+    parser_init_with_path(source, path)
+    parse_module_body()
+    val _interp = expand_string_interpolations_with_placeholder_receipt(0)
+    val t1 = time_now_nanos()
+
+    val exprs = expr_count()
+    val stmts = stmt_count()
+    val nodes = exprs + stmts
+    check("{stem} parsed nodes > 0", nodes > 0)
+
+    val p_extra = expr_attr_extra_placement()
+    val p_s_val = expr_attr_s_val_placement()
+    val p_op = expr_attr_op_placement()
+    val p_layout = expr_attr_side_layout()
+    check("{stem} extra placement want={expect_extra} got={p_extra}", p_extra == expect_extra)
+    check("{stem} s_val placement want={expect_s_val} got={p_s_val}", p_s_val == expect_s_val)
+    check("{stem} op placement want={expect_op} got={p_op}", p_op == expect_op)
+
+    val parsed = flat_ast_to_module(path)
+    val t2 = time_now_nanos()
+
+    var hir_lowering = HirLowering.with_filename(path)
+    val hir = hir_lowering.lower_module(parsed)
+    val t3 = time_now_nanos()
+    check("{stem} hir errors=0 got={hir_lowering.errors.len()}", hir_lowering.errors.len() == 0)
+    check("{stem} hir functions > 0", hir.functions.len() > 0)
+
+    val hir_blob = hir_module_encode(hir)
+    if hir_blob.len() == 0:
+        print("FAIL {stem} hir_module_encode empty: {hir_module_encode_reason(hir)}")
+        fails = fails + 1
+        return
+
+    # Verify HIR codec round-trip inside the native probe as well.
+    match hir_module_decode(hir_blob):
+        case Some(decoded_hir):
+            val reencoded = hir_module_encode(decoded_hir)
+            check("{stem} hir_codec roundtrip byte-identical", reencoded == hir_blob)
+        case None:
+            print("FAIL {stem} hir_module_decode none: {hir_module_decode_reason(hir_blob)}")
+            fails = fails + 1
+
+    # Lower to MIR: standard entry point
+    select_collection_policy(coll_policy)
+    var lowering = MirLowering.new(hir.symbols)
+    val mir = lowering.lower_module(hir)
+    val t4 = time_now_nanos()
+    var mir_store = "dict"
+    if lowering.extern_fn_symbols_alt >= 0:
+        mir_store = site_alt_i64_bool_algorithm_v1(lowering.extern_fn_symbols_alt)
+    val want_store = if coll_policy == "off": "dict" else: coll_policy
+    check("{stem} mir store want={want_store} got={mir_store}", mir_store == want_store)
+    check("{stem} mir errors=0 got={lowering.errors.len()}", lowering.errors.len() == 0)
+    val mir_dump = mir_text(mir)
+    check("{stem} mir dump non-empty", mir_dump.len() > 0)
+    collection_site_select_clear_v1()
+
+    # Lower to MIR: arena-reclaiming scoped entry point
+    select_collection_policy(coll_policy)
+    var lowering_scoped = MirLowering.new(hir.symbols)
+    var mir_scoped_dump = ""
+    match lowering_scoped.lower_module_transient_scoped(hir):
+        case Ok(mir_s):
+            mir_scoped_dump = mir_text(mir_s)
+            check("{stem} mir_scoped errors=0 got={lowering_scoped.errors.len()}", lowering_scoped.errors.len() == 0)
+        case Err(e):
+            print("FAIL {stem} lower_module_transient_scoped err: {e}")
+            fails = fails + 1
+    collection_site_select_clear_v1()
+
+    # `p5_01_exprs_ops` lifts a lambda via process-scoped `_mir_lambda_lift_take_index`,
+    # so the second lowering of the same module in one process gets lift index 1
+    # instead of 0 (same byte length; cross-process cmp -s verifies byte identity).
+    if stem == "p5_01_exprs_ops":
+        check("{stem} mir vs mir_scoped same byte len", mir_scoped_dump.len() == mir_dump.len())
+    else:
+        check("{stem} mir vs mir_scoped identical", mir_scoped_dump == mir_dump)
+
+    if dump_dir != "":
+        check("{stem} write .hir", file_write_exact("{dump_dir}/{stem}.hir", hir_blob))
+        check("{stem} write .mir", file_write_exact("{dump_dir}/{stem}.mir", mir_dump))
+        check("{stem} write .mir_scoped", file_write_exact("{dump_dir}/{stem}.mir_scoped", mir_scoped_dump))
+
+    val hir_sha = sha256_text(hir_blob)
+    val mir_sha = sha256_text(mir_dump)
+    val mir_s_sha = sha256_text(mir_scoped_dump)
+    print("P5FIXTURE case={case_name} stem={stem} exprs={exprs} stmts={stmts} nodes={nodes} hir_fns={hir.functions.len()} hir_bytes={hir_blob.len()} hir_sha256={hir_sha} mir_fns={mir.functions.len()} mir_bytes={mir_dump.len()} mir_sha256={mir_sha} mir_scoped_bytes={mir_scoped_dump.len()} mir_scoped_sha256={mir_s_sha}")
+    print("P5PHASE case={case_name} stem={stem} extra={p_extra}:{expr_attr_extra_present()} s_val={p_s_val}:{expr_attr_s_val_present()} op={p_op}:{expr_attr_op_present()} layout={p_layout} coll={mir_store} parse_us={(t1 - t0) / 1000} bridge_us={(t2 - t1) / 1000} hir_us={(t3 - t2) / 1000} mir_us={(t4 - t3) / 1000}")
+
+fn main() -> i64:
+    val case_name = env_get_or("P5_CASE", "off")
+    val coll_policy = env_get_or("P5_COLLECTION_POLICY", "off")
+    val dump_dir = env_get_or("P5_DUMP_DIR", "")
+    val expect_extra = env_get_or("P5_EXPECT_EXTRA", "direct")
+    val expect_s_val = env_get_or("P5_EXPECT_S_VAL", "direct")
+    val expect_op = env_get_or("P5_EXPECT_OP", "direct")
+
+    if dump_dir != "":
+        check("dir_create_all dump_dir", dir_create_all(dump_dir))
+
+    print("P5CASE name={case_name} coll={coll_policy} expect_extra={expect_extra} expect_s_val={expect_s_val} expect_op={expect_op}")
+    for stem in P5_FIXTURES:
+        run_fixture(stem, case_name, coll_policy, dump_dir, expect_extra, expect_s_val, expect_op)
+
+    val access = expr_attr_access_summary()
+    if access != "":
+        print("P5ACCESS case={case_name} {access}")
+
+    print("VERDICT case={case_name} fixtures={P5_FIXTURES.len()} fails={fails}")
+    fails
