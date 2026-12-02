@@ -1179,8 +1179,21 @@ fn main() {
 
     // Ensure generous stack size for deep recursive module loading chains.
     // Default is 8 MB which can overflow with deeply nested imports.
-    // Spawn the real main on a 32 MB stack thread if RUST_MIN_STACK is not already set.
     const DESIRED_STACK: usize = 64 * 1024 * 1024; // 64 MB
+    // Linux: give the MAIN thread the large stack instead of hopping to a
+    // helper thread, so the interpreted program runs on the thread-group
+    // leader (gettid() == getpid()). Process-origin checks such as
+    // linux_machine_process_origin_check_v1 refuse any other thread, and the
+    // thread hop made them fail in every seed process (`run` and each
+    // `simple test` spec child alike).
+    // doc/08_tracking/bug/seed_interpreter_off_main_thread_2026-12-03.md
+    #[cfg(target_os = "linux")]
+    if linux_main_thread_stack_ready(DESIRED_STACK) {
+        real_main();
+        return;
+    }
+    // Other hosts (or a Linux host whose hard RLIMIT_STACK forbids raising
+    // it): spawn the real main on a 64 MB stack thread.
     if std::env::var("_SIMPLE_STACK_SET").is_err() {
         std::env::set_var("_SIMPLE_STACK_SET", "1");
         let builder = std::thread::Builder::new()
@@ -1200,6 +1213,58 @@ fn main() {
         return;
     }
     real_main();
+}
+
+/// Linux sizes the main thread's stack from the soft RLIMIT_STACK in force at
+/// execve. If it is already at least `desired` (or unlimited) the main thread
+/// can run `real_main` directly. Otherwise raise the soft limit and re-exec
+/// this binary once through /proc/self/exe; execve keeps the pid, argv, env
+/// and fds, so a supervisor's MainPID stays this process. Returns false
+/// (caller falls back to the helper thread) when the hard limit is too low,
+/// setrlimit fails, the exec fails, or a re-exec already happened and the
+/// limit still did not take.
+#[cfg(target_os = "linux")]
+fn linux_main_thread_stack_ready(desired: usize) -> bool {
+    const REEXEC_MARKER: &str = "_SIMPLE_STACK_REEXEC";
+    let reexeced = std::env::var_os(REEXEC_MARKER).is_some();
+    if reexeced {
+        // Never leak the marker to children: they must evaluate their own limit.
+        std::env::remove_var(REEXEC_MARKER);
+    }
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut limit) } != 0 {
+        return false;
+    }
+    let want = desired as libc::rlim_t;
+    if limit.rlim_cur == libc::RLIM_INFINITY || limit.rlim_cur >= want {
+        return true;
+    }
+    if reexeced || (limit.rlim_max != libc::RLIM_INFINITY && limit.rlim_max < want) {
+        return false;
+    }
+    let raised = libc::rlimit { rlim_cur: want, rlim_max: limit.rlim_max };
+    if unsafe { libc::setrlimit(libc::RLIMIT_STACK, &raised) } != 0 {
+        return false;
+    }
+    use std::os::unix::ffi::OsStrExt;
+    let args: Vec<std::ffi::CString> = match std::env::args_os()
+        .map(|arg| std::ffi::CString::new(arg.as_bytes()))
+        .collect::<Result<_, _>>()
+    {
+        Ok(args) => args,
+        Err(_) => {
+            unsafe { libc::setrlimit(libc::RLIMIT_STACK, &limit) };
+            return false;
+        }
+    };
+    let mut argv: Vec<*const libc::c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
+    argv.push(std::ptr::null());
+    std::env::set_var(REEXEC_MARKER, "1");
+    unsafe { libc::execv(c"/proc/self/exe".as_ptr(), argv.as_ptr()) };
+    // execv returned: the exec failed. Restore the caller's state.
+    std::env::remove_var(REEXEC_MARKER);
+    unsafe { libc::setrlimit(libc::RLIMIT_STACK, &limit) };
+    false
 }
 
 #[cfg(target_os = "macos")]
