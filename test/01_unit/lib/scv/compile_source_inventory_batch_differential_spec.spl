@@ -1,0 +1,146 @@
+use std.spec.*
+use std.scv.compile_source_inventory.*
+use std.common.crypto.sha256.{sha256_text}
+
+fn diff_event(source: text, operation: text, path: text, content: text) -> CompileSourceEventV1:
+    compile_source_inventory_event_from_content_v1(source, operation, path, content)
+
+fn diff_sequential(initial: CompileSourceInventoryV1, events: [CompileSourceEventV1]) -> CompileSourceInventoryChangeV1:
+    var current = initial
+    var content_changed = false
+    var semantics_changed = false
+    var any_applied = false
+    for event in events:
+        val step = compile_source_inventory_apply_event_v1(current, event)
+        if not step.valid:
+            return CompileSourceInventoryChangeV1(false, step.reason, None, false, false)
+        if step.reason == "ok":
+            any_applied = true
+        if step.content_changed:
+            content_changed = true
+        if step.semantics_changed:
+            semantics_changed = true
+        if val next_inv = step.inventory:
+            current = next_inv
+    val reason = if any_applied: "ok" else: "ok-no-change"
+    CompileSourceInventoryChangeV1(true, reason, Some(current), content_changed, semantics_changed)
+
+fn diff_has_inventory(change: CompileSourceInventoryChangeV1) -> bool:
+    if val _ = change.inventory:
+        true
+    else:
+        false
+
+describe "SCV batch differential and admission integrity":
+    it "matches sequential replay across duplicate creates, modifies, deletes, and no-ops":
+        val events = [
+            diff_event("git", "create", "src/z.spl", "pub fn z(): 1"),
+            diff_event("git", "create", "src/a.spl", "fn a(): 1"),
+            diff_event("filesystem", "create", "src/a.spl", "fn a(): 1"),
+            diff_event("git", "modify", "src/z.spl", "# comment\npub fn z(): 1"),
+            diff_event("git", "delete", "src/missing.spl", ""),
+            diff_event("filesystem", "delete", "src/a.spl", ""),
+            diff_event("git", "delete", "src/a.spl", ""),
+            diff_event("git", "create", "src/a.spl", "fn a(): 2"),
+            diff_event("git", "create", "src/m.spl", "val m = 42")
+        ]
+        val initial = CompileSourceInventoryV1(1, 5, [])
+        val seq = diff_sequential(initial, events)
+        val batch = compile_source_inventory_apply_cold_events_v1(5, events)
+        expect(seq.valid).to_equal(true)
+        expect(batch.valid).to_equal(true)
+        expect(batch.reason).to_equal(seq.reason)
+        expect(batch.content_changed).to_equal(seq.content_changed)
+        expect(batch.semantics_changed).to_equal(seq.semantics_changed)
+        val seq_inv = seq.inventory!
+        val batch_inv = batch.inventory!
+        expect(batch_inv.generation).to_equal(seq_inv.generation)
+        val batch_wire = compile_source_inventory_encode_v1(batch_inv)
+        val seq_wire = compile_source_inventory_encode_v1(seq_inv)
+        expect(batch_wire).to_equal(seq_wire)
+
+    it "matches sequential replay for warm batches with identical source membership":
+        val base_events = [
+            diff_event("git", "create", "src/b.spl", "fn b(): 2"),
+            diff_event("git", "create", "src/a.spl", "fn a(): 1")
+        ]
+        val base_change = compile_source_inventory_apply_cold_events_v1(0, base_events)
+        expect(base_change.valid).to_equal(true)
+        val base = base_change.inventory!
+        val identical_events = [
+            diff_event("filesystem", "modify", "src/b.spl", "fn b(): 2"),
+            diff_event("git", "create", "src/a.spl", "fn a(): 1")
+        ]
+        val seq_noop = diff_sequential(base, identical_events)
+        val warm_noop = compile_source_inventory_apply_warm_batch_v1(base, identical_events)
+        expect(warm_noop.valid).to_equal(true)
+        expect(warm_noop.reason).to_equal("ok-no-change")
+        expect(warm_noop.reason).to_equal(seq_noop.reason)
+        expect(warm_noop.content_changed).to_equal(false)
+        expect(warm_noop.semantics_changed).to_equal(false)
+        expect(warm_noop.inventory!.generation).to_equal(seq_noop.inventory!.generation)
+
+        val mixed_events = [
+            diff_event("git", "modify", "src/a.spl", "fn a(): 1"),
+            diff_event("git", "modify", "src/b.spl", "# comment\nfn b(): 2"),
+            diff_event("filesystem", "create", "src/c.spl", "pub fn c(): 3"),
+            diff_event("git", "delete", "src/a.spl", "")
+        ]
+        val seq_mixed = diff_sequential(base, mixed_events)
+        val warm_mixed = compile_source_inventory_apply_warm_batch_v1(base, mixed_events)
+        expect(warm_mixed.valid).to_equal(true)
+        expect(warm_mixed.reason).to_equal(seq_mixed.reason)
+        expect(warm_mixed.content_changed).to_equal(seq_mixed.content_changed)
+        expect(warm_mixed.semantics_changed).to_equal(seq_mixed.semantics_changed)
+        expect(warm_mixed.inventory!.generation).to_equal(seq_mixed.inventory!.generation)
+        val warm_wire = compile_source_inventory_encode_v1(warm_mixed.inventory!)
+        val seq_mixed_wire = compile_source_inventory_encode_v1(seq_mixed.inventory!)
+        expect(warm_wire).to_equal(seq_mixed_wire)
+
+    it "rejects hash failures, invalid operations, and malformed paths before mutation":
+        val good = diff_event("git", "create", "src/a.spl", "fn a(): 1")
+        val bad_digest = CompileSourceEventV1(
+            "git", "create", "src/bad_hex.spl",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            sha256_text(""), sha256_text(""), sha256_text(""), sha256_text(""), 1)
+        val bad_op = CompileSourceEventV1(
+            "git", "rename", "src/b.spl",
+            sha256_text("x"), sha256_text("x"), sha256_text(""), sha256_text(""), sha256_text(""), 1)
+        val bad_path = diff_event("git", "create", "../escape.spl", "x")
+        val initial = CompileSourceInventoryV1(1, 3, [])
+        for bad in [bad_digest, bad_op, bad_path]:
+            val seq = diff_sequential(initial, [good, bad])
+            val batch = compile_source_inventory_apply_cold_events_v1(3, [good, bad])
+            expect(batch.valid).to_equal(false)
+            expect(batch.reason).to_equal(seq.reason)
+            expect(diff_has_inventory(batch)).to_equal(false)
+
+    it "rejects malformed wire rows, noncanonical ordering, and UTF-8 boundary corruption":
+        val d = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val utf8_wire = "simple-compile-source-inventory-v1\ngeneration=4\ncount=1\nsrc/한글.spl|{d}|{d}|{d}|{d}|{d}|42"
+        val decoded_utf8 = compile_source_inventory_decode_v1(utf8_wire)
+        expect(decoded_utf8.valid).to_equal(true)
+        expect(decoded_utf8.inventory!.entries[0].source_identity).to_equal("src/한글.spl")
+        expect(decoded_utf8.inventory!.entries[0].byte_count).to_equal(42)
+
+        val bad_order = "simple-compile-source-inventory-v1\ngeneration=4\ncount=2\nsrc/z.spl|{d}|{d}|{d}|{d}|{d}|1\nsrc/a.spl|{d}|{d}|{d}|{d}|{d}|1"
+        val decoded_order = compile_source_inventory_decode_v1(bad_order)
+        expect(decoded_order.valid).to_equal(false)
+        expect(decoded_order.reason).to_equal("inventory-noncanonical")
+
+        val bad_row_after_noncanonical = "simple-compile-source-inventory-v1\ngeneration=4\ncount=2\nsrc/z.spl|short|{d}|{d}|{d}|{d}|1\nsrc/a.spl|{d}|{d}|{d}|{d}|{d}|1|extra"
+        val decoded_row = compile_source_inventory_decode_v1(bad_row_after_noncanonical)
+        expect(decoded_row.valid).to_equal(false)
+        expect(decoded_row.reason).to_equal("inventory-row-invalid")
+
+        val bad_root = compile_source_inventory_read_at_pointer_v1("build/nonexistent", "not-a-digest")
+        expect(bad_root.valid).to_equal(false)
+        expect(bad_root.reason).to_equal("inventory-cache-root-invalid")
+
+        val bad_ptr = compile_source_inventory_read_at_pointer_v1("build/nonexistent/build/scv", "not-a-digest")
+        expect(bad_ptr.valid).to_equal(false)
+        expect(bad_ptr.reason).to_equal("inventory-pointer-invalid")
+
+        val bad_binding = compile_source_inventory_revalidate_pointer_content_v1(
+            "build/nonexistent/build/scv", d, "0000000000000000000000000000000000000000000000000000000000000000")
+        expect(bad_binding).to_equal("inventory-pointer-invalid")
