@@ -35,7 +35,7 @@ No earlier plan doc held a status for these stages, so this file is the status r
 - QEMU + board (board-runnable rule): container N4 SimpleOS, Phase 3 SimpleOS pages.
 
 ## L2 evidence: stage2 `native-build` smoke (2026-12-02, Windows)
-Producer: `stage2_smoke.exe` (seed-built from jit-static, 1712 modules). Source: release `e3a26dadd3d`. All with `--runtime-bundle core-c-bootstrap --entry-closure --threads 3`.
+Producer: `C:/dev/lanes/nbsmoke/20261201-jitstatic.t3/stage2_smoke.exe` (53,649,920 bytes; SHA-256 `389F3C7C76D9529A0D145EFD5CEC728757CDDB3B0122B8A9ED8A4A26FF5F87AD`), built by seed `C:/dev/keep/seeds/simple-local-20261201-jitstatic.exe` (41,358,336 bytes; SHA-256 `D2E6D9E93A853E7D3C1BB1A5B25C49B7814C6486F6459FDB59E5A2234CD4C15C`; seed source commit `a044623577f34f0bb3ec9a446b348de76462d5bd` from `C:/dev/keep/seeds/simple-local-20261201-jitstatic.exe.seed-rev`, 1712 modules). Source: release `e3a26dadd3d`. All with `--runtime-bundle core-c-bootstrap --entry-closure --threads 3`.
 
 | probe | backend | result |
 |---|---|---|
@@ -46,6 +46,6 @@ Producer: `stage2_smoke.exe` (seed-built from jit-static, 1712 modules). Source:
 
 So stage2 CAN `native-build` on the llvm backend (spec needs `--source src/compiler`); cranelift fails. Negative (failing-spec rc 1) was not re-run on stage2.
 
-Root cause of the cranelift trap and of the log line `error: could not compile simple-compiler (lib)` (before "0 failed"): a real hidden failure. The seed's last-resort `cargo build -p simple-native-all` for the bootstrap_main entry fails linking the simple-compiler cdylib in the long nested temp path, the failure is swallowed, and stage2 links the trap stubs. The same cargo build in a short target dir succeeded (5m37s, `libsimple_native_all.a`). Bug: `doc/08_tracking/bug/seed_hosted_native_all_fallback_build_fails_silently_cranelift_trap_stub_2026-12-02.md`.
+Root cause of the cranelift trap and of the log line `error: could not compile simple-compiler (lib)` (before "0 failed"): a real hidden failure. The seed's last-resort `cargo build -p simple-native-all` for the bootstrap_main entry fails linking the simple-compiler cdylib, the failure is swallowed (`src/compiler_rust/compiler/src/pipeline/native_project/config.rs:375-379`), and stage2 silently falls back to core-c (`:718-724` -> `:747-756`) and links the trap stubs. The same cargo build in a short target dir succeeded (5m37s, `libsimple_native_all.a`), so a path-length / `\?\` verbatim-path issue in the long nested temp path is the leading hypothesis (unproven; failing objects were not inspected). Bug: `doc/08_tracking/bug/seed_hosted_native_all_fallback_build_fails_silently_cranelift_trap_stub_2026-12-02.md`.
 
-Stage2 rebuild from release tip `4753ac2a05c` with `SIMPLE_RUNTIME_PATH` pointing at the prebuilt archive: started, result pending (see run log `C:/dev/lanes/s2t/nb.log`).
+Stage2 rebuild from release tip `4753ac2a05c` with `SIMPLE_RUNTIME_PATH` pointing at the prebuilt archive (unverified candidate workaround): started, result pending (see run log `C:/dev/lanes/s2t/nb.log`).
