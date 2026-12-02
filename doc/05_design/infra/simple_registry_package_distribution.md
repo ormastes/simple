@@ -269,6 +269,10 @@ digits for the shard. The default variant is an app distribution with the
 release profile. Compiler installs use `--kind=compiler --phase=N`.
 The signed sidecar declares dependencies explicitly. The scoped installer
 plans a graph against one pinned snapshot when dependencies are present.
+Repeated identical active dependency declarations count against the raw edge
+budget, then contribute one canonical graph edge to solving and frozen replay.
+The signed sidecar data and digest stay unchanged. Different ranges or host
+lists remain distinct declarations, and all active constraints are intersected.
 `--registry-lock=FILE` records and replays the selected graph.
 `--frozen` requires that absolute lock path before snapshot discovery and uses
 the locked variants under the applicable signed policy. The managed activation

@@ -1,9 +1,36 @@
+# @req SOLVE-01 SOLVE-02 LOCK-02
+"""
+Bounded registry graph resolution and canonical dependency locks.
+
+## Overview
+
+Evidence class: source-contract. These unit scenarios construct typed host and
+sidecar fixtures without network or artifact activation. The repeated-declaration
+cases check that sidecar metadata is preserved and that solving and frozen
+reconstruction share one canonical edge representation.
+
+## Examples
+
+Select this exact spec to exercise the dependency resolver with in-memory
+sidecars and lock bytes. A separate signed-install integration suite verifies
+the external authentication and activation path. Expected results below do
+not establish executable qualification.
+
+**Requirements:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
+**Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
+**Design:** doc/05_design/infra/simple_registry_package_distribution.md
+**Research:** N/A
+"""
 use std.spec.*
+use std.spec.step
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorVariant}
 use app.pkg.archive_host.{PackageArchiveHost}
 use app.pkg.archive_selection.{PackageArchiveCandidate, PackageReleaseArtifacts, PackageArchiveRequest, PackageArchiveSelection, select_package_archive}
-use app.pkg.registry_dependency.{PackageRegistryDependency, decode_registry_dependency}
-use app.pkg.registry_graph_resolver.{PackageRegistryGraph, solve_registry_package_graph}
+use app.pkg.registry_dependency.{PackageRegistryDependency, decode_registry_dependency, decode_registry_dependencies,
+    encode_registry_dependencies}
+use app.pkg.registry_graph_lock.{encode_registry_graph_lock}
+use app.pkg.registry_graph_resolver.{PackageRegistryGraph, PackageRegistryGraphEdge, solve_registry_package_graph,
+    _graph_distinct_edges}
 use app.pkg.release_sidecar.{PackageReleaseSidecar}
 use std.common.sdn.value.{SdnValue}
 
@@ -182,6 +209,64 @@ describe "bounded pure registry graph resolution":
         val original = graph_release("@test/a", "1.0.0")
         val different = graph_release("@test/a", "1.0.0", [], "library", GRAPH_HOST, GRAPH_OTHER_DIGEST)
         expect(graph_refusal(solve_graph_fixture(root, [original, different]))).to_contain("conflicting sidecar digests")
+
+    it "should preserve signed declarations that contain a repeated dependency":
+        step("Declare the same dependency twice")
+        val dependency = graph_dependency("@test/a", "^1.0.0")
+        val encoded = encode_registry_dependencies([dependency, dependency]).unwrap()
+        val record = SdnValue.Dict({"dependencies": encoded})
+        step("Encode and decode the sidecar declarations without dropping signed bytes")
+        val decoded = decode_registry_dependencies(record).unwrap()
+        expect(decoded.len()).to_equal(2)
+        expect(decoded[0].constraint).to_equal("^1.0.0")
+        expect(decoded[1].constraint).to_equal("^1.0.0")
+
+    it "should record repeated active transitive declarations as one canonical lock edge":
+        step("Prepare a typed sidecar fixture whose candidate repeats a dependency")
+        val dependency = graph_dependency("@test/core", "1.0.0")
+        val root_dep = graph_dependency("@test/a", "1.0.0")
+        val root = graph_root([root_dep, root_dep])
+        val repeated = graph_release("@test/a", "1.0.0", [dependency, dependency])
+        val core = graph_release("@test/core", "1.0.0")
+        step("Resolve all declarations and encode a unique lock edge for each constraint")
+        val graph = graph_or_fail(solve_graph_fixture(root, [repeated, core]))
+        expect(graph.nodes.len()).to_equal(3)
+        expect(graph.edges.len()).to_equal(2)
+        expect(encode_registry_graph_lock(graph, GRAPH_DIGEST).is_ok()).to_equal(true)
+        step("Reconstruct the raw declaration list supplied to frozen replay")
+        val root_edge = PackageRegistryGraphEdge(source: root.artifacts.identity, dependency: root_dep)
+        val transitive_edge = PackageRegistryGraphEdge(source: repeated.artifacts.identity, dependency: dependency)
+        val replay_edges = _graph_distinct_edges([root_edge, root_edge, transitive_edge, transitive_edge])
+        val replay_graph = PackageRegistryGraph(root: graph.root, nodes: graph.nodes, edges: replay_edges)
+        expect(encode_registry_graph_lock(replay_graph, GRAPH_DIGEST).unwrap()).to_equal(encode_registry_graph_lock(graph, GRAPH_DIGEST).unwrap())
+
+    it "should retain distinct constraints that bind the same package in one canonical graph lock":
+        step("Declare compatible but different constraints on a shared dependency")
+        val lower = graph_dependency("@test/core", ">=1.0.0")
+        val upper = graph_dependency("@test/core", "<2.0.0")
+        val root = graph_root([graph_dependency("@test/a", "1.0.0")])
+        val a = graph_release("@test/a", "1.0.0", [lower, upper])
+        val core = graph_release("@test/core", "1.5.0")
+        step("Resolve all constraints and encode the exact selected graph")
+        val graph = graph_or_fail(solve_graph_fixture(root, [a, core]))
+        expect(graph_version(graph, "@test/core")).to_equal("1.5.0")
+        expect(graph.edges.len()).to_equal(3)
+        expect(encode_registry_graph_lock(graph, GRAPH_DIGEST).is_ok()).to_equal(true)
+
+    it "should retain a shared declaration from two different source packages":
+        step("Declare the same shared constraint from both sides of a diamond")
+        val dependency = graph_dependency("@test/core", "1.0.0")
+        val root = graph_root([graph_dependency("@test/a", "1.0.0"), graph_dependency("@test/b", "1.0.0")])
+        val a = graph_release("@test/a", "1.0.0", [dependency, dependency])
+        val b = graph_release("@test/b", "1.0.0", [dependency, dependency])
+        val core = graph_release("@test/core", "1.0.0")
+        step("Keep each source-to-target edge while resolving one version")
+        val graph = graph_or_fail(solve_graph_fixture(root, [b, core, a]))
+        expect(graph.nodes.len()).to_equal(4)
+        expect(graph.edges.len()).to_equal(4)
+        expect(graph.edges[0].source.name).to_equal("@test/a")
+        expect(graph.edges[1].source.name).to_equal("@test/b")
+        expect(encode_registry_graph_lock(graph, GRAPH_DIGEST).is_ok()).to_equal(true)
 
     it "refuses ambiguous variants rather than silently choosing a lower release":
         val root = graph_root([graph_dependency("@test/a", "*")])
