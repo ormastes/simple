@@ -46,6 +46,23 @@ fn make(n: i64) -> Memo:
 fn relay(x: Memo) -> Memo:
     x
 
+fn relay_leak(x: Memo) -> Memo:
+    STASH_INNER.push(x.inner)
+    x
+
+fn relay_reslot(x: Memo) -> Memo:
+    val k = x.inner
+    STASH_INNER.push(k)
+    x
+
+fn drop_relay_leak(m: Memo) -> i64:
+    relay_leak(m)
+    0
+
+fn drop_relay_reslot(m: Memo) -> i64:
+    relay_reslot(m)
+    0
+
 fn make_from_param(i: Inner) -> Memo:
     Memo(content: "p", length: 1, inner: i)
 
@@ -129,9 +146,8 @@ fn dropped_fresh_literal_inner_is_freed() {
 }
 
 #[test]
-#[ignore = "in-development: relay inner is the deep-copied entry copy; not admitted by the literal-only slice"]
 fn dropped_relay_inner_is_freed() {
-    // outer + the deep-copied inner (the param copy is elided in this shape).
+    // outer + the deep-copied inner (the entry copy is kept: relay returns the param bare).
     assert_eq!(frees_in("drop_relay"), 2);
 }
 
@@ -148,6 +164,18 @@ fn inner_from_param_not_freed() {
     // fresh-admitted twice; the count must not gain an inner free.
     let n = frees_in("drop_from_param");
     assert!(n <= NEG_FROM_PARAM, "inner from a param must never be freed (got {n})");
+}
+
+#[test]
+fn relay_inner_pushed_to_stash_not_freed() {
+    let n = frees_in("drop_relay_leak");
+    assert!(n <= NEG_RELAY_ESCAPE, "relay inner read out must never be freed (got {n})");
+}
+
+#[test]
+fn relay_inner_bound_then_stashed_not_freed() {
+    let n = frees_in("drop_relay_reslot");
+    assert!(n <= NEG_RELAY_ESCAPE, "relay inner bound to a local and stashed must never be freed (got {n})");
 }
 
 #[test]
@@ -189,6 +217,7 @@ fn class_field_never_freed() {
 const NEG_FROM_PARAM: usize = 1;
 const NEG_FROM_GLOBAL: usize = 1;
 const NEG_SHARED: usize = 1;
+const NEG_RELAY_ESCAPE: usize = 1;
 const NEG_RETURNED: usize = 1;
 const NEG_STORED: usize = 1;
 const NEG_PASSED: usize = 1;
