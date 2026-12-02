@@ -17,7 +17,7 @@ use std.scv.compile_source_inventory.{CompileSourceEventV1, compile_source_inven
 use std.scv.compile_source_inventory.{compile_source_inventory_cache_root_valid_v1,
     compile_source_inventory_revalidate_verified_pointer_v1, compile_source_inventory_revalidate_pointer_content_v1,
     compile_source_inventory_event_path_v1, compile_source_inventory_read_at_pointer_v1,
-    compile_source_inventory_read_admitted_digest_v1,
+    compile_source_inventory_read_admitted_digest_v1, CompileSourceInventoryReadV1,
     compile_source_inventory_filesystem_event_v1, CompileSourceInventoryEntryV1,
     COMPILE_SOURCE_INVENTORY_MAX_BYTES_V1,
     compile_source_inventory_publish_blob_v1, compile_source_inventory_gc_generations_v1}
@@ -180,7 +180,7 @@ fn compiler_inventory_git_bound_ms_v1() -> i64:
     120000
 
 fn compiler_inventory_git_lines_v1(root: text, args: [text]) -> text?:
-    _compiler_inventory_git_lines_traced_v1(root, args, nil, 0)
+    _compiler_inventory_git_lines_traced_v1(root, args, None, 0)
 
 fn _compiler_inventory_git_lines_traced_v1(root: text, args: [text],
         trace: CompilerInventoryTraceV1?, query_kind: i64) -> text?:
@@ -246,7 +246,7 @@ fn compiler_inventory_working_status_v1(root: text, source_roots: [text]) -> Com
 fn compiler_inventory_event_push_v1(
     events: [CompileSourceEventV1], root: text, operation: text, path: text
 ) -> [CompileSourceEventV1]?:
-    compiler_inventory_event_push_cost_v1(events, root, operation, path, nil)
+    compiler_inventory_event_push_cost_v1(events, root, operation, path, None)
 
 fn _compiler_inventory_event_for_path_cost_v1(
     root: text, operation: text, path: text, cost: ScvCompileCostV1?
@@ -308,7 +308,7 @@ fn compiler_inventory_event_push_cost_v1(
 fn compiler_inventory_parse_name_status_v1(
     root: text, output: text, events: [CompileSourceEventV1]
 ) -> [CompileSourceEventV1]?:
-    compiler_inventory_parse_name_status_cost_v1(root, output, events, nil)
+    compiler_inventory_parse_name_status_cost_v1(root, output, events, None)
 
 fn compiler_inventory_parse_name_status_cost_v1(
     root: text, output: text, events: [CompileSourceEventV1],
@@ -396,7 +396,7 @@ fn compiler_inventory_parse_porcelain_v1(
     root: text, output: text, events: [CompileSourceEventV1],
     source_roots: [text]
 ) -> CompilerInventoryGitEventsV1?:
-    compiler_inventory_parse_porcelain_cost_v1(root, output, events, source_roots, nil)
+    compiler_inventory_parse_porcelain_cost_v1(root, output, events, source_roots, None)
 
 fn compiler_inventory_parse_porcelain_cost_v1(
     root: text, output: text, events: [CompileSourceEventV1],
@@ -455,7 +455,7 @@ fn compiler_inventory_parse_porcelain_cost_v1(
 fn compiler_inventory_git_events_v1(
     root: text, previous_head: text, head: text, source_roots: [text], cold_init: bool
 ) -> CompilerInventoryGitEventsV1?:
-    _compiler_inventory_git_events_traced_v1(root, previous_head, head, source_roots, cold_init, nil)
+    _compiler_inventory_git_events_traced_v1(root, previous_head, head, source_roots, cold_init, None)
 
 fn _compiler_inventory_git_events_traced_v1(
     root: text, previous_head: text, head: text,
@@ -967,6 +967,10 @@ fn compiler_inventory_alias_events_unchanged_v1(
             return false
     true
 
+fn _compiler_inventory_pointer_top_digest_v1(pointer_content: text) -> text:
+    val separator = pointer_content.index_of("\n")
+    if separator < 0: pointer_content else: pointer_content.substring(0, separator)
+
 fn _compiler_inventory_refresh_observed_cost_v1(
     root: text, cache_root: text, source_roots_requested: [text], cold_init_requested: bool,
     trace: CompilerInventoryTraceV1?, cost: ScvCompileCostV1?, prepare_for_snapshot: bool
@@ -1016,7 +1020,45 @@ fn _compiler_inventory_refresh_observed_cost_v1(
     # A standalone refresh validates canonical rows before observing events.
     # A snapshot caller can defer that decode on the unchanged path because
     # acquisition will decode the same captured digest before granting authority.
-    if cursor.valid and not cold_init and not prepare_for_snapshot:
+    # On Windows we need the decoded entries below to recheck tracked bytes, so
+    # verify via the memoized admitted reader once and reuse those rows across
+    # binding, content recheck, and publication.
+    var windows_admitted: CompileSourceInventoryReadV1? = None
+    var windows_admitted_ok: bool = false
+    val check_windows_bytes = not cold_init and host_os() == "windows"
+    if cursor.valid and not cold_init and check_windows_bytes:
+        val pointer_top = _compiler_inventory_pointer_top_digest_v1(pointer_content)
+        if not compile_source_inventory_digest_valid_v1(pointer_top):
+            if not prepare_for_snapshot:
+                return compiler_inventory_invalid_v1(
+                    "compile-event-inventory-binding-mismatch:inventory-pointer-invalid")
+            return compiler_inventory_invalid_v1("windows-content-inventory-invalid")
+        if pointer_top != cursor.inventory_digest:
+            if not prepare_for_snapshot:
+                return compiler_inventory_invalid_v1(
+                    "compile-event-inventory-binding-mismatch:digest")
+            return compiler_inventory_invalid_v1("windows-content-inventory-invalid")
+        val admitted = compile_source_inventory_read_admitted_digest_v1(
+            cache_root, cursor.inventory_digest, true)
+        if not admitted.valid:
+            if not prepare_for_snapshot:
+                return compiler_inventory_invalid_v1(
+                    "compile-event-inventory-binding-mismatch:" + admitted.reason)
+            return compiler_inventory_invalid_v1("windows-content-inventory-invalid")
+        if val admitted_inv = admitted.inventory:
+            if admitted_inv.generation != cursor.inventory_generation:
+                if not prepare_for_snapshot:
+                    return compiler_inventory_invalid_v1(
+                        "compile-event-inventory-binding-mismatch:generation")
+                return compiler_inventory_invalid_v1("windows-content-inventory-invalid")
+        else:
+            if not prepare_for_snapshot:
+                return compiler_inventory_invalid_v1(
+                    "compile-event-inventory-binding-mismatch:inventory-absent")
+            return compiler_inventory_invalid_v1("windows-content-inventory-invalid")
+        windows_admitted = Some(admitted)
+        windows_admitted_ok = true
+    elif cursor.valid and not cold_init and not prepare_for_snapshot:
         val detail = compiler_inventory_binding_reason_v1(
             cache_root, pointer_content, cursor.inventory_digest,
             cursor.inventory_generation)
@@ -1053,18 +1095,46 @@ fn _compiler_inventory_refresh_observed_cost_v1(
         logical_members.join("\n"), source_roots)
     if not logical_digests.valid:
         return compiler_inventory_invalid_v1("directory-alias-membership-invalid")
-    val reported = direct.events + aliases.events
-    val rechecked: [CompileSourceEventV1] = if not cold_init and host_os() == "windows":
-        val admitted = compile_source_inventory_read_admitted_digest_v1(
-            cache_root, cursor.inventory_digest, true)
-        if not admitted.valid or admitted.inventory.is_none() or
-                admitted.inventory!.generation != cursor.inventory_generation:
+    # On cold init, directory-alias events represent initial entries too (unless
+    # a materialized alias already appeared in direct.events); normalize them to
+    # "create" so the unique-create fast path can admit clean checkouts directly.
+    val reported = if cold_init and aliases.events.len() > 0:
+        var direct_seen: Dict<text, bool> = {}
+        for ev in direct.events:
+            direct_seen[ev.source_identity] = true
+        var combined = direct.events
+        for alias_ev in aliases.events:
+            if not direct_seen.has(alias_ev.source_identity):
+                combined.push(CompileSourceEventV1(
+                    alias_ev.source, "create", alias_ev.source_identity,
+                    alias_ev.content_digest, alias_ev.semantic_digest,
+                    alias_ev.export_digest, alias_ev.initializer_digest,
+                    alias_ev.provider_digest, alias_ev.byte_count))
+            else:
+                combined.push(alias_ev)
+        combined
+    else:
+        direct.events + aliases.events
+    val rechecked: [CompileSourceEventV1] = if check_windows_bytes:
+        val admitted = if val cached_admitted = windows_admitted:
+            cached_admitted
+        else:
+            compile_source_inventory_read_admitted_digest_v1(
+                cache_root, cursor.inventory_digest, true)
+        var rechecked_events: [CompileSourceEventV1] = []
+        if not admitted.valid:
             return compiler_inventory_invalid_v1("windows-content-inventory-invalid")
-        match compiler_inventory_content_changes_v1(
-                root, source_roots, admitted.inventory!.entries, reported, cost):
-            case Ok(events): events
-            case Err(reason):
-                return compiler_inventory_invalid_v1("windows-content-refresh-failed:" + reason)
+        if val admitted_inv = admitted.inventory:
+            if admitted_inv.generation != cursor.inventory_generation:
+                return compiler_inventory_invalid_v1("windows-content-inventory-invalid")
+            match compiler_inventory_content_changes_v1(
+                    root, source_roots, admitted_inv.entries, reported, cost):
+                case Ok(events): rechecked_events = events
+                case Err(reason):
+                    return compiler_inventory_invalid_v1("windows-content-refresh-failed:" + reason)
+        else:
+            return compiler_inventory_invalid_v1("windows-content-inventory-invalid")
+        rechecked_events
     else:
         []
     val observed = CompilerInventoryGitEventsV1(
@@ -1239,7 +1309,7 @@ fn _compiler_inventory_refresh_observed_cost_v1(
             val status = if prepare_for_snapshot: "snapshot-decode-pending" else: "ok"
             return CompilerInventoryRefreshV1(
                 true, status, cursor.inventory_digest, cursor.inventory_generation)
-    if cursor.valid and not cold_init and prepare_for_snapshot:
+    if cursor.valid and not cold_init and prepare_for_snapshot and not windows_admitted_ok:
         # A refresh that will publish needs the previous generation validated
         # before it writes a replacement, even for a later snapshot caller.
         val detail = compiler_inventory_binding_reason_v1(
@@ -1349,7 +1419,7 @@ fn _compiler_inventory_refresh_owned_v1(
     root: text, cache_root: text, source_roots: [text], cold_init: bool,
     trace: CompilerInventoryTraceV1?
 ) -> CompilerInventoryRefreshV1:
-    _compiler_inventory_refresh_owned_cost_v1(root, cache_root, source_roots, cold_init, trace, nil, false)
+    _compiler_inventory_refresh_owned_cost_v1(root, cache_root, source_roots, cold_init, trace, None, false)
 
 fn _compiler_inventory_refresh_owned_cost_v1(
     root: text, cache_root: text, source_roots: [text], cold_init: bool,
@@ -1397,7 +1467,7 @@ val COMPILER_INVENTORY_REFRESH_ATTEMPTS_V1: i64 = 4
 fn compiler_inventory_refresh_traced_v1(
     root: text, cache_root: text, source_roots: [text], cold_init: bool, token: text
 ) -> CompilerInventoryRefreshV1:
-    compiler_inventory_refresh_traced_cost_v1(root, cache_root, source_roots, cold_init, token, nil)
+    compiler_inventory_refresh_traced_cost_v1(root, cache_root, source_roots, cold_init, token, None)
 
 fn compiler_inventory_refresh_traced_cost_v1(
     root: text, cache_root: text, source_roots: [text], cold_init: bool, token: text,
@@ -1419,7 +1489,7 @@ fn compiler_inventory_refresh_traced_cost_v1(
 fn compiler_inventory_refresh_v1(
     root: text, cache_root: text, source_roots: [text], cold_init: bool
 ) -> CompilerInventoryRefreshV1:
-    compiler_inventory_refresh_cost_v1(root, cache_root, source_roots, cold_init, nil)
+    compiler_inventory_refresh_cost_v1(root, cache_root, source_roots, cold_init, None)
 
 fn compiler_inventory_refresh_cost_v1(
     root: text, cache_root: text, source_roots: [text], cold_init: bool,
