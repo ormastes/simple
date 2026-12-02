@@ -698,7 +698,262 @@ These specs do not measure the engine-per-frame growth.
 (`@tag:in-development`, tracks todo 611) pins the engine shape: 2,000
 frames grow RSS by 118,368 KB on the baseline and 95,428 KB on the fixed
 seed against a 16,384 KB budget. It fails on both, as intended, until the
-field values of a factory-built, lent instance are released.
+field values of a factory-built, lent instance are released. (Green since
+Fix 6; the tag is removed.)
+
+## Fix 6 design (2026-12-03, todo 611): field values of a factory-built, lent instance
+
+Target shape: `var eng = Eng.create(64)`, `eng.clear(i)` (a `me` method),
+`eng.checksum()`, `eng.shutdown()`, then `eng` dies. Fix 5 frees a field
+value only for a literal-bound, never-lent local. This design adds three
+summaries, all computed from HIR before lowering, in
+`object_borrow.rs`.
+
+**S-a. `me` receivers are borrowers.** `compute_object_borrows` dropped
+every mutable parameter, so a local lent to a `me` method was not even
+block-released. A mutable `self` (position 0, of the owner type) is now
+admitted when the owner is a class handle (not a value struct, which is
+copied in and written back). The escape walk is unchanged: `self = ..`,
+binding, storing, returning or passing `self` on to a non-borrower is still
+an escape. Other `mut` parameters stay excluded.
+
+**S-b. Field-keep summary: (callee, parameter position) -> dirty fields.**
+For each borrowed object parameter, the top-level fields whose value the
+body may hold or replace. A field is dirty when any field chain rooted at
+the parameter that starts with it is used other than in place. "In place"
+is the Fix 5 rule: a scalar read or write through the chain, the base of a
+scalar index read or write on a scalar array, the receiver of `len` /
+`char_count` / `byte_len`. Bound, stored, returned, passed, pushed, used as
+a receiver, iterated, interpolated or assigned to (`self.buf = []`) is
+dirty. A bare mention of the parameter must be a lend to a borrowing
+callee; the lend adds that callee's dirty set. Anything else (or a mention
+the walk cannot classify) makes every field dirty.
+- A method body may read a receiver field bare (`buf` for `self.buf`,
+  rewritten only at lowering by `receiver_field_rewrite`). So every
+  `Global(name)` in a body with a `self` parameter that names a field of
+  the receiver type makes that field dirty.
+- Fixpoint: least fixpoint on dirty sets (start from each body's own dirty
+  set, add callee sets until stable). This is the greatest fixpoint on
+  "kept", so recursion is fine. The object-parameter summary (greatest
+  fixpoint, as before) is settled first; a parameter that is not borrowed
+  has no entry, and a lend to it is "all dirty".
+- Every co-compiled definition of a name contributes (union).
+
+**S-c. Factory owned fields: factory -> fields it fills with fresh values.**
+For each fresh-object factory (`compute_fresh_objects`), the meet over all
+definitions and all result leaves of:
+- a constructor literal leaf: `owned_literal_fields` (Fix 5: scalar array
+  literal, fresh string, nested class literal, at the declared type);
+- a call of another fresh factory: that factory's owned fields;
+- a result local: the owned fields of its `Let` source, minus the fields
+  the factory body itself dirties through that local (the S-b walk rooted
+  at the local, its lends included).
+Greatest fixpoint: start unknown (top), meet until stable; a factory that
+is still unknown at the end owns nothing. The meet keeps a field only when
+index, type and kind agree (nested object fields are met recursively).
+
+**Caller.** A released object local owns
+`source fields  minus  own dirty uses  minus  dirty(callee, pos) of every lend`,
+where the source is its literal (Fix 5) or the owned fields of the fresh
+factory its `Let` calls (static or method factory). The local may now be
+lent; every lend must be to a borrowed position.
+
+**Soundness conditions.** A field value is freed at the local's release
+only if all of these hold:
+1. the block is uniquely held by the local (existing block proof: fresh
+   source, every other mention a field chain or a lend to a borrower);
+2. the value in the field at creation was fresh and held by nothing else
+   (S-c, or the literal rule);
+3. no code that can reach the block copied the value out or replaced the
+   field: the caller's own uses, and the body of every callee the block is
+   lent to, transitively (S-b). Only those bodies can reach the block, by 1.
+So at release the field still holds the creation value and is its only
+holder.
+
+**Lowering confirms; an unconfirmed plan is a leak, a broken summary is a
+refusal, never a wrong free.**
+- Caller `Let`: the stored register must be the plain call (or
+  `MethodCallStatic`) of the summarized factory, as for the block.
+- Each lend: `check_object_lend` (existing) already requires the call to
+  reach the summarized body.
+- Factory body: each literal result source must have stored the summarized
+  fields raw (`struct_init_raw_fields`, the Fix 5 confirmation). The
+  summary's gates imply this statically (declared type equal, not a value
+  struct, no `@inject` constructor), so a failure is an `internal:` error,
+  like the existing fresh-factory checks.
+- Callee body: the S-b walk is run again on the tree actually lowered
+  (after `receiver_field_rewrite`); a dirty field the summary does not
+  list is an `internal:` error.
+
+**Demotes to "no release" (leak).** A `mut` non-receiver parameter, a
+value-struct receiver, a trait-typed / generic / virtual / extern callee;
+a factory with a non-literal field initializer (a parameter, a local, a
+call result, a plain string literal); a factory result that is not a
+literal, a fresh-factory call or a result local (a `Result`/`Option`
+unwrapped by `match`, an `if` statement tail); a field that any reachable
+body binds, stores, returns, passes, iterates, pushes to, uses as a
+receiver or assigns; a field of trait, `Option`, dict or object-array
+type; AOP advice, suspension, transient-scope control.
+
+**Product reach (measured before implementing).** This does NOT reach
+`ide_render_gui_frame`'s one-shot `Engine2D`
+(`gpu_4k_sweep_probe` `ide_oneshot`, software, 1920x1080, base seed
+`35d215c0`: `cap_kb_per_frame=16474`, one framebuffer per frame). Four
+independent blockers, each a demotion above:
+1. `Engine2D.create_with_backend` returns through
+   `match created: Ok(eng): return eng` on a `Result`: not a fresh factory;
+2. the framebuffer is not a direct field: it is `SoftwareBackend.buf`
+   behind `backend: RenderBackend` (trait-typed) and
+   `software_backend: SoftwareBackend?`;
+3. the same backend instance is stored in two fields of the engine;
+4. `SoftwareBackend.shutdown()` does `self.buf = []`, so at release the
+   field no longer holds the framebuffer.
+Blocker 4 means no release-at-death analysis can free it; the buffer has to
+be released where it is replaced (an explicit sole-owner release in
+`shutdown()`, or an owned-field overwrite rule). That is the next slice.
+
+## Fix 6 (2026-12-03, todo 611): implementation and evidence
+
+Implemented as designed above, in `mir/lower/object_borrow.rs`:
+- S-a: `compute_object_borrows` takes `class_handle`; a mutable `self` of a
+  `T.m` method on a class handle is summarized. Every definition must agree
+  (a `mut` non-receiver parameter in any definition drops the name).
+- S-b: `compute_field_dirty` -> `BorrowSummary::object_param_field_dirty`.
+  The walk is the Fix 5 `OwnedFieldUse`, now also recording lends of the
+  bare local (keyed exactly as `collect_lends` keys them) and taking a set
+  of neutral mentions (a factory's own result leaves).
+- S-c: `compute_fresh_owned` -> `BorrowSummary::fresh_object_owned_fields`.
+- Caller: `owned_fields_of_local` takes the summary; the `Let` arm of
+  `lowering_stmt.rs` installs the plan for a confirmed fresh-factory
+  result as well as for a literal.
+- Confirmation: `check_field_keep_summary` (every summarized body, on the
+  tree actually lowered), `arm_fresh_object_checks` (the factory's leaves
+  still account for the promised fields) and `confirm_fresh_object_source`
+  (each literal source stored them raw).
+
+`clear` left `RECEIVER_DENY`. It was listed because codegen has an
+`rt_clear` name table, so `eng.clear(..)` was never a lend and the engine
+shape could not even be block-released. Lowering has no `clear` arm, and
+`compile_call` consults that table only when no compiled function carries
+the `T.clear` name; a key is only looked up for a `T.clear` the program
+defines. The spec's exact sums prove the user body runs.
+
+One Fix 5 pin changed on purpose: a literal-bound `Bag` lent to `bag_n`
+(reads a scalar field only) now frees its array;
+`lent_instance_keeps_a_field_only_its_callee_holds` keeps the
+`park_items` half (block only).
+
+**Seeds.** Base: deployed `bin/local/simple` `35d215c0376238f3`
+(`.seed-rev` `e9597cf0662`, the tip of release/1.0.0's seed sources).
+Fixed: staged `f64a1ecb4649e56e` (`.seed-rev` `4e40e528dc3`,
+`SEED_FEATURES=vulkan,cuda`), not deployed; two builds of that revision
+gave the same sha256. All runs: JIT, `MemoryMax=12G`.
+
+**Red to green.**
+`test/01_unit/compiler_core/interpreter/jit_engine_shape_object_release_spec.spl`
+(no longer `@tag:in-development`), 18 examples: 4 positive (2,000 frames of
+64 KB against a 16,384 KB budget) and 14 negative.
+- Base: 14 of 18. The positives fail: engine frames +101,524 KB, lent to a
+  function +115,100 KB, factory chain +128,404 KB, factory local
+  +130,084 KB.
+- Fixed: 18 of 18, plain and with `SIMPLE_MEM_HARDEN=1`; growth 0 KB on all
+  four (the first reads -7,104 KB).
+
+**RSS and time**, `/usr/bin/time`, median of 3 alternated rounds
+(B F F B B F). The host was loaded (load average 9, other lanes running),
+so the times are noisy; individual rounds are in the PR.
+
+| shape | base | fixed |
+|---|---|---|
+| engine shape, 20,000 frames of 64 KB (`Eng.create`, `clear`, `checksum`, `shutdown`) | 1,313,392 KB / 4.62 s | 32,880 KB / 2.36 s |
+| `var e = Sm.create(i)` (4-element array field), `e.touch(1)`, `e.first()`, 1,000,000 iterations | 176,268 KB / 2.89 s | 36,576 KB / 0.35 s |
+| field reads of a `Pt` local, 1,000,000 iterations (Fix 1 control) | 27,916 KB / 1.10 s | 36,472 KB / 0.19 s |
+
+**Sibling release specs** on the fixed seed, plain and with HARDEN, no
+`double free` and no `internal:` line: block array 35/35, block object
+11/11, receiver 12/12, factory 15/15, temporary 14/14, heap field 27/27,
+`jit_lambda_early_return_spec` 6/6, `jit_two_trait_vtable_spec` 3/3,
+`jit_named_method_args_spec` 4/4, `harden_double_free_spec` 3/3 (its own
+fixture prints the one expected `double free` line).
+
+**Mutation check.** Seed `73ae0c02b650fc29` (deleted after the run) turns
+the new guards off: `FieldUses::dirty` reports no field as held (own uses
+and callee sets ignored) and `check_field_keep_summary` returns at once.
+Each negative was run alone as a program, plain and with HARDEN. On the
+fixed seed all 14 print the exact value in both modes. On the mutated seed
+9 of 14 read wrong values:
+- a `me` method storing the field to a global, the same through another
+  method, a method storing it through a bare field name, a method returning
+  it, a borrowing function storing it, a factory parking it, a factory
+  whose result parks it: 20,981 or 21,000 for 22,015;
+- a method pushing the field into another object and a `me` method pushing
+  it into a global array: garbage sums (for example 10,067,826,691,318 for
+  529,500; 16,099 with HARDEN).
+
+Five stay green on the mutated seed, so the spec does not prove their
+guard by value (the MIR pins below pin the analysis for them):
+- the cached instance and the factory storing a shared array are decided
+  by older guards (not a fresh factory; not a literal initializer);
+- the field moved between instances: after the move each instance holds a
+  unique array, so freeing it is not observable;
+- the field replaced by a shared array: the reads stay correct (the
+  field store of a place copies the array, so the instance holds a
+  private copy);
+- the shutdown that already frees the field: a second `rt_array_free` of
+  the same buffer neither aborts under HARDEN nor changes the sums here
+  (not traced further).
+
+**MIR pins.** `mir/lower/tests/engine_shape_release_tests.rs`, 24 pins:
+- frees block and both buffers: the engine shape; a never-lent factory
+  result; a lend to a borrowing function (direct and through another
+  function); a lent literal; factory through factory with a `me` method
+  calling a `me` method; a factory returning a cleared local; a recursive
+  `me` method; the order (two `rt_array_free`, then `rt_free`); nothing
+  freed inside the factory or the method;
+- keeps exactly the affected field: a `me` method storing it (direct and
+  transitive), a method returning it, pushing it, growing it (`push`),
+  iterating it, replacing it (`= g`, `= []`); a field moved between two
+  instances (both lose it); a borrowing function storing it; a recursive
+  method storing it; the caller holding it; a factory parking it, parking
+  it through a method, storing a global, storing a parameter, or sharing
+  it on one of two result leaves;
+- frees nothing: a cached instance, a method keeping `self`, a `mut`
+  parameter, a stored instance, the interpreter lane.
+
+`mir::` unit tests: 928 pass, plus the 1 pre-existing parse failure
+(`deref_assignment_after_multiline_call_lowers_to_mir`).
+
+**`jit_*` sweep.** 89 files (`git ls-files 'test/**/jit_*_spec.spl'`), plain,
+both seeds run side by side in two worktrees of the same commit: 67 pass
+on the base and 68 on the fixed seed. The per-file verdict lines are
+identical except for this spec (base 13/17 at the swept commit, fixed
+17/17). No log on either seed has a `double free` or an `internal:` line,
+so no summarized body or factory was refused at lowering.
+
+**GPU frame-memory specs** (real library code, nvidia ICD, serialized under
+the GPU flock): `gui_retained_vulkan_frame_memory`, `web_frame_memory` and
+`web_vulkan_glyph_cap_rss` pass on the base seed, on the fixed seed and on
+the fixed seed with `SIMPLE_MEM_HARDEN=1`. Every run reports `mismatches=0`
+and has no `double free`, `internal:` or exit-86 line. So the `me`
+methods of `src/lib` that are now summarized as borrowers (`Engine2D.clear`
+and the like), and the factories that now carry owned fields, lower
+without a refusal and free nothing that is still read.
+
+**Product effect: none, as predicted in the design.**
+`test/05_perf/graphics_2d/gpu_4k_sweep_probe.spl`, `SWEEP_SCENE=ide_oneshot`,
+`SWEEP_LANE=software`, 1920x1080, 20 frames:
+
+| seed | cap_kb_per_frame | rss_kb_per_frame | median_ms | mismatches |
+|---|---|---|---|---|
+| base `35d215c0` | 16,474 | 8,922 | 18.7 | 0 |
+| fixed `f64a1ecb` | 16,474 | 1,735 | 16.5 | 0 |
+
+The capacity growth is one 1920x1080 framebuffer per frame (16,200 KB)
+and did not move. `rss_kb_per_frame` is not a stable signal on this probe
+(it reads -225 MB total on the base run). The four blockers are listed in
+the design section; the framebuffer is dropped by
+`SoftwareBackend.shutdown()` (`self.buf = []`) before the engine dies, so
+it has to be released at that overwrite.
 
 ## Not covered (still leaks)
 
@@ -719,15 +974,24 @@ These shapes still leak (todo 611, narrowed 2026-12-03):
   copy is kept, never freed);
 - array and string locals in a module-init function (only object locals
   were admitted, Fix 4);
-- the field values of an instance that is built by a factory, or lent to
-  any callee (its own methods included), or whose field value is iterated,
-  interpolated, passed or used as a receiver. Only a literal-bound,
-  never-lent local frees them (Fix 5). This is the per-frame engine shape
-  (`var eng = Engine2D.create_with_backend(..)`, drawing calls,
-  `shutdown()`): 20,000 frames of 64 KB keep 1.33 GB before and after
-  Fix 5. It needs a factory summary of owned fields plus a borrow
-  summary that also covers field values and `me` methods. The red spec
-  is `jit_engine_shape_object_release_spec.spl` (`@tag:in-development`).
+- a field value that Fix 6 demotes (see "Fix 6 design", "Demotes to no
+  release"): one that a reachable body binds, stores, returns, passes,
+  iterates, interpolates, pushes to or uses as a receiver; one behind a
+  trait-typed, `Option`, dict or object-array field; one from a factory
+  whose result is not a literal, a fresh-factory call or a result local
+  (a `Result`/`Option` unwrapped by `match`); the field values of an
+  UNBOUND temporary (`Eng.create(4).sum()` frees the block only);
+- a field value that is REPLACED before the instance dies
+  (`shutdown()` doing `self.buf = []`). This is the product per-frame
+  engine: `ide_render_gui_frame`'s one-shot `Engine2D` still keeps one
+  framebuffer per frame (16,474 KB per frame at 1920x1080 before and after
+  Fix 6). No release-at-death rule can reach it; the buffer has to be
+  released at the overwrite, either by an explicit sole-owner release in
+  `SoftwareBackend.shutdown()` (pure Simple, `heap_release_sole_u32_array`,
+  after proving `read_pixels` hands out a copy) or by an owned-field
+  overwrite rule in the seed. The factory (`Engine2D.create_with_backend`
+  returns through `match` on a `Result`) and the trait-typed, doubly
+  stored backend field block the summaries as well.
 
 This is the same design item as
 `caret_cs_jit_lane_never_frees_rss_growth_2026-11-14.md`.
