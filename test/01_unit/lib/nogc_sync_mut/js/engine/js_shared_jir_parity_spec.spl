@@ -1,0 +1,172 @@
+# Differential parity, HotspotService native-entry proof, and fail-closed budget
+# verification for JS bytecode -> JIR v1 lowering (`js_jir_lower.spl`, TODO 575).
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+fn _run_js(source: text, enable_jit: bool, step_budget: i64) -> (text, i64, i64, i64, i64, i64):
+    val logger = JsLogger.new("js-shared-jir-spec", LogLevel.Error)
+    val interp = JsInterpreter.new(logger)
+    if step_budget > 0:
+        interp.execution_step_budget = step_budget
+    if not enable_jit:
+        var cfg = interp.jir_state.coordinator.hotspot.config
+        cfg.allow_jit = false
+        interp.jir_state.coordinator.hotspot.config = cfg
+    match JsParser.new(source, logger).parse_program():
+        Ok(stmts):
+            match interp.execute(stmts):
+                Ok(last):
+                    val out = match interp.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: js_to_string(last)
+                    var total_native_entries: i64 = 0
+                    var fid = 0
+                    while fid < interp.functions.len():
+                        total_native_entries = total_native_entries + interp.jir_state.coordinator.native_entry_count(fid * 2)
+                        total_native_entries = total_native_entries + interp.jir_state.coordinator.native_entry_count(fid * 2 + 1)
+                        fid = fid + 1
+                    return (
+                        out,
+                        interp.jir_state.coordinator.jit_compiled_count,
+                        interp.jir_state.coordinator.jit_native_calls,
+                        total_native_entries,
+                        interp.jir_state.coordinator.jit_deopt_count,
+                        interp.execution_steps_remaining
+                    )
+                Err(e):
+                    return ("ERR:{e.message}", interp.jir_state.coordinator.jit_compiled_count, interp.jir_state.coordinator.jit_native_calls, 0, interp.jir_state.coordinator.jit_deopt_count, interp.execution_steps_remaining)
+        Err(e):
+            return ("PARSE:{e.message}", 0, 0, 0, 0, 0)
+
+fn _expect_jir_parity(source: text, expected: text, expect_compiled: bool):
+    val (bc_out, bc_comp, _, _, _, _) = _run_js(source, false, 0)
+    val (jir_out, jir_comp, jir_calls, jir_entries, _, _) = _run_js(source, true, 0)
+    expect(bc_comp).to_equal(0)
+    expect(bc_out).to_equal(expected)
+    expect(jir_out).to_equal(bc_out)
+    if expect_compiled:
+        expect(jir_comp > 0).to_equal(true)
+        expect(jir_calls > 0).to_equal(true)
+        expect(jir_entries > 0).to_equal(true)
+
+describe "JS bytecode -> shared JIR v1 parity and fail-closed gates":
+    it "matches bytecode exactly and executes via HotspotService native entries for fib, b1, loop200k, and call50k":
+        _expect_jir_parity(
+            "function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); } var r = '' + fib(20);",
+            "6765",
+            true
+        )
+        _expect_jir_parity(
+            "function b1(n) { var s = 0; var i = 0; while (i < n) { s = s + (i * 3 + 1) % 7; i = i + 1; } return s; } var r = '' + b1(4000);",
+            "11996",
+            true
+        )
+        _expect_jir_parity(
+            "function loop200k() { var s = 0; for (var i = 0; i < 200000; i = i + 1) { s = s + i; } return s; } var r = '' + loop200k();",
+            "19999900000",
+            true
+        )
+        _expect_jir_parity(
+            "function step(x) { return x + 1; } function call50k() { var s = 0; for (var i = 0; i < 50000; i = i + 1) { s = step(s); } return s; } var r = '' + call50k();",
+            "50000",
+            true
+        )
+
+    it "matches IEEE-754 floats, division, negative zero, and 32-bit bitwise JS semantics":
+        _expect_jir_parity(
+            "function calc(a, b) { return (a / b) + (a * 0.5) - (b / 4); } function run() { var acc = 0; for (var i = 0; i < 10; i++) { acc = calc(7, 2); } return '' + acc; } var r = run();",
+            "6.5",
+            true
+        )
+        _expect_jir_parity(
+            "function bits_num(a, b) { return ((a & b) | 1) + (a << 2) + (a >>> 1) + (~b); } function run() { var acc = 0; for (var i = 0; i < 10; i++) { acc = bits_num(7, 3); } return '' + acc; } var r = run();",
+            "30",
+            true
+        )
+        _expect_jir_parity(
+            "function nz(x) { var z = -0; return 1 / (x * z); } var v = 0; for (var i = 0; i < 12; i++) { v = nz(3); } var r = '' + (v < 0);",
+            "true",
+            true
+        )
+
+    it "deopts cleanly back to bytecode on integer safe-range overflow with zero value drift":
+        val src = "function bigmul(a, b) { return a * b; } var s = 0; for (var i = 0; i < 12; i++) { s = bigmul(200000000, 200000000); } var r = '' + s;"
+        val (bc_out, _, _, _, _, _) = _run_js(src, false, 0)
+        val (jir_out, jir_comp, _, _, jir_deopt, _) = _run_js(src, true, 0)
+        expect(bc_out).to_equal("40000000000000000")
+        expect(jir_out).to_equal(bc_out)
+        expect(jir_comp > 0).to_equal(true)
+        expect(jir_deopt > 0).to_equal(true)
+
+    it "invalidates compiled callers when a global sibling callee is rebound":
+        val logger = JsLogger.new("js-jir-rebind", LogLevel.Error)
+        val interp = JsInterpreter.new(logger)
+        val src1 = "function helper(x) { return x + 1; } function run(n) { var s = 0; for (var i = 0; i < n; i++) { s = helper(s); } return s; } var r1 = run(10);"
+        match JsParser.new(src1, logger).parse_program():
+            Ok(stmts1):
+                expect(interp.execute(stmts1).is_ok()).to_equal(true)
+                expect(js_to_string(interp.lookup_global_value("r1").unwrap())).to_equal("10")
+            Err(e):
+                expect("parse1: {e.message}").to_equal("")
+        val src2 = "helper = function(x) { return x + 3; }; var r2 = run(10);"
+        match JsParser.new(src2, logger).parse_program():
+            Ok(stmts2):
+                expect(interp.execute(stmts2).is_ok()).to_equal(true)
+                expect(js_to_string(interp.lookup_global_value("r2").unwrap())).to_equal("30")
+            Err(e):
+                expect("parse2: {e.message}").to_equal("")
+
+    it "enforces fail-closed step limits and catchable stack overflow in JIR execution":
+        val (err_steps, comp_s, _, _, _, rem_s) = _run_js(
+            "function spin() { var s = 0; while (true) { s = s + 1; } return s; } var r = '' + spin();",
+            true,
+            200
+        )
+        expect(comp_s > 0).to_equal(true)
+        expect(err_steps).to_equal("ERR:RangeError: Script execution step limit reached")
+        expect(rem_s).to_equal(0)
+
+        val (err_stack, comp_st, _, _, _, _) = _run_js(
+            "function bad_rec(x) { return bad_rec(x + 1) + 1; } var r = ''; try { bad_rec(0); r = 'ok'; } catch (e) { r = '' + e; }",
+            true,
+            5000000
+        )
+        expect(comp_st > 0).to_equal(true)
+        expect(err_stack).to_contain("RangeError: Maximum call stack size exceeded")
+
+    it "preserves mixed bool/num control-flow merges, -0 mul/mod parity, and strict equality":
+        _expect_jir_parity(
+            "function mix3(flag) { var x = false; if (flag > 0) { x = 5; } else { x = true; } return x + 1; } var acc = 0; for (var i = 0; i < 30; i++) { acc += mix3(1); } var r = acc + ':' + mix3(0);",
+            "180:2",
+            true
+        )
+        _expect_jir_parity(
+            "function pos(n) { return n > 0; } function callmix(flag) { var x = pos(flag); if (flag > 10) { x = 5; } else { x = pos(flag); } return x + 1; } var a = 0; for (var i = 0; i < 20; i++) { a += callmix(20); } var r = a + ':' + callmix(5) + ':' + callmix(-1);",
+            "120:2:1",
+            true
+        )
+        _expect_jir_parity(
+            "function mixf2(flag) { var x = false; if (flag > 0) { x = 2.5; } else { x = true; } return x + 1.0; } var a = 0; for (var i = 0; i < 20; i++) { a += mixf2(1); } var r = a + ':' + mixf2(0);",
+            "70:2",
+            true
+        )
+        _expect_jir_parity(
+            "function nz(x) { return x * 0; } var a = 0; for (var i = 0; i < 10; i++) { a += nz(-5); } var r = a + ':' + (1 / nz(-5));",
+            "0:-Infinity",
+            false
+        )
+        _expect_jir_parity(
+            "function rm(x) { return x % 5; } var a = 0; for (var i = 0; i < 15; i++) { a += rm(7); } var r = a + ':' + (1 / rm(-5));",
+            "30:-Infinity",
+            true
+        )
+        _expect_jir_parity(
+            "function chk(n) { if (n === true) { return 1; } return 0; } var s = 0; for (var i = 0; i < 15; i++) { s += chk(1); } var r = s + ':' + chk(1);",
+            "0:0",
+            false
+        )
