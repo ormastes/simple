@@ -24123,8 +24123,8 @@ int __simple_startup_before_main(int argc, char **argv) {
                 SIMPLE_STARTUP_ASPECT_ENV);
         return 1;
     }
-    const char *option = "--startup-extension";
-    size_t option_len = strlen(option);
+    const char *option = SIMPLE_STARTUP_EXTENSION_OPTION;
+    const size_t option_len = sizeof(SIMPLE_STARTUP_EXTENSION_OPTION) - 1;
     int i;
 
     /* Stable order: environment list first, then argv from left to right. */
@@ -24134,8 +24134,9 @@ int __simple_startup_before_main(int argc, char **argv) {
     for (i = 1; i < argc; i++) {
         const char *arg = argv[i];
         const char *path = NULL;
-        if (strcmp(arg, "--") == 0) break;
-        if (strcmp(arg, option) == 0) {
+        enum simple_startup_arg_kind kind = simple_startup_arg_kind(arg);
+        if (kind == SIMPLE_STARTUP_ARG_DELIMITER) break;
+        if (kind == SIMPLE_STARTUP_ARG_SPLIT) {
             if (i + 1 >= argc || !argv[i + 1][0] ||
                 strcmp(argv[i + 1], "--") == 0) {
                 fprintf(stderr,
@@ -24144,8 +24145,7 @@ int __simple_startup_before_main(int argc, char **argv) {
                 return 1;
             }
             path = argv[++i];
-        } else if (strncmp(arg, option, option_len) == 0 &&
-                   arg[option_len] == '=') {
+        } else if (kind == SIMPLE_STARTUP_ARG_JOINED) {
             path = arg + option_len + 1;
             if (!path[0]) {
                 fprintf(stderr,

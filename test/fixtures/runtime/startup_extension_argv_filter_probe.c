@@ -1,14 +1,19 @@
 #include "runtime_startup_args.h"
 #include <stdio.h>
 
-static int check(int argc, char **argv, int expected_argc,
-        const char *expected_1, const char *expected_2) {
+static int check(int argc, char **argv, int expected_argc, char **expected) {
     char **owned = NULL;
     char **visible = NULL;
     int count = simple_runtime_filter_startup_args(argc, argv, &owned, &visible);
-    int ok = count == expected_argc;
-    if (ok && expected_1) ok = strcmp(visible[1], expected_1) == 0;
-    if (ok && expected_2) ok = strcmp(visible[2], expected_2) == 0;
+    int ok = count == expected_argc && visible[count] == NULL;
+    for (int i = 0; ok && i < expected_argc; ++i)
+        ok = strcmp(visible[i], expected[i]) == 0;
+    /* A previously published view can itself become the next input. This
+     * covers both inline aliasing and owned heap replacement. */
+    count = simple_runtime_filter_startup_args(count, visible, &owned, &visible);
+    ok = ok && count == expected_argc && visible[count] == NULL;
+    for (int i = 0; ok && i < expected_argc; ++i)
+        ok = strcmp(visible[i], expected[i]) == 0;
     free(owned);
     return ok;
 }
@@ -19,10 +24,32 @@ int main(void) {
     char *repeated[] = {"app", "--startup-extension=a.so",
         "--startup-extension", "b.so", "user", NULL};
     char *terminated[] = {"app", "--", "--startup-extension=a.so", NULL};
-    if (!check(3, equals, 2, "user", NULL)) return 1;
-    if (!check(4, split, 2, "user", NULL)) return 2;
-    if (!check(5, repeated, 2, "user", NULL)) return 3;
-    if (!check(3, terminated, 3, "--", "--startup-extension=a.so")) return 4;
-    puts("PASS startup extension argv filtering: 4 cases");
+    char *user[] = {"app", "user", NULL};
+    char *one[] = {"--startup-extension", NULL};
+    char *none[] = {NULL};
+    char *near_matches[] = {"app", "", "-", "--startup-extensio",
+        "--startup-extension-extra", "--startup-extensionx=value", "--=", NULL};
+    char *empty_joined[] = {"app", "--startup-extension=", "user", NULL};
+    char *missing_split[] = {"app", "--startup-extension", NULL};
+    char *app_only[] = {"app", NULL};
+    char *tail[] = {"app", "--startup-extension=a.so", "--", "--startup-extension",
+        "a", "b", "c", "d", "e", "f", "g", NULL};
+    char *tail_expected[] = {"app", "--", "--startup-extension",
+        "a", "b", "c", "d", "e", "f", "g", NULL};
+    if (!check(3, equals, 2, user)) return 1;
+    if (!check(4, split, 2, user)) return 2;
+    if (!check(5, repeated, 2, user)) return 3;
+    if (!check(3, terminated, 3, terminated)) return 4;
+    if (!check(1, one, 1, one)) return 5;
+    if (!check(0, none, 0, none)) return 6;
+    if (!check(7, near_matches, 7, near_matches)) return 7;
+    if (!check(3, empty_joined, 2, user)) return 8;
+    if (!check(2, missing_split, 1, app_only)) return 9;
+    if (!check(11, tail, 10, tail_expected)) return 10;
+    /* Filtered views leave the original vector for pre-main loading. */
+    if (strcmp(tail[1], "--startup-extension=a.so") != 0 ||
+        strcmp(tail[2], "--") != 0 || strcmp(tail[3], "--startup-extension") != 0)
+        return 11;
+    puts("PASS startup extension argv filtering: 10 cases plus original view");
     return 0;
 }
