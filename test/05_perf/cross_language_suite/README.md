@@ -236,3 +236,40 @@ memory parity. Full modern SSpec runtime execution, rebuilt release
 fixture artifacts, actual native/JIT/interpreter admission, warmup,
 kernel timing, OS memory metrics and cross-target qualification remain
 deferred until the release build lane is ready.
+
+### Execution-only artifact reuse (opt-in)
+
+Add `--reuse-matched-artifacts` to a matched, parameterized execution run only
+when the build/runtime closure is already sealed. The cache has a private
+invocation lifetime; it is deleted at exit, never read from another run, and
+never applies to build-cost measurement or the default/legacy workload cases.
+
+For each enabled native lane provide its complete input closure as a nonempty
+GNU `sha256sum` manifest via `SUITE_MATCHED_SIMPLE_CLOSURE`,
+`SUITE_MATCHED_C_CLOSURE`, `SUITE_MATCHED_RUST_CLOSURE`, or
+`SUITE_MATCHED_GO_CLOSURE`. The manifest uses absolute paths or paths relative
+to the repository root (the runner's working directory). It must include all
+transitive source/import inputs, runtime libraries and headers, linker/sysroot/
+compiler wrapper inputs, and any other selected build/runtime artifacts.
+Generating a complete closure remains the responsibility of the provenance
+producer: checksum validation proves listed bytes, not completeness. Preserve
+the manifest and source/toolchain snapshot with the qualification receipt.
+Do not use an incomplete manifest for a qualified run.
+
+Each lookup checks the manifest contents and verifies every listed file,
+then binds the fixture source bytes, resolved compiler executable bytes, exact
+native command and backend, target host facts and process environment digest.
+Output filenames are the only normalized command argument (the application
+execution contract is independent of artifact filename). A successful build is
+eligible only if its identity is unchanged after compilation. The cached
+executable and copied output are checked by SHA-256 before use. No reuse is
+attempted without a verified manifest, hash support, a matched case, or a
+non-seed Simple compiler. Unverified inputs compile separately for each row
+using the ordinary path; they do not gain qualification by default.
+
+The opt-in SDN receipt adds `artifact_build_events` with workload/lane,
+status (`built`, `hit`, `failed`, `changed`, `closure-unverified`,
+`legacy-or-unadmitted`), key and artifact SHA-256 or `none`. These are build
+admission data, not compiler timing samples. Each parameter row still executes
+and checks its own exact output oracle independently. Run the deterministic
+no-compiler control with `--selftest-matched-artifact-cache`.

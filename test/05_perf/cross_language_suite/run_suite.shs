@@ -19,10 +19,12 @@ set -eu
 #   --simple-bin PATH  override Simple binary path
 #   --out PATH         output SDN receipt path
 #   --selftest-matched-oracle exercise exact output admission with negative controls
+#   --reuse-matched-artifacts opt-in execution-only native reuse with verified closures
+#   --selftest-matched-artifact-cache exercise compile-count and cache invalidation controls
 #   --help             show this help
 
 usage() {
-    sed -n '10,23p' "$0"
+    sed -n '10,25p' "$0"
 }
 
 RUNS=3
@@ -32,6 +34,8 @@ WITH_INTERP=0
 SIMPLE_BIN="${SIMPLE_BIN:-}"
 OUT_PATH=""
 SELFTEST_MATCHED_ORACLE=0
+SELFTEST_MATCHED_ARTIFACT_CACHE=0
+REUSE_MATCHED_ARTIFACTS=0
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -43,6 +47,8 @@ while [ "$#" -gt 0 ]; do
         --simple-bin) SIMPLE_BIN=${2:?missing simple-bin}; shift 2 ;;
         --out) OUT_PATH=${2:?missing out}; shift 2 ;;
         --selftest-matched-oracle) SELFTEST_MATCHED_ORACLE=1; shift ;;
+        --selftest-matched-artifact-cache) SELFTEST_MATCHED_ARTIFACT_CACHE=1; shift ;;
+        --reuse-matched-artifacts) REUSE_MATCHED_ARTIFACTS=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "error=unknown_argument value=$1" >&2; usage >&2; exit 2 ;;
     esac
@@ -68,13 +74,15 @@ ARTIFACT_DIR="${SUITE_ARTIFACT_DIR:-$ROOT/build/test-artifacts/05_perf/cross_lan
 mkdir -p "$ARTIFACT_DIR"
 ARTIFACT_DIR=$(CDPATH= cd -- "$ARTIFACT_DIR" && pwd -P)
 [ -n "$OUT_PATH" ] || OUT_PATH="$ARTIFACT_DIR/receipt.sdn"
-if [ "$SELFTEST_MATCHED_ORACLE" = 1 ]; then
-    SCRATCH=$(mktemp -d "$ARTIFACT_DIR/matched-oracle-selftest.XXXXXX")
+if [ "$SELFTEST_MATCHED_ORACLE" = 1 ] || [ "$SELFTEST_MATCHED_ARTIFACT_CACHE" = 1 ] || [ "$REUSE_MATCHED_ARTIFACTS" = 1 ]; then
+    SCRATCH=$(mktemp -d "$ARTIFACT_DIR/matched-execution.XXXXXX")
 else
     SCRATCH="$ARTIFACT_DIR/scratch"
     rm -rf "$SCRATCH"
 fi
-mkdir -p "$SCRATCH/bin" "$SCRATCH/java" "$SCRATCH/async" "$(dirname -- "$OUT_PATH")"
+mkdir -p "$SCRATCH/bin" "$SCRATCH/java" "$SCRATCH/async" "$SCRATCH/artifacts" "$(dirname -- "$OUT_PATH")"
+ARTIFACT_EVENTS="$SCRATCH/artifact-events.tsv"
+: >"$ARTIFACT_EVENTS"
 
 cleanup() {
     rm -rf "$SCRATCH" >/dev/null 2>&1 || :
@@ -82,6 +90,221 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 
 tool_path() { command -v "$1" 2>/dev/null || :; }
+
+# Execution-only compiled artifact reuse. Build flags and their actual command
+# are generated together. A supplied closure manifest must identify every
+# transitive build/runtime/toolchain input, and must verify before reuse.
+# An absent/unverified manifest never enables artifact reuse.
+artifact_digest() {
+    _digest_line=$(sha256sum -- "$1" 2>/dev/null) || return 1
+    _digest_value=${_digest_line%% *}
+    [ "${#_digest_value}" = 64 ] || return 1
+    case "$_digest_value" in *[!0-9a-f]*) return 1 ;; esac
+    printf '%s\n' "$_digest_value"
+}
+
+artifact_cache_key() (
+    _key_lane=$1; _key_out=$2; _key_src=$3; _key_tool=$4; _key_manifest=$5
+    shift 5
+    [ -n "$_key_manifest" ] && [ -s "$_key_manifest" ] || exit 1
+    command -v sha256sum >/dev/null 2>&1 || exit 1
+    _key_manifest_hash=$(artifact_digest "$_key_manifest") || exit 1
+    sha256sum --check --strict --status -- "$_key_manifest" || exit 1
+    [ "$(artifact_digest "$_key_manifest")" = "$_key_manifest_hash" ] || exit 1
+    _key_src_hash=$(artifact_digest "$_key_src") || exit 1
+    _key_tool_path=$(tool_path "$_key_tool")
+    [ -n "$_key_tool_path" ] || exit 1
+    _key_tool_hash=$(artifact_digest "$_key_tool_path") || exit 1
+    # NUL-delimited environment names/values avoid ambiguous multiline
+    # values. Order changes are harmless cache misses, never false hits.
+    _key_env_hash=$(env -0 | sha256sum) || exit 1
+    [ "${_key_env_hash%% *}" != e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 ] || exit 1
+    _key_host=$(uname -sm) || exit 1
+    _key_line=$({
+        printf '%s\0' 'matched-execution-v1' "$_key_lane" "$_key_host" "$_key_src" "$_key_src_hash" "$_key_tool_path" "$_key_tool_hash" "$_key_manifest_hash" "${_key_env_hash%% *}"
+        # Output filename varies per row and is not a codegen input.
+        for _key_arg do
+            if [ "$_key_arg" = "$_key_out" ]; then
+                printf '%s\0' '@OUTPUT@'
+            else
+                printf '%s\0' "$_key_arg"
+            fi
+        done
+    } | sha256sum) || exit 1
+    _key_value=${_key_line%% *}
+    [ "${#_key_value}" = 64 ] || exit 1
+    case "$_key_value" in *[!0-9a-f]*) exit 1 ;; esac
+    printf '%s\n' "$_key_value"
+)
+
+artifact_event() {
+    # These are build admission receipts, not timing samples.
+    [ "${REUSE_MATCHED_ARTIFACTS:-0}" = 1 ] || return 0
+    printf '%s\t%s\t%s\t%s\t%s\n' "${wk:-control}" "$_build_lane" "$1" "$2" "$3" >>"$ARTIFACT_EVENTS"
+}
+
+build_execution_artifact() (
+    _build_lane=$1; _build_out=$2; _build_src=$3; _build_tool=$4
+    case "$_build_lane" in
+        simple_native)
+            _build_manifest=${SUITE_MATCHED_SIMPLE_CLOSURE:-}
+            set -- "$_build_tool" compile "$_build_src" -o "$_build_out" --native ;;
+        c)
+            _build_manifest=${SUITE_MATCHED_C_CLOSURE:-}
+            set -- "$_build_tool" -O2 "$_build_src" -lm -lpthread -o "$_build_out" ;;
+        rust)
+            _build_manifest=${SUITE_MATCHED_RUST_CLOSURE:-}
+            set -- "$_build_tool" -C opt-level=2 "$_build_src" -o "$_build_out" ;;
+        go)
+            _build_manifest=${SUITE_MATCHED_GO_CLOSURE:-}
+            set -- "$_build_tool" build -o "$_build_out" "$_build_src" ;;
+        *) exit 2 ;;
+    esac
+    rm -f -- "$_build_out" || exit 1
+    _build_key=""
+    _build_uncached=disabled
+    if [ "${REUSE_MATCHED_ARTIFACTS:-0}" = 1 ]; then
+        _build_uncached=legacy-or-unadmitted
+    fi
+    if [ "${REUSE_MATCHED_ARTIFACTS:-0}" = 1 ] && [ -n "${MATCHED_DIR:-}" ] &&
+        { [ "$_build_lane" != simple_native ] || [ "$SIMPLE_ADMIT" = pure-simple ]; }; then
+        _build_uncached=closure-unverified
+        _build_key=$(artifact_cache_key "$_build_lane" "$_build_out" "$_build_src" "$_build_tool" "$_build_manifest" "$@") || _build_key=""
+        if [ -n "$_build_key" ]; then
+            _build_cached="$SCRATCH/artifacts/$_build_key"
+            if [ -x "$_build_cached" ] && [ -s "$_build_cached.sha256" ] &&
+                _build_actual=$(artifact_digest "$_build_cached") &&
+                [ "$_build_actual" = "$(cat "$_build_cached.sha256")" ]; then
+                cp -p -- "$_build_cached" "$_build_out" || exit 1
+                [ "$(artifact_digest "$_build_out")" = "$_build_actual" ] || exit 1
+                [ "$(artifact_cache_key "$_build_lane" "$_build_out" "$_build_src" "$_build_tool" "$_build_manifest" "$@")" = "$_build_key" ] || exit 1
+                artifact_event hit "$_build_key" "$_build_actual" || exit 1
+                exit 0
+            fi
+            rm -f -- "$_build_cached" "$_build_cached.sha256" || exit 1
+        fi
+    fi
+    if ! "$@" >/dev/null 2>&1 || [ ! -x "$_build_out" ]; then
+        artifact_event failed "${_build_key:-none}" none
+        rm -f -- "$_build_out" || exit 1
+        exit 1
+    fi
+    if [ -n "$_build_key" ]; then
+        _build_after=$(artifact_cache_key "$_build_lane" "$_build_out" "$_build_src" "$_build_tool" "$_build_manifest" "$@") || _build_after=""
+        if [ "$_build_after" != "$_build_key" ]; then
+            artifact_event changed "$_build_key" none
+            rm -f -- "$_build_out" || exit 1
+            exit 1
+        fi
+        cp -p -- "$_build_out" "$_build_cached" || exit 1
+        _build_hash=$(artifact_digest "$_build_cached") || exit 1
+        printf '%s\n' "$_build_hash" >"$_build_cached.sha256" || exit 1
+        artifact_event built "$_build_key" "$_build_hash" || exit 1
+    else
+        _build_hash=none
+        if [ "${REUSE_MATCHED_ARTIFACTS:-0}" = 1 ]; then
+            _build_hash=$(artifact_digest "$_build_out") || _build_hash=none
+        fi
+        artifact_event "$_build_uncached" none "$_build_hash" || exit 1
+    fi
+)
+
+artifact_cache_selftest() (
+    REUSE_MATCHED_ARTIFACTS=1
+    MATCHED_DIR=artifact_control
+    SIMPLE_ADMIT=pure-simple
+    _test_dir="$SCRATCH/control"
+    mkdir -p "$_test_dir" "$SCRATCH/artifacts"
+    ARTIFACT_EVENTS="$_test_dir/events.tsv"
+    : >"$ARTIFACT_EVENTS"
+    _test_tool="$_test_dir/fake-compiler"
+    _test_src="$_test_dir/source"
+    _test_runtime="$_test_dir/runtime"
+    _test_count="$_test_dir/calls"
+    export ARTIFACT_SELFTEST_COUNT="$_test_count"
+    export ARTIFACT_SELFTEST_FAIL_FILE="$_test_dir/fail"
+    printf 'source-v1\n' >"$_test_src"
+    printf 'runtime-v1\n' >"$_test_runtime"
+    cat >"$_test_tool" <<'EOF'
+#!/bin/sh
+set -eu
+printf 'compile\n' >>"$ARTIFACT_SELFTEST_COUNT"
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = -o ]; then shift; out=$1; break; fi
+    shift
+done
+if [ -f "$ARTIFACT_SELFTEST_FAIL_FILE" ]; then
+    printf 'partial\n' >"$out"
+    exit 7
+fi
+printf '#!/bin/sh\nprintf "compiled\\n"\n' >"$out"
+chmod +x "$out"
+EOF
+    chmod +x "$_test_tool"
+    SUITE_MATCHED_C_CLOSURE="$_test_dir/closure.sha256"
+    SUITE_MATCHED_RUST_CLOSURE="$SUITE_MATCHED_C_CLOSURE"
+    SUITE_MATCHED_SIMPLE_CLOSURE="$SUITE_MATCHED_C_CLOSURE"
+    sha256sum "$_test_runtime" >"$SUITE_MATCHED_C_CLOSURE"
+    _test_out="$_test_dir/out"
+    _test_alt="$_test_dir/out-other"
+    build_execution_artifact c "$_test_out" "$_test_src" "$_test_tool"
+    build_execution_artifact c "$_test_alt" "$_test_src" "$_test_tool"
+    [ "$(wc -l <"$_test_count" | tr -d ' ')" = 1 ] || exit 1
+    cmp "$_test_out" "$_test_alt"
+    [ "$("$_test_alt")" = compiled ] || exit 1
+    _flag_o2=$(artifact_cache_key c "$_test_out" "$_test_src" "$_test_tool" "$SUITE_MATCHED_C_CLOSURE" "$_test_tool" -O2 "$_test_src" -lm -lpthread -o "$_test_out")
+    _flag_o3=$(artifact_cache_key c "$_test_out" "$_test_src" "$_test_tool" "$SUITE_MATCHED_C_CLOSURE" "$_test_tool" -O3 "$_test_src" -lm -lpthread -o "$_test_out")
+    [ "$_flag_o2" != "$_flag_o3" ] || exit 1
+
+    # Changed actual flag/backend, source bytes, compiler bytes, runtime
+    # closure, or environment must never reuse the first artifact.
+    build_execution_artifact rust "$_test_out" "$_test_src" "$_test_tool"
+    printf 'source-v2\n' >"$_test_src"
+    build_execution_artifact c "$_test_out" "$_test_src" "$_test_tool"
+    printf '\n# compiler-v2\n' >>"$_test_tool"
+    build_execution_artifact c "$_test_out" "$_test_src" "$_test_tool"
+    printf 'runtime-v2\n' >"$_test_runtime"
+    # Deliberately stale manifest falls back to fresh compile.
+    build_execution_artifact c "$_test_out" "$_test_src" "$_test_tool"
+    sha256sum "$_test_runtime" >"$SUITE_MATCHED_C_CLOSURE"
+    build_execution_artifact c "$_test_out" "$_test_src" "$_test_tool"
+    export ARTIFACT_SELFTEST_ENV=changed
+    build_execution_artifact c "$_test_out" "$_test_src" "$_test_tool"
+    [ "$(wc -l <"$_test_count" | tr -d ' ')" = 7 ] || exit 1
+
+    # Cache artifact tamper and deletion rebuild; a failed tool never
+    # publishes a cache entry or leaves a prior row's executable.
+    _test_key=$(tail -n 1 "$ARTIFACT_EVENTS" | cut -f4)
+    printf 'tampered\n' >"$SCRATCH/artifacts/$_test_key"
+    build_execution_artifact c "$_test_out" "$_test_src" "$_test_tool"
+    rm -f "$SCRATCH/artifacts/$_test_key"
+    build_execution_artifact c "$_test_out" "$_test_src" "$_test_tool"
+    printf 'source-v3\n' >"$_test_src"
+    : >"$ARTIFACT_SELFTEST_FAIL_FILE"
+    if build_execution_artifact c "$_test_out" "$_test_src" "$_test_tool"; then exit 1; fi
+    [ ! -e "$_test_out" ] || exit 1
+    _failed_key=$(tail -n 1 "$ARTIFACT_EVENTS" | cut -f4)
+    [ ! -e "$SCRATCH/artifacts/$_failed_key" ] || exit 1
+    rm -f "$ARTIFACT_SELFTEST_FAIL_FILE"
+    build_execution_artifact c "$_test_out" "$_test_src" "$_test_tool"
+    [ "$(tail -n 1 "$ARTIFACT_EVENTS" | cut -f4)" = "$_failed_key" ] || exit 1
+    build_execution_artifact c "$_test_alt" "$_test_src" "$_test_tool"
+    REUSE_MATCHED_ARTIFACTS=0
+    build_execution_artifact c "$_test_out" "$_test_src" "$_test_tool"
+    REUSE_MATCHED_ARTIFACTS=1
+    SIMPLE_ADMIT=bootstrap-seed
+    build_execution_artifact simple_native "$_test_out" "$_test_src" "$_test_tool"
+    [ "$(wc -l <"$_test_count" | tr -d ' ')" = 13 ] || exit 1
+    [ "$(awk -F '\t' '$3=="hit"{n++} END{print n+0}' "$ARTIFACT_EVENTS")" = 2 ] || exit 1
+    [ "$(awk -F '\t' '$3=="failed"{n++} END{print n+0}' "$ARTIFACT_EVENTS")" = 1 ] || exit 1
+    [ "$(awk -F '\t' '$3=="closure-unverified" || $3=="legacy-or-unadmitted"{n++} END{print n+0}' "$ARTIFACT_EVENTS")" = 2 ] || exit 1
+    echo "matched-artifact-cache-selftest: pass builds=13 hits=2 uncached=2 failures=1"
+)
+
+if [ "$SELFTEST_MATCHED_ARTIFACT_CACHE" = 1 ]; then
+    artifact_cache_selftest
+    exit 0
+fi
 
 if [ -z "$SIMPLE_BIN" ]; then
     for _c in \
@@ -490,7 +713,7 @@ for wk in $WORKLOADS; do
     # 1) simple_native
     if [ -n "$SIMPLE_BIN" ] && [ -f "$WDIR/bench.spl" ]; then
         _sn="$SCRATCH/bin/sn_${wk}"
-        if "$SIMPLE_BIN" compile "$WDIR/bench.spl" -o "$_sn" --native >/dev/null 2>&1 && [ -x "$_sn" ]; then
+        if build_execution_artifact simple_native "$_sn" "$WDIR/bench.spl" "$SIMPLE_BIN"; then
             _sz=$(wc -c <"$_sn" | tr -d ' ')
             _res=$(run_timed "exec \"$_sn\"" "$ORACLE" "$WARMUPS" "$RUNS")
             case "$_res" in
@@ -557,7 +780,7 @@ EOF
     # 4) c
     if [ -n "$CC_BIN" ] && [ -f "$WDIR/bench.c" ]; then
         _cb="$SCRATCH/bin/c_${wk}"
-        if "$CC_BIN" -O2 "$WDIR/bench.c" -lm -lpthread -o "$_cb" >/dev/null 2>&1 && [ -x "$_cb" ]; then
+        if build_execution_artifact c "$_cb" "$WDIR/bench.c" "$CC_BIN"; then
             _sz=$(wc -c <"$_cb" | tr -d ' ')
             _res=$(run_timed "exec \"$_cb\"" "$ORACLE" "$WARMUPS" "$RUNS")
             case "$_res" in
@@ -583,7 +806,7 @@ EOF
     # 5) rust
     if [ -n "$RUSTC_BIN" ] && [ -f "$WDIR/bench.rs" ]; then
         _rb="$SCRATCH/bin/rs_${wk}"
-        if "$RUSTC_BIN" -C opt-level=2 "$WDIR/bench.rs" -o "$_rb" >/dev/null 2>&1 && [ -x "$_rb" ]; then
+        if build_execution_artifact rust "$_rb" "$WDIR/bench.rs" "$RUSTC_BIN"; then
             _sz=$(wc -c <"$_rb" | tr -d ' ')
             _res=$(run_timed "exec \"$_rb\"" "$ORACLE" "$WARMUPS" "$RUNS")
             case "$_res" in
@@ -666,7 +889,7 @@ EOF
     # 7c) go
     if [ -n "$GO_BIN" ] && [ -f "$WDIR/bench.go" ]; then
         _gb="$SCRATCH/bin/go_${wk}"
-        if "$GO_BIN" build -o "$_gb" "$WDIR/bench.go" >/dev/null 2>&1 && [ -x "$_gb" ]; then
+        if build_execution_artifact go "$_gb" "$WDIR/bench.go" "$GO_BIN"; then
             _sz=$(wc -c <"$_gb" | tr -d ' ')
             _res=$(run_timed "exec \"$_gb\"" "$ORACLE" "$WARMUPS" "$RUNS")
             case "$_res" in
@@ -756,6 +979,15 @@ done
     echo "simple_sha256: \"$( [ -n "$SIMPLE_BIN" ] && sha256sum "$SIMPLE_BIN" 2>/dev/null | cut -d' ' -f1)\""
     echo "simple_admission: \"$SIMPLE_ADMIT\""
     echo ""
+    if [ "$REUSE_MATCHED_ARTIFACTS" = 1 ]; then
+        echo "artifact_reuse: matched-execution-only"
+        echo "artifact_build_events |workload, lane, status, cache_key, artifact_sha256|"
+        tab=$(printf '\t')
+        while IFS="$tab" read -r _aw _al _as _ak _ah; do
+            echo "    $_aw, $_al, $_as, $_ak, $_ah"
+        done <"$ARTIFACT_EVENTS"
+        echo ""
+    fi
     echo "metrics |workload, lang, status, cold_us, p50_us, p95_us, peak_rss_kib, artifact_bytes, checksum, reason|"
     tab=$(printf '\t')
     while IFS="$tab" read -r _wk _l _st _cold _p50 _p95 _rss _sz _chk _rsn; do
