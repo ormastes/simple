@@ -1,0 +1,137 @@
+"""Rank attributable native file-worker wall intervals from one MIR ledger.
+
+A receipt's timestamps are monotonic within the originating run. The default
+unit-worker supplies a source-path proof only after a successful sealed single
+HIR/MIR unit whose actual source identities agree. Historical and unattributed
+rows are unknown, never zero. This is unit wall time
+(which includes child startup/dependency work), not exclusive compiler CPU time.
+"""
+
+use compiler.driver.driver_build.native_file_worker_v1.{NativeFileWorkerReceiptV1,
+    native_file_worker_receipt_parse_v1}
+
+pub const NATIVE_FILE_RANK_LIMIT_V1: i64 = 20
+
+# reason: diagnostic receipt wall-time field is encoded directly in integer milliseconds
+@allow(primitive_api)
+pub struct NativeFileRankRowV1:
+    module: text
+    source_path: text
+    wall_ms: i64
+
+# reason: diagnostic report counts are exact bounded ledger-row counts, not semantic program values
+@allow(primitive_api)
+pub struct NativeFileRankReportV1:
+    rows: [NativeFileRankRowV1]
+    receipt_count: i64
+    ranked_count: i64
+    unknown_count: i64
+    failed_count: i64
+    invalid_count: i64
+    ambiguous_count: i64
+    cache_state: text
+
+fn _rank_row_before(a: NativeFileRankRowV1, b: NativeFileRankRowV1) -> bool:
+    a.wall_ms > b.wall_ms or (a.wall_ms == b.wall_ms and a.module < b.module)
+
+# Keep only the twenty best rows; work is linear for a fixed report limit.
+fn _rank_insert(rows: [NativeFileRankRowV1], row: NativeFileRankRowV1) -> [NativeFileRankRowV1]:
+    var out: [NativeFileRankRowV1] = []
+    var inserted = false
+    for existing in rows:
+        if not inserted and _rank_row_before(row, existing):
+            out = out.push(row)
+            inserted = true
+        if out.len() < NATIVE_FILE_RANK_LIMIT_V1:
+            out = out.push(existing)
+    if not inserted and out.len() < NATIVE_FILE_RANK_LIMIT_V1:
+        out = out.push(row)
+    out
+
+fn _rank_timestamp_order_valid(r: NativeFileWorkerReceiptV1) -> bool:
+    var prior: i64 = -1
+    for stamp in [r.hir_start_ms, r.hir_done_ms, r.deps_ready_ms, r.mir_done_ms, r.obj_done_ms]:
+        if stamp >= 0:
+            if stamp < prior:
+                return false
+            prior = stamp
+    true
+
+# A malformed duplicate field must not silently replace a prior timestamp in
+# the canonical decoder. Accept optional fields through that same decoder.
+fn _rank_unique_fields(content: text) -> bool:
+    var seen: {text: bool} = {}
+    for line in content.split("\n"):
+        if line != "":
+            val eq = line.index_of("=")
+            if eq <= 0:
+                return false
+            val key = line.substring(0, eq)
+            if seen.contains_key(key):
+                return false
+            seen[key] = true
+    true
+
+fn _rank_interval_key(r: NativeFileWorkerReceiptV1) -> text:
+    "{r.hir_start_ms}:{r.obj_done_ms}"
+
+fn _rank_observed_interval(r: NativeFileWorkerReceiptV1) -> bool:
+    r.hir_start_ms >= 0 and r.obj_done_ms >= r.hir_start_ms
+
+pub fn rank_native_file_receipts_v1(contents: [text]) -> NativeFileRankReportV1:
+    var parsed: [NativeFileWorkerReceiptV1] = []
+    var counts: {text: i64} = {}
+    var intervals: {text: i64} = {}
+    var paths: {text: i64} = {}
+    var invalid: i64 = 0
+    for content in contents:
+        if not _rank_unique_fields(content):
+            invalid = invalid + 1
+        else:
+            val result = native_file_worker_receipt_parse_v1(content)
+            if result.is_err():
+                invalid = invalid + 1
+            else:
+                val receipt = result.unwrap()
+                parsed = parsed.push(receipt)
+                val prior = if counts.contains_key(receipt.module): counts[receipt.module] else: 0
+                counts[receipt.module] = prior + 1
+                if receipt.source_path != "":
+                    val n = if paths.contains_key(receipt.source_path): paths[receipt.source_path] else: 0
+                    paths[receipt.source_path] = n + 1
+                # Include failed/objectless siblings in the interval count.
+                if _rank_observed_interval(receipt):
+                    val key = _rank_interval_key(receipt)
+                    val existing = if intervals.contains_key(key): intervals[key] else: 0
+                    intervals[key] = existing + 1
+    var rows: [NativeFileRankRowV1] = []
+    var ranked: i64 = 0
+    var unknown: i64 = 0
+    var failed: i64 = 0
+    var ambiguous: i64 = 0
+    for receipt in parsed:
+        if counts[receipt.module] != 1:
+            ambiguous = ambiguous + 1
+        elif receipt.status == "FAILED":
+            failed = failed + 1
+        elif not _rank_timestamp_order_valid(receipt):
+            invalid = invalid + 1
+        elif receipt.status != "PASS" or receipt.hir_start_ms < 0 or receipt.obj_done_ms < 0:
+            unknown = unknown + 1
+        elif receipt.object == "":
+            invalid = invalid + 1
+        elif receipt.source_path == "":
+            unknown = unknown + 1
+        elif receipt.source_path.contains("\r") or receipt.source_path.contains("\n"):
+            invalid = invalid + 1
+        elif paths[receipt.source_path] != 1 or intervals[_rank_interval_key(receipt)] != 1:
+            # A unit may emit several objects with the same boundaries.
+            # Do not label an indistinguishable shared interval as per-file.
+            ambiguous = ambiguous + 1
+        else:
+            rows = _rank_insert(rows, NativeFileRankRowV1(module: receipt.module,
+                source_path: receipt.source_path, wall_ms: receipt.obj_done_ms - receipt.hir_start_ms))
+            ranked = ranked + 1
+    NativeFileRankReportV1(rows: rows, receipt_count: contents.len(), ranked_count: ranked,
+        unknown_count: unknown, failed_count: failed, invalid_count: invalid, ambiguous_count: ambiguous,
+        cache_state: "unavailable")
