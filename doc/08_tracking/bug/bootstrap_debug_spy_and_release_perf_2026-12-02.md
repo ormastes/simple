@@ -56,12 +56,12 @@
   - Cached all 7 instruction discriminants lazily in `_llvm_ensure_inst_discs()` and computed `_sffi_enum_discriminant(inst_kind)` once per instruction.
   - Replaced nested param scan with single pass over `body.locals` bucketed by `Arg(index)`.
   - Replaced `index_of(" = ")` + full-line `split(" ")` with `trimmed.split(" = ")` (splitting only `lhs` if needed).
-  - Memoized `llvm_emit_trace_path()` once per process (note: `SIMPLE_NATIVE_BUILD_ENTRY` was intentionally left dynamic because unit tests mutate it in-process).
+  - Memoized only a scalar tri-state `_llvm_trace_enabled_cached: i64` (`-1`/`0`/`1`) in `llvm_emit_trace_path()` so unset `SIMPLE_EMIT_TRACE` skips env lookups without retaining a heap `text` pointer across per-module `transient_scope_end()` (note: `SIMPLE_NATIVE_BUILD_ENTRY` was intentionally left dynamic because unit tests mutate it in-process).
 
 ### Bug 6 — `--xray` Per-Function Byte Formatting Overhead in Debug(Spy)
 - **File:** `src/compiler/70.backend/backend/llvm_xray_semantic_rows.spl:6-31` (`llvm_xray_semantic_attachment_v1`)
 - **Bug:** On every `xray_mode == 2` function, formatted `"i8 {byte}"` for every byte of both `identity` and `owner`, re-encoding the same module `owner` string on every function in the module.
-- **Impact & Fix:** Pre-built a 256-entry `"i8 0".."i8 255"` lookup table and memoized the encoded `owner` byte literals across consecutive calls with the same `owner`.
+- **Impact & Fix (updated for transient-scope safety):** Initial module-level `[text]` / `text` caches (`_xray_i8_literals`, `_xray_last_owner`, `_xray_last_owner_constants`) were allocated inside module #1's `transient_scope_begin()..transient_scope_end()` and freed at module #1 exit, causing `nil` metadata operands and worker SIGSEGV on module #2..N in multi-module `--xray` builds. Reverted `llvm_xray_semantic_attachment_v1` to be stateless and transient-scope-safe.
 
 ### Bug 7 — `O(I^2)` String Concatenation & `contains` in Native Entry Shim Generation
 - **Files:**
