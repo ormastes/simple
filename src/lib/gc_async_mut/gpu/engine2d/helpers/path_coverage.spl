@@ -1,0 +1,79 @@
+# Exact per-pixel area coverage of a simple polygon (Skia-style analytic AA).
+# Shared by the Draw IR `path-fill` executor and the Canvas 2D path fill.
+
+# A polygon in device px, clipped against one axis-aligned bound.
+pub struct Engine2dPathPoly:
+    xs: [f64]
+    ys: [f64]
+
+# Sutherland-Hodgman against `x >= bound` (keep_ge) / `x <= bound` on the X
+# axis, or the same on Y. Clipping a (possibly concave) polygon by a convex
+# window keeps its signed area exact, which is all the coverage needs.
+fn engine2d_path_clip(poly: Engine2dPathPoly, on_x: bool, bound: f64, keep_ge: bool) -> Engine2dPathPoly:
+    var xs: [f64] = []
+    var ys: [f64] = []
+    val n = poly.xs.len()
+    var k = 0
+    while k < n:
+        val ax = poly.xs[k]
+        val ay = poly.ys[k]
+        val bx = poly.xs[(k + 1) % n]
+        val by = poly.ys[(k + 1) % n]
+        val av = if on_x: ax else: ay
+        val bv = if on_x: bx else: by
+        val a_in = if keep_ge: av >= bound else: av <= bound
+        val b_in = if keep_ge: bv >= bound else: bv <= bound
+        if a_in:
+            xs.push(ax)
+            ys.push(ay)
+        if a_in != b_in:
+            val t = (bound - av) / (bv - av)
+            xs.push(ax + (bx - ax) * t)
+            ys.push(ay + (by - ay) * t)
+        k = k + 1
+    Engine2dPathPoly(xs: xs, ys: ys)
+
+# Exact covered area (0..1) of pixel (px, py) by the polygon.
+pub fn engine2d_path_pixel_coverage(poly: Engine2dPathPoly, px: i64, py: i64) -> f64:
+    val x0 = px as f64
+    val y0 = py as f64
+    var c = engine2d_path_clip(poly, true, x0, true)
+    c = engine2d_path_clip(c, true, x0 + 1.0, false)
+    c = engine2d_path_clip(c, false, y0, true)
+    c = engine2d_path_clip(c, false, y0 + 1.0, false)
+    val n = c.xs.len()
+    if n < 3:
+        return 0.0
+    var twice = 0.0
+    var k = 0
+    while k < n:
+        val j = (k + 1) % n
+        twice = twice + c.xs[k] * c.ys[j] - c.xs[j] * c.ys[k]
+        k = k + 1
+    val area = if twice < 0.0: (0.0 - twice) / 2.0 else: twice / 2.0
+    if area > 1.0: 1.0 else: area
+
+
+# The polygon clipped to the pixel row [py, py + 1): clip once per row, then
+# take `engine2d_path_band_pixel_coverage` per pixel (two x clips instead of four).
+pub fn engine2d_path_row_band(poly: Engine2dPathPoly, py: i64) -> Engine2dPathPoly:
+    val y0 = py as f64
+    val c = engine2d_path_clip(poly, false, y0, true)
+    engine2d_path_clip(c, false, y0 + 1.0, false)
+
+# Same value as `engine2d_path_pixel_coverage` for a band from `engine2d_path_row_band`.
+pub fn engine2d_path_band_pixel_coverage(band: Engine2dPathPoly, px: i64) -> f64:
+    val x0 = px as f64
+    var c = engine2d_path_clip(band, true, x0, true)
+    c = engine2d_path_clip(c, true, x0 + 1.0, false)
+    val n = c.xs.len()
+    if n < 3:
+        return 0.0
+    var twice = 0.0
+    var k = 0
+    while k < n:
+        val j = (k + 1) % n
+        twice = twice + c.xs[k] * c.ys[j] - c.xs[j] * c.ys[k]
+        k = k + 1
+    val area = if twice < 0.0: (0.0 - twice) / 2.0 else: twice / 2.0
+    if area > 1.0: 1.0 else: area
