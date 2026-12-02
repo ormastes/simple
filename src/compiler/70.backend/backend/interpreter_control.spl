@@ -1,4 +1,4 @@
-use compiler.backend.backend_types.{backend_value_array_v1, backend_value_bool_v1, backend_value_float_v1, backend_value_int_v1, backend_value_string_v1}
+use compiler.backend.backend_types.{backend_value_array_v1, backend_value_bool_v1, backend_value_float_v1, backend_value_int_v1, backend_value_option_v1, backend_value_string_v1}
 # Interpreter Backend - loops, early exits, literal match and builtin
 # receiver methods (text / array / dict).
 #
@@ -120,6 +120,102 @@ fn _interp_sorted_values(elements: [Value]) -> [Value]:
             j = j - 1
         out[j] = el
     out
+
+fn _interp_copy_values(elements: [Value]) -> [Value]:
+    var out: [Value] = []
+    for el in elements:
+        out = out.push(el)
+    out
+
+fn _interp_array_write_span(elements: [Value], src: [Value], dst_off: i64, src_off: i64, count: i64, span: Span) -> Result<[Value], BackendError>:
+    if count <= 0:
+        return Ok(elements)
+    val dlen = elements.len()
+    val slen = src.len()
+    if dst_off < 0 or src_off < 0 or count > dlen or count > slen or dst_off > dlen - count or src_off > slen - count:
+        return Err(BackendError.runtime_error("write_span out of range: dst_off={dst_off} src_off={src_off} count={count} dst_len={dlen} src_len={slen}", Some(span)))
+    var out = _interp_copy_values(elements)
+    var i = 0
+    while i < count:
+        out[dst_off + i] = src[src_off + i]
+        i = i + 1
+    Ok(out)
+
+fn _interp_array_fill_span(elements: [Value], dst_off: i64, count: i64, fill_val: Value, span: Span) -> Result<[Value], BackendError>:
+    if count <= 0:
+        return Ok(elements)
+    val dlen = elements.len()
+    if dst_off < 0 or count > dlen or dst_off > dlen - count:
+        return Err(BackendError.runtime_error("fill_span out of range: dst_off={dst_off} count={count} dst_len={dlen}", Some(span)))
+    var out = _interp_copy_values(elements)
+    var i = 0
+    while i < count:
+        out[dst_off + i] = fill_val
+        i = i + 1
+    Ok(out)
+
+fn _interp_take_drop_values(elements: [Value], count: i64, is_drop: bool) -> [Value]:
+    val total = elements.len()
+    val n = if count < 0: 0 elif count > total: total else: count
+    val start_i = if is_drop: n else: 0
+    val end_i = if is_drop: total else: n
+    var out: [Value] = []
+    var i = start_i
+    while i < end_i:
+        out = out.push(elements[i])
+        i = i + 1
+    out
+
+fn _interp_zip_values(lhs: [Value], rhs: [Value]) -> [Value]:
+    val limit = if lhs.len() < rhs.len(): lhs.len() else: rhs.len()
+    var out: [Value] = []
+    var i = 0
+    while i < limit:
+        out = out.push(Value.Tuple([lhs[i], rhs[i]]))
+        i = i + 1
+    out
+
+fn _interp_flatten_values(elements: [Value]) -> [Value]:
+    var out: [Value] = []
+    for el in elements:
+        match el:
+            case Value.Array(inner):
+                for sub in inner:
+                    out = out.push(sub)
+            case _:
+                out = out.push(el)
+    out
+
+fn _interp_sum_values(elements: [Value], span: Span) -> Result<Value, BackendError>:
+    var has_float = false
+    var isum: i64 = 0
+    var fsum: f64 = 0.0
+    for el in elements:
+        match el:
+            case Value.Int(i):
+                isum = isum + i
+                fsum = fsum + (i as f64)
+            case Value.Float(f):
+                has_float = true
+                fsum = fsum + f
+            case _:
+                return Err(BackendError.type_error("sum requires numeric elements", Some(span)))
+    if has_float:
+        return Ok(backend_value_float_v1(fsum))
+    Ok(backend_value_int_v1(isum))
+
+fn _interp_minmax_value(elements: [Value], find_max: bool) -> Value:
+    if elements.len() == 0:
+        return Value.Nil
+    var best = elements[0]
+    var i = 1
+    while i < elements.len():
+        val cur = elements[i]
+        val better = if find_max: _interp_value_lt(best, cur) else: _interp_value_lt(cur, best)
+        if better:
+            best = cur
+        i = i + 1
+    best
 
 fn interp_type_is_optional(t: HirType) -> bool:
     match t.kind:
@@ -760,6 +856,150 @@ impl InterpreterBackendImpl:
                                 if eq_val.is_truthy():
                                     return Ok(backend_value_bool_v1(true))
                             return Ok(backend_value_bool_v1(false))
+                    case "write_span":
+                        if a.len() == 4:
+                            match a[0]:
+                                case Value.Array(src_elems):
+                                    match a[1]:
+                                        case Value.Int(dst_off):
+                                            match a[2]:
+                                                case Value.Int(src_off):
+                                                    match a[3]:
+                                                        case Value.Int(cnt):
+                                                            val next_elems = _interp_array_write_span(elements, src_elems, dst_off, src_off, cnt, span)?
+                                                            if cnt > 0:
+                                                                self.write_back(receiver, backend_value_array_v1(next_elems), ctx, span)?
+                                                                return Ok(backend_value_int_v1(cnt))
+                                                            return Ok(backend_value_int_v1(0))
+                                                        case _: ()
+                                                case _: ()
+                                        case _: ()
+                                case _:
+                                    return Err(BackendError.type_error("write_span expects array source argument", Some(span)))
+                    case "fill_span":
+                        if a.len() == 3:
+                            match a[0]:
+                                case Value.Int(dst_off):
+                                    match a[1]:
+                                        case Value.Int(cnt):
+                                            val next_elems = _interp_array_fill_span(elements, dst_off, cnt, a[2], span)?
+                                            if cnt > 0:
+                                                self.write_back(receiver, backend_value_array_v1(next_elems), ctx, span)?
+                                                return Ok(backend_value_int_v1(cnt))
+                                            return Ok(backend_value_int_v1(0))
+                                        case _: ()
+                                case _: ()
+                    case "copy":
+                        if a.len() == 0:
+                            return Ok(backend_value_array_v1(_interp_copy_values(elements)))
+                    case "reversed":
+                        if a.len() == 0:
+                            var rev2: [Value] = []
+                            var ri2 = elements.len() - 1
+                            while ri2 >= 0:
+                                rev2 = rev2.push(elements[ri2])
+                                ri2 = ri2 - 1
+                            return Ok(backend_value_array_v1(rev2))
+                    case "first":
+                        if a.len() == 0:
+                            return Ok(if elements.len() == 0: Value.Nil else: elements[0])
+                    case "last":
+                        if a.len() == 0:
+                            return Ok(if elements.len() == 0: Value.Nil else: elements[elements.len() - 1])
+                    case "count_of":
+                        if a.len() == 1:
+                            var cnt_i = 0
+                            for el in elements:
+                                if self.values_equal(el, a[0]):
+                                    cnt_i = cnt_i + 1
+                            return Ok(backend_value_int_v1(cnt_i))
+                    case "take":
+                        if a.len() == 1:
+                            match a[0]:
+                                case Value.Int(cnt):
+                                    return Ok(backend_value_array_v1(_interp_take_drop_values(elements, cnt, false)))
+                                case _: ()
+                    case "drop":
+                        if a.len() == 1:
+                            match a[0]:
+                                case Value.Int(cnt):
+                                    return Ok(backend_value_array_v1(_interp_take_drop_values(elements, cnt, true)))
+                                case _: ()
+                    case "zip":
+                        if a.len() == 1:
+                            match a[0]:
+                                case Value.Array(other):
+                                    return Ok(backend_value_array_v1(_interp_zip_values(elements, other)))
+                                case _: ()
+                    case "flatten":
+                        if a.len() == 0:
+                            return Ok(backend_value_array_v1(_interp_flatten_values(elements)))
+                    case "unique":
+                        if a.len() == 0:
+                            var uniq: [Value] = []
+                            for el in elements:
+                                var seen = false
+                                for u in uniq:
+                                    if self.values_equal(el, u):
+                                        seen = true
+                                        break
+                                if not seen:
+                                    uniq = uniq.push(el)
+                            return Ok(backend_value_array_v1(uniq))
+                    case "sum":
+                        if a.len() == 0:
+                            return _interp_sum_values(elements, span)
+                    case "min":
+                        if a.len() == 0:
+                            return Ok(_interp_minmax_value(elements, false))
+                    case "max":
+                        if a.len() == 0:
+                            return Ok(_interp_minmax_value(elements, true))
+                    case "all_truthy":
+                        if a.len() == 0:
+                            for el in elements:
+                                if not el.is_truthy():
+                                    return Ok(backend_value_bool_v1(false))
+                            return Ok(backend_value_bool_v1(true))
+                    case "any_truthy":
+                        if a.len() == 0:
+                            for el in elements:
+                                if el.is_truthy():
+                                    return Ok(backend_value_bool_v1(true))
+                            return Ok(backend_value_bool_v1(false))
+                    case "fill":
+                        if a.len() == 1:
+                            var filled: [Value] = []
+                            var fi = 0
+                            while fi < elements.len():
+                                filled = filled.push(a[0])
+                                fi = fi + 1
+                            return Ok(backend_value_array_v1(filled))
+                    case "each" | "for_each":
+                        if a.len() == 1:
+                            for el in elements:
+                                val _ignored = self.call_function(a[0], [el], ctx, span)?
+                            return Ok(Value.Nil)
+                    case "any":
+                        if a.len() == 1:
+                            for el in elements:
+                                val hit = self.call_function(a[0], [el], ctx, span)?
+                                if hit.is_truthy():
+                                    return Ok(backend_value_bool_v1(true))
+                            return Ok(backend_value_bool_v1(false))
+                    case "all":
+                        if a.len() == 1:
+                            for el in elements:
+                                val hit = self.call_function(a[0], [el], ctx, span)?
+                                if not hit.is_truthy():
+                                    return Ok(backend_value_bool_v1(false))
+                            return Ok(backend_value_bool_v1(true))
+                    case "reduce" | "fold":
+                        if a.len() == 2:
+                            var acc = a[0]
+                            for el in elements:
+                                acc = self.call_function(a[1], [acc, el], ctx, span)?
+                            return Ok(acc)
                     case _: ()
             case Value.Dict(entries):
                 match method_name:
@@ -775,6 +1015,21 @@ impl InterpreterBackendImpl:
                         for k in entries.keys():
                             vs = vs.push(entries[k])
                         return Ok(backend_value_array_v1(vs))
+                    case "get":
+                        if a.len() == 1:
+                            match a[0]:
+                                case Value.String(k):
+                                    if entries.has(k):
+                                        return Ok(backend_value_option_v1(Some(entries[k])))
+                                    return Ok(backend_value_option_v1(None))
+                                case _: ()
+                        if a.len() == 2:
+                            match a[0]:
+                                case Value.String(k):
+                                    if entries.has(k):
+                                        return Ok(entries[k])
+                                    return Ok(a[1])
+                                case _: ()
                     case "contains_key" | "has" | "contains":
                         if a.len() == 1:
                             match a[0]:
@@ -793,7 +1048,8 @@ impl InterpreterBackendImpl:
                     case "to_i32": return Ok(recv)
                     case "to_u32": return Ok(backend_value_int_v1(n & 4294967295))
                     case "to_u8": return Ok(backend_value_int_v1(n & 255))
-                    case "to_f64": return Ok(backend_value_float_v1(n as f64))
+                    case "to_f64" | "to_float": return Ok(backend_value_float_v1(n as f64))
+                    case "to_bool": return Ok(backend_value_bool_v1(n != 0))
                     case "abs": return Ok(backend_value_int_v1(if n < 0: 0 - n else: n))
                     case _: ()
                 if a.len() == 1:
@@ -823,6 +1079,8 @@ impl InterpreterBackendImpl:
                     match method_name:
                         case "len": return Ok(backend_value_int_v1(elements.len()))
                         case "is_empty": return Ok(backend_value_bool_v1(elements.len() == 0))
+                        case "first": return Ok(if elements.len() == 0: Value.Nil else: elements[0])
+                        case "last": return Ok(if elements.len() == 0: Value.Nil else: elements[elements.len() - 1])
                         case _: ()
             # Option queries on a boxed Some/None; unwrap of None is an error.
             case Value.Option(inner):
