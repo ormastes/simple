@@ -16,17 +16,6 @@ use std.common.encoding.sfnt.{parse_offset_table, parse_fvar_axes, validate_defa
 use std.common.string_core.{char_from_code}
 use std.common.crypto.sha256.{sha256_bytes, sha256_u8_hex, sha256_u8_native_hex_or_empty}
 use std.common.crypto.types.{bytes_to_hex}
-use std.io_runtime.{env_get}
-
-extern fn rt_file_read_bytes(path: text) -> [u8]?
-extern fn rt_file_exists(path: text) -> bool
-# Host-only, and ONLY ever called from load_selected_font_file() — the same
-# function that already calls rt_file_read_bytes. Freestanding/baremetal
-# consumers never reach either: they run under
-# font_renderer_use_registered_selected_bytes_only(), which routes every load
-# through validate_selected_font_asset(path, blob) instead. Do NOT call this
-# from any other site without re-checking that gate.
-extern fn rt_file_hash_sha256(path: text) -> text?
 
 # Pinned CLDR 48.2 literate-functional reach evidence. The annotated tag object
 # peels to the source commit below. Totals use per-territory fixed-decimal
@@ -374,19 +363,24 @@ pub fn clear_registered_selected_font_fixtures():
     """Clear test-registered font fixture candidates between unit scenarios."""
     _registered_font_fixture_candidates = []
 
-pub fn register_selected_font_fixture(local_path: text, family: text, blob: [u8]) -> FontAssetRuntimeValidation:
+pub fn register_selected_font_fixture_with_env(
+    local_path: text,
+    family: text,
+    blob: [u8],
+    asset_root: text,
+    runtime_mode: text
+) -> FontAssetRuntimeValidation:
     """Register deterministic test-fixture bytes without modifying the 16-asset production catalog."""
     val normalized_path = local_path.replace("\\", "/").trim()
     val family_name = if family.trim() != "": family.trim() else: "Simple Test Font Fixture"
     if normalized_path == "" or blob.len() == 0:
         return _font_asset_validation(false, false, family_name, "invalid-fixture")
-    val root = env_get("SIMPLE_ASSET_ROOT")
-    if _selected_font_asset_candidate_index_for_path_with_root(normalized_path, root) >= 0:
+    if _selected_font_asset_candidate_index_for_path_with_root(normalized_path, asset_root) >= 0:
         return _font_asset_validation(true, false, family_name, "reserved-selected-path")
     val default_axes = _fixture_default_axes_for_blob(blob)
     if default_axes == "":
         return _font_asset_validation(true, false, family_name, "format")
-    val digest = _selected_font_digest_for_blob(blob, "")
+    val digest = _selected_font_digest_for_blob(blob, "", runtime_mode)
     if not _font_sha256_hex_valid(digest):
         return _font_asset_validation(true, false, family_name, "sha256")
     val candidate = _build_registered_font_fixture_candidate(
@@ -517,8 +511,8 @@ fn _selected_font_asset_candidate_for_path_with_root(path: text, root: text) -> 
         return _registered_font_fixture_candidates[fixture_index]
     None
 
-fn selected_font_asset_candidate_for_path(path: text) -> FontAssetCandidate?:
-    _selected_font_asset_candidate_for_path_with_root(path, env_get("SIMPLE_ASSET_ROOT"))
+pub fn selected_font_asset_candidate_for_path_with_root(path: text, asset_root: text) -> FontAssetCandidate?:
+    _selected_font_asset_candidate_for_path_with_root(path, asset_root)
 
 fn _selected_font_asset_physical_path_from_root(path: text, root: text) -> text:
     var candidate_index = _selected_font_asset_candidate_index_for_path_with_root(path, root)
@@ -536,9 +530,9 @@ fn _selected_font_asset_physical_path_from_root(path: text, root: text) -> text:
     val local_path: text = candidate.local_path
     _font_asset_path_beneath_root(base, local_path)
 
-fn selected_font_asset_physical_path(path: text) -> text:
-    """Resolve a selected asset beneath the installed Simple share root."""
-    _selected_font_asset_physical_path_from_root(path, env_get("SIMPLE_ASSET_ROOT"))
+pub fn selected_font_asset_physical_path_with_root(path: text, asset_root: text) -> text:
+    """Resolve a selected asset beneath an explicit asset root."""
+    _selected_font_asset_physical_path_from_root(path, asset_root)
 
 fn _selected_font_bundle_asset_physical_path_from_root(path: text, root: text) -> text:
     val base = _font_asset_normalized_root(root)
@@ -553,14 +547,15 @@ fn _selected_font_bundle_asset_physical_path_from_root(path: text, root: text) -
         return _font_asset_path_beneath_root(base, normalized_path)
     normalized_path
 
-fn selected_font_bundle_asset_physical_path(path: text) -> text:
-    """Resolve an immutable font resource or root notice below the package root."""
-    _selected_font_bundle_asset_physical_path_from_root(path, env_get("SIMPLE_ASSET_ROOT"))
+pub fn selected_font_bundle_asset_physical_path_with_root(path: text, asset_root: text) -> text:
+    """Resolve an immutable font resource or root notice below an explicit package root."""
+    _selected_font_bundle_asset_physical_path_from_root(path, asset_root)
 
 fn simpleos_default_font_asset_candidate() -> FontAssetCandidate:
     """Pinned monospace face staged into SimpleOS images."""
-    selected_font_asset_candidate_for_path(
-        "assets/fonts/google-fonts/ofl/notosansmono/NotoSansMono[wdth,wght].ttf"
+    _selected_font_asset_candidate_for_path_with_root(
+        "assets/fonts/google-fonts/ofl/notosansmono/NotoSansMono[wdth,wght].ttf",
+        ""
     ) ?? selected_font_asset_candidates()[8]
 
 fn simpleos_font_asset_guest_path(candidate: FontAssetCandidate) -> text:
@@ -603,22 +598,21 @@ fn selected_font_asset_identity(candidate: FontAssetCandidate) -> text:
     val cand_axes: text = candidate.default_axes
     "sha256={cand_sha};axes={cand_axes}"
 
-fn selected_font_asset_identity_for_path(path: text) -> text:
-    """Identity string for the candidate matching path, or "" when unmanaged.
+pub fn selected_font_asset_identity_for_path_with_root(path: text, asset_root: text) -> text:
+    """Identity string for the candidate matching path beneath `asset_root`, or "" when unmanaged.
     Field access happens HERE on a direct array-element struct
     (candidates[idx].field — the kernel-proven pattern); callers on the
     baremetal lane must NOT unwrap the Option-returning candidate lookup and
     touch fields themselves (`opt.?` then `.field` faults, cr2=0x0,
     2026-07-18 FontRasterizer._load_selected_bytes)."""
-    val root = env_get("SIMPLE_ASSET_ROOT")
     val candidates = selected_font_asset_candidates()
-    val candidate_index = _selected_font_asset_candidate_index_for_path_with_root(path, root)
+    val candidate_index = _selected_font_asset_candidate_index_for_path_with_root(path, asset_root)
     if candidate_index >= 0:
         val candidate = candidates[candidate_index]
         val cand_sha: text = candidate.sha256
         val cand_axes: text = candidate.default_axes
         return "sha256={cand_sha};axes={cand_axes}"
-    val fixture_index = _selected_font_fixture_candidate_index_for_path_with_root(path, root)
+    val fixture_index = _selected_font_fixture_candidate_index_for_path_with_root(path, asset_root)
     if fixture_index < 0: return ""
     val fixture_candidate = _registered_font_fixture_candidates[fixture_index]
     val fix_sha: text = fixture_candidate.sha256
@@ -685,19 +679,18 @@ fn _font_interp_digest_hex(blob: [u8]) -> text:
     bytes_to_hex(sha256_bytes(blob))
 
 fn _validate_selected_font_asset(path: text, blob: [u8]) -> FontAssetRuntimeValidation:
-    _validate_selected_font_asset_with_digest(path, blob, "")
+    validate_selected_font_asset_with_env(path, blob, "", "", "")
 
 # `precomputed_sha256_hex` is a digest of the SAME bytes, obtained by a cheaper
 # route than hashing `blob` in interpreted Simple. It is used only when it is a
 # well-formed 64-char lowercase hex string; anything else (including the ""
 # default and any host-extern failure return) falls back to hashing the blob
 # here, so a broken or absent fast path can never turn into an accepted asset.
-fn _selected_font_digest_for_blob(blob: [u8], precomputed_sha256_hex: text) -> text:
-    val runtime_mode: text = env_get("SIMPLE_RUNTIME_MODE") ?? ""
+fn _selected_font_digest_for_blob(blob: [u8], precomputed_sha256_hex: text, runtime_mode: text) -> text:
     val digest_route_interp = if _font_digest_native_route_forced:
         false
     else:
-        runtime_mode == "" or runtime_mode == "interpreter"
+        runtime_mode == nil or runtime_mode == "" or runtime_mode == "interpreter"
     if _font_sha256_hex_valid(precomputed_sha256_hex):
         precomputed_sha256_hex
     elif digest_route_interp:
@@ -705,14 +698,18 @@ fn _selected_font_digest_for_blob(blob: [u8], precomputed_sha256_hex: text) -> t
     else:
         sha256_u8_hex(blob)
 
-fn _validate_selected_font_asset_with_digest(path: text, blob: [u8],
-                                             precomputed_sha256_hex: text) -> FontAssetRuntimeValidation:
-    val root = env_get("SIMPLE_ASSET_ROOT")
+pub fn validate_selected_font_asset_with_env(
+    path: text,
+    blob: [u8],
+    asset_root: text,
+    runtime_mode: text,
+    precomputed_sha256_hex: text
+) -> FontAssetRuntimeValidation:
     val candidates = selected_font_asset_candidates()
-    var candidate_index = _selected_font_asset_candidate_index_for_path_with_root(path, root)
+    var candidate_index = _selected_font_asset_candidate_index_for_path_with_root(path, asset_root)
     var is_fixture = false
     if candidate_index < 0:
-        candidate_index = _selected_font_fixture_candidate_index_for_path_with_root(path, root)
+        candidate_index = _selected_font_fixture_candidate_index_for_path_with_root(path, asset_root)
         if candidate_index < 0:
             return _font_asset_validation(false, true, "", "unmanaged")
         is_fixture = true
@@ -722,7 +719,6 @@ fn _validate_selected_font_asset_with_digest(path: text, blob: [u8],
         candidates[candidate_index]
     if blob.len() != candidate.byte_len:
         return _font_asset_validation(true, false, candidate.family, "byte-length")
-    val runtime_mode = env_get("SIMPLE_RUNTIME_MODE")
     # PERF (2026-07-26): hashing the blob here is ~99% of Engine2D.load_font on
     # the interpreter lane — measured 43.4s of a 41.6s load for the 119KB Bungee
     # face (~2.9 KB/s), and the pinned default is the 17.8MB NotoSansSC, i.e.
@@ -730,7 +726,7 @@ fn _validate_selected_font_asset_with_digest(path: text, blob: [u8],
     # the allocation-light variant, measures within 2% of sha256_bytes) — 64-byte
     # blocks of interpreted bit-twiddling simply cost ~23ms each. So the fix is
     # to not do it interpreted at all when a native digest of the same bytes is
-    # available; see load_selected_font_file. Digest value is unchanged.
+    # available; see load_selected_font_file in font_registry_io.spl. Digest value is unchanged.
     # doc/08_tracking/bug/engine2d_load_font_interpreter_3kb_per_sec_2026-07-25.md
     #
     # Seed-mode compatibility path: avoid the u8-tail implementation's deep
@@ -773,14 +769,13 @@ fn validate_selected_font_asset(path: text, blob: [u8]) -> FontAssetRuntimeValid
     """Validate the exact supplied bytes for a selected asset identity."""
     _validate_selected_font_asset(path, blob)
 
-fn font_registry_debug_expected_names(path: text) -> text:
+pub fn font_registry_debug_expected_names_with_root(path: text, asset_root: text) -> text:
     """Diagnostic: the expected '|'-joined embedded-name line for the candidate
-    matching path, computed in the RUNNING lane (so builtin mis-lowerings in
-    the expected-value construction surface in serial evidence rather than
-    silently failing the name matcher). '<no-candidate>' when unmatched."""
-    val root = env_get("SIMPLE_ASSET_ROOT")
+    matching path beneath `asset_root`, computed in the RUNNING lane (so builtin
+    mis-lowerings in the expected-value construction surface in serial evidence
+    rather than silently failing the name matcher). '<no-candidate>' when unmatched."""
     val candidates = selected_font_asset_candidates()
-    val candidate_index = _selected_font_asset_candidate_index_for_path_with_root(path, root)
+    val candidate_index = _selected_font_asset_candidate_index_for_path_with_root(path, asset_root)
     if candidate_index < 0: return "<no-candidate>"
     val candidate = candidates[candidate_index]
     val family: text = candidate.family
@@ -790,41 +785,10 @@ fn font_registry_debug_expected_names(path: text) -> text:
     val version: text = candidate.embedded_version
     "|" + family + "|" + style + "|" + full_name + "|" + postscript + "|" + version
 
-fn load_selected_font_file(path: text) -> ([u8], FontAssetRuntimeValidation):
-    """Read and validate the exact bytes returned to the caller.
-
-    Existence-gate the raw read: on freestanding/baremetal targets
-    rt_file_read_bytes is a hosted-only trap stub that HALTS the kernel,
-    while rt_file_exists is either VFS-backed (kernel export) or a plain
-    hosted check. A missing font must fail SOFT into the bitmap fallback,
-    not take down the first desktop compose (proven live 2026-07-16:
-    first-frame render halted in [TRAP] rt_file_read_bytes)."""
-    val physical_path = selected_font_asset_physical_path(path)
-    val exists = rt_file_exists(physical_path)
-    if not exists:
-        val missing_validation = _validate_selected_font_asset(path, [])
-        return ([], missing_validation)
-    # Native digest sandwich around the read (see the PERF note in
-    # _validate_selected_font_asset_with_digest). Hashing the file rather than
-    # the in-memory blob would otherwise open a read-vs-hash race, so the file
-    # is digested BEFORE and AFTER the read and the two must agree: the bytes
-    # returned then came from a file that did not change across the read. A
-    # disagreement, or any non-hex return (missing/failed extern yields ""),
-    # yields "" and validation falls back to hashing the blob itself.
-    val digest_before = rt_file_hash_sha256(physical_path)
-    val blob_opt = rt_file_read_bytes(physical_path)
-    if blob_opt == nil:
-        val unreadable_validation = _validate_selected_font_asset(path, [])
-        return ([], unreadable_validation)
-    val blob = blob_opt.unwrap()
-    val digest_after = rt_file_hash_sha256(physical_path)
-    var file_digest = ""
-    if val before = digest_before:
-        if val after = digest_after:
-            if before == after:
-                file_digest = before
-    val validation = _validate_selected_font_asset_with_digest(path, blob, file_digest)
-    (blob, validation)
+fn font_registry_debug_expected_names(path: text) -> text:
+    """Diagnostic: the expected '|'-joined embedded-name line for the candidate
+    matching path, computed in the RUNNING lane."""
+    font_registry_debug_expected_names_with_root(path, "")
 
 class FontCoverageCell:
     language: text
@@ -956,4 +920,4 @@ fn selected_font_asset_for_language_category(language: text, category: text) -> 
             return candidate
     nil
 
-export selected_font_simple_tuple_accepted, selected_font_asset_for_language_category, register_selected_font_fixture, clear_registered_selected_font_fixtures
+export selected_font_simple_tuple_accepted, selected_font_asset_for_language_category, register_selected_font_fixture_with_env, clear_registered_selected_font_fixtures, selected_font_asset_candidate_for_path_with_root, selected_font_asset_physical_path_with_root, selected_font_bundle_asset_physical_path_with_root, selected_font_asset_identity_for_path_with_root, validate_selected_font_asset_with_env, font_registry_debug_expected_names_with_root
