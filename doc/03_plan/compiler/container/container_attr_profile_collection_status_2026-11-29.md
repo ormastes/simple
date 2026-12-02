@@ -22,7 +22,7 @@ No earlier plan doc held a status for these stages, so this file is the status r
 - 2026-12-02 Carbon/Pro-reviewed closeout PRs:
   - #13735 (W1), #13737 (Z1), #13750 (Y1), #13758 (Y2): held seed & compiler fixes landed.
   - #13770 (`bodyless-block-parity`): parser parity verified across Rust and pure-Simple for shapes A–D; `check-bodyless-block-parity.shs` non-vacuity hardened.
-  - #13773 (`seed-extern-registry`): 64 existing C-backed `rt_*` externs registered and 172 stale baseline rows pruned (`0` new, `0` stale).
+  - #13773 (`seed-extern-registry`): 64 existing runtime externs (60 C-backed under `src/runtime/`, 3 Rust `spl_winit`, 1 `rt_thread_sleep_ms` alias) registered and 172 stale baseline rows pruned (`0` new, `0` stale).
   - #13777 (`wsffi` Windows `describe_v1`): Windows dynlib loading in `spl_backend_plugin_describe_v1`.
   - #13782 (M6 default flip): `SIMPLE_BACKEND_PLUGIN_DESCRIBE` flipped default ON and `dynamic_real_descriptor_spec` un-tagged.
 - Fresh rebuilt Windows seed `C:/dev/keep/seeds/simple-local-20261202-carbon.exe` (`SEED_REV=79c37ff993725aff4de254acf59cf04a4c600957`, `71,053,824` bytes, SHA-256 `C51EC2EB5FF1C6575ADDEBDAF6E238EE3E77E54A850DEC7BBAB7023290EF7846`) containing `#13583` fail-closed `config.rs`, verified on smoke specs: `bare_module_const_assign_owner_spec` 3/3, `bare_module_const_assign_transitive_spec` 3/3, `tcp_peer_probe_spec` 4/4, `tls_upgrade_tcp_spec` 3/3, `async_ssr_peer_probe_contract_spec` 2/2, `dynamic_real_descriptor_spec` 2/2.

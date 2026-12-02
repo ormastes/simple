@@ -35,9 +35,14 @@ feature
       Windows `spl_backend_plugin_describe_v1` (`#13777`), rebuilt local seed
       `simple-local-20261202-carbon.exe` (`79c37ff9937`), default-ON flip and
       un-tagged `dynamic_real_descriptor_spec.spl` `2/2` (`#13782`),
-      `dynamic_aot_admitted_parity_spec.spl` `3/3`, and
+      `dynamic_aot_admitted_parity_spec.spl` `3/3` (exercising the Rust-seed
+      `Err` fallback path since `wsffi.rs` `spl_backend_plugin_run_v1` remains
+      Unix-only with `status 102` on Windows), and
       `m6_frontend_backend_pairing_spec.spl` `7/7` all pass (Unix host
-      `describe` execution remains Unix CI / Linux verification).
+      `describe`/`run` execution remains Unix CI / Linux verification;
+      `dynamic_loader_spec.spl` still has the pre-existing
+      `_dynlib_lifetime_gate_v1` global-lookup failure across 4 examples on the
+      seed).
 - [ ] AC-6 (#9): unit, parity, LSP, catalog, and pairing specs pass (`#13545`,
       `#13580`, `#13585`, `#13603`, `#13610`, `#13611`, `#13630`, `#13777`,
       `#13782`); full-CLI binary closure, link-map, runtime load-trace, and
@@ -62,6 +67,6 @@ feature
 | M3 | complete | #13500, #13545 | shared `sql_query_profile` inline/file parity (`13/13`) + `builtin_blocks_sql.spl` + `use lazy` `LazySqlBlock` (`sql_lazy_provider_spec` 6/6; Rust seed eager `use lazy` tracked in `seed_use_lazy_loads_eagerly_2026-11-29.md`) |
 | M4 | complete | #13585 | bounded `config/compiler/ui_element_rules.sdn`, pure `std.common.ui.element`, `ui_element_profile.spl` / `ui_simple_validator.spl`, lazy `query_engine.spl` context completions/hover (`ui_element_profile_spec` 13/13) |
 | M5 | complete | #13610 | shared `language_service.spl` (bounded cache w/ defensive cloning, `AnalysisCompletenessV1`), lazy passive `sql_language_provider.spl`, `lsp_dsl_service.spl`, `has_potential_domain_region_v1` fast-path (`dsl_language_service_spec` 6/6, `lsp_dsl_routing_spec` 6/6, 56/56 across 6 LSP specs) |
-| M6 | complete | #13449, #13479, #13611, #13777, #13782 | C bridge `targets_wire`, `wsffi.rs` Windows `spl_backend_plugin_describe_v1` (`#13777`), rebuilt local seed `simple-local-20261202-carbon.exe` (`79c37ff9937`), default-ON flip + un-tagged `dynamic_real_descriptor_spec.spl` `2/2` (`#13782`), host pairing receipt, Normal-MIR + `BackendPortV1` + Retained-Domain-IR (`simple.hwir.vhdl_catalog` v1), pre-emission checks, cancellation & `BackendOwnedResultBufferV1` (`dynamic_aot_admitted_parity_spec.spl` `3/3`, `m6_frontend_backend_pairing_spec.spl` `7/7`; Unix host `describe` execution remains Unix CI / Linux verification) |
+| M6 | complete | #13449, #13479, #13611, #13777, #13782 | C bridge `targets_wire`, `wsffi.rs` Windows `spl_backend_plugin_describe_v1` (`#13777`), rebuilt local seed `simple-local-20261202-carbon.exe` (`79c37ff9937`), default-ON flip + un-tagged `dynamic_real_descriptor_spec.spl` `2/2` (`#13782`), host pairing receipt, Normal-MIR + `BackendPortV1` + Retained-Domain-IR (`simple.hwir.vhdl_catalog` v1), pre-emission checks, cancellation & `BackendOwnedResultBufferV1` (`dynamic_aot_admitted_parity_spec.spl` `3/3` via Rust-seed `Err` fallback since `wsffi.rs` `spl_backend_plugin_run_v1` remains Unix-only `status 102` on Windows, `m6_frontend_backend_pairing_spec.spl` `7/7`; Unix host `describe`/`run` execution remains Unix CI / Linux verification; `dynamic_loader_spec.spl` still has the pre-existing `_dynlib_lifetime_gate_v1` global-lookup failure across 4 examples on the seed) |
 | M7 | complete | #13419, #13486, #13487, #13630 | 29-entry `dsl_profile_catalog.spl` (`m7_migration_inventory_2026-12-02.md`), core/LSP table migration, math `SyntaxFeatures`/`LexerConfig` moved to `builtin_blocks_math.spl`, explicit legacy compat profiles (`m7_dsl_profile_migration_spec` 5/5, 10 specs 58/58) |
 | M8 | open (CLI-gated) | | requires deployed pure-Simple full CLI (`bin/simple build`) for slim/dynamic binary closure, load-trace, and cold/warm/incremental cross-host perf benchmarks vs M0 (proposed `scripts/check/check-dsl-plugin-closure` / Linux CI) |
