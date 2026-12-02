@@ -23384,6 +23384,16 @@ int64_t rt_io_tcp_probe_peer(int64_t fd) {
     int ready = poll(&pfd, 1, 0);
     if (ready < 0 || (pfd.revents & POLLNVAL)) return 3;
     if (ready == 0) return 0;
+#if defined(_WIN32)
+    u_long avail = 0;
+    if (ioctlsocket((SOCKET)fd, FIONREAD, &avail) != 0) {
+        int err = WSAGetLastError();
+        return (err == WSAENOTSOCK || err == WSAEBADF || err == WSANOTINITIALISED) ? 3 : 1;
+    }
+    if (avail > 0) return 2;
+    if (pfd.revents & (POLLHUP | POLLERR)) return 1;
+    return 0;
+#else
     char byte;
     ssize_t n = recv((int)fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
     if (n > 0) return 2;
@@ -23391,6 +23401,7 @@ int64_t rt_io_tcp_probe_peer(int64_t fd) {
     if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
     if (errno == EBADF || errno == ENOTSOCK) return 3;
     return 1;
+#endif
 }
 
 bool rt_io_tcp_close(int64_t fd) {
