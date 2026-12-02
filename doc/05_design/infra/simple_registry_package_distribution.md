@@ -263,7 +263,11 @@ The exact install CLI entry is
 `simple pkg install @namespace/name@version --registry=ID --registry-binding=FILE --toolchain-version=FILE`.
 The binding and installed toolchain version manifest are explicit absolute
 operator inputs. The toolchain manifest provides the compiler ABI and package
-epoch. The runtime provides host architecture and libc evidence. The client
+epoch. The runtime provides host architecture and libc evidence. The host
+decoder accepts only the exact architecture and platform spellings emitted by
+the native C and Rust evidence providers; a shared architecture prefix is
+insufficient. Linux GNU requires numeric glibc evidence. This wire vocabulary
+does not grant release support or qualify a native package. The client
 hashes the canonical scoped package name and uses the first two hexadecimal
 digits for the shard. The default variant is an app distribution with the
 release profile. Compiler installs use `--kind=compiler --phase=N`.
@@ -274,6 +278,11 @@ budget, then contribute one canonical graph edge to solving and frozen replay.
 The signed sidecar data and digest stay unchanged. Different ranges or host
 lists remain distinct declarations, and all active constraints are intersected.
 `--registry-lock=FILE` records and replays the selected graph.
+The canonical graph lock uses the same single host, profile and package epoch
+as ordinary resolution. It refuses mixed selected variants, edges whose host
+conditions exclude that host, and compiler dependency edges until an explicit
+dependency phase contract is supported. These checks apply both when encoding
+and when validating the canonical decoded lock before frozen replay.
 `--frozen` requires that absolute lock path before snapshot discovery and uses
 the locked variants under the applicable signed policy. The managed activation
 receipt records the selected archive digests.

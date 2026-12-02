@@ -1,5 +1,5 @@
 # Internal payload hashes complement the trusted hash of the whole archive.
-use std.common.archive.ustar.{UstarFile}
+use std.common.archive.ustar.{UstarFile, UstarEntryHeader}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.crypto.sha256.{sha256_stream_v1_new}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
@@ -7,11 +7,49 @@ use std.common.sdn.encode.{sdn_canonical_key_order, sdn_encode_canonical}
 use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
 use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
 use std.common.sdn.value.{SdnValue}
+use std.common.string_core.{str_to_lower}
 
 val INTEGRITY_METADATA_PATH = "metadata/integrity.sdn"
 val INTEGRITY_SCHEMA = "simple-package-integrity/1"
 val INTEGRITY_MAX_BYTES = 4194304
 val INTEGRITY_MAX_PAYLOAD_FILES = 8192
+
+# Shared canonical regular-member production contract. Established v1 readers
+# continue to accept historical member modes and ordering.
+@allow(primitive_api) # reason: exact bounded regular USTAR member ordinal
+fn require_package_writer_member_layout_v1(entry: UstarEntryHeader, ordinal: i64, previous_payload: text) -> Result<(), text>:
+    if ordinal < 0 or ordinal >= INTEGRITY_MAX_PAYLOAD_FILES + 2:
+        return Err("Package payload member limit exceeded")
+    if ordinal == 0 and entry.path != "metadata/package.sdn":
+        return Err("Package descriptor must be first")
+    if ordinal == 1 and entry.path != INTEGRITY_METADATA_PATH:
+        return Err("Package integrity table must be second")
+    if entry.size < 0: return Err("Negative package member length")
+    if ordinal < 2:
+        if entry.mode != 420 or entry.size < 1:
+            return Err("Package metadata must be a nonempty regular file with mode 0644")
+        val cap = if ordinal == 0: 65536 else: INTEGRITY_MAX_BYTES
+        if entry.size > cap: return Err("Package metadata byte limit exceeded")
+    else:
+        val folded = str_to_lower(entry.path)
+        if folded == "metadata" or folded.starts_with("metadata/"):
+            return Err("Package payload cannot use the reserved metadata directory")
+        if previous_payload != "":
+            val ordered = sdn_canonical_key_order([previous_payload, entry.path])
+            if ordered[0] != previous_payload or previous_payload == entry.path:
+                return Err("Package payload members must be in canonical path order")
+    Ok(())
+
+fn validate_package_writer_member_layout_v1(files: [UstarFile]) -> Result<(), text>:
+    if files.len() < 2:
+        return Err("Package archive requires descriptor and integrity members")
+    var previous_payload = ""
+    for index in 0..files.len():
+        val file = files[index]
+        require_package_writer_member_layout_v1(UstarEntryHeader(path: file.path, mode: file.mode,
+            size: file.data.len()), index, previous_payload)?
+        if index >= 2: previous_payload = file.path
+    Ok(())
 
 fn package_bytes_sha256(data: [u8]) -> Result<text, text>:
     var hash = sha256_stream_v1_new()
@@ -40,6 +78,7 @@ fn package_members_with_integrity(files: [UstarFile]) -> Result<[UstarFile], tex
     var result = [files[0], metadata]
     for file in payload:
         result.push(file)
+    validate_package_writer_member_layout_v1(result)?
     Ok(result)
 
 fn package_payload_in_canonical_order(files: [UstarFile]) -> Result<[UstarFile], text>:

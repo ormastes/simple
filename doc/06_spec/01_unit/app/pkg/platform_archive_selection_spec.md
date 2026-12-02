@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 3 | 3 | 0 | 0 |
+| 4 | 4 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -121,6 +121,55 @@ expect(platform_fixture_refusal(release, missing_plugin)).to_contain("No compati
 
 </details>
 
+#### accepts only architecture and platform spellings issued by the native evidence providers
+
+- Decode the four native architecture spellings and five exact platform spellings
+   - Expected: host.triple equals `triple`
+   - Expected: host.cpu_baselines equals `[arch]`
+- Reject consistent-looking but unsupported architecture and platform spellings
+- Refuse missing Linux GNU libc evidence and contradictory non-Linux libc evidence
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 29 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val compatibility = PackageHostCompatibility(package_epoch: 3, compiler_abi: Some(7), runtime_abi: Some(8), plugin_abi: Some(9))
+step("Decode the four native architecture spellings and five exact platform spellings")
+for arch in ["x86_64", "aarch64", "i686", "riscv64"]:
+    for platform in ["pc-windows-msvc", "pc-windows-gnu", "apple-darwin", "unknown-freebsd", "unknown-linux-gnu"]:
+        val triple = arch + "-" + platform
+        val libc_fields = if platform == "unknown-linux-gnu": "glibc|2.10" else: "-|-"
+        val evidence = triple + "|" + arch + "|" + libc_fields
+        val host = match _package_archive_host_from_evidence(evidence, compatibility):
+            case Ok(value): value
+            case Err(reason): panic("Expected native wire spelling: " + reason)
+        expect(host.triple).to_equal(triple)
+        expect(host.cpu_baselines).to_equal([arch])
+step("Reject consistent-looking but unsupported architecture and platform spellings")
+for invalid in ["other-pc-windows-msvc|other|-|-",
+        "x86_64-pc-windows-msvc-extra|x86_64|-|-",
+        "x86_64-pc-windows|x86_64|-|-",
+        "x86_64-unknown-linux-musl|x86_64|-|-",
+        "x86_64-other-linux-gnu|x86_64|glibc|2.10",
+        "aarch64-apple-darwin|x86_64|-|-"]:
+    match _package_archive_host_from_evidence(invalid, compatibility):
+        case Ok(_): panic("Accepted unsupported native wire spelling: " + invalid)
+        case Err(reason): expect(reason).to_contain("architecture or platform")
+step("Refuse missing Linux GNU libc evidence and contradictory non-Linux libc evidence")
+for invalid in ["x86_64-unknown-linux-gnu|x86_64|-|-",
+        "x86_64-unknown-linux-gnu|x86_64|glibc|unknown",
+        "aarch64-apple-darwin|aarch64|glibc|2.10"]:
+    match _package_archive_host_from_evidence(invalid, compatibility):
+        case Ok(_): panic("Accepted inconsistent libc evidence: " + invalid)
+        case Err(reason): expect(reason).to_contain("libc")
+```
+
+</details>
+
 #### preserves native provider architecture and explicit compatibility evidence
 
 - Collect native host evidence using installed compatibility epochs supplied by the fixture
@@ -168,8 +217,8 @@ else:
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 3 |
-| Active scenarios | 3 |
+| Total scenarios | 4 |
+| Active scenarios | 4 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

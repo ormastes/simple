@@ -1,6 +1,16 @@
 """Physical artifact validation through isolated persisted candidate authority.
 
-The synthetic compiler bytes and release receipts are fixtures.
+## Overview
+
+The synthetic compiler bytes and release receipts are fixtures. Admission,
+archive validation and independently staged promotion observations are checked
+without uploading, signing or changing a release.
+
+## Examples
+
+On the admitted source-matched FullCLI, execute this focused SSpec with
+`--mode=interpreter --assert-ran`. Scenario results must be recorded
+separately from the generated manual.
 
 **Requirements:** doc/02_requirements/feature/release_process_hardening.md
 **Plan:** doc/03_plan/sys_test/release_process_hardening.md
@@ -21,7 +31,8 @@ use app.release.session_authority.{register_release_session}
 use app.release.candidate_authority.{create_candidate_plan, load_candidate_status, record_candidate_admission}
 use app.release.support_policy.{parse_support_policy, required_support_json}
 use app.release.windows_local_artifacts.{windows_rc1_artifact_names, check_windows_rc1_local_artifacts}
-use app.release.windows_package_artifacts.{WINDOWS_RC1_PACKAGE_NAME, WINDOWS_RC1_SIDECAR_NAME, windows_rc1_package_artifact_names}
+use app.release.windows_package_artifacts.{WINDOWS_RC1_PACKAGE_NAME, WINDOWS_RC1_SIDECAR_NAME, windows_rc1_package_artifact_names,
+    WindowsRc1PromotionEvidence, plan_windows_rc1_packaged_artifact_promotion, verify_windows_rc1_staged_promotion}
 
 fn run_checked(command: text, arguments: [text]) -> text:
     val (stdout, _stderr, code) = process_run_bounded(command, arguments, 60000, 262144)
@@ -185,6 +196,54 @@ describe "Windows RC1 archived candidate preflight":
             archive_root, artifacts, approved, acquisition))).to_contain("checksum records are stale")
 
 describe "Windows RC1 physical artifacts and persisted authority":
+    it "selects an exact admitted package inventory and verifies separately staged promotion bytes":
+        val (root, artifacts, session, candidate) = fixture()
+        fixture_packaged_artifacts(candidate, artifacts)
+        expect(register_release_session(root, session).valid).to_equal(true)
+        val created = create_candidate_plan(root, session, candidate)
+        expect(created.valid).to_equal(true)
+        val pending = load_candidate_status(root, candidate.version, candidate.attempt)
+        step("Require persisted admission before observing a promotion inventory")
+        expect(plan_windows_rc1_packaged_artifact_promotion(root, candidate.version, candidate.attempt, pending.state_digest,
+            "x86_64-pc-windows-msvc", artifacts).is_err()).to_equal(true)
+        val admission = fixture_admission(candidate, artifacts)
+        val recorded = record_candidate_admission(root, session, created.state_sha256, admission)
+        expect(recorded.valid).to_equal(true)
+        val plan = plan_windows_rc1_packaged_artifact_promotion(root, candidate.version, candidate.attempt, recorded.state_digest,
+            "x86_64-pc-windows-msvc", artifacts).unwrap()
+        step("Bind all eight ordered artifacts and the two separately admitted receipt digests")
+        expect(plan.state_digest).to_equal(recorded.state_digest)
+        expect(plan.candidate_identity).to_equal(candidate_identity(candidate))
+        expect(plan.commit_sha).to_equal(candidate.commit_sha)
+        expect(plan.artifact_manifest_sha256).to_equal(admission.artifact_manifest_sha256)
+        expect(plan.qualification_sha256).to_equal(admission.qualification_receipt_sha256)
+        expect(plan.artifact_names).to_equal(windows_rc1_package_artifact_names())
+        expect(plan.artifact_sha256.len()).to_equal(8)
+        for index in 0..plan.artifact_names.len():
+            expect(plan.artifact_sha256[index]).to_equal(file_hash_sha256(artifacts + "/" + plan.artifact_names[index]).unwrap())
+        expect(plan.package_length).to_equal(file_read_under_root_bytes(artifacts, WINDOWS_RC1_PACKAGE_NAME, 65536).unwrap().len())
+        val staging_dir = root + "/build/independent-promotion-fixture"
+        expect(dir_create_all(staging_dir)).to_equal(true)
+        for name in plan.artifact_names + ["artifacts.sha256", "qualification.json"]:
+            expect(file_write_bytes(staging_dir + "/" + name, file_read_under_root_bytes(artifacts, name, 65536).unwrap())).to_equal(true)
+        step("Recheck the independently staged bytes against the exact same persisted authority")
+        expect(preflight_error(verify_windows_rc1_staged_promotion(root, candidate.version, candidate.attempt, recorded.state_digest,
+            "x86_64-pc-windows-msvc", staging_dir, plan))).to_equal("")
+        expect(preflight_error(verify_windows_rc1_staged_promotion(root, candidate.version, candidate.attempt, pending.state_digest,
+            "x86_64-pc-windows-msvc", staging_dir, plan))).to_contain("stale")
+        val incomplete = WindowsRc1PromotionEvidence(candidate_identity: plan.candidate_identity, state_digest: plan.state_digest,
+            commit_sha: plan.commit_sha, artifact_manifest_sha256: plan.artifact_manifest_sha256, qualification_sha256: plan.qualification_sha256,
+            artifact_names: plan.artifact_names, artifact_sha256: [], package_length: plan.package_length)
+        expect(preflight_error(verify_windows_rc1_staged_promotion(root, candidate.version, candidate.attempt, recorded.state_digest,
+            "x86_64-pc-windows-msvc", staging_dir, incomplete))).to_contain("inventory is incomplete")
+        step("Reject a same-size staged artifact substitution without changing the selected source")
+        val selected = file_read_under_root_bytes(artifacts, "simple.exe", 65536).unwrap()
+        val substituted = text_to_bytes_linear("Isolated fixture simple.exe\n")
+        expect(substituted.len()).to_equal(selected.len())
+        expect(file_write_bytes(staging_dir + "/simple.exe", substituted)).to_equal(true)
+        expect(preflight_error(verify_windows_rc1_staged_promotion(root, candidate.version, candidate.attempt, recorded.state_digest,
+            "x86_64-pc-windows-msvc", staging_dir, plan))).to_contain("checksum records are stale")
+        expect(file_read_under_root_bytes(artifacts, "simple.exe", 65536).unwrap()).to_equal(selected)
     it "rejects unadmitted and stale state, then validates exact physical files and rejects a missing file":
         val (root, artifacts, session, candidate) = fixture()
         expect(register_release_session(root, session).valid).to_equal(true)

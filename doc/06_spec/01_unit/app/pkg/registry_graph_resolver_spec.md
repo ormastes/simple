@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 22 | 22 | 0 | 0 |
+| 24 | 24 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -446,6 +446,80 @@ expect(encode_registry_graph_lock(graph, GRAPH_DIGEST).is_ok()).to_equal(true)
 
 </details>
 
+#### should preserve the resolver's single host profile and epoch in an exact graph lock
+
+- Resolve a release graph and round-trip its canonical lock
+   - Expected: decoded.graph.nodes.len() equals `2`
+   - Expected: encode_registry_graph_lock(decoded.graph, GRAPH_DIGEST).unwrap() equals `lock_bytes`
+- Refuse selected dependency artifacts from a different host profile or compatibility epoch
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 17 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Resolve a release graph and round-trip its canonical lock")
+val dependency = graph_dependency("@test/library", "1.0.0", "library", "distribution", [GRAPH_HOST])
+val root = graph_root([dependency])
+val library = graph_release("@test/library", "1.0.0")
+val graph = graph_or_fail(solve_graph_fixture(root, [library]))
+val lock_bytes = encode_registry_graph_lock(graph, GRAPH_DIGEST).unwrap()
+val decoded = decode_registry_graph_lock(lock_bytes, GRAPH_DIGEST).unwrap()
+expect(decoded.graph.nodes.len()).to_equal(2)
+expect(encode_registry_graph_lock(decoded.graph, GRAPH_DIGEST).unwrap()).to_equal(lock_bytes)
+step("Refuse selected dependency artifacts from a different host profile or compatibility epoch")
+for variant in [graph_variant("x86_64-unknown-linux-gnu"), graph_variant(GRAPH_HOST, "distribution", "debug"),
+        graph_variant(GRAPH_HOST, "distribution", "release", 4)]:
+    val changed = PackageArchiveSelection(identity: library.artifacts.identity,
+        sidecar_sha256: library.artifacts.sidecar_sha256,
+        artifact: PackageArchiveCandidate(variant: variant, sha256: GRAPH_DIGEST, length: 1234))
+    val incompatible = PackageRegistryGraph(root: graph.root, nodes: [graph.root, changed], edges: graph.edges)
+    expect(graph_lock_refusal(incompatible)).to_contain("root host, profile or package epoch")
+```
+
+</details>
+
+#### should refuse lock edges that the ordinary resolver cannot activate
+
+- Check that an edge for a different host cannot justify a reachable locked node
+- Check that an exact compiler artifact cannot imply an undeclared dependency phase
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 21 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Check that an edge for a different host cannot justify a reachable locked node")
+val root = graph_root()
+val selected = graph_root_selection(root)
+val library = graph_release("@test/library", "1.0.0")
+val library_node = PackageArchiveSelection(identity: library.artifacts.identity,
+    sidecar_sha256: library.artifacts.sidecar_sha256, artifact: library.artifacts.candidates[0])
+val inactive = graph_dependency("@test/library", "1.0.0", "library", "distribution", ["x86_64-unknown-linux-gnu"])
+val inactive_edge = PackageRegistryGraphEdge(source: selected.identity, dependency: inactive)
+val inactive_graph = PackageRegistryGraph(root: selected, nodes: [selected, library_node], edges: [inactive_edge])
+expect(graph_lock_refusal(inactive_graph)).to_contain("inactive dependency")
+step("Check that an exact compiler artifact cannot imply an undeclared dependency phase")
+val compiler = graph_release("@test/compiler", "1.0.0", [], "compiler")
+val compiler_phase = PackageDescriptorPhase(schema: "simple-phase/1", number: 3)
+val compiler_node = PackageArchiveSelection(identity: compiler.artifacts.identity,
+    sidecar_sha256: compiler.artifacts.sidecar_sha256,
+    artifact: PackageArchiveCandidate(variant: graph_variant(GRAPH_HOST, "distribution", "release", 3, Some(compiler_phase)),
+        sha256: GRAPH_DIGEST, length: 1234))
+val compiler_edge = PackageRegistryGraphEdge(source: selected.identity,
+    dependency: graph_dependency("@test/compiler", "1.0.0", "compiler"))
+val compiler_graph = PackageRegistryGraph(root: selected, nodes: [selected, compiler_node], edges: [compiler_edge])
+expect(graph_lock_refusal(compiler_graph)).to_contain("explicit phase contract")
+```
+
+</details>
+
 #### refuses ambiguous variants rather than silently choosing a lower release
 
 <details>
@@ -530,8 +604,8 @@ expect(graph_version(graph, "@test/library79")).to_equal("1.0.0")
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 22 |
-| Active scenarios | 22 |
+| Total scenarios | 24 |
+| Active scenarios | 24 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

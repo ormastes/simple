@@ -108,6 +108,31 @@ authenticated registration/admission test provider, remote repository creation
 authorization tests, and broader happy/edge/error case coverage. The authored
 local registration and cold/warm Git fixtures are not execution receipts.
 
+## Linux package filesystem qualification
+
+The protected `rust-bootstrap-multiplatform.yml` workflow has an opt-in
+`qualify_package_fs` input for the `linux-llvm` lane. Run it on the exact
+`release/1.0.0` revision after the FullCLI producer is admitted, with
+`defer_portability_verdict=false`. It identifies the produced FullCLI
+artifact and compiler digest, checks that its bytes match the installed
+compiler, and runs the following isolated specification paths:
+
+- `test/01_unit/app/pkg/git_update_transaction_spec.spl` with
+  `--mode=interpreter --assert-ran`, four authored cases.
+- `test/01_unit/app/pkg/registry_local_publication_spec.spl` with
+  `--mode=interpreter --assert-ran`, five authored cases, including
+  provisioned but expired and not-yet-valid operator approval receipts.
+
+For each path, the existing workflow has a 480-second command deadline and
+retains an independent log and exit code. Retrieve the
+`linux-package-fs-<source-sha>-attempt-<attempt>` qualification artifact.
+The acceptance decision requires actual reported case counts, zero failures,
+zero skips, both exit codes zero, and the source, workflow, artifact and
+compiler identities present in `qualification.sdn`. The local publication
+window case requires exact preserved approval receipt bytes, an absent
+snapshot and activation receipt, and no immutable objects written on either
+refusal. An inventory count or a generated manual cannot qualify the runtime.
+
 ## Signed offline fixture opt-in
 
 The dedicated executable is

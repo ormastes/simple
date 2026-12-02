@@ -1,7 +1,7 @@
 # One atomic graph pointer; preparation never writes individual active pointers.
 # Caller supplies a complete solver graph, authenticated plans and durable owned
 # generation roots. No GC may reclaim these roots: this owner creates no leases.
-use app.pkg.archive_active_state.{decode_installed_generation_receipt, read_active_package_generation}
+use app.pkg.archive_active_state.{decode_installed_generation_receipt, read_active_package_generation, require_unchanged_package_pointer}
 use app.pkg.archive_files.{publish_package_bytes_noreplace}
 use app.pkg.archive_generation.{PreparedPackageGeneration, _package_stage_generation}
 use app.pkg.archive_generation_verify.{PackageGenerationByteProof, verify_bound_generation_member_bytes}
@@ -240,6 +240,8 @@ pub fn registry_graph_is_active(graph: PackageRegistryGraph, root_plan: PackageR
     if not prior.?:
         return Ok(false)
     val pointer_bytes = file_read_under_root_bytes(owned_parent, REGISTRY_GRAPH_POINTER, 8192)?
+    if package_bytes_sha256(pointer_bytes)? != (prior ?? ""):
+        return Err("Active graph pointer changed during inspection")
     val pointer = _graph_parse_record(pointer_bytes)?
     if _release_text(pointer, "schema")? == "simple-package-active/1":
         return Ok(false)
@@ -298,6 +300,7 @@ pub fn registry_graph_is_active(graph: PackageRegistryGraph, root_plan: PackageR
     require_registry_install_policy(root_plan.selection, PackageInstallPolicyContext(policy: policy,
         release: root_plan.policy_context.release, now_unix_seconds: now))?
     require_current_registry_snapshot(policy.registry, policy.generation, policy.revision, policy.snapshot_sha256)?
+    require_unchanged_package_pointer(owned_parent, prior ?? "")?
     # Caller must independently enforce each node's authenticated policy before
     # accepting this identity-only fast path; graph contains no publisher proof.
     Ok(true)
@@ -310,8 +313,12 @@ pub fn registry_root_has_active_graph(parent: text) -> Result<bool, text>:
     val digest = read_registry_graph_active_digest(parent)?
     if not digest.?:
         return Ok(false)
-    val record = _graph_parse_record(file_read_under_root_bytes(parent, REGISTRY_GRAPH_POINTER, 8192)?)?
+    val bytes = file_read_under_root_bytes(parent, REGISTRY_GRAPH_POINTER, 8192)?
+    if package_bytes_sha256(bytes)? != (digest ?? ""):
+        return Err("Active registry pointer changed during classification")
+    val record = _graph_parse_record(bytes)?
     _validate_registry_root_pointer(parent, record)?
+    require_unchanged_package_pointer(parent, digest ?? "")?
     Ok(_release_text(record, "schema")? == "simple-registry-graph-active/1")
 
 fn _validate_registry_root_pointer(parent: text, record: SdnValue) -> Result<(), text>:

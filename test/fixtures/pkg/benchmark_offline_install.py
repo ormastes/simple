@@ -69,6 +69,45 @@ def metadata_only(observation):
             for path, (metadata, digest) in observation.items()}
 
 
+def archive_inventory(archive):
+    """Independently hash bounded regular package members without extracting."""
+    inventory = {}
+    expanded = 0
+    with tarfile.open(archive, "r:gz") as packed:
+        for member in packed:
+            name = member.name
+            parts = name.split("/")
+            if (not member.isfile() or not all(parts) or
+                    any(part in (".", "..") for part in parts) or
+                    "\\" in name or ":" in name or name in inventory):
+                raise ValueError("benchmark requires unique relative regular archive members")
+            expanded += member.size
+            if (member.size < 0 or expanded > 1024 * 1024 * 1024 or
+                    len(inventory) >= 4096):
+                raise ValueError("benchmark archive member/expanded size limit exceeded")
+            with packed.extractfile(member) as source:
+                inventory[name] = (member.size, hashlib.file_digest(source, "sha256").hexdigest())
+    return inventory
+
+
+def verify_generation_inventory(observation, expected):
+    # Committed generation paths include the staging directory; the pointer
+    # and receipt at the slot root are covered by separate observation checks.
+    installed = {}
+    for path, (metadata, digest) in observation.items():
+        if "/" in path:
+            _, member = path.split("/", 1)
+            installed[member] = (metadata[2], digest)
+    assert installed == expected, "committed members differ from independently hashed archive"
+
+
+def remaining_timeout(deadline_ns, requested_seconds, now_ns):
+    remaining = deadline_ns - now_ns
+    if remaining <= 0:
+        raise TimeoutError("aggregate benchmark workload deadline expired")
+    return min(requested_seconds, remaining / 1_000_000_000)
+
+
 def check_observation_fixture():
     with tempfile.TemporaryDirectory(prefix="pkg-observation-") as temporary:
         store = Path(temporary).resolve()
@@ -80,6 +119,21 @@ def check_observation_fixture():
         (store / (generation.name + ".sdn")).write_bytes(b"receipt")
         before = observe_installation(store, "lib/payload.bin", hash_contents=True)
         assert len(before) == 3
+        archive = store / "fixture.tar.gz"
+        with tarfile.open(archive, "w:gz") as packed:
+            packed.add(payload, arcname="lib/payload.bin")
+        expected = archive_inventory(archive)
+        assert expected == {"lib/payload.bin": (3, fixture.digest(b"ABC"))}
+        verify_generation_inventory(before, expected)
+        with tarfile.open(archive, "w:gz") as packed:
+            packed.add(payload, arcname="lib/payload.bin")
+            packed.add(payload, arcname="lib/payload.bin")
+        try:
+            archive_inventory(archive)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("duplicate archive member accepted")
         assert observe_installation(store, "lib/payload.bin", hash_contents=False) == metadata_only(before)
         # A same-length, same-timestamp rewrite is observable in the hash check.
         state = payload.stat()
@@ -88,6 +142,12 @@ def check_observation_fixture():
         assert observe_installation(store, "lib/payload.bin", hash_contents=False) == metadata_only(before)
         changed = observe_installation(store, "lib/payload.bin", hash_contents=True)
         assert changed != before
+        try:
+            verify_generation_inventory(changed, expected)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("altered committed member accepted")
         pointer = store / "active.sdn"
         state = pointer.stat()
         pointer.write_bytes(b"forged")
@@ -96,6 +156,13 @@ def check_observation_fixture():
         # A second member changes the committed generation inventory.
         (generation / "extra").write_bytes(b"new")
         assert len(observe_installation(store, "lib/payload.bin", hash_contents=False)) == 4
+        payload.write_bytes(b"ABC")
+        try:
+            verify_generation_inventory(observe_installation(store, "lib/payload.bin", hash_contents=True), expected)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("unexpected committed member accepted")
 
 
 def main():
@@ -108,6 +175,8 @@ def main():
     parser.add_argument("--trials", type=int, default=7)
     parser.add_argument("--temp-parent", type=Path)
     parser.add_argument("--timeout", type=int, default=1200)
+    parser.add_argument("--budget-seconds", type=int, default=900,
+                        help="aggregate install/version workload deadline, at most 900 seconds")
     parser.add_argument("--binary-source-commit", default="unspecified")
     parser.add_argument("--filesystem-description", default="unmeasured")
     parser.add_argument("--self-check", action="store_true")
@@ -118,12 +187,21 @@ def main():
         assert distribution(list(range(1, 21)))["p95_nearest_rank_ns"] == 19
         assert fixture.sdn({"schema": "simple-package-benchmark/1", "counts": [1, 2]})
         check_observation_fixture()
-        print("PASS statistics, SDN and committed-file observation smoke; no native benchmark executed")
+        assert remaining_timeout(10_000_000_000, 20, 5_000_000_000) == 5
+        assert remaining_timeout(10_000_000_000, 2, 5_000_000_000) == 2
+        try:
+            remaining_timeout(10, 1, 10)
+        except TimeoutError:
+            pass
+        else:
+            raise AssertionError("expired deadline accepted")
+        print("PASS statistics, SDN, archive inventory, committed-file observation and deadline smoke; no native benchmark executed")
         return
     if not args.binary or not args.archive or not args.target:
         parser.error("binary, archive and --target are required")
-    if not 3 <= args.trials <= 30 or not 1 <= args.timeout <= 3600:
-        parser.error("require 3..30 trials and 1..3600 second timeout")
+    if (not 3 <= args.trials <= 30 or not 1 <= args.timeout <= 3600 or
+            not 1 <= args.budget_seconds <= 900):
+        parser.error("require 3..30 trials, 1..3600 second timeout and 1..900 second workload budget")
     binary = args.binary.resolve(strict=True)
     archive = args.archive.resolve(strict=True)
     if not 18 <= archive.stat().st_size <= 32 * 1024 * 1024:
@@ -132,12 +210,10 @@ def main():
         parser.error("this fixture requires a uniquely named payload.bin member")
     binary_sha = file_digest(binary)
     archive_sha = file_digest(archive)
-    with tarfile.open(archive, "r:gz") as packed:
-        member = packed.getmember(args.payload)
-        if not member.isfile() or not 0 <= member.size <= 1024 * 1024 * 1024:
-            parser.error("payload must be a bounded regular member")
-        with packed.extractfile(member) as source:
-            expected_payload = hashlib.file_digest(source, "sha256").hexdigest()
+    expected_inventory = archive_inventory(archive)
+    if args.payload not in expected_inventory:
+        parser.error("payload must be an independently verified regular archive member")
+    expected_payload = expected_inventory[args.payload][1]
     root = Path(tempfile.mkdtemp(prefix="pkg-benchmark-", dir=args.temp_parent)).resolve()
     snapshot = root / "snapshot"
     with tempfile.TemporaryDirectory(prefix="signing-", dir=root) as keys:
@@ -152,14 +228,16 @@ def main():
     # source authority, provider override, cache location or fixture state.
     clean_env = {key: value for key, value in os.environ.items()
                  if not key.upper().startswith("SIMPLE_")}
+    workload_start = time.perf_counter_ns()
+    deadline_ns = workload_start + args.budget_seconds * 1_000_000_000
 
     def run(label, store, expected=None):
         env = dict(clean_env, SIMPLE_USER_STORAGE_ROOT=str(store),
                    SIMPLE_WORKTREE_STORAGE_ROOT=str(root / (store.name + "-worktree")),
                    SIMPLE_CACHE=str(root / (store.name + "-cache")))
         started = time.perf_counter_ns()
-        child = subprocess.run(command, cwd=root, env=env, capture_output=True,
-                               text=True, timeout=args.timeout)
+        child = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True,
+                               timeout=remaining_timeout(deadline_ns, args.timeout, started))
         elapsed = time.perf_counter_ns() - started
         (root / (label + ".log")).write_text(child.stdout + child.stderr, encoding="utf-8")
         if expected is not None:
@@ -176,6 +254,7 @@ def main():
     pointers = list(long_path(correctness_store).rglob("active.sdn"))
     assert len(pointers) == 1, root
     correctness_before = observe_installation(correctness_store, args.payload, hash_contents=True)
+    verify_generation_inventory(correctness_before, expected_inventory)
     raw = snapshot / "objects/sha256" / (archive_sha + ".spk")
     held = raw.with_suffix(".held")
     raw.rename(held)
@@ -199,13 +278,16 @@ def main():
 
     cold = []
     for trial in range(args.trials):
-        elapsed, _ = run(f"cold-{trial}", root / f"fresh-{trial}", "activated")
+        store = root / f"fresh-{trial}"
+        elapsed, _ = run(f"cold-{trial}", store, "activated")
+        verify_generation_inventory(observe_installation(store, args.payload, hash_contents=True), expected_inventory)
         cold.append(elapsed)
     warm_store = root / "warm"
     run("warm-preparation-unmeasured", warm_store, "activated")
     warm_payload, = long_path(warm_store).rglob("payload.bin")
     assert file_digest(warm_payload) == expected_payload, root
     warm_before = observe_installation(warm_store, args.payload, hash_contents=True)
+    verify_generation_inventory(warm_before, expected_inventory)
     warm_metadata = metadata_only(warm_before)
     warm = []
     for trial in range(args.trials):
@@ -215,7 +297,10 @@ def main():
     assert observe_installation(warm_store, args.payload, hash_contents=True) == warm_before, root
     assert file_digest(binary) == binary_sha and file_digest(archive) == archive_sha
     version = subprocess.run([str(binary), "--version"], cwd=root, env=clean_env,
-                             capture_output=True, text=True, timeout=30)
+                             capture_output=True, text=True,
+                             timeout=remaining_timeout(deadline_ns, 30, time.perf_counter_ns()))
+    workload_end = time.perf_counter_ns()
+    remaining_timeout(deadline_ns, args.timeout, workload_end)
     report = {"schema": "simple-package-benchmark/1", "workload": "signed-offline-single-library",
               "binary": str(binary), "binary_sha256": binary_sha,
               "binary_source_commit_claim": args.binary_source_commit,
@@ -235,6 +320,11 @@ def main():
               "timing_scope": "process spawn through captured stdout/stderr completion; validation excluded",
               "correctness": "passed separately: payload bytes, unavailable-artifact warm, unchanged committed files, corruption refusal",
               "fresh_store": distribution(cold), "already_active": distribution(warm),
+              "observed_cold_invariants": {"measured_activations_checked": len(cold),
+                  "regular_archive_members_checked_per_activation": len(expected_inventory),
+                  "all_committed_member_lengths_and_sha256_match_archive": True},
+              "workload_budget_seconds": args.budget_seconds,
+              "observed_workload_elapsed_ns": workload_end - workload_start,
               "observed_status_counts": {"measured_activated": len(cold), "measured_already_active": len(warm)},
               "observed_warm_invariants": {"unavailable_artifact_replays": 1,
                   "measured_replays_checked": len(warm),

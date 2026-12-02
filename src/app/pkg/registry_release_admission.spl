@@ -11,7 +11,7 @@ use app.pkg.publish_request_review.{TrustedGithubPublisherEvidenceV1, ReviewedPa
 use app.pkg.publish_remote_observation.{validate_github_release_observations_v1, _remote_git_sha}
 use app.pkg.publish_submission.{validate_publication_github_location}
 use app.pkg.register.{registration_component, validate_registration_package, validate_registration_registry_id}
-use app.pkg.registry_policy.{PackageRegistryPolicy, registry_install_denial_matches}
+use app.pkg.registry_policy.{PackageRegistryPolicy, registry_install_denial_matches, validate_registry_install_denials}
 use app.pkg.registry_version.{parse_registry_version}
 use app.pkg.registry_snapshot_export.{PackageReviewedReleaseExport, PackageReviewedArtifactLocation,
     _snapshot_export_locations, _snapshot_export_variant_key, _validate_export_publisher}
@@ -177,6 +177,9 @@ fn _admission_scope(input: PackageReleaseAdmissionInputV1) -> Result<(), text>:
     if policy.registry != scope.registry or policy.snapshot_sha256 != scope.snapshot_sha256 or policy.generation != scope.generation or
             policy.revision != scope.policy_revision or scope.now_unix_seconds >= policy.expires_unix_seconds or policy.denials.len() > 2048:
         return Err("admission_current_policy_scope_mismatch")
+    match validate_registry_install_denials(policy.denials):
+        case Err(_): return Err("admission_policy_record_invalid")
+        case Ok(_): ()
     if input.provider.receipt_sha256 != scope.observation_receipt_sha256:
         return Err("admission_provider_receipt_scope_mismatch")
     _admission_fresh(input.provider.observed_unix_seconds, scope)
@@ -216,14 +219,6 @@ fn _admission_receipt(receipt: TrustedPackageReleaseReceiptV1, selection: Packag
 # install-denial vocabulary directly; do not fabricate an admitted shard.
 fn _admission_policy(selection: PackageArchiveSelection, publisher: text, policy: PackageRegistryPolicy) -> Result<(), text>:
     for denial in policy.denials:
-        if denial.reason == "" or denial.subject == "": return Err("admission_policy_record_invalid")
-        if denial.kind == "version":
-            if not denial.version.?: return Err("admission_policy_record_invalid")
-            match parse_registry_version(denial.version ?? ""):
-                case Err(_): return Err("admission_policy_record_invalid")
-                case Ok(_): ()
-        elif denial.version.?: return Err("admission_policy_record_invalid")
-        if denial.kind == "digest" and not sha256_lower_hex_valid(denial.subject): return Err("admission_policy_record_invalid")
         if registry_install_denial_matches(denial, selection.identity, publisher, selection.artifact.sha256)?:
             return Err("admission_current_policy_denied")
     Ok(())

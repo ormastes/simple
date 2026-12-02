@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 4 | 4 | 0 | 0 |
+| 5 | 5 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -131,6 +131,63 @@ for roots in [PackageLocalPublicationRootsV1(public_root: "/registry", private_r
         PackageLocalPublicationRootsV1(public_root: "/srv/registry", private_root: "/registry-state")]:
     val result = publish_package_snapshot_locally_v1(roots, window, fixture.unsigned, fixture.signed, fixture.approval, empty)
     expect(result.unwrap_err()).to_equal("local_root_path_invalid")
+```
+
+</details>
+
+#### refuses expired and not-yet-valid private approvals before publishing any bytes
+
+- Prepare signed metadata and a protected empty publication directory
+- Provision exact private receipts for the expired and future windows
+   - Expected: _publication_hash(expired_bytes) equals `expired_approval.approval_receipt_sha256`
+   - Expected: _publication_hash(future_bytes) equals `future_approval.approval_receipt_sha256`
+   - Expected: expired_approval.approval_receipt_sha256 == future_approval.approval_receipt_sha256 is false
+- Reject each timed approval while retaining the exact receipts and empty publication
+   - Expected: expired_result.unwrap_err() equals `local_operator_approval_expired_or_clock_invalid`
+   - Expected: future_result.unwrap_err() equals `local_operator_approval_expired_or_clock_invalid`
+   - Expected: file_read_under_root_bytes(roots.private_root, expired_receipt, 1048576).unwrap() equals `expired_bytes`
+   - Expected: file_read_under_root_bytes(roots.private_root, future_receipt, 1048576).unwrap() equals `future_bytes`
+   - Expected: file_exists(roots.public_root + "/snapshot.sdn") is false
+   - Expected: file_exists(roots.private_root + "/receipts/" + fixture.unsigned.snapshot.sha256 + ".sdn") is false
+   - Expected: file_exists(roots.public_root + "/" + put.object.relative_path) is false
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 29 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Prepare signed metadata and a protected empty publication directory")
+val roots = _local_fixture_roots().unwrap()
+val fixture = _publication_fixture()
+val now = fixture.approval.signing_scope.now_unix_seconds
+val empty = PackageRegistryPublicationStateV1.Uninitialized
+val plan = _publication_plan(fixture, empty)
+val expired = PackageLocalPublicationWindowV1(not_before_unix_seconds: now - 120, expires_unix_seconds: now - 60)
+val future = PackageLocalPublicationWindowV1(not_before_unix_seconds: now + 3600, expires_unix_seconds: now + 7200)
+step("Provision exact private receipts for the expired and future windows")
+val expired_approval = _fixture_approval(roots, expired, fixture, empty).unwrap()
+val future_approval = _fixture_approval(roots, future, fixture, empty).unwrap()
+val expired_receipt = "approvals/" + expired_approval.approval_receipt_sha256 + ".sdn"
+val future_receipt = "approvals/" + future_approval.approval_receipt_sha256 + ".sdn"
+val expired_bytes = file_read_under_root_bytes(roots.private_root, expired_receipt, 1048576).unwrap()
+val future_bytes = file_read_under_root_bytes(roots.private_root, future_receipt, 1048576).unwrap()
+expect(_publication_hash(expired_bytes)).to_equal(expired_approval.approval_receipt_sha256)
+expect(_publication_hash(future_bytes)).to_equal(future_approval.approval_receipt_sha256)
+expect(expired_approval.approval_receipt_sha256 == future_approval.approval_receipt_sha256).to_equal(false)
+step("Reject each timed approval while retaining the exact receipts and empty publication")
+val expired_result = publish_package_snapshot_locally_v1(roots, expired, fixture.unsigned, fixture.signed, expired_approval, empty)
+expect(expired_result.unwrap_err()).to_equal("local_operator_approval_expired_or_clock_invalid")
+val future_result = publish_package_snapshot_locally_v1(roots, future, fixture.unsigned, fixture.signed, future_approval, empty)
+expect(future_result.unwrap_err()).to_equal("local_operator_approval_expired_or_clock_invalid")
+expect(file_read_under_root_bytes(roots.private_root, expired_receipt, 1048576).unwrap()).to_equal(expired_bytes)
+expect(file_read_under_root_bytes(roots.private_root, future_receipt, 1048576).unwrap()).to_equal(future_bytes)
+expect(file_exists(roots.public_root + "/snapshot.sdn")).to_equal(false)
+expect(file_exists(roots.private_root + "/receipts/" + fixture.unsigned.snapshot.sha256 + ".sdn")).to_equal(false)
+for put in plan.immutable_puts:
+    expect(file_exists(roots.public_root + "/" + put.object.relative_path)).to_equal(false)
 ```
 
 </details>
@@ -274,8 +331,8 @@ expect(file_read_under_root_bytes(roots.public_root, "snapshot.sdn", 1048576).un
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 4 |
-| Active scenarios | 4 |
+| Total scenarios | 5 |
+| Active scenarios | 5 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

@@ -1,0 +1,196 @@
+# archive_active_state_spec
+
+> An already-active result depends on an exact, current pointer witness. The fixture creates a real managed generation and receipt under an owned scratch root. It then changes the pointer after inspection and requires refusal of the stale witness without mutation. The POSIX case preserves a literal backslash in the generation parent.
+
+| Tests | Active | Skipped | Pending |
+|-------|--------|---------|--------:|
+| 3 | 3 | 0 | 0 |
+
+<details>
+<summary>Full Scenario Manual</summary>
+
+# archive_active_state_spec
+
+An already-active result depends on an exact, current pointer witness. The fixture creates a real managed generation and receipt under an owned scratch root. It then changes the pointer after inspection and requires refusal of the stale witness without mutation. The POSIX case preserves a literal backslash in the generation parent.
+
+## At a Glance
+
+| Field | Value |
+|-------|-------|
+| Category | Application |
+| Status | Active |
+| Requirements | N/A |
+| Plan | doc/03_plan/agent_tasks/simple_registry_package_distribution.md |
+| Design | doc/05_design/infra/simple_registry_package_distribution.md |
+| Research | N/A |
+| Source | `test/01_unit/app/pkg/archive_active_state_spec.spl` |
+| Updated | 2026-12-02 |
+| Generator | `simple spipe-docgen` (Simple) |
+
+## Overview
+
+An already-active result depends on an exact, current pointer witness. The fixture creates a real managed generation and receipt under an owned scratch root. It then changes the pointer after inspection and requires refusal of the stale witness without mutation. The POSIX case preserves a literal backslash in the generation parent.
+
+## Examples
+
+Run `simple test test/01_unit/app/pkg/archive_active_state_spec.spl --assert-ran` with a qualified FullCLI. These fixtures cover identity-only pointer inspection and do not assert archive-content integrity.
+
+**Requirements:** N/A
+**Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
+**Design:** doc/05_design/infra/simple_registry_package_distribution.md
+**Research:** N/A
+
+## Scenarios
+
+### active package pointer witness
+
+#### refuses a stale or unavailable pointer without touching the physical store
+
+- Read a real leaf generation and the exact pointer witness
+   - Expected: active.pointer_sha256 equals `activation_fixture_digest(original)`
+   - Expected: require_unchanged_package_pointer(parent, active.pointer_sha256).is_ok() is true
+   - Expected: registry_root_has_active_graph(parent).unwrap() is false
+- Replace the pointer bytes and refuse the old witness
+   - Expected: read_file_text_result(parent + "/active.sdn").unwrap() equals `replacement`
+   - Expected: require_unchanged_package_pointer(parent, activation_fixture_digest(replacement)).is_ok() is true
+- Refuse an invalid or removed witness without removing the generation
+   - Expected: require_unchanged_package_pointer(parent, "").is_err() is true
+   - Expected: require_unchanged_package_pointer(parent, active.pointer_sha256).is_err() is true
+   - Expected: read_file_text_result(active.payload_root + "/metadata/package.sdn").unwrap() equals `fixture descriptor`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 20 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Read a real leaf generation and the exact pointer witness")
+val parent = activation_fixture_parent()
+val original = activation_fixture_install(parent)
+val active = read_active_package_generation(parent, "fixture", "example").unwrap()
+expect(active.pointer_sha256).to_equal(activation_fixture_digest(original))
+expect(require_unchanged_package_pointer(parent, active.pointer_sha256).is_ok()).to_equal(true)
+expect(registry_root_has_active_graph(parent).unwrap()).to_equal(false)
+
+step("Replace the pointer bytes and refuse the old witness")
+val replacement = original + "\n"
+assert(file_write(parent + "/active.sdn", replacement))
+expect(require_unchanged_package_pointer(parent, active.pointer_sha256).unwrap_err()).to_contain("changed during verification")
+expect(read_file_text_result(parent + "/active.sdn").unwrap()).to_equal(replacement)
+expect(require_unchanged_package_pointer(parent, activation_fixture_digest(replacement)).is_ok()).to_equal(true)
+
+step("Refuse an invalid or removed witness without removing the generation")
+expect(require_unchanged_package_pointer(parent, "").is_err()).to_equal(true)
+assert(file_delete(parent + "/active.sdn"))
+expect(require_unchanged_package_pointer(parent, active.pointer_sha256).is_err()).to_equal(true)
+expect(read_file_text_result(active.payload_root + "/metadata/package.sdn").unwrap()).to_equal("fixture descriptor")
+```
+
+</details>
+
+#### classifies a committed graph and rejects the earlier leaf pointer witness
+
+- Read the leaf pointer before a separately prepared graph replaces it
+   - Expected: registry_root_has_active_graph(parent).unwrap() is false
+- Classify the graph and require the current exact bytes before reporting success
+   - Expected: registry_root_has_active_graph(parent).unwrap() is true
+   - Expected: require_unchanged_package_pointer(parent, leaf.pointer_sha256).is_err() is true
+   - Expected: require_unchanged_package_pointer(parent, activation_fixture_digest(next)).is_ok() is true
+   - Expected: read_active_package_generation(parent, "fixture", "example").is_err() is true
+   - Expected: read_file_text_result(parent + "/active.sdn").unwrap() equals `next`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 29 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Read the leaf pointer before a separately prepared graph replaces it")
+val parent = activation_fixture_parent()
+activation_fixture_install(parent)
+val leaf = read_active_package_generation(parent, "fixture", "example").unwrap()
+expect(registry_root_has_active_graph(parent).unwrap()).to_equal(false)
+val node = SdnValue.Dict({"package": SdnValue.String("example"), "version": SdnValue.String("1.0.0"),
+    "kind": SdnValue.String("library"), "archive_sha256": SdnValue.String(leaf.pointer.archive_sha256),
+    "sidecar_sha256": SdnValue.String(activation_fixture_digest("fixture sidecar")),
+    "receipt_sha256": SdnValue.String(leaf.pointer.receipt_sha256),
+    "owned_parent": SdnValue.String(parent), "generation": SdnValue.String(leaf.pointer.generation)})
+val graph = sdn_encode_canonical(SdnValue.Dict({"schema": SdnValue.String("simple-registry-graph-generation/1"),
+    "registry": SdnValue.String("fixture"), "root_package": SdnValue.String("example"),
+    "nodes": SdnValue.Array([node]), "edges": SdnValue.Array([])}))
+val graph_digest = activation_fixture_digest(graph)
+assert(file_write(parent + "/graph-" + graph_digest + ".sdn", graph))
+val next = sdn_encode_canonical(SdnValue.Dict({"schema": SdnValue.String("simple-registry-graph-active/1"),
+    "registry": SdnValue.String("fixture"), "root_package": SdnValue.String("example"),
+    "receipt_sha256": SdnValue.String(graph_digest), "previous_receipt_sha256": SdnValue.String(leaf.pointer.receipt_sha256),
+    "previous_receipt_path": SdnValue.String(leaf.pointer.generation + ".sdn"),
+    "snapshot_generation": SdnValue.Int(2), "policy_revision": SdnValue.Int(0),
+    "snapshot_sha256": SdnValue.String(activation_fixture_digest("next fixture snapshot"))}))
+assert(file_write(parent + "/active.sdn", next))
+
+step("Classify the graph and require the current exact bytes before reporting success")
+expect(registry_root_has_active_graph(parent).unwrap()).to_equal(true)
+expect(require_unchanged_package_pointer(parent, leaf.pointer_sha256).is_err()).to_equal(true)
+expect(require_unchanged_package_pointer(parent, activation_fixture_digest(next)).is_ok()).to_equal(true)
+expect(read_active_package_generation(parent, "fixture", "example").is_err()).to_equal(true)
+expect(read_file_text_result(parent + "/active.sdn").unwrap()).to_equal(next)
+```
+
+</details>
+
+### active payload parent spelling on POSIX
+
+#### reads the literal backslash parent without following the slash-shaped sibling
+
+- Create two distinct real parent directories and activate only the literal one
+- Read the generation through the literal directory and preserve its bytes
+   - Expected: active.payload_root equals `literal + "/.simple-package-stage-fixture"`
+   - Expected: read_file_text_result(active.payload_root + "/metadata/package.sdn").unwrap() equals `fixture descriptor`
+   - Expected: read_active_package_generation(separate, "fixture", "example").is_err() is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 12 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Create two distinct real parent directories and activate only the literal one")
+val root = activation_fixture_parent()
+val literal = root + "/name\\part"
+val separate = root + "/name/part"
+assert(dir_create_all(literal))
+assert(dir_create_all(separate))
+activation_fixture_install(literal)
+step("Read the generation through the literal directory and preserve its bytes")
+val active = read_active_package_generation(literal, "fixture", "example").unwrap()
+expect(active.payload_root).to_equal(literal + "/.simple-package-stage-fixture")
+expect(read_file_text_result(active.payload_root + "/metadata/package.sdn").unwrap()).to_equal("fixture descriptor")
+expect(read_active_package_generation(separate, "fixture", "example").is_err()).to_equal(true)
+```
+
+</details>
+
+## Scenario Summary
+
+| Metric | Count |
+|--------|------:|
+| Total scenarios | 3 |
+| Active scenarios | 3 |
+| Slow scenarios | 0 |
+| Skipped scenarios | 0 |
+| Pending scenarios | 0 |
+
+
+## Related Documentation
+
+- **Plan:** `doc/03_plan/agent_tasks/simple_registry_package_distribution.md`
+- **Design:** `doc/05_design/infra/simple_registry_package_distribution.md`
+
+
+</details>

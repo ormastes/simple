@@ -2,13 +2,11 @@
 # The caller supplies the verified metadata bytes and owns a private output
 # sink. A receipt describes produced bytes before any filesystem publication.
 use app.pkg.archive.{PackageArchiveLimits}
-use app.pkg.archive_integrity.{INTEGRITY_METADATA_PATH}
+use app.pkg.archive_integrity.{require_package_writer_member_layout_v1}
 use app.pkg.archive_paths.{PackageArchivePathSetV1}
 use std.common.archive.ustar.{UstarEntryHeader}
 use std.common.archive.ustar_stream_writer.{UstarStreamWriter}
 use std.common.crypto.sha256.{Sha256StreamV1, sha256_stream_v1_new}
-use std.common.sdn.encode.{sdn_canonical_key_order}
-use std.common.string_core.{str_to_lower}
 use std.nogc_sync_mut.compression.gzip.package_fixed_encoder_v1.{GzipFixedEncoderV1, GzipFixedEncodeLimitsV1}
 use std.nogc_sync_mut.compression.gzip.package_stored_encoder_v1.{GzipStoredEncoderV1, GzipStoredEncodeLimitsV1}
 
@@ -127,20 +125,7 @@ pub class PackageStoredArchiveWriterV1:
 
     me begin_entry(entry: UstarEntryHeader) -> Result<[u8], text>:
         self.begin_write()?
-        if self.members == 0 and entry.path != "metadata/package.sdn":
-            return Err("Package descriptor must be the first member")
-        if self.members == 1 and entry.path != INTEGRITY_METADATA_PATH:
-            return Err("Package integrity table must be the second member")
-        if self.members < 2 and (entry.mode != 420 or entry.size < 1):
-            return Err("Package metadata must be a nonempty regular file with mode 0644")
-        if self.members >= 2:
-            val folded = str_to_lower(entry.path)
-            if folded == "metadata" or folded.starts_with("metadata/"):
-                return Err("Package payload cannot use the reserved metadata directory")
-            if self.previous_payload != "":
-                val ordered = sdn_canonical_key_order([self.previous_payload, entry.path])
-                if ordered[0] != self.previous_payload or self.previous_payload == entry.path:
-                    return Err("Package payload members must be in canonical path order")
+        require_package_writer_member_layout_v1(entry, self.members, self.previous_payload)?
         var paths: PackageArchivePathSetV1 = self.paths
         paths.accept(entry.path)?
         self.paths = paths

@@ -1,0 +1,321 @@
+# Registry Release Admission Specification
+
+> Tests covering protected release admission evidence preparation.
+
+| Tests | Active | Skipped | Pending |
+|-------|--------|---------|--------:|
+| 10 | 10 | 0 | 0 |
+
+<details>
+<summary>Full Scenario Manual</summary>
+
+# Registry Release Admission Specification
+
+## Scenarios
+
+### protected release admission evidence preparation
+
+#### returns a canonical proposal and complete export, deterministic across evidence ordering
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 8 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val input = _must_input(true)
+val first = _must_prepare(input)
+expect(first.disposition).to_equal(PackageReleaseAdmissionDispositionV1.NewRelease)
+expect(first.release_export.locations.len()).to_equal(2)
+var reordered = input
+reordered.variants = [input.variants[1], input.variants[0]]
+expect(_must_prepare(reordered).sha256).to_equal(first.sha256)
+expect(first.canonical_bytes).to_equal(text_to_bytes_linear(sdn_encode_canonical(first.record) + "\n"))
+```
+
+</details>
+
+#### refuses missing variants, wrong request scope, namespace scope and stale observation evidence
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 18 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+var input = _must_input(true)
+input.variants = [input.variants[0]]
+expect(_error(input)).to_equal("admission_variant_evidence_incomplete")
+input = _must_input()
+var scope = input.scope
+scope.request_id = ADMISSION_A
+input.scope = scope
+expect(_error(input)).to_equal("admission_request_scope_mismatch")
+input = _must_input()
+scope = input.scope
+scope.namespace_sha256 = ADMISSION_A
+input.scope = scope
+expect(_error(input)).to_equal("admission_namespace_scope_mismatch")
+input = _must_input()
+var provider = input.provider
+provider.observed_unix_seconds = 899
+input.provider = provider
+expect(_error(input)).to_equal("admission_evidence_stale")
+```
+
+</details>
+
+#### refuses receipt role substitution, wrong subjects and expired qualification evidence
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 13 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+for fault in ["role", "subject", "stale"]:
+    var input = _must_input()
+    var variant = input.variants[0]
+    var receipt = variant.qualification
+    if fault == "role": receipt.profile = "exact-archive-and-sidecar-bytes/1"
+    elif fault == "stale": receipt.verified_unix_seconds = 899
+    else:
+        var subject = receipt.subject
+        subject.source_commit = "dddddddddddddddddddddddddddddddddddddddd"
+        receipt.subject = subject
+    variant.qualification = receipt
+    input.variants = [variant]
+    expect(prepare_release_admission(input).is_err()).to_be(true)
+```
+
+</details>
+
+#### enforces current denials on package, publisher, version and non-selected variant digest
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 9 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+for denial in [PackageInstallDenial(kind: "package", subject: "@ormastes/greeting", version: None, reason: "blocked"),
+        PackageInstallDenial(kind: "publisher", subject: "publisher:2378857", version: None, reason: "blocked"),
+        PackageInstallDenial(kind: "version", subject: "@ormastes/greeting", version: Some("1.0.0"), reason: "blocked"),
+        PackageInstallDenial(kind: "digest", subject: ADMISSION_B, version: None, reason: "blocked")]:
+    var input = _must_input(true)
+    var policy = input.policy
+    policy.denials = [denial]
+    input.policy = policy
+    expect(_error(input)).to_equal("admission_current_policy_denied")
+```
+
+</details>
+
+#### rejects an invalid current moderation record before admitting a release
+
+- Confirm a baseline prepared release
+   - Expected: prepare_release_admission(_must_input()).is_ok() is true
+- Require canonical denial vocabulary even for an unrelated subject
+   - Expected: _error(input) equals `admission_policy_record_invalid`
+- Refuse duplicate unrelated records rather than silently accept the first
+   - Expected: _error(input) equals `admission_policy_record_invalid`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 17 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Confirm a baseline prepared release")
+expect(prepare_release_admission(_must_input()).is_ok()).to_equal(true)
+step("Require canonical denial vocabulary even for an unrelated subject")
+for invalid in [PackageInstallDenial(kind: "package", subject: "@Test/other", version: None, reason: "review"),
+        PackageInstallDenial(kind: "publisher", subject: "publisher 42", version: None, reason: "review")]:
+    var input = _must_input()
+    var policy = input.policy
+    policy.denials = [invalid]
+    input.policy = policy
+    expect(_error(input)).to_equal("admission_policy_record_invalid")
+step("Refuse duplicate unrelated records rather than silently accept the first")
+var input = _must_input()
+var policy = input.policy
+val denial = PackageInstallDenial(kind: "package", subject: "@test/other", version: None, reason: "review")
+policy.denials = [denial, denial]
+input.policy = policy
+expect(_error(input)).to_equal("admission_policy_record_invalid")
+```
+
+</details>
+
+#### rechecks immutable provider metadata and the independently approved tag commit
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 13 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+var input = _must_input()
+var provider = input.provider
+provider.release = _json_field(provider.release, "immutable", JsonValue.Bool(false))
+input.provider = provider
+expect(prepare_release_admission(input).is_err()).to_be(true)
+input = _must_input()
+provider = input.provider
+val moved = "dddddddddddddddddddddddddddddddddddddddd"
+val commit = json_value_object_from([("sha", JsonValue.Str(moved)), ("type", JsonValue.Str("commit")),
+    ("url", JsonValue.Str(ADMISSION_API + "/git/commits/" + moved))])
+provider.reference = _json_field(provider.reference, "object", commit)
+input.provider = provider
+expect(prepare_release_admission(input).is_err()).to_be(true)
+```
+
+</details>
+
+#### refuses receipt option aliases that would otherwise collide with absent variant fields
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 15 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+var input = _must_input()
+var variant = input.variants[0]
+var receipt = variant.qualification
+var subject = receipt.subject
+var selected = subject.selection
+var artifact = selected.artifact
+var platform = artifact.variant
+platform.compiler_abi = Some(-1)
+artifact.variant = platform
+selected.artifact = artifact
+subject.selection = selected
+receipt.subject = subject
+variant.qualification = receipt
+input.variants = [variant]
+expect(_error(input)).to_equal("admission_receipt_subject_invalid")
+```
+
+</details>
+
+#### refuses stale policy, changed snapshot context and publisher self-approval
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 14 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+var input = _must_input()
+var policy = input.policy
+policy.expires_unix_seconds = 1000
+input.policy = policy
+expect(_error(input)).to_equal("admission_current_policy_scope_mismatch")
+input = _must_input()
+policy = input.policy
+policy.revision = 2
+input.policy = policy
+expect(_error(input)).to_equal("admission_current_policy_scope_mismatch")
+val claimed = match _fixture_input(ADMISSION_A, false, true):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+expect(prepare_release_admission(claimed).is_err()).to_be(true)
+```
+
+</details>
+
+#### recognizes identical admitted bytes, rejects identity remapping and protects a complete catalog base
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 21 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+var input = _must_input()
+val admitted = _must_prepare(input).release_export
+var scope = input.scope
+scope.existing_catalog_sha256 = match release_admission_catalog_sha256_v1([admitted]):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+input.scope = scope
+input.existing = [admitted]
+expect(_must_prepare(input).disposition).to_equal(PackageReleaseAdmissionDispositionV1.AlreadyAdmittedSameBytes)
+input.existing = []
+expect(_error(input)).to_equal("admission_catalog_base_mismatch")
+val prior_input = match _fixture_input(ADMISSION_C):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+val prior = _must_prepare(prior_input).release_export
+scope.existing_catalog_sha256 = match release_admission_catalog_sha256_v1([prior]):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+input.scope = scope
+input.existing = [prior]
+expect(_error(input)).to_equal("admission_immutable_release_conflict")
+```
+
+</details>
+
+#### requires separate location authority even for unchanged admitted bytes
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 11 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+var input = _must_input()
+var prior = _must_prepare(input).release_export
+prior.locations = [PackageReviewedArtifactLocation(sha256: ADMISSION_A, length: 18,
+    https: ADMISSION_REPO + "/releases/download/v1.0.0/greeting-other.spk")]
+var scope = input.scope
+scope.existing_catalog_sha256 = match release_admission_catalog_sha256_v1([prior]):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+input.scope = scope
+input.existing = [prior]
+expect(_error(input)).to_equal("admission_location_change_requires_separate_authority")
+```
+
+</details>
+
+## At a Glance
+
+| Field | Value |
+|-------|-------|
+| Category | Application |
+| Status | Active |
+| Source | `test/01_unit/app/pkg/registry_release_admission_spec.spl` |
+| Updated | 2026-12-02 |
+| Generator | `simple spipe-docgen` (Simple) |
+
+## Overview
+
+Tests covering protected release admission evidence preparation.
+- protected release admission evidence preparation
+
+## Scenario Summary
+
+| Metric | Count |
+|--------|------:|
+| Total scenarios | 10 |
+| Active scenarios | 10 |
+| Slow scenarios | 0 |
+| Skipped scenarios | 0 |
+| Pending scenarios | 0 |
+
+
+</details>

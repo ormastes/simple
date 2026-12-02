@@ -1,17 +1,17 @@
 # windows_local_artifacts_it_spec
 
-> Physical artifact validation through isolated persisted candidate authority.
+> The synthetic compiler bytes and release receipts are fixtures. Admission, archive validation and independently staged promotion observations are checked without uploading, signing or changing a release.
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 5 | 5 | 0 | 0 |
+| 6 | 6 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
 
 # windows_local_artifacts_it_spec
 
-Physical artifact validation through isolated persisted candidate authority.
+The synthetic compiler bytes and release receipts are fixtures. Admission, archive validation and independently staged promotion observations are checked without uploading, signing or changing a release.
 
 ## At a Glance
 
@@ -24,12 +24,25 @@ Physical artifact validation through isolated persisted candidate authority.
 | Design | doc/05_design/infra/archived_candidate_preflight.md |
 | Research | doc/01_research/local/release_process_hardening.md |
 | Source | `test/02_integration/app/release/windows_local_artifacts_it_spec.spl` |
-| Updated | 2026-12-01 |
+| Updated | 2026-12-02 |
 | Generator | `simple spipe-docgen` (Simple) |
 
-Physical artifact validation through isolated persisted candidate authority.
+## Overview
 
-The synthetic compiler bytes and release receipts are fixtures.
+The synthetic compiler bytes and release receipts are fixtures. Admission,
+archive validation and independently staged promotion observations are checked
+without uploading, signing or changing a release.
+
+## Examples
+
+On the admitted source-matched FullCLI, execute this focused SSpec with
+`--mode=interpreter --assert-ran`. Scenario results must be recorded
+separately from the generated manual.
+
+**Requirements:** doc/02_requirements/feature/release_process_hardening.md
+**Plan:** doc/03_plan/sys_test/release_process_hardening.md
+**Design:** doc/05_design/infra/archived_candidate_preflight.md
+**Research:** doc/01_research/local/release_process_hardening.md
 
 ## Scenarios
 
@@ -98,6 +111,87 @@ expect(preflight_error(preflight_archived_windows_candidate(root, candidate.vers
 </details>
 
 ### Windows RC1 physical artifacts and persisted authority
+
+#### selects an exact admitted package inventory and verifies separately staged promotion bytes
+
+- Require persisted admission before observing a promotion inventory
+   - Expected: recorded.valid is true
+- Bind all eight ordered artifacts and the two separately admitted receipt digests
+   - Expected: plan.state_digest equals `recorded.state_digest`
+   - Expected: plan.candidate_identity equals `candidate_identity(candidate)`
+   - Expected: plan.commit_sha equals `candidate.commit_sha`
+   - Expected: plan.artifact_manifest_sha256 equals `admission.artifact_manifest_sha256`
+   - Expected: plan.qualification_sha256 equals `admission.qualification_receipt_sha256`
+   - Expected: plan.artifact_names equals `windows_rc1_package_artifact_names()`
+   - Expected: plan.artifact_sha256.len() equals `8`
+   - Expected: plan.artifact_sha256[index] equals `file_hash_sha256(artifacts + "/" + plan.artifact_names[index]).unwrap()`
+   - Expected: plan.package_length equals `file_read_under_root_bytes(artifacts, WINDOWS_RC1_PACKAGE_NAME, 65536).unwrap... (full value in folded executable source)`
+   - Expected: dir_create_all(staging_dir) is true
+   - Expected: file_write_bytes(staging_dir + "/" + name, file_read_under_root_bytes(artifacts, name, 65536).unwrap()) is true
+- Recheck the independently staged bytes against the exact same persisted authority
+- Reject a same-size staged artifact substitution without changing the selected source
+   - Expected: substituted.len() equals `selected.len()`
+   - Expected: file_write_bytes(staging_dir + "/simple.exe", substituted) is true
+   - Expected: file_read_under_root_bytes(artifacts, "simple.exe", 65536).unwrap() equals `selected`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 47 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val (root, artifacts, session, candidate) = fixture()
+fixture_packaged_artifacts(candidate, artifacts)
+expect(register_release_session(root, session).valid).to_equal(true)
+val created = create_candidate_plan(root, session, candidate)
+expect(created.valid).to_equal(true)
+val pending = load_candidate_status(root, candidate.version, candidate.attempt)
+step("Require persisted admission before observing a promotion inventory")
+expect(plan_windows_rc1_packaged_artifact_promotion(root, candidate.version, candidate.attempt, pending.state_digest,
+    "x86_64-pc-windows-msvc", artifacts).is_err()).to_equal(true)
+val admission = fixture_admission(candidate, artifacts)
+val recorded = record_candidate_admission(root, session, created.state_sha256, admission)
+expect(recorded.valid).to_equal(true)
+val plan = plan_windows_rc1_packaged_artifact_promotion(root, candidate.version, candidate.attempt, recorded.state_digest,
+    "x86_64-pc-windows-msvc", artifacts).unwrap()
+step("Bind all eight ordered artifacts and the two separately admitted receipt digests")
+expect(plan.state_digest).to_equal(recorded.state_digest)
+expect(plan.candidate_identity).to_equal(candidate_identity(candidate))
+expect(plan.commit_sha).to_equal(candidate.commit_sha)
+expect(plan.artifact_manifest_sha256).to_equal(admission.artifact_manifest_sha256)
+expect(plan.qualification_sha256).to_equal(admission.qualification_receipt_sha256)
+expect(plan.artifact_names).to_equal(windows_rc1_package_artifact_names())
+expect(plan.artifact_sha256.len()).to_equal(8)
+for index in 0..plan.artifact_names.len():
+    expect(plan.artifact_sha256[index]).to_equal(file_hash_sha256(artifacts + "/" + plan.artifact_names[index]).unwrap())
+expect(plan.package_length).to_equal(file_read_under_root_bytes(artifacts, WINDOWS_RC1_PACKAGE_NAME, 65536).unwrap().len())
+val staging_dir = root + "/build/independent-promotion-fixture"
+expect(dir_create_all(staging_dir)).to_equal(true)
+for name in plan.artifact_names + ["artifacts.sha256", "qualification.json"]:
+    expect(file_write_bytes(staging_dir + "/" + name, file_read_under_root_bytes(artifacts, name, 65536).unwrap())).to_equal(true)
+step("Recheck the independently staged bytes against the exact same persisted authority")
+expect(preflight_error(verify_windows_rc1_staged_promotion(root, candidate.version, candidate.attempt, recorded.state_digest,
+    "x86_64-pc-windows-msvc", staging_dir, plan))).to_equal("")
+expect(preflight_error(verify_windows_rc1_staged_promotion(root, candidate.version, candidate.attempt, pending.state_digest,
+    "x86_64-pc-windows-msvc", staging_dir, plan))).to_contain("stale")
+val incomplete = WindowsRc1PromotionEvidence(candidate_identity: plan.candidate_identity, state_digest: plan.state_digest,
+    commit_sha: plan.commit_sha, artifact_manifest_sha256: plan.artifact_manifest_sha256, qualification_sha256: plan.qualification_sha256,
+    artifact_names: plan.artifact_names, artifact_sha256: [], package_length: plan.package_length)
+expect(preflight_error(verify_windows_rc1_staged_promotion(root, candidate.version, candidate.attempt, recorded.state_digest,
+    "x86_64-pc-windows-msvc", staging_dir, incomplete))).to_contain("inventory is incomplete")
+step("Reject a same-size staged artifact substitution without changing the selected source")
+val selected = file_read_under_root_bytes(artifacts, "simple.exe", 65536).unwrap()
+val substituted = text_to_bytes_linear("Isolated fixture simple.exe\n")
+expect(substituted.len()).to_equal(selected.len())
+expect(file_write_bytes(staging_dir + "/simple.exe", substituted)).to_equal(true)
+expect(preflight_error(verify_windows_rc1_staged_promotion(root, candidate.version, candidate.attempt, recorded.state_digest,
+    "x86_64-pc-windows-msvc", staging_dir, plan))).to_contain("checksum records are stale")
+expect(file_read_under_root_bytes(artifacts, "simple.exe", 65536).unwrap()).to_equal(selected)
+```
+
+</details>
 
 #### rejects unadmitted and stale state, then validates exact physical files and rejects a missing file
 
@@ -201,8 +295,8 @@ expect(check_windows_rc1_local_artifacts(root, candidate.version, candidate.atte
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 5 |
-| Active scenarios | 5 |
+| Total scenarios | 6 |
+| Active scenarios | 6 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

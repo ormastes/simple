@@ -54,6 +54,28 @@ admission/qualification hash bindings only. Its return value is a point-in-time
 read-only preflight, not a reservation or authority to alter/publish those files;
 the existing exact-byte promoter remains responsible for final physical bytes.
 
+The packaged preflight now delegates to
+`plan_windows_rc1_packaged_artifact_promotion`, which returns a typed
+`WindowsRc1PromotionEvidence` on the same successful read-only path. The
+observation carries the candidate identity, commit and persisted state digest,
+admitted checksum-manifest and qualification receipt digests, eight ordered
+artifact names and observed SHA-256 digests, and the observed .spk length.
+It reuses the persisted admission and version/profile gates above. It does
+not introduce a new approval authority.
+
+`verify_windows_rc1_staged_promotion` repeats the complete physical preflight
+over an independently staged inventory, verifies the same explicit persisted
+state digest and compares the resulting observation with the selected one.
+The physical SSpec covers missing admission, exact staged copies, stale state,
+incomplete observations and same-length artifact substitution with original
+bytes preserved. No remote release mutation occurs. The caller still needs a
+protected, independently owned staging root and must keep the verified bytes
+stable through any later authorized consumption; the observation retains no file
+handles and is not an upload token. The consumer must select only the recorded
+artifact names and the separately bound checksum and qualification files. This
+verification does not enumerate or approve unselected staging entries. Runtime
+execution of the new scenario is deferred pending an admitted FullCLI.
+
 Root owns the packer/streamed-descriptor LF compatibility correction separately.
 That runtime interoperability gate is not bypassed by this evidence-only profile.
 The public GitHub redirect provider likewise retains its separate runtime gate.
