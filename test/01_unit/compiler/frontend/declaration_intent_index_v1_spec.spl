@@ -1,0 +1,31 @@
+# Regression coverage for the source declaration visibility index.
+use compiler.frontend.declaration_intent_v1.{ParserDeclarationIntentV1, parser_declaration_intent_index_v1}
+
+fn intent(id: i64, name: text, key: text, modifier: text) -> ParserDeclarationIntentV1:
+    ParserDeclarationIntentV1(raw_decl_id: id, source_start: 0, modifier: modifier, decl_kind: 0, decl_name: name, projection_key: key)
+
+describe "declaration intent index":
+    it "accepts every supported category and modifier without widening the set":
+        step("Index each supported kind with each exact modifier")
+        val categories = ["function", "class", "struct", "actor", "enum", "trait", "constant", "type_alias", "bitfield"]
+        val modifiers = ["omitted", "pri", "public", "peer", "up", "internal", "package"]
+        for category in categories:
+            for modifier in modifiers:
+                val key = "{category}:node"
+                val result = parser_declaration_intent_index_v1([intent(0, "node", key, modifier)])
+                expect(result.is_ok()).to_equal(true)
+                expect(result.unwrap()[key]).to_equal(modifier)
+
+    it "preserves ignored rows and validation error precedence":
+        step("Ignore unprojected nodes and reject malformed projected nodes")
+        expect(parser_declaration_intent_index_v1([intent(-1, "", "", "bad")]).unwrap().len()).to_equal(0)
+        expect(parser_declaration_intent_index_v1([intent(-1, "node", "bad", "bad")]).unwrap_err()).to_equal("source declaration typed target name mismatches its original node")
+        expect(parser_declaration_intent_index_v1([intent(-1, "node", "Function:node", "bad")]).unwrap_err()).to_equal("unsupported source declaration typed target category")
+        expect(parser_declaration_intent_index_v1([intent(-1, "node", "function:node", "bad")]).unwrap_err()).to_equal("source declaration typed targets are not unique")
+        expect(parser_declaration_intent_index_v1([intent(0, "node", "function:node", "Public")]).unwrap_err()).to_equal("unknown source declaration modifier")
+
+    it "rejects duplicate source IDs and target keys before inspecting modifiers":
+        step("Build valid first ownership and conflicting second owners")
+        val first = intent(0, "node", "function:node", "public")
+        expect(parser_declaration_intent_index_v1([first, intent(1, "node", "function:node", "bad")]).unwrap_err()).to_equal("source declaration typed targets are not unique")
+        expect(parser_declaration_intent_index_v1([first, intent(0, "other", "class:other", "bad")]).unwrap_err()).to_equal("source declaration typed targets are not unique")
