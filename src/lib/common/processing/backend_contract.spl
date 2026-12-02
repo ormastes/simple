@@ -1,6 +1,7 @@
 """Shared, fail-closed contract for ProcessingIR backend artifacts and evidence."""
 
 use std.common.processing.processing_ir.{ProcessingIr, processing_ir_validate}
+use std.common.processing.tile_ir.{ProcessingTileGemmIr, TILE_IR_VERSION, processing_tile_gemm_validate}
 
 enum ProcessingBackendTarget:
     VulkanSpirv
@@ -78,3 +79,107 @@ export ProcessingCompileEvidence, ProcessingDeviceReadbackEvidence
 export processing_backend_target_name, processing_backend_target_format
 export processing_backend_semantic_key, processing_backend_artifact_reject
 export processing_backend_artifact_validate
+
+struct ProcessingTileBackendArtifact:
+    target: ProcessingBackendTarget
+    format: text
+    producer: text
+    entry_point: text
+    source: text
+    binary: [u8]
+    semantic_key: text
+    concrete_key: text
+    tile_rows: i64
+    tile_cols: i64
+    inner_step: i64
+    relu: bool
+    valid: bool
+    reason: text
+
+fn processing_backend_tile_target_supported(target: ProcessingBackendTarget) -> bool:
+    match target:
+        case ProcessingBackendTarget.CudaPtx: true
+        case ProcessingBackendTarget.VulkanSpirv: true
+        case ProcessingBackendTarget.MetalMsl: false
+        case ProcessingBackendTarget.DirectXHlsl: false
+
+fn processing_backend_tile_semantic_key(ir: ProcessingTileGemmIr) -> text:
+    "tile-gemm-ir-v{TILE_IR_VERSION}|m={ir.left.rows}|n={ir.right.cols}|k={ir.left.cols}|l_off={ir.left.offset}|l_rs={ir.left.row_stride}|l_cs={ir.left.column_stride}|r_off={ir.right.offset}|r_rs={ir.right.row_stride}|r_cs={ir.right.column_stride}|tr={ir.tile_rows}|tc={ir.tile_cols}|ks={ir.inner_step}|relu={ir.relu}"
+
+fn processing_backend_tile_concrete_key(ir: ProcessingTileGemmIr, target: ProcessingBackendTarget, producer: text) -> text:
+    "{processing_backend_tile_semantic_key(ir)}|target={processing_backend_target_name(target)}|producer={producer}"
+
+fn processing_backend_tile_artifact_reject(ir: ProcessingTileGemmIr, target: ProcessingBackendTarget,
+                                           producer: text, reason: text) -> ProcessingTileBackendArtifact:
+    ProcessingTileBackendArtifact(
+        target: target, format: "", producer: producer,
+        entry_point: "", source: "", binary: [],
+        semantic_key: processing_backend_tile_semantic_key(ir),
+        concrete_key: processing_backend_tile_concrete_key(ir, target, producer),
+        tile_rows: ir.tile_rows, tile_cols: ir.tile_cols,
+        inner_step: ir.inner_step, relu: ir.relu,
+        valid: false, reason: reason)
+
+fn processing_backend_tile_artifact_for_target(ir: ProcessingTileGemmIr, target: ProcessingBackendTarget,
+                                               producer: text, entry_point: text,
+                                               source: text, binary: [u8]) -> ProcessingTileBackendArtifact:
+    val validation = processing_tile_gemm_validate(ir)
+    if not validation.valid:
+        return processing_backend_tile_artifact_reject(ir, target, producer, validation.reason)
+    if producer == "":
+        return processing_backend_tile_artifact_reject(ir, target, producer, "tile-backend-missing-producer")
+    match target:
+        case ProcessingBackendTarget.CudaPtx:
+            if entry_point == "" or (source == "" and binary.len() == 0):
+                return processing_backend_tile_artifact_reject(ir, target, producer, "artifact-payload-missing")
+            ProcessingTileBackendArtifact(
+                target: target, format: processing_backend_target_format(target), producer: producer,
+                entry_point: entry_point, source: source, binary: binary,
+                semantic_key: processing_backend_tile_semantic_key(ir),
+                concrete_key: processing_backend_tile_concrete_key(ir, target, producer),
+                tile_rows: ir.tile_rows, tile_cols: ir.tile_cols,
+                inner_step: ir.inner_step, relu: ir.relu,
+                valid: true, reason: "ok")
+        case ProcessingBackendTarget.VulkanSpirv:
+            if entry_point == "" or (source == "" and binary.len() == 0):
+                return processing_backend_tile_artifact_reject(ir, target, producer, "artifact-payload-missing")
+            ProcessingTileBackendArtifact(
+                target: target, format: processing_backend_target_format(target), producer: producer,
+                entry_point: entry_point, source: source, binary: binary,
+                semantic_key: processing_backend_tile_semantic_key(ir),
+                concrete_key: processing_backend_tile_concrete_key(ir, target, producer),
+                tile_rows: ir.tile_rows, tile_cols: ir.tile_cols,
+                inner_step: ir.inner_step, relu: ir.relu,
+                valid: true, reason: "ok")
+        case ProcessingBackendTarget.MetalMsl:
+            processing_backend_tile_artifact_reject(ir, target, producer, "tile-backend-unsupported-target")
+        case ProcessingBackendTarget.DirectXHlsl:
+            processing_backend_tile_artifact_reject(ir, target, producer, "tile-backend-unsupported-target")
+
+fn processing_backend_tile_artifact_validate(ir: ProcessingTileGemmIr, artifact: ProcessingTileBackendArtifact) -> text:
+    val validation = processing_tile_gemm_validate(ir)
+    if not validation.valid:
+        return validation.reason
+    if not processing_backend_tile_target_supported(artifact.target):
+        return "tile-backend-unsupported-target"
+    if not artifact.valid or artifact.reason != "ok":
+        return if artifact.reason == "": "artifact-invalid" else: artifact.reason
+    if artifact.format != processing_backend_target_format(artifact.target):
+        return "artifact-format-mismatch"
+    if artifact.producer == "":
+        return "tile-backend-missing-producer"
+    if artifact.entry_point == "" or (artifact.source == "" and artifact.binary.len() == 0):
+        return "artifact-payload-missing"
+    if artifact.semantic_key != processing_backend_tile_semantic_key(ir):
+        return "artifact-semantic-key-mismatch"
+    if artifact.concrete_key != processing_backend_tile_concrete_key(ir, artifact.target, artifact.producer):
+        return "artifact-concrete-key-mismatch"
+    if artifact.tile_rows != ir.tile_rows or artifact.tile_cols != ir.tile_cols or artifact.inner_step != ir.inner_step or artifact.relu != ir.relu:
+        return "artifact-tile-shape-mismatch"
+    "ok"
+
+export ProcessingTileBackendArtifact
+export processing_backend_tile_target_supported
+export processing_backend_tile_semantic_key, processing_backend_tile_concrete_key
+export processing_backend_tile_artifact_reject, processing_backend_tile_artifact_for_target
+export processing_backend_tile_artifact_validate
