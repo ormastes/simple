@@ -1,0 +1,215 @@
+# codex-system-test
+# @req INSTALL-01 PKG-02
+# @manual_section Verify a published signed library over approved HTTPS
+# @user_facing
+# @evidence-display: links
+"""
+Opt-in read-only live registry acceptance using the production package CLI.
+
+## Overview
+
+Run only against an operator-approved public read-only registry and an
+independently pinned leaf library fixture. This test installs into fresh
+owned local storage and executes no package code. It does not publish,
+sign, register, or change the remote registry.
+
+## Examples
+
+Prepare the exact fixture described by the test plan, then set the absolute
+`SIMPLE_PKG_LIVE_FIXTURE_ROOT` and `SIMPLE_PACKAGE_CLI` values. Select only
+this SSpec with an admitted Windows native AOT runner. Missing prerequisites
+fail the scenario before any network call. The existing child-environment
+provider is Windows native only.
+
+**Requirements:** doc/03_plan/sys_test/package_live_https_acceptance_2026-12-02.md
+**Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
+**Design:** doc/05_design/infra/simple_registry_package_distribution.md
+**Research:** N/A
+"""
+use std.spec.*
+use std.spec.step
+use app.pkg.archive_active_state.{verify_active_package_member_bytes}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.registry_binding.{decode_package_registry_binding}
+use app.pkg.release_sidecar.{_release_text}
+use app.pkg.register.{validate_registration_package, validate_registration_registry_id}
+use app.pkg.version.{is_exact_package_semver}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.json.value.{json_parse_value_strict, json_value_field, json_value_as_text, json_value_keys}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded_environment_v1}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_read_under_root_bytes, file_write_bytes_under_root}
+use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
+use std.io_runtime.{dir_create_all, file_exists, cwd, getpid, time_now_unix_micros}
+
+struct LiveHttpsRegistryFixture:
+    registry: text
+    package_name: text
+    version: text
+    archive_sha256: text
+    snapshot_sha256: text
+    generation_slot: text
+    payload_relative_path: text
+    payload_sha256: text
+    expected_payload: [u8]
+    binding_bytes: [u8]
+    toolchain_bytes: [u8]
+
+fn _live_https_fixture(root: text) -> Result<LiveHttpsRegistryFixture, text>:
+    if not is_absolute_path(root) or not dir_is_real_no_follow(root):
+        return Err("SIMPLE_PKG_LIVE_FIXTURE_ROOT must name an explicit absolute real fixture directory")
+    val oracle_bytes = file_read_under_root_bytes(root, "expected.sdn", 8192)?
+    val limits = SdnStrictLimitsV1(max_source_bytes: 8192, max_depth: 4, max_nodes: 48,
+        max_rows: 0, max_cells: 0, max_columns: 0)
+    val oracle = match sdn_parse_strict_bytes_v1(oracle_bytes, limits):
+        case Ok(document): document.value
+        case Err(_): return Err("Live registry expected.sdn is not valid bounded SDN")
+    if _release_text(oracle, "schema")? != "simple-package-live-https-fixture/1":
+        return Err("Live registry expected.sdn fixture schema differs")
+    val registry = _release_text(oracle, "registry")?
+    val package_name = _release_text(oracle, "package")?
+    val version = _release_text(oracle, "version")?
+    validate_registration_registry_id(registry)?
+    validate_registration_package(package_name)?
+    if version.byte_len() > 128 or not is_exact_package_semver(version):
+        return Err("Live fixture requires an independently expected exact version")
+    val archive_digest = _release_text(oracle, "archive_sha256")?
+    val snapshot_digest = _release_text(oracle, "snapshot_sha256")?
+    val slot = _release_text(oracle, "generation_slot")?
+    val payload_digest = _release_text(oracle, "payload_sha256")?
+    val binding_digest = _release_text(oracle, "binding_sha256")?
+    val toolchain_digest = _release_text(oracle, "toolchain_sha256")?
+    for digest in [archive_digest, snapshot_digest, slot, payload_digest, binding_digest, toolchain_digest]:
+        if not sha256_lower_hex_valid(digest):
+            return Err("Live fixture requires all independently expected lowercase SHA-256 values")
+    val payload_path = _release_text(oracle, "payload_relative_path")?
+    if not payload_path.starts_with("lib/") or payload_path.ends_with("/"):
+        return Err("Live fixture requires a leaf library payload path under lib/")
+    val payload = file_read_under_root_bytes(root, "expected-payload.bin", 65536)?
+    val binding = file_read_under_root_bytes(root, "binding.sdn", 4096)?
+    val toolchain = file_read_under_root_bytes(root, "toolchain-version.sdn", 65536)?
+    val checked_payload = package_bytes_sha256(payload)?
+    val checked_binding = package_bytes_sha256(binding)?
+    val checked_toolchain = package_bytes_sha256(toolchain)?
+    if payload.len() == 0 or checked_payload != payload_digest:
+        return Err("Live fixture payload bytes differ from its expected digest")
+    if checked_binding != binding_digest or checked_toolchain != toolchain_digest:
+        return Err("Live fixture binding or toolchain bytes differ from their expected digest")
+    val parsed = decode_package_registry_binding(binding, registry)?
+    if not parsed.metadata.tls:
+        return Err("Live registry acceptance requires an explicit HTTPS binding")
+    Ok(LiveHttpsRegistryFixture(registry: registry, package_name: package_name, version: version,
+        archive_sha256: archive_digest, snapshot_sha256: snapshot_digest, generation_slot: slot,
+        payload_relative_path: payload_path, payload_sha256: payload_digest, expected_payload: payload,
+        binding_bytes: binding, toolchain_bytes: toolchain))
+
+fn _live_https_environment(root: text) -> [(text, text)]:
+    var environment: [(text, text)] = [
+        ("SIMPLE_USER_STORAGE_ROOT", "{root}/user-store"),
+        ("SIMPLE_WORKTREE_STORAGE_ROOT", "{root}/worktree-store")
+    ]
+    for name in ["SystemRoot", "WINDIR", "PATH", "TEMP", "TMP"]:
+        val value = env_get(name)
+        if value != "":
+            environment.push((name, value))
+    environment
+
+fn _live_https_copy_inputs(root: text, fixture: LiveHttpsRegistryFixture) -> Result<(), text>:
+    if not dir_create_all("{root}/user-store") or not dir_create_all("{root}/worktree-store") or
+            not file_write_bytes_under_root(root, "binding.sdn", fixture.binding_bytes) or
+            not file_write_bytes_under_root(root, "toolchain-version.sdn", fixture.toolchain_bytes):
+        return Err("Cannot prepare isolated live registry CLI inputs")
+    val copied_binding = file_read_under_root_bytes(root, "binding.sdn", 4096)?
+    val copied_toolchain = file_read_under_root_bytes(root, "toolchain-version.sdn", 65536)?
+    if copied_binding != fixture.binding_bytes or copied_toolchain != fixture.toolchain_bytes:
+        return Err("Isolated CLI inputs differ from exact checked fixture bytes")
+    Ok(())
+
+fn _live_https_install(binary: text, root: text, fixture: LiveHttpsRegistryFixture,
+        label: text, expected_status: text) -> Result<(), text>:
+    # No offline snapshot flag, release command, or provider credentials.
+    val arguments = ["pkg", "install", "{fixture.package_name}@{fixture.version}", "--kind=library",
+        "--registry={fixture.registry}", "--registry-binding={root}/binding.sdn",
+        "--toolchain-version={root}/toolchain-version.sdn", "--json"]
+    val result = process_run_bounded_environment_v1(binary, arguments, _live_https_environment(root), 45000, 65536)?
+    if not file_write_bytes_under_root(root, label + "-stdout.json", text_to_bytes_linear(result.stdout)) or
+            not file_write_bytes_under_root(root, label + "-stderr.txt", text_to_bytes_linear(result.stderr)):
+        return Err("Cannot retain the bounded live CLI command evidence")
+    if result.limit_exceeded or result.exit_code != 0:
+        return Err("Live registry install did not complete successfully. See retained command evidence in {root}")
+    val receipt = json_parse_value_strict(result.stdout)?
+    if json_value_keys(receipt).len() != 2 or (json_value_as_text(json_value_field(receipt, "status")) ?? "") != expected_status or
+            (json_value_as_text(json_value_field(receipt, "archive_sha256")) ?? "") != fixture.archive_sha256:
+        return Err("Live registry install receipt differs from the expected status or archive digest")
+    Ok(())
+
+describe "Approved live signed HTTPS registry acceptance":
+    it "installs exact published leaf library bytes then repeats without replacing the active pointer":
+        step("Load the explicit approved binding, toolchain, and independent exact byte expectations")
+        val fixture_root = env_get("SIMPLE_PKG_LIVE_FIXTURE_ROOT")
+        val binary = env_get("SIMPLE_PACKAGE_CLI")
+        if not is_absolute_path(binary) or not file_exists(binary):
+            fail("Live registry suite requires an explicitly selected absolute admitted SIMPLE_PACKAGE_CLI")
+            return
+        val fixture = match _live_https_fixture(fixture_root.replace("\\", "/")):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        val workspace = cwd().replace("\\", "/")
+        val root = "{workspace}/build/test-artifacts/03_system/app/pkg/feature/live-https-{getpid()}-{time_now_unix_micros()}"
+        if dir_is_real_no_follow(root) or file_exists(root) or not dir_create_all(root):
+            fail("Cannot create a fresh live registry acceptance store")
+            return
+        match _live_https_copy_inputs(root, fixture):
+            case Ok(_): ()
+            case Err(message):
+                fail(message)
+                return
+        step("Install from the configured HTTPS registry with the normal CLI into empty local stores")
+        match _live_https_install(binary, root, fixture, "first", "activated"):
+            case Ok(_): ()
+            case Err(message):
+                fail(message)
+                return
+        step("Verify the committed snapshot and archive identities, all receipt members, and independent payload bytes")
+        val parent = "{root}/user-store/packages/simple-pkg/registry-generations-v1/{fixture.generation_slot}"
+        val first = match verify_active_package_member_bytes(parent, fixture.registry, fixture.package_name):
+            case Ok(value): value.active
+            case Err(message):
+                fail(message)
+                return
+        expect(first.pointer.snapshot_sha256).to_equal(fixture.snapshot_sha256)
+        expect(first.pointer.archive_sha256).to_equal(fixture.archive_sha256)
+        expect(first.pointer.version).to_equal(fixture.version)
+        val payload = match file_read_under_root_bytes(first.payload_root, fixture.payload_relative_path, 65536):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        expect(payload).to_equal(fixture.expected_payload)
+        expect(package_bytes_sha256(payload)).to_equal(Ok(fixture.payload_sha256))
+        val pointer = match file_read_under_root_bytes(parent, "active.sdn", 8192):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        step("Repeat through HTTPS and require the same committed generation and member bytes")
+        match _live_https_install(binary, root, fixture, "repeat", "already_active"):
+            case Ok(_): ()
+            case Err(message):
+                fail(message)
+                return
+        val repeated = match verify_active_package_member_bytes(parent, fixture.registry, fixture.package_name):
+            case Ok(value): value.active
+            case Err(message):
+                fail(message)
+                return
+        expect(repeated.pointer_sha256).to_equal(first.pointer_sha256)
+        expect(repeated.payload_root).to_equal(first.payload_root)
+        expect(file_read_under_root_bytes(parent, "active.sdn", 8192)).to_equal(Ok(pointer))
+        expect(file_read_under_root_bytes(repeated.payload_root, fixture.payload_relative_path, 65536)).to_equal(Ok(fixture.expected_payload))
