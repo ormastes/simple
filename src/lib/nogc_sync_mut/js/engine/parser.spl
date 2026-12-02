@@ -1793,19 +1793,29 @@ fn _js_parser_number_value(token: text) -> f64:
     if radix > 0 or legacy:
         val base = if radix > 0: radix else: 8
         var k = if radix > 0: 2 else: 1
+        # Radix is a power of two, so the value is exactly (mantissa * base^dropped).
+        # Digits past 2^58 are dropped into a sticky low bit, so the single
+        # i64 -> f64 conversion below is the only (correctly rounded) rounding.
         var acc_i = 0
-        var acc_f = 0.0
-        var big = false
+        var sticky = false
+        var dropped = 0
         while k < token.byte_len():
             val dv = _js_digit_value(token.byte_at(k))
             if dv >= 0:
-                acc_f = acc_f * base.to_f64() + dv.to_f64()
                 if acc_i < 288230376151711744:
                     acc_i = acc_i * base + dv
                 else:
-                    big = true
+                    dropped = dropped + 1
+                    if dv != 0:
+                        sticky = true
             k = k + 1
-        return if big: acc_f else: acc_i.to_f64()
+        if sticky:
+            acc_i = acc_i + 1 - (acc_i % 2)
+        var scaled = acc_i.to_f64()
+        while dropped > 0:
+            scaled = scaled * base.to_f64()
+            dropped = dropped - 1
+        return scaled
     val clean = if token.contains("_"): token.replace("_", "") else: token
     clean.parse_float() ?? 0.0
 
