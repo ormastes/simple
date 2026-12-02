@@ -454,6 +454,44 @@ fn _test_kind_c_object_args(dir: text, name: text) -> [text]:
     args.push("{TEST_KIND_C_RUNTIME_DIR}/{name}.c")
     args
 
+fn _test_kind_c_reap_step(pending_in: [i64], pending_names_in: [text], failed_in: [text]) -> ([i64], [text], [text]):
+    """Poll all active C compilation jobs without head-of-line blocking and reap any ready."""
+    var pending = pending_in
+    var pending_names = pending_names_in
+    var failed = failed_in
+    var poll_iter = 0
+    while pending.len() > 0:
+        var next_pending: [i64] = []
+        var next_names: [text] = []
+        var reaped_any = false
+        var idx = 0
+        while idx < pending.len():
+            val pid = pending[idx]
+            val name = pending_names[idx]
+            if pid <= 0:
+                failed.push(name)
+                reaped_any = true
+            else:
+                var code = process_wait(pid, 1)
+                if code > 2147483647:
+                    code = code - 4294967296
+                if code != -2:
+                    reaped_any = true
+                    if code != 0:
+                        failed.push(name)
+                else:
+                    next_pending.push(pid)
+                    next_names.push(name)
+            idx = idx + 1
+        pending = next_pending
+        pending_names = next_names
+        if reaped_any:
+            return (pending, pending_names, failed)
+        val pause_ms = if poll_iter >= 30: 25 elif poll_iter >= 10: 10 elif poll_iter >= 3: 5 else: 2
+        thread_sleep(pause_ms)
+        poll_iter = poll_iter + 1
+    (pending, pending_names, failed)
+
 fn _test_kind_c_build_core(cc: text) -> TestKindCCore:
     """Compile (or reuse) the canonical core-C runtime archive for this host."""
     val roster = file_read(TEST_KIND_C_RUNTIME_ROSTER) ?? ""
@@ -480,15 +518,15 @@ fn _test_kind_c_build_core(cc: text) -> TestKindCCore:
         pending.push(process_spawn_async(cc, _test_kind_c_object_args(dir, name)))
         pending_names.push(name)
         if pending.len() >= TEST_KIND_C_JOBS:
-            if process_wait(pending[0], 600000) != 0:
-                failed.push(pending_names[0])
-            pending = pending.slice(1)
-            pending_names = pending_names.slice(1)
-    var i = 0
-    while i < pending.len():
-        if process_wait(pending[i], 600000) != 0:
-            failed.push(pending_names[i])
-        i = i + 1
+            val (next_p, next_n, next_f) = _test_kind_c_reap_step(pending, pending_names, failed)
+            pending = next_p
+            pending_names = next_n
+            failed = next_f
+    while pending.len() > 0:
+        val (next_p, next_n, next_f) = _test_kind_c_reap_step(pending, pending_names, failed)
+        pending = next_p
+        pending_names = next_n
+        failed = next_f
     if failed.len() > 0:
         # Re-run the first failure in the foreground for its real diagnostic.
         val (cc_out, cc_err, cc_code) = process_run_bounded(cc, _test_kind_c_object_args(dir, failed[0]), 600000, 256 * 1024)

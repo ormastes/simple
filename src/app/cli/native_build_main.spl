@@ -1527,6 +1527,8 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         var live_private: [i64] = []
         var probe_at_ms: i64 = -1
         var probed_live: i64 = -1
+        var poll_offset: i64 = 0
+        var hir_idle_rounds: i64 = 0
         while next_pending < pending.len() or pids.len() > 0:
             val round_ms = time_now_monotonic_ms()
             if shard_pool_headroom_probe_due_v1(probe_at_ms, round_ms, probed_live, pids.len(), SHARD_POOL_HEADROOM_PROBE_MS):
@@ -1583,22 +1585,29 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 if pids.len() > peak_live: peak_live = pids.len()
             if pids.len() == 0:
                 break
-            # Reap the first live worker that exited, failed to wait, or ran
-            # past timeout_ms (0 = no deadline); -2 from a short poll is
-            # "still running", exactly what the blocking wait returned on
-            # timeout, so the kill/seal handling below is unchanged.
-            var reap_at: i64 = -1
-            var code: i64 = -1
-            var deadline_hit = false
+            # Reap ALL live workers that exited, failed to wait, or ran past
+            # timeout_ms (0 = no deadline) in one sweep before refilling free slots.
             # Live workers (pid > 0) share one poll quantum per round; dead
             # slots are reaped without waiting and must not shrink it.
             var live_workers: i64 = 0
             for live_pid in pids:
                 if live_pid > 0: live_workers = live_workers + 1
+            var ready_flags: [bool] = []
+            var ready_codes: [i64] = []
+            var ready_deadlines: [bool] = []
+            var ready_count: i64 = 0
             i = 0
-            while reap_at < 0 and i < pids.len():
+            while i < pids.len():
+                ready_flags.push(false)
+                ready_codes.push(-1)
+                ready_deadlines.push(false)
+                i = i + 1
+            val slot_count = pids.len()
+            var step_i: i64 = 0
+            while step_i < slot_count:
+                val idx = (poll_offset + step_i) % slot_count
                 if label == "hir-shard":
-                    var hir_owner = hir_owners[i]
+                    var hir_owner = hir_owners[idx]
                     if hir_shard_recovery_blocked(queue_dir) and hir_pool_cleanup_deadline == 0:
                         hir_pool_cleanup_deadline = time_now_monotonic_ms() + 5000
                     if hir_pool_cleanup_deadline > 0 and (hir_owner.cleanup_deadline_ms == 0 or
@@ -1609,56 +1618,80 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                         if hir_pool_cleanup_deadline == 0:
                             hir_pool_cleanup_deadline = hir_owner.cleanup_deadline_ms
                         val _blocked = hir_shard_recovery_block(queue_dir, "HIR worker retirement began: " + hir_owner.reason)
-                    hir_owners[i] = hir_owner
+                    hir_owners[idx] = hir_owner
                     if hir_owner.done:
-                        reap_at = i
-                        code = hir_owner.code
-                elif pids[i] <= 0:
-                    reap_at = i
+                        ready_flags[idx] = true
+                        ready_codes[idx] = hir_owner.code
+                        ready_count = ready_count + 1
+                elif pids[idx] <= 0:
+                    ready_flags[idx] = true
+                    ready_codes[idx] = -1
+                    ready_count = ready_count + 1
                 else:
                     # One poll quantum per ROUND, split across the live
                     # workers (shard_worker_reap_v1), so a finished worker's
                     # slot is refilled within SHARD_POOL_POLL_MS instead of
                     # SHARD_POOL_POLL_MS x live.
-                    val polled = native_build_normalize_exit_code(process_wait(pids[i],
+                    val polled = native_build_normalize_exit_code(process_wait(pids[idx],
                         shard_pool_poll_quantum_v1(live_workers, SHARD_POOL_POLL_MS)))
-                    var deadline_now = hir_shard_reap_deadline_hit_v1(polled, timeout_ms, time_now_monotonic_ms() - started_ms[i])
+                    var deadline_now = hir_shard_reap_deadline_hit_v1(polled, timeout_ms, time_now_monotonic_ms() - started_ms[idx])
                     if deadline_now:
                         # Read the ledger only when the deadline fires, never per poll.
-                        val claims_now = hir_shard_recovery_owner_tree_progress_v1(queue_dir, owners[i])
-                        if hir_shard_reap_deadline_rearm_v1(armed_claims[i], claims_now):
-                            armed_claims[i] = claims_now
-                            started_ms[i] = time_now_monotonic_ms()
+                        val claims_now = hir_shard_recovery_owner_tree_progress_v1(queue_dir, owners[idx])
+                        if hir_shard_reap_deadline_rearm_v1(armed_claims[idx], claims_now):
+                            armed_claims[idx] = claims_now
+                            started_ms[idx] = time_now_monotonic_ms()
                             deadline_now = false
                     if polled != -2 or deadline_now:
-                        reap_at = i
-                        code = polled
-                        deadline_hit = deadline_now
-                i = i + 1
-            if reap_at < 0:
-                if label == "hir-shard": sleep_ms(5)
+                        ready_flags[idx] = true
+                        ready_codes[idx] = polled
+                        ready_deadlines[idx] = deadline_now
+                        ready_count = ready_count + 1
+                step_i = step_i + 1
+            poll_offset = poll_offset + 1
+            if ready_count == 0:
+                if label == "hir-shard":
+                    val pause_ms = if hir_idle_rounds >= 30: 25 elif hir_idle_rounds >= 10: 10 elif hir_idle_rounds >= 3: 5 else: 2
+                    sleep_ms(pause_ms)
+                    hir_idle_rounds = hir_idle_rounds + 1
                 continue
-            var hir_stopped = false
-            var hir_owner_reason = ""
-            if label == "hir-shard":
-                hir_stopped = hir_owners[reap_at].stopped
-                hir_owner_reason = hir_owners[reap_at].reason
-                if not hir_stopped:
-                    worker_hir_owner_retain_failure_v1(hir_owners[reap_at])
-                    all_stopped = false
-                    val _blocked = hir_shard_recovery_block(queue_dir, hir_owners[reap_at].reason)
-            val pid = pids[reap_at]
-            val owner = owners[reap_at]
-            val reaped_index = indices[reap_at]
+            hir_idle_rounds = 0
+
             var kept_pids: [i64] = []
             var kept_hir: [WorkerHirOwnerV1] = []
             var kept_owners: [text] = []
             var kept_indices: [i64] = []
             var kept_started: [i64] = []
             var kept_armed: [i64] = []
+
+            var batch_pids: [i64] = []
+            var batch_hir_stopped: [bool] = []
+            var batch_hir_reason: [text] = []
+            var batch_owners: [text] = []
+            var batch_indices: [i64] = []
+            var batch_codes: [i64] = []
+            var batch_deadlines: [bool] = []
+            var batch_kills: [bool] = []
+
             i = 0
             while i < pids.len():
-                if i != reap_at:
+                if ready_flags[i]:
+                    batch_pids = batch_pids.push(pids[i])
+                    if label == "hir-shard":
+                        batch_hir_stopped = batch_hir_stopped.push(hir_owners[i].stopped)
+                        batch_hir_reason = batch_hir_reason.push(hir_owners[i].reason)
+                        if not hir_owners[i].stopped:
+                            worker_hir_owner_retain_failure_v1(hir_owners[i])
+                            all_stopped = false
+                            val _blocked = hir_shard_recovery_block(queue_dir, hir_owners[i].reason)
+                    else:
+                        batch_hir_stopped = batch_hir_stopped.push(false)
+                        batch_hir_reason = batch_hir_reason.push("")
+                    batch_owners = batch_owners.push(owners[i])
+                    batch_indices = batch_indices.push(indices[i])
+                    batch_codes = batch_codes.push(ready_codes[i])
+                    batch_deadlines = batch_deadlines.push(ready_deadlines[i])
+                else:
                     kept_pids = kept_pids.push(pids[i])
                     if label == "hir-shard": kept_hir.push(hir_owners[i])
                     kept_owners = kept_owners.push(owners[i])
@@ -1672,102 +1705,127 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
             indices = kept_indices
             started_ms = kept_started
             armed_claims = kept_armed
-            var owner_stopped = hir_stopped
-            if label != "hir-shard":
-                owner_stopped = shard_worker_reaped_stopped_v1(pid, code)
-                if pid > 0 and code == -2:
-                    owner_stopped = shard_worker_confirm_kill_v1(pid, process_kill(pid))
-                if not owner_stopped:
-                    all_stopped = false
-                    val _blocked = hir_shard_recovery_block(queue_dir, "worker could not be reaped")
-            # A MIR fork root claims under "+fork" child owners (native_mir_fork_v1).
-            val progress = hir_shard_recovery_owner_tree_progress_v1(queue_dir, owner)
-            total_claims = if progress < 0 or total_claims < 0: -1 else: total_claims + progress
-            val finished = hir_shard_recovery_finished(queue_dir, owner)
-            val state = hir_shard_reap_state_v1(hir_shard_recovery_blocked(queue_dir), code, finished, deadline_hit)
-            val state_label = if state == "TIMEOUT": "TIMEOUT (deadline {timeout_ms / 1000}s)" else: state
-            val sealed = if owner_stopped: hir_shard_recovery_seal(queue_dir, owner, state) else: -1
-            if code != 0 or sealed != 0 or not finished:
-                if first_error_line == "":
-                    first_error_line = native_file_worker_first_error_line_v1(label, owner, native_file_worker_error_reason_read_v1(queue_dir, owner))
-                val exit_cause = native_build_exit_cause_field_v1(code)
-                if worker_termination == "" and (deadline_hit or exit_cause != ""):
-                    worker_termination = "owner={owner} status={state_label} exit={code}{exit_cause}"
-                failed_workers = failed_workers + 1
-                eprint "[{label}] owner={owner} status={state_label} exit={code} claimed={progress} sealed={sealed} finished={finished}{exit_cause}{shard_worker_exit_hint_v1(code, label)}"
-                # Name the module this worker (by pid) died in, from its own
-                # breadcrumbs; live siblings keep theirs open.
-                if owner_stopped and code != 0:
-                    val attribution_cause = if deadline_hit: " {state_label}" else: exit_cause
-                    for attributed in ice_boundary_attribute_dead_pid_v1(pid, code, attribution_cause):
-                        eprint "[{label}] owner={owner} {attributed}"
-                        if first_error_line == "":
-                            first_error_line = native_file_worker_first_error_line_v1(label, owner, attributed)
-                if hir_owner_reason != "":
-                    eprint "[{label}] owner={owner} reason: {hir_owner_reason}"
-                if hir_shard_recovery_reap_blocks_ledger_v1(code, progress, sealed, finished):
-                    val _blocked = hir_shard_recovery_block(queue_dir, "incomplete worker or ledger publication: owner={owner} exit={code} claimed={progress} sealed={sealed} finished={finished}")
-                elif not finished and not hir_shard_recovery_blocked(queue_dir) and hir_shard_recovery_can_replace(fail_fast, code, progress, hir_shard_recovery_unclaimed_count(queue_dir)):
-                    replacements = replacements.push(reaped_index)
-                elif code != 0 and progress == 0 and not finished and total_claims == 0 and pids.len() == 0:
-                    # The dead owner claimed nothing, no reaped owner ever
-                    # claimed (total_claims still 0), and nothing is live, so
-                    # the queue is exactly as it was before the prologue: the
-                    # next pending owner would repeat an already-failed
-                    # whole-closure prologue. Stop the slot pool instead of
-                    # marching the remaining indices one identical death at a
-                    # time (run4 2026-11-13: owners 0-4/8@0, 5 x 1800 s
-                    # claimed=0, row TIMEOUT at 10800 s).
-                    stop_dispatch = true
-                    eprint "[{label}] owner={owner} died before claiming any module and the ledger holds no claims; the remaining {pending.len() - next_pending} pending owner(s) would only re-run the same frontend prologue; not dispatching them"
-                    # Drain the pending tail so the slot-pool while exits into
-                    # the generation-complete path; without this the loop
-                    # spins forever on the reap_at < 0 continue (pids empty,
-                    # next_pending < pending.len(), dispatch stopped).
-                    next_pending = pending.len()
-            else:
-                done = done + 1
-                if label == "file-worker" and failed_workers == 0 and
-                        hir_shard_recovery_worker_tail_drained_v1(queue_dir, pids.len(),
-                            pending.len() - next_pending, progress):
-                    next_pending = pending.len()
-            if fail_fast and failed_workers > 0:
-                # Start cancellation for every retained owner before waiting;
-                # no per-owner restart of the overall retirement budget.
-                if label == "hir-shard":
-                    if hir_pool_cleanup_deadline == 0:
-                        hir_pool_cleanup_deadline = time_now_monotonic_ms() + 5000
-                    var retirement_pending = true
-                    while retirement_pending:
-                        retirement_pending = false
-                        var cancel_index = 0
-                        while cancel_index < hir_owners.len():
-                            var cancelling = hir_owners[cancel_index]
-                            if cancelling.cleanup_deadline_ms == 0 or cancelling.cleanup_deadline_ms > hir_pool_cleanup_deadline:
-                                cancelling.cleanup_deadline_ms = hir_pool_cleanup_deadline
-                            cancelling.tick(true)
-                            if not cancelling.done: retirement_pending = true
-                            hir_owners[cancel_index] = cancelling
-                            cancel_index = cancel_index + 1
-                        if retirement_pending: sleep_ms(10)
-                var remaining = 0
-                while remaining < pids.len():
+
+            var b: i64 = 0
+            while b < batch_pids.len():
+                if label != "hir-shard" and batch_pids[b] > 0 and batch_codes[b] == -2:
+                    batch_kills = batch_kills.push(process_kill(batch_pids[b]))
+                else:
+                    batch_kills = batch_kills.push(false)
+                b = b + 1
+
+            b = 0
+            while b < batch_pids.len():
+                val pid = batch_pids[b]
+                val owner = batch_owners[b]
+                val reaped_index = batch_indices[b]
+                val code = batch_codes[b]
+                val deadline_hit = batch_deadlines[b]
+                var hir_stopped = batch_hir_stopped[b]
+                var hir_owner_reason = batch_hir_reason[b]
+                var owner_stopped = hir_stopped
+                if label != "hir-shard":
+                    owner_stopped = shard_worker_reaped_stopped_v1(pid, code)
+                    if pid > 0 and code == -2:
+                        owner_stopped = shard_worker_confirm_kill_v1(pid, batch_kills[b])
+                    if not owner_stopped:
+                        all_stopped = false
+                        val _blocked = hir_shard_recovery_block(queue_dir, "worker could not be reaped")
+                # A MIR fork root claims under "+fork" child owners (native_mir_fork_v1).
+                val progress = hir_shard_recovery_owner_tree_progress_v1(queue_dir, owner)
+                total_claims = if progress < 0 or total_claims < 0: -1 else: total_claims + progress
+                val finished = hir_shard_recovery_finished(queue_dir, owner)
+                val state = hir_shard_reap_state_v1(hir_shard_recovery_blocked(queue_dir), code, finished, deadline_hit)
+                val state_label = if state == "TIMEOUT": "TIMEOUT (deadline {timeout_ms / 1000}s)" else: state
+                val sealed = if owner_stopped: hir_shard_recovery_seal(queue_dir, owner, state) else: -1
+                if code != 0 or sealed != 0 or not finished:
+                    if first_error_line == "":
+                        first_error_line = native_file_worker_first_error_line_v1(label, owner, native_file_worker_error_reason_read_v1(queue_dir, owner))
+                    val exit_cause = native_build_exit_cause_field_v1(code)
+                    if worker_termination == "" and (deadline_hit or exit_cause != ""):
+                        worker_termination = "owner={owner} status={state_label} exit={code}{exit_cause}"
+                    failed_workers = failed_workers + 1
+                    eprint "[{label}] owner={owner} status={state_label} exit={code} claimed={progress} sealed={sealed} finished={finished}{exit_cause}{shard_worker_exit_hint_v1(code, label)}"
+                    # Name the module this worker (by pid) died in, from its own
+                    # breadcrumbs; live siblings keep theirs open.
+                    if owner_stopped and code != 0:
+                        val attribution_cause = if deadline_hit: " {state_label}" else: exit_cause
+                        for attributed in ice_boundary_attribute_dead_pid_v1(pid, code, attribution_cause):
+                            eprint "[{label}] owner={owner} {attributed}"
+                            if first_error_line == "":
+                                first_error_line = native_file_worker_first_error_line_v1(label, owner, attributed)
+                    if hir_owner_reason != "":
+                        eprint "[{label}] owner={owner} reason: {hir_owner_reason}"
+                    if hir_shard_recovery_reap_blocks_ledger_v1(code, progress, sealed, finished):
+                        val _blocked = hir_shard_recovery_block(queue_dir, "incomplete worker or ledger publication: owner={owner} exit={code} claimed={progress} sealed={sealed} finished={finished}")
+                    elif not finished and not hir_shard_recovery_blocked(queue_dir) and hir_shard_recovery_can_replace(fail_fast, code, progress, hir_shard_recovery_unclaimed_count(queue_dir)):
+                        replacements = replacements.push(reaped_index)
+                    elif code != 0 and progress == 0 and not finished and total_claims == 0 and pids.len() == 0 and b + 1 == batch_pids.len():
+                        # The dead owner claimed nothing, no reaped owner ever
+                        # claimed (total_claims still 0), and nothing is live, so
+                        # the queue is exactly as it was before the prologue: the
+                        # next pending owner would repeat an already-failed
+                        # whole-closure prologue. Stop the slot pool instead of
+                        # marching the remaining indices one identical death at a
+                        # time (run4 2026-11-13: owners 0-4/8@0, 5 x 1800 s
+                        # claimed=0, row TIMEOUT at 10800 s).
+                        stop_dispatch = true
+                        eprint "[{label}] owner={owner} died before claiming any module and the ledger holds no claims; the remaining {pending.len() - next_pending} pending owner(s) would only re-run the same frontend prologue; not dispatching them"
+                        # Drain the pending tail so the slot-pool while exits into
+                        # the generation-complete path; without this the loop
+                        # spins forever on the reap_at < 0 continue (pids empty,
+                        # next_pending < pending.len(), dispatch stopped).
+                        next_pending = pending.len()
+                else:
+                    done = done + 1
+                    if label == "file-worker" and failed_workers == 0 and
+                            hir_shard_recovery_worker_tail_drained_v1(queue_dir, pids.len(),
+                                pending.len() - next_pending, progress):
+                        next_pending = pending.len()
+                if fail_fast and failed_workers > 0:
+                    # Start cancellation for every retained owner before waiting;
+                    # no per-owner restart of the overall retirement budget.
                     if label == "hir-shard":
-                        val hir_owner = hir_owners[remaining]
-                        if hir_owner.stopped:
-                            val _sealed = hir_shard_recovery_seal(queue_dir, owners[remaining], "BLOCKED")
-                        else:
-                            worker_hir_owner_retain_failure_v1(hir_owner)
-                            all_stopped = false
-                            val _blocked = hir_shard_recovery_block(queue_dir, hir_owner.reason)
-                    elif pids[remaining] > 0:
-                        if shard_worker_confirm_kill_v1(pids[remaining], process_kill(pids[remaining])):
-                            val _sealed = hir_shard_recovery_seal(queue_dir, owners[remaining], "BLOCKED")
-                        else:
-                            all_stopped = false
-                            val _blocked = hir_shard_recovery_block(queue_dir, "cancelled worker could not be reaped")
-                    remaining = remaining + 1
-                break
+                        if hir_pool_cleanup_deadline == 0:
+                            hir_pool_cleanup_deadline = time_now_monotonic_ms() + 5000
+                        var retirement_pending = true
+                        while retirement_pending:
+                            retirement_pending = false
+                            var cancel_index = 0
+                            while cancel_index < hir_owners.len():
+                                var cancelling = hir_owners[cancel_index]
+                                if cancelling.cleanup_deadline_ms == 0 or cancelling.cleanup_deadline_ms > hir_pool_cleanup_deadline:
+                                    cancelling.cleanup_deadline_ms = hir_pool_cleanup_deadline
+                                cancelling.tick(true)
+                                if not cancelling.done: retirement_pending = true
+                                hir_owners[cancel_index] = cancelling
+                                cancel_index = cancel_index + 1
+                            if retirement_pending: sleep_ms(10)
+                    var remaining_kills: [bool] = []
+                    if label != "hir-shard":
+                        var sig_i = 0
+                        while sig_i < pids.len():
+                            remaining_kills = remaining_kills.push(if pids[sig_i] > 0: process_kill(pids[sig_i]) else: false)
+                            sig_i = sig_i + 1
+                    var remaining = 0
+                    while remaining < pids.len():
+                        if label == "hir-shard":
+                            val hir_owner = hir_owners[remaining]
+                            if hir_owner.stopped:
+                                val _sealed = hir_shard_recovery_seal(queue_dir, owners[remaining], "BLOCKED")
+                            else:
+                                worker_hir_owner_retain_failure_v1(hir_owner)
+                                all_stopped = false
+                                val _blocked = hir_shard_recovery_block(queue_dir, hir_owner.reason)
+                        elif pids[remaining] > 0:
+                            if shard_worker_confirm_kill_v1(pids[remaining], remaining_kills[remaining]):
+                                val _sealed = hir_shard_recovery_seal(queue_dir, owners[remaining], "BLOCKED")
+                            else:
+                                all_stopped = false
+                                val _blocked = hir_shard_recovery_block(queue_dir, "cancelled worker could not be reaped")
+                        remaining = remaining + 1
+                    break
+                b = b + 1
         if fail_fast and failed_workers > 0:
             break
         if hir_shard_recovery_replacements_dispatchable(queue_dir, replacements.len()):

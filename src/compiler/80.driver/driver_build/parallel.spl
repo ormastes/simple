@@ -466,13 +466,66 @@ impl ParallelBuilder:
                     return (pid, PARALLEL_UNIT_TIMEOUT_CODE_V1)
                 at = at + 1
 
-            var sleep_ms = 5
+            var sleep_ms = 2
             if poll_iteration >= 60:
-                sleep_ms = 50
+                sleep_ms = 25
             elif poll_iteration >= 20:
-                sleep_ms = 15
-            elif poll_iteration >= 6:
                 sleep_ms = 10
+            elif poll_iteration >= 6:
+                sleep_ms = 5
+
+            unsafe(capabilities: [ffi]):
+                rt_thread_sleep(sleep_ms)
+            poll_iteration = poll_iteration + 1
+
+    fn _wait_for_finished_processes(live_pid: [i64], live_start: [i64], unit_timeout_ms: i64) -> [(i64, i64)]:
+        """Wait until at least one tracked process finishes or times out, reaping all ready in the round."""
+        if live_pid.len() == 0:
+            return []
+
+        var poll_iteration = 0
+        val budget_ms = if unit_timeout_ms > 0: unit_timeout_ms else: self.config.unit_timeout_ms
+        while true:
+            var finished: [(i64, i64)] = []
+            var timed_out_pids: [i64] = []
+            var at = 0
+            while at < live_pid.len():
+                val pid = live_pid[at]
+                var exit_code = rt_process_wait(pid, 1)
+                if exit_code > 2147483647:
+                    exit_code = exit_code - 4294967296
+                if exit_code != -2:
+                    finished = finished.push((pid, exit_code))
+                elif at < live_start.len() and parallel_unit_budget_expired_v1(live_start[at], time_now_monotonic_ms(), budget_ms):
+                    timed_out_pids = timed_out_pids.push(pid)
+                at = at + 1
+
+            if timed_out_pids.len() > 0:
+                var kills: [bool] = []
+                for pid in timed_out_pids:
+                    kills = kills.push(process_kill_tree(pid))
+                var k = 0
+                while k < timed_out_pids.len():
+                    val pid = timed_out_pids[k]
+                    var reaped = process_wait(pid, 5000)
+                    if reaped > 2147483647:
+                        reaped = reaped - 4294967296
+                    val stopped = reaped != -2 and not process_is_running(pid)
+                    if not stopped:
+                        eprint "[PARALLEL] pid={pid} killed at unit_timeout_ms={budget_ms} but NOT confirmed stopped (kill={kills[k]} rewait={reaped}); its outputs are untrusted"
+                    finished = finished.push((pid, PARALLEL_UNIT_TIMEOUT_CODE_V1))
+                    k = k + 1
+
+            if finished.len() > 0:
+                return finished
+
+            var sleep_ms = 2
+            if poll_iteration >= 60:
+                sleep_ms = 25
+            elif poll_iteration >= 20:
+                sleep_ms = 10
+            elif poll_iteration >= 6:
+                sleep_ms = 5
 
             unsafe(capabilities: [ffi]):
                 rt_thread_sleep(sleep_ms)
@@ -772,70 +825,83 @@ impl ParallelBuilder:
             if live_pid.len() == 0:
                 break
 
-            # Wait for one process to finish before recomputing ready work.
-            val (finished_pid, finished_exit_code) = self.wait_for_finished_process(live_pid, live_start, budget)
-            if finished_pid < 0:
+            # Reap all finished or expired processes in one sweep before refilling slots.
+            val finished_batch = self._wait_for_finished_processes(live_pid, live_start, budget)
+            if finished_batch.len() == 0:
                 break
 
-            # Locate the finished pid's slot, then drop it from all three
-            # parallel arrays (order among the survivors does not matter).
-            var found_idx = -1
-            var scan_idx = 0
-            while scan_idx < live_pid.len():
-                if live_pid[scan_idx] == finished_pid:
-                    found_idx = scan_idx
-                    break
-                scan_idx = scan_idx + 1
-
-            val unit_id = live_unit[found_idx]
-            val unit_path = live_path[found_idx]
+            var batch_ids: [i64] = []
+            var batch_paths: [text] = []
+            var batch_pids: [i64] = []
+            var batch_codes: [i64] = []
 
             var next_pid: [i64] = []
             var next_unit: [i64] = []
             var next_path: [text] = []
             var next_start: [i64] = []
-            var keep_idx = 0
-            while keep_idx < live_pid.len():
-                if keep_idx != found_idx:
-                    next_pid = next_pid.push(live_pid[keep_idx])
-                    next_unit = next_unit.push(live_unit[keep_idx])
-                    next_path = next_path.push(live_path[keep_idx])
-                    next_start = next_start.push(live_start[keep_idx])
-                keep_idx = keep_idx + 1
+            var scan_idx = 0
+            while scan_idx < live_pid.len():
+                val cand_pid = live_pid[scan_idx]
+                var matched_code: i64 = -1
+                var matched = false
+                for item in finished_batch:
+                    if item.0 == cand_pid:
+                        matched = true
+                        matched_code = item.1
+                        break
+                if matched:
+                    batch_pids = batch_pids.push(cand_pid)
+                    batch_ids = batch_ids.push(live_unit[scan_idx])
+                    batch_paths = batch_paths.push(live_path[scan_idx])
+                    batch_codes = batch_codes.push(matched_code)
+                else:
+                    next_pid = next_pid.push(cand_pid)
+                    next_unit = next_unit.push(live_unit[scan_idx])
+                    next_path = next_path.push(live_path[scan_idx])
+                    next_start = next_start.push(live_start[scan_idx])
+                scan_idx = scan_idx + 1
             live_pid = next_pid
             live_unit = next_unit
             live_path = next_path
             live_start = next_start
 
-            # A killed-at-budget child never reaches collect_fn (that callback
-            # interprets EXIT codes); the unit is recorded as a timeout error
-            # explicitly, never silently absent (R3).
-            var result: Result<text, text> = Err("unit timeout: exceeded unit_timeout_ms={budget}; killed")
-            if finished_exit_code == PARALLEL_UNIT_TIMEOUT_CODE_V1:
-                eprint "[PARALLEL] unit {unit_path} pid={finished_pid} exceeded unit_timeout_ms={budget}; killed"
-            else:
-                result = collect_fn(finished_exit_code, unit_path)
-            match result:
-                case Ok(output):
-                    self.graph.mark_completed(unit_id, Some(output))
-                    outputs = outputs.push(output)
-                    self.stats = BuildStats(total_units: self.stats.total_units,
-                        completed: self.stats.completed + 1,
-                        failed: self.stats.failed,
-                        skipped: self.stats.skipped,
-                        parallel_batches: self.stats.parallel_batches)
-                    if self.config.verbose:
-                        print "[PARALLEL] completed {unit_path}"
-                case Err(msg):
-                    self.graph.mark_failed(unit_id, msg)
-                    errors = errors.push((unit_path, msg))
-                    self.stats = BuildStats(total_units: self.stats.total_units,
-                        completed: self.stats.completed,
-                        failed: self.stats.failed + 1,
-                        skipped: self.stats.skipped,
-                        parallel_batches: self.stats.parallel_batches)
-                    if self.config.verbose:
-                        print "[PARALLEL] failed {unit_path}: {msg}"
+            var batch_idx = 0
+            while batch_idx < batch_pids.len():
+                val finished_pid = batch_pids[batch_idx]
+                val finished_exit_code = batch_codes[batch_idx]
+                val unit_id = batch_ids[batch_idx]
+                val unit_path = batch_paths[batch_idx]
+
+                # A killed-at-budget child never reaches collect_fn (that callback
+                # interprets EXIT codes); the unit is recorded as a timeout error
+                # explicitly, never silently absent (R3).
+                var result: Result<text, text> = Err("unit timeout: exceeded unit_timeout_ms={budget}; killed")
+                if finished_exit_code == PARALLEL_UNIT_TIMEOUT_CODE_V1:
+                    eprint "[PARALLEL] unit {unit_path} pid={finished_pid} exceeded unit_timeout_ms={budget}; killed"
+                else:
+                    result = collect_fn(finished_exit_code, unit_path)
+                match result:
+                    case Ok(output):
+                        self.graph.mark_completed(unit_id, Some(output))
+                        outputs = outputs.push(output)
+                        self.stats = BuildStats(total_units: self.stats.total_units,
+                            completed: self.stats.completed + 1,
+                            failed: self.stats.failed,
+                            skipped: self.stats.skipped,
+                            parallel_batches: self.stats.parallel_batches)
+                        if self.config.verbose:
+                            print "[PARALLEL] completed {unit_path}"
+                    case Err(msg):
+                        self.graph.mark_failed(unit_id, msg)
+                        errors = errors.push((unit_path, msg))
+                        self.stats = BuildStats(total_units: self.stats.total_units,
+                            completed: self.stats.completed,
+                            failed: self.stats.failed + 1,
+                            skipped: self.stats.skipped,
+                            parallel_batches: self.stats.parallel_batches)
+                        if self.config.verbose:
+                            print "[PARALLEL] failed {unit_path}: {msg}"
+                batch_idx = batch_idx + 1
 
             self.stats = BuildStats(total_units: self.stats.total_units,
                 completed: self.stats.completed, failed: self.stats.failed,
@@ -843,12 +909,14 @@ impl ParallelBuilder:
                 parallel_batches: self.stats.parallel_batches + 1)
 
         # Drain remaining in-flight processes on early exit
+        for pid in live_pid:
+            rt_process_kill(pid)
         var drain_idx = 0
         while drain_idx < live_pid.len():
             val pid = live_pid[drain_idx]
             val unit_id = live_unit[drain_idx]
             val unit_path = live_path[drain_idx]
-            rt_process_kill(pid)
+            val _reaped = rt_process_wait(pid, 1000)
             self.graph.mark_failed(unit_id, "Build cancelled")
             errors = errors.push((unit_path, "Build cancelled"))
             drain_idx = drain_idx + 1
@@ -909,6 +977,7 @@ impl ParallelBuilder:
         var live_start: [i64] = []
         var attempted: [i64] = []
         var next_idx = 0
+        var idle_rounds = 0
 
         if self.config.verbose:
             print "[SUPERVISED] unstable mode, {max_workers} workers, budget_ms={budget}"
@@ -1025,8 +1094,18 @@ impl ParallelBuilder:
             live_path = kept_path
             live_start = kept_start
             if reaped == 0:
+                var sleep_ms = 2
+                if idle_rounds >= 60:
+                    sleep_ms = 25
+                elif idle_rounds >= 20:
+                    sleep_ms = 10
+                elif idle_rounds >= 6:
+                    sleep_ms = 5
                 unsafe(capabilities: [ffi]):
-                    rt_thread_sleep(10)
+                    rt_thread_sleep(sleep_ms)
+                idle_rounds = idle_rounds + 1
+            else:
+                idle_rounds = 0
 
         # --- Anything never attempted is NOT_RUN, stated explicitly (R3) ------
         for id in order:
