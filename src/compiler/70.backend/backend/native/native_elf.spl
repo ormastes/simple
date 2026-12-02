@@ -7,7 +7,7 @@ use compiler.mir.mir_data.{MirModule}
 use compiler.backend.native.mach_inst.{MachModule, EncodedFunction}
 use compiler.backend.native.elf_writer.{ElfWriter, ElfSection, ElfSectionKind, ElfEmitterSymbol, ElfSymbolBind, ElfSymbolType, ElfReloc, ElfRelocType, elf_writer_x86_64, elf_writer_aarch64, elf_writer_riscv64, elf_add_section, elf_add_symbol, new_text_section, new_data_section, new_data_section_aligned, new_rodata_section, new_rodata_section_aligned, new_xray_map_section, section_add_reloc, new_func_symbol, new_weak_func_symbol, new_extern_symbol, write_elf64}
 use compiler.backend.native.layout_solver.{solve_layout, LayoutPlan}
-use compiler.backend.native.native_layout.{reorder_by_layout, native_comdat_function_names}
+use compiler.backend.native.native_layout.{reorder_by_layout_with_phase_starts, native_elf_function_padding, native_comdat_function_names}
 use compiler.backend.native.native_section_bytes.{collect_section_bytes, solve_native_data_layout}
 use compiler.backend.native.xray_sled_emit.{XraySledSite, xray_map_section_bytes, xray_map_section_bytes_for}
 use std.common.trace.xray_native_map_format_v1.{XRAY_MAP_ISA_X86_64_V1}
@@ -35,13 +35,9 @@ pub fn emit_elf_x86_64_xray(
 
     # Phase 4a: Generate layout plan and reorder functions
     val layout_plan = solve_layout(mir_module, None)  # nil = no profile data yet
-    val ordered_funcs = reorder_by_layout(encoded_funcs, layout_plan)
-
-    # Track phase boundaries for padding
-    var phase_boundaries: Dict<text, i64> = {}
-    for group in layout_plan.groups:
-        if group.functions.len() > 0:
-            phase_boundaries[group.functions[0].name] = 4096  # 4KB padding
+    val encoded_layout = reorder_by_layout_with_phase_starts(encoded_funcs, layout_plan)
+    val ordered_funcs = encoded_layout.functions
+    val phase_boundaries = encoded_layout.phase_starts
 
     # Combine all function code into a single .text section
     var all_code: [i64] = []
@@ -101,22 +97,10 @@ pub fn emit_elf_x86_64_xray(
 
     # Concatenate function code and track offsets (using layout-ordered functions)
     for func in ordered_funcs:
-        # Check if this function starts a new phase (needs 4KB alignment)
-        if phase_boundaries.has(func.name):
-            val page_size = 4096
-            val current_pos = all_code.len()
-            val remainder = current_pos % page_size
-            if remainder != 0:
-                val padding_needed = page_size - remainder
-                for i in 0..padding_needed:
-                    all_code.push(0xcc)  # int3 padding
-        else:
-            # Regular 16-byte alignment within phase
-            var padding = all_code.len() % 16
-            if padding != 0:
-                padding = 16 - padding
-            for i in 0..padding:
-                all_code.push(0xcc)  # int3 padding
+        # Preserve x86_64 phase and regular alignment plus int3 fill.
+        val padding = native_elf_function_padding(all_code.len(), phase_boundaries.has(func.name), 16)
+        for i in 0..padding:
+            all_code.push(0xcc)  # int3 padding
 
         func_offsets[func.name] = all_code.len()
 
@@ -224,13 +208,9 @@ pub fn emit_elf_aarch64_xray(
 
     # Phase 4a: Generate layout plan and reorder functions
     val layout_plan = solve_layout(mir_module, None)  # nil = no profile data yet
-    val ordered_funcs = reorder_by_layout(encoded_funcs, layout_plan)
-
-    # Track phase boundaries for padding
-    var phase_boundaries: Dict<text, i64> = {}
-    for group in layout_plan.groups:
-        if group.functions.len() > 0:
-            phase_boundaries[group.functions[0].name] = 4096  # 4KB padding
+    val encoded_layout = reorder_by_layout_with_phase_starts(encoded_funcs, layout_plan)
+    val ordered_funcs = encoded_layout.functions
+    val phase_boundaries = encoded_layout.phase_starts
 
     # Combine all function code into a single .text section
     var all_code: [i64] = []
@@ -281,19 +261,8 @@ pub fn emit_elf_aarch64_xray(
 
     # Concatenate function code (AArch64: 4-byte instruction alignment)
     for func in ordered_funcs:
-        # Check for phase boundary (4KB page alignment)
-        if phase_boundaries.contains(func.name):
-            val page_size = phase_boundaries[func.name]
-            val current_offset = all_code.len()
-            val aligned_offset = ((current_offset + page_size - 1) / page_size) * page_size
-            val boundary_padding = aligned_offset - current_offset
-            for i in 0..boundary_padding:
-                all_code.push(0x00)
-
-        # Standard 4-byte instruction alignment
-        var padding = all_code.len() % 4
-        if padding != 0:
-            padding = 4 - padding
+        # Phase alignment is a multiple of the target's 4-byte instruction alignment.
+        val padding = native_elf_function_padding(all_code.len(), phase_boundaries.has(func.name), 4)
         for i in 0..padding:
             all_code.push(0x00)
         func_offsets[func.name] = all_code.len()
@@ -373,13 +342,9 @@ pub fn emit_elf_riscv64(
 
     # Phase 4a: Generate layout plan and reorder functions
     val layout_plan = solve_layout(mir_module, None)  # nil = no profile data yet
-    val ordered_funcs = reorder_by_layout(encoded_funcs, layout_plan)
-
-    # Track phase boundaries for padding
-    var phase_boundaries: Dict<text, i64> = {}
-    for group in layout_plan.groups:
-        if group.functions.len() > 0:
-            phase_boundaries[group.functions[0].name] = 4096  # 4KB padding
+    val encoded_layout = reorder_by_layout_with_phase_starts(encoded_funcs, layout_plan)
+    val ordered_funcs = encoded_layout.functions
+    val phase_boundaries = encoded_layout.phase_starts
 
     # Combine all function code into a single .text section
     var all_code: [i64] = []
@@ -440,19 +405,8 @@ pub fn emit_elf_riscv64(
 
     # Concatenate function code (RISC-V: 4-byte instruction alignment)
     for func in ordered_funcs:
-        # Check for phase boundary (4KB page alignment)
-        if phase_boundaries.contains(func.name):
-            val page_size = phase_boundaries[func.name]
-            val current_offset = all_code.len()
-            val aligned_offset = ((current_offset + page_size - 1) / page_size) * page_size
-            val boundary_padding = aligned_offset - current_offset
-            for i in 0..boundary_padding:
-                all_code.push(0x00)
-
-        # Standard 4-byte instruction alignment
-        var padding = all_code.len() % 4
-        if padding != 0:
-            padding = 4 - padding
+        # Phase alignment is a multiple of the target's 4-byte instruction alignment.
+        val padding = native_elf_function_padding(all_code.len(), phase_boundaries.has(func.name), 4)
         for i in 0..padding:
             all_code.push(0x00)
         func_offsets[func.name] = all_code.len()
