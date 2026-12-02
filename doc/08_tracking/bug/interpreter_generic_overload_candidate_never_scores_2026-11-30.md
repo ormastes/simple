@@ -648,3 +648,45 @@ only its statics are keyed by owner.
   - Statics added by an `impl` of a class whose static key moved.
   - Block-scoped enums (`node_exec.rs`, `block_execution.rs`); no probe
     reaches them.
+- Tests: `tests/interpreter_enum_static_flattened_lane.rs` (12). Each test runs
+  its case on both lanes and asserts `(flattened, runtime-import)`.
+  - Before the fix, 8 of 12 failed:
+    - `generic_enum_loaded_first_is_imported`: `(Ok(2), Ok(0))`.
+    - The four impl-first cases: `(Ok(0), Ok(2))`, `(Ok(2), Ok(1))`, `(Ok(1), Ok(2))` and `(Ok(0), Ok(1))`.
+    - Three class/enum cases: `(Ok(1), Ok(1))`.
+  - The other 4 passed before and guard behaviour without discriminating.
+  - After the fix, 12/12 pass.
+  - Also green (`--test-threads=1`): `interpreter_enum_static_owner_key` 6/6,
+    `interpreter_imported_enum_static_overload` 3/3,
+    `interpreter_dup_class_static_mangled_call` 7/7,
+    `interpreter_generic_fn_class_arg` 31/31, `call_arg_single_evaluation` 13/13,
+    `generic_overload_compiled_lane` 13/13, `same_name_class_owner_identity` 16/16,
+    `same_name_fn_binding` 3/3, `class_identity_kind_propagation` 32/32,
+    `enum_variant_arity` 11/11, `flatten_facade_reexport_owner_binding` 4/4,
+    `flatten_single_symbol_reexport` 4/4,
+    `interpreter_imported_global_same_name_shadow` 3/3,
+    `interpreter_private_fn_cross_module_collision` 6/6,
+    `interpreter_same_name_type_regressions` 2/2.
+  - Pre-existing failures, unrelated to this change:
+    - `interpreter_flattened_module_globals`: 4 failures, identical on the
+      untouched release source.
+    - `interpreter_group_import_module_name_collision::path_derived_main_namespace_remains_suppressed`:
+      a private-fn visibility error. Its fixture declares no enum or class, and
+      it was not re-run on the base source.
+- Seed `C:/dev/keep/seeds/simple-local-20261203-enumflat.exe` (bootstrap
+  profile, built at `c8dd36ccbed`, sha256 prefix be00abb32bf39646). Probes are
+  in `C:/dev/lanes/enum-flat-probes/src/pkg`; columns are enumkey (before) and
+  enumflat (after):
+  - `main2`: `dot5=2 dots=10 mg5=2 mgs=10` before, `dot5=2 dots=1 mg5=2 mgs=1` after.
+  - `main4`: `a=10 b=10 c=2` before, `a=1 b=1 c=2` after.
+  - `main5` (generic `Opt` imported, impl-first concrete loaded second):
+    `20 10 20 10` before, `2 1 2 1` after.
+  - `main7` (enum imported, class loaded second): `mg5=20 dot5=30` before,
+    `mg5=20 dot5=20` after.
+  - `main1`, `main3`, `main6` and `main8` are unchanged and correct.
+  - The JIT still demotes every probe (unresolved `Opt__make`), as before.
+- No HIR/MIR file is touched, so the native-build smoke was not rerun.
+- p7 MIR probe (interpreter lane, cwd = this worktree, 3 interleaved runs, CPU):
+  - enumkey: 32.9, 34.2, 31.5 s (mean 32.9).
+  - enumflat: 31.6, 34.5, 32.0 s (mean 32.7).
+  - `mir_hash=483848787` on all runs; RSS about 1345 MB on both. Parity.
