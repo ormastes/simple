@@ -300,7 +300,24 @@ fn bootstrap_hosted_native_all_runtime(
     runtime_path: Option<&Path>,
     native_all_name: &str,
     temp_dir: &Path,
-) -> Option<PathBuf> {
+) -> Result<Option<PathBuf>, String> {
+    let runtime_source_root = find_core_c_runtime_source_root();
+    bootstrap_hosted_native_all_runtime_with(
+        runtime_path,
+        native_all_name,
+        temp_dir,
+        std::ffi::OsStr::new("cargo"),
+        runtime_source_root.as_deref(),
+    )
+}
+
+fn bootstrap_hosted_native_all_runtime_with(
+    runtime_path: Option<&Path>,
+    native_all_name: &str,
+    temp_dir: &Path,
+    cargo_program: &std::ffi::OsStr,
+    runtime_source_root: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
     fn usable(path: PathBuf) -> Option<PathBuf> {
         // Provider-only supplements can be nonempty archives too. Admitting one
         // here bypasses the complete runtime and leaves the entire core ABI
@@ -331,12 +348,34 @@ fn bootstrap_hosted_native_all_runtime(
     for root in &roots {
         for dir in runtime_authority_search_dirs(root) {
             if let Some(found) = usable(dir.join(native_all_name)) {
-                return Some(found);
+                return Ok(Some(found));
             }
         }
     }
 
-    build_bootstrap_hosted_native_all_archive(native_all_name, temp_dir).and_then(usable)
+    let build_result = build_bootstrap_hosted_native_all_archive_with(
+        cargo_program,
+        runtime_source_root,
+        native_all_name,
+        temp_dir,
+    )
+    .and_then(|built| {
+        usable(built.clone()).ok_or_else(|| {
+            format!(
+                "hosted `cargo build --release -p simple-native-all` produced `{}`, \
+                 but the archive is missing required runtime owner symbols \
+                 (`rt_native_build` / core runtime owners); refusing to fall back to \
+                 core-c-bootstrap (which would link Cranelift trap stubs such as \
+                 `spl_cranelift_new_aot_module_config_v2`).",
+                built.display()
+            )
+        })
+    });
+    resolve_bootstrap_native_all_build_result(
+        build_result,
+        std::env::var("SIMPLE_NO_STUB_FALLBACK").as_deref() == Ok("1"),
+        std::env::var("SIMPLE_ALLOW_BOOTSTRAP_CORE_C_FALLBACK").as_deref() == Ok("1"),
+    )
 }
 
 pub(super) fn bootstrap_native_all_has_runtime_owners(symbols: &std::collections::HashSet<String>) -> bool {
@@ -349,22 +388,69 @@ pub(super) fn bootstrap_native_all_has_runtime_owners(symbols: &std::collections
 /// archive from the crate that defines `rt_native_build`, into a build dir of
 /// our own. Mirrors `build_core_c_runtime_library`'s "provision it yourself"
 /// contract for the core lane, one level up.
-fn build_bootstrap_hosted_native_all_archive(native_all_name: &str, temp_dir: &Path) -> Option<PathBuf> {
-    let repo_root = find_core_c_runtime_source_root()?.parent()?.parent()?.to_path_buf();
+#[allow(dead_code)]
+fn build_bootstrap_hosted_native_all_archive(native_all_name: &str, temp_dir: &Path) -> Result<PathBuf, String> {
+    let runtime_source_root = find_core_c_runtime_source_root();
+    build_bootstrap_hosted_native_all_archive_with(
+        std::ffi::OsStr::new("cargo"),
+        runtime_source_root.as_deref(),
+        native_all_name,
+        temp_dir,
+    )
+}
+
+fn build_bootstrap_hosted_native_all_archive_with(
+    cargo_program: &std::ffi::OsStr,
+    runtime_source_root: Option<&Path>,
+    native_all_name: &str,
+    temp_dir: &Path,
+) -> Result<PathBuf, String> {
+    let repo_root = runtime_source_root
+        .and_then(|root| root.parent())
+        .and_then(|src_dir| src_dir.parent())
+        .ok_or_else(|| {
+            format!(
+                "cannot locate repository root to run `cargo build --release -p simple-native-all` \
+                 for `{native_all_name}`; refusing to fall back to core-c-bootstrap (which would link \
+                 Cranelift trap stubs such as `spl_cranelift_new_aot_module_config_v2`). \
+                 Pass a directory containing `{native_all_name}` via --runtime-path or SIMPLE_RUNTIME_PATH."
+            )
+        })?;
     let manifest = repo_root.join("src").join("compiler_rust").join("Cargo.toml");
     if !manifest.is_file() {
-        return None;
+        return Err(format!(
+            "cannot run `cargo build --release -p simple-native-all` because manifest `{}` does not exist; \
+             refusing to fall back to core-c-bootstrap (which would link Cranelift trap stubs such as \
+             `spl_cranelift_new_aot_module_config_v2`). Pass a directory containing `{native_all_name}` \
+             via --runtime-path or SIMPLE_RUNTIME_PATH.",
+            manifest.display()
+        ));
     }
     let target_dir = temp_dir.join("hosted_native_all");
     // Preserve caller-relative cache paths when changing only the child's cwd.
     let target_dir = if target_dir.is_absolute() {
         target_dir
     } else {
-        std::env::current_dir().ok()?.join(target_dir)
+        std::env::current_dir()
+            .map_err(|err| {
+                format!(
+                    "cannot resolve current working directory for hosted `cargo build --release -p simple-native-all` \
+                     target dir `{}`: {err}; refusing to fall back to core-c-bootstrap (which would link \
+                     Cranelift trap stubs such as `spl_cranelift_new_aot_module_config_v2`).",
+                    target_dir.display()
+                )
+            })?
+            .join(target_dir)
     };
-    let status = std::process::Command::new("cargo")
+    let manifest_dir = manifest.parent().ok_or_else(|| {
+        format!(
+            "hosted `simple-native-all` manifest `{}` has no parent directory",
+            manifest.display()
+        )
+    })?;
+    let status = std::process::Command::new(cargo_program)
         // --manifest-path does not change Cargo's .cargo/config.toml discovery root.
-        .current_dir(manifest.parent()?)
+        .current_dir(manifest_dir)
         .arg("build")
         .arg("--release")
         .arg("--manifest-path")
@@ -373,15 +459,77 @@ fn build_bootstrap_hosted_native_all_archive(native_all_name: &str, temp_dir: &P
         .arg("simple-native-all")
         .env("CARGO_TARGET_DIR", &target_dir)
         .status()
-        .ok()?;
-    if !status.success() {
-        return None;
+        .map_err(|err| {
+            format!(
+                "failed to spawn `cargo build --release -p simple-native-all` (program `{}`) \
+                 for manifest `{}` in target dir `{}`: {err}; refusing to fall back to \
+                 core-c-bootstrap (which would link Cranelift trap stubs such as \
+                 `spl_cranelift_new_aot_module_config_v2`).",
+                Path::new(cargo_program).display(),
+                manifest.display(),
+                target_dir.display()
+            )
+        })?;
+    if let Some(message) = hosted_native_all_cargo_failure(status.success(), status.code(), &target_dir) {
+        return Err(message);
     }
     let built = target_dir.join("release").join(native_all_name);
     if built.is_file() {
-        Some(built)
+        Ok(built)
     } else {
-        None
+        Err(format!(
+            "hosted `cargo build --release -p simple-native-all` exited 0 in `{}` \
+             but did not produce expected archive `{}`; refusing to fall back to \
+             core-c-bootstrap (which would link Cranelift trap stubs such as \
+             `spl_cranelift_new_aot_module_config_v2`).",
+            target_dir.display(),
+            built.display()
+        ))
+    }
+}
+
+/// Fail-closed diagnosis for the last-resort hosted `simple-native-all` build.
+///
+/// A failed cargo build used to be swallowed (`None`), letting native-build fall
+/// through to the core-c-bootstrap lane and link Cranelift trap stubs
+/// (`spl_cranelift_new_aot_module_config_v2`) while the log still ended
+/// "0 failed".
+fn hosted_native_all_cargo_failure(success: bool, code: Option<i32>, target_dir: &Path) -> Option<String> {
+    if success {
+        return None;
+    }
+    let code = code.map_or_else(|| "terminated by signal".to_string(), |c| format!("exit code {c}"));
+    Some(format!(
+        "hosted `cargo build --release -p simple-native-all` failed ({code}) in `{}`; \
+         refusing to fall back to core-c-bootstrap, which would link Cranelift trap stubs \
+         (`spl_cranelift_new_aot_module_config_v2`). Fix the cargo error above, or pre-build \
+         `simple-native-all` in a short target dir and pass its release dir via --runtime-path \
+         or SIMPLE_RUNTIME_PATH.",
+        target_dir.display()
+    ))
+}
+
+fn resolve_bootstrap_native_all_build_result(
+    build_result: Result<PathBuf, String>,
+    no_stub_fallback: bool,
+    allow_core_c_fallback: bool,
+) -> Result<Option<PathBuf>, String> {
+    match build_result {
+        Ok(path) => Ok(Some(path)),
+        Err(err) if !no_stub_fallback && allow_core_c_fallback => {
+            eprintln!(
+                "WARNING: {err}\n\
+                 WARNING: SIMPLE_ALLOW_BOOTSTRAP_CORE_C_FALLBACK=1 is set (and SIMPLE_NO_STUB_FALLBACK!=1); \
+                 explicitly falling back to core-c-bootstrap for bootstrap_main, which links \
+                 Cranelift trap stubs (spl_cranelift_new_aot_module_config_v2 / \
+                 runtime_cranelift_bridge_stub.c)."
+            );
+            Ok(None)
+        }
+        Err(err) if no_stub_fallback && allow_core_c_fallback => Err(format!(
+            "{err} (SIMPLE_NO_STUB_FALLBACK=1 forbids SIMPLE_ALLOW_BOOTSTRAP_CORE_C_FALLBACK=1)"
+        )),
+        Err(err) => Err(err),
     }
 }
 
@@ -717,7 +865,7 @@ impl NativeProjectBuilder {
 
         if is_bootstrap_main_entry(&self.entry_file) {
             if let Some(native_all) =
-                bootstrap_hosted_native_all_runtime(self.config.runtime_path.as_deref(), native_all_name, temp_dir)
+                bootstrap_hosted_native_all_runtime(self.config.runtime_path.as_deref(), native_all_name, temp_dir)?
             {
                 return Ok(Some((native_all, true)));
             }
@@ -985,5 +1133,177 @@ mod tests {
         text.push_str("status=frozen\n");
         std::fs::write(path, text).unwrap();
         assert!(admitted_bootstrap_tools_authority(root.path(), &compiler, "libsimple_native_all.a").is_err());
+    }
+
+    #[test]
+    fn hosted_native_all_cargo_failure_fails_closed() {
+        let dir = Path::new("target-dir");
+        assert!(hosted_native_all_cargo_failure(true, Some(0), dir).is_none());
+        let message = hosted_native_all_cargo_failure(false, Some(101), dir)
+            .expect("failed cargo build must return an error");
+        assert!(message.contains("simple-native-all"));
+        assert!(message.contains("exit code 101"));
+        assert!(message.contains("spl_cranelift_new_aot_module_config_v2"));
+        assert!(message.contains("core-c-bootstrap"));
+        let signal = hosted_native_all_cargo_failure(false, None, dir)
+            .expect("signal termination must return an error");
+        assert!(signal.contains("terminated by signal"));
+    }
+
+    #[test]
+    fn build_bootstrap_hosted_native_all_archive_fails_closed_on_spawn_and_nonzero_exit() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime_root = temp.path().join("src").join("runtime");
+        let manifest_dir = temp.path().join("src").join("compiler_rust");
+        std::fs::create_dir_all(&runtime_root).unwrap();
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        std::fs::write(manifest_dir.join("Cargo.toml"), "[package]\nname = \"dummy\"\nversion = \"0.1.0\"\n")
+            .unwrap();
+        let out_temp = temp.path().join("build-temp");
+        std::fs::create_dir_all(&out_temp).unwrap();
+
+        let missing_cargo = temp.path().join("definitely-missing-cargo-binary");
+        let spawn_err = build_bootstrap_hosted_native_all_archive_with(
+            missing_cargo.as_os_str(),
+            Some(&runtime_root),
+            "libsimple_native_all.a",
+            &out_temp,
+        )
+        .unwrap_err();
+        assert!(spawn_err.contains("failed to spawn"), "{spawn_err}");
+        assert!(spawn_err.contains("simple-native-all"), "{spawn_err}");
+        assert!(spawn_err.contains("spl_cranelift_new_aot_module_config_v2"), "{spawn_err}");
+
+        // `rustc` is present in the cargo test environment and immediately exits
+        // nonzero when handed cargo's `build --release ...` arguments.
+        let exit_err = build_bootstrap_hosted_native_all_archive_with(
+            std::ffi::OsStr::new("rustc"),
+            Some(&runtime_root),
+            "libsimple_native_all.a",
+            &out_temp,
+        )
+        .unwrap_err();
+        assert!(exit_err.contains("simple-native-all"), "{exit_err}");
+        assert!(exit_err.contains("failed (exit code"), "{exit_err}");
+        assert!(exit_err.contains("hosted_native_all"), "{exit_err}");
+        assert!(exit_err.contains("spl_cranelift_new_aot_module_config_v2"), "{exit_err}");
+
+        let missing_root_err = build_bootstrap_hosted_native_all_archive_with(
+            std::ffi::OsStr::new("cargo"),
+            None,
+            "libsimple_native_all.a",
+            &out_temp,
+        )
+        .unwrap_err();
+        assert!(missing_root_err.contains("simple-native-all"), "{missing_root_err}");
+    }
+
+    #[test]
+    fn bootstrap_native_all_fallback_respects_no_stub_fallback_and_explicit_opt_in() {
+        let _guard = crate::pipeline::execution::runtime_bundle_env_lock_for_tests()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let old_runtime_path = std::env::var_os("SIMPLE_RUNTIME_PATH");
+        let old_no_stub = std::env::var_os("SIMPLE_NO_STUB_FALLBACK");
+        let old_allow_core_c = std::env::var_os("SIMPLE_ALLOW_BOOTSTRAP_CORE_C_FALLBACK");
+
+        let ok_path = PathBuf::from("libsimple_native_all.a");
+        assert_eq!(
+            resolve_bootstrap_native_all_build_result(Ok(ok_path.clone()), true, false).unwrap(),
+            Some(ok_path)
+        );
+        // Default fails closed even when SIMPLE_NO_STUB_FALLBACK is unset.
+        let err_default = resolve_bootstrap_native_all_build_result(
+            Err("cargo failed".to_string()),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(err_default.contains("cargo failed"), "{err_default}");
+
+        // SIMPLE_NO_STUB_FALLBACK=1 must reject even when explicit opt-in is set.
+        let err_strict = resolve_bootstrap_native_all_build_result(
+            Err("cargo failed".to_string()),
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(err_strict.contains("SIMPLE_NO_STUB_FALLBACK=1"), "{err_strict}");
+
+        // Explicit opt-in without SIMPLE_NO_STUB_FALLBACK=1 allows core-c fallback.
+        assert_eq!(
+            resolve_bootstrap_native_all_build_result(Err("cargo failed".to_string()), false, true).unwrap(),
+            None
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime_root = temp.path().join("src").join("runtime");
+        let manifest_dir = temp.path().join("src").join("compiler_rust");
+        std::fs::create_dir_all(&runtime_root).unwrap();
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        std::fs::write(manifest_dir.join("Cargo.toml"), "[package]\nname = \"dummy\"\nversion = \"0.1.0\"\n")
+            .unwrap();
+        let empty_runtime_path = temp.path().join("empty-runtime");
+        let out_temp = temp.path().join("build-temp");
+        std::fs::create_dir_all(&empty_runtime_path).unwrap();
+        std::fs::create_dir_all(&out_temp).unwrap();
+
+        unsafe {
+            std::env::remove_var("SIMPLE_RUNTIME_PATH");
+            std::env::remove_var("SIMPLE_NO_STUB_FALLBACK");
+            std::env::remove_var("SIMPLE_ALLOW_BOOTSTRAP_CORE_C_FALLBACK");
+        }
+        let default_err = bootstrap_hosted_native_all_runtime_with(
+            Some(&empty_runtime_path),
+            "libsimple_native_all.a",
+            &out_temp,
+            std::ffi::OsStr::new("rustc"),
+            Some(&runtime_root),
+        )
+        .unwrap_err();
+        assert!(default_err.contains("simple-native-all"), "{default_err}");
+
+        unsafe {
+            std::env::set_var("SIMPLE_NO_STUB_FALLBACK", "1");
+            std::env::set_var("SIMPLE_ALLOW_BOOTSTRAP_CORE_C_FALLBACK", "1");
+        }
+        let strict_err = bootstrap_hosted_native_all_runtime_with(
+            Some(&empty_runtime_path),
+            "libsimple_native_all.a",
+            &out_temp,
+            std::ffi::OsStr::new("rustc"),
+            Some(&runtime_root),
+        )
+        .unwrap_err();
+        assert!(strict_err.contains("SIMPLE_NO_STUB_FALLBACK=1"), "{strict_err}");
+
+        unsafe {
+            std::env::remove_var("SIMPLE_NO_STUB_FALLBACK");
+            std::env::set_var("SIMPLE_ALLOW_BOOTSTRAP_CORE_C_FALLBACK", "1");
+        }
+        assert_eq!(
+            bootstrap_hosted_native_all_runtime_with(
+                Some(&empty_runtime_path),
+                "libsimple_native_all.a",
+                &out_temp,
+                std::ffi::OsStr::new("rustc"),
+                Some(&runtime_root),
+            )
+            .unwrap(),
+            None
+        );
+
+        match old_runtime_path {
+            Some(v) => unsafe { std::env::set_var("SIMPLE_RUNTIME_PATH", v) },
+            None => unsafe { std::env::remove_var("SIMPLE_RUNTIME_PATH") },
+        }
+        match old_no_stub {
+            Some(v) => unsafe { std::env::set_var("SIMPLE_NO_STUB_FALLBACK", v) },
+            None => unsafe { std::env::remove_var("SIMPLE_NO_STUB_FALLBACK") },
+        }
+        match old_allow_core_c {
+            Some(v) => unsafe { std::env::set_var("SIMPLE_ALLOW_BOOTSTRAP_CORE_C_FALLBACK", v) },
+            None => unsafe { std::env::remove_var("SIMPLE_ALLOW_BOOTSTRAP_CORE_C_FALLBACK") },
+        }
     }
 }
