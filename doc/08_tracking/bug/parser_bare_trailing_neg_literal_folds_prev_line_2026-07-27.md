@@ -27,3 +27,24 @@ Lexer/parser newline handling: a leading `-` at statement position after a
 complete statement must start a new expression statement, or at minimum warn.
 Add regression fixture with the exact repro above. Fix in both compilers
 (seed + `src/compiler/` parser).
+
+## Re-hit 2026-12-03 (still open)
+Hit again while adding `_io_rt_arity` in
+`src/compiler/70.backend/backend/interpreter_run_abi.spl`. The seed
+(`bin/local/simple`, sha256 `a02ac5abb6f2b5db…`) rejected the self-hosted
+interpreter with `nil is forbidden by the non-optional return contract of
+'_io_rt_arity'`. It reproduces after a `val` line too, not only after an
+inline `if`. Under `run`, both forms dump core:
+
+```
+fn f(n: i64) -> i64:
+    if n == 1: return 2
+    -1
+
+fn g(n: i64) -> i64:
+    val x = n
+    -1
+```
+
+Block-form `if`, `return -1` and `0 - 1` all print `-1`. Worked around with
+`return -1`.

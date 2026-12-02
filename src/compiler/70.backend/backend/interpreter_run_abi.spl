@@ -13,7 +13,7 @@ use std.nogc_sync_mut.sffi.platform.{package_host_evidence_raw, platform_name_ra
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_walk_native}
 use std.nogc_sync_mut.io.file_ops.{StagedFileMode, file_apply_staged_mode_under_root,
     file_read_regular_no_follow_bounded_bytes, _read_no_follow_failure_code}
-use std.nogc_sync_mut.io.process_ops.{process_run_bounded, _process_run_timeout_raw}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, _process_run_timeout_raw, _process_is_running_raw, _process_kill_raw}
 use std.nogc_sync_mut.sosix.secure_temp_dir.{
     sosix_secure_temp_dir_set_parent, sosix_secure_temp_dir_set_prefix,
     sosix_secure_temp_dir_make}
@@ -24,6 +24,15 @@ use std.nogc_sync_mut.io.process_governor.{
 use std.nogc_sync_mut.sffi.math.{random_i64_raw}
 use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure, time_sample_monotonic_nanos_or_failure, time_now_micros}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid_checked}
+use std.nogc_sync_mut.sffi.io.{file_size as sffi_io_file_size, file_delete as sffi_io_file_delete,
+    file_copy as sffi_io_file_copy, file_move as sffi_io_file_move, file_hash_sha256 as sffi_io_file_hash_sha256,
+    dir_exists as sffi_io_dir_exists, dir_list_nullable as sffi_io_dir_list_nullable,
+    dir_create as sffi_io_dir_create, dir_create_all as sffi_io_dir_create_all,
+    dir_remove as sffi_io_dir_remove, dir_remove_all as sffi_io_dir_remove_all}
+use std.nogc_sync_mut.io_runtime.{rename_path as io_rename_path, thread_sleep as io_thread_sleep,
+    time_now_monotonic_ms as io_time_now_monotonic_ms, shell_exec as io_shell_exec, hash_text as io_hash_text}
+use std.nogc_sync_mut.sffi.env.{env_cwd_nullable_raw}
+use std.nogc_sync_mut.sffi.system_env_core.{env_get_i64 as sffi_env_get_i64}
 use std.common.crypto.crc32.{crc32}
 use std.nogc_sync_mut.simd.{has_avx2, has_sse, has_neon, has_rvv}
 use std.common.hash.xxh3.{xxh3_128_hex}
@@ -592,6 +601,83 @@ fn interpreter_fs_env_abi(name: text, args: [Value]) -> Result<Value, BackendErr
             case _: return Some(Err(BackendError.type_error("rt_env_set requires string key", None)))
     None
 
+# io_runtime externs (file/dir/env/time/process) had no arm, so each ran its
+# empty body and read as nil; the failure surfaced one call later as a type
+# error (unbound extern census, p4_interpreter_orchestrator_rows bug doc).
+# Each arm passes through to the compiled std raw facade for the same runtime
+# symbol: no path rewriting, no new runtime code. Not bound here: rt_exit
+# (would end the interpreter host); rt_file_is_char_device, rt_process_run and
+# rt_process_spawn_async_value (no public raw facade: the public wrappers
+# re-resolve the tool and rewrite the path, so they are not a pass-through).
+fn _io_rt_arity(name: text) -> i64:
+    if name == "rt_time_now_monotonic_ms" or name == "rt_env_cwd": return 0
+    if name == "rt_file_size" or name == "rt_file_delete" or name == "rt_file_hash_sha256": return 1
+    if name == "rt_dir_exists" or name == "rt_dir_list" or name == "rt_dir_create_all" or name == "rt_dir_remove_all": return 1
+    if name == "rt_thread_sleep" or name == "rt_hash_text" or name == "rt_shell_exec": return 1
+    if name == "rt_process_is_running" or name == "rt_process_kill": return 1
+    if name == "rt_file_copy" or name == "rt_file_move" or name == "rt_file_rename": return 2
+    if name == "rt_dir_create" or name == "rt_dir_remove" or name == "rt_env_get_i64": return 2
+    # A bare trailing `-1` here folds into the line above
+    # (parser_bare_trailing_neg_literal_folds_prev_line_2026-07-27).
+    return -1
+
+fn _io_rt_text(name: text, args: [Value], i: i64) -> Result<text, BackendError>:
+    match args[i]:
+        case Value.String(s): Ok(s)
+        case _: Err(BackendError.type_error(name + " argument " + (i + 1).to_text() + " must be text", None))
+
+fn _io_rt_int(name: text, args: [Value], i: i64) -> Result<i64, BackendError>:
+    match args[i]:
+        case Value.Int(n): Ok(n)
+        case _: Err(BackendError.type_error(name + " argument " + (i + 1).to_text() + " must be integer", None))
+
+fn _io_rt_bool(name: text, args: [Value], i: i64) -> Result<bool, BackendError>:
+    match args[i]:
+        case Value.Bool(b): Ok(b)
+        case _: Err(BackendError.type_error(name + " argument " + (i + 1).to_text() + " must be bool", None))
+
+fn _io_rt_opt_text(v: text?) -> Value:
+    if v.is_none(): return backend_value_option_v1(None)
+    backend_value_option_v1(Some(Value.String(v.unwrap())))
+
+fn _io_rt_call(name: text, args: [Value]) -> Result<Value, BackendError>:
+    if name == "rt_time_now_monotonic_ms": return Ok(Value.Int(io_time_now_monotonic_ms()))
+    if name == "rt_env_cwd": return Ok(_io_rt_opt_text(env_cwd_nullable_raw()))
+    if name == "rt_thread_sleep":
+        io_thread_sleep(_io_rt_int(name, args, 0)?)
+        return Ok(Value.Nil)
+    if name == "rt_process_is_running": return Ok(Value.Bool(_process_is_running_raw(_io_rt_int(name, args, 0)?)))
+    if name == "rt_process_kill": return Ok(Value.Bool(_process_kill_raw(_io_rt_int(name, args, 0)?)))
+    val a = _io_rt_text(name, args, 0)?
+    if name == "rt_file_size": return Ok(Value.Int(sffi_io_file_size(a)))
+    if name == "rt_file_delete": return Ok(Value.Bool(sffi_io_file_delete(a)))
+    if name == "rt_file_hash_sha256": return Ok(_io_rt_opt_text(sffi_io_file_hash_sha256(a)))
+    if name == "rt_dir_exists": return Ok(Value.Bool(sffi_io_dir_exists(a)))
+    if name == "rt_dir_create_all": return Ok(Value.Bool(sffi_io_dir_create_all(a)))
+    if name == "rt_dir_remove_all": return Ok(Value.Bool(sffi_io_dir_remove_all(a)))
+    if name == "rt_hash_text": return Ok(Value.Int(io_hash_text(a)))
+    if name == "rt_shell_exec": return Ok(Value.String(io_shell_exec(a)))
+    if name == "rt_dir_list":
+        val listed = sffi_io_dir_list_nullable(a)
+        if listed.is_none(): return Ok(backend_value_option_v1(None))
+        var items: [Value] = []
+        for entry in listed.unwrap(): items.push(Value.String(entry))
+        return Ok(backend_value_option_v1(Some(backend_value_array_v1(items))))
+    if name == "rt_dir_create": return Ok(Value.Bool(sffi_io_dir_create(a, _io_rt_bool(name, args, 1)?)))
+    if name == "rt_dir_remove": return Ok(Value.Bool(sffi_io_dir_remove(a, _io_rt_bool(name, args, 1)?)))
+    if name == "rt_env_get_i64": return Ok(Value.Int(sffi_env_get_i64(a, _io_rt_int(name, args, 1)?)))
+    val b = _io_rt_text(name, args, 1)?
+    if name == "rt_file_copy": return Ok(Value.Bool(sffi_io_file_copy(a, b)))
+    if name == "rt_file_move": return Ok(Value.Bool(sffi_io_file_move(a, b)))
+    Ok(Value.Bool(io_rename_path(a, b)))
+
+fn interpreter_io_runtime_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    val arity = _io_rt_arity(name)
+    if arity < 0: return None
+    if args.len() != arity:
+        return Some(Err(BackendError.runtime_error(name + " takes " + arity.to_text() + " argument(s)", None)))
+    Some(_io_rt_call(name, args))
+
 fn interpreter_cuda_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
     """Mirror runtime_dynload.c unavailable CUDA sentinels when no CUDA provider is loaded."""
     if not name.starts_with("rt_cuda_"):
@@ -665,6 +751,8 @@ fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], p
     if not external: return None
     if val fs_env_res = interpreter_fs_env_abi(name, args):
         return Some(fs_env_res)
+    if val io_rt_res = interpreter_io_runtime_abi(name, args):
+        return Some(io_rt_res)
     if val simd_vec_res = interpreter_simd_vec_abi(name, args):
         return Some(simd_vec_res)
     if val cuda_res = interpreter_cuda_abi(name, args):
