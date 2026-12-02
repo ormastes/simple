@@ -1,0 +1,175 @@
+# @cover test/03_system/app/compiler/feature/fixtures/checked_array_loop.spl 80%
+# @req REQ-SSPEC-COMPILER
+# codex-system-test
+"""# Native checked-array loop acceptance
+
+Run the independently built native artifact for the selected target/backend.
+Missing or ambiguous evidence fails preflight. The checked error case must
+abort without printing a successfully loaded array element.
+"""
+use std.spec.*
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_hash_sha256, file_read}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, process_run_bounded_bytes}
+use app.compiler_perf.minimal_native_compile_perf.{minimal_compile_admission_decision}
+
+val FIXTURE = "test/03_system/app/compiler/feature/fixtures/checked_array_loop.spl"
+
+fn receipt_field_matches(receipt: text, key: text, value: text) -> bool:
+    var count = 0
+    var matched = false
+    for line in receipt.split("\n"):
+        val trimmed = line.trim()
+        if trimmed.starts_with(key + "="):
+            count += 1
+            matched = trimmed == key + "=" + value
+    count == 1 and matched
+
+fn checked_array_receipt_matches(receipt: text, compiler_sha: text, fixture_sha: text,
+                                  artifact_path: text, artifact_sha: text,
+                                  backend: text, target: text) -> bool:
+    compiler_sha.len() == 64 and fixture_sha.len() == 64 and artifact_sha.len() == 64 and
+        (backend == "llvm" or backend == "cranelift") and target != "" and artifact_path != "" and
+        receipt_field_matches(receipt, "schema", "compiler-checked-array-build-v1") and
+        receipt_field_matches(receipt, "compiler_sha256", compiler_sha) and
+        receipt_field_matches(receipt, "fixture_path", FIXTURE) and
+        receipt_field_matches(receipt, "fixture_sha256", fixture_sha) and
+        receipt_field_matches(receipt, "artifact_path", artifact_path) and
+        receipt_field_matches(receipt, "artifact_sha256", artifact_sha) and
+        receipt_field_matches(receipt, "backend", backend) and
+        receipt_field_matches(receipt, "target", target) and
+        receipt_field_matches(receipt, "native_build_exit", "0")
+
+fn checked_array_fixture() -> text:
+    val root = env_get("SIMPLE_CHECKED_ARRAY_BIN_DIR")
+    if root == "":
+        fail("MissingEvidence: SIMPLE_CHECKED_ARRAY_BIN_DIR unset")
+        return ""
+    val plain = root + "/checked_array_loop"
+    val exe = plain + ".exe"
+    if file_exists(plain) == file_exists(exe):
+        fail("MissingOrAmbiguousEvidence: expected exactly one checked_array_loop artifact")
+        return ""
+    val artifact = if file_exists(plain): plain else: exe
+    val compiler = env_get("SIMPLE_CHECKED_ARRAY_COMPILER")
+    val expected_compiler_sha = env_get("SIMPLE_CHECKED_ARRAY_COMPILER_SHA256")
+    val admission = env_get("SIMPLE_CHECKED_ARRAY_ADMISSION_RECEIPT")
+    val build_receipt = env_get("SIMPLE_CHECKED_ARRAY_BUILD_RECEIPT")
+    val backend = env_get("SIMPLE_CHECKED_ARRAY_BACKEND")
+    val target = env_get("SIMPLE_CHECKED_ARRAY_TARGET")
+    if not file_exists(compiler) or not file_exists(admission) or not file_exists(build_receipt):
+        fail("MissingEvidence: compiler or admission/build receipt absent")
+        return ""
+    val compiler_sha = file_hash_sha256(compiler)
+    val fixture_sha = file_hash_sha256(FIXTURE)
+    val artifact_sha = file_hash_sha256(artifact)
+    if compiler_sha.is_none() or fixture_sha.is_none() or artifact_sha.is_none():
+        fail("MissingEvidence: compiler, fixture or artifact digest unreadable")
+        return ""
+    val (version, _, version_exit) = process_run_bounded(compiler, ["--version"], 10000, 65536)
+    if version_exit != 0:
+        fail("MissingEvidence: compiler version probe failed")
+        return ""
+    val decision = minimal_compile_admission_decision(compiler, expected_compiler_sha,
+        compiler_sha.unwrap(), version, file_read(admission))
+    if not decision.accepted:
+        fail("UnadmittedCompiler: " + decision.reason)
+        return ""
+    if not checked_array_receipt_matches(file_read(build_receipt), compiler_sha.unwrap(),
+            fixture_sha.unwrap(), artifact, artifact_sha.unwrap(), backend, target):
+        fail("StaleEvidence: checked-array build receipt identity mismatch")
+        return ""
+    artifact
+
+fn expect_array_run(path: text, args: [text], expected: text):
+    if path == "":
+        return
+    val (out, err, status) = process_run_bounded_bytes(path, args, 10000, 65536)
+    expect(status).to_equal(0)
+    expect(out).to_equal(expected.bytes())
+    expect(err).to_equal("".bytes())
+
+fn contains_bytes(haystack: [u8], needle: [u8]) -> bool:
+    if needle.len() == 0 or haystack.len() < needle.len():
+        return false
+    var start = 0
+    while start <= haystack.len() - needle.len():
+        var index = 0
+        while index < needle.len() and haystack[start + index] == needle[index]:
+            index += 1
+        if index == needle.len():
+            return true
+        start += 1
+    false
+
+describe "Native checked array loop":
+    it "preserves zero trips and reads runtime ASCII and UTF-8 bytes":
+        step("Run the same native program with empty, one-byte and multibyte inputs")
+        val path = checked_array_fixture()
+        expect_array_run(path, ["read", ""], "0\n")
+        expect_array_run(path, ["read", "A"], "65\n")
+        expect_array_run(path, ["read", "abc"], "294\n")
+        expect_array_run(path, ["read", "é"], "364\n")
+
+    it "observes growth and replacement rather than reusing stale lengths":
+        step("Check mutable receiver length at each loop condition")
+        val path = checked_array_fixture()
+        expect_array_run(path, ["grow", ""], "6\n")
+        expect_array_run(path, ["alias-grow", ""], "6\n")
+        expect_array_run(path, ["replace", ""], "1\n")
+
+    it "preserves the byte API sentinel on invalid checked indices":
+        step("Check positive one-past-end, negative relative, and extreme byte indices")
+        val path = checked_array_fixture()
+        for input in ["", "abc"]:
+            expect_array_run(path, ["oob", input], "0\n")
+            expect_array_run(path, ["extreme-low", input], "0\n")
+            expect_array_run(path, ["extreme-high", input], "0\n")
+        expect_array_run(path, ["negative", "abc"], "99\n")
+        expect_array_run(path, ["negative", ""], "0\n")
+
+    it "preserves generic word-array out-of-bounds traps":
+        step("Run positive generic out-of-bounds reads from nonempty and empty arrays")
+        val path = checked_array_fixture()
+        if path != "":
+            for input in ["", "abc"]:
+                val (out, err, status) = process_run_bounded_bytes(path, ["word-oob", input], 10000, 65536)
+                expect(status).to_equal(1)
+                expect(out).to_equal("".bytes())
+                expect(contains_bytes(err, "bounds".bytes())).to_equal(true)
+
+    it "rejects a missing or unknown fixture mode":
+        step("Verify argument dispatch does not select an accidental successful workload")
+        val path = checked_array_fixture()
+        if path != "":
+            val (out_missing, err_missing, missing_status) = process_run_bounded_bytes(path, [], 10000, 65536)
+            expect(missing_status).to_equal(2)
+            expect(out_missing).to_equal("".bytes())
+            expect(err_missing).to_equal("".bytes())
+            val (out_unknown, err_unknown, unknown_status) = process_run_bounded_bytes(path, ["unknown", ""], 10000, 65536)
+            expect(unknown_status).to_equal(2)
+            expect(out_unknown).to_equal("".bytes())
+            expect(err_unknown).to_equal("".bytes())
+
+describe "Checked-array build receipt preflight":
+    it "rejects missing stale and duplicate artifact identity fields":
+        step("Use exact source/compiler/artifact digest and selected backend")
+        val sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val sha_c = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        val receipt = [
+            "schema=compiler-checked-array-build-v1",
+            "compiler_sha256=" + sha_a,
+            "fixture_path=" + FIXTURE,
+            "fixture_sha256=" + sha_b,
+            "artifact_path=/fixture/checked_array_loop",
+            "artifact_sha256=" + sha_c,
+            "backend=llvm",
+            "target=x86_64-unknown-linux-gnu",
+            "native_build_exit=0"
+        ].join("\n")
+        expect(checked_array_receipt_matches(receipt, sha_a, sha_b, "/fixture/checked_array_loop", sha_c, "llvm", "x86_64-unknown-linux-gnu")).to_equal(true)
+        expect(checked_array_receipt_matches("", sha_a, sha_b, "/fixture/checked_array_loop", sha_c, "llvm", "x86_64-unknown-linux-gnu")).to_equal(false)
+        expect(checked_array_receipt_matches(receipt, sha_a, sha_c, "/fixture/checked_array_loop", sha_c, "llvm", "x86_64-unknown-linux-gnu")).to_equal(false)
+        expect(checked_array_receipt_matches(receipt, sha_a, sha_b, "/fixture/checked_array_loop", sha_c, "cranelift", "x86_64-unknown-linux-gnu")).to_equal(false)
+        expect(checked_array_receipt_matches(receipt + "\nartifact_sha256=" + sha_a, sha_a, sha_b, "/fixture/checked_array_loop", sha_c, "llvm", "x86_64-unknown-linux-gnu")).to_equal(false)
