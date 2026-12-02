@@ -1,0 +1,547 @@
+# registry_graph_resolver_spec
+
+> Evidence class: source-contract. These unit scenarios construct typed host and sidecar fixtures without network or artifact activation. The repeated-declaration cases check that sidecar metadata is preserved and that solving and frozen reconstruction share one canonical edge representation.
+
+| Tests | Active | Skipped | Pending |
+|-------|--------|---------|--------:|
+| 22 | 22 | 0 | 0 |
+
+<details>
+<summary>Full Scenario Manual</summary>
+
+# registry_graph_resolver_spec
+
+Evidence class: source-contract. These unit scenarios construct typed host and sidecar fixtures without network or artifact activation. The repeated-declaration cases check that sidecar metadata is preserved and that solving and frozen reconstruction share one canonical edge representation.
+
+## At a Glance
+
+| Field | Value |
+|-------|-------|
+| Category | Application |
+| Status | Active |
+| Requirements | doc/03_plan/agent_tasks/simple_registry_package_distribution.md |
+| Plan | doc/03_plan/agent_tasks/simple_registry_package_distribution.md |
+| Design | doc/05_design/infra/simple_registry_package_distribution.md |
+| Research | N/A |
+| Source | `test/01_unit/app/pkg/registry_graph_resolver_spec.spl` |
+| Updated | 2026-12-02 |
+| Generator | `simple spipe-docgen` (Simple) |
+
+## Overview
+
+Evidence class: source-contract. These unit scenarios construct typed host and
+sidecar fixtures without network or artifact activation. The repeated-declaration
+cases check that sidecar metadata is preserved and that solving and frozen
+reconstruction share one canonical edge representation.
+
+## Examples
+
+Select this exact spec to exercise the dependency resolver with in-memory
+sidecars and lock bytes. A separate signed-install integration suite verifies
+the external authentication and activation path. Expected results below do
+not establish executable qualification.
+
+**Requirements:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
+**Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
+**Design:** doc/05_design/infra/simple_registry_package_distribution.md
+**Research:** N/A
+
+## Scenarios
+
+### bounded pure registry graph resolution
+
+#### retains the exact root when its declared dependency list is empty
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val root = graph_root()
+val graph = graph_or_fail(solve_graph_fixture(root, []))
+expect(graph.nodes.len()).to_equal(1)
+expect(graph.edges.len()).to_equal(0)
+expect(graph.root.artifact.sha256).to_equal(GRAPH_DIGEST)
+expect(graph_version(graph, "@test/root")).to_equal("1.0.0")
+```
+
+</details>
+
+#### intersects a diamond globally and emits one shared dependency
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 10 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val root = graph_root([graph_dependency("@test/a", "*"), graph_dependency("@test/b", "*")])
+val a = graph_release("@test/a", "1.0.0", [graph_dependency("@test/core", "^1.0.0")])
+val b = graph_release("@test/b", "1.0.0", [graph_dependency("@test/core", ">=1.5.0 <2.0.0")])
+val graph = graph_or_fail(solve_graph_fixture(root, [a, graph_release("@test/core", "2.0.0"), b,
+    graph_release("@test/core", "1.2.0"), graph_release("@test/core", "1.5.0")]))
+expect(graph.nodes.len()).to_equal(4)
+expect(graph.edges.len()).to_equal(4)
+expect(graph_version(graph, "@test/core")).to_equal("1.5.0")
+expect(graph.nodes[0].identity.name).to_equal("@test/a")
+expect(graph.nodes[3].identity.name).to_equal("@test/root")
+```
+
+</details>
+
+#### backtracks from the highest candidate when its dependencies conflict
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 8 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val root = graph_root([graph_dependency("@test/a", "*"), graph_dependency("@test/b", "*")])
+val high = graph_release("@test/a", "2.0.0", [graph_dependency("@test/core", "^2.0.0")])
+val low = graph_release("@test/a", "1.0.0", [graph_dependency("@test/core", "^1.0.0")])
+val b = graph_release("@test/b", "1.0.0", [graph_dependency("@test/core", "^1.0.0")])
+val graph = graph_or_fail(solve_graph_fixture(root, [high, low, b, graph_release("@test/core", "1.0.0"),
+    graph_release("@test/core", "2.0.0")]))
+expect(graph_version(graph, "@test/a")).to_equal("1.0.0")
+expect(graph_version(graph, "@test/core")).to_equal("1.0.0")
+```
+
+</details>
+
+#### rejects a later constraint that conflicts with an already selected version
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 7 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val root = graph_root([graph_dependency("@test/a", "*"), graph_dependency("@test/z", "*")])
+val a = graph_release("@test/a", "1.0.0", [graph_dependency("@test/core", "^1.0.0")])
+val z = graph_release("@test/z", "1.0.0", [graph_dependency("@test/core", "^2.0.0")])
+val reason = graph_refusal(solve_graph_fixture(root, [a, z, graph_release("@test/core", "1.0.0")]))
+expect(reason).to_contain("@test/z@1.0.0")
+expect(reason).to_contain("requires @test/core ^2.0.0")
+expect(reason).to_contain("selected 1.0.0")
+```
+
+</details>
+
+#### terminates cycles with one selected version per package
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val root = graph_root([graph_dependency("@test/a", "*")])
+val a = graph_release("@test/a", "1.0.0", [graph_dependency("@test/b", "^1.0.0")])
+val b = graph_release("@test/b", "1.1.0", [graph_dependency("@test/a", "^1.0.0")])
+val graph = graph_or_fail(solve_graph_fixture(root, [a, b]))
+expect(graph.nodes.len()).to_equal(3)
+expect(graph.edges.len()).to_equal(3)
+```
+
+</details>
+
+#### checks cycles back to the exact root instead of upgrading it
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 7 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val root = graph_root([graph_dependency("@test/a", "*")])
+val incompatible = graph_release("@test/a", "1.0.0", [graph_dependency("@test/root", "^2.0.0", "app")])
+val alternate_root = graph_release("@test/root", "2.0.0", [], "app")
+val reason = graph_refusal(solve_graph_fixture(root, [incompatible, alternate_root]))
+expect(reason).to_contain("selected 1.0.0")
+val compatible = graph_release("@test/a", "1.0.0", [graph_dependency("@test/root", "^1.0.0", "app")])
+expect(graph_or_fail(solve_graph_fixture(root, [compatible])).nodes.len()).to_equal(2)
+```
+
+</details>
+
+#### ignores target-conditioned edges only when the current host is excluded
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val root = graph_root([graph_dependency("@test/native", "*"),
+    graph_dependency("@test/foreign", "*", "library", "distribution", ["aarch64-apple-darwin"], "other.authority"),
+    graph_dependency("@test/compiler", "*", "compiler", "distribution", ["aarch64-apple-darwin"])])
+val graph = graph_or_fail(solve_graph_fixture(root, [graph_release("@test/native", "1.0.0")]))
+expect(graph.nodes.len()).to_equal(2)
+expect(graph.edges.len()).to_equal(1)
+```
+
+</details>
+
+#### rejects active foreign authority edges and foreign catalog entries
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 4 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val root = graph_root([graph_dependency("@test/a", "*", "library", "distribution", [], "other.authority")])
+expect(graph_refusal(solve_graph_fixture(root, []))).to_contain("foreign authority")
+val foreign = graph_release("@test/a", "1.0.0", [], "library", GRAPH_HOST, GRAPH_DIGEST, "other.authority")
+expect(graph_refusal(solve_graph_fixture(graph_root(), [foreign]))).to_contain("foreign authority")
+```
+
+</details>
+
+#### requires an explicit phase contract for compiler dependencies
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 2 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val root = graph_root([graph_dependency("@test/compiler", "*", "compiler")])
+expect(graph_refusal(solve_graph_fixture(root, []))).to_contain("explicit phase contract")
+```
+
+</details>
+
+#### refuses divergent kind or role requirements in the same linkage domain
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 4 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val roles = graph_root([graph_dependency("@test/a", "*"), graph_dependency("@test/a", "*", "library", "sdk")])
+expect(graph_refusal(solve_graph_fixture(roles, []))).to_contain("divergent kind/role")
+val kinds = graph_root([graph_dependency("@test/a", "*"), graph_dependency("@test/a", "*", "tool")])
+expect(graph_refusal(solve_graph_fixture(kinds, []))).to_contain("divergent kind/role")
+```
+
+</details>
+
+#### uses the existing variant selector to skip incompatible hosts
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 4 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val root = graph_root([graph_dependency("@test/a", "*")])
+val high = graph_release("@test/a", "2.0.0", [], "library", "x86_64-unknown-linux-gnu")
+val low = graph_release("@test/a", "1.0.0")
+expect(graph_version(graph_or_fail(solve_graph_fixture(root, [high, low])), "@test/a")).to_equal("1.0.0")
+```
+
+</details>
+
+#### is independent of catalog arrival order including equal-precedence build metadata
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 8 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val root = graph_root([graph_dependency("@test/a", "*")])
+val a = graph_release("@test/a", "1.0.0+a")
+val z = graph_release("@test/a", "1.0.0+z")
+val older = graph_release("@test/a", "0.9.0")
+val first = graph_or_fail(solve_graph_fixture(root, [z, older, a]))
+val second = graph_or_fail(solve_graph_fixture(root, [a, z, older]))
+expect(graph_version(first, "@test/a")).to_equal("1.0.0+a")
+expect(graph_version(second, "@test/a")).to_equal(graph_version(first, "@test/a"))
+```
+
+</details>
+
+#### preserves prerelease opt-in semantics from the shared version owner
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 4 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val preview = graph_release("@test/a", "1.0.0-rc.1")
+expect(graph_failed(solve_graph_fixture(graph_root([graph_dependency("@test/a", "*")]), [preview]))).to_be(true)
+val requested = graph_root([graph_dependency("@test/a", "^1.0.0-rc.1")])
+expect(graph_version(graph_or_fail(solve_graph_fixture(requested, [preview])), "@test/a")).to_equal("1.0.0-rc.1")
+```
+
+</details>
+
+#### rejects conflicting immutable release bindings
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 4 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val root = graph_root([graph_dependency("@test/a", "*")])
+val original = graph_release("@test/a", "1.0.0")
+val different = graph_release("@test/a", "1.0.0", [], "library", GRAPH_HOST, GRAPH_OTHER_DIGEST)
+expect(graph_refusal(solve_graph_fixture(root, [original, different]))).to_contain("conflicting sidecar digests")
+```
+
+</details>
+
+#### should preserve signed declarations that contain a repeated dependency
+
+- Declare the same dependency twice
+- Encode and decode the sidecar declarations without dropping signed bytes
+   - Expected: decoded.len() equals `2`
+   - Expected: decoded[0].constraint equals `^1.0.0`
+   - Expected: decoded[1].constraint equals `^1.0.0`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 9 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Declare the same dependency twice")
+val dependency = graph_dependency("@test/a", "^1.0.0")
+val encoded = encode_registry_dependencies([dependency, dependency]).unwrap()
+val record = SdnValue.Dict({"dependencies": encoded})
+step("Encode and decode the sidecar declarations without dropping signed bytes")
+val decoded = decode_registry_dependencies(record).unwrap()
+expect(decoded.len()).to_equal(2)
+expect(decoded[0].constraint).to_equal("^1.0.0")
+expect(decoded[1].constraint).to_equal("^1.0.0")
+```
+
+</details>
+
+#### should record repeated active transitive declarations as one canonical lock edge
+
+- Prepare a typed sidecar fixture whose candidate repeats a dependency
+- Resolve all declarations and encode a unique lock edge for each constraint
+   - Expected: graph.nodes.len() equals `3`
+   - Expected: graph.edges.len() equals `2`
+   - Expected: encode_registry_graph_lock(graph, GRAPH_DIGEST).is_ok() is true
+- Reconstruct the raw declaration list supplied to frozen replay
+   - Expected: encode_registry_graph_lock(replay_graph, GRAPH_DIGEST).unwrap() equals `encode_registry_graph_lock(graph, GRAPH_DIGEST).unwrap()`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 17 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Prepare a typed sidecar fixture whose candidate repeats a dependency")
+val dependency = graph_dependency("@test/core", "1.0.0")
+val root_dep = graph_dependency("@test/a", "1.0.0")
+val root = graph_root([root_dep, root_dep])
+val repeated = graph_release("@test/a", "1.0.0", [dependency, dependency])
+val core = graph_release("@test/core", "1.0.0")
+step("Resolve all declarations and encode a unique lock edge for each constraint")
+val graph = graph_or_fail(solve_graph_fixture(root, [repeated, core]))
+expect(graph.nodes.len()).to_equal(3)
+expect(graph.edges.len()).to_equal(2)
+expect(encode_registry_graph_lock(graph, GRAPH_DIGEST).is_ok()).to_equal(true)
+step("Reconstruct the raw declaration list supplied to frozen replay")
+val root_edge = PackageRegistryGraphEdge(source: root.artifacts.identity, dependency: root_dep)
+val transitive_edge = PackageRegistryGraphEdge(source: repeated.artifacts.identity, dependency: dependency)
+val replay_edges = _graph_distinct_edges([root_edge, root_edge, transitive_edge, transitive_edge])
+val replay_graph = PackageRegistryGraph(root: graph.root, nodes: graph.nodes, edges: replay_edges)
+expect(encode_registry_graph_lock(replay_graph, GRAPH_DIGEST).unwrap()).to_equal(encode_registry_graph_lock(graph, GRAPH_DIGEST).unwrap())
+```
+
+</details>
+
+#### should retain distinct constraints that bind the same package in one canonical graph lock
+
+- Declare compatible but different constraints on a shared dependency
+- Resolve all constraints and encode the exact selected graph
+   - Expected: graph_version(graph, "@test/core") equals `1.5.0`
+   - Expected: graph.edges.len() equals `3`
+   - Expected: encode_registry_graph_lock(graph, GRAPH_DIGEST).is_ok() is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 11 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Declare compatible but different constraints on a shared dependency")
+val lower = graph_dependency("@test/core", ">=1.0.0")
+val upper = graph_dependency("@test/core", "<2.0.0")
+val root = graph_root([graph_dependency("@test/a", "1.0.0")])
+val a = graph_release("@test/a", "1.0.0", [lower, upper])
+val core = graph_release("@test/core", "1.5.0")
+step("Resolve all constraints and encode the exact selected graph")
+val graph = graph_or_fail(solve_graph_fixture(root, [a, core]))
+expect(graph_version(graph, "@test/core")).to_equal("1.5.0")
+expect(graph.edges.len()).to_equal(3)
+expect(encode_registry_graph_lock(graph, GRAPH_DIGEST).is_ok()).to_equal(true)
+```
+
+</details>
+
+#### should retain a shared declaration from two different source packages
+
+- Declare the same shared constraint from both sides of a diamond
+- Keep each source-to-target edge while resolving one version
+   - Expected: graph.nodes.len() equals `4`
+   - Expected: graph.edges.len() equals `4`
+   - Expected: graph.edges[0].source.name equals `@test/a`
+   - Expected: graph.edges[1].source.name equals `@test/b`
+   - Expected: encode_registry_graph_lock(graph, GRAPH_DIGEST).is_ok() is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 13 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Declare the same shared constraint from both sides of a diamond")
+val dependency = graph_dependency("@test/core", "1.0.0")
+val root = graph_root([graph_dependency("@test/a", "1.0.0"), graph_dependency("@test/b", "1.0.0")])
+val a = graph_release("@test/a", "1.0.0", [dependency, dependency])
+val b = graph_release("@test/b", "1.0.0", [dependency, dependency])
+val core = graph_release("@test/core", "1.0.0")
+step("Keep each source-to-target edge while resolving one version")
+val graph = graph_or_fail(solve_graph_fixture(root, [b, core, a]))
+expect(graph.nodes.len()).to_equal(4)
+expect(graph.edges.len()).to_equal(4)
+expect(graph.edges[0].source.name).to_equal("@test/a")
+expect(graph.edges[1].source.name).to_equal("@test/b")
+expect(encode_registry_graph_lock(graph, GRAPH_DIGEST).is_ok()).to_equal(true)
+```
+
+</details>
+
+#### refuses ambiguous variants rather than silently choosing a lower release
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 8 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val root = graph_root([graph_dependency("@test/a", "*")])
+val ordinary = graph_release("@test/a", "2.0.0")
+val first = ordinary.artifacts.candidates[0]
+val second = PackageArchiveCandidate(variant: first.variant, sha256: GRAPH_OTHER_DIGEST, length: 1234)
+val ambiguous = PackageReleaseSidecar(artifacts: PackageReleaseArtifacts(identity: ordinary.artifacts.identity,
+    sidecar_sha256: ordinary.artifacts.sidecar_sha256, candidates: [first, second], dependency_free: true), dependencies: [])
+val reason = graph_refusal(solve_graph_fixture(root, [ambiguous, graph_release("@test/a", "1.0.0")]))
+expect(reason).to_contain("ambiguous variants")
+```
+
+</details>
+
+#### checks the exact root archive binding before searching
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 5 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val root = graph_root()
+val selected = graph_root_selection(root)
+val changed = PackageArchiveSelection(identity: selected.identity, sidecar_sha256: selected.sidecar_sha256,
+    artifact: PackageArchiveCandidate(variant: selected.artifact.variant, sha256: GRAPH_OTHER_DIGEST, length: 1234))
+expect(graph_refusal(solve_registry_package_graph(changed, root, [], graph_host()))).to_contain("Root exact archive plan")
+```
+
+</details>
+
+#### bounds catalog size before exploring candidates
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 4 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+var too_many: [PackageReleaseSidecar] = []
+for index in 0..513:
+    too_many.push(graph_release("@test/a", "1.0.0"))
+expect(graph_refusal(solve_graph_fixture(graph_root(), too_many))).to_contain("512-release limit")
+```
+
+</details>
+
+#### resolves a wide catalog without charging every release to each name's sort
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 11 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+var dependencies: [PackageRegistryDependency] = []
+var candidates: [PackageReleaseSidecar] = []
+for index in 0..80:
+    val name = "@test/library{index}"
+    dependencies.push(graph_dependency(name, "1.0.0"))
+    for patch in 0..6:
+        candidates.push(graph_release(name, "1.0.{patch}"))
+val graph = graph_or_fail(solve_graph_fixture(graph_root(dependencies), candidates))
+expect(graph.nodes.len()).to_equal(81)
+expect(graph.edges.len()).to_equal(80)
+expect(graph_version(graph, "@test/library79")).to_equal("1.0.0")
+```
+
+</details>
+
+## Scenario Summary
+
+| Metric | Count |
+|--------|------:|
+| Total scenarios | 22 |
+| Active scenarios | 22 |
+| Slow scenarios | 0 |
+| Skipped scenarios | 0 |
+| Pending scenarios | 0 |
+
+
+## Related Documentation
+
+- **Requirements:** `doc/03_plan/agent_tasks/simple_registry_package_distribution.md`
+- **Plan:** `doc/03_plan/agent_tasks/simple_registry_package_distribution.md`
+- **Design:** `doc/05_design/infra/simple_registry_package_distribution.md`
+
+
+</details>

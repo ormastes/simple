@@ -62,6 +62,49 @@ client deadline.
 Run this check after immutable writes. The check returns the verified plan
 for the hosted publisher, which still owns the fresh authorization, expiry
 and compare-and-exchange checks immediately before advancing the pointer.
+
+After the protected writer commits, call `verify_hosted_package_snapshot_pointer_v1`
+with the reviewed signed export, authenticated approval and state, and the same
+client binding. It rebuilds the signature-verified plan, reads `snapshot.sdn`
+from the configured HTTPS endpoint, verifies its exact length and digest, and
+then checks the expected detached signature at the snapshot's content-addressed
+path. A second pointer read detects an observed newer or stale pointer during
+the signature read. All reads and planning share one monotonic deadline. Exact
+signature-byte verification binds the served signature to the signature already
+verified by the planner. The result records observation only and mutates neither
+the client's rollback state nor the published registry. Treat a failure after
+commit as uncertain externally served state requiring reconciliation; do not
+reverse or blindly repeat the pointer write.
+
+For a Linux HTTPS server backed by the existing protected publication roots,
+`package_hosted_local_publication_approval_bytes_v1` extends the same local
+approval authority. It binds the original local approval digest and a fixed
+local-tree provider profile, concrete HTTPS host, port, IPv4 connection address,
+metadata path, content-addressed route and bounded readback timeout. The
+operator must independently confirm the approved origin serves the selected
+public root, then provision the exact canonical bytes under the same private
+approvals directory keyed by their SHA-256. Local-only approval bytes cannot
+authorize hosted mode. `publish_package_snapshot_locally_hosted_v1` reuses the
+existing root ownership, lock, immutable puts and pointer CAS path. It checks
+remote immutable objects before final approval/current-state/expiry checks and
+the local commit, then confirms the public pointer/signature after commit. A
+post-commit readback error returns `CommittedNeedsRecovery`. Ordinary local-only
+publication retains its original approval encoding and filesystem-only behavior.
+
+Hosted qualification still requires an independently selected/provisioned
+operator origin, approved signing trust, and a real provider TLS/framing round
+trip. This mode supports a protected Linux local tree served by an explicitly
+approved host; an unrelated storage service needs its own supported writer
+implementation and approvals. No origin is inferred from development
+configuration. Test both preactivation immutable
+readback and postactivation pointer readback against the approved host, including
+missing/corrupted dependencies, stale pointer, expiry before CAS, and replay;
+then verify live publisher admission, moderation, and installation. The added
+step-based local SSpec exercises pointer path, digest, signature reference and
+binding refusals. The local writer SSpec checks distinct approval bytes for
+hosted mode/path/timeout and refusal of a local-only approval before filesystem
+writes. Native SSpec and live provider verification remain pending.
+
 The plan is ordinary data. The publisher must obtain it from this check in
 the same operation and rely on immutable serving storage to preserve the
 checked dependencies through activation. The publisher controls object

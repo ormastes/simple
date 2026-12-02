@@ -4,7 +4,7 @@ use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.git_update_plan.{GitUpdateDevSelection, GitUpdateInputs, GitUpdateMode, GitUpdateResolutionPlan,
     prepare_git_update_inputs, resolve_git_update_plan}
 use app.pkg.install.{create_package_link, package_link_matches, valid_package_view_name}
-use app.pkg.lock.{parse_lock}
+use app.pkg.lock.{parse_lock, GIT_UPDATE_JOURNAL}
 use app.pkg.release_sidecar.{_release_text}
 use app.pkg.resolver.{confirm_git_origin, git_commit_at, is_git_commit_id}
 use std.common.base_encoding.utilities.{text_to_bytes_linear, validated_utf8_bytes_to_text_linear}
@@ -23,7 +23,6 @@ use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
 use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
 
-val GIT_UPDATE_JOURNAL = ".simple-git-update.sdn"
 val GIT_UPDATE_JOURNAL_MAX = 65536
 
 pub enum GitUpdateTransactionResult:
@@ -218,6 +217,31 @@ fn _update_workspace_git_alias_locked(project: text, alias: text,
     _git_update_verified_target(old_target, prior.git_url, prior.git_commit)?
     _git_update_commit(project, resolve_git_update_plan(inputs)?, old_target)
 
+fn _git_update_writer_lock(project: text) -> Result<i64, text>:
+    val lock_path = project + "/package.lock.sdn.view-writer"
+    if path_entry_present(lock_path)? and not file_is_regular_no_follow(lock_path):
+        return Err("Package writer lock is not a real regular file")
+    val lock = file_lock(lock_path, 10)
+    if lock < 0: return Err("Cannot acquire package view writer lock")
+    Ok(lock)
+
+# An explicit recovery invocation does not resolve versions, fetch, or mutate
+# manifests. A present journal must survive all evidence failures.
+pub fn recover_workspace_git_update(project: text) -> Result<GitUpdateRecoveryResult, text>:
+    if not is_absolute_path(project) or not dir_is_real_no_follow(project):
+        return Err("Git update recovery requires an absolute real workspace")
+    # No journal is a read-only no-op. An update beginning after this absence
+    # observation becomes the next transaction and can be recovered separately.
+    if not path_entry_present(project + "/" + GIT_UPDATE_JOURNAL)?:
+        return Ok(GitUpdateRecoveryResult.NoPendingUpdate)
+    val lock = _git_update_writer_lock(project)?
+    val outcome = recover_git_update_under_writer_lock(project)
+    if not file_unlock(lock):
+        match outcome:
+            case Ok(_): return Err("Package recovery finished but writer lock release failed")
+            case Err(reason): return Err(reason + ". Package writer lock release failed")
+    outcome
+
 pub fn update_workspace_git_alias(project: text, alias: text,
         dev: GitUpdateDevSelection, mode: GitUpdateMode) -> Result<GitUpdateTransactionResult, text>:
     if mode != GitUpdateMode.FollowBranches: return Err("Git update requires explicit online branch resolution")
@@ -227,11 +251,7 @@ pub fn update_workspace_git_alias(project: text, alias: text,
     _git_update_require_sync(project)?
     if not path_entry_present(project + "/" + GIT_UPDATE_JOURNAL)?:
         _git_update_snapshot(project, alias, dev, mode)?
-    val lock_path = project + "/package.lock.sdn.view-writer"
-    if path_entry_present(lock_path)? and not file_is_regular_no_follow(lock_path):
-        return Err("Package writer lock is not a real regular file")
-    val lock = file_lock(lock_path, 10)
-    if lock < 0: return Err("Cannot acquire package view writer lock")
+    val lock = _git_update_writer_lock(project)?
     val outcome = _update_workspace_git_alias_locked(project, alias, dev, mode)
     if not file_unlock(lock):
         match outcome:

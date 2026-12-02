@@ -59,13 +59,12 @@ fn _workflow_path_valid(path: text) -> bool:
             return false
     true
 
-pub fn check_archived_candidate_identity(candidate: CandidateManifest, approved: ArchivedCandidateIdentity,
-        acquisition: ArchivedCandidateAcquisition) -> Result<(), text>:
+fn _check_archived_candidate_pins(candidate: CandidateManifest, approved: ArchivedCandidateIdentity) -> Result<(), text>:
     val candidate_check = check_candidate_manifest(candidate)
     if not candidate_check.valid:
         return Err(candidate_check.reason)
-    if candidate.version != "1.0.0-rc.1" or acquisition.target != REQUIRED_WINDOWS_TARGET or acquisition.conclusion != "success":
-        return Err("Archive import requires a successful native Windows MSVC RC1 acquisition")
+    if candidate.version != "1.0.0-rc.1":
+        return Err("Archive import requires the Windows MSVC RC1 profile")
     val ref_parts = candidate.candidate_ref.split("/")
     if ref_parts.len() != 3:
         return Err("Archived candidate reference is malformed")
@@ -78,6 +77,13 @@ pub fn check_archived_candidate_identity(candidate: CandidateManifest, approved:
             approved.artifact_name != expected_name or not sha256_lower_hex_valid(approved.archive_sha256) or
             approved.archive_bytes < 22u64 or approved.archive_bytes > ARCHIVE_MAX_BYTES:
         return Err("Archive pins differ from the selected candidate or violate archive bounds")
+    Ok(())
+
+pub fn check_archived_candidate_identity(candidate: CandidateManifest, approved: ArchivedCandidateIdentity,
+        acquisition: ArchivedCandidateAcquisition) -> Result<(), text>:
+    _check_archived_candidate_pins(candidate, approved)?
+    if acquisition.target != REQUIRED_WINDOWS_TARGET or acquisition.conclusion != "success":
+        return Err("Archive import requires a successful native Windows MSVC RC1 acquisition")
     val observed = acquisition.observation
     if observed.repository != approved.repository or observed.workflow != approved.workflow or
             observed.run_id != approved.run_id or observed.run_attempt != approved.run_attempt or
@@ -93,6 +99,50 @@ pub fn check_archived_candidate_identity(candidate: CandidateManifest, approved:
 
 fn _receipt_text(record: JsonValue, key: text) -> text:
     json_value_as_text(json_value_field(record, key)) ?? ""
+
+fn _provider_integer(record: JsonValue, key: text) -> text:
+    match json_value_field(record, key):
+        case JsonValue.Int(value):
+            if value > 0:
+                return str(value)
+        case _:
+            ()
+    ""
+
+# The caller must supply records from authenticated, repository-scoped requests.
+# A run record alone cannot establish the provenance of an artifact within a
+# particular rerun attempt. Check that separately before building an acquisition.
+pub fn check_archived_candidate_provider_metadata(candidate: CandidateManifest, approved: ArchivedCandidateIdentity,
+        run_record: text, artifact_record: text) -> Result<(), text>:
+    _check_archived_candidate_pins(candidate, approved)?
+    val limits = JsonParseLimits(max_source_bytes: 1048576, max_tokens: 32768, max_depth: 20)
+    val run = json_parse_value_strict_bounded(run_record, limits)?
+    val artifact = json_parse_value_strict_bounded(artifact_record, limits)?
+    if _provider_integer(run, "id") != approved.run_id or _provider_integer(run, "run_attempt") != approved.run_attempt or
+            _receipt_text(run, "path") != approved.workflow or _receipt_text(run, "head_branch") != approved.candidate_ref or
+            _receipt_text(run, "head_sha") != approved.commit_sha:
+        return Err("Provider run differs from the approved candidate coordinates")
+    val event = _receipt_text(run, "event")
+    if _receipt_text(run, "status") != "completed" or _receipt_text(run, "conclusion") != "success" or
+            (event != "push" and event != "workflow_dispatch"):
+        return Err("Provider run did not complete successfully on an allowed producer event")
+    val repository = json_value_field(run, "repository")
+    val head_repository = json_value_field(run, "head_repository")
+    val repository_id = _provider_integer(repository, "id")
+    if repository_id == "" or _provider_integer(head_repository, "id") != repository_id or
+            _receipt_text(repository, "full_name") != approved.repository or _receipt_text(head_repository, "full_name") != approved.repository:
+        return Err("Provider run repository or source repository differs from the approved repository")
+    if _provider_integer(artifact, "id") != approved.artifact_id or _receipt_text(artifact, "name") != approved.artifact_name or
+            _provider_integer(artifact, "size_in_bytes") != str(approved.archive_bytes) or
+            _receipt_text(artifact, "digest") != "sha256:" + approved.archive_sha256 or
+            (json_value_as_bool(json_value_field(artifact, "expired")) ?? true):
+        return Err("Provider artifact identity, size, digest or expiry differs from the approved archive")
+    val artifact_run = json_value_field(artifact, "workflow_run")
+    if _provider_integer(artifact_run, "id") != approved.run_id or _provider_integer(artifact_run, "repository_id") != repository_id or
+            _provider_integer(artifact_run, "head_repository_id") != repository_id or
+            _receipt_text(artifact_run, "head_branch") != approved.candidate_ref or _receipt_text(artifact_run, "head_sha") != approved.commit_sha:
+        return Err("Provider artifact does not bind the exact approved run and source")
+    Ok(())
 
 pub fn check_archived_candidate_qualification(candidate: CandidateManifest, admission: ReleaseAdmission,
         acquisition: ArchivedCandidateAcquisition, support: [u8], qualification: [u8]) -> Result<(), text>:

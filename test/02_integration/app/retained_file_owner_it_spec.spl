@@ -4,7 +4,7 @@ The scenarios exercise actual handles, not copied-state stand-ins.
 """
 use std.spec.*
 use std.spec.step
-use std.nogc_sync_mut.io.retained_file.{retained_file_open, retained_file_read_at, retained_file_unchanged}
+use std.nogc_sync_mut.io.retained_file.{retained_file_open, retained_file_read_at, retained_file_read_exact_at, retained_file_unchanged}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_remove}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
 
@@ -83,6 +83,31 @@ describe "Retained file sequential value ownership":
         expect(file.close()).to_equal(true)
         expect(file.read(1).is_err()).to_equal(true)
         expect(file_remove("{target}/cursor")).to_equal(true)
+        expect(dir_remove(target, false)).to_equal(true)
+
+    it "reads an exact binary range without advancing or losing the sequential cursor":
+        step("Create a real file containing high and zero bytes")
+        val target = secure_temp_dir(".", "item24-retained-exact-owner-").unwrap()
+        var output = retained_file_open("{target}/range", 6u64, true).unwrap()
+        expect(output.write([0u8, 255u8, 128u8, 1u8, 0u8, 254u8]).unwrap()).to_equal(true)
+        expect(output.close()).to_equal(true)
+        var file = retained_file_open("{target}/range", 6u64).unwrap()
+        step("Read a sequential prefix and then two exact positional ranges")
+        expect(file.read_exact(1).unwrap()).to_equal([0u8])
+        expect(retained_file_read_exact_at(file, 1u64, 3).unwrap()).to_equal([255u8, 128u8, 1u8])
+        expect(retained_file_read_exact_at(file, 4u64, 2).unwrap()).to_equal([0u8, 254u8])
+        expect(file.position).to_equal(1u64)
+        step("Reject zero, oversized, and out-of-file requests without changing the cursor")
+        expect(retained_file_read_exact_at(file, 0u64, 0).unwrap_err()).to_equal("SCVDB_FILE_READ_QUOTA")
+        expect(retained_file_read_exact_at(file, 0u64, 1048577).unwrap_err()).to_equal("SCVDB_FILE_READ_QUOTA")
+        expect(retained_file_read_exact_at(file, 5u64, 2).unwrap_err()).to_equal("SCVDB_FILE_READ_RANGE")
+        expect(file.position).to_equal(1u64)
+        step("Verify the remaining sequential bytes and close the exact owner")
+        expect(file.read_exact(5).unwrap()).to_equal([255u8, 128u8, 1u8, 0u8, 254u8])
+        expect(retained_file_unchanged(file).unwrap()).to_equal(true)
+        expect(file.close()).to_equal(true)
+        expect(retained_file_read_exact_at(file, 0u64, 1).is_err()).to_equal(true)
+        expect(file_remove("{target}/range")).to_equal(true)
         expect(dir_remove(target, false)).to_equal(true)
 
     it "retains consumed cursor progress when exact-read returns truncation":

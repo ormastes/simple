@@ -729,6 +729,20 @@ fn retained_file_read_at(file: RetainedFile, offset: u64, maximum: i64) -> Resul
     retained_file_identity_unchanged(file)?
     Ok(bytes)
 
+# Range and quota checks are performed by the first positional read. Positive
+# partial native reads are progress, but callers consuming an exact signed
+# range must never receive fewer bytes or move the sequential cursor.
+@allow(primitive_api) # reason: exact positional file offsets and wire byte counts are native I/O bounds
+fn retained_file_read_exact_at(file: RetainedFile, offset: u64, count: i64) -> Result<[u8], text>:
+    var bytes = retained_file_read_at(file, offset, count)?
+    if bytes.len() == 0: return Err("SCVDB_FILE_TRUNCATED")
+    while bytes.len() < count:
+        val consumed = bytes.len()
+        val next = retained_file_read_at(file, offset + (consumed as u64), count - consumed)?
+        if next.len() == 0: return Err("SCVDB_FILE_TRUNCATED")
+        for item in next: bytes.push(item)
+    Ok(bytes)
+
 @unsafe(reason: "flushes exact owned descriptor before close; Linux permits readonly fsync", capabilities: [ffi])
 fn retained_file_sync(file: RetainedFile) -> bool:
     if file.closed: return false
@@ -747,7 +761,7 @@ fn retained_file_sync(file: RetainedFile) -> bool:
 export RetainedFile, RetainedFileSecurityMetadataV1, retained_file_open
 export RetainedDirectoryOwnerV1, retained_directory_open_trusted_v1
 export retained_file_unchanged, retained_file_sync
-export retained_file_read_at, retained_file_identity_unchanged
+export retained_file_read_at, retained_file_read_exact_at, retained_file_identity_unchanged
 export retained_directory_is_real_no_follow
 
 # Credential lifecycle is native-authoritative even when this value is copied.

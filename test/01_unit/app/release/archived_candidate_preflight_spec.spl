@@ -1,5 +1,29 @@
+# @req REQ-SSPEC-APP
+"""
+# Archived Windows candidate preflight
+
+## Overview
+
+Read-only admission, exact archive and provider metadata checks. Provider
+responses in these scenarios are synthetic. They do not establish a live
+authenticated acquisition or provider attempt provenance.
+
+## Examples
+
+Run this focused spec with the qualified release CLI using
+`simple test test/01_unit/app/release/archived_candidate_preflight_spec.spl --mode=interpreter --assert-ran`.
+Expect the candidate identity, qualification receipt and provider metadata checks
+to accept the matching fixtures and refuse the mismatches listed below.
+
+**Requirements:** doc/05_design/infra/archived_candidate_preflight.md
+**Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
+**Design:** doc/05_design/infra/archived_candidate_preflight.md
+**Research:** N/A
+"""
+
+use std.spec.*
 use app.pkg.archive_integrity.{package_bytes_sha256}
-use app.release.archived_candidate_preflight.{ArchivedCandidateIdentity, ArchivedCandidateAcquisition, check_archived_candidate_identity, check_archived_candidate_qualification}
+use app.release.archived_candidate_preflight.{ArchivedCandidateIdentity, ArchivedCandidateAcquisition, check_archived_candidate_identity, check_archived_candidate_qualification, check_archived_candidate_provider_metadata}
 use app.release.policy.{CandidateManifest, ReleaseAdmission, candidate_identity}
 use app.release.support_policy.{parse_support_policy, required_support_json}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
@@ -53,8 +77,25 @@ fn _check_receipt(candidate: CandidateManifest, receipt: text) -> bool:
     check_archived_candidate_qualification(candidate, _admission(candidate, digest),
         _acquisition("7", WINDOWS, ARCHIVE, digest), text_to_bytes_linear(SUPPORT), text_to_bytes_linear(receipt)).is_ok()
 
+fn _provider_run() -> text:
+    "{\"id\":42,\"run_attempt\":2,\"head_sha\":\"" + COMMIT +
+        "\",\"head_branch\":\"candidate/v1.0.0-rc.1/a002\",\"path\":\".github/workflows/windows-candidate.yml\"," +
+        "\"status\":\"completed\",\"conclusion\":\"success\",\"event\":\"push\"," +
+        "\"repository\":{\"id\":10,\"full_name\":\"ormastes/simple\"}," +
+        "\"head_repository\":{\"id\":10,\"full_name\":\"ormastes/simple\"}}"
+
+fn _provider_artifact() -> text:
+    "{\"id\":7,\"name\":\"candidate-1.0.0-rc.1-a002-" + COMMIT +
+        "\",\"size_in_bytes\":120,\"digest\":\"sha256:" + ARCHIVE +
+        "\",\"expired\":false,\"workflow_run\":{\"id\":42,\"head_sha\":\"" + COMMIT +
+        "\",\"head_branch\":\"candidate/v1.0.0-rc.1/a002\",\"repository_id\":10,\"head_repository_id\":10}}"
+
+fn _check_provider(run_record: text, artifact_record: text) -> bool:
+    check_archived_candidate_provider_metadata(_candidate(), _pins("7"), run_record, artifact_record).is_ok()
+
 describe "Archived Windows candidate preflight":
     it "binds the immutable provider artifact to the independently approved pins":
+        step("Confirm matching independently approved pins and reject divergent acquisition evidence")
         val candidate = _candidate()
         expect(check_archived_candidate_identity(candidate, _pins("7"), _acquisition("7", WINDOWS, ARCHIVE, EVIDENCE)).is_ok()).to_equal(true)
         expect(check_archived_candidate_identity(candidate, _pins("7"), _acquisition("8", WINDOWS, ARCHIVE, EVIDENCE)).is_ok()).to_equal(false)
@@ -62,13 +103,42 @@ describe "Archived Windows candidate preflight":
         expect(check_archived_candidate_identity(candidate, _pins("7"), _acquisition("7", LINUX, ARCHIVE, EVIDENCE)).is_ok()).to_equal(false)
 
     it "checks the exact qualification bytes and required Windows support row":
+        step("Verify the qualification receipt against admission and required Windows support")
         val candidate = _candidate()
         val rows = required_support_json(parse_support_policy(SUPPORT), "rc")
         val receipt = _receipt(candidate, rows, "true")
         expect(_check_receipt(candidate, receipt)).to_equal(true)
         expect(_check_receipt(candidate, _receipt(candidate, rows.replace(WINDOWS, LINUX), "true"))).to_equal(false)
         expect(_check_receipt(candidate, _receipt(candidate, rows, "\"true\""))).to_equal(false)
+        step("Refuse different retained qualification bytes")
         val digest = _sha(receipt)
         val altered = text_to_bytes_linear(receipt + "\n")
         expect(check_archived_candidate_qualification(candidate, _admission(candidate, digest),
             _acquisition("7", WINDOWS, ARCHIVE, digest), text_to_bytes_linear(SUPPORT), altered).is_ok()).to_equal(false)
+
+    it "checks provider metadata against the exact candidate and archive pins":
+        step("Confirm the completed attempt and its immutable artifact coordinates against the approved pins")
+        val run_record = _provider_run()
+        val artifact_record = _provider_artifact()
+        expect(_check_provider(run_record, artifact_record)).to_equal(true)
+
+        step("Refuse incorrect run, repository, workflow, ref or artifact coordinates")
+        expect(_check_provider(run_record.replace("\"run_attempt\":2", "\"run_attempt\":3"), artifact_record)).to_equal(false)
+        expect(_check_provider(run_record.replace("ormastes/simple", "another/simple"), artifact_record)).to_equal(false)
+        expect(_check_provider(run_record.replace("windows-candidate.yml", "other.yml"), artifact_record)).to_equal(false)
+        expect(_check_provider(run_record.replace("a002", "a003"), artifact_record)).to_equal(false)
+        expect(_check_provider(run_record.replace("\"conclusion\":\"success\"", "\"conclusion\":\"failure\""), artifact_record)).to_equal(false)
+        expect(_check_provider(run_record.replace("\"event\":\"push\"", "\"event\":\"pull_request\""), artifact_record)).to_equal(false)
+        expect(_check_provider(run_record, artifact_record.replace("\"head_repository_id\":10", "\"head_repository_id\":11"))).to_equal(false)
+        expect(_check_provider(run_record, artifact_record.replace("\"workflow_run\":{\"id\":42", "\"workflow_run\":{\"id\":43"))).to_equal(false)
+        expect(_check_provider(run_record, artifact_record.replace("\"size_in_bytes\":120", "\"size_in_bytes\":121"))).to_equal(false)
+        expect(_check_provider(run_record, artifact_record.replace(ARCHIVE, EVIDENCE))).to_equal(false)
+        expect(_check_provider(run_record, artifact_record.replace("\"expired\":false", "\"expired\":true"))).to_equal(false)
+
+        step("Refuse missing, duplicate or wrongly typed authority fields")
+        expect(_check_provider(run_record.replace("\"run_attempt\":2,", ""), artifact_record)).to_equal(false)
+        expect(_check_provider(run_record.replace("\"run_attempt\":2", "\"run_attempt\":2,\"run_attempt\":2"), artifact_record)).to_equal(false)
+        expect(_check_provider(run_record, artifact_record.replace("\"id\":7", "\"id\":\"7\""))).to_equal(false)
+        expect(_check_provider(run_record, artifact_record.replace("\"size_in_bytes\":120", "\"size_in_bytes\":120.0"))).to_equal(false)
+        expect(_check_provider(run_record, artifact_record.replace("\"expired\":false", "\"expired\":\"false\""))).to_equal(false)
+        expect(_check_provider(run_record, artifact_record.replace("\"expired\":false,", ""))).to_equal(false)

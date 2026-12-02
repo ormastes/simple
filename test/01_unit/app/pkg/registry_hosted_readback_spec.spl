@@ -1,8 +1,10 @@
-use std.spec.{describe, it, expect}
+use std.spec.{describe, it, expect, step}
 use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.registry_binding.{PackageRegistryBinding, PackageSnapshotSignatureRoute}
 use app.pkg.registry_hosted_readback.{_hosted_publication_object_target, _verify_hosted_publication_object,
-    verify_hosted_package_snapshot_dependencies_v1}
+    _hosted_snapshot_signature_reference, verify_hosted_package_snapshot_dependencies_v1,
+    verify_hosted_package_snapshot_pointer_v1}
+use app.pkg.registry_transport.{registry_snapshot_target}
 use app.pkg.registry_snapshot_export.{PackageUnsignedRegistryObject, PackageUnsignedSnapshotExport}
 use app.pkg.registry_snapshot_publication.{PackageRegistryObjectPresenceV1, PackageRegistryPublicationMediaV1,
     PackageRegistryPublicationStateV1, PackageSnapshotPublicationApprovalV1}
@@ -64,6 +66,32 @@ describe "Hosted registry publication readback":
         expect(_verify_hosted_publication_object(reference, text_to_bytes_linear("Hello, world?")).is_err()).to_equal(true)
         expect(_verify_hosted_publication_object(reference, text_to_bytes_linear("short")).is_err()).to_equal(true)
 
+    it "binds the served public pointer and detached signature to the approved generation":
+        step("Resolve the public snapshot path on the explicitly configured registry")
+        val target = registry_snapshot_target(_hosted_base(), false).unwrap()
+        expect(target.path).to_equal("/metadata/snapshot.sdn")
+        expect(target.host).to_equal("packages.example.org")
+        val pointer = PackageRegistryObjectPresenceV1(relative_path: "snapshot.sdn",
+            sha256: DOCUMENT_DIGEST, media: PackageRegistryPublicationMediaV1.Sdn, length: 13)
+        step("Compare exact served snapshot bytes to the reviewed digest")
+        expect(_verify_hosted_publication_object(pointer, text_to_bytes_linear("Hello, world!")).is_ok()).to_equal(true)
+        val stale = _verify_hosted_publication_object(pointer, text_to_bytes_linear("Hello, world?"))
+        expect(stale.is_err()).to_equal(true)
+        step("Choose the detached signature by the snapshot digest, not the signature digest")
+        val expected = PackageRegistryObjectPresenceV1(relative_path: DOCUMENT + ".ed25519",
+            sha256: SIGNATURE_DIGEST, media: PackageRegistryPublicationMediaV1.DetachedEd25519, length: 64)
+        val wrong_document = PackageRegistryObjectPresenceV1(relative_path: "objects/sha256/" + SIGNATURE_DIGEST + ".ed25519",
+            sha256: SIGNATURE_DIGEST, media: PackageRegistryPublicationMediaV1.DetachedEd25519, length: 64)
+        val chosen = _hosted_snapshot_signature_reference([wrong_document, expected], DOCUMENT_DIGEST).unwrap()
+        expect(chosen.relative_path).to_equal(expected.relative_path)
+        expect(chosen.sha256).to_equal(expected.sha256)
+        step("Refuse missing, duplicate or incorrectly typed signature references")
+        val wrong_media = PackageRegistryObjectPresenceV1(relative_path: expected.relative_path,
+            sha256: SIGNATURE_DIGEST, media: PackageRegistryPublicationMediaV1.Sdn, length: 64)
+        expect(_hosted_snapshot_signature_reference([wrong_document], DOCUMENT_DIGEST).is_err()).to_equal(true)
+        expect(_hosted_snapshot_signature_reference([expected, expected], DOCUMENT_DIGEST).is_err()).to_equal(true)
+        expect(_hosted_snapshot_signature_reference([wrong_media], DOCUMENT_DIGEST).is_err()).to_equal(true)
+
     it "uses the client framing contract for both hosted object types":
         val document = "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\nContent-Type: application/sdn\r\n\r\n"
         val signature = "HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\nContent-Type: application/octet-stream\r\n\r\n"
@@ -94,5 +122,10 @@ describe "Hosted registry publication readback":
         val checked = verify_hosted_package_snapshot_dependencies_v1(unsigned, signed, approval,
             PackageRegistryPublicationStateV1.Uninitialized, binding, 1000)
         match checked:
+            case Ok(_): panic("unexpectedly accepted a mismatched client binding")
+            case Err(reason): expect(reason).to_equal("hosted_publication_binding_mismatch")
+        val pointer_checked = verify_hosted_package_snapshot_pointer_v1(unsigned, signed, approval,
+            PackageRegistryPublicationStateV1.Uninitialized, binding, 1000)
+        match pointer_checked:
             case Ok(_): panic("unexpectedly accepted a mismatched client binding")
             case Err(reason): expect(reason).to_equal("hosted_publication_binding_mismatch")

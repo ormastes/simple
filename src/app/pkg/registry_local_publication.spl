@@ -3,6 +3,9 @@
 use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.registry_snapshot_export.{PackageUnsignedSnapshotExport}
 use app.pkg.registry_snapshot_signing.{PackageSnapshotDetachedSignatures, PackageSnapshotSigningScope, _signing_bytes_equal}
+use app.pkg.registry_binding.{PackageRegistryBinding}
+use app.pkg.registry_hosted_readback.{_hosted_publication_binding, verify_hosted_package_snapshot_dependencies_v1,
+    verify_hosted_package_snapshot_pointer_v1}
 use app.pkg.registry_snapshot_publication.{PackageSnapshotPublicationApprovalV1, PackageRegistryPublicationHeadV1,
     PackageRegistryPublicationStateV1, PackageRegistrySnapshotPublicationPlanV1,
     PackageRegistryPublicationDispositionV1, plan_package_snapshot_publication_v1}
@@ -14,6 +17,7 @@ use std.nogc_sync_mut.io.file_ops.{file_lock, file_unlock, directory_fsync, secu
     file_publish_noreplace, file_write_bytes_under_root, file_delete}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{bounded_http_target_validate_v1}
 
 pub struct PackageLocalPublicationRootsV1:
     public_root: text
@@ -23,6 +27,11 @@ pub struct PackageLocalPublicationRootsV1:
 pub struct PackageLocalPublicationWindowV1:
     not_before_unix_seconds: i64
     expires_unix_seconds: i64
+
+@allow(primitive_api) # reason: explicitly approved maximum readback time in the bounded transport's millisecond unit
+pub struct PackageHostedLocalReadbackV1:
+    binding: PackageRegistryBinding
+    timeout_ms: i64
 
 pub enum PackageLocalPublicationOutcomeV1:
     Activated(PackageRegistryPublicationHeadV1)
@@ -60,15 +69,50 @@ pub fn package_local_publication_approval_bytes_v1(roots: PackageLocalPublicatio
         "expires_unix_seconds": SdnValue.Int(window.expires_unix_seconds), "expected": _local_state(expected)})
     Ok(text_to_bytes_linear(sdn_encode_canonical(binding) + "\n"))
 
+# Reuse the private approvals directory and bind the existing local agreement
+# plus an exact HTTPS destination/provider profile. Local-only approval bytes
+# stay unchanged and cannot authorize this additional mode (or vice versa).
+pub fn package_hosted_local_publication_approval_bytes_v1(roots: PackageLocalPublicationRootsV1,
+        window: PackageLocalPublicationWindowV1, approval: PackageSnapshotPublicationApprovalV1,
+        expected: PackageRegistryPublicationStateV1, public_identity: [u8], private_identity: [u8],
+        immutable_set_sha256: text, hosted: PackageHostedLocalReadbackV1) -> Result<[u8], text>:
+    _hosted_publication_binding(approval, hosted.binding)?
+    val target = hosted.binding.metadata
+    bounded_http_target_validate_v1(target)?
+    if hosted.timeout_ms < 1 or hosted.timeout_ms > 600000: return Err("hosted_publication_timeout_invalid")
+    val local = package_local_publication_approval_bytes_v1(roots, window, approval, expected,
+        public_identity, private_identity, immutable_set_sha256)?
+    val record = SdnValue.Dict({"schema": SdnValue.String("simple-registry-local-hosted-publication-approval/1"),
+        "provider": SdnValue.String("linux-protected-local-tree-v1"),
+        "local_approval_sha256": SdnValue.String(package_bytes_sha256(local)?),
+        "https_host": SdnValue.String(target.host), "https_port": SdnValue.Int(target.port),
+        "connection_ipv4": SdnValue.String(target.address), "metadata_path": SdnValue.String(target.path),
+        "signature_route": SdnValue.String("content-addressed"), "timeout_ms": SdnValue.Int(hosted.timeout_ms)})
+    Ok(text_to_bytes_linear(sdn_encode_canonical(record) + "\n"))
+
 # No seeds, network, root provisioning, recursive cleanup or buffered fallback.
 pub fn publish_package_snapshot_locally_v1(roots: PackageLocalPublicationRootsV1,
         window: PackageLocalPublicationWindowV1, unsigned: PackageUnsignedSnapshotExport,
         signed: PackageSnapshotDetachedSignatures, approval: PackageSnapshotPublicationApprovalV1,
         expected: PackageRegistryPublicationStateV1) -> Result<PackageLocalPublicationOutcomeV1, text>:
+    _publish_package_snapshot_local_mode(roots, window, unsigned, signed, approval, expected, None)
+
+# The caller independently provisions the exact hosted approval under the same
+# trusted private root before invoking this operation. Never guess a host.
+pub fn publish_package_snapshot_locally_hosted_v1(roots: PackageLocalPublicationRootsV1,
+        window: PackageLocalPublicationWindowV1, unsigned: PackageUnsignedSnapshotExport,
+        signed: PackageSnapshotDetachedSignatures, approval: PackageSnapshotPublicationApprovalV1,
+        expected: PackageRegistryPublicationStateV1, hosted: PackageHostedLocalReadbackV1) -> Result<PackageLocalPublicationOutcomeV1, text>:
+    _publish_package_snapshot_local_mode(roots, window, unsigned, signed, approval, expected, Some(hosted))
+
+fn _publish_package_snapshot_local_mode(roots: PackageLocalPublicationRootsV1,
+        window: PackageLocalPublicationWindowV1, unsigned: PackageUnsignedSnapshotExport,
+        signed: PackageSnapshotDetachedSignatures, approval: PackageSnapshotPublicationApprovalV1,
+        expected: PackageRegistryPublicationStateV1, hosted: PackageHostedLocalReadbackV1?) -> Result<PackageLocalPublicationOutcomeV1, text>:
     @when(os="linux"):
     _local_paths(roots)?
     val public_owner = _local_private_root(roots.public_root)?
-    val outcome = _local_with_public(roots, window, unsigned, signed, approval, expected, public_owner)
+    val outcome = _local_with_public(roots, window, unsigned, signed, approval, expected, public_owner, hosted)
     var close_public = public_owner
     val closed = close_public.close()
     _local_after_cleanup(outcome, closed, "local_public_root_close_failed")
@@ -79,9 +123,9 @@ pub fn publish_package_snapshot_locally_v1(roots: PackageLocalPublicationRootsV1
 fn _local_with_public(roots: PackageLocalPublicationRootsV1, window: PackageLocalPublicationWindowV1,
         unsigned: PackageUnsignedSnapshotExport, signed: PackageSnapshotDetachedSignatures,
         approval: PackageSnapshotPublicationApprovalV1, expected: PackageRegistryPublicationStateV1,
-        public_owner: RetainedDirectoryOwnerV1) -> Result<PackageLocalPublicationOutcomeV1, text>:
+        public_owner: RetainedDirectoryOwnerV1, hosted: PackageHostedLocalReadbackV1?) -> Result<PackageLocalPublicationOutcomeV1, text>:
     val private_owner = _local_private_root(roots.private_root)?
-    val outcome = _local_with_private(roots, window, unsigned, signed, approval, expected, public_owner, private_owner)
+    val outcome = _local_with_private(roots, window, unsigned, signed, approval, expected, public_owner, private_owner, hosted)
     var closing = private_owner
     _local_after_cleanup(outcome, closing.close(), "local_private_root_close_failed")
 
@@ -89,7 +133,8 @@ fn _local_with_public(roots: PackageLocalPublicationRootsV1, window: PackageLoca
 fn _local_with_private(roots: PackageLocalPublicationRootsV1, window: PackageLocalPublicationWindowV1,
         unsigned: PackageUnsignedSnapshotExport, signed: PackageSnapshotDetachedSignatures,
         approval: PackageSnapshotPublicationApprovalV1, expected: PackageRegistryPublicationStateV1,
-        public_owner: RetainedDirectoryOwnerV1, private_owner: RetainedDirectoryOwnerV1) -> Result<PackageLocalPublicationOutcomeV1, text>:
+        public_owner: RetainedDirectoryOwnerV1, private_owner: RetainedDirectoryOwnerV1,
+        hosted: PackageHostedLocalReadbackV1?) -> Result<PackageLocalPublicationOutcomeV1, text>:
     var held: [RetainedDirectoryOwnerV1] = []
     val acquired = _local_children(public_owner, private_owner, held)
     # Acquisition returns its live prefix even on error; no discarded fd copies.
@@ -97,7 +142,7 @@ fn _local_with_private(roots: PackageLocalPublicationRootsV1, window: PackageLoc
     val result = if diagnostic != "": Err(diagnostic) else:
         _local_locked(roots, window, unsigned, signed, approval, expected,
             LocalPublicationOwners(public_owner: public_owner, private_owner: private_owner,
-                object_parent: children[0], objects: children[1], approvals: children[2], receipts: children[3]))
+                object_parent: children[0], objects: children[1], approvals: children[2], receipts: children[3]), hosted)
     var closed = true
     for child in children:
         var closing = child
@@ -128,10 +173,10 @@ fn _local_children(public_owner: RetainedDirectoryOwnerV1, private_owner: Retain
 fn _local_locked(roots: PackageLocalPublicationRootsV1, window: PackageLocalPublicationWindowV1,
         unsigned: PackageUnsignedSnapshotExport, signed: PackageSnapshotDetachedSignatures,
         approval: PackageSnapshotPublicationApprovalV1, expected: PackageRegistryPublicationStateV1,
-        owners: LocalPublicationOwners) -> Result<PackageLocalPublicationOutcomeV1, text>:
+        owners: LocalPublicationOwners, hosted: PackageHostedLocalReadbackV1?) -> Result<PackageLocalPublicationOutcomeV1, text>:
     val before = time_now_unix_micros() / 1000000
     val plan = _local_fresh_plan(window, unsigned, signed, approval, expected, before)?
-    _local_authorize(roots, window, approval, expected, plan, owners)?
+    _local_authorize(roots, window, approval, expected, plan, owners, hosted)?
     _local_current(expected, owners)?
     # Pre-owned plain empty file in the mode-0700 publication root. All operators must
     # use this same lock and must never replace it while any writer can run.
@@ -139,17 +184,17 @@ fn _local_locked(roots: PackageLocalPublicationRootsV1, window: PackageLocalPubl
         return Err("local_lock_leaf_invalid")
     val lock = file_lock(roots.public_root + "/.publication.lock", 0)
     if lock < 0: return Err("local_publication_busy")
-    val result = _local_under_lock(roots, window, unsigned, signed, approval, expected, owners, before)
+    val result = _local_under_lock(roots, window, unsigned, signed, approval, expected, owners, before, hosted)
     _local_after_cleanup(result, file_unlock(lock), "local_publication_unlock_failed")
 
 fn _local_under_lock(roots: PackageLocalPublicationRootsV1, window: PackageLocalPublicationWindowV1,
         unsigned: PackageUnsignedSnapshotExport, signed: PackageSnapshotDetachedSignatures,
         approval: PackageSnapshotPublicationApprovalV1, expected: PackageRegistryPublicationStateV1,
-        owners: LocalPublicationOwners, before: i64) -> Result<PackageLocalPublicationOutcomeV1, text>:
+        owners: LocalPublicationOwners, before: i64, hosted: PackageHostedLocalReadbackV1?) -> Result<PackageLocalPublicationOutcomeV1, text>:
     val now = time_now_unix_micros() / 1000000
     if now < before: return Err("local_clock_rollback")
     val plan = _local_fresh_plan(window, unsigned, signed, approval, expected, now)?
-    _local_authorize(roots, window, approval, expected, plan, owners)?
+    _local_authorize(roots, window, approval, expected, plan, owners, hosted)?
     _local_current(expected, owners)?
     # Test directory-sync support before any publication mutation.
     if not directory_fsync(roots.public_root) or not directory_fsync(roots.private_root):
@@ -160,6 +205,12 @@ fn _local_under_lock(roots: PackageLocalPublicationRootsV1, window: PackageLocal
         val leaf = put.object.relative_path.substring(prefix.byte_len(), put.object.relative_path.byte_len())
         _local_leaf(leaf)?
         _local_put(owners.objects, roots.public_root + "/objects/sha256", leaf, put.object.bytes)?
+    match hosted:
+        case Some(configuration):
+            val readback = verify_hosted_package_snapshot_dependencies_v1(unsigned, signed, approval, expected,
+                configuration.binding, configuration.timeout_ms)?
+            if readback.immutable_set_sha256 != plan.immutable_set_sha256: return Err("hosted_publication_plan_changed")
+        case None: ()
     val next = PackageRegistryPublicationHeadV1(registry: approval.signing_scope.registry,
         generation: approval.signing_scope.generation, policy_revision: approval.signing_scope.policy_revision,
         snapshot_sha256: approval.signing_scope.snapshot_sha256, denial_content_sha256: approval.signing_scope.denial_content_sha256,
@@ -168,9 +219,14 @@ fn _local_under_lock(roots: PackageLocalPublicationRootsV1, window: PackageLocal
     val final_clock = time_now_unix_micros() / 1000000
     if final_clock < now: return Err("local_clock_rollback")
     val final_plan = _local_fresh_plan(window, unsigned, signed, approval, expected, final_clock)?
-    _local_authorize(roots, window, approval, expected, final_plan, owners)?
+    _local_authorize(roots, window, approval, expected, final_plan, owners, hosted)?
     _local_current(expected, owners)?
     if final_plan.disposition == PackageRegistryPublicationDispositionV1.AlreadyCurrentExactBytes:
+        match hosted:
+            case Some(configuration):
+                verify_hosted_package_snapshot_pointer_v1(unsigned, signed, approval, expected,
+                    configuration.binding, configuration.timeout_ms)?
+            case None: ()
         return Ok(PackageLocalPublicationOutcomeV1.AlreadyCurrent(next))
     val activation = match final_plan.activation:
         case Some(value): value
@@ -194,6 +250,14 @@ fn _local_under_lock(roots: PackageLocalPublicationRootsV1, window: PackageLocal
                 return Ok(PackageLocalPublicationOutcomeV1.CommittedNeedsRecovery(next, "local_pointer_readback_mismatch"))
     if not directory_fsync(roots.public_root):
         return Ok(PackageLocalPublicationOutcomeV1.CommittedNeedsRecovery(next, "local_pointer_directory_sync_failed"))
+    match hosted:
+        case Some(configuration):
+            val readback = verify_hosted_package_snapshot_pointer_v1(unsigned, signed, approval,
+                PackageRegistryPublicationStateV1.Published(next), configuration.binding, configuration.timeout_ms)
+            match readback:
+                case Err(reason): return Ok(PackageLocalPublicationOutcomeV1.CommittedNeedsRecovery(next, reason))
+                case Ok(_): ()
+        case None: ()
     Ok(PackageLocalPublicationOutcomeV1.Activated(next))
 
 fn _local_fresh_plan(window: PackageLocalPublicationWindowV1, unsigned: PackageUnsignedSnapshotExport,
@@ -211,15 +275,21 @@ fn _local_fresh_plan(window: PackageLocalPublicationWindowV1, unsigned: PackageU
 
 fn _local_authorize(roots: PackageLocalPublicationRootsV1, window: PackageLocalPublicationWindowV1,
         approval: PackageSnapshotPublicationApprovalV1, expected: PackageRegistryPublicationStateV1,
-        plan: PackageRegistrySnapshotPublicationPlanV1, owners: LocalPublicationOwners) -> Result<(), text>:
+        plan: PackageRegistrySnapshotPublicationPlanV1, owners: LocalPublicationOwners,
+        hosted: PackageHostedLocalReadbackV1?) -> Result<(), text>:
     _local_root_match(roots.public_root, owners.public_owner)?
     _local_root_match(roots.private_root, owners.private_owner)?
     owners.public_owner.stage_child_match_v1("objects", owners.object_parent)?
     owners.object_parent.stage_child_match_v1("sha256", owners.objects)?
     owners.private_owner.stage_child_match_v1("approvals", owners.approvals)?
     owners.private_owner.stage_child_match_v1("receipts", owners.receipts)?
-    val canonical = package_local_publication_approval_bytes_v1(roots, window, approval, expected,
-        owners.public_owner.stage_identity_v1()?, owners.private_owner.stage_identity_v1()?, plan.immutable_set_sha256)?
+    val public_identity = owners.public_owner.stage_identity_v1()?
+    val private_identity = owners.private_owner.stage_identity_v1()?
+    val canonical = match hosted:
+        case Some(value): package_hosted_local_publication_approval_bytes_v1(roots, window, approval, expected,
+            public_identity, private_identity, plan.immutable_set_sha256, value)?
+        case None: package_local_publication_approval_bytes_v1(roots, window, approval, expected,
+            public_identity, private_identity, plan.immutable_set_sha256)?
     val bytes = _local_read(owners.approvals, approval.approval_receipt_sha256 + ".sdn")?
     if package_bytes_sha256(bytes)? != approval.approval_receipt_sha256 or not _signing_bytes_equal(bytes, canonical):
         return Err("local_operator_approval_binding_mismatch")

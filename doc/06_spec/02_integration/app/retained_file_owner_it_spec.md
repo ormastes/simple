@@ -11,10 +11,17 @@ coverage or host qualification has been observed.
 2. Read two bytes sequentially, read the first two bytes positionally, then read
    the remaining bytes through the original owner. Check logical position and
    EOF without losing or duplicating bytes. Reject reads after close.
-3. Request three bytes from a two-byte file. Exact read must fail with truncation
+3. Create a six-byte file containing zero and high bytes. Read a sequential
+   prefix, then exact positional ranges from the middle and end without moving
+   the cursor. Reject zero, oversized and out-of-range requests; verify that
+   all remaining bytes are still readable sequentially, then close the owner.
+4. Request three bytes from a two-byte file. Exact read must fail with truncation
    while preserving the consumed position. Zero-byte reads succeed; negative or
    oversized exact records fail without further cursor progress.
 
 All setup uses real temporary files. No fake native handles or simulated I/O
 results substitute for production operations. Partial native write failure is
 source-reviewed (state advances per completed chunk), not fault-injection proven.
+Positive short native positional reads are handled by the exact reader's bounded
+progress loop. Short-read injection and the native integration scenario remain
+unverified until a qualified runner is available.

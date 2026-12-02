@@ -7,7 +7,7 @@
 use app.pkg.add_manifest.{PackageAddRequest, package_add_request, add_dependency_manifest_source, valid_package_dependency_alias}
 use app.pkg.manifest.{PackageManifest, Dependency, parse_manifest, parse_manifest_file, generate_manifest}
 use app.pkg.resolver.{resolve_all, ResolvedDep, ResolutionResult, locked_git_dependency, is_git_commit_id, confirm_git_origin, _locked_git_cache}
-use app.pkg.lock.{LockFile, LockEntry, parse_lock_file, write_lock_file, generate_lock_content}
+use app.pkg.lock.{LockFile, LockEntry, parse_lock_file, write_lock_file, generate_lock_content, require_no_pending_git_update}
 use std.nogc_sync_mut.io.process_ops.{process_run}
 use app.io.env_ops.{env_get}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow, dir_remove}
@@ -488,6 +488,8 @@ fn install_package_layout(layout: PackageInstallLayout, frozen: bool, dry_run: b
 
 fn _install_package_layout_locked(layout: PackageInstallLayout, frozen: bool, dry_run: bool,
         include_dev: bool, quiet: bool, added_view: PackageAddViewAttempt? = None) -> Result<PackageInstallSummary, text>:
+    if not dry_run:
+        require_no_pending_git_update(layout.lock_path)?
     if not file_exists(layout.manifest_path):
         return Err("Manifest file not found: " + layout.manifest_path)
     # Parse and bind the same bytes; a second read could race a workspace edit.
@@ -672,6 +674,7 @@ pub fn add_package_layout(layout: PackageInstallLayout, request: PackageAddReque
 
 fn _add_package_layout_locked(layout: PackageInstallLayout, request: PackageAddRequest,
         quiet: bool) -> Result<PackageInstallSummary, text>:
+    require_no_pending_git_update(layout.lock_path)?
     val original = _read_package_source(layout.manifest_path)?
     val prospective = add_dependency_manifest_source(original, request)?
     val added_view = _prepare_added_view_attempt(layout, request.dependency.name)?
@@ -705,6 +708,11 @@ fn do_remove(project_dir: text, package_name: text, dev_only: bool) -> i64:
     result
 
 fn _do_remove_locked(project_dir: text, package_name: text, dev_only: bool) -> i64:
+    match require_no_pending_git_update(project_dir + "/package.lock.sdn"):
+        case Ok(_): ()
+        case Err(reason):
+            print "pkg remove: {reason}"
+            return 1
     if not valid_package_view_name(package_name):
         print "pkg remove: invalid dependency name"
         return 1

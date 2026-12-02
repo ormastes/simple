@@ -4,9 +4,10 @@
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorVariant}
 use app.pkg.archive_host.{PackageArchiveHost, require_package_variant_host}
 use app.pkg.archive_selection.{PackageArchiveSelection, PackageArchiveRequest, select_package_archive}
-use app.pkg.registry_dependency.{PackageRegistryDependency, registry_dependency_applies_to_host}
+use app.pkg.registry_dependency.{PackageRegistryDependency, registry_dependency_applies_to_host, _registry_dependency_record}
 use app.pkg.registry_version.{RegistryVersion, parse_registry_version, compare_registry_versions, registry_version_satisfies}
 use app.pkg.release_sidecar.{PackageReleaseSidecar}
+use std.common.sdn.encode.{sdn_encode_canonical}
 
 val REGISTRY_GRAPH_CATALOG_LIMIT = 512
 val REGISTRY_GRAPH_NODE_LIMIT = 128
@@ -263,6 +264,21 @@ fn _graph_preferred(left: RegistryGraphChoice, right: RegistryGraphChoice, avail
     # Build metadata has no SemVer precedence; exact spelling breaks the tie.
     return left.selection.identity.version < right.selection.identity.version
 
+# Both solving and frozen replay validate the full active declaration list
+# before constructing a canonical edge set. The signed sidecar bytes and
+# their digest remain unchanged. One source name binds one selected identity.
+fn _graph_distinct_edges(edges: [PackageRegistryGraphEdge]) -> [PackageRegistryGraphEdge]:
+    if edges.len() < 2:
+        return edges
+    var seen: Dict<text, text> = {}
+    var distinct: [PackageRegistryGraphEdge] = []
+    for edge in edges:
+        val key = edge.source.name + "\n" + sdn_encode_canonical(_registry_dependency_record(edge.dependency))
+        if not seen.contains_key(key):
+            distinct.push(edge)
+            seen[key] = edge.source.name
+    distinct
+
 fn _graph_result(root: PackageArchiveSelection, state: RegistryGraphSearchState,
         edges: [PackageRegistryGraphEdge]) -> PackageRegistryGraph:
     var names: [text] = []
@@ -288,7 +304,7 @@ fn _graph_result(root: PackageArchiveSelection, state: RegistryGraphSearchState,
         for edge in edges:
             if edge.source.name == name:
                 ordered_edges.push(edge)
-    PackageRegistryGraph(root: root, nodes: nodes, edges: ordered_edges)
+    PackageRegistryGraph(root: root, nodes: nodes, edges: _graph_distinct_edges(ordered_edges))
 
 fn _graph_same_identity(left: PackageDescriptorIdentity, right: PackageDescriptorIdentity) -> bool:
     left.registry == right.registry and left.name == right.name and left.version == right.version and left.kind == right.kind

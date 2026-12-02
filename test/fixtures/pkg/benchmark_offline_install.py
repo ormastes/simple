@@ -42,6 +42,62 @@ def long_path(path):
     return Path("\\\\?\\" + str(path)) if os.name == "nt" else path
 
 
+def observe_installation(store, payload_relative, *, hash_contents):
+    """Observe only committed payload and receipt files, outside timed work."""
+    store = long_path(store)
+    pointer, = store.rglob("active.sdn")
+    payload, = store.rglob("payload.bin")
+    payload_parts = Path(payload_relative).parts
+    generation = payload.parents[len(payload_parts) - 1]
+    assert payload.relative_to(generation) == Path(payload_relative)
+    assert generation.parent == pointer.parent
+    receipt = generation.with_name(generation.name + ".sdn")
+    paths = [pointer, receipt] + [path for path in generation.rglob("*") if path.is_file()]
+    assert payload in paths and receipt.is_file()
+    observations = {}
+    for path in paths:
+        state = path.stat()
+        metadata = (state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns)
+        observations[path.relative_to(pointer.parent).as_posix()] = (
+            metadata, file_digest(path) if hash_contents or path in (pointer, receipt) else None)
+    return observations
+
+
+def metadata_only(observation):
+    # Pointer and generation receipt sit at the slot root; read both each time.
+    return {path: (metadata, digest if "/" not in path else None)
+            for path, (metadata, digest) in observation.items()}
+
+
+def check_observation_fixture():
+    with tempfile.TemporaryDirectory(prefix="pkg-observation-") as temporary:
+        store = Path(temporary).resolve()
+        generation = store / ".simple-package-stage--fixture"
+        payload = generation / "lib/payload.bin"
+        payload.parent.mkdir(parents=True)
+        payload.write_bytes(b"ABC")
+        (store / "active.sdn").write_bytes(b"active")
+        (store / (generation.name + ".sdn")).write_bytes(b"receipt")
+        before = observe_installation(store, "lib/payload.bin", hash_contents=True)
+        assert len(before) == 3
+        assert observe_installation(store, "lib/payload.bin", hash_contents=False) == metadata_only(before)
+        # A same-length, same-timestamp rewrite is observable in the hash check.
+        state = payload.stat()
+        payload.write_bytes(b"XYZ")
+        os.utime(payload, ns=(state.st_atime_ns, state.st_mtime_ns))
+        assert observe_installation(store, "lib/payload.bin", hash_contents=False) == metadata_only(before)
+        changed = observe_installation(store, "lib/payload.bin", hash_contents=True)
+        assert changed != before
+        pointer = store / "active.sdn"
+        state = pointer.stat()
+        pointer.write_bytes(b"forged")
+        os.utime(pointer, ns=(state.st_atime_ns, state.st_mtime_ns))
+        assert observe_installation(store, "lib/payload.bin", hash_contents=False) != metadata_only(before)
+        # A second member changes the committed generation inventory.
+        (generation / "extra").write_bytes(b"new")
+        assert len(observe_installation(store, "lib/payload.bin", hash_contents=False)) == 4
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, nargs="?")
@@ -61,7 +117,8 @@ def main():
         assert distribution([1, 2])["median_ns_decimal"] == "1.5"
         assert distribution(list(range(1, 21)))["p95_nearest_rank_ns"] == 19
         assert fixture.sdn({"schema": "simple-package-benchmark/1", "counts": [1, 2]})
-        print("PASS statistics and SDN report smoke; no native benchmark executed")
+        check_observation_fixture()
+        print("PASS statistics, SDN and committed-file observation smoke; no native benchmark executed")
         return
     if not args.binary or not args.archive or not args.target:
         parser.error("binary, archive and --target are required")
@@ -118,8 +175,7 @@ def main():
     assert len(payloads) == 1 and file_digest(payloads[0]) == expected_payload, root
     pointers = list(long_path(correctness_store).rglob("active.sdn"))
     assert len(pointers) == 1, root
-    pointer = pointers[0]
-    pointer_before = pointer.read_bytes(), pointer.stat().st_mtime_ns
+    correctness_before = observe_installation(correctness_store, args.payload, hash_contents=True)
     raw = snapshot / "objects/sha256" / (archive_sha + ".spk")
     held = raw.with_suffix(".held")
     raw.rename(held)
@@ -127,7 +183,7 @@ def main():
         run("correctness-no-artifact-warm", correctness_store, "already_active")
     finally:
         held.rename(raw)
-    assert (pointer.read_bytes(), pointer.stat().st_mtime_ns) == pointer_before, root
+    assert observe_installation(correctness_store, args.payload, hash_contents=True) == correctness_before, root
     with raw.open("r+b") as source:
         original = source.read(1)
         source.seek(0)
@@ -147,13 +203,16 @@ def main():
         cold.append(elapsed)
     warm_store = root / "warm"
     run("warm-preparation-unmeasured", warm_store, "activated")
-    warm_pointer, = long_path(warm_store).rglob("active.sdn")
-    warm_before = warm_pointer.read_bytes(), warm_pointer.stat().st_mtime_ns
+    warm_payload, = long_path(warm_store).rglob("payload.bin")
+    assert file_digest(warm_payload) == expected_payload, root
+    warm_before = observe_installation(warm_store, args.payload, hash_contents=True)
+    warm_metadata = metadata_only(warm_before)
     warm = []
     for trial in range(args.trials):
         elapsed, _ = run(f"warm-{trial}", warm_store, "already_active")
         warm.append(elapsed)
-        assert (warm_pointer.read_bytes(), warm_pointer.stat().st_mtime_ns) == warm_before, root
+        assert observe_installation(warm_store, args.payload, hash_contents=False) == warm_metadata, root
+    assert observe_installation(warm_store, args.payload, hash_contents=True) == warm_before, root
     assert file_digest(binary) == binary_sha and file_digest(archive) == archive_sha
     version = subprocess.run([str(binary), "--version"], cwd=root, env=clean_env,
                              capture_output=True, text=True, timeout=30)
@@ -174,9 +233,14 @@ def main():
               "filesystem_operator_description": args.filesystem_description,
               "os_page_cache": "uncontrolled", "network": "offline snapshot provider",
               "timing_scope": "process spawn through captured stdout/stderr completion; validation excluded",
-              "correctness": "passed separately: payload bytes, unavailable-artifact warm, unchanged pointer, corruption refusal",
+              "correctness": "passed separately: payload bytes, unavailable-artifact warm, unchanged committed files, corruption refusal",
               "fresh_store": distribution(cold), "already_active": distribution(warm),
               "observed_status_counts": {"measured_activated": len(cold), "measured_already_active": len(warm)},
+              "observed_warm_invariants": {"unavailable_artifact_replays": 1,
+                  "measured_replays_checked": len(warm),
+                  "committed_files_including_pointer_and_receipt": len(warm_before),
+                  "unchanged_paths_size_mtime_and_reported_file_identity": True,
+                  "unchanged_final_committed_file_sha256": True},
               "work_counters": "not instrumented; no transfer/decode/build/RSS claims"}
     report_path = root / "benchmark.sdn"
     report_path.write_text(fixture.sdn(report) + "\n", encoding="utf-8")
