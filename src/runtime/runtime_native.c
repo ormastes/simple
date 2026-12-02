@@ -18481,7 +18481,7 @@ int64_t rt_file_size(const uint8_t* path_ptr, uint64_t path_len) {
 }
 
 static char* rt_core_text_arg_to_cstr(const uint8_t* ptr, uint64_t len) {
-    if (!ptr && len != 0) return NULL;
+    if ((!ptr && len != 0) || len > (uint64_t)SIZE_MAX - 1 || len > (uint64_t)INT64_MAX) return NULL;
     char* out = (char*)rt_observed_malloc_v1((size_t)len + 1);
     if (!out) return NULL;
     if (len != 0) memcpy(out, ptr, (size_t)len);
@@ -20568,7 +20568,7 @@ static SplArray* rt_process_run_array(const char* cmd, uint64_t cmd_len, SplArra
     return rt_process_run_bounded(cmd, cmd_len, args, 0, -1);
 #else
     SplArray* result = rt_array_new(3);
-    if (!cmd || cmd_len == 0) {
+    if (!cmd || cmd_len == 0 || cmd_len > (uint64_t)SIZE_MAX - 1 || cmd_len > (uint64_t)INT64_MAX) {
         rt_array_push(result, rt_string_new((const uint8_t*)"", 0));
         rt_array_push(result, rt_string_new((const uint8_t*)"missing command", 15));
         rt_array_push(result, rt_value_int(-1));

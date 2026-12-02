@@ -88,6 +88,13 @@ extern bool rt_madvise(int64_t addr, int64_t size, int64_t advice);
 
 extern int64_t rt_file_lock(const uint8_t* path_ptr, uint64_t path_len, int64_t timeout_secs);
 extern bool rt_file_unlock(int64_t handle);
+extern int32_t rt_file_open(const uint8_t* path_ptr, uint64_t path_len, int32_t mode);
+extern int64_t rt_io_file_open_read(const uint8_t* path_ptr, uint64_t path_len);
+extern bool rt_io_file_close(int64_t fd);
+extern int64_t rt_io_file_read_all_binary(int64_t fd);
+extern int64_t rt_array_len(void* array);
+extern int64_t rt_array_get(void* array, int64_t idx);
+extern void rt_array_free(void* array);
 
 static int failures = 0;
 
@@ -329,6 +336,45 @@ static void check_file_lock(void) {
     }
 }
 
+static void check_text_len_guard_and_binary_read(void) {
+    /* A mis-passed negative length (-1 / UINT64_MAX) must fail closed rather than wrapping len + 1. */
+    CHECK(rt_file_open((const uint8_t*)"missing", UINT64_MAX, 0) == -1,
+          "rt_file_open rejects UINT64_MAX path length without wrapping");
+
+    const size_t sizes[] = {0u, 4096u, 8192u};
+    char path[] = "/tmp/rt_bucket2_bin_XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0, "mkstemp for binary read fixture must succeed");
+    if (fd < 0) return;
+    close(fd);
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        size_t n = sizes[s];
+        FILE* f = fopen(path, "wb");
+        CHECK(f != NULL, "fopen binary read fixture");
+        if (!f) break;
+        for (size_t i = 0; i < n; i++) fputc((int)((i * 37u + 1u) & 0xffu), f);
+        fclose(f);
+
+        int64_t rfd = rt_io_file_open_read((const uint8_t*)path, strlen(path));
+        CHECK(rfd >= 0, "rt_io_file_open_read succeeds");
+        if (rfd >= 0) {
+            int64_t arr = rt_io_file_read_all_binary(rfd);
+            CHECK(arr != 3, "rt_io_file_read_all_binary returns array");
+            CHECK(rt_io_file_close(rfd), "rt_io_file_close succeeds");
+            if (arr != 3) {
+                void* a = (void*)(uintptr_t)arr;
+                CHECK(rt_array_len(a) == (int64_t)n, "rt_io_file_read_all_binary preserves exact length");
+                if (n > 0) {
+                    CHECK(rt_array_get(a, (int64_t)(n - 1)) == (int64_t)(((n - 1) * 37u + 1u) & 0xffu),
+                          "rt_io_file_read_all_binary preserves tail byte");
+                }
+                rt_array_free(a);
+            }
+        }
+    }
+    unlink(path);
+}
+
 int main(void) {
     check_time_remove_fsync();
     check_progress();
@@ -340,6 +386,7 @@ int main(void) {
     check_log();
     check_mmap_family();
     check_file_lock();
+    check_text_len_guard_and_binary_read();
     if (failures == 0) {
         printf("PASS: bootstrap core-C lane bucket2-misc additions behave correctly\n");
         return 0;
