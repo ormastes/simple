@@ -1,0 +1,358 @@
+#!/bin/sh
+# Contract test for the 7-phase main entry (scripts/bootstrap/bootstrap.shs),
+# thin launchers (.sh/.ps1/.cmd), phase1.shs, and phase2.shs:
+# phase-range resolution, aliases, optional phases, --path-check, receipt
+# validation/pass-through, summary.sdn emission, and fail-closed arg handling.
+# Dry-run / path-check / isolated mock fixtures only -- nothing is built.
+# Plan: doc/03_plan/infra/bootstrap/bootstrap_7phase_redesign_2026-12-01.md
+set -eu
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+entry="$repo/scripts/bootstrap/bootstrap.shs"
+entry_sh="$repo/scripts/bootstrap/bootstrap.sh"
+entry_ps1="$repo/scripts/bootstrap/bootstrap.ps1"
+entry_cmd="$repo/scripts/bootstrap/bootstrap.cmd"
+phase1="$repo/scripts/bootstrap/phase1.shs"
+phase2="$repo/scripts/bootstrap/phase2.shs"
+
+fixture=$(mktemp -d)
+trap 'rm -rf "$fixture"' EXIT HUP INT TERM
+log="$fixture/log"
+
+# Poison heavy compiler/linker binaries for --path-check probes
+poison="$fixture/poison-bin"
+mkdir -p "$poison"
+for tool in cargo rustc clang clang++ clang-cl lld ld.lld lld-link llvm-ar; do
+  cat >"$poison/$tool" <<'EOF_POISON'
+#!/bin/sh
+echo "FATAL: heavy tool invoked during --path-check ($0 $*)" >&2
+exit 99
+EOF_POISON
+  chmod +x "$poison/$tool"
+done
+
+run() { code=0; sh "$entry" "$@" >"$log" 2>&1 || code=$?; }
+run_p1() { code=0; sh "$phase1" "$@" >"$log" 2>&1 || code=$?; }
+run_p2() { code=0; sh "$phase2" "$@" >"$log" 2>&1 || code=$?; }
+phases() { grep '^PHASE_PLAN|' "$log" | sed 's/^PHASE_PLAN|phase=\([0-9]\).*/\1/' | tr '\n' ' ' | sed 's/ $//'; }
+fail() { echo "FAIL: $*" >&2; cat "$log" >&2; exit 1; }
+
+# 1. Help
+run --help; [ "$code" -eq 0 ] || fail help exit; grep -q '^Usage:' "$log" || fail help usage
+for p in 1 2 3 4 5 6 7; do grep -q "phase$p.shs" "$log" || fail "help names phase$p"; done
+
+# 2. Dry-run phase planning
+run --dry-run;                       [ "$(phases)" = "4 5" ]         || fail "default plan: $(phases)"
+run --dry-run --full;                [ "$(phases)" = "1 2 3 4 5" ]   || fail "full plan: $(phases)"
+run --dry-run --from=1 --to=2;       [ "$(phases)" = "1 2" ]         || fail "from1-to2 plan: $(phases)"
+run --dry-run --from=2 --to=3;       [ "$(phases)" = "2 3" ]         || fail "from2-to3 plan: $(phases)"
+run --dry-run --with-p6 --with-p7;   [ "$(phases)" = "4 5 6 7" ]     || fail "optional plan: $(phases)"
+run --dry-run --full --with-p6;      [ "$(phases)" = "1 2 3 4 5 6" ] || fail "full+p6: $(phases)"
+run --dry-run --to=2 --full;         [ "$(phases)" = "1 2" ]         || fail "full --to=2: $(phases)"
+
+# 3. --debug-only is forwarded to phase 4 only.
+run --dry-run --debug-only
+grep -q '^PHASE_PLAN|phase=4|.*--debug-only' "$log" || fail "debug-only reaches phase4"
+grep '^PHASE_PLAN|phase=5' "$log" | grep -q -- '--debug-only' && fail "debug-only must not reach phase5"
+
+# 4. Compatibility aliases accepted with one deprecation line each.
+run --dry-run --full-cli;        [ "$(phases)" = "4 5" ] || fail "full-cli alias: $(phases)"
+grep -q 'deprecated: --full-cli' "$log" || fail "full-cli deprecation line"
+run --dry-run --full-bootstrap;  [ "$(phases)" = "1 2 3 4 5" ] || fail "full-bootstrap alias: $(phases)"
+grep -q 'deprecated: --full-bootstrap' "$log" || fail "full-bootstrap deprecation line"
+run --dry-run --stop-after-stage2 --full-bootstrap; [ "$(phases)" = "1 2" ] || fail "stop-after-stage2 alias: $(phases)"
+run --dry-run --stop-after-seed --full; [ "$(phases)" = "1" ] || fail "stop-after-seed alias: $(phases)"
+run --dry-run --skip-seed;       [ "$(phases)" = "4 5" ] || fail "skip-seed alias: $(phases)"
+
+# 5. Pass-through options (both = and space forms) reach planned phases verbatim.
+run --dry-run --jobs=7 --backend=cranelift
+for p in 4 5; do
+  grep "^PHASE_PLAN|phase=$p|" "$log" | grep -q -- '--jobs=7' || fail "jobs reaches phase$p"
+  grep "^PHASE_PLAN|phase=$p|" "$log" | grep -q -- '--backend=cranelift' || fail "backend reaches phase$p"
+done
+run --dry-run --jobs 9 --output "$fixture/o"
+grep '^PHASE_PLAN|phase=4|' "$log" | grep -q -- '--jobs=9' || fail "space-form jobs"
+grep '^PHASE_PLAN|phase=4|' "$log" | grep -q -- "--output=$fixture/o" || fail "space-form output"
+
+# 6. Receipt pass-through and fail-closed validation
+run --dry-run --bootstrap-receipt=/tmp/fake.receipt
+grep '^PHASE_PLAN|phase=4|' "$log" | grep -q -- '--bootstrap-receipt=/tmp/fake.receipt' || fail "receipt reaches phase4"
+grep '^PHASE_PLAN|phase=5|' "$log" | grep -q -- '--bootstrap-receipt=' && fail "receipt must not reach phase5"
+
+run --dry-run --full --bootstrap-receipt=/tmp/fake.receipt
+grep '^PHASE_PLAN|phase=1|' "$log" | grep -q -- '--bootstrap-receipt=' && fail "receipt must not reach receipt-free phase1"
+grep '^PHASE_PLAN|phase=2|' "$log" | grep -q -- '--bootstrap-receipt=' && fail "receipt must not reach receipt-free phase2"
+grep '^PHASE_PLAN|phase=3|' "$log" | grep -q -- '--bootstrap-receipt=/tmp/fake.receipt' || fail "receipt reaches phase3"
+grep '^PHASE_PLAN|phase=4|' "$log" | grep -q -- '--bootstrap-receipt=/tmp/fake.receipt' || fail "receipt reaches phase4 under full"
+
+run --dry-run --from=1 --to=2 --produce-receipt=verify-landed-compiler-fix
+[ "$code" -eq 0 ] || fail "stage3 produce-receipt dry-run exit $code"
+grep '^PHASE_PLAN|phase=2|' "$log" | grep -q -- '--produce-receipt=verify-landed-compiler-fix' || fail "produce-receipt reaches phase2"
+grep '^PHASE_PLAN|phase=1|' "$log" | grep -q -- '--produce-receipt=' && fail "produce-receipt must not reach phase1"
+
+run --dry-run --produce-receipt=release-trust-verification
+[ "$code" -eq 0 ] || fail "stage4 produce-receipt dry-run exit $code"
+grep '^PHASE_PLAN|phase=4|' "$log" | grep -q -- '--produce-receipt=release-trust-verification' || fail "produce-receipt reaches phase4"
+
+for bad_pr in release unknown ''; do
+  run --dry-run --from=1 --to=2 "--produce-receipt=$bad_pr"
+  [ "$code" -eq 64 ] || fail "bad produce-receipt '$bad_pr' exit $code"
+  grep -q 'typed-reason-not-allowed-for-target' "$log" || fail "bad produce-receipt diagnostic"
+done
+run --dry-run --from=1 --to=2 --produce-receipt=release-trust-verification
+[ "$code" -eq 64 ] || fail "stage4 reason on p2-only exit $code"
+run --dry-run --from=4 --to=5 --produce-receipt=verify-landed-compiler-fix
+[ "$code" -eq 64 ] || fail "stage3 reason on p4-only exit $code"
+
+run --validate-bootstrap-receipt
+[ "$code" -eq 64 ] || fail "validate without receipt exit $code"
+run --validate-bootstrap-receipt --bootstrap-receipt="$fixture/nonexistent.receipt" --output="$fixture/no-side-effect"
+[ "$code" -eq 64 ] || fail "validate missing receipt exit $code"
+[ ! -e "$fixture/no-side-effect" ] || fail "receipt refusal created output"
+
+run_p1 --bootstrap-receipt=/tmp/r
+[ "$code" -eq 64 ] || fail "phase1 refuses bootstrap-receipt ($code)"
+run_p2 --bootstrap-receipt=/tmp/r
+[ "$code" -eq 64 ] || fail "phase2 refuses bootstrap-receipt ($code)"
+
+# 7. --path-check probes (with poisoned compilers)
+PATH="$poison:$PATH" run --path-check
+[ "$code" -eq 0 ] || fail "default path-check exit $code"
+grep -q '^PATH_ACTION|.*|phase=p4|' "$log" || fail "default path-check p4"
+grep -q '^PATH_ACTION|.*|phase=p5|' "$log" || fail "default path-check p5"
+grep -q '^PATH_SUMMARY|script=bootstrap\.shs|.*|status=PASS$' "$log" || fail "default path-check summary"
+
+PATH="$poison:$PATH" run --full --path-check
+[ "$code" -eq 0 ] || fail "full path-check exit $code"
+grep -q '^PATH_ACTION|script=phase1\.shs|.*|phase=p1|step=cargo-seed-build|' "$log" || fail "full path-check p1"
+grep -q '^PATH_ACTION|script=phase2\.shs|.*|phase=p2|step=seed-to-stage2|' "$log" || fail "full path-check p2"
+grep -q '^PATH_SUMMARY|script=bootstrap\.shs|.*|status=PASS$' "$log" || fail "full path-check summary"
+
+PATH="$poison:$PATH" run --from=1 --to=2 --path-check --produce-receipt=verify-landed-compiler-fix
+[ "$code" -eq 0 ] || fail "p1-p2 produce-receipt path-check exit $code"
+grep -q '^PATH_ACTION|script=phase2\.shs|.*|phase=p2|step=stage3-provenance-selfhost|' "$log" || fail "p2 tail stage3 path-check"
+
+# phase1 GNU default vs --msvc and options
+PATH="$poison:$PATH" run_p1 --path-check --simulate-host=windows-x86_64
+[ "$code" -eq 0 ] || fail "p1 win default path-check exit $code"
+grep -q '^PATH_ACTION|script=phase1\.shs|platform=windows|cpu=x86_64|win_config=mingw|phase=p1|' "$log" || fail "p1 default gnu/mingw"
+PATH="$poison:$PATH" run_p1 --path-check --simulate-host=windows-x86_64 --msvc
+[ "$code" -eq 0 ] || fail "p1 win msvc path-check exit $code"
+grep -q '^PATH_ACTION|script=phase1\.shs|platform=windows|cpu=x86_64|win_config=msvc|phase=p1|' "$log" || fail "p1 msvc"
+
+run_p1 --dry-run --cargo-features=llvm --seed-dir="$fixture/seed" --fresh-cache --mingw \
+  --progress-log="$fixture/p1.log" --max-rss-kib=1024 --rss-cap-mode=monitor --timeout-seconds=60
+[ "$code" -eq 0 ] || fail "p1 dry-run exit $code"
+grep -q '^PHASE1_PLAN|.*|win_config=mingw|abi=gnu|cargo_features=llvm|' "$log" || fail "p1 dry-run plan"
+grep -q '^PHASE1_CMD|.*--stop-after-seed.*--fresh-cache' "$log" || fail "p1 dry-run cmd"
+grep -q "^PHASE1_CMD|.*--progress=$fixture/p1.log" "$log" || fail "p1 translated --progress-log"
+grep -q -- '--progress-log\|--max-rss-kib\|--rss-cap-mode\|--timeout-seconds' "$log" && fail "p1 leaked untranslated flags to bootstrap-from-scratch"
+
+run_p1 --dry-run --cargo-features=none
+[ "$code" -eq 0 ] || fail "p1 cargo-features=none exit $code"
+run_p1 --dry-run --cargo-features=custom-bad
+[ "$code" -eq 2 ] || fail "p1 invalid cargo-features exit $code"
+run_p1 --dry-run --backend=cranelift --cargo-features=llvm
+[ "$code" -eq 2 ] || fail "p1 cranelift+llvm cargo-features exit $code"
+run_p1 --dry-run --deploy
+[ "$code" -eq 2 ] || fail "p1 rejects --deploy ($code)"
+run_p1 --dry-run --max-rss-kib=abc
+[ "$code" -eq 2 ] || fail "p1 rejects non-numeric max-rss-kib ($code)"
+
+run_p2 --dry-run --refresh-source-cache="$fixture/src-cache" --produce-receipt=verify-landed-compiler-fix --output="$fixture/p2out" \
+  --progress-log="$fixture/p2.log" --max-rss-kib=2048 --rss-cap-mode=enforce --timeout-seconds=90
+[ "$code" -eq 0 ] || fail "p2 dry-run exit $code"
+grep -q '^PHASE2_PLAN|.*|produce_receipt=verify-landed-compiler-fix' "$log" || fail "p2 dry-run plan"
+grep -q -- '--stop-after-stage2' "$log" || fail "p2 dry-run stage2 cmd"
+grep -q -- '--resume-stage3-from-admitted=' "$log" || fail "p2 dry-run stage3 tail cmd"
+grep -q "^PHASE2_CMD|.*--progress=$fixture/p2.log" "$log" || fail "p2 translated --progress-log"
+grep -q -- '--progress-log\|--max-rss-kib\|--rss-cap-mode\|--timeout-seconds' "$log" && fail "p2 leaked untranslated flags to bootstrap-from-scratch"
+
+run_p2 --dry-run --deploy
+[ "$code" -eq 2 ] || fail "p2 rejects --deploy ($code)"
+run_p2 --dry-run --rss-cap-mode=bogus
+[ "$code" -eq 2 ] || fail "p2 rejects bogus rss-cap-mode ($code)"
+
+# 7b. Phase-scoped flag routing in bootstrap.shs (--full --deploy --no-mcp --clean-release --diagnostics=debug etc.)
+run --dry-run --full --deploy --no-mcp --clean-release --diagnostics=debug \
+  --refresh-source-cache="$fixture/src-cache" --cargo-features=llvm
+[ "$code" -eq 0 ] || fail "full+deploy+scoped flags dry-run exit $code"
+grep '^PHASE_PLAN|phase=1|' "$log" | grep -q -- '--cargo-features=llvm' || fail "p1 got --cargo-features"
+for bad_p1 in --deploy --no-mcp --clean-release --diagnostics --refresh-source-cache; do
+  grep '^PHASE_PLAN|phase=1|' "$log" | grep -q -- "$bad_p1" && fail "p1 must not receive $bad_p1"
+done
+grep '^PHASE_PLAN|phase=2|' "$log" | grep -q -- "--refresh-source-cache=$fixture/src-cache" || fail "p2 got --refresh-source-cache"
+for bad_p2 in --deploy --no-mcp --clean-release --diagnostics --cargo-features; do
+  grep '^PHASE_PLAN|phase=2|' "$log" | grep -q -- "$bad_p2" && fail "p2 must not receive $bad_p2"
+done
+grep '^PHASE_PLAN|phase=3|' "$log" | grep -q -- '--diagnostics=debug' || fail "p3 got --diagnostics=debug"
+grep '^PHASE_PLAN|phase=3|' "$log" | grep -q -- '--deploy' && fail "p3 must not receive --deploy"
+grep '^PHASE_PLAN|phase=4|' "$log" | grep -q -- '--clean-release' || fail "p4 got --clean-release"
+grep '^PHASE_PLAN|phase=4|' "$log" | grep -q -- '--diagnostics=debug' || fail "p4 got --diagnostics=debug"
+grep '^PHASE_PLAN|phase=4|' "$log" | grep -q -- '--deploy' && fail "p4 must not receive --deploy"
+grep '^PHASE_PLAN|phase=5|' "$log" | grep -q -- '--deploy' || fail "p5 got --deploy"
+grep '^PHASE_PLAN|phase=5|' "$log" | grep -q -- '--no-mcp' || fail "p5 got --no-mcp"
+grep '^PHASE_PLAN|phase=5|' "$log" | grep -q -- '--clean-release' && fail "p5 must not receive --clean-release"
+
+# 8. Fail closed: unknown flag, bad range, optional phase without opt-in, bad values.
+run --dry-run --no-such-flag;        [ "$code" -eq 2 ] || fail "unknown flag exit $code"
+run --dry-run --from=5 --to=4;       [ "$code" -eq 2 ] || fail "inverted range exit $code"
+run --dry-run --to=0;                [ "$code" -eq 2 ] || fail "to=0 exit $code"
+run --dry-run --from=6;              [ "$code" -eq 2 ] || fail "p6 without --with-p6 exit $code"
+run --dry-run --to=8;                [ "$code" -eq 2 ] || fail "to=8 exit $code"
+run --dry-run --build-mode=shard;    [ "$code" -eq 2 ] || fail "bad build-mode exit $code"
+run --dry-run --backend=gcc;         [ "$code" -eq 2 ] || fail "bad backend exit $code"
+run --dry-run --debug-only --to=2;   [ "$code" -eq 2 ] || fail "debug-only outside phase4 exit $code"
+run --dry-run --debug-only --release-only; [ "$code" -eq 2 ] || fail "debug+release conflict exit $code"
+run --dry-run --skip-seed --full;    [ "$code" -eq 2 ] || fail "skip-seed+full conflict exit $code"
+run --dry-run --skip-apps --full;    [ "$code" -eq 2 ] || fail "skip-apps+full conflict exit $code"
+
+# 9. Default build mode is file-based (one process per file); phased only by argument.
+run --dry-run; grep -q '^PHASE_PLAN|phase=4|.*--build-mode=file' "$log" || fail "default build-mode=file"
+run --dry-run --build-mode=phased; grep -q '^PHASE_PLAN|phase=4|.*--build-mode=phased' "$log" || fail "phased by argument"
+
+# 10. Real run in isolated fixture: missing required phase script fails closed (exit 3), no output side effects.
+missing=$(mktemp -d "$fixture/missing.XXXXXX")
+mkdir -p "$missing/scripts/bootstrap" "$missing/scripts/lib" "$missing/scripts/check/lib"
+cp "$entry" "$missing/scripts/bootstrap/"
+cp "$repo/scripts/lib/host.shs" "$missing/scripts/lib/"
+cp "$repo/scripts/check/lib/bootstrap-planner-admission-bound.shs" "$missing/scripts/check/lib/"
+code=0; sh "$missing/scripts/bootstrap/bootstrap.shs" --from=4 --to=4 --output="$fixture/out" >"$log" 2>&1 || code=$?
+[ "$code" -eq 3 ] || fail "missing phase4.shs exit $code"
+grep -q 'error: required phase script missing: .*phase4.shs' "$log" || fail "missing phase message"
+[ ! -e "$fixture/out" ] || fail "no output side effects on refusal"
+
+# Optional phase script missing => SKIP line with reason, exit 0, summary.sdn written.
+printf '#!/bin/sh\nexit 0\n' >"$missing/scripts/bootstrap/phase4.shs"
+printf '#!/bin/sh\nexit 0\n' >"$missing/scripts/bootstrap/phase5.shs"
+code=0; sh "$missing/scripts/bootstrap/bootstrap.shs" --with-p6 --output="$fixture/out2" >"$log" 2>&1 || code=$?
+[ "$code" -eq 0 ] || fail "optional missing exit $code"
+grep -q '^PHASE_RESULT|phase=6|status=SKIP|reason=phase-script-missing' "$log" || fail "p6 SKIP reason"
+grep -q '^PHASE_RESULT|phase=4|status=PASS' "$log" || fail "p4 PASS row"
+[ -f "$fixture/out2/summary.sdn" ] || fail "summary.sdn missing after pass"
+grep -q 'status: pass' "$fixture/out2/summary.sdn" || fail "summary.sdn status pass"
+grep -q '6, skip, 75, phase-script-missing' "$fixture/out2/summary.sdn" || fail "summary.sdn p6 skip row"
+
+# A failing required phase stops the chain; later phases are not started; summary.sdn records fail.
+printf '#!/bin/sh\nexit 9\n' >"$missing/scripts/bootstrap/phase4.shs"
+code=0; sh "$missing/scripts/bootstrap/bootstrap.shs" --output="$fixture/out3" >"$log" 2>&1 || code=$?
+[ "$code" -eq 9 ] || fail "failing phase propagates exit ($code)"
+grep -q '^PHASE_RESULT|phase=4|status=FAIL|exit=9' "$log" || fail "p4 FAIL row"
+grep -q '^PHASE_RESULT|phase=5' "$log" && fail "phase5 must not start after phase4 FAIL"
+[ -f "$fixture/out3/summary.sdn" ] || fail "summary.sdn missing after fail"
+grep -q 'status: fail' "$fixture/out3/summary.sdn" || fail "summary.sdn status fail"
+
+# 10b. Receipt isolation & target check in isolated fixture:
+#   - Stage3 receipt refused when phase 4 is in plan (including --full and --from=3 --to=4)
+#   - Stage4 receipt refused when neither phase 3 nor 4 is in plan (--from=1 --to=2)
+#   - Under --full --bootstrap-receipt=<stage4>, P1/P2/P5 do NOT see SIMPLE_BOOTSTRAP_REASON_RECEIPT while P3/P4 DO
+rcpt_fx=$(mktemp -d "$fixture/rcpt.XXXXXX")
+mkdir -p "$rcpt_fx/scripts/bootstrap/lib" "$rcpt_fx/scripts/lib" "$rcpt_fx/scripts/check/lib"
+cp "$entry" "$phase1" "$phase2" "$rcpt_fx/scripts/bootstrap/"
+cp "$repo/scripts/lib/host.shs" "$rcpt_fx/scripts/lib/"
+cp "$repo/scripts/bootstrap/lib/centralized-storage.shs" "$rcpt_fx/scripts/bootstrap/lib/"
+cp "$repo/scripts/lib/storage-roots.shs" "$rcpt_fx/scripts/lib/"
+cat >"$rcpt_fx/scripts/check/lib/bootstrap-planner-admission-bound.shs" <<'EOF_STUB_BOUND'
+#!/bin/sh
+bootstrap_planner_v2_verify() { [ -f "$1" ]; }
+bootstrap_planner_v2_field() { sed -n "s/^$1=//p" "$2" | head -n 1; }
+bootstrap_planner_v2_reason_allowed() {
+  case "$1:$2" in
+    //bootstrap:stage3:verify-landed-compiler-fix|//bootstrap:stage4:release-trust-verification) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+EOF_STUB_BOUND
+printf 'target=//bootstrap:stage3\nreason=verify-landed-compiler-fix\n' >"$rcpt_fx/s3.rcpt"
+printf 'target=//bootstrap:stage4\nreason=release-trust-verification\n' >"$rcpt_fx/s4.rcpt"
+cat >"$rcpt_fx/scripts/bootstrap/bootstrap-from-scratch.sh" <<'EOF_MOCK_BFS'
+#!/bin/sh
+printf 'BFS_ENV_RECEIPT=%s\n' "${SIMPLE_BOOTSTRAP_REASON_RECEIPT-UNSET}"
+printf 'BFS_ARGS=%s\n' "$*"
+EOF_MOCK_BFS
+cat >"$rcpt_fx/scripts/bootstrap/phase3.shs" <<'EOF_P3'
+#!/bin/sh
+printf 'P3_ENV_RECEIPT=%s\n' "${SIMPLE_BOOTSTRAP_REASON_RECEIPT-UNSET}"
+EOF_P3
+cat >"$rcpt_fx/scripts/bootstrap/phase4.shs" <<'EOF_P4'
+#!/bin/sh
+printf 'P4_ENV_RECEIPT=%s\n' "${SIMPLE_BOOTSTRAP_REASON_RECEIPT-UNSET}"
+EOF_P4
+cat >"$rcpt_fx/scripts/bootstrap/phase5.shs" <<'EOF_P5'
+#!/bin/sh
+printf 'P5_ENV_RECEIPT=%s\n' "${SIMPLE_BOOTSTRAP_REASON_RECEIPT-UNSET}"
+EOF_P5
+
+code=0; sh "$rcpt_fx/scripts/bootstrap/bootstrap.shs" --full --bootstrap-receipt="$rcpt_fx/s3.rcpt" >"$log" 2>&1 || code=$?
+[ "$code" -eq 64 ] || fail "full with stage3 receipt exit $code"
+grep -q 'planner-admission-target-mismatch: expected //bootstrap:stage4, got //bootstrap:stage3' "$log" || fail "full stage3 receipt mismatch message"
+
+code=0; sh "$rcpt_fx/scripts/bootstrap/bootstrap.shs" --from=3 --to=4 --bootstrap-receipt="$rcpt_fx/s3.rcpt" >"$log" 2>&1 || code=$?
+[ "$code" -eq 64 ] || fail "from3-to4 with stage3 receipt exit $code"
+
+code=0; sh "$rcpt_fx/scripts/bootstrap/bootstrap.shs" --from=1 --to=2 --bootstrap-receipt="$rcpt_fx/s4.rcpt" >"$log" 2>&1 || code=$?
+[ "$code" -eq 64 ] || fail "from1-to2 with receipt exit $code"
+
+code=0; sh "$rcpt_fx/scripts/bootstrap/bootstrap.shs" --full --bootstrap-receipt="$rcpt_fx/s4.rcpt" --output="$rcpt_fx/out" >"$log" 2>&1 || code=$?
+[ "$code" -eq 0 ] || fail "full with stage4 receipt exit $code"
+[ "$(grep -c '^BFS_ENV_RECEIPT=UNSET$' "$log")" -eq 2 ] || fail "P1/P2 must see SIMPLE_BOOTSTRAP_REASON_RECEIPT=UNSET"
+grep -q "^P3_ENV_RECEIPT=$rcpt_fx/s4.rcpt$" "$log" || fail "P3 must receive SIMPLE_BOOTSTRAP_REASON_RECEIPT"
+grep -q "^P4_ENV_RECEIPT=$rcpt_fx/s4.rcpt$" "$log" || fail "P4 must receive SIMPLE_BOOTSTRAP_REASON_RECEIPT"
+grep -q '^P5_ENV_RECEIPT=UNSET$' "$log" || fail "P5 must see SIMPLE_BOOTSTRAP_REASON_RECEIPT=UNSET"
+
+# Ambient SIMPLE_BOOTSTRAP_REASON_RECEIPT must be cleared inside phase1.shs and phase2.shs
+code=0; SIMPLE_BOOTSTRAP_REASON_RECEIPT=/tmp/ambient sh "$rcpt_fx/scripts/bootstrap/phase2.shs" >"$log" 2>&1 || code=$?
+[ "$code" -eq 0 ] || fail "phase2 ambient receipt clear exit $code"
+grep -q '^BFS_ENV_RECEIPT=UNSET$' "$log" || fail "phase2 did not clear ambient SIMPLE_BOOTSTRAP_REASON_RECEIPT"
+
+# phase1 --seed-dir without --output resolves storage root and copies phase1-seed.env + runtime libs
+mkdir -p "$rcpt_fx/src/compiler_rust/target/bootstrap/deps"
+printf 'seed' >"$rcpt_fx/src/compiler_rust/target/bootstrap/simple"
+printf 'seed' >"$rcpt_fx/src/compiler_rust/target/bootstrap/simple.exe"
+printf 'na' >"$rcpt_fx/src/compiler_rust/target/bootstrap/libsimple_native_all.a"
+printf 'bf' >"$rcpt_fx/src/compiler_rust/target/bootstrap/libsimple_compiler_backfill.a"
+printf 'rt' >"$rcpt_fx/src/compiler_rust/target/bootstrap/deps/libsimple_runtime.a"
+cat >"$rcpt_fx/scripts/bootstrap/bootstrap-from-scratch.sh" <<'EOF_MOCK_SEED'
+#!/bin/sh
+out=""
+for a in "$@"; do case "$a" in --output=*) out=${a#*=} ;; esac; done
+[ -n "$out" ] || {
+  d=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+  . "$d/scripts/bootstrap/lib/centralized-storage.shs"
+  simple_bootstrap_storage_init "$d" >/dev/null
+  out=$SIMPLE_BOOTSTRAP_BUILD_ROOT
+}
+mkdir -p "$out"
+printf 'schema=simple-bootstrap-seed-handoff-v1\n' >"$out/phase1-seed.env"
+EOF_MOCK_SEED
+code=0; SIMPLE_USER_STORAGE_ROOT="$rcpt_fx/ustore" SIMPLE_WORKTREE_STORAGE_ROOT="$rcpt_fx/wstore" \
+  sh "$rcpt_fx/scripts/bootstrap/phase1.shs" --seed-dir="$rcpt_fx/seed-copy" >"$log" 2>&1 || code=$?
+[ "$code" -eq 0 ] || fail "phase1 seed-dir copy exit $code"
+[ -f "$rcpt_fx/seed-copy/simple" ] || [ -f "$rcpt_fx/seed-copy/simple.exe" ] || fail "phase1 --seed-dir missing simple"
+for sf in libsimple_native_all.a libsimple_compiler_backfill.a libsimple_runtime.a phase1-seed.env; do
+  [ -f "$rcpt_fx/seed-copy/$sf" ] || fail "phase1 --seed-dir missing $sf"
+done
+
+# 11. Thin launchers
+[ -f "$entry_sh" ] && [ -f "$entry_ps1" ] && [ -f "$entry_cmd" ] || fail "missing thin launchers"
+sh_out=$(sh "$entry_sh" --dry-run --full)
+shs_out=$(sh "$entry" --dry-run --full)
+[ "$sh_out" = "$shs_out" ] || fail "bootstrap.sh output differs from bootstrap.shs"
+
+# Static lint for bootstrap.cmd
+cmd_txt=$(tr -d '\r' <"$entry_cmd")
+printf '%s\n' "$cmd_txt" | head -n 5 | grep -iq '^@echo off' || fail "bootstrap.cmd missing @echo off"
+printf '%s\n' "$cmd_txt" | grep -iq '^setlocal' || fail "bootstrap.cmd missing setlocal"
+printf '%s\n' "$cmd_txt" | grep -q 'MSYS2_ARG_CONV_EXCL=' || fail "bootstrap.cmd missing MSYS2_ARG_CONV_EXCL"
+printf '%s\n' "$cmd_txt" | grep -q '%\*' || fail "bootstrap.cmd missing %*"
+
+if [ "${OS:-}" = "Windows_NT" ] && command -v cmd.exe >/dev/null 2>&1; then
+  cmd_out=$(cd "$repo" && MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c call 'scripts\bootstrap\bootstrap.cmd' --dry-run --full </dev/null 2>&1 | tr -d '\r')
+  [ "$cmd_out" = "$shs_out" ] || { printf 'CMD:\n%s\nSHS:\n%s\n' "$cmd_out" "$shs_out" >&2; fail "bootstrap.cmd output differs from bootstrap.shs"; }
+  printf '%s\n' "$cmd_txt" | grep -q 'if defined MSYS2_ARG_CONV_EXCL' || fail "bootstrap.cmd must append to existing MSYS2_ARG_CONV_EXCL"
+  if command -v powershell.exe >/dev/null 2>&1; then
+    ps1_out=$(cd "$repo" && powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 'scripts/bootstrap/bootstrap.ps1' --dry-run --full </dev/null 2>&1 | tr -d '\r')
+    [ "$ps1_out" = "$shs_out" ] || { printf 'PS1:\n%s\nSHS:\n%s\n' "$ps1_out" "$shs_out" >&2; fail "bootstrap.ps1 output differs from bootstrap.shs"; }
+  fi
+fi
+
+echo "PASS - bootstrap main entry phase plan contract"

@@ -1,0 +1,534 @@
+#!/bin/sh
+# Bootstrap main entry (7-phase layout). Plans and runs scripts/bootstrap/phase1.shs
+# .. phase7.shs in order. Full bootstrap = phases 1-5 (--full); default = 4-5.
+# Phases 6 and 7 are optional (--with-p6 / --with-p7) and may SKIP with a reason.
+# Plan: doc/03_plan/infra/bootstrap/bootstrap_7phase_redesign_2026-12-01.md
+#
+# Exit codes: 0 chain passed; 2 argument error; 3 required phase script missing;
+# 64 policy/receipt validation error; otherwise the failing phase's own exit code.
+# An optional phase exiting 75 (EX_TEMPFAIL) is reported as SKIP; its reason is
+# the phase's last stdout line.
+set -u
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd -P)
+. "$repo_root/scripts/lib/host.shs"
+
+usage() {
+  cat <<'EOF'
+Usage: sh scripts/bootstrap/bootstrap.shs [options] [-- passthrough...]
+
+Phase chain (one script per phase, all POSIX .shs):
+  phase1.shs  Rust seed + runtime            phase5.shs  essential executables
+  phase2.shs  Stage-2 trust root (+self-host)phase6.shs  optional cranelift rebuild/compare
+  phase3.shs  debug build (calls phase4)     phase7.shs  optional internal-linker relink
+  phase4.shs  release compiler + test runner + lint + backend dynlibs
+
+Range:
+  --full               phases 1..5 (seed onward)        [aliases: --full-bootstrap, --from-seed]
+  (default)            phases 4..5                      [aliases: --full-cli, --skip-seed, --pure-simple (deprecated)]
+  --from=N --to=N      explicit range (1..7); 6/7 need --with-p6 / --with-p7
+  --with-p6 --with-p7  append the optional phases
+  --stop-after-seed | --stop-after-stage2 | --stop-after-stage3   aliases for --to=1|2|3
+Phase 4:
+  --debug-only         build only the debug compiler (what phase3.shs passes)
+  --release-only       skip the debug build
+  --build-mode=file|phased   one process per file (default) | HIR/MIR phased build
+  --backend=llvm|cranelift   compiler backend (default llvm)
+Main:
+  --dry-run            print PHASE_PLAN|phase=N|<argv> rows and exit 0
+  --path-check         verify alive action traversal without building and exit 0
+  --output=<dir>       output root forwarded to every phase (writes summary.sdn)
+  --jobs=<N>           parallel build jobs forwarded to every phase
+  --bootstrap-receipt=<path>     typed-reason receipt validated once and forwarded
+  --validate-bootstrap-receipt   validate --bootstrap-receipt and exit without building
+  --produce-receipt=<reason>     typed reason for P2 (//bootstrap:stage3) or P4 (//bootstrap:stage4)
+  --help
+Any other known option is forwarded verbatim to the owning planned phase(s).
+EOF
+}
+
+from=4 to=5 explicit_from=0 explicit_to=0 with_p6=0 with_p7=0
+dry_run=0 path_check=0 simulate_host=''
+debug_only=0 release_only=0 build_mode=file backend=llvm output='' jobs=''
+bootstrap_receipt='' validate_bootstrap_receipt=0
+produce_receipt='' produce_receipt_seen=0
+produce_stage3_receipt='' produce_managed_receipt=''
+skip_seed_flag=0 full_flag=0 skip_apps_flag=0
+win_config=''
+passthrough=''
+p1_only=''
+p2_only=''
+p34_only=''
+p4_only=''
+p5_only=''
+
+append_line() {
+  eval "$1=\"\${$1}
+\$2\""
+}
+append_pt() { append_line passthrough "$1"; }
+deprecated() { echo "deprecated: $1 is an alias for $2; use $2" >&2; }
+arg_error() { echo "error: $*" >&2; exit 2; }
+policy_error() { echo "bootstrap-policy-error: $*" >&2; exit 64; }
+is_phase() { case "$1" in [1-7]) return 0 ;; *) return 1 ;; esac; }
+
+# Normalize space-form `--opt val` for options with a required value into `--opt=val`.
+argc=$#
+while [ "$argc" -gt 0 ]; do
+  arg=$1
+  shift
+  argc=$((argc - 1))
+  case "$arg" in
+    --from|--to|--backend|--build-mode|--compile-mode|--output|--jobs|--threads|\
+    --arch|--target|--profile|--p2-bin|--p3a-bin|--p3b-bin|--source-root|\
+    --cache-dir|--build-root|--timeout-seconds|--diagnostic-child-compiler|\
+    --seed|--seed-dir|--cargo-bin|--cargo-features|--win-config|--strategy|\
+    --diagnostic-root|--progress-interval|--progress-log|--max-rss-kib|\
+    --rss-cap-mode|--jobs-memory-policy|--bootstrap-receipt|--produce-receipt|\
+    --produce-stage3-receipt|--produce-managed-receipt|--needed-backends|\
+    --p4-needed-backends|--p4-link-mode|--link-mode|--invalidate|\
+    --invalidate-cache|--refresh-source-cache|--refresh-stage2-source-cache|\
+    --simulate-host|--only|--resume-stage3-from-admitted|\
+    --resume-stage4-from-admitted|--resume-managed-from-admitted)
+      missing=1
+      if [ "$argc" -gt 0 ]; then
+        case "$1" in -*) ;; *) missing=0 ;; esac
+      fi
+      [ "$missing" -eq 0 ] || arg_error "$arg requires a value"
+      set -- "$@" "$arg=$1"
+      shift
+      argc=$((argc - 1))
+      ;;
+    *)
+      set -- "$@" "$arg"
+      ;;
+  esac
+done
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --help|-h) usage; exit 0 ;;
+    --dry-run) dry_run=1 ;;
+    --path-check) path_check=1; append_pt --path-check ;;
+    --simulate-host=*) simulate_host=${1#*=}; append_pt "$1" ;;
+    --full|--from-seed|--cold-bootstrap)
+      from=1; full_flag=1; [ "$explicit_to" -eq 1 ] || to=5 ;;
+    --full-bootstrap)
+      deprecated --full-bootstrap --full
+      from=1; full_flag=1; [ "$explicit_to" -eq 1 ] || to=5 ;;
+    --full-cli)
+      deprecated --full-cli "the default range (4..5)" ;;
+    --skip-seed|--pure-simple)
+      deprecated "$1" "the default range (4..5)"
+      skip_seed_flag=1 ;;
+    --stop-after-seed) deprecated --stop-after-seed --to=1; to=1; explicit_to=1 ;;
+    --stop-after-stage2) deprecated --stop-after-stage2 --to=2; to=2; explicit_to=1 ;;
+    --stop-after-stage3) deprecated --stop-after-stage3 --to=3; to=3; explicit_to=1 ;;
+    --from=*) from=${1#*=}; explicit_from=1; is_phase "$from" || arg_error "--from must be 1..7 (got '$from')" ;;
+    --to=*) to=${1#*=}; explicit_to=1; is_phase "$to" || arg_error "--to must be 1..7 (got '$to')" ;;
+    --with-p6) with_p6=1 ;;
+    --with-p7) with_p7=1 ;;
+    --debug-only) debug_only=1 ;;
+    --release-only) release_only=1 ;;
+    --build-mode=*) build_mode=${1#*=}
+      case "$build_mode" in file|phased) ;; *) arg_error "--build-mode must be file or phased (got '$build_mode')" ;; esac ;;
+    --compile-mode=*)
+      _cm=${1#*=}
+      case "$_cm" in
+        file) deprecated --compile-mode=file --build-mode=file; build_mode=file ;;
+        shard|phase) deprecated "--compile-mode=$_cm" --build-mode=phased; build_mode=phased ;;
+        *) arg_error "--compile-mode must be file or shard (got '$_cm')" ;;
+      esac ;;
+    --backend=*) backend=${1#*=}
+      case "$backend" in llvm|cranelift) ;; *) arg_error "--backend must be llvm or cranelift (got '$backend')" ;; esac ;;
+    --output=*) output=${1#*=} ;;
+    --jobs=*) jobs=${1#*=}; append_pt "$1" ;;
+    --bootstrap-receipt=*) bootstrap_receipt=${1#*=} ;;
+    --validate-bootstrap-receipt) validate_bootstrap_receipt=1 ;;
+    --produce-receipt=*) produce_receipt=${1#*=}; produce_receipt_seen=1 ;;
+    --produce-stage3-receipt=*) produce_stage3_receipt=${1#*=} ;;
+    --produce-managed-receipt=*) produce_managed_receipt=${1#*=} ;;
+    --msvc|/msvc) win_config=msvc; append_pt --msvc ;;
+    --mingw|/mingw) win_config=mingw; append_pt --mingw ;;
+    --win-config=*)
+      win_config=${1#*=}
+      case "$win_config" in
+        mingw|gnu) win_config=mingw ;;
+        msvc) win_config=msvc ;;
+        *) arg_error "--win-config must be mingw or msvc (got '$win_config')" ;;
+      esac
+      append_pt "$1" ;;
+    --cargo-features=*|--seed-dir=*|--cargo-bin=*|--seed=*) append_line p1_only "$1" ;;
+    --refresh-source-cache=*|--refresh-stage2-source-cache=*) append_line p2_only "$1" ;;
+    --diagnostics|--diagnostics=*|--diagnostic-root=*|--diagnostic-child-compiler=*|\
+    --diagnostic-sweep|--incremental-unlimited|--invalidate=*|--invalidate-cache=*|\
+    --resume-stage3-from-admitted=*|--resume-stage4-from-admitted=*|\
+    --resume-managed-from-admitted=*)
+      append_line p34_only "$1" ;;
+    --needed-backends=*|--p4-needed-backends=*|--p4-link-mode=*|--link-mode=*|\
+    --p2-bin=*|--p3a-bin=*|--p3b-bin=*|--source-root=*|--build-root=*|\
+    --cache-dir=*|--profile=*|--clean-release|--no-verify)
+      append_line p4_only "$1" ;;
+    --only=*|--deploy|--release|--no-mcp|--no-deploy-mcp|--force-deploy-mcp)
+      append_line p5_only "$1" ;;
+    --skip-apps) skip_apps_flag=1; append_line p5_only "$1" ;;
+    --) shift; while [ "$#" -gt 0 ]; do append_pt "$1"; shift; done; break ;;
+    *)
+      case "${1%%=*}" in
+        --threads|--arch|--target|--timeout-seconds|--verbose|--keep-going|\
+        --fail-fast|--strategy|--progress|--progress-interval|--progress-log|\
+        --max-rss-kib|--rss-cap-mode|--jobs-memory-policy|--keep-artifacts|\
+        --clean|--fresh-cache|--no-cache|--clean-rebuild)
+          append_pt "$1" ;;
+        *) arg_error "unknown argument '$1'" ;;
+      esac ;;
+  esac
+  shift
+done
+
+[ "$from" -le "$to" ] || arg_error "--from=$from is after --to=$to"
+[ "$skip_seed_flag" -eq 1 ] && [ "$full_flag" -eq 1 ] && arg_error "--skip-seed/--pure-simple conflicts with --full"
+[ "$skip_seed_flag" -eq 1 ] && [ "$from" -le 2 ] && arg_error "--skip-seed/--pure-simple conflicts with --from=$from"
+[ "$skip_apps_flag" -eq 1 ] && [ "$full_flag" -eq 1 ] && arg_error "--skip-apps is not allowed under --full"
+[ "$debug_only" -eq 1 ] && [ "$release_only" -eq 1 ] && arg_error "--debug-only and --release-only exclude each other"
+if [ "$debug_only" -eq 1 ] && { [ "$from" -gt 4 ] || [ "$to" -lt 4 ]; }; then
+  arg_error "--debug-only applies to phase 4, which is outside $from..$to"
+fi
+[ "$dry_run" -eq 1 ] && [ "$path_check" -eq 1 ] && arg_error "--dry-run and --path-check exclude each other"
+
+plan=''
+has_p2=0 has_p3=0 has_p4=0
+p=$from
+while [ "$p" -le "$to" ]; do
+  case "$p" in
+    2) has_p2=1 ;;
+    3) has_p3=1 ;;
+    4) has_p4=1 ;;
+    6) [ "$with_p6" -eq 1 ] || arg_error "phase 6 is optional; add --with-p6" ;;
+    7) [ "$with_p7" -eq 1 ] || arg_error "phase 7 is optional; add --with-p7" ;;
+  esac
+  plan="$plan $p"; p=$((p + 1))
+done
+[ "$to" -lt 6 ] && [ "$with_p6" -eq 1 ] && plan="$plan 6"
+[ "$to" -lt 7 ] && [ "$with_p7" -eq 1 ] && plan="$plan 7"
+
+# Validate --produce-receipt / compat flags before any storage or phase execution.
+. "$repo_root/scripts/check/lib/bootstrap-planner-admission-bound.shs"
+
+p2_produce_receipt=''
+p4_produce_receipt=''
+if [ "$produce_receipt_seen" -eq 1 ]; then
+  [ -n "$produce_receipt" ] || policy_error "typed-reason-not-allowed-for-target: --produce-receipt="
+  _pr_matched=0
+  if [ "$has_p2" -eq 1 ] && bootstrap_planner_v2_reason_allowed //bootstrap:stage3 "$produce_receipt"; then
+    p2_produce_receipt=$produce_receipt
+    _pr_matched=1
+  fi
+  if [ "$has_p4" -eq 1 ] && bootstrap_planner_v2_reason_allowed //bootstrap:stage4 "$produce_receipt"; then
+    p4_produce_receipt=$produce_receipt
+    _pr_matched=1
+  fi
+  if [ "$_pr_matched" -eq 0 ]; then
+    policy_error "typed-reason-not-allowed-for-target: --produce-receipt=$produce_receipt"
+  fi
+fi
+if [ -n "$produce_stage3_receipt" ]; then
+  [ "$has_p2" -eq 1 ] || policy_error "produce-stage3-receipt-requires-phase2-in-plan"
+  bootstrap_planner_v2_reason_allowed //bootstrap:stage3 "$produce_stage3_receipt" ||
+    policy_error "typed-reason-not-allowed-for-target: --produce-stage3-receipt=$produce_stage3_receipt"
+  p2_produce_receipt=$produce_stage3_receipt
+fi
+if [ -n "$produce_managed_receipt" ]; then
+  [ "$has_p4" -eq 1 ] || policy_error "produce-managed-receipt-requires-phase4-in-plan"
+  bootstrap_planner_v2_reason_allowed //bootstrap:stage4 "$produce_managed_receipt" ||
+    policy_error "typed-reason-not-allowed-for-target: --produce-managed-receipt=$produce_managed_receipt"
+  p4_produce_receipt=$produce_managed_receipt
+fi
+
+# Validate --bootstrap-receipt once (on real execution or --validate-bootstrap-receipt).
+if [ "$validate_bootstrap_receipt" -eq 1 ] && [ -z "$bootstrap_receipt" ]; then
+  policy_error "reason-receipt-required: --validate-bootstrap-receipt requires --bootstrap-receipt=<path>"
+fi
+if [ -n "$bootstrap_receipt" ] && { [ "$validate_bootstrap_receipt" -eq 1 ] || { [ "$dry_run" -eq 0 ] && [ "$path_check" -eq 0 ]; }; }; then
+  case "$bootstrap_receipt" in
+    /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;;
+    *) bootstrap_receipt="$(pwd -P)/$bootstrap_receipt" ;;
+  esac
+  if [ -n "$output" ] && [ -z "${SIMPLE_BOOTSTRAP_EXTERNAL_OUTPUT_ROOT:-}" ] && [ -d "$output" ]; then
+    _bs_ext=$(CDPATH= cd -- "$output" 2>/dev/null && pwd -P) || _bs_ext=''
+    if [ -n "$_bs_ext" ] && [ "$_bs_ext" != "/" ]; then
+      SIMPLE_BOOTSTRAP_EXTERNAL_OUTPUT_ROOT=$_bs_ext
+      export SIMPLE_BOOTSTRAP_EXTERNAL_OUTPUT_ROOT
+    fi
+  fi
+  bootstrap_planner_v2_verify "$bootstrap_receipt" "$repo_root" ||
+    policy_error "malformed-or-untrusted-planner-admission-v2"
+  _rcpt_target=$(bootstrap_planner_v2_field target "$bootstrap_receipt") || exit 64
+  _rcpt_reason=$(bootstrap_planner_v2_field reason "$bootstrap_receipt") || exit 64
+  bootstrap_planner_v2_reason_allowed "$_rcpt_target" "$_rcpt_reason" ||
+    policy_error "typed-reason-not-allowed-for-target: $_rcpt_target:$_rcpt_reason"
+  if [ "$validate_bootstrap_receipt" -eq 0 ]; then
+    if [ "$has_p4" -eq 1 ] && [ "$_rcpt_target" != "//bootstrap:stage4" ]; then
+      policy_error "planner-admission-target-mismatch: expected //bootstrap:stage4, got $_rcpt_target"
+    elif [ "$has_p3" -eq 1 ] && [ "$has_p4" -eq 0 ] && [ "$_rcpt_target" != "//bootstrap:stage3" ]; then
+      policy_error "planner-admission-target-mismatch: expected //bootstrap:stage3, got $_rcpt_target"
+    elif [ "$has_p3" -eq 0 ] && [ "$has_p4" -eq 0 ]; then
+      policy_error "planner-admission-target-mismatch: --bootstrap-receipt applies to phase 3 or 4 (got target=$_rcpt_target)"
+    fi
+  fi
+  if [ "$validate_bootstrap_receipt" -eq 1 ]; then
+    echo "bootstrap-policy: receipt-valid target=$_rcpt_target reason=$_rcpt_reason execution=not-attempted"
+    exit 0
+  fi
+elif [ "$validate_bootstrap_receipt" -eq 1 ]; then
+  policy_error "reason-receipt-required"
+fi
+
+phase_optional() { case "$1" in 6|7) return 0 ;; *) return 1 ;; esac; }
+
+# phase_argv <phase> <cmd...>: run <cmd...> with the phase's exact argv appended.
+phase_argv() {
+  pa_phase=$1; shift
+  [ -n "$output" ] && set -- "$@" "--output=$output"
+  set -- "$@" "--backend=$backend"
+  case "$pa_phase" in
+    1)
+      if [ -n "$p1_only" ]; then
+        _pa_old=$IFS; IFS='
+'
+        for _pa_it in $p1_only; do [ -n "$_pa_it" ] && set -- "$@" "$_pa_it"; done
+        IFS=$_pa_old
+      fi
+      ;;
+    2)
+      [ -n "$p2_produce_receipt" ] && set -- "$@" "--produce-receipt=$p2_produce_receipt"
+      if [ -n "$p2_only" ]; then
+        _pa_old=$IFS; IFS='
+'
+        for _pa_it in $p2_only; do [ -n "$_pa_it" ] && set -- "$@" "$_pa_it"; done
+        IFS=$_pa_old
+      fi
+      ;;
+    3)
+      [ -n "$bootstrap_receipt" ] && set -- "$@" "--bootstrap-receipt=$bootstrap_receipt"
+      if [ -n "$p34_only" ]; then
+        _pa_old=$IFS; IFS='
+'
+        for _pa_it in $p34_only; do [ -n "$_pa_it" ] && set -- "$@" "$_pa_it"; done
+        IFS=$_pa_old
+      fi
+      ;;
+    4)
+      set -- "$@" "--build-mode=$build_mode"
+      [ "$debug_only" -eq 1 ] && set -- "$@" --debug-only
+      [ "$release_only" -eq 1 ] && set -- "$@" --release-only
+      [ -n "$bootstrap_receipt" ] && set -- "$@" "--bootstrap-receipt=$bootstrap_receipt"
+      [ -n "$p4_produce_receipt" ] && set -- "$@" "--produce-receipt=$p4_produce_receipt"
+      if [ -n "$p34_only" ]; then
+        _pa_old=$IFS; IFS='
+'
+        for _pa_it in $p34_only; do [ -n "$_pa_it" ] && set -- "$@" "$_pa_it"; done
+        IFS=$_pa_old
+      fi
+      if [ -n "$p4_only" ]; then
+        _pa_old=$IFS; IFS='
+'
+        for _pa_it in $p4_only; do [ -n "$_pa_it" ] && set -- "$@" "$_pa_it"; done
+        IFS=$_pa_old
+      fi
+      ;;
+    5)
+      if [ -n "$p5_only" ]; then
+        _pa_old=$IFS; IFS='
+'
+        for _pa_it in $p5_only; do [ -n "$_pa_it" ] && set -- "$@" "$_pa_it"; done
+        IFS=$_pa_old
+      fi
+      ;;
+  esac
+  _pa_old=$IFS; IFS='
+'
+  for pt in $passthrough; do [ -n "$pt" ] && set -- "$@" "$pt"; done
+  IFS=$_pa_old
+  "$@"
+}
+print_plan_row() { pr_phase=$1; shift; printf 'PHASE_PLAN|phase=%s|%s\n' "$pr_phase" "$*"; }
+
+if [ "$dry_run" -eq 1 ]; then
+  for p in $plan; do phase_argv "$p" print_plan_row "$p"; done
+  exit 0
+fi
+
+resolve_host_meta() {
+  if [ -n "$simulate_host" ]; then
+    _rhm_plat=${simulate_host%-*}
+    _rhm_cpu=${simulate_host##*-}
+    case "$_rhm_plat" in
+      darwin|macos|Darwin) hm_os=macos; hm_plat=darwin ;;
+      windows|Windows|mingw|msvc) hm_os=windows; hm_plat=windows ;;
+      linux|Linux) hm_os=linux; hm_plat=linux ;;
+      freebsd|FreeBSD) hm_os=freebsd; hm_plat=freebsd ;;
+      simpleos|SimpleOS) hm_os=simpleos; hm_plat=simpleos ;;
+      *) hm_os=$_rhm_plat; hm_plat=$_rhm_plat ;;
+    esac
+    case "$_rhm_cpu" in
+      arm64|aarch64|ARM64) hm_arch=aarch64 ;;
+      x86_64|amd64|AMD64) hm_arch=x86_64 ;;
+      riscv64*) hm_arch=riscv64 ;;
+      *) hm_arch=$_rhm_cpu ;;
+    esac
+  else
+    hm_os=$(host_os 2>/dev/null || printf unknown)
+    hm_arch=$(host_arch 2>/dev/null || printf unknown)
+    case "$hm_os" in
+      macos) hm_plat=darwin ;;
+      *) hm_plat=$hm_os ;;
+    esac
+  fi
+  case "$hm_os" in
+    windows)
+      hm_wcfg=${win_config:-${SIMPLE_WIN_CONFIG:-mingw}}
+      case "$hm_wcfg" in
+        msvc) hm_target="${hm_arch}-pc-windows-msvc" ;;
+        *) hm_wcfg=mingw; hm_target="${hm_arch}-pc-windows-gnu" ;;
+      esac
+      ;;
+    macos) hm_wcfg=n/a; hm_target="${hm_arch}-apple-darwin" ;;
+    freebsd) hm_wcfg=n/a; hm_target="${hm_arch}-unknown-freebsd" ;;
+    simpleos)
+      hm_wcfg=n/a
+      case "$hm_arch" in
+        riscv64) hm_target="riscv64gc-unknown-simpleos" ;;
+        *) hm_target="${hm_arch}-unknown-simpleos" ;;
+      esac
+      ;;
+    linux)
+      hm_wcfg=n/a
+      case "$hm_arch" in
+        riscv64) hm_target="riscv64gc-unknown-linux-gnu" ;;
+        *) hm_target="${hm_arch}-unknown-linux-gnu" ;;
+      esac
+      ;;
+    *) hm_wcfg=n/a; hm_target="${hm_arch}-unknown-${hm_os}" ;;
+  esac
+}
+
+if [ "$path_check" -eq 1 ]; then
+  resolve_host_meta
+  pc_actions=0
+  for p in $plan; do
+    script="$script_dir/phase$p.shs"
+    if [ -f "$script" ]; then
+      rc=0
+      sub_out=$(phase_argv "$p" sh "$script") || rc=$?
+      if [ "$rc" -ne 0 ]; then
+        [ -n "$sub_out" ] && printf '%s\n' "$sub_out"
+        exit "$rc"
+      fi
+      _pa_lines=$(printf '%s\n' "$sub_out" | grep '^PATH_ACTION|' || true)
+      if [ -n "$_pa_lines" ]; then
+        printf '%s\n' "$_pa_lines"
+        _sub_cnt=$(printf '%s\n' "$_pa_lines" | wc -l | tr -d ' ')
+        pc_actions=$((pc_actions + _sub_cnt))
+      fi
+    else
+      _xray=0; _rel=0; _lm=dynlib
+      case "$p" in
+        3) _lm=one-binary ;;
+        4) _rel=1; _lm=one-binary ;;
+      esac
+      printf 'PATH_ACTION|script=bootstrap.shs|platform=%s|cpu=%s|win_config=%s|phase=p%s|step=phase-%s-planned|compile_mode=%s|link_mode=%s|xray=%s|release=%s|status=ALIVE\n' \
+        "$hm_plat" "$hm_arch" "$hm_wcfg" "$p" "$p" "$build_mode" "$_lm" "$_xray" "$_rel"
+      pc_actions=$((pc_actions + 1))
+    fi
+  done
+  printf 'PATH_SUMMARY|script=bootstrap.shs|platform=%s|cpu=%s|target=%s|actions=%s|status=PASS\n' \
+    "$hm_plat" "$hm_arch" "$hm_target" "$pc_actions"
+  exit 0
+fi
+
+# Real execution: apply host env if configured (silent no-op when unconfigured).
+if [ -r "$repo_root/scripts/setup/host-env.shs" ]; then
+  if . "$repo_root/scripts/setup/host-env.shs" 2>/dev/null; then
+    host_env_apply_path
+  fi
+fi
+
+summary_rows=''
+summary_overall=pass
+summary_rc=0
+ran_any=0
+
+write_summary() {
+  [ "$ran_any" -eq 1 ] || return 0
+  _ws_out=${output:-$repo_root/build/bootstrap}
+  mkdir -p "$_ws_out" || return 1
+  _ws_os=$(host_os 2>/dev/null || printf unknown)
+  _ws_arch=$(host_arch 2>/dev/null || printf unknown)
+  _ws_tmp="$_ws_out/summary.sdn.tmp.$$"
+  {
+    printf 'bootstrap_summary:\n'
+    printf '  schema: simple-bootstrap-summary-v1\n'
+    printf '  status: %s\n' "$summary_overall"
+    printf '  from_phase: %s\n' "$from"
+    printf '  to_phase: %s\n' "$to"
+    printf '  backend: %s\n' "$backend"
+    printf '  build_mode: %s\n' "$build_mode"
+    printf '  host_os: %s\n' "$_ws_os"
+    printf '  host_arch: %s\n' "$_ws_arch"
+    printf '  phases |phase, status, exit_code, reason|\n'
+    printf '%s' "$summary_rows"
+  } > "$_ws_tmp" || { rm -f "$_ws_tmp"; return 1; }
+  mv -f "$_ws_tmp" "$_ws_out/summary.sdn" || { rm -f "$_ws_tmp"; return 1; }
+}
+
+for p in $plan; do
+  script="$script_dir/phase$p.shs"
+  if [ ! -f "$script" ]; then
+    if phase_optional "$p"; then
+      printf 'PHASE_RESULT|phase=%s|status=SKIP|reason=phase-script-missing\n' "$p"
+      summary_rows="${summary_rows}    ${p}, skip, 75, phase-script-missing
+"
+      ran_any=1
+      continue
+    fi
+    echo "error: required phase script missing: $script" >&2
+    summary_overall=fail
+    summary_rc=3
+    write_summary || true
+    exit 3
+  fi
+  ran_any=1
+  rc=0
+  if phase_optional "$p"; then
+    phase_out=$(phase_argv "$p" sh "$script") || rc=$?
+    [ -n "$phase_out" ] && printf '%s\n' "$phase_out"
+  elif [ -n "$bootstrap_receipt" ] && { [ "$p" -eq 3 ] || [ "$p" -eq 4 ]; }; then
+    phase_argv "$p" env "SIMPLE_BOOTSTRAP_REASON_RECEIPT=$bootstrap_receipt" sh "$script" || rc=$?
+  else
+    phase_argv "$p" sh "$script" || rc=$?
+  fi
+  if [ "$rc" -eq 0 ]; then
+    printf 'PHASE_RESULT|phase=%s|status=PASS\n' "$p"
+    summary_rows="${summary_rows}    ${p}, pass, 0, -
+"
+  elif [ "$rc" -eq 75 ] && phase_optional "$p"; then
+    reason=$(printf '%s\n' "${phase_out:-}" | tail -n 1)
+    [ -n "$reason" ] || reason=unspecified
+    printf 'PHASE_RESULT|phase=%s|status=SKIP|reason=%s\n' "$p" "$reason"
+    summary_rows="${summary_rows}    ${p}, skip, 75, ${reason}
+"
+  else
+    printf 'PHASE_RESULT|phase=%s|status=FAIL|exit=%s\n' "$p" "$rc"
+    summary_overall=fail
+    summary_rc=$rc
+    summary_rows="${summary_rows}    ${p}, fail, ${rc}, phase-failed
+"
+    write_summary || true
+    exit "$rc"
+  fi
+done
+
+write_summary || exit 1
+exit "$summary_rc"
