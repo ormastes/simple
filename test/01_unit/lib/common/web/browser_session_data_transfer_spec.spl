@@ -1,0 +1,112 @@
+"""Regression coverage for DOM event dataTransfer reuse and semantics."""
+
+use std.spec.*
+
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{DomNodeRoute}
+use std.js.types.js_types.{JsValue}
+
+fn _dt_route(session: BrowserSession, author_id: text) -> DomNodeRoute:
+    val index = match session.current_dom_identity_index():
+        Some(value): value
+        nil: fail("Expected current DOM identity index")
+    match index.route_for_author_id(author_id):
+        Some(route): route
+        nil: fail("Expected DOM route for author id {author_id}")
+
+fn _eval_str(session: BrowserSession, expr: text) -> text:
+    match session.eval_script(expr):
+        Ok(JsValue.String(v)): v
+        Ok(other): "NON_STR"
+        Err(err): "ERR:{err}"
+
+describe "BrowserSession DOM dataTransfer":
+
+    it "supports setData, getData, clearData, and window.__simple_bind_dt without leaking closures":
+        step("Open a page with dragstart/drop listeners and custom __simple_bind_dt usage")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/dt-spec",
+            "<html><body><div id='src' draggable='true'>Src</div><div id='dst'>Dst</div></body></html>"
+        ).is_ok()).to_equal(true)
+        expect(session.eval_script(
+            "var dropped=''; var clearedAll=''; var clearedKey=''; var customVal='';" +
+            "document.getElementById('src').addEventListener('dragstart', function(e) {" +
+            "  e.dataTransfer.setData('text/plain', 'CardA');" +
+            "  e.dataTransfer.setData('text/extra', 'ExtraB');" +
+            "  e.dataTransfer.clearData('text/extra');" +
+            "});" +
+            "document.getElementById('dst').addEventListener('drop', function(e) {" +
+            "  dropped = e.dataTransfer.getData('text/plain');" +
+            "  clearedKey = e.dataTransfer.getData('text/extra');" +
+            "  e.dataTransfer.clearData();" +
+            "  clearedAll = e.dataTransfer.getData('text/plain');" +
+            "});" +
+            "var customDt = {}; window.__simple_bind_dt(customDt);" +
+            "customDt.setData('k', 42); customVal = customDt.getData('k'); customDt.clearData('k');" +
+            "customVal = customVal + ':' + customDt.getData('k');"
+        ).is_ok()).to_equal(true)
+
+        val src_route = _dt_route(session, "src")
+        val dst_route = _dt_route(session, "dst")
+        expect(session.dispatch_dom_drag_and_drop_route(
+            src_route, dst_route, 10, 10, 50, 50
+        ).is_ok()).to_equal(true)
+
+        expect(_eval_str(session, "dropped")).to_equal("CardA")
+        expect(_eval_str(session, "clearedKey")).to_equal("")
+        expect(_eval_str(session, "clearedAll")).to_equal("")
+        expect(_eval_str(session, "customVal")).to_equal("42:")
+        expect(session.drag_data_transfer_keys.len()).to_equal(0)
+
+    it "keeps functions, globals, and object heap flat when listeners use dataTransfer":
+        step("Open a page whose listener reads and writes event.dataTransfer")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.test/dt-retention",
+            "<html><body><button id='probe'>Probe</button></body></html>"
+        ).is_ok()).to_equal(true)
+        expect(session.eval_script(
+            "var lastDt='';" +
+            "document.getElementById('probe').addEventListener('probe', function(e) {" +
+            "  e.dataTransfer.setData('text/plain', 'payload');" +
+            "  lastDt = e.dataTransfer.getData('text/plain');" +
+            "  e.dataTransfer.clearData();" +
+            "});"
+        ).is_ok()).to_equal(true)
+
+        val probe_route = _dt_route(session, "probe")
+        val _warm = session.dispatch_dom_event_route(
+            probe_route, "probe", true, true
+        ).unwrap()
+        val warm_state = session.runtime_state.unwrap()
+        val warm_function_count = warm_state.runtime.interpreter.functions.len()
+        val warm_native_count = warm_state.runtime.interpreter.native_id_map.len()
+        val warm_global_count = warm_state.runtime.interpreter.global_var_names.len()
+        val warm_object_count = (
+            warm_state.runtime.interpreter.object_store.obj_proto_ids.len()
+        )
+
+        var i = 0
+        while i < 8:
+            val _dispatch = session.dispatch_dom_event_route(
+                probe_route, "probe", true, true
+            ).unwrap()
+            i = i + 1
+
+        val final_state = session.runtime_state.unwrap()
+        expect(final_state.runtime.interpreter.functions.len()).to_equal(
+            warm_function_count
+        )
+        expect(final_state.runtime.interpreter.native_id_map.len()).to_equal(
+            warm_native_count
+        )
+        expect(final_state.runtime.interpreter.global_var_names.len()).to_equal(
+            warm_global_count
+        )
+        expect(
+            final_state.runtime.interpreter.object_store.obj_proto_ids.len()
+        ).to_equal(warm_object_count)
+        expect(_eval_str(session, "lastDt")).to_equal("payload")
