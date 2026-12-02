@@ -331,4 +331,37 @@ grep -Rq 'missing runtime DLL' "$fx/failure-version" || fail "missing decisive v
 if grep -Rq 'secret-version' "$fx/error-version" "$fx/failure-version"; then fail "version URL credential leaked"; fi
 [ -z "$(find "$fx/failure-version" -name 'build.log' -print)" ] || fail "version failure reached Hello compile"
 
-echo "PASS — resolver floor, release qualification and operational diagnostic contracts verified (18 checks)"
+# 19-20. Hello probe defaults SIMPLE_BUILD_MEMORY_RESERVE_BYTES to 256 MiB when unset
+# and preserves an explicit caller override.
+cat > "$fx/lane/stage3/simple.exe" <<EOF
+#!/bin/sh
+set -eu
+if [ "\${1:-}" = "--version" ]; then
+  echo "mock-simple-reserve"
+  exit 0
+fi
+if [ "\${1:-}" = "native-build" ] && [ "\${3:-}" = "-o" ]; then
+  printf '%s\n' "\${SIMPLE_BUILD_MEMORY_RESERVE_BYTES-unset}" > "$fx/captured-reserve"
+  cat > "\$4" <<'PROG'
+#!/bin/sh
+echo "bootstrap-compiler-probe"
+PROG
+  chmod +x "\$4"
+  exit 0
+fi
+exit 9
+EOF
+chmod +x "$fx/lane/stage3/simple.exe"
+out=$(cd "$fx/repo" && env -u SIMPLE_BUILD_MEMORY_RESERVE_BYTES SIMPLE_BOOTSTRAP_COMPILER=local \
+  sh "$resolver" --platform x86_64-pc-windows-msvc \
+  --lane-dir "$fx/lane" --work-dir "$fx/work-reserve-default")
+[ "$out" = "$fx/lane/stage3/simple.exe 3" ] || fail "expected stage3 for default reserve check, got '$out'"
+[ "$(cat "$fx/captured-reserve")" = "268435456" ] || fail "expected default 256 MiB reserve, got '$(cat "$fx/captured-reserve")'"
+
+out=$(cd "$fx/repo" && SIMPLE_BUILD_MEMORY_RESERVE_BYTES=536870912 SIMPLE_BOOTSTRAP_COMPILER=local \
+  sh "$resolver" --platform x86_64-pc-windows-msvc \
+  --lane-dir "$fx/lane" --work-dir "$fx/work-reserve-override")
+[ "$out" = "$fx/lane/stage3/simple.exe 3" ] || fail "expected stage3 for override reserve check, got '$out'"
+[ "$(cat "$fx/captured-reserve")" = "536870912" ] || fail "expected caller 512 MiB reserve preserved, got '$(cat "$fx/captured-reserve")'"
+
+echo "PASS — resolver floor, release qualification, reserve defaults and operational diagnostic contracts verified (20 checks)"

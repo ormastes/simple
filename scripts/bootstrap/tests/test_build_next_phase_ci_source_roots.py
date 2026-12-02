@@ -79,6 +79,54 @@ class NextPhaseSourceRoots(unittest.TestCase):
                 self.assertFalse((root / "github-output").exists())
                 self.assertFalse((root / ("build/bootstrap/stage" + str(next_phase) + "/simple" + suffix)).exists())
 
+    def test_single_thread_sets_low_memory_worker_and_cache_cap(self):
+        git_bash = Path("C:/Program Files/Git/bin/bash.exe")
+        bash = str(git_bash) if git_bash.is_file() else shutil.which("bash")
+        self.assertIsNotNone(bash, "Bash is required for the actual shell recipe")
+        cases = [
+            ("threads1-defaults", "1", {}, "1", "17179869184"),
+            ("threads1-caller-override", "1",
+             {"SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY": "0", "SIMPLE_CACHE_MAX_BYTES": "8589934592"},
+             "0", "8589934592"),
+            ("threads3-defaults", "3", {}, "unset", "17179869184"),
+        ]
+        for name, threads, extra_env, expected_single, expected_cache in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory(
+                    prefix="next-phase-low-mem-") as temp:
+                root = Path(temp).resolve()
+                owner = root / "scripts/bootstrap"
+                owner.mkdir(parents=True)
+                shutil.copyfile(REPO / "scripts/bootstrap/build-next-phase-ci.shs",
+                                owner / "build-next-phase-ci.shs")
+                (owner / "resolve-bootstrap-compiler.shs").write_text(
+                    '#!/bin/sh\nprintf "%s 1\\n" "$(pwd)/fixture-compiler"\n',
+                    encoding="utf-8", newline="\n")
+                compiler = root / "fixture-compiler"
+                compiler.write_text(
+                    '#!/bin/sh\n'
+                    'printf "single=%s\\n" "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY-unset}" > captured-env\n'
+                    'printf "cache=%s\\n" "${SIMPLE_CACHE_MAX_BYTES-unset}" >> captured-env\n'
+                    'exit 17\n', encoding="utf-8", newline="\n")
+                compiler.chmod(0o755)
+                env = dict(os.environ)
+                for key in ("BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS",
+                            "SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY", "SIMPLE_CACHE_MAX_BYTES"):
+                    env.pop(key, None)
+                env.update(extra_env)
+                if git_bash.is_file():
+                    env["PATH"] = str(git_bash.parent.parent / "usr/bin") + os.pathsep + str(git_bash.parent)
+                env["GITHUB_ENV"] = str(root / "github-env")
+                env["GITHUB_OUTPUT"] = str(root / "github-output")
+                result = subprocess.run(
+                    [bash, "--noprofile", "--norc", "scripts/bootstrap/build-next-phase-ci.shs",
+                     "linux-aarch64", threads],
+                    cwd=root, env=env, stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                captured = dict(line.split("=", 1) for line in (root / "captured-env").read_text().splitlines())
+                self.assertEqual(captured["single"], expected_single)
+                self.assertEqual(captured["cache"], expected_cache)
+
 
 if __name__ == "__main__":
     unittest.main()
