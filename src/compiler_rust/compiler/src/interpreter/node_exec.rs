@@ -1621,7 +1621,7 @@ pub(crate) fn exec_assignment(
                 // silently reverted (interpreter only; JIT was correct).
                 super::interpreter_helpers::sync_flat_global(name, &value);
             } else {
-                env.insert(name.clone(), value);
+                env.insert_str(name, value);
 
                 // If this is a first-time assignment (implicit declaration),
                 // track its mutability based on naming pattern
