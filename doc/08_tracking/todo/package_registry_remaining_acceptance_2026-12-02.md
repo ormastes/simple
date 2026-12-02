@@ -100,13 +100,13 @@ Existing canonical design: [registry and package distribution](../../05_design/i
 ### 14. (hosted-writer) Connect verified immutable snapshot dependencies to publisher activation
 
 - Lane: hosted_completion.
-- Status: open.
+- Status: blocked.
 - Acceptance/evidence: Use existing signed plan and writer lock/CAS. Verify immutable bytes at explicit trusted endpoint before pointer transition; recheck approval expiry and current head.
 
 ### 15. (hosted-pointer) Verify exact hosted snapshot pointer after activation
 
 - Lane: hosted_completion.
-- Status: open.
+- Status: blocked.
 - Acceptance/evidence: Verify expected snapshot body and detached signature, reject stale/digest-mismatched pointer, preserve client rollback state; test exact production parser.
 
 ### 16. (hosted-admission) Qualify publisher registration release admission and moderation
@@ -189,5 +189,8 @@ Existing canonical design: [registry and package distribution](../../05_design/i
 - Streaming: the shared retained positional reader now completes positive partial reads without advancing the cursor and refuses truncation; fixed-chunk package consumers reuse it. Run `test/02_integration/app/retained_file_owner_it_spec.spl` and affected package pack/readback/install/publish specs with `--assert-ran`, including short-native-read fault injection. Full streaming interoperability remains separate.
 - Platforms: three step scenarios cover seven synthetic platform variants, exact artifact identity, ABI/libc refusal and actual provider information. Execute `test/01_unit/app/pkg/platform_archive_selection_spec.spl --mode=interpreter --assert-ran` on qualified native targets. Binary installation, dynamic-loader, DLL, relocation and platform support acceptance are still required.
 - Performance: the strengthened benchmark observes committed file identities, sizes, modification times and hashes around each warm replay and verifies the pointer and receipt. Compiler-independent self-check and a retained six-file native installation observation passed. Re-run the seven-trial harness on a qualified current binary; no new native timing or unmeasured stage counters are claimed.
+- Hosted writer integration now uses a private approval receipt bound to the exact HTTPS origin, provider profile and timeout; the protected Linux writer verifies immutable bytes before its final authorization/CAS and checks the served pointer afterward. Items 14–15 defer executable verification to an admitted Linux CLI and independently approved serving origin mapping. The local-only approval route remains separate and cannot authorize hosted publication.
+- Explicit `simple pkg recover [--json]` uses the existing workspace writer lock and exact journal witness, with no new storage authority. Its physical SSpec covers no-pending and malformed journal refusal, conflicting lock bytes, and both recovery outcomes. The combined Git recovery and hosted publication SSpec manuals were regenerated from the merged sources with zero stubs.
+- The current shared ZIP readers both require whole-archive input and cannot safely qualify a retained 16 GiB transport envelope. The release design specifies the required strict 64-bit retained-range inventory, ZIP64 capability limits, member bounds, local/central agreement and exact allowlist tests. Safe extraction implementation remains open.
 
 The generated SSpec manuals were reviewed where the retained native generator was available. Each changed SSpec and mirror requires its applicable maintenance scan with the admitted CLI, and executable results must include actual passed, failed and skipped counts. No whole-platform release qualification or public registry deployment is claimed.
