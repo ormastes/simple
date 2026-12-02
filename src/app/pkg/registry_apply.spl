@@ -2,9 +2,8 @@
 use app.pkg.archive.{PackageArchiveLimits, package_buffered_archive_limits}
 use app.pkg.archive_activation.{ActivatedPackageGeneration, PACKAGE_ACTIVE_POINTER, activate_package_generation}
 use app.pkg.archive_active_state.{ActivePackageGeneration, active_package_matches_plan, read_active_package_generation, require_unchanged_package_pointer}
-use app.pkg.archive_generation.{prepare_package_generation}
+use app.pkg.archive_generation.{prepare_package_generation, registry_generation_slot_key}
 use app.pkg.archive_host.{PackageArchiveHost, require_package_variant_host}
-use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.archive_selection.{PackageArchiveSelection}
 use app.pkg.archive_stage.{StagedPackageArchive, stage_registry_install_plan}
 use app.pkg.archive_stream_stage.{download_stage_registry_archive_v1, load_stage_offline_registry_archive_v1}
@@ -17,9 +16,6 @@ use app.pkg.registry_release_shard.{package_release_archive_endpoint}
 use app.pkg.registry_state.{require_current_registry_snapshot}
 use app.pkg.registry_transport.{fetch_selected_package_archive, resolve_registry_artifact_target}
 use app.pkg.storage.{_resolve_package_storage_schema}
-use std.common.base_encoding.utilities.{text_to_bytes_linear}
-use std.common.sdn.encode.{sdn_encode_canonical}
-use std.common.sdn.value.{SdnValue}
 use std.nogc_sync_mut.http_client.bounded_response_v1.{BOUNDED_HTTP_BODY_LIMIT_V1}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow}
 use std.nogc_sync_mut.io.file_ops.{file_exists}
@@ -86,7 +82,7 @@ fn _require_registry_graph_preflight(plan: PackageRegistryGraphInstallPlan, host
     require_current_registry_snapshot(policy.registry, policy.generation, policy.revision, policy.snapshot_sha256)
 
 fn _registry_generation_parent(selection: PackageArchiveSelection, schema: text) -> Result<text, text>:
-    val key = package_bytes_sha256(text_to_bytes_linear(_registry_generation_slot(selection)))?
+    val key = registry_generation_slot_key(selection)?
     val location = _resolve_package_storage_schema(key, schema)?
     val parent = location.path.value
     if not dir_is_real_no_follow(parent):
@@ -133,13 +129,3 @@ fn _require_registry_apply_preflight(plan: PackageRegistryInstallPlan, host: Pac
     require_package_variant_host(plan.selection.artifact.variant, host)?
     val current = PackageInstallPolicyContext(policy: prior.policy, release: prior.release, now_unix_seconds: now)
     require_registry_install_policy(plan.selection, current)
-
-fn _registry_generation_slot(selection: PackageArchiveSelection) -> text:
-    val identity = selection.identity
-    val variant = selection.artifact.variant
-    val phase = match variant.phase:
-        case Some(value): SdnValue.Dict({"schema": SdnValue.String(value.schema), "number": SdnValue.Int(value.number)})
-        case None: SdnValue.Null
-    sdn_encode_canonical(SdnValue.Dict({"registry": SdnValue.String(identity.registry), "package": SdnValue.String(identity.name),
-        "role": SdnValue.String(variant.role), "host": SdnValue.String(variant.host), "profile": SdnValue.String(variant.profile),
-        "phase": phase}))

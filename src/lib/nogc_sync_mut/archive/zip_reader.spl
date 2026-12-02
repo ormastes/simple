@@ -15,6 +15,8 @@
 use app.io.{file_exists, file_read_bytes}
 use std.common.crypto.crc32.{crc32, crc32_init, crc32_update_portable, crc32_finalize}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.crypto.sha256.{sha256_stream_v1_new}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_read_exact_at, retained_file_identity_unchanged}
 
 # ============================================================================
@@ -494,3 +496,64 @@ pub fn verify_retained_flat_zip_payloads(file: RetainedFile, expected_names: [te
             return Err("ZIP_RETAINED_PAYLOAD_CRC")
     retained_file_identity_unchanged(file)?
     Ok(members)
+# Expected content of one approved flat member. This is readback evidence for
+# a future private staging owner, not an authority to write or activate files.
+@allow(primitive_api) # reason: exact ZIP payload size for bounded readback
+pub struct RetainedZipMemberDigest:
+    name: text
+    size: u64
+    sha256: text
+
+# Bind the complete ZIP and its member digests to the same retained handle.
+# After bounded strict inventory, hash metadata gaps and STORE payloads in
+# physical order, checking CRC and member SHA in the same payload pass. A
+# receipt is never returned for a partial or unauthenticated archive. The
+# caller supplies a previously authenticated SHA-256 and byte count; this
+# function cannot authenticate provider provenance or authorize extraction.
+@allow(primitive_api) # reason: exact authenticated archive length and ZIP wire offsets
+pub fn bind_retained_flat_zip_members(file: RetainedFile, expected_names: [text], limits: RetainedZipLimits,
+        expected_archive_bytes: u64, expected_archive_sha256: text) -> Result<[RetainedZipMemberDigest], text>:
+    if not sha256_lower_hex_valid(expected_archive_sha256):
+        return Err("ZIP_RETAINED_ARCHIVE_DIGEST_REQUIRED")
+    if file.size != expected_archive_bytes:
+        return Err("ZIP_RETAINED_ARCHIVE_SIZE")
+    val members = inspect_retained_flat_zip(file, expected_names, limits)?
+    var archive_hash = sha256_stream_v1_new()
+    var receipts: [RetainedZipMemberDigest] = []
+    var offset = 0u64
+    for member in members:
+        # Inventory guarantees contiguous ordered local headers and data; hash
+        # the intervening metadata too, never just concatenated payload bytes.
+        while offset < member.data_offset:
+            val remaining = member.data_offset - offset
+            val count = if remaining > 65536u64: 65536 else: remaining as i64
+            val chunk = retained_file_read_exact_at(file, offset, count)?
+            if not archive_hash.update(chunk): return Err("ZIP_RETAINED_ARCHIVE_HASH")
+            offset = offset + (count as u64)
+        var remaining = member.compressed_size
+        var member_hash = sha256_stream_v1_new()
+        var checksum = crc32_init()
+        while remaining > 0u64:
+            val count = if remaining > 65536u64: 65536 else: remaining as i64
+            val chunk = retained_file_read_exact_at(file, offset, count)?
+            checksum = crc32_update_portable(checksum, chunk)
+            if not archive_hash.update(chunk) or not member_hash.update(chunk):
+                return Err("ZIP_RETAINED_PAYLOAD_HASH")
+            remaining = remaining - (count as u64)
+            offset = offset + (count as u64)
+        if crc32_finalize(checksum) != member.crc32:
+            return Err("ZIP_RETAINED_PAYLOAD_CRC")
+        val digest = member_hash.finish_hex() ?? ""
+        if not sha256_lower_hex_valid(digest): return Err("ZIP_RETAINED_PAYLOAD_HASH")
+        receipts.push(RetainedZipMemberDigest(name: member.name, size: member.expanded_size, sha256: digest))
+    # Complete central directory and EOCD are part of the authenticated bytes.
+    while offset < file.size:
+        val remaining = file.size - offset
+        val count = if remaining > 65536u64: 65536 else: remaining as i64
+        val chunk = retained_file_read_exact_at(file, offset, count)?
+        if not archive_hash.update(chunk): return Err("ZIP_RETAINED_ARCHIVE_HASH")
+        offset = offset + (count as u64)
+    retained_file_identity_unchanged(file)?
+    if (archive_hash.finish_hex() ?? "") != expected_archive_sha256:
+        return Err("ZIP_RETAINED_ARCHIVE_DIGEST")
+    Ok(receipts)

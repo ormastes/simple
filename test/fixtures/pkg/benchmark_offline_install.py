@@ -165,6 +165,38 @@ def check_observation_fixture():
             raise AssertionError("unexpected committed member accepted")
 
 
+def require_install_result(stdout, expected, archive_sha, observe):
+    result = json.loads(stdout)
+    observation = None
+    if observe:
+        observation = result.pop("stage_observation")
+        if (not isinstance(observation, dict) or
+                set(observation) != {"planning_ns", "apply_ns"} or
+                any(type(value) is not int or value < 0 for value in observation.values())):
+            raise ValueError("requested native stage observation is unavailable or invalid")
+    if result != {"status": expected, "archive_sha256": archive_sha}:
+        raise ValueError("unexpected install status or archive digest")
+    return observation
+
+
+def check_stage_fixture():
+    base = {"status": "already_active", "archive_sha256": "abc"}
+    assert require_install_result(json.dumps(base), "already_active", "abc", False) is None
+    valid = {"planning_ns": 10, "apply_ns": 0}
+    assert require_install_result(json.dumps(dict(base, stage_observation=valid)),
+                                  "already_active", "abc", True) == valid
+    for invalid in (None, {}, {"planning_ns": -1, "apply_ns": 0},
+                    {"planning_ns": True, "apply_ns": 0},
+                    {"planning_ns": 1, "apply_ns": 2, "extra": 3}):
+        try:
+            require_install_result(json.dumps(dict(base, stage_observation=invalid)),
+                                   "already_active", "abc", True)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid stage observation accepted")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, nargs="?")
@@ -179,6 +211,8 @@ def main():
                         help="aggregate install/version workload deadline, at most 900 seconds")
     parser.add_argument("--binary-source-commit", default="unspecified")
     parser.add_argument("--filesystem-description", default="unmeasured")
+    parser.add_argument("--observe-stages", action="store_true",
+                        help="require native monotonic planning/apply observations in addition to process timing")
     parser.add_argument("--self-check", action="store_true")
     args = parser.parse_args()
     if args.self_check:
@@ -187,6 +221,7 @@ def main():
         assert distribution(list(range(1, 21)))["p95_nearest_rank_ns"] == 19
         assert fixture.sdn({"schema": "simple-package-benchmark/1", "counts": [1, 2]})
         check_observation_fixture()
+        check_stage_fixture()
         assert remaining_timeout(10_000_000_000, 20, 5_000_000_000) == 5
         assert remaining_timeout(10_000_000_000, 2, 5_000_000_000) == 2
         try:
@@ -195,7 +230,7 @@ def main():
             pass
         else:
             raise AssertionError("expired deadline accepted")
-        print("PASS statistics, SDN, archive inventory, committed-file observation and deadline smoke; no native benchmark executed")
+        print("PASS statistics, SDN, archive inventory, committed-file observation stage observations and deadline smoke; no native benchmark executed")
         return
     if not args.binary or not args.archive or not args.target:
         parser.error("binary, archive and --target are required")
@@ -224,6 +259,8 @@ def main():
                "--kind=library", f"--registry={fixture.REGISTRY}",
                f"--registry-binding={snapshot / 'binding.sdn'}",
                f"--registry-snapshot-dir={snapshot}", f"--toolchain-version={toolchain}", "--json"]
+    if args.observe_stages:
+        command.append("--observe-stages")
     # Fresh subprocesses inherit OS/toolchain essentials, never a prior Simple
     # source authority, provider override, cache location or fixture state.
     clean_env = {key: value for key, value in os.environ.items()
@@ -242,7 +279,8 @@ def main():
         (root / (label + ".log")).write_text(child.stdout + child.stderr, encoding="utf-8")
         if expected is not None:
             assert child.returncode == 0, (label, root, child.returncode)
-            assert json.loads(child.stdout) == {"status": expected, "archive_sha256": archive_sha}, (label, root)
+            observation = require_install_result(child.stdout, expected, archive_sha, args.observe_stages)
+            return elapsed, observation
         return elapsed, child
 
     # Correctness is separate from the sample arrays. Successful command JSON
@@ -277,9 +315,13 @@ def main():
             source.write(original)
 
     cold = []
+    cold_stages = {"planning_ns": [], "apply_ns": []}
     for trial in range(args.trials):
         store = root / f"fresh-{trial}"
-        elapsed, _ = run(f"cold-{trial}", store, "activated")
+        elapsed, stages = run(f"cold-{trial}", store, "activated")
+        if stages is not None:
+            for key in cold_stages:
+                cold_stages[key].append(stages[key])
         verify_generation_inventory(observe_installation(store, args.payload, hash_contents=True), expected_inventory)
         cold.append(elapsed)
     warm_store = root / "warm"
@@ -290,8 +332,12 @@ def main():
     verify_generation_inventory(warm_before, expected_inventory)
     warm_metadata = metadata_only(warm_before)
     warm = []
+    warm_stages = {"planning_ns": [], "apply_ns": []}
     for trial in range(args.trials):
-        elapsed, _ = run(f"warm-{trial}", warm_store, "already_active")
+        elapsed, stages = run(f"warm-{trial}", warm_store, "already_active")
+        if stages is not None:
+            for key in warm_stages:
+                warm_stages[key].append(stages[key])
         warm.append(elapsed)
         assert observe_installation(warm_store, args.payload, hash_contents=False) == warm_metadata, root
     assert observe_installation(warm_store, args.payload, hash_contents=True) == warm_before, root
@@ -332,6 +378,11 @@ def main():
                   "unchanged_paths_size_mtime_and_reported_file_identity": True,
                   "unchanged_final_committed_file_sha256": True},
               "work_counters": "not instrumented; no transfer/decode/build/RSS claims"}
+    if args.observe_stages:
+        report["native_stage_observations"] = {
+            "scope": "planning after argument parsing through metadata/graph/lock preparation; apply through returned activation outcome",
+            "fresh_store": {key: distribution(values) for key, values in cold_stages.items()},
+            "already_active": {key: distribution(values) for key, values in warm_stages.items()}}
     report_path = root / "benchmark.sdn"
     report_path.write_text(fixture.sdn(report) + "\n", encoding="utf-8")
     print(report_path)

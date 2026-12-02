@@ -13,7 +13,7 @@ use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
 use std.common.crypto.sha256.{sha256_stream_v1_new}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.nogc_sync_mut.io.file_ops.{file_hash_sha256, file_read_regular_no_follow_bounded_bytes}
-use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open, retained_file_read_exact_at, retained_file_identity_unchanged}
+use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open, retained_file_open_under_root_v1, retained_file_read_exact_at, retained_file_identity_unchanged}
 
 pub val WINDOWS_RC1_PACKAGE_NAME = "simple-1.0.0-rc.1-phase4-x86_64-pc-windows-msvc-release.spk"
 pub val WINDOWS_RC1_SIDECAR_NAME = "simple-1.0.0-rc.1-phase4-x86_64-pc-windows-msvc-release.spk.release.sdn"
@@ -191,6 +191,47 @@ pub fn verify_windows_rc1_staged_promotion(root: text, version: text, attempt: i
             return Err("Windows RC1 staged promotion inventory differs from the selected artifact bytes")
     Ok(())
 
+# The consumer's only eligible input names; no directory globbing or arbitrary
+# relative paths. These are distinct from the eight checksum-record names.
+pub fn windows_rc1_staged_promotion_names() -> [text]:
+    windows_rc1_package_artifact_names() + ["artifacts.sha256", "qualification.json"]
+
+# Retains the exact selected file after validating both the complete staging
+# evidence and the retained file's own digest. Caller owns close on every path.
+# The consumer must read this owner (not reopen a path), check identity at end,
+# and verify the complete uploaded draft before any separate publish operation.
+@allow(primitive_api) # reason: existing immutable candidate attempt lookup
+pub fn open_verified_windows_rc1_staged_artifact(root: text, version: text, attempt: i64,
+        state_digest: text, target: text, staging_dir: text, expected: WindowsRc1PromotionEvidence,
+        name: text) -> Result<RetainedFile, text>:
+    val names = windows_rc1_staged_promotion_names()
+    var selected = -1
+    for index in 0..names.len():
+        if names[index] == name: selected = index
+    if selected < 0: return Err("Windows RC1 staged artifact name is not selected")
+    verify_windows_rc1_staged_promotion(root, version, attempt, state_digest, target, staging_dir, expected)?
+    val digests = expected.artifact_sha256 + [expected.artifact_manifest_sha256, expected.qualification_sha256]
+    var owner = retained_file_open_under_root_v1(staging_dir, name, 1099511627776u64)?
+    val verified = _verify_retained_staged_artifact(owner, digests[selected], name, expected, root, version, attempt, state_digest)
+    match verified:
+        case Ok(_): return Ok(owner)
+        case Err(reason):
+            if not owner.close(): return Err("Cannot close rejected retained Windows promotion artifact: " + reason)
+            return Err(reason)
+
+@allow(primitive_api) # reason: existing immutable candidate attempt lookup
+fn _verify_retained_staged_artifact(owner: RetainedFile, digest: text, name: text,
+        expected: WindowsRc1PromotionEvidence, root: text, version: text, attempt: i64,
+        state_digest: text) -> Result<(), text>:
+    val actual = _hash_retained_artifact(owner)?
+    if actual.sha256 != digest: return Err("Windows RC1 retained promotion artifact differs from admission: " + name)
+    if name == WINDOWS_RC1_PACKAGE_NAME and actual.length != expected.package_length:
+        return Err("Windows RC1 retained promotion archive length differs from admission")
+    val current = plan_persisted_candidate_promotion(root, version, attempt, state_digest)
+    if not current.valid: return Err(current.reason)
+    retained_file_identity_unchanged(owner)?
+    Ok(())
+
 fn _observe_package_file(path: text) -> Result<WindowsRc1PackageFileEvidence, text>:
     var owner = retained_file_open(path, 1099511627776u64, false)?
     val observed = _hash_package_file(owner)
@@ -199,6 +240,9 @@ fn _observe_package_file(path: text) -> Result<WindowsRc1PackageFileEvidence, te
 
 fn _hash_package_file(owner: RetainedFile) -> Result<WindowsRc1PackageFileEvidence, text>:
     if owner.size < 18u64: return Err("Windows package archive is empty or truncated")
+    _hash_retained_artifact(owner)
+
+fn _hash_retained_artifact(owner: RetainedFile) -> Result<WindowsRc1PackageFileEvidence, text>:
     var hash = sha256_stream_v1_new()
     var offset = 0u64
     while offset < owner.size:
@@ -215,3 +259,4 @@ fn _hash_package_file(owner: RetainedFile) -> Result<WindowsRc1PackageFileEviden
 export windows_rc1_package_artifact_names, check_windows_rc1_package_checksum_records
 export check_windows_rc1_package_sidecar_bytes, check_windows_rc1_packaged_local_artifacts
 export WindowsRc1PromotionEvidence, plan_windows_rc1_packaged_artifact_promotion, verify_windows_rc1_staged_promotion
+export windows_rc1_staged_promotion_names, open_verified_windows_rc1_staged_artifact

@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 5 | 5 | 0 | 0 |
+| 7 | 7 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -204,6 +204,87 @@ expect(plan_archived_candidate_provider_reads(_candidate(), _pins("7/zip")).is_e
 
 </details>
 
+#### materializes approved HTTPS metadata targets without archive or credential authority
+
+- Review the exact attempt and artifact HTTPS targets before credential selection
+   - Expected: targets.attempt.tls is true
+   - Expected: targets.attempt.host equals `api.github.com`
+   - Expected: targets.attempt.port equals `443`
+   - Expected: targets.attempt.address equals `192.0.2.10`
+   - Expected: targets.attempt.path equals `/repos/ormastes/simple/actions/runs/42/attempts/2`
+   - Expected: targets.artifact.path equals `/repos/ormastes/simple/actions/artifacts/7`
+- Refuse loopback, unspecified, malformed addresses and redirected resource pins
+   - Expected: plan_archived_candidate_metadata_targets(_candidate(), _pins("7"), "127.0.0.2").is_err() is true
+   - Expected: plan_archived_candidate_metadata_targets(_candidate(), _pins("7"), "0.0.0.0").is_err() is true
+   - Expected: plan_archived_candidate_metadata_targets(_candidate(), _pins("7"), "api.github.com").is_err() is true
+   - Expected: plan_archived_candidate_metadata_targets(_candidate(), _pins("7/zip"), "192.0.2.10").is_err() is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 13 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Review the exact attempt and artifact HTTPS targets before credential selection")
+val targets = plan_archived_candidate_metadata_targets(_candidate(), _pins("7"), "192.0.2.10").unwrap()
+expect(targets.attempt.tls).to_equal(true)
+expect(targets.attempt.host).to_equal("api.github.com")
+expect(targets.attempt.port).to_equal(443)
+expect(targets.attempt.address).to_equal("192.0.2.10")
+expect(targets.attempt.path).to_equal("/repos/ormastes/simple/actions/runs/42/attempts/2")
+expect(targets.artifact.path).to_equal("/repos/ormastes/simple/actions/artifacts/7")
+step("Refuse loopback, unspecified, malformed addresses and redirected resource pins")
+expect(plan_archived_candidate_metadata_targets(_candidate(), _pins("7"), "127.0.0.2").is_err()).to_equal(true)
+expect(plan_archived_candidate_metadata_targets(_candidate(), _pins("7"), "0.0.0.0").is_err()).to_equal(true)
+expect(plan_archived_candidate_metadata_targets(_candidate(), _pins("7"), "api.github.com").is_err()).to_equal(true)
+expect(plan_archived_candidate_metadata_targets(_candidate(), _pins("7/zip"), "192.0.2.10").is_err()).to_equal(true)
+```
+
+</details>
+
+#### admits only bounded explicit GitHub JSON response framing
+
+- Accept a small JSON response with an explicit UTF-8 media type
+   - Expected: reader.feed(text_to_bytes_linear(wire)).is_ok() is true
+   - Expected: reader.finish_bytes().unwrap() equals `text_to_bytes_linear("{}")`
+- Reject redirect, unexpected representation, encoding and oversized body
+   - Expected: refused.feed(text_to_bytes_linear(rejected)).is_err() is true
+- Keep the existing SDN and binary distribution profiles strict
+   - Expected: sdn.feed(text_to_bytes_linear(wire)).is_err() is true
+   - Expected: binary.feed(text_to_bytes_linear(wire)).is_err() is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 18 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Accept a small JSON response with an explicit UTF-8 media type")
+val wire = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+var reader = BoundedHttpReadV1.create_for_media(2, "application/vnd.github+json")
+expect(reader.feed(text_to_bytes_linear(wire)).is_ok()).to_equal(true)
+expect(reader.finish_bytes().unwrap()).to_equal(text_to_bytes_linear("{}"))
+step("Reject redirect, unexpected representation, encoding and oversized body")
+for rejected in [wire.replace("200 OK", "302 Found"), wire.replace("application/json; charset=utf-8", "text/html"),
+                 wire.replace("charset=utf-8", "charset=iso-8859-1"),
+                 wire.replace("Connection: close", "Connection: close\r\nLocation: https://example.invalid"),
+                 wire.replace("Connection: close", "Connection: close\r\nContent-Encoding: gzip"),
+                 wire.replace("Content-Length: 2", "Content-Length: 3"), wire + " "]:
+    var refused = BoundedHttpReadV1.create_for_media(2, "application/vnd.github+json")
+    expect(refused.feed(text_to_bytes_linear(rejected)).is_err()).to_equal(true)
+step("Keep the existing SDN and binary distribution profiles strict")
+var sdn = BoundedHttpReadV1.create_for_media(2, "application/sdn")
+var binary = BoundedHttpReadV1.create_for_media(2, "application/octet-stream")
+expect(sdn.feed(text_to_bytes_linear(wire)).is_err()).to_equal(true)
+expect(binary.feed(text_to_bytes_linear(wire)).is_err()).to_equal(true)
+```
+
+</details>
+
 #### binds a retained real ZIP to its matching provider metadata and approved digest
 
 - Prepare the independently generated ZIP and its exact synthetic provider records
@@ -272,8 +353,8 @@ expect(dir_remove(root, false)).to_equal(true)
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 5 |
-| Active scenarios | 5 |
+| Total scenarios | 7 |
+| Active scenarios | 7 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

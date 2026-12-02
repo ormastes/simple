@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 24 | 24 | 0 | 0 |
+| 29 | 29 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -600,12 +600,171 @@ expect(graph_version(graph, "@test/library79")).to_equal("1.0.0")
 
 </details>
 
+### compatible graph lock preferences
+
+#### retains exact compatible locked nodes, independently of catalog arrival order
+
+- resolve the previous graph
+- add newer authenticated releases and solve with prior exact selections
+   - Expected: graph_version(first, "@test/a") equals `1.0.0`
+   - Expected: graph_version(first, "@test/b") equals `1.0.0`
+   - Expected: graph_version(second, "@test/a") equals `1.0.0`
+   - Expected: graph_version(second, "@test/b") equals `1.0.0`
+- omit only the requested update from the preference list
+   - Expected: graph_version(updated, "@test/a") equals `2.0.0`
+   - Expected: graph_version(updated, "@test/b") equals `1.0.0`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 22 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("resolve the previous graph")
+val root = graph_root([graph_dependency("@test/a", "*"), graph_dependency("@test/b", "*")])
+val a1 = graph_release("@test/a", "1.0.0")
+val b1 = graph_release("@test/b", "1.0.0")
+val prior = graph_or_fail(solve_graph_fixture(root, [a1, b1]))
+step("add newer authenticated releases and solve with prior exact selections")
+val a2 = graph_release("@test/a", "2.0.0")
+val b2 = graph_release("@test/b", "2.0.0")
+val first = graph_or_fail(solve_registry_package_graph(graph_root_selection(root), root, [a2, b1, b2, a1], graph_host(), prior.nodes))
+val second = graph_or_fail(solve_registry_package_graph(graph_root_selection(root), root, [a1, b2, b1, a2], graph_host(), prior.nodes))
+expect(graph_version(first, "@test/a")).to_equal("1.0.0")
+expect(graph_version(first, "@test/b")).to_equal("1.0.0")
+expect(graph_version(second, "@test/a")).to_equal("1.0.0")
+expect(graph_version(second, "@test/b")).to_equal("1.0.0")
+step("omit only the requested update from the preference list")
+var retained: [PackageArchiveSelection] = []
+for node in prior.nodes:
+    if node.identity.name != "@test/a":
+        retained.push(node)
+val updated = graph_or_fail(solve_registry_package_graph(graph_root_selection(root), root, [a1, b2, b1, a2], graph_host(), retained))
+expect(graph_version(updated, "@test/a")).to_equal("2.0.0")
+expect(graph_version(updated, "@test/b")).to_equal("1.0.0")
+```
+
+</details>
+
+#### backtracks from a preferred version when a later transitive constraint conflicts
+
+- prefer a prior selection that conflicts with the new graph
+   - Expected: graph_version(result, "@test/a") equals `2.0.0`
+   - Expected: graph_version(result, "@test/core") equals `2.0.0`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 10 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("prefer a prior selection that conflicts with the new graph")
+val a1 = graph_release("@test/a", "1.0.0", [graph_dependency("@test/core", "^1.0.0")])
+val a2 = graph_release("@test/a", "2.0.0", [graph_dependency("@test/core", "^2.0.0")])
+val root = graph_root([graph_dependency("@test/a", "*"), graph_dependency("@test/z", "*")])
+val z = graph_release("@test/z", "1.0.0", [graph_dependency("@test/core", "^2.0.0")])
+val result = graph_or_fail(solve_registry_package_graph(graph_root_selection(root), root,
+    [a1, a2, z, graph_release("@test/core", "1.0.0"), graph_release("@test/core", "2.0.0")],
+    graph_host(), [graph_root_selection(a1)]))
+expect(graph_version(result, "@test/a")).to_equal("2.0.0")
+expect(graph_version(result, "@test/core")).to_equal("2.0.0")
+```
+
+</details>
+
+#### ignores a preference with a different sidecar or archive binding
+
+- offer a stale preference along with current validated candidates
+   - Expected: graph_version(first, "@test/a") equals `2.0.0`
+   - Expected: graph_version(second, "@test/a") equals `2.0.0`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 12 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("offer a stale preference along with current validated candidates")
+val root = graph_root([graph_dependency("@test/a", "*")])
+val low = graph_release("@test/a", "1.0.0")
+val high = graph_release("@test/a", "2.0.0")
+val selected = graph_root_selection(low)
+val stale = PackageArchiveSelection(identity: selected.identity, sidecar_sha256: GRAPH_OTHER_DIGEST, artifact: selected.artifact)
+val changed = PackageArchiveSelection(identity: selected.identity, sidecar_sha256: selected.sidecar_sha256,
+    artifact: PackageArchiveCandidate(variant: selected.artifact.variant, sha256: GRAPH_OTHER_DIGEST, length: 1234))
+val first = graph_or_fail(solve_registry_package_graph(graph_root_selection(root), root, [low, high], graph_host(), [stale]))
+val second = graph_or_fail(solve_registry_package_graph(graph_root_selection(root), root, [low, high], graph_host(), [changed]))
+expect(graph_version(first, "@test/a")).to_equal("2.0.0")
+expect(graph_version(second, "@test/a")).to_equal("2.0.0")
+```
+
+</details>
+
+#### does not let a foreign authority or unavailable host preference substitute bytes
+
+- offer preferences that cannot match a current compatible selection
+   - Expected: graph_version(first, "@test/a") equals `2.0.0`
+   - Expected: graph_version(second, "@test/a") equals `2.0.0`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 12 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("offer preferences that cannot match a current compatible selection")
+val root = graph_root([graph_dependency("@test/a", "*")])
+val low = graph_release("@test/a", "1.0.0")
+val high = graph_release("@test/a", "2.0.0")
+val foreign = graph_root_selection(graph_release("@test/a", "1.0.0", [], "library", GRAPH_HOST, GRAPH_DIGEST, "simple.foreign"))
+val original = graph_root_selection(low)
+val wrong_host = PackageArchiveSelection(identity: original.identity, sidecar_sha256: original.sidecar_sha256,
+    artifact: PackageArchiveCandidate(variant: graph_variant("x86_64-unknown-linux-gnu"), sha256: GRAPH_DIGEST, length: 1234))
+val first = graph_or_fail(solve_registry_package_graph(graph_root_selection(root), root, [low, high], graph_host(), [foreign]))
+val second = graph_or_fail(solve_registry_package_graph(graph_root_selection(root), root, [low, high], graph_host(), [wrong_host]))
+expect(graph_version(first, "@test/a")).to_equal("2.0.0")
+expect(graph_version(second, "@test/a")).to_equal("2.0.0")
+```
+
+</details>
+
+#### refuses ambiguous duplicate preference input regardless of catalog
+
+- provide two preferences for one linkage-domain name
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 7 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("provide two preferences for one linkage-domain name")
+val root = graph_root([graph_dependency("@test/a", "*")])
+val low = graph_release("@test/a", "1.0.0")
+val high = graph_release("@test/a", "2.0.0")
+val reason = graph_refusal(solve_registry_package_graph(graph_root_selection(root), root, [low, high],
+    graph_host(), [graph_root_selection(low), graph_root_selection(high)]))
+expect(reason).to_contain("duplicate preferences")
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 24 |
-| Active scenarios | 24 |
+| Total scenarios | 29 |
+| Active scenarios | 29 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

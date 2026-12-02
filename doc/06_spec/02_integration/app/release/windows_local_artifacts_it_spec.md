@@ -129,6 +129,13 @@ expect(preflight_error(preflight_archived_windows_candidate(root, candidate.vers
    - Expected: dir_create_all(staging_dir) is true
    - Expected: file_write_bytes(staging_dir + "/" + name, file_read_under_root_bytes(artifacts, name, 65536).unwrap()) is true
 - Recheck the independently staged bytes against the exact same persisted authority
+- Open only selected retained bytes including the two independently admitted receipts
+   - Expected: windows_rc1_staged_promotion_names() equals `plan.artifact_names + ["artifacts.sha256", "qualification.json"]`
+   - Expected: file_write_bytes(staging_dir + "/unselected.txt", text_to_bytes_linear("unselected")) is true
+   - Expected: owner.size equals `original.len() as u64`
+   - Expected: retained_file_read_exact_at(owner, 0u64, original.len()).unwrap() equals `original`
+   - Expected: retained_file_identity_unchanged(owner).unwrap() is true
+   - Expected: owner.close() is true
 - Reject a same-size staged artifact substitution without changing the selected source
    - Expected: substituted.len() equals `selected.len()`
    - Expected: file_write_bytes(staging_dir + "/simple.exe", substituted) is true
@@ -138,7 +145,7 @@ expect(preflight_error(preflight_archived_windows_candidate(root, candidate.vers
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 47 lines folded for reproduction.
+Runnable source: 64 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -181,6 +188,21 @@ val incomplete = WindowsRc1PromotionEvidence(candidate_identity: plan.candidate_
     artifact_names: plan.artifact_names, artifact_sha256: [], package_length: plan.package_length)
 expect(preflight_error(verify_windows_rc1_staged_promotion(root, candidate.version, candidate.attempt, recorded.state_digest,
     "x86_64-pc-windows-msvc", staging_dir, incomplete))).to_contain("inventory is incomplete")
+step("Open only selected retained bytes including the two independently admitted receipts")
+expect(windows_rc1_staged_promotion_names()).to_equal(plan.artifact_names + ["artifacts.sha256", "qualification.json"])
+expect(file_write_bytes(staging_dir + "/unselected.txt", text_to_bytes_linear("unselected"))).to_equal(true)
+expect(open_verified_windows_rc1_staged_artifact(root, candidate.version, candidate.attempt, recorded.state_digest,
+    "x86_64-pc-windows-msvc", staging_dir, plan, "unselected.txt").is_err()).to_equal(true)
+expect(open_verified_windows_rc1_staged_artifact(root, candidate.version, candidate.attempt, pending.state_digest,
+    "x86_64-pc-windows-msvc", staging_dir, plan, "simple.exe").is_err()).to_equal(true)
+for name in [WINDOWS_RC1_PACKAGE_NAME, "artifacts.sha256", "qualification.json"]:
+    var owner = open_verified_windows_rc1_staged_artifact(root, candidate.version, candidate.attempt, recorded.state_digest,
+        "x86_64-pc-windows-msvc", staging_dir, plan, name).unwrap()
+    val original = file_read_under_root_bytes(artifacts, name, 65536).unwrap()
+    expect(owner.size).to_equal(original.len() as u64)
+    expect(retained_file_read_exact_at(owner, 0u64, original.len()).unwrap()).to_equal(original)
+    expect(retained_file_identity_unchanged(owner).unwrap()).to_equal(true)
+    expect(owner.close()).to_equal(true)
 step("Reject a same-size staged artifact substitution without changing the selected source")
 val selected = file_read_under_root_bytes(artifacts, "simple.exe", 65536).unwrap()
 val substituted = text_to_bytes_linear("Isolated fixture simple.exe\n")
@@ -188,6 +210,8 @@ expect(substituted.len()).to_equal(selected.len())
 expect(file_write_bytes(staging_dir + "/simple.exe", substituted)).to_equal(true)
 expect(preflight_error(verify_windows_rc1_staged_promotion(root, candidate.version, candidate.attempt, recorded.state_digest,
     "x86_64-pc-windows-msvc", staging_dir, plan))).to_contain("checksum records are stale")
+expect(open_verified_windows_rc1_staged_artifact(root, candidate.version, candidate.attempt, recorded.state_digest,
+    "x86_64-pc-windows-msvc", staging_dir, plan, "simple.exe").is_err()).to_equal(true)
 expect(file_read_under_root_bytes(artifacts, "simple.exe", 65536).unwrap()).to_equal(selected)
 ```
 

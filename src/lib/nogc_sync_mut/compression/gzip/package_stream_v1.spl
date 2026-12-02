@@ -1,5 +1,5 @@
 # Incremental RFC1952 single-member package profile: FLG=0 and RFC1951
-# stored/fixed/dynamic blocks. Optional headers still fail explicitly.
+# stored/fixed/dynamic blocks. Optional headers require explicit decoder opt-in.
 # Delivered bytes remain untrusted until Finished validates CRC/ISIZE and EOF.
 use std.nogc_sync_mut.compression.gzip.package_dynamic_v1.{GzipDynamicParseV1, GzipDynamicTablesV1, gzip_stream_dynamic_tables_v1, gzip_stream_huffman_symbol_v1}
 use std.nogc_sync_mut.compression.gzip.inflate.{_bits, _peek, _fixed_tables}
@@ -28,6 +28,7 @@ pub enum GzipStreamErrorV1:
     SizeMismatch
     TrailingBytes
     AlreadyFinished
+    HeaderLimit
 
 pub enum GzipStreamPhaseV1:
     Header
@@ -54,6 +55,7 @@ pub enum GzipStreamStepV1:
 @allow(primitive_api) # reason: bounded byte/bit cursors, checksum register and DEFLATE wire state
 pub class GzipPackageStreamV1:
     max_output: i64
+    max_header_bytes: i64
     var input: [u8]
     var bp: i64
     var input_total: i64
@@ -72,12 +74,19 @@ pub class GzipPackageStreamV1:
     var failure: GzipStreamErrorV1?
 
     static fn create(max_output: i64) -> Result<GzipPackageStreamV1, GzipStreamErrorV1>:
+        GzipPackageStreamV1.create_with_optional_headers(max_output, 10)
+
+    # The strict canonical profile remains the default. Explicit interoperability
+    # mode admits bounded RFC1952 optional metadata, never filesystem paths.
+    static fn create_with_optional_headers(max_output: i64, max_header_bytes: i64) -> Result<GzipPackageStreamV1, GzipStreamErrorV1>:
+        if max_header_bytes < 10 or max_header_bytes > 1024:
+            return Err(GzipStreamErrorV1.Bounds)
         if max_output < 0 or max_output > 1099511627776:
             return Err(GzipStreamErrorV1.Bounds)
         var history: [u8] = []
         for index in 0..32768: history.push(0u8)
         val tables = _fixed_tables()
-        Ok(GzipPackageStreamV1(max_output: max_output, input: [], bp: 0, input_total: 0,
+        Ok(GzipPackageStreamV1(max_output: max_output, max_header_bytes: max_header_bytes, input: [], bp: 0, input_total: 0,
             output_total: 0, history: history, history_at: 0, crc: crc32_init(),
             fixed_literals: tables[0].fast, fixed_distances: tables[1].fast,
             dynamic: None, phase: GzipStreamPhaseV1.Header, final_block: false, remaining: 0, distance: 0,
@@ -153,10 +162,15 @@ pub class GzipPackageStreamV1:
                     if total - self.bp < 80: return self.need(output)
                     if self.input[0] != 31u8 or self.input[1] != 139u8 or self.input[2] != 8u8 or (self.input[3] & 224u8) != 0u8:
                         return self.fail(GzipStreamErrorV1.MalformedHeader)
-                    if self.input[3] != 0u8: return self.fail(GzipStreamErrorV1.UnsupportedProfile)
+                    if self.input[3] != 0u8 and self.max_header_bytes == 10:
+                        return self.fail(GzipStreamErrorV1.UnsupportedProfile)
+                    val extent = _bounded_gzip_header_extent(self.input, self.max_header_bytes)
+                    if extent < 0: return self.fail(GzipStreamErrorV1.HeaderLimit)
+                    if extent == 0: return self.need(output)
+                    # The shared parser validates FHCRC as well as the base header.
                     val header = gzip_header_parse_at_bytes(self.input, 0) ?? []
-                    if header.len() != 5 or header[4] != 10: return self.fail(GzipStreamErrorV1.MalformedHeader)
-                    self.bp = 80
+                    if header.len() != 5 or header[4] != extent: return self.fail(GzipStreamErrorV1.MalformedHeader)
+                    self.bp = extent * 8
                     self.phase = GzipStreamPhaseV1.Block
                 case GzipStreamPhaseV1.Block:
                     if total - self.bp < 3: return self.need(output)
@@ -276,3 +290,31 @@ pub class GzipPackageStreamV1:
                     self.compact()
                     return Ok(GzipStreamStepV1.Finished(GzipStreamReceiptV1(compressed_bytes: self.input_total, expanded_bytes: self.output_total)))
                 case GzipStreamPhaseV1.Done: return Err(GzipStreamErrorV1.AlreadyFinished)
+
+# Returns zero for incomplete input, -1 for an exceeded metadata budget, and
+# otherwise the exact header byte extent. Never scan payload beyond the cap.
+# The only repeated scan is bounded to 1024 bytes even under bytewise feeds.
+@allow(primitive_api) # reason: RFC1952 byte offsets and bounded metadata lengths
+fn _bounded_gzip_header_extent(input: [u8], maximum: i64) -> i64:
+    val flags = input[3] as i64
+    var offset = 10
+    if (flags & 4) != 0:
+        if offset + 2 > maximum: return -1
+        if offset + 2 > input.len(): return 0
+        val extra = (input[offset] as i64) | ((input[offset + 1] as i64) << 8)
+        offset = offset + 2 + extra
+        if offset > maximum: return -1
+        if offset > input.len(): return 0
+    for mask in [8, 16]:
+        if (flags & mask) != 0:
+            while true:
+                if offset >= maximum: return -1
+                if offset >= input.len(): return 0
+                val byte = input[offset]
+                offset = offset + 1
+                if byte == 0u8: break
+    if (flags & 2) != 0:
+        offset = offset + 2
+        if offset > maximum: return -1
+        if offset > input.len(): return 0
+    offset

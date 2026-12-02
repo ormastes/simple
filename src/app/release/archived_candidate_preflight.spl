@@ -9,6 +9,7 @@ use std.common.crypto.sha256.{sha256_stream_v1_new}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.json.parser.{JsonParseLimits}
 use std.common.json.value.{JsonValue, json_parse_value_strict_bounded, json_value_as_array, json_value_as_bool, json_value_as_text, json_value_field}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1, bounded_http_target_v1}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
 use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open_under_root_v1, retained_file_read_exact_at, retained_file_identity_unchanged}
 
@@ -100,6 +101,23 @@ pub fn plan_archived_candidate_provider_reads(candidate: CandidateManifest,
         attempt_resource: prefix + "runs/" + approved.run_id + "/attempts/" + approved.run_attempt,
         artifact_resource: artifact, archive_resource: artifact + "/zip",
         archive_sha256: approved.archive_sha256, archive_bytes: approved.archive_bytes))
+
+# Materialize only the two independently pinned metadata resources. The caller
+# must obtain the dial address from approved provider configuration and use a
+# provider-scoped credential owner. No archive/redirect target is exposed here.
+pub struct ArchivedCandidateMetadataTargets:
+    attempt: BoundedHttpTargetV1
+    artifact: BoundedHttpTargetV1
+
+pub fn plan_archived_candidate_metadata_targets(candidate: CandidateManifest,
+        approved: ArchivedCandidateIdentity, api_address: text) -> Result<ArchivedCandidateMetadataTargets, text>:
+    val plan = plan_archived_candidate_provider_reads(candidate, approved)?
+    val attempt = bounded_http_target_v1("https://" + plan.api_host + "/" + plan.attempt_resource, api_address, false)?
+    val artifact = bounded_http_target_v1("https://" + plan.api_host + "/" + plan.artifact_resource, api_address, false)?
+    # An operator-configured production endpoint must not be loopback or unspecified.
+    if api_address.starts_with("127.") or api_address.starts_with("0."):
+        return Err("Provider metadata requires an approved non-loopback dial address")
+    Ok(ArchivedCandidateMetadataTargets(attempt: attempt, artifact: artifact))
 
 pub fn check_archived_candidate_identity(candidate: CandidateManifest, approved: ArchivedCandidateIdentity,
         acquisition: ArchivedCandidateAcquisition) -> Result<(), text>:
