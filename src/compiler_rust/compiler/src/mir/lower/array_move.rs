@@ -80,6 +80,15 @@ pub(crate) struct ArrayMoveSites {
 
 /// True when `e` evaluates to a freshly heap-allocated `RuntimeString`
 /// not shared with any other slot or literal table.
+///
+/// DEPENDENCY: the `Binary Add` arm assumes string `+` ALWAYS allocates a
+/// new string, also for an empty operand (`name + ""`, `"" + name`). A local
+/// or an object field initialised from such an expression is dropped as
+/// its only holder (S1 string release; todo 611 owned string fields). A
+/// runtime fast path that returns an operand unchanged would turn those
+/// drops into frees of a string someone else holds. Pinned by
+/// jit_heap_field_object_release_spec.spl ("a field built by an empty
+/// concatenation of a kept string").
 pub(super) fn is_fresh_string_expr(e: &HirExpr) -> bool {
     match &e.kind {
         HirExprKind::Binary { op: crate::hir::BinOp::Add, left, right } => {

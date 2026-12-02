@@ -462,3 +462,36 @@ fn field_value_is_read_through_field_get() {
     let first_free = pos(&|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_free")));
     assert!(array_free < first_free && first_free < last_free);
 }
+
+#[test]
+fn captured_local_has_no_owned_field_plan() {
+    // A local a lambda captures (whole, or through a field read) may be
+    // read after the declaring list ends: no field value is ever freed,
+    // whatever else the function does with it.
+    for body in [
+        "        val b = Bag(items: [i, 2, 3], n: 1)\n        val f = \\: b.items[0]\n        acc = acc + f() + b.n\n",
+        "        val b = Bag(items: [i, 2, 3], n: 1)\n        val f = \\: b.n\n        acc = acc + f() + b.items[0]\n",
+        "        val o = Outer(inner: Pt(x: i, y: 1), n: 1)\n        val f = \\: o.inner.x\n        acc = acc + f() + o.n\n",
+    ] {
+        let (blocks, arrays, _) = jit(body);
+        assert_eq!((blocks, arrays), (0, 0), "captured local must free nothing: {body}");
+    }
+    let kept = jit("        val b = Named(name: \"n{i}\", n: 1)\n        g_name = b.name\n        acc = acc + b.n\n");
+    let captured = jit("        val b = Named(name: \"n{i}\", n: 1)\n        val f = \\: b.name.len()\n        acc = acc + f() + b.n\n");
+    assert_eq!(captured.0, 0);
+    assert_eq!(captured.2, kept.2, "no string drop beyond the interpolation's own");
+}
+
+#[test]
+fn empty_concat_field_is_treated_as_fresh() {
+    // `s + ""` and `"" + s` count as fresh strings (`is_fresh_string_expr`),
+    // so the field is dropped with its instance. This relies on string `+`
+    // always allocating; the runtime side is pinned by
+    // jit_heap_field_object_release_spec.spl.
+    let shared = jit("        val b = Named(name: s, n: 1)\n        acc = acc + b.n + b.name.len()\n");
+    let right = jit("        val b = Named(name: s + \"\", n: 1)\n        acc = acc + b.n + b.name.len()\n");
+    let left = jit("        val b = Named(name: \"\" + s, n: 1)\n        acc = acc + b.n + b.name.len()\n");
+    assert_eq!(shared.2, 0);
+    assert_eq!(right.2, 1);
+    assert_eq!(left.2, 1);
+}

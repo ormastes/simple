@@ -1229,8 +1229,12 @@ pub(super) fn owned_fields_of_local(
         removed: HashSet::new(),
     };
     walk.stmts(body);
-    // Every mention must have been classified by this walk.
-    // (`mentions` counts the `Let` itself once.)
+    // Every mention must have been classified by this walk (`mentions`
+    // counts the `Let` itself once). This is also what keeps a CAPTURED
+    // local safe: `collect_local_uses_stmt` counts mentions inside a lambda
+    // body, and a capture lowers through its own path, so any mention this
+    // walk did not classify as a field chain drops the whole plan. Pinned
+    // by `heap_field_release_tests::captured_local_has_no_owned_field_plan`.
     if walk.whole || walk.seen + 1 != mentions {
         return Vec::new();
     }
