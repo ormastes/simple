@@ -1,7 +1,7 @@
 # Seed accepts a bodyless `if` block that native-build rejects (front-end divergence)
 
 - **Filed:** 2026-08-22
-- **Status:** FIX-IMPLEMENTED-VERIFICATION-PENDING (2026-11-09) — the proposed seed fix landed 2026-08-23 in `544b1b73411` (`allow_empty_body` threaded through `parse_block_after_newline_allowing_empty`; `parse_condition_block` passes `false`), pinned by `src/compiler_rust/parser/tests/bodyless_condition_block_gate.rs`. This record was never updated. Re-verified 2026-11-09: `cargo test -p simple-parser --test bodyless_condition_block_gate` 5/5 green; the deployed seed rejects shape A with `Unexpected token: expected Indent, found Dedent`; pure-Simple parity spec `test/01_unit/compiler/parser/parser_bodyless_block_header_parity_spec.spl` 4/4 green (seed-interpreted). Native verification of the self-hosted binary is still pending. Residual (out of scope, opposite direction): the seed accepts an empty trailing `case nil:` match arm, the pure-Simple front end rejects it (`expected Indent, got Dedent`); owned code has 0 such sites per the scan below, so it is a dead seed leniency — file separately if it ever matters.
+- **Status:** PARSER-PARITY-VERIFIED-2026-12-02 (pure-Simple `native-build` end-to-end blocked by unrelated driver/SCV regressions) — the proposed seed fix landed 2026-08-23 in `544b1b73411` (`allow_empty_body` threaded through `parse_block_after_newline_allowing_empty`; `parse_condition_block` passes `false`), pinned by `src/compiler_rust/parser/tests/bodyless_condition_block_gate.rs`. Re-verified 2026-11-09 (`cargo test -p simple-parser --test bodyless_condition_block_gate` 5/5; `parser_bodyless_block_header_parity_spec.spl` 4/4) and 2026-12-02 across all 4 shapes A–D on both parsers (details below). `scripts/check/check-bodyless-block-parity.shs` hardened against vacuous `A|C` passes (`SCV-E-ADMISSION`), and unrelated pure-Simple `native-build` blockers on `origin/release/1.0.0` are recorded below as separate out-of-scope follow-ups. Residual (out of scope, opposite direction): the seed accepts an empty trailing `case nil:` match arm, the pure-Simple front end rejects it (`expected Indent, got Dedent`); owned code has 0 such sites per the scan below, so it is a dead seed leniency — file separately if it ever matters.
 - **Class:** seed-lenient / stage1-strict front-end divergence. Same family as
   `hir_unresolved_name_import_reachability_2026-08-22.md` and the
   function-body-local `use` case: source that the seed's Rust parser accepts is
@@ -134,3 +134,24 @@ self-contained follow-up.
 `.../scratchpad/mt/bodyless/{shapeA,shapeB,bodyless,control}.spl` — promote to
 `test/01_unit/language/` when the fix lands, as a parity spec that asserts BOTH
 paths reject shape A.
+
+## 2026-12-02 Verification & Guard Hardening
+
+Re-verified on Windows (`origin/release/1.0.0` @ `e88c3a2300b`, seed `simple-local-20261201-jitstatic.exe`):
+
+1. **Zero bodyless-block parser divergence across all 4 shapes (A–D):**
+   - **Seed `run`:** `shapeA` rejected (`Unexpected token: expected Indent, found Dedent at line 8, column 1`, `rc=1`), `shapeB` accepted (`7`, `rc=0`), `shapeC` rejected (`Unexpected token: expected Indent, found Integer(7) at line 4, column 5`, `rc=1`), `shapeD` accepted (`2`, `rc=0`).
+   - **Rust `native-build` (`SIMPLE_NATIVE_BUILD_RUST=1 ... --backend cranelift --runtime-bundle core-c-bootstrap --entry-closure --threads 3`):** `shapeA` rejected (`build_rc=1`), `shapeB` built & printed `7` (`build_rc=0`, `exec_rc=0`), `shapeC` rejected (`build_rc=1`), `shapeD` built & printed `2` (`build_rc=0`, `exec_rc=0`).
+   - **Rust parser gate:** `cargo +stable-x86_64-pc-windows-gnu test -p simple-parser --test bodyless_condition_block_gate` -> `5 passed; 0 failed`.
+   - **Pure-Simple parser (`src/compiler/10.frontend/core/parser_stmts.spl`):**
+     - `test/01_unit/compiler/parser/parser_bodyless_block_header_parity_spec.spl --mode=interpreter` -> `4 total, 4 passed, 0 failed`.
+     - Direct `parse_module` probe across all 4 shapes: `shapeA` -> `had_error=true` (`[parser_error] path shapeA line 9:1: expected Indent, got Dedent ''`), `shapeB` -> `had_error=false`, `shapeC` -> `had_error=true` (`[parser_error] path shapeC line 4:5: expected Indent, got IntLit '7'`), `shapeD` -> `had_error=false`.
+2. **Non-vacuity hardening in `scripts/check/check-bodyless-block-parity.shs`:**
+   - Closed the vacuous-pass hole on `native-build/shapeA` and `native-build/shapeC` (previously any non-zero exit counted as a parse rejection, masking `SCV-E-ADMISSION`); `A|C` now require a real parse diagnostic in `$log`.
+   - Added optional `SIMPLE_NATIVE_BUILD_ARGS` pass-through (default empty) and Windows `.exe` output handling.
+   - Verified `sh -n scripts/check/check-bodyless-block-parity.shs` (`OK`), mock `SCV-E-ADMISSION` failure check (`FAIL` on all 4 shapes `A/B/C/D`, `rc=1`), and host smoke run with `SIMPLE_NATIVE_BUILD_RUST=1` + `SIMPLE_NATIVE_BUILD_ARGS="--backend cranelift --runtime-bundle core-c-bootstrap --entry-closure --threads 3"` -> `PASS — 8 case(s) checked, 0 divergent` (`rc=0`).
+3. **Unrelated pure-Simple `native-build` blockers (out of scope; separate follow-ups):**
+   - `scripts/check/check-bodyless-block-parity.shs` writes shapes to `/tmp` (`mktemp -d`), which `src/app/cli/native_build_main.spl:2994` rejects before parsing with `SCV-E-ADMISSION: source-inventory-scope-unsupported` (requires entry under `test/`, `src/`, or `examples/10_tooling/`).
+   - Even when staged under `test/`, pure-Simple `native-build` under `simple-local-20261201-jitstatic.exe` currently fails on **all** inputs (including control `shapeD`) before lowering:
+     - With `--threads 3`: parse-shard children fail with `error: semantic: private fn _read_no_follow_failure_code of module src/lib/nogc_sync_mut/io/file_ops.spl is not visible to src/compiler/70.backend/backend/interpreter_run_abi.spl`, and MIR sharding refuses with `error: MIR shard admission refused; no serial fallback`.
+     - With `--threads 1` and sharding disabled (`SIMPLE_PARSE_SHARDING=0 SIMPLE_HIR_SHARDING=0 SIMPLE_MIR_SHARDING=0`), or via `aot_native_file_with_backend`: `shapeB` and `shapeD` both fail at `[build] phase=parse` with `error: semantic: ambiguous call to parse_full_frontend_in_borrowed_scope_with_advisory_policy_v1: argument of class BootLogger selects none of the overloads` (`CompileContext.logger: BootLogger` in `src/compiler/80.driver/driver_types.spl:408` vs `log: Logger` in `src/compiler/10.frontend/frontend.spl:427`).
