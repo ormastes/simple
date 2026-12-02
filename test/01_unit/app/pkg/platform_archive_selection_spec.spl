@@ -1,0 +1,119 @@
+# @platform: windows, linux, macos, freebsd
+# codex-system-test
+# @req REL-01
+# @manual_section Package platform and compatibility selection
+"""
+Artifact selection for a pinned release across independently declared host variants.
+
+## Overview
+
+The matrix uses explicit simulated host evidence. A separate scenario reads the
+real native provider; its result qualifies only the runner on which it executes.
+Neither case establishes product availability, relocation, or release admission.
+
+## Examples
+
+An MSVC host must select the MSVC artifact rather than the GNU alternative from
+the same release record. Linux GNU also requires compatible libc evidence.
+
+**Requirements:** doc/05_design/infra/simple_registry_package_distribution.md
+**Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
+**Design:** doc/05_design/infra/simple_registry_package_distribution.md
+**Research:** N/A
+"""
+
+use std.spec.*
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorPhase, PackageDescriptorVariant}
+use app.pkg.archive_host.{PackageArchiveHost, PackageHostCompatibility, collect_package_archive_host}
+use app.pkg.archive_selection.{PackageArchiveCandidate, PackageArchiveRequest, PackageArchiveSelection, PackageReleaseArtifacts, select_package_archive}
+
+fn platform_fixture_phase() -> PackageDescriptorPhase:
+    PackageDescriptorPhase(schema: "simple-bootstrap-phase/1", number: 4)
+
+fn platform_fixture_host(triple: text) -> PackageArchiveHost:
+    val arch = triple.split("-")[0]
+    val gnu = triple.ends_with("-linux-gnu")
+    PackageArchiveHost(triple: triple, cpu_baselines: [arch],
+        libc: if gnu: Some("glibc") else: None, libc_version: if gnu: Some("2.10") else: None,
+        package_epoch: 3, compiler_abi: Some(7), runtime_abi: Some(8), plugin_abi: Some(9))
+
+fn platform_fixture_candidate(triple: text, digest: text) -> PackageArchiveCandidate:
+    val gnu = triple.ends_with("-linux-gnu")
+    val variant = PackageDescriptorVariant(role: "distribution", host: triple, profile: "release", package_epoch: 3,
+        cpu_baseline: None, libc: if gnu: Some("glibc") else: None, minimum_libc: if gnu: Some("2.9.1") else: None,
+        compiler_abi: Some(7), runtime_abi: Some(8), plugin_abi: Some(9), phase: Some(platform_fixture_phase()))
+    PackageArchiveCandidate(variant: variant, sha256: digest, length: 128)
+
+fn platform_fixture_release(candidates: [PackageArchiveCandidate]) -> PackageReleaseArtifacts:
+    val identity = PackageDescriptorIdentity(registry: "simple.fixture", name: "@fixture/compiler", version: "1.0.0-rc.1", kind: "compiler")
+    PackageReleaseArtifacts(identity: identity, sidecar_sha256: "f".repeat(64), candidates: candidates, dependency_free: true)
+
+fn platform_fixture_request() -> PackageArchiveRequest:
+    PackageArchiveRequest(role: "distribution", profile: "release", phase: Some(platform_fixture_phase()))
+
+fn platform_fixture_selected(release: PackageReleaseArtifacts, host: PackageArchiveHost) -> PackageArchiveSelection:
+    match select_package_archive(release, platform_fixture_request(), host):
+        case Ok(value): value
+        case Err(reason): panic("Expected compatible platform artifact: " + reason)
+
+fn platform_fixture_refusal(release: PackageReleaseArtifacts, host: PackageArchiveHost) -> text:
+    match select_package_archive(release, platform_fixture_request(), host):
+        case Err(reason): reason
+        case Ok(_): panic("Expected incompatible platform artifact refusal")
+
+describe "REL-01: Package host variant selection":
+    it "keeps OS, architecture and Windows ABI variants distinct in one release":
+        step("Declare the Windows, Linux GNU, macOS and FreeBSD variants with independent archive digests")
+        val triples = ["x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu",
+            "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
+            "x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-unknown-freebsd"]
+        val digits = ["1", "2", "3", "4", "5", "6", "7"]
+        var candidates: [PackageArchiveCandidate] = []
+        for index in 0..7:
+            candidates.push(platform_fixture_candidate(triples[index], digits[index].repeat(64)))
+        val release = platform_fixture_release(candidates)
+        step("Select each variant using its own simulated host evidence")
+        for index in 0..7:
+            val picked = platform_fixture_selected(release, platform_fixture_host(triples[index]))
+            expect(picked.artifact.variant.host).to_equal(triples[index])
+            expect(picked.artifact.sha256).to_equal(digits[index].repeat(64))
+            expect(picked.artifact.length).to_equal(128)
+            expect(picked.sidecar_sha256).to_equal("f".repeat(64))
+            expect(picked.identity.version).to_equal("1.0.0-rc.1")
+        step("Refuse an MSVC host when the same release contains only a GNU Windows artifact")
+        expect(platform_fixture_refusal(platform_fixture_release([candidates[1]]), platform_fixture_host(triples[0]))).to_contain("No compatible")
+
+    it "requires numeric libc and every declared ABI on a matching Linux host":
+        step("Select using a newer numeric glibc release and matching compiler, runtime and plugin ABIs")
+        val triple = "x86_64-unknown-linux-gnu"
+        val release = platform_fixture_release([platform_fixture_candidate(triple, "a".repeat(64))])
+        val matching = platform_fixture_host(triple)
+        expect(platform_fixture_selected(release, matching).artifact.sha256).to_equal("a".repeat(64))
+        step("Refuse an otherwise matching host with an older glibc release or missing plugin ABI")
+        val older = PackageArchiveHost(triple: triple, cpu_baselines: matching.cpu_baselines,
+            libc: Some("glibc"), libc_version: Some("2.9"), package_epoch: 3,
+            compiler_abi: Some(7), runtime_abi: Some(8), plugin_abi: Some(9))
+        val missing_plugin = PackageArchiveHost(triple: triple, cpu_baselines: matching.cpu_baselines,
+            libc: Some("glibc"), libc_version: Some("2.10"), package_epoch: 3,
+            compiler_abi: Some(7), runtime_abi: Some(8), plugin_abi: None)
+        expect(platform_fixture_refusal(release, older)).to_contain("No compatible")
+        expect(platform_fixture_refusal(release, missing_plugin)).to_contain("No compatible")
+
+    it "preserves native provider architecture and explicit compatibility evidence":
+        step("Collect native host evidence using installed compatibility epochs supplied by the fixture")
+        val compatibility = PackageHostCompatibility(package_epoch: 3, compiler_abi: Some(7), runtime_abi: Some(8), plugin_abi: Some(9))
+        val host = match collect_package_archive_host(compatibility):
+            case Ok(value): value
+            case Err(reason): panic("Native platform evidence unavailable: " + reason)
+        step("Check that the provider retains its architecture and does not infer libc for a non-Linux GNU host")
+        expect(host.cpu_baselines).to_equal([host.triple.split("-")[0]])
+        expect(host.package_epoch).to_equal(3)
+        expect(host.compiler_abi).to_equal(Some(7))
+        expect(host.runtime_abi).to_equal(Some(8))
+        expect(host.plugin_abi).to_equal(Some(9))
+        if host.triple.ends_with("-linux-gnu"):
+            expect(host.libc).to_equal(Some("glibc"))
+            expect((host.libc_version ?? "") == "").to_equal(false)
+        else:
+            expect(host.libc.?).to_equal(false)
+            expect(host.libc_version.?).to_equal(false)
