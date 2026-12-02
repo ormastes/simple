@@ -114,10 +114,10 @@ expect(parse_lock_file(root + "/package.lock.sdn").unwrap().unwrap().find_entry(
 #### preserves the manifest lock and active view while an interrupted Git journal awaits recovery
 
 - Install a real local package before the interrupted update
-   - Expected: do_add(root, "example", "", "", root + "/source", false) equals `0`
+   - Expected: do_add(root, "example", "", "", "", root + "/source", false) equals `0`
 - Refuse each ordinary workspace mutation and keep dry run read-only
    - Expected: do_install(root, false, false, true) equals `1`
-   - Expected: do_add(root, "next", "", "", root + "/source", false) equals `1`
+   - Expected: do_add(root, "next", "", "", "", root + "/source", false) equals `1`
    - Expected: do_remove(root, "example", false) equals `1`
    - Expected: do_install(root, false, true, true) equals `0`
 - Check the exact durable workspace witness is untouched
@@ -141,7 +141,7 @@ Reproduction: this block contains the complete executable scenario source.
 step("Install a real local package before the interrupted update")
 val root = add_transaction_fixture()
 assert(file_write(root + "/package.sdn", "name: consumer\nversion: 1.0.0\n"))
-expect(do_add(root, "example", "", "", root + "/source", false)).to_equal(0)
+expect(do_add(root, "example", "", "", "", root + "/source", false)).to_equal(0)
 val manifest = read_file_text_result(root + "/package.sdn").unwrap()
 val lock = read_file_text_result(root + "/package.lock.sdn").unwrap()
 val payload = read_file_text_result(root + "/packages/example/src/payload.spl").unwrap()
@@ -150,7 +150,7 @@ assert(file_write(journal, "interrupted journal; preserve these bytes"))
 
 step("Refuse each ordinary workspace mutation and keep dry run read-only")
 expect(do_install(root, false, false, true)).to_equal(1)
-expect(do_add(root, "next", "", "", root + "/source", false)).to_equal(1)
+expect(do_add(root, "next", "", "", "", root + "/source", false)).to_equal(1)
 expect(do_remove(root, "example", false)).to_equal(1)
 expect(do_install(root, false, true, true)).to_equal(0)
 
