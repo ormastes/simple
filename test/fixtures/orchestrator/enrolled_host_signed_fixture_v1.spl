@@ -10,6 +10,8 @@ use std.common.crypto.sha256.sha256_text
 use std.common.binary_inspect.bytes_to_hex_canonical
 use std.common.sdn.value.SdnValue
 use std.common.sdn.encode.sdn_encode_canonical
+use std.common.contracts.orchestration.host_config_v1.{HostConfigV1, encode_host_config_v1}
+use std.common.contracts.orchestration.resource_v1.ObjectMetaV1
 use std.nogc_sync_mut.sosix.entropy.sosix_random_bytes
 use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_read_regular_no_follow_bounded, file_fsync, directory_fsync}
 use std.nogc_sync_mut.io_runtime.file_write_bytes
@@ -295,7 +297,7 @@ pub fn enrolled_fixture_profiles_v1(inputs: EnrolledFixtureInputsV1,
 
 # Helper launch template inputs. Every value is a native measurement of the installed broker and helper
 # (cgroup device/inode/generation, producer and broker executable digests, snapshot and cache identity),
-# which the actual Root owner re-measures before activation; no producer of these measurements exists yet.
+# which the actual Root owner re-measures before activation; enrolled_host_template_measure_v1.spl produces them.
 pub struct EnrolledFixtureTemplateInputsV1:
     root: text
     worker_id: text
@@ -359,6 +361,61 @@ pub fn enrolled_fixture_remote_build_template_v1(inputs: EnrolledFixtureInputsV1
         t: EnrolledFixtureTemplateInputsV1) -> Result<text, text>:
     Ok(enrolled_fixture_template_wrap_v1(1, "linux-host-service-remote-build-helper-template",
         enrolled_fixture_launch_template_v1(inputs, t, ["version"])?))
+
+# host-config.sdn (todo 484) through the canonical HostConfig encoder. Values are what the installed Host
+# checks (host_linux_service_static_check_v4, host claim): host/scope and the CPU/memory ceilings equal the
+# binding, the controller is the credential issuer, runtime class podman-rootless, journal child `journal`, and
+# no exclusive devices.
+pub fn enrolled_fixture_host_config_v1(inputs: EnrolledFixtureInputsV1) -> Result<text, text>:
+    val labels: Dict<text, text> = {}
+    val config = HostConfigV1(meta: ObjectMetaV1(name: inputs.physical_host_id, ns: "default", labels: labels),
+        physical_host_id: inputs.physical_host_id, service_scope_id: inputs.service_scope_id,
+        controller_ref: inputs.controller_id, enrollment_credential_ref: "enrollment-credential",
+        runtime_class_ref: "podman-rootless", journal_root: "journal", workspace_roots: [inputs.host_root + "/workspace"],
+        cpu_ceiling_millis: inputs.physical_cpu_millis, memory_ceiling_bytes: inputs.physical_memory_bytes,
+        exclusive_device_ids: [], maintenance_interval_ms: 1000, maximum_journal_events: 10000)
+    match encode_host_config_v1(config):
+        case Ok(bytes): Ok(bytes)
+        case Err(issue): Err("fixture-host-config-" + issue.kind + ":" + issue.path)
+
+# Live measurement of the installed broker (supervisor) cgroup, read by
+# enrolled_host_template_measure_v1.spl the way the Host's native epoch owner reads it at bind
+# (linux_fresh_epoch_native_v1 epoch_native_bind_launch_v1): statx device (glibc makedev packing) and inode of
+# /sys/fs/cgroup<supervisorCgroup>, and its cpu.max / memory.max.
+pub struct EnrolledFixtureBrokerMeasurementV1:
+    device: i64
+    inode: i64
+    cpu_quota_us: i64
+    cpu_period_us: i64
+    memory_bytes: i64
+
+# The native epoch owner numbers its slots from 1 per Host process (`generation: slot + 1`), so the first
+# epoch a freshly started Host opens carries generation 1. Not a kernel value; the bind re-projects it.
+pub val ENROLLED_FIXTURE_FIRST_EPOCH_GENERATION_V1: i64 = 1
+
+# Absolute cgroupfs path the native owner opens: /sys/fs/cgroup + the profile's supervisorCgroup.
+pub fn enrolled_fixture_broker_cgroup_v1(host: EnrolledFixtureHostProfileInputsV1) -> text:
+    "/sys/fs/cgroup" + enrolled_fixture_delegated_cgroup_v1(host) + "/supervisor"
+
+# Template inputs from the installed-host facts plus one live broker measurement. Refuses the same reserved-limit
+# readback the Host refuses at bind (fresh-epoch-native-broker-reserved-limit-readback). The broker policy digest is
+# the machine-policy digest the profile pins; program and digest fields are the installed provider and broker.
+pub fn enrolled_fixture_template_inputs_v1(inputs: EnrolledFixtureInputsV1, host: EnrolledFixtureHostProfileInputsV1,
+        machine_bytes: text, measured: EnrolledFixtureBrokerMeasurementV1) -> Result<EnrolledFixtureTemplateInputsV1, text>:
+    if (measured.device <= 0 or measured.inode <= 0 or measured.cpu_quota_us < 1 or measured.cpu_period_us < 1000 or
+            measured.cpu_quota_us * 1000 != inputs.reserved_cpu_millis * measured.cpu_period_us or
+            measured.memory_bytes != inputs.reserved_memory_bytes):
+        return Err("fixture-broker-reserved-limit-readback")
+    Ok(EnrolledFixtureTemplateInputsV1(root: host.run_root + "/launch-fixture", worker_id: "fixture_worker",
+        generation: ENROLLED_FIXTURE_FIRST_EPOCH_GENERATION_V1, snapshot_digest: "d".repeat(64), cache_identity: "e".repeat(64),
+        memory_limit_bytes: 67108864, program: host.provider_executable, producer_digest: host.provider_executable_sha256,
+        directory: host.run_root, timeout_ms: 30000, broker_program: host.broker_executable,
+        broker_digest: host.broker_executable_sha256, delegated_cgroup: "/sys/fs/cgroup" + enrolled_fixture_delegated_cgroup_v1(host),
+        helper_cpu_millis: 100, helper_quota_us: 10000, helper_period_us: 100000,
+        broker_cgroup: enrolled_fixture_broker_cgroup_v1(host), broker_device: measured.device, broker_inode: measured.inode,
+        broker_generation: ENROLLED_FIXTURE_FIRST_EPOCH_GENERATION_V1, broker_policy_digest: sha256_text(machine_bytes),
+        broker_quota_us: measured.cpu_quota_us, broker_period_us: measured.cpu_period_us,
+        broker_memory_limit_bytes: measured.memory_bytes))
 
 # sha256 pins of the five binding inputs read from `input_dir`; Err names the first missing input.
 pub fn enrolled_fixture_pins_v1(input_dir: text) -> Result<[text], text>:
