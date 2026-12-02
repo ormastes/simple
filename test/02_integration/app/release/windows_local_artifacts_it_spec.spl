@@ -21,6 +21,7 @@ separately from the generated manual.
 use std.spec.{describe, it, expect, step}
 use std.nogc_sync_mut.io.file_ops.{file_hash_sha256, secure_temp_dir, file_remove, file_read_under_root_bytes, file_write_bytes}
 use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.retained_file.{retained_file_read_exact_at, retained_file_identity_unchanged}
 use std.nogc_sync_mut.archive.zip.{ZipFile, zip_write_stored}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use app.io.mod.{process_run_bounded, dir_create_all, file_atomic_write, getpid}
@@ -32,7 +33,8 @@ use app.release.candidate_authority.{create_candidate_plan, load_candidate_statu
 use app.release.support_policy.{parse_support_policy, required_support_json}
 use app.release.windows_local_artifacts.{windows_rc1_artifact_names, check_windows_rc1_local_artifacts}
 use app.release.windows_package_artifacts.{WINDOWS_RC1_PACKAGE_NAME, WINDOWS_RC1_SIDECAR_NAME, windows_rc1_package_artifact_names,
-    WindowsRc1PromotionEvidence, plan_windows_rc1_packaged_artifact_promotion, verify_windows_rc1_staged_promotion}
+    WindowsRc1PromotionEvidence, plan_windows_rc1_packaged_artifact_promotion, verify_windows_rc1_staged_promotion,
+    windows_rc1_staged_promotion_names, open_verified_windows_rc1_staged_artifact}
 
 fn run_checked(command: text, arguments: [text]) -> text:
     val (stdout, _stderr, code) = process_run_bounded(command, arguments, 60000, 262144)
@@ -236,6 +238,21 @@ describe "Windows RC1 physical artifacts and persisted authority":
             artifact_names: plan.artifact_names, artifact_sha256: [], package_length: plan.package_length)
         expect(preflight_error(verify_windows_rc1_staged_promotion(root, candidate.version, candidate.attempt, recorded.state_digest,
             "x86_64-pc-windows-msvc", staging_dir, incomplete))).to_contain("inventory is incomplete")
+        step("Open only selected retained bytes including the two independently admitted receipts")
+        expect(windows_rc1_staged_promotion_names()).to_equal(plan.artifact_names + ["artifacts.sha256", "qualification.json"])
+        expect(file_write_bytes(staging_dir + "/unselected.txt", text_to_bytes_linear("unselected"))).to_equal(true)
+        expect(open_verified_windows_rc1_staged_artifact(root, candidate.version, candidate.attempt, recorded.state_digest,
+            "x86_64-pc-windows-msvc", staging_dir, plan, "unselected.txt").is_err()).to_equal(true)
+        expect(open_verified_windows_rc1_staged_artifact(root, candidate.version, candidate.attempt, pending.state_digest,
+            "x86_64-pc-windows-msvc", staging_dir, plan, "simple.exe").is_err()).to_equal(true)
+        for name in [WINDOWS_RC1_PACKAGE_NAME, "artifacts.sha256", "qualification.json"]:
+            var owner = open_verified_windows_rc1_staged_artifact(root, candidate.version, candidate.attempt, recorded.state_digest,
+                "x86_64-pc-windows-msvc", staging_dir, plan, name).unwrap()
+            val original = file_read_under_root_bytes(artifacts, name, 65536).unwrap()
+            expect(owner.size).to_equal(original.len() as u64)
+            expect(retained_file_read_exact_at(owner, 0u64, original.len()).unwrap()).to_equal(original)
+            expect(retained_file_identity_unchanged(owner).unwrap()).to_equal(true)
+            expect(owner.close()).to_equal(true)
         step("Reject a same-size staged artifact substitution without changing the selected source")
         val selected = file_read_under_root_bytes(artifacts, "simple.exe", 65536).unwrap()
         val substituted = text_to_bytes_linear("Isolated fixture simple.exe\n")
@@ -243,6 +260,8 @@ describe "Windows RC1 physical artifacts and persisted authority":
         expect(file_write_bytes(staging_dir + "/simple.exe", substituted)).to_equal(true)
         expect(preflight_error(verify_windows_rc1_staged_promotion(root, candidate.version, candidate.attempt, recorded.state_digest,
             "x86_64-pc-windows-msvc", staging_dir, plan))).to_contain("checksum records are stale")
+        expect(open_verified_windows_rc1_staged_artifact(root, candidate.version, candidate.attempt, recorded.state_digest,
+            "x86_64-pc-windows-msvc", staging_dir, plan, "simple.exe").is_err()).to_equal(true)
         expect(file_read_under_root_bytes(artifacts, "simple.exe", 65536).unwrap()).to_equal(selected)
     it "rejects unadmitted and stale state, then validates exact physical files and rejects a missing file":
         val (root, artifacts, session, candidate) = fixture()
