@@ -7,6 +7,7 @@
 # lane now runs cranelift_jit_run_main (the AOT lane's lowering in a host JIT
 # module); see jit_extern_resolution_spec.spl for the binding rules.
 use std.spec.*
+use std.spec.step.{step}
 use compositions.kernel_llvm_cranelift.compiler.driver.bootstrap_k1_selected.{install_selected_k1_backend_table_v1}
 use compiler.backend.static_jit_lane.{installed_k1_jit_lane_name_v1, k1_jit_lane_run_modules_v1}
 use compiler.common.driver_core_types.{CompileResult}
@@ -17,10 +18,11 @@ use compiler.mir.mir.*
 
 extern fn rt_getpid() -> i64
 
-fn lane_main(module_name: text, insts: [MirInst], ret: MirOperand) -> MirModule:
+fn lane_main_with_signature(module_name: text, insts: [MirInst], ret: MirOperand,
+        signature: MirSignature) -> MirModule:
     val main_fn = MirFunction(
         symbol: SymbolId(id: 1), name: "main",
-        signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+        signature: signature,
         locals: [MirLocal(id: LocalId(id: 0), name: nil, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false)],
         blocks: [MirBlock(id: BlockId(id: 0), label: nil, instructions: insts, terminator: MirTerminator.Ret(Some(ret)))],
         entry_block: BlockId(id: 0), span: Span.default(),
@@ -30,6 +32,10 @@ fn lane_main(module_name: text, insts: [MirInst], ret: MirOperand) -> MirModule:
         has_fast_math: false
     )
     MirModule(name: module_name, functions: {SymbolId(id: 1): main_fn}, statics: {}, constants: {}, types: {})
+
+fn lane_main(module_name: text, insts: [MirInst], ret: MirOperand) -> MirModule:
+    lane_main_with_signature(module_name, insts, ret,
+        MirSignature(params: [], return_type: MirType.i64(), is_variadic: false))
 
 fn lane_int(value: i64) -> MirOperand:
     MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(value), MirType.i64()))
@@ -69,6 +75,34 @@ describe "Cranelift JIT lane executes MIR natively":
         val module = lane_main("lane_runtime_pid",
             [lane_call(mir_operand_runtime_function("rt_getpid", MirType.i64()), [])], lane_local0())
         expect(lane_verdict(k1_jit_lane_run_modules_v1([module]))).to_equal("success:{rt_getpid()}")
+
+    it "computes a zero-argument i64 arithmetic result in an explicitly installed provider":
+        step("Execute typed arithmetic through the actual combined Cranelift composition")
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        expect(installed_k1_jit_lane_name_v1()).to_equal("cranelift")
+        val add = MirInst(kind: MirInstKind.BinOp(LocalId(id: 0), MirBinOp.Add, lane_int(19), lane_int(23)), span: nil)
+        val module = lane_main("lane_checked_i64_entry", [add], lane_local0())
+        expect(lane_verdict(k1_jit_lane_run_modules_v1([module]))).to_equal("success:42")
+
+    it "refuses non-i64 entry results before invoking the provider":
+        step("Request an entry whose result is not representable by the zero-argument i64 call boundary")
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        val sig = MirSignature(params: [], return_type: MirType.f64(), is_variadic: false)
+        val module = lane_main_with_signature("lane_unsupported_return", [], lane_int(0), sig)
+        val verdict = lane_verdict(k1_jit_lane_run_modules_v1([module]))
+        expect(verdict).to_start_with("codegen-error:")
+        expect(verdict).to_contain("E-JIT-ENTRY:")
+        expect(verdict).to_contain("must return i64")
+
+    it "refuses variadic entries before invoking the provider":
+        step("Request an entry for a different calling convention")
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        val sig = MirSignature(params: [], return_type: MirType.i64(), is_variadic: true)
+        val module = lane_main_with_signature("lane_variadic_entry", [], lane_int(0), sig)
+        val verdict = lane_verdict(k1_jit_lane_run_modules_v1([module]))
+        expect(verdict).to_start_with("codegen-error:")
+        expect(verdict).to_contain("E-JIT-ENTRY:")
+        expect(verdict).to_contain("must not be variadic")
 
 describe "Cranelift JIT lane fails closed on an unbindable callee":
 
