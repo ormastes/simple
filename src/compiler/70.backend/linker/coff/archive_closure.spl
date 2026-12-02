@@ -86,10 +86,63 @@ fn _coff_archive_add_definitions(defined: {text: bool}, object: CoffObject) -> {
             result[symbol.name] = true
     result
 
-fn _coff_archive_add_undefined(undefined: {text: bool}, defined: {text: bool},
+struct _CoffUndefinedState:
+    undefined: {text: bool}
+    hard: {text: bool}
+    guards_by_primary: {text: [text]}
+    guard_count: {text: i64}
+
+fn _coff_undef_empty() -> _CoffUndefinedState:
+    _CoffUndefinedState(undefined: {}, hard: {}, guards_by_primary: {}, guard_count: {})
+
+fn _coff_undef_add_hard(state: _CoffUndefinedState, defined: {text: bool},
+        name: text) -> _CoffUndefinedState:
+    var res = state
+    if name != "" and not defined.has(name):
+        res.hard[name] = true
+        res.undefined[name] = true
+    res
+
+fn _coff_undef_add_guarded(state: _CoffUndefinedState, defined: {text: bool},
+        primary: text, fallback_name: text) -> _CoffUndefinedState:
+    var res = state
+    if fallback_name != "" and not defined.has(fallback_name):
+        if res.guards_by_primary.has(primary):
+            var list = res.guards_by_primary[primary]
+            list.push(fallback_name)
+            res.guards_by_primary[primary] = list
+        else:
+            res.guards_by_primary[primary] = [fallback_name]
+        val prev = if res.guard_count.has(fallback_name): res.guard_count[fallback_name] else: 0
+        res.guard_count[fallback_name] = prev + 1
+        res.undefined[fallback_name] = true
+    res
+
+fn _coff_undef_on_define(state: _CoffUndefinedState,
+        defined_name: text) -> _CoffUndefinedState:
+    var res = state
+    if res.hard.has(defined_name):
+        res.hard.remove(defined_name)
+    if res.undefined.has(defined_name):
+        res.undefined.remove(defined_name)
+    if res.guards_by_primary.has(defined_name):
+        val guarded = res.guards_by_primary[defined_name]
+        res.guards_by_primary.remove(defined_name)
+        for tgt in guarded:
+            if res.guard_count.has(tgt):
+                val next_count = res.guard_count[tgt] - 1
+                if next_count <= 0:
+                    res.guard_count.remove(tgt)
+                    if not res.hard.has(tgt) and res.undefined.has(tgt):
+                        res.undefined.remove(tgt)
+                else:
+                    res.guard_count[tgt] = next_count
+    res
+
+fn _coff_archive_add_undefined(state: _CoffUndefinedState, defined: {text: bool},
         library_symbols: {text: bool}, object: CoffObject,
-        aliases: {text: text}) -> Result<{text: bool}, text>:
-    var result = undefined
+        aliases: {text: text}) -> Result<_CoffUndefinedState, text>:
+    var result = state
     val weak_primaries = coff_weak_primary_map(object)
     var relocated_syms: {i64: bool} = {}
     var weak_lib_fallbacks: {i64: bool} = {}
@@ -109,12 +162,11 @@ fn _coff_archive_add_undefined(undefined: {text: bool}, defined: {text: bool},
                 Some(weak_primaries[symbol.table_index])
             else:
                 None
-            if weak_primary.is_some() and defined.has(weak_primary ?? "") and
-                    not relocated_syms.has(symbol.table_index):
+            val unguarded_weak = weak_primary.is_some() and not relocated_syms.has(symbol.table_index)
+            if unguarded_weak and defined.has(weak_primary ?? ""):
                 continue
-            if weak_primary.is_some() and library_symbols.has(weak_primary ?? "") and
-                    weak_lib_fallbacks.has(symbol.table_index) and
-                    not relocated_syms.has(symbol.table_index):
+            if unguarded_weak and library_symbols.has(weak_primary ?? "") and
+                    weak_lib_fallbacks.has(symbol.table_index):
                 continue
             if defined.has(symbol.name): continue
             var resolved: Result<text, text> = Ok(symbol.name)
@@ -125,7 +177,13 @@ fn _coff_archive_add_undefined(undefined: {text: bool}, defined: {text: bool},
             if resolved.is_err(): return Err(resolved.unwrap_err())
             val alternate = coff_resolve_alternate_name(resolved.unwrap(), aliases)
             if alternate.is_err(): return Err(alternate.unwrap_err())
-            if not defined.has(alternate.unwrap()): result[alternate.unwrap()] = true
+            val resolved_name = alternate.unwrap()
+            if symbol.is_weak_external():
+                result = _coff_undef_add_guarded(result, defined, symbol.name, resolved_name)
+            elif unguarded_weak:
+                result = _coff_undef_add_guarded(result, defined, weak_primary ?? "", resolved_name)
+            else:
+                result = _coff_undef_add_hard(result, defined, resolved_name)
     Ok(result)
 
 fn _coff_archive_satisfies(object: CoffObject, undefined: {text: bool}) -> bool:
@@ -252,9 +310,10 @@ fn coff_archive_closure_retained_aliases(roots: [CoffObject], archives: [[u8]],
     for import_object in libs.imports:
         library_symbols[import_object.public_name] = true
         library_symbols[import_object.iat_symbol()] = true
-    var effective_retained = retained_symbols
+    var effective_retained: [text] = []
     var retained_seen: {text: bool} = {}
-    for name in effective_retained:
+    for name in retained_symbols:
+        effective_retained.push(name)
         retained_seen[name] = true
     # lld-link force-resolves only _load_config_used; _tls_used (mingw tlssup)
     # loads on a real reference, else a TLS directory appears that lld omits.
@@ -269,25 +328,25 @@ fn coff_archive_closure_retained_aliases(roots: [CoffObject], archives: [[u8]],
             effective_retained.push(special)
     var defined: {text: bool} = {}
     for root in roots: defined = _coff_archive_add_definitions(defined, root)
-    var undefined: {text: bool} = {}
+    var undef_state = _coff_undef_empty()
     for root in roots:
         val added = _coff_archive_add_undefined(
-            undefined, defined, library_symbols, root, aliases)
+            undef_state, defined, library_symbols, root, aliases)
         if added.is_err(): return Err(added.unwrap_err())
-        undefined = added.unwrap()
+        undef_state = added.unwrap()
     for name in effective_retained:
         if name != "" and not defined.has(name):
             val alternate = coff_resolve_alternate_name(name, aliases)
             if alternate.is_err(): return Err(alternate.unwrap_err())
-            if not defined.has(alternate.unwrap()): undefined[alternate.unwrap()] = true
+            undef_state = _coff_undef_add_hard(undef_state, defined, alternate.unwrap())
 
     var taken: [bool] = []
     var selected: [CoffArchiveMember] = []
     var passes: i64 = 0
     var changed = true
-    while changed and undefined.len() > 0:
+    while changed and undef_state.undefined.len() > 0:
         changed = false
-        val loaded = _coff_library_load(libs, undefined)
+        val loaded = _coff_library_load(libs, undef_state.undefined)
         if loaded.is_err(): return Err(loaded.unwrap_err())
         libs = loaded.unwrap()
         while taken.len() < libs.candidates.len(): taken.push(false)
@@ -295,31 +354,30 @@ fn coff_archive_closure_retained_aliases(roots: [CoffObject], archives: [[u8]],
         var index: i64 = 0
         while index < libs.candidates.len():
             val candidate = libs.candidates[index]
-            if not taken[index] and _coff_archive_satisfies(candidate.object, undefined):
+            if not taken[index] and _coff_archive_satisfies(candidate.object, undef_state.undefined):
                 taken[index] = true
                 selected.push(candidate)
                 newly_selected.push(candidate)
                 changed = true
                 for symbol in candidate.object.symbols:
                     if symbol.is_external() and (symbol.is_defined() or symbol.is_absolute() or coff_is_weak_alias(symbol)) and
-                            undefined.has(symbol.name):
-                        undefined.remove(symbol.name)
+                            undef_state.undefined.has(symbol.name):
+                        undef_state.undefined.remove(symbol.name)
             index = index + 1
         if changed:
             passes = passes + 1
             for member in newly_selected:
-                defined = _coff_archive_add_definitions(defined, member.object)
-            var pruned_undefined: {text: bool} = {}
-            for name in undefined.keys():
-                if not defined.has(name):
-                    pruned_undefined[name] = true
-            undefined = pruned_undefined
+                for symbol in member.object.symbols:
+                    if symbol.name != "" and symbol.is_external() and
+                            (symbol.is_defined() or symbol.is_absolute()):
+                        defined[symbol.name] = true
+                        undef_state = _coff_undef_on_define(undef_state, symbol.name)
             for member in newly_selected:
                 val added = _coff_archive_add_undefined(
-                    undefined, defined, library_symbols, member.object, aliases)
+                    undef_state, defined, library_symbols, member.object, aliases)
                 if added.is_err(): return Err(added.unwrap_err())
-                undefined = added.unwrap()
-    val final_loaded = _coff_library_load(libs, undefined)
+                undef_state = added.unwrap()
+    val final_loaded = _coff_library_load(libs, undef_state.undefined)
     if final_loaded.is_err(): return Err(final_loaded.unwrap_err())
     libs = final_loaded.unwrap()
     var selected_imports: [CoffImportObject] = []
@@ -327,7 +385,7 @@ fn coff_archive_closure_retained_aliases(roots: [CoffObject], archives: [[u8]],
     for import_object in libs.imports:
         val direct = import_object.public_name
         val indirect = import_object.iat_symbol()
-        if (undefined.has(direct) or undefined.has(indirect)) and
+        if (undef_state.undefined.has(direct) or undef_state.undefined.has(indirect)) and
                 not imported_symbols.has(indirect):
             selected_imports.push(import_object)
             imported_symbols[indirect] = true
