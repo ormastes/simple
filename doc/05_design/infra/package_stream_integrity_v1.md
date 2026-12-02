@@ -63,3 +63,27 @@ mode or reserved metadata payload. The generated acceptance manual is under
 `doc/06_spec/01_unit/app/pkg/archive_stream_spec.md`. These new executable
 scenarios remain pending an admitted FullCLI; they do not qualify PAX,
 additional gzip profiles, transport resume or live registry installation.
+
+## Explicit bounded optional gzip headers
+
+The default constructor continues to require FLG=0; no v1 installation or
+integrity policy is widened. A structural inspection caller may explicitly
+choose PackageArchiveStream.create_with_optional_headers(limits,
+max_entry_bytes, max_header_bytes) and a header cap of 11 to 1024 bytes.
+The exact cap includes the ten fixed bytes, FEXTRA length/data, zero-terminated
+FNAME/FCOMMENT and FHCRC. Ten bytes selects the canonical strict profile.
+Optional fields are ignored as metadata, never interpreted as destination
+paths. The shared gzip header parser verifies FHCRC independently of payload
+CRC/ISIZE; a missing field or unterminated string cannot scan beyond the
+selected cap. Compressed/expanded/member limits and EOF remain mandatory.
+This is an opt-in structural interoperability capability, not admission for
+a broader package format or a substitute for trusted expected archive SHA-256.
+
+The focused acceptance spec is
+test/01_unit/app/pkg/archive_optional_gzip_header_spec.spl. Its independent
+zlib wire fixture includes all optional flags and a valid header checksum.
+The Python standard-library gzip oracle decoded that fixture as abc;
+the actual Simple SSpec remains AUTHORED_UNRUN pending the admitted FullCLI.
+Run it with --mode=interpreter --assert-ran, along with the existing
+archive_stream_spec.spl and gzip_package_stream_v1_spec.spl.
+PAX, new admission policies, pooled HTTP and durable resume remain separate.

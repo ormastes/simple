@@ -3,7 +3,7 @@
 # generation roots. No GC may reclaim these roots: this owner creates no leases.
 use app.pkg.archive_active_state.{decode_installed_generation_receipt, read_active_package_generation, require_unchanged_package_pointer}
 use app.pkg.archive_files.{publish_package_bytes_noreplace}
-use app.pkg.archive_generation.{PreparedPackageGeneration, _package_stage_generation}
+use app.pkg.archive_generation.{PreparedPackageGeneration, _package_stage_generation, require_registry_generation_slot}
 use app.pkg.archive_generation_verify.{PackageGenerationByteProof, verify_bound_generation_member_bytes}
 use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.archive_selection.{PackageArchiveSelection}
@@ -124,6 +124,7 @@ fn _commit_registry_graph(graph: PackageRegistryGraph, root_plan: PackageRegistr
     if nodes.len() == 0 or nodes.len() > 128 or graph.nodes.len() != nodes.len() or graph.edges.len() > 4096 or
             not _graph_selection_equal(graph.root, root_plan.selection):
         return Err("Graph activation requires the complete bounded resolved graph")
+    require_registry_generation_slot(parent, parent, root_plan.selection)?
     var records: Dict<text, SdnValue> = {}
     var root_found = false
     for node in nodes:
@@ -138,6 +139,7 @@ fn _commit_registry_graph(graph: PackageRegistryGraph, root_plan: PackageRegistr
             return Err("Prepared node is absent from the resolved graph")
         if _graph_selection_equal(node.plan.selection, graph.root):
             root_found = true
+        require_registry_generation_slot(parent, node.owned_parent, node.plan.selection)?
         records[name] = _graph_prepared_record(node, root_plan)?
     if not root_found:
         return Err("Graph activation is missing its root")
@@ -245,6 +247,7 @@ pub fn registry_graph_is_active(graph: PackageRegistryGraph, root_plan: PackageR
     val pointer = _graph_parse_record(pointer_bytes)?
     if _release_text(pointer, "schema")? == "simple-package-active/1":
         return Ok(false)
+    require_registry_generation_slot(owned_parent, owned_parent, root_plan.selection)?
     val policy = root_plan.policy_context.policy
     if _release_text(pointer, "registry")? != policy.registry or _release_text(pointer, "root_package")? != graph.root.identity.name:
         return Err("Graph pointer belongs to a different authority or root")
@@ -280,6 +283,7 @@ pub fn registry_graph_is_active(graph: PackageRegistryGraph, root_plan: PackageR
                     selection.identity.kind == _release_text(entry, "kind")? and
                     selection.artifact.sha256 == _release_text(entry, "archive_sha256")? and
                     selection.sidecar_sha256 == _release_text(entry, "sidecar_sha256")?:
+                require_registry_generation_slot(owned_parent, _release_text(entry, "owned_parent")?, selection)?
                 matches = true
         if not matches:
             return Ok(false)

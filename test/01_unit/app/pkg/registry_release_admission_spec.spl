@@ -33,23 +33,24 @@ fn _fixture_candidate(host: text, sha: text, length: i64) -> SdnValue:
         "platform": SdnValue.Dict({"host": SdnValue.String(host), "profile": SdnValue.String("release")}),
         "compatibility": SdnValue.Dict({"package_epoch": SdnValue.Int(3)})})
 
-fn _fixture_input(digest: text = ADMISSION_A, multiple: bool = false, publisher_approval: bool = false) -> Result<PackageReleaseAdmissionInputV1, text>:
+fn _fixture_input(digest: text = ADMISSION_A, multiple: bool = false, publisher_approval: bool = false, version: text = "1.0.0") -> Result<PackageReleaseAdmissionInputV1, text>:
     val namespace = text_to_bytes_linear("""{schema: simple-registry-namespace/1, registry_id: simple.official, namespace: ormastes,
 package_id: "@ormastes/greeting", repository: "https://github.com/ormastes/simple-package-greeting",
 github_owner_id: 2378857, github_repository_id: 1477678732, administrator_github_id: 2378857,
 submission_pr: 2, submission_head: "3bcbc6a53a24e10761e72e80c009bdf2141698d8",
 submission_sha256: "358bb3b69c2439401a922e32663e212c43f89ef849b2f1368be040b717afa3d8", trusted_base: "b666182510f5de5994ace78a1677f6970dc6b1bb"}""")
-    val url = ADMISSION_REPO + "/releases/download/v1.0.0/greeting.spk"
+    val tag = "v" + version
+    val url = ADMISSION_REPO + "/releases/download/" + tag + "/greeting.spk"
     var candidates = [_fixture_candidate("x86_64-pc-windows-msvc", digest, 18)]
     if multiple: candidates.push(_fixture_candidate("x86_64-unknown-linux-gnu", ADMISSION_B, 19))
     val release = SdnValue.Dict({"schema": SdnValue.String("simple-registry-release/1"),
         "package": SdnValue.Dict({"registry": SdnValue.String("simple.official"), "name": SdnValue.String("@ormastes/greeting"),
-            "version": SdnValue.String("1.0.0"), "kind": SdnValue.String("library")}),
+            "version": SdnValue.String(version), "kind": SdnValue.String("library")}),
         "dependencies": SdnValue.Array([]), "artifacts": SdnValue.Array(candidates)})
     val sidecar = text_to_bytes_linear(sdn_encode_canonical(release))
     val proposal = SdnValue.Dict({"schema": SdnValue.String("simple-registry-release-proposal/1"), "status": SdnValue.String("prepared"),
         "authority": SdnValue.String("local_unverified"), "identity_verified": SdnValue.Bool(publisher_approval),
-        "repository": SdnValue.String(ADMISSION_REPO), "tag": SdnValue.String("v1.0.0"), "release": release,
+        "repository": SdnValue.String(ADMISSION_REPO), "tag": SdnValue.String(tag), "release": release,
         "sidecar": SdnValue.Dict({"sha256": SdnValue.String(package_bytes_sha256(sidecar)?), "length": SdnValue.Int(sidecar.len())}),
         "archive": SdnValue.Dict({"sha256": SdnValue.String(digest), "length": SdnValue.Int(18), "https": SdnValue.String(url)})})
     val request_id = package_bytes_sha256(text_to_bytes_linear(sdn_encode_canonical(proposal)))?
@@ -73,7 +74,7 @@ submission_sha256: "358bb3b69c2439401a922e32663e212c43f89ef849b2f1368be040b717af
         val selection = PackageArchiveSelection(identity: reviewed.selection.identity, sidecar_sha256: reviewed.selection.sidecar_sha256, artifact: artifact)
         val subject = PackageReleaseReceiptSubjectV1(selection: selection, source_commit: ADMISSION_SOURCE, sidecar_length: sidecar.len())
         val name = if index == 0: "greeting.spk" else: "greeting-linux.spk"
-        val asset_url = ADMISSION_REPO + "/releases/download/v1.0.0/" + name
+        val asset_url = ADMISSION_REPO + "/releases/download/" + tag + "/" + name
         variants.push(PackageReleaseAdmissionVariantV1(asset_url: asset_url,
             exact_bytes: TrustedPackageReleaseReceiptV1(subject: subject, profile: "exact-archive-and-sidecar-bytes/1", receipt_sha256: ADMISSION_A, verified_unix_seconds: 950),
             qualification: TrustedPackageReleaseReceiptV1(subject: subject, profile: "simple-package-runtime/1", receipt_sha256: ADMISSION_B, verified_unix_seconds: 950)))
@@ -83,9 +84,9 @@ submission_sha256: "358bb3b69c2439401a922e32663e212c43f89ef849b2f1368be040b717af
         repository: json_value_object_from([("id", JsonValue.Int(1477678732)), ("owner", json_value_object_from([("id", JsonValue.Int(2378857))])),
             ("visibility", JsonValue.Str("public")), ("html_url", JsonValue.Str(ADMISSION_REPO)), ("url", JsonValue.Str(ADMISSION_API))]),
         release: json_value_object_from([("id", JsonValue.Int(3)), ("url", JsonValue.Str(ADMISSION_API + "/releases/3")),
-            ("html_url", JsonValue.Str(ADMISSION_REPO + "/releases/tag/v1.0.0")), ("tag_name", JsonValue.Str("v1.0.0")),
+            ("html_url", JsonValue.Str(ADMISSION_REPO + "/releases/tag/" + tag)), ("tag_name", JsonValue.Str(tag)),
             ("immutable", JsonValue.Bool(true)), ("draft", JsonValue.Bool(false)), ("published_at", JsonValue.Str("2026-12-01T00:00:00Z")), ("assets", JsonValue.Array(assets))]),
-        reference: json_value_object_from([("ref", JsonValue.Str("refs/tags/v1.0.0")), ("url", JsonValue.Str(ADMISSION_API + "/git/refs/tags/v1.0.0")),
+        reference: json_value_object_from([("ref", JsonValue.Str("refs/tags/" + tag)), ("url", JsonValue.Str(ADMISSION_API + "/git/refs/tags/" + tag)),
             ("object", json_value_object_from([("sha", JsonValue.Str(ADMISSION_SOURCE)), ("type", JsonValue.Str("commit")),
                 ("url", JsonValue.Str(ADMISSION_API + "/git/commits/" + ADMISSION_SOURCE))]))]), annotated_tags: [])
     val scope = PackageReleaseAdmissionScopeV1(registry: "simple.official", publisher_id: "publisher:2378857", request_id: request_id,
@@ -279,3 +280,30 @@ describe "protected release admission evidence preparation":
         input.scope = scope
         input.existing = [prior]
         expect(_error(input)).to_equal("admission_location_change_requires_separate_authority")
+    it "preserves package publisher identity across versions until explicit transfer authority exists":
+        step("Admit a prior version from the same publisher")
+        val first = _must_prepare(_must_input()).release_export
+        val next = match _fixture_input(ADMISSION_C, false, false, "1.1.0"):
+            case Ok(value): value
+            case Err(reason): panic(reason)
+        var input = next
+        var scope = input.scope
+        scope.existing_catalog_sha256 = match release_admission_catalog_sha256_v1([first]):
+            case Ok(value): value
+            case Err(reason): panic(reason)
+        input.scope = scope
+        input.existing = [first]
+        val second = _must_prepare(input).release_export
+        expect(second.publisher_id).to_equal(first.publisher_id)
+        expect(release_admission_catalog_sha256_v1([first, second]).is_ok()).to_equal(true)
+        step("Reject an otherwise valid new version that tries to rebind the publisher")
+        scope.publisher_id = "publisher:1234"
+        input.scope = scope
+        expect(_error(input)).to_equal("admission_publisher_transfer_requires_separate_authority")
+        step("Reject a pre-existing catalog with conflicting publisher bindings")
+        var conflicting = second
+        conflicting.publisher_id = "publisher:1234"
+        val mixed = release_admission_catalog_sha256_v1([first, conflicting])
+        match mixed:
+            case Ok(_): panic("Conflicting catalog must fail")
+            case Err(reason): expect(reason).to_equal("admission_catalog_publisher_conflict")

@@ -22,8 +22,9 @@ to accept the matching fixtures and refuse the mismatches listed below.
 """
 
 use std.spec.*
+use std.nogc_sync_mut.http_client.bounded_response_v1.{BoundedHttpReadV1}
 use app.pkg.archive_integrity.{package_bytes_sha256}
-use app.release.archived_candidate_preflight.{ArchivedCandidateIdentity, ArchivedCandidateAcquisition, check_archived_candidate_identity, check_archived_candidate_qualification, check_archived_candidate_provider_metadata, plan_archived_candidate_provider_reads, check_archived_candidate_provider_archive}
+use app.release.archived_candidate_preflight.{ArchivedCandidateIdentity, ArchivedCandidateAcquisition, check_archived_candidate_identity, check_archived_candidate_qualification, check_archived_candidate_provider_metadata, plan_archived_candidate_provider_reads, plan_archived_candidate_metadata_targets, check_archived_candidate_provider_archive}
 use app.release.policy.{CandidateManifest, ReleaseAdmission, candidate_identity}
 use app.release.support_policy.{parse_support_policy, required_support_json}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
@@ -171,6 +172,41 @@ describe "Archived Windows candidate preflight":
         step("Refuse unapproved or noncanonical artifact identifiers before any provider read")
         expect(plan_archived_candidate_provider_reads(_candidate(), _pins("07")).is_err()).to_equal(true)
         expect(plan_archived_candidate_provider_reads(_candidate(), _pins("7/zip")).is_err()).to_equal(true)
+
+    it "materializes approved HTTPS metadata targets without archive or credential authority":
+        step("Review the exact attempt and artifact HTTPS targets before credential selection")
+        val targets = plan_archived_candidate_metadata_targets(_candidate(), _pins("7"), "192.0.2.10").unwrap()
+        expect(targets.attempt.tls).to_equal(true)
+        expect(targets.attempt.host).to_equal("api.github.com")
+        expect(targets.attempt.port).to_equal(443)
+        expect(targets.attempt.address).to_equal("192.0.2.10")
+        expect(targets.attempt.path).to_equal("/repos/ormastes/simple/actions/runs/42/attempts/2")
+        expect(targets.artifact.path).to_equal("/repos/ormastes/simple/actions/artifacts/7")
+        step("Refuse loopback, unspecified, malformed addresses and redirected resource pins")
+        expect(plan_archived_candidate_metadata_targets(_candidate(), _pins("7"), "127.0.0.2").is_err()).to_equal(true)
+        expect(plan_archived_candidate_metadata_targets(_candidate(), _pins("7"), "0.0.0.0").is_err()).to_equal(true)
+        expect(plan_archived_candidate_metadata_targets(_candidate(), _pins("7"), "api.github.com").is_err()).to_equal(true)
+        expect(plan_archived_candidate_metadata_targets(_candidate(), _pins("7/zip"), "192.0.2.10").is_err()).to_equal(true)
+
+    it "admits only bounded explicit GitHub JSON response framing":
+        step("Accept a small JSON response with an explicit UTF-8 media type")
+        val wire = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+        var reader = BoundedHttpReadV1.create_for_media(2, "application/vnd.github+json")
+        expect(reader.feed(text_to_bytes_linear(wire)).is_ok()).to_equal(true)
+        expect(reader.finish_bytes().unwrap()).to_equal(text_to_bytes_linear("{}"))
+        step("Reject redirect, unexpected representation, encoding and oversized body")
+        for rejected in [wire.replace("200 OK", "302 Found"), wire.replace("application/json; charset=utf-8", "text/html"),
+                         wire.replace("charset=utf-8", "charset=iso-8859-1"),
+                         wire.replace("Connection: close", "Connection: close\r\nLocation: https://example.invalid"),
+                         wire.replace("Connection: close", "Connection: close\r\nContent-Encoding: gzip"),
+                         wire.replace("Content-Length: 2", "Content-Length: 3"), wire + " "]:
+            var refused = BoundedHttpReadV1.create_for_media(2, "application/vnd.github+json")
+            expect(refused.feed(text_to_bytes_linear(rejected)).is_err()).to_equal(true)
+        step("Keep the existing SDN and binary distribution profiles strict")
+        var sdn = BoundedHttpReadV1.create_for_media(2, "application/sdn")
+        var binary = BoundedHttpReadV1.create_for_media(2, "application/octet-stream")
+        expect(sdn.feed(text_to_bytes_linear(wire)).is_err()).to_equal(true)
+        expect(binary.feed(text_to_bytes_linear(wire)).is_err()).to_equal(true)
 
     it "binds a retained real ZIP to its matching provider metadata and approved digest":
         step("Prepare the independently generated ZIP and its exact synthetic provider records")

@@ -37,12 +37,16 @@ set -eu
 #   ORCH_NO_COVER_CHECK=0      1 = run specs with --no-cover-check (diagnostic; never a row result)
 #   BIN's sibling lib/ (RUNPATH $ORIGIN/lib) is shipped to the guest next to BIN when present.
 #
-# Known limit, stated rather than hidden: the provision-startup preflight
-# requires the installed Host unit's MainPID to be the spec process itself.
-# --run-specs runs `simple test` over SSH as root, so that case needs the
-# supervised AOT route (doc/07_guide/infra/testing/native_test_binary_workflow.md):
-# a drop-in for simple-orchestrator-host.service with an empty `ExecStart=` and then
-# `ExecStart=<staged spec exe> --simple-native-evidence=<dir>`, and start the unit.
+# Installed-unit route: the provision-startup preflight requires the installed Host
+# unit's MainPID to be the spec process itself (linux_fresh_epoch_manager_v1:
+# MainPID == fresh.process.process_id). `simple test` runs each spec in a CHILD of
+# the runner, and over SSH that runner is not in the unit at all, so this one spec
+# runs as the unit's main process instead: a drop-in replaces ExecStart with
+# `bin/simple run <spec>`, which executes the spec in-process (measured: the spec's
+# getpid() equals the `simple run` pid; under `simple test` it differs). The guest
+# log records ExecMainPID, ExecMainStatus and every PID sampled in the unit cgroup.
+# A self-hosted AOT spec executable (doc/07_guide/infra/testing/native_test_binary_workflow.md)
+# can replace `bin/simple run` in the same drop-in.
 #
 # The unit carries NO `SIMPLE_*` environment (owner decision 2026-11-28; the broker
 # rule refuses every such key). What a spec needs is in the root-owned SDN file
@@ -366,6 +370,12 @@ D=/etc/simple-host
 NEW=$(mktemp)
 while IFS= read -r line; do
     k=${line%%:*}; v=${line#*\"}; v=${v%\"}
+    # provisionInputDir also holds engine-policy.sdn, which the generator writes on every run; the
+    # provision-startup spec consumes the directory through binding.sdn, so gate the key on that file.
+    # A non-empty directory without it would turn the spec's BLOCKED gate into a binding-unavailable FAIL.
+    if [ "$k" = provisionInputDir ] && [ ! -f "$v/binding.sdn" ]; then
+        echo "# config: omit $k (no binding.sdn)"; continue
+    fi
     case "$v" in /*)
         [ -f "$v" ] || { [ -d "$v" ] && [ -n "$(ls -A "$v")" ]; } || { echo "# config: omit $k (no fixture content)"; continue; };;
     esac
@@ -373,6 +383,51 @@ while IFS= read -r line; do
 done < "$D/host.candidates.sdn"
 install -o root -g root -m 0644 "$NEW" "$D/host.sdn"
 rm -f "$NEW"
+GUEST
+}
+
+# Runs one spec as the MainPID of the installed Host unit (args: spec, log, timeout seconds).
+# The drop-in replaces only ExecStart, WorkingDirectory and the output file: User, Group,
+# Delegate and the empty environment of the provisioned unit stay as they are. The log
+# receives the spec output, then `# unit-route:` lines and `rc=<ExecMainStatus>` (124 on timeout).
+guest_unit_spec_script() {
+    cat <<'GUEST'
+set -u
+SPEC=$1; LOG=$2; TMO=$3
+UNIT=simple-orchestrator-host.service
+D=/etc/systemd/system/${UNIT}.d
+install -d -o root -g root -m 0755 "$D"
+cat > "$D/spec-main.conf" <<EOF
+[Service]
+WorkingDirectory=/opt/simple/checkout
+ExecStart=
+ExecStart=/opt/simple/checkout/bin/simple run ${SPEC}
+StandardOutput=truncate:${LOG}
+StandardError=inherit
+EOF
+systemctl daemon-reload
+systemctl reset-failed "$UNIT" 2>/dev/null || true
+note() { printf '# unit-route: %s\n' "$*" >> "$LOG.route"; }
+: > "$LOG.route"
+systemctl start "$UNIT" || note "systemctl start failed"
+cg=/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$UNIT")
+pids=""; end=$(( $(date +%s) + TMO )); rc=""
+while systemctl is-active -q "$UNIT"; do
+    if [ "$(date +%s)" -ge "$end" ]; then systemctl stop "$UNIT"; rc=124; break; fi
+    for p in $(find "$cg" -name cgroup.procs -exec cat {} + 2>/dev/null); do
+        case " $pids " in *" $p "*) ;; *) pids="$pids $p";; esac
+    done
+    sleep 1
+done
+main=$(systemctl show -p ExecMainPID --value "$UNIT")
+[ -n "$rc" ] || rc=$(systemctl show -p ExecMainStatus --value "$UNIT")
+note "unit=$UNIT ExecStart=bin/simple run $SPEC user=$(systemctl show -p User --value "$UNIT")"
+note "ExecMainPID=$main ExecMainCode=$(systemctl show -p ExecMainCode --value "$UNIT") ExecMainStatus=$rc cgroup-pids-sampled=${pids# } (simple run exits 6 for a BLOCKED spec)"
+if [ -n "$pids" ] && [ "${pids# }" = "$main" ]; then note "MAINPID-ONLY: every sampled unit process was ExecMainPID $main"
+else note "MAINPID-MISMATCH: sampled unit processes {${pids# }} vs ExecMainPID $main"; fi
+cat "$LOG.route" >> "$LOG"; rm -f "$LOG.route" "$D/spec-main.conf"
+systemctl daemon-reload
+echo "rc=$rc" >> "$LOG"
 GUEST
 }
 
@@ -478,11 +533,18 @@ do_run_specs() {
         (cd "$bin_dir" && sha256sum lib/*) | sed 's/^/# lib sha256=/' >> "$RUN_OUT"
     fi
     paths=""
-    for p in src/lib src/app src/compiler src/compositions test/fixtures test/03_system/app/orchestrator \
-             test/03_system/app/container test/03_system/tools config VERSION \
-             examples/10_tooling/trace32_tools; do
+    for p in src/lib src/app src/compiler src/compositions src/os/apps/smux test/fixtures \
+             test/03_system/app/orchestrator test/03_system/app/container test/03_system/tools config VERSION \
+             scripts/check/private_import_baseline.txt examples/10_tooling/trace32_tools; do
         # examples/10_tooling/trace32_tools: target of the src/app/{cmm_lsp,mcp_t32,t32_cli,t32_lsp_mcp}
         # symlinks; a dangling one fails SCV admission (directory-alias-inventory-invalid).
+        # src/os/apps/smux (1.2M of src/os's 29M): the only src/os subtree in the import closure of the
+        # two generators and the six specs; src/app/orchestrator/validation.spl imports
+        # os.apps.smux.runtime_connection_recovery_v5, and without it the signed-fixture generator stops
+        # with `unresolved import 'os.apps.smux...'` before printing any FIXTURE line.
+        # scripts/check/private_import_baseline.txt: the interpreter reads it from the repository root
+        # (module_loader.rs PRIVATE_IMPORT_BASELINE); without it every baselined private-fn import is
+        # refused (`private fn file_mode ... is not visible`) once the generator reaches the authority step.
         git -C "$ROOT_DIR" cat-file -e "${src_sha}:$p" 2>/dev/null && paths="$paths $p"
     done
     # shellcheck disable=SC2086
@@ -582,8 +644,14 @@ do_run_specs() {
         if ! git -C "$ROOT_DIR" cat-file -e "${src_sha}:$spec" 2>/dev/null; then
             printf 'ERROR %s NOT IN SOURCE %s\n' "$spec" "$src_sha" | tee -a "$RUN_OUT"; nerr=$((nerr+1)); continue
         fi
-        ssh_vm "sudo sh -c 'cd /opt/simple/checkout && \
-            timeout ${ORCH_SPEC_TIMEOUT:-3600} bin/simple test $spec --verbose $cover_flag > $glog 2>&1; echo rc=\$? >> $glog'" || true
+        case "$spec" in
+            */host_linux_provision_startup_v3_spec.spl)
+                # Installed-unit route (see the header): the spec must be the unit's MainPID.
+                guest_unit_spec_script | ssh_vm "sudo sh -s -- $spec $glog ${ORCH_SPEC_TIMEOUT:-3600}" || true ;;
+            *)
+                ssh_vm "sudo sh -c 'cd /opt/simple/checkout && \
+                    timeout ${ORCH_SPEC_TIMEOUT:-3600} bin/simple test $spec --verbose $cover_flag > $glog 2>&1; echo rc=\$? >> $glog'" || true ;;
+        esac
         ssh_vm "sudo cat $glog" > "${logs}/${name}.log" 2>/dev/null || true
         status=$(classify_spec_log < "${logs}/${name}.log")
         verdict=$(grep -h 'SPEC FILE VERDICT' "${logs}/${name}.log" | tail -1 || true)

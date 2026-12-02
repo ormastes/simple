@@ -36,8 +36,19 @@ struct RegistryGraphSearchState:
     choices: [RegistryGraphChoice]
 
 pub fn solve_registry_package_graph(root: PackageArchiveSelection, root_release: PackageReleaseSidecar,
-        candidates: [PackageReleaseSidecar], host: PackageArchiveHost) -> Result<PackageRegistryGraph, text>:
+        candidates: [PackageReleaseSidecar], host: PackageArchiveHost,
+        preferred: [PackageArchiveSelection] = []) -> Result<PackageRegistryGraph, text>:
     val available = _graph_catalog(root, root_release, candidates, host)?
+    # Preferences are hints only: every selected version and artifact must
+    # still occur in the current validated catalog and satisfy current constraints.
+    if preferred.len() > REGISTRY_GRAPH_NODE_LIMIT:
+        return Err("Registry graph preferences exceed the 128-node limit")
+    var preferences: Dict<text, PackageArchiveSelection> = {}
+    for selection in preferred:
+        val name = selection.identity.name
+        if preferences.contains_key(name):
+            return Err("Registry graph contains duplicate preferences: " + name)
+        preferences[name] = selection
     var pending = [RegistryGraphSearchState(choices: [RegistryGraphChoice(index: 0, selection: root)])]
     var attempts = 0
     var work = 0
@@ -78,7 +89,7 @@ pub fn solve_registry_package_graph(root: PackageArchiveSelection, root_release:
                 work = work + _graph_candidate_work(name, available, edges.len(), state.choices.len())
                 if work > REGISTRY_GRAPH_WORK_LIMIT:
                     return Err("Registry graph metadata-work budget exceeded; last conflict: " + last_conflict)
-                val options = _graph_options(name, edges, available, root.artifact.variant.profile, host)
+                val options = _graph_options(name, edges, available, root.artifact.variant.profile, host, preferences.get(name))
                 match options:
                     case Err(reason):
                         last_conflict = reason
@@ -208,7 +219,7 @@ fn _graph_candidate_work(name: text, available: [RegistryGraphAvailable], edge_c
         releases * (edge_count + selected_count + releases + 1)
 
 fn _graph_options(name: text, edges: [PackageRegistryGraphEdge], available: [RegistryGraphAvailable],
-        profile: text, host: PackageArchiveHost) -> Result<[RegistryGraphChoice], text>:
+        profile: text, host: PackageArchiveHost, preferred: PackageArchiveSelection?) -> Result<[RegistryGraphChoice], text>:
     var required: PackageRegistryDependency? = None
     for edge in edges:
         if edge.dependency.name == name:
@@ -244,7 +255,12 @@ fn _graph_options(name: text, edges: [PackageRegistryGraphEdge], available: [Reg
                 explanation = explanation + "; " + edge.source.name + "@" + edge.source.version + " requires " + edge.dependency.constraint
         return Err(explanation)
     var ordered: [RegistryGraphChoice] = []
+    var preferred_choice: RegistryGraphChoice? = None
     for option in options:
+        if val selection = preferred:
+            if _graph_exact_preference(option.selection, selection):
+                preferred_choice = Some(option)
+                continue
         var rebuilt: [RegistryGraphChoice] = []
         var inserted = false
         for previous in ordered:
@@ -255,6 +271,11 @@ fn _graph_options(name: text, edges: [PackageRegistryGraphEdge], available: [Reg
         if not inserted:
             rebuilt.push(option)
         ordered = rebuilt
+    if val choice = preferred_choice:
+        var result = [choice]
+        for option in ordered:
+            result.push(option)
+        return Ok(result)
     Ok(ordered)
 
 fn _graph_preferred(left: RegistryGraphChoice, right: RegistryGraphChoice, available: [RegistryGraphAvailable]) -> bool:
@@ -263,6 +284,13 @@ fn _graph_preferred(left: RegistryGraphChoice, right: RegistryGraphChoice, avail
         return precedence > 0
     # Build metadata has no SemVer precedence; exact spelling breaks the tie.
     return left.selection.identity.version < right.selection.identity.version
+
+fn _graph_exact_preference(candidate: PackageArchiveSelection, preferred: PackageArchiveSelection) -> bool:
+    _graph_same_identity(candidate.identity, preferred.identity) and
+        candidate.sidecar_sha256 == preferred.sidecar_sha256 and
+        candidate.artifact.sha256 == preferred.artifact.sha256 and
+        candidate.artifact.length == preferred.artifact.length and
+        _graph_same_variant(candidate.artifact.variant, preferred.artifact.variant)
 
 # Both solving and frozen replay validate the full active declaration list
 # before constructing a canonical edge set. The signed sidecar bytes and

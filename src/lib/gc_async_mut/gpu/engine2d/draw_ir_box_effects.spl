@@ -1045,13 +1045,34 @@ fn _e2d_box_ring_side(engine: Engine2D, x: i32, y: i32, w: i32, h: i32, color: u
     eng.draw_image_blend(x, y0, w, y1 - y0, pixels)
     eng
 
+# Segment count of one quad leaf in Skia's analytic edge (SkAnalyticQuadraticEdge:
+# `diff_to_shift` over the quad's second difference in 1/256 px, accuracy 2).
+# `ex, ey` are |(p0 + p2) / 2 - p1| in px, so the second difference quarter is
+# 128 x that. A small leaf is 2 segments, not the 8 the ring heuristic gives.
+fn _e2d_skia_leaf_segments(ex: f64, ey: f64) -> i32:
+    val a = (ex * 128.0) as i32
+    val b = (ey * 128.0) as i32
+    val dist = ((if a > b: a + b / 2 else: b + a / 2) + 16) / 32
+    var bits = 0
+    var v = dist
+    # cpu-lane-loop-ok: bit length of one small integer (<= 31 steps)
+    while v > 0:
+        bits = bits + 1
+        v = v / 2
+    var shift = bits / 2
+    if shift < 1:
+        shift = 1
+    if shift > 6:
+        shift = 6
+    1 << shift
+
 # Chop conic `(p0, p1, p2, w)` `level` times (SkConic::chopIntoQuadsPOW2) and
 # sample each quadratic leaf into interleaved `[x0, y0, x1, y1, ...]` points
 # matching Skia's corner arc flattening (`conicQuads` + `quadPts`).
 fn _e2d_append_arc_conic(
     pts: [f64],
     p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64,
-    w: f64, level: i32
+    w: f64, level: i32, skia_n: bool
 ) -> [f64]:
     var out = pts
     if level <= 0:
@@ -1062,7 +1083,7 @@ fn _e2d_append_arc_conic(
         if dy < 0.0:
             dy = 0.0 - dy
         val dist = if dx > dy: dx else: dy
-        val n = if dist > 4.0: 16 elif dist > 1.0: 8 elif dist > 0.25: 4 else: 2
+        val n = if skia_n: _e2d_skia_leaf_segments(dx, dy) elif dist > 4.0: 16 elif dist > 1.0: 8 elif dist > 0.25: 4 else: 2
         var i = 1
         # cpu-lane-loop-ok: at most 16 points per quad leaf
         while i <= n:
@@ -1079,9 +1100,9 @@ fn _e2d_append_arc_conic(
     val my = (p0y + 2.0 * w * p1y + p2y) * scale * 0.5
     val nw = (0.5 + w * 0.5).sqrt()
     out = _e2d_append_arc_conic(
-        out, p0x, p0y, (p0x + w * p1x) * scale, (p0y + w * p1y) * scale, mx, my, nw, level - 1)
+        out, p0x, p0y, (p0x + w * p1x) * scale, (p0y + w * p1y) * scale, mx, my, nw, level - 1, skia_n)
     _e2d_append_arc_conic(
-        out, mx, my, (w * p1x + p2x) * scale, (w * p1y + p2y) * scale, p2x, p2y, nw, level - 1)
+        out, mx, my, (w * p1x + p2x) * scale, (w * p1y + p2y) * scale, p2x, p2y, nw, level - 1, skia_n)
 
 # Build the monotone top-left corner arc polyline from `(0, ry)` to `(rx, 0)`
 # for an axis-aligned corner ellipse `(rx, ry)`. Empty when `rx <= 0 or ry <= 0`.
@@ -1094,7 +1115,7 @@ fn _e2d_build_corner_arc_pts(rx_i: i32, ry_i: i32) -> [f64]:
     val pow2 = if max_r > 128: 3 elif max_r > 32: 2 else: 1
     val w = 0.7071067811865475
     var pts: [f64] = [0.0, ry]
-    _e2d_append_arc_conic(pts, 0.0, ry, 0.0, 0.0, rx, 0.0, w, pow2)
+    _e2d_append_arc_conic(pts, 0.0, ry, 0.0, 0.0, rx, 0.0, w, pow2, false)
 
 # Exact monotone analytic pixel coverage (0..256) inside `[lx, lx+1] x [ly, ly+1]`
 # for the corner interior `{x >= ox, y >= oy, above-left boundary = pts}`,
@@ -1182,6 +1203,58 @@ fn _e2d_mono_arc_cov_tl(lx: i32, ly: i32, ox: i32, oy: i32, pts: [f64]) -> i32:
     elif cov > 256:
         cov = 256
     cov
+
+# Chrome's filled `disc` marker of `side` device px as per-pixel alpha 0..255
+# (row major, side x side). Skia fills the oval from conic quarters chopped to
+# quads (SkConic::computeQuadPOW2, tolerance 0.25) and flattened with the
+# analytic-edge segment count; per-pixel coverage is the exact area under that
+# polyline, the same `_e2d_mono_arc_cov_tl` the rounded borders use. Evaluated
+# on a 2x2 sub-cell grid of the doubled polyline so an odd side's centre
+# pixel (radius side / 2, a half pixel) stays inside one quadrant frame.
+# reason: side is a device px count; the grid is alpha bytes.
+# @allow(primitive_api)
+pub fn e2d_disc_alpha_grid(side: i32) -> [i32]:
+    var out: [i32] = []
+    if side <= 0:
+        return out
+    val r = side.to_f64() * 0.5
+    val w = 0.7071067811865475
+    var err = (1.0 - w) / (4.0 * (1.0 + w)) * r * 1.4142135623730951
+    var pow2 = 0
+    # cpu-lane-loop-ok: Skia computeQuadPOW2, at most 4 halvings
+    while err > 0.25 and pow2 < 4:
+        err = err * 0.25
+        pow2 = pow2 + 1
+    var half: [f64] = [0.0, r]
+    half = _e2d_append_arc_conic(half, 0.0, r, 0.0, 0.0, r, 0.0, w, pow2, true)
+    var pts: [f64] = []
+    # cpu-lane-loop-ok: one polyline of at most 128 points, scaled to half-pixel cells
+    for v in half:
+        pts.push(v * 2.0)
+    val last = side * 2 - 1
+    var y = 0
+    # cpu-lane-loop-ok: rows of one marker disc; bound is its device side
+    while y < side:
+        var x = 0
+        # cpu-lane-loop-ok: columns of one marker disc row
+        while x < side:
+            var sum = 0
+            var sy = 0
+            while sy < 2:  # cpu-lane-loop-ok: 2x2 sub-cells of one pixel
+                val cy = y * 2 + sy
+                val my = if cy < last - cy: cy else: last - cy
+                var sx = 0
+                while sx < 2:  # cpu-lane-loop-ok: 2x2 sub-cells of one pixel
+                    val cx = x * 2 + sx
+                    val mx = if cx < last - cx: cx else: last - cx
+                    sum = sum + _e2d_mono_arc_cov_tl(mx, my, 0, 0, pts)
+                    sx = sx + 1
+                sy = sy + 1
+            val cov = (sum + 2) / 4
+            out.push(if cov >= 256: 255 else: (cov * 255 + 128) / 256)
+            x = x + 1
+        y = y + 1
+    out
 
 # Scale `color`'s alpha by coverage `cov` in 0..256.
 fn _e2d_scale_color_cov(color: u32, cov: i32) -> u32:
@@ -1405,6 +1478,7 @@ export engine2d_draw_ir_typed_shadow_key_supported
 export engine2d_draw_ir_typed_box_shadows
 export engine2d_draw_ir_typed_corner_radii
 export engine2d_draw_ir_uniform_corner_radius
+export e2d_disc_alpha_grid
 export engine2d_draw_ir_clamp_uniform_radius
 export engine2d_draw_ir_uniform_corners
 export engine2d_draw_ir_render_typed_border_ring

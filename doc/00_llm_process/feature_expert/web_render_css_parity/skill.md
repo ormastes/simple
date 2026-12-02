@@ -7367,7 +7367,7 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
      lighter on the diagonals (Skia conic AA), not a position error.
   7. tab-bar labels: 822 px, max 63 (text phase).
   Fixed here: #3's triangle (cheapest exact cause with the largest max).
-  Open: 1, 2, 4, 5, 6, 7.
+  Open: 1, 2, 4, 5, 7. (#6 fixed 2026-12-03, see the disc AA section below; 1 and 2 and 4 and 5 fixed in round 2.)
 - **Cause.** `_html_draw_ir_summary_marker_command` put the triangle's bottom
   on `line_top + inline_line_strut_baseline_offset(st)` in CSS px and let
   `draw_ir_composition_at_device_scale` multiply by k. Chrome (zoom-for-dsf)
@@ -7417,3 +7417,62 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   `overview` 957 -> 711 (0.00%), `html` 1313 -> 1029 (0.00%), `css-layout` 2204 -> 1930 (0.01%), `css-paint` 1153 -> 865 (0.00%), `forms-media` 6339 -> 4322 (0.03%, max 147 -> 94), `animation` 2779 -> 919 (0.00%, max 214 -> 94), `evidence` 377 -> 131 (0.00%), `tab-bar` 2066 -> 1259 (0.01%). Total mismatches: **17,188 -> 11,166 (-35.0%)**.
   1x (`900x760`): PASS (all 8 within baseline `worst=0.01`). Vulkan 4x: all 8 pages byte-identical to `cpu_simd` (`backend_reported=vulkan`, strict mode).
 - **Specs:** `rounded_border_analytic_aa_4x_chrome159_spec`, `media_controls_inherited_line_height_4x_chrome159_spec`, `input_value_subpixel_pen_k4_chrome159_spec`, `border_per_corner_radius_chrome159_spec` (CPU + Vulkan), `border_double_radius_chrome159_spec` (CPU + Vulkan), `border_rounded_mixed_sides_chrome159_spec` (CPU + Vulkan), `media_controls_paint_chrome159_spec`, `rounded_hairline_border_corner_chrome159_spec`, `border_ring_taller_than_cap_spec`, `button_input_device_width_chrome159_spec`, `form_control_text_pen_chrome159_spec`, `inline_run_start_quarter_phase_k4_chrome159_spec` all PASS. `draw_ir_border_ring_tall_box_spec` `RING_HASH` updated `3908529834 -> 334078876`.
+
+## 2026-12-03 — `ul` disc bullet edge AA at k > 1: Skia's analytic oval (`work/render-bullet-aa-20261203`)
+
+- **Gap (was #6 above):** the 19 device px disc (16px face, k = 4) had Chrome's size and place but a different edge ramp: ~980 px over 5 pages, max 94. Oracle: Chrome 159 (Playwright chromium-1255) `--disable-gpu`, 400x300 page, dumped as a 19x19 green table (in the spec).
+- **Cause.** The k > 1 disc was one overlay rect with `border-radius` = side, filled by `_gt_corner_cov256` (a 1 px linear-distance ramp), not area coverage. Base vs Chrome on the 19 px disc: 70 px over tol 8, sum |d| 3371, max 91.
+- **What Skia does (fitted, not guessed).** An exact-area circle is NOT it either (59 px over tol). The model that fits: conic quarter -> `computeQuadPOW2` (tol 0.25; 2 quads for r = 9.5) -> each quad flattened by `SkAnalyticQuadraticEdge` into `1 << shift` segments, where `shift = diff_to_shift(second difference / 4 in 1/256 px)`, min 1, max 6. A 19 px circle's leaf is **2 segments**, so the disc is a coarse polygon (that is why axes are lighter than a circle and diagonals fatter). Exact polyline area with 2 segments/leaf: 22 px over tol, sum 579, max 56.
+- **Trap: the ring heuristic over-segments small arcs.** `_e2d_append_arc_conic` picks 4/8/16 segments per leaf from `|mid - p1|` thresholds 0.25/1/4 px; Skia's rule gives 2 at e = 1.4 px (the heuristic says 8). I did NOT change the ring path (its 12 px / r = 48 cases are pinned); `skia_n = true` selects the Skia rule (`_e2d_skia_leaf_segments`) for the disc only. Checking the ring against this rule is an open follow-up.
+- **Fix.** `e2d_disc_alpha_grid(side)` (`draw_ir_box_effects.spl`) builds the polyline at radius side/2 and reuses `_e2d_mono_arc_cov_tl` (the round-2 coverage function) on a 2x2 sub-cell grid of the doubled polyline, mirrored into one quadrant (an odd side's centre pixel straddles the quadrant edge, which the corner function cannot represent directly). `chrome_disc_spans_device` (`form_control_chrome.spl`) turns the alpha grid into spans through the same `_fcc_append_grid` as the 1x disc; `_html_draw_ir_list_marker_commands` lowers them with `_html_draw_ir_chrome_span_commands` at k > 1. k = 1 keeps the measured 4..7 px tables, untouched.
+- **Result (dpr4, 3600x3040 first 3040 rows, tol 8 vs Chrome 159, scratch Node differ, interim seed f43f68c218e, cpu_simd):**
+
+  | page | before | after |
+  |---|---|---|
+  | overview | 711 | 729 (see trap) |
+  | html | 1029 | 981 |
+  | css-layout | 1930 | 1786 |
+  | css-paint | 865 | 673 |
+  | forms-media | 4322 | 4178 |
+  | animation | 919 | 775 |
+  | evidence | 131 | 131 |
+  | tab-bar | 1259 | 1259 |
+
+  page max delta 94 -> 64..79 on the five pages (the remaining max is text, not the disc). 1x unchanged (the k = 1 path is not touched). Vulkan 4x strict (`nvidia_icd.json`): all 8 pages byte-identical to cpu_simd.
+- **Trap: overview +18 is a position offset, not the shape.** Two overview discs (a `ul` that is a flex item after an `ol`; device x 877 vs Chrome 876, the open fractional-x item from 2026-11-24) are 1 device px off horizontally, so the new, correct, lighter edge is compared against a Chrome edge one pixel left; those two discs account for all 68 worse pixels on that page. Every unshifted disc improved. Fixing the flex item's fractional x removes it.
+- **Residual per disc:** ~22 px over tol, max 56. Chrome's AAA is not mirror symmetric (bottom row up to 33 lighter, one vertex pixel +56); a symmetric analytic model cannot match it.
+- **Spec:** `list_disc_marker_aa_4x_chrome159_spec` (misses < 30, sum < 700, max < 60): base 70 / 3371 / 91 (red), now 22 / 579 / 56 (green).
+
+## 2026-12-03 — Round 3: Skia GPU three-way at 4x (`work/render-parity-r3-20261203`)
+
+- **Capture.** `chrome_web_bench.mjs` takes `DEVICE_SCALE=K` (round 1 noted it drove dpr 1 only): `--force-device-scale-factor`, the CDP device-metrics override and the screenshot clip all use K, and it throws unless the PNG is exactly `(W*K)x(H*K)`. K=4 gives 3600x3040. It also prints `skia_features=` from `SystemInfo.featureStatus`.
+- **Which Skia.** `gpu_compositing=enabled rasterization=enabled_force`, `gl_impl=(gl=egl-angle,angle=vulkan)` on NVIDIA GB10, `skia_graphite:disabled_off` => **Skia Ganesh** (not Graphite) on Chromium 159.0.8154.6.
+- **Gate.** `sh scripts/check/check-chrome-gpu-three-way.shs [--reuse] [--out DIR]` (needs `SIMPLE_BIN`, `CHROME_BIN`, `CHROME_NO_SANDBOX=1`, `DISPLAY` of a rootless Xvfb, e.g. `:99`). It reuses the catalog gate for Chrome CPU + Simple cpu_simd + Simple vulkan, captures Chrome GPU, diffs six pairs and ratchets `simple_cpu_vs_gpu` against `chrome_gpu_three_way_baseline.Linux-aarch64.dpr4.txt` (row + max(50 px, 5 %)). It FAILs if vulkan differs from cpu_simd at all. `--reuse` skips the Simple/Chrome-CPU renders.
+- **Traps.** (1) Exporting `VK_ICD_FILENAMES` for Simple's Vulkan lane makes Chrome fall back to software (`gpu_compositing=disabled_software`): the script drops it for Chrome. (2) The Chrome GPU process comes up in software mode on about half the first starts, and a CDP session can hang for 20+ minutes: the script retries (4x), wraps node in `timeout`, and refuses any frame whose log lacks `gpu_compositing=enabled`. (3) Never `pgrep -f <script>` in a wait loop: it matches its own shell.
+- **Table (px > 8 levels, 4x, 900x760 CSS px, interim seed f43f68c218e, base d368380e638).** Identical on two runs.
+
+  | page | Chrome GPU vs CPU | Simple cpu vs GPU | Simple vulkan vs GPU | Simple cpu vs CPU | Simple vulkan vs CPU | vulkan vs cpu |
+  |---|---|---|---|---|---|---|
+  | overview | 198 | 629 | 629 | 711 | 711 | 0 |
+  | html | 124 | 989 | 989 | 1029 | 1029 | 0 |
+  | css-layout | 753 | 1920 | 1920 | 1930 | 1930 | 0 |
+  | css-paint | 289 | 775 | 775 | 865 | 865 | 0 |
+  | forms-media | 940 | 3860 | 3860 | 4322 | 4322 | 0 |
+  | animation | 610 | 620 | 620 | 919 | 919 | 0 |
+  | evidence | 88 | 56 | 56 | 131 | 131 | 0 |
+  | tab-bar | 280 | 1000 | 1000 | 1259 | 1259 | 0 |
+
+  Chrome's own GPU and software frames differ by up to 940 px, so a Simple frame cannot match both; Simple is closer to the GPU frame on every page (evidence 56 vs 131, animation 620 vs 919). The CPU columns equal the round 2 totals (no drift).
+- **RenderDoc: works here.** `renderdoccmd` from `~/toolchains/renderdoc/build` (v1.36, built without root, `etc/vulkan/implicit_layer.d/renderdoc_capture.json` present). Steps: `VK_ADD_IMPLICIT_LAYER_PATH=$R/etc/vulkan/implicit_layer.d LD_LIBRARY_PATH=$R/lib SIMPLE_EXECUTION_MODE=interpret RDOC_HTML_PATH=<page> $R/bin/renderdoccmd capture -d <repo> -c <out>/web -w $SIMPLE_BIN run src/app/test/renderdoc_web_page_capture.spl`. First try on `evidence.html` (900x760, 1x): `renderdoc_start=1 capturing_after_start=1 renderdoc_end=1 num_captures=1`, `web_capture.rdc` 208,485 bytes, magic `RDOC`, `renderdoccmd convert -c xml` names driver Vulkan and `NVIDIA GB10`. Limits: that capture program has no device-scale input, so the frame is 1x; the hardcoded seed path in `check-renderdoc-vulkan-capture.shs` (`src/compiler_rust/target/release/simple`) does not exist in a worktree. Chrome-side capture was not attempted.
+
+### 2026-12-03 Round 3: gap table re-measured at 4x vs Chrome CPU, and why no renderer fix landed
+
+- **Round 1's candidates are closed.** Media time `0:00 / 0:00` and the forms-media input value were fixed in round 2 (animation 919 px, no cluster at the media text; forms-media has no input cluster in the top 8). `ul` bullet edge shading is owned by another lane; not touched here.
+- **Re-measured clusters** (8-neighbour, 32 px cells, tol 8; `/tmp` scratch Node differ, not committed). Totals: overview 711, html 1029, css-layout 1930, css-paint 865, forms-media 4322, animation 919, evidence 131, tab-bar 1259 (same as round 2: no drift).
+  1. forms-media (183..657, 1376..1605): 1065 px, max 57. "Exercise controls" button label + `<summary>` "Disclosure widget".
+  2. css-layout (3074..3379, 907..1034): 1288 px, max 79. White "absolute" label on a green pill.
+  3. forms-media `values=eleme…` text rows, 2 x 347 + 2 x 190 + 2 x 182 px, max 66.
+  4. tab-bar (201..533, 140..267): 625 px, max 17 (just above tol).
+  5. 70 px max 94 clusters at (379, y): `ul` bullets (other lane).
+- **Diagnosis: none of 1-4 has a placement cause.** For each region I computed the best sub-pixel shift of Simple's ink column / row profile against Chrome's: 0.00 px in x and y for the button label, the summary text and the forms-media text, -0.10 px x for the white pill label. Per-row ink sums agree to < 0.5 % (e.g. `values=` rows 2518..2553: Chrome 5272 vs Simple 5285 at one row), yet each row still has 7..15 pixels over tol 8. Coverage cross-tab of the summary text: Chrome cov = Simple cov within 0.3 of 32 steps (no LUT, so not a preblend error); Simple has slightly MORE ink for dark text (mass +0.7 %) and LESS for light-on-dark text (-1.5 %, -1.8 %), i.e. the sign flips with polarity.
+- **Conclusion.** What is left is per-edge anti-aliasing coverage of the gray glyph outline fill (Skia AAA vs our `_aaa_walk_*`), with a polarity-dependent mass bias. That is font-rasterizer internals, not a small change, so no guess was committed (assignment rule). Next step for whoever takes it: dump the same glyph (`v`, `e`, `=`) at 64 device px from Skia's `SkScan_AAAPath` and from `sfnt_gray_outline_raster` and diff per-edge coverage; check light-on-dark first, since the bias is largest there (white pill label: Simple mass 1,973,560 vs Chrome 2,004,315).

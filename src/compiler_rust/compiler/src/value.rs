@@ -1465,6 +1465,36 @@ impl CowEnv {
         self.overlay.insert(key, value)
     }
 
+    /// `insert(key.to_string(), value)` for a borrowed name, without the two
+    /// `String` allocations `insert` costs when `key` is ALREADY in the
+    /// overlay (a re-assignment of a frame variable: every `x = x + 1` of a
+    /// loop). `insert` takes an owned key, the caller clones one per call, and
+    /// `insert` clones it again for `dirty_names`; for a present key the first
+    /// is dropped by the map and the second by the set, so both were pure
+    /// allocator traffic. Same side effects, same returned old value; an absent
+    /// key takes the unchanged `insert` path. The side effects read no overlay
+    /// state, so running them after the value swap is unobservable.
+    pub fn insert_str(&mut self, key: &str, value: Value) -> Option<Value> {
+        let Some(slot) = self.overlay.get_mut(key) else {
+            return self.insert(key.to_string(), value);
+        };
+        let old = std::mem::replace(slot, value);
+        if !self.tombstones.is_empty() {
+            self.tombstones.remove(key);
+        }
+        if !self.refreshed_globals.is_empty() {
+            self.refreshed_globals.remove(key);
+        }
+        if !self.dirty_names.contains(key) {
+            self.dirty_names.insert(key.to_string());
+        }
+        if !self.uninit_names.is_empty() {
+            self.uninit_names.remove(key);
+        }
+        self.note_overlay_key(key);
+        Some(old)
+    }
+
     /// Record `key` as a publishable overlay name unless this frame already
     /// declares it local. The ONE place the `nonlocal_overlay` superset grows;
     /// every overlay key insertion must pass through here or through a

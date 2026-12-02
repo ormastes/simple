@@ -1,0 +1,36 @@
+# Optional successful-install timing; unavailable clock data does not invalidate
+# an already committed install. Durations are not internal work counters.
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+
+pub struct RegistryInstallObservation:
+    @allow(primitive_api) # reason: exact monotonic nanosecond duration emitted as a diagnostic wire integer
+    planning_ns: i64
+    @allow(primitive_api) # reason: exact monotonic nanosecond duration emitted as a diagnostic wire integer
+    apply_ns: i64
+
+@allow(primitive_api) # reason: raw monotonic-clock provider boundary in nanoseconds; negative sample denotes unavailable
+pub fn registry_install_observation(start_ns: i64, planning_end_ns: i64, apply_end_ns: i64) -> RegistryInstallObservation?:
+    if start_ns < 0 or planning_end_ns < start_ns or apply_end_ns < planning_end_ns:
+        return None
+    Some(RegistryInstallObservation(planning_ns: planning_end_ns - start_ns, apply_ns: apply_end_ns - planning_end_ns))
+
+@allow(primitive_api) # reason: CLI display format and opt-in rendering flags only, not package identity or policy
+pub fn registry_install_summary(status: text, digest: text, as_json: bool, observe: bool,
+        stages: RegistryInstallObservation?) -> text:
+    if as_json:
+        var fields = [("status", JsonValue.Str(status)), ("archive_sha256", JsonValue.Str(digest))]
+        if observe:
+            val observation = match stages:
+                case Some(stage): json_value_object_from([("planning_ns", JsonValue.Int(stage.planning_ns)), ("apply_ns", JsonValue.Int(stage.apply_ns))])
+                case None: JsonValue.Null
+            fields.push(("stage_observation", observation))
+        return json_value_serialize(json_value_object_from(fields))
+    var fields = {"status": SdnValue.String(status), "archive_sha256": SdnValue.String(digest)}
+    if observe:
+        val observation = match stages:
+            case Some(stage): SdnValue.Dict({"planning_ns": SdnValue.Int(stage.planning_ns), "apply_ns": SdnValue.Int(stage.apply_ns)})
+            case None: SdnValue.Null
+        fields["stage_observation"] = observation
+    sdn_encode_canonical(SdnValue.Dict(fields))

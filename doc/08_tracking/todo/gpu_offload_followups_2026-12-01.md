@@ -149,3 +149,20 @@ backend_cuda_text_fallback_spec.spl fails on release/1.0.0 before any change (0 
   median 25.4 ms before, 8.0 ms after.
 - 526: found while running 525's related specs; identical on the unpatched
   tree.
+
+## Closed 2026-12-03 (R1/R4 of the Fable replan)
+
+- 513: fixed by #13303 (font-atlas face switch moves a holder, not a 4 MB copy);
+  bug record already says fixed 2026-12-01.
+- 516: applied. `engine2d_auto_probe_order_for_platform` now probes vulkan
+  before cuda on every hosted non-Linux platform (Linux keeps the auto-lane
+  rule). `renderer_priority_order()` and its overlay are unchanged. Spec:
+  `test/01_unit/lib/gc_async_mut/gpu/engine2d/auto_probe_order_spec.spl`
+  (red before, green after); `host_bug_a07_baremetal_backend_probe_spec.spl`
+  updated to the new non-Linux order. No perf claim off Linux.
+- 526: spec-setup defect, not a product defect. The spec initialised only the
+  inner mirror, so `CudaBackend.w/h/mirror_initialized` stayed 0/false and the
+  backend (correctly) refused the host path. The spec now sets them and asserts
+  the cpu-fallback census entry and the drawn pixels. 0/2 -> 2/2.
+- New rows: 796 (vulkan first-frame 96 px flake), 797 (seed module top-level
+  loop skipped with `fn main`), 798 (NVMe host-driver QEMU lane, blocked).
