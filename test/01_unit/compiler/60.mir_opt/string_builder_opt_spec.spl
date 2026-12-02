@@ -18,9 +18,14 @@ Hand-built MIR, one fixture per safety condition.
 use std.spec
 use std.spec.step
 use compiler.common.attributes.{vhdl_hardware_metadata_default}
+use compiler.common.config.{Logger}
 use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_types.{SymbolId}
 use compiler.mir.mir_data.*
+use compiler.mir.mir_lowering.{MirLowering}
 # Retargeted 2026-11-12: string_builder_opt_run_on_function is package-visible
 # and re-exported by the mir_opt facade; the gate is tested through it
 # (string_builder_opt_enabled_for is an internal helper, not API).
@@ -32,6 +37,12 @@ val S_ID: i64 = 1
 val X_ID: i64 = 2
 val TMP_ID: i64 = 3
 val COND_ID: i64 = 4
+val Y_ID: i64 = 5
+val Z_ID: i64 = 6
+val C2_ID: i64 = 7
+val C3_ID: i64 = 8
+val NL_ID: i64 = 9
+val FREE_DEST_ID: i64 = 10
 
 fn span_at(line: i64) -> Span:
     Span(start: 0, end: 0, line: line, col: 1, file: "fixture/sb_opt.spl", length: 0)
@@ -42,8 +53,14 @@ fn str_t() -> MirType:
 fn bool_t() -> MirType:
     MirType(kind: MirTypeKind.Bool)
 
+fn i64_t() -> MirType:
+    MirType.i64()
+
 fn copy(id: i64) -> MirOperand:
     MirOperand(kind: MirOperandKind.Copy(LocalId(id: id)))
+
+fn move_op(id: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Move(LocalId(id: id)))
 
 fn fn_const(name: text) -> MirOperand:
     MirOperand(call_origin: MirCallOrigin.Runtime, kind: MirOperandKind.Const(MirConstValue.Str(name),
@@ -119,6 +136,72 @@ fn find_block(f: MirFunction, id: i64) -> MirBlock:
             return b
     f.blocks[0]
 
+fn mk_chain_fn(blocks: [MirBlock]) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId(id: 901), name: "joiner_chain",
+        signature: MirSignature(params: [str_t(), str_t(), str_t()], return_type: str_t(), is_variadic: false, params_known: true),
+        locals: [local(S_ID, str_t(), LocalKind.Var), local(X_ID, str_t(), LocalKind.Arg(0)),
+                 local(TMP_ID, str_t(), LocalKind.Temp), local(COND_ID, bool_t(), LocalKind.Temp),
+                 local(Y_ID, str_t(), LocalKind.Arg(1)), local(Z_ID, str_t(), LocalKind.Arg(2)),
+                 local(C2_ID, str_t(), LocalKind.Temp), local(C3_ID, str_t(), LocalKind.Temp),
+                 local(NL_ID, str_t(), LocalKind.Temp), local(FREE_DEST_ID, i64_t(), LocalKind.Temp)],
+        blocks: blocks,
+        entry_block: BlockId(id: 0), span: span_at(1), generic_params: [],
+        is_generic_template: false, specialization_of: nil, type_bindings: {},
+        layout_phase: nil, is_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_export_c: false, export_name: "",
+        has_fast_math: false,
+        unroll_factor: 0, pipeline_ii: 0, memory_banks: 0
+    )
+
+fn canonical_chain_loop(body_insts: [MirInst], header_insts: [MirInst]) -> MirFunction:
+    mk_chain_fn([
+        block(0, [init_s()], MirTerminator.Goto(BlockId(id: 1))),
+        block(1, header_insts, loop_if()),
+        block(2, body_insts, MirTerminator.Goto(BlockId(id: 1))),
+        block(3, [], MirTerminator.Ret(Some(copy(S_ID))))
+    ])
+
+fn push_arg_ids(b: MirBlock) -> [i64]:
+    var ids: [i64] = []
+    for i in b.instructions:
+        match i.kind:
+            case Call(_, func, args):
+                match func.kind:
+                    case Const(value, _):
+                        match value:
+                            case Str(name):
+                                if name == "rt_string_builder_push" and args.len() == 2:
+                                    match args[1].kind:
+                                        case Copy(loc): ids.push(loc.id)
+                                        case Move(loc): ids.push(loc.id)
+                                        case _: ids.push(-1)
+                            case _: ()
+                    case _: ()
+            case _: ()
+    ids
+
+fn fn_call_count(f: MirFunction, target: text) -> i64:
+    var count = 0
+    for b in f.blocks:
+        for name in call_names(b):
+            if name == target:
+                count = count + 1
+    count
+
+fn lower_fn(src: text, fn_name: text) -> MirFunction:
+    val module = parse_full_frontend(src, "sb_chain_probe.spl", "sb_chain_probe.spl", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("sb_chain_probe.spl")
+    val hir = hir_lowering.lower_module(module)
+    expect(hir_lowering.errors.len()).to_equal(0)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    expect(mir_lowering.errors.len()).to_equal(0)
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with("." + fn_name):
+            return f
+    panic("missing lowered function: " + fn_name)
+
 describe "StringBuilderOpt rewrites a provably-safe loop append":
     it "rewrites s = s + x in a loop into builder new/push/finish":
         # @req REQ-COMP-MIROPT-SBOPT-001
@@ -157,6 +240,104 @@ describe "StringBuilderOpt rewrites a provably-safe loop append":
         match out.locals[out.locals.len() - 1].type_.kind:
             case I64: expect(true).to_equal(true)  # oracle: handle is i64
             case _: expect("non-i64").to_equal("i64")  # oracle: handle must be i64
+
+    it "rewrites a 2-operand left-assoc chain (out = out + row + newline)":
+        # @req REQ-COMP-MIROPT-SBOPT-001
+        # @capture(statistics): 2-op chain rewritten to preheader/push(row)/push(nl)/finish
+        step("Verify: 2-op chain with interleaved Const and rt_string_free(c1) pushes row then nl")
+        val body = [
+            inst(MirInstKind.Call(Some(LocalId(id: TMP_ID)), fn_const("rt_strcat_tagged"), [copy(S_ID), copy(X_ID)])),
+            inst(MirInstKind.Const(LocalId(id: NL_ID), MirConstValue.Str("\n"), str_t())),
+            inst(MirInstKind.Call(Some(LocalId(id: C2_ID)), fn_const("rt_strcat_tagged"), [copy(TMP_ID), copy(NL_ID)])),
+            inst(MirInstKind.Call(Some(LocalId(id: FREE_DEST_ID)), fn_const("rt_string_free"), [copy(TMP_ID)])),
+            inst(MirInstKind.Copy(LocalId(id: S_ID), LocalId(id: C2_ID)))
+        ]
+        val out = run(canonical_chain_loop(body, [cond_inst()]))
+        expect(call_names(find_block(out, 0))).to_equal(["-", "rt_string_builder_new", "rt_string_builder_push"])
+        expect(push_arg_ids(find_block(out, 0))).to_equal([S_ID])
+        expect(call_names(find_block(out, 2))).to_equal(["rt_string_builder_push", "-", "rt_string_builder_push"])
+        expect(push_arg_ids(find_block(out, 2))).to_equal([X_ID, NL_ID])
+        expect(call_names(find_block(out, 3))).to_equal(["rt_string_builder_finish"])
+        match find_block(out, 3).instructions[0].kind:
+            case Call(dest, _, _):
+                expect(dest.?).to_equal(true)
+                expect(dest.unwrap().id).to_equal(S_ID)
+            case _:
+                expect("not a call").to_equal("call")
+
+    it "rewrites a 3-operand left-assoc chain (out = out + a + b + c) in left-to-right order":
+        # @req REQ-COMP-MIROPT-SBOPT-001
+        # @capture(statistics): 3-op chain rewritten to pushes a, b, c
+        step("Verify: 3-op chain with Move and intermediate frees pushes a, b, c in order")
+        val body = [
+            inst(MirInstKind.Call(Some(LocalId(id: TMP_ID)), fn_const("rt_strcat_tagged"), [copy(S_ID), copy(X_ID)])),
+            inst(MirInstKind.Call(Some(LocalId(id: C2_ID)), fn_const("rt_strcat_tagged"), [move_op(TMP_ID), copy(Y_ID)])),
+            inst(MirInstKind.Call(Some(LocalId(id: FREE_DEST_ID)), fn_const("rt_string_free"), [copy(TMP_ID)])),
+            inst(MirInstKind.Call(Some(LocalId(id: C3_ID)), fn_const("rt_strcat_tagged"), [copy(C2_ID), copy(Z_ID)])),
+            inst(MirInstKind.Call(None, fn_const("rt_string_free"), [copy(C2_ID)])),
+            inst(MirInstKind.Move(LocalId(id: S_ID), LocalId(id: C3_ID)))
+        ]
+        val out = run(canonical_chain_loop(body, [cond_inst()]))
+        expect(call_names(find_block(out, 0))).to_equal(["-", "rt_string_builder_new", "rt_string_builder_push"])
+        expect(push_arg_ids(find_block(out, 0))).to_equal([S_ID])
+        expect(call_names(find_block(out, 2))).to_equal(["rt_string_builder_push", "rt_string_builder_push", "rt_string_builder_push"])
+        expect(push_arg_ids(find_block(out, 2))).to_equal([X_ID, Y_ID, Z_ID])
+        expect(call_names(find_block(out, 3))).to_equal(["rt_string_builder_finish"])
+
+    it "rewrites MirLowering-lowered concat chains (out = out + row + newline and out = out + row + (a + b))":
+        # @req REQ-COMP-MIROPT-SBOPT-001
+        # @capture(statistics): real lowered MIR concat chains
+        step("Verify: real MirLowering output for chained concat loops is rewritten cleanly")
+        val nl = "\n"
+        val src_rows = "fn join_rows(rows: [text]) -> text:" + nl +
+            "    var out = \"\"" + nl +
+            "    var i = 0" + nl +
+            "    while i < rows.len():" + nl +
+            "        val row = rows[i]" + nl +
+            "        out = out + row + \"\\n\"" + nl +
+            "        i = i + 1" + nl +
+            "    out" + nl
+        val lowered_rows = lower_fn(src_rows, "join_rows")
+        expect(fn_call_count(lowered_rows, "rt_strcat_tagged")).to_equal(2)
+        val opt_rows = run(lowered_rows)
+        expect(fn_call_count(opt_rows, "rt_strcat_tagged")).to_equal(0)
+        expect(fn_call_count(opt_rows, "rt_string_free")).to_equal(0)
+        expect(fn_call_count(opt_rows, "rt_string_builder_new")).to_equal(1)
+        expect(fn_call_count(opt_rows, "rt_string_builder_push")).to_equal(3)
+        expect(fn_call_count(opt_rows, "rt_string_builder_finish")).to_equal(1)
+
+        val src_expr = "fn join_expr(a: text, b: text, row: text, n: i64) -> text:" + nl +
+            "    var out = \"\"" + nl +
+            "    var i = 0" + nl +
+            "    while i < n:" + nl +
+            "        out = out + row + (a + b)" + nl +
+            "        i = i + 1" + nl +
+            "    out" + nl
+        val lowered_expr = lower_fn(src_expr, "join_expr")
+        expect(fn_call_count(lowered_expr, "rt_strcat_tagged")).to_equal(3)
+        val opt_expr = run(lowered_expr)
+        expect(fn_call_count(opt_expr, "rt_strcat_tagged")).to_equal(1)
+        expect(fn_call_count(opt_expr, "rt_string_free")).to_equal(1)
+        expect(fn_call_count(opt_expr, "rt_string_builder_new")).to_equal(1)
+        expect(fn_call_count(opt_expr, "rt_string_builder_push")).to_equal(3)
+        expect(fn_call_count(opt_expr, "rt_string_builder_finish")).to_equal(1)
+        expect(call_names(find_block(opt_expr, 2))).to_equal(["rt_string_builder_push", "rt_strcat_tagged", "rt_string_builder_push", "rt_string_free", "-", "-", "-"])
+
+        val src_abc = "fn join_abc(a: text, b: text, c: text, n: i64) -> text:" + nl +
+            "    var out = \"\"" + nl +
+            "    var i = 0" + nl +
+            "    while i < n:" + nl +
+            "        out = out + a + b + c" + nl +
+            "        i = i + 1" + nl +
+            "    out" + nl
+        val lowered_abc = lower_fn(src_abc, "join_abc")
+        expect(fn_call_count(lowered_abc, "rt_strcat_tagged")).to_equal(3)
+        val opt_abc = run(lowered_abc)
+        expect(fn_call_count(opt_abc, "rt_strcat_tagged")).to_equal(0)
+        expect(fn_call_count(opt_abc, "rt_string_free")).to_equal(0)
+        expect(fn_call_count(opt_abc, "rt_string_builder_new")).to_equal(1)
+        expect(fn_call_count(opt_abc, "rt_string_builder_push")).to_equal(4)
+        expect(fn_call_count(opt_abc, "rt_string_builder_finish")).to_equal(1)
 
 describe "StringBuilderOpt leaves unsafe shapes unchanged":
     it "does not rewrite when s is read inside the loop":
@@ -226,6 +407,127 @@ describe "StringBuilderOpt leaves unsafe shapes unchanged":
         val f = mk_fn([block(0, insts, MirTerminator.Ret(Some(copy(S_ID))))])
         val out = run(f)
         expect(call_names(find_block(out, 0))).to_equal(["-", "rt_strcat_tagged", "-"])  # oracle: unchanged
+
+    it "does not rewrite when an intermediate chain temp c1 escapes in the body or after copy-back or at exit":
+        # @req REQ-COMP-MIROPT-SBOPT-002
+        # @capture(statistics): chain intermediate escape bailouts
+        step("Verify: escaping intermediate c1 blocks chain rewrite")
+        val mid_escape = [
+            inst(MirInstKind.Call(Some(LocalId(id: TMP_ID)), fn_const("rt_strcat_tagged"), [copy(S_ID), copy(X_ID)])),
+            inst(MirInstKind.Call(None, fn_const("keep"), [copy(TMP_ID)])),
+            inst(MirInstKind.Call(Some(LocalId(id: C2_ID)), fn_const("rt_strcat_tagged"), [copy(TMP_ID), copy(Y_ID)])),
+            inst(MirInstKind.Copy(LocalId(id: S_ID), LocalId(id: C2_ID)))
+        ]
+        val out_mid = run(canonical_chain_loop(mid_escape, [cond_inst()]))
+        expect(call_names(find_block(out_mid, 2))).to_equal(["rt_strcat_tagged", "keep", "rt_strcat_tagged", "-"])
+
+        val post_escape = [
+            inst(MirInstKind.Call(Some(LocalId(id: TMP_ID)), fn_const("rt_strcat_tagged"), [copy(S_ID), copy(X_ID)])),
+            inst(MirInstKind.Call(Some(LocalId(id: C2_ID)), fn_const("rt_strcat_tagged"), [copy(TMP_ID), copy(Y_ID)])),
+            inst(MirInstKind.Copy(LocalId(id: S_ID), LocalId(id: C2_ID))),
+            inst(MirInstKind.Call(None, fn_const("keep"), [copy(TMP_ID)]))
+        ]
+        val out_post = run(canonical_chain_loop(post_escape, [cond_inst()]))
+        expect(call_names(find_block(out_post, 2))).to_equal(["rt_strcat_tagged", "rt_strcat_tagged", "-", "keep"])
+
+        val clean_body = [
+            inst(MirInstKind.Call(Some(LocalId(id: TMP_ID)), fn_const("rt_strcat_tagged"), [copy(S_ID), copy(X_ID)])),
+            inst(MirInstKind.Call(Some(LocalId(id: C2_ID)), fn_const("rt_strcat_tagged"), [copy(TMP_ID), copy(Y_ID)])),
+            inst(MirInstKind.Copy(LocalId(id: S_ID), LocalId(id: C2_ID)))
+        ]
+        val exit_escape_fn = mk_chain_fn([
+            block(0, [init_s()], MirTerminator.Goto(BlockId(id: 1))),
+            block(1, [cond_inst()], loop_if()),
+            block(2, clean_body, MirTerminator.Goto(BlockId(id: 1))),
+            block(3, [], MirTerminator.Ret(Some(copy(TMP_ID))))
+        ])
+        val out_exit = run(exit_escape_fn)
+        expect(call_names(find_block(out_exit, 2))).to_equal(["rt_strcat_tagged", "rt_strcat_tagged", "-"])
+
+    it "does not rewrite when a chain suffix references s or an intermediate c1":
+        # @req REQ-COMP-MIROPT-SBOPT-002
+        # @capture(statistics): chain suffix mentions s or c1
+        step("Verify: suffix x2 referencing s or c1 blocks chain rewrite")
+        val ref_s = [
+            inst(MirInstKind.Call(Some(LocalId(id: TMP_ID)), fn_const("rt_strcat_tagged"), [copy(S_ID), copy(X_ID)])),
+            inst(MirInstKind.Call(Some(LocalId(id: C2_ID)), fn_const("rt_strcat_tagged"), [copy(TMP_ID), copy(S_ID)])),
+            inst(MirInstKind.Copy(LocalId(id: S_ID), LocalId(id: C2_ID)))
+        ]
+        val out_s = run(canonical_chain_loop(ref_s, [cond_inst()]))
+        expect(call_names(find_block(out_s, 2))).to_equal(["rt_strcat_tagged", "rt_strcat_tagged", "-"])
+
+        val ref_c1 = [
+            inst(MirInstKind.Call(Some(LocalId(id: TMP_ID)), fn_const("rt_strcat_tagged"), [copy(S_ID), copy(X_ID)])),
+            inst(MirInstKind.Call(Some(LocalId(id: C2_ID)), fn_const("rt_strcat_tagged"), [copy(TMP_ID), copy(TMP_ID)])),
+            inst(MirInstKind.Copy(LocalId(id: S_ID), LocalId(id: C2_ID)))
+        ]
+        val out_c1 = run(canonical_chain_loop(ref_c1, [cond_inst()]))
+        expect(call_names(find_block(out_c1, 2))).to_equal(["rt_strcat_tagged", "rt_strcat_tagged", "-"])
+
+    it "does not rewrite on non-chain mutation of s or unsafe intermediate free":
+        # @req REQ-COMP-MIROPT-SBOPT-002
+        # @capture(statistics): non-chain mutation or unsafe free bailout
+        step("Verify: extra mutation of s or premature free / used free dest blocks rewrite")
+        val mid_mut = [
+            inst(MirInstKind.Call(Some(LocalId(id: TMP_ID)), fn_const("rt_strcat_tagged"), [copy(S_ID), copy(X_ID)])),
+            inst(MirInstKind.Const(LocalId(id: S_ID), MirConstValue.Str("reset"), str_t())),
+            inst(MirInstKind.Call(Some(LocalId(id: C2_ID)), fn_const("rt_strcat_tagged"), [copy(TMP_ID), copy(Y_ID)])),
+            inst(MirInstKind.Copy(LocalId(id: S_ID), LocalId(id: C2_ID)))
+        ]
+        val out_mut = run(canonical_chain_loop(mid_mut, [cond_inst()]))
+        expect(call_names(find_block(out_mut, 2))).to_equal(["rt_strcat_tagged", "-", "rt_strcat_tagged", "-"])
+
+        val post_mut = [
+            inst(MirInstKind.Call(Some(LocalId(id: TMP_ID)), fn_const("rt_strcat_tagged"), [copy(S_ID), copy(X_ID)])),
+            inst(MirInstKind.Call(Some(LocalId(id: C2_ID)), fn_const("rt_strcat_tagged"), [copy(TMP_ID), copy(Y_ID)])),
+            inst(MirInstKind.Copy(LocalId(id: S_ID), LocalId(id: C2_ID))),
+            inst(MirInstKind.Copy(LocalId(id: S_ID), LocalId(id: Y_ID)))
+        ]
+        val out_post_mut = run(canonical_chain_loop(post_mut, [cond_inst()]))
+        expect(call_names(find_block(out_post_mut, 2))).to_equal(["rt_strcat_tagged", "rt_strcat_tagged", "-", "-"])
+
+        val early_free = [
+            inst(MirInstKind.Call(Some(LocalId(id: TMP_ID)), fn_const("rt_strcat_tagged"), [copy(S_ID), copy(X_ID)])),
+            inst(MirInstKind.Call(None, fn_const("rt_string_free"), [copy(TMP_ID)])),
+            inst(MirInstKind.Call(Some(LocalId(id: C2_ID)), fn_const("rt_strcat_tagged"), [copy(TMP_ID), copy(Y_ID)])),
+            inst(MirInstKind.Copy(LocalId(id: S_ID), LocalId(id: C2_ID)))
+        ]
+        val out_early = run(canonical_chain_loop(early_free, [cond_inst()]))
+        expect(call_names(find_block(out_early, 2))).to_equal(["rt_strcat_tagged", "rt_string_free", "rt_strcat_tagged", "-"])
+
+        val used_free_dest = [
+            inst(MirInstKind.Call(Some(LocalId(id: TMP_ID)), fn_const("rt_strcat_tagged"), [copy(S_ID), copy(X_ID)])),
+            inst(MirInstKind.Call(Some(LocalId(id: C2_ID)), fn_const("rt_strcat_tagged"), [copy(TMP_ID), copy(Y_ID)])),
+            inst(MirInstKind.Call(Some(LocalId(id: FREE_DEST_ID)), fn_const("rt_string_free"), [copy(TMP_ID)])),
+            inst(MirInstKind.Copy(LocalId(id: S_ID), LocalId(id: C2_ID))),
+            inst(MirInstKind.Call(None, fn_const("keep"), [copy(FREE_DEST_ID)]))
+        ]
+        val out_used_dest = run(canonical_chain_loop(used_free_dest, [cond_inst()]))
+        expect(call_names(find_block(out_used_dest, 2))).to_equal(["rt_strcat_tagged", "rt_strcat_tagged", "rt_string_free", "-", "keep"])
+
+    it "does not rewrite prepend chains or cross-block chains":
+        # @req REQ-COMP-MIROPT-SBOPT-002
+        # @capture(statistics): prepend and cross-block bailout
+        step("Verify: s = a + s + b (prepend) and cross-block chains stay unchanged")
+        val prepend_body = [
+            inst(MirInstKind.Call(Some(LocalId(id: TMP_ID)), fn_const("rt_strcat_tagged"), [copy(X_ID), copy(S_ID)])),
+            inst(MirInstKind.Call(Some(LocalId(id: C2_ID)), fn_const("rt_strcat_tagged"), [copy(TMP_ID), copy(Y_ID)])),
+            inst(MirInstKind.Copy(LocalId(id: S_ID), LocalId(id: C2_ID)))
+        ]
+        val out_prepend = run(canonical_chain_loop(prepend_body, [cond_inst()]))
+        expect(call_names(find_block(out_prepend, 2))).to_equal(["rt_strcat_tagged", "rt_strcat_tagged", "-"])
+
+        val split_fn = mk_chain_fn([
+            block(0, [init_s()], MirTerminator.Goto(BlockId(id: 1))),
+            block(1, [cond_inst()], loop_if()),
+            block(2, [inst(MirInstKind.Call(Some(LocalId(id: TMP_ID)), fn_const("rt_strcat_tagged"), [copy(S_ID), copy(X_ID)]))], MirTerminator.Goto(BlockId(id: 4))),
+            block(4, [inst(MirInstKind.Call(Some(LocalId(id: C2_ID)), fn_const("rt_strcat_tagged"), [copy(TMP_ID), copy(Y_ID)])),
+                      inst(MirInstKind.Copy(LocalId(id: S_ID), LocalId(id: C2_ID)))], MirTerminator.Goto(BlockId(id: 1))),
+            block(3, [], MirTerminator.Ret(Some(copy(S_ID))))
+        ])
+        val out_split = run(split_fn)
+        expect(call_names(find_block(out_split, 2))).to_equal(["rt_strcat_tagged"])
+        expect(call_names(find_block(out_split, 4))).to_equal(["rt_strcat_tagged", "-"])
 
 describe "StringBuilderOpt pipeline gate":
     it "is opt-in until native verification lands":

@@ -1,7 +1,12 @@
 # Native `out = out + x` keeps every intermediate text resident (quadratic builder memory)
 
-**Status:** OPEN. The root class is not fixed. Two hot instances on the test path
-are converted to push+join; see "Mitigation landed".
+**Status:** MITIGATED IN COMPILER PASS (OPT-IN / PENDING NATIVE REBUILD). `StringBuilderOpt`
+(`src/compiler/60.mir_opt/mir_opt/string_builder_opt.spl`) is extended to rewrite
+left-associative `rt_strcat_tagged` chains (`out = out + row + "\n"`,
+`out = out + a + b + c`) in addition to 2-instruction append pairs, gated behind
+`SIMPLE_MIR_STRING_BUILDER_OPT=1` until native bootstrap rebuild and native RSS
+acceptance are completed. Two hot instances on the test path are also converted
+to push+join; see "Mitigation landed".
 **Filed:** 2026-12-01
 **Tracking:** TODO 510 (P4 test child memory). PR #13323 fixed the compiler-side instance
 in `ast_coverage_inventory.spl`.
@@ -173,6 +178,43 @@ effect in a compiler rebuilt from that tree. The only Stage 2 binary available
 is the 2026-11-28 hand-lane `s2/simple`. A Stage 2 rebuild is a multi-hour,
 host-heavy bootstrap run on this shared box. Pushing an unverified MIR pass
 would trade a memory bug for a possible miscompile.
+
+## Chain-rewrite fix landed (2026-12-02)
+
+`src/compiler/60.mir_opt/mir_opt/string_builder_opt.spl` (`StringBuilderOpt`)
+already handled 2-instruction pairs (`tmp = rt_strcat_tagged(s, x); s = tmp`)
+under `SIMPLE_MIR_STRING_BUILDER_OPT=1`. It is now extended to match and
+rewrite arbitrary single-block left-associative `rt_strcat_tagged` chains
+rooted at `s`:
+
+- `sb_match_concat_chain` matches `c1 = rt_strcat_tagged(Copy/Move(s), x1);
+  [c2 = rt_strcat_tagged(Copy/Move(c1), x2); ...] s = Copy/Move(ck)` within a
+  single basic block, allowing interleaved suffix evaluation instructions (such
+  as `Const "\n"` or sub-expression concats `(a + b)`) and lowering-emitted
+  `rt_string_free(cj)` drops of already-consumed intermediate chain temps.
+- `chain_is_safe` / `chain_is_private` enforce that every `c1..ck` is written
+  only once at its concat step, read only once by the next concat step or final
+  copy-back, optionally freed once after consumption with an unused free dest,
+  and mentioned nowhere else in the function or terminators; no suffix `x1..xk`
+  may mention `s` or any `c1..ck`; and all existing loop safety checks
+  (`sb_local_is_str`, unique single-Goto preheader, exit dominance, no other
+  refs to `s` in loop, safe terminators) remain enforced.
+- `apply` rewrites each matched chain step in-place to
+  `rt_string_builder_push(sb, xj)` in exact left-to-right order, drops the
+  eliminated `rt_string_free(cj)` calls and final copy-back, and keeps
+  intervening suffix computations and suffix `rt_string_free(xj)` drops intact.
+- Verified in `--mode=interpreter` on seed `f43f68c218e`:
+  - `test/01_unit/compiler/60.mir_opt/string_builder_opt_spec.spl`: 18/18 passed
+    (including hand-built 2-op/3-op chains, `MirLowering`-lowered
+    `out = out + row + "\n"`, `out = out + row + (a + b)`, `out = out + a + b + c`,
+    and negative bailout cases for intermediate escapes, suffix references to
+    `s`/`c1`, non-chain `s` mutations, unsafe frees, prepends, and cross-block chains).
+  - `test/01_unit/compiler/60.mir_opt/string_builder_append_behavior_spec.spl`: 3/3 passed.
+  - `test/01_unit/compiler/hir/string_builder_owner_collision_spec.spl`: 2/2 passed.
+- Remaining follow-up: `SIMPLE_MIR_STRING_BUILDER_OPT=1` remains opt-in in
+  `string_builder_opt.spl` (`60.mir_opt` pipeline); native bootstrap rebuild and
+  native RSS measurement on the 8,000-row repro remain required before
+  enabling by default.
 
 ## Mitigation landed with this record
 
