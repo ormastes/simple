@@ -4032,15 +4032,15 @@ pub fn rt_getpid(_args: &[Value]) -> Result<Value, CompileError> {
 }
 
 /// Host target architecture code for backend selection:
-/// 0 = x86_64, 1 = aarch64, 2 = riscv64. Unknown architectures fall back to 0
-/// (the compiler's default host target), keeping the result in the 0..=2 range
-/// the backend selector expects.
+/// 0 = x86_64, 1 = aarch64, 2 = riscv64, -1 = other/unknown (matches
+/// `runtime_native.c` and compiled `env_process.rs` so 32-bit hosts fall
+/// through to `host_arch()`).
 pub fn rt_get_host_target_code(_args: &[Value]) -> Result<Value, CompileError> {
     let code = match std::env::consts::ARCH {
         "x86_64" => 0,
         "aarch64" | "arm64" => 1,
         "riscv64" => 2,
-        _ => 0,
+        _ => -1,
     };
     Ok(Value::Int(code))
 }
