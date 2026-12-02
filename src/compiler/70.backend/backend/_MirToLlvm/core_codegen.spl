@@ -333,21 +333,13 @@ pub fn llvm_first_duplicate_ssa_def(ir: text) -> text:
             continue
         if not trimmed.starts_with("%"):
             continue
-        val eq = trimmed.index_of(" = ")
-        if eq < 0:
+        # Split at " = " rather than scanning with index_of + splitting every RHS
+        # space token (calls/aggregates often have 15-30 RHS space tokens).
+        val eq_parts = trimmed.split(" = ")
+        if eq_parts.len() < 2:
             continue
-        # `split(" ")[0]`, NOT `substring(0, eq)`: on the run-24 Stage 2 candidate
-        # this slice returned the WHOLE line, so the seen-key degenerated to the
-        # full instruction text -- which still catches two byte-identical
-        # definitions (it did) but would MISS a duplicate whose two definitions
-        # differ on the right-hand side. The single fault that explains BOTH that
-        # and the empty function name above is `index_of` returning a
-        # not-found sentinel that is >= 0 (see
-        # .claude/memory/bug_index_of_brace_needle.md); `substring` itself is
-        # unconfirmed. `split` is a different primitive; it is assumed, not
-        # measured, to be sound in the native lane -- if it also diverges the
-        # key is no worse than the whole-line key it replaces.
-        val name = trimmed.split(" ")[0]
+        val lhs = eq_parts[0]
+        val name = if lhs.contains(" "): lhs.split(" ")[0] else: lhs
         if seen.has(name):
             return "{current_fn}:{name}"
         seen[name] = true
@@ -361,12 +353,38 @@ extern fn rt_time_now_nanos() -> i64
 # record so the log survives a kill (print is block-buffered and lost). Unset
 # => "" and the whole feature is a no-op.
 # doc/08_tracking/bug/seed_emit_object_superlinear_hang_large_module_2026-07-20.md
+var _llvm_trace_path_cached_ready: bool = false
+var _llvm_trace_path_cached: text = ""
+
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in llvm_emit_trace_path", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn llvm_emit_trace_path() -> text:
-    var path = ""
-    unsafe(capabilities: [ffi]):
-        path = rt_env_get("SIMPLE_EMIT_TRACE") ?? ""
-    path
+    if not _llvm_trace_path_cached_ready:
+        unsafe(capabilities: [ffi]):
+            _llvm_trace_path_cached = rt_env_get("SIMPLE_EMIT_TRACE") ?? ""
+        _llvm_trace_path_cached_ready = true
+    _llvm_trace_path_cached
+
+var _llvm_inst_discs_ready: bool = false
+var _llvm_const_disc: i64 = 0
+var _llvm_agg_disc: i64 = 0
+var _llvm_copy_disc: i64 = 0
+var _llvm_store_global_disc: i64 = 0
+var _llvm_load_global_disc: i64 = 0
+var _llvm_global_addr_disc: i64 = 0
+var _llvm_call_disc: i64 = 0
+
+fn _llvm_ensure_inst_discs():
+    if not _llvm_inst_discs_ready:
+        _llvm_const_disc = _sffi_enum_discriminant(MirInstKind.Const(LocalId(id: 0), MirConstValue.Zero, MirType.i64()))
+        _llvm_agg_disc = _sffi_enum_discriminant(
+            MirInstKind.Aggregate(LocalId(id: 0), AggregateKind.Array(MirType.i64()), []))
+        _llvm_copy_disc = _sffi_enum_discriminant(MirInstKind.Copy(LocalId(id: 0), LocalId(id: 0)))
+        _llvm_store_global_disc = _sffi_enum_discriminant(MirInstKind.StoreGlobal(SymbolId(id: 0), mir_operand_const_int(0)))
+        _llvm_load_global_disc = _sffi_enum_discriminant(MirInstKind.LoadGlobal(LocalId(id: 0), SymbolId(id: 0)))
+        _llvm_global_addr_disc = rt_enum_discriminant(MirInstKind.GlobalAddr(
+            LocalId(id: 0), SymbolId(id: 0), false))
+        _llvm_call_disc = _sffi_enum_discriminant(MirInstKind.Call(None, mir_operand_const_int(0), []))
+        _llvm_inst_discs_ready = true
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in llvm_emit_trace_now", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn llvm_emit_trace_now() -> i64:
@@ -1054,23 +1072,35 @@ impl MirTextCodegen for MirToLlvm:
 
         var params: [text] = []
         var param_types: [text] = []
+        var arg_buckets: Dict<i64, [i64]> = {}
+        var param_local_i = 0
+        while param_local_i < body.locals.len():
+            val local: MirLocal = body.locals[param_local_i]
+            match local.kind:
+                case Arg(index):
+                    val local_id = self.local_id_value(local.id)
+                    if arg_buckets.contains_key(index):
+                        var bucket = arg_buckets[index]
+                        bucket.push(local_id)
+                        arg_buckets[index] = bucket
+                    else:
+                        arg_buckets[index] = [local_id]
+                case _:
+                    ()
+            param_local_i = param_local_i + 1
         var arg_i = 0
         while arg_i < body.arg_count:
-            var param_local_i = 0
-            while param_local_i < body.locals.len():
-                val local: MirLocal = body.locals[param_local_i]
-                match local.kind:
-                    case Arg(index):
-                        if index == arg_i:
-                            val local_id = self.local_id_value(local.id)
-                            val maybe_param_ty = self.get_local_type(local_id)
-                            val param_ty = self.valid_llvm_type(maybe_param_ty)
-                            self.defined_locals[local_id] = true
-                            param_types = param_types.push(param_ty)
-                            params = params.push("{param_ty} {self.get_local(local_id)}")
-                    case _:
-                        ()
-                param_local_i = param_local_i + 1
+            if arg_buckets.contains_key(arg_i):
+                val bucket = arg_buckets[arg_i]
+                var bi = 0
+                while bi < bucket.len():
+                    val local_id = bucket[bi]
+                    val maybe_param_ty = self.get_local_type(local_id)
+                    val param_ty = self.valid_llvm_type(maybe_param_ty)
+                    self.defined_locals[local_id] = true
+                    param_types = param_types.push(param_ty)
+                    params = params.push("{param_ty} {self.get_local(local_id)}")
+                    bi = bi + 1
             arg_i = arg_i + 1
         if bootstrap_debug:
             print "[mir-to-llvm] function:params {name}"
@@ -1493,13 +1523,14 @@ impl MirTextCodegen for MirToLlvm:
             print "[mir-to-llvm] instruction:entry index={index}"
         val inst: MirInst = instructions[index]
         self.current_inst_span = inst.span
+        _llvm_ensure_inst_discs()
         val inst_kind = inst.kind
+        val inst_disc = _sffi_enum_discriminant(inst_kind)
         if bootstrap_debug:
             print "[mir-to-llvm] instruction:kind index={index}"
-        val const_disc = _sffi_enum_discriminant(MirInstKind.Const(LocalId(id: 0), MirConstValue.Zero, MirType.i64()))
         if bootstrap_debug:
             print "[mir-to-llvm] instruction:const-discriminant index={index}"
-        if _sffi_enum_discriminant(inst_kind) == const_disc:
+        if inst_disc == _llvm_const_disc:
             val payload = _sffi_enum_payload(inst_kind)
             val dest: LocalId = _sffi_local_id_payload_req(payload, 0)
             val value: MirConstValue = _sffi_mir_const_value_payload_req(payload, 1)
@@ -1521,18 +1552,14 @@ impl MirTextCodegen for MirToLlvm:
         # MIR module assembly and backend dispatch; if BOTH fire, it reaches the
         # backend and is lost inside translation.
         if mir_trace_enabled():
-            val agg_bk_disc = _sffi_enum_discriminant(
-                MirInstKind.Aggregate(LocalId(id: 0), AggregateKind.Array(MirType.i64()), []))
-            if _sffi_enum_discriminant(inst_kind) == agg_bk_disc:
+            if inst_disc == _llvm_agg_disc:
                 # Print the fast-path discriminants alongside the Aggregate's.
                 # translate_aggregate is NEVER entered (four probes inside it,
                 # all silent) even though the instruction reaches here, so one
                 # of the fast paths below must be matching it and returning.
                 # A COLLISION between these values is the mechanism; this line
                 # shows it directly instead of costing a build per suspect.
-                val d_copy = _sffi_enum_discriminant(MirInstKind.Copy(LocalId(id: 0), LocalId(id: 0)))
-                val d_const = _sffi_enum_discriminant(MirInstKind.Const(LocalId(id: 0), MirConstValue.Zero, MirType.i64()))
-                eprint("MIRB-AGG discs agg={agg_bk_disc} copy={d_copy} const={d_const} inst={_sffi_enum_discriminant(inst_kind)} index={index}\n")
+                eprint("MIRB-AGG discs agg={_llvm_agg_disc} copy={_llvm_copy_disc} const={_llvm_const_disc} inst={inst_disc} index={index}\n")
 
         # AGGREGATE FAST PATH (2026-08-31). Same mechanism, and the same reason,
         # as the Const/Copy/GlobalAddr fast paths around it: on the staged lane
@@ -1548,9 +1575,7 @@ impl MirTextCodegen for MirToLlvm:
         #     "use of undefined value".
         # Dispatching on the discriminant bypasses the arm binding, exactly as
         # the neighbouring fast paths do for the same reason.
-        val aggregate_disc = _sffi_enum_discriminant(
-            MirInstKind.Aggregate(LocalId(id: 0), AggregateKind.Array(MirType.i64()), []))
-        if _sffi_enum_discriminant(inst_kind) == aggregate_disc:
+        if inst_disc == _llvm_agg_disc:
             val agg_payload = _sffi_enum_payload(inst_kind)
             val agg_dest: LocalId = _sffi_local_id_payload_req(agg_payload, 0)
             val agg_kind: AggregateKind = _sffi_aggregate_kind_payload_req(agg_payload, 1)
@@ -1567,10 +1592,9 @@ impl MirTextCodegen for MirToLlvm:
             self.mark_instruction_dest_defined_at(instructions, index)
             return
 
-        val copy_disc = _sffi_enum_discriminant(MirInstKind.Copy(LocalId(id: 0), LocalId(id: 0)))
         if bootstrap_debug:
             print "[mir-to-llvm] instruction:copy-discriminant index={index}"
-        if _sffi_enum_discriminant(inst_kind) == copy_disc:
+        if inst_disc == _llvm_copy_disc:
             val payload = _sffi_enum_payload(inst_kind)
             val dest: LocalId = _sffi_local_id_payload_req(payload, 0)
             val src: LocalId = _sffi_local_id_payload_req(payload, 1)
@@ -1580,17 +1604,15 @@ impl MirTextCodegen for MirToLlvm:
             self.mark_instruction_dest_defined_at(instructions, index)
             return
 
-        val store_global_disc = _sffi_enum_discriminant(MirInstKind.StoreGlobal(SymbolId(id: 0), mir_operand_const_int(0)))
         if bootstrap_debug:
             print "[mir-to-llvm] instruction:store-global-discriminant index={index}"
-        if _sffi_enum_discriminant(inst_kind) == store_global_disc:
+        if inst_disc == _llvm_store_global_disc:
             self.translate_store_global_at(instructions, index, module_index, ir_handle)
             return
 
-        val load_global_disc = _sffi_enum_discriminant(MirInstKind.LoadGlobal(LocalId(id: 0), SymbolId(id: 0)))
         if bootstrap_debug:
             print "[mir-to-llvm] instruction:load-global-discriminant index={index}"
-        if _sffi_enum_discriminant(inst_kind) == load_global_disc:
+        if inst_disc == _llvm_load_global_disc:
             # Read both payload slots through the typed MirInst accessors, the
             # same shape translate_store_global_at has always used for
             # StoreGlobal. The previous raw decode here
@@ -1613,11 +1635,9 @@ impl MirTextCodegen for MirToLlvm:
             self.translate_load_global_ids(load_dest_id, load_symbol_id, module_index, ir_handle)
             return
 
-        val global_addr_disc = rt_enum_discriminant(MirInstKind.GlobalAddr(
-            LocalId(id: 0), SymbolId(id: 0), false))
         if bootstrap_debug:
             print "[mir-to-llvm] instruction:global-addr-discriminant index={index}"
-        if rt_enum_discriminant(inst_kind) == global_addr_disc:
+        if inst_disc == _llvm_global_addr_disc:
             # Use the typed accessors on both normal and bootstrap paths.  In
             # the staged interpreter SymbolId remains an object inside the enum
             # payload, so raw tuple/integer decoding is not representation-safe.
@@ -1642,8 +1662,7 @@ impl MirTextCodegen for MirToLlvm:
         # MIR inventory, which would defeat the emission receipt in
         # `translate_call_at` and make both this panic and
         # `first_unemitted_call_destination` vacuous.
-        val call_disc = _sffi_enum_discriminant(MirInstKind.Call(None, mir_operand_const_int(0), []))
-        if _sffi_enum_discriminant(inst_kind) == call_disc:
+        if inst_disc == _llvm_call_disc:
             if bootstrap_debug:
                 print "[mir-to-llvm] instruction:call-discriminant index={index}"
             self.translate_call_at(instructions, index, ir_handle)
