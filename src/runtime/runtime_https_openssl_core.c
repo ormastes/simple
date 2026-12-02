@@ -82,12 +82,17 @@ static void simple_tls_sigpipe_end(SimpleTlsSigpipeMask *mask) {
     if (!mask->was_pending && sigpending(&pending) == 0 &&
         sigismember(&pending, SIGPIPE) == 1) {
         sigset_t only_sigpipe;
-        struct timespec no_wait;
         sigemptyset(&only_sigpipe);
         sigaddset(&only_sigpipe, SIGPIPE);
+#if defined(__APPLE__)
+        int caught_sig = 0;
+        (void)sigwait(&only_sigpipe, &caught_sig);
+#else
+        struct timespec no_wait;
         no_wait.tv_sec = 0;
         no_wait.tv_nsec = 0;
         (void)sigtimedwait(&only_sigpipe, NULL, &no_wait);
+#endif
     }
     (void)pthread_sigmask(SIG_SETMASK, &mask->previous, NULL);
 }
