@@ -5408,6 +5408,41 @@ fn new_string(s: &str) -> RuntimeValue {
     rt_string_new(s.as_ptr(), s.len() as u64)
 }
 
+/// Borrow a raw byte slice from `(data, len)` without dereferencing null on
+/// zero-length or missing buffers.
+unsafe fn raw_bytes_slice<'a>(data: *const u8, len: i64) -> &'a [u8] {
+    if len <= 0 || data.is_null() {
+        &[]
+    } else {
+        std::slice::from_raw_parts(data, len as usize)
+    }
+}
+
+/// Count characters produced by lossy UTF-8 decoding (`utf8_chunks`), emitting
+/// one replacement character per maximal invalid subsequence.
+fn count_lossy_chars(bytes: &[u8]) -> usize {
+    bytes
+        .utf8_chunks()
+        .map(|chunk| chunk.valid().chars().count() + usize::from(!chunk.invalid().is_empty()))
+        .sum()
+}
+
+/// Push single-character runtime strings for `bytes` decoded lossily via
+/// `utf8_chunks()`, substituting `'\u{FFFD}'` for each maximal invalid sequence.
+fn push_lossy_chars(result: RuntimeValue, bytes: &[u8]) {
+    let mut buf = [0u8; 4];
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            let cs = c.encode_utf8(&mut buf);
+            rt_array_push(result, rt_string_new(cs.as_ptr(), cs.len() as u64));
+        }
+        if !chunk.invalid().is_empty() {
+            let cs = '\u{FFFD}'.encode_utf8(&mut buf);
+            rt_array_push(result, rt_string_new(cs.as_ptr(), cs.len() as u64));
+        }
+    }
+}
+
 /// Code-point count of UTF-8 `bytes` (ADR-005 item 5). ASCII fast path:
 /// `is_ascii` is a word-at-a-time scan, so ASCII text costs one pass and no
 /// decode; non-ASCII text counts the non-continuation bytes.
@@ -6491,9 +6526,10 @@ pub extern "C" fn rt_string_char_at(string: RuntimeValue, index: i64) -> Runtime
     }
 
     unsafe {
-        let bytes = std::slice::from_raw_parts(data, len as usize);
-        // Find the character at the given index (UTF-8 aware)
-        let s = std::str::from_utf8_unchecked(bytes);
+        let bytes = raw_bytes_slice(data, len);
+        // Find the character at the given index (lossily UTF-8 aware so raw
+        // byte-sliced fragments never trigger `from_utf8_unchecked` UB).
+        let s = String::from_utf8_lossy(bytes);
         // Negative index counts from the end in CHARACTERS (Python-style),
         // matching the tree-walking interpreter and the documented
         // negative-indexing family rule. Previously any negative index
@@ -6598,7 +6634,7 @@ pub extern "C" fn rt_string_char_code_at(string: RuntimeValue, index: i64) -> i6
             return bytes[idx] as i64;
         }
 
-        let s = std::str::from_utf8_unchecked(bytes);
+        let s = String::from_utf8_lossy(bytes);
         s.chars().nth(idx).map_or(0, |c| c as i64)
     }
 }
@@ -6737,14 +6773,38 @@ pub extern "C" fn rt_string_split(string: RuntimeValue, delimiter: RuntimeValue)
     }
 
     unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(str_data, str_len as usize));
-        let d = std::str::from_utf8_unchecked(std::slice::from_raw_parts(del_data, del_len as usize));
-        let parts = (collection_providers().byte_split)(s, d);
-        let result = rt_array_new(parts.len() as u64);
-        for (start, end) in parts {
-            // Byte ranges: text is byte-sliced, so a delimiter can be part of
-            // one UTF-8 character and `&s[start..end]` would panic.
-            let part = &s.as_bytes()[start..end];
+        let str_bytes = raw_bytes_slice(str_data, str_len);
+        let del_bytes = raw_bytes_slice(del_data, del_len);
+        if del_bytes.is_empty() {
+            if let Ok(s) = std::str::from_utf8(str_bytes) {
+                let parts = (collection_providers().byte_split)(s, "");
+                let result = rt_array_new(parts.len() as u64);
+                for (start, end) in parts {
+                    // Byte ranges: text is byte-sliced, so a delimiter can be part of
+                    // one UTF-8 character and `&s[start..end]` would panic.
+                    let part = &str_bytes[start..end];
+                    let part_rv = rt_string_new(part.as_ptr(), part.len() as u64);
+                    rt_array_push(result, part_rv);
+                }
+                return result;
+            }
+            let _ = collection_providers();
+            let result = rt_array_new((count_lossy_chars(str_bytes) + 1) as u64);
+            push_lossy_chars(result, str_bytes);
+            rt_array_push(result, rt_string_new(std::ptr::null(), 0));
+            return result;
+        }
+        let byte_find = collection_providers().byte_find;
+        let mut ranges = Vec::new();
+        let mut start = 0usize;
+        while let Some(found) = byte_find(str_bytes, del_bytes, start) {
+            ranges.push((start, found));
+            start = found + del_bytes.len();
+        }
+        ranges.push((start, str_bytes.len()));
+        let result = rt_array_new(ranges.len() as u64);
+        for (start, end) in ranges {
+            let part = &str_bytes[start..end];
             let part_rv = rt_string_new(part.as_ptr(), part.len() as u64);
             rt_array_push(result, part_rv);
         }
@@ -6769,19 +6829,19 @@ pub extern "C" fn rt_string_split_limit(string: RuntimeValue, delimiter: Runtime
         return rt_array_new(0);
     }
     unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(str_data, str_len as usize));
-        let d = std::str::from_utf8_unchecked(std::slice::from_raw_parts(del_data, del_len as usize));
+        let str_bytes = raw_bytes_slice(str_data, str_len);
+        let del_bytes = raw_bytes_slice(del_data, del_len);
         let result = rt_array_new(limit.max(1) as u64);
         if limit == 1 {
             rt_array_push(result, string);
             return result;
         }
-        if d.is_empty() {
+        if del_bytes.is_empty() {
             // Codepoint units, matching the interpreter's bounded arm
             // (interpreter_method/string.rs "split"): the first `limit - 1`
-            // characters, then the remainder. Slicing single bytes here
-            // panicked on multibyte text inside this `extern "C"` fn and
-            // aborted the process.
+            // characters, then the remainder. Lossy decoding ensures byte-sliced
+            // fragments never violate `&str` invariants.
+            let s = String::from_utf8_lossy(str_bytes);
             let mut start = 0usize;
             for (taken, ch) in s.chars().enumerate() {
                 if taken as i64 >= limit - 1 {
@@ -6799,12 +6859,15 @@ pub extern "C" fn rt_string_split_limit(string: RuntimeValue, delimiter: Runtime
         // Byte offsets, as in `rt_string_split`: a byte-sliced delimiter can
         // end inside a UTF-8 character, and `s[start..]` would panic there.
         while count < limit {
-            let Some(end) = scalar_byte_find(s.as_bytes(), d.as_bytes(), start) else { break };
-            rt_array_push(result, rt_string_new(s.as_ptr().add(start), (end - start) as u64));
-            start = end + d.len();
+            let Some(end) = scalar_byte_find(str_bytes, del_bytes, start) else { break };
+            rt_array_push(result, rt_string_new(str_bytes.as_ptr().add(start), (end - start) as u64));
+            start = end + del_bytes.len();
             count += 1;
         }
-        rt_array_push(result, rt_string_new(s.as_ptr().add(start), (s.len() - start) as u64));
+        rt_array_push(
+            result,
+            rt_string_new(str_bytes.as_ptr().add(start), (str_bytes.len() - start) as u64),
+        );
         result
     }
 }
@@ -6863,19 +6926,19 @@ pub extern "C" fn rt_string_lines(string: RuntimeValue) -> RuntimeValue {
     if str_data.is_null() {
         return rt_array_new(0);
     }
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(str_data, str_len as usize));
-        let result = rt_array_new(0);
-        for line in s.lines() {
-            let line_rv = rt_string_new(line.as_ptr(), line.len() as u64);
-            rt_array_push(result, line_rv);
-        }
-        result
+    let bytes = unsafe { raw_bytes_slice(str_data, str_len) };
+    let s = String::from_utf8_lossy(bytes);
+    let result = rt_array_new(0);
+    for line in s.lines() {
+        let line_rv = rt_string_new(line.as_ptr(), line.len() as u64);
+        rt_array_push(result, line_rv);
     }
+    result
 }
 
 /// Return the characters of a string as an array of single-character strings.
-/// Mirrors the interpreter's `text.chars()` (`interpreter_method/string.rs`).
+/// Mirrors the interpreter's `text.chars()` (`interpreter_method/string.rs`
+/// and `interpreter_method/mod.rs`'s lossy `StrBytes` boundary).
 #[no_mangle]
 pub extern "C" fn rt_string_chars(string: RuntimeValue) -> RuntimeValue {
     let str_len = rt_string_len(string);
@@ -6886,16 +6949,15 @@ pub extern "C" fn rt_string_chars(string: RuntimeValue) -> RuntimeValue {
     if str_data.is_null() {
         return rt_array_new(0);
     }
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(str_data, str_len as usize));
-        let result = rt_array_new(s.chars().count() as u64);
-        for c in s.chars() {
-            let mut buf = [0u8; 4];
-            let cs = c.encode_utf8(&mut buf);
-            rt_array_push(result, rt_string_new(cs.as_ptr(), cs.len() as u64));
-        }
-        result
-    }
+    // Decode raw byte slices lossily via `utf8_chunks()` instead of
+    // `std::str::from_utf8_unchecked(...).chars()`: a byte slice ending inside
+    // a UTF-8 sequence (e.g. `"héllo".slice(2, 3)` == `[0xA9]`) violates
+    // `&str`'s invariant and triggers UB / unbounded allocation in optimized
+    // builds (TODO 705).
+    let bytes = unsafe { raw_bytes_slice(str_data, str_len) };
+    let result = rt_array_new(count_lossy_chars(bytes) as u64);
+    push_lossy_chars(result, bytes);
+    result
 }
 
 /// Replace all occurrences of a pattern in a string
@@ -6916,13 +6978,32 @@ pub extern "C" fn rt_string_replace(
     let pat_data = rt_string_data(pattern);
     let rep_data = rt_string_data(replacement);
 
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(str_data, str_len as usize));
-        let p = std::str::from_utf8_unchecked(std::slice::from_raw_parts(pat_data, pat_len as usize));
-        let r = std::str::from_utf8_unchecked(std::slice::from_raw_parts(rep_data, rep_len as usize));
+    let s_bytes = unsafe { raw_bytes_slice(str_data, str_len) };
+    let p_bytes = unsafe { raw_bytes_slice(pat_data, pat_len) };
+    let r_bytes = unsafe { raw_bytes_slice(rep_data, rep_len) };
+    if let (Ok(s), Ok(p), Ok(r)) = (
+        std::str::from_utf8(s_bytes),
+        std::str::from_utf8(p_bytes),
+        std::str::from_utf8(r_bytes),
+    ) {
         let result = s.replace(p, r);
-        rt_string_new(result.as_ptr(), result.len() as u64)
+        return rt_string_new(result.as_ptr(), result.len() as u64);
     }
+    if p_bytes.is_empty() {
+        let s = String::from_utf8_lossy(s_bytes);
+        let r = String::from_utf8_lossy(r_bytes);
+        let result = s.replace("", &r);
+        return rt_string_new(result.as_ptr(), result.len() as u64);
+    }
+    let mut out = Vec::with_capacity(s_bytes.len());
+    let mut start = 0usize;
+    while let Some(found) = scalar_byte_find(s_bytes, p_bytes, start) {
+        out.extend_from_slice(&s_bytes[start..found]);
+        out.extend_from_slice(r_bytes);
+        start = found + p_bytes.len();
+    }
+    out.extend_from_slice(&s_bytes[start..]);
+    rt_string_new(out.as_ptr(), out.len() as u64)
 }
 
 /// Repeat a string `count` times.
@@ -6979,49 +7060,37 @@ pub extern "C" fn rt_string_repeat(string: RuntimeValue, count: i64) -> RuntimeV
     }
 }
 
-/// Trim whitespace from both ends of a string
-#[no_mangle]
-pub extern "C" fn rt_string_trim(string: RuntimeValue) -> RuntimeValue {
+fn trim_string_with(string: RuntimeValue, trim_fn: fn(&str) -> &str) -> RuntimeValue {
     let len = rt_string_len(string);
     if len <= 0 {
         return string;
     }
     let data = rt_string_data(string);
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len as usize));
-        let trimmed = s.trim();
-        rt_string_new(trimmed.as_ptr(), trimmed.len() as u64)
+    if data.is_null() {
+        return string;
     }
+    let bytes = unsafe { raw_bytes_slice(data, len) };
+    let s = String::from_utf8_lossy(bytes);
+    let trimmed = trim_fn(&s);
+    rt_string_new(trimmed.as_ptr(), trimmed.len() as u64)
+}
+
+/// Trim whitespace from both ends of a string
+#[no_mangle]
+pub extern "C" fn rt_string_trim(string: RuntimeValue) -> RuntimeValue {
+    trim_string_with(string, str::trim)
 }
 
 /// Trim whitespace from the start of a string
 #[no_mangle]
 pub extern "C" fn rt_string_trim_start(string: RuntimeValue) -> RuntimeValue {
-    let len = rt_string_len(string);
-    if len <= 0 {
-        return string;
-    }
-    let data = rt_string_data(string);
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len as usize));
-        let trimmed = s.trim_start();
-        rt_string_new(trimmed.as_ptr(), trimmed.len() as u64)
-    }
+    trim_string_with(string, str::trim_start)
 }
 
 /// Trim whitespace from the end of a string
 #[no_mangle]
 pub extern "C" fn rt_string_trim_end(string: RuntimeValue) -> RuntimeValue {
-    let len = rt_string_len(string);
-    if len <= 0 {
-        return string;
-    }
-    let data = rt_string_data(string);
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len as usize));
-        let trimmed = s.trim_end();
-        rt_string_new(trimmed.as_ptr(), trimmed.len() as u64)
-    }
+    trim_string_with(string, str::trim_end)
 }
 
 /// Join an array of strings with a separator
@@ -7037,46 +7106,28 @@ pub extern "C" fn rt_string_join(array: RuntimeValue, separator: RuntimeValue) -
 
     let sep_len = rt_string_len(separator);
     let sep_data = rt_string_data(separator);
+    let sep_bytes = unsafe { raw_bytes_slice(sep_data, sep_len) };
 
-    let mut result = String::new();
+    let mut result = Vec::<u8>::new();
     for i in 0..arr_len {
-        if i > 0 && sep_len > 0 {
-            unsafe {
-                let sep = std::str::from_utf8_unchecked(std::slice::from_raw_parts(sep_data, sep_len as usize));
-                result.push_str(sep);
-            }
+        if i > 0 && !sep_bytes.is_empty() {
+            result.extend_from_slice(sep_bytes);
         }
         // Elements are not guaranteed to already be String RuntimeValues (they
         // may be tag-boxed ints/floats/bools/etc.). Render each element via
         // the same display formatter the print path uses (rt_value_to_string
-        // wraps value_to_display_string) before reading it as UTF-8, so
+        // wraps value_to_display_string) before reading it as bytes, so
         // `[1,2,3].join(",")` renders bare ints instead of empty strings.
         //
         // PERF (2026-09-06): an element that is ALREADY a heap String needs no
-        // rendering at all — its UTF-8 bytes are exactly what we append. The
-        // unconditional `rt_value_to_string` below cost TWO allocations per
-        // element (a Rust `String` inside `value_to_display_string`, then a
-        // fresh interned `RuntimeValue` string via `rt_string_new`) purely to
-        // read back bytes the element already owned. Measured on the codegen
-        // (Cranelift JIT) lane, `[text].join("")` cost ~237 ns PER ELEMENT
-        // regardless of element length, which made every accumulate-into-
-        // `[text]`-then-join loop in the stdlib (base64's `_bytes_to_text`,
-        // among others) two orders of magnitude slower than the equivalent
-        // `[u8]` loop at ~2 ns/element. Reading an already-String element
-        // directly removes both allocations and is byte-for-byte identical:
-        // `value_to_display_string` on a String value returns that string's
-        // own contents unchanged. Non-String elements keep the old path
-        // exactly, so `[1,2,3].join(",")` is unaffected.
-        // See doc/08_tracking/bug/codegen_lane_still_slow_base64url_utf8_time_utils_2026-08-18.md
+        // rendering at all — its bytes are appended directly (also keeping raw
+        // mid-codepoint fragments byte-transparent without UTF-8 UB).
         let elem = rt_array_get(array, i);
         if elem.heap_type() == Some(HeapObjectType::String) {
             let elem_len = rt_string_len(elem);
             if elem_len > 0 {
                 let elem_data = rt_string_data(elem);
-                unsafe {
-                    let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(elem_data, elem_len as usize));
-                    result.push_str(s);
-                }
+                result.extend_from_slice(unsafe { raw_bytes_slice(elem_data, elem_len) });
             }
             continue;
         }
@@ -7084,10 +7135,7 @@ pub extern "C" fn rt_string_join(array: RuntimeValue, separator: RuntimeValue) -
         let elem_len = rt_string_len(elem_str);
         if elem_len > 0 {
             let elem_data = rt_string_data(elem_str);
-            unsafe {
-                let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(elem_data, elem_len as usize));
-                result.push_str(s);
-            }
+            result.extend_from_slice(unsafe { raw_bytes_slice(elem_data, elem_len) });
         }
     }
     rt_string_new(result.as_ptr(), result.len() as u64)
@@ -7101,11 +7149,12 @@ pub extern "C" fn rt_string_to_upper(string: RuntimeValue) -> RuntimeValue {
         return string;
     }
     let data = rt_string_data(string);
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len as usize));
-        let upper = s.to_uppercase();
-        rt_string_new(upper.as_ptr(), upper.len() as u64)
+    if data.is_null() {
+        return string;
     }
+    let bytes = unsafe { raw_bytes_slice(data, len) };
+    let upper = String::from_utf8_lossy(bytes).to_uppercase();
+    rt_string_new(upper.as_ptr(), upper.len() as u64)
 }
 
 /// Convert a string to lowercase
@@ -7116,11 +7165,12 @@ pub extern "C" fn rt_string_to_lower(string: RuntimeValue) -> RuntimeValue {
         return string;
     }
     let data = rt_string_data(string);
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len as usize));
-        let lower = s.to_lowercase();
-        rt_string_new(lower.as_ptr(), lower.len() as u64)
+    if data.is_null() {
+        return string;
     }
+    let bytes = unsafe { raw_bytes_slice(data, len) };
+    let lower = String::from_utf8_lossy(bytes).to_lowercase();
+    rt_string_new(lower.as_ptr(), lower.len() as u64)
 }
 
 /// Convert a string to an integer, returns 0 on failure
@@ -7143,16 +7193,18 @@ pub extern "C" fn rt_string_to_int(string: RuntimeValue) -> i64 {
         return 0;
     }
     let data = rt_string_data(string);
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len as usize));
-        match s.trim().parse::<i64>() {
-            Ok(n) => n,
-            Err(_) => {
-                let mut chars = s.chars();
-                match (chars.next(), chars.next()) {
-                    (Some(only), None) => only as i64,
-                    _ => 0,
-                }
+    if data.is_null() {
+        return 0;
+    }
+    let bytes = unsafe { raw_bytes_slice(data, len) };
+    let s = String::from_utf8_lossy(bytes);
+    match s.trim().parse::<i64>() {
+        Ok(n) => n,
+        Err(_) => {
+            let mut chars = s.chars();
+            match (chars.next(), chars.next()) {
+                (Some(only), None) => only as i64,
+                _ => 0,
             }
         }
     }
@@ -7245,7 +7297,11 @@ pub extern "C" fn rt_string_to_int_lenient(string: RuntimeValue) -> i64 {
         return 0;
     }
     let data = rt_string_data(string);
-    let s = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len as usize)) };
+    if data.is_null() {
+        return 0;
+    }
+    let bytes = unsafe { raw_bytes_slice(data, len) };
+    let s = String::from_utf8_lossy(bytes);
     let t = s.trim();
     let mut chars = t.chars().peekable();
     let mut negative = false;
@@ -7286,12 +7342,14 @@ pub extern "C" fn rt_string_to_float(string: RuntimeValue) -> RuntimeValue {
         return RuntimeValue::NIL;
     }
     let data = rt_string_data(string);
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len as usize));
-        match s.trim().parse::<f64>() {
-            Ok(f) => RuntimeValue::from_float(f),
-            Err(_) => RuntimeValue::NIL,
-        }
+    if data.is_null() {
+        return RuntimeValue::NIL;
+    }
+    let bytes = unsafe { raw_bytes_slice(data, len) };
+    let s = String::from_utf8_lossy(bytes);
+    match s.trim().parse::<f64>() {
+        Ok(f) => RuntimeValue::from_float(f),
+        Err(_) => RuntimeValue::NIL,
     }
 }
 
@@ -7318,14 +7376,16 @@ pub extern "C" fn rt_string_parse_int(string: RuntimeValue) -> RuntimeValue {
         return RuntimeValue::NIL;
     }
     let data = rt_string_data(string);
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len as usize));
-        match s.trim().parse::<i64>() {
-            // from_int, not a raw `<< 3`: wide values must heap-box rather
-            // than silently truncate to the 61-bit inline payload.
-            Ok(n) => RuntimeValue::from_int(n),
-            Err(_) => RuntimeValue::NIL,
-        }
+    if data.is_null() {
+        return RuntimeValue::NIL;
+    }
+    let bytes = unsafe { raw_bytes_slice(data, len) };
+    let s = String::from_utf8_lossy(bytes);
+    match s.trim().parse::<i64>() {
+        // from_int, not a raw `<< 3`: wide values must heap-box rather
+        // than silently truncate to the 61-bit inline payload.
+        Ok(n) => RuntimeValue::from_int(n),
+        Err(_) => RuntimeValue::NIL,
     }
 }
 
@@ -7516,9 +7576,14 @@ pub extern "C" fn rt_string_index_of(string: RuntimeValue, needle: RuntimeValue)
     }
 
     unsafe {
-        let haystack = std::str::from_utf8_unchecked(std::slice::from_raw_parts(str_data, str_len as usize));
-        let needle_str = std::str::from_utf8_unchecked(std::slice::from_raw_parts(needle_data, needle_len as usize));
-        match haystack.find(needle_str) {
+        let haystack = raw_bytes_slice(str_data, str_len);
+        let needle_bytes = raw_bytes_slice(needle_data, needle_len);
+        let found = if needle_bytes.len() == 1 {
+            haystack.iter().position(|byte| *byte == needle_bytes[0])
+        } else {
+            (collection_providers().byte_find)(haystack, needle_bytes, 0)
+        };
+        match found {
             Some(idx) => super::objects::rt_option_some(RuntimeValue::from_int(idx as i64)),
             None => super::objects::rt_option_none(),
         }
@@ -10841,7 +10906,7 @@ pub(crate) fn string_index_checked(string: RuntimeValue, index: i64) -> Option<R
         }
         return Some(rt_string_new(unsafe { data.add(want as usize) }, 1));
     }
-    let s = unsafe { std::str::from_utf8_unchecked(bytes) };
+    let s = String::from_utf8_lossy(bytes);
     let c = if index >= 0 {
         s.chars().nth(index as usize)?
     } else {
@@ -11212,5 +11277,101 @@ mod transient_scope_stale_entry_tests {
             assert!(!scope.objects.iter().any(|o| o.is_heap() && o.as_heap_ptr() as usize == addr));
         });
         assert!(rt_transient_array_scope_end());
+    }
+}
+
+#[cfg(test)]
+mod rt_string_chars_tests {
+    use super::*;
+
+    fn raw_str(bytes: &[u8]) -> RuntimeValue {
+        rt_string_new(bytes.as_ptr(), bytes.len() as u64)
+    }
+
+    fn chars_vec(value: RuntimeValue) -> Vec<String> {
+        let arr = rt_string_chars(value);
+        let len = rt_array_len(arr);
+        (0..len)
+            .map(|i| {
+                let item = rt_array_get(arr, i);
+                let item_len = rt_string_len(item) as usize;
+                let item_data = rt_string_data(item);
+                let slice = unsafe { std::slice::from_raw_parts(item_data, item_len) };
+                std::str::from_utf8(slice).expect("rt_string_chars must emit valid UTF-8 chars").to_string()
+            })
+            .collect()
+    }
+
+    fn text_string(value: RuntimeValue) -> String {
+        let len = rt_string_len(value) as usize;
+        let data = rt_string_data(value);
+        let slice = unsafe { std::slice::from_raw_parts(data, len) };
+        std::str::from_utf8(slice).expect("expected valid UTF-8 text").to_string()
+    }
+
+    #[test]
+    fn rt_string_chars_handles_empty_ascii_and_multibyte_utf8() {
+        assert!(chars_vec(raw_str(b"")).is_empty());
+        assert_eq!(chars_vec(raw_str(b"abc")), ["a", "b", "c"]);
+        assert_eq!(chars_vec(raw_str("h\u{e9}llo".as_bytes())), ["h", "\u{e9}", "l", "l", "o"]);
+        assert_eq!(chars_vec(raw_str("a\u{1F600}b".as_bytes())), ["a", "\u{1F600}", "b"]);
+        assert_eq!(rt_array_len(rt_string_chars(RuntimeValue::NIL)), 0);
+    }
+
+    #[test]
+    fn rt_string_chars_handles_mid_char_continuation_byte_from_slice() {
+        // Exact TODO 705 reproducer: "héllo".slice(2, 3) yields raw byte [0xA9].
+        let sliced = rt_slice_text_bytes(raw_str("h\u{e9}llo".as_bytes()), 2, 3, 1);
+        assert_eq!(rt_string_len(sliced), 1);
+        assert_eq!(chars_vec(sliced), ["\u{FFFD}"]);
+        assert_eq!(chars_vec(raw_str(b"\xa9")), ["\u{FFFD}"]);
+        assert_eq!(chars_vec(raw_str(b"\xa9\xa9")), ["\u{FFFD}", "\u{FFFD}"]);
+    }
+
+    #[test]
+    fn rt_string_chars_handles_truncated_and_mixed_invalid_utf8() {
+        assert_eq!(chars_vec(raw_str(b"\xc3")), ["\u{FFFD}"]);
+        assert_eq!(chars_vec(raw_str(b"\xe2\x82")), ["\u{FFFD}"]);
+        assert_eq!(chars_vec(raw_str(b"a\xc3\x28b")), ["a", "\u{FFFD}", "(", "b"]);
+        assert_eq!(chars_vec(raw_str(b"\xf0\x9f\x98")), ["\u{FFFD}"]);
+    }
+
+    #[test]
+    fn sibling_string_helpers_handle_invalid_utf8_slices_without_ub() {
+        let mid_slice = rt_slice_text_bytes(raw_str("h\u{e9}llo".as_bytes()), 2, 3, 1);
+        let mixed = raw_str(b"a\xc3\x28b");
+        let empty = raw_str(b"");
+
+        assert_eq!(text_string(rt_string_char_at(mid_slice, 0)), "\u{FFFD}");
+        assert_eq!(text_string(rt_string_char_at(mid_slice, -1)), "\u{FFFD}");
+        assert_eq!(rt_string_char_code_at(mid_slice, 0), '\u{FFFD}' as i64);
+        assert_eq!(text_string(string_index_checked(mid_slice, 0).expect("index 0")), "\u{FFFD}");
+        assert!(string_index_checked(mid_slice, 1).is_none());
+
+        assert_eq!(rt_array_len(rt_string_split(mid_slice, empty)), 2);
+        assert_eq!(rt_array_len(rt_string_split_limit(mixed, empty, 3)), 3);
+        assert_eq!(rt_array_len(rt_string_lines(mid_slice)), 1);
+
+        assert_eq!(text_string(rt_string_replace(mid_slice, empty, raw_str(b"x"))), "x\u{FFFD}x");
+        assert_eq!(text_string(rt_string_replace(mixed, raw_str(b"\xc3"), raw_str(b"?"))), "a?(b");
+        assert_eq!(text_string(rt_string_trim(raw_str(b" \xa9 "))), "\u{FFFD}");
+        assert_eq!(text_string(rt_string_trim_start(raw_str(b" \xa9"))), "\u{FFFD}");
+        assert_eq!(text_string(rt_string_trim_end(raw_str(b"\xa9 "))), "\u{FFFD}");
+        assert_eq!(text_string(rt_string_to_upper(mixed)), "A\u{FFFD}(B");
+        assert_eq!(text_string(rt_string_to_lower(raw_str(b"A\xa9B"))), "a\u{FFFD}b");
+
+        assert_eq!(rt_string_to_int(mid_slice), '\u{FFFD}' as i64);
+        assert_eq!(rt_string_to_int_lenient(raw_str(b" 42\xa9")), 42);
+        assert!(rt_string_to_float(mid_slice).is_nil());
+        assert!(rt_string_parse_int(mid_slice).is_nil());
+        assert_eq!(rt_string_is_alpha(mid_slice), 0);
+
+        let parts = rt_array_new(2);
+        rt_array_push(parts, rt_slice_text_bytes(raw_str("h\u{e9}llo".as_bytes()), 0, 2, 1));
+        rt_array_push(parts, rt_slice_text_bytes(raw_str("h\u{e9}llo".as_bytes()), 2, 6, 1));
+        assert_eq!(text_string(rt_string_join(parts, empty)), "h\u{e9}llo");
+
+        let idx_opt = rt_string_index_of(raw_str(b"a\xa9b"), mid_slice);
+        assert_eq!(super::super::objects::rt_enum_payload(idx_opt).as_int(), 1);
     }
 }
