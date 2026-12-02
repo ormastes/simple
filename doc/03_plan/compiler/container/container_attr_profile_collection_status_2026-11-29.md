@@ -30,7 +30,7 @@ No earlier plan doc held a status for these stages, so this file is the status r
 
 ## Still open (NOT landed)
 - S2 Linux `/proc/<pid>/status` `VmRSS` shard-worker totals (proposed `check-process-tree-rss.shs`): Linux-host-only (`review-only from Windows`; Windows S1/S3 + P5 landed in #13665).
-- `AttributeStoreV1<i64>` (`extra`, `op`) on Cranelift native (`native_erased_generic_optional_return_2026-11-15`): fails `expr_attr_i64_round_trips` and stays fail-closed on `direct` (`s_val` `AttributeStoreV1<text>` activates cleanly natively).
+- `AttributeStoreV1<i64>` (`extra`, `op`) on Cranelift native: fixed by #13812 (imported method parameter types recorded for erased generic ANY boxing); per that PR, `attribute_schema_v1.spl` + `expr_attr_switch.spl` Cranelift native-build passes modes 1-3 on all 4 placements (`ALL_ATTRIBUTE_STORE_CHECKS_PASS`). The `P5_I64_ATTR_PROBE` row below predates #13812 and has not been re-run here.
 - Pointer layouts: language-blocked on stable element handle across growth/rehash.
 - `use lazy` deferral covers the interpreter lane only; the JIT lane is still eager.
 
@@ -60,7 +60,7 @@ So stage2 CAN `native-build` on the llvm backend (spec needs `--source src/compi
 
 Root cause of the cranelift trap and of the log line `error: could not compile simple-compiler (lib)` (before "0 failed"): a real hidden failure. The seed's last-resort `cargo build -p simple-native-all` for the bootstrap_main entry fails linking the simple-compiler cdylib, the failure is swallowed (`src/compiler_rust/compiler/src/pipeline/native_project/config.rs:375-379`), and stage2 silently falls back to core-c (`:718-724` -> `:747-756`) and links the trap stubs. The same cargo build in a short target dir succeeded (5m37s, `libsimple_native_all.a`), so a path-length / `\?\` verbatim-path issue in the long nested temp path is the leading hypothesis (unproven; failing objects were not inspected). Bug: `doc/08_tracking/bug/seed_hosted_native_all_fallback_build_fails_silently_cranelift_trap_stub_2026-12-02.md`.
 
-Stage2 rebuild from release tip `4753ac2a05c` with `SIMPLE_RUNTIME_PATH` pointing at the prebuilt archive (unverified candidate workaround): started, result pending (see run log `C:/dev/lanes/s2t/nb.log`).
+Stage2 rebuilt from release tip `4753ac2a05c` with `SIMPLE_RUNTIME_PATH` pointing at the prebuilt archive: `C:/dev/lanes/s2t/stage2_tip.exe` (115,440,640 bytes; SHA-256 `6F2A3800AE3A7433221C4F773FD93A4D87319FB3C669BEF51604B7F08A1934B2`), 1718 compiled, 0 failed, 5506.5 s. Re-run 2026-12-03 of the 5-line plain probe on `--backend cranelift` (`SIMPLE_NO_STUB_FALLBACK=1`): build rc 0 in 705 s, exe prints `native-scope probe sum=18 len=4`, rc 0, no trap in the build log. The cranelift trap is gone for this binary; whether the prebuilt archive or the #13583 fail-closed path made the difference was not isolated.
 
 ## L5 dir_sync native smoke (2026-12-02)
 - Status: PASS (`test/05_perf/compiler/native/dir_sync_native_smoke.spl`, testing `std.nogc_sync_mut.sosix.fs_v1.dir_sync` / `rt_dir_sync` on existing directory -> `true`, missing path -> `false`, regular file -> `false`).
