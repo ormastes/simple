@@ -23,6 +23,7 @@ use app.cli.query_helpers.{_extract_params_from, _extract_ident_from, _extract_r
 use app.cli.query_outline.{OutlineSymbol, OutlineImport, OutlineSnapshot,
     OutlineOptions, parse_outline_file, parse_outline_snapshot,
     parse_outline_import_lines}
+use compiler.blocks.ui_element_profile.{ui_rules_default, ui_completions_from_rules, ui_hover_from_rules}
 
 # ============================================================================
 # Internal Types (used within this file only)
@@ -191,6 +192,22 @@ fn engine_hover_lines(file: text, line_num: i64, symbol: text) -> ([text], i64):
         if sym.name == symbol:
             return (_hover_info_lines(sym, imported.source_file), 0)
 
+    if _snapshot_uses_ui_domain(snapshot.lines):
+        match ui_rules_default():
+            case Ok(rules):
+                match ui_hover_from_rules(rules, symbol, ""):
+                    case Some(hinfo):
+                        var ui_out: [text] = []
+                        ui_out.push("Symbol: {symbol}")
+                        ui_out.push("Kind: ui-schema")
+                        ui_out.push("Location: {file}:{line_num}")
+                        ui_out.push("")
+                        for hline in hinfo.contents.split("\n"):
+                            ui_out.push(hline)
+                        return (ui_out, 0)
+                    case None: pass
+            case Err(_): pass
+
     # Fallback: basic info
     var out: [text] = []
     out.push("Symbol: {symbol}")
@@ -271,7 +288,24 @@ fn engine_completions_lines(file: text, line_num: i64, prefix: text) -> ([text],
         for kw in keywords:
             out.push(kw)
 
+    if _snapshot_uses_ui_domain(snapshot.lines):
+        match ui_rules_default():
+            case Ok(rules):
+                val ui_items = ui_completions_from_rules(rules, "", "", prefix)
+                if ui_items.len() > 0:
+                    out.push("")
+                    out.push("--- UI Schema ---")
+                    for item in ui_items:
+                        out.push("{item.label} [ui-tag] - {item.detail}")
+            case Err(_): pass
+
     (out, 0)
+
+fn _snapshot_uses_ui_domain(lines: [text]) -> bool:
+    for line in lines:
+        if line.contains("common.ui.element") or line.contains("ui{{"):
+            return true
+    false
 
 fn engine_completions(file: text, line_num: i64, prefix: text) -> i64:
     val (lines, code) = engine_completions_lines(file, line_num, prefix)
