@@ -35,11 +35,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: linux-x86_64, os: ubuntu-24.04, threads: 4, selfhost_threads: 1 }
-          - { platform: linux-riscv64, os: ubuntu-24.04, threads: 4, selfhost_threads: 1 }
-          - { platform: darwin-arm64, os: macos-15, threads: 3, selfhost_threads: 1 }
-          - { platform: darwin-x86_64, os: macos-15-intel, threads: 4, selfhost_threads: 2 }
-          - { platform: windows-x86_64, os: windows-2025, threads: 4, selfhost_threads: 2 }
+          - { platform: linux-x86_64, os: ubuntu-24.04, threads: 4, selfhost_threads: 1, mem_reserve_bytes: 1073741824 }
+          - { platform: linux-aarch64, os: ubuntu-24.04-arm, threads: 4, selfhost_threads: 1, mem_reserve_bytes: 1073741824 }
+          - { platform: linux-riscv64, os: ubuntu-24.04, threads: 4, selfhost_threads: 1, mem_reserve_bytes: 1073741824 }
+          - { platform: darwin-arm64, os: macos-15, threads: 3, selfhost_threads: 1, mem_reserve_bytes: 536870912 }
+          - { platform: darwin-x86_64, os: macos-15-intel, threads: 4, selfhost_threads: 2, mem_reserve_bytes: 1073741824 }
+          - { platform: windows-x86_64, os: windows-2025, threads: 4, selfhost_threads: 2, mem_reserve_bytes: 1073741824 }
     defaults:
       run:
         shell: bash
@@ -72,11 +73,10 @@ jobs:
           REQUESTED_BUILD_JOBS: ${{ inputs.build_jobs }}
           DEFAULT_BUILD_JOBS: ${{ matrix.threads }}
           DEFAULT_SELFHOST_JOBS: ${{ matrix.selfhost_threads }}
-          EVENT_NAME: ${{ github.event_name }}
         run: |
           jobs=$REQUESTED_BUILD_JOBS
           selfhost_jobs=$jobs
-          if [ "$jobs" = 0 ] && [ "$EVENT_NAME" != workflow_dispatch ]; then jobs=$DEFAULT_BUILD_JOBS; selfhost_jobs=$DEFAULT_SELFHOST_JOBS; fi
+          if [ "$jobs" = 0 ]; then jobs=$DEFAULT_BUILD_JOBS; selfhost_jobs=$DEFAULT_SELFHOST_JOBS; fi
           case "$jobs" in ''|0*|*[!0-9]*) echo "build_jobs must be an integer from 1 through 256" >&2; exit 2 ;; esac
           [ "${#jobs}" -le 3 ] && [ "$jobs" -le 256 ] || { echo "build_jobs must be an integer from 1 through 256" >&2; exit 2; }
           echo "count=$jobs" >> "$GITHUB_OUTPUT"
@@ -119,41 +119,63 @@ jobs:
             "$VERSION_CODENAME" "$VERSION_CODENAME" | sudo tee /etc/apt/sources.list.d/riscv64-ports.sources
           sudo apt-get update -qq
           sudo apt-get install -y -qq libsqlite3-dev:riscv64 zlib1g-dev:riscv64 libzstd-dev:riscv64 libncurses-dev:riscv64
+      - name: Build tools (linux-x86_64, linux-aarch64)
+        if: steps.sel.outputs.on == 'true' && (matrix.platform == 'linux-x86_64' || matrix.platform == 'linux-aarch64')
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm libunwind-dev gdb
       # A first rung with no qualified RC builds phase 1 with the Rust seed,
       # which needs the same tools as release.yml's seed steps.
       # A pure-Simple compiler building the compiler peaks above the 16 GB
       # runner after HIR (runs 40091812567, 40098331925: runner shutdown);
       # darwin-arm64 (7 GB) got through on macOS swap. Give Linux swap too.
-      # 24 GB was not enough (run 40136579984: shutdown at MIR start); the
-      # measured peak before the first MIR module is 36-40 GB at 1471 modules
-      # (doc/08_tracking/bug/native_build_per_worker_baseline_rss_2026_10_24.md),
-      # so use the /mnt temp disk, keeping 8 GB free, capped at 64 GB.
+      # Check /mnt first (x86_64 Azure temp disk), and fall back to / when /mnt
+      # has less free space or shares the root filesystem (common on
+      # ubuntu-24.04-arm). Honor the 32 GiB build reserve when available, or
+      # step down to at least the 20 GiB preflight floor on tighter disks; fail
+      # closed if < 16 GiB swap can be created while preserving 20 GiB free.
       - name: Swap for pure-Simple builds (linux)
         if: steps.sel.outputs.on == 'true' && startsWith(matrix.platform, 'linux-')
         run: |
           sudo swapoff -a || :
-          sudo rm -f /mnt/swapfile
-          df -h / /mnt
-          avail_bytes=$(df -B1 --output=avail /mnt | tail -1 | tr -dc 0-9)
+          sudo rm -f /mnt/swapfile /mnt/ladder.swap /ladder.swap
+          df -h / /mnt 2>/dev/null || df -h /
+          root_avail_bytes=$(df -B1 --output=avail / | tail -1 | tr -dc 0-9)
+          mnt_avail_bytes=0
+          mnt_target=""
+          if [ -d /mnt ]; then
+            mnt_avail_bytes=$(df -B1 --output=avail /mnt | tail -1 | tr -dc 0-9)
+            mnt_target=$(df --output=target /mnt 2>/dev/null | tail -1 | tr -d '[:space:]')
+          fi
+          swap_dir=/mnt
+          avail_bytes=${mnt_avail_bytes:-0}
+          if [ "${mnt_avail_bytes:-0}" -lt "${root_avail_bytes:-0}" ] || [ "$mnt_target" = "/" ]; then
+            swap_dir=/
+            avail_bytes=${root_avail_bytes:-0}
+          fi
+          swap_file="${swap_dir%/}/ladder.swap"
           avail=$((avail_bytes / 1073741824))
-          # Keep 32 GiB for Cargo, the 20 GiB preflight floor, and native outputs.
-          # Never force the minimum swap size by consuming that build reserve.
-          size=$((avail - 32)); [ "$size" -gt 64 ] && size=64
-          if [ "$size" -lt 24 ]; then
-            echo "BLOCKED: ${avail} GiB free cannot provide 24 GiB swap and the 32 GiB build reserve" >&2
+          if [ $((avail - 32)) -ge 24 ]; then
+            reserve=32
+            size=$((avail - 32))
+            [ "$size" -gt 64 ] && size=64
+          elif [ $((avail - 20)) -ge 24 ]; then
+            size=24
+            reserve=$((avail - size))
+          elif [ $((avail - 20)) -ge 16 ]; then
+            reserve=20
+            size=$((avail - 20))
+          else
+            echo "BLOCKED: ${avail} GiB free on ${swap_dir} (root_avail_bytes=${root_avail_bytes:-0}, mnt_avail_bytes=${mnt_avail_bytes:-0}) cannot provide at least 16 GiB swap while preserving the 20 GiB preflight floor" >&2
             exit 1
           fi
-          printf 'phase-ladder swap: available_bytes=%s available_floor_gib=%s swap_gib=%s reserve_gib=32\n' "$avail_bytes" "$avail" "$size"
-          sudo fallocate -l "${size}G" /mnt/ladder.swap
-          sudo chmod 600 /mnt/ladder.swap
-          sudo mkswap /mnt/ladder.swap
-          sudo swapon /mnt/ladder.swap
+          printf 'phase-ladder swap: swap_dir=%s swap_file=%s root_avail_bytes=%s mnt_avail_bytes=%s available_bytes=%s available_floor_gib=%s swap_gib=%s reserve_gib=%s\n' \
+            "$swap_dir" "$swap_file" "${root_avail_bytes:-0}" "${mnt_avail_bytes:-0}" "$avail_bytes" "$avail" "$size" "$reserve"
+          sudo fallocate -l "${size}G" "$swap_file"
+          sudo chmod 600 "$swap_file"
+          sudo mkswap "$swap_file"
+          sudo swapon "$swap_file"
           free -g
-      - name: Build tools (linux-x86_64)
-        if: steps.sel.outputs.on == 'true' && matrix.platform == 'linux-x86_64'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lld llvm libunwind-dev gdb
       # Diagnostics only: a crashing worker (e.g. SIGSEGV) leaves a core file
       # that the failure step below turns into a gdb backtrace. Gates unchanged.
       - name: Enable core dumps (linux)
@@ -195,6 +217,7 @@ jobs:
           SIMPLE_HOST_MAX_THREADS: ${{ steps.build_jobs.outputs.count }}
           SIMPLE_HOST_MAX_BUILD_JOBS: ${{ steps.build_jobs.outputs.count }}
           SIMPLE_BOOTSTRAP_MAX_BUILD_JOBS: ${{ steps.build_jobs.outputs.count }}
+          SIMPLE_BUILD_MEMORY_RESERVE_BYTES: ${{ matrix.mem_reserve_bytes }}
           SIMPLE_NATIVE_FILE_TIMING: 1
         run: |
           if [ "${{ matrix.platform }}" = windows-x86_64 ]; then
@@ -257,13 +280,13 @@ jobs:
                 head=$((avail + sfree)); [ "$head" -lt "$min_avail" ] && min_avail=$head
                 stotal=$(awk '/^SwapTotal:/{print $2}' /proc/meminfo)
                 root_free=$(df -k --output=avail / | tail -1 | tr -dc 0-9)
-                mnt_free=$(df -k --output=avail /mnt | tail -1 | tr -dc 0-9)
+                mnt_free=$(df -k --output=avail /mnt 2>/dev/null | tail -1 | tr -dc 0-9)
                 load=$(cut -d' ' -f1-3 /proc/loadavg | tr ' ' '/')
                 iop=$(awk '/^full/{print $2}' /proc/pressure/io 2>/dev/null | cut -d= -f2)
                 cpup=$(awk '/^some/{print $2}' /proc/pressure/cpu 2>/dev/null | cut -d= -f2)
-                line="$(date -u +%H:%M:%S) root_free_kb=$root_free mnt_free_kb=$mnt_free swap_used_kb=$((stotal - sfree)) load=$load io_full_avg10=$iop cpu_some_avg10=$cpup avail_kb=$avail swapfree_kb=$sfree build_rss_kb=$rss build_swap_kb=$swp peak_rss_kb=$peak_rss peak_swap_kb=$peak_swap min_headroom_kb=$min_avail top=[$top] hir=$(grep -o 'done=[0-9]* total=[0-9]*' build/ladder/evidence/step.log 2>/dev/null | tail -1)"
+                line="$(date -u +%H:%M:%S) root_free_kb=$root_free mnt_free_kb=${mnt_free:-0} swap_used_kb=$((stotal - sfree)) load=$load io_full_avg10=$iop cpu_some_avg10=$cpup avail_kb=$avail swapfree_kb=$sfree build_rss_kb=$rss build_swap_kb=$swp peak_rss_kb=$peak_rss peak_swap_kb=$peak_swap min_headroom_kb=$min_avail top=[$top] hir=$(grep -o 'done=[0-9]* total=[0-9]*' build/ladder/evidence/step.log 2>/dev/null | tail -1)"
                 echo "$line" >> "$mem_log"
-                { echo "=== $(date -u +%H:%M:%S)"; cat /proc/meminfo; df -h / /mnt; } >> build/ladder/evidence/meminfo.log
+                { echo "=== $(date -u +%H:%M:%S)"; cat /proc/meminfo; df -h / /mnt 2>/dev/null || df -h /; } >> build/ladder/evidence/meminfo.log
                 echo "[mem] $line"
                 why=""
                 [ "$head" -lt "$floor_kb" ] && why="MemAvailable+SwapFree=${head} kB < floor ${floor_kb} kB"
@@ -388,11 +411,10 @@ jobs:
           REQUESTED_BUILD_JOBS: ${{ inputs.build_jobs }}
           DEFAULT_BUILD_JOBS: 2
           DEFAULT_SELFHOST_JOBS: 1
-          EVENT_NAME: ${{ github.event_name }}
         run: |
           jobs=$REQUESTED_BUILD_JOBS
           selfhost_jobs=$jobs
-          if [ "$jobs" = 0 ] && [ "$EVENT_NAME" != workflow_dispatch ]; then jobs=$DEFAULT_BUILD_JOBS; selfhost_jobs=$DEFAULT_SELFHOST_JOBS; fi
+          if [ "$jobs" = 0 ]; then jobs=$DEFAULT_BUILD_JOBS; selfhost_jobs=$DEFAULT_SELFHOST_JOBS; fi
           case "$jobs" in ''|0*|*[!0-9]*) echo "build_jobs must be an integer from 1 through 256" >&2; exit 2 ;; esac
           [ "${#jobs}" -le 3 ] && [ "$jobs" -le 256 ] || { echo "build_jobs must be an integer from 1 through 256" >&2; exit 2; }
           echo "count=$jobs" >> "$GITHUB_OUTPUT"
@@ -425,11 +447,12 @@ jobs:
           SIMPLE_HOST_MAX_THREADS: ${{ steps.build_jobs.outputs.count }}
           SIMPLE_HOST_MAX_BUILD_JOBS: ${{ steps.build_jobs.outputs.count }}
           SIMPLE_BOOTSTRAP_MAX_BUILD_JOBS: ${{ steps.build_jobs.outputs.count }}
+          SIMPLE_BUILD_MEMORY_RESERVE_BYTES: 536870912
           SIMPLE_NATIVE_FILE_TIMING: 1
         with:
           usesh: true
           mem: 12288
-          envs: GH_TOKEN BUILD_JOBS PHASE_LADDER_SELFHOST_THREADS CARGO_BUILD_JOBS SIMPLE_HOST_MAX_THREADS SIMPLE_HOST_MAX_BUILD_JOBS SIMPLE_BOOTSTRAP_MAX_BUILD_JOBS SIMPLE_NATIVE_FILE_TIMING
+          envs: GH_TOKEN BUILD_JOBS PHASE_LADDER_SELFHOST_THREADS CARGO_BUILD_JOBS SIMPLE_HOST_MAX_THREADS SIMPLE_HOST_MAX_BUILD_JOBS SIMPLE_BOOTSTRAP_MAX_BUILD_JOBS SIMPLE_BUILD_MEMORY_RESERVE_BYTES SIMPLE_NATIVE_FILE_TIMING
           prepare: |
             pkg install -y bash curl git gmake pkgconf zstd llvm gh
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none

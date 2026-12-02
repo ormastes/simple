@@ -50,10 +50,26 @@ echo "Building phase $next with $compiler (phase $phase)"
 # Root discovery rewrites only reachable mono roots (-3.8 MB/module measured,
 # doc/08_tracking/bug/native_build_per_worker_baseline_rss_2026_10_24.md); it is
 # the default in current source but opt-in in older handed-over compilers.
+# Limited CI runners (7-16 GB RAM) select --threads 1; without
+# SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1 the per-file worker pool refuses a
+# single worker and falls back to 36-40 GiB whole-program HIR/MIR.
+# Preserve any explicit caller value when already set in the environment.
+case $threads in
+  ''|*[!0-9]*) ;;
+  *)
+    if [ "$threads" -le 1 ] && [ -z "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY+x}" ]; then
+      SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1
+      export SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY
+    fi
+    ;;
+esac
 # CI checkouts are fresh: SCV needs its one-time cold init.
 # Keep ordinary parse/HIR sharding enabled: the mandatory per-file pool
 # rejects a disabled HIR lane before compiling. --threads stays authoritative.
+# Default SIMPLE_CACHE_MAX_BYTES to 16 GiB so older RC binaries without the
+# disk_bound .tmp.* exclusion do not sweep live temp files mid-build.
 RUST_LOG=error SIMPLE_MONO_ROOT_DISCOVERY=1 SIMPLE_BOOTSTRAP=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1 SIMPLE_PARSE_SHARDING=1 \
+  SIMPLE_CACHE_MAX_BYTES="${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
   "$compiler" native-build \
   --source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled \
   --source src/compiler --source src/app --source src/lib --source src/os \

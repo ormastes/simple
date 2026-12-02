@@ -36,6 +36,7 @@ for arg in "$@"; do
 done
 test -n "$output"
 printf '%s\\n' "$@" > "$output.argv"
+printf 'single=%s\\ncache=%s\\n' "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY-unset}" "${SIMPLE_CACHE_MAX_BYTES-unset}" > "$output.env"
 printf '#!/bin/sh\\nexit 0\\n' > "$output"
 chmod +x "$output"
 ''')
@@ -63,6 +64,8 @@ chmod +x "$output"
         display = (fixture/'seed-argv-display.txt').read_text()
         assert ('--runtime-bundle core-c-bootstrap' in display) == expected
         assert shlex.split(display) == argv, (platform, abi, display, argv)
+        env.pop('SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY', None)
+        env.pop('SIMPLE_CACHE_MAX_BYTES', None)
         env['selfhost_threads'] = '2'
         env['GITHUB_OUTPUT'] = (fixture/'github-output').as_posix()
         handoff = fixture/('essentials-' + platform + '-' + (abi or 'default'))
@@ -79,7 +82,23 @@ chmod +x "$output"
             roots = [captured[index+1] for index, arg in enumerate(captured) if arg == '--source']
             assert roots == expected_sources, (platform, abi, name, roots)
             assert '--entry-closure' in captured
+            assert '--low-memory' in captured
             assert captured[captured.index('--entry')+1] == entry
+            captured_env = dict(line.split('=', 1) for line in
+                                (handoff/'essentials'/(name + env['exe'] + '.env')).read_text().splitlines())
+            assert captured_env == {'single': 'unset', 'cache': '17179869184'}, (platform, name, captured_env)
         assert (handoff/'essentials'/'STATUS').read_text().splitlines() == [
             name + '=ok' for name in expected_entries]
+    env1 = dict(os.environ, platform='linux-aarch64', exe='', selfhost_threads='1',
+                GITHUB_OUTPUT=(fixture/'github-output-1').as_posix())
+    env1.pop('SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY', None)
+    env1.pop('SIMPLE_CACHE_MAX_BYTES', None)
+    handoff1 = fixture/'essentials-linux-aarch64-t1'
+    subprocess.run(['sh', '-eu', '-c', essentials + '\nbuild_essentials "$1" "$2"',
+                    'fixture', producer.as_posix(), handoff1.as_posix()],
+                   cwd=fixture, env=env1, check=True, capture_output=True, timeout=20)
+    for name in ('simple_cli', 'simple_test_runner', 'simple_build_runner'):
+        captured_env = dict(line.split('=', 1) for line in
+                            (handoff1/'essentials'/(name + '.env')).read_text().splitlines())
+        assert captured_env == {'single': '1', 'cache': '17179869184'}, (name, captured_env)
 print('PASS: 5 seed and 15 essential argv fixtures use hosted source roots; exact seed receipts and runtime selection unchanged (fixture only)')
