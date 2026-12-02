@@ -1117,6 +1117,7 @@ describe "internal freestanding Windows linker":
         expect(primary.is_ok()).to_equal(true)
 
     it "ignores weak fallback padding during archive selection and non-GC validation":
+        step("Resolve a live REL32 fallback reference and select its default library")
         val primary = _cl_object("weak", 1)
         val archive = _cl_archive(_cl_object_with_directive("strong", " /DEFAULTLIB:fallback.lib"))
         var caller = _cl_weak_calling_object()
@@ -1124,14 +1125,17 @@ describe "internal freestanding Windows linker":
         val referenced = CoffLinkRequest(objects: [caller, primary], archives: [archive], entry: "_start")
         expect(coff_link_default_libraries(referenced, []).unwrap()).to_equal(["fallback.lib"])
 
+        step("Change the same relocation to ABSOLUTE and omit the fallback library")
         caller[74] = 0  # Keep symbol index 3 but change the relocation to ABSOLUTE.
         val padded = CoffLinkRequest(objects: [caller, primary], archives: [archive], entry: "_start")
         expect(coff_link_default_libraries(padded, []).unwrap().len()).to_equal(0)
+        step("Link without the fallback archive with section GC both disabled and enabled")
         val without_archive = CoffLinkRequest(objects: [caller, primary], archives: [], entry: "_start")
         expect(coff_link_amd64(without_archive).is_ok()).to_equal(true)
         expect(coff_link_amd64_retained_image_policy_gc(
             without_archive, [], PeImagePolicy.default(), 0x140000000, true).is_ok()).to_equal(true)
 
+        step("Require a real unresolved REL32 reference to fail in the GC link")
         var direct = _cl_weak_calling_object()
         direct[70] = 3
         val direct_missing = CoffLinkRequest(objects: [direct, primary], archives: [], entry: "_start")
@@ -1141,12 +1145,14 @@ describe "internal freestanding Windows linker":
         expect(direct_gc.unwrap_err()).to_contain("unresolved external COFF symbol 'strong'")
 
     it "prunes guarded weak fallback imports when weak primary resolves and fallback only has ABSOLUTE padding":
+        step("Resolve the weak primary through a required archive member")
         val helper_ref = _cl_comdat_reference_object("keep_ref", "helper")
         val archives = [
             _cl_archive(_cl_two_symbol_object("helper", "weak")),
             _cl_archive(_cl_short_import_for("strong"))
         ]
         var padded_caller = _cl_weak_calling_object()
+        step("Link ABSOLUTE padding without an import section")
         padded_caller[70] = 3  # Point at fallback symbol `strong`.
         padded_caller[74] = 0  # Change relocation to ABSOLUTE padding.
         val pruned = coff_link_amd64(CoffLinkRequest(
@@ -1154,6 +1160,7 @@ describe "internal freestanding Windows linker":
         expect(pruned.is_ok()).to_equal(true)
         expect(pe_inspect(pruned.unwrap()).unwrap().sections.len()).to_equal(1)
 
+        step("Replace the padding with REL32 and retain the fallback import section")
         var real_caller = _cl_weak_calling_object()
         real_caller[70] = 3  # Direct REL32 reference to `strong` keeps the import live.
         val kept = coff_link_amd64(CoffLinkRequest(
