@@ -91,13 +91,15 @@ impl HirLowering:
     me query_typed_predicate_fields(expr: HirExpr, row: SymbolId) -> HirExpr:
         match expr.kind:
             case HirExprKind.Field(base, name, symbol):
-                val bound_base = self.query_typed_predicate_fields(base, row)
-                val ty = if bound_base.has_type_:
-                    match bound_base.type_.kind:
-                        case HirTypeKind.Named(owner, _): self.binding_declared_field_type(owner.id, name, expr.span)
-                        case _: self.binding_field_type(base.kind, name, expr.span)
-                else:
-                    self.binding_field_type(base.kind, name, expr.span)
+                val bound_base: HirExpr = self.query_typed_predicate_fields(base, row)
+                val base_kind: HirExprKind = base.kind
+                var ty: HirType = self.binding_field_type(base_kind, name, expr.span)
+                if bound_base.has_type_:
+                    val bt: HirType = bound_base.type_
+                    match bt.kind:
+                        case HirTypeKind.Named(owner, _):
+                            ty = self.binding_declared_field_type(owner.id, name, expr.span)
+                        case _: ()
                 if ty.kind == HirTypeKind.Error: return expr
                 return HirExpr(kind: HirExprKind.Field(bound_base, name, symbol),
                     has_type_: true, type_: ty, span: expr.span)
@@ -248,9 +250,10 @@ impl HirLowering:
                     self.error("collection projection requires one implicit row without captures", span)
                     return None
                 val row: HirParam = params[0]
+                val body_expr: HirExpr = body
                 var values: [(text, HirExpr)] = []
                 var names: Dict<text, bool> = {}
-                match body.kind:
+                match body_expr.kind:
                     case HirExprKind.TupleLit(selectors):
                         if selectors.len() < 2:
                             self.error("collection projection requires at least two selectors", span)
@@ -263,13 +266,14 @@ impl HirLowering:
                                         self.error("collection projection requires distinct output field names", selector.span)
                                         return None
                                     var path: [HirExpr] = []
-                                    var cursor = selector
+                                    var cursor: HirExpr = selector
                                     var walking = true
                                     while walking:
                                         match cursor.kind:
                                             case HirExprKind.Field(parent, _, _):
                                                 path.push(cursor)
-                                                cursor = parent
+                                                val parent_expr: HirExpr = parent
+                                                cursor = parent_expr
                                             case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
                                                 if sym.id != row.symbol.id:
                                                     self.error("collection projection requires a path from the implicit row", selector.span)
@@ -278,7 +282,7 @@ impl HirLowering:
                                             case _:
                                                 self.error("collection projection requires a path from the implicit row", selector.span)
                                                 return None
-                                    var typed = HirExpr(kind: cursor.kind, has_type_: true, type_: row_type, span: cursor.span)
+                                    var typed: HirExpr = HirExpr(kind: cursor.kind, has_type_: true, type_: row_type, span: cursor.span)
                                     if path.len() > 1: key_parts.push("/")
                                     var index = path.len()
                                     while index > 0:
@@ -286,14 +290,15 @@ impl HirLowering:
                                         val step: HirExpr = path[index]
                                         match step.kind:
                                             case HirExprKind.Field(_, member, symbol):
-                                                val owner = match typed.type_.kind:
+                                                val typed_type: HirType = typed.type_
+                                                val owner = match typed_type.kind:
                                                     case HirTypeKind.Named(id, args):
                                                         if args.len() != 0:
                                                             self.error("collection projection requires concrete record field owners", step.span)
                                                             return None
                                                         id.id
                                                     case _: -1
-                                                val ty = self.binding_declared_field_type(owner, member, step.span)
+                                                val ty: HirType = self.binding_declared_field_type(owner, member, step.span)
                                                 if ty.kind == HirTypeKind.Error:
                                                     self.error("unknown collection projection field '" + member + "'", step.span)
                                                     return None
@@ -318,12 +323,13 @@ impl HirLowering:
                         Visibility.Private, false, Some(self.module_filename), false)
                     var fields: [HirField] = []
                     for (name, value) in values:
-                        val field = self.symbols.define_with_binding(name, SymbolKind.Field, Some(value.type_),
-                            value.span, Visibility.Public, false, Some(self.module_filename), false)
-                        fields = fields.push(HirField(symbol: field, name: name, type_: value.type_,
-                            has_default: false, default: HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: value.type_, span: value.span),
+                        val val_expr: HirExpr = value
+                        val field = self.symbols.define_with_binding(name, SymbolKind.Field, Some(val_expr.type_),
+                            val_expr.span, Visibility.Public, false, Some(self.module_filename), false)
+                        fields = fields.push(HirField(symbol: field, name: name, type_: val_expr.type_,
+                            has_default: false, default: HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: val_expr.type_, span: val_expr.span),
                             visibility: Visibility.Public, is_public: true, is_volatile: false, has_bits_attr: false,
-                            bits_width: 0, has_fixed_address: false, fixed_address: 0, span: value.span))
+                            bits_width: 0, has_fixed_address: false, fixed_address: 0, span: val_expr.span))
                     val record = HirStruct(symbol: symbol, name: key, type_params: [], fields: fields,
                         visibility: Visibility.Private, is_public: false, has_doc_comment: false, doc_comment: "",
                         span: span, has_layout_attr: false, layout_attr: layoutattr_default_(), has_platform_attr: false,
@@ -334,7 +340,7 @@ impl HirLowering:
                     self.register_struct_field_types(record)
                 val record: HirStruct = self.projection_records[key]
                 val ty = HirType(kind: HirTypeKind.Named(record.symbol, []), span: span)
-                val created = HirExpr(kind: HirExprKind.StructLit(ty, values), has_type_: true, type_: ty, span: body.span)
+                val created = HirExpr(kind: HirExprKind.StructLit(ty, values), has_type_: true, type_: ty, span: body_expr.span)
                 val projected = HirExpr(kind: HirExprKind.Lambda(params, created, captures), has_type_: false,
                     type_: lambda.type_, span: lambda.span)
                 val arg = HirCallArg(has_name: false, name: "", value: projected, span: span)
