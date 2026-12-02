@@ -643,3 +643,25 @@ identical output on base and new seeds under plain native,
 true) corrupts `acc` in all three modes. 17 cross-language workloads:
 identical `simple_native` checksums, 0 failures. Pure-Simple twin: not
 ported (`src/compiler/50.mir/` returned-struct free sites, see #13573).
+
+## Inline-literal inner free: pure-Simple twin (2026-12-03) -- MIR level only
+
+Port of the seed slice above to `src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl`
+(on top of the #13573 twin). Same rules: callee
+(`compute_fresh_inner_fields_v1`) -- every result leaf of every definition is a
+struct literal / ctor call written directly as the result, field `i` is an
+inline value-struct literal, overloads agree, one level; caller -- a discarded
+call, or a released local whose every field chain (`rsf_field_chains_all_scalar_v1`)
+ends in bool/int/float; emit (`emit_guarded_struct_free_with_inner_v1`) -- inside
+the outer's guard, `emit_get_field` at the field index, free behind its own guard,
+then the outer.
+
+Twin-specific points: HIR expressions are untyped here (`has_type_` false), so
+the inline-literal gate uses the ctor's own layout key
+(`rsf_fresh_ctor_layout_key_v1`, the predicate `rsf_is_fresh_struct_ctor_v1` is
+now built on) and the scalar-chain check resolves names through
+`struct_field_order` / `struct_field_hir_type` from the callee's layout (fails
+closed when unresolved). The twin guard is its existing `(w & -8) != 0 and
+(w & 6) == 0` check, not the seed's tag==1 test. Verified at MIR level only
+(`returned_struct_nested_free_spec.spl`, 7/7; `returned_struct_free_spec.spl`
+counts updated like the seed's); no Stage 2 build or native run.
