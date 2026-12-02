@@ -148,24 +148,21 @@ pub fn spl_backend_plugin_run_v1(args: &[Value]) -> Result<Value, CompileError> 
     ) else {
         return Ok(backend_envelope(100, 0, &[], &[]));
     };
-    if path_bytes.is_empty() || request.len() < 16 || mir.is_empty() {
+    if path_bytes.is_empty() || path_bytes.contains(&0) || request.len() < 16 || mir.is_empty() {
         return Ok(backend_envelope(100, 0, &[], &[]));
     }
-    let Ok(path) = CString::new(path_bytes) else {
-        return Ok(backend_envelope(100, 0, &[], &[]));
-    };
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     unsafe {
-        let library = libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
-        if library.is_null() {
-            return Ok(backend_envelope(103, 0, &[], &[]));
-        }
+        let library = match open_backend_library(&path_bytes) {
+            Ok(library) => library,
+            Err(status) => return Ok(backend_envelope(status, 0, &[], &[])),
+        };
         let finish = |value| {
-            libc::dlclose(library);
+            close_backend_library(library);
             Ok(value)
         };
-        let symbol = libc::dlsym(library, c"simple_backend_plugin_v1".as_ptr());
+        let symbol = lookup_backend_symbol(library, c"simple_backend_plugin_v1");
         if symbol.is_null() {
             return finish(backend_envelope(104, 0, &[], &[]));
         }
@@ -251,9 +248,9 @@ pub fn spl_backend_plugin_run_v1(args: &[Value]) -> Result<Value, CompileError> 
         finish(result)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
-        let _ = path;
+        let _ = (&path_bytes, &request, &mir);
         Ok(backend_envelope(102, 0, &[], &[]))
     }
 }
@@ -1290,15 +1287,62 @@ mod tests {
         assert!(spl_wffi_call_i64(&[Value::Int(return_i64 as usize as i64), values, Value::Int(1),]).is_err());
     }
 
-    #[cfg(unix)]
+    #[cfg(windows)]
+    fn resolve_windows_c_compiler() -> String {
+        for key in ["CC", "CC_x86_64_pc_windows_gnullvm"] {
+            if let Ok(value) = std::env::var(key) {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+            let toolchains = std::path::PathBuf::from(home).join(".simple/toolchains");
+            if let Ok(entries) = std::fs::read_dir(toolchains) {
+                let mut preferred = Vec::new();
+                let mut fallback = Vec::new();
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if !name.starts_with("llvm-mingw-") {
+                        continue;
+                    }
+                    let clang = entry.path().join("bin/clang.exe");
+                    if clang.is_file() {
+                        if name.ends_with("-ucrt-x86_64") {
+                            preferred.push(clang);
+                        } else {
+                            fallback.push(clang);
+                        }
+                    }
+                }
+                preferred.sort();
+                fallback.sort();
+                if let Some(best) = preferred.pop().or_else(|| fallback.pop()) {
+                    return best.to_string_lossy().into_owned();
+                }
+            }
+        }
+        "clang".to_string()
+    }
+
+    #[cfg(any(unix, windows))]
     #[test]
     fn backend_plugin_bridge_runs_real_v1_fixture_and_packs_canonical_envelope() {
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let fixture = repo.join("test/01_unit/compiler/backend_plugin/fixtures/backend_plugin_v1_fixture.c");
         let abi = repo.join("src/compiler/70.backend/backend_plugin/abi");
-        let output = std::env::temp_dir().join(format!("simple-backend-plugin-v1-{}.so", std::process::id()));
-        let status = std::process::Command::new("cc")
-            .args(["-std=c11", "-fPIC", "-shared", "-I"])
+        #[cfg(unix)]
+        let (compiler, flags, ext) = ("cc".to_string(), vec!["-std=c11", "-fPIC", "-shared", "-I"], "so");
+        #[cfg(windows)]
+        let (compiler, flags, ext) = (
+            resolve_windows_c_compiler(),
+            vec!["-std=c11", "-shared", "-I"],
+            "dll",
+        );
+        let output = std::env::temp_dir().join(format!("simple-backend-plugin-v1-{}.{ext}", std::process::id()));
+        let status = std::process::Command::new(&compiler)
+            .args(&flags)
             .arg(&abi)
             .arg(&fixture)
             .arg("-o")
@@ -1330,6 +1374,95 @@ mod tests {
         assert_eq!(&wire[32..41], b"object-ok");
         assert_eq!(&wire[41..], b"fixture-diagnostic");
         let _ = std::fs::remove_file(output);
+    }
+
+    fn run_status(args: &[Value]) -> i32 {
+        let result = spl_backend_plugin_run_v1(args).expect("run returns packed envelope");
+        let wire = result.byte_array_view().expect("packed byte envelope");
+        assert!(wire.len() >= BACKEND_BRIDGE_HEADER_SIZE_V1);
+        assert_eq!(
+            u32::from_le_bytes(wire[0..4].try_into().unwrap()),
+            BACKEND_BRIDGE_MAGIC_V1
+        );
+        assert_eq!(u32::from_le_bytes(wire[4..8].try_into().unwrap()), BACKEND_PLUGIN_ABI_V1);
+        i32::from_le_bytes(wire[8..12].try_into().unwrap())
+    }
+
+    #[test]
+    fn backend_plugin_run_validates_args_paths_and_missing_symbol() {
+        let valid_request = vec![0u8; 16];
+        let valid_mir = vec![1u8, 2, 3, 4];
+        assert_eq!(run_status(&[]), 100);
+        assert_eq!(
+            run_status(&[
+                Value::byte_array(Vec::new()),
+                Value::byte_array(valid_request.clone()),
+                Value::byte_array(valid_mir.clone()),
+            ]),
+            100
+        );
+        assert_eq!(
+            run_status(&[
+                Value::byte_array(b"bad\0provider.dll".to_vec()),
+                Value::byte_array(valid_request.clone()),
+                Value::byte_array(valid_mir.clone()),
+            ]),
+            100
+        );
+        assert_eq!(
+            run_status(&[
+                Value::byte_array(b"provider.dll".to_vec()),
+                Value::byte_array(vec![0u8; 15]),
+                Value::byte_array(valid_mir.clone()),
+            ]),
+            100
+        );
+        assert_eq!(
+            run_status(&[
+                Value::byte_array(b"provider.dll".to_vec()),
+                Value::byte_array(valid_request.clone()),
+                Value::byte_array(Vec::new()),
+            ]),
+            100
+        );
+
+        #[cfg(any(unix, windows))]
+        {
+            #[cfg(windows)]
+            assert_eq!(
+                run_status(&[
+                    Value::byte_array(vec![0xff, 0xfe]),
+                    Value::byte_array(valid_request.clone()),
+                    Value::byte_array(valid_mir.clone()),
+                ]),
+                100
+            );
+
+            assert_eq!(
+                run_status(&[
+                    Value::byte_array(b"definitely_missing_provider_xyz_run.dll".to_vec()),
+                    Value::byte_array(valid_request.clone()),
+                    Value::byte_array(valid_mir.clone()),
+                ]),
+                103
+            );
+
+            #[cfg(target_os = "macos")]
+            let host_lib = "libSystem.B.dylib";
+            #[cfg(all(unix, not(target_os = "macos")))]
+            let host_lib = "libc.so.6";
+            #[cfg(windows)]
+            let host_lib = "kernel32.dll";
+
+            assert_eq!(
+                run_status(&[
+                    Value::byte_array(host_lib.as_bytes().to_vec()),
+                    Value::byte_array(valid_request),
+                    Value::byte_array(valid_mir),
+                ]),
+                104
+            );
+        }
     }
 
     #[test]
