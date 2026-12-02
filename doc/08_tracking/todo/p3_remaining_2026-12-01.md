@@ -1,19 +1,17 @@
 # P3 remaining work after the 2026-12-01 parallel sweep
 
 Snapshot of release/1.0.0 P3 work that the 2026-12-01 sweep could not close.
-Landed in that sweep: #13212, #13216, #13230, #13249, #13258, #13264, #13280, #13288, #13350, #13386, #13464, #13472, #13476.
+Landed in 2026-12-01 sweep: #13212, #13216, #13230, #13249, #13258, #13264, #13280, #13288, #13350, #13386, #13464, #13472, #13476, #13478, #13484, #13488, #13489.
+Landed in 2026-12-02 closeout sweep: #13551 (`panel2d` + `wine_process_session`), #13553 (`analysis_single_flight`), #13554 (`task_runner` journal cluster), #13582 (`file_capture`), #13592 (`sffi-v2-authority` 43/44 child guards).
 
 ## Open items
 
 1. **core-lib-purity residue** (`scripts/check/check-core-lib-purity.shs`).
-   The 2026-12-01 gate reported 44 new violations. Lanes A–D (#13464, #13386, #13472, #13476) cut that to 12.
-   Remaining, each needing a redesign rather than a move:
-   - task_runner journal cluster: `distributed_operation_journal_v2`, `distributed_operation_owner_health_v2`, `distributed_operation_journal_replay_v3`, `distributed_operation_assessment_io_v3`, `journal`, `snapshot`.
-     `journal_v2` calls private fns of `owner_health_v2`, so moving part of the cluster breaks it: a partial move took `distributed_operation_checkpoint_v2_spec` from 22/22 to 1/22. Move the cluster together or split its host I/O.
-   - `common/task_runner/analysis_single_flight.spl`: it probes the filesystem inside `attach_waiter`, and `__init__` and `scheduler` re-export it.
-   - `common/spec/evidence/format/file_capture.spl`: about 35 test importers call the impure `capture_file`.
-     The fix is to split `capture_file` and `file_json_to_evidence` into a host-tier `file_capture_io.spl`.
-   - `common/encoding/font_registry.spl` (cleared: `common/ui/panel2d.spl` via DI + `nogc_sync_mut/ui/panel2d_text.spl`; `common/wine_process_session.spl` via DI + `nogc_async_mut/wine_hello_fixture.spl`):
+   The 2026-12-01 gate reported 44 new violations. Lanes A–D (#13464, #13386, #13472, #13476) cut that to 12; the 2026-12-02 sweep (#13551, #13553, #13554, #13582) cleared `task_runner` journal cluster (6 files), `analysis_single_flight.spl`, `file_capture.spl`, `panel2d.spl`, and `wine_process_session.spl`, leaving 3 UI/font files requiring architectural redesign (plus any pre-existing `common/processing/arrow_primitive_slice.spl` outside that batch):
+   - ~~task_runner journal cluster~~ — **LANDED (#13554)**: all 6 files moved to `src/lib/nogc_sync_mut/task_runner/`, importers repointed, 6 friend helpers kept `fn` + `internal_export`.
+   - ~~`common/task_runner/analysis_single_flight.spl`~~ — **LANDED (#13553)**: `exists_fn` DI (`*_with_v1`) with fail-closed defaults + `nogc_sync_mut/task_runner/negative_dependency_fs.spl`.
+   - ~~`common/spec/evidence/format/file_capture.spl`~~ — **LANDED (#13582)**: split impure `capture_file`/`file_json_to_evidence` into `nogc_sync_mut/spec/evidence/format/file_capture_io.spl` and repointed 36 test importers.
+   - `common/encoding/font_registry.spl` (cleared: `common/ui/panel2d.spl` via DI + `nogc_sync_mut/ui/panel2d_text.spl`; `common/wine_process_session.spl` via DI + `nogc_async_mut/wine_hello_fixture.spl` in #13551):
      - `common/encoding/font_registry.spl`:
        - Impure externs/imports: `rt_file_exists` (`:22,:803`), `rt_file_hash_sha256` (`:29,:814,:820`), `rt_file_read_bytes` (`:21,:815`) all inside `load_selected_font_file`, plus `std.io_runtime.env_get` (`:19,:383,:521,:541,:558,:613,:696,:710,:725,:781`).
        - `load_selected_font_file` callers in `common`/host/`os`: `src/lib/common/renderdoc/native_glyph_contract.spl:18,104` (core-tier caller), `src/lib/nogc_sync_mut/io/font_sffi.spl:9,148`, `src/lib/nogc_sync_mut/sffi/spl_fonts.spl:39,218,344`, `src/os/port/font_bundle.spl:11,100`, plus specs (`font_asset_manifest_spec.spl`, `font_registry_static_axes_validation_spec.spl`, `ot_layout_pinned_inventory_spec.spl`, `sfnt_parse_rss_spec.spl`).
@@ -31,7 +29,7 @@ Landed in that sweep: #13212, #13216, #13230, #13249, #13258, #13264, #13280, #1
        - Source-reading contract pins: `test/01_unit/lib/common/ui/window_scene_draw_ir_spec.spl:138`, `test/01_unit/lib/common/ui/wm_canned_content_provenance_marker_spec.spl:32`, `test/03_system/app/ui_test_api/feature/draw_ir_inspection_contract_spec.spl:56`, `test/03_system/gui/linux_hosted_wm_live_window_spec.spl:185`, `test/03_system/app/simple_2d/feature/legacy_web_gui_wm_font_route_spec.spl:23,139,237`.
        - Baselines: `private_import_baseline.txt` (18 rows), `raw_sffi_unsafe_baseline.tsv` (5 rows), `no_direct_rt_allowlist.txt`, `ui_backend_isolation_baseline.txt`, `unsafe_call_site_baseline.txt`.
        - Redesign needed: split `SharedWmPixelBufferBackend` and host font resolution from pure WM scene geometry/DrawIR projection, and align `wm_packed_producer` + contract specs.
-   Gate hole: the gate's import regex misses `export use std.nogc_sync_mut...` lines, so re-export shims in `common` pass it. Lanes C and D deleted the `font_provider` and `fs_module` shims; any others that remain (e.g. under `common/js/node/`) still rely on the hole. Close the hole by matching `export use` too.
+   Gate hole (**CLOSED #13489**): `scripts/check/check-core-lib-purity.shs` now matches `^(export )?use` (selftest 8), and Lanes C/D + #13489 removed the `font_provider`, `fs_module`, and `common/js/node/` re-export shims.
    Moving a file breaks path-keyed rows in `private_import_baseline.txt` and `use_target_resolves_baseline.txt`, and source-reading specs and scripts that hard-code the path. Repoint those in the same change.
 2. **seed-extern-registry**: 64 new unregistered `rt_*` externs need registration in the Rust seed, and 172 baseline rows are stale.
    Blocked: seed changes are held for the Fable review after 2026-12-04.
@@ -104,6 +102,4 @@ Landed in that sweep: #13212, #13216, #13230, #13249, #13258, #13264, #13280, #1
 6. **Strict `use` default**: the census stands at 31.
    All remaining files are owner, deleted-API, CSS or no-definition cases. Owner decision: flip the default only when the census reaches 0.
 7. **CSS/HTML/browser work**: postponed by the owner.
-8. **MCP CLI passthrough argv conversion**: a follow-up to #13179, which added quoting and validation.
-   Convert the shell-string assembly to argv passthrough, with contract spec `mcp_cli_argv_passthrough_contract_spec.spl`.
-   Bug: `mcp_app_vcs_tools_shell_injection_2026-12-01`, fix-implemented-verification-pending.
+8. ~~**MCP CLI passthrough argv conversion**~~ — **LANDED (#13179 + #13484)**: `src/app/mcp/cli_passthrough.spl` uses `mcp_run_argv`, contract spec `mcp_cli_argv_passthrough_contract_spec.spl` (7/7) landed in #13484, bug `mcp_app_vcs_tools_shell_injection_2026-12-01.md` is `fixed-verified`, and `todo_db.sdn` row 534 is `closed`.
