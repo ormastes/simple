@@ -7,35 +7,41 @@
 # readers backed by rt_stdin_read_byte and strict UTF-8 decoding.
 
 use std.common.encoding.external_text.{bytes_to_text_checked}
+use app.io.minimal_runtime_ops.{stdin_read_byte, is_interpreter_runtime, is_jit_runtime}
 
-@unsafe(reason: "Runtime kind detection FFI for MCP stdio interpreter fallback", capabilities: [ffi])
-extern fn rt_is_interpreter_runtime() -> bool
-@unsafe(reason: "Runtime kind detection FFI for MCP stdio JIT fallback", capabilities: [ffi])
-extern fn rt_is_jit_runtime() -> bool
-@unsafe(reason: "Byte-level stdin reader FFI used only in interpreter/JIT fallback", capabilities: [ffi])
-extern fn rt_stdin_read_byte() -> i64
+const _MCP_FALLBACK_MAX_LINE_BYTES: i64 = 67108864
+var _MCP_FALLBACK_LINE_TOO_LONG: i64 = 0
+
+fn _mcp_fallback_line_too_long_flag() -> i64:
+    _MCP_FALLBACK_LINE_TOO_LONG
+
+fn _mcp_fallback_set_line_too_long(flag: i64):
+    _MCP_FALLBACK_LINE_TOO_LONG = flag
+
+@allow(primitive_api)  # reason: Framing-error status predicate distinguishing oversized line from clean EOF
+pub fn mcp_fallback_line_too_long() -> bool:
+    _mcp_fallback_line_too_long_flag() == 1
 
 @allow(primitive_api)  # reason: Runtime predicate returns primitive bool across stdin transport boundary
 pub fn mcp_needs_stdin_fallback() -> bool:
     """True under the Rust seed interpreter or JIT where rt_stdin_read_*_text is absent."""
-    var is_fallback = false
-    unsafe(capabilities: [ffi]):
-        is_fallback = rt_is_interpreter_runtime() or rt_is_jit_runtime()
-    is_fallback
+    is_interpreter_runtime() or is_jit_runtime()
 
 @allow(primitive_api)  # reason: Line framing reader returns primitive text directly to MCP JSON-RPC loop
 pub fn mcp_fallback_read_line() -> text:
-    """Read one byte-delimited header or JSONL line ending in LF or EOF."""
+    """Read one byte-delimited header or JSONL line ending in LF or EOF, capped at 64 MiB + 1 byte."""
+    _mcp_fallback_set_line_too_long(0)
     var raw: [u8] = []
     while true:
-        var b: i64 = -1
-        unsafe(capabilities: [ffi]):
-            b = rt_stdin_read_byte()
+        val b = stdin_read_byte()
         if b < 0:
             break
         raw.push(b as u8)
         if b == 10:
             break
+        if raw.len() > _MCP_FALLBACK_MAX_LINE_BYTES:
+            _mcp_fallback_set_line_too_long(1)
+            return ""
     if raw.len() == 0:
         return ""
     match bytes_to_text_checked(raw):
@@ -45,14 +51,12 @@ pub fn mcp_fallback_read_line() -> text:
 @allow(primitive_api)  # reason: Content-Length reader takes primitive byte count and returns primitive text payload
 pub fn mcp_fallback_read_chars(count: i64) -> text:
     """Read up to `count` raw bytes for a Content-Length framed payload."""
-    if count <= 0:
+    if count <= 0 or count > _MCP_FALLBACK_MAX_LINE_BYTES:
         return ""
     var raw: [u8] = []
     var i: i64 = 0
     while i < count:
-        var b: i64 = -1
-        unsafe(capabilities: [ffi]):
-            b = rt_stdin_read_byte()
+        val b = stdin_read_byte()
         if b < 0:
             break
         raw.push(b as u8)

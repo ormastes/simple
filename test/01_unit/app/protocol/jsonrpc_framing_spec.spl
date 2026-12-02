@@ -223,3 +223,56 @@ describe "JSON-RPC Content-Length framing":
         val body = "{\"ok\":true}"
         val header = frame_encode(body).split("\r\n")[0]
         expect(frame_content_length_of(header)).to_equal(body.byte_len())
+
+    it "matches Content-Length headers case-insensitively":
+        # @req REQ-SSPEC-APP
+        step("matches lowercase and mixed-case Content-Length header names")
+        expect(frame_content_length_of("content-length: 42\r\n")).to_equal(42)
+        expect(frame_content_length_of("CONTENT-LENGTH: 15\r\n")).to_equal(15)
+        expect(frame_content_length_of("CoNtEnT-lEnGtH:7")).to_equal(7)
+
+    it "caps header scanning at FRAME_MAX_HEADER_LINES":
+        # @req REQ-SSPEC-APP
+        step("rejects a header block exceeding 64 lines")
+        var ok_lines: [text] = []
+        var i = 0
+        while i < FRAME_MAX_HEADER_LINES - 2:
+            ok_lines.push("X-Pad-" + str(i) + ": 1")
+            i = i + 1
+        ok_lines.push("Content-Length: 5")
+        ok_lines.push("")
+        expect(frame_scan_headers(ok_lines)).to_equal(5)
+
+        var too_many: [text] = []
+        i = 0
+        while i < FRAME_MAX_HEADER_LINES:
+            too_many.push("X-Pad-" + str(i) + ": 1")
+            i = i + 1
+        too_many.push("Content-Length: 5")
+        too_many.push("")
+        expect(frame_scan_headers(too_many)).to_equal(-1)
+
+    it "rejects JSONL lines exceeding the 64 MiB frame cap":
+        # @req REQ-SSPEC-APP
+        step("admits a normal JSONL line and rejects a line exceeding 64 MiB")
+        expect(frame_line_is_jsonl_payload("{\"jsonrpc\":\"2.0\",\"id\":1}")).to_equal(true)
+        expect(FRAME_MAX_CONTENT_LENGTH).to_equal(67108864)
+        var kb = "a"
+        var p = 0
+        while p < 10:
+            kb = kb + kb
+            p = p + 1
+        var mb_parts: [text] = []
+        p = 0
+        while p < 1024:
+            mb_parts.push(kb)
+            p = p + 1
+        val mb = mb_parts.join("")
+        var big_parts: [text] = []
+        p = 0
+        while p < 65:
+            big_parts.push(mb)
+            p = p + 1
+        val oversized = big_parts.join("")
+        expect(oversized.byte_len() > FRAME_MAX_CONTENT_LENGTH).to_equal(true)
+        expect(frame_line_is_jsonl_payload(oversized)).to_equal(false)

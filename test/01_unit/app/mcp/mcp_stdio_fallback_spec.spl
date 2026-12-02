@@ -10,24 +10,85 @@ so `bin/simple_mcp_server.cmd` works when no admitted native binary exists.
 
 use std.spec.{describe, it, expect, assert_true}
 use std.io_runtime.{read_file_text}
-use app.mcp.main_stdio_fallback.{mcp_needs_stdin_fallback, mcp_fallback_read_chars}
+use app.mcp.main_stdio_fallback.{mcp_needs_stdin_fallback, mcp_fallback_read_chars, mcp_fallback_line_too_long}
+use app.mcp.main.{
+    mcp_handle_message,
+    mcp_reset_lifecycle_state,
+    mcp_shutdown_requested,
+    mcp_exit_requested,
+    mcp_exit_code,
+    mcp_is_request_cancelled
+}
+
+fn _mcp_rpc(fields: text) -> text:
+    "{" + "\"jsonrpc\":\"2.0\"," + fields + "}"
 
 describe "MCP stdin interpreter fallback":
-    """Verifies runtime fallback detection, non-positive byte guards, and main.spl dispatch wiring."""
+    """Verifies runtime fallback detection, non-positive/oversized byte guards, and main.spl dispatch wiring."""
     it "detects interpreter/JIT fallback mode under the seed interpreter":
         """When executed under the Rust seed interpreter, fallback mode must be enabled."""
         assert_true(mcp_needs_stdin_fallback())
 
-    it "returns empty text for zero and negative byte counts":
-        """Zero and negative byte counts return an empty payload without reading stdin."""
+    it "returns empty text for zero, negative, and >64 MiB byte counts":
+        """Zero, negative, and oversized byte counts fail closed without reading stdin."""
         expect(mcp_fallback_read_chars(0)).to_equal("")
         expect(mcp_fallback_read_chars(-5)).to_equal("")
+        expect(mcp_fallback_read_chars(67108865)).to_equal("")
+        expect(mcp_fallback_line_too_long()).to_equal(false)
 
-    it "keeps native linear framing in main.spl while gating fallback on runtime kind":
-        """main.spl retains native linear stdin reads and gates interpreter/JIT fallback via mcp_needs_stdin_fallback()."""
+    it "keeps native linear framing via minimal_runtime_ops while gating fallback on runtime kind":
+        """main.spl and main_stdio_fallback.spl delegate through minimal_runtime_ops with zero direct rt_ externs."""
         val main_src = read_file_text("src/app/mcp/main.spl")
-        assert_true(main_src.contains("rt_stdin_read_line_text()"))
-        assert_true(main_src.contains("rt_stdin_read_chars_text(count)"))
+        val fallback_src = read_file_text("src/app/mcp/main_stdio_fallback.spl")
+        expect(main_src.contains("extern fn rt_")).to_equal(false)
+        expect(fallback_src.contains("extern fn rt_")).to_equal(false)
+        assert_true(main_src.contains("stdin_read_line_text()"))
+        assert_true(main_src.contains("stdin_read_chars_text(count)"))
         assert_true(main_src.contains("mcp_needs_stdin_fallback()"))
         assert_true(main_src.contains("mcp_fallback_read_line()"))
         assert_true(main_src.contains("mcp_fallback_read_chars(count)"))
+        assert_true(fallback_src.contains("_MCP_FALLBACK_MAX_LINE_BYTES"))
+
+describe "MCP shutdown, exit, notifications, and cancellation":
+    it "acknowledges shutdown, rejects post-shutdown requests, and sets exit code 0 on exit":
+        mcp_reset_lifecycle_state()
+        expect(mcp_shutdown_requested()).to_equal(false)
+        val shutdown_reply = mcp_handle_message(_mcp_rpc("\"id\":1,\"method\":\"shutdown\""))
+        expect(shutdown_reply).to_contain("\"id\":1")
+        expect(shutdown_reply).to_contain("\"result\":null")
+        expect(mcp_shutdown_requested()).to_equal(true)
+        val after = mcp_handle_message(_mcp_rpc("\"id\":2,\"method\":\"ping\""))
+        expect(after).to_contain("\"code\":-32600")
+        val exit_reply = mcp_handle_message(_mcp_rpc("\"method\":\"exit\""))
+        expect(exit_reply).to_equal("")
+        expect(mcp_exit_requested()).to_equal(true)
+        expect(mcp_exit_code()).to_equal(0)
+        mcp_reset_lifecycle_state()
+
+    it "reports exit code 1 on exit notification without prior shutdown":
+        mcp_reset_lifecycle_state()
+        val exit_reply = mcp_handle_message(_mcp_rpc("\"method\":\"exit\""))
+        expect(exit_reply).to_equal("")
+        expect(mcp_exit_requested()).to_equal(true)
+        expect(mcp_exit_code()).to_equal(1)
+        mcp_reset_lifecycle_state()
+
+    it "ignores notifications for side-effecting methods when id is absent":
+        mcp_reset_lifecycle_state()
+        expect(mcp_handle_message(_mcp_rpc("\"method\":\"logging/setLevel\",\"params\":{\"level\":\"debug\"}"))).to_equal("")
+        expect(mcp_handle_message(_mcp_rpc("\"method\":\"tools/list\",\"params\":{}"))).to_equal("")
+        expect(mcp_handle_message(_mcp_rpc("\"method\":\"tools/call\",\"params\":{\"name\":\"no_such_tool\",\"arguments\":{}}"))).to_equal("")
+        val level_check = mcp_handle_message(_mcp_rpc("\"id\":3,\"method\":\"logging/setLevel\",\"params\":{}"))
+        expect(level_check).to_contain("\"level\":\"info\"")
+        mcp_reset_lifecycle_state()
+
+    it "records notifications/cancelled requestId and rejects matching queued request":
+        mcp_reset_lifecycle_state()
+        val cancel_notif = _mcp_rpc("\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"req-99\",\"reason\":\"client aborted\"}")
+        expect(mcp_handle_message(cancel_notif)).to_equal("")
+        expect(mcp_is_request_cancelled("\"req-99\"")).to_equal(true)
+        val rejected = mcp_handle_message(_mcp_rpc("\"id\":\"req-99\",\"method\":\"ping\""))
+        expect(rejected).to_contain("\"id\":\"req-99\"")
+        expect(rejected).to_contain("\"code\":-32800")
+        expect(mcp_is_request_cancelled("\"req-99\"")).to_equal(false)
+        mcp_reset_lifecycle_state()
