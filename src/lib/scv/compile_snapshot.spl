@@ -276,25 +276,49 @@ fn scv_compile_snapshot_open_expected_v1(
         return scv_compile_snapshot_invalid_v1("snapshot-open-scratch-end-failed")
     opened
 
+struct ScvCompileSnapshotOpenedRowsV1:
+    snapshot: ScvCompileSnapshotV1
+    rows: [text]
+
+fn scv_compile_snapshot_inventory_rows_error_v1(rows: [text]) -> text:
+    for row_value in rows:
+        val row: text = row_value
+        val fields: [text] = row.split("|")
+        if (fields.len() != 3 or not scv_worktree_path_safe(fields[0]) or
+                not fields[1].starts_with("sha256_") or
+                fields[1].len() != 71 or
+                (fields[2].to_i64() ?? -1) < 0):
+            return "snapshot-open-inventory-row-invalid"
+    ""
+
 fn scv_compile_snapshot_open_unscoped_v1(
     root: text, snapshot_root: text, revision_id: text, commit_id: text,
     tree_id: text, inventory_digest: text, expected_inventory: (text, i64)?
 ) -> ScvCompileSnapshotV1:
+    scv_compile_snapshot_open_unscoped_with_rows_v1(
+        root, snapshot_root, revision_id, commit_id, tree_id, inventory_digest,
+        expected_inventory, false).snapshot
+
+fn scv_compile_snapshot_open_unscoped_with_rows_v1(
+    root: text, snapshot_root: text, revision_id: text, commit_id: text,
+    tree_id: text, inventory_digest: text, expected_inventory: (text, i64)?,
+    collect_rows: bool
+) -> ScvCompileSnapshotOpenedRowsV1:
     val canonical_root = path_absolute(root).replace("\\", "/")
     val canonical_snapshot = path_absolute(snapshot_root).replace("\\", "/")
     if canonical_root == "" or canonical_snapshot == "":
-        return scv_compile_snapshot_invalid_v1("snapshot-open-path-invalid")
+        return ScvCompileSnapshotOpenedRowsV1(scv_compile_snapshot_invalid_v1("snapshot-open-path-invalid"), [])
     val relative = scv_rel_path(canonical_root, canonical_snapshot)
     if (not canonical_snapshot.starts_with(canonical_root + "/") or
             not (relative.starts_with("build/scv/snapshots/") or
                 relative.starts_with(".simple/scv/snapshots/")) or
             not canonical_snapshot.ends_with("/" + revision_id)):
-        return scv_compile_snapshot_invalid_v1("snapshot-open-not-owned")
+        return ScvCompileSnapshotOpenedRowsV1(scv_compile_snapshot_invalid_v1("snapshot-open-not-owned"), [])
     val provenance_path = canonical_snapshot + "/SCV_COMPILE_SNAPSHOT"
     val provenance = scv_compile_snapshot_read_text_v1(provenance_path)
     val lines = provenance.split("\n")
     if lines.len() != 6 or not lines[5].starts_with("count="):
-        return scv_compile_snapshot_invalid_v1("snapshot-open-provenance-invalid")
+        return ScvCompileSnapshotOpenedRowsV1(scv_compile_snapshot_invalid_v1("snapshot-open-provenance-invalid"), [])
     val inventory_count = lines[5].substring(6).to_i64() ?? -1
     val expected_provenance = scv_compile_snapshot_provenance_for_revision_v1(
         revision_id, commit_id, tree_id, inventory_digest, inventory_count)
@@ -303,17 +327,30 @@ fn scv_compile_snapshot_open_unscoped_v1(
     else:
         provenance == expected_provenance
     if inventory_count < 0 or not provenance_matches:
-        return scv_compile_snapshot_invalid_v1("snapshot-open-provenance-mismatch")
+        return ScvCompileSnapshotOpenedRowsV1(scv_compile_snapshot_invalid_v1("snapshot-open-provenance-mismatch"), [])
     val inventory = scv_compile_snapshot_read_text_v1(
         canonical_snapshot + "/SCV_COMPILE_INVENTORY")
-    val inventory_error = scv_compile_snapshot_manifest_error_v1(
-        inventory, inventory_digest, inventory_count, expected_inventory)
-    if inventory_error != "":
-        return scv_compile_snapshot_invalid_v1(inventory_error)
+    var rows: [text] = []
+    if val expected = expected_inventory:
+        if inventory != expected.0:
+            return ScvCompileSnapshotOpenedRowsV1(scv_compile_snapshot_invalid_v1("snapshot-open-inventory-mismatch"), [])
+        if inventory_count != expected.1:
+            return ScvCompileSnapshotOpenedRowsV1(scv_compile_snapshot_invalid_v1("snapshot-open-count-mismatch"), [])
+        if collect_rows and inventory != "":
+            rows = inventory.split("\n")
+    else:
+        if sha256_text(inventory) != inventory_digest:
+            return ScvCompileSnapshotOpenedRowsV1(scv_compile_snapshot_invalid_v1("snapshot-open-inventory-mismatch"), [])
+        rows = if inventory == "": [] else: inventory.split("\n")
+        if rows.len() != inventory_count:
+            return ScvCompileSnapshotOpenedRowsV1(scv_compile_snapshot_invalid_v1("snapshot-open-count-mismatch"), [])
+        val rows_error = scv_compile_snapshot_inventory_rows_error_v1(rows)
+        if rows_error != "":
+            return ScvCompileSnapshotOpenedRowsV1(scv_compile_snapshot_invalid_v1(rows_error), [])
     val cache_root = compile_source_inventory_snapshot_cache_root_v1(
         canonical_root, canonical_snapshot, revision_id)
     if cache_root == "":
-        return scv_compile_snapshot_invalid_v1("snapshot-open-owner-invalid")
+        return ScvCompileSnapshotOpenedRowsV1(scv_compile_snapshot_invalid_v1("snapshot-open-owner-invalid"), [])
     val receipt_path = scv_compile_snapshot_receipt_path_v1(cache_root, canonical_snapshot, revision_id)
     val receipt = scv_compile_snapshot_read_text_v1(receipt_path)
     val expected_receipt = scv_compile_snapshot_receipt_v1(provenance, revision_id)
@@ -322,8 +359,8 @@ fn scv_compile_snapshot_open_unscoped_v1(
     else:
         receipt == expected_receipt
     if not receipt_matches:
-        return scv_compile_snapshot_invalid_v1("snapshot-open-receipt-mismatch")
-    ScvCompileSnapshotV1(
+        return ScvCompileSnapshotOpenedRowsV1(scv_compile_snapshot_invalid_v1("snapshot-open-receipt-mismatch"), [])
+    val snapshot = ScvCompileSnapshotV1(
         valid: true,
         reason: "ok",
         revision_id: revision_id,
@@ -335,6 +372,7 @@ fn scv_compile_snapshot_open_unscoped_v1(
         provenance_path: provenance_path,
         receipt_path: receipt_path,
         source_drifted: false)
+    ScvCompileSnapshotOpenedRowsV1(snapshot, if collect_rows: rows else: [])
 
 fn scv_compile_snapshot_manifest_error_v1(
     inventory: text, digest: text, count: i64, expected_inventory: (text, i64)?
@@ -348,15 +386,7 @@ fn scv_compile_snapshot_manifest_error_v1(
     if sha256_text(inventory) != digest: return "snapshot-open-inventory-mismatch"
     val rows = if inventory == "": [] else: inventory.split("\n")
     if rows.len() != count: return "snapshot-open-count-mismatch"
-    for row_value in rows:
-        val row: text = row_value
-        val fields: [text] = row.split("|")
-        if (fields.len() != 3 or not scv_worktree_path_safe(fields[0]) or
-                not fields[1].starts_with("sha256_") or
-                fields[1].len() != 71 or
-                (fields[2].to_i64() ?? -1) < 0):
-            return "snapshot-open-inventory-row-invalid"
-    ""
+    scv_compile_snapshot_inventory_rows_error_v1(rows)
 
 fn scv_compile_snapshot_publish_staged_chunk_v1(
     staged_path: text, final_path: text, digest: text
@@ -595,22 +625,39 @@ fn scv_compile_snapshot_reuse_none_v1() -> ScvCompileSnapshotReuseV1:
 # Both row lists come from identity-ordered inventories; the merge only
 # advances past rows that sort before the planned identity and reuses a row
 # only on exact equality, so an unexpected order costs reuse, never safety.
-fn scv_compile_snapshot_reuse_marks_v1(
-    planned_rows: [text], published_rows: [text]
+fn scv_compile_snapshot_reuse_identities_v1(rows: [text]) -> [text]:
+    var identities: [text] = []
+    for row in rows:
+        identities = identities.push(row.split("|")[0])
+    identities
+
+fn scv_compile_snapshot_reuse_marks_with_identities_v1(
+    planned_rows: [text], planned_identities: [text], published_rows: [text]
 ) -> [bool]:
     var marks: [bool] = []
     var cursor = 0
-    for row in planned_rows:
-        val identity = row.split("|")[0]
-        while (cursor < published_rows.len() and
-                compile_source_inventory_identity_cmp_v1(
-                    published_rows[cursor].split("|")[0], identity) < 0):
+    var index = 0
+    while index < planned_rows.len():
+        val identity = planned_identities[index]
+        while cursor < published_rows.len():
+            if compile_source_inventory_identity_cmp_v1(published_rows[cursor].split("|")[0], identity) >= 0:
+                break
             cursor = cursor + 1
-        marks = marks.push(cursor < published_rows.len() and published_rows[cursor] == row)
+        val hit = if cursor < published_rows.len(): published_rows[cursor] == planned_rows[index] else: false
+        marks = marks.push(hit)
+        index = index + 1
     marks
 
-fn scv_compile_snapshot_reuse_candidate_v1(
-    canonical_root: text, cache_root: text, name: text, planned_rows: [text]
+fn scv_compile_snapshot_reuse_marks_v1(
+    planned_rows: [text], published_rows: [text]
+) -> [bool]:
+    val planned_identities = scv_compile_snapshot_reuse_identities_v1(planned_rows)
+    scv_compile_snapshot_reuse_marks_with_identities_v1(
+        planned_rows, planned_identities, published_rows)
+
+fn scv_compile_snapshot_reuse_candidate_unscoped_v1(
+    canonical_root: text, cache_root: text, name: text,
+    planned_rows: [text], planned_identities: [text], best_hits: i64
 ) -> ScvCompileSnapshotReuseV1:
     if not scv_compile_snapshot_revision_supported_v1(name):
         return scv_compile_snapshot_reuse_none_v1()
@@ -619,38 +666,71 @@ fn scv_compile_snapshot_reuse_candidate_v1(
         "{snapshot_root}/SCV_COMPILE_SNAPSHOT").split("\n")
     if (lines.len() != 6 or not lines[1].starts_with("revision=") or
             not lines[2].starts_with("commit=") or not lines[3].starts_with("tree=") or
-            not lines[4].starts_with("inventory=")):
+            not lines[4].starts_with("inventory=") or not lines[5].starts_with("count=")):
         return scv_compile_snapshot_reuse_none_v1()
-    # open_v1 re-validates provenance, inventory digest, rows and receipt.
-    val opened = scv_compile_snapshot_open_v1(
+    val candidate_count = lines[5].substring(6).to_i64() ?? -1
+    if candidate_count <= best_hits:
+        return scv_compile_snapshot_reuse_none_v1()
+    # open_unscoped_with_rows_v1 validates provenance, SHA-256 inventory digest,
+    # row shapes, and receipt once, returning the already-split published_rows.
+    val opened = scv_compile_snapshot_open_unscoped_with_rows_v1(
         canonical_root, snapshot_root, lines[1].substring(9), lines[2].substring(7),
-        lines[3].substring(5), lines[4].substring(10))
-    if not opened.valid or opened.revision_id != name:
+        lines[3].substring(5), lines[4].substring(10), None, true)
+    if not opened.snapshot.valid or opened.snapshot.revision_id != name:
         return scv_compile_snapshot_reuse_none_v1()
-    val inventory = scv_compile_snapshot_read_text_v1("{snapshot_root}/SCV_COMPILE_INVENTORY")
-    val published_rows: [text] = if inventory == "": [] else: inventory.split("\n")
-    val marks = scv_compile_snapshot_reuse_marks_v1(planned_rows, published_rows)
+    val marks = scv_compile_snapshot_reuse_marks_with_identities_v1(
+        planned_rows, planned_identities, opened.rows)
     var hits = 0
     for mark in marks:
         if mark: hits = hits + 1
-    if hits == 0:
+    if hits <= best_hits:
         return scv_compile_snapshot_reuse_none_v1()
-    ScvCompileSnapshotReuseV1(opened.snapshot_root, marks, hits)
+    ScvCompileSnapshotReuseV1(opened.snapshot.snapshot_root, marks, hits)
+
+fn scv_compile_snapshot_reuse_candidate_v1(
+    canonical_root: text, cache_root: text, name: text,
+    planned_rows: [text], planned_identities: [text], best_hits: i64
+) -> ScvCompileSnapshotReuseV1:
+    if transient_array_scope_state_v1() != 0:
+        return scv_compile_snapshot_reuse_candidate_unscoped_v1(
+            canonical_root, cache_root, name, planned_rows, planned_identities, best_hits)
+    val _platform_is_windows = host_is_windows_host()
+    if not transient_scope_begin():
+        return scv_compile_snapshot_reuse_candidate_unscoped_v1(
+            canonical_root, cache_root, name, planned_rows, planned_identities, best_hits)
+    val candidate = scv_compile_snapshot_reuse_candidate_unscoped_v1(
+        canonical_root, cache_root, name, planned_rows, planned_identities, best_hits)
+    val state = transient_array_scope_state_v1()
+    if state != 1:
+        if state == 2:
+            val _ended = transient_scope_end()
+        return scv_compile_snapshot_reuse_none_v1()
+    if not transient_scope_pause():
+        val _ended = transient_scope_end()
+        return scv_compile_snapshot_reuse_none_v1()
+    val retained = transient_promote(candidate)
+    val ended = transient_scope_end()
+    if not retained or not ended:
+        return scv_compile_snapshot_reuse_none_v1()
+    candidate
 
 fn scv_compile_snapshot_reuse_select_v1(
     canonical_root: text, cache_root: text, planned_rows: [text]
 ) -> ScvCompileSnapshotReuseV1:
     val snapshots_root = "{cache_root}/snapshots"
-    if not dir_exists(snapshots_root):
+    if not dir_exists(snapshots_root) or planned_rows.len() == 0:
         return scv_compile_snapshot_reuse_none_v1()
+    val planned_identities = scv_compile_snapshot_reuse_identities_v1(planned_rows)
     var best = scv_compile_snapshot_reuse_none_v1()
     for name in dir_list_or_empty(snapshots_root):
         if name.starts_with("."):
             continue
         val candidate = scv_compile_snapshot_reuse_candidate_v1(
-            canonical_root, cache_root, name, planned_rows)
+            canonical_root, cache_root, name, planned_rows, planned_identities, best.hits)
         if candidate.hits > best.hits:
             best = candidate
+            if best.hits >= planned_rows.len():
+                break
     best
 
 # A miss is never a failure: the caller takes the full, verified path, which
