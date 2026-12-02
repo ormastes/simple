@@ -13,15 +13,17 @@ use std.nogc_sync_mut.js.engine.interpreter_exec.*
 # Run `source` with the bytecode tier on or off; returns
 # "<functions compiled>|<global r>".
 fn run_tier(source: text, bytecode: bool) -> text:
-    run_tier_impl(source, bytecode, 0, false)
+    run_tier_impl(source, bytecode, 0, false, false)
 
 # The same with a step budget (`budget` > 0), for scripts that never end.
 fn run_tier_budget(source: text, bytecode: bool, budget: i64) -> text:
-    run_tier_impl(source, bytecode, budget, false)
+    run_tier_impl(source, bytecode, budget, false, false)
 
-fn run_tier_impl(source: text, bytecode: bool, budget: i64, with_window: bool) -> text:
+fn run_tier_impl(source: text, bytecode: bool, budget: i64, with_window: bool, with_globals: bool) -> text:
     val logger = JsLogger.new("js-bytecode-tier-spec", LogLevel.Error)
     var interpreter = JsInterpreter.new(logger)
+    if with_globals:
+        interpreter.setup_globals()
     var cache = interpreter.bytecode
     cache.enabled = bytecode
     interpreter.bytecode = cache
@@ -56,9 +58,14 @@ fn compare_tiers(walked: text, compiled: text) -> text:
 fn both(source: text) -> text:
     compare_tiers(run_tier(source, false), run_tier(source, true))
 
+# Both tiers with the host builtins installed (`setup_globals`), as a
+# JsRuntime page has them: `JSON` and `Math` are real namespace objects.
+fn both_with_globals(source: text) -> text:
+    compare_tiers(run_tier_impl(source, false, 0, false, true), run_tier_impl(source, true, 0, false, true))
+
 # Both tiers with a sloppy-mode host window attached.
 fn both_with_window(source: text) -> text:
-    compare_tiers(run_tier_impl(source, false, 0, true), run_tier_impl(source, true, 0, true))
+    compare_tiers(run_tier_impl(source, false, 0, true, false), run_tier_impl(source, true, 0, true, false))
 
 describe "JS bytecode tier":
     it "compiles nothing when the tier is off":
@@ -180,3 +187,23 @@ describe "JS bytecode tier":
         expect(both(r"var o = { m: function() { return 1; } }; var p = { m: function() { return 2; } }; function f() { return o.m((o = p, 0)); } var r = f();")).to_equal("2|1")
         expect(both(r"var o = { m: function() { return 1; } }; var p = { m: function() { return 2; } }; function sw() { o = p; return 0; } function f() { return o.m(sw()); } var r = f();")).to_equal("4|1")
         expect(both(r"function f() { return JSON.stringify({ a: 1 }) + ':' + Object.keys({ a: 1 }).join(',') + ':' + JSON.stringify([1, 2]); } var r = f();")).to_equal("1|{" + "\"a\":1}:a:[1,2]")
+
+    it "dispatches builtin namespace methods through a register-held receiver":
+        val js_stringify_impure = r"function g() { return { a: 1 }; } function f() { return JSON.stringify(g()); } var r = f();"
+        val obj_keys_impure = r"function g() { return { a: 1, b: 2 }; } function f() { return Object.keys(g()).join(','); } var r = f();"
+        val math_max_impure = r"function g() { return 5; } function f() { return Math.max(g(), 1); } var r = f();"
+        val json_alias_global = r"var J = JSON; function f() { return J.stringify({ a: 1 }) + ':' + J.parse('[1,2]').length; } var r = f();"
+        val json_alias_local = r"function f() { var J = JSON; return J.stringify({ a: 1 }); } var r = f();"
+        val object_alias = r"function f() { var O = Object; return O.keys({ a: 1, b: 2 }).join(','); } var r = f();"
+        expect(both(js_stringify_impure)).to_equal("2|{" + "\"a\":1}")
+        expect(both_with_globals(js_stringify_impure)).to_equal("2|{" + "\"a\":1}")
+        expect(both(obj_keys_impure)).to_equal("2|a,b")
+        expect(both_with_globals(obj_keys_impure)).to_equal("2|a,b")
+        expect(both(math_max_impure)).to_equal("2|5")
+        expect(both_with_globals(math_max_impure)).to_equal("2|5")
+        expect(both(json_alias_global)).to_equal("1|{" + "\"a\":1}:2")
+        expect(both_with_globals(json_alias_global)).to_equal("1|{" + "\"a\":1}:2")
+        expect(both(json_alias_local)).to_equal("1|{" + "\"a\":1}")
+        expect(both_with_globals(json_alias_local)).to_equal("1|{" + "\"a\":1}")
+        expect(both(object_alias)).to_equal("1|a,b")
+        expect(both_with_globals(object_alias)).to_equal("1|a,b")

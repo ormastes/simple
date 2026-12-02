@@ -753,8 +753,26 @@ before the arguments (`o.m((o = p, 0))` must call the old `o.m`). #13720 made
 that gate, but `_bc_expr_pure` rejected object and array literals, so
 `JSON.stringify({ a: 1 })` fell to the register path and returned undefined.
 `_bc_expr_pure` now accepts arrays and plain `key: value` object literals of pure
-elements (not spread, computed keys, accessors, `__proto__`). Open, engine-level:
-a register-held builtin namespace receiver loses its native dispatch, so
-`JSON.stringify(g())` (impure argument) still returns undefined on the bytecode
-tier; the walker is right. The seed `f43f68c218e` lacks `rt_jit_sandbox_create`, so
+elements (not spread, computed keys, accessors, `__proto__`). The seed `f43f68c218e` lacks `rt_jit_sandbox_create`, so
 5 other cases of `js_bytecode_tier_spec` fail there for that reason alone.
+
+## 2026-12-03 — FIXED: register-held builtin namespace receivers
+
+Was open after #13834: `JSON.stringify(g())`, `Object.keys(g())` (impure
+argument) returned undefined on the bytecode tier, because `CALLM` with a
+register receiver calls `eval_call(Member(Literal(recv)))` and the `JSON` /
+`Object` branches of `eval_call` match the receiver's identifier NAME. The fix
+makes the namespace values dispatch themselves, so the `pure_args` guard and
+receiver-before-arguments order are untouched:
+- `Math` / `JSON` are namespace objects built by `_js_builtin_namespace`
+  (interpreter_object.spl), used by `setup_globals` and created on first read
+  in a bare interpreter (they read undefined before). JSON's `parse` /
+  `stringify` are `NATIVE_STATIC_METHOD` stubs that re-enter the call-site
+  implementation; the old natives -30 / -31 (no parse handler, stringify was
+  `js_to_string`, giving `[object Object]`) are no longer installed.
+- `_member_call_fallback` runs a call-site static (`_is_call_site_static`) on a
+  held constructor value (`var O = Object; O.keys(x)`) through
+  `_invoke_static_method`, as the `Object.keys` value stub already did.
+Aliases (`var J = JSON; J.stringify(..)`) now work on both tiers too. Pinned by
+`js_bytecode_tier_spec` "dispatches builtin namespace methods through a
+register-held receiver" (bare and `setup_globals` harnesses).
