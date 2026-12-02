@@ -293,8 +293,8 @@ pub struct ChromeCompareReport:
 ## 3. TLS >= 1.2, `BrowserSecurityBadge` & `401` State Machine (`net/tls.spl` + `https_credential_guard.spl`)
 
 1. **`net/tls.spl` Surgical Fixes:**
-   - Update `TlsManager._handshake_target` (`tls.spl:116`) and `fetch.spl:661` (`default_tls_config`) to admit `TlsVersion.Tls12` and `TlsVersion.Tls13` (`min_version == TlsVersion.Tls12` or `Tls13`), while hard-rejecting `TLSv1.0`, `TLSv1.1`, `SSLv3`, and unknown protocols in `validated_negotiated_tls_version` (`tls.spl:170-177`).
-   - Query `rt_tls_is_handshake_complete(handle)`, `rt_tls_get_protocol_version(handle)`, and `rt_tls_get_cipher_suite(handle)` (`tls_sffi.spl:58-65`); reject if `handshake_complete != true`, close socket handle before returning `Err`, and populate real `cipher_suite` on `TlsConnection`.
+   - Update `TlsManager._handshake_target` (`tls.spl`) and `fetch.spl:661` (`default_tls_config`) to admit `TlsVersion.Tls12` and `TlsVersion.Tls13` (`min_version == TlsVersion.Tls12` or `Tls13`), while hard-rejecting `TLSv1.0`, `TLSv1.1`, `SSLv3`, and unknown protocols in `validated_negotiated_tls_version` (`tls.spl`).
+   - Query `browser_tls_protocol(handle)` (`rt_tls_get_protocol_version`) after `browser_tls_connect*` enforces `SSL_connect == 1`, `X509_V_OK`, and peer certificate presence; reject nil/empty or `< TLS 1.2` metadata, close socket handle before returning `Err`, and derive verified `cipher_suite` via `default_cipher(actual_version)` / `classify_tls_cipher_suite`.
    - Classify errors into `TlsFailureKind` (`UntrustedIssuer`, `HostnameMismatch`, `ExpiredOrNotYetValid`, `WeakProtocolVersion`, `ChainInvalid`, `HandshakeTimeout`, `ConnectError`) before returning to `https_credential_guard.spl`.
 2. **Badge & Interstitial State Machine:**
    - `https://` + `verified == true` + `protocol in {"TLSv1.2", "TLSv1.3"}` -> `BrowserSecurityBadge.VerifiedHttps`.

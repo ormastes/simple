@@ -34,6 +34,7 @@ pub val BROWSER_PAGE_HOME_URL: text = "simple://home"
 
 pub enum BrowserPageLoadStatus:
     Loaded
+    Redirect
     Unauthorized
     HttpError
     NetworkError
@@ -71,6 +72,139 @@ pub fn browser_scheme_denial_reason(url: text) -> text:
 fn _is_redirect_status(status: i64) -> bool:
     status == 301 or status == 302 or status == 303 or status == 307 or status == 308
 
+fn _fetch_single_hop_page(engine: FetchEngine, cur_url: text, cur_method: text, cur_headers: text) -> BrowserPageLoadResult:
+    if cur_url == BROWSER_PAGE_HOME_URL or not browser_url_scheme_allowed(cur_url):
+        val err_msg = if cur_url == BROWSER_PAGE_HOME_URL:
+            "home page is rendered from built-in markup, not fetched"
+        else:
+            browser_scheme_denial_reason(cur_url)
+        return BrowserPageLoadResult(
+            status: BrowserPageLoadStatus.Blocked,
+            http_status_code: "0",
+            final_url: cur_url,
+            headers: "",
+            body: "",
+            error: err_msg
+        )
+    val parsed = match Url.parse(cur_url):
+        Some(u): u
+        None:
+            return BrowserPageLoadResult(
+                status: BrowserPageLoadStatus.NetworkError,
+                http_status_code: "0",
+                final_url: cur_url,
+                headers: "",
+                body: "",
+                error: "URL failed to parse"
+            )
+    val response = match engine.fetch_single_hop(FetchRequest(
+        method: cur_method,
+        url: parsed,
+        headers: cur_headers,
+        body: [],
+        mode: RequestMode.Navigate,
+        credentials: "same-origin"
+    )):
+        Ok(r): r
+        Err(e):
+            return BrowserPageLoadResult(
+                status: BrowserPageLoadStatus.NetworkError,
+                http_status_code: "0",
+                final_url: cur_url,
+                headers: "",
+                body: "",
+                error: "fetch failed: {e.message}"
+            )
+    if _is_redirect_status(response.status):
+        val loc_opt = engine.get_header(response.headers, "location")
+        if loc_opt.is_none():
+            return BrowserPageLoadResult(
+                status: BrowserPageLoadStatus.HttpError,
+                http_status_code: "{response.status}",
+                final_url: cur_url,
+                headers: response.headers,
+                body: "",
+                error: "HTTP status {response.status} missing Location"
+            )
+        val next_parsed_opt = resolve_fetch_redirect_url(parsed, loc_opt.unwrap())
+        if next_parsed_opt.is_none():
+            return BrowserPageLoadResult(
+                status: BrowserPageLoadStatus.Blocked,
+                http_status_code: "{response.status}",
+                final_url: cur_url,
+                headers: response.headers,
+                body: "",
+                error: "Unparseable redirect Location"
+            )
+        val next_url_text = next_parsed_opt.unwrap().to_text()
+        if next_url_text == BROWSER_PAGE_HOME_URL or not browser_url_scheme_allowed(next_url_text):
+            val redir_err = if next_url_text == BROWSER_PAGE_HOME_URL:
+                "Redirect to built-in home page is not allowed"
+            else:
+                browser_scheme_denial_reason(next_url_text)
+            return BrowserPageLoadResult(
+                status: BrowserPageLoadStatus.Blocked,
+                http_status_code: "{response.status}",
+                final_url: next_url_text,
+                headers: response.headers,
+                body: "",
+                error: redir_err
+            )
+        val redir = sanitize_redirect_headers(cur_url, next_url_text, cur_headers, [])
+        if redir.downgrade_status == RedirectDowngradeStatus.BlockedHttpsToHttpDowngrade:
+            return BrowserPageLoadResult(
+                status: BrowserPageLoadStatus.Blocked,
+                http_status_code: "{response.status}",
+                final_url: next_url_text,
+                headers: response.headers,
+                body: "",
+                error: redir.reason
+            )
+        return BrowserPageLoadResult(
+            status: BrowserPageLoadStatus.Redirect,
+            http_status_code: "{response.status}",
+            final_url: next_url_text,
+            headers: response.headers,
+            body: "",
+            error: ""
+        )
+    if response.status == 401:
+        return BrowserPageLoadResult(
+            status: BrowserPageLoadStatus.Unauthorized,
+            http_status_code: "401",
+            final_url: cur_url,
+            headers: response.headers,
+            body: "",
+            error: "HTTP status 401"
+        )
+    if response.status < 200 or response.status >= 400:
+        return BrowserPageLoadResult(
+            status: BrowserPageLoadStatus.HttpError,
+            http_status_code: "{response.status}",
+            final_url: cur_url,
+            headers: response.headers,
+            body: "",
+            error: "HTTP status {response.status}"
+        )
+    val body = response.body_text()
+    if body.trim().len() == 0:
+        return BrowserPageLoadResult(
+            status: BrowserPageLoadStatus.HttpError,
+            http_status_code: "{response.status}",
+            final_url: cur_url,
+            headers: response.headers,
+            body: "",
+            error: "empty response body"
+        )
+    BrowserPageLoadResult(
+        status: BrowserPageLoadStatus.Loaded,
+        http_status_code: "{response.status}",
+        final_url: cur_url,
+        headers: response.headers,
+        body: body,
+        error: ""
+    )
+
 fn _fetch_page_with_redirects(url: text, request_headers: text) -> BrowserPageLoadResult:
     var cur_url = url
     var cur_headers = request_headers
@@ -78,127 +212,19 @@ fn _fetch_page_with_redirects(url: text, request_headers: text) -> BrowserPageLo
     var engine = FetchEngine.new(Logger.new("browser-app", BrowserLogLevel.Error))
     var hop: i64 = 0
     while hop <= 5:
-        if not browser_url_scheme_allowed(cur_url):
-            return BrowserPageLoadResult(
-                status: BrowserPageLoadStatus.Blocked,
-                http_status_code: "0",
-                final_url: cur_url,
-                headers: "",
-                body: "",
-                error: browser_scheme_denial_reason(cur_url)
-            )
-        val parsed = match Url.parse(cur_url):
-            Some(u): u
-            None:
-                return BrowserPageLoadResult(
-                    status: BrowserPageLoadStatus.NetworkError,
-                    http_status_code: "0",
-                    final_url: cur_url,
-                    headers: "",
-                    body: "",
-                    error: "URL failed to parse"
-                )
-        val response = match engine.fetch_single_hop(FetchRequest(
-            method: cur_method,
-            url: parsed,
-            headers: cur_headers,
-            body: [],
-            mode: RequestMode.Navigate,
-            credentials: "same-origin"
-        )):
-            Ok(r): r
-            Err(e):
-                return BrowserPageLoadResult(
-                    status: BrowserPageLoadStatus.NetworkError,
-                    http_status_code: "0",
-                    final_url: cur_url,
-                    headers: "",
-                    body: "",
-                    error: "fetch failed: {e.message}"
-                )
-        if _is_redirect_status(response.status):
-            val loc_opt = engine.get_header(response.headers, "location")
-            if loc_opt.is_none():
-                return BrowserPageLoadResult(
-                    status: BrowserPageLoadStatus.HttpError,
-                    http_status_code: "{response.status}",
-                    final_url: cur_url,
-                    headers: response.headers,
-                    body: "",
-                    error: "HTTP status {response.status} missing Location"
-                )
-            val next_parsed_opt = resolve_fetch_redirect_url(parsed, loc_opt.unwrap())
-            if next_parsed_opt.is_none():
-                return BrowserPageLoadResult(
-                    status: BrowserPageLoadStatus.Blocked,
-                    http_status_code: "{response.status}",
-                    final_url: cur_url,
-                    headers: response.headers,
-                    body: "",
-                    error: "Unparseable redirect Location"
-                )
-            val next_url_text = next_parsed_opt.unwrap().to_text()
-            if not browser_url_scheme_allowed(next_url_text):
-                return BrowserPageLoadResult(
-                    status: BrowserPageLoadStatus.Blocked,
-                    http_status_code: "{response.status}",
-                    final_url: next_url_text,
-                    headers: response.headers,
-                    body: "",
-                    error: browser_scheme_denial_reason(next_url_text)
-                )
-            val redir = sanitize_redirect_headers(cur_url, next_url_text, cur_headers, [])
-            if redir.downgrade_status == RedirectDowngradeStatus.BlockedHttpsToHttpDowngrade:
-                return BrowserPageLoadResult(
-                    status: BrowserPageLoadStatus.Blocked,
-                    http_status_code: "{response.status}",
-                    final_url: next_url_text,
-                    headers: response.headers,
-                    body: "",
-                    error: redir.reason
-                )
-            if response.status == 303 or ((response.status == 301 or response.status == 302) and cur_method == "POST"):
-                cur_method = "GET"
-            cur_url = next_url_text
-            cur_headers = redir.allowed_headers
-            hop = hop + 1
-            continue
-        if response.status == 401:
-            return BrowserPageLoadResult(
-                status: BrowserPageLoadStatus.Unauthorized,
-                http_status_code: "401",
-                final_url: cur_url,
-                headers: response.headers,
-                body: "",
-                error: "HTTP status 401"
-            )
-        if response.status < 200 or response.status >= 400:
-            return BrowserPageLoadResult(
-                status: BrowserPageLoadStatus.HttpError,
-                http_status_code: "{response.status}",
-                final_url: cur_url,
-                headers: response.headers,
-                body: "",
-                error: "HTTP status {response.status}"
-            )
-        val body = response.body_text()
-        if body.trim().len() == 0:
-            return BrowserPageLoadResult(
-                status: BrowserPageLoadStatus.HttpError,
-                http_status_code: "{response.status}",
-                final_url: cur_url,
-                headers: response.headers,
-                body: "",
-                error: "empty response body"
-            )
-        return BrowserPageLoadResult(
-            status: BrowserPageLoadStatus.Loaded,
-            http_status_code: "{response.status}",
-            final_url: cur_url,
-            headers: response.headers,
-            body: body,
-            error: ""
-        )
+        val hop_res = _fetch_single_hop_page(engine, cur_url, cur_method, cur_headers)
+        match hop_res.status:
+            case BrowserPageLoadStatus.Redirect:
+                val redir = sanitize_redirect_headers(cur_url, hop_res.final_url, cur_headers, [])
+                val code = hop_res.http_status_code
+                if code == "303" or ((code == "301" or code == "302") and cur_method == "POST"):
+                    cur_method = "GET"
+                cur_url = hop_res.final_url
+                cur_headers = redir.allowed_headers
+                hop = hop + 1
+                continue
+            case _:
+                return hop_res
     BrowserPageLoadResult(
         status: BrowserPageLoadStatus.Blocked,
         http_status_code: "0",
@@ -207,6 +233,12 @@ fn _fetch_page_with_redirects(url: text, request_headers: text) -> BrowserPageLo
         body: "",
         error: "Too many redirects"
     )
+
+pub fn browser_load_page_hop(url: text, method: text, request_headers: text) -> BrowserPageLoadResult:
+    """Fetch a single top-level HTTP/HTTPS hop so BrowserSession owns 3xx redirect commits."""
+    val eff_method = if method.trim() == "": "GET" else: method.trim().upper()
+    var engine = FetchEngine.new(Logger.new("browser-app", BrowserLogLevel.Error))
+    _fetch_single_hop_page(engine, url, eff_method, request_headers)
 
 pub fn browser_load_page_with_headers(url: text, request_headers: text) -> BrowserPageLoadResult:
     """Load a page through the redirect-sanitizing fetch loop, returning HTTP status & headers."""

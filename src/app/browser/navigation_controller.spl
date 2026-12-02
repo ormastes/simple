@@ -27,13 +27,14 @@ use app.browser.https_credential_guard.{
     AuthChallenge, AuthChallengeStatus, AuthorizationHeaderResult,
     AuthorizationHeaderStatus,
     BrowserSecurityBadge, ContentDeliveryGate, CredentialStoreStatus,
-    HttpsCredentialReport, OriginCredentialStore,
-    parse_http_401_challenge, security_badge_label, verify_https_endpoint_live
+    HttpsCredentialReport, OriginCredentialStore, RedirectDowngradeStatus,
+    parse_http_401_challenge, sanitize_redirect_headers, security_badge_label,
+    verify_https_endpoint_live
 }
 use app.browser.page_loader.{
     BROWSER_PAGE_HOME_URL, BrowserPageLoadResult, BrowserPageLoadStatus,
     browser_url_scheme_allowed, browser_scheme_denial_reason,
-    browser_load_page_html, browser_load_page_with_headers
+    browser_load_page_hop, browser_load_page_html, browser_load_page_with_headers
 }
 use app.browser.subresource_pump.{browser_drain_subresources}
 use app.browser.bookmark_store.{
@@ -102,6 +103,24 @@ fn _classify_url_security_badge(url: text) -> BrowserSecurityBadge:
     if clean.starts_with("http://"):
         return BrowserSecurityBadge.InsecureHttp
     BrowserSecurityBadge.BlockedInvalidCertificate
+
+fn _merge_hop_headers(sanitized_prev: text, session_headers: text) -> text:
+    if session_headers.trim() == "":
+        return sanitized_prev
+    if sanitized_prev.trim() == "":
+        return session_headers
+    val session_lower = session_headers.lower()
+    val has_session_cookie = session_lower.starts_with("cookie:") or session_lower.contains("\ncookie:")
+    var parts: [text] = [session_headers]
+    for raw_line in sanitized_prev.split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed == "":
+            continue
+        val lower_line = trimmed.lower()
+        if has_session_cookie and lower_line.starts_with("cookie:"):
+            continue
+        parts.push(trimmed)
+    parts.join("\r\n")
 
 pub fn browser_error_page_html(url: text, reason: text) -> text:
     """Honest local error page HTML for refused/failed loads."""
@@ -447,121 +466,196 @@ impl BrowserNavigationController:
                 url: self.session.current_url,
                 message: self.status_message
             )
-        val req = req_opt.unwrap()
-        if req.kind != "document":
+        var cur_req = req_opt.unwrap()
+        if cur_req.kind != "document":
             return BrowserNavigationOutcome(
                 accepted: BrowserFlag.On,
                 rendered: BrowserFlag.Off,
                 url: self.session.current_url,
                 message: self.status_message
             )
-        var verified_tls_report: HttpsCredentialReport? = None
-        val req_lower = req.url.trim().lower()
-        if self.live_fetch_enabled == BrowserFlag.On and req_lower.starts_with("https://"):
-            val tls_report = verify_https_endpoint_live(req.url, DurationMs(value: 5000))
-            if tls_report.delivery_gate != ContentDeliveryGate.AllowContent:
-                val err_resp = BrowserResponse.create(
-                    request_id: req.id,
-                    kind: req.kind,
-                    url: req.url,
-                    status: 0,
-                    headers: "",
-                    body: "",
-                    error: tls_report.reason
-                )
-                val _ = self.session.commit_network_response(err_resp)
-                self.session.stop_loading()
-                self.load_status = BrowserLoadStatus.Failed
-                self.last_error = tls_report.reason
-                self.security_badge = BrowserSecurityBadge.BlockedInvalidCertificate
-                self.last_credential_report = Some(tls_report)
-                self.status_message = "Blocked (TLS): {tls_report.reason}"
-                return BrowserNavigationOutcome(
-                    accepted: BrowserFlag.On,
-                    rendered: BrowserFlag.Off,
-                    url: self.session.current_url,
-                    message: tls_report.reason
-                )
-            verified_tls_report = Some(tls_report)
-        var page_res = browser_load_page_with_headers(req.url, req.headers)
-        if page_res.status == BrowserPageLoadStatus.Unauthorized:
-            val challenge = parse_http_401_challenge(page_res.http_status_code, page_res.headers)
-            if challenge.status == AuthChallengeStatus.Valid:
-                val auth = self.authorize_origin_request(page_res.final_url, challenge)
-                if auth.status == AuthorizationHeaderStatus.Attached:
-                    val retry_headers = if req.headers != "":
-                        req.headers + "\r\n" + auth.header_line
+        val initial_url = cur_req.url
+        var cur_headers = cur_req.headers
+        var hop: i64 = 0
+        while hop <= 5:
+            var verified_tls_report: HttpsCredentialReport? = None
+            val req_lower = cur_req.url.trim().lower()
+            if self.live_fetch_enabled == BrowserFlag.On and req_lower.starts_with("https://"):
+                val tls_report = verify_https_endpoint_live(cur_req.url, DurationMs(value: 5000))
+                if tls_report.delivery_gate != ContentDeliveryGate.AllowContent:
+                    val err_resp = BrowserResponse.create(
+                        request_id: cur_req.id,
+                        kind: cur_req.kind,
+                        url: cur_req.url,
+                        status: 0,
+                        headers: "",
+                        body: "",
+                        error: tls_report.reason
+                    )
+                    val _ = self.session.commit_network_response(err_resp)
+                    self.session.stop_loading()
+                    self.load_status = BrowserLoadStatus.Failed
+                    self.last_error = tls_report.reason
+                    self.security_badge = BrowserSecurityBadge.BlockedInvalidCertificate
+                    self.last_credential_report = Some(tls_report)
+                    self.status_message = "Blocked (TLS): {tls_report.reason}"
+                    return BrowserNavigationOutcome(
+                        accepted: BrowserFlag.On,
+                        rendered: BrowserFlag.Off,
+                        url: self.session.current_url,
+                        message: tls_report.reason
+                    )
+                verified_tls_report = Some(tls_report)
+            var page_res = browser_load_page_hop(cur_req.url, cur_req.method, cur_headers)
+            if page_res.status == BrowserPageLoadStatus.Unauthorized:
+                val challenge = parse_http_401_challenge(page_res.http_status_code, page_res.headers)
+                if challenge.status == AuthChallengeStatus.Valid:
+                    val safe_retry = sanitize_redirect_headers(initial_url, cur_req.url, cur_headers, [])
+                    if safe_retry.downgrade_status != RedirectDowngradeStatus.BlockedHttpsToHttpDowngrade:
+                        val auth = self.authorize_origin_request(cur_req.url, challenge)
+                        if auth.status == AuthorizationHeaderStatus.Attached:
+                            val retry_headers = if safe_retry.allowed_headers != "":
+                                safe_retry.allowed_headers + "\r\n" + auth.header_line
+                            else:
+                                auth.header_line
+                            page_res = browser_load_page_hop(cur_req.url, cur_req.method, retry_headers)
+            match page_res.status:
+                case BrowserPageLoadStatus.Redirect:
+                    val redir_code: i32 = match page_res.http_status_code:
+                        "301": 301
+                        "302": 302
+                        "303": 303
+                        "307": 307
+                        "308": 308
+                        _: 302
+                    val redir_resp = BrowserResponse.create(
+                        request_id: cur_req.id,
+                        kind: cur_req.kind,
+                        url: cur_req.url,
+                        status: redir_code,
+                        headers: page_res.headers,
+                        body: "",
+                        error: ""
+                    )
+                    match self.session.commit_network_response(redir_resp):
+                        Ok(_):
+                            val next_opt = self.session.take_pending_request()
+                            if next_opt.is_none():
+                                self.session.stop_loading()
+                                self.load_status = BrowserLoadStatus.Failed
+                                self.last_error = "Redirect did not enqueue next document request"
+                                self.status_message = "Failed: {self.last_error}"
+                                return BrowserNavigationOutcome(
+                                    accepted: BrowserFlag.On,
+                                    rendered: BrowserFlag.Off,
+                                    url: self.session.current_url,
+                                    message: self.last_error
+                                )
+                            val next_req = next_opt.unwrap()
+                            val sanitized = sanitize_redirect_headers(cur_req.url, next_req.url, cur_headers, [])
+                            if sanitized.downgrade_status == RedirectDowngradeStatus.BlockedHttpsToHttpDowngrade:
+                                self.session.stop_loading()
+                                self.load_status = BrowserLoadStatus.Failed
+                                self.last_error = sanitized.reason
+                                self.status_message = "Blocked: {sanitized.reason}"
+                                return BrowserNavigationOutcome(
+                                    accepted: BrowserFlag.On,
+                                    rendered: BrowserFlag.Off,
+                                    url: self.session.current_url,
+                                    message: sanitized.reason
+                                )
+                            cur_headers = _merge_hop_headers(sanitized.allowed_headers, next_req.headers)
+                            cur_req = next_req
+                            hop = hop + 1
+                            continue
+                        Err(reason):
+                            self.session.stop_loading()
+                            self.load_status = BrowserLoadStatus.Failed
+                            self.last_error = reason
+                            self.status_message = "Failed: {reason}"
+                            return BrowserNavigationOutcome(
+                                accepted: BrowserFlag.On,
+                                rendered: BrowserFlag.Off,
+                                url: self.session.current_url,
+                                message: reason
+                            )
+                case BrowserPageLoadStatus.Loaded:
+                    val resp_headers = if page_res.headers != "":
+                        page_res.headers
                     else:
-                        auth.header_line
-                    page_res = browser_load_page_with_headers(page_res.final_url, retry_headers)
-        match page_res.status:
-            case BrowserPageLoadStatus.Loaded:
-                val resp_headers = if page_res.headers != "":
-                    page_res.headers
-                else:
-                    "Content-Type: text/html; charset=utf-8"
-                val resp = BrowserResponse.create(
-                    request_id: req.id,
-                    kind: req.kind,
-                    url: page_res.final_url,
-                    status: 200,
-                    headers: resp_headers,
-                    body: page_res.body,
-                    error: ""
-                )
-                match self.session.commit_network_response(resp):
-                    Ok(_):
-                        self.session = browser_drain_subresources(self.session)
-                        self.load_status = BrowserLoadStatus.Committed
-                        self.last_error = ""
-                        if val Some(r) = verified_tls_report:
-                            self.security_badge = r.badge
-                            self.last_credential_report = Some(r)
-                        else:
-                            self._sync_security_badge_from_current_url()
-                        self.status_message = "Loaded {self.session.current_url}"
-                        self.address_focused = BrowserFocusTarget.Page
-                        self.address_select_all = BrowserFlag.Off
-                        self._sync_cursor_to_end()
-                        BrowserNavigationOutcome(
-                            accepted: BrowserFlag.On,
-                            rendered: BrowserFlag.On,
-                            url: self.session.current_url,
-                            message: self.status_message
-                        )
-                    Err(reason):
-                        self.session.stop_loading()
-                        self.load_status = BrowserLoadStatus.Failed
-                        self.last_error = reason
-                        self.status_message = "Failed: {reason}"
-                        BrowserNavigationOutcome(
-                            accepted: BrowserFlag.On,
-                            rendered: BrowserFlag.Off,
-                            url: self.session.current_url,
-                            message: reason
-                        )
-            case _:
-                val err_status = if page_res.status == BrowserPageLoadStatus.Unauthorized: 401 else: 0
-                val err_resp = BrowserResponse.create(
-                    request_id: req.id,
-                    kind: req.kind,
-                    url: page_res.final_url,
-                    status: err_status,
-                    headers: page_res.headers,
-                    body: "",
-                    error: page_res.error
-                )
-                val _ = self.session.commit_network_response(err_resp)
-                self.session.stop_loading()
-                self.load_status = BrowserLoadStatus.Failed
-                self.last_error = page_res.error
-                self.status_message = "Failed: {page_res.error}"
-                BrowserNavigationOutcome(
-                    accepted: BrowserFlag.On,
-                    rendered: BrowserFlag.Off,
-                    url: self.session.current_url,
-                    message: page_res.error
-                )
+                        "Content-Type: text/html; charset=utf-8"
+                    val resp = BrowserResponse.create(
+                        request_id: cur_req.id,
+                        kind: cur_req.kind,
+                        url: cur_req.url,
+                        status: 200,
+                        headers: resp_headers,
+                        body: page_res.body,
+                        error: ""
+                    )
+                    match self.session.commit_network_response(resp):
+                        Ok(_):
+                            self.session = browser_drain_subresources(self.session)
+                            self.load_status = BrowserLoadStatus.Committed
+                            self.last_error = ""
+                            if val Some(r) = verified_tls_report:
+                                self.security_badge = r.badge
+                                self.last_credential_report = Some(r)
+                            else:
+                                self._sync_security_badge_from_current_url()
+                            self.status_message = "Loaded {self.session.current_url}"
+                            self.address_focused = BrowserFocusTarget.Page
+                            self.address_select_all = BrowserFlag.Off
+                            self._sync_cursor_to_end()
+                            return BrowserNavigationOutcome(
+                                accepted: BrowserFlag.On,
+                                rendered: BrowserFlag.On,
+                                url: self.session.current_url,
+                                message: self.status_message
+                            )
+                        Err(reason):
+                            self.session.stop_loading()
+                            self.load_status = BrowserLoadStatus.Failed
+                            self.last_error = reason
+                            self.status_message = "Failed: {reason}"
+                            return BrowserNavigationOutcome(
+                                accepted: BrowserFlag.On,
+                                rendered: BrowserFlag.Off,
+                                url: self.session.current_url,
+                                message: reason
+                            )
+                case _:
+                    val err_status = if page_res.status == BrowserPageLoadStatus.Unauthorized: 401 else: 0
+                    val err_resp = BrowserResponse.create(
+                        request_id: cur_req.id,
+                        kind: cur_req.kind,
+                        url: cur_req.url,
+                        status: err_status,
+                        headers: page_res.headers,
+                        body: "",
+                        error: page_res.error
+                    )
+                    val _ = self.session.commit_network_response(err_resp)
+                    self.session.stop_loading()
+                    self.load_status = BrowserLoadStatus.Failed
+                    self.last_error = page_res.error
+                    self.status_message = "Failed: {page_res.error}"
+                    return BrowserNavigationOutcome(
+                        accepted: BrowserFlag.On,
+                        rendered: BrowserFlag.Off,
+                        url: self.session.current_url,
+                        message: page_res.error
+                    )
+        self.session.stop_loading()
+        self.load_status = BrowserLoadStatus.Failed
+        self.last_error = "Too many redirects"
+        self.status_message = "Failed: Too many redirects"
+        BrowserNavigationOutcome(
+            accepted: BrowserFlag.On,
+            rendered: BrowserFlag.Off,
+            url: self.session.current_url,
+            message: self.last_error
+        )
 
     me navigate_to(raw_url: text) -> BrowserNavigationOutcome:
         """Navigate to `raw_url` after top-level scheme enforcement."""
