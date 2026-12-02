@@ -135,13 +135,15 @@ sub windows_native_identity {
     my $native_path = eval { Cygwin::posix_to_win_path($observer, 1) };
     return unless defined($native_path) && length($native_path);
     my ($child, $pipe, $row);
+    # Cold powershell.exe startup can exceed 10s on a saturated Windows host.
+    my $identity_timeout_seconds = 60;
     my $ok = eval {
         local $SIG{ALRM} = sub { die "Windows identity timeout\n" };
-        alarm 10;
+        alarm $identity_timeout_seconds;
         $child = open($pipe, '-|');
         defined($child) or die "Windows identity fork\n";
         if (!$child) {
-            alarm 10;
+            alarm $identity_timeout_seconds;
             exec 'powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive',
                 '-ExecutionPolicy', 'Bypass', '-File', $native_path,
                 '-IdentityPid', $winpid;
