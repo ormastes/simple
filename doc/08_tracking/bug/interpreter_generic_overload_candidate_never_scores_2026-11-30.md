@@ -557,7 +557,7 @@ Both "Still open" items above are fixed.
 - Not covered: a same-named enum and an in-file `impl` of an enum declared by
   ANOTHER module still key by the bare name (as for classes). The flattened
   lane (`node_exec.rs` / `interpreter_eval.rs` enum registration) still keys
-  enum statics by the bare name; this change covers the runtime-import lane. (Flattened lane fixed 2026-12-03, see the follow-up below.)
+  enum statics by the bare name; this change covers the runtime-import lane. (Module-level flattened registration in `interpreter_eval.rs` fixed 2026-12-03, see the follow-up below; block-scoped enum registration in `node_exec.rs` / `block_execution.rs` still keys by the bare name.)
 - Seed evidence (`<seed> run`, multi-module probes in
   `C:/dev/lanes/enum-owner-key-probes/src/pkg`, interpreter mode). genscore seed
   (before) vs `simple-local-20261201-enumkey.exe` (after, bootstrap profile,
@@ -573,7 +573,7 @@ Both "Still open" items above are fixed.
     cargo tests exercise the runtime-import lane, where the same shape passes.
     Enum statics there (`interpreter_eval.rs` ~957, `interpreter/node_exec.rs`
     ~1063, `interpreter_call/block_execution.rs`) still key by the bare name.
-    Fixed 2026-12-03 (flattened lane keyed by owner; see the follow-up below).
+    Fixed 2026-12-03 for `interpreter_eval.rs` (module-level flattened lane keyed by owner; see the follow-up below); `node_exec.rs` and `block_execution.rs` still open.
 - p7 MIR probe (interpreter lane, cwd = this worktree, 3 interleaved runs):
   genscore CPU 38.2/37.6/36.1 s (mean 37.3), enumkey 36.0/35.7/37.2 s (mean
   36.3), RSS 1305 MB on both. Parity.
@@ -648,14 +648,14 @@ only its statics are keyed by owner.
   - Statics added by an `impl` of a class whose static key moved.
   - Block-scoped enums (`node_exec.rs`, `block_execution.rs`); no probe
     reaches them.
-- Tests: `tests/interpreter_enum_static_flattened_lane.rs` (12). Each test runs
+- Tests: `tests/interpreter_enum_static_flattened_lane.rs` (15; the first 12 existed before the fix, 3 third-module cases were added after it). Each test runs
   its case on both lanes and asserts `(flattened, runtime-import)`.
   - Before the fix, 8 of 12 failed:
     - `generic_enum_loaded_first_is_imported`: `(Ok(2), Ok(0))`.
     - The four impl-first cases: `(Ok(0), Ok(2))`, `(Ok(2), Ok(1))`, `(Ok(1), Ok(2))` and `(Ok(0), Ok(1))`.
     - Three class/enum cases: `(Ok(1), Ok(1))`.
   - The other 4 passed before and guard behaviour without discriminating.
-  - After the fix, 12/12 pass.
+  - After the fix, 15/15 pass.
   - Also green (`--test-threads=1`): `interpreter_enum_static_owner_key` 6/6,
     `interpreter_imported_enum_static_overload` 3/3,
     `interpreter_dup_class_static_mangled_call` 7/7,
