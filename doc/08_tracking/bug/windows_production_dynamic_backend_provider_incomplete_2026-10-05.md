@@ -234,9 +234,4 @@ empty / malformed (-> 110) and listed (-> admitted) cases. Items 2 (real provide
   opts out to the bridge-projected descriptor), following seed registration of
   `spl_backend_plugin_describe_v1`; `dynamic_real_descriptor_spec.spl` is active
   (no longer `@tag:in-development`).
-- Still open: `spl_backend_plugin_describe_v1` now supports Windows in
-  `wsffi.rs` (`#13777`), while `spl_backend_plugin_run_v1` remains Unix-only
-  (status 102 on non-unix) in the Rust interpreter twin, so the Windows
-  interpreter cannot execute dynamic provider codegen calls end-to-end;
-  `dynamic_loader_spec` also hits a seed `_dynlib_lifetime_gate_v1`
-  global-lookup failure (4 examples).
+- Resolved 2026-12-02 in `#13811`: `spl_backend_plugin_run_v1` (`wsffi.rs`) now supports Windows (`#[cfg(any(unix, windows))]`) and `_dynlib_lifetime_gate_v1` (`dynlib_lifetime_owner_v1.spl`) was repaired. On the rebuilt Windows seed (`845c6d58184`), `wsffi` (12/12 on clean `PATH`), `dynamic_real_descriptor_spec.spl` (2/2), `dynamic_aot_admitted_parity_spec.spl` (3/3), and `dynamic_loader_spec.spl` (7/7 with `SIMPLE_ALLOW_UNRESOLVED_IMPORTS=1`) all pass. Production codegen providers (items 2–5 above) remain open.
