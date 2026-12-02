@@ -46,6 +46,11 @@
 enum { SIMPLE_GPU_PATH_COPY_CAPACITY_V1 = 4096 };
 static SIMPLE_GPU_THREAD_LOCAL char
     simple_gpu_path_copy_v1[SIMPLE_GPU_PATH_COPY_CAPACITY_V1];
+static SIMPLE_GPU_THREAD_LOCAL uint64_t simple_cuda_context_scope_v1;
+
+static SIMPLE_GPU_THREAD_LOCAL uint64_t simple_cuda_context_owner_v1;
+/* Only assigned under the loader lock, and never revived for a new thread. */
+static uint64_t simple_cuda_context_owner_serial_v1;
 
 enum { SIMPLE_GPU_PROVIDER_ABI_V1 = 1 };
 
@@ -149,6 +154,8 @@ static void simple_gpu_yield(void) { sched_yield(); }
 static void simple_gpu_atfork_child(void) {
     size_t i;
     atomic_flag_clear_explicit(&simple_gpu_provider_lock, memory_order_release);
+    simple_cuda_context_scope_v1 = 0;
+    simple_cuda_context_owner_v1 = 0;
     for (i = 0; i < sizeof(simple_gpu_providers) / sizeof(simple_gpu_providers[0]); i++) {
         if (simple_gpu_providers[i].phase == SIMPLE_GPU_PROVIDER_LOADING_V1)
             simple_gpu_providers[i].phase = SIMPLE_GPU_PROVIDER_FAILED_V1;
@@ -643,6 +650,13 @@ typedef struct SimpleGpuOwnedSessionV1 {
     int quarantined;
     int busy;
     SimpleGpuProviderState *state;
+    int mapping_only;
+    uint64_t context_scope;
+    int context_scope_phase;
+    int64_t scoped_context;
+    int64_t prior_context;
+    int64_t owned_context;
+    uint64_t context_owner;
 } SimpleGpuOwnedSessionV1;
 
 typedef struct SimpleGpuOwnedResourceV1 {
@@ -695,6 +709,7 @@ static int simple_gpu_token_exists_locked_v1(uint64_t token) {
     size_t i;
     for (i = 0; i < SIMPLE_GPU_OWNER_CAPACITY_V1; i++)
         if (simple_gpu_sessions[i].token == token ||
+                simple_gpu_sessions[i].context_scope == token ||
                 simple_gpu_resources[i].token == token ||
                 simple_gpu_completions[i].token == token) return 1;
     return 0;
@@ -763,12 +778,377 @@ static SimpleGpuOwnedSessionV1 *simple_gpu_session_locked_v1(
     size_t i;
     for (i = 0; i < SIMPLE_GPU_OWNER_CAPACITY_V1; i++) {
         SimpleGpuOwnedSessionV1 *entry = &simple_gpu_sessions[i];
-        if (entry->token == token && entry->state &&
+        if (entry->token == token && entry->state && !entry->mapping_only &&
                 entry->state->backend_bit == backend_bit &&
                 entry->generation == entry->state->generation)
             return entry;
     }
     return NULL;
+}
+
+/* Mapping-only owners share the bounded token inventory with operational
+ * sessions. They never call a provider session API or admit resources. */
+int64_t rt_cuda_provider_mapping_retain_v1(int64_t identity, int64_t generation) {
+    size_t slot;
+    uint64_t token = 0;
+    SimpleGpuProviderState *state;
+    if (identity <= 0 || generation <= 0) return 0;
+    simple_gpu_lock();
+    state = simple_gpu_state(SIMPLE_GPU_BACKEND_CUDA);
+    if (state && state->handle && state->phase == SIMPLE_GPU_PROVIDER_ACTIVE_V1 &&
+            state->authenticated && state->provider_identity == (uint64_t)identity &&
+            state->generation == (uint64_t)generation && state->retained != UINT64_MAX) {
+        for (slot = 0; slot < SIMPLE_GPU_OWNER_CAPACITY_V1; slot++)
+            if (simple_gpu_sessions[slot].token == 0) break;
+        if (slot < SIMPLE_GPU_OWNER_CAPACITY_V1) token = simple_gpu_next_token_locked_v1();
+        if (token) {
+            simple_gpu_sessions[slot] = (SimpleGpuOwnedSessionV1){
+                .token = token, .generation = state->generation, .state = state, .mapping_only = 1};
+            state->retained++;
+        }
+    }
+    simple_gpu_unlock();
+    return (int64_t)token;
+}
+
+static SimpleGpuOwnedSessionV1 *simple_cuda_mapping_locked_v1(
+        int64_t token, int64_t identity, int64_t generation) {
+    SimpleGpuProviderState *state = simple_gpu_state(SIMPLE_GPU_BACKEND_CUDA);
+    size_t slot;
+    if (token <= 0 || identity <= 0 || generation <= 0 ||
+            !state || !state->handle || state->phase != SIMPLE_GPU_PROVIDER_ACTIVE_V1 ||
+            !state->authenticated || state->provider_identity != (uint64_t)identity ||
+            state->generation != (uint64_t)generation || state->retained == 0) return NULL;
+    for (slot = 0; slot < SIMPLE_GPU_OWNER_CAPACITY_V1; slot++) {
+        SimpleGpuOwnedSessionV1 *entry = &simple_gpu_sessions[slot];
+        if (entry->token == (uint64_t)token && entry->mapping_only && entry->state == state &&
+                entry->generation == (uint64_t)generation) return entry;
+    }
+    return NULL;
+}
+
+int64_t rt_cuda_provider_mapping_release_v1(int64_t token, int64_t identity, int64_t generation) {
+    SimpleGpuOwnedSessionV1 *entry;
+    int64_t result = SIMPLE_GPU_STATUS_INVALID;
+    simple_gpu_lock();
+    entry = simple_cuda_mapping_locked_v1(token, identity, generation);
+    if (entry && entry->context_scope == 0 && entry->owned_context == 0) {
+        entry->state->retained--;
+        memset(entry, 0, sizeof(*entry));
+        result = SIMPLE_GPU_STATUS_OK;
+    } else if (entry) {
+        result = SIMPLE_GPU_STATUS_BUSY;
+    }
+    simple_gpu_unlock();
+    return result;
+}
+
+static int simple_cuda_mapping_can_witness_locked_v1(SimpleGpuOwnedSessionV1 *entry) {
+    return entry && entry->context_scope == 0 &&
+        (entry->owned_context == 0 || entry->context_owner == simple_cuda_context_owner_v1);
+}
+
+int64_t rt_cuda_provider_mapping_selected_identity_v1(
+        int64_t token, int64_t identity, int64_t generation) {
+    typedef int64_t (*CountFn)(void);
+    typedef int64_t (*DeviceFn)(int64_t);
+    SimpleGpuOwnedSessionV1 *entry;
+    SimpleGpuCallPinV1 pin = {0};
+    CountFn count;
+    DeviceFn get_device, query_identity;
+    int64_t selected = 0;
+
+    simple_gpu_lock();
+    entry = simple_cuda_mapping_locked_v1(token, identity, generation);
+    if (!simple_cuda_mapping_can_witness_locked_v1(entry) || entry->state->in_flight == UINT64_MAX) {
+        simple_gpu_unlock();
+        return 0;
+    }
+    count = (CountFn)simple_gpu_symbol(entry->state->handle, "rt_cuda_provider_device_count");
+    get_device = (DeviceFn)simple_gpu_symbol(entry->state->handle, "rt_cuda_device_get");
+    query_identity = (DeviceFn)simple_gpu_symbol(entry->state->handle, "rt_cuda_device_identity");
+    if (!count || !get_device || !query_identity) {
+        simple_gpu_unlock();
+        return 0;
+    }
+    pin.state = entry->state;
+    pin.generation = entry->generation;
+    pin.active = 1;
+    pin.state->in_flight++;
+    simple_gpu_unlock();
+
+    /* The existing raw CudaSession creates its owned context with handle 0.
+     * Keep that concrete selection contract even if the provider reports
+     * additional visible devices. */
+    if (count() > 0 && get_device(0) == 0) selected = query_identity(0);
+    simple_gpu_lock();
+    entry = simple_cuda_mapping_locked_v1(token, identity, generation);
+    if (!simple_cuda_mapping_can_witness_locked_v1(entry)) selected = 0;
+    simple_gpu_unlock();
+    simple_gpu_call_release_v1(&pin);
+    return selected > 0 ? selected : 0;
+}
+
+enum {
+    SIMPLE_CUDA_STACK_SUPPORTED_V1 = 0,
+    SIMPLE_CUDA_STACK_CURRENT_V1 = 1,
+    SIMPLE_CUDA_STACK_PUSH_V1 = 2,
+    SIMPLE_CUDA_STACK_POP_V1 = 3
+};
+enum {
+    SIMPLE_CUDA_SCOPE_CHANGING_V1 = 1,
+    SIMPLE_CUDA_SCOPE_OPEN_V1 = 2,
+    SIMPLE_CUDA_SCOPE_UNCERTAIN_V1 = 3
+};
+typedef int64_t (*SimpleCudaContextStackFnV1)(int64_t, int64_t);
+
+static SimpleCudaContextStackFnV1 simple_cuda_context_stack_locked_v1(
+        SimpleGpuOwnedSessionV1 *entry) {
+    return (SimpleCudaContextStackFnV1)simple_gpu_symbol(
+        entry->state->handle, "simple_cuda_processing_context_stack_v1");
+}
+
+static void simple_cuda_context_scope_clear_locked_v1(SimpleGpuOwnedSessionV1 *entry) {
+    entry->context_scope = 0;
+    entry->context_scope_phase = 0;
+    entry->scoped_context = 0;
+    entry->prior_context = 0;
+    simple_cuda_context_scope_v1 = 0;
+}
+
+static uint64_t simple_cuda_context_scope_reserve_locked_v1(SimpleGpuOwnedSessionV1 *entry) {
+    uint64_t guard = simple_gpu_next_token_locked_v1();
+    if (guard) {
+        entry->context_scope = guard;
+        entry->context_scope_phase = SIMPLE_CUDA_SCOPE_CHANGING_V1;
+        simple_cuda_context_scope_v1 = guard;
+    }
+    return guard;
+}
+
+typedef int64_t (*SimpleCudaContextFnV1)(int64_t);
+
+/* Optional raw surface used by the detached Processing scope. Typed CUDA
+ * providers can remain admitted without these symbols. */
+static const char *const simple_cuda_detached_processing_required_v1[] = {
+    "rt_cuda_ctx_destroy", "rt_cuda_ctx_synchronize", "rt_cuda_sync",
+    "rt_cuda_mem_alloc", "rt_cuda_mem_free", "rt_cuda_memcpy_htod", "rt_cuda_memcpy_dtoh",
+    "rt_cuda_memset_d32", "rt_cuda_module_load_data", "rt_cuda_module_unload", "rt_cuda_launch_kernel"
+};
+
+int64_t rt_cuda_provider_context_create_detached_v1(int64_t mapping, int64_t identity,
+        int64_t generation) {
+    SimpleGpuOwnedSessionV1 *entry;
+    SimpleCudaContextStackFnV1 stack;
+    SimpleCudaContextFnV1 create;
+    int64_t prior, context = 0, status = 0;
+    if (simple_cuda_context_scope_v1 != 0) return SIMPLE_GPU_STATUS_BUSY;
+    simple_gpu_lock();
+    entry = simple_cuda_mapping_locked_v1(mapping, identity, generation);
+    if (entry && (entry->context_scope != 0 || entry->owned_context != 0)) {
+        simple_gpu_unlock();
+        return SIMPLE_GPU_STATUS_BUSY;
+    }
+    if (!entry || !(stack = simple_cuda_context_stack_locked_v1(entry)) ||
+            !(create = (SimpleCudaContextFnV1)simple_gpu_symbol(entry->state->handle, "rt_cuda_ctx_create")) ||
+            !simple_gpu_has_required(entry->state->handle, simple_cuda_detached_processing_required_v1,
+                sizeof(simple_cuda_detached_processing_required_v1) / sizeof(simple_cuda_detached_processing_required_v1[0])) ||
+            (!simple_cuda_context_owner_v1 && simple_cuda_context_owner_serial_v1 == UINT64_MAX) ||
+            !simple_cuda_context_scope_reserve_locked_v1(entry)) {
+        simple_gpu_unlock();
+        return 0;
+    }
+    if (!simple_cuda_context_owner_v1)
+        simple_cuda_context_owner_v1 = ++simple_cuda_context_owner_serial_v1;
+    simple_gpu_unlock();
+
+    if (stack(SIMPLE_CUDA_STACK_SUPPORTED_V1, 0) == 1) {
+        prior = stack(SIMPLE_CUDA_STACK_CURRENT_V1, 0);
+        if (prior < 0) {
+            status = SIMPLE_GPU_STATUS_FAILED;
+        } else {
+            /* This is the same exact device-handle-0 route as CudaSession.
+             * After create has been attempted, a driver error can leave the
+             * stack or ownership uncertain even if no handle was returned. */
+            context = create(0);
+            if (context > 0 && context != prior &&
+                    stack(SIMPLE_CUDA_STACK_CURRENT_V1, 0) == context &&
+                    stack(SIMPLE_CUDA_STACK_POP_V1, 0) == context &&
+                    stack(SIMPLE_CUDA_STACK_CURRENT_V1, 0) == prior)
+                status = context;
+            else
+                status = SIMPLE_GPU_STATUS_UNCERTAIN;
+        }
+    }
+    simple_gpu_lock();
+    if (status > 0 || status == SIMPLE_GPU_STATUS_UNCERTAIN) {
+        entry->context_owner = simple_cuda_context_owner_v1;
+        if (context > 0) entry->owned_context = context;
+    }
+    if (status == SIMPLE_GPU_STATUS_UNCERTAIN)
+        entry->context_scope_phase = SIMPLE_CUDA_SCOPE_UNCERTAIN_V1;
+    else
+        simple_cuda_context_scope_clear_locked_v1(entry);
+    simple_gpu_unlock();
+    return status;
+}
+
+int64_t rt_cuda_provider_context_destroy_detached_v1(int64_t mapping, int64_t identity,
+        int64_t generation, int64_t context) {
+    SimpleGpuOwnedSessionV1 *entry;
+    SimpleCudaContextStackFnV1 stack;
+    SimpleCudaContextFnV1 destroy;
+    int64_t prior, status;
+    if (context <= 0 || !simple_cuda_context_owner_v1) return SIMPLE_GPU_STATUS_INVALID;
+    if (simple_cuda_context_scope_v1 != 0) return SIMPLE_GPU_STATUS_BUSY;
+    simple_gpu_lock();
+    entry = simple_cuda_mapping_locked_v1(mapping, identity, generation);
+    if (!entry || entry->owned_context != context ||
+            entry->context_owner != simple_cuda_context_owner_v1) {
+        simple_gpu_unlock();
+        return SIMPLE_GPU_STATUS_INVALID;
+    }
+    if (entry->context_scope != 0) {
+        simple_gpu_unlock();
+        return SIMPLE_GPU_STATUS_BUSY;
+    }
+    if (!(stack = simple_cuda_context_stack_locked_v1(entry)) ||
+            !(destroy = (SimpleCudaContextFnV1)simple_gpu_symbol(entry->state->handle, "rt_cuda_ctx_destroy")) ||
+            !simple_cuda_context_scope_reserve_locked_v1(entry)) {
+        simple_gpu_unlock();
+        return SIMPLE_GPU_STATUS_UNAVAILABLE;
+    }
+    simple_gpu_unlock();
+
+    prior = stack(SIMPLE_CUDA_STACK_CURRENT_V1, 0);
+    if (prior < 0)
+        status = SIMPLE_GPU_STATUS_FAILED;
+    else if (prior == context)
+        status = SIMPLE_GPU_STATUS_INVALID;
+    else if (destroy(context) == 0 && stack(SIMPLE_CUDA_STACK_CURRENT_V1, 0) == prior)
+        status = SIMPLE_GPU_STATUS_OK;
+    else
+        status = SIMPLE_GPU_STATUS_UNCERTAIN;
+    simple_gpu_lock();
+    if (status == SIMPLE_GPU_STATUS_UNCERTAIN) {
+        entry->context_scope_phase = SIMPLE_CUDA_SCOPE_UNCERTAIN_V1;
+    } else {
+        if (status == SIMPLE_GPU_STATUS_OK) {
+            entry->owned_context = 0;
+            entry->context_owner = 0;
+        }
+        simple_cuda_context_scope_clear_locked_v1(entry);
+    }
+    simple_gpu_unlock();
+    return status;
+}
+
+int64_t rt_cuda_provider_context_scope_enter_v1(int64_t mapping, int64_t identity,
+        int64_t generation, int64_t context) {
+    SimpleGpuOwnedSessionV1 *entry;
+    SimpleCudaContextStackFnV1 stack;
+    uint64_t guard;
+    int64_t prior = -1, status = 0;
+    if (simple_cuda_context_scope_v1 != 0) return SIMPLE_GPU_STATUS_BUSY;
+    if (context <= 0) return SIMPLE_GPU_STATUS_INVALID;
+    simple_gpu_lock();
+    entry = simple_cuda_mapping_locked_v1(mapping, identity, generation);
+    if (entry && entry->context_scope != 0) {
+        simple_gpu_unlock();
+        return SIMPLE_GPU_STATUS_BUSY;
+    }
+    if (entry && entry->owned_context != 0 && (entry->owned_context != context ||
+            entry->context_owner != simple_cuda_context_owner_v1)) {
+        simple_gpu_unlock();
+        return SIMPLE_GPU_STATUS_INVALID;
+    }
+    if (entry && entry->owned_context == 0) {
+        size_t slot;
+        for (slot = 0; slot < SIMPLE_GPU_OWNER_CAPACITY_V1; slot++) {
+            if (simple_gpu_sessions[slot].owned_context == context) {
+                simple_gpu_unlock();
+                return SIMPLE_GPU_STATUS_INVALID;
+            }
+        }
+    }
+    if (!entry || !(stack = simple_cuda_context_stack_locked_v1(entry)) ||
+            !(guard = simple_cuda_context_scope_reserve_locked_v1(entry))) {
+        simple_gpu_unlock();
+        return 0;
+    }
+    entry->scoped_context = context;
+    simple_gpu_unlock();
+
+    /* The mapping cannot be released while this guard is reserved. No
+     * provider callback runs under the loader lock. */
+    if (stack(SIMPLE_CUDA_STACK_SUPPORTED_V1, 0) == 1) {
+        prior = stack(SIMPLE_CUDA_STACK_CURRENT_V1, 0);
+        if (prior < 0)
+            status = SIMPLE_GPU_STATUS_FAILED;
+        else if (prior == context)
+            status = SIMPLE_GPU_STATUS_INVALID;
+        else if (stack(SIMPLE_CUDA_STACK_PUSH_V1, context) == 0 &&
+                stack(SIMPLE_CUDA_STACK_CURRENT_V1, 0) == context)
+            status = (int64_t)guard;
+        else
+            status = SIMPLE_GPU_STATUS_UNCERTAIN;
+    }
+    simple_gpu_lock();
+    if (status <= 0 && status != SIMPLE_GPU_STATUS_UNCERTAIN) {
+        simple_cuda_context_scope_clear_locked_v1(entry);
+    } else {
+        entry->prior_context = prior;
+        entry->context_scope_phase = status > 0 ?
+            SIMPLE_CUDA_SCOPE_OPEN_V1 : SIMPLE_CUDA_SCOPE_UNCERTAIN_V1;
+    }
+    simple_gpu_unlock();
+    return status;
+}
+
+int64_t rt_cuda_provider_context_scope_leave_v1(int64_t mapping, int64_t identity,
+        int64_t generation, int64_t guard) {
+    SimpleGpuOwnedSessionV1 *entry;
+    SimpleCudaContextStackFnV1 stack;
+    int64_t context, prior, current, status;
+    if (guard <= 0 || simple_cuda_context_scope_v1 != (uint64_t)guard)
+        return SIMPLE_GPU_STATUS_INVALID;
+    simple_gpu_lock();
+    entry = simple_cuda_mapping_locked_v1(mapping, identity, generation);
+    if (!entry || entry->context_scope != (uint64_t)guard) {
+        simple_gpu_unlock();
+        return SIMPLE_GPU_STATUS_INVALID;
+    }
+    if (entry->context_scope_phase != SIMPLE_CUDA_SCOPE_OPEN_V1) {
+        status = entry->context_scope_phase == SIMPLE_CUDA_SCOPE_UNCERTAIN_V1 ?
+            SIMPLE_GPU_STATUS_UNCERTAIN : SIMPLE_GPU_STATUS_BUSY;
+        simple_gpu_unlock();
+        return status;
+    }
+    stack = simple_cuda_context_stack_locked_v1(entry);
+    entry->context_scope_phase = SIMPLE_CUDA_SCOPE_CHANGING_V1;
+    context = entry->scoped_context;
+    prior = entry->prior_context;
+    simple_gpu_unlock();
+
+    current = stack ? stack(SIMPLE_CUDA_STACK_CURRENT_V1, 0) : -1;
+    if (current >= 0 && current != context) {
+        /* No CUDA mutation. The owner of the intervening stack frame can
+         * restore this guard's top before a retry. */
+        status = SIMPLE_GPU_STATUS_INVALID;
+    } else if (current == context && stack(SIMPLE_CUDA_STACK_POP_V1, 0) == context &&
+            stack(SIMPLE_CUDA_STACK_CURRENT_V1, 0) == prior) {
+        status = SIMPLE_GPU_STATUS_OK;
+    } else {
+        status = SIMPLE_GPU_STATUS_UNCERTAIN;
+    }
+    simple_gpu_lock();
+    if (status == SIMPLE_GPU_STATUS_OK)
+        simple_cuda_context_scope_clear_locked_v1(entry);
+    else
+        entry->context_scope_phase = status == SIMPLE_GPU_STATUS_INVALID ?
+            SIMPLE_CUDA_SCOPE_OPEN_V1 : SIMPLE_CUDA_SCOPE_UNCERTAIN_V1;
+    simple_gpu_unlock();
+    return status;
 }
 
 static SimpleGpuOwnedResourceV1 *simple_gpu_resource_locked_v1(
@@ -858,7 +1238,7 @@ int64_t rt_gpu_provider_session_open(int64_t backend_bit, int64_t device) {
             pin.state->retained != UINT64_MAX) {
         simple_gpu_sessions[slot] = (SimpleGpuOwnedSessionV1){
             token, pin.generation, provider_handle, (uint64_t)device,
-            0, 0, 0, 0, pin.state};
+            0, 0, 0, 0, pin.state, 0};
         pin.state->retained++;
         result_token = token;
     } else {
@@ -875,7 +1255,7 @@ int64_t rt_gpu_provider_session_open(int64_t backend_bit, int64_t device) {
                 pin.state->retained != UINT64_MAX) {
             simple_gpu_sessions[slot] = (SimpleGpuOwnedSessionV1){
                 token, pin.generation, provider_handle, (uint64_t)device,
-                0, 0, 1, 0, pin.state};
+                0, 0, 1, 0, pin.state, 0};
             pin.state->retained++;
             if (pin.state->phase == SIMPLE_GPU_PROVIDER_RETIRING_V1)
                 pin.state->phase = SIMPLE_GPU_PROVIDER_ACTIVE_V1;
@@ -937,7 +1317,7 @@ int64_t rt_gpu_provider_quarantine_drain(int64_t backend_bit) {
         simple_gpu_lock();
         for (i = 0; i < SIMPLE_GPU_OWNER_CAPACITY_V1; i++) {
             SimpleGpuOwnedSessionV1 *session = &simple_gpu_sessions[i];
-            if (session->state && session->state->backend_bit == backend_bit &&
+            if (session->state && !session->mapping_only && session->state->backend_bit == backend_bit &&
                     (session->quarantined ||
                         ((session->resources || session->completions) &&
                             simple_gpu_session_children_quarantined_locked_v1(
@@ -1795,6 +2175,216 @@ int64_t rt_cuda_launch_kernel_ex(int64_t module, const char *func_name,
 GPU_CALL1(int64_t, rt_cuda_device_get, SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_device_get", -3, int64_t)
 GPU_CALL1(int64_t, rt_cuda_device_compute_capability, SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_device_compute_capability", 0, int64_t)
 GPU_CALL1(int64_t, rt_cuda_device_identity, SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_device_identity", 0, int64_t)
+/* Optional capability query: deliberately absent from mandatory exports. */
+int64_t rt_cuda_processing_device_snapshot_v1(int64_t ordinal, int64_t output, int64_t size) {
+    typedef int64_t (*Snapshot)(int64_t, int64_t, int64_t);
+    SimpleGpuCallPinV1 pin;
+    if (!simple_gpu_call_acquire_v1(SIMPLE_GPU_BACKEND_CUDA,
+            "rt_cuda_processing_device_snapshot_v1", &pin)) return -3;
+    int64_t status = ((Snapshot)pin.symbol)(ordinal, output, size);
+    simple_gpu_call_release_v1(&pin);
+    return status;
+}
+
+typedef struct SimpleCudaProcessingBufferLeaseV1 {
+    SimpleGpuProviderState *provider;
+    uint64_t generation;
+    SimpleCudaProcessingBufferProbeFnV1 attempt_fn;
+    SimpleCudaProcessingBufferAttemptV1 attempt;
+    int64_t ordinal;
+    int64_t bytes;
+    int64_t status;
+    int completed;
+    int pending;
+#ifdef _WIN32
+    DWORD owner;
+    HANDLE worker;
+    CRITICAL_SECTION mutex;
+    CONDITION_VARIABLE changed;
+#else
+    pthread_t owner;
+    pthread_t worker;
+    pthread_mutex_t mutex;
+    pthread_cond_t changed;
+#endif
+} SimpleCudaProcessingBufferLeaseV1;
+
+#ifdef _WIN32
+#define CUDA_PROBE_LOCK(lease) EnterCriticalSection(&(lease)->mutex)
+#define CUDA_PROBE_UNLOCK(lease) LeaveCriticalSection(&(lease)->mutex)
+#define CUDA_PROBE_WAIT(lease) SleepConditionVariableCS(&(lease)->changed, &(lease)->mutex, INFINITE)
+#define CUDA_PROBE_NOTIFY(lease) WakeConditionVariable(&(lease)->changed)
+static DWORD WINAPI simple_cuda_processing_buffer_worker_v1(LPVOID value) {
+#else
+#define CUDA_PROBE_LOCK(lease) pthread_mutex_lock(&(lease)->mutex)
+#define CUDA_PROBE_UNLOCK(lease) pthread_mutex_unlock(&(lease)->mutex)
+#define CUDA_PROBE_WAIT(lease) pthread_cond_wait(&(lease)->changed, &(lease)->mutex)
+#define CUDA_PROBE_NOTIFY(lease) pthread_cond_signal(&(lease)->changed)
+static void *simple_cuda_processing_buffer_worker_v1(void *value) {
+#endif
+    SimpleCudaProcessingBufferLeaseV1 *lease = value;
+    int64_t ordinal = lease->ordinal, bytes = lease->bytes;
+    /* The provider creates and destroys its context on this native thread.
+     * No probe call can replace or pop the incumbent caller's context. */
+    for (;;) {
+        int64_t status = lease->attempt_fn(ordinal, bytes, &lease->attempt);
+        CUDA_PROBE_LOCK(lease);
+        lease->status = status;
+        lease->pending = lease->attempt.context != 0 || lease->attempt.allocation != 0 ||
+            (bytes == 0 && status != 0);
+        lease->completed = 1;
+        CUDA_PROBE_NOTIFY(lease);
+        if (!lease->pending) {
+            CUDA_PROBE_UNLOCK(lease);
+            return 0;
+        }
+        while (lease->completed) CUDA_PROBE_WAIT(lease);
+        CUDA_PROBE_UNLOCK(lease);
+        ordinal = 0;
+        bytes = 0;
+    }
+}
+
+static int simple_cuda_processing_buffer_start_v1(SimpleCudaProcessingBufferLeaseV1 *lease) {
+#ifdef _WIN32
+    lease->owner = GetCurrentThreadId();
+    if (!InitializeCriticalSectionEx(&lease->mutex, 0, 0)) return 0;
+    InitializeConditionVariable(&lease->changed);
+    lease->worker = CreateThread(NULL, 0, simple_cuda_processing_buffer_worker_v1, lease, 0, NULL);
+    if (!lease->worker) {
+        DeleteCriticalSection(&lease->mutex);
+        return 0;
+    }
+#else
+    lease->owner = pthread_self();
+    if (pthread_mutex_init(&lease->mutex, NULL) != 0) return 0;
+    if (pthread_cond_init(&lease->changed, NULL) != 0) {
+        pthread_mutex_destroy(&lease->mutex);
+        return 0;
+    }
+    if (pthread_create(&lease->worker, NULL, simple_cuda_processing_buffer_worker_v1, lease) != 0) {
+        pthread_cond_destroy(&lease->changed);
+        pthread_mutex_destroy(&lease->mutex);
+        return 0;
+    }
+#endif
+    return 1;
+}
+
+static int64_t simple_cuda_processing_buffer_observe_v1(
+        SimpleCudaProcessingBufferLeaseV1 *lease, int retry) {
+    int64_t status;
+    CUDA_PROBE_LOCK(lease);
+    if (retry) {
+        lease->completed = 0;
+        CUDA_PROBE_NOTIFY(lease);
+    }
+    while (!lease->completed) CUDA_PROBE_WAIT(lease);
+    status = lease->status;
+    CUDA_PROBE_UNLOCK(lease);
+    return status;
+}
+
+static void simple_cuda_processing_buffer_join_v1(SimpleCudaProcessingBufferLeaseV1 *lease) {
+#ifdef _WIN32
+    WaitForSingleObject(lease->worker, INFINITE);
+    CloseHandle(lease->worker);
+    DeleteCriticalSection(&lease->mutex);
+#else
+    pthread_join(lease->worker, NULL);
+    pthread_cond_destroy(&lease->changed);
+    pthread_mutex_destroy(&lease->mutex);
+#endif
+}
+
+#undef CUDA_PROBE_LOCK
+#undef CUDA_PROBE_UNLOCK
+#undef CUDA_PROBE_WAIT
+#undef CUDA_PROBE_NOTIFY
+
+static void simple_cuda_processing_buffer_release_v1(SimpleCudaProcessingBufferLeaseV1 *lease) {
+    simple_gpu_lock();
+    if (lease->provider->generation == lease->generation && lease->provider->retained != 0)
+        lease->provider->retained--;
+    simple_gpu_unlock();
+    free(lease);
+}
+
+/* Trusted cold SFFI only. The caller owns the writable 24-byte packet: exact
+ * UUID followed by a zero-initialized native 64-bit cleanup token slot. */
+int64_t rt_cuda_processing_buffer_probe_begin_v1(
+        int64_t ordinal, int64_t bytes, int64_t packet_address, int64_t packet_size) {
+    SimpleGpuCallPinV1 pin;
+    SimpleCudaProcessingBufferLeaseV1 *lease;
+    uint8_t *packet = (uint8_t *)(uintptr_t)packet_address;
+    uint64_t token;
+    int64_t status;
+    if (ordinal < 0 || bytes <= 0 || bytes > SIMPLE_GPU_RESOURCE_MAX_BYTES_V1 ||
+            !packet || packet_size != 24) return -1;
+    memcpy(&token, packet + 16, sizeof(token));
+    if (token != 0) return -1;
+    if (!simple_gpu_call_acquire_v1(SIMPLE_GPU_BACKEND_CUDA,
+            "simple_cuda_processing_buffer_attempt_v1", &pin)) return -3;
+    lease = calloc(1, sizeof(*lease));
+    if (!lease) { simple_gpu_call_release_v1(&pin); return -1; }
+    simple_gpu_lock();
+    if (pin.state->phase != SIMPLE_GPU_PROVIDER_ACTIVE_V1 ||
+            pin.state->generation != pin.generation || pin.state->retained == UINT64_MAX) {
+        simple_gpu_unlock();
+        simple_gpu_call_release_v1(&pin);
+        free(lease);
+        return -3;
+    }
+    pin.state->retained++;
+    simple_gpu_unlock();
+    lease->provider = pin.state;
+    lease->generation = pin.generation;
+    lease->attempt_fn = (SimpleCudaProcessingBufferProbeFnV1)pin.symbol;
+    lease->ordinal = ordinal;
+    lease->bytes = bytes;
+    memcpy(lease->attempt.uuid, packet, sizeof(lease->attempt.uuid));
+    simple_gpu_call_release_v1(&pin);
+    if (!simple_cuda_processing_buffer_start_v1(lease)) {
+        simple_cuda_processing_buffer_release_v1(lease);
+        return -1;
+    }
+    status = simple_cuda_processing_buffer_observe_v1(lease, 0);
+    if (lease->pending) {
+        token = (uint64_t)(uintptr_t)lease;
+        memcpy(packet + 16, &token, sizeof(token));
+        return status == 0 ? -1 : status;
+    }
+    simple_cuda_processing_buffer_join_v1(lease);
+    simple_cuda_processing_buffer_release_v1(lease);
+    return status;
+}
+
+/* The token slot is linear, caller serialized and retried on its creating
+ * thread. A successful retry drains resources only and grants no proof. */
+int64_t rt_cuda_processing_buffer_probe_drain_v1(int64_t packet_address, int64_t packet_size) {
+    uint8_t *packet = (uint8_t *)(uintptr_t)packet_address;
+    uint64_t token;
+    SimpleCudaProcessingBufferLeaseV1 *lease;
+    int64_t status;
+    if (!packet || packet_size != 24) return -1;
+    memcpy(&token, packet + 16, sizeof(token));
+    if (token == 0) return -1;
+    lease = (SimpleCudaProcessingBufferLeaseV1 *)(uintptr_t)token;
+#ifdef _WIN32
+    if (lease->owner != GetCurrentThreadId()) return -1;
+#else
+    if (!pthread_equal(lease->owner, pthread_self())) return -1;
+#endif
+    status = simple_cuda_processing_buffer_observe_v1(lease, 1);
+    if (lease->pending)
+        return status == 0 ? -1 : status;
+    simple_cuda_processing_buffer_join_v1(lease);
+    token = 0;
+    memcpy(packet + 16, &token, sizeof(token));
+    simple_cuda_processing_buffer_release_v1(lease);
+    return 0;
+}
+
 GPU_CALL1(int64_t, rt_cuda_ctx_create, SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_ctx_create", -3, int64_t)
 GPU_CALL1(int64_t, rt_cuda_ctx_set_current, SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_ctx_set_current", -3, int64_t)
 GPU_CALL1(int64_t, rt_cuda_ctx_destroy, SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_ctx_destroy", -3, int64_t)
@@ -1938,6 +2528,61 @@ GPU_CALL0(int64_t, rt_vulkan_is_available, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan
 GPU_CALL0(int64_t, rt_vulkan_device_count, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_provider_device_count", 0)
 GPU_CALL0(int32_t, rt_vk_available, SIMPLE_GPU_BACKEND_VULKAN, "rt_vk_provider_available", 0)
 GPU_CALL0(int64_t, rt_vulkan_init, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_init", 0)
+
+int64_t rt_vulkan_selected_device_core_api_versions_v1(int64_t expected_token) {
+    typedef int64_t (*Fn)(int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(SIMPLE_GPU_BACKEND_VULKAN,
+            "rt_vulkan_selected_device_core_api_versions_v1", &pin)) return 0;
+    result = ((Fn)pin.symbol)(expected_token);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
+int64_t rt_vulkan_selected_device_compute_queue_v1(int64_t expected_token) {
+    typedef int64_t (*Fn)(int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(SIMPLE_GPU_BACKEND_VULKAN,
+            "rt_vulkan_selected_device_compute_queue_v1", &pin)) return 0;
+    result = ((Fn)pin.symbol)(expected_token);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
+int64_t rt_vulkan_selected_device_compute_limits_v1(int64_t expected_token, int64_t selector) {
+    typedef int64_t (*Fn)(int64_t, int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(SIMPLE_GPU_BACKEND_VULKAN,
+            "rt_vulkan_selected_device_compute_limits_v1", &pin)) return 0;
+    result = ((Fn)pin.symbol)(expected_token, selector);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
+int64_t rt_vulkan_selected_device_resource_bounds_v1(int64_t expected_token, int64_t selector) {
+    typedef int64_t (*Fn)(int64_t, int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(SIMPLE_GPU_BACKEND_VULKAN,
+            "rt_vulkan_selected_device_resource_bounds_v1", &pin)) return 0;
+    result = ((Fn)pin.symbol)(expected_token, selector);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
+int64_t rt_vulkan_async_session_static_origin_v1(int64_t session, int64_t expected_device_token) {
+    typedef int64_t (*Fn)(int64_t, int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(SIMPLE_GPU_BACKEND_VULKAN,
+            "rt_vulkan_async_session_static_origin_v1", &pin)) return 0;
+    result = ((Fn)pin.symbol)(session, expected_device_token);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
 
 int64_t rt_vulkan_selected_device_fp32_controls_v1(int64_t expected_token) {
     typedef int64_t (*Fn)(int64_t);

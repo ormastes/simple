@@ -518,6 +518,91 @@ Spec: `test/01_unit/browser_engine/form_control_chrome159_geometry_spec.spl`
 - Each plan cache is dropped once it holds 4096 plans. Text `.length` / `.len()`
   count bytes, matching byte indexing `s[i]`.
 
+## JS libraries in the page engine (2026-12-01, lane work/js-libs-gui-effects-20261201)
+
+Sanity guard: `test/03_system/feature/js/js_builtins_sanity_spec.spl` (11 its,
+~80 s, BrowserSession page per it). Engine: `src/lib/nogc_sync_mut/js/engine/`.
+
+- **Global object.** `window`/`globalThis`/top-level `this` are one namespace:
+  an identifier miss falls back to the window object's slot, and a window
+  property miss falls back to the global scope (`interpreter_eval.spl`
+  identifier arm, `interpreter_object.spl` `get_object_property` tail). UMD
+  bundles write `root.X = ...` and read `X` bare.
+- **Builtin values.** Native method stubs are cached per name as hidden globals
+  (`_cached_native_value`, `__simple_native_*`) — never `_register_native` on a
+  hot read, it grows the function table per read. `NATIVE_PROTO_METHOD` (-2001)
+  = `Array.prototype.slice` & co; `NATIVE_STATIC_METHOD` (-2002) = `Object.keys`
+  read as a value; it re-enters `eval_call` by NAME (`Member(Identifier(ctor))`),
+  so it is only listed for statics a by-name arm implements (`_is_call_site_static`).
+- **Trap: stub recursion.** A proto-method stub that re-dispatches through
+  `eval_call` lands in `_member_call_fallback` on a miss, which calls the stub
+  again — stack overflow (underscore/handlebars, rc=134). Answer such methods
+  directly in `_invoke_proto_method` (hasOwnProperty, propertyIsEnumerable,
+  isPrototypeOf, toString, call/apply/bind).
+- **Accessors.** `Object.defineProperty` get/set live in hidden
+  `__simple_get_<k>` / `__simple_set_<k>` slots; reads/writes consult them only
+  when `has_accessors` is set (cold path). Object-literal and class `get`/`set`
+  members use the same slots (parser emits `__simple_get_<k>` keys).
+- **Unary `+`** did not parse (`+"5"` was `undefined + "5"`); fixed in
+  `_js_parser_binary_operator_is_unary` with a `a++ + b` guard. ToPrimitive now
+  runs for unary +/-/~ and numeric binary ops, gated on an object operand first.
+- **Probe harness.** Seed `run` of a driver that opens a `BrowserSession` and
+  evaluates a library file, then a probe that assigns `__r`; read globals via
+  `window.X`. Simple string literals interpolate `{...}` — escape JS object
+  literals as `{{ }}` in specs.
+- **Library sanity suite** (2026-12-01): `test/03_system/feature/js/libs/` —
+  one green `*_sanity_spec.spl` + one `@tag:in-development` spec per area
+  (utility, date, template, ui, chart), fixtures + licenses in
+  `test/fixtures/js/libs/`. Each `it` loads fixtures into a BrowserSession page
+  (`run_after_libraries`), 30-220 s per file. Flip an in-development scenario
+  by moving it to the sanity file; open rows are todo 706-713.
+- **ES2015 params** are lowered in the PARSER (`_js_parser_lower_params`):
+  defaults/rest/destructuring become a JS prologue on the body source. The
+  interpreter still binds params by plain name — keep it that way (perf lane).
+- **Date/Map/Set/WeakMap/WeakSet** are JS source (`JS_BUILTIN_POLYFILL_SOURCE`,
+  `interpreter_object.spl`) installed on the first identifier miss of one of
+  those names. Date is UTC with a deterministic clock (`NATIVE_CLOCK_NOW` =
+  2026-01-01Z + `timer_current_time_ms`, so `advance_time` moves it).
+  keys/values/entries return arrays — no iterator protocol yet (todo 712).
+- **Truncation is real now.** `pop`/`shift`/`splice`/`length = n` call
+  `ObjectStore.truncate_array`, which marks detached index slots
+  `DEAD_SLOT_OWNER` (-7); `sync_prop_slots` must skip them. Polyfills may splice.
+
+## Real-library language gaps closed (2026-12-02, lane work/js-libs-fixes-20261202)
+
+Green and moved to sanity: React.createElement, Chart.register, dayjs, Mustache, underscore,
+plus 7 builtins scenarios (labels, destructuring defaults, getters, stale
+slots, array ToPrimitive, Map/Set for-of/spread, shorthand methods).
+
+- **Parser:** labels (`L: for`, `break L`/`continue L` ->
+  `LabeledStmt`; loops read `pending_loop_label`), function-declaration hoisting
+  (`_js_parser_hoist_fn_decls`), `return!0`, `void`, `typeof(`, nested/default
+  destructuring (`_js_parser_binding_target`), object members
+  (`_js_parser_object_member`: spread, computed, get/set, methods), class fields
+  and statics (`__simple_sfield_`/`__simple_static_` keys). A sign after a
+  keyword is unary, unless the keyword follows `.` (`rxjs.of + ','`).
+- **Trap: arrow `this`.** Arrows must take `this` from their closure env
+  (`_arrow_lexical_this`), not the call site; class fields exposed this (marked).
+- **Trap: spread calls** lower to `.apply(recv, ...)` — pass the member's
+  receiver (`_js_parser_spread_receiver`), never null.
+- **Trap: `push.apply(arr, xs)`** used to mutate a COPY; `_invoke_proto_method`
+  now works on the real array and writes array-likes back.
+- **`abstract_equals` was strict.** Loose `==` now coerces primitives and runs
+  ToPrimitive when one side is an object (dayjs). `{} == '[object Object]'` is
+  still false.
+- **`Array(n)` / `new Array(n)`** make n holes (`_js_array_ctor_call`).
+  `String.prototype.search` added (Mustache); `fn.length` = params before the first default or rest (the parser appends a hidden `__simple_len_<k>`; underscore sizes `Array(fn.length)`).
+- **Trap: class fields are a step, not constructor text.** The parser emits
+  them as a hidden `__simple_fields` member; `_js_init_fields` runs it at
+  base-constructor entry and right after each `super()` returns (also the
+  implicit one, and one nested in a block). Splicing them into the constructor
+  ran them before `super()` and dropped the implicit `super(...args)`.
+- **Setter errors propagate:** `_assign_object_property` / `_write_member_value`
+  return a result; never discard a setter call's result.
+- **Trap: do not make an identifier miss throw ReferenceError.** Without `var`
+  hoisting, react-dom/Vue/rxjs read vars before their assignment and die.
+  Catchable ReferenceError waits on scope resolution (JS perf lane); todo 711.
+
 ## Simple page scripts (`<script type="text/simple">`) — 2026-12-01
 
 Design: `doc/05_design/ui/web/simple_page_script_shared_execution.md`. Read its shared-component table before touching script execution in either the JS engine or the Simple page path.
@@ -609,3 +694,53 @@ running Simple callbacks or a real clock there would fire timers in the middle o
 Trap: a Simple `body_text` callback resets the document and kills a running interval, so
 specs observe Simple timers through `title`. Spec: `browser_session_async_spec.spl`
 WEB-PUMP-001..004.
+
+## GUI effects suite and script-originated dispatch (2026-12-01, lane work/js-gui-effects-20261201)
+
+- **Suite:** `test/03_system/feature/web_platform/effects/` —
+  `widget_effects_sanity_spec.spl`, `interaction_effects_sanity_spec.spl`
+  (green regression guards) and `gui_effects_in_development_spec.spl`
+  (`@tag:in-development`, todo rows 713-715). Each scenario goes through the
+  spec-local `run_effect(html, steps)`: a step is a script, `adv:N` (16 ms
+  frames), or a host gesture `click:<id>` / `down|move|up:<id>:x,y`.
+- **Oracle method:** expected values come from Chromium 1255 headless driven
+  over CDP with real frames (`Runtime.evaluate` + `Input.dispatchMouseEvent`).
+  `chrome --headless --dump-dom` does NOT run frames (no rAF, timers or
+  transitions advance), so it is not an oracle for effects. Keep the same
+  HTML/script on both sides. Trap (2026-12-01): `Input.dispatchMouseEvent`
+  timed out (10 s) on the first gesture in every run, including a
+  gesture-only fresh session, so gesture cases could not be re-verified that
+  day; script-only cases were fine.
+- **Script dispatch design (one registry):** the session table
+  `BrowserRuntimeState.dom_callable_listeners` stays the only listener
+  registry. Every rebuild publishes a read-only view of it into the
+  interpreter (`host_listener_view_*`, `_browser_dom_listener_view`).
+  `dispatchEvent` from script (`_native_dom_event_dispatch`,
+  `interpreter_native.spl`) walks the JS `parentNode` chain (+ document and
+  window when connected) and, per node, snapshots the view with the pending
+  `pending_host_event_*` registrations replayed over it, so listeners added
+  earlier in the same script are found and listeners added during dispatch do
+  not run for that node. `once` and removals during dispatch go through
+  pending `remove` ops; the host executor also queues one when it retires a
+  `once` listener, so a nested script dispatch never refires it. A listener
+  exception is logged and dispatch continues (Chrome); re-dispatching an event
+  mid-dispatch throws InvalidStateError (`host_event_dispatching_ids`).
+  Deviations: a plain object is accepted as an event and a non-object
+  argument returns false without dispatching (Chrome throws TypeError for
+  both) — the hardening fixture dispatches a plain object and the
+  ScriptRunner host (script_dom_bridge_spec) a bare type string.
+- **click():** prelude `__simple_el_click` dispatches `new MouseEvent('click')`
+  (isTrusted false, detail 0); checkbox toggles before dispatch, reverts on
+  preventDefault, else fires input + change (Chrome marks those two trusted;
+  ours are not); summary toggles its details. Event/UIEvent/MouseEvent/
+  KeyboardEvent/FocusEvent/CustomEvent are prelude JS constructors writing the
+  host flag names (`propagationStopped`, `immediatePropagationStopped`,
+  `defaultPrevented`).
+- **Open gaps:** todo 714 — appending a new element directly under `<body>`
+  from script fails the DOM publish with `invalid_document`
+  (`adopt_host_body_bridge` needs an unchanged element count;
+  `_refresh_dom_node` cannot bind new nodes); appending inside a div works.
+  Breaks tooltips/toasts. Todo 715 — no layout readback for scripts (no
+  `getComputedStyle`, fixed `getBoundingClientRect`, no `offsetWidth`/
+  `offsetTop`), blocking transition/keyframe/transform/CSS-variable/sticky/
+  flex-grid reflow effects.

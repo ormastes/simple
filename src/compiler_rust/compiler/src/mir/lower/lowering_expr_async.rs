@@ -41,6 +41,45 @@ impl<'a> MirLowerer<'a> {
         self.lambda_param_types.truncate(outer_lambda_params);
         let body_reg = body_reg?;
 
+        // HIR drops a lambda's locals (its params and any `val` in a block
+        // body) once the body is lowered, so their indices can lie past the
+        // enclosing function's local table. The backends infer "implicit param
+        // slots" as `max(LocalAddr index) + 1 - (params + locals)`
+        // (`codegen::shared::implicit_local_param_slots`), so one such index
+        // shifted EVERY local of the enclosing function onto its neighbour's
+        // Cranelift variable: `val s: f64 = e.reduce(0.0, \acc, x: x)` stored
+        // into the `[f64]` local's i64 slot and read back 0.0, and an `[i64]`
+        // local after an `[f32]` reduce read as 0. Declare the indices the
+        // lambda's blocks use so the count stays exact.
+        // doc/08_tracking/bug/array_reduce_f64_returns_box_bits_native_2026-12-01.md
+        self.with_func(|func, _| {
+            let max_index = func
+                .blocks
+                .iter()
+                .filter(|block| block.id.0 >= body_block.0)
+                .flat_map(|block| block.instructions.iter())
+                .filter_map(|inst| match inst {
+                    MirInst::LocalAddr { local_index, .. } => Some(*local_index),
+                    _ => None,
+                })
+                .max();
+            if let Some(max_index) = max_index {
+                while func.params.len() + func.locals.len() <= max_index {
+                    let index = func.params.len() + func.locals.len();
+                    let ty = param_local_indices
+                        .iter()
+                        .position(|&p| p == index)
+                        .map_or(TypeId::ANY, |i| params[i].1);
+                    func.locals.push(crate::mir::function::MirLocal {
+                        name: format!("$lambda_local_{index}"),
+                        ty,
+                        kind: crate::mir::effects::LocalKind::Local,
+                        is_ghost: false,
+                    });
+                }
+            }
+        })?;
+
         // Add return terminator to body block
         self.with_func(|func, current_block| {
             let block = func.block_mut(current_block).unwrap();

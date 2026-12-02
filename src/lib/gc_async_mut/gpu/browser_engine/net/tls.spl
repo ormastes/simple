@@ -13,6 +13,12 @@ use std.gc_async_mut.gpu.browser_engine.net.entity.tls_types.{TlsConfig, CertCha
 use std.gc_async_mut.gpu.browser_engine.shared.error.{BrowserError, network_error}
 use std.gc_async_mut.gpu.browser_engine.shared.logging.{Logger}
 use std.common.net.host_name.{HostName, HostIdentity, host_identity_parse}
+use std.common.types.{Timestamp}
+use std.io_runtime.{time_now_unix_micros}
+use std.gc_async_mut.io.tls_sffi.{
+    TlsClientConnection, TlsConnectionInfo,
+    tls_get_connection_info, tls_is_handshake_complete
+}
 use std.nogc_sync_mut.io.browser_net_runtime.{
     browser_runtime_string_free,
     browser_tls_connect, browser_tls_connect_address,
@@ -20,6 +26,28 @@ use std.nogc_sync_mut.io.browser_net_runtime.{
     browser_tls_read, browser_tls_read_timeout, browser_tls_read_bytes_timeout,
     browser_tls_close, browser_tls_protocol
 }
+
+pub enum TlsFailureKind:
+    None
+    PeerVerificationDisabled
+    EmptyTrustStore
+    ProtocolVersionRejected
+    HandshakeIncomplete
+    WeakCipherSuite
+    EmptyCertificateChain
+    HostnameMismatch
+    UntrustedIssuer
+    SelfSignedCertificate
+    CertificateExpired
+    CertificateNotYetValid
+    InvalidHostname
+    InvalidPort
+    DeadlineExceeded
+    TransportFailure
+
+pub struct TlsCertificateResult:
+    failure: TlsFailureKind
+    reason: text
 
 pub class TlsConnection:
     host: text
@@ -113,8 +141,14 @@ pub class TlsManager:
                 "X25519MLKEM768 required but not enabled in browser TLS config"
             ))
 
-        if self.config.min_version != TlsVersion.Tls13:
-            return Err(network_error("Pure-Simple browser HTTPS requires a TLS 1.3 minimum"))
+        match self.config.min_version:
+            TlsVersion.Tls12:
+                if self.config.require_x25519_mlkem768:
+                    return Err(network_error(
+                        "X25519MLKEM768 requires a TLS 1.3 minimum"
+                    ))
+            TlsVersion.Tls13:
+                pass_dn
 
         if host.len() == 0:
             return Err(network_error("TLS handshake: empty hostname"))
@@ -132,9 +166,6 @@ pub class TlsManager:
         if timeout_ms <= 0:
             return Err(network_error("TLS handshake: deadline exceeded"))
 
-        val version = negotiate_version(self.config.min_version)
-        val cipher = default_cipher(version)
-
         val handle_result = if resolved_address:
             browser_tls_connect_address(
                 address, port, host, timeout_ms
@@ -145,6 +176,21 @@ pub class TlsManager:
             Err(e): return Err(network_error("TLS handshake failed for {host}:{port}: {e}"))
             Ok(value): value
 
+        val sffi_conn = TlsClientConnection(
+            handle: handle,
+            host: host,
+            port: port,
+            is_valid: true
+        )
+        match tls_is_handshake_complete(sffi_conn):
+            Ok(complete):
+                if not complete:
+                    val _ = browser_tls_close(handle)
+                    return Err(network_error("TLS handshake incomplete for {host}:{port}"))
+            Err(reason):
+                val _ = browser_tls_close(handle)
+                return Err(network_error("TLS handshake completion check failed for {host}:{port}: {reason}"))
+
         val negotiated = browser_tls_protocol(handle)
         if negotiated == nil:
             val _ = browser_tls_close(handle)
@@ -152,13 +198,30 @@ pub class TlsManager:
         val negotiated_text = negotiated!
         match validated_negotiated_tls_version(negotiated_text, self.config.min_version):
             Ok(actual_version):
-                self.logger.info("TLS handshake complete for {host}:{port} ({negotiated_text})")
+                val info_res = tls_get_connection_info(sffi_conn)
+                val cipher_suite = match info_res:
+                    Ok(info):
+                        if info.cipher_suite.trim() == "":
+                            val _ = browser_runtime_string_free(negotiated_text)
+                            val _ = browser_tls_close(handle)
+                            return Err(network_error("TLS cipher suite metadata unavailable for {host}:{port}"))
+                        val cipher_failure = classify_tls_cipher_suite(info.cipher_suite)
+                        if cipher_failure != TlsFailureKind.None:
+                            val _ = browser_runtime_string_free(negotiated_text)
+                            val _ = browser_tls_close(handle)
+                            return Err(network_error("TLS weak or unsupported cipher suite for {host}:{port}: {info.cipher_suite}"))
+                        info.cipher_suite
+                    Err(reason):
+                        val _ = browser_runtime_string_free(negotiated_text)
+                        val _ = browser_tls_close(handle)
+                        return Err(network_error("TLS connection info unavailable for {host}:{port}: {reason}"))
+                self.logger.info("TLS handshake complete for {host}:{port} ({negotiated_text}, {cipher_suite})")
                 val _ = browser_runtime_string_free(negotiated_text)
                 Ok(TlsConnection.create(
                     host,
                     port,
                     actual_version,
-                    cipher,
+                    cipher_suite,
                     handle,
                     self.config.enable_x25519_mlkem768
                 ))
@@ -168,38 +231,246 @@ pub class TlsManager:
                 Err(error)
 
 pub fn validated_negotiated_tls_version(protocol: text, min_version: TlsVersion) -> Result<TlsVersion, BrowserError>:
-    if protocol == "TLSv1.3":
+    val normalized = protocol.trim()
+    if normalized == "TLSv1.3" or normalized == "TLS 1.3":
         return Ok(TlsVersion.Tls13)
-    if protocol == "TLSv1.2":
+    if normalized == "TLSv1.2" or normalized == "TLS 1.2":
         match min_version:
             TlsVersion.Tls12: return Ok(TlsVersion.Tls12)
             TlsVersion.Tls13: return Err(network_error("TLS 1.2 is below the configured TLS 1.3 minimum"))
     Err(network_error("Unsupported or missing negotiated TLS protocol: {protocol}"))
 
-pub fn verify_certificate(chain: CertChain, hostname: text) -> Result<(), BrowserError>:
+pub fn classify_tls_cipher_suite(cipher: text) -> TlsFailureKind:
+    val upper = cipher.trim().to_upper()
+    if upper == "":
+        return TlsFailureKind.WeakCipherSuite
+    if (upper.contains("NULL") or upper.contains("EXPORT") or
+            upper.contains("RC4") or upper.contains("3DES") or
+            upper.contains("_DES_") or upper.contains("-DES-") or
+            upper.contains("MD5") or upper.contains("ANON")):
+        return TlsFailureKind.WeakCipherSuite
+    TlsFailureKind.None
+
+pub fn classify_tls_error_message(message: text) -> TlsFailureKind:
+    val lo = message.trim().to_lower()
+    if lo == "":
+        return TlsFailureKind.None
+    if lo.contains("self-signed") or lo.contains("self signed"):
+        return TlsFailureKind.SelfSignedCertificate
+    if lo.contains("expired"):
+        return TlsFailureKind.CertificateExpired
+    if lo.contains("not yet valid"):
+        return TlsFailureKind.CertificateNotYetValid
+    if lo.contains("hostname") or lo.contains("san") or lo.contains("tls-hostname"):
+        return TlsFailureKind.HostnameMismatch
+    if lo.contains("trust anchor") or lo.contains("untrusted") or lo.contains("issuer") or lo.contains("unknown ca"):
+        return TlsFailureKind.UntrustedIssuer
+    if lo.contains("chain is empty"):
+        return TlsFailureKind.EmptyCertificateChain
+    if lo.contains("incomplete"):
+        return TlsFailureKind.HandshakeIncomplete
+    if lo.contains("cipher"):
+        return TlsFailureKind.WeakCipherSuite
+    if lo.contains("protocol") or lo.contains("tls-protocol") or lo.contains("tls 1.") or lo.contains("sslv"):
+        return TlsFailureKind.ProtocolVersionRejected
+    if lo.contains("deadline") or lo.contains("timeout") or lo.contains("tls-timeout"):
+        return TlsFailureKind.DeadlineExceeded
+    if lo.contains("invalid port"):
+        return TlsFailureKind.InvalidPort
+    if lo.contains("invalid hostname") or lo.contains("empty hostname"):
+        return TlsFailureKind.InvalidHostname
+    TlsFailureKind.TransportFailure
+
+fn _cert_field_value(cert_desc: text, key_lower: text) -> text?:
+    for part in cert_desc.split(";"):
+        val trimmed = part.trim()
+        val eq_pos = trimmed.index_of("=") ?? -1
+        if eq_pos > 0:
+            val k = trimmed.slice(0, eq_pos).trim().to_lower()
+            if k == key_lower:
+                return Some(trimmed.slice(eq_pos + 1, trimmed.byte_len()).trim())
+    None
+
+fn _cert_has_metadata(cert_desc: text) -> bool:
+    for part in cert_desc.split(";"):
+        val trimmed = part.trim()
+        val eq_pos = trimmed.index_of("=") ?? -1
+        if eq_pos > 0:
+            val k = trimmed.slice(0, eq_pos).trim().to_lower()
+            if (k == "cn" or k == "san" or k == "notbefore" or k == "notafter" or
+                    k == "expired" or k == "notyetvalid" or k == "selfsigned" or k == "issuer"):
+                return true
+    false
+
+fn _parse_non_neg_i64(raw: text) -> i64?:
+    val t = raw.trim()
+    if t.len() == 0:
+        return None
+    var acc: i64 = 0
+    var i = 0
+    val n = t.byte_len()
+    while i < n:
+        val b = t.byte_at(i) as i64
+        if b < 48 or b > 57:
+            return None
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    Some(acc)
+
+fn _strip_san_prefix(entry: text) -> text:
+    val trimmed = entry.trim()
+    val lo = trimmed.to_lower()
+    if lo.starts_with("dns:"):
+        return trimmed.slice(4, trimmed.byte_len()).trim()
+    if lo.starts_with("ip:"):
+        return trimmed.slice(3, trimmed.byte_len()).trim()
+    trimmed
+
+fn _normalize_tls_host_for_match(raw: text) -> text:
+    val t = raw.trim().to_lower()
+    if t.starts_with("[") and t.ends_with("]") and t.byte_len() > 2:
+        return t.slice(1, t.byte_len() - 1)
+    t
+
+fn _cert_matches_hostname(leaf_cert: text, hostname: text) -> bool:
+    val norm_host = _normalize_tls_host_for_match(hostname)
+    if norm_host == "":
+        return false
+    if not _cert_has_metadata(leaf_cert):
+        return check_hostname(_normalize_tls_host_for_match(leaf_cert), norm_host)
+    if val Some(san_raw) = _cert_field_value(leaf_cert, "san"):
+        for raw_entry in san_raw.split(","):
+            val entry = _normalize_tls_host_for_match(_strip_san_prefix(raw_entry))
+            if entry != "" and check_hostname(entry, norm_host):
+                return true
+        return false
+    if val Some(cn_raw) = _cert_field_value(leaf_cert, "cn"):
+        return check_hostname(_normalize_tls_host_for_match(cn_raw), norm_host)
+    false
+
+fn _cert_leaf_identity_name(leaf_cert: text) -> text:
+    if not _cert_has_metadata(leaf_cert):
+        return leaf_cert.trim().to_lower()
+    if val Some(cn_raw) = _cert_field_value(leaf_cert, "cn"):
+        return cn_raw.trim().to_lower()
+    ""
+
+pub fn verify_certificate_at(chain: CertChain, hostname: text, now_unix_s: Timestamp) -> TlsCertificateResult:
     if chain.certs.len() == 0:
-        return Err(network_error("Certificate chain is empty"))
+        return TlsCertificateResult(
+            failure: TlsFailureKind.EmptyCertificateChain,
+            reason: "Certificate chain is empty"
+        )
 
     val leaf_cert = chain.certs[0]
-    if not check_hostname(leaf_cert, hostname):
-        return Err(network_error("Certificate hostname mismatch: expected {hostname}, got {leaf_cert}"))
+    val leaf_lower = leaf_cert.trim().to_lower()
+    if leaf_lower == "" or leaf_lower == "self-signed" or leaf_lower.contains("selfsigned=true"):
+        return TlsCertificateResult(
+            failure: TlsFailureKind.SelfSignedCertificate,
+            reason: "Self-signed certificate rejected"
+        )
+
+    if val Some(exp_flag) = _cert_field_value(leaf_cert, "expired"):
+        if exp_flag.to_lower() == "true":
+            return TlsCertificateResult(
+                failure: TlsFailureKind.CertificateExpired,
+                reason: "Certificate is expired"
+            )
+    if val Some(nyv_flag) = _cert_field_value(leaf_cert, "notyetvalid"):
+        if nyv_flag.to_lower() == "true":
+            return TlsCertificateResult(
+                failure: TlsFailureKind.CertificateNotYetValid,
+                reason: "Certificate is not yet valid"
+            )
+
+    val effective_now = now_unix_s.value
+    if effective_now > 0:
+        if val Some(nb_raw) = _cert_field_value(leaf_cert, "notbefore"):
+            match _parse_non_neg_i64(nb_raw):
+                Some(nb):
+                    if effective_now < nb:
+                        return TlsCertificateResult(
+                            failure: TlsFailureKind.CertificateNotYetValid,
+                            reason: "Certificate is not yet valid (notBefore={nb}, now={effective_now})"
+                        )
+                None:
+                    return TlsCertificateResult(
+                        failure: TlsFailureKind.CertificateNotYetValid,
+                        reason: "Certificate has invalid notBefore timestamp"
+                    )
+        if val Some(na_raw) = _cert_field_value(leaf_cert, "notafter"):
+            match _parse_non_neg_i64(na_raw):
+                Some(na):
+                    if effective_now > na:
+                        return TlsCertificateResult(
+                            failure: TlsFailureKind.CertificateExpired,
+                            reason: "Certificate is expired (notAfter={na}, now={effective_now})"
+                        )
+                None:
+                    return TlsCertificateResult(
+                        failure: TlsFailureKind.CertificateExpired,
+                        reason: "Certificate has invalid notAfter timestamp"
+                    )
+
+    if not _cert_matches_hostname(leaf_cert, hostname):
+        return TlsCertificateResult(
+            failure: TlsFailureKind.HostnameMismatch,
+            reason: "Certificate hostname mismatch: expected {hostname}, got {leaf_cert}"
+        )
 
     if chain.ca_certs.len() == 0:
-        return Err(network_error("Certificate chain has no trust anchor"))
+        return TlsCertificateResult(
+            failure: TlsFailureKind.UntrustedIssuer,
+            reason: "Certificate chain has no trust anchor"
+        )
 
     val trusted = default_trusted_certs()
+    val leaf_identity = _cert_leaf_identity_name(leaf_cert)
+    var saw_self_signed_ca = false
     var i = 0
     while i < chain.ca_certs.len():
         val ca = chain.ca_certs[i]
         i = i + 1
+        var is_trusted = false
         var j = 0
         while j < trusted.len():
             val root = trusted[j]
             j = j + 1
             if ca == root:
-                return Ok(())
+                is_trusted = true
+                break
+        if is_trusted:
+            if val Some(issuer_name) = _cert_field_value(leaf_cert, "issuer"):
+                if issuer_name != "" and issuer_name != ca:
+                    return TlsCertificateResult(
+                        failure: TlsFailureKind.UntrustedIssuer,
+                        reason: "Certificate issuer '{issuer_name}' does not match trusted anchor '{ca}'"
+                    )
+            return TlsCertificateResult(
+                failure: TlsFailureKind.None,
+                reason: "ok"
+            )
+        if leaf_identity != "" and ca.trim().to_lower() == leaf_identity:
+            saw_self_signed_ca = true
 
-    Err(network_error("Certificate trust anchor is not trusted"))
+    if saw_self_signed_ca:
+        return TlsCertificateResult(
+            failure: TlsFailureKind.SelfSignedCertificate,
+            reason: "Self-signed certificate issuer is not trusted"
+        )
+    TlsCertificateResult(
+        failure: TlsFailureKind.UntrustedIssuer,
+        reason: "Certificate trust anchor is not trusted"
+    )
+
+pub fn verify_certificate(chain: CertChain, hostname: text) -> Result<(), BrowserError>:
+    val now_s = time_now_unix_micros() / 1000000
+    val verdict = verify_certificate_at(chain, hostname, Timestamp(value: now_s))
+    match verdict.failure:
+        TlsFailureKind.None:
+            Ok(())
+        _:
+            Err(network_error(verdict.reason))
 
 pub fn check_hostname(cert_cn: text, hostname: text) -> bool:
     val cn = cert_cn.to_lower()

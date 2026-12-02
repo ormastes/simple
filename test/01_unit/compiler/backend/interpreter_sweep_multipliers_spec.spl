@@ -1,0 +1,188 @@
+# Unit tests for pure-Simple HIR interpreter Track A sweep multipliers:
+# - HirBinOp.Pow (`**`, op=5) on i64, f64, and mixed operands
+# - Value.Float builtin methods (sqrt, trig, log, floor, ceil, round, trunc, pow, clamp, fdiv, predicates)
+# - Value.Int.fdiv, Value.Tuple.len/is_empty, Value.String/Bool.to_string
+# - Value.Array methods (append, concat, extend, insert, remove, sort, map, filter)
+# - write_back on Field and Index places (self.items.push / matrix[0].push)
+# - interpreter_run_abi rt_math_* bindings
+#
+# @cover src/compiler/70.backend/backend/interpreter_binop.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+
+use std.spec.{describe, it, expect, step}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+use compiler.backend.env.{Environment, EvalContext}
+use compiler.backend.backend_types.*
+use compiler.hir.hir.*
+use compiler.common.diagnostics.span.{Span}
+
+fn make_ctx(backend: InterpreterBackendImpl) -> EvalContext:
+    val mod = HirModule(name: "sweep_mult_fixture", path: "sweep_mult_fixture.spl", symbols: SymbolTable.new())
+    EvalContext(env: Environment.new(), module: mod, backend: backend, names: {}, fn_by_name: {}, has_fn_index: false, strict_mem: false)
+
+fn hir_int(n: i64) -> HirExpr:
+    val sp = Span.default()
+    HirExpr(kind: HirExprKind.IntLit(n, nil), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+
+fn hir_float(x: f64) -> HirExpr:
+    val sp = Span.default()
+    HirExpr(kind: HirExprKind.FloatLit(x, nil), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+
+fn hir_str(s: text) -> HirExpr:
+    val sp = Span.default()
+    HirExpr(kind: HirExprKind.StringLit(s, nil), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+
+fn hir_bool(b: bool) -> HirExpr:
+    val sp = Span.default()
+    HirExpr(kind: HirExprKind.BoolLit(b), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+
+fn hir_var(name: text) -> HirExpr:
+    val sp = Span.default()
+    HirExpr(kind: HirExprKind.NamedVar(SymbolId.new(1), name), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+
+fn hir_field(base: HirExpr, field: text) -> HirExpr:
+    val sp = Span.default()
+    HirExpr(kind: HirExprKind.Field(base, field, nil), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+
+fn hir_index(base: HirExpr, idx: i64) -> HirExpr:
+    val sp = Span.default()
+    HirExpr(kind: HirExprKind.Index(base, hir_int(idx)), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+
+fn hir_arg(e: HirExpr) -> HirCallArg:
+    HirCallArg(has_name: false, name: "", value: e, span: Span.default())
+
+fn hir_val_expr(v: Value, ctx: EvalContext) -> HirExpr:
+    val sp = Span.default()
+    match v:
+        case Value.Int(n): hir_int(n)
+        case Value.Float(f): hir_float(f)
+        case Value.String(s): hir_str(s)
+        case Value.Bool(b): hir_bool(b)
+        case Value.Array(elems):
+            var exprs: [HirExpr] = []
+            for el in elems:
+                exprs = exprs.push(hir_val_expr(el, ctx))
+            HirExpr(kind: HirExprKind.ArrayLit(exprs, nil), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+        case Value.Tuple(elems):
+            var exprs: [HirExpr] = []
+            for el in elems:
+                exprs = exprs.push(hir_val_expr(el, ctx))
+            HirExpr(kind: HirExprKind.TupleLit(exprs), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+        case _:
+            HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+
+fn call_method(backend: InterpreterBackendImpl, recv_expr: HirExpr, method_name: text, args: [HirCallArg], ctx: EvalContext) -> Result<Value, BackendError>:
+    backend.eval_builtin_method(recv_expr, method_name, args, ctx, Span.default())
+
+describe "Interpreter HirBinOp.Pow (**)":
+    it "computes integer, float, and mixed powers":
+        step("verify integer, float, and mixed **")
+        val backend = InterpreterBackendImpl.new()
+        val sp = Span.default()
+        expect(backend.eval_binop(HirBinOp.Pow, Value.Int(2), Value.Int(10), sp, false, false)).to_equal(Ok(Value.Int(1024)))
+        expect(backend.eval_binop(HirBinOp.Pow, Value.Int(42), Value.Int(0), sp, false, false)).to_equal(Ok(Value.Int(1)))
+        expect(backend.eval_binop(HirBinOp.Pow, Value.Int(-2), Value.Int(3), sp, false, false)).to_equal(Ok(Value.Int(-8)))
+        expect(backend.eval_binop(HirBinOp.Pow, Value.Float(2.0), Value.Float(3.0), sp, false, false)).to_equal(Ok(Value.Float(8.0)))
+        expect(backend.eval_binop(HirBinOp.Pow, Value.Float(9.0), Value.Float(0.5), sp, false, false)).to_equal(Ok(Value.Float(3.0)))
+        expect(backend.eval_binop(HirBinOp.Pow, Value.Int(2), Value.Float(3.0), sp, false, false)).to_equal(Ok(Value.Float(8.0)))
+        val neg_err = backend.eval_binop(HirBinOp.Pow, Value.Int(2), Value.Int(-1), sp, false, false)
+        expect(neg_err.is_err()).to_equal(true)
+
+describe "Interpreter Value.Float methods":
+    it "dispatches sqrt, abs, floor, ceil, round, trunc, trig, exp/log, min/max/clamp, fdiv, predicates":
+        step("verify Float builtin method dispatch")
+        val backend = InterpreterBackendImpl.new()
+        val ctx = make_ctx(backend)
+        expect(call_method(backend, hir_float(25.0), "sqrt", [], ctx)).to_equal(Ok(Value.Float(5.0)))
+        expect(call_method(backend, hir_float(-3.5), "abs", [], ctx)).to_equal(Ok(Value.Float(3.5)))
+        expect(call_method(backend, hir_float(3.7), "floor", [], ctx)).to_equal(Ok(Value.Float(3.0)))
+        expect(call_method(backend, hir_float(3.2), "ceil", [], ctx)).to_equal(Ok(Value.Float(4.0)))
+        expect(call_method(backend, hir_float(2.6), "round", [], ctx)).to_equal(Ok(Value.Float(3.0)))
+        expect(call_method(backend, hir_float(-3.9), "trunc", [], ctx)).to_equal(Ok(Value.Float(-3.0)))
+        expect(call_method(backend, hir_float(-3.9), "truncate", [], ctx)).to_equal(Ok(Value.Float(-3.0)))
+        expect(call_method(backend, hir_float(-3.9), "to_int", [], ctx)).to_equal(Ok(Value.Int(-3)))
+        expect(call_method(backend, hir_float(-3.9), "to_i64", [], ctx)).to_equal(Ok(Value.Int(-3)))
+        expect(call_method(backend, hir_float(0.0), "sin", [], ctx)).to_equal(Ok(Value.Float(0.0)))
+        expect(call_method(backend, hir_float(0.0), "cos", [], ctx)).to_equal(Ok(Value.Float(1.0)))
+        expect(call_method(backend, hir_float(0.0), "exp", [], ctx)).to_equal(Ok(Value.Float(1.0)))
+        expect(call_method(backend, hir_float(1.0), "ln", [], ctx)).to_equal(Ok(Value.Float(0.0)))
+        expect(call_method(backend, hir_float(8.0), "log2", [], ctx)).to_equal(Ok(Value.Float(3.0)))
+        expect(call_method(backend, hir_float(100.0), "log10", [], ctx)).to_equal(Ok(Value.Float(2.0)))
+        expect(call_method(backend, hir_float(2.0), "pow", [hir_arg(hir_int(4))], ctx)).to_equal(Ok(Value.Float(16.0)))
+        expect(call_method(backend, hir_float(3.0), "hypot", [hir_arg(hir_float(4.0))], ctx)).to_equal(Ok(Value.Float(5.0)))
+        expect(call_method(backend, hir_float(10.0), "clamp", [hir_arg(hir_float(0.0)), hir_arg(hir_float(5.0))], ctx)).to_equal(Ok(Value.Float(5.0)))
+        expect(call_method(backend, hir_float(-7.5), "fdiv", [hir_arg(hir_float(2.0))], ctx)).to_equal(Ok(Value.Float(-4.0)))
+        expect(call_method(backend, hir_float(1.5), "to_text", [], ctx)).to_equal(Ok(Value.String("1.5")))
+        expect(call_method(backend, hir_float(1.5), "is_finite", [], ctx)).to_equal(Ok(Value.Bool(true)))
+
+describe "Interpreter Value.Int.fdiv, Value.Tuple, Value.String/Bool.to_string":
+    it "computes floor division and tuple/string/bool methods":
+        step("verify Int.fdiv, Tuple.len/is_empty, String/Bool.to_string")
+        val backend = InterpreterBackendImpl.new()
+        val ctx = make_ctx(backend)
+        expect(call_method(backend, hir_int(7), "fdiv", [hir_arg(hir_int(2))], ctx)).to_equal(Ok(Value.Int(3)))
+        expect(call_method(backend, hir_int(-7), "fdiv", [hir_arg(hir_int(2))], ctx)).to_equal(Ok(Value.Int(-4)))
+        expect(call_method(backend, hir_int(7), "fdiv", [hir_arg(hir_int(-2))], ctx)).to_equal(Ok(Value.Int(-4)))
+        expect(call_method(backend, hir_int(-7), "fdiv", [hir_arg(hir_int(-2))], ctx)).to_equal(Ok(Value.Int(3)))
+        expect(call_method(backend, hir_int(7), "fdiv", [hir_arg(hir_int(0))], ctx).is_err()).to_equal(true)
+        val tup = hir_val_expr(Value.Tuple([Value.Int(1), Value.String("a"), Value.Bool(true)]), ctx)
+        expect(call_method(backend, tup, "len", [], ctx)).to_equal(Ok(Value.Int(3)))
+        expect(call_method(backend, hir_val_expr(Value.Tuple([]), ctx), "is_empty", [], ctx)).to_equal(Ok(Value.Bool(true)))
+        expect(call_method(backend, hir_str("hi"), "to_string", [], ctx)).to_equal(Ok(Value.String("hi")))
+        expect(call_method(backend, hir_bool(true), "to_string", [], ctx)).to_equal(Ok(Value.String("true")))
+
+describe "Interpreter Value.Array unresolved methods and place write_back":
+    it "supports append, insert, remove, concat, extend, sort":
+        step("verify Array append, insert, remove, concat, extend, sort")
+        val backend = InterpreterBackendImpl.new()
+        val ctx = make_ctx(backend)
+        ctx.env.define("xs", Value.Array([Value.Int(3), Value.Int(1)]))
+        expect(call_method(backend, hir_var("xs"), "append", [hir_arg(hir_int(2))], ctx)).to_equal(Ok(Value.Array([Value.Int(3), Value.Int(1), Value.Int(2)])))
+        expect(call_method(backend, hir_var("xs"), "sorted", [], ctx)).to_equal(Ok(Value.Array([Value.Int(1), Value.Int(2), Value.Int(3)])))
+        expect(ctx.env.lookup("xs")).to_equal(Some(Value.Array([Value.Int(3), Value.Int(1), Value.Int(2)])))
+        expect(call_method(backend, hir_var("xs"), "sort", [], ctx)).to_equal(Ok(Value.Array([Value.Int(1), Value.Int(2), Value.Int(3)])))
+        expect(ctx.env.lookup("xs")).to_equal(Some(Value.Array([Value.Int(1), Value.Int(2), Value.Int(3)])))
+        expect(call_method(backend, hir_var("xs"), "insert", [hir_arg(hir_int(1)), hir_arg(hir_int(9))], ctx)).to_equal(Ok(Value.Array([Value.Int(1), Value.Int(9), Value.Int(2), Value.Int(3)])))
+        expect(call_method(backend, hir_var("xs"), "remove", [hir_arg(hir_int(1))], ctx)).to_equal(Ok(Value.Int(9)))
+        expect(ctx.env.lookup("xs")).to_equal(Some(Value.Array([Value.Int(1), Value.Int(2), Value.Int(3)])))
+        expect(call_method(backend, hir_var("xs"), "concat", [hir_arg(hir_val_expr(Value.Array([Value.Int(4)]), ctx))], ctx)).to_equal(Ok(Value.Array([Value.Int(1), Value.Int(2), Value.Int(3), Value.Int(4)])))
+        expect(ctx.env.lookup("xs")).to_equal(Some(Value.Array([Value.Int(1), Value.Int(2), Value.Int(3)])))
+        expect(call_method(backend, hir_var("xs"), "extend", [hir_arg(hir_val_expr(Value.Array([Value.Int(5)]), ctx))], ctx)).to_equal(Ok(Value.Array([Value.Int(1), Value.Int(2), Value.Int(3), Value.Int(5)])))
+        expect(ctx.env.lookup("xs")).to_equal(Some(Value.Array([Value.Int(1), Value.Int(2), Value.Int(3), Value.Int(5)])))
+
+    it "supports map and filter over Unresolved MethodCall receivers":
+        step("verify Array map and filter")
+        val backend = InterpreterBackendImpl.new()
+        val ctx = make_ctx(backend)
+        val sp = Span.default()
+        val arr = hir_val_expr(Value.Array([Value.Int(1), Value.Int(2), Value.Int(3), Value.Int(4)]), ctx)
+        val sym_x = SymbolId.new(10)
+        val param_x = HirParam(symbol: sym_x, name: "x", type_: HirType(kind: HirTypeKind.Unit, span: sp), has_default: false, default: hir_int(0), span: sp)
+        val body_dbl = HirExpr(kind: HirExprKind.Binary(HirBinOp.Mul, hir_var("x"), hir_int(2)), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+        val lam_dbl = HirExpr(kind: HirExprKind.Lambda([param_x], body_dbl, []), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+        expect(call_method(backend, arr, "map", [hir_arg(lam_dbl)], ctx)).to_equal(Ok(Value.Array([Value.Int(2), Value.Int(4), Value.Int(6), Value.Int(8)])))
+        val body_gt2 = HirExpr(kind: HirExprKind.Binary(HirBinOp.Gt, hir_var("x"), hir_int(2)), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+        val lam_gt2 = HirExpr(kind: HirExprKind.Lambda([param_x], body_gt2, []), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+        expect(call_method(backend, arr, "filter", [hir_arg(lam_gt2)], ctx)).to_equal(Ok(Value.Array([Value.Int(3), Value.Int(4)])))
+
+    it "writes back mutating methods on Field and Index places":
+        step("verify self.items.push and matrix[0].push write-back")
+        val backend = InterpreterBackendImpl.new()
+        val ctx = make_ctx(backend)
+        val handle = ctx.env.store.alloc("Box", {"items": Value.Array([Value.Int(1)])})
+        ctx.env.define("box", Value.Object(ObjectValue(handle: handle)))
+        expect(call_method(backend, hir_field(hir_var("box"), "items"), "push", [hir_arg(hir_int(2))], ctx)).to_equal(Ok(Value.Array([Value.Int(1), Value.Int(2)])))
+        expect(ctx.env.store.get_field(handle, "items")).to_equal(Some(Value.Array([Value.Int(1), Value.Int(2)])))
+        ctx.env.define("mat", Value.Array([Value.Array([Value.Int(10)])]))
+        expect(call_method(backend, hir_index(hir_var("mat"), 0), "push", [hir_arg(hir_int(20))], ctx)).to_equal(Ok(Value.Array([Value.Int(10), Value.Int(20)])))
+        expect(ctx.env.lookup("mat")).to_equal(Some(Value.Array([Value.Array([Value.Int(10), Value.Int(20)])])))
+
+describe "Interpreter math SFFI ABI":
+    it "dispatches rt_math_* through interpreter_run_abi":
+        step("verify rt_math_sqrt, rt_math_pow, rt_math_sin, rt_math_floor")
+        expect(interpreter_run_abi("rt_math_sqrt", "std.common.math.math", true, [Value.Float(16.0)], [])).to_equal(Some(Ok(Value.Float(4.0))))
+        expect(interpreter_run_abi("rt_math_pow", "std.common.math.math", true, [Value.Float(2.0), Value.Float(5.0)], [])).to_equal(Some(Ok(Value.Float(32.0))))
+        expect(interpreter_run_abi("rt_math_sin", "std.common.math.math", true, [Value.Float(0.0)], [])).to_equal(Some(Ok(Value.Float(0.0))))
+        expect(interpreter_run_abi("rt_math_floor", "std.nogc_sync_mut.io.math", true, [Value.Float(3.9)], [])).to_equal(Some(Ok(Value.Float(3.0))))

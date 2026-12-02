@@ -4994,6 +4994,34 @@ pub fn rt_vulkan_selected_device_identity_v1_fn(args: &[Value]) -> Result<Value,
     Ok(Value::text(String::new()))
 }
 
+pub fn rt_vulkan_selected_device_core_api_versions_v1_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let _expected_token = arg_i64(args, 0, "rt_vulkan_selected_device_core_api_versions_v1", 1)?;
+    Ok(Value::Int(0))
+}
+
+pub fn rt_vulkan_selected_device_compute_queue_v1_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let _expected_token = arg_i64(args, 0, "rt_vulkan_selected_device_compute_queue_v1", 1)?;
+    Ok(Value::Int(0))
+}
+
+pub fn rt_vulkan_selected_device_compute_limits_v1_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let _expected_token = arg_i64(args, 0, "rt_vulkan_selected_device_compute_limits_v1", 2)?;
+    let _selector = arg_i64(args, 1, "rt_vulkan_selected_device_compute_limits_v1", 2)?;
+    Ok(Value::Int(0))
+}
+
+pub fn rt_vulkan_selected_device_resource_bounds_v1_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let _expected_token = arg_i64(args, 0, "rt_vulkan_selected_device_resource_bounds_v1", 2)?;
+    let _selector = arg_i64(args, 1, "rt_vulkan_selected_device_resource_bounds_v1", 2)?;
+    Ok(Value::Int(0))
+}
+
+pub fn rt_vulkan_async_session_static_origin_v1_fn(args: &[Value]) -> Result<Value, CompileError> {
+    let _session = arg_i64(args, 0, "rt_vulkan_async_session_static_origin_v1", 2)?;
+    let _expected_device_token = arg_i64(args, 1, "rt_vulkan_async_session_static_origin_v1", 2)?;
+    Ok(Value::Int(0))
+}
+
 pub fn rt_vulkan_selected_device_fp32_controls_v1_fn(args: &[Value]) -> Result<Value, CompileError> {
     let _expected_token = arg_i64(args, 0, "rt_vulkan_selected_device_fp32_controls_v1", 1)?;
     Ok(Value::Int(0))

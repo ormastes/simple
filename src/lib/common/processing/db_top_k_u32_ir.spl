@@ -1,0 +1,86 @@
+"""Stable top-k selection from optional U32 keys, returning source ordinals."""
+
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+
+pub struct ProcessingDbTopKU32Ir:
+    keys: ProcessingDbJoinU32Column
+    # @allow(primitive_api) reason: Carries the result limit into the shared TopK rank layout.
+    k: i64
+    # @allow(primitive_api) reason: Uses the shared comparator direction bit in CPU and native rank plans.
+    descending: bool
+    # @allow(primitive_api) reason: Uses the shared missing-key ordering bit in CPU and native rank plans.
+    missing_last: bool
+
+val _TOP_K_MAX_ROWS: i64 = 16777216
+val _TOP_K_U32_MAX: i64 = 4294967295
+
+pub fn processing_db_top_k_u32_validation_reason(ir: ProcessingDbTopKU32Ir) -> text:
+    val rows = ir.keys.values.len()
+    if rows != ir.keys.present.len(): return "db-top-k-validity-length-mismatch"
+    if rows > _TOP_K_MAX_ROWS: return "db-top-k-input-limit"
+    if ir.k < 0: return "db-top-k-negative-limit"
+    "ok"
+
+# Keys occupy the upper digits, and the original ordinal breaks every tie.
+# (2^32 + 1) * 2^24 - 1 fits in a signed 64-bit value.
+fn _processing_db_top_k_rank(ir: ProcessingDbTopKU32Ir, row: i64) -> i64:
+    if not ir.keys.present[row]:
+        return if ir.missing_last: (_TOP_K_U32_MAX + 1) * _TOP_K_MAX_ROWS + row else: row
+    val key = ir.keys.values[row].to_i64()
+    val ordered = if ir.descending: _TOP_K_U32_MAX - key else: key
+    val priority = if ir.missing_last: ordered else: ordered + 1
+    priority * _TOP_K_MAX_ROWS + row
+
+class _ProcessingDbTopKHeap:
+    var ranks: [i64]
+
+    me push(rank: i64):
+        var index = self.ranks.len()
+        self.ranks.push(rank)
+        while index > 0:
+            val parent = (index - 1) / 2
+            if self.ranks[parent] >= rank: break
+            self.ranks[index] = self.ranks[parent]
+            index = parent
+        self.ranks[index] = rank
+
+    me replace_root(rank: i64):
+        var parent: i64 = 0
+        val length = self.ranks.len()
+        while parent * 2 + 1 < length:
+            val left = parent * 2 + 1
+            val right = left + 1
+            val child = if right < length and self.ranks[right] > self.ranks[left]: right else: left
+            if self.ranks[child] <= rank: break
+            self.ranks[parent] = self.ranks[child]
+            parent = child
+        self.ranks[parent] = rank
+
+    me pop_root() -> i64:
+        val root = self.ranks[0]
+        val tail = self.ranks.pop().unwrap()
+        if self.ranks.len() > 0: self.replace_root(tail)
+        root
+
+pub fn processing_db_top_k_u32_cpu(ir: ProcessingDbTopKU32Ir) -> Result<[i64], text>:
+    val validation = processing_db_top_k_u32_validation_reason(ir)
+    if validation != "ok": return Err(validation)
+    val rows = ir.keys.values.len()
+    val limit = if ir.k < rows: ir.k else: rows
+    if limit == 0: return Ok([])
+
+    var heap = _ProcessingDbTopKHeap(ranks: [])
+    for row in 0..rows:
+        val rank = _processing_db_top_k_rank(ir, row)
+        if heap.ranks.len() < limit:
+            heap.push(rank)
+        elif rank < heap.ranks[0]:
+            heap.replace_root(rank)
+
+    var selected: [i64] = []
+    for row in 0..limit:
+        selected.push(0)
+    for rank_index in 0..limit:
+        val ordinal = heap.pop_root() % _TOP_K_MAX_ROWS
+        selected[limit - 1 - rank_index] = ordinal
+    Ok(selected)

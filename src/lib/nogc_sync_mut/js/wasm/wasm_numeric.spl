@@ -1,0 +1,369 @@
+# reason: WebAssembly values are raw IEEE/two's-complement bit slots, opcodes and
+# binary-format indices by specification; a domain newtype per slot would
+# box every value in the interpreter hot loop.
+#![allow(primitive_api)]
+# WebAssembly numeric helpers.
+#
+# Every wasm value lives in one i64 slot:
+#   i32  -> canonical sign-extended i64 (wrap32)
+#   i64  -> raw i64
+#   f32  -> IEEE-754 single bits in the low 32 bits (unsigned, 0..0xFFFFFFFF)
+#   f64  -> IEEE-754 double bits
+#   ref  -> function index / host handle, -1 = null
+# Floats are computed in f64 through the natively backed bit casts; f32
+# results are rounded back with round-to-nearest-even, which is exact for
+# add/sub/mul/div/sqrt because f64 has more than 2*24+2 mantissa bits.
+
+use std.nogc_sync_mut.ptr.raw.{spl_bits_to_f64, spl_f64_to_bits}
+use std.common.math.math.{math_sqrt}
+
+pub val WASM_I64_MIN: i64 = -9223372036854775807 - 1
+pub val WASM_F32_CANON_NAN: i64 = 0x7FC00000
+pub val WASM_F64_CANON_NAN: i64 = 0x7FF8000000000000
+
+pub fn wasm_wrap32(x: i64) -> i64:
+    ((x & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000
+
+pub fn wasm_u32(x: i64) -> i64:
+    x & 0xFFFFFFFF
+
+# Logical right shift for i64 (Simple `>>` is arithmetic, count masked to 6 bits).
+pub fn wasm_shr_u64(x: i64, count: i64) -> i64:
+    val k = count & 63
+    if k == 0:
+        return x
+    (x >> k) & ((1 << (64 - k)) - 1)
+
+pub fn wasm_clz64(x: i64) -> i64:
+    if x == 0:
+        return 64
+    if x < 0:
+        return 0
+    var n = 0
+    var v = x
+    while (v & WASM_I64_MIN) == 0:
+        v = v << 1
+        n = n + 1
+    n
+
+pub fn wasm_ctz64(x: i64) -> i64:
+    if x == 0:
+        return 64
+    var n = 0
+    var v = x
+    while (v & 1) == 0:
+        v = wasm_shr_u64(v, 1)
+        n = n + 1
+    n
+
+pub fn wasm_popcnt64(x: i64) -> i64:
+    var n = 0
+    var v = x
+    while v != 0:
+        v = v & (v - 1)
+        n = n + 1
+    n
+
+pub fn wasm_rotl64(x: i64, count: i64) -> i64:
+    val k = count & 63
+    if k == 0:
+        return x
+    (x << k) | wasm_shr_u64(x, 64 - k)
+
+pub fn wasm_rotl32(x: i64, count: i64) -> i64:
+    val k = count & 31
+    val u = wasm_u32(x)
+    if k == 0:
+        return wasm_wrap32(u)
+    wasm_wrap32((u << k) | (u >> (32 - k)))
+
+# Unsigned 64-bit compare: true when a < b as u64.
+pub fn wasm_lt_u64(a: i64, b: i64) -> bool:
+    (a ^ WASM_I64_MIN) < (b ^ WASM_I64_MIN)
+
+# Unsigned 64-bit division (b != 0).
+pub fn wasm_div_u64(a: i64, b: i64) -> i64:
+    if b < 0:
+        if wasm_lt_u64(a, b):
+            return 0
+        return 1
+    if a >= 0:
+        return a / b
+    # a >= 2^63: long division on the halves.
+    val q = (wasm_shr_u64(a, 1) / b) << 1
+    val r = a - q * b
+    if not wasm_lt_u64(r, b):
+        return q + 1
+    q
+
+pub fn wasm_rem_u64(a: i64, b: i64) -> i64:
+    a - wasm_div_u64(a, b) * b
+
+# ---------------------------------------------------------------------------
+# f64 <-> bits
+# ---------------------------------------------------------------------------
+
+pub fn wasm_f64(bits: i64) -> f64:
+    spl_bits_to_f64(bits)
+
+pub fn wasm_f64_bits(x: f64) -> i64:
+    spl_f64_to_bits(x)
+
+pub fn wasm_f64_is_nan_bits(bits: i64) -> bool:
+    (bits & 0x7FF0000000000000) == 0x7FF0000000000000 and (bits & 0xFFFFFFFFFFFFF) != 0
+
+pub fn wasm_f32_is_nan_bits(bits: i64) -> bool:
+    (bits & 0x7F800000) == 0x7F800000 and (bits & 0x7FFFFF) != 0
+
+# Exact widening of single bits to a double.
+pub fn wasm_f32_to_f64(bits32: i64) -> f64:
+    val b = bits32 & 0xFFFFFFFF
+    val sign = (b >> 31) & 1
+    val e = (b >> 23) & 0xFF
+    val m = b & 0x7FFFFF
+    if e == 0xFF:
+        return wasm_f64((sign << 63) | 0x7FF0000000000000 | (m << 29))
+    if e == 0:
+        if m == 0:
+            return wasm_f64(sign << 63)
+        # Normalize 23-bit f32 subnormal mantissa directly into f64 IEEE bits
+        # (avoids float multiplication by an extern-returned f64).
+        var mant = m
+        var f64_exp = 1023 - 126
+        while (mant & 0x800000) == 0:
+            mant = mant << 1
+            f64_exp = f64_exp - 1
+        return wasm_f64((sign << 63) | (f64_exp << 52) | ((mant & 0x7FFFFF) << 29))
+    wasm_f64((sign << 63) | ((e - 127 + 1023) << 52) | (m << 29))
+
+fn _round_shift(full: i64, shift: i64) -> i64:
+    # full >> shift with round-to-nearest-even; full >= 0, 1 <= shift <= 62
+    val q = full >> shift
+    val rem = full & ((1 << shift) - 1)
+    val half = 1 << (shift - 1)
+    if rem > half or (rem == half and (q & 1) == 1):
+        return q + 1
+    q
+
+# Round a double to single bits (round-to-nearest-even).
+pub fn wasm_f64_to_f32_bits(x: f64) -> i64:
+    val bits = wasm_f64_bits(x)
+    val sign32 = (wasm_shr_u64(bits, 63)) << 31
+    val e = (bits >> 52) & 0x7FF
+    val m = bits & 0xFFFFFFFFFFFFF
+    if e == 0x7FF:
+        if m == 0:
+            return sign32 | 0x7F800000
+        return sign32 | 0x7FC00000 | ((m >> 29) & 0x3FFFFF)
+    if e == 0:
+        return sign32
+    var exp = e - 1023
+    val full = (1 << 52) | m
+    if exp > 127:
+        return sign32 | 0x7F800000
+    if exp >= -126:
+        var q = _round_shift(full, 29)
+        if q == (1 << 24):
+            q = q >> 1
+            exp = exp + 1
+        if exp > 127:
+            return sign32 | 0x7F800000
+        return sign32 | ((exp + 127) << 23) | (q & 0x7FFFFF)
+    val shift = 29 + (-126 - exp)
+    if shift > 54:
+        return sign32
+    sign32 | _round_shift(full, shift)
+
+# ---------------------------------------------------------------------------
+# Rounding helpers (operate on doubles; results are integral so f32 demote is exact)
+# ---------------------------------------------------------------------------
+
+fn _copysign_zero(result: f64, x: f64) -> f64:
+    if result == 0.0:
+        return wasm_f64((wasm_f64_bits(x) & WASM_I64_MIN))
+    result
+
+pub fn wasm_trunc_f64(x: f64) -> f64:
+    if x != x:
+        return x
+    if x >= 4503599627370496.0 or x <= -4503599627370496.0:
+        return x
+    _copysign_zero(x.to_i64().to_f64(), x)
+
+pub fn wasm_floor_f64(x: f64) -> f64:
+    val t = wasm_trunc_f64(x)
+    if t > x:
+        return t - 1.0
+    t
+
+pub fn wasm_ceil_f64(x: f64) -> f64:
+    val t = wasm_trunc_f64(x)
+    if t < x:
+        return _copysign_zero(t + 1.0, x)
+    t
+
+pub fn wasm_nearest_f64(x: f64) -> f64:
+    if x != x:
+        return x
+    if x >= 4503599627370496.0 or x <= -4503599627370496.0:
+        return x
+    val f = wasm_floor_f64(x)
+    val diff = x - f
+    var r = f
+    if diff > 0.5:
+        r = f + 1.0
+    elif diff == 0.5:
+        if (f.to_i64() & 1) != 0:
+            r = f + 1.0
+    _copysign_zero(r, x)
+
+pub fn wasm_sqrt_f64(x: f64) -> f64:
+    math_sqrt(x)
+
+# wasm min/max: NaN propagates, -0 < +0
+pub fn wasm_fmin_bits64(a: i64, b: i64) -> i64:
+    if wasm_f64_is_nan_bits(a) or wasm_f64_is_nan_bits(b):
+        return WASM_F64_CANON_NAN
+    val x = wasm_f64(a)
+    val y = wasm_f64(b)
+    if x == y:
+        return a | b
+    if x < y:
+        return a
+    b
+
+pub fn wasm_fmax_bits64(a: i64, b: i64) -> i64:
+    if wasm_f64_is_nan_bits(a) or wasm_f64_is_nan_bits(b):
+        return WASM_F64_CANON_NAN
+    val x = wasm_f64(a)
+    val y = wasm_f64(b)
+    if x == y:
+        return a & b
+    if x > y:
+        return a
+    b
+
+pub fn wasm_fmin_bits32(a: i64, b: i64) -> i64:
+    if wasm_f32_is_nan_bits(a) or wasm_f32_is_nan_bits(b):
+        return WASM_F32_CANON_NAN
+    val x = wasm_f32_to_f64(a)
+    val y = wasm_f32_to_f64(b)
+    if x == y:
+        return (a | b) & 0xFFFFFFFF
+    if x < y:
+        return a
+    b
+
+pub fn wasm_fmax_bits32(a: i64, b: i64) -> i64:
+    if wasm_f32_is_nan_bits(a) or wasm_f32_is_nan_bits(b):
+        return WASM_F32_CANON_NAN
+    val x = wasm_f32_to_f64(a)
+    val y = wasm_f32_to_f64(b)
+    if x == y:
+        return a & b & 0xFFFFFFFF
+    if x > y:
+        return a
+    b
+
+# ---------------------------------------------------------------------------
+# Integer -> float with correct single rounding
+# ---------------------------------------------------------------------------
+
+# Unsigned 64-bit magnitude (as raw bits) -> double, correctly rounded.
+pub fn wasm_u64_to_f64(x: i64) -> f64:
+    if x >= 0:
+        return x.to_f64()
+    val half = wasm_shr_u64(x, 1) | (x & 1)
+    half.to_f64() * 2.0
+
+# Reduce an unsigned magnitude to < 2^53 keeping a sticky bit, so a later
+# rounding to 24 bits is single-rounding correct. Returns the double value.
+fn _u64_to_f64_sticky(x: i64) -> f64:
+    if x >= 0 and x < 9007199254740992:
+        return x.to_f64()
+    var k = 1
+    while wasm_lt_u64(9007199254740991, wasm_shr_u64(x, k)):
+        k = k + 1
+    var y = wasm_shr_u64(x, k)
+    if (x & ((1 << k) - 1)) != 0:
+        y = y | 1
+    var scale = 1.0
+    var i = 0
+    while i < k:
+        scale = scale * 2.0
+        i = i + 1
+    y.to_f64() * scale
+
+pub fn wasm_u64_to_f32_bits(x: i64) -> i64:
+    wasm_f64_to_f32_bits(_u64_to_f64_sticky(x))
+
+pub fn wasm_i64_to_f32_bits(x: i64) -> i64:
+    if x >= 0:
+        return wasm_u64_to_f32_bits(x)
+    if x == WASM_I64_MIN:
+        return 0xDF000000
+    wasm_u64_to_f32_bits(0 - x) | 0x80000000
+
+# ---------------------------------------------------------------------------
+# Float -> integer truncation. Status: 0 ok, 1 invalid (NaN), 2 overflow.
+# The value is returned through the second slot of `out`.
+# ---------------------------------------------------------------------------
+
+pub fn wasm_trunc_to_int(x: f64, signed: bool, bits64: bool, out: [i64]) -> i64:
+    if x != x:
+        out[0] = 0
+        return 1
+    val t = wasm_trunc_f64(x)
+    if bits64:
+        if signed:
+            if t < -9223372036854775808.0 or t >= 9223372036854775808.0:
+                return 2
+            out[0] = t.to_i64()
+            return 0
+        if t <= -1.0 or t >= 18446744073709551616.0:
+            return 2
+        if t >= 9223372036854775808.0:
+            out[0] = (t - 9223372036854775808.0).to_i64() + WASM_I64_MIN
+        else:
+            out[0] = t.to_i64()
+        return 0
+    if signed:
+        if t < -2147483648.0 or t > 2147483647.0:
+            return 2
+        out[0] = t.to_i64()
+        return 0
+    if t <= -1.0 or t > 4294967295.0:
+        return 2
+    out[0] = wasm_wrap32(t.to_i64())
+    0
+
+# Saturating variant (non-trapping float-to-int proposal).
+pub fn wasm_trunc_sat(x: f64, signed: bool, bits64: bool) -> i64:
+    if x != x:
+        return 0
+    var out: [i64] = [0]
+    val st = wasm_trunc_to_int(x, signed, bits64, out)
+    if st == 0:
+        return out[0]
+    if bits64:
+        if signed:
+            if x < 0.0:
+                return WASM_I64_MIN
+            return 9223372036854775807
+        if x < 0.0:
+            return 0
+        return -1
+    if signed:
+        if x < 0.0:
+            return -2147483648
+        return 2147483647
+    if x < 0.0:
+        return 0
+    return -1
+
+export wasm_wrap32, wasm_u32, wasm_shr_u64, wasm_clz64, wasm_ctz64, wasm_popcnt64, wasm_rotl64, wasm_rotl32
+export wasm_lt_u64, wasm_div_u64, wasm_rem_u64, wasm_f64, wasm_f64_bits, wasm_f64_is_nan_bits, wasm_f32_is_nan_bits
+export wasm_f32_to_f64, wasm_f64_to_f32_bits, wasm_trunc_f64, wasm_floor_f64, wasm_ceil_f64
+export wasm_nearest_f64, wasm_sqrt_f64, wasm_fmin_bits64, wasm_fmax_bits64, wasm_fmin_bits32, wasm_fmax_bits32
+export wasm_u64_to_f64, wasm_u64_to_f32_bits, wasm_i64_to_f32_bits, wasm_trunc_to_int, wasm_trunc_sat
+export WASM_I64_MIN, WASM_F32_CANON_NAN, WASM_F64_CANON_NAN

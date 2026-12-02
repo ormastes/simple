@@ -1,0 +1,69 @@
+# @req REQ-10
+use std.spec.{describe, it, expect, step}
+use compiler.loader.object_provider.{ObjectProvider, ObjectProviderConfig}
+
+fn invalidation_provider_v1() -> ObjectProvider:
+    ObjectProvider.new(ObjectProviderConfig(
+        search_paths: [],
+        libraries: [],
+        enable_cache: true,
+        verbose: false,
+        prefer_backend: None
+    ))
+
+describe "Object provider exact module invalidation":
+    it "preserves unrelated SMF and object cache bytes after invalidation":
+        val provider = invalidation_provider_v1()
+        provider.cache_smf("removed.smf", [11, 12])
+        provider.cache_smf("retained.smf", [21, 22])
+        provider.cache_object("removed.smf", [31, 32])
+        provider.cache_object("retained.smf", [41, 42])
+
+        step("Invalidate one module through the production provider")
+        provider.invalidate_module("removed.smf")
+        expect(provider.smf_cache.contains_key("removed.smf")).to_equal(false)
+        expect(provider.object_cache.contains_key("removed.smf")).to_equal(false)
+        expect(provider.smf_cache_count).to_equal(1)
+        expect(provider.object_cache_count).to_equal(1)
+
+        step("Read each survivor through its normal cache-hit owner")
+        val smf = provider.get_module_bytes("retained.smf")
+        expect(smf.is_ok()).to_equal(true)
+        if smf.is_ok():
+            expect(smf.unwrap().len()).to_equal(2)
+            expect(smf.unwrap()[0]).to_equal(21)
+            expect(smf.unwrap()[1]).to_equal(22)
+        val object_bytes = provider.get_object("retained.smf")
+        expect(object_bytes.is_ok()).to_equal(true)
+        if object_bytes.is_ok():
+            expect(object_bytes.unwrap().len()).to_equal(2)
+            expect(object_bytes.unwrap()[0]).to_equal(41)
+            expect(object_bytes.unwrap()[1]).to_equal(42)
+
+    it "does not decrement counts for missing or repeated invalidation":
+        val provider = invalidation_provider_v1()
+        provider.cache_smf("retained.smf", [51])
+        provider.cache_object("retained.smf", [61])
+        provider.invalidate_module("missing.smf")
+        expect(provider.smf_cache_count).to_equal(1)
+        expect(provider.object_cache_count).to_equal(1)
+        provider.invalidate_module("retained.smf")
+        provider.invalidate_module("retained.smf")
+        expect(provider.smf_cache_count).to_equal(0)
+        expect(provider.object_cache_count).to_equal(0)
+        expect(provider.smf_cache.len()).to_equal(0)
+        expect(provider.object_cache.len()).to_equal(0)
+
+    it "invalidates a module present in just one cache without touching the other":
+        val provider = invalidation_provider_v1()
+        provider.cache_smf("source-only.smf", [71])
+        provider.cache_object("object-only.smf", [81])
+        provider.invalidate_module("source-only.smf")
+        expect(provider.smf_cache_count).to_equal(0)
+        expect(provider.object_cache_count).to_equal(1)
+        expect(provider.object_cache["object-only.smf"][0]).to_equal(81)
+        provider.invalidate_module("object-only.smf")
+        expect(provider.smf_cache_count).to_equal(0)
+        expect(provider.object_cache_count).to_equal(0)
+        expect(provider.smf_cache.len()).to_equal(0)
+        expect(provider.object_cache.len()).to_equal(0)

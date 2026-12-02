@@ -209,10 +209,46 @@ impl<T> RecoveryGate<T> {
     }
 }
 
+fn maintenance4_extension_query_allowed(application: u32, physical: u32, advertised: bool) -> bool {
+    advertised
+        && vk::api_version_variant(application) == 0
+        && vk::api_version_variant(physical) == 0
+        && application >= vk::API_VERSION_1_1
+        && physical >= vk::API_VERSION_1_1
+}
+
+fn maintenance4_supported(instance: &VulkanInstance, physical: &VulkanPhysicalDevice, advertised: bool) -> bool {
+    if !matches!(
+        physical.properties.device_type,
+        vk::PhysicalDeviceType::DISCRETE_GPU | vk::PhysicalDeviceType::INTEGRATED_GPU
+    ) || !maintenance4_extension_query_allowed(instance.api_version(), physical.properties.api_version, advertised) {
+        return false;
+    }
+    let mut maintenance4 = vk::PhysicalDeviceMaintenance4Features::default();
+    let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut maintenance4);
+    unsafe { instance.instance().get_physical_device_features2(physical.handle, &mut features) };
+    maintenance4.maintenance4 == vk::TRUE
+}
+
+fn query_maintenance4_max_buffer_size(
+    instance: &VulkanInstance,
+    physical: &VulkanPhysicalDevice,
+    enabled: bool,
+) -> Option<u64> {
+    if !enabled {
+        return None;
+    }
+    let mut maintenance4 = vk::PhysicalDeviceMaintenance4Properties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut maintenance4);
+    unsafe { instance.instance().get_physical_device_properties2(physical.handle, &mut properties) };
+    (maintenance4.max_buffer_size != 0).then_some(maintenance4.max_buffer_size)
+}
+
 /// Vulkan logical device with queues and allocator
 pub struct VulkanDevice {
     lifetime: Arc<DeviceLifetime>,
     physical_device: VulkanPhysicalDevice,
+    maintenance4_max_buffer_size: Option<u64>,
 
     // Queue families
     compute_queue_family: u32,
@@ -554,24 +590,36 @@ impl VulkanDevice {
             }
         }
 
-        let extension_names: Vec<*const std::ffi::c_char> = extension_names_raw;
-
-        let create_info = vk::DeviceCreateInfo::default()
-            .queue_create_infos(&queue_create_infos)
-            .enabled_features(&features)
-            .enabled_extension_names(&extension_names);
-
-        // Bounded retry on VK_ERROR_INITIALIZATION_FAILED only (NVIDIA under
-        // concurrent device creation); one call and no sleep on success.
-        let (created, attempts) = crate::vulkan_create_device_retry::vk_create_device_with_retry(
-            || unsafe {
-                instance
-                    .instance()
-                    .create_device(physical_device.handle, &create_info, None)
-                    .map_err(|e| e.as_raw())
-            },
-            crate::vulkan_create_device_retry::vk_retry_sleep_ms,
+        let extension_names = extension_names_raw;
+        let enable_maintenance4 = maintenance4_supported(
+            &instance, &physical_device, has_dev_ext(ash::khr::maintenance4::NAME),
         );
+        let mut maintenance4_extensions = extension_names.clone();
+        if enable_maintenance4 {
+            maintenance4_extensions.push(ash::khr::maintenance4::NAME.as_ptr());
+        }
+
+        // Preserve the existing retries and the baseline feature/extension
+        // list when the optional negotiation is unavailable.
+        let (created, attempts, maintenance4_enabled) =
+            crate::vulkan_create_device_retry::vk_create_device_with_optional_feature(
+                enable_maintenance4,
+                |enable| {
+                    let mut maintenance4 = vk::PhysicalDeviceMaintenance4Features::default().maintenance4(true);
+                    let mut create_info = vk::DeviceCreateInfo::default()
+                        .queue_create_infos(&queue_create_infos)
+                        .enabled_features(&features)
+                        .enabled_extension_names(&extension_names);
+                    if enable {
+                        create_info = create_info
+                            .enabled_extension_names(&maintenance4_extensions)
+                            .push_next(&mut maintenance4);
+                    }
+                    unsafe { instance.instance().create_device(physical_device.handle, &create_info, None) }
+                        .map_err(|e| e.as_raw())
+                },
+                crate::vulkan_create_device_retry::vk_retry_sleep_ms,
+            );
         let device = created.map_err(|r| {
             let devices = instance.enumerate_devices().unwrap_or_default();
             let index = devices
@@ -586,6 +634,8 @@ impl VulkanDevice {
                 r,
             ))
         })?;
+        let maintenance4_max_buffer_size =
+            query_maintenance4_max_buffer_size(&instance, &physical_device, maintenance4_enabled);
         let mut build = VulkanDeviceBuildGuard::new(device);
         let device = build.handle().clone();
 
@@ -718,6 +768,7 @@ impl VulkanDevice {
         Ok(Arc::new(Self {
             lifetime,
             physical_device,
+            maintenance4_max_buffer_size,
             compute_queue_family: compute_family,
             transfer_queue_family: transfer_family,
             #[cfg(feature = "vulkan")]
@@ -824,6 +875,11 @@ impl VulkanDevice {
     /// Get compute queue family index
     pub fn compute_queue_family(&self) -> u32 {
         self.compute_queue_family
+    }
+
+    /// Physical VkBuffer size ceiling through an enabled logical Maintenance4 route.
+    pub(crate) fn maintenance4_max_buffer_size(&self) -> Option<u64> {
+        self.maintenance4_max_buffer_size
     }
 
     /// Get transfer queue family index

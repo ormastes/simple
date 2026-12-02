@@ -93,6 +93,10 @@ while True:
         sys.stdout.buffer.write(b"Content-Length: " + str(len(body)).encode() + b"\\r\\n\\r\\n" + body)
     else: sys.stdout.buffer.write(body + b"\\n")
     sys.stdout.buffer.flush()
+if mode == "parse-eof-hang":
+    import time
+    time.sleep(30)
+if mode == "parse-eof-nonzero": sys.exit(7)
 '''
 
 
@@ -137,7 +141,7 @@ class ProtocolAcceptanceTests(unittest.TestCase):
             self.exercise("crash")
 
     def test_cmm_parse_and_missing_argument_roundtrip(self):
-        self.assertEqual(self.exercise("parse", profile="t32_lsp_mcp"), 6)
+        self.assertEqual(self.exercise("parse", profile="t32_lsp_mcp"), 7)
 
     def test_cmm_parse_cannot_pass_with_no_syntax_nodes(self):
         with self.assertRaisesRegex(AssertionError, "no syntax nodes"):
@@ -174,7 +178,13 @@ mode, command = sys.argv[1:3]
 if command == "--help":
     print("Usage: t32_cli <command>")
 elif command == "cmm-commands":
-    print("ENDDO End script")
+    search = sys.argv[3:]
+    if mode == "ignores-filter":
+        print("CMM Commands (2 matches)\\nENDDO End script\\nData.dump Dump")
+    elif search == ["--search=ENDDO"] or mode == "ignores-empty":
+        print("CMM Commands (1 matches)\\nENDDO End script")
+    else:
+        print("CMM Commands (0 matches)")
 else:
     actual = "different-command" if mode == "wrong-command" else command
     code = "OTHER" if mode == "wrong-code" else "T4001"
@@ -189,7 +199,7 @@ else:
                 return acceptance.cli(fixture, 3, "t32_cli")
 
     def test_cli_unknown_command_has_failure_exit_and_exact_diagnostic(self):
-        self.assertEqual(self.exercise_cli("valid"), 3)
+        self.assertEqual(self.exercise_cli("valid"), 4)
 
     def test_cli_cannot_hide_unknown_command_with_zero_exit(self):
         with self.assertRaisesRegex(AssertionError, "returned success"):
@@ -452,6 +462,31 @@ class LspWorkerReceiptTests(unittest.TestCase):
     def test_posix_owner_process_group_contract_is_required(self):
         with self.assertRaisesRegex(AssertionError, "POSIX process group"):
             self.exercise(False, {"process_group": "none"})
+
+
+class ProductAcceptanceGapTests(unittest.TestCase):
+    """Python subprocess fixtures exercise harness contracts, never native admission."""
+    def test_t32_cli_checks_filtered_and_empty_catalogues(self):
+        self.assertEqual(ProtocolAcceptanceTests.exercise_cli(self, "valid"), 4)
+
+    def test_t32_cli_rejects_ignored_filter(self):
+        with self.assertRaisesRegex(AssertionError, "did not filter"):
+            ProtocolAcceptanceTests.exercise_cli(self, "ignores-filter")
+
+    def test_t32_cli_rejects_catalogue_for_absent_nonce(self):
+        with self.assertRaisesRegex(AssertionError, "no-match lookup returned catalogue"):
+            ProtocolAcceptanceTests.exercise_cli(self, "ignores-empty")
+
+    def test_t32_lsp_requires_natural_eof_native_zero(self):
+        self.assertEqual(ProtocolAcceptanceTests.exercise(self, "parse", profile="t32_lsp_mcp"), 7)
+
+    def test_t32_lsp_rejects_nonzero_after_eof(self):
+        with self.assertRaisesRegex(AssertionError, "stdin EOF did not exit normally"):
+            ProtocolAcceptanceTests.exercise(self, "parse-eof-nonzero", profile="t32_lsp_mcp")
+
+    def test_t32_lsp_rejects_hanging_after_eof(self):
+        with self.assertRaises(subprocess.TimeoutExpired):
+            ProtocolAcceptanceTests.exercise(self, "parse-eof-hang", profile="t32_lsp_mcp")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,294 @@
+# Bookmark Persistence Store for Simple Browser.
+#
+# Persists BrowserSession bookmarks (`bookmark_snapshot()` /
+# `load_bookmark_snapshot()`) in `bookmarks.sdn` via `std.common.sdn` with
+# atomic temp-write + rename. Fail-closed on corrupt `bookmarks.sdn` so user
+# data is never silently truncated.
+#
+# Also provides explicit opt-in JSON export/import via `std.common.json`.
+
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.parser.{parse as sdn_parse}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.json.{
+    JsonBuilder, JsonArrayBuilder,
+    json_object_get, json_to_array, json_to_string, json_to_number,
+    json_is_object, json_is_array, json_is_string, json_is_number
+}
+use std.common.json.parser.{json_parse_strict_bounded_with_error, json_parse_limits_default}
+use std.common.js.types.pair.{Pair}
+use std.gc_async_mut.web.browser_session.{
+    BrowserSession, BrowserBookmarkSnapshot, browser_bookmark_stored_title
+}
+use std.gc_async_mut.web.browser_session_url.{normalize_network_navigation_url}
+use std.io_runtime.{
+    env_get, file_exists, file_read_result, file_write_exact,
+    file_delete, rename_path, dir_create_all, getpid, time_now_unix_micros, home
+}
+use app.browser.browser_types.{BrowserBookmarkCount, BrowserBookmarkItem}
+
+pub val BROWSER_BOOKMARKS_SCHEMA: text = "simple-browser-bookmarks-v1"
+pub val BROWSER_BOOKMARKS_SCHEMA_VERSION: i64 = 1
+pub val BROWSER_BOOKMARKS_MAX_ENTRIES: i64 = 256
+pub val BROWSER_BOOKMARKS_FILE_ENV: text = "SIMPLE_BROWSER_BOOKMARKS_FILE"
+pub val BROWSER_BOOKMARKS_DEFAULT_NAME: text = "bookmarks.sdn"
+
+pub struct BrowserBookmarkSessionResult:
+    session: BrowserSession
+    count: BrowserBookmarkCount
+
+pub fn bookmark_store_default_path() -> text:
+    """Resolve the default bookmarks.sdn path."""
+    val env_path = env_get(BROWSER_BOOKMARKS_FILE_ENV).trim()
+    if env_path != "":
+        return env_path
+    val xdg = env_get("XDG_CONFIG_HOME").trim()
+    if xdg != "":
+        return "{xdg}/simple-browser/{BROWSER_BOOKMARKS_DEFAULT_NAME}"
+    val user_home = home().trim()
+    if user_home != "":
+        return "{user_home}/.config/simple-browser/{BROWSER_BOOKMARKS_DEFAULT_NAME}"
+    BROWSER_BOOKMARKS_DEFAULT_NAME
+
+fn _validate_bookmark_url(raw_url: text) -> Result<text, text>:
+    val trimmed = raw_url.trim()
+    if trimmed == "" or trimmed.len() > 2048:
+        return Err("bookmark URL empty or exceeds 2048 bytes")
+    val normalized = normalize_network_navigation_url(trimmed)?
+    if not normalized.starts_with("http://") and not normalized.starts_with("https://"):
+        return Err("unsupported bookmark scheme: only http:// and https:// are allowed")
+    Ok(normalized)
+
+fn _ensure_parent_dir(path: text) -> Result<text, text>:
+    val slash = path.last_index_of("/")
+    if slash <= 0:
+        return Ok("")
+    val parent = path.slice(0, slash)
+    if parent == "":
+        return Ok("")
+    if not dir_create_all(parent):
+        return Err("cannot create bookmark directory: {parent}")
+    Ok(parent)
+
+fn _atomic_write_text(path: text, content: text) -> Result<text, text>:
+    if path.trim() == "":
+        return Err("bookmark path cannot be empty")
+    val _ = _ensure_parent_dir(path)?
+    val tmp_path = "{path}.tmp.{getpid()}.{time_now_unix_micros()}"
+    if not file_write_exact(tmp_path, content):
+        val _ = file_delete(tmp_path)
+        return Err("failed to write temporary bookmark file: {tmp_path}")
+    if not rename_path(tmp_path, path):
+        val _ = file_delete(tmp_path)
+        return Err("failed to atomically replace bookmark file: {path}")
+    Ok(path)
+
+pub fn bookmark_store_items_from_snapshot(snapshot: BrowserBookmarkSnapshot) -> [BrowserBookmarkItem]:
+    var items: [BrowserBookmarkItem] = []
+    for entry in snapshot.entries:
+        items.push(BrowserBookmarkItem(url: entry.first, title: entry.second))
+    items
+
+pub fn bookmark_store_encode_sdn(snapshot: BrowserBookmarkSnapshot) -> Result<text, text>:
+    """Encode a BrowserBookmarkSnapshot into canonical SDN."""
+    if snapshot.entries.len().to_i64() > BROWSER_BOOKMARKS_MAX_ENTRIES:
+        return Err("bookmark count exceeds limit ({BROWSER_BOOKMARKS_MAX_ENTRIES})")
+    var rows: [SdnValue] = []
+    for entry in snapshot.entries:
+        val url = _validate_bookmark_url(entry.first)?
+        val title = browser_bookmark_stored_title(entry.second)
+        var row_dict: Dict<text, SdnValue> = {}
+        row_dict["url"] = SdnValue.String(url)
+        row_dict["title"] = SdnValue.String(title)
+        rows.push(SdnValue.Dict(row_dict))
+    var root: Dict<text, SdnValue> = {}
+    root["schema"] = SdnValue.String(BROWSER_BOOKMARKS_SCHEMA)
+    root["version"] = SdnValue.Int(BROWSER_BOOKMARKS_SCHEMA_VERSION)
+    root["bookmarks"] = SdnValue.Array(rows)
+    Ok(sdn_encode_canonical(SdnValue.Dict(root)) + "\n")
+
+pub fn bookmark_store_decode_sdn(source: text) -> Result<BrowserBookmarkSnapshot, text>:
+    """Decode and strictly validate bookmarks.sdn contents. Fails closed on corruption."""
+    if source.trim() == "":
+        return Err("corrupt bookmarks.sdn: empty file")
+    val parsed = match sdn_parse(source):
+        Ok(v): v
+        Err(reason): return Err("corrupt bookmarks.sdn: parse error: {reason}")
+    if not parsed.is_dict():
+        return Err("corrupt bookmarks.sdn: root must be a dict")
+    val schema_val = parsed.get("schema")
+    if schema_val.is_none():
+        return Err("corrupt bookmarks.sdn: missing schema")
+    val schema_str = schema_val.unwrap().as_str()
+    if schema_str.is_none() or schema_str.unwrap() != BROWSER_BOOKMARKS_SCHEMA:
+        return Err("corrupt bookmarks.sdn: unexpected schema")
+    val ver_val = parsed.get("version")
+    if ver_val.is_none():
+        return Err("corrupt bookmarks.sdn: missing version")
+    val ver_num = ver_val.unwrap().as_i64()
+    if ver_num.is_none() or ver_num.unwrap() != BROWSER_BOOKMARKS_SCHEMA_VERSION:
+        return Err("corrupt bookmarks.sdn: unsupported version")
+    val arr_val = parsed.get("bookmarks")
+    if arr_val.is_none():
+        return Err("corrupt bookmarks.sdn: missing bookmarks array")
+    val arr = arr_val.unwrap().as_array()
+    if arr.is_none():
+        return Err("corrupt bookmarks.sdn: bookmarks field must be an array")
+    val items = arr.unwrap()
+    if items.len().to_i64() > BROWSER_BOOKMARKS_MAX_ENTRIES:
+        return Err("corrupt bookmarks.sdn: bookmark count exceeds limit")
+    var entries: [Pair<text, text>] = []
+    for item in items:
+        if not item.is_dict():
+            return Err("corrupt bookmarks.sdn: entry must be a dict")
+        val url_val = item.get("url")
+        val title_val = item.get("title")
+        if url_val.is_none() or title_val.is_none():
+            return Err("corrupt bookmarks.sdn: entry missing url or title")
+        val url_str = url_val.unwrap().as_str()
+        val title_str = title_val.unwrap().as_str()
+        if url_str.is_none() or title_str.is_none():
+            return Err("corrupt bookmarks.sdn: entry url/title must be strings")
+        val valid_url = _validate_bookmark_url(url_str.unwrap())?
+        entries.push(Pair(
+            first: valid_url,
+            second: browser_bookmark_stored_title(title_str.unwrap())
+        ))
+    Ok(BrowserBookmarkSnapshot.create(entries))
+
+pub fn bookmark_store_load_sdn(path: text) -> Result<BrowserBookmarkSnapshot, text>:
+    """Load bookmarks from `path`. Missing file yields empty snapshot; corrupt file fails closed."""
+    val clean_path = path.trim()
+    if clean_path == "":
+        return Err("bookmark path cannot be empty")
+    if not file_exists(clean_path):
+        return Ok(BrowserBookmarkSnapshot.create([]))
+    val content = match file_read_result(clean_path):
+        Ok(text_val): text_val
+        Err(reason): return Err("cannot read bookmarks.sdn '{clean_path}': {reason}")
+    bookmark_store_decode_sdn(content)
+
+pub fn bookmark_store_save_sdn(path: text, snapshot: BrowserBookmarkSnapshot) -> Result<BrowserBookmarkCount, text>:
+    """Persist bookmarks atomically to `path` via temp-write + rename."""
+    val encoded = bookmark_store_encode_sdn(snapshot)?
+    val _ = _atomic_write_text(path.trim(), encoded)?
+    Ok(BrowserBookmarkCount(value: snapshot.entries.len().to_i32()))
+
+pub fn bookmark_store_load_into_session(session: BrowserSession, path: text) -> Result<BrowserBookmarkSessionResult, text>:
+    """Load bookmarks.sdn and apply snapshot to BrowserSession."""
+    val snapshot = bookmark_store_load_sdn(path)?
+    var next_session = session
+    val accepted = next_session.load_bookmark_snapshot(snapshot)
+    Ok(BrowserBookmarkSessionResult(
+        session: next_session,
+        count: BrowserBookmarkCount(value: accepted)
+    ))
+
+pub fn bookmark_store_save_from_session(session: BrowserSession, path: text) -> Result<BrowserBookmarkCount, text>:
+    """Read BrowserSession.bookmark_snapshot() and persist atomically to `path`."""
+    var cur_session = session
+    val snapshot = cur_session.bookmark_snapshot()
+    bookmark_store_save_sdn(path, snapshot)
+
+pub fn export_bookmarks_json(snapshot: BrowserBookmarkSnapshot) -> Result<text, text>:
+    """Explicitly export a BrowserBookmarkSnapshot to JSON via std.common.json."""
+    if snapshot.entries.len().to_i64() > BROWSER_BOOKMARKS_MAX_ENTRIES:
+        return Err("bookmark count exceeds limit ({BROWSER_BOOKMARKS_MAX_ENTRIES})")
+    val arr = JsonArrayBuilder.new()
+    for entry in snapshot.entries:
+        val valid_url = _validate_bookmark_url(entry.first)?
+        val title = browser_bookmark_stored_title(entry.second)
+        val item_json = JsonBuilder.object()
+            .field("url", valid_url)
+            .field("title", title)
+            .build()
+        arr.item_raw(item_json)
+    val root_json = JsonBuilder.object()
+        .field("schema", BROWSER_BOOKMARKS_SCHEMA)
+        .field_int("version", BROWSER_BOOKMARKS_SCHEMA_VERSION)
+        .field_raw("bookmarks", arr.build())
+        .build()
+    Ok(root_json + "\n")
+
+pub fn export_bookmarks_json_file(path: text, snapshot: BrowserBookmarkSnapshot) -> Result<BrowserBookmarkCount, text>:
+    """Explicitly export bookmarks to a JSON file atomically."""
+    val json_text = export_bookmarks_json(snapshot)?
+    val _ = _atomic_write_text(path.trim(), json_text)?
+    Ok(BrowserBookmarkCount(value: snapshot.entries.len().to_i32()))
+
+pub fn import_bookmarks_json(source: text) -> Result<BrowserBookmarkSnapshot, text>:
+    """Explicitly import bookmarks from JSON text via std.common.json (fail-closed validation)."""
+    if source.trim() == "":
+        return Err("corrupt bookmarks JSON: empty input")
+    val (parsed, err) = json_parse_strict_bounded_with_error(source, json_parse_limits_default())
+    if err != "":
+        return Err("corrupt bookmarks JSON: {err}")
+    if not json_is_object(parsed):
+        return Err("corrupt bookmarks JSON: root must be an object")
+    val schema_opt = json_object_get(parsed, "schema")
+    if schema_opt.is_none():
+        return Err("corrupt bookmarks JSON: missing or invalid schema")
+    val schema_raw = schema_opt.unwrap()
+    if not json_is_string(schema_raw):
+        return Err("corrupt bookmarks JSON: missing or invalid schema")
+    val schema_val = json_to_string(schema_raw)
+    if schema_val.is_none() or schema_val.unwrap() != BROWSER_BOOKMARKS_SCHEMA:
+        return Err("corrupt bookmarks JSON: unexpected schema")
+    val ver_opt = json_object_get(parsed, "version")
+    if ver_opt.is_none():
+        return Err("corrupt bookmarks JSON: missing or invalid version")
+    val ver_raw = ver_opt.unwrap()
+    if not json_is_number(ver_raw):
+        return Err("corrupt bookmarks JSON: missing or invalid version")
+    val ver_num = json_to_number(ver_raw)
+    if ver_num.is_none():
+        return Err("corrupt bookmarks JSON: invalid version")
+    val ver_i64 = ver_num.unwrap().to_i64()
+    if ver_i64 != BROWSER_BOOKMARKS_SCHEMA_VERSION:
+        return Err("corrupt bookmarks JSON: unsupported version")
+    val arr_opt = json_object_get(parsed, "bookmarks")
+    if arr_opt.is_none():
+        return Err("corrupt bookmarks JSON: missing or invalid bookmarks array")
+    val arr_raw = arr_opt.unwrap()
+    if not json_is_array(arr_raw):
+        return Err("corrupt bookmarks JSON: missing or invalid bookmarks array")
+    val arr_items = json_to_array(arr_raw)
+    if arr_items.is_none():
+        return Err("corrupt bookmarks JSON: bookmarks field must be an array")
+    val items = arr_items.unwrap()
+    if items.len().to_i64() > BROWSER_BOOKMARKS_MAX_ENTRIES:
+        return Err("corrupt bookmarks JSON: bookmark count exceeds limit")
+    var entries: [Pair<text, text>] = []
+    for item in items:
+        if not json_is_object(item):
+            return Err("corrupt bookmarks JSON: entry must be an object")
+        val url_opt = json_object_get(item, "url")
+        val title_opt = json_object_get(item, "title")
+        if url_opt.is_none() or title_opt.is_none():
+            return Err("corrupt bookmarks JSON: entry url and title must be strings")
+        val url_raw = url_opt.unwrap()
+        val title_raw = title_opt.unwrap()
+        if not json_is_string(url_raw) or not json_is_string(title_raw):
+            return Err("corrupt bookmarks JSON: entry url and title must be strings")
+        val url_text_opt = json_to_string(url_raw)
+        val title_text_opt = json_to_string(title_raw)
+        if url_text_opt.is_none() or title_text_opt.is_none():
+            return Err("corrupt bookmarks JSON: invalid entry url or title")
+        val valid_url = _validate_bookmark_url(url_text_opt.unwrap())?
+        entries.push(Pair(
+            first: valid_url,
+            second: browser_bookmark_stored_title(title_text_opt.unwrap())
+        ))
+    Ok(BrowserBookmarkSnapshot.create(entries))
+
+pub fn import_bookmarks_json_file(path: text) -> Result<BrowserBookmarkSnapshot, text>:
+    """Explicitly import bookmarks from a JSON file."""
+    val clean_path = path.trim()
+    if clean_path == "":
+        return Err("import JSON path cannot be empty")
+    if not file_exists(clean_path):
+        return Err("bookmarks JSON file not found: {clean_path}")
+    val content = match file_read_result(clean_path):
+        Ok(text_val): text_val
+        Err(reason): return Err("cannot read bookmarks JSON '{clean_path}': {reason}")
+    import_bookmarks_json(content)

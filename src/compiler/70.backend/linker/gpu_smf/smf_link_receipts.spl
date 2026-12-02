@@ -152,13 +152,13 @@ fn _ser_reference(r: ReferenceRecord) -> text:
         r.order as i64)
 
 fn _ser_records(defs: [DefinitionRecord], refs: [ReferenceRecord]) -> text:
-    var out = "defs|"
+    var parts: [text] = ["defs|"]
     for d in defs:
-        out = out + _ser_definition(d)
-    out = out + "|refs|"
+        parts.push(_ser_definition(d))
+    parts.push("|refs|")
     for r in refs:
-        out = out + _ser_reference(r)
-    out
+        parts.push(_ser_reference(r))
+    parts.join("")
 
 fn _ser_resolution(x: ResolutionRecord) -> text:
     ("x:" + (x.reference.object_slot as i64).to_text() +
@@ -212,9 +212,10 @@ fn smf_collect_records_with_receipt(inputs: SmfLinkInputs) -> SmfCollectOutcome:
     but counted independently so a future filtering collect step cannot
     silently drop records without the receipt showing it)."""
     val (defs, refs) = smf_collect_records(inputs)
-    var input_ser = "smf.collect.v1|m:" + (inputs.module_index as i64).to_text() + "|"
+    var input_parts: [text] = ["smf.collect.v1|m:" + (inputs.module_index as i64).to_text() + "|"]
     for sym in inputs.symbols:
-        input_ser = input_ser + _ser_symbol_input(sym)
+        input_parts.push(_ser_symbol_input(sym))
+    val input_ser = input_parts.join("")
     val output_ser = _ser_records(defs, refs)
     val receipt = _smf_stage_receipt(
         SMF_LINK_STAGE_L2_ARENAS,
@@ -232,9 +233,10 @@ fn smf_resolve_with_receipt(defs: [DefinitionRecord], refs: [ReferenceRecord]) -
     replayable from the receipt alone)."""
     val results = smf_resolve(defs, refs)
     val input_ser = "smf.resolve.v1|" + _ser_records(defs, refs)
-    var output_ser = "resolutions|"
+    var output_parts: [text] = ["resolutions|"]
     for x in results:
-        output_ser = output_ser + _ser_resolution(x)
+        output_parts.push(_ser_resolution(x))
+    val output_ser = output_parts.join("")
     val receipt = _smf_stage_receipt(
         SMF_LINK_STAGE_L4_SELECT,
         input_ser,
@@ -250,19 +252,21 @@ fn smf_reachable_sections_with_receipt(section_count: i64, edges: [ResolveEdge],
     marked reachable. A bounds-rejected run (`ok: false`) is recorded as
     `malformed_count: 1` — the receipt never hides a rejected stage."""
     val result = smf_reachable_sections(section_count, edges, roots)
-    var input_ser = "smf.reach.v1|n:" + section_count.to_text() + "|edges|"
+    var input_parts: [text] = ["smf.reach.v1|n:" + section_count.to_text() + "|edges|"]
     for e in edges:
-        input_ser = (input_ser + "e:" + (e.from_index as i64).to_text() +
+        input_parts.push("e:" + (e.from_index as i64).to_text() +
             "," + (e.to_index as i64).to_text() + ";")
-    input_ser = input_ser + "|roots|"
+    input_parts.push("|roots|")
     for root in roots:
-        input_ser = input_ser + "t:" + (root as i64).to_text() + ";"
-    var output_ser = "ok:" + _ser_bool(result.ok) + "|marks|"
+        input_parts.push("t:" + (root as i64).to_text() + ";")
+    val input_ser = input_parts.join("")
+    var output_parts: [text] = ["ok:" + _ser_bool(result.ok) + "|marks|"]
     var marked: i64 = 0
     for m in result.values:
-        output_ser = output_ser + "m:" + _ser_bool(m) + ";"
+        output_parts.push("m:" + _ser_bool(m) + ";")
         if m:
             marked = marked + 1
+    val output_ser = output_parts.join("")
     val malformed: u32 = if result.ok: 0 else: 1
     val receipt = _smf_stage_receipt(
         SMF_LINK_STAGE_L6_REACHABILITY,
@@ -303,16 +307,18 @@ struct SmfRelocOutcome:
     receipt: StageReceipt
 
 fn _ser_u8s(bytes: [u8]) -> text:
-    var out = "b:" + bytes.len().to_text() + ":"
+    var parts: [text] = ["b:" + bytes.len().to_text() + ":"]
     for b in bytes:
-        out = out + (b as i64).to_text() + ","
-    out + ";"
+        parts.push((b as i64).to_text() + ",")
+    parts.push(";")
+    parts.join("")
 
 fn _ser_i64s(values: [i64]) -> text:
-    var out = "v:" + values.len().to_text() + ":"
+    var parts: [text] = ["v:" + values.len().to_text() + ":"]
     for v in values:
-        out = out + v.to_text() + ","
-    out + ";"
+        parts.push(v.to_text() + ",")
+    parts.push(";")
+    parts.join("")
 
 fn smf_collect_modules_with_receipt(inputs: [SmfLinkInputs]) -> SmfCollectOutcome:
     """`smf_collect_records` over several modules, concatenated in input
@@ -320,7 +326,7 @@ fn smf_collect_modules_with_receipt(inputs: [SmfLinkInputs]) -> SmfCollectOutcom
     `smf_collect_records_with_receipt` is unchanged)."""
     var defs: [DefinitionRecord] = []
     var refs: [ReferenceRecord] = []
-    var input_ser = "smf.collect.modules.v1|"
+    var input_parts: [text] = ["smf.collect.modules.v1|"]
     var symbol_count: i64 = 0
     for module in inputs:
         val (mdefs, mrefs) = smf_collect_records(module)
@@ -328,13 +334,13 @@ fn smf_collect_modules_with_receipt(inputs: [SmfLinkInputs]) -> SmfCollectOutcom
             defs.push(d)
         for r in mrefs:
             refs.push(r)
-        input_ser = input_ser + "m:" + (module.module_index as i64).to_text() + "|"
+        input_parts.push("m:" + (module.module_index as i64).to_text() + "|")
         for sym in module.symbols:
-            input_ser = input_ser + _ser_symbol_input(sym)
+            input_parts.push(_ser_symbol_input(sym))
         symbol_count = symbol_count + module.symbols.len()
     val receipt = _smf_stage_receipt(
         SMF_LINK_STAGE_L2_ARENAS,
-        input_ser,
+        input_parts.join(""),
         _ser_records(defs, refs),
         symbol_count as u64,
         (defs.len() + refs.len()) as u64,
@@ -397,20 +403,20 @@ fn smf_apply_relocation_jobs_with_receipt(jobs: [SmfRelocJob]) -> SmfRelocOutcom
     applied by accepted jobs; every rejected job counts once in
     `malformed_count` (all-or-nothing per job, as the applier defines)."""
     var results: [SmfApplyResult] = []
-    var input_ser = "smf.reloc.v1|"
-    var output_ser = "applied|"
+    var input_parts: [text] = ["smf.reloc.v1|"]
+    var output_parts: [text] = ["applied|"]
     var reloc_in: i64 = 0
     var reloc_out: i64 = 0
     var rejected: i64 = 0
     for job in jobs:
-        input_ser = input_ser + "j:" + job.section_addr.to_text() + "|" + _ser_u8s(job.section_bytes)
+        input_parts.push("j:" + job.section_addr.to_text() + "|" + _ser_u8s(job.section_bytes))
         for r in job.relocs:
-            input_ser = (input_ser + "r:" + r.offset.to_text() + "," + r.symbol_index.to_text() +
+            input_parts.push("r:" + r.offset.to_text() + "," + r.symbol_index.to_text() +
                 "," + (r.reloc_type.to_wire_u8() as i64).to_text() + "," + r.addend.to_text() + ";")
-        input_ser = input_ser + _ser_i64s(job.symbol_addrs)
+        input_parts.push(_ser_i64s(job.symbol_addrs))
         val applied = smf_apply_relocations(job.section_bytes, job.section_addr, job.relocs, job.symbol_addrs)
         results.push(applied)
-        output_ser = (output_ser + "ok:" + _ser_bool(applied.ok) + ",rej:" +
+        output_parts.push("ok:" + _ser_bool(applied.ok) + ",rej:" +
             applied.rejected_index.to_text() + "|" + _ser_u8s(applied.bytes))
         reloc_in = reloc_in + job.relocs.len()
         if applied.ok:
@@ -419,8 +425,8 @@ fn smf_apply_relocation_jobs_with_receipt(jobs: [SmfRelocJob]) -> SmfRelocOutcom
             rejected = rejected + 1
     val receipt = _smf_stage_receipt(
         SMF_LINK_STAGE_L8_RELOCATION,
-        input_ser,
-        output_ser,
+        input_parts.join(""),
+        output_parts.join(""),
         reloc_in as u64,
         reloc_out as u64,
         rejected as u32)

@@ -5,6 +5,7 @@ switch and shutdown until close. Uploads and readback belong to one private
 descriptor and storage allocation. Two idle programs can share the lease.
 """
 
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{VulkanSelectedComputeLimitsV1}
 use std.gc_async_mut.gpu.engine2d.vulkan_async_submission.{
     VulkanAsyncSubmissionSession, VULKAN_ASYNC_PENDING, VULKAN_ASYNC_RETIRED, VULKAN_ASYNC_UNKNOWN
 }
@@ -19,8 +20,48 @@ use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
     vulkan_sffi_bind_buffer, vulkan_sffi_create_descriptor_set, vulkan_sffi_destroy_descriptor_set,
     vulkan_sffi_bind_pipeline, vulkan_sffi_bind_descriptors,
     vulkan_sffi_dispatch, vulkan_sffi_end_compute, vulkan_sffi_selected_device_identity_v1,
-    vulkan_sffi_selected_device_tile_fp32_admitted_v1
+    vulkan_sffi_selected_processing_device_v1, vulkan_sffi_selected_device_tile_fp32_admitted_v1
 }
+
+use std.common.processing.tile_ir.{ProcessingTileRowReductionIr, ProcessingTileRowReductionKind}
+use std.common.processing.tile_row_reduction_word_abi.{
+    PROCESSING_TILE_ROW_REDUCTION_LANES, PROCESSING_TILE_ROW_REDUCTION_MAX_ROWS,
+    processing_tile_row_reduction_pack_words
+}
+use std.gc_async_mut.processing.vulkan_tile_row_min_shader.{processing_vulkan_tile_row_min_shader_words}
+use std.gc_async_mut.processing.vulkan_tile_row_reduce_shader.{processing_vulkan_tile_row_reduce_shader_words}
+use std.common.processing.tile_ir.{ProcessingTileRowPrefixIr, ProcessingTileRowPrefixKind}
+use std.common.processing.tile_row_prefix_word_abi.{
+    PROCESSING_TILE_ROW_PREFIX_LANES, PROCESSING_TILE_ROW_PREFIX_MAX_ROWS,
+    PROCESSING_TILE_ROW_PREFIX_MAX_WORDS, processing_tile_row_prefix_pack_words
+}
+use std.gc_async_mut.processing.vulkan_tile_row_prefix_shader.{processing_vulkan_tile_row_prefix_shader_words}
+use std.gc_async_mut.processing.vulkan_tile_row_prefix_max_shader.{processing_vulkan_tile_row_prefix_max_shader_words}
+
+use std.common.processing.db_filter_u32_ir.{ProcessingDbFilterU32Ir}
+use std.common.processing.selection_tile_ir.{ProcessingSelectionTileOutput}
+use std.common.processing.selection_tile_word_abi.{
+    PROCESSING_SELECTION_TILE_POISON_WORD, ProcessingSelectionTileTransfers, ProcessingSelectionTileWordLayout,
+    processing_selection_tile_decode_output, processing_selection_tile_pack_operands,
+    PROCESSING_SELECTION_TILE_PRESENCE_ABI_V2, PROCESSING_SELECTION_TILE_MAX_ROWS,
+    processing_selection_tile_validate_presence_words_v2, PROCESSING_SELECTION_TILE_MAX_WORDS,
+    ProcessingSelectionTilePresenceWordOperandsV2, processing_selection_tile_validate_presence_operands_v2
+}
+use std.gc_async_mut.processing.vulkan_selection_presence_resident_v2_shader.{
+    processing_vulkan_selection_presence_resident_v2_shader_words
+}
+use std.gc_async_mut.processing.vulkan_selection_tile_shader.{processing_vulkan_selection_tile_shader_words}
+use std.gc_async_mut.processing.vulkan_selection_presence_scan_v2_shader.{
+    processing_vulkan_selection_presence_scan_v2_shader_words
+}
+
+use std.common.processing.tile_ir.{ProcessingTileGemmIr}
+use std.common.processing.tile_two_slot_word_abi.{ProcessingTileTwoSlotProgram, processing_tile_two_slot_geometry}
+use std.gc_async_mut.processing.vulkan_tile_two_slot_abi.{
+    VULKAN_TILE_TWO_SLOT_PUSH_WORDS, VULKAN_TILE_TWO_SLOT_MAX_GROUPS, processing_vulkan_tile_two_slot_words
+}
+use std.gc_async_mut.processing.vulkan_tile_two_slot_shader.{processing_vulkan_tile_two_slot_shader_words}
+use std.gc_async_mut.processing.vulkan_tile_two_slot_16x16x8_shader.{processing_vulkan_tile_two_slot_16x16x8_shader_words}
 
 struct ProcessingVulkanRingWords:
     device_uuid: text
@@ -29,25 +70,144 @@ struct ProcessingVulkanRingWords:
     readback_bytes: u64
     operation: ProcessingVulkanProgramKey
 
+struct ProcessingVulkanSelectionTileResult:
+    device_uuid: text
+    driver_uuid: text
+    selection: ProcessingSelectionTileOutput
+    count: u32
+    transfers: ProcessingSelectionTileTransfers
+
 enum ProcessingVulkanRingDispatchOutcome:
     Rejected(text)
     Pending(i64)
     Unknown(i64)
     Failed(text)
     Completed(ProcessingVulkanRingWords)
+    SelectionTileCompleted(ProcessingVulkanSelectionTileResult)
 
 # The key selects the artifact and its ABI exclusively inside this owner.
 # Callers cannot pair externally supplied shader bytes with a cache key.
+use std.common.processing.db_group_u32_word_abi.{PROCESSING_DB_GROUP_U32_HEADER_WORDS,
+    PROCESSING_DB_GROUP_U32_WORDS_PER_GROUP, processing_db_group_u32_readback_count}
+use std.common.processing.db_reduce_u32_word_abi.{
+    PROCESSING_DB_REDUCE_U32_GROUP_ROWS, PROCESSING_DB_REDUCE_U32_MAX_ROWS, PROCESSING_DB_REDUCE_U32_OUTPUT_WORDS,
+    processing_db_reduce_u32_push, processing_db_reduce_u32_word_layout
+}
+use std.gc_async_mut.processing.vulkan_reduce_u32_shader.{processing_vulkan_reduce_u32_shader_words}
+use std.gc_async_mut.processing.vulkan_db_group_u32_abi.{VULKAN_GROUP_U32_PUSH_WORDS,
+    VULKAN_GROUP_U32_SHARED_BYTES, processing_vulkan_group_u32_layout}
+use std.gc_async_mut.processing.vulkan_db_window_u32_abi.{VULKAN_WINDOW_U32_PUSH_WORDS,
+    VULKAN_WINDOW_U32_SHARED_BYTES, processing_vulkan_window_u32_layout}
+use std.common.processing.db_inner_join_u32_word_abi.{
+    ProcessingDbInnerJoinU32Submission, ProcessingDbInnerJoinU32WordLayout,
+    processing_db_inner_join_u32_groups, processing_db_inner_join_u32_layout, processing_db_inner_join_u32_push
+}
+use std.common.processing.db_top_k_u32_ir.{ProcessingDbTopKU32Ir}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.db_existence_join_u32_word_abi.{
+    ProcessingDbExistenceJoinU32Submission, ProcessingDbExistenceJoinU32WordLayout,
+    processing_db_existence_join_u32_groups, processing_db_existence_join_u32_layout, processing_db_existence_join_u32_push
+}
+use std.common.processing.db_full_join_u32_word_abi.{
+    ProcessingDbFullJoinU32Submission, ProcessingDbFullJoinU32WordLayout,
+    processing_db_full_join_u32_groups, processing_db_full_join_u32_layout, processing_db_full_join_u32_push
+}
+use std.common.processing.db_outer_join_u32_word_abi.{
+    ProcessingDbOuterJoinU32Submission, ProcessingDbOuterJoinU32WordLayout,
+    processing_db_outer_join_u32_layout, processing_db_outer_join_u32_groups, processing_db_outer_join_u32_push
+}
+use std.common.processing.db_rank_u32_word_abi.{
+    ProcessingDbRankU32WordLayout, PROCESSING_DB_RANK_U32_PUSH_WORDS, processing_db_rank_u32_pack_presence, processing_db_rank_u32_push,
+    processing_db_rank_u32_top_k_layout
+}
+use std.gc_async_mut.processing.vulkan_inner_join_u32_shader.{processing_vulkan_inner_join_u32_shader_words}
+use std.gc_async_mut.processing.vulkan_rank_u32_shader.{processing_vulkan_rank_u32_shader_words}
+use std.gc_async_mut.processing.vulkan_group_u32_shader.{processing_vulkan_group_u32_count_shader_words}
+use std.gc_async_mut.processing.vulkan_window_u32_shader.{processing_vulkan_window_u32_sum_shader_words}
+
+enum _VulkanJoinLayout:
+    Inner(ProcessingDbInnerJoinU32WordLayout)
+    Outer(ProcessingDbOuterJoinU32WordLayout)
+    Existence(ProcessingDbExistenceJoinU32WordLayout)
+    Full(ProcessingDbFullJoinU32WordLayout)
+
+fn _join_rank(layout: _VulkanJoinLayout) -> ProcessingDbRankU32WordLayout:
+    match layout:
+        case _VulkanJoinLayout.Inner(inner): inner.rank
+        case _VulkanJoinLayout.Outer(outer): outer.rank
+        case _VulkanJoinLayout.Existence(existence): existence.words.rank
+        case _VulkanJoinLayout.Full(full): full.rank
+
 enum ProcessingVulkanProgramKey:
     Scan
     Tile
     ScanStrict
+    TileRowReduction
+    TileRowMinimum
+    TileRowPrefix
+    TileRowPrefixMax
+    TileTwoSlot
+    TileTwoSlotWide
+    SelectionTile
+    SelectionTilePresenceV2
+    ScanPresenceV2
+    WindowU32Sum
+    GroupU32Count
+    RankU32
+    InnerJoinU32
+    ReduceU32
 
 # Keep the one-dispatch path within its original admitted range.
+val VULKAN_RING_LOCAL_SIZE_X: i64 = 128
+val VULKAN_RING_DISPATCH_X: i64 = 65535
+val VULKAN_JOIN_GROUP_SHARED_BYTES: u32 = 512u32
+val VULKAN_JOIN_PUSH_WORDS: i64 = 13
+# Five independent U32 fields per workgroup lane, with no Int64 capability.
+val VULKAN_REDUCE_U32_SHARED_BYTES: u32 = 2560u32
+val VULKAN_REDUCE_U32_PUSH_WORDS: i64 = 5
+val VULKAN_STRICT_SCAN_SHARED_BYTES: u32 = 516u32
+
 val VULKAN_STRICT_SCAN_DIRECT_ROWS: i64 = 65536
 # Largest N satisfying 2*N + 2*ceil(N/128) + 1 <= VULKAN_STORAGE_WORD_LIMIT
 # and N + 1 <= VULKAN_WORD_TRANSFER_LIMIT.
 val VULKAN_STRICT_SCAN_MAX_ROWS: i64 = 16647159
+
+val VULKAN_TILE_ROW_PREFIX_SELECT_MINIMUM: u32 = 2u32
+val VULKAN_TILE_SPIRV_1_5_MIN_CORE_API: u32 = 0x00402000u32
+
+fn processing_vulkan_tile_row_reduction_key(kind: ProcessingTileRowReductionKind) -> ProcessingVulkanProgramKey:
+    match kind:
+        case ProcessingTileRowReductionKind.Maximum | ProcessingTileRowReductionKind.Sum: ProcessingVulkanProgramKey.TileRowReduction
+        case ProcessingTileRowReductionKind.Minimum: ProcessingVulkanProgramKey.TileRowMinimum
+
+fn processing_vulkan_tile_row_prefix_key(kind: ProcessingTileRowPrefixKind) -> Result<ProcessingVulkanProgramKey, text>:
+    match kind:
+        case ProcessingTileRowPrefixKind.Sum: Ok(ProcessingVulkanProgramKey.TileRowPrefix)
+        case ProcessingTileRowPrefixKind.Maximum | ProcessingTileRowPrefixKind.Minimum:
+            Ok(ProcessingVulkanProgramKey.TileRowPrefixMax)
+
+fn processing_vulkan_tile_two_slot_key(program: ProcessingTileTwoSlotProgram) -> ProcessingVulkanProgramKey:
+    match program:
+        case ProcessingTileTwoSlotProgram.Tile2x2x2: ProcessingVulkanProgramKey.TileTwoSlot
+        case ProcessingTileTwoSlotProgram.Tile16x16x8: ProcessingVulkanProgramKey.TileTwoSlotWide
+
+fn _vulkan_two_slot_program(key: ProcessingVulkanProgramKey) -> ProcessingTileTwoSlotProgram?:
+    match key:
+        case ProcessingVulkanProgramKey.TileTwoSlot: Some(ProcessingTileTwoSlotProgram.Tile2x2x2)
+        case ProcessingVulkanProgramKey.TileTwoSlotWide: Some(ProcessingTileTwoSlotProgram.Tile16x16x8)
+        case _: None
+
+# Both row-prefix programs launch an X-only grid with one lane per nominal row.
+fn _tile_row_prefix_launch_limits_admit(limits: VulkanSelectedComputeLimitsV1) -> bool:
+    val lanes = PROCESSING_TILE_ROW_PREFIX_LANES
+    val groups = (PROCESSING_TILE_ROW_PREFIX_MAX_ROWS + lanes - 1) / lanes
+    val push_bytes = 4 * _vulkan_ring_push_words(ProcessingVulkanProgramKey.TileRowPrefix)
+    limits.workgroup_invocations.to_i64() >= lanes and
+        limits.local_size_x.to_i64() >= lanes and
+        limits.local_size_y >= 1u32 and limits.local_size_z >= 1u32 and
+        limits.dispatch_x.to_i64() >= groups and limits.dispatch_y >= 1u32 and limits.dispatch_z >= 1u32 and
+        limits.push_constant_bytes.to_i64() >= push_bytes and
+        limits.storage_buffer_range_bytes.to_i64() >= 4 * PROCESSING_TILE_ROW_PREFIX_MAX_WORDS
 
 class _VulkanRingProgram:
     operation: ProcessingVulkanProgramKey
@@ -66,6 +226,34 @@ class _VulkanRingProgram:
             self.shader = 0
         true
 
+struct _VulkanSelectionTilePayload:
+    layout: ProcessingSelectionTileWordLayout
+    scan_push: [u32]
+    count_offset: i64
+    ordinals_offset: i64
+    presence: [u32]? = None
+
+struct _VulkanSelectionPresenceResidentLayoutV2:
+    operands_offset: i64
+    count_offset: i64
+    ordinals_offset: i64
+    output_offset: i64
+    total_words: i64
+
+fn _selection_presence_resident_layout_v2(layout: ProcessingSelectionTileWordLayout) -> Result<_VulkanSelectionPresenceResidentLayoutV2, text>:
+    if layout.output_words <= 0:
+        return Err("vulkan-ring-selection-presence-v2-resident-no-work")
+    val rows = layout.source_rows
+    val operands_offset = rows + (rows + 31) / 32
+    val count_offset = operands_offset + layout.operand_words
+    val ordinals_offset = count_offset + 1
+    val output_offset = ordinals_offset + rows
+    val total = output_offset + layout.output_words
+    if total > PROCESSING_SELECTION_TILE_MAX_WORDS:
+        return Err("vulkan-ring-selection-presence-v2-resident-storage-limit")
+    Ok(_VulkanSelectionPresenceResidentLayoutV2(operands_offset: operands_offset, count_offset: count_offset,
+        ordinals_offset: ordinals_offset, output_offset: output_offset, total_words: total))
+
 class ProcessingVulkanRingDispatch:
     ring: VulkanAsyncSubmissionSession
     operation: ProcessingVulkanProgramKey
@@ -76,10 +264,14 @@ class ProcessingVulkanRingDispatch:
     retain_standby: bool
     program_creations: i64
     descriptor: i64
+    companion_descriptor: i64
+    selection_tile: _VulkanSelectionTilePayload?
     buffer: i64
     token: i64
     count: i64
     output_offset: i64
+    group_input_rows: i64 = 0
+    db_words_limit: i64 = 0
     poisoned: bool
     closing: bool
 
@@ -88,9 +280,10 @@ class ProcessingVulkanRingDispatch:
     static fn open(operation: ProcessingVulkanProgramKey, retain_standby: bool = true) -> ProcessingVulkanRingDispatch:
         ProcessingVulkanRingDispatch(ring: VulkanAsyncSubmissionSession.open(3),
             operation: operation, device_uuid: "", driver_uuid: "", active: None, standby: None,
-            retain_standby: retain_standby, program_creations: 0, descriptor: 0, buffer: 0, token: 0, count: 0, output_offset: 0, poisoned: false, closing: false)
+            retain_standby: retain_standby, program_creations: 0, descriptor: 0, companion_descriptor: 0, selection_tile: None, buffer: 0, token: 0, count: 0, output_offset: 0, poisoned: false, closing: false)
 
-    me prepare(expected_device_token: i64, operation: ProcessingVulkanProgramKey) -> Result<bool, text>:
+    me prepare(expected_device_token: i64, operation: ProcessingVulkanProgramKey,
+            db_words: i64 = 0) -> Result<bool, text>:
         if not self.ring.is_open() or self.closing or self.poisoned:
             return Err("vulkan-ring-unavailable")
         val identity = match vulkan_sffi_selected_device_identity_v1(expected_device_token):
@@ -98,6 +291,95 @@ class ProcessingVulkanRingDispatch:
             case Err(_): return Err("vulkan-ring-bound-physical-device-required")
         if operation == ProcessingVulkanProgramKey.Tile and not vulkan_sffi_selected_device_tile_fp32_admitted_v1(expected_device_token):
             return Err("vulkan-ring-tile-fp32-controls-unavailable")
+        if operation == ProcessingVulkanProgramKey.ScanPresenceV2:
+            val evidence = unsafe(capabilities: [ffi]):
+                vulkan_sffi_selected_processing_device_v1(expected_device_token)
+            val selected = match evidence:
+                case Ok(device): device
+                case Err(_): return Err("vulkan-ring-scan-presence-v2-device-evidence-unavailable")
+            if not _vulkan_presence_scan_limits_admit(selected.compute_limits):
+                return Err("vulkan-ring-scan-presence-v2-launch-limits-unavailable")
+        if operation == ProcessingVulkanProgramKey.SelectionTile or operation == ProcessingVulkanProgramKey.SelectionTilePresenceV2:
+            if not vulkan_sffi_selected_device_tile_fp32_admitted_v1(expected_device_token):
+                return Err("vulkan-ring-selection-tile-fp32-controls-unavailable")
+            val evidence = unsafe(capabilities: [ffi]):
+                vulkan_sffi_selected_processing_device_v1(expected_device_token)
+            val selected = match evidence:
+                case Ok(device): device
+                case Err(_): return Err("vulkan-ring-selection-tile-device-evidence-unavailable")
+            if selected.usable_core_api_version < VULKAN_TILE_SPIRV_1_5_MIN_CORE_API:
+                return Err("vulkan-ring-selection-tile-spirv-environment-unavailable")
+            if not processing_vulkan_ring_launch_limits_admit_v1(selected.compute_limits, true):
+                return Err("vulkan-ring-selection-tile-launch-limits-unavailable")
+        val tile_two_slot = _vulkan_two_slot_program(operation)
+        if tile_two_slot.is_some() and not vulkan_sffi_selected_device_tile_fp32_admitted_v1(expected_device_token):
+            return Err("vulkan-ring-tile-two-slot-fp32-controls-unavailable")
+        if tile_two_slot.is_some():
+            val geometry = processing_tile_two_slot_geometry(tile_two_slot.unwrap())
+            if (self.active.is_some() or self.standby.is_some()) and
+                    (self.device_uuid != identity.device_uuid or self.driver_uuid != identity.driver_uuid):
+                return Err("vulkan-ring-tile-two-slot-device-changed")
+            val evidence = unsafe(capabilities: [ffi]):
+                vulkan_sffi_selected_processing_device_v1(expected_device_token)
+            val selected = match evidence:
+                case Ok(device): device
+                case Err(_): return Err("vulkan-ring-tile-two-slot-device-evidence-unavailable")
+            if selected.usable_core_api_version < VULKAN_TILE_SPIRV_1_5_MIN_CORE_API:
+                return Err("vulkan-ring-tile-two-slot-spirv-environment-unavailable")
+            val limits = selected.compute_limits
+            val dispatch_y = (VULKAN_TILE_TWO_SLOT_MAX_GROUPS + VULKAN_RING_DISPATCH_X - 1) / VULKAN_RING_DISPATCH_X
+            if limits.workgroup_invocations.to_i64() < geometry.lanes or
+                    limits.local_size_x.to_i64() < geometry.lanes or
+                    limits.local_size_y < 1u32 or limits.local_size_z < 1u32 or
+                    limits.workgroup_shared_bytes.to_i64() < geometry.shared_bytes or
+                    limits.dispatch_x.to_i64() < VULKAN_RING_DISPATCH_X or limits.dispatch_y.to_i64() < dispatch_y or
+                    limits.dispatch_z < 1u32 or limits.push_constant_bytes.to_i64() < 4 * VULKAN_TILE_TWO_SLOT_PUSH_WORDS or
+                    limits.storage_buffer_range_bytes.to_i64() < 4 * VULKAN_STORAGE_WORD_LIMIT:
+                return Err("vulkan-ring-tile-two-slot-launch-limits-unavailable")
+        if operation == ProcessingVulkanProgramKey.TileRowReduction or operation == ProcessingVulkanProgramKey.TileRowMinimum:
+            val evidence = unsafe(capabilities: [ffi]):
+                vulkan_sffi_selected_processing_device_v1(expected_device_token)
+            val selected = match evidence:
+                case Ok(device): device
+                case Err(_): return Err("vulkan-ring-tile-row-reduction-device-evidence-unavailable")
+            if selected.usable_core_api_version < VULKAN_TILE_SPIRV_1_5_MIN_CORE_API:
+                return Err("vulkan-ring-tile-row-reduction-spirv-environment-unavailable")
+            if operation == ProcessingVulkanProgramKey.TileRowReduction and not selected.tile_fp32_admitted:
+                return Err("vulkan-ring-tile-row-reduction-fp32-controls-unavailable")
+            val caps = selected.compute_limits
+            val lanes = PROCESSING_TILE_ROW_REDUCTION_LANES
+            val groups = PROCESSING_TILE_ROW_REDUCTION_MAX_ROWS / lanes
+            if caps.workgroup_invocations.to_i64() < lanes or caps.local_size_x.to_i64() < lanes or
+                caps.local_size_y < 1u32 or caps.local_size_z < 1u32 or caps.dispatch_x.to_i64() < groups or
+                caps.dispatch_y < 1u32 or caps.dispatch_z < 1u32 or caps.push_constant_bytes < 24u32 or
+                caps.storage_buffer_range_bytes.to_i64() < 4 * VULKAN_WORD_TRANSFER_LIMIT:
+                return Err("vulkan-ring-tile-row-reduction-launch-limits-unavailable")
+        val prefix = operation == ProcessingVulkanProgramKey.TileRowPrefix or operation == ProcessingVulkanProgramKey.TileRowPrefixMax
+        if prefix:
+            val label = if operation == ProcessingVulkanProgramKey.TileRowPrefix: "tile-row-prefix" else: "tile-row-prefix-max"
+            val evidence = unsafe(capabilities: [ffi]):
+                vulkan_sffi_selected_processing_device_v1(expected_device_token)
+            val selected = match evidence:
+                case Ok(value): value
+                case Err(_): return Err("vulkan-ring-{label}-device-evidence-unavailable")
+            if selected.usable_core_api_version < VULKAN_TILE_SPIRV_1_5_MIN_CORE_API:
+                return Err("vulkan-ring-{label}-spirv-environment-unavailable")
+            if not _tile_row_prefix_launch_limits_admit(selected.compute_limits):
+                return Err("vulkan-ring-{label}-launch-limits-unavailable")
+            if operation == ProcessingVulkanProgramKey.TileRowPrefix and not selected.tile_fp32_admitted:
+                return Err("vulkan-ring-tile-row-prefix-fp32-controls-unavailable")
+        if (self.active.is_some() or self.standby.is_some()) and
+                (self.device_uuid != identity.device_uuid or self.driver_uuid != identity.driver_uuid):
+            return Err("vulkan-ring-bound-physical-device-changed")
+        if operation == ProcessingVulkanProgramKey.WindowU32Sum or operation == ProcessingVulkanProgramKey.GroupU32Count or
+                operation == ProcessingVulkanProgramKey.ReduceU32:
+            val error = _vulkan_db_device_admission(expected_device_token, operation, db_words)
+            if error != "": return Err(error)
+            self.db_words_limit = db_words
+        if operation == ProcessingVulkanProgramKey.RankU32 or operation == ProcessingVulkanProgramKey.InnerJoinU32:
+            val error = _vulkan_join_device_admission(expected_device_token, operation, db_words)
+            if error != "": return Err(error)
+            self.db_words_limit = db_words
         if self.active.is_some():
             val active = self.active.unwrap()
             if active.pipeline > 0 and active.operation == operation:
@@ -106,12 +388,15 @@ class ProcessingVulkanRingDispatch:
             return Err("vulkan-ring-pipeline-in-flight")
         if self.standby.is_some():
             val standby = self.standby.unwrap()
-            if standby.operation != operation:
-                return Err(self._reason("program-identity-invariant"))
-            self.standby = self.active
-            self.active = Some(standby)
-            self.operation = operation
-            return Ok(true)
+            if standby.operation == operation:
+                self.standby = self.active
+                self.active = Some(standby)
+                self.operation = operation
+                return Ok(true)
+            # A third canonical program may replace the least recent idle one.
+            if not self._drop_standby_program():
+                self.poisoned = true
+                return Err(self._reason("program-release-failed"))
         if self.retain_standby and self.active.is_some() and self.active.unwrap().pipeline > 0:
             self.standby = self.active
             self.active = None
@@ -138,15 +423,64 @@ class ProcessingVulkanRingDispatch:
             self.poisoned = self.active.unwrap().shader > 0
         fallback
 
+    fn _companion_ready(operation: ProcessingVulkanProgramKey) -> bool:
+        if self.standby.is_none(): return false
+        val companion = self.standby.unwrap()
+        companion.operation == operation and companion.pipeline > 0
+
+    me prepare_selection_tile(expected_device_token: i64) -> Result<bool, text>:
+        self._prepare_pair(expected_device_token, ProcessingVulkanProgramKey.SelectionTile,
+            ProcessingVulkanProgramKey.ScanStrict, "vulkan-ring-selection-tile-program-pair-unavailable")
+
+    me prepare_selection_presence_resident_v2(expected_device_token: i64,
+            layout: ProcessingSelectionTileWordLayout) -> Result<bool, text>:
+        if self.token != 0:
+            return Err("vulkan-ring-pipeline-in-flight")
+        _ = _selection_presence_resident_layout_v2(layout)?
+        self.prepare(expected_device_token, ProcessingVulkanProgramKey.SelectionTilePresenceV2)
+
+    me prepare_join(expected_device_token: i64, words: i64, with_rank: bool) -> Result<bool, text>:
+        if not with_rank:
+            if self.token != 0: return Err("vulkan-ring-pipeline-in-flight")
+            return self.prepare(expected_device_token, ProcessingVulkanProgramKey.InnerJoinU32, words)
+        self._prepare_pair(expected_device_token, ProcessingVulkanProgramKey.InnerJoinU32,
+            ProcessingVulkanProgramKey.RankU32, "vulkan-ring-inner-join-u32-program-pair-unavailable", words)
+
+    me _prepare_pair(expected_device_token: i64, operation: ProcessingVulkanProgramKey,
+            companion: ProcessingVulkanProgramKey, unavailable: text, words: i64 = 0) -> Result<bool, text>:
+        if self.token != 0:
+            return Err("vulkan-ring-pipeline-in-flight")
+        if not self.retain_standby:
+            return Err(unavailable)
+        if not self.is_ready(operation) or not self._companion_ready(companion):
+            _ = self.prepare(expected_device_token, companion, words)?
+            if not self.retain_standby:
+                return Err(unavailable)
+        _ = self.prepare(expected_device_token, operation, words)?
+        if not self._companion_ready(companion):
+            return Err(unavailable)
+        Ok(true)
+
     me _create_active_program(operation: ProcessingVulkanProgramKey) -> Result<bool, text>:
-        val push_word_count = match operation:
-            case ProcessingVulkanProgramKey.Scan: 3
-            case ProcessingVulkanProgramKey.ScanStrict: 4
-            case ProcessingVulkanProgramKey.Tile: 9
+        val push_word_count = _vulkan_ring_push_words(operation)
         val shader_words = match operation:
+            case ProcessingVulkanProgramKey.WindowU32Sum: processing_vulkan_window_u32_sum_shader_words()
+            case ProcessingVulkanProgramKey.RankU32: processing_vulkan_rank_u32_shader_words()
+            case ProcessingVulkanProgramKey.InnerJoinU32: processing_vulkan_inner_join_u32_shader_words()
+            case ProcessingVulkanProgramKey.GroupU32Count: processing_vulkan_group_u32_count_shader_words()
+            case ProcessingVulkanProgramKey.ReduceU32: processing_vulkan_reduce_u32_shader_words()
             case ProcessingVulkanProgramKey.Scan: processing_scan_vulkan_shader_words()
+            case ProcessingVulkanProgramKey.SelectionTile: processing_vulkan_selection_tile_shader_words()
+            case ProcessingVulkanProgramKey.SelectionTilePresenceV2: processing_vulkan_selection_presence_resident_v2_shader_words()
+            case ProcessingVulkanProgramKey.ScanPresenceV2: processing_vulkan_selection_presence_scan_v2_shader_words()
             case ProcessingVulkanProgramKey.ScanStrict: processing_vulkan_strict_scan_shader_words()
+            case ProcessingVulkanProgramKey.TileTwoSlot: processing_vulkan_tile_two_slot_shader_words()
+            case ProcessingVulkanProgramKey.TileTwoSlotWide: processing_vulkan_tile_two_slot_16x16x8_shader_words()
             case ProcessingVulkanProgramKey.Tile: processing_vulkan_tile_shader_words()
+            case ProcessingVulkanProgramKey.TileRowReduction: processing_vulkan_tile_row_reduce_shader_words()
+            case ProcessingVulkanProgramKey.TileRowMinimum: processing_vulkan_tile_row_min_shader_words()
+            case ProcessingVulkanProgramKey.TileRowPrefix: processing_vulkan_tile_row_prefix_shader_words()
+            case ProcessingVulkanProgramKey.TileRowPrefixMax: processing_vulkan_tile_row_prefix_max_shader_words()
         val program = _VulkanRingProgram(operation: operation, push_word_count: push_word_count,
             pipeline: 0, shader: 0)
         self.active = Some(program)
@@ -167,12 +501,29 @@ class ProcessingVulkanRingDispatch:
 
     fn _reason(suffix: text) -> text:
         val label = match self.operation:
+            case ProcessingVulkanProgramKey.WindowU32Sum: "window-u32"
+            case ProcessingVulkanProgramKey.RankU32: "rank-u32"
+            case ProcessingVulkanProgramKey.InnerJoinU32: "inner-join-u32"
+            case ProcessingVulkanProgramKey.GroupU32Count: "group-u32"
+            case ProcessingVulkanProgramKey.ReduceU32: "reduce-u32"
             case ProcessingVulkanProgramKey.Scan: "scan"
+            case ProcessingVulkanProgramKey.SelectionTile: "selection-tile"
+            case ProcessingVulkanProgramKey.SelectionTilePresenceV2: "selection-presence-v2-resident"
+            case ProcessingVulkanProgramKey.ScanPresenceV2: "scan-presence-v2"
             case ProcessingVulkanProgramKey.ScanStrict: "strict-scan"
+            case ProcessingVulkanProgramKey.TileTwoSlot | ProcessingVulkanProgramKey.TileTwoSlotWide: "tile-two-slot"
             case ProcessingVulkanProgramKey.Tile: "tile"
+            case ProcessingVulkanProgramKey.TileRowReduction: "tile-row-reduction"
+            case ProcessingVulkanProgramKey.TileRowMinimum: "tile-row-minimum"
+            case ProcessingVulkanProgramKey.TileRowPrefix: "tile-row-prefix"
+            case ProcessingVulkanProgramKey.TileRowPrefixMax: "tile-row-prefix-max"
         "vulkan-ring-{label}-{suffix}"
 
     me _drop_payload() -> bool:
+        if self.companion_descriptor > 0:
+            if not vulkan_sffi_destroy_descriptor_set(self.companion_descriptor):
+                return false
+            self.companion_descriptor = 0
         if self.descriptor > 0:
             if not vulkan_sffi_destroy_descriptor_set(self.descriptor):
                 return false
@@ -181,6 +532,7 @@ class ProcessingVulkanRingDispatch:
             if not vulkan_sffi_free_buffer(self.buffer):
                 return false
             self.buffer = 0
+        self.selection_tile = None
         true
 
     me _reject_payload(reason: text) -> ProcessingVulkanRingDispatchOutcome:
@@ -190,13 +542,90 @@ class ProcessingVulkanRingDispatch:
 
     me submit(operation: ProcessingVulkanProgramKey, first: [u32], second: [u32], push: [u32],
               count: i64, overwrite_first: bool) -> ProcessingVulkanRingDispatchOutcome:
+        if operation == ProcessingVulkanProgramKey.ReduceU32:
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-reduce-u32-invalid-layout")
+        if operation == ProcessingVulkanProgramKey.RankU32 or operation == ProcessingVulkanProgramKey.InnerJoinU32:
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-inner-join-u32-invalid-layout")
+        if operation == ProcessingVulkanProgramKey.TileRowReduction or operation == ProcessingVulkanProgramKey.TileRowMinimum:
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-tile-row-reduction-invalid-layout")
+        if _vulkan_two_slot_program(operation).is_some():
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-tile-two-slot-invalid-layout")
+        if operation == ProcessingVulkanProgramKey.SelectionTilePresenceV2:
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-selection-presence-v2-resident-invalid-layout")
+        self._submit(operation, first, second, push, count, overwrite_first, 0)
+
+    # @allow(primitive_api) The output row bound and packed ordering flags feed the Vulkan rank word ABI.
+    pub(package) me submit_rank(keys: ProcessingDbJoinU32Column, limit: i64, flags: u32) -> ProcessingVulkanRingDispatchOutcome:
+        val operation = ProcessingVulkanProgramKey.RankU32
+        if not self.is_ready(operation):
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-rank-u32-not-ready")
+        if flags > 3u32:
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-rank-u32-invalid-layout")
+        val request = ProcessingDbTopKU32Ir(keys: keys, k: limit,
+            descending: (flags & 1u32) != 0u32, missing_last: (flags & 2u32) != 0u32)
+        val layout = match processing_db_rank_u32_top_k_layout(request):
+            case Ok(value): value
+            case Err(reason): return ProcessingVulkanRingDispatchOutcome.Rejected(reason)
+        if layout.limit <= 0:
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-rank-u32-no-work")
+        if layout.total_words > self.db_words_limit:
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-rank-u32-device-storage-limit")
+        val masks = processing_db_rank_u32_pack_presence(keys.present)
+        if masks.len() != layout.mask_words:
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-rank-u32-invalid-layout")
+        self.count = layout.limit
+        self.output_offset = layout.output_offset
+        self.buffer = vulkan_sffi_alloc_buffer(layout.total_words * 4, 0x80)
+        if self.buffer <= 0:
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-rank-u32-allocation-failed")
+        if not vulkan_upload_words_at(self.buffer, keys.values, 0) or
+                not vulkan_upload_words_at(self.buffer, masks, layout.mask_offset):
+            return self._reject_payload("vulkan-ring-rank-u32-upload-failed")
+        self._submit_payload(self.active.unwrap(), [], layout.groups, false, false, Some(layout))
+
+    me submit_reduce_u32(values: [u32], masks: [u32]) -> ProcessingVulkanRingDispatchOutcome:
+        val program = ProcessingVulkanProgramKey.ReduceU32
+        if not self.is_ready(program):
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-reduce-u32-not-ready")
+        val layout = match processing_db_reduce_u32_word_layout(values.len()):
+            case Ok(value): value
+            case Err(reason): return ProcessingVulkanRingDispatchOutcome.Rejected(reason)
+        if layout.rows == 0 or masks.len() != layout.presence_words or layout.total_words > self.db_words_limit:
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-reduce-u32-invalid-layout")
+        self.count = PROCESSING_DB_REDUCE_U32_OUTPUT_WORDS
+        self.output_offset = layout.output_offset
+        self.buffer = vulkan_sffi_alloc_buffer(layout.total_words * 4, 0x80)
+        if self.buffer <= 0:
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-reduce-u32-allocation-failed")
+        val poison = [0xffffffffu32, 0xffffffffu32, 0xffffffffu32, 0xffffffffu32, 0xffffffffu32]
+        if not vulkan_upload_words_at(self.buffer, values, 0) or
+           not vulkan_upload_words_at(self.buffer, masks, layout.rows) or
+           not vulkan_upload_words_at(self.buffer, poison, layout.output_offset):
+            return self._reject_payload("vulkan-ring-reduce-u32-upload-failed")
+        self._submit_payload(self.active.unwrap(), processing_db_reduce_u32_push(layout, 0),
+            layout.groups, false, false)
+
+    me submit_tile_two_slot(ir: ProcessingTileGemmIr, program: ProcessingTileTwoSlotProgram) -> ProcessingVulkanRingDispatchOutcome:
+        val key = processing_vulkan_tile_two_slot_key(program)
+        if not self.is_ready(key):
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-tile-two-slot-not-ready")
+        val packet = match processing_vulkan_tile_two_slot_words(ir, program):
+            case Ok(value): value
+            case Err(reason): return ProcessingVulkanRingDispatchOutcome.Rejected(reason)
+        self._submit(key, packet.left, packet.right, packet.push, packet.output_words, false, packet.groups)
+
+    me _submit(operation: ProcessingVulkanProgramKey, first: [u32], second: [u32], push: [u32],
+            count: i64, overwrite_first: bool, staged_groups: i64) -> ProcessingVulkanRingDispatchOutcome:
         if not self.is_ready(operation):
             return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("not-ready"))
         val program = self.active.unwrap()
         val first_count = first.len().to_i64()
         val second_count = second.len().to_i64()
         val compacted_scan = operation == ProcessingVulkanProgramKey.ScanStrict
-        val push_words = if compacted_scan: program.push_word_count - 1 else: program.push_word_count
+        val presence_scan = operation == ProcessingVulkanProgramKey.ScanPresenceV2
+        val window = operation == ProcessingVulkanProgramKey.WindowU32Sum
+        val grouped = operation == ProcessingVulkanProgramKey.GroupU32Count
+        val push_words = if compacted_scan or window or grouped: program.push_word_count - 1 else: program.push_word_count
         if (count <= 0 or count > VULKAN_WORD_TRANSFER_LIMIT or
             first_count > VULKAN_WORD_TRANSFER_LIMIT or second_count > VULKAN_WORD_TRANSFER_LIMIT or
             push.len().to_i64() != push_words or
@@ -206,13 +635,51 @@ class ProcessingVulkanRingDispatch:
                 overwrite_first or second_count != 0 or count != first_count + 1 or
                 push[0].to_i64() != first_count):
             return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("invalid-compaction-layout"))
+        if presence_scan:
+            if first_count <= 0 or overwrite_first or count != first_count + 1 or
+                    push[0] != PROCESSING_SELECTION_TILE_PRESENCE_ABI_V2 or push[1].to_i64() != first_count or
+                    push[2] > push[3]:
+                return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("invalid-layout"))
+            match processing_selection_tile_validate_presence_words_v2(first_count, second):
+                case Err(reason): return ProcessingVulkanRingDispatchOutcome.Rejected(reason)
+                case Ok(_): pass
         val hierarchical = compacted_scan and first_count > VULKAN_STRICT_SCAN_DIRECT_ROWS
-        val groups = if compacted_scan: (first_count + 127) / 128 else: (count + 127) / 128
+        var groups = if compacted_scan or grouped: _vulkan_ring_group_count(first_count) else: _vulkan_ring_group_count(count)
+        if presence_scan:
+            groups = 1
+        if _vulkan_two_slot_program(operation).is_some():
+            if staged_groups <= 0 or staged_groups > VULKAN_TILE_TWO_SLOT_MAX_GROUPS:
+                return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("invalid-layout"))
+            groups = staged_groups
         self.count = count
         self.output_offset = if overwrite_first: 0 else: first_count + second_count
         if hierarchical:
             self.output_offset = self.output_offset + 2 * groups
-        val total_words = self.output_offset + count
+        var total_words = self.output_offset + count
+        if window:
+            val layout = match processing_vulkan_window_u32_layout(first_count, push[1].to_i64(), push[2].to_i64()):
+                case Ok(value): value
+                case Err(reason): return ProcessingVulkanRingDispatchOutcome.Rejected(reason)
+            if first_count <= 0 or push[0].to_i64() != first_count or overwrite_first or
+                    second_count != layout.presence_words or count != layout.output_words:
+                return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("invalid-layout"))
+            groups = layout.groups
+            self.output_offset = 0
+            total_words = layout.total_words
+        elif grouped:
+            val capacity = push[2].to_i64()
+            val layout = match processing_vulkan_group_u32_layout(first_count, capacity):
+                case Ok(value): value
+                case Err(reason): return ProcessingVulkanRingDispatchOutcome.Rejected(reason)
+            if first_count <= 0 or push[0].to_i64() != first_count or overwrite_first or push[1] > 1u32 or
+                    layout.table_slots != push[3].to_i64() or layout.output_capacity != capacity or
+                    second_count != 2 * layout.mask_words or count != layout.total_words - layout.output_offset:
+                return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("invalid-layout"))
+            self.group_input_rows = first_count
+            self.output_offset = layout.output_offset
+            total_words = layout.total_words
+        if (window or grouped) and total_words > self.db_words_limit:
+            return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("device-storage-limit"))
         if total_words > VULKAN_STORAGE_WORD_LIMIT:
             return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("storage-limit"))
         self.buffer = vulkan_sffi_alloc_buffer(total_words * 4, 0x80)
@@ -221,6 +688,279 @@ class ProcessingVulkanRingDispatch:
         if (first_count > 0 and not vulkan_upload_words_at(self.buffer, first, 0)) or
            (second_count > 0 and not vulkan_upload_words_at(self.buffer, second, first_count)):
             return self._reject_payload(self._reason("upload-failed"))
+        if presence_scan:
+            # An unwritten header or ordinal must not look like valid output.
+            var poison: [u32] = []
+            for index in 0..count:
+                poison.push(0xffffffffu32)
+            if not vulkan_upload_words_at(self.buffer, poison, self.output_offset):
+                return self._reject_payload(self._reason("initialize-output-failed"))
+        self._submit_payload(program, push, groups, compacted_scan, hierarchical)
+
+    me submit_inner_join(submission: ProcessingDbInnerJoinU32Submission) -> ProcessingVulkanRingDispatchOutcome:
+        val layout = match processing_db_inner_join_u32_layout(submission):
+            case Ok(value): value
+            case Err(reason): return ProcessingVulkanRingDispatchOutcome.Rejected(reason)
+        if submission.no_work():
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-inner-join-u32-no-work")
+        self._submit_join(submission.ir.left, submission.ir.right, _VulkanJoinLayout.Inner(layout),
+            layout.left_values_offset, layout.left_mask_offset, layout.header_offset,
+            layout.expected_pairs * 2, layout.total_words)
+
+    me submit_outer_join(submission: ProcessingDbOuterJoinU32Submission) -> ProcessingVulkanRingDispatchOutcome:
+        val layout = match processing_db_outer_join_u32_layout(submission):
+            case Ok(value): value
+            case Err(reason): return ProcessingVulkanRingDispatchOutcome.Rejected(reason)
+        if submission.no_work():
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-outer-join-u32-no-work")
+        self._submit_join(submission.probe, submission.build, _VulkanJoinLayout.Outer(layout),
+            layout.probe_values_offset, layout.probe_mask_offset, layout.header_offset,
+            layout.expected_pairs * 2, layout.total_words)
+
+    me submit_existence_join(submission: ProcessingDbExistenceJoinU32Submission) -> ProcessingVulkanRingDispatchOutcome:
+        val layout = match processing_db_existence_join_u32_layout(submission):
+            case Ok(value): value
+            case Err(reason): return ProcessingVulkanRingDispatchOutcome.Rejected(reason)
+        if submission.no_work():
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-existence-join-u32-no-work")
+        val words = layout.words
+        self._submit_join(submission.probe, submission.build, _VulkanJoinLayout.Existence(layout),
+            words.left_values_offset, words.left_mask_offset, words.header_offset,
+            words.expected_pairs * 2, words.total_words)
+
+    me submit_full_join(submission: ProcessingDbFullJoinU32Submission) -> ProcessingVulkanRingDispatchOutcome:
+        val layout = match processing_db_full_join_u32_layout(submission):
+            case Ok(value): value
+            case Err(reason): return ProcessingVulkanRingDispatchOutcome.Rejected(reason)
+        if submission.no_work():
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-full-join-u32-no-work")
+        self._submit_join(submission.prefix.probe, submission.prefix.build, _VulkanJoinLayout.Full(layout),
+            layout.probe_values_offset, layout.probe_mask_offset, layout.header_offset,
+            layout.expected_pairs * 2, layout.total_words)
+
+    me _submit_join(probe: ProcessingDbJoinU32Column, build: ProcessingDbJoinU32Column, join: _VulkanJoinLayout,
+            probe_offset: i64, probe_mask_offset: i64, header: i64, output_words: i64,
+            total_words: i64) -> ProcessingVulkanRingDispatchOutcome:
+        val rank = _join_rank(join)
+        if not self.is_ready(ProcessingVulkanProgramKey.InnerJoinU32) or
+           (rank.rows > 0 and not self._companion_ready(ProcessingVulkanProgramKey.RankU32)):
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-inner-join-u32-program-pair-unavailable")
+        if total_words <= 0 or total_words > self.db_words_limit or output_words > VULKAN_WORD_TRANSFER_LIMIT or
+           probe.present.len() != probe.values.len():
+            return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("invalid-layout"))
+        self.count = output_words
+        self.output_offset = header
+        self.buffer = vulkan_sffi_alloc_buffer(total_words * 4, 0x80)
+        if self.buffer <= 0:
+            return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("allocation-failed"))
+        if rank.rows > 0:
+            if not vulkan_upload_words_at(self.buffer, build.values, 0) or
+               not vulkan_upload_words_at(self.buffer, processing_db_rank_u32_pack_presence(build.present), rank.mask_offset):
+                return self._reject_payload(self._reason("upload-failed"))
+        if probe.values.len() > 0:
+            if not vulkan_upload_words_at(self.buffer, probe.values, probe_offset) or
+               not vulkan_upload_words_at(self.buffer, processing_db_rank_u32_pack_presence(probe.present), probe_mask_offset):
+                return self._reject_payload(self._reason("upload-failed"))
+        if not vulkan_upload_words_at(self.buffer, [0xffffffffu32], header):
+            return self._reject_payload(self._reason("upload-failed"))
+        self._submit_pair_payload([], 0, Some(join))
+
+    me submit_selection_tile(scan: ProcessingDbFilterU32Ir, left: [u16], right: [u16],
+            relu: bool) -> ProcessingVulkanRingDispatchOutcome:
+        val operands = match processing_selection_tile_pack_operands(scan, left, right):
+            case Ok(value): value
+            case Err(reason): return ProcessingVulkanRingDispatchOutcome.Rejected(reason)
+        val layout = operands.layout
+        if layout.output_words == 0:
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-selection-tile-no-work")
+        if not self.is_ready(ProcessingVulkanProgramKey.SelectionTile) or
+           not self._companion_ready(ProcessingVulkanProgramKey.ScanStrict):
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-selection-tile-program-pair-unavailable")
+        val rows = layout.source_rows
+        # The shared fused row bound fits the ScanStrict direct path. Reject
+        # larger input rather than guessing a future hierarchical arena layout.
+        if rows > VULKAN_STRICT_SCAN_DIRECT_ROWS:
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-selection-tile-scan-layout-limit")
+        val count_offset = rows
+        val ordinals_offset = count_offset + 1
+        val operands_offset = ordinals_offset + rows
+        val output_offset = operands_offset + layout.operand_words
+        val total_words = output_offset + layout.output_words
+        if total_words > VULKAN_STORAGE_WORD_LIMIT or layout.output_words > VULKAN_WORD_TRANSFER_LIMIT:
+            return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("storage-limit"))
+        self.buffer = vulkan_sffi_alloc_buffer(total_words * 4, 0x80)
+        if self.buffer <= 0:
+            return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("allocation-failed"))
+        if not vulkan_upload_words_at(self.buffer, scan.values, 0) or
+           not vulkan_upload_words_at(self.buffer, operands.words, operands_offset):
+            return self._reject_payload(self._reason("upload-failed"))
+        # The count and ordinal readbacks reject this word as out of range.
+        # The common FP32 decoder rejects it as an unwritten result.
+        var selection_poison: [u32] = []
+        for word in 0..(1 + rows):
+            selection_poison.push(PROCESSING_SELECTION_TILE_POISON_WORD)
+        var output_poison: [u32] = []
+        for word in 0..layout.output_words:
+            output_poison.push(PROCESSING_SELECTION_TILE_POISON_WORD)
+        if not vulkan_upload_words_at(self.buffer, selection_poison, count_offset) or
+           not vulkan_upload_words_at(self.buffer, output_poison, output_offset):
+            return self._reject_payload(self._reason("initialization-upload-failed"))
+        self.output_offset = output_offset
+        self.selection_tile = Some(_VulkanSelectionTilePayload(layout: layout,
+            scan_push: [rows.to_u32(), scan.minimum, scan.maximum], count_offset: count_offset,
+            ordinals_offset: ordinals_offset))
+        val relu_word = if relu: 1u32 else: 0u32
+        val push = [rows.to_u32(), layout.output_cols.to_u32(), count_offset.to_u32(),
+            ordinals_offset.to_u32(), operands_offset.to_u32(), output_offset.to_u32(), relu_word]
+        self._submit_pair_payload(push, _vulkan_ring_group_count(layout.output_words))
+
+    me submit_selection_presence_resident_v2(packet: ProcessingSelectionTilePresenceWordOperandsV2) -> ProcessingVulkanRingDispatchOutcome:
+        match processing_selection_tile_validate_presence_operands_v2(packet):
+            case Err(reason): return ProcessingVulkanRingDispatchOutcome.Rejected(reason)
+            case Ok(_): pass
+        val layout = packet.operands.layout
+        val arena = match _selection_presence_resident_layout_v2(layout):
+            case Err(reason): return ProcessingVulkanRingDispatchOutcome.Rejected(reason)
+            case Ok(value): value
+        if not self.is_ready(ProcessingVulkanProgramKey.SelectionTilePresenceV2):
+            return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("not-ready"))
+        self.buffer = vulkan_sffi_alloc_buffer(arena.total_words * 4, 0x80)
+        if self.buffer <= 0:
+            return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("allocation-failed"))
+        if not vulkan_upload_words_at(self.buffer, packet.scan_values, 0) or
+                not vulkan_upload_words_at(self.buffer, packet.presence_words, layout.source_rows) or
+                not vulkan_upload_words_at(self.buffer, packet.operands.words, arena.operands_offset):
+            return self._reject_payload(self._reason("upload-failed"))
+        var poison: [u32] = []
+        for word in arena.count_offset..arena.total_words:
+            poison.push(PROCESSING_SELECTION_TILE_POISON_WORD)
+        if not vulkan_upload_words_at(self.buffer, poison, arena.count_offset):
+            return self._reject_payload(self._reason("initialization-upload-failed"))
+        self.output_offset = arena.output_offset
+        self.selection_tile = Some(_VulkanSelectionTilePayload(layout: layout, scan_push: [],
+            count_offset: arena.count_offset, ordinals_offset: arena.ordinals_offset,
+            presence: Some(packet.presence_words)))
+        val relu = if packet.relu: 1u32 else: 0u32
+        val push = [packet.abi_version, layout.source_rows.to_u32(), layout.output_cols.to_u32(),
+            packet.minimum, packet.maximum, relu]
+        self._submit_payload(self.active.unwrap(), push, 1, false, false)
+
+    me _submit_pair_payload(push: [u32], groups: i64,
+            join: _VulkanJoinLayout? = None) -> ProcessingVulkanRingDispatchOutcome:
+        val program = self.active.unwrap()
+        val with_companion = match join:
+            case None: true
+            case Some(layout): _join_rank(layout).rows > 0
+        var companion: i64 = 0
+        self.descriptor = vulkan_sffi_create_descriptor_set(program.pipeline)
+        if self.descriptor <= 0 or not vulkan_sffi_bind_buffer(self.descriptor, 0, self.buffer):
+            return self._reject_payload(self._reason("descriptor-failed"))
+        if with_companion:
+            companion = self.standby.unwrap().pipeline
+            self.companion_descriptor = vulkan_sffi_create_descriptor_set(companion)
+            if self.companion_descriptor <= 0 or not vulkan_sffi_bind_buffer(self.companion_descriptor, 0, self.buffer):
+                val source = if join.is_some(): "rank-descriptor-failed" else: "scan-descriptor-failed"
+                return self._reject_payload(self._reason(source))
+        val token = self.ring.acquire()
+        if token <= 0:
+            return self._reject_payload(self._reason("acquire-failed"))
+        self.token = token
+        val cmd = self.ring.command(token)
+        if cmd <= 0 or not self._record_pair_payload(cmd, program.pipeline, companion, push, groups, join) or
+           not vulkan_sffi_end_compute(cmd):
+            self.poisoned = true
+            return ProcessingVulkanRingDispatchOutcome.Unknown(token)
+        if self.ring.submit(token) <= 0:
+            self.poisoned = true
+            return ProcessingVulkanRingDispatchOutcome.Unknown(token)
+        ProcessingVulkanRingDispatchOutcome.Pending(token)
+
+    fn _record_pair_payload(cmd: i64, pipeline: i64, companion: i64, push: [u32], groups: i64,
+            join: _VulkanJoinLayout?) -> bool:
+        if companion > 0 and (not vulkan_sffi_bind_pipeline(cmd, companion) or
+           not vulkan_sffi_bind_descriptors(cmd, self.companion_descriptor)):
+            return false
+        if val layout = join:
+            val rank = _join_rank(layout)
+            for pass_index in 0..rank.passes:
+                if not vulkan_push_words(cmd, companion, processing_db_rank_u32_push(rank, pass_index)) or
+                   not _dispatch_groups(cmd, rank.groups):
+                    return false
+        else:
+            val selection = self.selection_tile.unwrap()
+            if not _record_program_dispatches(cmd, companion, selection.scan_push, 1, true, false):
+                return false
+        if not vulkan_sffi_bind_pipeline(cmd, pipeline) or not vulkan_sffi_bind_descriptors(cmd, self.descriptor):
+            return false
+        if val layout = join:
+            val phases: [i64] = match layout:
+                case _VulkanJoinLayout.Existence(existence): [existence.match_phase, 5, 6]
+                case _VulkanJoinLayout.Full(_): [7, 8, 9, 10, 11, 12]
+                case _: [0, 1, 2]
+            for phase in phases:
+                val phase_groups = match layout:
+                    case _VulkanJoinLayout.Inner(inner): processing_db_inner_join_u32_groups(inner, phase)
+                    case _VulkanJoinLayout.Outer(outer): processing_db_outer_join_u32_groups(outer, phase)
+                    case _VulkanJoinLayout.Existence(existence): processing_db_existence_join_u32_groups(existence, phase)
+                    case _VulkanJoinLayout.Full(full): processing_db_full_join_u32_groups(full, phase)
+                if phase_groups > 0:
+                    val phase_push = match layout:
+                        case _VulkanJoinLayout.Inner(inner): processing_db_inner_join_u32_push(inner, phase)
+                        case _VulkanJoinLayout.Outer(outer): processing_db_outer_join_u32_push(outer, phase)
+                        case _VulkanJoinLayout.Existence(existence): processing_db_existence_join_u32_push(existence, phase)
+                        case _VulkanJoinLayout.Full(full): processing_db_full_join_u32_push(full, phase)
+                    if not vulkan_push_words(cmd, pipeline, phase_push) or not _dispatch_groups(cmd, phase_groups):
+                        return false
+            return true
+        _record_program_dispatches(cmd, pipeline, push, groups, false, false)
+
+    me submit_tile_row_reduction(ir: ProcessingTileRowReductionIr) -> ProcessingVulkanRingDispatchOutcome:
+        if not self.is_ready(processing_vulkan_tile_row_reduction_key(ir.kind)):
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-tile-row-reduction-not-ready")
+        val packet = match processing_tile_row_reduction_pack_words(ir):
+            case Ok(value): value
+            case Err(reason): return ProcessingVulkanRingDispatchOutcome.Rejected(reason)
+        val layout = packet.layout
+        if layout.output_words == 0:
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-tile-row-reduction-no-work")
+        self._submit_tile_row_words(packet.push, packet.words, layout.output_words, layout.output_offset,
+            layout.total_words, layout.groups)
+
+    me submit_tile_row_prefix(ir: ProcessingTileRowPrefixIr) -> ProcessingVulkanRingDispatchOutcome:
+        val program = match processing_vulkan_tile_row_prefix_key(ir.kind):
+            case Ok(value): value
+            case Err(reason): return ProcessingVulkanRingDispatchOutcome.Rejected(reason)
+        if not self.is_ready(program):
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-tile-row-prefix-not-ready")
+        val packet = match processing_tile_row_prefix_pack_words(ir):
+            case Ok(value): value
+            case Err(reason): return ProcessingVulkanRingDispatchOutcome.Rejected(reason)
+        val layout = packet.layout
+        if layout.output_words == 0:
+            return ProcessingVulkanRingDispatchOutcome.Rejected("vulkan-ring-tile-row-prefix-no-work")
+        # The shared packet carries mask and segment flags. This pipeline adds the direction bit.
+        var push = packet.push
+        if ir.kind == ProcessingTileRowPrefixKind.Minimum:
+            push[4] = push[4] | VULKAN_TILE_ROW_PREFIX_SELECT_MINIMUM
+        self._submit_tile_row_words(push, packet.words, layout.output_words, layout.output_offset,
+            layout.total_words, layout.groups)
+
+    me _submit_tile_row_words(push: [u32], words: [u32], output_words: i64, output_offset: i64,
+            total_words: i64, groups: i64) -> ProcessingVulkanRingDispatchOutcome:
+        if total_words > VULKAN_STORAGE_WORD_LIMIT or total_words > VULKAN_WORD_TRANSFER_LIMIT:
+            return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("storage-limit"))
+        self.count = output_words
+        self.output_offset = output_offset
+        self.buffer = vulkan_sffi_alloc_buffer(total_words * 4, 0x80)
+        if self.buffer <= 0:
+            return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("allocation-failed"))
+        if not vulkan_upload_words_at(self.buffer, words, 0):
+            return self._reject_payload(self._reason("upload-failed"))
+        self._submit_payload(self.active.unwrap(), push, groups, false, false)
+
+    me _submit_payload(program: _VulkanRingProgram, push: [u32], groups: i64,
+            compacted_scan: bool, hierarchical: bool,
+            rank: ProcessingDbRankU32WordLayout? = None) -> ProcessingVulkanRingDispatchOutcome:
         self.descriptor = vulkan_sffi_create_descriptor_set(program.pipeline)
         if self.descriptor <= 0 or not vulkan_sffi_bind_buffer(self.descriptor, 0, self.buffer):
             return self._reject_payload(self._reason("descriptor-failed"))
@@ -229,11 +969,23 @@ class ProcessingVulkanRingDispatch:
             return self._reject_payload(self._reason("acquire-failed"))
         self.token = token
         val cmd = self.ring.command(token)
+        # These SOSIX consumers retain the acquired token and their operation
+        # slot on Unknown, including when recording or submission was refused.
+        val preserve_ticket = program.operation == ProcessingVulkanProgramKey.WindowU32Sum or
+            program.operation == ProcessingVulkanProgramKey.GroupU32Count or rank.is_some() or
+            program.operation == ProcessingVulkanProgramKey.ReduceU32 or
+            program.operation == ProcessingVulkanProgramKey.TileRowReduction or
+            program.operation == ProcessingVulkanProgramKey.TileRowMinimum or
+            program.operation == ProcessingVulkanProgramKey.TileRowPrefix or
+            program.operation == ProcessingVulkanProgramKey.TileRowPrefixMax or
+            program.operation == ProcessingVulkanProgramKey.TileTwoSlot or
+            program.operation == ProcessingVulkanProgramKey.TileTwoSlotWide
         if (cmd <= 0 or not vulkan_sffi_bind_pipeline(cmd, program.pipeline) or
             not vulkan_sffi_bind_descriptors(cmd, self.descriptor) or
-            not _record_program_dispatches(cmd, program.pipeline, push, groups, compacted_scan, hierarchical) or
+            not _record_program_dispatches(cmd, program.pipeline, push, groups, compacted_scan, hierarchical, program.operation, rank) or
             not vulkan_sffi_end_compute(cmd)):
             self.poisoned = true
+            if preserve_ticket: return ProcessingVulkanRingDispatchOutcome.Unknown(token)
             return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("record-failed"))
         val submitted = self.ring.submit(token)
         if submitted == VULKAN_ASYNC_UNKNOWN:
@@ -241,6 +993,7 @@ class ProcessingVulkanRingDispatch:
             return ProcessingVulkanRingDispatchOutcome.Unknown(token)
         if submitted <= 0:
             self.poisoned = true
+            if preserve_ticket: return ProcessingVulkanRingDispatchOutcome.Unknown(token)
             return ProcessingVulkanRingDispatchOutcome.Rejected(self._reason("submit-refused"))
         ProcessingVulkanRingDispatchOutcome.Pending(token)
 
@@ -265,15 +1018,33 @@ class ProcessingVulkanRingDispatch:
         outcome
 
     fn _read_completed() -> ProcessingVulkanRingDispatchOutcome:
+        if val selection = self.selection_tile:
+            return self._read_selection_tile(selection)
         var words_count = self.count
         var words_offset = self.output_offset
-        val compacted_scan = self.operation == ProcessingVulkanProgramKey.ScanStrict
+        var header_words: i64 = 0
+        val compacted_scan = self.operation == ProcessingVulkanProgramKey.ScanStrict or
+            self.operation == ProcessingVulkanProgramKey.ScanPresenceV2
         if compacted_scan:
             val header = vulkan_read_words_at(self.buffer, 1, words_offset)
             if header.len() != 1 or header[0].to_i64() >= self.count:
                 return ProcessingVulkanRingDispatchOutcome.Failed(self._reason("invalid-compaction-count"))
             words_count = header[0].to_i64()
-            words_offset = words_offset + 1
+            header_words = 1
+        elif self.operation == ProcessingVulkanProgramKey.GroupU32Count:
+            header_words = PROCESSING_DB_GROUP_U32_HEADER_WORDS
+            val header = vulkan_read_words_at(self.buffer, header_words, words_offset)
+            val capacity = (self.count - header_words) / PROCESSING_DB_GROUP_U32_WORDS_PER_GROUP
+            val group_count = match processing_db_group_u32_readback_count(header, self.group_input_rows, capacity):
+                case Ok(value): value
+                case Err(reason): return ProcessingVulkanRingDispatchOutcome.Failed(reason)
+            words_count = group_count * PROCESSING_DB_GROUP_U32_WORDS_PER_GROUP
+        elif self.operation == ProcessingVulkanProgramKey.InnerJoinU32:
+            header_words = 1
+            val header = vulkan_read_words_at(self.buffer, header_words, words_offset)
+            if header.len() != 1 or header[0].to_i64() * 2 != words_count:
+                return ProcessingVulkanRingDispatchOutcome.Failed("db-inner-join-u32-invalid-readback")
+        words_offset = words_offset + header_words
         val words = if words_count > 0: vulkan_read_words_at(self.buffer, words_count, words_offset) else: []
         if words.len().to_i64() != words_count:
             return ProcessingVulkanRingDispatchOutcome.Failed(self._reason("readback-failed"))
@@ -284,10 +1055,41 @@ class ProcessingVulkanRingDispatch:
                 if row <= previous or row >= self.count - 1:
                     return ProcessingVulkanRingDispatchOutcome.Failed(self._reason("invalid-compaction-row"))
                 previous = row
-        val transferred_words = if compacted_scan: words_count + 1 else: words_count
+        val transferred_words = words_count + header_words
         ProcessingVulkanRingDispatchOutcome.Completed(ProcessingVulkanRingWords(
             device_uuid: self.device_uuid, driver_uuid: self.driver_uuid, words: words,
             readback_bytes: transferred_words.to_u64() * 4u64, operation: self.operation))
+
+    fn _read_selection_tile(payload: _VulkanSelectionTilePayload) -> ProcessingVulkanRingDispatchOutcome:
+        val header = vulkan_read_words_at(self.buffer, 1, payload.count_offset)
+        if header.len() != 1 or header[0].to_i64() > payload.layout.source_rows:
+            return ProcessingVulkanRingDispatchOutcome.Failed("selection-tile-invalid-readback-count")
+        val count = header[0]
+        val matches = count.to_i64()
+        val values = matches * payload.layout.output_cols
+        val ordinals = if matches > 0: vulkan_read_words_at(self.buffer, matches, payload.ordinals_offset) else: []
+        val words = if values > 0: vulkan_read_words_at(self.buffer, values, self.output_offset) else: []
+        match processing_selection_tile_decode_output(payload.layout, count, ordinals, words):
+            case Err(reason): ProcessingVulkanRingDispatchOutcome.Failed(reason)
+            case Ok(decoded):
+                var scan_words = payload.layout.source_rows
+                if val presence = payload.presence:
+                    scan_words = scan_words + presence.len().to_i64()
+                    for row in decoded.row_ids:
+                        val bit = 1u32 << (row % 32)
+                        if (presence[row / 32] & bit) == 0u32:
+                            return ProcessingVulkanRingDispatchOutcome.Failed("selection-tile-invalid-readback-ordinal")
+                val transfers = ProcessingSelectionTileTransfers(
+                    scan_upload_bytes: scan_words.to_u64() * 4u64,
+                    tile_operand_upload_bytes: payload.layout.operand_words.to_u64() * 4u64,
+                    host_initialization_upload_bytes: (1 + payload.layout.source_rows + payload.layout.output_words).to_u64() * 4u64,
+                    device_initialization_bytes: 0u64,
+                    intermediate_readback_bytes: 0u64, intermediate_upload_bytes: 0u64,
+                    final_scan_readback_bytes: (1 + matches).to_u64() * 4u64,
+                    final_tile_readback_bytes: values.to_u64() * 4u64)
+                ProcessingVulkanRingDispatchOutcome.SelectionTileCompleted(ProcessingVulkanSelectionTileResult(
+                    device_uuid: self.device_uuid, driver_uuid: self.driver_uuid, selection: decoded,
+                    count: count, transfers: transfers))
 
     # Explicit teardown discards unobserved outputs. Device-idle recovery
     # proves quiescence and never promotes unknown submissions to success.
@@ -319,19 +1121,152 @@ fn _dispatch_groups(cmd: i64, groups: i64) -> bool:
     vulkan_sffi_dispatch(cmd, x, y, 1)
 
 fn _record_program_dispatches(cmd: i64, pipeline: i64, push: [u32], groups: i64,
-        compacted_scan: bool, hierarchical: bool) -> bool:
-    if not compacted_scan:
+        compacted_scan: bool, hierarchical: bool, operation: ProcessingVulkanProgramKey = ProcessingVulkanProgramKey.Scan,
+        rank: ProcessingDbRankU32WordLayout? = None) -> bool:
+    if val layout = rank:
+        for pass_index in 0..layout.passes:
+            if not vulkan_push_words(cmd, pipeline, processing_db_rank_u32_push(layout, pass_index)) or
+                    not _dispatch_groups(cmd, layout.groups):
+                return false
+        return true
+    if operation == ProcessingVulkanProgramKey.ReduceU32:
+        # Each dispatch records a compute memory barrier in the existing ring.
+        if not vulkan_push_words(cmd, pipeline, push) or not _dispatch_groups(cmd, groups):
+            return false
+        val finish = [push[0], push[1], push[2], push[3], 1u32]
+        return vulkan_push_words(cmd, pipeline, finish) and _dispatch_groups(cmd, 1)
+    if operation == ProcessingVulkanProgramKey.GroupU32Count:
+        val table_groups = _vulkan_ring_group_count(push[3].to_i64() + 1)
+        for phase in [0u32, 1u32, 2u32, 3u32]:
+            val phase_groups = if phase == 3u32: 1 elif phase == 1u32: groups else: table_groups
+            val phase_push = [push[0], push[1], push[2], push[3], phase]
+            if not vulkan_push_words(cmd, pipeline, phase_push) or not _dispatch_groups(cmd, phase_groups):
+                return false
+        return true
+    val window = operation == ProcessingVulkanProgramKey.WindowU32Sum
+    if not compacted_scan and not window:
         return vulkan_push_words(cmd, pipeline, push) and _dispatch_groups(cmd, groups)
 
     # The Vulkan dispatch seam appends a compute memory barrier after each
     # dispatch. The command and its payload retain one ring token throughout.
-    val phases = if hierarchical: [1u32, 2u32, 3u32] else: [0u32]
+    val phases = if window: [0u32, 1u32, 2u32] elif hierarchical: [1u32, 2u32, 3u32] else: [0u32]
     for phase in phases:
         val phase_push = [push[0], push[1], push[2], phase]
-        val phase_groups = if phase == 0u32 or phase == 2u32: 1 else: groups
+        val singleton = if window: phase == 1u32 else: phase == 0u32 or phase == 2u32
+        val phase_groups = if singleton: 1 else: groups
         if not vulkan_push_words(cmd, pipeline, phase_push) or not _dispatch_groups(cmd, phase_groups):
             return false
     true
 
 export ProcessingVulkanProgramKey, ProcessingVulkanRingDispatch, ProcessingVulkanRingDispatchOutcome, ProcessingVulkanRingWords
-export VULKAN_STRICT_SCAN_MAX_ROWS
+export VULKAN_STRICT_SCAN_MAX_ROWS, ProcessingVulkanSelectionTileResult
+
+fn _vulkan_ring_push_words(operation: ProcessingVulkanProgramKey) -> i64:
+    match operation:
+        case ProcessingVulkanProgramKey.WindowU32Sum: VULKAN_WINDOW_U32_PUSH_WORDS
+        case ProcessingVulkanProgramKey.RankU32: PROCESSING_DB_RANK_U32_PUSH_WORDS
+        case ProcessingVulkanProgramKey.InnerJoinU32: VULKAN_JOIN_PUSH_WORDS
+        case ProcessingVulkanProgramKey.GroupU32Count: VULKAN_GROUP_U32_PUSH_WORDS
+        case ProcessingVulkanProgramKey.ReduceU32: VULKAN_REDUCE_U32_PUSH_WORDS
+        case ProcessingVulkanProgramKey.Scan: 3
+        case ProcessingVulkanProgramKey.ScanStrict: 4
+        case ProcessingVulkanProgramKey.TileTwoSlot | ProcessingVulkanProgramKey.TileTwoSlotWide:
+            VULKAN_TILE_TWO_SLOT_PUSH_WORDS
+        case ProcessingVulkanProgramKey.Tile: 9
+        case ProcessingVulkanProgramKey.SelectionTile: 7
+        case ProcessingVulkanProgramKey.SelectionTilePresenceV2: 6
+        case ProcessingVulkanProgramKey.ScanPresenceV2: 4
+        case ProcessingVulkanProgramKey.TileRowReduction | ProcessingVulkanProgramKey.TileRowMinimum: 6
+        case ProcessingVulkanProgramKey.TileRowPrefix | ProcessingVulkanProgramKey.TileRowPrefixMax: 7
+
+fn _vulkan_db_device_admission(expected_device_token: i64, operation: ProcessingVulkanProgramKey, words: i64) -> text:
+    val window = operation == ProcessingVulkanProgramKey.WindowU32Sum
+    val reduce = operation == ProcessingVulkanProgramKey.ReduceU32
+    val label = if window: "window" elif reduce: "reduce-u32" else: "group-u32"
+    if words <= 0 or words > VULKAN_STORAGE_WORD_LIMIT:
+        return "vulkan-ring-{label}-storage-limit"
+    val evidence = unsafe(capabilities: [ffi]):
+        vulkan_sffi_selected_processing_device_v1(expected_device_token)
+    val selected = match evidence:
+        case Ok(device): device
+        case Err(_): return "vulkan-ring-{label}-device-evidence-unavailable"
+    val bytes = words.to_u64() * 4u64
+    if val maximum = selected.max_buffer_bytes:
+        if bytes > maximum: return "vulkan-ring-{label}-device-buffer-limit"
+    if val maximum = selected.max_single_allocation_bytes:
+        if bytes > maximum: return "vulkan-ring-{label}-device-allocation-limit"
+    val limits = selected.compute_limits
+    if reduce:
+        val lanes = PROCESSING_DB_REDUCE_U32_GROUP_ROWS
+        val max_groups = PROCESSING_DB_REDUCE_U32_MAX_ROWS / lanes
+        if limits.workgroup_invocations.to_i64() < lanes or limits.local_size_x.to_i64() < lanes or
+           limits.workgroup_shared_bytes < VULKAN_REDUCE_U32_SHARED_BYTES or
+           limits.local_size_y < 1u32 or limits.local_size_z < 1u32 or
+           limits.dispatch_x.to_i64() < max_groups or limits.dispatch_y < 1u32 or limits.dispatch_z < 1u32 or
+           limits.push_constant_bytes.to_i64() < VULKAN_REDUCE_U32_PUSH_WORDS * 4 or
+           limits.storage_buffer_range_bytes.to_u64() < bytes:
+            return "vulkan-ring-{label}-launch-limits-unavailable"
+        return ""
+    val shared = if window: VULKAN_WINDOW_U32_SHARED_BYTES else: VULKAN_GROUP_U32_SHARED_BYTES
+    if not processing_vulkan_ring_launch_limits_admit_v1(limits, false) or limits.workgroup_shared_bytes < shared:
+        return "vulkan-ring-{label}-launch-limits-unavailable"
+    ""
+
+fn _vulkan_join_device_admission(expected_device_token: i64, operation: ProcessingVulkanProgramKey,
+        words: i64) -> text:
+    val label = if operation == ProcessingVulkanProgramKey.InnerJoinU32: "inner-join-u32" else: "rank-u32"
+    if words <= 0 or words > VULKAN_STORAGE_WORD_LIMIT:
+        return "vulkan-ring-{label}-storage-limit"
+    val evidence = unsafe(capabilities: [ffi]):
+        vulkan_sffi_selected_processing_device_v1(expected_device_token)
+    val selected = match evidence:
+        case Ok(device): device
+        case Err(_): return "vulkan-ring-{label}-device-evidence-unavailable"
+    val bytes = words.to_u64() * 4u64
+    if val maximum = selected.max_buffer_bytes:
+        if bytes > maximum: return "vulkan-ring-{label}-device-buffer-limit"
+    if val maximum = selected.max_single_allocation_bytes:
+        if bytes > maximum: return "vulkan-ring-{label}-device-allocation-limit"
+    val limits = selected.compute_limits
+    # Both shaders use 128 x 1 x 1 lanes. The 16,384-pair output needs up to 128 groups.
+    if limits.workgroup_invocations < 128u32 or limits.local_size_x < 128u32 or
+       limits.local_size_y < 1u32 or limits.local_size_z < 1u32 or limits.workgroup_shared_bytes < VULKAN_JOIN_GROUP_SHARED_BYTES or
+       limits.dispatch_x < 128u32 or limits.dispatch_y < 1u32 or limits.dispatch_z < 1u32 or
+       limits.push_constant_bytes.to_i64() < 4 * _vulkan_ring_push_words(operation) or
+       limits.storage_buffer_range_bytes.to_u64() < bytes:
+        return "vulkan-ring-{label}-launch-limits-unavailable"
+    ""
+
+fn _vulkan_ring_group_count(elements: i64) -> i64:
+    (elements + VULKAN_RING_LOCAL_SIZE_X - 1) / VULKAN_RING_LOCAL_SIZE_X
+
+fn _vulkan_presence_scan_limits_admit(limits: VulkanSelectedComputeLimitsV1) -> bool:
+    val rows = PROCESSING_SELECTION_TILE_MAX_ROWS
+    val words = rows * 2 + (rows + 31) / 32 + 1
+    limits.workgroup_invocations.to_i64() >= VULKAN_RING_LOCAL_SIZE_X and
+        limits.local_size_x.to_i64() >= VULKAN_RING_LOCAL_SIZE_X and
+        limits.local_size_y >= 1u32 and limits.local_size_z >= 1u32 and
+        limits.dispatch_x >= 1u32 and limits.dispatch_y >= 1u32 and limits.dispatch_z >= 1u32 and
+        limits.workgroup_shared_bytes >= VULKAN_STRICT_SCAN_SHARED_BYTES and
+        limits.push_constant_bytes >= 16u32 and limits.storage_buffer_range_bytes.to_i64() >= words * 4
+
+# A detached standby must admit the full launch envelope offered by its ring.
+fn processing_vulkan_ring_launch_limits_admit_v1(limits: VulkanSelectedComputeLimitsV1, strict_scan: bool) -> bool:
+    val tile_groups = _vulkan_ring_group_count(VULKAN_WORD_TRANSFER_LIMIT)
+    val tile_dispatch_y = (tile_groups + VULKAN_RING_DISPATCH_X - 1) / VULKAN_RING_DISPATCH_X
+    val tile_push_bytes = 4 * _vulkan_ring_push_words(ProcessingVulkanProgramKey.Tile)
+    limits.workgroup_invocations.to_i64() >= VULKAN_RING_LOCAL_SIZE_X and
+        limits.local_size_x.to_i64() >= VULKAN_RING_LOCAL_SIZE_X and
+        limits.local_size_y >= 1u32 and limits.local_size_z >= 1u32 and
+        limits.dispatch_x.to_i64() >= VULKAN_RING_DISPATCH_X and
+        limits.dispatch_y.to_i64() >= tile_dispatch_y and limits.dispatch_z >= 1u32 and
+        limits.push_constant_bytes.to_i64() >= tile_push_bytes and
+        limits.storage_buffer_range_bytes.to_i64() >= 4 * VULKAN_STORAGE_WORD_LIMIT and
+        (not strict_scan or limits.workgroup_shared_bytes >= VULKAN_STRICT_SCAN_SHARED_BYTES)
+
+export processing_vulkan_ring_launch_limits_admit_v1
+export processing_vulkan_tile_row_prefix_key
+
+export processing_vulkan_tile_two_slot_key
+
+export processing_vulkan_tile_row_reduction_key

@@ -5,8 +5,9 @@ use std.common.processing.tile_ir.{
     ProcessingTileGemmIr, ProcessingTileGemmResult, processing_tile_gemm_validate,
     processing_tile_pack_f16_view_words
 }
+use std.common.processing.tile_two_slot_word_abi.{ProcessingTileTwoSlotProgram}
 use std.gc_async_mut.processing.vulkan_ring_dispatch.{
-    ProcessingVulkanProgramKey, ProcessingVulkanRingDispatch, ProcessingVulkanRingDispatchOutcome
+    ProcessingVulkanProgramKey, ProcessingVulkanRingDispatch, ProcessingVulkanRingDispatchOutcome, processing_vulkan_tile_two_slot_key
 }
 
 struct ProcessingVulkanTileOutput:
@@ -27,6 +28,8 @@ class ProcessingVulkanRingTile:
     dispatch: ProcessingVulkanRingDispatch
     rows: i64
     columns: i64
+
+    expected_program: ProcessingVulkanProgramKey = ProcessingVulkanProgramKey.Tile
 
     static fn open() -> ProcessingVulkanRingTile:
         ProcessingVulkanRingTile(dispatch: ProcessingVulkanRingDispatch.open(ProcessingVulkanProgramKey.Tile), rows: 0, columns: 0)
@@ -61,9 +64,22 @@ class ProcessingVulkanRingTile:
             (left.len() + right.len()).to_u32(), step.to_u32(), relu_word,
             tile_rows.to_u32(), tile_cols.to_u32()
         ]
+        self.expected_program = ProcessingVulkanProgramKey.Tile
         self.rows = rows
         self.columns = cols
         self._tile_outcome(self.dispatch.submit(ProcessingVulkanProgramKey.Tile, left, right, push, rows * cols, false))
+
+    me prepare_two_slot(expected_device_token: i64, program: ProcessingTileTwoSlotProgram) -> Result<bool, text>:
+        self.dispatch.prepare(expected_device_token, processing_vulkan_tile_two_slot_key(program))
+
+    me submit_two_slot(ir: ProcessingTileGemmIr, program: ProcessingTileTwoSlotProgram) -> ProcessingVulkanRingTileOutcome:
+        val key = processing_vulkan_tile_two_slot_key(program)
+        if not self.dispatch.is_ready(key):
+            return ProcessingVulkanRingTileOutcome.Rejected("vulkan-ring-tile-two-slot-not-ready")
+        self.rows = ir.left.rows
+        self.columns = ir.right.cols
+        self.expected_program = key
+        self._tile_outcome(self.dispatch.submit_tile_two_slot(ir, program))
 
     me observe(token: i64) -> ProcessingVulkanRingTileOutcome:
         self._tile_outcome(self.dispatch.observe(token))
@@ -81,8 +97,10 @@ class ProcessingVulkanRingTile:
                 ProcessingVulkanRingTileOutcome.Unknown(token)
             case ProcessingVulkanRingDispatchOutcome.Failed(reason):
                 ProcessingVulkanRingTileOutcome.Failed(reason)
+            case ProcessingVulkanRingDispatchOutcome.SelectionTileCompleted(_):
+                ProcessingVulkanRingTileOutcome.Failed("vulkan-ring-tile-unexpected-program")
             case ProcessingVulkanRingDispatchOutcome.Completed(output):
-                if output.operation != ProcessingVulkanProgramKey.Tile:
+                if output.operation != self.expected_program or output.words.len() != self.rows * self.columns:
                     return ProcessingVulkanRingTileOutcome.Failed("vulkan-ring-tile-unexpected-program")
                 var values: [f32] = []
                 for word in output.words:

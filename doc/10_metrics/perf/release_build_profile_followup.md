@@ -522,6 +522,90 @@ Cranelift target mapping follow-up requires a new artifact and an ordinary
 SMF test without a target override.
 [RV64 follow-up](https://github.com/ormastes/simple/actions/runs/46625071404)
 
+## Cold HIR single-read Linux finalist
+
+The parent 15d1cf0ad294341f2608e71cf3ca20605f0481d1 and the candidate
+3fdfa473de2ee72c7b3427a789f5b37c5dc780fd are the same provisional rung-one
+producers as the three-pair pilot. This series used WSL2 Linux x64, Cranelift,
+core-c-bootstrap, the default prod profile, and two requested threads.
+Fixture revision 283aee2f4fc95de9285953c2b804a421cabe8e9a added 30 tracked
+Hello variants before warm-up. Each of three cohorts initialized separate
+checkout, inventory, project, and runtime caches for each role. A
+different-message seed warmed dependencies. Producer order alternated by
+pair. All cold targets compiled, linked, and ran with unchanged warm runtime
+object digests. Every exact repeat restored the executable and skipped the worker.
+
+| Scenario | Parent median | Candidate median | Median paired reduction | Paired 95% interval |
+|---|---:|---:|---:|---:|
+| Target cold | 5.209917 s | 4.741039 s | 8.11% | 6.70% to 10.46% |
+| Exact repeat | 1.869401 s | 1.854575 s | 1.07% | -2.25% to 2.73% |
+
+Target-cold ranges were 4.735355 to 5.538058 s for the parent and 4.316784 to
+5.033812 s for the candidate. Peak compiler RSS was 161,144 and 161,160 KiB
+respectively. Repeat ranges were 1.623781 to 1.987866 s and 1.628674 to
+2.032834 s respectively. The paired interval resamples within each cohort.
+The cold result passes the 5% material-improvement gate. The warm interval
+includes zero.
+
+The HIR tail marker was available for 29 parent and 16 candidate cold runs.
+The respective available medians were 818 and 355.5 ms. Those subsets are
+diagnostic observations. The median link interval was 278 ms for the parent
+and 277 ms for the candidate, based on all 30 samples per role. Release-head
+and cross-platform qualification remain separate from benchmark selection.
+
+| Cohort | Target | Parent cold us | Candidate cold us | Parent repeat us | Candidate repeat us |
+|---:|---|---:|---:|---:|---:|
+| 1 | one_read_peer_01 | 5463442 | 4888226 | 1817351 | 1904915 |
+| 1 | one_read_peer_02 | 5036788 | 4579369 | 1803701 | 1719958 |
+| 1 | one_read_peer_03 | 4956235 | 4921156 | 1716478 | 1893404 |
+| 1 | one_read_peer_04 | 5208164 | 4965574 | 1863628 | 1898557 |
+| 1 | one_read_peer_05 | 4876414 | 4472538 | 1880332 | 1849915 |
+| 1 | one_read_peer_06 | 5373437 | 5021165 | 1742010 | 1696526 |
+| 1 | one_read_peer_07 | 4834614 | 4337776 | 1830730 | 1911150 |
+| 1 | one_read_peer_08 | 5076812 | 4988801 | 1891836 | 1758692 |
+| 1 | one_read_peer_09 | 5101931 | 4414483 | 1711876 | 1803736 |
+| 1 | one_read_peer_10 | 5538058 | 4626147 | 1670079 | 1921805 |
+| 2 | one_read_peer_11 | 5212193 | 4798338 | 1909533 | 1928659 |
+| 2 | one_read_peer_12 | 5264923 | 5033812 | 1751323 | 1706304 |
+| 2 | one_read_peer_13 | 5430196 | 4316784 | 1875175 | 1628674 |
+| 2 | one_read_peer_14 | 4850910 | 4518162 | 1827669 | 1875802 |
+| 2 | one_read_peer_15 | 5380208 | 4414592 | 1930283 | 1656549 |
+| 2 | one_read_peer_16 | 5346796 | 4973015 | 1911844 | 1894082 |
+| 2 | one_read_peer_17 | 5270771 | 4916918 | 1914172 | 1916132 |
+| 2 | one_read_peer_18 | 5345934 | 4995575 | 1623781 | 1772005 |
+| 2 | one_read_peer_19 | 5183673 | 4737422 | 1669488 | 1836310 |
+| 2 | one_read_peer_20 | 4964579 | 4346314 | 1704970 | 1886634 |
+| 3 | one_read_peer_21 | 5058552 | 4720153 | 1905463 | 1859236 |
+| 3 | one_read_peer_22 | 5373622 | 4998894 | 1826708 | 1656702 |
+| 3 | one_read_peer_23 | 5372522 | 4455639 | 1697115 | 1732532 |
+| 3 | one_read_peer_24 | 5117250 | 4893762 | 1886284 | 1639408 |
+| 3 | one_read_peer_25 | 5004105 | 4832076 | 1940275 | 2032834 |
+| 3 | one_read_peer_26 | 4735355 | 4744656 | 1987866 | 1862957 |
+| 3 | one_read_peer_27 | 5363801 | 4806424 | 1933535 | 1910248 |
+| 3 | one_read_peer_28 | 5044766 | 4482726 | 1882656 | 1828382 |
+| 3 | one_read_peer_29 | 5211671 | 4494831 | 1912250 | 1789690 |
+| 3 | one_read_peer_30 | 5464181 | 4496211 | 1946027 | 1883141 |
+
+## Exact coordinator timing diagnostic
+
+The Linux x64 compiler from 31d033d8a28845cd52e865fbad126dca42e64d4a had
+SHA-256 29d26f3df91fcaf843a4c100b6869a33e4f38ffc9c375115f08062bb77902584.
+This provisional rung-one diagnostic disabled per-file workers to exercise
+the coordinator and enabled build tracing. Both runs executed the expected
+Hello. The cold target linked, and the exact repeat restored the artifact.
+All producer spans fit within the measured parent interval on CLOCK_MONOTONIC.
+Covered time is the union of those spans.
+
+| Diagnostic mode | Wall ms | Coordinator coverage ms | Unattributed ms | Source admission ms | Receipt preparation ms |
+|---|---:|---:|---:|---:|---:|
+| Cold | 4762 | 843 | 3919 | 497 | 268 |
+| Exact repeat | 1085 | 866 | 219 | 548 | 316 |
+
+The traced repeat spent 1 ms restoring the executable. The cold remainder
+includes worker startup, compilation, linking, and other work outside the
+recorded intervals. The profile remains above the 5% unattributed target.
+[Exact producer build](https://github.com/ormastes/simple/actions/runs/46616648725)
+
 ### Three-engine Linux common-option replay
 
 LLD retained the inputs from a tracked Hello build using the provisional
@@ -669,3 +753,35 @@ exposed a Simple runtime cache keyed to the absolute checkout path. The next
 two exposed overly strict Go cache-record and build-ID validation. The final
 run seeded each Simple view in place and verified actual Go cache payload
 types and action IDs.
+
+## Worker executable probe finalist
+
+The candidate replaces the full initial read used to detect a PE worker
+executable with a two-byte check before the existing PE validation. The
+Linux syscall diagnostic measured 62,993,728 bytes through source admission
+for the control and two bytes for the candidate. Receipt preparation still
+read and hashed each complete compiler. Both traced invocations restored
+their exact executable. [Probe I/O evidence](https://github.com/ormastes/simple/pull/13408#pullrequestreview-6131183111)
+
+The 30 paired timing samples used three independent cohorts of ten and
+alternated role order. Both roles used matched runtime-object hashes, isolated
+project caches, Cranelift, the production profile, and two requested threads.
+Per-file workers were disabled for this Linux x86-64 diagnostic. Both
+compilers were provisional seed-native rung 1 with admission none. Each cold
+target compiled and linked. Every repeat restored the exact executable, and
+the paired output digests matched. The input identities and all 120 timed
+observations are in the [sample receipt](release_pe_probe_finalist_samples.sdn).
+
+| Scenario | Control median ms | Probe median ms | Median paired reduction | 95% paired interval |
+|---|---:|---:|---:|---:|
+| Tracked target cold, dependencies warm | 4764.873 | 4552.011 | 3.872% | 1.8505.986% |
+| Exact warm restore | 1064.808 | 921.407 | 13.091% | 10.98515.742% |
+
+The interval resamples pairs within each cohort. Cold control times ranged
+from 4426.786 to 5049.298 ms, and candidate times ranged from 4223.041 to
+4828.553 ms. Warm control times ranged from 911.913 to 1181.106 ms, and
+candidate times ranged from 807.459 to 1013.314 ms.
+
+The candidate meets the agreed 5% warm-build selection threshold. The
+measured cold improvement is below that threshold. This comparison leaves
+ordinary routing and integrated release qualification open.

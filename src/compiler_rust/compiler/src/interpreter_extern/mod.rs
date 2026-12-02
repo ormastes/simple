@@ -1775,6 +1775,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_io_file_open_append", io_file::rt_io_file_open_append);
     insert_simple!("rt_io_file_read", io_file::rt_io_file_read);
     insert_simple!("rt_io_file_read_all", io_file::rt_io_file_read_all);
+    insert_simple!("rt_io_file_read_all_binary", io_file::rt_io_file_read_all);
     insert_simple!("rt_io_file_read_line", io_file::rt_io_file_read_line);
     insert_simple!("rt_io_file_write", io_file::rt_io_file_write);
     insert_simple!("rt_io_file_write_all", io_file::rt_io_file_write_all);
@@ -3030,6 +3031,26 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_vulkan_selected_device_name", gpu::rt_vulkan_graphics_unavailable_fn);
     insert_simple!("rt_vulkan_device_type", gpu::rt_vulkan_device_type_fn);
     insert_simple!("rt_vulkan_selected_device_type", gpu::rt_vulkan_selected_device_type_fn);
+    insert_simple!(
+        "rt_vulkan_selected_device_core_api_versions_v1",
+        gpu::rt_vulkan_selected_device_core_api_versions_v1_fn
+    );
+    insert_simple!(
+        "rt_vulkan_selected_device_compute_queue_v1",
+        gpu::rt_vulkan_selected_device_compute_queue_v1_fn
+    );
+    insert_simple!(
+        "rt_vulkan_selected_device_compute_limits_v1",
+        gpu::rt_vulkan_selected_device_compute_limits_v1_fn
+    );
+    insert_simple!(
+        "rt_vulkan_selected_device_resource_bounds_v1",
+        gpu::rt_vulkan_selected_device_resource_bounds_v1_fn
+    );
+    insert_simple!(
+        "rt_vulkan_async_session_static_origin_v1",
+        gpu::rt_vulkan_async_session_static_origin_v1_fn
+    );
     insert_simple!(
         "rt_vulkan_selected_device_fp32_controls_v1",
         gpu::rt_vulkan_selected_device_fp32_controls_v1_fn

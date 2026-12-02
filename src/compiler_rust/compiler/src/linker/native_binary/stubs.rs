@@ -211,6 +211,7 @@ const RT_KEEP: &[&str] = &[
     "rt_io_file_open",
     "rt_io_file_read",
     "rt_io_file_read_all",
+    "rt_io_file_read_all_binary",
     "rt_io_file_read_line",
     "rt_bytes_to_text",
     "rt_io_file_write",

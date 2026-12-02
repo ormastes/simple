@@ -79,7 +79,7 @@ fn _admitted_blocks_have_js(blocks: [BrowserScriptBlock]) -> bool:
         if b.script_type != "text/simple" and not agent_script_is_type(b.script_type):
             return true
     false
-use std.gc_async_mut.web.browser_session.{BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, browser_history_push_bounded}
+use std.gc_async_mut.web.browser_session.{BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_listener_view, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, browser_history_push_bounded}
 use std.gc_async_mut.web.browser_session_storage.{sync_storage_runtime_state, pair_value, upsert_pair, is_storage_api_property, is_storage_internal_property, storage_public_key_from_internal, js_value_to_storage_text}
 use std.common.js.types.pair.{Pair}
 use std.gc_async_mut.web.browser_session_url.{
@@ -667,7 +667,7 @@ class BrowserDomEventExecutor:
             _browser_dom_listener_bucket_key(route, object_id, event_type)
         ) ?? []
 
-    me rebuild_listener_buckets():
+    me _rebuild_listener_index_map():
         var buckets: Dict<text, [i32]> = {}
         var index = 0
         while index < self.listeners.len():
@@ -683,9 +683,17 @@ class BrowserDomEventExecutor:
             index = index + 1
         self.listener_indices_by_target_event = buckets
 
+    me rebuild_listener_buckets():
+        self._rebuild_listener_index_map()
+        self.runtime = _browser_dom_listener_view(
+            self.runtime, self.listeners
+        )
+
     me drain_listener_ops():
         var interpreter = self.runtime.interpreter
         val count = interpreter.pending_host_event_ops.len()
+        if count == 0:
+            return
         var op_index = 0
         while op_index < count:
             val operation = interpreter.pending_host_event_ops[op_index]
@@ -725,6 +733,7 @@ class BrowserDomEventExecutor:
                 self.listeners[matching].event_type = ""
                 self.listeners[matching].callback = JsValue.Undefined
                 self.dispatch_active[matching] = false
+                self._rebuild_listener_index_map()
             elif operation == "add" and matching < 0:
                 val added = BrowserDomCallableListener(
                     target_object_id: target_id,
@@ -738,11 +747,13 @@ class BrowserDomEventExecutor:
                     self.listeners[tombstone] = added
                     # This slot was not active in the frozen token snapshot.
                     self.dispatch_active[tombstone] = false
+                    self._rebuild_listener_index_map()
                 elif (
                     self.listeners.len() < BROWSER_DOM_DISPATCH_LISTENER_MAX
                 ):
                     self.listeners.push(added)
                     self.dispatch_active.push(false)
+                    self._rebuild_listener_index_map()
             op_index = op_index + 1
         interpreter.pending_host_event_ops = []
         interpreter.pending_host_event_target_ids = []
@@ -782,6 +793,15 @@ class BrowserDomEventExecutor:
         self.runtime.set_host_property(
             self.event_object_id, "eventPhase", JsValue.Number(v: 0.0)
         )
+        var interpreter = self.runtime.interpreter
+        val dispatching_len = interpreter.host_event_dispatching_ids.len()
+        if (
+            dispatching_len > 0 and
+            interpreter.host_event_dispatching_ids[dispatching_len - 1] ==
+                self.event_object_id
+        ):
+            interpreter.host_event_dispatching_ids.pop()
+        self.runtime.interpreter = interpreter
 
     me object_id_for_node(node: BeDomNode) -> i64:
         if node.tag_name == "window":
@@ -838,6 +858,10 @@ class BrowserDomEventExecutor:
         )
         self.runtime.set_host_property(
             event_id, "repeat", JsValue.Boolean(v: event.repeat)
+        )
+        # Host (user) events are trusted; script dispatch sets false.
+        self.runtime.set_host_property(
+            event_id, "isTrusted", JsValue.Boolean(v: true)
         )
         if event.input_type != "":
             val input_data = match event.input_data:
@@ -948,6 +972,7 @@ class BrowserDomEventExecutor:
         self.runtime.set_host_property(event_id, "dataTransfer", JsValue.Object(id: dt_id))
         self.data_transfer_map_id = dt_map_id
         var interpreter = self.runtime.interpreter
+        interpreter.host_event_dispatching_ids.push(event_id)
         interpreter.define_global_value(
             "event", JsValue.Object(id: event_id)
         )
@@ -1020,6 +1045,15 @@ class BrowserDomEventExecutor:
                         self.listeners[index].callback = JsValue.Undefined
                         self.listeners[index].once = false
                         self.dispatch_active[index] = false
+                        # Hide it from a nested script dispatch too; the
+                        # drain below finds it already retired (a no-op).
+                        var retiring = self.runtime.interpreter
+                        retiring.queue_host_listener_op(
+                            "remove", listener.target_object_id,
+                            next.event_type, callback, listener.capture,
+                            false
+                        )
+                        self.runtime.interpreter = retiring
                     val invoked = self.runtime.invoke_callable_with_this(
                         callback,
                         [JsValue.Object(id: self.event_object_id)],

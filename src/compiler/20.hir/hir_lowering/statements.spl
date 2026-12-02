@@ -17,6 +17,7 @@ use compiler.hir.hir_lowering._Expressions.expression_support.{hir_expr_kind_dis
 use compiler.hir.exhaustiveness.char_condition.{cc_message, cc_env_name, cc_mode_resolve, cc_is_char_type}
 use compiler.hir.exhaustiveness.char_int_context.{ci_message, ci_env_name, ci_mode_resolve, ci_is_int_conversion_method}
 use compiler.hir.hir_operators.{HirBinOp}
+use compiler.hir.tile_cooperative_binding.{CooperativeTilePipelineBinding, bind_cooperative_tile_pipeline, tile_resolves_pipeline}
 
 extern fn rt_enum_payload(value: StmtKind) -> Expr?
 extern fn rt_enum_discriminant(value: StmtKind) -> i64
@@ -778,6 +779,25 @@ impl HirLowering:
                 val range_args: [CallArg] = args
                 match callee.kind:
                     case ExprKind.Ident(callee_name):
+                        # Retain the authored range until cooperative binding.
+                        # The physical function's ordinary ABI takes two scalar
+                        # bounds, so normal call arity does not apply here.
+                        if range_args.len() == 3:
+                            match range_args[0].value.kind:
+                                case ExprKind.Range(_, _, _, _):
+                                    val declared = self.symbols.lookup_or_invalid(callee_name)
+                                    if tile_resolves_pipeline(self.symbols, declared):
+                                        var lowered_args: [HirCallArg] = []
+                                        for raw_arg in range_args:
+                                            val arg: CallArg = raw_arg
+                                            val value = self.lower_hir_expr(arg.value)
+                                            lowered_args.push(HirCallArg(has_name: arg.has_name,
+                                                name: arg.name, value: value, span: value.span))
+                                        val lowered = self.lower_hir_expr(callee)
+                                        return HirExpr(kind: HirExprKind.Call(lowered, lowered_args, []),
+                                            has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: iter.span),
+                                            span: iter.span)
+                                case _: pass
                         if callee_name == "range" and range_args.len() == 2 and not range_args[0].has_name and not range_args[1].has_name:
                             val range_resolves = self.symbols.lookup_or_invalid("range").is_valid() or
                                 self.try_register_bootstrap_global_symbol("range", iter.span)
@@ -1538,12 +1558,16 @@ impl HirLowering:
                     )
                     HirExprKind.For(for_elem_sym, hir_iter, for_hir_body, None)
                 else:
-                    val iterable_type = self.binding_source_type(hir_iter)
                     var element_type: HirType? = None
-                    match iterable_type.kind:
-                        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
-                            element_type = element
-                        case _: ()
+                    match bind_cooperative_tile_pipeline(hir_iter, self.symbols):
+                        case CooperativeTilePipelineBinding.Bound(domain):
+                            element_type = domain.offset_type
+                        case _:
+                            val iterable_type = self.binding_source_type(hir_iter)
+                            match iterable_type.kind:
+                                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                                    element_type = element
+                                case _: ()
                     val symbol = self.symbols.define(var_, SymbolKind.Variable, element_type, s.span, Visibility.Private, false, nil)
                     val hir_body = self.lower_hir_block(body)
                     HirExprKind.For(symbol, hir_iter, hir_body, None)

@@ -1,0 +1,234 @@
+# WebAssembly engine core conformance (decoder + compiled executor).
+#
+# Every expectation was produced by running the same binary in node 22 (V8,
+# the engine inside Chromium): modules authored as WAT, assembled with the
+# wabt npm package, executed in V8, and the results recorded in the engine's
+# slot encoding (i32 signed, i64 raw, f32/f64 IEEE bits). Trap names follow
+# the WebAssembly spec testsuite wording; V8 message -> spec name mapping:
+#   "divide by zero" -> integer divide by zero, "divide result unrepresentable"
+#   -> integer overflow, "memory access out of bounds" -> out of bounds memory
+#   access, "null function or function signature mismatch" -> uninitialized
+#   element, "table index is out of bounds" -> undefined element, "Maximum call
+#   stack size exceeded" -> call stack exhausted, "float unrepresentable in
+#   integer range" -> invalid conversion to integer.
+# Test imports: every imported global is 2, every imported function is x+1.
+use std.spec.*
+
+use std.nogc_sync_mut.js.wasm.wasm_module.{WasmModule}
+use std.nogc_sync_mut.js.wasm.wasm_decode.{wasm_decode_module, wasm_hex_to_bytes}
+use std.nogc_sync_mut.js.wasm.wasm_exec.*
+use std.nogc_sync_mut.js.wasm.wasm_numeric.{wasm_f32_to_f64, wasm_f64_bits}
+
+class WasmSpecSession:
+    module: WasmModule
+    inst: WasmInstance
+    error: text
+
+fn _session(hex: text) -> WasmSpecSession:
+    val m = wasm_decode_module(wasm_hex_to_bytes(hex))
+    var inst = wasm_instance_new(m)
+    if m.error != "":
+        return WasmSpecSession(module: m, inst: inst, error: "decode:" + m.error)
+    var gi = 0
+    while gi < m.global_import_count:
+        inst.globals[gi] = 2
+        gi = gi + 1
+    val init = wasm_instance_initialize(inst)
+    if init != "":
+        return WasmSpecSession(module: m, inst: inst, error: "init:" + init)
+    if m.start_func >= 0:
+        val st = wasm_invoke(inst, m.start_func, [])
+        if st != WASM_STATUS_OK:
+            return WasmSpecSession(module: m, inst: inst, error: "start:" + inst.trap)
+    WasmSpecSession(module: m, inst: inst, error: "")
+
+fn _call(s: WasmSpecSession, name: text, args: [i64]) -> text:
+    if s.error != "":
+        return s.error
+    val idx = s.module.export_index(name, 0)
+    if idx < 0:
+        return "missing export " + name
+    var st = wasm_invoke(s.inst, idx, args)
+    while st == WASM_STATUS_HOST_CALL:
+        val hargs = s.inst.host_args()
+        s.inst.host_return([hargs[0] + 1])
+        st = wasm_resume(s.inst)
+    if st == WASM_STATUS_TRAP:
+        return "trap:" + s.inst.trap
+    var out = ""
+    var i = 0
+    while i < s.inst.results.len():
+        if i > 0:
+            out = out + ","
+        out = out + "{s.inst.results[i]}"
+        i = i + 1
+    out
+
+describe "WebAssembly engine core":
+    it "rejects a bad magic header and truncated sections":
+        expect(wasm_decode_module([1, 2, 3, 4, 5, 6, 7, 8]).error).to_equal("magic header not detected")
+        expect(wasm_decode_module([0, 0x61, 0x73, 0x6D, 2, 0, 0, 0]).error).to_equal("unknown binary version")
+        expect(wasm_decode_module([0, 0x61, 0x73, 0x6D, 1, 0, 0, 0, 1, 9, 1]).error).to_equal("section out of bounds")
+
+    it "decodes the empty module":
+        val m = wasm_decode_module([0, 0x61, 0x73, 0x6D, 1, 0, 0, 0])
+        expect(m.error).to_equal("")
+        expect(m.funcs.len()).to_equal(0)
+
+    it "runs the fib module like V8":
+        var s = _session("0061736d0100000001060160017f017f030201000707010366696200000a1e011c002000410248047f200005200041016b1000200041026b10006a0b0b")
+        expect(_call(s, "fib", [20])).to_equal("6765")
+        expect(_call(s, "fib", [1])).to_equal("1")
+
+    it "runs the i64ops module like V8":
+        var s = _session("0061736d0100000001170460027e7e017e60017e017e60027e7e017f60017e017f030d0c00000000000001010102010307540c036d756c0000046469767500010472656d7500020472656d7300030473687275000404726f746c000503636c7a00060363747a000706706f70636e740008036c74750009056578743332000a0477726170000b0a570c0700200020017e0b070020002001800b070020002001820b070020002001810b070020002001880b070020002001890b05002000790b050020007a0b050020007b0b070020002001540b05002000c40b05002000a70b")
+        expect(_call(s, "mul", [9223372036854775807, 3])).to_equal("9223372036854775805")
+        expect(_call(s, "divu", [-1, 3])).to_equal("6148914691236517205")
+        expect(_call(s, "remu", [-1, 10])).to_equal("5")
+        expect(_call(s, "rems", [-9223372036854775807 - 1, -1])).to_equal("0")
+        expect(_call(s, "shru", [-1, 60])).to_equal("15")
+        expect(_call(s, "rotl", [-9223372036854775807, 4])).to_equal("24")
+        expect(_call(s, "clz", [255])).to_equal("56")
+        expect(_call(s, "ctz", [256])).to_equal("8")
+        expect(_call(s, "popcnt", [-1])).to_equal("64")
+        expect(_call(s, "ltu", [1, -1])).to_equal("1")
+        expect(_call(s, "ext32", [4294967295])).to_equal("-1")
+        expect(_call(s, "wrap", [78187493520])).to_equal("878082192")
+
+    it "runs the i32ops module like V8":
+        var s = _session("0061736d01000000010c0260027f7f017f60017f017f030a09000000000101010000073f09046469767500000472656d7300010473687275000204726f7472000303636c7a000406706f70636e74000504657874380006036d756c00070367657500080a43090700200020016e0b0700200020016f0b070020002001760b070020002001780b05002000670b05002000690b05002000c00b0700200020016c0b0700200020014f0b")
+        expect(_call(s, "divu", [-1, 2])).to_equal("2147483647")
+        expect(_call(s, "rems", [-7, 2])).to_equal("-1")
+        expect(_call(s, "shru", [-1, 4])).to_equal("268435455")
+        expect(_call(s, "rotr", [1, 1])).to_equal("-2147483648")
+        expect(_call(s, "clz", [1])).to_equal("31")
+        expect(_call(s, "popcnt", [-1])).to_equal("32")
+        expect(_call(s, "ext8", [128])).to_equal("-128")
+        expect(_call(s, "mul", [65536, 65536])).to_equal("0")
+        expect(_call(s, "geu", [-1, 1])).to_equal("1")
+
+    it "runs the floats module like V8":
+        var s = _session("0061736d01000000012b0860027c7c017c60017c017c60027d7d017d60017d017d60017c017d60017c017f60017e017d60017d017f030d0c000101000202030405050607076d0c066636346164640000076636347371727400010a6636346e6561726573740002066636346d696e000306663332616464000406663332646976000508663332666c6f6f7200060664656d6f7465000703746f7300080473617475000903637674000a0766333262697473000b0a520c070020002001a00b050020009f0b050020009e0b070020002001a40b070020002001920b070020002001950b050020008e0b05002000b60b05002000aa0b06002000fc030b05002000b50b05002000bc0b")
+        expect(_call(s, "f64add", [4591870180066957722, 4596373779694328218])).to_equal("4599075939470750516")
+        expect(_call(s, "f64sqrt", [4611686018427387904])).to_equal("4609047870845172685")
+        expect(_call(s, "f64nearest", [4612811918334230528])).to_equal("4611686018427387904")
+        expect(_call(s, "f64nearest", [-4620693217682128896])).to_equal("-9223372036854775808")
+        expect(_call(s, "f64min", [-9223372036854775807 - 1, 0])).to_equal("-9223372036854775808")
+        expect(_call(s, "f32add", [1036831949, 1045220557])).to_equal("1050253722")
+        expect(_call(s, "f32div", [1065353216, 1077936128])).to_equal("1051372203")
+        expect(_call(s, "f32floor", [3217031168])).to_equal("3221225472")
+        expect(_call(s, "demote", [5205425776111082661])).to_equal("2139095040")
+        expect(_call(s, "tos", [-4607407598781385933])).to_equal("-3")
+        expect(_call(s, "satu", [-4606056518893174784])).to_equal("0")
+        expect(_call(s, "cvt", [-1])).to_equal("1602224128")
+        expect(_call(s, "f32bits", [1069547520])).to_equal("1069547520")
+
+    it "runs the traps module like V8":
+        var s = _session("0061736d010000000108026000017f600000030b0a00000001000000000000040401700002050301000107480904646976300001036f7666000203756e720003036f6f6200040863616c6c6e756c6c00050763616c6c6f6e6500060763616c6c6f6f6200070372656300080662616463767400090907010041000b01000a4e0a040041010b0700410141006d0b0b00418080808078417f6d0b0300000b090041fdff032802000b070041011100000b070041001100000b070041051100000b040010080b0800430000c07fa80b")
+        expect(_call(s, "div0", [])).to_equal("trap:integer divide by zero")
+        expect(_call(s, "ovf", [])).to_equal("trap:integer overflow")
+        expect(_call(s, "unr", [])).to_equal("trap:unreachable")
+        expect(_call(s, "oob", [])).to_equal("trap:out of bounds memory access")
+        expect(_call(s, "callnull", [])).to_equal("trap:uninitialized element")
+        expect(_call(s, "callone", [])).to_equal("1")
+        expect(_call(s, "calloob", [])).to_equal("trap:undefined element")
+        expect(_call(s, "rec", [])).to_equal("trap:call stack exhausted")
+        expect(_call(s, "badcvt", [])).to_equal("trap:invalid conversion to integer")
+
+    it "runs the memory module like V8":
+        var s = _session("0061736d01000000010e036000017f6000017e60017f017f0309080000000102000000050401010103074208046c6438730000056c643136750001046c6433320002047374363400030467726f7700040473697a6500050866696c6c636f7079000608696e697464726f7000070c01020a6c08070041122c00000b070041122f01000b070041102802000b100041e400427e37030041e8003502000b0600200040000b04003f000b1e0041c80141074108fc0b0041ca0141c8014108fc0a000041ce012802000b160041ac0241014102fc080100fc090141ac022f01000b0b0f020041100b040102ff800103aabbcc")
+        expect(_call(s, "ld8s", [])).to_equal("-1")
+        expect(_call(s, "ld16u", [])).to_equal("33023")
+        expect(_call(s, "ld32", [])).to_equal("-2130771455")
+        expect(_call(s, "st64", [])).to_equal("4294967295")
+        expect(_call(s, "grow", [1])).to_equal("1")
+        expect(_call(s, "size", [])).to_equal("2")
+        expect(_call(s, "grow", [5])).to_equal("-1")
+        expect(_call(s, "fillcopy", [])).to_equal("117901063")
+        expect(_call(s, "initdrop", [])).to_equal("52411")
+        expect(_call(s, "initdrop", [])).to_equal("trap:out of bounds memory access")
+
+    it "runs the tables module like V8":
+        var s = _session("0061736d010000000105016000017f0307060000000000000405017001020a072204077365745f67657400020467726f7700030473697a6500040669736e756c6c0005090b02030001010041000b01000a31060400410a0b040041140b0d004101d201260041011100000b0900d0704103fc0f000b0500fc10000b070041042500d10b")
+        expect(_call(s, "set_get", [])).to_equal("20")
+        expect(_call(s, "grow", [])).to_equal("2")
+        expect(_call(s, "size", [])).to_equal("5")
+        expect(_call(s, "isnull", [])).to_equal("1")
+
+    it "runs the multivalue module like V8":
+        var s = _session("0061736d01000000011c0560027f7f027f7f60027f7f017f6000017f60017f017f60017f017e0307060001020302040734050b7375625f7377617070656400010a626c6f636b706172616d00020762727461626c65000305627276616c00040373656c00050a51060600200120000b09002000200110006b0b0a004105020341036c0b0b1d0002400240024020000e020001020b41e4000f0b41c8010f0b41ac020b0b00027f410141020c000b0b09004207420920001b0b")
+        expect(_call(s, "sub_swapped", [3, 10])).to_equal("7")
+        expect(_call(s, "blockparam", [])).to_equal("15")
+        expect(_call(s, "brtable", [0])).to_equal("100")
+        expect(_call(s, "brtable", [1])).to_equal("200")
+        expect(_call(s, "brtable", [2])).to_equal("300")
+        expect(_call(s, "brtable", [9])).to_equal("300")
+        expect(_call(s, "brval", [])).to_equal("2")
+        expect(_call(s, "sel", [0])).to_equal("9")
+        expect(_call(s, "sel", [1])).to_equal("7")
+
+    it "runs the globals module like V8":
+        var s = _session("0061736d010000000108026000006000017f020d0103656e760462617365037f00030403000101060b027f0141280b7f0141000b0712020462756d700001077374617274656400020801000a1a03070041cd0024020b0b00230123006a240123010b040023020b")
+        expect(_call(s, "bump", [])).to_equal("42")
+        expect(_call(s, "bump", [])).to_equal("44")
+        expect(_call(s, "started", [])).to_equal("77")
+
+    it "runs the hostcall module like V8":
+        var s = _session("0061736d0100000001060160017f017f020c0103656e76046164643100000302010007090105747769636500010a0a0108002000100010000b")
+        expect(_call(s, "twice", [5])).to_equal("7")
+
+    it "widens f32 subnormals accurately to IEEE-754 f64 bits":
+        # 2^-149 (smallest positive f32 subnormal, bits = 1) -> f64 exp 1023-149=874, frac 0
+        expect(wasm_f64_bits(wasm_f32_to_f64(1))).to_equal(3936146074321813504)
+        # -2^-149 (bits = 0x80000001)
+        expect(wasm_f64_bits(wasm_f32_to_f64(0x80000001))).to_equal(3936146074321813504 | (-9223372036854775807 - 1))
+        # largest f32 subnormal 0x007FFFFF = (2^23 - 1) * 2^-149
+        expect(wasm_f64_bits(wasm_f32_to_f64(0x007FFFFF))).to_equal((896 << 52) | (0x7FFFFE << 29))
+        # f32.const 1e-40 (bits 0x00000047 = 71) -> f64.promote_f32 (0xBB) -> f64 bits
+        # 71 = 0b1000111 -> shift left 17 -> 0x8E0000, exp = 897 - 17 = 880, frac = 0x0E0000
+        var s = _session("0061736d010000000105016000017c03020100070501016600000a0a0108004347000000bb0b")
+        expect(_call(s, "f", [])).to_equal("{(880 << 52) | (0x0E0000 << 29)}")
+
+    it "stops infinite loops with step budget exceeded":
+        # (module (func (export "spin") (loop (br 0))))
+        var s = _session("0061736d0100000001040160000003020100070801047370696e00000a0901070003400c000b0b")
+        expect(s.error).to_equal("")
+        s.inst.max_steps = 500
+        expect(_call(s, "spin", [])).to_equal("trap:step budget exceeded")
+
+    it "caps malicious table min without OOM":
+        # (module (table 0xFFFFFFFF funcref))
+        val m = wasm_decode_module(wasm_hex_to_bytes("0061736d010000000408017000ffffffff0f"))
+        expect(m.error).to_equal("")
+        val inst = wasm_instance_new(m)
+        expect(inst.trap).to_equal("table size exceeds engine limit")
+
+    it "rejects malformed modules instead of faulting":
+        # memory.init 5 without datacount / data segment
+        val bad_mem_init = wasm_decode_module(wasm_hex_to_bytes("0061736d010000000104016000000302010005030100010a0e010c00410041004100fc0805000b"))
+        expect(bad_mem_init.error).to_contain("data")
+        # elem segment referencing out-of-bounds func index 99
+        val bad_elem = wasm_decode_module(wasm_hex_to_bytes("0061736d01000000010401600000030201000404017000020907010041000b01630a040102000b"))
+        expect(bad_elem.error).to_equal("unknown function")
+        # br depth out of bounds
+        val bad_br = wasm_decode_module(wasm_hex_to_bytes("0061736d01000000010401600000030201000a060104000c050b"))
+        expect(bad_br.error).to_equal("unknown label")
+        # local.get out of bounds
+        val bad_local = wasm_decode_module(wasm_hex_to_bytes("0061736d010000000105016000017f030201000a0601040020050b"))
+        expect(bad_local.error).to_equal("unknown local")
+        # global.set on immutable global
+        val bad_gset = wasm_decode_module(wasm_hex_to_bytes("0061736d01000000010401600000030201000606017f0041010b0a08010600410524000b"))
+        expect(bad_gset.error).to_equal("global is immutable")
+        # over-long LEB128 offset in i32.load (10 bytes -> negative i64 offset)
+        val bad_leb = wasm_decode_module(wasm_hex_to_bytes("0061736d010000000105016000017f0302010005030100010a1201100041652802ffffffffffffffffff010b"))
+        expect(bad_leb.error).to_contain("integer")
+        # empty body for i32-returning function (stack height mismatch at end)
+        val bad_empty = wasm_decode_module(wasm_hex_to_bytes("0061736d010000000105016000017f030201000a040102000b"))
+        expect(bad_empty.error).to_contain("type mismatch")
+        # alignment larger than natural width (align=3 on i32.load)
+        val bad_align = wasm_decode_module(wasm_hex_to_bytes("0061736d010000000105016000017f0302010005030100010a0901070041002803000b"))
+        expect(bad_align.error).to_contain("alignment")
+        # truncated block type (0x02 at end of body)
+        val bad_bt = wasm_decode_module(wasm_hex_to_bytes("0061736d01000000010401600000030201000a0401020002"))
+        expect(bad_bt.error).to_equal("unexpected end")
+

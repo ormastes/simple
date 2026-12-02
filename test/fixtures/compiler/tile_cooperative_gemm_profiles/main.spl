@@ -1,0 +1,138 @@
+"""Cooperative Tile entry fixture across configured prepared SOSIX profiles."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket}
+use std.common.processing.backend_profile.{ProcessingBackendProfile, processing_backend_uses_vulkan_ring}
+use std.common.processing.prepared_cpu.{ProcessingCpuOutput}
+use std.common.processing.tile_ir.{ProcessingTileF16View, ProcessingTileOutputRegion}
+use std.gc_async_mut.gpu.tile.{gemm_region_ready as submit_region, matrix_f16_bits}
+use std.gc_async_mut.gpu.tile_domain.{tiles}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{
+    ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence, ProcessingSosixResult,
+    processing_open_configured_sosix
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
+use std.processing.backend_selection.{processing_selected_backend}
+
+@simd
+fn cooperative_gemm(ready: ProcessingReadyOperationsV1, left: ProcessingTileF16View,
+                    right: ProcessingTileF16View, output: ProcessingTileOutputRegion) -> Result<ProcessingTicket, text>:
+    for tile in tiles(output, tile_cols: 3):
+        val submitted: Result<ProcessingTicket, text> = submit_region(
+            ready: ready, right: right, left: left, output_region: tile, relu: true, tile_cols: 3)
+        submitted
+
+fn finish(executor: ConfiguredSosixProcessingExecutor, ticket: ProcessingTicket) -> Result<ProcessingSosixResult, text>:
+    var attempts = 0
+    while attempts < 200000:
+        match executor.observe(ticket):
+            case Ok(ProcessingObservation.Terminal(_)): return executor.take_result(ticket)
+            case Ok(ProcessingObservation.Pending): pass
+            case Ok(ProcessingObservation.Unknown): return Err("cooperative-completion-unknown")
+            case Err(reason): return Err(reason)
+        attempts = attempts + 1
+    Err("cooperative-completion-not-observed")
+
+fn profile_label(profile: ProcessingBackendProfile) -> text:
+    match profile:
+        case ProcessingBackendProfile.CpuReference: "--expect-cpu_reference"
+        case ProcessingBackendProfile.CudaHybrid: "--expect-cuda_hybrid"
+        case ProcessingBackendProfile.CudaStrict: "--expect-cuda_strict"
+        case ProcessingBackendProfile.VulkanHybrid: "--expect-vulkan_hybrid"
+        case ProcessingBackendProfile.VulkanStrict: "--expect-vulkan_strict"
+
+fn matches_device(result: ProcessingSosixResult, profile: ProcessingBackendProfile) -> bool:
+    match result.device:
+        case ProcessingDeviceEvidence.NoDevice:
+            profile == ProcessingBackendProfile.CpuReference and result.origin == ProcessingBackendOrigin.Host
+        case ProcessingDeviceEvidence.Cuda(identity):
+            (profile == ProcessingBackendProfile.CudaHybrid or profile == ProcessingBackendProfile.CudaStrict) and
+                result.origin == ProcessingBackendOrigin.Cuda and identity > 0
+        case ProcessingDeviceEvidence.Vulkan(identity):
+            if not processing_backend_uses_vulkan_ring(profile) or result.origin != ProcessingBackendOrigin.Vulkan:
+                return false
+            if identity.device_uuid.len() != 32 or identity.driver_uuid.len() != 32:
+                return false
+            match result.device_readback_bytes:
+                case Some(bytes): bytes >= 48u64
+                case None: false
+
+fn matches_output(result: ProcessingSosixResult, rows: i64, cols: i64, expected: [f32]) -> bool:
+    if result.completion.completion.status != 0 or
+        result.completion.completion.transferred != expected.len().to_u64() * 4u64:
+        return false
+    match result.output:
+        case ProcessingCpuOutput.TileGemm(tile):
+            if not tile.valid or tile.rows != rows or tile.cols != cols or tile.values.len() != expected.len():
+                return false
+            for i in 0..expected.len():
+                if tile.values[i] != expected[i]: return false
+            true
+        case _: false
+
+fn exercise(executor: ConfiguredSosixProcessingExecutor, profile: ProcessingBackendProfile) -> i32:
+    val access = processing_ready_direct_v1(executor).unwrap()
+    val ready = access.operations
+    val left = matrix_f16_bits([0x4000u16, 0xbc00u16, 0x4200u16, 0u16], rows: 4, cols: 1)
+    val right = matrix_f16_bits([0x4200u16, 0x4400u16, 0xbc00u16, 0x4000u16, 0xc000u16], rows: 1, cols: 5)
+    val clipped = ProcessingTileOutputRegion(row: 1, col: 1, rows: 3, cols: 4)
+    val output = match cooperative_gemm(ready, left, right, clipped):
+        case Ok(ticket):
+            match finish(executor, ticket):
+                case Ok(result): result
+                case Err(reason):
+                    print(reason)
+                    return 4
+        case Err(reason):
+            print(reason)
+            return 3
+    val expected: [f32] = [0.0, 1.0, 0.0, 2.0, 12.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    if not matches_device(output, profile) or not matches_output(output, 3, 4, expected):
+        return 5
+
+    val invalid = ProcessingTileOutputRegion(row: 4, col: 0, rows: 1, cols: 1)
+    match cooperative_gemm(ready, left, right, invalid):
+        case Err(reason):
+            if reason != "tile-gemm-output-region-out-of-bounds": return 6
+        case Ok(_): return 6
+
+    val empty = ProcessingTileOutputRegion(row: 1, col: 1, rows: 0, cols: 4)
+    val no_work = match cooperative_gemm(ready, left, right, empty):
+        case Ok(ticket):
+            match finish(executor, ticket):
+                case Ok(result): result
+                case Err(reason):
+                    print(reason)
+                    return 8
+        case Err(reason):
+            print(reason)
+            return 7
+    if no_work.origin != ProcessingBackendOrigin.NoWork or not matches_output(no_work, 0, 4, []):
+        return 9
+    match no_work.device:
+        case ProcessingDeviceEvidence.NoDevice: 0
+        case _: 10
+
+fn main() -> i32:
+    val profile = processing_selected_backend()
+    if not cli_get_args().contains(profile_label(profile)):
+        return 1
+    # The fixture hosts the Vulkan service when that externally set profile uses it.
+    val needs_vulkan = processing_backend_uses_vulkan_ring(profile)
+    if needs_vulkan and not vulkan_init(): return 2
+    val opened = processing_open_configured_sosix(SosixCapabilityRef(slot: 4, generation: 1), 9u32)
+    val status = match opened:
+        case Ok(owner):
+            var executor = owner
+            val result = exercise(executor, profile)
+            if not executor.shutdown(): 11 else: result
+        case Err(reason):
+            print(reason)
+            12
+    if needs_vulkan and not vulkan_shutdown(): return 13
+    if status == 0:
+        print("PASS configured cooperative Tile region, native origin, bounds and empty result")
+    status

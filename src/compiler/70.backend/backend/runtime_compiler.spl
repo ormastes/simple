@@ -12,6 +12,7 @@
 
 use compiler.backend.io_compat.{backend_shell_tuple}
 use compiler.common.mir_target_context.{mir_target_context_normalize_arch}
+use compiler.backend.runtime_mingw_archive.{runtime_mingw_archive_inputs_v1}
 use compiler.backend.runtime_object_cache_windows.{runtime_windows_cache_toolchain_v1,
     runtime_windows_cached_compile_v1, runtime_windows_cache_publish_batch_v1,
     runtime_windows_revalidate_cached_deps_v1}
@@ -1320,7 +1321,7 @@ fn _runtime_cache_warm_hit_v1(cache_dir: text, sources: [text], ext: text, can_u
     val _mark = runtime_posix_cache_prune_v1(cache_dir, false)
     Some(cached_objects)
 
-pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: bool = true, compiler: text = "", include_stage4_legacy_compat: bool = false, runtime_bundle: text = "", runtime_owner: text = "c", xray_thread_context_v1: bool = false) -> Result<[text], text>:
+pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: bool = true, compiler: text = "", include_stage4_legacy_compat: bool = false, runtime_bundle: text = "", runtime_owner: text = "c", xray_thread_context_v1: bool = false, mingw_archive_application_objects: [text]? = None) -> Result<[text], text>:
     """Compile all C runtime source files to object files.
 
     The selected core-c-bootstrap profile excludes runtime.c and uses the
@@ -1773,6 +1774,16 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
         if generated.is_err():
             cleanup_runtime_objects(objects)
             return Err(generated.unwrap_err())
+    if mingw_archive_application_objects.is_some() and windows_toolchain != "" and runtime_profile == "core-c-bootstrap" and
+            not use_msvc and not alloc_observer and vector_pin == "" and
+            (env_get_nullable("SIMPLE_RT_ARCHIVE") ?? "") != "0":
+        val packed = runtime_mingw_archive_inputs_v1(windows_cache_root, cc, windows_toolchain,
+            windows_compiler_digest, target, sources, resolved_objects, object_prefix + "core_c_mingw.a", mingw_archive_application_objects.unwrap())
+        if packed.is_some():
+            val inputs = packed.unwrap()
+            for path in resolved_objects:
+                if not inputs.contains(path): cleanup_runtime_objects([path])
+            return Ok(inputs)
     if cache_dir != "" and not native_tool_strict_requested_v1() and not _is_windows():
         var all_in_cache = true
         for name in sources:

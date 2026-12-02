@@ -1,7 +1,10 @@
 use std.sffi.admission.{
-    SFFI_ADMISSION_MAX_SYMBOLS, SffiAdmissionTrustRootV1,
-    parse_sffi_admission_v1, verify_sffi_evidence_v2,
+    SFFI_ADMISSION_MAX_SYMBOLS, SffiAdmissionTrustRootV1, SffiExpectedNativeImageV1,
+    SffiSignedNativeDeploymentV1, parse_sffi_admission_v1, parse_sffi_evidence_v2,
+    validate_signature_verified_native_image_v1, verify_sffi_evidence_v2,
 }
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.nogc_sync_mut.sffi.dynamic.{SignatureVerifiedExactArtifactDynLib}
 use std.io_runtime.{file_read}
 use lib.common.crypto.ed25519.{pure_ed25519_keypair_from_seed, pure_ed25519_sign}
 use std.common.string_core.{text_to_bytes}
@@ -51,6 +54,57 @@ describe "SFFI evidence admission":
                 expect(verified.artifact_digest()).to_equal(DIGEST_A)
             case Err(error):
                 expect("unexpected signature error: {error}").to_equal("")
+
+    it "binds exact expected identities and refuses a different deployment before opening its path":
+        val content = evidence_fixture()
+        val seed: [u8] = [7u8; 32]
+        val pair = pure_ed25519_keypair_from_seed(seed)
+        val signature = pure_ed25519_sign(seed, pair.1, text_to_bytes(content))
+        val root = SffiAdmissionTrustRootV1.create("test-key", pair.1).unwrap()
+        val verified = verify_sffi_evidence_v2(content, signature, [root]).unwrap()
+        var expected = SffiExpectedNativeImageV1(
+            provider_identity: "test.provider", target_identity: "x86_64-linux",
+            artifact_sha256: DIGEST_A, abi_registry_sha256: DIGEST_B,
+            signed_evidence_sha256: sha256_u8_hex(text_to_bytes(content)),
+            verification_report_sha256: DIGEST_A)
+        expect(validate_signature_verified_native_image_v1(verified, expected).unwrap()).to_equal(true)
+        expected.provider_identity = "other-provider"
+        expect(validate_signature_verified_native_image_v1(verified, expected).is_err()).to_equal(true)
+        expected.provider_identity = "test.provider"
+        expected.artifact_sha256 = DIGEST_B
+        expect(validate_signature_verified_native_image_v1(verified, expected).is_err()).to_equal(true)
+        expected.artifact_sha256 = DIGEST_A
+        expected.abi_registry_sha256 = DIGEST_A
+        expect(validate_signature_verified_native_image_v1(verified, expected).is_err()).to_equal(true)
+        expected.abi_registry_sha256 = DIGEST_B
+        expected.signed_evidence_sha256 = DIGEST_B
+        expect(validate_signature_verified_native_image_v1(verified, expected).is_err()).to_equal(true)
+        expected.signed_evidence_sha256 = sha256_u8_hex(text_to_bytes(content))
+        expected.verification_report_sha256 = DIGEST_B
+        expect(validate_signature_verified_native_image_v1(verified, expected).is_err()).to_equal(true)
+        expected.verification_report_sha256 = DIGEST_A
+        expected.target_identity = "other-target"
+        val deployment = SffiSignedNativeDeploymentV1(
+            path: "not-an-admitted-image.so", evidence: content, signature: signature, expected: expected)
+        val mapped = unsafe(capabilities: [ffi]):
+            SignatureVerifiedExactArtifactDynLib.load_expected_signed_linux(deployment, [root])
+        match mapped:
+            case Err(reason): expect(reason).to_contain("provider or target differs from deployment")
+            case Ok(_): expect("mismatched target was mapped").to_equal("")
+
+    it "retains all V2 receipt identities and rejects invalid unretained digests":
+        val source = evidence_fixture()
+        val parsed = parse_sffi_evidence_v2(source).unwrap()
+        expect(parsed.provider_identity()).to_equal("test.provider")
+        expect(parsed.target_identity()).to_equal("x86_64-linux")
+        expect(parsed.artifact_digest()).to_equal(DIGEST_A)
+        expect(parsed.abi_registry_digest()).to_equal(DIGEST_B)
+        for key in ["canonical_source_tree_sha256", "exact_build_input_sha256", "compiler_artifact_sha256"]:
+            val current = if key == "exact_build_input_sha256": DIGEST_A else: DIGEST_B
+            val broken = source.replace("{key}\t{current}\n", "{key}\tbad-digest\n")
+            match parse_sffi_evidence_v2(broken):
+                case Err(error): expect(error).to_contain("invalid admission digest {key}")
+                case Ok(_): expect("invalid build identity was accepted").to_equal("")
 
     it "rejects a signed receipt after any byte changes":
         val seed: [u8] = [9u8; 32]

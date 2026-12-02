@@ -141,7 +141,7 @@ pub extern "C" fn rt_vulkan_get_device() -> i64 {
 // ──────────────────────────────────────────────────────────────────────────────
 
 #[cfg(feature = "vulkan")]
-fn selected_physical_owner(
+pub(super) fn selected_physical_owner(
     state: &VulkanState,
     expected_token: i64,
 ) -> Option<(&VulkanInstance, &VulkanPhysicalDevice)> {
@@ -196,6 +196,260 @@ pub extern "C" fn rt_vulkan_selected_device_identity_v1(expected_token: i64) -> 
 #[cfg(not(feature = "vulkan"))]
 pub extern "C" fn rt_vulkan_selected_device_identity_v1(_expected_token: i64) -> *const c_char {
     empty_cstr()
+}
+
+/// Pack the physical version and the usable Vulkan core major/minor.
+#[cfg(any(feature = "vulkan", test))]
+fn pack_selected_device_core_api_versions_v1(application: u32, physical: u32) -> i64 {
+    // Vulkan encodes variant in the high three bits and major above bit 21.
+    // Keep the advertised patch in the physical word. Core requirements use
+    // major/minor only because the application API declaration ignores patch.
+    const VARIANT_MASK: u32 = 0xe000_0000;
+    const VULKAN_1_0: u32 = 1 << 22;
+    const PATCH_MASK: u32 = 0x0000_0fff;
+    if application & VARIANT_MASK != 0
+        || physical & VARIANT_MASK != 0
+        || application < VULKAN_1_0
+        || physical < VULKAN_1_0
+    {
+        return 0;
+    }
+    let usable_core = application.min(physical) & !PATCH_MASK;
+    (i64::from(physical) << 32) | i64::from(usable_core)
+}
+
+/// High word: selected physical-device API version, including patch.
+/// Low word: usable device core major/minor, encoded with a zero patch.
+/// Zero: absent, stale, software, or non-core Vulkan generation.
+#[no_mangle]
+#[cfg(feature = "vulkan")]
+pub extern "C" fn rt_vulkan_selected_device_core_api_versions_v1(expected_token: i64) -> i64 {
+    let state = STATE.lock();
+    let Some((instance, physical)) = selected_physical_owner(&state, expected_token) else {
+        return 0;
+    };
+    pack_selected_device_core_api_versions_v1(instance.api_version(), physical.properties.api_version)
+}
+
+#[no_mangle]
+#[cfg(not(feature = "vulkan"))]
+pub extern "C" fn rt_vulkan_selected_device_core_api_versions_v1(_expected_token: i64) -> i64 {
+    0
+}
+
+#[cfg(any(feature = "vulkan", test))]
+fn encode_selected_compute_queue_family_v1(family_index: u32, compute: bool, queue_count: u32) -> i64 {
+    if !compute || queue_count == 0 {
+        return 0;
+    }
+    i64::from(family_index) + 1
+}
+
+/// The family index of the selected logical compute queue, plus one.
+/// Zero denotes an absent, stale, software, or unsupported generation.
+#[no_mangle]
+#[cfg(feature = "vulkan")]
+pub extern "C" fn rt_vulkan_selected_device_compute_queue_v1(expected_token: i64) -> i64 {
+    let state = STATE.lock();
+    let Some((_, physical)) = selected_physical_owner(&state, expected_token) else {
+        return 0;
+    };
+    let Some(device) = state.device.as_ref() else {
+        return 0;
+    };
+    // The logical device creates and retrieves compute queue index zero in this family.
+    let family_index = device.compute_queue_family();
+    let Some(family) = physical.queue_families.get(family_index as usize) else {
+        return 0;
+    };
+    encode_selected_compute_queue_family_v1(
+        family_index,
+        family.queue_flags.contains(vk::QueueFlags::COMPUTE),
+        family.queue_count,
+    )
+}
+
+#[no_mangle]
+#[cfg(not(feature = "vulkan"))]
+pub extern "C" fn rt_vulkan_selected_device_compute_queue_v1(_expected_token: i64) -> i64 {
+    0
+}
+
+// Matches VulkanSelectedComputeLimitsV1 in sffi_vulkan.spl. Each selector packs
+// two actual u32 limits into low and high words without truncating either.
+#[cfg(feature = "vulkan")]
+fn selected_compute_limits_pair_v1(limits: &vk::PhysicalDeviceLimits, selector: i64) -> i64 {
+    let [size_x, size_y, size_z] = limits.max_compute_work_group_size;
+    let [count_x, count_y, count_z] = limits.max_compute_work_group_count;
+    let (low, high) = match selector {
+        0 => (limits.max_compute_work_group_invocations, limits.max_push_constants_size),
+        1 => (size_x, size_y),
+        2 => (size_z, count_x),
+        3 => (count_y, count_z),
+        4 => (limits.max_compute_shared_memory_size, limits.max_storage_buffer_range),
+        _ => return 0,
+    };
+    ((u64::from(high) << 32) | u64::from(low)) as i64
+}
+
+#[no_mangle]
+#[cfg(feature = "vulkan")]
+pub extern "C" fn rt_vulkan_selected_device_compute_limits_v1(expected_token: i64, selector: i64) -> i64 {
+    let state = STATE.lock();
+    let Some((_, physical)) = selected_physical_owner(&state, expected_token) else {
+        return 0;
+    };
+    selected_compute_limits_pair_v1(&physical.properties.limits, selector)
+}
+
+#[no_mangle]
+#[cfg(not(feature = "vulkan"))]
+pub extern "C" fn rt_vulkan_selected_device_compute_limits_v1(_expected_token: i64, _selector: i64) -> i64 {
+    0
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+mod selected_compute_limits_tests {
+    use super::*;
+
+    #[test]
+    fn packed_pairs_preserve_every_actual_word_and_reject_unknown_selectors() {
+        let limits = vk::PhysicalDeviceLimits {
+            max_compute_work_group_invocations: 1024,
+            max_push_constants_size: 256,
+            max_compute_work_group_size: [1024, 512, 64],
+            max_compute_work_group_count: [65535, 65534, 65533],
+            max_compute_shared_memory_size: 65536,
+            max_storage_buffer_range: u32::MAX,
+            ..Default::default()
+        };
+        let expected = [
+            (1024u32, 256u32),
+            (1024, 512),
+            (64, 65535),
+            (65534, 65533),
+            (65536, u32::MAX),
+        ];
+        for (selector, (low, high)) in expected.into_iter().enumerate() {
+            let pair = selected_compute_limits_pair_v1(&limits, selector as i64) as u64;
+            assert_eq!((pair as u32, (pair >> 32) as u32), (low, high));
+        }
+        assert_eq!(selected_compute_limits_pair_v1(&limits, -1), 0);
+        assert_eq!(selected_compute_limits_pair_v1(&limits, 5), 0);
+        assert_eq!(selected_compute_limits_pair_v1(&Default::default(), 0), 0);
+    }
+}
+
+#[cfg(feature = "vulkan")]
+fn selected_core_maintenance3_v1(application: u32, physical: u32) -> bool {
+    let usable_core = pack_selected_device_core_api_versions_v1(application, physical) as u32;
+    usable_core >= vk::API_VERSION_1_1
+}
+
+/// Selects the queue count or the available allocation and buffer limits.
+/// A signed ABI word carries the full Vulkan unsigned value without truncation.
+#[no_mangle]
+#[cfg(feature = "vulkan")]
+pub extern "C" fn rt_vulkan_selected_device_resource_bounds_v1(expected_token: i64, selector: i64) -> i64 {
+    let state = STATE.lock();
+    let Some((instance, physical)) = selected_physical_owner(&state, expected_token) else {
+        return 0;
+    };
+    match selector {
+        0 => u32::try_from(physical.queue_families.len()).map_or(0, i64::from),
+        1 if selected_core_maintenance3_v1(instance.api_version(), physical.properties.api_version) => {
+            let mut maintenance3 = vk::PhysicalDeviceMaintenance3Properties::default();
+            let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut maintenance3);
+            unsafe {
+                instance
+                    .instance()
+                    .get_physical_device_properties2(physical.handle, &mut properties);
+            }
+            maintenance3.max_memory_allocation_size as i64
+        }
+        2 => state
+            .device
+            .as_ref()
+            .and_then(|device| device.maintenance4_max_buffer_size())
+            .map_or(0, |bytes| bytes as i64),
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+#[cfg(not(feature = "vulkan"))]
+pub extern "C" fn rt_vulkan_selected_device_resource_bounds_v1(_expected_token: i64, _selector: i64) -> i64 {
+    0
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+mod selected_resource_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn maintenance3_requires_a_usable_core_11_path() {
+        assert!(selected_core_maintenance3_v1(vk::API_VERSION_1_1, vk::API_VERSION_1_1));
+        assert!(selected_core_maintenance3_v1(vk::API_VERSION_1_2, vk::API_VERSION_1_1 + 124));
+        assert!(!selected_core_maintenance3_v1(vk::API_VERSION_1_0 + 999, vk::API_VERSION_1_2));
+        assert!(!selected_core_maintenance3_v1(vk::API_VERSION_1_2, vk::API_VERSION_1_0));
+        assert!(!selected_core_maintenance3_v1(vk::API_VERSION_1_2, vk::API_VERSION_1_1 | (1 << 29)));
+    }
+}
+
+#[cfg(test)]
+mod selected_compute_queue_family_tests {
+    use super::encode_selected_compute_queue_family_v1;
+
+    #[test]
+    fn preserves_the_full_family_index_without_colliding_with_unavailable() {
+        assert_eq!(encode_selected_compute_queue_family_v1(0, true, 1), 1);
+        assert_eq!(encode_selected_compute_queue_family_v1(3, true, 2), 4);
+        assert_eq!(encode_selected_compute_queue_family_v1(u32::MAX, true, 1), 0x1_0000_0000);
+    }
+
+    #[test]
+    fn rejects_families_without_compute_or_queues() {
+        assert_eq!(encode_selected_compute_queue_family_v1(3, false, 2), 0);
+        assert_eq!(encode_selected_compute_queue_family_v1(3, true, 0), 0);
+    }
+}
+
+#[cfg(test)]
+mod selected_device_core_api_versions_tests {
+    use super::pack_selected_device_core_api_versions_v1;
+
+    fn version(minor: u32, patch: u32) -> u32 {
+        (1 << 22) | (minor << 12) | patch
+    }
+
+    fn words(application: u32, physical: u32) -> (u32, u32) {
+        let encoded = pack_selected_device_core_api_versions_v1(application, physical) as u64;
+        ((encoded >> 32) as u32, encoded as u32)
+    }
+
+    #[test]
+    fn keeps_physical_patch_and_caps_core_at_the_application_version() {
+        assert_eq!(
+            words(version(2, 0), version(4, 321)),
+            (version(4, 321), version(2, 0))
+        );
+        assert_eq!(
+            words(version(2, 0), version(1, 117)),
+            (version(1, 117), version(1, 0))
+        );
+        assert_eq!(
+            words(version(2, 17), version(2, 39)),
+            (version(2, 39), version(2, 0))
+        );
+    }
+
+    #[test]
+    fn rejects_absent_versions_and_non_vulkan_variants() {
+        assert_eq!(words(0, version(3, 12)), (0, 0));
+        assert_eq!(words(version(2, 0), 0), (0, 0));
+        assert_eq!(words(version(2, 0) | (1 << 29), version(3, 12)), (0, 0));
+        assert_eq!(words(version(2, 0), version(3, 12) | (1 << 29)), (0, 0));
+    }
 }
 
 /// Bit 0 admits FP32 RTE and bit 1 admits FP32 signed-zero/Inf/NaN preservation.

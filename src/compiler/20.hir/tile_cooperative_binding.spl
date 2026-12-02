@@ -1,0 +1,645 @@
+"""Typed HIR binding for authored cooperative Tile region GEMM and exact paired-panel stores."""
+
+use std.common.binary_io.{f64_to_bits}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_definitions.{HirBlock, HirCallArg, HirExpr, HirExprKind, HirFunction, HirStmtKind}
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
+use compiler.hir.hir_types.{HirType, HirTypeKind, MethodResolution, SymbolId, SymbolKind, SymbolTable}
+
+use compiler.hir.hir_lowering.module_surface_types.{cooperative_tile_literal_defaults_separator_v1}
+
+val TILE_DOMAIN_OWNER = "lib.gc_async_mut.gpu.tile_domain"
+val TILE_CALL_OWNER = "lib.gc_async_mut.gpu.tile"
+val TILE_REFERENCE_OWNER = "lib.gc_async_mut.gpu.tile_reference"
+val TILE_VIEW_OWNER = "lib.common.processing.tile_ir"
+val TILE_EXECUTOR_OWNER = "lib.gc_async_mut.processing.configured_sosix"
+val TILE_READY_OWNER = "lib.gc_async_mut.processing.ready_sosix_v1"
+val TILE_TICKET_OWNER = "lib.common.contracts.sosix.processing_execution_v1"
+
+struct BoundCooperativeTileGemm:
+    tile: SymbolId
+    output: SymbolId
+    left: SymbolId
+    right: SymbolId
+    tile_rows: i64
+    tile_cols: i64
+    inner_step: i64
+    relu: bool
+    invocation: HirExpr
+
+enum CooperativeTileBinding:
+    Ordinary
+    Rejected(reason: text)
+    Gemm(binding: BoundCooperativeTileGemm)
+
+struct BoundCooperativeTilePipeline:
+    checked_domain: HirExpr
+    offset_type: HirType
+
+enum CooperativeTilePipelineBinding:
+    Ordinary
+    Rejected(reason: text)
+    Bound(domain: BoundCooperativeTilePipeline)
+
+fn single_expression(block: HirBlock) -> HirExpr?:
+    if block.stmts.len() == 0 and block.has:
+        return Some(block.value)
+    if block.stmts.len() != 1 or block.has:
+        return None
+    match block.stmts[0].kind:
+        case HirStmtKind.Expr(expr): Some(expr)
+        case _: None
+
+fn reference_symbol(expr: HirExpr) -> SymbolId:
+    match expr.kind:
+        case HirExprKind.Var(symbol): symbol
+        case HirExprKind.NamedVar(symbol, _): symbol
+        case _: SymbolId(id: -1)
+
+fn is_declaration(symbols: SymbolTable, id: SymbolId, owner: text, name: text) -> bool:
+    if not id.is_valid():
+        return false
+    if hir_symbol_owner_module(symbols.symbol_defining_module_scalar_raw(id.id)) != owner:
+        return false
+    val declared = symbols.symbol_name_scalar_raw(id.id)
+    declared == name or declared == owner + "." + name
+
+fn is_nominal(symbols: SymbolTable, value: HirType, owner: text, name: text) -> bool:
+    match value.kind:
+        case HirTypeKind.Named(id, args):
+            args.len() == 0 and is_declaration(symbols, id, owner, name)
+        case _: false
+
+# Each positional operand occupies its formal slot. Named operands must be
+# unique; only omitted slots are filled from the selected declaration.
+fn tile_formal_arguments(actual: [HirCallArg], formals: [text],
+                         defaults: [HirCallArg]) -> [HirCallArg]?:
+    if actual.len() > formals.len(): return None
+    var bound: Dict<text, HirCallArg> = {}
+    var position = 0
+    for raw_arg in actual:
+        val arg: HirCallArg = raw_arg
+        val name = if arg.has_name: arg.name else: formals[position]
+        if not formals.contains(name) or bound.has(name): return None
+        bound[name] = HirCallArg(has_name: false, name: "", value: arg.value, span: arg.span)
+        position = position + 1
+    for raw_default in defaults:
+        val arg: HirCallArg = raw_default
+        if not bound.has(arg.name):
+            bound[arg.name] = HirCallArg(has_name: false, name: "", value: arg.value, span: arg.span)
+    var ordered: [HirCallArg] = []
+    for formal in formals:
+        if not bound.has(formal): return None
+        ordered.push(bound[formal])
+    Some(ordered)
+
+fn tile_default_arg(kind: HirExprKind, span: Span) -> HirCallArg:
+    val value = HirExpr(kind: kind, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
+    HirCallArg(has_name: false, name: "", value: value, span: span)
+
+fn tile_declared_defaults(symbol: SymbolId, symbol_ids: [i64], rows: [text], span: Span) -> [HirCallArg]:
+    val separator = cooperative_tile_literal_defaults_separator_v1()
+    for i in 0..symbol_ids.len():
+        if symbol_ids[i] != symbol.id: continue
+        val row: text = rows[i]
+        val marker = row.index_of(separator)
+        if marker < 0: return []
+        val payload = row.substring(marker + separator.byte_len())
+        var defaults: [HirCallArg] = []
+        for item in payload.split(","):
+            val entry = item.split("=")
+            if entry.len() != 2: return []
+            val name = entry[0]
+            val data = entry[1]
+            val kind = if name == "relu" and (data == "true" or data == "false"):
+                HirExprKind.BoolLit(data == "true")
+            elif name == "tile_rows" or name == "tile_cols" or name == "inner_step":
+                match data.parse_int():
+                    case Some(value): HirExprKind.IntLit(value, None)
+                    case None: return []
+            else:
+                return []
+            val arg = tile_default_arg(kind, span)
+            defaults.push(HirCallArg(has_name: true, name: name, value: arg.value, span: span))
+        return defaults
+    []
+
+fn positive_integer(expr: HirExpr) -> i64:
+    match expr.kind:
+        case HirExprKind.IntLit(value, _):
+            if value > 0: value else: 0
+        case _: 0
+
+# @allow(primitive_api) Tests whether the HIR symbol resolves to the declared pipeline owner.
+pub fn tile_resolves_pipeline(symbols: SymbolTable, id: SymbolId) -> bool:
+    is_declaration(symbols, id, TILE_DOMAIN_OWNER, "pipeline")
+
+pub fn bind_cooperative_tile_pipeline(iterable: HirExpr,
+                                       symbols: SymbolTable) -> CooperativeTilePipelineBinding:
+    """Normalize a resolved half-open pipeline call to begin, end, step, and stages."""
+    match iterable.kind:
+        case HirExprKind.Call(callee, actual, type_args):
+            if not tile_resolves_pipeline(symbols, reference_symbol(callee)):
+                return CooperativeTilePipelineBinding.Ordinary
+            if type_args.len() != 0:
+                return CooperativeTilePipelineBinding.Rejected("cooperative pipeline declares no type arguments")
+            val args = match tile_formal_arguments(actual, ["range", "step", "stages"], []):
+                case Some(ordered): ordered
+                case None:
+                    return CooperativeTilePipelineBinding.Rejected("cooperative pipeline requires range, step and stages exactly once")
+            if positive_integer(args[1].value) == 0 or positive_integer(args[2].value) == 0:
+                return CooperativeTilePipelineBinding.Rejected("cooperative pipeline step and stages must be positive integer literals")
+            match args[0].value.kind:
+                case HirExprKind.Range(first, last, inclusive, range_step):
+                    if inclusive or range_step != None:
+                        return CooperativeTilePipelineBinding.Rejected("cooperative pipeline requires a half-open range with a separate step")
+                    val begin = match first:
+                        case Some(value): value
+                        case None:
+                            return CooperativeTilePipelineBinding.Rejected("cooperative pipeline requires a range start")
+                    val end = match last:
+                        case Some(value): value
+                        case None:
+                            return CooperativeTilePipelineBinding.Rejected("cooperative pipeline requires a range end")
+                    val begin_arg = HirCallArg(has_name: false, name: "", value: begin, span: begin.span)
+                    val end_arg = HirCallArg(has_name: false, name: "", value: end, span: end.span)
+                    # This single Result-returning invocation must be consumed before entering the
+                    # body. Its domain retains the original bounds, step, and stages.
+                    val call = HirExprKind.Call(callee, [begin_arg, end_arg, args[1], args[2]], [])
+                    val checked = HirExpr(kind: call, has_type_: iterable.has_type_,
+                        type_: iterable.type_, span: iterable.span)
+                    val offset_type = HirType(kind: HirTypeKind.Int(64, true), span: iterable.span)
+                    CooperativeTilePipelineBinding.Bound(BoundCooperativeTilePipeline(
+                        checked_domain: checked, offset_type: offset_type))
+                case _:
+                    CooperativeTilePipelineBinding.Rejected("cooperative pipeline requires a half-open range expression")
+        case _: CooperativeTilePipelineBinding.Ordinary
+
+fn tile_typed_expression(kind: HirExprKind, type_: HirType) -> HirExpr:
+    HirExpr(kind: kind, has_type_: true, type_: type_, span: type_.span)
+
+fn cooperative_pipeline_error(expression: HirExpr, symbols: SymbolTable) -> text?:
+    match expression.kind:
+        case HirExprKind.For(_, iterable, _, _):
+            match bind_cooperative_tile_pipeline(iterable, symbols):
+                case CooperativeTilePipelineBinding.Ordinary: None
+                case CooperativeTilePipelineBinding.Rejected(reason): Some(reason)
+                case CooperativeTilePipelineBinding.Bound(_):
+                    Some("cooperative pipeline body lowering is unavailable")
+        case _: None
+
+fn is_processing_ticket_result(symbols: SymbolTable, value: HirType) -> bool:
+    match value.kind:
+        case HirTypeKind.Result(ok, err):
+            if not is_nominal(symbols, ok, TILE_TICKET_OWNER, "ProcessingTicket"):
+                return false
+            match err.kind:
+                case HirTypeKind.Str: true
+                case _: false
+        case _: false
+
+fn parameter_is_nominal(function_: HirFunction, symbols: SymbolTable, id: SymbolId,
+                        owner: text, name: text) -> bool:
+    if not id.is_valid():
+        return false
+    for param in function_.params:
+        if param.symbol.id == id.id:
+            return not param.is_mutable and is_nominal(symbols, param.type_, owner, name)
+    false
+
+fn admits_effects(function_: HirFunction) -> bool:
+    not function_.is_async and not function_.is_extern and not function_.is_const and
+        not function_.has_suspension and
+        function_.unsafe_caps.len() == 0 and function_.body.unsafe_caps.len() == 0 and
+        function_.effect_region == "" and function_.effects.len() == 0
+
+fn cooperative_region_call(body: HirBlock, symbols: SymbolTable) -> HirExpr?:
+    if val direct = single_expression(body):
+        return Some(direct)
+    # Whichever HIR tail representation is used, this admits one immutable
+    # binding with an exact use. The original call is the sole evaluated work.
+    var result = body.value
+    if body.has:
+        if body.stmts.len() != 1:
+            return None
+    else:
+        if body.stmts.len() != 2:
+            return None
+        match body.stmts[1].kind:
+            case HirStmtKind.Expr(expression): result = expression
+            case _: return None
+    match body.stmts[0].kind:
+        case HirStmtKind.Let(symbol, type_, init):
+            if not symbol.is_valid() or reference_symbol(result).id != symbol.id:
+                return None
+            if not is_processing_ticket_result(symbols, type_):
+                return None
+            if val binding = symbols.get_symbol_raw(symbol.id):
+                if binding.kind == SymbolKind.Variable and not binding.is_mutable:
+                    return Some(init)
+            None
+        case _: None
+
+pub fn cooperative_tile_schedule_diagnostic(attribute: text) -> text:
+    match attribute:
+        case "unroll": "cooperative Tile cannot honor @unroll in a prepared operation"
+        case "pipeline": "cooperative Tile cannot honor @pipeline initiation interval in a prepared operation"
+        case "memory": "cooperative Tile cannot honor @memory bank requirements in a prepared operation"
+        case _: ""
+
+fn cooperative_contract_error(function_: HirFunction, body: HirBlock) -> text:
+    if not function_.func_attr.is_simd or function_.func_attr.simd_disable:
+        return "cooperative tile loop requires @simd"
+    if function_.is_gpu_kernel or function_.func_attr.is_gpu_kernel or function_.gpu_target != "" or
+        function_.func_attr.gpu_target != "" or function_.func_attr.has_fast_math or
+        function_.func_attr.is_alloc or function_.func_attr.is_no_alloc:
+        return "cooperative tile loop uses the portable ordered numeric contract"
+    if function_.func_attr.unroll_factor != 0:
+        return cooperative_tile_schedule_diagnostic("unroll")
+    if function_.func_attr.pipeline_ii != 0:
+        return cooperative_tile_schedule_diagnostic("pipeline")
+    if function_.func_attr.memory_banks != 0:
+        return cooperative_tile_schedule_diagnostic("memory")
+    if not admits_effects(function_) or body.unsafe_caps.len() != 0:
+        return "cooperative tile loop admits no host or unsafe kernel effect"
+    ""
+
+fn tile_checked_expression(expr: HirExpr) -> HirExpr?:
+    match expr.kind:
+        case HirExprKind.Try(inner): Some(inner)
+        case _: None
+
+fn tile_literal_zero(expr: HirExpr) -> bool:
+    match expr.kind:
+        case HirExprKind.IntLit(value, _): value == 0
+        case _: false
+
+# The lexer owns decimal point and separator placement. Verify the value
+# using the retained spelling so an underflowed nonzero is never a zero fill.
+fn tile_positive_zero_float_lexeme(spelling: text) -> bool:
+    if not spelling.starts_with("0"):
+        return false
+    var index = 1
+    while index < spelling.len():
+        val ch = spelling[index]
+        if ch == "e" or ch == "E":
+            index = index + 1
+            if index < spelling.len() and (spelling[index] == "+" or spelling[index] == "-"):
+                index = index + 1
+            if index == spelling.len():
+                return false
+            while index < spelling.len():
+                val code = spelling[index].ord()
+                if code < 48 or code > 57:
+                    return false
+                index = index + 1
+            return true
+        if ch != "0" and ch != "." and ch != "_":
+            return false
+        index = index + 1
+    true
+
+fn tile_positive_zero_f32_source(expr: HirExpr) -> bool:
+    match expr.kind:
+        case HirExprKind.FloatLit(value, None): f64_to_bits(value) == 0u64
+        case HirExprKind.Cast(literal, target):
+            match (literal.kind, target.kind):
+                case (HirExprKind.FloatLexeme(spelling, None), HirTypeKind.Float(32)):
+                    tile_positive_zero_float_lexeme(spelling)
+                case _: false
+        case _: false
+
+fn tile_exact_field(expr: HirExpr, receiver: SymbolId, field: text) -> bool:
+    match expr.kind:
+        case HirExprKind.Field(base, name, _): name == field and reference_symbol(base).id == receiver.id
+        case _: false
+
+fn tile_reference_type(symbols: SymbolTable, binding: SymbolId, name: text) -> SymbolId?:
+    if not binding.is_valid():
+        return None
+    if val type_ = symbols.get_symbol_type_raw(binding.id):
+        match type_.kind:
+            case HirTypeKind.Named(id, args):
+                if args.len() == 0 and is_declaration(symbols, id, TILE_VIEW_OWNER, name):
+                    return Some(id)
+            case _: ()
+    None
+
+fn tile_checked_method(expr: HirExpr, receiver: SymbolId, type_name: text, method: text,
+        formals: [text], symbols: SymbolTable) -> [HirCallArg]?:
+    val checked = match tile_checked_expression(expr):
+        case Some(inner): inner
+        case None: return None
+    match checked.kind:
+        case HirExprKind.MethodCall(base, name, args, resolution):
+            if name != method or reference_symbol(base).id != receiver.id: return None
+            val owner = match tile_reference_type(symbols, receiver, type_name):
+                case Some(id): id
+                case None: return None
+            val declared = match symbols.lookup_method_in_type_raw(owner.id, method):
+                case Some(id): id
+                case None: return None
+            if not is_declaration(symbols, declared, TILE_VIEW_OWNER, method): return None
+            match symbols.get_symbol_raw(declared.id):
+                case Some(info):
+                    if info.kind != SymbolKind.Method: return None
+                case None: return None
+            match resolution:
+                case MethodResolution.InstanceMethod(actual_owner, actual_method):
+                    if actual_owner.id != owner.id or actual_method.id != declared.id: return None
+                case MethodResolution.Unresolved: pass
+                case _: return None
+            tile_formal_arguments(args, formals, [])
+        case _: None
+
+fn tile_panel_load(expr: HirExpr, left: bool, tile: SymbolId, k: SymbolId, step: i64,
+        function_: HirFunction, symbols: SymbolTable) -> SymbolId?:
+    val checked = match tile_checked_expression(expr):
+        case Some(inner): inner
+        case None: return None
+    val receiver = match checked.kind:
+        case HirExprKind.MethodCall(base, _, _, _): reference_symbol(base)
+        case _: return None
+    if not parameter_is_nominal(function_, symbols, receiver, TILE_VIEW_OWNER, "ProcessingTileF16View"):
+        return None
+    val args = match tile_checked_method(expr, receiver, "ProcessingTileF16View", "load_tile_cpu",
+            ["row", "col", "rows", "cols", "pad"], symbols):
+        case Some(ordered): ordered
+        case None: return None
+    if not tile_literal_zero(args[4].value): return None
+    if left:
+        if not tile_exact_field(args[0].value, tile, "row") or reference_symbol(args[1].value).id != k.id or
+                not tile_exact_field(args[2].value, tile, "rows") or positive_integer(args[3].value) != step:
+            return None
+    else:
+        if reference_symbol(args[0].value).id != k.id or not tile_exact_field(args[1].value, tile, "col") or
+                positive_integer(args[2].value) != step or not tile_exact_field(args[3].value, tile, "cols"):
+            return None
+    Some(receiver)
+
+fn tile_local_binding(symbols: SymbolTable, id: SymbolId, mutable: bool) -> bool:
+    if not id.is_valid(): return false
+    match symbols.get_symbol_raw(id.id):
+        case Some(info): info.kind == SymbolKind.Variable and info.is_mutable == mutable
+        case None: false
+
+fn tile_zero_initializer(expr: HirExpr, tile: SymbolId, symbols: SymbolTable) -> bool:
+    val checked = match tile_checked_expression(expr):
+        case Some(inner): inner
+        case None: return false
+    match checked.kind:
+        case HirExprKind.Call(callee, actual, type_args):
+            if type_args.len() != 0 or not is_declaration(symbols, reference_symbol(callee),
+                    TILE_REFERENCE_OWNER, "fragment_f32_cpu"): return false
+            val args = match tile_formal_arguments(actual, ["rows", "cols", "fill"], []):
+                case Some(ordered): ordered
+                case None: return false
+            tile_exact_field(args[0].value, tile, "rows") and tile_exact_field(args[1].value, tile, "cols") and
+                tile_positive_zero_f32_source(args[2].value)
+        case _: false
+
+fn bind_exact_two_slot_body(function_: HirFunction, symbols: SymbolTable, tile: SymbolId, body: HirBlock,
+        domain: [HirCallArg], rows: i64, cols: i64, loop: HirExpr) -> CooperativeTileBinding:
+    if not tile.is_valid() or body.stmts.len() != (if body.has: 2 else: 3) or body.unsafe_caps.len() != 0:
+        return CooperativeTileBinding.Rejected("cooperative two-slot body requires one initializer, one pipeline and one store")
+    val acc = match body.stmts[0].kind:
+        case HirStmtKind.Let(id, type_, init):
+            if not tile_local_binding(symbols, id, true) or
+                    not is_nominal(symbols, type_, TILE_VIEW_OWNER, "ProcessingTileF32Accumulator") or
+                    not tile_zero_initializer(init, tile, symbols):
+                return CooperativeTileBinding.Rejected("cooperative two-slot accumulator requires an explicit positive 0.0 FP32 fill")
+            id
+        case _: return CooperativeTileBinding.Rejected("cooperative two-slot accumulator must be an initialized local")
+    val final_store = if body.has:
+        body.value
+    else:
+        match body.stmts[2].kind:
+            case HirStmtKind.Expr(expression): expression
+            case _: return CooperativeTileBinding.Rejected("cooperative two-slot body must end in its scoped region store")
+    match loop.kind:
+        case HirExprKind.For(k, iterable, kernel, _):
+            val plan = match bind_cooperative_tile_pipeline(iterable, symbols):
+                case CooperativeTilePipelineBinding.Bound(bound): bound
+                case CooperativeTilePipelineBinding.Rejected(reason): return CooperativeTileBinding.Rejected(reason)
+                case _: return CooperativeTileBinding.Rejected("cooperative two-slot body requires the canonical pipeline declaration")
+            val range = match plan.checked_domain.kind:
+                case HirExprKind.Call(_, checked_args, _): checked_args
+                case _: return CooperativeTileBinding.Rejected("cooperative two-slot bounds are unavailable")
+            if positive_integer(range[3].value) != 2:
+                return CooperativeTileBinding.Rejected("cooperative panel pipeline requires exactly two stages")
+            val step = positive_integer(range[2].value)
+            if kernel.has:
+                return CooperativeTileBinding.Rejected("cooperative pipeline must update the accumulator unconditionally")
+            if not k.is_valid() or step == 0 or not tile_literal_zero(range[0].value) or
+                    kernel.stmts.len() != 3 or kernel.unsafe_caps.len() != 0:
+                return CooperativeTileBinding.Rejected("cooperative two-slot pipeline requires 0..left.cols, two loads and one ordered MMA")
+            val lhs = match kernel.stmts[0].kind:
+                case HirStmtKind.Let(id, type_, init):
+                    if not tile_local_binding(symbols, id, false) or
+                            not is_nominal(symbols, type_, TILE_VIEW_OWNER, "ProcessingTileLoadedF16"):
+                        return CooperativeTileBinding.Rejected("cooperative panel loads require typed binary16 temporaries")
+                    val input = match tile_panel_load(init, true, tile, k, step, function_, symbols):
+                        case Some(symbol): symbol
+                        case None: return CooperativeTileBinding.Rejected("cooperative left panel must load the checked tile row and K interval with zero pad")
+                    if not tile_exact_field(range[1].value, input, "cols"):
+                        return CooperativeTileBinding.Rejected("cooperative GEMM range must end at the loaded left view's cols")
+                    (id, input)
+                case _: return CooperativeTileBinding.Rejected("cooperative two-slot pipeline requires a left panel load first")
+            val rhs = match kernel.stmts[1].kind:
+                case HirStmtKind.Let(id, type_, init):
+                    if not tile_local_binding(symbols, id, false) or
+                            not is_nominal(symbols, type_, TILE_VIEW_OWNER, "ProcessingTileLoadedF16"):
+                        return CooperativeTileBinding.Rejected("cooperative panel loads require typed binary16 temporaries")
+                    val input = match tile_panel_load(init, false, tile, k, step, function_, symbols):
+                        case Some(symbol): symbol
+                        case None: return CooperativeTileBinding.Rejected("cooperative right panel must load the checked K interval and tile column with zero pad")
+                    (id, input)
+                case _: return CooperativeTileBinding.Rejected("cooperative two-slot pipeline requires a right panel load second")
+            match kernel.stmts[2].kind:
+                case HirStmtKind.Assign(target, None, expr):
+                    val args = match tile_checked_method(expr, acc, "ProcessingTileF32Accumulator", "mma_cpu",
+                            ["left", "right"], symbols):
+                        case Some(ordered): ordered
+                        case None: return CooperativeTileBinding.Rejected("cooperative pipeline requires the canonical ready ordered MMA")
+                    if reference_symbol(target).id != acc.id or reference_symbol(args[0].value).id != lhs.0.id or
+                            reference_symbol(args[1].value).id != rhs.0.id:
+                        return CooperativeTileBinding.Rejected("cooperative MMA must update the same accumulator from the two loaded panels in order")
+                case _: return CooperativeTileBinding.Rejected("cooperative pipeline must update the accumulator unconditionally")
+            bind_exact_two_slot_store(function_, symbols, tile, acc, lhs.1, rhs.1, final_store,
+                domain, range[2], rows, cols, step)
+        case _: CooperativeTileBinding.Rejected("cooperative two-slot body requires one pipeline loop")
+
+fn params_type(function_: HirFunction, id: SymbolId, span: Span) -> HirType:
+    for parameter in function_.params:
+        if parameter.symbol.id == id.id: return parameter.type_
+    HirType(kind: HirTypeKind.Unit, span: span)
+
+fn bind_exact_two_slot_store(function_: HirFunction, symbols: SymbolTable, tile: SymbolId, acc: SymbolId,
+        left: SymbolId, right: SymbolId, store: HirExpr, domain: [HirCallArg], step_arg: HirCallArg,
+        rows: i64, cols: i64, step: i64) -> CooperativeTileBinding:
+    val args = match store.kind:
+        case HirExprKind.Call(callee, actual, type_args):
+            val store_id = reference_symbol(callee)
+            if type_args.len() != 0 or (not is_declaration(symbols, store_id, TILE_CALL_OWNER, "store_region_ready") and
+                    not is_declaration(symbols, store_id, TILE_CALL_OWNER, "store_region_ready_cpu")):
+                return CooperativeTileBinding.Rejected("cooperative two-slot body requires the canonical scoped TileStore")
+            match tile_formal_arguments(actual, ["ready", "destination", "fragment", "region"], []):
+                case Some(ordered): ordered
+                case None: return CooperativeTileBinding.Rejected("cooperative two-slot store requires explicit ready, destination, fragment and region")
+        case _: return CooperativeTileBinding.Rejected("cooperative two-slot body requires the canonical scoped TileStore")
+    if not parameter_is_nominal(function_, symbols, reference_symbol(args[0].value), TILE_READY_OWNER, "ProcessingReadyOperationsV1") or
+            not parameter_is_nominal(function_, symbols, reference_symbol(args[1].value), TILE_VIEW_OWNER, "ProcessingTileF32OutputView") or
+            reference_symbol(args[3].value).id != tile.id:
+        return CooperativeTileBinding.Rejected("cooperative two-slot store must use its scoped ready owner, read-only destination and exact bound region")
+    val relu = reference_symbol(args[2].value).id != acc.id
+    if relu and tile_checked_method(args[2].value, acc, "ProcessingTileF32Accumulator", "relu_cpu", [], symbols).is_none():
+        return CooperativeTileBinding.Rejected("cooperative two-slot store requires the same ready accumulator or its canonical ReLU")
+    val selected = symbols.lookup_or_invalid(":processing:tile:two-slot-store")
+    val canonical = symbols.lookup_or_invalid("gemm_store_region_two_slot_ready")
+    val target = if selected.is_valid(): selected
+        elif is_declaration(symbols, canonical, TILE_CALL_OWNER, "gemm_store_region_two_slot_ready"): canonical
+        else: symbols.lookup_or_invalid("gemm_store_region_two_slot_ready_cpu")
+    if not is_declaration(symbols, target, TILE_CALL_OWNER, "gemm_store_region_two_slot_ready") and
+            not is_declaration(symbols, target, TILE_CALL_OWNER, "gemm_store_region_two_slot_ready_cpu"):
+        return CooperativeTileBinding.Rejected("cooperative two-slot body requires the canonical prepared TileStore implementation")
+    match symbols.get_symbol_raw(target.id):
+        case Some(info):
+            if info.kind != SymbolKind.Function:
+                return CooperativeTileBinding.Rejected("cooperative two-slot prepared TileStore must resolve to a function")
+        case None: return CooperativeTileBinding.Rejected("cooperative two-slot prepared TileStore declaration is unavailable")
+    val target_type = match symbols.get_symbol_type_raw(target.id):
+        case Some(type_): type_
+        case None: return CooperativeTileBinding.Rejected("cooperative two-slot prepared TileStore signature is unavailable")
+    match target_type.kind:
+        case HirTypeKind.Function(params, result, _):
+            if params.len() != 9 or not is_processing_ticket_result(symbols, result) or
+                    not is_nominal(symbols, params[0], TILE_READY_OWNER, "ProcessingReadyOperationsV1") or
+                    not is_nominal(symbols, params[1], TILE_VIEW_OWNER, "ProcessingTileF16View") or
+                    not is_nominal(symbols, params[2], TILE_VIEW_OWNER, "ProcessingTileF16View") or
+                    not is_nominal(symbols, params[3], TILE_VIEW_OWNER, "ProcessingTileF32OutputView") or
+                    not is_nominal(symbols, params[4], TILE_VIEW_OWNER, "ProcessingTileOutputRegion") or
+                    params[5].kind != HirTypeKind.Bool or params[6].kind != HirTypeKind.Int(64, true) or
+                    params[7].kind != HirTypeKind.Int(64, true) or params[8].kind != HirTypeKind.Int(64, true):
+                return CooperativeTileBinding.Rejected("cooperative two-slot prepared TileStore signature is incompatible")
+        case _: return CooperativeTileBinding.Rejected("cooperative two-slot prepared TileStore signature is incompatible")
+    val callee = tile_typed_expression(HirExprKind.Var(target), target_type)
+    val left_type = params_type(function_, left, store.span)
+    val right_type = params_type(function_, right, store.span)
+    val left_arg = HirCallArg(has_name: false, name: "",
+        value: tile_typed_expression(HirExprKind.Var(left), left_type), span: store.span)
+    val right_arg = HirCallArg(has_name: false, name: "",
+        value: tile_typed_expression(HirExprKind.Var(right), right_type), span: store.span)
+    val lower = [args[0], left_arg, right_arg, args[1], domain[0],
+        tile_default_arg(HirExprKind.BoolLit(relu), store.span), domain[1], domain[2], step_arg]
+    val invocation = HirExpr(kind: HirExprKind.Call(callee, lower, []),
+        has_type_: true, type_: function_.return_type, span: store.span)
+    CooperativeTileBinding.Gemm(BoundCooperativeTileGemm(tile: tile, output: reference_symbol(domain[0].value),
+        left: left, right: right, tile_rows: rows, tile_cols: cols, inner_step: step, relu: relu, invocation: invocation))
+
+fn bind_gemm(function_: HirFunction, symbols: SymbolTable, tile: SymbolId,
+             domain: SymbolId, domain_actual: [HirCallArg], body: HirBlock,
+             arity_ids: [i64], arity_rows: [text]) -> CooperativeTileBinding:
+    val contract_error = cooperative_contract_error(function_, body)
+    if contract_error != "":
+        return CooperativeTileBinding.Rejected(contract_error)
+    if not is_processing_ticket_result(symbols, function_.return_type):
+        return CooperativeTileBinding.Rejected("cooperative tile GEMM must return Result<ProcessingTicket, text>")
+    val domain_defaults = if domain_actual.len() < 3:
+        tile_declared_defaults(domain, arity_ids, arity_rows, function_.body.span)
+    else: []
+    val domain_args = match tile_formal_arguments(domain_actual, ["output", "tile_rows", "tile_cols"],
+                                                   domain_defaults):
+        case Some(ordered): ordered
+        case None: return CooperativeTileBinding.Rejected("cooperative tiles require one output and unique tile extents")
+    val output = reference_symbol(domain_args[0].value)
+    if not parameter_is_nominal(function_, symbols, output, TILE_VIEW_OWNER, "ProcessingTileOutputRegion"):
+        return CooperativeTileBinding.Rejected("cooperative output must be a read-only output rectangle parameter")
+    val rows = positive_integer(domain_args[1].value)
+    val cols = positive_integer(domain_args[2].value)
+    if rows == 0 or cols == 0:
+        return CooperativeTileBinding.Rejected("cooperative tile extents must be positive integer literals")
+
+    if body.stmts.len() >= 2:
+        match body.stmts[1].kind:
+            case HirStmtKind.Expr(expression):
+                if cooperative_pipeline_error(expression, symbols).is_some():
+                    return bind_exact_two_slot_body(function_, symbols, tile, body, domain_args, rows, cols, expression)
+            case _: pass
+
+    val call = match cooperative_region_call(body, symbols):
+        case Some(expression): expression
+        case None:
+            return CooperativeTileBinding.Rejected("cooperative tile body must yield one region GEMM result")
+    match call.kind:
+        case HirExprKind.Call(callee, actual, type_args):
+            val target = reference_symbol(callee)
+            val direct = is_declaration(symbols, target, TILE_CALL_OWNER, "gemm_region")
+            val scoped = is_declaration(symbols, target, TILE_CALL_OWNER, "gemm_region_ready") or
+                is_declaration(symbols, target, TILE_CALL_OWNER, "gemm_region_two_slot_ready") or
+                is_declaration(symbols, target, TILE_CALL_OWNER, "gemm_region_two_slot_ready_cpu")
+            if not (direct or scoped) or type_args.len() != 0:
+                return CooperativeTileBinding.Rejected("cooperative tile body must call the canonical region GEMM")
+            val execution_formal = if scoped: "ready" else: "executor"
+            val defaults = if actual.len() < 8:
+                tile_declared_defaults(target, arity_ids, arity_rows, call.span)
+            else: []
+            val args = match tile_formal_arguments(actual, [execution_formal, "left", "right",
+                "output_region", "relu", "tile_rows", "tile_cols", "inner_step"], defaults):
+                case Some(ordered): ordered
+                case None: return CooperativeTileBinding.Rejected("cooperative region GEMM requires one executor, both operands and one output tile")
+            if not tile.is_valid() or reference_symbol(args[3].value).id != tile.id:
+                return CooperativeTileBinding.Rejected("cooperative region GEMM must consume the bound output tile")
+            val execution = reference_symbol(args[0].value)
+            val execution_owner = if scoped: TILE_READY_OWNER else: TILE_EXECUTOR_OWNER
+            val execution_type = if scoped: "ProcessingReadyOperationsV1" else: "ConfiguredSosixProcessingExecutor"
+            if not parameter_is_nominal(function_, symbols, execution, execution_owner, execution_type):
+                if scoped:
+                    return CooperativeTileBinding.Rejected("cooperative GEMM requires a read-only scoped SOSIX operations parameter")
+                return CooperativeTileBinding.Rejected("cooperative GEMM requires a configured SOSIX executor")
+            val left = reference_symbol(args[1].value)
+            val right = reference_symbol(args[2].value)
+            if not parameter_is_nominal(function_, symbols, left, TILE_VIEW_OWNER, "ProcessingTileF16View") or
+                not parameter_is_nominal(function_, symbols, right, TILE_VIEW_OWNER, "ProcessingTileF16View"):
+                return CooperativeTileBinding.Rejected("cooperative GEMM operands must be read-only binary16 views")
+            val relu = match args[4].value.kind:
+                case HirExprKind.BoolLit(enabled): enabled
+                case _: return CooperativeTileBinding.Rejected("cooperative GEMM ReLU must be a boolean literal")
+            val inner_step = positive_integer(args[7].value)
+            if positive_integer(args[5].value) != rows or positive_integer(args[6].value) != cols or inner_step == 0:
+                return CooperativeTileBinding.Rejected("cooperative GEMM tile sizes must agree with its output domain")
+            var lowered_args: [HirCallArg] = []
+            for i in 0..8:
+                if i == 3:
+                    lowered_args.push(domain_args[0])
+                else:
+                    lowered_args.push(args[i])
+            val invocation = HirExpr(kind: HirExprKind.Call(callee, lowered_args, []),
+                has_type_: true, type_: function_.return_type, span: call.span)
+            CooperativeTileBinding.Gemm(BoundCooperativeTileGemm(tile: tile, output: output, left: left, right: right,
+                tile_rows: rows, tile_cols: cols, inner_step: inner_step, relu: relu, invocation: invocation))
+        case _:
+            CooperativeTileBinding.Rejected("cooperative tile body must be one region GEMM call")
+
+pub fn bind_cooperative_tile_loop(function_: HirFunction, symbols: SymbolTable,
+        arity_ids: [i64] = [], arity_rows: [text] = []) -> CooperativeTileBinding:
+    """Bind only a resolved canonical domain, leaving every other loop alone."""
+    val expression = match single_expression(function_.body):
+        case Some(expr): expr
+        case None: return CooperativeTileBinding.Ordinary
+    match expression.kind:
+        case HirExprKind.For(tile, iterable, body, _):
+            match iterable.kind:
+                case HirExprKind.Call(callee, args, type_args):
+                    val domain = reference_symbol(callee)
+                    if not is_declaration(symbols, domain, TILE_DOMAIN_OWNER, "tiles"):
+                        return CooperativeTileBinding.Ordinary
+                    if type_args.len() != 0:
+                        return CooperativeTileBinding.Rejected("cooperative tiles declare no type arguments")
+                    bind_gemm(function_, symbols, tile, domain, args, body, arity_ids, arity_rows)
+                case _: CooperativeTileBinding.Ordinary
+        case _: CooperativeTileBinding.Ordinary
+
+export CooperativeTileBinding, BoundCooperativeTileGemm, bind_cooperative_tile_loop
+export cooperative_tile_schedule_diagnostic
+
+export CooperativeTilePipelineBinding, bind_cooperative_tile_pipeline, tile_resolves_pipeline

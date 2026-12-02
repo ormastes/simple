@@ -408,9 +408,21 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
     val runtime_compile_bundle = llvm_runtime_owner_compile_bundle_v1(runtime_owner,
         llvm_hosted_runtime_compile_bundle(effective_runtime_bundle, bootstrap_native_all, hosted_os, hosted_target, stage4_requested),
         bootstrap_native_all, coff_native_all)
+    # Lazy runtime members are qualified for ordinary native x64 MinGW executables.
+    # Provider and instrumentation links retain their established eager ownership.
+    val allow_mingw_archive = hosted_os == "windows" and hosted_arch == "x86_64" and
+        coff_flavor == "windows-gnu" and not hosted_plan.requires_cross and
+        runtime_owner_target.starts_with("x86_64-") and runtime_owner == "c" and
+        runtime_path == "" and bootstrap_native_all == "" and not stage4_requested and
+        not native_tool_strict_requested_v1() and not options.xray_thread_context_v1 and
+        not options.xray_startup_consumer_v1 and options.unit_init_symbols.len() == 0 and
+        options.unit_dynlibs.len() == 0 and options.retained_symbols.len() == 0 and
+        options.libraries.len() == 0 and options.library_paths.len() == 0 and
+        options.linker_flags.len() == 0 and (env_get("SIMPLE_LINK_OBJECTS") ?? "") == ""
+    val mingw_archive_application_objects: [text]? = if allow_mingw_archive: Some(user_objects) else: None
     val rt_result = compile_runtime_objects(verbose, options.opt_level, bootstrap_native_all == "", hosted_cc, stage4_requested, runtime_compile_bundle,
         llvm_runtime_owner_compile_owner_v1(runtime_owner, bootstrap_native_all, coff_native_all),
-        options.xray_thread_context_v1)
+        options.xray_thread_context_v1, mingw_archive_application_objects)
     if trace:
         print "[LLVM-LINK] compile_runtime_objects returned"
     val runtime_objects: [text] = match rt_result:
@@ -702,6 +714,9 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
         all_objects = all_objects.push(stage4_projection_capsule)
         runtime_provider_inputs = runtime_provider_inputs.push(stage4_projection_capsule)
     else:
+        val packed_mingw = allow_mingw_archive and runtime_objects.len() > 0 and
+            runtime_objects[runtime_objects.len() - 1].ends_with("_core_c_mingw.a")
+        if packed_mingw: all_objects = all_objects.push(entry_obj_path)
         var runtime_object_i = 0
         while runtime_object_i < runtime_objects.len():
             val runtime_object: text = runtime_objects[runtime_object_i]
@@ -718,7 +733,7 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
             all_objects, linked_native_all)
         runtime_provider_inputs = _llvm_append_link_input_if_present(
             runtime_provider_inputs, linked_native_all)
-        all_objects = all_objects.push(entry_obj_path)
+        if not packed_mingw: all_objects = all_objects.push(entry_obj_path)
     # External providers are intentionally not temporary runtime objects: do
     # not pass them to cleanup_runtime_objects or delete them after linking.
     # They remain caller-owned; dynamic providers stay in the dependency table

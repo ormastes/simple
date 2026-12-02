@@ -14,9 +14,10 @@
 use compiler.frontend.parser_types.{ParserFunction, Param, ParserTypeParam}
 use compiler.frontend.parser_types_expr.{Type, parser_type_kind_named_name, parser_type_kind_is_optional}
 use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
 use compiler.hir.hir_types.{SymbolId}
 use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg}
-use compiler.hir.hir_lowering.module_surface_types.{ModuleSurfaceCallable, ModuleSurfaceParam}
+use compiler.hir.hir_lowering.module_surface_types.{cooperative_tile_literal_defaults_separator_v1, ModuleSurfaceCallable, ModuleSurfaceParam}
 use compiler.hir.hir_lowering.types.HirLowering
 
 # Row spec per parameter: `?` prefix = has a default; `!` suffix = declared
@@ -114,12 +115,27 @@ impl HirLowering:
     me record_call_arity_row(symbol_id: i64, fn_: ParserFunction, is_instance_method: bool):
         if symbol_id < 0:
             return
-        self.upsert_call_arity_row(symbol_id, call_arity_row_for_function(fn_, is_instance_method))
+        val row = call_arity_row_for_function(fn_, is_instance_method)
+        if fn_.name == "ordered_query_rows_v1":
+            self.ordered_query_row_methods_v1[symbol_id] = is_instance_method and fn_.is_public and fn_.visibility == Visibility.Public and
+                not fn_.is_mutable and not fn_.is_async and not fn_.is_extern and fn_.type_params.len() == 0 and
+                fn_.has_return_type and row == "ordered_query_rows_v1|"
+        self.upsert_call_arity_row(symbol_id, row)
 
     me record_surface_call_arity_row(symbol_id: i64, callable: ModuleSurfaceCallable, is_instance_method: bool):
         if symbol_id < 0:
             return
-        self.upsert_call_arity_row(symbol_id, call_arity_row_for_surface_callable(callable, is_instance_method))
+        val row = call_arity_row_for_surface_callable(callable, is_instance_method)
+        if callable.name == "ordered_query_rows_v1":
+            self.ordered_query_row_methods_v1[symbol_id] = is_instance_method and callable.is_public and callable.visibility == Visibility.Public and
+                not callable.is_mutable and not callable.is_async and not callable.is_extern and callable.type_params.len() == 0 and
+                callable.has_return_type and row == "ordered_query_rows_v1|"
+        self.upsert_call_arity_row(symbol_id, row)
+
+    me record_surface_tile_call_arity_row(symbol_id: i64, callable: ModuleSurfaceCallable):
+        val row = call_arity_row_for_surface_callable(callable, false)
+        self.upsert_call_arity_row(symbol_id,
+            row + cooperative_tile_literal_defaults_separator_v1() + callable.cooperative_tile_literal_defaults_v1)
 
     me copy_call_arity_row(source_symbol_id: i64, target_symbol_id: i64):
         if source_symbol_id < 0 or target_symbol_id < 0:
@@ -167,7 +183,12 @@ impl HirLowering:
         if bar < 0:
             return
         val fn_name = row.substring(0, bar)
-        val param_text = row.substring(bar + 1, row.byte_len())
+        val metadata = if fn_name == "tiles" or fn_name == "gemm_region" or fn_name == "gemm_region_ready" or
+                fn_name == "gemm_region_two_slot_ready" or fn_name == "gemm_region_two_slot_ready_cpu":
+            row.index_of(cooperative_tile_literal_defaults_separator_v1())
+        else: -1
+        val param_end = if metadata >= 0: metadata else: row.byte_len()
+        val param_text = row.substring(bar + 1, param_end)
         val param_specs: [text] = if param_text == "": [] else: param_text.split(",")
         val total = param_specs.len()
         if args.len() > total:

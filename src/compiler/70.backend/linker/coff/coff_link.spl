@@ -23,6 +23,7 @@ use compiler.backend.linker.coff.pe_image_writer.{
     pe_validate_policy, pe_write_image_policy}
 use compiler.backend.linker.coff.archive_closure.{
     CoffArchiveMember, CoffArchiveClosure, coff_archive_closure_retained_aliases}
+use compiler.backend.linker.coff.coff_import.{CoffImportObject}
 use compiler.backend.linker.coff.pe_import_builder.{
     pe_build_amd64_imports, pe_build_arm64_imports, pe_build_i386_imports}
 use compiler.backend.linker.coff.pe_base_relocation.{
@@ -54,6 +55,7 @@ struct CoffResolvedAddress:
     absolute: bool
 
 struct _CoffImageLayout:
+    imports: [CoffImportObject]
     rvas: [[i64]]
     section_bases: {text: i64}
     section_indices: {text: i64}
@@ -354,6 +356,7 @@ fn _coff_gc_accepted(objects: [CoffObject], accepted: [[bool]],
                     work_si.push(child_si)
         val section = objects[cur_oi].sections[cur_si]
         for relocation in section.relocations:
+            if relocation.relocation_type == COFF_REL_AMD64_ABSOLUTE: continue
             val symbol_result = coff_symbol_at_table_index(
                 objects[cur_oi], relocation.symbol_index)
             if symbol_result.is_err(): return Err(symbol_result.unwrap_err())
@@ -455,11 +458,58 @@ fn _coff_common_alignment(size: i64) -> i64:
         alignment = alignment * 2
     alignment
 
+fn _coff_live_imports(objects: [CoffObject], accepted: [[bool]],
+        imports: [CoffImportObject], roots: [text], aliases: {text: text},
+        defined: {text: bool}, commons: {text: i64}, image_base_name: text
+        ) -> Result<[CoffImportObject], text>:
+    if imports.len() == 0: return Ok(imports)
+    # Match the global binding order in _coff_relocation_symbol_address_indexed:
+    # common, import, then defined or absolute. Only an unbound primary may
+    # resolve through its weak default and /ALTERNATENAME.
+    var is_import: {text: bool} = {}
+    for name in defined.keys(): is_import[name] = false
+    for object in objects:
+        for symbol in object.symbols:
+            if symbol.is_external() and symbol.is_absolute(): is_import[symbol.name] = false
+    for row in imports:
+        is_import[row.public_name] = true
+        is_import[row.iat_symbol()] = true
+    for name in commons.keys(): is_import[name] = false
+    if not defined.has(image_base_name): is_import[image_base_name] = false
+
+    var needed: {text: bool} = {}
+    for root in roots:
+        var name = root
+        if not is_import.has(name): name = coff_resolve_alternate_name(name, aliases)?
+        if is_import.has(name) and is_import[name]: needed[name] = true
+    var oi: i64 = 0
+    while oi < objects.len():
+        val object = objects[oi]
+        var si: i64 = 0
+        while si < object.sections.len():
+            if accepted[oi][si]:
+                for relocation in object.sections[si].relocations:
+                    if relocation.relocation_type == COFF_REL_AMD64_ABSOLUTE: continue
+                    val symbol = coff_symbol_at_table_index(object, relocation.symbol_index)?
+                    if not symbol.is_external() or symbol.is_absolute(): continue
+                    if symbol.is_defined() and accepted[oi][symbol.section_number - 1]: continue
+                    var name = symbol.name
+                    if not is_import.has(name):
+                        val fallback = coff_symbol_resolution_name(object, symbol)?
+                        name = coff_resolve_alternate_name(fallback, aliases)?
+                    if is_import.has(name) and is_import[name]: needed[name] = true
+            si = si + 1
+        oi = oi + 1
+    var live: [CoffImportObject] = []
+    for row in imports:
+        if needed.has(row.public_name) or needed.has(row.iat_symbol()): live.push(row)
+    Ok(live)
+
 fn _coff_layout_sections(objects: [CoffObject],
         section_alignment: i64, gc_sections: bool,
         icf_sections: bool, roots: [text],
         aliases: {text: text}, machine: i64,
-        import_code_count: i64) -> Result<_CoffImageLayout, text>:
+        selected_imports: [CoffImportObject]) -> Result<_CoffImageLayout, text>:
     var result: [[i64]] = []
     var accepted: [[bool]] = []
     for object in objects:
@@ -552,6 +602,15 @@ fn _coff_layout_sections(objects: [CoffObject],
 
     val defined = _coff_defined_symbols_from_accepted(objects, accepted)
     val common_sizes = _coff_common_symbol_sizes(objects, defined)
+    val image_base_name = _coff_decorate(machine, "__ImageBase")
+    var imports = selected_imports
+    if gc_sections:
+        imports = _coff_live_imports(objects, accepted, selected_imports, roots,
+            aliases, defined, common_sizes, image_base_name)?
+
+    var import_code_count: i64 = 0
+    for row in imports:
+        if row.is_code(): import_code_count = import_code_count + 1
 
     var group_names: [text] = []
     var group_seen: {text: bool} = {}
@@ -740,11 +799,10 @@ fn _coff_layout_sections(objects: [CoffObject],
 
     # lld-link synthesizes __ImageBase (RVA 0, the image's own load address);
     # MSVC CRT objects reference it. It occupies no common storage.
-    val image_base_name = _coff_decorate(machine, "__ImageBase")
     if not defined.has(image_base_name): common_symbols[image_base_name] = 0
     if common_size == 0: common_base_rva = next_rva
     if import_thunk_rva == 0: import_thunk_rva = next_rva
-    Ok(_CoffImageLayout(rvas: result, section_bases: section_bases,
+    Ok(_CoffImageLayout(imports: imports, rvas: result, section_bases: section_bases,
         section_indices: section_indices, import_thunk_rva: import_thunk_rva,
         common_layout: CoffCommonLayout(virtual_address: common_base_rva,
             size: common_size, symbol_rvas: common_symbols),
@@ -1564,6 +1622,7 @@ fn _coff_validate_symbols(objects: [CoffObject], rvas: [[i64]],
             while si < object.sections.len():
                 if si < rvas[oi].len() and rvas[oi][si] > 0:
                     for relocation in object.sections[si].relocations:
+                        if relocation.relocation_type == COFF_REL_AMD64_ABSOLUTE: continue
                         live_relocated_syms[relocation.symbol_index] = true
                 si = si + 1
         elif weak_primaries.len() > 0:
@@ -2103,12 +2162,9 @@ fn _coff_link_retained(request: CoffLinkRequest,
             gc_roots = gc_roots.push(auto_root)
     elif not gc_roots.contains(request.entry):
         gc_roots = gc_roots.push(request.entry)
-    var import_code_count: i64 = 0
-    for import_object in selected.imports:
-        if import_object.is_code(): import_code_count = import_code_count + 1
     val layout_result = _coff_layout_sections(
         objects, policy.section_alignment, gc_sections, icf_sections,
-        gc_roots, aliases, machine, import_code_count)
+        gc_roots, aliases, machine, selected.imports)
     if layout_result.is_err(): return Err(layout_result.unwrap_err())
     val layout = layout_result.unwrap()
     val rvas = layout.rvas
@@ -2117,11 +2173,11 @@ fn _coff_link_retained(request: CoffLinkRequest,
     val import_thunk_rva = layout.import_thunk_rva
     val import_idata_rva = import_base_rva
     val import_result = if machine == COFF_MACHINE_ARM64:
-        pe_build_arm64_imports(selected.imports, import_thunk_rva, import_idata_rva)
+        pe_build_arm64_imports(layout.imports, import_thunk_rva, import_idata_rva)
     elif machine == COFF_MACHINE_I386:
-        pe_build_i386_imports(selected.imports, import_thunk_rva, import_idata_rva, image_base)
+        pe_build_i386_imports(layout.imports, import_thunk_rva, import_idata_rva, image_base)
     else:
-        pe_build_amd64_imports(selected.imports, import_thunk_rva, import_idata_rva)
+        pe_build_amd64_imports(layout.imports, import_thunk_rva, import_idata_rva)
     if import_result.is_err(): return Err(import_result.unwrap_err())
     val import_image = import_result.unwrap()
     val symbols_valid = _coff_validate_symbols(objects, rvas,

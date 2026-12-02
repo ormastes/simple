@@ -3,6 +3,7 @@ use std.nogc_sync_mut.composition.environment_variants.contracts_v1.*
 use std.nogc_sync_mut.composition.environment_variants.admission.*
 use std.nogc_sync_mut.composition.environment_variants.policy.*
 use std.nogc_sync_mut.composition.environment_variants.catalog_v1.*
+use std.nogc_sync_mut.composition.environment_variants.catalog_identity_v1.{environment_vulkan_device_identity_v1, environment_selected_vulkan_snapshot_identity_v1}
 
 fn d(value: u64) -> EnvironmentDigest256V1:
     EnvironmentDigest256V1(w0: value, w1: 0u64, w2: 0u64, w3: 0u64)
@@ -133,3 +134,109 @@ describe "Environment variant catalog V1":
             d(0u64), 0u16, 0u64, 0u16, features(2u32))
         expect(selected.selected_index).to_equal(-1)
         expect(selected.rejections.len()).to_equal(0)
+
+    it "joins the registered route to exactly one selected device with independent capability evidence":
+        var root = descriptor(10u64, 11u64, 0u32, 10u64)
+        root.required_device_api = ENV_GPU_API_VULKAN_V1
+        root.minimum_device_api_version = 0x00402000u32
+        root.required_device_features = EnvironmentArenaRangeV1(offset: 3u32, count: 1u32)
+        root.required_memory_domain_bits = 2u64
+        root.minimum_device_buffer_bytes = 4096u64
+        root.minimum_workgroup_invocations = 128u32
+        root.minimum_queue_family_count = 2u32
+        val variants = catalog([root])
+        var current = snapshot()
+        current.gpu_devices.count = 2u32
+        val feature_words = [1u64, 1u64, 1u64, 8u64]
+        val driver_uuid = "ffeeddccbbaa99887766554433221100"
+        val chosen_digest = environment_vulkan_device_identity_v1(
+            "00112233445566778899aabbccddeeff", driver_uuid).unwrap()
+        val other_digest = environment_vulkan_device_identity_v1(
+            "00112233445566778899aabbccddee01", driver_uuid).unwrap()
+        val chosen = EnvironmentGpuDeviceV1(
+            device_identity: chosen_digest, api_id: ENV_GPU_API_VULKAN_V1, api_version: 0x00403005u32,
+            enabled_feature_words: EnvironmentArenaRangeV1(offset: 3u32, count: 1u32),
+            memory_domain_bits: 2u64, max_buffer_bytes: 4096u64,
+            max_workgroup_invocations: 128u32, queue_family_count: 2u32)
+        val other = EnvironmentGpuDeviceV1(
+            device_identity: other_digest, api_id: ENV_GPU_API_VULKAN_V1, api_version: 0x00403005u32,
+            enabled_feature_words: EnvironmentArenaRangeV1(offset: 3u32, count: 1u32),
+            memory_domain_bits: 0u64, max_buffer_bytes: 4096u64,
+            max_workgroup_invocations: 128u32, queue_family_count: 2u32)
+        val devices = [chosen, other]
+        val selection = environment_variant_catalog_select_v1(
+            variants, current, d(10u64), feature_words, devices, ENV_POLICY_REQUIRE_V1,
+            d(11u64), ENV_ARCH_X86_64_V1, 0u64, 0u16, features(2u32))
+        expect(selection.selected_index).to_equal(0)
+        var facts = EnvironmentSelectedGpuDeviceFactsV1(
+            device_identity: chosen_digest, api_id: ENV_GPU_API_VULKAN_V1, usable_api_version: 0x00402000u32,
+            max_workgroup_invocations: 128u32, compute_queue_family_index: 1u32,
+            queue_family_count: Some(2u32), max_buffer_bytes: Some(4096u64),
+            enabled_feature_words: Some([8u64]), usable_memory_domain_bits: Some(2u64))
+        val joined = environment_variant_catalog_match_selected_gpu_v1(
+            variants, selection, d(20u64), d(22u64), current, feature_words, devices, facts)
+        match joined:
+            case Ok(matched): expect(matched.device_identity).to_equal(chosen_digest)
+            case Err(_): assert(false)
+        expect(environment_variant_catalog_match_selected_gpu_v1(
+            variants, selection, d(20u64), d(999u64), current, feature_words, devices, facts))
+            .to_equal(Err(EnvironmentSelectedGpuJoinErrorV1.UnregisteredRoute))
+        expect(environment_variant_catalog_match_selected_gpu_v1(
+            variants, selection, d(20u64), d(22u64), current, feature_words, [chosen, chosen], facts))
+            .to_equal(Err(EnvironmentSelectedGpuJoinErrorV1.AmbiguousDevice))
+        facts.device_identity = d(92u64)
+        expect(environment_variant_catalog_match_selected_gpu_v1(
+            variants, selection, d(20u64), d(22u64), current, feature_words, devices, facts))
+            .to_equal(Err(EnvironmentSelectedGpuJoinErrorV1.NoExactDevice))
+        facts.device_identity = other_digest
+        expect(environment_variant_catalog_match_selected_gpu_v1(
+            variants, selection, d(20u64), d(22u64), current, feature_words, devices, facts))
+            .to_equal(Err(EnvironmentSelectedGpuJoinErrorV1.RequirementsUnmet))
+        facts.device_identity = chosen_digest
+        facts.enabled_feature_words = None
+        expect(environment_variant_catalog_match_selected_gpu_v1(
+            variants, selection, d(20u64), d(22u64), current, feature_words, devices, facts))
+            .to_equal(Err(EnvironmentSelectedGpuJoinErrorV1.RequirementsUnmet))
+        facts.enabled_feature_words = Some([8u64])
+        facts.usable_memory_domain_bits = None
+        expect(environment_variant_catalog_match_selected_gpu_v1(
+            variants, selection, d(20u64), d(22u64), current, feature_words, devices, facts))
+            .to_equal(Err(EnvironmentSelectedGpuJoinErrorV1.RequirementsUnmet))
+        facts.usable_memory_domain_bits = Some(2u64)
+        facts.compute_queue_family_index = 2u32
+        expect(environment_variant_catalog_match_selected_gpu_v1(
+            variants, selection, d(20u64), d(22u64), current, feature_words, devices, facts))
+            .to_equal(Err(EnvironmentSelectedGpuJoinErrorV1.RequirementsUnmet))
+        facts.compute_queue_family_index = 1u32
+        facts.queue_family_count = Some(3u32)
+        expect(environment_variant_catalog_match_selected_gpu_v1(
+            variants, selection, d(20u64), d(22u64), current, feature_words, devices, facts))
+            .to_equal(Err(EnvironmentSelectedGpuJoinErrorV1.RequirementsUnmet))
+        facts.queue_family_count = Some(2u32)
+        facts.max_buffer_bytes = Some(4095u64)
+        expect(environment_variant_catalog_match_selected_gpu_v1(
+            variants, selection, d(20u64), d(22u64), current, feature_words, devices, facts))
+            .to_equal(Err(EnvironmentSelectedGpuJoinErrorV1.RequirementsUnmet))
+
+    it "commits the exact Vulkan row, provider generation and feature arena to a new snapshot identity":
+        val base = snapshot()
+        val words = [1u64, 1u64, 1u64]
+        var row = EnvironmentGpuDeviceV1(
+            device_identity: d(90u64), api_id: ENV_GPU_API_VULKAN_V1, api_version: 0x00402000u32,
+            enabled_feature_words: EnvironmentArenaRangeV1(offset: 0u32, count: 0u32),
+            memory_domain_bits: 0u64, max_buffer_bytes: 4096u64,
+            max_workgroup_invocations: 128u32, queue_family_count: 2u32)
+        val identity = environment_selected_vulkan_snapshot_identity_v1(base, 3u64, 7, 1u32, words, row)
+        expect(identity).to_equal(EnvironmentDigest256V1(
+            w0: 0x3ea99fd6e3ad59b0u64, w1: 0x6a4ed218baa283ccu64, w2: 0x417aa9f5f055bb2au64, w3: 0x0e9d4060befd23e2u64))
+        expect(environment_selected_vulkan_snapshot_identity_v1(
+            base, 4u64, 7, 1u32, words, row) == identity).to_equal(false)
+        expect(environment_selected_vulkan_snapshot_identity_v1(
+            base, 3u64, 8, 1u32, words, row) == identity).to_equal(false)
+        expect(environment_selected_vulkan_snapshot_identity_v1(
+            base, 3u64, 7, 0u32, words, row) == identity).to_equal(false)
+        expect(environment_selected_vulkan_snapshot_identity_v1(
+            base, 3u64, 7, 1u32, [1u64, 1u64, 0u64], row) == identity).to_equal(false)
+        row.max_buffer_bytes = 8192u64
+        expect(environment_selected_vulkan_snapshot_identity_v1(
+            base, 3u64, 7, 1u32, words, row) == identity).to_equal(false)

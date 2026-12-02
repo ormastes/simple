@@ -1,0 +1,88 @@
+"""Pass actual Simple-generated Tile lifecycle packets to typed native callbacks."""
+
+use std.gc_async_mut.processing.tile_aot_executor_wire_v1.{
+    TILE_AOT_PREPARE_BYTES_V1, TILE_AOT_LIFECYCLE_RESULT_BYTES_V1, TILE_AOT_LEGACY_STREAM_V1,
+    TileAotLifecycleResultV1, tile_aot_write_executor_prepare_v1, tile_aot_write_submit_route_v1,
+    tile_aot_init_lifecycle_result_v1, tile_aot_read_lifecycle_result_v1, tile_aot_read_prepared_submit_result_v1
+}
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_write_i64}
+
+extern fn rt_fixture_tile_executor_prepare_address(mode: i64) -> i64
+extern fn rt_fixture_tile_executor_retire_address() -> i64
+extern fn rt_fixture_tile_executor_submit_address() -> i64
+extern fn rt_fixture_tile_executor_submit_route_matches(request: i64) -> i64
+extern fn spl_wffi_tile_aot_executor_prepare_v1(symbol: i64, prepare: i64, result: i64) -> i64
+extern fn spl_wffi_tile_aot_executor_retire_v1(symbol: i64, context: i64, stream: i64, result: i64) -> i64
+extern fn spl_wffi_cutlass_gemm_submit_v1(symbol: i64, gemm: i64, request: i64, result: i64) -> i64
+
+fn retire(symbol: i64, context: i64, result: i64) -> TileAotLifecycleResultV1:
+    tile_aot_init_lifecycle_result_v1(result)
+    val status = spl_wffi_tile_aot_executor_retire_v1(symbol, context, TILE_AOT_LEGACY_STREAM_V1, result)
+    tile_aot_read_lifecycle_result_v1(result, status)
+
+fn submit(symbol: i64, gemm: i64, request: i64, result: i64) -> TileAotLifecycleResultV1:
+    tile_aot_init_lifecycle_result_v1(result)
+    val status = spl_wffi_cutlass_gemm_submit_v1(symbol, gemm, request, result)
+    tile_aot_read_prepared_submit_result_v1(result, status)
+
+fn main() -> i32:
+    val bytes = TILE_AOT_PREPARE_BYTES_V1 + TILE_AOT_LIFECYCLE_RESULT_BYTES_V1 + 72
+    val record = raw_alloc(bytes)
+    if record <= 0:
+        return 1
+    val result = record + TILE_AOT_PREPARE_BYTES_V1
+    val context: i64 = 0x1234567890123456
+    val plain = rt_fixture_tile_executor_prepare_address(1)
+    val relu = rt_fixture_tile_executor_prepare_address(2)
+    if plain <= 0 or relu <= 0 or plain == relu:
+        return 2
+    tile_aot_write_executor_prepare_v1(record, 47, 65539, 131071, false, context)
+    tile_aot_init_lifecycle_result_v1(result)
+    val plain_status = spl_wffi_tile_aot_executor_prepare_v1(plain, record, result)
+    if tile_aot_read_lifecycle_result_v1(result, plain_status) != TileAotLifecycleResultV1.Ready:
+        return 3
+    tile_aot_write_executor_prepare_v1(record, 61, 8195, 262147, true, context)
+    tile_aot_init_lifecycle_result_v1(result)
+    val relu_status = spl_wffi_tile_aot_executor_prepare_v1(relu, record, result)
+    if tile_aot_read_lifecycle_result_v1(result, relu_status) != TileAotLifecycleResultV1.Refused:
+        return 4
+    tile_aot_write_submit_route_v1(record, context)
+    if rt_fixture_tile_executor_submit_route_matches(record) != 1:
+        return 5
+    val retire_address = rt_fixture_tile_executor_retire_address()
+    if retire_address <= 0:
+        return 6
+    if retire(retire_address, context, result) != TileAotLifecycleResultV1.Ready:
+        return 7
+    if retire(retire_address, context, result) != TileAotLifecycleResultV1.Unknown:
+        return 8
+    if retire(retire_address, context, result) != TileAotLifecycleResultV1.Unknown:
+        return 9
+    if retire(retire_address, context, result) != TileAotLifecycleResultV1.Unknown:
+        return 10
+    if retire(retire_address, context, result) != TileAotLifecycleResultV1.Unknown:
+        return 11
+    val submit_address = rt_fixture_tile_executor_submit_address()
+    if submit_address <= 0:
+        return 12
+    val gemm = result + TILE_AOT_LIFECYCLE_RESULT_BYTES_V1
+    raw_write_i64(gemm, 0, (1i64 << 32) + 72)
+    if submit(submit_address, gemm, record, result) != TileAotLifecycleResultV1.Ready:
+        return 13
+    if submit(submit_address, gemm, record, result) != TileAotLifecycleResultV1.Refused:
+        return 14
+    if submit(submit_address, gemm, record, result) != TileAotLifecycleResultV1.Unknown:
+        return 15
+    if submit(submit_address, gemm, record, result) != TileAotLifecycleResultV1.Unknown:
+        return 16
+    if submit(submit_address, gemm, record, result) != TileAotLifecycleResultV1.Unknown:
+        return 17
+    # A refusal contradicted by enqueue is not evidence that the buffers are safe.
+    if submit(submit_address, gemm, record, result) != TileAotLifecycleResultV1.Unknown:
+        return 18
+    # An OK status without evidence of enqueue cannot certify success.
+    if submit(submit_address, gemm, record, result) != TileAotLifecycleResultV1.Unknown:
+        return 19
+    raw_free(record, bytes)
+    print("PASS Simple signed Tile prepare, submit, and retire reply controls")
+    0

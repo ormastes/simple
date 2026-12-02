@@ -1,0 +1,73 @@
+"""Pass the resolved pre-expansion archive of the focused binary64 Join Ready fixture."""
+use compiler.driver.processing_query_expansion.{expand_processing_query_module}
+use compiler.hir.hir_codec.{hir_module_decode, hir_module_encode}
+use compiler.hir.hir_definitions.{HirExprKind, HirStmtKind}
+use compiler.hir.hir_types.{HirModule, HirTypeKind}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
+
+fn check_f64_join(module: HirModule, name: text) -> bool:
+    val target = module.symbols.lookup(":processing:f64-query:join-submit")
+    if not target.?: return false
+    for function in module.functions.values():
+        if function.name != name: continue
+        match function.body.value.kind:
+            case HirExprKind.Block(block):
+                if block.stmts.len() != 8: return false
+                for i in 6..8:
+                    match block.stmts[i].kind:
+                        case HirStmtKind.Let(_, _, value):
+                            match value.kind:
+                                case HirExprKind.Call(_, args, _):
+                                    if args.len() != 1: return false
+                                case _: return false
+                            match value.type_.kind:
+                                case HirTypeKind.Array(key, _):
+                                    match key.kind:
+                                        case HirTypeKind.Optional(scalar):
+                                            match scalar.kind:
+                                                case HirTypeKind.Float(64): pass
+                                                case _: return false
+                                        case _: return false
+                                case _: return false
+                        case _: return false
+                match block.value.kind:
+                    case HirExprKind.Call(callee, operands, generics):
+                        if operands.len() != 8 or generics.len() != 2: return false
+                        match callee.kind:
+                            case HirExprKind.Var(id): return id.id == target.unwrap().id
+                            case _: return false
+                    case _: return false
+            case _: return false
+    false
+
+fn check_u32_prepared_call(module: HirModule) -> bool:
+    for function in module.functions.values():
+        if function.name != "submit_codes": continue
+        match function.body.value.kind:
+            case HirExprKind.Call(callee, args, _):
+                if args.len() != 7: return false
+                val symbol_id = match callee.kind:
+                    case HirExprKind.Var(id) | HirExprKind.NamedVar(id, _): id
+                    case _: return false
+                val resolved = module.symbols.get_symbol(Some(symbol_id))
+                if not resolved.? or not resolved.unwrap().defining_module.?: return false
+                val symbol = resolved.unwrap()
+                val owner = symbol.defining_module.unwrap()
+                val name = "processing_submit_u32_join_by_ready"
+                return (owner == "std.gc_async_mut.processing.dataframe_u32_join" or
+                    owner == "lib.gc_async_mut.processing.dataframe_u32_join") and
+                    (symbol.name == name or symbol.name == owner + "." + name)
+            case _: return false
+    false
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.len() < 1: return 1
+    val source = hir_module_decode(file_read_text(args[args.len()-1])).unwrap()
+    val expanded = expand_processing_query_module(source).unwrap().unwrap()
+    val archive = hir_module_decode(hir_module_encode(expanded)).unwrap()
+    if not check_u32_prepared_call(source) or not check_u32_prepared_call(archive): return 2
+    if not check_f64_join(archive, "submit_prices"): return 3
+    print("PASS binary64 Join authenticates both keys and keeps prepared U32 Join across the HIR archive")
+    0

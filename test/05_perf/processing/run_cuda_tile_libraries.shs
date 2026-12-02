@@ -8,23 +8,31 @@ uuid=${SIMPLE_TILE_PERF_DEVICE_UUID:-}
 cutlass=${SIMPLE_TILE_PERF_CUTLASS_AOT:-}
 tilelang=${SIMPLE_TILE_PERF_TILELANG_AOT:-}
 cute=${SIMPLE_TILE_PERF_CUTE_AOT:-}
+cute_tensorop=
 simple_cublas=${SIMPLE_TILE_PERF_SIMPLE_CUBLAS_AOT:-}
+prepared_profile=
+prepared_sha=
 lock=${SIMPLE_TILE_PERF_DEVICE_LOCK:-/tmp/simple-processing-device-qualification.lock}
 context=${SIMPLE_TILE_PERF_CONTEXT:-isolated}
 mode=benchmark
 quick=false
+relu=false
 while [ "$#" -gt 0 ]; do
     case $1 in
         --output-dir) test "$#" -ge 2 || exit 64; output=$2; shift ;;
         --uuid) test "$#" -ge 2 || exit 64; uuid=$2; shift ;;
         --cutlass-aot) test "$#" -ge 2 || exit 64; cutlass=$2; shift ;;
         --tilelang-aot) test "$#" -ge 2 || exit 64; tilelang=$2; shift ;;
+        --cute-tensorop-cubin) test "$#" -ge 2 || exit 64; cute_tensorop=$2; shift ;;
         --cute-aot) test "$#" -ge 2 || exit 64; cute=$2; shift ;;
         --simple-cublas-aot) test "$#" -ge 2 || exit 64; simple_cublas=$2; shift ;;
+        --simple-cublas-profile) test "$#" -ge 2 || exit 64; prepared_profile=$2; shift ;;
+        --simple-cublas-sha256) test "$#" -ge 2 || exit 64; prepared_sha=$2; shift ;;
         --context-only) mode=context ;;
         --host-only) mode=host ;;
         --primary-context) context=primary ;;
         --quick) quick=true ;;
+        --relu) relu=true ;;
         *) echo "unknown CUDA Tile benchmark option: $1" >&2; exit 64 ;;
     esac
     shift
@@ -33,6 +41,28 @@ case $context in
     isolated|primary) ;;
     *) echo "invalid CUDA context mode: $context" >&2; exit 64 ;;
 esac
+case "$prepared_profile" in
+    "") test -z "$prepared_sha" || exit 64 ;;
+    gb10-odd-plain-lt|gb10-odd-256-plain-lt|gb10-measured-plain-lt|gb10-candidate-1024-cutlass|gb10-candidate-512-tma-1024-cutlass|gb10-candidate-512-tma-1024-cutlass-stage2|gb10-candidate-512-tma-relu-1024-cutlass-stage2|gb10-candidate-ordered-ragged-512-tma-relu-1024-cutlass-stage2|gb10-candidate-512-tma-relu-1024-cutlass-relu-stage2|gb10-candidate-ordered-ragged-512-1024-fused-stage2|gb10-candidate-ordered-ragged-256-512-1024-fused-stage2|gb10-candidate-ordered-ragged-128-256-512-1024-fused-stage2)
+        if [ -z "$simple_cublas" ] || [ "$mode" = context ] || [ "$quick" = true ] ||
+            ! printf '%s\n' "$prepared_sha" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "tuned prepared CUDA profiles require a full comparison and an exact child SHA-256" >&2
+            exit 64
+        fi
+        ;;
+    *) echo "unknown prepared CUDA profile: $prepared_profile" >&2; exit 64 ;;
+esac
+if [ "$relu" = true ]; then
+    case "$mode:$prepared_profile" in
+        context:*) exit 64 ;;
+        *:|*:gb10-candidate-512-tma-relu-1024-cutlass-stage2|*:gb10-candidate-ordered-ragged-512-tma-relu-1024-cutlass-stage2|*:gb10-candidate-512-tma-relu-1024-cutlass-relu-stage2|*:gb10-candidate-ordered-ragged-512-1024-fused-stage2|*:gb10-candidate-ordered-ragged-256-512-1024-fused-stage2|*:gb10-candidate-ordered-ragged-128-256-512-1024-fused-stage2) ;;
+        *) echo "fused comparison requires a fused prepared profile when witnessing a child" >&2; exit 64 ;;
+    esac
+fi
+if [ -n "$cute_tensorop" ] && { [ "$quick" = true ] || [ "$mode" = context ]; }; then
+    echo "CuTe TensorOp requires the matched full 1024³ comparison" >&2
+    exit 64
+fi
 if [ -z "$output" ]; then
     output=$(mktemp -d "${TMPDIR:-/tmp}/simple-cuda-tile-libraries.XXXXXX")
 else
@@ -60,7 +90,7 @@ record_image() {
         echo "CUDA Tile $2 artifact is unavailable: $image" >&2
         return 1
     fi
-    retained=$(mktemp "$output/$2-XXXXXX.so")
+    retained=$(mktemp "$output/$2-XXXXXX.${3:-so}")
     cp --reflink=auto -- "$image" "$retained"
     chmod a-w "$retained"
     printf '%s\n' "$image" >"$output/$2.source-path"
@@ -70,7 +100,33 @@ record_image() {
 if [ -n "$cutlass" ]; then cutlass=$(record_image "$cutlass" cutlass); fi
 if [ -n "$tilelang" ]; then tilelang=$(record_image "$tilelang" tilelang); fi
 if [ -n "$cute" ]; then cute=$(record_image "$cute" cute); fi
+if [ -n "$cute_tensorop" ]; then
+    cute_tensorop=$(record_image "$cute_tensorop" cute-tensorop cubin)
+    expected=a7b5748c6dfa9bc6a5460ff8e82c368acd18f697e515d38c5afa5f7b3be8bf00
+    if [ "$relu" = true ]; then
+        expected=50efd4d89cbe8ee149a271f39c9ee47f5555700055aa2ea677182db6c397029b
+    fi
+    if [ "$(cut -d ' ' -f 1 "$output/cute-tensorop.sha256")" != "$expected" ]; then
+        printf 'stage: artifact-identity\nexit: 65\n' >"$output/outcome.sdn"
+        echo "CuTe TensorOp image does not match this operation's pinned SM121 image" >&2
+        exit 65
+    fi
+fi
 if [ -n "$simple_cublas" ]; then simple_cublas=$(record_image "$simple_cublas" simple-cublas); fi
+if [ -n "$prepared_profile" ] && [ "$(cut -d ' ' -f 1 "$output/simple-cublas.sha256")" != "$prepared_sha" ]; then
+    printf 'stage: artifact-identity\nexit: 65\n' >"$output/outcome.sdn"
+    echo "prepared CUDA child did not match the requested SHA-256" >&2
+    exit 65
+fi
+sha256sum "$output/bench" "$output/exact.ptx" "$output/retained.ptx" >"$output/execution-inputs.sha256"
+for artifact in cutlass tilelang cute cute-tensorop simple-cublas; do
+    manifest="$output/$artifact.sha256"
+    if [ -f "$manifest" ]; then cat "$manifest" >>"$output/execution-inputs.sha256"; fi
+done
+verify_execution_inputs() {
+    sha256sum --strict --quiet -c "$output/inputs.sha256" "$output/cuda-libraries.sha256" \
+        "$output/execution-inputs.sha256"
+}
 if [ "$mode" = host ]; then
     cat "$output/build.stdout"
     set -- --inspect-only
@@ -79,14 +135,17 @@ if [ "$mode" = host ]; then
     if [ -n "$cute" ]; then set -- "$@" --cute-aot "$cute"; fi
     if [ -n "$simple_cublas" ]; then set -- "$@" --simple-cublas-aot "$simple_cublas"; fi
     if [ "$#" -gt 1 ]; then
+        if [ "$relu" = true ]; then set -- "$@" --relu; fi
         status=0
         env -u LD_PRELOAD -u LD_AUDIT timeout --kill-after=5s "${SIMPLE_TILE_PERF_INSPECT_TIMEOUT:-30s}" "$output/bench" "$@" \
             >"$output/inspect.stdout" 2>"$output/inspect.stderr" || status=$?
+        if [ "$status" -eq 0 ] && ! verify_execution_inputs; then status=65; fi
         printf 'stage: host-inspect\nexit: %s\n' "$status" >"$output/outcome.sdn"
         cat "$output/inspect.stderr" >&2
         cat "$output/inspect.stdout"
         exit "$status"
     fi
+    verify_execution_inputs
     exit 0
 fi
 
@@ -110,11 +169,13 @@ if [ -s "$output/compute-processes.csv" ]; then
     echo "selected CUDA device already has compute processes" >&2
     exit 75
 fi
-set -- "$output/exact.ptx"
+set -- "$output/exact.ptx" --retained-ptx "$output/retained.ptx"
 if [ "$mode" = context ]; then
     set -- --context-only
 else
     if [ "$quick" = true ]; then set -- "$@" --quick; fi
+    if [ -n "$cute_tensorop" ]; then set -- "$@" --cute-tensorop-cubin "$cute_tensorop"; fi
+    if [ "$relu" = true ]; then set -- "$@" --relu; fi
     if [ -n "$cutlass" ]; then set -- "$@" --cutlass-aot "$cutlass"; fi
     if [ -n "$tilelang" ]; then set -- "$@" --tilelang-aot "$tilelang"; fi
     if [ -n "$cute" ]; then set -- "$@" --cute-aot "$cute"; fi
@@ -122,11 +183,107 @@ else
 fi
 if [ "$context" = primary ]; then set -- "$@" --primary-context; fi
 
+unset CUBLAS_WORKSPACE_CONFIG
+export CUDA_MODULE_LOADING=EAGER
+if [ -n "$prepared_profile" ]; then
+    status=0
+    env -u LD_PRELOAD -u LD_AUDIT CUDA_VISIBLE_DEVICES="$uuid" SIMPLE_TILE_PERF_EXPECTED_UUID="$uuid" \
+        SIMPLE_TILE_PERF_WITNESS_IMAGE="$simple_cublas" SIMPLE_TILE_PERF_WITNESS_PROFILE="$prepared_profile" \
+        SIMPLE_TILE_PERF_WITNESS_RELU="$relu" \
+        timeout --kill-after=5s "${SIMPLE_TILE_PERF_WITNESS_TIMEOUT:-120s}" gdb -nx --batch \
+        -x "$here/observe_prepared_cuda_tile.gdb" --args "$output/bench" "$@" --prepared-witness-only \
+        >"$output/prepared-witness.log" 2>&1 || status=$?
+    if [ "$status" -ne 0 ] ||
+            ! grep -Fxq 'PASS exact prepared CUDA artifact dispatch and lifecycle' "$output/prepared-witness.log"; then
+        if [ "$status" -eq 0 ]; then status=65; fi
+        printf 'stage: prepared-witness\nexit: %s\n' "$status" >"$output/outcome.sdn"
+        tail -20 "$output/prepared-witness.log" >&2
+        exit "$status"
+    fi
+    set -- "$@" --prepared-kernel-receipts
+fi
+
+observe_timed_compute_processes() {
+    launcher=$1
+    while kill -0 "$launcher" 2>/dev/null; do
+        if ! nvidia-smi -i "$uuid" --query-compute-apps=pid,used_memory --format=csv,noheader \
+                >"$output/compute-processes-latest.csv" 2>>"$output/run.stderr"; then
+            return 69
+        fi
+        while IFS=, read -r pid usage; do
+            case "$pid" in
+                '') continue ;;
+                *[!0-9]*) return 69 ;;
+            esac
+            # The snapshot establishes that the client existed during timing.
+            # Missing or unreadable process data cannot establish ownership.
+            parent=$(awk '/^PPid:/ { print $2 }' "/proc/$pid/status" 2>/dev/null || :)
+            executable=$(readlink -e "/proc/$pid/exe" 2>/dev/null || :)
+            if [ "$parent" != "$launcher" ] || [ "$executable" != "$output/bench" ]; then
+                printf '%s,%s\n' "$pid" "$usage" >>"$output/compute-processes-interference.csv"
+                return 75
+            fi
+        done <"$output/compute-processes-latest.csv"
+        sleep 1
+    done
+}
 status=0
 env -u LD_PRELOAD -u LD_AUDIT CUDA_VISIBLE_DEVICES="$uuid" SIMPLE_TILE_PERF_EXPECTED_UUID="$uuid" \
     timeout --kill-after=5s "${SIMPLE_TILE_PERF_TIMEOUT:-180s}" "$output/bench" "$@" \
-    >"$output/results.csv" 2>"$output/run.stderr" || status=$?
+    >"$output/results.csv" 2>"$output/run.stderr" &
+timed_launcher=$!
+reason=
+if [ "$mode" = benchmark ]; then
+    observer_status=0
+    observe_timed_compute_processes "$timed_launcher" || observer_status=$?
+    if [ "$observer_status" -ne 0 ]; then
+        status=$observer_status
+        if [ "$observer_status" -eq 75 ]; then
+            reason="another CUDA client ran during timing"
+        else
+            reason="in-run CUDA compute-process check failed"
+        fi
+    fi
+fi
+timed_status=0
+wait "$timed_launcher" || timed_status=$?
+if [ "$status" -eq 0 ]; then status=$timed_status; fi
+if [ "$status" -eq 0 ] && [ "$mode" = benchmark ]; then
+    if ! nvidia-smi -i "$uuid" --query-compute-apps=pid,used_memory --format=csv,noheader \
+            >"$output/compute-processes-after.csv" 2>>"$output/run.stderr"; then
+        status=69
+        reason="post-run CUDA compute-process check failed"
+    elif [ -s "$output/compute-processes-after.csv" ]; then
+        status=75
+        reason="selected CUDA device has compute processes after timing"
+    fi
+fi
+if [ "$status" -eq 0 ] && ! verify_execution_inputs; then
+    status=65
+    reason="CUDA benchmark executable, source, library or retained peer identity changed"
+fi
+if [ "$status" -eq 0 ] && [ -n "$prepared_profile" ]; then
+    grep '^# simple_cublas_kernel ' "$output/prepared-witness.log" | sort >"$output/witness-kernels.txt"
+    grep '^# simple_cublas_kernel ' "$output/results.csv" | sort >"$output/timed-kernels.txt"
+    if [ ! -s "$output/witness-kernels.txt" ] ||
+            ! cmp -s "$output/witness-kernels.txt" "$output/timed-kernels.txt"; then
+        status=65
+        reason="prepared CUDA witness did not match the timed graph"
+    else
+        {
+            if [ "$relu" = true ]; then scope=prepared_dso_relu_graph; else scope=prepared_dso_graph; fi
+            printf '# simple_cublas_profile=%s artifact_sha256=%s scope=%s\n' \
+                "$prepared_profile" "$prepared_sha" "$scope"
+            grep '^# simple_cublas_vendor ' "$output/prepared-witness.log"
+        } >>"$output/results.csv"
+        sha256sum "$output/prepared-witness.log" "$output/results.csv" >"$output/prepared-evidence.sha256"
+    fi
+fi
 printf 'exit: %s\n' "$status" >"$output/outcome.sdn"
+if [ -n "$reason" ]; then
+    printf 'stage: device-validation\nreason: "%s"\n' "$reason" >>"$output/outcome.sdn"
+    printf '%s\n' "$reason" >>"$output/run.stderr"
+fi
 cat "$output/run.stderr" >&2
 cat "$output/results.csv"
 exit "$status"

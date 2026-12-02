@@ -5,6 +5,7 @@
 
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
+use compiler.hir.tile_cooperative_binding.{CooperativeTileBinding, bind_cooperative_tile_loop, cooperative_tile_schedule_diagnostic}
 use compiler.frontend.parser_types.*
 use compiler.frontend.parser_types.{ParserFunction, ImportItem}
 use compiler.frontend.flat_ast_bridge.{flat_bootstrap_function_count, flat_bootstrap_function_at, flat_bootstrap_function_decl_at}
@@ -579,6 +580,21 @@ impl HirLowering:
         for region_attr in fn_.attributes:
             if region_attr.name == "pure" or region_attr.name == "nogc" or region_attr.name == "nonblocking":
                 hir_func.effect_region = region_attr.name
+
+        match bind_cooperative_tile_loop(hir_func, self.symbols, self.call_arity_symbol_ids, self.call_arity_rows):
+            case CooperativeTileBinding.Ordinary: pass
+            case CooperativeTileBinding.Rejected(reason):
+                self.error("[E-TILE-DOMAIN] " + reason, hir_func.body.span)
+            case CooperativeTileBinding.Gemm(bound):
+                # Explicit unsupported schedule constraints must remain errors.
+                for attr in fn_.attributes:
+                    val diagnostic = cooperative_tile_schedule_diagnostic(attr.name)
+                    if diagnostic != "":
+                        self.error("[E-TILE-DOMAIN] " + diagnostic, attr.span)
+                        return hir_func
+                hir_func.body = HirBlock(stmts: [], has: true, value: bound.invocation, span: hir_func.body.span)
+                hir_func.func_attr.is_simd = false
+                hir_func.func_attr.simd_enable = false
 
         # Validate async functions
         if fn_.is_async:

@@ -1,0 +1,297 @@
+"""Typed invocation of a Tile image held by the existing generation owner."""
+
+use std.common.processing.tile_aot_admission_v1.{
+    ProcessingTileAotCapabilityV1, ProcessingTileAotPackedOperandsV1,
+    processing_tile_aot_validate_gemm_request_v1, processing_tile_aot_pack_gemm_request_v1
+}
+use std.common.processing.tile_ir.{ProcessingTileGemmIr}
+use std.gc_async_mut.processing.tile_aot_executor_wire_v1.{
+    TILE_AOT_PREPARE_BYTES_V1, TILE_AOT_LIFECYCLE_RESULT_BYTES_V1, TILE_AOT_LEGACY_STREAM_V1,
+    TileAotLifecycleResultV1, tile_aot_write_executor_prepare_v1, tile_aot_write_submit_route_v1,
+    tile_aot_init_lifecycle_result_v1, tile_aot_read_lifecycle_result_v1, tile_aot_read_prepared_submit_result_v1
+}
+use std.nogc_sync_mut.kernel_plugin.status.{KpfSyncStatus}
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_read_i32, raw_write_i64, rt_ptr_read_i64}
+use std.nogc_sync_mut.sffi.dynlib_generation_v1.{DynlibGenerationHostV1, DynlibGenerationLeaseV1}
+
+@unsafe(reason: "makes the verified i32 C call through an existing generation pin", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_cutlass_gemm_inspect_v1(symbol: i64, gemm: i64, result: i64) -> i64
+
+@unsafe(reason: "makes the verified i32 C call with admitted CUDA addresses", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_cutlass_gemm_submit_v1(symbol: i64, gemm: i64, request: i64, result: i64) -> i64
+
+@unsafe(reason: "calls the signed executor preparation under the exact context and mapping pin", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_tile_aot_executor_prepare_v1(symbol: i64, prepare: i64, result: i64) -> i64
+
+@unsafe(reason: "calls signed executor retirement after confirmed work completion", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_tile_aot_executor_retire_v1(symbol: i64, context: i64, stream: i64, result: i64) -> i64
+
+struct _TileAotPreparedShapeV1:
+    context: i64
+    context_generation: i64
+    m: i64
+    n: i64
+    k: i64
+    relu: bool
+
+enum ProcessingTileAotCallOutcomeV1:
+    Rejected(text)
+    Enqueued
+    Unknown
+
+class ProcessingTileAotInvocationV1:
+    host: DynlibGenerationHostV1
+    lease: DynlibGenerationLeaseV1
+    capability: ProcessingTileAotCapabilityV1
+    inspect_address: i64
+    submit_address: i64
+    relu_inspect_address: i64
+    relu_submit_address: i64
+    prepare_address: i64
+    retire_address: i64
+    var prepared: _TileAotPreparedShapeV1?
+    var prepared_epoch: i64
+    var preparation_uncertain: bool
+    var submission_uncertain: bool
+    var released: bool
+    var collected: bool
+
+    @unsafe(reason: "adopts checked addresses and the existing pinned owner for exclusive CUDA preparation", capabilities: [ffi, raw_ptr])
+    static fn adopt(host: DynlibGenerationHostV1, lease: DynlibGenerationLeaseV1,
+            capability: ProcessingTileAotCapabilityV1, inspect_address: i64, submit_address: i64,
+            relu_inspect_address: i64, relu_submit_address: i64) -> ProcessingTileAotInvocationV1:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            if capability.prepared_executor:
+                # Keep the pin available for rollback. Only signed adoption
+                # can populate executable callbacks for a prepared child.
+                return ProcessingTileAotInvocationV1.adopt_bound_v1(host, lease, capability, 0, 0, 0, 0, 0, 0)
+            ProcessingTileAotInvocationV1.adopt_bound_v1(host, lease, capability, inspect_address, submit_address,
+                relu_inspect_address, relu_submit_address, 0, 0)
+
+    # Only the binding owner supplies lifecycle addresses, after signed
+    # required-symbol validation and resolution under the exact image pin.
+    @unsafe(reason: "adopts signed image callbacks from the Tile binding owner", capabilities: [ffi, raw_ptr])
+    # @allow(primitive_api) The six addresses are generation-pinned native function pointers in the SFFI call ABI.
+    pub(package) static fn adopt_bound_v1(host: DynlibGenerationHostV1, lease: DynlibGenerationLeaseV1,
+            capability: ProcessingTileAotCapabilityV1, inspect_address: i64, submit_address: i64,
+            relu_inspect_address: i64, relu_submit_address: i64, prepare_address: i64,
+            retire_address: i64) -> ProcessingTileAotInvocationV1:
+        ProcessingTileAotInvocationV1(host: host, lease: lease, capability: capability,
+            inspect_address: inspect_address, submit_address: submit_address,
+            relu_inspect_address: relu_inspect_address, relu_submit_address: relu_submit_address,
+            prepare_address: prepare_address, retire_address: retire_address,
+            prepared: None, prepared_epoch: 0, preparation_uncertain: false, submission_uncertain: false,
+            released: false, collected: false)
+
+    fn lifecycle_refusal() -> text:
+        if self.released:
+            return "tile-aot-generation-retired"
+        if self.submission_uncertain:
+            return "tile-aot-launch-completion-unknown"
+        if self.capability.prepared_executor and (self.prepare_address <= 0 or self.retire_address <= 0):
+            return "tile-aot-executor-lifecycle-unavailable"
+        ""
+
+    fn validate(ir: ProcessingTileGemmIr) -> text:
+        val refusal = self.lifecycle_refusal()
+        if refusal != "":
+            return refusal
+        match processing_tile_aot_validate_gemm_request_v1(
+                ir, self.capability.producer_identity, self.capability.target_identity, self.capability):
+            case Ok(_): "ok"
+            case Err(error): error
+
+    fn pack_validated_operands(ir: ProcessingTileGemmIr) -> Result<ProcessingTileAotPackedOperandsV1, text>:
+        val refusal = self.lifecycle_refusal()
+        if refusal != "":
+            return Err(refusal)
+        processing_tile_aot_pack_gemm_request_v1(ir, self.capability)
+
+    fn needs_native_retirement() -> bool:
+        self.prepared.is_some() or self.preparation_uncertain or self.submission_uncertain
+
+    fn matches_prepared_native(ir: ProcessingTileGemmIr, context: i64, generation: i64) -> bool:
+        if self.submission_uncertain:
+            return false
+        if not self.capability.prepared_executor:
+            return true
+        if self.preparation_uncertain:
+            return false
+        match self.prepared:
+            case Some(shape):
+                shape.context == context and shape.context_generation == generation and
+                    shape.m == ir.left.rows and shape.n == ir.right.cols and shape.k == ir.left.cols and shape.relu == ir.relu
+            case None: false
+
+    # The prepared owner serializes all calls, and only changes shapes before
+    # accepting a new SOSIX ticket, after any previously accepted work retires.
+    @unsafe(reason: "prepares the signed child under its exclusive CUDA context and legacy stream", capabilities: [ffi, raw_ptr])
+    me prepare_native(ir: ProcessingTileGemmIr, context: i64, generation: i64) -> text:
+        if self.submission_uncertain:
+            return "tile-aot-launch-completion-unknown"
+        if not self.capability.prepared_executor:
+            return "ok"
+        if self.preparation_uncertain:
+            return "tile-aot-executor-preparation-unknown"
+        if self.released or self.prepare_address <= 0 or self.retire_address <= 0 or context <= 0 or generation <= 0:
+            return "tile-aot-executor-lifecycle-unavailable"
+        if self.matches_prepared_native(ir, context, generation):
+            return "ok"
+        val m = ir.left.rows
+        val n = ir.right.cols
+        val k = ir.left.cols
+        if m <= 0 or n <= 0 or k <= 0 or m > 2147483647 or n > 2147483647 or k > 2147483647:
+            return "tile-aot-executor-shape-unsupported"
+        if self.prepared_epoch >= 9223372036854775807:
+            return "tile-aot-executor-preparation-epoch-exhausted"
+        if self.prepared.is_some():
+            return "tile-aot-executor-reprepare-retirement-unconfirmed"
+        val bytes = TILE_AOT_PREPARE_BYTES_V1 + TILE_AOT_LIFECYCLE_RESULT_BYTES_V1
+        val record = raw_alloc(bytes)
+        if record <= 0:
+            return "tile-aot-executor-record-allocation-failed"
+        val result = record + TILE_AOT_PREPARE_BYTES_V1
+        tile_aot_write_executor_prepare_v1(record, m, n, k, ir.relu, context)
+        tile_aot_init_lifecycle_result_v1(result)
+        val status = unsafe(capabilities: [ffi, raw_ptr]):
+            spl_wffi_tile_aot_executor_prepare_v1(self.prepare_address, record, result)
+        val outcome = tile_aot_read_lifecycle_result_v1(result, status)
+        raw_free(record, bytes)
+        if outcome == TileAotLifecycleResultV1.Refused:
+            return "tile-aot-executor-prepare-refused"
+        self.prepared = Some(_TileAotPreparedShapeV1(context: context, context_generation: generation,
+            m: m, n: n, k: k, relu: ir.relu))
+        if outcome == TileAotLifecycleResultV1.Unknown:
+            self.preparation_uncertain = true
+            return "tile-aot-executor-preparation-unknown"
+        self.prepared_epoch = self.prepared_epoch + 1
+        "ok"
+
+    @unsafe(reason: "requires known terminal work and the still-live owning context and image pin", capabilities: [ffi, raw_ptr])
+    me retire_native(context: i64, generation: i64) -> bool:
+        if self.submission_uncertain:
+            return false
+        val shape = match self.prepared:
+            case Some(value): value
+            case None: return not self.preparation_uncertain
+        if self.released or self.retire_address <= 0 or shape.context != context or shape.context_generation != generation:
+            return false
+        val result = raw_alloc(TILE_AOT_LIFECYCLE_RESULT_BYTES_V1)
+        if result <= 0:
+            return false
+        tile_aot_init_lifecycle_result_v1(result)
+        val status = unsafe(capabilities: [ffi, raw_ptr]):
+            spl_wffi_tile_aot_executor_retire_v1(self.retire_address, context, TILE_AOT_LEGACY_STREAM_V1, result)
+        val outcome = tile_aot_read_lifecycle_result_v1(result, status)
+        raw_free(result, TILE_AOT_LIFECYCLE_RESULT_BYTES_V1)
+        if outcome != TileAotLifecycleResultV1.Ready:
+            # A retirement refusal, even before an attempt, is not a release.
+            self.preparation_uncertain = true
+            return false
+        self.prepared = None
+        self.preparation_uncertain = false
+        true
+
+    # Call only after the owning CUDA session has established terminal
+    # completion, including synchronizing and finishing its readback.
+    @unsafe(reason: "retires this exact mapping only on known completion", capabilities: [ffi])
+    me retire() -> bool:
+        if self.needs_native_retirement():
+            return false
+        if self.collected:
+            return true
+        if not self.released:
+            val retired = self.host.mark_generation_retired_v1(self.lease.generation)
+            if retired != KpfSyncStatus.Ok and retired != KpfSyncStatus.GenerationNotActive:
+                return false
+            if self.host.end_call(self.lease) != KpfSyncStatus.Ok:
+                return false
+            self.released = true
+        val status = unsafe(capabilities: [ffi]):
+            self.host.unload(self.lease.generation)
+        self.collected = status == KpfSyncStatus.Ok or status == KpfSyncStatus.StaleHandle
+        self.collected
+
+    @unsafe(reason: "caller owns device spans, current CUDA context and completion observation", capabilities: [ffi, raw_ptr])
+    me submit(ir: ProcessingTileGemmIr, left: i64, right: i64, output: i64, context: i64,
+            context_generation: i64 = 0) -> ProcessingTileAotCallOutcomeV1:
+        val refusal = self.lifecycle_refusal()
+        if refusal != "":
+            return ProcessingTileAotCallOutcomeV1.Rejected(refusal)
+        val m = ir.left.rows
+        val n = ir.right.cols
+        val k = ir.left.cols
+        # Public direct invocation must prove the wire widths even when the
+        # caller has bypassed the normal packed operand admission.
+        if m <= 0 or n <= 0 or k <= 0 or m > 2147483647 or n > 2147483647 or k > 2147483647:
+            return ProcessingTileAotCallOutcomeV1.Rejected("tile-aot-executor-shape-unsupported")
+        if m > 2305843009213693951 / n:
+            return ProcessingTileAotCallOutcomeV1.Rejected("tile-aot-executor-output-size-overflow")
+        if not self.matches_prepared_native(ir, context, context_generation):
+            return ProcessingTileAotCallOutcomeV1.Rejected("tile-aot-executor-preparation-changed")
+        val inspect_address = if ir.relu: self.relu_inspect_address else: self.inspect_address
+        val submit_address = if ir.relu: self.relu_submit_address else: self.submit_address
+        if inspect_address <= 0 or submit_address <= 0:
+            return ProcessingTileAotCallOutcomeV1.Rejected("tile-aot-operation-unsupported")
+        val packet = raw_alloc(144)
+        if packet <= 0:
+            return ProcessingTileAotCallOutcomeV1.Rejected("tile-aot-record-allocation-failed")
+        val request = packet + 72
+        val result = request + 40
+        raw_write_i64(packet, 0, (1i64 << 32) + 72)
+        raw_write_i64(packet, 8, (n << 32) + m)
+        raw_write_i64(packet, 16, k)
+        raw_write_i64(packet, 24, left)
+        raw_write_i64(packet, 32, right)
+        raw_write_i64(packet, 40, output)
+        raw_write_i64(packet, 48, ((m * k + 1) / 2) * 4)
+        raw_write_i64(packet, 56, ((k * n + 1) / 2) * 4)
+        raw_write_i64(packet, 64, m * n * 4)
+        tile_aot_write_submit_route_v1(request, context)
+        val prepared_child = self.capability.prepared_executor
+        if prepared_child:
+            tile_aot_init_lifecycle_result_v1(result)
+        else:
+            raw_write_i64(result, 0, (1i64 << 32) + 32)
+            raw_write_i64(result, 8, 0)
+            raw_write_i64(result, 16, 0)
+            raw_write_i64(result, 24, 0)
+        val inspected = unsafe(capabilities: [ffi, raw_ptr]):
+            spl_wffi_cutlass_gemm_inspect_v1(inspect_address, packet, result)
+        if inspected != 0 or raw_read_i32(result, 20) != 0:
+            raw_free(packet, 144)
+            return ProcessingTileAotCallOutcomeV1.Rejected("tile-aot-preflight-rejected")
+        # This admitted ABI has a no-workspace launch contract.
+        if rt_ptr_read_i64(result, 24) != 0:
+            raw_free(packet, 144)
+            return ProcessingTileAotCallOutcomeV1.Rejected("tile-aot-workspace-required")
+        if prepared_child:
+            if tile_aot_read_lifecycle_result_v1(result, inspected) != TileAotLifecycleResultV1.Ready:
+                raw_free(packet, 144)
+                return ProcessingTileAotCallOutcomeV1.Rejected("tile-aot-preflight-rejected")
+            # A submit must write its own reply. Inspect cannot supply evidence
+            # of admission or safe refusal for a separate callback.
+            tile_aot_init_lifecycle_result_v1(result)
+        val launched = unsafe(capabilities: [ffi, raw_ptr]):
+            spl_wffi_cutlass_gemm_submit_v1(submit_address, packet, request, result)
+        if prepared_child:
+            val outcome = tile_aot_read_prepared_submit_result_v1(result, launched)
+            raw_free(packet, 144)
+            match outcome:
+                case TileAotLifecycleResultV1.Ready: return ProcessingTileAotCallOutcomeV1.Enqueued
+                case TileAotLifecycleResultV1.Refused: return ProcessingTileAotCallOutcomeV1.Rejected("tile-aot-submission-rejected")
+                case TileAotLifecycleResultV1.Unknown:
+                    self.submission_uncertain = true
+                    return ProcessingTileAotCallOutcomeV1.Unknown
+        val phase = raw_read_i32(result, 20)
+        raw_free(packet, 144)
+        if launched > 0 and phase == 0:
+            return ProcessingTileAotCallOutcomeV1.Rejected("tile-aot-submission-rejected")
+        if launched == 0 and phase == 2:
+            return ProcessingTileAotCallOutcomeV1.Enqueued
+        # No existing raw call can supply an exact quiescence proof for
+        # an ambiguous enqueue. Keep the mapped image pinned.
+        self.submission_uncertain = true
+        ProcessingTileAotCallOutcomeV1.Unknown
+
+export ProcessingTileAotInvocationV1, ProcessingTileAotCallOutcomeV1

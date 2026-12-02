@@ -1,0 +1,1247 @@
+# Simple — Minimal binaries, fast startup, low runtime memory and measured execution performance
+
+**Consolidated architecture, detailed design, benchmark specification and implementation plan**  
+**Date:** 2026-12-01 (Asia/Seoul)  
+**Branch:** `release/1.0.0`  
+**Status:** Final consolidated proposal; implementation and performance qualification remain separate deliverables.
+
+**Reading map:** [Minimal fixtures](#3-mandatory-minimal-application-fixtures) · [Size](#5-binary-and-deployment-size-specification) · [Startup](#6-startup-timing-specification) · [Running memory](#7-running-memory-the-required-meaning-of-running-size) · [Algorithms](#8-common-algorithm-benchmark-suite) · [JIT and loader](#9-jit-loader-and-steady-work-qualification) · [Architecture](#10-shared-architecture-and-mdsoc-ownership) · [UI](#14-canonical-tuigui-profiles-and-ui-measurements) · [Platforms](#15-platform-and-cpu-qualification) · [Gates](#18-acceptance-gates-and-engineering-budgets) · [Roadmap](#19-implementation-roadmap-and-experiment-order)
+
+## Document control and evidence boundary
+
+This document incorporates and extends *Simple — Minimal binaries, fast startup and composable UI profiles*. It adds mandatory empty-main, Hello World, argument-consumption and argument-greeting fixtures; precise binary/deployment-size accounting; startup milestones; runtime-memory accounting; common algorithm benchmarks; and an incremental implementation and qualification plan.
+
+The targeted repository inspection used commit **`e1d41e417710e7b370e3542695cb07029af87717`**, whose root tree is **`f54d6fe76e8d4cbff2eb308518ec8d4a5849c15d`**. The commit is dated **2026-12-01 14:11:14 KST** and merges native Windows Hello build-profiling work. The earlier supplied inventory identity, `4104b2431efc672e14abb4da0dc0c21a932aa22b`, is a tree identity from the preceding proposal, not the commit used for this update. The branch can advance after this inspection. [R1]
+
+Evidence classes used throughout:
+
+| Label | Meaning |
+|---|---|
+| **Inspected source** | The file or implementation was retrieved at the pinned commit. This does not establish that the shipped binary uses it. |
+| **Recorded result** | A repository report describes an earlier run. Its provenance, machine, sample count and execution mode constrain its interpretation. |
+| **Carried-forward inventory** | Evidence supplied in the preceding proposal, retained for continuity; not every source was inspected again. |
+| **Proposed** | A design, metric, target, fixture or implementation change in this document. |
+| **Qualified** | Reserved for a future target-specific result with correct output, artifact provenance, measurements and reproducible receipts. |
+
+No release executable was built or benchmarked for this document. No repository file, protected bootstrap script or accepted ADR was changed. All new budgets below are proposals, and no universal claim that Simple beats another runtime is made.
+
+## 1. Executive decisions
+
+Optimize four independent outcomes together:
+
+1. **Deployment size:** the executable plus its actual required runtime, libraries and assets.
+2. **Startup:** launch to application entry where observable, complete useful output/frame, and process completion.
+3. **Running memory:** precisely named resident, proportional, private, committed and peak quantities, plus heap/stack/code-cache attribution where available.
+4. **Execution performance:** first operation, sustained throughput, latency distribution and scaling for useful algorithms.
+
+Keep one Simple CLI, one Simple TUI and one Simple GUI. Tiny TUI and Tiny GUI remain restricted import and capability profiles of the canonical frameworks, with compatible semantic types and selected implementations. Use the existing Stage-0 classifier, `StartupLaunchPlan`, launch metadata, runtime/provider closure, native entry machinery, pure-Simple linker, SMF mapper, SimpleOS loader and Tiny UI work.
+
+The next optimization cycle starts with the smallest applications. Measure **empty main → Hello World → consume an argument → print a greeting using that argument**. Each additional capability must have an explainable retained closure, initialization cost and memory effect. Then extend to algorithms and UI; a successful Hello World result alone cannot establish good container, text, allocation, code-generation or rendering performance.
+
+The main implementation decisions are:
+
+- Fix measurement validity before accepting new speed or memory claims.
+- Reuse current harnesses, admission rules and receipts; give them one shared measurement contract.
+- Use demand-selected static essentials and explicit on-demand/resident providers.
+- Share reachability, target facts, symbol identity, layout decisions and receipts through existing compiler/linker owners.
+- Keep heavy optimization and detailed attribution in release-optimized, diagnostic or CI lanes. Ordinary builds retain inexpensive correctness and incremental closure checks.
+- Preserve ABI, initialization semantics, robustness, instrumentation contracts and platform security features.
+- Qualify each CPU/OS/runtime mode independently. Unsupported targets are visible in the matrix.
+
+## 2. Updated repository audit: reuse and concrete gaps
+
+### 2.1 Newly inspected benchmark and optimization owners
+
+| Existing owner | Observed evidence | Required extension or correction |
+|---|---|---|
+| `scripts/check/check-startup-size-performance-audit.shs` | C/assembly/Simple Hello and TUI fixtures, section/file-size reporting, loaded-library checks and normalized evidence adapters | Its timing path includes a shell and external wall-clock commands. A missing-tool path emits numeric zeros. Replace these with direct execution, monotonic timing and explicit unavailable status before qualifying microsecond/millisecond launches. [R2] |
+| `scripts/check/check-startup-perf-budget.shs` | Six startup/compile routes, immutable receipts, executable identity, explicit unavailable RSS, detector self-tests | Uses seven observations; its reported p95 is the sample maximum. The fresh-path lane copies a source file during timing. Preserve it as a source/path-cache experiment, separate from true cold-artifact startup. [R3] |
+| `scripts/check/check-cross-language-perf.shs` | Self-hosted admission, source/native/SMF comparisons, Hello, recursion, in-process work, worker/fanout fixtures and checksum checks | Reuse its admission and fixtures. Split process startup, runtime warmup, algorithm kernels, library outcomes and build cost into separately interpretable rows. [R4] |
+| `scripts/perf/interp_jit/profile-interpreter-jit-vs-bun-python.shs` | Eight workloads, digest/status fields, peak-working-set/max-RSS collection, temporary-storage accounting, JIT demotion checks | Repeated fresh processes are not a warm JIT. Validate output bytes without trimming line endings; preserve memory API failures instead of clamping them to a positive number. Identify OS-cold state explicitly. [R5] |
+| `src/app/compiler_perf/minimal_native_compile_perf.spl` | Provenance, measured-artifact and performance-admission logic | Reuse the receipt/admission design. Compiler resource consumption stays in build rows; it is not application runtime memory. [R6] |
+| `src/compiler/70.backend/linker/elf/section_gc.spl` | Relocation-graph section GC with a flat mark/worklist design and conditional unwind-related retention | Integrate actual closure evidence and cross-format parity around this owner; do not implement a second ELF reachability engine. [R7] |
+| `src/compiler/70.backend/backend/native/layout_solver.spl` | Startup/first-frame/steady/cold grouping and hotness-based ordering | Replace fixed 4096-byte policy with target-aware layout facts; replace quadratic sorting where relevant; use actual emitted sizes. Its main solve path does not call the separate page-packing helper, so comments are not proof of applied packing. [R8] |
+| `scripts/bootstrap/stage3-native-host-link-policy.sdn` | `dynlib-plus-static-primitives` linkage and separate shard/file compilation-granularity fields | Preserve the user's library-based Phase 3/4 direction. Audit effective policy and receipts before reconciling older granularity descriptions. Link composition and compilation units are separate concerns. [R9] |
+
+The layout-solver observations are source findings, not proof that this solver currently dominates link time or controls every final image. Trace invocation and inspect emitted layout before selecting a fix. In particular, optimizing a dormant helper cannot improve product startup.
+
+### 2.2 Interpretation of existing reports
+
+The recorded interpreter/JIT comparison contains empty and Hello workloads, but identifies its Simple rows as diagnostic seed execution and uses only three measured rounds. It is useful for reproducing workloads and finding hypotheses. It is not a qualification of the current pure-Simple release JIT across platforms. The broader compiler/interpreter report likewise identifies different provenance for native and interpreter rows. Preserve these distinctions instead of relabeling old rows. [R10] [R11]
+
+The earlier startup/compile harness audit already advocates exact tool identity, executable-output validation and explicit unavailable Simple results when no admitted compiler is present. Apply that discipline to the new startup and memory matrix. [R12]
+
+### 2.3 Carried-forward implementation inventory
+
+Retain and verify the preceding proposal's integration points:
+
+| Area | Existing integration point | Next proof required |
+|---|---|---|
+| Hosted startup | `src/runtime/startup/{linux,macos,windows,freebsd}` and common CRT | Which entry object and initialization path are in each actual executable? |
+| Stage-0 invocation | `src/app/startup/stage0/classifier.spl`; `src/app/cli/entry_args.spl` | Does raw invocation reach classification without hidden array/string allocation? |
+| Launch planning | `src/app/startup/{launch_metadata,startup_planner,segment_load_plan,option_router,receipt}` | Does each route load only its demanded provider and preserve canonical command semantics? |
+| Runtime providers | Existing runtime optional-provider architecture and implementation contracts | Which symbols, initializers and normal dynamic imports retain or activate each provider? |
+| TUI/Tiny | `src/lib/nogc_sync_mut/tui` and `src/lib/nogc_sync_mut/tiny` | Can restricted apps use canonical semantics without broad widget/GUI imports? |
+| GUI/Engine2D | Existing child-index, CSS-bucket, clipping, memoization and paint work | Does the actual first useful frame avoid unnecessary font/renderer/backend initialization? |
+| SimpleOS | Kernel loader, VFS, app registry, SMF/dylib registry and executable cache | Is the selected path real file mapping, buffered loading, or resident binding? |
+| Freestanding | Existing `crt0_*.S`, board startup and noalloc families | Is one entry owner selected, and is the emitted closure free of unintended hosted services? |
+
+The runtime-provider architecture itself distinguishes design contracts from source activation. Treat a permit, declaration, provider slot or “dev-done” document as evidence to inspect, not as runtime activation proof. [R13]
+
+## 3. Mandatory minimal application fixtures
+
+### 3.1 Exact contracts
+
+These are semantic fixture specifications, not new language syntax. Implement them with the current supported Simple APIs and matching reference-language APIs.
+
+| ID | Fixture | Invocation and success contract | What it isolates |
+|---|---|---|---|
+| **M00** | Empty main | Normal language application entry; return success; stdout and stderr contain zero bytes; no application access to args, clocks, files or timers | Baseline executable closure, required runtime/CRT initialization and process lifetime |
+| **M10** | Hello World | No application arguments; write exactly `Hello World\n` to stdout, then return success | Ordinary output API, constant text and selected IO closure |
+| **M20** | Consume one argument | Require one application argument; examine the argument, validate it against a runtime contract, return success or a defined failure; no success output | Argument access and parsing without output |
+| **M30** | Argument greeting | One argument `NAME`; write exactly `Hello ` + UTF-8(NAME) + `\n`; return success | Real argv consumption, text handling and output together |
+
+The primary M20 case passes `World` and requires an exact match; a different value must fail. M30 accepts arbitrary well-formed text within the declared input limit. With `World`, M30 produces the same 12 bytes as M10. With `Korea`, `안녕` or an empty argument, its output must change correctly. This prevents a constant-output implementation from pretending to exercise argv.
+
+Define argument count at the **application** boundary: exclude executable name, runtime flags and source/module filename. The harness adapter supplies the correct argument vector for native, source, SMF and packaged-runtime modes. These fixtures do not parse general options. A leading hyphen in M30's single positional argument is ordinary data; production CLI option parsing is a separate fixture.
+
+Missing or excess arguments produce a fixed UTF-8 usage line on stderr and exit code 2. M20's mismatch exits with code 3 and a fixed diagnostic. The fixture manifest owns the exact error bytes. Error cases are correctness tests and separate latency rows when measured.
+
+### 3.2 Output and encoding rules
+
+For the portable byte-equivalent lane, M10 emits **12 bytes**, with LF and no BOM. M30 uses the same encoding/newline contract. Use an ordinary supported output API configured to satisfy that contract. If a platform's default text API produces CRLF or another console-specific representation, publish an additional **default-text-API** row rather than silently normalizing bytes in the harness.
+
+The child must handle partial writes or use an API that does so, and finish any required flush before successful termination. A write failure must not be reported as successful Hello output. The controller captures stdout and stderr independently and validates the complete byte sequences and exit status.
+
+M00 has no first-output event: first-byte and useful-output fields are **not applicable**, not zero. Empty source text is acceptable only for a source-runtime lane whose normal entry semantics are defined; it must not be described as the same native empty-main artifact.
+
+### 3.3 Diagnostic companion fixtures
+
+| Companion | Purpose | Reporting restriction |
+|---|---|---|
+| `M10-leaf-output` | Narrow byte-output primitive with the same greeting | Compare with ordinary M10 to expose import/formatting overhead; do not use it as the only public Hello result |
+| `M30-borrowed-argv` | Borrowed argument view and bounded output buffers where supported | Separate from an owning-string application API; preserve exact semantics |
+| `M00-entry-marked` | Emit an entry marker through a dedicated instrumentation channel | Diagnostic executable; its size and timing are not those of untouched M00 |
+| `Mxx-held` | Wait on an inherited synchronization primitive after a declared state for memory inspection | Different executable/closure; do not insert a sleep into M00 and call its RSS “empty-main RSS” |
+| `M30-many-args` | Bounded argument traversal with counts 0/1/8/64 and larger supported cases | Parser-scaling experiment, not the single-argument greeting baseline |
+| `M30-long-arg` | Increasing valid argument lengths | Report bytes/code units, platform limit and allocation behavior; do not exceed OS limits and label rejection as slowness |
+
+Use correctness cases for spaces, empty quotes, Korean, supplementary Unicode characters, combining marks, long executable paths and platform quoting. POSIX invalid byte sequences and Windows unpaired surrogates need explicit native-ABI policy tests; they are outside the portable valid-UTF-8 comparison.
+
+### 3.4 One artifact per size fixture
+
+Compile M00, M10, M20 and M30 independently. A single benchmark executable containing all fixtures retains shared registration, timing and dispatch machinery and cannot establish each minimal closure.
+
+A separate multi-workload executable is acceptable for sustained algorithm measurements, but identify it as such and report its own size. Each minimal fixture uses ordinary documented build settings; no optimizer special case may recognize the benchmark name, literal greeting or known checksum.
+
+Report deltas such as `M10 − M00` and `M30 − M10` for size and timing. These are diagnostic comparisons, not exact causal costs: closure, alignment, initialization and code layout can interact.
+
+## 4. Execution modes and fair reference comparisons
+
+### 4.1 Required Simple lanes
+
+| Lane | What runs | Evidence required |
+|---|---|---|
+| Native AOT default release | The emitted app executable directly | Compiler provenance, codegen backend, linker identity, target, flags, entry and imports |
+| Native AOT release-small | Same semantics with the selected size policy | Same evidence plus optimization policy and build-cost delta |
+| Native static composition | Statically closed application-owned capability set | Required OS ABI dependencies still disclosed |
+| Native shared composition | Small app plus required/on-demand providers | Total deployment closure and loaded-before-ready set |
+| Source interpreter | Admitted Simple runtime with explicit interpreter mode | No fallback or seed relabeling |
+| Source JIT | Admitted Simple runtime with explicit JIT mode | Actual compiled-code execution, tier/promotion evidence and fallback status |
+| Prebuilt SMF/loader | Existing compiled artifact through admitted loader | Artifact identity, mapping/read mechanism, relocation/init and provider receipts |
+| Diagnostic seed | Rust/bootstrap/other seed if useful for investigation | Permanently separate comparison category |
+| SimpleOS / bare metal | Real guest or board artifact | Target loader/boot receipts; no host executable substitution |
+
+Cold source-JIT launch and warm in-process JIT execution answer different questions. A `--jit` flag or “native-ready” declaration alone does not establish that the timed kernel actually executed generated machine code. Corroborate with the existing execution receipts or a separate diagnostic trace.
+
+### 4.2 Reference matrix
+
+Use **C/Clang or another admitted native C toolchain** as a platform floor/reference, **Rust and Go** as application-language references, and **Bun** as the JIT/runtime comparator where supported. A minimal assembly executable is a diagnostic lower-bound example with its ABI/security/runtime limitations stated. It is not a feature-equivalent language runtime.
+
+Bun's current documentation distinguishes source execution, packaged executables that include its runtime, optional bytecode precompilation and experimental machine-code AOT. Include separate rows for each verified mode; query the installed pinned version before invoking optional flags. A packaged JIT executable is not equivalent to native AOT merely because it is an executable file. [E1] [E2]
+
+| Comparator lane | Relevant comparison |
+|---|---|
+| C/Rust/Go native release | Minimal app size, launch, memory and algorithms on the same OS/CPU |
+| Bun source execution | Source-runtime launch and short-task completion |
+| Bun packaged JIT | Standalone distribution and runtime startup |
+| Bun packaged bytecode | Preprocessed-artifact startup versus Simple prebuilt artifact modes |
+| Bun experimental AOT, where supported | Separate AOT result with compatibility/build limitations disclosed |
+| Optional JVM/HotSpot | Persistent warmup/tiering and loader/runtime optimization research; include full runtime costs |
+
+Do not compare a tiny `.js`, `.spl`, `.class` or `.smf` file against a standalone executable while omitting its runtime. Do not include a compiler executable in an AOT application's runtime closure unless the deployed app actually needs it.
+
+Bun's documented standalone target set covers x64 and arm64 combinations on Linux, Windows and macOS, with Linux libc variants. This does not establish a Bun baseline for 32-bit, RISC-V, BSD, SimpleOS or firmware. Report “comparator unavailable” on unsupported rows; use native references and Simple's own prior baseline there. Experimental AOT has its own support limits. [E1] [E2]
+
+## 5. Binary and deployment size specification
+
+### 5.1 Required size fields
+
+| Field | Meaning |
+|---|---|
+| `artifact_file_bytes` | Exact executable/SMF/script byte length for the row |
+| `artifact_allocated_disk_bytes` | Filesystem allocation if measured; compression, sparse files and deduplication recorded |
+| `unsigned_stripped_bytes` | Optional construction-stage artifact, with strip/sign policy identified |
+| `deployed_signed_bytes` | Actual shipped executable including required signatures/metadata |
+| `text_bytes / rodata_bytes / initialized_data_bytes` | Allocated-section payloads using format-aware classification |
+| `bss_virtual_bytes` | Zero-initialized memory reservation; not equivalent file payload |
+| `reloc_import_unwind_tls_bytes` | Attribution categories where the format permits nonoverlapping accounting |
+| `required_app_dependency_bytes` | Application-owned mandatory libraries/providers/assets, counted once per identity |
+| `optional_installed_bytes` | Installed but not necessary for the fixture's declared capability set |
+| `runtime_install_bytes` | Required runtime for source/bytecode/SMF modes |
+| `debug_symbol_bytes` | Separate debug symbols and source maps |
+| `package_download_bytes` | Compressed distribution size; separate from installed and resident size |
+| `runtime_written_bytes / residual_cache_bytes` | Persistent or temporary runtime output; benchmark receipts excluded |
+
+Section totals need not equal file length: headers, alignment, signature blocks and nonallocated sections account for the difference. ELF section GC is distinct from memory GC. PE image size is an address-space/layout quantity, not measured working-set RAM. Record both per-slice and complete universal-binary size where relevant.
+
+### 5.2 Deployment closure accounting
+
+Define the application-owned mandatory deployment set as:
+
+`D_required = unique identities of app + required runtime + required providers + essential assets`.
+
+Sum each identity once. List OS-provided dependencies and versions separately, with the explicit OS baseline under which they are available. Include nonstandard “system” packages that the product installer must install.
+
+Publish two useful distribution views:
+
+- **Fresh installation:** all application-owned bytes required on the declared base OS.
+- **Incremental installation:** additional bytes when an identified compatible shared runtime/provider generation already exists.
+
+For 1, 4 and 16 distinct applications, report the union of their required artifacts. For repeated instances of the same executable, count its installed bytes once. A small launcher plus mandatory large DLLs can improve incremental distribution but does not automatically reduce fresh-install size.
+
+An optional provider becomes required for any fixture that uses its capability. Classification depends on the fixture's semantic contract, not on the filename or installer folder.
+
+### 5.3 Attribution and retained reasons
+
+For every retained module, symbol group, asset and provider, expose a compact reason chain:
+
+`entry → referenced API → runtime feature → archive/object/section → initializer/import/asset`.
+
+Report the largest retained contributors and the first unexpected dependency edge. Use existing compiler/linker/runtime metadata. Avoid requiring expensive whole-program attribution in ordinary development builds; cache summaries and generate detailed reports in diagnostic/release qualification lanes.
+
+## 6. Startup timing specification
+
+### 6.1 Milestones and observable scope
+
+| Timestamp or duration | Definition |
+|---|---|
+| `t_launch` | Controller timestamp immediately before direct process creation |
+| `t_main` | Optional marker or trace explicitly tied to the verified application-main symbol |
+| `t_process_exec` | Optional OS process/exec-start event; distinct from arrival at main |
+| `t_first_byte` | Controller observes the first stdout byte |
+| `t_useful_output` | Controller has received the complete expected output |
+| `t_ready` | Application can perform the declared useful interaction |
+| `t_exit` | Controller observes process termination |
+| `T_complete` | `t_exit − t_launch`; full invocation lifecycle |
+| `T_output` | `t_useful_output − t_launch`; required for Hello/argument greeting |
+| `T_feature_first_use` | First request for an optional capability to its completed useful result |
+| `T_first_useful_frame` | External launch to semantically useful UI frame/presentation event |
+
+Do not label `T_complete` as “time to main.” A process-created or exec-start event does not establish main entry; leave `t_main` unavailable without a verified symbol/marker observation. Pipe delivery and controller scheduling are included in observer-based output latency. EOF can arrive after the expected bytes; retain output completion and process termination separately.
+
+For UI, a render submission is not proof that a frame was presented. Use the strongest available presentation/interaction marker and label approximations. A blank window or nonfunctional placeholder cannot satisfy useful readiness.
+
+### 6.2 Direct-launch controller
+
+The measurement core should be an existing process/performance owner extended with narrow native OS adapters. Use a monotonic high-resolution clock, direct executable launch, explicit argv/environment/working directory, inherited pipes, asynchronous draining of both output streams, and exact exit status.
+
+Construct commands and resolve artifacts before timing. Never include shell startup, Git/SCV synchronization, builds, package lookup, digest computation, fixture copying or report formatting in the direct-app row. A user-facing route that intentionally includes these operations gets its own end-to-end row.
+
+Hyperfine is useful as an independent full-command timing check. Pin its version and explicitly select direct/no-shell execution; use the dedicated controller for first-byte and complete-output timestamps. Repeated process warmups do not preserve a JIT's in-process code heap. [E3]
+
+Do not use external `date` calls as the clock around tiny programs. Wall clocks can jump, command invocation adds overhead, and printed decimal precision does not establish timer resolution or measurement accuracy.
+
+### 6.3 Cache-state matrix
+
+| State | Required description |
+|---|---|
+| Fresh process, warm artifact cache | New PID; documented preparation; OS/file pages likely resident |
+| Fresh process, controlled cold artifact state | Reboot, validated VM snapshot or explicit isolated storage/cache procedure; host-cache limits disclosed |
+| Fresh process, uncontrolled first run | First observation with unknown cache state; never renamed “cold” |
+| Warm process | Same runtime process after declared work and observed warmup behavior |
+| Persistent artifact cache absent/present | Source cache, bytecode, compiled SMF and JIT/AOT cache state recorded independently |
+| Provider not yet loaded / already loaded | Same-process capability state; separate first-use and repeat-use rows |
+
+A new filename is not proof of cold data pages. Copying a fixture can warm its contents and changes path-based caching. Snapshot restoration may leave host or storage-controller caches warm. Describe the achieved state without implying more control than exists.
+
+Compute/verify artifact digests before the cold-state reset or after measurement; hashing a complete binary just before a “cold” launch can warm it. Keep security scanning and normal OS protections in the product configuration; record their policy and repeatability instead of attributing all Windows delay to the operating system.
+
+### 6.4 Experimental design
+
+Proposed default schedule:
+
+| Lane | Sample policy | Permitted conclusion |
+|---|---|---|
+| Smoke | A few runs, exact output and structural checks | Correctness, harness operation, gross regression |
+| Central-tendency qualification | At least 30 independent fresh-process runs, increased as uncertainty requires | Median and comparison interval |
+| Routine startup comparison | Typically 100 or more independent runs on a controlled host | Better dispersion and tentative p95 estimates |
+| Tail qualification | Declared precision policy; commonly 1,000+ runs for p99 | Tail estimate with uncertainty and sample count |
+| Cold qualification | Independently prepared cold states with a declared cost/sample budget | Cold-state distribution within that procedure |
+| Persistent algorithms | Multiple independent processes, each retaining a per-iteration series | Warmup and sustained behavior, with process-level replication |
+
+Randomize or interleave A/B order within state-compatible blocks. Do not run two competitors concurrently unless concurrency is the workload. Record machine load, CPU/core policy, governor/power mode, SMT, thermals, storage, OS build, mitigations and virtualization.
+
+Keep raw observations, median, dispersion and comparison confidence intervals. Do not treat iterations within one process as independent process replicates. Report seven-run p95 as a descriptive sample statistic if retained for compatibility, not a reliable production tail.
+
+Keep slow observations unless a predeclared invalid-run condition applies. Correctness failures, timeouts and missing measurements are statuses, not values to average. Perform clean timing and detailed tracing/memory profiling in separate runs.
+
+## 7. Running memory: the required meaning of “running size”
+
+### 7.1 Do not collapse different memory quantities
+
+| Platform | Required reported metric names | Important distinction |
+|---|---|---|
+| Linux | Current RSS, PSS, private clean/dirty resident pages, peak RSS, virtual size | PSS apportions shared resident pages; RSS counts them for each process |
+| Windows | Working set, peak working set, private working set where supported, private commit | Private commit is not private resident RAM |
+| macOS | Resident memory and physical footprint, each with its API/source | Footprint and resident size are different accounting quantities |
+| FreeBSD/BSD | Native current/peak resident metrics and any available mapping attribution | Validate each OS's API, units and accounting separately |
+| SimpleOS with VM | Mapped and resident shared/private pages, heap/stack/code-cache allocation and service attribution | Record only implemented guest counters |
+| No-MMU SimpleOS/freestanding | Flash image, initialized RAM, BSS, reserved stack/heap, measured stack/heap high-water | These are image/capacity measurements, not desktop RSS/PSS |
+
+Linux documents the proportional and private-page accounting exposed by `smaps`/`smaps_rollup`. Microsoft documents working-set and private-commit fields separately, including private working set in supported `PROCESS_MEMORY_COUNTERS_EX2` implementations. The collector must preserve these distinctions. [E4] [E5]
+
+Normalize values to bytes internally while retaining the original unit and collector version. FreeBSD documents `ru_maxrss` in kilobytes; do not generalize that unit to every Unix API. [E6]
+
+A current Bun-specific caution reinforces the need for explicit names: its 1.4.3 release notes state that macOS `process.memoryUsage().rss` reports physical footprint and its `maxRSS` reports peak footprint. A property named “rss” is therefore insufficient evidence of identical semantics across platforms and versions. Prefer OS collectors for cross-language comparisons. [E7]
+
+### 7.2 Short-lived fixtures
+
+M00/M10/M20/M30 have no meaningful steady-state resident set: they immediately exit.
+
+For these fixtures, collect an OS-supported lifecycle peak if available and validate its coverage. Polling alone cannot guarantee that the true peak was observed. A process may start and finish between polls; label the result **sampled maximum** or **unavailable**, not measured lifetime peak.
+
+Linux lifetime accounting can retain the previous image's high-water value across `exec`; current kernel source updates lifetime max-RSS from the old memory image. A heavyweight wrapper can consequently obscure a very small target's footprint. Use a small dedicated native launch path, document process creation/exec behavior, and validate with native controls and diagnostic post-exec evidence. Do not subtract a wrapper's peak from a child's peak: maxima are not additive components. [E8]
+
+For detailed live mapping inspection, use a separate held companion with an inherited event/pipe wait after a precisely defined point. Report its extra dependencies and its own artifact identity. Do not present its footprint as an exact measurement of the untouched empty program.
+
+On Windows, retain the child handle long enough for supported exit/peak queries, check every API return and disclose unavailable information. A zero from a failed memory API must not become 1 KiB or another fabricated positive value. Historical receipt compatibility can retain a numeric field only with an authoritative validity/status field that consumers must honor.
+
+### 7.3 Persistent algorithms and UI
+
+Measure memory at named states:
+
+| Point | Meaning |
+|---|---|
+| `R0-entry` | Entry reached before input preparation; diagnostic companion if necessary |
+| `R1-prepared` | Input data loaded/generated, capacity allocated |
+| `R2-first-result` | First useful operation complete |
+| `R3-sustained` | Repeated work at a specified time/iteration range |
+| `R4-idle` | Work complete plus a declared idle interval |
+| `Rpeak-lifetime` | Peak over the whole measured lifecycle, when supported |
+
+Report input storage, application heap, runtime metadata, generated code, compiler scratch retained by JIT, stacks/TLS, file-backed pages and shared services where attributable. Keep **allocated bytes**, **live bytes**, **committed capacity** and **resident pages** separate.
+
+Use default GC/allocator policy for the main comparison. A forced-GC or explicit-purge result is a diagnostic row, with both latency and memory cost disclosed. Bun's own documentation separates JavaScript heap statistics from native allocations, illustrating why a language heap number alone cannot establish process memory. [E9]
+
+Collect allocation count/bytes in diagnostic builds. “NoGC” is not a proof of no allocation, and a reserved arena is not necessarily fully resident. Conversely, a small file with a large BSS, touched heap or framebuffer can require substantial physical RAM.
+
+### 7.4 Multiple applications and shared providers
+
+For 1/4/16 concurrent instances and distinct applications, publish:
+
+- Per-process current and peak metrics.
+- System/process-group attributable resident memory where measurable.
+- Shared code and asset pages, private writable pages and shared-service costs.
+- Runtime cache state and which provider generation is used.
+- Steady work and first-use latency under concurrency.
+
+Do not sum RSS and call the total unique physical memory. The sum of per-process lifetime peaks is also not the group peak, because peaks can occur at different times. Use simultaneous observations or a supported group-peak collector, identifying whether shared pages, file cache and service charges are included. PSS is useful on Linux, but its proportions depend on other mappings/processes; freeze or disclose the comparison population. Static executables can share their own clean file-backed pages across instances. Dylibs can share clean code across different applications, while relocation dirtiness and mutable state remain relevant.
+
+## 8. Common algorithm benchmark suite
+
+### 8.1 Suite structure
+
+The suite has three complementary levels:
+
+1. **Matched kernel:** same algorithm, input and equivalent representation; isolates generated execution more closely.
+2. **Idiomatic library/application:** each ecosystem's ordinary library/API; measures the outcome users receive.
+3. **Stress/scaling:** varied sizes, distributions, memory pressure and concurrency; finds algorithmic and resource regressions.
+
+Never mix these levels in one unlabeled ranking. A built-in native routine versus a handwritten language loop is a useful library comparison, but not an isolated JIT/codegen comparison.
+
+Each workload has a fixture version, input generator/version, fixed seeds, dimensions, semantic contract, expected outputs, memory policy and timed boundary. Existing LCG, array, recursion, dictionary and string fixtures should be extended and versioned rather than replaced without continuity. [R4] [R5]
+
+### 8.2 Initial common suite
+
+| ID | Workload | Initial input family | Main signal and correctness oracle |
+|---|---|---|---|
+| **A01** | Fixed-width integer recurrence | Runtime seed and iteration count; 10k/1m/10m iterations as budget allows | Arithmetic, loop and call overhead; exact final u32 value |
+| **A02** | Array reduction and filter/count | Contiguous u32/i32 arrays; predictable and mixed predicates | Bounds checks, vectorization, memory bandwidth; exact sum/count under declared overflow rules |
+| **A03** | Sieve of Eratosthenes | Bounds 10k/1m/10m; byte-array and bitset variants separate | Loop/index/store quality and locality; prime count and bitmap digest |
+| **A04** | Integer sorting | 1k/100k/1m items; random, sorted, reversed, duplicate-heavy | Comparison/movement/locality; sortedness plus permutation/result verification |
+| **A05** | Binary and linear search | Fixed sorted keys and pregenerated hit/miss queries | Branching and cache behavior; exact aggregate of found indices |
+| **A06** | Map build, lookup and update | Integer and string keys; hit/miss mixes and controlled key distributions | Hashing, allocation, collision behavior; independently verified final map and query sums |
+| **A07** | String building and consumption | Many small fragments; ASCII and mixed Unicode | Capacity growth, copying and rope/materialization behavior; exact final bytes/digest |
+| **A08** | UTF-8 traversal/search | ASCII, Korean, supplementary characters and combining sequences | Sequential decoding/search; scalar count, match positions and validated output |
+| **A09** | Byte hashing/checksum | Same pinned CRC/hash algorithm; 4 KiB through large supported buffers | Byte-loop/codegen versus accelerated-library behavior; exact known digest |
+| **A10** | Structured-text parsing | Same JSON bytes and fixed schema; small and multi-record inputs | Parser/text/allocation cost; exact extracted fields and errors |
+| **A11** | Graph breadth-first traversal | Deterministic CSR graph; fixed vertices/edges, cycles and unreachable nodes | Irregular memory access and worklists; distance/reachability digest |
+| **A12** | Allocate, traverse and release | Fixed-size nodes/records; declared live-set sizes | Allocator/runtime overhead and retained memory; object count and value digest |
+| **A13** | FP64 dot product | Runtime arrays at several byte sizes | Numeric loop quality; predefined numeric tolerance and FP policy |
+| **A14** | Blocked FP64 matrix multiply | 32/128/512 dimensions, reduced on constrained targets | Nested loops, locality and SIMD; same tiling in matched lane and numeric oracle |
+| **A15** | Recursive function/call probe | Existing Fibonacci/call fixtures with runtime parameters | Call/return, recursion and tiering diagnostic; exact result |
+| **A16** | Parallel reduction/worker scheduling | Fixed total work and 1/2/4/... workers where supported | Scaling, coordination and scheduling; deterministic combined result |
+
+Start per-commit execution with M00–M30 plus A01/A02/A04/A07/A08/A11 and selected existing fixtures. Run the full suite in scheduled qualification. A15 is a microbenchmark, not the headline definition of general language speed. A16 is optional until correctness and worker semantics are established.
+
+For A04 matched kernels, choose and pin an algorithm such as iterative heapsort or an agreed mergesort. Standard-library sorting is a distinct row. For A06, a matched open-addressing implementation fixes hash, capacity, probing and load factor; idiomatic `Map`/`Dict` rows may use different internals.
+
+For A09, keep the algorithm and seed identical. A hardware-accelerated CRC or a different hash is not the same generated-code test. Pure-Simple, foreign and accelerated providers get distinct provider identities.
+
+For A10, compare JSON with JSON under the same accepted-input and error semantics. A faster SDN parser processing a different format is a separate product experiment.
+
+### 8.3 Data sizes and workload preparation
+
+Publish element counts **and byte sizes**. Suggested buffer ladder for hosted numeric/byte kernels: 16 KiB, 256 KiB, 8 MiB and 128 MiB, adjusted to memory limits. These are reproducible sizes, not universal claims about L1/L2/LLC residency. Record the actual CPU cache hierarchy and whether data exceeds it.
+
+Bare-metal/32-bit lanes select bounded smaller sizes and report the exact input. Do not compare a reduced Simple workload against a full-size reference or call an out-of-memory skip a speed result.
+
+Generate inputs from a specified PRNG and seed outside kernel timing; include input generation/allocation in a separate end-to-end row. Restore mutable inputs between iterations. Repeated sorting must not accidentally time already-sorted buffers. Do not accidentally benchmark warm traversal of one tiny data set while claiming memory-bandwidth performance.
+
+For every algorithm publish:
+
+- **Kernel time:** prepared data to completed result; excludes preparation and report formatting.
+- **Task time:** fresh process or declared service request through preparation, work and completed output.
+- **Memory:** input size, peak lifecycle metric, live-state snapshot and scratch requirement.
+- **Artifact size:** executable and required closure for that workload.
+- **Build cost:** separately measured when optimization changes compile/link work.
+
+### 8.4 Numeric and text equivalence
+
+JavaScript Number's safe-integer range and `Math.imul`'s modulo-32-bit contract require deliberate workload matching. A u32 wrapping kernel must use equivalent wrapping operations and coercions; exact i64/u64 versus BigInt is a representation-cost comparison, not identical hardware-integer execution. [E10]
+
+Fix these semantics in the fixture manifest:
+
+| Domain | Required contract |
+|---|---|
+| Integer arithmetic | Width, signedness, overflow behavior, division/remainder and shift behavior |
+| Floating point | f32/f64, reduction order, NaN/infinity cases, tolerance, FMA/reassociation/fast-math policy |
+| Arrays | Element representation, bounds semantics, alignment policy and mutability |
+| Strings | Byte sequence versus Unicode scalar versus grapheme semantics; encoding and normalization |
+| Maps | Equality, ordering if observable, key representation and duplicate policy |
+| Parsers | Syntax/version, accepted values, validation and failure semantics |
+| Concurrency | Worker count, total work, ordering, completion and synchronization guarantees |
+
+Use typed numeric arrays in the Bun matched-layout lane where appropriate. Never allow undefined signed overflow in a C reference while requiring defined overflow behavior in Simple. Strict FP and relaxed/vectorized FP are separate rows when their allowed transformations differ.
+
+A UTF-16 code-unit loop is not equivalent to UTF-8 scalar decoding. Korean text is useful in the corpus, but also include supplementary and combining characters to exercise distinctions that BMP-only examples miss.
+
+### 8.5 Prevent deleted or deferred work
+
+Use runtime-supplied inputs and externally checked results. Inspect selected optimized code or diagnostic counters when suspiciously large speedups suggest work was removed.
+
+A checksum or black-box helper does not by itself prevent constant folding of compile-time inputs; Google Benchmark explicitly documents this limitation. Avoid putting a volatile access, foreign call or full optimization barrier in every inner-loop iteration, because that changes the computation being studied. [E11]
+
+String-building benchmarks must consume and verify the full contents. Measuring only string length can omit the eventual output/search work. Rope streaming is valid when it satisfies the task; require contiguous materialization only in a separately named flatten-to-buffer workload. Publish build-only diagnostics separately and include useful byte consumption in the end-to-end result.
+
+Verify full semantics before admitting timing: a scalar checksum can collide. Use independent expected data or multiple invariants as appropriate, including sortedness/permutation, graph distances, parser fields and exact output bytes. Keep oracle computation outside the measured kernel unless validation is the workload.
+
+### 8.6 Complexity and performance-defect detection
+
+Run geometrically increasing problem sizes and fit/inspect growth with memory and cache boundaries in view. Flag likely quadratic copying, nested lookups, repeated UTF traversal, dictionary rebuilds and layout sorting. Scaling ratios are evidence for investigation; cache effects and fixed overhead mean they do not prove asymptotic complexity by themselves.
+
+Use existing lint/LSP diagnostics for potentially expensive source patterns and runtime profiles for confirmation. A loop-to-map/filter/reduce rewrite is accepted only if it preserves semantics and improves measured work or readability without hidden intermediate allocations. Collection pipelines are not automatically faster than loops.
+
+## 9. JIT, loader and steady-work qualification
+
+### 9.1 Warmup is an observed property
+
+Record the full per-iteration series across multiple independent processes. Keep first-operation latency, tier-up work and sustained intervals visible. Declare a warmup budget and stability criterion in advance.
+
+Research on VM warmup shows that deterministic microbenchmarks do not universally reach a stable peak state. If no stable interval is observed within the budget, report that outcome and the time series rather than discarding an arbitrary fixed prefix and declaring steady state. [E12]
+
+Fresh-process repeat runs primarily warm OS/artifact caches. In-process repeats may warm JIT code, inline caches, allocator pools, providers and application caches. These are separate states even when an old report calls both “warm.”
+
+### 9.2 Hotspot evidence
+
+Use existing Spy/JIT/loader instrumentation in diagnostic runs to record:
+
+- Interpreted, baseline-compiled and optimized execution counts.
+- Compilation count, time and scratch-memory peak.
+- Promotion/deoptimization and recompilation events.
+- Native code-cache capacity, live bytes, eviction and fragmentation.
+- Provider initialization and first-use work.
+- Code executed by artifact/function identity, target ABI and generation.
+
+Instrumentation must not be mandatory on the clean release hot path. A failed backend, unsupported instruction or demotion is recorded; a seed/foreign backend cannot silently supply a claimed pure-Simple result.
+
+### 9.3 Shared optimization policy
+
+Share immutable function identity, validated target facts, dependency/retention summaries, profile format, layout hints and evidence schemas with the pure-Simple linker and loader. Keep actual code transformation in existing MIR/backend owners. The linker owns section/symbol placement and relocation; the loader owns validation, admission, mapping and publication.
+
+Loader optimization must not imply arbitrary rewriting of unverified native code during every startup. Start with prebuilt layout, direct mapping and cached validated metadata. Optional reoptimization requires the existing IR/code/version-lifetime machinery, explicit policy and a measured break-even benefit.
+
+For a compilation cost `C` and saved work `Δt` per future operation, `C/Δt` is an exploratory break-even estimate when `Δt > 0`. Include contention, code-cache memory, deoptimization and uncertainty before using it as a promotion decision. Short M00/M10 invocations should not eagerly start a heavy optimization tier without evidence that it pays off.
+
+### 9.4 Reporting comparisons
+
+Use the same positive metric definition:
+
+`time_ratio = Simple time / reference time`, where below 1 is faster.
+
+If reporting speedup, label it explicitly as `reference time / Simple time`. Never use one column for both conventions. Compute comparisons only for matching fixture version, input, machine, mode and observation boundary.
+
+Publish individual wins, ties, regressions and unavailable rows. A geometric mean can summarize a declared family of positive ratios, but it must not hide missing rows or combine binary bytes, memory bytes and milliseconds into a single opaque “overall” score. No claim of superiority on every CPU or workload follows from one aggregate.
+
+## 10. Shared architecture and MDSOC ownership
+
+### 10.1 Architecture
+
+```mermaid
+flowchart TD
+  Source["Application imports and target profile"] --> Closure["Demand and initialization summaries"]
+  Profile["Validated execution profiles"] --> Layout["Shared layout policy"]
+  Closure --> Linker["Pure Simple linker"]
+  Layout --> Linker
+  Codegen["Existing MIR and backend providers"] --> Linker
+  Linker --> Image["Native image or SMF and manifest"]
+  Image --> Native["Native OS loader"]
+  Image --> Smf["SMF or SimpleOS loader"]
+  Native --> Entry["Minimal entry and invocation"]
+  Smf --> Entry
+  Entry --> App["Application and selected UI modules"]
+  App --> Provider["Admitted optional capabilities"]
+  Profile --> Codegen
+```
+
+The shared optimization logic belongs below application entry and above format/OS-specific mechanisms. There is no new all-purpose startup framework or a second linker graph.
+
+### 10.2 Owner contracts
+
+| Concern | Owner and responsibility | Dependency restriction |
+|---|---|---|
+| Entry ABI | Existing target entry/CRT adapter; stack, invocation source, required runtime invariants | No compiler, package, UI or project registry |
+| Invocation | Borrowed token views and bounded root routing | No broad IO/SFFI hub or filesystem scan |
+| Startup policy | Existing metadata and `StartupLaunchPlan` | Pure decisions; no OS loading side effects |
+| Demand closure | Existing compiler runtime-feature/import/symbol/init summaries | No provider activation during analysis |
+| Section GC and archive extraction | Existing pure-Simple linker owners | No duplicated per-launch graph discovery |
+| Layout policy | Existing native layout solver and linker placement contract | Target facts and profiles, no platform syscalls |
+| Format writers/relocations | ELF/PE/Mach-O/SMF target implementations | Shared semantic policy, format-specific correctness |
+| Mapping/provider admission | Host/SMF/SimpleOS adapters | No general CLI option semantics |
+| UI core | Shared geometry, state/events, focus, layout and draw contracts | No mandatory browser/GPU/compiler |
+| Measurement | Existing benchmark/process owners and OS collectors | No production startup dependency |
+
+Use current MDSOC capsule/manifest enforcement. Proposed logical names here must map to existing schemas and public import paths. No new frontend grammar is required.
+
+### 10.3 Shared facts, not forced shared implementations
+
+The common contract should carry:
+
+- Artifact/function identity and revision.
+- Entry/export/callback/reflection/interrupt roots.
+- Required initialization effects and dependency order.
+- ABI, pointer width, endianness and ISA requirements.
+- Format segment alignment, supported runtime page sizes and mapping granularity.
+- Emitted section sizes and relocations.
+- Profile confidence, target provenance and workload coverage.
+- Static/on-demand/resident placement and allowed capabilities.
+
+Do not equate runtime page size, linker segment alignment, cache-line alignment and Windows allocation granularity. They are distinct values. A loader may support multiple runtime page sizes while an image is built with a compatible maximum alignment.
+
+Incremental closure uses content/target/profile/compiler keys and visits changed nodes and dependents. Use linear worklist reachability where possible and stable O(n log n) ordering for large symbol sets. Keep expensive call-graph clustering, global devirtualization and profile processing outside the ordinary minimal build path unless measured costs are negligible.
+
+## 11. Native entry, arguments and initialization design
+
+### 11.1 Assembly stays at the ABI boundary
+
+Reuse current per-target entry stubs. Assembly establishes required stack/alignment/register state, captures invocation pointers and transfers to a leaf startup function. Freestanding startup also establishes board/reset/vector and selected memory-section state.
+
+Do not put general option parsing, metadata decoding, mapping or UI policy in assembly. Prefer allocation-free compiled Simple; retain a narrow C ABI bridge until the compiler supports the required entry/no-init contracts reliably.
+
+Prove the selected entry in the emitted artifact. A source `_start` file that is not linked cannot improve launch. On macOS, do not assume normal `main` receives the raw kernel initial stack merely because an assembly file aliases labels. Preserve the actual dyld/CRT entry ABI; use conventional startup when a custom entry cannot be validated.
+
+### 11.2 Borrowed invocation views
+
+Extend the existing invocation boundary with a lifetime-aware native token view, not a new public primitive:
+
+- POSIX: retain argc/argv pointers, inspect only demanded tokens, and avoid constructing an owning array for M00/M10 or root version/help.
+- Windows: keep the wide command line and selected CRT-compatible quoting semantics. Use a tested bounded cursor or existing canonical parser; defer full normalization until required.
+- SimpleOS: consume a validated invocation descriptor supplied by the loader.
+- Freestanding: omit argv unless a boot descriptor, monitor or bounded serial interface is explicitly imported.
+
+The Windows executable-name and argument quoting rules need a dedicated compatibility corpus; a POSIX-style whitespace split is insufficient. Microsoft's C startup documentation provides the reference behavior for a selected MSVC-compatible contract. MinGW and any alternate contract must be identified and tested independently. [E13]
+
+Views cannot outlive their backing invocation or be retained by providers without ownership conversion. Conversion failures are typed errors. ASCII root flags can be checked without materializing all Unicode arguments.
+
+### 11.3 Initialization tiers
+
+| Tier | Contents | Activation |
+|---|---|---|
+| ABI-required | Required relocations, TLS/security/CRT invariants, stack and platform setup | Always where required |
+| Entry leaf | Invocation access, bounded routing, direct output/exit as selected | Only capabilities demanded by the entry |
+| Route core | Selected launch policy, minimal path/text/IO | On route selection |
+| Required application closure | Semantically required initializers in dependency order | Before required use, including before main where semantics demand |
+| Optional provider | Explicit resource acquisition and operation-table publication | First admitted use or declared prewarm |
+| Diagnostics | Spy/XRay, detailed counters and allocation tracking | Diagnostic/instrumented composition |
+
+The compiler can defer an initializer only when effect/dependency/lifetime semantics permit it. An initializer is not dead merely because no exported function is called. Foreign constructors with opaque effects stay conservative.
+
+Thread-safe lazy initialization needs one publication owner, failure state and cycle handling. Do not call arbitrary callbacks while holding the loader lock. Preserve normal termination, required flush/finalizers, signal/console restoration and diagnostic startup-window invariants.
+
+Apple's launch guidance identifies pre-main initializers and third-party dynamic dependencies as startup work. This supports auditing dependencies and initialization before spending effort on handwritten flag comparisons. It does not justify bypassing required initialization. [E14]
+
+### 11.4 Ordinary output should have a small closure
+
+M10 should import the ordinary print operation without retaining the compiler, entire SFFI registry, rich formatter, locale database or UI stack unless its semantics actually require them.
+
+Use the existing print/IO owner to separate:
+
+- Constant UTF-8 text plus a known newline.
+- Small bounded integer formatting.
+- General formatting/interpolation.
+- Console/terminal-specific presentation.
+- File/network/async capabilities.
+
+Constant-format specialization can remove unused formatter branches while preserving errors and encoding. M30 can write prefix, argument and suffix from bounded views without constructing an intermediate concatenated string when the API and lifetime permit. Compare call batching and copying empirically; a tiny three-part greeting does not justify an elaborate IO subsystem.
+
+Diagnostics must show whether an owning public API or hidden runtime conversion caused allocation. Zero allocations are a strict-profile goal, not a claim that every default string/IO API is already allocation-free.
+
+### 11.5 CLI route policy
+
+Root version/help and static command help should use build-generated bytes from the same authoritative command schema. They should not instantiate command implementations.
+
+File/script arguments remain application arguments after the route boundary. Preserve `--`, value-consuming flags, empty strings, relative/absolute/drive/UNC paths, suffix ambiguity, symlinks and exit status. A file suffix is a classification hint, not executable-format validation.
+
+Normal native launch uses the OS execution contract. Source execution loads the required source/runtime provider. SMF launch validates metadata and selects its existing loader. Build, check, package and Caret routes activate only their declared capabilities.
+
+Basic app launch must not unexpectedly synchronize Git/SCV, traverse projects, rebuild code or update packages. The separate build-runner path retains its own locking and source-consistency policy.
+
+## 12. Compiler and pure-Simple linker optimization
+
+### 12.1 Exact demand closure
+
+Start from application entry, external exports, callbacks/vtables, reflection/registry declarations, interrupts, retained initialization and requested diagnostics. Resolve required archive members and relocation edges; retain only semantically demanded sections and assets.
+
+Separate declaration/re-export indexing from implementation activation. Importing a facade must not automatically root every implementation, but required module side effects still remain. Dynamic lookup needs explicit registry roots or conservative retention; do not silently remove dynamically reachable code.
+
+Cache summaries by source content, compiler revision, target ABI, runtime family and profile. Explain missing-symbol ownership at the leaf owner instead of adding a global runtime archive to hide the problem.
+
+The inspected ELF section-GC implementation is the starting owner for relocation reachability and unwind-related retention. Cross-format improvements should expose consistent decisions while preserving format-specific rules. [R7]
+
+### 12.2 Correct and activate existing layout work
+
+The source audit establishes useful machinery, together with concrete follow-up items:
+
+1. Trace `solve_layout` and its writer to the final link path. Require actual emitted ordering evidence.
+2. Replace fixed 4096-byte assumptions with explicit target/image layout policy and runtime-compatible alignment.
+3. Use real emitted function/data sizes for final placement. MIR block-count estimates are planning estimates only.
+4. Replace quadratic hotness/size sorts for substantial modules with a stable O(n log n) implementation; keep deterministic symbol-ID tie-breaking.
+5. Reconcile the page-packing helper with the actual algorithm, including oversized functions, alignment, trampolines and branch range.
+6. Cluster startup code together with the constants/metadata it touches, while preserving required permission boundaries.
+7. Measure pages touched to useful output/frame and padding added, not just estimated page count.
+8. Keep a low-cost deterministic layout when profiles are absent, stale or incompatible.
+
+The inspected helper described as first-fit decreasing actually fills the current page and advances; the main solver does not invoke it. Treat that as a design/code reconciliation task, then choose the measured layout strategy. Do not assume a comment proves bin packing. [R8]
+
+Apple explicitly advises fetching architectural page/cache facts instead of hardcoding Intel-era assumptions. The build-time layout must still obey the target executable format and all supported runtime page configurations. [E15]
+
+Profile collection should cover help, file launch, common algorithms and first UI frame. A layout trained only on `--help` can harm other routes. Use holdout workloads, stable identities, compatible generations and explicit profile validity. Do not page-align every small function or group if the padding exceeds the saved faults.
+
+### 12.3 Optimization priority table
+
+| Priority | Change | Expected mechanism | Required guardrail |
+|---|---|---|---|
+| P0 | Narrow IO/runtime/UI imports | Smaller code/data/init closure | Exact symbol and initializer ownership |
+| P0 | Correct archive extraction and section GC | Remove unreachable payload | Retain ABI, reflection, callbacks and interrupt roots |
+| P0 | Remove accidental eager provider imports | Avoid pre-entry load/relocation/init | Explicit declared first-use path |
+| P0 | Skip unused arg materialization/runtime services | Reduce startup work and transient memory | Lifetime and initialization correctness |
+| P1 | Profile-informed code/data order | Reduce startup page touches and instruction misses | Target facts, emitted layout, multiple routes |
+| P1 | Size-oriented codegen for cold code | Reduce file/code-cache footprint | Preserve hot-kernel performance |
+| P1 | Capacity-aware buffers and shared constants | Reduce copies, allocations and dirty pages | Bounds, immutability and identity semantics |
+| P1 | Selective inlining/devirtualization | Improve measured hot paths | Code growth, compile budget and fallback correctness |
+| P2 | Safe ICF and generic sharing | Deduplicate equivalent code/data | Address identity, ABI and debug correctness |
+| P2 | ThinLTO/PGO or equivalent provider | Cross-module optimization | Explicit release profile and measured build cost |
+| P2 | Asset subsetting/on-demand cold-data compression | Reduce distribution and first-touch work | Required glyphs/features and decompression RAM disclosed |
+
+GNU ld documents section collection and dependency-retention options. Microsoft documents COMDAT removal and warns that identical folding can merge addresses and complicate debugging. Apply flags through target/linker capability checks, not a universal list. [E16] [E17]
+
+| Format/toolchain | Candidate mechanisms to evaluate |
+|---|---|
+| ELF | Function/data sections, section GC, hidden internal visibility, exact exports, appropriate `--as-needed`, safe folding, order/layout control |
+| Mach-O | Dead stripping, exact exports, compatible dylib elimination, order files and separate symbols; sign the final artifact |
+| PE/COFF | COMDAT/function packaging, `/OPT:REF`, safe `/OPT:ICF`, selective exports and separate PDB |
+| Bare metal | Linker-script roots/KEEP, exact board sections, unused-section elimination, XIP and selective RAM placement |
+
+Required constructor-only dependencies must not disappear under an overbroad “unused library” policy. Keep necessary unwind, TLS, relocations, CFG/CET/BTI/PAC, ASLR, stack protection, signatures and exception/fault paths. A no-unwind composition needs the existing proof/contract, including FFI interactions.
+
+### 12.4 Heavy optimizers and backend neutrality
+
+ThinLTO uses module summaries and supports incremental caching; it can inform Simple's summary/cache architecture and serve a selected LLVM release lane. It is not a reason to add LLVM work to a pure-Simple fast path that does not otherwise need it. Record link CPU time, wall time, peak memory and cache size. [E18]
+
+BOLT's documented input scope is x86-64/AArch64 ELF, with symbol/relocation requirements. It is an optional research/reference lane for suitable large binaries, not the cross-platform solution for every CPU, OS or tiny firmware image. Reuse useful profile/layout ideas behind Simple's existing owners. [E19]
+
+For algorithm bottlenecks, inspect bounds-check elimination, scalar replacement, boxing, copies, vectorization, aliasing, calls and allocation before adding global aggressive passes. Export optimization explanations through the existing diagnostic/LSP system. LLVM's structured optimization remarks are a useful reference for pass/decision evidence, not a mandatory runtime dependency. [E20]
+
+## 13. Launch metadata, mapping and optional providers
+
+### 13.1 Native and SMF paths
+
+Reuse `SIMPLE_LAUNCH_V1`, `.launch_meta`, `StartupLaunchPlan`, existing segment plans and receipts. Version existing contracts compatibly; do not introduce a parallel metadata stream.
+
+For a launch:
+
+1. Resolve the requested artifact under target path semantics.
+2. Open once where possible, establish identity/generation/length and read bounded required metadata.
+3. Validate format, ISA/ABI, segment bounds, capabilities and required provenance.
+4. Produce the pure launch plan.
+5. Execute through the native OS loader or the validated SMF/SimpleOS mechanism.
+6. Record actual mapping/read/provider behavior in diagnostic evidence.
+
+Native ELF/PE/Mach-O executables should use normal OS process creation/loading. Do not read the full file, manually map it and jump merely to call the path “fast startup.”
+
+SMF/read-only caches may use validated mapped views to avoid copies. Measure bounded read against mapping for small artifacts, mapping against first-touch cost, and mapping count/fragmentation. Use the actual page/granularity rules, not a universal 4 KiB assumption.
+
+### 13.2 Identity, failure and prefetch
+
+Prefer immutable artifact generations with atomic install and rollback. Cache validated metadata by content/generation plus ABI, profile and compiler/format compatibility. A path-only cache is insufficient after replacement or mutation.
+
+Required security verification remains authoritative. Where install-time verification and protected immutable identity satisfy the product's trust contract, avoid redundant whole-file hashing on every launch. Otherwise perform the verification and report its cost.
+
+Handle truncation, overflow, malformed metadata, permission failure and mapping faults. Expose buffered fallback as buffered loading, not mmap success. Keep handles/mappings alive for all borrowed views and executable references.
+
+Prefetch is bounded and best-effort: startup index, hot code/data and needed first-frame assets only after cold-run evidence. It must not execute code or initialize providers. Include unused prefetch IO, memory pressure and first-touch cost in the comparison.
+
+### 13.3 Provider state and placement
+
+Use one existing capability/operation-table owner with a state equivalent to:
+
+`unrequested → validating → loading → initializing → ready`, with explicit failure and cycle states.
+
+Activation is single-flight. Verify ABI, target, dependency closure and artifact generation before publication. Preserve handles while functions/objects refer to them. Do not unload a live provider unless the existing generation/epoch/hot-swap lifetime protocol proves safety.
+
+Placement is independent of API:
+
+| Placement | Use |
+|---|---|
+| Static reachable | Minimal essentials, portable distributions, no-dynlib targets |
+| Shared on demand | Hosted optional substantial features |
+| Resident | Explicit SimpleOS/firmware service or function-table binding |
+| Unsupported | Required mechanism is absent on that target |
+
+An ordinary native import can load a DLL before main. MSVC delay-load support is one available mechanism; other supported toolchains may use explicit secure library activation. Do not call deferred entry points from loader initialization callbacks. [E21]
+
+Avoid per-widget DLL fragmentation. Use a few coherent capability packages with exact export ownership. First-use delay remains visible as `T_feature_first_use`; moving the same pause from launch to first click does not make it disappear.
+
+## 14. Canonical TUI/GUI profiles and UI measurements
+
+### 14.1 One semantic stack per surface
+
+Retain the same geometry, component identity, event, focus, clipping, state and draw contracts across tiny and full profiles. Existing immediate-mode TUI and bounded retained state can coexist as compatible views; do not force a retained GUI tree into a plain terminal app.
+
+Migrate reusable Tiny primitives behind canonical owners and compatibility facades. Preserve existing Tiny component IDs and old embedded lanes. A tiny application imports ordinary selected modules; it must not receive a second independently behaving `TinyButton` API.
+
+### 14.2 Selectable module graph
+
+| Capability | Minimal CLI | Tiny TUI | Tiny GUI | Full/optional |
+|---|---|---|---|---|
+| Entry/argv/output | Only if used | Selected static | Selected static | Same contracts |
+| Geometry/events/clipping | — | Selected static | Selected static | Shared |
+| Focus/input/basic layout | — | If interactive | If interactive | Shared |
+| Terminal cells/style/diff | — | Selected static | — | Same terminal owner |
+| Draw commands/raster | — | Only if used | Selected static | Alternate renderers |
+| Widgets | — | Only imported types | Only imported types | No global registry root by default |
+| Fonts/text shaping | — | Required width/grapheme support | Selected glyphs/shaping | Full demanded repertoire |
+| Window/input/presentation | — | Terminal adapter | One chosen platform adapter | Extra providers |
+| GPU/Skia/media/web/editor/LSP | — | Explicit imports | Explicit imports | Demand-loaded or selected static |
+
+A profile allowlist is permission to import capabilities, not a forced linked list. Dynamic widget lookup declares its registry root explicitly. An out-of-profile capability yields a useful compile-time reason path and an explicit profile-extension suggestion.
+
+### 14.3 TUI implementation
+
+Reuse terminal, style, layout, cell and widget owners. Keep ANSI/VT output independent of rich editor/browser dependencies. Terminfo, mouse extensions and advanced terminal protocols remain selectable where required.
+
+Use bounded input decoding, reusable cell/dirty-run buffers, batched writes and sequential text traversal. Check whether repeated scalar indexing causes rescans. Preserve Unicode width/grapheme behavior for the declared repertoire; ASCII-only is an explicit constrained profile.
+
+POSIX terminal mode/resize and Windows VT/console behavior need separate adapters. A pipe must not trigger alternate-screen/raw-mode setup. Restore terminal state on normal exit, errors and cancellation. Measure terminal-emulator rendering separately from bytes delivered to a pseudo-terminal.
+
+### 14.4 GUI implementation
+
+Reuse semantic state and draw contracts with one selected first-frame renderer/presentation adapter. For a simple interface, software rendering and small preselected fonts are candidates; full applications may legitimately require native/GPU/text services before useful readiness.
+
+Keep draw buffers, clipping, layout and dirty regions reusable. Avoid full CSS/HTML parsing for code-defined UI, eager font discovery, loading every GPU backend to pick one, duplicate framebuffers, and retained diagnostic counters in strict release closure.
+
+Preserve current child indexing, CSS buckets, visible-text and paint caching. Import accessibility, IME, complex shaping and native behavior whenever the profile's product semantics require them. Do not silently degrade those features to obtain a smaller screenshot.
+
+### 14.5 UI fixtures
+
+| ID | Fixture | Required observations |
+|---|---|---|
+| U01 | TUI one static text/box | Artifact closure, first bytes, actual terminal frame where observable |
+| U02 | TUI list/input/focus | First useful frame, first key response, resize, diff writes, restoration |
+| U03 | GUI label/button | Essential assets, first useful presented frame, click response |
+| U04 | GUI list/input/scroll | Layout/paint work, memory, event latency, Unicode/input correctness |
+| U05 | Representative full Caret TUI/GUI | Optional-provider first use, steady work and realistic application closure |
+| U06 | Concurrent UI applications | Shared code/assets/services, private RAM and aggregate responsiveness |
+
+Hold dimensions, fonts, glyph repertoire, visible widgets, DPI, theme and presentation semantics constant for matched comparisons. Report full readiness and first optional-feature latency alongside first frame.
+
+### 14.6 External reference lessons
+
+| Reference | Verified relevant characteristic | Design lesson |
+|---|---|---|
+| termbox2 | Terminal IO abstraction | Keep terminal mechanisms a small leaf [E22] |
+| FTXUI | Separate screen, DOM/layout and component layers | Preserve module boundaries and equivalent fixture layers [E23] |
+| microui | Fixed-memory immediate UI with caller-provided input/rendering | Bounded state and drawing contracts without a second application API [E24] |
+| LVGL | Configurable embedded rendering/widgets and explicit display/memory requirements | Account for assets, working memory and framebuffer separately [E25] |
+
+These are comparison/reference implementations, not new mandatory dependencies. LVGL's published minimum flash/RAM figures are not measured equivalent Simple application sizes. Build equivalent fixtures and report enabled features before making numerical comparisons.
+
+## 15. Platform and CPU qualification
+
+### 15.1 Target matrix
+
+The rows below define intended qualification lanes. They do not certify that every listed combination already works.
+
+| Target family | Entry/loading approach | Measurement and artifact audit | Specific acceptance conditions |
+|---|---|---|---|
+| Linux x86-64/AArch64/RISC-V64 and other existing triples | Normal ELF entry/CRT or validated minimal entry; native exec; existing SMF mapping | ELF headers/imports/relocations/maps, monotonic controller, perf counters and proc memory | Correct libc/ABI, page sizes, ISA baseline, provider imports and actual target execution |
+| macOS arm64/x86-64 | Correct dyld/main ABI; signed final image and compatible providers | Mach-O load commands, dyld/VM evidence, Instruments where available | No raw-stack assumption at normal main; signing and runtime policy intact; native versus translated execution labeled |
+| Windows x64/arm64 and supported x86 lanes | Native PE process creation, wide command line and proper CRT/TLS/security setup | PE imports/sections, native monotonic timing, ETW/WPA, working-set/private-commit collectors | MSVC and MinGW separately identified; correct quoting, long paths and loader behavior |
+| FreeBSD | Its native ELF/CRT/loader and terminal APIs | ELF tools, native tracing, validated resource-usage collector | Native FreeBSD run before claims; no Linux syscall/loader assumptions |
+| Other BSDs | OS-specific supported entry and loader | Per-OS native tools and collectors | Separate OpenBSD/NetBSD/DragonFly qualification; no inherited FreeBSD pass |
+| Hosted SimpleOS | Existing guest/host-adapter process invocation | In-guest receipts plus host-service attribution | Actual guest artifact; filesystem authority and buffer/map distinction |
+| Bare-metal SimpleOS with MMU | Board boot, kernel process loader, implemented VM services | Guest counters, hardware/valid emulator evidence | Correct permissions, file-backed capability, shared/private ownership |
+| Bare-metal SimpleOS without MMU | Static/resident task composition | Flash/RAM/stack/boot measurements | Explicit isolation limits and no demand-paging claim |
+| Freestanding without SimpleOS | Board crt0/reset and static image | Link map, flash payload, RAM, timer/GPIO ready evidence | No accidental OS/runtime/provider dependency |
+
+### 15.2 32-bit and ISA coverage
+
+Include supported x86-32, ARM/Thumb-32 and RISC-V32 targets alongside 64-bit counterparts. Determine actual triples from the existing target registry. Verify pointer truncation, integer helpers, alignment, calling convention, stack limits, relocations, TLS, atomics and branch ranges.
+
+Portable scalar kernels form the common comparison. ISA-specialized SSE/AVX/NEON/SVE/RVV paths are separate capability-selected lanes. Record compile-time minimum ISA and runtime dispatch choice. A high-end host build must not silently require instructions missing from the advertised baseline.
+
+Cross-compilation proves construction/linking, not execution correctness or performance. Emulation is useful for correctness and unsupported-hardware development; emulator timing is not native target performance.
+
+Use separate support columns:
+
+`source present → builds → links → executes correctly → structurally audited → performance measured → release qualified`.
+
+A missing comparator or missing board does not turn a lane into a pass. Mobile/web can inherit the profile/evidence model in later work, but this plan does not claim unrestricted dynamic native code loading on those platforms.
+
+## 16. SimpleOS and freestanding completion
+
+### 16.1 SimpleOS capability levels
+
+Reuse `src/os/kernel/loader/{app_registry,loader_api,dylib_registry,smf}.spl` and existing VFS/process/window services. Implement only gaps confirmed by source and executable tests.
+
+| Level | Capability | Required evidence |
+|---|---|---|
+| S1 | Buffered artifact access/cache | Correct identity, bounds, lifecycle and explicit “buffered” receipt |
+| S2 | Read-only file mapping | Page/offset/length contract, backing identity and permission behavior |
+| S3 | Executable VM mapping | Validated segments/relocations, execute permission, cache synchronization and fault handling |
+| S4 | Shared clean code/data pages | File identity+offset+generation keys, refcounts and private mutable state |
+| S5 | Dynamic/resident provider admission | ABI/version/capability checks, safe binding/publication and lifetime |
+| S6 | Shared UI/system services | IPC/shared-buffer semantics and system memory/cost attribution |
+| S7 | Pressure/recovery | Reclaim advisory pages, preserve live mappings, typed failure and release on exit/update |
+
+VFS read-ahead or an executable-byte cache is not proof of S2–S4. With no MMU, select static/resident composition and available MPU protection; do not expose a fake mmap/demand-paging success.
+
+Hosted launch must read the actual filesystem artifact when that is its contract. Keep existing special resident/GOT dispatch confined to its declared bare-metal lane. Ordinary host ABI GOT/PIC machinery is a separate mechanism.
+
+Window-manager hover prefetch may warm bounded metadata/pages, but must not activate an app or provider. Include shared renderer/compositor memory and IPC latency. Resident services are not in-process DLLs.
+
+### 16.2 Firmware profiles
+
+| Profile | Included | Omitted unless explicitly required |
+|---|---|---|
+| `bare-min` | Reset/vector, board requirements, app and essential intrinsics/fault path | Heap/GC, hosted IO, threads, UI, dynamic loader |
+| `bare-cli` | bare-min plus bounded UART/monitor input/output | Filesystem, general shell and hosted argv |
+| `bare-tui` | Selected canonical terminal/layout/widgets and static/reusable cells | Full editor/web/network and undeclared Unicode assets |
+| `bare-gui` | Selected canonical state/draw/widgets, display/input adapter and font subset | Desktop frameworks, browser, general GPU/font discovery |
+| `simpleos-bare-app` | Exact app closure bound to declared resident/kernel services | Duplicate kernel services or arbitrary host DLL ABI |
+
+A firmware empty main needs a specified completion marker/fault/idle policy because there may be no process exit. Report reset-to-marker and image/memory separately from hosted launch-to-exit. Hello can use a real UART/display; semihosted IO must be labeled and not compared as hardware UART latency.
+
+Use linker-script ownership for vectors, startup, hot/cold text, RO assets, data load image, BSS, noinit, stacks, optional heap and device regions. Preserve required roots and interrupt ABI helpers. No blanket skipping of BSS/data initialization.
+
+Place constants/assets in flash/XIP where supported; copy only selected hot code/data when measured. Validate noinit state before use. Include flash latency, alignment and instruction-cache behavior.
+
+### 16.3 Memory equations and UI buffers
+
+Report:
+
+`flash_load = executable code + read-only data/assets + initialized-data load image + mandatory image metadata`.
+
+`reserved_RAM = initialized data + BSS + explicit pools/framebuffers + reserved stacks + reserved heap`.
+
+Also measure peak stack/heap/live use; reservation is not usage. Board/vendor firmware and SimpleOS kernel/services are separately itemized and included in a complete system total.
+
+For RGB565, a 320 × 240 full frame is **153,600 bytes**; a 320 × 16 strip is **10,240 bytes**, before alignment, metadata, additional buffers and driver requirements. These values are arithmetic, not measured Simple memory. Strip rendering cannot replace a full framebuffer where the display controller requires one.
+
+Noalloc profiles use caller-owned buffers/pools, checked capacity arithmetic and explicit overflow outcomes. Validate transitive allocation and runtime helpers rather than trusting the profile name.
+
+## 17. Evidence contract and result presentation
+
+### 17.1 Extend current receipts
+
+Do not create an unrelated benchmark database or mandatory background service. Reuse current admission, artifact identity, SDN receipts and SSpec/SPipe output owners, with a versioned schema extension.
+
+Each measurement binds:
+
+| Category | Required fields |
+|---|---|
+| Source/build identity | Commit, tree, dirty/sealed source identity, compiler/runtime/linker hashes, backend, flags, runtime family |
+| Artifact | Exact path identity, digest, executable format, target, entry, required and optional closure |
+| Fixture | ID/version, semantic mode, input digest/generator, argv and expected output/exit |
+| Platform | OS/build, CPU model/features, pointer width, page/cache facts, host/guest/emulator, power/thermal context |
+| State | Process freshness, artifact cache, persistent cache, provider state, working directory/environment policy |
+| Timing | Clock/source, milestones, raw samples, repetitions, warmups, invalidation policy and intervals |
+| Memory | Metric name, API, units, lifecycle/observation point, validity and sampled/peak distinction |
+| Execution | Output/exit result, provider/backend selection, JIT promotion/demotion, fallback status |
+| Storage | Artifact/dependency/package/scratch/cache bytes, counts and unique-identity rules |
+| Result status | Complete, failed, unavailable, unsupported, invalid or unmeasured with reason; map compatibly to current enums |
+
+An execution can be correct while a memory collector is unavailable. Preserve per-metric status so one valid number does not imply that every column was measured.
+
+### 17.2 Illustrative logical receipt
+
+This is a proposed field contract, not a claim that this exact SDN syntax or schema is already accepted:
+
+```sdn
+benchmark:
+  schema: "extend-current-perf-receipt"
+  fixture: "M30-argument-greeting"
+  fixture_version: 1
+  execution_mode: "native-aot"
+  application_args: ["World"]
+  expected_stdout_utf8: "Hello World\n"
+  expected_stderr_utf8: ""
+  expected_exit_code: 0
+
+  provenance:
+    commit: "<actual-source-commit>"
+    artifact_digest: "<actual-artifact-digest>"
+    compiler_digest: "<actual-compiler-digest>"
+    target: "<actual-target-triple>"
+    fallback_used: false
+
+  state:
+    process: "fresh"
+    artifact_cache: "warm"
+    persistent_code_cache: "not-applicable"
+    shell: "none"
+
+  measurements:
+    status: "unmeasured"
+    output_latency_us: null
+    complete_latency_us: null
+    peak_memory:
+      status: "unmeasured"
+      metric: "<platform-specific-metric>"
+      collector: "<collector-and-version>"
+      coverage: "<lifecycle-or-sampled>"
+      bytes: null
+
+  storage:
+    executable_bytes: null
+    required_deployment_bytes: null
+    optional_installed_bytes: null
+    debug_symbols_bytes: null
+```
+
+Unknown values remain absent/null with a reason. A measured zero is valid for zero output bytes or zero owned allocations; missing latency/RAM cannot be encoded as a successful zero.
+
+### 17.3 Report layout
+
+Use separate tables so no metric is disguised:
+
+**Minimal applications**
+
+| Fixture | Mode/target | Executable B | Required closure B | Warm useful-output p50/p95 | Complete p50/p95 | Peak metric and B | Status |
+|---|---|---:|---:|---|---|---|---|
+| M00 | pending qualification | — | — | N/A | — | — | Unmeasured |
+| M10 | pending qualification | — | — | — | — | — | Unmeasured |
+| M20 | pending qualification | — | — | N/A | — | — | Unmeasured |
+| M30 | pending qualification | — | — | — | — | — | Unmeasured |
+
+**Algorithms**
+
+| Fixture/input | Semantic lane | First task | Kernel ns/op or throughput | Warmup/stability | Peak/live memory | Correctness | Ratio |
+|---|---|---|---|---|---|---|---|
+| A01–A16 | defined per manifest | — | — | Unobserved | — | Not run | — |
+
+**UI and deployment**
+
+| Fixture | First useful frame | First input | First optional feature | Installed union | Private/proportional memory | Presentation evidence |
+|---|---|---|---|---|---|---|
+| U01–U06 | — | — | — | — | — | Not run |
+
+Attach raw samples, exact invocations, build/link/import manifests, collector versions and reason chains. Visual plots of warmup/scaling can be generated from real results later; no illustrative chart should look like measured performance.
+
+## 18. Acceptance gates and engineering budgets
+
+### 18.1 Hard gates first
+
+| Gate | Required condition |
+|---|---|
+| Correctness | Exact output/exit or workload oracle passes; no admitted speed result on wrong work |
+| Provenance | The measured artifact matches the recorded compiler/runtime/target and no forbidden substitution occurred |
+| Measurement validity | Collector/clock work; missing data is explicit; no shell/build work hidden in direct-startup rows |
+| Minimal closure | No undeclared compiler/UI/network/project/provider activation in M00–M30 |
+| Invocation | Correct Windows/POSIX/guest argument semantics and lifetime |
+| Initialization | Required order/effects/security/teardown preserved |
+| UI equivalence | Stable contracts, required accessibility/text/input and useful-frame semantics |
+| Target execution | Actual target executed; cross-link-only and emulated evidence labeled |
+| Build stability | Phase 3/4, native/debug/XRay and relevant SFFI paths remain correct |
+
+Zero owned allocations on minimal Stage-0 and selected noalloc fixtures is a testable target. Do not equate it with “the OS/CRT allocated no memory.”
+
+### 18.2 Baseline-relative regression policy
+
+Ratify thresholds after measuring each stable target lane:
+
+- Size is deterministic for a fixed reproducible composition; investigate any unaccounted increase in required closure.
+- Startup/algorithm regression gates should exceed both a declared practical tolerance and observed statistical uncertainty. An initial **5%** review threshold is reasonable as a proposal, but near-zero timings also need a declared absolute tolerance.
+- Memory uses named metrics and target-specific variability. Use absolute page/byte deltas as well as percentages; a 1-page change can dominate a tiny fixture.
+- Default-build compile/link time and peak memory get a separate review gate, initially around **5%** on controlled lanes.
+- Heavy release optimizations report their build-time/memory cost explicitly instead of being charged to the fast development default.
+
+Do not compensate a serious correctness, memory or tail-latency regression with a favorable summed score. Accept tradeoffs per product profile and publish all four axes.
+
+### 18.3 Retained aspirational budgets
+
+These are research goals inherited/refined from the preceding plan, not measured facts or universal limits:
+
+| Profile | Starting aspiration | Qualification rule |
+|---|---|---|
+| Minimal native Hello/argv | Approximately ≤64 KiB app-owned stripped artifact where target format/runtime policy permits | Report signed and complete deployment size; replace with a justified target-specific envelope after baseline |
+| Stage-0 help/version | No heavy providers, owned heap allocation or project traversal; representative warm Linux median around ≤2 ms if feasible | Use the measured native OS/CRT floor and direct-launch controller |
+| Tiny TUI | Roughly 128–256 KiB app artifact and ≤10 ms warm first useful output on a representative host | Equivalent features and terminal boundary fixed |
+| Tiny GUI | Roughly 256–512 KiB essential app/assets and ≤50 ms warm useful frame on a representative desktop | Required platform frameworks/services disclosed |
+| Bare-min | Roughly 4–16 KiB flash for a simple selected board/noalloc fixture | Mandatory board/runtime image separated and included in total |
+| Bare GUI | Roughly 128–256 KiB code/essential assets for bounded widgets | Framebuffer, stack/pools and board support counted separately |
+| Full application | Seek ≥25% reduction in required app-owned size or useful startup time | No material hidden regression in the other axes; same functionality |
+
+No universal RSS target is imposed before an honest measurement floor exists. Establish per-platform budgets for M00 peak memory, M10/M30 increments, persistent live memory and JIT code-cache growth. This is more actionable than assigning one “RAM size” target to Linux PSS, Windows commit and macOS footprint.
+
+For algorithms, aim first for correctness and removal of concrete bottlenecks. Then compare with C/Rust/Go/Bun by workload and mode. A goal to outperform Bun is evaluated on supported matched rows; it is not a promise across all algorithms or unsupported CPUs.
+
+## 19. Implementation roadmap and experiment order
+
+### 19.1 Work packages
+
+| Step | Deliverable / existing owners | Exit evidence |
+|---|---|---|
+| **0 — Freeze evidence** | Pin source/artifacts; inventory entry, imports, initializers, modes and existing receipts | No mixed seed/native labels; current library/link policy reconciled |
+| **1 — Repair measurement** | Extend existing performance/process harness owners with direct launch, monotonic timestamps, typed memory and exact-byte validation | Native controls, missing-tool/API tests, short-process/argv/output tests pass |
+| **2 — Add M00–M30** | Reuse startup/perf fixture hierarchy and reference-language adapters | Independent artifacts and complete size/startup/memory rows on first host |
+| **3 — Reduce minimal closure** | Startup, CLI, IO, CRT, runtime/provider and linker owners | Explain every retained module; no accidental heavy imports/init; argument/output parity |
+| **4 — Validate mapping/providers** | Existing launch-plan/SMF/host adapters | Correct source identity, actual map/read receipts, first-use and failure behavior |
+| **5 — Fix layout path** | Existing native layout solver plus pure-Simple format writers | Actual size/order/page policy, scalable deterministic sorting, emitted-layout evidence |
+| **6 — Add common algorithms** | Existing cross-language and interp/JIT fixture owners | Matched semantics/oracles, kernel/task boundaries, size ladder and warmup series |
+| **7 — Optimize measured kernels** | Existing MIR/backends/runtime/collections/text owners | Explainable per-workload improvements with memory/code-size/build-cost deltas |
+| **8 — Canonicalize TUI/GUI profiles** | Existing TUI/Tiny/GUI/Engine2D owners | Same public semantics; strict closure; first useful frame/input and optional providers |
+| **9 — Complete targets** | Platform/OS/board adapters | Linux/macOS/Windows/FreeBSD first, then each supported 32-bit/RISC-V/BSD/SimpleOS/board lane |
+| **10 — Productize** | Release/package, build runner, LSP/MCP and documentation owners | Reproducible manifests, measured budgets, atomic install/rollback and explicit support matrix |
+
+Parallelize platform collectors and fixtures after the shared metric/argv contract is fixed. Parallelize TUI/GUI changes only after shared semantic ownership is agreed. Keep bootstrap migration separate from application optimization unless emitted artifacts prove a shared dependency must change.
+
+### 19.2 First experiment sequence
+
+1. Build M00–M30 from the same admitted compiler/profile.
+2. Run correctness, artifact/import/init inspection and direct warm lifecycle timing.
+3. Establish valid peak-memory collection and diagnostic held companions.
+4. Compare M10 ordinary output with its leaf-output companion.
+5. Compare owning versus borrowed argv where available.
+6. Remove one confirmed unexpected import/initializer or eager dependency.
+7. Rebuild and compare all four metrics with the same harness and controls.
+8. Add A01/A02/A04/A07/A08/A11 to catch steady-work and memory regressions.
+9. Evaluate layout, size-codegen and optional PGO independently before combining them.
+10. Re-run representative UI and broader algorithms before release acceptance.
+
+An ablation table records each change alone, then selected combinations. Keep the previous artifact/profile as rollback. A smaller executable with worse first interaction or greater live memory is a tradeoff to explain, not an unconditional improvement.
+
+### 19.3 Harness validation cases
+
+The harness itself needs meaningful tests because invalid evidence can drive wrong optimization:
+
+- Correct and deliberately wrong output, nonzero/signaled exit, stderr separation and output truncation.
+- Empty/spaced/Unicode arguments and target-specific quoting.
+- Missing executable, unavailable collector, failed memory API and zero legitimate counters.
+- Known native empty control, an intentional delay control and a touched-memory allocation control.
+- Child shorter than polling interval; sampled-versus-lifetime memory status.
+- Output before exit and delayed flush, proving milestone separation.
+- Timeout/cancellation cleanup including child processes.
+- Clock/unit conversion and process identity/digest association.
+- Cold/path-cache labeling and preparation outside the timed region.
+- Seed/fallback/backend-demotion rejection and no stale prior-run report reuse.
+
+Do not add artificial delay or allocation to the real minimal fixture merely to make a collector test pass.
+
+## 20. Packaging, documentation and traceability
+
+### 20.1 Composition and release artifacts
+
+Keep build/bootstrap Phase 3 local-host and Phase 4 release/debug/provider production separate from end-user application packaging. A runtime-family choice, optimization level and static/shared placement are separate dimensions.
+
+Recommended coherent package groups are the minimal launcher/runtime, substantial command providers, selected UI extensions/assets and separate symbols. Reuse existing package ownership and registry/release infrastructure. Avoid a new DLL per widget or duplicate runtime generation in every package.
+
+Install a compatible generation atomically, resolve from trusted roots, retain rollback/offline behavior and report required versus optional bytes. No automatic package download/update is part of M00–M30 or ordinary basic launch.
+
+Illustrative profile concepts—map to current SDN schemas:
+
+| Dimension | Example choices |
+|---|---|
+| Optimization | default release, release-small, explicit PGO/LTO release, diagnostic |
+| Runtime family | Current GC/NoGC, sync/async, mutable/immutable/noalloc families as supported |
+| Placement | static reachable, shared on demand, resident |
+| UI capability profile | none, restricted TUI, restricted GUI, full declared application |
+| Target | Existing target triple plus required CPU/OS/board facts |
+| Asset policy | Selected font/image repertoire and buffer strategy |
+
+A strict profile rejects undeclared capability growth with a reason chain. It does not silently expand to full UI because a barrel import exposes extra symbols.
+
+### 20.2 Repository document owners
+
+Update the authoritative architecture/design/plan/spec sources when implementation is accepted:
+
+| Owner | Update |
+|---|---|
+| Startup architecture and `simple_app_startup` documents | Entry/invocation tiers, timing milestones, actual binary proof |
+| Runtime optional-provider size architecture/design/plan | Required deployment union, import/init gates, placement and memory semantics |
+| Existing performance harness/spec/report owners | M00–M30, algorithms, direct controller, memory/cache/status schema |
+| Native layout/linker documentation | Target facts, emitted sizes, actual consumer path, profile validity and complexity |
+| Tiny TUI/GUI design | Canonical import profiles, stable types/IDs, first-use/render/memory fixtures |
+| SimpleOS VM/VFS/loader/window guides | Capability levels, true mapping versus buffered/resident paths and service accounting |
+| Freestanding/runtime-family guides | Flash/RAM/stack equations, board closure and noalloc proof |
+| Phase 3/4 and release/package guides | Library composition versus compile granularity, provenance and support matrix |
+| LSP/MCP/build runner | Retention reasons, unexpected provider/init diagnostics and performance evidence navigation |
+
+Use existing spec hierarchy and configured generated-output roots. Do not introduce new top-level temporary/output directories. Historical harness output defaults should be migrated through the established path policy, preserving report identity and compatibility.
+
+Maintain a traceable chain:
+
+`requirement → accepted design/ADR → owner → fixture/oracle → artifact → raw observation → report/gate`.
+
+The proposal does not overwrite accepted ADRs automatically. Repository protections continue to apply when future implementation changes bootstrap or other protected files.
+
+## 21. Final completion criteria
+
+This optimization program is complete for a declared target/profile only when:
+
+1. M00, M10, M20 and M30 have independently built, correctness-checked artifacts.
+2. File size, required deployment closure, startup milestones and named runtime-memory metrics are measured or explicitly unavailable.
+3. No shell/build/cache-preparation work is hidden inside direct-app timing.
+4. Common algorithms have equivalent semantics, correct outputs and first-task/sustained/scaling evidence.
+5. JIT/SMF/native modes identify the actual executed implementation and any fallback.
+6. Tiny TUI/GUI use canonical selected modules with stable behavior and measured useful readiness.
+7. The emitted closure contains only required roots, initializers, providers and assets.
+8. CPU/OS/board support is demonstrated at its actual evidence level.
+9. Default compile performance and robustness remain within the agreed envelope.
+10. Reproducible receipts, source references and rollback artifacts support every accepted claim.
+
+The delivered outcome is a small, explainable executable and deployment set, predictable useful startup, understood runtime-memory bounds and competitive performance on the declared workloads.
+
+## 22. Glossary
+
+| Term | Meaning |
+|---|---|
+| AOT | Machine code generated before application execution |
+| JIT | Machine code generated during runtime; tiering/warmup must be observed |
+| SMF | Simple artifact format used by existing compilation/loading machinery |
+| Stage-0 | Minimal invocation classification before substantial services |
+| Demand closure | Transitively required code, data, initialization, exports, assets and capabilities |
+| Section GC | Link-time removal of unreachable sections; distinct from heap garbage collection |
+| ICF | Identical code/data folding, subject to address-identity and debug constraints |
+| PGO | Optimization informed by recorded execution behavior |
+| RSS | Resident pages counted for a process, including shared resident mappings |
+| PSS | Proportional attribution of resident shared pages |
+| Working set | Windows resident-memory accounting; distinguish private working set |
+| Private commit | Windows committed private memory; not equivalent to resident RAM |
+| Physical footprint | Platform-specific accounting, especially macOS; identify collector semantics |
+| Peak versus sampled maximum | OS lifecycle high-water where supported versus maximum among collected samples |
+| Fresh process | Newly launched runtime/application process |
+| Warm artifact cache | File/code pages may already be cached; not a warm JIT process |
+| Useful readiness | A complete semantically useful result or usable UI state |
+| Tiny profile | Restricted imports/capabilities of canonical Simple UI |
+| Resident binding | Explicit existing service/function-table composition, especially firmware/SimpleOS |
+| XIP | Execution directly from supported mapped flash/storage |
+| MDSOC | Existing ownership/capsule/dependency architecture used to enforce boundaries |
+
+## 23. Sources and reproducibility notes
+
+### 23.1 Pinned repository evidence
+
+All R-links below use the inspected commit rather than the moving branch. The source audit was targeted: it did not execute artifacts, prove complete transitive UI ownership or certify every target. The earlier supplied UI/startup inventory is marked as carried forward in Section 2.3.
+
+- [R1] — Pinned commit and merge identity.
+- [R2] — Existing startup/size audit.
+- [R3] — Existing startup budget harness.
+- [R4] — Existing cross-language performance harness.
+- [R5] — Interpreter/JIT/Bun/Python profiling harness.
+- [R6] — Minimal native compile performance owner.
+- [R7] — Internal ELF relocation-graph section GC.
+- [R8] — Native layout solver inspected in this update.
+- [R9] — Phase 3 native-host link/compile policy.
+- [R10] — Recorded interpreter/JIT comparison, including diagnostic provenance.
+- [R11] — Recorded compiler/interpreter/memory/storage comparison.
+- [R12] — Prior startup/compile harness audit.
+- [R13] — Runtime optional-provider binary-size architecture.
+
+### 23.2 Primary external research
+
+External documentation was checked during this update. Product capabilities and APIs can change; the benchmark receipt must record the actual installed version and supported flags. Documentation's vendor benchmark numbers are not Simple measurements and are not used as acceptance baselines.
+
+- [E1] — Bun executable packaging, bytecode and supported target documentation.
+- [E2] — Bun experimental AOT semantics and limitations.
+- [E3] — Hyperfine command timing and warmup documentation.
+- [E4] — Linux kernel process/mapping memory accounting.
+- [E5] — Microsoft process memory counters and metric distinctions.
+- [E6] — FreeBSD resource-usage units.
+- [E7] — Bun macOS footprint reporting change.
+- [E8] — Linux exec lifetime max-RSS accounting.
+- [E9] — Bun JavaScript/native memory and benchmarking guidance.
+- [E10] — ECMAScript numeric contracts.
+- [E11] — Google Benchmark barriers, repetitions and interleaving.
+- [E12] — Peer-reviewed VM warmup methodology research.
+- [E13] — Microsoft CRT command-line parsing.
+- [E14] — Apple launch dependency/initializer analysis.
+- [E15] — Apple Silicon architectural/page-size guidance.
+- [E16] — GNU ld elimination/dependency mechanisms.
+- [E17] — Microsoft linker removal/folding and limitations.
+- [E18] — LLVM ThinLTO summaries, parallelism and caching.
+- [E19] — BOLT profile/layout scope and binary prerequisites.
+- [E20] — LLVM optimization-remark evidence model.
+- [E21] — Microsoft delayed DLL loading.
+- [E22]–[E25] — Terminal/embedded UI reference designs.
+
+[R1]: https://github.com/ormastes/simple/commit/e1d41e417710e7b370e3542695cb07029af87717
+[R2]: https://github.com/ormastes/simple/blob/e1d41e417710e7b370e3542695cb07029af87717/scripts/check/check-startup-size-performance-audit.shs
+[R3]: https://github.com/ormastes/simple/blob/e1d41e417710e7b370e3542695cb07029af87717/scripts/check/check-startup-perf-budget.shs
+[R4]: https://github.com/ormastes/simple/blob/e1d41e417710e7b370e3542695cb07029af87717/scripts/check/check-cross-language-perf.shs
+[R5]: https://github.com/ormastes/simple/blob/e1d41e417710e7b370e3542695cb07029af87717/scripts/perf/interp_jit/profile-interpreter-jit-vs-bun-python.shs
+[R6]: https://github.com/ormastes/simple/blob/e1d41e417710e7b370e3542695cb07029af87717/src/app/compiler_perf/minimal_native_compile_perf.spl
+[R7]: https://github.com/ormastes/simple/blob/e1d41e417710e7b370e3542695cb07029af87717/src/compiler/70.backend/linker/elf/section_gc.spl
+[R8]: https://github.com/ormastes/simple/blob/e1d41e417710e7b370e3542695cb07029af87717/src/compiler/70.backend/backend/native/layout_solver.spl
+[R9]: https://github.com/ormastes/simple/blob/e1d41e417710e7b370e3542695cb07029af87717/scripts/bootstrap/stage3-native-host-link-policy.sdn
+[R10]: https://github.com/ormastes/simple/blob/e1d41e417710e7b370e3542695cb07029af87717/doc/09_report/interp_jit_perf/pure_simple_interp_jit_vs_bun_python_2026-11-29.md
+[R11]: https://github.com/ormastes/simple/blob/e1d41e417710e7b370e3542695cb07029af87717/doc/09_report/cross_language_compiler_interpreter_perf_comparison_2026-11-29.md
+[R12]: https://github.com/ormastes/simple/blob/e1d41e417710e7b370e3542695cb07029af87717/doc/09_report/compiler/cross_language_startup_compile_harness_audit_2026-09-03.md
+[R13]: https://github.com/ormastes/simple/blob/e1d41e417710e7b370e3542695cb07029af87717/doc/04_architecture/compiler/perf/runtime_optional_provider_binary_size_optimization.md
+
+[E1]: https://bun.sh/docs/compiler/executables
+[E2]: https://bun.sh/docs/compiler/aot
+[E3]: https://github.com/sharkdp/hyperfine
+[E4]: https://docs.kernel.org/filesystems/proc.html
+[E5]: https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2
+[E6]: https://man.freebsd.org/cgi/man.cgi?query=getrusage&sektion=2
+[E7]: https://bun.sh/blog/bun-v1.4.3
+[E8]: https://raw.githubusercontent.com/torvalds/linux/master/fs/exec.c
+[E9]: https://bun.sh/docs/project/benchmarking
+[E10]: https://tc39.es/ecma262/2026/multipage/numbers-and-dates.html
+[E11]: https://github.com/google/benchmark/blob/main/docs/user_guide.md
+[E12]: https://soft-dev.org/pubs/html/barrett_bolz-tereick_killick_mount_tratt__virtual_machine_warmup_blows_hot_and_cold_v6/
+[E13]: https://learn.microsoft.com/en-us/cpp/c-language/parsing-c-command-line-arguments?view=msvc-170
+[E14]: https://developer.apple.com/documentation/xcode/reducing-your-app-s-launch-time
+[E15]: https://developer.apple.com/documentation/Apple-Silicon/addressing-architectural-differences-in-your-macos-code
+[E16]: https://sourceware.org/binutils/docs/ld/Options.html
+[E17]: https://learn.microsoft.com/en-us/cpp/build/reference/opt-optimizations?view=msvc-170
+[E18]: https://clang.llvm.org/docs/ThinLTO.html
+[E19]: https://github.com/llvm/llvm-project/blob/main/bolt/README.md
+[E20]: https://llvm.org/docs/Remarks.html
+[E21]: https://learn.microsoft.com/en-us/cpp/build/reference/linker-support-for-delay-loaded-dlls?view=msvc-170
+[E22]: https://github.com/termbox/termbox2
+[E23]: https://github.com/ArthurSonzogni/FTXUI
+[E24]: https://github.com/rxi/microui
+[E25]: https://lvgl.io/docs/open/introduction/requirements

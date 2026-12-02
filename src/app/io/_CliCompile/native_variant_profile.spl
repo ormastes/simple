@@ -10,7 +10,7 @@ use app.io.env_ops.{env_get}
 use std.nogc_sync_mut.io.env_ops.{host_arch, host_os}
 use compiler.loader.module_resolver.var_resolution.{
     VarSelection, VarSources, var_candidate_roots, var_config_named_profile_v1,
-    var_parse_manifest, var_resolve_selections, var_selected_overlay_root, var_validate
+    var_parse_manifest, var_resolve_selections, var_selected_overlay_root, var_selection_for, var_validate
 }
 
 struct NativeVariantRequestV1:
@@ -94,6 +94,23 @@ pub fn native_build_variant_profile_plan_v1(args: [text]) -> Result<NativeVarian
         host_platform: if platform == "macos": "mac" else: platform,
         host_arch: if arch == "aarch64": "arm64" else: arch)
     val selected = var_resolve_selections(manifest, sources)
+    val requested_tile_provider = var_selection_for(profile, "processing.tile_provider", manifest.global_default)
+    val selected_tile_provider = var_selection_for(selected, "processing.tile_provider", manifest.global_default)
+    val selected_backend = var_selection_for(selected, "processing.backend", manifest.global_default)
+    val requested_backend = var_selection_for(profile, "processing.backend", manifest.global_default)
+    val requested_live = var_selection_for(profile, "processing.live_services", manifest.global_default)
+    if requested_live != manifest.global_default:
+        val selected_live = var_selection_for(selected, "processing.live_services", manifest.global_default)
+        if selected_live != requested_live or selected_backend != requested_backend or selected_tile_provider != requested_tile_provider:
+            return Err("named live processing profile '{request.profile}' conflicts with the effective processing route")
+    if requested_tile_provider == "required_aot":
+        if selected_tile_provider != requested_tile_provider or selected_backend != requested_backend:
+            return Err("required Tile provider profile '{request.profile}' conflicts with the effective processing route")
+    # The named strict target applies to authored DataFrame and Tile operations alike.
+    if (requested_backend == "cuda_strict" or requested_backend == "vulkan_strict") and selected_backend != requested_backend:
+        return Err("strict processing profile '{request.profile}' conflicts with the effective processing route")
+    if selected_tile_provider == "required_aot" and selected_backend != "cuda_strict" and selected_backend != "cuda_hybrid":
+        return Err("required Tile AOT provider needs a CUDA processing backend")
     for selection in selected:
         if selection.value == manifest.global_default:
             continue

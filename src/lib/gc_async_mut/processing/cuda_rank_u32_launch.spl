@@ -1,0 +1,57 @@
+"""Launch the shared stable optional-U32 rank passes on one CUDA stream."""
+
+use std.common.processing.db_rank_u32_word_abi.{
+    PROCESSING_DB_RANK_U32_GROUP_ROWS, PROCESSING_DB_RANK_U32_PUSH_WORDS,
+    ProcessingDbRankU32WordLayout, processing_db_rank_u32_push
+}
+use std.gc_async_mut.cuda.{CUDA_SUCCESS}
+use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaProcessingCompanion, CudaSession}
+use std.gc_async_mut.processing.cuda_rank_u32_kernel.{CUDA_RANK_U32_PTX}
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_write_i64}
+
+enum ProcessingCudaRankU32Enqueue:
+    Rejected(text)
+    Enqueued
+    Unknown(text)
+
+fn processing_cuda_rank_u32_prepare(session: CudaSession) -> text:
+    if not session.is_valid(): return "cuda-rank-context-unavailable"
+    if session.rank_module_cache == 0 and
+            not session.install_processing_module(CudaProcessingCompanion.RankU32, CUDA_RANK_U32_PTX):
+        return "cuda-rank-module-load-failed"
+    ""
+
+# The layout is derived from checked metadata. Each launch writes the opposite
+# run on this session's default stream, which orders all reads after writes.
+# @allow(primitive_api)
+fn processing_cuda_rank_u32_enqueue(session: CudaSession, device_words: i64,
+        layout: ProcessingDbRankU32WordLayout) -> ProcessingCudaRankU32Enqueue:
+    if not session.is_valid() or session.rank_module_cache <= 0:
+        return ProcessingCudaRankU32Enqueue.Rejected("cuda-rank-module-unavailable")
+    if device_words <= 0 or layout.groups <= 0 or layout.passes <= 0 or layout.passes > 6:
+        return ProcessingCudaRankU32Enqueue.Rejected("cuda-rank-invalid-dispatch")
+    val parameter_bytes = (1 + PROCESSING_DB_RANK_U32_PUSH_WORDS) * 8
+    val parameters = raw_alloc(parameter_bytes * 2)
+    if parameters <= 0:
+        return ProcessingCudaRankU32Enqueue.Rejected("cuda-rank-parameter-allocation-failed")
+    val arguments = parameters + parameter_bytes
+    raw_write_i64(parameters, 0, device_words)
+    for index in 0..(1 + PROCESSING_DB_RANK_U32_PUSH_WORDS):
+        val offset = index * 8
+        raw_write_i64(arguments, offset, parameters + offset)
+    var submitted_all = true
+    for pass_index in 0..layout.passes:
+        val push = processing_db_rank_u32_push(layout, pass_index)
+        for index in 0..PROCESSING_DB_RANK_U32_PUSH_WORDS:
+            raw_write_i64(parameters, (index + 1) * 8, push[index].to_i64())
+        if session.launch_processing_module(CudaProcessingCompanion.RankU32, "rank_optional_u32_v1",
+                layout.groups, PROCESSING_DB_RANK_U32_GROUP_ROWS, arguments) != CUDA_SUCCESS:
+            submitted_all = false
+            break
+    raw_free(parameters, parameter_bytes * 2)
+    if not submitted_all:
+        session.quarantine_completion_unknown()
+        return ProcessingCudaRankU32Enqueue.Unknown("cuda-rank-completion-unknown")
+    ProcessingCudaRankU32Enqueue.Enqueued
+
+export ProcessingCudaRankU32Enqueue, processing_cuda_rank_u32_prepare, processing_cuda_rank_u32_enqueue

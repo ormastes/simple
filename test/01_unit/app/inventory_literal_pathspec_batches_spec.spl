@@ -1,0 +1,107 @@
+# @req REQ-SCV-LITERAL-BATCH-001
+use std.spec.{describe, it, expect}
+use app.compiler_entrypoint.inventory_git_batches.{
+    compiler_inventory_git_argument_cost_v1,
+    compiler_inventory_git_capture_fits_v1,
+    compiler_inventory_git_family_membership_rows_v1,
+    compiler_inventory_git_pathspec_batches_v1,
+    compiler_inventory_git_membership_rows_v1}
+
+fn inventory_literal_pathspec_batches_long_v1() -> text:
+    var path = "src/"
+    for index in 0..120:
+        path = path + "x"
+    path + ".spl"
+
+describe "inventory literal pathspec batches":
+    it "inventory_literal_pathspec_batches_project_one_family_index_view":
+        val rows = compiler_inventory_git_family_membership_rows_v1(
+            "src/other.spl\nsrc/a.spl\nsrc/a.spl\n", ["src/a.spl"], ["src"])
+        expect(rows.is_some()).to_equal(true)
+        if rows.is_some():
+            expect(rows!.len()).to_equal(2)
+            expect(rows![0]).to_equal("src/a.spl")
+            expect(rows![1]).to_equal("src/a.spl")
+        expect(compiler_inventory_git_family_membership_rows_v1(
+            "test/a.spl\n", ["src/a.spl"], ["src"]).is_none()).to_equal(true)
+        expect(compiler_inventory_git_family_membership_rows_v1(
+            "src/../other.spl\n", [], ["src"]).is_none()).to_equal(true)
+        expect(compiler_inventory_git_family_membership_rows_v1(
+            "\"src/a.spl\"\n", [], ["src"]).is_none()).to_equal(true)
+        expect(compiler_inventory_git_family_membership_rows_v1(
+            "src/a.spl\r\n", [], ["src"]).is_none()).to_equal(true)
+        expect(compiler_inventory_git_family_membership_rows_v1(
+            "", [], ["build"]).is_none()).to_equal(true)
+        expect(compiler_inventory_git_family_membership_rows_v1(
+            "", [], []).is_none()).to_equal(true)
+
+    it "inventory_literal_pathspec_batches_reject_complete_line_capture_overflow":
+        # Capture budget + 1: a prefix-only owner returning this complete
+        # 6-byte line at its cap must not turn omitted tracked rows into deletes.
+        expect(compiler_inventory_git_capture_fits_v1("src/a\n", "", 5)).to_equal(false)
+        expect(compiler_inventory_git_capture_fits_v1("src/a\n", "", 6)).to_equal(true)
+        expect(compiler_inventory_git_capture_fits_v1("src/a\n", "warn", 9)).to_equal(false)
+        expect(compiler_inventory_git_capture_fits_v1("src/a\n", "warn", 10)).to_equal(true)
+        expect(compiler_inventory_git_capture_fits_v1("", "", -1)).to_equal(false)
+
+    it "inventory_literal_pathspec_batches_empty_and_single":
+        expect(compiler_inventory_git_pathspec_batches_v1(".", []).len()).to_equal(0)
+        val batches = compiler_inventory_git_pathspec_batches_v1(".", ["src/a [x].spl"])
+        expect(batches.len()).to_equal(1)
+        expect(batches[0].len()).to_equal(1)
+        expect(batches[0][0]).to_equal(":(literal)src/a [x].spl")
+
+    it "inventory_literal_pathspec_batches_preserve_order_duplicates_and_budget":
+        var paths: [text] = []
+        for index in 0..80:
+            paths.push(inventory_literal_pathspec_batches_long_v1() + "{index}")
+        paths.push(paths[0])
+        val batches = compiler_inventory_git_pathspec_batches_v1("fixture root", paths)
+        expect(batches.len() > 1).to_equal(true)
+        var offset = 0
+        for batch in batches:
+            var size = 1024
+            for argument in ["-C", "fixture root", "--no-optional-locks", "-c",
+                    "core.quotePath=false", "ls-files", "--cached", "--"]:
+                size = size + compiler_inventory_git_argument_cost_v1(argument)
+            expect(batch.len() > 0).to_equal(true)
+            for literal in batch:
+                expect(literal).to_equal(":(literal){paths[offset]}")
+                offset = offset + 1
+                size = size + compiler_inventory_git_argument_cost_v1(literal)
+            expect(size <= 6000).to_equal(true)
+        expect(offset).to_equal(paths.len())
+
+    it "inventory_literal_pathspec_batches_count_utf8_quotes_and_root":
+        expect(compiler_inventory_git_argument_cost_v1("한")).to_equal(10)
+        expect(compiler_inventory_git_argument_cost_v1("a\"\\")).to_equal(10)
+        var paths: [text] = []
+        for index in 0..40:
+            paths.push(inventory_literal_pathspec_batches_long_v1())
+        val small = compiler_inventory_git_pathspec_batches_v1(".", paths)
+        val large = compiler_inventory_git_pathspec_batches_v1(
+            inventory_literal_pathspec_batches_long_v1(), paths)
+        expect(large[0].len() < small[0].len()).to_equal(true)
+
+    it "inventory_literal_pathspec_batches_keep_oversized_singletons":
+        var huge = "src/"
+        for index in 0..3100:
+            huge = huge + "x"
+        val batches = compiler_inventory_git_pathspec_batches_v1(".", ["src/a", huge, "src/b"])
+        expect(batches.len()).to_equal(3)
+        expect(batches[1].len()).to_equal(1)
+        expect(batches[1][0]).to_equal(":(literal){huge}")
+
+    it "inventory_literal_pathspec_batches_validate_each_query_response":
+        val requested = [":(literal)src/a [x].spl"]
+        val rows = compiler_inventory_git_membership_rows_v1(
+            "src/a [x].spl\nsrc/a [x].spl\n", requested)
+        expect(rows.is_some()).to_equal(true)
+        if rows.is_some():
+            expect(rows!.len()).to_equal(2)
+            expect(rows![0]).to_equal("src/a [x].spl")
+        expect(compiler_inventory_git_membership_rows_v1("", requested).is_some()).to_equal(true)
+        expect(compiler_inventory_git_membership_rows_v1("src/other.spl\n", requested).is_none()).to_equal(true)
+        expect(compiler_inventory_git_membership_rows_v1("\"src/a [x].spl\"\n", requested).is_none()).to_equal(true)
+        expect(compiler_inventory_git_membership_rows_v1("src/a [x].spl\r\n", requested).is_none()).to_equal(true)
+        expect(compiler_inventory_git_membership_rows_v1("", ["src/a"]).is_none()).to_equal(true)

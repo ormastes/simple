@@ -1,4 +1,4 @@
-use compiler.backend.backend_types.{backend_value_array_v1, backend_value_bool_v1, backend_value_int_v1, backend_value_string_v1}
+use compiler.backend.backend_types.{backend_value_array_v1, backend_value_bool_v1, backend_value_float_v1, backend_value_int_v1, backend_value_string_v1}
 # Interpreter Backend - loops, early exits, literal match and builtin
 # receiver methods (text / array / dict).
 #
@@ -14,9 +14,84 @@ use compiler.hir.hir.*
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext}
-use compiler.backend.interpreter.{InterpreterBackendImpl, interp_hir_expr_unsigned, resolve_sym_name}
+use compiler.backend.interpreter.{InterpreterBackendImpl, interp_enum_discriminant_raw, interp_hir_expr_unsigned, resolve_sym_name}
+use std.common.math.math.{
+    math_abs, math_cbrt, math_clamp, math_cos, math_exp, math_hypot,
+    math_max, math_min, math_pow, math_round, math_sin, math_sqrt,
+    math_tan, math_trunc
+}
+use std.nogc_sync_mut.io.math.{
+    math_acos, math_asin, math_atan, math_atan2, math_ceil, math_cosh,
+    math_floor, math_log, math_log10, math_log2, math_sinh, math_tanh
+}
 
 var _interp_range_array_alloc_count: i64 = 0
+
+fn _interp_value_to_f64(v: Value) -> f64?:
+    match v:
+        case Value.Float(x): Some(x)
+        case Value.Int(n): Some(n as f64)
+        case _: None
+
+fn _eval_float_builtin_method(f: f64, recv: Value, method_name: text, a: [Value], span: Span) -> Result<Value, BackendError>?:
+    if a.len() == 0:
+        match method_name:
+            case "to_text" | "to_string": return Some(Ok(backend_value_string_v1("{f}")))
+            case "to_f64" | "to_float": return Some(Ok(recv))
+            case "to_int" | "to_i64":
+                return Some(Ok(backend_value_int_v1(math_trunc(f) as i64)))
+            case "trunc" | "truncate":
+                return Some(Ok(backend_value_float_v1(math_trunc(f))))
+            case "abs": return Some(Ok(backend_value_float_v1(math_abs(f))))
+            case "sign" | "signum":
+                val sgn = if f > 0.0: 1.0 elif f < 0.0: -1.0 elif f == 0.0: 0.0 else: f
+                return Some(Ok(backend_value_float_v1(sgn)))
+            case "is_positive": return Some(Ok(backend_value_bool_v1(f > 0.0)))
+            case "is_negative": return Some(Ok(backend_value_bool_v1(f < 0.0)))
+            case "is_zero": return Some(Ok(backend_value_bool_v1(f == 0.0)))
+            case "is_nan": return Some(Ok(backend_value_bool_v1(f != f)))
+            case "is_infinite": return Some(Ok(backend_value_bool_v1(not (f != f) and (f - f) != 0.0)))
+            case "is_finite": return Some(Ok(backend_value_bool_v1((f - f) == 0.0)))
+            case "is_integer": return Some(Ok(backend_value_bool_v1((f - f) == 0.0 and math_trunc(f) == f)))
+            case "sqrt": return Some(Ok(backend_value_float_v1(math_sqrt(f))))
+            case "cbrt": return Some(Ok(backend_value_float_v1(math_cbrt(f))))
+            case "sin": return Some(Ok(backend_value_float_v1(math_sin(f))))
+            case "cos": return Some(Ok(backend_value_float_v1(math_cos(f))))
+            case "tan": return Some(Ok(backend_value_float_v1(math_tan(f))))
+            case "asin": return Some(Ok(backend_value_float_v1(math_asin(f))))
+            case "acos": return Some(Ok(backend_value_float_v1(math_acos(f))))
+            case "atan": return Some(Ok(backend_value_float_v1(math_atan(f))))
+            case "sinh": return Some(Ok(backend_value_float_v1(math_sinh(f))))
+            case "cosh": return Some(Ok(backend_value_float_v1(math_cosh(f))))
+            case "tanh": return Some(Ok(backend_value_float_v1(math_tanh(f))))
+            case "exp": return Some(Ok(backend_value_float_v1(math_exp(f))))
+            case "ln" | "log": return Some(Ok(backend_value_float_v1(math_log(f))))
+            case "log2": return Some(Ok(backend_value_float_v1(math_log2(f))))
+            case "log10": return Some(Ok(backend_value_float_v1(math_log10(f))))
+            case "floor": return Some(Ok(backend_value_float_v1(math_floor(f))))
+            case "ceil": return Some(Ok(backend_value_float_v1(math_ceil(f))))
+            case "round": return Some(Ok(backend_value_float_v1(math_round(f))))
+            case _: ()
+    if a.len() == 1:
+        if val rhs = _interp_value_to_f64(a[0]):
+            match method_name:
+                case "pow" | "powf" | "powi": return Some(Ok(backend_value_float_v1(math_pow(f, rhs))))
+                case "min": return Some(Ok(backend_value_float_v1(math_min(f, rhs))))
+                case "max": return Some(Ok(backend_value_float_v1(math_max(f, rhs))))
+                case "atan2": return Some(Ok(backend_value_float_v1(math_atan2(f, rhs))))
+                case "hypot": return Some(Ok(backend_value_float_v1(math_hypot(f, rhs))))
+                case "log": return Some(Ok(backend_value_float_v1(math_log(f) / math_log(rhs))))
+                case "fdiv":
+                    if rhs == 0.0:
+                        return Some(Err(BackendError.runtime_error("division by zero in fdiv", Some(span))))
+                    return Some(Ok(backend_value_float_v1(math_floor(f / rhs))))
+                case _: ()
+    if a.len() == 2:
+        if val lo = _interp_value_to_f64(a[0]):
+            if val hi = _interp_value_to_f64(a[1]):
+                if method_name == "clamp":
+                    return Some(Ok(backend_value_float_v1(math_clamp(f, lo, hi))))
+    None
 
 fn _interp_value_lt(a: Value, b: Value) -> bool:
     match a:
@@ -77,6 +152,52 @@ pub fn interp_reset_range_array_alloc_count():
 
 fn interp_is_ctl(err: BackendError, signal: text) -> bool:
     err.kind == BackendErrorKind.ControlFlow and err.message == signal
+
+fn _interp_text_char_count(s: text) -> i64:
+    """Count UTF-8 code points in text without requiring native char_count ABI."""
+    var count = 0
+    var i = 0
+    while i < s.byte_len():
+        val b = (s.byte_at(i) as i64) & 0xFF
+        if (b & 0xC0) != 0x80:
+            count = count + 1
+        i = i + 1
+    count
+
+fn _interp_text_char_code_at(s: text, target_idx: i64) -> i64:
+    """Decode code-point-indexed Unicode scalar value, returning 0 if out of range."""
+    if target_idx < 0:
+        return 0
+    var pos = 0
+    var cp_idx = 0
+    val n = s.byte_len()
+    while pos < n:
+        val b0 = (s.byte_at(pos) as i64) & 0xFF
+        var seq_len = 1
+        var cp = b0
+        if b0 < 0x80:
+            seq_len = 1
+            cp = b0
+        elif (b0 & 0xE0) == 0xC0 and pos + 1 < n:
+            seq_len = 2
+            val b1 = (s.byte_at(pos + 1) as i64) & 0x3F
+            cp = ((b0 & 0x1F) << 6) | b1
+        elif (b0 & 0xF0) == 0xE0 and pos + 2 < n:
+            seq_len = 3
+            val b1 = (s.byte_at(pos + 1) as i64) & 0x3F
+            val b2 = (s.byte_at(pos + 2) as i64) & 0x3F
+            cp = ((b0 & 0x0F) << 12) | (b1 << 6) | b2
+        elif (b0 & 0xF8) == 0xF0 and pos + 3 < n:
+            seq_len = 4
+            val b1 = (s.byte_at(pos + 1) as i64) & 0x3F
+            val b2 = (s.byte_at(pos + 2) as i64) & 0x3F
+            val b3 = (s.byte_at(pos + 3) as i64) & 0x3F
+            cp = ((b0 & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3
+        if cp_idx == target_idx:
+            return cp
+        pos = pos + seq_len
+        cp_idx = cp_idx + 1
+    0
 
 fn _interp_trim_matches(s: text, pat: text, from_end: bool) -> text:
     val pat_bytes = pat.byte_len()
@@ -295,7 +416,7 @@ impl InterpreterBackendImpl:
                 match method_name:
                     case "len": return Ok(backend_value_int_v1(s.len()))
                     case "is_empty": return Ok(backend_value_bool_v1(s.len() == 0))
-                    case "to_text": return Ok(recv)
+                    case "to_text" | "to_string": return Ok(recv)
                     case "trim": return Ok(backend_value_string_v1(s.trim()))
                     case "byte_len": return Ok(backend_value_int_v1(s.byte_len()))
                     case "to_upper" | "upper": return Ok(backend_value_string_v1(s.to_upper()))
@@ -328,16 +449,17 @@ impl InterpreterBackendImpl:
                                 case Value.String(pat):
                                     return Ok(backend_value_string_v1(_interp_trim_matches(s, pat, true)))
                                 case _: ()
-                    case "to_int": return Ok(backend_value_int_v1(s.to_int()))
+                    case "to_int" | "to_i64" | "to_i32": return Ok(backend_value_int_v1(s.to_int()))
                     case "to_float": return Ok(backend_value_float_v1(s.to_float()))
                     case "parse_f64" | "parse_float" | "parse_f64_safe":
                         if val fv = s.parse_f64():
                             return Ok(backend_value_option_v1(Some(backend_value_float_v1(fv))))
                         return Ok(backend_value_option_v1(None))
-                    case "parse_int" | "parse_i64":
+                    case "parse_int" | "parse_i64" | "parse_i32":
                         if val iv = s.parse_int():
                             return Ok(backend_value_option_v1(Some(backend_value_int_v1(iv))))
                         return Ok(backend_value_option_v1(None))
+                    case "char_count": return Ok(backend_value_int_v1(_interp_text_char_count(s)))
                     case "bytes":
                         var bs: [Value] = []
                         for byte in s.bytes():
@@ -382,6 +504,7 @@ impl InterpreterBackendImpl:
                                 case "substring": return Ok(backend_value_string_v1(s.substring(n, s.len())))
                                 case "slice": return Ok(backend_value_string_v1(s.slice(n, s.len())))
                                 case "byte_at": return Ok(backend_value_int_v1(s.byte_at(n) as i64))
+                                case "char_code_at": return Ok(backend_value_int_v1(_interp_text_char_code_at(s, n)))
                                 case "char_at": return Ok(backend_value_string_v1(s.substring(n, n + 1)))
                                 case _: ()
                         case Value.String(t):
@@ -427,8 +550,11 @@ impl InterpreterBackendImpl:
                             rev = rev.push(elements[ri])
                             ri = ri - 1
                         return Ok(backend_value_array_v1(rev))
-                    case "sorted":
-                        return Ok(backend_value_array_v1(_interp_sorted_values(elements)))
+                    case "sorted" | "sort":
+                        val out = backend_value_array_v1(_interp_sorted_values(elements))
+                        if method_name == "sort":
+                            self.write_back(receiver, out, ctx, span)?
+                        return Ok(out)
                     case "slice":
                         if a.len() == 1 or a.len() == 2:
                             match a[0]:
@@ -472,14 +598,161 @@ impl InterpreterBackendImpl:
                                         ji = ji + 1
                                     return Ok(backend_value_string_v1(joined))
                                 case _: ()
-                    case "push":
+                    case "push" | "append":
                         if a.len() != 1:
-                            return Err(BackendError.runtime_error("push takes one argument", Some(span)))
+                            return Err(BackendError.runtime_error("{method_name} takes one argument", Some(span)))
                         val grown = backend_value_array_v1(elements.push(a[0]))
                         self.write_back(receiver, grown, ctx, span)?
                         # `xs = xs.push(v)` is the common idiom: return the
                         # grown array, not Nil, or the assignment erases xs.
                         return Ok(grown)
+                    case "concat" | "extend":
+                        if a.len() != 1:
+                            return Err(BackendError.runtime_error("{method_name} takes one array argument", Some(span)))
+                        match a[0]:
+                            case Value.Array(other):
+                                var combined: [Value] = []
+                                for el in elements:
+                                    combined = combined.push(el)
+                                for el in other:
+                                    combined = combined.push(el)
+                                val out = backend_value_array_v1(combined)
+                                if method_name == "extend":
+                                    self.write_back(receiver, out, ctx, span)?
+                                return Ok(out)
+                            case _:
+                                return Err(BackendError.type_error("{method_name} expects an array argument", Some(span)))
+                    case "insert":
+                        if a.len() != 2:
+                            return Err(BackendError.runtime_error("insert takes (index, value)", Some(span)))
+                        match a[0]:
+                            case Value.Int(idx):
+                                if idx < 0 or idx > elements.len():
+                                    return Err(BackendError.runtime_error("insert index out of bounds", Some(span)))
+                                var inserted: [Value] = []
+                                var ii = 0
+                                while ii < idx:
+                                    inserted = inserted.push(elements[ii])
+                                    ii = ii + 1
+                                inserted = inserted.push(a[1])
+                                while ii < elements.len():
+                                    inserted = inserted.push(elements[ii])
+                                    ii = ii + 1
+                                val updated = backend_value_array_v1(inserted)
+                                self.write_back(receiver, updated, ctx, span)?
+                                return Ok(updated)
+                            case _:
+                                return Err(BackendError.type_error("insert index must be an integer", Some(span)))
+                    case "remove":
+                        if a.len() != 1:
+                            return Err(BackendError.runtime_error("remove takes one index argument", Some(span)))
+                        match a[0]:
+                            case Value.Int(idx):
+                                if idx < 0 or idx >= elements.len():
+                                    return Ok(Value.Nil)
+                                val removed = elements[idx]
+                                var remaining: [Value] = []
+                                var ri = 0
+                                while ri < elements.len():
+                                    if ri != idx:
+                                        remaining = remaining.push(elements[ri])
+                                    ri = ri + 1
+                                self.write_back(receiver, backend_value_array_v1(remaining), ctx, span)?
+                                return Ok(removed)
+                            case _:
+                                return Err(BackendError.type_error("remove index must be an integer", Some(span)))
+                    case "map":
+                        if a.len() != 1:
+                            return Err(BackendError.runtime_error("map takes one callback argument", Some(span)))
+                        var mapped: [Value] = []
+                        for el in elements:
+                            mapped = mapped.push(self.call_function(a[0], [el], ctx, span)?)
+                        return Ok(backend_value_array_v1(mapped))
+                    case "filter":
+                        if a.len() != 1:
+                            return Err(BackendError.runtime_error("filter takes one predicate argument", Some(span)))
+                        var kept: [Value] = []
+                        for el in elements:
+                            val pred = self.call_function(a[0], [el], ctx, span)?
+                            match pred:
+                                case Value.Bool(keep):
+                                    if keep: kept = kept.push(el)
+                                case _:
+                                    return Err(BackendError.type_error("Array filter predicate must return bool", Some(span)))
+                        return Ok(backend_value_array_v1(kept))
+                    case "get":
+                        if a.len() == 1:
+                            match a[0]:
+                                case Value.Int(idx):
+                                    if idx >= 0 and idx < elements.len():
+                                        return Ok(backend_value_option_v1(Some(elements[idx])))
+                                    return Ok(backend_value_option_v1(None))
+                                case _: ()
+                    case "set":
+                        if a.len() == 2:
+                            match a[0]:
+                                case Value.Int(raw_idx):
+                                    var idx = raw_idx
+                                    if idx < 0:
+                                        idx = elements.len() + idx
+                                    if idx < 0 or idx >= elements.len():
+                                        return Ok(backend_value_bool_v1(false))
+                                    var updated: [Value] = []
+                                    var si = 0
+                                    while si < elements.len():
+                                        if si == idx:
+                                            updated = updated.push(a[1])
+                                        else:
+                                            updated = updated.push(elements[si])
+                                        si = si + 1
+                                    self.write_back(receiver, backend_value_array_v1(updated), ctx, span)?
+                                    return Ok(backend_value_bool_v1(true))
+                                case _: ()
+                    case "index_of":
+                        if a.len() == 1:
+                            var idx = 0
+                            while idx < elements.len():
+                                val eq_val: Value = self.eval_binop(HirBinOp.Eq, elements[idx], a[0], span, false, false)?
+                                if eq_val.is_truthy():
+                                    return Ok(backend_value_int_v1(idx))
+                                idx = idx + 1
+                            return Ok(backend_value_int_v1(-1))
+                    case "enumerate":
+                        if a.len() == 0:
+                            var pairs: [Value] = []
+                            var ei = 0
+                            while ei < elements.len():
+                                val tup: [Value] = [backend_value_int_v1(ei), elements[ei]]
+                                pairs = pairs.push(Value.Tuple(tup))
+                                ei = ei + 1
+                            return Ok(backend_value_array_v1(pairs))
+                    case "sort_by":
+                        if a.len() != 1:
+                            return Err(BackendError.runtime_error("sort_by takes one comparator argument", Some(span)))
+                        var sorted: [Value] = []
+                        for el in elements:
+                            var j = sorted.len()
+                            sorted.push(el)
+                            var shifting = true
+                            while j > 0 and shifting:
+                                val cmp_res = self.call_function(a[0], [el, sorted[j - 1]], ctx, span)?
+                                match cmp_res:
+                                    case Value.Int(d):
+                                        if d < 0:
+                                            sorted[j] = sorted[j - 1]
+                                            j = j - 1
+                                        else:
+                                            shifting = false
+                                    case Value.Bool(lt):
+                                        if lt:
+                                            sorted[j] = sorted[j - 1]
+                                            j = j - 1
+                                        else:
+                                            shifting = false
+                                    case _:
+                                        return Err(BackendError.type_error("sort_by comparator must return i64 or bool", Some(span)))
+                            sorted[j] = el
+                        return Ok(backend_value_array_v1(sorted))
                     case "contains":
                         if a.len() == 1:
                             for el in elements:
@@ -529,11 +802,28 @@ impl InterpreterBackendImpl:
                             match method_name:
                                 case "min": return Ok(backend_value_int_v1(if n < m: n else: m))
                                 case "max": return Ok(backend_value_int_v1(if n > m: n else: m))
+                                case "fdiv":
+                                    if m == 0:
+                                        return Err(BackendError.runtime_error("division by zero in fdiv", Some(span)))
+                                    val q = n / m
+                                    val r = n % m
+                                    if r != 0 and ((n < 0) != (m < 0)):
+                                        return Ok(backend_value_int_v1(q - 1))
+                                    return Ok(backend_value_int_v1(q))
                                 case _: ()
                         case _: ()
+            case Value.Float(f):
+                if val float_res = _eval_float_builtin_method(f, recv, method_name, a, span):
+                    return float_res
             case Value.Bool(b):
-                if method_name == "to_text":
+                if method_name == "to_text" or method_name == "to_string":
                     return Ok(backend_value_string_v1(b.to_text()))
+            case Value.Tuple(elements):
+                if a.len() == 0:
+                    match method_name:
+                        case "len": return Ok(backend_value_int_v1(elements.len()))
+                        case "is_empty": return Ok(backend_value_bool_v1(elements.len() == 0))
+                        case _: ()
             # Option queries on a boxed Some/None; unwrap of None is an error.
             case Value.Option(inner):
                 if a.len() == 0:
@@ -629,11 +919,16 @@ impl InterpreterBackendImpl:
         Ok(sum)
 
     fn write_back(target: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
-        """Store a mutated value back into the variable a mutating method was called on."""
+        """Store a mutated value back into the variable or place a mutating method was called on."""
+        val tgt_disc = interp_enum_discriminant_raw(target.kind)
+        if tgt_disc == 21232742 or tgt_disc == 14:  # hash("Field") | native index
+            return self.store_place(target, value, ctx, span)
         var name = ""
         match target.kind:
             case HirExprKind.NamedVar(_s, n): name = n
             case HirExprKind.Var(s): name = resolve_sym_name(s, ctx)
+            case HirExprKind.Index(_, _):
+                return self.store_place(target, value, ctx, span)
             case _: ()
         if name == "" or not ctx.env.assign(name, value):
             return Err(BackendError.not_implemented("mutating method on a non-variable receiver"))

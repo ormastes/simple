@@ -1,0 +1,189 @@
+"""Bind a required Tile GEMM producer under the existing environment and SFFI authorities."""
+
+use common.kernel_plugin.ids.{KpfId128, KpfDigest256}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.tile_aot_admission_v1.{
+    ProcessingTileAotCapabilityV1, ProcessingTileAotOperationV1,
+    processing_tile_aot_validate_signed_capability_v1, processing_tile_aot_validate_gemm_request_v1
+}
+use std.common.processing.tile_ir.{ProcessingTileGemmIr}
+use std.nogc_sync_mut.composition.environment_variants.publication_admission_v1.{EnvironmentPublicationAdmissionV1}
+use std.nogc_sync_mut.composition.environment_variants.receipt_v1.{EnvironmentVariantReceiptIdentityV1, EnvironmentVariantReceiptV1}
+use std.nogc_sync_mut.composition.environment_variants.signed_native_publication_v1.{environment_publish_signed_native_image_v1}
+use std.gc_async_mut.processing.tile_aot_call_v1.{ProcessingTileAotInvocationV1}
+use std.nogc_sync_mut.kernel_plugin.generation.{KpfGenerationPublication, KpfGenerationHandle}
+use std.nogc_sync_mut.kernel_plugin.status.{KpfSyncStatus}
+use std.nogc_sync_mut.sffi.admission.{SffiAdmissionTrustRootV1, SffiRequiredNativeSymbolV1, SffiSignedNativeDeploymentV1}
+use std.nogc_sync_mut.sffi.dynlib_generation_v1.{DynlibGenerationHostV1}
+
+# Project this record from the configured deployment. The environment receipt
+# owns closure identity and the deployment owns the exact signed image.
+struct ProcessingTileAotDeploymentV1:
+    receipt: EnvironmentVariantReceiptV1
+    identity: EnvironmentVariantReceiptIdentityV1
+    publication: EnvironmentPublicationAdmissionV1
+    image: SffiSignedNativeDeploymentV1
+    capability: ProcessingTileAotCapabilityV1
+    capability_evidence_sha256: text = ""
+
+# A mapped candidate may need another retirement turn even when no callable
+# was admitted. The prepared owner keeps this alongside its environment lease.
+pub enum ProcessingTileAotCleanupV1:
+    Unpinned(DynlibGenerationHostV1, KpfGenerationHandle)
+    Pinned(ProcessingTileAotInvocationV1)
+
+pub enum ProcessingTileAotBindAttemptV1:
+    Bound(ProcessingTileAotInvocationV1)
+    Refused(text)
+    Retained(ProcessingTileAotCleanupV1, text)
+
+# @allow(primitive_api) Reports whether generation retirement is confirmed and the caller can release the retained cleanup.
+pub(package) fn processing_retire_tile_aot_cleanup_v1(cleanup: ProcessingTileAotCleanupV1) -> bool:
+    match cleanup:
+        case ProcessingTileAotCleanupV1.Pinned(invocation):
+            invocation.retire()
+        case ProcessingTileAotCleanupV1.Unpinned(host, generation):
+            val retired = host.mark_generation_retired_v1(generation)
+            if retired == KpfSyncStatus.StaleHandle: return true
+            if retired != KpfSyncStatus.Ok and retired != KpfSyncStatus.GenerationNotActive:
+                return false
+            val status = unsafe(capabilities: [ffi]):
+                host.unload(generation)
+            status == KpfSyncStatus.Ok or status == KpfSyncStatus.StaleHandle
+
+# Low-level callers keep the retained cleanup until this confirms retirement.
+@unsafe(reason: "retires the exact signed binding candidate retained by this caller", capabilities: [ffi])
+# @allow(primitive_api) Reports whether the retained binding cleanup can now be released.
+pub fn processing_retry_tile_aot_bind_cleanup_v1(cleanup: ProcessingTileAotCleanupV1) -> bool:
+    processing_retire_tile_aot_cleanup_v1(cleanup)
+
+fn _tile_aot_refuse_bind_v1(cleanup: ProcessingTileAotCleanupV1, reason: text) -> ProcessingTileAotBindAttemptV1:
+    if processing_retire_tile_aot_cleanup_v1(cleanup):
+        return ProcessingTileAotBindAttemptV1.Refused(reason)
+    ProcessingTileAotBindAttemptV1.Retained(cleanup, "tile-aot-generation-retirement-unconfirmed: {reason}")
+
+# Digests commit the checked i32 return, each pointer's direction and C
+# record type/size. Their canonical UTF-8 inputs have no trailing newline.
+# rt_tile_aot_gemm_inspect_v1:i32(const SimpleCutlassGemmV1[72]*,SimpleCutlassGemmResultV1[32]*)
+# rt_tile_aot_gemm_submit_v1:i32(const SimpleCutlassGemmV1[72]*,const SimpleCutlassSubmitV1[40]*,SimpleCutlassGemmResultV1[32]*)
+fn tile_aot_required_symbols_v1(capability: ProcessingTileAotCapabilityV1) -> [SffiRequiredNativeSymbolV1]:
+    var symbols = [
+        SffiRequiredNativeSymbolV1(name: "rt_tile_aot_gemm_inspect_v1",
+            source_signature_sha256: "32f69b11a96b2f2f515dd98a1056aaec4be48fb297fc943ca5db74046ad7d4bc"),
+        SffiRequiredNativeSymbolV1(name: "rt_tile_aot_gemm_submit_v1",
+            source_signature_sha256: "2103477bc9e5d2af507c879a24eba88c54f742540207579e06152b694433ce95")
+    ]
+    if capability.prepared_executor or capability.operation == ProcessingTileAotOperationV1.F16F16F32GemmWithRelu:
+        # Prepared images authenticate both operation export pairs.
+        # The ReLU exports retain the same record signatures with distinct names.
+        symbols.push(SffiRequiredNativeSymbolV1(name: "rt_tile_aot_gemm_relu_inspect_v1",
+            source_signature_sha256: "ce503b69b92328d383f60a381600e1bccfaa9cce5afbf9c757d5c6a31476ac0e"))
+        symbols.push(SffiRequiredNativeSymbolV1(name: "rt_tile_aot_gemm_relu_submit_v1",
+            source_signature_sha256: "fdc004daccc8b235da5d20f3e4d718b11f199e4e93210f1e19fb084cae8e0b52"))
+    if capability.prepared_executor:
+        symbols.push(SffiRequiredNativeSymbolV1(name: "rt_tile_aot_executor_prepare_v1",
+            source_signature_sha256: "75cb42f89e9523e1d1de4aebc32d6c31f05b4a75cc906c5fc0d1f7d8166de847"))
+        symbols.push(SffiRequiredNativeSymbolV1(name: "rt_tile_aot_executor_retire_v1",
+            source_signature_sha256: "69b5de81fbed5f578d79796133b1d971b7d088c147a63d0c2598fd6b66f80058"))
+        symbols.push(SffiRequiredNativeSymbolV1(name: "rt_tile_aot_executor_begin_capture_v1",
+            source_signature_sha256: "12050de43f4d060ca2b931545a952264076e23034d9d9f54cdaaf0069346507e"))
+    symbols
+
+@unsafe(reason: "publishes only after the caller checks the selected route", capabilities: [ffi])
+fn _publish_tile_aot_image_v1(
+    deployment: ProcessingTileAotDeploymentV1, trust_roots: [SffiAdmissionTrustRootV1],
+    host: DynlibGenerationHostV1, provider_id: KpfId128, composition_digest: KpfDigest256,
+    registry_revision: u64
+) -> Result<KpfGenerationPublication, text>:
+    val expected = deployment.image.expected
+    _ = processing_tile_aot_validate_signed_capability_v1(deployment.capability, expected.provider_identity,
+        expected.target_identity, expected.artifact_sha256, expected.abi_registry_sha256,
+        deployment.capability_evidence_sha256, expected.verification_report_sha256)?
+    unsafe(capabilities: [ffi]):
+        environment_publish_signed_native_image_v1(host, deployment.receipt, deployment.identity,
+            deployment.publication, deployment.image, trust_roots, provider_id, composition_digest,
+            registry_revision, tile_aot_required_symbols_v1(deployment.capability))
+
+@unsafe(reason: "publishes the selected callable CUDA image under the existing generation owner", capabilities: [ffi])
+fn processing_prepare_tile_aot_binding_v1(
+    profile: ProcessingBackendProfile, ir: ProcessingTileGemmIr,
+    deployment: ProcessingTileAotDeploymentV1, trust_roots: [SffiAdmissionTrustRootV1],
+    host: DynlibGenerationHostV1, provider_id: KpfId128, composition_digest: KpfDigest256,
+    registry_revision: u64
+) -> Result<KpfGenerationPublication, text>:
+    if profile != ProcessingBackendProfile.CudaStrict and profile != ProcessingBackendProfile.CudaHybrid:
+        return Err("tile-aot-required-cuda-profile")
+    _ = processing_tile_aot_validate_gemm_request_v1(ir, deployment.image.expected.provider_identity,
+        deployment.image.expected.target_identity, deployment.capability)?
+    unsafe(capabilities: [ffi]):
+        _publish_tile_aot_image_v1(deployment, trust_roots, host, provider_id,
+            composition_digest, registry_revision)
+
+@unsafe(reason: "maps the admitted callable and pins its exact generation for an exclusive prepared owner", capabilities: [ffi, raw_ptr])
+fn processing_prepare_tile_aot_invocation_v1(
+    profile: ProcessingBackendProfile, ir: ProcessingTileGemmIr,
+    deployment: ProcessingTileAotDeploymentV1, trust_roots: [SffiAdmissionTrustRootV1],
+    host: DynlibGenerationHostV1, provider_id: KpfId128, composition_digest: KpfDigest256,
+    registry_revision: u64
+) -> ProcessingTileAotBindAttemptV1:
+    val published = unsafe(capabilities: [ffi]):
+        processing_prepare_tile_aot_binding_v1(profile, ir, deployment, trust_roots,
+            host, provider_id, composition_digest, registry_revision)
+    val generation = match published:
+        case Ok(value): value.current
+        case Err(error): return ProcessingTileAotBindAttemptV1.Refused(error)
+    unsafe(capabilities: [ffi, raw_ptr]):
+        _pin_tile_aot_image_v1(host, generation, deployment.capability)
+
+@unsafe(reason: "standby activation exclusively owns its provisional image and callable", capabilities: [ffi, raw_ptr])
+# @allow(primitive_api) The signed native symbol registry carries the revision as a u64 counter.
+pub(package) fn processing_bind_tile_aot_for_activation_v1(
+    deployment: ProcessingTileAotDeploymentV1, trust_roots: [SffiAdmissionTrustRootV1],
+    host: DynlibGenerationHostV1, provider_id: KpfId128, composition_digest: KpfDigest256,
+    registry_revision: u64
+) -> ProcessingTileAotBindAttemptV1:
+    val published = unsafe(capabilities: [ffi]):
+        _publish_tile_aot_image_v1(deployment, trust_roots, host, provider_id,
+            composition_digest, registry_revision)
+    match published:
+        case Err(error): ProcessingTileAotBindAttemptV1.Refused(error)
+        case Ok(value):
+            unsafe(capabilities: [ffi, raw_ptr]):
+                _pin_tile_aot_image_v1(host, value.current, deployment.capability)
+
+@unsafe(reason: "converts a published exact signed image into a pinned callable", capabilities: [ffi, raw_ptr])
+fn _pin_tile_aot_image_v1(host: DynlibGenerationHostV1, generation: KpfGenerationHandle,
+        capability: ProcessingTileAotCapabilityV1) -> ProcessingTileAotBindAttemptV1:
+    val lease = match host.begin_generation_call_v1(generation):
+        case Ok(value): value
+        case Err(_):
+            return _tile_aot_refuse_bind_v1(ProcessingTileAotCleanupV1.Unpinned(host, generation),
+                "tile-aot-generation-pin-failed")
+    val names = tile_aot_required_symbols_v1(capability)
+    var addresses: [i64] = []
+    for symbol in names:
+        val resolved = unsafe(capabilities: [ffi, raw_ptr]):
+            host.resolve_pinned_native_address_v1(lease, symbol.name)
+        match resolved:
+            case Ok(address): addresses.push(address)
+            case Err(_): break
+    if addresses.len() == names.len():
+        val has_relu = capability.operation == ProcessingTileAotOperationV1.F16F16F32GemmWithRelu
+        val relu_inspect = if has_relu: addresses[2] else: 0
+        val relu_submit = if has_relu: addresses[3] else: 0
+        # Capture must be present under this pin, but has no SOSIX callable.
+        val prepare = if capability.prepared_executor: addresses[4] else: 0
+        val retire = if capability.prepared_executor: addresses[5] else: 0
+        val invocation = unsafe(capabilities: [ffi, raw_ptr]):
+            ProcessingTileAotInvocationV1.adopt_bound_v1(host, lease, capability,
+                addresses[0], addresses[1], relu_inspect, relu_submit, prepare, retire)
+        return ProcessingTileAotBindAttemptV1.Bound(invocation)
+    # No address from a partially resolved table may become callable.
+    val cleanup = unsafe(capabilities: [ffi, raw_ptr]):
+        ProcessingTileAotInvocationV1.adopt(host, lease, capability, 0, 0, 0, 0)
+    _tile_aot_refuse_bind_v1(ProcessingTileAotCleanupV1.Pinned(cleanup),
+        "tile-aot-generation-symbol-resolution-failed")
+
+export ProcessingTileAotDeploymentV1, processing_prepare_tile_aot_binding_v1, processing_prepare_tile_aot_invocation_v1
+
+export ProcessingTileAotBindAttemptV1, ProcessingTileAotCleanupV1, processing_retry_tile_aot_bind_cleanup_v1

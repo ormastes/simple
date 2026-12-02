@@ -1,11 +1,17 @@
 """Backend-neutral source operations for typed tile views."""
 
 use std.common.contracts.sosix.processing_execution_v1.{ProcessingTicket}
-use std.common.processing.prepared_cpu.{ProcessingCpuOperation}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingTileGemmTwoSlotStoreIr}
 use std.common.processing.tile_ir.{
-    ProcessingTileF16View, ProcessingTileGemmIr, ProcessingTileOutputRegion, processing_tile_gemm_output_region
+    ProcessingTileF32RowMaximum, ProcessingTileF32RowMinimum, ProcessingTileF32RowSum,
+    ProcessingTileRowReductionKind, ProcessingTileRowReductionIr, ProcessingTileRowReductionResult,
+    ProcessingTileF32OutputView, ProcessingTileF32Accumulator, ProcessingTileStoreIr,
+    ProcessingTileF16View, ProcessingTileGemmIr, ProcessingTileOutputRegion, processing_tile_gemm_output_region,
+    ProcessingTileRowPrefixIr, ProcessingTileRowPrefixKind, ProcessingTileF32RowPrefix, ProcessingTileLoadedF16
 }
 use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor}
+
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1}
 
 # reason: public tile API exposes explicit pixel/tile matrix dimensions as i64 per TL0-B spec.
 # @allow(primitive_api)
@@ -45,6 +51,114 @@ fn submit_gemm(executor: ConfiguredSosixProcessingExecutor,
     match executor.prepare(ProcessingCpuOperation.TileGemm(operation)):
         case Ok(plan): executor.submit(plan)
         case Err(reason): Err(reason)
+
+fn gemm_ready(ready: ProcessingReadyOperationsV1,
+        left: ProcessingTileF16View, right: ProcessingTileF16View,
+        relu: bool = false, tile_rows: i64 = 64, tile_cols: i64 = 64,
+        inner_step: i64 = 32) -> Result<ProcessingTicket, text>:
+    """Submit binary16 GEMM through the application's scoped ready operations."""
+    val descriptor = tile_gemm_descriptor(left, right, relu, tile_rows, tile_cols, inner_step)
+    submit_gemm_ready(ready, descriptor)
+
+fn gemm_region_ready(ready: ProcessingReadyOperationsV1,
+               left: ProcessingTileF16View, right: ProcessingTileF16View,
+               output_region: ProcessingTileOutputRegion, relu: bool = false,
+               tile_rows: i64 = 64, tile_cols: i64 = 64,
+               inner_step: i64 = 32) -> Result<ProcessingTicket, text>:
+    """Submit one checked output rectangle through the scoped ready operations."""
+    val descriptor = tile_gemm_descriptor(left, right, relu, tile_rows, tile_cols, inner_step)
+    match processing_tile_gemm_output_region(descriptor, output_region):
+        case Ok(checked): submit_gemm_ready(ready, checked)
+        case Err(reason): Err(reason)
+
+fn gemm_region_two_slot_ready(ready: ProcessingReadyOperationsV1,
+               left: ProcessingTileF16View, right: ProcessingTileF16View,
+               output_region: ProcessingTileOutputRegion, relu: bool = false,
+               tile_rows: i64 = 64, tile_cols: i64 = 64,
+               inner_step: i64 = 32) -> Result<ProcessingTicket, text>:
+    """Submit one output rectangle with the exact paired two-slot panel schedule."""
+    val descriptor = tile_gemm_descriptor(left, right, relu, tile_rows, tile_cols, inner_step)
+    val checked = processing_tile_gemm_output_region(descriptor, output_region)?
+    val plan = ready.prepare(ProcessingCpuOperation.TileGemmTwoSlot(checked))?
+    ready.submit(plan)
+
+fn gemm_region_two_slot_ready_cpu(ready: ProcessingReadyOperationsV1,
+               left: ProcessingTileF16View, right: ProcessingTileF16View,
+               output_region: ProcessingTileOutputRegion, relu: bool = false,
+               tile_rows: i64 = 64, tile_cols: i64 = 64,
+               inner_step: i64 = 32) -> Result<ProcessingTicket, text>:
+    """Compatibility spelling for the two-slot ready operation."""
+    gemm_region_two_slot_ready(ready, left, right, output_region, relu, tile_rows, tile_cols, inner_step)
+
+fn gemm_store_region_two_slot_ready(ready: ProcessingReadyOperationsV1,
+        left: ProcessingTileF16View, right: ProcessingTileF16View, destination: ProcessingTileF32OutputView,
+        output_region: ProcessingTileOutputRegion, relu: bool, tile_rows: i64, tile_cols: i64,
+        inner_step: i64) -> Result<ProcessingTicket, text>:
+    """Compute the checked two-slot GEMM and store into the owned output rectangle."""
+    val descriptor = tile_gemm_descriptor(left, right, relu, tile_rows, tile_cols, inner_step)
+    val checked = processing_tile_gemm_output_region(descriptor, output_region)?
+    val plan = ready.prepare(ProcessingCpuOperation.TileGemmTwoSlotStore(ProcessingTileGemmTwoSlotStoreIr(
+        gemm: checked, destination: destination, region: output_region)))?
+    ready.submit(plan)
+
+fn gemm_store_region_two_slot_ready_cpu(ready: ProcessingReadyOperationsV1,
+        left: ProcessingTileF16View, right: ProcessingTileF16View, destination: ProcessingTileF32OutputView,
+        output_region: ProcessingTileOutputRegion, relu: bool, tile_rows: i64, tile_cols: i64,
+        inner_step: i64) -> Result<ProcessingTicket, text>:
+    """Compatibility spelling for the owned two-slot GEMM store."""
+    gemm_store_region_two_slot_ready(ready, left, right, destination, output_region, relu, tile_rows, tile_cols, inner_step)
+
+fn store_region_ready(ready: ProcessingReadyOperationsV1, destination: ProcessingTileF32OutputView,
+                           fragment: ProcessingTileF32Accumulator,
+                           region: ProcessingTileOutputRegion) -> Result<ProcessingTicket, text>:
+    """Submit one bounded FP32 fragment store through a ready scope."""
+    val operation = ProcessingCpuOperation.TileStore(
+        ProcessingTileStoreIr(destination: destination, fragment: fragment, region: region))
+    match ready.prepare(operation):
+        case Ok(plan): ready.submit(plan)
+        case Err(reason): Err(reason)
+
+fn store_region_ready_cpu(ready: ProcessingReadyOperationsV1, destination: ProcessingTileF32OutputView,
+                           fragment: ProcessingTileF32Accumulator,
+                           region: ProcessingTileOutputRegion) -> Result<ProcessingTicket, text>:
+    """Compatibility spelling for the bounded fragment store."""
+    store_region_ready(ready, destination, fragment, region)
+
+fn reduce_rows_ready(ready: ProcessingReadyOperationsV1, request: ProcessingTileRowReductionIr) -> Result<ProcessingTicket, text>:
+    """Submit a masked row minimum, maximum, or sum through a ready processing scope."""
+    match ready.prepare(ProcessingCpuOperation.TileRowReduction(request)):
+        case Ok(plan): ready.submit(plan)
+        case Err(reason): Err(reason)
+
+fn row_prefix_ready(ready: ProcessingReadyOperationsV1, request: ProcessingTileRowPrefixIr) -> Result<ProcessingTicket, text>:
+    """Submit an ordered masked row-prefix scan through a ready processing scope.
+
+    Segment starts reset the prefix before participation is checked.
+    """
+    match ready.prepare(ProcessingCpuOperation.TileRowPrefix(request)):
+        case Ok(plan): ready.submit(plan)
+        case Err(reason): Err(reason)
+
+fn tile_gemm_descriptor(left: ProcessingTileF16View, right: ProcessingTileF16View,
+        relu: bool, tile_rows: i64, tile_cols: i64, inner_step: i64) -> ProcessingTileGemmIr:
+    ProcessingTileGemmIr(left: left, right: right, tile_rows: tile_rows, tile_cols: tile_cols,
+        inner_step: inner_step, relu: relu)
+
+fn submit_gemm_ready(ready: ProcessingReadyOperationsV1,
+        operation: ProcessingTileGemmIr) -> Result<ProcessingTicket, text>:
+    match ready.prepare(ProcessingCpuOperation.TileGemm(operation)):
+        case Ok(plan): ready.submit(plan)
+        case Err(reason): Err(reason)
+
+export matrix_f16_bits, gemm, gemm_region, gemm_ready, gemm_region_ready
+export ProcessingTileF16View, ProcessingTileOutputRegion
+export ProcessingTileRowPrefixIr, ProcessingTileRowPrefixKind, ProcessingTileF32RowPrefix, ProcessingTileLoadedF16, row_prefix_ready
+
+export gemm_region_two_slot_ready, gemm_store_region_two_slot_ready, store_region_ready
+export gemm_region_two_slot_ready_cpu, gemm_store_region_two_slot_ready_cpu, store_region_ready_cpu
+
+export ProcessingTileF32RowMaximum, ProcessingTileF32RowMinimum, ProcessingTileF32RowSum
+export ProcessingTileRowReductionKind, ProcessingTileRowReductionIr, ProcessingTileRowReductionResult, reduce_rows_ready
 
 # reason: public tile iteration domain exposes i64 extent/tile dimensions per TL0-B spec.
 # @allow(primitive_api)

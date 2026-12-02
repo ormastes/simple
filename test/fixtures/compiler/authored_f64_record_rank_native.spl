@@ -1,0 +1,98 @@
+"""Same authored typed record rank query under the build-selected CPU, strict CUDA or strict Vulkan profile."""
+use std.common.binary_io.{f64_from_bits}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{processing_take_as_result, processing_bindings_match}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{processing_open_configured_sosix}
+use std.gc_async_mut.processing.dataframe_f64_rank.{ProcessingF64RecordRank, ProcessingF64RankProgress,
+    processing_submit_f64_sort_records_query_ready as sort_records, processing_submit_f64_top_k_records_query_ready as top_records}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.processing.backend_selection.{processing_selected_backend}
+
+struct Quote:
+    price: f64?
+    label: text = ""
+
+var order: i64 = 0
+
+fn scope(ops: ProcessingReadyOperationsV1) -> ProcessingReadyOperationsV1:
+    order = order * 10 + 1
+    ops
+
+fn quotes() -> [Quote]:
+    order = order * 10 + 2
+    [Quote(price: Some(f64_from_bits(0x8000000000000000u64)), label: "negative zero"), Quote(price: None, label: "missing"),
+        Quote(price: Some(f64_from_bits(0x7ff8000000000042u64)), label: "NaN"), Quote(price: Some(0.0), label: "positive zero"), Quote(price: Some(-1.0), label: "negative")]
+
+fn price(rows: [Quote]) -> [f64?]:
+    rows[.price]
+
+fn limit() -> i64:
+    order = order * 10 + 3
+    3
+
+fn direction_operand(value: bool) -> bool:
+    order = order * 10 + 4
+    value
+
+fn missing_operand(value: bool) -> bool:
+    order = order * 10 + 5
+    value
+
+fn nan_operand(value: bool) -> bool:
+    order = order * 10 + 6
+    value
+
+fn submit_sorted_records(ops: ProcessingReadyOperationsV1, rows: [Quote]) -> Result<ProcessingF64RecordRank<Quote>, text>:
+    sort_records(scope(ops), rows, price, direction_operand(false), missing_operand(false), nan_operand(true))
+
+fn submit_top_records(ops: ProcessingReadyOperationsV1) -> Result<ProcessingF64RecordRank<Quote>, text>:
+    top_records(scope(ops), quotes(), price, limit(), direction_operand(true), missing_operand(true), nan_operand(false))
+
+fn finish_records(rank: ProcessingF64RecordRank<Quote>, labels: [text], origin: ProcessingBackendOrigin, generation: u32):
+    assert(rank.active_ticket().unwrap().operation.generation == generation)
+    assert(processing_take_as_result(rank.take_records_with_disposition()).is_err())
+    for poll in 0..200000:
+        match rank.observe().unwrap():
+            case ProcessingF64RankProgress.Pending: pass
+            case ProcessingF64RankProgress.Unknown: panic("record rank unknown")
+            case ProcessingF64RankProgress.Complete:
+                val result = processing_take_as_result(rank.take_records_with_disposition()).unwrap()
+                assert(result.rows.len() == labels.len())
+                for i in 0..labels.len(): assert(result.rows[i].label == labels[i])
+                val low = result.low.unwrap()
+                val high = result.high.unwrap()
+                assert(low.origin == origin and high.origin == origin)
+                assert(low.completion.ticket.operation.generation == generation and high.completion.ticket.operation.generation == generation + 1u32)
+                assert(processing_bindings_match(low.completion.ticket.binding, high.completion.ticket.binding))
+                assert(rank.active_ticket().is_none() and processing_take_as_result(rank.take_records_with_disposition()).is_err())
+                return
+    panic("record rank pending")
+
+fn main() -> i64:
+    val profile = processing_selected_backend()
+    val origin = match profile:
+        case ProcessingBackendProfile.CpuReference: ProcessingBackendOrigin.Host
+        case ProcessingBackendProfile.CudaStrict: ProcessingBackendOrigin.Cuda
+        case ProcessingBackendProfile.VulkanStrict: ProcessingBackendOrigin.Vulkan
+        case _: return 1
+    val vulkan = profile == ProcessingBackendProfile.VulkanStrict
+    if vulkan: assert(vulkan_init())
+    val owner = processing_open_configured_sosix(SosixCapabilityRef(slot: 91u32, generation: 1u32), 4u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    var rows = quotes()
+    order = 0
+    val ranked_records = submit_sorted_records(control.operations, rows).unwrap()
+    assert(order == 1456)
+    rows[1] = Quote(price: Some(99.0), label: "caller replacement")
+    finish_records(ranked_records, ["missing", "negative", "negative zero", "positive zero", "NaN"], origin, 1u32)
+    order = 0
+    val top_records_stage = submit_top_records(control.operations).unwrap()
+    assert(order == 123456)
+    finish_records(top_records_stage, ["NaN", "negative zero", "positive zero"], origin, 3u32)
+    assert(control.revoke() and owner.shutdown())
+    if vulkan: assert(vulkan_shutdown())
+    print("PASS authored F64 record rank with independent low and high receipts")
+    0

@@ -66,6 +66,60 @@ pub extern "C" fn rt_gpu_provider_generation(_backend_bit: i64) -> i64 {
     0
 }
 
+#[cfg(not(feature = "native-all-provider"))]
+#[no_mangle]
+pub extern "C" fn rt_cuda_provider_mapping_retain_v1(_identity: i64, _generation: i64) -> i64 {
+    0
+}
+
+#[cfg(not(feature = "native-all-provider"))]
+#[no_mangle]
+pub extern "C" fn rt_cuda_provider_mapping_release_v1(
+    _token: i64, _identity: i64, _generation: i64,
+) -> i64 {
+    -3 // No retained mapping token can exist in this build.
+}
+
+#[cfg(not(feature = "native-all-provider"))]
+#[no_mangle]
+pub extern "C" fn rt_cuda_provider_mapping_selected_identity_v1(
+    _token: i64, _identity: i64, _generation: i64,
+) -> i64 {
+    0 // No retained mapping token can exist in this build.
+}
+
+#[cfg(not(feature = "native-all-provider"))]
+#[no_mangle]
+pub extern "C" fn rt_cuda_provider_context_scope_enter_v1(
+    _mapping: i64, _identity: i64, _generation: i64, _context: i64,
+) -> i64 {
+    0
+}
+
+#[cfg(not(feature = "native-all-provider"))]
+#[no_mangle]
+pub extern "C" fn rt_cuda_provider_context_scope_leave_v1(
+    _mapping: i64, _identity: i64, _generation: i64, _guard: i64,
+) -> i64 {
+    -3 // No context scope can be entered in this build.
+}
+
+#[cfg(not(feature = "native-all-provider"))]
+#[no_mangle]
+pub extern "C" fn rt_cuda_provider_context_create_detached_v1(
+    _mapping: i64, _identity: i64, _generation: i64,
+) -> i64 {
+    0
+}
+
+#[cfg(not(feature = "native-all-provider"))]
+#[no_mangle]
+pub extern "C" fn rt_cuda_provider_context_destroy_detached_v1(
+    _mapping: i64, _identity: i64, _generation: i64, _context: i64,
+) -> i64 {
+    -3 // No owned detached context can exist in this build.
+}
+
 /// Contract: `int64_t rt_gpu_provider_artifact_digest_word(int64_t backend_bit, int64_t word)`
 /// (`src/runtime/runtime_dynload.c:1442`). C returns `0` both for an
 /// out-of-range `word` (`< 0 || >= 4`) and for the same
@@ -100,6 +154,17 @@ mod tests {
         assert_eq!(rt_gpu_provider_artifact_digest_word(1, 0), 0);
         assert_eq!(rt_gpu_provider_artifact_digest_word(1, 99), 0);
     }
+
+    #[test]
+    fn raw_cuda_mapping_owner_fails_closed() {
+        assert_eq!(rt_cuda_provider_mapping_retain_v1(1, 1), 0);
+        assert_eq!(rt_cuda_provider_mapping_release_v1(1, 1, 1), -3);
+        assert_eq!(rt_cuda_provider_mapping_selected_identity_v1(1, 1, 1), 0);
+        assert_eq!(rt_cuda_provider_context_scope_enter_v1(1, 1, 1, 1), 0);
+        assert_eq!(rt_cuda_provider_context_scope_leave_v1(1, 1, 1, 1), -3);
+        assert_eq!(rt_cuda_provider_context_create_detached_v1(1, 1, 1), 0);
+        assert_eq!(rt_cuda_provider_context_destroy_detached_v1(1, 1, 1, 1), -3);
+    }
 }
 
 // Raw C contracts: integer arguments are untagged ABI words. The path result
@@ -113,6 +178,23 @@ pub(crate) mod linked_registry {
         pub fn rt_gpu_provider_capability_bits(backend_bit: i64) -> i64;
         pub fn rt_gpu_provider_identity(backend_bit: i64) -> i64;
         pub fn rt_gpu_provider_generation(backend_bit: i64) -> i64;
+        pub fn rt_cuda_provider_mapping_retain_v1(identity: i64, generation: i64) -> i64;
+        pub fn rt_cuda_provider_mapping_release_v1(token: i64, identity: i64, generation: i64) -> i64;
+        pub fn rt_cuda_provider_mapping_selected_identity_v1(
+            token: i64, identity: i64, generation: i64,
+        ) -> i64;
+        pub fn rt_cuda_provider_context_scope_enter_v1(
+            mapping: i64, identity: i64, generation: i64, context: i64,
+        ) -> i64;
+        pub fn rt_cuda_provider_context_scope_leave_v1(
+            mapping: i64, identity: i64, generation: i64, guard: i64,
+        ) -> i64;
+        pub fn rt_cuda_provider_context_create_detached_v1(
+            mapping: i64, identity: i64, generation: i64,
+        ) -> i64;
+        pub fn rt_cuda_provider_context_destroy_detached_v1(
+            mapping: i64, identity: i64, generation: i64, context: i64,
+        ) -> i64;
         pub fn rt_gpu_provider_artifact_digest_word(backend_bit: i64, word: i64) -> i64;
         pub fn rt_gpu_provider_path(backend_bit: i64) -> *const std::ffi::c_char;
         pub fn rt_gpu_provider_unload(backend_bit: i64) -> i64;
@@ -179,6 +261,51 @@ pub extern "C" fn rt_gpu_provider_generation(backend_bit: i64) -> i64 {
 }
 
 #[cfg(feature = "native-all-provider")]
+pub extern "C" fn rt_cuda_provider_mapping_retain_v1(identity: i64, generation: i64) -> i64 {
+    unsafe { linked_registry::rt_cuda_provider_mapping_retain_v1(identity, generation) }
+}
+
+#[cfg(feature = "native-all-provider")]
+pub extern "C" fn rt_cuda_provider_mapping_release_v1(token: i64, identity: i64, generation: i64) -> i64 {
+    unsafe { linked_registry::rt_cuda_provider_mapping_release_v1(token, identity, generation) }
+}
+
+#[cfg(feature = "native-all-provider")]
+pub extern "C" fn rt_cuda_provider_mapping_selected_identity_v1(
+    token: i64, identity: i64, generation: i64,
+) -> i64 {
+    unsafe { linked_registry::rt_cuda_provider_mapping_selected_identity_v1(token, identity, generation) }
+}
+
+#[cfg(feature = "native-all-provider")]
+pub extern "C" fn rt_cuda_provider_context_scope_enter_v1(
+    mapping: i64, identity: i64, generation: i64, context: i64,
+) -> i64 {
+    unsafe { linked_registry::rt_cuda_provider_context_scope_enter_v1(mapping, identity, generation, context) }
+}
+
+#[cfg(feature = "native-all-provider")]
+pub extern "C" fn rt_cuda_provider_context_scope_leave_v1(
+    mapping: i64, identity: i64, generation: i64, guard: i64,
+) -> i64 {
+    unsafe { linked_registry::rt_cuda_provider_context_scope_leave_v1(mapping, identity, generation, guard) }
+}
+
+#[cfg(feature = "native-all-provider")]
+pub extern "C" fn rt_cuda_provider_context_create_detached_v1(
+    mapping: i64, identity: i64, generation: i64,
+) -> i64 {
+    unsafe { linked_registry::rt_cuda_provider_context_create_detached_v1(mapping, identity, generation) }
+}
+
+#[cfg(feature = "native-all-provider")]
+pub extern "C" fn rt_cuda_provider_context_destroy_detached_v1(
+    mapping: i64, identity: i64, generation: i64, context: i64,
+) -> i64 {
+    unsafe { linked_registry::rt_cuda_provider_context_destroy_detached_v1(mapping, identity, generation, context) }
+}
+
+#[cfg(feature = "native-all-provider")]
 pub extern "C" fn rt_gpu_provider_artifact_digest_word(backend_bit: i64, word: i64) -> i64 {
     unsafe { linked_registry::rt_gpu_provider_artifact_digest_word(backend_bit, word) }
 }
@@ -223,6 +350,34 @@ mod native_registry_tests {
             (
                 "rt_gpu_provider_generation",
                 linked_registry::rt_gpu_provider_generation as *const u8,
+            ),
+            (
+                "rt_cuda_provider_mapping_retain_v1",
+                linked_registry::rt_cuda_provider_mapping_retain_v1 as *const u8,
+            ),
+            (
+                "rt_cuda_provider_mapping_release_v1",
+                linked_registry::rt_cuda_provider_mapping_release_v1 as *const u8,
+            ),
+            (
+                "rt_cuda_provider_mapping_selected_identity_v1",
+                linked_registry::rt_cuda_provider_mapping_selected_identity_v1 as *const u8,
+            ),
+            (
+                "rt_cuda_provider_context_scope_enter_v1",
+                linked_registry::rt_cuda_provider_context_scope_enter_v1 as *const u8,
+            ),
+            (
+                "rt_cuda_provider_context_scope_leave_v1",
+                linked_registry::rt_cuda_provider_context_scope_leave_v1 as *const u8,
+            ),
+            (
+                "rt_cuda_provider_context_create_detached_v1",
+                linked_registry::rt_cuda_provider_context_create_detached_v1 as *const u8,
+            ),
+            (
+                "rt_cuda_provider_context_destroy_detached_v1",
+                linked_registry::rt_cuda_provider_context_destroy_detached_v1 as *const u8,
             ),
             (
                 "rt_gpu_provider_artifact_digest_word",

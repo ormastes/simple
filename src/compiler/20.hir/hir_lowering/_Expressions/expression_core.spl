@@ -1,7 +1,9 @@
 # Explicit payload owners survive import-surface projection.
 use compiler.hir.hir_types.{SymbolId, HirType, HirTypeKind}
+use compiler.types.type_layout.{layoutattr_default_}
 use compiler.hir.hir_definitions.{HirExpr, HirExprKind}
 use compiler.hir.hir_operators.{HirBinOp}
+use compiler.hir.bracket_local_capture.{bracket_predicate_captures, bracket_presence_comparison, bracket_default_kind, bracket_comparison_types, bracket_negated_literal_kind}
 # HIR lowering - Core expression dispatch.
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.hir.hir_types.*
@@ -40,6 +42,308 @@ fn call_args_have_capabilities_name(args: [CallArg]) -> bool:
     false
 
 impl HirLowering:
+
+    me query_operand_type(expr: HirExpr, row: SymbolId) -> HirType:
+        val span = expr.span
+        match expr.kind:
+            case HirExprKind.Field(base, name, _):
+                if expr.has_type_ and expr.type_.kind != HirTypeKind.Error: return expr.type_
+                val ty = self.binding_field_type(base.kind, name, span)
+                if ty.kind == HirTypeKind.Error:
+                    self.error("collection query field '" + name + "' is not a declared record field", span)
+                return ty
+            case HirExprKind.NullCoalesce(field, fallback):
+                return HirType(kind: bracket_default_kind(field, fallback, row), span: span)
+            case HirExprKind.BoolLit(_): return HirType(kind: HirTypeKind.Bool, span: span)
+            case HirExprKind.IntLit(_, _): return HirType(kind: HirTypeKind.Int(64, true), span: span)
+            case HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _): return HirType(kind: HirTypeKind.Float(64), span: span)
+            case HirExprKind.StringLit(_, _): return HirType(kind: HirTypeKind.Str, span: span)
+            case HirExprKind.CharLit(_): return HirType(kind: HirTypeKind.Char, span: span)
+            case HirExprKind.Unary(HirUnaryOp.Neg, value):
+                val literal = bracket_negated_literal_kind(value)
+                if literal != HirTypeKind.Error: return HirType(kind: literal, span: span)
+                return self.binding_kind_type(expr.kind, span)
+            case HirExprKind.Unary(HirUnaryOp.Not, value):
+                val operand = self.query_operand_type(value, row)
+                if operand.kind != HirTypeKind.Bool:
+                    self.error("collection query 'not' requires a Boolean operand", span)
+                return HirType(kind: HirTypeKind.Bool, span: span)
+            case HirExprKind.Binary(operation, left, right):
+                if bracket_presence_comparison(operation, left, right, row):
+                    return HirType(kind: HirTypeKind.Bool, span: span)
+                val left_type = self.query_operand_type(left, row)
+                val right_type = self.query_operand_type(right, row)
+                match operation:
+                    case HirBinOp.And | HirBinOp.Or:
+                        if left_type.kind != HirTypeKind.Bool or right_type.kind != HirTypeKind.Bool:
+                            self.error("collection query Boolean operator requires Boolean operands", span)
+                    case HirBinOp.Eq | HirBinOp.NotEq | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq:
+                        if not bracket_comparison_types(operation, left_type.kind, right_type.kind):
+                            self.error("collection query comparison requires compatible primitive operands", span)
+                    case _:
+                        self.error("collection query does not support this predicate operator", span)
+                return HirType(kind: HirTypeKind.Bool, span: span)
+            case _:
+                return self.binding_kind_type(expr.kind, span)
+
+    # Retain declaration-resolved field widths for ordinary MIR comparison lowering.
+    # Leave literals, casts and operators in their original representation.
+    me query_typed_predicate_fields(expr: HirExpr, row: SymbolId) -> HirExpr:
+        match expr.kind:
+            case HirExprKind.Field(base, name, symbol):
+                val bound_base = self.query_typed_predicate_fields(base, row)
+                val ty = if bound_base.has_type_:
+                    match bound_base.type_.kind:
+                        case HirTypeKind.Named(owner, _): self.binding_declared_field_type(owner.id, name, expr.span)
+                        case _: self.binding_field_type(base.kind, name, expr.span)
+                else:
+                    self.binding_field_type(base.kind, name, expr.span)
+                if ty.kind == HirTypeKind.Error: return expr
+                return HirExpr(kind: HirExprKind.Field(bound_base, name, symbol),
+                    has_type_: true, type_: ty, span: expr.span)
+            case HirExprKind.NullCoalesce(left, fallback):
+                val field = self.query_typed_predicate_fields(left, row)
+                val kind = bracket_default_kind(field, fallback, row)
+                if kind != HirTypeKind.Error:
+                    return HirExpr(kind: HirExprKind.NullCoalesce(field, fallback), has_type_: true,
+                        type_: HirType(kind: kind, span: expr.span), span: expr.span)
+                return expr
+            case HirExprKind.Unary(op, value):
+                return HirExpr(kind: HirExprKind.Unary(op, self.query_typed_predicate_fields(value, row)),
+                    has_type_: expr.has_type_, type_: expr.type_, span: expr.span)
+            case HirExprKind.Binary(op, left, right):
+                val bound_left = self.query_typed_predicate_fields(left, row)
+                val bound_right = self.query_typed_predicate_fields(right, row)
+                return HirExpr(kind: HirExprKind.Binary(op, bound_left, bound_right),
+                    has_type_: expr.has_type_, type_: expr.type_, span: expr.span)
+            case _: return expr
+
+    fn ordered_query_rows_call_v1(receiver: HirExpr, receiver_type: HirType, span: Span) -> HirExpr?:
+        match receiver_type.kind:
+            case HirTypeKind.Named(owner, type_args):
+                val method_name = "ordered_query_rows_v1"
+                val id = self.symbols.lookup_method_in_type_raw(owner.id, method_name) ?? SymbolId(id: -1)
+                if not id.is_valid() or not self.ordered_query_row_methods_v1.has(id.id): return None
+                if not self.ordered_query_row_methods_v1[id.id]: return None
+                if val method = self.symbols.get_symbol_raw(id.id):
+                    if method.kind != SymbolKind.Method or method.name != self.symbols.method_symbol_name_raw(owner.id, method_name): return None
+                else:
+                    return None
+                if val signature = self.symbols.get_symbol_type_raw(id.id):
+                    match signature.kind:
+                        case HirTypeKind.Function(params, result, _):
+                            if params.len() != 1: return None
+                            match params[0].kind:
+                                case HirTypeKind.Named(self_id, _):
+                                    if self_id.id != owner.id: return None
+                                case _: return None
+                            var output = result
+                            if type_args.len() > 0:
+                                val names = self.owner_type_param_names_raw(owner.id)
+                                if names.len() != type_args.len(): return None
+                                output = substitute_declared_pattern_type(result, names, type_args)
+                            match output.kind:
+                                case HirTypeKind.Array(_, size):
+                                    if size.?: return None
+                                    return Some(HirExpr(kind: HirExprKind.MethodCall(receiver, method_name, [],
+                                        MethodResolution.InstanceMethod(owner, id)), has_type_: true, type_: output, span: span))
+                                case _: ()
+                        case _: ()
+            case _: ()
+        None
+
+    me lower_query_bracket(receiver_src: Expr, args: [CallArg], marker: text, span: Span) -> HirExpr:
+        var receiver = self.lower_hir_expr(receiver_src)
+        var receiver_type = if receiver.has_type_: receiver.type_ else: self.binding_kind_type(receiver.kind, span)
+        receiver.has_type_ = true
+        receiver.type_ = receiver_type
+        if val rows = self.ordered_query_rows_call_v1(receiver, receiver_type, span):
+            receiver = rows
+            receiver_type = rows.type_
+        val unknown = HirType(kind: HirTypeKind.Error, span: span)
+        val row_type = match receiver_type.kind:
+            case HirTypeKind.Array(element, _): element
+            case _: unknown
+        val record_type = match row_type.kind:
+            case HirTypeKind.Named(symbol, _):
+                if val info = self.symbols.get_symbol_raw(symbol.id):
+                    info.kind == SymbolKind.Struct
+                else:
+                    false
+            case _: false
+        if not record_type:
+            self.error("collection query bracket requires an array with a declared record element type", span)
+            return HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: unknown, span: span)
+        if args.len() != 1:
+            self.error("collection query bracket requires one field path or Boolean predicate", span)
+            return HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: unknown, span: span)
+        receiver.has_type_ = true
+        receiver.type_ = receiver_type
+        val operand_src: Expr = args[0].value
+        self.stage_lambda_param_hint(operand_src, row_type)
+        val lambda = self.lower_hir_expr(operand_src)
+        if marker == ":collection:project":
+            if val projected = self.lower_named_projection(receiver, row_type, lambda, span): return projected
+            return HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: unknown, span: span)
+        val filter = marker == ":collection:filter"
+        var typed_predicate: HirExpr? = None
+        val body_type = match lambda.kind:
+            case HirExprKind.Lambda(params, body, _):
+                if params.len() != 1: unknown
+                else:
+                    val operand = if filter: self.query_typed_predicate_fields(body, params[0].symbol) else: body
+                    if filter: typed_predicate = Some(operand)
+                    self.query_operand_type(operand, params[0].symbol)
+            case _: unknown
+        if body_type.kind == HirTypeKind.Error or (filter and body_type.kind != HirTypeKind.Bool):
+            self.error("collection query bracket requires a known field type or a Boolean predicate", span)
+        val result_element = if filter: row_type else: body_type
+        val result_type = HirType(kind: HirTypeKind.Array(result_element, None), span: span)
+        val method = if filter: "filter" else: "map"
+        # The canonical resolver admits the builtin identity once it has
+        # checked the concrete receiver and closure capture shape.
+        var callback = lambda
+        if filter and body_type.kind == HirTypeKind.Bool:
+            match lambda.kind:
+                case HirExprKind.Lambda(params, _, _):
+                    val predicate = typed_predicate.unwrap()
+                    val declared = match bracket_predicate_captures(predicate, params[0], Some(self.symbols)):
+                        case Some(captures): captures
+                        case None:
+                            self.error("collection query predicate requires supported row comparisons and immutable same-type local captures", predicate.span)
+                            return HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: unknown, span: span)
+                    var lexical: [SymbolId] = []
+                    for parameter in declared:
+                        lexical.push(parameter.symbol)
+                    callback = HirExpr(kind: HirExprKind.Lambda(params, predicate, lexical),
+                        has_type_: lambda.has_type_, type_: lambda.type_, span: lambda.span)
+                case _: ()
+        val call_arg = HirCallArg(has_name: false, name: "", value: callback, span: span)
+        HirExpr(kind: HirExprKind.MethodCall(receiver, method, [call_arg], MethodResolution.Unresolved),
+            has_type_: true, type_: result_type, span: span)
+
+    me lower_named_projection(receiver: HirExpr, row_type: HirType, lambda: HirExpr, span: Span) -> HirExpr?:
+        val source_symbol = match row_type.kind:
+            case HirTypeKind.Named(sym, args):
+                if args.len() != 0:
+                    self.error("collection projection requires a concrete non-generic record", span)
+                    return None
+                sym
+            case _: return None
+        val info = self.symbols.get_symbol_raw(source_symbol.id)
+        if info.is_none():
+            self.error("collection projection requires a declared source record", span)
+            return None
+        val source_info = info.unwrap()
+        if source_info.defining_module.is_none():
+            self.error("collection projection requires a module-owned record declaration", span)
+            return None
+        val source_module: text = source_info.defining_module.unwrap()
+        # Length prefixes distinguish module, declaration and selector boundaries.
+        var key_parts: [text] = [":collection-project:", source_module.len().to_text(), ":", source_module,
+            source_info.name.len().to_text(), ":", source_info.name]
+        match lambda.kind:
+            case HirExprKind.Lambda(params, body, captures):
+                if params.len() != 1 or captures.len() != 0:
+                    self.error("collection projection requires one implicit row without captures", span)
+                    return None
+                val row: HirParam = params[0]
+                var values: [(text, HirExpr)] = []
+                var names: Dict<text, bool> = {}
+                match body.kind:
+                    case HirExprKind.TupleLit(selectors):
+                        if selectors.len() < 2:
+                            self.error("collection projection requires at least two selectors", span)
+                            return None
+                        for raw_selector in selectors:
+                            val selector: HirExpr = raw_selector
+                            match selector.kind:
+                                case HirExprKind.Field(_, name, _):
+                                    if names.has(name):
+                                        self.error("collection projection requires distinct output field names", selector.span)
+                                        return None
+                                    var path: [HirExpr] = []
+                                    var cursor = selector
+                                    var walking = true
+                                    while walking:
+                                        match cursor.kind:
+                                            case HirExprKind.Field(parent, _, _):
+                                                path.push(cursor)
+                                                cursor = parent
+                                            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                                                if sym.id != row.symbol.id:
+                                                    self.error("collection projection requires a path from the implicit row", selector.span)
+                                                    return None
+                                                walking = false
+                                            case _:
+                                                self.error("collection projection requires a path from the implicit row", selector.span)
+                                                return None
+                                    var typed = HirExpr(kind: cursor.kind, has_type_: true, type_: row_type, span: cursor.span)
+                                    if path.len() > 1: key_parts.push("/")
+                                    var index = path.len()
+                                    while index > 0:
+                                        index = index - 1
+                                        val step: HirExpr = path[index]
+                                        match step.kind:
+                                            case HirExprKind.Field(_, member, symbol):
+                                                val owner = match typed.type_.kind:
+                                                    case HirTypeKind.Named(id, args):
+                                                        if args.len() != 0:
+                                                            self.error("collection projection requires concrete record field owners", step.span)
+                                                            return None
+                                                        id.id
+                                                    case _: -1
+                                                val ty = self.binding_declared_field_type(owner, member, step.span)
+                                                if ty.kind == HirTypeKind.Error:
+                                                    self.error("unknown collection projection field '" + member + "'", step.span)
+                                                    return None
+                                                typed = HirExpr(kind: HirExprKind.Field(typed, member, symbol),
+                                                    has_type_: true, type_: ty, span: step.span)
+                                                key_parts.push(member.len().to_text())
+                                                key_parts.push(":")
+                                                key_parts.push(member)
+                                            case _: return None
+                                    if path.len() > 1: key_parts.push(";")
+                                    values = values.push((name, typed))
+                                    names[name] = true
+                                case _:
+                                    self.error("collection projection requires row field paths", selector.span)
+                                    return None
+                    case _:
+                        self.error("collection projection requires ordered selectors", span)
+                        return None
+                val key = key_parts.join("")
+                if not self.projection_records.has(key):
+                    val symbol = self.symbols.define_with_binding(key, SymbolKind.Struct, None, span,
+                        Visibility.Private, false, Some(self.module_filename), false)
+                    var fields: [HirField] = []
+                    for (name, value) in values:
+                        val field = self.symbols.define_with_binding(name, SymbolKind.Field, Some(value.type_),
+                            value.span, Visibility.Public, false, Some(self.module_filename), false)
+                        fields = fields.push(HirField(symbol: field, name: name, type_: value.type_,
+                            has_default: false, default: HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: value.type_, span: value.span),
+                            visibility: Visibility.Public, is_public: true, is_volatile: false, has_bits_attr: false,
+                            bits_width: 0, has_fixed_address: false, fixed_address: 0, span: value.span))
+                    val record = HirStruct(symbol: symbol, name: key, type_params: [], fields: fields,
+                        visibility: Visibility.Private, is_public: false, has_doc_comment: false, doc_comment: "",
+                        span: span, has_layout_attr: false, layout_attr: layoutattr_default_(), has_platform_attr: false,
+                        platform_has_error: false, platform_has_warning: false, platform_diagnostic_message: "",
+                        platform_diagnostic_line: 0, is_generic_template: false, has_specialization_of: false,
+                        specialization_of: "", type_bindings: {})
+                    self.projection_records[key] = record
+                    self.register_struct_field_types(record)
+                val record: HirStruct = self.projection_records[key]
+                val ty = HirType(kind: HirTypeKind.Named(record.symbol, []), span: span)
+                val created = HirExpr(kind: HirExprKind.StructLit(ty, values), has_type_: true, type_: ty, span: body.span)
+                val projected = HirExpr(kind: HirExprKind.Lambda(params, created, captures), has_type_: false,
+                    type_: lambda.type_, span: lambda.span)
+                val arg = HirCallArg(has_name: false, name: "", value: projected, span: span)
+                return Some(HirExpr(kind: HirExprKind.MethodCall(receiver, "map", [arg], MethodResolution.Unresolved),
+                    has_type_: true, type_: HirType(kind: HirTypeKind.Array(ty, None), span: span), span: span))
+            case _:
+                self.error("collection projection requires an implicit row selector", span)
+                return None
+
     # Preprocessor cfg-select marker chain -> target-neutral CfgSelect: every
     # arm is kept with its condition text; MIR picks the arm for its target.
     me lower_cfg_when_chain(arms: [IfArm], else_block: Block?, span: Span) -> HirExpr:
@@ -391,10 +695,28 @@ impl HirLowering:
                 self.named_owner_for_hir_type(element)
             case _: -1
 
+    fn array_record_element_type(kind: HirExprKind, span: Span) -> HirType:
+        val unknown = HirType(kind: HirTypeKind.Error, span: span)
+        var owner = SymbolId(id: -1)
+        match kind:
+            case HirExprKind.StructLit(declared, _):
+                match declared.kind:
+                    case HirTypeKind.Named(record, arguments):
+                        if arguments.len() == 0: owner = record
+                    case _: ()
+            case HirExprKind.Call(callee, _, arguments):
+                if arguments.len() == 0:
+                    owner = _hir_expr_symbol_or_invalid(callee.kind)
+            case _: ()
+        if not owner.is_valid() or not self.nongeneric_record_owners.has(owner.id): return unknown
+        if val declaration = self.symbols.get_symbol_raw(owner.id):
+            if declaration.kind == SymbolKind.Struct:
+                return HirType(kind: HirTypeKind.Named(owner, []), span: span)
+        unknown
+
     me homogeneous_typed_array_element_type(elements: [HirExpr], span: Span) -> HirType:
-        # An empty literal or any untyped/mixed element provides no
-        # authoritative element type. Only propagate a type when every
-        # lowered element carries the same concrete HIR type.
+        # Propagate a type only when every lowered element has the same
+        # concrete type or enough declaration evidence to recover it.
         #
         # HIR literals are lowered `has_type_: false`, so an unannotated
         # `val paths = ["/a", root + "/b"]` used to stay untyped: its binding
@@ -404,9 +726,9 @@ impl HirLowering:
         # untyped_text_array_element_rejected_as_enum_payload_2026-11-21).
         # An untyped element whose KIND proves `text` (string literal, a
         # binding declared `text`, a `+` of two such) is typed `text` here,
-        # at the literal's producer. Nothing else is inferred: numeric
-        # literals keep taking their width from context, and Any/unknown
-        # never becomes an element type.
+        # at the literal's producer. Record literals and directly resolved
+        # monomorphic constructors also have a known element type before
+        # query lowering. Numeric widths still come from context.
         if elements.is_empty(): return HirType(kind: HirTypeKind.Error, span: span)
         var first_type = HirType(kind: HirTypeKind.Error, span: span)
         var first_seen = false
@@ -420,6 +742,8 @@ impl HirLowering:
                 element_type = element.type_
             elif self.hir_kind_proves_text(element.kind):
                 element_type = HirType(kind: HirTypeKind.Str, span: element.span)
+            else:
+                element_type = self.array_record_element_type(element.kind, element.span)
             match element_type.kind:
                 case HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.Any | HirTypeKind.Never:
                     return HirType(kind: HirTypeKind.Error, span: span)
@@ -871,6 +1195,21 @@ impl HirLowering:
             return self.symbols.record_instance_method_scalar_raw(receiver_owner, method_name)
         -1
 
+    me lower_hir_if_chain_arms(arms: [IfArm]) -> [HirIfArm]:
+        # Iterate through a typed parameter so native lowering reads the
+        # runtime array elements rather than indexing the enum binder.
+        var hir_arms: [HirIfArm] = []
+        for arm_value in arms:
+            val arm: IfArm = arm_value
+            val arm_hir_cond = self.lower_hir_expr(arm.cond)
+            self.check_char_condition(arm_hir_cond)
+            hir_arms = hir_arms.push(HirIfArm(
+                cond: arm_hir_cond,
+                then_: self.lower_hir_block(arm.then_),
+                span: arm.span
+            ))
+        hir_arms
+
     me lower_hir_expr(e: Expr) -> HirExpr:
         if e == nil:
             val missing_span = Span.empty()
@@ -1002,6 +1341,8 @@ impl HirLowering:
                     val method_receiver_t: Expr = receiver
                     val method_name_t: text = method
                     val method_args_t: [CallArg] = args
+                    if method_name_t == ":collection:column" or method_name_t == ":collection:filter" or method_name_t == ":collection:project":
+                        return self.lower_query_bracket(method_receiver_t, method_args_t, method_name_t, e.span)
                     self.check_qualified_constructor_visible(method_receiver_t, method_name_t, e.span)
                     # Consume the receiver payload before recursively lowering
                     # arguments; nested lowering may advance interpreter-owned
@@ -1268,18 +1609,7 @@ impl HirLowering:
                     if cfg_when_chain_is_marker(if_arms_t):
                         val marker_else: Block? = else_
                         return self.lower_cfg_when_chain(if_arms_t, marker_else, e.span)
-                    var hir_arms: [HirIfArm] = []
-                    var arm_idx = 0
-                    while arm_idx < if_arms_t.len():
-                        val arm: IfArm = if_arms_t[arm_idx]
-                        val arm_hir_cond = self.lower_hir_expr(arm.cond)
-                        self.check_char_condition(arm_hir_cond)
-                        hir_arms = hir_arms.push(HirIfArm(
-                            cond: arm_hir_cond,
-                            then_: self.lower_hir_block(arm.then_),
-                            span: arm.span
-                        ))
-                        arm_idx = arm_idx + 1
+                    val hir_arms = self.lower_hir_if_chain_arms(if_arms_t)
                     # ANY-transport: else_ is Block? (composite option); rebind
                     # before the if-val destructure (p2_add cycle-65/66 class).
                     val else_opt: Block? = else_
@@ -1810,6 +2140,8 @@ impl HirLowering:
                 val method_receiver_t: Expr = receiver
                 val method_name_t: text = method
                 val method_args_t: [CallArg] = args
+                if method_name_t == ":collection:column" or method_name_t == ":collection:filter" or method_name_t == ":collection:project":
+                    return self.lower_query_bracket(method_receiver_t, method_args_t, method_name_t, e.span)
                 # Lower the receiver while its extracted MethodCall payload is
                 # still authoritative. Lowering argument expressions can
                 # advance interpreter-owned enum payload storage.

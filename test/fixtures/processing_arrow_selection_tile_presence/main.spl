@@ -1,0 +1,174 @@
+"""Exercise nullable Arrow rows and the distinct SelectionTile presence words."""
+use std.common.binary_io.{bytes_push_le}
+use std.common.processing.arrow_primitive_slice.{ProcessingArrowPrimitiveSlice, ProcessingArrowValidity}
+use std.common.processing.arrow_record_batch.{
+    ProcessingArrowFieldSchema, ProcessingArrowRecordBatch, processing_arrow_selection_tile_ir,
+    processing_arrow_selection_tile_presence_ir_v2
+}
+use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.selection_tile_ir.{
+    ProcessingSelectionTilePresenceIrV2, processing_selection_tile_cpu_copy,
+    processing_selection_tile_presence_cpu_v2, processing_selection_tile_presence_snapshot_v2
+}
+use std.common.processing.selection_tile_word_abi.{
+    PROCESSING_SELECTION_TILE_PRESENCE_ABI_V2, processing_selection_tile_pack_operands,
+    processing_selection_tile_pack_presence_v2, processing_selection_tile_pack_presence_operands_v2,
+    processing_selection_tile_validate_presence_words_v2, processing_selection_tile_validate_presence_operands_v2
+}
+
+fn little_words(values: [u64], width: i64) -> [u8]:
+    var bytes: [u8] = []
+    for value in values:
+        bytes = bytes_push_le(bytes, value, width)
+    bytes
+
+fn validity(length: i64, offset: i64, rows: [i64], null_count: i64 = -1) -> ProcessingArrowValidity:
+    var bitmap: [u8] = []
+    for index in 0..((length + offset + 7) / 8):
+        bitmap.push(0u8)
+    for row in rows:
+        val bit = offset + row
+        bitmap[bit / 8] = bitmap[bit / 8] | ((1 << (bit % 8)) as u8)
+    ProcessingArrowValidity(bitmap: Some(bitmap), offset: offset, null_count: null_count)
+
+fn schema(name: text, format: text, flags: i64, child_count: i64) -> ProcessingArrowFieldSchema:
+    ProcessingArrowFieldSchema(name: name, format: format, flags: flags, child_count: child_count,
+        has_dictionary: false, has_extension: false)
+
+fn batch(key_rows: [i64], operand_rows: [i64]) -> ProcessingArrowRecordBatch:
+    val length = 34
+    var parent_rows: [i64] = []
+    var keys: [u64] = [99u64, 99u64]
+    var operands: [u64] = [0x7e44u64, 0x7e44u64, 0x7e44u64, 0x7e44u64]
+    for row in 0..length:
+        if row != 1:
+            parent_rows.push(row)
+        keys.push(if row == 33: 1u64 else: 0u64)
+        val operand: u64 = match row:
+            case 0: 0x3c00u64
+            case 31: 0x4000u64
+            case 32: 0xc200u64
+            case _: 0x7e44u64
+        operands.push(operand)
+    val key = ProcessingArrowPrimitiveSlice(data: little_words(keys, 4), offset: 2, length: length,
+        validity: validity(length, 5, key_rows), ancestors: [])
+    val left = ProcessingArrowPrimitiveSlice(data: little_words(operands, 2), offset: 4, length: length,
+        validity: validity(length, 1, operand_rows), ancestors: [])
+    ProcessingArrowRecordBatch(schema: schema("rows", "+s", 2, 2),
+        fields: [schema("key", "I", 2, 0), schema("weight", "e", 2, 0)], columns: [key, left],
+        length: length, validity: validity(length, 3, parent_rows, 1))
+
+fn check_arrow():
+    val keys = [0, 1, 31, 32, 33]
+    val left = [0, 1, 31, 32]
+    val source = batch(keys, left)
+    var right = [0x4000u16, 0xbc00u16]
+    val owned = processing_arrow_selection_tile_presence_ir_v2(source, "key", "weight", 0u32, 0u32, right, false).unwrap()
+    right[0] = 0u16
+    assert(owned.keys.present[0] and not owned.keys.present[1] and not owned.keys.present[2])
+    assert(owned.keys.present[31] and owned.keys.present[32] and owned.keys.present[33])
+    assert(owned.left[1] == 0u16 and owned.left[2] == 0u16 and owned.left[33] == 0u16)
+    assert(owned.left_present.unwrap()[32] and not owned.left_present.unwrap()[33])
+    val output = processing_selection_tile_presence_cpu_v2(owned).unwrap()
+    assert(output.row_ids == [0, 31, 32] and output.cols == 2)
+    assert(output.values == [2.0f32, -1.0f32, 4.0f32, -2.0f32, -6.0f32, 3.0f32])
+
+    val packet = processing_selection_tile_pack_presence_operands_v2(owned).unwrap()
+    assert(packet.abi_version == PROCESSING_SELECTION_TILE_PRESENCE_ABI_V2)
+    assert(packet.presence_words == [0x80000001u32, 3u32])
+    assert(packet.scan_values[1] == 0u32 and packet.scan_values[33] == 1u32)
+    assert(packet.operands.layout.source_rows == 34 and packet.operands.layout.operand_words == 18)
+    assert(packet.operands.words[0] == 0x00003c00u32 and packet.operands.words[15] == 0x40000000u32)
+    assert(packet.operands.words[16] == 0x0000c200u32 and packet.operands.words[17] == 0xbc004000u32)
+    assert(processing_selection_tile_validate_presence_operands_v2(packet).is_ok())
+
+    var malformed = packet
+    malformed.abi_version = 1u32
+    assert(processing_selection_tile_validate_presence_operands_v2(malformed).unwrap_err() == "selection-tile-presence-abi-version")
+    malformed.abi_version = 2u32
+    malformed.presence_words = [0x80000001u32]
+    assert(processing_selection_tile_validate_presence_operands_v2(malformed).unwrap_err() == "selection-tile-presence-word-length")
+    malformed.presence_words = [0x80000001u32, 7u32]
+    assert(processing_selection_tile_validate_presence_operands_v2(malformed).unwrap_err() == "selection-tile-presence-word-tail")
+
+    var widened = owned
+    widened.maximum = 1u32
+    assert(processing_selection_tile_presence_cpu_v2(widened).unwrap_err() == "selection-tile-selection-operand-null")
+    assert(processing_selection_tile_pack_presence_operands_v2(widened).unwrap_err() == "selection-tile-selection-operand-null")
+    val corrupt = batch(keys, [0, 1, 31])
+    assert(processing_arrow_selection_tile_presence_ir_v2(corrupt, "key", "weight",
+        0u32, 0u32, [], false).unwrap_err() == "arrow-record-selection-operand-null:weight")
+    assert(processing_arrow_selection_tile_ir(source, "key", "weight", 0u32, 0u32, [], false).unwrap_err() ==
+        "arrow-record-nullable-field:key")
+
+    val missing_source = batch([], [])
+    val none = processing_arrow_selection_tile_presence_ir_v2(missing_source, "key", "weight",
+        0u32, 0xffffffffu32, [0x3c00u16], false).unwrap()
+    val nothing = processing_selection_tile_presence_cpu_v2(none).unwrap()
+    assert(nothing.row_ids == [] and nothing.values == [] and nothing.cols == 1)
+    assert(processing_selection_tile_pack_presence_operands_v2(none).unwrap().presence_words == [0u32, 0u32])
+
+fn check_shared_snapshot():
+    var keys = [0u32, 0xffffffffu32, 0u32]
+    var present = [true, false, false]
+    var left = [0x3c00u16, 0x7e44u16, 0x7e44u16]
+    var right = [0x4000u16]
+    val borrowed = ProcessingSelectionTilePresenceIrV2(keys: ProcessingDbJoinU32Column(values: keys, present: present),
+        minimum: 0u32, maximum: 0xffffffffu32, left: left, right: right, relu: false)
+    val snapshot = processing_selection_tile_presence_snapshot_v2(borrowed).unwrap()
+    keys[0] = 99u32
+    present[0] = false
+    left[0] = 0u16
+    right[0] = 0u16
+    assert(snapshot.keys.values == [0u32, 0u32, 0u32] and snapshot.keys.present == [true, false, false])
+    assert(snapshot.left == [0x3c00u16, 0u16, 0u16] and snapshot.right == [0x4000u16])
+    val output = processing_selection_tile_presence_cpu_v2(snapshot).unwrap()
+    assert(output.row_ids == [0] and output.values == [2.0f32])
+
+    val full = ProcessingSelectionTilePresenceIrV2(keys: ProcessingDbJoinU32Column(values: [0u32, 8u32], present: [true, true]),
+        minimum: 0u32, maximum: 0u32, left: [0x3c00u16, 0x4200u16], right: [0x4000u16], relu: false)
+    val scan = processing_ir_db_filter_u32(full.keys.values, full.minimum, full.maximum)
+    val v1 = processing_selection_tile_pack_operands(scan, full.left, full.right).unwrap()
+    val v2 = processing_selection_tile_pack_presence_operands_v2(full).unwrap()
+    assert(v2.operands.words == v1.words and v2.presence_words == [3u32])
+    val legacy = processing_selection_tile_cpu_copy(scan, full.left, full.right, full.relu).unwrap()
+    val compat = processing_selection_tile_presence_cpu_v2(full).unwrap()
+    assert(legacy.row_ids == compat.row_ids and legacy.values == compat.values)
+
+    assert(processing_selection_tile_pack_presence_v2([]).unwrap() == [])
+    assert(processing_selection_tile_validate_presence_words_v2(32, [0x80000000u32]).is_ok())
+    assert(processing_selection_tile_validate_presence_words_v2(33, [0u32, 1u32]).is_ok())
+    assert(processing_selection_tile_validate_presence_words_v2(33, [0u32, 2u32]).unwrap_err() ==
+        "selection-tile-presence-word-tail")
+    assert(processing_selection_tile_validate_presence_words_v2(0, [0u32]).unwrap_err() ==
+        "selection-tile-presence-word-length")
+
+    var invalid = full
+    invalid.keys = ProcessingDbJoinU32Column(values: [0u32, 8u32], present: [true])
+    assert(processing_selection_tile_presence_cpu_v2(invalid).unwrap_err() == "selection-tile-key-presence-length-mismatch")
+    invalid.keys = full.keys
+    invalid.left_present = Some([true])
+    assert(processing_selection_tile_presence_cpu_v2(invalid).unwrap_err() == "selection-tile-operand-presence-length-mismatch")
+
+fn check_v2_capacity():
+    var keys: [u32] = []
+    var present: [bool] = []
+    var left: [u16] = []
+    var right: [u16] = []
+    for row in 0..65536:
+        keys.push(0u32)
+        present.push(true)
+        left.push(0x3c00u16)
+    for column in 0..255:
+        right.push(0x3c00u16)
+    val ir = ProcessingSelectionTilePresenceIrV2(keys: ProcessingDbJoinU32Column(values: keys, present: present),
+        minimum: 0u32, maximum: 0u32, left: left, right: right, relu: false)
+    assert(processing_selection_tile_pack_presence_operands_v2(ir).unwrap_err() == "selection-tile-device-word-limit")
+
+fn main() -> i64:
+    check_arrow()
+    check_shared_snapshot()
+    check_v2_capacity()
+    print("PASS nullable Arrow SelectionTile CPU and V2 presence words preserve original row ordinals")
+    0

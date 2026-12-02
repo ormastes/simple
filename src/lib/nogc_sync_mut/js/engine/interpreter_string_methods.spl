@@ -6,6 +6,7 @@ use std.js.types.ast_types.JsExpression
 use std.nogc_sync_mut.js.engine.bytecode_tier.{js_compile_function, js_bc_coroutine_body, JS_BC_WIDTH, JS_BC_LOADK, JS_BC_MOVE, JS_BC_EVAL, JS_BC_BIN, JS_BC_JMP, JS_BC_JMPF, JS_BC_JMPT, JS_BC_CALL, JS_BC_RET, JS_BC_UN, JS_BC_GETM, JS_BC_CALLM, JS_BC_SETM, JS_BC_GETI, JS_BC_SETG, JS_BC_FAST_NONE, JS_BC_FAST_ADD, JS_BC_FAST_SUB, JS_BC_FAST_MUL, JS_BC_FAST_LT, JS_BC_FAST_LE, JS_BC_FAST_GT}
 use std.js.engine.interpreter_types.{is_truthy, JS_SCOPE_STEP_COST, JS_MAX_CALL_NESTING, JS_REENTRY_WEIGHT, Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
 use std.js.engine.vm_object_store.{ObjectStore}
+use std.js.engine.runtime_ids.{NATIVE_PROTO_METHOD, NATIVE_STATIC_METHOD}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{js_coroutine_kind, JS_CO_NONE}
 use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter}
@@ -43,54 +44,49 @@ fn _replace_digit(ch: text) -> i64:
         i = i + 1
     -1
 
+# Convert a numeric index argument for String indexOf/lastIndexOf/slice/substring.
+fn _js_str_unit_pos(v: JsValue, unit_len: i64, undef_is_limit: bool, nan_is_limit: bool) -> i64:
+    match v:
+        JsValue.Undefined:
+            return if undef_is_limit: unit_len else: 0
+        _:
+            pass_dn
+    val n = to_number(v)
+    if n != n:
+        return if nan_is_limit: unit_len else: 0
+    if n >= unit_len.to_f64():
+        return unit_len
+    val min_bound = 0 - unit_len - 1
+    if n <= min_bound.to_f64():
+        return min_bound
+    f64_to_i64(n)
+
 impl JsInterpreter:
     # String method dispatch
     me _dispatch_string_method(str_val: text, method: text, args: [JsExpression], env: i64) -> JsBrowserResult<JsValue>:
         if method == "indexOf":
+            var search_str = "undefined"
             if args.len() > 0:
                 val search = self.eval_expression(args[0], env)?
-                val search_str = js_to_string(search)
-                val slen = str_val.len()
-                val needle_len = search_str.len()
-                if needle_len == 0:
-                    return Ok(JsValue.Number(v: 0.0))
-                var i = 0
-                while i <= slen - needle_len:
-                    var matched = true
-                    var j = 0
-                    while j < needle_len:
-                        if str_val[i + j] != search_str[j]:
-                            matched = false
-                            j = needle_len
-                        j = j + 1
-                    if matched:
-                        return Ok(JsValue.Number(v: i.to_f64()))
-                    i = i + 1
-            return Ok(JsValue.Number(v: -1.0))
+                search_str = js_to_string(search)
+            var from_idx = 0
+            if args.len() > 1:
+                val from_val = self.eval_expression(args[1], env)?
+                val unit_len = self.js_text_unit_len(str_val)
+                from_idx = _js_str_unit_pos(from_val, unit_len, false, false)
+            return Ok(JsValue.Number(v: self.js_text_index_of(str_val, search_str, from_idx).to_f64()))
 
         if method == "lastIndexOf":
+            var search_str = "undefined"
             if args.len() > 0:
                 val search = self.eval_expression(args[0], env)?
-                val search_str = js_to_string(search)
-                val slen = str_val.len()
-                val needle_len = search_str.len()
-                if needle_len == 0:
-                    return Ok(JsValue.Number(v: slen.to_f64()))
-                var last_found = -1
-                var i = 0
-                while i <= slen - needle_len:
-                    var matched = true
-                    var j = 0
-                    while j < needle_len:
-                        if str_val[i + j] != search_str[j]:
-                            matched = false
-                            j = needle_len
-                        j = j + 1
-                    if matched:
-                        last_found = i
-                    i = i + 1
-                return Ok(JsValue.Number(v: last_found.to_f64()))
-            return Ok(JsValue.Number(v: -1.0))
+                search_str = js_to_string(search)
+            val unit_len = self.js_text_unit_len(str_val)
+            var from_idx = unit_len
+            if args.len() > 1:
+                val from_val = self.eval_expression(args[1], env)?
+                from_idx = _js_str_unit_pos(from_val, unit_len, true, true)
+            return Ok(JsValue.Number(v: self.js_text_last_index_of(str_val, search_str, from_idx).to_f64()))
 
         if method == "toLowerCase":
             var result = ""
@@ -197,45 +193,60 @@ impl JsInterpreter:
                 self.set_object_property(result_id, "length", JsValue.Number(v: parts.to_f64()))
             return Ok(JsValue.Array(id: result_id))
 
-        if method == "slice" or method == "substring":
+        if method == "slice":
+            val unit_len = self.js_text_unit_len(str_val)
             var start = 0
-            var end = str_val.len()
+            var end = unit_len
             if args.len() > 0:
                 val s = self.eval_expression(args[0], env)?
-                start = f64_to_i64(to_number(s))
+                start = _js_str_unit_pos(s, unit_len, false, false)
                 if start < 0:
-                    start = str_val.len() + start
+                    start = unit_len + start
                     if start < 0:
                         start = 0
             if args.len() > 1:
                 val e = self.eval_expression(args[1], env)?
-                end = f64_to_i64(to_number(e))
+                end = _js_str_unit_pos(e, unit_len, true, false)
                 if end < 0:
-                    end = str_val.len() + end
-            if end > str_val.len():
-                end = str_val.len()
-            var result = ""
-            var i = start
-            while i < end:
-                result = result + str_val[i]
-                i = i + 1
-            return Ok(JsValue.String(v: result))
+                    end = unit_len + end
+                    if end < 0:
+                        end = 0
+            return Ok(JsValue.String(v: self.js_text_unit_slice(str_val, start, end)))
+
+        if method == "substring":
+            val unit_len = self.js_text_unit_len(str_val)
+            var start = 0
+            var end = unit_len
+            if args.len() > 0:
+                val s = self.eval_expression(args[0], env)?
+                start = _js_str_unit_pos(s, unit_len, false, false)
+                if start < 0:
+                    start = 0
+            if args.len() > 1:
+                val e = self.eval_expression(args[1], env)?
+                end = _js_str_unit_pos(e, unit_len, true, false)
+                if end < 0:
+                    end = 0
+            if start > end:
+                val tmp = start
+                start = end
+                end = tmp
+            return Ok(JsValue.String(v: self.js_text_unit_slice(str_val, start, end)))
 
         if method == "charAt":
             if args.len() > 0:
                 val idx_val = self.eval_expression(args[0], env)?
                 val idx = f64_to_i64(to_number(idx_val))
-                if idx >= 0 and idx < str_val.len():
-                    return Ok(JsValue.String(v: str_val[idx]))
+                return Ok(JsValue.String(v: self.js_text_unit_char(str_val, idx)))
             return Ok(JsValue.String(v: ""))
 
         if method == "charCodeAt":
             if args.len() > 0:
                 val idx_val = self.eval_expression(args[0], env)?
                 val idx = f64_to_i64(to_number(idx_val))
-                if idx >= 0 and idx < str_val.len():
-                    val ch = str_val[idx]
-                    return Ok(JsValue.Number(v: ch.char_code_at(0).to_f64()))
+                val unit = self.js_text_unit_at(str_val, idx)
+                if unit >= 0:
+                    return Ok(JsValue.Number(v: unit.to_f64()))
             return Ok(JsValue.Number(v: js_nan()))
 
         if method == "startsWith":
@@ -345,6 +356,23 @@ impl JsInterpreter:
                 return Ok(JsValue.Array(id: arr_id))
             return Ok(JsValue.Null)
 
+        # search: index of the first match (lastIndex and g are ignored), or -1.
+        if method == "search":
+            var src = "(?:)"
+            var flags = ""
+            if args.len() >= 1:
+                val pat_val = self.eval_expression(args[0], env)?
+                src = js_to_string(pat_val)
+                if val Some(found) = self._regexp_of(_get_obj_id(pat_val)):
+                    src = found.source
+                    flags = found.flags
+            var re = RegExpObj.create(src, flags.replace("g", "").replace("y", ""))
+            re.last_index = 0
+            val m = regexp_exec(re, str_val)
+            if not m.matched:
+                return Ok(JsValue.Number(v: -1.0))
+            return Ok(JsValue.Number(v: m.index.to_f64()))
+
         if method == "replaceAll":
             if args.len() >= 2:
                 val search_val = self.eval_expression(args[0], env)?
@@ -441,10 +469,11 @@ impl JsInterpreter:
             if args.len() > 0:
                 val idx_val = self.eval_expression(args[0], env)?
                 var idx = f64_to_i64(to_number(idx_val))
+                val unit_len = self.js_text_unit_len(str_val)
                 if idx < 0:
-                    idx = str_val.len() + idx
-                if idx >= 0 and idx < str_val.len():
-                    return Ok(JsValue.String(v: str_val[idx]))
+                    idx = unit_len + idx
+                if idx >= 0 and idx < unit_len:
+                    return Ok(JsValue.String(v: self.js_text_unit_char(str_val, idx)))
             return Ok(JsValue.Undefined)
 
         self.logger.warn("Unknown string method: {method}")
@@ -523,6 +552,15 @@ impl JsInterpreter:
         Ok(out)
 
     # Allocate a JS array holding `values`; returns its object id.
+    # `this` inside an arrow function: the `this` its creating function
+    # bound in the arrow's closure scope; the global object at top level.
+    me _arrow_lexical_this(closure_env: i64) -> JsValue:
+        if val Some(tv) = self.env_stack.get_var(closure_env, "this"):
+            return tv
+        if self.host_window_id >= 0:
+            return JsValue.Object(id: self.host_window_id)
+        JsValue.Undefined
+
     me _js_array_from(values: [JsValue]) -> i64:
         val arr_id = self.create_object()
         var i = 0
@@ -591,6 +629,16 @@ impl JsInterpreter:
         if code_index >= 0:
             return self._nest_out(self._bytecode_run(code_index, arg_vals), JS_REENTRY_WEIGHT)
         val js_fn = self.functions[fn_id]
+        if js_fn.closure_env < 0 and js_fn.body.len() == 0:
+            # A native reached through call/apply/bind or a host callback
+            # runs its native body with the given receiver.
+            val invoke_native_id = self._lookup_native_id(fn_id)
+            if invoke_native_id == NATIVE_PROTO_METHOD:
+                return self._nest_out(self._invoke_proto_method(fn_id, this_val, arg_vals, env), JS_REENTRY_WEIGHT)
+            if invoke_native_id == NATIVE_STATIC_METHOD:
+                return self._nest_out(self._invoke_static_method(fn_id, arg_vals, env), JS_REENTRY_WEIGHT)
+            if invoke_native_id != 0 and invoke_native_id != -1:
+                return self._nest_out(Ok(self._dispatch_native_with_receiver(invoke_native_id, this_val, arg_vals, env)), JS_REENTRY_WEIGHT)
         val params = js_fn.params
         val fn_env = self.env_stack.create_env(js_fn.closure_env)
         val functions_before = self.functions.len()
@@ -603,15 +651,18 @@ impl JsInterpreter:
             pi = pi + 1
         # The `arguments` object is created on first read (_materialize_arguments).
         self.env_stack.set_pending_args(fn_env, arg_vals)
-        self.env_stack.define_var(fn_env, "this", this_val)
+        # An arrow function has no own `this`: it keeps its creator's.
+        val call_this = if js_fn.is_arrow: self._arrow_lexical_this(js_fn.closure_env) else: this_val
+        self.env_stack.define_var(fn_env, "this", call_this)
         # A class constructor reached through super() keeps its own super.
         val invoke_super_fn = self._class_parent_fn(fn_id)
         if invoke_super_fn >= 0:
             self.env_stack.define_var(fn_env, "__simple_super", JsValue.Function(id: invoke_super_fn))
+            self.env_stack.define_var(fn_env, "__simple_class", JsValue.Function(id: fn_id))
         val co_kind = js_coroutine_kind(js_fn.body)
         if co_kind != JS_CO_NONE:
             return Ok(self._co_start(co_kind, fn_id, fn_env, this_val))
-        val frame = CallFrame(function_name: js_fn.name, env_id: fn_env, line: 0, this_value: this_val)
+        val frame = CallFrame(function_name: js_fn.name, env_id: fn_env, line: 0, this_value: call_this)
         self.call_stack.push(frame)
         val saved = self.control_return
         self.control_return = false
@@ -828,7 +879,7 @@ impl JsInterpreter:
                 if self.control_thrown:
                     return Ok(JsValue.Undefined)
             elif op == JS_BC_SETM:
-                self._write_member_value(regs[b], code.names[e], regs[a])
+                self._write_member_value(regs[b], code.names[e], regs[a])?
                 if self.control_thrown:
                     return Ok(JsValue.Undefined)
             elif op == JS_BC_SETG:

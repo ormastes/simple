@@ -13,14 +13,16 @@ use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pau
 use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
 use std.scv.compile_source_inventory_core.{
     CompileSourceInventoryV1, CompileSourceInventoryEntryV1,
-    CompileSourceInventoryReadV1,
-    compile_source_inventory_digest_v1,
+    CompileSourceInventoryReadV1, CompileSourceInventoryBindingV1,
+    compile_source_inventory_binding_reason_v1, compile_source_inventory_digest_v1,
     compile_source_inventory_entry_valid_v1,
     compile_source_inventory_path_valid_v1,
     compile_source_inventory_find_v1
 }
 use std.common.crypto.sha256.{sha256_text}
 use std.scv.compile_source_inventory.{compile_source_inventory_read_admitted_digest_v1}
+use std.scv.compile_snapshot.{scv_compile_snapshot_open_v1}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
 use compiler.driver.cache.cold_hir_source_inventory_admission_v1.{
     cold_hir_source_inventory_admit_v1,
     cold_hir_source_inventory_admit_reader_owned_v1,
@@ -387,43 +389,57 @@ fn cold_hir_typed_receipts_from_held_sources_v1(
         source_paths, source_digests, source_byte_counts,
         source_module_names, hir_modules, false, true)
 
-pub(up) fn cold_hir_typed_receipts_from_reader_owned_lowered_sources_v1(
-    source_root: text, expected_source_inventory_digest: text,
-    inventory_cache_root: text,
-    snapshot_inventory: text, expected_snapshot_inventory_digest: text,
+# Keep the verified generation in its reader ownership domain. A session-owned
+# decode may not enter the process memo. Reuse it here for generation binding
+# and receipt construction without extending its lifetime.
+# reason: held_only selects the source membership scope already admitted by the driver
+@allow(primitive_api)
+pub(up) fn cold_hir_typed_receipts_from_reader_owned_snapshot_v1(
+    checkout_root: text, source_root: text, inventory_cache_root: text,
+    binding: CompileSourceInventoryBindingV1, inventory_generation_text: text,
+    revision_id: text, commit_id: text, tree_id: text, held_only: bool,
     source_paths: [text], source_digests: [text],
     source_byte_counts: [i64], source_module_names: [text],
     hir_modules: Dict<text, HirModule>
 ) -> Result<[ColdHirTypedReceiptV1], text>:
-    val admitted_inventory = compile_source_inventory_read_admitted_digest_v1(
-        inventory_cache_root, expected_source_inventory_digest)
-    if not admitted_inventory.valid:
-        return Err("cold-hir-inventory-admission:{admitted_inventory.reason}")
-    _cold_hir_typed_receipts_from_lowered_sources_v1(source_root,
-        expected_source_inventory_digest, admitted_inventory,
-        snapshot_inventory, expected_snapshot_inventory_digest,
-        source_paths, source_digests, source_byte_counts,
-        source_module_names, hir_modules, true, false)
+    # Another build may publish a new CURRENT while this worker lowers HIR.
+    val admitted = compile_source_inventory_read_admitted_digest_v1(
+        inventory_cache_root, binding.source_inventory_digest)
+    if not admitted.valid:
+        return Err("cold HIR inventory admission failed: {admitted.reason}")
+    val binding_reason = compile_source_inventory_binding_reason_v1(binding, admitted.digest)
+    if binding_reason != "ok":
+        return Err("cold HIR inventory admission failed: {binding_reason}")
 
-# Reader-owned unit-child ("held-subset") capture; see
-# _cold_hir_typed_receipts_from_lowered_sources_v1 held_only.
-pub(up) fn cold_hir_typed_receipts_from_reader_owned_held_sources_v1(
-    source_root: text, expected_source_inventory_digest: text,
-    inventory_cache_root: text,
-    snapshot_inventory: text, expected_snapshot_inventory_digest: text,
-    source_paths: [text], source_digests: [text],
-    source_byte_counts: [i64], source_module_names: [text],
-    hir_modules: Dict<text, HirModule>
-) -> Result<[ColdHirTypedReceiptV1], text>:
-    val admitted_inventory = compile_source_inventory_read_admitted_digest_v1(
-        inventory_cache_root, expected_source_inventory_digest)
-    if not admitted_inventory.valid:
-        return Err("cold-hir-inventory-admission:{admitted_inventory.reason}")
-    _cold_hir_typed_receipts_from_lowered_sources_v1(source_root,
-        expected_source_inventory_digest, admitted_inventory,
-        snapshot_inventory, expected_snapshot_inventory_digest,
-        source_paths, source_digests, source_byte_counts,
-        source_module_names, hir_modules, true, true)
+    val snapshot = scv_compile_snapshot_open_v1(
+        checkout_root, source_root, revision_id, commit_id, tree_id, binding.snapshot_manifest_digest)
+    if not snapshot.valid:
+        return Err("cold HIR snapshot admission failed: {snapshot.reason}")
+    # The snapshot digest covers selected rows. Verify them independently of
+    # the wider inventory digest before constructing typed receipts.
+    val snapshot_inventory = match file_read_regular_no_follow_bounded(
+            "{source_root}/SCV_COMPILE_INVENTORY", 256 * 1024 * 1024):
+        case Ok(content): content
+        case Err(reason): return Err("cold HIR snapshot inventory read failed: {reason}")
+    match admitted.inventory:
+        case Some(inventory):
+            # Compare canonical text as the authority publisher writes it.
+            # Native Stage 2 can retain the input handle through to_i64().
+            if inventory.generation < 0 or inventory_generation_text != "{inventory.generation}":
+                val bounded_generation_text = if inventory_generation_text.len() > 32:
+                    inventory_generation_text[:32]
+                else:
+                    inventory_generation_text
+                return Err("cold HIR inventory generation mismatch: raw='{bounded_generation_text}' raw_len={inventory_generation_text.len()} admitted={inventory.generation} admitted_digest={admitted.digest}")
+        case _:
+            return Err("cold HIR inventory payload missing")
+
+    match _cold_hir_typed_receipts_from_lowered_sources_v1(source_root,
+            binding.source_inventory_digest, admitted, snapshot_inventory,
+            binding.snapshot_manifest_digest, source_paths, source_digests,
+            source_byte_counts, source_module_names, hir_modules, true, held_only):
+        case Ok(receipts): Ok(receipts)
+        case Err(reason): Err("cold HIR receipt capture failed: {reason}")
 
 export ColdHirSemanticSeedV1, ColdHirSemanticInputV1
 export ColdHirTypedReceiptV1, cold_hir_typed_receipt_from_admitted_entry_v1

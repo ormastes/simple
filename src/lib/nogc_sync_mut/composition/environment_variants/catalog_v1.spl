@@ -12,7 +12,8 @@ use std.nogc_sync_mut.composition.environment_variants.contracts_v1.{
     ENV_VARIANT_MAX_FACET_BINDINGS_V1, ENV_VARIANT_MAX_REJECTIONS_V1
 }
 use std.nogc_sync_mut.composition.environment_variants.admission.{
-    variant_eligibility_reason_v1, ENV_ADMISSION_OK_V1,
+    variant_eligibility_reason_v1, variant_selected_gpu_device_match_v1,
+    EnvironmentSelectedGpuDeviceFactsV1, EnvironmentSelectedGpuJoinErrorV1, ENV_ADMISSION_OK_V1,
     ENV_ADMISSION_POLICY_REJECTED_V1, ENV_ADMISSION_DEPENDENCY_INVALID_V1,
     ENV_PHASE_POLICY_V1
 }
@@ -204,3 +205,30 @@ pub fn environment_variant_catalog_select_v1(
         selected_dependency_closure_digest: best_dependency_closure,
         rejections: rejections
     )
+
+# A route-specific authority supplies the registered contract and semantics.
+# This relation selects from the existing catalog and arena; it grants no
+# activation and does not derive device or route identities from vendor names.
+pub fn environment_variant_catalog_match_selected_gpu_v1(
+    catalog: EnvironmentVariantCatalogV1, selection: EnvironmentVariantCatalogSelectionV1,
+    expected_contract: EnvironmentDigest256V1, expected_semantics: EnvironmentDigest256V1,
+    snapshot: EnvironmentSnapshotV1, feature_words: [u64], gpu_devices: [EnvironmentGpuDeviceV1],
+    facts: EnvironmentSelectedGpuDeviceFactsV1
+) -> Result<EnvironmentGpuDeviceV1, EnvironmentSelectedGpuJoinErrorV1>:
+    if selection.selected_index < 0 or selection.selected_index >= catalog.descriptors.len() or
+       not _digest_declared_v1(expected_contract) or not _digest_declared_v1(expected_semantics) or
+       not _digest_equal_v1(selection.catalog_digest, catalog.catalog_digest) or
+       not _digest_equal_v1(selection.dependency_lock_digest, catalog.dependency_lock_digest) or
+       selection.catalog_generation != catalog.catalog_generation or
+       feature_words.len() != catalog.feature_word_count as i64:
+        return Err(EnvironmentSelectedGpuJoinErrorV1.UnregisteredRoute)
+    val descriptor = catalog.descriptors[selection.selected_index]
+    if not _digest_equal_v1(descriptor.provider_identity, selection.selected_provider_identity) or
+       not _digest_equal_v1(descriptor.variant_identity, selection.selected_variant_identity) or
+       not _digest_equal_v1(descriptor.contract_identity, expected_contract) or
+       not _digest_equal_v1(descriptor.semantic_identity, expected_semantics):
+        return Err(EnvironmentSelectedGpuJoinErrorV1.UnregisteredRoute)
+    val matched = variant_selected_gpu_device_match_v1(snapshot, descriptor, feature_words, gpu_devices, facts)?
+    if variant_eligibility_reason_v1(snapshot, descriptor, feature_words, catalog.dependencies, gpu_devices) != ENV_ADMISSION_OK_V1:
+        return Err(EnvironmentSelectedGpuJoinErrorV1.RequirementsUnmet)
+    Ok(matched)

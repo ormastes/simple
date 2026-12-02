@@ -1,0 +1,96 @@
+"""Typed trailing sums over optional U32 fields in a ready SOSIX scope."""
+
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingCompletion, ProcessingObservation, ProcessingTakeDisposition, ProcessingTicket,
+    processing_take_as_result, processing_ticket_snapshot
+}
+use std.common.processing.db_join_u32_records.{
+    processing_db_join_snapshot_rows, processing_db_join_u32_key_column
+}
+use std.common.processing.db_window_u32_ir.{ProcessingDbWindowU32Sum, ProcessingDbWindowU32SumIr}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.processing.configured_sosix.{ProcessingDeviceEvidence, ProcessingSosixResult}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1}
+
+struct ProcessingU32WindowSumResult:
+    rows: [ProcessingDbWindowU32Sum]
+    completion: ProcessingCompletion
+    origin: ProcessingBackendOrigin
+    device: ProcessingDeviceEvidence
+    device_readback_bytes: u64?
+
+fn _typed_window_sum(completed: ProcessingSosixResult, row_count: i64) -> Result<ProcessingU32WindowSumResult, text>:
+    match completed.output:
+        case ProcessingCpuOutput.WindowU32Sum(rows):
+            if rows.len() != row_count: return Err("processing-window-sum-output-count-mismatch")
+            Ok(ProcessingU32WindowSumResult(rows: rows, completion: completed.completion,
+                origin: completed.origin, device: completed.device, device_readback_bytes: completed.device_readback_bytes))
+        case _: Err("processing-window-sum-output-kind-mismatch")
+
+class ProcessingU32WindowSum:
+    operations: ProcessingReadyOperationsV1
+    accepted_ticket: ProcessingTicket
+    row_count: i64
+
+    fn ticket() -> ProcessingTicket:
+        processing_ticket_snapshot(self.accepted_ticket)
+
+    fn observe() -> Result<ProcessingObservation, text>:
+        self.operations.observe(self.accepted_ticket)
+
+    fn take_with_disposition() -> ProcessingTakeDisposition<ProcessingU32WindowSumResult>:
+        match self.operations.take_result_with_disposition(self.accepted_ticket):
+            case ProcessingTakeDisposition.Retained(reason):
+                ProcessingTakeDisposition.Retained(reason)
+            case ProcessingTakeDisposition.Consumed(result):
+                match result:
+                    case Err(reason): ProcessingTakeDisposition.Consumed(Err(reason))
+                    case Ok(completed):
+                        ProcessingTakeDisposition.Consumed(_typed_window_sum(completed, self.row_count))
+
+    fn take() -> Result<ProcessingU32WindowSumResult, text>:
+        processing_take_as_result(self.take_with_disposition())
+
+fn processing_submit_u32_window_sum_ready(operations: ProcessingReadyOperationsV1,
+        ir: ProcessingDbWindowU32SumIr) -> Result<ProcessingU32WindowSum, text>:
+    """Submit a trailing frame including its current row and up to width minus one previous rows."""
+    val row_count = ir.column.values.len()
+    val plan = match operations.prepare(ProcessingCpuOperation.WindowU32Sum(ir)):
+        case Ok(value): value
+        case Err(reason): return Err(reason)
+    val ticket = match operations.submit(plan):
+        case Ok(value): value
+        case Err(reason): return Err(reason)
+    Ok(ProcessingU32WindowSum(operations: operations,
+        accepted_ticket: processing_ticket_snapshot(ticket), row_count: row_count))
+
+fn processing_submit_u32_window_sum_by_ready<Row>(operations: ProcessingReadyOperationsV1,
+        source: [Row], value_of: fn(Row) -> u32?, width: i64,
+        min_observations: i64) -> Result<ProcessingU32WindowSum, text>:
+    """Freeze membership and evaluate one optional value per row in source order."""
+    val records = processing_db_join_snapshot_rows(source)
+    val column = processing_db_join_u32_key_column(records, value_of)
+    processing_submit_u32_window_sum_ready(operations, ProcessingDbWindowU32SumIr(
+        column: column, width: width, min_observations: min_observations))
+
+export ProcessingU32WindowSumResult, ProcessingU32WindowSum
+export processing_submit_u32_window_sum_ready, processing_submit_u32_window_sum_by_ready
+
+fn _projected_window_value(value: u32?) -> u32?:
+    value
+
+fn processing_submit_u32_window_projection_ready<Row>(operations: ProcessingReadyOperationsV1,
+        source: [Row], values: [u32?], width: i64, min_observations: i64) -> Result<ProcessingU32WindowSum, text>:
+    if values.len() != source.len():
+        return Err("db-window-projection-length-mismatch")
+    val column = processing_db_join_u32_key_column(values, _projected_window_value)
+    processing_submit_u32_window_sum_ready(operations, ProcessingDbWindowU32SumIr(
+        column: column, width: width, min_observations: min_observations))
+
+# The request driver authenticates the positional projection before MIR.
+extern fn processing_submit_u32_window_sum_query_ready<Row>(operations: ProcessingReadyOperationsV1,
+        source: [Row], project: fn([Row]) -> [u32?], width: i64,
+        min_observations: i64) -> Result<ProcessingU32WindowSum, text>
+
+export processing_submit_u32_window_sum_query_ready, processing_submit_u32_window_projection_ready

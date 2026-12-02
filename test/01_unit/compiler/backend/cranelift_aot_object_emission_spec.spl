@@ -15,6 +15,7 @@ use compiler.backend.backend.backend_types.{compileoptions_default_options}
 use compiler.backend.cranelift_codegen_adapter.{cranelift_compile_module_direct, cranelift_sanitize_module_name, cranelift_temp_object_path}
 use compiler.backend.runtime_compiler.{_get_temp_dir}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.platform.{host_os, host_arch}
 use std.nogc_sync_mut.io_runtime.{dir_list_or_empty}
 
 fn aot_fn(id: i64, name: text, insts: [MirInst], ret: MirOperand) -> MirFunction:
@@ -47,7 +48,28 @@ describe "Cranelift AOT lane emits an object through the shared lowering":
         val module = MirModule(name: "aot_const_probe",
             functions: {SymbolId(id: 1): aot_fn(1, "main", [], aot_int(42))},
             statics: {}, constants: {}, types: {})
-        expect(aot_object_size(module) > 0).to_equal(true)
+        match cranelift_compile_module_direct(compileoptions_default_options(), module):
+            case Err(error): fail(error.message)
+            case Ok(output):
+                expect(output.has_object_code).to_equal(true)
+                val payload = output.object_code
+                expect(payload.len() > 0).to_equal(true)
+                val system = host_os()
+                if system == "linux" or system == "freebsd":
+                    val expected_machine = match host_arch():
+                        case "x86_64": 62
+                        case "arm64" | "aarch64": 183
+                        case "riscv64": 243
+                        case _: -1
+                    expect(expected_machine > 0).to_equal(true)
+                    expect(payload.len() >= 20).to_equal(true)
+                    if payload.len() >= 20:
+                        expect(payload[0] as i64).to_equal(127)
+                        expect(payload[1] as i64).to_equal(69)
+                        expect(payload[2] as i64).to_equal(76)
+                        expect(payload[3] as i64).to_equal(70)
+                        val machine = (payload[18] as i64) + 256 * (payload[19] as i64)
+                        expect(machine).to_equal(expected_machine)
 
     it "emits a non-empty object for a local call and a runtime import":
         val local_callee = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("seven"), MirType.i64()),

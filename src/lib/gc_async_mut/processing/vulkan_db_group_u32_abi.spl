@@ -1,0 +1,44 @@
+"""Provider bounds for the initial Vulkan optional-U32 group count kernel."""
+
+use std.common.processing.db_distinct_u32_ir.{ProcessingDbDistinctU32Ir, processing_db_distinct_u32_validation_reason}
+use std.common.processing.db_group_u32_ir.{ProcessingDbGroupU32CountIr, processing_db_group_u32_count_validation_reason}
+use std.common.processing.db_group_u32_word_abi.{
+    PROCESSING_DB_GROUP_U32_HEADER_WORDS, PROCESSING_DB_GROUP_U32_WORDS_PER_GROUP,
+    ProcessingDbGroupU32WordLayout, processing_db_group_u32_word_layout
+}
+use std.nogc_sync_mut.gpu.engine2d.vulkan_word_io.{VULKAN_STORAGE_WORD_LIMIT, VULKAN_WORD_TRANSFER_LIMIT}
+
+# Limits both the number of hash probes under adversarial keys and the
+# number of row chunks in the stable one-workgroup output phase.
+val VULKAN_GROUP_U32_MAX_ROWS: i64 = 4096
+val VULKAN_GROUP_U32_PUSH_WORDS: i64 = 5
+val VULKAN_GROUP_U32_SHARED_BYTES: u32 = 516u32
+
+fn processing_vulkan_group_u32_layout(rows: i64, max_groups: i64) -> Result<ProcessingDbGroupU32WordLayout, text>:
+    if rows < 0 or rows > VULKAN_GROUP_U32_MAX_ROWS:
+        return Err("vulkan-group-u32-capacity")
+    val layout = processing_db_group_u32_word_layout(rows, max_groups)?
+    if layout.total_words > VULKAN_STORAGE_WORD_LIMIT or
+       PROCESSING_DB_GROUP_U32_HEADER_WORDS + layout.output_capacity * PROCESSING_DB_GROUP_U32_WORDS_PER_GROUP >
+           VULKAN_WORD_TRANSFER_LIMIT:
+        return Err("vulkan-group-u32-capacity")
+    Ok(layout)
+
+fn processing_vulkan_group_u32_validate(ir: ProcessingDbGroupU32CountIr) -> Result<ProcessingDbGroupU32WordLayout, text>:
+    val reason = processing_db_group_u32_count_validation_reason(ir)
+    if reason != "ok":
+        return Err(reason)
+    processing_vulkan_group_u32_layout(ir.keys.values.len(), ir.max_groups)
+
+fn processing_vulkan_distinct_u32_layout(ir: ProcessingDbDistinctU32Ir) -> Result<ProcessingDbGroupU32WordLayout, text>:
+    val reason = processing_db_distinct_u32_validation_reason(ir)
+    if reason != "ok":
+        return Err(reason)
+    match processing_vulkan_group_u32_layout(ir.keys.values.len(), ir.max_rows):
+        case Ok(layout): Ok(layout)
+        case Err(problem):
+            Err(if problem == "vulkan-group-u32-capacity": "vulkan-distinct-u32-capacity" else: problem)
+
+export processing_vulkan_distinct_u32_layout
+export VULKAN_GROUP_U32_MAX_ROWS, VULKAN_GROUP_U32_PUSH_WORDS, VULKAN_GROUP_U32_SHARED_BYTES
+export processing_vulkan_group_u32_layout, processing_vulkan_group_u32_validate

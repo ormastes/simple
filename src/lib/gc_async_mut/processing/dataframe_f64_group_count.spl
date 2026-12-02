@@ -1,0 +1,89 @@
+"""Typed binary64 group representatives over the common SOSIX ready binding."""
+
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingCompletion, ProcessingObservation, ProcessingTakeDisposition, ProcessingTicket,
+    processing_take_as_result, processing_ticket_snapshot
+}
+use std.common.processing.db_f64_equality_keys.{processing_db_f64_equality_keys}
+use std.common.processing.db_group_u32_ir.{ProcessingDbGroupU32CountIr}
+use std.common.processing.db_join_u32_records.{processing_db_join_snapshot_rows}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.processing.configured_sosix.{ProcessingDeviceEvidence, ProcessingSosixResult}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1}
+
+struct ProcessingF64Group:
+    key: f64?
+    first_row: i64
+    row_count: i64
+    value_count: i64
+
+struct ProcessingF64GroupCountResult:
+    groups: [ProcessingF64Group]
+    completion: ProcessingCompletion
+    origin: ProcessingBackendOrigin
+    device: ProcessingDeviceEvidence
+    device_readback_bytes: u64?
+
+fn _recover_group_keys(keys: [f64?], completed: ProcessingSosixResult) -> Result<ProcessingF64GroupCountResult, text>:
+    match completed.output:
+        case ProcessingCpuOutput.GroupU32Count(encoded):
+            var groups: [ProcessingF64Group] = []
+            for group in encoded:
+                val row = group.first_row
+                if row < 0 or row >= keys.len(): return Err("processing-group-representative-out-of-range")
+                val key = keys[row]
+                if key.is_some() != group.key.is_some(): return Err("processing-group-representative-validity-mismatch")
+                groups.push(ProcessingF64Group(key: key, first_row: row,
+                    row_count: group.row_count, value_count: group.value_count))
+            Ok(ProcessingF64GroupCountResult(groups: groups, completion: completed.completion,
+                origin: completed.origin, device: completed.device, device_readback_bytes: completed.device_readback_bytes))
+        case _: Err("processing-group-count-output-kind-mismatch")
+
+class ProcessingF64GroupCount:
+    operations: ProcessingReadyOperationsV1
+    accepted_ticket: ProcessingTicket
+    var retained: [f64?]?
+
+    fn ticket() -> ProcessingTicket:
+        processing_ticket_snapshot(self.accepted_ticket)
+
+    fn observe() -> Result<ProcessingObservation, text>:
+        if self.retained.is_none(): return Err("processing-group-count-stale-ticket")
+        self.operations.observe(self.accepted_ticket)
+
+    me take_with_disposition() -> ProcessingTakeDisposition<ProcessingF64GroupCountResult>:
+        val keys = match self.retained:
+            case Some(value): value
+            case None: return ProcessingTakeDisposition.Retained("processing-group-count-stale-ticket")
+        match self.operations.take_result_with_disposition(self.accepted_ticket):
+            case ProcessingTakeDisposition.Retained(reason): ProcessingTakeDisposition.Retained(reason)
+            case ProcessingTakeDisposition.Consumed(result):
+                self.retained = None
+                match result:
+                    case Err(reason): ProcessingTakeDisposition.Consumed(Err(reason))
+                    case Ok(completed): ProcessingTakeDisposition.Consumed(_recover_group_keys(keys, completed))
+
+    me take() -> Result<ProcessingF64GroupCountResult, text>:
+        processing_take_as_result(self.take_with_disposition())
+
+fn processing_submit_f64_group_count_by_ready<Row, Value>(operations: ProcessingReadyOperationsV1,
+        source: [Row], key_of: fn(Row) -> f64?, value_of: fn(Row) -> Value?,
+        include_missing_keys: bool, max_groups: i64) -> Result<ProcessingF64GroupCount, text>:
+    """Freeze membership and evaluate key then value once per input row."""
+    val records = processing_db_join_snapshot_rows(source)
+    var keys: [f64?] = []
+    var values_present: [bool] = []
+    for record in records:
+        keys.push(key_of(record))
+        values_present.push(value_of(record).is_some())
+    val encoded = processing_db_f64_equality_keys(keys, [])?
+    val ir = ProcessingDbGroupU32CountIr(keys: encoded.first, values_present: values_present,
+        include_missing_keys: include_missing_keys, max_groups: max_groups)
+    val plan = operations.prepare(ProcessingCpuOperation.GroupU32Count(ir))?
+    val ticket = operations.submit(plan)?
+    Ok(ProcessingF64GroupCount(operations: operations, accepted_ticket: processing_ticket_snapshot(ticket),
+        retained: Some(keys)))
+
+export ProcessingF64Group, ProcessingF64GroupCountResult, ProcessingF64GroupCount
+export processing_submit_f64_group_count_by_ready

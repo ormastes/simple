@@ -1,0 +1,90 @@
+"""
+# Array reduce/fold init and result boxing Specification
+
+**Feature IDs:** N/A
+**Category:** Runtime
+**Difficulty:** 3/5
+**Status:** Fixed
+**Research:** doc/08_tracking/bug/array_reduce_f64_returns_box_bits_native_2026-12-01.md
+
+## Overview
+
+`arr.reduce(init, f)` / `arr.fold(init, f)` on a boxed array, compiled lanes
+(JIT and `compile --native`): the scalar `init` reached `rt_array_reduce` as a
+raw word, and a lambda whose param locals lay past the function's local table
+shifted every local onto its neighbour's slot, so a typed binding read 0.0. `[0.0, 0.5, 11.0].reduce(0.0, \acc, x: acc + x)` bound
+0.0, `reduce(5.0, ...)` read 5.0's bit pattern as an int, and an `[i64]` fold
+from 10 answered garbage. The init is now boxed by its static type and the lambda's indices are
+declared, matching the interpreter.
+
+The same program, printed line by line, is the native probe:
+test/01_unit/bugs/f64_reduce_probe.spl.
+"""
+
+use std.spec
+
+fn fmin(a: f64, b: f64) -> f64:
+    if a < b:
+        return a
+    b
+
+fn fmax(a: f64, b: f64) -> f64:
+    if a > b:
+        return a
+    b
+
+describe "f64 array reduce":
+    it "sums and multiplies with a float init":
+        val e: [f64] = [0.0, 0.5, 11.0]
+        val s: f64 = e.reduce(0.0, \acc, x: acc + x)
+        expect(s).to_equal(11.5)
+        val p: f64 = e.reduce(1.0, \acc, x: acc * (x + 1.0))
+        expect(p).to_equal(18.0)
+        expect(e.reduce(5.0, \acc, x: acc)).to_equal(5.0)
+
+    it "computes min and max through closures":
+        val e: [f64] = [0.0, 0.5, 11.0]
+        val lo: f64 = e.reduce(e[2], \acc, x: fmin(acc, x))
+        val hi: f64 = e.reduce(e[0], \acc, x: fmax(acc, x))
+        expect(lo).to_equal(0.0)
+        expect(hi).to_equal(11.0)
+
+    it "returns the init for an empty array, keeping -0.0":
+        val none: [f64] = []
+        val empty: f64 = none.reduce(2.5, \acc, x: acc + x)
+        expect(empty).to_equal(2.5)
+        val nz: f64 = none.reduce(-0.0, \acc, x: acc + x)
+        expect(1.0 / nz).to_equal(-1.0 / 0.0)
+
+    it "propagates infinity and NaN":
+        val inf = 1.0 / 0.0
+        val with_inf: [f64] = [1.0, inf]
+        val si: f64 = with_inf.reduce(0.0, \acc, x: acc + x)
+        expect(si).to_equal(inf)
+        val nan = 0.0 / 0.0
+        val with_nan: [f64] = [1.0, nan, 2.0]
+        val ns: f64 = with_nan.reduce(0.0, \acc, x: acc + x)
+        expect(ns != ns).to_equal(true)
+
+    it "nests reduce and captures a float":
+        val m: [[f64]] = [[1.0, 2.0], [0.25]]
+        val total: f64 = m.reduce(0.0, \acc, row: acc + row.reduce(0.0, \a, x: a + x))
+        expect(total).to_equal(3.25)
+        val e: [f64] = [0.0, 0.5, 11.0]
+        val y = 2.0
+        val c: f64 = e.reduce(0.0, \acc, x: acc + y)
+        expect(c).to_equal(6.0)
+
+    it "reduces an f32 array":
+        val g: [f32] = [1.5, 2.5]
+        val z: f32 = 0.0
+        val gs: f32 = g.reduce(z, \acc, x: acc + x)
+        val want: f32 = 4.0
+        expect(gs).to_equal(want)
+
+describe "i64 array reduce and fold":
+    it "starts from a non-zero int init":
+        val n: [i64] = [1, 2, 3]
+        val ni: i64 = n.reduce(10, \acc, x: acc + x)
+        expect(ni + 1).to_equal(17)
+        expect(n.fold(100, \acc, x: acc - x)).to_equal(94)

@@ -1,0 +1,83 @@
+# @req REQ-SSPEC-UNIT
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io.{file_read}
+use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
+use compiler.driver.cache.compile_options_hash.{compile_options_hash_compute}
+use compiler.driver.cache.module_tldr_ast_sections_v1.{module_tldr_sections_at_anchors_v1}
+use compiler.driver.cache.gc.cache_eviction_plan_v1.{CacheEntryUseV1, cache_eviction_plan_v1}
+use compiler.driver.cache.metadata.cache_limits.{CacheRetentionLimitsV1}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use std.common.structural.storage_layout.storage_layout_contracts.{
+    StorageLayoutKind, StorageConversionPolicy, storage_layout_plan_v1
+}
+use compiler.mir_opt.storage_projection_lowering.{
+    mir_storage_field_binding_v1, mir_storage_view_binding_v1, mir_storage_view_site_binding_v1
+}
+
+describe "driver cache identity O(N log N) sorting and linear framing":
+    it "computes identical storage_live_binding_identity regardless of registration order":
+        step("register two storage bindings in opposite orders")
+        val plan = storage_layout_plan_v1(
+            1, StorageLayoutKind.SoA, 1, 8, false,
+            StorageConversionPolicy.OnDemand, "policy-sha", "soa-test")
+        val f0 = mir_storage_field_binding_v1(0, 0, 8, 0)
+        val f1 = mir_storage_field_binding_v1(1, 8, 8, 1)
+        val view_a = mir_storage_view_binding_v1(1, 1, 4, 64, 16, false, plan, [f1, f0])
+        val view_b = mir_storage_view_binding_v1(2, 1, 4, 64, 16, false, plan, [f0, f1])
+        val site_a = mir_storage_view_site_binding_v1(10, 1, true, view_a)
+        val site_b = mir_storage_view_site_binding_v1(20, 2, true, view_b)
+
+        var ctx1 = CompileContext.create(driver_core_compile_options_default())
+        expect(ctx1.register_storage_view_site_binding("mod.a", site_a)).to_equal("ok")
+        expect(ctx1.register_storage_view_site_binding("mod.b", site_b)).to_equal("ok")
+
+        var ctx2 = CompileContext.create(driver_core_compile_options_default())
+        expect(ctx2.register_storage_view_site_binding("mod.b", site_b)).to_equal("ok")
+        expect(ctx2.register_storage_view_site_binding("mod.a", site_a)).to_equal("ok")
+
+        expect(ctx1.storage_live_binding_identity()).to_equal(ctx2.storage_live_binding_identity())
+
+    it "computes canonical compile_options_hash regardless of allowed_families order":
+        val h1 = compile_options_hash_compute(
+            "llvm", 2, true, false, false, "default",
+            ["zeta", "alpha", "mu"], ["-lm", "-lpthread"], ["/lib"], ["-O2"])
+        val h2 = compile_options_hash_compute(
+            "llvm", 2, true, false, false, "default",
+            ["mu", "zeta", "alpha"], ["-lm", "-lpthread"], ["/lib"], ["-O2"])
+        expect(h1.hash).to_equal(h2.hash)
+
+    it "deduplicates and orders module_tldr_sections_at_anchors_v1 ascending":
+        val src = "fn a():\n    1\nfn b():\n    2\nfn c():\n    3\n"
+        val sections = module_tldr_sections_at_anchors_v1(src, [5, 1, 5, 0, 3], ["fn", "fn", "fn", "fn", "fn"])
+        expect(sections.len()).to_equal(3)
+        expect(sections[0]).to_contain("fn a()")
+        expect(sections[1]).to_contain("fn b()")
+        expect(sections[2]).to_contain("fn c()")
+
+    it "evicts oldest branches and entries deterministically via O(N log N) ordering":
+        val entries = [
+            CacheEntryUseV1(branch: "main", source: "a.spl", version_key: "v1", disk_bytes: 10, memory_bytes: 0, last_used_ms: 1),
+            CacheEntryUseV1(branch: "topic-b", source: "a.spl", version_key: "v1", disk_bytes: 10, memory_bytes: 0, last_used_ms: 5),
+            CacheEntryUseV1(branch: "topic-a", source: "a.spl", version_key: "v1", disk_bytes: 10, memory_bytes: 0, last_used_ms: 9)
+        ]
+        val limits = CacheRetentionLimitsV1(
+            memory_max_bytes: 1000, storage_max_bytes: 1000, max_branches: 2,
+            kept_branches: ["main"], versions_per_source: 3,
+            per_source_max_disk_bytes: 1000000, per_source_max_memory_bytes: 1000000)
+        val plan = cache_eviction_plan_v1(entries, limits)
+        expect(plan.evict).to_equal([1])
+
+    it "keeps O(N^2) exchange sorts out of driver_types and cache identity modules":
+        val driver_types_src = file_read("src/compiler/80.driver/driver_types.spl")
+        val coh_src = file_read("src/compiler/80.driver/cache/compile_options_hash.spl")
+        val dirty_src = file_read("src/compiler/80.driver/cache/dirty_module_record.spl")
+        val vhdl_src = file_read("src/compiler/80.driver/driver_vhdl_artifacts.spl")
+
+        expect(driver_types_src.contains("while field_j < field_rows.len():")).to_equal(false)
+        expect(driver_types_src.contains("while j < rows.len():")).to_equal(false)
+        expect(coh_src.contains("while j < result.len():")).to_equal(false)
+        expect(dirty_src.contains("while right < sorted.len():")).to_equal(false)
+        expect(vhdl_src.contains("while j < result.len():")).to_equal(false)
+        expect(canonical_identity_sort_texts(["c", "a", "b"])).to_equal(["a", "b", "c"])

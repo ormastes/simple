@@ -21,6 +21,8 @@ val CUDA_TILE_HEADER = "m,n,k,route,launches_per_sample,samples,device_median_us
 val CUDA_TILE_RUNNER_TIMEOUT_MS = 420000
 val CUDA_TILE_PARITY_LAUNCHES = 256
 val CUDA_TILE_PARITY_SAMPLES = 24
+val CUDA_TILE_RETAINED_SHAPE = "5x3x1"
+val CUDA_TILE_RETAINED_ROUTE = "simple_ptx_retained"
 
 struct CudaTileLibraryRow:
     shape: text
@@ -76,23 +78,59 @@ fn collect_cuda_tile_rows(stdout: text) -> Result<[CudaTileLibraryRow], text>:
     Ok(rows)
 
 fn is_cuda_tile_simple_route(route: text) -> bool:
-    route == "simple_ptx" or route == "simple_cublas_aot"
+    route == "simple_ptx" or route == "simple_cublas_aot" or route == CUDA_TILE_RETAINED_ROUTE
 
 fn required_cuda_tile_references(configured: text) -> Result<[text], text>:
-    if configured.trim() == "": return Ok(["cublas_32f_pedantic", "cublas_32f"])
-    var references: [text] = []
+    val required = ["cublas_32f_pedantic", "cublas_32f"]
+    if configured.trim() == "": return Ok(required)
+    val optional = ["cutlass_aot", "tilelang_aot", "cute_aot", "cute_tensorop"]
+    var explicit: [text] = []
+    var references = required
     for field in configured.split(","):
         val name = field.trim()
-        if name == "" or is_cuda_tile_simple_route(name) or references.contains(name):
+        if explicit.contains(name) or (not required.contains(name) and not optional.contains(name)):
             return Err("cuda-tile-perf-invalid-reference:" + name)
-        references.push(name)
+        explicit.push(name)
+        if optional.contains(name):
+            references.push(name)
     Ok(references)
+
+fn check_cuda_tile_reference_artifacts(references: [text], admitted: [text]) -> Result<(), text>:
+    for route in references:
+        if (route.ends_with("_aot") or route == "cute_tensorop") and not admitted.contains(route):
+            return Err("cuda-tile-perf-required-artifact-missing:" + route)
+    Ok(())
 
 fn cuda_tile_measurements_match(left: CudaTileLibraryRow, right: CudaTileLibraryRow) -> bool:
     left.oracle == right.oracle and left.samples == right.samples and left.launches == right.launches
 
 fn cuda_tile_full_timing_plan(row: CudaTileLibraryRow) -> bool:
     row.launches == CUDA_TILE_PARITY_LAUNCHES and row.samples == CUDA_TILE_PARITY_SAMPLES
+
+fn cuda_tile_fixed_peer_shape(route: text) -> text:
+    if route == "cute_aot" or route == "cute_relu_aot": return "5x3x1"
+    if route == "cute_tensorop" or route == "cute_tensorop_relu": return "1024x1024x1024"
+    ""
+
+fn check_cuda_tile_tensorop_peer(stdout: text, rows: [CudaTileLibraryRow], required: bool, relu: bool) -> Result<(), text>:
+    val route = if relu: "cute_tensorop_relu" else: "cute_tensorop"
+    val shape = cuda_tile_fixed_peer_shape(route)
+    val expected = "# artifact_route=" + route + " abi=driver_v1 shape=" + shape + " grid=64x1x1 block=128x1x1 shared=65536"
+    var measured = 0
+    var receipts = 0
+    for row in rows:
+        if row.route != "cute_tensorop" and row.route != "cute_tensorop_relu": continue
+        if row.route != route or row.shape != shape:
+            return Err("Unexpected CuTe TensorOp row at " + row.shape)
+        measured = measured + 1
+    for line in stdout.split("\n"):
+        if not line.starts_with("# artifact_route=cute_tensorop"): continue
+        if line != expected: return Err("Unexpected CuTe TensorOp artifact receipt")
+        receipts = receipts + 1
+    val count = if required: 1 else: 0
+    if measured != count or receipts != count:
+        return Err("CuTe TensorOp requires one matched 1024x1024x1024 row and artifact receipt when selected")
+    Ok(())
 
 fn collect_cuda_tile_physical_rows(stdout: text, selected_simple: text,
         expected_artifact_routes: [text]) -> Result<[CudaTileLibraryRow], text>:
@@ -102,6 +140,7 @@ fn collect_cuda_tile_physical_rows(stdout: text, selected_simple: text,
     if selected_simple == "simple_cublas_aot" and not metadata.contains("# input_contract=positive_integral_exact"):
         return Err("cuBLAS-backed comparison is missing the exact-integral input contract")
     val rows = collect_cuda_tile_rows(stdout)?
+    check_cuda_tile_tensorop_peer(stdout, rows, expected_artifact_routes.contains("cute_tensorop"), false)?
     var seen_shapes: Dict<text, bool> = {}
     var measured: Dict<text, bool> = {}
     for row in rows:
@@ -116,9 +155,229 @@ fn collect_cuda_tile_physical_rows(stdout: text, selected_simple: text,
             return Err("CuTe omitted the qualified 5x3x1 benchmark shape")
         if not seen_shapes.has(shape): return Err("CUDA Tile harness omitted required shape {shape}")
         for route in expected_artifact_routes:
-            if route != "cute_aot" and not measured.has(shape + ":" + route):
+            val fixed = cuda_tile_fixed_peer_shape(route)
+            if (fixed == "" or fixed == shape) and not measured.has(shape + ":" + route):
                 return Err("CUDA Tile harness omitted requested route {route} at {shape}")
     Ok(rows)
+
+fn check_cuda_tile_release_entries(stdout: text, rows: [CudaTileLibraryRow],
+                                   require_retained: bool = false, relu: bool = false) -> Result<i64, text>:
+    val raw_route = if relu: "simple_ptx_relu" else: "simple_ptx"
+    val retained_route = if relu: "simple_ptx_retained_relu" else: CUDA_TILE_RETAINED_ROUTE
+    val epilogue = if relu: "relu" else: "plain"
+    var expected: Dict<text, text> = {}
+    var seen_retained = false
+    for row in rows:
+        if row.route == retained_route:
+            if not require_retained or row.shape != CUDA_TILE_RETAINED_SHAPE:
+                return Err("Unexpected CUDA Tile retained route at " + row.shape)
+            expected["# {retained_route}_entry m=5 n=3 k=1 entry=processing_tile_outer_product_fixed_5x3_{epilogue} grid=1x1x1 block=3x5x1 args=3"] = row.shape
+            seen_retained = true
+            continue
+        if row.route != raw_route: continue
+        val dimensions = row.shape.split("x")
+        val m = dimensions[0].parse_int() ?? 0
+        val n = dimensions[1].parse_int() ?? 0
+        val k = dimensions[2].parse_int() ?? 0
+        val compact = k == 1 and m > 0 and m <= 32 and n > 0 and n <= 32 / m
+        val entry = if compact: "processing_tile_gemm_outer_product_f16" else: "processing_tile_gemm"
+        val tile_rows = if m < 64: m else: 64
+        val tile_cols = if n < 64: n else: 64
+        val blocks = if compact: 1 else: ((m + tile_rows - 1) / tile_rows) * ((n + tile_cols - 1) / tile_cols)
+        val lanes_x = if compact: n else: 128
+        val lanes_y = if compact: m else: 1
+        val receipt = "# {raw_route}_entry m={m} n={n} k={k} entry={entry} grid={blocks}x1x1 block={lanes_x}x{lanes_y}x1 args=10"
+        expected[receipt] = row.shape
+    if require_retained and not seen_retained:
+        return Err("Missing CUDA Tile retained route at " + CUDA_TILE_RETAINED_SHAPE)
+    var seen: Dict<text, bool> = {}
+    for line in stdout.split("\n"):
+        if not line.starts_with("# " + raw_route + "_entry ") and not line.starts_with("# " + retained_route + "_entry "): continue
+        if not expected.has(line): return Err("Unexpected CUDA Tile release-entry receipt: " + line)
+        if seen.has(line): return Err("Duplicate CUDA Tile release-entry receipt at " + expected[line])
+        seen[line] = true
+    for receipt in expected.keys():
+        if not seen.has(receipt): return Err("Missing CUDA Tile release-entry receipt at " + expected[receipt])
+    Ok(seen.len())
+
+# Exact selected SM121 entry from the pinned two-stage cubin's symbol table.
+fn two_stage_cutlass_graph_receipt() -> text:
+    val entry = "_ZN7cutlass6KernelINS_4gemm6kernel4GemmINS1_11threadblock12MmaPipelinedINS1_9GemmShapeILi64ELi128ELi32EE" +
+        "ENS_9transform11threadblock22PredicatedTileIteratorINS_11MatrixShapeILi64ELi32EEENS_6half_tENS_6layout8R" +
+        "owMajorELi1ENS8_29PitchLinearWarpRakedThreadMapINS_16PitchLinearShapeILi32ELi64EEELi128ENSH_ILi4ELi8EEEL" +
+        "i8EEELi8ELb0ENSE_9NoPermuteEEENS9_19RegularTileIteratorISC_SD_NSE_37RowMajorTensorOpMultiplicandCrosswis" +
+        "eILi16ELi32EEELi0ESK_Li16EEENSA_INSB_ILi32ELi128EEESD_SF_Li0ENSG_INSH_ILi128ELi32EEELi128ENSH_ILi8ELi4EE" +
+        "ELi8EEELi8ELb0ESL_EENSN_ISR_SD_NSE_37RowMajorTensorOpMultiplicandCongruousILi16ELi64EEELi0ESU_Li16EEEfSF" +
+        "_NS4_9MmaPolicyINS1_4warp11MmaTensorOpINS6_ILi32ELi64ELi32EEESD_SP_SD_SX_fSF_NS10_17MmaTensorOpPolicyINS" +
+        "_4arch3MmaINS6_ILi16ELi8ELi16EEELi32ESD_SF_SD_NSE_11ColumnMajorEfSF_NS14_13OpMultiplyAddEEENSB_ILi1ELi1E" +
+        "EEEELi1ELb0EbEENSB_ILi0ELi0EEES1D_Li1EEENS_21NumericArrayConverterISD_SD_Li16ELNS_15FloatRoundStyleE2ENS" +
+        "8_6thread14UnaryTransform8IdentityEEENS1F_ISD_SD_Li32ELS1G_2ES1J_EEbEENS_8epilogue11threadblock8Epilogue" +
+        "IS7_S1C_Li1ENS1O_22PredicatedTileIteratorINS1O_26OutputTileOptimalThreadMapINS1O_15OutputTileShapeILi128" +
+        "ELi8ELi2ELi1ELi1EEENS1S_ILi1ELi4ELi1ELi1ELi4EEELi128ELi4ELi32EEEfLb0ESL_Lb0EEENS1N_4warp24FragmentIterat" +
+        "orTensorOpIS12_S16_fNS_5ArrayIfLi4ELb1EEESF_EENS1X_20TileIteratorTensorOpIS12_S16_fSF_EENS1O_18SharedLoa" +
+        "dIteratorINS1V_18CompactedThreadMapEfLi16EEENS1N_6thread17LinearCombinationIfLi4EffLNS27_9ScaleType4Kind" +
+        "E0ELS1G_2EfEENSB_ILi0ELi8EEELi2ELi1EEENS4_30GemmIdentityThreadblockSwizzleILi1EEELb0EEEEEvNT_6ParamsE"
+    "# simple_cublas_kernel m=1024 n=1024 k=1024 name=" + entry + " grid=16x8x1 block=128x1x1 shared=24576"
+
+# Exact qualified ReLU entry from the pinned fused SM121 cubin.
+fn two_stage_relu_cutlass_graph_receipt() -> text:
+    val entry = "_ZN7cutlass6KernelINS_4gemm6kernel4GemmINS1_11threadblock12MmaPipelinedINS1_9GemmShapeILi64ELi12" +
+        "8ELi32EEENS_9transform11threadblock22PredicatedTileIteratorINS_11MatrixShapeILi64ELi32EEENS_6hal" +
+        "f_tENS_6layout8RowMajorELi1ENS8_29PitchLinearWarpRakedThreadMapINS_16PitchLinearShapeILi32ELi64E" +
+        "EELi128ENSH_ILi4ELi8EEELi8EEELi8ELb0ENSE_9NoPermuteEEENS9_19RegularTileIteratorISC_SD_NSE_37RowM" +
+        "ajorTensorOpMultiplicandCrosswiseILi16ELi32EEELi0ESK_Li16EEENSA_INSB_ILi32ELi128EEESD_SF_Li0ENSG" +
+        "_INSH_ILi128ELi32EEELi128ENSH_ILi8ELi4EEELi8EEELi8ELb0ESL_EENSN_ISR_SD_NSE_37RowMajorTensorOpMul" +
+        "tiplicandCongruousILi16ELi64EEELi0ESU_Li16EEEfSF_NS4_9MmaPolicyINS1_4warp11MmaTensorOpINS6_ILi32" +
+        "ELi64ELi32EEESD_SP_SD_SX_fSF_NS10_17MmaTensorOpPolicyINS_4arch3MmaINS6_ILi16ELi8ELi16EEELi32ESD_" +
+        "SF_SD_NSE_11ColumnMajorEfSF_NS14_13OpMultiplyAddEEENSB_ILi1ELi1EEEEELi1ELb0EbEENSB_ILi0ELi0EEES1" +
+        "D_Li1EEENS_21NumericArrayConverterISD_SD_Li16ELNS_15FloatRoundStyleE2ENS8_6thread14UnaryTransfor" +
+        "m8IdentityEEENS1F_ISD_SD_Li32ELS1G_2ES1J_EEbEENS_8epilogue11threadblock8EpilogueIS7_S1C_Li1ENS1O" +
+        "_22PredicatedTileIteratorINS1O_26OutputTileOptimalThreadMapINS1O_15OutputTileShapeILi128ELi8ELi2" +
+        "ELi1ELi1EEENS1S_ILi1ELi4ELi1ELi1ELi4EEELi128ELi4ELi32EEEfLb0ESL_Lb0EEENS1N_4warp24FragmentIterat" +
+        "orTensorOpIS12_S16_fNS_5ArrayIfLi4ELb1EEESF_EENS1X_20TileIteratorTensorOpIS12_S16_fSF_EENS1O_18S" +
+        "haredLoadIteratorINS1V_18CompactedThreadMapEfLi16EEEN13gb10_relu102411OrderedReluENSB_ILi0ELi8EE" +
+        "ELi2ELi1EEENS4_30GemmIdentityThreadblockSwizzleILi1EEELb0EEEEEvNT_6ParamsE"
+    "# simple_cublas_kernel m=1024 n=1024 k=1024 name=" + entry + " grid=16x8x1 block=128x1x1 shared=24576"
+
+fn cuda_tile_graph_geometry(field: text, label: text) -> bool:
+    val pair = field.split("=")
+    if pair.len() != 2 or pair[0] != label: return false
+    val dimensions = pair[1].split("x")
+    if dimensions.len() != 3: return false
+    for dimension in dimensions:
+        val extent = dimension.parse_int() ?? 0
+        if extent <= 0 or dimension != "{extent}": return false
+    true
+
+fn cuda_tile_graph_shared_bytes(field: text) -> bool:
+    val pair = field.split("=")
+    if pair.len() != 2 or pair[0] != "shared": return false
+    val bytes = pair[1].parse_int() ?? -1
+    bytes >= 0 and pair[1] == "{bytes}"
+
+fn check_cuda_tile_prepared_realizations(stdout: text, rows: [CudaTileLibraryRow],
+        profile: text, digest: text, relu: bool = false) -> Result<i64, text>:
+    val candidate128 = profile == "gb10-candidate-ordered-ragged-128-256-512-1024-fused-stage2"
+    val candidate256 = candidate128 or profile == "gb10-candidate-ordered-ragged-256-512-1024-fused-stage2"
+    val combined = candidate256 or profile == "gb10-candidate-ordered-ragged-512-1024-fused-stage2"
+    val cutlass_relu = combined or profile == "gb10-candidate-512-tma-relu-1024-cutlass-relu-stage2"
+    val ordered = combined or profile == "gb10-candidate-ordered-ragged-512-tma-relu-1024-cutlass-stage2"
+    val fused_profile = ordered or cutlass_relu or profile == "gb10-candidate-512-tma-relu-1024-cutlass-stage2"
+    if relu and not fused_profile: return Err("Unknown fused prepared CUDA profile: " + profile)
+    val stage2 = fused_profile or profile == "gb10-candidate-512-tma-1024-cutlass-stage2"
+    val tma_cube = stage2 or profile == "gb10-candidate-512-tma-1024-cutlass"
+    val native_cube = profile == "gb10-candidate-1024-cutlass" or tma_cube
+    val measured = profile == "gb10-measured-plain-lt" or native_cube
+    if not measured and profile != "gb10-odd-plain-lt" and profile != "gb10-odd-256-plain-lt":
+        return Err("Unknown prepared CUDA profile: " + profile)
+    val scope = if relu: "prepared_dso_relu_graph" else: "prepared_dso_graph"
+    val declaration = "# simple_cublas_profile=" + profile + " artifact_sha256=" + digest + " scope=" + scope
+    val prepared_route = if relu: "simple_cublas_relu_aot" else: "simple_cublas_aot"
+    val tma_kernel = if relu: "gb10_f16_512_tma_six_column_tiles_relu" else: "gb10_f16_512_tma_six_column_tiles"
+    var expected: Dict<text, text> = {}
+    var expected_graph_shapes: Dict<text, text> = {}
+    var expect_stage2_graph = false
+    var expect_fused128_graph = false
+    var expect_fused256_graph = false
+    val ordered_entry = if relu: "nativeOrderedRaggedRelu" else: "nativeOrderedRagged"
+    val ordered_kernel = if relu: "processing_exact_33x47x29_ordered_relu_f16_f32" else: "processing_exact_33x47x29_ordered_f16_f32"
+    var expect_ordered_graph = false
+    var expect_tma_graph = false
+    for row in rows:
+        if row.route != prepared_route: continue
+        val dims = row.shape.split("x")
+        expected_graph_shapes["m={dims[0]} n={dims[1]} k={dims[2]}"] = row.shape
+        val use_tma = tma_cube and row.shape == "512x512x512"
+        val cube1024 = row.shape == "1024x1024x1024"
+        if cube1024 and ((not relu and stage2) or (relu and cutlass_relu)): expect_stage2_graph = true
+        if use_tma: expect_tma_graph = true
+        val use_ordered = ordered and row.shape == "33x47x29"
+        val use_fused128 = relu and candidate128 and row.shape == "128x128x128"
+        if use_fused128: expect_fused128_graph = true
+        val use_fused256 = relu and candidate256 and row.shape == "256x256x256"
+        if use_fused256: expect_fused256_graph = true
+        if use_ordered: expect_ordered_graph = true
+        val small_cube = measured and row.shape == "128x128x128"
+        val medium_cube = profile != "gb10-odd-plain-lt" and row.shape == "256x256x256"
+        val use_lt = row.shape == "257x769x511" or small_cube or medium_cube
+        val entry = if use_ordered: ordered_entry
+            elif use_fused128: "nativeTensorOp128OrderedRelu"
+            elif use_fused256: "nativeTensorOp256Relu"
+            elif use_tma and relu: "nativeTma512SixColumnRelu"
+            elif use_tma: "nativeTma512SixColumn"
+            elif relu and cutlass_relu and cube1024: "cutlassTensorOp64x128x32ReluStage2"
+            elif relu: "cublasLtMatmul"
+            elif stage2 and cube1024: "cutlassTensorOp64x128x32Stage2"
+            elif native_cube and row.shape == "1024x1024x1024": "cutlassTensorOp64x128x32"
+            elif use_lt: "cublasLtMatmul"
+            else: "cublasGemmEx"
+        expected["# simple_cublas_vendor shape=" + row.shape + " entry=" + entry] = row.shape
+    var declared = false
+    var stage2_graph = false
+    var fused128_graph = false
+    var fused256_graph = false
+    var tma_graph = false
+    var ordered_graph = false
+    var seen: Dict<text, bool> = {}
+    var seen_graphs: Dict<text, bool> = {}
+    for line in stdout.split("\n"):
+        if line.starts_with("# simple_cublas_kernel"):
+            val fields = line.split(" ")
+            if fields.len() != 9 or fields[1] != "simple_cublas_kernel":
+                return Err("Malformed prepared CUDA graph receipt: " + line)
+            val kernel = fields[5].split("=")
+            if kernel.len() != 2 or kernel[0] != "name" or kernel[1] == "" or
+                    not cuda_tile_graph_geometry(fields[6], "grid") or
+                    not cuda_tile_graph_geometry(fields[7], "block") or
+                    not cuda_tile_graph_shared_bytes(fields[8]):
+                return Err("Malformed prepared CUDA graph receipt: " + line)
+            val graph_key = fields[2] + " " + fields[3] + " " + fields[4]
+            if not expected_graph_shapes.has(graph_key):
+                return Err("Unexpected prepared CUDA graph receipt: " + line)
+            if seen_graphs.has(graph_key):
+                return Err("Duplicate prepared CUDA graph receipt at " + expected_graph_shapes[graph_key])
+            seen_graphs[graph_key] = true
+        if expect_stage2_graph and line.starts_with("# simple_cublas_kernel m=1024 n=1024 k=1024 "):
+            val expected_graph = if relu: two_stage_relu_cutlass_graph_receipt() else: two_stage_cutlass_graph_receipt()
+            if stage2_graph or line != expected_graph:
+                return Err("Unexpected prepared CUDA two-stage graph at 1024x1024x1024")
+            stage2_graph = true
+        if expect_fused128_graph and line.starts_with("# simple_cublas_kernel m=128 n=128 k=128 "):
+            if fused128_graph or line != "# simple_cublas_kernel m=128 n=128 k=128 name=simple_f16_128_ordered_relu_16x32 grid=32x1x1 block=128x1x1 shared=0":
+                return Err("Unexpected prepared CUDA fused graph at 128x128x128")
+            fused128_graph = true
+        if expect_fused256_graph and line.starts_with("# simple_cublas_kernel m=256 n=256 k=256 "):
+            if fused256_graph or line != "# simple_cublas_kernel m=256 n=256 k=256 name=simple_f16_256_triple32x64_relu grid=32x1x1 block=128x1x1 shared=0":
+                return Err("Unexpected prepared CUDA fused graph at 256x256x256")
+            fused256_graph = true
+        if expect_tma_graph and line.starts_with("# simple_cublas_kernel m=512 n=512 k=512 "):
+            if tma_graph or line != "# simple_cublas_kernel m=512 n=512 k=512 name={tma_kernel} grid=48x1x1 block=128x1x1 shared=0":
+                return Err("Unexpected prepared CUDA TMA graph at 512x512x512")
+            tma_graph = true
+        if expect_ordered_graph and line.starts_with("# simple_cublas_kernel m=33 n=47 k=29 "):
+            if ordered_graph or line != "# simple_cublas_kernel m=33 n=47 k=29 name={ordered_kernel} grid=33x1x1 block=64x1x1 shared=0":
+                return Err("Unexpected prepared CUDA ordered graph at 33x47x29")
+            ordered_graph = true
+        if line.starts_with("# simple_cublas_profile="):
+            if declared or line != declaration:
+                return Err("Prepared CUDA artifact receipt mismatch")
+            declared = true
+        if line.starts_with("# simple_cublas_vendor "):
+            if not expected.has(line): return Err("Unexpected prepared CUDA realization: " + line)
+            if seen.has(line): return Err("Duplicate prepared CUDA realization at " + expected[line])
+            seen[line] = true
+    if not declared: return Err("Missing prepared CUDA artifact receipt")
+    if expect_stage2_graph and not stage2_graph: return Err("Missing prepared two-stage graph at 1024x1024x1024")
+    if expect_fused128_graph and not fused128_graph: return Err("Missing prepared CUDA fused graph at 128x128x128")
+    if expect_fused256_graph and not fused256_graph: return Err("Missing prepared CUDA fused graph at 256x256x256")
+    if expect_tma_graph and not tma_graph: return Err("Missing prepared CUDA TMA graph at 512x512x512")
+    if expect_ordered_graph and not ordered_graph: return Err("Missing prepared CUDA ordered graph at 33x47x29")
+    for record in expected.keys():
+        if not seen.has(record): return Err("Missing prepared CUDA realization at " + expected[record])
+    for shape in expected_graph_shapes.keys():
+        if not seen_graphs.has(shape):
+            return Err("Missing prepared CUDA graph at " + expected_graph_shapes[shape])
+    Ok(seen.len())
 
 fn print_cuda_tile_comparison(simple: CudaTileLibraryRow, baseline: CudaTileLibraryRow) -> f64:
     val difference = simple.median - baseline.median
@@ -128,8 +387,8 @@ fn print_cuda_tile_comparison(simple: CudaTileLibraryRow, baseline: CudaTileLibr
     difference
 
 fn check_cuda_tile_parity(rows: [CudaTileLibraryRow], references: [text],
-                         selected_simple: text = "simple_ptx") -> Result<i64, text>:
-    if not is_cuda_tile_simple_route(selected_simple):
+                         selected_simple: text = "simple_ptx", require_retained: bool = false) -> Result<i64, text>:
+    if not is_cuda_tile_simple_route(selected_simple) or selected_simple == CUDA_TILE_RETAINED_ROUTE:
         return Err("cuda-tile-perf-invalid-simple-route:" + selected_simple)
     var measured: Dict<text, CudaTileLibraryRow> = {}
     var shapes: Dict<text, bool> = {}
@@ -138,31 +397,99 @@ fn check_cuda_tile_parity(rows: [CudaTileLibraryRow], references: [text],
         shapes[row.shape] = true
     if references.contains("cute_aot") and not measured.has("5x3x1:cute_aot"):
         return Err("cuda-tile-perf-missing:5x3x1:cute_aot")
+    if references.contains("cute_tensorop") and not measured.has("1024x1024x1024:cute_tensorop"):
+        return Err("cuda-tile-perf-missing:1024x1024x1024:cute_tensorop")
+    if require_retained and not measured.has(CUDA_TILE_RETAINED_SHAPE + ":" + CUDA_TILE_RETAINED_ROUTE):
+        return Err("cuda-tile-perf-missing:" + CUDA_TILE_RETAINED_SHAPE + ":" + CUDA_TILE_RETAINED_ROUTE)
     for shape in shapes.keys():
         val raw_key = shape + ":simple_ptx"
         if not measured.has(raw_key): return Err("cuda-tile-perf-missing:" + raw_key)
-        val selected_key = shape + ":" + selected_simple
+        val selected = if require_retained and shape == CUDA_TILE_RETAINED_SHAPE: CUDA_TILE_RETAINED_ROUTE else: selected_simple
+        val selected_key = shape + ":" + selected
         if not measured.has(selected_key): return Err("cuda-tile-perf-missing:" + selected_key)
         if not cuda_tile_measurements_match(measured[raw_key], measured[selected_key]):
             return Err("cuda-tile-perf-unmatched:" + selected_key)
         if selected_simple == "simple_cublas_aot" and not measured.has(shape + ":cublas_32f"):
             return Err("cuda-tile-perf-missing:" + shape + ":cublas_32f")
         for reference in references:
-            if reference == "cute_aot": continue
+            val fixed = cuda_tile_fixed_peer_shape(reference)
+            if fixed != "" and fixed != shape: continue
             val baseline_key = shape + ":" + reference
             if not measured.has(baseline_key): return Err("cuda-tile-perf-missing:" + baseline_key)
     var misses: i64 = 0
     for baseline in rows:
-        if is_cuda_tile_simple_route(baseline.route): continue
+        val retained_shape = require_retained and baseline.shape == CUDA_TILE_RETAINED_SHAPE
+        if baseline.route == CUDA_TILE_RETAINED_ROUTE or (not retained_shape and is_cuda_tile_simple_route(baseline.route)):
+            continue
         val raw = measured[baseline.shape + ":simple_ptx"]
         if not cuda_tile_measurements_match(raw, baseline):
             return Err("cuda-tile-perf-unmatched:" + baseline.shape + ":" + baseline.route)
+        if retained_shape:
+            if baseline.route != "simple_ptx":
+                print_cuda_tile_comparison(raw, baseline)
+            val retained = measured[baseline.shape + ":" + CUDA_TILE_RETAINED_ROUTE]
+            if print_cuda_tile_comparison(retained, baseline) > 0.0: misses = misses + 1
+            continue
         val raw_difference = print_cuda_tile_comparison(raw, baseline)
-        val difference = if selected_simple == "simple_ptx":
-            raw_difference
-        else:
-            print_cuda_tile_comparison(measured[baseline.shape + ":" + selected_simple], baseline)
+        val difference = if selected_simple == "simple_ptx": raw_difference
+            else: print_cuda_tile_comparison(measured[baseline.shape + ":" + selected_simple], baseline)
         if difference > 0.0: misses = misses + 1
+    Ok(misses)
+
+fn check_cuda_tile_relu_report(stdout: text, artifacts: [text]) -> Result<i64, text>:
+    val metadata = stdout.split("\n")
+    if not metadata.contains("# operation=fused_relu_dense_f16_f16_f32_gemm") or
+            not metadata.contains("# input_contract=signed_mixed_k_integral_exact") or
+            not metadata.contains("# device_timing=in_graph_external_cuda_events"):
+        return Err("CUDA Tile report does not establish matched fused ReLU timing")
+    val rows = collect_cuda_tile_rows(stdout)?
+    check_cuda_tile_tensorop_peer(stdout, rows, artifacts.contains("cute_tensorop_relu"), true)?
+    var shapes = ["33x47x29", "128x128x128", "256x256x256", "512x512x512", "257x769x511", "1024x1024x1024"]
+    val has_retained = artifacts.contains("cute_relu_aot")
+    if has_retained: shapes.push("5x3x1")
+    val release_entries = check_cuda_tile_release_entries(stdout, rows, has_retained, true)?
+    if release_entries == 0: return Err("CUDA Tile fused report has no release entry receipts")
+    var measured: Dict<text, CudaTileLibraryRow> = {}
+    for row in rows:
+        if not cuda_tile_full_timing_plan(row) or not shapes.contains(row.shape):
+            return Err("Unexpected fused CUDA Tile timing plan at " + row.shape + ":" + row.route)
+        measured[row.shape + ":" + row.route] = row
+    var verified: i64 = 0
+    var misses: i64 = 0
+    for shape in shapes:
+        val raw_key = shape + ":simple_ptx_relu"
+        if not measured.has(raw_key): return Err("CUDA Tile fused timing missing " + raw_key)
+        val raw = measured[raw_key]
+        val general_route = if artifacts.contains("simple_cublas_relu_aot"): "simple_cublas_relu_aot" else: "simple_ptx_relu"
+        val selected = if shape == "5x3x1": "simple_ptx_retained_relu" else: general_route
+        val selected_key = shape + ":" + selected
+        if not measured.has(selected_key): return Err("CUDA Tile fused timing missing " + selected_key)
+        val actual = measured[selected_key]
+        if not cuda_tile_measurements_match(raw, actual):
+            return Err("CUDA Tile fused measurements disagree at " + selected_key)
+        var routes = ["simple_ptx_relu", "cublaslt_relu"]
+        for peer in artifacts:
+            val fixed = cuda_tile_fixed_peer_shape(peer)
+            if fixed == "" or fixed == shape: routes.push(peer)
+        if shape == "5x3x1": routes.push("simple_ptx_retained_relu")
+        for route in routes:
+            val key = shape + ":" + route
+            if not measured.has(key): return Err("CUDA Tile fused timing missing " + key)
+            val reference = measured[key]
+            if not cuda_tile_measurements_match(raw, reference):
+                return Err("CUDA Tile fused measurements disagree at " + key)
+            verified = verified + 1
+            if shape == CUDA_TILE_RETAINED_SHAPE and route == "simple_ptx_relu":
+                if print_cuda_tile_comparison(actual, raw) > 0.0: misses = misses + 1
+                continue
+            if route == "simple_ptx_relu" or route == "simple_ptx_retained_relu" or route == "simple_cublas_relu_aot":
+                if route == "simple_cublas_relu_aot" and selected != route:
+                    print_cuda_tile_comparison(actual, reference)
+                continue
+            val raw_difference = print_cuda_tile_comparison(raw, reference)
+            val difference = if selected == "simple_ptx_relu": raw_difference else: print_cuda_tile_comparison(actual, reference)
+            if difference > 0.0: misses = misses + 1
+    if verified != rows.len(): return Err("CUDA Tile fused report emitted an unadmitted route")
     Ok(misses)
 
 describe "CUDA Tile library performance":
@@ -183,9 +510,43 @@ describe "CUDA Tile library performance":
         expect(check_cuda_tile_parity(rows, ["cutlass"]).unwrap_err()).to_equal(
             "cuda-tile-perf-missing:64x64x32:cutlass")
         expect(required_cuda_tile_references("").unwrap()).to_equal(["cublas_32f_pedantic", "cublas_32f"])
-        expect(required_cuda_tile_references(" cublas_32f , cute_aot ").unwrap()).to_equal(["cublas_32f", "cute_aot"])
+        expect(required_cuda_tile_references(" cublas_32f , cute_aot ").unwrap()).to_equal(
+            ["cublas_32f_pedantic", "cublas_32f", "cute_aot"])
         expect(required_cuda_tile_references("cublas_32f,").is_err()).to_equal(true)
+        expect(required_cuda_tile_references("cute_aot,cute_aot").is_err()).to_equal(true)
         expect(required_cuda_tile_references("simple_cublas_aot").is_err()).to_equal(true)
+        expect(required_cuda_tile_references("cutlas_aot").is_err()).to_equal(true)
+
+        step("Require the declared CuTe TensorOp geometry and compare its measured shape")
+        val tensorop = "\n1024,1024,1024,cute_tensorop,256,24,2.0,1.9,2.1,1.0,5.0,true,abcd"
+        val simple_cube = "\n1024,1024,1024,simple_ptx,256,24,3.0,2.9,3.1,1.0,5.0,true,abcd"
+        val realization = "\n# artifact_route=cute_tensorop abi=driver_v1 shape=1024x1024x1024 grid=64x1x1 block=128x1x1 shared=65536"
+        val tensor_rows = collect_cuda_tile_rows(CUDA_TILE_HEADER + simple_cube + tensorop).unwrap()
+        expect(check_cuda_tile_tensorop_peer(realization, tensor_rows, true, false).is_ok()).to_equal(true)
+        expect(check_cuda_tile_tensorop_peer(realization, tensor_rows, false, false).is_err()).to_equal(true)
+        expect(check_cuda_tile_tensorop_peer(realization, tensor_rows, true, true).is_err()).to_equal(true)
+        expect(check_cuda_tile_tensorop_peer(realization + realization, tensor_rows, true, false).is_err()).to_equal(true)
+        expect(check_cuda_tile_tensorop_peer(realization.replace("grid=64", "grid=63"), tensor_rows, true, false).is_err()).to_equal(true)
+        expect(check_cuda_tile_parity(tensor_rows, ["cute_tensorop"]).unwrap()).to_equal(1)
+        expect(check_cuda_tile_reference_artifacts(required_cuda_tile_references("cute_tensorop").unwrap(), []).unwrap_err()).to_equal(
+            "cuda-tile-perf-required-artifact-missing:cute_tensorop")
+
+    it "keeps both cuBLAS baselines when requiring additional native peer artifacts":
+        # @req REQ-SSPEC-PERF
+        step("Require the exact comparison inputs before opening the device")
+        val libraries = ["cutlass_aot", "tilelang_aot", "cute_aot"]
+        val references = required_cuda_tile_references("cutlass_aot,tilelang_aot,cute_aot").unwrap()
+        expect(references).to_equal(["cublas_32f_pedantic", "cublas_32f", "cutlass_aot", "tilelang_aot", "cute_aot"])
+        expect(check_cuda_tile_reference_artifacts(references, libraries).is_ok()).to_equal(true)
+        expect(check_cuda_tile_reference_artifacts(references, ["cutlass_aot", "cute_aot"]).unwrap_err()).to_equal(
+            "cuda-tile-perf-required-artifact-missing:tilelang_aot")
+        val no_pedantic = collect_cuda_tile_rows(CUDA_TILE_HEADER +
+            "\n64,64,32,simple_ptx,16,9,2.0,1.9,2.1,125.0,5.0,true,abcd" +
+            "\n64,64,32,cublas_32f,16,9,2.0,1.9,2.1,125.0,5.0,true,abcd" +
+            "\n64,64,32,cutlass_aot,16,9,2.0,1.9,2.1,125.0,5.0,true,abcd").unwrap()
+        val cutlass_references = required_cuda_tile_references("cutlass_aot").unwrap()
+        expect(check_cuda_tile_parity(no_pedantic, cutlass_references).unwrap_err()).to_equal(
+            "cuda-tile-perf-missing:64x64x32:cublas_32f_pedantic")
 
     it "keeps the raw Tile baseline visible when grading the explicit backed route":
         # @req REQ-SSPEC-PERF
@@ -243,6 +604,204 @@ describe "CUDA Tile library performance":
             "simple_cublas_aot", ["simple_cublas_aot", "cute_aot"]).unwrap_err()).to_equal(
             "CUDA Tile harness omitted requested route simple_cublas_aot at 5x3x1")
 
+    it "requires one matching release CUDA entry per Simple timing":
+        # @req REQ-SSPEC-PERF
+        step("Distinguish the guarded compact entry from the generic kernel")
+        val compact_receipt = "# simple_ptx_entry m=5 n=3 k=1 entry=processing_tile_gemm_outer_product_f16 grid=1x1x1 block=3x5x1 args=10"
+        val generic_receipt = "# simple_ptx_entry m=5 n=3 k=2 entry=processing_tile_gemm grid=1x1x1 block=128x1x1 args=10"
+        val wrong_receipt = compact_receipt.replace("processing_tile_gemm_outer_product_f16", "processing_tile_gemm")
+        val rows = collect_cuda_tile_rows(CUDA_TILE_HEADER +
+            "\n5,3,1,simple_ptx,256,24,4.0,3.9,4.1,62.5,5.0,true,abcd" +
+            "\n5,3,2,simple_ptx,256,24,4.0,3.9,4.1,62.5,5.0,true,abcd").unwrap()
+        expect(check_cuda_tile_release_entries(compact_receipt + "\n" + generic_receipt, rows).unwrap()).to_equal(2)
+        expect(check_cuda_tile_release_entries(generic_receipt, rows).unwrap_err()).to_equal(
+            "Missing CUDA Tile release-entry receipt at 5x3x1")
+        expect(check_cuda_tile_release_entries(wrong_receipt + "\n" + generic_receipt, rows).unwrap_err()).to_equal(
+            "Unexpected CUDA Tile release-entry receipt: " + wrong_receipt)
+        expect(check_cuda_tile_release_entries(compact_receipt + "\n" + compact_receipt, rows).unwrap_err()).to_equal(
+            "Duplicate CUDA Tile release-entry receipt at 5x3x1")
+
+    it "requires the compact release graph and uses its strict median against every measured peer":
+        step("Validate the retained entry and reject unverified geometry and a faster peer")
+        val guarded = "# simple_ptx_entry m=5 n=3 k=1 entry=processing_tile_gemm_outer_product_f16 grid=1x1x1 block=3x5x1 args=10"
+        val retained = "# simple_ptx_retained_entry m=5 n=3 k=1 entry=processing_tile_outer_product_fixed_5x3_plain grid=1x1x1 block=3x5x1 args=3"
+        val csv = CUDA_TILE_HEADER + "\n5,3,1,simple_ptx,256,24,0.79,0.78,0.80,1.0,1.0,true,abcd" +
+            "\n5,3,1,simple_ptx_retained,256,24,0.64,0.63,0.65,1.0,1.0,true,abcd" +
+            "\n5,3,1,cublas_32f,256,24,0.85,0.84,0.86,1.0,1.0,true,abcd"
+        val rows = collect_cuda_tile_rows(csv).unwrap()
+        expect(check_cuda_tile_release_entries(guarded + "\n" + retained, rows, true).unwrap()).to_equal(2)
+        expect(check_cuda_tile_release_entries(guarded, rows, true).unwrap_err()).to_equal(
+            "Missing CUDA Tile release-entry receipt at 5x3x1")
+        val wrong = retained.replace("block=3x5x1", "block=5x3x1")
+        expect(check_cuda_tile_release_entries(guarded + "\n" + wrong, rows, true).unwrap_err()).to_equal(
+            "Unexpected CUDA Tile release-entry receipt: " + wrong)
+        expect(check_cuda_tile_parity(rows, ["cublas_32f"], "simple_ptx", true).unwrap()).to_equal(0)
+        val faster_peer = collect_cuda_tile_rows(csv + "\n5,3,1,cute_aot,256,24,0.63,0.62,0.64,1.0,1.0,true,abcd").unwrap()
+        expect(check_cuda_tile_parity(faster_peer, ["cublas_32f"], "simple_ptx", true).unwrap()).to_equal(1)
+
+    it "binds the profile-specific tuned shapes and fallback to the admitted prepared child":
+        step("Reject artifact, vendor dispatch, and shape receipt substitutions")
+        val profile = "gb10-odd-256-plain-lt"
+        val digest = "78b6497f7283509a26f45b9577738eb63878af4a6a5dc58d7bc2beef06516e5c"
+        val declaration = "# simple_cublas_profile=" + profile + " artifact_sha256=" + digest + " scope=prepared_dso_graph"
+        val rows = collect_cuda_tile_rows(CUDA_TILE_HEADER +
+            "\n256,256,256,simple_cublas_aot,256,24,2.5,2.4,2.6,1.0,1.0,true,abcd" +
+            "\n257,769,511,simple_cublas_aot,256,24,5.0,4.9,5.1,1.0,1.0,true,bcde" +
+            "\n512,512,512,simple_cublas_aot,256,24,5.0,4.9,5.1,1.0,1.0,true,cdef").unwrap()
+        val cube = "\n# simple_cublas_vendor shape=256x256x256 entry=cublasLtMatmul"
+        val odd = "\n# simple_cublas_vendor shape=257x769x511 entry=cublasLtMatmul"
+        val fallback = "\n# simple_cublas_vendor shape=512x512x512 entry=cublasGemmEx"
+        val candidate_cube_graph = "\n# simple_cublas_kernel m=256 n=256 k=256 name=vendor_cube grid=16x1x1 block=128x1x1 shared=0"
+        val odd_graph = "\n# simple_cublas_kernel m=257 n=769 k=511 name=vendor_odd grid=40x1x1 block=128x1x1 shared=24576"
+        val fallback_graph = "\n# simple_cublas_kernel m=512 n=512 k=512 name=vendor_fallback grid=16x1x1 block=128x1x1 shared=0"
+        val valid = declaration + cube + odd + fallback + candidate_cube_graph + odd_graph + fallback_graph
+        expect(check_cuda_tile_prepared_realizations(valid, rows, profile, digest).unwrap()).to_equal(3)
+        expect(check_cuda_tile_prepared_realizations(valid.replace(odd_graph, ""), rows, profile, digest).unwrap_err()).to_equal(
+            "Missing prepared CUDA graph at 257x769x511")
+        for malformed in [odd_graph.replace("name=vendor_odd", "name="),
+                odd_graph.replace("grid=40x1x1", "grid="),
+                odd_graph.replace("grid=40x1x1", "grid=40x0x1"),
+                odd_graph.replace("block=128x1x1", "block=128x1"),
+                odd_graph.replace("shared=24576", "shared="),
+                odd_graph.replace("shared=24576", "shared=-1")]:
+            expect(check_cuda_tile_prepared_realizations(valid.replace(odd_graph, malformed),
+                rows, profile, digest).unwrap_err()).to_equal("Malformed prepared CUDA graph receipt: " + malformed.trim())
+
+        expect(check_cuda_tile_prepared_realizations(valid, rows, profile, "other").unwrap_err()).to_equal(
+            "Prepared CUDA artifact receipt mismatch")
+        expect(check_cuda_tile_prepared_realizations(declaration + cube + fallback, rows, profile, digest).unwrap_err()).to_equal(
+            "Missing prepared CUDA realization at 257x769x511")
+        expect(check_cuda_tile_prepared_realizations(valid + cube, rows, profile, digest).unwrap_err()).to_equal(
+            "Duplicate prepared CUDA realization at 256x256x256")
+        val wrong_cube = "\n# simple_cublas_vendor shape=256x256x256 entry=cublasGemmEx"
+        expect(check_cuda_tile_prepared_realizations(declaration + wrong_cube + odd + fallback, rows, profile, digest).is_err()).to_equal(true)
+
+        val measured = "gb10-measured-plain-lt"
+        val small_row = "\n128,128,128,simple_cublas_aot,256,24,1.5,1.4,1.6,1.0,1.0,true,abcd"
+        val small = "\n# simple_cublas_vendor shape=128x128x128 entry=cublasLtMatmul"
+        val small_fallback = "\n# simple_cublas_vendor shape=128x128x128 entry=cublasGemmEx"
+        val both_rows = CUDA_TILE_HEADER +
+            "\n256,256,256,simple_cublas_aot,256,24,2.5,2.4,2.6,1.0,1.0,true,abcd" + small_row
+        val extended = collect_cuda_tile_rows(both_rows).unwrap()
+        val measured_declaration = declaration.replace(profile, measured)
+        val small_graph = "\n# simple_cublas_kernel m=128 n=128 k=128 name=vendor_small grid=4x1x1 block=128x1x1 shared=0"
+        val baseline_graphs = small_graph + candidate_cube_graph
+        expect(check_cuda_tile_prepared_realizations(measured_declaration + small + cube + baseline_graphs, extended, measured, digest).unwrap()).to_equal(2)
+        expect(check_cuda_tile_prepared_realizations(measured_declaration + small_fallback + cube + baseline_graphs, extended, measured, digest).is_err()).to_equal(true)
+        expect(check_cuda_tile_prepared_realizations(declaration + small_fallback + cube + baseline_graphs, extended, profile, digest).unwrap()).to_equal(2)
+        expect(check_cuda_tile_prepared_realizations(declaration + small + cube, extended, profile, digest).is_err()).to_equal(true)
+
+        val native = "gb10-candidate-1024-cutlass"
+        val native_row = "\n1024,1024,1024,simple_cublas_aot,256,24,31.5,30.4,32.6,1.0,1.0,true,abcd"
+        val native_rows = collect_cuda_tile_rows(both_rows + native_row).unwrap()
+        val native_declaration = declaration.replace(profile, native)
+        val native_witness = "\n# simple_cublas_vendor shape=1024x1024x1024 entry=cutlassTensorOp64x128x32"
+        val native_fallback = "\n# simple_cublas_vendor shape=1024x1024x1024 entry=cublasGemmEx"
+        val native_graph = "\n# simple_cublas_kernel m=1024 n=1024 k=1024 name=cutlass_stage3 grid=16x8x1 block=128x1x1 shared=36864"
+        expect(check_cuda_tile_prepared_realizations(native_declaration + small + cube + native_witness + baseline_graphs + native_graph,
+            native_rows, native, digest).unwrap()).to_equal(3)
+        expect(check_cuda_tile_prepared_realizations(native_declaration + small + cube + native_fallback, native_rows, native, digest).is_err()).to_equal(true)
+
+        val tma = "gb10-candidate-512-tma-1024-cutlass"
+        val tma_row = "\n512,512,512,simple_cublas_aot,256,24,5.8,5.7,5.9,1.0,1.0,true,abcd"
+        val tma_rows = collect_cuda_tile_rows(both_rows + native_row + tma_row).unwrap()
+        val tma_base = declaration.replace(profile, tma) + small + cube + native_witness + baseline_graphs
+        val tma_vendor = "\n# simple_cublas_vendor shape=512x512x512 entry=nativeTma512SixColumn"
+        val tma_graph = "\n# simple_cublas_kernel m=512 n=512 k=512 name=gb10_f16_512_tma_six_column_tiles grid=48x1x1 block=128x1x1 shared=0"
+        expect(check_cuda_tile_prepared_realizations(tma_base + tma_vendor + tma_graph + native_graph, tma_rows, tma, digest).unwrap()).to_equal(4)
+        expect(check_cuda_tile_prepared_realizations(tma_base + tma_vendor, tma_rows, tma, digest).is_err()).to_equal(true)
+        expect(check_cuda_tile_prepared_realizations(tma_base + tma_vendor + tma_graph.replace("grid=48x1x1", "grid=49x1x1"), tma_rows, tma, digest).is_err()).to_equal(true)
+        expect(check_cuda_tile_prepared_realizations(tma_base + tma_vendor.replace("nativeTma512SixColumn", "cublasGemmEx") + tma_graph, tma_rows, tma, digest).is_err()).to_equal(true)
+
+        val stage2 = "gb10-candidate-512-tma-1024-cutlass-stage2"
+        val two_base = tma_base.replace(tma, stage2).replace("entry=cutlassTensorOp64x128x32", "entry=cutlassTensorOp64x128x32Stage2") + tma_vendor + tma_graph
+        val two_graph = "\n" + two_stage_cutlass_graph_receipt()
+        expect(check_cuda_tile_prepared_realizations(two_base + two_graph, tma_rows, stage2, digest).unwrap()).to_equal(4)
+        expect(check_cuda_tile_prepared_realizations(two_base + two_graph.replace("MmaPipelined", "MmaMultistage"), tma_rows, stage2, digest).is_err()).to_equal(true)
+        expect(check_cuda_tile_prepared_realizations(two_base, tma_rows, stage2, digest).is_err()).to_equal(true)
+        expect(check_cuda_tile_prepared_realizations(two_base + two_graph.replace("24576", "36864"), tma_rows, stage2, digest).is_err()).to_equal(true)
+        expect(check_cuda_tile_prepared_realizations(two_base.replace("x32Stage2", "x32") + two_graph, tma_rows, stage2, digest).is_err()).to_equal(true)
+
+        val fused_profile = "gb10-candidate-512-tma-relu-1024-cutlass-stage2"
+        expect(check_cuda_tile_prepared_realizations(two_base.replace(stage2, fused_profile) + two_graph,
+            tma_rows, fused_profile, digest).unwrap()).to_equal(4)
+        val fused_rows = collect_cuda_tile_rows((both_rows + native_row + tma_row).replace(",simple_cublas_aot,", ",simple_cublas_relu_aot,")).unwrap()
+        val fused_decl = declaration.replace(profile, fused_profile).replace("scope=prepared_dso_graph", "scope=prepared_dso_relu_graph")
+        val fused_1024 = "\n# simple_cublas_vendor shape=1024x1024x1024 entry=cublasLtMatmul"
+        val fused_vendor = tma_vendor.replace("nativeTma512SixColumn", "nativeTma512SixColumnRelu")
+        val fused_graph = tma_graph.replace("six_column_tiles ", "six_column_tiles_relu ")
+        val fused_base = fused_decl + small + cube + fused_1024 + fused_vendor + baseline_graphs
+        val fused_vendor_graph = native_graph.replace("cutlass_stage3", "vendor_fused")
+        expect(check_cuda_tile_prepared_realizations(fused_base + fused_graph + fused_vendor_graph,
+            fused_rows, fused_profile, digest, true).unwrap()).to_equal(4)
+        val new_profile = "gb10-candidate-512-tma-relu-1024-cutlass-relu-stage2"
+        val fused_cutlass_vendor = "\n# simple_cublas_vendor shape=1024x1024x1024 entry=cutlassTensorOp64x128x32ReluStage2"
+        val new_base = fused_base.replace(fused_profile, new_profile).replace(fused_1024, fused_cutlass_vendor) + fused_graph
+        val fused_cutlass_graph = "\n" + two_stage_relu_cutlass_graph_receipt()
+        expect(check_cuda_tile_prepared_realizations(new_base + fused_cutlass_graph, fused_rows, new_profile, digest, true).unwrap()).to_equal(4)
+        val combined_profile = "gb10-candidate-ordered-ragged-512-1024-fused-stage2"
+        val ordered_33_row = "\n33,47,29,simple_cublas_relu_aot,256,24,1.5,1.4,1.6,1.0,1.0,true,abcd"
+        val all_routes = collect_cuda_tile_rows((both_rows + native_row + tma_row).replace(",simple_cublas_aot,", ",simple_cublas_relu_aot,") + ordered_33_row).unwrap()
+        val all_witnesses = new_base.replace(new_profile, combined_profile) + fused_cutlass_graph +
+            "\n# simple_cublas_vendor shape=33x47x29 entry=nativeOrderedRaggedRelu" +
+            "\n# simple_cublas_kernel m=33 n=47 k=29 name=processing_exact_33x47x29_ordered_relu_f16_f32 grid=33x1x1 block=64x1x1 shared=0"
+        expect(check_cuda_tile_prepared_realizations(all_witnesses, all_routes, combined_profile, digest, true).unwrap()).to_equal(5)
+        val candidate256_profile = "gb10-candidate-ordered-ragged-256-512-1024-fused-stage2"
+        val candidate256_base = all_witnesses.replace(combined_profile, candidate256_profile).replace(
+            cube, cube.replace("cublasLtMatmul", "nativeTensorOp256Relu")).replace(candidate_cube_graph, "")
+        val candidate256_graph = "\n# simple_cublas_kernel m=256 n=256 k=256 name=simple_f16_256_triple32x64_relu grid=32x1x1 block=128x1x1 shared=0"
+        expect(check_cuda_tile_prepared_realizations(candidate256_base + candidate256_graph, all_routes,
+            candidate256_profile, digest, true).unwrap()).to_equal(5)
+        expect(check_cuda_tile_prepared_realizations(candidate256_base, all_routes, candidate256_profile, digest, true).is_err()).to_equal(true)
+        expect(check_cuda_tile_prepared_realizations(candidate256_base + candidate256_graph + candidate256_graph,
+            all_routes, candidate256_profile, digest, true).is_err()).to_equal(true)
+        expect(check_cuda_tile_prepared_realizations(candidate256_base + candidate256_graph.replace("32x1x1", "31x1x1"),
+            all_routes, candidate256_profile, digest, true).is_err()).to_equal(true)
+        val candidate128_profile = "gb10-candidate-ordered-ragged-128-256-512-1024-fused-stage2"
+        val candidate128_base = candidate256_base.replace(candidate256_profile, candidate128_profile).replace(
+            small, small.replace("cublasLtMatmul", "nativeTensorOp128OrderedRelu")).replace(small_graph, "") + candidate256_graph
+        val candidate128_graph = "\n# simple_cublas_kernel m=128 n=128 k=128 name=simple_f16_128_ordered_relu_16x32 grid=32x1x1 block=128x1x1 shared=0"
+        expect(check_cuda_tile_prepared_realizations(candidate128_base + candidate128_graph, all_routes,
+            candidate128_profile, digest, true).unwrap()).to_equal(5)
+        expect(check_cuda_tile_prepared_realizations(candidate128_base, all_routes,
+            candidate128_profile, digest, true).is_err()).to_equal(true)
+        expect(check_cuda_tile_prepared_realizations(candidate128_base + candidate128_graph.replace("simple_f16_128_ordered_relu_16x32",
+            "simple_f16_256_triple32x64_relu"), all_routes, candidate128_profile, digest, true).is_err()).to_equal(true)
+        expect(check_cuda_tile_prepared_realizations(new_base, fused_rows, new_profile, digest, true).is_err()).to_equal(true)
+        expect(check_cuda_tile_prepared_realizations(new_base + two_graph, fused_rows, new_profile, digest, true).is_err()).to_equal(true)
+        expect(check_cuda_tile_prepared_realizations(new_base + fused_cutlass_graph.replace("24576", "36864"),
+            fused_rows, new_profile, digest, true).is_err()).to_equal(true)
+        expect(check_cuda_tile_prepared_realizations(fused_base + tma_graph, fused_rows, fused_profile, digest, true).is_err()).to_equal(true)
+        expect(check_cuda_tile_prepared_realizations(fused_base + fused_graph.replace("48x1x1", "49x1x1"), fused_rows, fused_profile, digest, true).is_err()).to_equal(true)
+        expect(check_cuda_tile_prepared_realizations(fused_base.replace(fused_1024, native_witness) + fused_graph,
+            fused_rows, fused_profile, digest, true).is_err()).to_equal(true)
+        expect(check_cuda_tile_prepared_realizations(fused_base.replace("scope=prepared_dso_relu_graph", "scope=prepared_dso_graph") + fused_graph,
+            fused_rows, fused_profile, digest, true).is_err()).to_equal(true)
+        expect(check_cuda_tile_prepared_realizations(fused_base.replace("nativeTma512SixColumnRelu", "cublasLtMatmul") + fused_graph,
+            fused_rows, fused_profile, digest, true).is_err()).to_equal(true)
+
+    it "requires the literal ordered ragged graph for each prepared epilogue":
+        # @req REQ-SSPEC-PERF
+        val profile = "gb10-candidate-ordered-ragged-512-tma-relu-1024-cutlass-stage2"
+        val digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val row = "33,47,29,simple_cublas_aot,256,24,1.04,1.02,1.06,1.0,1.0,true,abcd"
+        val vendor = "\n# simple_cublas_vendor shape=33x47x29 entry=nativeOrderedRagged"
+        val graph = "\n# simple_cublas_kernel m=33 n=47 k=29 name=processing_exact_33x47x29_ordered_f16_f32 grid=33x1x1 block=64x1x1 shared=0"
+        for relu in [false, true]:
+            val scope = if relu: "prepared_dso_relu_graph" else: "prepared_dso_graph"
+            val declaration = "# simple_cublas_profile={profile} artifact_sha256={digest} scope={scope}"
+            val data_row = if relu: row.replace("simple_cublas_aot", "simple_cublas_relu_aot") else: row
+            val rows = collect_cuda_tile_rows(CUDA_TILE_HEADER + "\n" + data_row).unwrap()
+            val route = if relu: vendor + "Relu" else: vendor
+            val literal = if relu: graph.replace("ordered_f16", "ordered_relu_f16") else: graph
+            expect(check_cuda_tile_prepared_realizations(declaration + route + literal, rows, profile, digest, relu).unwrap()).to_equal(1)
+            val unexpected = "\n# simple_cublas_kernel m=1024 n=1024 k=1024 name=extra grid=1x1x1 block=1x1x1 shared=0"
+            expect(check_cuda_tile_prepared_realizations(declaration + route + literal + unexpected,
+                rows, profile, digest, relu).is_err()).to_equal(true)
+            expect(check_cuda_tile_prepared_realizations(declaration + route, rows, profile, digest, relu).is_err()).to_equal(true)
+            expect(check_cuda_tile_prepared_realizations(declaration + route + literal + literal, rows, profile, digest, relu).is_err()).to_equal(true)
+            expect(check_cuda_tile_prepared_realizations(declaration + route + literal.replace("64x1x1", "32x1x1"), rows, profile, digest, relu).is_err()).to_equal(true)
+
     # @manual scenario evidence
     it "meets the device-resident NVIDIA library medians on matched matrices":
         # @req REQ-SSPEC-PERF
@@ -268,12 +827,143 @@ describe "CUDA Tile library performance":
             args.push("--cute-aot")
             args.push(cute)
             expected_artifact_routes.push("cute_aot")
+        val cute_tensorop = env_get("SIMPLE_CUDA_TILE_PERF_CUTE_TENSOROP_CUBIN") ?? ""
+        if cute_tensorop != "":
+            args.push("--cute-tensorop-cubin")
+            args.push(cute_tensorop)
+            expected_artifact_routes.push("cute_tensorop")
         val simple_cublas = env_get("SIMPLE_CUDA_TILE_PERF_SIMPLE_CUBLAS_AOT") ?? ""
         if simple_cublas != "":
             args.push("--simple-cublas-aot")
             args.push(simple_cublas)
             expected_artifact_routes.push("simple_cublas_aot")
+        val prepared_profile = env_get("SIMPLE_CUDA_TILE_PERF_SIMPLE_CUBLAS_PROFILE") ?? ""
+        val prepared_sha = env_get("SIMPLE_CUDA_TILE_PERF_SIMPLE_CUBLAS_SHA256") ?? ""
+        if prepared_profile != "":
+            args.push("--simple-cublas-profile")
+            args.push(prepared_profile)
+        if prepared_sha != "":
+            args.push("--simple-cublas-sha256")
+            args.push(prepared_sha)
         val outputs = env_get("SIMPLE_CUDA_TILE_PERF_OUTPUT_DIR") ?? ""
+        if outputs != "":
+            args.push("--output-dir")
+            args.push(outputs)
+        val device_uuid = env_get("SIMPLE_CUDA_TILE_PERF_DEVICE_UUID") ?? ""
+        if device_uuid != "":
+            args.push("--uuid")
+            args.push(device_uuid)
+        val configured = env_get("SIMPLE_CUDA_TILE_PERF_REFERENCES") ?? ""
+        val references = match required_cuda_tile_references(configured):
+            case Ok(routes): routes
+            case Err(reason):
+                fail(reason)
+                return
+        match check_cuda_tile_reference_artifacts(references, expected_artifact_routes):
+            case Ok(_): pass
+            case Err(reason):
+                fail(reason)
+                return
+        val (stdout, stderr, code) = process_run_timeout("sh", args, CUDA_TILE_RUNNER_TIMEOUT_MS)
+        print stdout
+        if code != 0:
+            fail("CUDA Tile harness failed with exit {code}: {stderr}")
+            return
+        step("Validate the shape, sample counts, device timings and identical correctness checksum")
+        if not stdout.split("\n").contains("# operation=plain_dense_f16_f16_f32_gemm"):
+            fail("CUDA Tile harness omitted the plain dense FP16/FP32 GEMM contract")
+            return
+        val selected_simple = if simple_cublas == "": "simple_ptx" else: "simple_cublas_aot"
+        val rows = match collect_cuda_tile_physical_rows(stdout, selected_simple, expected_artifact_routes):
+            case Ok(report): report
+            case Err(reason):
+                fail(reason)
+                return
+        match check_cuda_tile_release_entries(stdout, rows, true):
+            case Ok(count):
+                if count == 0:
+                    fail("CUDA Tile report has no release-entry timings")
+                    return
+            case Err(reason):
+                fail(reason)
+                return
+        if prepared_profile != "":
+            match check_cuda_tile_prepared_realizations(stdout, rows, prepared_profile, prepared_sha):
+                case Ok(count):
+                    if count == 0:
+                        fail("CUDA Tile report has no prepared realization receipts")
+                        return
+                case Err(reason):
+                    fail(reason)
+                    return
+        step("Report raw Simple and library timings, then grade the explicitly selected Simple route")
+        val misses = match check_cuda_tile_parity(rows, references, selected_simple, true):
+            case Ok(count): count
+            case Err(reason):
+                fail(reason)
+                return
+        expect(misses).to_equal(0)
+
+
+    it "keeps fused evidence separate from the plain comparison":
+        step("Reject an otherwise well-formed plain report as evidence for fused GEMM")
+        val plain = "# operation=plain_dense_f16_f16_f32_gemm\n" + CUDA_TILE_HEADER
+        expect(check_cuda_tile_relu_report(plain, []).is_err()).to_equal(true)
+        step("Require all fused shapes, shared output digests and a strict median comparison")
+        var report = "# operation=fused_relu_dense_f16_f16_f32_gemm\n# input_contract=signed_mixed_k_integral_exact\n# device_timing=in_graph_external_cuda_events\n" + CUDA_TILE_HEADER
+        for (m, n, k) in [(33,47,29), (128,128,128), (256,256,256), (512,512,512), (257,769,511), (1024,1024,1024)]:
+            val blocks = ((m + 63) / 64) * ((n + 63) / 64)
+            report = report + "\n# simple_ptx_relu_entry m={m} n={n} k={k} entry=processing_tile_gemm grid={blocks}x1x1 block=128x1x1 args=10"
+            report = report + "\n{m},{n},{k},simple_ptx_relu,256,24,2.1,2.0,2.2,1.0,1.0,true,d00d"
+            report = report + "\n{m},{n},{k},cublaslt_relu,256,24,2.0,1.9,2.2,1.0,1.0,true,d00d"
+        expect(check_cuda_tile_relu_report(report, []).unwrap()).to_equal(6)
+        val old_contract = report.replace("signed_mixed_k_integral_exact", "signed_integral_exact")
+        expect(check_cuda_tile_relu_report(old_contract, []).is_err()).to_equal(true)
+        val retained = report +
+            "\n# simple_ptx_relu_entry m=5 n=3 k=1 entry=processing_tile_gemm_outer_product_f16 grid=1x1x1 block=3x5x1 args=10" +
+            "\n# simple_ptx_retained_relu_entry m=5 n=3 k=1 entry=processing_tile_outer_product_fixed_5x3_relu grid=1x1x1 block=3x5x1 args=3" +
+            "\n5,3,1,simple_ptx_relu,256,24,0.70,0.69,0.71,1.0,1.0,true,d00d" +
+            "\n5,3,1,simple_ptx_retained_relu,256,24,0.72,0.71,0.73,1.0,1.0,true,d00d" +
+            "\n5,3,1,cublaslt_relu,256,24,0.80,0.79,0.81,1.0,1.0,true,d00d" +
+            "\n5,3,1,cute_relu_aot,256,24,0.80,0.79,0.81,1.0,1.0,true,d00d"
+        expect(check_cuda_tile_relu_report(retained, ["cute_relu_aot"]).unwrap()).to_equal(7)
+        expect(check_cuda_tile_relu_report(report.replace(",cublaslt_relu,", ",cublas_32f,"), []).is_err()).to_equal(true)
+        expect(check_cuda_tile_relu_report(report.replace(",2.0,1.9,2.2,1.0,1.0,true,d00d", ",2.0,1.9,2.2,1.0,1.0,true,face"), []).is_err()).to_equal(true)
+
+    # @manual scenario evidence
+    it "meets the device-resident native library medians on fused GEMM and ReLU":
+        # @req REQ-SSPEC-PERF
+        step("Require explicit admission for the fused hardware comparison")
+        if (env_get("SIMPLE_CUDA_TILE_PERF_RELU") ?? "") != "1":
+            skip("CUDA Tile fused library performance", "Set SIMPLE_CUDA_TILE_PERF_RELU=1 on the qualified NVIDIA host")
+            return
+        step("Compare admitted fused kernels on signed FP16 inputs in balanced GPU graph timings")
+        var args = [CUDA_TILE_RUNNER, "--relu"]
+        var artifacts: [text] = []
+        val configured = [
+            ("SIMPLE_CUDA_TILE_PERF_CUTLASS_AOT", "--cutlass-aot", "cutlass_relu_aot"),
+            ("SIMPLE_CUDA_TILE_PERF_TILELANG_AOT", "--tilelang-aot", "tilelang_relu_aot"),
+            ("SIMPLE_CUDA_TILE_PERF_CUTE_AOT", "--cute-aot", "cute_relu_aot"),
+            ("SIMPLE_CUDA_TILE_PERF_RELU_CUTE_TENSOROP_CUBIN", "--cute-tensorop-cubin", "cute_tensorop_relu"),
+            ("SIMPLE_CUDA_TILE_PERF_SIMPLE_CUBLAS_AOT", "--simple-cublas-aot", "simple_cublas_relu_aot"),
+        ]
+        for (variable, flag, route) in configured:
+            val path = env_get(variable) ?? ""
+            if path != "":
+                args.push(flag)
+                args.push(path)
+                artifacts.push(route)
+        val prepared_profile = env_get("SIMPLE_CUDA_TILE_PERF_RELU_PREPARED_PROFILE") ?? ""
+        val prepared_sha = env_get("SIMPLE_CUDA_TILE_PERF_RELU_PREPARED_SHA256") ?? ""
+        if prepared_profile != "" or prepared_sha != "":
+            if prepared_profile == "" or prepared_sha == "" or not artifacts.contains("simple_cublas_relu_aot"):
+                fail("Fused prepared witness requires explicit profile, exact child digest, and artifact")
+                return
+            args.push("--simple-cublas-profile")
+            args.push(prepared_profile)
+            args.push("--simple-cublas-sha256")
+            args.push(prepared_sha)
+        val outputs = env_get("SIMPLE_CUDA_TILE_PERF_RELU_OUTPUT_DIR") ?? ""
         if outputs != "":
             args.push("--output-dir")
             args.push(outputs)
@@ -284,23 +974,22 @@ describe "CUDA Tile library performance":
         val (stdout, stderr, code) = process_run_timeout("sh", args, CUDA_TILE_RUNNER_TIMEOUT_MS)
         print stdout
         if code != 0:
-            fail("CUDA Tile harness failed with exit {code}: {stderr}")
+            fail("CUDA Tile fused harness failed with exit {code}: {stderr}")
             return
-        step("Validate the shape, sample counts, device timings and identical correctness checksum")
-        val selected_simple = if simple_cublas == "": "simple_ptx" else: "simple_cublas_aot"
-        val rows = match collect_cuda_tile_physical_rows(stdout, selected_simple, expected_artifact_routes):
-            case Ok(report): report
-            case Err(reason):
-                fail(reason)
-                return
-        val configured = env_get("SIMPLE_CUDA_TILE_PERF_REFERENCES") ?? ""
-        val references = match required_cuda_tile_references(configured):
-            case Ok(routes): routes
-            case Err(reason):
-                fail(reason)
-                return
-        step("Report raw Simple and library timings, then grade the explicitly selected Simple route")
-        val misses = match check_cuda_tile_parity(rows, references, selected_simple):
+        if prepared_profile != "":
+            val rows = match collect_cuda_tile_rows(stdout):
+                case Ok(values): values
+                case Err(reason):
+                    fail(reason)
+                    return
+            match check_cuda_tile_prepared_realizations(stdout, rows, prepared_profile, prepared_sha, true):
+                case Ok(count):
+                    expect(count).to_be_greater_than(0)
+                case Err(reason):
+                    fail(reason)
+                    return
+        step("Require the same signed ReLU oracle and report every native comparison without a tolerance")
+        val misses = match check_cuda_tile_relu_report(stdout, artifacts):
             case Ok(count): count
             case Err(reason):
                 fail(reason)

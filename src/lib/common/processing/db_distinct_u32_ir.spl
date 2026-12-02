@@ -1,0 +1,36 @@
+"""Stable first-occurrence selection for optional U32 keys."""
+
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+
+pub struct ProcessingDbDistinctU32Ir:
+    keys: ProcessingDbJoinU32Column
+    # @allow(primitive_api) reason: The CPU reference and prepared distinct operators consume this missing-key bit.
+    include_missing: bool
+    # @allow(primitive_api) reason: Bounds the number of output rows admitted by the distinct plan.
+    max_rows: i64
+
+val _DISTINCT_MAX_ROWS: i64 = 16777216
+
+pub fn processing_db_distinct_u32_validation_reason(ir: ProcessingDbDistinctU32Ir) -> text:
+    val rows = ir.keys.values.len()
+    if rows != ir.keys.present.len(): return "db-distinct-validity-length-mismatch"
+    if rows > _DISTINCT_MAX_ROWS: return "db-distinct-input-limit"
+    if ir.max_rows < 0 or ir.max_rows > _DISTINCT_MAX_ROWS: return "db-distinct-invalid-output-limit"
+    "ok"
+
+pub fn processing_db_distinct_u32_cpu(ir: ProcessingDbDistinctU32Ir) -> Result<[i64], text>:
+    val reason = processing_db_distinct_u32_validation_reason(ir)
+    if reason != "ok": return Err(reason)
+
+    var first_rows: Dict<i64, i64> = {}
+    var selected: [i64] = []
+    for row in 0..ir.keys.values.len():
+        val present = ir.keys.present[row]
+        if not present and not ir.include_missing: continue
+        # Present U32 keys widen without loss, leaving -1 for a missing key.
+        val key = if present: ir.keys.values[row].to_i64() else: -1
+        if first_rows.has(key): continue
+        if selected.len() == ir.max_rows: return Err("db-distinct-output-limit")
+        first_rows[key] = row
+        selected.push(row)
+    Ok(selected)

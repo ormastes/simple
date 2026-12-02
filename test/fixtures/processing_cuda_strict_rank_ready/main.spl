@@ -1,0 +1,112 @@
+"""Qualify strict CUDA stable Sort and TopK through the configured SOSIX scope."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, processing_tickets_match}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.db_sort_u32_ir.{ProcessingDbSortU32Ir, processing_db_sort_u32_cpu}
+use std.common.processing.db_top_k_u32_ir.{ProcessingDbTopKU32Ir, processing_db_top_k_u32_cpu}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.cuda.{cuda_device_get}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.gc_async_mut.processing.configured_sosix.{
+    ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence, ProcessingSosixResult, processing_open_configured_sosix
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.processing.backend_selection.{processing_selected_backend}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+
+fn execute(ready: ProcessingReadyOperationsV1, operation: ProcessingCpuOperation, generation: u32) -> ProcessingSosixResult:
+    val ticket = ready.submit(ready.prepare(operation).unwrap()).unwrap()
+    assert(ticket.api_id == SOSIX_ID_PROCESSING_EXECUTE and ticket.operation.slot == 7u32)
+    assert(ticket.binding.session.slot == 53u32 and ticket.operation.generation == generation)
+    match ready.observe(ticket).unwrap():
+        case ProcessingObservation.Terminal(completion): assert(processing_tickets_match(completion.ticket, ticket))
+        case _: panic("rank did not reach terminal completion")
+    val result = ready.take_result(ticket).unwrap()
+    assert(processing_tickets_match(result.completion.ticket, ticket))
+    assert(ready.observe(ticket).is_err() and ready.take_result(ticket).is_err())
+    result
+
+fn keys(count: i64) -> ProcessingDbJoinU32Column:
+    var values: [u32] = []
+    var present: [bool] = []
+    for row in 0..count:
+        val word = if row % 5 == 0: 0xffffffffu32 else: ((row * 109) % 41).to_u32()
+        values.push(word)
+        present.push(row % 7 != 0)
+    ProcessingDbJoinU32Column(values: values, present: present)
+
+fn sort_rows(result: ProcessingSosixResult) -> [i64]:
+    match result.output:
+        case ProcessingCpuOutput.SortU32(rows): rows
+        case _: panic("sort returned the wrong output")
+
+fn top_rows(result: ProcessingSosixResult) -> [i64]:
+    match result.output:
+        case ProcessingCpuOutput.TopKU32(rows): rows
+        case _: panic("top-k returned the wrong output")
+
+fn check_cuda(result: ProcessingSosixResult, identity: i64, count: u64):
+    assert(result.origin == ProcessingBackendOrigin.Cuda)
+    assert(result.completion.completion.transferred == count * 8u64)
+    assert(result.device_readback_bytes.unwrap() == count * 4u64)
+    match result.device:
+        case ProcessingDeviceEvidence.Cuda(device): assert(device == identity)
+        case _: panic("strict CUDA rank has no CUDA device evidence")
+
+fn main() -> i64:
+    if processing_selected_backend() != ProcessingBackendProfile.CudaStrict: return 1
+    val session = SosixCapabilityRef(slot: 53u32, generation: 1u32)
+    val owner = processing_open_configured_sosix(session, 7u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+    val oversized = keys(4097)
+    val sort_oversized = ProcessingDbSortU32Ir(keys: oversized, descending: false, missing_last: false)
+    assert(ready.prepare(ProcessingCpuOperation.SortU32(sort_oversized)).unwrap_err() == "db-rank-u32-capacity")
+    val top_oversized = ProcessingDbTopKU32Ir(keys: oversized, k: 1, descending: true, missing_last: false)
+    assert(ready.prepare(ProcessingCpuOperation.TopKU32(top_oversized)).unwrap_err() == "db-rank-u32-capacity")
+    val malformed = ProcessingDbTopKU32Ir(keys: ProcessingDbJoinU32Column(values: [6u32], present: []),
+        k: 0, descending: true, missing_last: true)
+    assert(ready.prepare(ProcessingCpuOperation.TopKU32(malformed)).unwrap_err() == "db-top-k-validity-length-mismatch")
+
+    val zero = ProcessingDbTopKU32Ir(keys: oversized, k: 0, descending: false, missing_last: false)
+    val empty = execute(ready, ProcessingCpuOperation.TopKU32(zero), 1u32)
+    assert(empty.origin == ProcessingBackendOrigin.NoWork and empty.device_readback_bytes.unwrap() == 0u64)
+    assert(empty.completion.completion.transferred == 0u64 and top_rows(empty).len() == 0)
+    match empty.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: panic("zero-limit top-k reported a physical device")
+
+    val empty_sort = ProcessingDbSortU32Ir(keys: keys(0), descending: true, missing_last: false)
+    val sorted_empty = execute(ready, ProcessingCpuOperation.SortU32(empty_sort), 2u32)
+    assert(sorted_empty.origin == ProcessingBackendOrigin.NoWork)
+    assert(sorted_empty.device_readback_bytes.unwrap() == 0u64 and sort_rows(sorted_empty).len() == 0)
+
+    val sort = ProcessingDbSortU32Ir(keys: keys(4096), descending: false, missing_last: true)
+    val sorted = execute(ready, ProcessingCpuOperation.SortU32(sort), 3u32)
+    val identity = cuda_device_identity(cuda_device_get(0))
+    assert(identity > 0)
+    check_cuda(sorted, identity, 4096u64)
+    assert(sort_rows(sorted) == processing_db_sort_u32_cpu(sort).unwrap())
+
+    val top = ProcessingDbTopKU32Ir(keys: keys(513), k: 173, descending: true, missing_last: false)
+    val op = ProcessingCpuOperation.TopKU32(top)
+    val result = execute(ready, op, 4u32)
+    check_cuda(result, identity, 173u64)
+    val expected = processing_db_top_k_u32_cpu(top).unwrap()
+    assert(top_rows(result) == expected)
+    assert(control.revoke() and owner.shutdown())
+
+    val hybrid = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CudaHybrid, 7u32).unwrap()
+    val hybrid_control = processing_ready_direct_v1(hybrid).unwrap()
+    val host = execute(hybrid_control.operations, op, 1u32)
+    assert(host.origin == ProcessingBackendOrigin.Host and host.device_readback_bytes.unwrap() == 0u64)
+    assert(host.completion.completion.transferred == 1384u64 and top_rows(host) == expected)
+    match host.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: panic("hybrid top-k reported a physical device")
+    assert(hybrid_control.revoke() and hybrid.shutdown())
+    print("PASS strict CUDA stable full sort and top-k prefix with exact SOSIX tickets and readback")
+    0

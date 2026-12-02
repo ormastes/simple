@@ -1,0 +1,33 @@
+# @req REQ-08
+# These early-refusal tests create no executable memory and prove no native ABI.
+use std.spec.{describe, it, expect, step}
+use compiler.loader.loader.module_loader.{
+    lazymoduleloader_with_defaults, moduleloader_try_unload_v1,
+    moduleloader_try_destroy_v1, moduleloader_destroy,
+    moduleloader_release_segment_gots, moduleloader_release_native_group_data}
+use compiler.loader.loader.module_loader_services.{
+    moduleloader_ensure_jit, moduleloader_jit_service_created}
+
+describe "loader executable lifetime refusal":
+    it "does not initialize services to unload an unknown module":
+        val loader = lazymoduleloader_with_defaults()
+        val result = moduleloader_try_unload_v1(loader, "absent.smf")
+        expect(result.is_ok()).to_equal(true)
+        if result.is_ok(): expect(result.unwrap()).to_equal(false)
+        expect(moduleloader_jit_service_created(loader)).to_equal(false)
+
+    it "keeps a retained owner's services and refuses direct data/GOT release":
+        val loader = lazymoduleloader_with_defaults()
+        val jit = moduleloader_ensure_jit(loader)
+        jit.exec_mapper.retain_owner("published.smf")
+        step("Return a typed refusal without releasing any retained services")
+        val result = moduleloader_try_destroy_v1(loader)
+        expect(result.is_err()).to_equal(true)
+        if result.is_err():
+            expect(result.unwrap_err().starts_with("SMF-E-LIFETIME-UNQUALIFIED:")).to_equal(true)
+        expect(moduleloader_release_segment_gots(loader, "published.smf")).to_equal(false)
+        expect(moduleloader_release_native_group_data(loader, "published.smf")).to_equal(false)
+        step("The old void destroy facade preserves the same ownership")
+        moduleloader_destroy(loader)
+        expect(moduleloader_jit_service_created(loader)).to_equal(true)
+        expect(loader.jit_cell[0].exec_mapper.owner_is_retained("published.smf")).to_equal(true)

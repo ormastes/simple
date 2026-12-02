@@ -129,7 +129,7 @@ static void check_sqrt(void) {
 
 struct utf8_case {
     const char* name;
-    const uint8_t bytes[8];
+    const uint8_t bytes[18];
     int64_t len;
     int64_t valid;        /* rt_utf8_validate */
     int64_t first_invalid; /* rt_utf8_find_invalid: -1 when valid */
@@ -144,6 +144,10 @@ static void check_utf8(void) {
     static const struct utf8_case cases[] = {
         {"empty",            {0},                              0, 1, -1, 0},
         {"ascii abc",        {0x61, 0x62, 0x63},               3, 1, -1, 3},
+        {"two ASCII words", "abcdefghijklmnop",             16, 1, -1, 16},
+        {"UTF-8 past a word", "abcdefgh\xC3\xA9",          10, 1, -1, 9},
+        {"invalid at word 2", "abcdefghijklmnop\xFF",      17, 0, 16, 17},
+        {"invalid within word", "abcdefg\xFF",             8, 0, 7, 8},
         {"h e-acute l l o",  {0x68, 0xC3, 0xA9, 0x6C, 0x6C, 0x6F}, 6, 1, -1, 5},
         {"euro sign",        {0xE2, 0x82, 0xAC},               3, 1, -1, 1},
         {"U+10348 4-byte",   {0xF0, 0x90, 0x8D, 0x88},         4, 1, -1, 1},
@@ -177,6 +181,17 @@ static void check_utf8(void) {
         expect_i64(label, rt_utf8_find_invalid(value), cases[i].first_invalid);
         snprintf(label, sizeof(label), "rt_utf8_count_codepoints(%s)", cases[i].name);
         expect_i64(label, rt_utf8_count_codepoints(value), cases[i].codepoints);
+
+        SplArray* packed = rt_byte_array_new_len(cases[i].len);
+        expect_i64("allocate packed UTF-8 test bytes", packed != NULL, 1);
+        if (!packed) continue;
+        for (int64_t j = 0; j < cases[i].len; j++) {
+            expect_i64("set packed UTF-8 test byte",
+                       rt_array_set(packed, j, rt_value_int(cases[i].bytes[j])), 1);
+        }
+        snprintf(label, sizeof(label), "rt_utf8_validate(packed %s)", cases[i].name);
+        expect_i64(label, (int64_t)rt_utf8_validate((int64_t)(uintptr_t)packed), cases[i].valid);
+        rt_array_free(packed);
     }
 
     /* Refusal convention, mirrored from the Rust twin's `else` arms: a

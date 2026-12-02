@@ -13,6 +13,9 @@ use std.js.engine.runtime.{NATIVE_DATA_VIEW_GET_INT8, NATIVE_DATA_VIEW_SET_INT8,
 use std.js.engine.runtime.{NATIVE_NODE_STREAM_READABLE_DESTROY, NATIVE_NODE_STREAM_READABLE_UNPIPE}
 use std.js.engine.runtime.{NATIVE_NODE_HTTP_REQUEST_DESTROY}
 use std.js.engine.runtime.{NATIVE_NODE_HTTP_GET, NATIVE_NODE_HTTPS_GET}
+use std.js.engine.runtime_ids.{NATIVE_MATH_EXT_FIRST, NATIVE_MATH_EXT_LAST, JS_MATH_EXT_NAMES, NATIVE_CLOCK_NOW}
+use std.math.math.{math_sin, math_cos, math_tan, math_exp, math_cbrt}
+use std.io.math.{math_log, math_log10, math_log2, math_atan2, math_asin, math_acos, math_atan, math_sinh, math_cosh, math_tanh}
 use std.js.engine.runtime.{NATIVE_REGEXP_CONSTRUCTOR, NATIVE_REGEXP_TEST, NATIVE_REGEXP_EXEC}
 use std.js.builtins.regexp.{RegExpObj, MatchResult, regexp_exec}
 use std.js.engine.runtime.{NATIVE_NODE_HTTP_RESPONSE_PAUSE, NATIVE_NODE_HTTP_RESPONSE_RESUME, NATIVE_NODE_HTTP_RESPONSE_IS_PAUSED, NATIVE_NODE_HTTP_RESPONSE_DESTROY, NATIVE_NODE_HTTP_RESPONSE_READ, NATIVE_NODE_HTTP_RESPONSE_SET_ENCODING, NATIVE_NODE_HTTP_RESPONSE_PIPE, NATIVE_NODE_HTTP_RESPONSE_UNPIPE, NATIVE_NODE_HTTP_RESPONSE_ITERATOR_NEXT}
@@ -31,7 +34,10 @@ use std.js.node.os_module.{os_platform, os_arch, os_type, os_release, os_homedir
 use std.js.node.crypto_module.{crypto_normalize_algorithm, crypto_hash_digest_text}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter, PendingAsyncRequest, PendingPromiseTask, PromiseHandlerRecord, PromiseHandlerRegistration, PendingTimerTask, js_timer_deadline_ms}
 use std.nogc_sync_mut.js.engine.interpreter.{filter_response_headers_for_script, parse_non_negative_i64_text, text_equals_exact, _simple_fetch_state, _simple_fetch_value}
-use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
+use std.nogc_sync_mut.js.wasm.wasm_module.{WASM_EXT_FUNC, WASM_EXT_GLOBAL, WASM_T_I32, WASM_T_I64, WASM_T_F32, WASM_T_F64, wasm_valtype_name}
+use std.nogc_sync_mut.js.wasm.wasm_engine_store.{WasmEngineStore, WasmJsCall, wasm_engine_decode, wasm_engine_link, wasm_import_of_kind, wasm_js_number_to_slot, wasm_slot_to_js_number, wasm_trap_slug}
+use std.nogc_sync_mut.js.wasm.wasm_exec.{WasmInstance, wasm_invoke, wasm_resume, wasm_abort, WASM_STATUS_HOST_CALL, WASM_STATUS_TRAP, WASM_MAX_STEPS}
+use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter, JS_CLOCK_EPOCH_MS}
 use std.nogc_sync_mut.js.engine.interpreter_string_methods.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.jobs.promise_jobs.{JsInterpreter, NATIVE_PROMISE_ALL_SETTLED, NATIVE_PROMISE_ANY}
 
@@ -39,6 +45,26 @@ val JS_TIMER_TASK_LIMIT: i64 = 4096
 val JS_ANIMATION_FRAME_INTERVAL_MS: i64 = 16
 val JS_ASYNC_REQUEST_LIMIT: i64 = 1024
 val JS_HOST_EVENT_OP_LIMIT: i64 = 4096
+# Ancestors a script-dispatched event walks before document and window.
+val JS_HOST_EVENT_PATH_LIMIT: i64 = 4096
+
+class JsHostListenerSnapshot:
+    callbacks: [JsValue]
+    captures: [bool]
+    onces: [bool]
+
+fn _js_host_same_callable(left: JsValue, right: JsValue) -> bool:
+    match left:
+        JsValue.Function(left_id):
+            match right:
+                JsValue.Function(right_id): left_id == right_id
+                _: false
+        _: false
+
+fn _js_host_object_id(value: JsValue) -> i64:
+    match value:
+        JsValue.Object(id): id
+        _: -1
 
 fn _native_js_err_msg(err: JsError) -> text:
     err.message
@@ -46,6 +72,93 @@ fn _native_js_err_msg(err: JsError) -> text:
 fn _native_js_floor(x: f64) -> f64:
     js_math_floor(x)
 
+fn _js_math_arg(args: [JsValue], i: i64) -> f64:
+    if i < args.len(): to_number(args[i]) else: js_nan()
+
+fn _js_math_trunc(x: f64) -> f64:
+    if x != x or x - x != 0.0:
+        return x
+    if x < 0.0: 0.0 - js_math_floor(0.0 - x) else: js_math_floor(x)
+
+fn _js_math_to_int32(x: f64) -> i64:
+    if x != x or x - x != 0.0:
+        return 0
+    val t = _js_math_trunc(x)
+    val two32 = 4294967296.0
+    var m = t - two32 * js_math_floor(t / two32)
+    if m >= 2147483648.0:
+        m = m - two32
+    f64_to_i64(m)
+
+# Math.<name>(args) for a NATIVE_MATH_EXT_* id.
+fn js_math_ext_native(native_id: i64, args: [JsValue]) -> JsValue:
+    val index = NATIVE_MATH_EXT_LAST - native_id
+    val name = if index >= 0 and index < JS_MATH_EXT_NAMES.len(): JS_MATH_EXT_NAMES[index] else: ""
+    val x = _js_math_arg(args, 0)
+    if name == "sign":
+        if x != x: return JsValue.Number(v: x)
+        if x > 0.0: return JsValue.Number(v: 1.0)
+        if x < 0.0: return JsValue.Number(v: -1.0)
+        return JsValue.Number(v: x)
+    if name == "trunc": return JsValue.Number(v: _js_math_trunc(x))
+    if name == "log":
+        if x < 0.0: return JsValue.Number(v: js_nan())
+        if x == 0.0: return JsValue.Number(v: js_neg_infinity())
+        return JsValue.Number(v: math_log(x))
+    if name == "log2":
+        if x < 0.0: return JsValue.Number(v: js_nan())
+        if x == 0.0: return JsValue.Number(v: js_neg_infinity())
+        return JsValue.Number(v: math_log2(x))
+    if name == "log10":
+        if x < 0.0: return JsValue.Number(v: js_nan())
+        if x == 0.0: return JsValue.Number(v: js_neg_infinity())
+        return JsValue.Number(v: math_log10(x))
+    if name == "exp": return JsValue.Number(v: math_exp(x))
+    if name == "sin": return JsValue.Number(v: math_sin(x))
+    if name == "cos": return JsValue.Number(v: math_cos(x))
+    if name == "tan": return JsValue.Number(v: math_tan(x))
+    if name == "asin": return JsValue.Number(v: math_asin(x))
+    if name == "acos": return JsValue.Number(v: math_acos(x))
+    if name == "atan": return JsValue.Number(v: math_atan(x))
+    if name == "atan2": return JsValue.Number(v: math_atan2(x, _js_math_arg(args, 1)))
+    if name == "sinh": return JsValue.Number(v: math_sinh(x))
+    if name == "cosh": return JsValue.Number(v: math_cosh(x))
+    if name == "tanh": return JsValue.Number(v: math_tanh(x))
+    # Extern f64 results are bound to a typed val before arithmetic: the
+    # interim seed JIT miscompiles arithmetic applied directly to them
+    # (doc/08_tracking/bug/js_math_extern_f64_jit_miscompile_2026-12-01.md).
+    if name == "cbrt":
+        val cbrt_abs: f64 = math_cbrt(if x < 0.0: 0.0 - x else: x)
+        return JsValue.Number(v: if x < 0.0: 0.0 - cbrt_abs else: cbrt_abs)
+    if name == "hypot":
+        var sum = 0.0
+        for a in args:
+            val v = to_number(a)
+            sum = sum + v * v
+        return JsValue.Number(v: sum ** 0.5)
+    if name == "expm1":
+        val exp_x: f64 = math_exp(x)
+        return JsValue.Number(v: exp_x - 1.0)
+    if name == "log1p": return JsValue.Number(v: if x <= -1.0: (if x == -1.0: js_neg_infinity() else: js_nan()) else: math_log(1.0 + x))
+    if name == "fround": return JsValue.Number(v: x)
+    if name == "imul":
+        val prod = _js_math_to_int32(x) * _js_math_to_int32(_js_math_arg(args, 1))
+        return JsValue.Number(v: _js_math_to_int32(prod.to_f64()).to_f64())
+    if name == "clz32":
+        var u = _js_math_to_int32(x)
+        if u < 0:
+            return JsValue.Number(v: 0.0)
+        var bits = 32
+        while u > 0:
+            u = u / 2
+            bits = bits - 1
+        return JsValue.Number(v: bits.to_f64())
+    if name == "asinh": return JsValue.Number(v: math_log(x + (x * x + 1.0) ** 0.5))
+    if name == "acosh": return JsValue.Number(v: math_log(x + (x * x - 1.0) ** 0.5))
+    if name == "atanh":
+        val atanh_log: f64 = math_log((1.0 + x) / (1.0 - x))
+        return JsValue.Number(v: 0.5 * atanh_log)
+    JsValue.Number(v: js_nan())
 # Canonical order of non-custom wasm sections (tag 13 sits after memory,
 # data-count 12 before code); 0 for an unknown id.
 fn _wasm_section_rank(section_id: i64) -> i64:
@@ -82,8 +195,7 @@ impl JsInterpreter:
                 "remove", this_val, arg_vals
             )
         if native_id == NATIVE_DOM_EVENT_TARGET_DISPATCH:
-            self.host_event_sync_dispatch_blocked = true
-            return JsValue.Boolean(v: false)
+            return self._native_dom_event_dispatch(this_val, arg_vals)
         if native_id == NATIVE_DOM_EVENT_PREVENT_DEFAULT:
             return self._native_dom_event_control(
                 this_val, "prevent-default"
@@ -112,60 +224,61 @@ impl JsInterpreter:
             return self._native_set_timer(arg_vals, false, "immediate")
         if native_id == NATIVE_CLEAR_IMMEDIATE:
             return self._native_clear_timer(arg_vals, "clearImmediate")
-        if native_id == NATIVE_NODE_TIMER_REF:
-            return self._native_timer_ref(this_val)
-        if native_id == NATIVE_NODE_TIMER_UNREF:
-            return self._native_timer_unref(this_val)
-        if native_id == NATIVE_NODE_TIMER_HAS_REF:
-            return self._native_timer_has_ref(this_val)
-        if native_id == NATIVE_NODE_TIMER_CLOSE:
-            return self._native_timer_close(this_val)
-        if native_id == NATIVE_NODE_TIMER_REFRESH:
-            return self._native_timer_refresh(this_val)
-        if native_id == NATIVE_NODE_TIMER_VALUE_OF:
-            return self._native_timer_value_of(this_val)
-        if native_id == NATIVE_NODE_TIMER_TO_STRING:
-            return self._native_timer_to_string(this_val)
-        if native_id == NATIVE_NODE_HTTP_REQUEST_WRITE:
-            return self._native_node_http_request_write(this_val, arg_vals)
-        if native_id == NATIVE_NODE_HTTP_REQUEST_END:
-            return self._native_node_http_request_end(this_val)
-        if native_id == NATIVE_NODE_HTTP_REQUEST_ABORT:
-            return self._native_node_http_request_abort(this_val)
-        if native_id == NATIVE_NODE_HTTP_REQUEST_DESTROY:
-            return self._native_node_http_request_destroy(this_val)
-        if native_id == NATIVE_NODE_HTTP_RESPONSE_PAUSE:
-            return self._native_node_http_response_pause(this_val)
-        if native_id == NATIVE_NODE_HTTP_RESPONSE_RESUME:
-            return self._native_node_http_response_resume(this_val)
-        if native_id == NATIVE_NODE_HTTP_RESPONSE_IS_PAUSED:
-            return self._native_node_http_response_is_paused(this_val)
-        if native_id == NATIVE_NODE_HTTP_RESPONSE_DESTROY:
-            return self._native_node_http_response_destroy(this_val)
-        if native_id == NATIVE_NODE_HTTP_RESPONSE_READ:
-            return self._native_node_http_response_read(this_val)
-        if native_id == NATIVE_NODE_HTTP_RESPONSE_SET_ENCODING:
-            return self._native_node_http_response_set_encoding(this_val, arg_vals)
-        if native_id == NATIVE_NODE_HTTP_RESPONSE_PIPE:
-            return self._native_node_http_response_pipe(this_val, arg_vals)
-        if native_id == NATIVE_NODE_HTTP_RESPONSE_UNPIPE:
-            return self._native_node_http_response_unpipe(this_val)
-        if native_id == NATIVE_NODE_HTTP_RESPONSE_ITERATOR_NEXT:
-            return self._native_node_http_response_iterator_next(this_val)
-        if native_id == NATIVE_NODE_HTTP_REQUEST_SET_HEADER:
-            return self._native_node_http_request_set_header(this_val, arg_vals)
-        if native_id == NATIVE_NODE_HTTP_REQUEST_GET_HEADER:
-            return self._native_node_http_request_get_header(this_val, arg_vals)
-        if native_id == NATIVE_NODE_HTTP_REQUEST_HAS_HEADER:
-            return self._native_node_http_request_has_header(this_val, arg_vals)
-        if native_id == NATIVE_NODE_HTTP_REQUEST_REMOVE_HEADER:
-            return self._native_node_http_request_remove_header(this_val, arg_vals)
-        if native_id == NATIVE_NODE_HTTP_REQUEST_GET_HEADER_NAMES:
-            return self._native_node_http_request_get_header_names(this_val)
-        if native_id == NATIVE_NODE_HTTP_REQUEST_GET_HEADERS:
-            return self._native_node_http_request_get_headers(this_val)
-        if native_id == NATIVE_NODE_HTTP_REQUEST_FLUSH_HEADERS:
-            return self._native_node_http_request_flush_headers(this_val)
+        if self.node_compat_enabled:
+            if native_id == NATIVE_NODE_TIMER_REF:
+                return self._native_timer_ref(this_val)
+            if native_id == NATIVE_NODE_TIMER_UNREF:
+                return self._native_timer_unref(this_val)
+            if native_id == NATIVE_NODE_TIMER_HAS_REF:
+                return self._native_timer_has_ref(this_val)
+            if native_id == NATIVE_NODE_TIMER_CLOSE:
+                return self._native_timer_close(this_val)
+            if native_id == NATIVE_NODE_TIMER_REFRESH:
+                return self._native_timer_refresh(this_val)
+            if native_id == NATIVE_NODE_TIMER_VALUE_OF:
+                return self._native_timer_value_of(this_val)
+            if native_id == NATIVE_NODE_TIMER_TO_STRING:
+                return self._native_timer_to_string(this_val)
+            if native_id == NATIVE_NODE_HTTP_REQUEST_WRITE:
+                return self._native_node_http_request_write(this_val, arg_vals)
+            if native_id == NATIVE_NODE_HTTP_REQUEST_END:
+                return self._native_node_http_request_end(this_val)
+            if native_id == NATIVE_NODE_HTTP_REQUEST_ABORT:
+                return self._native_node_http_request_abort(this_val)
+            if native_id == NATIVE_NODE_HTTP_REQUEST_DESTROY:
+                return self._native_node_http_request_destroy(this_val)
+            if native_id == NATIVE_NODE_HTTP_RESPONSE_PAUSE:
+                return self._native_node_http_response_pause(this_val)
+            if native_id == NATIVE_NODE_HTTP_RESPONSE_RESUME:
+                return self._native_node_http_response_resume(this_val)
+            if native_id == NATIVE_NODE_HTTP_RESPONSE_IS_PAUSED:
+                return self._native_node_http_response_is_paused(this_val)
+            if native_id == NATIVE_NODE_HTTP_RESPONSE_DESTROY:
+                return self._native_node_http_response_destroy(this_val)
+            if native_id == NATIVE_NODE_HTTP_RESPONSE_READ:
+                return self._native_node_http_response_read(this_val)
+            if native_id == NATIVE_NODE_HTTP_RESPONSE_SET_ENCODING:
+                return self._native_node_http_response_set_encoding(this_val, arg_vals)
+            if native_id == NATIVE_NODE_HTTP_RESPONSE_PIPE:
+                return self._native_node_http_response_pipe(this_val, arg_vals)
+            if native_id == NATIVE_NODE_HTTP_RESPONSE_UNPIPE:
+                return self._native_node_http_response_unpipe(this_val)
+            if native_id == NATIVE_NODE_HTTP_RESPONSE_ITERATOR_NEXT:
+                return self._native_node_http_response_iterator_next(this_val)
+            if native_id == NATIVE_NODE_HTTP_REQUEST_SET_HEADER:
+                return self._native_node_http_request_set_header(this_val, arg_vals)
+            if native_id == NATIVE_NODE_HTTP_REQUEST_GET_HEADER:
+                return self._native_node_http_request_get_header(this_val, arg_vals)
+            if native_id == NATIVE_NODE_HTTP_REQUEST_HAS_HEADER:
+                return self._native_node_http_request_has_header(this_val, arg_vals)
+            if native_id == NATIVE_NODE_HTTP_REQUEST_REMOVE_HEADER:
+                return self._native_node_http_request_remove_header(this_val, arg_vals)
+            if native_id == NATIVE_NODE_HTTP_REQUEST_GET_HEADER_NAMES:
+                return self._native_node_http_request_get_header_names(this_val)
+            if native_id == NATIVE_NODE_HTTP_REQUEST_GET_HEADERS:
+                return self._native_node_http_request_get_headers(this_val)
+            if native_id == NATIVE_NODE_HTTP_REQUEST_FLUSH_HEADERS:
+                return self._native_node_http_request_flush_headers(this_val)
         if native_id == NATIVE_FETCH:
             return self._native_fetch(this_val, arg_vals, env)
         if native_id == NATIVE_PROMISE_THEN:
@@ -366,188 +479,181 @@ impl JsInterpreter:
             return self._native_webassembly_compile_then(this_val, arg_vals)
         if native_id == NATIVE_WEBASSEMBLY_COMPILE_CATCH:
             return self._native_webassembly_compile_catch(this_val, arg_vals)
-        if native_id == NATIVE_NODE_REQUIRE:
-            return self._native_node_require(arg_vals)
-        if native_id == NATIVE_NODE_PATH_JOIN:
-            return js_path_join(arg_vals)
-        if native_id == NATIVE_NODE_PATH_RESOLVE:
-            return path_resolve(arg_vals)
-        if native_id == NATIVE_NODE_PATH_DIRNAME:
-            return path_dirname(arg_vals)
-        if native_id == NATIVE_NODE_PATH_BASENAME:
-            return path_basename(arg_vals)
-        if native_id == NATIVE_NODE_PATH_EXTNAME:
-            return path_extname(arg_vals)
-        if native_id == NATIVE_NODE_PATH_IS_ABSOLUTE:
-            return path_isAbsolute(arg_vals)
-        if native_id == NATIVE_NODE_PATH_NORMALIZE:
-            return path_normalize(arg_vals)
-        if native_id == NATIVE_NODE_BUFFER_BYTE_LENGTH:
-            return buffer_byteLength(arg_vals)
-        if native_id == NATIVE_NODE_BUFFER_FROM:
-            return self._native_node_buffer_from(arg_vals)
-        if native_id == NATIVE_NODE_BUFFER_ALLOC:
-            return self._native_node_buffer_alloc(arg_vals)
-        if native_id == NATIVE_NODE_BUFFER_CONCAT:
-            return self._native_node_buffer_concat(arg_vals)
-        if native_id == NATIVE_NODE_BUFFER_COMPARE:
-            return self._native_node_buffer_compare(arg_vals)
-        if native_id == NATIVE_NODE_BUFFER_EQUALS:
-            return self._native_node_buffer_equals(this_val, arg_vals)
-        if native_id == NATIVE_NODE_BUFFER_SLICE:
-            return self._native_node_buffer_slice(this_val, arg_vals)
-        if native_id == NATIVE_NODE_BUFFER_SUBARRAY:
-            return self._native_node_buffer_slice(this_val, arg_vals)
-        if native_id == NATIVE_NODE_BUFFER_READ_UINT8:
-            return self._native_node_buffer_read_uint8(this_val, arg_vals)
-        if native_id == NATIVE_NODE_BUFFER_READ_UINT16_LE:
-            return self._native_node_buffer_read_uint16_le(this_val, arg_vals)
-        if native_id == NATIVE_NODE_BUFFER_READ_UINT16_BE:
-            return self._native_node_buffer_read_uint16_be(this_val, arg_vals)
-        if native_id == NATIVE_NODE_BUFFER_READ_UINT32_LE:
-            return self._native_node_buffer_read_uint32_le(this_val, arg_vals)
-        if native_id == NATIVE_NODE_BUFFER_READ_UINT32_BE:
-            return self._native_node_buffer_read_uint32_be(this_val, arg_vals)
-        if native_id == NATIVE_NODE_BUFFER_WRITE_UINT8:
-            return self._native_node_buffer_write_uint8(this_val, arg_vals)
-        if native_id == NATIVE_NODE_BUFFER_WRITE_UINT16_LE:
-            return self._native_node_buffer_write_uint16_le(this_val, arg_vals)
-        if native_id == NATIVE_NODE_BUFFER_WRITE_UINT16_BE:
-            return self._native_node_buffer_write_uint16_be(this_val, arg_vals)
-        if native_id == NATIVE_NODE_BUFFER_WRITE_UINT32_LE:
-            return self._native_node_buffer_write_uint32_le(this_val, arg_vals)
-        if native_id == NATIVE_NODE_BUFFER_WRITE_UINT32_BE:
-            return self._native_node_buffer_write_uint32_be(this_val, arg_vals)
-        if native_id == NATIVE_NODE_BUFFER_IS_BUFFER:
-            return self._native_node_buffer_is_buffer(arg_vals)
-        if native_id == NATIVE_NODE_BUFFER_TO_STRING:
-            return self._native_node_buffer_to_string(this_val, arg_vals)
-        if native_id == NATIVE_NODE_CRYPTO_CREATE_HASH:
-            return self._native_node_crypto_create_hash(arg_vals)
-        if native_id == NATIVE_NODE_CRYPTO_HASH_UPDATE:
-            return self._native_node_crypto_hash_update(this_val, arg_vals)
-        if native_id == NATIVE_NODE_CRYPTO_HASH_DIGEST:
-            return self._native_node_crypto_hash_digest(this_val, arg_vals)
-        if native_id == NATIVE_NODE_CRYPTO_RANDOM_BYTES:
-            return self._native_node_crypto_random_bytes(arg_vals)
-        if native_id == NATIVE_NODE_EVENT_EMITTER_CONSTRUCTOR:
-            return self._native_node_event_emitter(arg_vals)
-        if native_id == NATIVE_NODE_EVENT_EMITTER_ON:
-            return self._native_node_event_emitter_on(this_val, arg_vals, false)
-        if native_id == NATIVE_NODE_EVENT_EMITTER_ONCE:
-            return self._native_node_event_emitter_on(this_val, arg_vals, true)
-        if native_id == NATIVE_NODE_EVENT_EMITTER_EMIT:
-            return self._native_node_event_emitter_emit(this_val, arg_vals)
-        if native_id == NATIVE_NODE_EVENT_EMITTER_LISTENER_COUNT:
-            return self._native_node_event_emitter_listener_count(this_val, arg_vals)
-        if native_id == NATIVE_NODE_EVENT_EMITTER_LISTENERS:
-            return self._native_node_event_emitter_listeners(this_val, arg_vals)
-        if native_id == NATIVE_NODE_EVENT_EMITTER_REMOVE_ALL_LISTENERS:
-            return self._native_node_event_emitter_remove_all_listeners(this_val, arg_vals)
-        if native_id == NATIVE_NODE_EVENT_EMITTER_REMOVE_LISTENER:
-            return self._native_node_event_emitter_remove_listener(this_val, arg_vals)
-        if native_id == NATIVE_NODE_CHILD_PROCESS_SPAWN:
-            return self._native_node_child_process_spawn_result(arg_vals)
-        if native_id == NATIVE_NODE_FS_READ_FILE_SYNC:
-            return self._native_node_fs_result("readFileSync", this_val, arg_vals)
-        if native_id == NATIVE_NODE_FS_WRITE_FILE_SYNC:
-            return self._native_node_fs_result("writeFileSync", this_val, arg_vals)
-        if native_id == NATIVE_NODE_FS_EXISTS_SYNC:
-            return self._native_node_fs_result("existsSync", this_val, arg_vals)
-        if native_id == NATIVE_NODE_FS_STAT_SYNC:
-            return self._native_node_fs_result("statSync", this_val, arg_vals)
-        if native_id == NATIVE_NODE_FS_PROMISES_READ_FILE:
-            return self._native_node_fs_result("promises.readFile", this_val, arg_vals)
-        if native_id == NATIVE_NODE_FS_PROMISES_WRITE_FILE:
-            return self._native_node_fs_result("promises.writeFile", this_val, arg_vals)
-        if native_id == NATIVE_NODE_FS_READDIR_SYNC:
-            return self._native_node_fs_readdir_result(this_val, arg_vals)
-        if native_id == NATIVE_NODE_FS_MKDIR_SYNC:
-            return self._native_node_fs_mkdir_result(this_val, arg_vals)
-        if native_id == NATIVE_NODE_NET_SOCKET:
-            return self._native_node_network_denied("net.Socket", "tcp", arg_vals)
-        if native_id == NATIVE_NODE_NET_CREATE_CONNECTION:
-            return self._native_node_network_result("net.createConnection", "tcp", arg_vals)
-        if native_id == NATIVE_NODE_HTTP_REQUEST:
-            return self._native_node_network_result("http.request", "http", arg_vals)
-        if native_id == NATIVE_NODE_HTTPS_REQUEST:
-            return self._native_node_network_result("https.request", "https", arg_vals)
-        if native_id == NATIVE_NODE_HTTP_GET:
-            return self._native_node_http_get_result("http.get", "http", arg_vals)
-        if native_id == NATIVE_NODE_HTTPS_GET:
-            return self._native_node_http_get_result("https.get", "https", arg_vals)
-        if native_id == NATIVE_NODE_HTTP_CREATE_SERVER:
-            return self._native_node_http_create_server(arg_vals)
-        if native_id == NATIVE_NODE_HTTP_SERVER_LISTEN:
-            return self._native_node_http_server_denied_method(this_val, "listen", arg_vals)
-        if native_id == NATIVE_NODE_HTTP_SERVER_CLOSE:
-            return self._native_node_http_server_denied_method(this_val, "close", arg_vals)
-        if native_id == NATIVE_NODE_READLINE_CREATE_INTERFACE:
-            return self._native_node_readline_create_interface(arg_vals)
-        if native_id == NATIVE_NODE_READLINE_QUESTION:
-            return self._native_node_readline_method(this_val, "question", arg_vals)
-        if native_id == NATIVE_NODE_READLINE_CLOSE:
-            return self._native_node_readline_method(this_val, "close", arg_vals)
-        if native_id == NATIVE_NODE_STREAM_READABLE_FROM:
-            return self._native_node_stream_readable_from(arg_vals)
-        if native_id == NATIVE_NODE_STREAM_READABLE_READ:
-            return self._native_node_stream_readable_read(this_val)
-        if native_id == NATIVE_NODE_STREAM_READABLE_PIPE:
-            return self._native_node_stream_readable_pipe(this_val, arg_vals)
-        if native_id == NATIVE_NODE_STREAM_READABLE_PAUSE:
-            return self._native_node_stream_readable_pause(this_val)
-        if native_id == NATIVE_NODE_STREAM_READABLE_RESUME:
-            return self._native_node_stream_readable_resume(this_val)
-        if native_id == NATIVE_NODE_STREAM_READABLE_IS_PAUSED:
-            return self._native_node_stream_readable_is_paused(this_val)
-        if native_id == NATIVE_NODE_STREAM_READABLE_UNPIPE:
-            return self._native_node_stream_readable_unpipe(this_val)
-        if native_id == NATIVE_NODE_STREAM_READABLE_DESTROY:
-            return self._native_node_stream_readable_destroy(this_val)
-        if native_id == NATIVE_NODE_STREAM_READABLE_ASYNC_ITERATOR:
-            return self._native_node_stream_readable_async_iterator(this_val)
-        if native_id == NATIVE_NODE_STREAM_ITERATOR_NEXT:
-            return self._native_node_stream_iterator_next(this_val)
-        if native_id == NATIVE_NODE_STREAM_WRITABLE:
-            return self._native_node_stream_writable(arg_vals)
-        if native_id == NATIVE_NODE_STREAM_WRITABLE_WRITE:
-            return self._native_node_stream_writable_write(this_val, arg_vals)
-        if native_id == NATIVE_NODE_STREAM_WRITABLE_END:
-            return self._native_node_stream_writable_end(this_val)
-        if native_id == NATIVE_NODE_STREAM_WRITABLE_DESTROY:
-            return self._native_node_stream_writable_destroy(this_val)
-        if native_id == NATIVE_NODE_STREAM_WRITABLE_CORK:
-            return self._native_node_stream_writable_cork(this_val)
-        if native_id == NATIVE_NODE_STREAM_WRITABLE_UNCORK:
-            return self._native_node_stream_writable_uncork(this_val)
-        if native_id == NATIVE_NODE_PROCESS_CWD:
-            # Capability gate: page script must not see the host cwd.
-            if not self.node_compat_enabled:
-                return JsValue.Undefined
-            return process_cwd(arg_vals)
-        if native_id == NATIVE_NODE_PROCESS_NEXT_TICK:
-            if not self.node_compat_enabled:
-                return JsValue.Undefined
-            return self._native_node_process_next_tick(arg_vals)
-        if native_id == NATIVE_NODE_PROCESS_EXIT:
-            # Capability gate: page script must never terminate the host.
-            if not self.node_compat_enabled:
-                return JsValue.Undefined
-            return process_exit(arg_vals)
-        if native_id == NATIVE_NODE_OS_PLATFORM:
-            return os_platform(arg_vals)
-        if native_id == NATIVE_NODE_OS_ARCH:
-            return os_arch(arg_vals)
-        if native_id == NATIVE_NODE_OS_TYPE:
-            return os_type(arg_vals)
-        if native_id == NATIVE_NODE_OS_RELEASE:
-            return os_release(arg_vals)
-        if native_id == NATIVE_NODE_OS_HOMEDIR:
-            return os_homedir(arg_vals)
-        if native_id == NATIVE_NODE_OS_TMPDIR:
-            return os_tmpdir(arg_vals)
-        if native_id == NATIVE_NODE_OS_ENDIANNESS:
-            return os_endianness(arg_vals)
+        if self.node_compat_enabled:
+            if native_id == NATIVE_NODE_REQUIRE:
+                return self._native_node_require(arg_vals)
+            if native_id == NATIVE_NODE_PATH_JOIN:
+                return js_path_join(arg_vals)
+            if native_id == NATIVE_NODE_PATH_RESOLVE:
+                return path_resolve(arg_vals)
+            if native_id == NATIVE_NODE_PATH_DIRNAME:
+                return path_dirname(arg_vals)
+            if native_id == NATIVE_NODE_PATH_BASENAME:
+                return path_basename(arg_vals)
+            if native_id == NATIVE_NODE_PATH_EXTNAME:
+                return path_extname(arg_vals)
+            if native_id == NATIVE_NODE_PATH_IS_ABSOLUTE:
+                return path_isAbsolute(arg_vals)
+            if native_id == NATIVE_NODE_PATH_NORMALIZE:
+                return path_normalize(arg_vals)
+            if native_id == NATIVE_NODE_BUFFER_BYTE_LENGTH:
+                return buffer_byteLength(arg_vals)
+            if native_id == NATIVE_NODE_BUFFER_FROM:
+                return self._native_node_buffer_from(arg_vals)
+            if native_id == NATIVE_NODE_BUFFER_ALLOC:
+                return self._native_node_buffer_alloc(arg_vals)
+            if native_id == NATIVE_NODE_BUFFER_CONCAT:
+                return self._native_node_buffer_concat(arg_vals)
+            if native_id == NATIVE_NODE_BUFFER_COMPARE:
+                return self._native_node_buffer_compare(arg_vals)
+            if native_id == NATIVE_NODE_BUFFER_EQUALS:
+                return self._native_node_buffer_equals(this_val, arg_vals)
+            if native_id == NATIVE_NODE_BUFFER_SLICE:
+                return self._native_node_buffer_slice(this_val, arg_vals)
+            if native_id == NATIVE_NODE_BUFFER_SUBARRAY:
+                return self._native_node_buffer_slice(this_val, arg_vals)
+            if native_id == NATIVE_NODE_BUFFER_READ_UINT8:
+                return self._native_node_buffer_read_uint8(this_val, arg_vals)
+            if native_id == NATIVE_NODE_BUFFER_READ_UINT16_LE:
+                return self._native_node_buffer_read_uint16_le(this_val, arg_vals)
+            if native_id == NATIVE_NODE_BUFFER_READ_UINT16_BE:
+                return self._native_node_buffer_read_uint16_be(this_val, arg_vals)
+            if native_id == NATIVE_NODE_BUFFER_READ_UINT32_LE:
+                return self._native_node_buffer_read_uint32_le(this_val, arg_vals)
+            if native_id == NATIVE_NODE_BUFFER_READ_UINT32_BE:
+                return self._native_node_buffer_read_uint32_be(this_val, arg_vals)
+            if native_id == NATIVE_NODE_BUFFER_WRITE_UINT8:
+                return self._native_node_buffer_write_uint8(this_val, arg_vals)
+            if native_id == NATIVE_NODE_BUFFER_WRITE_UINT16_LE:
+                return self._native_node_buffer_write_uint16_le(this_val, arg_vals)
+            if native_id == NATIVE_NODE_BUFFER_WRITE_UINT16_BE:
+                return self._native_node_buffer_write_uint16_be(this_val, arg_vals)
+            if native_id == NATIVE_NODE_BUFFER_WRITE_UINT32_LE:
+                return self._native_node_buffer_write_uint32_le(this_val, arg_vals)
+            if native_id == NATIVE_NODE_BUFFER_WRITE_UINT32_BE:
+                return self._native_node_buffer_write_uint32_be(this_val, arg_vals)
+            if native_id == NATIVE_NODE_BUFFER_IS_BUFFER:
+                return self._native_node_buffer_is_buffer(arg_vals)
+            if native_id == NATIVE_NODE_BUFFER_TO_STRING:
+                return self._native_node_buffer_to_string(this_val, arg_vals)
+            if native_id == NATIVE_NODE_CRYPTO_CREATE_HASH:
+                return self._native_node_crypto_create_hash(arg_vals)
+            if native_id == NATIVE_NODE_CRYPTO_HASH_UPDATE:
+                return self._native_node_crypto_hash_update(this_val, arg_vals)
+            if native_id == NATIVE_NODE_CRYPTO_HASH_DIGEST:
+                return self._native_node_crypto_hash_digest(this_val, arg_vals)
+            if native_id == NATIVE_NODE_CRYPTO_RANDOM_BYTES:
+                return self._native_node_crypto_random_bytes(arg_vals)
+            if native_id == NATIVE_NODE_EVENT_EMITTER_CONSTRUCTOR:
+                return self._native_node_event_emitter(arg_vals)
+            if native_id == NATIVE_NODE_EVENT_EMITTER_ON:
+                return self._native_node_event_emitter_on(this_val, arg_vals, false)
+            if native_id == NATIVE_NODE_EVENT_EMITTER_ONCE:
+                return self._native_node_event_emitter_on(this_val, arg_vals, true)
+            if native_id == NATIVE_NODE_EVENT_EMITTER_EMIT:
+                return self._native_node_event_emitter_emit(this_val, arg_vals)
+            if native_id == NATIVE_NODE_EVENT_EMITTER_LISTENER_COUNT:
+                return self._native_node_event_emitter_listener_count(this_val, arg_vals)
+            if native_id == NATIVE_NODE_EVENT_EMITTER_LISTENERS:
+                return self._native_node_event_emitter_listeners(this_val, arg_vals)
+            if native_id == NATIVE_NODE_EVENT_EMITTER_REMOVE_ALL_LISTENERS:
+                return self._native_node_event_emitter_remove_all_listeners(this_val, arg_vals)
+            if native_id == NATIVE_NODE_EVENT_EMITTER_REMOVE_LISTENER:
+                return self._native_node_event_emitter_remove_listener(this_val, arg_vals)
+            if native_id == NATIVE_NODE_CHILD_PROCESS_SPAWN:
+                return self._native_node_child_process_spawn_result(arg_vals)
+            if native_id == NATIVE_NODE_FS_READ_FILE_SYNC:
+                return self._native_node_fs_result("readFileSync", this_val, arg_vals)
+            if native_id == NATIVE_NODE_FS_WRITE_FILE_SYNC:
+                return self._native_node_fs_result("writeFileSync", this_val, arg_vals)
+            if native_id == NATIVE_NODE_FS_EXISTS_SYNC:
+                return self._native_node_fs_result("existsSync", this_val, arg_vals)
+            if native_id == NATIVE_NODE_FS_STAT_SYNC:
+                return self._native_node_fs_result("statSync", this_val, arg_vals)
+            if native_id == NATIVE_NODE_FS_PROMISES_READ_FILE:
+                return self._native_node_fs_result("promises.readFile", this_val, arg_vals)
+            if native_id == NATIVE_NODE_FS_PROMISES_WRITE_FILE:
+                return self._native_node_fs_result("promises.writeFile", this_val, arg_vals)
+            if native_id == NATIVE_NODE_FS_READDIR_SYNC:
+                return self._native_node_fs_readdir_result(this_val, arg_vals)
+            if native_id == NATIVE_NODE_FS_MKDIR_SYNC:
+                return self._native_node_fs_mkdir_result(this_val, arg_vals)
+            if native_id == NATIVE_NODE_NET_SOCKET:
+                return self._native_node_network_denied("net.Socket", "tcp", arg_vals)
+            if native_id == NATIVE_NODE_NET_CREATE_CONNECTION:
+                return self._native_node_network_result("net.createConnection", "tcp", arg_vals)
+            if native_id == NATIVE_NODE_HTTP_REQUEST:
+                return self._native_node_network_result("http.request", "http", arg_vals)
+            if native_id == NATIVE_NODE_HTTPS_REQUEST:
+                return self._native_node_network_result("https.request", "https", arg_vals)
+            if native_id == NATIVE_NODE_HTTP_GET:
+                return self._native_node_http_get_result("http.get", "http", arg_vals)
+            if native_id == NATIVE_NODE_HTTPS_GET:
+                return self._native_node_http_get_result("https.get", "https", arg_vals)
+            if native_id == NATIVE_NODE_HTTP_CREATE_SERVER:
+                return self._native_node_http_create_server(arg_vals)
+            if native_id == NATIVE_NODE_HTTP_SERVER_LISTEN:
+                return self._native_node_http_server_denied_method(this_val, "listen", arg_vals)
+            if native_id == NATIVE_NODE_HTTP_SERVER_CLOSE:
+                return self._native_node_http_server_denied_method(this_val, "close", arg_vals)
+            if native_id == NATIVE_NODE_READLINE_CREATE_INTERFACE:
+                return self._native_node_readline_create_interface(arg_vals)
+            if native_id == NATIVE_NODE_READLINE_QUESTION:
+                return self._native_node_readline_method(this_val, "question", arg_vals)
+            if native_id == NATIVE_NODE_READLINE_CLOSE:
+                return self._native_node_readline_method(this_val, "close", arg_vals)
+            if native_id == NATIVE_NODE_STREAM_READABLE_FROM:
+                return self._native_node_stream_readable_from(arg_vals)
+            if native_id == NATIVE_NODE_STREAM_READABLE_READ:
+                return self._native_node_stream_readable_read(this_val)
+            if native_id == NATIVE_NODE_STREAM_READABLE_PIPE:
+                return self._native_node_stream_readable_pipe(this_val, arg_vals)
+            if native_id == NATIVE_NODE_STREAM_READABLE_PAUSE:
+                return self._native_node_stream_readable_pause(this_val)
+            if native_id == NATIVE_NODE_STREAM_READABLE_RESUME:
+                return self._native_node_stream_readable_resume(this_val)
+            if native_id == NATIVE_NODE_STREAM_READABLE_IS_PAUSED:
+                return self._native_node_stream_readable_is_paused(this_val)
+            if native_id == NATIVE_NODE_STREAM_READABLE_UNPIPE:
+                return self._native_node_stream_readable_unpipe(this_val)
+            if native_id == NATIVE_NODE_STREAM_READABLE_DESTROY:
+                return self._native_node_stream_readable_destroy(this_val)
+            if native_id == NATIVE_NODE_STREAM_READABLE_ASYNC_ITERATOR:
+                return self._native_node_stream_readable_async_iterator(this_val)
+            if native_id == NATIVE_NODE_STREAM_ITERATOR_NEXT:
+                return self._native_node_stream_iterator_next(this_val)
+            if native_id == NATIVE_NODE_STREAM_WRITABLE:
+                return self._native_node_stream_writable(arg_vals)
+            if native_id == NATIVE_NODE_STREAM_WRITABLE_WRITE:
+                return self._native_node_stream_writable_write(this_val, arg_vals)
+            if native_id == NATIVE_NODE_STREAM_WRITABLE_END:
+                return self._native_node_stream_writable_end(this_val)
+            if native_id == NATIVE_NODE_STREAM_WRITABLE_DESTROY:
+                return self._native_node_stream_writable_destroy(this_val)
+            if native_id == NATIVE_NODE_STREAM_WRITABLE_CORK:
+                return self._native_node_stream_writable_cork(this_val)
+            if native_id == NATIVE_NODE_STREAM_WRITABLE_UNCORK:
+                return self._native_node_stream_writable_uncork(this_val)
+            if native_id == NATIVE_NODE_PROCESS_CWD:
+                return process_cwd(arg_vals)
+            if native_id == NATIVE_NODE_PROCESS_NEXT_TICK:
+                return self._native_node_process_next_tick(arg_vals)
+            if native_id == NATIVE_NODE_PROCESS_EXIT:
+                return process_exit(arg_vals)
+            if native_id == NATIVE_NODE_OS_PLATFORM:
+                return os_platform(arg_vals)
+            if native_id == NATIVE_NODE_OS_ARCH:
+                return os_arch(arg_vals)
+            if native_id == NATIVE_NODE_OS_TYPE:
+                return os_type(arg_vals)
+            if native_id == NATIVE_NODE_OS_RELEASE:
+                return os_release(arg_vals)
+            if native_id == NATIVE_NODE_OS_HOMEDIR:
+                return os_homedir(arg_vals)
+            if native_id == NATIVE_NODE_OS_TMPDIR:
+                return os_tmpdir(arg_vals)
+            if native_id == NATIVE_NODE_OS_ENDIANNESS:
+                return os_endianness(arg_vals)
         if native_id == NATIVE_STRING_CONSTRUCTOR:
             if arg_vals.len() > 0:
                 return JsValue.String(v: self.js_value_text(arg_vals[0]))
@@ -563,6 +669,10 @@ impl JsInterpreter:
         self._dispatch_basic_native(native_id, arg_vals)
 
     me _dispatch_basic_native(fn_id: i64, args: [JsValue]) -> JsValue:
+        if fn_id >= NATIVE_MATH_EXT_FIRST and fn_id <= NATIVE_MATH_EXT_LAST:
+            return js_math_ext_native(fn_id, args)
+        if fn_id == NATIVE_CLOCK_NOW:
+            return JsValue.Number(v: (JS_CLOCK_EPOCH_MS + self.timer_current_time_ms).to_f64())
         if fn_id == NATIVE_CONSOLE_LOG:
             self.logger.info(_native_join_args(args))
             return JsValue.Undefined
@@ -699,13 +809,275 @@ impl JsInterpreter:
                     )
                 _:
                     pass_dn
+        self.queue_host_listener_op(
+            operation, target_id, event_type, callback, capture, once
+        )
+        JsValue.Undefined
+
+    # Queue a listener registration change for the host table. Internal
+    # removals (a `once` listener retiring) bypass the queue bound so a
+    # retired listener can never run twice.
+    me queue_host_listener_op(
+        operation: text, target_id: i64, event_type: text,
+        callback: JsValue, capture: bool, once: bool
+    ):
         self.pending_host_event_ops.push(operation)
         self.pending_host_event_target_ids.push(target_id)
         self.pending_host_event_types.push(event_type)
         self.pending_host_event_callbacks.push(callback)
         self.pending_host_event_captures.push(capture)
         self.pending_host_event_once_flags.push(once)
-        JsValue.Undefined
+
+    # Listeners of node_id for event_type, in host-table order: the host
+    # table view with the pending registrations replayed over it.
+    fn _host_listener_snapshot(
+        node_id: i64, event_type: text
+    ) -> JsHostListenerSnapshot:
+        var callbacks: [JsValue] = []
+        var captures: [bool] = []
+        var onces: [bool] = []
+        var i = 0
+        while i < self.host_listener_view_target_ids.len():
+            if (
+                self.host_listener_view_target_ids[i] == node_id and
+                self.host_listener_view_types[i] == event_type
+            ):
+                callbacks.push(self.host_listener_view_callbacks[i])
+                captures.push(self.host_listener_view_captures[i])
+                onces.push(self.host_listener_view_onces[i])
+            i = i + 1
+        var op_index = 0
+        while op_index < self.pending_host_event_ops.len():
+            if (
+                self.pending_host_event_target_ids[op_index] == node_id and
+                self.pending_host_event_types[op_index] == event_type
+            ):
+                val callback = self.pending_host_event_callbacks[op_index]
+                val capture = self.pending_host_event_captures[op_index]
+                var found = -1
+                var j = 0
+                while j < callbacks.len():
+                    if (
+                        captures[j] == capture and
+                        _js_host_same_callable(callbacks[j], callback)
+                    ):
+                        found = j
+                    j = j + 1
+                if self.pending_host_event_ops[op_index] == "add":
+                    if found < 0:
+                        callbacks.push(callback)
+                        captures.push(capture)
+                        onces.push(self.pending_host_event_once_flags[op_index])
+                elif found >= 0:
+                    var next_callbacks: [JsValue] = []
+                    var next_captures: [bool] = []
+                    var next_onces: [bool] = []
+                    var k = 0
+                    while k < callbacks.len():
+                        if k != found:
+                            next_callbacks.push(callbacks[k])
+                            next_captures.push(captures[k])
+                            next_onces.push(onces[k])
+                        k = k + 1
+                    callbacks = next_callbacks
+                    captures = next_captures
+                    onces = next_onces
+            op_index = op_index + 1
+        JsHostListenerSnapshot(
+            callbacks: callbacks, captures: captures, onces: onces
+        )
+
+    # True when a pending removal queued at or after `mark` names this
+    # listener: it was removed while the event was being dispatched.
+    fn _host_listener_removed_since(
+        mark: i64, node_id: i64, event_type: text, callback: JsValue,
+        capture: bool
+    ) -> bool:
+        var op_index = mark
+        while op_index < self.pending_host_event_ops.len():
+            if (
+                self.pending_host_event_ops[op_index] == "remove" and
+                self.pending_host_event_target_ids[op_index] == node_id and
+                self.pending_host_event_types[op_index] == event_type and
+                self.pending_host_event_captures[op_index] == capture and
+                _js_host_same_callable(
+                    self.pending_host_event_callbacks[op_index], callback
+                )
+            ):
+                return true
+            op_index = op_index + 1
+        false
+
+    # Invoke node_id's listeners for one phase. Returns false once
+    # stopImmediatePropagation (or an aborting watchdog) ends the dispatch.
+    me _host_invoke_listeners(
+        node_id: i64, event_id: i64, event_type: text, phase: i64,
+        capture_pass: bool
+    ) -> bool:
+        if to_boolean(self.get_object_property(event_id, "propagationStopped")):
+            return true
+        val snapshot = self._host_listener_snapshot(node_id, event_type)
+        val mark = self.pending_host_event_ops.len()
+        self.set_object_property(
+            event_id, "currentTarget", JsValue.Object(id: node_id)
+        )
+        self.set_object_property(
+            event_id, "eventPhase", JsValue.Number(v: phase.to_f64())
+        )
+        var i = 0
+        while i < snapshot.callbacks.len():
+            val callback = snapshot.callbacks[i]
+            val capture = snapshot.captures[i]
+            if (phase == 2 or capture == capture_pass) and not self._host_listener_removed_since(
+                mark, node_id, event_type, callback, capture
+            ):
+                if snapshot.onces[i]:
+                    self.queue_host_listener_op(
+                        "remove", node_id, event_type, callback, capture,
+                        false
+                    )
+                if val JsValue.Function(fn_id) = callback:
+                    # A nested dispatch may have moved these; each listener
+                    # sees its own phase, like Chrome.
+                    self.set_object_property(
+                        event_id, "currentTarget", JsValue.Object(id: node_id)
+                    )
+                    self.set_object_property(
+                        event_id, "eventPhase",
+                        JsValue.Number(v: phase.to_f64())
+                    )
+                    val saved_stack_len = self.call_stack.len()
+                    val saved_nesting = self.js_nesting
+                    val saved_return = self.control_return
+                    val saved_break = self.control_break
+                    val saved_continue = self.control_continue
+                    val invoked = self._invoke_function_with_this(
+                        fn_id, [JsValue.Object(id: event_id)],
+                        self.global_env, JsValue.Object(id: node_id)
+                    )
+                    while self.call_stack.len() > saved_stack_len:
+                        self.call_stack.pop()
+                    self.js_nesting = saved_nesting
+                    self.control_return = saved_return
+                    self.control_break = saved_break
+                    self.control_continue = saved_continue
+                    if self.execution_limit_hit:
+                        return false
+                    if self.control_thrown or invoked.is_err():
+                        # Chrome reports a listener exception and keeps
+                        # dispatching; it never reaches dispatchEvent's caller.
+                        self.logger.warn(
+                            "Uncaught exception in event listener: " +
+                            js_to_string(self.thrown_value)
+                        )
+                        self.control_thrown = false
+                        self.thrown_value = JsValue.Undefined
+                if to_boolean(self.get_object_property(
+                    event_id, "immediatePropagationStopped"
+                )):
+                    return false
+            i = i + 1
+        true
+
+    # EventTarget.dispatchEvent from script: capture -> target -> bubble over
+    # the parentNode chain (then document and window for a connected node),
+    # walking the single host listener table. Returns !defaultPrevented.
+    me _native_dom_event_dispatch(
+        this_val: JsValue, arg_vals: [JsValue]
+    ) -> JsValue:
+        val target_id = match this_val:
+            JsValue.Object(id): id
+            JsValue.Array(id): id
+            _: -1
+        var event_id: i64 = -1
+        if arg_vals.len() > 0:
+            if val JsValue.Object(id) = arg_vals[0]:
+                event_id = id
+        if target_id < 0 or event_id < 0:
+            # Chrome throws TypeError for a non-Event argument; this engine
+            # stays lenient (no dispatch, false), as it was before script
+            # dispatch existed, so non-browser hosts keep their contract
+            # (script_dom_bridge_spec dispatches a bare type string).
+            return JsValue.Boolean(v: false)
+        for active_id in self.host_event_dispatching_ids:
+            if active_id == event_id:
+                self.thrown_value = JsValue.String(
+                    v: "InvalidStateError: Failed to execute 'dispatchEvent' " +
+                    "on 'EventTarget': The event is already being dispatched."
+                )
+                self.control_thrown = true
+                return JsValue.Undefined
+        val event_type = js_to_string(
+            self.get_object_property(event_id, "type")
+        ).trim().lower()
+        var window_id: i64 = -1
+        var document_id: i64 = -1
+        if val Some(window_value) = self.lookup_global_value("window"):
+            window_id = _js_host_object_id(window_value)
+        if val Some(document_value) = self.lookup_global_value("document"):
+            document_id = _js_host_object_id(document_value)
+        var path: [i64] = [target_id]
+        if target_id != window_id:
+            var current = target_id
+            var depth = 0
+            while depth < JS_HOST_EVENT_PATH_LIMIT and current != document_id:
+                match self.get_object_property(current, "parentNode"):
+                    JsValue.Object(parent_id):
+                        if parent_id == current:
+                            break
+                        path.push(parent_id)
+                        current = parent_id
+                    _:
+                        break
+                depth = depth + 1
+            if current != document_id and document_id >= 0:
+                if val JsValue.Object(root_id) = self.get_object_property(
+                    document_id, "documentElement"
+                ):
+                    if current == root_id:
+                        path.push(document_id)
+                        current = document_id
+            if current == document_id and window_id >= 0:
+                path.push(window_id)
+        self.set_object_property(event_id, "target", JsValue.Object(id: target_id))
+        self.set_object_property(event_id, "isTrusted", JsValue.Boolean(v: false))
+        self.host_event_dispatching_ids.push(event_id)
+        val bubbles = to_boolean(self.get_object_property(event_id, "bubbles"))
+        var running = true
+        var index = path.len() - 1
+        while running and index > 0:
+            running = self._host_invoke_listeners(
+                path[index], event_id, event_type, 1, true
+            )
+            index = index - 1
+        if running:
+            running = self._host_invoke_listeners(
+                target_id, event_id, event_type, 2, false
+            )
+        if bubbles:
+            index = 1
+            while running and index < path.len():
+                running = self._host_invoke_listeners(
+                    path[index], event_id, event_type, 3, false
+                )
+                index = index + 1
+        val dispatching_len = self.host_event_dispatching_ids.len()
+        if (
+            dispatching_len > 0 and
+            self.host_event_dispatching_ids[dispatching_len - 1] == event_id
+        ):
+            self.host_event_dispatching_ids.pop()
+        self.set_object_property(event_id, "eventPhase", JsValue.Number(v: 0.0))
+        self.set_object_property(event_id, "currentTarget", JsValue.Null)
+        self.set_object_property(
+            event_id, "propagationStopped", JsValue.Boolean(v: false)
+        )
+        self.set_object_property(
+            event_id, "immediatePropagationStopped", JsValue.Boolean(v: false)
+        )
+        JsValue.Boolean(v: not to_boolean(
+            self.get_object_property(event_id, "defaultPrevented")
+        ))
 
     me _native_dom_event_control(
         this_val: JsValue, operation: text
@@ -5227,6 +5599,8 @@ impl JsInterpreter:
         match self.get_object_property(module_id, "importCount"):
             JsValue.Number(v): import_count = f64_to_i64(v)
             _: pass_dn
+        if import_count > 1:
+            return self._native_webassembly_engine_imports_satisfied(module_id, imports_value)
         if import_count != 1:
             return false
         var import_kind = ""
@@ -5235,6 +5609,8 @@ impl JsInterpreter:
         match self.get_object_property(module_id, "firstImportKind"):
             JsValue.String(v): import_kind = v
             _: pass_dn
+        if import_kind == "global":
+            return self._native_webassembly_engine_imports_satisfied(module_id, imports_value)
         match self.get_object_property(module_id, "firstImportModuleName"):
             JsValue.String(v): module_name = v
             _: pass_dn
@@ -5274,6 +5650,176 @@ impl JsInterpreter:
                 return JsValue.Function(id: fn_id)
         JsValue.Undefined
 
+    # Raw import lookup for (module_name, field_name) on imports_value.
+    me _native_webassembly_bound_import_raw(imports_value: JsValue, module_name: text, field_name: text) -> JsValue:
+        val imports_id = _get_obj_id(imports_value)
+        if imports_id < 0:
+            return JsValue.Undefined
+        val import_module_id = _get_obj_id(self.get_object_property(imports_id, module_name))
+        if import_module_id < 0:
+            return JsValue.Undefined
+        self.get_object_property(import_module_id, field_name)
+
+    # A global import binds a JS number (immutable i32/f32/f64 only) or a
+    # WebAssembly.Global's `value`.
+    me _native_webassembly_bound_import_global(imports_value: JsValue, module_name: text, field_name: text) -> JsValue:
+        val bound = self._native_webassembly_bound_import_raw(imports_value, module_name, field_name)
+        match bound:
+            JsValue.Number(_): return bound
+            _: pass_dn
+        val global_id = _get_obj_id(bound)
+        if global_id >= 0:
+            match self.get_object_property(global_id, "__simple_wasm_global"):
+                JsValue.Boolean(is_g):
+                    if is_g:
+                        match self.get_object_property(global_id, "value"):
+                            JsValue.Number(v): return JsValue.Number(v: v)
+                            _: pass_dn
+                _: pass_dn
+        JsValue.Undefined
+
+    # Validate that the imported JS value matches the declared global type and
+    # mutability (LinkError conditions in the WebAssembly JS API).
+    me _native_webassembly_global_import_matches(imports_value: JsValue, module_name: text, field_name: text, value_type: i64, expected_mutable: bool) -> bool:
+        if value_type == WASM_T_I64:
+            # BigInt is not yet supported in JsValue; a JS Number is a LinkError for i64.
+            return false
+        if value_type != WASM_T_I32 and value_type != WASM_T_F32 and value_type != WASM_T_F64:
+            return false
+        val bound = self._native_webassembly_bound_import_raw(imports_value, module_name, field_name)
+        val global_id = _get_obj_id(bound)
+        if global_id >= 0:
+            var is_wasm_global = false
+            match self.get_object_property(global_id, "__simple_wasm_global"):
+                JsValue.Boolean(v): is_wasm_global = v
+                _: pass_dn
+            if not is_wasm_global:
+                return false
+            var got_type = ""
+            match self.get_object_property(global_id, "valueType"):
+                JsValue.String(v): got_type = v
+                _: pass_dn
+            if got_type != wasm_valtype_name(value_type):
+                return false
+            var got_mut = false
+            match self.get_object_property(global_id, "mutable"):
+                JsValue.Boolean(v): got_mut = v
+                _: pass_dn
+            if got_mut != expected_mutable:
+                return false
+            match self.get_object_property(global_id, "value"):
+                JsValue.Number(_): return true
+                _: return false
+        if expected_mutable:
+            return false
+        match bound:
+            JsValue.Number(_): true
+            _: false
+
+    # Link check for modules with global or multi-imports (decoded by the engine):
+    # every function import must be callable and every global import must match
+    # type and mutability. Table/memory/tag imports are not bridged yet and fail.
+    me _native_webassembly_engine_imports_satisfied(module_id: i64, imports_value: JsValue) -> bool:
+        var hex = ""
+        match self.get_object_property(module_id, "payloadHex"):
+            JsValue.String(v): hex = v
+            _: pass_dn
+        val decoded = wasm_engine_decode(hex)
+        if decoded.trap != "":
+            return false
+        val m = decoded.module
+        var i = 0
+        while i < m.imports.len():
+            val imp = m.imports[i]
+            if imp.kind == WASM_EXT_FUNC:
+                if _get_fn_id(self._native_webassembly_bound_import_function(imports_value, imp.module_name, imp.field_name)) < 0:
+                    return false
+            elif imp.kind == WASM_EXT_GLOBAL:
+                if not self._native_webassembly_global_import_matches(imports_value, imp.module_name, imp.field_name, imp.type_index, imp.global_mutable):
+                    return false
+            else:
+                return false
+            i = i + 1
+        true
+
+    # Capture resolved function import fn_ids and global import values/cells at
+    # instantiation time so post-instantiation mutations of the imports object
+    # do not affect calls.
+    me _native_webassembly_capture_engine_imports(module_id: i64, imports_value: JsValue):
+        if not self._native_webassembly_requires_imports(module_id):
+            self.set_object_property(module_id, "__simple_wasm_captured_imports", JsValue.Boolean(v: false))
+            return
+        var hex = ""
+        match self.get_object_property(module_id, "payloadHex"):
+            JsValue.String(v): hex = v
+            _: pass_dn
+        val decoded = wasm_engine_decode(hex)
+        if decoded.trap != "":
+            self.set_object_property(module_id, "__simple_wasm_captured_imports", JsValue.Boolean(v: false))
+            return
+        val m = decoded.module
+        var fk = 0
+        while fk < m.func_import_count:
+            val fimp = wasm_import_of_kind(m, WASM_EXT_FUNC, fk)
+            val bound_fn = if fimp >= 0: _get_fn_id(self._native_webassembly_bound_import_function(imports_value, m.imports[fimp].module_name, m.imports[fimp].field_name)) else: -1
+            self.set_object_property(module_id, "__simple_wasm_captured_fn_{fk}", JsValue.Number(v: bound_fn.to_f64()))
+            fk = fk + 1
+        var gk = 0
+        while gk < m.global_import_count:
+            val gimp_idx = wasm_import_of_kind(m, WASM_EXT_GLOBAL, gk)
+            var gval = 0.0
+            var gobj_id = -1
+            if gimp_idx >= 0:
+                val gimp = m.imports[gimp_idx]
+                gval = to_number(self._native_webassembly_bound_import_global(imports_value, gimp.module_name, gimp.field_name))
+                if gimp.global_mutable:
+                    val raw = self._native_webassembly_bound_import_raw(imports_value, gimp.module_name, gimp.field_name)
+                    val gid = _get_obj_id(raw)
+                    if gid >= 0:
+                        match self.get_object_property(gid, "__simple_wasm_global"):
+                            JsValue.Boolean(is_g):
+                                if is_g:
+                                    gobj_id = gid
+                            _: pass_dn
+            self.set_object_property(module_id, "__simple_wasm_captured_global_{gk}", JsValue.Number(v: gval))
+            self.set_object_property(module_id, "__simple_wasm_captured_global_obj_{gk}", JsValue.Number(v: gobj_id.to_f64()))
+            if gobj_id >= 0:
+                self.set_object_property(module_id, "__simple_wasm_captured_global_ref_{gk}", JsValue.Object(id: gobj_id))
+            gk = gk + 1
+        self.set_object_property(module_id, "__simple_wasm_captured_imports", JsValue.Boolean(v: true))
+
+    me _native_webassembly_call_host_fn(fn_id: i64, js_args: [JsValue]) -> JsBrowserResult<JsValue>:
+        val saved_stack_len = self.call_stack.len()
+        val saved_nesting = self.js_nesting
+        val saved_ret = self.control_return
+        val saved_brk = self.control_break
+        val saved_cont = self.control_continue
+        val saved_thrown = self.control_thrown
+        val saved_thrown_val = self.thrown_value
+        val saved_ret_val = self.return_value
+        self.control_return = false
+        self.control_break = false
+        self.control_continue = false
+        self.control_thrown = false
+        self.thrown_value = JsValue.Undefined
+        val res = self._invoke_function_with_this(fn_id, js_args, self.global_env, JsValue.Undefined)
+        val did_throw = self.control_thrown
+        val thrown_val = self.thrown_value
+        while self.call_stack.len() > saved_stack_len:
+            self.call_stack.pop()
+        self.js_nesting = saved_nesting
+        self.control_return = saved_ret
+        self.control_break = saved_brk
+        self.control_continue = saved_cont
+        self.return_value = saved_ret_val
+        if did_throw:
+            self.control_thrown = true
+            self.thrown_value = thrown_val
+        else:
+            self.control_thrown = saved_thrown
+            self.thrown_value = saved_thrown_val
+        res
+
     me _native_webassembly_bound_import_function_for_module(module_id: i64) -> JsValue:
         if module_id < 0:
             return JsValue.Undefined
@@ -5285,7 +5831,7 @@ impl JsInterpreter:
         val fn_id = _get_fn_id(self._native_webassembly_bound_import_function_for_module(module_id))
         if fn_id < 0:
             return JsValue.Undefined
-        match self._invoke_promise_callback(fn_id, arg_vals):
+        match self._native_webassembly_call_host_fn(fn_id, arg_vals):
             Ok(value):
                 value
             Err(_):
@@ -5537,6 +6083,10 @@ impl JsInterpreter:
 
     me _native_webassembly_create_exports_object(module_id: i64, imports_value: JsValue) -> i64:
         val exports_id = self.create_object()
+        # Capture resolved imports at instantiation time (one engine instance
+        # per module id; per-Instance state is tracked by todo 722).
+        self.set_object_property(module_id, "__simple_wasm_imports", imports_value)
+        self._native_webassembly_capture_engine_imports(module_id, imports_value)
         var has_memory = false
         var memory_name = ""
         var memory_pages = 0
@@ -5591,6 +6141,10 @@ impl JsInterpreter:
                 match self.get_object_property(module_id, "functionExportWasmIndex{index}"):
                     JsValue.Number(v): exported_wasm_index = f64_to_i64(v)
                     _: pass_dn
+                var import_count = 0
+                match self.get_object_property(module_id, "importCount"):
+                    JsValue.Number(v): import_count = f64_to_i64(v)
+                    _: pass_dn
                 var function_import_count = 0
                 match self.get_object_property(module_id, "functionImportCount"):
                     JsValue.Number(v): function_import_count = f64_to_i64(v)
@@ -5615,23 +6169,23 @@ impl JsInterpreter:
                         const_values.push(const_return)
                         self.wasm_export_const_fn_ids = const_fn_ids
                         self.wasm_export_const_values = const_values
-                val bound_import = self._native_webassembly_bound_single_import_function(module_id, imports_value)
-                match bound_import:
-                    JsValue.Function(id):
-                        self.set_object_property(module_id, "__simple_wasm_single_bound_import", bound_import)
-                        # Expose the single bound import on the exports object so that
-                        # invoking the synthetic export via the exports receiver forwards
-                        # to it. Defined functions (wasm index >= import count) forward to
-                        # the import through their body; re-exported imports map directly.
-                        self.set_object_property(exports_id, "__simple_wasm_single_bound_import", bound_import)
-                        if exported_wasm_index >= 0 and exported_wasm_index < function_import_count:
-                            var fn_ids = self.wasm_export_fn_ids
-                            var bound_imports = self.wasm_export_bound_imports
-                            fn_ids.push(fn_id)
-                            bound_imports.push(bound_import)
-                            self.wasm_export_fn_ids = fn_ids
-                            self.wasm_export_bound_imports = bound_imports
-                    _: pass_dn
+                if import_count == 1 and function_import_count == 1:
+                    val bound_import = self._native_webassembly_bound_single_import_function(module_id, imports_value)
+                    match bound_import:
+                        JsValue.Function(id):
+                            self.set_object_property(module_id, "__simple_wasm_single_bound_import", bound_import)
+                            # Expose the single bound import on the exports object so that
+                            # invoking the synthetic export via the exports receiver forwards
+                            # to it when the unbridged legacy fallback path runs.
+                            self.set_object_property(exports_id, "__simple_wasm_single_bound_import", bound_import)
+                            if exported_wasm_index >= 0 and exported_wasm_index < function_import_count:
+                                var fn_ids = self.wasm_export_fn_ids
+                                var bound_imports = self.wasm_export_bound_imports
+                                fn_ids.push(fn_id)
+                                bound_imports.push(bound_import)
+                                self.wasm_export_fn_ids = fn_ids
+                                self.wasm_export_bound_imports = bound_imports
+                        _: pass_dn
             index = index + 1
         exports_id
 
@@ -5671,15 +6225,18 @@ impl JsInterpreter:
                 JsValue.Function(fn_id): fallback_bound_import = JsValue.Function(id: fn_id)
                 _:
                     pass_dn
-        if _get_fn_id(bound_import) >= 0:
-            return self._native_webassembly_invoke_bound_import_function(bound_import, arg_vals)
         if lookup_fn_id >= 0:
             var mapped_body_i = 0
             while mapped_body_i < self.wasm_export_body_fn_ids.len():
                 if self.wasm_export_body_fn_ids[mapped_body_i] == lookup_fn_id:
                     val mapped_module_id = self.wasm_export_body_module_ids[mapped_body_i]
                     val mapped_body_index = self.wasm_export_body_indices[mapped_body_i]
-                    val mapped_result = self._native_webassembly_module_function_export_i32_result_with_args_at(mapped_module_id, mapped_body_index, arg_vals)
+                    val engine_call = self._native_webassembly_engine_call(mapped_module_id, mapped_body_index, arg_vals)
+                    if engine_call.handled:
+                        return self._native_webassembly_engine_js_result(engine_call)
+                    if _get_fn_id(bound_import) >= 0:
+                        return self._native_webassembly_invoke_bound_import_function(bound_import, arg_vals)
+                    val mapped_result = self._native_webassembly_legacy_i32_result_with_args_at(mapped_module_id, mapped_body_index, arg_vals)
                     if mapped_result == -1:
                         var minus_one_is_value = false
                         match self.get_object_property(mapped_module_id, "lastWasmI32MinusOneValid"):
@@ -5701,6 +6258,8 @@ impl JsInterpreter:
                         return JsValue.String(v: "wasm-trap:out-of-bounds-memory-access")
                     return JsValue.Number(v: mapped_result.to_f64())
                 mapped_body_i = mapped_body_i + 1
+        if _get_fn_id(bound_import) >= 0:
+            return self._native_webassembly_invoke_bound_import_function(bound_import, arg_vals)
         if _get_fn_id(fallback_bound_import) >= 0:
             return self._native_webassembly_invoke_bound_import_function(fallback_bound_import, arg_vals)
         if const_return >= 0:
@@ -6557,6 +7116,20 @@ impl JsInterpreter:
             index = index + 1
         -1
 
+    me _native_webassembly_skip_limits(hex: text, pos: i64, end: i64) -> i64:
+        val flags = self._native_webassembly_read_leb_value(hex, pos)
+        val min_pos = self._native_webassembly_read_leb_next(hex, pos)
+        if flags < 0 or min_pos < 0 or min_pos >= end:
+            return -1
+        val after_min = self._native_webassembly_read_leb_next(hex, min_pos)
+        if after_min < 0 or after_min > end:
+            return -1
+        if (flags & 1) != 0:
+            if after_min >= end:
+                return -1
+            return self._native_webassembly_read_leb_next(hex, after_min)
+        after_min
+
     me _native_webassembly_import_entry_next(hex: text, pos: i64, end: i64) -> i64:
         val module_len = self._native_webassembly_read_leb_value(hex, pos)
         val module_start = self._native_webassembly_read_leb_next(hex, pos)
@@ -6572,8 +7145,24 @@ impl JsInterpreter:
             return -1
         val kind = self._native_webassembly_hex_byte_at(hex, kind_pos)
         val desc_pos = kind_pos + 1
+        if desc_pos >= end:
+            return -1
         if kind == 0:
             return self._native_webassembly_read_leb_next(hex, desc_pos)
+        if kind == 1:
+            if desc_pos + 1 >= end:
+                return -1
+            return self._native_webassembly_skip_limits(hex, desc_pos + 1, end)
+        if kind == 2:
+            return self._native_webassembly_skip_limits(hex, desc_pos, end)
+        if kind == 3:
+            if desc_pos + 2 > end:
+                return -1
+            return desc_pos + 2
+        if kind == 4:
+            if desc_pos + 1 >= end:
+                return -1
+            return self._native_webassembly_read_leb_next(hex, desc_pos + 1)
         -1
 
     me _native_webassembly_first_export_name(hex: text) -> text:
@@ -6616,9 +7205,239 @@ impl JsInterpreter:
             _: ""
 
     me _native_webassembly_module_function_export_i32_result_at(module_id: i64, index: i64) -> i64:
-        self._native_webassembly_module_function_export_i32_result_with_args_at(module_id, index, [])
+        # Instantiation-time constant probe: must not run bodies with side effects
+        # (host imports, memory), so it stays on the bounded legacy evaluator.
+        self._native_webassembly_legacy_i32_result_with_args_at(module_id, index, [])
+
+    # Sync mutable imported WebAssembly.Global JS cells <-> engine globals.
+    me _native_webassembly_sync_mutable_globals_in(module_id: i64, inst: WasmInstance):
+        val m = inst.module
+        var globs = inst.globals
+        var changed = false
+        var gk = 0
+        while gk < m.global_import_count:
+            if m.globals[gk].mutable:
+                var obj_id = -1
+                match self.get_object_property(module_id, "__simple_wasm_captured_global_obj_{gk}"):
+                    JsValue.Number(v): obj_id = f64_to_i64(v)
+                    _: pass_dn
+                if obj_id >= 0:
+                    val jv = self.get_object_property(obj_id, "value")
+                    globs[gk] = wasm_js_number_to_slot(m.globals[gk].value_type, to_number(jv))
+                    changed = true
+            gk = gk + 1
+        if changed:
+            inst.globals = globs
+
+    me _native_webassembly_sync_mutable_globals_out(module_id: i64, inst: WasmInstance):
+        val m = inst.module
+        var gk = 0
+        while gk < m.global_import_count:
+            if m.globals[gk].mutable:
+                var obj_id = -1
+                match self.get_object_property(module_id, "__simple_wasm_captured_global_obj_{gk}"):
+                    JsValue.Number(v): obj_id = f64_to_i64(v)
+                    _: pass_dn
+                if obj_id >= 0:
+                    val js_num = wasm_slot_to_js_number(m.globals[gk].value_type, inst.globals[gk])
+                    self.set_object_property(obj_id, "value", JsValue.Number(v: js_num))
+            gk = gk + 1
+
+    # Compiled-engine path (std.nogc_sync_mut.js.wasm); the legacy hex walker
+    # below only runs for modules the engine declines as unbridged (imports it
+    # cannot bridge yet). Malformed / init-failed modules return a handled trap
+    # instead of falling through to the legacy walker.
+    me _native_webassembly_engine_drive_host_calls(module_id: i64, inst: WasmInstance, initial_status: i64) -> i64:
+        val m = inst.module
+        var st = initial_status
+        while st == WASM_STATUS_HOST_CALL:
+            val ift = m.func_type(inst.pending_import)
+            val hargs = inst.host_args()
+            var js_args: [JsValue] = []
+            var hi = 0
+            while hi < hargs.len():
+                js_args.push(JsValue.Number(v: wasm_slot_to_js_number(ift.params[hi], hargs[hi])))
+                hi = hi + 1
+            # the import may read module memory or mutable imported globals
+            self._native_webassembly_engine_mirror_memory(module_id, inst, true)
+            self._native_webassembly_sync_mutable_globals_out(module_id, inst)
+            var bound_fn = -1
+            match self.get_object_property(module_id, "__simple_wasm_captured_fn_{inst.pending_import}"):
+                JsValue.Number(v): bound_fn = f64_to_i64(v)
+                _: pass_dn
+            if bound_fn < 0:
+                bound_fn = _get_fn_id(self._native_webassembly_bound_import_function_for_module(module_id))
+            var imported = JsValue.Undefined
+            var host_threw = false
+            var host_trap = "host exception"
+            if bound_fn >= 0:
+                match self._native_webassembly_call_host_fn(bound_fn, js_args):
+                    Ok(v): imported = v
+                    Err(e):
+                        host_threw = true
+                        host_trap = _native_js_err_msg(e)
+                if self.control_thrown:
+                    host_threw = true
+            if host_threw:
+                return wasm_abort(inst, host_trap)
+            self._native_webassembly_sync_mutable_globals_in(module_id, inst)
+            var outs: [i64] = []
+            if ift.results.len() == 1:
+                outs.push(wasm_js_number_to_slot(ift.results[0], to_number(imported)))
+            elif ift.results.len() > 1:
+                var ri = 0
+                while ri < ift.results.len():
+                    var elem = JsValue.Undefined
+                    match imported:
+                        JsValue.Array(arr_id):
+                            elem = self.get_object_property(arr_id, ri.to_text())
+                        JsValue.Object(obj_id):
+                            elem = self.get_object_property(obj_id, ri.to_text())
+                        _: pass_dn
+                    outs.push(wasm_js_number_to_slot(ift.results[ri], to_number(elem)))
+                    ri = ri + 1
+            inst.host_return(outs)
+            st = wasm_resume(inst)
+        st
+
+    me _native_webassembly_engine_call(module_id: i64, index: i64, arg_vals: [JsValue]) -> WasmJsCall:
+        if module_id < 0:
+            return WasmJsCall.unhandled()
+        var slot = self.wasm_engine.find(module_id)
+        if slot < 0:
+            val prev_rej = self.wasm_engine.rejection(module_id)
+            if prev_rej != "":
+                if prev_rej.starts_with("unbridged:"):
+                    return WasmJsCall.unhandled()
+                return WasmJsCall(handled: true, status: WASM_STATUS_TRAP, trap: prev_rej, results: [], result_types: [])
+            var hex = ""
+            match self.get_object_property(module_id, "payloadHex"):
+                JsValue.String(v): hex = v
+                _: pass_dn
+            val decoded = wasm_engine_decode(hex)
+            var has_captured = false
+            match self.get_object_property(module_id, "__simple_wasm_captured_imports"):
+                JsValue.Boolean(v): has_captured = v
+                _: pass_dn
+            val link_imports = self.get_object_property(module_id, "__simple_wasm_imports")
+            var global_values: [f64] = []
+            var gk = 0
+            while gk < decoded.module.global_import_count:
+                if has_captured:
+                    global_values.push(to_number(self.get_object_property(module_id, "__simple_wasm_captured_global_{gk}")))
+                else:
+                    val gimp = decoded.module.imports[wasm_import_of_kind(decoded.module, WASM_EXT_GLOBAL, gk)]
+                    global_values.push(to_number(self._native_webassembly_bound_import_global(link_imports, gimp.module_name, gimp.field_name)))
+                gk = gk + 1
+            var prepared = wasm_engine_link(decoded, global_values)
+            if prepared.trap != "":
+                self.wasm_engine.reject(module_id, prepared.trap)
+                if prepared.trap.starts_with("unbridged:"):
+                    return WasmJsCall.unhandled()
+                return WasmJsCall(handled: true, status: WASM_STATUS_TRAP, trap: prepared.trap, results: [], result_types: [])
+            if self.execution_step_budget > 0 and self.execution_step_budget < WASM_MAX_STEPS:
+                prepared.max_steps = self.execution_step_budget
+            if prepared.module.start_func >= 0:
+                self._native_webassembly_sync_mutable_globals_in(module_id, prepared)
+                val start_st = self._native_webassembly_engine_drive_host_calls(module_id, prepared, wasm_invoke(prepared, prepared.module.start_func, []))
+                self._native_webassembly_sync_mutable_globals_out(module_id, prepared)
+                if start_st == WASM_STATUS_TRAP:
+                    val start_err = "start: " + prepared.trap
+                    self.wasm_engine.reject(module_id, start_err)
+                    return WasmJsCall(handled: true, status: WASM_STATUS_TRAP, trap: start_err, results: [], result_types: [])
+                self._native_webassembly_engine_mirror_memory(module_id, prepared, prepared.module.func_import_count > 0)
+            slot = self.wasm_engine.add(module_id, prepared)
+        var inst = self.wasm_engine.instances[slot]
+        val m = inst.module
+        var wasm_index = -1
+        match self.get_object_property(module_id, "functionExportWasmIndex{index}"):
+            JsValue.Number(v): wasm_index = f64_to_i64(v)
+            _: pass_dn
+        if wasm_index < 0 or wasm_index >= m.func_type_indices.len():
+            return WasmJsCall.unhandled()
+        val ft = m.func_type(wasm_index)
+        var args: [i64] = []
+        var ai = 0
+        while ai < ft.params.len():
+            var x = js_nan()
+            if ai < arg_vals.len():
+                x = to_number(arg_vals[ai])
+            args.push(wasm_js_number_to_slot(ft.params[ai], x))
+            ai = ai + 1
+        if self.execution_step_budget > 0 and self.execution_step_budget < WASM_MAX_STEPS:
+            inst.max_steps = self.execution_step_budget
+        else:
+            inst.max_steps = WASM_MAX_STEPS
+        self._native_webassembly_sync_mutable_globals_in(module_id, inst)
+        self.set_object_property(module_id, "lastWasmI32MinusOneValid", JsValue.Boolean(v: false))
+        val st = self._native_webassembly_engine_drive_host_calls(module_id, inst, wasm_invoke(inst, wasm_index, args))
+        self._native_webassembly_sync_mutable_globals_out(module_id, inst)
+        self.set_object_property(module_id, "runtimeMemoryPages", JsValue.Number(v: inst.mem_pages.to_f64()))
+        var gi = 0
+        while gi < inst.globals.len():
+            if m.globals[gi].value_type == 0x7F:
+                self.set_object_property(module_id, "runtimeGlobalValue{gi}", JsValue.Number(v: inst.globals[gi].to_f64()))
+            gi = gi + 1
+        self._native_webassembly_engine_mirror_memory(module_id, inst, m.func_import_count > 0)
+        WasmJsCall(handled: true, status: st, trap: inst.trap, results: inst.results, result_types: ft.results)
+
+    # Copy bytes written since the last mirror into the exported memory's
+    # JS buffer object (the JS ArrayBuffer is not yet backed by engine memory,
+    # todo 717). `legacy` also writes the module's runtimeMemoryByte{n} slots,
+    # which host imports of the WebGPU bridge read during the call.
+    me _native_webassembly_engine_mirror_memory(module_id: i64, inst: WasmInstance, legacy: bool):
+        var buffer_id = -1
+        match self.get_object_property(module_id, "__simple_wasm_runtime_memory_buffer"):
+            JsValue.Number(v): buffer_id = f64_to_i64(v)
+            _: pass_dn
+        if inst.dirty_lo < 0 or (buffer_id < 0 and not legacy):
+            return
+        val range = inst.take_dirty()
+        var a = range[0]
+        while a < range[1]:
+            val byte_value = JsValue.Number(v: inst.memory[a].to_i64().to_f64())
+            if legacy:
+                self.set_object_property(module_id, "runtimeMemoryByte{a}", byte_value)
+            if buffer_id >= 0:
+                self.set_object_property(buffer_id, a.to_text(), byte_value)
+            a = a + 1
+
+    me _native_webassembly_engine_js_result(call: WasmJsCall) -> JsValue:
+        if call.status == WASM_STATUS_TRAP:
+            return JsValue.String(v: "wasm-trap:" + wasm_trap_slug(call.trap))
+        if call.results.len() == 0:
+            return JsValue.Undefined
+        if call.results.len() == 1:
+            return JsValue.Number(v: wasm_slot_to_js_number(call.result_types[0], call.results[0]))
+        var values: [JsValue] = []
+        var i = 0
+        while i < call.results.len():
+            values.push(JsValue.Number(v: wasm_slot_to_js_number(call.result_types[i], call.results[i])))
+            i = i + 1
+        JsValue.Array(id: self.object_store.create_array_from(values))
 
     me _native_webassembly_module_function_export_i32_result_with_args_at(module_id: i64, index: i64, arg_vals: [JsValue]) -> i64:
+        val call = self._native_webassembly_engine_call(module_id, index, arg_vals)
+        if not call.handled:
+            return self._native_webassembly_legacy_i32_result_with_args_at(module_id, index, arg_vals)
+        if call.status == WASM_STATUS_TRAP:
+            if call.trap == "integer divide by zero":
+                return -2
+            if call.trap == "unreachable":
+                return -3
+            if call.trap == "integer overflow":
+                return -4
+            if call.trap == "out of bounds memory access":
+                return -5
+            return -1
+        if call.results.len() == 0 or call.result_types[0] != 0x7F:
+            return -1
+        val r = call.results[0]
+        if r == -1:
+            self.set_object_property(module_id, "lastWasmI32MinusOneValid", JsValue.Boolean(v: true))
+        r
+
+    me _native_webassembly_legacy_i32_result_with_args_at(module_id: i64, index: i64, arg_vals: [JsValue]) -> i64:
         var hex = ""
         match self.get_object_property(module_id, "payloadHex"):
             JsValue.String(v): hex = v
