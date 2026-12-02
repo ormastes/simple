@@ -1,6 +1,6 @@
 # Vulkan readback intermittently served the previous download's pixels (2026-12-01)
 
-**Status:** fixed in the runtime (seed change, needs a redeploy).
+**Status:** fixed and verified on the deployed seed `a02ac5abb6f2b5db` (2026-12-03): 0 wrong pixels in 50 runs, see "Verification on the deployed seed".
 **Severity:** P1. A wrong frame was labelled `device_readback`.
 
 ## Symptom
@@ -86,3 +86,13 @@ runs, so a pass on an unfixed seed is common.
 frame of a fresh Vulkan engine on this host. That frame goes through the same
 download path, so this fix is the likely cause, but that has not been
 re-measured.
+
+## Verification on the deployed seed (2026-12-03)
+
+Seed `a02ac5abb6f2b5db` (built from `04c67a0a3cd`, which contains
+`f9b35498843`), 50 fresh processes of the spec under the JIT, load 6-24, other
+sessions using the device. Vulkan at 1920x1080: 600 fresh first frames after a
+different-colour download, 2,500 frames whose colour changes every frame and
+600 steady frames, 0 wrong pixels. The same counts at 3840x2160 and on
+`cuda_vulkan` (43 runs exercised): 0 wrong pixels. Todo row 514 closed.
+Table: `doc/10_metrics/ui/gpu_offload/rebaseline_seed_a02ac5ab_2026-12-03.md`.
