@@ -1,0 +1,136 @@
+"""Unit specs for typed CUTLASS/Tile AOT SFFI binding and pre-mapping ABI admission (TL2-G)."""
+
+use std.spec.*
+use std.spec.step
+use lib.common.crypto.ed25519.{pure_ed25519_keypair_from_seed, pure_ed25519_sign}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.string_core.{text_to_bytes}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor}
+use std.sffi.admission.{
+    SffiAdmissionTrustRootV1, SffiExpectedNativeImageV1, SffiSignedNativeDeploymentV1
+}
+use std.sffi.{
+    TILE_AOT_ABI_VERSION_V1, TILE_AOT_GEMM_INSPECT_SIG_V1,
+    TILE_AOT_GEMM_RELU_INSPECT_SIG_V1, TILE_AOT_GEMM_RELU_SUBMIT_SIG_V1,
+    TILE_AOT_GEMM_STRUCT_BYTES_V1, TILE_AOT_GEMM_SUBMIT_SIG_V1,
+    TILE_AOT_RESULT_STRUCT_BYTES_V1, TILE_AOT_SUBMIT_STRUCT_BYTES_V1,
+    TileAotOperationModeV1, tile_aot_abi_registry_digest_v1,
+    tile_aot_admit_signed_deployment_v1, tile_aot_required_symbols_sffi_v1
+}
+
+val ARTIFACT_DIGEST = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+val TREE_DIGEST = "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+val INPUT_DIGEST = "2123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+val COMPILER_DIGEST = "3123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+val REPORT_DIGEST = "4123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+val WRONG_SIG_DIGEST = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+
+fn _build_evidence(abi_digest: text, symbol_rows: [text]) -> text:
+    var header = "schema\tsimple.sffi-evidence.v2\n" +
+        "provider_id\ttile.cutlass.aot\n" +
+        "target\taarch64-unknown-linux-gnu\n" +
+        "signer_key_id\ttile-aot-test-key\n" +
+        "artifact_sha256\t{ARTIFACT_DIGEST}\n" +
+        "canonical_source_tree_sha256\t{TREE_DIGEST}\n" +
+        "exact_build_input_sha256\t{INPUT_DIGEST}\n" +
+        "compiler_artifact_sha256\t{COMPILER_DIGEST}\n" +
+        "abi_registry_sha256\t{abi_digest}\n" +
+        "verification_report_sha256\t{REPORT_DIGEST}\n" +
+        "symbol_count\t{symbol_rows.len()}\n"
+    header + symbol_rows.join("")
+
+fn _sign_deployment(evidence: text, expected_abi: text, seed_byte: u8) -> (SffiSignedNativeDeploymentV1, SffiAdmissionTrustRootV1):
+    val seed: [u8] = [seed_byte; 32]
+    val keypair = pure_ed25519_keypair_from_seed(seed)
+    val signature = pure_ed25519_sign(seed, keypair.1, text_to_bytes(evidence))
+    val root = SffiAdmissionTrustRootV1.create("tile-aot-test-key", keypair.1).unwrap()
+    val expected = SffiExpectedNativeImageV1(
+        provider_identity: "tile.cutlass.aot",
+        target_identity: "aarch64-unknown-linux-gnu",
+        artifact_sha256: ARTIFACT_DIGEST,
+        abi_registry_sha256: expected_abi,
+        signed_evidence_sha256: sha256_u8_hex(text_to_bytes(evidence)),
+        verification_report_sha256: REPORT_DIGEST
+    )
+    # Non-existent path proves admission checks never touch dlopen / LoadLibrary on CPU.
+    val deployment = SffiSignedNativeDeploymentV1(
+        path: "gb10-only-not-mapped-on-cpu.so",
+        evidence: evidence,
+        signature: signature,
+        expected: expected
+    )
+    (deployment, root)
+
+describe "Typed CUTLASS Tile AOT SFFI binding and pre-mapping admission (TL2-G)":
+    it "records exact struct-pointer C ABI sizes and signature digests":
+        expect(TILE_AOT_ABI_VERSION_V1).to_equal(1u32)
+        expect(TILE_AOT_GEMM_STRUCT_BYTES_V1).to_equal(72u32)
+        expect(TILE_AOT_SUBMIT_STRUCT_BYTES_V1).to_equal(40u32)
+        expect(TILE_AOT_RESULT_STRUCT_BYTES_V1).to_equal(32u32)
+        val plain_syms = tile_aot_required_symbols_sffi_v1(TileAotOperationModeV1.PlainGemm)
+        expect(plain_syms.len()).to_equal(2)
+        expect(plain_syms[0].name).to_equal("rt_tile_aot_gemm_inspect_v1")
+        expect(plain_syms[0].source_signature_sha256).to_equal(sha256_text(TILE_AOT_GEMM_INSPECT_SIG_V1))
+        expect(plain_syms[1].name).to_equal("rt_tile_aot_gemm_submit_v1")
+        expect(plain_syms[1].source_signature_sha256).to_equal(sha256_text(TILE_AOT_GEMM_SUBMIT_SIG_V1))
+
+        val relu_syms = tile_aot_required_symbols_sffi_v1(TileAotOperationModeV1.GemmWithRelu)
+        expect(relu_syms.len()).to_equal(4)
+        expect(relu_syms[2].source_signature_sha256).to_equal(sha256_text(TILE_AOT_GEMM_RELU_INSPECT_SIG_V1))
+        expect(relu_syms[3].source_signature_sha256).to_equal(sha256_text(TILE_AOT_GEMM_RELU_SUBMIT_SIG_V1))
+
+    it "admits matching signed CUTLASS AOT struct-pointer evidence on CPU without mapping":
+        # @req REQ-TILE-009 REQ-TILE-015
+        step("Sign canonical PlainGemm evidence with a CPU test trust root")
+        val abi = tile_aot_abi_registry_digest_v1(TileAotOperationModeV1.PlainGemm)
+        val rows = [
+            "symbol\trt_tile_aot_gemm_inspect_v1\t{sha256_text(TILE_AOT_GEMM_INSPECT_SIG_V1)}\n",
+            "symbol\trt_tile_aot_gemm_submit_v1\t{sha256_text(TILE_AOT_GEMM_SUBMIT_SIG_V1)}\n"
+        ]
+        val pair = _sign_deployment(_build_evidence(abi, rows), abi, 11u8)
+        val res = tile_aot_admit_signed_deployment_v1(
+            pair.0, [pair.1], TileAotOperationModeV1.PlainGemm)
+        expect(res.is_ok()).to_equal(true)
+        expect(res.unwrap().abi_registry_digest()).to_equal(abi)
+
+        val sosix_res = ConfiguredSosixProcessingExecutor.admit_tile_aot_binding(
+            SosixCapabilityRef(slot: 3u32, generation: 1u32),
+            pair.0, [pair.1], TileAotOperationModeV1.PlainGemm)
+        expect(sosix_res.is_ok()).to_equal(true)
+
+    it "rejects a signed ABI mismatch before mapping on CPU":
+        # @req REQ-TILE-009 REQ-TILE-019
+        step("Sign evidence whose rt_tile_aot_gemm_submit_v1 C signature digest disagrees")
+        val abi = tile_aot_abi_registry_digest_v1(TileAotOperationModeV1.PlainGemm)
+        val bad_symbol_rows = [
+            "symbol\trt_tile_aot_gemm_inspect_v1\t{sha256_text(TILE_AOT_GEMM_INSPECT_SIG_V1)}\n",
+            "symbol\trt_tile_aot_gemm_submit_v1\t{WRONG_SIG_DIGEST}\n"
+        ]
+        val bad_sym_pair = _sign_deployment(_build_evidence(abi, bad_symbol_rows), abi, 13u8)
+        val rejected_sym = ConfiguredSosixProcessingExecutor.admit_tile_aot_binding(
+            SosixCapabilityRef(slot: 3u32, generation: 1u32),
+            bad_sym_pair.0, [bad_sym_pair.1], TileAotOperationModeV1.PlainGemm)
+        expect(rejected_sym.is_err()).to_equal(true)
+        expect(rejected_sym.unwrap_err()).to_contain("E-SFFI-003")
+        expect(rejected_sym.unwrap_err()).to_contain("rt_tile_aot_gemm_submit_v1")
+
+        step("Reject an ABI registry digest mismatch before mapping")
+        val valid_rows = [
+            "symbol\trt_tile_aot_gemm_inspect_v1\t{sha256_text(TILE_AOT_GEMM_INSPECT_SIG_V1)}\n",
+            "symbol\trt_tile_aot_gemm_submit_v1\t{sha256_text(TILE_AOT_GEMM_SUBMIT_SIG_V1)}\n"
+        ]
+        val bad_abi_pair = _sign_deployment(_build_evidence(WRONG_SIG_DIGEST, valid_rows), abi, 17u8)
+        val rejected_abi = tile_aot_admit_signed_deployment_v1(
+            bad_abi_pair.0, [bad_abi_pair.1], TileAotOperationModeV1.PlainGemm)
+        expect(rejected_abi.is_err()).to_equal(true)
+        expect(rejected_abi.unwrap_err()).to_contain("E-SFFI-003")
+
+        step("Reject missing ReLU symbols when GemmWithRelu mode is requested")
+        val plain_pair = _sign_deployment(_build_evidence(abi, valid_rows), abi, 19u8)
+        val missing_relu = ConfiguredSosixProcessingExecutor.admit_tile_aot_binding(
+            SosixCapabilityRef(slot: 3u32, generation: 1u32),
+            plain_pair.0, [plain_pair.1], TileAotOperationModeV1.GemmWithRelu)
+        expect(missing_relu.is_err()).to_equal(true)
+        expect(missing_relu.unwrap_err()).to_contain("E-SFFI-003")
+        expect(missing_relu.unwrap_err()).to_contain("rt_tile_aot_gemm_relu_inspect_v1")

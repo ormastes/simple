@@ -1,0 +1,171 @@
+# @tag: perf, processing, tile, cpu
+# @req REQ-TILE-018 REQ-TILE-003
+# plan: doc/03_plan/compiler/tile_dsl/simple_tile_dsl_implementation_plan_2026-11-30.md
+# design: doc/05_design/compiler/simple_tile_dsl_2026-11-29.md
+
+"""Host-neutral CpuReference FP16-to-FP32 Tile GEMM perf harness skeleton (TL3-B).
+
+Runs matched plain GEMM and GEMM+ReLU workloads (aligned and odd tail shapes)
+through ConfiguredSosixProcessingExecutor(CpuReference), separates warmup from
+distributional timing samples, checks every output element bit-for-bit against
+the independent CPU oracle, and records CpuReference host origin.
+Device timing numbers remain deferred to GB10 Linux / Vulkan hardware lanes.
+"""
+
+use std.common.binary_io.{f32_to_bits}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.prepared_cpu.{ProcessingCpuOutput}
+use std.common.processing.tile_ir.{
+    ProcessingTileF16View, ProcessingTileGemmIr,
+    processing_tile_gemm_cpu_execute
+}
+use std.gc_async_mut.gpu.tile as gpu
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.sffi.time.{time_monotonic_ns}
+use std.spec.*
+use std.spec.step
+
+val HARNESS_WARMUP_RUNS: i64 = 2
+val HARNESS_SAMPLE_COUNT: i64 = 7
+
+struct TileGemmCpuPerfSample:
+    shape: text
+    epilogue: text
+    route: text
+    samples: i64
+    min_ns: i64
+    median_ns: i64
+    max_ns: i64
+    oracle_verified: bool
+
+fn _pattern_f16_matrix(rows: i64, cols: i64, seed_bias: i64) -> ProcessingTileF16View:
+    # Deterministic finite binary16 pattern (0.5, 1.0, -0.5, 1.5, -1.0, 2.0)
+    val palette: [u16] = [0x3800u16, 0x3c00u16, 0xb800u16, 0x3e00u16, 0xbc00u16, 0x4000u16]
+    var values: [u16] = []
+    val total = rows * cols
+    var idx = 0
+    while idx < total:
+        values.push(palette[(idx + seed_bias) % 6])
+        idx = idx + 1
+    gpu.matrix_f16_bits(values, rows, cols)
+
+fn _sort_i64(values: [i64]) -> [i64]:
+    var out: [i64] = []
+    for v in values:
+        out.push(v)
+    var i = 1
+    while i < out.len():
+        var j = i
+        while j > 0 and out[j - 1] > out[j]:
+            val tmp = out[j - 1]
+            out[j - 1] = out[j]
+            out[j] = tmp
+            j = j - 1
+        i = i + 1
+    out
+
+fn _run_cpu_gemm_once(left: ProcessingTileF16View, right: ProcessingTileF16View,
+        tile_rows: i64, tile_cols: i64, inner_step: i64, relu: bool) -> Result<[u32], text>:
+    var executor = ConfiguredSosixProcessingExecutor.open(
+        SosixCapabilityRef(slot: 21u32, generation: 1u32),
+        ProcessingBackendProfile.CpuReference,
+        4u32
+    )?
+    val ticket = gpu.gemm(
+        executor, left: left, right: right,
+        relu: relu, tile_rows: tile_rows, tile_cols: tile_cols, inner_step: inner_step
+    )?
+    match executor.observe(ticket):
+        case Ok(ProcessingObservation.Terminal(_)): pass
+        case _:
+            _ = executor.shutdown()
+            return Err("tile-perf-harness-non-terminal")
+    val done = executor.take_result(ticket)?
+    if done.origin != ProcessingBackendOrigin.Host:
+        _ = executor.shutdown()
+        return Err("tile-perf-harness-unexpected-origin")
+    val closed = executor.shutdown()
+    if not closed:
+        return Err("tile-perf-harness-unretired-executor")
+    match done.output:
+        case ProcessingCpuOutput.TileGemm(result):
+            if not result.valid:
+                return Err(result.reason)
+            var bits: [u32] = []
+            for v in result.values:
+                bits.push(f32_to_bits(v))
+            Ok(bits)
+        case _: Err("tile-perf-harness-unexpected-output")
+
+fn _measure_cpu_shape(m: i64, n: i64, k: i64,
+        tile_rows: i64, tile_cols: i64, inner_step: i64,
+        relu: bool) -> Result<TileGemmCpuPerfSample, text>:
+    val left = _pattern_f16_matrix(m, k, 1)
+    val right = _pattern_f16_matrix(k, n, 3)
+    val oracle = processing_tile_gemm_cpu_execute(ProcessingTileGemmIr(
+        left: left, right: right,
+        tile_rows: tile_rows, tile_cols: tile_cols, inner_step: inner_step, relu: relu
+    ))
+    if not oracle.valid:
+        return Err("tile-perf-harness-oracle-invalid: " + oracle.reason)
+    var oracle_bits: [u32] = []
+    for v in oracle.values:
+        oracle_bits.push(f32_to_bits(v))
+
+    var warm = 0
+    while warm < HARNESS_WARMUP_RUNS:
+        val warm_bits = _run_cpu_gemm_once(left, right, tile_rows, tile_cols, inner_step, relu)?
+        if warm_bits != oracle_bits:
+            return Err("tile-perf-harness-warmup-oracle-mismatch")
+        warm = warm + 1
+
+    var durations: [i64] = []
+    var sample = 0
+    while sample < HARNESS_SAMPLE_COUNT:
+        val t0 = time_monotonic_ns()
+        val actual_bits = _run_cpu_gemm_once(left, right, tile_rows, tile_cols, inner_step, relu)?
+        val t1 = time_monotonic_ns()
+        if actual_bits != oracle_bits:
+            return Err("tile-perf-harness-sample-oracle-mismatch")
+        val elapsed = t1 - t0
+        durations.push(if elapsed >= 0: elapsed else: 0)
+        sample = sample + 1
+
+    val sorted = _sort_i64(durations)
+    val min_ns = sorted[0]
+    val median_ns = sorted[sorted.len() / 2]
+    val max_ns = sorted[sorted.len() - 1]
+    Ok(TileGemmCpuPerfSample(
+        shape: "{m}x{n}x{k}",
+        epilogue: if relu: "relu" else: "plain",
+        route: "CpuReference",
+        samples: HARNESS_SAMPLE_COUNT,
+        min_ns: min_ns,
+        median_ns: median_ns,
+        max_ns: max_ns,
+        oracle_verified: true
+    ))
+
+describe "CpuReference tile GEMM perf harness skeleton (TL3-B)":
+    it "runs matched plain and ReLU workloads with warmup separation and exact oracle verification":
+        # @req REQ-TILE-018 REQ-TILE-003
+        step("Measure aligned 4x4x4 and odd-tail 5x3x3 shapes under CpuReference")
+        val workloads = [
+            (4, 4, 4, 2, 2, 2, false),
+            (4, 4, 4, 2, 2, 2, true),
+            (5, 3, 3, 2, 2, 2, false),
+            (5, 3, 3, 2, 2, 2, true)
+        ]
+        var rows: [TileGemmCpuPerfSample] = []
+        for w in workloads:
+            val row = _measure_cpu_shape(w.0, w.1, w.2, w.3, w.4, w.5, w.6).unwrap()
+            expect(row.route).to_equal("CpuReference")
+            expect(row.samples).to_equal(HARNESS_SAMPLE_COUNT)
+            expect(row.oracle_verified).to_equal(true)
+            expect(row.min_ns <= row.median_ns).to_equal(true)
+            expect(row.median_ns <= row.max_ns).to_equal(true)
+            rows.push(row)
+        expect(rows.len()).to_equal(4)
