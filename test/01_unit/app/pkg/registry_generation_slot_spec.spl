@@ -1,0 +1,67 @@
+# @platform: windows, linux, macos, freebsd
+"""
+Registry generation slot ownership.
+
+## Overview
+Graph activation binds prepared and already-active generation parents to the exact selected slot under the common durable parent. These cases exercise real sibling directories, incorrect identities and an external store directory. They do not authorize garbage collection.
+
+**Requirements:** N/A
+**Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
+**Design:** doc/05_design/infra/simple_registry_package_distribution.md
+**Research:** N/A
+"""
+use std.spec.*
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorVariant}
+use app.pkg.archive_selection.{PackageArchiveSelection, PackageArchiveCandidate}
+use app.pkg.archive_generation.{registry_generation_slot_key, require_registry_generation_slot}
+use std.io_runtime.{cwd, dir_create_all, file_write, read_file_text_result}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+
+fn slot_fixture_selection(name: text, profile: text, version: text) -> PackageArchiveSelection:
+    val variant = PackageDescriptorVariant(role: "distribution", host: "x86_64-pc-windows-msvc", profile: profile, package_epoch: 3,
+        cpu_baseline: None, libc: None, minimum_libc: None, compiler_abi: None, runtime_abi: None, plugin_abi: None, phase: None)
+    PackageArchiveSelection(identity: PackageDescriptorIdentity(registry: "simple.fixture", name: name, version: version, kind: "library"),
+        sidecar_sha256: "b".repeat(64), artifact: PackageArchiveCandidate(sha256: "a".repeat(64), length: 18, variant: variant))
+
+fn slot_fixture_directory() -> text:
+    val parent = cwd() + "/build/test-artifacts/pkg-generation-slots"
+    assert(dir_create_all(parent))
+    secure_temp_dir(parent, "case-").unwrap()
+
+describe "durable registry generation references":
+    it "accepts the selected sibling but not a different package or profile slot":
+        step("Create real sibling package slots and a physical dependency payload marker")
+        val store = slot_fixture_directory()
+        val root_selection = slot_fixture_selection("@fixture/root", "release", "1.0.0")
+        val dependency = slot_fixture_selection("@fixture/dep", "release", "1.0.0")
+        val root = store + "/" + registry_generation_slot_key(root_selection).unwrap()
+        val target = store + "/" + registry_generation_slot_key(dependency).unwrap()
+        assert(dir_create_all(root))
+        assert(dir_create_all(target))
+        assert(file_write(target + "/payload.marker", "retained dependency bytes"))
+        step("Require the correct root and dependency slots; reject identity swaps")
+        expect(require_registry_generation_slot(root, root, root_selection).is_ok()).to_equal(true)
+        expect(require_registry_generation_slot(root, target, dependency).is_ok()).to_equal(true)
+        expect(require_registry_generation_slot(root, root, dependency).is_err()).to_equal(true)
+        val debug = slot_fixture_selection("@fixture/dep", "debug", "1.0.0")
+        expect(require_registry_generation_slot(root, target, debug).is_err()).to_equal(true)
+        val update = slot_fixture_selection("@fixture/dep", "release", "2.0.0")
+        expect(require_registry_generation_slot(root, target, update).is_ok()).to_equal(true)
+        expect(read_file_text_result(target + "/payload.marker").unwrap()).to_equal("retained dependency bytes")
+
+    it "refuses a matching key under another store and a missing sibling without mutation":
+        step("Create separate real stores with the same selected digest basename")
+        val store = slot_fixture_directory()
+        val other = slot_fixture_directory()
+        val selection = slot_fixture_selection("@fixture/root", "release", "1.0.0")
+        val dependency = slot_fixture_selection("@fixture/dep", "release", "1.0.0")
+        val root = store + "/" + registry_generation_slot_key(selection).unwrap()
+        val key = registry_generation_slot_key(dependency).unwrap()
+        val foreign = other + "/" + key
+        assert(dir_create_all(root))
+        assert(dir_create_all(foreign))
+        assert(file_write(foreign + "/payload.marker", "foreign bytes"))
+        step("Reject foreign and unavailable parents; leave foreign bytes untouched")
+        expect(require_registry_generation_slot(root, foreign, dependency).is_err()).to_equal(true)
+        expect(require_registry_generation_slot(root, store + "/" + key, dependency).is_err()).to_equal(true)
+        expect(read_file_text_result(foreign + "/payload.marker").unwrap()).to_equal("foreign bytes")

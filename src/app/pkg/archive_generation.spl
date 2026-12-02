@@ -1,4 +1,5 @@
 # Publish a complete generation receipt without replacing an existing generation.
+use app.pkg.archive_selection.{PackageArchiveSelection}
 use app.pkg.archive_stage.{StagedPackageArchive, _package_stage_bytes_equal}
 use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.archive_files.{publish_package_bytes_noreplace}
@@ -6,10 +7,11 @@ use app.pkg.registry_install.{PackageRegistryInstallPlan}
 use app.pkg.registry_policy.{PackageInstallPolicyContext, require_registry_install_policy}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.path_pure.{path_basename, path_dirname}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.value.{SdnValue}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
-use std.nogc_sync_mut.fs.host_path.{host_is_windows_host, host_path_canonical_for}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host, host_path_canonical_for, host_path_canonical}
 use std.nogc_sync_mut.io.file_ops.{StagedFileMode, file_read_under_root_bytes}
 
 val PACKAGE_GENERATION_MEMBER_INTEGRITY = "sha256/v1"
@@ -98,3 +100,30 @@ fn _package_generation_receipt(stage: StagedPackageArchive, plan: PackageRegistr
     if source.byte_len() > 4194304:
         return Err("Package generation receipt exceeds its byte limit")
     Ok(source)
+
+# One slot key authority shared by store allocation and graph activation.
+pub fn registry_generation_slot_key(selection: PackageArchiveSelection) -> Result<text, text>:
+    package_bytes_sha256(text_to_bytes_linear(_registry_generation_slot(selection)))
+
+fn _registry_generation_slot(selection: PackageArchiveSelection) -> text:
+    val identity = selection.identity
+    val variant = selection.artifact.variant
+    val phase = match variant.phase:
+        case Some(value): SdnValue.Dict({"schema": SdnValue.String(value.schema), "number": SdnValue.Int(value.number)})
+        case None: SdnValue.Null
+    sdn_encode_canonical(SdnValue.Dict({"registry": SdnValue.String(identity.registry), "package": SdnValue.String(identity.name),
+        "role": SdnValue.String(variant.role), "host": SdnValue.String(variant.host), "profile": SdnValue.String(variant.profile),
+        "phase": phase}))
+
+# Require real sibling slots under the same generation store as the graph root.
+# No reference to an arbitrary external or differently selected package parent
+# may be written into the durable graph receipt.
+pub fn require_registry_generation_slot(root_parent: text, parent: text, selection: PackageArchiveSelection) -> Result<(), text>:
+    val root = host_path_canonical(root_parent)
+    val location = host_path_canonical(parent)
+    val expected_key = registry_generation_slot_key(selection)?
+    if not sha256_lower_hex_valid(path_basename(root)) or path_dirname(location) != path_dirname(root) or path_basename(location) != expected_key:
+        return Err("Registry generation reference does not address the selected owned slot")
+    if not dir_is_real_no_follow(root_parent) or not dir_is_real_no_follow(parent):
+        return Err("Registry generation reference requires a real owned slot directory")
+    Ok(())
