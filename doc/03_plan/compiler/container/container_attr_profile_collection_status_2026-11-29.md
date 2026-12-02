@@ -12,18 +12,23 @@ No earlier plan doc held a status for these stages, so this file is the status r
 - #12883 P6: SSpec docs for 69 specs.
 - #12925 P8: compact cold record `FunctionColdAttrsV1` (`cold: FunctionColdAttrsV1?`).
 - #13122 P2/P7: selected collection algorithms wired into compiler sites. Off-path RSS: MIR +0.6 to +2.6 MB; driver 24 to 28 MB lower than base. MIR parity identical. The arena promote is proven only on the interpreter (no native lane yet), so selection stays experiments-only.
+- #13540 L2 stage2 native-build smoke evidence + `config.rs` silent-fallback bug record.
+- #13543 L5 `dir_sync` native smoke (`dir_sync_native_smoke.spl`, 3/3 rc=0 native + interpreter).
+- #13566 Native arena proof harness (`check-native-collection-arena-proof.shs`, `collection_arena_probe.spl`, fail-closed).
+- #13583 Seed `config.rs` fail-closed `simple-native-all` cargo fallback (+ 3 unit tests, seed binary rebuild pending post-Dec-4 Fable review).
+- #13606 Native `expect_panic` / `expect_panic_with` via subprocess probe isolation (`expect_panic_smoke` 8/8 rc=0 incl. multi-byte UTF-8, `expect_panic_negative_smoke` 4 ex/3 fail rc=1, interpreter 32/32 across 5 specs).
+- #13626 Native arena proof for P2/P7 fixed across all 4 policies (`off`, `linear`, `hash`, `ordered`): `Map.hash_key` compiled dispatch + `spl_ordered_key_cmp`/`spl_erased_key_hash` raw `int64_t` fix in `runtime_native.c`, 4589 MIR bytes identical, Dict parity + arena promote PASS (`PASS - 4 policies`). Selection stays experiments-only until native point-op throughput (`linear` 1405–15082, `hash` 742–1207, `ordered` 1072–2053 ns/op vs `Dict` 16–29 ns/op) is competitive.
+- #13665 Windows native S1/S3 `PeakWorkingSet64` measurements (`K32GetProcessMemoryInfo` + `Win32_Process` tree peak) and frozen P5 fixture set (4 fixtures, 274,399 baseline HIR+MIR bytes, byte-identical `cmp -s` PASS across all 6 active layout switches).
 - Supporting: #12769 decision/condition coverage gate; #12822 `expect_panic` matchers; #12851 panic-branch MC/DC specs; seed fixes #12941 (args evaluated once), #12957 and #12984 (`use lazy`), #13074 (option-shape guard undo log), #13125 (imported generic fn accepts class argument).
 
 ## Still open (NOT landed)
-- P5 fixtures and S1/S2/S3:
-  - Windows native lane landed 2026-12-02 via `scripts/check/check-native-container-s123-p5.shs` and `test/05_perf/compiler/native/p5_fixtures/` (Windows S1 `stage2_smoke.exe --backend llvm`, S3 & P5 byte-identity for `s_val=column`, `s_val=sparse_hash`, `collection=linear` passing);
-  - Linux `/proc/<pid>/status` `VmRSS` shard-worker numbers (S2, proposed `check-process-tree-rss.shs`) remain Linux-host-only (`review-only from Windows`);
-  - `AttributeStoreV1<i64>` (`extra`, `op`) still fails `expr_attr_i64_round_trips` on the Cranelift native lane (`native_erased_generic_optional_return_2026-11-15`) and falls back fail-closed to `direct` (`s_val` `AttributeStoreV1<text>` passes).
-- Native arena proof for P2/P7 (`scripts/check/check-native-collection-arena-proof.shs`): initially failed on `hash` (rc 139) and `ordered` (rc 1). Both root causes fixed 2026-12-02 (`doc/08_tracking/bug/native_collection_selection_hash_segv_ordered_panic_2026-12-02.md`); all 4 policies (`off`, `linear`, `hash`, `ordered`) now pass with identical MIR (plain + arena-scoped, 4589 bytes), identical Dict transcripts, and identical arena promote (`PASS - 4 policies`). Observed native ns/op (`i64 n=8 / i64 n=300 / text n=8 / text n=300`): `off` `16 / 18 / 28 / 29`, `linear` `1405 / 4895 / 1598 / 15082`, `hash` `742 / 968 / 758 / 1207`, `ordered` `1072 / 1355 / 1500 / 2053`. Selection stays experiments-only until native point-op throughput is competitive with `Dict`.
-- Native `expect_panic` variant: landed (#13606) via subprocess probe isolation on `release/1.0.0`.
+- S2 Linux `/proc/<pid>/status` `VmRSS` shard-worker totals (proposed `check-process-tree-rss.shs`): Linux-host-only (`review-only from Windows`; Windows S1/S3 + P5 landed in #13665).
+- `AttributeStoreV1<i64>` (`extra`, `op`) on Cranelift native (`native_erased_generic_optional_return_2026-11-15`): fails `expr_attr_i64_round_trips` and stays fail-closed on `direct` (`s_val` `AttributeStoreV1<text>` activates cleanly natively).
+- Pointer layouts: language-blocked on stable element handle across growth/rehash.
+- Seed binary rebuild containing #13583 fail-closed `config.rs` fix (held for post-Dec-4 Fable review).
 - `use lazy` deferral covers the interpreter lane only; the JIT lane is still eager.
 - Filed bugs: `interpreter_generic_overload_candidate_never_scores_2026-11-30.md`, `seed_call_arg_operator_index_may_run_twice_2026-11-30.md`.
-- Fable re-review of Opus-only PRs after Dec 4.
+- Fable re-review of Opus/Pro-only PRs after Dec 4.
 
 ## Owner decisions (2026-11-29)
 - Panic-only branches stay in the 95% decision-coverage denominator and are tested via `expect_panic`.
