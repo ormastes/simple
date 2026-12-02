@@ -674,7 +674,7 @@ only its statics are keyed by owner.
       a private-fn visibility error. Its fixture declares no enum or class, and
       it was not re-run on the base source.
 - Seed `C:/dev/keep/seeds/simple-local-20261203-enumflat.exe` (bootstrap
-  profile, built at `c8dd36ccbed`, sha256 prefix be00abb32bf39646). Probes are
+  profile, built at `92a6dd146be`, sha256 prefix 50b074086dd8ca49). Probes are
   in `C:/dev/lanes/enum-flat-probes/src/pkg`; columns are enumkey (before) and
   enumflat (after):
   - `main2`: `dot5=2 dots=10 mg5=2 mgs=10` before, `dot5=2 dots=1 mg5=2 mgs=1` after.
@@ -690,3 +690,19 @@ only its statics are keyed by owner.
   - enumkey: 32.9, 34.2, 31.5 s (mean 32.9).
   - enumflat: 31.6, 34.5, 32.0 s (mean 32.7).
   - `mir_hash=483848787` on all runs; RSS about 1345 MB on both. Parity.
+- Callers other than the entry, both lanes, all green. These 3 tests were
+  added after the fix, so they guard behaviour rather than discriminate:
+  - the second-loaded enum calling its own statics, including a static that
+    calls a sibling;
+  - a third module importing the second-loaded enum;
+  - a third module importing a class loaded after a same-named enum.
+- `clear_entry_owner_classes` now also drops `<entry>` from
+  `ENUM_NAME_OWNERS`, so an in-process re-run of an entry records its enums
+  afresh.
+- Lib tests filtered to `census enum_static module_cache evaluation_helpers`:
+  35/35 pass, including `enum_and_class_census_are_independent`.
+- `simple-compiler` warning count is unchanged (9).
+- p7 re-check on the final seed (2 interleaved pairs, CPU):
+  - enumkey: 33.8, 33.5 s.
+  - enumflat: 33.7, 32.1 s.
+  - `mir_hash=483848787`.
