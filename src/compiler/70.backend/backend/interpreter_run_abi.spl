@@ -27,6 +27,7 @@ use std.nogc_sync_mut.simd.{has_avx2, has_sse, has_neon, has_rvv}
 use std.common.hash.xxh3.{xxh3_128_hex}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.common.text_bytes.{text_to_utf8_bytes}
+use std.common.crypto.sha256.{sha256_bytes}
 use std.common.math.math.{
     math_abs, math_cbrt, math_cos, math_exp, math_fma, math_hypot,
     math_max, math_min, math_pow, math_round, math_sin, math_sqrt,
@@ -348,6 +349,26 @@ fn interpreter_bytes_to_text_abi(args: [Value]) -> Result<Value, BackendError>:
     match bytes_to_text_checked(bytes):
         case Ok(converted): Ok(Value.String(converted))
         case Err(_): Ok(Value.Nil)
+
+fn interpreter_tls13_sha256_abi(args: [Value]) -> Result<Value, BackendError>:
+    if args.len() != 1:
+        return Err(BackendError.runtime_error("rt_tls13_sha256 takes one argument", None))
+    var bytes: [u8] = []
+    match args[0]:
+        case Value.Array(items):
+            for item in items:
+                match item:
+                    case Value.Int(byte):
+                        if byte < 0 or byte > 255:
+                            return Ok(Value.Array([]))
+                        bytes.push(byte as u8)
+                    case _: return Ok(Value.Array([]))
+        case _: return Ok(Value.Array([]))
+    val digest = sha256_bytes(bytes)
+    var out: [Value] = []
+    for b in digest:
+        out.push(Value.Int(b as i64))
+    Ok(Value.Array(out))
 
 # Keep no-follow and size admission in the compiled filesystem owner. Only
 # marshal the retained binary content into values for the interpreted caller.
@@ -715,6 +736,14 @@ fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], p
         return Some(Ok(Value.Tuple([Value.String(prt_out), Value.String(prt_err), Value.Int(prt_code.to_i64())])))
     if name == "rt_package_host_evidence" and module_name == "lib.nogc_sync_mut.sffi.platform" and args.len() == 0:
         return Some(Ok(Value.String(package_host_evidence_raw())))
+    if name == "rt_text_to_bytes":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_text_to_bytes takes one argument", None)))
+        match args[0]:
+            case Value.String(s): return Some(Ok(interpreter_bytes_value(s)))
+            case _: return Some(Ok(Value.Nil))
+    if name == "rt_tls13_sha256":
+        return Some(interpreter_tls13_sha256_abi(args))
     if name == "rt_bytes_to_text" and (module_name == "lib.common.base_encoding.utilities" or module_name == "lib.common.text_bytes"):
         return Some(interpreter_bytes_to_text_abi(args))
     if module_name == "lib.nogc_sync_mut.io.file_ops":

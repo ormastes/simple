@@ -1,0 +1,97 @@
+# Fast-closure regression spec for Tier 1 compiler, interpreter, and borrow_graph fixes.
+#
+# Live runtime checks cover `borrow_graph.spl` (qualified PlaceBase, PlaceElem,
+# and BorrowKind patterns across equality, conflict detection, and formatting);
+# source-contract guards cover all 8 modified compiler files while keeping the
+# module closure lightweight (~108 modules).
+
+use std.spec
+use std.io_runtime.{file_read}
+use compiler.borrow.borrow_check.borrow_graph.{
+    Place, PlaceBase, PlaceElem, BorrowKind,
+    place_base_equals, place_elem_equals,
+    place_elem_may_overlap, place_conflicts_with,
+    borrow_kind_to_text, place_to_text,
+    kind_conflicts_with, kind_is_mutable
+}
+
+describe "Tier 1 compiler, interpreter, and borrow_graph fixes":
+    it "evaluates BorrowKind mutability, conflicts, and text without bare patterns":
+        expect(kind_is_mutable(BorrowKind.Shared)).to_equal(false)
+        expect(kind_is_mutable(BorrowKind.Mutable)).to_equal(true)
+        expect(kind_is_mutable(BorrowKind.Unique)).to_equal(true)
+
+        expect(kind_conflicts_with(BorrowKind.Shared, BorrowKind.Shared)).to_equal(false)
+        expect(kind_conflicts_with(BorrowKind.Shared, BorrowKind.Mutable)).to_equal(true)
+        expect(kind_conflicts_with(BorrowKind.Shared, BorrowKind.Unique)).to_equal(true)
+        expect(kind_conflicts_with(BorrowKind.Mutable, BorrowKind.Shared)).to_equal(true)
+        expect(kind_conflicts_with(BorrowKind.Unique, BorrowKind.Shared)).to_equal(true)
+
+        expect(borrow_kind_to_text(BorrowKind.Shared)).to_equal("shared")
+        expect(borrow_kind_to_text(BorrowKind.Mutable)).to_equal("mutable")
+        expect(borrow_kind_to_text(BorrowKind.Unique)).to_equal("unique")
+
+    it "evaluates PlaceBase/PlaceElem equality, overlap, conflicts, and formatting":
+        expect(place_base_equals(PlaceBase.Local(1), PlaceBase.Local(1))).to_equal(true)
+        expect(place_base_equals(PlaceBase.Local(1), PlaceBase.Static("x"))).to_equal(false)
+        expect(place_base_equals(PlaceBase.Promoted(2), PlaceBase.Promoted(2))).to_equal(true)
+
+        expect(place_elem_equals(PlaceElem.Deref, PlaceElem.Deref)).to_equal(true)
+        expect(place_elem_equals(PlaceElem.Deref, PlaceElem.Field(0))).to_equal(false)
+        expect(place_elem_equals(PlaceElem.Field(1), PlaceElem.Field(1))).to_equal(true)
+
+        expect(place_elem_may_overlap(PlaceElem.Field(0), PlaceElem.Field(1))).to_equal(false)
+        expect(place_elem_may_overlap(PlaceElem.Index(0), PlaceElem.ConstantIndex(2))).to_equal(true)
+        expect(place_elem_may_overlap(PlaceElem.Deref, PlaceElem.Field(0))).to_equal(false)
+
+        val p_root = Place(base: PlaceBase.Local(1), projections: [])
+        val p_f0 = Place(base: PlaceBase.Local(1), projections: [PlaceElem.Field(0)])
+        val p_f1 = Place(base: PlaceBase.Local(1), projections: [PlaceElem.Field(1)])
+        expect(place_conflicts_with(p_f0, p_f1)).to_equal(false)
+        expect(place_conflicts_with(p_f0, p_root)).to_equal(true)
+
+        val p_fmt = Place(base: PlaceBase.Local(1), projections: [PlaceElem.Field(2), PlaceElem.Deref])
+        expect(place_to_text(p_fmt)).to_equal("*local(1).f2")
+
+    it "retains root-cause source-contract guards across all 8 modified compiler files":
+        val bg_src = file_read("src/compiler/55.borrow/borrow_check/borrow_graph.spl")
+        expect(bg_src).to_contain("case BorrowKind.Shared:")
+        expect(bg_src).to_contain("case PlaceBase.Local(local_id):")
+
+        val interp_src = file_read("src/compiler/70.backend/backend/interpreter.spl")
+        expect(interp_src).to_contain("fn interp_int_dict_key_prefix")
+        expect(interp_src).to_contain("fn interp_str_dict_key_prefix")
+        expect(interp_src).to_contain("fn interp_dict_key_encode")
+        expect(interp_src).to_contain("fn interp_dict_key_decode")
+        expect(interp_src).to_contain("int_prefix.byte_len()")
+        expect(interp_src).to_contain("fn interp_dict_key_display")
+
+        val binop_src = file_read("src/compiler/70.backend/backend/interpreter_binop.spl")
+        expect(binop_src).to_contain("interp_dict_key_encode(needle)")
+
+        val cmp_src = file_read("src/compiler/70.backend/backend/interpreter_compare.spl")
+        expect(cmp_src).to_contain("val op_t: HirUnaryOp = op")
+        expect(cmp_src).to_contain("val lt_t: text = lt")
+        expect(cmp_src).to_contain("val lvs: [Value] = lvals")
+
+        val ctl_src = file_read("src/compiler/70.backend/backend/interpreter_control.spl")
+        expect(ctl_src).to_contain("case \"len\" | \"length\":")
+        expect(ctl_src).to_contain("interp_dict_key_decode(k)")
+        expect(ctl_src).to_contain("case \"get\":")
+        expect(ctl_src).to_contain("interp_dict_key_encode(a[0])")
+
+        val expr_src = file_read("src/compiler/70.backend/backend/interpreter_expr.spl")
+        expect(expr_src).to_contain("val op_disc = interp_binop_disc(bin_op_t)")
+        expect(expr_src).to_contain("if op_disc == 13:")
+        expect(expr_src).to_contain("if op_disc == 14:")
+        expect(expr_src).to_contain("interp_dict_key_encode(key)")
+
+        val plc_src = file_read("src/compiler/70.backend/backend/interpreter_places.spl")
+        expect(plc_src).to_contain("val els: [Value] = elements")
+        expect(plc_src).to_contain("interp_dict_key_display(idx_key_v)")
+        expect(plc_src).to_contain("interp_dict_key_display(key)")
+
+        val abi_src = file_read("src/compiler/70.backend/backend/interpreter_run_abi.spl")
+        expect(abi_src).to_contain("fn interpreter_tls13_sha256_abi")
+        expect(abi_src).to_contain("if name == \"rt_text_to_bytes\":")
+        expect(abi_src).to_contain("name == \"rt_tls13_sha256\"")
