@@ -123,6 +123,77 @@ fn two_outers_one_inner(i: Inner) -> i64:
     make_from_param(i)
     make_from_param(i)
     0
+
+fn make_ok(n: i64) -> Result<Memo, i64>:
+    if n < 0:
+        return Err(-9)
+    Ok(Memo(content: "m", length: n, inner: Inner(v: n)))
+
+fn make_some(n: i64) -> Option<Memo>:
+    if n < 0:
+        return None
+    Some(Memo(content: "s", length: n, inner: Inner(v: n)))
+
+fn relay_ok(x: Memo) -> Result<Memo, i64>:
+    Ok(x)
+
+fn relay_ok_leak(x: Memo) -> Result<Memo, i64>:
+    STASH_INNER.push(x.inner)
+    Ok(x)
+
+fn make_ok_from_param(i: Inner) -> Result<Memo, i64>:
+    Ok(Memo(content: "p", length: 1, inner: i))
+
+fn make_ok_shared(n: i64) -> Result<Memo, i64>:
+    val i = Inner(v: n)
+    STASH_INNER.push(i)
+    Ok(Memo(content: "s", length: n, inner: i))
+
+fn drop_ok() -> i64:
+    make_ok(1)
+    0
+
+fn drop_some() -> i64:
+    make_some(1)
+    0
+
+fn drop_relay_ok(m: Memo) -> i64:
+    relay_ok(m)
+    0
+
+fn drop_relay_ok_leak(m: Memo) -> i64:
+    relay_ok_leak(m)
+    0
+
+fn drop_ok_from_param(i: Inner) -> i64:
+    make_ok_from_param(i)
+    0
+
+fn drop_ok_shared() -> i64:
+    make_ok_shared(1)
+    0
+
+fn read_ok_scalar() -> i64:
+    val r = make_ok(2)
+    r.unwrap().inner.v
+
+fn read_some_scalar() -> i64:
+    val r = make_some(2)
+    r.unwrap().inner.v + r.unwrap().length
+
+fn ok_inner_stored() -> i64:
+    val r = make_ok(4)
+    val k = r.unwrap().inner
+    STASH_INNER.push(k)
+    0
+
+fn ok_inner_returned() -> Inner:
+    val r = make_ok(3)
+    r.unwrap().inner
+
+fn ok_inner_passed() -> i64:
+    val r = make_ok(5)
+    take_inner(r.unwrap().inner)
 "#;
 
 fn frees_in(func_name: &str) -> usize {
@@ -154,6 +225,42 @@ fn dropped_relay_inner_is_freed() {
 #[test]
 fn field_read_fresh_literal_inner_is_freed() {
     assert_eq!(frees_in("read_scalar"), 2);
+}
+
+// ---- POSITIVE: wrapped Ok/Some payloads (outer + inner) ----------------------
+
+#[test]
+fn dropped_wrapped_literal_inner_is_freed() {
+    assert_eq!(frees_in("drop_ok"), 2);
+    assert_eq!(frees_in("drop_some"), 2);
+}
+
+#[test]
+fn dropped_wrapped_relay_inner_is_freed() {
+    assert_eq!(frees_in("drop_relay_ok"), 2);
+}
+
+#[test]
+fn field_read_wrapped_inner_is_freed() {
+    assert_eq!(frees_in("read_ok_scalar"), 2);
+    assert_eq!(frees_in("read_some_scalar"), 2);
+}
+
+// ---- NEGATIVE (live): wrapped payload inner not solely owned -------------------
+
+#[test]
+fn wrapped_inner_not_solely_owned_not_freed() {
+    for (f, max) in [
+        ("drop_ok_from_param", NEG_W_FROM_PARAM),
+        ("drop_ok_shared", NEG_W_SHARED),
+        ("drop_relay_ok_leak", NEG_W_RELAY_ESCAPE),
+        ("ok_inner_stored", NEG_W_STORED),
+        ("ok_inner_returned", NEG_W_RETURNED),
+        ("ok_inner_passed", NEG_W_PASSED),
+    ] {
+        let n = frees_in(f);
+        assert!(n <= max, "{f}: wrapped payload inner must never be freed (got {n}, max {max})");
+    }
 }
 
 // ---- NEGATIVE (live): the inner block is not solely owned ---------------------
@@ -223,3 +330,11 @@ const NEG_STORED: usize = 1;
 const NEG_PASSED: usize = 1;
 const NEG_TWO_OUTERS: usize = 2;
 
+
+// Outer-only baselines of the wrapped shapes (measured before inner freeing).
+const NEG_W_FROM_PARAM: usize = 1;
+const NEG_W_SHARED: usize = 1;
+const NEG_W_RELAY_ESCAPE: usize = 1;
+const NEG_W_STORED: usize = 1;
+const NEG_W_RETURNED: usize = 1;
+const NEG_W_PASSED: usize = 1;
