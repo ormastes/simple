@@ -6,9 +6,10 @@ use std.spec.*
 use std.io_runtime.{file_read}
 use compiler.interp.execir.{
     ExecIrEncoder, ExecIrFnPlan, ExecIrCodeBuilder,
-    execir_emit4, execir_emit_function, execir_encode_call
+    execir_emit4, execir_emit_function, execir_encode_call, execir_run_module
 }
 use compiler.mir.mir_instructions.*
+use compiler.mir.mir_instruction_support.{SwitchCase}
 use compiler.hir.hir_types.{SymbolId}
 use compiler.common.attributes.{vhdl_hardware_metadata_default}
 
@@ -120,17 +121,17 @@ describe "ExecIR code builder emission":
             xe_all_opcodes_entry(), {"callee": xe_callee_fn()})
         assert_true(encoded != nil)
         val expected = [
-            42, 0, 0, 0, 1, 25, 0, 0, 3, 12, 0, 0,
+            42, 0, 0, 0, 1, 25, 0, 0,
             1, 1, 7, 0, 1, 2, 1, 0, 2, 3, 1, 0, 2, 4, 3, 0,
             10, 5, 1, 2, 11, 6, 1, 2, 12, 7, 1, 2, 13, 8, 1, 2,
             14, 9, 1, 2, 15, 10, 1, 2, 16, 11, 1, 2, 17, 12, 1, 2,
             18, 13, 1, 2, 19, 14, 1, 2, 20, 15, 1, 2, 21, 16, 1, 2,
             22, 17, 1, 2, 23, 18, 1, 2, 24, 19, 1, 2, 25, 20, 1, 2,
             30, 21, 1, 0, 31, 22, 1, 0, 32, 23, 1, 0,
-            41, 0, 1, 0, 41, 1, 2, 0, 40, 24, 136, 1,
-            40, -1, 136, 1, 3, 124, 0, 0, 4, 2, 128, 132,
+            41, 0, 1, 0, 41, 1, 2, 0, 40, 24, 132, 1,
+            40, -1, 132, 1, 3, 120, 0, 0, 4, 2, 124, 128,
             5, 24, 0, 0, 5, 25, 0, 0,
-            42, 0, 0, 0, 3, 144, 0, 0, 5, 0, 0, 0
+            42, 0, 0, 0, 5, 0, 0, 0
         ]
         expect(encoded.unwrap().code).to_equal(expected)
 
@@ -143,8 +144,56 @@ describe "ExecIR code builder emission":
         val encoded_false = execir_encode_call(bool_false, {})
         assert_true(encoded_false != nil)
         expect(encoded_false.unwrap().code).to_equal([
-            3, 4, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0
+            1, 0, 0, 0, 5, 0, 0, 0
         ])
+
+    it "emits prologue JMP only when entry_block is not first and encodes Switch/Intrinsic/Nop":
+        # @req: REQ-COMPILER-INTERP-001
+        val non_zero_entry = MirFunction(
+            symbol: SymbolId.new(-1), name: "nz_entry",
+            signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+            locals: [xe_local(0, LocalKind.Temp)],
+            blocks: [
+                xe_block(0, [], MirTerminator.Ret(Some(mir_operand_const_int(99)))),
+                xe_block(1, [
+                    xe_inst(MirInstKind.Nop),
+                    xe_inst(MirInstKind.Drop(xe_lid(0))),
+                    xe_inst(MirInstKind.DebugValue(xe_lid(0), "v")),
+                    xe_inst(MirInstKind.Intrinsic(Some(xe_lid(0)), "abs", [mir_operand_const_int(-42)]))
+                ], MirTerminator.Ret(Some(mir_operand_copy(xe_lid(0)))))
+            ],
+            entry_block: BlockId.new(1),
+            span: None, generic_params: [], is_generic_template: false,
+            specialization_of: None, type_bindings: {}, layout_phase: None,
+            is_kernel: false, gpu_target: "", gpu_backend_order: "",
+            is_export_c: false, export_name: "",
+            has_fast_math: false, unroll_factor: 0, pipeline_ii: 0, memory_banks: 0
+        )
+        val nz_mod = execir_encode_call(non_zero_entry, {})
+        assert_true(nz_mod.is_some())
+        # Non-zero entry block emits prologue JMP (opcode 3) to block 1 at pc 12
+        expect(nz_mod.unwrap().code[0]).to_equal(1)
+        expect(nz_mod.unwrap().code[4]).to_equal(3)
+        expect(nz_mod.unwrap().code[5]).to_equal(12)
+        val nz_res = execir_run_module(nz_mod.unwrap())
+        expect(nz_res[0] ?? -1).to_equal(42)
+
+        val sw_fn = xe_fn("sw", [xe_local(0, LocalKind.Temp), xe_local(1, LocalKind.Temp)], [
+            xe_block(0, [
+                xe_inst(MirInstKind.Intrinsic(Some(xe_lid(0)), "min", [mir_operand_const_int(7), mir_operand_const_int(3)])),
+                xe_inst(MirInstKind.Intrinsic(Some(xe_lid(1)), "max", [mir_operand_copy(xe_lid(0)), mir_operand_const_int(2)]))
+            ], MirTerminator.Switch(mir_operand_copy(xe_lid(1)), [
+                SwitchCase(value: 2, target: BlockId.new(1)),
+                SwitchCase(value: 3, target: BlockId.new(2))
+            ], BlockId.new(3))),
+            xe_block(1, [], MirTerminator.Ret(Some(mir_operand_const_int(100)))),
+            xe_block(2, [], MirTerminator.Ret(Some(mir_operand_const_int(200)))),
+            xe_block(3, [], MirTerminator.Ret(Some(mir_operand_const_int(300))))
+        ])
+        val sw_mod = execir_encode_call(sw_fn, {})
+        assert_true(sw_mod.is_some())
+        val sw_res = execir_run_module(sw_mod.unwrap())
+        expect(sw_res[0] ?? -1).to_equal(200)
 
     it "keeps instruction fallback branches fail closed":
         # Missing entry block, missing Arg register, and unsupported instruction.

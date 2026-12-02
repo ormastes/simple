@@ -22,6 +22,13 @@ use compiler.interp.execir.{ExecIrModule, ExecIrArenaCtx, execir_encode_call, ex
 use compiler.interp.mir_simd_interpreter.{MirSimdState, MirSimdShape}
 use compiler.common.diagnostics.span.{Span}
 use std.io_runtime.{env_get_opt}
+use std.nogc_sync_mut.fault_detection.{
+    loop_safety_fast_ok,
+    get_fault_execution_limit,
+    increment_recursion_depth,
+    decrement_recursion_depth,
+    get_max_recursion_depth
+}
 
 @unsafe(reason: "raw enum discriminant used only for corrupt-value diagnostics", capabilities: [ffi])
 extern fn rt_enum_discriminant<T>(value: T) -> i64
@@ -49,6 +56,13 @@ class ExecIrMemoEntry:
     encoded: bool
     module: ExecIrModule?
     arena: ExecIrArenaCtx?
+
+class ExecIrFpSlot:
+    """Integer-fingerprint slot for zero-string-alloc ExecIR memo lookup."""
+    name: text
+    h1: i64
+    h2: i64
+    memo: ExecIrMemoEntry
 
 fn _execir_hash_step(h: i64, x: i64, mult: i64) -> i64:
     """Mix one 64-bit integer into a 31-bit rolling hash without signed overflow."""
@@ -144,6 +158,11 @@ class MirInterpreter:
     # reused across runs (memory efficiency). Kill switch: SIMPLE_EXECIR=0.
     execir_enabled: bool
     execir_entries: {text: ExecIrMemoEntry}
+    execir_by_fp: {i64: ExecIrFpSlot}
+    execir_fast_name: text
+    execir_fast_h1: i64
+    execir_fast_h2: i64
+    execir_fast_memo: ExecIrMemoEntry?
     execir_probe_count: i64
     pending_exception_type_tag: i64
     simd_state: MirSimdState
@@ -200,6 +219,11 @@ impl MirInterpreter:
             # Read once at startup (default ON); never re-read per call.
             execir_enabled: (env_get_opt("SIMPLE_EXECIR") ?? "") != "0",
             execir_entries: {},
+            execir_by_fp: {},
+            execir_fast_name: "",
+            execir_fast_h1: 0,
+            execir_fast_h2: 0,
+            execir_fast_memo: None,
             execir_probe_count: 0,
             pending_exception_type_tag: 0,
             simd_state: MirSimdState.create()
@@ -452,6 +476,11 @@ impl MirInterpreter:
         # Invalidate the ExecIR memo: encoded CALL targets bind to a table
         # snapshot, so a new table must force re-probe.
         self.execir_entries = {}
+        self.execir_by_fp = {}
+        self.execir_fast_name = ""
+        self.execir_fast_h1 = 0
+        self.execir_fast_h2 = 0
+        self.execir_fast_memo = None
 
     me _resolve_function(name: text) -> MirFunction?:
         """Resolve a callee by name with a one-entry cache for repeated
@@ -1319,26 +1348,30 @@ impl MirInterpreter:
         arr
 
     me _release_frame_dicts(locals_dict: {i64: i64}, blocks_dict: {i64: MirBlock}):
-        """Return a finished inner frame's dicts to the bounded pool (max 8 each).
+        """Return a finished inner frame's dicts to the bounded pool (max 128 each).
         Pool exhaustion is safe: over-limit dicts are simply dropped."""
-        if self.frame_locals_pool.len() < 8:
+        if self.frame_locals_pool.len() < 128:
             self.frame_locals_pool.push(locals_dict)
-        if self.frame_blocks_pool.len() < 8:
+        if self.frame_blocks_pool.len() < 128:
             self.frame_blocks_pool.push(blocks_dict)
 
     me _release_frame_dense(dl: [i64], dls: [bool], dbs: [i64], dbl: [MirBlock]):
-        """Return finished inner dense-frame arrays to the bounded pool (max 8 each)."""
-        if self.frame_dense_locals_pool.len() < 8:
+        """Return finished inner dense-frame arrays to the bounded pool (max 128 each)."""
+        if self.frame_dense_locals_pool.len() < 128:
             self.frame_dense_locals_pool.push(dl)
-        if self.frame_dense_locals_set_pool.len() < 8:
+        if self.frame_dense_locals_set_pool.len() < 128:
             self.frame_dense_locals_set_pool.push(dls)
-        if self.frame_dense_block_slots_pool.len() < 8:
+        if self.frame_dense_block_slots_pool.len() < 128:
             self.frame_dense_block_slots_pool.push(dbs)
-        if self.frame_dense_blocks_list_pool.len() < 8:
+        if self.frame_dense_blocks_list_pool.len() < 128:
             self.frame_dense_blocks_list_pool.push(dbl)
 
     me _call_function(callee: MirFunction, args: [MirOperand]) -> (i64?, InterpError?):
         """Call a function by saving state, executing, and restoring."""
+        if not increment_recursion_depth():
+            val depth_limit = get_max_recursion_depth()
+            return (None, Some(InterpError.RuntimeError(message: "Stack overflow: recursion depth exceeded limit ({depth_limit}) in {callee.name}")))
+
         # Evaluate arguments before saving state
         var arg_values: [i64] = []
         for arg in args:
@@ -1407,9 +1440,20 @@ impl MirInterpreter:
         # `Some(0)` to falsy in the bootstrap seed interpreter (same class
         # of bug as the landed var_reassign_written_local fix), which would
         # make this loop exit immediately whenever the current block is 0.
-        var max_iter = 10000
+        var step_count: i64 = 0
+        val exec_limit = get_fault_execution_limit()
         var has_block = true
-        while has_block and not self.has_returned and max_iter > 0:
+        while has_block and not self.has_returned:
+            if exec_limit > 0 and step_count >= exec_limit:
+                self._record_error_frame()
+                self._pop_call_stack()
+                decrement_recursion_depth()
+                return (None, Some(InterpError.RuntimeError(message: "Execution limit ({exec_limit}) exceeded")))
+            if (step_count & 63) == 0 and not loop_safety_fast_ok():
+                self._record_error_frame()
+                self._pop_call_stack()
+                decrement_recursion_depth()
+                return (None, Some(InterpError.RuntimeError(message: "Execution timeout exceeded")))
             match self.current_block:
                 case Some(block_id):
                     val block = self._get_block(block_id)
@@ -1421,6 +1465,7 @@ impl MirInterpreter:
                             # name FIRST; the pop destroys it.
                             self._record_error_frame()
                             self._pop_call_stack()
+                            decrement_recursion_depth()
                             return (None, error)
                         if self.has_returned:
                             break
@@ -1430,22 +1475,19 @@ impl MirInterpreter:
                         if error.?:
                             self._record_error_frame()
                             self._pop_call_stack()
+                            decrement_recursion_depth()
                             return (None, error)
 
-                    max_iter = max_iter - 1
+                    step_count = step_count + 1
                 case None:
                     has_block = false
-
-        if max_iter == 0:
-            self._record_error_frame()
-            self._pop_call_stack()
-            return (None, Some(InterpError.RuntimeError(message: "Infinite loop in called function")))
 
         # Capture return value
         val ret_val = self.return_value
 
         # Restore caller state from call stack
         self._pop_call_stack()
+        decrement_recursion_depth()
 
         (ret_val, None)
 
@@ -1597,121 +1639,127 @@ impl MirInterpreter:
     # Function Execution
     # ========================================================================
 
-    fn _execir_key(func: MirFunction) -> text:
-        """Shallow memo key: name + shape + single-pass structural fingerprint.
-
-        Name + block/local counts alone collide when two functions share both
-        but differ in const payloads or call origins, so fold call origins/targets
-        and entry-block instruction kinds/consts in a single pass with zero
-        per-instruction string allocations.
-        """
+    fn _execir_fingerprint(func: MirFunction) -> (i64, i64):
+        """Zero-string-allocation structural fingerprint for ExecIR caching."""
         val entry_id = func.entry_block.id
-        var h1: i64 = (func.blocks.len() * 131 + func.locals.len() * 17 + entry_id * 7) & 0x7FFFFFFF
-        var h2: i64 = (entry_id * 977 + func.blocks.len() * 31 + func.locals.len()) & 0x7FFFFFFF
+        val blocks = func.blocks
+        val nblocks = blocks.len()
+        var h1: i64 = (nblocks * 131 + func.locals.len() * 17 + entry_id * 7) & 0x7FFFFFFF
+        var h2: i64 = (entry_id * 977 + nblocks * 31 + func.locals.len()) & 0x7FFFFFFF
         val m1: i64 = 16777619
         val m2: i64 = 65599
-        for block in func.blocks:
-            val bid = block.id.id
-            val is_entry = bid == entry_id
-            for inst in block.instructions:
+        var entry_idx: i64 = -1
+        if entry_id >= 0 and entry_id < nblocks and blocks[entry_id].id.id == entry_id:
+            entry_idx = entry_id
+        else:
+            var si: i64 = 0
+            while si < nblocks:
+                if blocks[si].id.id == entry_id:
+                    entry_idx = si
+                    break
+                si = si + 1
+        if entry_idx >= 0:
+            val eblk = blocks[entry_idx]
+            h1 = _execir_hash_step(h1, entry_id, m1)
+            h2 = _execir_hash_step(h2, entry_id, m2)
+            for inst in eblk.instructions:
                 match inst.kind:
                     case Call(_, target, _):
                         val cname = _extract_func_name(target) ?? ""
                         val otag = _execir_origin_tag(target.call_origin)
-                        h1 = _execir_hash_step(h1, 101, m1)
-                        h1 = _execir_hash_step(h1, bid, m1)
-                        h1 = _execir_hash_step(h1, otag, m1)
-                        h1 = _execir_hash_text(h1, cname, m1)
-                        h2 = _execir_hash_step(h2, 101, m2)
-                        h2 = _execir_hash_step(h2, bid, m2)
-                        h2 = _execir_hash_step(h2, otag, m2)
-                        h2 = _execir_hash_text(h2, cname, m2)
-                        if is_entry:
-                            h1 = _execir_hash_step(h1, 91, m1)
-                            h2 = _execir_hash_step(h2, 91, m2)
+                        h1 = _execir_hash_text(_execir_hash_step(_execir_hash_step(_execir_hash_step(h1, 101, m1), entry_id, m1), otag, m1), cname, m1)
+                        h2 = _execir_hash_text(_execir_hash_step(_execir_hash_step(_execir_hash_step(h2, 101, m2), entry_id, m2), otag, m2), cname, m2)
                     case CallIndirect(_, target, _, _):
                         val otag = _execir_origin_tag(target.call_origin)
-                        h1 = _execir_hash_step(h1, 102, m1)
-                        h1 = _execir_hash_step(h1, bid, m1)
-                        h1 = _execir_hash_step(h1, otag, m1)
-                        h2 = _execir_hash_step(h2, 102, m2)
-                        h2 = _execir_hash_step(h2, bid, m2)
-                        h2 = _execir_hash_step(h2, otag, m2)
-                        if is_entry:
-                            h1 = _execir_hash_step(h1, 92, m1)
-                            h2 = _execir_hash_step(h2, 92, m2)
+                        h1 = _execir_hash_step(_execir_hash_step(_execir_hash_step(h1, 102, m1), entry_id, m1), otag, m1)
+                        h2 = _execir_hash_step(_execir_hash_step(_execir_hash_step(h2, 102, m2), entry_id, m2), otag, m2)
                     case Const(_, value, _):
-                        if is_entry:
-                            match value:
-                                case Int(v):
-                                    h1 = _execir_hash_step(h1, 11, m1)
-                                    h1 = _execir_hash_step(h1, v, m1)
-                                    h2 = _execir_hash_step(h2, 11, m2)
-                                    h2 = _execir_hash_step(h2, v, m2)
-                                case Bool(b):
-                                    val bv = if b: 1 else: 0
-                                    h1 = _execir_hash_step(h1, 12, m1)
-                                    h1 = _execir_hash_step(h1, bv, m1)
-                                    h2 = _execir_hash_step(h2, 12, m2)
-                                    h2 = _execir_hash_step(h2, bv, m2)
-                                case Float(_):
-                                    h1 = _execir_hash_step(h1, 13, m1)
-                                    h2 = _execir_hash_step(h2, 13, m2)
-                                case Str(sv):
-                                    h1 = _execir_hash_text(_execir_hash_step(h1, 14, m1), sv, m1)
-                                    h2 = _execir_hash_text(_execir_hash_step(h2, 14, m2), sv, m2)
-                                case Array(elems):
-                                    h1 = _execir_hash_step(_execir_hash_step(h1, 15, m1), elems.len(), m1)
-                                    h2 = _execir_hash_step(_execir_hash_step(h2, 15, m2), elems.len(), m2)
-                                case Tuple(elems):
-                                    h1 = _execir_hash_step(_execir_hash_step(h1, 16, m1), elems.len(), m1)
-                                    h2 = _execir_hash_step(_execir_hash_step(h2, 16, m2), elems.len(), m2)
-                                case Struct(flds):
-                                    h1 = _execir_hash_step(_execir_hash_step(h1, 17, m1), flds.len(), m1)
-                                    h2 = _execir_hash_step(_execir_hash_step(h2, 17, m2), flds.len(), m2)
-                                case Zero:
-                                    h1 = _execir_hash_step(h1, 18, m1)
-                                    h2 = _execir_hash_step(h2, 18, m2)
-                                case _:
-                                    h1 = _execir_hash_step(h1, 19, m1)
-                                    h2 = _execir_hash_step(h2, 19, m2)
+                        match value:
+                            case Int(v):
+                                h1 = _execir_hash_step(_execir_hash_step(h1, 11, m1), v, m1)
+                                h2 = _execir_hash_step(_execir_hash_step(h2, 11, m2), v, m2)
+                            case Bool(b):
+                                val bv = if b: 1 else: 0
+                                h1 = _execir_hash_step(_execir_hash_step(h1, 12, m1), bv, m1)
+                                h2 = _execir_hash_step(_execir_hash_step(h2, 12, m2), bv, m2)
+                            case Float(_):
+                                h1 = _execir_hash_step(h1, 13, m1)
+                                h2 = _execir_hash_step(h2, 13, m2)
+                            case Str(sv):
+                                h1 = _execir_hash_text(_execir_hash_step(h1, 14, m1), sv, m1)
+                                h2 = _execir_hash_text(_execir_hash_step(h2, 14, m2), sv, m2)
+                            case Array(elems):
+                                h1 = _execir_hash_step(_execir_hash_step(h1, 15, m1), elems.len(), m1)
+                                h2 = _execir_hash_step(_execir_hash_step(h2, 15, m2), elems.len(), m2)
+                            case Tuple(elems):
+                                h1 = _execir_hash_step(_execir_hash_step(h1, 16, m1), elems.len(), m1)
+                                h2 = _execir_hash_step(_execir_hash_step(h2, 16, m2), elems.len(), m2)
+                            case Struct(flds):
+                                h1 = _execir_hash_step(_execir_hash_step(h1, 17, m1), flds.len(), m1)
+                                h2 = _execir_hash_step(_execir_hash_step(h2, 17, m2), flds.len(), m2)
+                            case Zero:
+                                h1 = _execir_hash_step(h1, 18, m1)
+                                h2 = _execir_hash_step(h2, 18, m2)
+                            case _:
+                                h1 = _execir_hash_step(h1, 19, m1)
+                                h2 = _execir_hash_step(h2, 19, m2)
                     case Copy(_, _):
-                        if is_entry:
-                            h1 = _execir_hash_step(h1, 21, m1)
-                            h2 = _execir_hash_step(h2, 21, m2)
+                        h1 = _execir_hash_step(h1, 21, m1)
+                        h2 = _execir_hash_step(h2, 21, m2)
                     case Move(_, _):
-                        if is_entry:
-                            h1 = _execir_hash_step(h1, 22, m1)
-                            h2 = _execir_hash_step(h2, 22, m2)
+                        h1 = _execir_hash_step(h1, 22, m1)
+                        h2 = _execir_hash_step(h2, 22, m2)
                     case BinOp(_, op, _, _):
-                        if is_entry:
-                            val bcode = execir_binop_code(op)
-                            h1 = _execir_hash_step(h1, 31, m1)
-                            h1 = _execir_hash_step(h1, bcode, m1)
-                            h2 = _execir_hash_step(h2, 31, m2)
-                            h2 = _execir_hash_step(h2, bcode, m2)
+                        val bcode = execir_binop_code(op)
+                        h1 = _execir_hash_step(_execir_hash_step(h1, 31, m1), bcode, m1)
+                        h2 = _execir_hash_step(_execir_hash_step(h2, 31, m2), bcode, m2)
                     case UnaryOp(_, _, _):
-                        if is_entry:
-                            h1 = _execir_hash_step(h1, 41, m1)
-                            h2 = _execir_hash_step(h2, 41, m2)
+                        h1 = _execir_hash_step(h1, 41, m1)
+                        h2 = _execir_hash_step(h2, 41, m2)
                     case _:
-                        if is_entry:
-                            h1 = _execir_hash_step(h1, 51, m1)
-                            h2 = _execir_hash_step(h2, 51, m2)
-            match block.terminator:
+                        h1 = _execir_hash_step(h1, 51, m1)
+                        h2 = _execir_hash_step(h2, 51, m2)
+            match eblk.terminator:
                 case CallTerminator(_, target, _, _, _, _, _):
                     val tname = _extract_func_name(target) ?? ""
                     val otag = _execir_origin_tag(target.call_origin)
-                    h1 = _execir_hash_step(h1, 103, m1)
-                    h1 = _execir_hash_step(h1, bid, m1)
-                    h1 = _execir_hash_step(h1, otag, m1)
-                    h1 = _execir_hash_text(h1, tname, m1)
-                    h2 = _execir_hash_step(h2, 103, m2)
-                    h2 = _execir_hash_step(h2, bid, m2)
-                    h2 = _execir_hash_step(h2, otag, m2)
-                    h2 = _execir_hash_text(h2, tname, m2)
+                    h1 = _execir_hash_text(_execir_hash_step(_execir_hash_step(_execir_hash_step(h1, 103, m1), entry_id, m1), otag, m1), tname, m1)
+                    h2 = _execir_hash_text(_execir_hash_step(_execir_hash_step(_execir_hash_step(h2, 103, m2), entry_id, m2), otag, m2), tname, m2)
                 case _: pass
-        "{func.name}#{func.blocks.len()}#{func.locals.len()}#{h1}_{h2}"
+        if nblocks > 1:
+            var bi: i64 = 0
+            while bi < nblocks:
+                if bi != entry_idx:
+                    val blk = blocks[bi]
+                    val bid = blk.id.id
+                    h1 = _execir_hash_step(_execir_hash_step(h1, bid, m1), blk.instructions.len(), m1)
+                    h2 = _execir_hash_step(_execir_hash_step(h2, bid, m2), blk.instructions.len(), m2)
+                    for inst in blk.instructions:
+                        match inst.kind:
+                            case Call(_, target, _):
+                                val cname = _extract_func_name(target) ?? ""
+                                val otag = _execir_origin_tag(target.call_origin)
+                                h1 = _execir_hash_text(_execir_hash_step(_execir_hash_step(_execir_hash_step(h1, 101, m1), bid, m1), otag, m1), cname, m1)
+                                h2 = _execir_hash_text(_execir_hash_step(_execir_hash_step(_execir_hash_step(h2, 101, m2), bid, m2), otag, m2), cname, m2)
+                            case CallIndirect(_, target, _, _):
+                                val otag = _execir_origin_tag(target.call_origin)
+                                h1 = _execir_hash_step(_execir_hash_step(_execir_hash_step(h1, 102, m1), bid, m1), otag, m1)
+                                h2 = _execir_hash_step(_execir_hash_step(_execir_hash_step(h2, 102, m2), bid, m2), otag, m2)
+                            case _: pass
+                    match blk.terminator:
+                        case CallTerminator(_, target, _, _, _, _, _):
+                            val tname = _extract_func_name(target) ?? ""
+                            val otag = _execir_origin_tag(target.call_origin)
+                            h1 = _execir_hash_text(_execir_hash_step(_execir_hash_step(_execir_hash_step(h1, 103, m1), bid, m1), otag, m1), tname, m1)
+                            h2 = _execir_hash_text(_execir_hash_step(_execir_hash_step(_execir_hash_step(h2, 103, m2), bid, m2), otag, m2), tname, m2)
+                        case _: pass
+                bi = bi + 1
+        (h1, h2)
+
+    fn _execir_key(func: MirFunction) -> text:
+        """String memo key delegating to the zero-alloc structural fingerprint."""
+        val fp = self._execir_fingerprint(func)
+        "{func.name}#{func.blocks.len()}#{func.locals.len()}#{fp.0}_{fp.1}"
 
     me execute_function(func: MirFunction) -> (i64?, InterpError?):
         """Execute a MIR function and return result.
@@ -1722,19 +1770,42 @@ impl MirInterpreter:
         Otherwise fall through to the tree-walk unchanged. SIMPLE_EXECIR=0
         disables the tier entirely (env read once at create)."""
         if self.execir_enabled and not self.strict_mode:
-            val ekey = self._execir_key(func)
-            var entry_opt = self.execir_entries.get(ekey)
-            if entry_opt.is_none():
-                self.execir_probe_count = self.execir_probe_count + 1
-                val em = execir_encode_call(func, self.function_table)
-                val built = if em.?:
-                    val m = em.unwrap()
-                    ExecIrMemoEntry(encoded: true, module: Some(m), arena: Some(ExecIrArenaCtx.create(m)))
-                else:
-                    ExecIrMemoEntry(encoded: false, module: None, arena: None)
-                self.execir_entries[ekey] = built
-                entry_opt = Some(built)
-            val memo = entry_opt.unwrap()
+            val fp = self._execir_fingerprint(func)
+            val h1 = fp.0
+            val h2 = fp.1
+            var memo_opt: ExecIrMemoEntry? = None
+            if self.execir_fast_memo.? and self.execir_fast_h1 == h1 and self.execir_fast_h2 == h2 and self.execir_fast_name == func.name:
+                memo_opt = self.execir_fast_memo
+            else:
+                val fp_key = (h1 * 2147483647) + h2
+                if val slot = self.execir_by_fp.get(fp_key):
+                    if slot.name == func.name and slot.h1 == h1 and slot.h2 == h2:
+                        memo_opt = Some(slot.memo)
+                        self.execir_fast_name = func.name
+                        self.execir_fast_h1 = h1
+                        self.execir_fast_h2 = h2
+                        self.execir_fast_memo = memo_opt
+                if memo_opt.is_none():
+                    val ekey = "{func.name}#{func.blocks.len()}#{func.locals.len()}#{h1}_{h2}"
+                    var entry_opt = self.execir_entries.get(ekey)
+                    if entry_opt.is_none():
+                        self.execir_probe_count = self.execir_probe_count + 1
+                        val em = execir_encode_call(func, self.function_table)
+                        val built = if em.?:
+                            val m = em.unwrap()
+                            ExecIrMemoEntry(encoded: true, module: Some(m), arena: Some(ExecIrArenaCtx.create(m)))
+                        else:
+                            ExecIrMemoEntry(encoded: false, module: None, arena: None)
+                        self.execir_entries[ekey] = built
+                        entry_opt = Some(built)
+                    val resolved = entry_opt.unwrap()
+                    self.execir_by_fp[fp_key] = ExecIrFpSlot(name: func.name, h1: h1, h2: h2, memo: resolved)
+                    self.execir_fast_name = func.name
+                    self.execir_fast_h1 = h1
+                    self.execir_fast_h2 = h2
+                    self.execir_fast_memo = Some(resolved)
+                    memo_opt = Some(resolved)
+            val memo = memo_opt.unwrap()
             if memo.encoded:
                 self.current_function = func.name
                 self.error_frames = []
@@ -1775,8 +1846,15 @@ impl MirInterpreter:
         self.return_value = None
 
         # Execute blocks until return
-        var max_iterations = 10000  # Prevent infinite loops
-        while self.current_block.? and not self.has_returned and max_iterations > 0:
+        var step_count: i64 = 0
+        val exec_limit = get_fault_execution_limit()
+        while self.current_block.? and not self.has_returned:
+            if exec_limit > 0 and step_count >= exec_limit:
+                self._record_error_frame()
+                return (None, Some(InterpError.RuntimeError(message: "Execution limit ({exec_limit}) exceeded")))
+            if (step_count & 63) == 0 and not loop_safety_fast_ok():
+                self._record_error_frame()
+                return (None, Some(InterpError.RuntimeError(message: "Execution timeout exceeded")))
             val block_id = self.current_block.unwrap()
             val block = self._get_block(block_id)
 
@@ -1796,13 +1874,7 @@ impl MirInterpreter:
                     self._record_error_frame()
                     return (None, error)
 
-            max_iterations = max_iterations - 1
-
-        if max_iterations == 0:
-            if self.debug_enabled:
-                debug("interp", "Infinite loop detected in function: {func.name}")
-            self._record_error_frame()
-            return (None, Some(InterpError.RuntimeError(message: "Infinite loop detected")))
+            step_count = step_count + 1
 
         # Return value from return instruction
         (self.return_value, None)

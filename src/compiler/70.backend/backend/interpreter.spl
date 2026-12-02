@@ -44,52 +44,34 @@ fn interp_hir_stmt_payload_raw(value: HirStmtKind) -> HirExpr?:
     unsafe(capabilities: [ffi]):
         rt_enum_payload(value)
 
-fn interp_int_dict_key_prefix() -> text:
-    """NUL-prefixed internal tag for integer dictionary keys. Returned from a
-    function rather than a module `val` so native LLVM/Cranelift codegen always
-    boxes it with explicit length instead of storing a raw NUL-truncated C string."""
-    "\u0000int:"
-
-fn interp_str_dict_key_prefix() -> text:
-    """NUL-prefixed internal escape tag for text dictionary keys starting with NUL."""
-    "\u0000str:"
-
-fn interp_dict_key_encode(key: Value) -> text?:
-    """Encode a supported runtime dictionary key (`text` or `i64`) into the
-    backing `Dict<text, Value>` key without colliding with plain text keys."""
-    match key:
-        case Value.String(s):
-            if s.starts_with("\u0000"):
-                Some(interp_str_dict_key_prefix() + s)
-            else:
-                Some(s)
-        case Value.Int(n): Some(interp_int_dict_key_prefix() + "{n}")
-        case _: None
-
-fn interp_dict_key_decode(raw: text) -> Value:
-    """Decode a backing `Dict<text, Value>` key back into its runtime Value."""
-    val int_prefix = interp_int_dict_key_prefix()
-    if raw.starts_with(int_prefix):
-        val tail = raw.substring(int_prefix.byte_len(), raw.byte_len())
-        if val iv = tail.parse_int():
-            return backend_value_int_v1(iv)
-    val str_prefix = interp_str_dict_key_prefix()
-    if raw.starts_with(str_prefix):
-        return backend_value_string_v1(raw.substring(str_prefix.byte_len(), raw.byte_len()))
-    backend_value_string_v1(raw)
-
-fn interp_dict_key_display(key: Value) -> text:
-    """Render a dictionary key cleanly for runtime diagnostic messages."""
-    match key:
-        case Value.String(s): s
-        case Value.Int(n): "{n}"
-        case _: key.type_name()
-
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in interp_hir_stmt_expr_discriminant", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 @always_inline
 fn interp_hir_stmt_expr_discriminant() -> i64:
     unsafe(capabilities: [ffi]):
         rt_enum_discriminant(HirStmtKind.Expr(HirExpr(kind: HirExprKind.IntLit(0, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()), span: Span.empty())))
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in interp_hir_stmt_assign_discriminant", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn interp_hir_stmt_assign_discriminant() -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_enum_discriminant(HirStmtKind.Assign(HirExpr(kind: HirExprKind.IntLit(0, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()), span: Span.empty()), None, HirExpr(kind: HirExprKind.IntLit(0, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()), span: Span.empty())))
+
+var _stmt_expr_disc_cache: i64 = -1
+var _stmt_assign_disc_cache: i64 = -1
+
+fn hir_block_needs_scope(block: HirBlock) -> bool:
+    if block.stmts.len() == 0:
+        return false
+    if _stmt_expr_disc_cache < 0:
+        _stmt_expr_disc_cache = interp_hir_stmt_expr_discriminant()
+        _stmt_assign_disc_cache = interp_hir_stmt_assign_discriminant()
+    for stmt in block.stmts:
+        val stmt_t: HirStmt = stmt
+        val d: i64 = unsafe(capabilities: [ffi]):
+            rt_enum_discriminant(stmt_t.kind)
+        if d != _stmt_expr_disc_cache and d != _stmt_assign_disc_cache:
+            return true
+    false
 
 # Cached SIMPLE_INTERP_TRACE state: -1 = uninitialized, 0 = disabled, 1 = enabled.
 # Refreshed once per module entry so hot-path eval/call loops read a scalar
@@ -495,12 +477,11 @@ impl InterpreterBackendImpl:
                 # Statement-list blocks (e.g. lower_tuple_destructure,
                 # accessor_forwarding) bind locals in the enclosing function scope
                 # (MIR has no scope dealloc here), so evaluate without push/pop scope.
-                val block_t: HirBlock = block
-                for bs in block_t.stmts:
+                for bs in block.stmts:
                     val bs_t: HirStmt = bs
                     self.exec_stmt(bs_t, ctx)?
-                if interp_block_has_value(block_t):
-                    self.eval_expr(block_t.value, ctx)?
+                if block.has and block.value.?:
+                    self.eval_expr(block.value, ctx)?
                 Ok(())
 
             case HirStmtKind.AsmAssert(_):
@@ -523,6 +504,11 @@ impl InterpreterBackendImpl:
         if interp_trace_enabled():
             itrace("[EB] eval_block stmts.len={block.stmts.len()} has={block.has}")
         ctx.env.push_scope()
+        val result_res = self.eval_block_body(block, ctx)
+        ctx.env.pop_scope()
+        result_res
+
+    fn eval_block_body(block: HirBlock, ctx: EvalContext) -> Result<Value, BackendError>:
 
         # Seed-lowered single-file blocks can carry their trailing expression
         # as the last Expr STATEMENT with has=false (the HirBlock.has/value
@@ -564,7 +550,7 @@ impl InterpreterBackendImpl:
         # Correct: gate on `block.has`, then eval `block.value` directly, guarding
         # against a nil expr (single-file lowering can set has=true with value nil,
         # iteration 10).
-        val result = if interp_block_has_value(block):
+        val result = if block.has and block.value != nil:
             self.eval_expr(block.value, ctx)?
         elif stmt_tail_value.is_some():
             val tail_v: Value = stmt_tail_value ?? Value.Nil
@@ -572,12 +558,7 @@ impl InterpreterBackendImpl:
         else:
             Value.Nil
 
-        ctx.env.pop_scope()
         Ok(result)
-
-fn interp_block_has_value(block: HirBlock) -> bool:
-    """True when a HirBlock carries a non-nil trailing value expression."""
-    block.has and block.value != nil
 
 # True when `init` is the bare `HirExprKind.NilLit` node that HIR lowering
 # (hir_lowering/statements.spl, `StmtKind.Var` arm) synthesizes for an

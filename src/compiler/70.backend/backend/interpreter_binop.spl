@@ -7,7 +7,7 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.interpreter.{
     InterpreterBackendImpl,
-    interp_dict_key_encode,
+    interp_hir_expr_unsigned,
     interp_int_to_f64,
     interp_trace_enabled,
     itrace
@@ -29,6 +29,74 @@ fn interp_pow_i64(base: i64, exp: i64) -> i64:
     acc
 
 impl InterpreterBackendImpl:
+    fn eval_binop_expr(op: HirBinOp, left: Value, right: Value, left_expr: HirExpr, right_expr: HirExpr, span: Span) -> Result<Value, BackendError>:
+        if interp_trace_enabled():
+            itrace("[EBO] eval_binop enter")
+        var op_t: HirBinOp = op
+        if interp_trace_enabled():
+            itrace("[EBO] op non-nil path disc={interp_binop_disc(op_t)}")
+        match left:
+            case Value.Int(l):
+                match right:
+                    case Value.Int(r):
+                        match op_t:
+                            case HirBinOp.Add:
+                                if interp_trace_enabled():
+                                    itrace("[EBO] Add arm")
+                                    itrace("[EBO] Add left=Int {l}")
+                                return Ok(Value.Int(l + r))
+                            case HirBinOp.Sub:
+                                return Ok(Value.Int(l - r))
+                            case HirBinOp.Mul:
+                                return Ok(Value.Int(l * r))
+                            case HirBinOp.Div:
+                                if r == 0:
+                                    return Err(BackendError.runtime_error("division by zero", Some(span)))
+                                return Ok(Value.Int(l / r))
+                            case HirBinOp.Mod:
+                                if r == 0:
+                                    return Err(BackendError.runtime_error("modulo by zero", Some(span)))
+                                return Ok(Value.Int(l % r))
+                            case HirBinOp.Pow:
+                                if r < 0:
+                                    return Err(BackendError.runtime_error("negative exponent not supported for integers", Some(span)))
+                                return Ok(Value.Int(interp_pow_i64(l, r)))
+                            case HirBinOp.Lt:
+                                return Ok(Value.Bool(l < r))
+                            case HirBinOp.LtEq:
+                                return Ok(Value.Bool(l <= r))
+                            case HirBinOp.Gt:
+                                return Ok(Value.Bool(l > r))
+                            case HirBinOp.GtEq:
+                                return Ok(Value.Bool(l >= r))
+                            case HirBinOp.Eq:
+                                return Ok(Value.Bool(l == r))
+                            case HirBinOp.NotEq:
+                                return Ok(Value.Bool(l != r))
+                            case HirBinOp.BitAnd:
+                                return Ok(Value.Int(l & r))
+                            case HirBinOp.BitOr:
+                                return Ok(Value.Int(l | r))
+                            case HirBinOp.BitXor:
+                                return Ok(Value.Int(l ^ r))
+                            case HirBinOp.Shl:
+                                return Ok(Value.Int(l << (r & 63)))
+                            case HirBinOp.Shr:
+                                val count = r & 63
+                                var out = l >> count
+                                if count > 0 and interp_hir_expr_unsigned(left_expr):
+                                    out = out & (0x7FFFFFFFFFFFFFFF >> (count - 1))
+                                return Ok(Value.Int(out))
+                            case _:
+                                return self.eval_binop(op_t, left, right, span, false, false)
+                    case _:
+                        pass
+            case _:
+                pass
+        val left_unsigned = if left.is_int(): interp_hir_expr_unsigned(left_expr) else: false
+        val right_unsigned = if right.is_int(): interp_hir_expr_unsigned(right_expr) else: false
+        self.eval_binop(op_t, left, right, span, left_unsigned, right_unsigned)
+
     fn eval_binop(op: HirBinOp, left: Value, right: Value, span: Span, left_unsigned: bool, right_unsigned: bool) -> Result<Value, BackendError>:
         if interp_trace_enabled():
             itrace("[EBO] eval_binop enter")
@@ -290,8 +358,16 @@ impl InterpreterBackendImpl:
             case HirBinOp.Or:
                 Ok(Value.Bool(left.is_truthy() or right.is_truthy()))
 
-            case HirBinOp.BitAnd | HirBinOp.BitOr | HirBinOp.BitXor | HirBinOp.Shl | HirBinOp.Shr:
-                self.eval_int_bitwise(interp_binop_disc(op_t), left, right, left_unsigned, span)
+            case HirBinOp.BitAnd:
+                self.eval_int_bitwise(15, left, right, left_unsigned, span)
+            case HirBinOp.BitOr:
+                self.eval_int_bitwise(16, left, right, left_unsigned, span)
+            case HirBinOp.BitXor:
+                self.eval_int_bitwise(17, left, right, left_unsigned, span)
+            case HirBinOp.Shl:
+                self.eval_int_bitwise(18, left, right, left_unsigned, span)
+            case HirBinOp.Shr:
+                self.eval_int_bitwise(19, left, right, left_unsigned, span)
 
             case HirBinOp.In:
                 match self.eval_membership(left, right, span):
@@ -340,11 +416,9 @@ impl InterpreterBackendImpl:
                     if self.values_equal(needle, item): return Ok(true)
                 Ok(false)
             case Value.Dict(entries):
-                val enc = interp_dict_key_encode(needle)
-                if enc.?:
-                    Ok(entries.contains_key(enc.unwrap()))
-                else:
-                    Err(BackendError.type_error("invalid operands for in: left={needle.type_name()} right=dict", Some(span)))
+                match needle:
+                    case Value.String(k): Ok(entries.contains_key(k))
+                    case _: Err(BackendError.type_error("invalid operands for in: left={needle.type_name()} right=dict", Some(span)))
             case _:
                 Err(BackendError.type_error("invalid operands for in: left={needle.type_name()} right={haystack.type_name()}", Some(span)))
 
