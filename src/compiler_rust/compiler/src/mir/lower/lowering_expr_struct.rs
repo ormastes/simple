@@ -16,7 +16,8 @@ impl<'a> MirLowerer<'a> {
         // Todo 611 (heap fields): remember what each initializer lowered to,
         // so the `StructInit` below can record which fields it stored raw.
         let track_raw_fields =
-            self.block_array_release && !self.array_move_sites.block_release_owned_fields.is_empty();
+            self.block_array_release
+                && (!self.array_move_sites.block_release_owned_fields.is_empty() || !self.fresh_obj_owned.is_empty());
         let lowered_field_regs = if track_raw_fields { field_regs.clone() } else { Vec::new() };
 
         // For builtin type "constructors" (str, int), box integer-typed
