@@ -487,7 +487,7 @@ processes): builtin Dict 8-11 / 8-11; linear 146-563 / 189-470; hash 296-351 /
 816-1002; ordered 840-2104 / 977-2888. A fourth run under heavier load measured
 about 2x these (hash text 1718-1825, ordered text up to 5087) and is not used.
 A selected site is 20x to 300x slower than the Dict on this lane, so selection
-is for experiments until a native lane measures it.
+is for experiments until a native lane measures it. Native lane (2026-12-02, cranelift seed lane, 2 runs): Dict 14-35 ns/op, linear 527-14961 ns/op (~29x-546x slower than Dict); `hash` segfaults (rc 139) and `ordered` panics (rc 1) there, see `doc/08_tracking/bug/native_collection_selection_hash_segv_ordered_panic_2026-12-02.md`.
 
 **Expression switch after the rework.** Default-off read loop: 133.6 us per read
 on base, 131.8 us with the switch extracted (median of 5 alternating pairs);
