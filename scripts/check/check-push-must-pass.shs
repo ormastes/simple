@@ -8,6 +8,11 @@ ROOT=$(CDPATH= cd -- "$ROOT" 2>/dev/null && pwd -P) || {
     echo "push-must-check: FAIL — cannot canonicalize repository root" >&2
     exit 1
 }
+_mc_host_lib="$ROOT/scripts/lib/host.shs"
+[ -r "$_mc_host_lib" ] || _mc_host_lib="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)/scripts/lib/host.shs"
+[ -r "$_mc_host_lib" ] || { echo "push-must-check: ERROR — nothing was checked (missing $_mc_host_lib)" >&2; exit 2; }
+# shellcheck source=/dev/null
+. "$_mc_host_lib"
 LEDGER_REL=${MUST_CHECK_LEDGER_REL:-doc/08_tracking/check/must_check_db.sdn}
 MANIFEST_REL=${MUST_CHECK_MANIFEST_REL:-config/check/must_check_gates.sdn}
 SELF_REL=scripts/check/check-push-must-pass.shs
@@ -31,8 +36,9 @@ EVIDENCE_REV=""
 #   Darwin: additionally floored at x4 (see below)
 must_check_default_budget_s() {
     _bf=1
-    case "$(uname -s 2>/dev/null)" in
-        MINGW*|MSYS*|CYGWIN*) _bf=6 ;;
+    _mc_os=$(host_os 2>/dev/null || printf unknown)
+    case "$_mc_os" in
+        windows) _bf=6 ;;
         *)
             _bl=""
             if [ -r /proc/loadavg ]; then
@@ -43,7 +49,7 @@ must_check_default_budget_s() {
                 _bl=$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{ print $1 }')
             fi
             if [ -n "$_bl" ]; then
-                _bn=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+                _bn=$(host_ncpu 2>/dev/null || echo 1)
                 _bf=$(awk -v l="${_bl:-0}" -v n="${_bn:-1}" 'BEGIN { if (n < 1) n = 1; f = int((2 * l + n - 1) / n); if (f < 1) f = 1; if (f > 6) f = 6; print f }')
             fi
             ;;
@@ -52,8 +58,8 @@ must_check_default_budget_s() {
     # 146k-file tree): push-tree-size alone took 31.6s wall at 30% CPU
     # (APFS-bound git ls-tree), so every push ERRORed at 10s. Darwin gets a
     # x4 floor on top of the load factor, clamped to the same x6 ceiling.
-    case "$(uname -s 2>/dev/null)" in
-        Darwin) _bf=$(( _bf < 4 ? 4 : _bf )) ;;
+    case "$_mc_os" in
+        macos) _bf=$(( _bf < 4 ? 4 : _bf )) ;;
     esac
     echo $(( 10 * _bf ))
 }
@@ -134,14 +140,19 @@ esac
 fingerprint_rev() {
     _rev=$1
     _tree=$(mktemp) || return 1
-    git -C "$ROOT" ls-tree -r "$_rev" -- src scripts config test rules.sdl doc/07_guide doc/00_llm_process doc/glossary.md >"$_tree" 2>/dev/null || { rm -f "$_tree"; return 1; }
-    sed "\|[[:space:]]$LEDGER_REL$|d" "$_tree" | sha256sum | awk '{print $1}'
+    _tree_filt=$(mktemp) || { rm -f "$_tree"; return 1; }
+    git -C "$ROOT" ls-tree -r "$_rev" -- src scripts config test rules.sdl doc/07_guide doc/00_llm_process doc/glossary.md >"$_tree" 2>/dev/null || { rm -f "$_tree" "$_tree_filt"; return 1; }
+    sed "\|[[:space:]]$LEDGER_REL$|d" "$_tree" >"$_tree_filt"
     _rc=$?
-    rm -f "$_tree"
+    if [ "$_rc" -eq 0 ]; then
+        host_sha256_file "$_tree_filt"
+        _rc=$?
+    fi
+    rm -f "$_tree" "$_tree_filt"
     return "$_rc"
 }
 
-hash_file() { sha256sum -- "$1" 2>/dev/null | awk '{print $1}'; }
+hash_file() { host_sha256_file "$1"; }
 
 resolve_evidence_path() {
     _candidate=$1
@@ -177,7 +188,15 @@ hash_resolved_evidence() {
     if [ "$ALLOW_EXTERNAL_EVIDENCE" -eq 1 ]; then
         EVIDENCE_SHA=$(hash_file "$EVIDENCE_PATH") || return 1
     else
-        EVIDENCE_SHA=$(git -C "$ROOT" show "$EVIDENCE_REV:$EVIDENCE_REL" 2>/dev/null | sha256sum | awk '{print $1}') || return 1
+        _ev_tmp=$(mktemp) || return 1
+        if ! git -C "$ROOT" show "$EVIDENCE_REV:$EVIDENCE_REL" >"$_ev_tmp" 2>/dev/null; then
+            rm -f "$_ev_tmp"
+            return 1
+        fi
+        EVIDENCE_SHA=$(host_sha256_file "$_ev_tmp")
+        _ev_rc=$?
+        rm -f "$_ev_tmp"
+        [ "$_ev_rc" -eq 0 ] || return 1
     fi
 }
 
@@ -2442,8 +2461,8 @@ if [ "${1:-}" = --self-test ]; then
 
     # Deferred-parallel fixtures: the batch must apply the sequential verdict
     # rules -- a failing, a budget-killed, and an all-pass batch.
-    case "$(uname -s 2>/dev/null || printf unknown)" in
-        MINGW*|MSYS*|CYGWIN*) _par_pass_budget_ms=120000; _par_budget_ms=4000; _par_sleep=12 ;;
+    case "$(host_os 2>/dev/null || printf unknown)" in
+        windows) _par_pass_budget_ms=120000; _par_budget_ms=4000; _par_sleep=12 ;;
         *) _par_pass_budget_ms=5000; _par_budget_ms=1000; _par_sleep=3 ;;
     esac
     printf '#!/bin/sh\nexit 1\n' > "$_tmp/fail-gate.shs"
@@ -2536,8 +2555,8 @@ if [ "${1:-}" = --self-test ]; then
     mkdir -p "$ROOT/scripts/check"
     cp "$_saved_root/scripts/check/check-no-conflict-tree-push.shs" "$ROOT/scripts/check/" || die "rebased fixture guard copy failed"
     printf 'refs/heads/replacement %s refs/heads/old %s\n' "$_rebased_tip" "$_rebased_old" > "$_tmp/rebased/refs"
-    case "$(uname -s 2>/dev/null || printf unknown)" in
-        MINGW*|MSYS*|CYGWIN*) _union_budget_ms=180000 ;;
+    case "$(host_os 2>/dev/null || printf unknown)" in
+        windows) _union_budget_ms=180000 ;;
         *) _union_budget_ms=10000 ;;
     esac
     (
@@ -2556,8 +2575,8 @@ if [ "${1:-}" = --self-test ]; then
     MUST_CHECK_PUSH_REMOTE=origin
     mkdir -p "$_tmp/rebased/slow-bin"
     _real_git=$(command -v git)
-    case "$(uname -s 2>/dev/null || printf unknown)" in
-        MINGW*|MSYS*|CYGWIN*) _slow_remote_sleep=150; _slow_remote_bound=90 ;;
+    case "$(host_os 2>/dev/null || printf unknown)" in
+        windows) _slow_remote_sleep=150; _slow_remote_bound=90 ;;
         *) _slow_remote_sleep=10; _slow_remote_bound=8 ;;
     esac
     cat > "$_tmp/rebased/slow-bin/git" <<SLOW_GIT

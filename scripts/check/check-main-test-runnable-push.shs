@@ -102,6 +102,12 @@ REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
 
 err() { echo "$SELF: ERROR — nothing was checked ($1)"; exit 2; }
 
+_mtr_host_lib="${REPO_ROOT:-}/scripts/lib/host.shs"
+[ -r "$_mtr_host_lib" ] || _mtr_host_lib="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)/scripts/lib/host.shs"
+[ -r "$_mtr_host_lib" ] || err "missing $_mtr_host_lib"
+# shellcheck source=/dev/null
+. "$_mtr_host_lib"
+
 # WINDOWS ONLY — no effect whatsoever on Linux/macOS/FreeBSD, which return 0 on
 # the first line below without touching the tree.
 #
@@ -121,8 +127,8 @@ err() { echo "$SELF: ERROR — nothing was checked ($1)"; exit 2; }
 # default root is derived from its own location and would otherwise materialise
 # the main checkout instead of the worktree under test.
 materialise_symlinks_if_windows() {
-    case "$(uname -s 2>/dev/null || echo unknown)" in
-        MINGW*|MSYS*|CYGWIN*) : ;;
+    case "$(host_os 2>/dev/null || echo unknown)" in
+        windows) : ;;
         *) return 0 ;;
     esac
     _mw_tree=$1
@@ -136,15 +142,16 @@ materialise_symlinks_if_windows() {
 
 marker_path() { echo "$MARKER_DIR/$1"; }
 
-# Portable tool selection (macOS / FreeBSD have no GNU coreutils by default).
-# sha256: GNU `sha256sum` (also /sbin on macOS 26+, FreeBSD 14+), else BSD/macOS `shasum -a 256`,
-# else FreeBSD `sha256`. Output is reduced to the bare hex digest so every tool yields the same key.
-# A host with none of them is ERROR -- an empty digest would silently collapse every marker key.
-if command -v sha256sum >/dev/null 2>&1; then SHA256_CMD="sha256sum"
-elif command -v shasum >/dev/null 2>&1; then SHA256_CMD="shasum -a 256"
-elif command -v sha256 >/dev/null 2>&1; then SHA256_CMD="sha256 -q"
-else err "no sha256 tool (tried sha256sum, shasum, sha256)"; fi
-sha256_stdin() { $SHA256_CMD | cut -d" " -f1; }
+# Portable tool selection via scripts/lib/host.shs.
+host_sha256_file "$0" >/dev/null 2>&1 || err "host_sha256_file unavailable (no supported sha256 tool found)"
+sha256_stdin() {
+    _ss_tmp=$(mktemp "${TMPDIR:-/tmp}/mtr-sha.XXXXXX") || return 1
+    cat > "$_ss_tmp" || { rm -f "$_ss_tmp"; return 1; }
+    host_sha256_file "$_ss_tmp"
+    _ss_rc=$?
+    rm -f "$_ss_tmp"
+    return "$_ss_rc"
+}
 # timeout: GNU `timeout` (FreeBSD base has it too), else Homebrew `gtimeout`. Stock macOS has
 # neither; running the fixture unbounded is not an option, and a missing tool used to surface as
 # rc=127 "command not found" -- a fake FAIL blamed on the tree. Now it is an honest ERROR.
@@ -179,13 +186,16 @@ run_fixture_in() {
     # already.) Provision it, pointing at the same binary this guard is driving.
     mkdir -p "$_dir/bin" 2>/dev/null
     # Never relink when the tree under test IS the tree the driving binary lives in:
-    # `readlink -f` of a regular-file wrapper is that same path, so the ln would point
+    # `host_readlink_f` of a regular-file wrapper is that same path, so the ln would point
     # bin/simple at itself and every later exec dies with ELOOP ("Too many levels of
     # symbolic links"). That destroys the deployed CLI of whoever ran the push, and the
     # selftest then reports the damage as a tree defect. Compare resolved paths first.
-    _want=$(readlink -f "$_bin" 2>/dev/null)
-    _have=$(readlink -f "$_dir/bin/simple" 2>/dev/null)
-    [ -n "$_want" ] && [ "$_have" = "$_want" ] || ln -sf "$_want" "$_dir/bin/simple" 2>/dev/null
+    _want=$(host_readlink_f "$_bin" 2>/dev/null)
+    _have=$(host_readlink_f "$_dir/bin/simple" 2>/dev/null)
+    if [ -n "$_want" ] && [ "$_have" != "$_want" ]; then
+        rm -f "$_dir/bin/simple" 2>/dev/null
+        host_symlink "$_want" "$_dir/bin/simple" 2>/dev/null || cp -f "$_want" "$_dir/bin/simple" 2>/dev/null
+    fi
     _out=$(cd "$_dir" && "$TIMEOUT_BIN" "$TEST_TIMEOUT" "$_bin" test "$FIXTURE" 2>&1)
     _rc=$?
     if [ "$_rc" -eq 0 ]; then
