@@ -29,7 +29,7 @@ No earlier plan doc held a status for these stages, so this file is the status r
 - Reviews by Opus while Fable is rate-limited until Dec 4; Fable re-reviews landed PRs afterwards.
 
 ## Blocked by environment
-- Needs a native compile lane / deployed pure-Simple full-CLI binary: S1/S2/S3, pointer layouts, P5 fixtures, native arena proof for P2/P7, `expect_panic` native, `dir_sync` native smoke.
+- Needs a native compile lane / deployed pure-Simple full-CLI binary: S1/S2/S3, pointer layouts, P5 fixtures, native arena proof for P2/P7, `expect_panic` native.
 - Linux (review-only from this host): container N1 Podman.
 - macOS (review-only): Seatbelt variant.
 - QEMU + board (board-runnable rule): container N4 SimpleOS, Phase 3 SimpleOS pages.
@@ -49,3 +49,14 @@ So stage2 CAN `native-build` on the llvm backend (spec needs `--source src/compi
 Root cause of the cranelift trap and of the log line `error: could not compile simple-compiler (lib)` (before "0 failed"): a real hidden failure. The seed's last-resort `cargo build -p simple-native-all` for the bootstrap_main entry fails linking the simple-compiler cdylib, the failure is swallowed (`src/compiler_rust/compiler/src/pipeline/native_project/config.rs:375-379`), and stage2 silently falls back to core-c (`:718-724` -> `:747-756`) and links the trap stubs. The same cargo build in a short target dir succeeded (5m37s, `libsimple_native_all.a`), so a path-length / `\?\` verbatim-path issue in the long nested temp path is the leading hypothesis (unproven; failing objects were not inspected). Bug: `doc/08_tracking/bug/seed_hosted_native_all_fallback_build_fails_silently_cranelift_trap_stub_2026-12-02.md`.
 
 Stage2 rebuild from release tip `4753ac2a05c` with `SIMPLE_RUNTIME_PATH` pointing at the prebuilt archive (unverified candidate workaround): started, result pending (see run log `C:/dev/lanes/s2t/nb.log`).
+
+## L5 dir_sync native smoke (2026-12-02)
+- Status: PASS (`test/05_perf/compiler/native/dir_sync_native_smoke.spl`, testing `std.nogc_sync_mut.sosix.fs_v1.dir_sync` / `rt_dir_sync` on existing directory -> `true`, missing path -> `false`, regular file -> `false`).
+- Seed: `C:/dev/keep/seeds/simple-local-20261201-jitstatic.exe` (`sha256: D2E6D9E93A853E7D3C1BB1A5B25C49B7814C6486F6459FDB59E5A2234CD4C15C`).
+- Build command (sourced `scripts/setup/windows-gitbash-bootstrap-env.shs` under Git Bash):
+  `SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_BOOTSTRAP=1 SIMPLE_NO_STUB_FALLBACK=0 SIMPLE_NO_DEPRECATED_WARNINGS=1 SIMPLE_ABI_POLICY=v1 SIMPLE_BINARY="C:/dev/keep/seeds/simple-local-20261201-jitstatic.exe" "C:/dev/keep/seeds/simple-local-20261201-jitstatic.exe" native-build --backend cranelift --runtime-bundle core-c-bootstrap --source test/05_perf/compiler/native --source src/lib --entry-closure --threads 3 --cache-dir "C:/dev/lanes/nscope_out/cache_dirsync" --entry test/05_perf/compiler/native/dir_sync_native_smoke.spl -o "C:/dev/lanes/nscope_out/dir_sync_smoke.exe"`
+  - Note on `SIMPLE_NO_STUB_FALLBACK=0`: with `SIMPLE_NO_STUB_FALLBACK=1` (cold compile of 98 modules, `build rc=1 secs=41`), linking failed on 3 unresolved hosted process externs (`rt_exec`, `rt_execute_native`, `rt_process_run_with_limits`) declared in `std.nogc_sync_mut.sffi.system_hosted_extras` (pulled transitively via `std.nogc_sync_mut.sosix.fs_v1 -> std.platform`); stubbing those 3 unused externs via `SIMPLE_NO_STUB_FALLBACK=0` links `core-c-bootstrap` cleanly.
+- Build result: `build rc=0 secs=28` (`[native-build] compiled=1 reused=97 failed=0`, `0.7s compile + 16.9s link = 17.6s total`, `C:/dev/lanes/nscope_out/dir_sync_smoke.exe` 2466 KB).
+- Run output (`C:/dev/lanes/nscope_out/dir_sync_smoke.exe`):
+  `sosix dir_sync native smoke` / `returns true for an existing directory pass` / `returns false for a missing path pass` / `returns false for a regular file pass` / `3 examples, 0 failures`, `run rc=0`.
+- Interpreter check (`SIMPLE_LIB=C:/dev/lanes/native-scope/src C:/dev/keep/seeds/simple-local-20261201-jitstatic.exe run C:/dev/lanes/native-scope/test/05_perf/compiler/native/dir_sync_native_smoke.spl --mode=interpreter`): `3 examples, 0 failures`, `outcome=OK`.
