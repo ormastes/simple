@@ -265,7 +265,11 @@ What did **not** shrink: interpreter children with large closures. On the
 same binary `caret_native_loopback_spec` and `host_identity_v1_spec` reached
 18.5 GB and 18.1 GB before the runner's 900 s lane timeout. That is the
 per-closure interpreter footprint ("the 2.7 GB `run` baseline" below), not the
-MC/DC manifest. Row detail:
+MC/DC manifest. **Update 2026-12-03:** the two specs' closures are 838 and 818
+modules (P4 `source_closure`), 4× `pipeline_runner`'s. The caret spec is cut to
+172 modules, which gives 4.6 GB and 1:53. `host_identity_v1` waits on an owner
+decision about `OrchestratorValidationReplyV1`. See
+`orchestrator_spec_closure_18gb_2026-12-03.md`. Row detail:
 `doc/03_plan/agent_tasks/simple_orchestrator_status_20261126.md`, P4 final6
 section.
 
