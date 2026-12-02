@@ -232,3 +232,20 @@ fn integer_literal_pushed_into_f64_array_is_a_raw_double() {
     assert_eq!(count(&mir, |i| matches!(i, MirInst::ConstFloat { value, .. } if *value == 3.0 || *value == -4.0)), 2);
     assert_eq!(count(&mir, |i| matches!(i, MirInst::BoxInt { .. })), 0);
 }
+
+#[test]
+fn integer_literal_inserted_into_f64_array_is_a_boxed_float() {
+    // `insert` splices a one-element boxed array, so the item is boxed; an
+    // int literal into a `[f64]` is the float constant (owner decision
+    // 2026-11-13), on a local and on a parameter receiver, lane on or off.
+    let source = "fn test(p: [f64]) -> [f64]:\n    var a: [f64] = [1.0]\n    val b = a.insert(0, 5)\n    return p.insert(1, -2)\n";
+    for lane in [true, false] {
+        let mir = lower_with_lane(source, lane);
+        assert_eq!(count(&mir, |i| matches!(i, MirInst::BoxInt { .. })), 0, "lane {lane}");
+        assert_eq!(
+            count(&mir, |i| matches!(i, MirInst::ConstFloat { value, .. } if *value == 5.0 || *value == -2.0)),
+            2,
+            "lane {lane}"
+        );
+    }
+}

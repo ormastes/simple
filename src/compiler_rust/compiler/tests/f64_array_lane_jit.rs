@@ -342,3 +342,113 @@ fn main() -> i64:
     assert!(!output.status.success(), "an integer store must not succeed; stderr: {stderr}");
     assert!(stderr.contains("packed [f64] array"), "stderr: {stderr}");
 }
+
+/// Seed `insert` converts an int literal into a `[f64]` receiver to a float
+/// so the packed array keeps only floats (no int tag written or trapped).
+#[test]
+fn seed_insert_int_literal_stores_float() {
+    let insert_only = run_jit(
+        r#"
+fn insert_on_param(p: [f64]) -> [f64]:
+    return p.insert(1, -2)
+
+fn main() -> i64:
+    var xs: [f64] = [-4.0]
+    val ys = xs.insert(0, 5)
+    if ys.len() != 2: return 1
+    if ys[0] != 5.0: return 2
+    if ys[1] != -4.0: return 3
+    val zs = insert_on_param(ys)
+    if zs.len() != 3: return 4
+    if zs[1] != -2.0: return 5
+    return 0
+"#,
+    );
+    assert_eq!(insert_only, 0, "JIT insert_only failed at row {insert_only}");
+
+    let row = run_jit_lane(
+        r#"
+fn main() -> i64:
+    var xs: [f64] = []
+    xs.push(3)
+    xs[0] = -4
+    var ys = xs.insert(0, 5)
+    ys[0] += 2
+    if ys.len() != 2: return 1
+    if ys[0] != 7.0: return 2
+    if ys[1] != -4.0: return 3
+    return 0
+"#,
+        true,
+    );
+    assert_eq!(row, 0, "JIT failed at row {row}");
+}
+
+/// Inlined Cranelift `[u32]`/`[u64]` typed-word writers must trap on a packed
+/// `[f64]` array reached through `any` instead of silently overwriting double
+/// slots (including the in-capacity fast path and hoisted-loop writers).
+#[test]
+fn inline_typed_word_writers_trap_on_packed_f64() {
+    const CHILD: &str = "SIMPLE_F64_LANE_WORD_TRAP_CASE";
+    let case_source = |case: &str| match case {
+        "u32_set" => r#"
+fn poke32(xs: [u32]):
+    val v: u32 = 5
+    xs[0] = v
+
+fn main() -> i64:
+    var c: [f64] = [3.0]
+    val d: any = c
+    poke32(d)
+    return 0
+"#,
+        "u64_push_in_cap" => r#"
+fn poke64(xs: [u64]):
+    val v: u64 = 7
+    xs.push(v)
+
+fn main() -> i64:
+    var a: [f64] = [1.0, 2.0, 3.0, 4.0]
+    a.pop()
+    a.pop()
+    val b: any = a
+    poke64(b)
+    return 0
+"#,
+        "u64_push_loop" => r#"
+fn poke64_loop(xs: [u64]):
+    var i: u64 = 0
+    while i < 4:
+        xs.push(i)
+        i = i + 1
+
+fn main() -> i64:
+    var a: [f64] = [1.0, 2.0]
+    val b: any = a
+    poke64_loop(b)
+    return 0
+"#,
+        other => panic!("unknown case {other}"),
+    };
+    if let Ok(case) = std::env::var(CHILD) {
+        let ast = Parser::new(case_source(&case)).parse().expect("source must parse for JIT");
+        let hir_module = hir::lower_lenient(&ast).expect("source must lower to HIR");
+        let mir_module = mir::lower_to_mir_with_word_lane(&hir_module, true).expect("source must lower to MIR");
+        let mut jit = JitCompiler::new_static().expect("static Cranelift JIT");
+        jit.compile_module(&mir_module).expect("MIR must compile");
+        unsafe {
+            jit.call_i64_void("main").expect("main must execute");
+        }
+        return;
+    }
+    for case in ["u32_set", "u64_push_in_cap", "u64_push_loop"] {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+            .args(["--exact", "inline_typed_word_writers_trap_on_packed_f64", "--nocapture"])
+            .env(CHILD, case)
+            .output()
+            .expect("child test process must start");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(70), "{case}: status {:?}: {stderr}", output.status);
+        assert!(stderr.contains("packed [f64] array"), "{case}: stderr: {stderr}");
+    }
+}

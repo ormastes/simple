@@ -12042,6 +12042,17 @@ void rt_typed_f64_store_type_trap(void) {
     exit(70);
 }
 
+/* A packed [f64] source extended into a [u64] destination (reachable only
+ * through any/unsafe): a float is not converted into an integer word, so this
+ * is a type error, reported before the destination changes. Twin of the Rust
+ * runtime's rt_array_extend_i64 check (same message, exit 70). */
+static void spl_core_f64_into_words_trap(void) {
+    fprintf(stderr,
+            "Runtime error: array extend: a packed [f64] array cannot be copied into a [u64] "
+            "array (a float is not converted). Refusing to copy.\n");
+    exit(70);
+}
+
 /* The double a generic store carries, or the trap. Callers decode BEFORE they
  * change the array, so a trapped store leaves it untouched. */
 static inline double spl_core_f64_store_arg(int64_t val) {
@@ -12323,14 +12334,15 @@ SplArray* rt_array_concat(SplArray* a, SplArray* b) {
     if (!rt_core_array_capacity_valid(total,
             left_bytes && right_bytes ? RT_CORE_ARRAY_FLAG_BYTES : 0)) return NULL;
     /* Packed f64 + packed f64 stays packed (raw word copy). Packed f64 with
-     * anything else concatenates as the boxed array it stands for: its
-     * elements are boxed into a tagged result. */
+     * anything else -- a [u64] included, reachable only through any/unsafe --
+     * concatenates as the boxed array it stands for: both sides' elements are
+     * boxed into a tagged result, as in the Rust runtime. */
     int left_f64 = (left->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0;
     int right_f64 = (right->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0;
     int both_f64 = left_f64 && right_f64;
     int left_u64 = !left_f64 && (left->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
     int right_u64 = !right_f64 && (right->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
-    if (left_u64 != right_u64) return NULL;
+    if (left_f64 == right_f64 && left_u64 != right_u64) return NULL;
 
     SplArray* result = left_bytes && right_bytes
         ? rt_byte_array_new((uint64_t)total)
@@ -24659,6 +24671,7 @@ int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count) {
                  * trapped extend changes nothing. */
                 if (n <= 0) return 1;
                 if (!da || !sa) return 0;
+                if (s_f64 && d_u64) spl_core_f64_into_words_trap();
                 if (d_f64) {
                     if (s_u64) rt_typed_f64_store_type_trap();
                     for (i = 0; i < n; i++) (void)spl_core_f64_store_arg(((const int64_t*)sa->data)[i]);

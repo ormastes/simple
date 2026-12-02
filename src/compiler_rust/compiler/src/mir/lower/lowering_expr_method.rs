@@ -1245,13 +1245,26 @@ impl<'a> MirLowerer<'a> {
 
             let receiver_reg = self.lower_expr(receiver)?;
             let idx_reg = self.lower_expr(&args[0])?;
-            let item_reg_raw = self.lower_expr(&args[1])?;
+            let item_lowered = self.lower_expr(&args[1])?;
+            // An int literal inserted into a `[f64]` is the float constant, as
+            // for push and index store (owner decision 2026-11-13); boxed as an
+            // int it would be a non-float element of the f64 array.
+            let receiver_elem_f64 = [Some(receiver.ty), receiver_local_ty].into_iter().flatten().any(|ty| {
+                self.type_registry
+                    .and_then(|tr| tr.get(ty))
+                    .is_some_and(|t| matches!(t, HirType::Array { element, .. } if *element == TypeId::F64))
+            });
+            let item_reg_raw = if receiver_elem_f64 {
+                self.float_slot_from_int_literal(TypeId::F64, &args[1], item_lowered)?
+            } else {
+                item_lowered
+            };
 
             // Box the inserted item exactly like `.push()` does — array
             // elements are stored TAG-BOXED, and `rt_array_push` (used to
             // build the 1-element splice array below) stores by that
             // convention.
-            let item_ty = args[1].ty;
+            let item_ty = if item_reg_raw != item_lowered { TypeId::F64 } else { args[1].ty };
             let needs_item_int_boxing = matches!(
                 item_ty,
                 TypeId::I8
