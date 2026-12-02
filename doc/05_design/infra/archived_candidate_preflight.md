@@ -32,6 +32,14 @@ The archived preflight scenario in `test/02_integration/app/release/windows_loca
 
 The qualification reader uses the shared typed JSON parser with the same 64 KiB source, 4,096-token, and 12-level nesting limits. It rejects duplicate decoded member names and requires a JSON boolean for the support verdict.
 
+## Bounded acquisition handoff
+
+`plan_archived_candidate_provider_reads` validates the existing independently approved candidate and artifact pins first, then produces only three repository-scoped GitHub Actions resource paths on the fixed API authority: the exact run attempt, artifact record, and artifact ZIP. It preserves the pinned archive length and SHA-256 without accepting user-supplied URLs or credentials. The transport owner must authenticate independently and use the attempt resource for the run metadata request.
+
+`check_archived_candidate_provider_archive` combines the existing bounded provider metadata checks with exact positional reads and complete SHA-256 verification on the caller's retained archive descriptor. The caller retains that same descriptor for strict ZIP inventory and extraction. This removes a one-read-per-chunk assumption without weakening the archive byte ceiling or identity check. The offline acceptance fixture uses a standard 120-byte STORE ZIP with a known hash, matching synthetic provider metadata, cursor preservation, mismatched artifact identity and a same-length archive alteration.
+
+This handoff does not perform network requests or certify their authentication. The Actions artifact metadata still does not establish artifact membership in a particular run attempt. A production acquisition owner must obtain authenticated attempt-scoped provider records, independently bind the artifact to that attempt, enforce the provider's bounded download redirect and credential policy, spool exact bytes into private storage, and preserve or revalidate the descriptor before extraction. These requirements and actual qualified execution remain pending.
+
 ## Execution evidence
 
 On 2026-12-02 a direct Windows native diagnostic derived from the archived fixture in `6260ab501bad2db70db69f1323aa319c098134a6` completed with build and runtime exit 0. The executable SHA-256 was `bb8ac0c4cf43b7499156928b4c1a77a0b6c9bd7cb4b83dd43e073049cf25808e`. It passed the typed JSON budgets and strict-type checks, admitted the synthetic retained ZIP and package inventory, refused a same-length ZIP alteration, and refused altered extracted files. The input diagnostic SHA-256 was `999b1ab803afc61d54b82f725cdb2127a03f08e8b9b171c4a1e28faa92deefbb`. This verifies the earlier fixture-based source slice. It does not certify a hosted archive or execute the full SSpec runner. The new provider metadata SSpec still requires execution using the qualified release CLI.

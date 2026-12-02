@@ -23,10 +23,13 @@ to accept the matching fixtures and refuse the mismatches listed below.
 
 use std.spec.*
 use app.pkg.archive_integrity.{package_bytes_sha256}
-use app.release.archived_candidate_preflight.{ArchivedCandidateIdentity, ArchivedCandidateAcquisition, check_archived_candidate_identity, check_archived_candidate_qualification, check_archived_candidate_provider_metadata}
+use app.release.archived_candidate_preflight.{ArchivedCandidateIdentity, ArchivedCandidateAcquisition, check_archived_candidate_identity, check_archived_candidate_qualification, check_archived_candidate_provider_metadata, plan_archived_candidate_provider_reads, check_archived_candidate_provider_archive}
 use app.release.policy.{CandidateManifest, ReleaseAdmission, candidate_identity}
 use app.release.support_policy.{parse_support_policy, required_support_json}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_remove}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.nogc_sync_mut.io.retained_file.{retained_file_open}
 
 val WINDOWS = "x86_64-pc-windows-msvc"
 val LINUX = "x86_64-unknown-linux-gnu"
@@ -93,6 +96,19 @@ fn _provider_artifact() -> text:
 fn _check_provider(run_record: text, artifact_record: text) -> bool:
     check_archived_candidate_provider_metadata(_candidate(), _pins("7"), run_record, artifact_record).is_ok()
 
+# Standard STORE ZIP independently produced with Python zipfile. One member
+# a.txt contains "fixture-data"; no content represents a real release.
+val FIXTURE_ARCHIVE_SHA = "b9b0afe6867b08e04d3afcfbd60fd85d17d86ac6ca2543c9c45ecdd17b75655d"
+fn _fixture_zip() -> [u8]:
+    [80u8, 75u8, 3u8, 4u8, 20u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 33u8, 92u8, 90u8, 247u8,
+     106u8, 173u8, 12u8, 0u8, 0u8, 0u8, 12u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 97u8, 46u8,
+     116u8, 120u8, 116u8, 102u8, 105u8, 120u8, 116u8, 117u8, 114u8, 101u8, 45u8, 100u8, 97u8, 116u8, 97u8,
+     80u8, 75u8, 1u8, 2u8, 20u8, 0u8, 20u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 33u8, 92u8,
+     90u8, 247u8, 106u8, 173u8, 12u8, 0u8, 0u8, 0u8, 12u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8,
+     0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 128u8, 1u8, 0u8, 0u8, 0u8, 0u8, 97u8, 46u8, 116u8,
+     120u8, 116u8, 80u8, 75u8, 5u8, 6u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 51u8, 0u8,
+     0u8, 0u8, 47u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
 describe "Archived Windows candidate preflight":
     it "binds the immutable provider artifact to the independently approved pins":
         step("Confirm matching independently approved pins and reject divergent acquisition evidence")
@@ -142,3 +158,51 @@ describe "Archived Windows candidate preflight":
         expect(_check_provider(run_record, artifact_record.replace("\"size_in_bytes\":120", "\"size_in_bytes\":120.0"))).to_equal(false)
         expect(_check_provider(run_record, artifact_record.replace("\"expired\":false", "\"expired\":\"false\""))).to_equal(false)
         expect(_check_provider(run_record, artifact_record.replace("\"expired\":false,", ""))).to_equal(false)
+
+    it "plans exact repository scoped reads only from approved candidate coordinates":
+        step("Derive the attempt, artifact and archive resource from the validated pins")
+        val plan = plan_archived_candidate_provider_reads(_candidate(), _pins("7")).unwrap()
+        expect(plan.api_host).to_equal("api.github.com")
+        expect(plan.attempt_resource).to_equal("repos/ormastes/simple/actions/runs/42/attempts/2")
+        expect(plan.artifact_resource).to_equal("repos/ormastes/simple/actions/artifacts/7")
+        expect(plan.archive_resource).to_equal("repos/ormastes/simple/actions/artifacts/7/zip")
+        expect(plan.archive_bytes).to_equal(120u64)
+        expect(plan.archive_sha256).to_equal(ARCHIVE)
+        step("Refuse unapproved or noncanonical artifact identifiers before any provider read")
+        expect(plan_archived_candidate_provider_reads(_candidate(), _pins("07")).is_err()).to_equal(true)
+        expect(plan_archived_candidate_provider_reads(_candidate(), _pins("7/zip")).is_err()).to_equal(true)
+
+    it "binds a retained real ZIP to its matching provider metadata and approved digest":
+        step("Prepare the independently generated ZIP and its exact synthetic provider records")
+        val bytes = _fixture_zip()
+        expect(bytes.len()).to_equal(120)
+        expect(package_bytes_sha256(bytes).unwrap()).to_equal(FIXTURE_ARCHIVE_SHA)
+        var pins = _pins("7")
+        pins.archive_sha256 = FIXTURE_ARCHIVE_SHA
+        val run = _provider_run()
+        val artifact = _provider_artifact().replace(ARCHIVE, FIXTURE_ARCHIVE_SHA)
+        val root = secure_temp_dir(".", "archived-provider-").unwrap()
+        val path = root + "/candidate.zip"
+        var output = retained_file_open(path, 120u64, true).unwrap()
+        output.write(bytes).unwrap()
+        expect(output.close()).to_equal(true)
+        var file = retained_file_open(path, 120u64).unwrap()
+        step("Verify exact bytes while retaining the caller's descriptor and sequential cursor")
+        expect(file.read_exact(4).unwrap()).to_equal([80u8, 75u8, 3u8, 4u8])
+        expect(check_archived_candidate_provider_archive(_candidate(), pins, run, artifact, file).is_ok()).to_equal(true)
+        expect(file.position).to_equal(4u64)
+        expect(check_archived_candidate_provider_archive(_candidate(), pins, run,
+            artifact.replace("\"id\":7", "\"id\":8"), file).is_err()).to_equal(true)
+        expect(file.close()).to_equal(true)
+        expect(file_remove(path)).to_equal(true)
+        step("Reject a same-length changed ZIP even with matching provider metadata")
+        var changed = bytes
+        changed[35] = 103u8
+        var changed_output = retained_file_open(path, 120u64, true).unwrap()
+        changed_output.write(changed).unwrap()
+        expect(changed_output.close()).to_equal(true)
+        var changed_file = retained_file_open(path, 120u64).unwrap()
+        expect(check_archived_candidate_provider_archive(_candidate(), pins, run, artifact, changed_file).is_err()).to_equal(true)
+        expect(changed_file.close()).to_equal(true)
+        expect(file_remove(path)).to_equal(true)
+        expect(dir_remove(root, false)).to_equal(true)

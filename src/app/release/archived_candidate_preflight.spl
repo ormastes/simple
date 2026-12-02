@@ -10,7 +10,7 @@ use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.json.parser.{JsonParseLimits}
 use std.common.json.value.{JsonValue, json_parse_value_strict_bounded, json_value_as_array, json_value_as_bool, json_value_as_text, json_value_field}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
-use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open_under_root_v1, retained_file_read_at, retained_file_identity_unchanged}
+use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open_under_root_v1, retained_file_read_exact_at, retained_file_identity_unchanged}
 
 val REQUIRED_WINDOWS_TARGET = "x86_64-pc-windows-msvc"
 val ARCHIVE_MAX_BYTES = 17179869184u64
@@ -39,6 +39,18 @@ pub struct ArchivedCandidateAcquisition:
     extracted_archive_sha256: text
     artifact_manifest_sha256: text
     qualification_sha256: text
+
+# Exact repository-scoped GET resources for the approved Actions artifact.
+# The transport owner must authenticate independently; this plan contains no
+# credential, response Location, or authority to perform promotion.
+pub struct ArchivedCandidateProviderReadPlan:
+    api_host: text
+    attempt_resource: text
+    artifact_resource: text
+    archive_resource: text
+    archive_sha256: text
+    @allow(primitive_api) # reason: exact immutable provider archive byte count
+    archive_bytes: u64
 
 fn _positive_provider_number(value: text) -> bool:
     if value.byte_len() == 0 or value.byte_len() > 20 or value.starts_with("0"):
@@ -78,6 +90,16 @@ fn _check_archived_candidate_pins(candidate: CandidateManifest, approved: Archiv
             approved.archive_bytes < 22u64 or approved.archive_bytes > ARCHIVE_MAX_BYTES:
         return Err("Archive pins differ from the selected candidate or violate archive bounds")
     Ok(())
+
+pub fn plan_archived_candidate_provider_reads(candidate: CandidateManifest,
+        approved: ArchivedCandidateIdentity) -> Result<ArchivedCandidateProviderReadPlan, text>:
+    _check_archived_candidate_pins(candidate, approved)?
+    val prefix = "repos/ormastes/simple/actions/"
+    val artifact = prefix + "artifacts/" + approved.artifact_id
+    Ok(ArchivedCandidateProviderReadPlan(api_host: "api.github.com",
+        attempt_resource: prefix + "runs/" + approved.run_id + "/attempts/" + approved.run_attempt,
+        artifact_resource: artifact, archive_resource: artifact + "/zip",
+        archive_sha256: approved.archive_sha256, archive_bytes: approved.archive_bytes))
 
 pub fn check_archived_candidate_identity(candidate: CandidateManifest, approved: ArchivedCandidateIdentity,
         acquisition: ArchivedCandidateAcquisition) -> Result<(), text>:
@@ -199,7 +221,7 @@ pub fn check_archived_candidate_qualification(candidate: CandidateManifest, admi
 fn _check_archive_bytes(file: RetainedFile, approved: ArchivedCandidateIdentity) -> Result<(), text>:
     if file.size != approved.archive_bytes:
         return Err("Retained candidate archive has a different byte count")
-    val header = retained_file_read_at(file, 0u64, 4)?
+    val header = retained_file_read_exact_at(file, 0u64, 4)?
     if header != [80u8, 75u8, 3u8, 4u8]:
         return Err("Retained candidate is not a nonempty ZIP archive")
     var digest = sha256_stream_v1_new()
@@ -207,7 +229,7 @@ fn _check_archive_bytes(file: RetainedFile, approved: ArchivedCandidateIdentity)
     while offset < file.size:
         val remaining = file.size - offset
         val count = if remaining < 65536u64: remaining as i64 else: 65536
-        val bytes = retained_file_read_at(file, offset, count)?
+        val bytes = retained_file_read_exact_at(file, offset, count)?
         if bytes.len() != count or not digest.update(bytes):
             return Err("Cannot hash retained candidate archive bytes")
         offset = offset + (count as u64)
@@ -215,6 +237,15 @@ fn _check_archive_bytes(file: RetainedFile, approved: ArchivedCandidateIdentity)
     if (digest.finish_hex() ?? "") != approved.archive_sha256:
         return Err("Retained candidate archive differs from the approved archive digest")
     Ok(())
+
+# A transport owner can check its retained private ZIP before inventory or
+# extraction. Keep the descriptor open for the next stage. This checks bytes
+# and metadata only; independent artifact-to-attempt provenance is still
+# required, since the Actions artifact record does not name the run attempt.
+pub fn check_archived_candidate_provider_archive(candidate: CandidateManifest, approved: ArchivedCandidateIdentity,
+        run_record: text, artifact_record: text, file: RetainedFile) -> Result<(), text>:
+    check_archived_candidate_provider_metadata(candidate, approved, run_record, artifact_record)?
+    _check_archive_bytes(file, approved)
 
 fn _read_archived_candidate_status(root: text, version: text, attempt: i64, state_digest: text) -> Result<CandidateStatus, text>:
     val promotion = plan_persisted_candidate_promotion(root, version, attempt, state_digest)
