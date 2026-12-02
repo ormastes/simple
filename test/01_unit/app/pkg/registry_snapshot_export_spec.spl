@@ -3,9 +3,9 @@
 use std.spec.*
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
 use app.pkg.archive_integrity.{package_bytes_sha256}
-use app.pkg.registry_policy.{PackageInstallDenial, decode_package_registry_policy}
+use app.pkg.registry_policy.{PackageInstallDenial, PackageRegistryPolicy, decode_package_registry_policy}
 use app.pkg.registry_snapshot.{PackageSnapshotTrust, _bind_package_snapshot, bind_package_snapshot_shard,
-    PackageShardRequest, verify_package_snapshot}
+    PackageShardRequest, PackageSnapshotReference, verify_package_snapshot}
 use app.pkg.registry_release_shard.{_bind_release_shard_reference, package_release_archive_endpoint}
 use app.pkg.archive_selection.{PackageArchiveSelection}
 use app.pkg.release_sidecar.{PackageReleaseSidecarBinding, decode_package_release_sidecar}
@@ -27,6 +27,27 @@ fn _export_test_plan(input: PackageSnapshotExportInput) -> PackageUnsignedSnapsh
     match export_unsigned_package_snapshot(input):
         case Ok(value): value
         case Err(reason): panic("Unsigned fixture export failed: " + reason)
+
+# Use actual strict SDN decoding against a fixture snapshot byte binding.
+# The reference is intentionally not claimed as a real signed snapshot.
+fn _policy_test_decode(denials: [SdnValue]) -> Result<PackageRegistryPolicy, text>:
+    val record = SdnValue.Dict({"schema": SdnValue.String("simple-registry-policy/1"),
+        "registry": SdnValue.String("simple.fixture"), "revision": SdnValue.Int(1),
+        "expires_unix_seconds": SdnValue.Int(200), "install_denials": SdnValue.Array(denials)})
+    val bytes = text_to_bytes_linear(sdn_encode_canonical(record) + "\n")
+    val digest = _export_test_digest(bytes)
+    val snapshot = PackageSnapshotReference(sha256: digest, generation: 1, policy_revision: 1,
+        expires_unix_seconds: 200, policy_sha256: digest, policy_length: bytes.len(), registry: "simple.fixture",
+        release_shard_key: [], now_unix_seconds: 100, minimum_policy_revision: 1, shards: SdnValue.Dict({}))
+    decode_package_registry_policy(bytes, snapshot)
+
+fn _policy_test_denial(denial: PackageInstallDenial) -> SdnValue:
+    var fields: Dict<text, SdnValue> = {"kind": SdnValue.String(denial.kind), "subject": SdnValue.String(denial.subject),
+        "reason": SdnValue.String(denial.reason)}
+    match denial.version:
+        case Some(version): fields["version"] = SdnValue.String(version)
+        case None: ()
+    SdnValue.Dict(fields)
 
 fn _export_test_refused(input: PackageSnapshotExportInput) -> bool:
     match export_unsigned_package_snapshot(input):
@@ -224,6 +245,25 @@ describe "deterministic unsigned registry snapshot export":
         expect(_export_test_refused(_export_test_input([], [unknown]))).to_be(true)
         val scoped = PackageInstallDenial(kind: "package", subject: "@test/alpha", version: Some("1.0.0"), reason: "blocked")
         expect(_export_test_refused(_export_test_input([], [scoped]))).to_be(true)
+
+    it "uses the same moderation record contract when exporting and decoding policy bytes":
+        step("Accept a package denial and distinct exact version denials in a byte-bound fixture")
+        val package = PackageInstallDenial(kind: "package", subject: "@test/alpha", version: None, reason: "review")
+        val first = PackageInstallDenial(kind: "version", subject: "@test/alpha", version: Some("1.0.0"), reason: "review")
+        val second = PackageInstallDenial(kind: "version", subject: "@test/alpha", version: Some("1.0.1"), reason: "review")
+        expect(_policy_test_decode([_policy_test_denial(package), _policy_test_denial(first), _policy_test_denial(second)]).unwrap().denials.len()).to_equal(3)
+        expect(_export_test_refused(_export_test_input([], [package, first, second]))).to_equal(false)
+        step("Refuse duplicate subjects without collapsing or changing approved reasons")
+        val repeated = PackageInstallDenial(kind: "package", subject: "@test/alpha", version: None, reason: "second review")
+        expect(_policy_test_decode([_policy_test_denial(package), _policy_test_denial(repeated)]).is_err()).to_equal(true)
+        expect(_export_test_refused(_export_test_input([], [package, repeated]))).to_equal(true)
+        step("Reject noncanonical package identities, missing reasons, and inexact versions at either boundary")
+        for invalid in [PackageInstallDenial(kind: "package", subject: "@Test/alpha", version: None, reason: "review"),
+                PackageInstallDenial(kind: "publisher", subject: "publisher 42", version: None, reason: "review"),
+                PackageInstallDenial(kind: "package", subject: "@test/alpha", version: None, reason: ""),
+                PackageInstallDenial(kind: "version", subject: "@test/alpha", version: Some("latest"), reason: "review")]:
+            expect(_policy_test_decode([_policy_test_denial(invalid)]).is_err()).to_equal(true)
+            expect(_export_test_refused(_export_test_input([], [invalid]))).to_equal(true)
 
     it "bounds release and denial counts before materializing metadata":
         var input = _export_test_input([], [])

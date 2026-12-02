@@ -4,6 +4,8 @@ use app.pkg.archive_descriptor.{PackageDescriptorIdentity}
 use app.pkg.archive_selection.{PackageArchiveSelection}
 use app.pkg.registry_release_shard.{PackageReleaseShardReference}
 use app.pkg.registry_snapshot.{PackageSnapshotReference}
+use app.pkg.register.{registration_component, validate_registration_package}
+use app.pkg.registry_version.{parse_registry_version}
 use app.pkg.release_sidecar.{_release_integer, _release_text, _release_optional_text}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
@@ -32,6 +34,40 @@ pub struct PackageInstallPolicyContext:
     policy: PackageRegistryPolicy
     release: PackageReleaseShardReference
     now_unix_seconds: i64
+
+# Coherent moderation vocabulary at the three policy boundaries: signed
+# client decoding, unsigned snapshot export, and protected admission.
+# Validation adds no policy authority and never changes approved records.
+pub fn validate_registry_install_denials(denials: [PackageInstallDenial]) -> Result<(), text>:
+    if denials.len() > 2048:
+        return Err("Registry policy exceeds the install denial limit")
+    var seen: Dict<text, text> = {}
+    for denial in denials:
+        if denial.reason.byte_len() == 0 or denial.reason.byte_len() > 256:
+            return Err("Registry denial reason must contain between 1 and 256 bytes")
+        for index in 0..denial.reason.byte_len():
+            val ch = denial.reason.byte_at(index)
+            if ch < 32 or ch == 127:
+                return Err("Registry denial reason contains control characters")
+        if denial.kind == "package" or denial.kind == "version":
+            validate_registration_package(denial.subject)?
+        elif denial.kind == "publisher":
+            if not registration_component(denial.subject, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-", 128):
+                return Err("Registry denial requires a bounded stable publisher identifier")
+        elif denial.kind == "digest":
+            if not sha256_lower_hex_valid(denial.subject):
+                return Err("Registry digest denial requires lowercase SHA-256")
+        else:
+            return Err("Unsupported registry install denial kind")
+        if denial.kind == "version":
+            parse_registry_version(denial.version ?? "")?
+        elif denial.version.?:
+            return Err("Registry version scope is valid only for a version denial")
+        val key = denial.kind + ":" + denial.subject + ":" + (denial.version ?? "")
+        if seen.contains_key(key):
+            return Err("Registry policy contains duplicate or conflicting denial subjects")
+        seen[key] = denial.reason
+    Ok(())
 
 pub fn decode_package_registry_policy(data: [u8], snapshot: PackageSnapshotReference) -> Result<PackageRegistryPolicy, text>:
     if data.len() < 1 or data.len() > 1048576 or data.len() != snapshot.policy_length:
@@ -68,18 +104,8 @@ fn _decode_package_install_policy_fields(record: SdnValue, snapshot: PackageSnap
         val subject = _release_text(item, "subject")?
         val version = _release_optional_text(item, "version")?
         val reason = _release_text(item, "reason")?
-        if kind == "version":
-            if not version.?:
-                return Err("Registry version denial requires an exact version")
-        else:
-            if version.?:
-                return Err("Registry version scope is valid only for a version denial")
-            if kind == "digest":
-                if not sha256_lower_hex_valid(subject):
-                    return Err("Registry digest denial requires lowercase SHA-256")
-            elif kind != "package" and kind != "publisher":
-                return Err("Unsupported registry install denial kind")
         denials.push(PackageInstallDenial(kind: kind, subject: subject, version: version, reason: reason))
+    validate_registry_install_denials(denials)?
     Ok(PackageRegistryPolicy(registry: snapshot.registry, snapshot_sha256: snapshot.sha256,
         generation: snapshot.generation, revision: revision, expires_unix_seconds: expires, denials: denials))
 

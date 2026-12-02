@@ -10,7 +10,7 @@ use app.pkg.archive_descriptor.{PackageDescriptorVariant}
 use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.archive_selection.{PackageArchiveCandidate}
 use app.pkg.register.{registration_component, validate_registration_package, validate_registration_registry_id}
-use app.pkg.registry_policy.{PackageInstallDenial, decode_package_registry_policy}
+use app.pkg.registry_policy.{PackageInstallDenial, decode_package_registry_policy, validate_registry_install_denials}
 use app.pkg.registry_release_shard.{_bind_release_shard_catalog, registry_release_shard_key}
 use app.pkg.registry_snapshot.{PackageSnapshotTrust, PackageShardRequest, _bind_package_snapshot, bind_package_snapshot_shard}
 use app.pkg.registry_version.{parse_registry_version}
@@ -238,34 +238,14 @@ fn _snapshot_export_variant_key(variant: PackageDescriptorVariant) -> text:
         "runtime_abi": SdnValue.Int(variant.runtime_abi ?? -1), "plugin_abi": SdnValue.Int(variant.plugin_abi ?? -1)}))
 
 fn _snapshot_export_policy(input: PackageSnapshotExportInput) -> Result<SdnValue, text>:
+    validate_registry_install_denials(input.denials)?
     var records: Dict<text, SdnValue> = {}
     for denial in input.denials:
-        if denial.reason.byte_len() == 0 or denial.reason.byte_len() > 256:
-            return Err("Snapshot export denial reason must contain between 1 and 256 bytes")
-        for index in 0..denial.reason.byte_len():
-            val ch = denial.reason.byte_at(index)
-            if ch < 32 or ch == 127:
-                return Err("Snapshot export denial reason contains control characters")
-        if denial.kind == "package" or denial.kind == "version":
-            validate_registration_package(denial.subject)?
-        elif denial.kind == "publisher":
-            _validate_export_publisher(denial.subject)?
-        elif denial.kind == "digest":
-            if not sha256_lower_hex_valid(denial.subject):
-                return Err("Snapshot export digest denial requires lowercase SHA-256")
-        else:
-            return Err("Snapshot export has an unsupported denial kind")
         var fields: Dict<text, SdnValue> = {"kind": SdnValue.String(denial.kind), "subject": SdnValue.String(denial.subject),
             "reason": SdnValue.String(denial.reason)}
         if denial.kind == "version":
-            val version = denial.version ?? ""
-            parse_registry_version(version)?
-            fields["version"] = SdnValue.String(version)
-        elif denial.version.?:
-            return Err("Snapshot export version scope requires a version denial")
+            fields["version"] = SdnValue.String(denial.version ?? "")
         val key = denial.kind + ":" + denial.subject + ":" + (denial.version ?? "")
-        if records.contains_key(key):
-            return Err("Snapshot export contains duplicate or conflicting denial subjects")
         records[key] = SdnValue.Dict(fields)
     var denials: [SdnValue] = []
     for key in sdn_canonical_key_order(records.keys()):

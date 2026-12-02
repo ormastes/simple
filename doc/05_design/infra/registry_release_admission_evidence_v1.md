@@ -77,3 +77,27 @@ binary SHA-256
 It passed all nine admission scenarios using the SSpec fixture inputs and
 native assertions. The SSpec runner, durable writer and live admission still
 have separate verification requirements.
+
+### Shared install-denial record contract
+
+The signed policy decoder, unsigned snapshot exporter and protected release
+preflight now run the same typed denial-list validator. Each record requires
+a bounded nonempty reason without control characters, the canonical package
+identity or stable publisher identifier, an exact semantic version where
+applicable, and a lowercase artifact digest for digest records. Duplicate
+kind/subject/version keys are refused, even when their reasons differ.
+The validator preserves valid record bytes and distinct version subjects.
+It establishes no reviewer identity, publisher privilege, or live approval.
+
+The admission scope rejects invalid current policy before it evaluates variant
+receipts. The snapshot export acceptance case binds actual canonical policy
+SDN bytes to a fixture snapshot reference and checks matching export/decode
+behavior. Run the following with the admitted source-matched FullCLI:
+
+- `test/01_unit/app/pkg/registry_snapshot_export_spec.spl --assert-ran`
+- `test/01_unit/app/pkg/registry_release_admission_spec.spl --assert-ran`
+
+These new cases remain authored and unexecuted until that compiler is
+available. The earlier native diagnostic does not qualify these changes.
+Publish-only suspensions and durable authenticated admission remain an
+independent authority concern.
