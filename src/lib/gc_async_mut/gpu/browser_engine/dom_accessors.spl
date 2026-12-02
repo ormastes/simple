@@ -1,6 +1,7 @@
 use std.gc_async_mut.gpu.browser_engine.dom.{
     BeDomNode, BeDomEvent, BeDomEventDispatch, StyleProps,
-    normalize_dom_event_type, be_dom_query_selector, be_dom_query_selector_all
+    normalize_dom_event_type, be_dom_query_selector, be_dom_query_selector_all,
+    be_dom_selector_prefilter_hint, be_dom_node_matches_selector_chain_with_ancestors
 }
 use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{
     DomIdentityIndex, DomNodeRoute, DomRadioGroupKey
@@ -19,21 +20,32 @@ fn be_dom_get_children(node: BeDomNode) -> [BeDomNode]:
 
 fn be_dom_remove_child(mut parent: BeDomNode, child_id: i64):
     """Remove the first child with the given node_id from parent.children."""
-    val kept_count = be_dom_child_count_except(parent, child_id)
-    if kept_count == 0:
+    var kids = parent.children
+    val child_count = kids.len()
+    if child_count == 0:
+        return
+    var rem_idx = -1
+    var i = 0
+    while i < child_count:
+        if kids[i].node_id == child_id:
+            rem_idx = i
+            break
+        i = i + 1
+    if rem_idx < 0:
+        return
+    if child_count == 1:
         parent.children = []
         return
-    var new_children: [BeDomNode] = [parent.children[0]; kept_count]
-    var i = 0
-    var out_idx = 0
-    val child_count = parent.children.len()
-    while i < child_count:
-        val child = parent.children[i]
-        if child.node_id != child_id:
-            new_children[out_idx] = child
-            out_idx = out_idx + 1
-        i = i + 1
-    parent.children = new_children
+    if rem_idx == child_count - 1:
+        val _ = kids.pop()
+        parent.children = kids
+        return
+    var j = rem_idx
+    while j + 1 < child_count:
+        kids[j] = kids[j + 1]
+        j = j + 1
+    val _ = kids.pop()
+    parent.children = kids
 
 fn be_dom_child_count_except(parent: BeDomNode, child_id: i64) -> i32:
     var count = 0
@@ -47,25 +59,28 @@ fn be_dom_child_count_except(parent: BeDomNode, child_id: i64) -> i32:
 
 fn be_dom_insert_before(mut parent: BeDomNode, new_child: BeDomNode, ref_id: i64):
     """Insert new_child immediately before the child with ref_id."""
-    val child_count = parent.children.len()
-    val output_count = child_count + 1
-    var new_children: [BeDomNode] = [new_child; output_count]
-    var inserted = false
-    var i = 0
-    var out_idx = 0
     var nc = new_child
     nc.parent_id = parent.node_id
+    var kids = parent.children
+    val child_count = kids.len()
+    var ins_idx = -1
+    var i = 0
     while i < child_count:
-        if parent.children[i].node_id == ref_id:
-            new_children[out_idx] = nc
-            out_idx = out_idx + 1
-            inserted = true
-        new_children[out_idx] = parent.children[i]
-        out_idx = out_idx + 1
+        if kids[i].node_id == ref_id:
+            ins_idx = i
+            break
         i = i + 1
-    if not inserted:
-        new_children[out_idx] = nc
-    parent.children = new_children
+    if ins_idx < 0:
+        kids.push(nc)
+        parent.children = kids
+        return
+    kids.push(nc)
+    var k = child_count
+    while k > ins_idx:
+        kids[k] = kids[k - 1]
+        k = k - 1
+    kids[ins_idx] = nc
+    parent.children = kids
 
 fn be_dom_set_attr(mut node: BeDomNode, name: text, value: text):
     """Set an attribute on a node."""
@@ -499,37 +514,36 @@ fn be_dom_find_by_node_id(root: BeDomNode, node_id: i64) -> BeDomNode?:
     None
 
 fn be_dom_find_by_tag(root: BeDomNode, tag_name: text) -> [BeDomNode]:
-    """Collect all descendant nodes with the given tag name."""
-    val result_count = be_dom_count_by_tag(root, tag_name)
-    if result_count == 0:
-        return []
-    var result: [BeDomNode] = [root; result_count]
-    var out_idx = 0
-    if root.tag_name == tag_name:
-        result[out_idx] = root
-        out_idx = out_idx + 1
-    var i = 0
-    val child_count = root.children.len()
-    while i < child_count:
-        val children_found = be_dom_find_by_tag(root.children[i], tag_name)
-        var j = 0
-        val found_count = children_found.len()
-        while j < found_count:
-            result[out_idx] = children_found[j]
-            out_idx = out_idx + 1
-            j = j + 1
-        i = i + 1
+    """Collect all descendant nodes with the given tag name in pre-order."""
+    var result: [BeDomNode] = []
+    val skip_text = tag_name != "#text"
+    var stack: [BeDomNode] = [root]
+    while stack.len() > 0:
+        val cur = stack.pop()
+        if cur.tag_name == tag_name:
+            result.push(cur)
+        var ci = cur.children.len() - 1
+        while ci >= 0:
+            val ch = cur.children[ci]
+            if not (skip_text and ch.tag_name == "#text"):
+                stack.push(ch)
+            ci = ci - 1
     result
 
 fn be_dom_count_by_tag(root: BeDomNode, tag_name: text) -> i32:
     var count = 0
-    if root.tag_name == tag_name:
-        count = count + 1
-    var i = 0
-    val child_count = root.children.len()
-    while i < child_count:
-        count = count + be_dom_count_by_tag(root.children[i], tag_name)
-        i = i + 1
+    val skip_text = tag_name != "#text"
+    var stack: [BeDomNode] = [root]
+    while stack.len() > 0:
+        val cur = stack.pop()
+        if cur.tag_name == tag_name:
+            count = count + 1
+        var ci = cur.children.len() - 1
+        while ci >= 0:
+            val ch = cur.children[ci]
+            if not (skip_text and ch.tag_name == "#text"):
+                stack.push(ch)
+            ci = ci - 1
     count
 
 fn be_dom_get_tag(node: BeDomNode) -> text:
@@ -1509,11 +1523,16 @@ fn be_dom_set_children(node: BeDomNode, children: [BeDomNode]) -> BeDomNode:
         tag_name: node.tag_name,
         attr_mask: node.attr_mask,
         css_declared_mask: node.css_declared_mask,
+        extra_attr_mask: node.extra_attr_mask,
         id_attr: node.id_attr,
         class_attr: node.class_attr,
         style_attr: node.style_attr,
         src_attr: node.src_attr,
         role_attr: node.role_attr,
+        href_attr: node.href_attr,
+        type_attr: node.type_attr,
+        name_attr: node.name_attr,
+        value_attr: node.value_attr,
         attr_keys: node.attr_keys,
         attr_vals: node.attr_vals,
         css_declared_extra: node.css_declared_extra,
@@ -1555,10 +1574,189 @@ fn be_dom_path_for_route(
 fn be_dom_node_for_route(
     root: BeDomNode, index: DomIdentityIndex, route: DomNodeRoute
 ) -> BeDomNode?:
-    val path = be_dom_path_for_route(root, index, route)
-    if path.len() == 0:
+    if not index.contains_route(route):
         return None
-    Some(path[path.len() - 1])
+    val ordinals = match index.path_for_route(route):
+        Some(value): value
+        None: return None
+    var current = root
+    for ordinal in ordinals:
+        if ordinal < 0 or ordinal >= current.children.len():
+            return None
+        current = current.children[ordinal]
+    if current.node_id != route.node_id:
+        return None
+    Some(current)
+
+fn be_dom_replace_node_at_route(
+    root: BeDomNode, index: DomIdentityIndex, route: DomNodeRoute, updated: BeDomNode
+) -> BeDomNode:
+    """Replace only nodes along the route path in O(depth) without cloning siblings."""
+    if not index.contains_route(route):
+        return root
+    val ordinals = match index.path_for_route(route):
+        Some(value): value
+        None: return root
+    if ordinals.len() == 0:
+        if root.node_id == route.node_id:
+            return updated
+        return root
+    var chain: [BeDomNode] = [root]
+    var cur = root
+    var di = 0
+    while di < ordinals.len():
+        val ord = ordinals[di]
+        if ord < 0 or ord >= cur.children.len():
+            return root
+        cur = cur.children[ord]
+        chain.push(cur)
+        di = di + 1
+    if cur.node_id != route.node_id:
+        return root
+    var rebuilt = updated
+    var bi = ordinals.len() - 1
+    while bi >= 0:
+        var parent_node = chain[bi]
+        var kids = parent_node.children
+        kids[ordinals[bi]] = rebuilt
+        rebuilt = be_dom_set_children(parent_node, kids)
+        bi = bi - 1
+    rebuilt
+
+fn _be_dom_ancestors_for_route(
+    root: BeDomNode, index: DomIdentityIndex, route: DomNodeRoute
+) -> [BeDomNode]:
+    match index.parent_route_for_route(route):
+        Some(parent_r): be_dom_path_for_route(root, index, parent_r)
+        None: []
+
+fn be_dom_find_by_id_indexed(
+    root: BeDomNode, index: DomIdentityIndex, id_value: text
+) -> BeDomNode?:
+    val route = match index.route_for_author_id(id_value):
+        Some(r): r
+        None: return None
+    be_dom_node_for_route(root, index, route)
+
+fn be_dom_find_by_tag_indexed(
+    root: BeDomNode, index: DomIdentityIndex, tag_name: text
+) -> [BeDomNode]:
+    val routes = index.routes_for_tag(tag_name)
+    var out: [BeDomNode] = []
+    var i = 0
+    while i < routes.len():
+        if val Some(node) = be_dom_node_for_route(root, index, routes[i]):
+            out.push(node)
+        i = i + 1
+    out
+
+fn _be_dom_candidate_routes_for_hint(index: DomIdentityIndex, hint: [text]) -> [DomNodeRoute]:
+    val kind = hint[0]
+    val key = hint[1]
+    if kind == "id" or kind == "exact_id":
+        match index.route_for_author_id(key):
+            Some(r): return [r]
+            None: return []
+    if kind == "class" or kind == "exact_class":
+        return index.routes_for_class(key)
+    if kind == "tag" or kind == "exact_tag":
+        return index.routes_for_tag(key)
+    if kind == "attr":
+        return index.routes_for_attr(key)
+    []
+
+fn be_dom_query_selector_route_indexed(
+    root: BeDomNode, index: DomIdentityIndex, selector: text
+) -> DomNodeRoute?:
+    val hint = be_dom_selector_prefilter_hint(selector)
+    val kind = hint[0]
+    val key = hint[1]
+    if kind == "exact_id":
+        return index.route_for_author_id(key)
+    if kind == "exact_class":
+        return index.first_route_for_class(key)
+    if kind == "exact_tag":
+        return index.first_route_for_tag(key)
+    if kind == "id" or kind == "class" or kind == "tag" or kind == "attr":
+        val candidates = _be_dom_candidate_routes_for_hint(index, hint)
+        var i = 0
+        while i < candidates.len():
+            val r = candidates[i]
+            if val Some(node) = be_dom_node_for_route(root, index, r):
+                val ancs = _be_dom_ancestors_for_route(root, index, r)
+                if be_dom_node_matches_selector_chain_with_ancestors(node, ancs, selector):
+                    return Some(r)
+            i = i + 1
+        return None
+    val node = match be_dom_query_selector(root, selector):
+        Some(value): value
+        None: return None
+    val route = DomNodeRoute(
+        generation: index.generation,
+        node_id: node.node_id
+    )
+    if index.contains_route(route):
+        return Some(route)
+    None
+
+fn be_dom_query_selector_indexed(
+    root: BeDomNode, index: DomIdentityIndex, selector: text
+) -> BeDomNode?:
+    val route = match be_dom_query_selector_route_indexed(root, index, selector):
+        Some(r): r
+        None: return None
+    be_dom_node_for_route(root, index, route)
+
+fn be_dom_query_selector_all_routes_indexed(
+    root: BeDomNode, index: DomIdentityIndex, selector: text
+) -> [DomNodeRoute]:
+    val hint = be_dom_selector_prefilter_hint(selector)
+    val kind = hint[0]
+    val key = hint[1]
+    if kind == "exact_id":
+        match index.route_for_author_id(key):
+            Some(r): return [r]
+            None: return []
+    if kind == "exact_class":
+        return index.routes_for_class(key)
+    if kind == "exact_tag":
+        return index.routes_for_tag(key)
+    if kind == "id" or kind == "class" or kind == "tag" or kind == "attr":
+        val candidates = _be_dom_candidate_routes_for_hint(index, hint)
+        var out: [DomNodeRoute] = []
+        var i = 0
+        while i < candidates.len():
+            val r = candidates[i]
+            if val Some(node) = be_dom_node_for_route(root, index, r):
+                val ancs = _be_dom_ancestors_for_route(root, index, r)
+                if be_dom_node_matches_selector_chain_with_ancestors(node, ancs, selector):
+                    out.push(r)
+            i = i + 1
+        return out
+    val matched_nodes = be_dom_query_selector_all(root, selector)
+    var out: [DomNodeRoute] = []
+    var i = 0
+    while i < matched_nodes.len():
+        val r = DomNodeRoute(
+            generation: index.generation,
+            node_id: matched_nodes[i].node_id
+        )
+        if index.contains_route(r):
+            out.push(r)
+        i = i + 1
+    out
+
+fn be_dom_query_selector_all_indexed(
+    root: BeDomNode, index: DomIdentityIndex, selector: text
+) -> [BeDomNode]:
+    val routes = be_dom_query_selector_all_routes_indexed(root, index, selector)
+    var out: [BeDomNode] = []
+    var i = 0
+    while i < routes.len():
+        if val Some(node) = be_dom_node_for_route(root, index, routes[i]):
+            out.push(node)
+        i = i + 1
+    out
 
 fn be_dom_default_action_to_route(
     root: BeDomNode, index: DomIdentityIndex, route: DomNodeRoute,
@@ -2226,7 +2424,10 @@ export be_dom_get_event_listener_count
 export be_dom_input_blocks_implicit_submission
 export be_dom_apply_default_action
 export be_dom_keyboard_activation_event_for_target
-export be_dom_path_for_route, be_dom_node_for_route
+export be_dom_path_for_route, be_dom_node_for_route, be_dom_replace_node_at_route
+export be_dom_find_by_id_indexed, be_dom_find_by_tag_indexed
+export be_dom_query_selector_route_indexed, be_dom_query_selector_indexed
+export be_dom_query_selector_all_routes_indexed, be_dom_query_selector_all_indexed
 export BeDomRouteEventDispatch
 export be_dom_default_action_to_route, be_dom_dispatch_event_to_route
 export be_dom_dispatch_keyboard_event_to_route

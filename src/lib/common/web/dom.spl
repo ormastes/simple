@@ -6,6 +6,7 @@ EngineDomBackend and any other platform-specific backend implementations.
 """
 
 use std.common.web.node_types.{DomNode, NodeKind}
+use std.common.web.attribute_types.{AttrStore}
 
 # ============================================================================
 # WebElement
@@ -45,3 +46,164 @@ trait DomBackend:
     fn query_selector(selector: text) -> WebElement?
     fn get_element_by_id(id: text) -> WebElement?
     fn body_id() -> i64
+
+class WebDomTree:
+    """Indexed common/web DOM tree with 3-tier AttrStore storage and O(1) id/tag/class lookups."""
+    _nodes: [DomNode]
+    _attrs: [AttrStore]
+    _alive: [bool]
+    _id_index: Dict<text, i64>
+    _tag_index: Dict<text, [i64]>
+    _class_index: Dict<text, [i64]>
+
+    static fn empty() -> WebDomTree:
+        val doc = DomNode.create(0, NodeKind.Document, -1, "#document")
+        WebDomTree(
+            _nodes: [doc],
+            _attrs: [AttrStore.empty()],
+            _alive: [true],
+            _id_index: {},
+            _tag_index: {},
+            _class_index: {}
+        )
+
+    me create_element(tag_name: text) -> WebElement:
+        val nid = self._nodes.len().to_i64()
+        val node = DomNode.create(nid, NodeKind.Element, -1, tag_name)
+        self._nodes.push(node)
+        self._attrs.push(AttrStore.empty())
+        self._alive.push(true)
+        if self._tag_index.contains_key(tag_name):
+            var bucket = self._tag_index[tag_name]
+            bucket.push(nid)
+            self._tag_index[tag_name] = bucket
+        else:
+            self._tag_index[tag_name] = [nid]
+        WebElement.create(nid, tag_name)
+
+    me create_text_node(data: text) -> WebElement:
+        val nid = self._nodes.len().to_i64()
+        val node = DomNode.create(nid, NodeKind.Text, -1, data)
+        self._nodes.push(node)
+        self._attrs.push(AttrStore.empty())
+        self._alive.push(true)
+        WebElement.create(nid, "#text")
+
+    me append_child(parent_id: i64, child_id: i64):
+        if parent_id < 0 or parent_id >= self._nodes.len().to_i64():
+            return
+        if child_id < 0 or child_id >= self._nodes.len().to_i64():
+            return
+        var p = self._nodes[parent_id]
+        p.children.push(child_id)
+        self._nodes[parent_id] = p
+        var c = self._nodes[child_id]
+        c.parent_id = parent_id
+        self._nodes[child_id] = c
+
+    me remove_child(parent_id: i64, child_id: i64):
+        if parent_id < 0 or parent_id >= self._nodes.len().to_i64():
+            return
+        var p = self._nodes[parent_id]
+        var idx = -1
+        var i = 0
+        while i < p.children.len():
+            if p.children[i] == child_id:
+                idx = i
+                break
+            i = i + 1
+        if idx < 0:
+            return
+        var k = idx
+        while k + 1 < p.children.len():
+            p.children[k] = p.children[k + 1]
+            k = k + 1
+        val _ = p.children.pop()
+        self._nodes[parent_id] = p
+        if child_id >= 0 and child_id < self._nodes.len().to_i64():
+            var c = self._nodes[child_id]
+            c.parent_id = -1
+            self._nodes[child_id] = c
+
+    me set_attribute(element_id: i64, name: text, value: text):
+        if element_id < 0 or element_id >= self._attrs.len().to_i64():
+            return
+        var store = self._attrs[element_id]
+        val prev = store.get(name)
+        store.set(name, value)
+        self._attrs[element_id] = store
+        if name == "id":
+            if prev != "" and self._id_index.contains_key(prev) and self._id_index[prev] == element_id:
+                self._id_index.remove(prev)
+            if value != "":
+                self._id_index[value] = element_id
+        elif name == "class" and value != "":
+            for tok in value.split(" "):
+                if tok != "":
+                    if self._class_index.contains_key(tok):
+                        var b = self._class_index[tok]
+                        b.push(element_id)
+                        self._class_index[tok] = b
+                    else:
+                        self._class_index[tok] = [element_id]
+
+    fn get_attribute(element_id: i64, name: text) -> text:
+        if element_id < 0 or element_id >= self._attrs.len().to_i64():
+            return ""
+        self._attrs[element_id].get(name)
+
+    # reason: WebDomTree attribute presence helper matches DOM contract
+    # @allow(primitive_api)
+    fn has_attribute(element_id: i64, name: text) -> bool:
+        if element_id < 0 or element_id >= self._attrs.len().to_i64():
+            return false
+        self._attrs[element_id].has(name)
+
+    me remove_attribute(element_id: i64, name: text):
+        if element_id < 0 or element_id >= self._attrs.len().to_i64():
+            return
+        var store = self._attrs[element_id]
+        val prev = store.get(name)
+        store.remove(name)
+        self._attrs[element_id] = store
+        if name == "id" and prev != "" and self._id_index.contains_key(prev) and self._id_index[prev] == element_id:
+            self._id_index.remove(prev)
+
+    fn get_element_by_id(id: text) -> WebElement?:
+        if id == "" or not self._id_index.contains_key(id):
+            return None
+        val eid = self._id_index[id]
+        if eid < 0 or eid >= self._nodes.len().to_i64() or not self._alive[eid]:
+            return None
+        Some(WebElement.create(eid, self._nodes[eid].tag_or_text))
+
+    fn query_selector(selector: text) -> WebElement?:
+        val s = selector.trim()
+        if s == "":
+            return None
+        if s.starts_with("#"):
+            return self.get_element_by_id(s.substring(1, s.byte_len()))
+        if s.starts_with("."):
+            val cls = s.substring(1, s.byte_len())
+            if not self._class_index.contains_key(cls):
+                return None
+            val bucket = self._class_index[cls]
+            var i = 0
+            while i < bucket.len():
+                val eid = bucket[i]
+                if self._alive[eid]:
+                    val raw = self._attrs[eid].get("class")
+                    for tok in raw.split(" "):
+                        if tok == cls:
+                            return Some(WebElement.create(eid, self._nodes[eid].tag_or_text))
+                i = i + 1
+            return None
+        if self._tag_index.contains_key(s):
+            val bucket = self._tag_index[s]
+            var i = 0
+            while i < bucket.len():
+                val eid = bucket[i]
+                if self._alive[eid] and self._nodes[eid].tag_or_text == s:
+                    return Some(WebElement.create(eid, s))
+                i = i + 1
+        None

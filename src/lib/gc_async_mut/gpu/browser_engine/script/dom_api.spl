@@ -32,41 +32,118 @@ JS Equivalent → Simple Function:
 
 #![allow(REQC001)]
 
-use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.dom.{
+    BeDomNode, DOM_ATTR_ID_BIT, DOM_ATTR_CLASS_BIT, DOM_ATTR_OVERFLOW_BIT,
+    DOM_EXTRA_MANAGED_BIT, be_dom_has_class_token,
+    be_dom_find_by_id, be_dom_query_selector, be_dom_query_selector_all
+}
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{DomIdentityIndex}
 use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
     be_dom_get_tag, be_dom_get_text_content, be_dom_get_children,
-    be_dom_get_attr, be_dom_has_attr, be_dom_get_id, be_dom_get_classes
+    be_dom_get_attr, be_dom_has_attr, be_dom_get_id, be_dom_get_classes,
+    be_dom_find_by_id_indexed, be_dom_query_selector_indexed,
+    be_dom_query_selector_all_indexed
 }
 
 # =========================================================================
 # Query Functions
 # =========================================================================
 
+fn _api_sel_is_complex(sel: text) -> bool:
+    sel.contains(" ") or sel.contains(">") or sel.contains(",") or sel.contains("[")
+
 pub fn document_query_selector(root: BeDomNode, sel: text) -> BeDomNode?:
-    """Return the first node matching a simple selector (tag, #id, .class)."""
-    if _node_matches_selector(root, sel):
-        return Some(root)
-    var i = 0
-    while i < root.children.len():
-        val found = document_query_selector(root.children[i], sel)
-        if found.?:
-            return found
-        i = i + 1
+    """Return the first node matching a simple selector (tag, #id, .class) or CSS selector."""
+    if sel == "":
+        return None
+    if _api_sel_is_complex(sel):
+        return be_dom_query_selector(root, sel)
+    if sel.starts_with("#"):
+        val key = sel.slice(1, sel.byte_len())
+        if key == "":
+            return None
+        return be_dom_find_by_id(root, key)
+    if sel.starts_with("."):
+        val key = sel.slice(1, sel.byte_len())
+        var stack: [BeDomNode] = [root]
+        while stack.len() > 0:
+            val node = stack.pop()
+            if (node.attr_mask & DOM_ATTR_CLASS_BIT) != 0u32 or (node.extra_attr_mask & DOM_EXTRA_MANAGED_BIT) == 0u32:
+                if be_dom_has_class_token(node.get_attr("class"), key):
+                    return Some(node)
+            var ci = node.children.len() - 1
+            while ci >= 0:
+                val ch = node.children[ci]
+                if ch.tag_name != "#text":
+                    stack.push(ch)
+                ci = ci - 1
+        return None
+    val skip_text = sel != "#text"
+    var stack: [BeDomNode] = [root]
+    while stack.len() > 0:
+        val node = stack.pop()
+        if node.tag_name == sel:
+            return Some(node)
+        var ci = node.children.len() - 1
+        while ci >= 0:
+            val ch = node.children[ci]
+            if not (skip_text and ch.tag_name == "#text"):
+                stack.push(ch)
+            ci = ci - 1
     None
 
 pub fn document_query_selector_all(root: BeDomNode, sel: text) -> [BeDomNode]:
-    """Return all nodes matching a simple selector in document order."""
+    """Return all nodes matching a selector in document order."""
+    if sel == "":
+        return []
+    if _api_sel_is_complex(sel):
+        return be_dom_query_selector_all(root, sel)
     var results: [BeDomNode] = []
+    if sel.starts_with("#"):
+        val key = sel.slice(1, sel.byte_len())
+        var stack: [BeDomNode] = [root]
+        while stack.len() > 0:
+            val node = stack[stack.len() - 1]
+            val _pop_node = stack.pop()
+            if (node.attr_mask & DOM_ATTR_ID_BIT) != 0u32 or (node.extra_attr_mask & DOM_EXTRA_MANAGED_BIT) == 0u32:
+                if node.get_attr("id") == key:
+                    results.push(node)
+            var child_i = node.children.len()
+            while child_i > 0:
+                child_i = child_i - 1
+                val ch = node.children[child_i]
+                if ch.tag_name != "#text":
+                    stack.push(ch)
+        return results
+    if sel.starts_with("."):
+        val key = sel.slice(1, sel.byte_len())
+        var stack: [BeDomNode] = [root]
+        while stack.len() > 0:
+            val node = stack[stack.len() - 1]
+            val _pop_node = stack.pop()
+            if (node.attr_mask & DOM_ATTR_CLASS_BIT) != 0u32 or (node.extra_attr_mask & DOM_EXTRA_MANAGED_BIT) == 0u32:
+                if be_dom_has_class_token(node.get_attr("class"), key):
+                    results.push(node)
+            var child_i = node.children.len()
+            while child_i > 0:
+                child_i = child_i - 1
+                val ch = node.children[child_i]
+                if ch.tag_name != "#text":
+                    stack.push(ch)
+        return results
+    val skip_text = sel != "#text"
     var stack: [BeDomNode] = [root]
     while stack.len() > 0:
         val node = stack[stack.len() - 1]
         val _pop_node = stack.pop()
-        if _node_matches_selector(node, sel):
+        if node.tag_name == sel:
             results.push(node)
         var child_i = node.children.len()
         while child_i > 0:
             child_i = child_i - 1
-            stack.push(node.children[child_i])
+            val ch = node.children[child_i]
+            if not (skip_text and ch.tag_name == "#text"):
+                stack.push(ch)
     results
 
 fn _node_matches_selector(node: BeDomNode, sel: text) -> bool:
@@ -76,18 +153,26 @@ fn _node_matches_selector(node: BeDomNode, sel: text) -> bool:
         return be_dom_get_id(node) == id
     if sel.starts_with("."):
         val cls = sel.slice(1, sel.byte_len())
-        val classes = be_dom_get_classes(node)
-        var j = 0
-        while j < classes.len():
-            if classes[j] == cls:
-                return true
-            j = j + 1
-        return false
+        return be_dom_has_class_token(node.get_attr("class"), cls)
     node.tag_name == sel
 
 pub fn document_get_element_by_id(root: BeDomNode, id: text) -> BeDomNode?:
     """Return the first node with the given id, or nil."""
-    document_query_selector(root, "#" + id)
+    if id == "":
+        return None
+    be_dom_find_by_id(root, id)
+
+pub fn document_get_element_by_id_indexed(root: BeDomNode, index: DomIdentityIndex, id: text) -> BeDomNode?:
+    """O(1)-index + O(depth)-route lookup for element ID."""
+    be_dom_find_by_id_indexed(root, index, id)
+
+pub fn document_query_selector_indexed(root: BeDomNode, index: DomIdentityIndex, sel: text) -> BeDomNode?:
+    """Index-backed document.querySelector avoiding O(N) full-tree scans."""
+    be_dom_query_selector_indexed(root, index, sel)
+
+pub fn document_query_selector_all_indexed(root: BeDomNode, index: DomIdentityIndex, sel: text) -> [BeDomNode]:
+    """Index-backed document.querySelectorAll in document order."""
+    be_dom_query_selector_all_indexed(root, index, sel)
 
 # =========================================================================
 # Node Creation
@@ -118,30 +203,43 @@ pub fn node_append_child(parent: BeDomNode, child: BeDomNode) -> BeDomNode:
 pub fn node_remove_child(parent: BeDomNode, idx: i32) -> BeDomNode:
     """Remove child at the given index from the parent. Returns the parent."""
     var next = parent
-    var new_children: [BeDomNode] = []
-    var i = 0
-    while i < next.children.len():
-        if i != idx:
-            new_children.push(next.children[i])
+    val n = next.children.len()
+    val idx_i64 = idx.to_i64()
+    if idx_i64 < 0 or idx_i64 >= n:
+        return next
+    var kids = next.children
+    if n == 1:
+        next.children = []
+        return next
+    if idx_i64 == n - 1:
+        val _ = kids.pop()
+        next.children = kids
+        return next
+    var i = idx_i64
+    while i + 1 < n:
+        kids[i] = kids[i + 1]
         i = i + 1
-    next.children = new_children
+    val _ = kids.pop()
+    next.children = kids
     next
 
 pub fn node_insert_before(parent: BeDomNode, child: BeDomNode, ref_idx: i32) -> BeDomNode:
     """Insert a child before the node at ref_idx. Returns the parent."""
     var next = parent
-    var new_children: [BeDomNode] = []
-    var i = 0
-    var inserted = false
-    while i < next.children.len():
-        if i == ref_idx and not inserted:
-            new_children.push(child)
-            inserted = true
-        new_children.push(next.children[i])
-        i = i + 1
-    if not inserted:
-        new_children.push(child)
-    next.children = new_children
+    var kids = next.children
+    val n = kids.len()
+    val ref_i64 = ref_idx.to_i64()
+    if ref_i64 < 0 or ref_i64 >= n:
+        kids.push(child)
+        next.children = kids
+        return next
+    kids.push(child)
+    var k = n
+    while k > ref_i64:
+        kids[k] = kids[k - 1]
+        k = k - 1
+    kids[ref_i64] = child
+    next.children = kids
     next
 
 # =========================================================================
@@ -212,23 +310,37 @@ fn _write_classes(node: BeDomNode, classes: [text]) -> BeDomNode:
 
 pub fn node_class_list_add(node: BeDomNode, cls: text) -> BeDomNode:
     """Add a CSS class to the node if not already present. Returns the node."""
-    val classes = be_dom_get_classes(node)
-    var j = 0
-    while j < classes.len():
-        if classes[j] == cls:
-            return node
-        j = j + 1
-    var updated = classes
-    updated.push(cls)
-    _write_classes(node, updated)
+    if cls == "":
+        return node
+    val raw = node.get_attr("class")
+    if raw == "":
+        var next = node
+        next.set_attr("class", cls)
+        return next
+    if be_dom_has_class_token(raw, cls):
+        return node
+    var next = node
+    val trimmed = raw.trim()
+    val updated = if trimmed == "": cls else: trimmed + " " + cls
+    next.set_attr("class", updated)
+    next
 
 pub fn node_class_list_remove(node: BeDomNode, cls: text) -> BeDomNode:
     """Remove a CSS class from the node. Returns the node."""
+    if cls == "":
+        return node
+    val raw = node.get_attr("class")
+    if raw == "" or not be_dom_has_class_token(raw, cls):
+        return node
+    if raw == cls:
+        var next = node
+        next.set_attr("class", "")
+        return next
     val classes = be_dom_get_classes(node)
     var new_classes: [text] = []
     var j = 0
     while j < classes.len():
-        if classes[j] != cls:
+        if classes[j] != cls and classes[j] != "":
             new_classes.push(classes[j])
         j = j + 1
     _write_classes(node, new_classes)
@@ -249,13 +361,9 @@ pub fn node_class_list_toggle_node(node: BeDomNode, cls: text) -> BeDomNode:
 
 pub fn node_class_list_contains(node: BeDomNode, cls: text) -> bool:
     """Check if the node has a CSS class."""
-    val classes = be_dom_get_classes(node)
-    var j = 0
-    while j < classes.len():
-        if classes[j] == cls:
-            return true
-        j = j + 1
-    false
+    if (node.attr_mask & DOM_ATTR_CLASS_BIT) == 0u32 and (node.extra_attr_mask & DOM_EXTRA_MANAGED_BIT) != 0u32 and (node.attr_mask & DOM_ATTR_OVERFLOW_BIT) == 0u32:
+        return false
+    be_dom_has_class_token(node.get_attr("class"), cls)
 
 # =========================================================================
 # Style Properties
