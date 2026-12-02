@@ -14,7 +14,7 @@ use compiler.hir.hir.*
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext}
-use compiler.backend.interpreter.{InterpreterBackendImpl, interp_dict_key_encode, interp_dict_key_decode, interp_enum_discriminant_raw, interp_hir_expr_unsigned, resolve_sym_name}
+use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_unsigned, resolve_sym_name}
 use std.common.math.math.{
     math_abs, math_cbrt, math_clamp, math_cos, math_exp, math_hypot,
     math_max, math_min, math_pow, math_round, math_sin, math_sqrt,
@@ -311,26 +311,39 @@ fn _interp_trim_matches(s: text, pat: text, from_end: bool) -> text:
 impl InterpreterBackendImpl:
     fn run_loop_body(body: HirBlock, ctx: EvalContext) -> Result<bool, BackendError>:
         """Run one loop iteration. Ok(true) = keep looping, Ok(false) = break."""
+        self.run_loop_body_in_scope(body, true, ctx)
+
+    fn run_loop_body_in_scope(body: HirBlock, needs_scope: bool, ctx: EvalContext) -> Result<bool, BackendError>:
+        """Run one loop iteration, skipping redundant inner scope when body binds no locals."""
         val depth = ctx.env.scope_depth()
-        match self.eval_block(body, ctx):
+        val body_res = if needs_scope:
+            ctx.env.push_scope()
+            val res = self.eval_block_body(body, ctx)
+            ctx.env.truncate_scopes(depth + 1)
+            ctx.env.pop_scope()
+            res
+        else:
+            val res = self.eval_block_body(body, ctx)
+            ctx.env.truncate_scopes(depth)
+            res
+        match body_res:
             case Ok(_): Ok(true)
             case Err(e):
                 if interp_is_ctl(e, "break"):
-                    ctx.env.truncate_scopes(depth)
                     return Ok(false)
                 if interp_is_ctl(e, "continue"):
-                    ctx.env.truncate_scopes(depth)
                     return Ok(true)
                 Err(e)
 
     fn eval_while(cond: HirExpr?, body: HirBlock, ctx: EvalContext) -> Result<Value, BackendError>:
         """`while cond:`; a `loop:` passes None."""
+        val needs_scope = hir_block_needs_scope(body)
         while true:
             if val c = cond:
                 val cv = self.eval_expr(c, ctx)?
                 if not cv.is_truthy():
                     break
-            if not self.run_loop_body(body, ctx)?:
+            if not self.run_loop_body_in_scope(body, needs_scope, ctx)?:
                 break
         Ok(Value.Nil)
 
@@ -353,17 +366,23 @@ impl InterpreterBackendImpl:
                     items = items.push(backend_value_string_v1(ch.to_text()))
             case Value.Dict(entries):
                 for k in entries.keys():
-                    items = items.push(interp_dict_key_decode(k))
+                    items = items.push(backend_value_string_v1(k))
             case _:
                 return Err(BackendError.type_error("for loop over a non-iterable value", Some(iter.span)))
+        val needs_scope = hir_block_needs_scope(body)
+        val outer_depth = ctx.env.scope_depth()
+        ctx.env.push_scope()
         for item in items:
             val item_t: Value = item
-            ctx.env.push_scope()
             ctx.env.define(name, item_t)
-            val keep = self.run_loop_body(body, ctx)?
-            ctx.env.pop_scope()
-            if not keep:
-                break
+            match self.run_loop_body_in_scope(body, needs_scope, ctx):
+                case Ok(keep):
+                    if not keep:
+                        break
+                case Err(e):
+                    ctx.env.truncate_scopes(outer_depth)
+                    return Err(e)
+        ctx.env.truncate_scopes(outer_depth)
         Ok(Value.Nil)
 
     fn eval_for_bounded_range(var_: SymbolId, start: HirExpr, end: HirExpr, inclusive: bool, step: HirExpr?, body: HirBlock, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
@@ -382,31 +401,39 @@ impl InterpreterBackendImpl:
             case Value.Int(a):
                 match hi:
                     case Value.Int(b):
+                        val needs_scope = hir_block_needs_scope(body)
+                        val outer_depth = ctx.env.scope_depth()
+                        ctx.env.push_scope()
                         var i = a
                         if by > 0:
                             val max_i64: i64 = 9223372036854775807
                             while (if inclusive: i <= b else: i < b):
-                                ctx.env.push_scope()
                                 ctx.env.define(name, backend_value_int_v1(i))
-                                val keep = self.run_loop_body(body, ctx)
-                                ctx.env.pop_scope()
-                                if not keep?:
-                                    break
+                                match self.run_loop_body_in_scope(body, needs_scope, ctx):
+                                    case Ok(keep):
+                                        if not keep:
+                                            break
+                                    case Err(e):
+                                        ctx.env.truncate_scopes(outer_depth)
+                                        return Err(e)
                                 if i > max_i64 - by:
                                     break
                                 i = i + by
                         else:
                             val min_i64: i64 = -9223372036854775807 - 1
                             while (if inclusive: i >= b else: i > b):
-                                ctx.env.push_scope()
                                 ctx.env.define(name, backend_value_int_v1(i))
-                                val keep = self.run_loop_body(body, ctx)
-                                ctx.env.pop_scope()
-                                if not keep?:
-                                    break
+                                match self.run_loop_body_in_scope(body, needs_scope, ctx):
+                                    case Ok(keep):
+                                        if not keep:
+                                            break
+                                    case Err(e):
+                                        ctx.env.truncate_scopes(outer_depth)
+                                        return Err(e)
                                 if i < min_i64 - by:
                                     break
                                 i = i + by
+                        ctx.env.truncate_scopes(outer_depth)
                         Ok(Value.Nil)
                     case _: Err(BackendError.type_error("range bounds must be integers", Some(span)))
             case _: Err(BackendError.type_error("range bounds must be integers", Some(span)))
@@ -510,7 +537,7 @@ impl InterpreterBackendImpl:
         match recv:
             case Value.String(s):
                 match method_name:
-                    case "len" | "length": return Ok(backend_value_int_v1(s.len()))
+                    case "len": return Ok(backend_value_int_v1(s.len()))
                     case "is_empty": return Ok(backend_value_bool_v1(s.len() == 0))
                     case "to_text" | "to_string": return Ok(recv)
                     case "trim": return Ok(backend_value_string_v1(s.trim()))
@@ -626,7 +653,7 @@ impl InterpreterBackendImpl:
                         case _: ()
             case Value.Array(elements):
                 match method_name:
-                    case "len" | "length": return Ok(backend_value_int_v1(elements.len()))
+                    case "len": return Ok(backend_value_int_v1(elements.len()))
                     case "is_empty": return Ok(backend_value_bool_v1(elements.len() == 0))
                     case "clear":
                         val emptied: [Value] = []
@@ -1008,7 +1035,7 @@ impl InterpreterBackendImpl:
                     case "keys":
                         var ks: [Value] = []
                         for k in entries.keys():
-                            ks = ks.push(interp_dict_key_decode(k))
+                            ks = ks.push(backend_value_string_v1(k))
                         return Ok(backend_value_array_v1(ks))
                     case "values":
                         var vs: [Value] = []
@@ -1017,24 +1044,24 @@ impl InterpreterBackendImpl:
                         return Ok(backend_value_array_v1(vs))
                     case "get":
                         if a.len() == 1:
-                            val enc = interp_dict_key_encode(a[0])
-                            if enc.?:
-                                val k = enc.unwrap()
-                                if entries.has(k):
-                                    return Ok(backend_value_option_v1(Some(entries[k])))
-                                return Ok(backend_value_option_v1(None))
+                            match a[0]:
+                                case Value.String(k):
+                                    if entries.has(k):
+                                        return Ok(backend_value_option_v1(Some(entries[k])))
+                                    return Ok(backend_value_option_v1(None))
+                                case _: ()
                         if a.len() == 2:
-                            val enc = interp_dict_key_encode(a[0])
-                            if enc.?:
-                                val k = enc.unwrap()
-                                if entries.has(k):
-                                    return Ok(entries[k])
-                                return Ok(a[1])
+                            match a[0]:
+                                case Value.String(k):
+                                    if entries.has(k):
+                                        return Ok(entries[k])
+                                    return Ok(a[1])
+                                case _: ()
                     case "contains_key" | "has" | "contains":
                         if a.len() == 1:
-                            val enc = interp_dict_key_encode(a[0])
-                            if enc.?:
-                                return Ok(backend_value_bool_v1(entries.has(enc.unwrap())))
+                            match a[0]:
+                                case Value.String(k): return Ok(backend_value_bool_v1(entries.has(k)))
+                                case _: ()
                     case _: ()
             case Value.Int(n):
                 # Integers are i64 in the interpreter: same-width casts are identity.
@@ -1048,7 +1075,7 @@ impl InterpreterBackendImpl:
                     case "to_i32": return Ok(recv)
                     case "to_u32": return Ok(backend_value_int_v1(n & 4294967295))
                     case "to_u8": return Ok(backend_value_int_v1(n & 255))
-                    case "to_f64" | "to_f32" | "to_float": return Ok(backend_value_float_v1(n as f64))
+                    case "to_f64" | "to_float": return Ok(backend_value_float_v1(n as f64))
                     case "to_bool": return Ok(backend_value_bool_v1(n != 0))
                     case "abs": return Ok(backend_value_int_v1(if n < 0: 0 - n else: n))
                     case _: ()

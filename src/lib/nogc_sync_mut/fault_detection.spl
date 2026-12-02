@@ -19,27 +19,29 @@ use std.nogc_sync_mut.io.time_ops.{time_sample_monotonic_nanos_or_failure}
 
 export is_timeout_exceeded, set_timeout_exceeded, reset_timeout
 export set_timeout_limit_secs, timeout_limit_secs, timeout_deadline_passed
-export timeout_poll_stride, timeout_poll_samples_clock
+export timeout_poll_stride, timeout_poll_samples_clock, loop_safety_fast_ok
 export increment_recursion_depth, decrement_recursion_depth, current_recursion_depth
 export get_max_recursion_depth, set_max_recursion_depth, reset_recursion_depth
 export set_stack_overflow_detection_enabled, is_stack_overflow_detection_enabled
+export set_fault_execution_limit, get_fault_execution_limit
 
 # ============================================================================
 # Timeout detection
 # ============================================================================
 
-var timeout_exceeded: bool = false
+var timeout_exceeded: i64 = 0       # 0 = clear, 1 = fired
 var timeout_limit: i64 = 0          # seconds; 0 = no deadline armed
 var timeout_start_nanos: i64 = 0    # monotonic sample taken when armed
 var timeout_poll_count: i64 = 0     # armed polls since the last clock sample
 val TIMEOUT_POLL_STRIDE: i64 = 1024
+val MAX_TIMEOUT_SECS: i64 = 9_223_372_036
 
 fn timeout_poll_stride() -> i64:
     TIMEOUT_POLL_STRIDE
 
 fn timeout_poll_samples_clock(poll_count: i64) -> bool:
     """True when the `poll_count`-th armed poll should read the clock."""
-    poll_count % TIMEOUT_POLL_STRIDE == 0
+    (poll_count & 1023) == 0
 
 fn timeout_deadline_passed(now_nanos: i64, start_nanos: i64, limit_secs: i64) -> bool:
     """True when `limit_secs` have elapsed between two monotonic samples.
@@ -49,11 +51,20 @@ fn timeout_deadline_passed(now_nanos: i64, start_nanos: i64, limit_secs: i64) ->
         return false
     if now_nanos < 0 or start_nanos < 0:
         return true
-    now_nanos - start_nanos >= limit_secs * 1000000000
+    val capped_secs = if limit_secs > MAX_TIMEOUT_SECS: MAX_TIMEOUT_SECS else: limit_secs
+    now_nanos - start_nanos >= capped_secs * 1000000000
+
+fn loop_safety_fast_ok() -> bool:
+    """Fast zero-alloc timeout check for hot loop safepoints."""
+    if timeout_exceeded != 0:
+        return false
+    if timeout_limit <= 0:
+        return true
+    not is_timeout_exceeded()
 
 fn is_timeout_exceeded() -> bool:
     """Poll the timeout. Latches once the armed deadline has passed."""
-    if timeout_exceeded:
+    if timeout_exceeded != 0:
         return true
     if timeout_limit <= 0:
         return false
@@ -62,43 +73,55 @@ fn is_timeout_exceeded() -> bool:
         return false
     timeout_poll_count = 0
     if timeout_deadline_passed(time_sample_monotonic_nanos_or_failure(), timeout_start_nanos, timeout_limit):
-        timeout_exceeded = true
-    timeout_exceeded
+        timeout_exceeded = 1
+    timeout_exceeded != 0
 
 fn set_timeout_exceeded():
     """Mark the timeout as fired."""
-    timeout_exceeded = true
+    timeout_exceeded = 1
 
 fn reset_timeout():
-    """Clear the timeout flag (call before each new execution)."""
-    timeout_exceeded = false
+    """Clear the timeout flag and disarm any deadline (call before each new execution)."""
+    timeout_exceeded = 0
+    timeout_limit = 0
+    timeout_start_nanos = 0
+    timeout_poll_count = 0
 
 fn set_timeout_limit_secs(secs: i64):
     """Arm a deadline `secs` seconds from now; a value <= 0 disarms it."""
+    timeout_exceeded = 0
+    timeout_poll_count = 0
     if secs > 0:
-        timeout_limit = secs
-        timeout_poll_count = 0
+        timeout_limit = if secs > MAX_TIMEOUT_SECS: MAX_TIMEOUT_SECS else: secs
         timeout_start_nanos = time_sample_monotonic_nanos_or_failure()
     else:
         timeout_limit = 0
+        timeout_start_nanos = 0
 
 fn timeout_limit_secs() -> i64:
     """The armed limit in seconds; 0 when no deadline is armed."""
     timeout_limit
 
 # ============================================================================
-# Stack overflow detection
+# Stack overflow & execution limit configuration
 # ============================================================================
 
 var recursion_depth: i64 = 0
 var max_recursion_depth: i64 = 1000
-var stack_overflow_detection_enabled: bool = true
+var stack_overflow_detection_enabled: i64 = 1
+var fault_execution_limit: i64 = 0
+
+fn set_fault_execution_limit(limit: i64):
+    fault_execution_limit = if limit > 0: limit else: 0
+
+fn get_fault_execution_limit() -> i64:
+    fault_execution_limit
 
 fn set_stack_overflow_detection_enabled(enabled: bool):
-    stack_overflow_detection_enabled = enabled
+    stack_overflow_detection_enabled = if enabled: 1 else: 0
 
 fn is_stack_overflow_detection_enabled() -> bool:
-    stack_overflow_detection_enabled
+    stack_overflow_detection_enabled != 0
 
 fn set_max_recursion_depth(limit: i64):
     max_recursion_depth = limit
@@ -116,7 +139,9 @@ fn current_recursion_depth() -> i64:
 fn increment_recursion_depth() -> bool:
     """Enter a call. Returns false, leaving the depth unchanged, when detection
     is enabled and the depth is already at the limit."""
-    if stack_overflow_detection_enabled and recursion_depth >= max_recursion_depth:
+    if stack_overflow_detection_enabled == 0:
+        return true
+    if recursion_depth >= max_recursion_depth:
         return false
     recursion_depth = recursion_depth + 1
     true

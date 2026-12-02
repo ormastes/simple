@@ -12,8 +12,7 @@ use compiler.backend.interpreter.{
     itrace,
     interp_trace_enabled,
     resolve_sym_name,
-    interp_enum_discriminant_raw,
-    interp_dict_key_encode
+    interp_enum_discriminant_raw
 }
 use compiler.backend.interpreter_calls.*
 use compiler.semantics.perf_facts.builtin_collection.{resolve_builtin_collection_operation}
@@ -244,10 +243,11 @@ impl InterpreterBackendImpl:
                     val value_expr = entry[1]
                     val key = self.eval_expr(key_expr, ctx)?
                     val value = self.eval_expr(value_expr, ctx)?
-                    if val dk = interp_dict_key_encode(key):
-                        dict[dk] = value
-                    else:
-                        return Err(BackendError.type_error("dict key must be string or integer", Some(expr.span)))
+                    match key:
+                        case Value.String(k):
+                            dict[k] = value
+                        case _:
+                            return Err(BackendError.type_error("dict key must be string", Some(expr.span)))
                 Ok(Value.Dict(dict))
 
             case HirExprKind.Binary(op, left, right):
@@ -257,28 +257,24 @@ impl InterpreterBackendImpl:
                 val bin_op_t: HirBinOp = op
                 val bin_left_t: HirExpr = left
                 val bin_right_t: HirExpr = right
-                val op_disc = if bin_op_t.?: interp_binop_disc(bin_op_t) else: -1
                 val lv = self.eval_expr(bin_left_t, ctx)?
-                if op_disc == 13:
-                    if not lv.is_truthy():
-                        return Ok(Value.Bool(false))
-                    val rv_and = self.eval_expr(bin_right_t, ctx)?
-                    return Ok(Value.Bool(rv_and.is_truthy()))
-                if op_disc == 14:
-                    if lv.is_truthy():
-                        return Ok(Value.Bool(true))
-                    val rv_or = self.eval_expr(bin_right_t, ctx)?
-                    return Ok(Value.Bool(rv_or.is_truthy()))
+                match bin_op_t:
+                    case HirBinOp.And:
+                        if not lv.is_truthy():
+                            return Ok(Value.Bool(false))
+                        val rv_and = self.eval_expr(bin_right_t, ctx)?
+                        return Ok(Value.Bool(rv_and.is_truthy()))
+                    case HirBinOp.Or:
+                        if lv.is_truthy():
+                            return Ok(Value.Bool(true))
+                        val rv_or = self.eval_expr(bin_right_t, ctx)?
+                        return Ok(Value.Bool(rv_or.is_truthy()))
+                    case _:
+                        pass
                 val rv = self.eval_expr(bin_right_t, ctx)?
                 if interp_trace_enabled():
                     itrace("[EE] Binary lv_nil={lv == nil} rv_nil={rv == nil}")
-                # Thread each operand's static unsigned-ness so a mixed
-                # int/float compare/arith promotes a high-bit u64 via an
-                # UNSIGNED int->float conversion (bug
-                # u64_to_f64_comparison_uses_signed_conversion_2026-07-25).
-                val left_unsigned = interp_hir_expr_unsigned(bin_left_t)
-                val right_unsigned = interp_hir_expr_unsigned(bin_right_t)
-                val bo_res = self.eval_binop(bin_op_t, lv, rv, expr.span, left_unsigned, right_unsigned)
+                val bo_res = self.eval_binop_expr(bin_op_t, lv, rv, bin_left_t, bin_right_t, expr.span)
                 if interp_trace_enabled():
                     itrace("[EE] Binary eval_binop returned nil={bo_res == nil}")
                 bo_res
@@ -367,7 +363,7 @@ impl InterpreterBackendImpl:
                         if cf_named_hit.?:
                             if interp_trace_enabled():
                                 itrace("[EE] Call user-fn fast-path name={cname_t}")
-                            return self.call_hir_function(cf_named_hit.unwrap(), arg_values, ctx)
+                            return self.dispatch_hir_call(cf_named_hit.unwrap(), arg_values, ctx)
                         # Struct/class construction (bug doc iteration 21, target
                         # (b)): `P(x: 5)` lowers to a Call whose callee names a
                         # declared struct/class. After builtin + user-fn misses,

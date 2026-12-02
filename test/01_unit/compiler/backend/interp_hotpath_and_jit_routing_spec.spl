@@ -1,0 +1,94 @@
+"""Unit tests for HIR interpreter hot paths, recursion guard, loop scoping, container writes, and JIT inner-call routing."""
+
+# @req: REQ-COMPILER-INTERP-001
+# @cover src/compiler/70.backend/backend/jit_interpreter.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_binop.spl
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.{HirModule}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.jit_interpreter.{JitInterpreterConfig, JitInterpreterBackend}
+use std.nogc_sync_mut.fault_detection.{
+    set_max_recursion_depth, reset_recursion_depth,
+    current_recursion_depth, set_stack_overflow_detection_enabled
+}
+
+fn ih_lower(src: text, mod_name: text) -> HirModule:
+    val vpath = "test/{mod_name}.spl"
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(src, vpath, mod_name, log)
+    var modules: Dict<text, Module> = {}
+    modules[mod_name] = ast
+    val sources = [SourceFile(path: vpath, content: src, module_name: mod_name)]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module(vpath, surfaces)
+    hl.lower_module(ast)
+
+fn ih_run_int(src: text, mod_name: text) -> i64:
+    val hir = ih_lower(src, mod_name)
+    val interp = InterpreterBackendImpl.new()
+    val res = interp.process_module(hir).unwrap()
+    match res:
+        case BackendResult.Value(Value.Int(v)): v
+        case _: -999999
+
+describe "HIR interpreter hot paths and JitInterpreterBackend inner-call routing":
+    it "routes inner HIR calls inside process_module through JitInterpreterBackend":
+        # @req: REQ-COMPILER-INTERP-001
+        val src = "fn helper(x: i64) -> i64:\n    x + 1\n\nfn main() -> i64:\n    helper(4) + helper(5)\n"
+        val hir = ih_lower(src, "jit_inner_route_mod")
+        var jit = JitInterpreterBackend.create(JitInterpreterConfig.interpret_only())
+        val res = jit.process_module(hir)
+        expect(res.is_ok()).to_equal(true)
+        val out = match res.unwrap():
+            case BackendResult.Value(Value.Int(v)): v
+            case _: -1
+        expect(out).to_equal(11)
+        expect(jit.call_counts.get("main") ?? 0).to_equal(1)
+        expect(jit.call_counts.get("helper") ?? 0).to_equal(2)
+        expect(jit.fallback_calls).to_equal(3)
+
+    it "enforces fault_detection recursion depth guard in call_hir_function and restores depth on error":
+        # @req: REQ-COMPILER-INTERP-001
+        val src = "fn fib(n: i64) -> i64:\n    if n <= 1:\n        return n\n    fib(n - 1) + fib(n - 2)\n\nfn main() -> i64:\n    fib(10)\n"
+        val hir = ih_lower(src, "hir_fib_guard_mod")
+        val interp = InterpreterBackendImpl.new()
+        set_stack_overflow_detection_enabled(true)
+        set_max_recursion_depth(1000)
+        reset_recursion_depth()
+        val ok_res = interp.process_module(hir).unwrap()
+        val ok_val = match ok_res:
+            case BackendResult.Value(Value.Int(v)): v
+            case _: -1
+        expect(ok_val).to_equal(55)
+        expect(current_recursion_depth()).to_equal(0)
+
+        set_max_recursion_depth(4)
+        reset_recursion_depth()
+        val err_res = interp.process_module(hir)
+        expect(err_res.is_err()).to_equal(true)
+        expect(current_recursion_depth()).to_equal(0)
+
+        set_max_recursion_depth(1000)
+        reset_recursion_depth()
+
+    it "preserves loop shadowing, mutation, break/continue, and outer scope under single-scope optimization":
+        # @req: REQ-COMPILER-INTERP-001
+        val src = "fn main() -> i64:\n    var x = 100\n    var sum = 0\n    for i in 0..5:\n        val x = i * 2\n        sum = sum + x\n    for j in 0..6:\n        if j == 1:\n            continue\n        if j == 5:\n            break\n        sum = sum + j\n    var w = 0\n    while w < 3:\n        w = w + 1\n        sum = sum + w\n    x + sum\n"
+        # x=100; first loop: 0+2+4+6+8=20; second loop: 0+2+3+4=9; while: 1+2+3=6; total=135
+        expect(ih_run_int(src, "hir_loop_scope_mod")).to_equal(135)
+
+    it "updates array/dict places cleanly with value isolation and linear string interpolation":
+        # @req: REQ-COMPILER-INTERP-001
+        val src = "fn main() -> i64:\n    var arr = [10, 20, 30, 40]\n    val alias = arr\n    arr[2] = 99\n    var d = {\"a\": 1, \"b\": 2}\n    d[\"c\"] = 5\n    d[\"a\"] = 7\n    val s = \"hi {{esc}} {arr[2]}!\"\n    if alias[2] == 30 and arr[2] == 99 and d[\"a\"] == 7 and d[\"c\"] == 5 and s == \"hi {esc} 99!\":\n        return 1\n    0\n"
+        expect(ih_run_int(src, "hir_places_interp_mod")).to_equal(1)

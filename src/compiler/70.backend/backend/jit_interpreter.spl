@@ -844,6 +844,54 @@ impl JitInterpreterBackend:
             case Err(msg):
                 Some(Err(BackendError.runtime_error("JIT execution failed: {msg}", None)))
 
+var _jit_backends: [JitInterpreterBackend] = []
+var _jit_backend_active: [i64] = []
+
+fn _jit_register_backend(b: JitInterpreterBackend) -> i64:
+    var i = 0
+    while i < _jit_backend_active.len():
+        if _jit_backend_active[i] == 0:
+            _jit_backend_active[i] = 1
+            _jit_backends[i] = b
+            return i
+        i = i + 1
+    _jit_backend_active.push(1)
+    _jit_backends.push(b)
+    _jit_backends.len() - 1
+
+fn _jit_release_backend(slot: i64) -> JitInterpreterBackend:
+    val b = _jit_backends[slot]
+    _jit_backend_active[slot] = 0
+    b
+
+fn _jit_dispatch_step(slot: i64, fn_: HirFunction, args: [Value], ctx: EvalContext, module: HirModule) -> Result<Value, BackendError>:
+    var b = _jit_backends[slot]
+    b.record_call(fn_.name)
+    val jit_result = b.try_jit_execute(fn_.name, args)
+    if jit_result.?:
+        _jit_backends[slot] = b
+        return jit_result.unwrap()
+    if b.should_jit_compile(fn_.name):
+        match b.try_jit_compile(fn_, module):
+            case Ok(_): ()
+            case Err(e):
+                _jit_backends[slot] = b
+                return Err(e)
+        val jit_result2 = b.try_jit_execute(fn_.name, args)
+        if jit_result2.?:
+            _jit_backends[slot] = b
+            return jit_result2.unwrap()
+    if b.config.verbose:
+        print "[jit] Interpreting function: {fn_.name}"
+    b.fallback_calls = b.fallback_calls + 1
+    _jit_backends[slot] = b
+    b.interp.call_hir_function(fn_, args, ctx)
+
+fn _jit_dispatch_trampoline(dispatch_id: i64, fn_: HirFunction, args: [Value], ctx: EvalContext) -> Result<Value, BackendError>:
+    if dispatch_id < 0 or dispatch_id >= _jit_backends.len():
+        return Err(BackendError.runtime_error("invalid JIT dispatch slot", Some(fn_.span)))
+    _jit_dispatch_step(dispatch_id, fn_, args, ctx, ctx.module)
+
 impl JitInterpreterBackend:
     # reason: backend trait contract exposes canonical backend identifier text
     # @allow(primitive_api)
@@ -855,7 +903,7 @@ impl JitInterpreterBackend:
             case AlwaysJit: BackendKind.CraneliftJit
             case _: BackendKind.Interpreter
 
-    pub fn make_eval_context(module: HirModule) -> EvalContext:
+    fn _build_eval_context(module: HirModule, dispatch_id: i64, enable_dispatch: bool) -> EvalContext:
         """Build a module evaluation context backed by reusable `self.interp`."""
         val env = Environment.new()
         var names_map: Dict<i64, text> = {}
@@ -869,19 +917,35 @@ impl JitInterpreterBackend:
             fn_index[fn_.name] = fn_
             val fv = FunctionValue(symbol: fn_.symbol, name: fn_.name)
             env.define_global(fn_.name, backend_value_function_v1(fv))
-        EvalContext(
-            env: env,
-            module: module,
-            backend: self.interp,
-            names: names_map,
-            fn_by_name: fn_index,
-            has_fn_index: true,
-            strict_mem: false
-        )
+        if enable_dispatch:
+            EvalContext(
+                env: env,
+                module: module,
+                backend: self.interp,
+                names: names_map,
+                fn_by_name: fn_index,
+                has_fn_index: true,
+                strict_mem: false,
+                has_jit_dispatch: true,
+                jit_dispatch_id: dispatch_id,
+                jit_dispatch_fn: _jit_dispatch_trampoline
+            )
+        else:
+            EvalContext(
+                env: env,
+                module: module,
+                backend: self.interp,
+                names: names_map,
+                fn_by_name: fn_index,
+                has_fn_index: true,
+                strict_mem: false
+            )
+
+    pub fn make_eval_context(module: HirModule) -> EvalContext:
+        """Build a module evaluation context backed by reusable `self.interp`."""
+        self._build_eval_context(module, -1, false)
 
     pub me process_module(module: HirModule) -> Result<BackendResult, BackendError>:
-        val ctx = self.make_eval_context(module)
-
         var main_fn: HirFunction? = None
         for fn_item in module.functions.values():
             val fn_: HirFunction = fn_item
@@ -894,16 +958,16 @@ impl JitInterpreterBackend:
         if main_fn.? and self.config.mode == JitMode.AlwaysJit and self.should_jit_compile("main"):
             self.try_jit_compile(main_fn.unwrap(), module)?
 
-        # Execute main
+        # Execute main (routing outer and inner HIR calls through JitInterpreterBackend)
         if main_fn.?:
             val mfn = main_fn.unwrap()
-            if self.config.mode != JitMode.AlwaysJit and not self.exec_manager.? and not self.jit_compiled.contains("main"):
-                self.record_call("main")
-                self.fallback_calls = self.fallback_calls + 1
-                val result = self.interp.call_hir_function(mfn, [], ctx)?
-                return Ok(BackendResult.Value(result))
-            val result = self.call_hir_function(mfn, [], ctx, module)?
-            Ok(BackendResult.Value(result))
+            val slot = _jit_register_backend(self)
+            val ctx = self._build_eval_context(module, slot, true)
+            val call_res = _jit_dispatch_step(slot, mfn, [], ctx, module)
+            self = _jit_release_backend(slot)
+            match call_res:
+                case Ok(result): Ok(BackendResult.Value(result))
+                case Err(e): Err(e)
         else:
             Ok(BackendResult.Unit)
 

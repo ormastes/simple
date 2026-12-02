@@ -26,8 +26,13 @@
 # re-decode immediates.
 
 use compiler.mir.mir_data.*
-use compiler.mir.mir_instruction_support.{MirCallOrigin}
+use compiler.mir.mir_instruction_support.{MirCallOrigin, SwitchCase}
 use compiler.interp.mir_interp_error.{InterpError}
+use std.nogc_sync_mut.fault_detection.{
+    loop_safety_fast_ok,
+    get_max_recursion_depth,
+    is_stack_overflow_detection_enabled
+}
 
 class ExecIrProgram:
     """Flat encoded program: code array + register plan."""
@@ -100,6 +105,22 @@ fn execir_binop_code(op: MirBinOp) -> i64:
         case Shr: 25
         case _: -1
 
+fn _execir_intrinsic_slots(name: text, dest: LocalId?, args: [MirOperand], enc: ExecIrEncoder) -> i64:
+    """Return emitted slots (0 or 4) for supported scalar intrinsics, or -1."""
+    if dest.is_some():
+        val dreg = enc.reg_of[dest.unwrap().id] ?? -1
+        if dreg < 0:
+            return -1
+    if name == "abs":
+        if args.len() < 1 or enc.operand_reg(args[0]).is_none():
+            return -1
+        return if dest.is_some(): 4 else: 0
+    if name == "min" or name == "max":
+        if args.len() < 2 or enc.operand_reg(args[0]).is_none() or enc.operand_reg(args[1]).is_none():
+            return -1
+        return if dest.is_some(): 4 else: 0
+    -1
+
 fn execir_encode(func: MirFunction) -> ExecIrProgram?:
     """Lower func into an ExecIrProgram, or nil if any instruction or
     terminator falls outside the encodable subset (fallback contract)."""
@@ -135,18 +156,28 @@ fn execir_encode(func: MirFunction) -> ExecIrProgram?:
                         case Not: true
                         case BitNot: true
                         case _: false
+                case Nop | DebugValue(_, _) | Drop(_) | ResultMatchSemantic(_, _, _, _, _, _, _):
+                    true
+                case Intrinsic(dest, name, args):
+                    _execir_intrinsic_slots(name, dest, args, enc) >= 0
                 case _: false
             if not ok:
                 return None
-            pc = pc + 4
-        val term_ok = match block.terminator:
-            case Goto(target): true
-            case If(cond, then_, else_): true
-            case Ret(value): true
-            case _: false
-        if not term_ok:
+            val inst_slots = match inst.kind:
+                case Nop | DebugValue(_, _) | Drop(_) | ResultMatchSemantic(_, _, _, _, _, _, _): 0
+                case Intrinsic(dest, name, args): _execir_intrinsic_slots(name, dest, args, enc)
+                case _: 4
+            pc = pc + inst_slots
+        val term_slots = match block.terminator:
+            case Goto(target): 4
+            case If(cond, then_, else_): 4
+            case Switch(value, targets, _):
+                if enc.operand_reg(value).is_some(): 4 * targets.len() + 4 else: -1
+            case Ret(value): 4
+            case _: -1
+        if term_slots < 0:
             return None
-        pc = pc + 4
+        pc = pc + term_slots
 
     # Pass 2: emit.
     for block in func.blocks:
@@ -212,6 +243,38 @@ fn execir_encode(func: MirFunction) -> ExecIrProgram?:
                         case BitNot: 32
                         case _: return None
                     enc.emit(ucode, dreg, sreg ?? 0, 0)
+                case Nop | DebugValue(_, _) | Drop(_) | ResultMatchSemantic(_, _, _, _, _, _, _):
+                    ()
+                case Intrinsic(dest, name, args):
+                    if dest.is_some():
+                        val dreg = enc.reg_of[dest.unwrap().id] ?? -1
+                        if dreg < 0:
+                            return None
+                        if name == "abs":
+                            if args.len() < 1:
+                                return None
+                            val r0 = enc.operand_reg(args[0])
+                            if r0.is_none():
+                                return None
+                            enc.emit(34, dreg, r0 ?? 0, 0)
+                        elif name == "min":
+                            if args.len() < 2:
+                                return None
+                            val r0 = enc.operand_reg(args[0])
+                            val r1 = enc.operand_reg(args[1])
+                            if r0.is_none() or r1.is_none():
+                                return None
+                            enc.emit(35, dreg, r0 ?? 0, r1 ?? 0)
+                        elif name == "max":
+                            if args.len() < 2:
+                                return None
+                            val r0 = enc.operand_reg(args[0])
+                            val r1 = enc.operand_reg(args[1])
+                            if r0.is_none() or r1.is_none():
+                                return None
+                            enc.emit(36, dreg, r0 ?? 0, r1 ?? 0)
+                        else:
+                            return None
                 case _:
                     return None
         match block.terminator:
@@ -227,6 +290,20 @@ fn execir_encode(func: MirFunction) -> ExecIrProgram?:
                 if creg.is_none() or tpc < 0 or epc < 0:
                     return None
                 enc.emit(4, creg ?? 0, tpc, epc)
+            case Switch(value, targets, default_id):
+                val vreg = enc.operand_reg(value)
+                if vreg.is_none():
+                    return None
+                val vr = vreg ?? 0
+                for c in targets:
+                    val tpc = block_pc[c.target.id] ?? -1
+                    if tpc < 0:
+                        return None
+                    enc.emit(33, vr, c.value, tpc)
+                val dpc = block_pc[default_id.id] ?? -1
+                if dpc < 0:
+                    return None
+                enc.emit(3, dpc, 0, 0)
             case Ret(value):
                 match value:
                     case Some(op):
@@ -262,6 +339,7 @@ fn execir_run(program: ExecIrProgram) -> i64:
 
     val code = program.code
     var pc = program.entry_pc
+    var poll_stride: i64 = 0
     while true:
         val op = code[pc]
         val a = code[pc + 1]
@@ -270,9 +348,18 @@ fn execir_run(program: ExecIrProgram) -> i64:
         elif op == 17:
             regs[a] = if regs[code[pc + 2]] < regs[code[pc + 3]]: 1 else: 0
         elif op == 4:
-            pc = if regs[a] != 0: code[pc + 2] else: code[pc + 3]
+            val npc = if regs[a] != 0: code[pc + 2] else: code[pc + 3]
+            if npc <= pc:
+                poll_stride = poll_stride + 1
+                if (poll_stride & 63) == 0 and not loop_safety_fast_ok():
+                    return 0
+            pc = npc
             continue
         elif op == 3:
+            if a <= pc:
+                poll_stride = poll_stride + 1
+                if (poll_stride & 63) == 0 and not loop_safety_fast_ok():
+                    return 0
             pc = a
             continue
         elif op == 5:
@@ -325,6 +412,21 @@ fn execir_run(program: ExecIrProgram) -> i64:
                 regs[a] = if regs[b] == 0: 1 else: 0
             elif op == 32:
                 regs[a] = -1 - regs[b]
+            elif op == 33:
+                if regs[a] == b:
+                    pc = code[pc + 3]
+                    continue
+            elif op == 34:
+                val v = regs[b]
+                regs[a] = if v < 0: 0 - v else: v
+            elif op == 35:
+                val x = regs[b]
+                val y = regs[code[pc + 3]]
+                regs[a] = if x < y: x else: y
+            elif op == 36:
+                val x = regs[b]
+                val y = regs[code[pc + 3]]
+                regs[a] = if x > y: x else: y
             else:
                 return 0
         pc = pc + 4
@@ -358,6 +460,7 @@ fn execir_run_result(program: ExecIrProgram) -> (i64?, InterpError?):
         k = k + 1
     val code = program.code
     var pc = program.entry_pc
+    var poll_stride: i64 = 0
     while true:
         val op = code[pc]
         val a = code[pc + 1]
@@ -366,9 +469,18 @@ fn execir_run_result(program: ExecIrProgram) -> (i64?, InterpError?):
         elif op == 17:
             regs[a] = if regs[code[pc + 2]] < regs[code[pc + 3]]: 1 else: 0
         elif op == 4:
-            pc = if regs[a] != 0: code[pc + 2] else: code[pc + 3]
+            val npc = if regs[a] != 0: code[pc + 2] else: code[pc + 3]
+            if npc <= pc:
+                poll_stride = poll_stride + 1
+                if (poll_stride & 63) == 0 and not loop_safety_fast_ok():
+                    return (None, Some(InterpError.RuntimeError(message: "Execution timeout exceeded")))
+            pc = npc
             continue
         elif op == 3:
+            if a <= pc:
+                poll_stride = poll_stride + 1
+                if (poll_stride & 63) == 0 and not loop_safety_fast_ok():
+                    return (None, Some(InterpError.RuntimeError(message: "Execution timeout exceeded")))
             pc = a
             continue
         elif op == 5:
@@ -425,6 +537,26 @@ fn execir_run_result(program: ExecIrProgram) -> (i64?, InterpError?):
                 regs[a] = if regs[b] == 0: 1 else: 0
             elif op == 32:
                 regs[a] = -1 - regs[b]
+            elif op == 33:
+                if regs[a] == b:
+                    val npc = code[pc + 3]
+                    if npc <= pc:
+                        poll_stride = poll_stride + 1
+                        if (poll_stride & 63) == 0 and not loop_safety_fast_ok():
+                            return (None, Some(InterpError.RuntimeError(message: "Execution timeout exceeded")))
+                    pc = npc
+                    continue
+            elif op == 34:
+                val v = regs[b]
+                regs[a] = if v < 0: 0 - v else: v
+            elif op == 35:
+                val x = regs[b]
+                val y = regs[code[pc + 3]]
+                regs[a] = if x < y: x else: y
+            elif op == 36:
+                val x = regs[b]
+                val y = regs[code[pc + 3]]
+                regs[a] = if x > y: x else: y
             else:
                 return (None, Some(InterpError.RuntimeError(message: "ExecIR: unknown opcode {op}")))
         pc = pc + 4
@@ -444,6 +576,8 @@ class ExecIrModule:
     total_arena_slots: i64
     max_frame: i64
     recursion_possible: bool
+    entry_zero_len: i64 = -1
+    zero_len_by_base: [i64] = []
 
 class ExecIrFnPlan:
     """Per-function encoding plan (internal to execir_encode_call)."""
@@ -455,6 +589,7 @@ class ExecIrFnPlan:
     size: i64
     base: i64            # absolute segment start; set by layout
     frame_size: i64
+    zero_len: i64 = 0
 
 fn execir_call_target_name(target: MirOperand) -> text?:
     """Callee name for a direct call: a Const Str operand, else nil."""
@@ -468,6 +603,87 @@ fn execir_call_target_name(target: MirOperand) -> text?:
                 case Str(name): Some(name)
                 case _: None
         case _: None
+
+fn _execir_mark_op_read(op: MirOperand, enc: ExecIrEncoder, inited: [bool], read_before: [bool]):
+    if val sr = enc.operand_reg(op):
+        if sr >= 0 and sr < inited.len() and not inited[sr]:
+            read_before[sr] = true
+
+fn _execir_mark_dest_init(dest_id: i64, enc: ExecIrEncoder, inited: [bool], read_before: [bool]):
+    val dr = enc.reg_of[dest_id] ?? -1
+    if dr >= 0 and dr < inited.len() and not read_before[dr]:
+        inited[dr] = true
+
+fn _execir_compute_zero_len(func: MirFunction, enc: ExecIrEncoder) -> i64:
+    """Compute shortest prefix [0, zero_len) covering every register not proven
+    initialized by prologue (Arg/LOADK) or entry-block prefix before any read."""
+    val n = enc.next_reg
+    var inited: [bool] = []
+    var read_before: [bool] = []
+    var i = 0
+    while i < n:
+        inited.push(false)
+        read_before.push(false)
+        i = i + 1
+    for cr in enc.const_regs:
+        if cr >= 0 and cr < n:
+            inited[cr] = true
+    for local in func.locals:
+        match local.kind:
+            case Arg(_):
+                val r = enc.reg_of[local.id.id] ?? -1
+                if r >= 0 and r < n:
+                    inited[r] = true
+            case _: pass
+    for block in func.blocks:
+        if block.id.id == func.entry_block.id:
+            for inst in block.instructions:
+                match inst.kind:
+                    case Const(dest, _, _):
+                        _execir_mark_dest_init(dest.id, enc, inited, read_before)
+                    case Copy(dest, src):
+                        val sr = enc.reg_of[src.id] ?? -1
+                        if sr >= 0 and sr < n and not inited[sr]:
+                            read_before[sr] = true
+                        _execir_mark_dest_init(dest.id, enc, inited, read_before)
+                    case Move(dest, src):
+                        val sr = enc.reg_of[src.id] ?? -1
+                        if sr >= 0 and sr < n and not inited[sr]:
+                            read_before[sr] = true
+                        _execir_mark_dest_init(dest.id, enc, inited, read_before)
+                    case Cast(dest, operand, _) | Bitcast(dest, operand, _) | UnaryOp(dest, _, operand):
+                        _execir_mark_op_read(operand, enc, inited, read_before)
+                        _execir_mark_dest_init(dest.id, enc, inited, read_before)
+                    case BinOp(dest, _, left, right) | CheckedBinOp(dest, _, left, right):
+                        _execir_mark_op_read(left, enc, inited, read_before)
+                        _execir_mark_op_read(right, enc, inited, read_before)
+                        _execir_mark_dest_init(dest.id, enc, inited, read_before)
+                    case Call(dest, _, args):
+                        for a in args:
+                            _execir_mark_op_read(a, enc, inited, read_before)
+                        if dest.is_some():
+                            _execir_mark_dest_init(dest.unwrap().id, enc, inited, read_before)
+                    case Intrinsic(dest, _, args):
+                        for a in args:
+                            _execir_mark_op_read(a, enc, inited, read_before)
+                        if dest.is_some():
+                            _execir_mark_dest_init(dest.unwrap().id, enc, inited, read_before)
+                    case _: pass
+            match block.terminator:
+                case CallTerminator(dest, _, args, _, _, _, _):
+                    for a in args:
+                        _execir_mark_op_read(a, enc, inited, read_before)
+                    if dest.is_some():
+                        _execir_mark_dest_init(dest.unwrap().id, enc, inited, read_before)
+                case _: pass
+            break
+    var max_uninit = -1
+    var r = 0
+    while r < n:
+        if not inited[r]:
+            max_uninit = r
+        r = r + 1
+    max_uninit + 1
 
 fn execir_plan_function(func: MirFunction, table: {text: MirFunction}) -> ExecIrFnPlan?:
     """Analyze one function: registers, const pool, encodability, relative
@@ -527,22 +743,33 @@ fn execir_plan_function(func: MirFunction, table: {text: MirFunction}) -> ExecIr
                             callees.push(nm)
                             pc = pc + 4 * args.len()
                             ok = true
+                case Nop | DebugValue(_, _) | Drop(_) | ResultMatchSemantic(_, _, _, _, _, _, _):
+                    ok = true
+                case Intrinsic(dest, name, args):
+                    ok = _execir_intrinsic_slots(name, dest, args, enc) >= 0
                 case _: ok = false
             if not ok:
                 return None
-            pc = pc + 4
-        val term_ok = match block.terminator:
-            case Goto(target): true
-            case If(cond, then_, else_): enc.operand_reg(cond).is_some()
+            val inst_slots = match inst.kind:
+                case Nop | DebugValue(_, _) | Drop(_) | ResultMatchSemantic(_, _, _, _, _, _, _): 0
+                case Intrinsic(dest, name, args): _execir_intrinsic_slots(name, dest, args, enc)
+                case _: 4
+            pc = pc + inst_slots
+        val term_slots = match block.terminator:
+            case Goto(target): 4
+            case If(cond, then_, else_):
+                if enc.operand_reg(cond).is_some(): 4 else: -1
+            case Switch(value, targets, _):
+                if enc.operand_reg(value).is_some(): 4 * targets.len() + 4 else: -1
             case Ret(value):
                 match value:
-                    case Some(op): enc.operand_reg(op).is_some()
+                    case Some(op): if enc.operand_reg(op).is_some(): 4 else: -1
                     case _:
                         enc.const_reg(0)
-                        true
+                        4
             case CallTerminator(dest, call_target, args, normal, unwind, _, _):
                 if unwind.is_some():
-                    false
+                    -1
                 else:
                     val name = execir_call_target_name(call_target)
                     val nm = name ?? ""
@@ -553,20 +780,24 @@ fn execir_plan_function(func: MirFunction, table: {text: MirFunction}) -> ExecIr
                                 args_ok = false
                         if args_ok:
                             callees.push(nm)
-                            pc = pc + 4 * args.len() + 4
-                            true
+                            4 * args.len() + 8
                         else:
-                            false
+                            -1
                     else:
-                        false
-            case _: false
-        if not term_ok:
+                        -1
+            case _: -1
+        if term_slots < 0:
             return None
-        pc = pc + 4
-    val prologue = 4 * (n_args + enc.const_regs.len() + 1)
+        pc = pc + term_slots
+    val entry_rel = rel[func.entry_block.id] ?? -1
+    if entry_rel < 0:
+        return None
+    val jmp_slots = if entry_rel == 0: 0 else: 1
+    val prologue = 4 * (n_args + enc.const_regs.len() + jmp_slots)
+    val zero_len = _execir_compute_zero_len(func, enc)
     Some(ExecIrFnPlan(func: func, enc: enc, rel_pc: rel, callees: callees,
                       prologue: prologue, size: prologue + pc, base: 0,
-                      frame_size: enc.next_reg))
+                      frame_size: enc.next_reg, zero_len: zero_len))
 
 fn execir_emit4(code: [i64], op: i64, a: i64, b: i64, c: i64) -> [i64]:
     """Compatibility helper for callers that need value-array semantics."""
@@ -636,6 +867,56 @@ fn _execir_emit_call_term(builder: ExecIrCodeBuilder, enc: ExecIrEncoder, plan: 
     builder.emit4(3, body_base + npc, 0, 0)
     true
 
+fn _execir_emit_intrinsic(builder: ExecIrCodeBuilder, enc: ExecIrEncoder, dest: LocalId?, name: text, args: [MirOperand]) -> bool:
+    if dest.is_none():
+        return _execir_intrinsic_slots(name, dest, args, enc) >= 0
+    val dreg = enc.reg_of[dest.unwrap().id] ?? -1
+    if dreg < 0:
+        return false
+    if name == "abs":
+        if args.len() < 1:
+            return false
+        val r0 = enc.operand_reg(args[0])
+        if r0.is_none():
+            return false
+        builder.emit4(34, dreg, r0 ?? 0, 0)
+        return true
+    if name == "min":
+        if args.len() < 2:
+            return false
+        val r0 = enc.operand_reg(args[0])
+        val r1 = enc.operand_reg(args[1])
+        if r0.is_none() or r1.is_none():
+            return false
+        builder.emit4(35, dreg, r0 ?? 0, r1 ?? 0)
+        return true
+    if name == "max":
+        if args.len() < 2:
+            return false
+        val r0 = enc.operand_reg(args[0])
+        val r1 = enc.operand_reg(args[1])
+        if r0.is_none() or r1.is_none():
+            return false
+        builder.emit4(36, dreg, r0 ?? 0, r1 ?? 0)
+        return true
+    false
+
+fn _execir_emit_switch(builder: ExecIrCodeBuilder, enc: ExecIrEncoder, rel_pc: {i64: i64}, body_base: i64, value: MirOperand, targets: [SwitchCase], default_id: BlockId) -> bool:
+    val vreg = enc.operand_reg(value)
+    if vreg.is_none():
+        return false
+    val vr = vreg ?? 0
+    for c in targets:
+        val tpc = rel_pc[c.target.id] ?? -1
+        if tpc < 0:
+            return false
+        builder.emit4(33, vr, c.value, body_base + tpc)
+    val dpc = rel_pc[default_id.id] ?? -1
+    if dpc < 0:
+        return false
+    builder.emit4(3, body_base + dpc, 0, 0)
+    true
+
 fn execir_emit_function(plan: ExecIrFnPlan, plan_idx: {text: i64}, plans: [ExecIrFnPlan]) -> [i64]?:
     """Emit plan's code and return it, or nil on failure. Layout (all
     bases) must be set. Returns the code rather than mutating plan.enc —
@@ -660,7 +941,8 @@ fn execir_emit_function(plan: ExecIrFnPlan, plan_idx: {text: i64}, plans: [ExecI
     val entry_rel = plan.rel_pc[func.entry_block.id] ?? -1
     if entry_rel < 0:
         return None
-    builder.emit4(3, body_base + entry_rel, 0, 0)
+    if entry_rel != 0:
+        builder.emit4(3, body_base + entry_rel, 0, 0)
     # Blocks.
     for block in func.blocks:
         for inst in block.instructions:
@@ -735,6 +1017,11 @@ fn execir_emit_function(plan: ExecIrFnPlan, plan_idx: {text: i64}, plans: [ExecI
                                 return None
                         case _: pass
                     builder.emit4(40, dreg, callee.base, callee.frame_size)
+                case Nop | DebugValue(_, _) | Drop(_) | ResultMatchSemantic(_, _, _, _, _, _, _):
+                    ()
+                case Intrinsic(dest, name, args):
+                    if not _execir_emit_intrinsic(builder, enc, dest, name, args):
+                        return None
                 case _:
                     return None
         match block.terminator:
@@ -750,6 +1037,9 @@ fn execir_emit_function(plan: ExecIrFnPlan, plan_idx: {text: i64}, plans: [ExecI
                 if creg.is_none() or tpc < 0 or epc < 0:
                     return None
                 builder.emit4(4, creg ?? 0, body_base + tpc, body_base + epc)
+            case Switch(value, targets, default_id):
+                if not _execir_emit_switch(builder, enc, plan.rel_pc, body_base, value, targets, default_id):
+                    return None
             case Ret(value):
                 match value:
                     case Some(op):
@@ -854,14 +1144,28 @@ fn execir_encode_call(func: MirFunction, table: {text: MirFunction}) -> ExecIrMo
         pass_n = pass_n + 1
     val recursive = changed
     val total = if recursive: sizes[0] + execir_depth_cap() * max_frame else: best[0]
+    val zslots = (code.len() / 4) + 1
+    var zero_by_base: [i64] = []
+    var zi = 0
+    while zi < zslots:
+        zero_by_base.push(-1)
+        zi = zi + 1
+    pi = 0
+    while pi < plans.len():
+        val idx = plans[pi].base / 4
+        if idx >= 0 and idx < zero_by_base.len():
+            zero_by_base[idx] = plans[pi].zero_len
+        pi = pi + 1
     Some(ExecIrModule(code: code, entry_pc: 0, entry_frame: plans[0].frame_size,
                       total_arena_slots: total, max_frame: max_frame,
-                      recursion_possible: recursive))
+                      recursion_possible: recursive,
+                      entry_zero_len: plans[0].zero_len,
+                      zero_len_by_base: zero_by_base))
 
 fn execir_dummy_plan(func: MirFunction) -> ExecIrFnPlan:
     """Unreachable ??-arm filler; never executed."""
     ExecIrFnPlan(func: func, enc: ExecIrEncoder.create(), rel_pc: {},
-                 callees: [], prologue: 0, size: 0, base: 0, frame_size: 0)
+                 callees: [], prologue: 0, size: 0, base: 0, frame_size: 0, zero_len: 0)
 
 fn execir_run_module(m: ExecIrModule) -> (i64?, InterpError?):
     """Tight-loop execution of a multi-function module with a frame stack.
@@ -888,6 +1192,8 @@ fn execir_run_module_with_args(m: ExecIrModule, args: [i64]) -> (i64?, InterpErr
         ai = ai + 1
     val code = m.code
     var pc = m.entry_pc
+    var poll_stride: i64 = 0
+    val depth_cap = execir_depth_cap()
     while true:
         val op = code[pc]
         val a = code[pc + 1]
@@ -897,9 +1203,18 @@ fn execir_run_module_with_args(m: ExecIrModule, args: [i64]) -> (i64?, InterpErr
         elif op == 17:
             regs[fb + a] = if regs[fb + b] < regs[fb + code[pc + 3]]: 1 else: 0
         elif op == 4:
-            pc = if regs[fb + a] != 0: b else: code[pc + 3]
+            val npc = if regs[fb + a] != 0: b else: code[pc + 3]
+            if npc <= pc:
+                poll_stride = poll_stride + 1
+                if (poll_stride & 63) == 0 and not loop_safety_fast_ok():
+                    return (None, Some(InterpError.RuntimeError(message: "Execution timeout exceeded")))
+            pc = npc
             continue
         elif op == 3:
+            if a <= pc:
+                poll_stride = poll_stride + 1
+                if (poll_stride & 63) == 0 and not loop_safety_fast_ok():
+                    return (None, Some(InterpError.RuntimeError(message: "Execution timeout exceeded")))
             pc = a
             continue
         elif op == 5:
@@ -921,8 +1236,11 @@ fn execir_run_module_with_args(m: ExecIrModule, args: [i64]) -> (i64?, InterpErr
             pc = ret_pc + 4
             continue
         elif op == 40:
-            if st_ret.len() >= 200:
+            if st_ret.len() >= depth_cap:
                 return (None, Some(InterpError.RuntimeError(message: "ExecIR: call depth exceeded")))
+            poll_stride = poll_stride + 1
+            if (poll_stride & 63) == 0 and not loop_safety_fast_ok():
+                return (None, Some(InterpError.RuntimeError(message: "Execution timeout exceeded")))
             st_ret.push(pc)
             st_fb.push(fb)
             st_dest.push(a)
@@ -981,6 +1299,26 @@ fn execir_run_module_with_args(m: ExecIrModule, args: [i64]) -> (i64?, InterpErr
             regs[fb + a] = if regs[fb + b] == 0: 1 else: 0
         elif op == 32:
             regs[fb + a] = -1 - regs[fb + b]
+        elif op == 33:
+            if regs[fb + a] == b:
+                val npc = code[pc + 3]
+                if npc <= pc:
+                    poll_stride = poll_stride + 1
+                    if (poll_stride & 63) == 0 and not loop_safety_fast_ok():
+                        return (None, Some(InterpError.RuntimeError(message: "Execution timeout exceeded")))
+                pc = npc
+                continue
+        elif op == 34:
+            val v = regs[fb + b]
+            regs[fb + a] = if v < 0: 0 - v else: v
+        elif op == 35:
+            val x = regs[fb + b]
+            val y = regs[fb + code[pc + 3]]
+            regs[fb + a] = if x < y: x else: y
+        elif op == 36:
+            val x = regs[fb + b]
+            val y = regs[fb + code[pc + 3]]
+            regs[fb + a] = if x > y: x else: y
         else:
             return (None, Some(InterpError.RuntimeError(message: "ExecIR: unknown opcode {op}")))
         pc = pc + 4
@@ -1005,8 +1343,13 @@ fn execir_run_module_with_args(m: ExecIrModule, args: [i64]) -> (i64?, InterpErr
 # callee window at its CALL — so no slot is ever read with a prior run's value.
 
 fn execir_depth_cap() -> i64:
-    """Max call depth (frames beyond the entry frame). Shared by the slice-2
-    frame-stack path (literal 200 there) and the slice-3 arena bound."""
+    """Max call depth (frames beyond the entry frame). Respects fault_detection's
+    max_recursion_depth when armed and explicitly configured (!= 1000 default),
+    preserving the 200-frame arena default otherwise."""
+    if is_stack_overflow_detection_enabled():
+        val configured = get_max_recursion_depth()
+        if configured > 0 and configured != 1000:
+            return configured
     200
 
 fn module_arena_slots(m: ExecIrModule) -> i64:
@@ -1069,18 +1412,23 @@ impl ExecIrArenaCtx:
 
     me _run_loop(m: ExecIrModule) -> (i64?, InterpError?):
         """Inner flat-array VM loop shared by run and run_with_args."""
-        # Reset only the entry window (callee windows are zeroed at CALL).
+        # Reset only the entry prefix not proven initialized in prologue/entry.
+        val entry_z = if m.entry_zero_len >= 0 and m.entry_zero_len <= self.entry_frame: m.entry_zero_len else: self.entry_frame
         var z = 0
-        while z < self.entry_frame:
+        while z < entry_z:
             self.regs[z] = 0
             z = z + 1
         var fb = 0
         var tp = self.entry_frame
         var sp = 0
-        val cap = execir_depth_cap()
+        var cap = execir_depth_cap()
+        if cap > self.mret.len():
+            cap = self.mret.len()
         val slots = self.slots
+        val zarr = m.zero_len_by_base
         val code = m.code
         var pc = m.entry_pc
+        var poll_stride: i64 = 0
         while true:
             val op = code[pc]
             val a = code[pc + 1]
@@ -1093,9 +1441,18 @@ impl ExecIrArenaCtx:
             elif op == 18:
                 self.regs[fb + a] = if self.regs[fb + code[pc + 2]] <= self.regs[fb + code[pc + 3]]: 1 else: 0
             elif op == 4:
-                pc = if self.regs[fb + a] != 0: code[pc + 2] else: code[pc + 3]
+                val npc = if self.regs[fb + a] != 0: code[pc + 2] else: code[pc + 3]
+                if npc <= pc:
+                    poll_stride = poll_stride + 1
+                    if (poll_stride & 63) == 0 and not loop_safety_fast_ok():
+                        return (None, Some(InterpError.RuntimeError(message: "Execution timeout exceeded")))
+                pc = npc
                 continue
             elif op == 3:
+                if a <= pc:
+                    poll_stride = poll_stride + 1
+                    if (poll_stride & 63) == 0 and not loop_safety_fast_ok():
+                        return (None, Some(InterpError.RuntimeError(message: "Execution timeout exceeded")))
                 pc = a
                 continue
             elif op == 5:
@@ -1114,20 +1471,28 @@ impl ExecIrArenaCtx:
             elif op == 40:
                 if sp >= cap:
                     return (None, Some(InterpError.RuntimeError(message: "ExecIR: call depth exceeded")))
+                poll_stride = poll_stride + 1
+                if (poll_stride & 63) == 0 and not loop_safety_fast_ok():
+                    return (None, Some(InterpError.RuntimeError(message: "Execution timeout exceeded")))
                 val fsize = code[pc + 3]
                 if tp + fsize > slots:
                     return (None, Some(InterpError.RuntimeError(message: "ExecIR: arena exhausted")))
+                val callee_pc = code[pc + 2]
                 self.mret[sp] = pc
                 self.mfb[sp] = fb
                 self.mdest[sp] = a
                 sp = sp + 1
                 fb = tp
                 tp = tp + fsize
+                val zidx = callee_pc / 4
+                val zlen = if zidx >= 0 and zidx < zarr.len(): zarr[zidx] else: fsize
+                val zcap = if zlen >= 0 and zlen <= fsize: zlen else: fsize
                 var n = fb
-                while n < tp:
+                val zend = fb + zcap
+                while n < zend:
                     self.regs[n] = 0
                     n = n + 1
-                pc = code[pc + 2]
+                pc = callee_pc
                 continue
             elif op == 41:
                 self.pend[a] = self.regs[fb + code[pc + 2]]
@@ -1181,6 +1546,26 @@ impl ExecIrArenaCtx:
                     self.regs[fb + a] = if self.regs[fb + b] == 0: 1 else: 0
                 elif op == 32:
                     self.regs[fb + a] = -1 - self.regs[fb + b]
+                elif op == 33:
+                    if self.regs[fb + a] == b:
+                        val npc = code[pc + 3]
+                        if npc <= pc:
+                            poll_stride = poll_stride + 1
+                            if (poll_stride & 63) == 0 and not loop_safety_fast_ok():
+                                return (None, Some(InterpError.RuntimeError(message: "Execution timeout exceeded")))
+                        pc = npc
+                        continue
+                elif op == 34:
+                    val v = self.regs[fb + b]
+                    self.regs[fb + a] = if v < 0: 0 - v else: v
+                elif op == 35:
+                    val x = self.regs[fb + b]
+                    val y = self.regs[fb + code[pc + 3]]
+                    self.regs[fb + a] = if x < y: x else: y
+                elif op == 36:
+                    val x = self.regs[fb + b]
+                    val y = self.regs[fb + code[pc + 3]]
+                    self.regs[fb + a] = if x > y: x else: y
                 else:
                     return (None, Some(InterpError.RuntimeError(message: "ExecIR: unknown opcode {op}")))
             pc = pc + 4
