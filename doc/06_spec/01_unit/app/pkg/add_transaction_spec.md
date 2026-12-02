@@ -180,12 +180,15 @@ expect(read_file_text_result(root + "/packages/example/src/payload.spl").unwrap(
    - Expected: read_file_text_result(root + "/" + GIT_UPDATE_JOURNAL).unwrap() equals `preserved journal`
    - Expected: path_entry_present(root + "/package.lock.sdn").unwrap() is false
    - Expected: path_entry_present(root + "/simple_modules").unwrap() is false
+- Resolve the relative layout and retry after fixture cleanup
+   - Expected: add_package_layout(layout, request, true).is_ok() is true
+   - Expected: read_file_text_result(root + "/simple_modules/example/src/payload.spl").unwrap() equals `# actual package bytes\n`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 16 lines folded for reproduction.
+Runnable source: 22 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -194,8 +197,9 @@ val root = add_transaction_fixture()
 val original = "project:\n    name: consumer\n    dependencies:\n"
 assert(file_write(root + "/simple.sdn", original))
 assert(file_write(root + "/" + GIT_UPDATE_JOURNAL, "preserved journal"))
-val layout = PackageInstallLayout(manifest_path: root + "/simple.sdn",
-    lock_path: root + "/package.lock.sdn", view_path: root + "/simple_modules")
+val relative = "build/test-artifacts/pkg-add/" + path_basename(root)
+val layout = PackageInstallLayout(manifest_path: relative + "/simple.sdn",
+    lock_path: relative + "/package.lock.sdn", view_path: relative + "/simple_modules")
 val request = package_add_request("example", "", "", root + "/source", false).unwrap()
 
 step("Refuse install and add without creating a second view or lock")
@@ -205,6 +209,11 @@ expect(read_file_text_result(root + "/simple.sdn").unwrap()).to_equal(original)
 expect(read_file_text_result(root + "/" + GIT_UPDATE_JOURNAL).unwrap()).to_equal("preserved journal")
 expect(path_entry_present(root + "/package.lock.sdn").unwrap()).to_equal(false)
 expect(path_entry_present(root + "/simple_modules").unwrap()).to_equal(false)
+
+step("Resolve the relative layout and retry after fixture cleanup")
+assert(file_delete(root + "/" + GIT_UPDATE_JOURNAL))
+expect(add_package_layout(layout, request, true).is_ok()).to_equal(true)
+expect(read_file_text_result(root + "/simple_modules/example/src/payload.spl").unwrap()).to_equal("# actual package bytes\n")
 ```
 
 </details>
