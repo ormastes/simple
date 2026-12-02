@@ -1,0 +1,177 @@
+# Package registry remaining acceptance and implementation
+
+Date: 2026-12-02. Target: release/1.0.0. Initial exact source: `879f159a34a`.
+
+User bounded this parallel wave to implementation, modern step-based SSpec acceptance, and feasible verification. Verification requiring the absent admitted compiler or exceeding one hour remains in this database with explicit acceptance conditions. The 26 work items include earlier proven closures so the count remains comparable. Source changes, structural checks, generated manuals, native diagnostics and full SSpec receipts are distinct evidence.
+
+Existing canonical design: [registry and package distribution](../../05_design/infra/simple_registry_package_distribution.md). Existing [acceptance ledger](../../03_plan/agent_tasks/simple_registry_package_distribution.md).
+
+## Work items
+
+### 1. (mi-fullcli) Obtain source-matched admitted FullCLI for GDB MI acceptance
+
+- Lane: mi_completion.
+- Status: blocked.
+- Acceptance/evidence: Resolve admitted current platform CLI; record source, phase, digest and successful self-hosted runtime smoke.
+- Dependency: Canonical FullCLI pointer and executable unavailable.
+
+### 2. (mi-spec) Execute strict GDB MI command receipt acceptance scenarios
+
+- Lane: mi_completion.
+- Status: blocked.
+- Acceptance/evidence: Run test/01_unit/app/mcpgdb/gdb_mi_receipts_v1_spec.spl with --assert-ran; report all four cases; run sspec-maintain scan.
+- Dependency: Admitted FullCLI unavailable.
+
+### 3. (mi-context) Execute GDB MI affected core and MCP LSP context checks
+
+- Lane: mi_completion.
+- Status: blocked.
+- Acceptance/evidence: Run compiler, lib, MCP, LSP check, MCP stdio integration, and required native smoke; retain exit codes and exact artifact identities.
+- Dependency: Admitted FullCLI unavailable.
+
+### 4. (mi-native) Qualify actual native GDB MI lifecycle
+
+- Lane: mi_completion.
+- Status: blocked.
+- Acceptance/evidence: Run rebuilt MCPGDB lifecycle with real version/configuration/exit receipts, EOF, process exit and owned cleanup. PR #13520 merged; runtime remains pending.
+- Dependency: Pinned producer and qualified provider required.
+
+### 5. (coff-spec) Execute COFF weak fallback acceptance cases on admitted FullCLI
+
+- Lane: coff_completion.
+- Status: blocked.
+- Acceptance/evidence: Run test/01_unit/compiler/backend/linker/coff_link_spec.spl --assert-ran; prove REL32 fallback, ABSOLUTE pruning, GC/non-GC output and PE sections.
+- Dependency: Canonical FullCLI unavailable.
+
+### 6. (coff-review) Land and review COFF weak fallback production correction
+
+- Lane: coff_completion.
+- Status: closed.
+- Acceptance/evidence: PR #13539 merged at 33a52940c378, head 9b92b7c7d23b; files matched initial release pin and structural gate passed. Execution tracked separately.
+
+### 7. (linux-legacy) Retire legacy conflicting workflows while retaining Linux path normalization
+
+- Lane: linux_completion.
+- Status: closed.
+- Acceptance/evidence: Release source 91829fc9b71 has retired both legacy files and preserved scoped Linux path normalization in linux-selfhosted-runtime-smoke.yml.
+
+### 8. (linux-compiler) Produce qualified Linux LLVM FullCLI for package filesystem tests
+
+- Lane: linux_completion.
+- Status: blocked.
+- Acceptance/evidence: Run rust-bootstrap-multiplatform with linux-llvm and qualify_package_fs=true from exact release SHA; record portability, producer and runtime evidence.
+- Dependency: Hosted producer has not supplied qualified FullCLI.
+
+### 9. (linux-update) Execute Git update recovery filesystem SSpec on Linux
+
+- Lane: linux_completion.
+- Status: blocked.
+- Acceptance/evidence: Run test/01_unit/app/pkg/git_update_transaction_spec.spl --mode=interpreter --assert-ran; verify physical recovery before and after commit.
+- Dependency: Admitted Linux FullCLI unavailable.
+
+### 10. (linux-publication) Execute local registry publication filesystem SSpec on Linux
+
+- Lane: linux_completion.
+- Status: blocked.
+- Acceptance/evidence: Run test/01_unit/app/pkg/registry_local_publication_spec.spl --mode=interpreter --assert-ran; verify monotonic CAS, old snapshot retention and stale approval refusal.
+- Dependency: Admitted Linux FullCLI unavailable.
+
+### 11. (manual-standard) Execute seven package manager manual scenarios
+
+- Lane: manual_completion.
+- Status: blocked.
+- Acceptance/evidence: Run test/03_system/app/pkg/feature/package_manager_manual_spec.spl --assert-ran with qualified CLI; report seven actual scenarios; scan matching generated manual.
+- Dependency: Canonical FullCLI unavailable; prior runner timed out.
+
+### 12. (manual-offline) Execute signed offline package manager manual scenario
+
+- Lane: manual_completion.
+- Status: blocked.
+- Acceptance/evidence: Run test/03_system/app/pkg/feature/package_manager_signed_offline_manual_spec.spl --assert-ran with its signed fixture; report scenario evidence and mirror scan.
+- Dependency: Source-matched Windows AOT FullCLI and fixture needed.
+
+### 13. (hosted-origin) Configure approved trusted HTTPS registry origin
+
+- Lane: hosted_completion.
+- Status: blocked.
+- Acceptance/evidence: Bind explicit origin and role keys to approved registry identity; verify response MIME, framing, trust and exact routes without guessed provider defaults.
+- Dependency: No authorized live catalog origin or provider writer configured.
+
+### 14. (hosted-writer) Connect verified immutable snapshot dependencies to publisher activation
+
+- Lane: hosted_completion.
+- Status: open.
+- Acceptance/evidence: Use existing signed plan and writer lock/CAS. Verify immutable bytes at explicit trusted endpoint before pointer transition; recheck approval expiry and current head.
+
+### 15. (hosted-pointer) Verify exact hosted snapshot pointer after activation
+
+- Lane: hosted_completion.
+- Status: open.
+- Acceptance/evidence: Verify expected snapshot body and detached signature, reject stale/digest-mismatched pointer, preserve client rollback state; test exact production parser.
+
+### 16. (hosted-admission) Qualify publisher registration release admission and moderation
+
+- Lane: hosted_completion.
+- Status: open.
+- Acceptance/evidence: Complete authenticated admission status and signed policy chain; test identity ownership, replay, digest denies and known bans for locked/cached installs.
+
+### 17. (hosted-live) Qualify actual live publication and installation on approved HTTPS origin
+
+- Lane: hosted_completion.
+- Status: blocked.
+- Acceptance/evidence: Verify exact admitted bytes and metadata over live TLS; run bounded register/publish/status/install and moderation acceptance before enabling public install.
+- Dependency: Origin and authorized writer required.
+
+### 18. (windows-evidence) Record typed Windows preflight positive archive qualification evidence
+
+- Lane: release_completion.
+- Status: closed.
+- Acceptance/evidence: Retained native replay build_exit 0 runtime_exit 0; typed budget cases and persisted valid ZIP / same-length archive change / extracted change checks passed. Binary SHA-256 bb8ac0c4cf43b7499156928b4c1a77a0b6c9bd7cb4b83dd43e073049cf25808e. This is a direct diagnostic, not full SSpec or promotion.
+
+### 19. (release-acquisition) Implement authenticated artifact acquisition bound to approved provider identity
+
+- Lane: release_completion.
+- Status: open.
+- Acceptance/evidence: Reuse trusted approved repository/workflow/run/attempt/artifact and expected digest/size; reject mismatched provider metadata; stream exact bytes into private staging.
+
+### 20. (release-extraction) Implement bounded safe extraction for the acquired archive envelope
+
+- Lane: release_completion.
+- Status: open.
+- Acceptance/evidence: Use retained verified archive and exact flat expected members, reject duplicates/special entries/size violations, verify output identities without partial activation.
+
+### 21. (release-promotion) Qualify exact-byte candidate-to-release promotion
+
+- Lane: release_completion.
+- Status: open.
+- Acceptance/evidence: Exercise actual immutable admitted Windows and required platform receipts, staged remote identity and byte preservation; no release tag or publish during fixture qualification.
+
+### 22. (resolver) Complete transitive registry constraint and graph-lock correctness
+
+- Lane: resolver_perf_completion.
+- Status: open.
+- Acceptance/evidence: Run actual graph/constraint/target/lock fixtures including conflict, cycles, prerelease, frozen replay and deterministic resolution; never admit un-lockable descriptor.
+
+### 23. (durable-store) Complete crash-consistent durable package store and concurrent writers
+
+- Lane: store_completion.
+- Status: open.
+- Acceptance/evidence: Test journal recovery and cooperating writers; durable generations survive cache GC; unchanged install, cancellation and concurrency preserve exact committed state.
+
+### 24. (streaming) Complete exact binary streaming and archive compatibility
+
+- Lane: stream_completion.
+- Status: open.
+- Acceptance/evidence: Verify length/digest and positional I/O, short reads and EOF; independent archive interoperability, bounded streaming, headers, supported path/codec profiles and safe failure.
+
+### 25. (platforms) Qualify supported host target ABI and payload relocation contracts
+
+- Lane: platform_completion.
+- Status: open.
+- Acceptance/evidence: Execute selected platform and runtime closure cases on admitted Windows/Linux/macOS support matrix; distinguish host, ABI, CPU and actual evidence.
+
+### 26. (performance) Complete package performance work bound and measured workload matrix
+
+- Lane: benchmark_completion.
+- Status: open.
+- Acceptance/evidence: Verify no-op and warm prepared-store work bounds, instrument stage counts, repeat comparable signed fixtures for conflict/fanout/memory/concurrency/large payload; record raw measurements without extrapolation.
