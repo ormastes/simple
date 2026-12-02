@@ -744,3 +744,14 @@ WEB-PUMP-001..004.
   `getComputedStyle`, fixed `getBoundingClientRect`, no `offsetWidth`/
   `offsetTop`), blocking transition/keyframe/transform/CSS-variable/sticky/
   flex-grid reflow effects.
+
+## 2026-12-03 — bytecode tier: global receiver with an impure argument
+
+`compile_call` (bytecode_tier.spl) must keep a global receiver (`JSON`, `Object`)
+in the lazy negative-index form whatever the arguments are. #13720 gated that on
+pure arguments, so `JSON.stringify({ a: 1 })` and `Object.keys({ a: 1 })` read the
+receiver into a register and the call returned undefined (walker was right).
+Pinned by `js_bytecode_tier_spec` ("calls a builtin namespace method whose argument
+is an object or array literal") and the `js_var_hoisting_spec` Object.keys case.
+The seed `f43f68c218e` lacks `rt_jit_sandbox_create`, so 5 other cases of
+`js_bytecode_tier_spec` fail there for that reason alone.
