@@ -7491,3 +7491,23 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   5. 70 px max 94 clusters at (379, y): `ul` bullets (other lane).
 - **Diagnosis: none of 1-4 has a placement cause.** For each region I computed the best sub-pixel shift of Simple's ink column / row profile against Chrome's: 0.00 px in x and y for the button label, the summary text and the forms-media text, -0.10 px x for the white pill label. Per-row ink sums agree to < 0.5 % (e.g. `values=` rows 2518..2553: Chrome 5272 vs Simple 5285 at one row), yet each row still has 7..15 pixels over tol 8. Coverage cross-tab of the summary text: Chrome cov = Simple cov within 0.3 of 32 steps (no LUT, so not a preblend error); Simple has slightly MORE ink for dark text (mass +0.7 %) and LESS for light-on-dark text (-1.5 %, -1.8 %), i.e. the sign flips with polarity.
 - **Conclusion.** What is left is per-edge anti-aliasing coverage of the gray glyph outline fill (Skia AAA vs our `_aaa_walk_*`), with a polarity-dependent mass bias. That is font-rasterizer internals, not a small change, so no guess was committed (assignment rule). Next step for whoever takes it: dump the same glyph (`v`, `e`, `=`) at 64 device px from Skia's `SkScan_AAAPath` and from `sfnt_gray_outline_raster` and diff per-edge coverage; check light-on-dark first, since the bias is largest there (white pill label: Simple mass 1,973,560 vs Chrome 2,004,315).
+
+## 2026-12-03 RenderDoc capture at device scale 4
+
+`src/app/test/renderdoc_web_page_capture.spl` now takes `PAGE_DEVICE_SCALE=k`
+(default 1), the same contract as `examples/06_io/ui/web_render_page_ppm.spl`:
+`PAGE_W`/`PAGE_H` stay CSS px, the Vulkan Engine2D frame is (W*k)x(H*k), and k>1
+renders through `simple_web_layout_render_html_pixels_engine2d_at_device_scale`
+(no second scaling path). Sizing lives in `src/app/test/renderdoc_web_frame_size.spl`,
+pinned host-independently by `test/01_unit/app/renderdoc_web_frame_size_spec.spl`
+(red: module missing; green: 900x760 at 4 -> 3600x3040).
+
+Recipe (same as the 1x steps above, plus the ICD, strict backend and scale):
+`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json VK_ADD_IMPLICIT_LAYER_PATH=$R/etc/vulkan/implicit_layer.d LD_LIBRARY_PATH=$R/lib SIMPLE_EXECUTION_MODE=interpret SIMPLE_2D_BACKEND_STRICT=1 PAGE_DEVICE_SCALE=4 RDOC_HTML_PATH=<page> $R/bin/renderdoccmd capture -d <repo> -c <out>/web -w $SIMPLE_BIN run src/app/test/renderdoc_web_page_capture.spl`
+(wrap in `systemd-run --user --scope -p MemoryMax=16G`).
+
+Measured on evidence.html (900x760 CSS, k=4): `size=3600x3040`, `backend=vulkan`,
+`pixels=10944000`, `num_captures=1`, `web_capture.rdc` 564,523 bytes (1x: 208,485),
+magic `RDOC`; `renderdoccmd convert -c xml` names Vulkan and `NVIDIA GB10`. The XML
+has no explicit 3600x3040 image extent (compute path); the frame size shows as a
+43,776,000-byte (3600*3040*4) buffer `size`/`allocationSize` (23 hits).
