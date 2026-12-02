@@ -3,14 +3,28 @@
 # Centralizes creation of Codegen trait objects from BackendKind.
 # Used by Backend.for_target_and_mode() and other constructors.
 
-use compiler.backend.backend.backend_types.{BackendKind, CodegenTarget, BackendCompileOptions, compileoptions_default_options}
-use compiler.backend.codegen_types.{Codegen}
+use compiler.backend.backend.backend_types.{BackendKind, CodegenTarget, BackendCompileOptions, CompileError, compileoptions_default_options, compileerror_backend_error}
+use compiler.backend.codegen_types.{Codegen, CodegenOutput, CodegenOutputKind}
+use compiler.mir.mir_instructions.{MirModule}
 use std.log.{debug}
 use compiler.backend.static_backend_registry.{active_static_backend_table_v1, select_static_backend_v1, static_backend_codegen_v1, StaticBackendEntryV1}
 
 # ============================================================================
 # Codegen Factory
 # ============================================================================
+
+class UnavailableBackendCodegenV1:
+    """Fail-closed Codegen returned when a backend is missing from the table."""
+    kind: BackendKind
+    diagnostic: text
+
+impl Codegen for UnavailableBackendCodegenV1:
+    fn backend_kind() -> BackendKind: self.kind
+    fn backend_name() -> text: self.kind.to_text()
+    fn compile_module(module: MirModule) -> Result<CodegenOutput, CompileError>:
+        Err(compileerror_backend_error(self.kind, self.diagnostic))
+    fn supports_target(target: CodegenTarget) -> bool: false
+    fn output_kind() -> CodegenOutputKind: CodegenOutputKind.ObjectCode
 
 class CodegenFactory:
     """Creates Codegen trait objects for any BackendKind."""
@@ -19,11 +33,16 @@ class CodegenFactory:
         """Structured early failure: a kind absent from the table is an Err, never a panic."""
         val selected: StaticBackendEntryV1 = match select_static_backend_v1(kind.to_text(), table):
             case Ok(entry): entry
-            case Err(selection_error): return Err("{selection_error.code()}: backend={kind.to_text()} is not available in the installed backend composition")
+            case Err(selection_error): return Err("{selection_error.code()}: backend={kind.to_text()} is not available in the installed backend composition (SPL-PROVIDER-ABI-001)")
+        debug("codegen", "Creating codegen adapter for backend={selected.kind}")
         Ok(static_backend_codegen_v1(selected, options))
 
+    static fn try_create(kind: BackendKind, options: BackendCompileOptions) -> Result<Codegen, text>:
+        """Create a Codegen implementation or return a structured diagnostic error."""
+        CodegenFactory.try_create_with_table(kind, options, active_static_backend_table_v1())
+
     static fn create(kind: BackendKind, options: BackendCompileOptions) -> Codegen:
-        """Create a Codegen implementation for the given backend kind."""
+        """Create a Codegen implementation for the given backend kind without panicking."""
         # Exactly one table negotiation per compile-session construction. The
         # selected adapter retains direct MIR traversal; no registry dispatch
         # occurs per MIR node.
@@ -31,11 +50,9 @@ class CodegenFactory:
         # pass the current table explicitly across this native call boundary.
         # Tracked in stage2_backend_selector_missing_table_argument_2026-09-09.md.
         val table = active_static_backend_table_v1()
-        val selected: StaticBackendEntryV1 = match select_static_backend_v1(kind.to_text(), table):
-            case Ok(entry): entry
-            case Err(selection_error): panic("{selection_error.code()}: backend={kind.to_text()}")
-        debug("codegen", "Creating codegen adapter for backend={selected.kind}")
-        static_backend_codegen_v1(selected, options)
+        match CodegenFactory.try_create_with_table(kind, options, table):
+            case Ok(codegen): codegen
+            case Err(message): UnavailableBackendCodegenV1(kind: kind, diagnostic: message)
 
 # ============================================================================
 # Exports
