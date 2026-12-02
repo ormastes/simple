@@ -864,6 +864,27 @@ spl_i64 rt_string_ends_with(spl_i64 value, spl_i64 suffix_value) {
     return 1;
 }
 
+/* Match the hosted text iterator's UTF-8 byte slices, including a
+ * byte-wise fallback when a leading byte is truncated. */
+spl_i64 rt_string_chars(spl_i64 value) {
+    RtString *s = rt_as_string(value);
+    spl_i64 out = rt_array_new(s ? (spl_i64)s->len : 0);
+    if (!s) {
+        return out;
+    }
+    for (spl_u64 i = 0; i < s->len;) {
+        spl_u8 lead = (spl_u8)s->data[i];
+        spl_u64 remaining = s->len - i;
+        spl_u64 width = 1;
+        if (lead >= 0xC2 && lead <= 0xDF && remaining >= 2) width = 2;
+        else if (lead >= 0xE0 && lead <= 0xEF && remaining >= 3) width = 3;
+        else if (lead >= 0xF0 && lead <= 0xF4 && remaining >= 4) width = 4;
+        rt_array_push(out, rt_string_new((spl_i64)(spl_u64)(s->data + i), (spl_i64)width));
+        i += width;
+    }
+    return out;
+}
+
 spl_i64 rt_string_split(spl_i64 value, spl_i64 sep_value) {
     RtString *string = rt_as_string(value);
     RtString *sep = rt_as_string(sep_value);
