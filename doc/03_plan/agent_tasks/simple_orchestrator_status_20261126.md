@@ -544,6 +544,32 @@ default cover check stays on, and no `ORCH_SCV_PRESEED` was set.
 
 Evidence: `/home/yoon/dev/orch-guest-evidence-20261203/` (`run1*`, `run2*`).
 
+**Todo 484 producers (2026-12-03, host seed only, guest NOT_RUN).**
+
+- `encode_host_config_v1` (`src/lib/common/contracts/orchestration/host_config_v1.spl`) is the strict
+  decoder's exact inverse. It emits CPU in millicores, memory in bytes, keys in canonical order and
+  one trailing newline. It refuses any value that does not decode back to the same bytes. Red: the
+  spec failed with `encode_host_config_v1 not found`. Green: `host_config_encode_v1_spec` 4/4.
+- The generator writes `input/host-config.sdn` with the values `host_linux_service_static_check_v4`
+  compares. It then measures the installed supervisor cgroup
+  (`test/fixtures/orchestrator/enrolled_host_template_measure_v1.spl`): statx device (glibc makedev)
+  and inode, plus `cpu.max` / `memory.max`, read the way the Host reads them at bind. From that it
+  writes `broker-policy.sdn` and both helper templates.
+  - The policy digest is the machine-policy digest.
+  - Program and executable digests are the installed provider and broker.
+  - The generation is 1, the first epoch slot of a fresh Host process.
+  - A missing cgroup or a wrong reserve prints `FIXTURE BLOCKED helper-templates: <reason>`.
+- Partition cgroup fix: the Host opens `/sys/fs/cgroup` + `partitionCgroup`, so the default and the
+  guest wrapper now pass `/system.slice`, not `/sys/fs/cgroup/system.slice`.
+- `enrolled_host_signed_fixture_spec` on the seed: 14 executed, 11 passed, 3 blocked (was 9 / 5).
+  The host generator run prints `FIXTURE OK host-config` and then
+  `FIXTURE BLOCKED helper-templates: fixture-broker-cgroup-absent:...` because no Host unit runs on
+  the host.
+- Still open:
+  - In the guest, `binding.sdn` is written only once the Host supervisor cgroup exists when the
+    generator runs.
+  - `enrolled_fixture_engine_identity_v1` is not yet compared against the live podman observer.
+
 ## On the release branch
 
 - Linux has an OCI lifecycle provider wired into CI. The Linux Host V4 service
