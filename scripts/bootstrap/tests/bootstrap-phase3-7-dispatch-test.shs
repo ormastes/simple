@@ -1,0 +1,125 @@
+#!/bin/sh
+# Contract test for phase3..phase7.shs of the 7-phase bootstrap: phase dispatch
+# (dry-run), build-mode mapping, debug/release selection, path-check rows under
+# poisoned compilers, optional-phase SKIP through bootstrap.shs, fail-closed args.
+# Nothing is built.
+# Plan: doc/03_plan/infra/bootstrap/bootstrap_7phase_redesign_2026-12-01.md
+set -eu
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+b="$repo/scripts/bootstrap"
+fixture=$(mktemp -d)
+trap 'rm -rf "$fixture"' EXIT HUP INT TERM
+log="$fixture/log"
+poison="$fixture/poison-bin"
+mkdir -p "$poison"
+for tool in cargo rustc clang clang++ clang-cl lld ld.lld lld-link llvm-ar; do
+  printf '#!/bin/sh\necho "FATAL: heavy tool $0" >&2\nexit 99\n' >"$poison/$tool"
+  chmod +x "$poison/$tool"
+done
+run() { code=0; sh "$@" >"$log" 2>&1 || code=$?; }
+fail() { echo "FAIL: $*" >&2; cat "$log" >&2; exit 1; }
+has() { grep -q -- "$1" "$log" || fail "$2"; }
+hasnt() { if grep -q -- "$1" "$log"; then fail "$2"; fi; }
+
+# 1. phase3 = phase4 --debug-only --spy (old P4a), file mode by default.
+run "$b/phase3.shs" --dry-run
+[ "$code" -eq 0 ] || fail "phase3 dry-run exit $code"
+has '^PHASE4_PLAN|label=3|debug=1|release=0|spy=1|build_mode=file|compile_mode=file|' "phase3 plan"
+has '^PHASE4_CMD|.*build-phase3-phase4.shs --phase=p4a .*--compile-mode=file' "phase3 -> p4a file"
+
+# 2. phase4 default = debug+release (old p4), one-binary CLI, auto dynlibs.
+run "$b/phase4.shs" --dry-run
+has '^PHASE4_PLAN|label=4|debug=1|release=1|spy=0|build_mode=file|compile_mode=file|' "phase4 default plan"
+has '^PHASE4_CMD|.* --phase=p4 .*--p4-link-mode=one-binary --needed-backends=auto' "phase4 default cmd"
+run "$b/phase4.shs" --dry-run --release-only
+has ' --phase=p4b ' "release-only -> p4b"
+run "$b/phase4.shs" --dry-run --build-mode=phased
+has '--compile-mode=shard' "phased -> shard"
+run "$b/phase4.shs" --dry-run --build-mode phased --jobs 8
+has '--threads=8' "space-form jobs"
+
+# 3. Windows defaults to the GNU target.
+run "$b/phase4.shs" --dry-run --simulate-host=windows-x86_64
+has 'win_config=mingw|target=x86_64-pc-windows-gnu' "windows gnu default"
+run "$b/phase4.shs" --dry-run --simulate-host=windows-x86_64 --msvc
+has 'target=x86_64-pc-windows-msvc' "windows msvc opt-in"
+
+# 4. Fail-closed args.
+run "$b/phase4.shs" --dry-run --debug-only --release-only; [ "$code" -eq 2 ] || fail "debug+release exclusive"
+run "$b/phase4.shs" --dry-run --build-mode=shard; [ "$code" -eq 2 ] || fail "bad build-mode"
+run "$b/phase4.shs" --dry-run --link-mode=dynload; [ "$code" -eq 2 ] || fail "CLI link mode fixed"
+run "$b/phase4.shs" --bogus; [ "$code" -eq 2 ] || fail "phase4 unknown arg"
+run "$b/phase5.shs" --bogus; [ "$code" -eq 2 ] || fail "phase5 unknown arg"
+run "$b/phase6.shs" --bogus; [ "$code" -eq 2 ] || fail "phase6 unknown arg"
+run "$b/phase4.shs" --dry-run --produce-receipt=not-a-typed-reason; [ "$code" -eq 64 ] || fail "phase4 untyped receipt reason (exit $code)"
+
+# 5. Debug skip never triggers without a key; a matching key skips (real-run path, mock old script).
+br="$fixture/br"
+producer="$fixture/producer"
+printf '#!/bin/sh\nexit 0\n' >"$producer"; chmod +x "$producer"
+driver="$fixture/driver.shs"
+cat >"$driver" <<'EOF_DRV'
+#!/bin/sh
+echo "DRIVER $*" >>"$DRIVER_LOG"
+for a in "$@"; do case "$a" in --build-root=*) root=${a#*=} ;; --phase=*) ph=${a#*=} ;; esac; done
+mkdir -p "$root/p4-from-p3b/bin"
+case "$ph" in p4|p4a) : >"$root/p4-from-p3b/bin/simple-debug"; : >"$root/p4-from-p3b/bin/simple-debug.exe"; echo PASS >"$root/p4-from-p3b/p4a-sanity.status" ;; esac
+exit 0
+EOF_DRV
+export DRIVER_LOG="$fixture/driver.log"
+: >"$DRIVER_LOG"
+SIMPLE_PHASE4_DRIVER="$driver" run "$b/phase4.shs" "--build-root=$br" "--p2-bin=$producer"
+[ "$code" -eq 0 ] || fail "phase4 mock run 1 exit $code"
+hasnt 'P4_DEBUG|status=skipped' "first run must not skip debug"
+grep -q -- '--phase=p4 ' "$DRIVER_LOG" || fail "first run = debug+release"
+[ -s "$br/p4-from-p3b/bin/simple-debug.source-key" ] || fail "debug key written"
+SIMPLE_PHASE4_DRIVER="$driver" run "$b/phase4.shs" "--build-root=$br" "--p2-bin=$producer"
+has '^P4_DEBUG|status=skipped|reason=content-match' "second run skips debug"
+tail -n 1 "$DRIVER_LOG" | grep -q -- '--phase=p4b ' || fail "second run = release only"
+SIMPLE_PHASE4_DRIVER="$driver" run "$b/phase4.shs" "--build-root=$br" "--p2-bin=$producer" --clean
+tail -n 1 "$DRIVER_LOG" | grep -q -- '--phase=p4 ' || fail "--clean rebuilds debug"
+printf '#!/bin/sh\nexit 1\n' >"$producer"
+SIMPLE_PHASE4_DRIVER="$driver" run "$b/phase4.shs" "--build-root=$br" "--p2-bin=$producer"
+tail -n 1 "$DRIVER_LOG" | grep -q -- '--phase=p4 ' || fail "changed producer rebuilds debug"
+
+# 6. phase5: tools always, apps skippable, dynlib list per host.
+run "$b/phase5.shs" --dry-run
+for t in simple_test_runner simple_build_runner simple_mcp_server simple_lsp_mcp_server; do has "^PHASE5_TOOL|$t|" "p5 tool $t"; done
+for a in devhub caret postgres_mimic_server simple_web_server; do has "^PHASE5_APP|$a|check-bootstrap" "p5 app $a"; done
+run "$b/phase5.shs" --dry-run --skip-apps
+has '^PHASE5_APP|devhub|skipped' "p5 skip-apps"
+run "$b/phase5.shs" --list-backends --simulate-host=linux-x86_64
+[ "$(cat "$log")" = "c wasm vulkan cuda hip opencl lean lua vhdl" ] || fail "linux dynlibs"
+run "$b/phase5.shs" --list-backends --simulate-host=macos-aarch64
+grep -q metal "$log" || fail "darwin metal dynlib"
+grep -q 'Common pluggable interface' "$b/phase5.shs" || fail "phase5 interface comment"
+
+# 7. path-check under poisoned compilers through the main entry (no placeholders).
+PATH="$poison:$PATH" run "$b/bootstrap.shs" --path-check --from=3 --to=5 --with-p6 --with-p7
+[ "$code" -eq 0 ] || fail "path-check 3..7 exit $code"
+has '^PATH_ACTION|script=phase3\.shs|.*|phase=p3|step=simple-debug-spy|' "p3 path row"
+hasnt '^PATH_ACTION|script=phase3\.shs|.*release=1' "p3 must not release"
+has '^PATH_ACTION|script=phase4\.shs|.*|phase=p4|step=release-static-cli|.*|release=1|' "p4 release row"
+has '^PATH_ACTION|script=phase5\.shs|.*|step=tool-simple_test_runner|' "p5 tool row"
+has '^PATH_ACTION|script=phase6\.shs|.*|phase=p6|' "p6 row"
+has '^PATH_ACTION|script=phase7\.shs|.*|phase=p7|' "p7 row"
+hasnt 'step=phase-[0-9]-planned' "no placeholder rows remain"
+hasnt FATAL "heavy tool invoked"
+
+# 8. Optional phases SKIP through the real main entry and land in summary.sdn.
+out="$fixture/out"
+run "$b/bootstrap.shs" --from=7 --to=7 --with-p7 "--output=$out"
+[ "$code" -eq 0 ] || fail "p7 run exit $code"
+has '^PHASE_RESULT|phase=7|status=SKIP|reason=SKIP: pure-Simple linker not implemented (todo 804)' "p7 skip"
+grep -q '7, skip, 75,' "$out/summary.sdn" || fail "p7 summary row"
+run "$b/bootstrap.shs" --from=6 --to=6 --with-p6 "--output=$fixture/out6"
+[ "$code" -eq 0 ] || fail "p6 run exit $code"
+has '^PHASE_RESULT|phase=6|status=SKIP|' "p6 skip without phase-4 compiler"
+
+# 9. Full chain plan stays 1..5, default 4..5 (contract with main entry).
+run "$b/bootstrap.shs" --dry-run --full
+[ "$(grep -c '^PHASE_PLAN|' "$log")" -eq 5 ] || fail "full = 5 phases"
+run "$b/bootstrap.shs" --dry-run
+[ "$(grep '^PHASE_PLAN|' "$log" | sed 's/^PHASE_PLAN|phase=\([0-9]\).*/\1/' | tr '\n' ' ')" = "4 5 " ] || fail "default = 4 5"
+
+echo "PASS - bootstrap phase3-7 dispatch contract"

@@ -1,0 +1,232 @@
+#!/bin/sh
+# Phase 4: release compiler (+ debug compiler), backend dynlibs.
+# Wraps scripts/bootstrap/build-phase3-phase4.shs (protected; reused, not rewritten):
+#   debug   = old P4a: simple-debug (spy where supported) + debug dynlibs + sanity gate
+#   release = old P4b: static `simple` (frontend + host CPU backend) + Stage-5 tools
+#             + release backend dynlibs (every non-host backend is a dynlib)
+# The CLI link mode is always one-binary; --needed-backends=auto picks the
+# dynlibs for the host (list documented in phase5.shs).
+# Debug is skipped when a debug build for the same code base already exists:
+# key = source tree content digest + producer compiler sha256 + backend/target/mode
+# (plan §7 Q4 default). A missing/mismatched key never skips.
+# Build mode: file (one process per file, default) | phased (HIR/MIR, opt-in).
+# Plan: doc/03_plan/infra/bootstrap/bootstrap_7phase_redesign_2026-12-01.md
+set -u
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd -P)
+. "$repo_root/scripts/lib/host.shs"
+. "$script_dir/lib/phase-host.shs"
+
+usage() {
+  cat <<'EOF'
+Usage: sh scripts/bootstrap/phase4.shs [options]
+
+Builds the debug compiler (unless an identical-source debug build exists) and
+the release compiler with backend dynlibs.
+
+Options:
+  --debug-only | --release-only    Build only one flavour (phase3.shs passes --debug-only --spy)
+  --spy                            Debug flavour is the spy/xray build (default for debug)
+  --build-mode=file|phased         One process per file (default) | HIR/MIR phased
+  --backend=llvm|cranelift         Compiler backend (default llvm)
+  --needed-backends=auto|all|none|<csv>   Backend dynlibs (default auto)
+  --p2-bin=<file> | --p3b-bin=<file>      Producer compiler (default bin/simple)
+  --output=<dir> | --build-root=<dir>     Build root (default build/phased-selfhost)
+  --source-root=<dir>              Repository root
+  --jobs=<N> | --threads=<N>       Parallel jobs
+  --bootstrap-receipt=<path>       Typed //bootstrap:stage4 receipt (validated by bootstrap.shs)
+  --produce-receipt=<reason>       Produce //bootstrap:stage4 receipt after the release build
+  --clean | --fresh-cache          Never reuse the debug build
+  --mingw | --msvc | --win-config=mingw|msvc   Windows config (default mingw = GNU target)
+  --dry-run | --path-check | --simulate-host=<plat-cpu>
+EOF
+}
+
+arg_error() { echo "error: $*" >&2; exit 2; }
+policy_error() { echo "bootstrap-policy-error: $*" >&2; exit 64; }
+note() { echo "phase4: note: $*" >&2; }
+
+label=4 debug_only=0 release_only=0 spy=0 build_mode=file backend=llvm
+needed_backends=auto producer='' output='' build_root='' source_root='' jobs=''
+bootstrap_receipt='' produce_receipt='' produce_receipt_seen=0 clean=0
+win_config=${SIMPLE_WIN_CONFIG:-mingw} target='' p3a_bin=''
+dry_run=0 path_check=0 simulate_host=''
+
+argc=$#
+while [ "$argc" -gt 0 ]; do
+  arg=$1; shift; argc=$((argc - 1))
+  case "$arg" in
+    --build-mode|--backend|--needed-backends|--p4-needed-backends|--p2-bin|--p3b-bin|\
+    --p3a-bin|--output|--build-root|--source-root|--jobs|--threads|--bootstrap-receipt|\
+    --produce-receipt|--win-config|--target|--simulate-host|--p4-link-mode|--link-mode)
+      [ "$argc" -gt 0 ] || arg_error "$arg requires a value"
+      case "$1" in -*) arg_error "$arg requires a value" ;; esac
+      set -- "$@" "$arg=$1"; shift; argc=$((argc - 1)) ;;
+    *) set -- "$@" "$arg" ;;
+  esac
+done
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --help|-h) usage; exit 0 ;;
+    --phase-label=*) label=${1#*=} ;;
+    --debug-only) debug_only=1 ;;
+    --release-only) release_only=1 ;;
+    --spy) spy=1 ;;
+    --build-mode=*) build_mode=${1#*=}
+      case "$build_mode" in file|phased) ;; *) arg_error "--build-mode must be file or phased (got '$build_mode')" ;; esac ;;
+    --backend=*) backend=${1#*=}
+      case "$backend" in llvm|cranelift) ;; *) arg_error "--backend must be llvm or cranelift (got '$backend')" ;; esac ;;
+    --needed-backends=*|--p4-needed-backends=*) needed_backends=${1#*=} ;;
+    --p4-link-mode=*|--link-mode=*)
+      [ "${1#*=}" = one-binary ] || arg_error "phase4 CLI link mode is always one-binary (backends are dynlibs); got '${1#*=}'" ;;
+    --p2-bin=*|--p3b-bin=*) producer=${1#*=} ;;
+    --p3a-bin=*) p3a_bin=${1#*=} ;;
+    --output=*) output=${1#*=} ;;
+    --build-root=*) build_root=${1#*=} ;;
+    --source-root=*) source_root=${1#*=} ;;
+    --jobs=*|--threads=*) jobs=${1#*=} ;;
+    --target=*) target=${1#*=} ;;
+    --bootstrap-receipt=*) bootstrap_receipt=${1#*=} ;;
+    --produce-receipt=*) produce_receipt=${1#*=}; produce_receipt_seen=1 ;;
+    --clean|--fresh-cache|--no-cache|--clean-rebuild) clean=1 ;;
+    --msvc|/msvc) win_config=msvc ;;
+    --mingw|/mingw) win_config=mingw ;;
+    --win-config=*) win_config=${1#*=}
+      case "$win_config" in mingw|gnu) win_config=mingw ;; msvc) ;; *) arg_error "--win-config must be mingw or msvc" ;; esac ;;
+    --dry-run) dry_run=1 ;;
+    --path-check) path_check=1 ;;
+    --simulate-host=*) simulate_host=${1#*=} ;;
+    --verbose|--keep-going|--fail-fast|--keep-artifacts|--progress|--progress=*|\
+    --progress-interval=*|--progress-log=*|--strategy=*|--max-rss-kib=*|\
+    --rss-cap-mode=*|--jobs-memory-policy=*|--timeout-seconds=*|--arch=*)
+      note "$1 accepted; no effect in phase4" ;;
+    *) arg_error "unknown or unsupported argument for phase4: '$1'" ;;
+  esac
+  shift
+done
+
+[ "$debug_only" -eq 1 ] && [ "$release_only" -eq 1 ] && arg_error "--debug-only and --release-only exclude each other"
+[ "$dry_run" -eq 1 ] && [ "$path_check" -eq 1 ] && arg_error "--dry-run and --path-check exclude each other"
+if [ "$produce_receipt_seen" -eq 1 ]; then
+  . "$repo_root/scripts/check/lib/bootstrap-planner-admission-bound.shs"
+  bootstrap_planner_v2_reason_allowed //bootstrap:stage4 "$produce_receipt" ||
+    policy_error "typed-reason-not-allowed-for-target: //bootstrap:stage4:$produce_receipt"
+fi
+
+case "$build_mode" in file) compile_mode=file ;; phased) compile_mode=shard ;; esac
+[ -n "$source_root" ] || source_root=$repo_root
+[ -n "$build_root" ] || { [ -n "$output" ] && build_root="$output/phased-selfhost"; }
+[ -n "$build_root" ] || build_root="$source_root/build/phased-selfhost"
+p4_dir="$build_root/p4-from-p3b"
+script_name="phase$label.shs"
+
+phase_host_resolve "$simulate_host" "$win_config"
+[ -n "$producer" ] || producer="$repo_root/bin/simple$ph_exe"
+
+if [ "$debug_only" -eq 1 ]; then want_debug=1; want_release=0
+elif [ "$release_only" -eq 1 ]; then want_debug=0; want_release=1
+else want_debug=1; want_release=1
+fi
+
+if [ "$path_check" -eq 1 ]; then
+  n=0
+  if [ "$want_debug" -eq 1 ]; then
+    phase_host_action "$script_name" "p$label" debug-key-probe "$build_mode" one-binary 1 0; n=$((n + 1))
+    phase_host_action "$script_name" "p$label" simple-debug-spy "$build_mode" one-binary 1 0; n=$((n + 1))
+    phase_host_action "$script_name" "p$label" debug-backend-dynlibs "$build_mode" dynlib 1 0; n=$((n + 1))
+    phase_host_action "$script_name" "p$label" debug-sanity-gate "$build_mode" one-binary 1 0; n=$((n + 1))
+  fi
+  if [ "$want_release" -eq 1 ]; then
+    phase_host_action "$script_name" "p$label" release-static-cli "$build_mode" one-binary 0 1; n=$((n + 1))
+    phase_host_action "$script_name" "p$label" release-backend-dynlibs "$build_mode" dynlib 0 1; n=$((n + 1))
+    phase_host_action "$script_name" "p$label" stage5-tools "$build_mode" one-binary 0 1; n=$((n + 1))
+  fi
+  phase_host_summary "$script_name" "$n"
+  exit 0
+fi
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
+  else shasum -a 256 "$1" | awk '{print $1}'; fi
+}
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum | awk '{print $1}'
+  else shasum -a 256 | awk '{print $1}'; fi
+}
+
+# Debug-skip key. Empty output = no key could be computed (never skip).
+debug_key() {
+  _dk_tree=$(git -C "$source_root" rev-parse HEAD:src 2>/dev/null) || return 0
+  _dk_dirty=$(git -C "$source_root" status --porcelain -- src 2>/dev/null | sha256_stdin)
+  [ -f "$producer" ] || return 0
+  _dk_prod=$(sha256_of "$producer")
+  printf 'tree=%s dirty=%s producer=%s backend=%s target=%s mode=%s\n' \
+    "$_dk_tree" "$_dk_dirty" "$_dk_prod" "$backend" "${target:-$ph_target}" "$build_mode" | sha256_stdin
+}
+debug_key_file="$p4_dir/bin/simple-debug.source-key"
+debug_present() {
+  [ -f "$p4_dir/bin/simple-debug$ph_exe" ] &&
+    [ "$(cat "$p4_dir/p4a-sanity.status" 2>/dev/null)" = PASS ] &&
+    [ -f "$debug_key_file" ]
+}
+
+skip_reason=''
+if [ "$want_debug" -eq 1 ] && [ "$want_release" -eq 1 ] && [ "$clean" -eq 0 ] && [ "$dry_run" -eq 0 ]; then
+  cur_key=$(debug_key)
+  if [ -n "$cur_key" ] && debug_present && [ "$(cat "$debug_key_file")" = "$cur_key" ]; then
+    want_debug=0
+    skip_reason=content-match
+  fi
+fi
+
+if [ "$want_debug" -eq 1 ] && [ "$want_release" -eq 1 ]; then old_phase=p4
+elif [ "$want_debug" -eq 1 ]; then old_phase=p4a
+else old_phase=p4b
+fi
+
+old_driver=${SIMPLE_PHASE4_DRIVER:-$script_dir/build-phase3-phase4.shs}
+old_args() {
+  set -- "$@" "--phase=$old_phase" --non-interactive "--compile-mode=$compile_mode" \
+    --p4-link-mode=one-binary "--needed-backends=$needed_backends" "--backend=$backend" \
+    "--win-config=$win_config" "--source-root=$source_root" "--build-root=$build_root" \
+    "--p3b-bin=$producer"
+  [ -n "$jobs" ] && set -- "$@" "--threads=$jobs"
+  [ -n "$target" ] && set -- "$@" "--target=$target"
+  [ -n "$p3a_bin" ] && set -- "$@" "--p3a-bin=$p3a_bin"
+  "$@"
+}
+
+if [ "$dry_run" -eq 1 ]; then
+  printf 'PHASE4_PLAN|label=%s|debug=%s|release=%s|spy=%s|build_mode=%s|compile_mode=%s|backend=%s|needed_backends=%s|win_config=%s|target=%s\n' \
+    "$label" "$want_debug" "$want_release" "$spy" "$build_mode" "$compile_mode" "$backend" "$needed_backends" "$win_config" "${target:-$ph_target}"
+  print_cmd() { printf 'PHASE4_CMD|%s\n' "$*"; }
+  old_args print_cmd sh "$old_driver"
+  [ -n "$produce_receipt" ] && printf 'PHASE4_CMD|sh %s --target=//bootstrap:stage4 --reason=%s --parent-compiler=%s --planner-backend=%s --out=%s\n' \
+    "$script_dir/produce-bootstrap-planner-admission-v2.shs" "$produce_receipt" "$p4_dir/bin/simple$ph_exe" "$backend" "${output:-$build_root}/stage4-planner-admission.receipt"
+  exit 0
+fi
+
+[ -x "$producer" ] || { echo "error: phase4 producer compiler not executable: $producer (pass --p2-bin= or deploy bin/simple)" >&2; exit 2; }
+[ -n "$skip_reason" ] && printf 'P4_DEBUG|status=skipped|reason=%s|key=%s\n' "$skip_reason" "$debug_key_file"
+[ -n "$bootstrap_receipt" ] && { SIMPLE_BOOTSTRAP_REASON_RECEIPT=$bootstrap_receipt; export SIMPLE_BOOTSTRAP_REASON_RECEIPT; }
+export SIMPLE_WIN_CONFIG="$win_config"
+
+old_args sh "$old_driver"
+rc=$?
+[ "$rc" -eq 0 ] || exit "$rc"
+
+if [ "$want_debug" -eq 1 ]; then
+  new_key=$(debug_key)
+  if [ -n "$new_key" ]; then
+    printf '%s\n' "$new_key" > "$debug_key_file.tmp.$$" && mv -f "$debug_key_file.tmp.$$" "$debug_key_file"
+  fi
+fi
+
+if [ -n "$produce_receipt" ] && [ "$want_release" -eq 1 ]; then
+  sh "$script_dir/produce-bootstrap-planner-admission-v2.shs" --target=//bootstrap:stage4 \
+    "--reason=$produce_receipt" "--parent-compiler=$p4_dir/bin/simple$ph_exe" \
+    "--planner-backend=$backend" "--out=${output:-$build_root}/stage4-planner-admission.receipt" || exit $?
+fi
+exit 0
