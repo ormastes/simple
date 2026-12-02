@@ -1,0 +1,104 @@
+use std.cli.cli_util.{get_cli_args}
+use std.common.trace.observer_contract_v1.{
+    TraceConfigV1,
+    TraceInstrumentationV1,
+    TraceBackendV1,
+    TraceConsistencyV1,
+    TracePatchModeV1,
+    TraceSiteV1,
+    TraceSelectionV1
+}
+use std.common.trace.observer_event_codec_v1.{trace_event_encode_v1}
+use std.nogc_sync_mut.io_runtime.{file_write_bytes}
+use std.nogc_sync_mut.trace.xray_llvm_host_leaf_v1.{XrayLlvmHostLeafV1}
+use std.nogc_sync_mut.trace.xray_spy_v1.{XrayBackendV1, XraySpyV1}
+
+fn inner_work(x: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < 1000:
+        acc = acc + x + (i % 7)
+        i = i + 1
+    acc
+
+fn outer_work(x: i64) -> i64:
+    inner_work(x) + inner_work(x + 1)
+
+fn encode_all_events(spy: XraySpyV1) -> [u8]:
+    var bytes: [u8] = []
+    for ev in spy.events:
+        val enc = trace_event_encode_v1(ev)
+        for b in enc:
+            bytes.push(b)
+    bytes
+
+fn main() -> i64:
+    val args = get_cli_args()
+    val leaf = XrayLlvmHostLeafV1()
+    val max_id = leaf.max_function_id()
+    print "LLVM_XRAY_MAX_ID={max_id}"
+    if max_id <= 0:
+        print "LLVM_XRAY_ERROR=no_functions"
+        return 1
+
+    var names: [text] = []
+    var sites: [TraceSiteV1] = []
+    var id = 1
+    while id <= max_id:
+        names.push("fn_{id}")
+        sites.push(TraceSiteV1(module_instance: 1u64, site_id: id as u32))
+        id = id + 1
+
+    val backend = XrayBackendV1.linux(leaf, names)
+    var spy = XraySpyV1.create(backend, 1u64, 512)
+
+    val cfg = TraceConfigV1(
+        instrumentation: TraceInstrumentationV1.Dynamic,
+        backend: TraceBackendV1.Llvm,
+        consistency: TraceConsistencyV1.RawEdges,
+        patch_mode: TracePatchModeV1.Quiescent,
+        abi_profile: "aarch64-linux",
+        event_mask: 7u64,
+        buffer_bytes: 65536u64,
+        max_contexts: 4u64,
+        max_depth: 64u64,
+        max_resident_generations: 4u64
+    )
+    val sel = TraceSelectionV1(manifest_incarnation: 1u64, sites: sites)
+
+    val r_before = outer_work(5)
+    val n_before = spy.collect()
+    print "BEFORE_ENABLE={n_before} WORK_BEFORE={r_before}"
+
+    match spy.enable(cfg, sel):
+        case Ok(_): ()
+        case Err(e):
+            print "ENABLE_ERR={e}"
+            return 2
+
+    val r1 = outer_work(5)
+    val r2 = outer_work(7)
+    val n_collected = spy.collect()
+    val lines = spy.log_lines()
+    val prof = spy.profile()
+    print "COLLECTED={n_collected} LOG_LINES={lines.len()} WORK1={r1} WORK2={r2}"
+    print "PROFILE_EVENTS={prof.events} PROFILE_FNS={prof.functions.len()} LOST={spy.lost()}"
+    if lines.len() > 0:
+        print "FIRST_LINE={lines[0]}"
+
+    if args.len() >= 1 and args[0] != "":
+        val trace_out = args[0]
+        val ok = file_write_bytes(trace_out, encode_all_events(spy))
+        print "TRACE_WRITTEN={ok} PATH={trace_out}"
+
+    match spy.disable():
+        case Ok(_): ()
+        case Err(e):
+            print "DISABLE_ERR={e}"
+            return 3
+
+    val _drained_disable = spy.collect()
+    val r_after = outer_work(9)
+    val n_after = spy.collect()
+    print "AFTER_DISABLE={n_after} WORK_AFTER={r_after}"
+    0

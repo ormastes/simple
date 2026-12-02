@@ -1,0 +1,86 @@
+# Purpose and audience: executable acceptance evidence for native-compiled AOP weaving on Linux ARM64.
+# @cover src/compiler/80.driver/driver_pipeline_aop.spl 80%
+# @cover src/compiler/50.mir/mir_aop_injection.spl 80%
+# @cover src/compiler/85.mdsoc/weaving/weaving_config.spl 80%
+# @req REQ-ARM-DEBUG-SPY-AOP
+
+"""
+## Linux ARM64 Native AOP Acceptance Spec
+
+Compiles `test/fixtures/arm_debug_spy_acceptance/aop_native_smoke.spl` to a native AArch64 binary
+using the self-hosted compiler and verifies:
+- `before` advices fire in descending priority order (`priority 20` before `priority 10`),
+- the target body executes once and computes `AOP_RESULT=42`,
+- `after_success` advice fires after the body (`after_ok`),
+- non-matched functions remain untouched (`UNTOUCHED_RESULT=10`),
+- advice functions do not self-weave recursively.
+"""
+
+use std.spec.*
+use app.io.cli_ops.{cli_kernel_executable_path}
+use std.nogc_sync_mut.io_runtime.{
+    env_get, file_exists, dir_create_all, dir_remove_all, process_run, getpid
+}
+use compiler.frontend.core.aop.{AdviceForm, weave_function, weavingconfig_all_rules}
+use compiler.hir.hir.{HirAopAdvice}
+use compiler.mdsoc.weaving.weaving_config.{weavingconfig_from_hir_advices}
+use compiler.common.diagnostics.span.{Span}
+
+fn acceptance_bin() -> text:
+    val configured = env_get("SIMPLE_BINARY")
+    if configured != "" and file_exists(configured):
+        return configured
+    val qualified = env_get("SIMPLE_QUALIFIED_RUNTIME")
+    if qualified != "" and file_exists(qualified):
+        return qualified
+    cli_kernel_executable_path()
+
+describe "Linux ARM64 native AOP acceptance":
+    it "weaves before and after_success advices into native AArch64 code in priority order":
+        step("Build aop_native_smoke cleanly to native AArch64 binary")
+        val bin = acceptance_bin()
+        val work = "build/tmp/arm_debug_spy_acceptance/aop_{getpid()}"
+        expect(dir_create_all(work)).to_equal(true)
+        val exe = "{work}/aop_native_smoke"
+        val cache_dir = "{work}/cache"
+        val cmd = "env -u SIMPLE_NATIVE_BUILD_TARGET SIMPLE_LIB=src '" + bin + "' native-build test/fixtures/arm_debug_spy_acceptance/aop_native_smoke.spl --entry-closure --source src --source test --profile=dev --debug --no-strip --xray --mode one-binary --threads=4 --cache-dir '" + cache_dir + "' -o '" + exe + "' 2>&1"
+        val (build_out, _, build_rc) = process_run("/bin/sh", ["-c", cmd])
+        expect(build_rc).to_equal(0)
+        expect(file_exists(exe)).to_equal(true)
+
+        val (run_out, _, run_rc) = process_run(exe, [])
+        expect(run_rc).to_equal(0)
+        expect(run_out).to_contain("AOP_RESULT=42")
+        expect(run_out).to_contain("UNTOUCHED_RESULT=10")
+        expect(run_out).to_contain("AOP_TRACE=before_high,before_low,body:21,after_ok")
+        val _cleaned = dir_remove_all(work)
+
+    it "shares unified WeavingConfig and AdviceForm types between MDSOC and frontend AOP":
+        step("Construct HirAopAdvice rules and run weave_function directly")
+        val advices = [
+            HirAopAdvice(
+                predicate_text: "execution ( * target_work ( .. ) )",
+                advice_function: "advice_before_high",
+                form: "before",
+                priority: 20,
+                span: Span.empty()
+            ),
+            HirAopAdvice(
+                predicate_text: "execution ( * target_work ( .. ) )",
+                advice_function: "advice_after_ok",
+                form: "after_success",
+                priority: 5,
+                span: Span.empty()
+            )
+        ]
+        val cfg = weavingconfig_from_hir_advices(advices)
+        expect(cfg.enabled).to_equal(true)
+        expect(weavingconfig_all_rules(cfg).len()).to_equal(2)
+
+        val matched_res = weave_function(cfg, "target_work", "app.demo", [], [], [])
+        expect(matched_res.advices_inserted).to_equal(2)
+        expect(matched_res.advice_calls[0].form == AdviceForm.Before).to_equal(true)
+        expect(matched_res.advice_calls[1].form == AdviceForm.AfterSuccess).to_equal(true)
+
+        val skipped_res = weave_function(cfg, "untouched_work", "app.demo", [], [], [])
+        expect(skipped_res.advices_inserted).to_equal(0)

@@ -234,7 +234,8 @@ fn _cache_evict_is_coordination_dir(name: text) -> bool:
 fn _cache_evict_is_known_file_suffix(name: text) -> bool:
     (name.ends_with(".spab") or name.ends_with(".seal") or
         name.ends_with(".fpc") or name.ends_with(".u006") or
-        name.ends_with(".hirc") or name.ends_with(".mir"))
+        name.ends_with(".hirc") or name.ends_with(".mir") or
+        name.ends_with(".tldr") or name.ends_with(".tldrs"))
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _evict_dir_exists", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn _evict_dir_exists(path: text) -> bool:
@@ -461,9 +462,15 @@ fn _cache_evict_collect_tree_keys(root_dir: text, suffix: text, live_key_counts:
                 if _evict_dir_exists(path):
                     pending_dirs.push(path)
 
-fn _cache_evict_walk_tree_into_plan(root_dir: text, suffix: text, now_secs: i64,
-        plan: _CacheDirEvictPlan, live_key_counts: Dict<text, i64>, track_keys: bool,
-        protect_since_secs: i64 = 0):
+fn _cache_evict_name_matches_any_suffix(name: text, suffixes: [text]) -> bool:
+    for suffix in suffixes:
+        if name.ends_with(suffix):
+            return true
+    false
+
+fn _cache_evict_walk_tree_suffixes_into_plan(root_dir: text, suffixes: [text],
+        seal_suffix: text, now_secs: i64, plan: _CacheDirEvictPlan,
+        live_key_counts: Dict<text, i64>, track_keys: bool, protect_since_secs: i64 = 0):
     var pending_dirs: [text] = [root_dir]
     var dir_idx: i64 = 0
     while dir_idx < pending_dirs.len():
@@ -476,15 +483,22 @@ fn _cache_evict_walk_tree_into_plan(root_dir: text, suffix: text, now_secs: i64,
             if disk_bound_is_tmp_name_v1(name):
                 continue
             if name.ends_with(".seal"):
-                _cache_evict_maybe_reap_orphan_seal(cur_dir, name, suffix, now_secs)
+                if seal_suffix != "":
+                    _cache_evict_maybe_reap_orphan_seal(cur_dir, name, seal_suffix, now_secs)
                 continue
             val path = _cache_evict_join(cur_dir, name)
-            if name.ends_with(suffix):
+            if _cache_evict_name_matches_any_suffix(name, suffixes):
                 if _cache_evict_account_file(plan, path, name, now_secs, protect_since_secs) and track_keys:
                     _cache_evict_record_live_key(live_key_counts, name)
             elif not _cache_evict_is_known_file_suffix(name) and not _cache_evict_is_coordination_dir(name):
                 if _evict_dir_exists(path):
                     pending_dirs.push(path)
+
+fn _cache_evict_walk_tree_into_plan(root_dir: text, suffix: text, now_secs: i64,
+        plan: _CacheDirEvictPlan, live_key_counts: Dict<text, i64>, track_keys: bool,
+        protect_since_secs: i64 = 0):
+    _cache_evict_walk_tree_suffixes_into_plan(
+        root_dir, [suffix], suffix, now_secs, plan, live_key_counts, track_keys, protect_since_secs)
 
 # Iterative subdirectory-walking LRU eviction for sharded caches such as
 # `<cache_dir>/artifacts/v1/<algo>/<2hex>/*.spab`. Skips `*.tmp` in-flight
@@ -552,6 +566,10 @@ pub fn _cache_dir_evict_frontend_to_cap_at(dir: text, max_bytes: i64, now_secs: 
             _cache_evict_record_live_key(live_key_counts, name)
     if spab_tree_present:
         _cache_evict_walk_tree_into_plan(artifacts_v1, ".spab", now_secs, plan, live_key_counts, true, protect_since)
+    val tldr_dir = _cache_evict_join(dir, "tldr")
+    if _evict_dir_exists(tldr_dir):
+        _cache_evict_walk_tree_suffixes_into_plan(
+            tldr_dir, [".tldr", ".tldrs"], "", now_secs, plan, live_key_counts, false, protect_since)
     _cache_evict_drain_plan(plan, max_bytes, live_key_counts)
     if u006_names.len() > 0:
         _cache_evict_reap_orphan_u006_list(dir, u006_names, live_key_counts, now_secs)
