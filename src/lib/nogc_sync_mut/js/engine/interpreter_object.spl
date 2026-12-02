@@ -72,6 +72,80 @@ impl JsInterpreter:
         # interpreter, so the proto table never grew.
         self.object_store.alloc_object()
 
+    fn _wasm_instance_for_export_fn(fn_id: i64) -> i64:
+        if fn_id < 0:
+            return -1
+        var target_fn = fn_id
+        var hop = 0
+        while hop < 64:
+            var found_bind = false
+            var bi = 0
+            while bi < self.bound_function_ids.len():
+                if self.bound_function_ids[bi] == target_fn:
+                    target_fn = self.bound_function_target_ids[bi]
+                    found_bind = true
+                    break
+                bi = bi + 1
+            if not found_bind:
+                break
+            hop = hop + 1
+        self.wasm_engine.instance_for_export_fn(target_fn)
+
+    fn _gc_root_id_for_value(value: JsValue) -> i64:
+        match value:
+            JsValue.Object(id): id
+            JsValue.Array(id): id
+            JsValue.Function(fn_id): self._wasm_instance_for_export_fn(fn_id)
+            _: -1
+
+    me _sweep_freed_wasm_instances(freed: [bool]):
+        if self.wasm_export_body_fn_ids.len() > 0:
+            var keep_fn: [i64] = []
+            var keep_mod: [i64] = []
+            var keep_idx: [i64] = []
+            var i = 0
+            while i < self.wasm_export_body_fn_ids.len():
+                val inst_id = self.wasm_engine.instance_for_export_fn(self.wasm_export_body_fn_ids[i])
+                val is_dead = inst_id < 0 or (inst_id < freed.len() and freed[inst_id])
+                if not is_dead:
+                    keep_fn.push(self.wasm_export_body_fn_ids[i])
+                    keep_mod.push(self.wasm_export_body_module_ids[i])
+                    keep_idx.push(self.wasm_export_body_indices[i])
+                i = i + 1
+            if keep_fn.len() != self.wasm_export_body_fn_ids.len():
+                self.wasm_export_body_fn_ids = keep_fn
+                self.wasm_export_body_module_ids = keep_mod
+                self.wasm_export_body_indices = keep_idx
+        if self.wasm_export_fn_ids.len() > 0:
+            var keep_fn: [i64] = []
+            var keep_imp: [JsValue] = []
+            var wi = 0
+            while wi < self.wasm_export_fn_ids.len():
+                val inst_id = self.wasm_engine.instance_for_export_fn(self.wasm_export_fn_ids[wi])
+                val is_dead = inst_id < 0 or (inst_id < freed.len() and freed[inst_id])
+                if not is_dead:
+                    keep_fn.push(self.wasm_export_fn_ids[wi])
+                    keep_imp.push(self.wasm_export_bound_imports[wi])
+                wi = wi + 1
+            if keep_fn.len() != self.wasm_export_fn_ids.len():
+                self.wasm_export_fn_ids = keep_fn
+                self.wasm_export_bound_imports = keep_imp
+        if self.wasm_export_const_fn_ids.len() > 0:
+            var keep_fn: [i64] = []
+            var keep_val: [i64] = []
+            var ci = 0
+            while ci < self.wasm_export_const_fn_ids.len():
+                val inst_id = self.wasm_engine.instance_for_export_fn(self.wasm_export_const_fn_ids[ci])
+                val is_dead = inst_id < 0 or (inst_id < freed.len() and freed[inst_id])
+                if not is_dead:
+                    keep_fn.push(self.wasm_export_const_fn_ids[ci])
+                    keep_val.push(self.wasm_export_const_values[ci])
+                ci = ci + 1
+            if keep_fn.len() != self.wasm_export_const_fn_ids.len():
+                self.wasm_export_const_fn_ids = keep_fn
+                self.wasm_export_const_values = keep_val
+        val _ = self.wasm_engine.sweep_freed(freed)
+
     me collect_garbage() -> i64:
         """Reachability-based reclamation of the object heap.
 
@@ -93,56 +167,35 @@ impl JsInterpreter:
                     already_shadowed = true
             if not already_shadowed:
                 shadowed_globals.push(global_name)
-                match self.global_var_values[global_i]:
-                    JsValue.Object(id):
-                        roots.push(id)
-                    JsValue.Array(id):
-                        roots.push(id)
-                    _:
-                        pass_dn
+                val gid = self._gc_root_id_for_value(self.global_var_values[global_i])
+                if gid >= 0:
+                    roots.push(gid)
             global_i = global_i - 1
         for env_frame in self.env_stack.frames:
             # Argument values waiting for a lazily created `arguments` object.
             for pending_arg in env_frame.pending_args:
-                match pending_arg:
-                    JsValue.Object(id):
-                        roots.push(id)
-                    JsValue.Array(id):
-                        roots.push(id)
-                    _:
-                        pass_dn
+                val pid = self._gc_root_id_for_value(pending_arg)
+                if pid >= 0:
+                    roots.push(pid)
             for binding_name in env_frame.bindings.keys():
-                match env_frame.bindings[binding_name]:
-                    JsValue.Object(id):
-                        roots.push(id)
-                    JsValue.Array(id):
-                        roots.push(id)
-                    _:
-                        pass_dn
+                val bid = self._gc_root_id_for_value(env_frame.bindings[binding_name])
+                if bid >= 0:
+                    roots.push(bid)
         for call in self.call_stack:
-            match call.this_value:
-                JsValue.Object(id):
-                    roots.push(id)
-                JsValue.Array(id):
-                    roots.push(id)
-                _:
-                    pass_dn
-            match call.return_value:
-                JsValue.Object(id):
-                    roots.push(id)
-                JsValue.Array(id):
-                    roots.push(id)
-                _:
-                    pass_dn
+            val tid = self._gc_root_id_for_value(call.this_value)
+            if tid >= 0:
+                roots.push(tid)
+            val rvid = self._gc_root_id_for_value(call.return_value)
+            if rvid >= 0:
+                roots.push(rvid)
         for timer_task in self.pending_timer_tasks:
+            val cb_inst_id = self._wasm_instance_for_export_fn(timer_task.callback_id)
+            if cb_inst_id >= 0:
+                roots.push(cb_inst_id)
             for timer_arg in timer_task.callback_args:
-                match timer_arg:
-                    JsValue.Object(id):
-                        roots.push(id)
-                    JsValue.Array(id):
-                        roots.push(id)
-                    _:
-                        pass_dn
+                val taid = self._gc_root_id_for_value(timer_arg)
+                if taid >= 0:
+                    roots.push(taid)
         for promise_task in self.pending_promise_tasks:
             roots.push(promise_task.promise_id)
         for co in self.coroutines:
@@ -160,10 +213,9 @@ impl JsInterpreter:
                 for memo_value in frame.memo_values:
                     co_values.push(memo_value)
             for co_value in co_values:
-                match co_value:
-                    JsValue.Object(id): roots.push(id)
-                    JsValue.Array(id): roots.push(id)
-                    _: pass_dn
+                val cid = self._gc_root_id_for_value(co_value)
+                if cid >= 0:
+                    roots.push(cid)
         # The leaf being evaluated: values finished before its suspension.
         var leaf_values: [JsValue] = []
         for memo_value in self.co_memo_values:
@@ -171,34 +223,51 @@ impl JsInterpreter:
         for rec_value in self.co_rec_values:
             leaf_values.push(rec_value)
         for leaf_value in leaf_values:
-            match leaf_value:
-                JsValue.Object(id): roots.push(id)
-                JsValue.Array(id): roots.push(id)
-                _: pass_dn
+            val lid = self._gc_root_id_for_value(leaf_value)
+            if lid >= 0:
+                roots.push(lid)
         for async_job in self.async_jobs:
             roots.push(async_job.target_id)
-            match async_job.value:
-                JsValue.Object(id): roots.push(id)
-                JsValue.Array(id): roots.push(id)
-                _: pass_dn
+            val aj_fn_inst = self._wasm_instance_for_export_fn(async_job.fn_id)
+            if aj_fn_inst >= 0:
+                roots.push(aj_fn_inst)
+            val ajid = self._gc_root_id_for_value(async_job.value)
+            if ajid >= 0:
+                roots.push(ajid)
         for rejected_id in self.unhandled_rejection_ids:
             roots.push(rejected_id)
         for promise_record in self.promise_handlers:
             roots.push(promise_record.id)
             roots.push(promise_record.next_promise_id)
+            val pf_inst = self._wasm_instance_for_export_fn(promise_record.on_fulfilled)
+            if pf_inst >= 0:
+                roots.push(pf_inst)
+            val pr_inst = self._wasm_instance_for_export_fn(promise_record.on_rejected)
+            if pr_inst >= 0:
+                roots.push(pr_inst)
         for promise_registration in self.promise_handler_registrations:
             roots.push(promise_registration.promise_id)
             roots.push(promise_registration.next_promise_id)
+            val rg_f_inst = self._wasm_instance_for_export_fn(promise_registration.on_fulfilled)
+            if rg_f_inst >= 0:
+                roots.push(rg_f_inst)
+            val rg_r_inst = self._wasm_instance_for_export_fn(promise_registration.on_rejected)
+            if rg_r_inst >= 0:
+                roots.push(rg_r_inst)
         for async_request in self.pending_async_requests:
             roots.push(async_request.request_obj_id)
         for async_request in self.pending_async_request_registry:
             roots.push(async_request.request_obj_id)
         for event_callback in self.pending_host_event_callbacks:
-            match event_callback:
-                JsValue.Object(id):
-                    roots.push(id)
-                JsValue.Array(id):
-                    roots.push(id)
+            val ecid = self._gc_root_id_for_value(event_callback)
+            if ecid >= 0:
+                roots.push(ecid)
+        for listener_callback in self.host_listener_view_callbacks:
+            match listener_callback:
+                JsValue.Function(fn_id):
+                    val lcb_owner = self._wasm_instance_for_export_fn(fn_id)
+                    if lcb_owner >= 0:
+                        roots.push(lcb_owner)
                 _:
                     pass_dn
         for timer_handle_object_id in self.timer_handle_object_ids:
@@ -206,81 +275,34 @@ impl JsInterpreter:
         for bound_arg_array_id in self.bound_function_arg_array_ids:
             roots.push(bound_arg_array_id)
         for bound_this in self.bound_function_this_values:
-            match bound_this:
-                JsValue.Object(id):
-                    roots.push(id)
-                JsValue.Array(id):
-                    roots.push(id)
-                _:
-                    pass_dn
-        for wasm_import in self.wasm_export_bound_imports:
-            match wasm_import:
-                JsValue.Object(id):
-                    roots.push(id)
-                JsValue.Array(id):
-                    roots.push(id)
-                _:
-                    pass_dn
-        for wasm_mod_id in self.wasm_engine.module_ids:
-            if wasm_mod_id >= 0:
-                roots.push(wasm_mod_id)
+            val btid = self._gc_root_id_for_value(bound_this)
+            if btid >= 0:
+                roots.push(btid)
         for require_cache_value in self.node_require_cache_values:
-            match require_cache_value:
-                JsValue.Object(id):
-                    roots.push(id)
-                JsValue.Array(id):
-                    roots.push(id)
-                _:
-                    pass_dn
-        match self.node_require_last_cache_value:
-            JsValue.Object(id):
-                roots.push(id)
-            JsValue.Array(id):
-                roots.push(id)
-            _:
-                pass_dn
-        match self.return_value:
-            JsValue.Object(id):
-                roots.push(id)
-            JsValue.Array(id):
-                roots.push(id)
-            _:
-                pass_dn
-        match self.thrown_value:
-            JsValue.Object(id):
-                roots.push(id)
-            JsValue.Array(id):
-                roots.push(id)
-            _:
-                pass_dn
-        match self.host_document_title_value:
-            JsValue.Object(id):
-                roots.push(id)
-            JsValue.Array(id):
-                roots.push(id)
-            _:
-                pass_dn
-        match self.host_document_cookie_value:
-            JsValue.Object(id):
-                roots.push(id)
-            JsValue.Array(id):
-                roots.push(id)
-            _:
-                pass_dn
-        match self.host_body_inner_html_value:
-            JsValue.Object(id):
-                roots.push(id)
-            JsValue.Array(id):
-                roots.push(id)
-            _:
-                pass_dn
-        match self.host_body_text_content_value:
-            JsValue.Object(id):
-                roots.push(id)
-            JsValue.Array(id):
-                roots.push(id)
-            _:
-                pass_dn
+            val rcid = self._gc_root_id_for_value(require_cache_value)
+            if rcid >= 0:
+                roots.push(rcid)
+        val lcid = self._gc_root_id_for_value(self.node_require_last_cache_value)
+        if lcid >= 0:
+            roots.push(lcid)
+        val ret_id = self._gc_root_id_for_value(self.return_value)
+        if ret_id >= 0:
+            roots.push(ret_id)
+        val thr_id = self._gc_root_id_for_value(self.thrown_value)
+        if thr_id >= 0:
+            roots.push(thr_id)
+        val doc_t_id = self._gc_root_id_for_value(self.host_document_title_value)
+        if doc_t_id >= 0:
+            roots.push(doc_t_id)
+        val doc_c_id = self._gc_root_id_for_value(self.host_document_cookie_value)
+        if doc_c_id >= 0:
+            roots.push(doc_c_id)
+        val body_h_id = self._gc_root_id_for_value(self.host_body_inner_html_value)
+        if body_h_id >= 0:
+            roots.push(body_h_id)
+        val body_t_id = self._gc_root_id_for_value(self.host_body_text_content_value)
+        if body_t_id >= 0:
+            roots.push(body_t_id)
         # Host bindings and well-known prototypes.
         roots.push(self.host_window_id)
         roots.push(self.host_document_id)
@@ -308,7 +330,23 @@ impl JsInterpreter:
             roots.push(class_proto_id)
         for fn_prop_id in self.fn_prop_ids:
             roots.push(fn_prop_id)
-        val reclaimed = self.object_store.collect_unreachable(roots)
+        var wasm_fn_ids: [i64] = []
+        var wasm_owner_ids: [i64] = []
+        if self.wasm_engine.export_fn_ids.len() > 0:
+            var wfi = 0
+            while wfi < self.wasm_engine.export_fn_ids.len():
+                wasm_fn_ids.push(self.wasm_engine.export_fn_ids[wfi])
+                wasm_owner_ids.push(self.wasm_engine.export_fn_instance_ids[wfi])
+                wfi = wfi + 1
+            var wbi = 0
+            while wbi < self.bound_function_ids.len():
+                val bound_id = self.bound_function_ids[wbi]
+                val owner_id = self._wasm_instance_for_export_fn(bound_id)
+                if owner_id >= 0:
+                    wasm_fn_ids.push(bound_id)
+                    wasm_owner_ids.push(owner_id)
+                wbi = wbi + 1
+        val reclaimed = self.object_store.collect_unreachable_with_fn_owners(roots, wasm_fn_ids, wasm_owner_ids)
         # A generator whose object was just collected can never be called
         # again: release its slot. One with queued async requests or a pending
         # await still has work; it is marked orphaned (gen_obj_id -2, since the
@@ -319,6 +357,7 @@ impl JsInterpreter:
         for free_id in self.object_store.free_object_ids:
             if free_id >= 0 and free_id < freed.len():
                 freed[free_id] = true
+        self._sweep_freed_wasm_instances(freed)
         var ci = 0
         while ci < self.coroutines.len():
             var co = self.coroutines[ci]
