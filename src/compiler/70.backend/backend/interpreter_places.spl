@@ -12,7 +12,9 @@ use compiler.backend.interpreter.{
     InterpreterBackendImpl,
     itrace,
     resolve_sym_name,
-    interp_enum_discriminant_raw
+    interp_enum_discriminant_raw,
+    interp_dict_key_encode,
+    interp_dict_key_display
 }
 
 fn interp_string_segments(value: text) -> [text]:
@@ -83,15 +85,14 @@ impl InterpreterBackendImpl:
                         Err(BackendError.type_error("array index must be an integer", Some(span)))
             case Value.Dict(dict_entries):
                 val de: Dict<text, Value> = dict_entries
-                match idx_key_v:
-                    case Value.String(dk):
-                        if de.has(dk):
-                            val dv: Value = de[dk]
-                            Ok(dv)
-                        else:
-                            Err(BackendError.runtime_error("dict key not found: {dk}", Some(span)))
-                    case _:
-                        Err(BackendError.type_error("dict key must be text", Some(span)))
+                if val dk = interp_dict_key_encode(idx_key_v):
+                    if de.has(dk):
+                        val dv: Value = de[dk]
+                        Ok(dv)
+                    else:
+                        Err(BackendError.runtime_error("dict key not found: {interp_dict_key_display(idx_key_v)}", Some(span)))
+                else:
+                    Err(BackendError.type_error("dict key must be text or integer", Some(span)))
             case Value.Tuple(tup_elems):
                 val te: [Value] = tup_elems
                 match idx_key_v:
@@ -225,41 +226,40 @@ impl InterpreterBackendImpl:
                 val key = self.eval_expr(iexpr, ctx)?
                 match container:
                     case Value.Array(elements):
+                        val els: [Value] = elements
                         match key:
                             case Value.Int(i):
-                                if i < 0 or i >= elements.len():
+                                if i < 0 or i >= els.len():
                                     return Err(BackendError.runtime_error("index out of bounds: {i}", Some(span)))
                                 var assigned: Value = value
                                 if op.?:
-                                    assigned = self.apply_assign_op(op.unwrap(), elements[i], value, span)?
+                                    val cur_el: Value = els[i]
+                                    assigned = self.apply_assign_op(op.unwrap(), cur_el, value, span)?
                                 var updated: [Value] = []
                                 var ei = 0
-                                while ei < elements.len():
-                                    if ei == i:
-                                        updated = updated.push(assigned)
-                                    else:
-                                        updated = updated.push(elements[ei])
+                                while ei < els.len():
+                                    val next_el: Value = if ei == i: assigned else: els[ei]
+                                    updated = updated.push(next_el)
                                     ei = ei + 1
                                 self.store_place(ib, backend_value_array_v1(updated), ctx, span)
                             case _:
                                 Err(BackendError.runtime_error("array index must be an integer", Some(span)))
                     case Value.Dict(entries):
-                        match key:
-                            case Value.String(k):
-                                val de: Dict<text, Value> = entries
-                                var out: Dict<text, Value> = {}
-                                for dk in de.keys():
-                                    val dkt: text = dk
-                                    out[dkt] = de[dkt]
-                                var dval = value
-                                if op.?:
-                                    if not de.has(k):
-                                        return Err(BackendError.runtime_error("no such key: {k}", Some(span)))
-                                    dval = self.apply_assign_op(op.unwrap(), de[k], value, span)?
-                                out[k] = dval
-                                self.store_place(ib, Value.Dict(out), ctx, span)
-                            case _:
-                                Err(BackendError.runtime_error("dict key must be text", Some(span)))
+                        if val k = interp_dict_key_encode(key):
+                            val de: Dict<text, Value> = entries
+                            var out: Dict<text, Value> = {}
+                            for dk in de.keys():
+                                val dkt: text = dk
+                                out[dkt] = de[dkt]
+                            var dval = value
+                            if op.?:
+                                if not de.has(k):
+                                    return Err(BackendError.runtime_error("no such key: {interp_dict_key_display(key)}", Some(span)))
+                                dval = self.apply_assign_op(op.unwrap(), de[k], value, span)?
+                            out[k] = dval
+                            self.store_place(ib, Value.Dict(out), ctx, span)
+                        else:
+                            Err(BackendError.runtime_error("dict key must be text or integer", Some(span)))
                     case _:
                         Err(BackendError.not_implemented("index assignment target must be an array or dict"))
             case _:

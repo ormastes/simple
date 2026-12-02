@@ -44,6 +44,47 @@ fn interp_hir_stmt_payload_raw(value: HirStmtKind) -> HirExpr?:
     unsafe(capabilities: [ffi]):
         rt_enum_payload(value)
 
+fn interp_int_dict_key_prefix() -> text:
+    """NUL-prefixed internal tag for integer dictionary keys. Returned from a
+    function rather than a module `val` so native LLVM/Cranelift codegen always
+    boxes it with explicit length instead of storing a raw NUL-truncated C string."""
+    "\u0000int:"
+
+fn interp_str_dict_key_prefix() -> text:
+    """NUL-prefixed internal escape tag for text dictionary keys starting with NUL."""
+    "\u0000str:"
+
+fn interp_dict_key_encode(key: Value) -> text?:
+    """Encode a supported runtime dictionary key (`text` or `i64`) into the
+    backing `Dict<text, Value>` key without colliding with plain text keys."""
+    match key:
+        case Value.String(s):
+            if s.starts_with("\u0000"):
+                Some(interp_str_dict_key_prefix() + s)
+            else:
+                Some(s)
+        case Value.Int(n): Some(interp_int_dict_key_prefix() + "{n}")
+        case _: None
+
+fn interp_dict_key_decode(raw: text) -> Value:
+    """Decode a backing `Dict<text, Value>` key back into its runtime Value."""
+    val int_prefix = interp_int_dict_key_prefix()
+    if raw.starts_with(int_prefix):
+        val tail = raw.substring(int_prefix.byte_len(), raw.byte_len())
+        if val iv = tail.parse_int():
+            return backend_value_int_v1(iv)
+    val str_prefix = interp_str_dict_key_prefix()
+    if raw.starts_with(str_prefix):
+        return backend_value_string_v1(raw.substring(str_prefix.byte_len(), raw.byte_len()))
+    backend_value_string_v1(raw)
+
+fn interp_dict_key_display(key: Value) -> text:
+    """Render a dictionary key cleanly for runtime diagnostic messages."""
+    match key:
+        case Value.String(s): s
+        case Value.Int(n): "{n}"
+        case _: key.type_name()
+
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in interp_hir_stmt_expr_discriminant", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 @always_inline
 fn interp_hir_stmt_expr_discriminant() -> i64:
