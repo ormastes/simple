@@ -1,35 +1,441 @@
+# Image Viewer Application — CutefishOS Interactive Gallery & Photo Viewer
+#
+# Upgraded from the static stub to a full pure-Simple interactive GUI viewer:
+# bounded gallery navigation (next/prev/select), zoom (10%..800%, reset, fit),
+# rotate left/right (0/90/180/270), flip horizontal/vertical, slideshow timer,
+# and EXIF/dimensions metadata inspector panel.
+#
+# Preserves `ImageViewer` class compatibility for `os.desktop.shell_ui_builders`.
+
 use common.ui.widget.{WidgetNode, UITree}
 use nogc_sync_mut.ui.session.{UISession}
-use common.ui.builder.{column, row, panel, text_widget, button, label, statusbar, build_tree_with_title}
+use common.ui.builder.{
+    column, row, panel, text_widget, button, label, statusbar,
+    build_tree_with_title, with_flex
+}
 
-class ImageViewer:
+pub val MAX_GALLERY_IMAGES: i32 = 128
+pub val IMAGE_MIN_ZOOM: i32 = 10
+pub val IMAGE_MAX_ZOOM: i32 = 800
+pub val IMAGE_ZOOM_STEP: i32 = 25
+pub val DEFAULT_SLIDESHOW_MS: i64 = 3000
 
-    static fn new() -> ImageViewer:
-        ImageViewer()
+pub struct GalleryImage:
+    filename: text
+    path: text
+    format: text
+    width: i32
+    height: i32
+    size_kb: i32
+    camera: text
+    taken_date: text
+    color_space: text
+
+pub class ImageViewerApp:
+    gallery: [GalleryImage]
+    current_index: i32
+    zoom_percent: i32
+    fit_to_window: bool
+    rotation_deg: i32
+    flip_h: bool
+    flip_v: bool
+    slideshow_active: bool
+    slideshow_interval_ms: i64
+    slideshow_elapsed_ms: i64
+    show_info: bool
+    status_message: text
+
+    static fn new() -> ImageViewerApp:
+        """Create an ImageViewerApp seeded with sample CutefishOS gallery photos."""
+        val photos = [
+            GalleryImage(
+                filename: "cutefish_aurora.png",
+                path: "/home/user/Pictures/cutefish_aurora.png",
+                format: "PNG",
+                width: 2560,
+                height: 1440,
+                size_kb: 1840,
+                camera: "SimpleOS Capture",
+                taken_date: "2026-05-01",
+                color_space: "sRGB"
+            ),
+            GalleryImage(
+                filename: "seoul_skyline.jpg",
+                path: "/home/user/Pictures/seoul_skyline.jpg",
+                format: "JPEG",
+                width: 4032,
+                height: 3024,
+                size_kb: 3120,
+                camera: "Mirrorless 35mm f/2.0",
+                taken_date: "2026-04-18",
+                color_space: "Display P3"
+            ),
+            GalleryImage(
+                filename: "glass_icons_sheet.svg",
+                path: "/home/user/Pictures/glass_icons_sheet.svg",
+                format: "SVG",
+                width: 1024,
+                height: 1024,
+                size_kb: 64,
+                camera: "Vector Renderer",
+                taken_date: "2026-05-05",
+                color_space: "sRGB"
+            )
+        ]
+        ImageViewerApp(
+            gallery: photos,
+            current_index: 0,
+            zoom_percent: 100,
+            fit_to_window: true,
+            rotation_deg: 0,
+            flip_h: false,
+            flip_v: false,
+            slideshow_active: false,
+            slideshow_interval_ms: DEFAULT_SLIDESHOW_MS,
+            slideshow_elapsed_ms: 0,
+            show_info: false,
+            status_message: "Ready"
+        )
+
+    static fn new_empty() -> ImageViewerApp:
+        """Create an ImageViewerApp with an empty gallery."""
+        ImageViewerApp(
+            gallery: [],
+            current_index: 0,
+            zoom_percent: 100,
+            fit_to_window: true,
+            rotation_deg: 0,
+            flip_h: false,
+            flip_v: false,
+            slideshow_active: false,
+            slideshow_interval_ms: DEFAULT_SLIDESHOW_MS,
+            slideshow_elapsed_ms: 0,
+            show_info: false,
+            status_message: "No images loaded"
+        )
+
+    me add_image(img: GalleryImage) -> bool:
+        """Append an image to the bounded gallery. Returns false when full."""
+        if self.gallery.len() >= MAX_GALLERY_IMAGES:
+            self.status_message = "Gallery full (max {MAX_GALLERY_IMAGES})"
+            return false
+        self.gallery = self.gallery.push(img)
+        if self.gallery.len() == 1:
+            self.current_index = 0
+        self.status_message = "Added: {img.filename}"
+        true
+
+    fn image_count() -> i32:
+        self.gallery.len()
+
+    fn has_image() -> bool:
+        self.gallery.len() > 0 and self.current_index >= 0 and self.current_index < self.gallery.len()
+
+    fn current_filename() -> text:
+        if not self.has_image():
+            return "No file open"
+        self.gallery[self.current_index].filename
+
+    fn effective_width() -> i32:
+        if not self.has_image():
+            return 0
+        val img = self.gallery[self.current_index]
+        if self.rotation_deg == 90 or self.rotation_deg == 270:
+            img.height
+        else:
+            img.width
+
+    fn effective_height() -> i32:
+        if not self.has_image():
+            return 0
+        val img = self.gallery[self.current_index]
+        if self.rotation_deg == 90 or self.rotation_deg == 270:
+            img.width
+        else:
+            img.height
+
+    fn dimensions_label() -> text:
+        if not self.has_image():
+            return "--x--"
+        "{self.effective_width()}x{self.effective_height()}"
+
+    fn transform_summary() -> text:
+        val h_txt = if self.flip_h: "FlipH" else: "NormalH"
+        val v_txt = if self.flip_v: "FlipV" else: "NormalV"
+        "Rot {self.rotation_deg} deg | {h_txt} | {v_txt}"
+
+    me reset_transforms():
+        self.rotation_deg = 0
+        self.flip_h = false
+        self.flip_v = false
+        self.zoom_percent = 100
+        self.fit_to_window = true
+        self.status_message = "Transforms reset"
+
+    me select_image(index: i32):
+        if self.gallery.len() == 0:
+            return
+        var clamped = index
+        if clamped < 0:
+            clamped = 0
+        if clamped >= self.gallery.len():
+            clamped = self.gallery.len() - 1
+        self.current_index = clamped
+        self.rotation_deg = 0
+        self.flip_h = false
+        self.flip_v = false
+        self.slideshow_elapsed_ms = 0
+        self.status_message = "Viewing: {self.current_filename()}"
+
+    me next_image():
+        if self.gallery.len() == 0:
+            return
+        if self.current_index + 1 < self.gallery.len():
+            self.select_image(self.current_index + 1)
+        else:
+            self.status_message = "Last image"
+
+    me prev_image():
+        if self.gallery.len() == 0:
+            return
+        if self.current_index > 0:
+            self.select_image(self.current_index - 1)
+        else:
+            self.status_message = "First image"
+
+    me set_zoom(pct: i32):
+        self.fit_to_window = false
+        if pct < IMAGE_MIN_ZOOM:
+            self.zoom_percent = IMAGE_MIN_ZOOM
+        elif pct > IMAGE_MAX_ZOOM:
+            self.zoom_percent = IMAGE_MAX_ZOOM
+        else:
+            self.zoom_percent = pct
+        self.status_message = "Zoom {self.zoom_percent}%"
+
+    me zoom_in():
+        self.set_zoom(self.zoom_percent + IMAGE_ZOOM_STEP)
+
+    me zoom_out():
+        self.set_zoom(self.zoom_percent - IMAGE_ZOOM_STEP)
+
+    me zoom_reset():
+        self.fit_to_window = false
+        self.zoom_percent = 100
+        self.status_message = "Zoom 100%"
+
+    me zoom_fit():
+        self.fit_to_window = true
+        self.zoom_percent = 100
+        self.status_message = "Fit to window"
+
+    me rotate_right():
+        self.rotation_deg = (self.rotation_deg + 90) % 360
+        self.status_message = "Rotated {self.rotation_deg} deg"
+
+    me rotate_left():
+        self.rotation_deg = (self.rotation_deg + 270) % 360
+        self.status_message = "Rotated {self.rotation_deg} deg"
+
+    me flip_horizontal():
+        self.flip_h = not self.flip_h
+        self.status_message = if self.flip_h: "Flipped horizontally" else: "Unflipped horizontally"
+
+    me flip_vertical():
+        self.flip_v = not self.flip_v
+        self.status_message = if self.flip_v: "Flipped vertically" else: "Unflipped vertically"
+
+    me toggle_slideshow():
+        if self.gallery.len() <= 1:
+            self.slideshow_active = false
+            self.slideshow_elapsed_ms = 0
+            self.status_message = "Slideshow requires at least 2 images"
+            return
+        self.slideshow_active = not self.slideshow_active
+        self.slideshow_elapsed_ms = 0
+        self.status_message = if self.slideshow_active: "Slideshow started" else: "Slideshow paused"
+
+    me set_slideshow_interval(ms: i64):
+        """Set slideshow interval in milliseconds, clamping non-positive values to default."""
+        if ms <= 0:
+            self.slideshow_interval_ms = DEFAULT_SLIDESHOW_MS
+        else:
+            self.slideshow_interval_ms = ms
+
+    me tick_slideshow(dt_ms: i64):
+        """Advance slideshow timer and wrap to the next image when interval elapses."""
+        if not self.slideshow_active or dt_ms <= 0 or self.gallery.len() <= 1:
+            return
+        if self.slideshow_interval_ms <= 0:
+            return
+        val interval = self.slideshow_interval_ms
+        val whole_steps = dt_ms / interval
+        val rem_dt = dt_ms % interval
+        var extra_step: i64 = 0
+        val space_left = interval - self.slideshow_elapsed_ms
+        if rem_dt >= space_left:
+            extra_step = 1
+            self.slideshow_elapsed_ms = rem_dt - space_left
+        else:
+            self.slideshow_elapsed_ms = self.slideshow_elapsed_ms + rem_dt
+        val count64 = self.gallery.len() as i64
+        val step_mod = ((whole_steps % count64) + (extra_step % count64)) % count64
+        if whole_steps > 0 or extra_step > 0:
+            val next_idx = (((self.current_index as i64) + step_mod) % count64) as i32
+            self.current_index = next_idx
+            self.rotation_deg = 0
+            self.flip_h = false
+            self.flip_v = false
+            self.status_message = "Slideshow: {self.current_filename()}"
+
+    me toggle_info():
+        self.show_info = not self.show_info
+
+    me handle_action(action: text):
+        """Dispatch UI button actions."""
+        if action == "image.prev":
+            self.prev_image()
+        elif action == "image.next":
+            self.next_image()
+        elif action.starts_with("image.select:"):
+            val parts = action.split(":")
+            if parts.len() >= 2:
+                if val parsed = parts[1].parse_int():
+                    self.select_image(clamp_index_i64(parsed, self.gallery.len()))
+        elif action == "image.zoom.in":
+            self.zoom_in()
+        elif action == "image.zoom.out":
+            self.zoom_out()
+        elif action == "image.zoom.reset":
+            self.zoom_reset()
+        elif action == "image.zoom.fit":
+            self.zoom_fit()
+        elif action == "image.rotate" or action == "image.rotate.right":
+            self.rotate_right()
+        elif action == "image.rotate.left":
+            self.rotate_left()
+        elif action == "image.flip.horizontal":
+            self.flip_horizontal()
+        elif action == "image.flip.vertical":
+            self.flip_vertical()
+        elif action == "image.slideshow.toggle":
+            self.toggle_slideshow()
+        elif action == "image.info.toggle":
+            self.toggle_info()
+        elif action == "image.reset_transforms":
+            self.reset_transforms()
+
+    me handle_key(key: text):
+        """Dispatch keyboard shortcuts."""
+        match key:
+            "Right" => self.next_image()
+            "n" => self.next_image()
+            "Left" => self.prev_image()
+            "p" => self.prev_image()
+            "+" => self.zoom_in()
+            "=" => self.zoom_in()
+            "-" => self.zoom_out()
+            "0" => self.zoom_reset()
+            "f" => self.zoom_fit()
+            "r" => self.rotate_right()
+            "R" => self.rotate_left()
+            "h" => self.flip_horizontal()
+            "v" => self.flip_vertical()
+            " " => self.toggle_slideshow()
+            "Space" => self.toggle_slideshow()
+            "s" => self.toggle_slideshow()
+            "i" => self.toggle_info()
+            _ => pass_dn
 
     me build_ui() -> UISession:
+        """Build the interactive CutefishOS Image Viewer widget tree."""
+        val zoom_display = if self.fit_to_window: "Fit ({self.zoom_percent}%)" else: "{self.zoom_percent}%"
+        val slide_label = if self.slideshow_active: "Stop Slideshow" else: "Slideshow"
+        val info_label = if self.show_info: "Hide EXIF" else: "EXIF Info"
+        val idx_label = if self.has_image():
+            "{self.current_index + 1} / {self.image_count()}"
+        else:
+            "0 / 0"
+
         val toolbar = panel("img_toolbar", "Toolbar", [
             row("img_tools", [
-                button("btn_open", "Open", "image.open"),
-                button("btn_zoom_in", "Zoom In", "image.zoom.in"),
+                button("btn_prev", "< Prev", "image.prev"),
+                button("btn_next", "Next >", "image.next"),
                 button("btn_zoom_out", "Zoom Out", "image.zoom.out"),
+                button("btn_zoom_reset", "100%", "image.zoom.reset"),
+                button("btn_zoom_in", "Zoom In", "image.zoom.in"),
                 button("btn_fit", "Fit", "image.zoom.fit"),
-                button("btn_rotate", "Rotate", "image.rotate")
+                button("btn_rotate_left", "Rot L", "image.rotate.left"),
+                button("btn_rotate", "Rot R", "image.rotate.right"),
+                button("btn_flip_h", "Flip H", "image.flip.horizontal"),
+                button("btn_flip_v", "Flip V", "image.flip.vertical"),
+                button("btn_slideshow", slide_label, "image.slideshow.toggle"),
+                button("btn_info", info_label, "image.info.toggle")
             ])
         ])
 
-        val image_area = panel("img_display", "Image", [
-            text_widget("img_placeholder", "[Image Display Area]"),
-            label("img_hint", "Open an image to view it here")
-        ])
+        val image_area = with_flex(panel("img_display", "Image ({idx_label})", [
+            text_widget("img_filename", self.current_filename()),
+            text_widget("img_viewport", "[Image Canvas — {self.dimensions_label()} | {zoom_display}]"),
+            label("img_transforms", self.transform_summary())
+        ]), 3)
 
-        val status = statusbar("img_status", "No file open", "100% | --x--")
+        var content_children: [WidgetNode] = [image_area]
+        if self.show_info:
+            var exif_nodes: [WidgetNode] = []
+            if self.has_image():
+                val img = self.gallery[self.current_index]
+                exif_nodes = [
+                    text_widget("exif_file", "File: {img.filename}"),
+                    text_widget("exif_path", "Path: {img.path}"),
+                    text_widget("exif_dims", "Dimensions: {img.width}x{img.height} (View: {self.dimensions_label()})"),
+                    text_widget("exif_format", "Format: {img.format} ({img.size_kb} KB)"),
+                    text_widget("exif_camera", "Camera: {img.camera}"),
+                    text_widget("exif_date", "Date: {img.taken_date}"),
+                    text_widget("exif_color", "Color Space: {img.color_space}")
+                ]
+            else:
+                exif_nodes = [label("exif_empty", "No image selected")]
+            content_children = content_children.push(
+                with_flex(panel("img_exif_panel", "EXIF & Dimensions", exif_nodes), 1)
+            )
+
+        val slide_status = if self.slideshow_active: " | Slideshow ON" else: ""
+        val status = statusbar(
+            "img_status",
+            "{self.current_filename()} ({idx_label}){slide_status}",
+            "{zoom_display} | {self.dimensions_label()} | {self.rotation_deg} deg"
+        )
 
         val root = column("image_viewer_root", [
             toolbar,
-            image_area,
+            row("img_content_row", content_children),
             status
         ])
 
         val tree = build_tree_with_title(root, "Image Viewer", "dark")
         UISession.new(tree)
+
+pub class ImageViewer:
+    """Compatibility wrapper preserving `os.apps.image_viewer.image_viewer.ImageViewer`."""
+    inner: ImageViewerApp
+
+    static fn new() -> ImageViewer:
+        ImageViewer(inner: ImageViewerApp.new())
+
+    me handle_action(action: text):
+        self.inner.handle_action(action)
+
+    me handle_key(key: text):
+        self.inner.handle_key(key)
+
+    me build_ui() -> UISession:
+        self.inner.build_ui()
+
+fn clamp_index_i64(val64: i64, count: i32) -> i32:
+    if count <= 0 or val64 <= 0:
+        return 0
+    val max_idx = (count - 1) as i64
+    if val64 >= max_idx:
+        return count - 1
+    val64 as i32
