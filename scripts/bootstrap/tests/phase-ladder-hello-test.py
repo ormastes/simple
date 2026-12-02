@@ -36,7 +36,7 @@ def script(path, text):
     path.chmod(0o755)
 
 
-def check_case(base, production, shell, platform, case, native_program=None):
+def check_case(base, production, shell, platform, case, native_program=None, reserve_bytes=None):
     name, stdout, raw_exit, stderr, accepted = case
     root = base / (platform + "-" + name)
     root.mkdir()
@@ -61,6 +61,7 @@ if [ "$1" = --version ]; then
   exit 0
 fi
 [ "$1" = native-build ] && [ "$3" = -o ]
+printf '%s\n' "${SIMPLE_BUILD_MEMORY_RESERVE_BYTES-unset}" > "$FIXTURE_ROOT/hello-reserve.env"
 cp "$FIXTURE_ROOT/hello-program" "$4"
 chmod +x "$4"
 """)
@@ -79,6 +80,9 @@ exit "$FIXTURE_EXIT"
     (handoff / "PHASE").write_text("1\n")
     script(handoff / ("simple" + exe), "#!/bin/sh\nexit 99\n")
     env = os.environ.copy()
+    env.pop("SIMPLE_BUILD_MEMORY_RESERVE_BYTES", None)
+    if reserve_bytes is not None:
+        env["SIMPLE_BUILD_MEMORY_RESERVE_BYTES"] = reserve_bytes
     env.update(FIXTURE_ROOT=str(root), FIXTURE_EXIT=str(raw_exit),
                PHASE_LADDER_SELFHOST_THREADS="24", PHASE_LADDER_ESSENTIALS_FROM="3",
                GITHUB_OUTPUT=str(root / "github-output"))
@@ -88,6 +92,8 @@ exit "$FIXTURE_EXIT"
                             timeout=120 if native_program is not None else 30)
     (root / "runner.stdout").write_bytes(result.stdout)
     (root / "runner.stderr").write_bytes(result.stderr)
+    expected_reserve = "268435456" if reserve_bytes is None else reserve_bytes
+    assert (root / "hello-reserve.env").read_text() == expected_reserve + "\n", (name, expected_reserve)
     evidence = root / "build/ladder/evidence/hello"
     if native_program is None:
         assert (evidence / "exit-status").read_text() == str(raw_exit) + "\n", name
@@ -123,6 +129,60 @@ exit "$FIXTURE_EXIT"
     return platform + ":" + name
 
 
+def check_riscv64_cross_env(base, production, shell, name, host_phase, selfhost_threads,
+                            extra_env, expected_env):
+    root = base / ("linux-riscv64-" + name)
+    root.mkdir()
+    scripts = root / "scripts/bootstrap"
+    scripts.mkdir(parents=True)
+    shutil.copyfile(production, scripts / "phase-ladder-step.shs")
+    script(scripts / "cross-arch-bootstrap.shs", """#!/bin/sh
+set -eu
+printf '%s\n' "$@" > "$FIXTURE_ROOT/cross.argv"
+printf 'threads=%s\ntimeout=%s\nsingle=%s\ncache=%s\n' \
+  "${SIMPLE_CROSS_THREADS-unset}" "${SIMPLE_CROSS_FILE_TIMEOUT-unset}" \
+  "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY-unset}" "${SIMPLE_CACHE_MAX_BYTES-unset}" \
+  > "$FIXTURE_ROOT/cross.env"
+mkdir -p build/cross/linux-riscv64
+printf '2\n' > build/cross/linux-riscv64/PHASE
+printf '#!/bin/sh\nexit 0\n' > build/cross/linux-riscv64/simple
+chmod +x build/cross/linux-riscv64/simple
+""")
+    (root / "in").mkdir()
+    (root / "out").mkdir()
+    if host_phase > 0:
+        host_handoff = root / "in" / ("linux-x86_64-p" + str(host_phase))
+        host_handoff.mkdir(parents=True)
+        (host_handoff / "PHASE").write_text(str(host_phase) + "\n")
+        script(host_handoff / "simple", "#!/bin/sh\nexit 0\n")
+        expected_argv = ["--target", "linux-riscv64",
+                         "--compiler", "in/linux-x86_64-p" + str(host_phase) + "/simple",
+                         "--phase", str(min(host_phase + 1, 4)), "--sanity"]
+    else:
+        expected_argv = ["--target", "linux-riscv64", "--compiler", "auto", "--sanity"]
+    env = os.environ.copy()
+    for key in ("SIMPLE_CROSS_THREADS", "SIMPLE_CROSS_FILE_TIMEOUT",
+                "SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY", "SIMPLE_CACHE_MAX_BYTES"):
+        env.pop(key, None)
+    env.update(FIXTURE_ROOT=str(root),
+               PHASE_LADDER_SELFHOST_THREADS=selfhost_threads,
+               GITHUB_OUTPUT=str(root / "github-output"))
+    env.update(extra_env)
+    result = subprocess.run([shell, "scripts/bootstrap/phase-ladder-step.shs",
+                             "linux-riscv64", "in", "out", "4"], cwd=root, env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    (root / "runner.stdout").write_bytes(result.stdout)
+    (root / "runner.stderr").write_bytes(result.stderr)
+    assert result.returncode == 0, (name, result.returncode, result.stderr)
+    argv = (root / "cross.argv").read_text().splitlines()
+    assert argv == expected_argv, (name, argv, expected_argv)
+    captured_env = dict(line.split("=", 1) for line in
+                        (root / "cross.env").read_text().splitlines())
+    assert captured_env == expected_env, (name, captured_env, expected_env)
+    assert (root / "out/linux-riscv64-p2/PHASE").read_text() == "2\n", name
+    return "linux-riscv64:" + name
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jobs", type=int, default=24)
@@ -135,13 +195,34 @@ def main():
     print("evidence=" + str(base), flush=True)
     # Windows needs actual PE fixtures and native Python; never emulate that
     # authority using shell scripts. Both POSIX variants exercise this branch.
-    work = [(platform, case) for platform in ("linux-x86_64", "darwin-x86_64") for case in CASES]
+    work = [(platform, case, None) for platform in ("linux-x86_64", "darwin-x86_64") for case in CASES]
+    work.append(("linux-x86_64", ("lf-reserve-override", b"phase-ladder-2-ok\n", 0, b"", True), "536870912"))
+    riscv_work = [
+        ("rung1-default-env", 0, "1", {},
+         {"threads": "1", "timeout": "10800", "single": "1", "cache": "17179869184"}),
+        ("rung1-override-env", 0, "1",
+         {"SIMPLE_CROSS_THREADS": "3", "SIMPLE_CROSS_FILE_TIMEOUT": "3600",
+          "SIMPLE_CACHE_MAX_BYTES": "4294967296"},
+         {"threads": "3", "timeout": "3600", "single": "unset", "cache": "4294967296"}),
+        ("rung1-single-override-zero", 0, "1",
+         {"SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY": "0"},
+         {"threads": "1", "timeout": "10800", "single": "0", "cache": "17179869184"}),
+        ("rung2-host-default-env", 1, "1", {},
+         {"threads": "1", "timeout": "10800", "single": "1", "cache": "17179869184"}),
+        ("rung2-host-override-env", 1, "1",
+         {"SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY": "0", "SIMPLE_CACHE_MAX_BYTES": "8589934592"},
+         {"threads": "1", "timeout": "10800", "single": "0", "cache": "8589934592"}),
+    ]
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        futures = [pool.submit(check_case, base, production, args.shell, platform, case)
-                   for platform, case in work]
+        futures = [pool.submit(check_case, base, production, args.shell, platform, case,
+                               reserve_bytes=reserve_bytes)
+                   for platform, case, reserve_bytes in work]
+        futures += [pool.submit(check_riscv64_cross_env, base, production, args.shell,
+                                name, host_phase, selfhost_threads, extra_env, expected_env)
+                    for name, host_phase, selfhost_threads, extra_env, expected_env in riscv_work]
         for future in futures:
             print("PASS " + future.result())
-    print("PASS: 24 shell controls; no real compiler qualification")
+    print("PASS: 30 shell controls; no real compiler qualification")
 
 
 if __name__ == "__main__":

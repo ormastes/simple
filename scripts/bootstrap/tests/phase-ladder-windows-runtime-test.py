@@ -101,4 +101,16 @@ chmod +x "$output"
         captured_env = dict(line.split('=', 1) for line in
                             (handoff1/'essentials'/(name + '.env')).read_text().splitlines())
         assert captured_env == {'single': '1', 'cache': '17179869184'}, (name, captured_env)
-print('PASS: 5 seed and 15 essential argv fixtures use hosted source roots; exact seed receipts and runtime selection unchanged (fixture only)')
+    env1_override = dict(os.environ, platform='linux-aarch64', exe='', selfhost_threads='1',
+                         SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY='0',
+                         SIMPLE_CACHE_MAX_BYTES='4294967296',
+                         GITHUB_OUTPUT=(fixture/'github-output-1-override').as_posix())
+    handoff1_override = fixture/'essentials-linux-aarch64-t1-override'
+    subprocess.run(['sh', '-eu', '-c', essentials + '\nbuild_essentials "$1" "$2"',
+                    'fixture', producer.as_posix(), handoff1_override.as_posix()],
+                   cwd=fixture, env=env1_override, check=True, capture_output=True, timeout=20)
+    for name in ('simple_cli', 'simple_test_runner', 'simple_build_runner'):
+        captured_env = dict(line.split('=', 1) for line in
+                            (handoff1_override/'essentials'/(name + '.env')).read_text().splitlines())
+        assert captured_env == {'single': '0', 'cache': '4294967296'}, (name, captured_env)
+print('PASS: 5 seed and 21 essential argv/env fixtures use hosted source roots and honor caller overrides (fixture only)')
