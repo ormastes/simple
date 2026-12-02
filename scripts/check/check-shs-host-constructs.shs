@@ -1,0 +1,287 @@
+#!/bin/sh
+# Ratchet gate: inline host-specific constructs in non-bootstrap .shs scripts
+# must not grow above the frozen baseline. New scripts must use scripts/lib/host.shs.
+#
+# Usage:
+#   sh scripts/check/check-shs-host-constructs.shs [--root DIR] [--baseline FILE]
+#   sh scripts/check/check-shs-host-constructs.shs --selftest
+#   sh scripts/check/check-shs-host-constructs.shs --generate-baseline
+#
+# Verdict (last stdout line):
+#   PASS  — <n> script(s) checked, <b> baselined file(s), 0 regressed
+#   FAIL  — <n> script(s) checked, <r> regressed: ...
+#   ERROR — nothing was checked (<reason>)
+#
+# See: doc/04_architecture/infra/shs_host_abstraction_audit_2026-12-01.md
+set -u
+export LC_ALL=C
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH= cd -- "${script_dir}/../.." && pwd)
+baseline_rel="scripts/check/shs_host_constructs_baseline.tsv"
+baseline_override=""
+mode=scan
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --root arg)"; exit 2; }
+            root=$2; shift 2 ;;
+        --baseline)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --baseline arg)"; exit 2; }
+            baseline_override=$2; shift 2 ;;
+        --selftest) mode=selftest; shift ;;
+        --generate-baseline) mode=generate; shift ;;
+        *) echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+
+# Enumerate non-bootstrap .shs files under scripts/ and config/ into $2.
+list_nonbootstrap_shs() {
+    _lf_root=$1
+    _lf_out=$2
+    if [ -e "$_lf_root/.git" ] && git -C "$_lf_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        _lf_del="$_lf_out.del"
+        git -C "$_lf_root" -c core.quotePath=false ls-files -d -- scripts config > "$_lf_del" 2>/dev/null || :
+        git -C "$_lf_root" -c core.quotePath=false ls-files -c -o --exclude-standard -- scripts config 2>/dev/null |
+            awk -v delf="$_lf_del" '
+                BEGIN { while ((getline l < delf) > 0) deleted[l] = 1; close(delf) }
+                !( $0 in deleted ) && /\.shs$/ {
+                    if ($0 ~ /^scripts\/bootstrap\//) next
+                    if ($0 == "scripts/lib/host.shs") next
+                    if ($0 == "scripts/check/check-shs-host-constructs.shs") next
+                    if ($0 ~ /^\.spipe\//) next
+                    if (!seen[$0]++) print $0
+                }' | LC_ALL=C sort > "$_lf_out"
+        rm -f "$_lf_del"
+        return 0
+    fi
+    (
+        cd "$_lf_root" 2>/dev/null || exit 1
+        for _lf_d in scripts config; do
+            [ -d "$_lf_d" ] && find "$_lf_d" -type f -name '*.shs' -print
+        done
+    ) | awk '
+        {
+            sub(/^\.\//, "")
+            if ($0 ~ /^scripts\/bootstrap\//) next
+            if ($0 == "scripts/lib/host.shs") next
+            if ($0 == "scripts/check/check-shs-host-constructs.shs") next
+            if ($0 ~ /^\.spipe\//) next
+            if (!seen[$0]++) arr[++n] = $0
+        }
+        END {
+            for (i = 1; i <= n; i++) print arr[i]
+        }' > "$_lf_out"
+}
+
+# Single-pass awk scanner + baseline comparator (minimizes subprocess forks).
+# Writes summary line "<nfiles>\t<base_files>\t<reg_count>\t<imp_count>" to stdout
+# and prints regressed lines to REG_OUT (or count<TAB>path when MODE="generate").
+run_awk_scan() {
+    _as_root=$1
+    _as_files=$2
+    _as_base=$3
+    _as_reg=$4
+    _as_mode=$5
+    awk -v ROOT="$_as_root" -v BASE="$_as_base" -v REG="$_as_reg" -v MODE="$_as_mode" '
+        function count_line(s,    c) {
+            c = 0
+            if (s ~ /uname[[:space:]]+-[smp]/ || s ~ /\$\(uname\)/) c++
+            if (s ~ /(^|[^A-Za-z0-9_])(MINGW|MSYS|CYGWIN)\*/) c++
+            if (s ~ /\$\{?(MSYSTEM|OSTYPE)([^A-Za-z0-9_]|$)/) c++
+            if (s ~ /(^|[^A-Za-z0-9_.-])cygpath([^A-Za-z0-9_.-]|$)/) c++
+            if (s ~ /\/proc\/(meminfo|cpuinfo|loadavg|self|[0-9$])/) c++
+            if (s ~ /(^|[^A-Za-z0-9_.-])sysctl([^A-Za-z0-9_.-]|$)/) c++
+            if (s ~ /(^|[^A-Za-z0-9_.-])nproc([^A-Za-z0-9_.-]|$)/) c++
+            if (s ~ /(^|[^A-Za-z0-9_.-])stat[[:space:]]+-[cf]([^A-Za-z0-9_]|$)/) c++
+            if (s ~ /(^|[^A-Za-z0-9_.-])sed[[:space:]]+-i([^A-Za-z0-9_]|$)/) c++
+            if (s ~ /(^|[^A-Za-z0-9_.-])readlink[[:space:]]+-[fm]([^A-Za-z0-9_]|$)/) c++
+            if (s ~ /(^|[^A-Za-z0-9_.-])ln[[:space:]]+-[A-Za-z]*s([^A-Za-z0-9_]|$)/) c++
+            if (s ~ /(^|[^A-Za-z0-9_.-])(mklink|junction|taskkill|tasklist|pgrep|pkill)([^A-Za-z0-9_.-]|$)/) c++
+            if (s ~ /(^|[^A-Za-z0-9_.-])ps[[:space:]]+-[eo]([^A-Za-z0-9_]|$)/) c++
+            if (s ~ /(^|[^A-Za-z0-9_.-])(sha256sum|shasum[[:space:]]+-a[[:space:]]+256)([^A-Za-z0-9_.-]|$)/) c++
+            return c
+        }
+        BEGIN {
+            base_files = 0
+            if (MODE != "generate" && BASE != "") {
+                while ((getline line < BASE) > 0) {
+                    if (line ~ /^[[:space:]]*#/ || line ~ /^[[:space:]]*$/) continue
+                    split(line, f, "\t")
+                    if (f[2] != "") {
+                        base[f[2]] = f[1] + 0
+                        base_files++
+                    }
+                }
+                close(BASE)
+            }
+            nfiles = 0
+            reg_count = 0
+            imp_count = 0
+        }
+        {
+            rel = $0
+            if (rel == "") next
+            nfiles++
+            full = ROOT "/" rel
+            hits = 0
+            while ((getline line < full) > 0) {
+                if (line ~ /^[[:space:]]*#/) continue
+                hits += count_line(line)
+            }
+            close(full)
+            if (MODE == "generate") {
+                if (hits > 0) {
+                    printf "%d\t%s\n", hits, rel > REG
+                    base_files++
+                }
+            } else {
+                cur[rel] = hits
+                b = (rel in base) ? base[rel] : 0
+                if (hits > b) {
+                    reg_count++
+                    printf "%s (%d -> %d)\n", rel, b, hits > REG
+                } else if (hits < b) {
+                    imp_count++
+                }
+            }
+        }
+        END {
+            if (MODE != "generate") {
+                for (p in base) {
+                    if (!(p in cur) && base[p] > 0) imp_count++
+                }
+            }
+            printf "%d\t%d\t%d\t%d\n", nfiles, base_files, reg_count, imp_count
+        }
+    ' "$_as_files"
+}
+
+scan() {
+    _s_root=$1
+    _s_base=$2
+    if [ ! -d "$_s_root/scripts" ] && [ ! -d "$_s_root/config" ]; then
+        echo "ERROR — nothing was checked (no scripts/ or config/ under $_s_root)"
+        return 2
+    fi
+    if [ ! -f "$_s_base" ]; then
+        echo "ERROR — nothing was checked (missing baseline $_s_base)"
+        return 2
+    fi
+    _s_tmp=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; return 2; }
+    list_nonbootstrap_shs "$_s_root" "$_s_tmp/files.txt"
+    if [ ! -s "$_s_tmp/files.txt" ]; then
+        rm -rf "$_s_tmp"
+        echo "ERROR — nothing was checked (0 non-bootstrap .shs files under $_s_root)"
+        return 2
+    fi
+    : > "$_s_tmp/regressed.txt"
+    _s_summary=$(run_awk_scan "$_s_root" "$_s_tmp/files.txt" "$_s_base" "$_s_tmp/regressed.txt" scan)
+    IFS="$(printf '\t')" read -r _s_nfiles _s_bf _s_reg _s_imp <<EOF
+${_s_summary}
+EOF
+    if [ "${_s_nfiles:-0}" -eq 0 ]; then
+        rm -rf "$_s_tmp"
+        echo "ERROR — nothing was checked (0 non-bootstrap .shs files under $_s_root)"
+        return 2
+    fi
+    if [ "${_s_reg}" -gt 0 ]; then
+        _s_names=""
+        _s_shown=0
+        while IFS= read -r _s_rl && [ "${_s_shown}" -lt 10 ]; do
+            [ -n "${_s_rl}" ] || continue
+            printf '%s\n' "${_s_rl}"
+            _s_names="${_s_names:+${_s_names}; }${_s_rl}"
+            _s_shown=$((_s_shown + 1))
+        done < "$_s_tmp/regressed.txt"
+        rm -rf "$_s_tmp"
+        echo "FAIL — ${_s_nfiles} script(s) checked, ${_s_reg} regressed: ${_s_names}"
+        return 1
+    fi
+    if [ "${_s_imp}" -gt 0 ]; then
+        echo "NOTE: ${_s_imp} script(s) improved below baseline (run --generate-baseline to tighten)" >&2
+    fi
+    rm -rf "$_s_tmp"
+    echo "PASS — ${_s_nfiles} script(s) checked, ${_s_bf} baselined file(s), 0 regressed"
+    return 0
+}
+
+selftest() {
+    _st_t=$(mktemp -d) || return 1
+    mkdir -p "$_st_t/fx1/scripts/bootstrap" "$_st_t/fx2/scripts/one" "$_st_t/fx5/scripts/one" "$_st_t/fx5/scripts/two" "$_st_t/empty"
+    printf '#!/bin/sh\necho ok\n' > "$_st_t/fx1/scripts/a.shs"
+    printf '#!/bin/sh\nuname -s\n' > "$_st_t/fx1/scripts/bootstrap/boot.shs"
+    printf '#!/bin/sh\nuname -s\n' > "$_st_t/fx2/scripts/one/b.shs"
+    printf '#!/bin/sh\nuname -s\n' > "$_st_t/fx5/scripts/one/b.shs"
+    printf '#!/bin/sh\nuname -s\n' > "$_st_t/fx5/scripts/two/c.shs"
+
+    : > "$_st_t/base_empty.tsv"
+    printf '1\tscripts/one/b.shs\n' > "$_st_t/base_one.tsv"
+    printf '2\tscripts/two/c.shs\n1\tscripts/one/b.shs\n' > "$_st_t/base_two.tsv"
+    printf 'scripts/one/b.shs\n' > "$_st_t/fx2_files.txt"
+    printf 'scripts/one/b.shs\nscripts/two/c.shs\n' > "$_st_t/fx5_files.txt"
+
+    _st_tab=$(printf '\t')
+    _st_ok=1
+    # 1. Clean + bootstrap excluded passes against empty baseline (exercises list_nonbootstrap_shs)
+    list_nonbootstrap_shs "$_st_t/fx1" "$_st_t/fx1_files.txt"
+    _st_s=$(run_awk_scan "$_st_t/fx1" "$_st_t/fx1_files.txt" "$_st_t/base_empty.tsv" "$_st_t/r1.txt" scan)
+    case "$_st_s" in "1${_st_tab}0${_st_tab}0${_st_tab}0") ;; *) echo "selftest 1 failed: $_st_s" >&2; _st_ok=0 ;; esac
+
+    # 2. End-to-end scan: new file with inline host construct fails (rc 1)
+    scan "$_st_t/fx2" "$_st_t/base_empty.tsv" >/dev/null 2>&1; [ $? -eq 1 ] || { echo "selftest 2 failed" >&2; _st_ok=0; }
+
+    # 3. Baselined file at exact count passes (0 regressed)
+    _st_s=$(run_awk_scan "$_st_t/fx2" "$_st_t/fx2_files.txt" "$_st_t/base_one.tsv" "$_st_t/r3.txt" scan)
+    case "$_st_s" in "1${_st_tab}1${_st_tab}0${_st_tab}0") ;; *) echo "selftest 3 failed: $_st_s" >&2; _st_ok=0 ;; esac
+
+    # 4. Baselined file grown above baseline fails (1 regressed)
+    printf '#!/bin/sh\nuname -s\nuname -m\n' > "$_st_t/fx2/scripts/one/b.shs"
+    _st_s=$(run_awk_scan "$_st_t/fx2" "$_st_t/fx2_files.txt" "$_st_t/base_one.tsv" "$_st_t/r4.txt" scan)
+    case "$_st_s" in "1${_st_tab}1${_st_tab}1${_st_tab}0") ;; *) echo "selftest 4 failed: $_st_s" >&2; _st_ok=0 ;; esac
+
+    # 5. Shrunk file below baseline passes (0 regressed, 1 improved)
+    _st_s=$(run_awk_scan "$_st_t/fx5" "$_st_t/fx5_files.txt" "$_st_t/base_two.tsv" "$_st_t/r5.txt" scan)
+    case "$_st_s" in "2${_st_tab}2${_st_tab}0${_st_tab}1") ;; *) echo "selftest 5 failed: $_st_s" >&2; _st_ok=0 ;; esac
+
+    # 6. End-to-end scan: empty tree errors (rc 2)
+    scan "$_st_t/empty" "$_st_t/base_empty.tsv" >/dev/null 2>&1; [ $? -eq 2 ] || { echo "selftest 6 failed" >&2; _st_ok=0; }
+
+    rm -rf "$_st_t"
+    [ "$_st_ok" -eq 1 ]
+}
+
+if ! selftest; then
+    echo "ERROR — nothing was checked (selftest failed)"
+    exit 2
+fi
+
+if [ "$mode" = selftest ]; then
+    echo "PASS — selftest 6 fixture(s) checked"
+    exit 0
+fi
+
+baseline_path=${baseline_override:-$root/$baseline_rel}
+
+if [ "$mode" = generate ]; then
+    _g_tmp=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
+    list_nonbootstrap_shs "$root" "$_g_tmp/files.txt"
+    : > "$_g_tmp/rows.tsv"
+    _g_summary=$(run_awk_scan "$root" "$_g_tmp/files.txt" "" "$_g_tmp/rows.tsv" generate)
+    IFS="$(printf '\t')" read -r _g_nfiles _g_bf _g_r _g_i <<EOF
+${_g_summary}
+EOF
+    {
+        echo "# Non-bootstrap .shs inline host-construct ratchet baseline (<count>	<path>)."
+        echo "# Generated by: sh scripts/check/check-shs-host-constructs.shs --generate-baseline"
+        echo "# Counts must only shrink as scripts migrate to scripts/lib/host.shs."
+        cat "$_g_tmp/rows.tsv"
+    } > "$baseline_path"
+    rm -rf "$_g_tmp"
+    echo "PASS — baseline written: $baseline_path (${_g_bf} file(s), ${_g_nfiles} scanned)"
+    exit 0
+fi
+
+scan "$root" "$baseline_path"
+exit $?
