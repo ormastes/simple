@@ -15,6 +15,8 @@
 set -eu
 
 hl_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+hl_root=$(CDPATH= cd -- "$hl_dir/../.." && pwd)
+. "$hl_root/scripts/lib/host.shs"
 hl_mode=${1:-}
 case "$hl_mode" in
   ''|--env) ;;
@@ -22,8 +24,7 @@ case "$hl_mode" in
 esac
 
 hl_cpus() {
-  hl_raw=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null ||
-    sysctl -n hw.ncpu 2>/dev/null || printf '1')
+  hl_raw=$(host_ncpu 2>/dev/null) || [ -n "$hl_raw" ] || hl_raw=1
   case "$hl_raw" in ''|*[!0-9]*|0) hl_raw=1 ;; esac
   printf '%s' "$hl_raw"
 }
@@ -58,27 +59,35 @@ hl_effective_cpus() {
 
 # Physical RAM in MiB; 0 when unknown.
 hl_mem_mib() {
-  hl_memfile=${SIMPLE_HOST_LIMITS_MEMINFO_PATH:-/proc/meminfo}
-  if [ -r "$hl_memfile" ]; then
-    awk '/^MemTotal:/ { printf "%d", $2 / 1024; found = 1 } END { if (!found) printf "0" }' "$hl_memfile"
+  if [ -n "${SIMPLE_HOST_LIMITS_MEMINFO_PATH:-}" ]; then
+    if [ -r "$SIMPLE_HOST_LIMITS_MEMINFO_PATH" ]; then
+      awk '/^MemTotal:/ { printf "%d", $2 / 1024; found = 1 } END { if (!found) printf "0" }' "$SIMPLE_HOST_LIMITS_MEMINFO_PATH"
+      return 0
+    fi
+    printf '0'
     return 0
   fi
-  hl_b=$(sysctl -n hw.memsize 2>/dev/null || sysctl -n hw.physmem 2>/dev/null || printf '0')
-  case "$hl_b" in *[!0-9]*|'') hl_b=0 ;; esac
-  printf '%s' $((hl_b / 1048576))
+  hl_raw=$(host_mem_total 2>/dev/null) || [ -n "$hl_raw" ] || hl_raw=0
+  case "$hl_raw" in ''|*[!0-9]*) hl_raw=0 ;; esac
+  printf '%s' "$hl_raw"
 }
 
 hl_mem_avail_mib() {
-  hl_memfile=${SIMPLE_HOST_LIMITS_MEMINFO_PATH:-/proc/meminfo}
-  if [ -r "$hl_memfile" ]; then
-    awk '
-      /^MemAvailable:/ { a = int($2 / 1024); got_a = 1 }
-      /^MemFree:/ { f = int($2 / 1024); got_f = 1 }
-      END { if (got_a) printf "%d", a; else if (got_f) printf "%d", f; else printf "0" }
-    ' "$hl_memfile"
+  if [ -n "${SIMPLE_HOST_LIMITS_MEMINFO_PATH:-}" ]; then
+    if [ -r "$SIMPLE_HOST_LIMITS_MEMINFO_PATH" ]; then
+      awk '
+        /^MemAvailable:/ { a = int($2 / 1024); got_a = 1 }
+        /^MemFree:/ { f = int($2 / 1024); got_f = 1 }
+        END { if (got_a) printf "%d", a; else if (got_f) printf "%d", f; else printf "0" }
+      ' "$SIMPLE_HOST_LIMITS_MEMINFO_PATH"
+      return 0
+    fi
+    printf '0'
     return 0
   fi
-  printf '0'
+  hl_raw=$(host_mem_free 2>/dev/null) || [ -n "$hl_raw" ] || hl_raw=0
+  case "$hl_raw" in ''|*[!0-9]*) hl_raw=0 ;; esac
+  printf '%s' "$hl_raw"
 }
 
 # Tightest live cgroup spare MiB (-1 when uncapped / unknown).

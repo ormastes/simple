@@ -64,16 +64,17 @@ fail_error() {
     exit 2
 }
 
-case "$(uname -s 2>/dev/null || echo unknown)" in
-    MINGW*|MSYS*|CYGWIN*) ;;
+repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+. "$repo_root/scripts/lib/host.shs"
+
+case "$(host_os 2>/dev/null || echo unknown)" in
+    windows) ;;
     *) fail_error "not a Windows host; Defender exclusions only apply on Windows" ;;
 esac
 command -v powershell.exe >/dev/null 2>&1 ||
     fail_error "powershell.exe not found; it ships with Windows — check that System32\\WindowsPowerShell\\v1.0 is on PATH"
-command -v cygpath >/dev/null 2>&1 ||
+host_path_native "$repo_root" w >/dev/null 2>&1 ||
     fail_error "cygpath not found; run this from Git Bash or MSYS2"
-
-repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 
 # Single-quote a value for PowerShell (a literal ' is doubled).
 ps_quote() {
@@ -91,7 +92,9 @@ STORAGE_ROOTS_REPO_ROOT=$repo_root
 storage_roots_init >/dev/null 2>&1 ||
     fail_error "storage roots unavailable; cannot tell where the build writes"
 bootstrap_root="$SIMPLE_WORKTREE_STORAGE_ROOT/build/bootstrap"
-platform="$(uname -m 2>/dev/null || echo x86_64)-pc-windows-msvc"
+_wde_arch=$(host_arch 2>/dev/null || :)
+[ -n "$_wde_arch" ] || _wde_arch=x86_64
+platform="${_wde_arch}-pc-windows-msvc"
 
 # Exclusion set: generated output only. Paths are included even when absent,
 # so a fresh clone's first bootstrap is already fast.
@@ -116,7 +119,7 @@ for abs in \
     "$repo_root/src/compiler_rust/target" \
     ${temp_deploy_root:+"$temp_deploy_root"} \
     "$repo_root/bin/release"; do
-    win_path=$(cygpath -w "$abs")
+    win_path=$(host_path_native "$abs" w)
     ps_paths="${ps_paths:+$ps_paths,}$(ps_quote "$win_path")"
     path_count=$((path_count + 1))
     [ "$action" = list ] && echo "path     $win_path"
@@ -162,7 +165,7 @@ dev_tool_paths() {
             shim="${p%.exe}.shim"
             [ -f "$shim" ] &&
                 sed -n 's/^path *= *"\{0,1\}\([^"]*\)"\{0,1\}[[:space:]]*$/\1/p' "$shim" |
-                head -n 1 | while IFS= read -r real; do cygpath -u "$real"; done
+                head -n 1 | while IFS= read -r real; do host_path_posix "$real"; done
             # A missing .shim leaves the && list returning 1 as the loop body's
             # last status; under `set -e` that would abandon the resolver.
             :
@@ -172,7 +175,7 @@ dev_tool_paths() {
     # toolchain it really runs is invisible to `which`. Resolve them directly.
     for llvm_root in "${SIMPLE_LLVM_WIN_ROOT_23:-}" "${LLVM_SYS_231_PREFIX:-}"; do
         [ -n "$llvm_root" ] || continue
-        llvm_bin="$(cygpath -u "$llvm_root")/bin"
+        llvm_bin="$(host_path_posix "$llvm_root")/bin"
         for t in clang clang-cl clang++ lld-link ld.lld llvm-ar llvm-lib llvm-nm llvm-objcopy; do
             [ -f "$llvm_bin/$t.exe" ] && printf '%s\n' "$llvm_bin/$t.exe"
         done
@@ -180,13 +183,15 @@ dev_tool_paths() {
     if command -v rustup >/dev/null 2>&1; then
         for t in cargo rustc; do
             rustup which "$t" 2>/dev/null | tr -d '\r' |
-                while IFS= read -r real; do cygpath -u "$real"; done
+                while IFS= read -r real; do host_path_posix "$real"; done
         done
     fi
     if command -v npm >/dev/null 2>&1; then
-        npm_root=$(npm root -g 2>/dev/null | tr -d '\r') &&
-            [ -d "$(cygpath -u "$npm_root")/@openai/codex" ] &&
-            find "$(cygpath -u "$npm_root")/@openai/codex" -maxdepth 8 -iname 'codex*.exe' 2>/dev/null
+        npm_root=$(npm root -g 2>/dev/null | tr -d '\r') && {
+            _npm_root_posix=$(host_path_posix "$npm_root")
+            [ -d "$_npm_root_posix/@openai/codex" ] &&
+            find "$_npm_root_posix/@openai/codex" -maxdepth 8 -iname 'codex*.exe' 2>/dev/null
+        }
     fi
     return 0
 }
@@ -214,7 +219,7 @@ ps_procs=""
 proc_count=0
 while IFS= read -r exe; do
     [ -n "$exe" ] || continue
-    win_exe=$(cygpath -w "$exe")
+    win_exe=$(host_path_native "$exe" w)
     # /bin and /usr/bin name the same file under MSYS; de-duplicate on the
     # Windows path, which is what Defender stores.
     case ",$ps_procs," in *",$(ps_quote "$win_exe"),"*) continue ;; esac
@@ -234,8 +239,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 ps1="$tmp/defender.ps1"
 result="$tmp/result.txt"
-ps1_w=$(cygpath -w "$ps1")
-result_w=$(cygpath -w "$result")
+ps1_w=$(host_path_native "$ps1" w)
+result_w=$(host_path_native "$result" w)
 
 if [ "$action" = add ]; then
     ps_verb=Add-MpPreference
