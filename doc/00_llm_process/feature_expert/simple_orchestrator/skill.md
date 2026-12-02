@@ -834,3 +834,23 @@ remote enrollment, operator key-policy enrollment, agent workspace close) has an
   manager check refuses a `SIMPLE_*` entry in the unit's `Environment`. Trap: `retained_directory_open_trusted_v1`
   refuses a group-writable final directory (`SCVDB_DIR_FINAL_UNTRUSTED`), so a umask-0002 `mkdir` needs `chmod 755`.
   Trap: `INVOCATION_ID` is set under `systemd-run --scope` too; it does not identify the installed unit.
+
+## Validation reply vs cleanup owners (owner decision 2026-12-03, "Split cleanup out")
+
+- `OrchestratorValidationReplyV1` (`src/app/orchestrator/validation.spl`) is the wire reply only: `exit_code`,
+  `output`. It must never name a cleanup-owner type again; `validation_reply_closure_v1_spec` pins its fields
+  and imports.
+- Owners travel in `OrchestratorOwnedReplyV1` (`src/app/orchestrator/owned_reply_v1.spl`): same flat
+  `exit_code`/`output` plus the 13 process-local owner fields. Every writer that can retain an owner, the
+  dispatcher `orchestrator_command_v1`, `orchestrator_reply_cleanup_v2`, the gateway dispatch and the caret
+  `cs_orchestrator`/remote-pane readers use it. Light commands keep returning the validation reply and the
+  dispatcher lifts them with `orchestrator_owned_reply_v1` (no owners, so nothing can be dropped).
+- The host identity family (`host_identity_command_v1`, `host_identity_profile_v1`) returns
+  `HostIdentityReplyV1` (leaf `host_identity_reply_v1.spl`: `exit_code`, `output`, `host_identity_cleanup`) and is lifted with
+  `orchestrator_owned_host_identity_reply_v1`. Do not make those modules import `owned_reply_v1`: that file
+  imports the host-service-domain, SMUX-recovery and controller-dispatch owners (~600 modules each), and
+  P4 pays ~20 MB per module.
+- Trap: do not rely on the seed to reject an owner-field read on the wrong struct type (it is lax about
+  imports and visibility). After touching these types, grep each owner field name and check the receiver by hand.
+- Static closure: `host_identity_v1_spec` 753 -> 152, `host_identity_profile_v1_spec` 759 -> 160.
+  Record: `doc/08_tracking/bug/orchestrator_spec_closure_18gb_2026-12-03.md`.
