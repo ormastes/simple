@@ -1,0 +1,69 @@
+# Real-file capture host-I/O adapter (E8 lane, evidence manifest v1).
+#
+# Host-tier companion to `std.common.spec.evidence.format.file_capture`.
+# Reads a REAL file's contents from disk via the repo's real file-I/O facade
+# (`std.nogc_sync_mut.io_runtime`: `file_exists`, `file_size`, `file_read`)
+# against an actual path on the actual filesystem, and hashes the actual
+# bytes read with `std.common.crypto.sha256.{sha256_text}`. Nothing here is
+# a constructed string literal standing in for a file — a reader should come
+# away convinced `path`/`exists`/`size_bytes`/`sha256` all describe a file
+# that really existed (or really didn't) on disk during this run.
+#
+# Design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+# Research: doc/01_research/infra/sspec/modern_sspec_typed_evidence_research_2026-08-08.md
+#
+# A nonexistent path is captured as a real FAILURE (`exists: false`, zero
+# size, empty hash) — never silently normalized to "empty but valid file".
+# `size_bytes` and `sha256` are recomputed from the actual bytes read on
+# every call, never memoized or hard-coded, so two different files written to
+# the same path across two captures produce two different hashes.
+
+use std.common.spec.evidence.model.{
+    CanonicalEvidence, canonical_evidence_parse_error
+}
+use std.common.spec.evidence.format.file_capture.{FileCapture}
+use std.common.spec.evidence.format.json_document.{json_to_evidence}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io_runtime.{file_exists, file_size, file_read}
+
+# Reads `path` for real via the repo's file-I/O facade. A path that does not
+# exist is captured with `exists: false`, `size_bytes: 0`, `sha256: ""`,
+# `raw_text: ""` — a real absence, never coerced into a fake empty-but-valid
+# file. A path that exists gets its real size and real content read, and a
+# sha256 recomputed from those real bytes every time this is called.
+pub fn capture_file(path: text) -> FileCapture:
+    if not file_exists(path):
+        return FileCapture(
+            path: path,
+            exists: false,
+            size_bytes: 0,
+            sha256: "",
+            raw_text: ""
+        )
+    val raw_text = file_read(path)
+    val size_bytes = file_size(path)
+    val digest = sha256_text(raw_text)
+    FileCapture(
+        path: path,
+        exists: true,
+        size_bytes: size_bytes,
+        sha256: digest,
+        raw_text: raw_text
+    )
+
+# ---------------------------------------------------------------------------
+# Real file -> JSON evidence
+# ---------------------------------------------------------------------------
+
+# Reads a REAL file from disk and pipes its actual bytes through
+# `json_document.json_to_evidence`, so a JSON-Pointer oracle asserts against
+# a real file's real parsed structure, not a string literal typed into a
+# spec. A nonexistent path is a parse error (there is no document to parse),
+# and malformed JSON content flows through to `json_document`'s own
+# fail-closed parse-error path unchanged — this adapter never partially
+# constructs a node set from bytes it could not fully parse.
+pub fn file_json_to_evidence(path: text, profile_id: text) -> CanonicalEvidence:
+    if not file_exists(path):
+        return canonical_evidence_parse_error("file_capture.json", profile_id, "file does not exist: " + path)
+    val raw_text = file_read(path)
+    json_to_evidence(raw_text, profile_id)
