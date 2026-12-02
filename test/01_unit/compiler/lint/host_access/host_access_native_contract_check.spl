@@ -1,0 +1,247 @@
+# Native Contract Check for Simple Host Access through SoSIX and HAL
+# Compiled and executed via simple-bootstrap native-build in scripts/check/host_access/.
+
+use compiler.common.host_access.policy.{
+    HostAccessRequest, HostAccessPolicy,
+    classify_native_origin, parse_host_access_policy_sdn,
+    narrow_host_access_policy, evaluate_host_access_grant,
+    default_host_access_policy, host_access_site_fingerprint
+}
+use compiler.semantics.lint.host_access.checker.{
+    check_host_access, check_host_access_default, format_host_access_finding
+}
+use compiler.semantics.lint.raw_rt_access.{
+    check_raw_rt_access, check_raw_rt_access_with_allowlist,
+    raw_rt_provider_allowlist_allows
+}
+use compiler.tools.verify.host_access.analytic.{
+    CallGraphEdge, StartupTransitionStep, NativeImportRecord,
+    AnalyticHostAccessReport,
+    analyze_host_access_graph, verify_startup_transitions,
+    normalize_native_import_symbol, inspect_native_imports,
+    compute_analytic_cache_key, compare_host_access_fingerprints,
+    format_analytic_report_sdn
+}
+use std.nogc_sync_mut.sffi.cli_args.{cli_read_file, cli_exit}
+
+fn require_eq_text(actual: text, expected: text, label: text) -> i64:
+    if actual != expected:
+        print "FAIL [{label}]: expected `{expected}`, got `{actual}`"
+        cli_exit(1)
+    1
+
+fn require_eq_i64(actual: i64, expected: i64, label: text) -> i64:
+    if actual != expected:
+        print "FAIL [{label}]: expected {expected}, got {actual}"
+        cli_exit(1)
+    1
+
+fn require_true(ok: bool, label: text) -> i64:
+    if not ok:
+        print "FAIL [{label}]: expected true"
+        cli_exit(1)
+    1
+
+fn _strip_quotes(s: text) -> text:
+    val t = s.trim()
+    if t.len() >= 2 and t.starts_with("\"") and t.ends_with("\""):
+        return t.substring(1, t.len() - 1)
+    t
+
+fn _split_csv(line: text) -> [text]:
+    var fields: [text] = []
+    var current = ""
+    var in_quotes = false
+    var i = 0
+    while i < line.len():
+        val ch = line.substring(i, i + 1)
+        if ch == "\"":
+            in_quotes = not in_quotes
+            current = current + ch
+        elif ch == "," and not in_quotes:
+            fields.push(_strip_quotes(current))
+            current = ""
+        else:
+            current = current + ch
+        i = i + 1
+    fields.push(_strip_quotes(current))
+    fields
+
+fn main() -> i64:
+    var passed: i64 = 0
+    val ob = "{"
+    val cb = "}"
+
+    # 1. Verify @host_access decorator is registered in decorator_check.spl
+    val decorator_src = cli_read_file("src/compiler/10.frontend/core/decorator_check.spl")
+    passed = passed + require_true(decorator_src.contains("\"host_access\""), "decorator_check_host_access")
+
+    # 2. Verify reviewed SDN policy file parses and matches default policy grant count
+    val sdn_text = cli_read_file("config/policy/host_access_policy.sdn")
+    passed = passed + require_true(sdn_text.len() > 100, "sdn_policy_readable")
+    val parsed_policy = parse_host_access_policy_sdn(sdn_text)
+    val default_policy = default_host_access_policy()
+    passed = passed + require_eq_i64(parsed_policy.grants.len(), default_policy.grants.len(), "sdn_grants_match_default")
+    passed = passed + require_eq_i64(parsed_policy.replacements.len(), default_policy.replacements.len(), "sdn_replacements_match_default")
+    passed = passed + require_eq_i64(parsed_policy.forbidden_public_types.len(), default_policy.forbidden_public_types.len(), "sdn_forbidden_types_match_default")
+
+    # 3. Verify all 13 shared golden decision vectors
+    val golden_text = cli_read_file("src/verification/host_access/golden/host_access_golden_vectors.sdn")
+    passed = passed + require_true(golden_text.len() > 100, "golden_vectors_readable")
+    var golden_count: i64 = 0
+    for raw_line in golden_text.split("\n"):
+        val t = raw_line.trim()
+        if t == "" or t.starts_with("#") or t.starts_with("golden_vectors "):
+            continue
+        val cols = _split_csv(t)
+        if cols.len() >= 12:
+            val req = HostAccessRequest(
+                module_binding: cols[1],
+                symbol: cols[2],
+                origin_kind: cols[3],
+                execution_domain: cols[4],
+                target: cols[5],
+                phase: cols[6],
+                entry: cols[7],
+                declared_tag_id: cols[8],
+                today_iso: cols[9]
+            )
+            val dec = evaluate_host_access_grant(parsed_policy, req)
+            passed = passed + require_eq_text(dec.status, cols[10], "golden_status_" + cols[0])
+            passed = passed + require_eq_text(dec.rule_id, cols[11], "golden_rule_" + cols[0])
+            golden_count = golden_count + 1
+    passed = passed + require_eq_i64(golden_count, 13, "golden_vector_total_13")
+
+    # 4. Pure local rt_example passes vs aliased neutral foreign binding fails
+    val slice_portable = "use std.nogc_async_mut.sosix.posix." + ob + "sosix_posix_open" + cb + "\nuse std.nogc_async_mut.sffi.fs." + ob + "rt_file_open as load_cfg" + cb + "\nfn rt_example(x: i64) -> i64: x + 1\nfn run_cfg(p: text) -> i32:\n    val _ = rt_example(7)\n    load_cfg(p, 0)\n"
+    val portable_findings = check_host_access_default(slice_portable, "src/app/cfg/loader.spl")
+    passed = passed + require_true(portable_findings.len() >= 1, "portable_alias_rejected")
+    passed = passed + require_eq_text(portable_findings[0].code, "HOST-ACCESS-001", "portable_alias_code")
+    passed = passed + require_eq_text(portable_findings[0].resolved_target, "rt_file_open", "portable_alias_resolved_target")
+    passed = passed + require_eq_text(portable_findings[0].replacement, "sosix_posix_open", "portable_alias_replacement")
+    passed = passed + require_true(portable_findings[0].safe_autofix, "portable_alias_safe_autofix")
+    passed = passed + require_true(format_host_access_finding(portable_findings[0]).contains("rt_file_open"), "formatted_diagnostic_mentions_target")
+
+    # 5. Approved SoSIX provider and approved early loader mapping pass with 0 findings
+    val sosix_provider_src = "extern fn rt_file_open(path: text, mode: i32) -> i32\npub fn sosix_posix_open(path: text, mode: i32) -> i32:\n    rt_file_open(path, mode)\n"
+    passed = passed + require_eq_i64(check_host_access(
+        sosix_provider_src, "src/lib/nogc_async_mut/sosix/posix.spl", parsed_policy,
+        "target_runtime", "x86_64-linux-gnu", "runtime", "sosix_posix_open", "2026-12-02"
+    ).len(), 0, "sosix_provider_approved")
+
+    val loader_src = "@host_access(\"startup.linux.map_image\")\nextern fn rt_mmap_raw(addr: i64, len: i64, prot: i64, flags: i64, fd: i64, off: i64) -> i64\n"
+    passed = passed + require_eq_i64(check_host_access(
+        loader_src, "src/compiler/99.loader/smf_mmap_native.spl", parsed_policy,
+        "target_runtime", "x86_64-linux-gnu", "pre_runtime", "native_image_entry", "2026-12-02"
+    ).len(), 0, "early_loader_approved")
+
+    # 6. HAL direct MMIO & inline asm rejected in portable code, approved in HAL provider
+    val hal_bad_src = "extern fn rt_mmio_read_u32(addr: u64) -> u32\nfn poke():\n    asm!(\"out dx, al\")\n    rt_mmio_read_u32(4096)\n"
+    val hal_bad = check_host_access(hal_bad_src, "src/app/hal_bad.spl", parsed_policy, "target_runtime", "baremetal", "runtime", "poke", "2026-12-02")
+    passed = passed + require_true(hal_bad.len() >= 2, "hal_bad_rejected")
+    passed = passed + require_eq_text(hal_bad[0].code, "HOST-ACCESS-002", "hal_bad_code")
+
+    val hal_ok_src = "extern fn rt_mmio_read_u32(addr: u64) -> u32\npub fn mmio_read_u32(addr: u64) -> u32:\n    rt_mmio_read_u32(addr)\n"
+    passed = passed + require_eq_i64(check_host_access(
+        hal_ok_src, "src/lib/nogc_async_mut_noalloc/baremetal/mmio.spl", parsed_policy,
+        "target_runtime", "baremetal", "runtime", "mmio_read_u32", "2026-12-02"
+    ).len(), 0, "hal_provider_approved")
+
+    # 7. Public raw-handle leak and expired waiver
+    val raw_leak = check_host_access_default("pub fn get_fd() -> RawFd:\n    0\n", "src/lib/portable/api.spl")
+    passed = passed + require_eq_i64(raw_leak.len(), 1, "raw_handle_leak_count")
+    passed = passed + require_eq_text(raw_leak[0].code, "HOST-ACCESS-008", "raw_handle_leak_code")
+
+    val waiver_sdn = "host_access_grants |id, owner, role, binding, execution_domain, target, phase, operation, native_bindings, permitted_entry, lifetime, reason, evidence, expires_on|\n    waiver.old.fs, \"owner\", \"waiver\", \"src/app/old.spl\", \"target_runtime\", \"*\", \"runtime\", \"fs.open\", \"rt_file_open\", \"main\", \"waiver\", \"debt\", \"issue-1\", \"2026-11-01\"\n"
+    val waiver_pol = parse_host_access_policy_sdn(waiver_sdn)
+    val expired_res = check_host_access("@host_access(\"waiver.old.fs\")\nextern fn rt_file_open(p: text, m: i32) -> i32\n", "src/app/old.spl", waiver_pol, "target_runtime", "x86_64-linux-gnu", "runtime", "main", "2026-12-02")
+    passed = passed + require_eq_i64(expired_res.len(), 1, "expired_waiver_count")
+    passed = passed + require_eq_text(expired_res[0].code, "HOST-ACCESS-007", "expired_waiver_code")
+
+    # 8. Child narrowing cannot widen authority
+    val wide_child_sdn = "host_access_grants |id, owner, role, binding, execution_domain, target, phase, operation, native_bindings, permitted_entry, lifetime, reason, evidence, expires_on|\n    startup.linux.map_image, \"runtime-loader\", \"startup_adapter\", \"src/compiler/99.loader/smf_mmap_native.spl\", \"target_runtime\", \"*\", \"pre_runtime\", \"vm.map_initial_image\", \"rt_mmap_raw;rt_evil_extra\", \"native_image_entry\", \"architectural\", \"widen\", \"none\", \"\"\n    invented.grant, \"x\", \"startup_adapter\", \"src/app/x.spl\", \"target_runtime\", \"*\", \"runtime\", \"fs\", \"rt_file_open\", \"main\", \"architectural\", \"widen\", \"none\", \"\"\n"
+    val narrowed = narrow_host_access_policy(parsed_policy, parse_host_access_policy_sdn(wide_child_sdn))
+    passed = passed + require_eq_i64(narrowed.grants.len(), 0, "widening_target_rejected")
+
+    # 9. Analytic graph, startup transitions, ABI normalization, cache invalidation, fingerprint diff
+    val graph_res = analyze_host_access_graph([
+        CallGraphEdge(caller_module: "src/app/a.spl", caller_fn: "main", callee_symbol: "sosix_posix_open", edge_kind: "call", target_known: true, is_public_provider_boundary: true, declared_tag_id: ""),
+        CallGraphEdge(caller_module: "src/app/a.spl", caller_fn: "main", callee_symbol: "dyn_cb", edge_kind: "fn_ptr", target_known: false, is_public_provider_boundary: false, declared_tag_id: ""),
+        CallGraphEdge(caller_module: "src/app/a.spl", caller_fn: "main", callee_symbol: "rt_file_open", edge_kind: "call", target_known: true, is_public_provider_boundary: false, declared_tag_id: ""),
+        CallGraphEdge(caller_module: "src/app/a.spl", caller_fn: "main", callee_symbol: "rt_file_open", edge_kind: "call", target_known: true, is_public_provider_boundary: false, declared_tag_id: "")
+    ], parsed_policy, "target_runtime", "x86_64-linux-gnu", "runtime", "2026-12-02")
+    passed = passed + require_true(not graph_res.passed, "graph_detects_violations")
+    passed = passed + require_eq_i64(graph_res.findings.len(), 2, "graph_groups_duplicate_edges")
+    passed = passed + require_eq_i64(graph_res.grouped_count, 1, "graph_grouped_count_1")
+
+    passed = passed + require_true(not verify_startup_transitions([
+        StartupTransitionStep(actor_role: "pure_launch_plan", state_before: "entry", action: "io", state_after: "entry", operation: "rt_file_open")
+    ]).passed, "startup_rejects_pure_plan_io")
+    passed = passed + require_true(not verify_startup_transitions([
+        StartupTransitionStep(actor_role: "startup_adapter", state_before: "mapping", action: "map_image", state_after: "ready", operation: "rt_mmap_raw"),
+        StartupTransitionStep(actor_role: "startup_adapter", state_before: "ready", action: "handoff", state_after: "post_handoff", operation: "enter"),
+        StartupTransitionStep(actor_role: "normal_entry", state_before: "post_handoff", action: "map_image", state_after: "mapping", operation: "rt_mmap_raw")
+    ]).passed, "startup_rejects_post_handoff_map")
+    passed = passed + require_true(not verify_startup_transitions([
+        StartupTransitionStep(actor_role: "prefetcher", state_before: "prefetch", action: "prefetch", state_after: "executing", operation: "exec_image")
+    ]).passed, "startup_rejects_prefetch_exec")
+    passed = passed + require_true(verify_startup_transitions([
+        StartupTransitionStep(actor_role: "pure_launch_plan", state_before: "entry", action: "plan", state_after: "prefetch", operation: "plan"),
+        StartupTransitionStep(actor_role: "prefetcher", state_before: "prefetch", action: "prefetch", state_after: "mapping", operation: "warm"),
+        StartupTransitionStep(actor_role: "startup_adapter", state_before: "mapping", action: "fail", state_after: "failure", operation: "retry"),
+        StartupTransitionStep(actor_role: "startup_adapter", state_before: "failure", action: "map_image", state_after: "ready", operation: "rt_mmap_raw"),
+        StartupTransitionStep(actor_role: "startup_adapter", state_before: "ready", action: "handoff", state_after: "post_handoff", operation: "enter")
+    ]).passed, "startup_allows_valid_retry")
+
+    passed = passed + require_eq_text(normalize_native_import_symbol("windows-msvc", "__imp_CreateFileW"), "CreateFileW", "abi_msvc")
+    passed = passed + require_eq_text(normalize_native_import_symbol("windows-gnu", "_CreateFileW@28"), "CreateFileW", "abi_mingw")
+    passed = passed + require_eq_text(normalize_native_import_symbol("aarch64-apple-darwin", "_mmap"), "mmap", "abi_darwin")
+    passed = passed + require_eq_text(normalize_native_import_symbol("x86_64-linux-gnu", "mmap@GLIBC_2.2.5"), "mmap", "abi_elf")
+    passed = passed + require_eq_text(normalize_native_import_symbol("wasm32-wasi", "wasi_snapshot_preview1:path_open"), "path_open", "abi_wasm")
+
+    val nat = inspect_native_imports([
+        NativeImportRecord(artifact_kind: "pe", target_abi: "windows-msvc", raw_symbol: "__imp_CreateFileW", module_owner: "src/app/win.spl", is_opaque_archive: false, has_inline_asm_or_mmio: false, has_origin_trust_evidence: false),
+        NativeImportRecord(artifact_kind: "archive", target_abi: "x86_64-linux-gnu", raw_symbol: "libopaque.a", module_owner: "src/app/ext.spl", is_opaque_archive: true, has_inline_asm_or_mmio: false, has_origin_trust_evidence: false)
+    ], parsed_policy, "x86_64-linux-gnu", "runtime", "2026-12-02")
+    passed = passed + require_eq_text(nat.policy_compliance, "NonCompliant", "native_noncompliant")
+    passed = passed + require_eq_text(nat.inventory_coverage, "Incomplete", "native_incomplete")
+
+    val ck_a = compute_analytic_cache_key("s1", "d1", "x86_64-linux-gnu", "-O2", "p1", "e1", "t1")
+    val ck_b = compute_analytic_cache_key("s1", "d1", "riscv64-linux-gnu", "-O2", "p1", "e1", "t1")
+    passed = passed + require_true(ck_a != ck_b, "cache_key_mutates_on_target")
+
+    val fp_diff = compare_host_access_fingerprints(["a", "b"], ["c"])
+    passed = passed + require_true(not fp_diff.passed, "fingerprint_diff_rejects_new_violation_even_with_net_drop")
+    passed = passed + require_eq_i64(fp_diff.added.len(), 1, "fingerprint_added_1")
+    passed = passed + require_eq_i64(fp_diff.removed.len(), 2, "fingerprint_removed_2")
+
+    val sdn_rep = format_analytic_report_sdn(AnalyticHostAccessReport(
+        policy_compliance: "Compliant",
+        inventory_coverage: "Complete",
+        formal_status: "ModelAuthored",
+        cache_key: ck_a,
+        findings_count: 0,
+        incomplete_count: 0
+    ))
+    passed = passed + require_true(sdn_rep.contains("policy_compliance") and sdn_rep.contains("inventory_coverage") and sdn_rep.contains("formal_status"), "analytic_report_three_fields")
+
+    # 10. Regression checks on existing raw_rt_access.spl (RAW-RT-001/002/003 & allowlist)
+    val rt_decl = check_raw_rt_access("extern fn r" + "t_new_intrinsic(x: i64) -> i64\n", "src/app/f.spl")
+    passed = passed + require_eq_i64(rt_decl.len(), 1, "raw_rt_001_count")
+    passed = passed + require_eq_text(rt_decl[0].code, "RAW-RT-001", "raw_rt_001_code")
+
+    val rt_call = check_raw_rt_access("fn f(): r" + "t_process_run(cmd, args)\n", "src/app/f.spl")
+    passed = passed + require_eq_i64(rt_call.len(), 1, "raw_rt_002_count")
+    passed = passed + require_eq_text(rt_call[0].code, "RAW-RT-002", "raw_rt_002_code")
+
+    val rt_alias = check_raw_rt_access("fn r" + "t_alias(): 1\n", "src/app/f.spl")
+    passed = passed + require_eq_i64(rt_alias.len(), 1, "raw_rt_003_count")
+    passed = passed + require_eq_text(rt_alias[0].code, "RAW-RT-003", "raw_rt_003_code")
+
+    val allowlist = "src/app/provider/\nsuffix:_sffi.spl\n"
+    passed = passed + require_true(raw_rt_provider_allowlist_allows("/repo/src/app/provider/x.spl", allowlist), "raw_rt_allowlist_prefix")
+    passed = passed + require_true(not raw_rt_provider_allowlist_allows("/repo/src/app/providerish/x.spl", allowlist), "raw_rt_allowlist_rejects_sibling")
+    passed = passed + require_eq_i64(check_raw_rt_access_with_allowlist("fn f(): r" + "t_raw()\n", "src/app/provider/x.spl", allowlist).len(), 0, "raw_rt_allowlist_pass")
+
+    print "PASS: host_access_native_contract_check ({passed} assertions passed)"
+    0

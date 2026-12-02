@@ -101,6 +101,7 @@ use compiler.common.assurance.policy_schema.{AssuranceStrictness}
 use compiler.common.module_path_naming.{module_logical_name_from_path}
 use compiler.tools.lint.representation_lint_context_v1.{representation_lint_params_v1}
 use compiler.semantics.lint.raw_rt_access.{check_raw_rt_access_with_allowlist, raw_rt_lexical_code_lines, raw_rt_wrapper_replacement}
+use compiler.semantics.lint.host_access.checker.{check_host_access_default}
 use compiler.semantics.lint.dynamic_capability_acquire.{check_dynamic_capability_acquire}
 use std.critical.capability_manifest.{load_critical_mode_config}
 use compiler.tools.lint.static_rules.{
@@ -426,6 +427,8 @@ impl Linter:
             self.check_llvm_backend_type_safety(path, content)
         if lint_admit_and_record_v1(file_config, "raw_rt_access"):
             self.check_raw_rt_access_spl(path, content)
+        if lint_admit_and_record_v1(file_config, "host_access"):
+            self.check_host_access_spl(path, content)
         if lint_admit_and_record_v1(file_config, "dynamic_capability_acquire"):
             self.check_dynamic_capability_acquire_spl(path, content)
         self.check_static_lint_rules(file_config, path, content)
@@ -625,6 +628,46 @@ impl Linter:
                         fix.add_replacement(Replacement.create(
                             path, byte_start, byte_start + finding.name.len(),
                             finding.line_num, name_col + 1, wrapper
+                        ))
+                        lint = lint.with_easy_fix(fix)
+            self.results.push(LintRunResult.new(path, finding.line_num, finding.column, lint))
+
+    me check_host_access_spl(path: String, content: String):
+        val findings = check_host_access_default(content, path)
+        var fix_lines: [text] = []
+        var fix_line_starts: [i64] = []
+        var has_any_safe_fix = false
+        for f in findings:
+            if f.safe_autofix and f.replacement != "":
+                has_any_safe_fix = true
+                break
+        if has_any_safe_fix:
+            fix_lines = content.split("\n")
+            var next_start = 0
+            for fix_line in fix_lines:
+                fix_line_starts.push(next_start)
+                next_start = next_start + fix_line.len() + 1
+        for finding in findings:
+            val level = if finding.severity == "ERROR": LintLevel.Deny else: LintLevel.Warn
+            val full_msg = "{finding.message} (path: {finding.dependency_path})"
+            var lint = LintDiag.new(finding.code, level, LintCategory.Correctness, full_msg)
+                .with_fix(finding.note)
+            if finding.safe_autofix and finding.replacement != "" and _raw_rt_wrapper_is_in_scope(content, finding.replacement):
+                val line_idx = finding.line_num - 1
+                if line_idx >= 0 and line_idx < fix_lines.len():
+                    val source_line = fix_lines[line_idx]
+                    val name_col = finding.column - 1
+                    val is_import = source_line.trim().starts_with("use ") or source_line.trim().starts_with("export ")
+                    if name_col >= 0 and not is_import:
+                        val byte_start = fix_line_starts[line_idx] + name_col
+                        var fix = EasyFix.create(
+                            "{finding.code}:{finding.line_num}:{name_col + 1}",
+                            "replace direct `{finding.symbol}` call with in-scope `{finding.replacement}` wrapper",
+                            FixConfidence.Safe
+                        )
+                        fix.add_replacement(Replacement.create(
+                            path, byte_start, byte_start + finding.symbol.len(),
+                            finding.line_num, name_col + 1, finding.replacement
                         ))
                         lint = lint.with_easy_fix(fix)
             self.results.push(LintRunResult.new(path, finding.line_num, finding.column, lint))

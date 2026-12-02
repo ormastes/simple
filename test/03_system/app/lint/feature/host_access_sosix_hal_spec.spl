@@ -1,0 +1,176 @@
+"""
+## Purpose and audience
+
+System SPipe specification for Simple host access through SoSIX and HAL
+(`doc/04_architecture/runtime/rt_api/host_access_sosix_hal.md`), covering the
+Section 9 test matrix and Section 10 representative file-access + early-loader
+vertical slice.
+"""
+# @manual_section: host access through SoSIX and HAL
+# @req: REQ-HOST-ACCESS-001
+# @req: REQ-HOST-ACCESS-002
+# @req: REQ-HOST-ACCESS-003
+# @req: REQ-HOST-ACCESS-004
+# @req: REQ-HOST-ACCESS-005
+# @req: REQ-HOST-ACCESS-006
+# @req: REQ-HOST-ACCESS-007
+# @req: REQ-HOST-ACCESS-008
+
+use std.spec.*
+use compiler.common.host_access.policy.{
+    HostAccessRequest, HostAccessPolicy,
+    classify_native_origin, parse_host_access_policy_sdn,
+    narrow_host_access_policy, evaluate_host_access_grant,
+    default_host_access_policy, host_access_site_fingerprint
+}
+use compiler.semantics.lint.host_access.checker.{
+    check_host_access, check_host_access_default, format_host_access_finding
+}
+use compiler.tools.verify.host_access.analytic.{
+    CallGraphEdge, StartupTransitionStep, NativeImportRecord,
+    AnalyticHostAccessReport,
+    analyze_host_access_graph, verify_startup_transitions,
+    normalize_native_import_symbol, inspect_native_imports,
+    compute_analytic_cache_key, compare_host_access_fingerprints,
+    format_analytic_report_sdn
+}
+
+describe "Simple host access through SoSIX and HAL":
+    context "Section 10 representative slice: file access, SoSIX provider, early loader":
+        it "rejects direct file access in a portable caller and offers safe SoSIX replacement":
+            # @req REQ-HOST-ACCESS-001
+            step("Run host-access check on portable config loader importing raw rt_file_open via alias")
+            val ob = "{"
+            val cb = "}"
+            val src = "use std.nogc_async_mut.sosix.posix." + ob + "sosix_posix_open" + cb + "\nuse std.nogc_async_mut.sffi.fs." + ob + "rt_file_open as open_raw" + cb + "\nfn load_cfg(p: text) -> i32:\n    open_raw(p, 0)\n"
+            val findings = check_host_access_default(src, "src/app/cfg/loader.spl")
+            expect(findings.len()).to_be_greater_than(0)
+            expect(findings[0].code).to_equal("HOST-ACCESS-001")
+            expect(findings[0].replacement).to_equal("sosix_posix_open")
+            expect(findings[0].safe_autofix).to_equal(true)
+
+        it "approves the canonical SoSIX file provider and early loader mapping grant":
+            # @req REQ-HOST-ACCESS-001
+            step("Verify SoSIX POSIX provider and startup.linux.map_image loader pass under matching domain/target/phase")
+            val policy = default_host_access_policy()
+            val sosix_src = "extern fn rt_file_open(path: text, mode: i32) -> i32\npub fn sosix_posix_open(path: text, mode: i32) -> i32:\n    rt_file_open(path, mode)\n"
+            val sosix_findings = check_host_access(
+                sosix_src, "src/lib/nogc_async_mut/sosix/posix.spl", policy,
+                "target_runtime", "x86_64-linux-gnu", "runtime", "sosix_posix_open", "2026-12-02"
+            )
+            expect(sosix_findings.len()).to_equal(0)
+
+            val loader_src = "@host_access(\"startup.linux.map_image\")\nextern fn rt_mmap_raw(addr: i64, len: i64, prot: i64, flags: i64, fd: i64, off: i64) -> i64\n"
+            val loader_findings = check_host_access(
+                loader_src, "src/compiler/99.loader/smf_mmap_native.spl", policy,
+                "target_runtime", "x86_64-linux-gnu", "pre_runtime", "native_image_entry", "2026-12-02"
+            )
+            expect(loader_findings.len()).to_equal(0)
+
+    context "Section 9 grant mismatches, copied tags, expired waivers, and HAL isolation":
+        it "rejects copied startup tag, wrong target, wrong entry, and expired waiver":
+            # @req REQ-HOST-ACCESS-004
+            # @req REQ-HOST-ACCESS-005
+            # @req REQ-HOST-ACCESS-006
+            # @req REQ-HOST-ACCESS-007
+            step("Construct policy with an expired waiver and evaluate all negative grant cases")
+            val waiver_sdn = """
+host_access_grants |id, owner, role, binding, execution_domain, target, phase, operation, native_bindings, permitted_entry, lifetime, reason, evidence, expires_on|
+    startup.linux.map_image, "runtime-loader", "startup_adapter", "src/compiler/99.loader/smf_mmap_native.spl", "target_runtime", "x86_64-linux-gnu", "pre_runtime", "vm.map_initial_image", "rt_mmap_raw", "native_image_entry", "architectural", "loader map", "spec", ""
+    waiver.legacy.file, "app-owner", "waiver", "src/app/legacy/read.spl", "target_runtime", "*", "runtime", "fs.open", "rt_file_open", "legacy_main", "waiver", "migration pending", "issue-1", "2026-11-01"
+"""
+            val policy = parse_host_access_policy_sdn(waiver_sdn)
+
+            val copied_src = "@host_access(\"startup.linux.map_image\")\nextern fn rt_mmap_raw(addr: i64) -> i64\n"
+            val copied = check_host_access(copied_src, "src/app/evil/steal.spl", policy, "target_runtime", "x86_64-linux-gnu", "pre_runtime", "native_image_entry", "2026-12-02")
+            expect(copied.len()).to_be_greater_than(0)
+            expect(copied[0].code).to_equal("HOST-ACCESS-004")
+
+            val wrong_target = check_host_access(copied_src, "src/compiler/99.loader/smf_mmap_native.spl", policy, "target_runtime", "aarch64-apple-darwin", "pre_runtime", "native_image_entry", "2026-12-02")
+            expect(wrong_target[0].code).to_equal("HOST-ACCESS-005")
+
+            val wrong_entry = check_host_access(copied_src, "src/compiler/99.loader/smf_mmap_native.spl", policy, "target_runtime", "x86_64-linux-gnu", "pre_runtime", "ordinary_fn", "2026-12-02")
+            expect(wrong_entry[0].code).to_equal("HOST-ACCESS-006")
+
+            val expired_src = "@host_access(\"waiver.legacy.file\")\nextern fn rt_file_open(p: text, m: i32) -> i32\n"
+            val expired = check_host_access(expired_src, "src/app/legacy/read.spl", policy, "target_runtime", "x86_64-linux-gnu", "runtime", "legacy_main", "2026-12-02")
+            expect(expired[0].code).to_equal("HOST-ACCESS-007")
+
+        it "blocks direct HAL MMIO/asm access in portable code while allowing baremetal HAL provider":
+            # @req REQ-HOST-ACCESS-002
+            step("Check baremetal MMIO and inline asm against HAL policy")
+            val hal_bad = "extern fn rt_mmio_read_u32(addr: u64) -> u32\nfn read_uart() -> u32:\n    asm!(\"in al, dx\")\n    rt_mmio_read_u32(4096)\n"
+            val bad_findings = check_host_access(hal_bad, "src/app/uart_user.spl", default_host_access_policy(), "target_runtime", "baremetal", "runtime", "read_uart", "2026-12-02")
+            expect(bad_findings.len()).to_be_greater_than(1)
+            expect(bad_findings[0].code).to_equal("HOST-ACCESS-002")
+
+            val hal_ok = "extern fn rt_mmio_read_u32(addr: u64) -> u32\npub fn mmio_read_u32(addr: u64) -> u32:\n    rt_mmio_read_u32(addr)\n"
+            val ok_findings = check_host_access(hal_ok, "src/lib/nogc_async_mut_noalloc/baremetal/mmio.spl", default_host_access_policy(), "target_runtime", "baremetal", "runtime", "mmio_read_u32", "2026-12-02")
+            expect(ok_findings.len()).to_equal(0)
+
+    context "Section 9 analytic startup transitions, ABI normalization, cache invalidation, and ratchet diff":
+        it "rejects pure-plan I/O, post-handoff early map, and prefetch execution while passing failure/retry":
+            # @req REQ-HOST-ACCESS-006
+            step("Exercise startup state-machine invariants")
+            val bad_pure_io = verify_startup_transitions([
+                StartupTransitionStep(actor_role: "pure_launch_plan", state_before: "entry", action: "io", state_after: "entry", operation: "rt_file_open")
+            ])
+            expect(bad_pure_io.passed).to_equal(false)
+
+            val bad_post_handoff = verify_startup_transitions([
+                StartupTransitionStep(actor_role: "startup_adapter", state_before: "mapping", action: "map_image", state_after: "ready", operation: "rt_mmap_raw"),
+                StartupTransitionStep(actor_role: "startup_adapter", state_before: "ready", action: "handoff", state_after: "handoff", operation: "enter"),
+                StartupTransitionStep(actor_role: "normal_entry", state_before: "post_handoff", action: "map_image", state_after: "mapping", operation: "rt_mmap_raw")
+            ])
+            expect(bad_post_handoff.passed).to_equal(false)
+
+            val bad_prefetch_exec = verify_startup_transitions([
+                StartupTransitionStep(actor_role: "prefetcher", state_before: "prefetch", action: "prefetch", state_after: "executing", operation: "exec_image")
+            ])
+            expect(bad_prefetch_exec.passed).to_equal(false)
+
+            val valid_retry = verify_startup_transitions([
+                StartupTransitionStep(actor_role: "pure_launch_plan", state_before: "entry", action: "plan", state_after: "prefetch", operation: "build_plan"),
+                StartupTransitionStep(actor_role: "prefetcher", state_before: "prefetch", action: "prefetch", state_after: "mapping", operation: "warm_bytes"),
+                StartupTransitionStep(actor_role: "startup_adapter", state_before: "mapping", action: "fail", state_after: "failure", operation: "retry"),
+                StartupTransitionStep(actor_role: "startup_adapter", state_before: "failure", action: "map_image", state_after: "ready", operation: "rt_mmap_raw"),
+                StartupTransitionStep(actor_role: "startup_adapter", state_before: "ready", action: "handoff", state_after: "post_handoff", operation: "enter")
+            ])
+            expect(valid_retry.passed).to_equal(true)
+
+        it "normalizes PE/Mach-O/ELF/WASM imports and flags opaque archives as incomplete":
+            # @req REQ-HOST-ACCESS-003
+            step("Inspect cross-ABI native imports and cache/fingerprint invariants")
+            expect(normalize_native_import_symbol("windows-msvc", "__imp_CreateFileW")).to_equal("CreateFileW")
+            expect(normalize_native_import_symbol("windows-gnu", "_CreateFileW@28")).to_equal("CreateFileW")
+            expect(normalize_native_import_symbol("aarch64-apple-darwin", "_mmap")).to_equal("mmap")
+            expect(normalize_native_import_symbol("x86_64-linux-gnu", "mmap@GLIBC_2.2.5")).to_equal("mmap")
+            expect(normalize_native_import_symbol("wasm32-wasi", "wasi_snapshot_preview1:path_open")).to_equal("path_open")
+
+            val native_res = inspect_native_imports([
+                NativeImportRecord(artifact_kind: "pe", target_abi: "windows-msvc", raw_symbol: "__imp_CreateFileW", module_owner: "src/app/win.spl", is_opaque_archive: false, has_inline_asm_or_mmio: false, has_origin_trust_evidence: false),
+                NativeImportRecord(artifact_kind: "archive", target_abi: "x86_64-linux-gnu", raw_symbol: "libvendor.a", module_owner: "src/app/vendor_wrap.spl", is_opaque_archive: true, has_inline_asm_or_mmio: false, has_origin_trust_evidence: false)
+            ], default_host_access_policy(), "x86_64-linux-gnu", "runtime", "2026-12-02")
+            expect(native_res.policy_compliance).to_equal("NonCompliant")
+            expect(native_res.inventory_coverage).to_equal("Incomplete")
+
+            val k1 = compute_analytic_cache_key("s1", "d1", "x86_64-linux-gnu", "-O2", "p1", "e1", "t1")
+            val k2 = compute_analytic_cache_key("s1", "d1", "x86_64-linux-gnu", "-O2", "p2", "e1", "t1")
+            expect(k1 == k2).to_equal(false)
+
+            val diff = compare_host_access_fingerprints(["fp_old_1", "fp_old_2"], ["fp_new_1"])
+            expect(diff.passed).to_equal(false)
+            expect(diff.added.len()).to_equal(1)
+            expect(diff.removed.len()).to_equal(2)
+
+            val sdn_report = format_analytic_report_sdn(AnalyticHostAccessReport(
+                policy_compliance: "Compliant",
+                inventory_coverage: "Complete",
+                formal_status: "ModelProven",
+                cache_key: k1,
+                findings_count: 0,
+                incomplete_count: 0
+            ))
+            expect(sdn_report).to_contain("policy_compliance")
+            expect(sdn_report).to_contain("inventory_coverage")
+            expect(sdn_report).to_contain("formal_status")
