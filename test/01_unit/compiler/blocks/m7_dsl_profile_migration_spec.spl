@@ -1,0 +1,233 @@
+# Purpose: M7 DSL profile migration qualification spec.
+# Plan: doc/03_plan/compiler/frontend/dsl_frontend_backend_plugin_plan.md (§16, M7)
+# Inventory: doc/01_research/compiler/dsl_plugin/m7_migration_inventory_2026-12-02.md
+
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.io_runtime.{file_read}
+use compiler.common.extension_sdk.dsl_profile_catalog.{
+    dsl_profile_descriptors_v1, dsl_profile_by_id,
+    dsl_profile_for_inline_alias, dsl_profile_for_extension,
+    dsl_profile_for_domain_kind, dsl_legacy_compat_profiles,
+    dsl_match_domain_block_line
+}
+use compiler.blocks.session_catalog.{
+    SessionBlockCatalog, SessionCatalogBuilder, DomainRegionSpec,
+    default_declared_session_catalog
+}
+use compiler.blocks.builtin_blocks_math.{
+    MathBlockDef, LossBlockDef, NogradBlockDef,
+    math_lexer_config, math_syntax_features, loss_syntax_features, nograd_syntax_features
+}
+use compiler.blocks.builtin_blocks_data.{JsonBlockDef}
+use compiler.blocks.context.{BlockContext}
+use compiler.blocks.definition.{BlockDefinition}
+use compiler.frontend.block_types.{LexerMode}
+use compiler.frontend.core.region_kinds.{
+    is_custom_block_kind, is_metadata_block_kind, is_domain_block_kind,
+    is_str_brace_block_kind, match_region_header_kind_v1
+}
+use compiler.frontend.treesitter.outline_lexer.{TreeSitter, treesitter_with_catalog}
+use compiler.frontend.core.lexer_types.{TokenKind}
+use compiler.frontend.domain.domain_outline.{DomainSymbolProvider}
+use compiler.frontend.domain.domain_hardening.{DomainKindRegistry}
+use compiler.backend.irdsl.parser.{parse_irdsl_file}
+use compiler.loader.module_resolver.types.{
+    EXTENSION_CONFIGS, SourceFileMode, get_file_mode,
+    get_source_profile_for_extension, is_compat_source_extension,
+    resolve_extension_mode_via_profile
+}
+use compiler.common.diagnostics.span.{Span}
+use app.cli.query_outline.{OutlineOptions, parse_outline_source}
+use app.cli._QueryVisibility.query_commands.{domain_block_kind}
+
+fn has_code_line_containing(src: text, needle: text) -> bool:
+    for raw in src.split("\n"):
+        val line = raw.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        if line.contains(needle):
+            return true
+    false
+
+describe "M7 DSL owner profiles and core table migration":
+    it "assigns a declared profile_id and owner_module to every inventoried DSL":
+        step("check every canonical inline block alias has a declared owner")
+        val aliases = [
+            "m", "sh", "sql", "re", "md", "html", "graph", "img",
+            "schema", "style", "ui", "music", "bim", "cad", "city", "rtl",
+            "loss", "lean", "nograd", "json", "pc", "arch", "config", "metadata"
+        ]
+        for alias_name in aliases:
+            match dsl_profile_for_inline_alias(alias_name):
+                case Some(profile):
+                    expect(profile.profile_id.len()).to_be_greater_than(0)
+                    expect(profile.owner_module.len()).to_be_greater_than(0)
+                case None:
+                    expect("missing alias " + alias_name).to_equal("declared")
+
+        step("check every inventoried file extension has a declared owner")
+        val exts = ["spl", "simple", "sscript", "sdn", "shs", "sql", "irdsl", "sui", "md", "json"]
+        for ext in exts:
+            match dsl_profile_for_extension(ext):
+                case Some(profile):
+                    expect(profile.profile_id.len()).to_be_greater_than(0)
+                    expect(profile.owner_module.len()).to_be_greater_than(0)
+                case None:
+                    expect("missing ext " + ext).to_equal("declared")
+
+        step("check EXTENSION_CONFIGS entries all resolve via declared source profiles")
+        for cfg in EXTENSION_CONFIGS:
+            expect(get_source_profile_for_extension(cfg.extension).is_some()).to_equal(true)
+            expect(resolve_extension_mode_via_profile(cfg.extension) == cfg.mode).to_equal(true)
+
+    it "populates default_declared_session_catalog from provider descriptors without duplicates":
+        val cat = default_declared_session_catalog(7)
+        expect(cat.frozen).to_equal(true)
+        expect(cat.resolve_profile_by_id("simple.domain.sql").is_some()).to_equal(true)
+        expect(cat.resolve_profile_for_extension("irdsl").is_some()).to_equal(true)
+        expect(cat.resolve_profile_for_inline_alias("nograd").is_some()).to_equal(true)
+        expect(cat.is_block_keyword("ui")).to_equal(true)
+        expect(cat.is_block_keyword("unknown_dsl")).to_equal(false)
+        expect(SessionBlockCatalog.empty(1).is_block_keyword("sql")).to_equal(false)
+
+    it "routes core region, domain outline, and CLI/LSP outline lookup through declared descriptors":
+        step("region_kinds delegates to declared catalog")
+        expect(is_custom_block_kind("sql")).to_equal(true)
+        expect(is_custom_block_kind("json")).to_equal(false)
+        expect(is_str_brace_block_kind("pc")).to_equal(true)
+        expect(is_metadata_block_kind("arch")).to_equal(true)
+        expect(is_domain_block_kind("rtl")).to_equal(true)
+
+        step("domain_outline and domain_hardening read declared descriptor metadata")
+        val schema_sym = DomainSymbolProvider.for_kind("schema")
+        expect(schema_sym.symbol_kind).to_equal("Struct")
+        expect(schema_sym.icon_hint).to_equal("schema-icon")
+        expect(DomainSymbolProvider.for_kind("bim").is_model_kind()).to_equal(true)
+        expect(DomainSymbolProvider.for_kind("rtl").is_model_kind()).to_equal(false)
+        val rtl_reg = DomainKindRegistry.rtl_registry()
+        expect(rtl_reg.export_formats).to_equal("vhdl,verilog")
+
+        step("query_outline and query_commands domain detection agree with catalog")
+        val outline = parse_outline_source("schema{{}}\nrtl{{}}\nval x = 1\n", OutlineOptions(
+            parent_for_types: true, include_import_symbols: false,
+            include_fields: true, extract_binding_types: false
+        ))
+        expect(outline.len()).to_equal(3)
+        expect(outline[0].name).to_equal('schema{}')
+        expect(outline[1].name).to_equal('rtl{}')
+        expect(domain_block_kind('schema{}')).to_equal("schema")
+        expect(dsl_match_domain_block_line('ui{}')).to_equal("ui")
+        expect(domain_block_kind("schema = 1")).to_equal("")
+        expect(match_region_header_kind_v1("ui_main = 1")).to_equal("")
+        expect(match_region_header_kind_v1("schema_version = 1")).to_equal("")
+        expect(match_region_header_kind_v1("rtl:")).to_equal("rtl")
+
+        step("treesitter_with_catalog recognizes session-bound aliases and keeps empty catalog domain-free")
+        var builder = SessionCatalogBuilder.new(99)
+        val custom_spec = DomainRegionSpec(
+            domain_id: "org.example.queryx",
+            version: "1.0.0",
+            abi_major: 1,
+            allow_raw_escape: false,
+            supports_nested_extensions: false
+        )
+        expect(builder.bind_imported_region("queryx", custom_spec, "app.main")).to_equal(true)
+        val session_cat = builder.build().unwrap()
+        var ts = treesitter_with_catalog("val q = queryx{{ x }}\n", session_cat)
+        var saw_block_start = false
+        while not ts.is_at_end():
+            if ts.peek() == TokenKind.BlockStart and ts.current.text == "queryx":
+                saw_block_start = true
+                break
+            ts.advance()
+        expect(saw_block_start).to_equal(true)
+
+        var empty_ts = treesitter_with_catalog("val s = sql{{ SELECT 1 }}\n", SessionBlockCatalog.empty(100))
+        var saw_sql_under_empty = false
+        while not empty_ts.is_at_end():
+            if empty_ts.peek() == TokenKind.BlockStart:
+                saw_sql_under_empty = true
+                break
+            empty_ts.advance()
+        expect(saw_sql_under_empty).to_equal(false)
+
+    it "removes math preset tables and unowned domain lists from core frontend and CLI files":
+        val block_types_src = file_read("src/compiler/10.frontend/block_types.spl")
+        expect(has_code_line_containing(block_types_src, "fn lexerconfig_math")).to_equal(false)
+        expect(has_code_line_containing(block_types_src, "fn syntaxfeatures_math")).to_equal(false)
+        expect(has_code_line_containing(block_types_src, "fn syntaxfeatures_loss")).to_equal(false)
+        expect(has_code_line_containing(block_types_src, "fn syntaxfeatures_nograd")).to_equal(false)
+
+        val region_kinds_src = file_read("src/compiler/10.frontend/core/region_kinds.spl")
+        expect(region_kinds_src).to_contain("dsl_profile_catalog")
+        expect(has_code_line_containing(region_kinds_src, "kind == \"nograd\"")).to_equal(false)
+
+        val frontend_src = file_read("src/compiler/10.frontend/frontend.spl")
+        expect(frontend_src).to_contain("dsl_match_domain_block_line")
+        expect(has_code_line_containing(frontend_src, "[\"schema\", \"style\"")).to_equal(false)
+
+        val outline_lexer_src = file_read("src/compiler/10.frontend/treesitter/outline_lexer.spl")
+        expect(outline_lexer_src).to_contain("use lazy compiler.blocks.default_composition")
+        expect(outline_lexer_src).to_contain("is_block_start_token")
+
+        val blocks_facade_src = file_read("src/compiler/15.blocks/blocks.spl")
+        expect(has_code_line_containing(blocks_facade_src, "lexerconfig_math")).to_equal(false)
+        expect(has_code_line_containing(blocks_facade_src, "syntaxfeatures_math")).to_equal(false)
+        expect(has_code_line_containing(blocks_facade_src, "syntaxfeatures_loss")).to_equal(false)
+        expect(has_code_line_containing(blocks_facade_src, "syntaxfeatures_nograd")).to_equal(false)
+
+        val common_lock_src = file_read("src/compiler/00.common/source_inventory.lock")
+        expect(common_lock_src).to_contain("extension_sdk/dsl_profile_catalog.spl")
+
+        val query_outline_src = file_read("src/app/cli/query_outline.spl")
+        expect(query_outline_src).to_contain("match_region_header_kind_v1")
+        expect(has_code_line_containing(query_outline_src, "trimmed.starts_with(\"schema\")")).to_equal(false)
+
+        val query_cmds_src = file_read("src/app/cli/_QueryVisibility/query_commands.spl")
+        expect(query_cmds_src).to_contain("match_region_header_kind_v1")
+        expect(has_code_line_containing(query_cmds_src, "line.starts_with(\"schema\")")).to_equal(false)
+
+    it "preserves legacy compatibility profiles explicitly without breaking existing DSLs":
+        step("verify all required legacy compatibility profiles are explicitly flagged")
+        for pid in [
+            "simple.domain.math",
+            "simple.domain.math.loss",
+            "simple.domain.math.nograd",
+            "simple.domain.json",
+            "simple.lang.shs",
+            "simple.lang.irdsl",
+            "simple.lang.sui"
+        ]:
+            match dsl_profile_by_id(pid):
+                case Some(p):
+                    expect(p.is_legacy_compat).to_equal(true)
+                    expect(p.compat_note.len()).to_be_greater_than(0)
+                case None:
+                    expect("missing compat profile " + pid).to_equal("present")
+
+        expect(is_compat_source_extension("shs")).to_equal(true)
+        expect(is_compat_source_extension("irdsl")).to_equal(true)
+        expect(is_compat_source_extension("sui")).to_equal(true)
+        expect(get_file_mode("shs") == SourceFileMode.Shell).to_equal(true)
+
+        step("verify math, loss, nograd, json, and irdsl providers still function")
+        val m_cfg = math_lexer_config()
+        expect(m_cfg.caret_is_power and m_cfg.quote_is_transpose and m_cfg.implicit_mul).to_equal(true)
+        expect(math_syntax_features().power_caret).to_equal(true)
+        expect(loss_syntax_features().auto_backward).to_equal(true)
+        expect(nograd_syntax_features().disable_grad).to_equal(true)
+
+        val m_ctx = BlockContext(source: "x^2", block_kind: "m", span: Span.empty(), payload_span: Span.empty())
+        expect(MathBlockDef.new().lexer_mode() == LexerMode.Math).to_equal(true)
+        expect(MathBlockDef.new().parse_payload("x^2", m_ctx).is_ok()).to_equal(true)
+        expect(LossBlockDef.new().parse_payload("mse(a, b)", m_ctx).is_ok()).to_equal(true)
+        expect(NogradBlockDef.new().parse_payload("model(x)", m_ctx).is_ok()).to_equal(true)
+
+        val json_payload = '{"a": 1}'
+        val j_ctx = BlockContext(source: json_payload, block_kind: "json", span: Span.empty(), payload_span: Span.empty())
+        expect(JsonBlockDef.new().parse_payload(json_payload, j_ctx).is_ok()).to_equal(true)
+
+        val ir_insts = parse_irdsl_file("instruction Add:\nparams: lhs:i64, rhs:i64\nbackends: cranelift\ndescription: Add\nrust_pattern: Add(lhs, rhs)\ncategory: arithmetic\n\n")
+        expect(ir_insts.len()).to_equal(1)
+        expect(ir_insts[0].name).to_equal("Add")

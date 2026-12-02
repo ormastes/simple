@@ -6,6 +6,7 @@
 # and domain-reported dependency/signature summaries from global mutable BlockRegistry state.
 
 use compiler.blocks.definition.{BlockDefinition}
+use compiler.common.extension_sdk.dsl_profile_catalog.{DslProfileDescriptor, dsl_profile_descriptors_v1}
 
 enum ExtensionLevel:
     E0Library
@@ -102,6 +103,7 @@ struct SessionBlockCatalog:
     extension_dialects: [ExtensionDialectSpec]
     block_bindings: [SessionBlockBinding]
     frozen: bool
+    source_profiles: [DslProfileDescriptor] = []
 
 fn _catalog_list_contains_text(items: [text], needle: text) -> bool:
     for item in items:
@@ -117,8 +119,36 @@ impl SessionBlockCatalog:
             imported_regions: [],
             extension_dialects: [],
             block_bindings: [],
-            frozen: true
+            frozen: true,
+            source_profiles: []
         )
+
+    fn resolve_profile_by_id(profile_id: text) -> DslProfileDescriptor?:
+        for p in self.source_profiles:
+            if p.profile_id == profile_id:
+                return Some(p)
+        None
+
+    fn resolve_profile_for_extension(ext: text) -> DslProfileDescriptor?:
+        for p in self.source_profiles:
+            for e in p.file_extensions:
+                if e == ext:
+                    return Some(p)
+        None
+
+    fn resolve_profile_for_inline_alias(alias_name: text) -> DslProfileDescriptor?:
+        for p in self.source_profiles:
+            for a in p.inline_aliases:
+                if a == alias_name:
+                    return Some(p)
+        None
+
+    fn legacy_compatibility_profiles() -> [DslProfileDescriptor]:
+        var out: [DslProfileDescriptor] = []
+        for p in self.source_profiles:
+            if p.is_legacy_compat:
+                out.push(p)
+        out
 
     fn has_active_domains() -> bool:
         # Domain-free compilation (FE-03): when no domain regions or extensions
@@ -198,6 +228,7 @@ struct SessionCatalogBuilder:
     extension_dialects: [ExtensionDialectSpec]
     block_bindings: [SessionBlockBinding]
     errors: [CaptureEnvelopeError]
+    source_profiles: [DslProfileDescriptor] = []
 
 impl SessionCatalogBuilder:
     static fn new(session_epoch: i64) -> SessionCatalogBuilder:
@@ -207,7 +238,8 @@ impl SessionCatalogBuilder:
             imported_regions: [],
             extension_dialects: [],
             block_bindings: [],
-            errors: []
+            errors: [],
+            source_profiles: []
         )
 
     static fn from_catalog(base: SessionBlockCatalog, session_epoch: i64) -> SessionCatalogBuilder:
@@ -227,14 +259,41 @@ impl SessionCatalogBuilder:
         var bindings: [SessionBlockBinding] = []
         for b in base.block_bindings:
             bindings.push(b)
+        var profiles: [DslProfileDescriptor] = []
+        for p in base.source_profiles:
+            profiles.push(p)
         SessionCatalogBuilder(
             session_epoch: session_epoch,
             builtin_keywords: keywords,
             imported_regions: regions,
             extension_dialects: dialects,
             block_bindings: bindings,
-            errors: []
+            errors: [],
+            source_profiles: profiles
         )
+
+    me register_declared_profile(profile: DslProfileDescriptor) -> bool:
+        if profile.profile_id == "" or profile.owner_module == "":
+            self.errors.push(CaptureEnvelopeError(
+                kind: CaptureEnvelopeErrorKind.InvalidMetadata,
+                alias_name: profile.profile_id,
+                line: 0,
+                column: 0,
+                message: "declared DSL profile requires non-empty profile_id and owner_module"
+            ))
+            return false
+        for existing in self.source_profiles:
+            if existing.profile_id == profile.profile_id:
+                self.errors.push(CaptureEnvelopeError(
+                    kind: CaptureEnvelopeErrorKind.AliasCollision,
+                    alias_name: profile.profile_id,
+                    line: 0,
+                    column: 0,
+                    message: "duplicate declared DSL profile_id '" + profile.profile_id + "'"
+                ))
+                return false
+        self.source_profiles.push(profile)
+        true
 
     me register_builtin_keyword(keyword: text):
         for existing in self.builtin_keywords:
@@ -341,8 +400,22 @@ impl SessionCatalogBuilder:
             imported_regions: self.imported_regions,
             extension_dialects: self.extension_dialects,
             block_bindings: self.block_bindings,
-            frozen: true
+            frozen: true,
+            source_profiles: self.source_profiles
         ))
+
+@allow(primitive_api)  # session_epoch identifies the immutable catalog epoch
+pub fn default_declared_session_catalog(session_epoch: i64) -> SessionBlockCatalog:
+    """Build a frozen SessionBlockCatalog seeded with all declared inventoried DSL profiles."""
+    var builder = SessionCatalogBuilder.new(session_epoch)
+    for profile in dsl_profile_descriptors_v1():
+        val _ok = builder.register_declared_profile(profile)
+        for alias_name in profile.inline_aliases:
+            if profile.lexed_inline_expr or profile.is_module_domain:
+                builder.register_builtin_keyword(alias_name)
+    match builder.build():
+        case Ok(cat): cat
+        case Err(_): SessionBlockCatalog.empty(session_epoch)
 
 fn alias_spelling_is_valid(alias_name: text) -> bool:
     """An alias is a non-empty identifier: [A-Za-z_][A-Za-z0-9_]*."""
