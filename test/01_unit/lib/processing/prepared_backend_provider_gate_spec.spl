@@ -1,0 +1,225 @@
+"""
+Unit specs for `prepared_backend` PL2 provider gate integration:
+- P3 laziness on `CpuReference` and zero-output `TileGemm`
+- Strict / HW-specific route admission failure with `SPL-PROVIDER-ABI-001`
+- Portable route fallback to `cpu-reference` (`CudaThenHost`)
+- Pre-`sosix_operation_begin` gate re-check refusal in `execute()` (`SPL-PROVIDER-ABI-001`)
+"""
+
+use std.spec.{describe, it, expect, fail}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.operation_v1.{
+    SOSIX_OPERATION_PENDING, SosixOperationSlot, sosix_operation_slot_new
+}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingBinding}
+use std.common.processing.backend_profile.{
+    ProcessingBackendProfile, ProcessingProfileRoute,
+    PROCESSING_GROUP_CUDA_NATIVE
+}
+use std.common.processing.prepared_cpu.{
+    ProcessingCpuOperation, ProcessingCpuOutput, processing_prepare_cpu
+}
+use std.common.processing.tile_ir.{ProcessingTileF16View, ProcessingTileGemmIr}
+use std.gc_async_mut.processing.prepared_backend.{
+    PreparedProcessingExecutor, PreparedProcessingPlan,
+    ProcessingBackendOrigin, ProcessingBackendOutcome
+}
+use std.gc_async_mut.processing.tile_cuda_native_provider.{
+    TileCudaNativeProviderGate, TILE_CUDA_NATIVE_PROVIDER_GROUP
+}
+
+val TEST_HOST = "x86_64-unknown-linux-gnu"
+
+fn _test_binding() -> ProcessingBinding:
+    ProcessingBinding(
+        session: SosixCapabilityRef(slot: 2, generation: 1),
+        provider_generation: 9u64
+    )
+
+fn _sample_gemm_ir() -> ProcessingTileGemmIr:
+    # 1x2 ([1.0, 2.0]) * 2x1 ([3.0, 4.0]) = [[11.0]]
+    # f16 bit patterns: 1.0=0x3c00, 2.0=0x4000, 3.0=0x4200, 4.0=0x4400
+    val left = ProcessingTileF16View(
+        values: [0x3c00u16, 0x4000u16],
+        rows: 1, cols: 2, offset: 0, row_stride: 2
+    )
+    val right = ProcessingTileF16View(
+        values: [0x4200u16, 0x4400u16],
+        rows: 2, cols: 1, offset: 0, row_stride: 1
+    )
+    ProcessingTileGemmIr(
+        left: left, right: right,
+        tile_rows: 1, tile_cols: 1, inner_step: 2, relu: false
+    )
+
+fn _empty_gemm_ir() -> ProcessingTileGemmIr:
+    val left = ProcessingTileF16View(values: [], rows: 0, cols: 2, offset: 0, row_stride: 2)
+    val right = ProcessingTileF16View(values: [0x3c00u16, 0x4000u16], rows: 2, cols: 1, offset: 0, row_stride: 1)
+    ProcessingTileGemmIr(
+        left: left, right: right,
+        tile_rows: 1, tile_cols: 1, inner_step: 2, relu: false
+    )
+
+describe "prepared_backend cuda-native-ptx provider gate":
+    it "loads no provider on CpuReference or zero-output TileGemm":
+        val binding = _test_binding()
+        var cpu_exec = PreparedProcessingExecutor.create(
+            binding, ProcessingBackendProfile.CpuReference,
+            tile_gate: Some(TileCudaNativeProviderGate.refused("SPL-PROVIDER-ABI-001: provider-missing: should-not-run"))
+        )
+        val cpu_plan = cpu_exec.prepare(ProcessingCpuOperation.TileGemm(_sample_gemm_ir())).unwrap()
+        expect(cpu_exec.tile_gate.loaded).to_equal(false)
+        match cpu_exec.execute(cpu_plan, 0u32, sosix_operation_slot_new()):
+            case ProcessingBackendOutcome.Completed(done):
+                expect(done.origin == ProcessingBackendOrigin.Host).to_equal(true)
+                match done.output:
+                    case ProcessingCpuOutput.TileGemm(res):
+                        val expected: [f32] = [11.0]
+                        expect(res.values).to_equal(expected)
+                    case _: fail("expected TileGemm output")
+            case _: fail("expected CpuReference execution to succeed")
+
+        var empty_exec = PreparedProcessingExecutor.create(
+            binding, ProcessingBackendProfile.CudaStrict,
+            tile_gate: Some(TileCudaNativeProviderGate.refused("SPL-PROVIDER-ABI-001: provider-missing: should-not-run"))
+        )
+        val empty_plan = empty_exec.prepare(ProcessingCpuOperation.TileGemm(_empty_gemm_ir())).unwrap()
+        expect(empty_exec.tile_gate.loaded).to_equal(false)
+        expect(empty_plan.device_context).to_equal(0)
+
+    it "fails strict and HW-specific routes at prepare with SPL-PROVIDER-ABI-001":
+        val binding = _test_binding()
+        val missing_cap_src = "schema: provider_descriptor_v1\ngroup: tile_cuda_native_ptx\nabi_version: 1\nhost_triple: " + TEST_HOST + "\ncapabilities: [object_emit]\n"
+        var strict_exec = PreparedProcessingExecutor.create(
+            binding, ProcessingBackendProfile.CudaStrict,
+            tile_gate: Some(TileCudaNativeProviderGate.from_source(missing_cap_src, TEST_HOST))
+        )
+        match strict_exec.prepare(ProcessingCpuOperation.TileGemm(_sample_gemm_ir())):
+            case Ok(_): fail("strict route with missing capability must refuse")
+            case Err(reason):
+                expect(reason.contains("SPL-PROVIDER-ABI-001")).to_equal(true)
+                expect(reason.contains("missing-capability")).to_equal(true)
+
+        # Even with profile CudaHybrid, an explicit HW-specific route must not fall back.
+        val hw_route = ProcessingProfileRoute(
+            group: TILE_CUDA_NATIVE_PROVIDER_GROUP,
+            required_caps: ["jit_execute", "tile.op.gemm", "tile.route.cuda_native_ptx", "tile.hw.sm121"],
+            strict: false
+        )
+        var hw_exec = PreparedProcessingExecutor.create(
+            binding, ProcessingBackendProfile.CudaHybrid,
+            route: Some(hw_route),
+            tile_gate: Some(TileCudaNativeProviderGate.create())
+        )
+        match hw_exec.prepare(ProcessingCpuOperation.TileGemm(_sample_gemm_ir())):
+            case Ok(_): fail("HW-specific route without tile.hw.sm121 must refuse")
+            case Err(reason):
+                expect(reason.contains("SPL-PROVIDER-ABI-001")).to_equal(true)
+                expect(reason.contains("missing-capability")).to_equal(true)
+
+    it "falls back to cpu-reference with CudaThenHost origin for portable routes when provider is refused":
+        val binding = _test_binding()
+        val bad_abi_src = "schema: provider_descriptor_v1\ngroup: tile_cuda_native_ptx\nabi_version: 99\nhost_triple: " + TEST_HOST + "\ncapabilities: [jit_execute, tile.op.gemm, tile.route.cuda_native_ptx]\n"
+        var hybrid_exec = PreparedProcessingExecutor.create(
+            binding, ProcessingBackendProfile.CudaHybrid,
+            tile_gate: Some(TileCudaNativeProviderGate.from_source(bad_abi_src, TEST_HOST))
+        )
+        val plan = hybrid_exec.prepare(ProcessingCpuOperation.TileGemm(_sample_gemm_ir())).unwrap()
+        expect(plan.tile_provider_fallback).to_equal(true)
+        expect(plan.device_context).to_equal(0)
+
+        match hybrid_exec.execute(plan, 0u32, sosix_operation_slot_new()):
+            case ProcessingBackendOutcome.Completed(done):
+                expect(done.origin == ProcessingBackendOrigin.CudaThenHost).to_equal(true)
+                expect(done.device_identity).to_equal(0)
+                match done.output:
+                    case ProcessingCpuOutput.TileGemm(res):
+                        val expected: [f32] = [11.0]
+                        expect(res.valid).to_equal(true)
+                        expect(res.values).to_equal(expected)
+                    case _: fail("expected TileGemm output on CudaThenHost fallback")
+            case ProcessingBackendOutcome.Rejected(reason):
+                fail("portable route should fall back, got rejected: " + reason)
+            case _: fail("expected Completed outcome")
+
+        # Also verify an open portable route falls back cleanly via route metadata.
+        val portable_route = ProcessingProfileRoute(
+            group: TILE_CUDA_NATIVE_PROVIDER_GROUP,
+            required_caps: ["tile.op.gemm", "tile.route.portable"],
+            strict: false
+        )
+        var open_exec = PreparedProcessingExecutor.create(
+            binding, ProcessingBackendProfile.CudaHybrid,
+            route: Some(portable_route),
+            tile_gate: Some(TileCudaNativeProviderGate.refused("SPL-PROVIDER-ABI-001: provider-missing: test"))
+        )
+        val open_plan = open_exec.prepare(ProcessingCpuOperation.TileGemm(_sample_gemm_ir())).unwrap()
+        expect(open_plan.tile_provider_fallback).to_equal(true)
+        match open_exec.execute(open_plan, 0u32, sosix_operation_slot_new()):
+            case ProcessingBackendOutcome.Completed(done):
+                expect(done.origin == ProcessingBackendOrigin.CudaThenHost).to_equal(true)
+            case _: fail("open portable route should fall back to CudaThenHost")
+
+    it "re-checks the provider gate BEFORE sosix_operation_begin in execute":
+        val binding = _test_binding()
+        val ir = _sample_gemm_ir()
+        val cpu_plan = processing_prepare_cpu(binding, ProcessingCpuOperation.TileGemm(ir)).unwrap()
+        var strict_exec = PreparedProcessingExecutor.create(
+            binding, ProcessingBackendProfile.CudaStrict,
+            tile_gate: Some(TileCudaNativeProviderGate.create())
+        )
+        # Provider starts admitted, then is revoked before execute().
+        expect(strict_exec.tile_gate.admit()).to_equal("")
+        val strict_plan = PreparedProcessingPlan(
+            profile: ProcessingBackendProfile.CudaStrict,
+            validated: cpu_plan,
+            device_context: 101,
+            device_generation: 1,
+            device_owner: 1,
+            tile_provider_fallback: false,
+            tile_provider_receipt_id: "provider:tile-cuda-native@abi=1:host"
+        )
+        val revoked_msg = strict_exec.tile_gate.revoke(
+            "SPL-PROVIDER-ABI-001: provider-revoked: tile_cuda_native_ptx: revoked-before-execute"
+        )
+
+        # Free slot: must reject with SPL-PROVIDER-ABI-001.
+        match strict_exec.execute(strict_plan, 0u32, sosix_operation_slot_new()):
+            case ProcessingBackendOutcome.Rejected(reason):
+                expect(reason).to_equal(revoked_msg)
+            case _: fail("revoked strict provider must reject before sosix_operation_begin")
+
+        # Non-free PENDING slot: if sosix_operation_begin ran first, it would return
+        # "slot-not-free". Returning SPL-PROVIDER-ABI-001 proves the gate check runs first.
+        val pending_slot = SosixOperationSlot(
+            generation: 1u32, state: SOSIX_OPERATION_PENDING, status: 0i32,
+            transferred: 0u64, partial_progress: false,
+            cancellation_requested: false, deadline_ns: 0u64
+        )
+        match strict_exec.execute(strict_plan, 0u32, pending_slot):
+            case ProcessingBackendOutcome.Rejected(reason):
+                expect(reason.contains("SPL-PROVIDER-ABI-001")).to_equal(true)
+                expect(reason == "slot-not-free").to_equal(false)
+            case _: fail("gate re-check must precede sosix_operation_begin")
+
+        # Portable plan already committed to CUDA device also rejects pre-begin if revoked.
+        var hybrid_exec = PreparedProcessingExecutor.create(
+            binding, ProcessingBackendProfile.CudaHybrid,
+            tile_gate: Some(TileCudaNativeProviderGate.create())
+        )
+        expect(hybrid_exec.tile_gate.admit()).to_equal("")
+        val hybrid_device_plan = PreparedProcessingPlan(
+            profile: ProcessingBackendProfile.CudaHybrid,
+            validated: cpu_plan,
+            device_context: 101,
+            device_generation: 1,
+            device_owner: 1,
+            tile_provider_fallback: false,
+            tile_provider_receipt_id: "provider:tile-cuda-native@abi=1:host"
+        )
+        hybrid_exec.tile_gate.revoke("SPL-PROVIDER-ABI-001: provider-revoked: tile_cuda_native_ptx: revoked-portable")
+        match hybrid_exec.execute(hybrid_device_plan, 0u32, pending_slot):
+            case ProcessingBackendOutcome.Rejected(reason):
+                expect(reason.contains("SPL-PROVIDER-ABI-001")).to_equal(true)
+                expect(reason == "slot-not-free").to_equal(false)
+            case _: fail("revoked device-committed plan must reject before sosix_operation_begin")

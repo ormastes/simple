@@ -25,6 +25,7 @@ Configuration files for build, test, packaging, and tooling.
 | `perf` | Entry-point import-closure baselines (`entry_closure_baselines.sdn`) frozen by check-entry-closure-ratchet.shs |
 | `policy` | Policy tables: `unsafe_region_owners.sdn` (E-MC-REP-001 owner/reviewers by path area), `diagnostic_policy.sdn` (scheduled per-rule diagnostic severity, DiagnosticRulePolicy) |
 | `process.sdn` | Process configuration |
+| `providers` | STile and backend provider descriptors (`provider_descriptor_v1` SDN manifests) |
 | `README_DOCKER.md` | Docker readme |
 | `resources` | Resource files |
 | `script_compile.sdn` | Background script compilation and packed library cache configuration |

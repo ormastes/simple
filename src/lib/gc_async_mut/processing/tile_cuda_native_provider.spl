@@ -1,0 +1,204 @@
+"""STile (Simple Tile) CUDA native PTX provider admission.
+
+The CUDA native tile GEMM runs only after its provider descriptor
+(`config/providers/tile_cuda_native_ptx*.sdn`) passes the PL0
+`admit_backend_provider_abi` gate and PL1 `processing_select_route_provider`
+dispatch. Refusals use the stable `SPL-PROVIDER-ABI-001` prefix so a strict
+or HW-specific route fails before any SOSIX operation begins. The descriptor
+is read lazily on the first tile operation that asks for CUDA, so builds and
+non-tile operations load nothing.
+"""
+
+use std.common.processing.backend_profile.{
+    ProcessingProfileRoute, PROCESSING_GROUP_CPU_REFERENCE, PROCESSING_GROUP_CUDA_NATIVE
+}
+use std.common.processing.backend_provider_admission.{
+    BackendProviderDescriptor, admit_backend_provider_abi
+}
+use std.common.sdn.parser.{parse}
+use std.common.sdn.value.{SdnValue}
+use std.gc_async_mut.processing.profile_dispatch.{
+    PROCESSING_PROVIDER_ABI_VERSION, PROCESSING_PROVIDER_HOST,
+    ProcessingProviderSelection, processing_select_route_provider
+}
+use std.nogc_sync_mut.io_runtime.{file_read, file_exists}
+use std.nogc_sync_mut.platform.{host_os, host_arch}
+
+pub val TILE_CUDA_NATIVE_PROVIDER_GROUP: text = "tile_cuda_native_ptx"
+# PTX is JIT-loaded by the driver. Capabilities align with PL0 vocabulary.
+pub val TILE_CUDA_NATIVE_REQUIRED_CAPS: [text] = [
+    "jit_execute", "tile.op.gemm", "tile.route.cuda_native_ptx"
+]
+
+fn _tile_cuda_native_refuse(kind: text, detail: text) -> text:
+    "SPL-PROVIDER-ABI-001: " + kind + ": " + TILE_CUDA_NATIVE_PROVIDER_GROUP + ": " + detail
+
+pub fn tile_cuda_native_host_triple() -> text:
+    val arch = host_arch()
+    val os = host_os()
+    if os == "linux": return arch + "-unknown-linux-gnu"
+    if os == "macos": return arch + "-apple-darwin"
+    if os == "windows": return arch + "-pc-windows-gnu"
+    ""
+
+pub fn tile_cuda_native_descriptor_path(host_triple: text) -> text:
+    if host_triple == "x86_64-unknown-linux-gnu":
+        return "config/providers/tile_cuda_native_ptx.sdn"
+    "config/providers/tile_cuda_native_ptx." + host_triple + ".sdn"
+
+pub fn tile_cuda_native_parse_descriptor(source: text) -> Result<BackendProviderDescriptor, text>:
+    """Fail closed: any missing or mistyped field is an error."""
+    val parsed = parse(source)
+    if parsed.is_err(): return Err(parsed.unwrap_err())
+    val v = parsed.unwrap()
+    val schema = v.get("schema")
+    if not schema.? or schema.unwrap().as_str() != Some("provider_descriptor_v1"):
+        return Err("unknown schema")
+    val group = v.get("group")
+    val triple = v.get("host_triple")
+    val abi = v.get("abi_version")
+    val caps = v.get("capabilities")
+    if not group.is_some() or not triple.is_some() or not abi.is_some() or not caps.is_some():
+        return Err("missing field")
+    val g = group.unwrap().as_str()
+    val t = triple.unwrap().as_str()
+    val a = abi.unwrap().as_i64()
+    val arr = caps.unwrap().as_array()
+    if not g.is_some() or not t.is_some() or not a.is_some() or not arr.is_some():
+        return Err("mistyped field")
+    val items: [SdnValue] = arr.unwrap()
+    var out: [text] = []
+    var i = 0
+    while i < items.len():
+        val item: SdnValue = items[i]
+        val s: text? = item.as_str()
+        if val sv = s:
+            out.push(sv)
+        else:
+            return Err("mistyped capability")
+        i = i + 1
+    Ok(BackendProviderDescriptor(
+        group: g.unwrap(), abi_version: a.unwrap(),
+        host_triple: t.unwrap(), capabilities: out
+    ))
+
+pub fn tile_cuda_native_admit_descriptor(source: text, host_triple: text,
+        required_caps: [text]) -> Result<BackendProviderDescriptor, text>:
+    val parsed = tile_cuda_native_parse_descriptor(source)
+    if parsed.is_err():
+        return Err(_tile_cuda_native_refuse("provider-invalid", parsed.unwrap_err()))
+    val d = parsed.unwrap()
+    if d.group != TILE_CUDA_NATIVE_PROVIDER_GROUP:
+        return Err(_tile_cuda_native_refuse("provider-not-selected", "descriptor group " + d.group))
+    val refusal = admit_backend_provider_abi(d, PROCESSING_PROVIDER_ABI_VERSION, host_triple, required_caps)
+    if refusal != "":
+        return Err(refusal)
+    Ok(d)
+
+pub fn tile_cuda_native_admit_source(source: text, host_triple: text, required_caps: [text]) -> text:
+    """Empty text = admitted; otherwise the refusal."""
+    match tile_cuda_native_admit_descriptor(source, host_triple, required_caps):
+        case Ok(_): ""
+        case Err(refusal): refusal
+
+pub fn tile_cuda_native_admit() -> text:
+    val triple = tile_cuda_native_host_triple()
+    val path = tile_cuda_native_descriptor_path(triple)
+    if triple == "" or not file_exists(path):
+        return _tile_cuda_native_refuse("provider-missing", path)
+    tile_cuda_native_admit_source(file_read(path), triple, TILE_CUDA_NATIVE_REQUIRED_CAPS)
+
+# @allow(primitive_api) reason: Laziness flag tracks whether the provider descriptor was loaded.
+class TileCudaNativeProviderGate:
+    loaded: bool
+    refusal: text
+    descriptor: BackendProviderDescriptor?
+    override_source: text?
+    override_triple: text?
+    override_refusal: text?
+
+    static fn create() -> TileCudaNativeProviderGate:
+        TileCudaNativeProviderGate(
+            loaded: false, refusal: "", descriptor: None,
+            override_source: None, override_triple: None, override_refusal: None
+        )
+
+    static fn from_source(source: text, host_triple: text = "") -> TileCudaNativeProviderGate:
+        TileCudaNativeProviderGate(
+            loaded: false, refusal: "", descriptor: None,
+            override_source: Some(source),
+            override_triple: if host_triple != "": Some(host_triple) else: None,
+            override_refusal: None
+        )
+
+    static fn refused(reason: text) -> TileCudaNativeProviderGate:
+        val msg = if reason != "": reason else: _tile_cuda_native_refuse("provider-refused", "refused")
+        TileCudaNativeProviderGate(
+            loaded: false, refusal: "", descriptor: None,
+            override_source: None, override_triple: None, override_refusal: Some(msg)
+        )
+
+    me revoke(reason: text = "") -> text:
+        val msg = if reason != "": reason else: _tile_cuda_native_refuse("provider-revoked", "revoked")
+        self.override_refusal = Some(msg)
+        self.refusal = msg
+        self.descriptor = None
+        self.loaded = true
+        msg
+
+    me admit() -> text:
+        if val forced = self.override_refusal:
+            self.refusal = forced
+            self.descriptor = None
+            self.loaded = true
+            return forced
+        if not self.loaded:
+            val triple = match self.override_triple:
+                case Some(t): t
+                case None: tile_cuda_native_host_triple()
+            val result: Result<BackendProviderDescriptor, text> = match self.override_source:
+                case Some(src):
+                    tile_cuda_native_admit_descriptor(src, triple, TILE_CUDA_NATIVE_REQUIRED_CAPS)
+                case None:
+                    val path = tile_cuda_native_descriptor_path(triple)
+                    if triple == "" or not file_exists(path):
+                        Err(_tile_cuda_native_refuse("provider-missing", path))
+                    else:
+                        tile_cuda_native_admit_descriptor(
+                            file_read(path), triple, TILE_CUDA_NATIVE_REQUIRED_CAPS)
+            match result:
+                case Ok(d):
+                    self.refusal = ""
+                    self.descriptor = Some(d)
+                case Err(reason):
+                    self.refusal = reason
+                    self.descriptor = None
+            self.loaded = true
+        self.refusal
+
+    me select_for_route(route: ProcessingProfileRoute) -> Result<ProcessingProviderSelection, text>:
+        if route.group == PROCESSING_GROUP_CPU_REFERENCE:
+            return processing_select_route_provider(route, [])
+        val gate_refusal = self.admit()
+        val routes_cuda_native = (route.group == PROCESSING_GROUP_CUDA_NATIVE or
+            route.group == TILE_CUDA_NATIVE_PROVIDER_GROUP)
+        if not routes_cuda_native:
+            return processing_select_route_provider(route, [])
+        if gate_refusal != "":
+            return match processing_select_route_provider(route, []):
+                case Ok(sel): Ok(sel)
+                case Err(_): Err(gate_refusal)
+        if val desc = self.descriptor:
+            val reg = [BackendProviderDescriptor(
+                group: route.group,
+                abi_version: desc.abi_version,
+                host_triple: PROCESSING_PROVIDER_HOST,
+                capabilities: desc.capabilities
+            )]
+            return processing_select_route_provider(route, reg)
+        processing_select_route_provider(route, [])
+
+export TileCudaNativeProviderGate, TILE_CUDA_NATIVE_PROVIDER_GROUP, TILE_CUDA_NATIVE_REQUIRED_CAPS
+export tile_cuda_native_host_triple, tile_cuda_native_descriptor_path
+export tile_cuda_native_parse_descriptor, tile_cuda_native_admit_descriptor
+export tile_cuda_native_admit_source, tile_cuda_native_admit

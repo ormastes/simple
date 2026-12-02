@@ -1,0 +1,85 @@
+"""
+STile (Simple Tile) CUDA native PTX provider admission (lane PL2).
+
+The CUDA native tile GEMM is dispatched only after its provider descriptor
+(`config/providers/tile_cuda_native_ptx*.sdn`) is admitted through the PL0
+`admit_backend_provider_abi` gate and PL1 `processing_select_route_provider`.
+A refusal carries `SPL-PROVIDER-ABI-001`; a build or cpu-reference route that
+never asks for a CUDA tile op loads nothing.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io_runtime.{file_read}
+use std.common.processing.backend_profile.{
+    ProcessingProfileRoute, PROCESSING_GROUP_CPU_REFERENCE, PROCESSING_GROUP_CUDA_NATIVE
+}
+use std.gc_async_mut.processing.tile_cuda_native_provider.{
+    TileCudaNativeProviderGate, TILE_CUDA_NATIVE_REQUIRED_CAPS,
+    tile_cuda_native_admit_descriptor, tile_cuda_native_admit_source,
+    tile_cuda_native_descriptor_path
+}
+
+val LINUX = "x86_64-unknown-linux-gnu"
+val WINDOWS = "x86_64-pc-windows-gnu"
+
+describe "tile cuda native ptx provider admission":
+    it "admits the shipped descriptor for each supported host triple":
+        val linux = file_read(tile_cuda_native_descriptor_path(LINUX))
+        expect(tile_cuda_native_admit_source(linux, LINUX, TILE_CUDA_NATIVE_REQUIRED_CAPS)).to_equal("")
+        val parsed_linux = tile_cuda_native_admit_descriptor(linux, LINUX, TILE_CUDA_NATIVE_REQUIRED_CAPS).unwrap()
+        expect(parsed_linux.capabilities.contains("tile.op.gemm")).to_equal(true)
+        expect(parsed_linux.capabilities.contains("tile.route.cuda_native_ptx")).to_equal(true)
+        val windows = file_read(tile_cuda_native_descriptor_path(WINDOWS))
+        expect(tile_cuda_native_admit_source(windows, WINDOWS, TILE_CUDA_NATIVE_REQUIRED_CAPS)).to_equal("")
+
+    it "refuses a missing capability before submission":
+        val src = "schema: provider_descriptor_v1\ngroup: tile_cuda_native_ptx\nabi_version: 1\nhost_triple: " + LINUX + "\ncapabilities: [object_emit]\n"
+        val refusal = tile_cuda_native_admit_source(src, LINUX, TILE_CUDA_NATIVE_REQUIRED_CAPS)
+        expect(refusal.starts_with("SPL-PROVIDER-ABI-001: backend-admission: missing-capability")).to_equal(true)
+
+    it "refuses an ABI mismatch, a wrong host triple and a wrong group":
+        val abi = "schema: provider_descriptor_v1\ngroup: tile_cuda_native_ptx\nabi_version: 99\nhost_triple: " + LINUX + "\ncapabilities: [jit_execute, tile.op.gemm, tile.route.cuda_native_ptx]\n"
+        expect(tile_cuda_native_admit_source(abi, LINUX, TILE_CUDA_NATIVE_REQUIRED_CAPS).contains("abi-mismatch")).to_equal(true)
+        val ok = "schema: provider_descriptor_v1\ngroup: tile_cuda_native_ptx\nabi_version: 1\nhost_triple: " + LINUX + "\ncapabilities: [jit_execute, tile.op.gemm, tile.route.cuda_native_ptx]\n"
+        expect(tile_cuda_native_admit_source(ok, WINDOWS, TILE_CUDA_NATIVE_REQUIRED_CAPS).contains("triple-mismatch")).to_equal(true)
+        val other = "schema: provider_descriptor_v1\ngroup: tile_vulkan_ring\nabi_version: 1\nhost_triple: " + LINUX + "\ncapabilities: [jit_execute, tile.op.gemm, tile.route.cuda_native_ptx]\n"
+        expect(tile_cuda_native_admit_source(other, LINUX, TILE_CUDA_NATIVE_REQUIRED_CAPS).contains("provider-not-selected")).to_equal(true)
+
+    it "refuses an unknown capability name via PL0 vocabulary":
+        val bogus_cap = "schema: provider_descriptor_v1\ngroup: tile_cuda_native_ptx\nabi_version: 1\nhost_triple: " + LINUX + "\ncapabilities: [jit_execute, tile.op.gemm, tile.route.cuda_native_ptx, tile.bogus.cap]\n"
+        val refusal = tile_cuda_native_admit_source(bogus_cap, LINUX, TILE_CUDA_NATIVE_REQUIRED_CAPS)
+        expect(refusal.starts_with("SPL-PROVIDER-ABI-001: backend-admission: unknown-capability")).to_equal(true)
+
+    it "refuses a missing or invalid descriptor, never admitting by default":
+        val garbage = tile_cuda_native_admit_source("not a descriptor", LINUX, TILE_CUDA_NATIVE_REQUIRED_CAPS)
+        expect(garbage.starts_with("SPL-PROVIDER-ABI-001: provider-invalid")).to_equal(true)
+        val missing = tile_cuda_native_admit_source("", LINUX, TILE_CUDA_NATIVE_REQUIRED_CAPS)
+        expect(missing.starts_with("SPL-PROVIDER-ABI-001: ")).to_equal(true)
+
+describe "tile cuda native ptx provider laziness":
+    it "loads no provider until a CUDA tile operation asks for it":
+        var gate = TileCudaNativeProviderGate.create()
+        expect(gate.loaded).to_equal(false)
+        val cpu_route = ProcessingProfileRoute(
+            group: PROCESSING_GROUP_CPU_REFERENCE, required_caps: [], strict: false
+        )
+        val sel = gate.select_for_route(cpu_route).unwrap()
+        expect(sel.group).to_equal(PROCESSING_GROUP_CPU_REFERENCE)
+        expect(gate.loaded).to_equal(false)
+
+    it "loads once, caches the verdict, and fails closed when revoked":
+        var gate = TileCudaNativeProviderGate.create()
+        val first = gate.admit()
+        expect(gate.loaded).to_equal(true)
+        expect(gate.admit()).to_equal(first)
+        val revoked = gate.revoke("SPL-PROVIDER-ABI-001: provider-revoked: tile_cuda_native_ptx: test-revoke")
+        expect(revoked.starts_with("SPL-PROVIDER-ABI-001: provider-revoked")).to_equal(true)
+        expect(gate.admit()).to_equal(revoked)
+        val strict_route = ProcessingProfileRoute(
+            group: PROCESSING_GROUP_CUDA_NATIVE,
+            required_caps: ["jit_execute", "tile.op.gemm", "tile.route.cuda_native_ptx"],
+            strict: true
+        )
+        match gate.select_for_route(strict_route):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(reason): expect(reason).to_equal(revoked)

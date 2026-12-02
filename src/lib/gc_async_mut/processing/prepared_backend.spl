@@ -14,7 +14,11 @@ use std.common.contracts.sosix.processing_execution_v1.{
     processing_observe_owned_slot, processing_ticket_snapshot
 }
 use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
-use std.common.processing.backend_profile.{ProcessingBackendProfile, processing_backend_uses_vulkan_ring}
+use std.common.processing.backend_profile.{
+    ProcessingBackendProfile, ProcessingProfileRoute,
+    processing_backend_profile_route, processing_backend_uses_vulkan_ring,
+    PROCESSING_GROUP_CPU_REFERENCE, PROCESSING_GROUP_VULKAN_RING
+}
 use std.common.processing.db_join_u32_ir.{ProcessingDbJoinKind, ProcessingDbJoinU32Ir, ProcessingDbJoinU32Column}
 use std.common.processing.db_rank_u32_word_abi.{ProcessingDbRankU32WordLayout,
     processing_db_rank_u32_sort_layout, processing_db_rank_u32_top_k_layout}
@@ -85,6 +89,9 @@ use std.gc_async_mut.processing.cuda_tile_gemm.{
     ProcessingCudaTileExecutor, processing_tile_gemm_execute_cuda_with_executor, processing_tile_gemm_two_slot_execute_cuda
 }
 use std.gc_async_mut.processing.owner_generation.{processing_allocate_owner_generation}
+use std.gc_async_mut.processing.tile_cuda_native_provider.{
+    TileCudaNativeProviderGate, TILE_CUDA_NATIVE_PROVIDER_GROUP
+}
 
 enum ProcessingBackendOrigin:
     Host
@@ -134,6 +141,8 @@ struct PreparedProcessingPlan:
     tile_row_prefix_kind: ProcessingTileRowPrefixKind? = None
     selection_tile_device: _CudaSelectionTileDevice? = None
     selection_tile_resident: ProcessingCudaSelectionTileAdmission? = None
+    tile_provider_fallback: bool = false
+    tile_provider_receipt_id: text = ""
 
 struct _CudaSelectionTileDevice:
     identity: i64
@@ -199,24 +208,36 @@ fn _selection_tile_output(output: ProcessingSelectionTileOutput, presence_v2: bo
 class PreparedProcessingExecutor:
     binding: ProcessingBinding
     profile: ProcessingBackendProfile
+    route: ProcessingProfileRoute
     scan: ProcessingDbCudaExecutor
     tile: ProcessingCudaTileExecutor
+    tile_gate: TileCudaNativeProviderGate
     resident_selection_tile: ProcessingDbCudaExecutor?
     device_owner: i64
     closed: bool
 
     static fn create(binding: ProcessingBinding, profile: ProcessingBackendProfile,
-            required_aot: ProcessingTileAotInvocationV1? = None, expected_cuda_identity: i64 = 0) -> PreparedProcessingExecutor:
+            required_aot: ProcessingTileAotInvocationV1? = None, expected_cuda_identity: i64 = 0,
+            route: ProcessingProfileRoute? = None,
+            tile_gate: TileCudaNativeProviderGate? = None) -> PreparedProcessingExecutor:
+        val effective_route = match route:
+            case Some(r): r
+            case None: processing_backend_profile_route(profile)
+        val effective_gate = match tile_gate:
+            case Some(g): g
+            case None: TileCudaNativeProviderGate.create()
         PreparedProcessingExecutor(binding: processing_binding_snapshot(binding), profile: profile,
+            route: effective_route,
             scan: ProcessingDbCudaExecutor.create(), tile: ProcessingCudaTileExecutor.create(required_aot, expected_cuda_identity),
+            tile_gate: effective_gate,
             device_owner: 0, resident_selection_tile: None, closed: false)
 
     me prepare(operation: ProcessingCpuOperation) -> Result<PreparedProcessingPlan, text>:
-        if processing_backend_uses_vulkan_ring(self.profile):
+        if processing_backend_uses_vulkan_ring(self.profile) or self.route.group == PROCESSING_GROUP_VULKAN_RING:
             return Err("processing-profile-requires-vulkan-owner")
         if self.closed:
             return Err("processing-executor-closed")
-        if self.profile != ProcessingBackendProfile.CpuReference:
+        if self.route.group != PROCESSING_GROUP_CPU_REFERENCE:
             val refusal = _cuda_tile_cpu_only_reason(operation, self.profile)
             if refusal != "": return Err(refusal)
         if self.profile == ProcessingBackendProfile.CudaStrict and processing_group_window_strict_reason(operation) != "":
@@ -252,9 +273,11 @@ class PreparedProcessingExecutor:
         var device_context: i64 = 0
         var tile_aot_preparation_epoch: i64 = 0
         var device_generation: i64 = 0
+        var tile_provider_fallback = false
+        var tile_provider_receipt_id = ""
         var selection_tile_device: _CudaSelectionTileDevice? = None
         var selection_tile_resident: ProcessingCudaSelectionTileAdmission? = None
-        if self.profile != ProcessingBackendProfile.CpuReference:
+        if self.route.group != PROCESSING_GROUP_CPU_REFERENCE:
             match operation:
                 case ProcessingCpuOperation.FilterU32(ir):
                     if ir.values.len() != 0:
@@ -264,15 +287,25 @@ class PreparedProcessingExecutor:
                         device_context = self.scan.session.ctx
                         device_generation = self.scan.session.generation
                 case ProcessingCpuOperation.TileGemm(ir):
-                    val route = self.tile.validate_route(ir)
-                    if route != "ok": return Err(route)
                     if processing_tile_gemm_has_output(ir):
-                        val reason = self.tile.prepare_gemm(ir)
-                        if reason != "ok":
-                            return Err(reason)
-                        device_context = self.tile.session.ctx
-                        device_generation = self.tile.session.generation
-                        tile_aot_preparation_epoch = self.tile.aot_preparation_epoch()
+                        val sel = match self.tile_gate.select_for_route(self.route):
+                            case Err(refusal): return Err(refusal)
+                            case Ok(selected): selected
+                        if sel.host_fallback:
+                            tile_provider_fallback = true
+                        else:
+                            val route_reason = self.tile.validate_route(ir)
+                            if route_reason != "ok": return Err(route_reason)
+                            val reason = self.tile.prepare_gemm(ir)
+                            if reason != "ok":
+                                return Err(reason)
+                            device_context = self.tile.session.ctx
+                            device_generation = self.tile.session.generation
+                            tile_aot_preparation_epoch = self.tile.aot_preparation_epoch()
+                            tile_provider_receipt_id = sel.receipt.receipt_identity
+                    else:
+                        val route_reason = self.tile.validate_route(ir)
+                        if route_reason != "ok": return Err(route_reason)
                 case ProcessingCpuOperation.SelectionTile(ir):
                     if self.profile != ProcessingBackendProfile.CudaStrict:
                         return Err("processing-selection-tile-profile-unsupported")
@@ -419,7 +452,8 @@ class PreparedProcessingExecutor:
             device_owner: self.device_owner, tile_aot_preparation_epoch: tile_aot_preparation_epoch,
             tile_reduction_kind: reduction_kind,
             tile_row_prefix_kind: prefix_kind, selection_tile_device: selection_tile_device,
-            tile_two_slot_program: staged_program, selection_tile_resident: selection_tile_resident))
+            tile_two_slot_program: staged_program, selection_tile_resident: selection_tile_resident,
+            tile_provider_fallback: tile_provider_fallback, tile_provider_receipt_id: tile_provider_receipt_id))
 
     fn _selection_tile_preflight(ir: ProcessingSelectionTileIr) -> text:
         val route = self.tile.ptx_companion_route_reason()
@@ -668,7 +702,7 @@ class PreparedProcessingExecutor:
 
     # @allow(primitive_api) slot_index is the canonical SOSIX operation slot index.
     me execute(plan: PreparedProcessingPlan, slot_index: u32, slot: SosixOperationSlot) -> ProcessingBackendOutcome:
-        if processing_backend_uses_vulkan_ring(self.profile):
+        if processing_backend_uses_vulkan_ring(self.profile) or self.route.group == PROCESSING_GROUP_VULKAN_RING:
             return ProcessingBackendOutcome.Rejected("processing-profile-requires-vulkan-owner")
         if self.closed:
             return ProcessingBackendOutcome.Rejected("processing-executor-closed")
@@ -877,9 +911,14 @@ class PreparedProcessingExecutor:
         val hybrid_prefix = match plan.validated.operation:
             case ProcessingCpuOperation.TileRowPrefix(_): self.profile == ProcessingBackendProfile.CudaHybrid
             case _: false
-        if self.profile == ProcessingBackendProfile.CpuReference or empty_scan or hybrid_host_operation or empty_tile_prefix or
+        val tile_provider_fallback = match plan.validated.operation:
+            case ProcessingCpuOperation.TileGemm(ir):
+                plan.tile_provider_fallback and processing_tile_gemm_has_output(ir)
+            case _: false
+        if self.profile == ProcessingBackendProfile.CpuReference or self.route.group == PROCESSING_GROUP_CPU_REFERENCE or
+                empty_scan or hybrid_host_operation or empty_tile_prefix or
                 hybrid_prefix or empty_selection_tile or empty_two_slot or empty_group_window or empty_rank or
-                empty_tile_rows or hybrid_tile_rows or empty_summary:
+                empty_tile_rows or hybrid_tile_rows or empty_summary or tile_provider_fallback:
             val no_work = match plan.validated.operation:
                 case ProcessingCpuOperation.ReduceU32(_): empty_summary
                 case ProcessingCpuOperation.SelectionTile(ir): not processing_selection_tile_has_source(ir)
@@ -891,7 +930,9 @@ class PreparedProcessingExecutor:
                 case ProcessingCpuOperation.TileRowReduction(ir): not processing_tile_row_reduction_has_output(ir)
                 case ProcessingCpuOperation.TileRowPrefix(ir): not processing_tile_row_prefix_has_output(ir)
                 case _: empty_scan or empty_group_window or empty_rank
-            val origin = if no_work: ProcessingBackendOrigin.NoWork else: ProcessingBackendOrigin.Host
+            val origin = if no_work: ProcessingBackendOrigin.NoWork
+                else if tile_provider_fallback: ProcessingBackendOrigin.CudaThenHost
+                else: ProcessingBackendOrigin.Host
             return match processing_submit_cpu(plan.validated, self.binding, slot_index, slot):
                 case Ok(result):
                     val bytes: u64? = match plan.validated.operation:
@@ -931,6 +972,16 @@ class PreparedProcessingExecutor:
         match plan.validated.operation:
             case ProcessingCpuOperation.TileGemm(ir):
                 if processing_tile_gemm_has_output(ir):
+                    match self.tile_gate.select_for_route(self.route):
+                        case Err(refusal):
+                            return ProcessingBackendOutcome.Rejected(refusal)
+                        case Ok(sel):
+                            if sel.host_fallback:
+                                return ProcessingBackendOutcome.Rejected(
+                                    "SPL-PROVIDER-ABI-001: provider-revoked: " + TILE_CUDA_NATIVE_PROVIDER_GROUP + ": revoked-before-execute")
+                            if plan.tile_provider_receipt_id != "" and sel.receipt.receipt_identity != plan.tile_provider_receipt_id:
+                                return ProcessingBackendOutcome.Rejected(
+                                    "SPL-PROVIDER-ABI-001: provider-receipt-mismatch: " + TILE_CUDA_NATIVE_PROVIDER_GROUP + ": " + sel.receipt.receipt_identity)
                     if not _matches_device(plan, self.device_owner, self.tile.session.ctx, self.tile.session.generation):
                         return ProcessingBackendOutcome.Rejected("processing-device-binding-mismatch")
                     if not self.tile.matches_aot_preparation(ir, plan.tile_aot_preparation_epoch):
