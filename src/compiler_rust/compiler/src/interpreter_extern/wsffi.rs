@@ -258,11 +258,77 @@ pub fn spl_backend_plugin_run_v1(args: &[Value]) -> Result<Value, CompileError> 
     }
 }
 
+#[cfg(any(unix, windows))]
+fn open_backend_library(provider: &[u8]) -> Result<*mut std::ffi::c_void, i32> {
+    #[cfg(unix)]
+    {
+        let Ok(path) = CString::new(provider) else {
+            return Err(100);
+        };
+        let library = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if library.is_null() {
+            Err(103)
+        } else {
+            Ok(library)
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+        let Ok(path) = std::str::from_utf8(provider) else {
+            return Err(100);
+        };
+        if path.contains('\0') {
+            return Err(100);
+        }
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let library = unsafe { LoadLibraryW(wide.as_ptr()) } as *mut std::ffi::c_void;
+        if library.is_null() {
+            Err(103)
+        } else {
+            Ok(library)
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+unsafe fn lookup_backend_symbol(library: *mut std::ffi::c_void, name: &CStr) -> *mut std::ffi::c_void {
+    #[cfg(unix)]
+    {
+        unsafe { libc::dlsym(library, name.as_ptr()) }
+    }
+
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *mut std::ffi::c_void;
+        }
+        unsafe { GetProcAddress(library as isize, name.to_bytes_with_nul().as_ptr()) }
+    }
+}
+
+#[cfg(any(unix, windows))]
+unsafe fn close_backend_library(library: *mut std::ffi::c_void) {
+    #[cfg(unix)]
+    unsafe {
+        libc::dlclose(library);
+    }
+
+    #[cfg(windows)]
+    unsafe {
+        extern "system" {
+            fn FreeLibrary(hLibModule: isize) -> i32;
+        }
+        FreeLibrary(library as isize);
+    }
+}
+
 /// Interpreter twin of `spl_backend_plugin_describe_v1`: reports the
 /// provider's real descriptor in the bridge envelope (result kind 5). Accepts
-/// the same retained-handle packet or legacy path as the native bridge. Only
-/// unix hosts load libraries here; other hosts report the same unsupported
-/// status as `spl_backend_plugin_run_v1`.
+/// the same retained-handle packet or legacy path as the native bridge. Unix
+/// and Windows hosts load libraries here; other hosts report status 102
+/// (matching `spl_backend_plugin_run_v1`).
 pub fn spl_backend_plugin_describe_v1(args: &[Value]) -> Result<Value, CompileError> {
     let Some(provider) = args.first().and_then(backend_bytes) else {
         return Ok(backend_envelope(100, 0, &[], &[]));
@@ -271,7 +337,7 @@ pub fn spl_backend_plugin_describe_v1(args: &[Value]) -> Result<Value, CompileEr
         return Ok(backend_envelope(100, 0, &[], &[]));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     unsafe {
         let (library, owned) = if provider.len() >= 4 && provider[0..4] == 0x3148_4253u32.to_le_bytes() {
             if provider.len() != 16 || provider[4..8] != 1u32.to_le_bytes() {
@@ -281,24 +347,20 @@ pub fn spl_backend_plugin_describe_v1(args: &[Value]) -> Result<Value, CompileEr
             if handle == 0 {
                 return Ok(backend_envelope(107, 0, &[], &[]));
             }
-            (handle as usize as *mut libc::c_void, false)
+            (handle as usize as *mut std::ffi::c_void, false)
         } else {
-            let Ok(path) = CString::new(provider) else {
-                return Ok(backend_envelope(100, 0, &[], &[]));
-            };
-            let library = libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
-            if library.is_null() {
-                return Ok(backend_envelope(103, 0, &[], &[]));
+            match open_backend_library(&provider) {
+                Ok(library) => (library, true),
+                Err(status) => return Ok(backend_envelope(status, 0, &[], &[])),
             }
-            (library, true)
         };
         let finish = |value| {
             if owned {
-                libc::dlclose(library);
+                close_backend_library(library);
             }
             Ok(value)
         };
-        let symbol = libc::dlsym(library, c"simple_backend_plugin_v1".as_ptr());
+        let symbol = lookup_backend_symbol(library, c"simple_backend_plugin_v1");
         if symbol.is_null() {
             return finish(backend_envelope(104, 0, &[], &[]));
         }
@@ -356,7 +418,7 @@ pub fn spl_backend_plugin_describe_v1(args: &[Value]) -> Result<Value, CompileEr
         finish(backend_envelope(0, 5, &payload, &[]))
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = provider;
         Ok(backend_envelope(102, 0, &[], &[]))
@@ -1334,5 +1396,84 @@ mod tests {
             Value::BorrowMut(b) => assert_eq!(*b.inner_mut(), Value::Bool(true)),
             other => panic!("expected BorrowMut, got {other:?}"),
         }
+    }
+
+    fn describe_status(args: &[Value]) -> i32 {
+        let result = spl_backend_plugin_describe_v1(args).expect("describe returns packed envelope");
+        let wire = result.byte_array_view().expect("packed byte envelope");
+        assert!(wire.len() >= BACKEND_BRIDGE_HEADER_SIZE_V1);
+        assert_eq!(
+            u32::from_le_bytes(wire[0..4].try_into().unwrap()),
+            BACKEND_BRIDGE_MAGIC_V1
+        );
+        assert_eq!(u32::from_le_bytes(wire[4..8].try_into().unwrap()), BACKEND_PLUGIN_ABI_V1);
+        i32::from_le_bytes(wire[8..12].try_into().unwrap())
+    }
+
+    #[test]
+    fn backend_plugin_describe_rejects_malformed_args_and_handles() {
+        assert_eq!(describe_status(&[]), 100);
+        assert_eq!(describe_status(&[Value::byte_array(Vec::new())]), 100);
+        assert_eq!(describe_status(&[Value::Int(1)]), 100);
+        assert_eq!(
+            describe_status(&[
+                Value::byte_array(b"a.dll".to_vec()),
+                Value::byte_array(b"b".to_vec()),
+            ]),
+            100
+        );
+
+        #[cfg(any(unix, windows))]
+        {
+            let mut short_packet = Vec::new();
+            short_packet.extend_from_slice(&0x3148_4253u32.to_le_bytes());
+            short_packet.extend_from_slice(&1u32.to_le_bytes());
+            assert_eq!(describe_status(&[Value::byte_array(short_packet)]), 107);
+
+            let mut bad_version = Vec::new();
+            bad_version.extend_from_slice(&0x3148_4253u32.to_le_bytes());
+            bad_version.extend_from_slice(&2u32.to_le_bytes());
+            bad_version.extend_from_slice(&1u64.to_le_bytes());
+            assert_eq!(describe_status(&[Value::byte_array(bad_version)]), 107);
+
+            let mut zero_handle = Vec::new();
+            zero_handle.extend_from_slice(&0x3148_4253u32.to_le_bytes());
+            zero_handle.extend_from_slice(&1u32.to_le_bytes());
+            zero_handle.extend_from_slice(&0u64.to_le_bytes());
+            assert_eq!(describe_status(&[Value::byte_array(zero_handle)]), 107);
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn backend_plugin_describe_validates_paths_and_loads_missing_as_103() {
+        assert_eq!(describe_status(&[Value::byte_array(b"bad\0provider.dll".to_vec())]), 100);
+        #[cfg(windows)]
+        assert_eq!(describe_status(&[Value::byte_array(vec![0xff, 0xfe])]), 100);
+
+        let missing = describe_status(&[Value::byte_array(
+            b"definitely_missing_provider_xyz_describe.dll".to_vec(),
+        )]);
+        assert_eq!(missing, 103);
+
+        #[cfg(target_os = "macos")]
+        let host_lib = "libSystem.B.dylib";
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let host_lib = "libc.so.6";
+        #[cfg(windows)]
+        let host_lib = "kernel32.dll";
+
+        assert_eq!(describe_status(&[Value::byte_array(host_lib.as_bytes().to_vec())]), 104);
+
+        let handle = match spl_dlopen(&[Value::text(host_lib)]).expect("dlopen host lib") {
+            Value::Int(h) if h > 0 => h as u64,
+            other => panic!("expected live handle for {host_lib}, got {other:?}"),
+        };
+        let mut retained = Vec::with_capacity(16);
+        retained.extend_from_slice(&0x3148_4253u32.to_le_bytes());
+        retained.extend_from_slice(&1u32.to_le_bytes());
+        retained.extend_from_slice(&handle.to_le_bytes());
+        assert_eq!(describe_status(&[Value::byte_array(retained)]), 104);
+        assert_eq!(spl_dlclose(&[Value::Int(handle as i64)]).unwrap(), Value::Int(0));
     }
 }
