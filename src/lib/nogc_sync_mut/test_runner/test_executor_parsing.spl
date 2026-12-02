@@ -9,7 +9,6 @@ use std.test_runner.test_runner_types.{
     TestFileResult, TestOptions, TestOmissionEvidence, TestOmissionStatus
 }
 use std.mcdc.dynamic_probe.{mcdc_dynamic_probe_controller_load_builtin_current_owner}
-use std.test_runner.test_runner_mcdc_report.{test_runner_result_with_mcdc_evidence}
 use std.test_runner.test_runner_files.{strip_ansi, read_file_content}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_write, file_delete, file_size, file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.io.file_ops.{file_create_exclusive}
@@ -1618,6 +1617,81 @@ fn extract_static_test_name(line: text) -> text:
             return "[pending] " + line[12:end]
     ""
 
+val _TE_MCDC_EVIDENCE_BYTE_CAP: i64 = 67108864
+val _TE_MCDC_EVIDENCE_ROW_CAP: i64 = 1000000
+val _TE_MCDC_EVIDENCE_HEADER: text = "MCDC-EVIDENCE-v1"
+val _TE_MCDC_EVIDENCE_INVALID: text = "MCDC-EVIDENCE-invalid"
+
+fn _te_mcdc_transport_row(line: text) -> bool:
+    line.starts_with("counters|") or line.starts_with("condition|") or
+        line.starts_with("exclusion|") or line.starts_with("obligation|") or
+        line.starts_with("evaluation|") or line.starts_with("formal-context|") or
+        line.starts_with("context-evidence|")
+
+fn _te_extract_mcdc_evidence_v1(output: text) -> text:
+    if output.len() > _TE_MCDC_EVIDENCE_BYTE_CAP: return _TE_MCDC_EVIDENCE_INVALID
+    var rows: [text] = []
+    var found = 0
+    var in_block = false
+    var explicit_block = false
+    var counter_rows = 0
+    for raw in output.split("\n"):
+        val line = raw.trim()
+        if line == MCDC_EVIDENCE_OUTPUT_BEGIN:
+            if in_block or found > 0: return _TE_MCDC_EVIDENCE_INVALID
+            in_block = true
+            explicit_block = true
+            continue
+        if line == MCDC_EVIDENCE_OUTPUT_END:
+            if not in_block or not explicit_block: return _TE_MCDC_EVIDENCE_INVALID
+            in_block = false
+            found = found + 1
+            continue
+        if line == _TE_MCDC_EVIDENCE_HEADER:
+            if in_block and rows.len() > 0: return _TE_MCDC_EVIDENCE_INVALID
+            if not in_block:
+                if found > 0: return _TE_MCDC_EVIDENCE_INVALID
+                in_block = true
+                explicit_block = false
+            rows.push(line)
+            continue
+        if in_block:
+            if _te_mcdc_transport_row(line):
+                if rows.len() >= _TE_MCDC_EVIDENCE_ROW_CAP + 1:
+                    return _TE_MCDC_EVIDENCE_INVALID
+                if line.starts_with("counters|"):
+                    counter_rows = counter_rows + 1
+                rows.push(line)
+            elif explicit_block and line != "":
+                return _TE_MCDC_EVIDENCE_INVALID
+            elif not explicit_block:
+                in_block = false
+                found = found + 1
+    if explicit_block and in_block: return _TE_MCDC_EVIDENCE_INVALID
+    if not explicit_block and in_block: found = found + 1
+    if found == 0: return ""
+    if (found != 1 or rows.len() == 0 or rows[0] != _TE_MCDC_EVIDENCE_HEADER or
+            counter_rows != 1):
+        return _TE_MCDC_EVIDENCE_INVALID
+    rows.join("\n")
+
+pub fn test_runner_result_with_mcdc_evidence(
+    result: TestFileResult, combined_output: text
+) -> TestFileResult:
+    if (not combined_output.contains(_TE_MCDC_EVIDENCE_HEADER) and
+            not combined_output.contains(MCDC_EVIDENCE_OUTPUT_BEGIN)):
+        return result
+    val evidence = _te_extract_mcdc_evidence_v1(combined_output)
+    TestFileResult(
+        path: result.path, passed: result.passed, failed: result.failed,
+        skipped: result.skipped, pending: result.pending,
+        duration_ms: result.duration_ms, peak_rss_kib: result.peak_rss_kib, setup_ms: result.setup_ms,
+        error: result.error, timed_out: result.timed_out, cached: result.cached,
+        in_development: result.in_development, mcdc_evidence_v1: evidence,
+        blocked: result.blocked, unsupported: result.unsupported,
+        omission_evidence: result.omission_evidence
+    )
+
 # =========================================================================
 # Exports
 # =========================================================================
@@ -1639,3 +1713,4 @@ export coverage_wrapper_suffix, build_coverage_wrapper
 export build_coverage_wrapper_checked
 export extract_coverage_sdn, strip_coverage_blocks
 export list_tests_static, extract_static_test_name
+export test_runner_result_with_mcdc_evidence

@@ -8,7 +8,6 @@
 #   - test_runner_modes.spl: Execution modes (doctest, combined, parallel, container),
 #                            result parsing, categorization, warnings, database updates
 
-use app.test_runner_new.test_query_cli.{test_query_subcommand_args, run_test_query_cli}
 use std.nogc_sync_mut.io.env_ops.{env_set, env_get}
 use std.nogc_sync_mut.spec.dir_prevention.{DIR_PREVENTION_ENV, dir_prevention_env_value}
 use std.nogc_sync_mut.host_limits.{host_limit_value}
@@ -39,13 +38,11 @@ use std.nogc_sync_mut.test_runner.source_route.{source_has_bdd_structure}
 use std.test_runner.test_runner_execute.{run_test_file_interpreter, run_test_file_smf, run_test_file_native, run_test_file_compile, run_test_file_safe_mode}
 use std.test_runner.test_executor_lanes.{run_test_file_composite}
 use std.test_runner.test_runner_output.{combined_test_run_sdn, print_result, print_summary}
-use std.test_runner.test_runner_mcdc_report.{test_runner_mcdc_run_gate}
+use app.test_runner_new.mcdc_gate_seam.{test_runner_mcdc_run_gate}
 use std.test_runner.test_runner_config.{resolve_effective_profile, report_free_mem, mode_to_str, propagate_env_vars, mcdc_mode_error_message, get_cli_args, get_flag_value, handle_run_management, has_run_management_flag}
 use app.test_runner_new.cover_admission.{cover_admitted_files, cover_append_failures}
 use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args}
-use app.test_runner_new.sdn_wrapper.{run_test_sdn_wrapper}
 use app.test_runner_new.test_runner_worker_admission.{test_runner_admitted_worker_count, test_runner_auto_worker_budget_from_host_v1}
-use app.test_daemon.session_scheduler.{schedule_session_tests, schedule_summary, schedule_flatten, schedule_session_file_paths, schedule_local_file_paths}
 # MEMORY DEBUG: groups 3-9 commented out to isolate memory usage
 # GROUP 3: Container
 # use sequential_container.{SequentialContainerConfig, sequential_container_run_all_tests}
@@ -81,18 +78,19 @@ use std.test_runner.shutdown.{shutdown_graceful}
 use std.test_runner.test_runner_async.{run_tests_parallel_with_monitoring, get_cpu_count}
 # GROUP 7: Lifecycle imports
 # use app.test_runner_new.runner_lifecycle.{cleanup_all_children, lifecycle_enable_heartbeat, lifecycle_send_heartbeat}
-# GROUP 7b: QEMU test runner + classification
-use std.test_runner.test_classification.{separate_qemu_tests, classify_test_session, separate_session_tests}
-use std.test_runner.qemu_test_runner.{run_qemu_tests_all}
+# GROUP 7b: QEMU test runner + classification + session sharing seam
 use std.test_runner.parallel_progress.{persist_parallel_normal_progress}
-# Session sharing: daemon client + broker
-use app.test_daemon.client.{test_daemon_ensure_responsive, test_submit_and_wait, test_submit_native_and_wait, test_daemon_status, test_daemon_stop}
-use app.test_daemon.types.{TestDaemonConfig, test_daemon_config_default, TestResult}
-use app.test_daemon.light_protocol.{aggregate_spec_file_verdict_line}
+use app.test_runner_new.test_daemon_seam.{
+    TestDaemonConfig, test_daemon_config_default, TestResult,
+    TestSessionMeta, classify_test_session, separate_session_tests,
+    schedule_session_tests, schedule_session_file_paths, schedule_summary,
+    separate_qemu_tests, run_qemu_tests_all,
+    test_daemon_ensure_responsive, test_submit_and_wait, test_submit_native_and_wait,
+    aggregate_spec_file_verdict_line
+}
 val TRESP_COMPLETED: i64 = 2
 val TRESP_FAILED: i64 = 3
 val TRESP_CACHED: i64 = 6
-use app.test_daemon.session_types.{TestSessionMeta, meta_needs_session, meta_to_session_key, session_kind_name}
 # GROUP 8: Signal handler imports (with fallback)
 # use app.test_runner_new.process_tracker.{tracker_kill_all_children, tracker_stop_all_containers}
 # GROUP 9: Closure warnings
@@ -1439,18 +1437,43 @@ fn summarize_test_results(results: [TestFileResult]) -> TestRunResult:
 # Main Entry Point
 # =========================================================================
 
+val TEST_QUERY_LANE_ENTRY = "src/app/test_runner_new/test_query_lane_main.spl"
+val TEST_SDN_LANE_ENTRY = "src/app/test_runner_new/test_sdn_lane_main.spl"
+
+fn _test_query_subcommand_args(args: [text]) -> [text]:
+    val start = if args.len() > 0 and args[0] == "test": 1 else: 0
+    if start >= args.len():
+        return []
+    if args[start] != "query" and args[start] != "explain":
+        return []
+    args.slice(start, args.len())
+
+fn _run_optional_runner_lane(entry_path: text, sub_args: [text]) -> i64:
+    var child_args: [text] = ["run", entry_path]
+    for a in sub_args:
+        child_args.push(a)
+    val (stdout, stderr, code) = process_run_bounded(find_simple_binary(), child_args, 600000, TEST_OUTPUT_CAPTURE_BYTES)
+    if stdout != "":
+        val clean_out = if stdout.ends_with("\n"): stdout[0:stdout.len() - 1] else: stdout
+        print clean_out
+    if stderr != "":
+        val clean_err = if stderr.ends_with("\n"): stderr[0:stderr.len() - 1] else: stderr
+        eprint clean_err
+    code
+
 fn run_test_cli() -> i64:
     # Read-only TestDB subcommands never reach the runner, its lock or its save path.
     val raw_args = get_cli_args()
-    if test_query_subcommand_args(raw_args).len() > 0:
-        return run_test_query_cli(raw_args).value
+    val query_args = _test_query_subcommand_args(raw_args)
+    if query_args.len() > 0:
+        return _run_optional_runner_lane(TEST_QUERY_LANE_ENTRY, query_args)
     val parsed = match parse_private_sdn_worker_args(get_cli_args(), env_get("SIMPLE_TEST_SDN_WORKER_AUTH") == "1"):
         case Ok(value): value
         case Err(reason):
             eprint "ERROR: {reason}"
             return 2
     if parsed.public_sdn_requested:
-        return run_test_sdn_wrapper(parsed.forwarded_args) as i64
+        return _run_optional_runner_lane(TEST_SDN_LANE_ENTRY, parsed.forwarded_args)
     # `--kind=<k>` selects one test kind; in-runner kinds become their
     # existing flags, external kinds (rust, shs-selftest, c-runtime) are
     # dispatched to std.test_runner.test_kinds after argument validation.
