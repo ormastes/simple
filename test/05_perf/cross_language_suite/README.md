@@ -90,15 +90,15 @@ useful for correctness and existing ratchets, with these scope differences.
 | A03 sieve | Matched sieve_u8 (legacy sieve separate) | Native byte storage proof and timing; bitset lane separate |
 | A04 sorting | Matched sort_i32 (legacy sort_int64 remains separate) | Native layout, kernel-only measurements and scaling |
 | A05 search | Matched search_i32 | Native dense i32 layout and kernel-only timing |
-| A06 map | word_freq_hash | Matched integer/text key load-factor/probe semantics |
+| A06 map | Matched map_i32 (word_freq_hash separate) | Idiomatic map and text key lane; measured representation |
 | A07 string building | Matched string_bytes | Idiomatic String/rope lane, real materialization policy and timing |
 | A08 UTF-8 traversal | Matched utf8_scalar | Physical runtime byte storage, invalid-text policy and timing |
-| A09 byte hash | sha256_throughput | Audit actual provider, match algorithms and size ladder |
+| A09 byte checksum | Matched adler32_bytes (sha256_throughput separate) | Accelerated/cryptographic provider lanes separate |
 | A10 structured parser | json_parse_serialize | Match schema, accepted/rejected inputs and outcomes |
 | A11 BFS | Matched csr_bfs (legacy dijkstra_graph remains separate) | Large graph scaling, physical array representation and timing |
 | A12 allocation | binary_trees (related) | Live-set size, traversal/release and named memory metrics |
 | A13 FP64 dot | Matched dot_f64 (spectral_norm separate) | Native representation and kernel-only timing; general inexact FP error policy separate |
-| A14 blocked matrix multiply | matmul | Matched tile/block sizes, strict FP policy |
+| A14 blocked matrix multiply | Matched matmul_f64_blocked (matmul separate) | Physical FP64 layout, kernel timing, 512-dimension oracle not yet admitted |
 | A15 recursion | Matched fib_i64 (queens separate) | Actual generated call path and native/JIT timing |
 | A16 workers | check-cross-language-perf.shs fanout/worker controls | Fixed total work and deterministic scaling matrix |
 
@@ -163,6 +163,51 @@ Both families require exact LF output, include allocation/input construction,
 kernel and result reporting in the complete-task row, and do not establish
 kernel-only or warm JIT performance. Modern SSpec controls live in
 `matched_dot_f64_spec.spl` and `matched_fib_i64_spec.spl`.
+
+### A06, A09 and A14 matched complete-task rows
+
+A06 uses i32 keys i*4, power-of-two capacity greater than 2*count, hash
+k*65599 mod capacity, linear probing, update every third key and a query miss
+every third query. The result binds hit/miss counts, query digest and final
+key-order digest. This is not the idiomatic text Dict lane.
+
+A09 uses scalar Adler32 over bytes (seed+i*17) mod 256, fixed modulus 65,521,
+without accelerator or foreign hash substitution. The distinct SHA256
+throughput lane retains its provider-specific identity.
+
+A14 uses the same block size 16, f64 source fixture and independent output
+digest in every peer. The n=17 row exercises a non-multiple tail. The n=512
+case is not registered until its independent oracle and actual peers pass.
+
+| ID | Case | Args | Exact LF output |
+|---|---|---|---|
+| A06 | map_i32_1k | 1000 4000 | map_i32=2666,1334,682271159,675617121 |
+| A06 | map_i32_100k | 100000 1000000 | map_i32=666666,333334,39868895,422369412 |
+| A09 | adler32_4k | 123 4096 | adler32=2904684650 |
+| A09 | adler32_256k | 123 262144 | adler32=2909609443 |
+| A09 | adler32_8m | 123 8388608 | adler32=1526250606 |
+| A14 | matmul_f64_blocked_n17 | 17 | matmul_f64=914254697 |
+| A14 | matmul_f64_blocked_n32 | 32 | matmul_f64=52531990 |
+| A14 | matmul_f64_blocked_n128 | 128 | matmul_f64=460280814 |
+
+The existing opt-in registry and observer selftest checks all 42 matched case configurations, peer files, canonical numeric args, duplicate IDs and scoped LF policy without requiring a compiler. Actual peer oracle and admitted execution evidence remain separate.
+
+### Pending matched contracts
+
+A10 structured JSON is not equivalent to the legacy parser's restricted
+ASCII-name/truncation behavior. The exact schema, accepted/rejected input and
+peer qualification plan is recorded in
+[matched A10 JSON contract](../../../doc/03_plan/compiler/perf/matched_a10_json_contract_2026-12-02.md).
+No matched A10 row is registered yet.
+
+A12 allocate/traverse/release remains separate from the legacy binary_trees
+workload until fixed live-set size, ownership/release contract, allocation
+counts and platform memory metrics are established across runtimes.
+
+A16 worker scaling requires fixed total work, deterministic checksum and
+actual worker/runtime-pool evidence, with 1/2/4/... workers and launch versus
+kernel boundaries distinct. Existing fanout probes are not relabeled as
+qualified matched scaling.
 
 ### Additional initial matched workload cases
 
