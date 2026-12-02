@@ -93,6 +93,29 @@ fn record_flattened_global(owner: Option<&Arc<str>>, name: String, value: Value)
     });
 }
 
+/// Declaring module the flattening loader stamped on a declaration, or
+/// `<entry>` for the entry script's own (the `FUNCTION_MODULE_OWNER` sentinel).
+fn flattened_decl_owner(attributes: &[Attribute]) -> Arc<str> {
+    attributes
+        .iter()
+        .find_map(|a| {
+            a.name
+                .strip_prefix(FLATTEN_MODULE_OWNER_ATTR_PREFIX)
+                .map(|raw| Arc::from(normalize_path_key(Path::new(raw)).to_string_lossy().as_ref()))
+        })
+        .unwrap_or_else(|| Arc::from("<entry>"))
+}
+
+/// `<static_key>__<method>`; a key other than the bare `name` records the bare
+/// `<name>__<method>` as shared, so a call resolves through the `name` the
+/// caller sees.
+fn flattened_static_name(static_key: &str, name: &str, method: &str) -> String {
+    if static_key != name {
+        crate::interpreter::note_shared_enum_static(format!("{name}__{method}"));
+    }
+    format!("{static_key}__{method}")
+}
+
 /// A class renamed to its owner-exact symbol (same-named classes of several
 /// flattened modules) is ALSO registered under its source name, exactly as
 /// before the rename (last registration wins), so a lookup that bypasses the
@@ -729,6 +752,10 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                 simple_runtime::value::register_enum_variants(e.variants.iter().map(|v| v.name.as_str()));
                 let arc_e = Arc::new(e.clone());
                 crate::interpreter::record_flattened_owner_enum(&arc_e);
+                // Census before any static registers (second pass): an enum's
+                // statics, and an `impl` of it anywhere in the unit, key by
+                // `enum_static_key`.
+                crate::interpreter::note_enum_owner(&e.name, &flattened_decl_owner(&e.attributes));
                 enums.insert(e.name.clone(), Arc::clone(&arc_e));
                 GLOBAL_ENUMS.with(|cell| {
                     crate::interpreter::interpreter_module::module_evaluator::evaluation_helpers::warn_on_ambiguous_bare_enum_name(
@@ -951,10 +978,13 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                 );
                 // Register static methods as mangled free functions (EnumName__method),
                 // overload-tracked like a class's, so `Opt__make(..)` is scored.
+                // Keyed by owner (`enum_static_key`): same-named enums of two
+                // flattened modules must not pool their statics.
+                let static_key = crate::interpreter::enum_static_key(&e.name, &flattened_decl_owner(&e.attributes));
                 for method in &e.methods {
                     let is_static = method.is_static || !method.params.iter().any(|p| p.name == "self");
                     if is_static {
-                        let mangled = format!("{}__{}", e.name, method.name);
+                        let mangled = flattened_static_name(&static_key, &e.name, &method.name);
                         let arc_method = Arc::new(method.clone());
                         functions.insert(mangled.clone(), Arc::clone(&arc_method));
                         FUNCTION_OVERLOADS.with(|cell| {
@@ -1147,12 +1177,20 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                             .extend(impl_block.methods.iter().map(tagged_method));
                     }
 
-                    // Register static methods from impl blocks as mangled free functions
+                    // Register static methods from impl blocks as mangled free functions.
+                    // An `impl` of an enum its own module declares keys them like
+                    // the enum's own statics, wherever the `impl` sits.
+                    let impl_owner = flattened_decl_owner(&impl_block.attributes);
+                    let static_key = if crate::interpreter::enum_declared_by(&type_name, &impl_owner) {
+                        crate::interpreter::enum_static_key(&type_name, &impl_owner)
+                    } else {
+                        type_name.clone()
+                    };
                     for method in &impl_block.methods {
                         let method = tagged_method(method);
                         let is_static = method.is_static || !method.params.iter().any(|p| p.name == "self");
                         if is_static {
-                            let mangled = format!("{}__{}", type_name, method.name);
+                            let mangled = flattened_static_name(&static_key, &type_name, &method.name);
                             let arc_method = Arc::new(method);
                             FUNCTION_MODULE_OWNER.with(|cell| {
                                 cell.borrow_mut()
