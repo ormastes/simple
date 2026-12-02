@@ -4,12 +4,12 @@
 # 1. Basic-block superinstruction peephole fusion in wasm_decode.spl:
 #    - local.get + local.get + i32.add/sub/mul (+/- local.set)
 #    - local.get + i32.const + i32.add/sub (+/- local.set)
-#    - local.get + local.get/i32.const + i32.icmp + br_if (void & value arity)
-#    - No fusion across block/loop/if/else/end boundaries
+#    - local.get + local.get/i32.const + i32.icmp + br_if (void & value arity, signed & unsigned)
+#    - No fusion across block/loop/if/else/end or local.tee boundaries
 #    - Exact step budget (inst.max_steps) accounting for 3-op and 4-op superinstructions
 # 2. Fast linear memory loads/stores in wasm_exec.spl:
 #    - Aligned (word-backed) and unaligned i32/i64/f32/f64 load & store
-#    - Subword store8 + memory.fill + memory.grow word-cache coherence
+#    - Subword store8/store16 (including cross-8-byte word boundary) + memory.fill + memory.copy + memory.grow word-cache coherence
 #    - 64-bit addr + offset overflow & negative out-of-bounds traps
 
 use std.spec.*
@@ -21,9 +21,9 @@ use std.nogc_sync_mut.js.wasm.wasm_exec.{
     wasm_invoke, WASM_STATUS_OK, WASM_STATUS_TRAP
 }
 
-val M1_SUPERINST_HEX = "0061736d01000000010c0260027f7f017f60017f017f03090800000100000100000776080b6164645f7375625f6d756c00000a6c7365745f636861696e00010b636f6e73745f636861696e00020c636d70325f62725f766f696400030b636d70325f62725f76616c000410636d705f636f6e73745f62725f76616c00050e6e6f5f63726f73735f626c6f636b0006086c6f6f705f73756d00070a9301080d00200020016a200020016b6c0b1200200020016a2100200020016c210020000b0e002000410a6a21002000417d6b0b1200024020002001480d0041e3000f0b412a0b1200027f41cd00200020014e0d001a410b0b0b1100027f413720004105460d001a41160b0b0a002000027f20010b6a0b1e01017f0340200220006a2102200141016b210120014100470d000b20020b"
+val M1_SUPERINST_HEX = "0061736d01000000010c0260027f7f017f60017f017f030d0c00000100000100000001000007b2010c0b6164645f7375625f6d756c00000a6c7365745f636861696e00010b636f6e73745f636861696e00020c636d70325f62725f766f696400030b636d70325f62725f76616c000410636d705f636f6e73745f62725f76616c00050e6e6f5f63726f73735f626c6f636b0006086c6f6f705f73756d00070d696d756c5f6c7365745f73756200080e636f6e73745f6164645f6f6e6c7900090a636d705f6c74755f6272000a0b7465655f6e6f5f66757365000b0ac9010c0d00200020016a200020016b6c0b1200200020016a2100200020016c210020000b0e002000410a6a21002000417d6b0b1200024020002001480d0041e3000f0b412a0b1200027f41cd00200020014e0d001a410b0b0b1100027f413720004105460d001a41160b0b0a002000027f20010b6a0b1e01017f0340200220006a2102200141016b210120014100470d000b20020b1100200020016c200020016b210020006a0b0700200041116a0b1100027f412120002001490d001a412c0b0b09002000200122006a0b"
 
-val M2_MEMORY_HEX = "0061736d01000000012f0960027f7f0060017f017f60027f7e0060017f017e60027f7d0060017f017d60027f7c0060017f017c60037f7f7f00030d0c000102030405060700080101050401010104077c0c0773746f726533320000066c6f6164333200010773746f726536340002066c6f6164363400030873746f72656633320004076c6f616466333200050873746f72656636340006076c6f616466363400070673746f7265380008076d656d66696c6c0009076d656d67726f77000a0b6c6f616433325f6f666638000b0a6e0c0900200020013602000b070020002802000b0900200020013703000b070020002903000b0900200020013802000b070020002a02000b0900200020013903000b070020002b03000b0900200020013a00000b0b00200020012002fc0b000b0600200040000b070020002802080b"
+val M2_MEMORY_HEX = "0061736d01000000012f0960027f7f0060017f017f60027f7e0060017f017e60027f7d0060017f017d60027f7c0060017f017c60037f7f7f00030f0e00010203040506070008010100080504010101040790010e0773746f726533320000066c6f6164333200010773746f726536340002066c6f6164363400030873746f72656633320004076c6f616466333200050873746f72656636340006076c6f616466363400070673746f7265380008076d656d66696c6c0009076d656d67726f77000a0b6c6f616433325f6f666638000b0773746f72653136000c076d656d636f7079000d0a85010e0900200020013602000b070020002802000b0900200020013703000b070020002903000b0900200020013802000b070020002a02000b0900200020013903000b070020002b03000b0900200020013a00000b0b00200020012002fc0b000b0600200040000b070020002802080b0900200020013b01000b0c00200020012002fc0a00000b"
 
 class WasmPerfSession:
     module: WasmModule
@@ -56,7 +56,7 @@ fn _run_export(s: WasmPerfSession, name: text, args: [i64]) -> text:
     "{s.inst.results[0]}"
 
 describe "WASM engine superinstructions (TODO 723)":
-    it "fuses local arithmetic chains in basic blocks without crossing block boundaries":
+    it "fuses local arithmetic chains in basic blocks without crossing block or tee boundaries":
         val s = _open_session(M1_SUPERINST_HEX)
         expect(s.error).to_equal("")
 
@@ -78,10 +78,11 @@ describe "WASM engine superinstructions (TODO 723)":
         expect(c2[0]).to_equal(0x208)
         expect(c2[4]).to_equal(0x207)
 
-        # f3/f4/f5: cmp_br_if superinstructions
+        # f3/f4/f5/f10: cmp_br_if superinstructions
         expect(s.module.funcs[3].code[0]).to_equal(0x20A)
         expect(s.module.funcs[4].code[2]).to_equal(0x20A)
         expect(s.module.funcs[5].code[2]).to_equal(0x20B)
+        expect(s.module.funcs[10].code[2]).to_equal(0x20A)
 
         # f6: no_cross_block -> local.get 0 | block | local.get 1 | end | i32.add | end (no fusion!)
         val c6 = s.module.funcs[6].code
@@ -89,10 +90,23 @@ describe "WASM engine superinstructions (TODO 723)":
         expect(c6[2]).to_equal(0x20)
         expect(c6[4]).to_equal(0x6A)
 
-    it "computes exact arithmetic, aliasing local.set, and conditional branches":
+        # f8/f9: LGET2_IMUL (0x202), LGET2_ISUB_LSET (0x204), LGET_ICONST_IADD (0x206)
+        val c8 = s.module.funcs[8].code
+        expect(c8[0]).to_equal(0x202)
+        expect(c8[3]).to_equal(0x204)
+        expect(s.module.funcs[9].code[0]).to_equal(0x206)
+
+        # f11: tee_no_fuse -> local.tee breaks peephole before i32.add
+        val c11 = s.module.funcs[11].code
+        expect(c11[0]).to_equal(0x20)
+        expect(c11[4]).to_equal(0x22)
+        expect(c11[6]).to_equal(0x6A)
+
+    it "computes exact arithmetic, aliasing local.set, unsigned compare, and conditional branches":
         val s = _open_session(M1_SUPERINST_HEX)
         expect(_run_export(s, "add_sub_mul", [10, 3])).to_equal("91")
-        expect(_run_export(s, "add_sub_mul", [-2147483648, 1])).to_equal("2147483647")
+        # wrap32((-2147483648 + 1) * (-2147483648 - 1)) = wrap32((-2147483647) * 2147483647) = -1
+        expect(_run_export(s, "add_sub_mul", [-2147483648, 1])).to_equal("-1")
 
         expect(_run_export(s, "lset_chain", [4, 5])).to_equal("45")
         expect(_run_export(s, "const_chain", [7])).to_equal("20")
@@ -109,6 +123,11 @@ describe "WASM engine superinstructions (TODO 723)":
 
         expect(_run_export(s, "no_cross_block", [19, 23])).to_equal("42")
         expect(_run_export(s, "loop_sum", [7, 6])).to_equal("42")
+        expect(_run_export(s, "imul_lset_sub", [6, 4])).to_equal("26")
+        expect(_run_export(s, "const_add_only", [25])).to_equal("42")
+        expect(_run_export(s, "cmp_ltu_br", [-1, 5])).to_equal("44")
+        expect(_run_export(s, "cmp_ltu_br", [5, -1])).to_equal("33")
+        expect(_run_export(s, "tee_no_fuse", [10, 5])).to_equal("15")
 
     it "charges exact instruction step counts for fused superinstructions":
         val s_ok = _open_session(M1_SUPERINST_HEX)
@@ -159,7 +178,7 @@ describe "WASM engine fast linear memory access (TODO 724)":
         expect(_run_export(s, "storef64", [64, 4614256656552045848])).to_equal("ok")
         expect(_run_export(s, "loadf64", [64])).to_equal("4614256656552045848")
 
-    it "keeps mem_words coherent across store8, memory.fill, and memory.grow":
+    it "keeps mem_words coherent across store8, store16 boundary, memory.fill, memory.copy, and memory.grow":
         val s = _open_session(M2_MEMORY_HEX)
 
         # store8 mutating a single byte updates aligned i32.load word cache
@@ -167,11 +186,21 @@ describe "WASM engine fast linear memory access (TODO 724)":
         expect(_run_export(s, "store8", [1, 0xAB])).to_equal("ok")
         expect(_run_export(s, "load32", [0])).to_equal("287484740")
 
-        # memory.fill updates aligned i32 & i64 reads
+        # store16 crossing 8-byte word boundary (a=7 -> bytes 7 and 8) updates both word 0 and word 1
+        expect(_run_export(s, "store64", [0, 0])).to_equal("ok")
+        expect(_run_export(s, "store64", [8, 0])).to_equal("ok")
+        expect(_run_export(s, "store16", [7, 0xABCD])).to_equal("ok")
+        expect(_run_export(s, "load32", [4])).to_equal("-855638016")
+        expect(_run_export(s, "load32", [8])).to_equal("171")
+
+        # memory.fill and memory.copy update aligned i32 & i64 reads
         expect(_run_export(s, "memfill", [80, 0x5A, 16])).to_equal("ok")
         expect(_run_export(s, "load32", [80])).to_equal("1515870810")
         expect(_run_export(s, "load32", [84])).to_equal("1515870810")
         expect(_run_export(s, "load64", [88])).to_equal("6510615555426900570")
+        expect(_run_export(s, "memcopy", [96, 80, 16])).to_equal("ok")
+        expect(_run_export(s, "load64", [96])).to_equal("6510615555426900570")
+        expect(_run_export(s, "load32", [108])).to_equal("1515870810")
 
         # memory.grow expands word cache so page 1+ fast paths work cleanly
         expect(_run_export(s, "memgrow", [1])).to_equal("1")
