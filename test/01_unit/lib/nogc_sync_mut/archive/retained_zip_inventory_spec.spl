@@ -1,0 +1,146 @@
+"""
+Strict retained ZIP inventory for a flat reviewed artifact envelope.
+
+## Overview
+
+Read bounded metadata through a single retained handle. STORE payload ranges
+are inventoried only after exact central and local coverage. The scenarios
+exercise archive files on disk and do not authorize extraction or promotion.
+
+## Examples
+
+Run the scenarios with the admitted Windows or Linux FullCLI.
+Execution evidence is pending an admitted runtime.
+
+**Requirements:** N/A
+**Plan:** doc/08_tracking/todo/package_registry_remaining_acceptance_2026-12-02.md
+**Design:** doc/05_design/infra/archived_candidate_preflight.md
+**Research:** N/A
+"""
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.archive.zip_reader.{RetainedZipLimits, RetainedZipMember, inspect_retained_flat_zip}
+use std.nogc_sync_mut.io.retained_file.{retained_file_open, retained_file_read_exact_at}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_remove}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+
+# Standard ZIP32 STORE fixture produced independently with Python zipfile.
+# Two ordinary DOS entries, no comments, extras or descriptors.
+fn _fixture() -> [u8]:
+    [
+        80u8, 75u8, 3u8, 4u8, 20u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 130u8, 93u8, 146u8, 4u8,
+        213u8, 6u8, 3u8, 0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 97u8, 46u8,
+        98u8, 105u8, 110u8, 0u8, 255u8, 17u8, 80u8, 75u8, 3u8, 4u8, 20u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 130u8, 93u8, 8u8, 36u8, 23u8, 68u8, 2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8,
+        5u8, 0u8, 0u8, 0u8, 98u8, 46u8, 115u8, 104u8, 97u8, 119u8, 88u8, 80u8, 75u8, 1u8, 2u8, 20u8,
+        0u8, 20u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 130u8, 93u8, 146u8, 4u8, 213u8, 6u8, 3u8,
+        0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 32u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 97u8, 46u8, 98u8, 105u8, 110u8, 80u8, 75u8,
+        1u8, 2u8, 20u8, 0u8, 20u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 130u8, 93u8, 8u8, 36u8,
+        23u8, 68u8, 2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 32u8, 0u8, 0u8, 0u8, 38u8, 0u8, 0u8, 0u8, 98u8, 46u8, 115u8, 104u8,
+        97u8, 80u8, 75u8, 5u8, 6u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 2u8, 0u8, 102u8, 0u8, 0u8,
+        0u8, 75u8, 0u8, 0u8, 0u8, 0u8, 0u8
+    ]
+
+fn _limits() -> RetainedZipLimits:
+    RetainedZipLimits(max_metadata_bytes: 194u64, max_member_bytes: 3u64, max_total_expanded_bytes: 5u64)
+
+fn _inspect(bytes: [u8], names: [text], limits: RetainedZipLimits) -> Result<[RetainedZipMember], text>:
+    val root = secure_temp_dir(".", "retained-zip-inventory-").unwrap()
+    val path = root + "/fixture.zip"
+    var output = retained_file_open(path, bytes.len() as u64, true).unwrap()
+    expect(output.write(bytes).unwrap()).to_equal(true)
+    expect(output.close()).to_equal(true)
+    var input = retained_file_open(path, bytes.len() as u64).unwrap()
+    expect(input.read_exact(1).unwrap()).to_equal([80u8])
+    val result = inspect_retained_flat_zip(input, names, limits)
+    expect(input.position).to_equal(1u64)
+    if result.is_ok():
+        val members = result.unwrap()
+        expect(retained_file_read_exact_at(input, members[0].data_offset, members[0].compressed_size as i64).unwrap()).to_equal([0u8, 255u8, 17u8])
+        expect(retained_file_read_exact_at(input, members[1].data_offset, members[1].compressed_size as i64).unwrap()).to_equal([119u8, 88u8])
+    expect(input.close()).to_equal(true)
+    expect(file_remove(path)).to_equal(true)
+    expect(dir_remove(root, false)).to_equal(true)
+    result
+
+describe "Strict retained flat ZIP inventory":
+    it "returns exact stored payload ranges on the original handle":
+        step("Inspect a standard two-member STORE archive at exact metadata and expansion limits")
+        val members = _inspect(_fixture(), ["a.bin", "b.sha"], _limits()).unwrap()
+        expect(members.len()).to_equal(2)
+        expect(members[0].name).to_equal("a.bin")
+        expect(members[1].name).to_equal("b.sha")
+        expect(members[0].data_offset).to_equal(35u64)
+        expect(members[1].data_offset).to_equal(73u64)
+        expect(members[0].expanded_size).to_equal(3u64)
+        expect(members[1].compressed_size).to_equal(2u64)
+        expect(members[0].crc32).to_equal(114623634u32)
+        expect(members[1].crc32).to_equal(1142367240u32)
+        expect(members[0].flags).to_equal(0u16)
+        expect(members[0].method).to_equal(0u16)
+        step("Accept the standard Unix regular-file mode without changing data ranges")
+        var unix = _fixture()
+        unix[80] = 3u8
+        unix[115] = 164u8
+        unix[116] = 129u8
+        unix[131] = 3u8
+        unix[166] = 164u8
+        unix[167] = 129u8
+        val unix_members = _inspect(unix, ["a.bin", "b.sha"], _limits()).unwrap()
+        expect(unix_members[0].data_offset).to_equal(35u64)
+        expect(unix_members[1].data_offset).to_equal(73u64)
+
+    it "refuses mismatched member names and insufficient metadata or expansion budgets":
+        step("Require the full exact name set and forbid aliasing in the reviewed allowlist")
+        expect(_inspect(_fixture(), ["a.bin"], _limits()).unwrap_err()).to_equal("ZIP_RETAINED_MEMBER_COUNT")
+        expect(_inspect(_fixture(), ["a.bin", "other.sha"], _limits()).unwrap_err()).to_equal("ZIP_RETAINED_MEMBER_ALLOWLIST")
+        expect(_inspect(_fixture(), ["a.bin", "A.BIN"], _limits()).unwrap_err()).to_equal("ZIP_RETAINED_ALLOWLIST")
+        var duplicate = _fixture()
+        for i in 0..5:
+            duplicate[68 + i] = duplicate[30 + i]
+            duplicate[172 + i] = duplicate[121 + i]
+        expect(_inspect(duplicate, ["a.bin", "b.sha"], _limits()).unwrap_err()).to_equal("ZIP_RETAINED_MEMBER_ALLOWLIST")
+        step("Enforce each byte budget with a one-byte-short boundary")
+        val metadata_limit = RetainedZipLimits(max_metadata_bytes: 193u64, max_member_bytes: 3u64, max_total_expanded_bytes: 5u64)
+        expect(_inspect(_fixture(), ["a.bin", "b.sha"], metadata_limit).unwrap_err()).to_equal("ZIP_RETAINED_METADATA_QUOTA")
+        val member_limit = RetainedZipLimits(max_metadata_bytes: 194u64, max_member_bytes: 2u64, max_total_expanded_bytes: 5u64)
+        expect(_inspect(_fixture(), ["a.bin", "b.sha"], member_limit).unwrap_err()).to_equal("ZIP_RETAINED_EXPANSION_QUOTA")
+        val total_limit = RetainedZipLimits(max_metadata_bytes: 194u64, max_member_bytes: 3u64, max_total_expanded_bytes: 4u64)
+        expect(_inspect(_fixture(), ["a.bin", "b.sha"], total_limit).unwrap_err()).to_equal("ZIP_RETAINED_EXPANSION_QUOTA")
+
+    it "refuses unsupported or inconsistent metadata instead of partial inventory":
+        step("Refuse unsupported method, flag and special entry metadata")
+        var method = _fixture()
+        method[85] = 8u8
+        expect(_inspect(method, ["a.bin", "b.sha"], _limits()).unwrap_err()).to_equal("ZIP_RETAINED_MEMBER_UNSUPPORTED")
+        var flag = _fixture()
+        flag[83] = 8u8
+        expect(_inspect(flag, ["a.bin", "b.sha"], _limits()).unwrap_err()).to_equal("ZIP_RETAINED_MEMBER_UNSUPPORTED")
+        var directory = _fixture()
+        directory[113] = 16u8
+        expect(_inspect(directory, ["a.bin", "b.sha"], _limits()).unwrap_err()).to_equal("ZIP_RETAINED_MEMBER_KIND")
+        step("Require local and central byte agreement and complete directory accounting")
+        var crc = _fixture()
+        crc[14] = 0u8
+        expect(_inspect(crc, ["a.bin", "b.sha"], _limits()).unwrap_err()).to_equal("ZIP_RETAINED_LOCAL_MISMATCH")
+        var local_name = _fixture()
+        local_name[30] = 65u8
+        expect(_inspect(local_name, ["a.bin", "b.sha"], _limits()).unwrap_err()).to_equal("ZIP_RETAINED_NAME_MISMATCH")
+        var local_order = _fixture()
+        local_order[168] = 39u8
+        expect(_inspect(local_order, ["a.bin", "b.sha"], _limits()).unwrap_err()).to_equal("ZIP_RETAINED_LOCAL_ORDER")
+        var count = _fixture()
+        count[187] = 1u8
+        expect(_inspect(count, ["a.bin", "b.sha"], _limits()).unwrap_err()).to_equal("ZIP_RETAINED_MEMBER_COUNT")
+        step("Refuse unsupported ZIP64 metadata and trailing bytes")
+        var zip64 = _fixture()
+        zip64[193] = 255u8
+        zip64[194] = 255u8
+        zip64[195] = 255u8
+        zip64[196] = 255u8
+        expect(_inspect(zip64, ["a.bin", "b.sha"], _limits()).unwrap_err()).to_equal("ZIP_RETAINED_ZIP64_UNSUPPORTED")
+        var trailing = _fixture()
+        trailing.push(0u8)
+        expect(_inspect(trailing, ["a.bin", "b.sha"], _limits()).unwrap_err()).to_equal("ZIP_RETAINED_EOCD_UNSUPPORTED")
