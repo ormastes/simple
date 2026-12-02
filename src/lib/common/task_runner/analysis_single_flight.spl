@@ -4,9 +4,6 @@
 use std.common.crypto.sha256.{sha256_text}
 use std.common.build_manager.contracts.{builder_digest_valid_v1}
 
-@unsafe(reason: "read-only filesystem existence probe for negative dependency absence witness", capabilities: [ffi])
-extern fn rt_file_exists(path: text) -> bool
-
 struct NegativeDependencyWitnessV1:
     absent_paths: [text]
 
@@ -45,9 +42,10 @@ struct AnalysisFlightLeaseResultV1:
     accepted: bool
     reason: text
 
-fn _analysis_fs_path_exists_v1(path: text) -> bool:
-    unsafe(capabilities: [ffi]):
-        rt_file_exists(path)
+fn _analysis_fail_closed_exists_v1(path: text) -> bool:
+    # Core tier has no filesystem probe; non-empty witnesses fail closed unless
+    # the host caller supplies an existence predicate.
+    true
 
 fn negative_dependency_witness_error_v1(witness: NegativeDependencyWitnessV1) -> text:
     for path in witness.absent_paths:
@@ -86,9 +84,6 @@ fn negative_dependency_witness_valid_v1(
             return false
     true
 
-fn negative_dependency_witness_fs_valid_v1(witness: NegativeDependencyWitnessV1) -> bool:
-    negative_dependency_witness_valid_v1(witness, _analysis_fs_path_exists_v1)
-
 fn analysis_single_flight_new_v1() -> AnalysisSingleFlightV1:
     AnalysisSingleFlightV1(flights: [])
 
@@ -117,9 +112,10 @@ fn _analysis_flight_token_valid_v1(token: text) -> bool:
     token != "" and token.len() <= 4096 and
         not token.contains("\n") and not token.contains("\r")
 
-fn attach_waiter(
+fn attach_waiter_with_v1(
     table: AnalysisSingleFlightV1, snapshot_id: text, analysis_key: text,
-    waiter_id: text, owner_id: text, pinned_by_build: bool = false
+    waiter_id: text, owner_id: text, pinned_by_build: bool,
+    exists_fn: fn(text) -> bool
 ) -> AnalysisFlightAttachResultV1:
     if not _analysis_flight_key_valid_v1(snapshot_id, analysis_key):
         return AnalysisFlightAttachResultV1(table, false, false, "invalid-flight-key")
@@ -155,7 +151,7 @@ fn attach_waiter(
         return AnalysisFlightAttachResultV1(
             AnalysisSingleFlightV1(flights: flights), true, true, "ok")
 
-    if current.status == "completed" and negative_dependency_witness_fs_valid_v1(current.negative_witness):
+    if current.status == "completed" and negative_dependency_witness_valid_v1(current.negative_witness, exists_fn):
         var waiters = current.waiter_ids
         if not waiters.contains(waiter_id):
             waiters = waiters.push(waiter_id)
@@ -181,6 +177,23 @@ fn attach_waiter(
     flights[index] = restarted
     AnalysisFlightAttachResultV1(
         AnalysisSingleFlightV1(flights: flights), true, false, "ok")
+
+fn attach_waiter(
+    table: AnalysisSingleFlightV1, snapshot_id: text, analysis_key: text,
+    waiter_id: text, owner_id: text, pinned_by_build: bool = false
+) -> AnalysisFlightAttachResultV1:
+    attach_waiter_with_v1(
+        table, snapshot_id, analysis_key, waiter_id, owner_id,
+        pinned_by_build, _analysis_fail_closed_exists_v1)
+
+fn analysis_flight_attach_waiter_with_v1(
+    table: AnalysisSingleFlightV1, snapshot_id: text, analysis_key: text,
+    waiter_id: text, owner_id: text, pinned_by_build: bool,
+    exists_fn: fn(text) -> bool
+) -> AnalysisFlightAttachResultV1:
+    attach_waiter_with_v1(
+        table, snapshot_id, analysis_key, waiter_id, owner_id,
+        pinned_by_build, exists_fn)
 
 fn analysis_flight_attach_waiter_v1(
     table: AnalysisSingleFlightV1, snapshot_id: text, analysis_key: text,
@@ -361,23 +374,19 @@ fn analysis_flight_cache_lookup_with_v1(
         return None
     Some(entry.result_digest)
 
-fn analysis_flight_cache_lookup_v1(
-    table: AnalysisSingleFlightV1, snapshot_id: text, analysis_key: text
-) -> text?:
-    analysis_flight_cache_lookup_with_v1(table, snapshot_id, analysis_key, _analysis_fs_path_exists_v1)
-
 export NegativeDependencyWitnessV1
 export negative_dependency_witness_error_v1, negative_dependency_witness_canonical_v1
 export negative_dependency_witness_digest_v1
-export negative_dependency_witness_valid_v1, negative_dependency_witness_fs_valid_v1
+export negative_dependency_witness_valid_v1
 export AnalysisFlightEntryV1, AnalysisSingleFlightV1
 export AnalysisFlightAttachResultV1, AnalysisFlightDetachResultV1
 export AnalysisFlightCommitResultV1, AnalysisFlightLeaseResultV1
 export analysis_single_flight_new_v1, analysis_flight_find_v1
-export attach_waiter, analysis_flight_attach_waiter_v1
+export attach_waiter, attach_waiter_with_v1
+export analysis_flight_attach_waiter_v1, analysis_flight_attach_waiter_with_v1
 export detach_waiter, analysis_flight_detach_waiter_v1
 export pin_flight_by_build, analysis_flight_pin_build_v1
 export unpin_flight_by_build, analysis_flight_unpin_build_v1
 export supersede_flight_lease, analysis_flight_supersede_lease_v1
 export commit_flight, commit_flight_with_witness, analysis_flight_commit_v1
-export analysis_flight_cache_lookup_with_v1, analysis_flight_cache_lookup_v1
+export analysis_flight_cache_lookup_with_v1
