@@ -565,3 +565,46 @@ measurement executed in this zero-build lane).
 - **Twin does not yet port Lane W (`Result<Struct, E>` / `Option<Struct>` wrapper + payload release, `rt_enum_release_fresh`).**
 - Generic `fn gen<T>(x: T) -> T: x` returns an alias of a struct argument:
   `generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md`.
+
+## Lane N: nested inner free (2026-12-03) -- NOT implemented, design + tests only
+
+Goal: free the inner value-struct block of a fresh returned struct
+(`make`: 131 B/call, `relay`: 65 B/call remain after #13447/#13542). Decision:
+no free is emitted, because the existing proofs do not establish sole
+ownership of the inner block. An unsound inner free is a use-after-free.
+
+What the current analysis does NOT show (measured on the base seed with
+`compiler/tests/returned_struct_nested_free.rs`):
+
+- `compute_fresh_struct_returns` admits `Memo(.., inner: i)` where `i` is a
+  PARAMETER, a GLOBAL, or a local also pushed to an array (outer free count is
+  1 for each). The leaf test inspects only the outer literal; the inner field
+  initializer is never checked. The inner block there is shared with the
+  caller / global / array.
+- The caller proof (b) admits any pure `FieldAccess` chain, including one that
+  ends in the struct-typed `r.inner` bound to a local that is returned, pushed
+  or passed. The outer free is fine; an inner free would dangle that value.
+- A struct literal's value-struct field may be stored by reference rather than
+  copied, so even `Inner(v: n)` written inline is only exclusively owned if the
+  callee never mentions it elsewhere.
+
+Required before an inner free is sound (the plan):
+
+1. Callee summary `fresh_nested: name -> [field index]`: field `f` is listed
+   only when every result leaf is a struct literal (or a once-bound local
+   literal / param entry copy with the field in `AggregateCopy.deep_fields`)
+   whose `f` initializer is itself an inline `StructInit` of the field type, or
+   the deep-copied field of the entry copy, and `local_escapes_except` shows no
+   other mention of any local bound to that inner.
+2. Caller proof: every mention of `r` is a field chain that ENDS in a non-heap
+   scalar (check the `FieldAccess` expr type), so no inner handle is read out.
+3. Emit: load field word, heap-tag check, `rt_free`, before the outer free.
+4. Evidence per the lane brief: UAF probe (native, `SIMPLE_MEM_HARDEN=1`,
+   `MALLOC_CHECK_=3 MALLOC_PERTURB_=165`) with a sabotage positive control, and
+   17-workload checksums with the C runtime.
+
+Tests landed: three `#[ignore = "in-development"]` positives (outer + inner
+free counts, red today) and live negatives pinning the outer-only counts for
+inner-from-param, inner-from-global, inner-in-array, inner read into an
+escaping local (returned / stored / passed), inner shared by two outers, and a
+class-field outer. The negatives must stay green when the free lands.
