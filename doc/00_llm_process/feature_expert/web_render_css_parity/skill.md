@@ -7442,3 +7442,25 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
 - **Trap: overview +18 is a position offset, not the shape.** Two overview discs (a `ul` that is a flex item after an `ol`; device x 877 vs Chrome 876, the open fractional-x item from 2026-11-24) are 1 device px off horizontally, so the new, correct, lighter edge is compared against a Chrome edge one pixel left; those two discs account for all 68 worse pixels on that page. Every unshifted disc improved. Fixing the flex item's fractional x removes it.
 - **Residual per disc:** ~22 px over tol, max 56. Chrome's AAA is not mirror symmetric (bottom row up to 33 lighter, one vertex pixel +56); a symmetric analytic model cannot match it.
 - **Spec:** `list_disc_marker_aa_4x_chrome159_spec` (misses < 30, sum < 700, max < 60): base 70 / 3371 / 91 (red), now 22 / 579 / 56 (green).
+
+## 2026-12-03 — Round 3: Skia GPU three-way at 4x (`work/render-parity-r3-20261203`)
+
+- **Capture.** `chrome_web_bench.mjs` takes `DEVICE_SCALE=K` (round 1 noted it drove dpr 1 only): `--force-device-scale-factor`, the CDP device-metrics override and the screenshot clip all use K, and it throws unless the PNG is exactly `(W*K)x(H*K)`. K=4 gives 3600x3040. It also prints `skia_features=` from `SystemInfo.featureStatus`.
+- **Which Skia.** `gpu_compositing=enabled rasterization=enabled_force`, `gl_impl=(gl=egl-angle,angle=vulkan)` on NVIDIA GB10, `skia_graphite:disabled_off` => **Skia Ganesh** (not Graphite) on Chromium 159.0.8154.6.
+- **Gate.** `sh scripts/check/check-chrome-gpu-three-way.shs [--reuse] [--out DIR]` (needs `SIMPLE_BIN`, `CHROME_BIN`, `CHROME_NO_SANDBOX=1`, `DISPLAY` of a rootless Xvfb, e.g. `:99`). It reuses the catalog gate for Chrome CPU + Simple cpu_simd + Simple vulkan, captures Chrome GPU, diffs six pairs and ratchets `simple_cpu_vs_gpu` against `chrome_gpu_three_way_baseline.Linux-aarch64.dpr4.txt` (row + max(50 px, 5 %)). It FAILs if vulkan differs from cpu_simd at all. `--reuse` skips the Simple/Chrome-CPU renders.
+- **Traps.** (1) Exporting `VK_ICD_FILENAMES` for Simple's Vulkan lane makes Chrome fall back to software (`gpu_compositing=disabled_software`): the script drops it for Chrome. (2) The Chrome GPU process comes up in software mode on about half the first starts, and a CDP session can hang for 20+ minutes: the script retries (4x), wraps node in `timeout`, and refuses any frame whose log lacks `gpu_compositing=enabled`. (3) Never `pgrep -f <script>` in a wait loop: it matches its own shell.
+- **Table (px > 8 levels, 4x, 900x760 CSS px, interim seed f43f68c218e, base d368380e638).** Identical on two runs.
+
+  | page | Chrome GPU vs CPU | Simple cpu vs GPU | Simple vulkan vs GPU | Simple cpu vs CPU | Simple vulkan vs CPU | vulkan vs cpu |
+  |---|---|---|---|---|---|---|
+  | overview | 198 | 629 | 629 | 711 | 711 | 0 |
+  | html | 124 | 989 | 989 | 1029 | 1029 | 0 |
+  | css-layout | 753 | 1920 | 1920 | 1930 | 1930 | 0 |
+  | css-paint | 289 | 775 | 775 | 865 | 865 | 0 |
+  | forms-media | 940 | 3860 | 3860 | 4322 | 4322 | 0 |
+  | animation | 610 | 620 | 620 | 919 | 919 | 0 |
+  | evidence | 88 | 56 | 56 | 131 | 131 | 0 |
+  | tab-bar | 280 | 1000 | 1000 | 1259 | 1259 | 0 |
+
+  Chrome's own GPU and software frames differ by up to 940 px, so a Simple frame cannot match both; Simple is closer to the GPU frame on every page (evidence 56 vs 131, animation 620 vs 919). The CPU columns equal the round 2 totals (no drift).
+- **RenderDoc: works here.** `renderdoccmd` from `~/toolchains/renderdoc/build` (v1.36, built without root, `etc/vulkan/implicit_layer.d/renderdoc_capture.json` present). Steps: `VK_ADD_IMPLICIT_LAYER_PATH=$R/etc/vulkan/implicit_layer.d LD_LIBRARY_PATH=$R/lib SIMPLE_EXECUTION_MODE=interpret RDOC_HTML_PATH=<page> $R/bin/renderdoccmd capture -d <repo> -c <out>/web -w $SIMPLE_BIN run src/app/test/renderdoc_web_page_capture.spl`. First try on `evidence.html` (900x760, 1x): `renderdoc_start=1 capturing_after_start=1 renderdoc_end=1 num_captures=1`, `web_capture.rdc` 208,485 bytes, magic `RDOC`, `renderdoccmd convert -c xml` names driver Vulkan and `NVIDIA GB10`. Limits: that capture program has no device-scale input, so the frame is 1x; the hardcoded seed path in `check-renderdoc-vulkan-capture.shs` (`src/compiler_rust/target/release/simple`) does not exist in a worktree. Chrome-side capture was not attempted.
