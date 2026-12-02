@@ -103,6 +103,34 @@ status, and install hints; do not treat missing RenderDoc as a skipped pass.
   - The cuda and cuda_vulkan GUI lanes are 7764 px off the software oracle (web on those lanes is 0 px)
     (`doc/08_tracking/bug/cuda_gui_content_parity_7764px_2026-11-30.md`).
 
+## Re-baselining the GPU-offload ratchets (2026-12-03)
+
+Table and method: `doc/10_metrics/ui/gpu_offload/rebaseline_seed_a02ac5ab_2026-12-03.md`.
+
+- The ratchets are **ratios against software**, never absolute time. A row
+  goes over budget when software gets faster and the GPU lane does not move.
+  Before calling a regression, put both absolute times next to the committed
+  ones; re-baseline only with both recorded.
+- A cell that names a GPU lane and renders on the CPU is **not exercised**,
+  not a slow GPU result. `gpu_perf_lane_verdict`
+  (`test/helpers/gpu_offload_perf_ratchet.spl`, spec
+  `test/05_perf/gui/offload_4k/gpu_offload_lane_verdict_spec.spl`) classifies a cell;
+  `gpu_4k_sweep_probe.spl` prints it as `verdict=`.
+- Measure from a pinned copy of the seed with its sha in every cell header,
+  in a worktree, one process per cell under the GPU perf lock, run order
+  alternated. `bin/simple` is redeployed by other sessions.
+- On the shared GB10, other sessions create Vulkan devices outside the lock.
+  `vkCreateDevice` then fails after its retries in about 1 cell in 6 and the
+  lane's first frame takes seconds or the lane falls back. Record load and
+  count the failures; do not rank 3-frame medians taken under load above 15.
+- 4K cells: `test/05_perf/gui/offload_4k/gpu_offload_4k_cells_perf_spec.spl` (IDE frame
+  on a retained `IdeGuiFrameEngine`, and a second GUI form). JIT only; under
+  the interpreter it prints `not exercised`. `simple test` runs a
+  `@jit_spec_entry` spec under the JIT.
+- The probe's `ide` scene is the retained engine (the native IDE host since
+  #13842); `ide_oneshot` is `ide_render_gui_frame`, which still retains a
+  whole frame per frame.
+
 ## Update Rule
 
 After research, requirements, architecture, design, implementation, verification, or release work changes this feature area, add or refresh links here so the next agent can start from the current project state.

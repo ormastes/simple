@@ -1,7 +1,8 @@
 # @jit_spec_entry
 """4K sweep probe: one scene on one lane per process (not a spec).
 
-Env: SWEEP_SCENE = scene2d | web_sparse | web_text | web_list | gui
+Env: SWEEP_SCENE = scene2d | web_sparse | web_text | web_list | gui | gui_form2 |
+                   ide | ide_oneshot
      SWEEP_LANE  = software | vulkan | cuda | cuda_vulkan | auto
      SWEEP_FRAMES (default 20), SWEEP_W / SWEEP_H (default 3840x2160)
 Prints one `[4k-sweep]` line: software oracle (cold) ms, first lane frame ms,
@@ -23,7 +24,12 @@ use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
     simple_web_render_html_to_readback_with_engine2d_backend
 }
-use common.ui.builder.{build_tree, column, row, label, button, checkbox}
+use common.ui.builder.{
+    build_tree, column, row, label, button, checkbox, panel, text_field, dropdown, progress,
+    list_widget
+}
+use std.editor.core.session.{EditSession}
+use app.editor.ide_gui_frame.{IdeGuiFrameEngine, ide_render_gui_frame}
 use common.ui.widget.{UIEvent}
 use nogc_sync_mut.ui.session.{UISession}
 use os.compositor.host_wm_theme_bootstrap.{install_default_host_wm_theme}
@@ -31,7 +37,9 @@ use std.gc_async_mut.ui.gui_content_renderer.{
     GuiContentEngineCache, gui_session_content_frame_on_backend
 }
 use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes, heap_release_sole_u32_array}
-use test.helpers.gpu_offload_perf_ratchet.{gpu_perf_count_mismatches, gpu_perf_now_us}
+use test.helpers.gpu_offload_perf_ratchet.{
+    gpu_perf_count_mismatches, gpu_perf_now_us, gpu_perf_lane_verdict
+}
 
 extern fn rt_is_jit_runtime() -> bool
 
@@ -164,7 +172,25 @@ fn web_html(scene: text, variant: i64) -> text:
         i = i + 1
     out + "</ul></body></html>"
 
-fn gui_session(checked: bool, w: i32, h: i32) -> UISession:
+# The second GUI form (`gui_form2`): other widget kinds than the settings form
+# (panel, text field, dropdown, progress, list), same retained path.
+fn gui_form2_session(checked: bool, w: i32, h: i32) -> UISession:
+    var session = UISession.new(build_tree(column("root", [
+        panel("account", "Account", [
+            text_field("name", "Ada Lovelace", "Name"),
+            dropdown("role", ["Owner", "Maintainer", "Reader"]),
+            checkbox("notify", "Email me on review", checked),
+        ]),
+        progress("quota", 62),
+        list_widget("recent", ["engine.spl", "backend_vulkan.spl", "gui_content_renderer.spl"]),
+        row("actions", [button("save", "Save", "accept"), button("discard", "Discard", "reject")]),
+    ])))
+    session.dispatch(UIEvent.Resize(w, h))
+    session
+
+fn gui_session(form2: bool, checked: bool, w: i32, h: i32) -> UISession:
+    if form2:
+        return gui_form2_session(checked, w, h)
     var session = UISession.new(build_tree(column("root", [
         label("title", "Settings"),
         row("actions", [button("ok", "OK", "accept"), button("cancel", "Cancel", "reject")]),
@@ -196,6 +222,7 @@ fn main():
     var cap_kb: i64 = 0
     var rss_kb: i64 = 0
     var note: text = ""
+    var device_frames: i64 = 0
     if scene == "scene2d":
         val patch = make_patch(32, 32)
         var t0 = gpu_perf_now_us()
@@ -230,22 +257,68 @@ fn main():
             mismatches = mismatches + gpu_perf_count_mismatches(rb.pixels, oracle0)
             if rb.source != sources:
                 note = note + " src=" + rb.source
+            if rb.source == "device_readback":
+                device_frames = device_frames + 1
             _release(rb.pixels, keep)
             n = n + 1
         cap_kb = (heap_array_capacity_bytes() - cap0) / 1024 / frames
         rss_kb = (_rss_kb() - rss0) / frames
         eng.shutdown()
-    elif scene == "gui":
+    elif scene == "ide" or scene == "ide_oneshot":
+        # `ide`: one retained engine per window (`IdeGuiFrameEngine`, the native
+        # IDE host since #13842). `ide_oneshot`: an engine per frame
+        # (`ide_render_gui_frame`). `auto` is not an IDE lane.
+        val retained = scene == "ide"
+        var ide_engine = IdeGuiFrameEngine.empty()
+        var session = EditSession.new()
+        session.open_file("src/app/editor/ide_gui_frame.spl")
+        var t0 = gpu_perf_now_us()
+        val o = ide_render_gui_frame(session, "editor", w, h, "software")
+        cold_us = gpu_perf_now_us() - t0
+        oracle0 = o.pixels
+        t0 = gpu_perf_now_us()
+        val f0 = (if retained: ide_engine.render(session, "editor", w, h, lane) else: ide_render_gui_frame(session, "editor", w, h, lane))
+        first_us = gpu_perf_now_us() - t0
+        sources = f0.readback_source
+        resolved = f0.resolved_backend
+        if f0.cpu_fallback_reason != "":
+            note = note + " fallback=" + f0.cpu_fallback_reason
+        mismatches = mismatches + gpu_perf_count_mismatches(f0.pixels, oracle0)
+        unsafe(capabilities: [ffi]): heap_release_sole_u32_array(f0.pixels)
+        var k: i64 = 0
+        while k < 2:
+            val wf = (if retained: ide_engine.render(session, "editor", w, h, lane) else: ide_render_gui_frame(session, "editor", w, h, lane))
+            unsafe(capabilities: [ffi]): heap_release_sole_u32_array(wf.pixels)
+            k = k + 1
+        val cap0 = heap_array_capacity_bytes()
+        val rss0 = _rss_kb()
+        var n: i64 = 0
+        while n < frames:
+            val t1 = gpu_perf_now_us()
+            val got = (if retained: ide_engine.render(session, "editor", w, h, lane) else: ide_render_gui_frame(session, "editor", w, h, lane))
+            samples.push(gpu_perf_now_us() - t1)
+            mismatches = mismatches + gpu_perf_count_mismatches(got.pixels, oracle0)
+            if got.readback_source != sources:
+                note = note + " src=" + got.readback_source
+            if got.readback_source == "device_readback":
+                device_frames = device_frames + 1
+            _release(got.pixels, keep)
+            n = n + 1
+        cap_kb = (heap_array_capacity_bytes() - cap0) / 1024 / frames
+        rss_kb = (_rss_kb() - rss0) / frames
+        ide_engine.release()
+    elif scene == "gui" or scene == "gui_form2":
+        val form2 = scene == "gui_form2"
         val _theme = install_default_host_wm_theme()
         var t0 = gpu_perf_now_us()
-        val o_on = gui_session_content_frame_on_backend(gui_session(true, w, h), "1", "", 0, 0, w, h, 1, 1, [], "software")
+        val o_on = gui_session_content_frame_on_backend(gui_session(form2, true, w, h), "1", "", 0, 0, w, h, 1, 1, [], "software")
         cold_us = gpu_perf_now_us() - t0
-        val o_off = gui_session_content_frame_on_backend(gui_session(false, w, h), "1", "", 0, 0, w, h, 1, 1, [], "software")
+        val o_off = gui_session_content_frame_on_backend(gui_session(form2, false, w, h), "1", "", 0, 0, w, h, 1, 1, [], "software")
         oracle0 = o_on.frame.pixels
         oracle1 = o_off.frame.pixels
         var cache = GuiContentEngineCache.empty()
         t0 = gpu_perf_now_us()
-        val f0 = cache.render_selected(gui_session(true, w, h), "1", "", 0, 0, w, h, 2, 2, [], lane)
+        val f0 = cache.render_selected(gui_session(form2, true, w, h), "1", "", 0, 0, w, h, 2, 2, [], lane)
         first_us = gpu_perf_now_us() - t0
         sources = f0.readback.source
         resolved = f0.resolved_backend
@@ -255,7 +328,7 @@ fn main():
         unsafe(capabilities: [ffi]): heap_release_sole_u32_array(f0.frame.pixels)
         var k: i64 = 0
         while k < 2:
-            val wf = cache.render_selected(gui_session((k % 2) == 1, w, h), "1", "", 0, 0, w, h, 3 + k, 3 + k, [], lane)
+            val wf = cache.render_selected(gui_session(form2, (k % 2) == 1, w, h), "1", "", 0, 0, w, h, 3 + k, 3 + k, [], lane)
             unsafe(capabilities: [ffi]): heap_release_sole_u32_array(wf.frame.pixels)
             k = k + 1
         val cap0 = heap_array_capacity_bytes()
@@ -263,13 +336,15 @@ fn main():
         var n: i64 = 0
         while n < frames:
             val on = (n % 2) == 0
-            val sess = gui_session(on, w, h)
+            val sess = gui_session(form2, on, w, h)
             val t1 = gpu_perf_now_us()
             val got = cache.render_selected(sess, "1", "", 0, 0, w, h, 10 + n, 10 + n, [], lane)
             samples.push(gpu_perf_now_us() - t1)
             mismatches = mismatches + gpu_perf_count_mismatches(got.frame.pixels, if on: oracle0 else: oracle1)
             if got.readback.source != sources:
                 note = note + " src=" + got.readback.source
+            if got.readback.source == "device_readback":
+                device_frames = device_frames + 1
             _release(got.frame.pixels, keep)
             n = n + 1
         cap_kb = (heap_array_capacity_bytes() - cap0) / 1024 / frames
@@ -294,7 +369,6 @@ fn main():
             k = k + 1
         val cap0 = heap_array_capacity_bytes()
         val rss0 = _rss_kb()
-        var device_frames: i64 = 0
         var n: i64 = 0
         while n < frames:
             val t1 = gpu_perf_now_us()
@@ -312,6 +386,6 @@ fn main():
         note = note + " device_frames=" + device_frames.to_string() + "/" + frames.to_string()
         resolved = if device_frames == frames: _rendered_on(lane, "device_readback") else: (if device_frames == 0: "software" else: "mixed")
     val frame_kb = (w.to_i64() * h.to_i64() * 8) / 1024
-    print "[4k-sweep] scene={scene} lane={lane} rendered={resolved} size={w}x{h} jit={is_jit} frames={frames} cold_ms={_ms(cold_us)} first_ms={_ms(first_us)} median_ms={_ms(_pct(samples, 500))} p95_ms={_ms(_pct(samples, 950))} min_ms={_ms(_pct(samples, 0))} max_ms={_ms(_pct(samples, 999))} cap_kb_per_frame={cap_kb} rss_kb_per_frame={rss_kb} frame_kb={frame_kb} rss_total_mb={(_rss_kb() - rss_start) / 1024} hwm_mb={_hwm_kb() / 1024} keep={keep} mismatches={mismatches} source={sources}{note}"
+    print "[4k-sweep] scene={scene} lane={lane} rendered={resolved} size={w}x{h} jit={is_jit} frames={frames} cold_ms={_ms(cold_us)} first_ms={_ms(first_us)} median_ms={_ms(_pct(samples, 500))} p95_ms={_ms(_pct(samples, 950))} min_ms={_ms(_pct(samples, 0))} max_ms={_ms(_pct(samples, 999))} cap_kb_per_frame={cap_kb} rss_kb_per_frame={rss_kb} frame_kb={frame_kb} rss_total_mb={(_rss_kb() - rss_start) / 1024} hwm_mb={_hwm_kb() / 1024} keep={keep} mismatches={mismatches} source={sources}{note} verdict={gpu_perf_lane_verdict(lane, resolved, sources, device_frames, frames)}"
 
 main()
