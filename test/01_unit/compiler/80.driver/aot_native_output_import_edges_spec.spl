@@ -1,0 +1,54 @@
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, driver, performance
+# Purpose: keep AOT output's per-file TLDR route free of duplicated imports
+# without changing named binding or transitive dependency ownership.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.driver.driver_tldr_import_route_v1.{tldr_route_import_specs_v1}
+
+fn aot_import_rows(path: text) -> [(text, [text])]:
+    tldr_route_import_specs_v1(file_read(path), true)
+
+fn aot_import_row_count(rows: [(text, [text])], owner: text) -> i64:
+    var count = 0
+    for row in rows:
+        if row.0 == owner:
+            count = count + 1
+    count
+
+fn aot_import_has_name(rows: [(text, [text])], owner: text, name: text) -> bool:
+    for row in rows:
+        if row.0 == owner and row.1.contains(name):
+            return true
+    false
+
+describe "AOT native output import edges":
+    it "resolves each consolidated owner once with the former names intact":
+        val rows = aot_import_rows("src/compiler/80.driver/driver_aot_native_output.spl")
+        val log_owner = "compiler.driver.driver_log_helpers"
+        val io_owner = "std.nogc_sync_mut.io_runtime"
+        val shard_owner = "compiler.driver.driver_build.native_mir_shard"
+        val sys_owner = "std.nogc_sync_mut.io.sysinfo_ops"
+        for owner in [log_owner, io_owner, shard_owner, sys_owner]:
+            expect(aot_import_row_count(rows, owner)).to_equal(1)
+        for name in ["log_phase", "log_build_trace", "log_build_progress", "codegen_progress_begin", "log_codegen_progress_module_done"]:
+            expect(aot_import_has_name(rows, log_owner, name)).to_equal(true)
+        for name in ["file_read_bytes_result", "env_get_nullable", "env_set", "process_run"]:
+            expect(aot_import_has_name(rows, io_owner, name)).to_equal(true)
+        for name in ["native_cache_scope_eviction_role_allowed_v1", "native_cache_scope_midbuild_sweep_v1", "native_mir_shard_queue_v1", "native_mir_shard_link_ledger_v1"]:
+            expect(aot_import_has_name(rows, shard_owner, name)).to_equal(true)
+        for name in ["cpu_count_checked", "process_peak_rss_kb"]:
+            expect(aot_import_has_name(rows, sys_owner, name)).to_equal(true)
+
+    it "keeps span and storage-view ownership with the retained provider modules":
+        val rows = aot_import_rows("src/compiler/80.driver/driver_aot_native_output.spl")
+        val span_owner = "compiler.common.diagnostics.span"
+        val storage_owner = "compiler.mir_opt.storage_projection_lowering"
+        expect(aot_import_row_count(rows, span_owner)).to_equal(0)
+        expect(aot_import_row_count(rows, storage_owner)).to_equal(0)
+        expect(aot_import_has_name(rows, "compiler.driver.driver_types", "CompileContext")).to_equal(true)
+        expect(aot_import_has_name(rows, "compiler.mir.mir_data", "MirModule")).to_equal(true)
+        val mir_rows = aot_import_rows("src/compiler/50.mir/mir_data.spl")
+        val type_rows = aot_import_rows("src/compiler/80.driver/driver_types.spl")
+        expect(aot_import_has_name(mir_rows, span_owner, "Span")).to_equal(true)
+        expect(aot_import_row_count(type_rows, storage_owner)).to_equal(1)
