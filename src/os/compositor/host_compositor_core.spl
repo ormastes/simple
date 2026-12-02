@@ -54,6 +54,8 @@ use os.compositor.dirty_rect.{DirtyRegion, DirtyRegionCheckpoint, IRect, irect_i
 use os.compositor.simple_web_window_renderer.{simple_web_content_frame_cached_at_time, simple_web_content_revision_with_theme, content_paint_full_height}
 use os.compositor.shared_mdi_framebuffer_scene.{SharedMdiRenderWindow, shared_mdi_render_window, shared_mdi_scene_from_render_windows}
 use std.gc_async_mut.ui.gui_content_renderer.{GuiContentEngineCache, GuiContentFrameReceipt, gui_content_frame_receipt}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
+use std.gc_async_mut.gpu.engine2d.backend.{engine2d_readback_pixels_are_callers}
 use common.ui.wm_gui_content_frame.{wm_gui_content_frame_from_pixels}
 use std.gc_async_mut.ui.web_render_pixel_backend.{WebRenderPixelArtifactCache, web_render_pixel_artifact_cache}
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{Engine2dDrawIrAdvResult, Engine2dResolvedDrawIrImage, engine2d_resolved_draw_ir_image}
@@ -785,6 +787,9 @@ class HostCompositor:
     # One retained Engine2D per GPU-rendered GUI window (released on close,
     # resize, backend change, or a failed frame). Empty on the CPU path.
     gui_content_engines: GuiContentEngineCache
+    # GUI-session content frames rendered for the last render input. This
+    # compositor is their only holder (see `_release_gui_content_frames`).
+    gui_content_frames_live: [WmContentFrame]
     # Scene background this compositor resolves at render time (color/image/
     # motion, see common.ui.window_scene.BackgroundSpec). Defaults to a plain
     # color matching the historical hardcoded compositor_bg fill so a
@@ -862,6 +867,7 @@ class HostCompositor:
             gui_content_receipts: [],
             gui_content_fallback_logged: "",
             gui_content_engines: GuiContentEngineCache.empty(),
+            gui_content_frames_live: [],
             background: shared_wm_background_color(wm_chrome_theme().compositor_bg),
             render_revision: 0,
             dirty: DirtyRegion.new(),
@@ -2020,6 +2026,30 @@ class HostCompositor:
     # hosted GPU selection back into an independent `auto` choice. GUI-session
     # content follows the same selection (`auto` keeps it on CPU); a GPU
     # backend that fails re-renders on CPU with the reason recorded below.
+    me _release_gui_content_frames():
+        """Give back the GUI-session frames of the previous render input.
+
+        Each was rendered by `render_selected` for one render input and
+        pushed into that input's `content_frames`; the engine cache keeps
+        engines, not frames, and the receipt is pixel-free. The executor also
+        records them in `window_revision_resources`; that copy is only
+        compared by identity against a strictly newer `render_revision`, so
+        it is never dereferenced after release. Every reader of
+        the input (Draw IR image resolve, pixel-buffer blit, chrome cache
+        key) finishes inside the render call that built it, so when the
+        next input is built this list is the only holder left. The one
+        holder that outlives a render call is the GPU surface owner's
+        resource snapshot: while it retains one, nothing is released.
+        """
+        if self.gpu_surface_owner.has_retained_resources():
+            return
+        var i = 0
+        while i < self.gui_content_frames_live.len():
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(self.gui_content_frames_live[i].pixels)
+            i = i + 1
+        self.gui_content_frames_live = []
+
     me _note_gui_content_frame(receipt: GuiContentFrameReceipt):
         self.gui_content_receipts.push(receipt)
         if receipt.gpu_fallback_reason == "":
@@ -2034,6 +2064,7 @@ class HostCompositor:
 
     me _taskbar_render_input(theme: WmChromeColors, frame_time: i64, web_backend_name: text) -> SharedWmTaskbarRenderInput:
         self.gui_content_receipts = []
+        self._release_gui_content_frames()
         var shared_windows: [SharedMdiRenderWindow] = []
         val window_count = self.windows.len()
         # Identity accessor, not the Option pattern binding: under the
@@ -2101,6 +2132,8 @@ class HostCompositor:
                         self._note_gui_content_frame(gui_content_frame_receipt(
                             win.id, web_backend_name, gui_frame))
                         content_frames.push(gui_frame.frame)
+                        if engine2d_readback_pixels_are_callers(gui_frame.resolved_backend):
+                            self.gui_content_frames_live.push(gui_frame.frame)
                     else:
                         # A GUI-owned window without a live tree fails closed;
                         # never fall back into Simple Web HTML rendering.
@@ -2738,6 +2771,17 @@ class HostCompositor:
         # frame. Seed the Engine2D retained mirror now, after successful
         # validation, so the next damaged frame can avoid another full copy.
         executor.seed_cpu_damage_mirror()
+        # The result frame is this method's alone: the executor keeps only
+        # its checksum and receipt fields, the retained arm hands out a
+        # copy of its mirror, and `blit_pixels` above copied it into the
+        # pixel backend. Nothing reads it after this point.
+        # Gate on the engine that produced the frame. `accepted_result.selected_backend`
+        # is the Draw IR lane label, which is "cpu" for every non-gpu target
+        # (DirectX, WebGPU, ... included), so it cannot tell a caller-owned
+        # readback from a backend that hands out its own field.
+        if engine2d_readback_pixels_are_callers(executor.selected_backend()):
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(accepted_result.pixels)
         for frame in frames:
             print "[hosted-wm] content-presented scene_revision={self.render_revision} window_id={frame.window_id} status={frame.engine2d_status} backend={frame.engine2d_backend} fallback={frame.material_fallback_kind} material={frame.material_fallback_sha256} theme={frame.theme_id} source={frame.theme_source_manifest_sha256}"
         true
