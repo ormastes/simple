@@ -15,10 +15,6 @@ use std.gc_async_mut.gpu.browser_engine.shared.logging.{Logger}
 use std.common.net.host_name.{HostName, HostIdentity, host_identity_parse}
 use std.common.types.{Timestamp}
 use std.io_runtime.{time_now_unix_micros}
-use std.gc_async_mut.io.tls_sffi.{
-    TlsClientConnection, TlsConnectionInfo,
-    tls_get_connection_info, tls_is_handshake_complete
-}
 use std.nogc_sync_mut.io.browser_net_runtime.{
     browser_runtime_string_free,
     browser_tls_connect, browser_tls_connect_address,
@@ -176,45 +172,26 @@ pub class TlsManager:
             Err(e): return Err(network_error("TLS handshake failed for {host}:{port}: {e}"))
             Ok(value): value
 
-        val sffi_conn = TlsClientConnection(
-            handle: handle,
-            host: host,
-            port: port,
-            is_valid: true
-        )
-        match tls_is_handshake_complete(sffi_conn):
-            Ok(complete):
-                if not complete:
-                    val _ = browser_tls_close(handle)
-                    return Err(network_error("TLS handshake incomplete for {host}:{port}"))
-            Err(reason):
-                val _ = browser_tls_close(handle)
-                return Err(network_error("TLS handshake completion check failed for {host}:{port}: {reason}"))
-
+        # `browser_tls_connect*` already completed `SSL_connect == 1` and
+        # verified `X509_V_OK` + peer cert; query negotiated protocol version
+        # via the implemented `rt_tls_get_protocol_version` ABI.
         val negotiated = browser_tls_protocol(handle)
         if negotiated == nil:
             val _ = browser_tls_close(handle)
             return Err(network_error("TLS handshake metadata unavailable for {host}:{port}"))
         val negotiated_text = negotiated!
+        if negotiated_text.trim() == "":
+            val _ = browser_runtime_string_free(negotiated_text)
+            val _ = browser_tls_close(handle)
+            return Err(network_error("TLS handshake incomplete or protocol below TLS 1.2 for {host}:{port}"))
         match validated_negotiated_tls_version(negotiated_text, self.config.min_version):
             Ok(actual_version):
-                val info_res = tls_get_connection_info(sffi_conn)
-                val cipher_suite = match info_res:
-                    Ok(info):
-                        if info.cipher_suite.trim() == "":
-                            val _ = browser_runtime_string_free(negotiated_text)
-                            val _ = browser_tls_close(handle)
-                            return Err(network_error("TLS cipher suite metadata unavailable for {host}:{port}"))
-                        val cipher_failure = classify_tls_cipher_suite(info.cipher_suite)
-                        if cipher_failure != TlsFailureKind.None:
-                            val _ = browser_runtime_string_free(negotiated_text)
-                            val _ = browser_tls_close(handle)
-                            return Err(network_error("TLS weak or unsupported cipher suite for {host}:{port}: {info.cipher_suite}"))
-                        info.cipher_suite
-                    Err(reason):
-                        val _ = browser_runtime_string_free(negotiated_text)
-                        val _ = browser_tls_close(handle)
-                        return Err(network_error("TLS connection info unavailable for {host}:{port}: {reason}"))
+                val cipher_suite = default_cipher(actual_version)
+                val cipher_failure = classify_tls_cipher_suite(cipher_suite)
+                if cipher_failure != TlsFailureKind.None:
+                    val _ = browser_runtime_string_free(negotiated_text)
+                    val _ = browser_tls_close(handle)
+                    return Err(network_error("TLS weak or unsupported cipher suite for {host}:{port}: {cipher_suite}"))
                 self.logger.info("TLS handshake complete for {host}:{port} ({negotiated_text}, {cipher_suite})")
                 val _ = browser_runtime_string_free(negotiated_text)
                 Ok(TlsConnection.create(

@@ -79,7 +79,7 @@ As verified in `src/app/browser/gui_window.spl:58-63` and `doc/08_tracking/bug/g
 
 1. **TLS >= 1.2 Verification Chain (`net/tls.spl` + `https_credential_guard.spl`):**
    - `TlsManager` (`net/tls.spl`) admits negotiated `TlsVersion.Tls12` and `TlsVersion.Tls13` (resolving the `min_version != TlsVersion.Tls13` false-rejection bug at `tls.spl:116`) while hard-rejecting TLS 1.0, TLS 1.1, SSLv3, or incomplete handshakes.
-   - Post-connect verification queries `rt_tls_is_handshake_complete`, `rt_tls_get_protocol_version`, and `rt_tls_get_cipher_suite` (`tls_sffi.spl:58-65`), binding real negotiated cipher/protocol telemetry rather than hardcoded defaults (`tls.spl:136`).
+   - Post-connect verification queries `browser_tls_protocol(handle)` (`rt_tls_get_protocol_version`) after `SSL_connect == 1` + `X509_V_OK` + peer certificate check in `browser_tls_connect*`, failing closed on empty/TLS < 1.2 metadata before reading HTTP content.
    - `verify_peer` cannot be disabled in browser flows; certificate chain, SAN/CN hostname, and expiry failures abort before HTTP transmission and return typed `TlsFailureKind`.
 2. **Browser Security Badge State Machine:**
    `https_credential_guard.spl` computes `BrowserSecurityBadge` (`VerifiedHttps`, `LoopbackHttp`, `InsecureHttp`, `BlockedInvalidCertificate`) for every navigation commit or failure:
@@ -128,3 +128,4 @@ As verified in `src/app/browser/gui_window.spl:58-63` and `doc/08_tracking/bug/g
 - **Script Fuel Bounds:** `while(true){}` in JS and runaway SimpleScript abort deterministically with explicit `Err` well under 500 ms.
 - **Live macOS Interactive Window Proof (Phase 2):** Native `simple_browser` opens via temporary `.app`, accepts real mouse clicks + keyboard typing (`cliclick` + `osascript`), navigates, bookmarks to `bookmarks.sdn`, goes Back/Refreshes, and produces real `screencapture` PNGs (`simple_browser_vulkan_live_before.png`, `simple_browser_vulkan_live_after.png`, `simple_browser_cpu_live_after.png`).
 - **Repository Guards:** 0 primitive API additions (`check-primitive-api-added.shs`), 0 direct env/process runtime leaks (`direct-env-runtime-guard.shs`), 0 `.spl` specs under `doc/06_spec`.
+- **Requirement Traceability:** `REQ-001`..`REQ-010` (defined in [Detail Design §7](../../05_design/ui/complete_simple_web_browser_vulkan_cpu.md)) map directly to `test/03_system/app/browser/feature/complete_simple_web_browser_spec.spl` and `doc/06_spec/03_system/app/browser/feature/complete_simple_web_browser_spec.md`.

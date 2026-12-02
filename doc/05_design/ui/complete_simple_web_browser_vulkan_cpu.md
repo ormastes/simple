@@ -11,33 +11,41 @@
 
 Every new `pub fn`, `pub me`, and `pub static fn` signature MUST use nominal `struct`, `class`, or `enum` parameters/returns (or `text` / `[u8]`), avoiding bare primitive parameters/returns (`i32`, `i64`, `u32`, `f64`, `bool`).
 
-### 1.1 Isolated Window Event Bridge (`src/app/browser/gui_window.spl`)
+### 1.1 Isolated Window Event Bridge (`src/app/browser/gui_window.spl` & `src/app/browser/browser_types.spl`)
 ```simple
 pub enum BrowserWindowEventKind:
     None
     Close
     Resized
-    MouseButton
-    MouseMoved
-    MouseWheel
-    Keyboard
+    Moved
+    Focused
+    Unfocused
+    ScaleChanged
+    KeyDown
+    KeyUp
     TextInput
+    MouseDown
+    MouseUp
+    MouseMove
+    MouseWheel
 
 pub struct BrowserModifiers:
-    shift: bool
-    ctrl: bool
-    alt: bool
-    meta: bool
+    shift: BrowserModifierFlag
+    ctrl: BrowserModifierFlag
+    alt: BrowserModifierFlag
+    meta: BrowserModifierFlag
 
 pub struct BrowserWindowEvent:
     kind: BrowserWindowEventKind
-    x: i32
-    y: i32
-    wheel_dy: i32
-    button: i32
-    pressed: bool
-    keycode: i64
-    scancode: i64
+    x: BrowserCoord
+    y: BrowserCoord
+    width: BrowserPixelSize
+    height: BrowserPixelSize
+    wheel_x: BrowserWheelDelta
+    wheel_y: BrowserWheelDelta
+    button: BrowserMouseButton
+    keycode: BrowserKeyCode
+    scancode: BrowserScanCode
     text_ch: text
     modifiers: BrowserModifiers
 ```
@@ -343,3 +351,20 @@ pub struct ChromeCompareReport:
 5. Drive live mouse & keyboard interactions via `/opt/homebrew/bin/cliclick` and `osascript` `keystroke`:
    - Click `AddressInput` -> type target local HTTPS/HTTP test URL -> press `Return` / click `Go` -> verify navigation & security badge -> click `BookmarkButton` -> verify `bookmarks.sdn` written -> click `BackButton` -> click `RefreshStopButton`.
 6. Capture `simple_browser_vulkan_live_after.png` and `simple_browser_cpu_live_after.png`, verifying real pixel changes across chrome & viewport.
+
+---
+
+## 7. System Requirement Traceability (`REQ-001`..`REQ-010`)
+
+| Req ID | Requirement Summary | Primary Owner Module(s) | System Spec Coverage |
+|---|---|---|---|
+| `REQ-001` | Primitive nominal window events (`MouseDown`/`KeyDown`/`TextInput`, `wheel_y`, `width`/`height`) and isolated `gui_window.spl` without `browser_engine`/`BrowserSession` imports | `browser_types.spl`, `gui_window.spl`, `interactive_shell.spl` | `complete_simple_web_browser_spec.spl` |
+| `REQ-002` | Editable address input (`AddressInput` focus, typing, Backspace/Delete, Enter/Go, Escape revert, Cmd/Ctrl+L) | `navigation_controller.spl`, `interactive_shell.spl` | `complete_simple_web_browser_spec.spl` |
+| `REQ-003` | Single-truth `BrowserSession` navigation (`Go`, `Back`, `Forward`, `Refresh`/`Stop`, top-level `simple://home`/`http`/`https` scheme gate) | `navigation_controller.spl`, `page_loader.spl` | `complete_simple_web_browser_spec.spl` |
+| `REQ-004` | Atomic `bookmarks.sdn` default persistence & explicit `--export-bookmarks-json` / `--import-bookmarks-json` | `bookmark_store.spl`, `main.spl` | `complete_simple_web_browser_spec.spl` |
+| `REQ-005` | TLS >= 1.2 credential/cert verification before content delivery & `BrowserSecurityBadge` state machine | `net/tls.spl`, `https_credential_guard.spl` | `complete_simple_web_browser_spec.spl` |
+| `REQ-006` | Origin-scoped HTTP `401` / `WWW-Authenticate` credential isolation & cross-origin / `https->http` redirect header sanitization | `https_credential_guard.spl`, `page_loader.spl`, `subresource_pump.spl`, `navigation_controller.spl` | `complete_simple_web_browser_spec.spl` |
+| `REQ-007` | Fail-closed JS (`JsRuntime.new_browser`) & SimpleScript (`_execute_simple_script`) sandbox blocking ambient host capabilities | `interpreter_native.spl`, `interpreter_eval.spl`, `script_runner.spl`, `script_security_perf.spl` | `complete_simple_web_browser_spec.spl` |
+| `REQ-008` | Bounded JS/SimpleScript execution fuel/loops returning explicit `Err` & `p50_us`/`p95_us` telemetry (`.sdn` + `--json`) | `interpreter_eval.spl`, `script_security_perf.spl` | `complete_simple_web_browser_spec.spl` |
+| `REQ-009` | Dual `VulkanBackend` (`device_readback`) and `SoftwareBackend` (CPU) rendering parity | `render_lane.spl`, `vulkan_cpu_chrome_bench.spl` | `complete_simple_web_browser_spec.spl` |
+| `REQ-010` | Measured Google Chrome `--headless=new` visual quality & frame comparison (`simple_browser_vulkan_cpu_chrome_compare.sdn`) | `vulkan_cpu_chrome_bench.spl`, `run-simple-browser-vulkan-cpu-chrome-compare.shs` | `complete_simple_web_browser_spec.spl` |
