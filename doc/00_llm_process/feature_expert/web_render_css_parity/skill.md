@@ -7439,6 +7439,21 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   | tab-bar | 1259 | 1259 |
 
   page max delta 94 -> 64..79 on the five pages (the remaining max is text, not the disc). 1x unchanged (the k = 1 path is not touched). Vulkan 4x strict (`nvidia_icd.json`): all 8 pages byte-identical to cpu_simd.
-- **Trap: overview +18 is a position offset, not the shape.** Two overview discs (a `ul` that is a flex item after an `ol`; device x 877 vs Chrome 876, the open fractional-x item from 2026-11-24) are 1 device px off horizontally, so the new, correct, lighter edge is compared against a Chrome edge one pixel left; those two discs account for all 68 worse pixels on that page. Every unshifted disc improved. Fixing the flex item's fractional x removes it.
+- **Trap: overview +18 is a position offset, not the shape.** Two overview discs (a `ul` that is a flex item after an `ol`; device x 877 vs Chrome 876, the open fractional-x item from 2026-11-24) are 1 device px off horizontally, so the new, correct, lighter edge is compared against a Chrome edge one pixel left; those two discs account for all 68 worse pixels on that page. Every unshifted disc improved. Fixed 2026-12-03 (see the last section).
 - **Residual per disc:** ~22 px over tol, max 56. Chrome's AAA is not mirror symmetric (bottom row up to 33 lighter, one vertex pixel +56); a symmetric analytic model cannot match it.
 - **Spec:** `list_disc_marker_aa_4x_chrome159_spec` (misses < 30, sum < 700, max < 60): base 70 / 3371 / 91 (red), now 22 / 579 / 56 (green).
+
+## 2026-12-03 — a flex-wrap item after an auto-width list keeps Chrome's ZOOMED LayoutUnit fraction (`work/render-flex-fracx-20261203`)
+
+- **Gap (the open fractional-x item of 2026-11-24 / 2026-12-03):** the overview `ul` after an `ol` had its discs at device x 877, Chrome 876 (k = 4, Playwright chromium-1255, `--disable-gpu`, 400x500 window).
+- **Root cause: a grid, not the x model.** The flex item's x already carried a fraction (`_item_run_width_frac` -> `flex_item_text_frac_delta_milli_px` -> `box_x_snap`). But the width was ceiled on Chrome's 1/64 CSS px grid (`layout_unit_ceil_milli`: 93.375 + 40 = 133.375, so 1.5 device px at k = 4, which `box_device_top_px` rounds UP to 2). Chrome lays out at the zoomed unit, 1/(64 k) CSS px, so the `ol` is a hair under 133.375 and the `ul` snaps 1 device px. The disc then sat at `content - 45` + 2 instead of + 1.
+- **Fix.** `_item_run_width_frac` (layout_foundation) ceils `resolved_font_width_q20` with `layout_unit_ceil_q20_milli` (the k-aware 1/(64 k) grid every inline item already uses) and falls back to the milli ceil. At k = 1 the two grids are equal.
+- **Not an origin bug.** The old pin `flex_wrap_list_fractional_x_chrome159_spec` (container at x 0) was ALSO red on base (disc 697 vs Chrome 696); the 45 px section/main origin only moved both by the same device offset. Both are green now.
+- **Spec:** `flex_wrap_list_fractional_x_offset_origin_chrome159_spec` (container at whole x 45; Chrome discs 876-894 at k = 4, 214-218 and text 232-338 at k = 1). Red on base (877-895), green now.
+- **Result (tol 8, px over tolerance vs Chrome 159, interim seed f43f68c218e, cpu_simd):** 4x overview 729 -> 721, css-layout 1786 -> 1623, the other six identical; 1x all eight identical (overview 11, css-layout 104, forms-media 10, animation 16, rest 0). Vulkan 4x (`nvidia_icd.json`, strict) byte-identical to cpu_simd on all 8 pages.
+- **Same loss elsewhere:** css-layout lost 163 px (its flex rows use the same item width path); no other catalog page moved. The remaining overview cluster at the `ul` text is glyph sub-pixel phase (same ink bbox as Chrome), left to the text lane.
+
+| gap | status |
+|---|---|
+| flex item after `ol`: disc at 877 vs 876 (k = 4) | FIXED (zoomed LayoutUnit ceil) |
+| `ul` text glyph sub-pixel phase in that row | open (text lane) |
