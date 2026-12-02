@@ -966,6 +966,23 @@ static void qemu_smoke_run_and_exit(void) {
 }
 #endif
 
+/* Native policy guards call the freestanding panic ABI even when the
+ * failure branches are unreachable during a successful boot. */
+__attribute__((noreturn)) void rt_panic(const uint8_t *msg_ptr, uint64_t msg_len) {
+    __asm volatile("cpsid i" ::: "memory");
+    uart_puts("[PANIC] ");
+    if (msg_ptr) {
+        for (uint64_t i = 0; i < msg_len; i++) {
+            uart_putc((char)msg_ptr[i]);
+        }
+    }
+    uart_putln("");
+#ifdef SIMPLEOS_QEMU_SMOKE
+    qemu_semihost_exit(1);
+#endif
+    while (1) {}
+}
+
 /* ── Shell ────────────────────────────────────────────────────── */
 static char shell_buf[128];
 static int shell_pos;
