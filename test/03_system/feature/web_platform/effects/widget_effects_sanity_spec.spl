@@ -151,3 +151,47 @@ describe "GUI widget effects in a Simple page":
         step("Verify the panels and ids match Chrome")
         # oracle: Chrome 1255 over CDP, same page
         expect(got).to_equal("true,false,false,true,2/1")
+
+    it "keeps dialog open=false authoritative after same-turn showModal":
+        # @req REQ-WEBFX-WIDGET-007
+        step("Call showModal() then set open=false in the same turn, check serialization, and re-read after host sync")
+        # @capture(exec): mid state, same-turn open/hasAttribute/getAttribute/serializedHTML, and post-sync state
+        val got = run_effect(r"<dialog id='m'><p>Hi</p></dialog>", [
+            r"var m = document.getElementById('m'); m.showModal(); var mid = [m.open, m.hasAttribute('open'), m.getAttribute('open') === ''].join(':'); m.open = false; var w = document.createElement('div'); var c = document.createElement('dialog'); c.showModal(); c.open = false; w.appendChild(c); var t1 = mid + '|' + [m.open, m.hasAttribute('open'), m.getAttribute('open') === null, w.innerHTML].join(','); t1",
+            r"var m = document.getElementById('m'); t1 + '|' + [m.open, m.hasAttribute('open'), m.getAttribute('open') === null].join(',')"
+        ])
+        step("Verify dialog stays closed and open attribute is absent")
+        expect(got).to_equal("true:true:true|false,false,true,<dialog></dialog>|false,false,true")
+
+    it "keeps details open authoritative across same-turn setAttribute/removeAttribute overrides":
+        # @req REQ-WEBFX-WIDGET-008
+        step("Toggle setAttribute('open','') then open=false on closed details, and removeAttribute('open') then open=true on open details")
+        # @capture(exec): same-turn and post-sync states plus serialized HTML for both directions
+        val closed_after_attr = run_effect(r"<details id='d'><summary>More</summary><p>Body</p></details>", [
+            r"var d = document.getElementById('d'); d.setAttribute('open', ''); var mid = [d.open, d.hasAttribute('open'), d.getAttribute('open') === ''].join(':'); d.open = false; var w = document.createElement('div'); var c = document.createElement('details'); c.setAttribute('open', ''); c.open = false; w.appendChild(c); var t1 = mid + '|' + [d.open, d.hasAttribute('open'), d.getAttribute('open') === null, w.innerHTML].join(','); t1",
+            r"t1 + '|' + [d.open, d.hasAttribute('open'), d.getAttribute('open') === null].join(',')"
+        ])
+        val open_after_rm = run_effect(r"<details id='d' open><summary>More</summary><p>Body</p></details>", [
+            r"var d = document.getElementById('d'); d.removeAttribute('open'); var mid = [d.open, d.hasAttribute('open'), d.getAttribute('open') === null].join(':'); d.open = true; var w = document.createElement('div'); var c = document.createElement('details'); c.setAttribute('open', ''); c.removeAttribute('open'); c.open = true; w.appendChild(c); var t1 = mid + '|' + [d.open, d.hasAttribute('open'), d.getAttribute('open') !== null, w.innerHTML.indexOf('open') >= 0].join(','); t1",
+            r"t1 + '|' + [d.open, d.hasAttribute('open'), d.getAttribute('open') !== null].join(',')"
+        ])
+        step("Verify open property wins over stale attribute mutations on both directions")
+        expect(closed_after_attr).to_equal("true:true:true|false,false,true,<details></details>|false,false,true")
+        expect(open_after_rm).to_equal("false:false:true|true,true,true,true|true,true,true")
+
+    it "keeps details open=false and getAttribute('open') consistent after summary clicks":
+        # @req REQ-WEBFX-WIDGET-009
+        step("Click summary from script and set open=false same-turn, and also verify after a host summary click")
+        # @capture(exec): script summary.click() override and host click:s + open=false getAttribute consistency
+        val script_click = run_effect(r"<details id='d'><summary id='s'>More</summary><p>Body</p></details>", [
+            r"var d = document.getElementById('d'); var s = document.getElementById('s'); s.click(); var mid = [d.open, d.hasAttribute('open'), d.getAttribute('open') !== null].join(':'); d.open = false; var t1 = mid + '|' + [d.open, d.hasAttribute('open'), d.getAttribute('open') === null].join(','); t1",
+            r"t1 + '|' + [d.open, d.hasAttribute('open'), d.getAttribute('open') === null].join(',')"
+        ])
+        val host_click = run_effect(r"<details id='d'><summary id='s'>More</summary><p>Body</p></details>", [
+            "click:s",
+            r"var d = document.getElementById('d'); var mid = [d.open, d.hasAttribute('open'), d.getAttribute('open') !== null].join(':'); d.open = false; var t1 = mid + '|' + [d.open, d.hasAttribute('open'), d.getAttribute('open') === null].join(','); t1",
+            r"t1 + '|' + [d.open, d.hasAttribute('open'), d.getAttribute('open') === null].join(',')"
+        ])
+        step("Verify both click paths stay closed with null getAttribute('open')")
+        expect(script_click).to_equal("true:true:true|false,false,true|false,false,true")
+        expect(host_click).to_equal("true:true:true|false,false,true|false,false,true")
