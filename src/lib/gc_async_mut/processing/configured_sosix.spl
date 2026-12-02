@@ -5,7 +5,18 @@ use std.common.contracts.sosix.processing_execution_v1.{
     ProcessingTakeDisposition, processing_take_as_result, processing_observe_owned_slot, ProcessingBinding, ProcessingCompletion, ProcessingObservation, ProcessingTicket,
     processing_bindings_match, processing_binding_snapshot
 }
-use std.common.processing.backend_profile.{ProcessingBackendProfile, processing_backend_uses_vulkan_ring}
+use std.common.processing.backend_profile.{
+    ProcessingBackendProfile, ProcessingProfileRoute,
+    processing_backend_uses_vulkan_ring,
+    PROCESSING_GROUP_CPU_REFERENCE, PROCESSING_GROUP_CUDA_NATIVE, PROCESSING_GROUP_VULKAN_RING
+}
+use std.common.processing.backend_provider_admission.{BackendProviderDescriptor}
+use std.gc_async_mut.processing.profile_dispatch.{
+    PROCESSING_PROVIDER_ABI_VERSION,
+    ProcessingProviderOrigin, ProcessingProviderReceipt, ProcessingProviderSelection,
+    processing_default_provider_registry, processing_select_provider,
+    processing_select_route_provider
+}
 use std.common.processing.db_filter_u32_ir.{ProcessingDbFilterU32Ir}
 use std.gc_async_mut.processing.vulkan_db_group_u32_abi.{
     processing_vulkan_distinct_u32_layout, processing_vulkan_group_u32_validate
@@ -75,6 +86,8 @@ struct ProcessingSosixResult:
     # Provider-observed SelectionTile subdivisions, when available.
     # Absent evidence does not establish that intermediate transfers were zero.
     selection_tile_transfers: ProcessingSelectionTileTransfers? = None
+    # Open provider-id / receipt-identity origin label (PL1).
+    provider_origin: ProcessingProviderOrigin? = None
 
 struct _PreparedVulkanScan:
     binding: ProcessingBinding
@@ -143,8 +156,45 @@ enum _SosixProfileOwner:
     Synchronous(ProcessingSosixExecutor)
     Vulkan(_VulkanProfileOwner)
 
+fn _origin_from_receipt(receipt: ProcessingProviderReceipt, host_fallback: bool) -> ProcessingProviderOrigin:
+    ProcessingProviderOrigin(
+        provider_id: receipt.provider_id,
+        receipt_identity: receipt.receipt_identity,
+        then_host: receipt.then_host or host_fallback
+    )
+
+fn _legacy_provider_origin(profile: ProcessingBackendProfile) -> ProcessingProviderOrigin:
+    match processing_select_provider(profile, processing_default_provider_registry()):
+        case Ok(sel): _origin_from_receipt(sel.receipt, sel.host_fallback)
+        case Err(_):
+            ProcessingProviderOrigin(
+                provider_id: PROCESSING_GROUP_CPU_REFERENCE,
+                receipt_identity: "legacy-aot",
+                then_host: false
+            )
+
+fn _with_provider_origin(result: ProcessingSosixResult, origin: ProcessingProviderOrigin) -> ProcessingSosixResult:
+    val then_host = (origin.then_host or
+        result.origin == ProcessingBackendOrigin.Host or
+        result.origin == ProcessingBackendOrigin.CudaThenHost or
+        result.origin == ProcessingBackendOrigin.VulkanThenHost)
+    ProcessingSosixResult(
+        completion: result.completion,
+        output: result.output,
+        origin: result.origin,
+        device: result.device,
+        device_readback_bytes: result.device_readback_bytes,
+        selection_tile_transfers: result.selection_tile_transfers,
+        provider_origin: Some(ProcessingProviderOrigin(
+            provider_id: origin.provider_id,
+            receipt_identity: origin.receipt_identity,
+            then_host: then_host
+        ))
+    )
+
 class ConfiguredSosixProcessingExecutor:
     provider: _SosixProfileOwner
+    provider_origin: ProcessingProviderOrigin
 
     # @allow(primitive_api) Reports whether this configured owner still accepts the prepared SOSIX binding.
     pub(package) fn matches_preparation_binding(expected: ProcessingBinding) -> bool:
@@ -154,28 +204,82 @@ class ConfiguredSosixProcessingExecutor:
             case _SosixProfileOwner.Vulkan(owner):
                 processing_bindings_match(owner.ring.binding, expected)
 
+    fn admitted_provider_origin() -> ProcessingProviderOrigin:
+        self.provider_origin
+
     # @allow(primitive_api) slot_index is allocated by the SOSIX operation owner.
     static fn open(session: SosixCapabilityRef, profile: ProcessingBackendProfile,
             slot_index: u32) -> Result<ConfiguredSosixProcessingExecutor, text>:
+        ConfiguredSosixProcessingExecutor.open_with_providers(
+            session, profile, slot_index, processing_default_provider_registry())
+
+    # @allow(primitive_api) slot_index is allocated by the SOSIX operation owner.
+    static fn open_with_providers(session: SosixCapabilityRef, profile: ProcessingBackendProfile,
+            slot_index: u32, providers: [BackendProviderDescriptor]) -> Result<ConfiguredSosixProcessingExecutor, text>:
         if not sosix_capability_ref_is_valid(session):
             return Err("invalid-processing-binding")
-        if processing_backend_uses_vulkan_ring(profile):
+        val selection = match processing_select_provider(profile, providers):
+            case Ok(s): s
+            case Err(reason): return Err(reason)
+        ConfiguredSosixProcessingExecutor.open_with_selection(session, selection, slot_index)
+
+    # @allow(primitive_api) slot_index is allocated by the SOSIX operation owner.
+    static fn open_route(session: SosixCapabilityRef, route: ProcessingProfileRoute,
+            slot_index: u32, providers: [BackendProviderDescriptor]) -> Result<ConfiguredSosixProcessingExecutor, text>:
+        if not sosix_capability_ref_is_valid(session):
+            return Err("invalid-processing-binding")
+        val selection = match processing_select_route_provider(route, providers):
+            case Ok(s): s
+            case Err(reason): return Err(reason)
+        ConfiguredSosixProcessingExecutor.open_with_selection(session, selection, slot_index)
+
+    # @allow(primitive_api) slot_index is allocated by the SOSIX operation owner.
+    static fn open_with_receipt(session: SosixCapabilityRef, receipt: ProcessingProviderReceipt,
+            slot_index: u32) -> Result<ConfiguredSosixProcessingExecutor, text>:
+        if not sosix_capability_ref_is_valid(session):
+            return Err("invalid-processing-binding")
+        if receipt.abi_version != PROCESSING_PROVIDER_ABI_VERSION:
+            return Err("SPL-PROVIDER-ABI-001: backend-admission: abi-mismatch: " + receipt.provider_id + ": " + receipt.abi_version.to_string() + " != " + PROCESSING_PROVIDER_ABI_VERSION.to_string())
+        if receipt.receipt_identity == "":
+            return Err("SPL-PROVIDER-ABI-001: backend-admission: invalid-receipt: " + receipt.provider_id)
+        ConfiguredSosixProcessingExecutor._open_by_receipt(session, receipt, false, slot_index)
+
+    # @allow(primitive_api) slot_index is allocated by the SOSIX operation owner.
+    static fn open_with_selection(session: SosixCapabilityRef, selection: ProcessingProviderSelection,
+            slot_index: u32) -> Result<ConfiguredSosixProcessingExecutor, text>:
+        if not sosix_capability_ref_is_valid(session):
+            return Err("invalid-processing-binding")
+        ConfiguredSosixProcessingExecutor._open_by_receipt(session, selection.receipt, selection.host_fallback, slot_index)
+
+    # @allow(primitive_api) Dispatch solely on admitted provider receipt identity.
+    static fn _open_by_receipt(session: SosixCapabilityRef, receipt: ProcessingProviderReceipt,
+            host_fallback: bool, slot_index: u32) -> Result<ConfiguredSosixProcessingExecutor, text>:
+        val origin = _origin_from_receipt(receipt, host_fallback)
+        if receipt.provider_id == PROCESSING_GROUP_VULKAN_RING:
             # The host service owns selection. Open secures the ring lease.
             # Prepare checks the selected generation. Shutdown retires the lease
             # even if preparation fails.
             val device_token = vulkan_get_device()
             if device_token <= 0:
                 return Err("vulkan-ring-bound-physical-device-required")
-            val strict_scan = profile == ProcessingBackendProfile.VulkanStrict
+            val strict_scan = receipt.strict
             val ring = match ProcessingVulkanSosixScan.open(session, slot_index, strict_scan):
                 case Ok(owner): owner
                 case Err(reason): return Err(reason)
             val owner = _VulkanProfileOwner(ring: ring, expected_device_token: device_token)
-            return Ok(ConfiguredSosixProcessingExecutor(provider: _SosixProfileOwner.Vulkan(owner)))
-        match ProcessingSosixExecutor.open(session, profile, slot_index):
-            case Ok(owner):
-                Ok(ConfiguredSosixProcessingExecutor(provider: _SosixProfileOwner.Synchronous(owner)))
-            case Err(reason): Err(reason)
+            return Ok(ConfiguredSosixProcessingExecutor(provider: _SosixProfileOwner.Vulkan(owner), provider_origin: origin))
+        if receipt.provider_id == PROCESSING_GROUP_CPU_REFERENCE:
+            return match ProcessingSosixExecutor.open(session, ProcessingBackendProfile.CpuReference, slot_index):
+                case Ok(owner):
+                    Ok(ConfiguredSosixProcessingExecutor(provider: _SosixProfileOwner.Synchronous(owner), provider_origin: origin))
+                case Err(reason): Err(reason)
+        if receipt.provider_id == PROCESSING_GROUP_CUDA_NATIVE:
+            val cuda_profile = if receipt.strict: ProcessingBackendProfile.CudaStrict else: ProcessingBackendProfile.CudaHybrid
+            return match ProcessingSosixExecutor.open(session, cuda_profile, slot_index):
+                case Ok(owner):
+                    Ok(ConfiguredSosixProcessingExecutor(provider: _SosixProfileOwner.Synchronous(owner), provider_origin: origin))
+                case Err(reason): Err(reason)
+        Err("SPL-PROVIDER-ABI-001: backend-dispatch: unsupported-provider-id: " + receipt.provider_id)
 
     # Runtime-only opt-in. The deployer transfers a successful binding to this
     # owner. Profile lookup does not select the provider until deployment is wired.
@@ -183,9 +287,10 @@ class ConfiguredSosixProcessingExecutor:
     static fn open_required_tile_aot(session: SosixCapabilityRef, profile: ProcessingBackendProfile,
             slot_index: u32, required_aot: ProcessingTileAotInvocationV1,
             expected_cuda_identity: i64 = 0) -> Result<ConfiguredSosixProcessingExecutor, text>:
+        val origin = _legacy_provider_origin(profile)
         match ProcessingSosixExecutor.open(session, profile, slot_index, Some(required_aot), expected_cuda_identity):
             case Ok(owner):
-                Ok(ConfiguredSosixProcessingExecutor(provider: _SosixProfileOwner.Synchronous(owner)))
+                Ok(ConfiguredSosixProcessingExecutor(provider: _SosixProfileOwner.Synchronous(owner), provider_origin: origin))
             case Err(reason): Err(reason)
 
     me prepare(operation: ProcessingCpuOperation) -> Result<PreparedSosixPlan, text>:
@@ -478,9 +583,10 @@ class ConfiguredSosixProcessingExecutor:
                     ProcessingDeviceEvidence.Cuda(result.device_identity)
                 else:
                     ProcessingDeviceEvidence.NoDevice
-                ProcessingTakeDisposition.Consumed(Ok(ProcessingSosixResult(completion: result.completion, output: result.output,
+                val res = ProcessingSosixResult(completion: result.completion, output: result.output,
                     origin: result.origin, device: device, device_readback_bytes: result.device_readback_bytes,
-                    selection_tile_transfers: result.selection_tile_transfers)))
+                    selection_tile_transfers: result.selection_tile_transfers)
+                ProcessingTakeDisposition.Consumed(Ok(_with_provider_origin(res, self.provider_origin)))
             case _SosixProfileOwner.Vulkan(owner):
                 val completion = match owner.ring.completion(ticket):
                     case Ok(result): result
@@ -656,7 +762,10 @@ class ConfiguredSosixProcessingExecutor:
                             output: ProcessingCpuOutput.TileRowPrefix(prefix),
                             origin: origin,
                             device: ProcessingDeviceEvidence.NoDevice, device_readback_bytes: Some(0u64)))
-                ProcessingTakeDisposition.Consumed(normalized)
+                val with_origin = match normalized:
+                    case Ok(res): Ok(_with_provider_origin(res, self.provider_origin))
+                    case Err(reason): Err(reason)
+                ProcessingTakeDisposition.Consumed(with_origin)
 
     # Explicit supervisor path. The passive decoder must identify this exact
     # retained Unknown before shutdown can attempt a device-idle recovery.
@@ -797,6 +906,7 @@ fn processing_open_configured_sosix(session: SosixCapabilityRef,
     ConfiguredSosixProcessingExecutor.open(session, processing_selected_backend(), slot_index)
 
 export ConfiguredSosixProcessingExecutor, PreparedSosixPlan, ProcessingSosixResult
+export ProcessingProviderOrigin
 export ProcessingDeviceEvidence, ProcessingVulkanPhysicalDevice, processing_open_configured_sosix
 export ProcessingVulkanStandbyBindingV1, ProcessingVulkanStandbyCleanupV1, ProcessingVulkanStandbyAdmissionV1
 export processing_open_vulkan_standby_v1, processing_open_vulkan_standby_checked_v1
