@@ -229,8 +229,13 @@ empty / malformed (-> 110) and listed (-> admitted) cases. Items 2 (real provide
 - Specs `dynamic_loader_spec` / `dynamic_aot_admitted_parity_spec` no longer use
   `gcc` or a hardcoded `C:/msys64` shell (`test_kind_c_compiler`,
   `resolve_shell_argv`); the stale `begin_admitted_call()` count oracle is fixed.
-- The real-descriptor path is opt-in (`SIMPLE_BACKEND_PLUGIN_DESCRIBE=1`) until the deployed seed registers the extern (older seeds raise an uncatchable unknown-extern); default stays the bridge-projected descriptor.
-- Still open: the Rust interpreter twin reports status 102 for describe on
-  non-unix (same as `spl_backend_plugin_run_v1`), so the Windows seed cannot
-  load a dynamic provider through the interpreter; `dynamic_loader_spec` also
-  hits a seed `_dynlib_lifetime_gate_v1` global-lookup failure (4 examples).
+- Real-descriptor probing is now enabled by default (`SIMPLE_BACKEND_PLUGIN_DESCRIBE=0`
+  opts out to the bridge-projected descriptor), following seed registration of
+  `spl_backend_plugin_describe_v1`; `dynamic_real_descriptor_spec.spl` is active
+  (no longer `@tag:in-development`).
+- Still open: `spl_backend_plugin_describe_v1` now supports Windows in
+  `wsffi.rs` (`#13777`), while `spl_backend_plugin_run_v1` remains Unix-only
+  (status 102 on non-unix) in the Rust interpreter twin, so the Windows
+  interpreter cannot execute dynamic provider codegen calls end-to-end;
+  `dynamic_loader_spec` also hits a seed `_dynlib_lifetime_gate_v1`
+  global-lookup failure (4 examples).

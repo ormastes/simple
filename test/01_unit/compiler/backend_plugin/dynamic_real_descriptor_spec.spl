@@ -1,8 +1,7 @@
-# @tag:in-development
-# Tracks: doc/08_tracking/bug/windows_production_dynamic_backend_provider_incomplete_2026-10-05.md (Update 2026-12-02: needs a deployed seed exporting spl_backend_plugin_describe_v1)
+# Tracks: doc/08_tracking/bug/windows_production_dynamic_backend_provider_incomplete_2026-10-05.md (Update 2026-12-02: enabled by default after seed rebuild exporting spl_backend_plugin_describe_v1)
 # @req REQ-010
 # Dynlib V1: the loader admits the provider's real descriptor (via
-# spl_backend_plugin_describe_v1) and rejects targets the provider does not list.
+# spl_backend_plugin_describe_v1) by default and rejects targets the provider does not list.
 
 use std.spec.*
 use std.spec.step
@@ -10,7 +9,7 @@ use std.io.{process_run, env_set}
 use std.nogc_sync_mut.test_runner.test_kinds.{test_kind_c_compiler}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
-use std.nogc_sync_mut.io_runtime.{dir_remove_all, file_exists, file_write, host_os}
+use std.nogc_sync_mut.io_runtime.{dir_remove_all, file_exists, file_hash_sha256_or_empty, file_write, host_os}
 use compiler.common.backend_plugin.model.{
     BackendRole, BackendCapability, BackendPluginRequestV1,
     backend_plugin_is_bridge_projected_v2
@@ -127,17 +126,18 @@ fn _parity_request(
         plugin_path, true)
 
 describe "dynamic V1 real provider descriptor admission":
-    it "admits the provider's real descriptor and rejects a request target the provider does not list":
-        env_set("SIMPLE_BACKEND_PLUGIN_DESCRIBE", "1")
+    it "admits the provider's real descriptor by default and rejects a request target the provider does not list":
+        expect(env_set("SIMPLE_BACKEND_PLUGIN_DESCRIBE", "")).to_equal(true)
         val work_dir = _parity_work_dir("dyn-real-descriptor")
         expect(work_dir == "").to_equal(false)
         val dll_path = _build_parity_provider_dll(work_dir)
 
-        step("Descriptor fields come from the provider, not from the request")
+        step("Descriptor fields come from the provider by default, not from the request")
         var session = load_backend(_parity_request(dll_path, "x86_64")).ok().unwrap()
         expect(session.descriptor.provider_identity).to_equal("dyn-parity")
         expect(session.descriptor.provider_version).to_equal("2.0.0")
-        expect(session.descriptor.build_id).to_equal("dyn-parity-build")
+        expect(session.descriptor.build_id).to_equal(file_hash_sha256_or_empty(dll_path))
+        expect(session.descriptor.build_id).to_equal(session.dynamic_adapter.unwrap().lease.build_id)
         expect(backend_plugin_is_bridge_projected_v2(session.descriptor)).to_equal(true)
         expect(session.close()).to_equal(true)
 
@@ -150,4 +150,19 @@ describe "dynamic V1 real provider descriptor admission":
         val rejected = load_backend(_parity_request(dll_path, "aarch64"))
         expect(rejected.err().unwrap().code()).to_equal("BACKEND_PLUGIN_TARGET")
         expect(dir_remove_all(work_dir)).to_equal(true)
-        env_set("SIMPLE_BACKEND_PLUGIN_DESCRIBE", "0")
+
+    it "falls back to the bridge-projected descriptor when SIMPLE_BACKEND_PLUGIN_DESCRIBE=0":
+        expect(env_set("SIMPLE_BACKEND_PLUGIN_DESCRIBE", "0")).to_equal(true)
+        val work_dir = _parity_work_dir("dyn-bridge-optout")
+        expect(work_dir == "").to_equal(false)
+        val dll_path = _build_parity_provider_dll(work_dir)
+
+        step("Opt-out uses request-derived descriptor metadata and bridge attestation")
+        var session = load_backend(_parity_request(dll_path, "aarch64")).ok().unwrap()
+        expect(session.descriptor.provider_identity).to_equal("dyn-parity")
+        expect(session.descriptor.provider_version).to_equal("dynamic-bridge-v1")
+        expect(session.descriptor.targets).to_equal(["aarch64"])
+        expect(backend_plugin_is_bridge_projected_v2(session.descriptor)).to_equal(true)
+        expect(session.close()).to_equal(true)
+        expect(dir_remove_all(work_dir)).to_equal(true)
+        expect(env_set("SIMPLE_BACKEND_PLUGIN_DESCRIBE", "")).to_equal(true)
