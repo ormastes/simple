@@ -8,6 +8,7 @@ use .tool_registry
 use .main_lazy_json.{Q, extract_field, make_tool_result_status, mcp_run_argv, first_n_chars, mcp_is_safe_operand, strip_ansi}
 use .main_lazy_diag_tools.{handle_simple_diagnostics, handle_simple_symbols}
 use std.io_runtime.{platform_name, host_os}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded_environment_v1}
 use std.nogc_sync_mut.storage_roots.tooling_paths.{tooling_child_environment}
 
@@ -117,6 +118,8 @@ fn handle_cli_passthrough_direct(id: text, body: text, name: text, cli_command: 
     val cli_args = _cli_args_for_name(cli_command, body, name)
     if _bin.contains("\u{0}") or _bin.contains("=") or _cli_has_nul_arg(cli_args):
         return make_tool_result_status(id, "refused: command argument contains NUL or invalid binary name", true)
+    if not file_exists(_bin):
+        return make_tool_result_status(id, "ERROR: " + name + ": Simple binary not found at '" + _bin + "' (set SIMPLE_BINARY or run scripts/setup/setup.shs)", true)
 
     val timeout_ms = effective_timeout_s * 1000
     val bindings = projected.unwrap().bindings
@@ -345,8 +348,31 @@ pub fn _cli_args_for_name(cli_command: text, body: text, name: text) -> [text]:
             result.push("--json")
         return result
 
-    # --- simple_duplicate_check, simple_check_arch, simple_info ---
-    if name == "simple_duplicate_check" or name == "simple_check_arch" or name == "simple_info":
+    # --- simple_duplicate_check ---
+    if name == "simple_duplicate_check":
+        val path = extract_field(body, "path")
+        if path != "":
+            result.push(path)
+        result = _push_str_opts(result, body, [
+            ("mode", "--mode"),
+            ("format", "--format"),
+            ("min_lines", "--min-lines"),
+            ("min_tokens", "--min-tokens"),
+            ("min_impact", "--min-impact"),
+            ("max_allowed", "--max-allowed"),
+            ("similarity_threshold", "--similarity-threshold"),
+            ("semantic_threshold", "--semantic-threshold"),
+            ("exclude", "--exclude")
+        ])
+        result = _push_bool_opts(result, body, [
+            ("no_default_excludes", "--no-default-excludes"),
+            ("include_c", "--include-c"),
+            ("no_cache", "--no-cache")
+        ])
+        return result
+
+    # --- simple_check_arch, simple_info ---
+    if name == "simple_check_arch" or name == "simple_info":
         val path = extract_field(body, "path")
         if path != "":
             result.push(path)
@@ -363,53 +389,29 @@ pub fn _cli_args_for_name(cli_command: text, body: text, name: text) -> [text]:
         val path = extract_field(body, "path")
         if path != "":
             result.push(path)
-        val format_str = extract_field(body, "format")
-        if format_str != "":
-            result.push("--format")
-            result.push(format_str)
-        val min_score = extract_field(body, "min_score")
-        if min_score != "":
-            result.push("--min-score")
-            result.push(min_score)
-        val deny_severity = extract_field(body, "deny_severity")
-        if deny_severity != "":
-            result.push("--deny-severity")
-            result.push(deny_severity)
-        val baseline = extract_field(body, "baseline")
-        if baseline != "":
-            result.push("--baseline")
-            result.push(baseline)
-        val suppressions = extract_field(body, "suppressions")
-        if suppressions != "":
-            result.push("--suppressions")
-            result.push(suppressions)
-        val rule = extract_field(body, "rule")
-        if rule != "":
-            result.push("--rule")
-            result.push(rule)
-        val cache = extract_field(body, "cache")
-        if cache != "":
-            result.push("--cache")
-            result.push(cache)
+        result = _push_str_opts(result, body, [
+            ("format", "--format"),
+            ("min_score", "--min-score"),
+            ("deny_severity", "--deny-severity"),
+            ("baseline", "--baseline"),
+            ("suppressions", "--suppressions"),
+            ("rule", "--rule"),
+            ("cache", "--cache")
+        ])
         if name == "simple_sspec_maintain":
-            val output_path = extract_field(body, "output")
-            if output_path != "":
-                result.push("--output")
-                result.push(output_path)
-            val rollback = extract_field(body, "rollback")
-            if rollback != "":
-                result.push("--rollback")
-                result.push(rollback)
-            if _extract_bool_arg(body, "apply"):
-                result.push("--apply")
-            if _extract_bool_arg(body, "preview"):
-                result.push("--preview")
-            if _extract_bool_arg(body, "overwrite"):
-                result.push("--overwrite")
-        if _extract_bool_arg(body, "no_cache"):
-            result.push("--no-cache")
-        if _extract_bool_arg(body, "debug_timings"):
-            result.push("--debug-timings")
+            result = _push_str_opts(result, body, [
+                ("output", "--output"),
+                ("rollback", "--rollback")
+            ])
+            result = _push_bool_opts(result, body, [
+                ("apply", "--apply"),
+                ("preview", "--preview"),
+                ("overwrite", "--overwrite")
+            ])
+        result = _push_bool_opts(result, body, [
+            ("no_cache", "--no-cache"),
+            ("debug_timings", "--debug-timings")
+        ])
         return result
 
     # --- simple_init ---
@@ -506,3 +508,19 @@ pub fn _cli_args_for_name(cli_command: text, body: text, name: text) -> [text]:
 
 fn _extract_bool_arg(body: text, key: text) -> bool:
     extract_field(body, key) == "true"
+
+fn _push_str_opts(args: [text], body: text, opts: [(text, text)]) -> [text]:
+    var out = args
+    for pair in opts:
+        val opt_val = extract_field(body, pair.0)
+        if opt_val != "":
+            out.push(pair.1)
+            out.push(opt_val)
+    out
+
+fn _push_bool_opts(args: [text], body: text, opts: [(text, text)]) -> [text]:
+    var out = args
+    for bpair in opts:
+        if _extract_bool_arg(body, bpair.0):
+            out.push(bpair.1)
+    out

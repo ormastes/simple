@@ -56,7 +56,7 @@ fn load_tokens_with_line_indexes(blocks_to_analyze: [DuplicateBlock], config: Du
     # line -> index of the first token on that line, -1 when none.
     var current_line_first: [i64] = []
     var block_token_ids: [[i64]] = []
-    var low_signal_flags = []
+    var low_signal_flags: [bool] = []
     var block_idx = 0
     val start_ms = current_time_ms()
     var last_ms = start_ms
@@ -69,7 +69,7 @@ fn load_tokens_with_line_indexes(blocks_to_analyze: [DuplicateBlock], config: Du
             var tokens: [SimpleToken] = []
             val cached_tok = get_cached_tokens(cache_manager, block.file)
             if cached_tok.is_some():
-                tokens = cached_tok
+                tokens = cached_tok.unwrap()
             else:
                 val content = read_detector_source(block.file)
                 tokens = tokenize_for_path(block.file, content, config)
@@ -125,25 +125,35 @@ fn build_similarity_adjacency(prep: SimilarityPrep, config: DuplicationConfig) -
     val matches = result.matches
     val match_count = matches.len()
 
-    var adjacency = {}
+    var adj_slot: {text: i64} = {}
+    var adj_keys: [text] = []
+    var adj_lists: [[i64]] = []
     for m in matches:
         val i = m.left
         val j = m.right
         val key1 = "{i}"
         val key2 = "{j}"
-        if adjacency.has(key1):
-            var neighbors1 = adjacency[key1]
-            neighbors1.push(j)
-            adjacency[key1] = neighbors1
+        val s1 = adj_slot.get(key1) ?? -1
+        if s1 < 0:
+            adj_slot[key1] = adj_lists.len()
+            adj_keys.push(key1)
+            adj_lists.push([j])
         else:
-            adjacency[key1] = [j]
+            adj_lists[s1].push(j)
 
-        if adjacency.has(key2):
-            var neighbors2 = adjacency[key2]
-            neighbors2.push(i)
-            adjacency[key2] = neighbors2
+        val s2 = adj_slot.get(key2) ?? -1
+        if s2 < 0:
+            adj_slot[key2] = adj_lists.len()
+            adj_keys.push(key2)
+            adj_lists.push([i])
         else:
-            adjacency[key2] = [i]
+            adj_lists[s2].push(i)
+
+    var adjacency: {text: [i64]} = {}
+    var ak_i = 0
+    while ak_i < adj_keys.len():
+        adjacency[adj_keys[ak_i]] = adj_lists[ak_i]
+        ak_i = ak_i + 1
 
     if dropped_bucket_blocks > 0:
         log_progress(config, "  Dropped {dropped_bucket_blocks} block-slots from oversized buckets (raise max_bucket_size if this misses a real clone)")
@@ -151,14 +161,14 @@ fn build_similarity_adjacency(prep: SimilarityPrep, config: DuplicationConfig) -
     adjacency
 
 fn build_similarity_groups(adjacency: {text: [i64]}, blocks_to_analyze: [DuplicateBlock], config: DuplicationConfig) -> [DuplicateGroup]:
-    var groups = []
-    var visited = {}
+    var groups: [DuplicateGroup] = []
+    var visited: {text: bool} = {}
     for node_key in adjacency.keys():
         if visited.has(node_key):
             continue
 
-        var component = []
-        var stack = [node_key]
+        var component: [text] = []
+        var stack: [text] = [node_key]
         visited[node_key] = true
 
         while stack.len() > 0:
@@ -176,7 +186,7 @@ fn build_similarity_groups(adjacency: {text: [i64]}, blocks_to_analyze: [Duplica
         if component.len() < 2:
             continue
 
-        var component_blocks = []
+        var component_blocks: [DuplicateBlock] = []
         for block_key in component:
             val block_idx = parse_idx(block_key)
             if block_idx >= 0 and block_idx < blocks_to_analyze.len():
@@ -203,7 +213,7 @@ fn refine_groups_with_similarity(exact_groups: [DuplicateGroup], all_blocks: [Du
     val adjacency = build_similarity_adjacency(prep, config)
     val similarity_groups = build_similarity_groups(adjacency, all_blocks, config)
 
-    var refined_groups = []
+    var refined_groups: [DuplicateGroup] = []
     var seen_occurrences: {text: bool} = {}
     for group in exact_groups:
         refined_groups.push(group)
@@ -334,13 +344,14 @@ fn collect_cheap_line_window_candidates(files: [text], config: DuplicationConfig
     candidate_files
 
 fn extract_blocks_from_files(candidate_files: [text], config: DuplicationConfig, cache_manager: TokenCacheManager, interner: TokenInterner, repeated_hashes: {text: bool}) -> [DuplicateBlock]:
-    var all_blocks = []
+    var all_blocks: [DuplicateBlock] = []
     val start_ms = current_time_ms()
     var last_ms = start_ms
     var done = 0
     for file in candidate_files:
         val blocks = find_duplicates_in_file_with_hash_filter(file, config, cache_manager, interner, repeated_hashes)
-        all_blocks.merge(blocks)
+        for blk in blocks:
+            all_blocks.push(blk)
         dup_log_verbose(config, "  {file}: {blocks.len()} blocks")
         done = done + 1
         last_ms = progress_tick(config, "extract pass", done, candidate_files.len(), start_ms, last_ms)

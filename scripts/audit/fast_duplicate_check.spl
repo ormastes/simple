@@ -71,6 +71,8 @@ fn default_config() -> FastDupConfig:
 
 fn parse_args(args: [text]) -> FastDupConfig:
     var config = default_config()
+    var use_default_excludes = true
+    var extra_excludes: [text] = []
     var i = 0
     while i < args.len():
         val arg = args[i]
@@ -93,16 +95,25 @@ fn parse_args(args: [text]) -> FastDupConfig:
             config.max_allowed = parse_i64_or(arg.substring("--max-allowed=".len()), config.max_allowed)
             i = i + 1
         elif arg == "--exclude" and i + 1 < args.len():
-            config.excludes = config.excludes.push(args[i + 1])
+            extra_excludes = extra_excludes.push(args[i + 1])
             i = i + 2
         elif arg.starts_with("--exclude="):
-            config.excludes = config.excludes.push(arg.substring("--exclude=".len()))
+            extra_excludes = extra_excludes.push(arg.substring("--exclude=".len()))
+            i = i + 1
+        elif arg == "--no-default-excludes":
+            use_default_excludes = false
             i = i + 1
         elif not arg.starts_with("-"):
             config.path = arg
             i = i + 1
         else:
             i = i + 1
+
+    if not use_default_excludes:
+        config.excludes = extra_excludes
+    else:
+        for pat in extra_excludes:
+            config.excludes = config.excludes.push(pat)
 
     if config.min_lines < 1:
         config.min_lines = 1
@@ -114,10 +125,14 @@ fn excluded(path: text, excludes: [text]) -> bool:
         val p = pattern.trim()
         if p == "":
             continue
-        if p.ends_with("/") and path.contains("/" + p):
-            return true
-        if p.starts_with("**/*") and name.ends_with(p.substring(4)):
-            return true
+        if p.ends_with("/"):
+            if path.starts_with(p) or path.contains("/" + p):
+                return true
+            continue
+        if p.starts_with("**/*"):
+            if name.ends_with(p.substring(4)):
+                return true
+            continue
         if path.contains(p):
             return true
     false
@@ -155,26 +170,9 @@ fn window_key(lines: [text], start: i64, min_lines: i64) -> text:
         idx = idx + 1
     parts.join("\n")
 
-fn bucket_index(buckets: [FastDupBucket], key: text) -> i64:
-    var idx = 0
-    while idx < buckets.len():
-        if buckets[idx].key == key:
-            return idx
-        idx = idx + 1
-    -1
-
-fn add_block(buckets: [FastDupBucket], key: text, block: FastDupBlock) -> [FastDupBucket]:
-    val idx = bucket_index(buckets, key)
-    if idx < 0:
-        return buckets.push(FastDupBucket(key: key, blocks: [block]))
-    var updated = buckets
-    var bucket = updated[idx]
-    bucket.blocks = bucket.blocks.push(block)
-    updated[idx] = bucket
-    updated
-
 fn find_duplicate_buckets(files: [text], min_lines: i64) -> [FastDupBucket]:
     var buckets: [FastDupBucket] = []
+    var bucket_map: {text: i64} = {}
     for path in files:
         val source = file_read_text(path)
         val lines = source.split("\n")
@@ -184,7 +182,15 @@ fn find_duplicate_buckets(files: [text], min_lines: i64) -> [FastDupBucket]:
         while start <= lines.len() - min_lines:
             val key = window_key(lines, start, min_lines)
             if has_signal(key):
-                buckets = add_block(buckets, key, FastDupBlock(file: path, line_start: start + 1, line_end: start + min_lines))
+                val block = FastDupBlock(file: path, line_start: start + 1, line_end: start + min_lines)
+                val idx = bucket_map[key] ?? -1
+                if idx < 0:
+                    bucket_map[key] = buckets.len()
+                    buckets = buckets.push(FastDupBucket(key: key, blocks: [block]))
+                else:
+                    var bucket = buckets[idx]
+                    bucket.blocks = bucket.blocks.push(block)
+                    buckets[idx] = bucket
             start = start + 1
     buckets
 
@@ -249,7 +255,9 @@ fn print_text_report(buckets: [FastDupBucket], file_count: i64, min_lines: i64):
 fn json_escape(value: text) -> text:
     val escaped_backslash = value.replace("\\", "\\\\")
     val escaped_quote = escaped_backslash.replace("\"", "\\\"")
-    escaped_quote.replace("\n", "\\n")
+    val escaped_cr = escaped_quote.replace("\r", "\\r")
+    val escaped_tab = escaped_cr.replace("\t", "\\t")
+    escaped_tab.replace("\n", "\\n")
 
 fn print_json_report(buckets: [FastDupBucket], file_count: i64, min_lines: i64):
     print("{")
