@@ -50,6 +50,18 @@ cdylib is the leading hypothesis and is NOT yet proven (the failing objects were
   printing "0 failed".
 - Fix the cdylib link in the nested temp dir (or build only the staticlib/rlib needed, or build in a short dir).
 
+## Implemented fix (2026-12-02, fail-closed fallback gate)
+- Updated `src/compiler_rust/compiler/src/pipeline/native_project/config.rs`:
+  - `bootstrap_hosted_native_all_runtime` and `build_bootstrap_hosted_native_all_archive` (via `bootstrap_hosted_native_all_runtime_with` and `build_bootstrap_hosted_native_all_archive_with`) now return `Result<Option<PathBuf>, String>` / `Result<PathBuf, String>` instead of swallowing errors into `Option::None`.
+  - When `cargo build --release -p simple-native-all` fails to spawn, exits non-zero (`!status.success()`), produces no archive, or produces an archive lacking the required `rt_native_build` / runtime owner symbols, `selected_runtime_library` fails closed with an error naming the cargo failure, target directory, `simple-native-all`, and refusal to fall back to `core-c-bootstrap` / Cranelift trap stubs (`spl_cranelift_new_aot_module_config_v2`).
+  - Preserved `SIMPLE_NO_STUB_FALLBACK=1` authority: even if `SIMPLE_ALLOW_BOOTSTRAP_CORE_C_FALLBACK=1` is set, `SIMPLE_NO_STUB_FALLBACK=1` keeps the failure closed. Only when `SIMPLE_ALLOW_BOOTSTRAP_CORE_C_FALLBACK=1` is explicitly set and `SIMPLE_NO_STUB_FALLBACK!=1` does the runtime selector log a loud `WARNING:` to stderr and allow falling back to `core-c-bootstrap`.
+- Added unit tests in `src/compiler_rust/compiler/src/pipeline/native_project/config.rs`:
+  - `hosted_native_all_cargo_failure_fails_closed`
+  - `build_bootstrap_hosted_native_all_archive_fails_closed_on_spawn_and_nonzero_exit`
+  - `bootstrap_native_all_fallback_respects_no_stub_fallback_and_explicit_opt_in`
+- Verified: `cargo test -p simple-compiler --lib native_project::config` passed (`9 passed; 0 failed; 0 ignored; 0 measured; 5472 filtered out`).
+- Note: Seed binary rebuild remains gated on the post-Dec-4 Fable review / seed release; the nested-path cdylib link issue itself remains tracked separately.
+
 ## Second finding: stage2 needs `--source src/compiler` for specs
 Stage2 `native-build --source scratch_spec --source src/lib` of a `use std.spec.*` spec fails with
 `PRECLOSED_ALIAS_IMPORT_MISSING: src/lib/nogc_sync_mut/spec/skip_governance.spl|compiler.common.assurance.policy.strictness_for_profile_name`,
