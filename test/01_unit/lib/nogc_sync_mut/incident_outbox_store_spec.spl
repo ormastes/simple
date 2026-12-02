@@ -1,0 +1,141 @@
+"""
+# Hosted Atomic Outbox Store Specification
+
+**Requirements:** REPORT-03 (crash-tolerant local outbox store: secret redaction, idempotency on entry_id + idempotency_key, quotas/drops, quarantine, strictly read-only absence handling)
+"""
+
+# @feature incident_outbox_store
+# tag: unit
+
+use std.spec.*
+use std.io_runtime.{file_exists, is_dir, dir_remove_all, file_write, file_read, time_now_unix_micros}
+use std.common.incident.model_v1.{OccurrenceIdV1}
+use std.common.incident.outbox_v1.{
+    IdempotencyKeyV1, OutboxAttemptCountV1, OutboxBytesV1,
+    OutboxEntryIdV1, OutboxEntryV1, OutboxMaxRetriesV1, OutboxReconcileDecisionV1,
+    OutboxStatusV1, OutboxTimestampUsV1,
+    default_outbox_backoff_policy_v1, outbox_decide_v1, outbox_new_pending_v1
+}
+use std.nogc_sync_mut.incident.outbox_store_v1.{
+    OutboxEnqueueOutcomeV1, OutboxPresenceV1, OutboxReadOneStatusV1,
+    OutboxStoreConfigV1, OutboxStoreV1
+}
+
+fn _scratch_dir(tag: text) -> text:
+    val dir = "build/tmp_incident_outbox_{tag}_{time_now_unix_micros()}"
+    val _rm = dir_remove_all(dir)
+    dir
+
+fn _make_entry(eid: text, key: text, occ: text, payload: text) -> OutboxEntryV1:
+    outbox_new_pending_v1(
+        OutboxEntryIdV1(value: eid),
+        IdempotencyKeyV1(value: key),
+        OccurrenceIdV1(value: occ),
+        "github:org/simple",
+        payload,
+        OutboxTimestampUsV1(value: 10000),
+        OutboxMaxRetriesV1(value: 2)
+    ).unwrap()
+
+describe "OutboxStoreV1 read-only absence, redaction, idempotency, quotas and transitions":
+    it "never creates directories on read-only queries when outbox store is absent":
+        # @req REPORT-03
+        step("Query absent outbox store read-only")
+        val dir = _scratch_dir("absent")
+        val store = OutboxStoreV1.default_at(dir)
+        val listed = store.list_entries_readonly(OutboxAttemptCountV1(value: 10))
+        expect(listed.presence == OutboxPresenceV1.Missing).to_equal(true)
+        expect(listed.entries.len()).to_equal(0)
+        expect(store.get_entry_readonly(OutboxEntryIdV1(value: "obx-1")) == OutboxReadOneStatusV1.MissingStore).to_equal(true)
+        expect(store.store_stats_readonly().presence == OutboxPresenceV1.Missing).to_equal(true)
+        expect(is_dir(dir)).to_equal(false)
+
+    it "redacts secrets before disk write and enforces entry_id and idempotency_key idempotency":
+        # @req REPORT-03
+        step("Enqueue outbox entry containing secret tokens")
+        val dir = _scratch_dir("idem")
+        var store = OutboxStoreV1.default_at(dir)
+        val e1 = _make_entry("obx_sec_1", "gh:org/simple:bug1", "occ_1", "token ghp_abcdefghijklmnopqrstuvwxyz0123456789 DB_PASSWORD=hunter2")
+        expect(store.enqueue(e1).unwrap() == OutboxEnqueueOutcomeV1.Queued).to_equal(true)
+        val raw_disk = file_read(dir + "/obx_sec_1.sdn")
+        expect(raw_disk.contains("ghp_")).to_equal(false)
+        expect(raw_disk.contains("hunter2")).to_equal(false)
+        expect(raw_disk).to_contain("[REDACTED]")
+
+        step("Identical retry with same entry_id or same idempotency_key returns AlreadyQueued")
+        expect(store.enqueue(e1).unwrap() == OutboxEnqueueOutcomeV1.AlreadyQueued).to_equal(true)
+        val same_key_alias = _make_entry("obx_sec_alias", "gh:org/simple:bug1", "occ_1", "token ghp_abcdefghijklmnopqrstuvwxyz0123456789 DB_PASSWORD=hunter2")
+        expect(store.enqueue(same_key_alias).unwrap() == OutboxEnqueueOutcomeV1.AlreadyQueued).to_equal(true)
+
+        step("Conflicting payload with same entry_id or idempotency_key is rejected and counted as dropped")
+        val conflict_id = _make_entry("obx_sec_1", "gh:org/simple:bug1", "occ_1", "completely different payload")
+        expect(store.enqueue(conflict_id).is_err()).to_equal(true)
+        val conflict_key = _make_entry("obx_sec_other", "gh:org/simple:bug1", "occ_2", "different occ payload")
+        expect(store.enqueue(conflict_key).is_err()).to_equal(true)
+        expect(store.store_stats_readonly().dropped_count.value).to_equal(2)
+        val _rm = dir_remove_all(dir)
+
+    it "enforces quotas, quarantines corrupt files, and persists crash-tolerant transitions":
+        # @req REPORT-03
+        step("Enforce max_entries=1 quota")
+        val dir = _scratch_dir("quota")
+        val cfg = OutboxStoreConfigV1(
+            outbox_dir: dir,
+            max_entry_bytes: OutboxBytesV1(value: 8192),
+            max_entries: OutboxAttemptCountV1(value: 1),
+            max_store_bytes: OutboxBytesV1(value: 65536)
+        )
+        var store = OutboxStoreV1.open(cfg)
+        expect(store.enqueue(_make_entry("obx_q1", "gh:org/simple:q1", "occ_q1", "payload_q1")).is_ok()).to_equal(true)
+        expect(store.enqueue(_make_entry("obx_q2", "gh:org/simple:q2", "occ_q2", "payload_q2")).is_err()).to_equal(true)
+        expect(store.store_stats_readonly().dropped_count.value).to_equal(1)
+
+        step("Persist mark_in_flight -> RequiresManualReconcile -> mark_acked")
+        val inf = store.mark_in_flight(OutboxEntryIdV1(value: "obx_q1"), OutboxTimestampUsV1(value: 20000)).unwrap()
+        expect(inf.status == OutboxStatusV1.InFlightUncertain).to_equal(true)
+        match store.get_entry_readonly(OutboxEntryIdV1(value: "obx_q1")):
+            case OutboxReadOneStatusV1.Found(loaded):
+                expect(outbox_decide_v1(loaded, OutboxTimestampUsV1(value: 99999999)) == OutboxReconcileDecisionV1.RequiresManualReconcile).to_equal(true)
+            case _:
+                expect("not_found").to_equal("Found")
+        val acked = store.mark_acked(OutboxEntryIdV1(value: "obx_q1"), "gh#108", OutboxTimestampUsV1(value: 30000)).unwrap()
+        expect(acked.status == OutboxStatusV1.Acked).to_equal(true)
+        expect(acked.external_ref).to_equal("gh#108")
+
+        step("Drop corrupt and oversized files and run quarantine_corrupt_files")
+        expect(file_write(dir + "/bad.sdn", "not valid outbox sdn\n")).to_equal(true)
+        var huge = ""
+        var i = 0
+        while i < 9000:
+            huge = huge + "x"
+            i = i + 1
+        expect(file_write(dir + "/huge.sdn", huge)).to_equal(true)
+        val ro_before = store.list_entries_readonly(OutboxAttemptCountV1(value: 10))
+        expect(ro_before.corrupt_count.value).to_equal(2)
+        expect(file_exists(dir + "/bad.sdn")).to_equal(true)
+        val moved = store.quarantine_corrupt_files()
+        expect(moved.value).to_equal(2)
+        expect(file_exists(dir + "/quarantine/bad.sdn")).to_equal(true)
+        expect(file_exists(dir + "/quarantine/huge.sdn")).to_equal(true)
+        expect(store.store_stats_readonly().quarantined_count.value).to_equal(2)
+        val _rm = dir_remove_all(dir)
+
+    it "persists mark_uncertain and mark_retryable_failure to exhaustion":
+        # @req REPORT-03
+        step("Enqueue entry, mark uncertain, retryable failure, and exhaust")
+        val dir = _scratch_dir("uncertain")
+        var store = OutboxStoreV1.default_at(dir)
+        val policy = default_outbox_backoff_policy_v1()
+        expect(store.enqueue(_make_entry("obx_u1", "gh:org/simple:u1", "occ_u1", "payload_u1")).is_ok()).to_equal(true)
+        val unc = store.mark_uncertain(OutboxEntryIdV1(value: "obx_u1"), "timeout DB_PASSWORD=pw", OutboxTimestampUsV1(value: 15000)).unwrap()
+        expect(unc.status == OutboxStatusV1.InFlightUncertain).to_equal(true)
+        expect(unc.last_error.contains("pw")).to_equal(false)
+
+        val retried = store.mark_retryable_failure(OutboxEntryIdV1(value: "obx_u1"), policy, "502 bad gateway", OutboxTimestampUsV1(value: 16000)).unwrap()
+        expect(retried.status == OutboxStatusV1.Pending).to_equal(true)
+        expect(retried.attempts.value).to_equal(1)
+
+        val exhausted = store.mark_retryable_failure(OutboxEntryIdV1(value: "obx_u1"), policy, "502 again", OutboxTimestampUsV1(value: 5000000)).unwrap()
+        expect(exhausted.status == OutboxStatusV1.Exhausted).to_equal(true)
+        expect(outbox_decide_v1(exhausted, OutboxTimestampUsV1(value: 9000000)) == OutboxReconcileDecisionV1.AlreadyTerminal).to_equal(true)
+        val _rm = dir_remove_all(dir)

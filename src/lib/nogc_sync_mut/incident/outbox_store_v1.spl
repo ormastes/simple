@@ -1,0 +1,631 @@
+"""Hosted local atomic offline outbox store (plan §9.1).
+
+Stores bounded OutboxEntryV1 files in a local directory with:
+- mandatory pre-write secret redaction via std.common.redaction.secret_mask_v1;
+- idempotency enforcement across both entry_id and idempotency_key;
+- atomic exclusive publish (staged temp + noreplace) via io.file_ops;
+- per-entry byte cap and total entry/byte quota with explicit dropped_count;
+- fail-closed quarantine/ relocation for corrupt or oversized files;
+- strictly read-only query helpers that never create dirs/files when absent.
+
+Zero extern fn rt_* declarations, HTTP, or GitHub dependencies.
+"""
+
+use std.common.redaction.secret_mask_v1.{RedactRawText, secret_mask_v1}
+use std.common.incident.outbox_v1.{
+    OUTBOX_MAX_ENTRY_BYTES_V1,
+    OutboxAttemptCountV1, OutboxBackoffPolicyV1, OutboxBytesV1,
+    OutboxEntryIdV1, OutboxEntryV1, OutboxTimestampUsV1,
+    outbox_encode_sdn_v1, outbox_decode_sdn_v1,
+    outbox_mark_in_flight_v1, outbox_mark_acked_v1,
+    outbox_mark_uncertain_v1, outbox_mark_retryable_failure_v1
+}
+use std.io_runtime.{
+    file_exists, is_dir, dir_create_all, dir_list_or_empty,
+    file_delete, getpid, time_now_unix_micros
+}
+use std.nogc_sync_mut.io.file_ops.{
+    file_atomic_write, file_create_exclusive, file_lock, file_publish_noreplace,
+    file_read_regular_no_follow_bounded, file_rename, file_size, file_unlock
+}
+
+pub val OUTBOX_DEFAULT_MAX_ENTRY_BYTES: OutboxBytesV1 = OutboxBytesV1(value: 32768)
+pub val OUTBOX_DEFAULT_MAX_ENTRIES: OutboxAttemptCountV1 = OutboxAttemptCountV1(value: 1024)
+pub val OUTBOX_DEFAULT_MAX_STORE_BYTES: OutboxBytesV1 = OutboxBytesV1(value: 33554432)
+val _OUTBOX_META_FILE: text = "outbox_meta.sdn"
+
+pub enum OutboxPresenceV1:
+    Present
+    Missing
+
+pub enum OutboxEnqueueOutcomeV1:
+    Queued
+    AlreadyQueued
+
+pub struct OutboxStoreConfigV1:
+    outbox_dir: text
+    max_entry_bytes: OutboxBytesV1
+    max_entries: OutboxAttemptCountV1
+    max_store_bytes: OutboxBytesV1
+
+pub struct OutboxStoreStatsV1:
+    outbox_dir: text
+    presence: OutboxPresenceV1
+    entry_count: OutboxAttemptCountV1
+    total_bytes: OutboxBytesV1
+    quarantined_count: OutboxAttemptCountV1
+    dropped_count: OutboxAttemptCountV1
+    write_errors: OutboxAttemptCountV1
+
+pub struct OutboxReadListV1:
+    presence: OutboxPresenceV1
+    entries: [OutboxEntryV1]
+    total_valid: OutboxAttemptCountV1
+    corrupt_count: OutboxAttemptCountV1
+    stats: OutboxStoreStatsV1
+
+pub enum OutboxReadOneStatusV1:
+    MissingStore
+    NotFound
+    Corrupt(reason: text)
+    Found(entry: OutboxEntryV1)
+
+pub fn default_outbox_store_config_v1(outbox_dir: text) -> OutboxStoreConfigV1:
+    OutboxStoreConfigV1(
+        outbox_dir: outbox_dir,
+        max_entry_bytes: OUTBOX_DEFAULT_MAX_ENTRY_BYTES,
+        max_entries: OUTBOX_DEFAULT_MAX_ENTRIES,
+        max_store_bytes: OUTBOX_DEFAULT_MAX_STORE_BYTES
+    )
+
+fn _effective_entry_cap(config: OutboxStoreConfigV1) -> i64:
+    val max_cap = OUTBOX_MAX_ENTRY_BYTES_V1.value
+    if config.max_entry_bytes.value <= 0 or config.max_entry_bytes.value > max_cap:
+        return max_cap
+    config.max_entry_bytes.value
+
+fn _effective_entries_cap(config: OutboxStoreConfigV1) -> i64:
+    if config.max_entries.value <= 0:
+        return OUTBOX_DEFAULT_MAX_ENTRIES.value
+    config.max_entries.value
+
+fn _effective_store_bytes_cap(config: OutboxStoreConfigV1) -> i64:
+    if config.max_store_bytes.value <= 0:
+        return OUTBOX_DEFAULT_MAX_STORE_BYTES.value
+    config.max_store_bytes.value
+
+fn _acquire_store_lock(outbox_dir: text) -> i64:
+    file_lock(outbox_dir + "/.outbox.lock", 5)
+
+fn _release_store_lock(handle: i64):
+    if handle >= 0:
+        val _ok = file_unlock(handle)
+
+fn _basename(entry: text) -> text:
+    val parts = entry.replace("\\", "/").split("/")
+    parts[parts.len() - 1]
+
+fn _is_safe_id_stem(id: text) -> bool:
+    if id == "" or id.byte_len() > 128:
+        return false
+    if id == "." or id == ".." or id == _OUTBOX_META_FILE:
+        return false
+    val allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-"
+    for ch in id.chars():
+        if not allowed.contains(ch):
+            return false
+    true
+
+fn _redact_entry(entry: OutboxEntryV1) -> OutboxEntryV1:
+    OutboxEntryV1(
+        schema_version: entry.schema_version,
+        entry_id: entry.entry_id,
+        idempotency_key: entry.idempotency_key,
+        occurrence_id: entry.occurrence_id,
+        target: secret_mask_v1(RedactRawText(body: entry.target)).body,
+        status: entry.status,
+        attempts: entry.attempts,
+        max_retries: entry.max_retries,
+        created_at_us: entry.created_at_us,
+        updated_at_us: entry.updated_at_us,
+        next_attempt_at_us: entry.next_attempt_at_us,
+        last_error: secret_mask_v1(RedactRawText(body: entry.last_error)).body,
+        external_ref: secret_mask_v1(RedactRawText(body: entry.external_ref)).body,
+        payload_sdn: secret_mask_v1(RedactRawText(body: entry.payload_sdn)).body
+    )
+
+fn _entries_equivalent_id(a: OutboxEntryV1, b: OutboxEntryV1) -> bool:
+    a.entry_id.value == b.entry_id.value and
+        a.idempotency_key.value == b.idempotency_key.value and
+        a.occurrence_id.value == b.occurrence_id.value and
+        a.target == b.target and
+        a.payload_sdn == b.payload_sdn
+
+fn _entries_equivalent_key(a: OutboxEntryV1, b: OutboxEntryV1) -> bool:
+    a.idempotency_key.value == b.idempotency_key.value and
+        a.occurrence_id.value == b.occurrence_id.value and
+        a.target == b.target and
+        a.payload_sdn == b.payload_sdn
+
+fn _outbox_sdn_names(outbox_dir: text) -> [text]:
+    if not is_dir(outbox_dir):
+        return []
+    var names: [text] = []
+    for entry in dir_list_or_empty(outbox_dir):
+        val base = _basename(entry)
+        if base.ends_with(".sdn") and base != _OUTBOX_META_FILE:
+            names.push(base)
+    names.sort()
+    names
+
+fn _quarantine_names(outbox_dir: text) -> [text]:
+    val qdir = outbox_dir + "/quarantine"
+    if not is_dir(qdir):
+        return []
+    var names: [text] = []
+    for entry in dir_list_or_empty(qdir):
+        val base = _basename(entry)
+        if base != "." and base != ".." and base != "":
+            names.push(base)
+    names.sort()
+    names
+
+struct _PersistedOutboxCounters:
+    dropped_count: i64
+    write_errors: i64
+
+fn _read_meta_counters(outbox_dir: text) -> _PersistedOutboxCounters:
+    val path = outbox_dir + "/" + _OUTBOX_META_FILE
+    if not file_exists(path):
+        return _PersistedOutboxCounters(dropped_count: 0, write_errors: 0)
+    match file_read_regular_no_follow_bounded(path, 4096):
+        case Err(_): _PersistedOutboxCounters(dropped_count: 0, write_errors: 0)
+        case Ok(content):
+            var dropped: i64 = 0
+            var errs: i64 = 0
+            for raw_line in content.replace("\r\n", "\n").split("\n"):
+                val line = raw_line.trim()
+                if line.starts_with("dropped_count,"):
+                    val parts = line.split(",")
+                    if parts.len() == 2:
+                        dropped = parts[1].trim().parse_i64() ?? 0
+                elif line.starts_with("write_errors,"):
+                    val parts = line.split(",")
+                    if parts.len() == 2:
+                        errs = parts[1].trim().parse_i64() ?? 0
+            _PersistedOutboxCounters(dropped_count: dropped, write_errors: errs)
+
+fn _write_meta_counters(outbox_dir: text, dropped: i64, errs: i64):
+    if not is_dir(outbox_dir):
+        return
+    val payload = "outbox_meta |key, value|\n    dropped_count, {dropped}\n    write_errors, {errs}\n"
+    val _ok = file_atomic_write(outbox_dir + "/" + _OUTBOX_META_FILE, payload)
+
+fn _move_to_quarantine(outbox_dir: text, base: text):
+    val qdir = outbox_dir + "/quarantine"
+    if not dir_create_all(qdir):
+        return
+    val src = outbox_dir + "/" + base
+    var dst = qdir + "/" + base
+    if file_exists(dst):
+        dst = qdir + "/{time_now_unix_micros()}_" + base
+    if file_rename(src, dst):
+        return
+    match file_read_regular_no_follow_bounded(src, OUTBOX_MAX_ENTRY_BYTES_V1.value * 2):
+        case Ok(raw):
+            if file_atomic_write(dst, raw):
+                val _del = file_delete(src)
+        case Err(_):
+            val _del = file_delete(src)
+
+enum _IdemKeyScanV1:
+    NotFound
+    AlreadyQueued
+    Conflict(reason: text)
+
+fn _scan_idempotency_key(outbox_dir: text, candidate: OutboxEntryV1, rec_cap: i64) -> _IdemKeyScanV1:
+    if not is_dir(outbox_dir):
+        return _IdemKeyScanV1.NotFound
+    for base in _outbox_sdn_names(outbox_dir):
+        val path = outbox_dir + "/" + base
+        val sz = file_size(path)
+        if sz <= 0 or sz > rec_cap:
+            return _IdemKeyScanV1.Conflict(reason: "unreadable or oversized outbox entry '{base}' blocks idempotency check")
+        match file_read_regular_no_follow_bounded(path, rec_cap):
+            case Err(reason):
+                return _IdemKeyScanV1.Conflict(reason: "unreadable outbox entry '{base}': {reason}")
+            case Ok(raw):
+                match outbox_decode_sdn_v1(raw):
+                    case Err(reason):
+                        return _IdemKeyScanV1.Conflict(reason: "corrupt outbox entry '{base}': {reason}")
+                    case Ok(existing):
+                        if existing.idempotency_key.value == candidate.idempotency_key.value:
+                            if _entries_equivalent_key(existing, candidate):
+                                return _IdemKeyScanV1.AlreadyQueued
+                            return _IdemKeyScanV1.Conflict(reason: "outbox idempotency_key conflict for '{candidate.idempotency_key.value}'")
+    _IdemKeyScanV1.NotFound
+
+fn _load_entry_for_transition(outbox_dir: text, id: OutboxEntryIdV1, rec_cap: i64) -> Result<OutboxEntryV1, text>:
+    if not _is_safe_id_stem(id.value):
+        return Err("invalid outbox entry_id '{id.value}'")
+    if not is_dir(outbox_dir):
+        return Err("outbox store absent at '{outbox_dir}'")
+    val base = id.value + ".sdn"
+    val path = outbox_dir + "/" + base
+    if not file_exists(path):
+        return Err("outbox entry '{id.value}' not found")
+    val sz = file_size(path)
+    if sz <= 0 or sz > rec_cap:
+        _move_to_quarantine(outbox_dir, base)
+        return Err("outbox entry '{id.value}' quarantined: oversized or unreadable")
+    match file_read_regular_no_follow_bounded(path, rec_cap):
+        case Err(reason):
+            _move_to_quarantine(outbox_dir, base)
+            Err("outbox entry '{id.value}' quarantined: {reason}")
+        case Ok(raw):
+            match outbox_decode_sdn_v1(raw):
+                case Err(reason):
+                    _move_to_quarantine(outbox_dir, base)
+                    Err("outbox entry '{id.value}' quarantined: {reason}")
+                case Ok(entry):
+                    Ok(entry)
+
+pub class OutboxStoreV1:
+    config: OutboxStoreConfigV1
+    dropped_count: OutboxAttemptCountV1
+    write_errors: OutboxAttemptCountV1
+
+    static fn open(config: OutboxStoreConfigV1) -> OutboxStoreV1:
+        val persisted = _read_meta_counters(config.outbox_dir)
+        OutboxStoreV1(
+            config: config,
+            dropped_count: OutboxAttemptCountV1(value: persisted.dropped_count),
+            write_errors: OutboxAttemptCountV1(value: persisted.write_errors)
+        )
+
+    static fn default_at(outbox_dir: text) -> OutboxStoreV1:
+        OutboxStoreV1.open(default_outbox_store_config_v1(outbox_dir))
+
+    me _record_drop_only():
+        self.dropped_count = OutboxAttemptCountV1(value: self.dropped_count.value + 1)
+        _write_meta_counters(self.config.outbox_dir, self.dropped_count.value, self.write_errors.value)
+
+    me _record_write_error():
+        self.dropped_count = OutboxAttemptCountV1(value: self.dropped_count.value + 1)
+        self.write_errors = OutboxAttemptCountV1(value: self.write_errors.value + 1)
+        _write_meta_counters(self.config.outbox_dir, self.dropped_count.value, self.write_errors.value)
+
+    me _persist_transition(updated: OutboxEntryV1) -> Result<OutboxEntryV1, text>:
+        val redacted = _redact_entry(updated)
+        val encoded = match outbox_encode_sdn_v1(redacted):
+            case Ok(text_val): text_val
+            case Err(reason):
+                self._record_drop_only()
+                return Err(reason)
+        val rec_cap = _effective_entry_cap(self.config)
+        if encoded.byte_len() > rec_cap:
+            self._record_drop_only()
+            return Err("outbox entry exceeds max_entry_bytes ({rec_cap})")
+        val dest = self.config.outbox_dir + "/" + redacted.entry_id.value + ".sdn"
+        if not file_atomic_write(dest, encoded):
+            self._record_write_error()
+            return Err("failed atomic update for outbox entry '{redacted.entry_id.value}'")
+        Ok(redacted)
+
+    me enqueue(entry: OutboxEntryV1) -> Result<OutboxEnqueueOutcomeV1, text>:
+        val eid = entry.entry_id.value
+        if not _is_safe_id_stem(eid):
+            self._record_drop_only()
+            return Err("invalid outbox entry_id '{eid}'")
+        val redacted = _redact_entry(entry)
+        val encoded = match outbox_encode_sdn_v1(redacted):
+            case Ok(text_val): text_val
+            case Err(reason):
+                self._record_drop_only()
+                return Err(reason)
+        val rec_cap = _effective_entry_cap(self.config)
+        if encoded.byte_len() > rec_cap:
+            self._record_drop_only()
+            return Err("outbox entry exceeds max_entry_bytes ({rec_cap})")
+
+        if not dir_create_all(self.config.outbox_dir):
+            self._record_write_error()
+            return Err("cannot create outbox directory '{self.config.outbox_dir}'")
+
+        val lock_handle = _acquire_store_lock(self.config.outbox_dir)
+        if lock_handle < 0:
+            self._record_write_error()
+            return Err("failed to lock outbox store for enqueue")
+
+        val dest = self.config.outbox_dir + "/" + eid + ".sdn"
+        if file_exists(dest):
+            match file_read_regular_no_follow_bounded(dest, rec_cap):
+                case Err(reason):
+                    _release_store_lock(lock_handle)
+                    self._record_write_error()
+                    return Err("existing outbox entry unreadable: {reason}")
+                case Ok(existing_raw):
+                    match outbox_decode_sdn_v1(existing_raw):
+                        case Ok(existing):
+                            _release_store_lock(lock_handle)
+                            if _entries_equivalent_id(existing, redacted):
+                                return Ok(OutboxEnqueueOutcomeV1.AlreadyQueued)
+                            self._record_drop_only()
+                            return Err("outbox entry_id conflict for '{eid}'")
+                        case Err(reason):
+                            _release_store_lock(lock_handle)
+                            self._record_write_error()
+                            return Err("existing outbox entry corrupt: {reason}")
+
+        match _scan_idempotency_key(self.config.outbox_dir, redacted, rec_cap):
+            case _IdemKeyScanV1.AlreadyQueued:
+                _release_store_lock(lock_handle)
+                return Ok(OutboxEnqueueOutcomeV1.AlreadyQueued)
+            case _IdemKeyScanV1.Conflict(reason):
+                _release_store_lock(lock_handle)
+                self._record_drop_only()
+                return Err(reason)
+            case _IdemKeyScanV1.NotFound:
+                pass
+
+        val current_stats = self.store_stats_readonly()
+        val max_entries_cap = _effective_entries_cap(self.config)
+        if current_stats.entry_count.value >= max_entries_cap:
+            _release_store_lock(lock_handle)
+            self._record_drop_only()
+            return Err("outbox entry quota reached ({max_entries_cap})")
+        val max_bytes_cap = _effective_store_bytes_cap(self.config)
+        val cur_bytes = current_stats.total_bytes.value
+        val enc_bytes = encoded.byte_len()
+        if cur_bytes >= max_bytes_cap or enc_bytes > max_bytes_cap - cur_bytes:
+            _release_store_lock(lock_handle)
+            self._record_drop_only()
+            return Err("outbox byte quota exceeded ({max_bytes_cap})")
+
+        val staged = self.config.outbox_dir + "/.tmp_" + eid + "_{getpid()}_{time_now_unix_micros()}"
+        if not file_create_exclusive(staged, encoded):
+            _release_store_lock(lock_handle)
+            self._record_write_error()
+            return Err("failed to create staged outbox file")
+
+        match file_publish_noreplace(staged, dest):
+            case Ok(published):
+                if published:
+                    _release_store_lock(lock_handle)
+                    return Ok(OutboxEnqueueOutcomeV1.Queued)
+                val _cleanup = file_delete(staged)
+                match file_read_regular_no_follow_bounded(dest, rec_cap):
+                    case Ok(existing_raw):
+                        match outbox_decode_sdn_v1(existing_raw):
+                            case Ok(existing):
+                                _release_store_lock(lock_handle)
+                                if _entries_equivalent_id(existing, redacted):
+                                    return Ok(OutboxEnqueueOutcomeV1.AlreadyQueued)
+                                self._record_drop_only()
+                                return Err("outbox entry_id conflict after race for '{eid}'")
+                            case Err(reason):
+                                _release_store_lock(lock_handle)
+                                self._record_write_error()
+                                return Err("raced outbox entry corrupt: {reason}")
+                    case Err(reason):
+                        _release_store_lock(lock_handle)
+                        self._record_write_error()
+                        return Err("raced outbox entry unreadable: {reason}")
+            case Err(reason):
+                val _cleanup = file_delete(staged)
+                _release_store_lock(lock_handle)
+                self._record_write_error()
+                return Err("atomic publish failed: {reason}")
+
+    me quarantine_corrupt_files() -> OutboxAttemptCountV1:
+        if not is_dir(self.config.outbox_dir):
+            return OutboxAttemptCountV1(value: 0)
+        val rec_cap = _effective_entry_cap(self.config)
+        var moved: i64 = 0
+        for base in _outbox_sdn_names(self.config.outbox_dir):
+            val path = self.config.outbox_dir + "/" + base
+            val sz = file_size(path)
+            if sz <= 0 or sz > rec_cap:
+                _move_to_quarantine(self.config.outbox_dir, base)
+                moved = moved + 1
+                continue
+            match file_read_regular_no_follow_bounded(path, rec_cap):
+                case Err(_):
+                    _move_to_quarantine(self.config.outbox_dir, base)
+                    moved = moved + 1
+                case Ok(raw):
+                    match outbox_decode_sdn_v1(raw):
+                        case Err(_):
+                            _move_to_quarantine(self.config.outbox_dir, base)
+                            moved = moved + 1
+                        case Ok(_entry):
+                            pass
+        OutboxAttemptCountV1(value: moved)
+
+    me mark_in_flight(id: OutboxEntryIdV1, now_us: OutboxTimestampUsV1) -> Result<OutboxEntryV1, text>:
+        if not is_dir(self.config.outbox_dir):
+            return Err("outbox store absent at '{self.config.outbox_dir}'")
+        val lock_handle = _acquire_store_lock(self.config.outbox_dir)
+        if lock_handle < 0:
+            return Err("failed to lock outbox store for mark_in_flight")
+        val rec_cap = _effective_entry_cap(self.config)
+        val current = match _load_entry_for_transition(self.config.outbox_dir, id, rec_cap):
+            case Ok(e): e
+            case Err(reason):
+                _release_store_lock(lock_handle)
+                return Err(reason)
+        val updated = match outbox_mark_in_flight_v1(current, now_us):
+            case Ok(e): e
+            case Err(reason):
+                _release_store_lock(lock_handle)
+                return Err(reason)
+        val res = self._persist_transition(updated)
+        _release_store_lock(lock_handle)
+        res
+
+    me mark_acked(id: OutboxEntryIdV1, external_ref: text, now_us: OutboxTimestampUsV1) -> Result<OutboxEntryV1, text>:
+        if not is_dir(self.config.outbox_dir):
+            return Err("outbox store absent at '{self.config.outbox_dir}'")
+        val lock_handle = _acquire_store_lock(self.config.outbox_dir)
+        if lock_handle < 0:
+            return Err("failed to lock outbox store for mark_acked")
+        val rec_cap = _effective_entry_cap(self.config)
+        val current = match _load_entry_for_transition(self.config.outbox_dir, id, rec_cap):
+            case Ok(e): e
+            case Err(reason):
+                _release_store_lock(lock_handle)
+                return Err(reason)
+        val updated = match outbox_mark_acked_v1(current, external_ref, now_us):
+            case Ok(e): e
+            case Err(reason):
+                _release_store_lock(lock_handle)
+                return Err(reason)
+        val res = self._persist_transition(updated)
+        _release_store_lock(lock_handle)
+        res
+
+    me mark_uncertain(id: OutboxEntryIdV1, reason: text, now_us: OutboxTimestampUsV1) -> Result<OutboxEntryV1, text>:
+        if not is_dir(self.config.outbox_dir):
+            return Err("outbox store absent at '{self.config.outbox_dir}'")
+        val lock_handle = _acquire_store_lock(self.config.outbox_dir)
+        if lock_handle < 0:
+            return Err("failed to lock outbox store for mark_uncertain")
+        val rec_cap = _effective_entry_cap(self.config)
+        val current = match _load_entry_for_transition(self.config.outbox_dir, id, rec_cap):
+            case Ok(e): e
+            case Err(reason_load):
+                _release_store_lock(lock_handle)
+                return Err(reason_load)
+        val updated = match outbox_mark_uncertain_v1(current, reason, now_us):
+            case Ok(e): e
+            case Err(reason_tr):
+                _release_store_lock(lock_handle)
+                return Err(reason_tr)
+        val res = self._persist_transition(updated)
+        _release_store_lock(lock_handle)
+        res
+
+    me mark_retryable_failure(
+        id: OutboxEntryIdV1,
+        policy: OutboxBackoffPolicyV1,
+        reason: text,
+        now_us: OutboxTimestampUsV1
+    ) -> Result<OutboxEntryV1, text>:
+        if not is_dir(self.config.outbox_dir):
+            return Err("outbox store absent at '{self.config.outbox_dir}'")
+        val lock_handle = _acquire_store_lock(self.config.outbox_dir)
+        if lock_handle < 0:
+            return Err("failed to lock outbox store for mark_retryable_failure")
+        val rec_cap = _effective_entry_cap(self.config)
+        val current = match _load_entry_for_transition(self.config.outbox_dir, id, rec_cap):
+            case Ok(e): e
+            case Err(reason_load):
+                _release_store_lock(lock_handle)
+                return Err(reason_load)
+        val updated = match outbox_mark_retryable_failure_v1(current, policy, reason, now_us):
+            case Ok(e): e
+            case Err(reason_tr):
+                _release_store_lock(lock_handle)
+                return Err(reason_tr)
+        val res = self._persist_transition(updated)
+        _release_store_lock(lock_handle)
+        res
+
+    fn list_entries_readonly(limit: OutboxAttemptCountV1) -> OutboxReadListV1:
+        val cap = if limit.value <= 0: 0 else: limit.value
+        val stats = self.store_stats_readonly()
+        if stats.presence == OutboxPresenceV1.Missing:
+            return OutboxReadListV1(
+                presence: OutboxPresenceV1.Missing,
+                entries: [],
+                total_valid: OutboxAttemptCountV1(value: 0),
+                corrupt_count: OutboxAttemptCountV1(value: 0),
+                stats: stats
+            )
+        val rec_cap = _effective_entry_cap(self.config)
+        var entries: [OutboxEntryV1] = []
+        var total_valid: i64 = 0
+        var corrupt: i64 = 0
+        for base in _outbox_sdn_names(self.config.outbox_dir):
+            val path = self.config.outbox_dir + "/" + base
+            val sz = file_size(path)
+            if sz <= 0 or sz > rec_cap:
+                corrupt = corrupt + 1
+                continue
+            match file_read_regular_no_follow_bounded(path, rec_cap):
+                case Err(_):
+                    corrupt = corrupt + 1
+                case Ok(raw):
+                    match outbox_decode_sdn_v1(raw):
+                        case Err(_):
+                            corrupt = corrupt + 1
+                        case Ok(entry):
+                            total_valid = total_valid + 1
+                            if cap == 0 or entries.len() < cap:
+                                entries.push(entry)
+        OutboxReadListV1(
+            presence: OutboxPresenceV1.Present,
+            entries: entries,
+            total_valid: OutboxAttemptCountV1(value: total_valid),
+            corrupt_count: OutboxAttemptCountV1(value: corrupt),
+            stats: stats
+        )
+
+    fn get_entry_readonly(id: OutboxEntryIdV1) -> OutboxReadOneStatusV1:
+        if not _is_safe_id_stem(id.value):
+            return OutboxReadOneStatusV1.Corrupt(reason: "invalid entry_id '{id.value}'")
+        if not is_dir(self.config.outbox_dir):
+            return OutboxReadOneStatusV1.MissingStore
+        val path = self.config.outbox_dir + "/" + id.value + ".sdn"
+        if not file_exists(path):
+            return OutboxReadOneStatusV1.NotFound
+        val rec_cap = _effective_entry_cap(self.config)
+        val sz = file_size(path)
+        if sz <= 0 or sz > rec_cap:
+            return OutboxReadOneStatusV1.Corrupt(reason: "outbox entry exceeds size limit or is empty")
+        match file_read_regular_no_follow_bounded(path, rec_cap):
+            case Err(reason):
+                OutboxReadOneStatusV1.Corrupt(reason: reason)
+            case Ok(raw):
+                match outbox_decode_sdn_v1(raw):
+                    case Err(reason):
+                        OutboxReadOneStatusV1.Corrupt(reason: reason)
+                    case Ok(entry):
+                        OutboxReadOneStatusV1.Found(entry: entry)
+
+    fn store_stats_readonly() -> OutboxStoreStatsV1:
+        if not is_dir(self.config.outbox_dir):
+            return OutboxStoreStatsV1(
+                outbox_dir: self.config.outbox_dir,
+                presence: OutboxPresenceV1.Missing,
+                entry_count: OutboxAttemptCountV1(value: 0),
+                total_bytes: OutboxBytesV1(value: 0),
+                quarantined_count: OutboxAttemptCountV1(value: 0),
+                dropped_count: self.dropped_count,
+                write_errors: self.write_errors
+            )
+        var count: i64 = 0
+        var total_bytes: i64 = 0
+        for base in _outbox_sdn_names(self.config.outbox_dir):
+            val sz = file_size(self.config.outbox_dir + "/" + base)
+            count = count + 1
+            if sz > 0:
+                total_bytes = total_bytes + sz
+        val q_count = _quarantine_names(self.config.outbox_dir).len()
+        val persisted = _read_meta_counters(self.config.outbox_dir)
+        val drops = if self.dropped_count.value > persisted.dropped_count: self.dropped_count.value else: persisted.dropped_count
+        val errs = if self.write_errors.value > persisted.write_errors: self.write_errors.value else: persisted.write_errors
+        OutboxStoreStatsV1(
+            outbox_dir: self.config.outbox_dir,
+            presence: OutboxPresenceV1.Present,
+            entry_count: OutboxAttemptCountV1(value: count),
+            total_bytes: OutboxBytesV1(value: total_bytes),
+            quarantined_count: OutboxAttemptCountV1(value: q_count),
+            dropped_count: OutboxAttemptCountV1(value: drops),
+            write_errors: OutboxAttemptCountV1(value: errs)
+        )
+
+export OUTBOX_DEFAULT_MAX_ENTRY_BYTES, OUTBOX_DEFAULT_MAX_ENTRIES, OUTBOX_DEFAULT_MAX_STORE_BYTES
+export OutboxPresenceV1, OutboxEnqueueOutcomeV1, OutboxStoreConfigV1
+export OutboxStoreStatsV1, OutboxReadListV1, OutboxReadOneStatusV1, OutboxStoreV1
+export default_outbox_store_config_v1
