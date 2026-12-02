@@ -30,6 +30,21 @@ tag-boxed `40` on the JIT (bug
 | `--interpret` flag | **NO** | Documented in `doc/07_guide/app/tools/cli.md`, parsed by the pure-Simple CLI, but a no-op on the shipped seed for `run`: before the path it is read as a filename, after the path it is silently discarded. |
 | `--no-jit` flag | **NO** | Same as above. In the pure-Simple CLI it sets `SIMPLE_NO_JIT`, which was itself a no-op. |
 
+## Strict JIT at the source execution boundary
+
+For the pure-Simple CLI, setting `SIMPLE_JIT_STRICT` to any present value other than
+`0` forbids an interpreter-only route from satisfying a JIT request.
+The default engine request is JIT. If no native JIT route is available,
+the command returns exit 1 with `E-EXECUTION-JIT-REQUIRED` before
+running the user program or reporting a successful execution receipt.
+
+An explicit interpreter request remains valid under this backend-level knob.
+`SIMPLE_JIT_STRICT_ALL` retains the stronger whole-program native requirement
+and rejects an explicit interpreter request as a conflict. For performance
+measurements, additionally require a positive native execution witness.
+This source policy does not establish that a deployed release includes a native
+JIT provider.
+
 ## Fail-open trap: unrecognized values
 
 `ExecutionMode::parse_str` (`src/compiler_rust/driver/src/exec_core.rs:36-43`)
