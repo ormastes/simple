@@ -215,3 +215,40 @@ does not exist; QEMU-only would break the board-runnable rule; no measured guest
 win. Keep the guest's explicit GPU-backend refusal and its retained CPU engine
 (#13191) under test. Deferred post-1.0.0, blocked on the protocol design.
 
+
+## Fable verdict (2026-12-03)
+
+Replaces the order above where they differ. Read-only review at
+`d368380e638`; nothing re-measured (every number is a seed-JIT figure quoted
+from a committed doc). Full replan text lives outside the repo; this is the
+summary.
+
+State against the owner goal: 2D, web, GUI (explicit pin), Chrome compare,
+perf sspec and ratchets, IDE (small size), Metal prep, never-slower default
+lane, fonts (#13303, #13361), pixel-buffer trait and the extern-collision lint
+are DONE. Frame memory is mostly done (kept-frame callers open). CUDA context
+creation is MITIGATED (#13309, #13404; cause outside the repo). Web at 4K and
+the GUI default lane stay open.
+
+Order of what remains:
+
+- R1 tracking sync (this change): close 513 (#13303). 511, 512 and 514 close
+  only on R2 evidence. File the rows that had none (796, 797, 798).
+- R2 re-baseline on the deployed seed: the one measuring lane (511/512/514).
+- R3 row 611: finish JIT release (feeds the memory goal).
+- R4 small fixes: 526 (spec setup) and 516 (probe order), this change.
+- R5 kept-frame 4K: product callers release or reuse the frame.
+- R6 web at 4K and small-page host cost. R7 GUI on the GPU at 4K (after D1).
+  R8 on-device present without readback. R9 self-hosted deploy (row 520), once,
+  after R3.
+
+Owner decisions and defaults:
+
+- D1 GUI `auto` at 4K: keep software; `SIMPLE_GUI_BACKEND=vulkan` stays opt-in.
+  Flip (vulkan only, 3840x2160 or larger, never `cuda`) when R2 shows steady
+  vulkan <= 0.5x software on two forms and the IDE frame, and first-frame diff
+  is under 300 ms.
+- D2 row 515: close with the recorded evidence; no code change.
+- D3 row 516: apply, vulkan before cuda off Linux (done in R4).
+- D4 row 520: one run after R3. D5 web `auto` at 4K: software until R6.
+- D6 `cuda` tuning: stop; it is a correctness lane. D7 in-guest GPU (517): cut.
