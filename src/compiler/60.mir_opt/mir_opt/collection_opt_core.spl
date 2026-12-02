@@ -31,6 +31,18 @@ val PURE_METHODS = ["len", "size", "is_empty", "first", "last", "get", "has", "c
 # Collection Optimization Pass
 # ============================================================================
 
+# The link owner supplies one fact per resolved operation. final_binding
+# requires a unique, non-interposable definition in the emitted artifact.
+pub enum FreshArrayBindingFinality:
+    Provisional
+    Final
+
+pub struct FreshArraySymbolResolution:
+    symbol: text
+    defining_object_sha256: text
+    abi_contract: text
+    finality: FreshArrayBindingFinality
+
 class CollectionOptimization:
     detector: LoopDetector
     concat_replaced: i64
@@ -54,13 +66,26 @@ impl CollectionOptimization:
             if self.is_collection_runtime_read(name):
                 self.admitted_runtime_read_names[name] = true
 
-    me admit_fresh_byte_loop_runtime_owner(names: [text]):
-        # The caller owns the exact runtime implementation/ABI and fresh-owner
-        # guarantees for this entire constructor, append, length, checked-read
-        # set. Constructor/append are deliberately not classified pure reads.
-        self.fresh_byte_loop_owner_admitted = names.contains("rt_array_new") and
-            names.contains("rt_array_push") and names.contains("rt_array_len") and
-            names.contains("rt_bytes_u8_at")
+    me admit_fresh_byte_loop_runtime_owner(approved_object_sha256: text, facts: [FreshArraySymbolResolution]):
+        # The caller must independently qualify the approved object for the
+        # hosted fresh-owner ABI. A runtime snapshot cannot supply link facts.
+        self.fresh_byte_loop_owner_admitted = false
+        if approved_object_sha256.len() != 64 or facts.len() != 4:
+            return
+        for digit in approved_object_sha256.chars():
+            if not "0123456789abcdef".contains(digit):
+                return
+        val required = ["rt_array_new", "rt_array_push", "rt_array_len", "rt_bytes_u8_at"]
+        var seen: Dict<text, bool> = {}
+        for fact in facts:
+            if fact.finality != FreshArrayBindingFinality.Final or fact.defining_object_sha256 != approved_object_sha256:
+                return
+            if fact.abi_contract != "simple.hosted.fresh-byte-array.v1":
+                return
+            if not required.contains(fact.symbol) or seen.has(fact.symbol):
+                return
+            seen[fact.symbol] = true
+        self.fresh_byte_loop_owner_admitted = true
 
     static fn new() -> CollectionOptimization:
         CollectionOptimization(

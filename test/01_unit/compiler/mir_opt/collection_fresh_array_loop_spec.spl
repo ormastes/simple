@@ -16,6 +16,7 @@ use compiler.mir.mir_instructions.{MirBlock, MirFunction}
 use compiler.mir.mir_instruction_kinds.{MirInstKind}
 use compiler.mir.mir_instruction_support.{MirBinOp, MirCallOrigin, MirOperand, MirOperandKind, mir_operand_copy, mir_operand_const_int}
 use compiler.mir.mir_types.{LocalId, LocalKind, MirConstValue, MirSignature, MirType, MirTypeKind}
+use compiler.mir_opt.collection_opt_core.{FreshArrayBindingFinality, FreshArraySymbolResolution}
 use compiler.mir_opt.collection_opt.{create_collection_opt_pass}
 
 fn fresh_fixture_call(name: text, params: [MirType], result: MirType, origin: MirCallOrigin) -> MirOperand:
@@ -104,11 +105,20 @@ fn fresh_count_call(block: MirBlock, expected: text) -> i64:
 fn fresh_owner_names() -> [text]:
     ["rt_array_new", "rt_array_push", "rt_array_len", "rt_bytes_u8_at"]
 
+val fixture_owner = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val fixture_abi = "simple.hosted.fresh-byte-array.v1"
+
+fn resolutions(names: [text], owner: text) -> [FreshArraySymbolResolution]:
+    var facts: [FreshArraySymbolResolution] = []
+    for name in names:
+        facts.push(FreshArraySymbolResolution(name, owner, fixture_abi, FreshArrayBindingFinality.Final))
+    facts
+
 describe "Fresh-local checked byte array loop":
     it "moves the mandatory first checked length to the unique entry":
         step("Admit the exact constructor/append/length/read owner and run the production pass")
         var opt = create_collection_opt_pass()
-        opt.admit_fresh_byte_loop_runtime_owner(fresh_owner_names())
+        opt.admit_fresh_byte_loop_runtime_owner(fixture_owner, resolutions(fresh_owner_names(), fixture_owner))
         val original = fresh_fixture("new", "read", "scalar")
         val before_entry = original.blocks[0].instructions.len()
         val before_header = original.blocks[1].instructions.len()
@@ -132,7 +142,7 @@ describe "Fresh-local checked byte array loop":
         step("Check zero-trip and invalid byte access MIR without introducing unchecked reads")
         for mode in ["zero-trip", "sentinel-index"]:
             var opt = create_collection_opt_pass()
-            opt.admit_fresh_byte_loop_runtime_owner(fresh_owner_names())
+            opt.admit_fresh_byte_loop_runtime_owner(fixture_owner, resolutions(fresh_owner_names(), fixture_owner))
             val lowered = opt.optimize_function(fresh_fixture("new", mode, "scalar"))
             expect(fresh_count_call(lowered.blocks[0], "rt_array_len")).to_equal(1)
             expect(fresh_count_call(lowered.blocks[1], "rt_array_len")).to_equal(0)
@@ -146,8 +156,8 @@ describe "Fresh-local checked byte array loop":
         val original = fresh_fixture("new", "read", "scalar")
         val default_result = opt.optimize_function(original)
         expect(fresh_count_call(default_result.blocks[1], "rt_array_len")).to_equal(1)
-        opt.admit_fresh_byte_loop_runtime_owner(fresh_owner_names())
-        opt.admit_fresh_byte_loop_runtime_owner(["rt_array_len", "rt_bytes_u8_at"])
+        opt.admit_fresh_byte_loop_runtime_owner(fixture_owner, resolutions(fresh_owner_names(), fixture_owner))
+        opt.admit_fresh_byte_loop_runtime_owner(fixture_owner, resolutions(["rt_array_len", "rt_bytes_u8_at"], fixture_owner))
         val partial = opt.optimize_function(original)
         expect(fresh_count_call(partial.blocks[1], "rt_array_len")).to_equal(1)
         expect(opt.calls_hoisted).to_equal(0)
@@ -156,20 +166,39 @@ describe "Fresh-local checked byte array loop":
         step("The mandatory query is retained for every failed ownership/effect proof")
         for owner in ["argument", "entry-alias", "foreign-allocator"]:
             var opt = create_collection_opt_pass()
-            opt.admit_fresh_byte_loop_runtime_owner(fresh_owner_names())
+            opt.admit_fresh_byte_loop_runtime_owner(fixture_owner, resolutions(fresh_owner_names(), fixture_owner))
             val lowered = opt.optimize_function(fresh_fixture(owner, "read", "scalar"))
             expect(fresh_count_call(lowered.blocks[0], "rt_array_len")).to_equal(0)
             expect(fresh_count_call(lowered.blocks[1], "rt_array_len")).to_equal(1)
             expect(opt.calls_hoisted).to_equal(0)
         for mode in ["non-first-query", "foreign-length", "grow", "foreign-callback", "receiver-reassign", "length-write", "unchecked", "wrong-abi"]:
             var opt = create_collection_opt_pass()
-            opt.admit_fresh_byte_loop_runtime_owner(fresh_owner_names())
+            opt.admit_fresh_byte_loop_runtime_owner(fixture_owner, resolutions(fresh_owner_names(), fixture_owner))
             val lowered = opt.optimize_function(fresh_fixture("new", mode, "scalar"))
             expect(fresh_count_call(lowered.blocks[0], "rt_array_len")).to_equal(0)
             expect(fresh_count_call(lowered.blocks[1], "rt_array_len")).to_equal(1)
             expect(opt.calls_hoisted).to_equal(0)
         var escaping = create_collection_opt_pass()
-        escaping.admit_fresh_byte_loop_runtime_owner(fresh_owner_names())
+        escaping.admit_fresh_byte_loop_runtime_owner(fixture_owner, resolutions(fresh_owner_names(), fixture_owner))
         val escaped = escaping.optimize_function(fresh_fixture("new", "read", "escape"))
         expect(fresh_count_call(escaped.blocks[1], "rt_array_len")).to_equal(1)
         expect(escaping.calls_hoisted).to_equal(0)
+
+    it "requires a single final binding per operation to the approved owner and ABI":
+        step("Reject substituted providers, duplicate symbols, unknown symbols, provisional bindings and ABI mismatches")
+        var opt = create_collection_opt_pass()
+        val names = fresh_owner_names()
+        for scenario in ["owner", "duplicate", "unknown", "provisional", "abi"]:
+            var facts = resolutions(names, fixture_owner)
+            if scenario == "owner":
+                facts[0] = FreshArraySymbolResolution(names[0], "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", fixture_abi, FreshArrayBindingFinality.Final)
+            if scenario == "duplicate":
+                facts[0] = facts[1]
+            if scenario == "unknown":
+                facts[0] = FreshArraySymbolResolution("unresolved", fixture_owner, fixture_abi, FreshArrayBindingFinality.Final)
+            if scenario == "provisional":
+                facts[0] = FreshArraySymbolResolution(names[0], fixture_owner, fixture_abi, FreshArrayBindingFinality.Provisional)
+            if scenario == "abi":
+                facts[0] = FreshArraySymbolResolution(names[0], fixture_owner, "foreign", FreshArrayBindingFinality.Final)
+            opt.admit_fresh_byte_loop_runtime_owner(fixture_owner, facts)
+            expect(opt.fresh_byte_loop_owner_admitted).to_equal(false)
