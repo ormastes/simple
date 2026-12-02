@@ -1,16 +1,448 @@
+# Calendar App — Interactive Pure-Simple CutefishOS Calendar
+#
+# Provides real Gregorian calendar math (leap years, days-in-month,
+# Sakamoto day-of-week calculation), month/year navigation, date selection,
+# and bounded event management with live UISession rebuilds.
+
 use common.ui.widget.{WidgetNode, UITree}
 use nogc_sync_mut.ui.session.{UISession}
-use common.ui.builder.{column, row, panel, text_widget, button, label, statusbar, build_tree_with_title}
+use common.ui.builder.{
+    column, row, panel, text_widget, button, label, statusbar,
+    build_tree_with_title
+}
+
+val MAX_CALENDAR_EVENTS: i32 = 128
+val MIN_CALENDAR_YEAR: i32 = 1900
+val MAX_CALENDAR_YEAR: i32 = 2200
+
+# ============================================================================
+# Calendar Math Helpers
+# ============================================================================
+
+fn is_leap_year(year: i32) -> bool:
+    """Return true when `year` is a Gregorian leap year."""
+    (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0)
+
+fn days_in_month(year: i32, month: i32) -> i32:
+    """Return the number of days in the given Gregorian year and month (1..12)."""
+    match month:
+        1: return 31
+        2:
+            if is_leap_year(year):
+                return 29
+            return 28
+        3: return 31
+        4: return 30
+        5: return 31
+        6: return 30
+        7: return 31
+        8: return 31
+        9: return 30
+        10: return 31
+        11: return 30
+        12: return 31
+        _: return 30
+
+fn day_of_week(year: i32, month: i32, day: i32) -> i32:
+    """Sakamoto's algorithm returning 0=Sunday, 1=Monday, ..., 6=Saturday."""
+    val offsets: [i32] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4]
+    var m = month
+    if m < 1:
+        m = 1
+    if m > 12:
+        m = 12
+    var y = year
+    if m < 3:
+        y = y - 1
+    val raw = y + (y / 4) - (y / 100) + (y / 400) + offsets[m - 1] + day
+    val rem = raw % 7
+    if rem < 0:
+        return rem + 7
+    rem
+
+fn month_name(month: i32) -> text:
+    """Return full English month name for 1..12."""
+    match month:
+        1: return "January"
+        2: return "February"
+        3: return "March"
+        4: return "April"
+        5: return "May"
+        6: return "June"
+        7: return "July"
+        8: return "August"
+        9: return "September"
+        10: return "October"
+        11: return "November"
+        12: return "December"
+        _: return "January"
+
+fn month_short_name(month: i32) -> text:
+    """Return 3-letter month abbreviation for 1..12."""
+    match month:
+        1: return "Jan"
+        2: return "Feb"
+        3: return "Mar"
+        4: return "Apr"
+        5: return "May"
+        6: return "Jun"
+        7: return "Jul"
+        8: return "Aug"
+        9: return "Sep"
+        10: return "Oct"
+        11: return "Nov"
+        12: return "Dec"
+        _: return "Jan"
+
+fn day_name(dow: i32) -> text:
+    """Return English day-of-week name for 0=Sunday..6=Saturday."""
+    match dow:
+        0: return "Sunday"
+        1: return "Monday"
+        2: return "Tuesday"
+        3: return "Wednesday"
+        4: return "Thursday"
+        5: return "Friday"
+        6: return "Saturday"
+        _: return "Sunday"
+
+fn _parse_positive_i32(raw: text) -> i32:
+    """Parse a positive base-10 integer string, returning -1 on invalid input."""
+    if raw.len() == 0:
+        return -1
+    var acc: i32 = 0
+    var i: i32 = 0
+    while i < raw.len():
+        val ch = raw.slice(i, i + 1)
+        var d: i32 = -1
+        if ch == "0": d = 0
+        else if ch == "1": d = 1
+        else if ch == "2": d = 2
+        else if ch == "3": d = 3
+        else if ch == "4": d = 4
+        else if ch == "5": d = 5
+        else if ch == "6": d = 6
+        else if ch == "7": d = 7
+        else if ch == "8": d = 8
+        else if ch == "9": d = 9
+        else: return -1
+        if acc > 200000000:
+            return -1
+        acc = acc * 10 + d
+        i = i + 1
+    acc
+
+# ============================================================================
+# Calendar Event Model
+# ============================================================================
+
+struct CalendarEvent:
+    id: i32
+    year: i32
+    month: i32
+    day: i32
+    title: text
+    time_label: text
+
+# ============================================================================
+# CalendarApp
+# ============================================================================
 
 class CalendarApp:
+    year: i32
+    month: i32
+    selected_day: i32
+    today_year: i32
+    today_month: i32
+    today_day: i32
+    events: [CalendarEvent]
+    next_event_id: i32
+    draft_title: text
+    draft_time: text
+    status_message: text
 
     static fn new() -> CalendarApp:
-        CalendarApp()
+        """Create a CalendarApp initialized to May 7, 2026 with sample events."""
+        var initial_events: [CalendarEvent] = [
+            CalendarEvent(id: 1, year: 2026, month: 5, day: 7, title: "SimpleOS 0.1 Release", time_label: "09:00"),
+            CalendarEvent(id: 2, year: 2026, month: 5, day: 14, title: "Team Sync Meeting", time_label: "14:00"),
+            CalendarEvent(id: 3, year: 2026, month: 5, day: 21, title: "Kernel Hackathon", time_label: "10:00"),
+            CalendarEvent(id: 4, year: 2026, month: 5, day: 28, title: "Community Demo Day", time_label: "16:00")
+        ]
+        CalendarApp(
+            year: 2026,
+            month: 5,
+            selected_day: 7,
+            today_year: 2026,
+            today_month: 5,
+            today_day: 7,
+            events: initial_events,
+            next_event_id: 5,
+            draft_title: "",
+            draft_time: "09:00",
+            status_message: "May 7, 2026"
+        )
+
+    static fn with_date(year: i32, month: i32, day: i32) -> CalendarApp:
+        """Create a CalendarApp focused on a specific clamped date."""
+        var y = year
+        if y < MIN_CALENDAR_YEAR: y = MIN_CALENDAR_YEAR
+        if y > MAX_CALENDAR_YEAR: y = MAX_CALENDAR_YEAR
+        var m = month
+        if m < 1: m = 1
+        if m > 12: m = 12
+        val max_d = days_in_month(y, m)
+        var d = day
+        if d < 1: d = 1
+        if d > max_d: d = max_d
+        CalendarApp(
+            year: y,
+            month: m,
+            selected_day: d,
+            today_year: y,
+            today_month: m,
+            today_day: d,
+            events: [],
+            next_event_id: 1,
+            draft_title: "",
+            draft_time: "09:00",
+            status_message: "{month_name(m)} {d}, {y}"
+        )
+
+    me _clamp_selected_day():
+        val max_d = days_in_month(self.year, self.month)
+        if self.selected_day < 1:
+            self.selected_day = 1
+        if self.selected_day > max_d:
+            self.selected_day = max_d
+
+    me set_draft(title: text, time_label: text):
+        """Set the draft event title and time for the next add_event action."""
+        self.draft_title = title
+        if time_label.len() > 0:
+            self.draft_time = time_label
+
+    me prev_month():
+        """Navigate to the previous month, clamping selected_day."""
+        if self.month == 1:
+            if self.year > MIN_CALENDAR_YEAR:
+                self.year = self.year - 1
+                self.month = 12
+        else:
+            self.month = self.month - 1
+        self._clamp_selected_day()
+        self.status_message = "{month_name(self.month)} {self.year}"
+
+    me next_month():
+        """Navigate to the next month, clamping selected_day."""
+        if self.month == 12:
+            if self.year < MAX_CALENDAR_YEAR:
+                self.year = self.year + 1
+                self.month = 1
+        else:
+            self.month = self.month + 1
+        self._clamp_selected_day()
+        self.status_message = "{month_name(self.month)} {self.year}"
+
+    me go_today():
+        """Jump back to today's date."""
+        self.year = self.today_year
+        self.month = self.today_month
+        self.selected_day = self.today_day
+        self.status_message = "Today: {month_name(self.month)} {self.selected_day}, {self.year}"
+
+    me select_day(day: i32) -> bool:
+        """Select a valid day within the active month."""
+        val max_d = days_in_month(self.year, self.month)
+        if day < 1 or day > max_d:
+            return false
+        self.selected_day = day
+        val dow = day_of_week(self.year, self.month, self.selected_day)
+        self.status_message = "{day_name(dow)}, {month_name(self.month)} {self.selected_day}, {self.year}"
+        true
+
+    me shift_days(delta: i32):
+        """Move selected_day forward or backward by `delta` days across month boundaries."""
+        var remaining = delta
+        while remaining > 0:
+            val max_d = days_in_month(self.year, self.month)
+            if self.selected_day < max_d:
+                self.selected_day = self.selected_day + 1
+            else:
+                if self.month == 12 and self.year >= MAX_CALENDAR_YEAR:
+                    break
+                self.next_month()
+                self.selected_day = 1
+            remaining = remaining - 1
+        while remaining < 0:
+            if self.selected_day > 1:
+                self.selected_day = self.selected_day - 1
+            else:
+                if self.month == 1 and self.year <= MIN_CALENDAR_YEAR:
+                    break
+                self.prev_month()
+                self.selected_day = days_in_month(self.year, self.month)
+            remaining = remaining + 1
+        val dow = day_of_week(self.year, self.month, self.selected_day)
+        self.status_message = "{day_name(dow)}, {month_name(self.month)} {self.selected_day}, {self.year}"
+
+    me add_event(year: i32, month: i32, day: i32, title: text, time_label: text) -> bool:
+        """Add an event to the calendar if under MAX_CALENDAR_EVENTS."""
+        if self.events.len() >= MAX_CALENDAR_EVENTS:
+            self.status_message = "Event limit reached ({MAX_CALENDAR_EVENTS})"
+            return false
+        if year < MIN_CALENDAR_YEAR or year > MAX_CALENDAR_YEAR:
+            return false
+        if month < 1 or month > 12:
+            return false
+        val max_d = days_in_month(year, month)
+        if day < 1 or day > max_d:
+            return false
+        val clean_title = if title.len() > 0: title else: "Event on {month_short_name(month)} {day}"
+        val clean_time = if time_label.len() > 0: time_label else: "09:00"
+        val evt = CalendarEvent(
+            id: self.next_event_id,
+            year: year,
+            month: month,
+            day: day,
+            title: clean_title,
+            time_label: clean_time
+        )
+        self.events.push(evt)
+        self.next_event_id = self.next_event_id + 1
+        self.status_message = "Added: {clean_title}"
+        true
+
+    me add_event_selected(title: text, time_label: text) -> bool:
+        """Add an event on the currently selected date."""
+        self.add_event(self.year, self.month, self.selected_day, title, time_label)
+
+    me delete_event(event_id: i32) -> bool:
+        """Delete an event by ID. Returns true if an event was removed."""
+        var retained: [CalendarEvent] = []
+        var removed = false
+        for evt in self.events:
+            if evt.id == event_id:
+                removed = true
+            else:
+                retained.push(evt)
+        if removed:
+            self.events = retained
+            self.status_message = "Deleted event #{event_id}"
+        removed
+
+    fn events_for_date(year: i32, month: i32, day: i32) -> [CalendarEvent]:
+        """Return all events scheduled on the given year/month/day."""
+        var result: [CalendarEvent] = []
+        for evt in self.events:
+            if evt.year == year and evt.month == month and evt.day == day:
+                result.push(evt)
+        result
+
+    fn events_for_selected_date() -> [CalendarEvent]:
+        """Return all events scheduled on the currently selected date."""
+        self.events_for_date(self.year, self.month, self.selected_day)
+
+    fn events_in_current_month() -> [CalendarEvent]:
+        """Return all events scheduled in the currently displayed month."""
+        var result: [CalendarEvent] = []
+        for evt in self.events:
+            if evt.year == self.year and evt.month == self.month:
+                result.push(evt)
+        result
+
+    fn has_events_on(year: i32, month: i32, day: i32) -> bool:
+        """Return true if at least one event exists on the given date."""
+        for evt in self.events:
+            if evt.year == year and evt.month == month and evt.day == day:
+                return true
+        false
+
+    me handle_action(action: text):
+        """Dispatch interactive Calendar UI actions."""
+        if action == "calendar.prev_month":
+            self.prev_month()
+        else if action == "calendar.next_month":
+            self.next_month()
+        else if action == "calendar.prev_year":
+            if self.year > MIN_CALENDAR_YEAR:
+                self.year = self.year - 1
+                self._clamp_selected_day()
+                self.status_message = "{month_name(self.month)} {self.year}"
+        else if action == "calendar.next_year":
+            if self.year < MAX_CALENDAR_YEAR:
+                self.year = self.year + 1
+                self._clamp_selected_day()
+                self.status_message = "{month_name(self.month)} {self.year}"
+        else if action == "calendar.today":
+            self.go_today()
+        else if action == "calendar.add_event":
+            val title = if self.draft_title.len() > 0:
+                self.draft_title
+            else:
+                "Event on {month_short_name(self.month)} {self.selected_day}"
+            val ok = self.add_event_selected(title, self.draft_time)
+            if ok:
+                self.draft_title = ""
+        else if action == "calendar.view_event":
+            val day_events = self.events_for_selected_date()
+            self.status_message = "{day_events.len()} event(s) on {month_short_name(self.month)} {self.selected_day}"
+        else if action == "calendar.clear_day_events":
+            var retained: [CalendarEvent] = []
+            var removed_count: i32 = 0
+            for evt in self.events:
+                if evt.year == self.year and evt.month == self.month and evt.day == self.selected_day:
+                    removed_count = removed_count + 1
+                else:
+                    retained.push(evt)
+            self.events = retained
+            self.status_message = "Cleared {removed_count} event(s)"
+        else if action.starts_with("calendar.day."):
+            val num_str = action.slice(13, action.len())
+            val d = _parse_positive_i32(num_str)
+            if d > 0:
+                self.select_day(d)
+        else if action.starts_with("calendar.delete_event."):
+            val id_str = action.slice(22, action.len())
+            val eid = _parse_positive_i32(id_str)
+            if eid > 0:
+                self.delete_event(eid)
+
+    me handle_key(key: text):
+        """Dispatch keyboard navigation and shortcuts."""
+        match key:
+            "left": self.shift_days(-1)
+            "h": self.shift_days(-1)
+            "right": self.shift_days(1)
+            "l": self.shift_days(1)
+            "up": self.shift_days(-7)
+            "k": self.shift_days(-7)
+            "down": self.shift_days(7)
+            "j": self.shift_days(7)
+            "page_up": self.prev_month()
+            "[": self.prev_month()
+            "page_down": self.next_month()
+            "]": self.next_month()
+            "t": self.go_today()
+            "a": self.handle_action("calendar.add_event")
+            "n": self.handle_action("calendar.add_event")
+            "delete":
+                val day_events = self.events_for_selected_date()
+                if day_events.len() > 0:
+                    self.delete_event(day_events[0].id)
+            "d":
+                val day_events = self.events_for_selected_date()
+                if day_events.len() > 0:
+                    self.delete_event(day_events[0].id)
+            _: pass_do_nothing
 
     me build_ui() -> UISession:
+        """Build the interactive CutefishOS Calendar widget tree."""
+        val header_title = "{month_name(self.month)} {self.year}"
         val month_nav = row("month_nav", [
             button("btn_prev_month", "< Prev", "calendar.prev_month"),
-            text_widget("month_year_label", "May 2026"),
+            button("btn_today", "Today", "calendar.today"),
+            text_widget("month_year_label", header_title),
             button("btn_next_month", "Next >", "calendar.next_month")
         ])
 
@@ -24,84 +456,77 @@ class CalendarApp:
             label("lbl_sa", "Sa")
         ])
 
-        val week1 = row("week1", [
-            label("d_empty1", ""),
-            label("d_empty2", ""),
-            label("d_empty3", ""),
-            label("d_empty4", ""),
-            button("d_1", "1", "calendar.day.1"),
-            button("d_2", "2", "calendar.day.2"),
-            button("d_3", "3", "calendar.day.3")
-        ])
+        val first_dow = day_of_week(self.year, self.month, 1)
+        val total_days = days_in_month(self.year, self.month)
+        var grid_children: [WidgetNode] = [month_nav, dow_headers]
 
-        val week2 = row("week2", [
-            button("d_4", "4", "calendar.day.4"),
-            button("d_5", "5", "calendar.day.5"),
-            button("d_6", "6", "calendar.day.6"),
-            button("d_7", "7", "calendar.day.7"),
-            button("d_8", "8", "calendar.day.8"),
-            button("d_9", "9", "calendar.day.9"),
-            button("d_10", "10", "calendar.day.10")
-        ])
+        var day_cursor: i32 = 1
+        var week_idx: i32 = 1
+        while week_idx <= 6:
+            if week_idx > 1 and day_cursor > total_days:
+                break
+            var cells: [WidgetNode] = []
+            var col: i32 = 0
+            while col < 7:
+                if (week_idx == 1 and col < first_dow) or day_cursor > total_days:
+                    cells.push(label("d_empty_{week_idx}_{col}", "  "))
+                else:
+                    val is_sel = day_cursor == self.selected_day
+                    val has_evt = self.has_events_on(self.year, self.month, day_cursor)
+                    var cell_text = "{day_cursor}"
+                    if has_evt:
+                        cell_text = "{day_cursor}*"
+                    if is_sel:
+                        cell_text = "[{cell_text}]"
+                    cells.push(button("d_{day_cursor}", cell_text, "calendar.day.{day_cursor}"))
+                    day_cursor = day_cursor + 1
+                col = col + 1
+            grid_children.push(row("week{week_idx}", cells))
+            week_idx = week_idx + 1
 
-        val week3 = row("week3", [
-            button("d_11", "11", "calendar.day.11"),
-            button("d_12", "12", "calendar.day.12"),
-            button("d_13", "13", "calendar.day.13"),
-            button("d_14", "14", "calendar.day.14"),
-            button("d_15", "15", "calendar.day.15"),
-            button("d_16", "16", "calendar.day.16"),
-            button("d_17", "17", "calendar.day.17")
-        ])
+        val calendar_panel = panel("calendar_grid", header_title, grid_children)
 
-        val week4 = row("week4", [
-            button("d_18", "18", "calendar.day.18"),
-            button("d_19", "19", "calendar.day.19"),
-            button("d_20", "20", "calendar.day.20"),
-            button("d_21", "21", "calendar.day.21"),
-            button("d_22", "22", "calendar.day.22"),
-            button("d_23", "23", "calendar.day.23"),
-            button("d_24", "24", "calendar.day.24")
-        ])
+        val selected_dow = day_of_week(self.year, self.month, self.selected_day)
+        val selected_header = "{day_name(selected_dow)}, {month_name(self.month)} {self.selected_day}, {self.year}"
+        val day_events = self.events_for_selected_date()
+        var event_children: [WidgetNode] = [
+            text_widget("selected_date_label", selected_header)
+        ]
 
-        val week5 = row("week5", [
-            button("d_25", "25", "calendar.day.25"),
-            button("d_26", "26", "calendar.day.26"),
-            button("d_27", "27", "calendar.day.27"),
-            button("d_28", "28", "calendar.day.28"),
-            button("d_29", "29", "calendar.day.29"),
-            button("d_30", "30", "calendar.day.30"),
-            button("d_31", "31", "calendar.day.31")
-        ])
+        if day_events.len() == 0:
+            event_children.push(text_widget("evt_empty", "No events scheduled for this date"))
+        else:
+            for evt in day_events:
+                event_children.push(row("evt_row_{evt.id}", [
+                    text_widget("evt_{evt.id}", "{evt.time_label} - {evt.title}"),
+                    button("btn_del_evt_{evt.id}", "Delete", "calendar.delete_event.{evt.id}")
+                ]))
 
-        val calendar_panel = panel("calendar_grid", "May 2026", [
-            month_nav,
-            dow_headers,
-            week1,
-            week2,
-            week3,
-            week4,
-            week5
-        ])
+        event_children.push(row("event_actions", [
+            button("btn_add_event", "+ Add Event", "calendar.add_event"),
+            button("btn_view_event", "Summary", "calendar.view_event"),
+            button("btn_clear_events", "Clear Day", "calendar.clear_day_events")
+        ]))
 
-        val events = panel("events_panel", "Events", [
-            text_widget("evt_1", "May 7  - SimpleOS 0.1 Release"),
-            text_widget("evt_2", "May 14 - Team Sync Meeting"),
-            text_widget("evt_3", "May 21 - Kernel Hackathon"),
-            text_widget("evt_4", "May 28 - Community Demo Day"),
-            row("event_actions", [
-                button("btn_add_event", "Add Event", "calendar.add_event"),
-                button("btn_view_event", "View", "calendar.view_event")
-            ])
-        ])
+        val events_panel = panel("events_panel", "Events ({day_events.len()})", event_children)
 
-        val status = statusbar("calendar_status", "May 2026", "4 events this month")
+        val month_events = self.events_in_current_month()
+        val leap_tag = if is_leap_year(self.year): " (Leap Year)" else: ""
+        val status = statusbar(
+            "calendar_status",
+            "{header_title}{leap_tag}  |  {self.status_message}",
+            "{month_events.len()} event(s) this month  |  {self.events.len()}/{MAX_CALENDAR_EVENTS} total"
+        )
 
         val root = column("calendar_root", [
             calendar_panel,
-            events,
+            events_panel,
             status
         ])
 
         val tree = build_tree_with_title(root, "Calendar", "dark")
         UISession.new(tree)
+
+export CalendarApp, CalendarEvent
+export MAX_CALENDAR_EVENTS, MIN_CALENDAR_YEAR, MAX_CALENDAR_YEAR
+export is_leap_year, days_in_month, day_of_week, month_name, month_short_name, day_name
