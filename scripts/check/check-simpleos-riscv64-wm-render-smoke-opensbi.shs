@@ -605,32 +605,16 @@ fi
 
 command -v qemu-system-riscv64 >/dev/null 2>&1 || nothing "missing qemu-system-riscv64"
 command -v python3 >/dev/null 2>&1 || nothing "missing python3 (needed to drive QMP and read the screendump)"
-OPENSBI_CROSS=
-for c in riscv64-linux-gnu- riscv64-unknown-elf-; do
-    command -v "${c}gcc" >/dev/null 2>&1 && { OPENSBI_CROSS=$c; break; }
-done
-[ -n "$OPENSBI_CROSS" ] || nothing "no riscv64 cross-gcc to build OpenSBI"
 
 mkdir -p "$WORK"
-
-# --- OpenSBI v1.4 checkout: reuse the pinned one, else clone -----------------
-if [ -d "$OPENSBI_SRC/.git" ]; then
-    have=$(git -C "$OPENSBI_SRC" rev-parse HEAD 2>/dev/null || echo none)
-    [ "$have" = "$OPENSBI_SHA" ] \
-        || nothing "OpenSBI checkout $OPENSBI_SRC is at $have, not pinned $OPENSBI_SHA — refusing to build unpinned firmware"
-else
-    git clone --depth 1 --branch "$OPENSBI_TAG" \
-        https://github.com/riscv-software-src/opensbi.git "$OPENSBI_SRC" >"$WORK/clone.log" 2>&1 \
-        || nothing "no cached OpenSBI checkout and clone failed (offline?) — see $WORK/clone.log"
-    have=$(git -C "$OPENSBI_SRC" rev-parse HEAD)
-    [ "$have" = "$OPENSBI_SHA" ] || nothing "cloned OpenSBI $OPENSBI_TAG is $have, not pinned $OPENSBI_SHA"
-fi
 
 IMG=$OUT/wm/kernel.Image
 ELF=$OUT/wm/kernel.elf
 ROW_LOG=$WORK/wm-serial.log
 PPM=$WORK/wm-scanout.ppm
-QMP_SOCK=$WORK/wm-qmp.sock
+QMP_SOCK="${TMPDIR:-/tmp}/rv64-wm-qmp-$$.sock"
+QEMU_PID=
+trap '[ -n "${QEMU_PID:-}" ] && kill "$QEMU_PID" 2>/dev/null || true; rm -f "$QMP_SOCK"' EXIT INT TERM
 
 [ -s "$IMG" ] || nothing "missing flat Image $IMG"
 [ -s "$ELF" ] || nothing "missing kernel ELF $ELF"
@@ -654,32 +638,60 @@ if [ -d "$WORK" ] && grep -rlaF "$NONCE" "$WORK" >/dev/null 2>&1; then
     nothing "a pre-boot artifact under $WORK already carries this run's nonce — refusing to measure a dirty run directory"
 fi
 
-# OpenSBI embeds the payload with `.incbin "$(FW_PAYLOAD_PATH)"` and does NOT
-# list that path as a prerequisite of fw_payload.o. Its make is incremental, so
-# a warm tree silently reuses whatever Image was embedded last time. Deleting
-# the firmware objects forces the incbin to be re-read; it is not a full
-# `make clean`, so the platform library stays warm and this costs seconds.
-rm -rf "$OPENSBI_SRC/build/platform/generic/firmware"
+BIOS_MODE="fw_payload"
+BIOS_ARG=""
+LOADER_ARG=""
+if [ -n "${OPENSBI_FW:-}" ]; then
+    [ -s "$OPENSBI_FW" ] || nothing "OPENSBI_FW set to missing/empty file: $OPENSBI_FW"
+    BIOS_MODE="fw_jump"
+    BIOS_ARG="-bios $OPENSBI_FW"
+    LOADER_ARG="-device loader,file=$IMG,addr=0x80200000"
+else
+    OPENSBI_CROSS=
+    for c in riscv64-linux-gnu- riscv64-unknown-elf-; do
+        command -v "${c}gcc" >/dev/null 2>&1 && { OPENSBI_CROSS=$c; break; }
+    done
+    [ -n "$OPENSBI_CROSS" ] || nothing "no riscv64 cross-gcc to build OpenSBI (or set OPENSBI_FW to a prebuilt fw_jump.bin)"
 
-make -C "$OPENSBI_SRC" PLATFORM=generic CROSS_COMPILE="$OPENSBI_CROSS" \
-    FW_PAYLOAD=y FW_PAYLOAD_PATH="$IMG" FW_PAYLOAD_OFFSET=0x200000 -j"$JOBS" \
-    >"$WORK/opensbi-build.log" 2>&1 \
-    || { tail -20 "$WORK/opensbi-build.log" >&2; nothing "OpenSBI fw_payload build failed"; }
-FW=$OPENSBI_SRC/build/platform/generic/firmware/fw_payload.bin
-[ -s "$FW" ] || nothing "fw_payload.bin missing after build"
+    # --- OpenSBI v1.4 checkout: reuse the pinned one, else clone -------------
+    if [ -d "$OPENSBI_SRC/.git" ]; then
+        have=$(git -C "$OPENSBI_SRC" rev-parse HEAD 2>/dev/null || echo none)
+        [ "$have" = "$OPENSBI_SHA" ] \
+            || nothing "OpenSBI checkout $OPENSBI_SRC is at $have, not pinned $OPENSBI_SHA — refusing to build unpinned firmware"
+    else
+        git clone --depth 1 --branch "$OPENSBI_TAG" \
+            https://github.com/riscv-software-src/opensbi.git "$OPENSBI_SRC" >"$WORK/clone.log" 2>&1 \
+            || nothing "no cached OpenSBI checkout and clone failed (offline?) — see $WORK/clone.log"
+        have=$(git -C "$OPENSBI_SRC" rev-parse HEAD)
+        [ "$have" = "$OPENSBI_SHA" ] || nothing "cloned OpenSBI $OPENSBI_TAG is $have, not pinned $OPENSBI_SHA"
+    fi
 
-# POSITIVE embed assertion. A firmware that built cleanly is not evidence it
-# carries THIS run's payload — the incremental-incbin trap above produced
-# exactly that failure on the sibling lane, invisible for as long as nobody
-# checked. Requiring the whole flat Image to appear verbatim inside the firmware
-# cannot be satisfied by a stale one: the two Images differ.
-# `set +e` around the invocation is load-bearing, not sloppiness: under `set -e`
-# a failing embed check aborts the whole script AT the python, so the `rc=$?`
-# line below never runs and the gate dies with NO verdict line — breaking the
-# one contract every caller relies on, in exactly the case this check exists to
-# catch. Same discipline as the builder's native-build invocation.
-set +e
-python3 - "$FW" "$IMG" <<'EMBED_CHECK'
+    # OpenSBI embeds the payload with `.incbin "$(FW_PAYLOAD_PATH)"` and does NOT
+    # list that path as a prerequisite of fw_payload.o. Its make is incremental, so
+    # a warm tree silently reuses whatever Image was embedded last time. Deleting
+    # the firmware objects forces the incbin to be re-read; it is not a full
+    # `make clean`, so the platform library stays warm and this costs seconds.
+    rm -rf "$OPENSBI_SRC/build/platform/generic/firmware"
+
+    make -C "$OPENSBI_SRC" PLATFORM=generic CROSS_COMPILE="$OPENSBI_CROSS" \
+        FW_PAYLOAD=y FW_PAYLOAD_PATH="$IMG" FW_PAYLOAD_OFFSET=0x200000 -j"$JOBS" \
+        >"$WORK/opensbi-build.log" 2>&1 \
+        || { tail -20 "$WORK/opensbi-build.log" >&2; nothing "OpenSBI fw_payload build failed"; }
+    FW=$OPENSBI_SRC/build/platform/generic/firmware/fw_payload.bin
+    [ -s "$FW" ] || nothing "fw_payload.bin missing after build"
+
+    # POSITIVE embed assertion. A firmware that built cleanly is not evidence it
+    # carries THIS run's payload — the incremental-incbin trap above produced
+    # exactly that failure on the sibling lane, invisible for as long as nobody
+    # checked. Requiring the whole flat Image to appear verbatim inside the firmware
+    # cannot be satisfied by a stale one: the two Images differ.
+    # `set +e` around the invocation is load-bearing, not sloppiness: under `set -e`
+    # a failing embed check aborts the whole script AT the python, so the `rc=$?`
+    # line below never runs and the gate dies with NO verdict line — breaking the
+    # one contract every caller relies on, in exactly the case this check exists to
+    # catch. Same discipline as the builder's native-build invocation.
+    set +e
+    python3 - "$FW" "$IMG" <<'EMBED_CHECK'
 import sys
 firmware = open(sys.argv[1], 'rb').read()
 image = open(sys.argv[2], 'rb').read()
@@ -692,16 +704,18 @@ if image not in firmware:
         "the wrong guest" % (len(firmware), len(image))
     )
 EMBED_CHECK
-rc=$?
-set -e
-[ "$rc" -eq 0 ] || nothing "fw_payload does not embed this run's kernel.Image"
+    rc=$?
+    set -e
+    [ "$rc" -eq 0 ] || nothing "fw_payload does not embed this run's kernel.Image"
 
-cp "$FW" "$WORK/wm-fw_payload.bin"
+    cp "$FW" "$WORK/wm-fw_payload.bin"
+    BIOS_ARG="-bios $WORK/wm-fw_payload.bin"
+fi
 
 # Assemble the argv FIRST, self-check it, then boot. The scanout is read back
 # over QMP, so the VM gets a QMP unix socket and no interactive monitor.
 QA="-no-user-config -machine virt -cpu rv64 -smp 1 -m 1024M"
-QA="$QA -bios $WORK/wm-fw_payload.bin"
+QA="$QA $BIOS_ARG${LOADER_ARG:+ $LOADER_ARG}"
 QA="$QA -device virtio-gpu-pci,disable-modern=on,disable-legacy=off"
 QA="$QA -serial file:$ROW_LOG"
 QA="$QA -display none -monitor none -net none -no-reboot"
@@ -809,12 +823,12 @@ fi
 [ "$CHECKED" -gt 0 ] || nothing "no rows were evaluated"
 
 if [ -n "$OFFENDERS" ]; then
-    printf 'FAIL — %s row(s) checked in-guest under real OpenSBI %s firmware via -bios fw_payload (nonce %s, expected patch rgb %s,%s,%s at %s,%s+%sx%s), guest-reported %s, offender(s): %s\n' \
-        "$CHECKED" "$OPENSBI_TAG" "$NONCE" "$WANT_R" "$WANT_G" "$WANT_B" \
+    printf 'FAIL — %s row(s) checked in-guest under real OpenSBI firmware via -bios %s (nonce %s, expected patch rgb %s,%s,%s at %s,%s+%sx%s), guest-reported %s, offender(s): %s\n' \
+        "$CHECKED" "$BIOS_MODE" "$NONCE" "$WANT_R" "$WANT_G" "$WANT_B" \
         "$PATCH_X" "$PATCH_Y" "$PATCH_W" "$PATCH_H" "$BACKEND" "$OFFENDERS"
     exit 1
 fi
 
-printf 'PASS — %s row(s) checked: the SimpleOS riscv64 WM brought up a live VirtIO-GPU scanout in-guest and rendered pixels the host read back from that scanout, under real OpenSBI %s firmware via -bios fw_payload (no -kernel, no isa-debug-exit); the 64x64 patch at (%s,%s) is rgb(%s,%s,%s), derived host-side from this run'"'"'s nonce %s and verified byte-for-byte in the screendump, not merely claimed on serial; guest-reported %s (there is NO in-guest Vulkan on riscv64 — pixels are Engine2D CPU/SIMD raster pushed by VirtIO-GPU transfer+flush); kernel seed-built (%s); logs %s\n' \
-    "$CHECKED" "$OPENSBI_TAG" "$PATCH_X" "$PATCH_Y" "$WANT_R" "$WANT_G" "$WANT_B" \
+printf 'PASS — %s row(s) checked: the SimpleOS riscv64 WM brought up a live VirtIO-GPU scanout in-guest and rendered pixels the host read back from that scanout, under real OpenSBI firmware via -bios %s (no -kernel, no isa-debug-exit); the 64x64 patch at (%s,%s) is rgb(%s,%s,%s), derived host-side from this run'"'"'s nonce %s and verified byte-for-byte in the screendump, not merely claimed on serial; guest-reported %s (there is NO in-guest Vulkan on riscv64 — pixels are Engine2D CPU/SIMD raster pushed by VirtIO-GPU transfer+flush); kernel seed-built (%s); logs %s\n' \
+    "$CHECKED" "$BIOS_MODE" "$PATCH_X" "$PATCH_Y" "$WANT_R" "$WANT_G" "$WANT_B" \
     "$NONCE" "$BACKEND" "$SIMPLE_BIN" "$WORK"

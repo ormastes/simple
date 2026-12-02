@@ -9,8 +9,19 @@ use os.kernel.arch.riscv64.display.{
     riscv64_display_height,
     riscv64_display_pitch,
     riscv64_display_bpp,
-    riscv64_display_present
+    riscv64_display_present,
+    riscv64_display_generation
 }
+use os.kernel.arch.riscv64.virtio_input.{
+    riscv64_virtio_input_init,
+    riscv64_virtio_input_poll
+}
+use os.kernel.arch.riscv.console_common.{
+    RISCV_VIRT_UART_BASE,
+    riscv_uart_init,
+    riscv_uart_read_byte
+}
+use os.drivers.input.ps2_keyboard.{Key, KeyEvent}
 use os.drivers.framebuffer.fb_driver.{FramebufferDriver}
 use os.compositor.compositor.{Compositor}
 use os.compositor.arm64_virtio_input_backend.{Arm64VirtioInputBackend}
@@ -19,9 +30,11 @@ use os.compositor.engine2d_display.{create_fb_engine_sized}
 use os.compositor.engine2d_wm_frame_executor.{Engine2dWmFrameExecutor}
 use os.compositor.simpleos_wm_theme_bootstrap.{install_generated_simpleos_wm_theme, apply_simpleos_css_theme_override}
 use os.desktop.shell.{DesktopShell}
-use os.desktop.font_bootstrap.{simpleos_desktop_register_selected_fonts_from_vfs}
+use os.desktop.font_bootstrap.{
+    simpleos_desktop_register_selected_fonts_from_vfs,
+    simpleos_desktop_default_font_registered
+}
 use os.services.vfs.vfs_init.{vfs_boot_init_riscv64_virtio_fat32, g_vfs_read_file_text}
-use os.kernel.arch.riscv64.console.{serial_init, serial_read_byte}
 use os.gui.input_event.{WmAction}
 use os.gui.shortcut.{uart_char_to_action}
 use os.kernel.ipc.host_gpu_ivshmem_map.{
@@ -37,6 +50,39 @@ use common.gpu.simpleos_host_gpu_protocol.{
 extern fn serial_println(msg: text)
 extern fn __simple_call_module_inits()
 
+fn rv64_wm_action_from_virtio_key(event: KeyEvent) -> WmAction:
+    match event:
+        KeyEvent.Release(_key): WmAction.None
+        KeyEvent.Press(key):
+            match key:
+                Key.Tab: WmAction.CycleFocus
+                Key.Num1: WmAction.FocusWindow(idx: 0u64)
+                Key.Num2: WmAction.FocusWindow(idx: 1u64)
+                Key.Num3: WmAction.FocusWindow(idx: 2u64)
+                Key.Num4: WmAction.FocusWindow(idx: 3u64)
+                Key.Num5: WmAction.FocusWindow(idx: 4u64)
+                Key.Num6: WmAction.FocusWindow(idx: 5u64)
+                Key.Num7: WmAction.FocusWindow(idx: 6u64)
+                Key.Num8: WmAction.FocusWindow(idx: 7u64)
+                Key.Num9: WmAction.FocusWindow(idx: 8u64)
+                Key.Q: WmAction.Quit
+                Key.M: WmAction.Minimize
+                Key.W: WmAction.Close
+                Key.R: WmAction.Restore
+                Key.T: WmAction.ToggleTheme
+                _: WmAction.None
+
+fn rv64_wm_action_name(action: WmAction) -> text:
+    match action:
+        case WmAction.CycleFocus: "cycle-focus"
+        case WmAction.FocusWindow(idx: _): "focus-window"
+        case WmAction.Minimize: "minimize"
+        case WmAction.Close: "close"
+        case WmAction.Restore: "restore"
+        case WmAction.ToggleTheme: "toggle-theme"
+        case WmAction.Quit: "quit"
+        case WmAction.None: "none"
+
 fn boot_main(hart_id: u64, dtb_addr: u64):
     val _hart_id = hart_id
     val _dtb_addr = dtb_addr
@@ -46,7 +92,7 @@ fn boot_main(hart_id: u64, dtb_addr: u64):
         serial_println("[desktop-gui-riscv64] fatal reason=display-memory")
         return
     __simple_call_module_inits()
-    serial_init()
+    riscv_uart_init(RISCV_VIRT_UART_BASE, false)
     val theme_snapshot = install_generated_simpleos_wm_theme()
     serial_println("[theme-evidence] id={theme_snapshot.id} source_manifest_sha256={theme_snapshot.source_manifest_sha256} material_sha256={theme_snapshot.material_sha256}")
     if not riscv64_display_initialize():
@@ -65,13 +111,18 @@ fn boot_main(hart_id: u64, dtb_addr: u64):
     val screen_w = width.to_i64()
     val screen_h = height.to_i64()
 
-    if not vfs_boot_init_riscv64_virtio_fat32():
-        serial_println("[desktop-gui-riscv64] fatal reason=font-media-mount")
-        return
-    if not simpleos_desktop_register_selected_fonts_from_vfs():
-        serial_println("[desktop-gui-riscv64] fatal reason=font-register")
-        return
-    serial_println("[rv64-font-evidence] guest_path=/SYS/FONTS/NOTOSANS asset_bytes=1708408 asset_sha256=2cb2adb378a8f574213e23df697050b83c54c27df465a2015552740b2769a081 route=shared-wm-draw-ir component_id=taskbar-clock")
+    val vfs_mounted = vfs_boot_init_riscv64_virtio_fat32()
+    if vfs_mounted:
+        val theme_css = g_vfs_read_file_text("/THEME.CSS")
+        val theme_override_applied = apply_simpleos_css_theme_override(theme_css)
+        serial_println("[theme-override] path=/THEME.CSS mount=true bytes={theme_css.len()} applied={theme_override_applied}")
+        val _font_catalog = simpleos_desktop_register_selected_fonts_from_vfs()
+        if simpleos_desktop_default_font_registered():
+            serial_println("[rv64-font-evidence] guest_path=/SYS/FONTS/NOTOSANS asset_bytes=1708408 asset_sha256=2cb2adb378a8f574213e23df697050b83c54c27df465a2015552740b2769a081 route=shared-wm-draw-ir component_id=taskbar-clock")
+        else:
+            serial_println("[desktop-gui-riscv64] font unavailable fallback=bitmap")
+    else:
+        serial_println("[desktop-gui-riscv64] font-media-absent fallback=bitmap")
 
     var framebuffer = FramebufferDriver.from_scanout_raw(address, width, height, pitch, bpp)
     var engine = create_fb_engine_sized(framebuffer, width.to_i32(), height.to_i32())
@@ -79,8 +130,13 @@ fn boot_main(hart_id: u64, dtb_addr: u64):
     var input_backend = Arm64VirtioInputBackend.create_with_poller(
         screen_w,
         screen_h,
-        riscv64_virtio_input_poll
+        riscv64_virtio_input_poll,
+        false
     )
+    val virtio_input_mask = riscv64_virtio_input_init()
+    val virtio_input_enabled = input_backend.admit_producer(virtio_input_mask)
+    val vi_enabled_str = if virtio_input_enabled: "true" else: "false"
+    serial_println("[desktop-gui-riscv64] virtio-input ready_mask={virtio_input_mask} enabled={vi_enabled_str}")
     var compositor = Compositor.with_backends(
         compositor_backend, nil, width.to_i32(), height.to_i32()
     )
@@ -112,13 +168,13 @@ fn boot_main(hart_id: u64, dtb_addr: u64):
     val mapped_slot = map_qemu_host_gpu_ivshmem_bar2()
     val host_gpu_base = qemu_host_gpu_ivshmem_window_base(mapped_slot)
     val negotiation_started_us = boot_monotonic_now_us()
-    var executor = Engine2dWmFrameExecutor.create(engine, framebuffer)
+    var executor = Engine2dWmFrameExecutor.create(engine, framebuffer, screen_w, screen_h, false)
     if host_gpu_base != 0u64:
         executor = Engine2dWmFrameExecutor.create_host_gpu(
             engine, framebuffer, host_gpu_base,
             SIMPLEOS_HOST_GPU_ISA_RISCV64,
             SIMPLEOS_HOST_GPU_BACKEND_METAL,
-            0, 0, negotiation_started_us, false,
+            screen_w, screen_h, negotiation_started_us, false,
             # `backend_required` passed EXPLICITLY -- an omitted trailing default
             # is not materialized under native/baremetal codegen and the callee
             # reads an uninitialized slot. Same defect that broke the x86_64 lane.
@@ -147,6 +203,8 @@ fn boot_main(hart_id: u64, dtb_addr: u64):
     serial_println("[desktop-gui-riscv64] controls Tab=cycle 1/2/3=focus m=minimize w=close r=restore q=quit")
 
     var running = true
+    var observed_key_sequence: i64 = 0
+    var observed_pointer_sequence: i64 = 0
     while running:
         var input_compositor = shell.compositor
         var action = WmAction.None
@@ -163,26 +221,10 @@ fn boot_main(hart_id: u64, dtb_addr: u64):
         var pointer_button_code: i32 = 0
         var pointer_kind_code: i32 = 0
 
-        # Keep remote application publication interleaved with input. A new
-        # compositor revision is rendered by the shared frame path below.
-        val _publication_pumped = wm_producer.pump_one_published_action(shell)
-        val publication_snapshot = wm_producer.snapshot_published_scene(shell)
-        val publication_ready = rv64_wm_snapshot_facts_ready(
-            wm_producer.process_id,
-            publication_snapshot.owned_scene.process_id,
-            publication_snapshot.owned_scene.process_surface_count,
-            publication_snapshot.ready_to_present,
-            publication_snapshot.render_inputs.consistent,
-            publication_snapshot.render_inputs.content_frames.len(),
-            publication_snapshot.render_inputs.taskbar_revision
-        )
-        if not publication_ready:
-            serial_println("[desktop-gui-riscv64] fatal reason=pid-owned-surface-lost")
-            running = false
-            continue
-
         if virtio_input_enabled:
-            input_compositor.handle_input()
+            val polled_ev = input_backend.poll_event()
+            if val Some(host_ev) = polled_ev:
+                input_compositor.apply_polled_input_backend_event(host_ev)
             if input_backend.delivered_key_sequence > observed_key_sequence:
                 observed_key_sequence = input_backend.delivered_key_sequence
                 key_sequence = observed_key_sequence
@@ -190,7 +232,9 @@ fn boot_main(hart_id: u64, dtb_addr: u64):
                 key_value = input_backend.delivered_key_value
                 serial_println("[virtio-input-device] input_seq={key_sequence} device=keyboard type=1 code={key_code} value={key_value} irq_status={input_backend.delivered_key_irq_status}")
                 if val key_event = input_backend.delivered_key:
-                    action = rv64_wm_action_from_virtio_key(key_event)
+                    if not input_backend.alt_held() and not input_backend.ctrl_held():
+                        action = rv64_wm_action_from_virtio_key(key_event)
+                        action_name = rv64_wm_action_name(action)
                     key_event_pending = (
                         key_value != 0u32 and
                         input_backend.delivered_key_irq_status != 0u32
@@ -208,10 +252,12 @@ fn boot_main(hart_id: u64, dtb_addr: u64):
                 pointer_kind_code = input_compositor.pending_wm_pointer_kind_code
                 serial_println("[virtio-input-device] input_seq={pointer_sequence} device=pointer type={input_backend.delivered_pointer_type} code={input_backend.delivered_pointer_code} value={input_backend.delivered_pointer_value} irq_status={input_backend.delivered_pointer_irq_status} frame=syn-report")
         else:
-            val input_byte = serial_read_byte()
-            if input_byte < 0:
+            val uart_opt = riscv_uart_read_byte(RISCV_VIRT_UART_BASE)
+            if val Some(input_byte) = uart_opt:
+                action = uart_char_to_action(input_byte.to_u64())
+                action_name = rv64_wm_action_name(action)
+            else:
                 continue
-            action = uart_char_to_action(input_byte.to_u64())
 
         match action:
             case WmAction.CycleFocus:
@@ -246,7 +292,7 @@ fn boot_main(hart_id: u64, dtb_addr: u64):
             case WmAction.None:
                 pass
 
-        if changed:
+        if changed or pointer_event_pending:
             shell.compositor = input_compositor
             if key_event_pending and changed:
                 var key_window_id: i32 = 0
@@ -280,3 +326,6 @@ fn boot_main(hart_id: u64, dtb_addr: u64):
                     serial_println("[wm-pointer-frame] input_seq={pointer_sequence} generation={changed_generation}")
 
     serial_println("[desktop-gui-riscv64] shutdown")
+
+fn spl_start():
+    boot_main(0u64, 0u64)
