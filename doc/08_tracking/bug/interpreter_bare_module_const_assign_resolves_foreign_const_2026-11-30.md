@@ -57,7 +57,7 @@ imported modules, `a` (`val FOO_K = 0`) and `b` (bare `FOO_K = 7`):
 executed as a *write* into the flat namespace, against whatever same-named
 global an earlier module had put there.
 
-**Fix (seed commits `b4f8687c7e5` + follow-up `seed:` rework, pending Carbon/Pro
+**Fix (commits `2fc78a80522` + `4f465b44bda`, pending Carbon/Pro
 review & Wave 3 seed rebuild verification).** The fix is `declare_bare_top_level_assignments` in
 `module_loader.rs`. It runs on an imported module's *own* parsed items, right
 after the parse and before any of that module's imports are flattened in. The
@@ -65,10 +65,12 @@ guard is `importing_capabilities.is_some()`, so it applies to imports only and
 not to the entry.
 
 A first bare `NAME = value` becomes a `Let` when the module has not declared,
-assigned or `use`/`export use`-imported that name earlier. The flattener then
-owner-tags it like any `val`/`var`. `ALL_CAPS` names are immutable, matching
-the old implicit-const rule; other names are mutable. A later bare write to an
-already-bound name is still a reassignment.
+assigned or `use`/`export use` (non-empty path)/`common use`/multi-`use`-imported
+that name earlier (aliased imports bind only the alias; bare local `export`
+does not bind). The flattener then owner-tags it like any `val`/`var`.
+`ALL_CAPS` names are immutable, matching the old implicit-const rule; other
+names are mutable. A later bare write to an already-bound name is still a
+reassignment.
 
 The first attempt (`b4f8687c7e5`) did this inside
 `strip_flattened_import_nodes`, where nested flattened items are mixed in. That
@@ -92,7 +94,9 @@ owner and then bare-assigns the same name. The rework fixes that shape.
   `module_global_me_method_assign`, `module_var_mut_array_param_write`,
   `module_array_push_reassign_nested_closure`, `global_array_push_visible_to_len`,
   `same_name_class_owner_module`, and `module_namespace_alias_runtime`.
-- `cargo test` was not run; only `cargo build --release` was.
+- `cargo +stable-x86_64-pc-windows-gnu test -p simple-compiler --lib pipeline::module_loader` (`4f465b44bda`):
+  `54 passed; 0 failed; 1 ignored` (including unit tests for bare local
+  `export`, aliased import binding, and `common use` / multi-`use`).
 
 **Residual (blocks `closed`).** The second half of the fix direction, naming
 the defining file instead of the importing spec, is not done. A genuine
