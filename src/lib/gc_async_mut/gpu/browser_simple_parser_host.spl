@@ -1,0 +1,178 @@
+# Browser Simple Parser Host Adapter
+# Re-exports Simple's core frontend parser/lexer surface and provides an
+# isolated ParseContext wrapper + token-aware JS operator normalizer for
+# <script type="text/simple"> without exposing internal compiler submodules
+# directly to browser_engine/.
+
+export use compiler.common.diagnostics.span.{Span}
+export use compiler.frontend.parser_infra_facade_v1.{
+    CoreReferenceTokenV1,
+    core_reference_tokens_v1
+}
+export use compiler.frontend.parse_context.{
+    ParseContext,
+    parse_context_take,
+    parse_context_install
+}
+export use compiler.frontend.flat_ast_bridge.{
+    parse_and_build_module_checked_reference_v1,
+    parse_and_build_module
+}
+export use compiler.frontend.parser_types.{
+    ParserModule,
+    ParserFunction,
+    ParserConst,
+    ParserImport,
+    Export,
+    Param,
+    Attribute
+}
+export use compiler.frontend.parser_types_expr.{
+    Stmt,
+    StmtKind,
+    Expr,
+    ExprKind,
+    Block,
+    IfArm,
+    MatchArm,
+    Pattern,
+    PatternKind,
+    CallArg,
+    LambdaParam,
+    Interpolation,
+    BinOp,
+    UnaryOp,
+    AssignOp,
+    Type,
+    TypeKind
+}
+export use compiler.frontend.core.tokens.{
+    TOK_INT_LIT,
+    TOK_FLOAT_LIT,
+    TOK_STRING_LIT,
+    TOK_BOOL_LIT,
+    TOK_NIL_LIT,
+    TOK_IDENT,
+    TOK_KW_FN,
+    TOK_KW_VAL,
+    TOK_KW_VAR,
+    TOK_KW_STRUCT,
+    TOK_KW_ENUM,
+    TOK_KW_EXTERN,
+    TOK_KW_EXPORT,
+    TOK_KW_USE,
+    TOK_KW_IMPORT,
+    TOK_KW_PUB,
+    TOK_KW_STATIC,
+    TOK_KW_CLASS,
+    TOK_KW_IMPL,
+    TOK_KW_TRAIT,
+    TOK_KW_ME,
+    TOK_KW_ASM,
+    TOK_KW_IF,
+    TOK_KW_ELSE,
+    TOK_KW_ELIF,
+    TOK_KW_MATCH,
+    TOK_KW_CASE,
+    TOK_KW_FOR,
+    TOK_KW_WHILE,
+    TOK_KW_BREAK,
+    TOK_KW_CONTINUE,
+    TOK_KW_RETURN,
+    TOK_KW_IN,
+    TOK_KW_LOOP,
+    TOK_KW_PASS,
+    TOK_KW_ASYNC,
+    TOK_KW_AWAIT,
+    TOK_KW_YIELD,
+    TOK_KW_SPAWN,
+    TOK_KW_AND,
+    TOK_KW_OR,
+    TOK_KW_NOT,
+    TOK_KW_TRUE,
+    TOK_KW_FALSE,
+    TOK_EQ,
+    TOK_NOT_EQ,
+    TOK_ASSIGN,
+    TOK_PLUS_EQ,
+    TOK_MINUS_EQ,
+    TOK_STAR_EQ,
+    TOK_SLASH_EQ,
+    TOK_PERCENT_EQ,
+    TOK_WALRUS,
+    TOK_LPAREN,
+    TOK_RPAREN,
+    TOK_LBRACE,
+    TOK_RBRACE,
+    TOK_LBRACKET,
+    TOK_RBRACKET,
+    TOK_DOT,
+    TOK_AT,
+    TOK_NEWLINE,
+    TOK_KW_DEFER,
+    TOK_KW_ERRDEFER,
+    TOK_KW_EXTEND,
+    TOK_KW_COMPTIME,
+    TOK_KW_MIXIN,
+    TOK_KW_RECEIVE
+}
+
+val BROWSER_SIMPLE_MAX_TOKENS: i64 = 262144
+
+# @allow(primitive_api): token limit cap matches core_reference_tokens_v1 contract
+pub fn browser_simple_lex_tokens(source: text, max_tokens: i64) -> Result<[CoreReferenceTokenV1], text>:
+    """Lex Simple source into request-owned CoreReferenceTokenV1 tokens."""
+    core_reference_tokens_v1(source, max_tokens)
+
+pub fn browser_simple_normalize_js_ops(source: text, tokens: [CoreReferenceTokenV1]) -> text:
+    """Normalize token-adjacent JS equality (`===`, `!==`) to Simple (`== `, `!= `)."""
+    var rep_starts: [i64] = []
+    var rep_ends: [i64] = []
+    var rep_texts: [text] = []
+    var i: i64 = 0
+    val n = tokens.len()
+    while i + 1 < n:
+        val t1 = tokens[i]
+        val t2 = tokens[i + 1]
+        if t1.byte_end == t2.byte_start and t2.kind == TOK_ASSIGN:
+            if t1.kind == TOK_EQ:
+                rep_starts.push(t1.byte_start)
+                rep_ends.push(t2.byte_end)
+                rep_texts.push("== ")
+                i = i + 2
+                continue
+            if t1.kind == TOK_NOT_EQ:
+                rep_starts.push(t1.byte_start)
+                rep_ends.push(t2.byte_end)
+                rep_texts.push("!= ")
+                i = i + 2
+                continue
+        i = i + 1
+    if rep_starts.len() == 0:
+        return source
+    var parts: [text] = []
+    var cursor: i64 = 0
+    var ri: i64 = 0
+    while ri < rep_starts.len():
+        val rs = rep_starts[ri]
+        val re = rep_ends[ri]
+        if rs > cursor:
+            parts.push(source.substring(cursor, rs))
+        parts.push(rep_texts[ri])
+        cursor = re
+        ri = ri + 1
+    val total = source.byte_len()
+    if cursor < total:
+        parts.push(source.substring(cursor, total))
+    parts.join("")
+
+pub fn browser_simple_parse_module_isolated(source: text, path: text) -> Result<ParserModule, text>:
+    """Parse Simple source into a ParserModule while preserving outer ParseContext."""
+    var parse_src = source
+    val tok_res = core_reference_tokens_v1(source, BROWSER_SIMPLE_MAX_TOKENS)
+    if tok_res.is_ok():
+        parse_src = browser_simple_normalize_js_ops(source, tok_res.unwrap())
+    val saved = parse_context_take()
+    val res = parse_and_build_module_checked_reference_v1(parse_src, path)
+    parse_context_install(saved)
+    res
