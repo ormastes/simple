@@ -1,10 +1,10 @@
 # Add Transaction Specification
 
-> Tests covering canonical package add transaction.
+> Tests covering canonical package add transaction, Windows package update journal path, POSIX package update journal path.
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 6 | 6 | 0 | 0 |
+| 8 | 8 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -60,7 +60,7 @@ expect(file_exists(root + "/package.lock.sdn")).to_be(false)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 13 lines folded for reproduction.
+Runnable source: 14 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -72,6 +72,7 @@ val layout = PackageInstallLayout(manifest_path: root + "/simple.sdn",
 val request = package_add_request("example", "", "", "", root + "/source", false).unwrap()
 expect(add_package_layout(layout, request, true).is_ok()).to_be(true)
 expect(read_file_text_result(root + "/simple_modules/example/src/payload.spl").unwrap()).to_equal("# actual package bytes\n")
+
 val updated = read_file_text_result(root + "/simple.sdn").unwrap()
 expect(updated).to_start_with("# legacy manifest\nproject:\n    name: consumer\n    dependencies:\n")
 expect(updated).to_end_with("# keep tail\ncustom: kept\n")
@@ -218,6 +219,94 @@ expect(read_file_text_result(root + "/simple_modules/example/src/payload.spl").u
 
 </details>
 
+### Windows package update journal path
+
+#### checks a native backslash lock path in its own directory before mutation
+
+- Place an interrupted journal in an isolated workspace distinct from the current directory
+- Refuse writes using the native lock spelling and retain the actual workspace
+   - Expected: install_package_layout(layout, false, false, true, true).is_err() is true
+   - Expected: add_package_layout(layout, request, true).is_err() is true
+   - Expected: read_file_text_result(root + "/package.sdn").unwrap() equals `original`
+   - Expected: read_file_text_result(journal).unwrap() equals `preserve native workspace journal`
+   - Expected: path_entry_present(root + "/package.lock.sdn").unwrap() is false
+   - Expected: path_entry_present(root + "/packages").unwrap() is false
+- Remove only the fixture journal and install from the same native lock path
+   - Expected: add_package_layout(layout, request, true).is_ok() is true
+   - Expected: read_file_text_result(root + "/packages/example/src/payload.spl").unwrap() equals `# actual package bytes\n`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 24 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Place an interrupted journal in an isolated workspace distinct from the current directory")
+val root = add_transaction_fixture()
+val original = "name: consumer\nversion: 1.0.0\n"
+assert(file_write(root + "/package.sdn", original))
+val journal = root + "/" + GIT_UPDATE_JOURNAL
+assert(file_write(journal, "preserve native workspace journal"))
+val native_lock = (root + "/package.lock.sdn").replace("/", "\\")
+val layout = PackageInstallLayout(manifest_path: root + "/package.sdn",
+    lock_path: native_lock, view_path: root + "/packages")
+val request = package_add_request("example", "", "", root + "/source", false).unwrap()
+
+step("Refuse writes using the native lock spelling and retain the actual workspace")
+expect(require_no_pending_git_update(native_lock).unwrap_err()).to_contain("Pending Git update journal")
+expect(install_package_layout(layout, false, false, true, true).is_err()).to_equal(true)
+expect(add_package_layout(layout, request, true).is_err()).to_equal(true)
+expect(read_file_text_result(root + "/package.sdn").unwrap()).to_equal(original)
+expect(read_file_text_result(journal).unwrap()).to_equal("preserve native workspace journal")
+expect(path_entry_present(root + "/package.lock.sdn").unwrap()).to_equal(false)
+expect(path_entry_present(root + "/packages").unwrap()).to_equal(false)
+
+step("Remove only the fixture journal and install from the same native lock path")
+assert(file_delete(journal))
+expect(add_package_layout(layout, request, true).is_ok()).to_equal(true)
+expect(read_file_text_result(root + "/packages/example/src/payload.spl").unwrap()).to_equal("# actual package bytes\n")
+```
+
+</details>
+
+### POSIX package update journal path
+
+#### preserves a literal backslash in the physical lock parent name
+
+- Create distinct literal and separator-shaped directories
+- Refuse only the lock beside the literal-name journal
+   - Expected: require_no_pending_git_update(separate + "/package.lock.sdn").is_ok() is true
+   - Expected: read_file_text_result(journal).unwrap() equals `literal backslash journal`
+   - Expected: path_entry_present(separate + "/" + GIT_UPDATE_JOURNAL).unwrap() is false
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 14 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Create distinct literal and separator-shaped directories")
+val root = add_transaction_fixture()
+val literal = root + "/name\\part"
+val separate = root + "/name/part"
+assert(dir_create_all(literal))
+assert(dir_create_all(separate))
+val journal = literal + "/" + GIT_UPDATE_JOURNAL
+assert(file_write(journal, "literal backslash journal"))
+
+step("Refuse only the lock beside the literal-name journal")
+expect(require_no_pending_git_update(literal + "/package.lock.sdn").unwrap_err()).to_contain("Pending Git update journal")
+expect(require_no_pending_git_update(separate + "/package.lock.sdn").is_ok()).to_equal(true)
+expect(read_file_text_result(journal).unwrap()).to_equal("literal backslash journal")
+expect(path_entry_present(separate + "/" + GIT_UPDATE_JOURNAL).unwrap()).to_equal(false)
+```
+
+</details>
+
 ## At a Glance
 
 | Field | Value |
@@ -230,15 +319,17 @@ expect(read_file_text_result(root + "/simple_modules/example/src/payload.spl").u
 
 ## Overview
 
-Tests covering canonical package add transaction.
+Tests covering canonical package add transaction, Windows package update journal path, POSIX package update journal path.
 - canonical package add transaction
+- Windows package update journal path
+- POSIX package update journal path
 
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 6 |
-| Active scenarios | 6 |
+| Total scenarios | 8 |
+| Active scenarios | 8 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
