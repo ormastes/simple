@@ -41,9 +41,29 @@ const CONCRETE_OPT: &str = "enum Opt:
         10
     static fn make(v: i64) -> i64:
         20
+    static fn twice(v: i64) -> i64:
+        Opt__make(v) * 2
 
 fn bval() -> i64:
     7
+
+/// Its own statics from inside the declaring module: 10 + 20 + 40.
+fn b_self() -> i64:
+    Opt__make(\"s\") + Opt.make(5) + Opt.twice(1)
+";
+
+/// A third module importing the concrete `Opt`: 10 + 20.
+const IMPORTS_CONCRETE: &str = "use pkg.b.{Opt}
+
+fn m_val() -> i64:
+    Opt__make(\"s\") + Opt.make(5)
+";
+
+/// A third module importing the class `Opt`: 30 + 30.
+const IMPORTS_CLASS: &str = "use pkg.k.{Opt}
+
+fn n_val() -> i64:
+    Opt__make(5) + Opt.make(5)
 ";
 
 /// The generic `Opt<T>` with its statics in an `impl` written BEFORE the enum.
@@ -106,6 +126,8 @@ fn run(lane: Lane, main: &str) -> Result<i32, String> {
         ("c.spl", IMPL_FIRST_CONCRETE_OPT),
         ("d.spl", IMPL_FIRST_GENERIC_OPT),
         ("k.spl", CLASS_OPT),
+        ("m.spl", IMPORTS_CONCRETE),
+        ("n.spl", IMPORTS_CLASS),
     ] {
         fs::write(pkg.join(file), source).unwrap();
     }
@@ -236,4 +258,21 @@ fn class_imported_enum_loaded_second() {
 #[test]
 fn class_imported_enum_loaded_first() {
     both_lanes(&program("b.{bval}", "k.{Opt}", "bval", 7, CLASS_CHECKS));
+}
+
+// Callers other than the entry module.
+
+#[test]
+fn second_loaded_enum_calls_its_own_statics() {
+    both_lanes(&program("a.{Opt}", "b.{b_self}", "b_self", 70, GENERIC_CHECKS));
+}
+
+#[test]
+fn third_module_imports_second_loaded_enum() {
+    both_lanes(&program("a.{Opt}", "m.{m_val}", "m_val", 30, GENERIC_CHECKS));
+}
+
+#[test]
+fn third_module_imports_class_loaded_after_enum() {
+    both_lanes(&program("b.{Opt}", "n.{n_val}", "n_val", 60, CONCRETE_CHECKS));
 }

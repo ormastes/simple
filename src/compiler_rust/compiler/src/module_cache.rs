@@ -2047,6 +2047,14 @@ pub fn clear_entry_owner_classes() {
         t.borrow_mut().remove(ENTRY_OWNER);
     });
     retain_class_owners(|owner| owner != ENTRY_OWNER);
+    // The entry's enums too: the next entry records its own.
+    ENUM_NAME_OWNERS.with(|t| {
+        let mut t = t.borrow_mut();
+        for owners in t.values_mut() {
+            owners.retain(|o| **o != *ENTRY_OWNER);
+        }
+        t.retain(|_, owners| !owners.is_empty());
+    });
 }
 
 /// After an `impl` block enriched a class definition (`Arc::make_mut` gave
