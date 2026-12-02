@@ -1,0 +1,133 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+script="$root/scripts/check/check-freebsd-wm-seam-refusal.shs"
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+
+sh -n "$script" || fail 'check-freebsd-wm-seam-refusal.shs failed sh -n'
+
+fixture=$(mktemp -d "${TMPDIR:-/tmp}/freebsd-wm-seam-contract.XXXXXX")
+trap 'rm -rf "$fixture"' EXIT HUP INT TERM
+
+# 1. Verify production rsync projection includes simple_counterpart_abi.h while
+#    excluding unrelated tools/, stale runtime objects, and target/ artifacts.
+host="$fixture/host"
+guest="$fixture/guest"
+mkdir -p \
+    "$host/tools/counterpart/sdk/c" \
+    "$host/tools/counterpart/adapters" \
+    "$host/tools/other" \
+    "$host/src/runtime" \
+    "$host/src/compiler_rust/target/debug" \
+    "$host/src/compiler_rust/target_wt/release" \
+    "$guest"
+printf '/* counterpart abi */\n' >"$host/tools/counterpart/sdk/c/simple_counterpart_abi.h"
+printf '/* sibling header */\n' >"$host/tools/counterpart/sdk/c/other.h"
+printf 'excluded adapter\n' >"$host/tools/counterpart/adapters/ignored.txt"
+printf 'excluded tool\n' >"$host/tools/other/ignored.txt"
+printf 'stale obj\n' >"$host/src/runtime/stale.o"
+printf 'stale archive\n' >"$host/src/runtime/stale.a"
+printf 'runtime source\n' >"$host/src/runtime/counterpart_abi_runtime.c"
+printf 'stale build\n' >"$host/src/compiler_rust/target/debug/simple"
+printf 'stale wt\n' >"$host/src/compiler_rust/target_wt/release/simple"
+
+awk '
+  /info "Syncing repo to guest/ { active=1; next }
+  active && /pass "Repo synced/ { exit }
+  active {
+    line = $0
+    while (match(line, /--(include|exclude)=\047[^\047]+\047/)) {
+      token = substr(line, RSTART, RLENGTH)
+      if (substr(token, 1, 10) == "--include=") {
+        print "+ " substr(token, 12, length(token) - 12)
+      } else {
+        print "- " substr(token, 12, length(token) - 12)
+      }
+      line = substr(line, RSTART + RLENGTH)
+    }
+  }
+' "$script" >"$fixture/filters"
+[ -s "$fixture/filters" ] || fail 'production rsync projection filters absent'
+
+rsync -a --delete --filter="merge $fixture/filters" "$host/" "$guest/"
+for required in tools/counterpart/sdk/c/simple_counterpart_abi.h src/runtime/counterpart_abi_runtime.c; do
+    cmp -s "$host/$required" "$guest/$required" || fail "required source omitted by rsync filter: $required"
+done
+for excluded in \
+    tools/counterpart/sdk/c/other.h \
+    tools/counterpart/adapters/ignored.txt \
+    tools/other/ignored.txt \
+    src/runtime/stale.o \
+    src/runtime/stale.a \
+    src/compiler_rust/target/debug/simple \
+    src/compiler_rust/target_wt/release/simple; do
+    [ ! -e "$guest/$excluded" ] || fail "excluded artifact transferred by rsync filter: $excluded"
+done
+
+# 2. Verify production QEMU accel/CPU selector gates KVM to native arch only.
+sed -n '/^select_wm_seam_machine_args() {/,/^}/p' "$script" >"$fixture/select.sh"
+[ -s "$fixture/select.sh" ] || fail 'select_wm_seam_machine_args is missing'
+. "$fixture/select.sh"
+
+cat >"$fixture/qemu-system-aarch64" <<'MOCK'
+#!/bin/sh
+printf '%s %s\n' "${0##*/}" "$*" >>"$MOCK_QEMU_LOG"
+case "$1:$2" in
+    -accel:help) [ "$MOCK_KVM" = yes ] && printf 'kvm\n'; printf 'tcg\n' ;;
+    -cpu:help) [ "$MOCK_HOST_CPU" = yes ] && printf '  host\n'; printf '  max\n' ;;
+    *) exit 1 ;;
+esac
+MOCK
+cp "$fixture/qemu-system-aarch64" "$fixture/qemu-system-x86_64"
+chmod +x "$fixture/qemu-system-aarch64" "$fixture/qemu-system-x86_64"
+: >"$fixture/kvm"
+MOCK_QEMU_LOG="$fixture/probes.log"
+MOCK_KVM=yes
+MOCK_HOST_CPU=yes
+export MOCK_QEMU_LOG MOCK_KVM MOCK_HOST_CPU
+
+: >"$MOCK_QEMU_LOG"
+select_wm_seam_machine_args arm64 aarch64 "$fixture/qemu-system-aarch64" "$fixture/kvm" "$fixture/EFI.fd"
+[ "$ACCEL:$CPU_MODEL" = kvm:host ] || fail 'native arm64 KVM did not select host CPU'
+[ "$MACHINE_ARGS" = "-machine virt,accel=kvm -cpu host -bios $fixture/EFI.fd" ] || fail 'arm64 KVM machine args mismatch'
+
+: >"$MOCK_QEMU_LOG"
+select_wm_seam_machine_args amd64 aarch64 "$fixture/qemu-system-x86_64" "$fixture/kvm" ''
+[ "$ACCEL:$CPU_MODEL" = tcg:qemu64 ] || fail 'cross-arch amd64 on aarch64 host selected KVM'
+[ "$MACHINE_ARGS" = '-machine accel=tcg -cpu qemu64' ] || fail 'cross-arch amd64 machine args mismatch'
+[ ! -s "$MOCK_QEMU_LOG" ] || fail 'cross-arch amd64 probed KVM'
+
+: >"$MOCK_QEMU_LOG"
+select_wm_seam_machine_args amd64 riscv64 "$fixture/qemu-system-x86_64" "$fixture/kvm" ''
+[ "$ACCEL:$CPU_MODEL" = tcg:qemu64 ] || fail 'cross-arch amd64 on riscv64 host selected KVM'
+[ ! -s "$MOCK_QEMU_LOG" ] || fail 'cross-arch amd64 on riscv64 probed KVM'
+
+: >"$MOCK_QEMU_LOG"
+select_wm_seam_machine_args arm64 x86_64 "$fixture/qemu-system-aarch64" "$fixture/kvm" "$fixture/EFI.fd"
+[ "$ACCEL:$CPU_MODEL" = tcg:max ] || fail 'cross-arch arm64 on x86_64 host selected KVM'
+[ "$MACHINE_ARGS" = "-machine virt,accel=tcg -cpu max -bios $fixture/EFI.fd" ] || fail 'cross-arch arm64 machine args mismatch'
+[ ! -s "$MOCK_QEMU_LOG" ] || fail 'cross-arch arm64 probed KVM'
+
+: >"$MOCK_QEMU_LOG"
+select_wm_seam_machine_args amd64 x86_64 "$fixture/qemu-system-x86_64" "$fixture/kvm" ''
+[ "$ACCEL:$CPU_MODEL" = kvm:host ] || fail 'native amd64 KVM did not select host CPU'
+[ "$MACHINE_ARGS" = '-machine accel=kvm -cpu host' ] || fail 'native amd64 KVM machine args mismatch'
+
+: >"$MOCK_QEMU_LOG"
+select_wm_seam_machine_args arm64 aarch64 "$fixture/qemu-system-aarch64" "$fixture/missing-kvm" "$fixture/EFI.fd"
+[ "$ACCEL:$CPU_MODEL" = tcg:max ] || fail 'arm64 without /dev/kvm did not fall back to tcg:max'
+
+: >"$MOCK_QEMU_LOG"
+MOCK_KVM=no
+select_wm_seam_machine_args arm64 aarch64 "$fixture/qemu-system-aarch64" "$fixture/kvm" "$fixture/EFI.fd"
+[ "$ACCEL:$CPU_MODEL" = tcg:max ] || fail 'arm64 without QEMU KVM accel did not fall back to tcg:max'
+! grep -Fq -- '-cpu help' "$MOCK_QEMU_LOG" || fail 'arm64 probed -cpu help after KVM was rejected'
+
+: >"$MOCK_QEMU_LOG"
+MOCK_KVM=yes
+MOCK_HOST_CPU=no
+select_wm_seam_machine_args arm64 aarch64 "$fixture/qemu-system-aarch64" "$fixture/kvm" "$fixture/EFI.fd"
+[ "$ACCEL:$CPU_MODEL" = tcg:max ] || fail 'arm64 without host CPU support did not fall back to tcg:max'
+
+printf 'freebsd_wm_seam_refusal_contract=true\n'
