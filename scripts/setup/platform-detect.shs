@@ -1,34 +1,67 @@
 #!/bin/sh
 # Platform detection — sourced by bootstrap scripts.
-# Sets: PLATFORM_TRIPLE, PLATFORM_ARCH, PLATFORM_OS
+# Thin delegator over scripts/lib/host.shs; preserves PLATFORM_* globals,
+# SIMPLE_TARGET_OS cross-targeting, and Windows default ABI = gnu.
+# Sets: PLATFORM_TRIPLE, PLATFORM_ARCH, PLATFORM_OS, PLATFORM_ABI, PLATFORM_RUST_TRIPLE
 
-PLATFORM_ARCH="$(uname -m)"
-PLATFORM_UNAME="$(uname -s)"
-case "${PLATFORM_UNAME}" in
-  Linux)   PLATFORM_OS="linux"   ;;
-  Darwin)  PLATFORM_OS="macos"   ;;
-  FreeBSD) PLATFORM_OS="freebsd" ;;
-  MINGW*|MSYS*|CYGWIN*|Windows*) PLATFORM_OS="windows" ;;
-  SimpleOS|simpleos) PLATFORM_OS="simpleos" ;;
-  *)       PLATFORM_OS="unknown" ;;
-esac
+if ! command -v host_os >/dev/null 2>&1; then
+  for _pd_cand in \
+    "${SIMPLE_HOST_SHS_PATH:-}" \
+    "${repo_root:-}/scripts/lib/host.shs" \
+    "${_wgbse_dir:-}/../lib/host.shs" \
+    "${root:-}/scripts/lib/host.shs" \
+    "${ROOT:-}/scripts/lib/host.shs" \
+    "${REPO_ROOT:-}/scripts/lib/host.shs" \
+    "./scripts/lib/host.shs"; do
+    if [ -n "${_pd_cand}" ] && [ -r "${_pd_cand}" ]; then
+      . "${_pd_cand}"
+      break
+    fi
+  done
+  unset _pd_cand
+fi
+
+if command -v host_os >/dev/null 2>&1; then
+  PLATFORM_OS=$(host_os 2>/dev/null || printf 'unknown')
+else
+  case "$(uname -s 2>/dev/null || printf unknown)" in
+    Linux)   PLATFORM_OS="linux"   ;;
+    Darwin)  PLATFORM_OS="macos"   ;;
+    FreeBSD) PLATFORM_OS="freebsd" ;;
+    MINGW*|MSYS*|CYGWIN*|Windows*) PLATFORM_OS="windows" ;;
+    SimpleOS|simpleos) PLATFORM_OS="simpleos" ;;
+    *)       PLATFORM_OS="unknown" ;;
+  esac
+fi
+_pd_host_os="${PLATFORM_OS}"
 
 # Allow an explicit override (e.g. cross-targeting SimpleOS from another host).
 [ -n "${SIMPLE_TARGET_OS:-}" ] && PLATFORM_OS="${SIMPLE_TARGET_OS}"
 
-case "${PLATFORM_ARCH}" in
-  x86_64|amd64) PLATFORM_ARCH="x86_64" ;;
-  aarch64|arm64) PLATFORM_ARCH="aarch64" ;;
-  riscv64) PLATFORM_ARCH="riscv64" ;;
-  riscv)
-    if [ "${PLATFORM_UNAME}" = FreeBSD ]; then
-      case "$(uname -p 2>/dev/null)" in
-        riscv64) PLATFORM_ARCH="riscv64" ;;
-        *) echo 'error: unsupported FreeBSD RISC-V processor' >&2; return 1 2>/dev/null || exit 1 ;;
-      esac
+if command -v host_arch >/dev/null 2>&1; then
+  PLATFORM_ARCH=$(host_arch 2>/dev/null) || {
+    if [ "${_pd_host_os}" = freebsd ] && [ "$(uname -m 2>/dev/null)" = riscv ]; then
+      echo 'error: unsupported FreeBSD RISC-V processor' >&2
+      return 1 2>/dev/null || exit 1
     fi
-    ;;
-esac
+    PLATFORM_ARCH=$(uname -m 2>/dev/null || printf 'unknown')
+  }
+else
+  PLATFORM_ARCH="$(uname -m 2>/dev/null || printf 'unknown')"
+  case "${PLATFORM_ARCH}" in
+    x86_64|amd64) PLATFORM_ARCH="x86_64" ;;
+    aarch64|arm64) PLATFORM_ARCH="aarch64" ;;
+    riscv64) PLATFORM_ARCH="riscv64" ;;
+    riscv)
+      if [ "${_pd_host_os}" = freebsd ]; then
+        case "$(uname -p 2>/dev/null)" in
+          riscv64) PLATFORM_ARCH="riscv64" ;;
+          *) echo 'error: unsupported FreeBSD RISC-V processor' >&2; return 1 2>/dev/null || exit 1 ;;
+        esac
+      fi
+      ;;
+  esac
+fi
 
 PLATFORM_ABI=""
 case "${PLATFORM_OS}" in
@@ -151,7 +184,7 @@ _llvm23_version_admitted() {
 # archive as SIMPLE_LLVM_PATH. Check the full llvm-config archive set and tools.
 _llvm_try_static_cli_prefix() {
   [ "${LLVM_PROVIDER_REQUIREMENT:-shared}" = static-cli ] || return 1
-  case "${PLATFORM_UNAME}:${PLATFORM_OS}" in Linux:linux|FreeBSD:freebsd) ;; *) return 1 ;; esac
+  case "${_pd_host_os}:${PLATFORM_OS}" in linux:linux|freebsd:freebsd) ;; *) return 1 ;; esac
   [ "$2" = 23 ] || return 1
   [ "$("${_prefix_cfg}" --prefix 2>/dev/null)" = "$1" ] || return 1
   _static_version=$("${_prefix_cfg}" --version 2>/dev/null) || return 1
