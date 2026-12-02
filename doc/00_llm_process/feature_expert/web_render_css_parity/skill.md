@@ -7529,3 +7529,31 @@ Spec: `test/01_unit/browser/script/canvas_chrome/canvas_path_fill_chrome_spec.sp
 - **Residual is Skia, not geometry.** Exact area coverage is not Skia's: Chrome's edge alphas differ from exact area by up to +-26 levels on slanted edges (both signs, not a function of exact coverage) and up to 57 at the bottom of the circle (near-horizontal edge quantised by Skia's 4 sub-scanlines). Modelling 4 sub-scanlines with 1/4 or 1/16 px x quantisation in a node model did not reproduce it (38..108 px off vs 64 for exact), so the next step needs Skia's SkScan_AntiPath edge setup, not a tweak.
 - **Traps:** headless `--dump-dom` of a page that prints `getImageData` alpha as hex is enough to capture Chrome pixels (no screenshot, no Xvfb); `--disable-gpu` keeps canvas on the CPU raster. `canvas_api_spec` has 6 pre-existing failures on the seed (f64 text formatting `10.0` vs `10` in command strings), identical on release/1.0.0 before this change.
 - **Follow-ups:** Draw IR route (needed for Vulkan parity; no canvas Vulkan lane exists), winding rules and multiple subpaths, stroke/joins/caps, gradients, clip, transforms, globalAlpha.
+
+## 2026-12-03 canvas 2D PR 2: stroke, joins, caps, globalAlpha, transforms (Chrome 159 CPU raster)
+
+`CanvasContext2D` now rasterizes `stroke()`/`strokeRect` (fractional lineWidth, lineJoin miter/round/bevel with miterLimit, lineCap butt/round/square), applies `globalAlpha` to fill and stroke, and applies `translate/rotate/scale/setTransform` to path points at build time (fillRect under rotation becomes a polygon fill). No new rasterizer: every stroke piece goes through engine2d's `path_coverage.spl`.
+
+- **Union choice:** the outline is built from convex pieces that only abut (segment quads, the OUTER join wedge, miter quad, half-disc/square cap pieces); per-pixel coverages are summed and clamped to 1. Exact for abutting pieces; slight over-count only at partially covered inner-corner pixels where two segment quads overlap. Chosen over max-per-pixel (max under-counts at every shared cut edge, visible as seams on flattened curves) and over non-zero winding (needs a new scanline rasterizer).
+- **Stroke width under transform:** scaled by sqrt(|det|); exact for rotation/uniform scale, wrong for non-uniform scale (follow-up).
+- **save/restore** now also keeps globalAlpha, lineJoin, lineCap, miterLimit, the matrix and lineWidth (10 stack entries per save; lineWidth was not restored before).
+
+Probe: `test/01_unit/browser/script/canvas_chrome/canvas_stroke_probe.html` (400x40 canvas, 40x40 cells, lineWidth 6.5 = 1.625 css px at x4); spec `canvas_stroke_chrome_spec.spl`. px off = pixels with |alpha diff| > 8 of 1600 (ceilings in the spec = measured):
+
+| cell | before px off (max) | after px off (max) |
+|---|---|---|
+| miter join | 430 (255) | 80 (29) |
+| round join | 423 (255) | 91 (62) |
+| bevel join | 414 (255) | 90 (30) |
+| miter limit 1.2 -> bevel | 414 (255) | 90 (30) |
+| butt cap | 222 (255) | 21 (20) |
+| round cap | 258 (255) | 29 (46) |
+| square cap | 272 (255) | 19 (18) |
+| rotated rect fill | 336 (255) | 44 (26) |
+| globalAlpha 0.5 over fill | 340 (127) | 0 (0) |
+| fractional strokeRect | 613 (255) | 2 (11) |
+
+Wall time of the 10-cell probe render on the seed interpreter: 7.6 s -> 20.7 s (about 1.3 s per stroked cell; strokes cost one coverage pass per piece over its bbox).
+
+- **Residual is Skia, again.** Total stroke area is within 1.3% of Chrome (miter cell 92142 vs 93389 alpha-sum; strokeRect 143335 vs 143410), so geometry is right; the 80-90 px off in the 1.6 px-wide joins are +-8..30 level edge differences from Skia's stroker/AA, worst at round joins and round caps (Chrome's round outline is fatter than the true circle by about 0.15 px at the apex: 102/69 vs 40/40). Fixing it needs Skia's SkStroke offset curves and AA scan converter, not tuning here.
+- **Follow-ups:** Draw IR route (Vulkan parity), winding rules and multiple subpaths, dashes, gradients, clip, non-uniform-scale strokes, Skia AA model.

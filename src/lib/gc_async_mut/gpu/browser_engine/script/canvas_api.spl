@@ -64,6 +64,27 @@ fn _canvas_acos(x: f64) -> f64:
     val s = (1.0 - x * x).sqrt()
     s.atan2(x)
 
+# Pie sector around (cx, cy), radius r, from unit vector (sx, sy) sweeping
+# `angle` radians in the direction `dir` (+1 / -1; -1 with angle pi = half disc).
+fn _canvas_sector(cx: f64, cy: f64, r: f64, sx: f64, sy: f64, dir: f64, angle: f64) -> Engine2dPathPoly:
+    var steps = ((angle * (if r > 1.0: r else: 1.0) / 1.5).ceil()) as i32
+    if steps < 3:
+        steps = 3
+    if steps > 48:
+        steps = 48
+    var xs: [f64] = [cx]
+    var ys: [f64] = [cy]
+    val sweep = if dir < 0.0 and angle == 3.141592653589793: 0.0 - angle else: angle * dir
+    var k = 0
+    while k <= steps:
+        val a = sweep * (k as f64) / (steps as f64)
+        val c = a.cos()
+        val sn = a.sin()
+        xs.push(cx + r * (sx * c - sy * sn))
+        ys.push(cy + r * (sx * sn + sy * c))
+        k = k + 1
+    Engine2dPathPoly(xs: xs, ys: ys)
+
 fn _canvas_clamp_i32(v: i32, lo: i32, hi: i32) -> i32:
     if v < lo:
         return lo
@@ -358,6 +379,12 @@ pub class CanvasContext2D:
     _save_stack: [text]
     _path_xs: [f64]
     _path_ys: [f64]
+    _path_closed: bool
+    global_alpha: f64
+    line_join: text
+    line_cap: text
+    miter_limit: f64
+    _m: [f64]
 
     me fill_rect(x: f64, y: f64, w: f64, h: f64):
         self._commands.push("fillRect {x} {y} {w} {h} {self.fill_color}")
@@ -365,7 +392,7 @@ pub class CanvasContext2D:
 
     me stroke_rect(x: f64, y: f64, w: f64, h: f64):
         self._commands.push("strokeRect {x} {y} {w} {h} {self.stroke_color} {self.line_width}")
-        self._raster_stroke_rect(x, y, w, h, self.stroke_color, self.line_width)
+        self._raster_stroke_rect_aa(x, y, w, h)
 
     me clear_rect(x: f64, y: f64, w: f64, h: f64):
         self._commands.push("clearRect {x} {y} {w} {h}")
@@ -382,12 +409,14 @@ pub class CanvasContext2D:
         self._commands.push("beginPath")
         self._path_xs = []
         self._path_ys = []
+        self._path_closed = false
 
     me move_to(x: f64, y: f64):
         self._commands.push("moveTo {x} {y}")
         # Single-contour: a new subpath replaces the previous one (PR 1 scope).
-        self._path_xs = [x]
-        self._path_ys = [y]
+        self._path_xs = [self._tx(x, y)]
+        self._path_ys = [self._ty(x, y)]
+        self._path_closed = false
 
     me line_to(x: f64, y: f64):
         self._commands.push("lineTo {x} {y}")
@@ -406,21 +435,26 @@ pub class CanvasContext2D:
 
     me bezier_curve_to(cp1x: f64, cp1y: f64, cp2x: f64, cp2y: f64, x: f64, y: f64):
         self._commands.push("bezierCurveTo {cp1x} {cp1y} {cp2x} {cp2y} {x} {y}")
-        self._path_add_bezier(cp1x, cp1y, cp2x, cp2y, x, y)
+        self._path_add_bezier(self._tx(cp1x, cp1y), self._ty(cp1x, cp1y), self._tx(cp2x, cp2y), self._ty(cp2x, cp2y), self._tx(x, y), self._ty(x, y))
 
     me quadratic_curve_to(cpx: f64, cpy: f64, x: f64, y: f64):
         self._commands.push("quadraticCurveTo {cpx} {cpy} {x} {y}")
+        val dcx = self._tx(cpx, cpy)
+        val dcy = self._ty(cpx, cpy)
+        val dx = self._tx(x, y)
+        val dy = self._ty(x, y)
         if self._path_xs.len() == 0:
-            self._path_xs = [cpx]
-            self._path_ys = [cpy]
+            self._path_xs = [dcx]
+            self._path_ys = [dcy]
         val n = self._path_xs.len()
         val x0 = self._path_xs[n - 1]
         val y0 = self._path_ys[n - 1]
         # Exact degree elevation: quadratic == cubic with these controls.
-        self._path_add_bezier(x0 + (cpx - x0) * 2.0 / 3.0, y0 + (cpy - y0) * 2.0 / 3.0, x + (cpx - x) * 2.0 / 3.0, y + (cpy - y) * 2.0 / 3.0, x, y)
+        self._path_add_bezier(x0 + (dcx - x0) * 2.0 / 3.0, y0 + (dcy - y0) * 2.0 / 3.0, dx + (dcx - dx) * 2.0 / 3.0, dy + (dcy - dy) * 2.0 / 3.0, dx, dy)
 
     me close_path():
         self._commands.push("closePath")
+        self._path_closed = true
 
     me fill():
         self._commands.push("fill {self.fill_color}")
@@ -428,6 +462,7 @@ pub class CanvasContext2D:
 
     me stroke():
         self._commands.push("stroke {self.stroke_color} {self.line_width}")
+        self._raster_stroke_path(self._path_xs, self._path_ys, self._path_closed)
 
     me set_fill_style(color: text):
         self.fill_color = color
@@ -438,10 +473,41 @@ pub class CanvasContext2D:
     me set_line_width(width: f64):
         self.line_width = width
 
+    me set_global_alpha(a: f64):
+        if a >= 0.0 and a <= 1.0:
+            self.global_alpha = a
+
+    me set_line_join(j: text):
+        if j == "miter" or j == "round" or j == "bevel":
+            self.line_join = j
+
+    me set_line_cap(c: text):
+        if c == "butt" or c == "round" or c == "square":
+            self.line_cap = c
+
+    me set_miter_limit(m: f64):
+        if m > 0.0:
+            self.miter_limit = m
+
+    me set_transform(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64):
+        self._commands.push("setTransform {a} {b} {c} {d} {e} {f}")
+        self._m = [a, b, c, d, e, f]
+
+    me _tx(x: f64, y: f64) -> f64:
+        self._m[0] * x + self._m[2] * y + self._m[4]
+
+    me _ty(x: f64, y: f64) -> f64:
+        self._m[1] * x + self._m[3] * y + self._m[5]
+
     me set_font(font_desc: text):
         self.font = font_desc
 
     me save():
+        self._save_stack.push("{self._m[0]} {self._m[1]} {self._m[2]} {self._m[3]} {self._m[4]} {self._m[5]}")
+        self._save_stack.push("{self.miter_limit}")
+        self._save_stack.push(self.line_cap)
+        self._save_stack.push(self.line_join)
+        self._save_stack.push("{self.global_alpha}")
         self._save_stack.push(self.fill_color)
         self._save_stack.push(self.stroke_color)
         self._save_stack.push("{self.line_width}")
@@ -450,27 +516,48 @@ pub class CanvasContext2D:
 
     me restore():
         val n = self._save_stack.len()
-        if n < 5:
+        if n < 10:
             return
         self.text_align = self._save_stack[n - 1]
         self.font = self._save_stack[n - 2]
+        self.line_width = self._save_stack[n - 3].to_f64()
         self.stroke_color = self._save_stack[n - 4]
         self.fill_color = self._save_stack[n - 5]
+        self.global_alpha = self._save_stack[n - 6].to_f64()
+        self.line_join = self._save_stack[n - 7]
+        self.line_cap = self._save_stack[n - 8]
+        self.miter_limit = self._save_stack[n - 9].to_f64()
+        val mp = self._save_stack[n - 10].split(" ")
+        self._m = [mp[0].to_f64(), mp[1].to_f64(), mp[2].to_f64(), mp[3].to_f64(), mp[4].to_f64(), mp[5].to_f64()]
         var new_stack: [text] = []
         var i = 0
-        while i < n - 5:
+        while i < n - 10:
             new_stack.push(self._save_stack[i])
             i = i + 1
         self._save_stack = new_stack
 
     me translate(x: f64, y: f64):
         self._commands.push("translate {x} {y}")
+        self._m[4] = self._m[0] * x + self._m[2] * y + self._m[4]
+        self._m[5] = self._m[1] * x + self._m[3] * y + self._m[5]
 
     me rotate(angle: f64):
         self._commands.push("rotate {angle}")
+        val cs = angle.cos()
+        val sn = angle.sin()
+        val a0 = self._m[0]
+        val b0 = self._m[1]
+        self._m[0] = a0 * cs + self._m[2] * sn
+        self._m[1] = b0 * cs + self._m[3] * sn
+        self._m[2] = self._m[2] * cs - a0 * sn
+        self._m[3] = self._m[3] * cs - b0 * sn
 
     me scale(x: f64, y: f64):
         self._commands.push("scale {x} {y}")
+        self._m[0] = self._m[0] * x
+        self._m[1] = self._m[1] * x
+        self._m[2] = self._m[2] * y
+        self._m[3] = self._m[3] * y
 
     me draw_image(src: text, x: f64, y: f64, w: f64, h: f64):
         self._commands.push("drawImage {src} {x} {y} {w} {h}")
@@ -634,6 +721,9 @@ pub class CanvasContext2D:
             py = py + 1
 
     me _path_add_point(x: f64, y: f64):
+        self._path_push_dev(self._tx(x, y), self._ty(x, y))
+
+    me _path_push_dev(x: f64, y: f64):
         if self._path_xs.len() == 0:
             self._path_xs = [x]
             self._path_ys = [y]
@@ -695,7 +785,7 @@ pub class CanvasContext2D:
             val b1 = 3.0 * u * u * t
             val b2 = 3.0 * u * t * t
             val b3 = t * t * t
-            self._path_add_point(b0 * x0 + b1 * c1x + b2 * c2x + b3 * x, b0 * y0 + b1 * c1y + b2 * c2y + b3 * y)
+            self._path_push_dev(b0 * x0 + b1 * c1x + b2 * c2x + b3 * x, b0 * y0 + b1 * c1y + b2 * c2y + b3 * y)
             k = k + 1
 
     # Index of each stored pixel inside [x0,x1) x [y0,y1), -1 where absent.
@@ -723,29 +813,217 @@ pub class CanvasContext2D:
             self._raster_push_pixel(x, y, rgba[0], rgba[1], rgba[2], _canvas_clamp_i32(a, 0, 255) as u8)
 
     # Implicitly closed single contour, exact area coverage from engine2d.
-    me _raster_fill_path(color_css: text):
-        val n = self._path_xs.len()
+    # Colour with globalAlpha folded into its alpha.
+    me _paint_rgba(color_css: text) -> [u8]:
+        val c = _canvas_parse_color(color_css)
+        if self.global_alpha >= 1.0:
+            return c
+        [c[0], c[1], c[2], ((((c[3] as i32) as f64) * self.global_alpha) + 0.5) as i32 as u8]
+
+    # Add one convex piece's pixel coverage into the stroke accumulator.
+    me _stroke_accumulate(cov: [f64], x0: i32, y0: i32, bw: i32, bh: i32, poly: Engine2dPathPoly):
+        val n = poly.xs.len()
         if n < 3:
             return
-        val rgba = _canvas_parse_color(color_css)
-        if (rgba[3] as i32) <= 0:
-            return
-        var min_x = self._path_xs[0]
+        var min_x = poly.xs[0]
         var max_x = min_x
-        var min_y = self._path_ys[0]
+        var min_y = poly.ys[0]
         var max_y = min_y
         var k = 1
         while k < n:
-            val px = self._path_xs[k]
-            val py = self._path_ys[k]
-            if px < min_x:
-                min_x = px
-            if px > max_x:
-                max_x = px
-            if py < min_y:
-                min_y = py
-            if py > max_y:
-                max_y = py
+            if poly.xs[k] < min_x:
+                min_x = poly.xs[k]
+            if poly.xs[k] > max_x:
+                max_x = poly.xs[k]
+            if poly.ys[k] < min_y:
+                min_y = poly.ys[k]
+            if poly.ys[k] > max_y:
+                max_y = poly.ys[k]
+            k = k + 1
+        val px0 = _canvas_clamp_i32(min_x.floor() as i32, x0, x0 + bw)
+        val px1 = _canvas_clamp_i32(max_x.ceil() as i32, x0, x0 + bw)
+        val py0 = _canvas_clamp_i32(min_y.floor() as i32, y0, y0 + bh)
+        val py1 = _canvas_clamp_i32(max_y.ceil() as i32, y0, y0 + bh)
+        var py = py0
+        while py < py1:
+            val band = engine2d_path_row_band(poly, py as i64)
+            var px = px0
+            while px < px1 and band.xs.len() >= 3:
+                val c = engine2d_path_band_pixel_coverage(band, px as i64)
+                if c > 0.0:
+                    val idx = (py - y0) * bw + (px - x0)
+                    cov[idx] = cov[idx] + c
+                px = px + 1
+            py = py + 1
+
+    # Stroke outline as convex pieces (segment quads, join wedges, cap pieces)
+    # that only abut, plus a small overlap at inner joins. Their coverages are
+    # summed and clamped to 1: exact for abutting pieces, a slight over-count
+    # only at partially covered inner-corner pixels. Smaller than non-zero
+    # winding and needs no new rasterizer.
+    me _raster_stroke_path(xs: [f64], ys: [f64], closed: bool):
+        val rgba = self._paint_rgba(self.stroke_color)
+        if (rgba[3] as i32) <= 0 or self.line_width <= 0.0:
+            return
+        val det = self._m[0] * self._m[3] - self._m[1] * self._m[2]
+        val scale = (if det < 0.0: 0.0 - det else: det).sqrt()
+        val hw = self.line_width * scale / 2.0
+        # dedupe consecutive points
+        var px: [f64] = []
+        var py: [f64] = []
+        var i = 0
+        while i < xs.len():
+            val m = px.len()
+            if m == 0 or (xs[i] - px[m - 1]).abs() > 1.0e-9 or (ys[i] - py[m - 1]).abs() > 1.0e-9:
+                px.push(xs[i])
+                py.push(ys[i])
+            i = i + 1
+        var n = px.len()
+        if closed and n > 1 and (px[0] - px[n - 1]).abs() <= 1.0e-9 and (py[0] - py[n - 1]).abs() <= 1.0e-9:
+            px.pop()
+            py.pop()
+            n = n - 1
+        if n < 2:
+            return
+        var pieces: [Engine2dPathPoly] = []
+        val segs = if closed: n else: n - 1
+        var si = 0
+        while si < segs:
+            val j = (si + 1) % n
+            val dx = px[j] - px[si]
+            val dy = py[j] - py[si]
+            val len = (dx * dx + dy * dy).sqrt()
+            val ux = dx / len
+            val uy = dy / len
+            val nx = 0.0 - uy
+            val ny = ux
+            pieces.push(Engine2dPathPoly(
+                xs: [px[si] + nx * hw, px[j] + nx * hw, px[j] - nx * hw, px[si] - nx * hw],
+                ys: [py[si] + ny * hw, py[j] + ny * hw, py[j] - ny * hw, py[si] - ny * hw]))
+            if not closed and si == 0:
+                self._stroke_cap(pieces, px[si], py[si], 0.0 - ux, 0.0 - uy, hw)
+            if not closed and si == segs - 1:
+                self._stroke_cap(pieces, px[j], py[j], ux, uy, hw)
+            # join at the end of this segment
+            val has_join = closed or si < segs - 1
+            if has_join:
+                val k2 = (j + 1) % n
+                val ex = px[k2] - px[j]
+                val ey = py[k2] - py[j]
+                val elen = (ex * ex + ey * ey).sqrt()
+                self._stroke_join(pieces, px[j], py[j], ux, uy, ex / elen, ey / elen, hw)
+            si = si + 1
+        # accumulator bbox
+        var min_x = pieces[0].xs[0]
+        var max_x = min_x
+        var min_y = pieces[0].ys[0]
+        var max_y = min_y
+        for pc in pieces:
+            for v in pc.xs:
+                if v < min_x:
+                    min_x = v
+                if v > max_x:
+                    max_x = v
+            for v in pc.ys:
+                if v < min_y:
+                    min_y = v
+                if v > max_y:
+                    max_y = v
+        val bx0 = _canvas_clamp_i32(min_x.floor() as i32, 0, self.width)
+        val by0 = _canvas_clamp_i32(min_y.floor() as i32, 0, self.height)
+        val bx1 = _canvas_clamp_i32(max_x.ceil() as i32, 0, self.width)
+        val by1 = _canvas_clamp_i32(max_y.ceil() as i32, 0, self.height)
+        if bx1 <= bx0 or by1 <= by0:
+            return
+        val bw = bx1 - bx0
+        val bh = by1 - by0
+        var cov: [f64] = [0.0; bw * bh]
+        for pc in pieces:
+            self._stroke_accumulate(cov, bx0, by0, bw, bh, pc)
+        val map = self._raster_index_bbox(bx0, by0, bx1, by1)
+        var yy = 0
+        while yy < bh:
+            var xx = 0
+            while xx < bw:
+                var c = cov[yy * bw + xx]
+                if c > 0.0:
+                    if c > 1.0:
+                        c = 1.0
+                    self._raster_blend_px(map, bx0, by0, bw, bx0 + xx, by0 + yy, rgba, c)
+                xx = xx + 1
+            yy = yy + 1
+
+    # Cap piece at an endpoint; (dx, dy) is the unit direction pointing out of the line.
+    me _stroke_cap(pieces: [Engine2dPathPoly], x: f64, y: f64, dx: f64, dy: f64, hw: f64):
+        val nx = 0.0 - dy
+        val ny = dx
+        if self.line_cap == "square":
+            pieces.push(Engine2dPathPoly(
+                xs: [x + nx * hw, x + nx * hw + dx * hw, x - nx * hw + dx * hw, x - nx * hw],
+                ys: [y + ny * hw, y + ny * hw + dy * hw, y - ny * hw + dy * hw, y - ny * hw]))
+        elif self.line_cap == "round":
+            pieces.push(_canvas_sector(x, y, hw, nx, ny, -1.0, 3.141592653589793))
+
+    # Outer-side join wedge at vertex (x, y) between unit directions u1 -> u2.
+    me _stroke_join(pieces: [Engine2dPathPoly], x: f64, y: f64, u1x: f64, u1y: f64, u2x: f64, u2y: f64, hw: f64):
+        val cross = u1x * u2y - u1y * u2x
+        val dot = u1x * u2x + u1y * u2y
+        if cross.abs() < 1.0e-9 and dot > 0.0:
+            return
+        val sgn = if cross > 0.0: -1.0 else: 1.0
+        val n1x = (0.0 - u1y) * sgn
+        val n1y = u1x * sgn
+        val n2x = (0.0 - u2y) * sgn
+        val n2y = u2x * sgn
+        val ax = x + n1x * hw
+        val ay = y + n1y * hw
+        val bx = x + n2x * hw
+        val by = y + n2y * hw
+        if self.line_join == "round":
+            var turn = _canvas_acos(dot)
+            if cross.abs() < 1.0e-9:
+                turn = 3.141592653589793
+            # sweep from n1 toward n2: sign of the rotation is the sign of cross (n rotates with u)
+            val dir = if cross > 0.0: 1.0 else: -1.0
+            pieces.push(_canvas_sector(x, y, hw, n1x, n1y, dir, turn))
+            return
+        if self.line_join == "miter" and cross.abs() >= 1.0e-9:
+            val ratio = 1.0 / (((1.0 + dot) / 2.0).sqrt())
+            if ratio <= self.miter_limit:
+                val k = hw / (1.0 + dot)
+                val tx = x + (n1x + n2x) * k
+                val ty = y + (n1y + n2y) * k
+                pieces.push(Engine2dPathPoly(xs: [x, ax, tx, bx], ys: [y, ay, ty, by]))
+                return
+        pieces.push(Engine2dPathPoly(xs: [x, ax, bx], ys: [y, ay, by]))
+
+    # Stroke of a rect: a closed 4-vertex path in device space.
+    me _raster_stroke_rect_aa(x: f64, y: f64, w: f64, h: f64):
+        if w == 0.0 and h == 0.0:
+            return
+        val xs = [self._tx(x, y), self._tx(x + w, y), self._tx(x + w, y + h), self._tx(x, y + h)]
+        val ys = [self._ty(x, y), self._ty(x + w, y), self._ty(x + w, y + h), self._ty(x, y + h)]
+        self._raster_stroke_path(xs, ys, true)
+
+    # Fill one polygon (device space) with exact area coverage.
+    me _raster_fill_poly(pxs: [f64], pys: [f64], rgba: [u8]):
+        val n = pxs.len()
+        if n < 3 or (rgba[3] as i32) <= 0:
+            return
+        var min_x = pxs[0]
+        var max_x = min_x
+        var min_y = pys[0]
+        var max_y = min_y
+        var k = 1
+        while k < n:
+            if pxs[k] < min_x:
+                min_x = pxs[k]
+            if pxs[k] > max_x:
+                max_x = pxs[k]
+            if pys[k] < min_y:
+                min_y = pys[k]
+            if pys[k] > max_y:
+                max_y = pys[k]
             k = k + 1
         val x0 = _canvas_clamp_i32(min_x.floor() as i32, 0, self.width)
         val y0 = _canvas_clamp_i32(min_y.floor() as i32, 0, self.height)
@@ -753,7 +1031,7 @@ pub class CanvasContext2D:
         val y1 = _canvas_clamp_i32(max_y.ceil() as i32, 0, self.height)
         if x1 <= x0 or y1 <= y0:
             return
-        val poly = Engine2dPathPoly(xs: self._path_xs, ys: self._path_ys)
+        val poly = Engine2dPathPoly(xs: pxs, ys: pys)
         val map = self._raster_index_bbox(x0, y0, x1, y1)
         val bw = x1 - x0
         var py = y0
@@ -767,17 +1045,29 @@ pub class CanvasContext2D:
                 px = px + 1
             py = py + 1
 
+    me _raster_fill_path(color_css: text):
+        self._raster_fill_poly(self._path_xs, self._path_ys, self._paint_rgba(color_css))
+
     # Fractional fillRect: exact edge coverage (overlap_x * overlap_y); the
     # fully covered interior keeps the solid-span path. Whole-pixel rects are
     # byte-identical to the previous integer path.
     me _raster_fill_rect_aa(x: f64, y: f64, w: f64, h: f64, color_css: text):
-        val rgba = _canvas_parse_color(color_css)
+        val rgba = self._paint_rgba(color_css)
         if (rgba[3] as i32) <= 0:
             return
         var fx = x
         var fy = y
         var fw = w
         var fh = h
+        if self._m[1] != 0.0 or self._m[2] != 0.0:
+            self._raster_fill_poly(
+                [self._tx(x, y), self._tx(x + w, y), self._tx(x + w, y + h), self._tx(x, y + h)],
+                [self._ty(x, y), self._ty(x + w, y), self._ty(x + w, y + h), self._ty(x, y + h)], rgba)
+            return
+        fx = self._tx(x, y)
+        fy = self._ty(x, y)
+        fw = w * self._m[0]
+        fh = h * self._m[3]
         if fw < 0.0:
             fx = fx + fw
             fw = 0.0 - fw
@@ -1316,7 +1606,13 @@ pub fn canvas_create(w: i32, h: i32) -> CanvasContext2D:
         _commands: [],
         _save_stack: [],
         _path_xs: [],
-        _path_ys: []
+        _path_ys: [],
+        _path_closed: false,
+        global_alpha: 1.0,
+        line_join: "miter",
+        line_cap: "butt",
+        miter_limit: 10.0,
+        _m: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
     )
 
 pub fn canvas_get_context_kind(kind: text) -> text:
