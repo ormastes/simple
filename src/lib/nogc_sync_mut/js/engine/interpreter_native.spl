@@ -4283,23 +4283,26 @@ impl JsInterpreter:
             length = f64_to_i64(to_number(arg_vals[0]))
         if length < 0:
             length = 0
+        self.has_buffer_views = true
+        val proto_id = _get_obj_id(self._native_array_buffer_prototype())
         val obj_id = self.create_object()
-        self.set_object_property(obj_id, "__simple_array_buffer", JsValue.Boolean(v: true))
-        self.set_object_property(obj_id, "byteLength", JsValue.Number(v: length.to_f64()))
-        var i = 0
-        while i < length:
-            self.set_object_property(obj_id, "{i}", JsValue.Number(v: 0.0))
-            i = i + 1
-        self._define_method_on(obj_id, "slice", NATIVE_ARRAY_BUFFER_SLICE)
+        self.object_store.sync_prop_slots()
+        self.object_store.append_slot(obj_id, "__simple_array_buffer", JsValue.Boolean(v: true))
+        self.object_store.append_slot(obj_id, "byteLength", JsValue.Number(v: length.to_f64()))
+        if proto_id >= 0:
+            self.object_store.append_hidden_slot(obj_id, "__proto__", JsValue.Object(id: proto_id))
+        self.object_store.sync_prop_slots()
         JsValue.Object(id: obj_id)
 
     me _native_array_buffer_prototype() -> JsValue:
         if self.array_buffer_proto_id >= 0:
             return JsValue.Object(id: self.array_buffer_proto_id)
+        val ctor_value = match self.lookup_global_value("ArrayBuffer"):
+            Some(v): v
+            None: self._lazy_native_global("ArrayBuffer", NATIVE_ARRAY_BUFFER_CONSTRUCTOR)
         val obj_id = self.create_object()
         self.array_buffer_proto_id = obj_id
-        if val Some(ctor_value) = self.lookup_global_value("ArrayBuffer"):
-            self.set_object_property(obj_id, "constructor", ctor_value)
+        self.set_object_property(obj_id, "constructor", ctor_value)
         self._define_method_on(obj_id, "slice", NATIVE_ARRAY_BUFFER_SLICE)
         JsValue.Object(id: obj_id)
 
@@ -4337,7 +4340,11 @@ impl JsInterpreter:
         var dst_i = 0
         while src_i < end:
             val copied_byte = self.get_object_property(src_id, src_i.to_text())
-            self.set_object_property(dst_id, dst_i.to_text(), copied_byte)
+            match copied_byte:
+                JsValue.Undefined:
+                    pass_dn
+                _:
+                    self.set_object_property(dst_id, dst_i.to_text(), copied_byte)
             src_i = src_i + 1
             dst_i = dst_i + 1
         dst
@@ -4408,76 +4415,52 @@ impl JsInterpreter:
         self.set_object_property(obj_id, "byteLength", JsValue.Number(v: length.to_f64()))
         self.set_object_property(obj_id, "byteOffset", JsValue.Number(v: byte_offset.to_f64()))
         self.set_object_property(obj_id, "BYTES_PER_ELEMENT", JsValue.Number(v: 1.0))
-        self._define_method_on(obj_id, "set", NATIVE_UINT8_ARRAY_SET)
-        self._define_method_on(obj_id, "subarray", NATIVE_UINT8_ARRAY_SUBARRAY)
-        self._define_method_on(obj_id, "slice", NATIVE_UINT8_ARRAY_SLICE)
-        self._define_method_on(obj_id, "fill", NATIVE_UINT8_ARRAY_FILL)
-        self._define_method_on(obj_id, "includes", NATIVE_UINT8_ARRAY_INCLUDES)
-        self._define_method_on(obj_id, "indexOf", NATIVE_UINT8_ARRAY_INDEX_OF)
-        self._define_method_on(obj_id, "join", NATIVE_UINT8_ARRAY_JOIN)
-        self._define_method_on(obj_id, "reverse", NATIVE_UINT8_ARRAY_REVERSE)
-        self._define_method_on(obj_id, "toReversed", NATIVE_UINT8_ARRAY_TO_REVERSED)
-        self._define_method_on(obj_id, "toSorted", NATIVE_UINT8_ARRAY_TO_SORTED)
-        self._define_method_on(obj_id, "with", NATIVE_UINT8_ARRAY_WITH)
-        self._define_method_on(obj_id, "lastIndexOf", NATIVE_UINT8_ARRAY_LAST_INDEX_OF)
-        self._define_method_on(obj_id, "toString", NATIVE_UINT8_ARRAY_TO_STRING)
-        self._define_method_on(obj_id, "toLocaleString", NATIVE_UINT8_ARRAY_TO_LOCALE_STRING)
-        self._define_method_on(obj_id, "at", NATIVE_UINT8_ARRAY_AT)
-        self._define_method_on(obj_id, "copyWithin", NATIVE_UINT8_ARRAY_COPY_WITHIN)
-        self._define_method_on(obj_id, "keys", NATIVE_UINT8_ARRAY_KEYS)
-        self._define_method_on(obj_id, "values", NATIVE_UINT8_ARRAY_VALUES)
-        self._define_method_on(obj_id, "entries", NATIVE_UINT8_ARRAY_ENTRIES)
-        self._define_method_on(obj_id, "Symbol.iterator", NATIVE_UINT8_ARRAY_VALUES)
+        val u8_proto_id = _get_obj_id(self._native_uint8_array_prototype())
+        if u8_proto_id >= 0:
+            self._link_proto_hidden(obj_id, u8_proto_id)
         JsValue.Object(id: obj_id)
 
     me _native_uint8_array_from_bytes(bytes: [u8]) -> JsValue:
+        self.has_buffer_views = true
+        val n = bytes.len()
+        val u8_proto_id = _get_obj_id(self._native_uint8_array_prototype())
+        val ab_proto_id = _get_obj_id(self._native_array_buffer_prototype())
+        val buffer_id = self.create_object()
         val obj_id = self.create_object()
-        self.set_object_property(obj_id, "__simple_typed_array", JsValue.Boolean(v: true))
-        self.set_object_property(obj_id, "__simple_typed_array_kind", JsValue.String(v: "Uint8Array"))
-        val buffer = self._native_array_buffer([JsValue.Number(v: bytes.len().to_f64())])
-        val buffer_id = _get_obj_id(buffer)
-        self.set_object_property(obj_id, "buffer", buffer)
-        self.set_object_property(obj_id, "__simple_typed_array_buffer", JsValue.Number(v: _get_obj_id(buffer).to_f64()))
+        self.object_store.sync_prop_slots()
+        self.object_store.append_slot(buffer_id, "__simple_array_buffer", JsValue.Boolean(v: true))
+        self.object_store.append_slot(buffer_id, "byteLength", JsValue.Number(v: n.to_f64()))
+        if ab_proto_id >= 0:
+            self.object_store.append_hidden_slot(buffer_id, "__proto__", JsValue.Object(id: ab_proto_id))
+        self.object_store.append_slot(obj_id, "__simple_typed_array", JsValue.Boolean(v: true))
+        self.object_store.append_slot(obj_id, "__simple_typed_array_kind", JsValue.String(v: "Uint8Array"))
+        self.object_store.append_slot(obj_id, "buffer", JsValue.Object(id: buffer_id))
+        self.object_store.append_slot(obj_id, "__simple_typed_array_buffer", JsValue.Number(v: buffer_id.to_f64()))
         var i = 0
-        while i < bytes.len():
+        while i < n:
+            val key_s = "{i}"
             val byte_value = JsValue.Number(v: (bytes[i] as i64).to_f64())
-            self.set_object_property(obj_id, "{i}", byte_value)
-            if buffer_id >= 0:
-                self.set_object_property(buffer_id, i.to_text(), byte_value)
+            self.object_store.append_slot(buffer_id, key_s, byte_value)
+            self.object_store.append_slot(obj_id, key_s, byte_value)
             i = i + 1
-        self.set_object_property(obj_id, "length", JsValue.Number(v: bytes.len().to_f64()))
-        self.set_object_property(obj_id, "byteLength", JsValue.Number(v: bytes.len().to_f64()))
-        self.set_object_property(obj_id, "byteOffset", JsValue.Number(v: 0.0))
-        self.set_object_property(obj_id, "BYTES_PER_ELEMENT", JsValue.Number(v: 1.0))
-        self._define_method_on(obj_id, "set", NATIVE_UINT8_ARRAY_SET)
-        self._define_method_on(obj_id, "subarray", NATIVE_UINT8_ARRAY_SUBARRAY)
-        self._define_method_on(obj_id, "slice", NATIVE_UINT8_ARRAY_SLICE)
-        self._define_method_on(obj_id, "fill", NATIVE_UINT8_ARRAY_FILL)
-        self._define_method_on(obj_id, "includes", NATIVE_UINT8_ARRAY_INCLUDES)
-        self._define_method_on(obj_id, "indexOf", NATIVE_UINT8_ARRAY_INDEX_OF)
-        self._define_method_on(obj_id, "join", NATIVE_UINT8_ARRAY_JOIN)
-        self._define_method_on(obj_id, "reverse", NATIVE_UINT8_ARRAY_REVERSE)
-        self._define_method_on(obj_id, "toReversed", NATIVE_UINT8_ARRAY_TO_REVERSED)
-        self._define_method_on(obj_id, "toSorted", NATIVE_UINT8_ARRAY_TO_SORTED)
-        self._define_method_on(obj_id, "with", NATIVE_UINT8_ARRAY_WITH)
-        self._define_method_on(obj_id, "lastIndexOf", NATIVE_UINT8_ARRAY_LAST_INDEX_OF)
-        self._define_method_on(obj_id, "toString", NATIVE_UINT8_ARRAY_TO_STRING)
-        self._define_method_on(obj_id, "toLocaleString", NATIVE_UINT8_ARRAY_TO_LOCALE_STRING)
-        self._define_method_on(obj_id, "at", NATIVE_UINT8_ARRAY_AT)
-        self._define_method_on(obj_id, "copyWithin", NATIVE_UINT8_ARRAY_COPY_WITHIN)
-        self._define_method_on(obj_id, "keys", NATIVE_UINT8_ARRAY_KEYS)
-        self._define_method_on(obj_id, "values", NATIVE_UINT8_ARRAY_VALUES)
-        self._define_method_on(obj_id, "entries", NATIVE_UINT8_ARRAY_ENTRIES)
-        self._define_method_on(obj_id, "Symbol.iterator", NATIVE_UINT8_ARRAY_VALUES)
+        self.object_store.append_slot(obj_id, "length", JsValue.Number(v: n.to_f64()))
+        self.object_store.append_slot(obj_id, "byteLength", JsValue.Number(v: n.to_f64()))
+        self.object_store.append_slot(obj_id, "byteOffset", JsValue.Number(v: 0.0))
+        self.object_store.append_slot(obj_id, "BYTES_PER_ELEMENT", JsValue.Number(v: 1.0))
+        if u8_proto_id >= 0:
+            self.object_store.append_hidden_slot(obj_id, "__proto__", JsValue.Object(id: u8_proto_id))
+        self.object_store.sync_prop_slots()
         JsValue.Object(id: obj_id)
 
     me _native_uint8_array_prototype() -> JsValue:
         if self.uint8_array_proto_id >= 0:
             return JsValue.Object(id: self.uint8_array_proto_id)
+        val ctor_value = match self.lookup_global_value("Uint8Array"):
+            Some(v): v
+            None: self._lazy_native_global("Uint8Array", NATIVE_UINT8_ARRAY_CONSTRUCTOR)
         val obj_id = self.create_object()
         self.uint8_array_proto_id = obj_id
-        if val Some(ctor_value) = self.lookup_global_value("Uint8Array"):
-            self.set_object_property(obj_id, "constructor", ctor_value)
+        self.set_object_property(obj_id, "constructor", ctor_value)
         self.set_object_property(obj_id, "BYTES_PER_ELEMENT", JsValue.Number(v: 1.0))
         self._define_method_on(obj_id, "set", NATIVE_UINT8_ARRAY_SET)
         self._define_method_on(obj_id, "subarray", NATIVE_UINT8_ARRAY_SUBARRAY)
@@ -5114,12 +5097,29 @@ impl JsInterpreter:
             i = i + 1
         JsValue.Undefined
 
-    me _native_text_encoder(arg_vals: [JsValue]) -> JsValue:
+    me _native_text_encoder_prototype() -> JsValue:
+        if self.text_encoder_proto_id >= 0:
+            return JsValue.Object(id: self.text_encoder_proto_id)
+        val ctor_value = match self.lookup_global_value("TextEncoder"):
+            Some(v): v
+            None: self._lazy_native_global("TextEncoder", NATIVE_TEXT_ENCODER_CONSTRUCTOR)
         val obj_id = self.create_object()
-        self.set_object_property(obj_id, "encoding", JsValue.String(v: "utf-8"))
-        self.set_object_property(obj_id, "__simple_text_encoder", JsValue.Boolean(v: true))
+        self.text_encoder_proto_id = obj_id
+        self.object_store.append_hidden_slot(obj_id, "constructor", ctor_value)
         self._define_method_on(obj_id, "encode", NATIVE_TEXT_ENCODER_ENCODE)
         self._define_method_on(obj_id, "encodeInto", NATIVE_TEXT_ENCODER_ENCODE_INTO)
+        self.object_store.sync_prop_slots()
+        JsValue.Object(id: obj_id)
+
+    me _native_text_encoder(arg_vals: [JsValue]) -> JsValue:
+        val proto_id = _get_obj_id(self._native_text_encoder_prototype())
+        val obj_id = self.create_object()
+        self.object_store.sync_prop_slots()
+        self.object_store.append_slot(obj_id, "encoding", JsValue.String(v: "utf-8"))
+        self.object_store.append_hidden_slot(obj_id, "__simple_text_encoder", JsValue.Boolean(v: true))
+        if proto_id >= 0:
+            self.object_store.append_hidden_slot(obj_id, "__proto__", JsValue.Object(id: proto_id))
+        self.object_store.sync_prop_slots()
         JsValue.Object(id: obj_id)
 
     # RegExp objects are plain objects tagged `__simple_regexp` (same scheme as
@@ -5225,6 +5225,19 @@ impl JsInterpreter:
         self.set_object_property(result_id, "written", JsValue.Number(v: written.to_f64()))
         JsValue.Object(id: result_id)
 
+    me _native_text_decoder_prototype() -> JsValue:
+        if self.text_decoder_proto_id >= 0:
+            return JsValue.Object(id: self.text_decoder_proto_id)
+        val ctor_value = match self.lookup_global_value("TextDecoder"):
+            Some(v): v
+            None: self._lazy_native_global("TextDecoder", NATIVE_TEXT_DECODER_CONSTRUCTOR)
+        val obj_id = self.create_object()
+        self.text_decoder_proto_id = obj_id
+        self.object_store.append_hidden_slot(obj_id, "constructor", ctor_value)
+        self._define_method_on(obj_id, "decode", NATIVE_TEXT_DECODER_DECODE)
+        self.object_store.sync_prop_slots()
+        JsValue.Object(id: obj_id)
+
     me _native_text_decoder(arg_vals: [JsValue]) -> JsValue:
         val encoding = "utf-8"
         var fatal = false
@@ -5244,12 +5257,16 @@ impl JsInterpreter:
             if options_id >= 0:
                 fatal = to_boolean(self.get_object_property(options_id, "fatal"))
                 ignore_bom = to_boolean(self.get_object_property(options_id, "ignoreBOM"))
+        val proto_id = _get_obj_id(self._native_text_decoder_prototype())
         val obj_id = self.create_object()
-        self.set_object_property(obj_id, "encoding", JsValue.String(v: encoding))
-        self.set_object_property(obj_id, "fatal", JsValue.Boolean(v: fatal))
-        self.set_object_property(obj_id, "ignoreBOM", JsValue.Boolean(v: ignore_bom))
-        self.set_object_property(obj_id, "__simple_text_decoder", JsValue.Boolean(v: true))
-        self._define_method_on(obj_id, "decode", NATIVE_TEXT_DECODER_DECODE)
+        self.object_store.sync_prop_slots()
+        self.object_store.append_slot(obj_id, "encoding", JsValue.String(v: encoding))
+        self.object_store.append_slot(obj_id, "fatal", JsValue.Boolean(v: fatal))
+        self.object_store.append_slot(obj_id, "ignoreBOM", JsValue.Boolean(v: ignore_bom))
+        self.object_store.append_hidden_slot(obj_id, "__simple_text_decoder", JsValue.Boolean(v: true))
+        if proto_id >= 0:
+            self.object_store.append_hidden_slot(obj_id, "__proto__", JsValue.Object(id: proto_id))
+        self.object_store.sync_prop_slots()
         JsValue.Object(id: obj_id)
 
     me _native_text_decoder_decode(this_val: JsValue, arg_vals: [JsValue]) -> JsValue:

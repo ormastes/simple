@@ -226,6 +226,10 @@ impl JsInterpreter:
         f
 
     me _co_push(f: JsCoFrame):
+        if f.env >= 0:
+            self.env_stack.mark_captured(f.env)
+        if f.env2 >= 0:
+            self.env_stack.mark_captured(f.env2)
         self.co_suspend_frames.push(f)
 
     # ---- leaf memo --------------------------------------------------------
@@ -425,6 +429,8 @@ impl JsInterpreter:
                 val sig = self._co_list(stmts, block_env)
                 if sig == SIG_SUSPEND:
                     self._co_push(JsCoFrame.at(0, block_env))
+                elif block_env != env:
+                    self._release_call_frames(block_env)
                 return sig
             JsStatement.If(cond, then_body, else_body):
                 return self._co_if(cond, then_body, else_body, env)
@@ -472,6 +478,8 @@ impl JsInterpreter:
         val sig = self._co_list(body, branch_env)
         if sig == SIG_SUSPEND:
             self._co_push(JsCoFrame.at(phase, branch_env))
+        elif branch_env != env:
+            self._release_call_frames(branch_env)
         sig
 
     # One loop pass: charge the step budget, so a loop that never suspends
@@ -501,7 +509,7 @@ impl JsInterpreter:
     me _co_while(cond: JsExpression, body: [JsStatement], env: i64) -> i64:
         val needs_loop_env = _co_has_lexical(body)
         var phase = 0
-        var loop_env = if needs_loop_env: self.env_stack.create_block_env(env) else: env
+        var loop_env = env
         if self._co_resuming():
             val f = self._co_take_frame()
             phase = f.index
@@ -522,6 +530,9 @@ impl JsInterpreter:
             if sig == SIG_SUSPEND:
                 self._co_push(JsCoFrame.at(1, loop_env))
                 return sig
+            if loop_env != env:
+                self._release_call_frames(loop_env)
+                loop_env = env
             if sig == SIG_ERROR:
                 return sig
             if self._co_loop_body_done() == 1:
@@ -568,8 +579,12 @@ impl JsInterpreter:
                         self._co_push(JsCoFrame.at(1, for_env))
                         return sig
                     if self._co_stop(sig):
+                        if for_env != env:
+                            self._release_call_frames(for_env)
                         return sig
                     if not is_truthy(self.co_leaf_value):
+                        if for_env != env:
+                            self._release_call_frames(for_env)
                         return SIG_OK
                 iter_env = if needs_iter_env: self.env_stack.create_block_env(for_env) else: for_env
                 phase = 2
@@ -580,9 +595,16 @@ impl JsInterpreter:
                     f.env2 = iter_env
                     self._co_push(f)
                     return sig
+                if iter_env != for_env and iter_env != env:
+                    self._release_call_frames(iter_env)
+                    iter_env = for_env
                 if sig == SIG_ERROR:
+                    if for_env != env:
+                        self._release_call_frames(for_env)
                     return sig
                 if self._co_loop_body_done() == 1:
+                    if for_env != env:
+                        self._release_call_frames(for_env)
                     return SIG_OK
                 phase = 3
             if phase == 3:
@@ -592,8 +614,12 @@ impl JsInterpreter:
                         self._co_push(JsCoFrame.at(3, for_env))
                         return sig
                     if self._co_stop(sig):
+                        if for_env != env:
+                            self._release_call_frames(for_env)
                         return sig
                 phase = 1
+        if for_env != env:
+            self._release_call_frames(for_env)
         return SIG_ERROR
 
     # for-of and for-await-of. A sync for-of over an array iterates by index;
@@ -715,16 +741,30 @@ impl JsInterpreter:
             if sig == SIG_SUSPEND:
                 self._co_push(self._co_for_of_frame(2, holder_env, body_env, index, array_id))
                 return sig
+            if body_env != holder_env and body_env != env:
+                self._release_call_frames(body_env)
+                body_env = holder_env
             if sig == SIG_ERROR:
+                if holder_env != env:
+                    self._release_call_frames(holder_env)
                 return sig
             if self._co_loop_body_done() == 1:
                 if array_id >= 0:
+                    if holder_env != env:
+                        self._release_call_frames(holder_env)
                     return SIG_OK
                 if not is_await:
                     self._co_iterator_close(self.env_stack.get_var(holder_env, CO_ITER_VAR) ?? JsValue.Undefined)
+                    if holder_env != env:
+                        self._release_call_frames(holder_env)
                     return SIG_OK
-                return self._co_for_await_close(holder_env, JsCoFrame.at(-1, holder_env))
+                val close_sig = self._co_for_await_close(holder_env, JsCoFrame.at(-1, holder_env))
+                if close_sig != SIG_SUSPEND and holder_env != env:
+                    self._release_call_frames(holder_env)
+                return close_sig
             phase = 1
+        if holder_env != env:
+            self._release_call_frames(holder_env)
         return SIG_ERROR
 
     # AsyncIteratorClose on an early exit from for-await: call `return()` and
@@ -840,6 +880,8 @@ impl JsInterpreter:
             if sig == SIG_SUSPEND:
                 self._co_push(JsCoFrame.at(0, try_env))
                 return sig
+            if try_env != env:
+                self._release_call_frames(try_env)
             if sig == SIG_ERROR:
                 return sig
             phase = 1
@@ -858,6 +900,8 @@ impl JsInterpreter:
                 if sig == SIG_SUSPEND:
                     self._co_push(JsCoFrame.at(1, catch_env))
                     return sig
+                if catch_env != env:
+                    self._release_call_frames(catch_env)
                 if sig == SIG_ERROR:
                     return sig
             phase_env = -1
@@ -898,6 +942,8 @@ impl JsInterpreter:
             f.value2 = p_return_value
             self._co_push(f)
             return sig
+        if finally_env != env:
+            self._release_call_frames(finally_env)
         if sig == SIG_ERROR:
             return sig
         if not (self.control_return or self.control_break or self.control_continue or self.control_thrown):
@@ -1014,11 +1060,17 @@ impl JsInterpreter:
             self.env_stack.define_var(iter_env, binding, self.get_object_property(step_id, "value"))
             var bi = 0
             while bi < body.len():
-                result = self.exec_statement(body[bi], iter_env)?
+                val stmt_res = self.exec_statement(body[bi], iter_env)
+                match stmt_res:
+                    Ok(v): result = v
+                    Err(e):
+                        self._release_call_frames(iter_env)
+                        return Err(e)
                 if self.control_return or self.control_thrown or self.control_break or self.control_continue:
                     bi = body.len()
                 else:
                     bi = bi + 1
+            self._release_call_frames(iter_env)
             if self._co_loop_body_done() == 1:
                 self._co_iterator_close(iter)
                 return Ok(result)
@@ -1184,6 +1236,7 @@ impl JsInterpreter:
     # Called where a function body would run: start a coroutine instead and
     # return what the call evaluates to (a promise or a generator object).
     me _co_start(kind: i64, fn_id: i64, env: i64, this_val: JsValue) -> JsValue:
+        self.env_stack.mark_captured(env)
         val js_fn = self.functions[fn_id]
         var co = JsCoroutine.create(kind, js_fn.name, js_fn.body, env, this_val)
         var co_id = self.coroutines.len()

@@ -119,10 +119,17 @@ impl JsInterpreter:
                 var idx = 0
                 val slen = stmts.len()
                 while idx < slen:
-                    result = self.exec_statement(stmts[idx], block_env)?
+                    val stmt_step = self.exec_statement(stmts[idx], block_env)
+                    if stmt_step.is_err():
+                        if block_env != env:
+                            self._release_call_frames(block_env)
+                        return self._nest_out(stmt_step, 2)
+                    result = stmt_step?
                     if self.control_return or self.control_break or self.control_continue or self.control_thrown:
                         break
                     idx = idx + 1
+                if block_env != env:
+                    self._release_call_frames(block_env)
                 return self._nest_out(Ok(result), 2)
             JsStatement.FnDecl(name, params, body):
                 return self._nest_out(self.exec_function_decl(name, params, body, env), 2)
@@ -335,7 +342,12 @@ impl JsInterpreter:
             val loop_env = if needs_loop_env: self.env_stack.create_block_env(env) else: env
             var bi = 0
             while bi < body.len():
-                result = self.exec_statement(body[bi], loop_env)?
+                val step = self.exec_statement(body[bi], loop_env)
+                if step.is_err():
+                    if loop_env != env:
+                        self._release_call_frames(loop_env)
+                    return step
+                result = step?
                 if self.control_return or self.control_thrown:
                     should_exit = true
                     break
@@ -352,6 +364,8 @@ impl JsInterpreter:
                     self.break_label = ""
                     break
                 bi = bi + 1
+            if loop_env != env:
+                self._release_call_frames(loop_env)
             if should_exit:
                 break
             val cond_val = self.eval_expression(cond, env)?
@@ -367,20 +381,34 @@ impl JsInterpreter:
             var i = 0
             val len = then_body.len()
             while i < len:
-                result = self.exec_statement(then_body[i], then_env)?
+                val step = self.exec_statement(then_body[i], then_env)
+                if step.is_err():
+                    if then_env != env:
+                        self._release_call_frames(then_env)
+                    return step
+                result = step?
                 if self.control_return or self.control_thrown or self.control_break or self.control_continue:
                     break
                 i = i + 1
+            if then_env != env:
+                self._release_call_frames(then_env)
         else:
             if else_body.len() > 0:
                 val else_env = if _stmts_have_lexical_decl(else_body): self.env_stack.create_block_env(env) else: env
                 var i = 0
                 val len = else_body.len()
                 while i < len:
-                    result = self.exec_statement(else_body[i], else_env)?
+                    val step = self.exec_statement(else_body[i], else_env)
+                    if step.is_err():
+                        if else_env != env:
+                            self._release_call_frames(else_env)
+                        return step
+                    result = step?
                     if self.control_return or self.control_thrown or self.control_break or self.control_continue:
                         break
                     i = i + 1
+                if else_env != env:
+                    self._release_call_frames(else_env)
         Ok(result)
 
     # While loop
@@ -398,7 +426,12 @@ impl JsInterpreter:
             var i = 0
             val len = body.len()
             while i < len:
-                result = self.exec_statement(body[i], loop_env)?
+                val step = self.exec_statement(body[i], loop_env)
+                if step.is_err():
+                    if loop_env != env:
+                        self._release_call_frames(loop_env)
+                    return step
+                result = step?
                 if self.control_return or self.control_thrown:
                     should_exit = true
                     break
@@ -415,6 +448,8 @@ impl JsInterpreter:
                     self.break_label = ""
                     break
                 i = i + 1
+            if loop_env != env:
+                self._release_call_frames(loop_env)
             if should_exit:
                 break
         Ok(result)
@@ -438,14 +473,26 @@ impl JsInterpreter:
         var result = JsValue.Undefined
         var should_exit = false
         while true:
-            val cond_val = self.eval_expression(cond, for_env)?
+            val cond_step = self.eval_expression(cond, for_env)
+            if cond_step.is_err():
+                if for_env != env:
+                    self._release_call_frames(for_env)
+                return cond_step
+            val cond_val = cond_step?
             if not is_truthy(cond_val):
                 break
             val iter_env = if needs_iter_env: self.env_stack.create_block_env(for_env) else: for_env
             var i = 0
             val len = body.len()
             while i < len:
-                result = self.exec_statement(body[i], iter_env)?
+                val step = self.exec_statement(body[i], iter_env)
+                if step.is_err():
+                    if iter_env != for_env:
+                        self._release_call_frames(iter_env)
+                    if for_env != env:
+                        self._release_call_frames(for_env)
+                    return step
+                result = step?
                 if self.control_return or self.control_thrown:
                     should_exit = true
                     break
@@ -462,9 +509,17 @@ impl JsInterpreter:
                     self.break_label = ""
                     break
                 i = i + 1
+            if iter_env != for_env:
+                self._release_call_frames(iter_env)
             if should_exit:
                 break
-            self.eval_expression(update, for_env)?
+            val upd_step = self.eval_expression(update, for_env)
+            if upd_step.is_err():
+                if for_env != env:
+                    self._release_call_frames(for_env)
+                return upd_step
+        if for_env != env:
+            self._release_call_frames(for_env)
         Ok(result)
 
     # Return statement
@@ -476,8 +531,9 @@ impl JsInterpreter:
 
     # Function declaration — store in function registry
     me exec_function_decl(name: text, params: [text], body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
+        self.env_stack.mark_captured(env)
         val fn_id = self.functions.len()
-        val js_fn = JsFunction(name: name, params: params, body: body, closure_env: env, is_arrow: false)
+        val js_fn = JsFunction.make(name, params, body, env, false)
         self.functions.push(js_fn)
         val fn_val = JsValue.Function(id: fn_id)
         self.env_stack.define_var(env, name, fn_val)
@@ -492,12 +548,17 @@ impl JsInterpreter:
         var i = 0
         val tlen = try_body.len()
         while i < tlen:
-            result = self.exec_statement(try_body[i], try_env)?
+            val step = self.exec_statement(try_body[i], try_env)
+            if step.is_err():
+                self._release_call_frames(try_env)
+                return step
+            result = step?
             if self.control_return or self.control_break or self.control_continue:
                 break
             if self.control_thrown:
                 break
             i = i + 1
+        self._release_call_frames(try_env)
 
         # If exception was thrown, execute catch body
         if self.control_thrown and catch_body.len() > 0:
@@ -510,10 +571,15 @@ impl JsInterpreter:
             var ci = 0
             val clen = catch_body.len()
             while ci < clen:
-                result = self.exec_statement(catch_body[ci], catch_env)?
+                val cstep = self.exec_statement(catch_body[ci], catch_env)
+                if cstep.is_err():
+                    self._release_call_frames(catch_env)
+                    return cstep
+                result = cstep?
                 if self.control_return or self.control_break or self.control_continue or self.control_thrown:
                     break
                 ci = ci + 1
+            self._release_call_frames(catch_env)
 
         # Always execute finally body
         if finally_body.len() > 0:
@@ -533,10 +599,14 @@ impl JsInterpreter:
             var fi = 0
             val flen = finally_body.len()
             while fi < flen:
-                self.exec_statement(finally_body[fi], finally_env)?
+                val fstep = self.exec_statement(finally_body[fi], finally_env)
+                if fstep.is_err():
+                    self._release_call_frames(finally_env)
+                    return fstep
                 if self.control_return or self.control_break or self.control_continue or self.control_thrown:
                     break
                 fi = fi + 1
+            self._release_call_frames(finally_env)
             if not (self.control_return or self.control_break or self.control_continue or self.control_thrown):
                 self.control_thrown = p_thrown
                 self.thrown_value = p_value
@@ -579,7 +649,11 @@ impl JsInterpreter:
             var si = 0
             val slen = sc.consequent.len()
             while si < slen:
-                val stmt_result = self.exec_statement(sc.consequent[si], case_env)?
+                val cstep = self.exec_statement(sc.consequent[si], case_env)
+                if cstep.is_err():
+                    self._release_call_frames(case_env)
+                    return cstep
+                val stmt_result = cstep?
                 if self.control_break:
                     if self.break_label == "":
                         self.control_break = false
@@ -593,6 +667,7 @@ impl JsInterpreter:
                     should_exit = true
                     break
                 si = si + 1
+            self._release_call_frames(case_env)
             if should_exit:
                 break
             ci = ci + 1
@@ -619,7 +694,11 @@ impl JsInterpreter:
                         var bi = 0
                         val blen = body.len()
                         while bi < blen:
-                            result = self.exec_statement(body[bi], iter_env)?
+                            val bstep = self.exec_statement(body[bi], iter_env)
+                            if bstep.is_err():
+                                self._release_call_frames(iter_env)
+                                return bstep
+                            result = bstep?
                             if self.control_return or self.control_thrown:
                                 should_exit = true
                                 break
@@ -636,6 +715,7 @@ impl JsInterpreter:
                                 self.break_label = ""
                                 break
                             bi = bi + 1
+                        self._release_call_frames(iter_env)
                         if should_exit:
                             break
                     i = i + 1
@@ -671,7 +751,11 @@ impl JsInterpreter:
                     var bi = 0
                     val blen = body.len()
                     while bi < blen:
-                        result = self.exec_statement(body[bi], iter_env)?
+                        val bstep = self.exec_statement(body[bi], iter_env)
+                        if bstep.is_err():
+                            self._release_call_frames(iter_env)
+                            return bstep
+                        result = bstep?
                         if self.control_return or self.control_thrown:
                             should_exit = true
                             break
@@ -688,6 +772,7 @@ impl JsInterpreter:
                             self.break_label = ""
                             break
                         bi = bi + 1
+                    self._release_call_frames(iter_env)
                     if should_exit:
                         break
                     i = i + 1
@@ -720,7 +805,11 @@ impl JsInterpreter:
                         var bi = 0
                         val blen = body.len()
                         while bi < blen:
-                            result = self.exec_statement(body[bi], iter_env)?
+                            val bstep = self.exec_statement(body[bi], iter_env)
+                            if bstep.is_err():
+                                self._release_call_frames(iter_env)
+                                return bstep
+                            result = bstep?
                             if self.control_return or self.control_thrown:
                                 should_exit = true
                                 break
@@ -737,6 +826,7 @@ impl JsInterpreter:
                                 self.break_label = ""
                                 break
                             bi = bi + 1
+                        self._release_call_frames(iter_env)
                         if should_exit:
                             break
                     self.set_object_property(id, "__simple_stream_cursor", JsValue.Number(v: (cursor + i).to_f64()))
@@ -781,6 +871,7 @@ impl JsInterpreter:
                         self.set_object_property(proto_id, "__proto__", JsValue.Object(id: parent_proto))
 
         # Register methods on the prototype
+        self.env_stack.mark_captured(env)
         var static_keys: [text] = []
         var static_fns: [i64] = []
         var mi = 0
@@ -790,7 +881,7 @@ impl JsInterpreter:
             match method:
                 JsStatement.FnDecl(mname, mparams, mbody):
                     val fn_id = self.functions.len()
-                    val js_fn = JsFunction(name: _js_class_member_base_name(mname), params: mparams, body: mbody, closure_env: env, is_arrow: false)
+                    val js_fn = JsFunction.make(_js_class_member_base_name(mname), mparams, mbody, env, false)
                     self.functions.push(js_fn)
                     if mname.starts_with("__simple_sfield_"):
                         static_keys.push("=" + mname.substring(16, mname.byte_len()))
@@ -810,8 +901,9 @@ impl JsInterpreter:
         # Register constructor as the class function
         match constructor:
             JsStatement.FnDecl(cname, cparams, cbody):
+                self.env_stack.mark_captured(env)
                 val ctor_id = self.functions.len()
-                val ctor_fn = JsFunction(name: name, params: cparams, body: cbody, closure_env: env, is_arrow: false)
+                val ctor_fn = JsFunction.make(name, cparams, cbody, env, false)
                 self.functions.push(ctor_fn)
                 # Track constructor → prototype mapping for new operator
                 self._register_class_proto(ctor_id, proto_id)
