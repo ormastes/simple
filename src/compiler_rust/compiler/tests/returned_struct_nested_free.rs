@@ -124,20 +124,18 @@ fn frees_in(func_name: &str) -> usize {
 // ---- POSITIVE (in-development): outer + inner ---------------------------------
 
 #[test]
-#[ignore = "in-development: inner free not implemented (Lane N design note)"]
 fn dropped_fresh_literal_inner_is_freed() {
     assert_eq!(frees_in("drop_make"), 2);
 }
 
 #[test]
-#[ignore = "in-development: inner free not implemented (Lane N design note)"]
+#[ignore = "in-development: relay inner is the deep-copied entry copy; not admitted by the literal-only slice"]
 fn dropped_relay_inner_is_freed() {
     // outer + the deep-copied inner (the param copy is elided in this shape).
     assert_eq!(frees_in("drop_relay"), 2);
 }
 
 #[test]
-#[ignore = "in-development: inner free not implemented (Lane N design note)"]
 fn field_read_fresh_literal_inner_is_freed() {
     assert_eq!(frees_in("read_scalar"), 2);
 }

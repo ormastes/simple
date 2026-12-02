@@ -385,6 +385,9 @@ pub struct MirLowerer<'a> {
     /// Functions whose every result is a fresh `Result`/`Option` around a
     /// fresh struct block (all lanes); see `returned_struct_free`.
     pub(super) fresh_wrapped_returns: HashMap<String, TypeId>,
+    /// `fresh_struct_returns` members whose result's listed inner value-struct
+    /// fields are inline literals only it holds (`compute_fresh_inner_fields`).
+    pub(super) fresh_inner_fields: HashMap<String, Vec<(usize, TypeId)>>,
     /// Per-function plan for freeing returned struct blocks the caller drops.
     pub(super) struct_return_releases: super::returned_struct_free::StructReturnReleases,
     /// `struct_return_releases.release_locals` whose `Let` stored the call's
@@ -547,6 +550,7 @@ impl<'a> MirLowerer<'a> {
             temp_object_regs: HashMap::new(),
             fresh_struct_returns: HashMap::new(),
             fresh_wrapped_returns: HashMap::new(),
+            fresh_inner_fields: HashMap::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             trait_infos: None,
@@ -622,6 +626,7 @@ impl<'a> MirLowerer<'a> {
             temp_object_regs: HashMap::new(),
             fresh_struct_returns: HashMap::new(),
             fresh_wrapped_returns: HashMap::new(),
+            fresh_inner_fields: HashMap::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             trait_infos: None,
@@ -2948,6 +2953,12 @@ impl<'a> MirLowerer<'a> {
         } else {
             (HashMap::new(), HashMap::new())
         };
+        self.fresh_inner_fields = {
+            let this = &self;
+            super::returned_struct_free::compute_fresh_inner_fields(&hir.functions, &this.fresh_struct_returns, &|ty| {
+                this.copies_as_value_struct(ty)
+            })
+        };
 
         let mut dup_def_counters: HashMap<&str, usize> = HashMap::new();
         for func in &hir.functions {
@@ -3245,6 +3256,7 @@ impl<'a> MirLowerer<'a> {
                 func,
                 &self.fresh_struct_returns,
                 &self.fresh_wrapped_returns,
+                &self.fresh_inner_fields,
             );
         self.temp_object_regs.clear();
         self.temp_object_releases = match self.type_registry {

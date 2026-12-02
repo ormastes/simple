@@ -1769,7 +1769,11 @@ impl<'a> MirLowerer<'a> {
                     if self.is_wrapped_fresh_call(expr) {
                         self.emit_wrapped_release(vreg)?;
                     } else {
-                        self.emit_guarded_struct_free(vreg)?;
+                        let inner = super::returned_struct_free::fresh_call_name(expr, &self.fresh_struct_returns)
+                            .and_then(|n| self.fresh_inner_fields.get(n))
+                            .cloned()
+                            .unwrap_or_default();
+                        self.emit_guarded_struct_free_with_inner(vreg, expr.ty, &inner)?;
                     }
                     self.last_expr_value = None;
                     return Ok(());
@@ -3355,8 +3359,112 @@ impl<'a> MirLowerer<'a> {
         if self.struct_return_releases.wrapped_locals.contains(&local_index) {
             self.emit_wrapped_release(value)
         } else {
-            self.emit_guarded_struct_free(value)
+            let inner = self
+                .struct_return_releases
+                .inner_locals
+                .get(&local_index)
+                .and_then(|n| self.fresh_inner_fields.get(n))
+                .cloned()
+                .unwrap_or_default();
+            let ty = self.with_func(|func, _| {
+                let nparams = func.params.len();
+                if local_index < nparams {
+                    func.params[local_index].ty
+                } else {
+                    func.locals[local_index - nparams].ty
+                }
+            })?;
+            self.emit_guarded_struct_free_with_inner(value, ty, &inner)
         }
+    }
+
+    /// [`Self::emit_guarded_struct_free`] of an outer struct block that first
+    /// frees the listed inner value-struct field blocks (`(field index, type)`
+    /// from `fresh_inner_fields`), each behind its own heap-tag check. The
+    /// field words are read only when the outer handle is a heap block. With
+    /// no inner fields, or no registry name for `outer_ty` (the field load
+    /// needs the owner's layout), this is the outer-only free.
+    fn emit_guarded_struct_free_with_inner(
+        &mut self,
+        value: VReg,
+        outer_ty: TypeId,
+        inner: &[(usize, TypeId)],
+    ) -> MirLowerResult<()> {
+        let owner_name = self
+            .type_registry
+            .and_then(|r| r.get_type_name(outer_ty))
+            .map(str::to_owned);
+        let Some(owner_name) = owner_name.filter(|_| !inner.is_empty()) else {
+            return self.emit_guarded_struct_free(value);
+        };
+        let (free_block, join) = self.with_func(|func, current_block| {
+            let seven = func.new_vreg();
+            let tag = func.new_vreg();
+            let one = func.new_vreg();
+            let is_heap = func.new_vreg();
+            let free_block = func.new_block();
+            let join = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::ConstInt { dest: seven, value: 7 });
+            block.instructions.push(MirInst::BinOp {
+                dest: tag,
+                op: BinOp::BitAnd,
+                left: value,
+                right: seven,
+            });
+            block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
+            block.instructions.push(MirInst::BinOp {
+                dest: is_heap,
+                op: BinOp::Eq,
+                left: tag,
+                right: one,
+            });
+            block.terminator = Terminator::Branch {
+                cond: is_heap,
+                then_block: free_block,
+                else_block: join,
+            };
+            (free_block, join)
+        })?;
+        self.set_current_block(free_block)?;
+        for &(index, field_type) in inner {
+            let owner = owner_name.clone();
+            let field = self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::FieldGet {
+                    dest,
+                    object: value,
+                    owner_name: Some(owner),
+                    owner_has_vtable: None,
+                    byte_offset: (index as u32) * 8,
+                    field_type,
+                });
+                dest
+            })?;
+            self.emit_guarded_struct_free(field)?;
+        }
+        self.with_func(|func, current_block| {
+            let mask = func.new_vreg();
+            let untagged = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::ConstInt {
+                dest: mask,
+                value: !7i64,
+            });
+            block.instructions.push(MirInst::BinOp {
+                dest: untagged,
+                op: BinOp::BitAnd,
+                left: value,
+                right: mask,
+            });
+            block.instructions.push(MirInst::Call {
+                dest: None,
+                target: CallTarget::from_name("rt_free"),
+                args: vec![untagged],
+            });
+            block.terminator = Terminator::Jump(join);
+        })?;
+        self.set_current_block(join)
     }
 
     /// Returned-struct release (b), list fall-through: free each
