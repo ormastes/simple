@@ -18,10 +18,11 @@ set -eu
 #   --with-interp      also benchmark simple interpreter mode
 #   --simple-bin PATH  override Simple binary path
 #   --out PATH         output SDN receipt path
+#   --selftest-matched-oracle exercise exact output admission with negative controls
 #   --help             show this help
 
 usage() {
-    sed -n '10,22p' "$0"
+    sed -n '10,23p' "$0"
 }
 
 RUNS=3
@@ -30,6 +31,7 @@ ONLY=""
 WITH_INTERP=0
 SIMPLE_BIN="${SIMPLE_BIN:-}"
 OUT_PATH=""
+SELFTEST_MATCHED_ORACLE=0
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -40,10 +42,23 @@ while [ "$#" -gt 0 ]; do
         --with-interp) WITH_INTERP=1; shift ;;
         --simple-bin) SIMPLE_BIN=${2:?missing simple-bin}; shift 2 ;;
         --out) OUT_PATH=${2:?missing out}; shift 2 ;;
+        --selftest-matched-oracle) SELFTEST_MATCHED_ORACLE=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "error=unknown_argument value=$1" >&2; usage >&2; exit 2 ;;
     esac
 done
+
+# Reject configurations that would execute no measured sample, including
+# shell arithmetic with ambiguous/noncanonical numeric tokens. The cap keeps
+# the existing p95 expression 95 * runs + 99 within signed 32-bit arithmetic.
+case "$RUNS" in
+    ""|0*|*[!0-9]*) echo "error=invalid_runs value=$RUNS" >&2; exit 2 ;;
+esac
+case "$WARMUPS" in
+    ""|0?*|*[!0-9]*) echo "error=invalid_warmups value=$WARMUPS" >&2; exit 2 ;;
+esac
+[ "$RUNS" -le 20000000 ] 2>/dev/null || { echo "error=invalid_runs value=$RUNS" >&2; exit 2; }
+[ "$WARMUPS" -le 20000000 ] 2>/dev/null || { echo "error=invalid_warmups value=$WARMUPS" >&2; exit 2; }
 
 SUITE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 ROOT=$(CDPATH= cd -- "$SUITE_DIR/../../.." && pwd -P)
@@ -53,8 +68,12 @@ ARTIFACT_DIR="${SUITE_ARTIFACT_DIR:-$ROOT/build/test-artifacts/05_perf/cross_lan
 mkdir -p "$ARTIFACT_DIR"
 ARTIFACT_DIR=$(CDPATH= cd -- "$ARTIFACT_DIR" && pwd -P)
 [ -n "$OUT_PATH" ] || OUT_PATH="$ARTIFACT_DIR/receipt.sdn"
-SCRATCH="$ARTIFACT_DIR/scratch"
-rm -rf "$SCRATCH"
+if [ "$SELFTEST_MATCHED_ORACLE" = 1 ]; then
+    SCRATCH=$(mktemp -d "$ARTIFACT_DIR/matched-oracle-selftest.XXXXXX")
+else
+    SCRATCH="$ARTIFACT_DIR/scratch"
+    rm -rf "$SCRATCH"
+fi
 mkdir -p "$SCRATCH/bin" "$SCRATCH/java" "$SCRATCH/async" "$(dirname -- "$OUT_PATH")"
 
 cleanup() {
@@ -103,6 +122,7 @@ RUSTC_BIN=${RUSTC:-$(tool_path rustc)}
 NODE_BIN=${NODE:-$(tool_path node)}
 PYTHON_BIN=${PYTHON:-$(tool_path python3)}
 [ -n "$PYTHON_BIN" ] || PYTHON_BIN=$(tool_path python)
+[ -x "$PYTHON_BIN" ] || PYTHON_BIN=$(tool_path "$PYTHON_BIN")
 JAVA_BIN=${JAVA:-$(tool_path java)}
 JAVAC_BIN=${JAVAC:-$(tool_path javac)}
 GO_BIN=${GO:-$(tool_path go)}
@@ -117,15 +137,17 @@ if [ -n "$SIMPLE_BIN" ] && [ -x "$SIMPLE_BIN" ]; then
     fi
 fi
 
-# Deterministic 512 KiB file for file_mmap_vs_read
+# Prepare this unrelated input only if its legacy workload is selected.
 IO_FILE="$SCRATCH/bench_512k.txt"
-"$PYTHON_BIN" -c '
+prepare_file_mmap_input() {
+    "$PYTHON_BIN" -c '
 import sys
 block = (b"0123456789abcdef0123456789abcdef\n" * 128)[:4096]
 with open(sys.argv[1], "wb") as f:
     for _ in range(128):
         f.write(block)
 ' "$IO_FILE"
+}
 
 export BENCH_IO_FILE="$IO_FILE"
 export BENCH_ASYNC_DIR="$SCRATCH/async"
@@ -135,11 +157,15 @@ export SIMPLE_LIB="$ROOT/src"
 # Prints: OK|cold_us|p50_us|p95_us|peak_rss_kib|output  or  FAIL|reason
 run_timed() {
     _cmd=$1; _exp=$2; _warm=$3; _runs=$4
+    # Only manifest-owned numeric fixture arguments are appended. Legacy lanes
+    # leave this empty and retain their existing invocation and oracle behavior.
+    [ -z "${BENCH_ARGS:-}" ] || _cmd="$_cmd $BENCH_ARGS"
     if [ -n "$PYTHON_BIN" ] && [ -x "$PYTHON_BIN" ]; then
-        BM_CMD="$_cmd" BM_EXP="$_exp" BM_WARM="$_warm" BM_RUNS="$_runs" BM_TF="$SCRATCH/time.out" \
+        BM_CMD="$_cmd" BM_EXP="$_exp" BM_WARM="$_warm" BM_RUNS="$_runs" BM_TF="$SCRATCH/time.out" BM_STRICT="${STRICT_ORACLE:-0}" \
         "$PYTHON_BIN" -c '
 import os, subprocess, sys, time
 
+strict = os.environ["BM_STRICT"] == "1"
 cmd_str = os.environ["BM_CMD"]
 exp = os.environ["BM_EXP"]
 warm = int(os.environ["BM_WARM"])
@@ -154,10 +180,14 @@ samples = []
 last_out = ""
 for i in range(warm + runs):
     t0 = time.perf_counter_ns()
-    p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    p = subprocess.run(argv, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE if strict else subprocess.DEVNULL)
     t1 = time.perf_counter_ns()
     if p.returncode != 0:
         print(f"FAIL|exit_{p.returncode}")
+        sys.exit(0)
+    if strict and (p.stderr or p.stdout not in (exp.encode() + b"\n", exp.encode() + b"\r\n")):
+        print("FAIL|exact_oracle_mismatch")
         sys.exit(0)
     lines = [ln.strip() for ln in p.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
     got = lines[-1] if lines else ""
@@ -193,7 +223,19 @@ print(f"OK|{cold_us}|{p50}|{p95}|{max_kib}|{last_out}")
         _cold=0; _max_kib=0; _i=0; _total=$((_warm + _runs)); _last=""
         while [ "$_i" -lt "$_total" ]; do
             _tf="$SCRATCH/time.out"; _of="$SCRATCH/out.txt"; _rc=0
-            /usr/bin/time -f '%e %M' -o "$_tf" sh -c "$_cmd" >"$_of" 2>/dev/null || _rc=$?
+            if [ "${STRICT_ORACLE:-0}" = 1 ]; then
+                _ef="$SCRATCH/err.txt"
+                /usr/bin/time -f '%e %M' -o "$_tf" sh -c "$_cmd" >"$_of" 2>"$_ef" || _rc=$?
+                if [ "$_rc" -eq 0 ]; then
+                    printf '%s\n' "$_exp" >"$SCRATCH/expected.txt"
+                    printf '%s\r\n' "$_exp" >"$SCRATCH/expected-crlf.txt"
+                    if [ -s "$_ef" ] || { ! cmp -s "$_of" "$SCRATCH/expected.txt" && ! cmp -s "$_of" "$SCRATCH/expected-crlf.txt"; }; then
+                        echo "FAIL|exact_oracle_mismatch"; return 0
+                    fi
+                fi
+            else
+                /usr/bin/time -f '%e %M' -o "$_tf" sh -c "$_cmd" >"$_of" 2>/dev/null || _rc=$?
+            fi
             [ "$_rc" -eq 0 ] || { echo "FAIL|exit_$_rc"; return 0; }
             _last=$(awk 'NF{line=$0} END{print line}' "$_of" | tr -d '\r')
             if [ "$_exp" != "__ANY__" ] && [ "$_last" != "$_exp" ]; then
@@ -212,6 +254,31 @@ print(f"OK|{cold_us}|{p50}|{p95}|{max_kib}|{last_out}")
         echo "OK|$_cold|$_p50|$_p95|$_max_kib|$_last"
     fi
 }
+
+matched_oracle_selftest() {
+    STRICT_ORACLE=1
+    BENCH_ARGS=""
+    case "$(run_timed 'printf "ok\n"' ok 0 1)" in OK\|*) ;; *) exit 1 ;; esac
+    case "$(run_timed 'printf "ok\r\n"' ok 0 1)" in OK\|*) ;; *) exit 1 ;; esac
+    for _bad in 'printf "before\nok\n"' 'printf "wrong\n"' 'printf "ok\n"; printf "diagnostic\n" >&2'; do
+        [ "$(run_timed "$_bad" ok 0 1)" = 'FAIL|exact_oracle_mismatch' ] || exit 1
+    done
+    [ "$(run_timed 'printf "ok\n"; exit 7' ok 0 1)" = 'FAIL|exit_7' ] || exit 1
+    # Verify arguments reach the timed command even though they do not come
+    # from a caller-provided shell string.
+    BENCH_ARGS="123 456"
+    case "$(run_timed 'printf "%s,%s\n"' '123,456' 0 1)" in OK\|*) ;; *) exit 1 ;; esac
+}
+
+if [ "$SELFTEST_MATCHED_ORACLE" = 1 ]; then
+    matched_oracle_selftest
+    if [ -x "$PYTHON_BIN" ] && [ -x /usr/bin/time ]; then
+        PYTHON_BIN=""
+        matched_oracle_selftest
+    fi
+    echo "matched-oracle-selftest: pass"
+    exit 0
+fi
 
 METRICS_TSV="$SCRATCH/metrics.tsv"
 : >"$METRICS_TSV"
@@ -249,6 +316,24 @@ tcp_echo_loopback
 terminal_ansi_throughput
 "
 
+# New matched algorithm rows are opt-in until target qualification.
+if [ -n "$ONLY" ]; then
+    WORKLOADS="$WORKLOADS lcg_u32_10k lcg_u32_1m lcg_u32_10m array_u32_16k array_u32_256k array_u32_8m"
+    _selection="$ONLY"
+    while :; do
+        _wanted=${_selection%%,*}
+        _known=0
+        for _name in $WORKLOADS; do
+            [ "$_name" != "$_wanted" ] || _known=1
+        done
+        [ "$_known" = 1 ] || { echo "error=unknown_workload value=$_wanted" >&2; exit 2; }
+        case "$_selection" in
+            *,*) _selection=${_selection#*,} ;;
+            *) break ;;
+        esac
+    done
+fi
+
 for wk in $WORKLOADS; do
     if [ -n "$ONLY" ]; then
         case ",$ONLY," in
@@ -256,13 +341,46 @@ for wk in $WORKLOADS; do
             *) continue ;;
         esac
     fi
+    BENCH_ARGS=""
+    MATCHED_DIR=""
+    STRICT_ORACLE=0
     WDIR="$SUITE_DIR/workloads/$wk"
-    [ -d "$WDIR" ] || continue
-
-    # Oracle from Python reference
-    ORACLE="__ANY__"
-    if [ -n "$PYTHON_BIN" ] && [ -x "$PYTHON_BIN" ] && [ -f "$WDIR/bench.py" ]; then
-        ORACLE=$("$PYTHON_BIN" "$WDIR/bench.py" | awk 'NF{line=$0} END{print line}' | tr -d '\r')
+    # Matched cases bind runtime inputs and independently calculated exact
+    # oracles. They remain required even without Python.
+    case "$wk" in
+        lcg_u32_10k) MATCHED_DIR=lcg_u32; BENCH_ARGS="123456789 10000"; ORACLE="lcg_u32=730532261" ;;
+        lcg_u32_1m)  MATCHED_DIR=lcg_u32; BENCH_ARGS="123456789 1000000"; ORACLE="lcg_u32=3137965397" ;;
+        lcg_u32_10m) MATCHED_DIR=lcg_u32; BENCH_ARGS="123456789 10000000"; ORACLE="lcg_u32=2950074261" ;;
+        array_u32_16k)  MATCHED_DIR=array_u32; BENCH_ARGS="123456789 4096"; ORACLE="array_u32=8722138007552,2088,4096" ;;
+        array_u32_256k) MATCHED_DIR=array_u32; BENCH_ARGS="123456789 65536"; ORACLE="array_u32=140418704506880,32913,65536" ;;
+        array_u32_8m)   MATCHED_DIR=array_u32; BENCH_ARGS="123456789 2097152"; ORACLE="array_u32=4501846744891392,1048478,2097152" ;;
+        *)
+            # Legacy lanes historically required Python even for unrelated IO
+            # preparation. Refuse a missing legacy oracle explicitly instead
+            # of admitting an unchecked row now that preparation is deferred.
+            if [ -z "$PYTHON_BIN" ]; then
+                echo "error=legacy_oracle_unavailable workload=$wk" >&2
+                exit 2
+            fi
+            if [ "$wk" = file_mmap_vs_read ]; then
+                prepare_file_mmap_input
+            fi
+            ORACLE="__ANY__"
+            if [ -f "$WDIR/bench.py" ]; then
+                ORACLE=$("$PYTHON_BIN" "$WDIR/bench.py" | awk 'NF{line=$0} END{print line}' | tr -d '\r')
+            fi
+            ;;
+    esac
+    if [ -n "$MATCHED_DIR" ]; then
+        WDIR="$SUITE_DIR/workloads/$MATCHED_DIR"
+        STRICT_ORACLE=1
+    fi
+    if [ ! -d "$WDIR" ]; then
+        if [ "$STRICT_ORACLE" = 1 ]; then
+            echo "error=matched_workload_missing workload=$wk" >&2
+            exit 2
+        fi
+        continue
     fi
 
     # 1) simple_native
