@@ -601,3 +601,50 @@ Both "Still open" items above are fixed.
   overloads come only from `impl`. The impl static loop now notes them too.
   Pinned by `impl_only_generic_statics_of_second_loaded_enum_are_scored`
   (fails without the fix: `Opt.make("s")` ran the concrete overload).
+
+### Follow-up (2026-12-03, `work/enum-statics-flattened-lane-20261203`)
+
+The three remaining enum-static gaps are closed. No `Value::Enum` rename was
+needed: as on the runtime-import lane, the enum itself keeps its bare name and
+only its statics are keyed by owner.
+
+- Flattened `run` lane (gap 1). `evaluate_module_impl`'s first pass now records
+  every enum's owner in `ENUM_NAME_OWNERS`. The owner comes from the loader's
+  owner attribute, or `<entry>` when the enum has none. The second pass then
+  registers enum statics, and the statics of an `impl` of an enum its own
+  module declares, under `enum_static_key(name, owner)`:
+  - The first recorded declarer keeps the bare `Opt__m`.
+  - Every later declarer uses `__spl_flat_<stem>_<hash>__Opt__m`, and its bare
+    name is entered in `SHARED_ENUM_STATICS`.
+  The existing caller-scope redirect (`is_shared_enum_static` ->
+  `scoped_static_name` -> `owner_module_def`) and `scoped_static_enum` then
+  resolve both `Opt__make(..)` and `Opt.make(..)` exactly as they do on the
+  runtime-import lane.
+- `impl Opt:` before `enum Opt` (gap 2).
+  - Runtime-import lane: `register_definitions` records every enum of the
+    module before any item registers, and registers enums first. An earlier
+    `impl` therefore uses the enum's key and enriches the enum's definition;
+    before this change, a generic impl-first enum lost its type parameters for
+    scoring.
+  - Flattened lane: the census is complete before the second pass, so the
+    position of the `impl` no longer matters.
+- Class and enum sharing one name (gap 3). The censuses stay independent and
+  neither type is renamed. Only the static keys separate:
+  - Enum loaded after the class: `enum_static_key` also yields the owner key
+    when another module's class holds the name.
+  - Class loaded after the enum (runtime-import lane): `class_static_key` keys
+    the class's statics by its owner identity and notes the bare name as
+    shared.
+  - The entry's `use m.{Opt}` of a class now records an owner binding (it
+    already did for enums) when an enum of that name is already registered.
+  - `resolve_class_in_scope` answers "no class" when the caller's `Opt` is an
+    enum. `handle_constructor_methods` then runs the enum static for
+    `Opt.make(..)`, because the flat env binds `Opt` to the class constructor
+    in both lanes.
+- Not covered:
+  - `Opt.Yes` variant access when the flat `Opt` is another module's class.
+  - Statics of an `impl` of an enum declared by ANOTHER module (they still key
+    by the bare name).
+  - Statics added by an `impl` of a class whose static key moved.
+  - Block-scoped enums (`node_exec.rs`, `block_execution.rs`); no probe
+    reaches them.
