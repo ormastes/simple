@@ -3,6 +3,11 @@
 # a step budget (TODO 582, 583).
 use std.common.script_host.script_trust.{ScriptTrust}
 use std.jit.sandboxed_jit.{SandboxedJitModule, SANDBOXED_JIT_HOSTILE_DENIED}
+use std.common.exec_contract.jir_v1.{
+    JirSignature, JirBlock, JirFunction, JirModule, JIR_TYPE_I64, JIR_TYPE_BOOL,
+    JIR_OP_ADD, JIR_OP_LT_S, jir_limits_hard, jir_const_i64, jir_op,
+    jir_jump, jir_branch, jir_ret, jir_call_descriptor
+}
 
 val FIB_SOURCE = "fn fib(n: i64) -> i64:\n    if n < 2:\n        return n\n    fib(n - 1) + fib(n - 2)\n"
 
@@ -39,3 +44,24 @@ describe "SandboxedJitModule":
         val m = SandboxedJitModule.compile(ScriptTrust.TrustedBundle, "fn t(n: i64) -> i64:\n    no_such_function(n)\n")
         expect(m.error).to_start_with("script-jit-compile-error:")
         expect(m.is_ready()).to_equal(false)
+
+    it "compiles and executes fuelled JIR v1 modules via compile_jir_module":
+        val sig = JirSignature(params: [JIR_TYPE_I64], result: JIR_TYPE_I64)
+        val sum_fn = JirFunction(signature: 0,
+            locals: [JIR_TYPE_I64, JIR_TYPE_I64, JIR_TYPE_BOOL, JIR_TYPE_I64],
+            blocks: [
+                JirBlock(insts: [jir_const_i64(1, 0), jir_const_i64(2, 0), jir_const_i64(4, 1)], term: jir_jump(1)),
+                JirBlock(insts: [jir_op(JIR_OP_LT_S, 3, 2, 0)], term: jir_branch(3, 2, 3)),
+                JirBlock(insts: [jir_op(JIR_OP_ADD, 2, 2, 4), jir_op(JIR_OP_ADD, 1, 1, 2)], term: jir_jump(1)),
+                JirBlock(insts: [], term: jir_ret(1))
+            ],
+            entry_counter: true)
+        val mod_js = JirModule(language: 3, semantic_version: 1, target_id: 5, host_abi_id: 6,
+            signatures: [sig], functions: [sum_fn])
+        var m = SandboxedJitModule.compile_jir_module("", 1, mod_js, [], jir_limits_hard(), 50000, 0, 0)
+        expect(m.error).to_equal("")
+        expect(m.is_ready()).to_equal(true)
+        expect(m.call_desc(1, 0, jir_call_descriptor(sig), [10])).to_equal([0, 55])
+        expect(m.entry_count(1, 0)).to_equal(1)
+        expect(m.steps_used() > 0).to_equal(true)
+        m.close()

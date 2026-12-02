@@ -10,36 +10,40 @@
 //! to MIR and only then calls the existing `compile_module`. A module that
 //! fails any check compiles nothing and reports a stable `E-JIR-<code>`.
 //!
-//! This is the phase-A numeric slice. What it lowers: `I64` and `Bool`
-//! registers; constants; wrapping add/sub/mul; signed and unsigned div/rem;
-//! and/or/xor; shifts with masked counts; signed and unsigned comparisons;
-//! `ret`, `jump`, `branch`, `switch`, `trap`. Every other phase-A opcode and
-//! type has a frozen number and is answered with `E-JIR-900` (valid, not
-//! lowered here), never with an "invalid" code.
+//! This is the phase-A numeric/control/call slice. What it lowers:
+//! `I32`, `I64`, `F64`, and `Bool` registers; constants (`i32`, `i64`, `f64`,
+//! `bool`); wrapping add/sub/mul; signed and unsigned div/rem; and/or/xor;
+//! shifts with width-masked counts; signed and unsigned int comparisons;
+//! int width conversions (`0x40..=0x42`); `f64` arithmetic (`0x50..=0x53`),
+//! comparisons (`0x58..=0x5D`), and conversions (`0x60..=0x65`); `select` (`0x70`);
+//! direct `call` (`0x78`); allow-listed `host_call` (`0x79`); and `ret`, `jump`,
+//! `branch`, `switch`, `trap`. Every other phase-A opcode and type (`f32`,
+//! `rotl`/`rotr`, `clz`/`ctz`/`popcnt`, linear memory) has a frozen number and
+//! is answered with `E-JIR-900` (valid, not lowered here), never an "invalid"
+//! code.
 //!
 //! Named seed gaps and how this file closes them (design §8.3):
 //! - MIR has no trap terminator. A trap is lowered to an explicit sequence:
 //!   store the trap code into a module-private global cell, return 0. The
 //!   caller reads and clears the cell around every call.
 //! - MIR integer division faults the process on a zero divisor and wraps
-//!   `INT64_MIN / -1`. Both are lowered to compare-and-branch-to-trap before
+//!   `MIN / -1`. Both are lowered to compare-and-branch-to-trap before
 //!   the divide instruction is reached.
-//! - Shift counts are masked with an explicit `& 63`.
+//! - Shift counts are masked with `& 31` for `I32` and `& 63` for `I64`.
 //! - The backend's switch builder panics on a negative case value, so a JIR
 //!   switch with one is lowered to a compare chain instead of a MIR `Switch`.
 //! - `rem_s` by -1 is answered with 0 by the lowering itself, so
-//!   `INT64_MIN % -1` never reaches an x86_64 `idiv` whatever the backend
-//!   does (the backend's signed `Mod` also guards it, `codegen/instr/core.rs`).
+//!   `MIN % -1` never reaches an x86_64 `idiv` whatever the backend does.
 //!
 //! Caps bound what reaches `compile_module`, not only the JIR: `max_blocks`
 //! charges the MIR blocks lowering will produce and, like
 //! `max_instructions`, is a total over the module.
 //!
-//! Not provided here, owned by the seed JIT sandbox lane (TODO 582, 583, 588):
-//! an import allow-list (so every import is refused), fuel (a JIR loop that
-//! never exits never returns) and the final trap code table.
-//! Until that fuel exists the `rt_jit_compile_ir` extern refuses with
-//! `E-JIR-060` unless the process sets `SIMPLE_JIT_IR_UNFUELLED=1`.
+//! Fuel & import allow-list gate (design §8.5 / D06):
+//! - Fuelled/allow-listed `rt_jit_sandbox_create` handles compile and execute
+//!   JIR modules directly under fuel/deadline/memory/stack/import budgets.
+//! - Raw unfuelled `rt_jit_create()` handles remain refused with `E-JIR-060`
+//!   unless `SIMPLE_JIT_IR_UNFUELLED=1` is explicitly set in the process.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -47,10 +51,11 @@ use std::sync::{LazyLock, Mutex};
 use simple_parser::ast::Visibility;
 
 use super::jit_native::JIT_INSTANCES;
+use super::jit_sandbox_native::{self, JirImportTarget};
 use crate::codegen::execution_manager::ExecutionManager;
 use crate::error::CompileError;
 use crate::hir::{BinOp, TypeId};
-use crate::mir::{BlockId, LocalKind, MirFunction, MirInst, MirLocal, MirModule, Terminator, VReg};
+use crate::mir::{BlockId, CallTarget, LocalKind, MirFunction, MirInst, MirLocal, MirModule, Terminator, VReg};
 use crate::value::Value;
 
 // ---------------------------------------------------------------------------
@@ -109,9 +114,31 @@ pub const OP_GT_S: u8 = 0x36;
 pub const OP_GT_U: u8 = 0x37;
 pub const OP_GE_S: u8 = 0x38;
 pub const OP_GE_U: u8 = 0x39;
+pub const OP_I32_WRAP_I64: u8 = 0x40;
+pub const OP_I64_EXTEND_I32_S: u8 = 0x41;
+pub const OP_I64_EXTEND_I32_U: u8 = 0x42;
+pub const OP_FADD: u8 = 0x50;
+pub const OP_FSUB: u8 = 0x51;
+pub const OP_FMUL: u8 = 0x52;
+pub const OP_FDIV: u8 = 0x53;
+pub const OP_FEQ: u8 = 0x58;
+pub const OP_FNE: u8 = 0x59;
+pub const OP_FLT: u8 = 0x5A;
+pub const OP_FLE: u8 = 0x5B;
+pub const OP_FGT: u8 = 0x5C;
+pub const OP_FGE: u8 = 0x5D;
+pub const OP_F64_CONVERT_I32_S: u8 = 0x60;
+pub const OP_F64_CONVERT_I32_U: u8 = 0x61;
+pub const OP_F64_CONVERT_I64_S: u8 = 0x62;
+pub const OP_F64_CONVERT_I64_U: u8 = 0x63;
+pub const OP_I32_TRUNC_F64_S: u8 = 0x64;
+pub const OP_I64_TRUNC_F64_S: u8 = 0x65;
 pub const OP_SELECT: u8 = 0x70;
 pub const OP_CALL: u8 = 0x78;
 pub const OP_HOST_CALL: u8 = 0x79;
+
+pub const HOST_EFFECT_ALL: u32 = 0x3F;
+pub const MAX_JIR_CALL_ARGS: usize = 6;
 
 pub const TERM_RET: u8 = 0x01;
 pub const TERM_JUMP: u8 = 0x02;
@@ -153,6 +180,8 @@ pub const E_EVIDENCE: u16 = 29;
 pub const E_IMMEDIATE: u16 = 30;
 pub const E_SWITCH_DUPLICATE: u16 = 31;
 pub const E_TRAP_CODE: u16 = 32;
+pub const E_FUNCTION_INDEX: u16 = 33;
+pub const E_IMPORT_INDEX: u16 = 34;
 pub const E_MODULE_ID_IN_USE: u16 = 40;
 pub const E_LIMITS_BLOB: u16 = 41;
 pub const E_CODEGEN: u16 = 50;
@@ -249,12 +278,25 @@ pub struct JirSignature {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JirImport {
+    pub op_id: u32,
+    pub signature: u32,
+    pub effects: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JirInst {
+    ConstI32 { dst: u32, value: i32 },
     ConstI64 { dst: u32, value: i64 },
+    ConstF64 { dst: u32, bits: u64 },
     ConstBool { dst: u32, value: bool },
     Copy { dst: u32, src: u32 },
+    Unary { op: u8, dst: u32, src: u32 },
     Binary { op: u8, dst: u32, a: u32, b: u32 },
     Compare { op: u8, dst: u32, a: u32, b: u32 },
+    Select { dst: u32, cond: u32, then_reg: u32, else_reg: u32 },
+    Call { dst: Option<u32>, callee: u32, args: Vec<u32> },
+    HostCall { dst: Option<u32>, import_index: u32, args: Vec<u32> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -297,6 +339,7 @@ pub struct JirModule {
     pub target_id: u64,
     pub host_abi_id: u64,
     pub signatures: Vec<JirSignature>,
+    pub imports: Vec<JirImport>,
     pub functions: Vec<JirFunction>,
 }
 
@@ -350,29 +393,19 @@ fn is_value_type(code: u8) -> bool {
     (TYPE_I32..=TYPE_BOOL).contains(&code)
 }
 
+fn is_lowered_value_type(code: u8) -> bool {
+    matches!(code, TYPE_I32 | TYPE_I64 | TYPE_F64 | TYPE_BOOL)
+}
+
 /// Phase-A opcodes with a frozen number that this slice does not lower.
 fn is_reserved_opcode(op: u8) -> bool {
     matches!(
         op,
-        OP_CONST_I32
-            | OP_CONST_F32
-            | OP_CONST_F64
-            | OP_ROTL
-            | OP_ROTR
-            | OP_CLZ
-            | OP_CTZ
-            | OP_POPCNT
-            | 0x40..=0x42
-            | 0x50..=0x53
-            | 0x58..=0x5D
-            | 0x60..=0x65
-            | OP_SELECT
-            | OP_CALL
-            | OP_HOST_CALL
+        OP_CONST_F32 | OP_ROTL | OP_ROTR | OP_CLZ | OP_CTZ | OP_POPCNT
     )
 }
 
-fn is_binary_opcode(op: u8) -> bool {
+fn is_int_binary_opcode(op: u8) -> bool {
     matches!(
         op,
         OP_ADD
@@ -391,8 +424,31 @@ fn is_binary_opcode(op: u8) -> bool {
     )
 }
 
-fn is_compare_opcode(op: u8) -> bool {
+fn is_float_binary_opcode(op: u8) -> bool {
+    matches!(op, OP_FADD | OP_FSUB | OP_FMUL | OP_FDIV)
+}
+
+fn is_int_compare_opcode(op: u8) -> bool {
     (OP_EQ..=OP_GE_U).contains(&op)
+}
+
+fn is_float_compare_opcode(op: u8) -> bool {
+    (OP_FEQ..=OP_FGE).contains(&op)
+}
+
+fn is_unary_conversion_opcode(op: u8) -> bool {
+    matches!(
+        op,
+        OP_I32_WRAP_I64
+            | OP_I64_EXTEND_I32_S
+            | OP_I64_EXTEND_I32_U
+            | OP_F64_CONVERT_I32_S
+            | OP_F64_CONVERT_I32_U
+            | OP_F64_CONVERT_I64_S
+            | OP_F64_CONVERT_I64_U
+            | OP_I32_TRUNC_F64_S
+            | OP_I64_TRUNC_F64_S
+    )
 }
 
 fn decode_signatures(payload: &[u8], limits: &JirLimits) -> JirResult<Vec<JirSignature>> {
@@ -425,22 +481,31 @@ fn decode_signatures(payload: &[u8], limits: &JirLimits) -> JirResult<Vec<JirSig
     Ok(signatures)
 }
 
-/// Returns the number of imports after checking their shape.
-fn decode_imports(payload: &[u8], signature_count: usize) -> JirResult<u32> {
+/// Returns decoded imports after checking their shape.
+fn decode_imports(payload: &[u8], signature_count: usize) -> JirResult<Vec<JirImport>> {
     let mut r = Reader::new(payload);
     let count = r.u32()?;
+    let mut imports = Vec::new();
     for _ in 0..count {
-        let _op_id = r.u32()?;
+        let op_id = r.u32()?;
         let signature = r.u32()?;
-        let _effects = r.u32()?;
+        let effects = r.u32()?;
         if signature as usize >= signature_count {
             return Err(JirError::new(E_SIGNATURE_INDEX, "import signature index out of range"));
         }
+        if (effects & !HOST_EFFECT_ALL) != 0 {
+            return Err(JirError::new(E_IMMEDIATE, "unknown host import effect bit"));
+        }
+        imports.push(JirImport {
+            op_id,
+            signature,
+            effects,
+        });
     }
     if r.remaining() != 0 {
         return Err(JirError::new(E_SECTION_LENGTH, "imports section has trailing bytes"));
     }
-    Ok(count)
+    Ok(imports)
 }
 
 /// Returns the number of memories after checking their shape.
@@ -463,12 +528,22 @@ fn decode_memories(payload: &[u8]) -> JirResult<u32> {
     Ok(count)
 }
 
-fn decode_instruction(r: &mut Reader<'_>) -> JirResult<JirInst> {
+fn decode_instruction(r: &mut Reader<'_>, max_registers: u32) -> JirResult<JirInst> {
     let op = r.u8()?;
+    if op == OP_CONST_I32 {
+        let dst = r.u32()?;
+        let value = r.u32()? as i32;
+        return Ok(JirInst::ConstI32 { dst, value });
+    }
     if op == OP_CONST_I64 {
         let dst = r.u32()?;
         let value = r.i64()?;
         return Ok(JirInst::ConstI64 { dst, value });
+    }
+    if op == OP_CONST_F64 {
+        let dst = r.u32()?;
+        let bits = r.u64()?;
+        return Ok(JirInst::ConstF64 { dst, bits });
     }
     if op == OP_CONST_BOOL {
         let dst = r.u32()?;
@@ -483,14 +558,63 @@ fn decode_instruction(r: &mut Reader<'_>) -> JirResult<JirInst> {
         let src = r.u32()?;
         return Ok(JirInst::Copy { dst, src });
     }
-    if is_binary_opcode(op) || is_compare_opcode(op) {
+    if is_unary_conversion_opcode(op) {
+        let dst = r.u32()?;
+        let src = r.u32()?;
+        return Ok(JirInst::Unary { op, dst, src });
+    }
+    if is_int_binary_opcode(op) || is_float_binary_opcode(op) {
         let dst = r.u32()?;
         let a = r.u32()?;
         let b = r.u32()?;
-        return Ok(if is_binary_opcode(op) {
-            JirInst::Binary { op, dst, a, b }
+        return Ok(JirInst::Binary { op, dst, a, b });
+    }
+    if is_int_compare_opcode(op) || is_float_compare_opcode(op) {
+        let dst = r.u32()?;
+        let a = r.u32()?;
+        let b = r.u32()?;
+        return Ok(JirInst::Compare { op, dst, a, b });
+    }
+    if op == OP_SELECT {
+        let dst = r.u32()?;
+        let cond = r.u32()?;
+        let then_reg = r.u32()?;
+        let else_reg = r.u32()?;
+        return Ok(JirInst::Select {
+            dst,
+            cond,
+            then_reg,
+            else_reg,
+        });
+    }
+    if op == OP_CALL || op == OP_HOST_CALL {
+        let has_dst = r.u8()?;
+        let dst = match has_dst {
+            0 => None,
+            1 => Some(r.u32()?),
+            _ => return Err(JirError::new(E_IMMEDIATE, "call dst flag must be 0 or 1")),
+        };
+        let target = r.u32()?;
+        let argc = r.u32()?;
+        if argc > max_registers {
+            return Err(JirError::new(E_LIMIT, "call argument count exceeds the register cap"));
+        }
+        let mut args = Vec::with_capacity(argc as usize);
+        for _ in 0..argc {
+            args.push(r.u32()?);
+        }
+        return Ok(if op == OP_CALL {
+            JirInst::Call {
+                dst,
+                callee: target,
+                args,
+            }
         } else {
-            JirInst::Compare { op, dst, a, b }
+            JirInst::HostCall {
+                dst,
+                import_index: target,
+                args,
+            }
         });
     }
     if is_reserved_opcode(op) {
@@ -594,7 +718,7 @@ fn decode_functions(payload: &[u8], signatures: &[JirSignature], limits: &JirLim
             }
             let mut insts = Vec::new();
             for _ in 0..inst_count {
-                insts.push(decode_instruction(&mut r)?);
+                insts.push(decode_instruction(&mut r, limits.max_registers)?);
             }
             let term = decode_terminator(&mut r)?;
             if let JirTerminator::Switch { cases, .. } = &term {
@@ -671,21 +795,36 @@ fn check_block(function: &JirFunction, block: u32) -> JirResult<()> {
     Ok(())
 }
 
-fn inst_def(inst: &JirInst) -> u32 {
+fn inst_def(inst: &JirInst) -> Option<u32> {
     match inst {
-        JirInst::ConstI64 { dst, .. }
+        JirInst::ConstI32 { dst, .. }
+        | JirInst::ConstI64 { dst, .. }
+        | JirInst::ConstF64 { dst, .. }
         | JirInst::ConstBool { dst, .. }
         | JirInst::Copy { dst, .. }
+        | JirInst::Unary { dst, .. }
         | JirInst::Binary { dst, .. }
-        | JirInst::Compare { dst, .. } => *dst,
+        | JirInst::Compare { dst, .. }
+        | JirInst::Select { dst, .. } => Some(*dst),
+        JirInst::Call { dst, .. } | JirInst::HostCall { dst, .. } => *dst,
     }
 }
 
 fn inst_uses(inst: &JirInst) -> Vec<u32> {
     match inst {
-        JirInst::ConstI64 { .. } | JirInst::ConstBool { .. } => Vec::new(),
-        JirInst::Copy { src, .. } => vec![*src],
+        JirInst::ConstI32 { .. }
+        | JirInst::ConstI64 { .. }
+        | JirInst::ConstF64 { .. }
+        | JirInst::ConstBool { .. } => Vec::new(),
+        JirInst::Copy { src, .. } | JirInst::Unary { src, .. } => vec![*src],
         JirInst::Binary { a, b, .. } | JirInst::Compare { a, b, .. } => vec![*a, *b],
+        JirInst::Select {
+            cond,
+            then_reg,
+            else_reg,
+            ..
+        } => vec![*cond, *then_reg, *else_reg],
+        JirInst::Call { args, .. } | JirInst::HostCall { args, .. } => args.clone(),
     }
 }
 
@@ -713,26 +852,134 @@ fn successors(term: &JirTerminator) -> Vec<u32> {
     }
 }
 
+fn check_call_shape(
+    function: &JirFunction,
+    sig: &JirSignature,
+    dst: Option<u32>,
+    args: &[u32],
+) -> JirResult<()> {
+    if args.len() != sig.params.len() {
+        return Err(JirError::new(
+            E_OPERAND_TYPE,
+            format!(
+                "call passes {} argument(s), signature expects {}",
+                args.len(),
+                sig.params.len()
+            ),
+        ));
+    }
+    for (arg, &param_ty) in args.iter().zip(sig.params.iter()) {
+        expect_type(function, *arg, param_ty)?;
+    }
+    match (dst, sig.result) {
+        (None, TYPE_UNIT) => Ok(()),
+        (Some(d), res) if res != TYPE_UNIT => expect_type(function, d, res),
+        _ => Err(JirError::new(
+            E_OPERAND_TYPE,
+            "call destination presence does not match callee result type",
+        )),
+    }
+}
+
 /// Index, type and terminator rules for one function.
-fn validate_shape(function: &JirFunction, result: u8) -> JirResult<()> {
+fn validate_shape(
+    function: &JirFunction,
+    result: u8,
+    signatures: &[JirSignature],
+    functions: &[JirFunction],
+    imports: &[JirImport],
+) -> JirResult<()> {
     for block in &function.blocks {
         for inst in &block.insts {
             match inst {
+                JirInst::ConstI32 { dst, .. } => expect_type(function, *dst, TYPE_I32)?,
                 JirInst::ConstI64 { dst, .. } => expect_type(function, *dst, TYPE_I64)?,
+                JirInst::ConstF64 { dst, .. } => expect_type(function, *dst, TYPE_F64)?,
                 JirInst::ConstBool { dst, .. } => expect_type(function, *dst, TYPE_BOOL)?,
                 JirInst::Copy { dst, src } => {
                     let src_type = check_register(function, *src)?;
                     expect_type(function, *dst, src_type)?;
                 }
-                JirInst::Binary { dst, a, b, .. } => {
-                    expect_type(function, *a, TYPE_I64)?;
-                    expect_type(function, *b, TYPE_I64)?;
-                    expect_type(function, *dst, TYPE_I64)?;
+                JirInst::Unary { op, dst, src } => {
+                    let (want_src, want_dst) = match *op {
+                        OP_I32_WRAP_I64 => (TYPE_I64, TYPE_I32),
+                        OP_I64_EXTEND_I32_S | OP_I64_EXTEND_I32_U => (TYPE_I32, TYPE_I64),
+                        OP_F64_CONVERT_I32_S | OP_F64_CONVERT_I32_U => (TYPE_I32, TYPE_F64),
+                        OP_F64_CONVERT_I64_S | OP_F64_CONVERT_I64_U => (TYPE_I64, TYPE_F64),
+                        OP_I32_TRUNC_F64_S => (TYPE_F64, TYPE_I32),
+                        OP_I64_TRUNC_F64_S => (TYPE_F64, TYPE_I64),
+                        _ => return Err(JirError::new(E_OPCODE, format!("unknown unary opcode 0x{op:02X}"))),
+                    };
+                    expect_type(function, *src, want_src)?;
+                    expect_type(function, *dst, want_dst)?;
                 }
-                JirInst::Compare { dst, a, b, .. } => {
-                    expect_type(function, *a, TYPE_I64)?;
-                    expect_type(function, *b, TYPE_I64)?;
+                JirInst::Binary { op, dst, a, b } => {
+                    if is_float_binary_opcode(*op) {
+                        expect_type(function, *a, TYPE_F64)?;
+                        expect_type(function, *b, TYPE_F64)?;
+                        expect_type(function, *dst, TYPE_F64)?;
+                    } else {
+                        let lhs_ty = check_register(function, *a)?;
+                        if lhs_ty != TYPE_I32 && lhs_ty != TYPE_I64 {
+                            return Err(JirError::new(
+                                E_OPERAND_TYPE,
+                                format!("register {a} has type {lhs_ty}, expected i32 or i64"),
+                            ));
+                        }
+                        expect_type(function, *b, lhs_ty)?;
+                        expect_type(function, *dst, lhs_ty)?;
+                    }
+                }
+                JirInst::Compare { op, dst, a, b } => {
+                    if is_float_compare_opcode(*op) {
+                        expect_type(function, *a, TYPE_F64)?;
+                        expect_type(function, *b, TYPE_F64)?;
+                    } else {
+                        let lhs_ty = check_register(function, *a)?;
+                        if lhs_ty != TYPE_I32 && lhs_ty != TYPE_I64 {
+                            return Err(JirError::new(
+                                E_OPERAND_TYPE,
+                                format!("register {a} has type {lhs_ty}, expected i32 or i64"),
+                            ));
+                        }
+                        expect_type(function, *b, lhs_ty)?;
+                    }
                     expect_type(function, *dst, TYPE_BOOL)?;
+                }
+                JirInst::Select {
+                    dst,
+                    cond,
+                    then_reg,
+                    else_reg,
+                } => {
+                    expect_type(function, *cond, TYPE_BOOL)?;
+                    let val_ty = check_register(function, *then_reg)?;
+                    expect_type(function, *else_reg, val_ty)?;
+                    expect_type(function, *dst, val_ty)?;
+                }
+                JirInst::Call { dst, callee, args } => {
+                    let Some(target_fn) = functions.get(*callee as usize) else {
+                        return Err(JirError::new(
+                            E_FUNCTION_INDEX,
+                            format!("call target function {callee} out of range"),
+                        ));
+                    };
+                    let sig = &signatures[target_fn.signature as usize];
+                    check_call_shape(function, sig, *dst, args)?;
+                }
+                JirInst::HostCall {
+                    dst,
+                    import_index,
+                    args,
+                } => {
+                    let Some(imp) = imports.get(*import_index as usize) else {
+                        return Err(JirError::new(
+                            E_IMPORT_INDEX,
+                            format!("host_call import {import_index} out of range"),
+                        ));
+                    };
+                    let sig = &signatures[imp.signature as usize];
+                    check_call_shape(function, sig, *dst, args)?;
                 }
             }
         }
@@ -765,10 +1012,22 @@ fn validate_shape(function: &JirFunction, result: u8) -> JirResult<()> {
                 check_block(function, *else_block)?;
             }
             JirTerminator::Switch { reg, cases, default } => {
-                expect_type(function, *reg, TYPE_I64)?;
+                let disc_ty = check_register(function, *reg)?;
+                if disc_ty != TYPE_I64 && disc_ty != TYPE_I32 {
+                    return Err(JirError::new(
+                        E_OPERAND_TYPE,
+                        format!("register {reg} has type {disc_ty}, expected i32 or i64"),
+                    ));
+                }
                 check_block(function, *default)?;
                 let mut seen = std::collections::HashSet::new();
                 for (value, target) in cases {
+                    if disc_ty == TYPE_I32 && i32::try_from(*value).is_err() {
+                        return Err(JirError::new(
+                            E_IMMEDIATE,
+                            format!("i32 switch case {value} out of i32 range"),
+                        ));
+                    }
                     check_block(function, *target)?;
                     if !seen.insert(*value) {
                         return Err(JirError::new(
@@ -835,7 +1094,9 @@ fn validate_definite_assignment(function: &JirFunction) -> JirResult<()> {
             continue;
         };
         for inst in &function.blocks[index].insts {
-            state.insert(inst_def(inst));
+            if let Some(dst) = inst_def(inst) {
+                state.insert(dst);
+            }
         }
         for target in successors(&function.blocks[index].term) {
             let target = target as usize;
@@ -868,7 +1129,9 @@ fn validate_definite_assignment(function: &JirFunction) -> JirResult<()> {
                     return Err(undefined(reg));
                 }
             }
-            state.insert(inst_def(inst));
+            if let Some(dst) = inst_def(inst) {
+                state.insert(dst);
+            }
         }
         if let Some(reg) = terminator_use(&block.term) {
             if !state.contains(reg) {
@@ -886,15 +1149,17 @@ fn switch_needs_chain(cases: &[(i64, u32)]) -> bool {
 }
 
 /// MIR blocks `lower_function` produces for `function`: the prologue, one per
-/// JIR block, the split blocks of each checked division, the extra blocks of
-/// a compare-chain switch, and one trap block per distinct trap code.
+/// JIR block, the split blocks of each checked division, select diamond,
+/// post-call trap check, compare-chain switch, unwind block, and one trap
+/// block per distinct trap code.
 pub fn lowered_block_count(function: &JirFunction) -> u64 {
     let mut count = 1 + function.blocks.len() as u64;
     let mut trap_codes = std::collections::HashSet::new();
+    let mut has_call = false;
     for block in &function.blocks {
         for inst in &block.insts {
-            if let JirInst::Binary { op, .. } = inst {
-                match *op {
+            match inst {
+                JirInst::Binary { op, .. } => match *op {
                     OP_DIV_S => {
                         count += 3;
                         trap_codes.insert(TRAP_DIV_BY_ZERO);
@@ -910,7 +1175,15 @@ pub fn lowered_block_count(function: &JirFunction) -> u64 {
                         trap_codes.insert(TRAP_DIV_BY_ZERO);
                     }
                     _ => {}
+                },
+                JirInst::Select { .. } => {
+                    count += 3;
                 }
+                JirInst::Call { .. } | JirInst::HostCall { .. } => {
+                    count += 1;
+                    has_call = true;
+                }
+                _ => {}
             }
         }
         match &block.term {
@@ -921,6 +1194,9 @@ pub fn lowered_block_count(function: &JirFunction) -> u64 {
             _ => {}
         }
     }
+    if has_call {
+        count += 1;
+    }
     count + trap_codes.len() as u64
 }
 
@@ -928,28 +1204,43 @@ pub fn lowered_block_count(function: &JirFunction) -> u64 {
 fn validate_lowerable(module: &JirModule) -> JirResult<()> {
     for function in &module.functions {
         let sig = &module.signatures[function.signature as usize];
-        if sig.params.iter().any(|&code| code != TYPE_I64) || (sig.result != TYPE_I64 && sig.result != TYPE_UNIT) {
-            return Err(JirError::new(
-                E_NOT_LOWERED,
-                "this seed lowers i64 parameters and an i64 or unit result only",
-            ));
-        }
-        if function
-            .reg_types
-            .iter()
-            .any(|&code| code != TYPE_I64 && code != TYPE_BOOL)
+        if sig.params.iter().any(|&code| !is_lowered_value_type(code))
+            || (!is_lowered_value_type(sig.result) && sig.result != TYPE_UNIT)
         {
             return Err(JirError::new(
                 E_NOT_LOWERED,
-                "this seed lowers i64 and bool registers only",
+                "this seed lowers i32, i64, f64, and bool parameters and i32, i64, f64, bool, or unit results",
             ));
+        }
+        if function.reg_types.iter().any(|&code| !is_lowered_value_type(code)) {
+            return Err(JirError::new(
+                E_NOT_LOWERED,
+                "this seed lowers i32, i64, f64, and bool registers only",
+            ));
+        }
+        for block in &function.blocks {
+            for inst in &block.insts {
+                if let JirInst::HostCall { args, .. } = inst {
+                    if args.len() > MAX_JIR_CALL_ARGS {
+                        return Err(JirError::new(
+                            E_NOT_LOWERED,
+                            format!("host_call supports at most {MAX_JIR_CALL_ARGS} arguments"),
+                        ));
+                    }
+                }
+            }
         }
     }
     Ok(())
 }
 
-/// Decode and validate a JIR v1 container. Nothing is compiled here.
-pub fn decode_and_validate(bytes: &[u8], limits: &JirLimits) -> JirResult<JirModule> {
+/// Decode and validate a JIR v1 container, allowing imports only when
+/// `allow_imports` is true (used internally for fuelled sandbox handles).
+pub(crate) fn decode_and_validate_with_imports(
+    bytes: &[u8],
+    limits: &JirLimits,
+    allow_imports: bool,
+) -> JirResult<JirModule> {
     let mut r = Reader::new(bytes);
     if r.take(4)? != JIR_MAGIC {
         return Err(JirError::new(E_MAGIC, "missing SJIR magic"));
@@ -999,9 +1290,9 @@ pub fn decode_and_validate(bytes: &[u8], limits: &JirLimits) -> JirResult<JirMod
         return Err(JirError::new(E_SECTION_MISSING, "functions section missing"));
     };
     let signatures = decode_signatures(types_payload, limits)?;
-    let import_count = match sections.get(&SECTION_IMPORTS) {
+    let imports = match sections.get(&SECTION_IMPORTS) {
         Some(payload) => decode_imports(payload, signatures.len())?,
-        None => 0,
+        None => Vec::new(),
     };
     let memory_count = match sections.get(&SECTION_MEMORIES) {
         Some(payload) => decode_memories(payload)?,
@@ -1014,7 +1305,7 @@ pub fn decode_and_validate(bytes: &[u8], limits: &JirLimits) -> JirResult<JirMod
 
     for function in &functions {
         let result = signatures[function.signature as usize].result;
-        validate_shape(function, result)?;
+        validate_shape(function, result, &signatures, &functions, &imports)?;
         validate_definite_assignment(function)?;
     }
     let lowered_blocks: u64 = functions.iter().map(lowered_block_count).sum();
@@ -1024,8 +1315,7 @@ pub fn decode_and_validate(bytes: &[u8], limits: &JirLimits) -> JirResult<JirMod
             format!("{lowered_blocks} lowered block(s) exceed the cap"),
         ));
     }
-    // The handle carries no allow-list yet, so the allowed set is empty.
-    if import_count != 0 {
+    if !allow_imports && !imports.is_empty() {
         return Err(JirError::new(
             E_IMPORT_NOT_ALLOWED,
             "the handle has no import allow-list; every import is refused",
@@ -1040,10 +1330,16 @@ pub fn decode_and_validate(bytes: &[u8], limits: &JirLimits) -> JirResult<JirMod
         target_id,
         host_abi_id,
         signatures,
+        imports,
         functions,
     };
     validate_lowerable(&module)?;
     Ok(module)
+}
+
+/// Decode and validate a JIR v1 container with an empty allow-list. Nothing is compiled here.
+pub fn decode_and_validate(bytes: &[u8], limits: &JirLimits) -> JirResult<JirModule> {
+    decode_and_validate_with_imports(bytes, limits, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1051,10 +1347,11 @@ pub fn decode_and_validate(bytes: &[u8], limits: &JirLimits) -> JirResult<JirMod
 // ---------------------------------------------------------------------------
 
 fn mir_type(code: u8) -> TypeId {
-    if code == TYPE_BOOL {
-        TypeId::BOOL
-    } else {
-        TypeId::I64
+    match code {
+        TYPE_I32 => TypeId::I32,
+        TYPE_F64 => TypeId::F64,
+        TYPE_BOOL => TypeId::BOOL,
+        _ => TypeId::I64,
     }
 }
 
@@ -1064,6 +1361,11 @@ struct FunctionLowering<'a> {
     reg_types: &'a [u8],
     trap_global: &'a str,
     trap_blocks: HashMap<i64, BlockId>,
+    unwind_block: Option<BlockId>,
+    serial: u64,
+    resolved_imports: &'a [JirImportTarget],
+    imports: &'a [JirImport],
+    signatures: &'a [JirSignature],
 }
 
 impl FunctionLowering<'_> {
@@ -1110,6 +1412,12 @@ impl FunctionLowering<'_> {
         dest
     }
 
+    fn const_float(&mut self, value: f64) -> VReg {
+        let dest = self.func.new_vreg();
+        self.emit(MirInst::ConstFloat { dest, value });
+        dest
+    }
+
     /// Read a register. Registers live in MIR locals, so a value never has to
     /// cross a MIR block boundary in a virtual register.
     fn load_as(&mut self, reg: u32, ty: TypeId) -> VReg {
@@ -1143,6 +1451,17 @@ impl FunctionLowering<'_> {
         dest
     }
 
+    fn cast(&mut self, source: VReg, from_ty: TypeId, to_ty: TypeId) -> VReg {
+        let dest = self.func.new_vreg();
+        self.emit(MirInst::Cast {
+            dest,
+            source,
+            from_ty,
+            to_ty,
+        });
+        dest
+    }
+
     /// Block that records `code` in the module's trap cell and returns 0.
     fn trap_block(&mut self, code: i64) -> BlockId {
         if let Some(block) = self.trap_blocks.get(&code) {
@@ -1164,6 +1483,21 @@ impl FunctionLowering<'_> {
         block
     }
 
+    /// Block that propagates an already-recorded callee trap without overwriting `trap_global`.
+    fn unwind_block(&mut self) -> BlockId {
+        if let Some(block) = self.unwind_block {
+            return block;
+        }
+        let block = self.func.new_block();
+        let saved = self.current;
+        self.current = block;
+        let zero = self.const_int(0);
+        self.terminate(Terminator::Return(Some(zero)));
+        self.current = saved;
+        self.unwind_block = Some(block);
+        block
+    }
+
     /// Branch to the trap block for `code` when `reg == value`; lowering
     /// continues in the fall-through block.
     fn trap_if_equal(&mut self, reg: u32, value: i64, code: i64) {
@@ -1180,14 +1514,70 @@ impl FunctionLowering<'_> {
         self.current = next;
     }
 
+    fn lower_unary(&mut self, op: u8, dst: u32, src: u32) {
+        let out = match op {
+            OP_I32_WRAP_I64 => {
+                let val = self.load_as(src, TypeId::I64);
+                self.cast(val, TypeId::I64, TypeId::I32)
+            }
+            OP_I64_EXTEND_I32_S => self.load_as(src, TypeId::I32),
+            OP_I64_EXTEND_I32_U => self.load_as(src, TypeId::U32),
+            OP_F64_CONVERT_I32_S => {
+                let val = self.load_as(src, TypeId::I32);
+                self.cast(val, TypeId::I32, TypeId::F64)
+            }
+            OP_F64_CONVERT_I32_U => {
+                let val = self.load_as(src, TypeId::U32);
+                self.cast(val, TypeId::U32, TypeId::F64)
+            }
+            OP_F64_CONVERT_I64_S => {
+                let val = self.load_as(src, TypeId::I64);
+                self.cast(val, TypeId::I64, TypeId::F64)
+            }
+            OP_F64_CONVERT_I64_U => {
+                let val = self.load_as(src, TypeId::U64);
+                self.cast(val, TypeId::U64, TypeId::F64)
+            }
+            OP_I32_TRUNC_F64_S => {
+                let val = self.load_as(src, TypeId::F64);
+                self.cast(val, TypeId::F64, TypeId::I32)
+            }
+            OP_I64_TRUNC_F64_S => {
+                let val = self.load_as(src, TypeId::F64);
+                self.cast(val, TypeId::F64, TypeId::I64)
+            }
+            _ => unreachable!("validated unary opcode 0x{op:02X}"),
+        };
+        self.store(dst, out);
+    }
+
     fn lower_binary(&mut self, op: u8, dst: u32, a: u32, b: u32) {
+        if is_float_binary_opcode(op) {
+            let left = self.load_as(a, TypeId::F64);
+            let right = self.load_as(b, TypeId::F64);
+            let mir_op = match op {
+                OP_FADD => BinOp::Add,
+                OP_FSUB => BinOp::Sub,
+                OP_FMUL => BinOp::Mul,
+                _ => BinOp::Div,
+            };
+            let result = self.binop(mir_op, left, right);
+            self.store(dst, result);
+            return;
+        }
+        let is_i32 = self.reg_types[a as usize] == TYPE_I32;
         let unsigned = matches!(op, OP_DIV_U | OP_REM_U | OP_SHR_U);
-        let operand_type = if unsigned { TypeId::U64 } else { TypeId::I64 };
+        let operand_type = match (is_i32, unsigned) {
+            (true, true) => TypeId::U32,
+            (true, false) => TypeId::I32,
+            (false, true) => TypeId::U64,
+            (false, false) => TypeId::I64,
+        };
         if matches!(op, OP_DIV_S | OP_DIV_U | OP_REM_S | OP_REM_U) {
             self.trap_if_equal(b, 0, TRAP_DIV_BY_ZERO);
         }
         if op == OP_DIV_S {
-            // INT64_MIN / -1 has no i64 quotient: trap instead of wrapping.
+            // MIN / -1 has no signed quotient: trap instead of wrapping.
             let divisor = self.load(b);
             let minus_one = self.const_int(-1);
             let is_minus_one = self.binop(BinOp::Eq, divisor, minus_one);
@@ -1200,7 +1590,7 @@ impl FunctionLowering<'_> {
             });
             self.current = check_min;
             let dividend = self.load(a);
-            let min = self.const_int(i64::MIN);
+            let min = self.const_int(if is_i32 { i64::from(i32::MIN) } else { i64::MIN });
             let is_min = self.binop(BinOp::Eq, dividend, min);
             let trap = self.trap_block(TRAP_INT_OVERFLOW);
             self.terminate(Terminator::Branch {
@@ -1211,7 +1601,7 @@ impl FunctionLowering<'_> {
             self.current = divide;
         }
         if op == OP_REM_S {
-            // x % -1 is 0 for every x, and INT64_MIN % -1 faults a raw x86_64
+            // x % -1 is 0 for every x, and MIN % -1 faults a raw x86_64
             // `idiv`: answer it here rather than rely on the backend's select.
             let divisor = self.load(b);
             let minus_one = self.const_int(-1);
@@ -1240,7 +1630,7 @@ impl FunctionLowering<'_> {
         let left = self.load_as(a, operand_type);
         let mut right = self.load_as(b, operand_type);
         if matches!(op, OP_SHL | OP_SHR_S | OP_SHR_U) {
-            let mask = self.const_int(63);
+            let mask = self.const_int(if is_i32 { 31 } else { 63 });
             right = self.binop(BinOp::BitAnd, right, mask);
         }
         let mir_op = match op {
@@ -1260,8 +1650,29 @@ impl FunctionLowering<'_> {
     }
 
     fn lower_compare(&mut self, op: u8, dst: u32, a: u32, b: u32) {
+        if is_float_compare_opcode(op) {
+            let left = self.load_as(a, TypeId::F64);
+            let right = self.load_as(b, TypeId::F64);
+            let mir_op = match op {
+                OP_FEQ => BinOp::Eq,
+                OP_FNE => BinOp::NotEq,
+                OP_FLT => BinOp::Lt,
+                OP_FLE => BinOp::LtEq,
+                OP_FGT => BinOp::Gt,
+                _ => BinOp::GtEq,
+            };
+            let result = self.binop(mir_op, left, right);
+            self.store(dst, result);
+            return;
+        }
+        let is_i32 = self.reg_types[a as usize] == TYPE_I32;
         let unsigned = matches!(op, OP_LT_U | OP_LE_U | OP_GT_U | OP_GE_U);
-        let operand_type = if unsigned { TypeId::U64 } else { TypeId::I64 };
+        let operand_type = match (is_i32, unsigned) {
+            (true, true) => TypeId::U32,
+            (true, false) => TypeId::I32,
+            (false, true) => TypeId::U64,
+            (false, false) => TypeId::I64,
+        };
         let left = self.load_as(a, operand_type);
         let right = self.load_as(b, operand_type);
         let mir_op = match op {
@@ -1275,18 +1686,100 @@ impl FunctionLowering<'_> {
         let result = self.binop(mir_op, left, right);
         self.store(dst, result);
     }
+
+    fn lower_select(&mut self, dst: u32, cond: u32, then_reg: u32, else_reg: u32) {
+        let cond_v = self.load_as(cond, TypeId::BOOL);
+        let then_block = self.func.new_block();
+        let else_block = self.func.new_block();
+        let join_block = self.func.new_block();
+        self.terminate(Terminator::Branch {
+            cond: cond_v,
+            then_block,
+            else_block,
+        });
+        self.current = then_block;
+        let tv = self.load(then_reg);
+        self.store(dst, tv);
+        self.terminate(Terminator::Jump(join_block));
+        self.current = else_block;
+        let ev = self.load(else_reg);
+        self.store(dst, ev);
+        self.terminate(Terminator::Jump(join_block));
+        self.current = join_block;
+    }
+
+    fn check_post_call_trap(&mut self) {
+        let trap_val = self.func.new_vreg();
+        self.emit(MirInst::GlobalLoad {
+            dest: trap_val,
+            global_name: self.trap_global.to_string(),
+            ty: TypeId::I64,
+        });
+        let zero = self.const_int(0);
+        let trapped = self.binop(BinOp::NotEq, trap_val, zero);
+        let unwind = self.unwind_block();
+        let cont = self.func.new_block();
+        self.terminate(Terminator::Branch {
+            cond: trapped,
+            then_block: unwind,
+            else_block: cont,
+        });
+        self.current = cont;
+    }
+
+    fn lower_call(&mut self, dst: Option<u32>, callee: u32, args: &[u32]) {
+        let arg_vregs: Vec<VReg> = args.iter().map(|r| self.load(*r)).collect();
+        let call_dest = dst.map(|_| self.func.new_vreg());
+        self.emit(MirInst::Call {
+            dest: call_dest,
+            target: CallTarget::from_name(&function_symbol(self.serial, callee as usize)),
+            args: arg_vregs,
+        });
+        if let (Some(d), Some(v)) = (dst, call_dest) {
+            self.store(d, v);
+        }
+        self.check_post_call_trap();
+    }
+
+    fn lower_host_call(&mut self, dst: Option<u32>, import_index: u32, args: &[u32]) {
+        let target_name = match &self.resolved_imports[import_index as usize] {
+            JirImportTarget::Native(sym) => sym.clone(),
+            JirImportTarget::Host { name, .. } => name.clone(),
+        };
+        let _sig = &self.signatures[self.imports[import_index as usize].signature as usize];
+        let arg_vregs: Vec<VReg> = args.iter().map(|r| self.load(*r)).collect();
+        let call_dest = dst.map(|_| self.func.new_vreg());
+        self.emit(MirInst::Call {
+            dest: call_dest,
+            target: CallTarget::from_name(&target_name),
+            args: arg_vregs,
+        });
+        if let (Some(d), Some(v)) = (dst, call_dest) {
+            self.store(d, v);
+        }
+        self.check_post_call_trap();
+    }
 }
 
 fn function_symbol(serial: u64, index: usize) -> String {
     format!("__jir_s{serial}_f{index}")
 }
 
-fn lower_function(function: &JirFunction, name: String, trap_global: &str, entry_global: Option<&str>) -> MirFunction {
+fn lower_function(
+    function: &JirFunction,
+    name: String,
+    trap_global: &str,
+    entry_global: Option<&str>,
+    serial: u64,
+    resolved_imports: &[JirImportTarget],
+    imports: &[JirImport],
+    signatures: &[JirSignature],
+) -> MirFunction {
     let mut func = MirFunction::new(name, TypeId::I64, Visibility::Public);
     for index in 0..function.param_count {
         func.params.push(MirLocal {
             name: format!("r{index}"),
-            ty: TypeId::I64,
+            ty: mir_type(function.reg_types[index]),
             kind: LocalKind::Parameter,
             is_ghost: false,
         });
@@ -1305,6 +1798,11 @@ fn lower_function(function: &JirFunction, name: String, trap_global: &str, entry
         reg_types: &function.reg_types,
         trap_global,
         trap_blocks: HashMap::new(),
+        unwind_block: None,
+        serial,
+        resolved_imports,
+        imports,
+        signatures,
     };
 
     // Prologue: the evidence counter, then a defined start value for every
@@ -1325,12 +1823,14 @@ fn lower_function(function: &JirFunction, name: String, trap_global: &str, entry
         });
     }
     for reg in function.param_count..function.reg_types.len() {
-        let initial = if function.reg_types[reg] == TYPE_BOOL {
-            let dest = lowering.func.new_vreg();
-            lowering.emit(MirInst::ConstBool { dest, value: false });
-            dest
-        } else {
-            lowering.const_int(0)
+        let initial = match function.reg_types[reg] {
+            TYPE_BOOL => {
+                let dest = lowering.func.new_vreg();
+                lowering.emit(MirInst::ConstBool { dest, value: false });
+                dest
+            }
+            TYPE_F64 => lowering.const_float(0.0),
+            _ => lowering.const_int(0),
         };
         lowering.store(reg as u32, initial);
     }
@@ -1341,8 +1841,16 @@ fn lower_function(function: &JirFunction, name: String, trap_global: &str, entry
         lowering.current = block_ids[index];
         for inst in &block.insts {
             match inst {
+                JirInst::ConstI32 { dst, value } => {
+                    let constant = lowering.const_int(i64::from(*value));
+                    lowering.store(*dst, constant);
+                }
                 JirInst::ConstI64 { dst, value } => {
                     let constant = lowering.const_int(*value);
+                    lowering.store(*dst, constant);
+                }
+                JirInst::ConstF64 { dst, bits } => {
+                    let constant = lowering.const_float(f64::from_bits(*bits));
                     lowering.store(*dst, constant);
                 }
                 JirInst::ConstBool { dst, value } => {
@@ -1354,8 +1862,21 @@ fn lower_function(function: &JirFunction, name: String, trap_global: &str, entry
                     let value = lowering.load(*src);
                     lowering.store(*dst, value);
                 }
+                JirInst::Unary { op, dst, src } => lowering.lower_unary(*op, *dst, *src),
                 JirInst::Binary { op, dst, a, b } => lowering.lower_binary(*op, *dst, *a, *b),
                 JirInst::Compare { op, dst, a, b } => lowering.lower_compare(*op, *dst, *a, *b),
+                JirInst::Select {
+                    dst,
+                    cond,
+                    then_reg,
+                    else_reg,
+                } => lowering.lower_select(*dst, *cond, *then_reg, *else_reg),
+                JirInst::Call { dst, callee, args } => lowering.lower_call(*dst, *callee, args),
+                JirInst::HostCall {
+                    dst,
+                    import_index,
+                    args,
+                } => lowering.lower_host_call(*dst, *import_index, args),
             }
         }
         match &block.term {
@@ -1414,6 +1935,9 @@ pub struct CompiledFunction {
     pub result: u8,
     /// Generated reader of the entry counter cell; `None` without evidence.
     pub entry_reader: Option<String>,
+    pub sandbox_ptr: Option<usize>,
+    pub sandbox_reader_ptr: Option<usize>,
+    pub apply_symbol: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1421,14 +1945,125 @@ pub struct CompiledModule {
     pub functions: Vec<CompiledFunction>,
     /// Generated function that returns the trap cell and clears it.
     pub trap_take: String,
+    pub sandbox_trap_take_ptr: Option<usize>,
+    pub stage_symbol: Option<String>,
 }
 
-/// Lower a validated module. `serial` makes every symbol unique per attempt.
+/// Lower a validated module with no imports (test helper & raw no-import path).
 pub fn lower_module(module: &JirModule, serial: u64) -> (MirModule, CompiledModule) {
+    lower_module_with_imports(module, serial, &[], true)
+}
+
+pub(crate) fn lower_module_with_imports(
+    module: &JirModule,
+    serial: u64,
+    resolved_imports: &[JirImportTarget],
+    emit_multiarg_adapters: bool,
+) -> (MirModule, CompiledModule) {
     let mut mir = MirModule::new();
     mir.name = Some(format!("jir_s{serial}"));
     let trap_global = format!("__jir_s{serial}_trap");
     mir.globals.push((trap_global.clone(), TypeId::I64, true));
+
+    for target in resolved_imports {
+        let name = match target {
+            JirImportTarget::Native(sym) => sym.clone(),
+            JirImportTarget::Host { name, .. } => name.clone(),
+        };
+        mir.extern_fn_names.insert(name);
+    }
+
+    let max_raw_params = if emit_multiarg_adapters {
+        module
+            .functions
+            .iter()
+            .map(|f| f.param_count)
+            .filter(|&n| n > 2 && n <= MAX_JIR_CALL_ARGS)
+            .max()
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut stage_symbol = None;
+    let mut arg_globals = Vec::new();
+    if max_raw_params > 2 {
+        for slot in 0..max_raw_params {
+            let g = format!("__jir_s{serial}_arg_{slot}");
+            mir.globals.push((g.clone(), TypeId::I64, true));
+            arg_globals.push(g);
+        }
+        let stage_name = format!("__jir_s{serial}_stage");
+        let mut stage = MirFunction::new(stage_name.clone(), TypeId::I64, Visibility::Public);
+        stage.params.push(MirLocal {
+            name: "slot".to_string(),
+            ty: TypeId::I64,
+            kind: LocalKind::Parameter,
+            is_ghost: false,
+        });
+        stage.params.push(MirLocal {
+            name: "val".to_string(),
+            ty: TypeId::I64,
+            kind: LocalKind::Parameter,
+            is_ghost: false,
+        });
+        let slot_addr = stage.new_vreg();
+        let slot_val = stage.new_vreg();
+        let val_addr = stage.new_vreg();
+        let arg_val = stage.new_vreg();
+        let default_b = stage.new_block();
+        let mut cases = Vec::with_capacity(max_raw_params);
+        let mut store_blocks = Vec::with_capacity(max_raw_params);
+        for _ in 0..max_raw_params {
+            let b = stage.new_block();
+            cases.push((cases.len() as i64, b));
+            store_blocks.push(b);
+        }
+        {
+            let entry = stage.block_mut(BlockId(0)).expect("entry block");
+            entry.instructions.push(MirInst::LocalAddr {
+                dest: slot_addr,
+                local_index: 0,
+            });
+            entry.instructions.push(MirInst::Load {
+                dest: slot_val,
+                addr: slot_addr,
+                ty: TypeId::I64,
+            });
+            entry.instructions.push(MirInst::LocalAddr {
+                dest: val_addr,
+                local_index: 1,
+            });
+            entry.instructions.push(MirInst::Load {
+                dest: arg_val,
+                addr: val_addr,
+                ty: TypeId::I64,
+            });
+            entry.terminator = Terminator::Switch {
+                discriminant: slot_val,
+                cases,
+                default: default_b,
+            };
+        }
+        for (slot, b_id) in store_blocks.into_iter().enumerate() {
+            let b = stage.block_mut(b_id).expect("store block");
+            b.instructions.push(MirInst::GlobalStore {
+                global_name: arg_globals[slot].clone(),
+                value: arg_val,
+                ty: TypeId::I64,
+            });
+            let z = stage.new_vreg();
+            let b = stage.block_mut(b_id).expect("store block");
+            b.instructions.push(MirInst::ConstInt { dest: z, value: 0 });
+            b.terminator = Terminator::Return(Some(z));
+        }
+        let z = stage.new_vreg();
+        let db = stage.block_mut(default_b).expect("default block");
+        db.instructions.push(MirInst::ConstInt { dest: z, value: 0 });
+        db.terminator = Terminator::Return(Some(z));
+        mir.functions.push(stage);
+        stage_symbol = Some(stage_name);
+    }
 
     let mut compiled = Vec::new();
     for (index, function) in module.functions.iter().enumerate() {
@@ -1442,6 +2077,10 @@ pub fn lower_module(module: &JirModule, serial: u64) -> (MirModule, CompiledModu
             symbol.clone(),
             &trap_global,
             entry_global.as_deref(),
+            serial,
+            resolved_imports,
+            &module.imports,
+            &module.signatures,
         ));
         let mut entry_reader = None;
         if let Some(global) = entry_global {
@@ -1459,11 +2098,40 @@ pub fn lower_module(module: &JirModule, serial: u64) -> (MirModule, CompiledModu
             mir.functions.push(reader);
             entry_reader = Some(reader_name);
         }
+        let mut apply_symbol = None;
+        if emit_multiarg_adapters && function.param_count > 2 && function.param_count <= MAX_JIR_CALL_ARGS {
+            let apply_name = format!("__jir_s{serial}_apply_f{index}");
+            let mut apply = MirFunction::new(apply_name.clone(), TypeId::I64, Visibility::Public);
+            let mut arg_vregs = Vec::with_capacity(function.param_count);
+            for slot in 0..function.param_count {
+                let v = apply.new_vreg();
+                let b = apply.block_mut(BlockId(0)).expect("entry block");
+                b.instructions.push(MirInst::GlobalLoad {
+                    dest: v,
+                    global_name: arg_globals[slot].clone(),
+                    ty: TypeId::I64,
+                });
+                arg_vregs.push(v);
+            }
+            let res = apply.new_vreg();
+            let b = apply.block_mut(BlockId(0)).expect("entry block");
+            b.instructions.push(MirInst::Call {
+                dest: Some(res),
+                target: CallTarget::from_name(&symbol),
+                args: arg_vregs,
+            });
+            b.terminator = Terminator::Return(Some(res));
+            mir.functions.push(apply);
+            apply_symbol = Some(apply_name);
+        }
         compiled.push(CompiledFunction {
             symbol,
             params: sig.params.clone(),
             result: sig.result,
             entry_reader,
+            sandbox_ptr: None,
+            sandbox_reader_ptr: None,
+            apply_symbol,
         });
     }
 
@@ -1491,6 +2159,8 @@ pub fn lower_module(module: &JirModule, serial: u64) -> (MirModule, CompiledModu
         CompiledModule {
             functions: compiled,
             trap_take,
+            sandbox_trap_take_ptr: None,
+            stage_symbol,
         },
     )
 }
@@ -1512,35 +2182,163 @@ pub(crate) fn forget_handle(handle: i64) {
     JIR_STATE.lock().unwrap().remove(&handle);
 }
 
-/// Decode, validate, lower and compile one module on `handle`.
+fn sffi_param_compatible(jir_ty: u8, cl_ty: cranelift_codegen::ir::Type) -> bool {
+    use cranelift_codegen::ir::types;
+    match jir_ty {
+        TYPE_I32 => cl_ty == types::I32 || cl_ty == types::I64,
+        TYPE_I64 => cl_ty == types::I64,
+        TYPE_F64 => cl_ty == types::F64,
+        TYPE_BOOL => cl_ty == types::I8 || cl_ty == types::I64,
+        _ => false,
+    }
+}
+
+fn sffi_return_compatible(jir_ty: u8, returns: &[cranelift_codegen::ir::Type]) -> bool {
+    use cranelift_codegen::ir::types;
+    match jir_ty {
+        TYPE_UNIT => returns.is_empty() || returns == [types::I64],
+        TYPE_I32 => returns == [types::I32] || returns == [types::I64],
+        TYPE_I64 => returns == [types::I64],
+        TYPE_F64 => returns == [types::F64],
+        TYPE_BOOL => returns == [types::I8] || returns == [types::I64],
+        _ => false,
+    }
+}
+
+fn marshal_arg(ty: u8, raw: i64) -> i64 {
+    match ty {
+        TYPE_I32 => (raw as i32) as i64,
+        TYPE_BOOL => (raw != 0) as i64,
+        _ => raw,
+    }
+}
+
+fn marshal_result(ty: u8, raw: i64) -> i64 {
+    match ty {
+        TYPE_I32 => (raw as i32) as i64,
+        TYPE_BOOL => ((raw & 0xff) != 0) as i64,
+        TYPE_UNIT => 0,
+        _ => raw,
+    }
+}
+
+/// Decode, validate, lower and compile one module on `handle` (either a
+/// fuelled `rt_jit_sandbox_create` handle or a raw `rt_jit_create` handle).
 /// `Ok(Err(_))` is a refused module: nothing was compiled or recorded.
 pub fn compile_ir(handle: i64, module_id: i64, bytes: &[u8], limits_blob: &[u8]) -> Result<JirResult<()>, String> {
-    let mut instances = JIT_INSTANCES.lock().unwrap();
-    let Some(em) = instances.get_mut(&handle) else {
+    let is_sandbox = jit_sandbox_native::is_sandbox_handle(handle);
+    if !is_sandbox && !JIT_INSTANCES.lock().unwrap().contains_key(&handle) {
         return Err(format!("rt_jit_compile_ir: invalid JIT handle {handle}"));
-    };
-    let mut state = JIR_STATE.lock().unwrap();
-    let handle_state = state.entry(handle).or_default();
+    }
 
     let limits = match JirLimits::decode(limits_blob) {
         Ok(limits) => limits,
         Err(error) => return Ok(Err(error)),
     };
+    let (module, serial) = {
+        let mut state = JIR_STATE.lock().unwrap();
+        let handle_state = state.entry(handle).or_default();
+        if handle_state.modules.contains_key(&module_id) {
+            return Ok(Err(JirError::new(
+                E_MODULE_ID_IN_USE,
+                format!("module id {module_id} is already compiled on this handle"),
+            )));
+        }
+        let module = match decode_and_validate_with_imports(bytes, &limits, is_sandbox) {
+            Ok(module) => module,
+            Err(error) => return Ok(Err(error)),
+        };
+        let serial = handle_state.next_serial;
+        handle_state.next_serial += 1;
+        (module, serial)
+    };
+
+    let mut resolved_imports = Vec::with_capacity(module.imports.len());
+    let mut host_bindings = Vec::new();
+    if is_sandbox {
+        for imp in &module.imports {
+            let Some(target) = jit_sandbox_native::sandbox_lookup_jir_import(handle, imp.op_id)? else {
+                return Ok(Err(JirError::new(
+                    E_IMPORT_NOT_ALLOWED,
+                    format!("import op_id {} is not in the sandbox allow-list", imp.op_id),
+                )));
+            };
+            let sig = &module.signatures[imp.signature as usize];
+            match &target {
+                JirImportTarget::Native(sym) => {
+                    if let Some(spec) = crate::codegen::runtime_sffi::spec_for(sym) {
+                        if spec.params.len() != sig.params.len()
+                            || !sig
+                                .params
+                                .iter()
+                                .zip(spec.params.iter())
+                                .all(|(&j, &c)| sffi_param_compatible(j, c))
+                            || !sffi_return_compatible(sig.result, spec.returns)
+                        {
+                            return Ok(Err(JirError::new(
+                                E_IMPORT_NOT_ALLOWED,
+                                format!("import '{sym}' signature does not match runtime declaration"),
+                            )));
+                        }
+                    }
+                }
+                JirImportTarget::Host { slot, .. } => {
+                    host_bindings.push((*slot, sig.params.clone(), sig.result));
+                }
+            }
+            resolved_imports.push(target);
+        }
+    }
+
+    let (mir, mut compiled) = lower_module_with_imports(&module, serial, &resolved_imports, !is_sandbox);
+
+    if is_sandbox {
+        let exports: Vec<(usize, String, Vec<u8>, u8)> = compiled
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (i, f.symbol.clone(), f.params.clone(), f.result))
+            .collect();
+        let reader_syms: Vec<Option<String>> = compiled
+            .functions
+            .iter()
+            .map(|f| f.entry_reader.clone())
+            .collect();
+        match jit_sandbox_native::sandbox_compile_jir(
+            handle,
+            module_id,
+            &mir,
+            &host_bindings,
+            &exports,
+            &compiled.trap_take,
+            &reader_syms,
+        )? {
+            Ok(sb_compiled) => {
+                compiled.sandbox_trap_take_ptr = Some(sb_compiled.trap_take_ptr);
+                for (i, func) in compiled.functions.iter_mut().enumerate() {
+                    func.sandbox_ptr = Some(sb_compiled.fn_ptrs[i]);
+                    func.sandbox_reader_ptr = sb_compiled.reader_ptrs[i];
+                }
+            }
+            Err((code, msg)) => return Ok(Err(JirError::new(code, msg))),
+        }
+    } else {
+        let mut instances = JIT_INSTANCES.lock().unwrap();
+        let Some(em) = instances.get_mut(&handle) else {
+            return Err(format!("rt_jit_compile_ir: invalid JIT handle {handle}"));
+        };
+        if let Err(error) = em.compile_module(&mir) {
+            return Ok(Err(JirError::new(E_CODEGEN, error)));
+        }
+    }
+
+    let mut state = JIR_STATE.lock().unwrap();
+    let handle_state = state.entry(handle).or_default();
     if handle_state.modules.contains_key(&module_id) {
         return Ok(Err(JirError::new(
             E_MODULE_ID_IN_USE,
             format!("module id {module_id} is already compiled on this handle"),
         )));
-    }
-    let module = match decode_and_validate(bytes, &limits) {
-        Ok(module) => module,
-        Err(error) => return Ok(Err(error)),
-    };
-    let serial = handle_state.next_serial;
-    handle_state.next_serial += 1;
-    let (mir, compiled) = lower_module(&module, serial);
-    if let Err(error) = em.compile_module(&mir) {
-        return Ok(Err(JirError::new(E_CODEGEN, error)));
     }
     handle_state.modules.insert(module_id, compiled);
     Ok(Ok(()))
@@ -1564,69 +2362,141 @@ pub fn call_desc(
     desc: &[u8],
     args: &[i64],
 ) -> Result<(i64, i64), String> {
+    let is_sandbox = jit_sandbox_native::is_sandbox_handle(handle);
+    if !is_sandbox && !JIT_INSTANCES.lock().unwrap().contains_key(&handle) {
+        return Err(format!("rt_jit_call_desc: invalid JIT handle {handle}"));
+    }
+
+    let (
+        fn_symbol,
+        fn_params,
+        fn_result,
+        sandbox_ptr,
+        sandbox_trap_take_ptr,
+        trap_take_sym,
+        stage_symbol,
+        apply_symbol,
+    ) = {
+        let state = JIR_STATE.lock().unwrap();
+        let Some(module) = state
+            .get(&handle)
+            .and_then(|handle_state| handle_state.modules.get(&module_id))
+        else {
+            return Ok((CALL_UNKNOWN_FUNCTION, 0));
+        };
+        let Some(function) = usize::try_from(function_index)
+            .ok()
+            .and_then(|index| module.functions.get(index))
+        else {
+            return Ok((CALL_UNKNOWN_FUNCTION, 0));
+        };
+        (
+            function.symbol.clone(),
+            function.params.clone(),
+            function.result,
+            function.sandbox_ptr,
+            module.sandbox_trap_take_ptr,
+            module.trap_take.clone(),
+            module.stage_symbol.clone(),
+            function.apply_symbol.clone(),
+        )
+    };
+
+    let mut expected = fn_params.clone();
+    expected.push(fn_result);
+    if desc != expected.as_slice() {
+        return Ok((CALL_DESCRIPTOR_MISMATCH, 0));
+    }
+    if args.len() != fn_params.len() {
+        return Ok((CALL_ARGUMENT_COUNT, 0));
+    }
+    if args.len() > MAX_JIR_CALL_ARGS {
+        return Ok((CALL_ARITY_NOT_SUPPORTED, 0));
+    }
+
+    let marshalled: Vec<i64> = args
+        .iter()
+        .zip(fn_params.iter())
+        .map(|(&raw, &ty)| marshal_arg(ty, raw))
+        .collect();
+
+    if let (Some(fn_ptr), Some(trap_take_ptr)) = (sandbox_ptr, sandbox_trap_take_ptr) {
+        let (status, raw) = jit_sandbox_native::sandbox_call_jir(handle, fn_ptr, &marshalled, trap_take_ptr)?;
+        if status != 0 {
+            return Ok((status, 0));
+        }
+        return Ok((0, marshal_result(fn_result, raw)));
+    }
+
     let instances = JIT_INSTANCES.lock().unwrap();
     let Some(em) = instances.get(&handle) else {
         return Err(format!("rt_jit_call_desc: invalid JIT handle {handle}"));
     };
-    let state = JIR_STATE.lock().unwrap();
-    let Some(module) = state
-        .get(&handle)
-        .and_then(|handle_state| handle_state.modules.get(&module_id))
-    else {
-        return Ok((CALL_UNKNOWN_FUNCTION, 0));
-    };
-    let Some(function) = usize::try_from(function_index)
-        .ok()
-        .and_then(|index| module.functions.get(index))
-    else {
-        return Ok((CALL_UNKNOWN_FUNCTION, 0));
-    };
-    let mut expected = function.params.clone();
-    expected.push(function.result);
-    if desc != expected.as_slice() {
-        return Ok((CALL_DESCRIPTOR_MISMATCH, 0));
-    }
-    if args.len() != function.params.len() {
-        return Ok((CALL_ARGUMENT_COUNT, 0));
-    }
-    if args.len() > 2 {
-        return Ok((CALL_ARITY_NOT_SUPPORTED, 0));
-    }
-    em.execute(&module.trap_take, &[])
+    em.execute(&trap_take_sym, &[])
         .map_err(|error| format!("rt_jit_call_desc: trap cell reset failed: {error}"))?;
-    let value = em
-        .execute(&function.symbol, args)
-        .map_err(|error| format!("rt_jit_call_desc: execution failed: {error}"))?;
+    let raw_value = if marshalled.len() <= 2 {
+        em.execute(&fn_symbol, &marshalled)
+            .map_err(|error| format!("rt_jit_call_desc: execution failed: {error}"))?
+    } else {
+        let stage = stage_symbol
+            .as_deref()
+            .ok_or_else(|| "rt_jit_call_desc: missing multi-arg stage helper".to_string())?;
+        let apply = apply_symbol
+            .as_deref()
+            .ok_or_else(|| "rt_jit_call_desc: missing multi-arg apply helper".to_string())?;
+        for (slot, &arg_val) in marshalled.iter().enumerate() {
+            em.execute(stage, &[slot as i64, arg_val])
+                .map_err(|error| format!("rt_jit_call_desc: argument stage failed: {error}"))?;
+        }
+        em.execute(apply, &[])
+            .map_err(|error| format!("rt_jit_call_desc: execution failed: {error}"))?
+    };
     let trap = em
-        .execute(&module.trap_take, &[])
+        .execute(&trap_take_sym, &[])
         .map_err(|error| format!("rt_jit_call_desc: trap cell read failed: {error}"))?;
     if trap != 0 {
         return Ok((trap, 0));
     }
-    Ok((0, value))
+    Ok((0, marshal_result(fn_result, raw_value)))
 }
 
 /// E3 evidence: the entry counter that the function's own prologue
 /// increments. The host never writes this cell; it is read by calling a
 /// generated reader. 0 for a function compiled without the evidence flag.
 pub fn entry_count(handle: i64, module_id: i64, function_index: i64) -> Result<i64, String> {
+    let is_sandbox = jit_sandbox_native::is_sandbox_handle(handle);
+    if !is_sandbox && !JIT_INSTANCES.lock().unwrap().contains_key(&handle) {
+        return Err(format!("rt_jit_entry_count: invalid JIT handle {handle}"));
+    }
+
+    let (entry_reader, sandbox_reader_ptr) = {
+        let state = JIR_STATE.lock().unwrap();
+        let Some(function) = state
+            .get(&handle)
+            .and_then(|handle_state| handle_state.modules.get(&module_id))
+            .and_then(|module| {
+                usize::try_from(function_index)
+                    .ok()
+                    .and_then(|index| module.functions.get(index))
+            })
+        else {
+            return Ok(-1);
+        };
+        (function.entry_reader.clone(), function.sandbox_reader_ptr)
+    };
+
+    if is_sandbox {
+        return match sandbox_reader_ptr {
+            Some(ptr) => jit_sandbox_native::sandbox_call_entry_reader(handle, ptr),
+            None => Ok(0),
+        };
+    }
+
     let instances = JIT_INSTANCES.lock().unwrap();
     let Some(em) = instances.get(&handle) else {
         return Err(format!("rt_jit_entry_count: invalid JIT handle {handle}"));
     };
-    let state = JIR_STATE.lock().unwrap();
-    let Some(function) = state
-        .get(&handle)
-        .and_then(|handle_state| handle_state.modules.get(&module_id))
-        .and_then(|module| {
-            usize::try_from(function_index)
-                .ok()
-                .and_then(|index| module.functions.get(index))
-        })
-    else {
-        return Ok(-1);
-    };
-    match &function.entry_reader {
+    match &entry_reader {
         Some(reader) => em
             .execute(reader, &[])
             .map_err(|error| format!("rt_jit_entry_count: read failed: {error}")),
@@ -1667,10 +2537,9 @@ fn int_array_arg(args: &[Value], index: usize, symbol: &str) -> Result<Vec<i64>,
 /// rt_jit_compile_ir(handle: i64, module_id: i64, module: [u8], limits: [u8]) -> text
 /// "" on success; otherwise "E-JIR-<code>: <detail>" and nothing is compiled.
 ///
-/// Compiled JIR has no fuel yet, so a module that never returns would hold the
-/// process-wide JIT lock for good. Until JIR compiles on a fuelled sandbox
-/// handle (design §8.5) the extern refuses with `E-JIR-060` unless the process
-/// sets `SIMPLE_JIT_IR_UNFUELLED=1`. Delete this gate with that change.
+/// Fuelled/allow-listed `rt_jit_sandbox_create` handles may compile and run
+/// JIR without `SIMPLE_JIT_IR_UNFUELLED=1`. Raw unfuelled `rt_jit_create()`
+/// handles remain fail-closed with `E-JIR-060` unless `SIMPLE_JIT_IR_UNFUELLED=1`.
 pub fn rt_jit_compile_ir(args: &[Value]) -> Result<Value, CompileError> {
     let enabled = std::env::var_os("SIMPLE_JIT_IR_UNFUELLED").is_some_and(|value| value == "1");
     compile_ir_extern(enabled, args)
@@ -1681,7 +2550,8 @@ pub(crate) fn compile_ir_extern(unfuelled_enabled: bool, args: &[Value]) -> Resu
     let module_id = int_arg(args, 1, "rt_jit_compile_ir")?;
     let bytes = bytes_arg(args, 2, "rt_jit_compile_ir")?;
     let limits = bytes_arg(args, 3, "rt_jit_compile_ir")?;
-    if !unfuelled_enabled {
+    let is_sandbox = jit_sandbox_native::is_sandbox_handle(handle);
+    if !is_sandbox && !unfuelled_enabled {
         let refusal = JirError::new(
             E_UNFUELLED,
             "the IR entry has no fuel; set SIMPLE_JIT_IR_UNFUELLED=1 to enable it",

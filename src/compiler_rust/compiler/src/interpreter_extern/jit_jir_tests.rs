@@ -7,6 +7,7 @@
 
 use super::*;
 use super::super::jit_native;
+use super::super::jit_sandbox_native;
 
 // --- container builder (test-only; the producer twin is jir_v1.spl) --------
 
@@ -18,10 +19,24 @@ fn put_i64(out: &mut Vec<u8>, value: i64) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
+fn const_i32(dst: u32, value: i32) -> Vec<u8> {
+    let mut out = vec![OP_CONST_I32];
+    put_u32(&mut out, dst);
+    out.extend_from_slice(&value.to_le_bytes());
+    out
+}
+
 fn const_i64(dst: u32, value: i64) -> Vec<u8> {
     let mut out = vec![OP_CONST_I64];
     put_u32(&mut out, dst);
     put_i64(&mut out, value);
+    out
+}
+
+fn const_f64(dst: u32, value: f64) -> Vec<u8> {
+    let mut out = vec![OP_CONST_F64];
+    put_u32(&mut out, dst);
+    out.extend_from_slice(&value.to_bits().to_le_bytes());
     out
 }
 
@@ -39,11 +54,44 @@ fn copy(dst: u32, src: u32) -> Vec<u8> {
     out
 }
 
+fn op2(op: u8, dst: u32, src: u32) -> Vec<u8> {
+    let mut out = vec![op];
+    put_u32(&mut out, dst);
+    put_u32(&mut out, src);
+    out
+}
+
 fn op3(op: u8, dst: u32, a: u32, b: u32) -> Vec<u8> {
     let mut out = vec![op];
     put_u32(&mut out, dst);
     put_u32(&mut out, a);
     put_u32(&mut out, b);
+    out
+}
+
+fn select_inst(dst: u32, cond: u32, then_reg: u32, else_reg: u32) -> Vec<u8> {
+    let mut out = vec![OP_SELECT];
+    put_u32(&mut out, dst);
+    put_u32(&mut out, cond);
+    put_u32(&mut out, then_reg);
+    put_u32(&mut out, else_reg);
+    out
+}
+
+fn call_inst(op: u8, dst: Option<u32>, target: u32, args: &[u32]) -> Vec<u8> {
+    let mut out = vec![op];
+    match dst {
+        Some(d) => {
+            out.push(1);
+            put_u32(&mut out, d);
+        }
+        None => out.push(0),
+    }
+    put_u32(&mut out, target);
+    put_u32(&mut out, args.len() as u32);
+    for a in args {
+        put_u32(&mut out, *a);
+    }
     out
 }
 
@@ -160,6 +208,43 @@ fn container(sections: &[(u32, Vec<u8>)]) -> Vec<u8> {
     put_u32(&mut out, (JIR_HEADER_LEN + body.len()) as u32);
     out.extend_from_slice(&body);
     out
+}
+
+fn module_with_imports(
+    signatures: &[(&[u8], u8)],
+    imports: &[(u32, u32, u32)],
+    functions: &[Func],
+    evidence: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut imports_payload = Vec::new();
+    put_u32(&mut imports_payload, imports.len() as u32);
+    for (op_id, sig, effects) in imports {
+        put_u32(&mut imports_payload, *op_id);
+        put_u32(&mut imports_payload, *sig);
+        put_u32(&mut imports_payload, *effects);
+    }
+    let mut sections = vec![(SECTION_TYPES, types_section(signatures))];
+    if !imports.is_empty() {
+        sections.push((SECTION_IMPORTS, imports_payload));
+    }
+    sections.push((SECTION_FUNCTIONS, functions_section(functions)));
+    if let Some(flags) = evidence {
+        sections.push((SECTION_EVIDENCE, evidence_section(flags)));
+    }
+    container(&sections)
+}
+
+fn new_sandbox_handle(imports: &str) -> i64 {
+    let Value::Int(handle) = jit_sandbox_native::rt_jit_sandbox_create(&[Value::text(imports)]).expect("sandbox")
+    else {
+        panic!("expected sandbox handle");
+    };
+    assert!(handle > 0);
+    handle
+}
+
+fn close_sandbox(handle: i64) {
+    jit_sandbox_native::rt_jit_sandbox_cleanup(&[Value::Int(handle)]).expect("cleanup");
 }
 
 fn module(signatures: &[(&[u8], u8)], functions: &[Func], evidence: Option<&[u8]>) -> Vec<u8> {
@@ -535,17 +620,55 @@ fn a_mismatched_descriptor_is_refused_before_any_code_is_entered() {
 }
 
 #[test]
-fn a_three_parameter_function_compiles_but_the_interim_call_path_refuses_it() {
+fn multi_arg_functions_execute_up_to_six_args_and_refuse_seven() {
     let handle = new_handle();
-    let function = Func {
+    let f3 = Func {
         signature: 0,
-        locals: vec![],
-        blocks: vec![block(vec![], ret(2))],
+        locals: vec![TYPE_I64],
+        blocks: vec![block(
+            vec![op3(OP_ADD, 3, 0, 1), op3(OP_ADD, 3, 3, 2)],
+            ret(3),
+        )],
     };
-    let bytes = module(&[(&[TYPE_I64, TYPE_I64, TYPE_I64], TYPE_I64)], &[function], None);
+    let f6 = Func {
+        signature: 1,
+        locals: vec![TYPE_I64],
+        blocks: vec![block(
+            vec![
+                op3(OP_ADD, 6, 0, 1),
+                op3(OP_ADD, 6, 6, 2),
+                op3(OP_ADD, 6, 6, 3),
+                op3(OP_ADD, 6, 6, 4),
+                op3(OP_ADD, 6, 6, 5),
+            ],
+            ret(6),
+        )],
+    };
+    let f7 = Func {
+        signature: 2,
+        locals: vec![],
+        blocks: vec![block(vec![], ret(6))],
+    };
+    let bytes = module(
+        &[
+            (&[TYPE_I64, TYPE_I64, TYPE_I64], TYPE_I64),
+            (&[TYPE_I64; 6], TYPE_I64),
+            (&[TYPE_I64; 7], TYPE_I64),
+        ],
+        &[f3, f6, f7],
+        None,
+    );
     assert_eq!(compile(handle, 1, &bytes), Ok(()));
     assert_eq!(
-        call(handle, 1, 0, &[TYPE_I64, TYPE_I64, TYPE_I64, TYPE_I64], &[1, 2, 3]),
+        call(handle, 1, 0, &[TYPE_I64, TYPE_I64, TYPE_I64, TYPE_I64], &[10, 20, 12]),
+        (0, 42)
+    );
+    assert_eq!(
+        call(handle, 1, 1, &[TYPE_I64; 7], &[1, 2, 3, 4, 5, 6]),
+        (0, 21)
+    );
+    assert_eq!(
+        call(handle, 1, 2, &[TYPE_I64; 8], &[1, 2, 3, 4, 5, 6, 7]),
         (CALL_ARITY_NOT_SUPPORTED, 0)
     );
     jit_native::cleanup_handle(handle);
@@ -792,15 +915,12 @@ fn instruction_rules_each_have_a_rejecting_fixture() {
         E_OPCODE
     );
     for reserved in [
-        OP_CONST_I32,
+        OP_CONST_F32,
         OP_ROTL,
+        OP_ROTR,
+        OP_CLZ,
+        OP_CTZ,
         OP_POPCNT,
-        0x40,
-        0x50,
-        0x60,
-        OP_SELECT,
-        OP_CALL,
-        OP_HOST_CALL,
     ] {
         assert_eq!(
             code_of(&one_block(I64_TO_I64, i64_local(), vec![vec![reserved]], ret(0))),
@@ -1012,15 +1132,7 @@ fn evidence_rules_each_have_a_rejecting_fixture() {
 fn types_this_seed_does_not_lower_are_reported_as_not_lowered() {
     let ret0 = || ret(0);
     assert_eq!(
-        code_of(&one_block((&[TYPE_I32], TYPE_I32), vec![], vec![], ret0())),
-        E_NOT_LOWERED
-    );
-    assert_eq!(
-        code_of(&one_block((&[TYPE_F64], TYPE_F64), vec![], vec![], ret0())),
-        E_NOT_LOWERED
-    );
-    assert_eq!(
-        code_of(&one_block((&[TYPE_BOOL], TYPE_BOOL), vec![], vec![], ret0())),
+        code_of(&one_block((&[TYPE_F32], TYPE_F32), vec![], vec![], ret0())),
         E_NOT_LOWERED
     );
     assert_eq!(
@@ -1703,4 +1815,435 @@ fn a_long_chain_of_checked_divisions_skips_the_quadratic_outline_walk() {
     let elapsed = started.elapsed();
     eprintln!("jir-chain: 16000 x div_s: {elapsed:?}");
     assert!(elapsed.as_secs() < 25, "16,000 div_s took {elapsed:?}");
+}
+
+// --- Phase A numeric/control/call + fuelled sandbox tests -------------------
+
+struct TestHost {
+    env: crate::value::Env,
+    functions: std::collections::HashMap<String, std::sync::Arc<simple_parser::ast::FunctionDef>>,
+    classes: std::collections::HashMap<String, std::sync::Arc<simple_parser::ast::ClassDef>>,
+    enums: std::collections::HashMap<String, std::sync::Arc<simple_parser::ast::EnumDef>>,
+    impl_methods: std::collections::HashMap<String, Vec<std::sync::Arc<simple_parser::ast::FunctionDef>>>,
+}
+
+impl TestHost {
+    fn new(source: &str) -> Self {
+        let mut functions = std::collections::HashMap::new();
+        if !source.is_empty() {
+            let module = simple_parser::Parser::new(source).parse().expect("host source parses");
+            for item in module.items {
+                if let simple_parser::ast::Node::Function(f) = item {
+                    functions.insert(f.name.clone(), std::sync::Arc::new(f));
+                }
+            }
+        }
+        Self {
+            env: crate::value::Env::new(),
+            functions,
+            classes: std::collections::HashMap::new(),
+            enums: std::collections::HashMap::new(),
+            impl_methods: std::collections::HashMap::new(),
+        }
+    }
+
+    fn invoke(&mut self, handle: i64, name: &str) -> i64 {
+        let Value::Int(status) = jit_sandbox_native::rt_jit_sandbox_invoke(
+            &[Value::Int(handle), Value::text(name)],
+            &mut self.env,
+            &mut self.functions,
+            &mut self.classes,
+            &self.enums,
+            &self.impl_methods,
+        )
+        .expect("invoke")
+        else {
+            panic!("status must be int");
+        };
+        status
+    }
+}
+
+fn sandbox_error_text(handle: i64) -> String {
+    match jit_sandbox_native::rt_jit_sandbox_error(&[Value::Int(handle)]).expect("error") {
+        Value::Str(s) => s.as_str().to_string(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn sandbox_steps_used(handle: i64) -> i64 {
+    match jit_sandbox_native::rt_jit_sandbox_steps_used(&[Value::Int(handle)]).expect("steps_used") {
+        Value::Int(v) => v,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn sandbox_set_budget(handle: i64, steps: i64, micros: i64) {
+    jit_sandbox_native::rt_jit_sandbox_set_budget(&[
+        Value::Int(handle),
+        Value::Int(steps),
+        Value::Int(micros),
+        Value::Int(0),
+    ])
+    .expect("set_budget");
+}
+
+#[test]
+fn fuelled_sandbox_runs_jir_without_env_override_while_raw_remains_refused() {
+    let raw = new_handle();
+    let sandbox = new_sandbox_handle("");
+    assert_ne!(raw, sandbox, "raw and sandbox handles must never collide");
+
+    let ir = sum_to_module(Some(&[EVIDENCE_ENTRY_COUNTER]));
+    let raw_args = [
+        Value::Int(raw),
+        Value::Int(1),
+        byte_values(&ir),
+        byte_values(&[]),
+    ];
+    let Value::Str(raw_err) = compile_ir_extern(false, &raw_args).expect("raw extern") else {
+        panic!("expected text refusal");
+    };
+    assert_eq!(
+        raw_err.as_str(),
+        "E-JIR-060: the IR entry has no fuel; set SIMPLE_JIT_IR_UNFUELLED=1 to enable it"
+    );
+
+    let sb_args = [
+        Value::Int(sandbox),
+        Value::Int(1),
+        byte_values(&ir),
+        byte_values(&[]),
+    ];
+    let Value::Str(sb_res) = compile_ir_extern(false, &sb_args).expect("sandbox extern") else {
+        panic!("expected empty text");
+    };
+    assert_eq!(sb_res.as_str(), "");
+    assert_eq!(ir_function_count(sandbox, 1), 1);
+    assert_eq!(call(sandbox, 1, 0, &[TYPE_I64, TYPE_I64], &[10]), (0, 55));
+    assert_eq!(entry_count(sandbox, 1, 0), Ok(1));
+    assert!(sandbox_steps_used(sandbox) > 0);
+
+    jit_native::cleanup_handle(raw);
+    close_sandbox(sandbox);
+    assert_eq!(ir_function_count(sandbox, 1), -1);
+}
+
+#[test]
+fn fuelled_sandbox_infinite_jir_loop_traps_at_step_limit() {
+    let sandbox = new_sandbox_handle("");
+    sandbox_set_budget(sandbox, 500, 0);
+    // fn spin(x: i64) -> i64 { loop {} }
+    let spin = Func {
+        signature: 0,
+        locals: vec![],
+        blocks: vec![block(vec![], jump(0))],
+    };
+    let bytes = module(&[I64_TO_I64], &[spin], None);
+    let sb_args = [
+        Value::Int(sandbox),
+        Value::Int(1),
+        byte_values(&bytes),
+        byte_values(&[]),
+    ];
+    let Value::Str(res) = compile_ir_extern(false, &sb_args).expect("compile") else {
+        panic!("expected text");
+    };
+    assert_eq!(res.as_str(), "");
+    let (status, _) = call(sandbox, 1, 0, &[TYPE_I64, TYPE_I64], &[0]);
+    assert_eq!(status, crate::codegen::jit_sandbox::TRAP_STEPS);
+    assert_eq!(sandbox_error_text(sandbox), "script execution step limit reached");
+    assert_eq!(sandbox_steps_used(sandbox), 500);
+    close_sandbox(sandbox);
+}
+
+#[test]
+fn i32_arithmetic_shifts_div_traps_and_width_conversions() {
+    let sandbox = new_sandbox_handle("");
+    // f0(a: i32, b: i32) -> i32:
+    // wrapping add/sub/mul, masked shift (b & 31), shr_s vs shr_u, i32_wrap + extend_s/u
+    let wrapping_add = Func {
+        signature: 0,
+        locals: vec![TYPE_I32],
+        blocks: vec![block(vec![op3(OP_ADD, 2, 0, 1)], ret(2))],
+    };
+    let shift_right_signed = Func {
+        signature: 0,
+        locals: vec![TYPE_I32],
+        blocks: vec![block(vec![op3(OP_SHR_S, 2, 0, 1)], ret(2))],
+    };
+    let shift_right_unsigned = Func {
+        signature: 0,
+        locals: vec![TYPE_I32],
+        blocks: vec![block(vec![op3(OP_SHR_U, 2, 0, 1)], ret(2))],
+    };
+    let div_signed = Func {
+        signature: 0,
+        locals: vec![TYPE_I32],
+        blocks: vec![block(vec![op3(OP_DIV_S, 2, 0, 1)], ret(2))],
+    };
+    let conversions = Func {
+        signature: 1, // (i64) -> i64
+        locals: vec![TYPE_I32, TYPE_I64, TYPE_I64],
+        blocks: vec![block(
+            vec![
+                op2(OP_I32_WRAP_I64, 1, 0),
+                op2(OP_I64_EXTEND_I32_S, 2, 1),
+                op2(OP_I64_EXTEND_I32_U, 3, 1),
+                op3(OP_ADD, 2, 2, 3),
+            ],
+            ret(2),
+        )],
+    };
+    let bytes = module(
+        &[(&[TYPE_I32, TYPE_I32], TYPE_I32), I64_TO_I64],
+        &[wrapping_add, shift_right_signed, shift_right_unsigned, div_signed, conversions],
+        None,
+    );
+    assert_eq!(compile(sandbox, 1, &bytes), Ok(()));
+    assert_eq!(call(sandbox, 1, 0, &[TYPE_I32, TYPE_I32, TYPE_I32], &[i32::MAX as i64, 1]), (0, i32::MIN as i64));
+    // Shift count 33 wraps to & 31 == 1!
+    assert_eq!(call(sandbox, 1, 1, &[TYPE_I32, TYPE_I32, TYPE_I32], &[-8, 33]), (0, -4));
+    assert_eq!(
+        call(sandbox, 1, 2, &[TYPE_I32, TYPE_I32, TYPE_I32], &[-1, 1]),
+        (0, 0x7FFF_FFFF)
+    );
+    assert_eq!(call(sandbox, 1, 3, &[TYPE_I32, TYPE_I32, TYPE_I32], &[10, 0]), (TRAP_DIV_BY_ZERO, 0));
+    assert_eq!(
+        call(sandbox, 1, 3, &[TYPE_I32, TYPE_I32, TYPE_I32], &[i32::MIN as i64, -1]),
+        (TRAP_INT_OVERFLOW, 0)
+    );
+    // 0x1_FFFF_FFFF wraps to -1i32; extend_s = -1, extend_u = 4294967295; sum = 4294967294
+    assert_eq!(
+        call(sandbox, 1, 4, &[TYPE_I64, TYPE_I64], &[0x1_FFFF_FFFF]),
+        (0, 4294967294)
+    );
+    close_sandbox(sandbox);
+}
+
+#[test]
+fn f64_arithmetic_comparisons_and_conversions_match_ieee754() {
+    let sandbox = new_sandbox_handle("");
+    // f0(a: f64, b: f64) -> f64: (a + b) * (a - b) / b
+    let f64_expr = Func {
+        signature: 0,
+        locals: vec![TYPE_F64, TYPE_F64],
+        blocks: vec![block(
+            vec![
+                op3(OP_FADD, 2, 0, 1),
+                op3(OP_FSUB, 3, 0, 1),
+                op3(OP_FMUL, 2, 2, 3),
+                op3(OP_FDIV, 2, 2, 1),
+            ],
+            ret(2),
+        )],
+    };
+    // f1(a: f64, b: f64) -> bool: a < b
+    let f64_lt = Func {
+        signature: 1,
+        locals: vec![TYPE_BOOL],
+        blocks: vec![block(vec![op3(OP_FLT, 2, 0, 1)], ret(2))],
+    };
+    // f2(a: f64, b: f64) -> bool: a != b (true for NaN)
+    let f64_ne = Func {
+        signature: 1,
+        locals: vec![TYPE_BOOL],
+        blocks: vec![block(vec![op3(OP_FNE, 2, 0, 1)], ret(2))],
+    };
+    // f3(n: i32) -> f64: convert unsigned i32 + 1.5 -> f64 -> trunc i32 -> f64
+    let conv_roundtrip = Func {
+        signature: 2, // (i32) -> i64
+        locals: vec![TYPE_F64, TYPE_F64, TYPE_I64],
+        blocks: vec![block(
+            vec![
+                op2(OP_F64_CONVERT_I32_U, 1, 0),
+                const_f64(2, 0.5),
+                op3(OP_FADD, 1, 1, 2),
+                op2(OP_I64_TRUNC_F64_S, 3, 1),
+            ],
+            ret(3),
+        )],
+    };
+    let bytes = module(
+        &[
+            (&[TYPE_F64, TYPE_F64], TYPE_F64),
+            (&[TYPE_F64, TYPE_F64], TYPE_BOOL),
+            (&[TYPE_I32], TYPE_I64),
+        ],
+        &[f64_expr, f64_lt, f64_ne, conv_roundtrip],
+        None,
+    );
+    assert_eq!(compile(sandbox, 1, &bytes), Ok(()));
+    let (st, bits) = call(
+        sandbox,
+        1,
+        0,
+        &[TYPE_F64, TYPE_F64, TYPE_F64],
+        &[(5.0f64).to_bits() as i64, (3.0f64).to_bits() as i64],
+    );
+    assert_eq!(st, 0);
+    // (5 + 3) * (5 - 3) / 3 = 16 / 3
+    assert!((f64::from_bits(bits as u64) - (16.0 / 3.0)).abs() < 1e-12);
+    assert_eq!(
+        call(
+            sandbox,
+            1,
+            1,
+            &[TYPE_F64, TYPE_F64, TYPE_BOOL],
+            &[(2.5f64).to_bits() as i64, (3.0f64).to_bits() as i64]
+        ),
+        (0, 1)
+    );
+    assert_eq!(
+        call(
+            sandbox,
+            1,
+            2,
+            &[TYPE_F64, TYPE_F64, TYPE_BOOL],
+            &[f64::NAN.to_bits() as i64, f64::NAN.to_bits() as i64]
+        ),
+        (0, 1)
+    );
+    assert_eq!(
+        call(sandbox, 1, 3, &[TYPE_I32, TYPE_I64], &[-1i32 as i64]),
+        (0, 4294967295) // 4294967295.0 + 0.5 truncated to i64
+    );
+    close_sandbox(sandbox);
+}
+
+#[test]
+fn select_direct_call_and_trap_unwind_work_end_to_end() {
+    let sandbox = new_sandbox_handle("");
+    // f0(n: i64) -> i64: recursive factorial via OP_SELECT / OP_CALL
+    // r0 = n, r1 = cond, r2 = one, r3 = dec, r4 = sub_res, r5 = res
+    let fact = Func {
+        signature: 0,
+        locals: vec![TYPE_BOOL, TYPE_I64, TYPE_I64, TYPE_I64, TYPE_I64],
+        blocks: vec![
+            block(
+                vec![const_i64(2, 1), op3(OP_LE_S, 1, 0, 2)],
+                branch(1, 1, 2),
+            ),
+            block(vec![], ret(2)),
+            block(
+                vec![
+                    op3(OP_SUB, 3, 0, 2),
+                    call_inst(OP_CALL, Some(4), 0, &[3]),
+                    op3(OP_MUL, 5, 0, 4),
+                ],
+                ret(5),
+            ),
+        ],
+    };
+    // f1(c: bool, a: f64, b: f64) -> f64: OP_SELECT on f64
+    let sel_f64 = Func {
+        signature: 1,
+        locals: vec![TYPE_F64],
+        blocks: vec![block(vec![select_inst(3, 0, 1, 2)], ret(3))],
+    };
+    // f2(x: i64) -> Unit: traps if x == 0
+    let unit_may_trap = Func {
+        signature: 2,
+        locals: vec![TYPE_I64, TYPE_BOOL],
+        blocks: vec![
+            block(vec![const_i64(1, 0), op3(OP_EQ, 2, 0, 1)], branch(2, 1, 2)),
+            block(vec![], trap(42)),
+            block(vec![], ret_unit()),
+        ],
+    };
+    // f3(x: i64) -> i64: calls f2(x), returns 99 if it did not trap
+    let call_unit_and_unwind = Func {
+        signature: 0,
+        locals: vec![TYPE_I64],
+        blocks: vec![block(
+            vec![call_inst(OP_CALL, None, 2, &[0]), const_i64(1, 99)],
+            ret(1),
+        )],
+    };
+    let bytes = module(
+        &[I64_TO_I64, (&[TYPE_BOOL, TYPE_F64, TYPE_F64], TYPE_F64), (&[TYPE_I64], TYPE_UNIT)],
+        &[fact, sel_f64, unit_may_trap, call_unit_and_unwind],
+        None,
+    );
+    assert_eq!(compile(sandbox, 1, &bytes), Ok(()));
+    assert_eq!(call(sandbox, 1, 0, &[TYPE_I64, TYPE_I64], &[6]), (0, 720));
+    let (st, sbits) = call(
+        sandbox,
+        1,
+        1,
+        &[TYPE_BOOL, TYPE_F64, TYPE_F64, TYPE_F64],
+        &[1, (1.25f64).to_bits() as i64, (9.5f64).to_bits() as i64],
+    );
+    assert_eq!(st, 0);
+    assert_eq!(f64::from_bits(sbits as u64), 1.25);
+    assert_eq!(call(sandbox, 1, 3, &[TYPE_I64, TYPE_I64], &[5]), (0, 99));
+    assert_eq!(call(sandbox, 1, 3, &[TYPE_I64, TYPE_I64], &[0]), (42, 0));
+    close_sandbox(sandbox);
+}
+
+#[test]
+fn sandbox_import_allow_list_admits_native_and_host_calls_and_refuses_unlisted() {
+    // Module declaring two imports: op_id 1 -> (i64, i64) -> i64, op_id 2 -> (f64) -> f64
+    let f_native = Func {
+        signature: 0, // (i64, i64) -> i64
+        locals: vec![TYPE_I64],
+        blocks: vec![block(vec![call_inst(OP_HOST_CALL, Some(2), 0, &[0, 1])], ret(2))],
+    };
+    let f_abs = Func {
+        signature: 1, // (f64) -> f64
+        locals: vec![TYPE_F64],
+        blocks: vec![block(vec![call_inst(OP_HOST_CALL, Some(1), 1, &[0])], ret(1))],
+    };
+    let bytes = module_with_imports(
+        &[I64_I64_TO_I64, (&[TYPE_F64], TYPE_F64)],
+        &[(1, 0, 0), (2, 1, 0)],
+        &[f_native, f_abs],
+        None,
+    );
+
+    // Unlisted import fails with E_IMPORT_NOT_ALLOWED.
+    let empty_sb = new_sandbox_handle("");
+    assert_eq!(
+        compile(empty_sb, 1, &bytes).expect_err("unlisted import").code,
+        E_IMPORT_NOT_ALLOWED
+    );
+    close_sandbox(empty_sb);
+
+    // Allow-listed native imports run cleanly under call_desc.
+    let native_sb = new_sandbox_handle("jir:1=rt_math_gcd jir:2=rt_math_abs");
+    assert_eq!(compile(native_sb, 1, &bytes), Ok(()));
+    assert_eq!(call(native_sb, 1, 0, &[TYPE_I64, TYPE_I64, TYPE_I64], &[48, 18]), (0, 6));
+    let (st, abits) = call(
+        native_sb,
+        1,
+        1,
+        &[TYPE_F64, TYPE_F64],
+        &[(-42.5f64).to_bits() as i64],
+    );
+    assert_eq!(st, 0);
+    assert_eq!(f64::from_bits(abits as u64), 42.5);
+    close_sandbox(native_sb);
+
+    // Allow-listed interpreter host import runs via rt_jit_sandbox_invoke.
+    let host_only = module_with_imports(
+        &[I64_I64_TO_I64],
+        &[(7, 0, 0)],
+        &[Func {
+            signature: 0,
+            locals: vec![TYPE_I64],
+            blocks: vec![block(vec![call_inst(OP_HOST_CALL, Some(2), 0, &[0, 1])], ret(2))],
+        }],
+        None,
+    );
+    let host_sb = new_sandbox_handle("jir:7=host:host_mul_plus");
+    assert_eq!(compile(host_sb, 5, &host_only), Ok(()));
+    jit_sandbox_native::rt_jit_sandbox_arg_i64(&[Value::Int(host_sb), Value::Int(6)]).unwrap();
+    jit_sandbox_native::rt_jit_sandbox_arg_i64(&[Value::Int(host_sb), Value::Int(7)]).unwrap();
+    let mut host = TestHost::new("fn host_mul_plus(a: i64, b: i64) -> i64:\n    a * b + 1\n");
+    assert_eq!(host.invoke(host_sb, "__jir_m5_f0"), 0);
+    let Value::Int(v) = jit_sandbox_native::rt_jit_sandbox_result_i64(&[Value::Int(host_sb)]).unwrap() else {
+        panic!("expected int result");
+    };
+    assert_eq!(v, 43);
+    close_sandbox(host_sb);
 }

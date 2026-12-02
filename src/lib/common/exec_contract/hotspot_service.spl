@@ -1,0 +1,509 @@
+#![allow(primitive_api)] # Shared Hotspot Execution Service: numeric ProfileKey counters, tier transitions, and CodeVersion lifecycle
+# MDSOC: feature dimension
+# Shared execution contract: Hotspot Execution Service.
+#
+# Design:
+#   doc/05_design/compiler/jit/shared_hotspot_execution_service.md (§3-§11)
+#   doc/05_design/ui/web/simple_web_shared_execution.md (D01-D14)
+#
+# Pure Simple contract over `exec_contract` only (no compiler internals, no
+# runtime I/O, no browser DOM dependencies). Identically reusable by Simple,
+# Page-Simple, and Web JS / WASM.
+use std.common.exec_contract.abi.{AbiDescriptor}
+use std.common.exec_contract.host_operation.{HostOperation}
+use std.common.exec_contract.function_unit.{
+    ExecLanguage, ExecTier, FunctionUnit, RecoveryCapability, TierEligibility,
+    CompileBudget, exec_language_code, exec_tier_code, compile_budget_tighten,
+    function_unit_admission, function_unit_eligibility
+}
+use std.common.exec_contract.profile_key.{
+    ProfileKey, ProfileInstrumentation, ProfileCounterKind, ProfileTable,
+    profile_key_equal
+}
+
+pub enum SharedExecTier:
+    Interpreted
+    Bytecode
+    SandboxedJit
+    OptimizingJit
+
+pub fn shared_exec_tier_code(tier: SharedExecTier) -> i64:
+    match tier:
+        case Interpreted: 0
+        case Bytecode: 1
+        case SandboxedJit: 2
+        case OptimizingJit: 3
+
+pub fn shared_exec_tier_name(tier: SharedExecTier) -> text:
+    match tier:
+        case Interpreted: "interpreted"
+        case Bytecode: "bytecode"
+        case SandboxedJit: "sandboxed_jit"
+        case OptimizingJit: "optimizing_jit"
+
+pub enum CodeVersionState:
+    Unpublished
+    Current
+    Superseded
+    Retired
+    Invalid
+
+pub fn code_version_state_code(state: CodeVersionState) -> i64:
+    match state:
+        case Unpublished: 0
+        case Current: 1
+        case Superseded: 2
+        case Retired: 3
+        case Invalid: 4
+
+pub struct CodeVersion:
+    version_id: u64
+    key: ProfileKey
+    tier: SharedExecTier
+    state: CodeVersionState
+    compiled_module_id: i64
+    compiled_fn_index: i64
+    reason: text
+    native_entries: i64
+    traps: i64
+
+pub struct FailureRecord:
+    key: ProfileKey
+    reason: text
+    epoch: u64
+    attempts: i64
+    cooldown_remaining: i64
+
+pub struct BenefitInput:
+    expected_remaining_calls: i64
+    lower_tier_call_ns: i64
+    target_tier_call_ns: i64
+    compile_ns: i64
+    margin_ns: i64
+
+val _HOTSPOT_I64_MAX: i64 = 0x7FFFFFFFFFFFFFFFi64
+
+fn _sat_mul(a: i64, b: i64) -> i64:
+    if a <= 0 or b <= 0:
+        return 0
+    if a > _HOTSPOT_I64_MAX / b:
+        return _HOTSPOT_I64_MAX
+    a * b
+
+fn _sat_add(a: i64, b: i64) -> i64:
+    if a <= 0:
+        if b <= 0: return 0
+        return b
+    if b <= 0:
+        return a
+    if a > _HOTSPOT_I64_MAX - b:
+        return _HOTSPOT_I64_MAX
+    a + b
+
+# Benefit inequality: expected_remaining_calls * (lower - target) > compile + margin
+pub fn hotspot_benefit_allows_compile(input: BenefitInput) -> bool:
+    if input.expected_remaining_calls <= 0:
+        return false
+    val gain_per_call = input.lower_tier_call_ns - input.target_tier_call_ns
+    if gain_per_call <= 0:
+        return false
+    val saved = _sat_mul(input.expected_remaining_calls, gain_per_call)
+    val cost = _sat_add(input.compile_ns, input.margin_ns)
+    saved > cost
+
+pub struct HotspotServiceConfig:
+    bytecode_threshold: i64
+    jit_threshold: i64
+    allow_bytecode: bool
+    allow_jit: bool
+    compile_budget: CompileBudget
+    failure_cooldown: i64
+
+pub fn hotspot_service_config(bytecode_threshold: i64, jit_threshold: i64) -> HotspotServiceConfig:
+    HotspotServiceConfig(
+        bytecode_threshold: bytecode_threshold,
+        jit_threshold: jit_threshold,
+        allow_bytecode: true,
+        allow_jit: true,
+        compile_budget: CompileBudget(compile_ns: 50_000_000, code_bytes: 262_144, transient_bytes: 2_097_152),
+        failure_cooldown: 0
+    )
+
+pub fn hotspot_service_config_default() -> HotspotServiceConfig:
+    hotspot_service_config(8, 64)
+
+pub struct SharedHotspotDecision:
+    key: ProfileKey
+    from_tier: SharedExecTier
+    to_tier: SharedExecTier
+    should_compile: bool
+    eligibility: TierEligibility
+    reason: text
+    total_hotness: i64
+
+fn _hotspot_instr_code(kind: ProfileInstrumentation) -> i64:
+    match kind:
+        case Counter: 1
+        case Sampled: 2
+        case Traced: 3
+
+fn _hotspot_key_tag(k: ProfileKey) -> text:
+    val l = exec_language_code(k.language)
+    val i = _hotspot_instr_code(k.instrumentation)
+    "{l}:{k.module_id}:{k.function_index}:{k.site_index}:{k.semantic_version}:{k.target_id}:{k.runtime_version}:{k.host_abi_id}:{i}:{k.policy_id}:{k.context_epoch}"
+
+fn _version_is_current(state: CodeVersionState) -> bool:
+    match state:
+        case Current: true
+        case _: false
+
+fn _version_is_superseded(state: CodeVersionState) -> bool:
+    match state:
+        case Superseded: true
+        case _: false
+
+pub class HotspotService:
+    config: HotspotServiceConfig
+    units: [FunctionUnit]
+    recoveries: [RecoveryCapability]
+    keys: [ProfileKey]
+    slot_by_key_tag: Dict<text, i64>
+    profiles: ProfileTable
+    calls_by_slot: [i64]
+    backedges_by_slot: [i64]
+    native_entries_by_slot: [i64]
+    tiers: [SharedExecTier]
+    versions: [CodeVersion]
+    failures: [FailureRecord]
+    current_epoch: u64
+    next_version_id: u64
+    e0_unit_count: i64
+    e1_compiled_count: i64
+    e2_native_entry_count: i64
+    e3_rejected_count: i64
+
+    static fn create(config: HotspotServiceConfig) -> HotspotService:
+        HotspotService(
+            config: config,
+            units: [],
+            recoveries: [],
+            keys: [],
+            slot_by_key_tag: {},
+            profiles: ProfileTable(keys: [], counters: []),
+            calls_by_slot: [],
+            backedges_by_slot: [],
+            native_entries_by_slot: [],
+            tiers: [],
+            versions: [],
+            failures: [],
+            current_epoch: 1u64,
+            next_version_id: 1u64,
+            e0_unit_count: 0,
+            e1_compiled_count: 0,
+            e2_native_entry_count: 0,
+            e3_rejected_count: 0
+        )
+
+    fn _find_slot(key: ProfileKey) -> i64:
+        val tag = _hotspot_key_tag(key)
+        if self.slot_by_key_tag.has(tag):
+            val idx = self.slot_by_key_tag[tag]
+            if idx >= 0 and idx < self.keys.len() and profile_key_equal(self.keys[idx], key):
+                return idx
+        for index in 0..self.keys.len():
+            if profile_key_equal(self.keys[index], key):
+                return index
+        -1
+
+    fn _find_failure(key: ProfileKey) -> i64:
+        for index in 0..self.failures.len():
+            if profile_key_equal(self.failures[index].key, key):
+                return index
+        -1
+
+    # Register an execution unit + bind-time host imports + recovery mechanism.
+    # Eligibility is computed strictly via `function_unit_eligibility(unit, recovery)`
+    # with zero ad-hoc `safe_deopt` flag.
+    me register_unit(unit: FunctionUnit, key: ProfileKey, recovery: RecoveryCapability, bound: [HostOperation]) -> text:
+        val admission = function_unit_admission(unit, bound)
+        if admission != "":
+            self.e3_rejected_count = self.e3_rejected_count + 1
+            return admission
+        val existing = self._find_slot(key)
+        if existing >= 0:
+            self.units[existing] = unit
+            self.recoveries[existing] = recovery
+            return ""
+        val slot = self.keys.len()
+        self.units.push(unit)
+        self.recoveries.push(recovery)
+        self.keys.push(key)
+        self.calls_by_slot.push(0)
+        self.backedges_by_slot.push(0)
+        self.native_entries_by_slot.push(0)
+        self.tiers.push(SharedExecTier.Interpreted)
+        self.slot_by_key_tag[_hotspot_key_tag(key)] = slot
+        self.e0_unit_count = self.e0_unit_count + 1
+        ""
+
+    fn slot_of(key: ProfileKey) -> i64:
+        self._find_slot(key)
+
+    fn eligibility_for_key(key: ProfileKey) -> TierEligibility:
+        val slot = self._find_slot(key)
+        if slot < 0:
+            return TierEligibility(max_tier: ExecTier.Interpreter, reason: "unit-not-registered")
+        function_unit_eligibility(self.units[slot], self.recoveries[slot])
+
+    fn effective_budget_for_key(key: ProfileKey) -> CompileBudget:
+        val slot = self._find_slot(key)
+        if slot < 0:
+            return self.config.compile_budget
+        compile_budget_tighten(self.units[slot].budget_hint, self.config.compile_budget)
+
+    fn get_tier(key: ProfileKey) -> SharedExecTier:
+        val slot = self._find_slot(key)
+        if slot < 0:
+            return SharedExecTier.Interpreted
+        self.tiers[slot]
+
+    fn get_calls(key: ProfileKey) -> i64:
+        val slot = self._find_slot(key)
+        if slot >= 0:
+            return self.calls_by_slot[slot]
+        self.profiles.read(key, ProfileCounterKind.Calls)
+
+    fn get_backedges(key: ProfileKey) -> i64:
+        val slot = self._find_slot(key)
+        if slot >= 0:
+            return self.backedges_by_slot[slot]
+        self.profiles.read(key, ProfileCounterKind.Backedges)
+
+    fn get_hotness(key: ProfileKey) -> i64:
+        val slot = self._find_slot(key)
+        if slot >= 0:
+            return self.calls_by_slot[slot] + self.backedges_by_slot[slot]
+        self.profiles.read(key, ProfileCounterKind.Calls) + self.profiles.read(key, ProfileCounterKind.Backedges)
+
+    fn has_failed(key: ProfileKey) -> bool:
+        self._find_failure(key) >= 0
+
+    fn failure_reason(key: ProfileKey) -> text:
+        val idx = self._find_failure(key)
+        if idx < 0:
+            return ""
+        self.failures[idx].reason
+
+    me record_call(key: ProfileKey) -> SharedHotspotDecision:
+        self.record_counter(key, ProfileCounterKind.Calls, 1)
+
+    me record_backedge(key: ProfileKey, count: i64) -> SharedHotspotDecision:
+        self.record_counter(key, ProfileCounterKind.Backedges, count)
+
+    me record_call_slot(slot: i64) -> SharedHotspotDecision:
+        self._record_at_slot(slot, self.keys[slot], ProfileCounterKind.Calls, 1)
+
+    me record_backedge_slot(slot: i64, count: i64) -> SharedHotspotDecision:
+        self._record_at_slot(slot, self.keys[slot], ProfileCounterKind.Backedges, count)
+
+    me _record_at_slot(slot: i64, key: ProfileKey, kind: ProfileCounterKind, n: i64) -> SharedHotspotDecision:
+        if n > 0:
+            match kind:
+                case Calls:
+                    self.calls_by_slot[slot] = self.calls_by_slot[slot] + n
+                case Backedges:
+                    self.backedges_by_slot[slot] = self.backedges_by_slot[slot] + n
+                case NativeEntries:
+                    self.native_entries_by_slot[slot] = self.native_entries_by_slot[slot] + n
+                case _:
+                    self.profiles.record(key, kind, n)
+        val hotness = self.calls_by_slot[slot] + self.backedges_by_slot[slot]
+        val cur = self.tiers[slot]
+        val cur_code = shared_exec_tier_code(cur)
+        val elig = function_unit_eligibility(self.units[slot], self.recoveries[slot])
+        if cur_code >= 2:
+            return SharedHotspotDecision(
+                key: key,
+                from_tier: cur,
+                to_tier: cur,
+                should_compile: false,
+                eligibility: elig,
+                reason: "already-native",
+                total_hotness: hotness
+            )
+
+        val fail_idx = self._find_failure(key)
+        var failure_blocks_jit = false
+        if fail_idx >= 0:
+            var rec = self.failures[fail_idx]
+            if rec.cooldown_remaining > 1:
+                rec.cooldown_remaining = rec.cooldown_remaining - 1
+                self.failures[fail_idx] = rec
+                failure_blocks_jit = true
+            elif self.config.failure_cooldown == 0:
+                failure_blocks_jit = true
+
+        val jit_ready = self.config.allow_jit and hotness >= self.config.jit_threshold
+        val jit_eligible = exec_tier_code(elig.max_tier) >= exec_tier_code(ExecTier.BaselineNative)
+        if jit_ready and jit_eligible and not failure_blocks_jit:
+            return SharedHotspotDecision(
+                key: key,
+                from_tier: cur,
+                to_tier: SharedExecTier.SandboxedJit,
+                should_compile: true,
+                eligibility: elig,
+                reason: "jit-threshold-reached",
+                total_hotness: hotness
+            )
+
+        if self.config.allow_bytecode and hotness >= self.config.bytecode_threshold and cur_code == 0:
+            self.tiers[slot] = SharedExecTier.Bytecode
+            return SharedHotspotDecision(
+                key: key,
+                from_tier: cur,
+                to_tier: SharedExecTier.Bytecode,
+                should_compile: false,
+                eligibility: elig,
+                reason: "bytecode-threshold-reached",
+                total_hotness: hotness
+            )
+
+        val stay_reason = if failure_blocks_jit:
+            "compile-failure-cached: " + self.failures[fail_idx].reason
+        elif jit_ready and not jit_eligible:
+            elig.reason
+        else:
+            "below-threshold"
+        SharedHotspotDecision(
+            key: key,
+            from_tier: cur,
+            to_tier: cur,
+            should_compile: false,
+            eligibility: elig,
+            reason: stay_reason,
+            total_hotness: hotness
+        )
+
+    me record_counter(key: ProfileKey, kind: ProfileCounterKind, n: i64) -> SharedHotspotDecision:
+        val slot = self._find_slot(key)
+        if slot >= 0:
+            return self._record_at_slot(slot, key, kind, n)
+        self.profiles.record(key, kind, n)
+        val hotness = self.get_hotness(key)
+        SharedHotspotDecision(
+            key: key,
+            from_tier: SharedExecTier.Interpreted,
+            to_tier: SharedExecTier.Interpreted,
+            should_compile: false,
+            eligibility: TierEligibility(max_tier: ExecTier.Interpreter, reason: "unit-not-registered"),
+            reason: "unit-not-registered",
+            total_hotness: hotness
+        )
+
+    # Atomically publish a compiled code version (`Unpublished -> Current`),
+    # superseding any earlier `Current` version for the same identity.
+    me publish(key: ProfileKey, compiled_module_id: i64, compiled_fn_index: i64) -> CodeVersion:
+        for index in 0..self.versions.len():
+            var v = self.versions[index]
+            if profile_key_equal(v.key, key) and _version_is_current(v.state):
+                v.state = CodeVersionState.Superseded
+                self.versions[index] = v
+        val version_id = self.next_version_id
+        self.next_version_id = self.next_version_id + 1u64
+        val version = CodeVersion(
+            version_id: version_id,
+            key: key,
+            tier: SharedExecTier.SandboxedJit,
+            state: CodeVersionState.Current,
+            compiled_module_id: compiled_module_id,
+            compiled_fn_index: compiled_fn_index,
+            reason: "published",
+            native_entries: 0,
+            traps: 0
+        )
+        self.versions.push(version)
+        val slot = self._find_slot(key)
+        if slot >= 0:
+            self.tiers[slot] = SharedExecTier.SandboxedJit
+        self.e1_compiled_count = self.e1_compiled_count + 1
+        version
+
+    me record_native_entry(key: ProfileKey):
+        val slot = self._find_slot(key)
+        if slot >= 0:
+            self.native_entries_by_slot[slot] = self.native_entries_by_slot[slot] + 1
+        else:
+            self.profiles.record(key, ProfileCounterKind.NativeEntries, 1)
+        self.e2_native_entry_count = self.e2_native_entry_count + 1
+        for index in 0..self.versions.len():
+            var v = self.versions[index]
+            if profile_key_equal(v.key, key) and _version_is_current(v.state):
+                v.native_entries = v.native_entries + 1
+                self.versions[index] = v
+                return
+
+    me record_failure(key: ProfileKey, reason: text):
+        self.e3_rejected_count = self.e3_rejected_count + 1
+        val existing = self._find_failure(key)
+        if existing >= 0:
+            var rec = self.failures[existing]
+            rec.reason = reason
+            rec.epoch = self.current_epoch
+            rec.attempts = rec.attempts + 1
+            rec.cooldown_remaining = self.config.failure_cooldown
+            self.failures[existing] = rec
+            return
+        self.failures.push(FailureRecord(
+            key: key,
+            reason: reason,
+            epoch: self.current_epoch,
+            attempts: 1,
+            cooldown_remaining: self.config.failure_cooldown
+        ))
+
+    # Invalidate current code versions for `key` cleanly, returning execution to
+    # Bytecode/Interpreted while preserving `TierEligibility` for future promotion.
+    me invalidate(key: ProfileKey, reason: text):
+        for index in 0..self.versions.len():
+            var v = self.versions[index]
+            if profile_key_equal(v.key, key) and _version_is_current(v.state):
+                v.state = CodeVersionState.Invalid
+                v.reason = reason
+                self.versions[index] = v
+        val slot = self._find_slot(key)
+        if slot >= 0:
+            val fallback = if self.config.allow_bytecode and self.get_hotness(key) >= self.config.bytecode_threshold:
+                SharedExecTier.Bytecode
+            else:
+                SharedExecTier.Interpreted
+            self.tiers[slot] = fallback
+
+    me retire_superseded(key: ProfileKey):
+        for index in 0..self.versions.len():
+            var v = self.versions[index]
+            if profile_key_equal(v.key, key) and _version_is_superseded(v.state):
+                v.state = CodeVersionState.Retired
+                self.versions[index] = v
+
+    me bump_epoch() -> u64:
+        self.current_epoch = self.current_epoch + 1u64
+        for index in 0..self.versions.len():
+            var v = self.versions[index]
+            if _version_is_current(v.state):
+                v.state = CodeVersionState.Invalid
+                v.reason = "epoch-invalidated"
+                self.versions[index] = v
+        for slot in 0..self.tiers.len():
+            if shared_exec_tier_code(self.tiers[slot]) >= 2:
+                self.tiers[slot] = if self.config.allow_bytecode:
+                    SharedExecTier.Bytecode
+                else:
+                    SharedExecTier.Interpreted
+        self.current_epoch
+
+    fn active_version(key: ProfileKey) -> CodeVersion?:
+        for index in 0..self.versions.len():
+            val v = self.versions[index]
+            if profile_key_equal(v.key, key) and _version_is_current(v.state):
+                return Some(v)
+        None

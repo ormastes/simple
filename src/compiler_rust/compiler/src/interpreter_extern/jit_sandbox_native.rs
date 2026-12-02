@@ -76,6 +76,10 @@ enum Kind {
     Void,
     /// A tagged `RuntimeValue` (declared `any`).
     Any,
+    /// Narrow 32-bit signed JIR integer marshalled in a sign-extended i64 slot.
+    JirI32,
+    /// IEEE-754 `f64` marshalled as raw bits in an i64 slot for JIR host calls.
+    JirF64,
     Unsupported,
 }
 
@@ -146,6 +150,7 @@ enum StagedArg {
 struct Inner {
     jit: Option<JitCompiler>,
     compiled: bool,
+    source_compiled: bool,
     functions: HashMap<String, CompiledFn>,
     /// Signature of each host function the module declares, by slot.
     host_sigs: Vec<Option<Signature>>,
@@ -167,11 +172,19 @@ struct Inner {
     heap: Option<simple_runtime::value::SandboxHeap>,
 }
 
+/// Target resolved for a JIR `SECTION_IMPORTS` `op_id` from the sandbox allow-list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum JirImportTarget {
+    Native(String),
+    Host { slot: usize, name: String },
+}
+
 struct Sandbox {
     /// Budget cell whose address is baked into the compiled code.
     state: Box<std::cell::UnsafeCell<SandboxState>>,
     native_allowed: HashSet<String>,
     host_names: Vec<String>,
+    jir_imports: HashMap<u32, JirImportTarget>,
     inner: Mutex<Inner>,
 }
 
@@ -180,8 +193,11 @@ struct Sandbox {
 unsafe impl Send for Sandbox {}
 unsafe impl Sync for Sandbox {}
 
+/// Sandbox handles stay strictly disjoint from `jit_native::NEXT_HANDLE` (`1..`)
+/// so `rt_jit_compile_ir` can distinguish fuelled sandbox handles from raw handles.
+const SANDBOX_HANDLE_BASE: i64 = 1_000_000_001;
 static SANDBOXES: LazyLock<Mutex<HashMap<i64, Arc<Sandbox>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-static NEXT_HANDLE: LazyLock<Mutex<i64>> = LazyLock::new(|| Mutex::new(1));
+static NEXT_HANDLE: LazyLock<Mutex<i64>> = LazyLock::new(|| Mutex::new(SANDBOX_HANDLE_BASE));
 /// Heap growth charged to sandboxed tasks of this process, and its limit
 /// (0 = unbounded).
 static PROCESS_MEMORY_CHARGED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
@@ -409,6 +425,8 @@ const MAX_VALUE_DEPTH: usize = 1024;
 fn raw_to_value(raw: i64, kind: Kind) -> Option<Value> {
     match kind {
         Kind::Int => Some(Value::Int(raw)),
+        Kind::JirI32 => Some(Value::Int((raw as i32) as i64)),
+        Kind::JirF64 => Some(Value::Float(f64::from_bits(raw as u64))),
         Kind::Bool => Some(Value::Bool(raw & 0xff != 0)),
         Kind::Text | Kind::Any => runtime_to_value_bounded(RuntimeValue::from_raw(raw as u64), MAX_VALUE_DEPTH),
         Kind::Void | Kind::Unsupported => Some(Value::Nil),
@@ -420,6 +438,8 @@ fn value_to_raw(value: &Value, kind: Kind) -> Result<i64, String> {
         (Kind::Void, _) => Ok(0),
         (Kind::Int, Value::Int(v)) => Ok(*v),
         (Kind::Int, Value::Bool(v)) => Ok(*v as i64),
+        (Kind::JirI32, Value::Int(v)) => Ok((*v as i32) as i64),
+        (Kind::JirF64, Value::Float(v)) => Ok(v.to_bits() as i64),
         (Kind::Bool, Value::Bool(v)) => Ok(*v as i64),
         (Kind::Bool, Value::Int(v)) => Ok((*v != 0) as i64),
         (Kind::Text, Value::Str(_)) => Ok(value_to_runtime(value).to_raw() as i64),
@@ -431,9 +451,10 @@ fn value_to_raw(value: &Value, kind: Kind) -> Result<i64, String> {
 }
 
 fn staged_to_raw(arg: &StagedArg, kind: Kind) -> Result<i64, String> {
-    match arg {
-        StagedArg::Int(v) => value_to_raw(&Value::Int(*v), kind),
-        StagedArg::Text(v) => value_to_raw(&Value::text(v.clone()), kind),
+    match (arg, kind) {
+        (StagedArg::Int(v), Kind::JirF64) => Ok(*v),
+        (StagedArg::Int(v), _) => value_to_raw(&Value::Int(*v), kind),
+        (StagedArg::Text(v), _) => value_to_raw(&Value::text(v.clone()), kind),
     }
 }
 
@@ -444,25 +465,73 @@ fn staged_to_raw(arg: &StagedArg, kind: Kind) -> Result<i64, String> {
 struct ImportSpec {
     native: HashSet<String>,
     host: Vec<String>,
+    jir_imports: HashMap<u32, JirImportTarget>,
+}
+
+fn is_valid_ident(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.starts_with(|c: char| c.is_ascii_digit())
 }
 
 /// Parse the allow-list: names separated by commas or whitespace. `name` is a
-/// native runtime symbol; `host:name` is a host function.
+/// native runtime symbol; `host:name` is a host function; `jir:<op_id>=<target>`
+/// binds a JIR `SECTION_IMPORTS` `op_id` to `host:name` or a native runtime symbol.
 fn parse_imports(spec: &str) -> Result<ImportSpec, String> {
     let mut native = HashSet::new();
     let mut host = Vec::new();
+    let mut jir_imports: HashMap<u32, JirImportTarget> = HashMap::new();
     for entry in spec
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|e| !e.is_empty())
     {
+        if let Some(rest) = entry.strip_prefix("jir:") {
+            let Some((op_raw, target)) = rest.split_once('=') else {
+                return Err(format!("invalid jir import allow-list entry '{entry}'"));
+            };
+            if op_raw.is_empty() || !op_raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("invalid jir op_id in allow-list entry '{entry}'"));
+            }
+            let op_id: u32 = op_raw
+                .parse()
+                .map_err(|_| format!("invalid jir op_id '{op_raw}' in '{entry}'"))?;
+            if jir_imports.contains_key(&op_id) {
+                return Err(format!("duplicate jir import binding for op_id {op_id}"));
+            }
+            if let Some(host_name) = target.strip_prefix("host:") {
+                if !is_valid_ident(host_name) {
+                    return Err(format!("invalid host target '{target}' in '{entry}'"));
+                }
+                let slot = if let Some(idx) = host.iter().position(|h| h == host_name) {
+                    idx
+                } else {
+                    host.push(host_name.to_string());
+                    host.len() - 1
+                };
+                jir_imports.insert(
+                    op_id,
+                    JirImportTarget::Host {
+                        slot,
+                        name: host_name.to_string(),
+                    },
+                );
+            } else {
+                if !is_valid_ident(target) {
+                    return Err(format!("invalid native target '{target}' in '{entry}'"));
+                }
+                if FATAL_RUNTIME.contains(&target) {
+                    return Err(format!("'{target}' is fatal runtime and cannot be bound by jir import"));
+                }
+                native.insert(target.to_string());
+                jir_imports.insert(op_id, JirImportTarget::Native(target.to_string()));
+            }
+            continue;
+        }
         let (is_host, name) = match entry.strip_prefix("host:") {
             Some(name) => (true, name),
             None => (false, entry),
         };
-        let valid = !name.is_empty()
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            && !name.starts_with(|c: char| c.is_ascii_digit());
-        if !valid {
+        if !is_valid_ident(name) {
             return Err(format!("invalid import allow-list entry '{entry}'"));
         }
         if is_host {
@@ -481,7 +550,11 @@ fn parse_imports(spec: &str) -> Result<ImportSpec, String> {
     if let Some(both) = host.iter().find(|h| native.contains(*h)) {
         return Err(format!("'{both}' is listed both as a native and as a host import"));
     }
-    Ok(ImportSpec { native, host })
+    Ok(ImportSpec {
+        native,
+        host,
+        jir_imports,
+    })
 }
 
 fn banned_instruction(inst: &MirInst) -> Option<&'static str> {
@@ -773,7 +846,7 @@ fn compile_in_sandbox(sandbox: &Sandbox, source: &str, allow_all_native: bool) -
     // never release it.
     let mut jit = {
         let mut inner = sandbox.inner.lock().unwrap();
-        if inner.compiled {
+        if inner.source_compiled {
             return Err("sandbox: a module is already compiled in this instance".to_string());
         }
         if inner.depth != 0 {
@@ -787,10 +860,20 @@ fn compile_in_sandbox(sandbox: &Sandbox, source: &str, allow_all_native: bool) -
     match outcome {
         Ok(Ok(module)) => {
             inner.jit = Some(jit);
-            inner.functions = module.functions;
-            inner.host_sigs = module.host_sigs;
+            for (k, v) in module.functions {
+                inner.functions.insert(k, v);
+            }
+            if inner.host_sigs.len() < module.host_sigs.len() {
+                inner.host_sigs.resize(module.host_sigs.len(), None);
+            }
+            for (slot, sig) in module.host_sigs.into_iter().enumerate() {
+                if let Some(s) = sig {
+                    inner.host_sigs[slot] = Some(s);
+                }
+            }
             inner.module_init = module.module_init;
             inner.module_init_ran = false;
+            inner.source_compiled = true;
             inner.compiled = true;
             Ok(module.imports)
         }
@@ -856,12 +939,15 @@ fn create_sandbox(imports: &str, allow_all_native: bool) -> Result<i64, String> 
     )
     .map_err(|e| format!("JIT init: {e}"))?;
 
+    let host_count = spec.host.len();
     let sandbox = Arc::new(Sandbox {
         state,
         native_allowed: spec.native,
         host_names: spec.host,
+        jir_imports: spec.jir_imports,
         inner: Mutex::new(Inner {
             jit: Some(jit),
+            host_sigs: vec![None; host_count],
             steps: DEFAULT_STEPS,
             memory_bytes: DEFAULT_MEMORY_BYTES,
             ..Inner::default()
@@ -1103,6 +1189,8 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
             }
             Kind::Bool => Some(Value::Int((result & 0xff != 0) as i64)),
             Kind::Int => Some(Value::Int(result)),
+            Kind::JirI32 => Some(Value::Int((result as i32) as i64)),
+            Kind::JirF64 => Some(Value::Int(result)),
             Kind::Void | Kind::Unsupported => None,
         }
     } else {
@@ -1151,6 +1239,424 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
         inner.error = status_message(status).to_string();
     }
     status
+}
+
+// ---------------------------------------------------------------------------
+// JIR v1 sandbox bridge (called by jit_jir.rs)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub(crate) struct SandboxJirCompiled {
+    pub fn_ptrs: Vec<usize>,
+    pub reader_ptrs: Vec<Option<usize>>,
+    pub trap_take_ptr: usize,
+}
+
+fn jir_type_to_kind(code: u8) -> Kind {
+    match code {
+        1 => Kind::JirI32, // TYPE_I32
+        2 => Kind::Int,    // TYPE_I64
+        4 => Kind::JirF64, // TYPE_F64
+        5 => Kind::Bool,   // TYPE_BOOL
+        9 => Kind::Void,   // TYPE_UNIT
+        _ => Kind::Unsupported,
+    }
+}
+
+fn kind_compatible(a: Kind, b: Kind) -> bool {
+    a == b
+}
+
+pub(crate) fn is_sandbox_handle(handle: i64) -> bool {
+    SANDBOXES.lock().unwrap().contains_key(&handle)
+}
+
+pub(crate) fn sandbox_lookup_jir_import(handle: i64, op_id: u32) -> Result<Option<JirImportTarget>, String> {
+    let sandboxes = SANDBOXES.lock().unwrap();
+    let Some(sandbox) = sandboxes.get(&handle) else {
+        return Err(format!("invalid sandbox handle {handle}"));
+    };
+    Ok(sandbox.jir_imports.get(&op_id).cloned())
+}
+
+/// Compile a validated JIR-derived `MirModule` inside the sandbox's fuelled JIT.
+/// `Err(msg)` = invalid handle / busy; `Ok(Err((code, msg)))` = refused module.
+pub(crate) fn sandbox_compile_jir(
+    handle: i64,
+    module_id: i64,
+    mir: &MirModule,
+    host_bindings: &[(usize, Vec<u8>, u8)],
+    exports: &[(usize, String, Vec<u8>, u8)],
+    trap_take_symbol: &str,
+    entry_reader_symbols: &[Option<String>],
+) -> Result<Result<SandboxJirCompiled, (u16, String)>, String> {
+    let sandbox = {
+        let sandboxes = SANDBOXES.lock().unwrap();
+        let Some(sandbox) = sandboxes.get(&handle).cloned() else {
+            return Err(format!("rt_jit_compile_ir: invalid JIT handle {handle}"));
+        };
+        sandbox
+    };
+
+    let mut prepared_sigs: Vec<(usize, Signature)> = Vec::new();
+    for (slot, params, ret) in host_bindings {
+        if *slot >= sandbox.host_names.len() || params.len() > MAX_ARGS {
+            return Ok(Err((
+                super::jit_jir::E_IMPORT_NOT_ALLOWED,
+                format!("JIR host import slot {slot} exceeds sandbox bounds"),
+            )));
+        }
+        let param_kinds: Vec<Kind> = params.iter().copied().map(jir_type_to_kind).collect();
+        let ret_kind = jir_type_to_kind(*ret);
+        if param_kinds.iter().any(|k| matches!(k, Kind::Unsupported | Kind::Void)) || ret_kind == Kind::Unsupported {
+            return Ok(Err((
+                super::jit_jir::E_IMPORT_NOT_ALLOWED,
+                "JIR host import uses unsupported boundary type".to_string(),
+            )));
+        }
+        prepared_sigs.push((
+            *slot,
+            Signature {
+                params: param_kinds,
+                ret: ret_kind,
+            },
+        ));
+    }
+
+    let mut jit = {
+        let mut inner = sandbox.inner.lock().unwrap();
+        if inner.depth != 0 {
+            return Err("rt_jit_compile_ir: sandbox instance is currently running".to_string());
+        }
+        for (slot, sig) in &prepared_sigs {
+            if let Some(existing) = inner.host_sigs.get(*slot).and_then(|s| s.as_ref()) {
+                if existing.params.len() != sig.params.len()
+                    || !existing
+                        .params
+                        .iter()
+                        .zip(&sig.params)
+                        .all(|(a, b)| kind_compatible(*a, *b))
+                    || !kind_compatible(existing.ret, sig.ret)
+                {
+                    return Ok(Err((
+                        super::jit_jir::E_IMPORT_NOT_ALLOWED,
+                        format!("JIR host import slot {slot} signature conflicts with an earlier binding"),
+                    )));
+                }
+            }
+        }
+        inner
+            .jit
+            .take()
+            .ok_or_else(|| format!("rt_jit_compile_ir: sandbox handle {handle} has no JIT"))?
+    };
+
+    let outcome = run_guarded(|| -> Result<SandboxJirCompiled, (u16, String, bool)> {
+        jit.compile_module(mir)
+            .map_err(|e| (super::jit_jir::E_CODEGEN, e.to_string(), true))?;
+        let (denied, imported_data, _) = import_report(&jit, mir, &sandbox);
+        if let Some(name) = imported_data.first() {
+            return Err((
+                super::jit_jir::E_IMPORT_NOT_ALLOWED,
+                format!("sandbox: data import '{name}' is not allowed"),
+                true,
+            ));
+        }
+        if let Some(name) = denied.first() {
+            return Err((
+                super::jit_jir::E_IMPORT_NOT_ALLOWED,
+                format!("sandbox: import '{name}' is not in the import allow-list"),
+                true,
+            ));
+        }
+        let trap_take_ptr = jit
+            .get_function_ptr(trap_take_symbol)
+            .ok_or_else(|| (super::jit_jir::E_CODEGEN, "missing JIR trap reader".to_string(), true))?
+            as usize;
+        let mut fn_ptrs = Vec::with_capacity(exports.len());
+        for (_, symbol, _, _) in exports {
+            let ptr = jit
+                .get_function_ptr(symbol)
+                .ok_or_else(|| (super::jit_jir::E_CODEGEN, format!("missing JIR function {symbol}"), true))?
+                as usize;
+            fn_ptrs.push(ptr);
+        }
+        let mut reader_ptrs = Vec::with_capacity(entry_reader_symbols.len());
+        for sym in entry_reader_symbols {
+            let ptr = match sym {
+                Some(name) => Some(
+                    jit.get_function_ptr(name)
+                        .ok_or_else(|| (super::jit_jir::E_CODEGEN, format!("missing JIR entry reader {name}"), true))?
+                        as usize,
+                ),
+                None => None,
+            };
+            reader_ptrs.push(ptr);
+        }
+        Ok(SandboxJirCompiled {
+            fn_ptrs,
+            reader_ptrs,
+            trap_take_ptr,
+        })
+    });
+
+    let panic = crate::codegen::jit_sandbox::take_panic_message();
+    let mut inner = sandbox.inner.lock().unwrap();
+    match outcome {
+        Ok(Ok(compiled)) => {
+            if inner.host_sigs.len() < sandbox.host_names.len() {
+                inner.host_sigs.resize(sandbox.host_names.len(), None);
+            }
+            for (slot, sig) in prepared_sigs {
+                inner.host_sigs[slot] = Some(sig);
+            }
+            for ((fn_idx, _, params, ret), ptr) in exports.iter().zip(compiled.fn_ptrs.iter()) {
+                let param_kinds: Vec<Kind> = params.iter().copied().map(jir_type_to_kind).collect();
+                let ret_kind = jir_type_to_kind(*ret);
+                if !param_kinds.iter().any(|k| *k == Kind::Unsupported) && ret_kind != Kind::Unsupported {
+                    inner.functions.insert(
+                        format!("__jir_m{module_id}_f{fn_idx}"),
+                        CompiledFn {
+                            ptr: *ptr,
+                            sig: Signature {
+                                params: param_kinds,
+                                ret: ret_kind,
+                            },
+                        },
+                    );
+                }
+            }
+            inner.jit = Some(jit);
+            inner.compiled = true;
+            Ok(Ok(compiled))
+        }
+        Ok(Err((code, msg, _drop_jit))) => {
+            inner.jit = Some(jit);
+            Ok(Err((code, msg)))
+        }
+        Err(trap) => {
+            std::mem::forget(jit);
+            let msg = if let Some(p) = panic {
+                format!("sandbox: the compiler panicked on this JIR module: {p}")
+            } else if trap == TRAP_STACK {
+                "sandbox: JIR module exhausted compiler host stack".to_string()
+            } else {
+                "sandbox: the compiler faulted on this JIR module".to_string()
+            };
+            Ok(Err((super::jit_jir::E_CODEGEN, msg)))
+        }
+    }
+}
+
+struct SavedSandboxState {
+    fuel: i64,
+    stack_limit: u64,
+    reserve: i64,
+    step_limit: i64,
+    deadline: Option<std::time::Instant>,
+    deadline_ticks: u64,
+    stop: i64,
+    memory_limit: usize,
+    memory_base: usize,
+}
+
+unsafe fn save_sandbox_state(state: &SandboxState) -> SavedSandboxState {
+    SavedSandboxState {
+        fuel: state.fuel,
+        stack_limit: state.stack_limit,
+        reserve: state.reserve,
+        step_limit: state.step_limit,
+        deadline: state.deadline,
+        deadline_ticks: state.deadline_ticks,
+        stop: state.stop,
+        memory_limit: state.memory_limit,
+        memory_base: state.memory_base,
+    }
+}
+
+unsafe fn restore_sandbox_state(state: &mut SandboxState, saved: SavedSandboxState) {
+    state.fuel = saved.fuel;
+    state.stack_limit = saved.stack_limit;
+    state.reserve = saved.reserve;
+    state.step_limit = saved.step_limit;
+    state.deadline = saved.deadline;
+    state.deadline_ticks = saved.deadline_ticks;
+    state.stop = saved.stop;
+    state.memory_limit = saved.memory_limit;
+    state.memory_base = saved.memory_base;
+}
+
+pub(crate) fn sandbox_call_jir(
+    handle: i64,
+    fn_ptr: usize,
+    args: &[i64],
+    trap_take_ptr: usize,
+) -> Result<(i64, i64), String> {
+    let here = &handle as *const _ as u64;
+    let sandbox = {
+        let sandboxes = SANDBOXES.lock().unwrap();
+        let Some(sandbox) = sandboxes.get(&handle).cloned() else {
+            return Err(format!("rt_jit_call_desc: invalid JIT handle {handle}"));
+        };
+        sandbox
+    };
+    if args.len() > MAX_ARGS {
+        return Ok((super::jit_jir::CALL_ARITY_NOT_SUPPORTED, 0));
+    }
+
+    let (top_level, steps, task_micros, task_memory, memory_exhausted) = {
+        let mut inner = sandbox.inner.lock().unwrap();
+        let thread = std::thread::current().id();
+        if inner.depth > 0 && inner.owner != Some(thread) {
+            return Err("rt_jit_call_desc: sandbox instance is running on another thread".to_string());
+        }
+        inner.error.clear();
+        let heap = inner.heap.take().or_else(simple_runtime::value::sandbox_heap_new);
+        let outer = simple_runtime::value::sandbox_heap_swap(heap);
+        OUTER_HEAPS.with(|heaps| heaps.borrow_mut().push(outer));
+        let top_level = inner.depth == 0;
+        inner.depth += 1;
+        inner.owner = Some(thread);
+        let instance_left = if inner.memory_bytes > 0 {
+            inner.memory_bytes - inner.memory_charged
+        } else {
+            i64::MAX
+        };
+        let process_limit = PROCESS_MEMORY_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+        let process_left = if process_limit > 0 {
+            process_limit - PROCESS_MEMORY_CHARGED.load(std::sync::atomic::Ordering::Relaxed)
+        } else {
+            i64::MAX
+        };
+        let left = instance_left.min(process_left);
+        let memory_exhausted = left <= 0;
+        let task_memory = if left == i64::MAX { 0 } else { left.max(1) };
+        (top_level, inner.steps, inner.task_micros, task_memory, memory_exhausted)
+    };
+
+    let mut status = 0i64;
+    let mut jir_trap = 0i64;
+    let mut panic = None;
+    let mut task_started = false;
+    let mut result = 0i64;
+    let mut stack_limit = u64::MAX;
+
+    if top_level {
+        match stack_limit_for(here) {
+            Some(limit) => {
+                stack_limit = limit;
+            }
+            None => {
+                status = TRAP_STACK;
+            }
+        }
+        if status == 0 && memory_exhausted {
+            status = TRAP_MEMORY;
+        }
+    } else {
+        stack_limit = unsafe { (*sandbox.state.get()).stack_limit };
+    }
+
+    if status == 0 {
+        CURRENT.with(|c| c.borrow_mut().push(sandbox.clone()));
+
+        if top_level {
+            // Clear any leftover trap state using a short internal budget before starting the user task.
+            unsafe { (*sandbox.state.get()).begin_task(16, None, 0, stack_limit) };
+            let _ = enter(&sandbox, trap_take_ptr, &[]);
+            let deadline = (task_micros > 0)
+                .then(|| std::time::Instant::now() + std::time::Duration::from_micros(task_micros as u64));
+            unsafe { (*sandbox.state.get()).begin_task(steps, deadline, task_memory as usize, stack_limit) };
+            task_started = true;
+        } else {
+            let saved = unsafe { save_sandbox_state(&*sandbox.state.get()) };
+            unsafe { (*sandbox.state.get()).begin_task(16, None, 0, stack_limit) };
+            let _ = enter(&sandbox, trap_take_ptr, &[]);
+            unsafe { restore_sandbox_state(&mut *sandbox.state.get(), saved) };
+        }
+
+        let (call_result, trap) = enter(&sandbox, fn_ptr, args);
+        result = call_result;
+        status = trap;
+        panic = crate::codegen::jit_sandbox::take_panic_message();
+
+        // Read & clear the JIR trap cell only if the call returned normally without a sandbox trap/panic.
+        if panic.is_none() && status == 0 {
+            let saved = unsafe { save_sandbox_state(&*sandbox.state.get()) };
+            unsafe { (*sandbox.state.get()).begin_task(16, None, 0, stack_limit) };
+            let (take_val, take_trap) = enter(&sandbox, trap_take_ptr, &[]);
+            if take_trap == 0 {
+                jir_trap = take_val;
+            }
+            unsafe { restore_sandbox_state(&mut *sandbox.state.get(), saved) };
+        }
+
+        CURRENT.with(|c| {
+            c.borrow_mut().pop();
+        });
+    }
+
+    let outer = OUTER_HEAPS.with(|heaps| heaps.borrow_mut().pop()).flatten();
+    let heap = simple_runtime::value::sandbox_heap_swap(outer);
+    let mut inner = sandbox.inner.lock().unwrap();
+    inner.depth -= 1;
+    inner.heap = heap;
+    if inner.depth == 0 {
+        inner.owner = None;
+    }
+    if top_level && task_started {
+        let base = unsafe { (*sandbox.state.get()).memory_base };
+        let grown = crate::mem_trace::live().saturating_sub(base) as i64;
+        inner.memory_charged = inner.memory_charged.saturating_add(grown);
+        PROCESS_MEMORY_CHARGED.fetch_add(grown, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(message) = panic {
+        inner.compiled = false;
+        inner.functions.clear();
+        inner.error = format!("runtime panic in compiled code: {message}");
+        return Ok((TRAP_CODE, 0));
+    }
+    if status != 0 {
+        if inner.error.is_empty() {
+            inner.error = status_message(status).to_string();
+        }
+        return Ok((status, 0));
+    }
+    if jir_trap != 0 {
+        inner.error = format!("jir trap {jir_trap}");
+        return Ok((jir_trap, 0));
+    }
+    Ok((0, result))
+}
+
+pub(crate) fn sandbox_call_entry_reader(handle: i64, reader_ptr: usize) -> Result<i64, String> {
+    let here = &handle as *const _ as u64;
+    let sandbox = {
+        let sandboxes = SANDBOXES.lock().unwrap();
+        let Some(sandbox) = sandboxes.get(&handle).cloned() else {
+            return Err(format!("rt_jit_entry_count: invalid JIT handle {handle}"));
+        };
+        sandbox
+    };
+    {
+        let inner = sandbox.inner.lock().unwrap();
+        if inner.depth != 0 && inner.owner != Some(std::thread::current().id()) {
+            return Err("rt_jit_entry_count: sandbox instance is running on another thread".to_string());
+        }
+    }
+    let limit = stack_limit_for(here).ok_or_else(|| "rt_jit_entry_count: stack limit exceeded".to_string())?;
+    CURRENT.with(|c| c.borrow_mut().push(sandbox.clone()));
+    let saved = unsafe { save_sandbox_state(&*sandbox.state.get()) };
+    unsafe { (*sandbox.state.get()).begin_task(16, None, 0, limit) };
+    let (val, trap) = enter(&sandbox, reader_ptr, &[]);
+    unsafe { restore_sandbox_state(&mut *sandbox.state.get(), saved) };
+    CURRENT.with(|c| {
+        c.borrow_mut().pop();
+    });
+    if trap != 0 {
+        return Err(format!("rt_jit_entry_count: read trapped with code {trap}"));
+    }
+    Ok(val)
 }
 
 // ---------------------------------------------------------------------------
@@ -1387,6 +1893,7 @@ pub fn rt_jit_sandbox_cleanup(args: &[Value]) -> Result<Value, CompileError> {
     };
     sandboxes.remove(&handle);
     drop(sandboxes);
+    super::jit_jir::forget_handle(handle);
     if let Some(heap) = heap {
         let before = crate::mem_trace::live();
         simple_runtime::value::sandbox_heap_free(heap);

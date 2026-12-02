@@ -1,27 +1,53 @@
-#![allow(primitive_api)] # Raw JIT handle and the i64-only call boundary of the seed JIT externs
-# The one wrapper over the seed's in-process source JIT for page scripts.
+#![allow(primitive_api)] # Sandboxed JIT wrapper: fuelled/allow-listed in-process execution for Simple source & JIR v1
+# The canonical wrapper over the seed's fuelled sandbox JIT (`rt_jit_sandbox_*`)
+# and JIR v1 entry (`rt_jit_compile_ir`, `rt_jit_call_desc`, `rt_jit_entry_count`).
 #
-# `rt_jit_compile_source` runs the same Parser -> HIR -> MIR -> Cranelift
-# pipeline as `simple run`. It is NOT a sandbox yet: imports resolve against
-# every symbol in the process and compiled code has no step budget. So this
-# wrapper compiles only `ScriptTrust.TrustedBundle` source that passes
-# `script_source_admission_error`, and refuses hostile page source outright.
+# Design:
+#   doc/05_design/ui/web/simple_web_shared_execution.md (D02, D06)
+#   doc/05_design/compiler/jit/shared_hotspot_execution_service.md (§8, §11)
 #
-# Design: doc/05_design/ui/web/simple_page_script_shared_execution.md (S5).
-# Open seed work: TODO 581 (marshalling), 582 (import allow-list), 583 (fuel).
+# Invariants:
+# - Hostile Simple source text is refused before compilation (`ScriptTrust.HostilePage`).
+# - JS / WASM / Page-Simple guest code lowers to JIR v1 (`compile_jir` /
+#   `compile_jir_module`) and runs under a fuelled, allow-listed `rt_jit_sandbox_*`
+#   handle with step, deadline, memory, stack, and import budgets.
+# - Unfuelled raw `rt_jit_create()` handles are never used for JIR v1 here (D06).
 
 use std.common.script_host.script_trust.{ScriptTrust, script_source_admission_error}
+use std.common.exec_contract.jir_v1.{
+    JirModule, JirImport, JirLimits, jir_validate_with_imports,
+    jir_encode_with_imports, jir_encode_limits, jir_error_text
+}
 
-@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
-extern fn rt_jit_create() -> i64
-@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
-extern fn rt_jit_compile_source(handle: i64, source: text) -> text
-@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
-extern fn rt_jit_call_i64(handle: i64, name: text, arg: i64) -> i64
-@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
-extern fn rt_jit_has_function(handle: i64, name: text) -> bool
-@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
-extern fn rt_jit_cleanup(handle: i64) -> i64
+@unsafe(reason: "raw native JIT sandbox provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_create(imports: text) -> i64
+@unsafe(reason: "raw native JIT sandbox provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_set_budget(handle: i64, steps: i64, task_micros: i64, memory_bytes: i64) -> i64
+@unsafe(reason: "raw native JIT sandbox provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_compile(handle: i64, source: text, trust: text) -> text
+@unsafe(reason: "raw native JIT sandbox provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_has_function(handle: i64, name: text) -> bool
+@unsafe(reason: "raw native JIT sandbox provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_arg_i64(handle: i64, value: i64) -> i64
+@unsafe(reason: "raw native JIT sandbox provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_invoke(handle: i64, name: text) -> i64
+@unsafe(reason: "raw native JIT sandbox provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_result_i64(handle: i64) -> i64
+@unsafe(reason: "raw native JIT sandbox provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_error(handle: i64) -> text
+@unsafe(reason: "raw native JIT sandbox provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_steps_used(handle: i64) -> i64
+@unsafe(reason: "raw native JIT sandbox provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_cleanup(handle: i64) -> i64
+
+@unsafe(reason: "raw native JIR provider boundary", capabilities: [ffi])
+extern fn rt_jit_compile_ir(handle: i64, module_id: i64, ir_bytes: [u8], limits_blob: [u8]) -> text
+@unsafe(reason: "raw native JIR provider boundary", capabilities: [ffi])
+extern fn rt_jit_ir_function_count(handle: i64, module_id: i64) -> i64
+@unsafe(reason: "raw native JIR provider boundary", capabilities: [ffi])
+extern fn rt_jit_call_desc(handle: i64, module_id: i64, function_index: i64, desc: [u8], args: [i64]) -> [i64]
+@unsafe(reason: "raw native JIR provider boundary", capabilities: [ffi])
+extern fn rt_jit_entry_count(handle: i64, module_id: i64, function_index: i64) -> i64
 
 pub val SANDBOXED_JIT_HOSTILE_DENIED = "script-jit-denied: hostile page source needs an import allow-list and a step budget in compiled code"
 
@@ -30,8 +56,8 @@ pub class SandboxedJitModule:
     error: text
 
     static fn compile(trust: ScriptTrust, source: text) -> SandboxedJitModule:
-        """Compile `source` in-process. On refusal or a compile error the
-        module has no functions and `error` says why."""
+        """Compile `source` in-process inside a fuelled sandbox. On refusal or a
+        compile error the module has no functions and `error` says why."""
         match trust:
             case ScriptTrust.HostilePage:
                 return SandboxedJitModule(handle: 0, error: SANDBOXED_JIT_HOSTILE_DENIED)
@@ -43,37 +69,146 @@ pub class SandboxedJitModule:
         var handle: i64 = 0
         var compile_error = ""
         unsafe(capabilities: [ffi]):
-            handle = rt_jit_create()
-            compile_error = rt_jit_compile_source(handle, source)
+            handle = rt_jit_sandbox_create("")
+            if handle > 0:
+                compile_error = rt_jit_sandbox_compile(handle, source, "trusted_bundle")
+        if handle <= 0:
+            return SandboxedJitModule(handle: 0, error: "script-jit-compile-error: failed to create sandbox")
         if compile_error != "":
             unsafe(capabilities: [ffi]):
-                rt_jit_cleanup(handle)
+                rt_jit_sandbox_cleanup(handle)
             return SandboxedJitModule(handle: 0, error: "script-jit-compile-error: {compile_error}")
         SandboxedJitModule(handle: handle, error: "")
 
+    static fn compile_jir(
+        imports: text,
+        module_id: i64,
+        ir_bytes: [u8],
+        limits_blob: [u8],
+        steps: i64,
+        task_micros: i64,
+        memory_bytes: i64
+    ) -> SandboxedJitModule:
+        """Compile validated JIR v1 bytes into a fuelled, allow-listed sandbox handle.
+        Works identically for Simple, Page-Simple, JS, and WASM without raw source."""
+        var handle: i64 = 0
+        var compile_error = ""
+        unsafe(capabilities: [ffi]):
+            handle = rt_jit_sandbox_create(imports)
+            if handle > 0:
+                rt_jit_sandbox_set_budget(handle, steps, task_micros, memory_bytes)
+                compile_error = rt_jit_compile_ir(handle, module_id, ir_bytes, limits_blob)
+        if handle <= 0:
+            return SandboxedJitModule(handle: 0, error: "E-JIR-013: invalid sandbox import allow-list")
+        if compile_error != "":
+            unsafe(capabilities: [ffi]):
+                rt_jit_sandbox_cleanup(handle)
+            return SandboxedJitModule(handle: 0, error: compile_error)
+        SandboxedJitModule(handle: handle, error: "")
+
+    static fn compile_jir_module(
+        imports: text,
+        module_id: i64,
+        module: JirModule,
+        host_imports: [JirImport],
+        limits: JirLimits,
+        steps: i64,
+        task_micros: i64,
+        memory_bytes: i64
+    ) -> SandboxedJitModule:
+        """Producer-validate, encode, and compile a `JirModule` inside a fuelled sandbox."""
+        val code = jir_validate_with_imports(module, host_imports, limits)
+        if code != 0:
+            return SandboxedJitModule(handle: 0, error: jir_error_text(code))
+        val ir_bytes = jir_encode_with_imports(module, host_imports)
+        val limits_blob = jir_encode_limits(limits)
+        SandboxedJitModule.compile_jir(imports, module_id, ir_bytes, limits_blob, steps, task_micros, memory_bytes)
+
+    fn compile_more_jir(module_id: i64, ir_bytes: [u8], limits_blob: [u8]) -> text:
+        if not self.is_ready():
+            return "sandboxed module is not ready"
+        var err = ""
+        unsafe(capabilities: [ffi]):
+            err = rt_jit_compile_ir(self.handle, module_id, ir_bytes, limits_blob)
+        err
+
+    fn set_budget(steps: i64, task_micros: i64, memory_bytes: i64) -> i64:
+        if self.handle <= 0:
+            return -1
+        var rc: i64 = 0
+        unsafe(capabilities: [ffi]):
+            rc = rt_jit_sandbox_set_budget(self.handle, steps, task_micros, memory_bytes)
+        rc
+
     fn is_ready() -> bool:
-        self.handle != 0 and self.error == ""
+        self.handle > 0 and self.error == ""
 
     fn has_function(name: text) -> bool:
         if not self.is_ready():
             return false
         var found = false
         unsafe(capabilities: [ffi]):
-            found = rt_jit_has_function(self.handle, name)
+            found = rt_jit_sandbox_has_function(self.handle, name)
         found
 
     fn call_i64(name: text, arg: i64) -> i64:
         """Call a compiled `fn name(x: i64) -> i64`. Check `has_function`
-        first: an absent function returns 0."""
+        first: an absent function or trap returns 0 (see `last_error()`)."""
         if not self.has_function(name):
             return 0
+        var status: i64 = 0
         var result: i64 = 0
         unsafe(capabilities: [ffi]):
-            result = rt_jit_call_i64(self.handle, name, arg)
+            rt_jit_sandbox_arg_i64(self.handle, arg)
+            status = rt_jit_sandbox_invoke(self.handle, name)
+            if status == 0:
+                result = rt_jit_sandbox_result_i64(self.handle)
         result
 
+    fn call_desc(module_id: i64, function_index: i64, desc: [u8], args: [i64]) -> [i64]:
+        """Typed JIR call inside the sandbox's fuel/deadline/memory/stack budget.
+        Returns `[status, value]` where `0` = ok, `> 0` = trap, `< 0` = call refusal."""
+        if not self.is_ready():
+            return [-1, 0]
+        var res: [i64] = [-1, 0]
+        unsafe(capabilities: [ffi]):
+            res = rt_jit_call_desc(self.handle, module_id, function_index, desc, args)
+        res
+
+    fn ir_function_count(module_id: i64) -> i64:
+        if not self.is_ready():
+            return -1
+        var count: i64 = -1
+        unsafe(capabilities: [ffi]):
+            count = rt_jit_ir_function_count(self.handle, module_id)
+        count
+
+    fn entry_count(module_id: i64, function_index: i64) -> i64:
+        if not self.is_ready():
+            return -1
+        var count: i64 = -1
+        unsafe(capabilities: [ffi]):
+            count = rt_jit_entry_count(self.handle, module_id, function_index)
+        count
+
+    fn steps_used() -> i64:
+        if self.handle <= 0:
+            return 0
+        var used: i64 = 0
+        unsafe(capabilities: [ffi]):
+            used = rt_jit_sandbox_steps_used(self.handle)
+        used
+
+    fn last_error() -> text:
+        if self.handle <= 0:
+            return self.error
+        var msg = ""
+        unsafe(capabilities: [ffi]):
+            msg = rt_jit_sandbox_error(self.handle)
+        msg
+
     me close():
-        if self.handle != 0:
+        if self.handle > 0:
             unsafe(capabilities: [ffi]):
-                rt_jit_cleanup(self.handle)
+                rt_jit_sandbox_cleanup(self.handle)
             self.handle = 0
