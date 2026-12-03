@@ -847,6 +847,9 @@ pub fn compile_function_body<M: Module>(
     // inline array accessor fast paths emit `u32 len@8; items@16` instead of
     // the hosted `u64 len@8; data*@24` layout.
     fam_arrays: bool,
+    // True when the in-process JIT backend owns the module
+    // (`CodegenBackend::jit_runtime_errors`). Threaded into `InstrContext`.
+    jit_runtime_errors: bool,
     // The function's live-in sets when the caller already has them (the
     // JIT computes them on a helper thread, off the translation path).
     live_ins: Option<HashMap<BlockId, HashSet<VReg>>>,
@@ -1347,6 +1350,7 @@ pub fn compile_function_body<M: Module>(
                     tag_runtime_pool_join_result,
                     baremetal,
                     fam_arrays,
+                    jit_runtime_errors,
                 };
                 compile_yield(&mut instr_ctx, &mut builder, *value)?;
                 // Sync vreg_values → Variables after yield
@@ -1393,6 +1397,7 @@ pub fn compile_function_body<M: Module>(
                     tag_runtime_pool_join_result,
                     baremetal,
                     fam_arrays,
+                    jit_runtime_errors,
                 };
                 compile_instruction(&mut instr_ctx, &mut builder, inst)?;
                 decode_float_call_result(&mut builder, inst, &mut vreg_values, &vreg_types);
