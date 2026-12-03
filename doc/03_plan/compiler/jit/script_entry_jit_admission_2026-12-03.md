@@ -147,6 +147,16 @@ Filed as `doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-0
 These are the known blockers for default-on; 11 admitted scripts are not
 enough to call the list complete.
 
+**Update 2026-12-03 (later the same day):** the first five rows now match the
+interpreter (error text on stderr, exit 1) on branch
+`work/jit-error-paths-parity-20261203`; see the "Fix" section of the bug
+record and `src/compiler_rust/driver/tests/jit_error_paths_parity.rs` (22
+cases, mainless division by zero included). The filed blocker for default-on
+is therefore cleared once that change lands. The default was NOT changed:
+flipping `SIMPLE_JIT_SCRIPT_ENTRY` is the owner's decision, and two things
+bear on it: the parity corpus is still 15 + 22 programs, and a tight `[i64]`
+index loop measured -7% to +14% (mean +5%) against the unmodified seed.
+
 Ratchet: `test/05_perf/compiler/script_entry_jit_admission_spec.spl`, tagged
 `@tag:in-development` until the seed carrying this change is deployed (4
 examples; 3 fail on the base binary, 4 pass on the new one). Unit tests:
@@ -154,9 +164,9 @@ examples; 3 fail on the base binary, 4 pass on the new one). Unit tests:
 
 ## Next
 
-1. Close `jit_error_paths_diverge_from_interpreter_2026-12-03` (the blocker
-   for default-on), widen the parity
-   corpus, then decide on default-on for `SIMPLE_JIT_SCRIPT_ENTRY`.
+1. Land the fix for `jit_error_paths_diverge_from_interpreter_2026-12-03`
+   (implemented, on hold for review), widen the parity
+   corpus, then decide on default-on for `SIMPLE_JIT_SCRIPT_ENTRY` (owner).
 2. Relax the ordering rule: a late binding whose initializer is a literal
    or reads no earlier-mutated global is safe to keep in place.
 3. Class B (`main` plus statements), then option 4.
