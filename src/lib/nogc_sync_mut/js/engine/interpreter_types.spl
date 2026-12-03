@@ -87,17 +87,21 @@ class EnvironmentStack:
     env_captured: [bool]
     next_id: i64
     free_frames: [Environment]
+    # Parameter names of a sloppy-mode call with simple parameters, keyed by
+    # its frame, for a mapped `arguments` object. Written by create_call_env
+    # whenever it keeps pending args; read only while has_pending_args.
+    mapped_params: Dict<i64, [text]>
 
 fn env_stack_new() -> EnvironmentStack:
     # Interpreter entry: frame 0 is the pre-created global the JsInterpreter
     # addresses as env 0 from birth.
-    EnvironmentStack(frames: [env_new()], env_parent_ids: [-1], env_is_block: [false], env_captured: [false], next_id: 1, free_frames: [])
+    EnvironmentStack(frames: [env_new()], env_parent_ids: [-1], env_is_block: [false], env_captured: [false], next_id: 1, free_frames: [], mapped_params: {})
 
 impl EnvironmentStack:
     static fn new() -> EnvironmentStack:
         # Standalone entry (specs, fixtures): an empty stack; the first
         # create_env(-1) allocates the root env as id 0.
-        EnvironmentStack(frames: [], env_parent_ids: [], env_is_block: [], env_captured: [], next_id: 0, free_frames: [])
+        EnvironmentStack(frames: [], env_parent_ids: [], env_is_block: [], env_captured: [], next_id: 0, free_frames: [], mapped_params: {})
 
     fn clone() -> EnvironmentStack:
         var cloned_frames: [Environment] = []
@@ -120,7 +124,7 @@ impl EnvironmentStack:
         while c < self.env_captured.len():
             cloned_captured.push(self.env_captured[c])
             c = c + 1
-        EnvironmentStack(frames: cloned_frames, env_parent_ids: cloned_parents, env_is_block: cloned_blocks, env_captured: cloned_captured, next_id: self.next_id, free_frames: [])
+        EnvironmentStack(frames: cloned_frames, env_parent_ids: cloned_parents, env_is_block: cloned_blocks, env_captured: cloned_captured, next_id: self.next_id, free_frames: [], mapped_params: self.mapped_params)
 
     me _take_frame() -> Environment:
         if self.free_frames.len() > 0:
@@ -152,7 +156,9 @@ impl EnvironmentStack:
 
     # Allocate a function call frame with bindings and optional pending `arguments`
     # populated before pushing, avoiding per-parameter struct round-trips.
-    me create_call_env(parent: i64, param_names: [text], arg_vals: [JsValue], this_val: JsValue, keep_pending_args: bool, super_fn: i64, fn_id: i64) -> i64:
+    # `map_args`: the function is sloppy-mode, so `arguments` aliases the
+    # parameters unless one of them is non-simple (a lowered `__simple_` name).
+    me create_call_env(parent: i64, param_names: [text], arg_vals: [JsValue], this_val: JsValue, keep_pending_args: bool, map_args: bool, super_fn: i64, fn_id: i64) -> i64:
         if parent < -1 or parent >= self.next_id:
             return -1
         var frame = self._take_frame()
@@ -183,6 +189,17 @@ impl EnvironmentStack:
             frame.pending_args = pa
         frame.has_pending_args = keep_pending_args
         val new_id = self.next_id
+        if keep_pending_args:
+            var mapped = map_args and plen > 0
+            var mi = 0
+            while mapped and mi < plen:
+                if param_names[mi].starts_with("__simple_"):
+                    mapped = false
+                mi = mi + 1
+            if mapped:
+                self.mapped_params[new_id] = param_names
+            elif self.mapped_params.has(new_id):
+                self.mapped_params[new_id] = []
         self.frames.push(frame)
         self.env_parent_ids.push(parent)
         self.env_is_block.push(false)
