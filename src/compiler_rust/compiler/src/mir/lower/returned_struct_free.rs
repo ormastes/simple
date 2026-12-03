@@ -193,6 +193,13 @@ fn fresh_struct_leaf(
 pub(crate) struct WrappedStruct {
     pub payload: TypeId,
     pub is_option: bool,
+    /// A `Result` whose declared `Err` payload is not a [`scalar_payload`]
+    /// (text, a struct, `u64`, ...), so an `Err` payload word may be a heap
+    /// handle. The caller then frees the payload only inside a
+    /// `rt_enum_check_variant(.., Ok)` branch (`emit_wrapped_release`), and
+    /// the callee summary admits any `Err(x)` leaf: its payload is never
+    /// read, freed or interpreted as the `Ok` struct.
+    pub err_gated: bool,
 }
 
 /// A builtin wrapper constructor leaf: `Ok(x)`, `Some(x)`, `Err(x)`.
@@ -209,7 +216,7 @@ fn wrapper_ctor(e: &HirExpr) -> Option<(&str, &[HirExpr])> {
 /// Payload types whose boxed form is never a heap handle (`BoxInt` shifts,
 /// `bool` is a special), so a heap-tag check on the payload word can only
 /// match an `Ok`/`Some` struct block.
-fn scalar_payload(ty: TypeId) -> bool {
+pub(super) fn scalar_payload(ty: TypeId) -> bool {
     matches!(
         ty,
         TypeId::BOOL | TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32
@@ -219,7 +226,10 @@ fn scalar_payload(ty: TypeId) -> bool {
 /// Functions whose every result is a freshly built `Result`/`Option` whose
 /// `Ok`/`Some` payload is a fresh struct block (same leaf rule as
 /// [`compute_fresh_struct_returns`]) and whose `Err` payload is a scalar
-/// (`None` carries nil). The wrapper BOX may still be shared -- `rt_enum_new`
+/// (`None` carries nil), or anything at all when the wrapper type is
+/// `err_gated` (the caller's payload free is then behind a variant test and
+/// never touches an `Err` payload, which is left to its other holders). The
+/// wrapper BOX may still be shared -- `rt_enum_new`
 /// interns boxes by payload and keeps unit-payload singletons -- so the
 /// caller frees it only through the fail-closed `rt_enum_release_fresh`.
 /// `wrapped(ty)` names the builtin wrapper types with a value-struct payload.
@@ -271,7 +281,7 @@ fn def_returns_fresh_wrapped(
         match wrapper_ctor(leaf) {
             Some(("Ok", [x])) if !shape.is_option => payloads.push(x),
             Some(("Some", [x])) if shape.is_option => payloads.push(x),
-            Some(("Err", [x])) if !shape.is_option && scalar_payload(x.ty) => {}
+            Some(("Err", [x])) if !shape.is_option && (shape.err_gated || scalar_payload(x.ty)) => {}
             None if shape.is_option && matches!(leaf.kind, HirExprKind::Nil) => {}
             _ => return false,
         }
@@ -388,6 +398,85 @@ fn param_mentions_private(def: &HirFunction, i: usize, kept: &HashMap<&str, Vec<
             let_stmt: None,
         },
     )
+}
+
+/// How the site-J entry copy of by-value struct parameter `i` of `def` may be
+/// released when `def` returns ([`param_copy_exit_plan`]).
+#[derive(Debug, Default)]
+pub(super) struct ParamCopyExitPlan {
+    /// Direct calls (by `Call` expression address) that take the bare
+    /// parameter at `(callee, position)`, a position whose parameter the
+    /// callee copies on entry and never keeps ([`compute_entry_copy_params`]).
+    /// Lowering must confirm each one as a plain call to that callee.
+    pub lends: Vec<(usize, String, usize)>,
+    /// Every other mention is a field chain ending in a primitive scalar, so
+    /// no inner value-struct block of the copy is handed out or replaced.
+    pub scalar_only: bool,
+}
+
+/// The entry copy of parameter `i` is a fresh block only `def`'s frame
+/// holds (`copy_param_if_value_type`). It never leaves the frame, and is
+/// dead at every `return`, when every mention of the parameter is
+///
+/// * the root of a field chain (reads and field stores go INTO the block;
+///   `array_move::local_escapes_except`), or
+/// * a bare argument of a direct call at a position listed in `entry_copy`:
+///   that callee replaces the incoming handle with its own deep copy before
+///   its body runs and never keeps the incoming block, so the block is ours
+///   alone again once the call returns.
+///
+/// A returned, bound, stored, reassigned or captured parameter, a method
+/// receiver, an argument to any other parameter (`mut`, read-only leaf,
+/// storing, generic, indirect) is an escape: `None`. A result leaf is NOT
+/// exempt here (unlike [`param_mentions_private`]): returning the parameter
+/// hands the copy itself to the caller.
+pub(super) fn param_copy_exit_plan(
+    def: &HirFunction,
+    i: usize,
+    entry_copy: &HashMap<String, Vec<Option<TypeId>>>,
+) -> Option<ParamCopyExitPlan> {
+    let ty = def.params.get(i)?.ty;
+    let mut exempt: HashSet<*const HirExpr> = HashSet::new();
+    let mut lends = Vec::new();
+    visit_exprs(&def.body, &mut |e| {
+        let HirExprKind::Call { func, args } = &e.kind else {
+            return;
+        };
+        let HirExprKind::Global(callee) = &func.kind else {
+            return;
+        };
+        let Some(flags) = entry_copy.get(callee.as_str()).filter(|f| f.len() == args.len()) else {
+            return;
+        };
+        for (pos, a) in args.iter().enumerate() {
+            if matches!(a.kind, HirExprKind::Local(idx) if idx == i) && a.ty == ty && flags[pos] == Some(ty) {
+                exempt.insert(a as *const HirExpr);
+                lends.push((e as *const HirExpr as usize, callee.clone(), pos));
+            }
+        }
+    });
+    let escapes = local_escapes_except(
+        &def.body,
+        i,
+        &EscapeExempt {
+            exprs: exempt.clone(),
+            let_stmt: None,
+        },
+    );
+    if escapes {
+        return None;
+    }
+    // The newer shapes (a lend, an inner free) stay off where a deferred or
+    // suspended body, or a transient scope ended in this body, could still
+    // own or read the copy after the exit free.
+    let plain_frame = !def.has_suspension && !has_defer(&def.body) && !has_transient_scope_control(&def.body);
+    if !lends.is_empty() && !plain_frame {
+        return None;
+    }
+    Some(ParamCopyExitPlan {
+        lends,
+        scalar_only: plain_frame && mentions_scalar_except(&def.body, i, &exempt),
+    })
 }
 
 /// Call `f` on every expression of `stmts` that runs in the function's own

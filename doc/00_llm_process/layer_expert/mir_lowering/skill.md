@@ -1221,3 +1221,26 @@ moves this proof with it. Tests:
 - Measured: 8,000,000 instances cost 576 MB with the release off and nothing
   with it on. Not ported: seed Fix 2 to Fix 6 and the array release S1 to S3.
   See `doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md`.
+## Site F in place, entry-copy exit plan, gated wrapped release (seed, 2026-12-03)
+
+- Site F (`lower_struct_init_expr`): a field initialiser that is an inline
+  `StructInit` of exactly the declared field type, and lowered to a
+  `MirInst::StructInit` of that type, is stored without `copy_if_value_type`
+  (`is_inline_struct_literal_block`). Anything else keeps the copy.
+- Site-J exit free: `returned_struct_free::param_copy_exit_plan` replaces the
+  bare `struct_param_copy_escapes` gate. A bare argument at an
+  `entry_copy_params` position is a lend, not an escape (a result leaf IS an
+  escape here); each lend must be confirmed by `confirm_param_copy_lends`
+  (plain `Call <callee>`, operand count, a `Load` of the parameter slot at
+  that position) or the copy is kept. `ParamCopyFree::inner` lists the
+  deep-copied blocks freed with it, only when all other mentions are scalar
+  field reads. Trap: a `mut` relay returns the caller's block, so "every
+  callee copies anyway" is false; sabotaging the lend rule SEGVs.
+- `emit_wrapped_release`: the seed gates the payload free on the heap tag
+  only, so a `Result` with a heap `Err` type (`WrappedStruct::err_gated`) must
+  read `rt_enum_check_variant(r, 0, Ok)` BEFORE `rt_enum_release_fresh` and
+  free the payload in the `Ok` branch only. Count tests cannot see a missing
+  gate; `returned_result_free.rs` has a reachability test for it.
+
+Tests: `struct_literal_inline_field_in_place.rs`,
+`struct_param_copy_exit_free.rs`, `returned_result_free.rs`.
