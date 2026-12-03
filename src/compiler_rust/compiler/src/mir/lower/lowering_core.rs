@@ -350,6 +350,13 @@ pub struct MirLowerer<'a> {
     /// S1 block-end array release (`array_move.rs`): enabled only on the
     /// in-process JIT lane (`lower_to_mir_jit`); other lanes keep the leak.
     pub(super) block_array_release: bool,
+    /// Returned-struct / literal-local releases (`returned_struct_free`).
+    /// Off on the JIT sandbox lane, whose import allow-list has no `rt_free`
+    /// (`lower_to_mir_sandbox`).
+    pub(super) struct_releases: bool,
+    /// `struct_releases` for literal-bound locals in the current module: off
+    /// too when the module has AOP advice (advice may wrap a lend's callee).
+    pub(super) literal_releases: bool,
     /// Locals of the current function whose `Let` stored a fresh array buffer
     /// raw into the slot (literal or emitted `rt_array_copy`), with the slot
     /// type. A release needs this AND `array_move_sites.block_release_locals`.
@@ -406,11 +413,15 @@ pub struct MirLowerer<'a> {
     pub(super) fresh_wrapped_returns: HashMap<String, TypeId>,
     /// `fresh_struct_returns` members whose result's listed inner value-struct
     /// fields are inline literals only it holds (`compute_fresh_inner_fields`).
-    pub(super) fresh_inner_fields: HashMap<String, Vec<(usize, TypeId)>>,
+    pub(super) fresh_inner_fields: HashMap<String, Vec<super::returned_struct_free::InnerFree>>,
     /// By-value struct parameters whose incoming block the callee never
     /// keeps (`returned_struct_free::compute_entry_copy_params`): a fresh
     /// struct passed there is freed by the caller after the call.
     pub(super) entry_copy_params: HashMap<String, Vec<Option<TypeId>>>,
+    /// Positions a literal-bound struct local may be lent to without
+    /// escaping: `entry_copy_params` plus read-only-leaf borrows
+    /// (`returned_struct_free::compute_leaf_borrow_params`).
+    pub(super) literal_lend_params: HashMap<String, Vec<Option<TypeId>>>,
     /// Entry-copy exit free (`returned_struct_free::param_copy_exit_plan`):
     /// the planned lends of the current function, by `Call` expression
     /// address -> `(parameter local, callee, argument position, confirmed)`.
@@ -575,7 +586,7 @@ struct ParamCopyFree {
     copy: VReg,
     ty: TypeId,
     /// Deep-copied inner value-struct fields freed with the outer block.
-    inner: Vec<(usize, TypeId)>,
+    inner: Vec<super::returned_struct_free::InnerFree>,
 }
 
 impl<'a> MirLowerer<'a> {
@@ -592,6 +603,8 @@ impl<'a> MirLowerer<'a> {
             type_value_kinds: HashMap::new(),
             array_move_sites: Default::default(),
             block_array_release: false,
+            struct_releases: true,
+            literal_releases: false,
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
@@ -609,6 +622,7 @@ impl<'a> MirLowerer<'a> {
             fresh_wrapped_returns: HashMap::new(),
             fresh_inner_fields: HashMap::new(),
             entry_copy_params: HashMap::new(),
+            literal_lend_params: HashMap::new(),
             arg_temp_regs: HashMap::new(),
             param_copy_lends: HashMap::new(),
             param_copy_lend_bad: HashSet::new(),
@@ -677,6 +691,8 @@ impl<'a> MirLowerer<'a> {
             type_value_kinds: HashMap::new(),
             array_move_sites: Default::default(),
             block_array_release: false,
+            struct_releases: true,
+            literal_releases: false,
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
@@ -694,6 +710,7 @@ impl<'a> MirLowerer<'a> {
             fresh_wrapped_returns: HashMap::new(),
             fresh_inner_fields: HashMap::new(),
             entry_copy_params: HashMap::new(),
+            literal_lend_params: HashMap::new(),
             arg_temp_regs: HashMap::new(),
             param_copy_lends: HashMap::new(),
             param_copy_lend_bad: HashSet::new(),
@@ -1314,8 +1331,9 @@ impl<'a> MirLowerer<'a> {
 
     /// Field slots of struct `ty` that `copy_if_value_type` deep-copies into
     /// a block of their own (the `AggregateCopy::deep_fields` word indices),
-    /// with each field's type.
-    pub(super) fn entry_copy_deep_value_fields(&self, ty: TypeId) -> Vec<(usize, TypeId)> {
+    /// with each field's type and, below it, the slots of that block the
+    /// same copy deep-copies (`AggregateFieldCopy::nested`).
+    pub(super) fn entry_copy_deep_value_fields(&self, ty: TypeId) -> Vec<super::returned_struct_free::InnerFree> {
         let Some(registry) = self.type_registry else {
             return Vec::new();
         };
@@ -1327,9 +1345,27 @@ impl<'a> MirLowerer<'a> {
         };
         let mut path = vec![name];
         let deep = Self::struct_deep_fields(registry, &self.type_value_kinds, fields, &mut path);
-        deep.iter()
-            .filter_map(|d| fields.get(d.word_index as usize).map(|(_, fty)| (d.word_index as usize, *fty)))
-            .collect()
+        fn tree(
+            registry: &crate::hir::TypeRegistry,
+            fields: &[(String, TypeId)],
+            deep: &[crate::mir::AggregateFieldCopy],
+        ) -> Vec<super::returned_struct_free::InnerFree> {
+            deep.iter()
+                .filter_map(|d| {
+                    let (_, fty) = fields.get(d.word_index as usize)?;
+                    let nested = match registry.get(*fty) {
+                        Some(crate::hir::HirType::Struct { fields: sub, .. }) => tree(registry, sub, &d.nested),
+                        _ => Vec::new(),
+                    };
+                    Some(super::returned_struct_free::InnerFree {
+                        index: d.word_index as usize,
+                        ty: *fty,
+                        nested,
+                    })
+                })
+                .collect()
+        }
+        tree(registry, fields, &deep)
     }
 
     /// `true` when `copy_if_value_type` copies a value of type `ty`: a
@@ -1885,6 +1921,14 @@ impl<'a> MirLowerer<'a> {
     /// Enable the S1 block-end `rt_array_free` emission (JIT lane only).
     pub fn with_block_array_release(mut self, enabled: bool) -> Self {
         self.block_array_release = enabled;
+        self
+    }
+
+    /// Enable the returned-struct and literal-local `rt_free` releases
+    /// (default on). The JIT sandbox turns them off: `rt_free` is not on its
+    /// import allow-list, so any release would make the module uncompilable.
+    pub fn with_struct_releases(mut self, enabled: bool) -> Self {
+        self.struct_releases = enabled;
         self
     }
 
@@ -3122,7 +3166,7 @@ impl<'a> MirLowerer<'a> {
         // Returned-struct release (all lanes): functions whose every result
         // is a fresh struct block. AOP advice can wrap a call and return
         // something else, so a module with advice frees nothing.
-        (self.fresh_struct_returns, self.fresh_wrapped_returns, self.entry_copy_params) = if hir.aop_advices.is_empty() {
+        (self.fresh_struct_returns, self.fresh_wrapped_returns, self.entry_copy_params, self.literal_lend_params) = if hir.aop_advices.is_empty() && self.struct_releases {
             let this = &self;
             // Same exclusions as the S2 summary, plus co-compiled same-name
             // private definitions (`$dupN` dispatch).
@@ -3155,10 +3199,32 @@ impl<'a> MirLowerer<'a> {
                     &|ty| this.copies_as_value_struct(ty),
                     &|def, i| this.site_j_keeps_entry_copy(def, i),
                 ),
+                super::returned_struct_free::compute_leaf_borrow_params(
+                    &hir.functions,
+                    &excluded,
+                    &|ty| this.copies_as_value_struct(ty),
+                    &|def, i| !this.site_j_keeps_entry_copy(def, i),
+                ),
             )
         } else {
-            (HashMap::new(), HashMap::new(), HashMap::new())
+            (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
         };
+        self.literal_releases = hir.aop_advices.is_empty() && self.struct_releases;
+        // A literal local may be lent to an entry-copy position or a leaf
+        // borrow; both leave its block (and inner blocks) the caller's alone.
+        for (name, flags) in &self.entry_copy_params {
+            let merged = self
+                .literal_lend_params
+                .entry(name.clone())
+                .or_insert_with(|| vec![None; flags.len()]);
+            if merged.len() == flags.len() {
+                for (m, f) in merged.iter_mut().zip(flags) {
+                    if m.is_none() {
+                        *m = *f;
+                    }
+                }
+            }
+        }
         self.fresh_inner_fields = {
             let this = &self;
             let mut inner = super::returned_struct_free::compute_fresh_inner_fields(&hir.functions, &this.fresh_struct_returns, &|ty| {
@@ -3479,6 +3545,8 @@ impl<'a> MirLowerer<'a> {
                 &self.fresh_wrapped_returns,
                 &self.fresh_inner_fields,
                 &self.entry_copy_params,
+                &|ty| self.literal_releases && self.copies_as_value_struct(ty),
+                &self.literal_lend_params,
             );
         self.arg_temp_regs.clear();
         self.temp_object_regs.clear();
@@ -3596,6 +3664,14 @@ impl<'a> MirLowerer<'a> {
                     });
                 }
             }
+        }
+        // Lends of literal-bound struct locals are confirmed by the same
+        // lowering check as entry-copy lends (`confirm_param_copy_lends`).
+        for (call, local, callee, pos) in self.struct_return_releases.literal_lends.clone() {
+            self.param_copy_lends
+                .entry(call)
+                .or_default()
+                .push((local, callee, pos, false));
         }
 
         // Reset last expression value for this function
