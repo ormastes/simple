@@ -416,7 +416,7 @@ self-hosted binary exists on this host. Every run was capped with
 **Still open (not advanced here):**
 
 - Live restart/recover proof for the provider (TODO row `simpleorch container-oci`). Done in Slice 2d below.
-- The bounded-churn latency/RSS collector (prose TODO in the same record). Live churn numbers are in Slice 2d; the 10k scripted collector is still open.
+- The bounded-churn latency/RSS collector (prose TODO in the same record). Live churn numbers are in Slice 2d. The 10k scripted collector was built in Slice 2e; on the seed it is over the latency budget.
 - A self-hosted re-run of every row above. No self-hosted binary exists on this aarch64 host.
 - The shared-API Podman route (`podman_shared_api_live_spec`, status-doc row 491) stays **BLOCKED on root**: `/etc/simple/container` and `/var/lib/simple/container` are absent. On the seed, `linux_machine_policy_open_v1` also fails with `gettid` first.
 - Orchestrator client workspace start/exec/stop/destroy (the `Workspace start → exec → stop → destroy` row of `doc/03_plan/agent_tasks/simple_orchestrator_status_20261126.md`) belongs to the server/client lane and still needs a native peer.
@@ -449,6 +449,20 @@ Raw churn samples (ms): 1614 1043 1169 1076 1172 1148 989 1026 1007 1017 1069 11
   `pipeline_runner_spec` each died in HIR at the 22 GB test-child limit with
   `executed=0`. See the P4 section of
   `doc/03_plan/agent_tasks/simple_orchestrator_status_20261126.md`.)*
-- Runner-level resume. `pipeline_runner.spl` retains `/tmp/simpleorch-*` for recovery but never calls `recover` itself.
-- The 10,000-attempt scripted churn collector (p95 <= 5 ms provider, <= 16 MiB). The live numbers above are engine-CLI latency and do not satisfy it.
+- Runner-level resume. `pipeline_runner.spl` retains `/tmp/simpleorch-*` for recovery but never calls `recover` itself. *(Done in Slice 2e: `run_pipeline(..., state_root)`.)*
+- The 10,000-attempt scripted churn collector (p95 <= 5 ms provider, <= 16 MiB). The live numbers above are engine-CLI latency and do not satisfy it. *(Collector built in Slice 2e. Its seed receipt does not meet the budget.)*
 - No `doc/06_spec` mirror for the new spec: `spipe-docgen` fails on the seed with a private-fn visibility error in `src/app/spipe_docgen/semantic_links.spl`.
+
+## Slice 2e (2026-12-03) — runner-level resume and the scripted churn collector
+
+Runner-level resume is built: `run_pipeline(..., state_root)` with
+`drive_container_attempt_v1`. The 10,000-attempt scripted churn collector is
+built too: `oci_scripted_churn_collector_spec.spl`. Both ran on the Rust seed
+(diagnostic). The resume spec is green, including a live SIGKILL restart
+with one container create. The collector's receipt is FAIL: op p95 is 614 ms
+against the 5 ms budget, RSS growth is within budget, and 15 attempts failed
+with `intent-journal-update-failed`, an open bug. Receipts and the
+red/green record are in
+`doc/08_tracking/todo/simple_orchestrator_native_container_lane_blocked_2026-09-07.md`
+§ 2026-12-03 (later). Still open: the self-hosted re-run, including the
+collector.
