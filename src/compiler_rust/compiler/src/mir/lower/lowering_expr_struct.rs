@@ -514,15 +514,18 @@ impl<'a> MirLowerer<'a> {
 
         // Check if the receiver is a tuple type. Labeled tuple indexing also
         // lowers through rt_tuple_get because MIR stores fields positionally.
-        // Only a literal index inside the static arity reads the field
-        // directly: `rt_tuple_get` answers nil past the end. Any other index
-        // (a runtime value, a negative or out-of-arity literal) takes the
-        // generic `rt_index_get` path below, which counts a negative index
-        // from the end and reports an index outside the tuple as the
-        // interpreter does.
+        // On the JIT lane only a literal index inside the static arity reads
+        // the field directly: `rt_tuple_get` answers nil past the end. Any
+        // other index (a runtime value, a negative or out-of-arity literal)
+        // takes the generic `rt_index_get` path below, which counts a
+        // negative index from the end and reports an index outside the tuple
+        // as the interpreter does. AOT lanes keep `rt_tuple_get` for every
+        // index (`block_array_release` marks the JIT lane).
         // Bug: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 3)
-        let literal_index_within =
-            |arity: usize| matches!(index.kind, HirExprKind::Integer(i) if i >= 0 && (i as usize) < arity);
+        let jit_lane = self.block_array_release;
+        let literal_index_within = |arity: usize| {
+            !jit_lane || matches!(index.kind, HirExprKind::Integer(i) if i >= 0 && (i as usize) < arity)
+        };
         let is_tuple = self
             .type_registry
             .and_then(|tr| tr.get(receiver_ty))

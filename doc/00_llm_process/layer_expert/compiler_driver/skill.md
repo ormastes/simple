@@ -402,7 +402,7 @@ age-based. Do not reintroduce `file_lock` in `src/app/compiler_entrypoint/`,
   seen: a change through another name (a callee given the owning object). AOT
   lowering keeps the in-place walk (it has no release for the copy); the
   pure-Simple compiler reports the shape as E1048.
-- `t[i]` on a tuple with a runtime index lowers to `rt_index_get` (negative
+- On the JIT lane `t[i]` on a tuple with a runtime index lowers to `rt_index_get` (negative
   counts from the end; outside the tuple is the interpreter's error on a JIT
   run). Only a literal index inside the static arity keeps `rt_tuple_get`,
   which answers nil past the end and is still what `.get(i)` and tuple

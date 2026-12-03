@@ -181,3 +181,23 @@ fn aot_lowering_walks_the_array_in_place() {
     assert_eq!(calls_in(&mir, "rt_array_copy"), 0);
     assert_eq!(calls_in(&mir, "rt_array_free"), 0);
 }
+
+// ---- tuple index reads (item 3 of the same record) ------------------------
+
+fn tuple_calls(index: &str, jit: bool) -> (usize, usize) {
+    let source = format!("fn f(t: (i64, i64, i64), k: i64) -> i64:\n    t[{index}]\n");
+    let mir = lower(&source, jit);
+    (calls_in(&mir, "rt_tuple_get"), calls_in(&mir, "rt_index_get"))
+}
+
+/// On the JIT lane a runtime (or out-of-arity) tuple index reads through
+/// `rt_index_get`, which reports an index outside the tuple; a literal inside
+/// the arity keeps `rt_tuple_get`. AOT lowering keeps `rt_tuple_get` for all.
+#[test]
+fn tuple_index_reader_depends_on_the_lane_and_the_index() {
+    assert_eq!(tuple_calls("1", true), (1, 0));
+    assert_eq!(tuple_calls("k", true), (0, 1));
+    assert_eq!(tuple_calls("7", true), (0, 1));
+    assert_eq!(tuple_calls("1", false), (1, 0));
+    assert_eq!(tuple_calls("k", false), (1, 0));
+}

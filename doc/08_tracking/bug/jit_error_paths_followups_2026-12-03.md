@@ -50,7 +50,8 @@ names it keeps the in-place walk. An unconditional copy was rejected: nothing
 frees it on the AOT lanes, and on the JIT a first version that copied on any
 mention cost 8x on a 4-element loop and leaked 2.5 GB over 30M early returns.
 
-Measured (release seed, base sha256 `48e1e82e...`, fix `8a11da5c...`, six
+Measured (release seed, base sha256 `48e1e82e...`, fix `8a11da5c...` (the
+for-loop lowering is the same in the final binary), six
 alternating runs, load 12-17, min wall / peak RSS):
 
 | loop | base | fix |
@@ -87,32 +88,44 @@ nesting, `break`, `return`), `mir/lower/tests/for_entry_snapshot_tests.rs`
 (`src/compiler_rust/runtime/src/value/collections.rs:7730`), so the JIT prints
 `nil` and exits 0. Not covered by the fix.
 
-**Fixed.** Two paths, not one: a statically typed tuple never reached
-`rt_index_get`; `t[k]` lowered to `rt_tuple_get(t, k)`, which answers nil past
-the end and reads a negative index as a huge unsigned one. `t[k]` now lowers
-to `rt_index_get` unless `k` is a literal inside the static arity
-(`mir/lower/lowering_expr_struct.rs`), and the tuple arm of `rt_index_get`
-counts a negative index from the end (as the interpreter and the C twin do)
-and reports `tuple index out of bounds: index is K but length is N`, exit 1,
-while seed-JIT code runs. Other lanes keep nil. `rt_tuple_get` itself is
-unchanged on purpose: `t.get(9)` is nil on the interpreter too, and tuple
-patterns read through it. No new `rt_*` symbol.
+**Fixed (JIT lane).** Two paths, not one: a statically typed tuple never
+reached `rt_index_get`; `t[k]` lowered to `rt_tuple_get(t, k)`, which answers
+nil past the end and reads a negative index as a huge unsigned one. On the JIT
+lane `t[k]` now lowers to `rt_index_get` unless `k` is a literal inside the
+static arity (`mir/lower/lowering_expr_struct.rs`); AOT lowering keeps
+`rt_tuple_get` for every index. The tuple arm of the Rust `rt_index_get`
+counts a negative index from the end, as the interpreter does, and reports
+`tuple index out of bounds: index is K but length is N`, exit 1, while
+seed-JIT code runs. `rt_tuple_get` itself is unchanged on purpose: destructuring
+and tuple-typed patterns read through it. No new `rt_*` symbol.
+
+Lane-shared part, stated: the negative-index wrap in the Rust `rt_index_get`
+tuple arm (it was nil) reaches an untyped receiver on every lane that links
+the Rust runtime. The C runtime's `rt_index_get` was not read for tuples and
+is not changed.
+
+Cost: a runtime-index tuple read on the JIT goes through `rt_index_get`
+instead of `rt_tuple_get`: 30M reads 0.22 s -> 0.48 s (min of six), about
+9 ns per read. Literal-index reads are unchanged.
 
 Tests: `out_of_bounds_tuple_read_is_an_error`,
 `out_of_bounds_negative_tuple_index_is_an_error`,
 `tuple_reads_in_range_are_values` (negative in range, nil element);
-`index_get_tuple_negative_index_counts_from_the_end` in the runtime crate.
+`index_get_tuple_negative_index_counts_from_the_end` in the runtime crate;
+`tuple_index_reader_depends_on_the_lane_and_the_index` (MIR, JIT and AOT).
 
-`t.get(i)` enters through `rt_get`, which shares `rt_index_get` for a tuple;
+`t.get(i)` enters through `rt_get`, which shared `rt_index_get` for a tuple;
 it keeps its nil outside the tuple, as on the interpreter
 (`tuple_get_past_the_end_stays_nil_on_both_engines`).
 
-Known consequence, a separate defect: a tuple pattern carries no arity test
-(`sequence_condition_typed` adds one for array patterns only). On an untyped
-subject, `case (a, b, c)` against a 2-element tuple used to bind nil and take
-that arm; it now stops with the tuple error on the element read. The
-interpreter takes the next arm. `val (a, b, c) = two_tuple` is an error on
-both engines now (it bound nil on the JIT).
+Known consequence, filed as
+`doc/08_tracking/bug/jit_tuple_pattern_no_arity_test_2026-12-03.md`: a tuple
+pattern carries no arity test (`sequence_condition_typed` adds one for array
+patterns only). On an untyped subject, `case (a, b, c)` against a 2-element
+tuple used to bind nil and take that arm; it now stops with the tuple error
+on the element read. The interpreter takes the next arm.
+`val (a, b, c) = two_tuple` is an error on both engines now (it bound nil on
+the JIT).
 
 ## 4. Two inlined readers still return 0 out of range
 
@@ -184,6 +197,11 @@ diagnostic captured, which is what a reported panic now is. Consumers:
   now also reads the log for the runtime's fatal reports (`panic: `,
   `assertion failed: `, `... violation in function '`); three selftest rows.
 
+- the spec runner (`src/app/test_runner_new/test_runner_single.spl`) reuses
+  the same vocabulary; a spec child that panics is a failed spec under either
+  label. Its signal-specific branches (`child-died-by-signal`) were not
+  audited line by line.
+
 The rule is written into the header of `build_outcome.spl`.
 
 ## 7. JIT detection by type name
@@ -205,6 +223,16 @@ FAM-ABI and sandbox conditions are unchanged.
 Tests: `out_of_bounds_read_in_a_module_translated_on_workers_is_an_error`
 (80 functions; red before), `codegen_aot_inline_reader_does_not_call_the_jit_error_reporter`
 (an AOT object never relocates to `rt_trap_index_oob`).
+
+Exposure: this turns on the #13970 checks, for the first time, in every JIT
+module of 64 or more functions. Checked on 65 real scripts (60 specs sampled
+across `test/01_unit`, the large `fn main` apps, examples), base seed against
+fix, default `run` mode: no exit code changed (49 x 0, 13 x 1, 2 timeouts on
+both); three stdout differences, all timing text. Weak evidence, stated: 63
+of the 65 demote to the interpreter on both seeds, so only two ran as JIT
+code. A latent out-of-bounds read in a large JIT module now exits 1 where it
+read 0. Perf, a `while` index loop over `[i64]` in an 81-function module,
+400M reads, min of six at load 16: 0.88 s base (no check), 0.96 s fix.
 
 Two other sites still test the module's type name
 (`common_backend.rs` `is_jit_module` for global linkage, `xlate_view::is_jit_module`);
