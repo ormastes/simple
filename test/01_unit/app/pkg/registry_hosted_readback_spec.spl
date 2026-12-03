@@ -2,7 +2,7 @@ use std.spec.{describe, it, expect, step}
 use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.registry_binding.{PackageRegistryBinding, PackageSnapshotSignatureRoute}
 use app.pkg.registry_hosted_readback.{_hosted_publication_object_target, _verify_hosted_publication_object,
-    _hosted_snapshot_signature_reference, verify_hosted_package_snapshot_dependencies_v1,
+    _hosted_snapshot_signature_reference, _hosted_publication_base, verify_hosted_package_snapshot_dependencies_v1,
     verify_hosted_package_snapshot_pointer_v1}
 use app.pkg.registry_transport.{registry_snapshot_target}
 use app.pkg.registry_snapshot_export.{PackageUnsignedRegistryObject, PackageUnsignedSnapshotExport}
@@ -129,3 +129,54 @@ describe "Hosted registry publication readback":
         match pointer_checked:
             case Ok(_): panic("unexpectedly accepted a mismatched client binding")
             case Err(reason): expect(reason).to_equal("hosted_publication_binding_mismatch")
+
+    it "validates the serving base before any immutable write or network request":
+        step("Accept the independently configured syntactically valid fixture origin")
+        expect(_hosted_publication_base(_hosted_base()).is_ok()).to_equal(true)
+        step("Retain the explicitly selected local TLS fixture profile")
+        val local = BoundedHttpTargetV1(tls: true, host: "127.0.0.1", port: 65535,
+            address: "127.0.0.1", path: "/metadata")
+        expect(_hosted_publication_base(local).is_ok()).to_equal(true)
+        step("Reject a malformed connection target or ambiguous serving path")
+        val malformed = BoundedHttpTargetV1(tls: true, host: "packages.example.org", port: 443,
+            address: "192.0.2.999", path: "/metadata")
+        val repeated = BoundedHttpTargetV1(tls: true, host: "packages.example.org", port: 443,
+            address: "192.0.2.100", path: "/metadata//objects")
+        expect(_hosted_publication_base(malformed).is_err()).to_equal(true)
+        expect(_hosted_publication_base(repeated).is_err()).to_equal(true)
+        step("Reject a base that fits the pointer but cannot fit detached signature routes")
+        var path = "/"
+        for index in 0..180: path = path + "a"
+        val overlong = BoundedHttpTargetV1(tls: true, host: "packages.example.org", port: 443,
+            address: "192.0.2.100", path: path)
+        expect(registry_snapshot_target(overlong, false).is_ok()).to_equal(true)
+        expect(_hosted_publication_base(overlong).is_err()).to_equal(true)
+
+    it "refuses an ambiguous serving route at both readback entrypoints without fetching bytes":
+        val snapshot = PackageUnsignedRegistryObject(relative_path: "snapshot.sdn", sha256: DOCUMENT_DIGEST, bytes: [])
+        val unsigned = PackageUnsignedSnapshotExport(objects: [], snapshot: snapshot, signing_requests: [],
+            denial_content_sha256: DOCUMENT_DIGEST)
+        val signed = PackageSnapshotDetachedSignatures(registry: "simple.official", snapshot_sha256: DOCUMENT_DIGEST,
+            denial_content_sha256: DOCUMENT_DIGEST, signatures: [])
+        val snapshot_key = text_to_bytes_linear("snapshot public key fixture")
+        val shard_key = text_to_bytes_linear("shard public key fixture")
+        val scope = PackageSnapshotSigningScope(registry: "simple.official", generation: 1, policy_revision: 1,
+            now_unix_seconds: 100, snapshot_sha256: DOCUMENT_DIGEST, denial_content_sha256: DOCUMENT_DIGEST,
+            snapshot_public_key: snapshot_key, release_shard_public_key: shard_key)
+        val approval = PackageSnapshotPublicationApprovalV1(signing_scope: scope, approval_receipt_sha256: DOCUMENT_DIGEST,
+            signature_route: PackageSnapshotSignatureRoute.ContentAddressed)
+        val base = BoundedHttpTargetV1(tls: true, host: "packages.example.org", port: 443,
+            address: "127.0.0.1", path: "/metadata//objects")
+        val binding = PackageRegistryBinding(registry: "simple.official", metadata: base,
+            snapshot_signature_route: PackageSnapshotSignatureRoute.ContentAddressed,
+            snapshot_key: snapshot_key, release_shard_key: shard_key)
+        step("Preactivation dependency verification rejects origin before plan or transport execution")
+        match verify_hosted_package_snapshot_dependencies_v1(unsigned, signed, approval,
+                PackageRegistryPublicationStateV1.Uninitialized, binding, 1000):
+            case Ok(_): panic("unexpected ambiguous route acceptance")
+            case Err(reason): expect(reason).to_equal("hosted_publication_route_invalid")
+        step("Postactivation pointer verification applies the same route restriction")
+        match verify_hosted_package_snapshot_pointer_v1(unsigned, signed, approval,
+                PackageRegistryPublicationStateV1.Uninitialized, binding, 1000):
+            case Ok(_): panic("unexpected ambiguous route acceptance")
+            case Err(reason): expect(reason).to_equal("hosted_publication_route_invalid")
