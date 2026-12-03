@@ -437,6 +437,31 @@ fn edge_space_kerned(family: text, size_milli: i32, language: text, cp: i64, lea
     val out: [i64] = [r, q]
     _edge_space_memo[key] = out
     out
+# Cross-node kerning (milli-px, 2^-20 px): the kern a pair of adjacent glyphs
+# takes when the shaper sees them as ONE run, as `pair - a - b` widths.
+# Chrome shapes the whole inline run, so `<a>anchor</a>.` kerns the `r` + `.`
+# pair across the element boundary. -1 when unmeasurable.
+var _xnode_kern_memo: Dict<text, [i64]> = {}
+
+fn cross_node_kern(family: text, size_milli: i32, language: text, a_cp: i64, b_cp: i64) -> [i64]:
+    val key = "{family}|{size_milli}|{language}|{a_cp}|{b_cp}"
+    if _xnode_kern_memo.has(key):
+        return _xnode_kern_memo[key]
+    val ga = char_from_codepoint(a_cp)
+    val gb = char_from_codepoint(b_cp)
+    val m_pair = resolve_font_metrics_with_language_milli(family, ga + gb, size_milli, language)
+    val m_a = resolve_font_metrics_with_language_milli(family, ga, size_milli, language)
+    val m_b = resolve_font_metrics_with_language_milli(family, gb, size_milli, language)
+    var r: i64 = 0
+    var q: i64 = 0
+    if m_pair.valid and m_a.valid and m_b.valid and m_pair.width_milli >= 0 and m_a.width_milli >= 0 and m_b.width_milli >= 0:
+        r = m_pair.width_milli - m_a.width_milli - m_b.width_milli
+        if m_pair.width_q20 > 0 and m_a.width_q20 >= 0 and m_b.width_q20 >= 0:
+            q = m_pair.width_q20 - m_a.width_q20 - m_b.width_q20
+    val out: [i64] = [r, q]
+    _xnode_kern_memo[key] = out
+    out
+
 var _overflow_triple_memo_hits: i64 = 0
 var _overflow_triple_memo_misses: i64 = 0
 
@@ -978,6 +1003,91 @@ fn compute_styles(nodes: [HNode], rules: Rules, child_index: HtmlChildIndex, tra
         material_entries_unused, material_counts_unused,
         cpu_material_nodes_unused, solid_material_nodes_unused,
         viewport_w, viewport_h)
+
+# The #text leaf at the `first` (or last) edge of node `idx` when `idx` is a
+# text node or a chain of plain inline elements ending in one; -1 otherwise
+# (a block, an inline-block, a replaced element, a `<br>`, a gap of display
+# none, or an edge that is whitespace).
+fn _xnode_edge_leaf(nodes: [HNode], child_index: HtmlChildIndex, styles: [Style], idx: i32, first: bool) -> i32:
+    if nodes[idx].tag == "#text":
+        val b = nodes[idx].text_data.bytes()
+        if b.len() == 0:
+            return -1
+        val e = if first: b[0] else: b[b.len() - 1]
+        if e == 32 or e == 9 or e == 10 or e == 13:
+            return -1
+        return idx
+    if styles[idx].display != "inline":
+        return -1
+    var c = child_index.first_child[idx]
+    if not first:
+        var last = -1
+        while c >= 0:  # cpu-lane-loop-ok: children of one inline element, once per style pass
+            if styles[c].display != "none" and styles[c].display != "marker":
+                last = c
+            c = child_index.next_sibling[c]
+        return if last >= 0: _xnode_edge_leaf(nodes, child_index, styles, last, false) else: -1
+    while c >= 0:  # cpu-lane-loop-ok: children of one inline element, once per style pass
+        if styles[c].display != "none" and styles[c].display != "marker":
+            return _xnode_edge_leaf(nodes, child_index, styles, c, true)
+        c = child_index.next_sibling[c]
+    -1
+
+# Chrome shapes a whole inline run at once, so the glyph pair that straddles an
+# inline element boundary (`<a>anchor</a>.`) kerns like any other. Each #text
+# node is measured alone, so the LEFT leaf of every such pair gets the pair's
+# kern added to its exact width (Blink charges the kern to the left glyph's
+# advance). Only same-font leaves with no letter/word spacing qualify.
+fn _apply_cross_node_kerning(nodes: [HNode], child_index: HtmlChildIndex, mut styles: [Style]):
+    val node_count = nodes.len()
+    var p = 0
+    while p < node_count:  # cpu-lane-loop-ok: one pass over the document per style recompute; each child is visited once, from its parent
+        var prev = -1
+        var c = child_index.first_child[p]
+        while c >= 0:
+            if styles[c].display != "none" and styles[c].display != "marker":
+                if prev >= 0:
+                    val left = _xnode_edge_leaf(nodes, child_index, styles, prev, false)
+                    val right = _xnode_edge_leaf(nodes, child_index, styles, c, true)
+                    if left >= 0 and right >= 0:
+                        _xnode_kern_pair(nodes, left, right, styles)
+                prev = c
+            c = child_index.next_sibling[c]
+        p = p + 1
+
+fn _xnode_kern_pair(nodes: [HNode], left: i32, right: i32, mut styles: [Style]):
+    val ls = styles[left]
+    val rs = styles[right]
+    if ls.resolved_font_width_milli < 0 or rs.resolved_font_width_milli < 0:
+        return
+    if ls.font_family != rs.font_family or ls.bold != rs.bold or ls.font_style_italic != rs.font_style_italic:
+        return
+    if ls.font_size != rs.font_size or ls.font_size_milli != rs.font_size_milli or ls.resolved_font_identity != rs.resolved_font_identity:
+        return
+    if ls.letter_spacing_milli != 0 or rs.letter_spacing_milli != 0 or ls.word_spacing_milli != 0 or rs.word_spacing_milli != 0:
+        return
+    if ls.text_transform != "" and ls.text_transform != "none":
+        return
+    if rs.text_transform != "" and rs.text_transform != "none":
+        return
+    if ls.white_space_nowrap or rs.white_space_nowrap or ls.direction_rtl or rs.direction_rtl:
+        return
+    val lcps = text_codepoints(nodes[left].text_data)
+    val rcps = text_codepoints(nodes[right].text_data)
+    if lcps.len() == 0 or rcps.len() == 0:
+        return
+    val language = _html_text_language(nodes, left, ls)
+    val family = browser_font_family_for_style(ls.font_family, ls.bold, ls.font_style_italic)
+    val k = cross_node_kern(family, font_milli_of(ls.font_size, ls.font_size_milli), language, lcps[lcps.len() - 1], rcps[0])
+    if k[0] == 0:
+        return
+    var st = ls
+    val old_milli = st.resolved_font_width_milli
+    st.resolved_font_width_milli = old_milli + k[0]
+    st.resolved_font_width = (st.resolved_font_width_milli + 499) / 1000
+    if st.resolved_font_width_q20 >= 0 and k[1] != 0:
+        st.resolved_font_width_q20 = st.resolved_font_width_q20 + k[1]
+    styles[left] = st
 
 # Freestanding-safe material provenance channel: the realized solid-material
 # entries are built HERE from the loop-local style (before any aggregate
@@ -2017,6 +2127,7 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                     prev_block = nodes[ws_c].tag != "#text" and _block_level_display(styles[ws_c].display)
                 ws_c = child_index.next_sibling[ws_c]
         ws_parent = ws_parent + 1
+    _apply_cross_node_kerning(nodes, child_index, styles)
     if material_channel_ready:
         if cpu_material_parts.len() > 0:
             material_entries[0] = material_entries[0] + cpu_material_parts.join("")
