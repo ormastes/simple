@@ -757,14 +757,39 @@ impl JsInterpreter:
             if _get_fn_id(getter) >= 0 or _get_fn_id(setter) >= 0:
                 self.set_object_property(desc_id, "get", getter)
                 self.set_object_property(desc_id, "set", setter)
+                val aslot = self.object_store.find_prop_slot(oid, key)
+                val acfg = if aslot >= 0: self.object_store.prop_configurables[aslot] else: true
+                self.set_object_property(desc_id, "configurable", JsValue.Boolean(v: acfg))
             else:
                 val slot = self.object_store.find_prop_slot(oid, key)
                 if slot < 0:
+                    if oid == self.host_window_id and self.host_window_id >= 0:
+                        if self._is_nonconfigurable_builtin_global(key):
+                            self.set_object_property(desc_id, "value", self.get_object_property(oid, key))
+                            self.set_object_property(desc_id, "writable", JsValue.Boolean(v: false))
+                            self.set_object_property(desc_id, "enumerable", JsValue.Boolean(v: false))
+                            self.set_object_property(desc_id, "configurable", JsValue.Boolean(v: false))
+                            return Some(Ok(JsValue.Object(id: desc_id)))
+                        if self._is_unforgeable_host_global(key) or self._is_builtin_global_name(key) or (self.global_var_dict.has(key) and not key.starts_with("__simple_")):
+                            val is_host = self._is_unforgeable_host_global(key)
+                            self.set_object_property(desc_id, "value", self.get_object_property(oid, key))
+                            self.set_object_property(desc_id, "writable", JsValue.Boolean(v: not is_host))
+                            self.set_object_property(desc_id, "enumerable", JsValue.Boolean(v: is_host))
+                            self.set_object_property(desc_id, "configurable", JsValue.Boolean(v: not is_host))
+                            return Some(Ok(JsValue.Object(id: desc_id)))
                     return Some(Ok(JsValue.Undefined))
-                self.set_object_property(desc_id, "value", self.object_store.prop_values[slot])
+                var desc_val = self.object_store.prop_values[slot]
+                var desc_cfg = self.object_store.prop_configurables[slot]
+                if oid == self.host_window_id and self.host_window_id >= 0:
+                    if self._is_unforgeable_host_global(key):
+                        desc_cfg = false
+                    elif not self._host_global_attached(key):
+                        if val Some(bound) = self.env_stack.get_var_scope_binding(key):
+                            desc_val = bound
+                self.set_object_property(desc_id, "value", desc_val)
                 self.set_object_property(desc_id, "writable", JsValue.Boolean(v: true))
                 self.set_object_property(desc_id, "enumerable", JsValue.Boolean(v: self.object_store.prop_enumerables[slot]))
-            self.set_object_property(desc_id, "configurable", JsValue.Boolean(v: true))
+                self.set_object_property(desc_id, "configurable", JsValue.Boolean(v: desc_cfg))
             return Some(Ok(JsValue.Object(id: desc_id)))
         if method == "is":
             match a0:
@@ -816,6 +841,13 @@ impl JsInterpreter:
         val setter = self._proto_lookup(desc_id, "set")
         val enumerable = is_truthy(self._proto_lookup(desc_id, "enumerable"))
         val has_enumerable = self._js_has_property(desc_id, "enumerable")
+        val configurable = is_truthy(self._proto_lookup(desc_id, "configurable"))
+        val has_configurable = self._js_has_property(desc_id, "configurable")
+        val prev_slot = self.object_store.find_prop_slot(target_id, key)
+        val existed_before = prev_slot >= 0
+        if existed_before and not self.object_store.prop_configurables[prev_slot]:
+            if has_configurable and configurable:
+                return
         if _get_fn_id(getter) >= 0 or _get_fn_id(setter) >= 0:
             self.has_accessors = true
             if _get_fn_id(getter) >= 0:
@@ -825,15 +857,18 @@ impl JsInterpreter:
             # Redefining keeps the current enumerability unless named; the
             # old data value is dropped so the getter wins.
             var placeholder_enumerable = enumerable
-            val old_slot = self.object_store.find_prop_slot(target_id, key)
-            if old_slot >= 0:
+            var placeholder_configurable = if has_configurable: configurable elif existed_before: self.object_store.prop_configurables[prev_slot] else: false
+            if prev_slot >= 0:
                 if not has_enumerable:
-                    placeholder_enumerable = self.object_store.prop_enumerables[old_slot]
+                    placeholder_enumerable = self.object_store.prop_enumerables[prev_slot]
                 self.object_store.remove_property(target_id, key)
             if placeholder_enumerable:
                 self.set_object_property(target_id, key, JsValue.Undefined)
             else:
                 self._set_hidden_property(target_id, key, JsValue.Undefined)
+            val new_aslot = self.object_store.find_prop_slot(target_id, key)
+            if new_aslot >= 0:
+                self.object_store.set_slot_configurable(new_aslot, placeholder_configurable)
             return
         if self.has_accessors and self._accessor_owner(target_id, key) == target_id:
             # Accessor -> data: drop the accessor slots; the placeholder
@@ -843,15 +878,26 @@ impl JsInterpreter:
         val value = self._proto_lookup(desc_id, "value")
         # A partial descriptor on an existing property changes only the
         # attributes it names: an absent `value` keeps the current value.
-        if self.object_store.find_prop_slot(target_id, key) >= 0:
+        if existed_before:
+            val was_cfg = self.object_store.prop_configurables[prev_slot]
             if self._js_has_property(desc_id, "value"):
                 self.set_object_property(target_id, key, value)
-            if has_enumerable:
-                self.object_store.set_slot_enumerable(self.object_store.find_prop_slot(target_id, key), enumerable)
-        elif enumerable:
-            self.set_object_property(target_id, key, value)
+            val cur_slot = self.object_store.find_prop_slot(target_id, key)
+            if cur_slot >= 0:
+                if has_enumerable:
+                    self.object_store.set_slot_enumerable(cur_slot, enumerable)
+                if has_configurable:
+                    self.object_store.set_slot_configurable(cur_slot, configurable)
+                elif not was_cfg:
+                    self.object_store.set_slot_configurable(cur_slot, false)
         else:
-            self._set_hidden_property(target_id, key, value)
+            if enumerable:
+                self.set_object_property(target_id, key, value)
+            else:
+                self._set_hidden_property(target_id, key, value)
+            val cur_slot = self.object_store.find_prop_slot(target_id, key)
+            if cur_slot >= 0:
+                self.object_store.set_slot_configurable(cur_slot, if has_configurable: configurable else: false)
 
     # Raise `TypeError: <message>` as a JS exception (catchable by try/catch).
     me _throw_type_error(message: text) -> JsBrowserResult<JsValue>:
@@ -1580,13 +1626,17 @@ impl JsInterpreter:
                     val rhs = self.eval_expression(right, env)?
                     if self.control_thrown:
                         return Ok(JsValue.Undefined)
-                    self.env_stack.set_var(env, name, rhs)
+                    self._assign_var_binding(env, name, rhs)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                     return Ok(rhs)
                 # No side effects to repeat; skip building a node per evaluation.
                 val rhs = self.eval_binary(base_op, target, right, env)?
                 if self.control_thrown:
                     return Ok(JsValue.Undefined)
-                self.env_stack.set_var(env, name, rhs)
+                self._assign_var_binding(env, name, rhs)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
                 return Ok(rhs)
             _:
                 return self.eval_assignment(target, JsExpression.Binary(op: base_op, left: target, right: right), env)
@@ -1605,7 +1655,9 @@ impl JsInterpreter:
                 val rhs = self.eval_expression(value, env)?
                 if self.control_thrown:
                     return Ok(JsValue.Undefined)
-                self.env_stack.set_var(env, name, rhs)
+                self._assign_var_binding(env, name, rhs)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
                 return Ok(rhs)
             JsExpression.Member(object, property):
                 val obj_val = self.eval_expression(object, env)?
@@ -1739,12 +1791,27 @@ impl JsInterpreter:
                     _:
                         pass_dn
                 return self._delete_property(obj_val, key_str)
+            JsExpression.Identifier(name):
+                if self.env_stack._resolve_above_global(env, name) > 0 or self.env_stack.has_global_lexical(name):
+                    return Ok(JsValue.Boolean(v: false))
+                if self.host_window_id >= 0:
+                    return self._delete_property(JsValue.Object(id: self.host_window_id), name)
+                if self._is_nonconfigurable_builtin_global(name):
+                    return Ok(JsValue.Boolean(v: false))
+                self.env_stack.remove_var_scope_binding(name)
+                return Ok(JsValue.Boolean(v: true))
             _:
                 return Ok(JsValue.Boolean(v: true))
 
     me _delete_property(obj_val: JsValue, property: text) -> JsBrowserResult<JsValue>:
         match obj_val:
             JsValue.Object(id):
+                val slot = self.object_store.find_prop_slot(id, property)
+                if slot >= 0 and not self.object_store.prop_configurables[slot]:
+                    return Ok(JsValue.Boolean(v: false))
+                if id == self.host_window_id and self.host_window_id >= 0:
+                    if self._is_unforgeable_host_global(property) or self._is_nonconfigurable_builtin_global(property):
+                        return Ok(JsValue.Boolean(v: false))
                 val observed = self._host_dom_observes_property(
                     id, property
                 )
@@ -1764,6 +1831,8 @@ impl JsInterpreter:
                     if margs_slot >= 0:
                         self._margs_unmap(margs_slot)
                 self.object_store.remove_property(id, property)
+                if id == self.host_window_id and self.host_window_id >= 0:
+                    self.env_stack.remove_var_scope_binding(property)
                 if observed and not strict_equals(
                     before, self.get_object_property(id, property)
                 ):
