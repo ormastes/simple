@@ -24240,6 +24240,29 @@ static int simple_startup_load_aspect_spec(const char *spec) {
     return 0;
 }
 
+#if defined(_WIN32)
+int __simple_check_disabled_startup_extensions_v1(int argc, char **argv) {
+    /* An empty variable requests no extensions. With a zero-sized buffer,
+     * a nonempty value needs at least two UTF-16 units including its NUL. */
+    SetLastError(ERROR_SUCCESS);
+    DWORD needed = GetEnvironmentVariableW(L"SIMPLE_STARTUP_ASPECTS", NULL, 0);
+    DWORD error = needed == 0 ? GetLastError() : ERROR_SUCCESS;
+    if (error != ERROR_SUCCESS && error != ERROR_ENVVAR_NOT_FOUND) {
+        fputs("simple runtime: cannot inspect startup extension policy\n", stderr);
+        return 1;
+    }
+    int requested = needed > 1;
+    for (int i = 1; !requested && argv && i < argc; ++i) {
+        if (!argv[i]) continue;
+        enum simple_startup_arg_kind kind = simple_startup_arg_kind(argv[i]);
+        if (kind == SIMPLE_STARTUP_ARG_DELIMITER) break;
+        requested = kind == SIMPLE_STARTUP_ARG_SPLIT || kind == SIMPLE_STARTUP_ARG_JOINED;
+    }
+    if (requested) fputs("simple runtime: this application disables startup extensions\n", stderr);
+    return requested;
+}
+#endif
+
 int __simple_startup_before_main(int argc, char **argv) {
     char *spec = NULL;
     if (rt_env_snapshot(SIMPLE_STARTUP_ASPECT_ENV, &spec) != 0) {
