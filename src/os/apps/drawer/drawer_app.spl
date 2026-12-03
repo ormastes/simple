@@ -38,23 +38,20 @@ pub fn drawer_categories() -> [text]:
 pub fn drawer_app_id_from_binary(binary: text, fallback_name: text) -> text:
     """Derive a stable app_id slug from a manifest binary path (handles trailing slashes & UTF-8)."""
     val trimmed_bin = binary.trim()
-    var chars: [text] = []
-    for ch in trimmed_bin:
-        chars.push(ch)
-    var end_idx = chars.len() as i32
-    while end_idx > 0 and chars[end_idx - 1] == "/":
+    val bs = trimmed_bin.bytes()
+    var end_idx = bs.len()
+    while end_idx > 0 and (bs[end_idx - 1] as i64) == 47:
         end_idx = end_idx - 1
-    var last_slash: i32 = -1
-    var i: i32 = 0
+    var last_slash: i64 = -1
+    var i: i64 = 0
     while i < end_idx:
-        if chars[i] == "/":
+        if (bs[i] as i64) == 47:
             last_slash = i
         i = i + 1
-    var slug = ""
-    var j = last_slash + 1
-    while j < end_idx:
-        slug = "{slug}{chars[j]}"
-        j = j + 1
+    val slug = if end_idx > last_slash + 1:
+        trimmed_bin.slice(last_slash + 1, end_idx)
+    else:
+        ""
     val cleaned = slug.trim()
     if cleaned != "":
         return cleaned.lower()
@@ -94,8 +91,8 @@ fn _clamp_i32(value: i32, lo: i32, hi: i32) -> i32:
     value
 
 fn _strip_ascii_prefix(s: text, prefix: text) -> text:
-    val pbytes = prefix.bytes().len()
-    val sbytes = s.bytes().len()
+    val pbytes = prefix.byte_len()
+    val sbytes = s.byte_len()
     if pbytes >= sbytes:
         return ""
     s.slice(pbytes, sbytes)
@@ -103,27 +100,28 @@ fn _strip_ascii_prefix(s: text, prefix: text) -> text:
 fn _take_first_chars(s: text, max_chars: i32) -> text:
     if max_chars <= 0:
         return ""
-    var out = ""
+    if (s.len() as i32) <= max_chars:
+        return s
+    var parts: [text] = []
     var count: i32 = 0
     for ch in s:
-        if count < max_chars:
-            out = "{out}{ch}"
-            count = count + 1
-    out
+        if count >= max_chars:
+            break
+        parts.push(ch)
+        count = count + 1
+    parts.join("")
 
 fn _drop_last_char(s: text) -> text:
-    var chars: [text] = []
-    for ch in s:
-        chars.push(ch)
-    val n = chars.len() as i32
-    if n <= 1:
+    val bs = s.bytes()
+    val n = bs.len()
+    if n == 0:
         return ""
-    var out = ""
-    var i: i32 = 0
-    while i < n - 1:
-        out = "{out}{chars[i]}"
-        i = i + 1
-    out
+    var i = n - 1
+    while i > 0 and ((bs[i] as i64) & 0xC0) == 0x80:
+        i = i - 1
+    if i <= 0:
+        return ""
+    s.slice(0, i)
 
 fn _parse_non_negative_i32(raw: text) -> i32:
     val trimmed = raw.trim()
@@ -209,6 +207,7 @@ pub fn default_drawer_entries() -> [DrawerEntry]:
 pub class DrawerApp:
     """CutefishOS-style fullscreen/grid Application Launcher (`cutefish-launcher`)."""
     entries: [DrawerEntry]
+    search_haystacks: [text]
     categories: [text]
     active_category: text
     search_query: text
@@ -230,19 +229,24 @@ impl DrawerApp:
     pub static fn with_entries(raw_entries: [DrawerEntry]) -> DrawerApp:
         """Create a launcher populated from explicit DrawerEntry items (bounded & deduplicated)."""
         var bounded: [DrawerEntry] = []
+        var haystacks: [text] = []
         var count: i32 = 0
         for e in raw_entries:
-            if count < DRAWER_MAX_ENTRIES:
-                var duplicate = false
-                for existing in bounded:
-                    if existing.app_id == e.app_id:
-                        duplicate = true
-                if not duplicate:
-                    bounded.push(e)
-                    count = count + 1
+            if count >= DRAWER_MAX_ENTRIES:
+                break
+            var duplicate = false
+            for existing in bounded:
+                if existing.app_id == e.app_id:
+                    duplicate = true
+                    break
+            if not duplicate:
+                bounded.push(e)
+                haystacks.push("{e.name.lower()}\n{e.description.lower()}\n{e.app_id.lower()}\n{e.category.lower()}")
+                count = count + 1
         val initial_selected = if bounded.len() > 0: 0 else: -1
         DrawerApp(
             entries: bounded,
+            search_haystacks: haystacks,
             categories: drawer_categories(),
             active_category: "All",
             search_query: "",
@@ -266,38 +270,45 @@ impl DrawerApp:
 
     pub fn page_size() -> i32:
         """Number of application tiles shown per page."""
-        self.grid_cols * self.grid_rows
+        val ps = self.grid_cols * self.grid_rows
+        if ps <= 0:
+            return 1
+        ps
 
     pub fn filtered_entries() -> [DrawerEntry]:
         """Return entries matching the active category tab and search query."""
         val q_lower = self.search_query.trim().lower()
+        val all_cat = self.active_category == "All"
+        val n = self.entries.len()
+        val has_haystacks = self.search_haystacks.len() == n
         var out: [DrawerEntry] = []
-        for entry in self.entries:
-            val cat_ok = self.active_category == "All" or entry.category == self.active_category
-            if cat_ok:
+        var i: i64 = 0
+        while i < n:
+            val entry = self.entries[i]
+            if all_cat or entry.category == self.active_category:
                 if q_lower == "":
                     out.push(entry)
-                else:
-                    val match_name = entry.name.lower().contains(q_lower)
-                    val match_desc = entry.description.lower().contains(q_lower)
-                    val match_id = entry.app_id.lower().contains(q_lower)
-                    val match_cat = entry.category.lower().contains(q_lower)
-                    if match_name or match_desc or match_id or match_cat:
+                else if has_haystacks:
+                    if self.search_haystacks[i].contains(q_lower):
                         out.push(entry)
+                else:
+                    if entry.name.lower().contains(q_lower) or entry.description.lower().contains(q_lower) or entry.app_id.lower().contains(q_lower) or entry.category.lower().contains(q_lower):
+                        out.push(entry)
+            i = i + 1
         out
 
-    pub fn total_pages() -> i32:
-        """Total number of pages for the current filtered catalog (at least 1)."""
-        val filtered = self.filtered_entries()
-        val count = filtered.len() as i32
+    fn _total_pages_for_count(count: i32) -> i32:
         val ps = self.page_size()
         if count <= 0 or ps <= 0:
             return 1
         ((count - 1) / ps) + 1
 
-    pub fn page_entries() -> [DrawerEntry]:
-        """Return the slice of filtered entries belonging to the active page."""
+    pub fn total_pages() -> i32:
+        """Total number of pages for the current filtered catalog (at least 1)."""
         val filtered = self.filtered_entries()
+        self._total_pages_for_count(filtered.len() as i32)
+
+    fn _slice_page(filtered: [DrawerEntry]) -> [DrawerEntry]:
         val count = filtered.len() as i32
         val ps = self.page_size()
         val start = self.page_index * ps
@@ -313,6 +324,10 @@ impl DrawerApp:
             i = i + 1
         out
 
+    pub fn page_entries() -> [DrawerEntry]:
+        """Return the slice of filtered entries belonging to the active page."""
+        self._slice_page(self.filtered_entries())
+
     pub fn selected_entry() -> DrawerEntry?:
         """Return the currently highlighted DrawerEntry, or None if none."""
         val filtered = self.filtered_entries()
@@ -326,9 +341,7 @@ impl DrawerApp:
 
     # -- Internal State Synchronization -----------------------------------
 
-    me _sync_selection_and_page():
-        val filtered = self.filtered_entries()
-        val count = filtered.len() as i32
+    me _sync_selection_for_count(count: i32):
         if count <= 0:
             self.selected_index = -1
             self.page_index = 0
@@ -339,9 +352,13 @@ impl DrawerApp:
             self.selected_index = count - 1
         val ps = self.page_size()
         self.page_index = self.selected_index / ps
-        val max_page = self.total_pages() - 1
+        val max_page = self._total_pages_for_count(count) - 1
         if self.page_index > max_page:
             self.page_index = max_page
+
+    me _sync_selection_and_page():
+        val filtered = self.filtered_entries()
+        self._sync_selection_for_count(filtered.len() as i32)
 
     fn _resolve_category_name(raw: text) -> text:
         val target = raw.trim().lower()
@@ -396,11 +413,11 @@ impl DrawerApp:
 
     pub me goto_page(page: i32):
         """Navigate to a 0-based page and focus its first item."""
-        val max_page = self.total_pages() - 1
-        val clamped = _clamp_i32(page, 0, max_page)
-        self.page_index = clamped
         val filtered = self.filtered_entries()
         val count = filtered.len() as i32
+        val max_page = self._total_pages_for_count(count) - 1
+        val clamped = _clamp_i32(page, 0, max_page)
+        self.page_index = clamped
         if count <= 0:
             self.selected_index = -1
             return
@@ -408,8 +425,13 @@ impl DrawerApp:
         self.selected_index = _clamp_i32(first_on_page, 0, count - 1)
 
     pub me next_page():
-        if self.page_index + 1 < self.total_pages():
-            self.goto_page(self.page_index + 1)
+        val filtered = self.filtered_entries()
+        val count = filtered.len() as i32
+        val total_p = self._total_pages_for_count(count)
+        if self.page_index + 1 < total_p:
+            self.page_index = self.page_index + 1
+            val first_on_page = self.page_index * self.page_size()
+            self.selected_index = _clamp_i32(first_on_page, 0, count - 1)
 
     pub me prev_page():
         if self.page_index > 0:
@@ -435,7 +457,7 @@ impl DrawerApp:
         else if direction == "Down":
             next = self.selected_index + self.grid_cols
         self.selected_index = _clamp_i32(next, 0, count - 1)
-        self._sync_selection_and_page()
+        self._sync_selection_for_count(count)
 
     pub me launch_selected() -> bool:
         """Emit a pending launch request for the currently highlighted app."""
@@ -488,9 +510,10 @@ impl DrawerApp:
             val idx = _parse_non_negative_i32(idx_text)
             if idx >= 0:
                 val filtered = self.filtered_entries()
-                if idx < (filtered.len() as i32):
+                val count = filtered.len() as i32
+                if idx < count:
                     self.selected_index = idx
-                    self._sync_selection_and_page()
+                    self._sync_selection_for_count(count)
             return
         if action == "drawer.page.prev":
             self.prev_page()
@@ -533,15 +556,17 @@ impl DrawerApp:
             return
         if key == "Home":
             val filtered = self.filtered_entries()
-            if filtered.len() > 0:
+            val count = filtered.len() as i32
+            if count > 0:
                 self.selected_index = 0
-                self._sync_selection_and_page()
+                self._sync_selection_for_count(count)
             return
         if key == "End":
             val filtered = self.filtered_entries()
-            if filtered.len() > 0:
-                self.selected_index = (filtered.len() as i32) - 1
-                self._sync_selection_and_page()
+            val count = filtered.len() as i32
+            if count > 0:
+                self.selected_index = count - 1
+                self._sync_selection_for_count(count)
             return
         if key == "Tab":
             self.cycle_category(1)
@@ -580,16 +605,16 @@ impl DrawerApp:
     pub fn build_ui() -> UISession:
         """Build the CutefishOS fullscreen application launcher UISession."""
         val filtered = self.filtered_entries()
-        val page_items = self.page_entries()
-        val total_p = self.total_pages()
+        val count = filtered.len() as i32
+        val page_items = self._slice_page(filtered)
+        val total_p = self._total_pages_for_count(count)
         val current_p = self.page_index + 1
 
         # Top search bar
         var search_input = text_field("drawer_search_input", self.search_query, "Search applications...")
         search_input = search_input.set_prop("max_length", "{DRAWER_MAX_QUERY_LEN}")
         var clear_btn = button("drawer_search_clear", "Clear", "drawer.search.clear")
-        if self.search_query == "":
-            clear_btn = clear_btn.set_prop("disabled", "true")
+        clear_btn = clear_btn.set_prop("disabled", if self.search_query == "": "true" else: "false")
         val search_bar = row("drawer_search_bar", [
             label("drawer_search_label", "Search:"),
             search_input,
@@ -603,8 +628,7 @@ impl DrawerApp:
             val is_active = cat == self.active_category
             val cat_label = if is_active: "[{cat}]" else: cat
             var cat_btn = button("drawer_cat_{cat}", cat_label, "drawer.category.{cat}")
-            if is_active:
-                cat_btn = cat_btn.set_prop("accent-color", "#3B82F6")
+            cat_btn = cat_btn.set_prop("accent-color", if is_active: "#3B82F6" else: "")
             cat_buttons.push(cat_btn)
         val category_bar = row("drawer_categories", cat_buttons)
 
@@ -618,8 +642,7 @@ impl DrawerApp:
             val marker = if is_sel: "> " else: ""
             var tile_btn = button("drawer_tile_{item.app_id}", "{marker}{item.name}", "drawer.launch.{item.app_id}")
             tile_btn = tile_btn.set_prop("icon-id", item.icon)
-            if is_sel:
-                tile_btn = tile_btn.set_prop("accent-color", "#3B82F6")
+            tile_btn = tile_btn.set_prop("accent-color", if is_sel: "#3B82F6" else: "")
             val tile_card = panel("drawer_card_{item.app_id}", item.category, [
                 tile_btn,
                 text_widget("drawer_desc_{item.app_id}", item.description)
@@ -637,18 +660,16 @@ impl DrawerApp:
 
         # Pagination footer
         var prev_btn = button("drawer_page_prev", "< Prev", "drawer.page.prev")
-        if self.page_index <= 0:
-            prev_btn = prev_btn.set_prop("disabled", "true")
+        prev_btn = prev_btn.set_prop("disabled", if self.page_index <= 0: "true" else: "false")
         var next_btn = button("drawer_page_next", "Next >", "drawer.page.next")
-        if self.page_index + 1 >= total_p:
-            next_btn = next_btn.set_prop("disabled", "true")
+        next_btn = next_btn.set_prop("disabled", if self.page_index + 1 >= total_p: "true" else: "false")
         val pagination_bar = row("drawer_pagination", [
             prev_btn,
             text_widget("drawer_page_indicator", "Page {current_p} / {total_p}"),
             next_btn
         ])
 
-        val status_left = "{filtered.len()} apps | {self.active_category}"
+        val status_left = "{count} apps | {self.active_category}"
         val status_right = if self.pending_launch_app_id != "": "Launch: {self.pending_launch_app_id}" else: self.status_message
         val status = statusbar("drawer_status", status_left, status_right)
 

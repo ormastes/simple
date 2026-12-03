@@ -74,12 +74,10 @@ fn _clamp_i32(value: i32, lo: i32, hi: i32) -> i32:
     value
 
 fn _mask_dots(count: i32) -> text:
-    var out = ""
-    var i: i32 = 0
-    while i < count:
-        out = "{out}*"
-        i = i + 1
-    out
+    val n = _clamp_i32(count, 0, LOCKER_MAX_INPUT_LEN)
+    if n <= 0:
+        return ""
+    "********************************".slice(0, n)
 
 pub struct LockerUserCredential:
     """Per-user salted SHA-256 credential record (no plaintext stored)."""
@@ -88,25 +86,37 @@ pub struct LockerUserCredential:
     digest: text
 
 fn _strip_ascii_prefix(s: text, prefix: text) -> text:
-    val pbytes = prefix.bytes().len()
-    val sbytes = s.bytes().len()
+    val pbytes = prefix.byte_len()
+    val sbytes = s.byte_len()
     if pbytes >= sbytes:
         return ""
     s.slice(pbytes, sbytes)
 
 fn _drop_last_char(s: text) -> text:
-    var chars: [text] = []
-    for ch in s:
-        chars.push(ch)
-    val n = chars.len() as i32
-    if n <= 1:
+    val bs = s.bytes()
+    val n = bs.len()
+    if n == 0:
         return ""
-    var out = ""
-    var i: i32 = 0
-    while i < n - 1:
-        out = "{out}{chars[i]}"
-        i = i + 1
-    out
+    var i = n - 1
+    while i > 0 and ((bs[i] as i64) & 0xC0) == 0x80:
+        i = i - 1
+    if i <= 0:
+        return ""
+    s.slice(0, i)
+
+fn _truncate_chars(s: text, max_chars: i32) -> text:
+    if max_chars <= 0:
+        return ""
+    if (s.len() as i32) <= max_chars:
+        return s
+    var parts: [text] = []
+    var count: i32 = 0
+    for ch in s:
+        if count >= max_chars:
+            break
+        parts.push(ch)
+        count = count + 1
+    parts.join("")
 
 # =========================================================================
 # ScreenLockerApp
@@ -188,7 +198,7 @@ impl ScreenLockerApp:
         self.clock_hour = _clamp_i32(hour, 0, 23)
         self.clock_minute = _clamp_i32(minute, 0, 59)
         self.clock_second = _clamp_i32(second, 0, 59)
-        self.date_text = date_text
+        self.date_text = _truncate_chars(date_text, 64)
 
     pub me set_lockout_policy(max_attempts: i32, cooldown_secs: i32):
         """Configure failed-attempt threshold and lockout cooldown duration."""
@@ -200,12 +210,15 @@ impl ScreenLockerApp:
         var bounded: [text] = []
         var count: i32 = 0
         for u in users:
+            if count >= LOCKER_MAX_USERS:
+                break
             val cleaned = u.trim()
-            if cleaned != "" and count < LOCKER_MAX_USERS:
+            if cleaned != "":
                 var duplicate = false
                 for existing in bounded:
                     if existing == cleaned:
                         duplicate = true
+                        break
                 if not duplicate:
                     bounded.push(cleaned)
                     count = count + 1
@@ -218,22 +231,23 @@ impl ScreenLockerApp:
         val cleaned = username.trim()
         if cleaned == "" or expected_hash == "":
             return
-        var updated: [LockerUserCredential] = []
         var replaced = false
-        for cred in self.user_credentials:
-            if cred.username == cleaned:
-                updated.push(LockerUserCredential(username: cleaned, salt: salt, digest: expected_hash))
+        var i: i64 = 0
+        val n_creds = self.user_credentials.len()
+        while i < n_creds:
+            if self.user_credentials[i].username == cleaned:
+                self.user_credentials[i] = LockerUserCredential(username: cleaned, salt: salt, digest: expected_hash)
                 replaced = true
-            else:
-                updated.push(cred)
-        if not replaced and (updated.len() as i32) < LOCKER_MAX_USERS:
-            updated.push(LockerUserCredential(username: cleaned, salt: salt, digest: expected_hash))
-        self.user_credentials = updated
+                break
+            i = i + 1
+        if not replaced and (self.user_credentials.len() as i32) < LOCKER_MAX_USERS:
+            self.user_credentials.push(LockerUserCredential(username: cleaned, salt: salt, digest: expected_hash))
         # Ensure user is selectable if space remains
         var in_list = false
         for u in self.available_users:
             if u == cleaned:
                 in_list = true
+                break
         if not in_list and (self.available_users.len() as i32) < LOCKER_MAX_USERS:
             self.available_users.push(cleaned)
 
@@ -280,13 +294,13 @@ impl ScreenLockerApp:
         self.clock_second = (day_secs % 60) as i32
 
         if self.state == LockerState.LockedOut:
-            self.cooldown_remaining_secs = self.cooldown_remaining_secs - elapsed_secs
-            if self.cooldown_remaining_secs <= 0:
+            if elapsed_secs >= self.cooldown_remaining_secs:
                 self.cooldown_remaining_secs = 0
                 self.failed_attempts = 0
                 self.state = LockerState.Locked
                 self.error_message = ""
             else:
+                self.cooldown_remaining_secs = self.cooldown_remaining_secs - elapsed_secs
                 self.error_message = "Too many failed attempts. Try again in {self.cooldown_remaining_secs}s"
 
     # -- Credential Input & Verification ----------------------------------
@@ -451,22 +465,19 @@ impl ScreenLockerApp:
         ])
 
         # NEVER put plaintext input_buffer into any UI widget property.
+        val input_disabled = self.state != LockerState.Locked
         var pwd_field = text_field("locker_password_input", self.masked_input(), "Enter password or PIN...")
         pwd_field = pwd_field.set_prop("max_length", "{LOCKER_MAX_INPUT_LEN}")
-        if self.state != LockerState.Locked:
-            pwd_field = pwd_field.set_prop("disabled", "true")
-        if self.error_message != "":
-            pwd_field = pwd_field.set_prop("error", "true")
-            pwd_field = pwd_field.set_prop("error_message", self.error_message)
+        pwd_field = pwd_field.set_prop("disabled", if input_disabled: "true" else: "false")
+        pwd_field = pwd_field.set_prop("error", if self.error_message != "": "true" else: "false")
+        pwd_field = pwd_field.set_prop("error_message", self.error_message)
 
         var unlock_btn = button("locker_btn_unlock", "Unlock", "locker.unlock")
         unlock_btn = unlock_btn.set_prop("accent-color", "#3B82F6")
-        if self.state != LockerState.Locked:
-            unlock_btn = unlock_btn.set_prop("disabled", "true")
+        unlock_btn = unlock_btn.set_prop("disabled", if input_disabled: "true" else: "false")
 
         var clear_btn = button("locker_btn_clear", "Clear", "locker.clear")
-        if self.input_buffer == "" or self.state != LockerState.Locked:
-            clear_btn = clear_btn.set_prop("disabled", "true")
+        clear_btn = clear_btn.set_prop("disabled", if self.input_buffer == "" or input_disabled: "true" else: "false")
 
         val status_banner_text = if self.error_message != "":
             self.error_message
