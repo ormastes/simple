@@ -1,6 +1,6 @@
 use std.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan.{VulkanFrameReceipt}
-use std.gc_async_mut.gpu.engine2d.auto_lane.{ENGINE2D_AUTO_WORKLOAD_GUI, engine2d_backend_request_lane}
+use std.gc_async_mut.gpu.engine2d.auto_lane.{ENGINE2D_AUTO_WORKLOAD_GUI, engine2d_backend_request_lane, engine2d_backend_request_is_unpinned}
 use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
 use common.ui.draw_ir.{
     DRAW_IR_COMMAND_IMAGE, DrawIrComposition,
@@ -194,6 +194,10 @@ fn engine2d_window_revision_exact_match(
         return draw_ir_composition_content_equal(cached, composition)
     false
 
+fn host_gui_backend_raw_request() -> text:
+    """The raw SIMPLE_GUI_BACKEND request, trimmed (the one env read here)."""
+    (rt_env_get("SIMPLE_GUI_BACKEND") ?? "").trim()
+
 # WM raster backend key. SIMPLE_GUI_BACKEND selects the Engine2D backend for
 # the compositor raster lane (e.g. "metal") and is never overridden. Unset and
 # "auto" are one unpinned request, resolved here once by the measured lane
@@ -202,8 +206,24 @@ fn engine2d_window_revision_exact_match(
 # (test/05_perf/gui/gpu_offload_perf_budgets.sdn, gui_*_jit_permille). The CPU
 # pick probes no GPU.
 fn host_wm_render_backend_key_for(width: i32, height: i32) -> text:
-    val raw = (rt_env_get("SIMPLE_GUI_BACKEND") ?? "").trim()
+    val raw = host_gui_backend_raw_request()
     engine2d_backend_request_lane(raw, ENGINE2D_AUTO_WORKLOAD_GUI, width, height)
+
+# GUI content request handed to `GuiContentEngineCache.render_selected`.
+# Unpinned SIMPLE_GUI_BACKEND (unset / "auto") stays "auto" so the renderer's
+# GUI window band (decision D1, CPU first frame + deferred Vulkan device)
+# decides per window; the executor's own resolved name would hide it. A pinned
+# request, or an executor created on a GPU by its owner, is the executor's
+# selection, as before.
+fn host_gui_content_backend_request(selected_backend: text) -> text:
+    host_gui_content_backend_request_for(host_gui_backend_raw_request(), selected_backend)
+
+fn host_gui_content_backend_request_for(raw_request: text, selected_backend: text) -> text:
+    val selected = selected_backend.trim().lower()
+    val executor_on_cpu = selected == "software" or selected == "cpu" or selected == "cpu_simd"
+    if engine2d_backend_request_is_unpinned(raw_request) and executor_on_cpu:
+        return "auto"
+    selected_backend
 
 # The key before a target size is known (an empty target is software by rule).
 fn host_wm_render_backend_key() -> text:
@@ -1464,3 +1484,4 @@ impl CompositorPixelBuffer for Engine2dCompositorPixelBuffer:
         self.backend.set_pixel_buffer_override(pixels)
 
 export engine2d_window_revision_exact_match
+export host_gui_content_backend_request, host_gui_content_backend_request_for

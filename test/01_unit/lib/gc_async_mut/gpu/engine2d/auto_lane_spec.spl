@@ -15,7 +15,8 @@ use std.spec.{describe, it, expect}
 use std.spec.step
 use std.gc_async_mut.gpu.engine2d.auto_lane.{
     ENGINE2D_AUTO_WORKLOAD_DRAW2D, ENGINE2D_AUTO_WORKLOAD_WEB,
-    ENGINE2D_AUTO_WORKLOAD_GUI,
+    ENGINE2D_AUTO_WORKLOAD_GUI, ENGINE2D_AUTO_GUI_OUTPUT_MIN_PIXELS, ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS,
+    engine2d_gui_window_auto_lane, engine2d_gui_window_auto_gpu_min_pixels,
     engine2d_auto_lane, engine2d_auto_lane_platform_measured,
     engine2d_backend_request_is_unpinned, engine2d_backend_request_lane
 }
@@ -110,3 +111,53 @@ describe "engine2d_auto_lane_platform_measured":
         expect(engine2d_auto_lane_platform_measured(" Linux ")).to_equal(true)
         expect(engine2d_auto_lane_platform_measured("macos")).to_equal(false)
         expect(engine2d_auto_lane_platform_measured("x86_64-baremetal-simpleos")).to_equal(false)
+
+describe "engine2d_gui_window_auto_lane: GUI windows on a 4K output (decision D1)":
+    it "picks vulkan for a large window on an output of 3840x2160 pixels or more":
+        step("D1: vulkan only, keyed on the compositor output; never a cuda lane")
+        val out = ENGINE2D_AUTO_GUI_OUTPUT_MIN_PIXELS
+        val win = ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS
+        expect(out).to_equal(8294400)
+        expect(win).to_equal(7372800)
+        step("A maximized hosted window on 3840x2160 has 3832x2020 content")
+        expect(engine2d_gui_window_auto_lane(3840, 2160, 3832, 2020, out, win)).to_equal("vulkan")
+        expect(engine2d_gui_window_auto_lane(3840, 2160, 3840, 2160, out, win)).to_equal("vulkan")
+        expect(engine2d_gui_window_auto_lane(3840, 2160, 3840, 1920, out, win)).to_equal("vulkan")
+        expect(engine2d_gui_window_auto_lane(7680, 4320, 3840, 2160, out, win)).to_equal("vulkan")
+
+    it "keeps small windows, sub-4K outputs, empty targets and a disabled band on software":
+        val out = ENGINE2D_AUTO_GUI_OUTPUT_MIN_PIXELS
+        val win = ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS
+        expect(engine2d_gui_window_auto_lane(3840, 2160, 3840, 1919, out, win)).to_equal("software")
+        expect(engine2d_gui_window_auto_lane(3840, 2160, 1920, 1080, out, win)).to_equal("software")
+        expect(engine2d_gui_window_auto_lane(3840, 2160, 152, 84, out, win)).to_equal("software")
+        expect(engine2d_gui_window_auto_lane(3839, 2160, 3832, 2020, out, win)).to_equal("software")
+        expect(engine2d_gui_window_auto_lane(2560, 1440, 2552, 1300, out, win)).to_equal("software")
+        expect(engine2d_gui_window_auto_lane(0, 0, 3840, 2160, out, win)).to_equal("software")
+        expect(engine2d_gui_window_auto_lane(3840, 2160, 0, 2020, out, win)).to_equal("software")
+        expect(engine2d_gui_window_auto_lane(3840, 2160, 3840, 2160, 0, win)).to_equal("software")
+        expect(engine2d_gui_window_auto_lane(3840, 2160, 3840, 2160, -1, win)).to_equal("software")
+
+    it "is off by default and opt-in with SIMPLE_GUI_AUTO_GPU=4k":
+        step("Unset and \"off\" keep every GUI window on software (D1 bar not met on the IDE frame)")
+        expect(band_of("")).to_equal(0)
+        expect(band_of("off")).to_equal(0)
+        expect(band_of(" OFF ")).to_equal(0)
+        step("\"4k\" turns the vulkan band on from 3840x2160")
+        expect(band_of("4k")).to_equal(8294400)
+        expect(band_of("4K")).to_equal(8294400)
+
+    it "rejects an unknown SIMPLE_GUI_AUTO_GPU value instead of guessing":
+        for bad in ["on", "8k", "vulkan", "cuda", "1"]:
+            expect(band_of(bad)).to_equal(-1)
+            expect(band_error_of(bad)).to_contain("SIMPLE_GUI_AUTO_GPU=" + bad)
+
+fn band_of(setting: text) -> i64:
+    match engine2d_gui_window_auto_gpu_min_pixels(setting):
+        Ok(pixels): pixels
+        Err(_): -1
+
+fn band_error_of(setting: text) -> text:
+    match engine2d_gui_window_auto_gpu_min_pixels(setting):
+        Ok(_): ""
+        Err(reason): reason

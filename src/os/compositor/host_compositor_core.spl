@@ -39,7 +39,7 @@ use common.ui.taskbar_model.{AppRef, WindowRef, TrayItem, TaskbarModel}
 use common.ui.widget.{UIEvent, UITree}
 use nogc_sync_mut.ui.session.{UISession}
 use os.compositor.display_backend_core.{CompositorBackend, CompositorGlassCapable}
-use os.compositor.compositor_engine2d.{Engine2dCompositorBackend}
+use os.compositor.compositor_engine2d.{Engine2dCompositorBackend, host_gui_content_backend_request}
 use os.compositor.compositor_gpu_surface_owner.{
     CompositorGpuSurfaceOwner, COMPOSITOR_GPU_SURFACE_SUBMITTED,
     COMPOSITOR_GPU_SURFACE_COMPUTE_COMPLETE
@@ -2037,7 +2037,9 @@ class HostCompositor:
     # any Web cache is constructed. It is deliberately an explicit argument:
     # leaf HTML/WebIR rendering must neither read SIMPLE_GUI_BACKEND nor turn a
     # hosted GPU selection back into an independent `auto` choice. GUI-session
-    # content follows the same selection (`auto` keeps it on CPU); a GPU
+    # content gets `gui_backend_name` (`host_gui_content_backend_request`):
+    # the executor selection when SIMPLE_GUI_BACKEND is pinned, "auto" when
+    # unpinned (the renderer's GUI window band decides per window); a GPU
     # backend that fails re-renders on CPU with the reason recorded below.
     me _release_gui_content_frames():
         """Give back the GUI-session frames of the previous render input.
@@ -2130,8 +2132,10 @@ class HostCompositor:
             self.gui_content_fallback_logged = receipt.gpu_fallback_reason
             print "[hosted-wm] gui-content-gpu-fallback window={receipt.window_id} selected={receipt.selected_backend} resolved={receipt.resolved_backend} reason={receipt.gpu_fallback_reason}"
 
-    me _taskbar_render_input(theme: WmChromeColors, frame_time: i64, web_backend_name: text, gui_device_identity: i64) -> SharedWmTaskbarRenderInput:
+    me _taskbar_render_input(theme: WmChromeColors, frame_time: i64, web_backend_name: text, gui_backend_name: text, gui_device_identity: i64) -> SharedWmTaskbarRenderInput:
         self.gui_content_device_frames = []
+        # The GUI window band (decision D1) is keyed on this output's size.
+        self.gui_content_engines.set_output_size(self.width, self.height)
         self.gui_content_receipts = []
         self._release_gui_content_frames()
         var shared_windows: [SharedMdiRenderWindow] = []
@@ -2212,10 +2216,10 @@ class HostCompositor:
                                 self.gui_content_engines.render_selected(
                                     gui_session, ui_native_i64_text(win.id), "", 0, 0,
                                     cw, ch, self.render_revision, self.render_revision,
-                                    [], web_backend_name
+                                    [], gui_backend_name
                                 )
                             self._note_gui_content_frame(gui_content_frame_receipt(
-                                win.id, web_backend_name, gui_frame))
+                                win.id, (if device.resolved_backend != "": web_backend_name else: gui_backend_name), gui_frame))
                             content_frames.push(gui_frame.frame)
                             if engine2d_readback_pixels_are_callers(gui_frame.resolved_backend):
                                 self.gui_content_frames_live.push(gui_frame.frame)
@@ -2319,6 +2323,19 @@ class HostCompositor:
         if self.frame_ack_pending:
             return false
         self.gpu_surface_owner.close()
+
+    me start_deferred_gui_devices() -> i64:
+        """Start the deferred devices of unpinned band GUI windows (decision
+        D1). The host calls this after present, so a window's first frame
+        stays on its CPU engine and the device start is off that frame.
+        Returns how many devices started. A started device damages the
+        output once, so the next frame moves the window onto it (the CPU
+        frame on screen is pixel-identical; without damage no frame would
+        render and the window would stay on its CPU engine)."""
+        val started = self.gui_content_engines.start_deferred_devices()
+        if started > 0:
+            self.dirty.add_full_screen(self.width, self.height)
+        started
 
     me release_gui_content_engines():
         """Shut down every retained GUI content engine (host teardown)."""
@@ -2710,7 +2727,8 @@ class HostCompositor:
                 gui_device_identity = consumer.device_identity
         val taskbar_input = self._taskbar_render_input(
             wm_chrome_theme(), rt_time_now_unix_micros(),
-            selected_backend, gui_device_identity
+            selected_backend, host_gui_content_backend_request(selected_backend),
+            gui_device_identity
         )
 
         val scene = taskbar_input.render.scene
@@ -2920,7 +2938,7 @@ class HostCompositor:
         # historical independent auto selection outside the hosted Draw IR lane.
         # Content-frame building still runs unconditionally so per-window
         # WebRenderPixelArtifactCache hit accounting stays live.
-        val taskbar_input = self._taskbar_render_input(theme, frame_time, "auto", 0)
+        val taskbar_input = self._taskbar_render_input(theme, frame_time, "auto", host_gui_content_backend_request("cpu"), 0)
         if not had_damage:
             self.skipped_frame_count = self.skipped_frame_count + 1
             return

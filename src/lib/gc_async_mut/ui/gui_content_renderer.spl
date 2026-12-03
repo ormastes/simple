@@ -33,6 +33,12 @@ use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
     engine2d_draw_ir_retained_rejected,
 }
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.auto_lane.{
+    ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS,
+    engine2d_auto_lane_platform_measured, engine2d_gui_window_auto_gpu_min_pixels,
+    engine2d_gui_window_auto_lane
+}
+use std.gc_async_mut.gpu.engine2d_host_io.{env_get, platform_name}
 use common.ui.render_opt.damage_plan.{
     DamagePlan, DAMAGE_PLAN_NONE, DAMAGE_PLAN_LOCAL, DAMAGE_PLAN_FULL
 }
@@ -599,6 +605,33 @@ pub fn gui_session_content_frame_on_backend(
     used.shutdown()
     out.frame
 
+fn _gui_request_is_unpinned(backend: text) -> bool:
+    val b = backend.trim().lower()
+    b == "" or b == "auto"
+
+fn _gui_text_list_has(items: [text], value: text) -> bool:
+    for item in items:
+        if item == value:
+            return true
+    false
+
+fn _gui_text_list_without(items: [text], value: text) -> [text]:
+    var kept: [text] = []
+    for item in items:
+        if item != value:
+            kept.push(item)
+    kept
+
+fn _gui_auto_gpu_min_pixels_from_env() -> i64:
+    """SIMPLE_GUI_AUTO_GPU (opt-in GUI window band, decision D1): unset/"off"
+    = off, "4k" = vulkan from 3840x2160. A bad value is reported as an error
+    and the band stays off; it is never read as "4k"."""
+    match engine2d_gui_window_auto_gpu_min_pixels(env_get("SIMPLE_GUI_AUTO_GPU")):
+        Ok(pixels): pixels
+        Err(reason):
+            print "[gui-content] error: {reason}; GUI window GPU band stays off"
+            0
+
 fn _gui_renders_on_cpu(backend: text) -> bool:
     val b = backend.trim().lower()
     b == "" or b == "auto" or _gui_is_cpu_lane(b)
@@ -662,6 +695,15 @@ pub class GuiContentEngineCache:
     (~20 MB per window per frame,
     doc/08_tracking/bug/gui_content_software_window_rss_growth_26mb_per_frame_2026-11-30.md).
     A CPU frame on the retained engine is pixel-identical to the one-shot one.
+
+    Unpinned ("" / "auto") windows inside the GUI window band (a 4K output,
+    `set_output_size`, and a large window;
+    `engine2d_gui_window_auto_lane`, decision D1) get a CPU first frame and
+    a deferred Vulkan device: the first frame renders on the window's CPU
+    engine and only marks the window pending; `start_deferred_devices()`
+    (called after present) or the window's next frame creates the device,
+    which then replaces the CPU engine. A window whose device cannot be
+    created or fails a frame is latched to its CPU engine until released.
     """
     window_ids: [text]
     engines: [Engine2D]
@@ -671,14 +713,32 @@ pub class GuiContentEngineCache:
     # Lifetime counters: engines this cache created / shut down.
     engines_created: i64
     engines_released: i64
+    # GUI window band for unpinned requests: minimum output pixels (0 = off,
+    # every window on CPU) and minimum window pixels.
+    auto_gpu_min_pixels: i64
+    auto_gpu_min_window_pixels: i64
+    # The compositor output (desktop) the windows are shown on.
+    output_width: i32
+    output_height: i32
+    # Unpinned band windows served on CPU whose device is not started yet.
+    auto_pending: [text]
+    # Unpinned band windows whose device failed: CPU until released.
+    auto_latched: [text]
 
     static fn empty() -> GuiContentEngineCache:
         GuiContentEngineCache(
             window_ids: [], engines: [], widths: [], heights: [], backends: [],
-            engines_created: 0, engines_released: 0)
+            engines_created: 0, engines_released: 0,
+            auto_gpu_min_pixels: _gui_auto_gpu_min_pixels_from_env(),
+            auto_gpu_min_window_pixels: ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS,
+            output_width: 0, output_height: 0,
+            auto_pending: [], auto_latched: [])
 
     fn live_count() -> i64:
         self.window_ids.len()
+
+    fn pending_device_count() -> i64:
+        self.auto_pending.len()
 
     fn _index(window_id: text) -> i64:
         var i: i64 = 0
@@ -703,10 +763,122 @@ pub class GuiContentEngineCache:
         val index = self._index(window_id)
         if index >= 0:
             self._drop_at(index)
+        self.auto_pending = _gui_text_list_without(self.auto_pending, window_id)
+        self.auto_latched = _gui_text_list_without(self.auto_latched, window_id)
 
     me release_all():
         while self.window_ids.len() > 0:
             self._drop_at(self.window_ids.len() - 1)
+        self.auto_pending = []
+        self.auto_latched = []
+
+    fn _auto_gpu_lane(width: i32, height: i32) -> text:
+        """The band's lane for an unpinned window; measured on Linux only."""
+        if self.auto_gpu_min_pixels <= 0:
+            return "software"
+        if not engine2d_auto_lane_platform_measured(platform_name()):
+            return "software"
+        engine2d_gui_window_auto_lane(
+            self.output_width, self.output_height, width, height,
+            self.auto_gpu_min_pixels, self.auto_gpu_min_window_pixels)
+
+    me set_output_size(width: i32, height: i32):
+        """The compositor output the GUI windows are shown on (the band is
+        keyed on it: "GUI at 4K" means a 4K output)."""
+        self.output_width = width
+        self.output_height = height
+
+    me _start_deferred_device(index: i64) -> bool:
+        """Replace a pending window's CPU engine with a Vulkan device of the
+        same size. On failure the CPU engine stays and the window is latched."""
+        val window_id = self.window_ids[index]
+        val width = self.widths[index]
+        val height = self.heights[index]
+        self.auto_pending = _gui_text_list_without(self.auto_pending, window_id)
+        match _gui_create_content_engine(width, height, "vulkan", false):
+            Ok(device):
+                self._drop_at(index)
+                self.engines_created = self.engines_created + 1
+                self.window_ids.push(window_id)
+                self.engines.push(device)
+                self.widths.push(width)
+                self.heights.push(height)
+                self.backends.push("vulkan")
+                true
+            Err(reason):
+                print "[gui-content] auto vulkan unavailable window={window_id}, staying on cpu: {reason}"
+                self.auto_latched.push(window_id)
+                false
+
+    me start_deferred_devices() -> i64:
+        """Start the device of every pending window (off the frame path: the
+        host calls this after present). Returns how many devices started."""
+        if self.auto_pending.len() == 0:
+            return 0
+        var ids: [text] = []
+        for id in self.auto_pending:
+            ids.push(id)
+        var started: i64 = 0
+        for id in ids:
+            val index = self._index(id)
+            if index >= 0 and self.backends[index] == "cpu":
+                if self._start_deferred_device(index):
+                    started = started + 1
+            else:
+                self.auto_pending = _gui_text_list_without(self.auto_pending, id)
+        started
+
+    # reason: mirrors gui_session_content_frame_on_backend: pixel offsets/extent and scene/content revision counters.
+    # @allow(primitive_api)
+    me _render_auto_gpu(
+        session: UISession, window_id: text, parent_window_id: text,
+        offset_x: i32, offset_y: i32, width: i32, height: i32,
+        scene_revision: i64, content_revision: i64,
+        images: [Engine2dResolvedDrawIrImage],
+    ) -> GuiContentBackendFrame:
+        """An unpinned band window: CPU until its device is started, then the
+        device; one device failure latches it to CPU."""
+        if _gui_text_list_has(self.auto_latched, window_id):
+            return self._render_retained(
+                session, window_id, parent_window_id, offset_x, offset_y,
+                width, height, scene_revision, content_revision, images, "cpu")
+        val index = self._index(window_id)
+        val same_size = index >= 0 and self.widths[index] == width and self.heights[index] == height
+        val on_device = same_size and self.backends[index] == "vulkan"
+        if not on_device:
+            val start_now = (same_size and self.backends[index] == "cpu" and
+                             _gui_text_list_has(self.auto_pending, window_id))
+            if not start_now or not self._start_deferred_device(index):
+                # A window whose size changed this frame (a resize, or a device
+                # at the old size) is served on CPU and is not scheduled: the
+                # device starts only once a size repeats (or for a new window),
+                # so a live resize never builds a device per size step.
+                val resized = index >= 0 and not same_size
+                val cpu = self._render_retained(
+                    session, window_id, parent_window_id, offset_x, offset_y,
+                    width, height, scene_revision, content_revision, images, "cpu")
+                if resized:
+                    if _gui_text_list_has(self.auto_pending, window_id):
+                        self.auto_pending = _gui_text_list_without(self.auto_pending, window_id)
+                elif (cpu.fallback_reason == "" and not _gui_text_list_has(self.auto_latched, window_id) and
+                      not _gui_text_list_has(self.auto_pending, window_id)):
+                    self.auto_pending.push(window_id)
+                return cpu
+        val first = self._render_retained(
+            session, window_id, parent_window_id, offset_x, offset_y,
+            width, height, scene_revision, content_revision, images, "vulkan")
+        if first.fallback_reason == "" or first.fallback_reason == "empty-target":
+            return first
+        self.auto_latched.push(window_id)
+        val cpu = self._render_retained(
+            session, window_id, parent_window_id, offset_x, offset_y,
+            width, height, scene_revision, content_revision, images, "cpu")
+        GuiContentBackendFrame(
+            frame: cpu.frame, requested_backend: "auto",
+            resolved_backend: cpu.resolved_backend, readback: cpu.readback,
+            font_identity: cpu.font_identity,
+            fallback_reason: cpu.fallback_reason,
+            gpu_fallback_reason: "vulkan: " + first.fallback_reason)
 
     # reason: mirrors gui_session_content_frame_on_backend: pixel offsets/extent and scene/content revision counters.
     # @allow(primitive_api)
@@ -777,13 +949,21 @@ pub class GuiContentEngineCache:
     ) -> GuiContentBackendFrame:
         """`gui_session_content_frame_selected` with a retained engine.
 
-        Same selection and fallback contract: "", "auto" and CPU lanes render
-        on the window's retained CPU engine (never a GPU); any other backend
-        renders strictly on the window's retained engine, and a failure
-        re-renders on CPU with `gpu_fallback_reason` naming the GPU failure.
-        A backend change replaces the window's engine (`_render_retained`).
+        Same selection and fallback contract: CPU lanes, and "" / "auto"
+        outside the GUI window band, render on the window's retained CPU
+        engine (never a GPU); "" / "auto" inside the band get a CPU first
+        frame and a deferred Vulkan device (`_render_auto_gpu`); any other
+        backend renders strictly on the window's retained engine, and a
+        failure re-renders on CPU with `gpu_fallback_reason` naming the GPU
+        failure. A backend change replaces the window's engine.
         """
         if _gui_renders_on_cpu(backend):
+            if _gui_request_is_unpinned(backend) and self._auto_gpu_lane(width, height) == "vulkan":
+                return self._render_auto_gpu(
+                    session, window_id, parent_window_id, offset_x, offset_y,
+                    width, height, scene_revision, content_revision, images)
+            if _gui_text_list_has(self.auto_pending, window_id):
+                self.auto_pending = _gui_text_list_without(self.auto_pending, window_id)
             return self._render_retained(
                 session, window_id, parent_window_id, offset_x, offset_y,
                 width, height, scene_revision, content_revision, images, "cpu")
