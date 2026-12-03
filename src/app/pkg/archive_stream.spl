@@ -41,6 +41,17 @@ pub class PackageArchiveStream:
     # stays with the admission/integrity caller, not optional gzip metadata.
     @allow(primitive_api) # reason: entry and gzip header byte budgets at a binary stream boundary
     static fn create_with_optional_headers(limits: PackageArchiveLimits, max_entry_bytes: i64, max_header_bytes: i64) -> Result<PackageArchiveStream, PackageArchiveStreamError>:
+        PackageArchiveStream._create(limits, max_entry_bytes, max_header_bytes, 0)
+
+    # Explicit structural inspection profile only, not package installation.
+    @allow(primitive_api) # reason: exact local metadata and binary stream byte budgets
+    static fn create_with_local_pax(limits: PackageArchiveLimits, max_entry_bytes: i64, max_pax_bytes: i64) -> Result<PackageArchiveStream, PackageArchiveStreamError>:
+        if max_pax_bytes <= 0 or max_pax_bytes > 4096:
+            return Err(PackageArchiveStreamError.InvalidLimits)
+        PackageArchiveStream._create(limits, max_entry_bytes, 10, max_pax_bytes)
+
+    @allow(primitive_api) # reason: internal binary stream budgets
+    static fn _create(limits: PackageArchiveLimits, max_entry_bytes: i64, max_header_bytes: i64, max_pax_bytes: i64) -> Result<PackageArchiveStream, PackageArchiveStreamError>:
         if limits.compressed_bytes < 18 or limits.compressed_bytes > 1099511627776 or
                 limits.expanded_bytes < 1024 or limits.expanded_bytes > 1099511627776 or
                 limits.files < 0 or max_entry_bytes < 0 or max_entry_bytes > limits.expanded_bytes:
@@ -49,7 +60,11 @@ pub class PackageArchiveStream:
             case Ok(value): value
             case Err(issue): return Err(PackageArchiveStreamError.Gzip(issue))
         val quantum = if limits.expanded_bytes < 8192: limits.expanded_bytes else: 8192
-        val tar = match UstarStreamReader.create(limits.expanded_bytes, limits.files, max_entry_bytes, quantum):
+        val tar_result = if max_pax_bytes > 0:
+            UstarStreamReader.create_with_local_pax(limits.expanded_bytes, limits.files, max_entry_bytes, quantum, max_pax_bytes)
+        else:
+            UstarStreamReader.create(limits.expanded_bytes, limits.files, max_entry_bytes, quantum)
+        val tar = match tar_result:
             case Ok(value): value
             case Err(issue): return Err(PackageArchiveStreamError.Ustar(issue))
         Ok(PackageArchiveStream(gzip: gzip, tar: tar, limits: limits,
