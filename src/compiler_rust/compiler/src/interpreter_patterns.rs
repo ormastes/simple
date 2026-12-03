@@ -4,6 +4,7 @@
 //! This module provides pattern matching implementations used by match expressions
 //! and other pattern-based constructs.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::error::CompileError;
@@ -110,16 +111,30 @@ pub(super) fn match_sequence_pattern(
     classes: &Classes,
     is_tuple: bool,
 ) -> Result<bool, CompileError> {
-    let values: &[Value] = if is_tuple {
+    // A `T?` tuple/array value (`fn pair() -> (i64, i64)?`, `Some((3, 4))`,
+    // `Some([1, 2])`) is wrapped in `Option::Some(...)` on the interpreter
+    // while flat on the JIT. Peel one Option::Some layer so `case (a, b):`
+    // and `if val (a, b) = o:` match identically on both engines.
+    let value = match value {
+        Value::Enum {
+            enum_name,
+            variant,
+            payload: Some(inner),
+        } if enum_name == "Option" && variant == "Some" => inner.as_ref(),
+        other => other,
+    };
+    let values: Cow<'_, [Value]> = if is_tuple {
         if let Value::Tuple(vals) = value {
-            vals.as_slice()
+            Cow::Borrowed(vals.as_slice())
         } else {
             return Ok(false);
         }
-    } else if let Value::Array(vals) = value {
-        vals.as_slice()
     } else {
-        return Ok(false);
+        match value {
+            Value::Array(vals) | Value::FrozenArray(vals) => Cow::Borrowed(vals.as_slice()),
+            Value::ByteArray(bytes) | Value::FrozenByteArray(bytes) => Cow::Owned(Value::byte_array_values(bytes)),
+            _ => return Ok(false),
+        }
     };
 
     // Check for Rest pattern to support variable-length matching

@@ -76,6 +76,10 @@ pub(crate) struct ArrayMoveSites {
     /// (`object_borrow::owned_fields_of_local`). They are freed with the
     /// block, once lowering confirmed each was stored raw.
     pub block_release_owned_fields: HashMap<usize, Vec<super::object_borrow::OwnedField>>,
+    /// Locals captured by any lambda in the enclosing function (`a.closure_locals`).
+    /// Used by `for` entry-snapshot analysis to detect calls that may invoke a
+    /// pre-existing closure over the iterated array or its owner.
+    pub captured_locals: HashSet<usize>,
 }
 
 /// True when `e` evaluates to a freshly heap-allocated `RuntimeString`
@@ -177,9 +181,29 @@ fn same_place(a: &HirExpr, b: &HirExpr) -> bool {
     }
 }
 
-/// True when the assignment target `e` names `place` anywhere.
+/// True when `candidate` is `place` or an ancestor prefix of `place`
+/// (for example `self` or `self.a` when `place` is `self.a.items`).
+fn is_place_prefix(candidate: &HirExpr, place: &HirExpr) -> bool {
+    if same_place(candidate, place) {
+        return true;
+    }
+    match &place.kind {
+        HirExprKind::FieldAccess { receiver, .. } => is_place_prefix(candidate, receiver),
+        _ => false,
+    }
+}
+
+/// True when any ancestor owner of `place` has static type `ty`.
+fn place_owner_has_type(place: &HirExpr, ty: TypeId) -> bool {
+    match &place.kind {
+        HirExprKind::FieldAccess { receiver, .. } => receiver.ty == ty || place_owner_has_type(receiver, ty),
+        _ => false,
+    }
+}
+
+/// True when the assignment target `e` names `place` or an ancestor prefix of it.
 fn expr_mentions_place(e: &HirExpr, place: &HirExpr, root: Option<usize>) -> bool {
-    if same_place(e, place) {
+    if is_place_prefix(e, place) {
         return true;
     }
     match &e.kind {
@@ -206,26 +230,78 @@ pub(super) type ReadsParamOnly<'a> = &'a dyn Fn(&str, usize, usize) -> bool;
 /// to code that may. A read leaves it alone: `place[i]` as a value, a
 /// `READ_ONLY_ARRAY_METHODS` call on `place`, and `place` as the argument of
 /// a function that only reads that parameter, when `place` is a local. Every
-/// other mention counts
-/// (a mutating method, any other argument, a capture, a bare read that may
-/// alias).
-fn expr_may_change_place(e: &HirExpr, place: &HirExpr, root: Option<usize>, ro: ReadsParamOnly<'_>) -> bool {
+/// other mention counts (a mutating method, a method on an owner of a field
+/// place such as `self.drop_last()`, an indirect closure call, a call taking a
+/// closure/object/prefix, a capture, a bare read that may alias).
+fn expr_may_change_place(
+    e: &HirExpr,
+    place: &HirExpr,
+    root: Option<usize>,
+    ro: ReadsParamOnly<'_>,
+    root_captured: bool,
+) -> bool {
     if same_place(e, place) {
         return true;
     }
     match &e.kind {
+        // Reading a sibling field on an ancestor of a field place (`h.n` while
+        // iterating `h.xs`) does not mutate `place`.
+        HirExprKind::FieldAccess { receiver, .. } => {
+            if is_place_prefix(receiver, place)
+                && matches!(
+                    receiver.kind,
+                    HirExprKind::Local(_) | HirExprKind::Global(_) | HirExprKind::FieldAccess { .. }
+                )
+            {
+                false
+            } else {
+                expr_may_change_place(receiver, place, root, ro, root_captured)
+            }
+        }
         HirExprKind::MethodCall {
             receiver, method, args, ..
-        } if same_place(receiver, place) && READ_ONLY_ARRAY_METHODS.contains(&method.as_str()) => {
-            args.iter().any(|a| expr_may_change_place(a, place, root, ro))
+        } if same_place(receiver, place) && READ_ONLY_ARRAY_METHODS.contains(&method.as_str()) => args
+            .iter()
+            .any(|a| expr_may_change_place(a, place, root, ro, root_captured)),
+        HirExprKind::MethodCall {
+            receiver, method, args, ..
+        } => {
+            if is_place_prefix(receiver, place) {
+                return true;
+            }
+            if matches!(place.kind, HirExprKind::FieldAccess { .. })
+                && (receiver.ty == TypeId::ANY || place_owner_has_type(place, receiver.ty))
+            {
+                return true;
+            }
+            if matches!(place.kind, HirExprKind::Global(_)) && !READ_ONLY_ARRAY_METHODS.contains(&method.as_str()) {
+                return true;
+            }
+            if root_captured && !READ_ONLY_ARRAY_METHODS.contains(&method.as_str()) {
+                return true;
+            }
+            expr_may_change_place(receiver, place, root, ro, root_captured)
+                || args
+                    .iter()
+                    .any(|a| is_place_prefix(a, place) || expr_may_change_place(a, place, root, ro, root_captured))
         }
         HirExprKind::Index { receiver, index } if same_place(receiver, place) => {
-            expr_may_change_place(index, place, root, ro)
+            expr_may_change_place(index, place, root, ro, root_captured)
         }
-        HirExprKind::Call { func, args } if matches!(func.kind, HirExprKind::Global(_)) => {
+        HirExprKind::Call { func, args } => {
+            // An indirect / closure call (`f()`) can invoke a closure that
+            // captured `place` or its owner without naming either in the body.
             let HirExprKind::Global(callee) = &func.kind else {
                 return true;
             };
+            if matches!(place.kind, HirExprKind::Global(_)) || root_captured {
+                return true;
+            }
+            if matches!(callee.as_str(), "Some" | "Ok" | "Err") {
+                return args
+                    .iter()
+                    .any(|a| is_place_prefix(a, place) || expr_may_change_place(a, place, root, ro, root_captured));
+            }
             // The callee reaches a caller's local only through its
             // parameter, unless another argument carries a second route to
             // the same array: a closure that captured it, an object that
@@ -241,19 +317,23 @@ fn expr_may_change_place(e: &HirExpr, place: &HirExpr, root: Option<usize>, ro: 
                 if same_place(a, place) {
                     !reader_shortcut(pos)
                 } else {
-                    expr_may_change_place(a, place, root, ro)
+                    is_place_prefix(a, place)
+                        || !is_primitive(a.ty)
+                        || expr_may_change_place(a, place, root, ro, root_captured)
                 }
             })
         }
         HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-            stmts_may_change_place(stmts, place, ro)
+            stmts_may_change_place_with_captures(stmts, place, ro, root_captured)
         }
         // A closure that captures the place's root can reach the place.
         HirExprKind::Lambda { captures, .. } if root.is_some_and(|r| captures.contains(&r)) => true,
         _ => {
             let mut children = Vec::new();
             expr_children(e, &mut children);
-            children.into_iter().any(|c| expr_may_change_place(c, place, root, ro))
+            children
+                .into_iter()
+                .any(|c| expr_may_change_place(c, place, root, ro, root_captured))
         }
     }
 }
@@ -262,14 +342,18 @@ fn expr_may_change_place(e: &HirExpr, place: &HirExpr, root: Option<usize>, ro: 
 /// `place` (a local, a global or a field path on one), or hand it to code
 /// that may: nested statement lists, block expressions and lambda bodies
 /// included. False when `place` is not a place.
-///
-/// The `for` lowering asks this about a loop body and its iterable. A body
-/// that only reads the array it iterates (`xs[i]`, `xs.len()`, a nested
-/// `for y in xs`, a call to a function that only reads it) or never names it
-/// cannot push to, pop from or overwrite it through the name, so the loop
-/// may walk it in place. A change that reaches the array through another
-/// name (a callee that takes the owning object, an alias) is not seen.
 pub(super) fn stmts_may_change_place(stmts: &[HirStmt], place: &HirExpr, ro: ReadsParamOnly<'_>) -> bool {
+    stmts_may_change_place_with_captures(stmts, place, ro, false)
+}
+
+/// [`stmts_may_change_place`] with `root_captured` indicating whether `place`'s
+/// root local was captured by a closure anywhere in the enclosing function.
+pub(super) fn stmts_may_change_place_with_captures(
+    stmts: &[HirStmt],
+    place: &HirExpr,
+    ro: ReadsParamOnly<'_>,
+    root_captured: bool,
+) -> bool {
     if !matches!(
         place.kind,
         HirExprKind::Local(_) | HirExprKind::Global(_) | HirExprKind::FieldAccess { .. }
@@ -280,22 +364,26 @@ pub(super) fn stmts_may_change_place(stmts: &[HirStmt], place: &HirExpr, ro: Rea
     stmts.iter().any(|stmt| match stmt {
         // Any mention in an assignment target writes the place or into it.
         HirStmt::Assign { target, value } => {
-            expr_mentions_place(target, place, root) || expr_may_change_place(value, place, root, ro)
+            expr_mentions_place(target, place, root) || expr_may_change_place(value, place, root, ro, root_captured)
         }
         // A nested loop over the same array reads it.
         HirStmt::For { iterable, body, .. } => {
-            (!same_place(iterable, place) && expr_may_change_place(iterable, place, root, ro))
-                || stmts_may_change_place(body, place, ro)
+            (!same_place(iterable, place) && expr_may_change_place(iterable, place, root, ro, root_captured))
+                || stmts_may_change_place_with_captures(body, place, ro, root_captured)
         }
         _ => {
             child_stmt_lists(stmt)
                 .into_iter()
-                .any(|list| stmts_may_change_place(list, place, ro))
+                .any(|list| stmts_may_change_place_with_captures(list, place, ro, root_captured))
                 || stmt_direct_exprs(stmt)
                     .into_iter()
-                    .any(|e| expr_may_change_place(e, place, root, ro))
+                    .any(|e| expr_may_change_place(e, place, root, ro, root_captured))
         }
     })
+}
+
+pub(super) fn place_root_local_pub(e: &HirExpr) -> Option<usize> {
+    place_root_local(e)
 }
 
 /// For every function in `summary` (free functions whose array parameters
@@ -982,9 +1070,13 @@ pub(crate) fn compute_array_move_sites(
             _ => a.scan_stmts(&func.body),
         }
         if a.poisoned {
-            return ArrayMoveSites::default();
+            return ArrayMoveSites {
+                captured_locals: a.closure_locals,
+                ..ArrayMoveSites::default()
+            };
         }
         let mut sites = ArrayMoveSites::default();
+        sites.captured_locals = a.closure_locals.clone();
         let mut proven: HashMap<usize, usize> = HashMap::new();
         a.find_sites(&func.body, &mut sites, &mut proven);
         // A hand-over is keyed by the local, so EVERY struct-literal use of it
