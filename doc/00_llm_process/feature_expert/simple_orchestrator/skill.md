@@ -53,6 +53,17 @@ and churn (`SIMPLEORCH_CHURN_N`). Traps:
   provider sees `intent-binding-required`, not a generation mismatch.
 - `process_run_timeout` reports death by signal N as `-(128+N)` (SIGKILL = -137).
 - `pipeline_runner.spl` never calls `recover`.
+- A failed journal save names its step (2026-12-03):
+  `LinuxOciRuntimeProviderV1.last_journal_failure_v1()` returns
+  `lock-unavailable`, `reread-rejected`, `stage-write-failed`, `publish-failed`,
+  `write-failed`, `dir-fsync-failed`, or a pre-write rejection.
+  `intent-journal-update-failed` carries it as a `: <step>` suffix.
+  `intent-journal-write-failed` stays byte-exact, because
+  `pipeline_runner.spl:380` matches it. Errno is still not surfaced.
+  Spec: `test/01_unit/lib/nogc_async_mut/container/providers/linux/oci_journal_failure_step_spec.spl`.
+  The scripted churn collector's 15-of-10,000 burst was a ~4 s host window,
+  not a provider cascade: one injected failure gives exactly one failed
+  attempt. See `doc/08_tracking/bug/oci_journal_update_failed_under_churn_2026-12-03.md`.
 
 **Corrected 2026-09-07:** an earlier revision of this file said M2+ was blocked
 because `src/lib/nogc_async_mut/kernel_plugin/` is absent. The directory is
