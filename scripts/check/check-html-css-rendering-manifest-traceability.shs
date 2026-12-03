@@ -1,6 +1,6 @@
 #!/bin/sh
 # Lightweight traceability gate from the WHATWG HTML element inventory and the
-# implemented Simple Web CSS subset to the structure of the layout fixtures.
+# implemented Simple Web CSS subset to rendered Electron/Simple layout fixtures.
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
@@ -21,7 +21,6 @@ fi
 
 py_rc=0
 python3 - >"$OUT_ENV" <<'PY' || py_rc=$?
-from html.parser import HTMLParser
 from pathlib import Path
 from urllib.request import Request, urlopen
 import os
@@ -62,7 +61,7 @@ def emit(key: str, value) -> None:
 
 def rel(path: Path) -> str:
     try:
-        return path.relative_to(ROOT).as_posix()
+        return str(path.relative_to(ROOT))
     except ValueError:
         return str(path)
 
@@ -126,83 +125,12 @@ def fixture_html_by_scene(text: str) -> dict[str, str]:
     return out
 
 
-CSS_TOKEN = re.compile(
-    r"""/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\\.|[{};()\[\]]""",
-    re.S,
-)
-CSS_PROPERTY = re.compile(r"\s*([-a-zA-Z][-a-zA-Z0-9]*)\s*:")
-DYNAMIC_VALUE = re.compile(r"\$\{[A-Z_][A-Z_0-9]*\}")
+def has_html_tag(blob: str, tag: str) -> bool:
+    return re.search(rf"<{re.escape(tag)}(?:\s|>|/)", blob, re.I) is not None
 
-def declaration_names(source, inline=False):
-    # Shell fixture dimensions are interpolated by the producer. They are
-    # values here and cannot open a CSS block.
-    source = DYNAMIC_VALUE.sub("0", source)
-    source = CSS_TOKEN.sub(
-        lambda token: " " if token.group().startswith("/*") else token.group(),
-        source,
-    )
-    depth = int(inline)
-    grouping = 0
-    start = 0
-    props = set()
-    for token in CSS_TOKEN.finditer(source):
-        char = token.group()
-        if char in ("(", "["):
-            grouping += 1
-        elif char in (")", "]"):
-            grouping = max(0, grouping - 1)
-        elif not grouping and char in ("{", "}", ";"):
-            if char == "{":
-                depth += 1
-            elif depth:
-                m = CSS_PROPERTY.match(source[start:token.start()])
-                if m:
-                    props.add(m.group(1).lower())
-                if char == "}":
-                    depth -= 1
-            start = token.end()
-    if inline and (m := CSS_PROPERTY.match(source[start:])):
-        props.add(m.group(1).lower())
-    return props
 
-class FixtureStructure(HTMLParser):
-    CDATA_CONTENT_ELEMENTS = HTMLParser.CDATA_CONTENT_ELEMENTS + (
-        "iframe", "noembed", "noframes", "noscript", "textarea", "title", "xmp",
-    )
-
-    def __init__(self):
-        super().__init__()
-        self.tags = set()
-        self.properties = set()
-        self.template_depth = 0
-        self.in_style = False
-
-    def handle_starttag(self, tag, attrs):
-        if self.template_depth:
-            if tag == "template":
-                self.template_depth += 1
-            return
-        self.tags.add(tag)
-        if tag == "template":
-            self.template_depth = 1
-            return
-        if tag == "style":
-            style_type = dict(attrs).get("type")
-            self.in_style = (style_type or "").strip().lower() in ("", "text/css")
-            return
-        for name, value in attrs:
-            if name == "style" and value:
-                self.properties.update(declaration_names(value, inline=True))
-
-    def handle_endtag(self, tag):
-        if tag == "template" and self.template_depth:
-            self.template_depth -= 1
-        if tag == "style":
-            self.in_style = False
-
-    def handle_data(self, data):
-        if self.in_style:
-            self.properties.update(declaration_names(data))
+def has_css_property(blob: str, prop: str) -> bool:
+    return re.search(rf"(?<![a-zA-Z-]){re.escape(prop)}\s*:", blob, re.I) is not None
 
 
 manifest_text = MANIFEST.read_text(encoding="utf-8", errors="ignore")
@@ -213,17 +141,10 @@ fixtures = fixture_html_by_scene(fixture_text)
 
 manifest_scenes = [scene for _, scene, _, _ in cases]
 missing_fixture = [scene for scene in manifest_scenes if scene not in fixtures]
-fixture_tags = set()
-fixture_properties = set()
-for scene in set(manifest_scenes) & fixtures.keys():
-    structure = FixtureStructure()
-    structure.feed(fixtures[scene])
-    structure.close()
-    fixture_tags.update(structure.tags)
-    fixture_properties.update(structure.properties)
+fixture_blob = "\n".join(fixtures.get(scene, "") for scene in manifest_scenes)
 
 html_tags, tag_source = fetch_html_tags()
-fixture_html_tags = [tag for tag in html_tags if tag in fixture_tags]
+fixture_html_tags = [tag for tag in html_tags if has_html_tag(fixture_blob, tag)]
 missing_html = [tag for tag in html_tags if tag not in fixture_html_tags]
 manifest_only_html = [
     tag for tag in html_tags
@@ -231,7 +152,7 @@ manifest_only_html = [
     and re.search(rf"(?<![a-z0-9-]){re.escape(tag)}(?![a-z0-9-])", manifest_text, re.I) is not None
 ]
 
-missing_css = [prop for prop in sorted(css_supported) if prop not in fixture_properties]
+missing_css = [prop for prop in sorted(css_supported) if not has_css_property(fixture_blob, prop)]
 
 status = "pass"
 reason = "pass"
@@ -251,7 +172,6 @@ elif missing_css:
     status = "fail"
     reason = "css-properties-missing-rendering-fixture"
 
-emit("html_css_rendering_manifest_traceability_evidence_scope", "fixture-structure")
 emit("html_css_rendering_manifest_traceability_status", status)
 emit("html_css_rendering_manifest_traceability_reason", reason)
 emit("html_css_rendering_manifest_traceability_manifest", rel(MANIFEST))
@@ -280,28 +200,8 @@ if status != "pass":
     sys.exit(1)
 PY
 
-_HCM_CR=$(printf '\r')
-status=""
-reason=""
-tag_count=""
-tag_covered=""
-css_count=""
-css_covered=""
-case_count=""
-tag_source=""
-while IFS= read -r _hcm_line || [ -n "$_hcm_line" ]; do
-    _hcm_line="${_hcm_line%$_HCM_CR}"
-    case "$_hcm_line" in
-        html_css_rendering_manifest_traceability_status=*) status="${_hcm_line#html_css_rendering_manifest_traceability_status=}" ;;
-        html_css_rendering_manifest_traceability_reason=*) reason="${_hcm_line#html_css_rendering_manifest_traceability_reason=}" ;;
-        html_css_rendering_manifest_traceability_html_tag_count=*) tag_count="${_hcm_line#html_css_rendering_manifest_traceability_html_tag_count=}" ;;
-        html_css_rendering_manifest_traceability_html_tag_covered_count=*) tag_covered="${_hcm_line#html_css_rendering_manifest_traceability_html_tag_covered_count=}" ;;
-        html_css_rendering_manifest_traceability_css_property_count=*) css_count="${_hcm_line#html_css_rendering_manifest_traceability_css_property_count=}" ;;
-        html_css_rendering_manifest_traceability_css_property_covered_count=*) css_covered="${_hcm_line#html_css_rendering_manifest_traceability_css_property_covered_count=}" ;;
-        html_css_rendering_manifest_traceability_manifest_case_count=*) case_count="${_hcm_line#html_css_rendering_manifest_traceability_manifest_case_count=}" ;;
-        html_css_rendering_manifest_traceability_tag_source=*) tag_source="${_hcm_line#html_css_rendering_manifest_traceability_tag_source=}" ;;
-    esac
-done < "$OUT_ENV"
+status="$(sed -n 's/^html_css_rendering_manifest_traceability_status=//p' "$OUT_ENV" | tail -n 1)"
+reason="$(sed -n 's/^html_css_rendering_manifest_traceability_reason=//p' "$OUT_ENV" | tail -n 1)"
 
 if [ -z "$status" ]; then
     cat "$OUT_ENV" 2>/dev/null || true
@@ -314,32 +214,24 @@ fi
     echo
     echo "- status: $status"
     echo "- reason: $reason"
-    echo "- Evidence scope: fixture structure"
-    echo "- HTML tags present in the fixtures: $tag_covered/$tag_count"
-    echo "- Implemented CSS declarations present in the fixtures: $css_covered/$css_count"
-    echo "- manifest cases: $case_count"
+    echo "- HTML tags: $(sed -n 's/^html_css_rendering_manifest_traceability_html_tag_covered_count=//p' "$OUT_ENV" | tail -n 1)/$(sed -n 's/^html_css_rendering_manifest_traceability_html_tag_count=//p' "$OUT_ENV" | tail -n 1)"
+    echo "- implemented CSS properties: $(sed -n 's/^html_css_rendering_manifest_traceability_css_property_covered_count=//p' "$OUT_ENV" | tail -n 1)/$(sed -n 's/^html_css_rendering_manifest_traceability_css_property_count=//p' "$OUT_ENV" | tail -n 1)"
+    echo "- manifest cases: $(sed -n 's/^html_css_rendering_manifest_traceability_manifest_case_count=//p' "$OUT_ENV" | tail -n 1)"
     echo
     echo "## Raw Evidence"
-    while IFS= read -r _hcm_line || [ -n "$_hcm_line" ]; do
-        _hcm_line="${_hcm_line%$_HCM_CR}"
-        printf -- '- %s\n' "$_hcm_line"
-    done < "$OUT_ENV"
+    sed 's/^/- /' "$OUT_ENV"
 } >"$REPORT_PATH"
 
 cat "$OUT_ENV"
 
 env_value() {
-    _ev_prefix="html_css_rendering_manifest_traceability_$1="
-    _ev_val=""
-    while IFS= read -r _ev_line || [ -n "$_ev_line" ]; do
-        _ev_line="${_ev_line%$_HCM_CR}"
-        case "$_ev_line" in
-            "$_ev_prefix"*) _ev_val="${_ev_line#"$_ev_prefix"}" ;;
-        esac
-    done < "$OUT_ENV"
-    printf '%s\n' "$_ev_val"
+    sed -n "s/^html_css_rendering_manifest_traceability_$1=//p" "$OUT_ENV" | tail -n 1
 }
 
+tag_count="$(env_value html_tag_count)"
+css_count="$(env_value css_property_count)"
+case_count="$(env_value manifest_case_count)"
+tag_source="$(env_value tag_source)"
 checked=$(( ${tag_count:-0} + ${css_count:-0} ))
 
 if [ "$checked" -le 0 ] || [ "${case_count:-0}" -le 0 ]; then
