@@ -1,0 +1,221 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+"""
+# Fresh struct call-argument temporary free (#13941 twin)
+
+Pure-Simple MIR twin of `src/compiler_rust/compiler/tests/returned_struct_arg_temp_free.rs`.
+`f(g(x))` with `g` returning a fresh struct block and `f` taking its site-J entry
+copy of that by-value parameter: the caller's unnamed temporary is dead once `f`
+returns, so the caller frees it after the call (outer block plus the inner
+value-struct blocks the temporary solely owns AND the entry copy duplicated).
+
+Admission of `f`'s parameter (`entry_copy_params`): every co-compiled definition is
+a plain function that keeps the entry copy, and every mention of the parameter is
+a field chain, a result leaf, or a bare argument to another direct call whose
+parameter keeps ITS entry copy. A read-only leaf (copy elided), a `mut` parameter,
+a callee that stores / binds / captures / hands the parameter to a `mut` slot,
+generic callees, class arguments, named locals, aliases, and callers with
+transient-scope control are never freed.
+See doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md
+("Fresh call argument temporary" and "Arg temp free twin").
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val ARG_TEMP_SOURCE = "struct Inner:\n    v: i64\n\nstruct Memo:\n    content: text\n    length: i64\n    inner: Inner\n\nclass Cell:\n    n: i64\n\nval G_MEMO = Memo(content: \"g\", length: 1, inner: Inner(v: 1))\n\nvar STASH: [Memo] = []\n\nfn helper(x: i64) -> i64:\n    return x + 1\n\nfn make(n: i64) -> Memo:\n    Memo(content: \"m\", length: n, inner: Inner(v: n))\n\nfn make_local(n: i64) -> Memo:\n    var m = Memo(content: \"m\", length: n, inner: Inner(v: 0))\n    m.length = helper(n)\n    m\n\nfn get_global() -> Memo:\n    G_MEMO\n\nfn relay(x: Memo) -> Memo:\n    x\n\n# ---- callees ----------------------------------------------------------------\n\n# Keeps its entry copy (the parameter is passed on) and only hands it to\n# another copying parameter.\nfn sink(m: Memo) -> i64:\n    relay(m)\n    0\n\n# Keeps its entry copy (calls user code); only field reads otherwise.\nfn reader(m: Memo) -> i64:\n    helper(m.length) + m.inner.v\n\nfn two(a: Memo, n: i64, b: Memo) -> i64:\n    relay(a)\n    relay(b)\n    n\n\n# Read-only leaf: the entry copy is ELIDED, the callee reads the caller's block.\nfn leaf(m: Memo) -> i64:\n    m.length\n\n# `mut` parameter: aliases the caller's block by contract.\nfn mutp(mut m: Memo) -> i64:\n    m.length = 7\n    m.length\n\n# Stores its parameter.\nfn keep(m: Memo) -> i64:\n    STASH.push(m)\n    m.length\n\n# Binds its parameter to a local.\nfn rebind(m: Memo) -> i64:\n    val k = m\n    helper(k.length)\n\n# Hands its parameter to a `mut` (aliasing) parameter.\nfn to_mut(m: Memo) -> i64:\n    mutp(m)\n\n# Captures its parameter.\nfn capture(m: Memo) -> i64:\n    val f = \\: m.length\n    f()\n\nfn gen<T>(x: T) -> T:\n    x\n\nfn take_cell(c: Cell) -> i64:\n    helper(c.n)\n\nfn make_cell(n: i64) -> Cell:\n    Cell(n: n)\n\n# ---- callers: positives -------------------------------------------------------\n\nfn arg_sink() -> i64:\n    sink(make(1))\n\nfn arg_reader() -> i64:\n    reader(make(1))\n\nfn arg_relay_dropped() -> i64:\n    relay(make(1))\n    0\n\nfn arg_relay_bound() -> i64:\n    val r = relay(make(1))\n    r.length\n\nfn arg_local_fresh() -> i64:\n    sink(make_local(1))\n\nfn arg_two() -> i64:\n    two(make(1), 5, make(2))\n\nfn arg_in_loop() -> i64:\n    var i = 0\n    var acc = 0\n    while i < 10:\n        acc = acc + sink(make(i))\n        i = i + 1\n    acc\n\nfn arg_nested() -> i64:\n    sink(relay(make(1)))\n\n# ---- callers: negatives -------------------------------------------------------\n\nfn arg_named_local() -> i64:\n    val t = make(1)\n    val n = sink(t)\n    t.length + n\n\nfn arg_global() -> i64:\n    sink(get_global())\n\nfn arg_leaf() -> i64:\n    leaf(make(1))\n\nfn arg_mut() -> i64:\n    mutp(make(1))\n\nfn arg_keep() -> i64:\n    keep(make(1))\n\nfn arg_rebind() -> i64:\n    rebind(make(1))\n\nfn arg_to_mut() -> i64:\n    to_mut(make(1))\n\nfn arg_capture() -> i64:\n    capture(make(1))\n\nfn arg_generic() -> i64:\n    val r = gen(make(1))\n    r.length\n\nfn arg_class() -> i64:\n    take_cell(make_cell(1))\n"
+
+val ARG_TEMP_SCOPED_SOURCE = "struct Inner:\n    v: i64\n\nstruct Memo:\n    content: text\n    length: i64\n    inner: Inner\n\nfn make(n: i64) -> Memo:\n    Memo(content: \"m\", length: n, inner: Inner(v: n))\n\nfn relay(x: Memo) -> Memo:\n    x\n\nfn sink(m: Memo) -> i64:\n    relay(m)\n    0\n\nfn transient_scope_begin() -> bool:\n    true\n\nfn transient_scope_end() -> bool:\n    true\n\nfn plain() -> i64:\n    sink(make(1))\n\nfn in_transient() -> i64:\n    transient_scope_begin()\n    val n = sink(make(1))\n    transient_scope_end()\n    n\n"
+
+fn lower_source_to_mir(src: text, enabled: bool) -> MirModule:
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_returned_structs = enabled
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.lower_module(hir)
+
+var _ARG_TEMP_MIR: MirModule? = nil
+var _ARG_TEMP_SCOPED_MIR: MirModule? = nil
+
+fn arg_temp_mir() -> MirModule:
+    if not _ARG_TEMP_MIR.?:
+        _ARG_TEMP_MIR = Some(lower_source_to_mir(ARG_TEMP_SOURCE, true))
+    _ARG_TEMP_MIR.unwrap()
+
+fn arg_temp_scoped_mir() -> MirModule:
+    if not _ARG_TEMP_SCOPED_MIR.?:
+        _ARG_TEMP_SCOPED_MIR = Some(lower_source_to_mir(ARG_TEMP_SCOPED_SOURCE, true))
+    _ARG_TEMP_SCOPED_MIR.unwrap()
+
+fn name_is(name: text, target: text) -> bool:
+    name == target or name.ends_with(".{target}") or name.ends_with("__{target}")
+
+fn insts_of(mir: MirModule, mir_function_name: text) -> [MirInst]:
+    """Every instruction of the named function, blocks in order; [] when missing."""
+    var out: [MirInst] = []
+    for function in mir.functions.values():
+        if name_is(function.name, mir_function_name):
+            for block in function.blocks:
+                for inst in block.instructions:
+                    out.push(inst)
+    out
+
+fn has_function(mir: MirModule, mir_function_name: text) -> bool:
+    for function in mir.functions.values():
+        if name_is(function.name, mir_function_name):
+            return true
+    false
+
+fn call_target_name(inst: MirInst) -> text:
+    match inst.kind:
+        case MirInstKind.Call(_, callee, _):
+            match callee.kind:
+                case MirOperandKind.Const(MirConstValue.Str(name), _): name
+                case _: ""
+        case _: ""
+
+fn frees_in(mir: MirModule, mir_function_name: text) -> i64:
+    """rt_free calls in the named function; -1 when the function is missing."""
+    if not has_function(mir, mir_function_name):
+        return -1
+    var count = 0
+    for inst in insts_of(mir, mir_function_name):
+        if call_target_name(inst) == "rt_free":
+            count = count + 1
+    count
+
+fn struct_aggregates_in(mir: MirModule, mir_function_name: text) -> i64:
+    var count = 0
+    for inst in insts_of(mir, mir_function_name):
+        match inst.kind:
+            case MirInstKind.Aggregate(_, kind, _):
+                match kind:
+                    case AggregateKind.Struct(_): count = count + 1
+                    case _: ()
+            case _: ()
+    count
+
+fn operand_local_id(op: MirOperand) -> i64:
+    match op.kind:
+        case MirOperandKind.Copy(l): l.id
+        case MirOperandKind.Move(l): l.id
+        case _: -1
+
+describe "fresh struct call-argument temporary free":
+    it "frees a fresh arg passed to a copying parameter":
+        val mir = arg_temp_mir()
+        # temp outer + its inline `Inner` (deep-copied by `sink`'s entry copy)
+        expect(frees_in(mir, "arg_sink")).to_equal(2)
+        expect(frees_in(mir, "arg_reader")).to_equal(2)
+        # The proof leans on the callee's entry copy.
+        expect(struct_aggregates_in(mir, "sink") >= 1).to_equal(true)
+        expect(struct_aggregates_in(mir, "reader") >= 1).to_equal(true)
+        expect(struct_aggregates_in(mir, "relay") >= 1).to_equal(true)
+
+    it "frees the temp together with the relay result":
+        val mir = arg_temp_mir()
+        # relay result (outer + inner) + the `make` temp (outer + inner)
+        expect(frees_in(mir, "arg_relay_dropped")).to_equal(4)
+        expect(frees_in(mir, "arg_relay_bound")).to_equal(4)
+
+    it "frees only the outer block when the inner is not proven private":
+        # `make_local` returns a local: fresh outer, inner not proven private.
+        expect(frees_in(arg_temp_mir(), "arg_local_fresh")).to_equal(1)
+
+    it "frees every fresh arg of one call":
+        expect(frees_in(arg_temp_mir(), "arg_two")).to_equal(4)
+
+    it "frees the temp on each loop iteration":
+        expect(frees_in(arg_temp_mir(), "arg_in_loop")).to_equal(2)
+
+    it "frees nested fresh args each":
+        # `relay(make(1))` is itself a fresh temp of `sink`: 2 for it, 2 for `make(1)`.
+        expect(frees_in(arg_temp_mir(), "arg_nested")).to_equal(4)
+
+    it "frees the temp only after the consuming call returned":
+        val insts = insts_of(arg_temp_mir(), "arg_sink")
+        var make_at = -1
+        var sink_at = -1
+        var temp_id = -1
+        var i = 0
+        while i < insts.len():
+            val name = call_target_name(insts[i])
+            if name_is(name, "make") and make_at < 0:
+                make_at = i
+                match insts[i].kind:
+                    case MirInstKind.Call(dest, _, _):
+                        if dest.?:
+                            temp_id = (dest ?? LocalId(id: -1)).id
+                    case _: ()
+            if name_is(name, "sink") and sink_at < 0:
+                sink_at = i
+            i = i + 1
+        expect(make_at >= 0).to_equal(true)
+        expect(temp_id >= 0).to_equal(true)
+        expect(make_at < sink_at).to_equal(true)
+        # The free guard bit-casts the temp register.
+        var guard_at = -1
+        i = 0
+        while i < insts.len():
+            match insts[i].kind:
+                case MirInstKind.Bitcast(_, operand, _):
+                    if operand_local_id(operand) == temp_id and guard_at < 0:
+                        guard_at = i
+                case _: ()
+            i = i + 1
+        expect(guard_at > sink_at).to_equal(true)
+
+    it "never frees a named local argument":
+        expect(frees_in(arg_temp_mir(), "arg_named_local")).to_equal(0)
+
+    it "never frees an alias argument":
+        expect(frees_in(arg_temp_mir(), "arg_global")).to_equal(0)
+
+    it "never frees for a read-only leaf callee":
+        val mir = arg_temp_mir()
+        expect(frees_in(mir, "arg_leaf")).to_equal(0)
+        # Stricter than the seed: this HIR carries no field types, so `leaf` still makes its
+        # entry copy here (the seed elides it). The twin refuses the leaf shape either way.
+        expect(struct_aggregates_in(mir, "leaf") >= 1).to_equal(true)
+
+    it "never frees for a mut parameter callee":
+        expect(frees_in(arg_temp_mir(), "arg_mut")).to_equal(0)
+
+    it "never frees for a callee that stores, binds, captures or aliases its parameter":
+        val mir = arg_temp_mir()
+        expect(frees_in(mir, "arg_keep")).to_equal(0)
+        expect(frees_in(mir, "arg_rebind")).to_equal(0)
+        expect(frees_in(mir, "arg_to_mut")).to_equal(0)
+        expect(frees_in(mir, "arg_capture")).to_equal(0)
+
+    it "never frees for a generic callee":
+        expect(frees_in(arg_temp_mir(), "arg_generic")).to_equal(0)
+
+    it "leaves a class argument untouched":
+        expect(frees_in(arg_temp_mir(), "arg_class")).to_equal(0)
+
+    it "frees nothing in a caller with transient-scope control":
+        val mir = arg_temp_scoped_mir()
+        expect(frees_in(mir, "plain")).to_equal(2)
+        expect(frees_in(mir, "in_transient")).to_equal(0)
