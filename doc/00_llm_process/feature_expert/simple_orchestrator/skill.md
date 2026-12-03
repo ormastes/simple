@@ -55,8 +55,10 @@ and churn (`SIMPLEORCH_CHURN_N`). Traps:
 - `pipeline_runner.spl` never calls `recover`.
 - A failed journal save names its step (2026-12-03):
   `LinuxOciRuntimeProviderV1.last_journal_failure_v1()` returns
-  `lock-unavailable`, `reread-rejected`, `stage-write-failed`, `publish-failed`,
-  `write-failed`, `dir-fsync-failed`, or a pre-write rejection.
+  `lock-unavailable`, `reread-rejected`, `stage-write-failed`,
+  `publish-target-exists`, `publish-failed`, `write-failed`, `dir-fsync-failed`,
+  `binding-remember-failed`, or a pre-write rejection. It holds the last save
+  only: an op that saves nothing (recover) leaves the previous value in place.
   `intent-journal-update-failed` carries it as a `: <step>` suffix.
   `intent-journal-write-failed` stays byte-exact, because
   `pipeline_runner.spl:380` matches it. Errno is still not surfaced.

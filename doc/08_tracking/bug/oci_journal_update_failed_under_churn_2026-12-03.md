@@ -41,14 +41,14 @@ without a durable native ID. The provider then cleans it up, so nothing
 leaks, but the attempt fails. A durable runtime journal must not lose writes
 because the host is busy.
 
-## Next step
+## Next step (superseded by the investigation below)
 
 Make `_write_intent_journal` say which step failed in the reason, for example
 `intent-journal-update-failed: lock-timeout`. Then run the collector again
 under the same load:
 
 ```sh
-SIMPLEORCH_SCRIPTED_CHURN_N=10000 SIMPLEORCH_CHURN_RECEIPT_DIR=<dir> \
+SIMPLE_TIMEOUT_SECONDS=0 SIMPLEORCH_SCRIPTED_CHURN_N=10000 SIMPLEORCH_CHURN_RECEIPT_DIR=<dir> \
   systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=0 \
   bin/simple run test/02_integration/lib/container/oci_scripted_churn_collector_spec.spl
 ```
@@ -197,9 +197,11 @@ latency is in µs.
 | fix2 | 27.7 | 0 | 177679 | 392206 | 271316 | 17:54 |
 | base2 | 11.5 | 0 | 172283 | 221383 | 291680 | 15:39 |
 
-The change adds no I/O and returns a text value instead of a bool. The
-spread in latency follows host load, which ranged from 11 to 28, and not
-the side. Peak RSS did not regress. Neither side failed. The original run
+CPU user time was 1235 s and 1005 s on the fix (mean 1120 s) against
+1403 s and 857 s on the base (mean 1130 s), so on average the two sides cost
+the same. The change adds no I/O and returns a text value instead of a
+bool. The latency spread, including the fix2 against base2 p95 gap, follows
+host load (start load ranged from 11 to 28), not the side. Peak RSS did not regress. Neither side failed. The original run
 passed 4,228 attempts before its burst, so 0 failures over 2,000 attempts
 is a no-regression result and not proof of a fix.
 
