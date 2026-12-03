@@ -179,7 +179,10 @@ line on both seeds. Driver tests `interpreter_jit` (119), `jit_use_lazy_tests`
 `native_untyped_packed_index_parity` 5 of 6, the two failures reproduced with
 the unmodified seed binary (`array_dot_from_iter` unresolved under strict JIT;
 `compile --native` refusing `inflate_bounded: [TryOperator]`). No bootstrap
-was run, and the 237 integration tests under `compiler/tests` were not run.
+was run. Of the 237 integration test files under `compiler/tests`, 12 of the
+72 `*jit*` files were run: 11 pass, and `erased_scalar_boundary_jit` fails 1
+of 3 (`erased_ints_reach_typed_i64_params_untagged`, exit 3 on the unmodified
+seed binary as well). The other 225 files were not run.
 
 ### Performance
 
