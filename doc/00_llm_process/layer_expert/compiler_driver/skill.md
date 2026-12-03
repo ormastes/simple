@@ -384,6 +384,29 @@ age-based. Do not reintroduce `file_lock` in `src/app/compiler_entrypoint/`,
   two registers later). The cause of that spread is not established; the
   numbers and the gdb recipe for dumping JIT code (`kill -INT` the run,
   `frame 1`, `x/90i $pc-100`) are in the bug record.
+- The JIT lane is marked by a flag the backend sets
+  (`CodegenBackend::jit_runtime_errors` -> `InstrContext::jit_runtime_errors`,
+  set in `JitCompiler`), never by the module's type name. A module of 64 or
+  more functions is translated on workers through `XlateModule`, which is not
+  a `JITModule`: a type-name test left their code without the checks (an
+  out-of-bounds read printed 0 and exited 0). A new JIT-only lowering needs a
+  parity case with 64+ functions.
+- `for x in xs` on the JIT yields the elements `xs` held at loop entry, like
+  the interpreter. The loop walks a private `rt_array_copy` only when its body
+  may change the iterated place through its name (`stmts_may_change_place`:
+  a mutating method, an index or plain assignment, an argument, a capture);
+  the copy is freed at the loop exit and on `return`. Reads (`xs[i]`,
+  `xs.len()`, a nested `for y in xs`) keep the in-place walk at no cost.
+  Measured: 0% on loops that do not change their array; a loop that does pays
+  about 100 ns per loop entry plus one copy (+10% on a 4M-element walk). Not
+  seen: a change through another name (a callee given the owning object). AOT
+  lowering keeps the in-place walk (it has no release for the copy); the
+  pure-Simple compiler reports the shape as E1048.
+- `t[i]` on a tuple with a runtime index lowers to `rt_index_get` (negative
+  counts from the end; outside the tuple is the interpreter's error on a JIT
+  run). Only a literal index inside the static arity keeps `rt_tuple_get`,
+  which answers nil past the end and is still what `.get(i)` and tuple
+  patterns use.
 - A parity test for a JIT behaviour must set `SIMPLE_JIT_STRICT=1
   SIMPLE_JIT_STRICT_ALL=1`: otherwise a JIT compile error demotes the module
   to the interpreter and the comparison passes vacuously.
