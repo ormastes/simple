@@ -782,7 +782,7 @@ met while wiring it:
 
 - **Vulkan `present()` is a readback** (host-cache refresh) that
   `vulkan_readback_count()` does not count. Assert a device-only hop with both
-  `vulkan_readback_count()` and `vulkan_present_host_refresh_count()` at rest,
+  `vulkan_readback_count()` and `vulkan_host_mirror_refresh_count()` at rest,
   and include a control that moves them.
 - The public composition owner entry always presents and reads back; the
   device hop uses

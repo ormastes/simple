@@ -86,7 +86,7 @@ Spec `test/05_perf/gui/gui_content_ondevice_present_hop_spec.spl`.
 | check | result |
 |---|---|
 | readbacks on the hop (`vulkan_readback_count`), 6 frames | 0 |
-| present host refreshes on the hop (`vulkan_present_host_refresh_count`) | 0 |
+| other device->host copies on the hop: `present()`, CPU-fallback sync, text fallback, font-lane downloads (`vulkan_host_mirror_refresh_count`) | 0 |
 | same counters on today's pixel hop, same engines, 6 frames (control) | 6 |
 | consumer on-demand readback vs software round trip | 0 px |
 | producer on-demand readback vs software content frame | 0 px |
@@ -101,7 +101,7 @@ finalize), not the hop alone as in the table above it.
 Software fallback: `render_selected` for `cpu`, `auto` and `software`, and the
 one-shot software producer, at 1280x800 and 640x480 with the checkbox on and
 off, print the same frame checksum and the same FNV-1a over all pixels on
-`5f2c3575639` and on this change (15 lines compared, identical).
+`5f2c3575639` and on this change (16 lines compared, identical).
 
 An engine re-creation (resize) grows array capacity by about 59 MB on both
 hops; filed as
