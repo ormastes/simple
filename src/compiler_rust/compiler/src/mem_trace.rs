@@ -453,6 +453,28 @@ mod cross_thread_free_tests {
     const BLOCKS: usize = 64 * 1024;
     const BLOCK: usize = 4096; // 256 MiB of small blocks, the AST shape
 
+    /// The vendored build (`vendor/libmimalloc-sys/build.rs`) turns mimalloc's
+    /// Linux default `allow_large_os_pages=2` off. With 2, the 1 GiB arena is
+    /// madvised MADV_HUGEPAGE and a hello-world start pays transparent huge
+    /// page faults: `simple x.smf` measured 43.6 ms CPU (P50, loaded host)
+    /// against 9.9 ms with 0 on 2026-12-03. A vendor refresh that drops the
+    /// define turns this red.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mimalloc_does_not_request_huge_pages_by_default() {
+        extern "C" {
+            fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
+        }
+        const MI_OPTION_ALLOW_LARGE_OS_PAGES: std::ffi::c_int = 6;
+        if std::env::var_os("MIMALLOC_ALLOW_LARGE_OS_PAGES").is_some()
+            || std::env::var_os("MIMALLOC_LARGE_OS_PAGES").is_some()
+        {
+            return; // an explicit run-time choice overrides the default
+        }
+        // SAFETY: reads one integer option; no pointers.
+        assert_eq!(unsafe { mi_option_get(MI_OPTION_ALLOW_LARGE_OS_PAGES) }, 0);
+    }
+
     /// Replays the native-build shape: many small blocks allocated on pool
     /// threads and all freed on the caller. The bound is that
     /// `release_thread_heap` on every pool thread plus the caller hands at

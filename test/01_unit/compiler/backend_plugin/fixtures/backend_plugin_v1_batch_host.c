@@ -41,7 +41,7 @@ int main(int argc,char**argv){
  }
 #endif
  int64_t batch=spl_backend_plugin_batch_open_v1((int64_t)(uintptr_t)&path,(int64_t)(uintptr_t)&req);
- if(argc==3&&strcmp(argv[2],"compile-fail")!=0){if(batch!=-100)return 19;puts("PASS rejected malformed batch request");return 0;}
+ if(argc==3&&strcmp(argv[2],"compile-fail")!=0&&strcmp(argv[2],"finalize-fail")!=0){if(batch!=-100)return 19;puts("PASS rejected malformed batch request");return 0;}
  if(batch<=0)return 3;
  if(argc==3&&strcmp(argv[2],"compile-fail")==0){
   if(envelope_status(spl_backend_plugin_batch_compile_v1(batch,(int64_t)(uintptr_t)&module))!=32)return 8;

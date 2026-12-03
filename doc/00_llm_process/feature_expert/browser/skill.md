@@ -753,8 +753,46 @@ before the arguments (`o.m((o = p, 0))` must call the old `o.m`). #13720 made
 that gate, but `_bc_expr_pure` rejected object and array literals, so
 `JSON.stringify({ a: 1 })` fell to the register path and returned undefined.
 `_bc_expr_pure` now accepts arrays and plain `key: value` object literals of pure
-elements (not spread, computed keys, accessors, `__proto__`). Open, engine-level:
-a register-held builtin namespace receiver loses its native dispatch, so
-`JSON.stringify(g())` (impure argument) still returns undefined on the bytecode
-tier; the walker is right. The seed `f43f68c218e` lacks `rt_jit_sandbox_create`, so
+elements (not spread, computed keys, accessors, `__proto__`). The seed `f43f68c218e` lacks `rt_jit_sandbox_create`, so
 5 other cases of `js_bytecode_tier_spec` fail there for that reason alone.
+
+## 2026-12-03 — script pump: cross-engine deadline order (TODO 799)
+
+`advance_time` steps by `_next_timer_step_ms()` (min over JS and Simple timers),
+but a catch-up turn after the 256-step cap starts with `monotonic_time_ms`
+already at the jump target, so the old drain at "now" ran every JS timer before
+every Simple timer. Each step now drains with a bound: `drain_due_timers_until(step_ms,
+now)` (JS) and `tick_until(step_us + 999, now_us)` -> `ScriptEventLoop.drain_expired_until`
+(Simple) fire only timers due at the step deadline; intervals still reschedule from
+`now`, so the interval backlog collapses to one fire (WEB-PUMP-005). Ties at one
+step keep JS-then-Simple (WEB-PUMP-001/009). Cross-engine registration order is not
+tracked, so equal deadlines are engine-ordered, not registration-ordered. Test
+observable: engines do not see each other's live title writes before a sync, so
+use absolute `document.title = 'J'` vs Simple `title "S"` and check who ran last.
+
+## 2026-12-03 — FIXED: register-held builtin namespace receivers
+
+Was open after #13834: `JSON.stringify(g())`, `Object.keys(g())` (impure
+argument) returned undefined on the bytecode tier, because `CALLM` with a
+register receiver calls `eval_call(Member(Literal(recv)))` and the `JSON` /
+`Object` branches of `eval_call` match the receiver's identifier NAME. The fix
+makes the namespace values dispatch themselves, so the `pure_args` guard and
+receiver-before-arguments order are untouched:
+- `Math` / `JSON` are namespace objects built by `_js_builtin_namespace`
+  (interpreter_object.spl), used by `setup_globals` and created on first read
+  in a bare interpreter (they read undefined before). JSON's `parse` /
+  `stringify` are `NATIVE_STATIC_METHOD` stubs that re-enter the call-site
+  implementation; the old natives -30 / -31 (no parse handler, stringify was
+  `js_to_string`, giving `[object Object]`) are no longer installed.
+- `_member_call_fallback` runs a call-site static (`_is_call_site_static`) on a
+  held constructor value (`var O = Object; O.keys(x)`) through
+  `_invoke_static_method`, as the `Object.keys` value stub already did. The
+  held-constructor set (`_builtin_ctor_name`) also covers `Symbol`,
+  `ArrayBuffer`, `Uint8Array`, so `Symbol.for`, `ArrayBuffer.isView`,
+  `Uint8Array.from`/`of` dispatch from a register too.
+- #13875's `literal_receiver` warn-only path in `_eval_call_resolved` (a
+  workaround for this bug) is removed: every non-function call throws
+  TypeError on both tiers (`var o = {}; o.nope()`).
+Aliases (`var J = JSON; J.stringify(..)`) now work on both tiers too. Pinned by
+`js_bytecode_tier_spec` "dispatches builtin namespace methods through a
+register-held receiver" (bare and `setup_globals` harnesses).

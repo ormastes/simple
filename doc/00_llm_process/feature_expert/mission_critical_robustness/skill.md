@@ -288,7 +288,8 @@ failed bucket; with the single-spec fix ablated a crash degrades from
   `90.tools/lint/_LintMain/*`: on the seed it costs +7 s per lint run (a
   top-level `use lazy` defers on the seed interpreter lane since 2026-11-29 --
   `doc/08_tracking/bug/seed_use_lazy_loads_eagerly_2026-11-29.md` -- but is
-  still loaded eagerly on the JIT lane), and a function-local `use`
+  loaded eagerly on the JIT lane whenever its importer names a name it
+  binds), and a function-local `use`
   loses `impl` methods (`method index_module_callable not found on SymbolTable`).
 - HIR cannot tell a written `Any` from the fallback one (both
   `HirTypeKind.Any`; unresolved imported type names are `Error`, not `Any`),

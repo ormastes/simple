@@ -1,0 +1,51 @@
+# Behaviour of the owned-reply lift used by the command dispatcher.
+# A validation reply carries no owner, so lifting it must keep exit_code and
+# output byte-identical and leave every owner field empty.
+use app.orchestrator.validation.{OrchestratorValidationReplyV1, orchestrator_validate_command_v1}
+use app.orchestrator.owned_reply_v1.{OrchestratorOwnedReplyV1, orchestrator_owned_reply_v1, orchestrator_owned_host_identity_reply_v1}
+use app.orchestrator.host_identity_reply_v1.HostIdentityReplyV1
+use app.orchestrator.host_identity_command_v1.{host_identity_failure_v1, host_identity_command_v1}
+use app.orchestrator.command.orchestrator_command_v1
+use app.orchestrator.reply_cleanup_v2.orchestrator_reply_cleanup_v2
+
+fn owned_reply_has_owner_v1(reply: OrchestratorOwnedReplyV1) -> bool:
+    (reply.journal_cleanup.is_some() or reply.cleanup_state.is_some() or reply.host_journal_cleanup.is_some() or
+        reply.host_cleanup_state.is_some() or reply.service_cleanup.is_some() or
+        reply.primary_service_recovery.is_some() or reply.transport_cleanup.is_some() or
+        reply.transport_store_cleanup.is_some() or reply.transport_exit_unconfirmed or
+        reply.host_identity_cleanup.is_some() or reply.host_auth_setup_cleanup.is_some() or
+        reply.controller_root_cleanup.is_some() or reply.controller_dispatch_cleanup.is_some())
+
+describe "owned reply lift":
+    it "keeps a validation reply's exit code and output and adds no owner":
+        val reply = OrchestratorValidationReplyV1(exit_code: 2, output: "usage\n")
+        val owned = orchestrator_owned_reply_v1(reply)
+        expect(owned.exit_code).to_equal(2)
+        expect(owned.output).to_equal("usage\n")
+        expect(owned_reply_has_owner_v1(owned)).to_equal(false)
+
+    it "keeps a host identity reply and its absent store owner":
+        val reply: HostIdentityReplyV1 = host_identity_failure_v1("host-identity-operation-unknown", 2)
+        val owned = orchestrator_owned_host_identity_reply_v1(reply)
+        expect(owned.exit_code).to_equal(2)
+        expect(owned.output).to_equal(reply.output)
+        expect(owned.host_identity_cleanup.is_none()).to_equal(true)
+        expect(owned_reply_has_owner_v1(owned)).to_equal(false)
+
+    it "dispatches light commands through the lift with the same reply":
+        val direct = orchestrator_validate_command_v1(["validate"])
+        val dispatched = orchestrator_command_v1(["validate"])
+        expect(dispatched.exit_code).to_equal(direct.exit_code)
+        expect(dispatched.output).to_equal(direct.output)
+        expect(owned_reply_has_owner_v1(dispatched)).to_equal(false)
+        val identity = orchestrator_command_v1(["key-send"])
+        val identity_direct = host_identity_command_v1(["key-send"])
+        expect(identity.exit_code).to_equal(identity_direct.exit_code)
+        expect(identity.output).to_equal(identity_direct.output)
+
+    it "finalizes an owner-free reply unchanged":
+        val owned = orchestrator_owned_reply_v1(OrchestratorValidationReplyV1(exit_code: 0, output: "ok\n"))
+        val cleaned = orchestrator_reply_cleanup_v2(owned)
+        expect(cleaned.exit_code).to_equal(0)
+        expect(cleaned.output).to_equal("ok\n")
+        expect(owned_reply_has_owner_v1(cleaned)).to_equal(false)

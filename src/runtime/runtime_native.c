@@ -1854,19 +1854,35 @@ static int rt_core_register_scoped_immortal(void* ptr, uint32_t* object_scope_id
     return 0;
 }
 
-static int rt_core_register_string(RtCoreString* s) {
-    if (!s) return 0;
+#ifdef RT_STRING_CONCAT_TESTING
+static int rt_concat_test_fault_v1;
+#endif
+
+/* NULL denotes success. Keep the failed ownership operation for callers that
+ * report a panic, including when the host cannot allocate more metadata. */
+static const char* rt_core_string_registration_error(RtCoreString* s) {
+    if (!s) return "text concat: missing string";
     const uint32_t owner_scope = rt_core_transient_scope_for_new_object();
     if (owner_scope != 0) {
         const uint32_t flags = owner_scope == rt_core_session_heap_live_id
             ? RT_CORE_STRING_FLAG_TRANSIENT | RT_CORE_STRING_FLAG_SESSION
             : RT_CORE_STRING_FLAG_TRANSIENT;
         s->reserved |= flags;
-        if (!rt_core_track_transient_immortal(s)) {
+        if (
+#ifdef RT_STRING_CONCAT_TESTING
+            rt_concat_test_fault_v1 == 5 ||
+#endif
+            !rt_core_track_transient_immortal(s)) {
             s->reserved &= ~flags;
-            return 0;
+            return owner_scope == rt_core_session_heap_live_id
+                ? "text concat: registration failed (session object list)"
+                : "text concat: registration failed (transient object list)";
         }
-        if (rt_core_register_immortal_ptr(s)) return 1;
+        if (
+#ifdef RT_STRING_CONCAT_TESTING
+            rt_concat_test_fault_v1 != 2 &&
+#endif
+            rt_core_register_immortal_ptr(s)) return NULL;
         if (rt_core_transient_heap_scope_object_len > 0 &&
             rt_core_transient_heap_scope_objects[rt_core_transient_heap_scope_object_len - 1] == s) {
             rt_core_transient_heap_scope_object_len--;
@@ -1876,9 +1892,18 @@ static int rt_core_register_string(RtCoreString* s) {
             rt_core_session_heap_object_len--;
         }
         s->reserved &= ~flags;
-        return 0;
+        return "text concat: registration failed (immortal pointer registry)";
     }
-    return rt_core_register_immortal_ptr(s);
+#ifdef RT_STRING_CONCAT_TESTING
+    if (rt_concat_test_fault_v1 == 2)
+        return "text concat: registration failed (immortal pointer registry)";
+#endif
+    return rt_core_register_immortal_ptr(s) ? NULL
+        : "text concat: registration failed (immortal pointer registry)";
+}
+
+static int rt_core_register_string(RtCoreString* s) {
+    return rt_core_string_registration_error(s) == NULL;
 }
 
 static int rt_core_register_persistent_string(RtCoreString* s) {
@@ -5697,9 +5722,6 @@ int64_t rt_string_char_at(int64_t string, int64_t index) {
 
 /* One checked allocation owner for infallible tagged text concatenation.
  * Fault injection is compiled only into the focused native selfcheck. */
-#ifdef RT_STRING_CONCAT_TESTING
-static int rt_concat_test_fault_v1;
-#endif
 static int64_t rt_core_concat_bytes_v1(const uint8_t* left, uint64_t left_len,
                                       const uint8_t* right, uint64_t right_len) {
     if (left_len > UINT64_MAX - right_len)
@@ -5720,17 +5742,10 @@ static int64_t rt_core_concat_bytes_v1(const uint8_t* left, uint64_t left_len,
     if (left_len) memcpy(out->data, left, (size_t)left_len);
     if (right_len) memcpy(out->data + (size_t)left_len, right, (size_t)right_len);
     out->data[(size_t)length] = '\0';
-    int registered;
-#ifdef RT_STRING_CONCAT_TESTING
-    if (rt_concat_test_fault_v1 == 2) {
-        rt_concat_test_fault_v1 = 0;
-        registered = 0;
-    } else
-#endif
-    registered = rt_core_register_string(out);
-    if (!registered) {
+    const char* registration_error = rt_core_string_registration_error(out);
+    if (registration_error) {
         free(out);
-        spl_panic("text concat: registration failed");
+        spl_panic(registration_error);
     }
     return (int64_t)(((uint64_t)(uintptr_t)out) | RT_VALUE_TAG_HEAP);
 }

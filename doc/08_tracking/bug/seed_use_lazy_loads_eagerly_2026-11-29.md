@@ -7,7 +7,7 @@
   interpreter `use` handling (`interpreter_eval.rs`,
   `interpreter_module/module_evaluator/evaluation_helpers.rs`)
 - **Status:** fixed on the interpreter lane (branch
-  `work/seed-use-lazy-defer-20261129`). JIT lane is still open, see below.
+  `work/seed-use-lazy-defer-20261129`). JIT lane: unnamed imports deferred (2026-12-03), see below.
 
 ## Symptom
 
@@ -214,25 +214,65 @@ sets each item's span, so the error reads `lm_broken.spl:3:5`, like eager.
 
 ## Still open
 
-- **JIT (default) lane (deferred 2026-12-02 after cross-crate audit).** It still loads `use lazy` eagerly, as
-  `doc/00_llm_process/layer_expert/app/skill.md` documents ("the JIT lane
-  flattens the whole import closure before codegen, so `use lazy` is loaded
-  eagerly"). Deferring there would turn every function that touches a lazy
-  name into a codegen failure (`GlobalLoad: unresolved identifier`), followed
-  by an interpreter fallback.
-  - Audited 2026-12-02 at `2c3f0bfb480`: verified that swapping `load_module_with_imports` /
-    `load_module_with_imports_for_target` (`pipeline/execution.rs:121,412,569,765,1048`,
-    `exec_core.rs:1244`) to `load_module_with_imports_deferring_lazy` cannot work locally
-    and requires a 4-layer cross-crate architecture change:
-    1. HIR `Lowerer` (`hir/lower/module_lowering/module_pass.rs:2348,2371,2920,2937`) unconditionally calls `load_imported_types` (`import_loader.rs:1419,1434`) across the transitive closure; skipping `is_lazy` breaks struct/enum/const/namespace type resolution.
-    2. MIR & `apply_hybrid_transform` (`exec_core.rs:1461-1494`) only rewrite `extern_fn_names` and lack demand-load hooks for `GlobalLoad`, `StructInit`, `FieldGet`/`FieldSet`, `EnumUnit`, or `MethodCallStatic`.
-    3. Cranelift `JitCompiler::compile_module` (`codegen/jit.rs:200-405`) is single-shot static-link (`finalize_definitions()` before `execute`), demoting unresolved imports to whole-module `run_file_interpreted_with_args`.
-    4. `run_file_jit_inner` does not initialize `init_interpreter_state`, and `interp_call_handler` (`interpreter_sffi.rs:605-821`) has no `force_lazy_import_*` integration and separate globals/object layouts.
-  - The zero-cost policy-off path therefore holds only where the compiler runs
-    interpreted (`SIMPLE_EXECUTION_MODE=interpret`, the interpreter-preferred
-    entries such as lint/fix/fmt, and specs).
-  - The default `simple run` lane needs either a coordinated multi-layer JIT deferral design or
-    for the policy chain to live behind a separate entry.
+- **JIT (default) lane: deferral of unnamed imports (2026-12-03,
+  `work/use-lazy-jit-lane-20261203`).** The 2026-12-02 audit stands for
+  *runtime* deferral: the JIT is single-shot static-link with no first-use
+  hook. What the JIT lane does now, at the flattener's defer site:
+  1. `run_file_jit_inner` loads with
+     `load_module_with_imports_deferring_unnamed_lazy`. A `use lazy` whose
+     importer's text names a name it binds outside its `use` lines (any word
+     match, comment and string included; a glob always counts) is loaded in
+     place, so the AST, order and cost are those of the eager load. One its
+     importer never names is left unloaded and its bound names are logged,
+     nested modules included (a nested bare `UseStmt` does not survive
+     flattening). Its top-level initializers do not run, matching the
+     interpreter lane (base JIT printed a deferred module's `val` initializer;
+     the interpreter never did).
+  2. Guard, in the AST prune that already runs
+     (`mir::retain_reachable_ast_functions_naming`, one scan): if a kept item
+     other than a `use` statement names a logged name (another module calls it
+     without importing it), or there is no `main`, or `SIMPLE_JIT_AST_PRUNE=0`,
+     the closure is reloaded with `load_module_with_imports_reusing_parses`.
+     That is the plain eager load, except that a module the first pass parsed
+     takes its parse from the cross-lane cache (no second parse, no repeated
+     parser hints).
+  3. Otherwise the entry's bare `use lazy` statements are dropped before HIR
+     (pass 0.5b would parse their targets).
+  Remaining limits:
+  - An import its importer names is loaded at startup even when only an
+    unreachable function or a never-taken branch uses it (a runtime-gated
+    policy call is such a case). It stays zero-cost there only on interpreted
+    lanes. A reachability-based variant that also deferred names used only in
+    functions `main` cannot reach was measured and rejected: it reloads the
+    closure whenever the import is needed, +16% CPU on a large closure.
+  - HIR import loading still reads a NESTED module's lazy target for signature
+    types (best effort, failures ignored, as before). It is not flattened,
+    lowered or compiled.
+  Evidence (Windows, `SIMPLE_EXECUTION_MODE=jit`, peak working set / CPU,
+  3 runs each, base = seed built from `48c233b9502`, new = this branch;
+  `measure.ps1`):
+
+  | probe | base | new |
+  |---|---|---|
+  | no import | 14.0-17.4 MB / 62-125 ms | 17.9-20.2 MB / 62-94 ms |
+  | `test/fixtures/compiler/use_lazy/jit_unused_lazy_probe.spl` | 233-243 MB / 2.05-2.11 s | **18-21 MB / 94-109 ms** |
+  | `.../jit_nested_lazy_probe.spl` (rc 5) | 234-236 MB / 2.11-2.20 s | **70-84 MB / 0.61-0.64 s** |
+  | eager `use` of the same module | 232-244 MB / 2.06-2.20 s | 232-244 MB / 2.06-2.14 s |
+  | lazy, named in a never-taken branch | 232-244 MB / 1.95-2.16 s | 232-242 MB / 2.05-2.14 s |
+  | large eager closure + named small lazy | 232-242 MB / 2.05-2.14 s | 232 MB / 2.06-2.11 s |
+  | large eager closure + unnamed small lazy | 232-244 MB / 2.08-2.14 s | 232-242 MB / 2.02-2.19 s |
+
+  The nested probe keeps ~50-65 MB over no import: HIR reading the lazy
+  target for signature types. `SIMPLE_NATIVE_BUILD_RUST_TRACE=1` counts are
+  identical to base when the import is loaded in place (8577 items / 7466
+  kept / 2320 lowered / 110 reachable) and drop only the small module's items
+  when it is deferred. The interpreter-lane guard `p7_mir_off.spl` is
+  unchanged: `mir_hash=483848787` on all 6 runs, CPU 34.5-35.7 s base vs
+  35.3-37.2 s new. Tests: `driver/tests/jit_use_lazy_tests.rs` (5; the two
+  deferral tests fail on base with `module load error: parse ...
+  lazy_broken.spl`), `pipeline::module_loader` (3 new) and
+  `mir::ast_reachability::naming_counts_only_kept_items`;
+  `interpreter_use_lazy_tests.rs` 24/24 unchanged.
 - **Trigger limits.**
   - A frame-local definition with the same name wins.
   - The hooks cover calls, identifier reads, method receivers and assignment

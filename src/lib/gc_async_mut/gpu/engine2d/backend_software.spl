@@ -375,6 +375,13 @@ class SoftwareBackend:
     # non-scalar lookup count for it; see sw_fill_rect_rows.
     _fill_memo_span: [u32]
     _fill_memo_lookups: i64
+    # True only while `buf` is the array `init_with_initial_color` allocated
+    # and no caller has been handed that array. `release_private_framebuffer`
+    # frees `buf` only then. `buf` is a public field: a holder that stores an
+    # array of its own into it without going through init must leave this
+    # false (the default), and one that hands `buf` out calls
+    # `lend_framebuffer`.
+    buf_private: bool
 
     static fn create() -> SoftwareBackend:
         """Create an uninitialized software backend."""
@@ -401,7 +408,8 @@ class SoftwareBackend:
             kernel_table_ready: false,
             simd_batch_hits: 0,
             _fill_memo_span: [],
-            _fill_memo_lookups: 0
+            _fill_memo_lookups: 0,
+            buf_private: false
         )
 
     static fn create_cpu_simd() -> SoftwareBackend:
@@ -427,6 +435,8 @@ impl RenderBackend for SoftwareBackend:
         # interpreter lane paid ~180 ms for on every 640x480 engine create
         # (interpreted_engine2d_full_res_render_slow_2026-07-02.md).
         self.buf = [initial_color; total]
+        # A fresh literal nobody else has seen: the backend is its sole holder.
+        self.buf_private = true
 
         # Initialize tile tracking
         self.tiles_x = (width + TILE_SIZE - 1) / TILE_SIZE
@@ -448,6 +458,7 @@ impl RenderBackend for SoftwareBackend:
 
     me shutdown():
         self.buf = []
+        self.buf_private = false
         self.dirty_tiles = []
         self.mirror = []
         self.mirror_valid = false
@@ -1558,6 +1569,67 @@ impl SoftwareBackend:
 # ============================================================================
 
 impl SoftwareBackend:
+
+    me lend_framebuffer() -> [u32]:
+        """The framebuffer array itself, for a caller that reads it in place.
+
+        From here on the backend is no longer provably the only holder, so
+        `release_private_framebuffer` leaves the array alone for the rest of
+        this surface's life (until the next init).
+        """
+        self.buf_private = false
+        self.buf
+
+    me release_private_framebuffer() -> bool:
+        """Free the framebuffer now, when this backend is its only holder.
+        True when it was freed (never on the interpreter, which owns arrays
+        by value: nothing changes there).
+
+        The seed JIT never frees it (todo 611): `shutdown()` detaches `buf`
+        before the owner dies, and the owner is reached through a trait-typed
+        field. Call this just before `shutdown()`, and only from an owner that
+        never let the backend object escape: `Engine2D.shutdown` for its
+        software lane, and `CpuBackend.shutdown` for its private surface.
+        Plain `shutdown()` does not call it, because other holders of a
+        `SoftwareBackend` (the GPU backends' CPU mirrors, the Vulkan font
+        oracle, the poisoned-Vulkan fallback, apps) store arrays of their own
+        into the public `buf` field.
+
+        Sole-holder proof, for those two owners:
+        - `buf_private` is true only for the array `init_with_initial_color`
+          allocated as a fresh literal;
+        - inside this class `buf` is only passed to callees that read or
+          write it for the duration of the call, or moved to a local and put
+          back in the same method. No method returns it or stores it in
+          another field: `read_pixels*` return fresh copies and
+          `read_pixels_damaged` returns `mirror`, a separate array;
+        - the one caller that takes the array itself goes through
+          `lend_framebuffer`, which clears the flag.
+        `mirror` is never freed here: it only exists once
+        `read_pixels_damaged` has returned it, so a caller may still hold it.
+
+        Exactly once: the flag is cleared before the free and `buf` is
+        detached right after it, so a second call, a later `shutdown()`, or a
+        call through another field naming this same backend finds nothing to
+        free. The field is passed straight to the release: on the seed JIT a
+        field read into a local can be a copy, and freeing the copy would
+        leave the surface allocated.
+        The caller stores this backend back into every field that names it
+        when the answer is true: on a lane where unwrapping an `Option` field
+        or reading an object field yields a detached copy (the interpreter
+        does, engine_software_lane_contract_spec.spl), the original would
+        otherwise keep the freed array and its flag.
+        Not for use inside an open transient scope (see
+        `heap_release_sole_u32_array`): the render and window-host paths open
+        none; the compiler driver and the MCP/LSP servers do.
+        """
+        if not self.buf_private or self.buf.len() == 0 or heap_arrays_owned_by_value():
+            return false
+        self.buf_private = false
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(self.buf)
+        self.buf = []
+        true
 
     # GPU-dict pilot (design doc/05_design/ui/rendering/cpu_gpu_dual_algorithm_design.md
     # §3/§4): the CPU-lane oracle for `indexed_fill`. `idx` is a row-major w*h

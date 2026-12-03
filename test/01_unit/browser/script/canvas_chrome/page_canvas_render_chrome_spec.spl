@@ -1,0 +1,113 @@
+# A page <canvas> drawn by page script reaches the frame (fillRect, arc,
+# linear gradient), byte-identical on cpu_simd and Vulkan, and close to
+# Chrome 159's CPU raster at device scale 4.
+# Page:    test/01_unit/browser/script/canvas_chrome/page_canvas_probe.html
+#          (canvas 100x60 at css (12,10); Simple viewport 160x100 css).
+# Fixture: page_canvas_probe.chrome159_dpr4.png = Chrome 159 --headless=new
+#          --disable-gpu --force-device-scale-factor=4 --window-size=400,500,
+#          cropped to the 640x400 device px Simple renders.
+# `simple test` passes with no env on this host (nvidia ICD found by default).
+# Under `simple run` the session JS runtime needs SIMPLE_EXECUTION_MODE=interpret
+# (seed f43f68c218e); see skill.md "2026-12-03 page canvas".
+# Design: doc/05_design/ui/web/page_canvas_image_channel.md.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+use std.common.image.png_decode.{decode_png_to_argb}
+use std.gc_async_mut.gpu.browser_engine.script.page_canvas_bridge.{
+    page_canvas_run_scripts, simple_web_page_canvas_render_at_device_scale
+}
+
+val PAGE: text = "test/01_unit/browser/script/canvas_chrome/page_canvas_probe.html"
+val CHROME: text = "test/01_unit/browser/script/canvas_chrome/page_canvas_probe.chrome159_dpr4.png"
+val CSS_W: i32 = 160
+val CSS_H: i32 = 100
+val K: i32 = 4
+# Measured 2026-12-03 (interim seed f43f68c218e): see skill.md
+# "2026-12-03 page canvas". Ceiling = measured.
+val CHROME_PX_OFF_CEILING: i32 = 1906
+
+var _cpu: [u32] = []
+var _vk: [u32] = []
+var _vk_backend: text = ""
+var _vk_source: text = ""
+
+fn cpu_frame() -> [u32]:
+    if _cpu.len() == 0:
+        val r = simple_web_page_canvas_render_at_device_scale(file_read(PAGE), CSS_W, CSS_H, K, "cpu_simd")
+        _cpu = r.readback.pixels
+    _cpu
+
+fn vk_frame() -> [u32]:
+    if _vk.len() == 0:
+        val r = simple_web_page_canvas_render_at_device_scale(file_read(PAGE), CSS_W, CSS_H, K, "vulkan")
+        _vk = r.readback.pixels
+        _vk_backend = r.resolved_backend
+        _vk_source = r.readback.source
+    _vk
+
+fn chan(p: u32, shift: i32) -> i32:
+    ((p >> shift) & 0xFFu32) as i32
+
+fn absd(a: i32, b: i32) -> i32:
+    if a > b: a - b else: b - a
+
+# Device px of the canvas box (css 12..112 x 10..70) that are not white.
+fn canvas_inked(px: [u32]) -> i32:
+    val w = CSS_W * K
+    var n = 0
+    var y = 10 * K
+    while y < 70 * K:
+        var x = 12 * K
+        while x < 112 * K:
+            if (px[y * w + x] & 0xFFFFFFu32) != 0xFFFFFFu32:
+                n = n + 1
+            x = x + 1
+        y = y + 1
+    n
+
+fn px_off(a: [u32], b: [u32], tol: i32) -> i32:
+    var n = 0
+    var i = 0
+    while i < a.len():
+        val p = a[i]
+        val q = b[i]
+        if absd(chan(p, 16), chan(q, 16)) > tol or absd(chan(p, 8), chan(q, 8)) > tol or absd(chan(p, 0), chan(q, 0)) > tol:
+            n = n + 1
+        i = i + 1
+    n
+
+describe "page <canvas> drawn by script, device scale 4":
+    it "runs the page script and records the 2d ops":
+        val run = page_canvas_run_scripts(file_read(PAGE))
+        expect(run.error).to_equal("")
+        expect(run.opened).to_equal(true)
+        expect(run.canvases.len()).to_equal(1)
+        expect(run.canvases[0].width).to_equal(100)
+        expect(run.canvases[0].height).to_equal(60)
+        expect(run.canvases[0].ops.len()).to_be_greater_than(8)
+
+    it "paints the canvas area (not transparent)":
+        val px = cpu_frame()
+        expect(px.len()).to_equal(CSS_W * K * CSS_H * K)
+        # fillRect 40x24 + arc r14 + gradient 92x22 css px = 3608 css px of ink, x16 at k=4.
+        expect(canvas_inked(px)).to_be_greater_than(50000)
+
+    it "Vulkan == cpu_simd byte for byte":
+        val cpu = cpu_frame()
+        val vk = vk_frame()
+        print "page_canvas_vk backend={_vk_backend} source={_vk_source}"
+        expect(_vk_backend).to_equal("vulkan")
+        expect(_vk_source).to_equal("device_readback")
+        expect(vk.len()).to_equal(cpu.len())
+        expect(px_off(cpu, vk, 0)).to_equal(0)
+
+    it "px off vs Chrome 159 CPU raster at 4x stays under the measured ceiling":
+        val decoded = decode_png_to_argb(file_read_bytes(CHROME))
+        val chrome = decoded.unwrap()
+        expect(chrome.width).to_equal(CSS_W * K)
+        expect(chrome.height).to_equal(CSS_H * K)
+        val off = px_off(cpu_frame(), chrome.pixels, 8)
+        print "page_canvas_chrome_px_off={off}"
+        expect(off <= CHROME_PX_OFF_CEILING).to_equal(true)
