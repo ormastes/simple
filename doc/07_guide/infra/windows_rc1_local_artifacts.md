@@ -36,7 +36,9 @@ identities separate avoids a circular checksum dependency.
 
 Run `simple release windows-local-check` with the existing registered session
 options and `--version=1.0.0-rc.1 --attempt=N --state-digest=SHA256
---target=x86_64-pc-windows-msvc --artifact-dir=PATH`. It validates persisted
+--artifact-target=x86_64-pc-windows-msvc --artifact-dir=PATH`. Keep the registered
+session `--target` as its Git target ref (such as `main`); neither flag may be
+repeated. It validates persisted
 admission, source HEAD, profile identity and the physical artifact checksums.
 It neither builds/packages nor signs/publishes. It does not turn diagnostic
 tests or a HelloWorld result into full release qualification.

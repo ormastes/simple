@@ -19,7 +19,7 @@ Execution evidence is pending an admitted runtime.
 """
 use std.spec.*
 use std.spec.step
-use std.nogc_sync_mut.archive.zip_reader.{RetainedZipLimits, RetainedZipMember, RetainedZipMemberDigest, inspect_retained_flat_zip, verify_retained_flat_zip_payloads, bind_retained_flat_zip_members, verify_retained_zip_member_readback}
+use std.nogc_sync_mut.archive.zip_reader.{RetainedZipLimits, RetainedZipMember, RetainedZipMemberDigest, inspect_retained_flat_zip, verify_retained_flat_zip_payloads, bind_retained_flat_zip_members, verify_retained_zip_member_readback, verify_retained_zip_stage_members}
 use std.nogc_sync_mut.io.retained_file.{retained_file_open, retained_file_read_exact_at}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_remove}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
@@ -281,3 +281,32 @@ describe "Private staging member readback":
         expect(_readback(bytes, receipts[0]).unwrap()).to_equal(true)
         step("Refuse incomplete readback")
         expect(_readback([bytes[0]], receipts[0]).unwrap_err()).to_equal("ZIP_RETAINED_MEMBER_READBACK_SIZE")
+
+@when(os="windows" or os="linux"):
+describe "Approved flat staging member batch readback":
+    it "verifies all approved physical files and refuses a missing or changed member":
+        step("Bind the independently hashed archive and prepare its two binary staged files")
+        val receipts = _bind(_fixture(), ["a.bin", "b.sha"], _limits(), 199u64, "99f84d0081959e7dc537427a4921f31cfd50272788331ce93d81ca6f42a303f4").unwrap()
+        val root = secure_temp_dir(".", "retained-stage-readback-").unwrap()
+        val bytes = _fixture()
+        var first = retained_file_open(root + "/a.bin", 3u64, true).unwrap()
+        expect(first.write([bytes[35], bytes[36], bytes[37]]).unwrap()).to_equal(true)
+        expect(first.close()).to_equal(true)
+        step("Reject an incomplete batch before accepting the full inventory")
+        expect(verify_retained_zip_stage_members(root, receipts).is_err()).to_equal(true)
+        var second = retained_file_open(root + "/b.sha", 2u64, true).unwrap()
+        expect(second.write([bytes[73], bytes[74]]).unwrap()).to_equal(true)
+        expect(second.close()).to_equal(true)
+        expect(verify_retained_zip_stage_members(root, receipts).unwrap()).to_equal(true)
+        step("Reject duplicate receipt identities and same-length changed bytes")
+        expect(verify_retained_zip_stage_members(root, [receipts[0], receipts[0]]).unwrap_err()).to_equal("ZIP_RETAINED_STAGE_MEMBER_IDENTITY")
+        expect(file_remove(root + "/b.sha")).to_equal(true)
+        var changed = retained_file_open(root + "/b.sha", 2u64, true).unwrap()
+        expect(changed.write([0u8, 0u8]).unwrap()).to_equal(true)
+        expect(changed.close()).to_equal(true)
+        expect(verify_retained_zip_stage_members(root, receipts).unwrap_err()).to_equal("ZIP_RETAINED_MEMBER_READBACK_DIGEST")
+        step("Release and remove only the private test fixture")
+        expect(file_remove(root + "/a.bin")).to_equal(true)
+        expect(file_remove(root + "/b.sha")).to_equal(true)
+        expect(dir_remove(root, false)).to_equal(true)
+@end

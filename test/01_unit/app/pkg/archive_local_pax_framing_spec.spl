@@ -1,0 +1,135 @@
+# AUTHORED_UNRUN: structural local PAX wire fixture, no installation authority.
+"""
+Bounded local PAX archive framing
+
+## Overview
+
+An explicit local PAX reader binds bounded metadata to its immediate regular
+member. Strict USTAR and canonical package admission remain unchanged.
+
+## Examples
+
+Run this focused fixture with an admitted FullCLI using
+`--mode=interpreter --assert-ran`.
+
+**Requirements:** N/A
+**Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
+**Design:** doc/05_design/infra/package_stream_integrity_v1.md
+**Research:** N/A
+"""
+use std.spec.{describe, it, expect, step}
+use std.common.archive.ustar.{UstarEntryHeader, ustar_encode_header}
+use std.common.archive.ustar_stream.{UstarStreamReader, UstarStreamEvent}
+use std.common.compress.gzip.{gzip_compress}
+use app.pkg.archive.{PackageArchiveLimits}
+use app.pkg.archive_stream.{PackageArchiveStream, PackageArchiveStreamStep}
+
+# Python tarfile independently yields this x header checksum and confirms the
+# following regular header's size override; not a new canonical writer profile.
+fn _metadata_block() -> [u8]:
+    var wire = ustar_encode_header(UstarEntryHeader(path: "PaxHeader", mode: 420, size: 28)).unwrap()
+    wire[156] = 120u8
+    val checksum = "007636"
+    for index in 0..6:
+        wire[148 + index] = checksum.byte_at(index) as u8
+    val records = "19 path=bin/simple\n9 size=4\n"
+    for index in 0..records.byte_len():
+        wire.push(records.byte_at(index) as u8)
+    for index in 0..484:
+        wire.push(0u8)
+    wire
+
+fn _fixture(second_path: text = "share/next") -> [u8]:
+    var wire = _metadata_block()
+    val first = ustar_encode_header(UstarEntryHeader(path: "placeholder", mode: 420, size: 0)).unwrap()
+    for byte in first: wire.push(byte)
+    for byte in [0u8, 255u8, 128u8, 1u8]: wire.push(byte)
+    for index in 0..508: wire.push(0u8)
+    val next = ustar_encode_header(UstarEntryHeader(path: second_path, mode: 420, size: 0)).unwrap()
+    for byte in next: wire.push(byte)
+    for index in 0..1024: wire.push(0u8)
+    wire
+
+describe "Bounded local PAX archive framing":
+    it "applies the typed local record to exactly one following regular member":
+        step("Select the explicit local metadata profile and feed the archive one byte at a time")
+        val wire = _fixture()
+        var reader = UstarStreamReader.create_with_local_pax(3584, 2, 4, 1, 28).unwrap()
+        var paths: [text] = []
+        var sizes: [i64] = []
+        var payload: [u8] = []
+        var ends = 0
+        for byte in wire:
+            val events = reader.feed([byte]).unwrap()
+            for event in events:
+                match event:
+                    case UstarStreamEvent.Start(header):
+                        paths.push(header.path)
+                        sizes.push(header.size)
+                    case UstarStreamEvent.Data(data):
+                        for member_byte in data: payload.push(member_byte)
+                    case UstarStreamEvent.End: ends = ends + 1
+        step("Complete the stream and observe only the two selected regular files")
+        expect(reader.finish().is_ok()).to_be(true)
+        expect(reader.files).to_equal(2)
+        expect(paths).to_equal(["bin/simple", "share/next"])
+        expect(sizes).to_equal([4, 0])
+        expect(payload).to_equal([0u8, 255u8, 128u8, 1u8])
+        expect(ends).to_equal(2)
+
+    it "preserves the default strict profile and separately enforces metadata and member budgets":
+        step("Submit the same valid metadata block to the canonical USTAR reader")
+        var strict = UstarStreamReader.create(3584, 2, 4, 1024).unwrap()
+        expect(strict.feed(_metadata_block()).is_err()).to_be(true)
+        step("Require an explicit metadata budget sufficient for the declared metadata record")
+        var bounded = UstarStreamReader.create_with_local_pax(3584, 2, 4, 1024, 27).unwrap()
+        expect(bounded.feed(_metadata_block()).is_err()).to_be(true)
+        step("Require the resolved member size to fit its own independent budget")
+        var tiny = UstarStreamReader.create_with_local_pax(3584, 2, 3, 1024, 28).unwrap()
+        expect(tiny.feed(_metadata_block()).is_err()).to_be(true)
+
+    it "does not emit metadata as a file or accept a local record without a following member":
+        step("Feed a valid complete local metadata envelope without any regular header")
+        var reader = UstarStreamReader.create_with_local_pax(3584, 2, 4, 1024, 28).unwrap()
+        expect(reader.feed(_metadata_block()).unwrap().len()).to_equal(0)
+        expect(reader.files).to_equal(0)
+        step("Request completion with no following member and require refusal")
+        expect(reader.finish().is_err()).to_be(true)
+        expect(reader.feed([]).is_err()).to_be(true)
+
+    it "refuses consecutive local envelopes and duplicate resolved member names":
+        step("A completed local envelope must be followed by a regular header")
+        var pending = UstarStreamReader.create_with_local_pax(4096, 2, 4, 1024, 28).unwrap()
+        expect(pending.feed(_metadata_block()).unwrap().len()).to_equal(0)
+        expect(pending.feed(_metadata_block()).is_err()).to_be(true)
+        step("Require regular member names to remain unique after applying local metadata")
+        var duplicate = UstarStreamReader.create_with_local_pax(3584, 2, 4, 3584, 28).unwrap()
+        expect(duplicate.feed(_fixture("bin/simple")).is_err()).to_be(true)
+        expect(duplicate.finish().is_err()).to_be(true)
+
+    it "exposes resolved regular-member events through the explicit package archive codec composition":
+        step("Compress the independently checked local PAX fixture and select structural inspection")
+        val wire = gzip_compress(_fixture())
+        val limits = PackageArchiveLimits(compressed_bytes: 8192, expanded_bytes: 3584, files: 2)
+        var stream = PackageArchiveStream.create_with_local_pax(limits, 4, 28).unwrap()
+        expect(stream.feed(wire).is_ok()).to_be(true)
+        expect(stream.finish_input().is_ok()).to_be(true)
+        var paths: [text] = []
+        var finished = false
+        for index in 0..16:
+            match stream.pull().unwrap():
+                case PackageArchiveStreamStep.Events(events):
+                    for event in events:
+                        match event:
+                            case UstarStreamEvent.Start(header): paths.push(header.path)
+                            case UstarStreamEvent.Data(_): ()
+                            case UstarStreamEvent.End: ()
+                case PackageArchiveStreamStep.Finished(receipt):
+                    expect(receipt.expanded_bytes).to_equal(3584)
+                    expect(receipt.files).to_equal(2)
+                    finished = true
+                    break
+                case PackageArchiveStreamStep.NeedInput: break
+        step("Observe both resolved files and a completed expanded-byte receipt")
+        expect(paths).to_equal(["bin/simple", "share/next"])
+        expect(finished).to_be(true)

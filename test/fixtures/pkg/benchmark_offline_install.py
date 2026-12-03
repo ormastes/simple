@@ -40,7 +40,7 @@ def distribution(samples):
 
 
 def process_work_distribution(samples, unit):
-    if unit not in ("ns", "bytes", "operations"):
+    if unit not in ("ns", "bytes", "operations", "members"):
         raise ValueError("unknown process observation unit")
     if any(type(value) is not int for value in samples):
         raise ValueError("process counters require exact integer observations")
@@ -189,7 +189,24 @@ def check_observation_fixture():
             raise AssertionError("unexpected committed member accepted")
 
 
-def require_install_result(stdout, expected, archive_sha, observe):
+def require_apply_work(value, expected, expected_members):
+    keys = {"archive_stages", "staged_members", "leaf_activations",
+            "graph_preparations", "graph_activations", "active_replays"}
+    if (not isinstance(value, dict) or set(value) != keys or
+            any(type(count) is not int or count < 0 for count in value.values())):
+        raise ValueError("missing or invalid apply work counters")
+    # This independent fixture resolves one exact signed dependency-free leaf.
+    # Check measured completions against externally known workload cardinality.
+    cold = expected == "activated"
+    required = {"archive_stages": int(cold), "staged_members": expected_members if cold else 0,
+                "leaf_activations": int(cold), "graph_preparations": 0,
+                "graph_activations": 0, "active_replays": int(not cold)}
+    if value != required:
+        raise ValueError("native apply work disagrees with the known leaf fixture")
+    return value
+
+
+def require_install_result(stdout, expected, archive_sha, observe, observe_work=False, expected_members=None):
     result = json.loads(stdout)
     observation = None
     if observe:
@@ -198,17 +215,20 @@ def require_install_result(stdout, expected, archive_sha, observe):
                 set(observation) != {"planning_ns", "apply_ns"} or
                 any(type(value) is not int or value < 0 for value in observation.values())):
             raise ValueError("requested native stage observation is unavailable or invalid")
+    apply_work = None
+    if observe_work:
+        apply_work = require_apply_work(result.pop("work_observation"), expected, expected_members)
     if result != {"status": expected, "archive_sha256": archive_sha}:
         raise ValueError("unexpected install status or archive digest")
-    return observation
+    return observation, apply_work
 
 
 def check_stage_fixture():
     base = {"status": "already_active", "archive_sha256": "abc"}
-    assert require_install_result(json.dumps(base), "already_active", "abc", False) is None
+    assert require_install_result(json.dumps(base), "already_active", "abc", False) == (None, None)
     valid = {"planning_ns": 10, "apply_ns": 0}
     assert require_install_result(json.dumps(dict(base, stage_observation=valid)),
-                                  "already_active", "abc", True) == valid
+                                  "already_active", "abc", True) == (valid, None)
     for invalid in (None, {}, {"planning_ns": -1, "apply_ns": 0},
                     {"planning_ns": True, "apply_ns": 0},
                     {"planning_ns": 1, "apply_ns": 2, "extra": 3}):
@@ -219,9 +239,25 @@ def check_stage_fixture():
             pass
         else:
             raise AssertionError("invalid stage observation accepted")
+    warm = {"archive_stages": 0, "staged_members": 0, "leaf_activations": 0,
+            "graph_preparations": 0, "graph_activations": 0, "active_replays": 1}
+    assert require_install_result(json.dumps(dict(base, stage_observation=valid, work_observation=warm)),
+                                  "already_active", "abc", True, True, 4) == (valid, warm)
+    cold = dict(warm, archive_stages=1, staged_members=4, leaf_activations=1, active_replays=0)
+    assert require_apply_work(cold, "activated", 4) == cold
+    for invalid in (None, {}, dict(warm, archive_stages=1), dict(warm, active_replays=True),
+                    dict(warm, staged_members=1), dict(warm, graph_preparations=1)):
+        try:
+            require_apply_work(invalid, "already_active", 4)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid native warm-work count accepted")
 
 
 def main():
+    if not __debug__:
+        raise RuntimeError("benchmark requires Python assertions; do not use -O or PYTHONOPTIMIZE")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, nargs="?")
     parser.add_argument("archive", type=Path, nargs="?")
@@ -237,6 +273,10 @@ def main():
     parser.add_argument("--filesystem-description", default="unmeasured")
     parser.add_argument("--observe-process-work", action="store_true",
                         help="require exact Windows CPython child lifetime CPU, peak working set and OS I/O counters")
+    parser.add_argument("--observe-work", action="store_true",
+                        help="require package apply-boundary completion counters on every successful install")
+    parser.add_argument("--expected-binary-sha256")
+    parser.add_argument("--expected-archive-sha256")
     parser.add_argument("--observe-stages", action="store_true",
                         help="require native monotonic planning/apply observations in addition to process timing")
     parser.add_argument("--self-check", action="store_true")
@@ -264,7 +304,7 @@ def main():
             pass
         else:
             raise AssertionError("expired deadline accepted")
-        print("PASS statistics, SDN, archive inventory, committed-file, stage, process-work record and deadline smoke; no native benchmark executed")
+        print("PASS statistics, SDN, archive inventory, committed-file, stage, package apply-work, process-work record and deadline smoke; no native benchmark executed")
         return
     if args.observe_process_work:
         try:
@@ -284,6 +324,10 @@ def main():
         parser.error("this fixture requires a uniquely named payload.bin member")
     binary_sha = file_digest(binary)
     archive_sha = file_digest(archive)
+    for label, actual, expected in (("binary", binary_sha, args.expected_binary_sha256),
+                                    ("archive", archive_sha, args.expected_archive_sha256)):
+        if expected is not None and expected != actual:
+            parser.error(f"approved {label} SHA-256 does not match exact input bytes")
     expected_inventory = archive_inventory(archive)
     if args.payload not in expected_inventory:
         parser.error("payload must be an independently verified regular archive member")
@@ -300,6 +344,8 @@ def main():
                f"--registry-snapshot-dir={snapshot}", f"--toolchain-version={toolchain}", "--json"]
     if args.observe_stages:
         command.append("--observe-stages")
+    if args.observe_work:
+        command.append("--observe-work")
     # Fresh subprocesses inherit OS/toolchain essentials, never a prior Simple
     # source authority, provider override, cache location or fixture state.
     clean_env = {key: value for key, value in os.environ.items()
@@ -324,9 +370,10 @@ def main():
         (root / (label + ".log")).write_text(child.stdout + child.stderr, encoding="utf-8")
         if expected is not None:
             assert child.returncode == 0, (label, root, child.returncode)
-            observation = require_install_result(child.stdout, expected, archive_sha, args.observe_stages)
-            return elapsed, observation, work
-        return elapsed, child, work
+            observation, apply_work = require_install_result(child.stdout, expected, archive_sha,
+                args.observe_stages, args.observe_work, len(expected_inventory))
+            return elapsed, observation, work, apply_work
+        return elapsed, child, work, None
 
     # Correctness is separate from the sample arrays. Successful command JSON
     # alone does not establish installed member bytes or unchanged activation.
@@ -351,7 +398,7 @@ def main():
         source.seek(0)
         source.write(bytes([original[0] ^ 1]))
     try:
-        _, corrupt, _ = run("correctness-corrupt", root / "corrupt")
+        _, corrupt, _, _ = run("correctness-corrupt", root / "corrupt")
         refusal = (corrupt.stdout + corrupt.stderr).lower()
         assert corrupt.returncode != 0 and ("sha256" in refusal or "sha-256" in refusal), root
         assert not list(long_path(root / "corrupt").rglob("active.sdn")), root
@@ -361,10 +408,13 @@ def main():
 
     cold = []
     cold_work = []
+    cold_apply_work = []
     cold_stages = {"planning_ns": [], "apply_ns": []}
     for trial in range(args.trials):
         store = root / f"fresh-{trial}"
-        elapsed, stages, work = run(f"cold-{trial}", store, "activated")
+        elapsed, stages, work, apply_work = run(f"cold-{trial}", store, "activated")
+        if apply_work is not None:
+            cold_apply_work.append(apply_work)
         if work is not None:
             cold_work.append(work)
         if stages is not None:
@@ -381,9 +431,12 @@ def main():
     warm_metadata = metadata_only(warm_before)
     warm = []
     warm_work = []
+    warm_apply_work = []
     warm_stages = {"planning_ns": [], "apply_ns": []}
     for trial in range(args.trials):
-        elapsed, stages, work = run(f"warm-{trial}", warm_store, "already_active")
+        elapsed, stages, work, apply_work = run(f"warm-{trial}", warm_store, "already_active")
+        if apply_work is not None:
+            warm_apply_work.append(apply_work)
         if work is not None:
             warm_work.append(work)
         if stages is not None:
@@ -428,7 +481,7 @@ def main():
                   "committed_files_including_pointer_and_receipt": len(warm_before),
                   "unchanged_paths_size_mtime_and_reported_file_identity": True,
                   "unchanged_final_committed_file_sha256": True},
-              "work_counters": "package-internal operations not instrumented; no transfer/decode/build counts"}
+              "work_counters": "no individual transfer/decode/build/solver counts; optional apply-boundary observations are separate"}
     if args.observe_stages:
         report["native_stage_observations"] = {
             "scope": "planning after argument parsing through metadata/graph/lock preparation; apply through returned activation outcome",
@@ -441,6 +494,14 @@ def main():
             "scope": "direct child lifetime, including non-package I/O, excluding descendants; kernel peak working set, not sampled RSS",
             "fresh_store": summarize_process_work(cold_work),
             "already_active": summarize_process_work(warm_work)}
+    if args.observe_work:
+        assert len(cold_apply_work) == args.trials and len(warm_apply_work) == args.trials
+        report["native_apply_work_observations"] = {
+            "scope": "successful apply-boundary completions; no physical I/O or decoder counts",
+            "fresh_store": {key: process_work_distribution([row[key] for row in cold_apply_work], "members" if key == "staged_members" else "operations")
+                            for key in cold_apply_work[0]},
+            "already_active": {key: process_work_distribution([row[key] for row in warm_apply_work], "members" if key == "staged_members" else "operations")
+                               for key in warm_apply_work[0]}}
     report_path = root / "benchmark.sdn"
     report_path.write_text(fixture.sdn(report) + "\n", encoding="utf-8")
     print(report_path)
