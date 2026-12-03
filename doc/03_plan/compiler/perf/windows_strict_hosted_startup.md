@@ -1,0 +1,7 @@
+# Strict startup for x64 Windows native applications
+
+Select `--no-startup-extensions` with `--target x86_64-pc-windows-msvc --backend llvm --runtime-bundle core-c-bootstrap --mode one-binary --entry-closure`. A nonempty `SIMPLE_STARTUP_ASPECTS`, a split `--startup-extension`, or its joined form before the application delimiter produces a diagnostic and exit code 125. After `--`, every token belongs to the application. Ordinary arguments remain available through the runtime argv APIs.
+
+The generated entry calls the runtime argument initializer, which also installs crash handling. It checks for disallowed requests before calling runtime initialization, application module initializers, main and shutdown. Application-defined pre-main hooks, linker directives, special CRT sections and external link inputs require separate qualification. An ordinary build retains the extension loader.
+
+An untimed Windows x64 component replay used the archived RC75 link composition from the Windows hosted startup link-map evidence. The strict PE used the changed C guard and the entry calls from the changed generator. It occupied 13,824 bytes. The default PE occupied 15,360 bytes. Both printed `windows native hello`. A separate application initializer observed `-x` and the literal post-delimiter extension argument. The default replay discarded the unused guard object. These controls exercised the Windows native components. A rebuilt compiler is required for end-to-end CLI qualification.

@@ -39,11 +39,18 @@ var val_struct_names: [text] = []   # struct type name
 # arrays per fresh int/text/bool on the seed JIT, which never frees arrays
 # (doc/08_tracking/bug/core_interp_per_iteration_array_leak_2026-11-14.md).
 var val_struct_rows: [i64] = []       # value slot -> struct row id, -1 = none
-var struct_row_fields: [[text]] = []  # struct field names, by row id
+var struct_row_shape_ids: [i64] = []  # struct shape id, by row id
 var struct_row_values: [[i64]] = []   # struct field value_ids, by row id
-var struct_row_map_valid: [bool] = [] # whether lazy name->index map is populated
-var struct_row_maps: [Dict<text, i64>] = [] # lazy field-name index maps
 var struct_row_free: [i64] = []       # released row ids (contents stale until reuse)
+# Shared StructShape descriptors: deduplicate field-name [text] lists and
+# field-offset Dict<text, i64> across struct/dict instances with identical layouts.
+var shape_fields: [[text]] = []               # shape_id -> ordered field names
+var shape_field_maps: [Dict<text, i64>] = []  # shape_id -> field_name -> field index
+var shape_map_valid: [bool] = []              # shape_id -> whether shape_field_maps is built
+var shape_transitions: [Dict<text, i64>] = [] # shape_id -> new_field -> next shared shape_id
+var shape_is_shared: [bool] = []              # true for canonical shared shapes; false for private dynamic shapes
+var shape_free: [i64] = []                    # released private shape ids
+var shape_root_id: i64 = -1                   # canonical empty shape [] (0)
 var val_func_names: [text] = []     # function name (for VAL_FUNCTION → decl lookup)
 var val_func_decls: [i64] = []      # function decl_id
 var val_thunk_expr_ids: [i64] = []  # expression id for VAL_THUNK (deferred eval)
@@ -113,11 +120,16 @@ fn val_reset():
     array_cow_slots = 0
     val_struct_names = []
     val_struct_rows = []
-    struct_row_fields = []
+    struct_row_shape_ids = []
     struct_row_values = []
-    struct_row_map_valid = []
-    struct_row_maps = []
     struct_row_free = []
+    shape_fields = []
+    shape_field_maps = []
+    shape_map_valid = []
+    shape_transitions = []
+    shape_is_shared = []
+    shape_free = []
+    shape_root_id = -1
     val_func_names = []
     val_func_decls = []
     val_thunk_expr_ids = []
@@ -201,10 +213,113 @@ pub fn val_free(vid: i64):
     val_func_names[vid] = ""
     val_free_list.push(vid)
 
-# ===== Sparse Struct Rows =====
-# All row access stays in this file. A released row keeps its stale contents
-# and is overwritten by ASSIGNMENT when reused: clearing it in place could
-# mutate an array the row still shares with a caller.
+# ===== Shared StructShape Descriptors & Sparse Struct Rows =====
+# All row and shape access stays in this file. Shared shapes are immutable;
+# dynamic insertion transitions via `shape_transitions` or clones to a private
+# shape when >= 16 fields so existing instances keep their layout untouched.
+
+fn _shape_alloc(fields: [text], shared: bool) -> i64:
+    if shape_free.len() > 0:
+        val sid = shape_free[shape_free.len() - 1]
+        shape_free.pop()
+        shape_fields[sid] = fields
+        shape_field_maps[sid] = {}
+        shape_map_valid[sid] = false
+        shape_transitions[sid] = {}
+        shape_is_shared[sid] = shared
+        return sid
+    val sid = shape_fields.len()
+    shape_fields.push(fields)
+    shape_field_maps.push({})
+    shape_map_valid.push(false)
+    shape_transitions.push({})
+    shape_is_shared.push(shared)
+    sid
+
+fn _shape_ensure_root() -> i64:
+    if shape_root_id < 0:
+        shape_root_id = _shape_alloc([], true)
+        shape_map_valid[shape_root_id] = true
+    shape_root_id
+
+fn _shape_find_field_in_shape(sid: i64, field_name: text) -> i64:
+    if sid < 0 or sid >= shape_fields.len(): return -1
+    val count = shape_fields[sid].len()
+    if count >= 16:
+        if not shape_map_valid[sid]:
+            var built: Dict<text, i64> = {}
+            var bi: i64 = 0
+            while bi < count:
+                val fname = shape_fields[sid][bi]
+                if not built.contains_key(fname):
+                    built[fname] = bi
+                bi = bi + 1
+            shape_field_maps[sid] = built
+            shape_map_valid[sid] = true
+        if shape_field_maps[sid].contains_key(field_name):
+            return shape_field_maps[sid][field_name]
+        return -1
+    var i: i64 = 0
+    while i < count:
+        if shape_fields[sid][i] == field_name:
+            return i
+        i = i + 1
+    -1
+
+fn _shape_advance(sid: i64, field_name: text) -> i64:
+    if shape_transitions[sid].contains_key(field_name):
+        return shape_transitions[sid][field_name]
+    var next_fields: [text] = []
+    val count = shape_fields[sid].len()
+    var fi: i64 = 0
+    while fi < count:
+        next_fields.push(shape_fields[sid][fi])
+        fi = fi + 1
+    next_fields.push(field_name)
+    val next_sid = _shape_alloc(next_fields, true)
+    shape_transitions[sid][field_name] = next_sid
+    next_sid
+
+fn _shape_intern(field_names: [text]) -> i64:
+    var sid = _shape_ensure_root()
+    val count = field_names.len()
+    if count == 0:
+        return sid
+    var i: i64 = 0
+    while i < count:
+        val fname = field_names[i]
+        if shape_transitions[sid].contains_key(fname):
+            sid = shape_transitions[sid][fname]
+        else:
+            if _shape_find_field_in_shape(sid, fname) >= 0:
+                var dup_fields: [text] = []
+                var di: i64 = 0
+                while di < count:
+                    dup_fields.push(field_names[di])
+                    di = di + 1
+                return _shape_alloc(dup_fields, false)
+            sid = _shape_advance(sid, fname)
+        i = i + 1
+    sid
+
+fn _shape_clone_private_with(sid: i64, extra_field: text) -> i64:
+    var next_fields: [text] = []
+    var built: Dict<text, i64> = {}
+    val count = shape_fields[sid].len()
+    var i: i64 = 0
+    while i < count:
+        val fname = shape_fields[sid][i]
+        next_fields.push(fname)
+        if not built.contains_key(fname):
+            built[fname] = i
+        i = i + 1
+    if not built.contains_key(extra_field):
+        built[extra_field] = count
+    next_fields.push(extra_field)
+    val priv_sid = _shape_alloc(next_fields, false)
+    shape_field_maps[priv_sid] = built
+    shape_map_valid[priv_sid] = true
+    priv_sid
 
 # An out-of-range vid has no row. Indexing val_struct_rows with it instead could
 # yield a row id that belongs to another struct on an engine that does not trap.
@@ -212,28 +327,35 @@ fn val_struct_row(vid: i64) -> i64:
     if vid < 0 or vid >= VAL_IMM_INT_BASE or vid >= val_struct_rows.len(): return -1
     val_struct_rows[vid]
 
-fn val_struct_row_attach(vid: i64, field_names: [text], field_values: [i64]):
+fn val_struct_row_attach_shape(vid: i64, shape_id: i64, field_values: [i64]):
     if struct_row_free.len() > 0:
         val row = struct_row_free[struct_row_free.len() - 1]
         struct_row_free.pop()
-        struct_row_fields[row] = field_names
+        struct_row_shape_ids[row] = shape_id
         struct_row_values[row] = field_values
-        struct_row_map_valid[row] = false
-        struct_row_maps[row] = {}
         val_struct_rows[vid] = row
         return
-    val fresh = struct_row_fields.len()
-    struct_row_fields.push(field_names)
+    val fresh = struct_row_shape_ids.len()
+    struct_row_shape_ids.push(shape_id)
     struct_row_values.push(field_values)
-    struct_row_map_valid.push(false)
-    struct_row_maps.push({})
     val_struct_rows[vid] = fresh
+
+fn val_struct_row_attach(vid: i64, field_names: [text], field_values: [i64]):
+    val shape_id = _shape_intern(field_names)
+    val_struct_row_attach_shape(vid, shape_id, field_values)
 
 fn val_struct_row_release(vid: i64):
     val row = val_struct_rows[vid]
     if row < 0: return
-    struct_row_map_valid[row] = false
-    struct_row_maps[row] = {}
+    val sid = struct_row_shape_ids[row]
+    if sid >= 0 and sid < shape_is_shared.len() and not shape_is_shared[sid]:
+        shape_fields[sid] = []
+        shape_field_maps[sid] = {}
+        shape_map_valid[sid] = false
+        shape_transitions[sid] = {}
+        shape_free.push(sid)
+    struct_row_shape_ids[row] = -1
+    struct_row_values[row] = []
     struct_row_free.push(row)
     val_struct_rows[vid] = -1
 
@@ -507,7 +629,26 @@ pub fn val_get_struct_decl(vid: i64) -> i64:
 pub fn val_get_struct_fields(vid: i64) -> [text]:
     val row = val_struct_row(vid)
     if row < 0: return []
-    struct_row_fields[row]
+    val sid = struct_row_shape_ids[row]
+    if sid < 0: return []
+    shape_fields[sid]
+
+# reason: core-interpreter dense value-arena index accessor for struct field names
+@allow(primitive_api)
+pub fn val_struct_get_fields(vid: i64) -> [text]:
+    val_get_struct_fields(vid)
+
+# reason: core-interpreter value-arena shape id accessor for layout sharing verification
+@allow(primitive_api)
+pub fn val_struct_shape_id(vid: i64) -> i64:
+    val row = val_struct_row(vid)
+    if row < 0: return -1
+    struct_row_shape_ids[row]
+
+# reason: core-interpreter shape-table count diagnostic for layout deduplication tests
+@allow(primitive_api)
+pub fn val_struct_shape_count() -> i64:
+    shape_fields.len()
 
 pub fn val_get_struct_values(vid: i64) -> [i64]:
     val row = val_struct_row(vid)
@@ -525,12 +666,11 @@ pub fn val_get_func_decl(vid: i64) -> i64:
 # ===== Struct Field Access =====
 
 pub fn val_struct_get_field(vid: i64, field_name: text) -> i64:
-    # Read through the owner: `val fields = struct_row_fields[row]` copies the
-    # row, and the seed JIT never frees that copy.
     val row = val_struct_row(vid)
     if row < 0: return VAL_NONE
-    val idx = val_struct_find_field_idx(vid, field_name)
-    if idx >= 0:
+    val sid = struct_row_shape_ids[row]
+    val idx = _shape_find_field_in_shape(sid, field_name)
+    if idx >= 0 and idx < struct_row_values[row].len():
         return struct_row_values[row][idx]
     VAL_NONE
 
@@ -546,33 +686,53 @@ pub fn val_iterable_array(vid: i64) -> i64:
 fn val_struct_set_field(vid: i64, field_name: text, new_val: i64):
     # Mutate through the owner (struct_row_values[row][i] = ...): a temp alias
     # deep-copies the whole values array per write under COW value semantics.
-    val idx = val_struct_find_field_idx(vid, field_name)
-    if idx >= 0:
-        val row = val_struct_row(vid)
-        if row >= 0:
-            struct_row_values[row][idx] = new_val
+    val row = val_struct_row(vid)
+    if row < 0: return
+    val sid = struct_row_shape_ids[row]
+    val idx = _shape_find_field_in_shape(sid, field_name)
+    if idx >= 0 and idx < struct_row_values[row].len():
+        struct_row_values[row][idx] = new_val
 
 pub fn val_struct_upsert_field(vid: i64, field_name: text, new_val: i64):
-    val idx = val_struct_find_field_idx(vid, field_name)
-    if idx >= 0:
-        val_struct_set_field_idx(vid, idx, new_val)
-        return
-    # Owner push: `var f = fields[vid]; f.push(x); fields[vid] = f` copies both
-    # arrays on EVERY insert, making "__dict" construction O(n^2).
     var row = val_struct_row(vid)
     if row < 0:
-        # First field on a slot that has no row yet: mint an empty one.
-        val_struct_row_attach(vid, [], [])
+        # First field on a slot that has no row yet: mint an empty shared-root row.
+        val_struct_row_attach_shape(vid, _shape_ensure_root(), [])
         row = val_struct_row(vid)
-    val new_idx = struct_row_fields[row].len()
-    struct_row_fields[row].push(field_name)
+    val sid = struct_row_shape_ids[row]
+    if sid < 0:
+        val root = _shape_ensure_root()
+        struct_row_shape_ids[row] = _shape_advance(root, field_name)
+        struct_row_values[row].push(new_val)
+        return
+    val idx = _shape_find_field_in_shape(sid, field_name)
+    if idx >= 0:
+        if idx < struct_row_values[row].len():
+            struct_row_values[row][idx] = new_val
+        return
+    # Dynamic insertion: never mutate a shared shape in place.
+    if not shape_is_shared[sid]:
+        val new_idx = shape_fields[sid].len()
+        shape_fields[sid].push(field_name)
+        if shape_map_valid[sid]:
+            shape_field_maps[sid][field_name] = new_idx
+        struct_row_values[row].push(new_val)
+        return
+    if shape_transitions[sid].contains_key(field_name):
+        struct_row_shape_ids[row] = shape_transitions[sid][field_name]
+        struct_row_values[row].push(new_val)
+        return
+    if shape_fields[sid].len() < 16:
+        struct_row_shape_ids[row] = _shape_advance(sid, field_name)
+        struct_row_values[row].push(new_val)
+        return
+    struct_row_shape_ids[row] = _shape_clone_private_with(sid, field_name)
     struct_row_values[row].push(new_val)
-    if struct_row_map_valid[row]:
-        struct_row_maps[row][field_name] = new_idx
 
 # ===== Indexed Struct Field Access (inline cache) =====
 
 pub fn val_struct_get_field_idx(vid: i64, idx: i64) -> i64:
+    if idx < 0: return VAL_NONE
     val row = val_struct_row(vid)
     if row < 0: return VAL_NONE
     if idx < struct_row_values[row].len():
@@ -580,41 +740,24 @@ pub fn val_struct_get_field_idx(vid: i64, idx: i64) -> i64:
     VAL_NONE
 
 pub fn val_struct_set_field_idx(vid: i64, idx: i64, new_val: i64):
+    if idx < 0: return
     val row = val_struct_row(vid)
     if row < 0: return
     if idx < struct_row_values[row].len():
         struct_row_values[row][idx] = new_val
 
 pub fn val_struct_check_field_idx(vid: i64, idx: i64, expected_name: text) -> bool:
+    if idx < 0: return false
     val row = val_struct_row(vid)
     if row < 0: return false
-    if idx >= struct_row_fields[row].len(): return false
-    struct_row_fields[row][idx] == expected_name
+    val sid = struct_row_shape_ids[row]
+    if sid < 0 or idx >= shape_fields[sid].len(): return false
+    shape_fields[sid][idx] == expected_name
 
 pub fn val_struct_find_field_idx(vid: i64, field_name: text) -> i64:
     val row = val_struct_row(vid)
     if row < 0: return -1
-    val count = struct_row_fields[row].len()
-    if count >= 16:
-        if not struct_row_map_valid[row]:
-            var built: Dict<text, i64> = {}
-            var bi: i64 = 0
-            while bi < count:
-                val fname = struct_row_fields[row][bi]
-                if not built.contains_key(fname):
-                    built[fname] = bi
-                bi = bi + 1
-            struct_row_maps[row] = built
-            struct_row_map_valid[row] = true
-        if struct_row_maps[row].contains_key(field_name):
-            return struct_row_maps[row][field_name]
-        return -1
-    var i: i64 = 0
-    while i < count:
-        if struct_row_fields[row][i] == field_name:
-            return i
-        i = i + 1
-    -1
+    _shape_find_field_in_shape(struct_row_shape_ids[row], field_name)
 
 # ===== Value Predicates =====
 

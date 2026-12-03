@@ -18,7 +18,7 @@ exec'd resume stages `resume-stage2-from-cache.sh`,
 worker `lib/stage3-native-build-worker.sh` (all under `scripts/bootstrap/`). They are POSIX
 `sh` and are referenced by name from about 150 files, so they are not renamed.
 Owner sign-off on this exemption is pending (coordinator default, 2026-11-26).
-*(2026-11-29 landed update: `scripts/bootstrap/build-phase3-phase4.shs` is the canonical POSIX `#!/bin/sh` entrypoint; `build-phase3-phase4.sh` and `build-phase3-phase4.bat` are thin forwarding wrappers; all protected scripts are sealed in `config/check/bootstrap_protected_scripts.sdn` and guarded in CI by `scripts/check/check-protected-bootstrap-user-permission.shs` requiring `allow-protected-bootstrap-change` PR label or `ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT=1`.)*
+*(2026-11-29 / 2026-12-03 landed update: `scripts/bootstrap/bootstrap.shs` is the 7-phase POSIX `#!/bin/sh` main entrypoint with thin `bootstrap.sh`, `bootstrap.ps1`, and `bootstrap.cmd` launchers (`bootstrap.sh` is also exempted in `check-repo-hygiene.shs`); `scripts/bootstrap/build-phase3-phase4.shs` remains the shared Phase 3/4 engine with `.sh`/`.bat` wrappers; `phase3.shs`, `phase4.shs`, and `phase5.shs` carry top-12 `PROTECTED BOOTSTRAP SCRIPT` banners and are guarded alongside `build-phase3-phase4.*` and `config/check/bootstrap_protected_scripts.sdn` by `scripts/check/check-protected-bootstrap-user-permission.shs` requiring `allow-protected-bootstrap-change` PR label or `ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT=1`.)*
 
 ## Bootstrap failure collection
 
@@ -467,6 +467,32 @@ and [bootstrap_options.md](../../doc/07_guide/tooling/bootstrap_options.md) for 
    - System test plan: `doc/03_plan/sys_test/backend_host_static_and_dynlib_per_platform.md`
    - System specs: `test/03_system/app/compiler/feature/backend_host_static_dynlib_{common,linux,windows,macos,bsd,simpleos}_spec.spl`
 
+## 7-Phase Bootstrap Architecture (2026-12-03, landed)
+
+Plan: `doc/03_plan/infra/bootstrap/bootstrap_7phase_redesign_2026-12-01.md`.
+See `doc/07_guide/tooling/bootstrap_options.md` and `doc/07_guide/tooling/phase3_phase4_shared_build.md` §8 for full flag tables:
+
+1. **Main Entry & Launchers (`scripts/bootstrap/bootstrap.shs` + `.sh`/`.ps1`/`.cmd`):**
+   - Orchestrates `scripts/bootstrap/phase1.shs`..`phase7.shs` and writes `<output>/summary.sdn` (`simple-bootstrap-summary-v1`).
+   - **Default range = P4→P5** (`--from=4 --to=5`); **full bootstrap = P1→P5** (`--full`); explicit sub-ranges use `--from=N --to=N` (phases 6/7 require `--with-p6` / `--with-p7`).
+   - **`--build-mode=file|phased`** (**`file` is DEFAULT** in `bootstrap.shs` / `phase3.shs` / `phase4.shs`, mapping to `--compile-mode=file|shard` in `build-phase3-phase4.shs`); `--dry-run` emits `PHASE_PLAN|phase=N|<argv>`; `--path-check` verifies alive action paths without compiling (`--simulate-host=<plat-cpu>` supported).
+   - **Windows default = GNU ABI (`--mingw` / `llvm-mingw` UCRT; never GCC)**; `--msvc` (`clang-cl`) is opt-in.
+2. **Phases 1–4 (`phase1.shs`..`phase4.shs`):**
+   - **`phase1.shs`** (receipt-free): Rust seed + runtime archives (`phase1-seed.env`, `--cargo-features`, `--seed-dir`, `--fresh-cache`).
+   - **`phase2.shs`** (receipt-free for Stage 2): Stage-2 trust root + Stage-2 compiler tests + optional P2-tail provenance-bound Stage-3 self-host check via `--produce-receipt=<typed-reason>` (`//bootstrap:stage3`).
+   - **`phase3.shs`** *(protected)*: thin debug-only wrapper calling `phase4.shs --debug-only` with `SIMPLE_PHASE4_FROM_P3=1`.
+   - **`phase4.shs`** *(protected)*: P4a debug compiler + debug backend dynlibs + `G-P4A-DYN-SPY-SANITY` + **P4a GPU provider dynload registry gate** (`scripts/check/check-gpu-provider-dynload-registry.shs`, running on Linux when `cc` + `src/runtime/runtime_native.c` exist or `SIMPLE_P4_FORCE_GPU_DYNLOAD_CHECK=1`, else logging `SKIP`) + content-keyed debug-build skip (`simple-phase4-debug-cache-v1`, cleared by `--invalidate=stage4|p4|debug|all` or `--fresh-cache`), followed by P4b static host-CPU `simple` (`src/compositions/backends_host_only`, fixed `--link-mode=one-binary`) + release backend dynlibs (`--needed-backends=auto|all|none|csv`) + Stage-5 tools + in-CLI `simple lint` check (`src/app/cli/lint_entry.spl`). Preserves `//bootstrap:stage4` receipt validation.
+3. **Phase 5 Essentials & Authoritative Dynlib List (`phase5.shs`, protected):**
+   - Base list only: 4 mandatory Stage-5 tools (`simple_test_runner`, `simple_build_runner`, `simple_mcp_server`, `simple_lsp_mcp_server`, no opt-out) + 4 base essential apps (`devhub`, `caret`, `postgres_mimic_server`, `simple_web_server`; filterable with `--only=<csv>` or skipped via `--skip-apps` except under `--full`; `t32_mcp_server`, `t32_lsp_mcp_server`, `spipe-mcp`, `obsidian-lsp-mcp` excluded).
+   - Owns the authoritative per-host backend dynlib list (`phase5.shs --list-backends`: darwin `c wasm vulkan opencl metal lean lua vhdl`; linux/windows `c wasm vulkan cuda hip opencl lean lua vhdl`; bsd `c wasm vulkan opencl lean lua vhdl`; simpleos `c wasm vulkan lean lua vhdl`) and writes `<output>/essentials/STATUS` (`<name>: ok|failed|not-built: <reason>`).
+4. **Optional Phases 6 & 7 (`phase6.shs`, `phase7.shs`):**
+   - Advisory phases exiting `75` with `SKIP: <reason>` (recorded in `summary.sdn`) when prerequisites are absent.
+   - `phase6.shs` (`--with-p6`): Cranelift check via `scripts/check/check-cranelift-aot-aggregates.shs` (`SKIP` on unsupported arch, missing script, or absent P4 compiler).
+   - `phase7.shs` (`--with-p7`): pure-Simple linker relink comparison — currently always exits `75` with `SKIP: pure-Simple linker not implemented (todo 804)`.
+5. **Protected Scripts & `bootstrap-from-scratch.sh` Compatibility Status:**
+   - `phase3.shs`, `phase4.shs`, and `phase5.shs` carry top-12 `PROTECTED BOOTSTRAP SCRIPT` banners and are guarded by `scripts/check/check-protected-bootstrap-user-permission.shs` (`allow-protected-bootstrap-change`).
+   - `scripts/bootstrap/bootstrap-from-scratch.sh` remains **hash-sealed** in `config/check/bootstrap_protected_scripts.sdn` (`fast-verify-bootstrap-scripts.shs --hashes-only`) and is actively delegated to by `phase1.shs`, `phase2.shs`, and legacy callers until end-to-end 7-phase verification (PR-G) and zero-caller retirement (PR-H). Prefer `scripts/bootstrap/bootstrap.shs` (or `.sh`/`.ps1`/`.cmd`) for new invocations.
+
 ## Python phase policy (owner, 2026-11-27)
 
 Python is allowed only up to the point where Phase 2 is built and verified:
@@ -508,14 +534,25 @@ setup.shs prints it); `--selftest` runs 8 fixtures.
 # Fast zero-compile verification of protected bootstrap scripts + alive path matrix:
 sh scripts/check/fast-verify-bootstrap-scripts.shs
 
-# Default bootstrap (skips Phase 1 & 2 and runs build-phase3-phase4.sh P3 -> P4 when Phase 3+ exists):
+# Canonical 7-phase bootstrap entrypoint (default: P4 -> P5, --build-mode=file, --needed-backends=auto):
+sh scripts/bootstrap/bootstrap.shs
+sh scripts/bootstrap/bootstrap.shs --full                                          # P1 -> P5 from Rust seed
+sh scripts/bootstrap/bootstrap.shs --from=1 --to=7 --with-p6 --with-p7 --dry-run   # plan all 7 phases
+sh scripts/bootstrap/bootstrap.shs --from=1 --to=7 --with-p6 --with-p7 --path-check
+sh scripts/bootstrap/bootstrap.shs --build-mode=phased --invalidate=p4             # sharded HIR/MIR + clear P4 debug stamp
+sh scripts/bootstrap/phase5.shs --list-backends                                    # authoritative host dynlib list
+# Windows launchers (GNU/llvm-mingw UCRT DEFAULT; --msvc opt-in):
+#   scripts\bootstrap\bootstrap.cmd --dry-run
+#   pwsh -File scripts\bootstrap\bootstrap.ps1 --msvc --dry-run
+
+# Transitional compatibility entrypoint (hash-sealed in bootstrap_protected_scripts.sdn):
 sh scripts/bootstrap/bootstrap-from-scratch.sh
 sh scripts/bootstrap/bootstrap-from-scratch.sh --skip-seed        # require existing Phase 3+; never fall back to seed
 sh scripts/bootstrap/bootstrap-from-scratch.sh --from-seed        # cold rebuild from Phase 1 Rust seed (--cold-bootstrap)
 
-# Direct shared cross-platform Phase 3 / Phase 4 build (Linux, macOS, FreeBSD, Windows Git-Bash/MSYS2, SimpleOS):
+# Direct shared cross-platform Phase 3 / Phase 4 engine (standalone defaults to --compile-mode=shard):
 sh scripts/bootstrap/build-phase3-phase4.sh --menu
-sh scripts/bootstrap/build-phase3-phase4.sh --phase=p3 --compile-mode=shard   # shard is DEFAULT
+sh scripts/bootstrap/build-phase3-phase4.sh --phase=p3 --compile-mode=shard   # shard is DEFAULT when invoked directly
 sh scripts/bootstrap/build-phase3-phase4.sh --phase=p3 --compile-mode=file    # per-file worker pool optional
 sh scripts/bootstrap/build-phase3-phase4.sh --phase=p4                        # builds release `simple` + debug-xray `simple-debug` + Stage 5 tools
 sh scripts/bootstrap/build-phase3-phase4.sh --phase=all

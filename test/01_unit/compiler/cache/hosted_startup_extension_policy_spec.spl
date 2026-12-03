@@ -2,7 +2,8 @@
 """Qualify policy transport before enabling extension suppression on a hosted target."""
 use std.spec.*
 use std.spec.step
-use compiler.backend.hosted_startup_extension_policy.{HostedStartupExtensionPolicy}
+use compiler.backend.hosted_startup_extension_policy.{HostedStartupExtensionPolicy, strict_windows_startup_initializers}
+use std.io_runtime.{file_delete, getpid, mkdir_p, process_run, time_now_unix_micros}
 
 describe "hosted startup extension policy":
     it "retains the existing entry and link cache identities by default":
@@ -12,10 +13,30 @@ describe "hosted startup extension policy":
         expect(policy.cache_material("debug=false,pie=true")).to_equal("debug=false,pie=true")
         expect(policy.admission_error("")).to_equal("")
 
-    it "distinguishes disabled policy keys and refuses unqualified entry generation":
+    it "admits the selected x64 Windows MSVC target and refuses unqualified targets":
         step("Check each target identity and its admission diagnostic")
         val policy = HostedStartupExtensionPolicy.Disabled
+        expect(policy.admission_error("x86_64-pc-windows-msvc")).to_equal("")
         for target in ["x86_64-unknown-linux-gnu", "aarch64-pc-windows-msvc"]:
             expect(policy.cache_material(target)).to_equal("hosted-startup-extensions=disabled,{target}")
             expect(policy.admission_error(target)).to_equal("hosted startup extension suppression is unqualified for {target}")
         expect(policy.admission_error("")).to_equal("hosted startup extension suppression is unqualified for host default")
+
+    it "retains a real COFF module initializer and rejects a custom pre-main owner":
+        step("Compile AMD64 COFF objects with distinct startup requirements")
+        val _made = mkdir_p("build/test")
+        val prefix = "build/test/strict-owner-{getpid()}-{time_now_unix_micros()}"
+        val plain = prefix + "-plain.obj"
+        val custom = prefix + "-custom.obj"
+        val args = ["--target=x86_64-pc-windows-msvc", "-c", "test/fixtures/compiler/windows_strict_startup_owner.c"]
+        val (_, _, plain_code) = process_run("clang", args + ["-o", plain])
+        val (_, _, custom_code) = process_run("clang", args + ["-DCUSTOM_STARTUP", "-o", custom])
+        expect(plain_code).to_equal(0)
+        expect(custom_code).to_equal(0)
+        step("Read initializer names and detect the incompatible application hook")
+        val accepted = strict_windows_startup_initializers([plain])
+        val denied = strict_windows_startup_initializers([custom])
+        val _plain_removed = file_delete(plain)
+        val _custom_removed = file_delete(custom)
+        expect(accepted.unwrap()).to_equal(["__module_init_probe"])
+        expect(denied.unwrap_err()).to_contain("__simple_startup_before_main")

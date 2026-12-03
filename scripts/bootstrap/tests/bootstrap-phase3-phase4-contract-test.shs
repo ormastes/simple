@@ -83,6 +83,12 @@ run_p4 --dry-run --needed-backends=c,llvm_lib,native,wasm --simulate-host=linux-
 [ "$code" -eq 0 ] || fail "phase4 --needed-backends filter exit $code"
 grep -q '|needed_backends=c,wasm|' "$log" || fail "phase4 must exclude static host CPU backends (llvm_lib/native)"
 
+run_p4 --dry-run --needed-backends=all --simulate-host=linux-x86_64
+[ "$code" -eq 0 ] || fail "phase4 --needed-backends=all exit $code"
+grep -q '^PHASE4_PLAN|.*|needed_backends=[^|]*c' "$log" || fail "phase4 needed-backends=all missing dynamic backends"
+grep '^PHASE4_PLAN|' "$log" | grep -Eq 'needed_backends=([^|]*,)?(llvm|llvm_lib|native)(,|\|)' &&
+  fail "phase4 needed-backends=all must exclude static host CPU backends"
+
 run_p4 --dry-run --needed-backends=none --simulate-host=simpleos-riscv64
 [ "$code" -eq 0 ] || fail "phase4 --needed-backends=none exit $code"
 grep -q '|needed_backends=none|' "$log" || fail "phase4 needed_backends=none mismatch"
@@ -126,6 +132,16 @@ grep -q '^PATH_SUMMARY|script=phase4\.shs|platform=windows|cpu=x86_64|target=x86
 PATH="$poison:$PATH" run_p4 --path-check --simulate-host=darwin-aarch64 --target=x86_64-unknown-linux-gnu
 [ "$code" -ne 0 ] || fail "native host mismatch must fail"
 grep -q 'STAGE3-E-NATIVE-HOST-MISMATCH' "$log" || fail "native host mismatch missing STAGE3-E-NATIVE-HOST-MISMATCH"
+
+PATH="$poison:$PATH" STAGE3_HOST_LIBC=musl run_p4 --path-check --simulate-host=linux-x86_64
+[ "$code" -eq 0 ] || fail "phase4 linux musl path-check exit $code"
+grep -q '^PATH_ACTION|script=phase4\.shs|.*|step=cli-debug-xray|.*|xray=0|' "$log" ||
+  fail "phase4 linux musl must disable xray (xray=0)"
+
+PATH="$poison:$PATH" run_p4 --path-check --simulate-host=linux-x86_64 --target=x86_64-unknown-linux-gnu
+[ "$code" -eq 0 ] || fail "phase4 explicit target path-check exit $code"
+grep -q '^PATH_SUMMARY|.*|target=x86_64-unknown-linux-gnu|' "$log" ||
+  fail "phase4 PATH_SUMMARY must reflect explicit --target"
 
 PATH="$poison:$PATH" run_bs --from=3 --to=4 --dry-run
 [ "$code" -eq 0 ] || fail "bootstrap --from=3 --to=4 --dry-run exit $code"
@@ -313,23 +329,52 @@ grep -Eq '^BUILD\|.*/bin/simple(\.exe)?\|' "$trace_file" || fail "Step C: releas
 key_c=$(sed -n 's/^cache_key=//p' "$live_out/p4-from-p3b/debug-build.cache-key")
 [ "$key_a" != "$key_c" ] || fail "Step C: debug cache key did not change after source edit"
 
-# Step D: Change --needed-backends -> cache MISS -> rebuilds debug & builds real backend_c dynlib (never llvm_lib)
+# Step D: Change --needed-backends=all -> cache MISS -> rebuilds debug & builds real backend_c dynlib (never llvm_lib)
 : >"$trace_file"
 code=0
 sh "$live_fx/scripts/bootstrap/phase4.shs" \
   --source-root="$live_fx" --output="$live_out" --runtime-path="$live_fx/runtime" \
   --p3b-bin="$live_fx/mock-p3b${exe_suf}" --jobs=1 --no-internal-linker-gate \
-  --needed-backends=c,llvm_lib --bootstrap-receipt="$live_fx/valid-s4.rcpt" >"$log" 2>&1 || code=$?
-[ "$code" -eq 0 ] || fail "Step D: live phase4 needed-backends=c,llvm_lib exit $code"
+  --needed-backends=all --bootstrap-receipt="$live_fx/valid-s4.rcpt" >"$log" 2>&1 || code=$?
+[ "$code" -eq 0 ] || fail "Step D: live phase4 needed-backends=all exit $code"
 grep -q '^BUILD|.*/bin/simple-debug' "$trace_file" || fail "Step D: simple-debug did not rebuild when needed-backends changed"
 grep -q '^BUILD|.*/bin/lib/libbackend_c-.*-v1-debug\.' "$trace_file" || fail "Step D: debug backend_c dynlib not built"
 grep -q '^BUILD|.*/bin/lib/libbackend_c-.*-v1\.' "$trace_file" || fail "Step D: release backend_c dynlib not built"
 grep -q 'libbackend_llvm_lib' "$trace_file" && fail "Step D: static llvm_lib must not be built as dynlib"
 
-# Step E: P3 on unchanged source -> NEVER skips debug build
-run_live_p3
-[ "$code" -eq 0 ] || fail "Step E: live phase3 on unchanged source exit $code"
-grep -q '^BUILD|.*/bin/simple-debug' "$trace_file" || fail "Step E: phase3 must never skip debug build"
+# Step D3: --invalidate=4 and P4a plugin/dynlib selector changes cause cache MISS
+: >"$trace_file"
+code=0
+sh "$live_fx/scripts/bootstrap/phase4.shs" \
+  --source-root="$live_fx" --output="$live_out" --runtime-path="$live_fx/runtime" \
+  --p3b-bin="$live_fx/mock-p3b${exe_suf}" --jobs=1 --no-internal-linker-gate \
+  --needed-backends=all --invalidate=4 --bootstrap-receipt="$live_fx/valid-s4.rcpt" >"$log" 2>&1 || code=$?
+[ "$code" -eq 0 ] || fail "Step D3: live phase4 --invalidate=4 exit $code"
+grep -q '^BUILD|.*/bin/simple-debug' "$trace_file" || fail "Step D3: --invalidate=4 did not rebuild simple-debug"
+
+: >"$trace_file"
+code=0
+SIMPLE_STAGE4_INCLUDE_PLUGINS=1 sh "$live_fx/scripts/bootstrap/phase4.shs" \
+  --source-root="$live_fx" --output="$live_out" --runtime-path="$live_fx/runtime" \
+  --p3b-bin="$live_fx/mock-p3b${exe_suf}" --jobs=1 --no-internal-linker-gate \
+  --needed-backends=all --bootstrap-receipt="$live_fx/valid-s4.rcpt" >"$log" 2>&1 || code=$?
+[ "$code" -eq 0 ] || fail "Step D4: live phase4 SIMPLE_STAGE4_INCLUDE_PLUGINS=1 exit $code"
+grep -q '^BUILD|.*/bin/simple-debug' "$trace_file" || fail "Step D4: SIMPLE_STAGE4_INCLUDE_PLUGINS=1 must invalidate debug cache key"
+
+# Step D5: P3 on unchanged source never skips debug build, and --no-verify does NOT suppress
+# check-gpu-provider-dynload-registry.shs on a subsequent verified cache-hit run
+run_live_p3 --no-verify
+[ "$code" -eq 0 ] || fail "Step D5a: phase3 --no-verify exit $code"
+grep -q '^BUILD|.*/bin/simple-debug' "$trace_file" || fail "Step D5a: phase3 must never skip debug build"
+grep -q '^GPU_DYNLOAD_CHECK$' "$trace_file" && fail "Step D5a: --no-verify should skip gpu dynload check"
+grep -q '^gpu_dynload_checked=0$' "$live_out/p4-from-p3b/debug-build.cache-key" || fail "Step D5a: expected gpu_dynload_checked=0"
+
+run_live_p4
+[ "$code" -eq 0 ] || fail "Step D5b: subsequent verified phase4 exit $code"
+grep -q 'Skipping debug build (content-keyed key=' "$log" || fail "Step D5b: expected debug build skip"
+grep -q '^BUILD|.*/bin/simple-debug' "$trace_file" && fail "Step D5b: simple-debug must not rebuild"
+grep -q '^GPU_DYNLOAD_CHECK$' "$trace_file" || fail "Step D5b: verified cache-hit run MUST still run gpu dynload check"
+grep -q '^gpu_dynload_checked=1$' "$live_out/p4-from-p3b/debug-build.cache-key" || fail "Step D5b: expected gpu_dynload_checked=1 after verified run"
 
 # Step F: P4 --fresh-cache on unchanged source -> NEVER skips debug build
 run_live_p4 --fresh-cache

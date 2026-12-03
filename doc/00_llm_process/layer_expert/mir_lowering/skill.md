@@ -1258,6 +1258,18 @@ twin" in `doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`.
 Tests: `struct_literal_inline_field_in_place.rs`,
 `struct_param_copy_exit_free.rs`, `returned_result_free.rs`.
 
+## Inner-free plans are trees (seed, 2026-12-03)
+
+`fresh_inner_fields`, `entry_copy_deep_value_fields` and `ParamCopyFree::inner`
+hold `returned_struct_free::InnerFree { index, ty, nested }`, not flat
+`(index, type)` pairs. Literal leaves list every level of inline literal
+(`literal_inner_fields`); entry copies list the `AggregateFieldCopy.nested`
+tree of `struct_deep_fields`. Combine plans only with `intersect_inner`
+(recursive); `Vec::contains` on trees silently drops whole fields.
+`emit_guarded_struct_free_with_inner` frees children first. Caller proofs
+(scalar field chains) are depth-independent. Tests:
+`returned_struct_deep_inner_free.rs`.
+
 
 ## 2026-12-03 — pure-Simple twin, slice 2: factory results, lends, loop exits (todo 611)
 
@@ -1370,3 +1382,36 @@ Tests: `struct_literal_inline_field_in_place.rs`,
   and `test/01_unit/compiler/backend/k1_jit_object_method_lend_release_exec_spec.spl`.
   Five slice-2 pins moved on purpose (`k_method`, `k_me`, `k_forward`,
   `k_receiver`, `k_me_receiver`: 0 to 1).
+
+## Literal-bound struct locals released on native (seed, 2026-12-03)
+
+`val p = S(..)` (value struct) joins `StructReturnReleases::release_locals`
+via `literal_locals`; the todo-611 `block_release_locals` path that also
+covers it is JIT-only (`block_array_release`), so native freed nothing.
+Lends: bare args at `literal_lend_params` = `entry_copy_params` +
+`compute_leaf_borrow_params` (non-`mut` read-only leaf), confirmed by
+`confirm_param_copy_lends` (entries share `param_copy_lends`, keyed by local
+index); `emit_struct_release_of_local` skips the free while any lend of the
+local is unconfirmed. Trap: a probe that reads an alias only inside the same
+iteration cannot see a wrong free at list end; hold the alias in an outer
+`var` across iterations (`relay_mut`, generic identity). Tests:
+`struct_literal_local_release.rs`.
+
+## Site F, lent entry copy, heap-Err release: pure-Simple twin of #13963 (2026-12-03)
+
+- Site F: the twin's struct construct never copied a field initialiser, so the
+  seed's in-place literal fix needs no twin. Local and global initialisers are
+  shared, not snapshotted (a named gap); pinned by
+  `struct_literal_inline_field_in_place_spec.spl`.
+- Lent entry copy: `rsf_param_copy_exit_plan_v1` replaces
+  `struct_param_copy_escapes_v1`. Bare lends to `entry_copy_params` positions
+  are planned while `arg_temp_enabled` holds and confirmed in the call arm by
+  `confirm_param_copy_lends_v1`; confirmed must equal planned or the copy is
+  kept. In a plain frame where every field chain ends in a primitive scalar,
+  the deep-copied inner blocks are freed too (`emit_param_copy_frees_v1`
+  `inner_lists`). Spec: `struct_param_copy_free_on_exit_spec.spl`.
+- Heap `Err`: `rsf_wrapped_enum_name_v1` admits any `Err` type, because
+  `emit_wrapped_release_v1` was always variant-gated. Spec:
+  `returned_result_free_spec.spl`.
+- Bug doc: "Pure-Simple twin of #13963" in
+  `doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`.

@@ -820,3 +820,89 @@ fn for_loop_over_a_local_a_callee_shrinks_through_a_closure_sees_the_entry_conte
         "21\n",
     );
 }
+
+/// A `for` loop inside a lambda. HIR drops the lambda's locals from the
+/// enclosing function's table, and the loop's counter slot was allocated at
+/// the table's end, which was the loop variable's (or a lambda parameter's)
+/// index: the element overwrote the counter, the loop ran once or skipped
+/// elements, and the lambda returned the wrong element. Each lambda sits in a
+/// function with few locals of its own; in a larger `main` the indices did
+/// not meet and the loop was right by accident.
+/// Bug: doc/08_tracking/bug/jit_lambda_loop_return_element_2026-12-03.md
+#[test]
+fn for_loop_in_a_lambda_returns_the_matching_element() {
+    assert_success_parity(
+        "lambda_for_return.spl",
+        "fn closure_over_local():\n    val xs = [1, 2, 3]\n    val f = \\k:\n        for x in xs:\n            if x > k:\n                return x\n        0\n    print f(0)\n    print f(1)\n    print f(2)\n    print f(5)\nfn array_as_parameter():\n    val g = \\ys, k:\n        for y in ys:\n            if y > k:\n                return y\n        0\n    print g([10, 20, 30, 40, 50], 15)\nfn computed_return():\n    val h = \\k:\n        for x in [10, 20, 30]:\n            if x == k:\n                return x * 100\n        0\n    print h(20)\n    print h(30)\nfn summed():\n    val xs = [1, 2, 3, 4]\n    val f = \\k:\n        var s = 0\n        for x in xs:\n            s = s + x * k\n        s\n    print f(1)\n    print f(10)\nfn main():\n    closure_over_local()\n    array_as_parameter()\n    computed_return()\n    summed()\n",
+        "1\n2\n3\n0\n20\n2000\n3000\n10\n100\n",
+    );
+}
+
+/// Item 11. A tuple pattern matches only a tuple, as on the interpreter: a
+/// length-2 array (declared `[i64]` or untyped) matched `case (a, b)` through
+/// an `rt_array_len_safe` alternative.
+#[test]
+fn tuple_pattern_matches_only_a_tuple() {
+    assert_success_parity(
+        "tuple_only.spl",
+        "fn kind(v) -> text:\n    match v:\n        case (a, b): \"tup2\"\n        case [a, b]: \"arr2\"\n        case _: \"other\"\nfn tk(xs: [i64]) -> text:\n    match xs:\n        case (a, b): \"tup2\"\n        case [a, b]: \"arr2\"\n        case _: \"other\"\nfn main():\n    val xs: [i64] = [1, 2]\n    print kind(xs)\n    print tk(xs)\n    print kind((1, 2))\n    print kind(\"ab\")\n    print kind([1, 2, 3])\n    print kind((1, 2, 3))\n    for p in {\"a\": 1}:\n        print kind(p)\n    for p in [5, 6].enumerate():\n        print kind(p)\n    if val (e, f) = xs:\n        print \"iflet\"\n    else:\n        print \"iflet-miss\"\n",
+        "arr2\narr2\ntup2\nother\nother\nother\ntup2\ntup2\ntup2\niflet-miss\n",
+    );
+}
+
+/// Item 11, native lane: the C runtime keeps a tuple as an array flagged
+/// TUPLE, and its `rt_tuple_len` answers the length of any array, so
+/// `V([1, 2])` matched `V((a, b))`.
+#[test]
+fn native_tuple_pattern_matches_only_a_tuple() {
+    let dir = tempdir().expect("tempdir");
+    let source = dir.path().join("native_tuple_pattern.spl");
+    fs::write(&source, "enum W:\n    V(any)\nfn kind(w: W) -> text:\n    match w:\n        case V((a, b)): \"tup2\"\n        case V([a, b]): \"arr2\"\n        case _: \"other\"\nfn main():\n    print kind(W.V([1, 2]))\n    print kind(W.V((1, 2)))\n    print kind(W.V(\"ab\"))\n    print kind(W.V(5))\n    print kind(W.V(nil))\n    print kind(W.V((1, 2, 3)))\n").expect("write source");
+    let binary = dir.path().join("native_tuple_pattern");
+    Command::new(assert_cmd::cargo::cargo_bin!("simple"))
+        .current_dir(project_root())
+        .arg("compile")
+        .arg(&source)
+        .arg("--native")
+        .arg("-o")
+        .arg(&binary)
+        .assert()
+        .success();
+    let output = Command::new(&binary).output().expect("run native binary");
+    assert_eq!(output.status.code(), Some(0), "native exit code");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "arr2\ntup2\nother\nother\nother\nother\n"
+    );
+}
+
+/// Nested lambdas on a native build (the strict JIT refuses a lambda inside a
+/// lambda): an inner lambda reading its own parameter in a `for` loop, one
+/// capturing an outer lambda's local, two sibling inner lambdas, a lambda
+/// built inside a loop, and an `f64` accumulator. HIR used to truncate the
+/// function's local table after each lambda body, so lambda locals shared
+/// indices with each other, with the parent's later locals and with the `for`
+/// counter (base printed `4 46 7 24` and stopped). Every lambda local now has
+/// its own index. The lambdas are bound with a declared `fn(i64) -> ..` type:
+/// an untyped call boundary between two lambdas is a separate native defect
+/// (follow-ups item 13).
+/// Bug: doc/08_tracking/bug/jit_lambda_loop_return_element_2026-12-03.md
+#[test]
+fn native_nested_lambdas_with_for_loops_keep_their_locals_apart() {
+    let dir = tempdir().expect("tempdir");
+    let source = dir.path().join("native_nested_lambdas.spl");
+    fs::write(&source, "fn own_param():\n    val xs = [1, 2, 3, 4]\n    val outer: fn(i64) -> i64 = \\k:\n        val inner: fn(i64) -> i64 = \\j:\n            var s = 0\n            for x in xs:\n                s = s + j\n            s\n        inner(k)\n    print outer(2)\nfn captures_outer_local():\n    val xs = [1, 2, 3]\n    val outer: fn(i64) -> i64 = \\k:\n        val m = k * 10\n        val inner: fn(i64) -> i64 = \\j:\n            var s = 0\n            for x in xs:\n                s = s + x + m + j\n            s\n        inner(1)\n    print outer(2)\nfn siblings():\n    val xs = [1, 2, 3]\n    val outer: fn(i64) -> i64 = \\k:\n        val a: fn(i64) -> i64 = \\j:\n            var s = 0\n            for x in xs:\n                s = s + x * j\n            s\n        val b: fn(i64) -> i64 = \\j:\n            var t = 0\n            for x in xs:\n                if x > j:\n                    return x\n            t\n        a(k) + b(k)\n    print outer(1)\nfn in_loop():\n    val xs = [1, 2, 3]\n    var total = 0\n    for y in xs:\n        val f: fn(i64) -> i64 = \\j:\n            var s = 0\n            for x in xs:\n                s = s + x * j\n            s\n        total = total + f(y)\n    print total\nfn f64_acc():\n    val xs = [1.0, 2.0, 3.0, 4.0, 5.0]\n    val f: fn(i64) -> f64 = \\k:\n        var s = 0.0\n        for x in xs:\n            s = s + x\n        s\n    print f(0)\nfn main():\n    own_param()\n    captures_outer_local()\n    siblings()\n    in_loop()\n    f64_acc()\n").expect("write source");
+    let binary = dir.path().join("native_nested_lambdas");
+    Command::new(assert_cmd::cargo::cargo_bin!("simple"))
+        .current_dir(project_root())
+        .arg("compile")
+        .arg(&source)
+        .arg("--native")
+        .arg("-o")
+        .arg(&binary)
+        .assert()
+        .success();
+    let output = Command::new(&binary).output().expect("run native binary");
+    assert_eq!(output.status.code(), Some(0), "native exit code; stderr: {}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "8\n69\n8\n36\n15.0\n");
+}

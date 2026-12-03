@@ -1,0 +1,96 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+"""
+# An inline struct-literal field is built in place (#13963 twin pin)
+
+The seed snapshotted every value-struct field initialiser at construction
+(site F) and leaked the source block of an inline literal
+(`Memo(.., inner: Inner(v: n))`); #13963 stores that literal's own block.
+The pure-Simple `lower_struct_construct_core` has no site-F copy at all: every
+field operand goes straight into the outer `Aggregate`. These examples pin
+that, mirroring the seed's `struct_literal_inline_field_in_place.rs`
+positives: one `Aggregate(Struct)` per literal, and the inner literal's own
+register stored raw in the outer one. The last example pins what the twin
+does for the initialisers the seed keeps a copy for (local, parameter, global,
+field, call result).
+See doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.mir.mir_instructions.*
+
+val IN_PLACE_SOURCE = "struct Inner:\n    v: i64\n\nstruct Memo:\n    content: text\n    length: i64\n    inner: Inner\n\nstruct Outer:\n    m: Memo\n    n: i64\n\nstruct Holder:\n    inner: Inner\n\nval G_INNER = Inner(v: 1)\n\nfn mk_inner(n: i64) -> Inner:\n    Inner(v: n)\n\nfn make(n: i64) -> Memo:\n    Memo(content: \"m\", length: n, inner: Inner(v: n))\n\nfn make_nested(n: i64) -> Outer:\n    Outer(m: Memo(content: \"m\", length: n, inner: Inner(v: n)), n: n)\n\nfn make_bound(n: i64) -> i64:\n    val m = Memo(content: \"m\", length: n, inner: Inner(v: n))\n    m.inner.v\n\nfn from_local(n: i64) -> Memo:\n    val i = Inner(v: n)\n    Memo(content: \"m\", length: n, inner: i)\n\nfn from_param(i: Inner) -> Memo:\n    Memo(content: \"m\", length: 1, inner: i)\n\nfn from_global() -> Memo:\n    Memo(content: \"m\", length: 1, inner: G_INNER)\n\nfn from_field(h: Holder) -> Memo:\n    Memo(content: \"m\", length: 1, inner: h.inner)\n\nfn from_call(n: i64) -> Memo:\n    Memo(content: \"m\", length: n, inner: mk_inner(n))\n"
+
+var _IN_PLACE_MIR: MirModule? = None
+
+fn in_place_mir() -> MirModule:
+    if not _IN_PLACE_MIR.?:
+        val ast = parse_full_frontend(IN_PLACE_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+        var modules: Dict<text, Module> = {}
+        modules["app.main"] = ast
+        val sources = [SourceFile(path: "app/main.spl", content: IN_PLACE_SOURCE, module_name: "app.main")]
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var lowering = hirlowering_for_module("app.main", surfaces)
+        val hir = lowering.lower_module(ast)
+        var providers: Dict<text, HirModule> = {}
+        providers["app.main"] = hir
+        var mir_lowering = MirLowering.new(hir.symbols)
+        mir_lowering.prescan_module_struct_names(providers, "app.main")
+        _IN_PLACE_MIR = Some(mir_lowering.lower_module(hir))
+    _IN_PLACE_MIR.unwrap()
+
+fn struct_aggregates(mir_function_name: text) -> [i64]:
+    """[struct Aggregate count, struct Aggregates whose dest is an operand of another struct Aggregate];
+    [-1, -1] when the function is missing."""
+    for function in in_place_mir().functions.values():
+        if function.name == mir_function_name or function.name.ends_with(".{mir_function_name}") or function.name.ends_with("__{mir_function_name}"):
+            var dests: [i64] = []
+            var operand_ids: [i64] = []
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Aggregate(dest, AggregateKind.Struct(_), operands):
+                            dests.push(dest.id)
+                            for op in operands:
+                                operand_ids.push(rsf_operand_local_id_v1(op))
+                        case _: ()
+            var raw = 0
+            for d in dests:
+                if operand_ids.contains(d):
+                    raw = raw + 1
+            return [dests.len(), raw]
+    [-1, -1]
+
+describe "inline struct-literal field built in place (#13963 twin pin)":
+    it "stores an inline literal's own block, no copy":
+        expect(struct_aggregates("make")).to_equal([2, 1])
+
+    it "builds nested inline literals each in place":
+        expect(struct_aggregates("make_nested")).to_equal([3, 2])
+
+    it "builds the inline literal of a bound outer in place":
+        expect(struct_aggregates("make_bound")[0]).to_equal(2)
+
+    it "pins the twin's sharing for initialisers the seed copies at site F (known gap)":
+        # The seed snapshots these; the twin stores the source block itself (no site-F copy
+        # anywhere). from_local / from_global therefore share the local's / the global's block
+        # with the new Memo. Recorded in the bug doc as a twin gap, not endorsed: a change here
+        # must update the doc.
+        expect(struct_aggregates("from_local")).to_equal([2, 1])
+        expect(struct_aggregates("from_param")).to_equal([2, 0])
+        expect(struct_aggregates("from_global")).to_equal([1, 0])
+        expect(struct_aggregates("from_field")).to_equal([3, 0])
+        expect(struct_aggregates("from_call")).to_equal([1, 0])

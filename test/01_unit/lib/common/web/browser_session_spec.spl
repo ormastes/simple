@@ -747,6 +747,105 @@ describe "BrowserSession page loading":
             "https://example.com/retry.png"
         )
 
+    it "paints the load-error image for a failed inline background":
+        # @req REQ-WEB-BROWSER-021
+        # @capture(protocol_json): paints the load-error image for a failed inline background evidence retained for review
+        step("paints the load-error image for a failed inline background")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.com/index.html",
+            "<html><body style='margin:0'><div id='stage' style=\"" +
+            "display:block;width:4px;height:4px;background-color:#102030;" +
+            "background-image:url(broken.png)\"></div></body></html>"
+        ).is_ok()).to_be(true)
+        val image = session.take_pending_request().unwrap()
+        expect(image.url).to_equal("https://example.com/broken.png")
+        expect(session.render_html_document()).to_contain(
+            image.image_resource_key
+        )
+
+        step("Commit a 503 and render the load-error paint")
+        expect(session.commit_network_response(BrowserResponse.create(
+            image.id, "image", image.url, 503, "", "", ""
+        )).is_ok()).to_be(true)
+        expect(_image_state_count(session, "failed")).to_equal(1)  # oracle: the 503 keeps one failed binding on the node
+        val render_html = session.render_html_document()
+        expect(render_html).to_contain("simple-blocked-image:load-error")
+        expect(render_html.contains(image.image_resource_key)).to_be(false)  # oracle: the stale render key no longer names the node's image
+        var background = 0
+        for pixel in session.render(4, 4).pixel_data:
+            if pixel == 0xFF102030u32:
+                background = background + 1
+        expect(background).to_equal(16)  # oracle: like Chrome, a failed background image paints nothing, so the 4x4 background colour fills every pixel
+
+        step("Keep the load-error paint across an unrelated style write")
+        expect(session.eval_script(
+            "document.getElementById('stage').style.width = '3px'"
+        ).is_ok()).to_be(true)
+        expect(session.take_pending_request()).to_be_nil()
+        expect(session.render_html_document()).to_contain(
+            "simple-blocked-image:load-error"
+        )
+        var narrowed = 0
+        for pixel in session.render(4, 4).pixel_data:
+            if pixel == 0xFF102030u32:
+                narrowed = narrowed + 1
+        expect(narrowed).to_equal(12)  # oracle: the 3x4 box still shows only its background colour
+
+    it "keeps an admitted inline background across an unrelated style write":
+        # @req REQ-WEB-BROWSER-021
+        # @capture(protocol_json): keeps an admitted inline background across an unrelated style write evidence retained for review
+        step("keeps an admitted inline background across an unrelated style write")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.com/index.html",
+            "<html><body style='margin:0'><div id='stage' style=\"" +
+            "display:block;width:4px;height:4px;background-color:#102030;" +
+            "background-image:url(ok.png)\"></div></body></html>"
+        ).is_ok()).to_be(true)
+        val image = session.take_pending_request().unwrap()
+        expect(session.commit_network_response(BrowserResponse.create(
+            image.id, "image", image.url, 200, "Content-Type: image/png",
+            _browser_image_png_hex(0xFF2468ACu32), ""
+        )).is_ok()).to_be(true)
+        expect(session.eval_script(
+            "document.getElementById('stage').style.width = '3px'"
+        ).is_ok()).to_be(true)
+        expect(session.take_pending_request()).to_be_nil()
+        expect(session.render_html_document()).to_contain(
+            image.image_resource_key
+        )
+        var painted = 0
+        for pixel in session.render(4, 4).pixel_data:
+            if pixel == 0xFF2468ACu32:
+                painted = painted + 1
+        expect(painted).to_equal(12)  # oracle: the repeated 1x1 image still fills the 3x4 box, as in Chrome
+
+    it "binds each stylesheet background once across style writes":
+        # @req REQ-WEB-BROWSER-021
+        # @capture(protocol_json): binds each stylesheet background once across style writes evidence retained for review
+        step("binds each stylesheet background once across style writes")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://example.com/index.html",
+            "<html><head><style>#stage{background-image:url(sheet.png)}" +
+            "</style></head><body><div id='stage'></div></body></html>"
+        ).is_ok()).to_be(true)
+        val image = session.take_pending_request().unwrap()
+        expect(session.commit_network_response(BrowserResponse.create(
+            image.id, "image", image.url, 200, "Content-Type: image/png",
+            _browser_image_png_hex(0xFF2468ACu32), ""
+        )).is_ok()).to_be(true)
+        expect(session.admitted_image_sources.len()).to_equal(1)
+        expect(session.eval_script(
+            "document.getElementById('stage').style.width = '3px'"
+        ).is_ok()).to_be(true)
+        expect(session.eval_script(
+            "document.getElementById('stage').style.height = '3px'"
+        ).is_ok()).to_be(true)
+        expect(session.take_pending_request()).to_be_nil()
+        expect(session.admitted_image_sources.len()).to_equal(1)  # oracle: reconcile keeps the one stylesheet binding instead of adding one per style write
+
     it "reuses prefetched class backgrounds without a second request":
         # @req REQ-WEB-BROWSER-022
         # @capture(protocol_json): reuses prefetched class backgrounds without a second request evidence retained for review

@@ -942,16 +942,7 @@ pub fn run_test_file_safe_mode(path: &Path, options: &super::types::TestOptions)
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setpgid(0, 0) == 0 {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::last_os_error())
-                }
-            });
-        }
+        cmd.process_group(0);
     }
 
     // Set environment variables
@@ -978,7 +969,7 @@ pub fn run_test_file_safe_mode(path: &Path, options: &super::types::TestOptions)
 
     // Wait for process with timeout
     let timeout_duration = Duration::from_secs(options.safe_mode_timeout);
-    let wait_result = wait_with_timeout(child, timeout_duration);
+    let wait_result = wait_with_timeout(child, timeout_duration, cfg!(unix));
 
     let duration_ms = start.elapsed().as_millis() as u64;
 
@@ -1884,73 +1875,137 @@ fn platform_release_binary_candidates() -> Vec<PathBuf> {
     candidates
 }
 
-/// Wait for a process with timeout
+/// Wait for a process with timeout.
 ///
-/// Spawns a thread to wait for the child process and uses a channel with timeout.
-/// The thread is properly joined on success, and on timeout the process is killed
-/// (which will cause the thread to exit when the child terminates).
-fn wait_with_timeout(mut child: std::process::Child, timeout: Duration) -> Result<(i32, String, String), String> {
-    use std::thread;
+/// Keeps `child` un-reaped on the calling thread until either stdout/stderr hit EOF
+/// and the process exits, or `timeout` expires. Keeping `child` un-reaped guarantees
+/// its PID remains pinned in the process table (eliminating PID-reuse races) and
+/// ensures zombie-child + pipe-holding-descendant timeouts still reap the entire
+/// process group on Linux, macOS, and FreeBSD.
+fn wait_with_timeout(
+    mut child: std::process::Child,
+    timeout: Duration,
+    own_process_group: bool,
+) -> Result<(i32, String, String), String> {
+    use std::io::Read;
     use std::sync::mpsc;
+    use std::thread;
 
-    let (tx, rx) = mpsc::channel();
     let child_id = child.id();
+    let deadline = Instant::now() + timeout;
 
-    // Spawn a thread to wait for the child
-    // Thread lifecycle:
-    // - On success: joined below after receiving result
-    // - On timeout: child is killed, thread will exit when wait_with_output returns
-    let handle = thread::spawn(move || {
-        let output = child.wait_with_output();
-        let _ = tx.send(output);
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let stdout_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        let _ = stdout_tx.send(buf);
     });
 
-    // Wait for the result with timeout
-    match rx.recv_timeout(timeout) {
-        Ok(Ok(output)) => {
-            // Clean up the thread - it should exit quickly since we have the output
-            let _ = handle.join();
-            let exit_code = output.status.code().unwrap_or(-1);
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-            Ok((exit_code, stdout, stderr))
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
         }
-        Ok(Err(e)) => {
-            // Process failed - thread should exit, try to join
-            let _ = handle.join();
-            Err(format!("Process failed: {}", e))
+        let _ = stderr_tx.send(buf);
+    });
+
+    let kill_and_reap = |child: &mut std::process::Child| {
+        // Timeout - kill the full process group (when caller spawned with
+        // `process_group(0)`) so subprocess trees cannot survive a timed-out test.
+        // Use libc::kill directly (never external `kill -TERM -<pid>`):
+        // procps-ng 4.0.4 `/usr/bin/kill` parses `-1xxxx` without `--`
+        // via getopt_long as optopt='1' and executes `kill(-1, SIGTERM)`,
+        // terminating every process owned by the current UID.
+        // `child` has not been reaped yet, so `child_id` cannot have been reused.
+        #[cfg(unix)]
+        {
+            if own_process_group && child_id > 1 && child_id <= i32::MAX as u32 {
+                let pid = child_id as libc::pid_t;
+                unsafe {
+                    if pid != libc::getpgrp() {
+                        libc::kill(-pid, libc::SIGTERM);
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
+                }
+            }
+            let _ = child.kill();
         }
+
+        #[cfg(windows)]
+        {
+            let _ = own_process_group;
+            use std::process::Command as StdCommand;
+            let _ = StdCommand::new("taskkill")
+                .args(&["/F", "/T", "/PID", &child_id.to_string()])
+                .status();
+            let _ = child.kill();
+        }
+
+        let _ = child.wait();
+    };
+
+    let drain_readers_briefly = |h1: thread::JoinHandle<()>, h2: thread::JoinHandle<()>| {
+        let wait_end = Instant::now() + Duration::from_millis(500);
+        while (!h1.is_finished() || !h2.is_finished()) && Instant::now() < wait_end {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if h1.is_finished() {
+            let _ = h1.join();
+        }
+        if h2.is_finished() {
+            let _ = h2.join();
+        }
+    };
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let stdout_bytes = match stdout_rx.recv_timeout(remaining) {
+        Ok(b) => b,
         Err(_) => {
-            // Timeout - kill the full process group first so subprocess trees
-            // cannot survive a timed-out isolated test.
-            #[cfg(unix)]
-            {
-                use std::process::Command as StdCommand;
-                let group_id = format!("-{}", child_id);
-                let _ = StdCommand::new("kill").arg("-TERM").arg(&group_id).status();
-                let _ = StdCommand::new("kill").arg("-KILL").arg(&group_id).status();
-                let _ = StdCommand::new("kill").arg("-KILL").arg(child_id.to_string()).status();
-            }
+            kill_and_reap(&mut child);
+            drain_readers_briefly(stdout_handle, stderr_handle);
+            return Err(format!("Test timed out after {} seconds", timeout.as_secs()));
+        }
+    };
 
-            #[cfg(windows)]
-            {
-                use std::process::Command as StdCommand;
-                let _ = StdCommand::new("taskkill")
-                    .args(&["/F", "/PID", &child_id.to_string()])
-                    .status();
-            }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let stderr_bytes = match stderr_rx.recv_timeout(remaining) {
+        Ok(b) => b,
+        Err(_) => {
+            kill_and_reap(&mut child);
+            drain_readers_briefly(stdout_handle, stderr_handle);
+            return Err(format!("Test timed out after {} seconds", timeout.as_secs()));
+        }
+    };
 
-            // Wait briefly for thread to notice the killed process and exit
-            // Don't block forever - if the thread doesn't exit quickly, let it go
-            let start = std::time::Instant::now();
-            while !handle.is_finished() && start.elapsed() < Duration::from_millis(500) {
-                thread::sleep(Duration::from_millis(10));
-            }
-            if handle.is_finished() {
-                let _ = handle.join();
-            }
+    let _ = stdout_handle.join();
+    let _ = stderr_handle.join();
 
-            Err(format!("Test timed out after {} seconds", timeout.as_secs()))
+    // Both pipes closed; poll try_wait() until child exits or deadline expires
+    // (handles children that close stdout/stderr early and then hang).
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let exit_code = status.code().unwrap_or(-1);
+                let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+                let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
+                return Ok((exit_code, stdout, stderr));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_and_reap(&mut child);
+                    return Err(format!("Test timed out after {} seconds", timeout.as_secs()));
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                return Err(format!("Process failed: {}", e));
+            }
         }
     }
 }
@@ -2203,6 +2258,11 @@ pub fn run_test_file_native_mode(
 
     let mut cmd = Command::new(&elf_path);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
     let child = match cmd.spawn() {
         Ok(c) => c,
@@ -2221,7 +2281,7 @@ pub fn run_test_file_native_mode(
     };
 
     let timeout_duration = Duration::from_secs(options.safe_mode_timeout);
-    let wait_result = wait_with_timeout(child, timeout_duration);
+    let wait_result = wait_with_timeout(child, timeout_duration, cfg!(unix));
     let duration_ms = start.elapsed().as_millis() as u64;
 
     match wait_result {
@@ -3063,5 +3123,172 @@ describe "bitmap":
             wrapped_source.contains("    RowBitmap,\n    build_bitmap_eq_u32_predicate\n}"),
             "multiline import members should remain inside the braced import block"
         );
+    }
+
+    #[cfg(unix)]
+    struct TestProcessCleanup {
+        pgid: Option<libc::pid_t>,
+        pids: Vec<libc::pid_t>,
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestProcessCleanup {
+        fn drop(&mut self) {
+            unsafe {
+                if let Some(pgid) = self.pgid {
+                    if pgid > 1 && pgid != libc::getpgrp() {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
+                for &pid in &self.pids {
+                    if pid > 1 {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn pid_is_live_non_zombie(pid: libc::pid_t) -> bool {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{}/stat", pid)) {
+            if let Some(after_comm) = stat.rfind(") ") {
+                if stat[after_comm + 2..].starts_with('Z') {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_with_timeout_kills_child_process_group_without_external_kill() {
+        use std::os::unix::process::CommandExt;
+
+        let tempdir = tempdir().expect("tempdir");
+        let pid_file = tempdir.path().join("grandchild.pid");
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("sleep 30 & printf '%s\\n' \"$!\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; wait")
+            .arg("_")
+            .arg(&pid_file)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd.process_group(0);
+
+        let child = cmd.spawn().expect("spawn sh");
+        let child_pid = child.id() as libc::pid_t;
+        let mut cleanup = TestProcessCleanup {
+            pgid: Some(child_pid),
+            pids: vec![child_pid],
+        };
+
+        // Poll until atomic rename delivers a parseable grandchild PID.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let grandchild_pid: libc::pid_t = loop {
+            if let Ok(contents) = fs::read_to_string(&pid_file) {
+                if let Ok(parsed) = contents.trim().parse::<libc::pid_t>() {
+                    break parsed;
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for grandchild pid file");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        cleanup.pids.push(grandchild_pid);
+
+        let res = wait_with_timeout(child, Duration::from_millis(150), true);
+        assert!(res.is_err(), "expected timeout error");
+        assert!(res.unwrap_err().contains("timed out"));
+
+        // Verify both child and grandchild are gone (or zombie in containers) within 1s.
+        let reap_deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < reap_deadline
+            && (pid_is_live_non_zombie(child_pid) || pid_is_live_non_zombie(grandchild_pid))
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !pid_is_live_non_zombie(grandchild_pid),
+            "grandchild should be killed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_with_timeout_kills_pipe_holding_grandchild_after_child_exits() {
+        use std::os::unix::process::CommandExt;
+
+        let tempdir = tempdir().expect("tempdir");
+        let pid_file = tempdir.path().join("orphan.pid");
+
+        // Child exits immediately into zombie state while grandchild keeps stdout open.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("sleep 30 & printf '%s\\n' \"$!\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; exit 0")
+            .arg("_")
+            .arg(&pid_file)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd.process_group(0);
+
+        let child = cmd.spawn().expect("spawn sh");
+        let child_pid = child.id() as libc::pid_t;
+        let mut cleanup = TestProcessCleanup {
+            pgid: Some(child_pid),
+            pids: vec![child_pid],
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let grandchild_pid: libc::pid_t = loop {
+            if let Ok(contents) = fs::read_to_string(&pid_file) {
+                if let Ok(parsed) = contents.trim().parse::<libc::pid_t>() {
+                    break parsed;
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for orphan pid file");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        cleanup.pids.push(grandchild_pid);
+
+        let res = wait_with_timeout(child, Duration::from_millis(150), true);
+        assert!(res.is_err(), "expected timeout error when grandchild holds pipe open");
+
+        let reap_deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < reap_deadline && pid_is_live_non_zombie(grandchild_pid) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !pid_is_live_non_zombie(grandchild_pid),
+            "pipe-holding grandchild should be killed even when parent exited to zombie"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_with_timeout_does_not_kill_shared_process_group() {
+        // Spawn child WITHOUT process_group(0), so it shares our PGID.
+        // Passing own_process_group=false must kill only the child PID, never our own PGID.
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("30").stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = cmd.spawn().expect("spawn sleep");
+        let child_pid = child.id() as libc::pid_t;
+        let _cleanup = TestProcessCleanup {
+            pgid: None,
+            pids: vec![child_pid],
+        };
+
+        let res = wait_with_timeout(child, Duration::from_millis(150), false);
+        assert!(res.is_err(), "expected timeout error");
+        let reap_deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < reap_deadline && pid_is_live_non_zombie(child_pid) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!pid_is_live_non_zombie(child_pid), "child sleep should be killed");
     }
 }

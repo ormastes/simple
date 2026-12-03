@@ -2,7 +2,7 @@
 
 - **Filed:** 2026-12-03
 - **Severity:** P1 (wrong value, exit 0)
-- **Status:** OPEN
+- **Status:** FIXED (branch `work/jit-divergences-r2-20261203`)
 - **Affects:** seed Cranelift JIT lane (`SIMPLE_EXECUTION_MODE=jit`). The interpreter is right.
 - **Not a regression:** the output is identical on the base seed (`origin/release/1.0.0`
   `df8fade8082`, sha256 `276514ec...`) and on the seed of
@@ -54,10 +54,48 @@ Correct on the JIT with the same seeds:
 
 So it takes a lambda and a `for .. in` loop with a `return` inside it.
 
+## Cause
+
+Not the return edge. HIR numbers a lambda's parameters and body locals after
+the enclosing function's locals, then truncates the function's local table
+(`lower_lambda`, hir/lower/expr/control.rs), so those indices lie past the
+table MIR lowering starts from. The `for` lowering allocates its counter slot
+`__for_index_*` at `params.len() + locals.len()` of that table, which was the
+index of the loop variable (or a lambda parameter). The element was stored
+into the counter: `[1, 2, 3]` with `f(1)` read `x = 1`, the counter became
+`1 + 1 = 2`, the next read was `xs[2] = 3`. With `[10, 20, 30]` the counter
+became 11 after one element and the loop ended. A lambda without `return` is
+affected the same way (`s = s + x * k` over `[1, 2, 3, 4]` gave 4, not 10).
+It depends on how many locals the enclosing function has: in a `main` with
+more locals declared after the lambda, the indices do not meet, which is why
+the same lambdas can be right in one program and wrong in another. Every
+other MIR site that allocates a slot at `params.len() + locals.len()` inside a
+lambda body had the same exposure.
+
+## Fix
+
+`lower_lambda` (hir/lower/expr/control.rs) no longer truncates the local table
+after the body; it restores only the name mapping. Every lambda local keeps a
+function-wide index of its own and its declared type, so slots MIR allocates
+come after it, and a sibling or nested lambda, or a local declared after the
+lambda, never reuses its index.
+
+A first version (a29800607b5) kept the truncation and pre-declared the
+lambda's index range in MIR (`locals_end` on the Lambda node). Review found it
+broke nested lambdas on a native build: the outer lambda pre-declared the
+inner lambda's slots typed `any`, the inner pre-declare then did nothing, and
+the binary stopped with "value is not callable" (exit 70). It also left the
+index sharing between lambdas in place. Replaced by the HIR change above.
+
 ## Test
 
-None committed. A parity case belongs in
-`src/compiler_rust/driver/tests/jit_error_paths_parity.rs` with the fix; it is
-not added as an `#[ignore]` test, because CLAUDE.md does not allow skipped
-failing tests without approval. Expected stdout for the four-call form:
-`1\n2\n3\n0\n`.
+`for_loop_in_a_lambda_returns_the_matching_element` in
+`src/compiler_rust/driver/tests/jit_error_paths_parity.rs`, red before the
+fix: the four-call form (`1 2 3 0`), the array as a lambda parameter (`20`),
+`return x * 100` (`2000 3000`) and a summing lambda without `return`
+(`10 100`), each lambda in its own small function.
+`native_nested_lambdas_with_for_loops_keep_their_locals_apart` (native build;
+the strict JIT refuses a lambda inside a lambda): an inner lambda reading its
+own parameter in a loop, an inner lambda capturing an outer local, two sibling
+inner lambdas, a lambda built inside a loop and an `f64` accumulator. Base
+printed `4 46 7 24` and stopped. `lambda_locals_keep_their_own_slots` (HIR).
