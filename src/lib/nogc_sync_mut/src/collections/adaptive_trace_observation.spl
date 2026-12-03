@@ -11,7 +11,7 @@ use std.nogc_sync_mut.src.collections.adaptive_text_set.{
     AdaptiveSetAlgorithm, AdaptiveSetObservation, AdaptiveSetProfile, AdaptiveSetWorkloadProfile
 }
 use std.common.trace.data.data_observation_contracts.{
-    DataObservationV1, DataObservationKindV1, DataCollectionOpV1,
+    DataObservationV1, DataObservationKindV1, DataCollectionOpV1, DataMetricV1, DataMetricStateV1,
     data_metric_measured_v1, data_metric_not_measured_v1, data_metric_value_v1
 }
 use std.common.trace.data.data_observation_sink_v1.DataObservationSinkV1
@@ -70,14 +70,31 @@ pub fn adaptive_trace_publish_v1(observation: AdaptiveSetObservation, binding: A
             admitted = admitted + 1
     admitted
 
+fn adaptive_metric_lost_v1(metric: DataMetricV1) -> bool:
+    metric.state == DataMetricStateV1.Dropped or metric.state == DataMetricStateV1.Overflowed
+
+fn adaptive_trace_binding_has_loss_v1(records: [DataObservationV1], binding: AdaptiveTraceBindingV1) -> bool:
+    for record in records:
+        val matches_site = ((binding.lookup_site_id != 0 and record.site_id == binding.lookup_site_id) or
+            (binding.size_site_id != 0 and record.site_id == binding.size_site_id) or
+            (binding.transition_site_id != 0 and record.site_id == binding.transition_site_id))
+        if matches_site and (adaptive_metric_lost_v1(record.count) or adaptive_metric_lost_v1(record.aux)):
+            return true
+    false
+
 fn adaptive_trace_measured_v1(records: [DataObservationV1], site: u32) -> (i64, i64, bool):
     for record in records:
         if record.site_id == site:
+            if adaptive_metric_lost_v1(record.count) or adaptive_metric_lost_v1(record.aux):
+                return (0, 0, false)
+            if record.aux.state == DataMetricStateV1.Unsupported:
+                return (0, 0, false)
             match data_metric_value_v1(record.count):
                 case Ok(count):
-                    val aux = match data_metric_value_v1(record.aux):
-                        case Ok(value): value as i64
-                        case Err(_): 0
+                    val aux = match record.aux.state:
+                        case DataMetricStateV1.Measured: record.aux.value as i64
+                        case DataMetricStateV1.NotMeasured: 0
+                        case _: return (0, 0, false)
                     return (count as i64, aux, true)
                 case Err(_): return (0, 0, false)
     (0, 0, false)
@@ -86,9 +103,13 @@ fn adaptive_trace_measured_v1(records: [DataObservationV1], site: u32) -> (i64, 
 # record carries lookups/misses, the size record the peak; a container that
 # reached ordered storage live reports that in its transition record, which
 # the fold expresses as the probe/collision pair the ordered rule needs.
+# Any Dropped or Overflowed metric on a bound site fails closed to None so
+# incomplete observations never coerce into a zero miss count.
 pub fn adaptive_workload_profile_from_records_v1(records: [DataObservationV1], binding: AdaptiveTraceBindingV1,
                                                  site_id: text, target_profile_id: text,
                                                  profile: AdaptiveSetProfile) -> AdaptiveSetWorkloadProfile?:
+    if adaptive_trace_binding_has_loss_v1(records, binding):
+        return None
     val (lookups, misses, has_lookups) = adaptive_trace_measured_v1(records, binding.lookup_site_id)
     val (peak_size, _, has_size) = adaptive_trace_measured_v1(records, binding.size_site_id)
     if not has_lookups and not has_size:
