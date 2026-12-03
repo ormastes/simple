@@ -87,3 +87,19 @@ the actual Simple SSpec remains AUTHORED_UNRUN pending the admitted FullCLI.
 Run it with --mode=interpreter --assert-ran, along with the existing
 archive_stream_spec.spl and gzip_package_stream_v1_spec.spl.
 PAX, new admission policies, pooled HTTP and durable resume remain separate.
+
+### Local PAX metadata inspection (explicit future profile)
+
+`std.common.archive.pax_local::pax_local_metadata_v1` inspects one bounded
+local PAX payload, accepting unique ASCII relative `path` and decimal `size`
+records. It checks exact byte-prefixed record lengths, termination, duplicate
+keys, the 4 KiB metadata ceiling, and a caller's future regular-member size
+budget before returning optional typed fields. Unknown keys and ambiguous
+record encodings are rejected. This component is read-only and does not alter
+canonical USTAR parsing, archive activation, or host destination policy. Full
+PAX framing, following-member binding, resolved path collision checks, UTF-8,
+and native interoperability qualification remain separate implementation gates.
+
+Run `test/01_unit/app/pkg/archive_local_pax_spec.spl --mode=interpreter --assert-ran`
+with an admitted FullCLI. The authored scenarios require exact limits, optional
+fields, and malformed/ambiguous record refusal; no runtime PASS is claimed.

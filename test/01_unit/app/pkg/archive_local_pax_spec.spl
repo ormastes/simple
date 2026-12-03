@@ -1,0 +1,54 @@
+# AUTHORED_UNRUN: independent local PAX wire records, no extraction authority.
+"""
+Bounded local PAX metadata inspection
+
+## Overview
+
+Inspect a narrow local PAX profile for regular-member metadata. The production
+canonical USTAR reader is unchanged; this inspection never stages a file.
+
+**Requirements:** N/A
+**Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
+**Design:** doc/05_design/infra/package_stream_integrity_v1.md
+**Research:** N/A
+"""
+use std.spec.{describe, it, expect, step}
+use std.common.archive.pax_local.{pax_local_metadata_v1}
+
+fn _wire(value: text) -> [u8]:
+    var bytes: [u8] = []
+    for index in 0..value.byte_len():
+        bytes.push(value.byte_at(index) as u8)
+    bytes
+
+describe "Bounded local PAX metadata inspection":
+    it "decodes a path and payload-size record within exact budgets":
+        step("Inspect independent POSIX length-prefixed ASCII records")
+        val wire = _wire("31 path=share/simple/long-name\n12 size=123\n")
+        val metadata = pax_local_metadata_v1(wire, 43, 123).unwrap()
+        expect(metadata.path).to_equal(Some("share/simple/long-name"))
+        expect(metadata.size).to_equal(Some(123))
+        step("Enforce metadata and eventual payload byte budgets independently")
+        expect(pax_local_metadata_v1(wire, 42, 123).is_err()).to_be(true)
+        expect(pax_local_metadata_v1(wire, 43, 122).is_err()).to_be(true)
+
+    it "preserves absent fields and represents a zero-length regular member":
+        step("Inspect only a size field, leaving the path unspecified")
+        val metadata = pax_local_metadata_v1(_wire("9 size=0\n"), 9, 0).unwrap()
+        expect(metadata.path).to_equal(None)
+        expect(metadata.size).to_equal(Some(0))
+        step("Inspect a path-only field without fabricating a size")
+        val named = pax_local_metadata_v1(_wire("19 path=bin/simple\n"), 19, 0).unwrap()
+        expect(named.path).to_equal(Some("bin/simple"))
+        expect(named.size).to_equal(None)
+
+    it "refuses ambiguous or incomplete metadata records before returning a plan":
+        step("Refuse duplicate size fields and a noncanonical decimal")
+        expect(pax_local_metadata_v1(_wire("9 size=0\n9 size=0\n"), 64, 123).is_err()).to_be(true)
+        expect(pax_local_metadata_v1(_wire("13 size=0001\n"), 64, 123).is_err()).to_be(true)
+        step("Refuse an incomplete record and unsupported keys")
+        expect(pax_local_metadata_v1(_wire("12 size=123"), 64, 123).is_err()).to_be(true)
+        expect(pax_local_metadata_v1(_wire("12 time=123\n"), 64, 123).is_err()).to_be(true)
+        step("Refuse empty metadata and invalid inspection budget")
+        expect(pax_local_metadata_v1([], 64, 123).is_err()).to_be(true)
+        expect(pax_local_metadata_v1(_wire("9 size=0\n"), 4097, 123).is_err()).to_be(true)
