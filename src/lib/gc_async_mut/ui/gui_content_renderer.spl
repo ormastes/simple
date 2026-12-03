@@ -34,6 +34,7 @@ use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
 }
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.auto_lane.{
+    ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS,
     engine2d_auto_lane_platform_measured, engine2d_gui_window_auto_gpu_min_pixels,
     engine2d_gui_window_auto_lane
 }
@@ -695,8 +696,9 @@ pub class GuiContentEngineCache:
     doc/08_tracking/bug/gui_content_software_window_rss_growth_26mb_per_frame_2026-11-30.md).
     A CPU frame on the retained engine is pixel-identical to the one-shot one.
 
-    Unpinned ("" / "auto") windows inside the GUI window band
-    (`engine2d_gui_window_auto_lane`, decision D1) get a CPU first frame and
+    Unpinned ("" / "auto") windows inside the GUI window band (a 4K output,
+    `set_output_size`, and a large window;
+    `engine2d_gui_window_auto_lane`, decision D1) get a CPU first frame and
     a deferred Vulkan device: the first frame renders on the window's CPU
     engine and only marks the window pending; `start_deferred_devices()`
     (called after present) or the window's next frame creates the device,
@@ -711,8 +713,13 @@ pub class GuiContentEngineCache:
     # Lifetime counters: engines this cache created / shut down.
     engines_created: i64
     engines_released: i64
-    # GUI window band for unpinned requests; 0 = off (every window on CPU).
+    # GUI window band for unpinned requests: minimum output pixels (0 = off,
+    # every window on CPU) and minimum window pixels.
     auto_gpu_min_pixels: i64
+    auto_gpu_min_window_pixels: i64
+    # The compositor output (desktop) the windows are shown on.
+    output_width: i32
+    output_height: i32
     # Unpinned band windows served on CPU whose device is not started yet.
     auto_pending: [text]
     # Unpinned band windows whose device failed: CPU until released.
@@ -723,6 +730,8 @@ pub class GuiContentEngineCache:
             window_ids: [], engines: [], widths: [], heights: [], backends: [],
             engines_created: 0, engines_released: 0,
             auto_gpu_min_pixels: _gui_auto_gpu_min_pixels_from_env(),
+            auto_gpu_min_window_pixels: ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS,
+            output_width: 0, output_height: 0,
             auto_pending: [], auto_latched: [])
 
     fn live_count() -> i64:
@@ -767,7 +776,15 @@ pub class GuiContentEngineCache:
         """The band's lane for an unpinned window; measured on Linux only."""
         if not engine2d_auto_lane_platform_measured(platform_name()):
             return "software"
-        engine2d_gui_window_auto_lane(width, height, self.auto_gpu_min_pixels)
+        engine2d_gui_window_auto_lane(
+            self.output_width, self.output_height, width, height,
+            self.auto_gpu_min_pixels, self.auto_gpu_min_window_pixels)
+
+    me set_output_size(width: i32, height: i32):
+        """The compositor output the GUI windows are shown on (the band is
+        keyed on it: "GUI at 4K" means a 4K output)."""
+        self.output_width = width
+        self.output_height = height
 
     me _start_deferred_device(index: i64) -> bool:
         """Replace a pending window's CPU engine with a Vulkan device of the

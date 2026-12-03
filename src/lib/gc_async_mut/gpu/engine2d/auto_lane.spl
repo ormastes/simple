@@ -93,36 +93,50 @@ fn engine2d_backend_request_lane(requested: text, workload: text, width: i32, he
     requested
 
 
-# GUI content windows (decision D1, gpu offload replan 2026-12-01): an
-# unpinned window may render on vulkan only from 3840x2160 pixels, never on a
-# cuda lane, and only behind a CPU first frame with the device started
-# afterwards (`GuiContentEngineCache.render_selected`). Measured 2026-12-03 at
-# 3840x2160 (gpu_4k_sweep_probe, seed JIT, 0 px in every run): steady vulkan
-# is 0.38-0.43x software on both forms, but the IDE frame is 0.70-1.69x
-# (retained) and ~1.0x (one-shot), so the D1 bar (<= 0.5x on two forms AND
-# the IDE frame) is not met: the band is opt-in (SIMPLE_GUI_AUTO_GPU=4k) and
-# off by default until the IDE frame is fast enough.
-val ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS: i64 = 8294400
+# GUI content windows on a 4K output (decision D1, gpu offload replan
+# 2026-12-01): an unpinned window may render on vulkan only when the
+# compositor's OUTPUT is 3840x2160 pixels or more and the window itself is
+# large, never on a cuda lane, and only behind a CPU first frame with the
+# device started afterwards (`GuiContentEngineCache.render_selected`).
+# Measured 2026-12-03 with 3840x2160 content (gpu_4k_sweep_probe, seed JIT,
+# 0 px in every run): steady vulkan is 0.38-0.43x software on both forms, but
+# the IDE frame is 0.70-1.69x (retained) and ~1.0x (one-shot), so the D1 bar
+# (<= 0.5x on two forms AND the IDE frame) is not met: the band is opt-in
+# (SIMPLE_GUI_AUTO_GPU=4k) and off by default until the IDE frame is fast
+# enough.
+val ENGINE2D_AUTO_GUI_OUTPUT_MIN_PIXELS: i64 = 8294400
+# Smallest window in the band: 3840x1920. Only full-4K content (8,294,400 px)
+# was measured faster; a maximized hosted window on a 3840x2160 output has
+# 3832x2020 content (7,740,640 px: 48 px top work-area inset, 56 px taskbar,
+# 8 px frame, 36 px title), so the floor admits a maximized window with ~5 %
+# slack for chrome and keeps every unmeasured smaller window (< 89 % of the
+# output) on CPU.
+val ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS: i64 = 7372800
 
 fn engine2d_gui_window_auto_gpu_min_pixels(setting: text) -> Result<i64, text>:
-    """The GUI window band for a SIMPLE_GUI_AUTO_GPU value: "" / "off" = 0
-    (off, every window on software), "4k" = 3840x2160 pixels (vulkan only).
-    Any other value is an error, never a silent default."""
+    """The minimum OUTPUT size for a SIMPLE_GUI_AUTO_GPU value: "" / "off" =
+    0 (off, every window on software), "4k" = 3840x2160 pixels (vulkan
+    only). Any other value is an error, never a silent default."""
     val s = setting.trim().lower()
     if s == "" or s == "off":
         return Ok(0)
     if s == "4k":
-        return Ok(ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS)
+        return Ok(ENGINE2D_AUTO_GUI_OUTPUT_MIN_PIXELS)
     Err("SIMPLE_GUI_AUTO_GPU=" + setting + " is not one of: 4k, off")
 
-fn engine2d_gui_window_auto_lane(width: i32, height: i32, min_pixels: i64) -> text:
-    """Lane for an unpinned GUI content window: "vulkan" from `min_pixels`
-    pixels when the band is on (`min_pixels > 0`), "software" otherwise."""
-    if min_pixels <= 0 or width <= 0 or height <= 0:
+fn engine2d_gui_window_auto_lane(output_width: i32, output_height: i32,
+                                 width: i32, height: i32,
+                                 min_output_pixels: i64, min_window_pixels: i64) -> text:
+    """Lane for an unpinned GUI content window: "vulkan" when the band is on
+    (`min_output_pixels > 0`), the output has at least `min_output_pixels`
+    and the window at least `min_window_pixels`; "software" otherwise."""
+    if min_output_pixels <= 0 or output_width <= 0 or output_height <= 0 or width <= 0 or height <= 0:
         return "software"
-    if width.to_i64() * height.to_i64() >= min_pixels:
-        return "vulkan"
-    "software"
+    if output_width.to_i64() * output_height.to_i64() < min_output_pixels:
+        return "software"
+    if width.to_i64() * height.to_i64() < min_window_pixels:
+        return "software"
+    "vulkan"
 
 fn engine2d_auto_lane_platform_measured(platform: text) -> bool:
     """The rule covers the platform it was measured on (hosted Linux). Other
@@ -134,5 +148,5 @@ export ENGINE2D_AUTO_2D_MIN_PIXELS, ENGINE2D_AUTO_WEB_MIN_PIXELS
 export ENGINE2D_AUTO_2D_MAX_PIXELS, ENGINE2D_AUTO_WEB_MAX_PIXELS
 export engine2d_backend_request_is_unpinned, engine2d_auto_lane
 export engine2d_backend_request_lane, engine2d_auto_lane_platform_measured
-export ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS
+export ENGINE2D_AUTO_GUI_OUTPUT_MIN_PIXELS, ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS
 export engine2d_gui_window_auto_gpu_min_pixels, engine2d_gui_window_auto_lane

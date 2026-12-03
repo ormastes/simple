@@ -21,7 +21,8 @@ afterwards, so the first frame costs what software costs.
   is off (SIMPLE_GUI_AUTO_GPU unset or `off`, the default), on CPU with no
   device.
 
-The band is lowered to the test window here (`auto_gpu_min_pixels`) so the
+The band is keyed on the compositor output (`set_output_size`) and a window
+floor; both are lowered to the test window here so the
 mechanism runs at 152x84; the 4K numbers are in
 `test/05_perf/graphics_2d/gpu_4k_sweep_probe.spl` (`SWEEP_LANE=auto_gpu`).
 A host without a viable Vulkan device prints `not exercised` for the device
@@ -30,6 +31,12 @@ cases; it never passes silently.
 
 use std.spec.{describe, it, expect}
 use std.spec.step
+use common.window_protocol.geometry.{Size}
+use os.compositor.host_compositor_entry.{HostCompositor}
+use os.userlib.ipc_protocol.{COMP_CREATE_WINDOW}
+use std.gc_async_mut.gpu.engine2d.auto_lane.{
+    ENGINE2D_AUTO_GUI_OUTPUT_MIN_PIXELS, ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS, engine2d_gui_window_auto_lane
+}
 use common.ui.builder.{build_tree, column, row, label, button, checkbox}
 use common.ui.widget.{UIEvent, UITree}
 use nogc_sync_mut.ui.session.{UISession}
@@ -71,12 +78,22 @@ fn mismatches(a: [u32], b: [u32]) -> i64:
         i = i + 1
     diff
 
+fn window_index(comp: HostCompositor, id: i64) -> i64:
+    var i: i64 = 0
+    while i < comp.windows.len():
+        if comp.windows[i].id == id:
+            return i
+        i = i + 1
+    -1
+
 fn vulkan_live() -> bool:
     backend_probe_initialized(Engine2D.probe_backend_viable("vulkan"))
 
 fn banded_cache() -> GuiContentEngineCache:
     var cache = GuiContentEngineCache.empty()
+    cache.set_output_size(CONTENT_W, CONTENT_H)
     cache.auto_gpu_min_pixels = (CONTENT_W * CONTENT_H).to_i64()
+    cache.auto_gpu_min_window_pixels = (CONTENT_W * CONTENT_H).to_i64()
     cache
 
 fn render_auto(cache: GuiContentEngineCache, revision: i64) -> GuiContentBackendFrame:
@@ -193,9 +210,11 @@ describe "Unpinned GUI windows: CPU first frame, deferred Vulkan device (D1)":
         expect(shipped.start_deferred_devices()).to_equal(0)
         expect(shipped.engines_created).to_equal(1)
         shipped.release_all()
-        step("A band one pixel above the window keeps it on CPU")
+        step("A window floor one pixel above the window keeps it on CPU")
         var above = GuiContentEngineCache.empty()
-        above.auto_gpu_min_pixels = (CONTENT_W * CONTENT_H).to_i64() + 1
+        above.set_output_size(CONTENT_W, CONTENT_H)
+        above.auto_gpu_min_pixels = (CONTENT_W * CONTENT_H).to_i64()
+        above.auto_gpu_min_window_pixels = (CONTENT_W * CONTENT_H).to_i64() + 1
         val _a1 = render_auto(above, 1)
         val a2 = render_auto(above, 2)
         expect(a2.resolved_backend).to_equal("cpu")
@@ -203,3 +222,29 @@ describe "Unpinned GUI windows: CPU first frame, deferred Vulkan device (D1)":
         expect(above.engines_created).to_equal(1)
         above.release_all()
         reset_wm_chrome_theme()
+
+    it "puts a maximized window on a 3840x2160 output in the band and a small window out":
+        # @req REQ-2D-OFFLOAD-002
+        step("The hosted compositor's own maximize geometry on a 4K output")
+        var comp = HostCompositor.new_headless(Size.wh(3840, 2160))
+        comp.apply_bridge_request(
+            1, 10, COMP_CREATE_WINDOW.to_i64(), 0, "GUI", 40, 80, 800, 600,
+            "", 99, "wm.gui")
+        comp.apply_bridge_request(
+            2, 10, COMP_CREATE_WINDOW.to_i64(), 0, "GUI", 60, 90, 800, 600,
+            "", 99, "wm.gui")
+        comp.maximize_window(1)
+        val big = comp.windows[window_index(comp, 1)]
+        val small = comp.windows[window_index(comp, 2)]
+        # Content = window minus the 8 px frame and the 36 px title (as rendered).
+        val big_w = big.w - 8
+        val big_h = big.h - 36
+        val small_w = small.w - 8
+        val small_h = small.h - 36
+        print "[lane] gui-auto-gpu band geometry: maximized content={big_w}x{big_h} small content={small_w}x{small_h}"
+        val out = ENGINE2D_AUTO_GUI_OUTPUT_MIN_PIXELS
+        val win = ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS
+        expect(engine2d_gui_window_auto_lane(3840, 2160, big_w, big_h, out, win)).to_equal("vulkan")
+        expect(engine2d_gui_window_auto_lane(3840, 2160, small_w, small_h, out, win)).to_equal("software")
+        step("The same maximized window on a 2560x1440 output is out of the band")
+        expect(engine2d_gui_window_auto_lane(2560, 1440, big_w, big_h, out, win)).to_equal("software")

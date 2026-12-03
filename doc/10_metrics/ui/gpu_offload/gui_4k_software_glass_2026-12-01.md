@@ -147,6 +147,7 @@ retained, about 1.0x one-shot), so the D1 bar is **not met**. The band is opt-in
 error and leaves it off). The IDE does not use the GUI window band:
 it resolves `auto` through `engine2d_auto_lane("gui", 960, 600)`.
 
-Note: the content area of a maximized window on a 3840x2160 desktop is smaller than 3840x2160
-(frame, title bar, taskbar). With the band on, no window on a 4K desktop would reach it. Only
-content of 3840x2160 or more on a larger desktop would.
+Band keying: `SIMPLE_GUI_AUTO_GPU=4k` keys the band on the compositor output (3840x2160 pixels or
+more) plus a window floor of 3840x1920 (7,372,800 px). A maximized hosted window on a 3840x2160
+output has 3832x2020 content (7,740,640 px), so it is in the band. Smaller windows were not
+measured and stay on CPU.
