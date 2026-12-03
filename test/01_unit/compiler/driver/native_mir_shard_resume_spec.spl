@@ -25,11 +25,12 @@ or was overwritten by a build with a different capsule.
 use std.spec.step
 use std.spec.{describe, it, assert_equal, assert_true, assert_false}
 use std.nogc_sync_mut.io_runtime.{env_set, dir_create_all, dir_remove_all, file_write, getpid, file_hash_sha256_or_empty}
-use std.io_runtime.{file_size_raw}
+use std.io_runtime.{file_size_raw, dir_list_or_empty}
 use compiler.driver.driver_build.native_mir_shard.{
     native_mir_shard_claim_v1, native_mir_shard_publish_pass_v1,
     native_mir_shard_link_inputs_v1, native_mir_shard_smf_part_read_v1,
-    native_mir_shard_smf_part_write_v1,
+    native_mir_shard_smf_part_write_v1, native_mir_shard_record_hir_compile_errors_v1,
+    native_mir_shard_hir_compile_errors_recorded_v1,
     native_mir_shard_run_key_v1, native_mir_shard_run_key_mismatch_v1,
     native_mir_shard_run_key_selection_v1, native_mir_shard_resume_full_pass_line_v1,
     native_mir_shard_resume_adopt_v1}
@@ -79,6 +80,13 @@ describe "MIR shard resume run key":
             native_mir_shard_run_key_v1("compiler-a", "env-a", "guards-a", "lane-x", args, 9, 0, resume_selection("", "1", ""))), "lane")
         assert_equal(native_mir_shard_run_key_mismatch_v1(base,
             native_mir_shard_run_key_v1("compiler-a", "env-a", "guards-a", "default", args, 9, 4, resume_selection("", "1", ""))), "fork-workers")
+
+    it "requires a fresh MIR pass when standalone build and cache paths change":
+        # @req REQ-SSPEC-COMPILER
+        step("Compare the exact prior and current standalone output arguments")
+        val prior = resume_key(["--cache-dir", "old/cache", "-o", "old/simple"], 9)
+        val fresh = resume_key(["--cache-dir", "new/cache", "-o", "new/simple"], 9)
+        assert_equal(native_mir_shard_run_key_mismatch_v1(prior, fresh), "argv")
 
     it "names an absent prior run key":
         # @req REQ-SSPEC-COMPILER
@@ -197,6 +205,25 @@ describe "MIR shard resume adoption":
         val part = native_mir_shard_smf_part_read_v1(queue, "mod.a")
         assert_true(part.is_ok())
         assert_equal(part.unwrap().len(), 2)
+        val _cleanup_prior = dir_remove_all(prior)
+        val _cleanup_queue = dir_remove_all(queue)
+
+    it "rebuilds a prior pass with recorded HIR errors without seeding its new queue":
+        # @req REQ-SSPEC-COMPILER
+        step("Publish a finished objectless module and the HIR failure from its pass")
+        val prior = resume_fresh_ledger("hir_error_prior")
+        val queue = resume_fresh_ledger("hir_error_next")
+        assert_true(hir_shard_recovery_inventory(prior, "src-id", ["mod.a"]))
+        val _owner = env_set("SIMPLE_MIR_SHARD_OWNER", "0/1@0")
+        assert_equal(native_mir_shard_claim_v1(prior, "mod.a", "src-id"), 1)
+        assert_true(native_mir_shard_publish_pass_v1(prior, "mod.a", "", 0, 0, ""))
+        assert_true(native_mir_shard_record_hir_compile_errors_v1(prior, 23, 6))
+        step("Keep the evidence and leave all work available for a fresh pass")
+        val result = native_mir_shard_resume_adopt_v1(prior, queue)
+        assert_equal(result.reason, "prior HIR compile errors")
+        assert_equal(result.adopted, 0)
+        assert_equal(dir_list_or_empty(queue).len(), 0)
+        assert_true(native_mir_shard_hir_compile_errors_recorded_v1(prior))
         val _cleanup_prior = dir_remove_all(prior)
         val _cleanup_queue = dir_remove_all(queue)
 
