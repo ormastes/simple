@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 
 
-def check(provider, tools):
+def check(provider, tools, static_host=None):
     ir = Path(__file__).with_name("llvm-coff-section-parity.ll").resolve()
     dll = ctypes.CDLL(str(provider.resolve()))
     emit = dll.simple_llvm_coff_split_object
@@ -45,6 +45,11 @@ def check(provider, tools):
         root = Path(work)
         emitted = root / "provider.obj"
         emitted.write_bytes(obj)
+        if static_host:
+            registered = root / "registered.obj"
+            subprocess.run([static_host.resolve(), ir, registered], check=True)
+            if registered.read_bytes() != obj:
+                raise ValueError("Statically registered provider produced different COFF")
         canonical = root / "canonical.obj"
         subprocess.run([tools / "clang.exe", "-c", "-x", "ir", "-ffunction-sections",
                         "-fdata-sections", "-O0", "--target=" + triple.decode(),
@@ -73,11 +78,14 @@ def check(provider, tools):
             if subprocess.run([image]).returncode != 42:
                 raise ValueError("Linked executable returned an unexpected result")
     print("LLVM split COFF parity passed")
+    if static_host:
+        print("Statically registered LLVM provider passed")
 
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("provider", type=Path)
     cli.add_argument("tools", type=Path)
+    cli.add_argument("--static-host", type=Path)
     args = cli.parse_args()
-    check(args.provider, args.tools)
+    check(args.provider, args.tools, args.static_host)
