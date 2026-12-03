@@ -66,8 +66,10 @@ without a call. Otherwise:
 - a tuple pattern asks the type-checked readers: `rt_tuple_len`, and for a
   pattern with at least one element `rt_array_len_safe` (it answers 0 for a
   non-array, so it is never asked about an empty pattern);
-- an array pattern on a subject not declared an array first rules out nil,
-  int, float and bool values (`rt_value_is_*`), then keeps `rt_array_len`,
+- an array pattern on a subject not declared an array first asks
+  `rt_value_is_array` (item 8 of the follow-ups record; it replaced the
+  earlier `rt_value_is_nil/int/float/bool` exclusions below, which let a text,
+  dict or tuple of the right length match), then keeps `rt_array_len`,
   the reader it always used. The JIT inlines that reader unchecked, which is
   why a scalar faulted (also before this change); on a heap value its answers
   are the old ones, so `case []` matches an empty array and not a text or a

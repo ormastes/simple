@@ -2567,6 +2567,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_value_is_bool",
     "rt_value_is_int",
     "rt_value_is_nil",
+    "rt_value_is_array",
     // ---- Codegen aliases (resolved via #[export_name] wrappers in runtime/src) ----
     // The compiler emits these Simple-facing names; the AOT loader rewrites them, but the
     // Cranelift JIT registers symbols by exact name, so each is exported as a real symbol

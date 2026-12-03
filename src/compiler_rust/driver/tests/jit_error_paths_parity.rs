@@ -481,6 +481,33 @@ fn native_typed_word_reads_yield_zero_out_of_range_and_on_non_arrays() {
     );
 }
 
+/// The array-ness test of an array pattern on an untyped subject
+/// (`rt_value_is_array`) links and answers the same in a native build. The
+/// subject is an `any` enum payload: a native build refuses a match on an
+/// untyped parameter.
+#[test]
+fn native_array_patterns_on_untyped_subjects_match_arrays_only() {
+    let dir = tempdir().expect("tempdir");
+    let source = dir.path().join("native_array_pattern.spl");
+    fs::write(&source, "enum W:\n    V(any)\nfn kind(w: W) -> text:\n    match w:\n        case V([]): \"empty\"\n        case V([x, y]): \"arr2\"\n        case _: \"other\"\nfn main():\n    print kind(W.V([]))\n    print kind(W.V([1, 2]))\n    print kind(W.V(\"ab\"))\n    print kind(W.V(\"\"))\n    print kind(W.V((1, 2)))\n    print kind(W.V(5))\n    print kind(W.V(nil))\n").expect("write source");
+    let binary = dir.path().join("native_array_pattern");
+    Command::new(assert_cmd::cargo::cargo_bin!("simple"))
+        .current_dir(project_root())
+        .arg("compile")
+        .arg(&source)
+        .arg("--native")
+        .arg("-o")
+        .arg(&binary)
+        .assert()
+        .success();
+    let output = Command::new(&binary).output().expect("run native binary");
+    assert_eq!(output.status.code(), Some(0), "native exit code");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "empty\narr2\nother\nother\nother\nother\nother\n"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Follow-ups: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md
 // ---------------------------------------------------------------------------
@@ -724,6 +751,51 @@ fn empty_array_pattern_matches_only_an_empty_array() {
         "array_pattern_empty.spl",
         "fn kind(v) -> text:\n    match v:\n        case []: \"empty-list\"\n        case \"ab\": \"text-ab\"\n        case _: \"other\"\nfn main():\n    print kind([])\n    print kind(\"ab\")\n    print kind((1, 2))\n    print kind(5)\n    print kind([1])\n",
         "empty-list\ntext-ab\nother\nother\nother\n",
+    );
+}
+
+/// An array pattern matches arrays only. A heap value that is not an array
+/// (text, dict, tuple, object, enum) falls to the next arm even when its
+/// length equals the pattern's.
+#[test]
+fn array_pattern_on_a_non_array_heap_value_falls_through() {
+    assert_success_parity(
+        "array_pattern_heap.spl",
+        "class P:\n    a: i64\n    b: i64\nenum E:\n    A(i64)\nfn kind(v) -> text:\n    match v:\n        case [x]: \"arr1\"\n        case [x, y]: \"arr2\"\n        case [x, ...]: \"arr-rest\"\n        case _: \"other\"\nfn main():\n    print kind(\"a\")\n    print kind(\"ab\")\n    print kind(\"abc\")\n    print kind({\"a\": 1})\n    print kind({\"a\": 1, \"b\": 2})\n    print kind((1, 2))\n    print kind(P(a: 1, b: 2))\n    print kind(E.A(3))\n    print kind([7])\n    print kind([7, 8])\n    print kind([7, 8, 9])\n    val fs: [f64] = [1.5]\n    print kind(fs)\n",
+        "other\nother\nother\nother\nother\nother\nother\nother\narr1\narr2\narr-rest\narr1\n",
+    );
+}
+
+/// The same for a closure and a `Some`, and `case []` / `case [...]` on an
+/// empty text or dict.
+#[test]
+fn empty_and_rest_array_patterns_on_non_array_heap_values_fall_through() {
+    assert_success_parity(
+        "array_pattern_heap_empty.spl",
+        "fn kind(v) -> text:\n    match v:\n        case [x]: \"arr1\"\n        case [x, y]: \"arr2\"\n        case _: \"other\"\nfn empty(v) -> text:\n    match v:\n        case []: \"empty\"\n        case [...]: \"any-arr\"\n        case _: \"other\"\nfn main():\n    print kind(\\k: k + 1)\n    print kind(Some(1))\n    print empty(\"\")\n    print empty({})\n    print empty(\"ab\")\n    print empty(Some(1))\n    print empty([])\n    print empty([1])\n",
+        "other\nother\nother\nother\nother\nother\nempty\nany-arr\n",
+    );
+}
+
+/// A subject declared `text` never matches a tuple or array pattern: the arm
+/// is decided at compile time, and the text literal arm is reached.
+#[test]
+fn sequence_patterns_on_a_text_subject_fall_through() {
+    assert_success_parity(
+        "sequence_pattern_text.spl",
+        "fn tt(t: text) -> text:\n    match t:\n        case (x, y): \"tup2\"\n        case [x, y]: \"arr2\"\n        case []: \"empty\"\n        case \"ab\": \"ab\"\n        case _: \"other\"\nfn main():\n    print tt(\"ab\")\n    print tt(\"\")\n    print tt(\"xy\")\n",
+        "ab\nother\nother\n",
+    );
+}
+
+/// A nil subject of an optional tuple or array type does not match a tuple
+/// or array pattern of the declared shape.
+#[test]
+fn sequence_pattern_on_a_nil_optional_subject_falls_through() {
+    assert_success_parity(
+        "sequence_pattern_nil_optional.spl",
+        "fn pair(n: i64) -> (i64, i64)?:\n    if n > 0:\n        return (n, n + 1)\n    nil\nfn arr(n: i64) -> [i64]?:\n    if n > 0:\n        return [n]\n    nil\nfn show(p: (i64, i64)?) -> text:\n    match p:\n        case (a, b): \"pair\"\n        case _: \"none\"\nfn showa(p: [i64]?) -> text:\n    match p:\n        case []: \"empty\"\n        case [...]: \"any\"\n        case _: \"none\"\nfn main():\n    print show(pair(0))\n    print showa(arr(0))\n    val q = pair(0)\n    match q:\n        case (a, b): print \"pair\"\n        case _: print \"none\"\n",
+        "none\nnone\nnone\n",
     );
 }
 

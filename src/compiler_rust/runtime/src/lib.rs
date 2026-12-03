@@ -1168,6 +1168,7 @@ pub use value::{
     rt_value_int,
     rt_value_u64,
     // Value type checking
+    rt_value_is_array,
     rt_value_is_bool,
     rt_value_is_float,
     rt_value_is_heap,

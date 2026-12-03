@@ -388,6 +388,13 @@ age-based. Do not reintroduce `file_lock` in `src/app/compiler_entrypoint/`,
   after a header test that sends any receiver that is not an array to a cold
   error path: -2%..-25% on those eight variants, record
   `doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md` item 1.
+- Array/tuple patterns (`sequence_condition_typed`, hir/lower/expr/control.rs):
+  a subject not declared an array is asked `rt_value_is_array` (Rust and C
+  runtimes; the C twin excludes tuple-flagged arrays) before the inlined
+  `rt_array_len`, which would read any heap object's offset-8 word as a
+  length. A `text` subject never matches (decided at compile time); an
+  optional array/tuple subject gets a nil test. Declared arrays and tuples
+  lower unchanged. Same record, item 8.
 - A JIT loop back edge no longer calls `rt_pool_safepoint` off the pool: the
   function reads `rt_pool_worker_active()` once at the top of its entry block
   and each back edge tests that value (`compile_jit_safepoint`,

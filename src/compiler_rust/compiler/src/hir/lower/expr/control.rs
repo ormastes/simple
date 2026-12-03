@@ -1568,6 +1568,21 @@ impl Lowerer {
 
     /// Peel `HirType::Pointer` wrappers (`T?`, `&T`, etc.) from a pattern slot
     /// type so enum/struct/sequence disambiguation sees the underlying type.
+    /// True when one of the layers `unwrap_slot_type_id` strips from `ty` is
+    /// a source Optional (`T?`), so a value of that type may be nil.
+    pub(crate) fn slot_type_is_optional(&self, mut ty: TypeId) -> bool {
+        for _ in 0..4 {
+            if self.module.types.optional_inner(ty).is_some() {
+                return true;
+            }
+            match self.module.types.get(ty) {
+                Some(HirType::Pointer { inner, .. }) => ty = *inner,
+                _ => break,
+            }
+        }
+        false
+    }
+
     pub(crate) fn unwrap_slot_type_id(&self, mut ty: TypeId) -> TypeId {
         for _ in 0..4 {
             match self.module.types.get(ty) {
@@ -2633,6 +2648,7 @@ impl Lowerer {
                 | TypeId::U64
                 | TypeId::F32
                 | TypeId::F64
+                | TypeId::STRING
         ) {
             return Some(HirExpr {
                 kind: HirExprKind::Bool(false),
@@ -2667,34 +2683,26 @@ impl Lowerer {
                 // Declared an array: the inlined reader, as before.
                 Some(len_test("rt_array_len"))
             } else {
-                // Not declared an array. A nil, int, float or bool value
-                // fails the pattern before any reader sees it; a heap value
-                // keeps the reader this test always used, so its answers are
-                // unchanged (an array of the wrong length, a text or a tuple
-                // does not match `[]`). `rt_array_len_safe` cannot stand in:
-                // it answers 0 for every non-array, which made `[]` match
-                // them all.
-                let is_kind = |predicate: &str| HirExpr {
+                // Not declared an array: only an array matches. A heap
+                // value of another type (text, dict, tuple, object, enum,
+                // closure) has its own word at the length's offset, which
+                // the inlined `rt_array_len` would take for a length, and nil
+                // or a scalar is no pointer at all. `rt_value_is_array` (one
+                // validated header check, Rust and C runtimes) rules both
+                // out before the reader runs. `rt_array_len_safe` cannot
+                // replace the pair: it answers 0 for every non-array, so `[]`
+                // would match them all.
+                let is_array = HirExpr {
                     kind: HirExprKind::BuiltinCall {
-                        name: predicate.to_string(),
+                        name: "rt_value_is_array".to_string(),
                         args: vec![slot.clone()],
                     },
                     ty: TypeId::BOOL,
                 };
-                let scalar = either(
-                    either(is_kind("rt_value_is_nil"), is_kind("rt_value_is_int")),
-                    either(is_kind("rt_value_is_float"), is_kind("rt_value_is_bool")),
-                );
                 Some(HirExpr {
                     kind: HirExprKind::Binary {
                         op: BinOp::And,
-                        left: Box::new(HirExpr {
-                            kind: HirExprKind::Unary {
-                                op: UnaryOp::Not,
-                                operand: Box::new(scalar),
-                            },
-                            ty: TypeId::BOOL,
-                        }),
+                        left: Box::new(is_array),
                         right: Box::new(len_test("rt_array_len")),
                     },
                     ty: TypeId::BOOL,
@@ -2718,6 +2726,43 @@ impl Lowerer {
                 Some(either(len_test("rt_tuple_len"), len_test("rt_array_len_safe")))
             }
         };
+
+        // A subject declared `T?` over an array or a tuple can be nil, and
+        // the declared-shape tests above (the inlined length reader, or none
+        // at all for a tuple of the right arity) do not reject it: `case
+        // (a, b)` matched a nil `(i64, i64)?`. Only an optional layer costs
+        // the test; a plain array or tuple subject lowers as before.
+        if self.slot_type_is_optional(seq_ty)
+            && matches!(
+                declared,
+                Some(HirType::Array { .. } | HirType::Tuple(_) | HirType::LabeledTuple(_))
+            )
+        {
+            let not_nil = HirExpr {
+                kind: HirExprKind::Unary {
+                    op: UnaryOp::Not,
+                    operand: Box::new(HirExpr {
+                        kind: HirExprKind::BuiltinCall {
+                            name: "rt_value_is_nil".to_string(),
+                            args: vec![slot.clone()],
+                        },
+                        ty: TypeId::BOOL,
+                    }),
+                },
+                ty: TypeId::BOOL,
+            };
+            combined = Some(match combined {
+                None => not_nil,
+                Some(test) => HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: BinOp::And,
+                        left: Box::new(not_nil),
+                        right: Box::new(test),
+                    },
+                    ty: TypeId::BOOL,
+                },
+            });
+        }
 
         for ((elem_expr, sub), elem_ty) in slots.iter().zip(slot_types) {
             let Some(test) = self.subpattern_condition_typed(elem_expr, elem_ty, sub, ctx) else {
