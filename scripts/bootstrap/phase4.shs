@@ -382,6 +382,14 @@ resolve_p4_host() {
       darwin-aarch64|darwin-x86_64|linux-x86_64|linux-aarch64|windows-x86_64)
         p4_xray=1 ;;
     esac
+    case "${STAGE3_HOST_LIBC:-}:${STAGE3_RESOLVED_TARGET:-}:${target_arg:-}:${simulate_host:-}" in
+      *musl*) p4_xray=0 ;;
+    esac
+    if [ "$p4_xray" -eq 1 ] && [ -z "$simulate_host" ] && [ -z "${STAGE3_HOST_LIBC:-}" ] && [ "$p4_plat" = "linux" ]; then
+      if ldd --version 2>&1 | grep -qi musl; then
+        p4_xray=0
+      fi
+    fi
   fi
 }
 
@@ -394,8 +402,24 @@ resolve_needed_backends() {
         freebsd|openbsd|netbsd) printf 'c,wasm,vulkan,opencl,lean,lua,vhdl\n' ;;
         *) printf 'c,wasm,vulkan,lean,lua,vhdl\n' ;;
       esac ;;
-    all|none)
-      printf '%s\n' "$needed_backends" ;;
+    all)
+      _rnb_all=''
+      for _rnb_pe in "$source_root"/src/plugins/backend_*/provider_entry.spl; do
+        [ -f "$_rnb_pe" ] || continue
+        _rnb_bdir=$(basename -- "$(dirname -- "$_rnb_pe")")
+        _rnb_short=${_rnb_bdir#backend_}
+        case "$_rnb_short" in
+          llvm|llvm_lib|native) continue ;;
+        esac
+        _rnb_all="${_rnb_all:+${_rnb_all},}${_rnb_short}"
+      done
+      if [ -z "$_rnb_all" ]; then
+        printf 'c,wasm,vulkan,cuda,hip,opencl,metal,lean,lua,vhdl\n'
+      else
+        printf '%s\n' "$_rnb_all"
+      fi ;;
+    none)
+      printf 'none\n' ;;
     *)
       _rnb_out=''
       _rnb_old=$IFS
@@ -421,9 +445,6 @@ resolve_needed_backends() {
   esac
 }
 
-resolve_p4_host
-resolved_needed_backends=$(resolve_needed_backends)
-
 if [ -z "$build_root_arg" ]; then
   if [ -n "$output_arg" ]; then
     build_root_arg=$output_arg
@@ -438,6 +459,9 @@ build_root=$(abs_path "$build_root_arg")
 source_root=$(abs_path "$source_root")
 case "$build_root" in */) [ "$build_root" != "/" ] && build_root=${build_root%/} ;; esac
 case "$source_root" in */) [ "$source_root" != "/" ] && source_root=${source_root%/} ;; esac
+
+resolve_p4_host
+resolved_needed_backends=$(resolve_needed_backends)
 p4_dir="$build_root/p4-from-p3b"
 p4_dbg_bin="$p4_dir/bin/simple-debug${p4_exe}"
 p4_rel_bin="$p4_dir/bin/simple${p4_exe}"
@@ -574,7 +598,7 @@ if [ "$path_check" -eq 1 ]; then
     _pc_count=$((_pc_count + 1))
   fi
   printf 'PATH_SUMMARY|script=%s|platform=%s|cpu=%s|target=%s|actions=%s|status=PASS\n' \
-    "$_pc_script" "$p4_plat" "$p4_arch" "$p4_target" "$_pc_count"
+    "$_pc_script" "$p4_plat" "$p4_arch" "${target_arg:-$p4_target}" "$_pc_count"
   exit 0
 fi
 
@@ -587,7 +611,7 @@ compute_source_tree_digest() {
     git -C "$source_root" ls-files -s -- src > "$_cstd_tmp" 2>/dev/null || :
     if [ -s "$_cstd_tmp" ]; then
       _cstd_dirty="${TMPDIR:-/tmp}/p4-src-dirty.$$"
-      git -C "$source_root" -c core.quotePath=false status --porcelain --untracked-files=all -- src > "$_cstd_dirty" 2>/dev/null || :
+      git -C "$source_root" -c core.quotePath=false status --porcelain --untracked-files=normal -- src > "$_cstd_dirty" 2>/dev/null || :
       while IFS= read -r _cstd_line; do
         [ -n "$_cstd_line" ] || continue
         _cstd_rel=${_cstd_line#???}
@@ -614,7 +638,7 @@ compute_source_tree_digest() {
     find "$source_root/src" -type f 2>/dev/null | LC_ALL=C sort | while IFS= read -r _cstd_f; do
       [ -n "$_cstd_f" ] || continue
       _cstd_fsha=$(host_sha256_file "$_cstd_f" 2>/dev/null || printf unreadable)
-      printf '%s %s\n' "$_cstd_fsha" "${_cstd_f#$_cstd_prefix}"
+      printf '%s %s\n' "$_cstd_fsha" "${_cstd_f#"$_cstd_prefix"}"
     done > "$_cstd_tmp"
   else
     printf 'no-src-tree\n' > "$_cstd_tmp"
@@ -652,6 +676,11 @@ compute_debug_cache_key() {
     printf 'composition=%s\n' "$composition"
     printf 'build_linker=%s\n' "$build_linker"
     printf 'xray=%s\n' "$p4_xray"
+    printf 'backend_plugin=%s\n' "${backend_plugin:-none}"
+    printf 'p4_build_backend_dynlibs=%s\n' "${SIMPLE_P4_BUILD_BACKEND_DYNLIBS:-1}"
+    printf 'p4_skip_plugin_builds=%s\n' "${SIMPLE_P4_SKIP_PLUGIN_BUILDS:-0}"
+    printf 'p4_dynlib_skip_builtins=%s\n' "${SIMPLE_P4_DYNLIB_SKIP_BUILTINS:-}"
+    printf 'stage4_include_plugins=%s\n' "${SIMPLE_STAGE4_INCLUDE_PLUGINS:-0}"
   } > "$_cdck_tmp" || return 1
   _cdck_key=$(host_sha256_file "$_cdck_tmp" 2>/dev/null) || { rm -f "$_cdck_tmp"; return 1; }
   rm -f "$_cdck_tmp"
@@ -666,7 +695,7 @@ debug_cache_is_valid() {
   [ "$release_only" -eq 0 ] || return 1
   [ "$fresh_cache" -eq 0 ] || return 1
   [ "$simulate_p4a_fail" -eq 0 ] || return 1
-  case "$invalidate_target" in stage4|p4|debug|all) return 1 ;; esac
+  case "$invalidate_target" in 3|4|stage3|stage4|p3|p4|debug|all) return 1 ;; esac
   [ -x "$p4_dbg_bin" ] || return 1
   [ -f "$p4_sanity_file" ] || return 1
   [ "$(cat "$p4_sanity_file" 2>/dev/null || true)" = "PASS" ] || return 1
@@ -677,16 +706,34 @@ debug_cache_is_valid() {
 
 debug_source_digest=''
 debug_compiler_sha256=''
-debug_cache_key=''
-compute_debug_cache_key || arg_error "cannot compute phase4 debug cache key (missing sha256 tool)"
-
+debug_cache_key='not-computed'
 debug_cache_status='miss'
 if [ "$from_p3" -eq 1 ]; then
   debug_cache_status='disabled-from-p3'
 elif [ "$debug_only" -eq 1 ] || [ "$release_only" -eq 1 ]; then
   debug_cache_status='not-applicable'
-elif debug_cache_is_valid; then
-  debug_cache_status='hit'
+fi
+
+need_debug_cache_key=0
+if [ "$dry_run" -eq 1 ]; then
+  if [ "$from_p3" -eq 0 ] && [ "$debug_only" -eq 0 ] && [ "$release_only" -eq 0 ] &&
+     [ "$fresh_cache" -eq 0 ] && [ "$simulate_p4a_fail" -eq 0 ] &&
+     [ -x "$p4_dbg_bin" ] && [ -f "$p4_debug_stamp" ] &&
+     [ "$(cat "$p4_sanity_file" 2>/dev/null || true)" = "PASS" ]; then
+    case "$invalidate_target" in
+      3|4|stage3|stage4|p3|p4|debug|all) ;;
+      *) need_debug_cache_key=1 ;;
+    esac
+  fi
+elif [ "$release_only" -eq 0 ]; then
+  need_debug_cache_key=1
+fi
+
+if [ "$need_debug_cache_key" -eq 1 ]; then
+  compute_debug_cache_key || arg_error "cannot compute phase4 debug cache key (missing sha256 tool)"
+  if [ "$from_p3" -eq 0 ] && [ "$debug_only" -eq 0 ] && debug_cache_is_valid; then
+    debug_cache_status='hit'
+  fi
 fi
 
 if [ "$dry_run" -eq 1 ]; then
@@ -709,7 +756,7 @@ if [ "$dry_run" -eq 1 ]; then
   printf '%s\n' "$_dr_out"
   print_p4_cmd() { printf 'PHASE4_CMD|%s\n' "$*"; }
   build_delegate_args "$_dr_phase" print_p4_cmd sh "$script_dir/build-phase3-phase4.shs"
-  if [ "$_dr_phase" != "p4b" ] && [ "$no_verify" -eq 0 ]; then
+  if [ "$release_only" -eq 0 ] && [ "$no_verify" -eq 0 ]; then
     printf 'PHASE4_CMD|sh %s/scripts/check/check-gpu-provider-dynload-registry.shs\n' "$repo_root"
   fi
   if [ "$debug_only" -eq 0 ] && [ "$no_verify" -eq 0 ]; then
@@ -778,7 +825,7 @@ elif [ "$clean_release" -eq 1 ]; then
   rm -f "$p4_rel_bin"
 fi
 case "$invalidate_target" in
-  stage4|p4|debug|all) rm -f "$p4_debug_stamp" ;;
+  3|4|stage3|stage4|p3|p4|debug|all) rm -f "$p4_debug_stamp" ;;
 esac
 
 run_p4a_gpu_dynload_check() {
@@ -808,6 +855,10 @@ run_p4a_gpu_dynload_check() {
 }
 
 write_debug_cache_stamp() {
+  _wdcs_gpu_checked=0
+  if [ "$no_verify" -eq 0 ] && [ "${SIMPLE_P4_SKIP_GPU_DYNLOAD_CHECK:-0}" != "1" ]; then
+    _wdcs_gpu_checked=1
+  fi
   mkdir -p "$p4_dir" || return 1
   _wdcs_tmp="$p4_debug_stamp.tmp.$$"
   {
@@ -823,6 +874,7 @@ write_debug_cache_stamp() {
     printf 'needed_backends=%s\n' "$resolved_needed_backends"
     printf 'composition=%s\n' "$composition"
     printf 'build_linker=%s\n' "$build_linker"
+    printf 'gpu_dynload_checked=%s\n' "$_wdcs_gpu_checked"
   } > "$_wdcs_tmp" || { rm -f "$_wdcs_tmp"; return 1; }
   mv -f "$_wdcs_tmp" "$p4_debug_stamp" || { rm -f "$_wdcs_tmp"; return 1; }
 }
@@ -831,6 +883,13 @@ write_debug_cache_stamp() {
 if [ "$release_only" -eq 0 ]; then
   if [ "$debug_cache_status" = "hit" ]; then
     echo "=== [P4a:cache-hit] Skipping debug build (content-keyed key=$debug_cache_key) ==="
+    if [ "$no_verify" -eq 0 ]; then
+      run_p4a_gpu_dynload_check || exit $?
+      _hit_gpu=$(sed -n 's/^gpu_dynload_checked=//p' "$p4_debug_stamp" 2>/dev/null | head -n 1)
+      if [ "$_hit_gpu" != "1" ]; then
+        write_debug_cache_stamp || exit 1
+      fi
+    fi
   else
     build_delegate_args p4a sh "$script_dir/build-phase3-phase4.shs" || exit $?
     run_p4a_gpu_dynload_check || exit $?
