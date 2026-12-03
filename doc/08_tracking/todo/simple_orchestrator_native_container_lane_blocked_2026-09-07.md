@@ -4,7 +4,7 @@ Date: 2026-09-07
 Lane: SIMPLEORCH (`.spipe/simple_orchestrator/state.md`)
 Owner: whoever holds the SIMPLEORCH lane
 Requirement: ORCH-006 (native Linux containers), research §4.2 / §13.5
-Status: PARTIAL — host privilege resolved 2026-12-01 and re-verified 2026-12-03 (rootless Podman launches; provider lifecycle, restart/recover and churn PASS on the Rust seed, diagnostic); self-hosted re-run (blocked on P4 interpreter errors), runner-level resume and the 10k churn collector still open
+Status: PARTIAL — host privilege resolved 2026-12-01 and re-verified 2026-12-03 (rootless Podman launches; provider lifecycle, restart/recover and churn PASS on the Rust seed, diagnostic). Runner-level resume and the 10k scripted churn collector built 2026-12-03 (later). Still open: the self-hosted re-run (blocked on P4 interpreter errors), the 5 ms churn budget (the seed misses it), and the journal-update failure the collector found
 
 ## The row
 
@@ -220,6 +220,122 @@ errors, `indexing requires an array` for this spec. See
 `doc/08_tracking/bug/p4_interpreter_orchestrator_rows_runtime_errors_final6_2026-12-01.md`.
 Runner-level resume and the 10k churn collector also remain open.
 
+## 2026-12-03 (later) — runner-level resume and the scripted churn collector
+
+Base `release/1.0.0` `e6177c88c1f`. Binary: the same Rust seed as the section
+above (diagnostic, NOT self-hosted), sha256 `35d215c03762…ff80`, copied to a
+private read-only path. Each run was serial, capped with `systemd-run --user
+--scope -p MemoryMax=8G -p MemorySwapMax=0`, and started only when
+MemAvailable >= 32 GiB. `podman ps -a` was empty before and after every run,
+and no `/tmp/simpleorch-*` directory was left behind.
+
+**Runner-level resume (built).** `run_pipeline` takes an optional
+caller-owned `state_root`. It must pass `retained_directory_open_trusted_v1`
+(owned by this user or root, no group/other write), so `/tmp` itself is
+refused. Each container job's journal then lives at `<state_root>/<pod_uid>`,
+and a restarted runner derives that path again from the run id and job name.
+`drive_container_attempt_v1` is the one attempt path for live and scripted
+runs. When it finds a journal, it settles the attempt from what the
+provider's `recover` proves:
+
+| Found at restart | Action | Engine calls |
+|---|---|---|
+| committed `job-receipt` | return it (`; persisted receipt`) | 0 |
+| running / created / exited container | adopt: (start,) wait, logs, destroy; receipt says `recovered <phase>`; an unwatched exit keeps its real status via `wait(observe_native)` | inspect + the rest |
+| destroyed tombstone, no receipt | persisted FAIL `attempt-destroyed-before-restart; result-not-retained` | 0 |
+| container gone after create (journal has a native id) | persisted FAIL `previous-native-workload-missing` | 1 inspect |
+| journaled create proven absent | the provider's own `create` re-proves absence, then runs the attempt | 2 inspects + run |
+| any other recovery refusal (inspect failure, binding or boot mismatch) | FAIL, journal retained for the next restart | 1 inspect |
+| engine unreachable (probe fails) | BLOCKED, job directory left untouched | 0 |
+
+A settled attempt writes `job-stdout` and then `job-receipt` (0600). The
+receipt file is the commit point. A durable job directory is never deleted by
+the runner; the caller owns and removes the root. With the default
+`state_root=""`, behaviour is unchanged (a fresh private temp dir per job,
+deleted unless recovery may need it).
+
+Red -> green, `test/02_integration/app/ci/pipeline_runner_resume_spec.spl`:
+
+- **Red** on the extract-only step (deterministic dir, no resume logic):
+  5 of 6 examples failed. Live: the second runner happened to adopt the
+  orphan through `create`'s own reconcile, but the third runner ran the job
+  **again**. `podman events` shows two creates, `2a7be78f…` and then
+  `d0e0abf8…`, for the same pod uid. A destroyed attempt whose receipt was
+  gone was simply re-run.
+- **Green:** 6/6 (42 s, max RSS 326192 KiB) before the seventh example (engine unreachable) was added; after rebasing onto `release/1.0.0` `09ea1b18139` the 7-example spec was red 6/7 with that fix reverted (the unreachable-engine example: the job directory was deleted, so the later runner could not adopt `ctr-777`) and green 7/7 with it (58 s, max RSS 312192 KiB). The live example SIGKILLs a child runner 15 s in,
+  while it waits on a container that echoes a nonce and sleeps 30 s. The
+  restarted runner returns PASS with `native_id` equal to the pre-restart
+  label lookup, the nonce and its `-done` line in stdout, and reason
+  `recovered running`. A third runner returns the persisted receipt.
+  `podman events`: exactly one create, start and remove for that pod uid.
+
+Regressions on the same binary: `pipeline_runner_spec` 8/8 (also 8/8 after the rebase),
+`container_backend_selection_spec` 6/6, `container_command_mapping_spec` 3/3,
+`oci_runtime_v1_spec` 27/27 (also after the rebase), `oci_restart_recover_live_spec` 4/4; the collector at n=300 after the rebase: 2/2, INCOMPLETE, 0 failures. Max RSS
+331–348 MB, against 312–330 MB in the section above.
+
+**Scripted churn collector (built; budget NOT met on the seed).**
+`test/02_integration/lib/container/oci_scripted_churn_collector_spec.spl` is
+the collector the bounded-churn paragraph below asks for. It uses no
+container. One scripted provider with a persisted journal runs
+create -> recover -> destroy per attempt, and its 256-record caches stay warm
+across the whole run. The provider gained a scripted-only
+`scripted_reload_v1`, which swaps the exact-argv script and rewinds the
+cursor; a live provider refuses it. Each operation is timed with
+`time_now_unix_micros`. The collector records VmRSS at the end of warm-up
+(attempt 256) and every 1,000 attempts. It writes `receipt.txt` and raw
+`samples_us.txt` when `SIMPLEORCH_CHURN_RECEIPT_DIR` is set. Its verdict is
+PASS only for 10,000 completed attempts within both budgets; a smaller run
+is INCOMPLETE. The 10,000 run must use `bin/simple run <spec>`, because
+`test` kills a spec child after its default 900 s budget, and on the seed
+this run took 2 h 06 min.
+
+The 10,000-attempt receipt (`SIMPLEORCH_SCRIPTED_CHURN_N=10000`, journal
+persisted, `/usr/bin/time -v` max RSS 291044 KiB, host load average 15 to 51
+on 20 cores during the run):
+
+| | p50 | p95 | max |
+|---|---|---|---|
+| create | 251.8 ms | 665.9 ms | 2314.8 ms |
+| recover | 64.7 ms | 211.7 ms | 633.0 ms |
+| destroy | 229.3 ms | 669.2 ms | 2495.1 ms |
+| any op | 202.4 ms | 614.4 ms | 2495.1 ms |
+
+- **Verdict FAIL.** 9,985 of 10,000 attempts completed. Every p95 is more
+  than 40 times over the 5 ms budget.
+- **RSS meets its budget.** Warm (attempt 256) 273456 KiB, end 267804 KiB:
+  growth -5652 KiB against the 16 MiB budget. The trend every 1,000
+  attempts stays between 267632 and 286000 KiB.
+- **Caches stay bounded.** 78 retained states and 64 intents (cap 256);
+  29,973 executor calls.
+- **Latency tracks host load, not attempt count.** Bucket medians for
+  create are 176, 179, 362, 452 and 342 ms over attempts 0-1999 through
+  8000-9999. Recover, which writes no journal, follows the same curve. The
+  load average peaked around attempts 4000 to 8000.
+- **New defect: 15 failed attempts.** The first was attempt 4229, at the
+  start of the high-load window. `create` returned
+  `intent-journal-update-failed`: the journal write after the (scripted)
+  native create failed, so the provider destroyed the container it had just
+  created. The cause is not isolated. Candidates are the 5 s
+  `file_lock`, `file_atomic_write_mode` and `directory_fsync` on a directory
+  that by then held about 12,700 entries. A durable journal update must not
+  fail under load. This is filed as an open bug (see below).
+- **The journal directory grows.** Each attempt leaves three files: the
+  journal, `.lock` and `.create.lock`. 10,000 attempts left about 30,000
+  files in one directory. The in-memory caches are bounded, but this on-disk
+  set is not.
+
+Even with the journal held in memory, the seed interpreter's provider code
+alone misses the budget. At n=300 the p50s are create 91 ms, recover 12 ms
+and destroy 53 ms, between 2 and 18 times the budget. With the journal
+persisted at n=300 they are create 173 ms, recover 61 ms and destroy 201 ms.
+The budget needs a self-hosted native binary. The seed's numbers are
+recorded as FAIL, not extrapolated.
+
+Row 194 stays open. Closing it needs a self-hosted re-run of the specs
+above, including the collector, and a fix for the journal-update failure.
+Bug: `doc/08_tracking/bug/oci_journal_update_failed_under_churn_2026-12-03.md`.
+
 ## 2026-09-23 publication blockers
 
 The provider implementation exists, but publication remains blocked until a
@@ -255,12 +371,14 @@ compaction, and rejects active-state overflow. Pipeline exits now remove their
 temporary state when no recovery authority is needed, retain and name it when
 native cleanup is unresolved, and never report a deleted path as evidence.
 
-TODO (bounded churn evidence): add a no-container 10,000-attempt scripted
-create/destroy/recover churn collector with a 256-record warm cache. Retain raw
-per-operation samples plus `/usr/bin/time -v` maximum RSS; require p95 provider
-operation latency <= 5 ms and post-warmup RSS growth <= 16 MiB. Until that
-receipt exists, the cardinality contracts are structural/behavioral evidence,
-not a measured latency or memory claim.
+Bounded churn evidence: the no-container 10,000-attempt scripted
+create/destroy/recover churn collector with a 256-record warm cache is
+`oci_scripted_churn_collector_spec.spl`, built 2026-12-03. It retains raw
+per-operation samples, and its runs record `/usr/bin/time -v` maximum RSS. It
+requires p95 provider operation latency <= 5 ms and post-warmup RSS growth
+<= 16 MiB. The seed receipt is FAIL on latency and on 15 journal-update
+failures; RSS is within budget. See the 2026-12-03 (later) section. A
+self-hosted receipt is still required.
 
 ## Engine choice and what "native" costs per host (added 2026-09-07)
 
