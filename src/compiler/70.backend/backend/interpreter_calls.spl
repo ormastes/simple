@@ -283,6 +283,8 @@ pub fn interp_build_module_index(m: HirModule) -> InterpModuleIndex:
             struct_by_name[s.name] = s
     var scope_owner_map: ModuleByNameMap = {}
     var scope_unbound_map: Dict<text, bool> = {}
+    var scope_type_owner_map: ModuleByNameMap = {}
+    var scope_type_unbound_map: Dict<text, bool> = {}
     var class_by_name: ClassByNameMap = {}
     for c_ in m.classes.values():
         val c: HirClass = c_
@@ -297,6 +299,8 @@ pub fn interp_build_module_index(m: HirModule) -> InterpModuleIndex:
         class_by_name: class_by_name,
         scope_owner: scope_owner_map,
         scope_unbound: scope_unbound_map,
+        scope_type_owner: scope_type_owner_map,
+        scope_type_unbound: scope_type_unbound_map,
         ready: true
     )
 
@@ -342,11 +346,12 @@ impl InterpreterBackendImpl:
     fn ensure_module_index(m: HirModule, ctx: EvalContext) -> InterpModuleIndex:
         """Return pre-indexed lookup tables for `m` in O(1), lazily building and
         caching in `ctx.env` only when `ctx` omitted pre-built indexes."""
+        if ctx.env.module_indexes.has(m.name):
+            val env_hit: InterpModuleIndex = ctx.env.module_indexes[m.name]
+            return env_hit
         if ctx.module_indexes.has(m.name):
             val hit: InterpModuleIndex = ctx.module_indexes[m.name]
             return hit
-        if val env_hit = ctx.env.get_module_index(m.name):
-            return env_hit
         val built = interp_build_module_index(m)
         ctx.env.cache_module_index(m.name, built)
         built
@@ -383,17 +388,60 @@ impl InterpreterBackendImpl:
             return Some(cached_mod)
         if ctx.scope_unbound.has(name):
             return None
-        val bound_raw = interp_scope_binding_owner(ctx.module, name)
-        if bound_raw != "":
-            # `defining_module` is the module name; `HirModule.name` is often
-            # the source path. They meet only after owner-name normalization.
-            val bound_to = hir_symbol_owner_module(bound_raw)
-            if bound_to != hir_symbol_owner_module(ctx.module.name) and ctx.env.modules_by_name.has(bound_to):
-                val bound_mod: HirModule = ctx.env.modules_by_name[bound_to]
-                if self.ensure_module_index(bound_mod, ctx).fn_by_name.has(name):
-                    interp_cache_scope_owner(ctx.scope_owner, name, bound_mod)
-                    return Some(bound_mod)
+        if val bound_mod = self.scope_bound_module(name, ctx):
+            if self.ensure_module_index(bound_mod, ctx).fn_by_name.has(name):
+                interp_cache_scope_owner(ctx.scope_owner, name, bound_mod)
+                ctx.env.cache_scope_binding(ctx.module.name, name, Some(bound_mod), false)
+                return Some(bound_mod)
         interp_cache_scope_unbound(ctx.scope_unbound, name)
+        ctx.env.cache_scope_binding(ctx.module.name, name, None, false)
+        None
+
+    fn function_value_owner(name: text, ctx: EvalContext) -> HirModule?:
+        """Module a function value named `name` in `ctx` belongs to: the
+        calling module for its own function, else the module its scope binds
+        the name to. None leaves resolution to where the value is invoked."""
+        if ctx.fn_by_name.has(name):
+            return Some(ctx.module)
+        if not ctx.has_fn_owner:
+            return None
+        self.scoped_owner_module(name, ctx)
+
+    fn scoped_type_owner_module(name: text, ctx: EvalContext) -> HirModule?:
+        """`scoped_owner_module` for a struct or class name: the loaded module
+        the calling module's scope binds type `name` to. Import registration
+        binds an imported type in the module scope with the declaring module
+        as `defining_module`, exactly as it does a function. Cached in the
+        separate `scope_type_owner` / `scope_type_unbound` Dicts (written
+        through the ctx fields, see `scoped_owner_module`)."""
+        if ctx.scope_type_owner.has(name):
+            val cached_mod: HirModule = ctx.scope_type_owner[name]
+            return Some(cached_mod)
+        if ctx.scope_type_unbound.has(name):
+            return None
+        if val bound_mod = self.scope_bound_module(name, ctx):
+            val bidx = self.ensure_module_index(bound_mod, ctx)
+            if bidx.struct_by_name.has(name) or bidx.class_by_name.has(name):
+                interp_cache_scope_owner(ctx.scope_type_owner, name, bound_mod)
+                ctx.env.cache_scope_binding(ctx.module.name, name, Some(bound_mod), true)
+                return Some(bound_mod)
+        interp_cache_scope_unbound(ctx.scope_type_unbound, name)
+        ctx.env.cache_scope_binding(ctx.module.name, name, None, true)
+        None
+
+    fn scope_bound_module(name: text, ctx: EvalContext) -> HirModule?:
+        """The loaded module, other than the caller's, that the calling
+        module's scope binding of `name` names as its `defining_module`.
+        Uncached; callers cache per kind."""
+        val bound_raw = interp_scope_binding_owner(ctx.module, name)
+        if bound_raw == "":
+            return None
+        # `defining_module` is the module name; `HirModule.name` is often
+        # the source path. They meet only after owner-name normalization.
+        val bound_to = hir_symbol_owner_module(bound_raw)
+        if bound_to != hir_symbol_owner_module(ctx.module.name) and ctx.env.modules_by_name.has(bound_to):
+            val bound_mod: HirModule = ctx.env.modules_by_name[bound_to]
+            return Some(bound_mod)
         None
 
     fn module_context(owner: HirModule, ctx: EvalContext) -> EvalContext:
@@ -414,6 +462,8 @@ impl InterpreterBackendImpl:
             class_by_name: oidx.class_by_name,
             scope_owner: oidx.scope_owner,
             scope_unbound: oidx.scope_unbound,
+            scope_type_owner: oidx.scope_type_owner,
+            scope_type_unbound: oidx.scope_type_unbound,
             has_struct_index: true,
             module_indexes: ctx.module_indexes,
             provider_method_by_key: ctx.provider_method_by_key,
@@ -421,6 +471,8 @@ impl InterpreterBackendImpl:
             has_provider_method_index: ctx.has_provider_method_index,
             fn_owner: ctx.fn_owner,
             has_fn_owner: ctx.has_fn_owner,
+            type_owner: ctx.type_owner,
+            has_type_owner: ctx.has_type_owner,
             strict_mem: ctx.strict_mem,
             has_jit_dispatch: ctx.has_jit_dispatch,
             jit_dispatch_id: ctx.jit_dispatch_id
@@ -456,6 +508,14 @@ impl InterpreterBackendImpl:
                 # O(1) resolve via the prebuilt name index (perf); fall back to
                 # the linear scan only when the index is absent (non-process_module
                 # entry points). Last-writer-wins matches the old no-break loop.
+                # A value made in another module runs in that module (its
+                # `owner`), not as the invoking module's same-named function.
+                if val f_owner = f_t.owner:
+                    val f_owner_mod: HirModule = f_owner
+                    if f_owner_mod.name != ctx.module.name:
+                        val f_owner_ctx = self.module_context(f_owner_mod, ctx)
+                        if val f_owner_fn = self.resolve_function_by_name(f_t.name, f_owner_ctx):
+                            return self.dispatch_hir_call(f_owner_fn, args, f_owner_ctx)
                 val cf_target_hit = self.resolve_function_by_name(f_t.name, ctx)
                 if cf_target_hit.?:
                     return self.dispatch_hir_call(cf_target_hit.unwrap(), args, ctx)

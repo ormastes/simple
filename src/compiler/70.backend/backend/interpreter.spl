@@ -8,6 +8,7 @@
 use compiler.hir.hir.*
 use compiler.hir.hir_types.{HirModule, HirSymbol, SymbolId}
 use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.backend.backend_types.*
 use compiler.backend.backend_types.{BackendResult, BackendError, Value}  # explicit: a glob is not an import-origin for surface projection
 use compiler.backend.env.{
@@ -237,6 +238,7 @@ impl InterpreterBackendImpl:
         # first-provider-wins `fn_owner` is only the fallback for a name that
         # binding does not answer. The entry module's own definitions win.
         var fn_owner: ModuleByNameMap = {}
+        var type_owner: ModuleByNameMap = {}
         var provider_method_by_key: FnByNameMap = {}
         var provider_method_owner: ModuleByNameMap = {}
         if has_providers:
@@ -256,10 +258,14 @@ impl InterpreterBackendImpl:
                         val ps: HirStruct = ps_
                         if not fn_owner.has(ps.name):
                             fn_owner[ps.name] = pm
+                        if not entry_idx.struct_by_name.has(ps.name) and not entry_idx.class_by_name.has(ps.name) and not type_owner.has(ps.name):
+                            type_owner[ps.name] = pm
                     for pc_ in pm.classes.values():
                         val pc: HirClass = pc_
                         if not fn_owner.has(pc.name):
                             fn_owner[pc.name] = pm
+                        if not entry_idx.struct_by_name.has(pc.name) and not entry_idx.class_by_name.has(pc.name) and not type_owner.has(pc.name):
+                            type_owner[pc.name] = pm
                     for mkey_ in pm_idx.method_by_key.keys():
                         val mkey: text = mkey_
                         if not provider_method_by_key.has(mkey):
@@ -280,6 +286,8 @@ impl InterpreterBackendImpl:
             class_by_name: entry_idx.class_by_name,
             scope_owner: entry_idx.scope_owner,
             scope_unbound: entry_idx.scope_unbound,
+            scope_type_owner: entry_idx.scope_type_owner,
+            scope_type_unbound: entry_idx.scope_type_unbound,
             has_struct_index: true,
             module_indexes: module_indexes,
             provider_method_by_key: provider_method_by_key,
@@ -287,6 +295,8 @@ impl InterpreterBackendImpl:
             has_provider_method_index: has_providers,
             fn_owner: fn_owner,
             has_fn_owner: has_providers,
+            type_owner: type_owner,
+            has_type_owner: has_providers,
             strict_mem: strict_mem_on
         )
 
@@ -318,15 +328,36 @@ impl InterpreterBackendImpl:
         # index -> a nil slot -> "field access on nil receiver" trap (iteration
         # 10). The typed binding restores the real HirSymbol type so field indices
         # resolve correctly (same idiom as the functions.values() loop below).
+        # An imported function's global carries its declaring module, so a
+        # value of it passed to another module still runs the import the
+        # entry named. Owner names are normalized once per distinct
+        # `defining_module` spelling, not once per symbol.
+        var g_owner_by_dm: ModuleByNameMap = {}
+        var g_owner_miss: Dict<text, bool> = {}
         for sym_ in module.symbols.symbols.values():
             val sym: HirSymbol = sym_
-            val g_fv: FunctionValue = FunctionValue(symbol: sym.id, name: sym.name)
+            var g_owner: HirModule? = None
+            if sym.kind == SymbolKind.Function:
+                val g_dm = sym.defining_module ?? ""
+                if g_dm != "":
+                    if g_owner_by_dm.has(g_dm):
+                        val g_hit: HirModule = g_owner_by_dm[g_dm]
+                        g_owner = Some(g_hit)
+                    elif not g_owner_miss.has(g_dm):
+                        val g_key = hir_symbol_owner_module(g_dm)
+                        if ctx.env.modules_by_name.has(g_key):
+                            val g_mod: HirModule = ctx.env.modules_by_name[g_key]
+                            g_owner_by_dm[g_dm] = g_mod
+                            g_owner = Some(g_mod)
+                        else:
+                            g_owner_miss[g_dm] = true
+            val g_fv: FunctionValue = FunctionValue(symbol: sym.id, name: sym.name, owner: g_owner)
             ctx.env.define_global(sym.name, Value.Function(g_fv))
 
         for fn_ in module.functions.values():
             val f: HirFunction = fn_
             val fsym = f.symbol
-            val g_fv2: FunctionValue = FunctionValue(symbol: fsym, name: f.name)
+            val g_fv2: FunctionValue = FunctionValue(symbol: fsym, name: f.name, owner: Some(module))
             ctx.env.define_global(f.name, Value.Function(g_fv2))
 
         # Module-level `val`/`var` (imported providers first, then the entry
