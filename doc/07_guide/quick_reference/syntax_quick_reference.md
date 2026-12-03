@@ -280,7 +280,17 @@ use lazy app.tools.heavy.*          # glob
   module state: a module first used on several workers runs its top-level side
   effects once per worker.
 - Once loaded it behaves like an eager `use` (same bindings, same globals).
-- Native, JIT and compile lanes need the whole closure up front and still load
+- JIT lane (the seed's default `run`): the JIT compiles before `main` runs and
+  cannot load a module at runtime first use. A `use lazy` whose importing module
+  names a name it binds anywhere outside its `use` lines (code, comment or
+  string; a glob, including the single-segment `use lazy m`, always counts) is
+  loaded at startup, as an eager `use` is. One the importer never names is
+  not flattened, lowered or compiled, unless
+  another module's code that `main` can reach names it (then the closure is
+  loaded eagerly). A nested module's lazy target is still read for signature
+  types. A deferred module's top-level initializers do not run, as on the
+  interpreter lane.
+- Native and compile lanes need the whole closure up front and still load
   `use lazy` eagerly.
 - Seed limits: the load is triggered by a failed name lookup, so a local or
   eager definition with the same name wins. A lazy name first used only as an
