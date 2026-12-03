@@ -231,23 +231,34 @@ Test: `cfg_use_discovery_tests::nameless_use_lazy_adds_no_closure_edge_but_named
   hook. What the JIT lane does now, at the flattener's defer site:
   1. `run_file_jit_inner` loads with
      `load_module_with_imports_deferring_unnamed_lazy`. A `use lazy` whose
-     importer's text names a name it binds outside its `use` lines (any word
-     match, comment and string included; a glob always counts) is loaded in
-     place, so the AST, order and cost are those of the eager load. One its
-     importer never names is left unloaded and its bound names are logged,
-     nested modules included (a nested bare `UseStmt` does not survive
-     flattening). Its top-level initializers do not run, matching the
-     interpreter lane (base JIT printed a deferred module's `val` initializer;
-     the interpreter never did).
-  2. Guard, in the AST prune that already runs
+     importer's text names a name it brings in outside its `use` lines (an
+     imported name, the source name behind an alias, or a group's module
+     name; any word match, comment and string included; a glob always counts)
+     is loaded in place, so the AST, order and cost are those of the eager
+     load. One its importer never names is left unloaded; its names and its
+     resolved target are logged, nested modules included (a nested bare
+     `UseStmt` does not survive flattening). Its top-level initializers do
+     not run, matching the interpreter lane (base JIT printed a deferred
+     module's `val` initializer; the interpreter never did).
+  2. After the load, the part of each logged target's import tree that the
+     closure does not hold is read as text, never parsed
+     (`scan_deferred_lazy_trees`). Its column-0 declared names join the log.
+     An `impl`, trait impl or `extend` of a type its module does not declare,
+     a top-level statement, a global initializer that calls a function, a
+     column-0 line the scan does not recognise, an unreadable file, or `use`
+     lines that do not parse has an effect no name shows (Fable review of
+     #13923: an impl-only module returned `Function 'Pt.dbl' not found`), so
+     the closure is reloaded eagerly.
+  3. Guard, in the AST prune that already runs
      (`mir::retain_reachable_ast_functions_naming`, one scan): if a kept item
-     other than a `use` statement names a logged name (another module calls it
-     without importing it), or there is no `main`, or `SIMPLE_JIT_AST_PRUNE=0`,
-     the closure is reloaded with `load_module_with_imports_reusing_parses`.
+     other than a `use` statement names a logged name (another module calls
+     it, an alias's source name, or an unlisted sibling, without importing
+     it), or there is no `main`, or `SIMPLE_JIT_AST_PRUNE=0`, the closure is
+     reloaded with `load_module_with_imports_reusing_parses`.
      That is the plain eager load, except that a module the first pass parsed
      takes its parse from the cross-lane cache (no second parse, no repeated
      parser hints).
-  3. Otherwise the entry's bare `use lazy` statements are dropped before HIR
+  4. Otherwise the entry's bare `use lazy` statements are dropped before HIR
      (pass 0.5b would parse their targets).
   Remaining limits:
   - An import its importer names is loaded at startup even when only an

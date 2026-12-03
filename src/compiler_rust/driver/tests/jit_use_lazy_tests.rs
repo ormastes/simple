@@ -2,9 +2,11 @@
 //!
 //! The JIT compiles the whole closure before `main` runs, so it cannot load a
 //! module at runtime first use. A `use lazy` whose importer names a name it
-//! binds is loaded in place, as before. One its importer never names is not
-//! flattened, lowered or compiled (an entry-level one is not even opened),
-//! unless another kept item names it, which reloads the closure eagerly. HIR
+//! brings in (alias or source name) is loaded in place, as before. One its
+//! importer never names is not flattened, lowered or compiled (an entry-level
+//! one is not even parsed), unless its unloaded tree has an effect no name
+//! shows (a foreign `impl`, ...) or another kept item names one of its names
+//! (source and sibling names included), which reloads the closure eagerly. HIR
 //! import loading still reads a NESTED module's lazy target for signature
 //! types, and ignores a failure there, as it did before.
 //! Bug: doc/08_tracking/bug/seed_use_lazy_loads_eagerly_2026-11-29.md

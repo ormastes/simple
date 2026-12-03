@@ -281,15 +281,25 @@ use lazy app.tools.heavy.*          # glob
   effects once per worker.
 - Once loaded it behaves like an eager `use` (same bindings, same globals).
 - JIT lane (the seed's default `run`): the JIT compiles before `main` runs and
-  cannot load a module at runtime first use. A `use lazy` whose importing module
-  names a name it binds anywhere outside its `use` lines (code, comment or
-  string; a glob, including the single-segment `use lazy m`, always counts) is
-  loaded at startup, as an eager `use` is. One the importer never names is
-  not flattened, lowered or compiled, unless
-  another module's code that `main` can reach names it (then the closure is
-  loaded eagerly). A nested module's lazy target is still read for signature
-  types. A deferred module's top-level initializers do not run, as on the
-  interpreter lane.
+  cannot load a module at runtime first use. A `use lazy` is loaded at
+  startup, as an eager `use` is, when its importing module names, anywhere
+  outside its `use` lines (code, comment or string), an imported name, the
+  source name behind an alias (`triple` in `{triple as t3}`) or, for a group,
+  the module name; a glob, including the single-segment `use lazy m`, always
+  counts. Otherwise it is not flattened, lowered or compiled, and the whole
+  closure is loaded eagerly instead when any of these holds:
+  - code that `main` can reach names one of those names, or a top-level name
+    declared anywhere in the part of the lazy target's import tree the closure
+    does not already hold;
+  - that part of the tree (read as text, never parsed) has an `impl`, trait
+    impl or `extend` of a type its module does not declare, a top-level
+    statement, a global initializer that calls a function, a column-0 line the
+    scan does not recognise, an unreadable file, or `use` lines that do not
+    parse;
+  - there is no `main`, or `SIMPLE_JIT_AST_PRUNE=0`.
+
+  A nested module's lazy target is still read for signature types. A deferred
+  module's top-level initializers do not run, as on the interpreter lane.
 - Native and compile lanes need the whole closure up front and still load
   `use lazy` eagerly.
 - Seed limits: the load is triggered by a failed name lookup, so a local or
