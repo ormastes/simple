@@ -223,7 +223,8 @@ class Terminal:
         else:
             val combined = "{me.output_buffer}{s}"
             val c_len = combined.byte_len()
-            val keep_start = if c_len > TERMINAL_MAX_OUTPUT_BYTES: c_len - TERMINAL_MAX_OUTPUT_BYTES else: 0
+            val raw_start = if c_len > TERMINAL_MAX_OUTPUT_BYTES: c_len - TERMINAL_MAX_OUTPUT_BYTES else: 0
+            val keep_start = _term_utf8_ceil_start(combined, raw_start)
             me.output_buffer = combined.slice(keep_start, c_len)
         for ch in s:
             me.write_char(ch)
@@ -242,7 +243,13 @@ class Terminal:
         if cur_b >= TERMINAL_MAX_INPUT_BYTES:
             return
         val remain = TERMINAL_MAX_INPUT_BYTES - cur_b
-        val piece = if s.byte_len() > remain: s.slice(0, remain) else: s
+        val piece = if s.byte_len() > remain:
+            val cut = _term_utf8_floor_cut(s, remain)
+            if cut <= 0:
+                return
+            s.slice(0, cut)
+        else:
+            s
         me.input_buffer = "{me.input_buffer}{piece}"
 
     me peek_input() -> text:
@@ -303,6 +310,30 @@ class Terminal:
         val tree = build_tree_with_title(root, "Terminal", "dark")
         UISession.new(tree)
 
+fn _term_utf8_floor_cut(s: text, max_bytes: i64) -> i64:
+    val bs = s.bytes()
+    val n = bs.len()
+    if max_bytes <= 0:
+        return 0
+    if max_bytes >= n:
+        return n
+    var cut = max_bytes
+    while cut > 0 and ((bs[cut] as i64) & 0xC0) == 0x80:
+        cut = cut - 1
+    cut
+
+fn _term_utf8_ceil_start(s: text, start_bytes: i64) -> i64:
+    val bs = s.bytes()
+    val n = bs.len()
+    if start_bytes <= 0:
+        return 0
+    if start_bytes >= n:
+        return n
+    var start = start_bytes
+    while start < n and ((bs[start] as i64) & 0xC0) == 0x80:
+        start = start + 1
+    start
+
 class BufferingTerminal:
     chunks: [text]
     total_bytes: i64
@@ -318,7 +349,13 @@ class BufferingTerminal:
         if me.total_bytes >= TERMINAL_MAX_CAPTURE_BYTES:
             return
         val remain = TERMINAL_MAX_CAPTURE_BYTES - me.total_bytes
-        val piece = if add_b > remain: s.slice(0, remain) else: s
+        val piece = if add_b > remain:
+            val cut = _term_utf8_floor_cut(s, remain)
+            if cut <= 0:
+                return
+            s.slice(0, cut)
+        else:
+            s
         me.chunks.push(piece)
         me.total_bytes = me.total_bytes + piece.byte_len()
 
