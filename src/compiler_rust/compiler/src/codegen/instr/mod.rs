@@ -256,6 +256,13 @@ pub struct InstrContext<'a, M: Module> {
     /// offset/width (512<<32 for a 512-element array whose cap is 512).
     /// See doc/08_tracking/aarch64_in_guest_clang_compile_lane_status_2026-09-25.md.
     pub fam_arrays: bool,
+    /// True when this function is compiled by the in-process JIT backend
+    /// (`JitCompiler`), on the calling thread or on a translation worker. Set
+    /// by the backend that owns the module, never inferred from the module's
+    /// type: the workers' `XlateModule` is not a `JITModule`, and a type-name
+    /// test left their code without the runtime error checks. False for AOT
+    /// object backends. See `helpers::jit_reports_runtime_errors`.
+    pub jit_runtime_errors: bool,
 }
 
 impl<'a, M: Module> InstrContext<'a, M> {
@@ -388,6 +395,7 @@ impl<'a, M: Module> InstrContext<'a, M> {
             tag_runtime_pool_join_result: false,
             baremetal: false,
             fam_arrays: false,
+            jit_runtime_errors: false,
         }
     }
 }

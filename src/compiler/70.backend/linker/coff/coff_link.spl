@@ -509,6 +509,21 @@ fn _coff_live_imports(objects: [CoffObject], accepted: [[bool]],
         if needed.has(row.public_name) or needed.has(row.iat_symbol()): live.push(row)
     Ok(live)
 
+fn _coff_section_is_icf_eligible(section: CoffSection, logical_size: i64) -> bool:
+    """Identical COMDAT folding only applies to non-empty, read-only, initialized
+    non-associative COMDAT sections. Folding writable (.data/.bss/.tls) sections
+    aliases distinct mutable globals onto the same address."""
+    if logical_size <= 0:
+        return false
+    if (section.characteristics & COFF_SECTION_LNK_COMDAT) == 0:
+        return false
+    if section.comdat_selection == 5:
+        return false
+    # Exclude IMAGE_SCN_MEM_WRITE (0x80000000) and IMAGE_SCN_CNT_UNINITIALIZED_DATA (0x00000080).
+    if (section.characteristics & 0x80000080) != 0:
+        return false
+    true
+
 fn _coff_layout_sections(objects: [CoffObject],
         section_alignment: i64, gc_sections: bool,
         icf_sections: bool, roots: [text],
@@ -724,9 +739,7 @@ fn _coff_layout_sections(objects: [CoffObject],
                 val section = objects[oi].sections[si]
                 val logical_size = if section.virtual_size > section.data.len(): section.virtual_size else: section.data.len()
                 var folded_rva: i64 = 0
-                if (icf_sections and
-                        (section.characteristics & COFF_SECTION_LNK_COMDAT) != 0 and
-                        section.comdat_selection != 5):
+                if icf_sections and _coff_section_is_icf_eligible(section, logical_size):
                     val bucket_key = "{group}|{logical_size}|{section.characteristics}|{section.relocations.len()}|{section.data.len()}"
                     if icf_buckets_oi.has(bucket_key):
                         val cand_ois = icf_buckets_oi[bucket_key]
@@ -1670,6 +1683,23 @@ fn _coff_root_defines(roots: [CoffObject], name: text) -> bool:
                 return true
     false
 
+fn _coff_objects_have_tls_section(objects: [CoffObject]) -> bool:
+    for object in objects:
+        for section in object.sections:
+            if _coff_section_is_image_input(section) and
+                    (section.name == ".tls" or section.name.starts_with(".tls$")):
+                return true
+    false
+
+fn _coff_with_implicit_roots(closure_roots: [text], roots: [CoffObject],
+        entry: text, machine: i64, include_tls: bool) -> [text]:
+    var result = _coff_with_entry_roots(closure_roots, roots, entry)
+    if include_tls:
+        val tls_name = _coff_decorate(machine, "_tls_used")
+        if not result.contains(tls_name):
+            result.push(tls_name)
+    result
+
 fn _coff_with_entry_roots(closure_roots: [text], roots: [CoffObject],
         entry: text) -> [text]:
     """Archive-closure roots plus the entry symbol, as lld-link roots /ENTRY.
@@ -1754,8 +1784,10 @@ fn _coff_prepare_link_machine(request: CoffLinkRequest,
         if not closure_root_seen.has(exported.internal_name):
             closure_root_seen[exported.internal_name] = true
             closure_roots.push(exported.internal_name)
+    var had_tls_sections = _coff_objects_have_tls_section(roots)
     var closure = coff_archive_closure_retained_aliases(
-        roots, request.archives, _coff_with_entry_roots(closure_roots, roots, request.entry), aliases)
+        roots, request.archives,
+        _coff_with_implicit_roots(closure_roots, roots, request.entry, machine, had_tls_sections), aliases)
     if closure.is_err(): return Err(closure.unwrap_err())
     var selected = closure.unwrap()
     var roots_changed = true
@@ -1765,6 +1797,9 @@ fn _coff_prepare_link_machine(request: CoffLinkRequest,
         var directive_objects: [CoffObject] = []
         for root_obj in roots: directive_objects.push(root_obj)
         for member in selected.members: directive_objects.push(member.object)
+        if not had_tls_sections and _coff_objects_have_tls_section(directive_objects):
+            had_tls_sections = true
+            roots_changed = true
         val selected_directives = coff_collect_directives(directive_objects)
         if selected_directives.is_err(): return Err(selected_directives.unwrap_err())
         all_directives = selected_directives.unwrap()
@@ -1793,7 +1828,8 @@ fn _coff_prepare_link_machine(request: CoffLinkRequest,
             roots_changed = true
         if roots_changed:
             closure = coff_archive_closure_retained_aliases(
-                roots, request.archives, _coff_with_entry_roots(closure_roots, roots, request.entry), aliases)
+                roots, request.archives,
+                _coff_with_implicit_roots(closure_roots, roots, request.entry, machine, had_tls_sections), aliases)
             if closure.is_err(): return Err(closure.unwrap_err())
             selected = closure.unwrap()
     var objects = roots
@@ -2189,6 +2225,10 @@ fn _coff_link_retained(request: CoffLinkRequest,
     elif not gc_seen.has(request.entry):
         gc_seen[request.entry] = true
         gc_roots.push(request.entry)
+    for special_name in [_coff_decorate(machine, "_tls_used"), _coff_decorate(machine, "_load_config_used")]:
+        if defined_present.has(special_name) and not gc_seen.has(special_name):
+            gc_seen[special_name] = true
+            gc_roots.push(special_name)
     val layout_result = _coff_layout_sections(
         objects, policy.section_alignment, gc_sections, icf_sections,
         gc_roots, aliases, machine, selected.imports)
@@ -2391,15 +2431,14 @@ fn _coff_link_retained(request: CoffLinkRequest,
             val output_name = _coff_output_section_name(section.name)
             if output_name.is_err(): return Err(output_name.unwrap_err())
             var folded_duplicate = false
+            val is_icf_eligible = _coff_section_is_icf_eligible(section, logical_size)
             val icf_key = "{rvas[oi][si]}|{output_name.unwrap()}"
-            if (icf_sections and
-                    (section.characteristics & COFF_SECTION_LNK_COMDAT) != 0 and
-                    emitted_icf.has(icf_key)):
+            if (icf_sections and is_icf_eligible and emitted_icf.has(icf_key)):
                 val emitted = emitted_icf[icf_key]
                 if (emitted.virtual_size != logical_size or
                         emitted.data != patched or
                         emitted.characteristics != section.characteristics):
-                    return Err("COFF ICF produced non-identical folded sections")
+                    return Err("COFF ICF produced non-identical folded sections for {section.name} at rva={rvas[oi][si]} (emitted size={emitted.virtual_size} chars={emitted.characteristics} vs size={logical_size} chars={section.characteristics})")
                 folded_duplicate = true
             if folded_duplicate:
                 si = si + 1
@@ -2410,7 +2449,7 @@ fn _coff_link_retained(request: CoffLinkRequest,
                 virtual_address: rvas[oi][si], virtual_size: logical_size,
                 data: patched, characteristics: section.characteristics)
             output_sections = output_sections.push(emitted_section)
-            if icf_sections:
+            if icf_sections and is_icf_eligible:
                 emitted_icf[icf_key] = emitted_section
             si = si + 1
         oi = oi + 1
