@@ -6,8 +6,10 @@
 //!
 //! See doc/08_tracking/bug/vulkan_runtime_init_nvidia_create_device_contention_2026-11-13.md.
 
-/// Waits between `vkCreateDevice` attempts, in ms. Bounded: 5 attempts, 750 ms.
-pub const VK_CREATE_DEVICE_RETRY_DELAYS_MS: [u64; 4] = [50, 100, 200, 400];
+/// Waits between `vkCreateDevice` attempts, in ms. Bounded: 6 attempts, 750 ms
+/// total sleep (capped at 200 ms per retry so the sleep window buys more
+/// independent driver attempts rather than waiting longer).
+pub const VK_CREATE_DEVICE_RETRY_DELAYS_MS: [u64; 5] = [50, 100, 200, 200, 200];
 
 const VK_ERROR_INITIALIZATION_FAILED: i32 = -3;
 const VK_ERROR_EXTENSION_NOT_PRESENT: i32 = -7;
@@ -175,6 +177,8 @@ mod vk_create_device_retry_tests {
         let max = VK_CREATE_DEVICE_RETRY_DELAYS_MS.len() as u32 + 1;
         assert_eq!((r, attempts, calls), (Err(INIT_FAILED), max, max));
         assert_eq!(slept, VK_CREATE_DEVICE_RETRY_DELAYS_MS.to_vec());
+        assert_eq!(slept.iter().copied().sum::<u64>(), 750);
+        assert_eq!(slept.iter().copied().max(), Some(200));
     }
 
     #[test]

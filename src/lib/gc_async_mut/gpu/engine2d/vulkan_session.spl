@@ -69,20 +69,23 @@ val _VS_MAX_FONT_SPIRV_BYTES: i64 = 16777216
 # order-9 = 0; see
 # doc/08_tracking/bug/cuda_vulkan_vk_create_device_driver_ctx_oom_2026-12-01.md.
 # The seed already retries -3 inside one init for 750 ms; a bad window lasts
-# seconds. Policy mirrors cuda_session.spl: only a caller that names the lane
-# (init_with_retry) retries, only on -3, with 50/100/200/400 then 800 ms
-# backoff; candidate/auto probes make ONE attempt. The sleep budget is
+# seconds. Policy mirrors cuda_session.spl (todo 512): only a caller that names
+# the lane (init_with_retry) retries, only on -3, spending the 10 s wall ceiling
+# on attempts rather than sleep (50, 100, then 200 ms between inits);
+# candidate/auto probes make ONE init attempt. The sleep budget is
 # PROCESS-WIDE, reserved lockless (CAS), so concurrent inits share it and a
 # host that never recovers pays it once. It counts sleeps only, as on CUDA.
-# Each named call is separately capped by attempts and by wall time since
-# its first attempt (below), so a permanent -3 cannot stretch startup. The
-# success path never sleeps.
+# Each named call is separately capped by wall time since its first attempt
+# (with a 48-attempt backstop for attempts that return at once), so a permanent
+# -3 cannot stretch startup. The success path never sleeps.
 pub val VK_CREATE_DEVICE_RETRY_BUDGET_MS: i64 = 10000
-# Per named call, whichever comes first: at most this many inits (one init is
-# already up to 5 driver attempts and 750 ms of seed-side retry), and no
-# retry that would end past this much wall time since the first attempt,
-# attempts included. Bounds startup on a host where -3 is permanent.
-pub val VK_CREATE_DEVICE_MAX_ATTEMPTS: i64 = 8
+val VK_CREATE_DEVICE_RETRY_MAX_DELAY_MS: i64 = 200
+# Per named call, whichever comes first: the 10 s wall ceiling since the first
+# attempt (attempts included; one init is already up to 6 driver attempts and
+# 750 ms of seed-side retry), or this 48-attempt backstop for attempts that
+# return at once (48 attempts sleep 50 + 100 + 45 * 200 = 9150 ms). Bounds
+# startup on a host where -3 is permanent.
+pub val VK_CREATE_DEVICE_MAX_ATTEMPTS: i64 = 48
 pub val VK_CREATE_DEVICE_RETRY_CEILING_MS: i64 = 10000
 val _VK_ERROR_INITIALIZATION_FAILED: i64 = -3
 var _VK_CREATE_DEVICE_RETRY_SPENT_MS: AtomicI64 = atomic_i64_new(0)
@@ -134,13 +137,13 @@ pub fn vulkan_init_error_create_device_result(init_error: text) -> i64:
 pub fn vk_create_device_retry_delay_ms(vk_result: i64, attempt: i64, spent_ms: i64) -> i64:
     """Milliseconds to wait before init attempt `attempt + 1`, or -1 to stop.
     Only VK_ERROR_INITIALIZATION_FAILED from vkCreateDevice is retried: 50,
-    100, 200, 400, then 800 ms while `spent_ms` (backoff already slept,
+    100, then 200 ms per attempt while `spent_ms` (backoff already slept,
     process-wide) plus the delay stays within the budget."""
     if vk_result != _VK_ERROR_INITIALIZATION_FAILED or attempt < 1:
         return -1
     var delay = 50
     var step = 1
-    while step < attempt and delay < 800:
+    while step < attempt and delay < VK_CREATE_DEVICE_RETRY_MAX_DELAY_MS:
         delay = delay * 2
         step = step + 1
     if spent_ms + delay > VK_CREATE_DEVICE_RETRY_BUDGET_MS:
@@ -156,19 +159,73 @@ pub fn vk_create_device_retry_within_limits(attempts: i64, elapsed_ms: i64, dela
         return false
     elapsed_ms + delay_ms <= VK_CREATE_DEVICE_RETRY_CEILING_MS
 
-# reason: reserves retry milliseconds from the process-wide atomic budget
+# reason: reserves retry milliseconds from an atomic sleep budget
 # @allow(primitive_api)
-fn _vk_reserve_retry_ms(vk_result: i64, attempt: i64) -> i64:
-    """CAS-reserve the next backoff from the process-wide budget, or -1 when
-    the policy stops."""
+fn _vk_reserve_retry_ms_in(vk_result: i64, attempt: i64, budget: AtomicI64) -> i64:
+    """CAS-reserve the next backoff from `budget`, or -1 when the policy stops."""
     while true:
-        val spent = _VK_CREATE_DEVICE_RETRY_SPENT_MS.load(MemoryOrdering.SeqCst)
+        val spent = budget.load(MemoryOrdering.SeqCst)
         val delay = vk_create_device_retry_delay_ms(vk_result, attempt, spent)
         if delay < 0:
             return -1
-        if _VK_CREATE_DEVICE_RETRY_SPENT_MS.compare_exchange(spent, spent + delay, MemoryOrdering.SeqCst, MemoryOrdering.SeqCst):
+        if budget.compare_exchange(spent, spent + delay, MemoryOrdering.SeqCst, MemoryOrdering.SeqCst):
             return delay
     -1
+
+fn _vk_reserve_next_retry_ms(vk_result: i64, attempts: i64, elapsed_ms: i64, budget: AtomicI64) -> i64:
+    """Check per-call limits first (so a stopped call reserves nothing), then
+    CAS-reserve the next backoff from `budget`. Returns -1 when stopped."""
+    val next_delay = vk_create_device_retry_delay_ms(vk_result, attempts, 0)
+    if not vk_create_device_retry_within_limits(attempts, elapsed_ms, next_delay):
+        return -1
+    _vk_reserve_retry_ms_in(vk_result, attempts, budget)
+
+class VkCreateDeviceOutcome:
+    rc: i64          # init status: 0 on success
+    init_error: text # error text from the last failed attempt
+    attempts: i64    # init calls made
+    waited_ms: i64   # backoff slept by this call
+    total_ms: i64    # elapsed wall ms since the first attempt
+    transient: bool  # whether the last rc==2 failure was vkCreateDevice -3
+
+fn vk_create_device_attempts(
+    attempt_init: fn() -> i64,
+    read_error: fn() -> text,
+    sleep_ms: fn(i64),
+    now_ms: fn() -> i64,
+    retry: bool,
+    budget: AtomicI64
+) -> VkCreateDeviceOutcome:
+    """Run VulkanSession init through `attempt_init`. Without `retry`, one
+    attempt and no sleep. With it, a transient vkCreateDevice -3 failure is
+    retried with vk_create_device_retry_delay_ms backoff reserved from `budget`,
+    within vk_create_device_retry_within_limits (wall time read through `now_ms`)."""
+    val first_ms = now_ms()
+    var rc = attempt_init()
+    var err = if rc == 2: read_error() else: ""
+    var attempts = 1
+    var waited_ms: i64 = 0
+    var transient = false
+    while retry and rc == 2:
+        val vk_result = vulkan_init_error_create_device_result(err)
+        transient = vk_result == _VK_ERROR_INITIALIZATION_FAILED
+        val delay = _vk_reserve_next_retry_ms(vk_result, attempts, now_ms() - first_ms, budget)
+        if delay < 0:
+            break
+        sleep_ms(delay)
+        waited_ms = waited_ms + delay
+        rc = attempt_init()
+        err = if rc == 2: read_error() else: ""
+        attempts = attempts + 1
+    val total_ms = now_ms() - first_ms
+    VkCreateDeviceOutcome(
+        rc: rc,
+        init_error: err,
+        attempts: attempts,
+        waited_ms: waited_ms,
+        total_ms: total_ms,
+        transient: transient
+    )
 
 # ============================================================================
 # VulkanSession
@@ -381,12 +438,8 @@ class VulkanSession:
         while rc == 2:
             val vk_result = vulkan_init_error_create_device_result(self.init_error)
             transient = vk_result == _VK_ERROR_INITIALIZATION_FAILED
-            # Check the per-call cap and ceiling before touching the shared
-            # sleep budget, so a call that must stop reserves nothing.
             val elapsed_ms = (self.clock.now_micros() - first_us) / 1000
-            if not vk_create_device_retry_within_limits(attempts, elapsed_ms, vk_create_device_retry_delay_ms(vk_result, attempts, 0)):
-                break
-            val delay = _vk_reserve_retry_ms(vk_result, attempts)
+            val delay = _vk_reserve_next_retry_ms(vk_result, attempts, elapsed_ms, _VK_CREATE_DEVICE_RETRY_SPENT_MS)
             if delay < 0:
                 break
             self.clock.sleep_until(self.clock.now_micros() + delay * 1000)
