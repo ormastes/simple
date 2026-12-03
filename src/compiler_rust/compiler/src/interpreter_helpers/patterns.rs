@@ -2572,6 +2572,7 @@ fn for_loop_tuple_elements(value: Value, arity: usize) -> Vec<Value> {
     let mut values: Vec<Value> = match value {
         Value::Tuple(vals) => vals,
         Value::Array(vals) | Value::FrozenArray(vals) => vals.to_vec(),
+        Value::ByteArray(bytes) | Value::FrozenByteArray(bytes) => Value::byte_array_values(&bytes),
         _ => Vec::new(),
     };
     values.truncate(arity);
@@ -2617,17 +2618,23 @@ pub(crate) fn bind_for_pattern_value(pattern: &Pattern, value: Value, env: &mut 
 pub(crate) fn bind_pattern_value(pat: &Pattern, val: Value, is_mutable: bool, env: &mut Env) {
     match pat {
         Pattern::Tuple(patterns) => {
-            // Allow tuple pattern to match both Tuple and Array
+            // Allow tuple pattern to match both Tuple and Array (including packed [u8])
             let values: Vec<Value> = match val {
                 Value::Tuple(v) => v,
-                Value::Array(v) => v.to_vec(),
+                Value::Array(v) | Value::FrozenArray(v) => v.to_vec(),
+                Value::ByteArray(bytes) | Value::FrozenByteArray(bytes) => Value::byte_array_values(&bytes),
                 _ => Vec::new(),
             };
             bind_collection_pattern(patterns, values, is_mutable, env);
         }
         Pattern::Array(patterns) => {
-            if let Value::Array(values) = val {
-                bind_collection_pattern(patterns, values.to_vec(), is_mutable, env);
+            let values: Vec<Value> = match val {
+                Value::Array(v) | Value::FrozenArray(v) => v.to_vec(),
+                Value::ByteArray(bytes) | Value::FrozenByteArray(bytes) => Value::byte_array_values(&bytes),
+                _ => Vec::new(),
+            };
+            if !values.is_empty() || patterns.is_empty() {
+                bind_collection_pattern(patterns, values, is_mutable, env);
             }
         }
         _ => bind_let_pattern_element(pat, val, is_mutable, env),

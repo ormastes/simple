@@ -738,13 +738,13 @@ impl Lowerer {
                 if let Some(message) = crate::impl_duplicate_check::let_literal_mismatch(let_stmt) {
                     return Err(LowerError::Unsupported(message));
                 }
-                // Check for tuple pattern destructuring: val (a, b) = expr
-                // Also handle Pattern::Typed wrapping a tuple pattern
+                // Check for tuple/array pattern destructuring: val (a, b) = expr / val [p, q] = expr
+                // Also handle Pattern::Typed wrapping a sequence pattern
                 let inner_pattern = match &let_stmt.pattern {
                     Pattern::Typed { pattern, .. } => pattern.as_ref(),
                     p => p,
                 };
-                if let Pattern::Tuple(patterns) = inner_pattern {
+                if let Pattern::Tuple(patterns) | Pattern::Array(patterns) = inner_pattern {
                     return self.lower_tuple_destructuring(patterns, let_stmt, ctx);
                 }
 
@@ -1592,9 +1592,9 @@ impl Lowerer {
                     crate::hir::TypeId::ANY
                 });
 
-                // Check if this is a tuple pattern for destructuring
-                if let Pattern::Tuple(patterns) = &for_stmt.pattern {
-                    // Tuple destructuring in for loop: for (x, y) in items:
+                // Check if this is a tuple/array pattern for destructuring
+                if let Pattern::Tuple(patterns) | Pattern::Array(patterns) = &for_stmt.pattern {
+                    // Sequence destructuring in for loop: for (x, y) in items: / for [x, y] in items:
                     // Lower to: for __tuple_temp in items: { val x = __tuple_temp[0]; val y = __tuple_temp[1]; ... }
                     let temp_name = "__for_tuple_temp".to_string();
                     let temp_shadowed = ctx.lookup(&temp_name);
@@ -1605,20 +1605,10 @@ impl Lowerer {
                     // why the temp itself is saved too.
                     let mut destructured_shadowed: Vec<(String, Option<usize>)> = Vec::new();
 
-                    // Get tuple element types if available
-                    let element_types = if let Some(HirType::Tuple(types)) = self.module.types.get(element_ty) {
-                        Some(types.clone())
-                    } else {
-                        None
-                    };
-
-                    // Create let bindings for each tuple element
+                    // Create let bindings for each sequence element
                     let mut destructure_stmts = Vec::new();
                     for (i, pattern) in patterns.iter().enumerate() {
-                        let elem_ty = element_types
-                            .as_ref()
-                            .and_then(|types| types.get(i).copied())
-                            .unwrap_or(TypeId::ANY);
+                        let elem_ty = self.sequence_destructure_element_ty(element_ty, i);
 
                         // Create an index expression: __for_tuple_temp[i]
                         let index_expr = HirExpr {
@@ -3560,13 +3550,31 @@ impl Lowerer {
         ctx: &mut FunctionContext,
         out: &mut Vec<HirStmt>,
     ) {
-        let Some(slots) = Self::sequence_element_slots(slot, patterns, is_array) else {
+        let opt_inner = self.optional_enum_payload_inner(slot.ty);
+        let is_optional = self.slot_type_is_optional(slot.ty) || opt_inner.is_some();
+        let resolved_seq_ty = opt_inner
+            .map(|t| self.unwrap_slot_type_id(t))
+            .unwrap_or_else(|| self.unwrap_slot_type_id(slot.ty));
+        let effective_slot = if is_optional || resolved_seq_ty == TypeId::ANY {
+            HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_unwrap_or_self".to_string(),
+                    args: vec![slot.clone()],
+                },
+                ty: resolved_seq_ty,
+            }
+        } else {
+            slot.clone()
+        };
+        let Some(slots) = Self::sequence_element_slots(&effective_slot, patterns, is_array) else {
             return;
         };
-        let resolved_seq_ty = self.unwrap_slot_type_id(slot.ty);
         let slot_types: Vec<TypeId> = (0..slots.len())
             .map(|i| match self.module.types.get(resolved_seq_ty) {
                 Some(HirType::Tuple(types)) if !is_array => types.get(i).copied().unwrap_or(TypeId::ANY),
+                Some(HirType::LabeledTuple(fields)) if !is_array => {
+                    fields.get(i).map(|(_, ty)| *ty).unwrap_or(TypeId::ANY)
+                }
                 Some(HirType::Array { element, .. }) if is_array => *element,
                 _ => TypeId::ANY,
             })
@@ -4187,8 +4195,19 @@ impl Lowerer {
     /// Lower a tuple destructuring let binding: val (a, b) = expr
     ///
     /// This is lowered to:
-    /// 1. Evaluate the tuple expression and store in a temp
-    /// 2. For each pattern element, create a let binding that indexes into the tuple
+    /// Element type at `index` when destructuring a sequence of static type
+    /// `seq_ty` (Tuple, LabeledTuple, or homogeneous Array).
+    fn sequence_destructure_element_ty(&self, seq_ty: TypeId, index: usize) -> TypeId {
+        match self.module.types.get(seq_ty) {
+            Some(HirType::Tuple(types)) => types.get(index).copied().unwrap_or(TypeId::ANY),
+            Some(HirType::LabeledTuple(fields)) => fields.get(index).map(|(_, ty)| *ty).unwrap_or(TypeId::ANY),
+            Some(HirType::Array { element, .. }) => *element,
+            _ => TypeId::ANY,
+        }
+    }
+
+    /// 1. Evaluate the sequence expression and store in a temp
+    /// 2. For each pattern element, create a let binding that indexes into the sequence
     fn lower_tuple_destructuring(
         &mut self,
         patterns: &[Pattern],
@@ -4204,7 +4223,7 @@ impl Lowerer {
 
         let tuple_ty = value.ty;
 
-        // Create a temp variable to hold the tuple value
+        // Create a temp variable to hold the sequence value
         let temp_idx = ctx.add_local("__tuple_temp".to_string(), tuple_ty, Mutability::Immutable);
 
         let mut stmts = vec![HirStmt::Let {
@@ -4213,20 +4232,10 @@ impl Lowerer {
             value: Some(value),
         }];
 
-        // Get tuple element types if available
-        let element_types = if let Some(HirType::Tuple(types)) = self.module.types.get(tuple_ty) {
-            Some(types.clone())
-        } else {
-            None
-        };
-
         // For each pattern element, create a let binding
         for (i, pattern) in patterns.iter().enumerate() {
-            // Get the element type (if known) or use ANY
-            let elem_ty = element_types
-                .as_ref()
-                .and_then(|types| types.get(i).copied())
-                .unwrap_or(TypeId::ANY);
+            // Get the element type (Tuple, LabeledTuple, Array) or fall back to ANY
+            let elem_ty = self.sequence_destructure_element_ty(tuple_ty, i);
 
             // Create an index expression: __tuple_temp[i]
             let index_expr = HirExpr {

@@ -8,8 +8,10 @@
 - **Affects:** seed Cranelift JIT lane; items 5 and 6 touch every lane.
 - **Items 2-7:** resolved on `work/jit-robust-followups-20261203` (see each
   item). Item 1 and the full-bootstrap half of item 5 stay open. Item 8:
-  resolved on `work/jit-pattern-heap-len-20261203`. Items 9-10: open.
-  Item 11: resolved on `work/jit-divergences-r2-20261203`. Items 12-15: open.
+  resolved on `work/jit-pattern-heap-len-20261203`. Item 11: resolved on
+  `work/jit-divergences-r2-20261203`. Items 9, 10, 12, 15 (and the item 11
+  irrefutable array destructuring note): resolved on
+  `work/jit-followups-20261203`. Items 13-14 stay open.
 
 Items the fix left open. Line numbers are on the PR #13970 branch.
 
@@ -554,7 +556,7 @@ Not changed, stated:
   (`[PatternMatch]` requires the interpreter), and on a `text` subject with an
   array arm.
 
-## 9. OPEN: a closure mutates the iterated array without the body naming it
+## 9. FIXED: a closure mutates the iterated array without the body naming it
 
 Item 2's snapshot is taken only when the loop body may change the iterated
 place through its name. A closure created before the loop that captured the
@@ -566,7 +568,19 @@ this branch, 6 elements, one `pop` per iteration). The case where the closure is
 with the array is covered
 (`for_loop_over_a_local_a_callee_shrinks_through_a_closure_sees_the_entry_contents`).
 
-## 10. OPEN: `self.items` changed through a method on `self`
+**Fixed (JIT lane, branch `work/jit-followups-20261203`):**
+`stmts_may_change_place_with_captures` / `expr_may_change_place`
+(`mir/lower/array_move.rs`, `mir/lower/lowering_stmt.rs`) now treat any
+indirect/closure call (`!matches!(func.kind, HirExprKind::Global(_))`), any
+`Global` call taking a non-primitive argument (`apply(f)`), and any `Global`
+call when `place`'s root local is in `ArrayMoveSites::captured_locals` (or
+when `place` is a `Global`) as potentially mutating the iterated array.
+Tests: `for_loop_over_an_array_mutated_by_closure_without_naming_array_sees_entry_contents`
+(`driver/tests/jit_error_paths_parity.rs`),
+`body_that_calls_a_closure_walks_a_released_copy`
+(`mir/lower/tests/for_entry_snapshot_tests.rs`).
+
+## 10. FIXED: `self.items` changed through a method on `self`
 
 `for x in self.items:` with a body that calls a method on `self` which
 changes `self.items` (`self.drop_last()`): the body never names
@@ -575,6 +589,18 @@ live array (item 2, "Not covered"). Measured on this branch with a `Bag` of
 six items and `me drop_last(): self.items.pop()`: the interpreter prints 21,
 the JIT stops with `array index out of bounds: index is 3 but length is 3`
 (exit 1).
+
+**Fixed (JIT lane, branch `work/jit-followups-20261203`):**
+`expr_may_change_place` and `expr_mentions_place` (`mir/lower/array_move.rs`)
+now track ancestor prefixes (`is_place_prefix`, `place_owner_has_type`) so a
+`MethodCall` on `self` or an owner alias (`self.drop_last()`, `alias.drop_last()`),
+a `Call` passing `self` (`drop_bag(self)`), or an assignment to `self`
+triggers the entry snapshot while reading a sibling field (`h.n`) or calling
+a read-only array method (`h.xs.len()`) stays in place.
+Tests: `for_loop_over_self_items_mutated_by_method_sees_entry_contents`
+(`driver/tests/jit_error_paths_parity.rs`),
+`body_that_calls_a_method_on_owner_walks_a_released_copy`
+(`mir/lower/tests/for_entry_snapshot_tests.rs`).
 
 ## 11. FIXED: a length-2 array matched `case (a, b)` on the JIT
 
@@ -611,9 +637,13 @@ hir/lower/tests/control_flow_tests.rs).
 Not changed, stated: `val (a, b) = xs` and `for (c, d) in [[3, 4]]` over
 arrays bind on the interpreter (3, 7) and give `0.0` and `0` on the JIT. They
 are irrefutable bindings and do not go through this condition; separate
-divergence, not fixed here.
+divergence, not fixed here. **Update (`work/jit-followups-20261203`):** fixed
+in `hir/lower/stmt_lowering.rs` (`sequence_destructure_element_ty`) by
+resolving `HirType::Array` and `HirType::LabeledTuple` element types in
+`lower_tuple_destructuring` and `Node::For` instead of falling back to
+`TypeId::ANY`. Test: `irrefutable_tuple_destructuring_over_arrays_matches_on_both_engines`.
 
-## 12. OPEN (interpreter): a `[u8]` array does not match an array pattern
+## 12. FIXED: a `[u8]` array does not match an array pattern
 
 `case [x, y]` on a `[u8]` value answers `other` on the interpreter, for an
 untyped subject and for one declared `[u8]`; the JIT matches it (`arr2`). The
@@ -626,6 +656,21 @@ both engines. Cause: the interpreter keeps a byte array as
 interpreter_helpers/patterns.rs) needs the same case. The JIT is not changed.
 `val [p, q] = bs` over a `[u8]` fails on both engines (`variable p not found`
 on the interpreter, an unresolved `p` in JIT codegen); separate.
+
+**Fixed (branch `work/jit-followups-20261203`):**
+- Interpreter: `match_sequence_pattern` (`interpreter_patterns.rs`),
+  `bind_sequence_pattern` (`interpreter_helpers/collections.rs`), and
+  `bind_pattern_value` / `for_loop_tuple_elements`
+  (`interpreter_helpers/patterns.rs`) now handle `Value::FrozenArray`,
+  `Value::ByteArray`, and `Value::FrozenByteArray`.
+- Both engines (`val [p, q] = bs` and typed `[u8]` literal sub-patterns):
+  `Node::Let` and `Node::For` in `hir/lower/stmt_lowering.rs` now lower
+  `Pattern::Array` destructuring alongside `Pattern::Tuple`, and
+  `sequence_condition_typed` (`hir/lower/expr/control.rs`) stamps each
+  element slot's resolved type onto `elem_expr.ty` so `case [1, 2]:` on `[u8]`
+  compares raw `u8` elements accurately on the JIT.
+Test: `u8_array_patterns_and_let_destructuring_match_on_both_engines`
+(`driver/tests/jit_error_paths_parity.rs`).
 
 ## 13. OPEN (native): an untyped call between two lambdas boxes the argument twice
 
@@ -656,13 +701,33 @@ The #14055 review reported a lambda summing into `var s = 0.0` and
 returning 0.0 instead of 15.0, on both head and base. The program was not
 recorded. Shapes tried on this branch give 15.0 on the JIT and the
 interpreter: `\k:` and `\:` over a captured `[f64]` in `main` and in a small
-function. Base hangs on the JIT for both (the lambda slot sharing fixed here).
-Open until the reviewer's program is recorded.
+function, plus untyped array parameter, `while`, `for i in 0..len`, `return s`
+inside `if`, and `init` parameter forms. Base hangs on the JIT for the captured
+forms (the lambda slot sharing fixed on `work/jit-divergences-r2-20261203`).
+Pinned by `f64_lambda_accumulator_matches_on_both_engines`
+(`driver/tests/jit_error_paths_parity.rs`). Open until the reviewer's program
+is recorded.
 
-## 15. OPEN: `if val (a, b) = o` with `o` from a `-> (i64, i64)?` function
+## 15. FIXED: `if val (a, b) = o` with `o` from a `-> (i64, i64)?` function
 
 Reported by the #14055 review: the JIT printed 0 where the interpreter printed
-`miss`. On this branch, with `o = pair(3)` (a present value), the JIT prints
-7 and the interpreter prints `miss`, so the interpreter looks wrong here.
-This is the Optional-representation difference listed under item 8 ("Not
-changed, stated"). Not fixed here.
+`miss`. Both sides had a bug:
+- With `o = pair(3)` (implicit optional return), the interpreter wrapped `(3, 4)`
+  in `Option::Some((3, 4))` and `match_sequence_pattern` did not unwrap
+  `Option::Some`, so it printed `miss` while the JIT printed `7`.
+- With `o = Some((3, 4))` (explicit `Some`), the JIT checked
+  `not rt_value_is_nil(o)` and indexed the `Option` enum wrapper directly
+  without `rt_unwrap_or_self`, so it printed `0` (and `Option::None` passed the
+  nil check) while the interpreter printed `miss`.
+
+**Fixed (both engines, branch `work/jit-followups-20261203`):**
+- Interpreter (`interpreter_patterns.rs`): `match_sequence_pattern` peels one
+  `Option::Some` layer before matching tuple/array patterns.
+- HIR / JIT (`hir/lower/expr/control.rs` `sequence_condition_typed` and
+  `collect_pattern_bindings`; `hir/lower/stmt_lowering.rs` `bind_sequence`):
+  optional and `any` sequence subjects guard presence with `rt_is_some`
+  (rejecting both `nil` and `Option::None`), unwrap one optional layer with
+  `rt_unwrap_or_self`, and propagate the inner tuple/array element types to
+  the bound variables.
+Test: `if_val_and_match_tuple_on_optional_pair_matches_on_both_engines`
+(`driver/tests/jit_error_paths_parity.rs`).
