@@ -727,3 +727,129 @@ is a copy of the handle (bound local != call temp), so the frame releases the
 binding. Spec: `returned_result_free_spec.spl` (counts are
 `(rt_enum_release_fresh, rt_free)`: drop_ok (3,3), read_ok/read_some (2,2),
 loop (1,1), every escape/alias negative (0,0)). MIR level only; no Stage 2 build.
+
+## Fresh call argument temporary (2026-12-03, seed)
+
+`f(g(x))`: `g` returns a fresh struct, `f` takes its site-J entry copy, and
+the caller's unnamed temporary was never freed (2 blocks per call for
+`relay(make(i))`). The caller now frees it right after `f` returns.
+
+Proof obligations, all static:
+
+- the temporary is solely owned: the argument is a direct call to a
+  `fresh_struct_returns` callee, lowered through the plain call arm into the
+  register that sits at that position of the emitted `Call` and nowhere else
+  (`record_struct_arg_temp` / `release_struct_arg_temps`, `lowering_stmt.rs`;
+  a node lowered twice is poisoned);
+- the callee never keeps the incoming block (`compute_entry_copy_params`,
+  `returned_struct_free.rs`): every co-compiled definition passes the
+  fresh-return summary gate, the parameter is a value struct that keeps its
+  entry copy (`site_j_keeps_entry_copy` + `copies_as_value_struct`, the two
+  conditions under which `copy_param_if_value_type` emits the copy), and
+  every mention of the parameter is a field chain, a result leaf, or a bare
+  argument to another direct call whose parameter keeps its entry copy;
+- inner blocks freed with it are `fresh_inner_fields(g)` intersected with
+  `entry_copy_deep_value_fields(type)`: solely owned by the temporary AND
+  duplicated by the callee's copy. Text and array fields are shared with the
+  copy and are never freed;
+- callers with suspension or transient-scope control free nothing.
+
+Not admitted (leak kept, negatives pin it): a read-only leaf callee (copy
+elided; the temporary is only borrowed and could be freed by a separate
+proof), a `mut` parameter, a callee that stores, binds or captures its
+parameter or hands it to a `mut` parameter (the entry-copy argument alone
+would admit these; the rule is deliberately narrower), generic callees,
+methods, `Result`/`Option` temporaries, named locals.
+
+### RSS is a step function of live blocks (explains the "unchanged" r0)
+
+`relay(make(i))` dropped in a loop measured 577 -> 577 MB across #13869
+although the binary gained two frees. The frees are real and correct: a
+malloc-interposing shim (live set, double/unknown free detection) shows
+2,000,000 more frees of the 8-byte class, 0 double frees, 0 frees of unknown
+addresses, live blocks 8.0M -> 6.0M; MIR shows the freed registers are
+`relay`'s result and its `FieldGet` at word 2, never `make`'s result, and
+`relay`'s `AggregateCopy` has `deep_fields: [word 2]`. RSS did not move
+because it is dominated by the `rt_alloc` registries (open addressing, x2
+growth at 0.7 load, 16-byte entries; largest table 256 MiB at 6M-10M live
+blocks), not by the blocks. Sweep of the loop count on that probe:
+
+| iterations | live before #13869 | RSS | live after | RSS |
+|---|---|---|---|---|
+| 1.4M | 5.6M | 307 MB | 4.2M | 289 MB |
+| 1.6M | 6.4M | 577 MB | 4.8M | 289 MB |
+| 1.9M | 7.6M | 577 MB | 5.7M | 310 MB |
+| 2.0M | 8.0M | 577 MB | 6.0M | 577 MB |
+| 2.5M | 10.0M | 577 MB | 7.5M | 576 MB |
+
+Steps sit at about 2.9M, 5.9M and 11.7M live blocks. Report live blocks next
+to RSS for this class of probe; a 2M-iteration RSS pair can hide or double a
+real change.
+
+### Evidence (seed `native-build`, cranelift, C runtime, aarch64, 2M iterations)
+
+Base `a734a058b11` (seed sha256 `df27a58650fb9f0a`) vs this change
+(`c84ce4667e30dc88`), 4 runs each, A/B order alternated; RSS is
+`/usr/bin/time` max RSS in kB / 1000, as in the rows above:
+
+| probe | live blocks base -> new | max RSS base -> new | wall base -> new |
+|---|---|---|---|
+| `relay(make(i))` dropped | 6.0M -> 2.0M | 577 -> 145 MB | 1.84 -> 1.17 s |
+| `drop_relay(make(i))` | 10.0M -> 6.0M | 577 -> 577 MB (same step) | 2.9 -> 2.4 s |
+| `drop_relay(make(i))`, 1.9M iterations | 9.5M -> 5.7M | 577 -> 310 MB | |
+| `make(i)` dropped (control) | 2.0M -> 2.0M | 145 -> 145 MB | |
+
+Remaining per iteration, not addressed here:
+
+- 1 block, every shape: the inline `Inner(v: n)` literal in `make`. Its
+  `StructInit` block is the SOURCE of the site-F `AggregateCopy` stored into
+  `Memo`; the copy is freed with the outer block, the source never. This is
+  the 145 MB floor (`content: "m"` is a `ConstString` and allocates nothing
+  per iteration).
+- 2 blocks in `drop_relay(make(i))`: `drop_relay`'s own entry copy of `m`
+  (outer + inner). `relay(m)` is a bare mention, so
+  `struct_param_copy_escapes` keeps it; with `entry_copy_params` that
+  mention is provably non-escaping.
+
+UAF probe (20,000 iterations; 8 kept allocations of different content between
+every free and the next read): bound and dropped `relay(make(i))`, `sink`,
+`reader`, two fresh arguments in one call, nested `sink(relay(make(i)))`,
+leaf / `mut` / storing callees, a `mut` relay whose result IS the temporary,
+a global argument, and callees that hand out the copy's text, array and inner
+struct. Output is byte-identical on base and new seeds in plain native,
+`SIMPLE_MEM_HARDEN=1`, `MALLOC_CHECK_=3 MALLOC_PERTURB_=165` and glibc
+`libc_malloc_debug.so.0` (check=3, perturb=165); the shim reports 480,000
+more frees (24 per iteration), 0 double, 0 unknown. The seed JIT lane
+(`SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1`, Rust runtime) also prints
+identical output on both seeds.
+
+Sabotage control: a seed whose `compute_entry_copy_params` admits every
+by-value struct parameter fails 3 negative tests and SEGVs (rc 139) on the
+probe in all four modes (the `mut` relay result is freed under its reader).
+
+Cross-language workloads (`compile --native`): 32 of 33 `bench.spl` binaries
+have identical disassembly on both seeds; `parallel_reduce_pool` fails to
+compile on both.
+
+Seed tests: `compiler/tests/returned_struct_arg_temp_free.rs` (15 tests: 7
+positive, 8 negative). Red first: 8 failed / 7 passed on the base lowering.
+`returned_struct_free.rs` `read_in_loop` 2 -> 4 is the intended temp free.
+Pure-Simple twin: not ported.
+
+## Wrapped inner free twin (2026-12-03)
+
+Pure-Simple twin of seed PR #13883, on top of the outer wrapped free (#13924).
+Callee: `compute_fresh_wrapped_inner_v1` examines only the `Ok`/`Some` payload
+leaves through `rsf_leaves_inner_indices_v1` (shared with plain results): an
+inline literal inner, or a relay param whose entry copy is kept and whose other
+mentions are scalar field chains. A payload bound to a local (`val m = ..; Ok(m)`)
+or a param/global inner rejects the whole function (outer-only). Caller: a dropped
+call, or `val r = f(..)` whose `unwrap()` chains all end in a primitive scalar
+(`rsf_unwrap_chains_all_scalar_v1`); `r.unwrap().inner` stays outer-only. The inner
+fields are freed by `emit_guarded_struct_free_with_inner_v1` INSIDE the variant-0
+gate and the heap guard of `emit_wrapped_release_v1`. Spec counts
+`(rt_enum_release_fresh, rt_free)` in `returned_result_free_spec.spl`:
+drop_ok (3,3)->(3,5) (make_ok, make_some literal inner; make_ok_local stays 1),
+drop_relay (1,1)->(1,2), read_ok/read_ok_cast/read_some (2,2)->(2,4) (two exits,
+outer+inner each), read_in_loop (1,1)->(1,2). Negatives stay outer-only (1,1):
+drop_ok_local, drop_relay_leak, drop_param_inner, read_inner_escapes. MIR level only.

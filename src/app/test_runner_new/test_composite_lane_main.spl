@@ -1,0 +1,60 @@
+# Composite test lane child entry.
+#
+# Keeps test_executor_lanes, test_executor_composite, and gpu_lane_common out of
+# the core CLI / test_runner_main static closure.
+
+use std.sffi.cli_args.{cli_get_args}
+use std.common.convert.{try_parse_int}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.nogc_sync_mut.test_runner.test_runner_args.{parse_test_args}
+use std.nogc_sync_mut.test_runner.test_executor_lanes.{run_test_file_composite}
+
+fn _flag_val(args: [text], key: text) -> text:
+    val prefix = "--{key}="
+    for arg in args:
+        if arg.starts_with(prefix):
+            return arg[prefix.len():]
+    ""
+
+fn main() -> i64:
+    val args = cli_get_args()
+    val file_path = _flag_val(args, "file")
+    val spec = _flag_val(args, "spec")
+    val output_path = _flag_val(args, "output")
+    if file_path == "" or spec == "" or output_path == "":
+        eprint "test-composite lane error: --file, --spec, and --output required"
+        return 2
+    var options = parse_test_args([])
+    val timeout_raw = _flag_val(args, "timeout")
+    if timeout_raw != "":
+        options.timeout = try_parse_int(timeout_raw) ?? options.timeout
+    options.verbose = _flag_val(args, "verbose") == "true"
+    options.safe_mode = _flag_val(args, "safe-mode") == "true"
+    options.force_rebuild = _flag_val(args, "force-rebuild") == "true"
+    options.keep_artifacts = _flag_val(args, "keep-artifacts") == "true"
+    options.gc_log = _flag_val(args, "gc-log") == "true"
+    options.gc_off = _flag_val(args, "gc-off") == "true"
+
+    val r = run_test_file_composite(file_path, options, spec)
+    var out_lines: [text] = [
+        r.path,
+        "{r.passed}",
+        "{r.failed}",
+        "{r.skipped}",
+        "{r.pending}",
+        "{r.duration_ms}",
+        "{r.setup_ms}",
+        if r.timed_out: "true" else: "false",
+        if r.cached: "true" else: "false",
+        r.mcdc_skip_reason,
+        r.degraded_reason
+    ]
+    val err_lines = if r.error == "": [] else: r.error.split("\n")
+    out_lines.push("{err_lines.len()}")
+    for el in err_lines:
+        out_lines.push(el)
+    if not file_atomic_write(output_path, out_lines.join("\n")):
+        eprint "test-composite lane error: failed to write {output_path}"
+        return 2
+    0

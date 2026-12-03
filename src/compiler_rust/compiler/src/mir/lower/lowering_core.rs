@@ -404,6 +404,14 @@ pub struct MirLowerer<'a> {
     /// `fresh_struct_returns` members whose result's listed inner value-struct
     /// fields are inline literals only it holds (`compute_fresh_inner_fields`).
     pub(super) fresh_inner_fields: HashMap<String, Vec<(usize, TypeId)>>,
+    /// By-value struct parameters whose incoming block the callee never
+    /// keeps (`returned_struct_free::compute_entry_copy_params`): a fresh
+    /// struct passed there is freed by the caller after the call.
+    pub(super) entry_copy_params: HashMap<String, Vec<Option<TypeId>>>,
+    /// Registers of the planned fresh call-argument temporaries
+    /// (`struct_return_releases.arg_temp_sources`), by expression address;
+    /// `None` once a node lowered twice or not through the plain call arm.
+    pub(super) arg_temp_regs: HashMap<usize, Option<VReg>>,
     /// Per-function plan for freeing returned struct blocks the caller drops.
     pub(super) struct_return_releases: super::returned_struct_free::StructReturnReleases,
     /// `struct_return_releases.release_locals` whose `Let` stored the call's
@@ -571,6 +579,8 @@ impl<'a> MirLowerer<'a> {
             fresh_struct_returns: HashMap::new(),
             fresh_wrapped_returns: HashMap::new(),
             fresh_inner_fields: HashMap::new(),
+            entry_copy_params: HashMap::new(),
+            arg_temp_regs: HashMap::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             trait_infos: None,
@@ -651,6 +661,8 @@ impl<'a> MirLowerer<'a> {
             fresh_struct_returns: HashMap::new(),
             fresh_wrapped_returns: HashMap::new(),
             fresh_inner_fields: HashMap::new(),
+            entry_copy_params: HashMap::new(),
+            arg_temp_regs: HashMap::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             trait_infos: None,
@@ -2978,7 +2990,7 @@ impl<'a> MirLowerer<'a> {
         // Returned-struct release (all lanes): functions whose every result
         // is a fresh struct block. AOP advice can wrap a call and return
         // something else, so a module with advice frees nothing.
-        (self.fresh_struct_returns, self.fresh_wrapped_returns) = if hir.aop_advices.is_empty() {
+        (self.fresh_struct_returns, self.fresh_wrapped_returns, self.entry_copy_params) = if hir.aop_advices.is_empty() {
             let this = &self;
             // Same exclusions as the S2 summary, plus co-compiled same-name
             // private definitions (`$dupN` dispatch).
@@ -3005,9 +3017,15 @@ impl<'a> MirLowerer<'a> {
                     &|ty| this.wrapped_value_struct(ty),
                     &|def, i| this.site_j_keeps_entry_copy(def, i),
                 ),
+                super::returned_struct_free::compute_entry_copy_params(
+                    &hir.functions,
+                    &excluded,
+                    &|ty| this.copies_as_value_struct(ty),
+                    &|def, i| this.site_j_keeps_entry_copy(def, i),
+                ),
             )
         } else {
-            (HashMap::new(), HashMap::new())
+            (HashMap::new(), HashMap::new(), HashMap::new())
         };
         self.fresh_inner_fields = {
             let this = &self;
@@ -3327,7 +3345,9 @@ impl<'a> MirLowerer<'a> {
                 &self.fresh_struct_returns,
                 &self.fresh_wrapped_returns,
                 &self.fresh_inner_fields,
+                &self.entry_copy_params,
             );
+        self.arg_temp_regs.clear();
         self.temp_object_regs.clear();
         self.temp_object_releases = match self.type_registry {
             Some(registry) if self.block_array_release => {

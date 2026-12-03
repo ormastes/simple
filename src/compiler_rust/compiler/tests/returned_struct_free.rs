@@ -383,7 +383,10 @@ fn field_read_result_is_freed_on_early_return_too() {
 
 #[test]
 fn field_read_result_in_loop_body_is_freed_each_iteration() {
-    assert_eq!(frees_in("read_in_loop"), 2); // outer + the relay entry copy's deep-copied inner
+    // The relay result (outer + the entry copy's deep-copied inner) and the
+    // `make(i)` argument temporary relay copied from (outer + inline inner;
+    // see `returned_struct_arg_temp_free.rs`).
+    assert_eq!(frees_in("read_in_loop"), 4);
 }
 
 #[test]
