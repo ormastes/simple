@@ -19330,21 +19330,47 @@ int64_t rt_dir_glob(const uint8_t* pattern_ptr, uint64_t pattern_len) {
  * world-readable. That security requirement is why this function was
  * factored out of rt_file_atomic_write rather than the mode variant being
  * written as a wrapper around it. */
+/* Failure-only diagnostics; the public bool ABI and all publication and
+ * retry rules remain unchanged. Provider-domain failures have no reliable OS
+ * code at this boundary. Do not log paths or payloads (the caller owns context). */
+static void spl_file_atomic_write_trace_failure(
+        const char* stage, const char* domain, unsigned long code) {
+    int saved_errno = errno;
+#if defined(_WIN32)
+    DWORD saved_last_error = GetLastError();
+#endif
+    const char* enabled = getenv("SIMPLE_FILE_ATOMIC_WRITE_TRACE");
+    if (enabled && enabled[0] == '1' && enabled[1] == '\0')
+        fprintf(stderr, "[atomic-write] stage=%s domain=%s code=%lu\n",
+                stage, domain, code);
+    errno = saved_errno;
+#if defined(_WIN32)
+    SetLastError(saved_last_error);
+#endif
+}
+
 static int64_t spl_file_atomic_write_data(int64_t path_value, const uint8_t* content_data,
                                          size_t content_len, int64_t mode, int have_mode) {
     static atomic_uint_fast64_t sequence = 0;
     RtCoreString* path_string = rt_core_as_string_or_data(path_value);
     if (!path_string || (!content_data && content_len != 0) || path_string->len == 0 ||
-        memchr(path_string->data, '\0', (size_t)path_string->len) != NULL) return 0;
+        memchr(path_string->data, '\0', (size_t)path_string->len) != NULL) {
+        spl_file_atomic_write_trace_failure("path-contract", "contract", 0);
+        return 0;
+    }
 
     char* path = rt_core_string_to_cpath(path_value);
-    if (!path) return 0;
+    if (!path) {
+        spl_file_atomic_write_trace_failure("path-decode", "provider", 0);
+        return 0;
+    }
 #if !defined(_WIN32)
     struct stat existing_stat;
     int preserve_mode = !have_mode && stat(path, &existing_stat) == 0;
 #endif
     char* parent = spl_strdup(path);
     if (!parent) {
+        spl_file_atomic_write_trace_failure("parent-alloc", "allocation", 0);
         free(path);
         return 0;
     }
@@ -19360,6 +19386,7 @@ static int64_t spl_file_atomic_write_data(int64_t path_value, const uint8_t* con
          * must be passed through the (ptr, len) `text` extern ABI explicitly. */
         if (!rt_dir_exists((const uint8_t*)parent, (uint64_t)strlen(parent)) &&
             !rt_dir_create_cpath(parent, true)) {
+            spl_file_atomic_write_trace_failure("parent-create", "provider", 0);
             free(parent);
             free(path);
             return 0;
@@ -19370,6 +19397,7 @@ static int64_t spl_file_atomic_write_data(int64_t path_value, const uint8_t* con
     if (have_mode && (mode & 0077) == 0) {
         int ok = rt_win_private_atomic_write(path, content_data,
             content_len, (int)mode);
+        if (!ok) spl_file_atomic_write_trace_failure("private-write", "provider", 0);
         free(path);
         return ok ? 1 : 0;
     }
@@ -19377,21 +19405,23 @@ static int64_t spl_file_atomic_write_data(int64_t path_value, const uint8_t* con
     size_t path_len = strlen(path);
     char* temp_path = (char*)rt_observed_malloc_v1(path_len + 64);
     if (!temp_path) {
+        spl_file_atomic_write_trace_failure("temp-alloc", "allocation", 0);
         free(path);
         return 0;
     }
     int fd = -1;
+    int temp_name_valid = 0;
     for (int attempt = 0; attempt < 16 && fd < 0; attempt++) {
 #if defined(_WIN32)
         int temp_len = snprintf(temp_path, path_len + 64, "%s.tmp.%lu.%llu", path,
                                 (unsigned long)GetCurrentProcessId(),
                                 (unsigned long long)atomic_fetch_add(&sequence, 1));
-        if (temp_len >= 0 && (size_t)temp_len < path_len + 64)
+        if ((temp_name_valid = temp_len >= 0 && (size_t)temp_len < path_len + 64))
             fd = rt_crt_open(temp_path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
 #else
         int temp_len = snprintf(temp_path, path_len + 64, "%s.tmp.%ld.%llu", path,
                                 (long)getpid(), (unsigned long long)atomic_fetch_add(&sequence, 1));
-        if (temp_len >= 0 && (size_t)temp_len < path_len + 64)
+        if ((temp_name_valid = temp_len >= 0 && (size_t)temp_len < path_len + 64))
             /* An explicit mode stages at 0600 and narrows before the rename. A
              * plain write stages at 0666 so the kernel applies the umask: a new
              * file gets the same mode as file_write, with no umask() call
@@ -19400,6 +19430,9 @@ static int64_t spl_file_atomic_write_data(int64_t path_value, const uint8_t* con
 #endif
         if (fd < 0 && errno != EEXIST) break;
     }
+    if (fd < 0)
+        spl_file_atomic_write_trace_failure(temp_name_valid ? "temp-open" : "temp-name",
+                temp_name_valid ? "crt" : "contract", temp_name_valid ? (unsigned long)errno : 0);
 #if defined(_WIN32)
     FILE* file = fd < 0 ? NULL : _fdopen(fd, "wb");
 #else
@@ -19407,20 +19440,39 @@ static int64_t spl_file_atomic_write_data(int64_t path_value, const uint8_t* con
 #endif
     int created = fd >= 0;
     int ok = file != NULL;
-    if (ok && content_len > 0) ok = fwrite(content_data, 1, content_len, file) == content_len;
-    if (ok) ok = fflush(file) == 0;
+    if (created && !ok) spl_file_atomic_write_trace_failure("fdopen", "crt", (unsigned long)errno);
+    if (ok && content_len > 0 && fwrite(content_data, 1, content_len, file) != content_len) {
+        spl_file_atomic_write_trace_failure("write", "crt", (unsigned long)errno);
+        ok = 0;
+    }
+    if (ok && fflush(file) != 0) {
+        spl_file_atomic_write_trace_failure("flush", "crt", (unsigned long)errno);
+        ok = 0;
+    }
 #if !defined(_WIN32)
-    if (ok && preserve_mode) ok = fchmod(fd, existing_stat.st_mode & 07777) == 0;
+    if (ok && preserve_mode && fchmod(fd, existing_stat.st_mode & 07777) != 0) {
+        spl_file_atomic_write_trace_failure("preserve-mode", "crt", (unsigned long)errno);
+        ok = 0;
+    }
     /* Narrow-to-target BEFORE the rename: the temp file was created 0600, so
      * the published path never exists at a wider mode than requested. */
-    if (ok && have_mode) ok = fchmod(fd, (mode_t)(mode & 07777)) == 0;
+    if (ok && have_mode && fchmod(fd, (mode_t)(mode & 07777)) != 0) {
+        spl_file_atomic_write_trace_failure("set-mode", "crt", (unsigned long)errno);
+        ok = 0;
+    }
 #endif
 #if defined(_WIN32)
-    if (ok) ok = _commit(fd) == 0;
+    if (ok && _commit(fd) != 0) {
 #else
-    if (ok) ok = fsync(fd) == 0;
+    if (ok && fsync(fd) != 0) {
 #endif
-    if (file && fclose(file) != 0) ok = 0;
+        spl_file_atomic_write_trace_failure("commit", "crt", (unsigned long)errno);
+        ok = 0;
+    }
+    if (file && fclose(file) != 0) {
+        if (ok) spl_file_atomic_write_trace_failure("close", "crt", (unsigned long)errno);
+        ok = 0;
+    }
     else if (!file && fd >= 0) {
 #if defined(_WIN32)
         _close(fd);
@@ -19443,14 +19495,22 @@ static int64_t spl_file_atomic_write_data(int64_t path_value, const uint8_t* con
      * so callers need no lock or retry of their own. Wide/long-path capable. */
     if (ok) {
         int moved = 0;
+        RtWinRenameError failure = {RT_WIN_RENAME_ERROR_NONE, 0};
         for (int attempt = 0; attempt < 8 && !moved; attempt++) {
-            moved = rt_win_long_path_rename(temp_path, path) != 0;
+            moved = rt_win_long_path_rename_with_error(temp_path, path, &failure) != 0;
             if (!moved) Sleep((DWORD)1 << attempt);
         }
+        if (!moved)
+            spl_file_atomic_write_trace_failure("rename",
+                failure.domain == RT_WIN_RENAME_ERROR_WIN32 ? "win32" :
+                failure.domain == RT_WIN_RENAME_ERROR_CRT ? "crt" : "provider", failure.code);
         ok = moved;
     }
 #else
-    if (ok) ok = rename(temp_path, path) == 0;
+    if (ok && rename(temp_path, path) != 0) {
+        spl_file_atomic_write_trace_failure("rename", "crt", (unsigned long)errno);
+        ok = 0;
+    }
 #endif
     if (created && !ok) remove(temp_path);
     free(temp_path);
@@ -19461,7 +19521,10 @@ static int64_t spl_file_atomic_write_data(int64_t path_value, const uint8_t* con
 static int64_t rt_file_atomic_write_impl(int64_t path_value, int64_t content_value,
                                          int64_t mode, int have_mode) {
     RtCoreString* content_string = rt_core_as_string_or_data(content_value);
-    if (!content_string) return 0;
+    if (!content_string) {
+        spl_file_atomic_write_trace_failure("content-contract", "contract", 0);
+        return 0;
+    }
     return spl_file_atomic_write_data(path_value, (const uint8_t*)content_string->data,
                                      (size_t)content_string->len, mode, have_mode);
 }
