@@ -49,6 +49,15 @@ fn main() {
         build.define("MI_NO_THP", "1");
     }
 
+    // Local change: mimalloc's Linux default (2) madvises its 1 GiB arena with
+    // MADV_HUGEPAGE, so every first touch of a 2 MiB region takes a transparent
+    // huge page fault. On a loaded host that turned a 6 ms `simple x.smf` start
+    // into a 60 ms-CPU one (measured 2026-12-03). 0 keeps 4 KiB pages; opt back
+    // in at run time with MIMALLOC_ALLOW_LARGE_OS_PAGES=2.
+    if target_os == "linux" {
+        build.define("MI_DEFAULT_ALLOW_LARGE_OS_PAGES", "0");
+    }
+
     if env::var_os("CARGO_FEATURE_DEBUG").is_some()
         || (env::var_os("CARGO_FEATURE_DEBUG_IN_DEBUG").is_some() && cfg!(debug_assertions))
     {
