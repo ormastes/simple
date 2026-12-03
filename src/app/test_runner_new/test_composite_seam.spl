@@ -1,0 +1,89 @@
+# Composite test lane seam for test_runner_main.
+#
+# Keeps test_executor_lanes, test_executor_composite, and gpu_lane_common out of
+# the core CLI / test_runner_main static closure unless a composite/baremetal/
+# remote/GPU test mode is actually invoked.
+
+use std.common.convert.{try_parse_int}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_remove}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, eprint}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.io_runtime.{getpid}
+use std.nogc_sync_mut.test_runner.test_executor_parsing.{find_simple_binary}
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestFileResult, TestOptions, TEST_OUTPUT_CAPTURE_BYTES}
+
+val TEST_COMPOSITE_LANE_ENTRY: text = "src/app/test_runner_new/test_composite_lane_main.spl"
+var _composite_seam_seq_v1: i64 = 0
+
+pub fn run_test_file_composite_via_lane(
+    file_path: text,
+    options: TestOptions,
+    spec: text
+) -> TestFileResult:
+    dir_create_all("build/test_runner")
+    _composite_seam_seq_v1 = _composite_seam_seq_v1 + 1
+    val tag = "{getpid()}_{time_now_unix_micros()}_{_composite_seam_seq_v1}"
+    val out_path = "build/test_runner/composite_resp_{tag}.txt"
+    val timeout_ms = if options.timeout > 0: options.timeout * 1000 + 30000 else: 600000
+    val child_args: [text] = [
+        "run", TEST_COMPOSITE_LANE_ENTRY,
+        "--file={file_path}",
+        "--spec={spec}",
+        "--output={out_path}",
+        "--timeout={options.timeout}",
+        if options.verbose: "--verbose=true" else: "--verbose=false",
+        if options.safe_mode: "--safe-mode=true" else: "--safe-mode=false",
+        if options.force_rebuild: "--force-rebuild=true" else: "--force-rebuild=false",
+        if options.keep_artifacts: "--keep-artifacts=true" else: "--keep-artifacts=false",
+        if options.gc_log: "--gc-log=true" else: "--gc-log=false",
+        if options.gc_off: "--gc-off=true" else: "--gc-off=false"
+    ]
+    val (stdout, stderr, code) = process_run_bounded(find_simple_binary(), child_args, timeout_ms, TEST_OUTPUT_CAPTURE_BYTES)
+    if stdout != "":
+        val clean_out = if stdout.ends_with("\n"): stdout[0:stdout.len() - 1] else: stdout
+        print clean_out
+    if stderr != "":
+        val clean_err = if stderr.ends_with("\n"): stderr[0:stderr.len() - 1] else: stderr
+        eprint clean_err
+    val raw = file_read(out_path) ?? ""
+    file_remove(out_path)
+    if code != 0 or raw == "":
+        return TestFileResult(
+            path: file_path, passed: 0, failed: 1, skipped: 0, pending: 0,
+            duration_ms: 0, setup_ms: 0,
+            error: "composite lane failed (exit {code})",
+            timed_out: false, cached: false
+        )
+    val lines = raw.split("\n")
+    if lines.len() < 12:
+        return TestFileResult(
+            path: file_path, passed: 0, failed: 1, skipped: 0, pending: 0,
+            duration_ms: 0, setup_ms: 0,
+            error: "composite lane returned malformed receipt",
+            timed_out: false, cached: false
+        )
+    val passed = try_parse_int(lines[1].trim()) ?? 0
+    val failed = try_parse_int(lines[2].trim()) ?? 0
+    val skipped = try_parse_int(lines[3].trim()) ?? 0
+    val pending = try_parse_int(lines[4].trim()) ?? 0
+    val duration_ms = try_parse_int(lines[5].trim()) ?? 0
+    val setup_ms = try_parse_int(lines[6].trim()) ?? 0
+    val timed_out = lines[7].trim() == "true"
+    val cached = lines[8].trim() == "true"
+    val mcdc_skip_reason = lines[9]
+    val degraded_reason = lines[10]
+    val err_count = try_parse_int(lines[11].trim()) ?? 0
+    var err_lines: [text] = []
+    var idx = 12
+    var j = 0
+    while j < err_count and idx < lines.len():
+        err_lines.push(lines[idx])
+        idx = idx + 1
+        j = j + 1
+    TestFileResult(
+        path: file_path, passed: passed, failed: failed, skipped: skipped,
+        pending: pending, duration_ms: duration_ms, setup_ms: setup_ms,
+        error: err_lines.join("\n"), timed_out: timed_out, cached: cached,
+        mcdc_skip_reason: mcdc_skip_reason, degraded_reason: degraded_reason
+    )

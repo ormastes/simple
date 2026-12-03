@@ -21,6 +21,8 @@ use std.test_runner.test_executor_parsing.{find_simple_binary}
 use std.test_runner.test_runner_files.{strip_ansi}
 use std.test_runner.sdoctest.types.{SdoctestFileResult, SdoctestRunResult, SdoctestBlock, BlockResult, BlockStatus, should_fail_infra_reason}
 use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.test_runner.doctest_extract.{Doctest, extract_doctests, extract_md_doctests}
+export use std.nogc_sync_mut.test_runner.doctest_extract.{Doctest, extract_doctests, extract_md_doctests}
 
 var _dt_temp_seq: i64 = 0
 
@@ -40,197 +42,7 @@ fn _dt_get_temp_dir() -> text:
             return "C:/Windows/Temp"
     "/tmp"
 
-# =========================================================================
-# Doctest Extraction
-# =========================================================================
-
-struct Doctest:
-    source_file: text
-    line_number: i64
-    code: text
-    expected_output: text
-    should_fail: bool
-
-fn extract_doctests(file_path: text) -> [Doctest]:
-    if not file_exists(file_path):
-        return []
-
-    val content = file_read(file_path)
-    val lines = content.split("\n")
-    var doctests: [Doctest] = []
-    var i = 0
-    var in_code_block = false
-    var in_docstring = false
-    var in_sdoctest = false
-    var sdoctest_indent = 0
-    var doc_fence_indent = 0
-    var code_lines: [text] = []
-    var start_line = 0
-    var should_fail = false
-
-    while i < lines.len():
-        val line = lines[i]
-        val trimmed = line.trim()
-
-        if not trimmed.starts_with("#") and not trimmed.starts_with("///") and trimmed.contains("\"\"\""):
-            val quote_at = trimmed.index_of("\"\"\"")
-            val quote_tail = trimmed[quote_at + 3:]
-            if quote_tail.contains("\"\"\""):
-                i = i + 1
-                continue
-            if in_sdoctest and code_lines.len() > 0:
-                doctests.push(Doctest(
-                    source_file: file_path,
-                    line_number: start_line,
-                    code: code_lines.join("\n"),
-                    expected_output: "",
-                    should_fail: false
-                ))
-            in_docstring = not in_docstring
-            in_sdoctest = false
-            in_code_block = false
-            code_lines = []
-            i = i + 1
-            continue
-
-        if in_docstring:
-            # WORKAROUND(phase1_docstring_trim_start_dispatch_2026_10_12):
-            # Recover leading bytes from the existing trim; keep original body bytes.
-            val indent = if trimmed == "": line.len() else: line.index_of(trimmed)
-            if in_code_block:
-                if trimmed == "```":
-                    in_code_block = false
-                    if code_lines.len() > 0:
-                        doctests.push(Doctest(
-                            source_file: file_path,
-                            line_number: start_line,
-                            code: code_lines.join("\n"),
-                            expected_output: "",
-                            should_fail: should_fail
-                        ))
-                    code_lines = []
-                else:
-                    var code_start = doc_fence_indent
-                    if code_start > line.len():
-                        code_start = indent
-                    code_lines.push(line[code_start:])
-            elif trimmed.starts_with("```simple") or trimmed.starts_with("```spl") or trimmed.starts_with("```sdoctest"):
-                in_code_block = true
-                doc_fence_indent = indent
-                start_line = i + 1
-                should_fail = trimmed.contains("should_fail")
-                code_lines = []
-            elif trimmed == "sdoctest:":
-                in_sdoctest = true
-                sdoctest_indent = indent
-                start_line = i + 2
-                code_lines = []
-            elif in_sdoctest and trimmed != "" and indent > sdoctest_indent:
-                var code_start = sdoctest_indent + 4
-                if code_start > line.len():
-                    code_start = indent
-                code_lines.push(line[code_start:])
-            elif in_sdoctest and trimmed != "":
-                if code_lines.len() > 0:
-                    doctests.push(Doctest(
-                        source_file: file_path,
-                        line_number: start_line,
-                        code: code_lines.join("\n"),
-                        expected_output: "",
-                        should_fail: false
-                    ))
-                in_sdoctest = false
-                code_lines = []
-            i = i + 1
-            continue
-
-        # Detect doc comments
-        if trimmed.starts_with("///") or trimmed.starts_with("#"):
-            val doc_marker_len = if trimmed.starts_with("///"):
-                3
-            elif trimmed.starts_with("##"):
-                2
-            else:
-                1
-            # Fence/marker detection wants the trimmed text, but the BODY must
-            # keep its indentation: `.trim()`ing it flattened every indented
-            # line inside a `#` doctest (lambda bodies, if/for/while blocks,
-            # nested calls), so the harness compiled mangled code and reported
-            # a parse error the documented example never had. Strip the marker
-            # and at most ONE following space, matching sdoctest/extractor.spl.
-            val doc_body = _dt_strip_doc_marker(trimmed, doc_marker_len)
-            val doc_content = doc_body.trim()
-
-            if doc_content.starts_with("```simple") or doc_content.starts_with("```spl") or doc_content.starts_with("```sdoctest"):
-                in_code_block = true
-                code_lines = []
-                start_line = i + 1
-                should_fail = doc_content.contains("should_fail")
-            elif doc_content == "```" and in_code_block:
-                in_code_block = false
-                if code_lines.len() > 0:
-                    doctests.push(Doctest(
-                        source_file: file_path,
-                        line_number: start_line,
-                        code: code_lines.join("\n"),
-                        expected_output: "",
-                        should_fail: should_fail
-                    ))
-            elif in_code_block:
-                code_lines.push(doc_body)
-
-        else:
-            if in_code_block:
-                in_code_block = false
-                code_lines = []
-
-        i = i + 1
-
-    doctests
-
-# =========================================================================
-# H11: Markdown Doctest Extraction
-# =========================================================================
-
-fn extract_md_doctests(file_path: text) -> [Doctest]:
-    if not file_exists(file_path):
-        return []
-
-    val content = file_read(file_path)
-    val lines = content.split("\n")
-    var doctests: [Doctest] = []
-    var i = 0
-    var in_code_block = false
-    var code_lines: [text] = []
-    var start_line = 0
-    var should_fail = false
-
-    while i < lines.len():
-        val trimmed = lines[i].trim()
-
-        if not in_code_block:
-            if trimmed.starts_with("```simple") or trimmed.starts_with("```spl"):
-                in_code_block = true
-                code_lines = []
-                start_line = i + 1
-                should_fail = trimmed.contains("should_fail")
-        else:
-            if trimmed == "```":
-                in_code_block = false
-                if code_lines.len() > 0:
-                    doctests.push(Doctest(
-                        source_file: file_path,
-                        line_number: start_line,
-                        code: code_lines.join("\n"),
-                        expected_output: "",
-                        should_fail: should_fail
-                    ))
-            else:
-                code_lines.push(lines[i])
-
-        i = i + 1
-
-    doctests
+# Doctest extraction helpers live in doctest_extract.spl and are re-exported above.
 
 fn discover_md_doctests(dir: text) -> [Doctest]:
     var all_doctests: [Doctest] = []
@@ -454,12 +266,6 @@ fn _dt_failure_reason(stderr: text, stdout: text) -> text:
     if fallback != "":
         return fallback
     "Exit code non-zero"
-
-fn _dt_strip_doc_marker(trimmed: text, marker_len: i64) -> text:
-    var r = trimmed[marker_len:]
-    if r.starts_with(" "):
-        r = r[1:]
-    r
 
 # Empty means no fatal private-import diagnostic. Unknown private wording is
 # deliberately unverified; warning-only visibility output is never evidence.

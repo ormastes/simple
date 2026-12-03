@@ -1,0 +1,69 @@
+# Doctest / SDoctest lane seam for test_runner_main.
+#
+# Delegates `--sdoctest` and `--spl-doctest` runs to test_doctest_lane_main.spl
+# so sdoctest.{config,discovery,glob,runner,transcript}, doctest_runner,
+# doctest_child_execution, and test_runner_modes stay out of the slim-core
+# CLI closure.
+
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_remove}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, eprint}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.io_runtime.{getpid}
+use std.nogc_sync_mut.test_runner.test_executor_parsing.{find_simple_binary}
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestRunResult, TEST_OUTPUT_CAPTURE_BYTES}
+use std.nogc_sync_mut.test_runner.test_runner_output_core.{spec_test_run_sdn}
+
+val TEST_DOCTEST_LANE_ENTRY: text = "src/app/test_runner_new/test_doctest_lane_main.spl"
+var _doctest_seam_seq_v1: i64 = 0
+
+# reason: slim-core child-lane seam mirrors test_runner_main boolean and path arguments
+@allow(primitive_api)
+pub fn run_doctest_lanes_via_child(
+    args: [text],
+    run_spl_doc: bool,
+    run_sdoc: bool,
+    sdn_worker: bool,
+    sdn_result_path: text,
+    runner_ok: bool,
+    run_spec: bool,
+    spec_result: TestRunResult
+) -> i64:
+    var spec_sdn_tmp = ""
+    if sdn_worker and run_spec:
+        dir_create_all("build/test_runner")
+        _doctest_seam_seq_v1 = _doctest_seam_seq_v1 + 1
+        spec_sdn_tmp = "build/test_runner/spec_sdn_{getpid()}_{time_now_unix_micros()}_{_doctest_seam_seq_v1}.txt"
+        match spec_test_run_sdn(runner_ok, run_spec, spec_result):
+            case Ok(doc):
+                if not file_atomic_write(spec_sdn_tmp, doc):
+                    eprint "ERROR: cannot atomically write intermediate spec SDN output"
+                    return 3
+            case Err(reason):
+                eprint "ERROR: cannot encode worker SDN output: {reason}"
+                return 3
+
+    var child_args: [text] = [
+        "run", TEST_DOCTEST_LANE_ENTRY,
+        if run_spl_doc: "--run-spl-doc=true" else: "--run-spl-doc=false",
+        if run_sdoc: "--run-sdoc=true" else: "--run-sdoc=false"
+    ]
+    if sdn_worker:
+        child_args.push("--sdn-worker-out={sdn_result_path}")
+        child_args.push(if runner_ok: "--runner-ok=true" else: "--runner-ok=false")
+        if spec_sdn_tmp != "":
+            child_args.push("--spec-sdn-in={spec_sdn_tmp}")
+    child_args.push("--")
+    for a in args:
+        child_args.push(a)
+
+    val (stdout, stderr, code) = process_run_bounded(find_simple_binary(), child_args, 600000, TEST_OUTPUT_CAPTURE_BYTES)
+    if spec_sdn_tmp != "":
+        file_remove(spec_sdn_tmp)
+    if stdout != "":
+        val clean_out = if stdout.ends_with("\n"): stdout[0:stdout.len() - 1] else: stdout
+        print clean_out
+    if stderr != "":
+        val clean_err = if stderr.ends_with("\n"): stderr[0:stderr.len() - 1] else: stderr
+        eprint clean_err
+    code

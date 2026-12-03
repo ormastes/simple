@@ -47,3 +47,17 @@ lanes that run JS-tier specs at it. Repro:
 systemd-run --user --scope -p MemoryMax=8G <seed> test \
   test/01_unit/lib/nogc_sync_mut/js/engine/js_bytecode_tier_spec.spl
 ```
+
+## Side observation on the tip binary (not caused by this record)
+
+Same worktree, load ~23, `bin/local/simple` copy vs the `f43f68c218e` seed:
+
+| spec | f43f68c218e | tip binary |
+|---|---|---|
+| `es5_conformance_spec` | 50 pass / 4 fail | 51 pass / 3 fail |
+| `es2015_conformance_spec` | 38 / 0 | 38 / 0 |
+| `js_builtins_sanity_spec` | 44 / 0 in 588 s | **timeout at the 900 s child budget** (twice); the first run stalled after example 19, on "reports a null prototype for Object.create(null) and setPrototypeOf(o, null)" |
+
+The builtins timeout appears only on the binary that has the JIR tier live, so
+the JIT path is the first suspect. The tip binary's build provenance (exact
+commit) was not recorded, so check that before bisecting.
