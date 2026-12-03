@@ -223,3 +223,13 @@ fn return_out_of_a_copied_walk_in_a_lambda_body_releases_the_copy() {
     let source = "fn f(p: [i64], h: Holder) -> i64:\n    val g = \\k:\n        for x in p:\n            p.pop()\n            if x > k:\n                return x\n        0\n    g(1)\n";
     assert_eq!(jit_copy_free(source), (1, 2));
 }
+
+/// The reader shortcut is for a local only: a callee can change a global, or
+/// a field of an object it is also given, by another route.
+#[test]
+fn body_that_hands_a_global_or_a_field_to_a_reader_walks_a_released_copy() {
+    let reader = "fn peek(b: [i64], i: i64) -> i64:\n    b[i]\n\n";
+    let with = |it: &str, body: &str| format!("{reader}{}", loop_over(it, body));
+    assert_eq!(jit_copy_free(&with("g_arr", "        acc = acc + x + peek(g_arr, 0)\n")), (1, 1));
+    assert_eq!(jit_copy_free(&with("h.xs", "        acc = acc + x + peek(h.xs, 0)\n")), (1, 1));
+}

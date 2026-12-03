@@ -205,7 +205,8 @@ pub(super) type ReadsParamOnly<'a> = &'a dyn Fn(&str, usize, usize) -> bool;
 /// True when evaluating `e` may change the array held in `place` or hand it
 /// to code that may. A read leaves it alone: `place[i]` as a value, a
 /// `READ_ONLY_ARRAY_METHODS` call on `place`, and `place` as the argument of
-/// a function that only reads that parameter. Every other mention counts
+/// a function that only reads that parameter, when `place` is a local. Every
+/// other mention counts
 /// (a mutating method, any other argument, a capture, a bare read that may
 /// alias).
 fn expr_may_change_place(e: &HirExpr, place: &HirExpr, root: Option<usize>, ro: ReadsParamOnly<'_>) -> bool {
@@ -227,7 +228,10 @@ fn expr_may_change_place(e: &HirExpr, place: &HirExpr, root: Option<usize>, ro: 
             };
             args.iter().enumerate().any(|(pos, a)| {
                 if same_place(a, place) {
-                    !ro(callee, pos, args.len())
+                    // Only a local is out of the callee's reach but for the
+                    // parameter: a global, or a field of an object the callee
+                    // is also given, it can change by another route.
+                    !(matches!(place.kind, HirExprKind::Local(_)) && ro(callee, pos, args.len()))
                 } else {
                     expr_may_change_place(a, place, root, ro)
                 }

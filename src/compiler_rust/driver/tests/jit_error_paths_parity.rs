@@ -674,3 +674,44 @@ fn for_loop_whose_body_hands_its_array_to_a_reader_is_unchanged() {
         "33\n",
     );
 }
+
+/// A sequence pattern on a subject that is not a sequence fails and falls to
+/// the next arm; the arity test must not read a length off a non-heap value
+/// (exit 139 on the JIT).
+#[test]
+fn tuple_pattern_on_a_scalar_subject_falls_through() {
+    assert_success_parity(
+        "tuple_pattern_scalar.spl",
+        "fn pick(t) -> text:\n    match t:\n        case (0, y): \"tuple\"\n        case 5: \"five\"\n        case _: \"other\"\nfn main():\n    val t = 5\n    match t:\n        case (0, y): print \"tuple\"\n        case 5: print \"five\"\n        case _: print \"other\"\n    print pick(5)\n    print pick((0, 1))\n",
+        "five\nfive\ntuple\n",
+    );
+}
+
+#[test]
+fn nested_tuple_pattern_on_a_scalar_element_falls_through() {
+    assert_success_parity(
+        "tuple_pattern_nested.spl",
+        "fn main():\n    val t = (1, 2)\n    match t:\n        case ((0, b), c): print \"nested\"\n        case (a, _): print \"wild\"\n",
+        "wild\n",
+    );
+}
+
+#[test]
+fn array_pattern_on_a_scalar_subject_falls_through() {
+    assert_success_parity(
+        "array_pattern_scalar.spl",
+        "fn pick(t) -> text:\n    match t:\n        case [a, b]: \"arr\"\n        case 5: \"five\"\n        case _: \"other\"\nfn main():\n    val t = 5\n    match t:\n        case [a, b]: print \"arr\"\n        case 5: print \"five\"\n        case _: print \"other\"\n    print pick(5)\n    print pick([1, 2])\n",
+        "five\nfive\narr\n",
+    );
+}
+
+/// A callee that only reads its parameter can still change a global array by
+/// name: the loop over that global keeps its entry contents.
+#[test]
+fn for_loop_over_a_global_a_reader_callee_shrinks_sees_the_entry_contents() {
+    assert_success_parity(
+        "for_global_sneaky.spl",
+        "var g_arr: [i64] = [1, 2, 3, 4]\nfn sneaky(xs: [i64]) -> i64:\n    g_arr.pop()\n    xs.len()\nfn main():\n    var s = 0\n    for x in g_arr:\n        s = s + x\n        sneaky(g_arr)\n    print s\n",
+        "10\n",
+    );
+}

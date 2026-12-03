@@ -53,10 +53,20 @@ interpreter and on the old JIT (the read past the end was nil, and nil is not
 
 `sequence_condition_typed` now leads a tuple pattern's condition with an
 arity test unless the subject's declared type is a tuple of the pattern's
-arity: `rt_tuple_len(slot) == n or rt_array_len(slot) == n` (`>=` with a rest
+arity: `rt_tuple_len(slot) == n or rt_array_len_safe(slot) == n` (`>=` with a rest
 pattern). The second reader accepts an array that flowed into a tuple slot;
 `rt_tuple_len` answers -1 for it. The element tests follow under `and`, so a
 pattern of the wrong arity never reads an element.
+
+The subject need not be a sequence (`case (0, y)` on `5`; the nested
+`(0, b)` of `((0, b), c)` on `(1, 2)`, which exited 139 with the first form
+of this fix). A subject declared as a raw scalar makes the condition `false`
+without a call. Any other subject is asked through the type-checked readers
+`rt_tuple_len` and `rt_array_len_safe`; the JIT inlines `rt_array_len`
+unchecked. An array pattern on a subject not declared an array uses
+`rt_array_len_safe` as well. Known gap: `rt_array_len_safe` answers 0 for a
+non-array, so an empty pattern (`[]`, or only a rest) still matches a
+non-sequence handle.
 
 This is HIR lowering, shared by every lane: an AOT build gains the same test
 for a tuple pattern on a subject not declared as a tuple of that arity.
@@ -69,4 +79,7 @@ to; it is an error on both engines (the interpreter's text is
 Tests (`driver/tests/jit_error_paths_parity.rs`):
 `tuple_pattern_longer_than_a_typed_tuple_falls_through`,
 `tuple_pattern_longer_than_an_untyped_tuple_falls_through`,
-`tuple_patterns_of_the_right_arity_are_unchanged`.
+`tuple_patterns_of_the_right_arity_are_unchanged`,
+`tuple_pattern_on_a_scalar_subject_falls_through`,
+`nested_tuple_pattern_on_a_scalar_element_falls_through`,
+`array_pattern_on_a_scalar_subject_falls_through`.
