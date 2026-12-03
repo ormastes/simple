@@ -1412,17 +1412,17 @@ impl MirLowering:
             case _: []
 
     fn rsf_wrapped_enum_name_v1(t: HirType) -> text:
-        """"Result" / "Option" when `t` wraps a value struct whose Err side (if any) is an integer or bool."""
+        """"Result" / "Option" when `t` wraps a value struct. Any declared Err type is admitted
+        (twin of the seed's `WrappedStruct::err_gated`, #13963): `emit_wrapped_release_v1` always
+        frees the payload only inside the `rt_enum_check_variant(w, id, 0)` (Ok) branch, read
+        before the box is released, so an Err payload (text, a struct, ...) is never read as the
+        Ok struct and never freed."""
         val parts = self.rsf_wrapped_parts_v1(t)
         if parts.len() == 0:
             return ""
         if self.rsf_value_struct_layout_key_v1(parts[0]) == "":
             return ""
-        if parts.len() == 1:
-            return "Option"
-        match parts[1].kind:
-            case HirTypeKind.Int(_, _) | HirTypeKind.Bool: "Result"
-            case _: ""
+        if parts.len() == 1: "Option" else: "Result"
 
     fn rsf_wrapper_ctor_name_v1(leaf: HirExpr) -> text:
         """"Ok" / "Some" / "Err" for a one-argument builtin wrapper constructor call; "None" for a None leaf."""
@@ -1443,7 +1443,7 @@ impl MirLowering:
 
     fn rsf_def_returns_fresh_wrapped_v1(fn_def: HirFunction, enum_name: text, layout: text) -> bool:
         """Every result is `Ok(S)` / `Some(S)` with S fresh (twin of seed def_returns_fresh_wrapped),
-        a scalar `Err(..)` or `None`."""
+        any `Err(..)` (its payload is never freed: the release is variant-gated) or `None`."""
         if not self.rsf_def_shape_eligible_v1(fn_def):
             return false
         val leaves_opt = rsf_collect_return_leaves_v1(fn_def.body)
@@ -1846,7 +1846,9 @@ impl MirLowering:
         """Release a dropped fresh Result/Option (twin of seed `emit_wrapped_release`): read the payload
         word and variant, release the box through the fail-closed `rt_enum_release_fresh`, then free the
         payload's outer block only for the payload-carrying variant (`Ok` / `Some`, discriminant 0).
-        `Err` / `None` payloads are raw scalars or nil and are never freed."""
+        `Err` / `None` payloads are never freed; with a heap Err type (`Result<S, text>`, #13963
+        twin) the Err payload word may be a heap handle, which is why the gate is the variant read
+        while the box is alive, not the heap guard."""
         var b = self.builder
         if b.current_block_has_explicit_terminator() or b.loop_view_capture_v1.? or b.unwind_target.?:
             return
