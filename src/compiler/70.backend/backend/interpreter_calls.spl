@@ -394,6 +394,16 @@ impl InterpreterBackendImpl:
         interp_cache_scope_unbound(ctx.scope_unbound, name)
         None
 
+    fn function_value_owner(name: text, ctx: EvalContext) -> HirModule?:
+        """Module a function value named `name` in `ctx` belongs to: the
+        calling module for its own function, else the module its scope binds
+        the name to. None leaves resolution to where the value is invoked."""
+        if ctx.fn_by_name.has(name):
+            return Some(ctx.module)
+        if not ctx.has_fn_owner:
+            return None
+        self.scoped_owner_module(name, ctx)
+
     fn scoped_type_owner_module(name: text, ctx: EvalContext) -> HirModule?:
         """`scoped_owner_module` for a struct or class name: the loaded module
         the calling module's scope binds type `name` to. Import registration
@@ -491,6 +501,14 @@ impl InterpreterBackendImpl:
                 # O(1) resolve via the prebuilt name index (perf); fall back to
                 # the linear scan only when the index is absent (non-process_module
                 # entry points). Last-writer-wins matches the old no-break loop.
+                # A value made in another module runs in that module (its
+                # `owner`), not as the invoking module's same-named function.
+                if val f_owner = f_t.owner:
+                    val f_owner_mod: HirModule = f_owner
+                    if f_owner_mod.name != ctx.module.name:
+                        val f_owner_ctx = self.module_context(f_owner_mod, ctx)
+                        if val f_owner_fn = self.resolve_function_by_name(f_t.name, f_owner_ctx):
+                            return self.dispatch_hir_call(f_owner_fn, args, f_owner_ctx)
                 val cf_target_hit = self.resolve_function_by_name(f_t.name, ctx)
                 if cf_target_hit.?:
                     return self.dispatch_hir_call(cf_target_hit.unwrap(), args, ctx)
