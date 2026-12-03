@@ -2,7 +2,7 @@
 
 - **Filed:** 2026-12-01
 - **Severity:** P1 / high (silent wrong result, no diagnostic)
-- **Status:** OPEN (P1)
+- **Status:** verification-pending (fix landed on release/1.0.0, 2026-12-03; awaiting native verification)
 - **Found by:** Fable review of `doc/03_plan/compiler/tile_dsl/tile_dsl_parser_parity_inventory_2026-11-30.md`
 - **Related design:** `doc/05_design/language/robust_types/robustness_effects_arrow_pin_design_2026-11-17.md`
   section 2 (contract: `x->m(a, b)` is exactly `x = x.m(a, b)`; section 2.1 already
@@ -64,3 +64,26 @@ Seed parser builds `Expr::FunctionalUpdate` (`src/compiler_rust/parser/src/expre
 around :577-593); the evaluation does not write the method result back to the
 base place for non-collection receivers. Fix is out of scope for this filing.
 Until fixed, write `x = x.m(args)` for value-returning methods.
+
+## Fix (2026-12-03)
+
+Root cause, Rust seed `src/compiler_rust/compiler/src/interpreter_helpers/patterns.rs`:
+1. `handle_functional_update` stored the method result only for an allowlist of
+   value kinds (`Array`, `Dict`, `Str`, `Tuple`, `Object`). A source `class`
+   value is `Value::ClassInstance`, so the result was dropped. Now any non-Nil
+   result of the same kind (`Object`/`ClassInstance` interchangeable) replaces
+   the binding; a Nil result (in-place mutator, `arr->push(v)`) keeps it.
+2. Only three statement executors special-cased `FunctionalUpdate`; loop bodies
+   and other blocks went through `handle_method_call_with_self_update`, which
+   evaluated a plain method call. That function now dispatches
+   `FunctionalUpdate` itself.
+3. Field places (`h.acc->m(a)`) now lower to `h.acc = h.acc.m(a)` through the
+   ordinary assignment path instead of being rejected.
+
+Struct variant: filed as `arrow_update_seed_struct_variant_2026-12-03` (same
+root cause; the rc 139 did not reproduce on the fixed seed). Spec:
+`test/01_unit/compiler/10.frontend/arrow_update_struct_method_spec.spl`.
+
+Self-hosted parity: the pure-Simple frontend carries `arrow_update` on `Expr`
+(`src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl:1235`) but
+no lowering writes the result back yet; that gap is unchanged by this fix.
