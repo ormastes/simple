@@ -16,7 +16,7 @@ on the Windows host. Do not tick AC-6, 7-verify or 8-ship until each row has evi
 | 4 | Real backend provider (LLVM/Cranelift plugin, not the fixture) `describe` + `run` on Linux | Linux host with a built provider | transcript; the fixture-level bridge already runs on ubuntu/macOS CI (#13873, `backend-plugin-bridge.yml`) |
 | 5 | CUDA plugin produced-export check | CUDA-capable Linux host | `nm` of the produced plugin vs `backends_cuda.sdn` |
 
-## Already done on Windows (not part of this todo)
+## Already done (not part of this todo)
 
 - Fixture-level describe/run on Linux + macOS CI: #13873.
 - Static closure ratchet for `default_composition.spl` (<= 26 files): #13907.
