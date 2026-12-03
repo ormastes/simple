@@ -35,7 +35,10 @@ The Stage C and Stage4 executable qualification gates remain required.
 use std.spec.*
 use std.spec.step
 use app.io._CliCompile.native_build_snapshot_roots.{native_build_snapshot_source_roots_v1,
-    native_build_selected_snapshot_source_roots_v1}
+    native_build_selected_snapshot_source_roots_v1, native_build_entry_and_sources_v1}
+use app.io._CliCompile.compile_targets.{cli_native_build_parse_options_v1}
+use app.cli.bootstrap_focused_native_build.{focused_native_build_error}
+use app.io.file_ops.{path_absolute}
 use compiler.driver.driver_source_loading.{_driver_resolve_source_root_entry_import_v1}
 use compiler.common.source_root_resolution.{SourceRootResolutionV1}
 use compiler.driver.driver_build.native_entry_closure_owner.{native_entry_closure_request_identity_matches_v1}
@@ -82,6 +85,37 @@ describe "FullCLI default source composition":
         val slim_roots = native_build_snapshot_source_roots_v1("src/app/cli/main.spl", [])
         expect(resolved_module_path(_driver_resolve_source_root_entry_import_v1(dispatch, slim_roots))).to_equal(
             "src/app/cli/optional_tool_dispatch_v1.spl")
+
+    it "preserves both full-tools and backend overlays in the explicit Stage4 verification cut":
+        # @req REQ-004
+        step("Parse the ordinary FullCLI native-build request with the complete seven-root cut")
+        val kernel = "src/compositions/kernel_llvm_cranelift"
+        val explicit = [FULL_TOOLS_ROOT, kernel, "src/compiler", "src/app", "src/lib", "src/os", "src/plugins"]
+        var args = ["native-build", "--backend=llvm", "--entry-closure", "--entry", FULL_ENTRY,
+            "--output", "build/full-cli-source-contract"]
+        for source in explicit:
+            args = args + ["--source", source]
+        val parsed = cli_native_build_parse_options_v1(args)
+        expect(parsed.ok).to_equal(true)
+        expect(parsed.status).to_equal(0)
+        expect(parsed.entry_closure).to_equal(true)
+        expect(parsed.entry_point).to_equal(FULL_ENTRY)
+        expect(parsed.source_dirs).to_equal(explicit)
+        expect(native_build_entry_and_sources_v1(args[1:])).to_equal([FULL_ENTRY] + explicit)
+        step("Reconstruct exactly the same ordered snapshot request on the ordinary route")
+        val root = path_absolute(".")
+        val selected = native_build_selected_snapshot_source_roots_v1(root, FULL_ENTRY, parsed.source_dirs)
+        expect(selected).to_equal(explicit + [FULL_ENTRY])
+        expect(compiler_source_authority_uncovered_root_v1(root, selected, root)).to_equal("")
+        step("Resolve both production providers before their respective base modules")
+        expect(resolved_module_path(_driver_resolve_source_root_entry_import_v1(
+            "app.cli.optional_tool_dispatch_v1", explicit))).to_equal(
+            FULL_TOOLS_ROOT + "/app/cli/optional_tool_dispatch_v1.spl")
+        expect(resolved_module_path(_driver_resolve_source_root_entry_import_v1(
+            "compiler.driver.bootstrap_k1_selected", explicit))).to_equal(
+            kernel + "/compiler/driver/bootstrap_k1_selected.spl")
+        step("Keep the bounded legacy focused route distinct from the ordinary FullCLI parser")
+        expect(focused_native_build_error(args)).to_contain("at most six --source roots")
 
     it "does not admit a complete verification CLI from a snapshot missing its mandatory provider root":
         # @req REQ-004

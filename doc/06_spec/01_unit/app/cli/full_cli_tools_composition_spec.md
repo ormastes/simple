@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 3 | 3 | 0 | 0 |
+| 4 | 4 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -136,6 +136,68 @@ expect(resolved_module_path(_driver_resolve_source_root_entry_import_v1(dispatch
 </details>
 
 <details>
+<summary>Advanced: preserves both full-tools and backend overlays in the explicit Stage4 verification cut</summary>
+
+#### preserves both full-tools and backend overlays in the explicit Stage4 verification cut
+
+- Parse the ordinary FullCLI native-build request with the complete seven-root cut
+   - Expected: parsed.ok is true
+   - Expected: parsed.status equals `0`
+   - Expected: parsed.entry_closure is true
+   - Expected: parsed.entry_point equals `FULL_ENTRY`
+   - Expected: parsed.source_dirs equals `explicit`
+   - Expected: native_build_entry_and_sources_v1(args[1:]) equals `[FULL_ENTRY] + explicit`
+- Reconstruct exactly the same ordered snapshot request on the ordinary route
+   - Expected: selected equals `explicit + [FULL_ENTRY]`
+   - Expected: compiler_source_authority_uncovered_root_v1(root, selected, root) equals ``
+- Resolve both production providers before their respective base modules
+- Keep the bounded legacy focused route distinct from the ordinary FullCLI parser
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 29 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-004
+step("Parse the ordinary FullCLI native-build request with the complete seven-root cut")
+val kernel = "src/compositions/kernel_llvm_cranelift"
+val explicit = [FULL_TOOLS_ROOT, kernel, "src/compiler", "src/app", "src/lib", "src/os", "src/plugins"]
+var args = ["native-build", "--backend=llvm", "--entry-closure", "--entry", FULL_ENTRY,
+    "--output", "build/full-cli-source-contract"]
+for source in explicit:
+    args = args + ["--source", source]
+val parsed = cli_native_build_parse_options_v1(args)
+expect(parsed.ok).to_equal(true)
+expect(parsed.status).to_equal(0)
+expect(parsed.entry_closure).to_equal(true)
+expect(parsed.entry_point).to_equal(FULL_ENTRY)
+expect(parsed.source_dirs).to_equal(explicit)
+expect(native_build_entry_and_sources_v1(args[1:])).to_equal([FULL_ENTRY] + explicit)
+step("Reconstruct exactly the same ordered snapshot request on the ordinary route")
+val root = path_absolute(".")
+val selected = native_build_selected_snapshot_source_roots_v1(root, FULL_ENTRY, parsed.source_dirs)
+expect(selected).to_equal(explicit + [FULL_ENTRY])
+expect(compiler_source_authority_uncovered_root_v1(root, selected, root)).to_equal("")
+step("Resolve both production providers before their respective base modules")
+expect(resolved_module_path(_driver_resolve_source_root_entry_import_v1(
+    "app.cli.optional_tool_dispatch_v1", explicit))).to_equal(
+    FULL_TOOLS_ROOT + "/app/cli/optional_tool_dispatch_v1.spl")
+expect(resolved_module_path(_driver_resolve_source_root_entry_import_v1(
+    "compiler.driver.bootstrap_k1_selected", explicit))).to_equal(
+    kernel + "/compiler/driver/bootstrap_k1_selected.spl")
+step("Keep the bounded legacy focused route distinct from the ordinary FullCLI parser")
+expect(focused_native_build_error(args)).to_contain("at most six --source roots")
+```
+
+</details>
+
+
+</details>
+
+<details>
 <summary>Advanced: does not admit a complete verification CLI from a snapshot missing its mandatory provider root</summary>
 
 #### does not admit a complete verification CLI from a snapshot missing its mandatory provider root
@@ -199,8 +261,8 @@ expect(dir_remove_all(root)).to_equal(true)
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 3 |
-| Active scenarios | 3 |
+| Total scenarios | 4 |
+| Active scenarios | 4 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
