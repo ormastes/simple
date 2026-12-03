@@ -4,6 +4,8 @@ use compiler.backend.native.native_layout.{reorder_by_layout_with_phase_starts, 
 use compiler.backend.native.native_elf.{emit_elf_x86_64, emit_elf_aarch64, emit_elf_riscv64}
 use compiler.backend.native.mach_inst.{EncodedFunction, MachModule}
 use compiler.backend.linker.elf_parser.{ElfObject, elf_parse_object}
+use compiler.backend.linker.elf.section_gc.{elf_section_gc}
+use compiler.backend.linker.sym_resolver.{sym_resolve_objects}
 use compiler.mir.mir_data.*
 use compiler.mir.mir_instructions.{MirBlock, MirTerminator, BlockId}
 use compiler.hir.hir_types.{SymbolId}
@@ -140,7 +142,35 @@ fn expect_elf_layout(obj: ElfObject, within_phase: i64, extra_offset: i64):
     expect(layout_symbol_offset(obj, "extra")).to_equal(extra_offset)
     expect(layout_symbol_offset(obj, "cold_missing")).to_equal(-1)
 
+fn layout_symbol_section(obj: ElfObject, name: text) -> i64:
+    for symbol in obj.symbols:
+        if symbol.name == name:
+            return symbol.st_shndx
+    -1
+
+fn expect_entry_section_gc(obj: ElfObject):
+    val entry_section = layout_symbol_section(obj, "entry")
+    val unused_section = layout_symbol_section(obj, "unused")
+    expect(entry_section).to_be_greater_than(0)
+    expect(unused_section).to_be_greater_than(0)
+    val resolution = sym_resolve_objects([obj])
+    val live = elf_section_gc([obj], resolution, "entry", [], []).live[0]
+    expect(live[entry_section]).to_equal(true)
+    expect(live[unused_section]).to_equal(unused_section == entry_section)
+
 describe "Native target layout alignment":
+    it "retains an unreferenced function only when its input section also holds the entry":
+        # @req REQ-SSPEC-UNIT
+        step("Emit two independent functions without relocation edges")
+        val mir = make_module([make_function("entry", LayoutPhase.Startup, 1),
+            make_function("unused", LayoutPhase.Cold, 2)])
+        val encoded = [encoded_layout_function("entry"), encoded_layout_function("unused")]
+        val mach = MachModule(name: "entry_gc", functions: [], data_sections: [], extern_symbols: [])
+        step("Trace the entry root in the objects emitted for all three ELF64 targets")
+        expect_entry_section_gc(layout_object(emit_elf_x86_64(encoded, mach, mir)))
+        expect_entry_section_gc(layout_object(emit_elf_aarch64(encoded, mach, mir)))
+        expect_entry_section_gc(layout_object(emit_elf_riscv64(encoded, mach, mir)))
+
     it "marks the first emitted symbol of each phase and preserves unplanned function order":
         # @req REQ-SSPEC-UNIT
         step("Plan a cold phase whose first MIR symbol has no encoded function")
