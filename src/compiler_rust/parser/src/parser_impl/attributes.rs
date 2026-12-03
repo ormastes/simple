@@ -5,7 +5,7 @@
 
 use crate::ast::*;
 use crate::error::ParseError;
-use crate::token::{Span, TokenKind};
+use crate::token::{Span, Token, TokenKind};
 
 use super::core::Parser;
 
@@ -135,12 +135,108 @@ impl<'a> Parser<'a> {
         site
     }
 
-    /// `@attr_storage(..)` is a node-attribute storage tag. The seed accepts it on a
-    /// field and ignores it; the pure-Simple compiler owns the storage mechanism.
+    /// True when `@...` starts a field-level annotation rather than a method
+    /// decorator/attribute (`@collection_algorithm`, `@attr_storage`, or
+    /// `@allow(...)` / `@warn(...)` / `@deny(...)` preceding a field).
     pub(crate) fn is_at_field_annotation(&mut self) -> bool {
-        self.is_at_collection_algorithm()
+        if self.is_at_collection_algorithm()
             || (self.check(&TokenKind::At)
                 && matches!(&self.peek_next().kind, TokenKind::Identifier { name, .. } if name == "attr_storage"))
+        {
+            return true;
+        }
+        if !self.check(&TokenKind::At) {
+            return false;
+        }
+        let is_lint_attr = match &self.peek_next().kind {
+            TokenKind::Allow => true,
+            TokenKind::Identifier { name, .. } => matches!(name.as_str(), "allow" | "warn" | "deny"),
+            _ => false,
+        };
+        if !is_lint_attr {
+            return false;
+        }
+
+        let saved_current = self.current.clone();
+        let saved_previous = self.previous.clone();
+        let mut peeked_tokens: Vec<Token> = Vec::new();
+        let mut found_field_only_attr = false;
+
+        while self.check(&TokenKind::At) {
+            self.advance();
+            peeked_tokens.push(self.current.clone());
+            if matches!(
+                &self.current.kind,
+                TokenKind::Identifier { name, .. }
+                    if name == "collection_algorithm" || name == "attr_storage"
+            ) {
+                found_field_only_attr = true;
+                break;
+            }
+            self.advance();
+            peeked_tokens.push(self.current.clone());
+            if self.check(&TokenKind::LParen) {
+                let mut depth = 0usize;
+                loop {
+                    if self.check(&TokenKind::LParen) {
+                        depth += 1;
+                    } else if self.check(&TokenKind::RParen) {
+                        depth = depth.saturating_sub(1);
+                    }
+                    self.advance();
+                    peeked_tokens.push(self.current.clone());
+                    if depth == 0 || self.is_at_end() {
+                        break;
+                    }
+                }
+            }
+            while self.check(&TokenKind::Newline) {
+                self.advance();
+                peeked_tokens.push(self.current.clone());
+            }
+        }
+
+        let is_field = if found_field_only_attr {
+            true
+        } else {
+            if self.check(&TokenKind::Pub) || self.check(&TokenKind::Priv) {
+                self.advance();
+                peeked_tokens.push(self.current.clone());
+                if self.check(&TokenKind::LParen) {
+                    let mut depth = 0usize;
+                    loop {
+                        if self.check(&TokenKind::LParen) {
+                            depth += 1;
+                        } else if self.check(&TokenKind::RParen) {
+                            depth = depth.saturating_sub(1);
+                        }
+                        self.advance();
+                        peeked_tokens.push(self.current.clone());
+                        if depth == 0 || self.is_at_end() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let is_method = if self.check(&TokenKind::Var) {
+                self.advance();
+                peeked_tokens.push(self.current.clone());
+                self.check(&TokenKind::Fn)
+            } else {
+                matches!(
+                    &self.current.kind,
+                    TokenKind::Fn | TokenKind::Me | TokenKind::Async | TokenKind::Static | TokenKind::Hash
+                )
+            };
+            !is_method && !self.is_at_end()
+        };
+
+        for tok in peeked_tokens.into_iter().rev() {
+            self.pending_tokens.push_front(tok);
+        }
+        self.current = saved_current;
+        self.previous = saved_previous;
+        is_field
     }
 
     pub(crate) fn is_at_collection_algorithm(&mut self) -> bool {

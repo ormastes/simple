@@ -379,8 +379,11 @@ impl<'a> Parser<'a> {
         let mut collection_algorithm = None;
         while self.check(&TokenKind::At) {
             let attribute = self.parse_at_as_attribute()?;
-            if attribute.name == "attr_storage" {
-                // Node-attribute storage tag: accepted and ignored by the seed.
+            if matches!(
+                attribute.name.as_str(),
+                "attr_storage" | "allow" | "warn" | "deny"
+            ) {
+                // Node-attribute storage and lint suppression tags: accepted and ignored by the seed.
                 self.skip_newlines();
                 continue;
             }
