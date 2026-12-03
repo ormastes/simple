@@ -706,3 +706,24 @@ other mention of the param to be a scalar field chain
 (`rsf_field_chains_all_scalar_v1`). Specs: `drop_relay` frees outer+inner (2);
 negatives `drop_relay_leak` (`STASH_INNER.push(x.inner)`) and `drop_relay_reslot`
 (`val k = x.inner`) stay at outer-only. MIR level only; no Stage 2 build.
+
+## Wrapped outer free twin (2026-12-03)
+
+Pure-Simple twin of seed PR #13542, outer payload only (the inner free of #13883
+follows as a separate change). `compute_fresh_wrapped_returns_v1`
+(`returned_struct_free_v1.spl`) admits a function whose every result is
+`Ok(S)`/`Some(S)` (S fresh by the `rsf_leaves_fresh_struct_v1` rule shared with
+plain returns), a scalar `Err(..)` or `None`; `Err` must be int/bool, so a text
+Err keeps everything. Caller side: a dropped call, or `val r = f(..)` whose every
+mention is `is_ok/is_err/is_some/is_none()` or the root of `r.unwrap().f..`
+(optionally under a cast; `rsf_escape_scan_ex_v1`, `rsf_wrapped_read_count_v1`).
+`emit_wrapped_release_v1` reads the payload word and variant, calls
+`rt_enum_release_fresh` on the box, then frees the payload block only inside the
+`rt_enum_check_variant(w, id, 0)` branch. Divergence from the seed: the seed gates
+on the heap tag; pure-Simple payload words are raw (an `Err(8)` is the word 8 and
+a struct pointer is untagged), so the variant test is the gate and the existing
+`(w & -8) != 0 and (w & 6) == 0` guard follows. The let binding of a wrapped call
+is a copy of the handle (bound local != call temp), so the frame releases the
+binding. Spec: `returned_result_free_spec.spl` (counts are
+`(rt_enum_release_fresh, rt_free)`: drop_ok (3,3), read_ok/read_some (2,2),
+loop (1,1), every escape/alias negative (0,0)). MIR level only; no Stage 2 build.
