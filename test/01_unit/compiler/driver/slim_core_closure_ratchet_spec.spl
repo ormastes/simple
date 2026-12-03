@@ -1,0 +1,60 @@
+# Purpose: ratchet the static source closure of the slim-core entries so it can only shrink (M8).
+# plan: doc/03_plan/compiler/frontend/dsl_frontend_backend_plugin_plan.md
+# method: doc/10_metrics/perf/slim_core_closure_baseline_2026-12-02.md (BFS over driver_closure_import_specs_v1 + driver_resolve_closure_import_v1)
+
+# @tag: unit, compiler, driver, slim_core, closure
+
+use std.spec
+use compiler.driver.driver_entry_closure_core.{driver_closure_import_specs_v1, driver_resolve_closure_import_v1, _driver_physical_source_key, _driver_entry_import_dirname}
+use compiler.common.source_root_resolution.{SourceRootResolutionV1}
+
+# Ceilings: the closure may shrink but must never grow past these.
+val CLI_MAIN_CLOSURE_CEILING = 2217          # src/app/cli/main.spl, PR #13728 (baseline 4318, 2026-12-02)
+val BOOTSTRAP_MAIN_CLOSURE_CEILING = 1756    # src/app/cli/bootstrap_main.spl, baseline 2026-12-02
+val DEFAULT_COMPOSITION_CLOSURE_CEILING = 26 # src/compiler/15.blocks/blocks/default_composition.spl, PR #13710
+
+val CLOSURE_ROOTS = [
+    "src/compositions/kernel_llvm_cranelift",
+    "src/compositions/cuda_disabled",
+    "src/compositions/backends_host_only",
+    "src/compiler",
+    "src/app",
+    "src/lib",
+    "src/os"
+]
+
+# Unique physical source files reachable from `entry` (entry included).
+fn slim_closure_count(entry: text) -> i64:
+    var seen: Dict<text, bool> = {}
+    var queue: [text] = [entry]
+    seen[_driver_physical_source_key(entry)] = true
+    var head: i64 = 0
+    while head < queue.len():
+        val current = queue[head]
+        head = head + 1
+        val importer_dir = _driver_entry_import_dirname(current)
+        for spec in driver_closure_import_specs_v1(current):
+            match driver_resolve_closure_import_v1(spec, CLOSURE_ROOTS, importer_dir):
+                case SourceRootResolutionV1.Found(path):
+                    val key = _driver_physical_source_key(path)
+                    if not seen.contains_key(key):
+                        seen[key] = true
+                        queue = queue.push(path)
+                case _: pass
+    seen.len()
+
+describe "slim-core static closure ratchet":
+    it "default_composition closure stays within its ceiling":
+        val count = slim_closure_count("src/compiler/15.blocks/blocks/default_composition.spl")
+        print("slim-closure default_composition=" + count.to_text())
+        expect(count <= DEFAULT_COMPOSITION_CLOSURE_CEILING).to_equal(true)
+
+    it "bootstrap_main closure stays within its ceiling":
+        val count = slim_closure_count("src/app/cli/bootstrap_main.spl")
+        print("slim-closure bootstrap_main=" + count.to_text())
+        expect(count <= BOOTSTRAP_MAIN_CLOSURE_CEILING).to_equal(true)
+
+    it "main.spl closure stays within its ceiling":
+        val count = slim_closure_count("src/app/cli/main.spl")
+        print("slim-closure main=" + count.to_text())
+        expect(count <= CLI_MAIN_CLOSURE_CEILING).to_equal(true)
