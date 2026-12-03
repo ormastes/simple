@@ -358,6 +358,49 @@ describe "bounded pure registry graph resolution":
 
 
 describe "compatible graph lock preferences":
+    it "backtracks from an oversized preferred closure without relaxing the graph limit":
+        step("construct a preferred release requiring 127 distinct leaf nodes")
+        val root = graph_root([graph_dependency("@test/a", "*")])
+        var dependencies: [PackageRegistryDependency] = []
+        var leaves: [PackageReleaseSidecar] = []
+        for index in 0..127:
+            val name = "@test/leaf{index}"
+            dependencies.push(graph_dependency(name, "1.0.0"))
+            leaves.push(graph_release(name, "1.0.0"))
+        val large = graph_release("@test/a", "2.0.0", dependencies)
+        val small = graph_release("@test/a", "1.0.0")
+        var candidates = [small, large]
+        for leaf in leaves:
+            candidates.push(leaf)
+        step("solve the exact root using the preferred high version as a hint")
+        val graph = graph_or_fail(solve_registry_package_graph(graph_root_selection(root), root,
+            candidates, graph_host(), [graph_root_selection(large)]))
+        expect(graph.nodes.len()).to_equal(2)
+        expect(graph_version(graph, "@test/a")).to_equal("1.0.0")
+        expect(graph.edges.len()).to_equal(1)
+        step("remove the smaller candidate and require explicit node-limit refusal")
+        var only_large = [large]
+        for leaf in leaves:
+            only_large.push(leaf)
+        expect(graph_refusal(solve_graph_fixture(root, only_large))).to_contain("128-node limit")
+
+    it "counts distinct required names at the exact 128-node boundary":
+        step("construct a release with 126 distinct leaves and a repeated declaration")
+        val root = graph_root([graph_dependency("@test/a", "*")])
+        var dependencies: [PackageRegistryDependency] = []
+        var candidates: [PackageReleaseSidecar] = []
+        for index in 0..126:
+            val name = "@test/leaf{index}"
+            dependencies.push(graph_dependency(name, "1.0.0"))
+            candidates.push(graph_release(name, "1.0.0"))
+        dependencies.push(graph_dependency("@test/leaf0", "1.0.0"))
+        candidates.push(graph_release("@test/a", "1.0.0", dependencies))
+        step("resolve within the exact node limit and deduplicate the repeated graph edge")
+        val graph = graph_or_fail(solve_graph_fixture(root, candidates))
+        expect(graph.nodes.len()).to_equal(128)
+        expect(graph.edges.len()).to_equal(127)
+        expect(graph_version(graph, "@test/leaf125")).to_equal("1.0.0")
+
     it "retains exact compatible locked nodes, independently of catalog arrival order":
         step("resolve the previous graph")
         val root = graph_root([graph_dependency("@test/a", "*"), graph_dependency("@test/b", "*")])
