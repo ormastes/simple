@@ -796,3 +796,31 @@ receiver-before-arguments order are untouched:
 Aliases (`var J = JSON; J.stringify(..)`) now work on both tiers too. Pinned by
 `js_bytecode_tier_spec` "dispatches builtin namespace methods through a
 register-held receiver" (bare and `setup_globals` harnesses).
+
+## 2026-12-03 — browser_session_spec 39/89 -> 75/89 (lane work/browser-session-spec-fix-20261203)
+
+- **The big red cluster was not a TypeError.** The spec NOTEs blamed "undefined
+  is not a function"; a probe printing `session.warnings` showed the one warning
+  was `browser native globals: undefined:undefined:undefined`. The runtime
+  recorded that diagnostic on every scripted load, so every `warnings.len() == 0`
+  oracle failed. It now fires only when a Node global (require/process/Buffer)
+  actually leaks (`browser_session_runtime.spl`, runtime init). The
+  `webgpu_js_wasm_simple_spec` helper that pinned exactly one diagnostic was an
+  accommodation (#67c55967cd3) and now expects zero warnings;
+  `tools/electron-shell/pure_simple_browser_daemon.spl` still filters the prefix.
+- **Lost spec helpers**: `_browser_route`, `_browser_focused_author_id`,
+  `_browser_image_png_hex` (+ their imports) were dropped by the
+  `88aac2ffe28` transplant; restored from `88aac2ffe28^`. `n.to_hex()` on an
+  i64 binds the free `to_hex(color: Color)` under the seed, so the hex helper
+  formats digits by hand (bug `ufcs_to_hex_resolves_color_free_fn_2026-12-03`).
+- **Oracles corrected to Chrome**: `location.assign/replace` and
+  `history.pushState/replaceState` return `undefined`; `localStorage.x = v`
+  makes `length` 1 at once.
+- `location.replace` now rewrites the current history entry (it only moved
+  `current_url` before).
+- **Still red (14)**: image render-key model vs spec, @import parent remainder,
+  once-listener retirement, focused-input UTF-8 editing, raw keyboard key —
+  `doc/08_tracking/bug/browser_session_image_key_model_vs_spec_2026-12-03.md`.
+- Running it: `simple run <spec>` with `SIMPLE_TIMEOUT_SECONDS=7200`; the 900 s
+  CPU-spin guard and `simple test`'s 900 s daemon budget both kill the full file
+  under load (~80 min at load 140).
