@@ -231,6 +231,13 @@ while the base binary's does not. Options if the owner wants the row inside
 in the reader), or restructure the `[i64]` reader so its join does not depend
 on register choice.
 
+### Follow-ups
+
+Open items left by this fix (perf bar on the `[i64]` loop, `for` over a live
+array, tuple index, two inlined readers, bootstrap verification, worker
+ERROR/CRASHED classification, JIT detection) are tracked in
+`doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md`.
+
 ### Not fixed here
 
 - `scripts/check/check-runtime-contract-provider-native.shs` fails to link on
