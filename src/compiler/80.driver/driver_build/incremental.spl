@@ -8,10 +8,28 @@ use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable}
 use std.io_runtime.{file_read_nullable}
 use std.common.sdn.parser (parse)
 use std.common.sdn.value.{SdnValue}
+@when(feature = "cache_shadow"):
 use compiler.driver.cache.integration.shadow_mode.{
     ShadowActionInputs, shadow_enabled, shadow_on_compile_start,
     shadow_on_compile_done, shadow_report
 }
+
+fn _incremental_shadow_record_v1(source: text, dependencies: [text], outputs: [text]):
+    if shadow_enabled():
+        val lookup = shadow_on_compile_start(ShadowActionInputs(
+            workspace_root: ".", source: source, dependencies: dependencies))
+        shadow_on_compile_done(lookup, outputs)
+
+fn _incremental_shadow_finish_v1():
+    if shadow_enabled():
+        shadow_report()
+@else:
+fn _incremental_shadow_record_v1(source: text, dependencies: [text], outputs: [text]):
+    pass_do_nothing
+
+fn _incremental_shadow_finish_v1():
+    pass_do_nothing
+@end
 use std.nogc_sync_mut.io_runtime.{cwd, dir_create_all, dir_list_optional}
 use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause,
@@ -2152,18 +2170,14 @@ impl IncrementalCompiler:
             self.cache.update_entry(source, fingerprint, dependencies, outputs)
         # Cache v2 strict shadow mode (opt-in, compare-only): the legacy cache
         # above stays authoritative; v2 lookup/publish/compare runs alongside
-        # and never alters build output. Fully off unless
-        # SIMPLE_CACHE_V2_SHADOW=1.
-        if shadow_enabled():
-            val lookup = shadow_on_compile_start(ShadowActionInputs(
-                workspace_root: ".", source: source, dependencies: dependencies))
-            shadow_on_compile_done(lookup, outputs)
+        # and never alters build output. Fully off unless built with
+        # feature=cache_shadow and SIMPLE_CACHE_V2_SHADOW=1.
+        _incremental_shadow_record_v1(source, dependencies, outputs)
 
     me finish():
         """Save cache after build."""
         self.cache.save()
-        if shadow_enabled():
-            shadow_report()
+        _incremental_shadow_finish_v1()
 
     me clean():
         """Clear build cache."""
