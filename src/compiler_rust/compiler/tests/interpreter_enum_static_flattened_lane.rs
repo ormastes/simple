@@ -318,3 +318,49 @@ fn main() -> i64:
 ";
     both_lanes(main);
 }
+
+#[test]
+fn imported_enum_payload_variant_beside_class_loaded_first() {
+    let main = "use pkg.k.{kval}
+use pkg.a.{Opt}
+
+fn main() -> i64:
+    if kval() != 9:
+        return 9
+    match Opt.Some(3):
+        Opt.Some(v): v - 3
+        Opt.Nope: 1
+";
+    both_lanes(main);
+}
+
+#[test]
+fn entry_enum_with_impl_dispatches_method_and_static() {
+    let main = "use pkg.k.{kval}
+
+enum Opt:
+    Yes
+    No
+
+impl Opt:
+    static fn make(v: i64) -> i64:
+        v + 1
+    fn rank() -> i64:
+        7
+
+fn via_fn() -> i64:
+    Opt.make(1) + Opt.Yes.rank()
+
+fn main() -> i64:
+    if kval() != 9:
+        return 9
+    if Opt.make(5) != 6:
+        return 1
+    if Opt.Yes.rank() != 7:
+        return 2
+    if via_fn() != 9:
+        return 3
+    0
+";
+    both_lanes(main);
+}

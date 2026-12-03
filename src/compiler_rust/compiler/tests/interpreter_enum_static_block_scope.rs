@@ -120,3 +120,70 @@ main = captured * 1000 + Opt.make() * 10 + Opt__make()
     );
     assert_eq!(eval(&source), 101110);
 }
+
+/// A module-level `Opt` whose statics answer differently from every block one,
+/// so a call that escapes to the module table shows as a wrong number.
+const MODULE_OPT_FULL: &str = "enum Opt:
+    Yes
+    No
+    static fn base() -> i64:
+        1000
+    static fn make() -> i64:
+        10
+    static fn count(n: i64) -> i64:
+        50
+";
+
+const LOCAL_OPT_FULL: &str = "enum Opt:
+        Yes
+        No
+        static fn base() -> i64:
+            1
+        static fn make() -> i64:
+            Opt__base() + Opt.base() * 10
+        static fn count(n: i64) -> i64:
+            if n == 0:
+                return 0
+            Opt.count(n - 1) + 1";
+
+#[test]
+fn function_local_enum_statics_call_their_siblings_and_recurse() {
+    let source = format!(
+        "{MODULE_OPT_FULL}
+fn local() -> i64:
+    {LOCAL_OPT_FULL}
+    if Opt.make() != 11:
+        return 1
+    if Opt__make() != 11:
+        return 2
+    if Opt.count(3) != 3:
+        return 3
+    0
+
+fn main() -> i64:
+    val r = local()
+    if r != 0:
+        return r
+    if Opt.make() != 10:
+        return 4
+    0
+"
+    );
+    assert_eq!(eval(&source), 0);
+}
+
+#[test]
+fn it_block_enum_statics_call_their_siblings_and_recurse() {
+    let source = format!(
+        "{MODULE_OPT_FULL}
+var captured = 0
+describe \"g\":
+    it \"x\":
+        {}
+        captured = Opt.make() * 100 + Opt.count(3)
+main = captured
+",
+        LOCAL_OPT_FULL.replace("\n        ", "\n            ")
+    );
+    assert_eq!(eval(&source), 1103);
+}

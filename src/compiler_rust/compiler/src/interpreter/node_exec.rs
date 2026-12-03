@@ -483,22 +483,39 @@ macro_rules! check_timeout {
 /// statics and another scope's same-named enum, and outlived the scope.
 /// Calls reach them first (`evaluate_identifier_user_call` Priority 3.9, and
 /// the `Enum.m(..)` dispatch on an `EnumType` receiver).
+/// Snapshots cannot hold a cycle, so the statics are bound twice:
+/// 1. each captures the scope with every static name marked local but unbound,
+///    so the call-time letrec binding makes self-recursion local at any depth;
+/// 2. each then captures the scope holding the pass-1 bindings, so a static
+///    called from the block reaches its siblings.
+/// A sibling reached from inside a sibling (two hops) is unbound in its frame
+/// and falls through to the module table.
 pub(crate) fn bind_block_enum_statics(e: &simple_parser::ast::EnumDef, env: &mut Env) {
-    for method in &e.methods {
-        let is_static = method.is_static || !method.params.iter().any(|p| p.name == "self");
-        if is_static {
-            let mangled = format!("{}__{}", e.name, method.name);
-            env.mark_local(mangled.clone());
+    let statics: Vec<(String, Arc<FunctionDef>)> = e
+        .methods
+        .iter()
+        .filter(|method| method.is_static || !method.params.iter().any(|p| p.name == "self"))
+        .map(|method| (format!("{}__{}", e.name, method.name), Arc::new(method.clone())))
+        .collect();
+    for (mangled, _) in &statics {
+        env.mark_local(mangled.clone());
+    }
+    let bind = |env: &mut Env, captured_env: &Arc<Env>| {
+        for (mangled, def) in &statics {
             env.insert(
                 mangled.clone(),
                 Value::Function {
-                    name: mangled,
-                    def: Arc::new(method.clone()),
-                    captured_env: Arc::new(Env::new()),
+                    name: mangled.clone(),
+                    def: Arc::clone(def),
+                    captured_env: Arc::clone(captured_env),
                 },
             );
         }
-    }
+    };
+    let unbound = Arc::new(crate::interpreter::interpreter_module::capture_env_with_origin(env));
+    bind(env, &unbound);
+    let siblings = Arc::new(crate::interpreter::interpreter_module::capture_env_with_origin(env));
+    bind(env, &siblings);
 }
 
 pub(crate) fn exec_node(
