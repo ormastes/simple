@@ -127,6 +127,56 @@ fn _simple_web_backdrop_decimal_at(
 # unreachable end to end regardless of caller content.
 # The `blur(<px>)` term of a backdrop-filter value as milli CSS px; 0 when
 # absent, empty, negative or not in px. Other filter functions are ignored.
+fn _backdrop_parse_milli_px(raw: text) -> i32:
+    val input = raw.bytes()
+    if input.len() == 0:
+        return 0
+    var i = 0
+    if input[0] == 43: # '+'
+        i = 1
+    if i >= input.len():
+        return 0
+    var int_part: i64 = 0
+    var saw_digit = false
+    while i < input.len():
+        val b = input[i] as i64
+        if b >= 48 and b <= 57:
+            saw_digit = true
+            int_part = int_part * 10 + (b - 48)
+            if int_part >= 100000:
+                return 0
+            i = i + 1
+        else:
+            break
+    var frac_milli: i64 = 0
+    var round_up = false
+    if i < input.len() and input[i] == 46: # '.'
+        i = i + 1
+        var frac_digits = 0
+        var scale: i64 = 100
+        while i < input.len():
+            val b = input[i] as i64
+            if b >= 48 and b <= 57:
+                saw_digit = true
+                val d = b - 48
+                if frac_digits < 3:
+                    frac_milli = frac_milli + d * scale
+                    scale = scale / 10
+                elif frac_digits == 3 and d >= 5:
+                    round_up = true
+                frac_digits = frac_digits + 1
+                i = i + 1
+            else:
+                return 0
+    if not saw_digit or i != input.len():
+        return 0
+    var total = int_part * 1000 + frac_milli
+    if round_up:
+        total = total + 1
+    if total > 0 and total < 100000000:
+        return total as i32
+    0
+
 fn backdrop_blur_milli(raw: text) -> i32:
     val at = web_find_from(raw, "blur(", 0)
     if at < 0:
@@ -137,12 +187,7 @@ fn backdrop_blur_milli(raw: text) -> i32:
     val arg = raw.slice(at + 5, close).trim()
     if not arg.ends_with("px"):
         return 0
-    val parsed_v = arg.slice(0, arg.byte_len() - 2).trim().parse_f64()
-    if parsed_v.is_some():
-        val v = parsed_v ?? 0.0
-        if v > 0.0 and v < 100000.0:
-            return (v * 1000.0 + 0.5) as i32
-    0
+    _backdrop_parse_milli_px(arg.slice(0, arg.byte_len() - 2).trim())
 
 fn simple_web_backdrop_admission(backdrop: text) -> SimpleWebBackdropAdmission:
     # Keep the receipt parser entirely byte-indexed. The x86_64 freestanding
