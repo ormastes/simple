@@ -69,3 +69,40 @@ passing, but the system spec is too slow for a healthy hardening gate.
 - Profile the slow corpus scenarios.
 - Separate smoke coverage from full corpus coverage if needed.
 - Add a bounded perf target for the web layout/corpus path before release.
+
+---
+
+## 2026-12-03 progress — PARTIAL (measured baseline on Windows; no fix landed)
+
+**Host:** Windows 11 Pro 10.0.26300, seed binary
+`C:/dev/keep/seeds/simple-local-20261202-carbon.exe` (interpreter; MC/DC degraded),
+lane `C:/dev/lanes/css3` (release/1.0.0 `f2c2124c5b8`), serial run.
+
+**Command:** `timeout 900 simple-local-20261202-carbon.exe test test/03_system/gui/wm_compare/famous_site_corpus_spec.spl`
+
+**Before (this host, 2026-12-03):** `Duration: 153082ms` (wall 168 s), 45 examples,
+42 passed, 3 failed. The 2026-05-31 figure was 86,215 ms on a different host/binary,
+so the number is not directly comparable.
+
+**Pre-existing failures (not perf, not introduced here):**
+- `uses complete HTML documents with stable ids` — fixture HTML text mismatch.
+- `has focused Chrome DOM metrics for the first failing oracle sample` — metrics JSON mismatch.
+- `renders the first corpus page through the bounded child worker` — expects a
+  `/tmp/famous_site_worker_*.ppm` artifact; fails on Windows (`/tmp` path).
+
+**Not done:** per-scenario timing (the runner prints only the file total, so the
+slow examples are not yet identified); no algorithmic fix; no budget spec added.
+A budget spec needs per-example durations first, and a spec that asserts a
+whole-file wall time would just re-run the 150 s corpus. Next step: instrument
+per-example timing in the child runner or profile the corpus with a shorter
+`--only=` selection, then pin the measured budget.
+
+## 2026-12-03 progress (follow-up) — bounded child worker example FIXED
+
+- The example hardcoded `/tmp` and the `bin/simple` launcher (absent on Windows). It now uses
+  `std.nogc_sync_mut.platform.temp_dir()` for the output path and `std.spec.engine_probe.simple_binary()`
+  for the compiler binary (test/03_system/gui/wm_compare/famous_site_corpus_spec.spl).
+- Verdict before: 42 pass / 3 fail (Duration 153082 ms). After (same host, serial, seed carbon):
+  `outcome=ERROR executed=45 passed=43 failed=2`, Duration 198969 ms. The worker example now passes.
+- Still failing, unrelated to perf: `uses complete HTML documents with stable ids` (fixture text)
+  and `has focused Chrome DOM metrics for the first failing oracle sample`.

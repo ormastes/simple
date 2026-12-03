@@ -80,3 +80,18 @@ Explicitly recorded as "planning/tracking, not a product defect" --
 a coverage-target tracking row (layout/paint-primitive line coverage
 gap), not a bug to fix. Leaving OPEN as a tracking item.
 
+
+## 2026-12-03 progress (PARTIAL, no closure this pass)
+
+- Re-checked the dead-code note. `fb_border` and `fb_border_sides` no longer
+  appear anywhere under `src/lib/gc_async_mut/gpu/browser_engine/` (word-match
+  grep returns nothing), so that item is already resolved and nothing is left
+  to delete.
+- No coverage closure was authored in this pass. Each file still needs
+  function-cluster closure specs with sabotage-verified oracles, and the
+  measured gap (about 35 to 50 points per file across roughly 7,000 lines) is
+  multi-session work. Existing closure specs are under
+  `test/01_unit/lib/gc_async_mut/gpu/browser_engine/`
+  (`*_coverage_closure_spec.spl`).
+- Remaining: closure units U4.4 and U4.5 per the plan's Wave 4 method, with
+  fresh `SIMPLE_COVERAGE_OUTPUT` measurements before and after each unit.
