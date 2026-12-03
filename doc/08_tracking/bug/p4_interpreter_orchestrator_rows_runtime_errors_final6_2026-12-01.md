@@ -168,6 +168,49 @@ ways to close the class:
 
 Either way it needs an owner decision. See `unregistered_extern_silent_nil`.
 
+## P4 errors after the split (traced 2026-12-03)
+
+After #13904 cut `host_identity_v1_spec` to 186 modules, `final6` stopped it
+with two more errors. Both come from interpreter fixes that landed after
+`final6` was built. Probes ran on the `final6` copy
+(`orch-rss-evidence-20261203/rel/simple`), `SIMPLE_MCDC_MODE=on`, one at a
+time, each capped at 10 GB, from a repro worktree at `9132cff388a`.
+
+**`invalid operands for <=` (before the first `describe`).**
+- Bisected by probes that import only some modules and contain one trivial `it`:
+  - pass: `key_v1`, `host_identity_store_linux_v1`, the two Windows stores, `pipe`/`group_process_owner`/`log`, `sosix.host`, `sosix.time`, `sha256`, `secure_memory`, `stdin_command_v1`, `host_identity_store_v1`;
+  - fail: `command_v1`, and `sosix.host` + `sosix.time` + `sha256` + `secure_memory` + `stdin_command_v1` together.
+- So the error depends on which modules are loaded together, not on one module.
+- Cause: the module constant `val identity_linux_pid_v1: i32 = getpid()` (`host_identity_store_linux_v1.spl:224`).
+  - It means the libc `extern fn getpid() -> i32` (imported through `host_identity_store_abi_v1.*`).
+  - The interpreter resolves a bare cross-module call by name: the first provider that defines the name wins, in provider order (`interpreter.spl` `fn_owner`). With `io_runtime` loaded, the call went to `io_runtime.getpid`.
+  - `io_runtime.getpid` calls `rt_getpid()`, which had no arm in `final6`, so `pid <= 0` compared nil.
+- Evidence:
+  - A trace print in `io_runtime.getpid` fires four times before the error: two binding passes, the retry, then the error.
+  - With line 224 set to a literal, `final6` runs the real spec past loading. It prints the first `describe` and stops at its first example (`is_ok`, 26:28).
+  - `final6`'s `libsimple-compiler.so` lacks the arm's string `rt_getpid takes no arguments`. It has the `rt_mutex_new` and `rt_atomic_int_*` arms (`edaa442f643`), so those are not the cause.
+- Fixed in source by #13657, which binds `rt_getpid`.
+- The libc `getpid` extern was still unbound at HEAD. The seed example `extern fn getpid() -> i32` returned nil ("invalid operands for >"). It is now bound beside `rt_getpid` in `interpreter_run_abi`.
+- The 2026-12-01 `main.spl` run that ended with the same message used `final5`. `final5` also lacks the `rt_getpid` arm, and today's `main.spl` closure holds both the linux store and `io_runtime`. That fits the same cause, but it was not re-run and is not proven.
+
+**`unresolved method call: is_ok (receiver kind result)`.**
+- `final6` has no `Value.Result` arm in the method fallback. That arm (`is_ok`/`is_err`/`unwrap`/`unwrap_err`/`unwrap_or`) came with #13468, and `final6` lacks its string `unwrap_err of Ok`.
+- A three-line probe with no orchestrator import (`fn give -> Result`, then `r.is_ok()`) reproduces it on `final6`.
+- Now pinned in `native_interpreter_gaps_spec` "Result queries": red with the arm removed, green at HEAD.
+
+**Open, not fixed here: bare-name cross-module resolution.** Provider
+order, not the caller's imports, decides which `getpid` (or any duplicated
+name) a call reaches. At HEAD both candidates now return the pid, so this
+spec is unaffected. Any other duplicated name whose definitions differ will
+behave differently depending on which modules are loaded. In the
+143-module probe closure (`sosix.host` + `sosix.time` + `sha256` + `secure_memory` + `stdin_command_v1`), 77 function names are defined in more than one
+module.
+
+Logs, not committed: `/home/yoon/dev/p4-le-isok-evidence-20261203/`
+(`probe_*.log`, `trace_*.log`, `trace2_gb.log`, `hostid_pidlit.log`,
+`seed_gaps_red.log`, `seed_result_red.log`, `seed_gaps_green*.log`,
+`seed_gaps_base2.log`).
+
 ## Next
 
 Rebuild P4 with these rows (`interpreter_run_abi`, `interpreter_places`,

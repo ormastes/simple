@@ -262,3 +262,24 @@ describe "native interpreter: io_runtime extern pass-through":
     it "fails a wrong arity instead of returning nil":
         val body = "        val v = rt_file_size()\n        7\n"
         expect(io_run("extern fn rt_file_size() -> i64\n", "i64", body)).to_equal("err")
+
+# P4 `final6` (built before #13468) stopped host_identity_v1 with
+# "unresolved method call: is_ok (receiver kind result)": a boxed Result had
+# no query arm and fell through to the user-method lookup.
+describe "native interpreter: Result queries":
+    it "answers is_ok, is_err, unwrap, unwrap_err and unwrap_or on a Result":
+        val src = "fn give(n: i64) -> Result<i64, text>:\n    if n > 0: return Ok(n)\n    Err(\"neg\")\n\nfn main() -> i64:\n    val a = give(4)\n    val b = give(0)\n    var r = 0\n    if a.is_ok(): r = r + 1\n    if b.is_err(): r = r + 10\n    r = r + a.unwrap() * 100\n    if b.unwrap_err() == \"neg\": r = r + 1000\n    r + b.unwrap_or(7) * 10000\n"
+        expect(gap_run(src)).to_equal("int:71411")
+
+# host_identity_store_linux_v1 binds `val identity_linux_pid_v1: i32 =
+# getpid()` to the libc `extern fn getpid() -> i32` (via
+# linux_machine_policy_abi_v1). That extern had no interpreter arm, so it read
+# as nil and the first compare failed ("invalid operands for >").
+describe "native interpreter: libc getpid extern":
+    it "binds the libc getpid extern to the process id":
+        val decls = "extern fn getpid() -> i32\nextern fn rt_getpid() -> i64\n"
+        val body = "        val p = getpid()\n        var r = 0\n        if p > 0: r = r + 10\n        if p == rt_getpid(): r = r + 1\n        r\n"
+        expect(io_run(decls, "i64", body)).to_equal("int:11")
+
+    it "leaves a Simple function named getpid alone":
+        expect(gap_run("fn getpid() -> i64:\n    7\n\nfn main() -> i64:\n    getpid()\n")).to_equal("int:7")
