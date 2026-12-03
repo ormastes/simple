@@ -13,9 +13,10 @@
 # no longer FAILs "STALE baseline row" against the BASE copy; a row the PR ADDS
 # is never installed, so the violation it would excuse stays NEW.
 #
-# Candidate scripts/**.shs and config/**.shs are exported as DATA to a scratch
+# Candidate scripts/**.{shs,sh,spl} and config/**.shs are exported as DATA to a scratch
 # directory named by TRUSTED_GATE_CANDIDATE_DATA_ROOT for BASE checkers that
-# opt in (check-shs-host-constructs.shs); the executed programs stay BASE's.
+# opt in (check-shs-host-constructs.shs, check-no-global-git-config-write.shs,
+# stage2-build-input-app-dirs-check.shs); the executed programs stay BASE's.
 #
 # Usage:
 #   sh scripts/check/run-trusted-base-gate.shs --base <BASE_SHA> --ref <HEAD_SHA> \
@@ -99,28 +100,29 @@ overlay_shrink_only_baselines() {
 }
 
 # export_candidate_shs_data TROOT DEST
-# Candidate shell scripts as DATA (bug trusted_base_gate_new_scripts_check_file_unscanned):
+# Candidate scripts as DATA (bug trusted_base_gate_new_scripts_check_file_unscanned):
 # the BASE overlay replaces the candidate's scripts/check, so a BASE checker that
-# scans .shs files in its own tree never sees a script the candidate adds or
-# fixes there. This writes every stage-0 regular scripts/**.shs and config/**.shs
-# entry of TROOT's index (the candidate) under DEST. DEST is never executed:
-# the dispatcher still runs BASE's programs from TROOT, and only checkers that
-# read TRUSTED_GATE_CANDIDATE_DATA_ROOT scan it, against their BASE baseline.
+# scans scripts/ in its own tree never sees a script the candidate adds or
+# fixes there. This writes every stage-0 regular scripts/**.{shs,sh,spl} and
+# config/**.shs entry of TROOT's index (the candidate) under DEST. DEST is never
+# executed: the dispatcher still runs BASE's programs from TROOT, and only
+# checkers that read TRUSTED_GATE_CANDIDATE_DATA_ROOT scan it, against BASE.
 # Skip-worktree entries (outside the CI job's sparse cone) are not materialised
 # in the trusted tree either, so they are left out (checkout-index refuses them).
 export_candidate_shs_data() {
     ec_troot=$1 ec_dest=$2
     mkdir "$ec_dest" || die "cannot create $ec_dest"
-    git -C "$ec_troot" -c core.quotePath=false ls-files -t --stage -- 'scripts/*.shs' 'config/*.shs' \
-        > "$ec_dest.idx" || die "cannot list candidate .shs data"
+    git -C "$ec_troot" -c core.quotePath=false ls-files -t --stage -- \
+        'scripts/*.shs' 'scripts/*.sh' 'scripts/*.spl' 'config/*.shs' \
+        > "$ec_dest.idx" || die "cannot list candidate script data"
     awk '{ split($0, m, " "); p = $0; sub(/^[^\t]*\t/, "", p) }
         m[4] != "0" { bad = 1; next }
         m[1] == "H" && (m[2] == "100644" || m[2] == "100755") { print p }
         END { exit bad }' "$ec_dest.idx" > "$ec_dest.list" ||
-        die "candidate .shs data has unmerged index entries"
-    [ -s "$ec_dest.list" ] || die "candidate index has no scripts/ or config/ .shs data"
+        die "candidate script data has unmerged index entries"
+    [ -s "$ec_dest.list" ] || die "candidate index has no scripts/ or config/ script data"
     git -C "$ec_troot" checkout-index --prefix="$ec_dest/" --stdin < "$ec_dest.list" ||
-        die "cannot export candidate .shs data"
+        die "cannot export candidate script data"
     rm -f -- "$ec_dest.idx" "$ec_dest.list"
 }
 
@@ -249,12 +251,65 @@ run_selftest() {
     data_case data-sparse-entry-skipped "$dbase" 0 "mkdir -p scripts/other; printf '#!/bin/sh\necho ok\n' > scripts/other/o.shs" scripts/other/o.shs ||
         fails=$((fails + 1))
     for wt in "$st"/dt-*; do [ -d "$wt" ] && git -C "$d" worktree remove --force "$wt" 2>/dev/null; done
+
+    # Candidate scripts/**.{shs,sh,spl} as DATA for BASE check-no-global-git-config-write.shs.
+    # The violating line is assembled by printf so this launcher's own source does not carry one.
+    gitcfg=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/check-no-global-git-config-write.shs
+    [ -f "$gitcfg" ] || { rm -rf "$st"; echo "selftest: ERROR — $gitcfg missing"; return 2; }
+    g2="$st/grepo"
+    gg() { git -C "$g2" -c core.hooksPath=/dev/null -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@"; }
+    mkdir -p "$g2/src" "$g2/scripts/check" "$g2/config/check"
+    git init -q "$g2"
+    cp -- "$gitcfg" "$g2/scripts/check/check-no-global-git-config-write.shs"
+    printf 'fn ok() -> i64:\n    0\n' > "$g2/src/ok.spl"
+    printf '#!/bin/sh\necho ok\n' > "$g2/scripts/check/ok.shs"
+    printf 'x\n' > "$g2/config/check/keep.sdn"
+    gg add -A >/dev/null && gg commit -q -m clean-base || { rm -rf "$st"; echo "selftest: ERROR — gitcfg fixture base"; return 2; }
+    gbase=$(gg rev-parse HEAD)
+    printf '#!/bin/sh\ngit %s --%s user.name x\n' config global > "$g2/scripts/check/old.shs"
+    gg add -A >/dev/null && gg commit -q -m broken-base || { rm -rf "$st"; echo "selftest: ERROR — gitcfg fixture broken base"; return 2; }
+    gbroken=$(gg rev-parse HEAD)
+    gitcfg_case() {
+        c_name=$1 c_base=$2 c_expect=$3 c_setup=$4
+        gg checkout -q --detach "$c_base" && gg clean -qfdx || return 2
+        ( cd "$g2" && eval "$c_setup" ) || return 2
+        gg add -A >/dev/null && gg commit -q --allow-empty -m "$c_name" || return 2
+        t="$st/gt-$c_name"
+        gg worktree add -q --detach "$t" HEAD || return 2
+        rm -rf -- "$t/scripts/check" "$t/config/check"
+        git -C "$g2" archive "$c_base" scripts/check config/check | tar -xf - -C "$t"
+        ( export_candidate_shs_data "$t" "$st/gdata-$c_name" ) > "$st/glog-$c_name" 2>&1 || {
+            echo "selftest: FAIL $c_name: export errored: $(cat "$st/glog-$c_name")"; return 1; }
+        ( cd "$t" && TRUSTED_GATE_CANDIDATE_DATA_ROOT="$st/gdata-$c_name" \
+            sh scripts/check/check-no-global-git-config-write.shs ) > "$st/glog-$c_name" 2>&1
+        c_rc=$?
+        if [ "$c_rc" -ne "$c_expect" ]; then
+            echo "selftest: FAIL $c_name: git-config-write rc=$c_rc, expected $c_expect ($(tail -n 1 "$st/glog-$c_name"))"
+            return 1
+        fi
+        git -C "$g2" cat-file blob "$c_base:scripts/check/check-no-global-git-config-write.shs" |
+            cmp -s - "$t/scripts/check/check-no-global-git-config-write.shs" || {
+            echo "selftest: FAIL $c_name: executed gitcfg checker is not BASE's"; return 1; }
+        echo "selftest: ok $c_name (rc=$c_rc)"
+    }
+    addgitbad='printf "#!/bin/sh\ngit %s --%s user.name x\n" config global > scripts/check/x.shs'
+    addgitsh='printf "#!/bin/sh\ngit %s --%s user.name x\n" config global > scripts/check/x.sh'
+    addgitsrc='printf "val r = process_run(\"git\", [\"%s\", \"--%s\", \"user.name\", \"x\"])\n" config global > src/bad.spl'
+    gitcfg_case gitcfg-unchanged "$gbase" 0 ":" || fails=$((fails + 1))
+    gitcfg_case gitcfg-new-shs-violation "$gbase" 1 "$addgitbad" || fails=$((fails + 1))
+    gitcfg_case gitcfg-new-sh-violation "$gbase" 1 "$addgitsh" || fails=$((fails + 1))
+    gitcfg_case gitcfg-fix-base-broken-script "$gbroken" 0 "printf '#!/bin/sh\necho ok\n' > scripts/check/old.shs" ||
+        fails=$((fails + 1))
+    gitcfg_case gitcfg-neutered-checker-not-trusted "$gbase" 1 "$addgitbad; printf '#!/bin/sh\necho PASS\nexit 0\n' > scripts/check/check-no-global-git-config-write.shs" ||
+        fails=$((fails + 1))
+    gitcfg_case gitcfg-src-still-scanned "$gbase" 1 "$addgitsrc" || fails=$((fails + 1))
+    for wt in "$st"/gt-*; do [ -d "$wt" ] && git -C "$g2" worktree remove --force "$wt" 2>/dev/null; done
     rm -rf -- "$st"
     if [ "$fails" -ne 0 ]; then
-        echo "FAIL — run-trusted-base-gate selftest: $fails of 12 fixture(s) failed"
+        echo "FAIL — run-trusted-base-gate selftest: $fails of 18 fixture(s) failed"
         return 1
     fi
-    echo "PASS — run-trusted-base-gate selftest: 12 fixture(s) checked"
+    echo "PASS — run-trusted-base-gate selftest: 18 fixture(s) checked"
 }
 
 while [ "$#" -gt 0 ]; do
