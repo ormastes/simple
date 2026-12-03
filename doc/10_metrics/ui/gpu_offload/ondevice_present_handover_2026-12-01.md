@@ -68,45 +68,51 @@ device-to-swapchain, 0 readback bytes; on-demand readback 0 px. Not timed
 - The hosted WM end to end: the device-resident content-window path is not
   wired.
 
-## 2026-12-03: the product hop (GUI content window -> same-device consumer)
+## 2026-12-03: the product hop (GUI content window -> offscreen Vulkan compositor)
 
-Replan item R8. The hop is now product code:
-`GuiContentEngineCache.render_device_resident` / `composite_device_frame` /
-`read_device_frame` (`src/lib/gc_async_mut/ui/gui_content_renderer.spl`).
-Spec `test/05_perf/gui/gui_content_ondevice_present_hop_spec.spl`.
+Replan item R8. With a Vulkan `Engine2dCompositorBackend`,
+`HostCompositor.render_frame_engine2d` leaves each GUI window on its retained
+engine and the Draw IR executor composites the device layer (design update in
+`doc/03_plan/ui/gpu_offload/ondevice_present_path_2026-12-01.md`). Spec
+`test/05_perf/gui/gui_content_ondevice_present_hop_spec.spl`.
 
 - Binary `bin/local/simple`, seed rev `0ddecf0d828a`, features `vulkan,cuda`,
   sha256 `ea197a5440096eb5`, 54,272,768 bytes, cranelift JIT
   (`SIMPLE_JIT_SPEC_ENTRY=1`), NVIDIA ICD, `MemoryMax=12G`, tree
-  `origin/release/1.0.0` at `5f2c3575639` plus this change. One run each;
-  the 4K timing under the shared GPU perf lock.
-- Scene: a real widget tree (label, two buttons, checkbox toggled every
-  frame), content 1280x800 placed at (16, 40) on a 1312x880 consumer.
+  `origin/release/1.0.0` at `c88dd46de64` plus this change. One run each; the
+  4K timing under the shared GPU perf lock.
+- Scene: headless host, 1280x800 desktop, one GUI window with a 592x464
+  content rect (label, two buttons, checkbox toggled every frame). The control
+  is a second host with the hop switched off (`gui_content_device_hop_off`).
 
-| check | result |
-|---|---|
-| readbacks on the hop (`vulkan_readback_count`), 6 frames | 0 |
-| other device->host copies on the hop: `present()`, CPU-fallback sync, text fallback, font-lane downloads (`vulkan_host_mirror_refresh_count`) | 0 |
-| same counters on today's pixel hop, same engines, 6 frames (control) | 6 |
-| consumer on-demand readback vs software round trip | 0 px |
-| producer on-demand readback vs software content frame | 0 px |
-| steady churn, 40 frames: array capacity / RSS per frame | 316 KB / 442 KB |
-| same churn on the pixel hop (frame released by the caller) | 316 KB / 528 KB |
-| device memory (`nvidia-smi`, 200 frames with 40 engine re-creations) | 342 MiB at every sample |
-| 3840x2160 full frame, median of 5, arms alternated: pixel hop / device hop | 162.6 ms / 15.2 ms (0.093x) |
+| check | device hop | pixel hop (control) |
+|---|---|---|
+| full-surface readbacks, 8 frames (`vulkan_readback_count`) | 8 | 16 |
+| other device->host copies, 8 frames (`vulkan_host_mirror_refresh_count`) | 0 | 0 |
+| window receipt | `device_resident`, 0 pixels | `device_readback` |
+| content rect vs one-shot software render | 0 px | 0 px |
+| whole desktop, device host vs control host | 0 px | |
+| churn, 40 frames: array capacity per frame | 2,277 KB | 2,277 KB |
+| churn, 40 frames: RSS per frame | 10.7 MB | 10.9 MB |
+| 3840x2160 desktop, 3760x2000 window, whole frame, median of 5, arms alternated | 248.7 ms | 486.5 ms |
 
-The 4K figure is a whole content frame (widget render, hop, consumer
-finalize), not the hop alone as in the table above it.
+The one readback per frame that remains is the compositor's own result for
+its CPU presenter; the window no longer adds one. The per-frame capacity and
+RSS growth of this lane is the same on both hops (it predates this change;
+capacity is recorded in
+`doc/08_tracking/bug/host_compositor_draw_ir_frame_residue_2026-12-03.md`).
 
-Software fallback: `render_selected` for `cpu`, `auto` and `software`, and the
-one-shot software producer, at 1280x800 and 640x480 with the checkbox on and
-off, print the same frame checksum and the same FNV-1a over all pixels on
-`5f2c3575639` and on this change (16 lines compared, identical).
+Unchanged paths, base `c88dd46de64` against this change: the desktop above
+the taskbar (the taskbar holds a clock) has the same FNV-1a over all pixels
+on the direct lane, the software executor and the Vulkan executor, for four
+frames each with the checkbox alternated (12 lines compared, identical). On
+the Vulkan executor that compares the device hop with the base's pixel hop.
 
-An engine re-creation (resize) grows array capacity by about 59 MB on both
-hops; filed as
+`SIMPLE_ARRAY_FREE_QUARANTINE=1`: 4 examples, 0 failures, rc 0, no HIT line.
+
+Re-creating a content engine (resize) grows array capacity by about 59 MB on
+either hop; filed as
 `doc/08_tracking/bug/gui_content_engine_recreate_array_capacity_growth_2026-12-03.md`.
 
-Not covered: the hosted compositor's `window_present_enabled()` branch still
-re-uploads `WmContentFrame.pixels`. It needs a real window swapchain to run
-(todo row 518), and its admission sites require pixels and a checksum.
+Not covered: a window swapchain executor (`window_present_enabled()`) keeps
+the pixel path; it cannot run on this host (todo row 518).

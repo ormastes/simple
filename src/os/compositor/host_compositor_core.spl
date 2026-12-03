@@ -58,6 +58,7 @@ use std.gc_async_mut.ui.gui_content_renderer.{
     GuiContentEngineCache, GuiContentFrameReceipt, gui_content_frame_receipt,
     GuiContentDeviceFrame, gui_content_device_frame_receipt,
     gui_content_device_frame_token, gui_content_device_frame_none,
+    gui_content_cpu_frame_after_device_failure,
     gui_content_device_wm_frame
 }
 use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
@@ -2073,28 +2074,29 @@ class HostCompositor:
     me _gui_content_device_frame(
         session: UISession, window_id: i64, cw: i32, ch: i32, backend: text,
         consumer_device_identity: i64
-    ) -> WmContentFrame:
+    ) -> GuiContentDeviceFrame:
         """Render a GUI window on its retained engine and leave it on the
         consumer's device (`consumer_device_identity` > 0: the executor is an
-        offscreen Vulkan engine). The frame has no pixels and a non-zero
-        checksum; checksum 0 means nothing was handed over and the caller
-        renders with `render_selected`."""
+        offscreen Vulkan engine). `decline_reason == ""` means the frame was
+        handed over. A decline with `resolved_backend == ""` attempted
+        nothing; one with a resolved backend is a device that failed the
+        frame (its engine is already released)."""
         val id_text = ui_native_i64_text(window_id)
         if consumer_device_identity <= 0 or self.gui_content_device_hop_off != "":
-            return gui_content_device_wm_frame(gui_content_device_frame_none(id_text))
+            return gui_content_device_frame_none(id_text)
         val device = self.gui_content_engines.render_device_resident(
             session, id_text, cw, ch, self.render_revision, self.render_revision,
             [], backend)
-        var reason = device.decline_reason
-        if reason == "" and device.device_identity != consumer_device_identity:
-            reason = "different-device"
-        if reason != "":
-            self._gui_content_device_hop_stop(reason)
-            return gui_content_device_wm_frame(gui_content_device_frame_none(id_text))
+        if device.decline_reason != "":
+            return device
+        if device.device_identity != consumer_device_identity:
+            # Not a failure: the frame is fine, the consumer cannot read it.
+            self._gui_content_device_hop_stop("different-device")
+            return gui_content_device_frame_none(id_text)
         self.gui_content_device_frames.push(device)
         self._note_gui_content_frame(gui_content_device_frame_receipt(
             window_id, backend, device))
-        gui_content_device_wm_frame(device)
+        device
 
     # reason: mirrors VulkanFrameReceipt.device_identity of the executor.
     # @allow(primitive_api)
@@ -2190,17 +2192,27 @@ class HostCompositor:
                                 UIEvent.FocusEvent(focused_id, "focus")
                             )
                         gui_session.dispatch(UIEvent.Resize(cw, ch))
-                        val device_frame = self._gui_content_device_frame(
+                        val device = self._gui_content_device_frame(
                             gui_session, win.id, cw, ch, web_backend_name,
                             gui_device_identity)
-                        if device_frame.checksum > 0u64:
-                            content_frames.push(device_frame)
+                        if device.decline_reason == "":
+                            content_frames.push(gui_content_device_wm_frame(device))
                         else:
-                            val gui_frame = self.gui_content_engines.render_selected(
-                                gui_session, ui_native_i64_text(win.id), "", 0, 0,
-                                cw, ch, self.render_revision, self.render_revision,
-                                [], web_backend_name
-                            )
+                            # An engine that failed the device frame was
+                            # released; this frame is CPU with the reason on
+                            # its receipt, as `render_selected` reports a GPU
+                            # failure. Otherwise nothing was attempted.
+                            val gui_frame = if device.resolved_backend != "":
+                                gui_content_cpu_frame_after_device_failure(
+                                    gui_session, ui_native_i64_text(win.id), cw, ch,
+                                    self.render_revision, self.render_revision,
+                                    web_backend_name, device.decline_reason)
+                            else:
+                                self.gui_content_engines.render_selected(
+                                    gui_session, ui_native_i64_text(win.id), "", 0, 0,
+                                    cw, ch, self.render_revision, self.render_revision,
+                                    [], web_backend_name
+                                )
                             self._note_gui_content_frame(gui_content_frame_receipt(
                                 win.id, web_backend_name, gui_frame))
                             content_frames.push(gui_frame.frame)

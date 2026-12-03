@@ -46,5 +46,5 @@ JIT fails to free arrays whose last holder was the engine.
 
 ## Reproduce
 
-`test/05_perf/gui/gui_content_ondevice_present_hop_spec.spl` prints
-`recreate_capacity_kb_per_engine=` in its churn example.
+`test/03_system/gui/gui_content_retained_engine_spec.spl` re-creates an engine on resize; the 2026-12-03 probe that printed
+`recreate_capacity_kb_per_engine=59378` drove `GuiContentEngineCache` directly with a 16 px narrower window every tenth frame.

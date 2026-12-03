@@ -10,7 +10,8 @@ for every window on every frame. The compositor now keeps one engine per
 GPU-rendered GUI window in `gui_content_engines`:
 
 - steady-state frames reuse the engine: `engines_created` stays 1 per window
-  and the device handle on the receipt is the same every frame, while every
+  and the device handle on the receipt is the same every frame (a frame that
+  stays on the executor's device since 2026-12-03, `device_resident`), while every
   frame still matches the software oracle pixel for pixel;
 - the engine is released when the window closes, and replaced when its size
   changes; the retained count always equals the GPU window count;
@@ -78,6 +79,22 @@ fn render_once(comp: HostCompositor, executor: Engine2dCompositorBackend):
     c.dirty.add_full_screen(DESK_W, DESK_H)
     expect(c.render_frame_engine2d(executor)).to_equal(true)
 
+# Pixels of window 1's content rect (window at (20, 20): 4 px frame, 32 px
+# title) that differ from `oracle`; -1 when the desktop is not a full frame.
+fn content_mismatches(desktop: [u32], oracle: [u32]) -> i64:
+    if desktop.len() != (DESK_W * DESK_H).to_i64() or oracle.len() != (CONTENT_W * CONTENT_H).to_i64():
+        return -1
+    var bad: i64 = 0
+    var row_i: i32 = 0
+    while row_i < CONTENT_H:
+        var col: i32 = 0
+        while col < CONTENT_W:
+            if desktop[(20 + 32 + row_i) * DESK_W + 20 + 4 + col] != oracle[row_i * CONTENT_W + col]:
+                bad = bad + 1
+            col = col + 1
+        row_i = row_i + 1
+    bad
+
 fn vulkan_live() -> bool:
     backend_probe_initialized(Engine2D.probe_backend_viable("vulkan"))
 
@@ -101,8 +118,12 @@ describe "GPU-selected GUI content windows reuse a retained engine":
                 val got = comp.gui_content_receipts[0]
                 expect(got.resolved_backend).to_equal("vulkan")
                 expect(got.gpu_fallback_reason).to_equal("")
-                expect(got.readback_source).to_equal("device_readback")
-                expect(got.frame_checksum).to_equal(oracle.frame.checksum)
+                # The executor is on the window's device, so the frame stays
+                # there: no pixels on the receipt, and the oracle check is
+                # made on the composited desktop.
+                expect(got.readback_source).to_equal("device_resident")
+                expect(got.pixel_count).to_equal(0)
+                expect(content_mismatches(comp.pure_simple_pixel_buffer(), oracle.frame.pixels)).to_equal(0)
                 handles.push(got.backend_handle)
                 frame = frame + 1
             step("One device for the window, the same handle every frame")
@@ -177,7 +198,7 @@ describe "GPU-selected GUI content windows reuse a retained engine":
             step("The next frame creates a fresh device and is back on Vulkan")
             render_once(comp, executor)
             val back = comp.gui_content_receipts[0]
-            expect(back.readback_source).to_equal("device_readback")
+            expect(back.readback_source).to_equal("device_resident")
             expect(back.gpu_fallback_reason).to_equal("")
             expect(comp.gui_content_engines.engines_created).to_equal(2)
             expect(comp.gui_content_engines.live_count()).to_equal(1)

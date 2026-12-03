@@ -110,29 +110,41 @@ without `VK_EXT_headless_surface`.
 
 Measured numbers: `doc/10_metrics/ui/gpu_offload/ondevice_present_handover_2026-12-01.md`.
 
-## Update 2026-12-03: producer and consumer hop wired (R8)
+## Update 2026-12-03: the hop is wired for an offscreen Vulkan compositor (R8)
 
-Steps 1-4 of the design exist as product code on `GuiContentEngineCache`
-(`gui_content_renderer.spl`), additive to `render_selected`:
+The hosted compositor has a consumer on the device that needs no window
+swapchain: `HostCompositor.render_frame_engine2d` with a Vulkan
+`Engine2dCompositorBackend` executes the WM Draw IR on an offscreen Vulkan
+engine and reads the finished desktop back once for its CPU presenter. Before
+this change each GUI window was read back and re-uploaded on the way into
+that engine. Now, in that case only:
 
-- `render_device_resident(...)` -> `GuiContentDeviceFrame`: renders on the
-  window's retained Vulkan engine through
-  `engine2d_draw_ir_adv_composition_owner_device_resident_with_images` (no
-  present, no readback), finalizes with `finalize_compute_frame_no_readback`
-  and admits the frame only on a `device-retained`, `no_readback` receipt.
-  The frame carries no pixels; its provenance is `device_resident`.
-- `composite_device_frame(frame, target, x, y)`: SRC_OVER, unscaled, through
-  `draw_ir_composite_device_milli`. Declines, leaving the target untouched,
-  for a CPU consumer, a different device, a frame superseded by a newer one
-  on its engine (receipt frame index), or a released producer.
-- `read_device_frame(frame)`: readback on demand, `device_readback`.
-- Only a concrete `vulkan` selection is admitted. `cuda_vulkan` declines (its
-  engine exposes no frame receipt to bind the handover to).
+1. **Producer.** `_taskbar_render_input` calls
+   `GuiContentEngineCache.render_device_resident` (no present, no readback,
+   `finalize_compute_frame_no_readback`, admitted only on a `device-retained`,
+   `no_readback` receipt on the executor's device).
+2. **Pixel-free frame.** The window's `WmContentFrame` has no pixels,
+   `engine2d_status == "device_resident"`, and the producer's frame token
+   where a pixel frame carries its checksum
+   (`wm_gui_content_frame_device_resident`). It is admitted only through
+   `wm_content_frame_device_resident_valid`, by the Draw IR composition
+   builder and by `shared_wm_top_device_content_frame_index`. Every pixel
+   consumer still requires pixels and a matching checksum.
+3. **Consumer.** The image command resolves to
+   `engine2d_resolved_draw_ir_device_image(uri, w, h, layer)` and the executor
+   composites the layer with `draw_ir_composite_device_milli`, clipped as the
+   pixel path crops. A GUI frame starts with an opaque surface fill, so
+   SRC_OVER equals the pixel path's replace.
+4. **Fail closed.** A producer decline, a device mismatch or a superseded
+   frame keeps `render_selected`. An executor that cannot draw a device image
+   reports `image-device-layer`, the frame is rejected, the compatibility
+   renderer draws it from pixels, and the hop is stopped for that compositor
+   (`gui_content_device_hop_off`, logged once). Only a concrete `vulkan`
+   selection is admitted; `cuda_vulkan` declines.
 
-Still open, unchanged from "Why it is not wired": the compositor branch in
-`host_compositor_core.spl` (pixel-free `WmContentFrame` admission and the
-device-layer arm of the window executor). It runs only with a window
-swapchain, which this host cannot create (todo row 518).
+Still open: the window swapchain executor (`window_present_enabled()`) keeps
+the pixel path. Its resource snapshot (`SimpleOsHostGpuImageResource`) is
+built from pixels and it cannot run on this host (todo row 518).
 
 Evidence: `test/05_perf/gui/gui_content_ondevice_present_hop_spec.spl`;
 numbers in `doc/10_metrics/ui/gpu_offload/ondevice_present_handover_2026-12-01.md`.

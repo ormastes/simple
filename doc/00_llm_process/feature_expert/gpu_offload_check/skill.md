@@ -775,24 +775,32 @@ seed. Rules that follow:
 
 ## On-device present hop for GUI content (2026-12-03)
 
-`GuiContentEngineCache.render_device_resident` + `composite_device_frame`
-hand a GUI content window to a same-device Vulkan consumer with no pixels
-(R8; `doc/03_plan/ui/gpu_offload/ondevice_present_path_2026-12-01.md`). Traps
-met while wiring it:
+With a Vulkan `Engine2dCompositorBackend` (offscreen, CPU presenter),
+`HostCompositor.render_frame_engine2d` leaves each GUI window on its retained
+engine and the Draw IR executor composites the device layer: one readback per
+frame (the desktop) instead of one more per window (R8;
+`doc/03_plan/ui/gpu_offload/ondevice_present_path_2026-12-01.md`). Traps met
+while wiring it:
 
 - **Vulkan `present()` is a readback** (host-cache refresh) that
   `vulkan_readback_count()` does not count. Assert a device-only hop with both
-  `vulkan_readback_count()` and `vulkan_host_mirror_refresh_count()` at rest,
-  and include a control that moves them.
+  `vulkan_readback_count()` and `vulkan_host_mirror_refresh_count()`, against
+  a control host with `gui_content_device_hop_off` set.
 - The public composition owner entry always presents and reads back; the
-  device hop uses
+  producer uses
   `engine2d_draw_ir_adv_composition_owner_device_resident_with_images`.
+- A device-resident `WmContentFrame` has no pixels and its `checksum` is a
+  frame token. Only `wm_content_frame_device_resident_valid` admits it; do not
+  relax `shared_wm_content_frame_for_window`, which also feeds pixel blits.
+- WM content batches are embeddings, so the image command runs on a pooled
+  offscreen engine, not the desktop engine. A device image is declared opaque
+  by its producer; a translucent producer must not use it (SRC_OVER would
+  differ from the pixel path's replace).
 - `read_pixels_with_source()` hands the host mirror to the caller, so the next
-  frame allocates a new one. Do not measure array capacity across a hop that
-  is interleaved with proof readbacks; measure a readback-free churn.
-- Re-creating a content engine (resize) grows array capacity by about 59 MB
-  on the pixel path too
+  frame allocates a new one. Measure array capacity on a readback-free churn.
+- This compositor lane grows about 2.3 MB of array capacity and about 11 MB of
+  RSS per frame on the pixel hop and on the device hop alike (see
+  `doc/08_tracking/bug/host_compositor_draw_ir_frame_residue_2026-12-03.md`);
+  re-creating a content engine grows about 59 MB
   (`doc/08_tracking/bug/gui_content_engine_recreate_array_capacity_growth_2026-12-03.md`).
-  Steady frames grow 316 KB on either hop.
-- The compositor's `window_present_enabled()` branch is not switched over; it
-  cannot run without a window swapchain (todo row 518).
+- The window swapchain executor is not switched over (todo row 518).
