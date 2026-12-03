@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 4 | 4 | 0 | 0 |
+| 5 | 5 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -24,7 +24,7 @@ Linux filesystem qualification is pending an admitted runtime. This scenario inv
 | Design | doc/05_design/infra/package_git_update_transaction_v1.md |
 | Research | N/A |
 | Source | `test/01_unit/app/pkg/git_update_transaction_spec.spl` |
-| Updated | 2026-12-02 |
+| Updated | 2026-12-03 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Overview
@@ -98,9 +98,37 @@ expect(_git_update_decode_journal(bytes).is_err()).to_be(true)
 
 ### Git workspace update interrupted on disk
 
+#### requires exact real workspace and package directory spelling before synchronization
+
+- Prepare an isolated real workspace and package directory
+- Accept the exact physical workspace and refuse alternate path spelling
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 10 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Prepare an isolated real workspace and package directory")
+val raw = secure_temp_dir("/tmp", ".simple-git-sync-fixture-").unwrap()
+val project = file_canonicalize(raw) ?? ""
+expect(project == "").to_be(false)
+expect(dir_create_all(project + "/packages")).to_be(true)
+step("Accept the exact physical workspace and refuse alternate path spelling")
+expect(_git_update_require_sync(project).is_ok()).to_be(true)
+expect(_git_update_require_sync(project + "/").is_err()).to_be(true)
+expect(_git_update_require_sync(project + "/.").is_err()).to_be(true)
+expect(path_entry_present(project + "/" + GIT_UPDATE_JOURNAL).unwrap()).to_be(false)
+```
+
+</details>
+
 #### restores old or committed views against real Git clones without rewriting lock bytes
 
 - Create real Git clones for interrupted workspace recovery
+- Refuse alternate workspace spelling and retain both view and journal before recovery
 - Recover an interrupted view using the exact old lock or committed new lock
 - Refuse conflicting witness bytes and preserve the physical journal
 
@@ -108,11 +136,12 @@ expect(_git_update_decode_journal(bytes).is_err()).to_be(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 6 lines folded for reproduction.
+Runnable source: 7 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 step("Create real Git clones for interrupted workspace recovery")
+step("Refuse alternate workspace spelling and retain both view and journal before recovery")
 step("Recover an interrupted view using the exact old lock or committed new lock")
 step("Refuse conflicting witness bytes and preserve the physical journal")
 match _txn_exercise_interrupted_swap():
@@ -148,8 +177,8 @@ match _txn_exercise_recovery_noop_and_malformed():
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 4 |
-| Active scenarios | 4 |
+| Total scenarios | 5 |
+| Active scenarios | 5 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
