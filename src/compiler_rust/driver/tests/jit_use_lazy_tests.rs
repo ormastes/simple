@@ -183,3 +183,36 @@ fn jit_deferred_lazy_alias_source_and_sibling_names_are_loaded() {
     assert_eq!(run_jit(&sibling), Ok(116), "another module calling an unlisted sibling");
     assert_eq!(run_jit(&own), Ok(3), "the importer calling the aliased source name");
 }
+
+/// The foreign impl sits behind a comma import (`use a.X, b.Y`) of the lazy
+/// module, or in a package sibling that the eager load of a lazy
+/// `__init__.spl` pulls in. Both must still be loaded.
+#[test]
+fn jit_lazy_foreign_impl_behind_comma_import_or_package_sibling_is_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "pt.spl", PT);
+    write(
+        dir.path(),
+        "pt_impl.spl",
+        &format!("use pt.{{Pt}}\n\n{PT_DBL_IMPL}\npub fn impl_marker() -> i64:\n    0\n"),
+    );
+    write(dir.path(), "pt_multi.spl", "use pt.Pt, pt_impl.impl_marker\n\npub fn multi_marker() -> i64:\n    0\n");
+    fs::create_dir(dir.path().join("pk")).unwrap();
+    write(dir.path(), "pk/__init__.spl", "pub fn pk_base() -> i64:\n    0\n");
+    write(dir.path(), "pk/pt.spl", PT);
+    write(
+        dir.path(),
+        "pk/side.spl",
+        &format!("use pt.{{Pt}}\n\n{PT_DBL_IMPL}\npub fn pk_marker() -> i64:\n    0\n"),
+    );
+    let main = "\n\nfn main() -> i64:\n    pt_make(4).dbl()\n";
+    let entry = |name: &str, head: &str| write(dir.path(), name, &format!("{head}{main}"));
+    let multi_eager = entry("multi_eager.spl", "use pt.{pt_make}\nuse pt_multi.{multi_marker}");
+    let multi_lazy = entry("multi_lazy.spl", "use pt.{pt_make}\nuse lazy pt_multi.{multi_marker}");
+    let pkg_eager = entry("pkg_eager.spl", "use pk.pt.{pt_make}\nuse pk.{pk_marker}");
+    let pkg_lazy = entry("pkg_lazy.spl", "use pk.pt.{pt_make}\nuse lazy pk.{pk_marker}");
+    assert_eq!(run_jit(&multi_eager), Ok(8), "the eager closure follows a comma import");
+    assert_eq!(run_jit(&multi_lazy), Ok(8), "a foreign impl behind a comma import is loaded");
+    assert_eq!(run_jit(&pkg_eager), Ok(8), "the eager closure takes the package sibling");
+    assert_eq!(run_jit(&pkg_lazy), Ok(8), "a foreign impl in a lazy package's sibling is loaded");
+}

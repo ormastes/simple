@@ -2173,10 +2173,11 @@ thread_local! {
     /// survive flattening, so the JIT lane can only see it here). A glob adds
     /// none; the JIT lane never defers one.
     static DEFERRED_LAZY_NAMES: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    /// JIT lane: the resolved target of every `use lazy` left unloaded. After
-    /// the load, the part of each target's tree the closure lacks is scanned
-    /// for its top-level names and for items with an effect no name shows.
-    static DEFERRED_LAZY_TARGETS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    /// JIT lane: the files the eager load of every `use lazy` left unloaded
+    /// would read (`None` for one the scan cannot follow). After the load,
+    /// the part of their trees the closure lacks is scanned for its top-level
+    /// names and for items with an effect no name shows.
+    static DEFERRED_LAZY_TARGETS: RefCell<Vec<Option<PathBuf>>> = const { RefCell::new(Vec::new()) };
     /// JIT lane: modules the current deferring load parsed.
     static DEFERRED_PASS_PARSES: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
     /// Set during `load_module_with_imports_reusing_parses`: these modules
@@ -2377,38 +2378,69 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
         return None;
     }
     let dir = path.parent().unwrap_or(Path::new("."));
-    let mut imports = Vec::new();
+    let mut use_stmts = Vec::new();
     for item in simple_parser::Parser::new(&use_src).parse().ok()?.items {
-        let use_stmt = match item {
-            Node::UseStmt(use_stmt) => use_stmt,
-            Node::ExportUseStmt(export_use) if !export_use.path.segments.is_empty() => UseStmt {
+        match item {
+            Node::UseStmt(use_stmt) => use_stmts.push(use_stmt),
+            Node::ExportUseStmt(export_use) if !export_use.path.segments.is_empty() => use_stmts.push(UseStmt {
                 span: export_use.span,
                 path: export_use.path,
                 target: export_use.target,
                 is_type_only: false,
                 is_lazy: false,
                 attributes: export_use.attributes,
-            },
-            Node::CommonUseStmt(common_use) => UseStmt {
+            }),
+            Node::CommonUseStmt(common_use) => use_stmts.push(UseStmt {
                 span: common_use.span,
                 path: common_use.path,
                 target: common_use.target,
                 is_type_only: false,
                 is_lazy: false,
                 attributes: vec![],
-            },
-            _ => continue,
-        };
-        let Some(resolved) = resolve_use_to_path(&use_stmt, dir) else {
-            continue;
-        };
-        if resolved.file_name().is_some_and(|name| name == "__init__.spl") {
-            imports.extend(sibling_package_module_path(&resolved));
-            imports.extend(collect_matching_package_sibling_paths(&resolved, &use_stmt).ok()?);
+            }),
+            // `use a.B, c.D`, as the eager loader expands it.
+            Node::MultiUse(multi_use) => {
+                use_stmts.extend(multi_use.imports.into_iter().map(|(path, target)| UseStmt {
+                    span: multi_use.span,
+                    path,
+                    target,
+                    is_type_only: multi_use.is_type_only,
+                    is_lazy: false,
+                    attributes: multi_use.attributes.clone(),
+                }))
+            }
+            _ => {}
         }
-        imports.push(resolved);
+    }
+    let mut imports = Vec::new();
+    for use_stmt in &use_stmts {
+        imports.extend(lazy_use_target_files(use_stmt, dir)?);
     }
     Some((names, imports))
+}
+
+/// The files the eager load of `use_stmt` (in a module under `dir`) reads:
+/// its resolved target and, for a package `__init__.spl`, the package module
+/// and the siblings that may define a requested name
+/// (`load_matching_package_siblings`). Empty when it does not resolve (the
+/// eager load skips it too). `None` when the scan cannot follow it without a
+/// side effect or at all: a deprecated `std.ffi` path, whose resolution
+/// prints and may exit, or an unlistable package directory.
+fn lazy_use_target_files(use_stmt: &UseStmt, dir: &Path) -> Option<Vec<PathBuf>> {
+    let mut segments = use_stmt.path.segments.iter().filter(|s| !matches!(s.as_str(), "crate" | "self" | "."));
+    if segments.next().is_some_and(|s| s == "std") && segments.next().is_some_and(|s| s == "ffi") {
+        return None;
+    }
+    let Some(resolved) = resolve_use_to_path(use_stmt, dir) else {
+        return Some(Vec::new());
+    };
+    let mut files = Vec::new();
+    if resolved.file_name().is_some_and(|name| name == "__init__.spl") {
+        files.extend(sibling_package_module_path(&resolved));
+        files.extend(collect_matching_package_sibling_paths(&resolved, use_stmt).ok()?);
+    }
+    files.push(resolved);
+    Some(files)
 }
 
 /// Net `(`/`[`/`{` nesting a line opens.
@@ -2465,7 +2497,7 @@ fn load_deferring_lazy(
     visited: &mut HashSet<PathBuf>,
     only_unnamed: bool,
 ) -> Result<DeferredLazyLoad, CompileError> {
-    struct Restore(bool, bool, HashSet<String>, Vec<PathBuf>, HashSet<PathBuf>);
+    struct Restore(bool, bool, HashSet<String>, Vec<Option<PathBuf>>, HashSet<PathBuf>);
     impl Drop for Restore {
         fn drop(&mut self) {
             DEFER_LAZY_IMPORTS.with(|flag| flag.set(self.0));
@@ -2484,11 +2516,15 @@ fn load_deferring_lazy(
     );
     let module = load_module_with_imports(path, visited)?;
     let targets = DEFERRED_LAZY_TARGETS.with(|log| std::mem::take(&mut *log.borrow_mut()));
-    let deferred_names = scan_deferred_lazy_trees(&targets, visited).map(|tree_names| {
-        let mut names = DEFERRED_LAZY_NAMES.with(|log| std::mem::take(&mut *log.borrow_mut()));
-        names.extend(tree_names);
-        names
-    });
+    let deferred_names = targets
+        .into_iter()
+        .collect::<Option<Vec<PathBuf>>>()
+        .and_then(|targets| scan_deferred_lazy_trees(&targets, visited))
+        .map(|tree_names| {
+            let mut names = DEFERRED_LAZY_NAMES.with(|log| std::mem::take(&mut *log.borrow_mut()));
+            names.extend(tree_names);
+            names
+        });
     Ok(DeferredLazyLoad {
         module,
         deferred_names,
@@ -3614,9 +3650,12 @@ fn load_module_with_imports_internal(
                     if let Some(names) = lazy_binding_names(use_stmt) {
                         DEFERRED_LAZY_NAMES.with(|log| log.borrow_mut().extend(names.into_iter().map(str::to_string)));
                     }
-                    if let Some(target) = resolve_use_to_path(use_stmt, path.parent().unwrap_or(Path::new("."))) {
-                        DEFERRED_LAZY_TARGETS.with(|log| log.borrow_mut().push(target));
-                    }
+                    // `None`: a target the scan cannot follow (it reloads eagerly).
+                    let files = lazy_use_target_files(use_stmt, path.parent().unwrap_or(Path::new(".")));
+                    DEFERRED_LAZY_TARGETS.with(|log| match files {
+                        Some(files) => log.borrow_mut().extend(files.into_iter().map(Some)),
+                        None => log.borrow_mut().push(None),
+                    });
                 }
                 items.push(item);
                 continue;
@@ -4299,6 +4338,44 @@ mod tests {
         fs::write(&plain, "fn main() -> i64:\n    0\n").unwrap();
         let again = load_module_with_imports_deferring_unnamed_lazy(&plain, &mut HashSet::new()).unwrap();
         assert!(again.deferred_names.is_some_and(|names| names.is_empty()), "each load starts from an empty log");
+    }
+
+    /// The JIT `use lazy` tree scan: each form with an effect no name shows,
+    /// or that the scan cannot read, makes it answer `None` (load eagerly);
+    /// declarations alone yield their names. Text only, no side effects.
+    #[test]
+    fn lazy_tree_scan_flags_unnamed_effects() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("a.spl"), "pub fn a_fn() -> i64:\n    1\n").unwrap();
+        fs::write(temp.path().join("b.spl"), "pub fn b_fn() -> i64:\n    2\n").unwrap();
+        let scan = |name: &str, src: &str| {
+            let file = temp.path().join(name);
+            fs::write(&file, src).unwrap();
+            scan_lazy_tree_file(&file)
+        };
+        let decls = "\"\"\"doc\"\"\"\n@inline\npub fn f() -> i64:\n    g(1)\nstruct Pt:\n    x: i64\nimpl Pt:\n    fn dbl(self) -> i64:\n        self.x * 2\nimpl Show for Pt:\n    fn show(self) -> text:\n        \"p\"\nval LIMIT = 5\nval TABLE = [\n    1,\n]\nexport f\n";
+        let (names, imports) = scan("decls.spl", decls).expect("declarations only");
+        assert_eq!(names, ["f", "Pt", "LIMIT", "TABLE"]);
+        assert!(imports.is_empty());
+        for (label, src) in [
+            ("foreign impl", "impl Pt:\n    fn dbl(self) -> i64:\n        self.x * 2\n"),
+            ("foreign trait impl", "trait Show:\n    fn show(self) -> text\nimpl Show for Pt:\n    fn show(self) -> text:\n        \"p\"\n"),
+            ("foreign extend", "extend Pt:\n    fn dbl(self) -> i64:\n        self.x * 2\n"),
+            ("top-level statement", "print \"loaded\"\n"),
+            ("calling initializer", "val REG = register_all()\n"),
+            ("calling initializer continuation", "val REG = [\n    register_all(),\n]\n"),
+            ("literal fn", "literal fn _km(s: text) -> i64:\n    0\n"),
+            ("unparsable use", "use a.{a_fn,\n"),
+            ("deprecated std.ffi", "use std.ffi.libc.{puts}\n"),
+        ] {
+            assert!(scan(&format!("{}.spl", label.replace(' ', "_")), src).is_none(), "{label}");
+        }
+        assert!(scan_lazy_tree_file(&temp.path().join("missing.spl")).is_none(), "unreadable file");
+
+        let (_, imports) = scan("multi.spl", "use a.a_fn, b.b_fn\n").expect("comma import");
+        let mut imported: Vec<_> = imports.iter().filter_map(|p| p.file_name()?.to_str()).collect();
+        imported.sort();
+        assert_eq!(imported, ["a.spl", "b.spl"], "both halves of `use a.X, b.Y` are followed");
     }
 
     /// The JIT lane's eager reload after a deferring pass reuses that pass's
