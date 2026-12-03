@@ -1,0 +1,150 @@
+# Regression spec for hosted internal ELF linker fixes:
+# 1. eh_frame_gc preserves obj.raw's backing layout (RT_CORE_ARRAY_FLAG_BYTES vs
+#    generic [u8]) so compact.extend(obj.raw[...]) and raw.extend(compact) do
+#    not silently drop bytes under native rt_array_extend_i64 (index=4 len=4 panic),
+#    and does not mutate the caller's obj.raw buffer in place.
+# 2. Hosted Linux internal ELF link includes crt.crtbegin and crt.crtend
+#    alongside crt1/crti/crtn so C runtime objects referencing __dso_handle link.
+#
+# @cover src/compiler/70.backend/linker/elf/eh_frame_gc.spl
+# @cover src/compiler/70.backend/linker/_LinkerWrapper/native_linking.spl
+
+use compiler.backend.linker.elf.eh_frame_gc.{elf_gc_eh_frames}
+use compiler.backend.linker.elf_parser.{
+    ElfObject, ElfSymbol, ElfRelocation, ElfStringTable
+}
+use compiler.backend.linker.elf_inspect.{ElfHeader, ElfSectionHeader}
+use compiler.backend.linker.sym_resolver.{sym_resolve_objects, sym_resolve_objects_with_policy}
+use std.io_runtime.{file_read, file_write_bytes, file_read_bytes, file_delete, getpid}
+
+fn _put_u32_le(buf: [u8], at: i64, value: i64) -> [u8]:
+    var out = buf
+    out[at] = (value & 0xff) as u8
+    out[at + 1] = ((value >> 8) & 0xff) as u8
+    out[at + 2] = ((value >> 16) & 0xff) as u8
+    out[at + 3] = ((value >> 24) & 0xff) as u8
+    out
+
+fn _get_u32_le(buf: [u8], at: i64) -> i64:
+    (buf[at] as i64) | ((buf[at + 1] as i64) << 8) |
+        ((buf[at + 2] as i64) << 16) | ((buf[at + 3] as i64) << 24)
+
+fn _build_aarch64_eh_object(raw_bytes: [u8]) -> ElfObject:
+    # Sections:
+    #   [0] null
+    #   [1] .text.dead (sh_name=1)
+    #   [2] .text.live (sh_name=12)
+    #   [3] .eh_frame  (sh_name=23, file offset 0x40, size 56:
+    #                   CIE  at 0  len=12 (total 16), id=0
+    #                   FDE1 at 16 len=12 (total 16), cie_ptr=20 (dead, pc_begin reloc at +8 = 24)
+    #                   FDE2 at 32 len=16 (total 20), cie_ptr=36 (live, pc_begin reloc at +8 = 40)
+    #                   zero at 52 len=4)
+    var shstr: [u8] = [0u8]
+    for name in [".text.dead", ".text.live", ".eh_frame"]:
+        for ch in name.bytes():
+            shstr = shstr.push(ch as u8)
+        shstr = shstr.push(0u8)
+    val empty = ElfStringTable(data: [], offset: 0)
+    ElfObject(
+        header: ElfHeader(e_type: 1, e_machine: 183, e_entry: 0, e_phoff: 0,
+            e_shoff: 0, e_shnum: 4, e_shstrndx: 0),
+        sections: [
+            ElfSectionHeader(sh_name: 0, sh_type: 0, sh_flags: 0, sh_addr: 0, sh_size: 0, sh_info: 0),
+            ElfSectionHeader(sh_name: 1, sh_type: 1, sh_flags: 6, sh_addr: 0x10, sh_size: 4, sh_info: 0),
+            ElfSectionHeader(sh_name: 12, sh_type: 1, sh_flags: 6, sh_addr: 0x20, sh_size: 4, sh_info: 0),
+            ElfSectionHeader(sh_name: 23, sh_type: 1, sh_flags: 2, sh_addr: 0x40, sh_size: 56, sh_info: 0)
+        ],
+        symbols: [
+            ElfSymbol(st_name: 0, st_info: 0, st_other: 0, st_shndx: 0, st_value: 0, st_size: 0, name: ""),
+            ElfSymbol(st_name: 0, st_info: 18, st_other: 0, st_shndx: 1, st_value: 0, st_size: 4, name: "dead_fn"),
+            ElfSymbol(st_name: 0, st_info: 18, st_other: 0, st_shndx: 2, st_value: 0, st_size: 4, name: "live_fn")
+        ],
+        relocations: [
+            # R_AARCH64_PREL32 (261) on FDE1 pc_begin -> sym 1 (dead_fn)
+            ElfRelocation(r_offset: 24, r_info: (1 << 32) | 261, r_addend: 0, section_idx: 0, target_section_idx: 3),
+            # R_AARCH64_PREL32 (261) on FDE2 pc_begin -> sym 2 (live_fn)
+            ElfRelocation(r_offset: 40, r_info: (2 << 32) | 261, r_addend: 0, section_idx: 0, target_section_idx: 3)
+        ],
+        strtab: empty,
+        shstrtab: ElfStringTable(data: shstr, offset: 0),
+        raw: raw_bytes
+    )
+
+fn _make_eh_raw_bytes() -> [u8]:
+    var raw: [u8] = []
+    while raw.len() < 0x80:
+        raw = raw.push(0u8)
+    # CIE at 0x40 + 0: length=12, id=0, payload tag 0xaa at +8
+    raw = _put_u32_le(raw, 0x40, 12)
+    raw = _put_u32_le(raw, 0x44, 0)
+    raw[0x48] = 0xaau8
+    # Dead FDE at 0x40 + 16: length=12, cie_ptr=20, payload tag 0xbb at +8
+    raw = _put_u32_le(raw, 0x50, 12)
+    raw = _put_u32_le(raw, 0x54, 20)
+    raw[0x58] = 0xbbu8
+    # Live FDE at 0x40 + 32: length=16, cie_ptr=36 (points back to CIE at 0), payload tag 0xcc at +12
+    raw = _put_u32_le(raw, 0x60, 16)
+    raw = _put_u32_le(raw, 0x64, 36)
+    raw[0x6c] = 0xccu8
+    # Zero terminator at 0x40 + 52
+    raw = _put_u32_le(raw, 0x74, 0)
+    raw
+
+describe "eh_frame_gc packed-bytes layout and Linux internal CRT prologue":
+    it "compacts .eh_frame from file-read packed bytes without losing records or mutating input raw":
+        val tmp_path = "/tmp/simple_eh_frame_gc_test_{getpid()}.bin"
+        val initial_raw = _make_eh_raw_bytes()
+        val initial_len = initial_raw.len()
+        expect(file_write_bytes(tmp_path, initial_raw)).to_equal(true)
+        val packed_raw = file_read_bytes(tmp_path)
+        val _del = file_delete(tmp_path)
+        expect(packed_raw.len()).to_equal(initial_len)
+
+        val obj = _build_aarch64_eh_object(packed_raw)
+        val res = sym_resolve_objects([obj])
+        # Mark .text.live (2) and .eh_frame (3) live; .text.dead (1) dead.
+        val live: [[bool]] = [[false, false, true, true]]
+        val out_objs = elf_gc_eh_frames([obj], live, res)
+        expect(out_objs.len()).to_equal(1)
+
+        val out_obj = out_objs[0]
+        # Original packed_raw must remain untouched (no in-place aliasing mutation).
+        expect(packed_raw.len()).to_equal(initial_len)
+        # Compacted .eh_frame = CIE(16) + Live FDE(20) + zero terminator(4) = 40 bytes.
+        val eh_sec = out_obj.sections[3]
+        expect(eh_sec.sh_size).to_equal(40)
+        val base = eh_sec.sh_addr
+        expect(_get_u32_le(out_obj.raw, base)).to_equal(12)
+        expect(_get_u32_le(out_obj.raw, base + 4)).to_equal(0)
+        expect(out_obj.raw[base + 8] as i64).to_equal(0xaa)
+        # Live FDE moved from offset 32 to offset 16; cie_ptr patched from 36 to 20 (field=20 - cie=0).
+        expect(_get_u32_le(out_obj.raw, base + 16)).to_equal(16)
+        expect(_get_u32_le(out_obj.raw, base + 20)).to_equal(20)
+        expect(out_obj.raw[base + 28] as i64).to_equal(0xcc)
+        expect(_get_u32_le(out_obj.raw, base + 36)).to_equal(0)
+        # Only the live FDE relocation survives, shifted from 40 -> 24 (16 + 8).
+        expect(out_obj.relocations.len()).to_equal(1)
+        expect(out_obj.relocations[0].r_offset).to_equal(24)
+
+    it "includes crtbegin and crtend in hosted Linux internal ELF link prologue/epilogue":
+        val src = file_read("src/compiler/70.backend/linker/_LinkerWrapper/native_linking.spl")
+        val fn_pos = src.index_of("fn _internal_link_native_with_operations_impl(") ?? -1
+        expect(fn_pos).to_be_greater_than(-1)
+        val begin_pos = src.index_of("before.push(crt.crtbegin)", fn_pos) ?? -1
+        val end_pos = src.index_of("after.push(crt.crtend)", fn_pos) ?? -1
+        val crtn_pos = src.index_of("after.push(crt.crtn)", fn_pos) ?? -1
+        expect(begin_pos).to_be_greater_than(fn_pos)
+        expect(end_pos).to_be_greater_than(begin_pos)
+        expect(crtn_pos).to_be_greater_than(end_pos)
+
+    it "honors allow_multiple_definitions policy with first-definition-wins while staying strict by default":
+        val raw = _make_eh_raw_bytes()
+        val obj0 = _build_aarch64_eh_object(raw)
+        val obj1 = _build_aarch64_eh_object(raw)
+
+        val strict_res = sym_resolve_objects([obj0, obj1])
+        expect(strict_res.errors.len()).to_be_greater_than(0)
+
+        val muldef_res = sym_resolve_objects_with_policy([obj0, obj1], true)
+        expect(muldef_res.errors.len()).to_equal(0)
+        expect(muldef_res.defined["live_fn"].obj_idx).to_equal(0)
