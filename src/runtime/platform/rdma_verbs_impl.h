@@ -382,6 +382,7 @@ int64_t spl_rdma_alloc_pd(int64_t dev_index) {
     struct spl_ibv_pd* hw_pd = NULL;
     bool is_hw = false;
 
+    // TODO: [rdma][P2] rdma-hw: hardware PD path (ibv_open_device/ibv_alloc_pd) is unverified without an HCA (devs>0); see test/03_system/os/rdma_hardware_acceptance_spec.spl
     if (dev_index >= 0 && g_rdma_dl.get_device_list && g_rdma_dl.open_device &&
         g_rdma_dl.alloc_pd) {
         int num = 0;
@@ -636,6 +637,7 @@ int64_t spl_rdma_create_qp(int64_t pd_handle, int64_t send_cq, int64_t recv_cq, 
         attr.cap.max_recv_wr     = (uint32_t)max_wr;
         attr.cap.max_send_sge    = 1;
         attr.cap.max_recv_sge    = 1;
+        // TODO: [rdma][P2] rdma-hw: ibv_create_qp is never moved RESET->INIT->RTR->RTS (no modify_qp); verify on a real HCA; see test/03_system/os/rdma_hardware_acceptance_spec.spl
         struct spl_ibv_qp* hw_qp = g_rdma_dl.create_qp(p->pd, &attr);
         if (!hw_qp) {
             RDMA_UNLOCK();
@@ -727,6 +729,7 @@ int64_t spl_rdma_post_recv(int64_t qp_handle, int64_t wr_id,
             .num_sge = 1
         };
         spl_ibv_recv_wr* bad = NULL;
+        // TODO: [rdma][P2] rdma-hw: hardware post_recv path unverified without an HCA; see test/03_system/os/rdma_hardware_acceptance_spec.spl
         int rc = p->ctx->ops.post_recv(qp->hw_qp, &wr, &bad);
         RDMA_UNLOCK();
         return (rc == 0) ? 0 : -(int64_t)(rc > 0 ? rc : -rc);
@@ -782,6 +785,7 @@ int64_t spl_rdma_post_send(int64_t qp_handle, int64_t wr_id,
         wr.opcode     = 2; /* IBV_WR_SEND */
         wr.send_flags = 2; /* IBV_SEND_SIGNALED */
         spl_ibv_send_wr* bad = NULL;
+        // TODO: [rdma][P2] rdma-hw: only IBV_WR_SEND is posted; add RDMA_WRITE/READ opcodes and measure latency on a real HCA; see test/03_system/os/rdma_hardware_acceptance_spec.spl
         int rc = p->ctx->ops.post_send(qp->hw_qp, &wr, &bad);
         RDMA_UNLOCK();
         return (rc == 0) ? 0 : -(int64_t)(rc > 0 ? rc : -rc);
