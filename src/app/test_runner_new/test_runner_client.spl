@@ -7,7 +7,7 @@ use app.io.cli_ops.{cli_current_exe_path}
 use app.test_runner_new.client_arg_shape.{client_flag_consumes_value, client_select_tagged, client_dropped_execution_flags}
 use app.test_runner_new.binary_override.{has_binary_override, binary_override_names}
 use app.test_runner_new.timeout_budget.{client_default_timeout_secs, resolve_timeout_secs, timeout_value_is_well_formed}
-use app.test_runner_new.daemon_backlog.{daemon_backlog_bypass, count_pending_requests, daemon_claim_wait_expired, daemon_platform_bypass}
+use app.test_runner_new.daemon_backlog.{daemon_backlog_bypass, count_pending_requests, daemon_platform_bypass, daemon_await_response, DAEMON_WAIT_RESPONSE, DAEMON_WAIT_WITHDRAWN, DAEMON_WAIT_DAEMON_DIED}
 use app.test_runner_new.no_examples_gate.{no_examples_is_silent_green, no_examples_exit_code}
 use std.test_runner.test_runner_args.{parse_test_args, test_args_validation_error, resolve_parallel_execution_options}
 use std.test_runner.test_runner_files.{partition_serial_test_files}
@@ -22,7 +22,7 @@ use std.test_runner.test_runner_types.{TEST_OUTPUT_CAPTURE_BYTES, TestRunOutcome
 use std.test_runner.test_runner_modes.{run_spl_doctest_mode}
 use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args}
 use app.test_runner_new.sdn_wrapper.{run_test_sdn_wrapper}
-use app.test_daemon.light_protocol.{ensure_daemon_at, LIGHT_REQUEST_RESPONSE_GRACE_MS, LIGHT_REQUEST_ENVIRONMENT_REROUTE_RESULT, light_response_client_result, light_request_encode_v2, light_request_expiry_micros, light_request_timeout_ms_from_seconds, timeout_verdict_line, early_death_verdict_line, bounded_run_classification, has_verdict_line, exit_code_reason}
+use app.test_daemon.light_protocol.{ensure_daemon_at, LIGHT_REQUEST_RESPONSE_GRACE_MS, LIGHT_REQUEST_ENVIRONMENT_REROUTE_RESULT, light_response_client_result, light_request_encode_v2, light_request_expiry_micros, light_request_timeout_ms_from_seconds, timeout_verdict_line, early_death_verdict_line, daemon_died_verdict_line, light_request_inflight_path, bounded_run_classification, has_verdict_line, exit_code_reason}
 use app.test_daemon.environment_identity.{TestDaemonEnvironmentIdentityV1, test_daemon_environment_identity_v1, test_daemon_environment_can_reuse_v1}
 
 use std.io_runtime.{dir_create_all}
@@ -33,7 +33,6 @@ use std.io_runtime.{read_file_text}
 use std.io_runtime.{read_file_text_result}
 use std.io_runtime.{file_write}
 use std.io_runtime.{file_delete}
-use std.io_runtime.{file_rename}
 use std.io_runtime.{getpid}
 use std.io_runtime.{thread_sleep}
 use std.io_runtime.{time_now_unix_micros}
@@ -745,32 +744,26 @@ fn run_one_via_daemon(path: text, timeout_ms: i64, seq: i64,
     val _ = atomic_write_text(LIGHT_WAKE, id)
     val deadline = expiry_micros + (LIGHT_REQUEST_RESPONSE_GRACE_MS * 1000)
     val submitted_micros = time_now_unix_micros()
-    var claimed = false
-    while time_now_unix_micros() < deadline:
-        if file_exists(resp_path):
-            val content = read_file_text(resp_path)
-            file_delete(resp_path)
-            return print_response(path, content)
-        if not claimed:
-            # The worker claims by renaming our `.req` away. Unclaimed after
-            # the claim window means it is busy with another spec; every
-            # further millisecond in the queue is taken from this spec's own
-            # budget. Withdraw (rename our own `.req`) and run directly with
-            # the full budget. Rename is atomic, so exactly one of the
-            # worker's claim and our withdrawal wins.
-            if not file_exists(req_path):
-                claimed = true
-            elif daemon_claim_wait_expired((time_now_unix_micros() - submitted_micros) / 1000):
-                val withdrawn_path = "{req_path}.withdrawn"
-                if file_rename(req_path, withdrawn_path):
-                    file_delete(withdrawn_path)
-                    return LIGHT_DAEMON_WITHDRAWN_RESULT
-                claimed = true
-        # Poll every 10 ms: the response lands only when the served spec
-        # finishes (typically seconds away), so a fine poll costs ~100
-        # in-process file stats per second of runtime and cuts the old
-        # 100 ms loop's up-to-100 ms pickup latency to ~10 ms.
-        thread_sleep(10)
+    val waited = daemon_await_response(req_path, resp_path, deadline,
+        daemon_generation, \p: real_pid_alive(p))
+    if waited == DAEMON_WAIT_RESPONSE:
+        val content = read_file_text(resp_path)
+        file_delete(resp_path)
+        return print_response(path, content)
+    if waited == DAEMON_WAIT_WITHDRAWN:
+        return LIGHT_DAEMON_WITHDRAWN_RESULT
+    if waited == DAEMON_WAIT_DAEMON_DIED:
+        # The daemon claimed the request and then died, so no response will
+        # ever be written. Say so now instead of sleeping out the budget. The
+        # worker has its own process group and may still be running, so the
+        # spec is NOT rerun here; the claim marker is ours to remove, or it
+        # would count as daemon backlog for every later client.
+        val waited_ms = (time_now_unix_micros() - submitted_micros) / 1000
+        file_delete(light_request_inflight_path(req_path))
+        print "ERROR: test daemon died while serving: {path}"
+        print "ERROR: daemon pid {daemon_generation} claimed the request and exited after {waited_ms}ms without a response; the spec's result is unknown. Rerun it."
+        print daemon_died_verdict_line(path, waited_ms, timeout_ms)
+        return 1
     # No response inside the budget + grace. Emit a verdict so the spec reads
     # BROKEN, not UNRUN, and name the lock + the one-line remedy: the most
     # common cause of a whole-corpus version of this message is a stale lock
