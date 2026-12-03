@@ -88,6 +88,7 @@ impl JitCompiler {
         let mut backend = CodegenBackend::with_module(module)?;
         backend.codegen_isa = Some(isa);
         backend.codegen_workers = jit_codegen_workers();
+        backend.jit_runtime_errors = true;
 
         Ok(Self {
             backend,
@@ -143,6 +144,7 @@ impl JitCompiler {
         let mut backend = CodegenBackend::with_module(module)?;
         backend.codegen_isa = Some(isa);
         backend.codegen_workers = jit_codegen_workers();
+        backend.jit_runtime_errors = true;
         backend.sandbox_state_addr = Some(state_addr);
 
         Ok(Self {
