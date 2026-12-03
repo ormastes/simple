@@ -291,8 +291,10 @@ use lazy app.tools.heavy.*          # glob
   - code that `main` can reach names one of those names, or a top-level name
     declared anywhere in the part of the lazy target's import tree the closure
     does not already hold;
-  - that part of the tree (read as text, never parsed) has an `impl`, trait
-    impl or `extend` of a type its module does not declare, a top-level
+  - that part of the tree (read as text, never parsed; comma imports and
+    the package siblings a lazy `__init__.spl` pulls in are followed as the
+    eager load does) has an `impl`, trait impl or `extend` of a type its
+    module does not declare, a `literal fn`, a top-level
     statement, a global initializer that calls a function, a column-0 line the
     scan does not recognise, an unreadable file, or `use` lines that do not
     parse;

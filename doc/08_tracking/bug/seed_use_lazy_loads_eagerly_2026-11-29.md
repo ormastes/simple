@@ -242,11 +242,16 @@ Test: `cfg_use_discovery_tests::nameless_use_lazy_adds_no_closure_edge_but_named
      module's `val` initializer; the interpreter never did).
   2. After the load, the part of each logged target's import tree that the
      closure does not hold is read as text, never parsed
-     (`scan_deferred_lazy_trees`). Its column-0 declared names join the log.
-     An `impl`, trait impl or `extend` of a type its module does not declare,
+     (`scan_deferred_lazy_trees`; comma imports and the package siblings a
+     lazy `__init__.spl` pulls in are followed as the eager load does; a
+     deprecated `std.ffi` path is not resolved, since resolving it prints and
+     may exit). Its column-0 declared names join the log. An `impl`, trait
+     impl or `extend` of a type its module does not declare, a `literal fn`,
      a top-level statement, a global initializer that calls a function, a
-     column-0 line the scan does not recognise, an unreadable file, or `use`
-     lines that do not parse has an effect no name shows (Fable review of
+     column-0 line the scan does not recognise, an unreadable file, `use`
+     lines that do not parse, or a `std.ffi` path has an effect no name shows
+     or cannot be followed; each is pinned by
+     `module_loader::tests::lazy_tree_scan_flags_unnamed_effects` (Fable review of
      #13923: an impl-only module returned `Function 'Pt.dbl' not found`), so
      the closure is reloaded eagerly.
   3. Guard, in the AST prune that already runs
