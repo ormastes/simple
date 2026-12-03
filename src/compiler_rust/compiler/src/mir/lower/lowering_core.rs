@@ -385,6 +385,9 @@ pub struct MirLowerer<'a> {
     pub(super) fresh_obj_pending: std::collections::HashSet<usize>,
     /// Todo 611: result locals of that factory; their lends are re-checked.
     pub(super) fresh_obj_result_locals: std::collections::HashSet<usize>,
+    /// Todo 611: owned fields the summary promises for the factory being
+    /// lowered; each literal result source must have stored them raw.
+    pub(super) fresh_obj_owned: Vec<super::object_borrow::OwnedField>,
     /// Todo 611: unbound class temporaries of the function being lowered
     /// (`object_borrow::compute_temp_object_releases`; empty unless
     /// `block_array_release`).
@@ -562,6 +565,7 @@ impl<'a> MirLowerer<'a> {
             borrowed_obj_params: std::collections::HashSet::new(),
             fresh_obj_pending: std::collections::HashSet::new(),
             fresh_obj_result_locals: std::collections::HashSet::new(),
+            fresh_obj_owned: Vec::new(),
             temp_object_releases: Default::default(),
             temp_object_regs: HashMap::new(),
             fresh_struct_returns: HashMap::new(),
@@ -641,6 +645,7 @@ impl<'a> MirLowerer<'a> {
             borrowed_obj_params: std::collections::HashSet::new(),
             fresh_obj_pending: std::collections::HashSet::new(),
             fresh_obj_result_locals: std::collections::HashSet::new(),
+            fresh_obj_owned: Vec::new(),
             temp_object_releases: Default::default(),
             temp_object_regs: HashMap::new(),
             fresh_struct_returns: HashMap::new(),
@@ -2960,6 +2965,13 @@ impl<'a> MirLowerer<'a> {
                     },
                 );
                 self.borrow_summary.set_fresh_objects(fresh);
+                // Todo 611: the fields each of those factories fills with
+                // fresh values (freed with a released result).
+                let owned =
+                    super::object_borrow::compute_fresh_owned(&hir.functions, registry, &self.borrow_summary, &|ty| {
+                        self.owned_field_class_ok(registry, ty)
+                    });
+                self.borrow_summary.set_fresh_owned(owned);
             }
         }
 
@@ -2999,9 +3011,19 @@ impl<'a> MirLowerer<'a> {
         };
         self.fresh_inner_fields = {
             let this = &self;
-            super::returned_struct_free::compute_fresh_inner_fields(&hir.functions, &this.fresh_struct_returns, &|ty| {
+            let mut inner = super::returned_struct_free::compute_fresh_inner_fields(&hir.functions, &this.fresh_struct_returns, &|ty| {
                 this.copies_as_value_struct(ty)
-            }, &|ty| this.entry_copy_deep_value_fields(ty))
+            }, &|ty| this.entry_copy_deep_value_fields(ty), None);
+            // Wrapped lane: names are disjoint from the plain lane (a function
+            // returns one type), keyed to the payload struct's fields.
+            inner.extend(super::returned_struct_free::compute_fresh_inner_fields(
+                &hir.functions,
+                &this.fresh_wrapped_returns,
+                &|ty| this.copies_as_value_struct(ty),
+                &|ty| this.entry_copy_deep_value_fields(ty),
+                Some(&|ty| this.wrapped_value_struct(ty)),
+            ));
+            inner
         };
 
         let mut dup_def_counters: HashMap<&str, usize> = HashMap::new();
@@ -3282,6 +3304,7 @@ impl<'a> MirLowerer<'a> {
             .map(|params| params.iter().enumerate().filter(|(_, p)| p.is_some()).map(|(i, _)| i).collect())
             .unwrap_or_default();
         self.arm_fresh_object_checks(func)?;
+        self.check_field_keep_summary(func)?;
         // Return scopes are per function body; never inherit a stale one.
         self.lambda_frames.clear();
         self.example_scopes.clear();

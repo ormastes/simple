@@ -522,6 +522,11 @@ pub(crate) fn compute_struct_return_releases(
                     plan.release_locals.insert(l);
                     if is_wrapped {
                         plan.wrapped_locals.insert(l);
+                        if let Some(name) = fresh_call_name(v, wrapped) {
+                            if inner.contains_key(name) && wrapped_mentions_are_scalar_reads(&func.body, l) {
+                                plan.inner_locals.insert(l, name.to_string());
+                            }
+                        }
                     } else if let Some(name) = fresh_call_name(v, fresh) {
                         if inner.contains_key(name) && mentions_are_scalar_field_reads(&func.body, l) {
                             plan.inner_locals.insert(l, name.to_string());
@@ -621,6 +626,7 @@ pub(crate) fn compute_fresh_inner_fields(
     fresh: &HashMap<String, TypeId>,
     value_struct: &dyn Fn(TypeId) -> bool,
     entry_copy_inner: &dyn Fn(TypeId) -> Vec<(usize, TypeId)>,
+    wrapped: Option<&dyn Fn(TypeId) -> Option<WrappedStruct>>,
 ) -> HashMap<String, Vec<(usize, TypeId)>> {
     let mut out: HashMap<String, Vec<(usize, TypeId)>> = HashMap::new();
     let mut rejected: HashSet<String> = HashSet::new();
@@ -631,7 +637,31 @@ pub(crate) fn compute_fresh_inner_fields(
         if rejected.contains(&def.name) {
             continue;
         }
+        // Wrapped lane: `fresh` maps to the `Result`/`Option` type; the leaves
+        // examined are the `Ok(p)`/`Some(p)` payloads (`Err`/`None` leaves are
+        // scalar/nil and carry no inner block), typed as the payload struct.
+        let ret = match wrapped {
+            Some(w) => match w(ret) {
+                Some(shape) => shape.payload,
+                None => continue,
+            },
+            None => ret,
+        };
         let fields = return_leaves(&def.body).and_then(|leaves| {
+            let leaves: Vec<&HirExpr> = if wrapped.is_some() {
+                leaves
+                    .into_iter()
+                    .filter_map(|l| match wrapper_ctor(l) {
+                        Some(("Ok" | "Some", [x])) => Some(x),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                leaves
+            };
+            if leaves.is_empty() {
+                return None;
+            }
             let mut common: Option<Vec<(usize, TypeId)>> = None;
             let leaf_ptrs: HashSet<*const HirExpr> = leaves.iter().map(|l| *l as *const HirExpr).collect();
             for leaf in leaves {
@@ -692,6 +722,71 @@ pub(crate) fn compute_fresh_inner_fields(
         }
     }
     out
+}
+
+/// Wrapped-local counterpart of [`mentions_are_scalar_field_reads`]: every
+/// mention of `l` is a variant test argument or the root of a
+/// `l.unwrap().f1...fn` chain ending in a primitive scalar, so no mention
+/// hands out the payload's inner block.
+pub(super) fn wrapped_mentions_are_scalar_reads(body: &[HirStmt], l: usize) -> bool {
+    fn primitive(ty: TypeId) -> bool {
+        matches!(
+            ty,
+            TypeId::BOOL
+                | TypeId::I8
+                | TypeId::I16
+                | TypeId::I32
+                | TypeId::I64
+                | TypeId::U8
+                | TypeId::U16
+                | TypeId::U32
+                | TypeId::U64
+                | TypeId::F32
+                | TypeId::F64
+        )
+    }
+    fn is_unwrap(e: &HirExpr, l: usize) -> bool {
+        matches!(&e.kind, HirExprKind::BuiltinCall { name, args }
+            if name == "rt_unwrap_or_trap" && args.len() == 1 && matches!(args[0].kind, HirExprKind::Local(i) if i == l))
+    }
+    fn ok(e: &HirExpr, l: usize) -> bool {
+        match &e.kind {
+            HirExprKind::BuiltinCall { name, args }
+                if VARIANT_TESTS.contains(&name.as_str())
+                    && matches!(args.first().map(|a| &a.kind), Some(HirExprKind::Local(i)) if *i == l) =>
+            {
+                args[1..].iter().all(|c| ok(c, l))
+            }
+            HirExprKind::FieldAccess { receiver, .. } => {
+                let mut base: &HirExpr = receiver;
+                while let HirExprKind::FieldAccess { receiver, .. } = &base.kind {
+                    base = receiver;
+                }
+                if is_unwrap(base, l) {
+                    primitive(e.ty)
+                } else {
+                    let mut children = Vec::new();
+                    expr_children(e, &mut children);
+                    children.into_iter().all(|c| ok(c, l))
+                }
+            }
+            HirExprKind::Local(i) if *i == l => false,
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                children.into_iter().all(|c| ok(c, l))
+            }
+        }
+    }
+    let mut all = true;
+    visit_lists(body, &mut |list| {
+        for stmt in list {
+            for e in stmt_direct_exprs(stmt) {
+                all &= ok(e, l);
+            }
+        }
+    });
+    all
 }
 
 /// Every mention of local `l` in `body` is a field chain rooted at `l` whose

@@ -740,3 +740,35 @@ Rules that came out of R5 (PR #13865):
   read is a frame-sized copy.
 - What is left after the frames are released is in
   `doc/08_tracking/bug/host_compositor_draw_ir_frame_residue_2026-12-03.md`.
+
+## Trap: a host cut moves the software denominator, re-take every GPU verdict (2026-12-03)
+
+R6 (`doc/10_metrics/ui/gpu_offload/web_4k_small_page_2026-12-03.md`). Before
+two host cuts vulkan won all three web pages at 3840x2160 (23 of 24 alternated
+rounds); with them the software frame is 20-30 % faster, the vulkan frame is
+not, and only the text page still wins. The web `auto` band was therefore NOT
+raised, although the cap raise was measured green an hour earlier on the same
+seed. Rules that follow:
+
+- Any change to shared host code (text, readback, checksum) invalidates the
+  lane comparison taken before it. Re-run the band evidence on the final
+  tree before touching `auto_lane.spl`.
+- The in-process software oracle moves with the tree, so "0 px" inside one
+  process does not prove "0 px against before". The sweep probe prints a
+  position-sensitive `frame_hash`; compare it across two worktrees pinned to
+  the two shas.
+- Profile before believing an older split. The recorded "text commands
+  3.1-5.3 ms, checksum 28 ms" were both stale; the real cost was one line, an
+  interpolated text used as a dict key (2.9 us per glyph under the seed JIT
+  against 0.15 us for an integer key). Seed-JIT string interpolation in a
+  per-glyph or per-pixel path is always a suspect.
+- The seed JIT pays per loop iteration: eight array reads per iteration
+  summed 921,600 pixels in 725 us against 1,340 us one per iteration.
+  `for p in pixels` was slower still (2,587 us).
+- Vulkan splits a font batch whose quads overlap into overlap-free
+  dispatches, so a probe of "one batch above the 4096-glyph cap" needs glyphs
+  that do not overlap (advance larger than the glyph box), or it never
+  reaches the cap.
+- Under device contention `vkCreateDevice` fails after 5 attempts (todo 801)
+  and a spec with `SIMPLE_GPU_REQUIRED=1` then fails closed on its probe: a
+  rerun is the remedy, not a code change.

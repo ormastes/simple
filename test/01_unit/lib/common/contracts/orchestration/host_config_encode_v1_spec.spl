@@ -1,0 +1,66 @@
+# Canonical HostConfig encoder (todo 484): the exact inverse of the strict
+# decoder in host_config_v1.spl. The enrollment binding pins sha256 of
+# host-config.sdn, so the bytes must be a pure function of the typed value.
+use std.spec.{describe, it, expect, step}
+use std.common.contracts.orchestration.host_config_v1.*
+use std.common.contracts.orchestration.resource_v1.ObjectMetaV1
+use std.nogc_sync_mut.io.file_ops.file_read_regular_no_follow_bounded
+
+fn host_config_encode_fixture_v1() -> HostConfigV1:
+    val labels: Dict<text, text> = {}
+    HostConfigV1(meta: ObjectMetaV1(name: "host", ns: "admin", labels: labels), physical_host_id: "machine",
+        service_scope_id: "user", controller_ref: "controller", enrollment_credential_ref: "enrollment",
+        runtime_class_ref: "podman-rootless", journal_root: "journal", workspace_roots: ["/work"],
+        cpu_ceiling_millis: 2000, memory_ceiling_bytes: 4294967296, exclusive_device_ids: [],
+        maintenance_interval_ms: 100, maximum_journal_events: 10000)
+
+val HOST_CONFIG_CANONICAL_V1 = "{{apiVersion: orchestration.simple/v1alpha1, kind: HostConfig, metadata: {{name: host, namespace: admin}}, spec: {{budget: {{cpu: 2000m, exclusiveDeviceIds: [], memory: \"4294967296\"}}, controllerRef: controller, enrollmentCredentialRef: enrollment, journalRoot: journal, maintenanceIntervalMs: 100, maximumJournalEvents: 10000, physicalHostId: machine, runtimeClassRef: podman-rootless, serviceScopeId: user, workspaceRoots: [/work]}}}}\n"
+
+fn host_config_same_v1(left: HostConfigV1, right: HostConfigV1) -> bool:
+    (left.meta.name == right.meta.name and left.meta.ns == right.meta.ns and left.meta.labels == right.meta.labels and
+        left.physical_host_id == right.physical_host_id and left.service_scope_id == right.service_scope_id and
+        left.controller_ref == right.controller_ref and left.enrollment_credential_ref == right.enrollment_credential_ref and
+        left.runtime_class_ref == right.runtime_class_ref and left.journal_root == right.journal_root and
+        left.workspace_roots == right.workspace_roots and left.cpu_ceiling_millis == right.cpu_ceiling_millis and
+        left.memory_ceiling_bytes == right.memory_ceiling_bytes and left.exclusive_device_ids == right.exclusive_device_ids and
+        left.maintenance_interval_ms == right.maintenance_interval_ms and left.maximum_journal_events == right.maximum_journal_events)
+
+describe "HostConfig canonical encoder":
+    it "emits the exact canonical bytes for a typed HostConfig":
+        expect(encode_host_config_v1(host_config_encode_fixture_v1()).unwrap()).to_equal(HOST_CONFIG_CANONICAL_V1)
+
+    it "round-trips through the strict decoder and is a fixed point":
+        val config = host_config_encode_fixture_v1()
+        val bytes = encode_host_config_v1(config).unwrap()
+        val decoded = decode_host_config(bytes).unwrap()
+        expect(host_config_same_v1(decoded, config)).to_equal(true)
+        expect(encode_host_config_v1(decoded).unwrap()).to_equal(bytes)
+
+    it "canonicalizes an authored document: quantities, labels and devices survive":
+        val source = file_read_regular_no_follow_bounded("test/fixtures/orchestration/host_local_config.sdn", 1048576).unwrap()
+        val authored = decode_host_config(source).unwrap()
+        var labelled = authored
+        labelled.meta.labels = {"zone": "b", "role": "host"}
+        val bytes = encode_host_config_v1(labelled).unwrap()
+        expect(bytes.contains("labels: {{role: host, zone: b}}")).to_equal(true)
+        expect(bytes.contains("cpu: 2000m")).to_equal(true)
+        expect(bytes.contains("memory: \"4294967296\"")).to_equal(true)
+        expect(bytes.contains("exclusiveDeviceIds: [gpu0]")).to_equal(true)
+        val decoded = decode_host_config(bytes).unwrap()
+        expect(host_config_same_v1(decoded, labelled)).to_equal(true)
+        expect(encode_host_config_v1(decoded).unwrap()).to_equal(bytes)
+
+    it "refuses a value the strict decoder would refuse instead of emitting it":
+        step("Non-positive budgets, out-of-range limits and control characters never reach bytes")
+        var zero_cpu = host_config_encode_fixture_v1()
+        zero_cpu.cpu_ceiling_millis = 0
+        expect(encode_host_config_v1(zero_cpu).is_err()).to_equal(true)
+        var events = host_config_encode_fixture_v1()
+        events.maximum_journal_events = 100001
+        expect(encode_host_config_v1(events).is_err()).to_equal(true)
+        var newline = host_config_encode_fixture_v1()
+        newline.controller_ref = "controller\nother"
+        expect(encode_host_config_v1(newline).is_err()).to_equal(true)
+        var duplicate = host_config_encode_fixture_v1()
+        duplicate.workspace_roots = ["/work", "/work"]
+        expect(encode_host_config_v1(duplicate).is_err()).to_equal(true)

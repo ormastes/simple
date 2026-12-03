@@ -1,8 +1,10 @@
 # Web text-heavy page at 3840x2160 on vulkan / cuda_vulkan exceeds 12 GB (2026-12-01)
 
-**Status:** the kill is fixed (root cause and fix below). Two residuals stay
-open: the host composite still costs one frame per glyph on Vulkan when it is
-reached, and the software lane's per-frame growth. **Severity:** P2.
+**Status:** the kill is fixed (root cause and fix below). Residual 1 (one host
+composite per glyph on Vulkan for a single batch above the glyph cap) is fixed
+2026-12-03, see "2026-12-03" at the end; the host composite still costs one
+frame per glyph for the other rejected or unavailable font batches. Residuals
+2 and 3 (per-frame growth) stay open under todo row 511. **Severity:** P2.
 
 ## Symptom
 
@@ -191,3 +193,39 @@ software / vulkan / cuda_vulkan, 30 frames, bound half a frame): red on base
 (101,566 / 21,445 / 21,413 KB), lane 23,399 / 21,445 / 21,413, lane + atlas
 6,469 / 4,515 / 4,483 (green). Software frame median at 1080p: 39-48 ms lane,
 64-118 ms base (alternated, 3 rounds).
+
+## 2026-12-03: one batch above the glyph cap stays on the device
+
+Branch `work/gpu-offload-r6-web-20261203`, seed `a02ac5abb6f2b5db`.
+
+Count first: with a print on the engine's `cpu` font target, the sparse, text
+and 120-row list pages at 3840x2160 on `vulkan` reach the host composite 0
+times in 3 frames each. The cap flush already keeps a frame of many batches on
+the device. The path that was still reachable is ONE overlap-free batch of more
+than `VULKAN_FONT_FRAME_GLYPH_CAP` (4096) glyphs: `composite_font_batch`
+rejected it (`font-frame-glyph-cap-exceeded`) and the engine redrew all of it
+with one whole-framebuffer download per glyph. A batch whose quads overlap is
+split into overlap-free dispatches first and did not reach the cap in the
+probes (4200 glyphs 3 px apart: 4 buckets).
+
+Fix: `VulkanBackend._composite_font_batch_capped` composites such a batch as
+consecutive slices of at most 4096 quads. Each slice goes through
+`_composite_font_batch_impl`, whose cap flush submits the pending frame command
+before the next slice is recorded; only the first slice carries `dirty_rects`.
+The cap constant and the packed pool are unchanged.
+
+Red to green, `test/05_perf/gui/offload_4k/vulkan_font_over_cap_batch_spec.spl`
+(one run of 4200 glyphs 12 px apart on a 50500x16 surface, JIT):
+
+| case | before | after |
+|---|---|---|
+| grayscale | `cpu` (`vulkan:font-frame-glyph-cap-exceeded`, `cpu:success`), 282-352 ms, 0 px | `vulkan` (`queued-packed-font-batch`), 22 ms, 0 px |
+| LCD | `cpu`, 272-294 ms, 0 px | `vulkan`, 23 ms, 0 px |
+| LCD, 3 px apart (overlapping) | `vulkan`, 438 ms, 0 px | `vulkan`, 399 ms, 0 px (unchanged route) |
+
+Not changed: an LCD batch that takes the one-dispatch chain
+(`precompiled-spirv`, overlapping quads) and is itself above the cap is still
+rejected by the impl. No probe reached that route; it keeps the old, correct
+and slow behaviour until one does. The library remedy for the remaining
+rejected batches (a `VulkanBackend.read_pixels_region` that downloads only the
+region rows) is still open.

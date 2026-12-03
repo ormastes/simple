@@ -47,6 +47,14 @@ use super::array_move::{
 /// operator/protocol path) instead of the user body. A receiver lent to one
 /// of these is an escape. Lowering verifies the rest anyway; this list keeps
 /// that verification from ever having to refuse a program.
+///
+/// `clear` is not listed (todo 611, Fix 6): a receiver of a known class type
+/// lowers to the qualified `T.clear`, which codegen resolves to the compiled
+/// user function; the `rt_clear` name tables serve bare (erased-receiver)
+/// names and names with no compiled function. A key is only ever looked up
+/// for a `T.clear` the program defines, and `check_object_lend` still
+/// requires the `MethodCallStatic` of that name. Pinned by
+/// `engine_shape_release_tests` and `jit_engine_shape_object_release_spec`.
 const RECEIVER_DENY: &[&str] = &[
     "len",
     "size",
@@ -86,7 +94,6 @@ const RECEIVER_DENY: &[&str] = &[
     "insert",
     "remove",
     "set",
-    "clear",
     "keys",
     "values",
     "items",
@@ -168,7 +175,7 @@ pub(super) fn method_factory_key(registry: &TypeRegistry, e: &HirExpr) -> Option
 }
 
 /// (function or `T.m` name, position, argument count incl. `self`, type).
-type Lend = (String, usize, usize, TypeId);
+pub(super) type Lend = (String, usize, usize, TypeId);
 
 /// Every mention of parameter `p` (type `ty`) that is a receiver or a
 /// direct-call argument at exactly `ty`: its node is exempted from the escape
@@ -295,6 +302,7 @@ pub(crate) fn compute_object_borrows(
     registry: &TypeRegistry,
     excluded: &dyn Fn(&str) -> bool,
     method_static: &dyn Fn(&str, &str, usize) -> bool,
+    class_handle: &dyn Fn(TypeId) -> bool,
 ) -> HashMap<String, Vec<Option<TypeId>>> {
     let tails = QualifiedTails::new(functions);
     let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
@@ -322,10 +330,18 @@ pub(crate) fn compute_object_borrows(
             continue;
         }
         let first = defs[0];
+        // A `mut` parameter aliases by contract and is never summarized,
+        // except the `self` of a `me` method on a class handle: the handle
+        // is passed as is (no copy in, no write back), and reassigning,
+        // binding, storing or returning `self` is an escape like any other.
         let mut params: Vec<Option<TypeId>> = first
             .params
             .iter()
-            .map(|p| (!p.is_mutable() && object_type_name(registry, p.ty).is_some()).then_some(p.ty))
+            .enumerate()
+            .map(|(i, p)| {
+                let me_self = i == 0 && p.name == "self" && method.is_some() && class_handle(p.ty);
+                ((!p.is_mutable() || me_self) && object_type_name(registry, p.ty).is_some()).then_some(p.ty)
+            })
             .collect();
         if let Some((owner, method)) = method {
             // `self` first, of exactly the owner type; the receiver key must
@@ -356,7 +372,12 @@ pub(crate) fn compute_object_borrows(
                     .params
                     .iter()
                     .zip(&params)
-                    .any(|(p, want)| want.is_some_and(|t| p.ty != t))
+                    .enumerate()
+                    .any(|(i, (p, want))| {
+                        want.is_some_and(|t| {
+                            p.ty != t || (p.is_mutable() && !(i == 0 && p.name == "self" && method.is_some()))
+                        })
+                    })
             {
                 params.iter_mut().for_each(|p| *p = None);
                 break;
@@ -616,7 +637,9 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
     /// error: callers already release the result.
     pub(super) fn arm_fresh_object_checks(&mut self, func: &HirFunction) -> super::lowering_core::MirLowerResult<()> {
         self.fresh_obj_pending.clear();
+        self.fresh_obj_owned.clear();
         self.fresh_obj_result_locals.clear();
+        self.fresh_obj_owned.clear();
         let Some(ret) = self.borrow_summary.returns_fresh_object(&func.name) else {
             return Ok(());
         };
@@ -639,6 +662,33 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
         if let Some(callee) = calls.iter().find(|c| self.borrow_summary.returns_fresh_object(c) != Some(ret)) {
             return Err(fresh_object_error(&func.name, &format!("its result comes from non-fresh `{callee}`")));
         }
+        // Owned fields (todo 611): the tree actually lowered must still
+        // account for every field the summary promised to callers.
+        let promised = self.borrow_summary.fresh_object_owned_fields(&func.name).to_vec();
+        if !promised.is_empty() {
+            let still = self.type_registry.is_some_and(|registry| {
+                let g = OwnedFieldGates {
+                    registry,
+                    class_ok: &|ty| self.owned_field_class_ok(registry, ty),
+                };
+                factory_owned_leaves(func, ret, &g, &self.borrow_summary).is_some_and(|leaves| {
+                    leaves.iter().all(|leaf| {
+                        let mut fields = match &leaf.source {
+                            OwnedSource::Literal(fields) => fields.clone(),
+                            OwnedSource::Factory(callee) => {
+                                self.borrow_summary.fresh_object_owned_fields(callee).to_vec()
+                            }
+                        };
+                        fields.retain(|f| !leaf.dirty.contains(&f.index));
+                        meet_owned(&promised, &fields) == promised
+                    })
+                })
+            });
+            if !still {
+                return Err(fresh_object_error(&func.name, "its body no longer fills the summarized owned fields"));
+            }
+        }
+        self.fresh_obj_owned = promised;
         self.fresh_obj_pending = checks;
         self.fresh_obj_result_locals = result_locals;
         Ok(())
@@ -671,6 +721,15 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
             let name = self.try_contract_ctx().map(|c| c.func_name.clone()).unwrap_or_default();
             return Err(fresh_object_error(&name, "a result did not lower to a fresh block"));
         }
+        // Owned fields (todo 611): a literal result source must have stored
+        // every promised field value raw, exactly as the caller will free it.
+        if !self.fresh_obj_owned.is_empty() && matches!(expr.kind, HirExprKind::StructInit { .. }) {
+            let promised = self.fresh_obj_owned.clone();
+            if self.confirm_owned_fields(&promised, reg) != promised {
+                let name = self.try_contract_ctx().map(|c| c.func_name.clone()).unwrap_or_default();
+                return Err(fresh_object_error(&name, "a summarized owned field was not stored raw"));
+            }
+        }
         self.fresh_obj_pending.remove(&(expr as *const HirExpr as usize));
         Ok(())
     }
@@ -683,6 +742,53 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
         }
         self.fresh_obj_pending.clear();
         Err(fresh_object_error(name, "a result source was never lowered"))
+    }
+}
+
+impl<'a> super::lowering_core::MirLowerer<'a> {
+    /// The `class_ok` gate of the owned-field plans: a class handle (never a
+    /// value struct, copied on store) with no `@inject` constructor.
+    pub(super) fn owned_field_class_ok(&self, registry: &TypeRegistry, ty: TypeId) -> bool {
+        registry.get_type_name(ty).is_some_and(|name| {
+            self.type_value_kinds.get(name) != Some(&true)
+                && !self.inject_functions.contains_key(&format!("{name}.new"))
+        })
+    }
+
+    /// Todo 611 (field-keep summary): callers free a field value of an
+    /// instance they lent to this function unless the summary lists the
+    /// field as dirty. Re-derive the body's own uses from the tree actually
+    /// lowered (after `receiver_field_rewrite`); a held or replaced field
+    /// the summary does not list is a hard error, never a wrong free.
+    pub(super) fn check_field_keep_summary(&self, func: &HirFunction) -> super::lowering_core::MirLowerResult<()> {
+        let (Some(registry), Some(params)) =
+            (self.type_registry, self.borrow_summary.object_params_of(&func.name))
+        else {
+            return Ok(());
+        };
+        let g = OwnedFieldGates {
+            registry,
+            class_ok: &|ty| self.owned_field_class_ok(registry, ty),
+        };
+        let nargs = params.len();
+        for (idx, slot) in params.iter().enumerate() {
+            let Some(ty) = *slot else { continue };
+            let Some(listed) = self.borrow_summary.object_param_field_dirty(&func.name, idx, nargs, ty) else {
+                continue;
+            };
+            let ok = func.params.get(idx).is_some_and(|p| p.ty == ty)
+                && param_field_uses(func, idx, ty, &g)
+                    .dirty(&|name, pos, nargs, ty| self.borrow_summary.object_param_field_dirty(name, pos, nargs, ty))
+                    .is_some_and(|dirty| dirty.is_subset(listed));
+            if !ok {
+                return Err(super::lowering_core::MirLowerError::Unsupported(format!(
+                    "internal: `{}` was summarized as keeping the field values of parameter {idx} (todo 611), but \
+                     the lowered body holds or replaces one the summary does not list",
+                    func.name
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1193,14 +1299,20 @@ pub(super) fn owned_literal_fields(value: &HirExpr, g: &OwnedFieldGates<'_>) -> 
 /// `idx` is a `block_release_locals` member of type `ty` with `mentions`
 /// mentions in `body`. Its fields are owned only when
 ///
-/// * its `Let` binds a constructor literal (`owned_literal_fields`);
-/// * every mention is the root of a field chain typed as declared: the
-///   local is never lent, bound, stored or returned whole;
+/// * its `Let` binds a constructor literal (`owned_literal_fields`), or the
+///   result of a fresh factory with an owned-field summary
+///   (`compute_fresh_owned`);
+/// * every mention is the root of a field chain typed as declared, or a
+///   lend to a borrowing callee with a field-keep summary
+///   (`compute_field_dirty`): the local is never bound, stored or returned
+///   whole;
 /// * a chain that yields a non-scalar is consumed in place: the base of a
 ///   scalar index read or write on a scalar array, or the receiver of
 ///   `len` / `char_count` / `byte_len` on a scalar array or a string. Any
 ///   other non-scalar chain (bound, stored, returned, passed, a receiver, an
-///   assignment target) removes the field it starts with.
+///   assignment target) removes the field it starts with;
+/// * no callee the local is lent to holds or replaces the field (its dirty
+///   set).
 ///
 /// A scalar read or write through a chain never holds a field value.
 pub(super) fn owned_fields_of_local(
@@ -1209,6 +1321,7 @@ pub(super) fn owned_fields_of_local(
     ty: TypeId,
     mentions: usize,
     g: &OwnedFieldGates<'_>,
+    summary: Option<&super::array_move::BorrowSummary>,
 ) -> Vec<OwnedField> {
     let Some(HirStmt::Let { value: Some(value), .. }) = super::returned_struct_free::find_let(body, idx) else {
         return Vec::new();
@@ -1216,42 +1329,412 @@ pub(super) fn owned_fields_of_local(
     if value.ty != ty {
         return Vec::new();
     }
-    let mut fields = owned_literal_fields(value, g);
+    let mut fields = match &value.kind {
+        HirExprKind::StructInit { .. } => owned_literal_fields(value, g),
+        _ => match (summary, fresh_source_name(g.registry, value)) {
+            (Some(s), Some(name)) if s.returns_fresh_object(&name) == Some(ty) => {
+                s.fresh_object_owned_fields(&name).to_vec()
+            }
+            _ => Vec::new(),
+        },
+    };
     if fields.is_empty() {
         return fields;
     }
+    // Every mention must have been classified by the walk (`mentions`
+    // counts the `Let` itself once). This is also what keeps a CAPTURED
+    // local safe: `collect_local_uses_stmt` counts mentions inside a lambda
+    // body, and a capture lowers through its own path, so any mention the
+    // walk did not classify as a field chain drops the whole plan. Pinned
+    // by `heap_field_release_tests::captured_local_has_no_owned_field_plan`.
+    let uses = field_uses(body, idx, ty, mentions, 1, &HashSet::new(), g);
+    let Some(dirty) = uses.dirty(&|name, pos, nargs, ty| {
+        summary.and_then(|s| s.object_param_field_dirty(name, pos, nargs, ty))
+    }) else {
+        return Vec::new();
+    };
+    fields.retain(|f| !dirty.contains(&f.index));
+    fields
+}
+
+/// Name of the fresh factory `e` calls: a plain or static `T.m` call, or a
+/// method factory `recv.m(..)` keyed by its receiver type.
+fn fresh_source_name(registry: &TypeRegistry, e: &HirExpr) -> Option<String> {
+    match &e.kind {
+        HirExprKind::Call { func, .. } => match &func.kind {
+            HirExprKind::Global(name) if fresh_factory_name_ok(name) => Some(name.clone()),
+            _ => None,
+        },
+        HirExprKind::MethodCall { .. } => method_factory_key(registry, e),
+        _ => None,
+    }
+}
+
+/// What one body does with the field values of an object local or parameter.
+pub(super) struct FieldUses {
+    /// The local is mentioned outside a well-typed field chain or a lend,
+    /// or a mention was not classified at all.
+    pub whole: bool,
+    /// Top-level fields whose value may be held elsewhere or was replaced.
+    pub removed: HashSet<usize>,
+    /// Lends of the bare local (receiver or argument of a direct call).
+    pub lends: Vec<Lend>,
+}
+
+impl FieldUses {
+    /// Every field this body, and every callee it lends the local to, may
+    /// hold or replace. `None`: unknown (treat every field as held).
+    /// `callee_dirty` answers for a lend only when that position is borrowed.
+    pub(super) fn dirty<'s>(
+        &self,
+        callee_dirty: &dyn Fn(&str, usize, usize, TypeId) -> Option<&'s HashSet<usize>>,
+    ) -> Option<HashSet<usize>> {
+        if self.whole {
+            return None;
+        }
+        let mut out = self.removed.clone();
+        for (callee, pos, nargs, ty) in &self.lends {
+            out.extend(callee_dirty(callee, *pos, *nargs, *ty)?.iter().copied());
+        }
+        Some(out)
+    }
+}
+
+/// Walk `body` for every mention of local `idx` (type `ty`). `mentions` is
+/// the `collect_local_uses_stmt` count and `bound` how many of those are
+/// binders the walk does not visit (1 for a `Let`-bound local, 0 for a
+/// parameter). `neutral` lists bare mentions that neither hold nor lend (a
+/// factory's own result leaves).
+pub(super) fn field_uses(
+    body: &[HirStmt],
+    idx: usize,
+    ty: TypeId,
+    mentions: usize,
+    bound: usize,
+    neutral: &HashSet<*const HirExpr>,
+    g: &OwnedFieldGates<'_>,
+) -> FieldUses {
     let mut walk = OwnedFieldUse {
         idx,
         ty,
         g,
+        neutral,
         seen: 0,
         whole: false,
         removed: HashSet::new(),
+        lends: Vec::new(),
     };
     walk.stmts(body);
-    // Every mention must have been classified by this walk (`mentions`
-    // counts the `Let` itself once). This is also what keeps a CAPTURED
-    // local safe: `collect_local_uses_stmt` counts mentions inside a lambda
-    // body, and a capture lowers through its own path, so any mention this
-    // walk did not classify as a field chain drops the whole plan. Pinned
-    // by `heap_field_release_tests::captured_local_has_no_owned_field_plan`.
-    if walk.whole || walk.seen + 1 != mentions {
-        return Vec::new();
+    FieldUses {
+        whole: walk.whole || walk.seen + bound != mentions,
+        removed: walk.removed,
+        lends: walk.lends,
     }
-    fields.retain(|f| !walk.removed.contains(&f.index));
-    fields
+}
+
+/// [`field_uses`] of parameter `idx` of `func`. A method body may read a
+/// receiver field bare (`buf` for `self.buf`; `receiver_field_rewrite` and
+/// `lower_implicit_receiver_field` resolve it only at lowering), so every
+/// `Global` that names a field of the receiver type counts as holding it.
+pub(super) fn param_field_uses(func: &HirFunction, idx: usize, ty: TypeId, g: &OwnedFieldGates<'_>) -> FieldUses {
+    let mut uses = Vec::new();
+    for stmt in &func.body {
+        super::array_move::collect_local_uses_stmt(stmt, &mut uses);
+    }
+    let mentions = uses.iter().filter(|u| **u == idx).count();
+    let mut out = field_uses(&func.body, idx, ty, mentions, 0, &HashSet::new(), g);
+    let receiver = idx == 0 && func.params.first().is_some_and(|p| p.name == "self" || p.name == "me");
+    if receiver {
+        match g.fields_of(ty) {
+            Some(fields) => bare_field_names(&func.body, fields, &mut out.removed),
+            None => out.whole = true,
+        }
+    }
+    out
+}
+
+/// Every `Global` in `stmts` that names one of `fields`, by field index.
+///
+/// Soundness of the bare-field rule rests on this walk reaching EVERY
+/// expression: it descends through `stmt_direct_exprs`, `child_stmt_lists`
+/// and `expr_children`, plus the two block kinds `expr_children` leaves to
+/// its callers. `expr_children` is an exhaustive `match` on `HirExprKind`
+/// (no wildcard arm), so a new expression kind does not compile until it
+/// is listed there. A sub-expression that walk skipped would hide a held
+/// field and become a wrong free. Pinned by
+/// `engine_shape_release_tests::bare_field_read_*`.
+fn bare_field_names(stmts: &[HirStmt], fields: &[(String, TypeId)], out: &mut HashSet<usize>) {
+    fn expr(e: &HirExpr, fields: &[(String, TypeId)], out: &mut HashSet<usize>) {
+        match &e.kind {
+            HirExprKind::Global(name) => {
+                out.extend(fields.iter().enumerate().filter(|(_, (f, _))| f == name).map(|(i, _)| i));
+            }
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                bare_field_names(stmts, fields, out)
+            }
+            _ => {}
+        }
+        let mut children = Vec::new();
+        expr_children(e, &mut children);
+        for child in children {
+            expr(child, fields, out);
+        }
+    }
+    for stmt in stmts {
+        for e in stmt_direct_exprs(stmt) {
+            expr(e, fields, out);
+        }
+        for list in child_stmt_lists(stmt) {
+            bare_field_names(list, fields, out);
+        }
+    }
+}
+
+/// Todo 611 (field-keep summary): for each borrowed object parameter
+/// (`obj_params`), the top-level fields whose value the body, or a callee it
+/// lends the parameter to, may hold or replace. A parameter with no entry
+/// keeps nothing (every field counts as held). Every co-compiled definition
+/// of a name contributes. Least fixpoint on the dirty sets, so recursion is
+/// fine.
+pub(crate) fn compute_field_dirty(
+    functions: &[HirFunction],
+    registry: &TypeRegistry,
+    obj_params: &HashMap<String, Vec<Option<TypeId>>>,
+    class_ok: &dyn Fn(TypeId) -> bool,
+) -> HashMap<(String, usize), HashSet<usize>> {
+    let g = OwnedFieldGates { registry, class_ok };
+    let mut dirty: HashMap<(String, usize), HashSet<usize>> = HashMap::new();
+    let mut deps: HashMap<(String, usize), Vec<Lend>> = HashMap::new();
+    let mut dead: HashSet<(String, usize)> = HashSet::new();
+    for func in functions {
+        let Some(params) = obj_params.get(&func.name) else {
+            continue;
+        };
+        for (idx, slot) in params.iter().enumerate() {
+            let Some(ty) = *slot else { continue };
+            let key = (func.name.clone(), idx);
+            if dead.contains(&key) {
+                continue;
+            }
+            let uses = param_field_uses(func, idx, ty, &g);
+            if uses.whole || func.params.get(idx).map(|p| p.ty) != Some(ty) {
+                dirty.remove(&key);
+                deps.remove(&key);
+                dead.insert(key);
+            } else {
+                dirty.entry(key.clone()).or_default().extend(uses.removed);
+                deps.entry(key).or_default().extend(uses.lends);
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        let keys: Vec<(String, usize)> = dirty.keys().cloned().collect();
+        for key in keys {
+            if !dirty.contains_key(&key) {
+                continue;
+            }
+            let mut add: Option<HashSet<usize>> = Some(HashSet::new());
+            for (callee, pos, nargs, ty) in deps.get(&key).into_iter().flatten() {
+                let callee_dirty = borrows(obj_params, callee, *pos, *nargs, *ty)
+                    .then(|| dirty.get(&(callee.clone(), *pos)))
+                    .flatten();
+                match (callee_dirty, add.as_mut()) {
+                    (Some(d), Some(add)) => add.extend(d.iter().copied()),
+                    _ => add = None,
+                }
+            }
+            match add {
+                None => {
+                    dirty.remove(&key);
+                    changed = true;
+                }
+                Some(add) => {
+                    let cur = dirty.get_mut(&key).unwrap();
+                    let before = cur.len();
+                    cur.extend(add);
+                    changed |= cur.len() != before;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    dirty
+}
+
+/// Fields present in both plans with the same type and kind; nested object
+/// plans are met recursively.
+fn meet_owned(a: &[OwnedField], b: &[OwnedField]) -> Vec<OwnedField> {
+    a.iter()
+        .filter_map(|fa| {
+            let fb = b.iter().find(|fb| fb.index == fa.index && fb.ty == fa.ty)?;
+            let kind = match (&fa.kind, &fb.kind) {
+                (OwnedKind::Array, OwnedKind::Array) => OwnedKind::Array,
+                (OwnedKind::Str, OwnedKind::Str) => OwnedKind::Str,
+                (OwnedKind::Object(sa), OwnedKind::Object(sb)) => OwnedKind::Object(meet_owned(sa, sb)),
+                _ => return None,
+            };
+            Some(OwnedField {
+                index: fa.index,
+                ty: fa.ty,
+                kind,
+            })
+        })
+        .collect()
+}
+
+/// Where one result of a factory gets its field values from.
+enum OwnedSource {
+    Literal(Vec<OwnedField>),
+    Factory(String),
+}
+
+/// One result leaf of a factory: its source, and the fields the factory
+/// body itself may hold or replace through the result local.
+struct OwnedLeaf {
+    source: OwnedSource,
+    dirty: HashSet<usize>,
+}
+
+/// The result leaves of fresh factory `def` (see `fresh_object_def` for the
+/// shape). `None`: a leaf whose field values cannot be accounted for.
+fn factory_owned_leaves(
+    def: &HirFunction,
+    ret: TypeId,
+    g: &OwnedFieldGates<'_>,
+    summary: &super::array_move::BorrowSummary,
+) -> Option<Vec<OwnedLeaf>> {
+    let leaves = super::array_move::return_leaves(&def.body)?;
+    let nparams = def.params.len();
+    let leaf_ptrs: HashSet<*const HirExpr> = leaves.iter().map(|l| *l as *const HirExpr).collect();
+    let source = |e: &HirExpr| -> Option<OwnedSource> {
+        if e.ty != ret {
+            return None;
+        }
+        match &e.kind {
+            HirExprKind::StructInit { ty, .. } if *ty == ret => Some(OwnedSource::Literal(owned_literal_fields(e, g))),
+            HirExprKind::Call { func, .. } => match &func.kind {
+                HirExprKind::Global(name) if fresh_factory_name_ok(name) => Some(OwnedSource::Factory(name.clone())),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let mut uses = Vec::new();
+    for stmt in &def.body {
+        super::array_move::collect_local_uses_stmt(stmt, &mut uses);
+    }
+    let mut out = Vec::new();
+    for leaf in &leaves {
+        match &leaf.kind {
+            HirExprKind::Local(idx) if *idx >= nparams => {
+                let HirStmt::Let { value: Some(value), .. } = super::returned_struct_free::find_let(&def.body, *idx)?
+                else {
+                    return None;
+                };
+                let mentions = uses.iter().filter(|u| **u == *idx).count();
+                let dirty = field_uses(&def.body, *idx, ret, mentions, 1, &leaf_ptrs, g)
+                    .dirty(&|name, pos, nargs, ty| summary.object_param_field_dirty(name, pos, nargs, ty))?;
+                out.push(OwnedLeaf {
+                    source: source(value)?,
+                    dirty,
+                });
+            }
+            _ => out.push(OwnedLeaf {
+                source: source(leaf)?,
+                dirty: HashSet::new(),
+            }),
+        }
+    }
+    Some(out)
+}
+
+/// Todo 611 (factory owned fields): for each fresh-object factory of
+/// `summary`, the fields every result carries a fresh value in that nothing
+/// else holds: the meet over all definitions and result leaves of the
+/// literal's owned fields (`owned_literal_fields`) or the called factory's,
+/// minus what the body holds or replaces through a result local. Greatest
+/// fixpoint from "unknown"; a factory still unknown at the end owns nothing.
+pub(crate) fn compute_fresh_owned(
+    functions: &[HirFunction],
+    registry: &TypeRegistry,
+    summary: &super::array_move::BorrowSummary,
+    class_ok: &dyn Fn(TypeId) -> bool,
+) -> HashMap<String, Vec<OwnedField>> {
+    let g = OwnedFieldGates { registry, class_ok };
+    let fresh = summary.fresh_objects();
+    // `None` leaves: the factory owns nothing.
+    let mut leaves: HashMap<&str, Option<Vec<OwnedLeaf>>> = HashMap::new();
+    for func in functions {
+        let Some(ret) = fresh.get(&func.name).copied() else {
+            continue;
+        };
+        let found = (func.return_type == ret && class_ok(ret))
+            .then(|| factory_owned_leaves(func, ret, &g, summary))
+            .flatten();
+        let slot = leaves.entry(func.name.as_str()).or_insert_with(|| Some(Vec::new()));
+        match (slot.as_mut(), found) {
+            (Some(all), Some(found)) => all.extend(found),
+            _ => *slot = None,
+        }
+    }
+    // `None`: unknown (top).
+    let mut owned: HashMap<&str, Option<Vec<OwnedField>>> = leaves.keys().map(|name| (*name, None)).collect();
+    loop {
+        let mut changed = false;
+        for (name, name_leaves) in &leaves {
+            let mut next: Option<Vec<OwnedField>> = None;
+            match name_leaves {
+                None => next = Some(Vec::new()),
+                Some(name_leaves) => {
+                    for leaf in name_leaves {
+                        let fields = match &leaf.source {
+                            OwnedSource::Literal(fields) => Some(fields.clone()),
+                            OwnedSource::Factory(callee) => match owned.get(callee.as_str()) {
+                                Some(known) => known.clone(),
+                                None => Some(Vec::new()),
+                            },
+                        };
+                        let Some(mut fields) = fields else { continue };
+                        fields.retain(|f| !leaf.dirty.contains(&f.index));
+                        next = Some(match next {
+                            None => fields,
+                            Some(prev) => meet_owned(&prev, &fields),
+                        });
+                    }
+                }
+            }
+            if next.is_some() && owned[name] != next {
+                owned.insert(name, next);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    owned
+        .into_iter()
+        .filter_map(|(name, fields)| fields.filter(|f| !f.is_empty()).map(|f| (name.to_string(), f)))
+        .collect()
 }
 
 struct OwnedFieldUse<'x, 'g> {
     idx: usize,
     ty: TypeId,
     g: &'x OwnedFieldGates<'g>,
+    /// Bare mentions that neither hold nor lend.
+    neutral: &'x HashSet<*const HirExpr>,
     /// Mentions classified so far.
     seen: usize,
-    /// The local is mentioned outside a well-typed field chain.
+    /// The local is mentioned outside a well-typed field chain or a lend.
     whole: bool,
     /// Top-level fields whose value may be held elsewhere or was replaced.
     removed: HashSet<usize>,
+    /// Lends of the bare local, as `collect_lends` records them.
+    lends: Vec<Lend>,
 }
 
 /// A mention of the local through `e`: `Whole` (bare, or an ill-typed
@@ -1298,6 +1781,16 @@ impl OwnedFieldUse<'_, '_> {
         }
     }
 
+    /// The bare local at its declared type (a lend candidate).
+    fn is_bare(&self, e: &HirExpr) -> bool {
+        matches!(e.kind, HirExprKind::Local(i) if i == self.idx) && e.ty == self.ty
+    }
+
+    fn lend(&mut self, callee: String, pos: usize, nargs: usize) {
+        self.seen += 1;
+        self.lends.push((callee, pos, nargs, self.ty));
+    }
+
     fn stmts(&mut self, stmts: &[HirStmt]) {
         for stmt in stmts {
             match stmt {
@@ -1335,11 +1828,21 @@ impl OwnedFieldUse<'_, '_> {
                 return;
             }
         }
+        // A property-setter target (`p.m = v` kept as a `MethodCall`) lowers
+        // through a by-name store, never a summarized call: not a lend.
+        let lends = self.lends.len();
         self.expr(target, false);
+        if self.lends.len() != lends {
+            self.whole = true;
+        }
     }
 
     /// `consumed`: the parent reads `e` in place and keeps nothing of it.
     fn expr(&mut self, e: &HirExpr, consumed: bool) {
+        if self.is_bare(e) && self.neutral.contains(&(e as *const HirExpr)) {
+            self.seen += 1;
+            return;
+        }
         if let Some(chain) = self.chain(e) {
             let held = !(consumed || super::array_move::is_release_scalar(e.ty));
             self.note(chain, held);
@@ -1356,13 +1859,43 @@ impl OwnedFieldUse<'_, '_> {
             HirExprKind::MethodCall {
                 receiver, method, args, ..
             } => {
-                let in_place = args.is_empty()
-                    && matches!(method.as_str(), "len" | "char_count" | "byte_len")
-                    && super::array_move::is_release_index_ty(e.ty)
-                    && (receiver.ty == TypeId::STRING || self.g.scalar_array(receiver.ty));
-                self.expr(receiver, in_place);
-                for arg in args {
-                    self.expr(arg, false);
+                // Lends, exactly as `collect_lends` keys them: the bare
+                // local as the receiver of `T.m`, or as argument `pos` of
+                // the `Q.m` the receiver's static type binds.
+                let nargs = args.len() + 1;
+                let own_key = self
+                    .is_bare(receiver)
+                    .then(|| receiver_method_key(self.g.registry, self.ty, method))
+                    .flatten();
+                match own_key {
+                    Some(key) => self.lend(key, 0, nargs),
+                    None => {
+                        let in_place = args.is_empty()
+                            && matches!(method.as_str(), "len" | "char_count" | "byte_len")
+                            && super::array_move::is_release_index_ty(e.ty)
+                            && (receiver.ty == TypeId::STRING || self.g.scalar_array(receiver.ty));
+                        self.expr(receiver, in_place);
+                    }
+                }
+                let key = receiver_method_key(self.g.registry, receiver.ty, method);
+                for (pos, arg) in args.iter().enumerate() {
+                    match &key {
+                        Some(key) if self.is_bare(arg) => self.lend(key.clone(), pos + 1, nargs),
+                        _ => self.expr(arg, false),
+                    }
+                }
+            }
+            HirExprKind::Call { func, args } => {
+                let name = match &func.kind {
+                    HirExprKind::Global(name) if borrow_summary_name_ok(name) => Some(name),
+                    _ => None,
+                };
+                self.expr(func, false);
+                for (pos, arg) in args.iter().enumerate() {
+                    match name {
+                        Some(name) if self.is_bare(arg) => self.lend(name.clone(), pos, args.len()),
+                        _ => self.expr(arg, false),
+                    }
                 }
             }
             HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => self.stmts(stmts),
