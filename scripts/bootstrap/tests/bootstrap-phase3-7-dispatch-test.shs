@@ -37,6 +37,11 @@ run "$b/phase4.shs" --dry-run --build-mode=phased
 has '--compile-mode=shard' "phased -> shard"
 run "$b/phase4.shs" --dry-run --build-mode phased --jobs 8
 has '--threads=8' "space-form jobs"
+run "$b/phase3.shs" --dry-run --linker=internal
+has 'BUILD_LINKER=internal' "phase3 --linker=internal"
+run "$b/phase4.shs" --dry-run --composition=core-host-slim --closure-budget=1200 --linker=internal
+has 'P4_COMPOSITION=core-host-slim' "phase4 --composition=core-host-slim"
+has 'BUILD_LINKER=internal' "phase4 --linker=internal"
 
 # 3. Windows defaults to the GNU target.
 run "$b/phase4.shs" --path-check --simulate-host=windows-x86_64
@@ -97,11 +102,30 @@ hasnt FATAL "heavy tool invoked"
 out="$fixture/out"
 run "$b/bootstrap.shs" --from=7 --to=7 --with-p7 "--output=$out"
 [ "$code" -eq 0 ] || fail "p7 run exit $code"
-has '^PHASE_RESULT|phase=7|status=SKIP|reason=SKIP: pure-Simple linker not implemented (todo 804)' "p7 skip"
+has '^PHASE_RESULT|phase=7|status=SKIP|' "p7 skip without phase-4 compiler"
 grep -q '7, skip, 75,' "$out/summary.sdn" || fail "p7 summary row"
 run "$b/bootstrap.shs" --from=6 --to=6 --with-p6 "--output=$fixture/out6"
 [ "$code" -eq 0 ] || fail "p6 run exit $code"
 has '^PHASE_RESULT|phase=6|status=SKIP|' "p6 skip without phase-4 compiler"
+
+# 8b. phase7: --p4-stage5-tools=all|none dry-run and bootstrap forwarding.
+run "$b/phase7.shs" --dry-run --composition=core-host-slim --p4-stage5-tools=all
+[ "$code" -eq 0 ] || fail "phase7 dry-run p4-stage5-tools=all exit $code"
+has '^PHASE7_PLAN|.*|composition=core-host-slim|p4_stage5_tools=all|' "phase7 plan p4_stage5_tools=all"
+for t in simple_test_runner simple_build_runner simple_mcp_server simple_lsp_mcp_server; do
+  has "^PHASE7_CMD|.*-o .*/essentials/$t" "phase7 essentials $t"
+done
+has '^PHASE7_CMD|.*--runtime-bundle core-c-bootstrap --profile=prod --release --strip --go-to-end --mode one-binary test/04_smoke/bootstrap_hello_world.spl' "phase7 hello cmd parity"
+run "$b/phase7.shs" --dry-run --p4-stage5-tools=none
+[ "$code" -eq 0 ] || fail "phase7 dry-run p4-stage5-tools=none exit $code"
+has '^PHASE7_PLAN|.*|p4_stage5_tools=none|' "phase7 plan p4_stage5_tools=none"
+hasnt '/essentials/simple_test_runner' "phase7 --p4-stage5-tools=none skips essentials"
+run "$b/phase7.shs" --dry-run --p4-stage5-tools=bogus
+[ "$code" -eq 2 ] || fail "phase7 invalid --p4-stage5-tools"
+run "$b/bootstrap.shs" --dry-run --from=7 --to=7 --with-p7 --p4-stage5-tools=all --composition=core-host-slim
+[ "$code" -eq 0 ] || fail "bootstrap phase7 dry-run forwarding exit $code"
+has '^PHASE_PLAN|phase=7|.*--composition=core-host-slim' "bootstrap forwards composition to phase7"
+has '^PHASE_PLAN|phase=7|.*--p4-stage5-tools=all' "bootstrap forwards p4-stage5-tools to phase7"
 
 # 9. Full chain plan stays 1..5, default 4..5 (contract with main entry).
 run "$b/bootstrap.shs" --dry-run --full
