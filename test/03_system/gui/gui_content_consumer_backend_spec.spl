@@ -80,6 +80,22 @@ fn count_pixel_mismatches(a: [u32], b: [u32]) -> i64:
         i = i + 1
     diff
 
+# Pixels of the window's content rect on the desktop (window at (20, 20):
+# 4 px frame, 32 px title) that differ from `oracle`; -1 for a short desktop.
+fn desktop_content_mismatches(desktop: [u32], oracle: [u32]) -> i64:
+    if desktop.len() != (DESK_W * DESK_H).to_i64() or oracle.len() != (CONTENT_W * CONTENT_H).to_i64():
+        return -1
+    var bad: i64 = 0
+    var row_i: i32 = 0
+    while row_i < CONTENT_H:
+        var col: i32 = 0
+        while col < CONTENT_W:
+            if desktop[(20 + 32 + row_i) * DESK_W + 20 + 4 + col] != oracle[row_i * CONTENT_W + col]:
+                bad = bad + 1
+            col = col + 1
+        row_i = row_i + 1
+    bad
+
 fn non_black_count(pixels: [u32]) -> i64:
     var count: i64 = 0
     for pixel in pixels:
@@ -113,10 +129,12 @@ describe "GUI content follows the compositor-selected Engine2D backend":
             expect(got.selected_backend).to_equal("vulkan")
             expect(got.resolved_backend).to_equal("vulkan")
             expect(got.gpu_fallback_reason).to_equal("")
-            expect(got.readback_source).to_equal("device_readback")
+            # The executor is an offscreen Vulkan engine on the window's device,
+            # so the frame stays there: no pixels reach the receipt.
+            expect(got.readback_source).to_equal("device_resident")
             expect(got.backend_handle).to_be_greater_than(0)
             expect(got.device_identity).to_be_greater_than(0)
-            expect(got.pixel_count).to_equal((CONTENT_W * CONTENT_H).to_i64())
+            expect(got.pixel_count).to_equal(0)
             step("Hold the consumer frame to the software oracle pixel for pixel")
             val t1 = sosix_time_now_monotonic_ms()
             val oracle = software_oracle()
@@ -128,7 +146,7 @@ describe "GUI content follows the compositor-selected Engine2D backend":
                 vk_session, "1", "", 0, 0, CONTENT_W, CONTENT_H, 1, 1, [], "vulkan")
             val vk_window_ms = sosix_time_now_monotonic_ms() - t2
             expect(vk_window.fallback_reason).to_equal("")
-            expect(got.frame_checksum).to_equal(oracle.frame.checksum)
+            expect(desktop_content_mismatches(comp.pure_simple_pixel_buffer(), oracle.frame.pixels)).to_equal(0)
             val mismatches = count_pixel_mismatches(vk_window.frame.pixels, oracle.frame.pixels)
             print "[lane] gui-consumer vulkan: exercised source={got.readback_source} handle={got.backend_handle} identity={got.device_identity} mismatches={mismatches} compositor_frame={frame_ms}ms window_software={sw_window_ms}ms window_vulkan={vk_window_ms}ms"
             expect(mismatches).to_equal(0)
