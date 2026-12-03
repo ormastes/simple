@@ -888,6 +888,8 @@ fn internal_elf_runpath(extra_flags: [text]) -> Result<text, text>:
                 flag == "--build-id=sha1" or flag == "--gc-sections" or
                 flag == "--no-gc-sections" or flag == "-Wl,--gc-sections" or
                 flag == "-Wl,--no-gc-sections" or
+                flag == "--allow-multiple-definition" or
+                flag == "-Wl,--allow-multiple-definition" or
                 flag == "--no-undefined" or
                 flag.starts_with("--hash-style=") or flag == "--strip-all" or
                 flag == "-s" or flag == "--as-needed" or flag == "--no-as-needed" or
@@ -901,14 +903,17 @@ fn internal_elf_runpath(extra_flags: [text]) -> Result<text, text>:
         elif flag == "-z":
             if i + 1 >= extra_flags.len() or
                     (extra_flags[i + 1] != "relro" and extra_flags[i + 1] != "now" and
-                    extra_flags[i + 1] != "defs" and extra_flags[i + 1] != "noexecstack"):
-                return Err("internal ELF -z supports only relro, now, defs, or noexecstack")
+                    extra_flags[i + 1] != "defs" and extra_flags[i + 1] != "noexecstack" and
+                    extra_flags[i + 1] != "muldefs"):
+                return Err("internal ELF -z supports only relro, now, defs, noexecstack, or muldefs")
             i = i + 2
             continue
         elif flag == "-zrelro" or flag == "-znow" or
                 flag == "-zdefs" or flag == "-znoexecstack" or
+                flag == "-zmuldefs" or
                 flag == "-Wl,-z,relro" or flag == "-Wl,-z,now" or
                 flag == "-Wl,-z,defs" or flag == "-Wl,-z,noexecstack" or
+                flag == "-Wl,-z,muldefs" or
                 flag == "-Wl,--no-undefined":
             i = i + 1
             continue
@@ -960,6 +965,40 @@ fn internal_elf_bind_now(extra_flags: [text]) -> bool:
 
 fn internal_elf_strip_all(extra_flags: [text]) -> bool:
     extra_flags.contains("--strip-all") or extra_flags.contains("-s")
+
+fn internal_elf_allow_multiple_definitions(extra_flags: [text]) -> bool:
+    var i: i64 = 0
+    while i < extra_flags.len():
+        val flag = extra_flags[i]
+        if flag == "-rpath":
+            i = i + 2
+            continue
+        if flag == "-z":
+            if i + 1 < extra_flags.len() and extra_flags[i + 1] == "muldefs":
+                return true
+            i = i + 2
+            continue
+        if flag == "--allow-multiple-definition" or
+                flag == "-Wl,--allow-multiple-definition" or
+                flag == "-zmuldefs" or flag == "-Wl,-z,muldefs":
+            return true
+        i = i + 1
+    false
+
+struct InternalElfCrtInputsV1:
+    before: [text]
+    after: [text]
+
+fn internal_elf_hosted_linux_crt_inputs_v1(crt: CrtFiles) -> InternalElfCrtInputsV1:
+    """Build ordered hosted-Linux CRT prologue/epilogue for internal ELF links."""
+    var before: [text] = [crt.crt1, crt.crti]
+    if crt.crtbegin != "":
+        before.push(crt.crtbegin)
+    var after: [text] = []
+    if crt.crtend != "":
+        after.push(crt.crtend)
+    after.push(crt.crtn)
+    InternalElfCrtInputsV1(before: before, after: after)
 
 fn internal_elf_as_needed(extra_flags: [text]) -> Result<bool, text>:
     var enabled = false
@@ -1940,8 +1979,9 @@ fn _internal_link_native_with_operations_impl(os: text, arch: text, config: Nati
         val libc = "{libdir}/libc.so.6"
         if not file_exists(libc):
             return Err("internal engine: unsupported host (no {libc} found)")
-        before = [crt.crt1, crt.crti]
-        after = [crt.crtn]
+        val crt_inputs = internal_elf_hosted_linux_crt_inputs_v1(crt)
+        before = crt_inputs.before
+        after = crt_inputs.after
         system_shared = [libc]
         # The CRT directory is target-qualified already. libm.so may be a
         # linker script; the actual DSO is libm.so.6 for the admitted glibc ABI.
@@ -2010,7 +2050,8 @@ fn _internal_link_native_with_operations_impl(os: text, arch: text, config: Nati
         entry: "_start", target: target_arch, mode: mode, interp: interpreter,
         shared_names: shared_names, optional_system_math: optional_system_math,
         runpath: runpath, bind_now: internal_elf_bind_now(config.extra_flags),
-        hash_style: hash_style, as_needed: as_needed, gc_sections: gc_sections)
+        hash_style: hash_style, as_needed: as_needed, gc_sections: gc_sections,
+        allow_multiple_definitions: internal_elf_allow_multiple_definitions(config.extra_flags))
     val linked = elf_link_with_operations(request,
         config.strip_output or internal_elf_strip_all(config.extra_flags),
         config.retained_symbols, operations)

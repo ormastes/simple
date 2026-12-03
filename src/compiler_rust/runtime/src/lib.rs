@@ -216,6 +216,7 @@ unsafe extern "C" {
     pub fn rt_pool_uses_global_fifo_queue() -> i64;
     pub fn rt_pool_uses_work_stealing() -> i64;
     pub fn rt_pool_safepoint() -> i64;
+    pub fn rt_pool_worker_active() -> i64;
     pub fn rt_pool_submitted_count() -> i64;
     pub fn rt_pool_completed_count() -> i64;
     pub fn rt_pool_pending_count() -> i64;
@@ -254,6 +255,9 @@ static SIMPLE_KEEP_RT_POOL_BLOCKED_COUNT: unsafe extern "C" fn() -> i64 = rt_poo
 #[cfg(feature = "runtime-symbol-table")]
 #[used]
 static SIMPLE_KEEP_RT_POOL_SAFEPOINT: unsafe extern "C" fn() -> i64 = rt_pool_safepoint;
+#[cfg(feature = "runtime-symbol-table")]
+#[used]
+static SIMPLE_KEEP_RT_POOL_WORKER_ACTIVE: unsafe extern "C" fn() -> i64 = rt_pool_worker_active;
 #[cfg(feature = "runtime-symbol-table")]
 #[used]
 static SIMPLE_KEEP_RT_POOL_STATE_CREATE: unsafe extern "C" fn(i64) -> i64 = rt_pool_state_create_v1;

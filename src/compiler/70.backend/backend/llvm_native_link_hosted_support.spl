@@ -1,3 +1,4 @@
+use compiler.backend.hosted_startup_extension_policy.{HostedStartupExtensionPolicy}
 use compiler.common.cache_contract.native_initializer_result_v2.{NativeInitializerStartupV2, NativeEntryObjectV2, native_initializer_startup_observe_v2}
 use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io.file_ops.{file_hash_sha256, file_hardlink}
@@ -57,6 +58,7 @@ struct NativeLinkOptions:
     unit_dynlibs: [text] = []
     retained_symbols: [text] = []
     unit_init_symbols: [text] = []
+    startup_extensions: HostedStartupExtensionPolicy = HostedStartupExtensionPolicy.Enabled
     xray_thread_context_v1: bool = false
     xray_startup_consumer_v1: bool = false
 
@@ -192,8 +194,11 @@ pub fn compile_entry_point_c(user_objects: [text], pid: i64, verbose: bool, opt_
         case Err(message): Err(message)
 
 # @allow(primitive_api) cache-contract predicate/scalar: bool validity verdicts and i64 epochs/limits/pids match the sibling v1 cache API surface
-pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, verbose: bool, opt_level: i64, compiler: text = "", target_triple: text = "", xray_thread_context_v1: bool = false, xray_startup_consumer_v1: bool = false, extra_init_symbols: [text] = []) -> Result<NativeEntryObjectV2, text>:
+pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, verbose: bool, opt_level: i64, compiler: text = "", target_triple: text = "", xray_thread_context_v1: bool = false, xray_startup_consumer_v1: bool = false, extra_init_symbols: [text] = [], startup_extensions: HostedStartupExtensionPolicy = HostedStartupExtensionPolicy.Enabled) -> Result<NativeEntryObjectV2, text>:
     """Compile entry point as C source (no llc needed)."""
+    val policy_error = startup_extensions.admission_error(target_triple)
+    if policy_error != "":
+        return Err(policy_error)
     val cc = if native_tool_strict_requested_v1():
         native_tool_strict_resolve_v1("cc")?
     elif compiler != "":
@@ -339,7 +344,7 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
         if cc_ver != "":
             val target_flags = entry_point_c_target_args(target_triple).join("|")
             val entry_key_material = "{cc}\n{cc_ver}\nopt={opt_level}|ext={ext}|target={target_flags}\n{c_source}"
-            val entry_key = sha256_text(entry_key_material).substring(0, 40)
+            val entry_key = sha256_text(startup_extensions.cache_material(entry_key_material)).substring(0, 40)
             val cache_root_env = (env_get("SIMPLE_RT_OBJ_CACHE_DIR") ?? "").trim()
             val cache_base = if cache_root_env != "": cache_root_env else: "{tmp_dir}/simple-rt-objcache"
             entry_cache_dir = "{cache_base}/entry-{entry_key}"

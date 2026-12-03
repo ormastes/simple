@@ -82,7 +82,7 @@ fn _admitted_blocks_have_js(blocks: [BrowserScriptBlock]) -> bool:
         if b.script_type != "text/simple" and not agent_script_is_type(b.script_type):
             return true
     false
-use std.gc_async_mut.web.browser_session.{BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_listener_view, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, browser_history_push_bounded}
+use std.gc_async_mut.web.browser_session.{BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_listener_view, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, BROWSER_IMAGE_ADMITTED, browser_history_push_bounded}
 use std.gc_async_mut.web.browser_session_storage.{sync_storage_runtime_state, pair_value, upsert_pair, is_storage_api_property, is_storage_internal_property, storage_public_key_from_internal, js_value_to_storage_text, storage_pairs_enforce_quota}
 use std.common.js.types.pair.{Pair}
 use std.gc_async_mut.web.browser_session_url.{
@@ -686,6 +686,37 @@ fn _queue_inline_style_background_images(
         _queue_inline_style_background_images(
             child, load, document_url, depth + 1, csp_policy
         )
+
+fn _image_binding_retirable(source: BrowserImageSource) -> bool:
+    source.load_state != BROWSER_IMAGE_ADMITTED and
+        source.render_node_id >= 0 and
+        source.render_node_kind == "background"
+
+fn _inline_background_binding_key(node_id: i64, resolved_url: text) -> text:
+    node_id.to_text() + "\u0000" + resolved_url
+
+# Every (node, resolved URL) inline-background pair in the DOM, uncapped and
+# resolved exactly as `_queue_inline_style_background_images` resolves them.
+fn _collect_inline_background_bindings(
+    node: BeDomNode, document_url: text, depth: i32, found: [text]
+) -> [text]:
+    var out = found
+    if depth >= BROWSER_INLINE_STYLE_MAX_DEPTH:
+        return out
+    val inline_style = be_dom_get_attr(node, "style").trim()
+    if inline_style != "":
+        for authored in _css_background_image_urls(inline_style):
+            out.push(_inline_background_binding_key(
+                node.node_id,
+                collapse_url_dot_segments(
+                    resolve_relative_url(document_url, authored)
+                )
+            ))
+    for child in node.children:
+        out = _collect_inline_background_bindings(
+            child, document_url, depth + 1, out
+        )
+    out
 
 fn _bind_next_body_image_source(
     mut sources: [BrowserImageSource], source_index: i64,
@@ -3158,7 +3189,39 @@ impl BrowserSession:
             render_resource_key, self.document_url
         )
 
+    # Retire a blocked, limit or failed inline-background binding once its
+    # node no longer carries that URL (node removed, URL changed or cleared),
+    # so the next discovery of the URL issues a fresh request. Until then the
+    # binding keeps the node's blocked / load-error paint and suppresses a
+    # retry storm. Stylesheet bindings (`render_node_id < 0`) are positional
+    # (`bind_render_stylesheet_image_urls`) and `src`/`poster` bindings are
+    # not rediscovered here, so both are left alone.
+    me _retire_stale_unadmitted_image_bindings():
+        var candidates = 0
+        for source in self.admitted_image_sources:
+            if _image_binding_retirable(source):
+                candidates = candidates + 1
+        if candidates == 0:
+            return
+        val live = _collect_inline_background_bindings(
+            self.current_dom, self.document_url, 0, []
+        )
+        var retained: [BrowserImageSource] = []
+        for source in self.admitted_image_sources:
+            var keep = not _image_binding_retirable(source)
+            if not keep:
+                val binding = _inline_background_binding_key(
+                    source.render_node_id, source.resolved_url
+                )
+                for current in live:
+                    if current == binding:
+                        keep = true
+            if keep:
+                retained.push(source)
+        self.admitted_image_sources = retained
+
     me _reconcile_dynamic_image_sources(load: BrowserLoadState?):
+        self._retire_stale_unadmitted_image_bindings()
         val admitted_count = self.admitted_image_sources.len()
         var known_sources: [BrowserImageSource] = []
         for source in self.admitted_image_sources:

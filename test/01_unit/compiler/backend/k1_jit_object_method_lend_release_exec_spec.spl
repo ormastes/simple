@@ -1,0 +1,169 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+"""
+# Instances lent to methods are released correctly on the Cranelift JIT lane (todo 611, slice 3)
+
+`object_method_lend_release_spec.spl` pins the MIR shape. This spec runs the
+generated code on the kernel-facing Cranelift JIT lane. `main` returns a
+checksum, so releasing a live instance, or corrupting a kept one, changes the
+value.
+
+The fixture churns eight short-lived instances per iteration: receivers and
+arguments of `fn` and `me` methods, a struct receiver, a factory result lent to
+a `me` method, a forwarding-factory result lent on through two callees, an
+instance passed to a same-name free function, a mutual recursion and a
+recursive method. Seven other instances are returned or stored by a method (at
+the bottom of a recursion, behind a forwarding callee, by a method that shares
+its name with a borrowing one) before the churn and are read after it.
+
+Environment:
+- `OBJ_RELEASE_CHURN` overrides the iteration count; `OBJ_RELEASE_OFF=1` lowers
+  without the release. Both exist for RSS measurements.
+- `OBJ_RELEASE_CONTROL=1` runs the positive control: the `rt_free` of `main`
+  is doubled in the MIR and the module is executed. The process is expected to
+  die (`SIMPLE_MEM_HARDEN=1` reports the double free).
+"""
+
+# @tag: unit, compiler, backend, jit, memory
+
+use std.spec.*
+use std.io_runtime.{env_get}
+use compositions.kernel_llvm_cranelift.compiler.driver.bootstrap_k1_selected.{install_selected_k1_backend_table_v1}
+use compiler.backend.static_jit_lane.{installed_k1_jit_lane_name_v1, k1_jit_lane_run_modules_v1}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, CompileResult}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+fn method_exec_churn_count() -> i64:
+    val raw = env_get("OBJ_RELEASE_CHURN") ?? ""
+    if raw == "":
+        return 100000
+    raw.parse_int()
+
+fn method_exec_source(n: i64) -> text:
+    "class Pt:\n    var x: i64\n    var y: i64\n\n    fn sum() -> i64:\n        self.x + self.y\n\n    me bump():\n        self.x = self.x + 1\n\n    fn add(o: Pt) -> i64:\n        self.x + o.x\n\n    me absorb(o: Pt):\n        self.x = self.x + o.y\n\n    fn total() -> i64:\n        self.sum() + self.x\n\n    fn depth(n: i64) -> i64:\n        if n <= 0:\n            return self.x\n        self.depth(n - 1) + 1\n\n    fn keep() -> Pt:\n        self\n\n    fn into(b: Box) -> i64:\n        b.held = self\n        self.y\n\n    fn deep_keep(n: i64) -> Pt:\n        if n <= 0:\n            return self\n        self.deep_keep(n - 1)\n\nstruct Sv:\n    a: i64\n    b: i64\n\n    fn tot() -> i64:\n        self.a + self.b\n\nclass Box:\n    var held: Pt\n\n    me hold(o: Pt):\n        self.held = o\n\n    me add(o: Pt) -> i64:\n        self.held = o\n        o.x\n\n    fn peek() -> i64:\n        self.held.sum()\n\nfn sum(p: Pt) -> i64:\n    p.x * 2 + p.y\n\nfn take(p: Pt) -> i64:\n    p.x + p.y\n\nfn fwd(p: Pt) -> i64:\n    take(p) + 1\n\nfn fwd2(p: Pt) -> i64:\n    fwd(p) + p.sum()\n\nfn ping(p: Pt, n: i64) -> i64:\n    if n <= 0:\n        return p.x\n    pong(p, n - 1)\n\nfn pong(p: Pt, n: i64) -> i64:\n    ping(p, n - 1) + 1\n\nfn stash_rec(p: Pt, b: Box, n: i64) -> i64:\n    if n <= 0:\n        b.held = p\n        return p.x\n    stash_rec(p, b, n - 1)\n\nfn fwd_stash(p: Pt, b: Box) -> i64:\n    stash_rec(p, b, 2) + 1\n\nfn fwd_keep(p: Pt) -> Pt:\n    p.keep()\n\nfn make(v: i64) -> Pt:\n    Pt(x: v, y: 2)\n\nfn make_fwd(v: i64) -> Pt:\n    make(v + 1)\n\nfn make_bound(v: i64) -> Pt:\n    val p = make(v)\n    p.bump()\n    p\n\nfn churn(n: i64) -> i64:\n    var total = 0\n    var i = 0\n    while i < n:\n        val a = Pt(x: i, y: 1)\n        val b = make(i)\n        b.bump()\n        val c = Pt(x: i, y: 3)\n        val d = Pt(x: 1, y: i)\n        val r3 = c.add(d)\n        d.absorb(c)\n        val s = Sv(a: i, b: 5)\n        val e = make_fwd(i)\n        val f = Pt(x: i, y: 0)\n        val g = make_bound(i)\n        total = total + a.sum() + b.total() + r3 + d.x + s.tot() + fwd2(e) + sum(f) + ping(f, 4) + f.depth(3) + g.x\n        i = i + 1\n    total\n\nfn skip(n: i64) -> i64:\n    var total = 0\n    var i = 0\n    while i < n:\n        i = i + 1\n        val p = make(i)\n        if p.sum() % 2 == 0:\n            continue\n        if p.total() > 150:\n            break\n        p.bump()\n        total = total + p.x\n    total\n\nfn kept(n: i64) -> i64:\n    val k1 = Pt(x: 11, y: 22)\n    val k1r = k1.keep()\n    val k2 = Pt(x: 5, y: 6)\n    val k2r = fwd_keep(k2)\n    val k3 = Pt(x: 7, y: 70)\n    val bx = Box(held: k1)\n    val r3 = k3.into(bx)\n    val k4 = Pt(x: 60, y: 1)\n    val hb = Box(held: k1)\n    hb.hold(k4)\n    val k5 = make(9)\n    val hb2 = Box(held: k1)\n    val r5 = hb2.add(k5)\n    val k6 = make_fwd(30)\n    val hb3 = Box(held: k1)\n    val r6 = fwd_stash(k6, hb3)\n    val k7 = make_bound(80)\n    val k7r = k7.deep_keep(3)\n    val mid = churn(n)\n    mid + k1r.sum() + k2r.sum() + r3 + bx.held.sum() + hb.peek() + r5 + hb2.held.x + r6 + hb3.held.sum() + k7r.sum() + k1.x + k4.y\nfn main() -> i64:\n    val lone = Pt(x: 7, y: 9)\n    val t = kept({n})\n    t + skip(1000) + lone.total()\n"
+
+fn method_exec_expected(n: i64) -> i64:
+    # churn, per iteration: a.sum (i + 1) + b.total (2i + 4) + c.add(d) (i + 1)
+    # + d.x 4 + s.tot (i + 5) + fwd2(e) (2i + 7) + sum(f) 2i + ping (i + 2)
+    # + f.depth (i + 3) + g.x (i + 1) = 12i + 28
+    val churn = 6 * n * (n - 1) + 28 * n
+    # kept: k1r 33, k2r 11, into 70, bx.held 77, hb.peek 61, hb2.add 9,
+    # hb2.held.x 9, fwd_stash 32, hb3.held 33, k7r 83, k1.x 11, k4.y 1 = 430
+    # skip(1000): odd i up to 73 add i + 1 = 1406; lone.total() = 23
+    churn + 430 + 1406 + 23
+
+# Fatal MIR lowering errors of every fixture lowered so far (must stay empty:
+# the todo 611 proof re-checks report through `error_fatal`).
+var _METHOD_EXEC_FATALS = ""
+
+fn method_exec_lower(src: text, enabled: bool) -> MirModule:
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_literal_object_locals = enabled
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    val lowered = mir_lowering.lower_module(hir)
+    for lowering_error in mir_lowering.errors:
+        if lowering_error.fatal:
+            _METHOD_EXEC_FATALS = _METHOD_EXEC_FATALS + lowering_error.message + "; "
+    lowered
+
+fn method_exec_is_rt_free(inst: MirInst) -> bool:
+    match inst.kind:
+        case MirInstKind.Call(_, callee, _):
+            match callee.kind:
+                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                    name == "rt_free"
+                case _: false
+        case _: false
+
+fn method_exec_rt_free_calls(mir: MirModule) -> i64:
+    var count = 0
+    for function in mir.functions.values():
+        for block in function.blocks:
+            for inst in block.instructions:
+                if method_exec_is_rt_free(inst):
+                    count = count + 1
+    count
+
+fn method_exec_is_main(name: text) -> bool:
+    name == "main" or name.ends_with(".main") or name.ends_with("__main")
+
+fn method_exec_double_free_main(mir: MirModule) -> MirModule:
+    """Positive control: repeat every rt_free call of `main`."""
+    var out = mir
+    for key in mir.functions.keys():
+        var function = mir.functions[key]
+        if method_exec_is_main(function.name):
+            var blocks: [MirBlock] = []
+            for block in function.blocks:
+                var patched = block
+                var insts: [MirInst] = []
+                for inst in block.instructions:
+                    insts = insts.push(inst)
+                    if method_exec_is_rt_free(inst):
+                        insts = insts.push(inst)
+                patched.instructions = insts
+                blocks = blocks.push(patched)
+            function.blocks = blocks
+            out.functions[key] = function
+    out
+
+fn method_exec_verdict(result: CompileResult) -> text:
+    match result:
+        case Success(value): "success:{value ?? "<nil>"}"
+        case CodegenError(message): "codegen-error:{message}"
+        case RuntimeError(message): "runtime-error:{message}"
+        case _: "other"
+
+describe "method-lent object release on the Cranelift JIT lane":
+
+    it "computes the checksum with the release on":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        expect(installed_k1_jit_lane_name_v1()).to_equal("cranelift")
+        val n = method_exec_churn_count()
+        val enabled = (env_get("OBJ_RELEASE_OFF") ?? "") != "1"
+        val mir = method_exec_lower(method_exec_source(n), enabled)
+        expect(_METHOD_EXEC_FATALS).to_equal("")
+        if enabled:
+            # churn 8; skip 3 (continue, break, fall-through); kept 4 (the
+            # Boxes; the seven instances they or a method keep stay); main 1
+            expect(method_exec_rt_free_calls(mir)).to_equal(16)
+        else:
+            expect(method_exec_rt_free_calls(mir)).to_equal(0)
+        expect(method_exec_verdict(k1_jit_lane_run_modules_v1([mir]))).to_equal("success:{method_exec_expected(n)}")
+
+    it "computes the same checksum with the release off":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        val mir = method_exec_lower(method_exec_source(1000), false)
+        expect(method_exec_rt_free_calls(mir)).to_equal(0)
+        expect(method_exec_verdict(k1_jit_lane_run_modules_v1([mir]))).to_equal("success:{method_exec_expected(1000)}")
+
+    it "positive control: doubling the free of main is built, and executed only on request":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        val mir = method_exec_lower(method_exec_source(10), true)
+        val doubled = method_exec_double_free_main(mir)
+        expect(method_exec_rt_free_calls(doubled)).to_equal(method_exec_rt_free_calls(mir) + 1)
+        if (env_get("OBJ_RELEASE_CONTROL") ?? "") == "1":
+            # Expected to abort the process: a double free of an instance block.
+            print "CONTROL: executing doubled rt_free"
+            val verdict = method_exec_verdict(k1_jit_lane_run_modules_v1([doubled]))
+            print "CONTROL: survived with {verdict}"
+            expect(verdict).to_equal("control must not survive")

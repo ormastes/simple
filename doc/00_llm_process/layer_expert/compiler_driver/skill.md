@@ -395,6 +395,12 @@ age-based. Do not reintroduce `file_lock` in `src/app/compiler_entrypoint/`,
   length. A `text` subject never matches (decided at compile time); an
   optional array/tuple subject gets a nil test. Declared arrays and tuples
   lower unchanged. Same record, item 8.
+- A JIT loop back edge no longer calls `rt_pool_safepoint` off the pool: the
+  function reads `rt_pool_worker_active()` once at the top of its entry block
+  and each back edge tests that value (`compile_jit_safepoint`,
+  `codegen/instr/calls.rs`). Sound because a thread's worker flag is set once
+  and never cleared. Tight index loops -22%..-48% vs release `df8fade8082`. Ordinary JIT only; AOT
+  still calls the safepoint every iteration.
 - Measuring JIT loops on this host: pin to one X925 core (`taskset -c`, cores
   5-9 and 15-19; the others are A725), read user CPU, and judge a tight loop
   on a set of layout variants, never one program. Dump JIT code with
