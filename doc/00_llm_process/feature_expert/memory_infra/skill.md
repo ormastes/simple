@@ -271,3 +271,18 @@ an unrelated one can halve it. Count live blocks with a malloc-interposing
 shim and sweep the loop count before reading an RSS pair. Record: the
 "Fresh call argument temporary" section of
 `doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`.
+
+## In-place literals, lent entry copies, heap-`Err` results (seed, 2026-12-03)
+
+Three per-call leaks closed in the seed: an inline struct-literal field is
+built in place (no site-F copy, no leaked source block); a by-value struct
+parameter passed only to copying parameters is freed on exit, with its
+deep-copied inner blocks when every other mention is a scalar read; and
+`Result<S, text>` results are released, the payload free gated on the `Ok`
+variant. 2M-iteration probes: `make(i)` 2.0M live blocks -> 10 (145 -> 1 MB),
+`drop_relay(make(i))` 6.0M -> 10 (577 -> 1 MB), text-`Err` `make_ok(i)` 8.0M
+-> 20 (702 -> 1 MB). Still leaking: a named literal local bound in a loop, an
+`Err` payload nobody else holds, blocks below the first inner level. Record:
+"Inline literal built in place", "Entry copy lent to a copying parameter" and
+"Heap `Err` payload" in
+`doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`.

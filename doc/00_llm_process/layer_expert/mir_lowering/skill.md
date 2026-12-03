@@ -1233,3 +1233,27 @@ producer) and `release_struct_arg_temps_v1` frees it after the call only if the 
 carries that register at that position exactly once. Spec:
 `test/01_unit/compiler/50.mir/returned_struct_arg_temp_free_spec.spl`. Bug doc: "Arg temp free
 twin" in `doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`.
+
+## Site F in place, entry-copy exit plan, gated wrapped release (seed, 2026-12-03)
+
+- Site F (`lower_struct_init_expr`): a field initialiser that is an inline
+  `StructInit` of exactly the declared field type, and lowered to a
+  `MirInst::StructInit` of that type, is stored without `copy_if_value_type`
+  (`is_inline_struct_literal_block`). Anything else keeps the copy.
+- Site-J exit free: `returned_struct_free::param_copy_exit_plan` replaces the
+  bare `struct_param_copy_escapes` gate. A bare argument at an
+  `entry_copy_params` position is a lend, not an escape (a result leaf IS an
+  escape here); each lend must be confirmed by `confirm_param_copy_lends`
+  (plain `Call <callee>`, operand count, a `Load` of the parameter slot at
+  that position) or the copy is kept. `ParamCopyFree::inner` lists the
+  deep-copied blocks freed with it, only when all other mentions are scalar
+  field reads. Trap: a `mut` relay returns the caller's block, so "every
+  callee copies anyway" is false; sabotaging the lend rule SEGVs.
+- `emit_wrapped_release`: the seed gates the payload free on the heap tag
+  only, so a `Result` with a heap `Err` type (`WrappedStruct::err_gated`) must
+  read `rt_enum_check_variant(r, 0, Ok)` BEFORE `rt_enum_release_fresh` and
+  free the payload in the `Ok` branch only. Count tests cannot see a missing
+  gate; `returned_result_free.rs` has a reachability test for it.
+
+Tests: `struct_literal_inline_field_in_place.rs`,
+`struct_param_copy_exit_free.rs`, `returned_result_free.rs`.

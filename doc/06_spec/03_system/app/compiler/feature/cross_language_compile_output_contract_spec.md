@@ -16,3 +16,5 @@ Real qualification additionally requires the canonical Stage 3/4 compiler proven
 The direct controller additionally rejects unavailable provenance, distinguishes partial controls from complete qualification, and requires canonical content revalidation after measurement before admitting any comparison.
 
 Windows extensionless MSYS tool discovery is resolved to the physical executable before SHA-256 admission.
+
+The fresh-app target is 500 ms for every measured Simple compile and link. The first warmup starts with empty campaign-owned caches. Later fresh projects must start with empty app caches, emit one complete runtime fast-path trace whose entry count fits the preexisting object inventory in the reported cache directory, preserve the nonempty runtime object set byte-for-byte, and pass executable output validation. The receipt records the maximum measured duration. The warm dependency in this fixture is the compiler runtime.

@@ -3400,12 +3400,19 @@ impl<'a> MirLowerer<'a> {
     /// `rt_enum_release_fresh` (which keeps interned, singleton and
     /// scope-owned boxes), then free the payload's OUTER block behind the
     /// heap-tag check. The callee's `Err`/`None` payloads are scalars or nil,
-    /// so only an `Ok`/`Some` struct block passes that check.
+    /// so only an `Ok`/`Some` struct block passes that check -- unless the
+    /// wrapper type is `err_gated` (`Result<S, text>`, ...): an `Err` payload
+    /// may then be a heap handle too, so the variant is read while the box is
+    /// alive and the payload free runs only in the `Ok` branch. The `Err`
+    /// payload is never read as a struct and never freed.
     /// `inner` are the payload struct's solely-owned inner value-struct
     /// fields (`fresh_inner_fields` of the callee), freed with the payload's
     /// outer block; `wrapper_ty` names the `Result`/`Option` type.
     fn emit_wrapped_release(&mut self, value: VReg, wrapper_ty: TypeId, inner: &[(usize, TypeId)]) -> MirLowerResult<()> {
-        let payload = self.with_func(|func, current_block| {
+        let shape = self.wrapped_value_struct(wrapper_ty);
+        let err_gated = shape.is_none_or(|s| s.err_gated);
+        let ok_disc = Self::enum_variant_discriminant("Ok");
+        let (payload, is_ok) = self.with_func(|func, current_block| {
             let payload = func.new_vreg();
             let released = func.new_vreg();
             let block = func.block_mut(current_block).unwrap();
@@ -3414,17 +3421,61 @@ impl<'a> MirLowerer<'a> {
                 target: CallTarget::from_name("rt_enum_payload"),
                 args: vec![value],
             });
+            // Same test `r.is_ok()` lowers to (enum id 0: the builtin Result
+            // lane). It must read the box before the release below frees it.
+            let is_ok = err_gated.then(|| {
+                let id_reg = func.new_vreg();
+                let disc_reg = func.new_vreg();
+                let is_ok = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::ConstInt { dest: id_reg, value: 0 });
+                block.instructions.push(MirInst::ConstInt {
+                    dest: disc_reg,
+                    value: ok_disc,
+                });
+                block.instructions.push(MirInst::Call {
+                    dest: Some(is_ok),
+                    target: CallTarget::from_name("rt_enum_check_variant"),
+                    args: vec![value, id_reg, disc_reg],
+                });
+                is_ok
+            });
+            let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::Call {
                 dest: Some(released),
                 target: CallTarget::from_name("rt_enum_release_fresh"),
                 args: vec![value],
             });
-            payload
+            (payload, is_ok)
         })?;
-        match self.wrapped_value_struct(wrapper_ty) {
-            Some(shape) => self.emit_guarded_struct_free_with_inner(payload, shape.payload, inner),
-            None => self.emit_guarded_struct_free(payload),
+        let join = match is_ok {
+            Some(is_ok) => {
+                let (ok_block, join) = self.with_func(|func, current_block| {
+                    let ok_block = func.new_block();
+                    let join = func.new_block();
+                    func.block_mut(current_block).unwrap().terminator = Terminator::Branch {
+                        cond: is_ok,
+                        then_block: ok_block,
+                        else_block: join,
+                    };
+                    (ok_block, join)
+                })?;
+                self.set_current_block(ok_block)?;
+                Some(join)
+            }
+            None => None,
+        };
+        match shape {
+            Some(shape) => self.emit_guarded_struct_free_with_inner(payload, shape.payload, inner)?,
+            None => self.emit_guarded_struct_free(payload)?,
         }
+        if let Some(join) = join {
+            self.with_func(|func, current_block| {
+                func.block_mut(current_block).unwrap().terminator = Terminator::Jump(join);
+            })?;
+            self.set_current_block(join)?;
+        }
+        Ok(())
     }
 
     /// Free the OUTER block of a struct handle in `value` with `rt_free`,

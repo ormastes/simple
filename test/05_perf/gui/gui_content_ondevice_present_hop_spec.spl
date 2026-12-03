@@ -1,0 +1,451 @@
+# @jit_spec_entry
+# @req REQ-2D-OFFLOAD-002
+# @cover src/os/compositor/host_compositor_core.spl 5%
+# @cover src/lib/gc_async_mut/ui/gui_content_renderer.spl 10%
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl 2%
+# @tag: perf, gui, compositor, wm, engine2d, vulkan, gpu_offload, rss
+"""A GUI content window reaches a same-device compositor without a host copy.
+
+Replan item R8; design
+`doc/03_plan/ui/gpu_offload/ondevice_present_path_2026-12-01.md`. When the
+hosted compositor's Draw IR executor is an offscreen Vulkan engine,
+`HostCompositor.render_frame_engine2d` leaves each GUI-session window on its
+retained engine (`GuiContentEngineCache.render_device_resident`), hands the
+shared WM renderer a pixel-free `WmContentFrame`, and the executor composites
+the window's device layer (`engine2d_resolved_draw_ir_device_image`). The
+only readback left in the frame is the compositor's own result, which its CPU
+presenter needs.
+
+This spec drives that product path on a headless host and requires
+
+- the window's receipt says `device_resident`, `vulkan`, 0 pixels, on every
+  frame, and no frame is refused;
+- the hop makes no host copy: per frame the device host performs exactly one
+  full-surface readback fewer than a control host with the hop switched off
+  (`gui_content_device_hop_off`), and no other device->host copy more;
+- 0 px: the window's content rect equals a one-shot software render of the
+  same tree, and the whole desktop equals the control host's, with the tree
+  alternated every frame;
+- fail closed: a software executor and a stopped hop render through
+  `render_selected`; a superseded frame, a foreign device and a released
+  engine resolve to no device image; a software engine given a device image
+  reports `image-device-layer` and renders nothing for it;
+- array capacity and RSS per frame stay bounded over a churn of device frames
+  on one retained engine.
+
+Real window present is not exercised: no ICD on the GPU host exposes a window
+surface (todo row 518); a window swapchain executor keeps the pixel path.
+
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/gui/gui_content_ondevice_present_hop_spec.spl`
+`ODP_CHURN_FRAMES=<n>` lengthens the churn; `ODP_4K=1` adds the 3840x2160
+timing pass (medians of 5, arms alternated).
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{file_read, env_get}
+use common.ui.builder.{build_tree, column, row, label, button, checkbox}
+use common.ui.widget.{UIEvent, UITree}
+use common.ui.draw_ir.{
+    DRAW_IR_SOURCE_WM_SCENE, draw_ir_batch_with_source, draw_ir_composition,
+    draw_ir_embedding_config, draw_ir_image_command, draw_ir_rect,
+    draw_ir_source_info
+}
+use common.window_protocol.geometry.{Size}
+use nogc_sync_mut.ui.session.{UISession}
+use os.compositor.host_compositor_entry.{HostCompositor}
+use os.compositor.compositor_engine2d.{Engine2dCompositorBackend}
+use os.compositor.host_wm_theme_bootstrap.{install_default_host_wm_theme}
+use common.ui.wm_chrome_theme.{reset_wm_chrome_theme}
+use os.userlib.ipc_protocol.{COMP_CREATE_WINDOW}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan.{
+    vulkan_readback_count, vulkan_host_mirror_refresh_count
+}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
+    engine2d_draw_ir_adv_composition_with_images,
+    engine2d_resolved_draw_ir_device_image
+}
+use std.gc_async_mut.ui.gui_content_renderer.{
+    GuiContentEngineCache, gui_session_content_frame_on_backend
+}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes}
+use test.helpers.gpu_offload_perf_ratchet.{
+    gpu_perf_now_us, gpu_perf_median, gpu_perf_count_mismatches
+}
+
+extern fn rt_is_jit_runtime() -> bool
+
+val DESK_W: i32 = 1280
+val DESK_H: i32 = 800
+val WIN_X: i32 = 660
+val WIN_Y: i32 = 40
+val WIN_W: i32 = 600
+val WIN_H: i32 = 500
+# Window 600x500 -> content 592x464 (8 px frame, 36 px title + border).
+val CONTENT_W: i32 = 592
+val CONTENT_H: i32 = 464
+val FRAMES: i64 = 8
+val CHURN_FRAMES: i64 = 40
+# Bounds are set from the measurements below; the pixel hop on the same lane
+# keeps a clipped copy of the content frame too.
+val MAX_CAPACITY_KB_PER_FRAME: i64 = 3000
+val CAPACITY_NOISE_KB: i64 = 256
+val RSS_NOISE_KB: i64 = 2000
+
+fn _rss_kb() -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with("VmRSS:"):
+            return line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+    -1
+
+fn scene_tree(checked: bool) -> UITree:
+    build_tree(column("root", [
+        label("title", "Settings"),
+        row("actions", [button("ok", "OK", "accept"), button("cancel", "Cancel", "reject")]),
+        checkbox("remember", "Remember me", checked),
+    ]))
+
+fn scene_session(checked: bool, w: i32, h: i32) -> UISession:
+    var session = UISession.new(scene_tree(checked))
+    session.dispatch(UIEvent.Resize(w, h))
+    session
+
+fn oracle_pixels(checked: bool) -> [u32]:
+    var session = scene_session(checked, CONTENT_W, CONTENT_H)
+    gui_session_content_frame_on_backend(
+        session, "1", "", 0, 0, CONTENT_W, CONTENT_H, 1, 1, [], "software").frame.pixels
+
+fn content_mismatches(desktop: [u32], oracle: [u32]) -> i64:
+    if desktop.len() != (DESK_W * DESK_H).to_i64() or oracle.len() != (CONTENT_W * CONTENT_H).to_i64():
+        return -1
+    var bad: i64 = 0
+    var row_i: i32 = 0
+    while row_i < CONTENT_H:
+        var col: i32 = 0
+        while col < CONTENT_W:
+            if desktop[(WIN_Y + 32 + row_i) * DESK_W + WIN_X + 4 + col] != oracle[row_i * CONTENT_W + col]:
+                bad = bad + 1
+            col = col + 1
+        row_i = row_i + 1
+    bad
+
+# reason: spec fixture geometry in pixels.
+# @allow(primitive_api)
+fn new_host(desk_w: i32, desk_h: i32, x: i32, y: i32, w: i32, h: i32) -> HostCompositor:
+    var comp = HostCompositor.new_headless(Size.wh(desk_w, desk_h))
+    comp.apply_bridge_request(
+        1, 10, COMP_CREATE_WINDOW.to_i64(), 0, "GUI", x, y, w, h,
+        "", 99, "wm.gui")
+    expect(comp.attach_window_gui_tree(1, scene_tree(true))).to_equal(true)
+    comp
+
+fn churn_frames() -> i64:
+    val raw = env_get("ODP_CHURN_FRAMES")
+    if raw != "":
+        return raw.to_int() ?? CHURN_FRAMES
+    CHURN_FRAMES
+
+fn vulkan_ready() -> bool:
+    val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+    expect(is_jit).to_equal(true)
+    if not backend_probe_initialized(Engine2D.probe_backend_viable("vulkan")):
+        print "[ondevice-hop] vulkan: not exercised (probe not initialized)"
+        return false
+    true
+
+# [capacity KB and RSS KB per frame, both summed over the render calls only, frames
+#  refused, frames off the expected lane, mismatched content px, engines created]
+fn churn(hop_off: bool, frames: i64) -> [i64]:
+    val oracle_on = oracle_pixels(true)
+    val oracle_off = oracle_pixels(false)
+    var host = new_host(DESK_W, DESK_H, WIN_X, WIN_Y, WIN_W, WIN_H)
+    if hop_off:
+        host.gui_content_device_hop_off = "spec-control"
+    val expected_source = if hop_off: "device_readback" else: "device_resident"
+    var exec = Engine2dCompositorBackend.create_named(DESK_W, DESK_H, "vulkan")
+    var grown: i64 = 0
+    var rss_grown: i64 = 0
+    var refused: i64 = 0
+    var off_lane: i64 = 0
+    var mismatches: i64 = 0
+    val warm: i64 = 6
+    var n: i64 = 0
+    while n < warm + frames:
+        val on = (n % 2) == 0
+        expect(host.attach_window_gui_tree(1, scene_tree(on))).to_equal(true)
+        host.dirty.add_full_screen(DESK_W, DESK_H)
+        val rss_before = _rss_kb()
+        val before = heap_array_capacity_bytes()
+        if not host.render_frame_engine2d(exec):
+            refused = refused + 1
+        val after = heap_array_capacity_bytes()
+        val rss_after = _rss_kb()
+        if n >= warm:
+            grown = grown + (after - before)
+            rss_grown = rss_grown + (rss_after - rss_before)
+        if (host.gui_content_receipts.len() != 1 or
+            host.gui_content_receipts[0].readback_source != expected_source):
+            off_lane = off_lane + 1
+        mismatches = mismatches + content_mismatches(
+            host.pure_simple_pixel_buffer(), if on: oracle_on else: oracle_off)
+        n = n + 1
+    val cap_kb = grown / 1024 / frames
+    val rss_kb = rss_grown / frames
+    val engines = host.gui_content_engines.engines_created
+    print "[ondevice-hop] churn compositor vulkan content {CONTENT_W}x{CONTENT_H} hop={expected_source}: frames={frames} capacity_kb_per_frame={cap_kb} rss_kb_per_frame={rss_kb} mismatches={mismatches} refused={refused} off_lane={off_lane} engines_created={engines}"
+    host.release_gui_content_engines()
+    exec.shutdown()
+    [cap_kb, rss_kb, refused, off_lane, mismatches, engines]
+
+describe "GUI content window on-device present hop":
+    it "composites the window on the compositor's device with no host copy at 0 px":
+        # @req REQ-2D-OFFLOAD-002
+        val _theme = install_default_host_wm_theme()
+        if vulkan_ready():
+            val oracle_on = oracle_pixels(true)
+            val oracle_off = oracle_pixels(false)
+            expect(gpu_perf_count_mismatches(oracle_on, oracle_off) > 0).to_equal(true)
+            step("Control for the second counter: a present with no prior readback moves it")
+            val probe_made = Engine2D.create_requested_backend(64, 64, "vulkan")
+            expect(probe_made.is_ok()).to_equal(true)
+            if val Ok(probe_live) = probe_made:
+                var probe = probe_live
+                probe.clear(0xFF204060u32)
+                probe.submit_batch()
+                val p0 = vulkan_host_mirror_refresh_count()
+                probe.present()
+                expect(vulkan_host_mirror_refresh_count() - p0).to_equal(1)
+                probe.shutdown()
+            var device_host = new_host(DESK_W, DESK_H, WIN_X, WIN_Y, WIN_W, WIN_H)
+            var control_host = new_host(DESK_W, DESK_H, WIN_X, WIN_Y, WIN_W, WIN_H)
+            control_host.gui_content_device_hop_off = "spec-control"
+            var device_exec = Engine2dCompositorBackend.create_named(DESK_W, DESK_H, "vulkan")
+            var control_exec = Engine2dCompositorBackend.create_named(DESK_W, DESK_H, "vulkan")
+            var device_readbacks: i64 = 0
+            var device_other: i64 = 0
+            var control_readbacks: i64 = 0
+            var control_other: i64 = 0
+            var refused: i64 = 0
+            var off_lane: i64 = 0
+            var content_bad: i64 = 0
+            var desktop_bad: i64 = 0
+            var n: i64 = 0
+            while n < FRAMES:
+                val on = (n % 2) == 0
+                step("Device host: the window stays on the device")
+                expect(device_host.attach_window_gui_tree(1, scene_tree(on))).to_equal(true)
+                device_host.dirty.add_full_screen(DESK_W, DESK_H)
+                val r0 = vulkan_readback_count()
+                val m0 = vulkan_host_mirror_refresh_count()
+                if not device_host.render_frame_engine2d(device_exec):
+                    refused = refused + 1
+                device_readbacks = device_readbacks + (vulkan_readback_count() - r0)
+                device_other = device_other + (vulkan_host_mirror_refresh_count() - m0)
+                if device_host.gui_content_receipts.len() != 1:
+                    off_lane = off_lane + 1
+                elif (device_host.gui_content_receipts[0].readback_source != "device_resident" or
+                      device_host.gui_content_receipts[0].resolved_backend != "vulkan" or
+                      device_host.gui_content_receipts[0].pixel_count != 0 or
+                      device_host.gui_content_receipts[0].device_identity <= 0 or
+                      device_host.gui_content_receipts[0].gpu_fallback_reason != ""):
+                    off_lane = off_lane + 1
+                step("Control host: the same frame through the pixel hop")
+                expect(control_host.attach_window_gui_tree(1, scene_tree(on))).to_equal(true)
+                control_host.dirty.add_full_screen(DESK_W, DESK_H)
+                val r1 = vulkan_readback_count()
+                val m1 = vulkan_host_mirror_refresh_count()
+                if not control_host.render_frame_engine2d(control_exec):
+                    refused = refused + 1
+                control_readbacks = control_readbacks + (vulkan_readback_count() - r1)
+                control_other = control_other + (vulkan_host_mirror_refresh_count() - m1)
+                expect(control_host.gui_content_receipts.len()).to_equal(1)
+                expect(control_host.gui_content_receipts[0].readback_source).to_equal("device_readback")
+                val device_desktop = device_host.pure_simple_pixel_buffer()
+                content_bad = content_bad + content_mismatches(
+                    device_desktop, if on: oracle_on else: oracle_off)
+                desktop_bad = desktop_bad + gpu_perf_count_mismatches(
+                    device_desktop, control_host.pure_simple_pixel_buffer())
+                n = n + 1
+            print "[ondevice-hop] compositor vulkan {DESK_W}x{DESK_H} content {CONTENT_W}x{CONTENT_H}: frames={FRAMES} device_readbacks={device_readbacks} control_readbacks={control_readbacks} device_other_host_copies={device_other} control_other_host_copies={control_other} content_mismatches={content_bad} desktop_mismatches={desktop_bad} refused={refused} off_lane={off_lane} hop_off={device_host.gui_content_device_hop_off}"
+            expect(refused).to_equal(0)
+            expect(off_lane).to_equal(0)
+            expect(device_host.gui_content_device_hop_off).to_equal("")
+            expect(control_readbacks - device_readbacks).to_equal(FRAMES)
+            expect(device_other <= control_other).to_equal(true)
+            expect(content_bad).to_equal(0)
+            expect(desktop_bad).to_equal(0)
+            expect(device_host.gui_content_engines.engines_created).to_equal(1)
+            device_host.release_gui_content_engines()
+            control_host.release_gui_content_engines()
+            device_exec.shutdown()
+            control_exec.shutdown()
+        reset_wm_chrome_theme()
+
+    it "fails closed to the pixel path":
+        # @req REQ-2D-OFFLOAD-002
+        val _theme = install_default_host_wm_theme()
+        if vulkan_ready():
+            step("A software executor never asks for a device frame")
+            var soft_host = new_host(DESK_W, DESK_H, WIN_X, WIN_Y, WIN_W, WIN_H)
+            var soft_exec = Engine2dCompositorBackend.create_named(DESK_W, DESK_H, "software")
+            soft_host.dirty.add_full_screen(DESK_W, DESK_H)
+            expect(soft_host.render_frame_engine2d(soft_exec)).to_equal(true)
+            expect(soft_host.gui_content_receipts.len()).to_equal(1)
+            expect(soft_host.gui_content_receipts[0].readback_source != "device_resident").to_equal(true)
+            expect(soft_host.gui_content_receipts[0].pixel_count).to_equal((CONTENT_W * CONTENT_H).to_i64())
+            expect(soft_host.gui_content_device_frames.len()).to_equal(0)
+            expect(soft_host.gui_content_device_hop_off).to_equal("")
+            expect(content_mismatches(soft_host.pure_simple_pixel_buffer(), oracle_pixels(true))).to_equal(0)
+            soft_host.release_gui_content_engines()
+            soft_exec.shutdown()
+
+            step("The cache hands a layer only for the live frame on the consumer's device")
+            var cache = GuiContentEngineCache.empty()
+            for backend in ["cpu", "software", "auto", "", "cuda_vulkan"]:
+                val declined = cache.render_device_resident(
+                    scene_session(true, CONTENT_W, CONTENT_H), "1", CONTENT_W, CONTENT_H, 1, 1, [], backend)
+                expect(declined.decline_reason != "").to_equal(true)
+                expect(declined.provenance).to_equal("not_rendered")
+            expect(cache.engines_created).to_equal(0)
+            val first = cache.render_device_resident(
+                scene_session(true, CONTENT_W, CONTENT_H), "1", CONTENT_W, CONTENT_H, 2, 2, [], "vulkan")
+            expect(first.decline_reason).to_equal("")
+            expect(cache.device_frame_layer(first, first.device_identity).is_some()).to_equal(true)
+            expect(cache.device_frame_layer(first, first.device_identity + 1).is_some()).to_equal(false)
+            expect(cache.device_frame_layer(first, 0).is_some()).to_equal(false)
+            val second = cache.render_device_resident(
+                scene_session(false, CONTENT_W, CONTENT_H), "1", CONTENT_W, CONTENT_H, 3, 3, [], "vulkan")
+            expect(second.decline_reason).to_equal("")
+            expect(cache.device_frame_layer(first, first.device_identity).is_some()).to_equal(false)
+            expect(cache.device_frame_layer(second, second.device_identity).is_some()).to_equal(true)
+
+            step("A software engine given a device image renders nothing for it and says so")
+            if val Some(layer) = cache.device_frame_layer(second, second.device_identity):
+                val uri = "wm-content://1/3/3/device"
+                val composition = draw_ir_composition("spec-device-image", "spec", "cpu", [
+                    draw_ir_batch_with_source(
+                        "content-1", "cpu",
+                        draw_ir_embedding_config("", "", 0, 0, CONTENT_W, CONTENT_H, 0, 1000, true),
+                        [
+                            draw_ir_rect("base", 0, 0, CONTENT_W, CONTENT_H, 0xFF204060u32),
+                            draw_ir_image_command("image", 0, 0, CONTENT_W, CONTENT_H, uri, []),
+                        ],
+                        draw_ir_source_info(DRAW_IR_SOURCE_WM_SCENE, "spec", "", "", "", "", "spec", "1"))
+                ])
+                var soft = Engine2D.create_with_backend(CONTENT_W, CONTENT_H, "software")
+                val result = engine2d_draw_ir_adv_composition_with_images(
+                    soft, composition, false,
+                    [engine2d_resolved_draw_ir_device_image(uri, CONTENT_W, CONTENT_H, layer)])
+                expect(result.skipped_command_count).to_equal(1)
+                expect(result.fallback_reason.contains("image-device-layer")).to_equal(true)
+                var wrong: i64 = 0
+                for px in result.pixels:
+                    if px != 0xFF204060u32:
+                        wrong = wrong + 1
+                expect(result.pixels.len()).to_equal((CONTENT_W * CONTENT_H).to_i64())
+                expect(wrong).to_equal(0)
+                soft.shutdown()
+            else:
+                expect("live device layer").to_equal("present")
+            cache.release("1")
+            expect(cache.device_frame_layer(second, second.device_identity).is_some()).to_equal(false)
+            expect(cache.engines_created).to_equal(cache.engines_released)
+
+            step("A device frame the compositor cannot resolve stops the hop")
+            var host = new_host(DESK_W, DESK_H, WIN_X, WIN_Y, WIN_W, WIN_H)
+            var exec = Engine2dCompositorBackend.create_named(DESK_W, DESK_H, "vulkan")
+            host.dirty.add_full_screen(DESK_W, DESK_H)
+            expect(host.render_frame_engine2d(exec)).to_equal(true)
+            expect(host.gui_content_receipts[0].readback_source).to_equal("device_resident")
+            host.render_revision = host.render_revision + 1
+            host.gui_content_device_frames = [second]
+            expect(host._reject_engine2d_frame()).to_equal(false)
+            expect(host.gui_content_device_hop_off).to_equal("frame-rejected")
+            expect(host.gui_content_device_frames.len()).to_equal(0)
+            expect(host.attach_window_gui_tree(1, scene_tree(false))).to_equal(true)
+            host.dirty.add_full_screen(DESK_W, DESK_H)
+            expect(host.render_frame_engine2d(exec)).to_equal(true)
+            expect(host.gui_content_receipts.len()).to_equal(1)
+            expect(host.gui_content_receipts[0].readback_source).to_equal("device_readback")
+            expect(content_mismatches(host.pure_simple_pixel_buffer(), oracle_pixels(false))).to_equal(0)
+            host.release_gui_content_engines()
+            exec.shutdown()
+        reset_wm_chrome_theme()
+
+    it "keeps array capacity and RSS bounded over a churn of device frames":
+        # @req REQ-2D-OFFLOAD-002
+        val _theme = install_default_host_wm_theme()
+        if vulkan_ready():
+            val frames = churn_frames()
+            step("Pixel hop first, then the device hop, on fresh hosts")
+            val control = churn(true, frames)
+            val device = churn(false, frames)
+            for got in [control, device]:
+                expect(got[2]).to_equal(0)
+                expect(got[3]).to_equal(0)
+                expect(got[4]).to_equal(0)
+                expect(got[5]).to_equal(1)
+            # The device hop keeps no more than the pixel hop does (which
+            # also holds a clipped copy of the content frame), within noise.
+            expect(device[0] <= control[0] + CAPACITY_NOISE_KB).to_equal(true)
+            expect(device[0] < MAX_CAPACITY_KB_PER_FRAME).to_equal(true)
+            if env_get("SIMPLE_ARRAY_FREE_QUARANTINE") != "1":
+                expect(device[1] <= control[1] + RSS_NOISE_KB).to_equal(true)
+        reset_wm_chrome_theme()
+
+    it "is faster than the pixel hop at 3840x2160":
+        # @req REQ-2D-OFFLOAD-002
+        val _theme = install_default_host_wm_theme()
+        if env_get("ODP_4K") != "1":
+            print "[ondevice-hop] 4K timing: not exercised (set ODP_4K=1)"
+        elif vulkan_ready():
+            val w: i32 = 3840
+            val h: i32 = 2160
+            var device_host = new_host(w, h, 40, 40, w - 80, h - 160)
+            var control_host = new_host(w, h, 40, 40, w - 80, h - 160)
+            control_host.gui_content_device_hop_off = "spec-control"
+            var device_exec = Engine2dCompositorBackend.create_named(w, h, "vulkan")
+            var control_exec = Engine2dCompositorBackend.create_named(w, h, "vulkan")
+            var device_samples: [i64] = []
+            var control_samples: [i64] = []
+            var desktop_bad: i64 = 0
+            var n: i64 = 0
+            while n < 6:
+                val on = (n % 2) == 0
+                var arm: i64 = 0
+                while arm < 2:
+                    if ((n + arm) % 2) == 1:
+                        expect(device_host.attach_window_gui_tree(1, scene_tree(on))).to_equal(true)
+                        device_host.dirty.add_full_screen(w, h)
+                        val t0 = gpu_perf_now_us()
+                        val ok = device_host.render_frame_engine2d(device_exec)
+                        val elapsed = gpu_perf_now_us() - t0
+                        expect(ok).to_equal(true)
+                        expect(device_host.gui_content_receipts[0].readback_source).to_equal("device_resident")
+                        if n > 0:
+                            device_samples.push(elapsed)
+                    else:
+                        expect(control_host.attach_window_gui_tree(1, scene_tree(on))).to_equal(true)
+                        control_host.dirty.add_full_screen(w, h)
+                        val t1 = gpu_perf_now_us()
+                        val ok = control_host.render_frame_engine2d(control_exec)
+                        val elapsed = gpu_perf_now_us() - t1
+                        expect(ok).to_equal(true)
+                        if n > 0:
+                            control_samples.push(elapsed)
+                    arm = arm + 1
+                desktop_bad = desktop_bad + gpu_perf_count_mismatches(
+                    device_host.pure_simple_pixel_buffer(), control_host.pure_simple_pixel_buffer())
+                n = n + 1
+            val control_us = gpu_perf_median(control_samples)
+            val device_us = gpu_perf_median(device_samples)
+            print "[ondevice-hop] timing compositor vulkan {w}x{h}: pixel_hop_median={control_us}us device_hop_median={device_us}us desktop_mismatches={desktop_bad}"
+            expect(desktop_bad).to_equal(0)
+            expect(device_us < control_us).to_equal(true)
+            device_host.release_gui_content_engines()
+            control_host.release_gui_content_engines()
+            device_exec.shutdown()
+            control_exec.shutdown()
+        reset_wm_chrome_theme()
