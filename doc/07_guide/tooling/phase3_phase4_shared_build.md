@@ -1,5 +1,13 @@
 # Unified Cross-Platform Phase 3 & Phase 4 Build Guide
 
+> **2026-12-03 update (7-phase bootstrap):** Top-level bootstrap orchestration now lives in
+> `scripts/bootstrap/bootstrap.shs` (with thin `.sh`/`.ps1`/`.cmd` launchers) driving
+> `phase1.shs`..`phase7.shs`. `phase3.shs` and `phase4.shs` wrap
+> `scripts/bootstrap/build-phase3-phase4.shs` (defaulting to `--build-mode=file`, with
+> P4a dynload registry gate and content-keyed debug skip), while `phase5.shs` owns Stage-5
+> tools + base essential apps + `<output>/essentials/STATUS`. See **§8** below for the
+> landed 7-phase integration; §§0–7 preserve the `build-phase3-phase4.{shs,sh,bat}` details.
+
 All desktop, server, and guest hosts (**Linux**, **macOS**, **FreeBSD**, **Windows (Git-Bash/MSYS2)**, and **SimpleOS**) use the **same shared script** for Phase 3 and Phase 4 self-hosted builds:
 
 - **Shared script:** `scripts/bootstrap/build-phase3-phase4.sh`
@@ -155,5 +163,77 @@ Legacy standalone Phase 3/4 scripts (`p3-selfbuild-stage3.shs`, `p3-manual-link-
    - Master plan: `doc/03_plan/compiler/phase3_first_dynlib_architecture_bootstrap_2026-11-18.md` (§§20–21)
    - System test plan: `doc/03_plan/sys_test/backend_host_static_and_dynlib_per_platform.md`
    - System specs: `test/03_system/app/compiler/feature/backend_host_static_dynlib_{common,linux,windows,macos,bsd,simpleos}_spec.spl`
+
+---
+
+## 8. 2026-12-03 7-Phase Bootstrap Integration (`bootstrap.shs` + `phase1.shs`..`phase7.shs`)
+
+Plan: `doc/03_plan/infra/bootstrap/bootstrap_7phase_redesign_2026-12-01.md`.
+The landed 7-phase layout layers clean phase scripts on top of `build-phase3-phase4.shs`
+and `bootstrap-from-scratch.sh` without breaking existing hash-sealed contracts:
+
+- **Main entry & launchers:** `scripts/bootstrap/bootstrap.shs` (+ thin `bootstrap.sh`,
+  `bootstrap.ps1`, `bootstrap.cmd` launchers). Default range is **P4→P5** (`--from=4 --to=5`);
+  `--full` runs **P1→P5**; `--from=N --to=N`, `--dry-run`, `--path-check`, and optional
+  `--with-p6` / `--with-p7` control execution and write `<output>/summary.sdn`.
+- **Phase 1 & Phase 2 (`phase1.shs`, `phase2.shs`):** Receipt-free Rust seed + runtime
+  build (`phase1.shs`, Windows GNU `--mingw` default vs `--msvc` opt-in) and Stage-2 trust
+  root + Stage-2 compiler tests + optional P2-tail Stage-3 self-host check when
+  `--produce-receipt=<typed-reason>` (`//bootstrap:stage3`) is requested. Both still
+  delegate to the hash-sealed `scripts/bootstrap/bootstrap-from-scratch.sh` during the
+  migration period.
+- **Phase 3 (`phase3.shs`, protected):** Thin wrapper calling `phase4.shs --debug-only`
+  with `SIMPLE_PHASE4_FROM_P3=1`.
+- **Phase 4 (`phase4.shs`, protected):** Wraps `build-phase3-phase4.shs` (`--phase=p4a`,
+  `--phase=p4b`, `--phase=p4`) with:
+  - **`--build-mode=file|phased`** (**`file` is DEFAULT**, translating to
+    `--compile-mode=file|shard`; standalone `build-phase3-phase4.shs` still defaults to
+    `--compile-mode=shard` for direct callers).
+  - **Fixed CLI link mode (`--link-mode=one-binary`)** over `src/compositions/backends_host_only`
+    plus real backend dynlib builds controlled by `--needed-backends=auto|all|none|csv`.
+  - **P4a GPU provider dynload registry gate:** executes
+    `scripts/check/check-gpu-provider-dynload-registry.shs` inside `G-P4A-DYN-SPY-SANITY`
+    (runs on Linux when `cc` + `src/runtime/runtime_native.c` exist or
+    `SIMPLE_P4_FORCE_GPU_DYNLOAD_CHECK=1`; logs `SKIP` otherwise). Failure blocks P4b.
+  - **Content-keyed debug-build skip:** when not invoked from P3 (`from_p3=0`), skips
+    rebuilding P4a if `simple-phase4-debug-cache-v1` matches the source-tree content digest
+    and producer compiler SHA-256. Clear with `--invalidate=stage4|p4|debug|all` or
+    `--fresh-cache`.
+  - **P4b verification:** checks `simple_test_runner` and runs in-CLI `simple lint`
+    against `src/app/cli/lint_entry.spl`. Preserves `//bootstrap:stage4` receipt validation.
+- **Phase 5 (`phase5.shs`, protected):** Verifies the 4 mandatory Stage-5 tools
+  (`simple_test_runner`, `simple_build_runner`, `simple_mcp_server`, `simple_lsp_mcp_server`,
+  no opt-out) and builds/checks the 4 base essential apps (`devhub`, `caret`,
+  `postgres_mimic_server`, `simple_web_server`; filterable with `--only=<csv>` or skipped
+  via `--skip-apps` when not under `--full`; `t32`/`spipe`/`obsidian` MCP servers excluded).
+  Holds the authoritative per-host backend dynlib table (`--list-backends`) and writes
+  `<output>/essentials/STATUS` (`<name>: ok|failed|not-built: <reason>`).
+- **Optional Phase 6 & Phase 7 (`phase6.shs`, `phase7.shs`):** Advisory lanes that exit
+  `75` with a `SKIP: <reason>` line recorded in `summary.sdn` when prerequisites are absent.
+  `phase6.shs` (`--with-p6`) runs `scripts/check/check-cranelift-aot-aggregates.shs` against
+  the P4 release compiler; `phase7.shs` (`--with-p7`) always prints
+  `SKIP: pure-Simple linker not implemented (todo 804)`.
+- **Protected script policy:** `phase3.shs`, `phase4.shs`, and `phase5.shs` all carry the
+  top-12 `PROTECTED BOOTSTRAP SCRIPT` banner and are guarded in CI by
+  `scripts/check/check-protected-bootstrap-user-permission.shs` (`allow-protected-bootstrap-change`).
+  `build-phase3-phase4.{shs,sh,bat}` and `bootstrap-from-scratch.sh` remain sealed in
+  `config/check/bootstrap_protected_scripts.sdn` (`fast-verify-bootstrap-scripts.shs --hashes-only`).
+
+```bash
+# Default 7-phase run (P4 -> P5, file build mode, auto backend dynlibs):
+sh scripts/bootstrap/bootstrap.shs
+
+# Full 7-phase bootstrap from Rust seed (P1 -> P5):
+sh scripts/bootstrap/bootstrap.shs --full
+
+# Explicit range, dry-run, and zero-compile path-check:
+sh scripts/bootstrap/bootstrap.shs --from=1 --to=7 --with-p6 --with-p7 --dry-run
+sh scripts/bootstrap/bootstrap.shs --from=1 --to=7 --with-p6 --with-p7 --path-check
+sh scripts/bootstrap/bootstrap.shs --build-mode=phased --needed-backends=auto --invalidate=p4
+
+# Windows launchers (GNU/llvm-mingw UCRT DEFAULT; --msvc opt-in):
+scripts\bootstrap\bootstrap.cmd --dry-run
+pwsh -File scripts\bootstrap\bootstrap.ps1 --msvc --dry-run
+```
 
 See also [bootstrap_options.md](bootstrap_options.md), [build.md](../compiler/build.md), and [release_full_bootstrap.md](../infra/release_full_bootstrap.md).
