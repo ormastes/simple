@@ -741,6 +741,20 @@ Rules that came out of R5 (PR #13865):
 - What is left after the frames are released is in
   `doc/08_tracking/bug/host_compositor_draw_ir_frame_residue_2026-12-03.md`.
 
+## Decision: unpinned web pages stay on software at every size (2026-12-04)
+
+Owner decision for todo 860: after the software text and readback cuts the
+1280x720..1920x1080 web band had no clear vulkan win (sparse page loses at
+1920x1080, text page ties, list page ties or loses), so `engine2d_auto_lane`
+has no web branch any more and `ENGINE2D_AUTO_WEB_MIN/MAX_PIXELS` are gone.
+`simple_web_resolved_engine2d_backend_name*(w, h, "" | "auto")` returns
+`("software", "")` at every size and probes no GPU on Linux. A pinned page
+(`"vulkan"` request, or `SIMPLE_2D_BACKEND=vulkan`) still gets vulkan. The 2D
+band (512x512..3840x2160) and the GUI window band are unchanged. Pinned by
+`test/01_unit/lib/gc_async_mut/gpu/engine2d/auto_lane_spec.spl` and
+`test/02_integration/gpu/engine2d_auto_lane_spec.spl`. Re-opening a web band
+needs new evidence on every page and an owner decision.
+
 ## Trap: a host cut moves the software denominator, re-take every GPU verdict (2026-12-03)
 
 R6 (`doc/10_metrics/ui/gpu_offload/web_4k_small_page_2026-12-03.md`). Before
