@@ -43,25 +43,27 @@ fn interp_enum_unit_value(enum_name: text, variant: text, ctx: EvalContext) -> V
                         case HirVariantKind.Struct(_): return None
     None
 
-fn interp_lookup_checked(name: text, symbol: SymbolId, allow_fn_fallback: bool, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
-    val hit = ctx.env.lookup(name)
-    if hit.?:
-        if ctx.strict_mem and ctx.env.is_uninit(name):
-            return Err(BackendError.runtime_error("strict-mem: read of uninitialized variable '{name}'", Some(span)))
-        if allow_fn_fallback and interp_trace_enabled():
-            itrace("[EE] NamedVar env-hit")
-        return Ok(hit.unwrap())
-    if allow_fn_fallback:
-        if interp_trace_enabled():
-            itrace("[EE] NamedVar fallback")
-        val nv_fv: FunctionValue = FunctionValue(symbol: symbol, name: name)
-        if interp_trace_enabled():
-            itrace("[EE] NamedVar fv_nil={nv_fv == nil}")
-        val nv_fn_value: Value = Value.Function(nv_fv)
-        return Ok(nv_fn_value)
-    Err(BackendError.runtime_error("undefined variable", Some(span)))
-
 impl InterpreterBackendImpl:
+    fn interp_lookup_checked(name: text, symbol: SymbolId, allow_fn_fallback: bool, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        val hit = ctx.env.lookup(name)
+        if hit.?:
+            if ctx.strict_mem and ctx.env.is_uninit(name):
+                return Err(BackendError.runtime_error("strict-mem: read of uninitialized variable '{name}'", Some(span)))
+            if allow_fn_fallback and interp_trace_enabled():
+                itrace("[EE] NamedVar env-hit")
+            return Ok(hit.unwrap())
+        if allow_fn_fallback:
+            if interp_trace_enabled():
+                itrace("[EE] NamedVar fallback")
+            # Stamp the module this scope resolves the name in, so the
+            # value runs there wherever it is invoked.
+            val nv_fv: FunctionValue = FunctionValue(symbol: symbol, name: name, owner: self.function_value_owner(name, ctx))
+            if interp_trace_enabled():
+                itrace("[EE] NamedVar fv_nil={nv_fv == nil}")
+            val nv_fn_value: Value = Value.Function(nv_fv)
+            return Ok(nv_fn_value)
+        Err(BackendError.runtime_error("undefined variable", Some(span)))
+
     fn eval_expr(expr: HirExpr, ctx: EvalContext) -> Result<Value, BackendError>:
         val ee_disc: i64 = interp_enum_discriminant_raw(expr.kind)
         if interp_trace_enabled():
@@ -163,7 +165,7 @@ impl InterpreterBackendImpl:
                 val var_name = resolve_sym_name(symbol, ctx)
                 if interp_trace_enabled():
                     itrace("[EE] Var arm name={var_name}")
-                interp_lookup_checked(var_name, symbol, false, ctx, expr.span)
+                self.interp_lookup_checked(var_name, symbol, false, ctx, expr.span)
 
             case HirExprKind.NamedVar(symbol, name):
                 # Typed rebinds (stage4 extracted-payload hazard, iteration 18).
@@ -177,7 +179,7 @@ impl InterpreterBackendImpl:
                     return Ok(backend_value_option_v1(none_v))
                 # Name-keyed lookup (iteration 21): the NamedVar's `symbol` is a
                 # corrupt looked-up handle on stage4, but `name` is reliable.
-                interp_lookup_checked(nv_name_t, symbol, true, ctx, expr.span)
+                self.interp_lookup_checked(nv_name_t, symbol, true, ctx, expr.span)
 
             case HirExprKind.ArrayLit(elements, _):
                 if interp_trace_enabled():
