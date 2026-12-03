@@ -247,3 +247,24 @@ fn body_that_hands_its_array_and_a_heap_value_to_a_reader_walks_a_released_copy(
         (1, 1)
     );
 }
+
+/// Item 9: a pre-existing closure capturing the iterated array (called
+/// directly or through a helper) triggers an entry snapshot.
+#[test]
+fn body_that_calls_a_closure_walks_a_released_copy() {
+    let body = "fn f(p: [i64], h: Holder) -> i64:\n    var acc = 0\n    val g = \\: p.pop()\n    for x in p:\n        acc = acc + x\n        g()\n    acc\n";
+    assert_eq!(jit_copy_free(body), (1, 1));
+}
+
+/// Item 10: a method on the owner of a field place (`h.drop_last()` while
+/// iterating `h.xs`) triggers an entry snapshot; a read-only array method
+/// (`h.xs.len()`) stays in place.
+#[test]
+fn body_that_calls_a_method_on_owner_walks_a_released_copy() {
+    let owner_method = "class Bag:\n    xs: [i64]\n    me drop_last():\n        self.xs.pop()\nfn f(p: [i64], h: Holder) -> i64:\n    val b = Bag(xs: [1, 2, 3])\n    var acc = 0\n    for x in b.xs:\n        acc = acc + x\n        b.drop_last()\n    acc\n";
+    assert_eq!(jit_copy_free(owner_method), (1, 1));
+    assert_eq!(
+        jit_copy_free(&loop_over("h.xs", "        acc = acc + x + h.xs.len()\n")),
+        (0, 0)
+    );
+}

@@ -906,3 +906,71 @@ fn native_nested_lambdas_with_for_loops_keep_their_locals_apart() {
     assert_eq!(output.status.code(), Some(0), "native exit code; stderr: {}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(String::from_utf8_lossy(&output.stdout), "8\n69\n8\n36\n15.0\n");
 }
+
+/// Item 9: a closure created before the loop that captured and mutates the
+/// iterated array, invoked in the body without naming the array (directly,
+/// through a helper, or from a stored slot), still yields the entry contents.
+#[test]
+fn for_loop_over_an_array_mutated_by_closure_without_naming_array_sees_entry_contents() {
+    assert_success_parity(
+        "for_closure_no_name.spl",
+        "fn apply(f: fn() -> i64) -> i64:\n    f()\nclass CbBox:\n    cb: fn() -> i64\nfn run_box(b: CbBox) -> i64:\n    val f = b.cb\n    f()\nfn main():\n    var xs = [1, 2, 3, 4, 5, 6]\n    val f = \\: xs.pop()\n    var s1 = 0\n    for x in xs:\n        s1 = s1 + x\n        f()\n    print s1\n    var ys = [1, 2, 3, 4, 5, 6]\n    val g = \\: ys.pop()\n    var s2 = 0\n    for y in ys:\n        s2 = s2 + y\n        apply(g)\n    print s2\n    var zs = [1, 2, 3, 4, 5, 6]\n    val b = CbBox(cb: \\: zs.pop())\n    var s3 = 0\n    for z in zs:\n        s3 = s3 + z\n        run_box(b)\n    print s3\n",
+        "21\n21\n21\n",
+    );
+}
+
+/// Item 10: `for x in self.items:` with `self.drop_last()` (or an alias /
+/// helper taking `self`) walks the entry snapshot on both engines.
+#[test]
+fn for_loop_over_self_items_mutated_by_method_sees_entry_contents() {
+    assert_success_parity(
+        "for_self_items_method.spl",
+        "class Bag:\n    items: [i64]\n    me drop_last():\n        self.items.pop()\n    fn sum_dropping() -> i64:\n        var s = 0\n        for x in self.items:\n            s = s + x\n            self.drop_last()\n        s\n    fn sum_via_alias() -> i64:\n        val alias = self\n        var s = 0\n        for x in self.items:\n            s = s + x\n            alias.drop_last()\n        s\nfn drop_bag(b: Bag):\n    b.drop_last()\nfn main():\n    val b1 = Bag(items: [1, 2, 3, 4, 5, 6])\n    print b1.sum_dropping()\n    val b2 = Bag(items: [1, 2, 3, 4, 5, 6])\n    print b2.sum_via_alias()\n    val b3 = Bag(items: [1, 2, 3, 4, 5, 6])\n    var s3 = 0\n    for x in b3.items:\n        s3 = s3 + x\n        drop_bag(b3)\n    print s3\n",
+        "21\n21\n21\n",
+    );
+}
+
+/// Item 12: `[u8]` arrays match array patterns (typed and untyped) and
+/// array `val [p, q] = bs` destructuring works on both engines.
+#[test]
+fn u8_array_patterns_and_let_destructuring_match_on_both_engines() {
+    assert_success_parity(
+        "u8_array_patterns.spl",
+        "fn kind(v) -> text:\n    match v:\n        case [x, y]: \"arr2\"\n        case [x, ...]: \"arr-rest\"\n        case _: \"other\"\nfn kind_typed(bs: [u8]) -> text:\n    match bs:\n        case [1, 2]: \"one-two\"\n        case [x, y]: \"arr2\"\n        case _: \"other\"\nfn main():\n    val bs: [u8] = [1, 2]\n    val bs3: [u8] = [4, 5, 6]\n    print kind(bs)\n    print kind(bs3)\n    print kind_typed(bs)\n    print kind_typed([7, 8])\n    val [p, q] = bs\n    print p + q\n",
+        "arr2\narr-rest\none-two\narr2\n3\n",
+    );
+}
+
+/// Item 11 note / Item 12: irrefutable `val (a, b) = arr` and `for (c, d) in [[3, 4]]`
+/// bind typed array elements properly on both engines.
+#[test]
+fn irrefutable_tuple_destructuring_over_arrays_matches_on_both_engines() {
+    assert_success_parity(
+        "val_tuple_over_arr.spl",
+        "fn main():\n    val xs = [3, 4]\n    val (a, b) = xs\n    print a\n    print b\n    val fs = [1.5, 2.5]\n    val (fa, fb) = fs\n    print fa + fb\n    val bs: [u8] = [5, 6]\n    val (ba, bb) = bs\n    print ba + bb\n    for (c, d) in [[3, 4], [7, 8]]:\n        print c + d\n    for [e, f] in [[9, 10]]:\n        print e + f\n",
+        "3\n4\n4.0\n11\n7\n15\n19\n",
+    );
+}
+
+/// Item 15: `if val (a, b) = o` and `match o: case (a, b):` over `(i64, i64)?`
+/// (from an optional-return function or explicit `Some(...)`/`None`/`nil`)
+/// match and bind identically on both engines.
+#[test]
+fn if_val_and_match_tuple_on_optional_pair_matches_on_both_engines() {
+    assert_success_parity(
+        "if_val_optional_pair.spl",
+        "fn pair(n: i64) -> (i64, i64)?:\n    if n > 0:\n        return (n, n + 1)\n    nil\nfn arr_opt(n: i64) -> [i64]?:\n    if n > 0:\n        return [n, n + 10]\n    nil\nfn main():\n    val o = pair(3)\n    if val (a, b) = o:\n        print a + b\n    else:\n        print \"miss\"\n    val o_nil = pair(0)\n    if val (a, b) = o_nil:\n        print a + b\n    else:\n        print \"miss\"\n    val o_some: (i64, i64)? = Some((3, 4))\n    if val (a, b) = o_some:\n        print a + b\n    else:\n        print \"miss\"\n    val o_none: (i64, i64)? = None\n    if val (a, b) = o_none:\n        print a + b\n    else:\n        print \"miss\"\n    match o:\n        case (a, b): print a + b\n        case _: print \"miss\"\n    match o_some:\n        case (a, b): print a + b\n        case _: print \"miss\"\n    match o_none:\n        case (a, b): print a + b\n        case _: print \"miss\"\n    if val [x, y] = arr_opt(5):\n        print x + y\n    else:\n        print \"miss\"\n",
+        "7\nmiss\n7\nmiss\n7\n7\nmiss\n20\n",
+    );
+}
+
+/// Item 14 verification pin: `f64` running total in a lambda matches on both
+/// the JIT and the interpreter.
+#[test]
+fn f64_lambda_accumulator_matches_on_both_engines() {
+    assert_success_parity(
+        "f64_lambda_acc.spl",
+        "fn sum_in_fn() -> f64:\n    val xs = [1.0, 2.0, 3.0, 4.0, 5.0]\n    val f = \\k:\n        var s = 0.0\n        for x in xs:\n            s = s + x\n        s\n    f(0)\nfn main():\n    val xs = [1.0, 2.0, 3.0, 4.0, 5.0]\n    val f0 = \\:\n        var s = 0.0\n        for x in xs:\n            s = s + x\n        s\n    val f1 = \\k:\n        var s = 0.0\n        for x in xs:\n            s = s + x\n        s\n    print f0()\n    print f1(0)\n    print sum_in_fn()\n",
+        "15.0\n15.0\n15.0\n",
+    );
+}

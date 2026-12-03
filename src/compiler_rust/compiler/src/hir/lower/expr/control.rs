@@ -2605,14 +2605,32 @@ impl Lowerer {
         is_array: bool,
         ctx: &mut FunctionContext,
     ) -> Option<HirExpr> {
-        let slots = Self::sequence_element_slots(slot, patterns, is_array)?;
+        let opt_inner = self.optional_enum_payload_inner(seq_ty);
+        let is_optional = self.slot_type_is_optional(seq_ty) || opt_inner.is_some();
+        let resolved_seq_ty = opt_inner
+            .map(|t| self.unwrap_slot_type_id(t))
+            .unwrap_or_else(|| self.unwrap_slot_type_id(seq_ty));
+        let effective_slot = if is_optional || resolved_seq_ty == TypeId::ANY {
+            HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_unwrap_or_self".to_string(),
+                    args: vec![slot.clone()],
+                },
+                ty: resolved_seq_ty,
+            }
+        } else {
+            slot.clone()
+        };
+        let slots = Self::sequence_element_slots(&effective_slot, patterns, is_array)?;
         // Tuple slots are only ever leading positions (a tuple rest with
         // trailing elements has no addressable form, see
         // `sequence_element_slots`), so slot `i` is tuple element `i`.
-        let resolved_seq_ty = self.unwrap_slot_type_id(seq_ty);
         let element_ty = |i: usize| -> TypeId {
             match self.module.types.get(resolved_seq_ty) {
                 Some(HirType::Tuple(types)) if !is_array => types.get(i).copied().unwrap_or(TypeId::ANY),
+                Some(HirType::LabeledTuple(fields)) if !is_array => {
+                    fields.get(i).map(|(_, ty)| *ty).unwrap_or(TypeId::ANY)
+                }
                 Some(HirType::Array { element, .. }) if is_array => *element,
                 _ => TypeId::ANY,
             }
@@ -2667,7 +2685,7 @@ impl Lowerer {
                 left: Box::new(HirExpr {
                     kind: HirExprKind::BuiltinCall {
                         name: reader.to_string(),
-                        args: vec![slot.clone()],
+                        args: vec![effective_slot.clone()],
                     },
                     ty: TypeId::I64,
                 }),
@@ -2692,7 +2710,7 @@ impl Lowerer {
                 let is_array = HirExpr {
                     kind: HirExprKind::BuiltinCall {
                         name: "rt_value_is_array".to_string(),
-                        args: vec![slot.clone()],
+                        args: vec![effective_slot.clone()],
                     },
                     ty: TypeId::BOOL,
                 };
@@ -2736,7 +2754,7 @@ impl Lowerer {
                         operand: Box::new(HirExpr {
                             kind: HirExprKind::BuiltinCall {
                                 name: "rt_value_is_array".to_string(),
-                                args: vec![slot.clone()],
+                                args: vec![effective_slot.clone()],
                             },
                             ty: TypeId::BOOL,
                         }),
@@ -2754,36 +2772,57 @@ impl Lowerer {
             }
         };
 
-        // A subject declared `T?` over an array or a tuple can be nil, and
-        // the declared-shape tests above (the inlined length reader, or none
-        // at all for a tuple of the right arity) do not reject it: `case
-        // (a, b)` matched a nil `(i64, i64)?`. Only an optional layer costs
-        // the test; a plain array or tuple subject lowers as before.
-        if self.slot_type_is_optional(seq_ty)
+        // A subject declared `T?` / `Option<T>` (or `any`) over an array or a
+        // tuple may be nil OR a boxed `Option::Some(...)` / `Option::None`.
+        // Guard presence with `rt_is_some(slot)` first (and `not rt_value_is_nil`
+        // on the unwrapped value for declared optionals, rejecting `Some(nil)`),
+        // while `effective_slot` above unwraps `Option::Some` for the length
+        // and element checks. A plain array or tuple subject lowers as before.
+        if (is_optional
             && matches!(
                 declared,
                 Some(HirType::Array { .. } | HirType::Tuple(_) | HirType::LabeledTuple(_))
-            )
+            ))
+            || resolved_seq_ty == TypeId::ANY
         {
-            let not_nil = HirExpr {
-                kind: HirExprKind::Unary {
-                    op: UnaryOp::Not,
-                    operand: Box::new(HirExpr {
-                        kind: HirExprKind::BuiltinCall {
-                            name: "rt_value_is_nil".to_string(),
-                            args: vec![slot.clone()],
-                        },
-                        ty: TypeId::BOOL,
-                    }),
+            let is_some = HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_is_some".to_string(),
+                    args: vec![slot.clone()],
                 },
                 ty: TypeId::BOOL,
             };
+            let guard = if is_optional {
+                let not_nil = HirExpr {
+                    kind: HirExprKind::Unary {
+                        op: UnaryOp::Not,
+                        operand: Box::new(HirExpr {
+                            kind: HirExprKind::BuiltinCall {
+                                name: "rt_value_is_nil".to_string(),
+                                args: vec![effective_slot.clone()],
+                            },
+                            ty: TypeId::BOOL,
+                        }),
+                    },
+                    ty: TypeId::BOOL,
+                };
+                HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: BinOp::And,
+                        left: Box::new(is_some),
+                        right: Box::new(not_nil),
+                    },
+                    ty: TypeId::BOOL,
+                }
+            } else {
+                is_some
+            };
             combined = Some(match combined {
-                None => not_nil,
+                None => guard,
                 Some(test) => HirExpr {
                     kind: HirExprKind::Binary {
                         op: BinOp::And,
-                        left: Box::new(not_nil),
+                        left: Box::new(guard),
                         right: Box::new(test),
                     },
                     ty: TypeId::BOOL,
@@ -2791,8 +2830,11 @@ impl Lowerer {
             });
         }
 
-        for ((elem_expr, sub), elem_ty) in slots.iter().zip(slot_types) {
-            let Some(test) = self.subpattern_condition_typed(elem_expr, elem_ty, sub, ctx) else {
+        for ((mut elem_expr, sub), elem_ty) in slots.into_iter().zip(slot_types) {
+            if elem_ty != TypeId::ANY {
+                elem_expr.ty = elem_ty;
+            }
+            let Some(test) = self.subpattern_condition_typed(&elem_expr, elem_ty, sub, ctx) else {
                 continue;
             };
             combined = Some(match combined {
@@ -3306,12 +3348,19 @@ impl Lowerer {
                 bindings.push((name.clone(), expected_ty));
             }
             Pattern::Tuple(patterns) => {
-                // For tuples, try to get element types from expected type
-                let resolved_ty = self.module.types.get(expected_ty);
-                let element_types = if let Some(HirType::Tuple(types)) = resolved_ty {
-                    Some(types.clone())
-                } else {
-                    None
+                // For tuples, unwrap any optional layer (`T?` / `Option<T>`)
+                // and look up element types from the inner Tuple / LabeledTuple.
+                let unwrapped_ty = self
+                    .optional_enum_payload_inner(expected_ty)
+                    .map(|t| self.unwrap_slot_type_id(t))
+                    .unwrap_or_else(|| self.unwrap_slot_type_id(expected_ty));
+                let resolved_ty = self.module.types.get(unwrapped_ty);
+                let element_types = match resolved_ty {
+                    Some(HirType::Tuple(types)) => Some(types.clone()),
+                    Some(HirType::LabeledTuple(fields)) => {
+                        Some(fields.iter().map(|(_, ty)| *ty).collect())
+                    }
+                    _ => None,
                 };
 
                 for (i, p) in patterns.iter().enumerate() {
@@ -3393,12 +3442,14 @@ impl Lowerer {
                 }
             }
             Pattern::Array(patterns) => {
-                // Resolve the declared element type when the subject is a known
-                // array, so the `Let` emitted by `bind_sequence` carries a
-                // concrete type instead of ANY. An ANY-typed binding makes MIR
-                // pick generic boxing and can surface an i64 element as a
-                // misformatted value at use sites.
-                let element_ty = match self.module.types.get(expected_ty) {
+                // Resolve the declared element type (unwrapping `T?` / `Option<T>`)
+                // when the subject is a known array, so the `Let` emitted by
+                // `bind_sequence` carries a concrete type instead of ANY.
+                let unwrapped_ty = self
+                    .optional_enum_payload_inner(expected_ty)
+                    .map(|t| self.unwrap_slot_type_id(t))
+                    .unwrap_or_else(|| self.unwrap_slot_type_id(expected_ty));
+                let element_ty = match self.module.types.get(unwrapped_ty) {
                     Some(HirType::Array { element, .. }) => *element,
                     _ => TypeId::ANY,
                 };

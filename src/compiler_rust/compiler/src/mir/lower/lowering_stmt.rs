@@ -2493,9 +2493,14 @@ impl<'a> MirLowerer<'a> {
                             .is_some_and(|ty| matches!(ty, HirType::Array { .. })));
                 let body_may_change_iterable = self.block_array_release && iterable_is_array_place && {
                     let summary = &self.borrow_summary;
-                    super::array_move::stmts_may_change_place(body, iterable, &|callee, pos, nargs| {
-                        summary.reads_param_only(callee, pos, nargs)
-                    })
+                    let root_captured = super::array_move::place_root_local_pub(iterable)
+                        .is_some_and(|r| self.array_move_sites.captured_locals.contains(&r));
+                    super::array_move::stmts_may_change_place_with_captures(
+                        body,
+                        iterable,
+                        &|callee, pos, nargs| summary.reads_param_only(callee, pos, nargs),
+                        root_captured,
+                    )
                 };
                 let entry_snapshot = if body_may_change_iterable {
                     Some(self.with_func(|func, current_block| {
