@@ -14,8 +14,9 @@ use crate::mir::{CallTarget, VReg};
 use super::core::{compile_builtin_io_call, vreg_is_signed};
 use super::helpers::{
     adapted_call, array_cap_i64, array_items_base, array_len_i64, call_runtime_0, call_runtime_1, call_runtime_2,
-    call_runtime_3, create_cstring_constant, decode_byte_from_slot, get_vreg_or_default,
-    inline_runtime_array_len_value, inline_runtime_len_value, store_array_len, string_cp_len_ref, tuple_len_ref,
+    call_runtime_3, create_cstring_constant, decode_byte_from_slot, emit_runtime_error_report, get_vreg_or_default,
+    inline_runtime_array_len_value, inline_runtime_len_value, jit_reports_runtime_errors, store_array_len,
+    string_cp_len_ref, tuple_len_ref,
 };
 use super::{InstrContext, InstrResult};
 
@@ -892,7 +893,11 @@ fn compile_inline_bytes_u8_at<M: Module>(
         let in_bounds = builder.ins().band(ge_zero, lt_len);
         (normalized_index, in_bounds)
     };
-    builder.ins().brif(in_bounds, load_block, &[], done_block, &[zero]);
+    if trusted_array {
+        brif_in_bounds_or_report(ctx, builder, in_bounds, load_block, done_block, zero, array, index);
+    } else {
+        builder.ins().brif(in_bounds, load_block, &[], done_block, &[zero]);
+    }
     builder.seal_block(bounds_block);
 
     builder.switch_to_block(load_block);
@@ -1260,7 +1265,7 @@ fn compile_inline_array_get<M: Module>(
         let lt_len = builder.ins().icmp(IntCC::SignedLessThan, normalized_index, len);
         builder.ins().band(ge_zero, lt_len)
     };
-    builder.ins().brif(in_bounds, load_block, &[], done_block, &[nil]);
+    brif_in_bounds_or_report(ctx, builder, in_bounds, load_block, done_block, nil, array, index);
     builder.seal_block(bounds_block);
 
     // Load the items base only after the bounds check passes — avoids the wild
@@ -1410,7 +1415,7 @@ fn compile_inline_array_get_word<M: Module>(
         let lt_len = builder.ins().icmp(IntCC::SignedLessThan, normalized_index, len);
         builder.ins().band(ge_zero, lt_len)
     };
-    builder.ins().brif(in_bounds, load_block, &[], done_block, &[nil]);
+    brif_in_bounds_or_report(ctx, builder, in_bounds, load_block, done_block, nil, array, index);
     builder.seal_block(bounds_block);
 
     builder.switch_to_block(load_block);
@@ -2297,6 +2302,8 @@ fn compile_inline_typed_words_at<M: Module>(
         load_block,
         done_block,
         zero,
+        array,
+        index,
     );
     builder.seal_block(bounds_block);
 
@@ -2386,6 +2393,8 @@ fn compile_inline_typed_words_i64_at<M: Module>(
         load_block,
         done_block,
         zero,
+        array,
+        index,
     );
     builder.seal_block(bounds_block);
 
@@ -2432,6 +2441,42 @@ fn compile_inline_typed_words_i64_at<M: Module>(
 /// byte load (the value the runtime readers return). The current
 /// block continues on the word path. FAM targets never byte-pack.
 /// Bug: seed_jit_u8_array_into_i64_array_param_reads_zero_2026-11-27
+/// Branch to `ok_block` when `in_bounds`. Otherwise an ordinary JIT run
+/// reports the interpreter's out-of-bounds error and exits 1 (a cold block);
+/// AOT and sandboxed code keep the lane's absent value `oob` on `done_block`.
+/// The reporter takes the tagged array and the raw index, the two values the
+/// readers already keep live for their slow path, and reads the length itself.
+/// The read used to yield nil/0 under the JIT and the program ran on.
+/// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
+#[allow(clippy::too_many_arguments)]
+fn brif_in_bounds_or_report<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    in_bounds: Value,
+    ok_block: Block,
+    done_block: Block,
+    oob: Value,
+    array: Value,
+    index: Value,
+) {
+    if !jit_reports_runtime_errors(ctx) {
+        builder.ins().brif(in_bounds, ok_block, &[], done_block, &[oob]);
+        return;
+    }
+    let oob_block = builder.create_block();
+    builder.set_cold_block(oob_block);
+    builder.ins().brif(in_bounds, ok_block, &[], oob_block, &[]);
+    builder.switch_to_block(oob_block);
+    builder.seal_block(oob_block);
+    // The reporter never returns. The block ends in an edge to the reader's
+    // `done_block` with a constant made after the call, like the readers' own
+    // cold slow path, so nothing is kept live across the call.
+    if emit_runtime_error_report(ctx, builder, "rt_trap_index_oob", &[array, index]) {
+        let unreachable_result = builder.ins().iconst(types::I64, 0);
+        builder.ins().jump(done_block, &[unreachable_result]);
+    }
+}
+
 /// The bounds branch of a typed word reader, extended to a byte-packed `[u8]`
 /// (reached through an untyped caller): the word path is taken only when the
 /// index is in bounds AND the array holds word slots, and one cold block tells
@@ -2442,7 +2487,7 @@ fn compile_inline_typed_words_i64_at<M: Module>(
 /// Bug: seed_jit_u8_array_into_i64_array_param_reads_zero_2026-11-27
 #[allow(clippy::too_many_arguments)]
 fn brif_word_path<M: Module>(
-    ctx: &InstrContext<'_, M>,
+    ctx: &mut InstrContext<'_, M>,
     builder: &mut FunctionBuilder,
     in_bounds: Value,
     header_ptr: Value,
@@ -2450,9 +2495,11 @@ fn brif_word_path<M: Module>(
     word_block: Block,
     done_block: Block,
     oob: Value,
+    array: Value,
+    index: Value,
 ) {
     if ctx.fam_arrays {
-        builder.ins().brif(in_bounds, word_block, &[], done_block, &[oob]);
+        brif_in_bounds_or_report(ctx, builder, in_bounds, word_block, done_block, oob, array, index);
         return;
     }
     let is_bytes = byte_packed_condition(builder, header_ptr);
@@ -2463,7 +2510,7 @@ fn brif_word_path<M: Module>(
     builder.switch_to_block(other_block);
     builder.seal_block(other_block);
     let bytes_block = builder.create_block();
-    builder.ins().brif(in_bounds, bytes_block, &[], done_block, &[oob]);
+    brif_in_bounds_or_report(ctx, builder, in_bounds, bytes_block, done_block, oob, array, index);
     builder.switch_to_block(bytes_block);
     builder.seal_block(bytes_block);
     let base = array_items_base(builder, header_ptr, false);

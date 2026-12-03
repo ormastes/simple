@@ -7,6 +7,11 @@
 /// This was previously declared `*const c_char` and decoded with
 /// `CStr::from_ptr`, which silently dropped the panic message (an empty or
 /// garbage string) under the JIT/native engine while still aborting.
+///
+/// Reports `panic: <message>` and exits 1, as the interpreter
+/// (`error: semantic: panic: <message>`, exit 1) and the C lane (`spl_panic`,
+/// exit 1) do. It used to print the bare message and `abort()` (exit 134).
+/// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
 #[no_mangle]
 pub unsafe extern "C" fn rt_panic(message_ptr: *const u8, message_len: u64) {
     let message = string_arg_or_unknown(message_ptr, message_len as i64);
@@ -15,9 +20,25 @@ pub unsafe extern "C" fn rt_panic(message_ptr: *const u8, message_len: u64) {
     } else {
         message
     };
-    eprintln!("{message}");
+    eprintln!("panic: {message}");
     crate::sandbox_exit::before_fatal();
-    std::process::abort();
+    std::process::exit(1);
+}
+
+/// A failed contract check ends the process with exit 1, as the interpreter
+/// does (it used to `abort()`, exit 134). A failed `assert` (kind 5) leads
+/// with the interpreter's `assertion failed` wording.
+fn contract_failure_exit(kind: i64, func_name: &str, message: Option<&str>) -> ! {
+    let kind_name = contract_kind_name(kind);
+    let lead = if kind == 5 { "assertion failed: " } else { "" };
+    match message {
+        Some(message) => {
+            eprintln!("{lead}{kind_name} violation in function '{func_name}': contract condition failed ({message})")
+        }
+        None => eprintln!("{lead}{kind_name} violation in function '{func_name}': contract condition failed"),
+    }
+    crate::sandbox_exit::before_fatal();
+    std::process::exit(1);
 }
 
 fn contract_kind_name(kind: i64) -> &'static str {
@@ -43,11 +64,8 @@ pub unsafe extern "C" fn simple_contract_check(
         return;
     }
 
-    let kind_name = contract_kind_name(kind);
     let func_name = string_arg_or_unknown(func_name_ptr, func_name_len);
-    eprintln!("{kind_name} violation in function '{func_name}': contract condition failed");
-    crate::sandbox_exit::before_fatal();
-    std::process::abort();
+    contract_failure_exit(kind, &func_name, None);
 }
 
 #[no_mangle]
@@ -63,15 +81,9 @@ pub unsafe extern "C" fn simple_contract_check_msg(
         return;
     }
 
-    let kind_name = contract_kind_name(kind);
     let func_name = string_arg_or_unknown(func_name_ptr, func_name_len);
-    if let Some(message) = string_arg(message_ptr, message_len) {
-        eprintln!("{kind_name} violation in function '{func_name}': contract condition failed ({message})");
-    } else {
-        eprintln!("{kind_name} violation in function '{func_name}': contract condition failed");
-    }
-    crate::sandbox_exit::before_fatal();
-    std::process::abort();
+    let message = string_arg(message_ptr, message_len);
+    contract_failure_exit(kind, &func_name, message.as_deref());
 }
 
 unsafe fn string_arg_or_unknown(ptr: *const u8, len: i64) -> String {

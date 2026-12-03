@@ -167,6 +167,19 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                         if base == "rt_typed_words_u32_set" {
                             names.insert("rt_typed_words_byte_write_trap".to_string());
                         }
+                        // The JIT's inlined `a[i]` read reports an out-of-range
+                        // index through this cold-branch symbol.
+                        if matches!(
+                            base,
+                            "rt_array_get"
+                                | "rt_array_get_text"
+                                | "rt_typed_bytes_u8_at"
+                                | "rt_typed_words_u32_at"
+                                | "rt_typed_words_i64_at"
+                                | "rt_typed_words_u64_at"
+                        ) {
+                            names.insert("rt_trap_index_oob".to_string());
+                        }
                         // Every inlined `[u32]`/`[u64]` typed-word writer traps
                         // on a packed `[f64]` array through this cold-branch
                         // symbol (`trap_typed_word_store_into_packed_f64`), which
@@ -216,6 +229,13 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                     }
                     MirInst::IndexGet { .. } => {
                         names.insert("rt_index_get".to_string());
+                    }
+                    MirInst::BinOp {
+                        op: crate::hir::BinOp::Div | crate::hir::BinOp::Mod,
+                        ..
+                    } => {
+                        // The JIT's zero-divisor check, a cold-branch symbol.
+                        names.insert("rt_trap_div_zero".to_string());
                     }
                     MirInst::IndexSet { .. } => {
                         names.insert("rt_index_set".to_string());

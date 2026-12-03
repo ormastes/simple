@@ -889,6 +889,8 @@ int64_t  rt_typed_words_i64_at(SplArray* array, int64_t idx);
 int8_t   rt_typed_words_i64_push(SplArray* array, int64_t value);
 int8_t   rt_typed_words_i64_set(SplArray* array, int64_t idx, int64_t value);
 void     rt_typed_words_byte_write_trap(void);
+void     rt_trap_index_oob(int64_t array, int64_t index);
+void     rt_trap_div_zero(int64_t is_modulo);
 /* Packed [f64] lane (raw doubles in `data`); see runtime_native.c. */
 double   rt_typed_f64_at(SplArray* array, int64_t idx);
 int8_t   rt_typed_f64_set(SplArray* array, int64_t idx, double value);

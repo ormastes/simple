@@ -4706,18 +4706,9 @@ impl Lowerer {
                     } else {
                         TypeId::ANY
                     };
-                    let present = HirExpr {
-                        kind: HirExprKind::BuiltinCall {
-                            name: "rt_unwrap_or_self".to_string(),
-                            args: vec![inner_hir.clone()],
-                        },
-                        ty: payload_ty,
-                    };
-                    return if propagate_absence {
-                        Ok(self.lower_option_try_branch(inner_hir, subject_ty, payload_ty, ctx))
-                    } else {
-                        Ok(present)
-                    };
+                    // `!` (no propagation) takes the same nil/None test and
+                    // stops with a runtime error where `?` returns early.
+                    return Ok(self.lower_option_try_branch(inner_hir, subject_ty, payload_ty, ctx, propagate_absence));
                 }
 
                 // Same defect class, class/struct pointee (case B of the
@@ -4760,18 +4751,7 @@ impl Lowerer {
                     // real object reference — and every non-Option user enum —
                     // untouched, so the class/enum identity this branch exists
                     // to preserve is preserved.
-                    let present = HirExpr {
-                        kind: HirExprKind::BuiltinCall {
-                            name: "rt_unwrap_or_self".to_string(),
-                            args: vec![inner_hir.clone()],
-                        },
-                        ty: pointee,
-                    };
-                    return if propagate_absence {
-                        Ok(self.lower_option_try_branch(inner_hir, subject_ty, pointee, ctx))
-                    } else {
-                        Ok(present)
-                    };
+                    return Ok(self.lower_option_try_branch(inner_hir, subject_ty, pointee, ctx, propagate_absence));
                 }
 
                 // Every other nullable pointee (`[T]?`, `{K: V}?`, tuple?, ...)
@@ -4792,7 +4772,7 @@ impl Lowerer {
                         | Some(HirType::LabeledTuple(_)) => pointee,
                         _ => TypeId::ANY,
                     };
-                    return Ok(self.lower_option_try_branch(inner_hir, subject_ty, payload_ty, ctx));
+                    return Ok(self.lower_option_try_branch(inner_hir, subject_ty, payload_ty, ctx, true));
                 }
             }
         }
@@ -4824,15 +4804,29 @@ impl Lowerer {
             let unwrap_dyn = HirExpr {
                 kind: HirExprKind::BuiltinCall {
                     name: "rt_unwrap_or_self".to_string(),
-                    args: vec![subject_ref],
+                    args: vec![subject_ref.clone()],
                 },
                 ty: payload_ty,
+            };
+            let is_none = HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_is_none".to_string(),
+                    args: vec![subject_ref],
+                },
+                ty: TypeId::BOOL,
             };
             return Ok(HirExpr {
                 kind: HirExprKind::LetIn {
                     local_idx: subject_idx,
                     value: Box::new(inner_hir),
-                    body: Box::new(unwrap_dyn),
+                    body: Box::new(HirExpr {
+                        kind: HirExprKind::If {
+                            condition: Box::new(is_none),
+                            then_branch: Box::new(Self::force_unwrap_failed()),
+                            else_branch: Some(Box::new(unwrap_dyn)),
+                        },
+                        ty: payload_ty,
+                    }),
                 },
                 ty: payload_ty,
             });
@@ -4942,8 +4936,21 @@ impl Lowerer {
                 },
                 ty: payload_ty,
             }
-        } else {
+        } else if propagate_absence {
             err_or_payload
+        } else {
+            // `!`: nil, `None` and `Err` are a runtime error, as in the
+            // interpreter (`interpreter/expr.rs` Expr::ForceUnwrap). This used
+            // to take the `?` branch above: an `Err` returned early from the
+            // enclosing function and a `None` continued with a nil payload.
+            HirExpr {
+                kind: HirExprKind::If {
+                    condition: Box::new(is_absent),
+                    then_branch: Box::new(Self::force_unwrap_failed()),
+                    else_branch: Some(Box::new(unwrap_ok)),
+                },
+                ty: payload_ty,
+            }
         };
 
         Ok(HirExpr {
@@ -4956,12 +4963,31 @@ impl Lowerer {
         })
     }
 
+    /// The diverging arm of a failed `!`: reports through `rt_panic`, the
+    /// symbol a user `panic(msg)` lowers to on every lane, and exits 1.
+    /// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
+    fn force_unwrap_failed() -> HirExpr {
+        HirExpr {
+            kind: HirExprKind::BuiltinCall {
+                name: "rt_panic".to_string(),
+                args: vec![HirExpr {
+                    kind: HirExprKind::String("force unwrap failed: expected Some or Ok".to_string()),
+                    ty: TypeId::STRING,
+                }],
+            },
+            ty: TypeId::ANY,
+        }
+    }
+
+    /// `subject?` / `subject!` on a nullable (non-enum) subject: an absent
+    /// value returns early (`propagate_absence`) or is a runtime error (`!`).
     fn lower_option_try_branch(
         &mut self,
         value: HirExpr,
         subject_ty: TypeId,
         payload_ty: TypeId,
         ctx: &mut FunctionContext,
+        propagate_absence: bool,
     ) -> HirExpr {
         let subject_idx = ctx.locals.len();
         ctx.add_local("$try_option_subject".to_string(), subject_ty, Mutability::Immutable);
@@ -4976,9 +5002,13 @@ impl Lowerer {
             },
             ty: TypeId::BOOL,
         };
-        let early_return = HirExpr {
-            kind: HirExprKind::Block(vec![HirStmt::Return(Some(subject_ref))]),
-            ty: payload_ty,
+        let absent = if propagate_absence {
+            HirExpr {
+                kind: HirExprKind::Block(vec![HirStmt::Return(Some(subject_ref))]),
+                ty: payload_ty,
+            }
+        } else {
+            Self::force_unwrap_failed()
         };
         let present = HirExpr {
             kind: HirExprKind::BuiltinCall {
@@ -4997,7 +5027,7 @@ impl Lowerer {
                 body: Box::new(HirExpr {
                     kind: HirExprKind::If {
                         condition: Box::new(is_none),
-                        then_branch: Box::new(early_return),
+                        then_branch: Box::new(absent),
                         else_branch: Some(Box::new(present)),
                     },
                     ty: payload_ty,

@@ -24,14 +24,16 @@ int64_t rt_any_div(int64_t left, int64_t right) {
     if (rt_value_is_float(left) || rt_value_is_float(right))
         return rt_value_float(any_as_f64(left) / any_as_f64(right));
     int64_t l = rt_value_as_int(left), r = rt_value_as_int(right);
-    return rt_value_int(r == 0 || (l == INT64_MIN && r == -1) ? 0 : l / r);
+    if (r == 0) rt_trap_div_zero(0);
+    return rt_value_int(l == INT64_MIN && r == -1 ? 0 : l / r);
 }
 
 int64_t rt_any_mod(int64_t left, int64_t right) {
     if (rt_value_is_float(left) || rt_value_is_float(right))
         return rt_value_float(fmod(any_as_f64(left), any_as_f64(right)));
     int64_t l = rt_value_as_int(left), r = rt_value_as_int(right);
-    return rt_value_int(r == 0 || (l == INT64_MIN && r == -1) ? 0 : l % r);
+    if (r == 0) rt_trap_div_zero(1);
+    return rt_value_int(l == INT64_MIN && r == -1 ? 0 : l % r);
 }
 
 #define ANY_ORDERED(name, op) \

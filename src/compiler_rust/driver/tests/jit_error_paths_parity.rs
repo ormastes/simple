@@ -210,3 +210,89 @@ fn panic_exits_one_with_its_message() {
         "panic: boom",
     );
 }
+
+/// `[f64]` reads go through `rt_typed_f64_at`, a runtime call.
+#[test]
+fn out_of_bounds_f64_array_read_is_an_error() {
+    assert_error_parity(
+        "oob_f64.spl",
+        "fn main():\n    val xs: [f64] = [1.5, 2.5]\n    val k = 5\n    print \"start\"\n    print xs[k]\n    print \"after\"\n",
+        "array index out of bounds: index is 5 but length is 2",
+    );
+}
+
+#[test]
+fn out_of_bounds_text_array_read_is_an_error() {
+    assert_error_parity(
+        "oob_text.spl",
+        "fn main():\n    val xs = [\"a\", \"b\"]\n    val k = 5\n    print \"start\"\n    print xs[k]\n    print \"after\"\n",
+        "array index out of bounds: index is 5 but length is 2",
+    );
+}
+
+#[test]
+fn out_of_bounds_byte_array_read_is_an_error() {
+    assert_error_parity(
+        "oob_u8.spl",
+        "fn main():\n    val xs: [u8] = [1u8, 2u8]\n    val k = 5\n    print \"start\"\n    print xs[k]\n    print \"after\"\n",
+        "array index out of bounds: index is 5 but length is 2",
+    );
+}
+
+/// An untyped receiver reads through `rt_index_get`.
+#[test]
+fn out_of_bounds_read_through_untyped_receiver_is_an_error() {
+    assert_error_parity(
+        "oob_any.spl",
+        "fn pick(data, k: i64):\n    data[k]\nfn main():\n    val xs = [1, 2, 3]\n    print \"start\"\n    print pick(xs, 9)\n    print \"after\"\n",
+        "array index out of bounds: index is 9 but length is 3",
+    );
+}
+
+#[test]
+fn out_of_bounds_negative_index_is_an_error() {
+    assert_error_parity(
+        "oob_neg.spl",
+        "fn main():\n    val xs = [1, 2, 3]\n    val k = 0 - 4\n    print \"start\"\n    print xs[k]\n    print \"after\"\n",
+        "array index out of bounds: index is -4 but length is 3",
+    );
+}
+
+#[test]
+fn force_unwrap_of_option_none_is_an_error() {
+    assert_error_parity(
+        "unwrap_opt.spl",
+        "fn find(n: i64) -> Option<i64>:\n    if n > 0:\n        return Some(n)\n    None\nfn main():\n    val m = find(-1)\n    print \"start\"\n    print m!\n    print \"after\"\n",
+        "force unwrap failed: expected Some or Ok",
+    );
+}
+
+/// `!` on `Err` used to return the `Err` from the enclosing function like `?`.
+#[test]
+fn force_unwrap_of_result_err_is_an_error() {
+    assert_error_parity(
+        "unwrap_err.spl",
+        "fn parse(n: i64) -> Result<i64, text>:\n    if n > 0:\n        return Ok(n)\n    Err(\"bad\")\nfn run() -> i64:\n    val v = parse(-1)!\n    v + 1\nfn main():\n    print \"start\"\n    print run()\n    print \"after\"\n",
+        "force unwrap failed: expected Some or Ok",
+    );
+}
+
+/// Used to SEGV on the field read.
+#[test]
+fn force_unwrap_of_nil_object_is_an_error() {
+    assert_error_parity(
+        "unwrap_struct.spl",
+        "class Box:\n    n: i64\nfn find(n: i64) -> Box?:\n    if n > 0:\n        return Box(n: n)\n    nil\nfn main():\n    val m = find(-1)\n    print \"start\"\n    print m!.n\n    print \"after\"\n",
+        "force unwrap failed: expected Some or Ok",
+    );
+}
+
+/// Every reader and unwrap form above, on values that are present.
+#[test]
+fn present_values_on_every_checked_path_are_unchanged() {
+    assert_success_parity(
+        "ok_mix.spl",
+        "class Box:\n    n: i64\nfn find(n: i64) -> Box?:\n    if n > 0:\n        return Box(n: n)\n    nil\nfn parse(n: i64) -> Result<i64, text>:\n    if n > 0:\n        return Ok(n)\n    Err(\"bad\")\nfn opt(n: i64) -> Option<i64>:\n    if n > 0:\n        return Some(n)\n    None\nfn pick(data, k: i64):\n    data[k]\nfn main():\n    val xs: [f64] = [1.5, 2.5]\n    val ts = [\"a\", \"b\"]\n    val bs: [u8] = [1u8, 2u8]\n    print xs[1]\n    print ts[1]\n    print bs[1]\n    print pick([1, 2, 3], 2)\n    print find(3)!.n\n    print parse(4)!\n    print opt(5)!\n    var s = 0\n    for x in [1, 2, 3]:\n        s = s + x\n    print s\n    val d = {\"a\": 1}\n    print d[\"a\"]\n",
+        "2.5\nb\n2\n3\n3\n4\n5\n6\n1\n",
+    );
+}
