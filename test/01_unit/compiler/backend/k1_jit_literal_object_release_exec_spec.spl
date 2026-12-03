@@ -1,0 +1,112 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/70.backend/backend/cranelift_codegen_adapter.spl
+"""
+# Literal-bound object release executes correctly on the Cranelift JIT lane (todo 611, slice 1)
+
+`literal_object_local_release_spec.spl` pins the MIR shape. This spec runs the
+generated code: the pure-Simple frontend and MIR lowering produce a module with
+`free_literal_object_locals` on, and the kernel-facing Cranelift JIT lane
+(`cranelift_jit_run_main`) executes it natively. `main` returns a checksum, so
+a release of a live instance, or a release that corrupts a kept instance,
+changes the value.
+
+The fixture churns short-lived class and struct instances while three other
+instances stay alive: one read by field after the churn, one passed to a
+callee, and one returned from a factory. Run it under `SIMPLE_MEM_HARDEN=1`
+(freed instance blocks are poisoned) for the memory-safety check.
+
+`LIT_RELEASE_CHURN` overrides the iteration count and `LIT_RELEASE_OFF=1`
+lowers without the release; both exist for RSS measurements.
+"""
+
+# @tag: unit, compiler, backend, jit, memory
+
+use std.spec.*
+use std.io_runtime.{env_get}
+use compositions.kernel_llvm_cranelift.compiler.driver.bootstrap_k1_selected.{install_selected_k1_backend_table_v1}
+use compiler.backend.static_jit_lane.{installed_k1_jit_lane_name_v1, k1_jit_lane_run_modules_v1}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, CompileResult}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+fn exec_churn_count() -> i64:
+    val raw = env_get("LIT_RELEASE_CHURN") ?? ""
+    if raw == "":
+        return 200000
+    raw.parse_int()
+
+fn exec_source(n: i64) -> text:
+    "class Pt:\n    var x: i64\n    var y: i64\n\nstruct Sv:\n    a: i64\n    b: i64\n\nfn take(p: Pt) -> i64:\n    p.x + p.y\n\nfn make(v: i64) -> Pt:\n    val p = Pt(x: v, y: 2)\n    p\n\nfn churn(n: i64) -> i64:\n    var total = 0\n    var i = 0\n    while i < n:\n        val p = Pt(x: i, y: 1)\n        p.x = p.x + 1\n        val s = Sv(a: i, b: 2)\n        total = total + p.x + p.y + s.a + s.b\n        i = i + 1\n    total\n\nfn early(n: i64) -> i64:\n    val p = Pt(x: n, y: 3)\n    if n > 3:\n        return p.x + p.y\n    val r = p.y + 1\n    r\n\nfn main() -> i64:\n    val keep = Pt(x: 7, y: 9)\n    val lent = Pt(x: 100, y: 11)\n    val made = make(40)\n    val total = churn({n})\n    val tail = early(10) + early(1)\n    total + tail + keep.x + keep.y + take(lent) + made.x + made.y\n"
+
+fn exec_expected(n: i64) -> i64:
+    # churn: sum over i of (i + 1) + 1 + i + 2 = 2 * i + 4
+    val churn = n * (n - 1) + 4 * n
+    # early(10) = 13, early(1) = 4, keep = 16, take(lent) = 111, made = 42
+    churn + 13 + 4 + 16 + 111 + 42
+
+fn exec_lower(src: text, enabled: bool) -> MirModule:
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_literal_object_locals = enabled
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.lower_module(hir)
+
+fn exec_rt_free_calls(mir: MirModule) -> i64:
+    var count = 0
+    for function in mir.functions.values():
+        for block in function.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                if name == "rt_free":
+                                    count = count + 1
+                            case _: ()
+                    case _: ()
+    count
+
+fn exec_verdict(result: CompileResult) -> text:
+    match result:
+        case Success(value): "success:{value ?? "<nil>"}"
+        case CodegenError(message): "codegen-error:{message}"
+        case RuntimeError(message): "runtime-error:{message}"
+        case _: "other"
+
+describe "literal-bound object release on the Cranelift JIT lane":
+
+    it "computes the same checksum with the release on":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        expect(installed_k1_jit_lane_name_v1()).to_equal("cranelift")
+        val n = exec_churn_count()
+        val enabled = (env_get("LIT_RELEASE_OFF") ?? "") != "1"
+        val mir = exec_lower(exec_source(n), enabled)
+        if enabled:
+            # churn: p and s; early: return edge and fall-through; main: keep
+            expect(exec_rt_free_calls(mir)).to_equal(5)
+        else:
+            expect(exec_rt_free_calls(mir)).to_equal(0)
+        expect(exec_verdict(k1_jit_lane_run_modules_v1([mir]))).to_equal("success:{exec_expected(n)}")
+
+    it "computes the same checksum with the release off":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        val mir = exec_lower(exec_source(1000), false)
+        expect(exec_rt_free_calls(mir)).to_equal(0)
+        expect(exec_verdict(k1_jit_lane_run_modules_v1([mir]))).to_equal("success:{exec_expected(1000)}")
