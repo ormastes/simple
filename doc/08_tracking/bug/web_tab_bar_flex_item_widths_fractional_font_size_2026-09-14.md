@@ -102,3 +102,20 @@ Concur: `FORM_CONTROL_UA_FONT_SIZE_PX` is still the integer constant 13 and
 this doc describes (and it forbids the constant nudge). The Chrome geometry
 differ oracle does not exist on this host, so a style-model change could not be
 verified here. No in-lane change.
+
+## 2026-12-03 re-triage (lane css1, release/1.0.0) — narrowed, NOT fixed
+
+- The fractional style model exists now: `Style.font_size_milli` is carried by
+  the form-control UA branches (`FORM_CONTROL_UA_FONT_SIZE_MILLI = 13333`), and
+  text metrics use `resolve_font_metrics_with_language_milli`, which keeps
+  `width_milli`. The "integer px only" claim above is stale.
+- Chrome oracle (Edge headless `--dump-dom`, `button{font-family:Arial}`,
+  `font-size:13.3333px`, flex row): Docs w=46.375. At 13px Chrome gives 45.625.
+- Simple, same markup + `button{font-family:Arial}`: Docs w=45. The other six
+  buttons match Chrome after rounding. Repro:
+  `test/01_unit/browser_engine/button_flex_row_ua_font_width_chrome159_spec.spl`
+  (red: `expected 52,45,64,51,43,62,49 to equal 52,46,64,51,43,62,49`).
+- Remaining gap is ~1.4 px between the text run width and the button's box
+  width. Not yet traced to a line; candidates are the shrink-to-fit inline-block
+  content width (integer `resolved_font_width` vs `resolved_font_width_milli`)
+  and per-glyph advance rounding in `resolve_font_metrics_with_language_milli`.

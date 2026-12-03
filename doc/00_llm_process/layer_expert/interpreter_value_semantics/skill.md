@@ -65,3 +65,45 @@ array push and array indexing stay flat. A missing key read with `self.d[k]`
 gives `nil`, so in safe code index an array by a dense id instead. The JS
 `ObjectStore` does this (`obj_slots_by_id`, with a short-object scan in
 `find_prop_slot`). Bug: `doc/08_tracking/bug/seed_dict_field_get_linear_in_size_2026-12-01.md`.
+
+## Bare cross-module calls resolve in the caller's scope (2026-12-03)
+
+In the pure-Simple HIR interpreter (`src/compiler/70.backend/backend/`), a
+bare call `f()` that the calling module does not define itself goes to
+`provider_context_for`. That function first asks `scoped_owner_module`, which
+reads the caller's module-scope binding (`symbols.root_scope_symbols[f]`).
+Import registration fills that binding and records the declaring module as
+the symbol's `defining_module`. That is true for explicit imports, glob
+imports and `pub use` / `export use` re-exports, so no re-export walk is
+needed.
+
+- **Owner names must be normalized.** `HirModule.name` is the source path,
+  while `defining_module` is the canonical name (the driver admits
+  `lib.nogc_sync_mut.x.y` plus a `std.x.y` alias row, and imports through
+  the alias still record the canonical owner). Compare the two only through
+  `hir_symbol_owner_module`; a raw compare matched nothing.
+- **Externs are included.** An `extern fn` is in its module's `functions`
+  (`is_extern`), so an imported extern resolves the same way.
+- **The answer is cached** in the calling module's
+  `InterpModuleIndex.scope_owner` (name to `HirModule`) and `scope_unbound`.
+  These Dicts are shared by reference with every EvalContext for the module,
+  so a repeat call costs one `has` plus one index, the same as a `fn_owner`
+  hit.
+- **Trap: write through the field.** On the Rust seed, a typed rebind
+  `val c: Dict<text, text> = ctx.scope_owner` does not alias the field, so
+  writes through `c` are lost. The first version did this: 200 calls made
+  200 scope walks and ran +24% slower than base. Writing through
+  `ctx.scope_owner` made 1 walk.
+
+The first-provider-wins `fn_owner` map is only the fallback, for names the
+caller's scope does not bind. Before this change it decided every imported
+call, so the result depended on load order. Known gaps:
+
+- an aliased import (`use m.{f as g}`)
+- imported struct construction (`try_construct_struct` still uses `fn_owner`)
+- a `Value.Function` passed across modules, which resolves in the module that
+  invokes it
+
+Pinned in `interpreter_backend_cross_module_spec` ("bare-call resolution
+follows the caller's imports"). Bug:
+`doc/08_tracking/bug/p4_interpreter_orchestrator_rows_runtime_errors_final6_2026-12-01.md`.

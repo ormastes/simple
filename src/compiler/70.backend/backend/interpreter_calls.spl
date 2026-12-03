@@ -8,6 +8,7 @@
 
 use compiler.hir.hir.*
 use compiler.hir.hir_types.{HirSymbol, HirModule, SymbolId}
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.backend_types.{BackendError, Value}
@@ -280,6 +281,8 @@ pub fn interp_build_module_index(m: HirModule) -> InterpModuleIndex:
         val s: HirStruct = s_
         if not struct_by_name.has(s.name):
             struct_by_name[s.name] = s
+    var scope_owner_map: ModuleByNameMap = {}
+    var scope_unbound_map: Dict<text, bool> = {}
     var class_by_name: ClassByNameMap = {}
     for c_ in m.classes.values():
         val c: HirClass = c_
@@ -292,8 +295,30 @@ pub fn interp_build_module_index(m: HirModule) -> InterpModuleIndex:
         method_by_key: method_by_key,
         struct_by_name: struct_by_name,
         class_by_name: class_by_name,
+        scope_owner: scope_owner_map,
+        scope_unbound: scope_unbound_map,
         ready: true
     )
+
+fn interp_scope_binding_owner(m: HirModule, name: text) -> text:
+    """Defining module of the symbol `m`'s module scope binds `name` to, or
+    "" when `name` is unbound there or carries no owner."""
+    val roots: Dict<text, i64> = m.symbols.root_scope_symbols
+    if not roots.has(name):
+        return ""
+    val sid: i64 = roots[name]
+    if val sym_ = m.symbols.get_symbol_raw(sid):
+        val sym: HirSymbol = sym_
+        return sym.defining_module ?? ""
+    ""
+
+fn interp_cache_scope_owner(cache: ModuleByNameMap, name: text, owner: HirModule):
+    """Record `owner` in a module's shared `scope_owner` Dict."""
+    cache[name] = owner
+
+fn interp_cache_scope_unbound(cache: Dict<text, bool>, name: text):
+    """Record that a module's scope gives `name` no owner."""
+    cache[name] = true
 
 impl InterpreterBackendImpl:
     fn resolve_function_by_name(name: text, ctx: EvalContext) -> HirFunction?:
@@ -327,11 +352,49 @@ impl InterpreterBackendImpl:
         built
 
     fn provider_context_for(name: text, ctx: EvalContext) -> EvalContext?:
-        """Context of the imported module that defines `name`, sharing the caller's env."""
-        if not ctx.has_fn_owner or not ctx.fn_owner.has(name):
+        """Context of the imported module that defines `name`, sharing the caller's env.
+
+        The calling module's own scope decides, as the HIR resolver did: the
+        module-scope binding of `name` names its defining module. Only a name
+        that binding does not answer falls back to the first provider that
+        defines it (`fn_owner`), which depends on load order."""
+        if not ctx.has_fn_owner:
+            return None
+        if val scoped = self.scoped_owner_module(name, ctx):
+            return Some(self.module_context(scoped, ctx))
+        if not ctx.fn_owner.has(name):
             return None
         val owner: HirModule = ctx.fn_owner[name]
         Some(self.module_context(owner, ctx))
+
+    fn scoped_owner_module(name: text, ctx: EvalContext) -> HirModule?:
+        """The loaded module that defines function `name`, as the calling
+        module's own scope binds it. Import registration records the
+        declaring module as the bound symbol's `defining_module` for explicit
+        and glob imports and through `pub use` / `export use` re-exports.
+        Cached in the calling module's `scope_owner` / `scope_unbound` Dicts:
+        a repeat call costs one has + one index, like a `fn_owner` hit."""
+        # Read and write through the `ctx` fields themselves. On the Rust seed
+        # a typed rebind `val c: Dict<..> = ctx.scope_owner` does not alias
+        # the field: writes through it were lost and every call re-walked
+        # (measured 200 walks for 200 calls; 1 walk this way).
+        if ctx.scope_owner.has(name):
+            val cached_mod: HirModule = ctx.scope_owner[name]
+            return Some(cached_mod)
+        if ctx.scope_unbound.has(name):
+            return None
+        val bound_raw = interp_scope_binding_owner(ctx.module, name)
+        if bound_raw != "":
+            # `defining_module` is the module name; `HirModule.name` is often
+            # the source path. They meet only after owner-name normalization.
+            val bound_to = hir_symbol_owner_module(bound_raw)
+            if bound_to != hir_symbol_owner_module(ctx.module.name) and ctx.env.modules_by_name.has(bound_to):
+                val bound_mod: HirModule = ctx.env.modules_by_name[bound_to]
+                if self.ensure_module_index(bound_mod, ctx).fn_by_name.has(name):
+                    interp_cache_scope_owner(ctx.scope_owner, name, bound_mod)
+                    return Some(bound_mod)
+        interp_cache_scope_unbound(ctx.scope_unbound, name)
+        None
 
     fn module_context(owner: HirModule, ctx: EvalContext) -> EvalContext:
         """Context that evaluates in `owner`, reusing pre-indexed module tables in O(1)."""
@@ -349,6 +412,8 @@ impl InterpreterBackendImpl:
             has_method_index: true,
             struct_by_name: oidx.struct_by_name,
             class_by_name: oidx.class_by_name,
+            scope_owner: oidx.scope_owner,
+            scope_unbound: oidx.scope_unbound,
             has_struct_index: true,
             module_indexes: ctx.module_indexes,
             provider_method_by_key: ctx.provider_method_by_key,

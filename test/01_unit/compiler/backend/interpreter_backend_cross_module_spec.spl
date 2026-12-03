@@ -102,3 +102,111 @@ describe "HIR interpreter imported types":
         val dep_src = "pub enum Rung:\n    Low\n    High\n\nimpl Rung:\n    static fn from_name(n: text) -> Rung:\n        if n == \"high\": return Rung.High\n        Rung.Low\n\n    fn rank() -> i64:\n        match self:\n            Rung.Low: 1\n            Rung.High: 2\n\n    fn at_least(other: Rung) -> bool:\n        self.rank() >= other.rank()\n"
         val got = xm_run_importing("use xm_rung.Rung\n\nfn main() -> i64:\n    var r = Rung.from_name(\"other\").rank() * 10\n    if Rung.from_name(\"\").at_least(Rung.High): r = r + 100\n    if Rung.from_name(\"high\").at_least(Rung.High): r = r + 1000\n    r\n", dep_src, "xm_rung")
         expect(got).to_equal("int:1010")
+
+# A bare call resolves in the CALLING module's scope: its own definitions,
+# then the binding its imports (or a re-export) put in its module scope. A
+# same-named function in some other loaded module never wins, however early
+# it was loaded. P4 `getpid()` in host_identity_store_linux_v1 reached
+# io_runtime.getpid because io_runtime was the first provider defining it.
+# doc/08_tracking/bug/p4_interpreter_orchestrator_rows_runtime_errors_final6_2026-12-01.md
+fn xm_closure(names: [text], srcs: [text], entry_name: text) -> text:
+    """Lower every module against the surfaces of all of them, then run
+    `entry_name` with the others as providers in `names` order (the first
+    name is the first module the interpreter loads)."""
+    var paths: [text] = []
+    for n in names:
+        paths = paths.push(n + ".spl")
+    xm_closure_at(names, paths, srcs, entry_name, [], [])
+
+fn xm_closure_at(names: [text], paths: [text], srcs: [text], entry_name: text, alias_names: [text], alias_of: [i64]) -> text:
+    """`xm_closure` with explicit source paths, plus import-spelling alias
+    rows (`alias_names[k]` for module `alias_of[k]`) the way the driver
+    admits them beside the path-derived canonical name."""
+    val log = Logger(level: 0)
+    var parsed: Dict<text, Module> = {}
+    var sources: [SourceFile] = []
+    var i = 0
+    while i < names.len():
+        parsed[names[i]] = parse_full_frontend(srcs[i], paths[i], names[i], log)
+        sources = sources.push(SourceFile(path: paths[i], content: srcs[i], module_name: names[i]))
+        i = i + 1
+    var k = 0
+    while k < alias_names.len():
+        val target: i64 = alias_of[k]
+        parsed[alias_names[k]] = parsed[names[target]]
+        sources = sources.push(SourceFile(path: paths[target], content: srcs[target], module_name: alias_names[k]))
+        k = k + 1
+    var providers: Dict<text, HirModule> = {}
+    var entry: HirModule? = None
+    var j = 0
+    while j < names.len():
+        var lowering = hirlowering_for_module(paths[j], module_surfaces_from_modules(parsed, sources).unwrap())
+        val hir = lowering.lower_module(parsed[names[j]])
+        if names[j] == entry_name:
+            entry = Some(hir)
+        else:
+            providers[names[j]] = hir
+        j = j + 1
+    val no_ownership_providers: Dict<text, HirModule> = {}
+    var backend = InterpreterBackendImpl.new()
+    xm_result_text(backend.interpret_hir_module_with_live_providers(entry.unwrap(), no_ownership_providers, providers))
+
+val XM_DECOY = "pub fn pick() -> i64:\n    1\n"
+val XM_REAL = "pub fn pick() -> i64:\n    2\n"
+
+describe "HIR interpreter bare-call resolution follows the caller's imports":
+    it "calls the explicitly imported function, not a same-named one loaded first":
+        val got = xm_closure(["xm_decoy", "xm_real", "xm_main"], [XM_DECOY, XM_REAL, "use xm_real.\{pick\}\n\nfn main() -> i64:\n    pick()\n"], "xm_main")
+        expect(got).to_equal("int:2")
+
+    it "calls the glob-imported function, not a same-named one loaded first":
+        val got = xm_closure(["xm_decoy", "xm_real", "xm_main"], [XM_DECOY, XM_REAL, "use xm_real.*\n\nfn main() -> i64:\n    pick()\n"], "xm_main")
+        expect(got).to_equal("int:2")
+
+    it "calls through a pub use re-export, not a same-named one loaded first":
+        val facade = "pub use xm_real.\{pick\}\n"
+        val got = xm_closure(["xm_decoy", "xm_real", "xm_facade", "xm_main"], [XM_DECOY, XM_REAL, facade, "use xm_facade.\{pick\}\n\nfn main() -> i64:\n    pick()\n"], "xm_main")
+        expect(got).to_equal("int:2")
+
+    it "calls through an export use re-export, not a same-named one loaded first":
+        val facade = "export use xm_real.\{pick\}\n"
+        val got = xm_closure(["xm_decoy", "xm_real", "xm_facade", "xm_main"], [XM_DECOY, XM_REAL, facade, "use xm_facade.\{pick\}\n\nfn main() -> i64:\n    pick()\n"], "xm_main")
+        expect(got).to_equal("int:2")
+
+    it "resolves a bare call inside an imported module against that module's imports":
+        # The getpid shape: the call sits in a provider, not in the entry.
+        val mid = "use xm_real.\{pick\}\n\npub fn run() -> i64:\n    pick() * 10\n"
+        val got = xm_closure(["xm_decoy", "xm_real", "xm_mid", "xm_main"], [XM_DECOY, XM_REAL, mid, "use xm_mid.\{run\}\n\nfn main() -> i64:\n    run()\n"], "xm_main")
+        expect(got).to_equal("int:20")
+
+    it "lets a provider's own definition beat a same-named function loaded first":
+        val mid = "fn pick() -> i64:\n    3\n\npub fn run() -> i64:\n    pick()\n"
+        val got = xm_closure(["xm_decoy", "xm_mid", "xm_main"], [XM_DECOY, mid, "use xm_mid.\{run\}\n\nfn main() -> i64:\n    run()\n"], "xm_main")
+        expect(got).to_equal("int:3")
+
+    it "lets the entry's own definition beat an imported module loaded first":
+        val got = xm_closure(["xm_decoy", "xm_real", "xm_main"], [XM_DECOY, XM_REAL, "use xm_real.*\n\nfn pick() -> i64:\n    4\n\nfn main() -> i64:\n    pick()\n"], "xm_main")
+        expect(got).to_equal("int:4")
+
+    it "calls the explicitly imported function when the same-named one is loaded last":
+        val got = xm_closure(["xm_real", "xm_decoy", "xm_main"], [XM_REAL, XM_DECOY, "use xm_real.\{pick\}\n\nfn main() -> i64:\n    pick()\n"], "xm_main")
+        expect(got).to_equal("int:2")
+
+    it "calls the imported extern, not a same-named function loaded first":
+        # The reported shape: `extern fn getpid` imported from an ABI module,
+        # while an earlier-loaded module defines a plain `getpid`.
+        val decoy = "pub fn getpid() -> i32:\n    -7\n"
+        val abi = "pub extern fn getpid() -> i32\n"
+        val got = xm_closure(["xm_decoy", "xm_abi", "xm_main"], [decoy, abi, "use xm_abi.*\n\nfn main() -> i64:\n    if getpid() > 0: 1 else: 0\n"], "xm_main")
+        expect(got).to_equal("int:1")
+
+    it "matches a driver-shaped owner name to a source-path module name":
+        # The driver admits `src/lib/<tier>/...` sources under their
+        # path-derived name plus the `std.` import spelling as an alias.
+        # `HirModule.name` is then the path, while `defining_module` is the
+        # canonical name.
+        val root = "src/lib/nogc_sync_mut/xm_scope/"
+        val names = ["lib.nogc_sync_mut.xm_scope.decoy", "lib.nogc_sync_mut.xm_scope.real", "lib.nogc_sync_mut.xm_scope.main"]
+        val paths = [root + "decoy.spl", root + "real.spl", root + "main.spl"]
+        val got = xm_closure_at(names, paths, [XM_DECOY, XM_REAL, "use std.xm_scope.real.\{pick\}\n\nfn main() -> i64:\n    pick()\n"], names[2], ["std.xm_scope.real"], [1])
+        expect(got).to_equal("int:2")

@@ -1,6 +1,7 @@
 use compiler.mir.mir_instruction_support.{MirCallOrigin, mir_call_origin_uses_local_symbols, mir_call_origin_uses_local_symbols_named}
 use compiler.backend.float_literal_owner.{float_literal_scalar}
 use std.common.binary_io.{f64_to_bits, f32_to_bits}
+use std.common.text_bytes.{text_to_utf8_bytes}
 # Cranelift Codegen Adapter
 #
 # Implements the Codegen trait for the Cranelift backend.
@@ -48,6 +49,77 @@ fn cranelift_file_read_bytes(path: text) -> [u8]:
 
 var _cranelift_temp_seq: i64 = 0
 
+# Provider `spl_cranelift_new_aot_module_config_v2` rejects module names longer
+# than 256 bytes via `strict_abi_text(..., 256)`, and POSIX/Linux filenames are
+# limited to 255 bytes (`NAME_MAX`). Deep worktree + SCV snapshot paths easily
+# exceed both limits; bound labels deterministically with an FNV-1a digest.
+val CRANELIFT_AOT_MODULE_NAME_MAX_LEN: i64 = 200
+val CRANELIFT_TEMP_OBJECT_NAME_MAX_LEN: i64 = 160
+val _CRANELIFT_HEX_DIGITS: text = "0123456789abcdef"
+
+fn _cranelift_fnv1a_hex16(input: text) -> text:
+    val bytes = text_to_utf8_bytes(input)
+    var hash: u64 = 14695981039346656037
+    val prime: u64 = 1099511628211
+    for b in bytes:
+        hash = (hash xor (b as u64)) * prime
+    var out = ""
+    var shift: i64 = 60
+    while shift >= 0:
+        val nibble = ((hash >> (shift as u64)) & 15) as i64
+        out = out + _CRANELIFT_HEX_DIGITS.substring(nibble, nibble + 1)
+        shift = shift - 4
+    out
+
+fn _cranelift_bound_module_label(raw_name: text, max_len: i64) -> text:
+    val clean = if raw_name == "": "module" else: raw_name
+    val utf8_bytes = text_to_utf8_bytes(clean)
+    if utf8_bytes.len() <= max_len:
+        return clean
+    val digest = _cranelift_fnv1a_hex16(clean)
+    val tail_budget = max_len - 17
+    if tail_budget <= 0:
+        return digest.substring(0, max_len)
+    var tail_bytes: [u8] = []
+    val start_idx = if utf8_bytes.len() > tail_budget: utf8_bytes.len() - tail_budget else: 0
+    var i = start_idx
+    while i < utf8_bytes.len():
+        val b = utf8_bytes[i]
+        val bi = b as i64
+        if (bi >= 48 and bi <= 57) or (bi >= 65 and bi <= 90) or (bi >= 97 and bi <= 122) or bi == 46 or bi == 45 or bi == 95:
+            tail_bytes.push(b)
+        else:
+            tail_bytes.push(95 as u8)
+        i = i + 1
+    var tail = ""
+    for tb in tail_bytes:
+        val code = tb as i64
+        tail = tail + _cranelift_ascii_char(code)
+    "{digest}_{tail}"
+
+fn _cranelift_ascii_char(code: i64) -> text:
+    if code >= 48 and code <= 57:
+        val digits = "0123456789"
+        val idx = code - 48
+        return digits.substring(idx, idx + 1)
+    if code >= 65 and code <= 90:
+        val upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        val idx = code - 65
+        return upper.substring(idx, idx + 1)
+    if code >= 97 and code <= 122:
+        val lower = "abcdefghijklmnopqrstuvwxyz"
+        val idx = code - 97
+        return lower.substring(idx, idx + 1)
+    if code == 46:
+        return "."
+    if code == 45:
+        return "-"
+    "_"
+
+pub fn cranelift_aot_module_name(module_name: text) -> text:
+    """Return a non-empty Cranelift AOT module label bounded within the provider's 256-byte ABI cap."""
+    _cranelift_bound_module_label(module_name, CRANELIFT_AOT_MODULE_NAME_MAX_LEN)
+
 pub fn cranelift_sanitize_module_name(module_name: text) -> text:
     """Replace path separators in a module name so temp object filenames stay flat."""
     val clean = module_name.replace("/", "_").replace("\\", "_").replace(":", "_")
@@ -56,7 +128,9 @@ pub fn cranelift_sanitize_module_name(module_name: text) -> text:
 pub fn cranelift_temp_object_path(module_name: text) -> text:
     """Build a collision-free temporary .o path scoped to this PID, timestamp, and sequence."""
     _cranelift_temp_seq = _cranelift_temp_seq + 1
-    val safe_name = cranelift_sanitize_module_name(module_name)
+    val safe_name = _cranelift_bound_module_label(
+        cranelift_sanitize_module_name(module_name),
+        CRANELIFT_TEMP_OBJECT_NAME_MAX_LEN)
     "{_get_temp_dir()}/simple_cranelift_{safe_name}_{getpid()}_{time_now_unix_micros()}_{_cranelift_temp_seq}.o"
 
 var _cl_trace_cached: i64 = -1
@@ -199,10 +273,11 @@ fn cranelift_new_aot_for_request_v2(
     name: text, target: text, options: BackendCompileOptions,
     cpu: text?, features: [text]
 ) -> i64:
+    val bounded_name = cranelift_aot_module_name(name)
     if val requested_cpu = cpu:
         val expected_opt = cranelift_isa_opt_level_v2(options)
         val module = cranelift_new_aot_module_config_v2(
-            name, target, requested_cpu, expected_opt, features)
+            bounded_name, target, requested_cpu, expected_opt, features)
         if module == 0: return 0
         if cranelift_aot_opt_level_v2(module) != expected_opt:
             cranelift_free_module(module)
@@ -212,7 +287,7 @@ fn cranelift_new_aot_for_request_v2(
                 cranelift_free_module(module)
                 return 0
         return module
-    cranelift_new_aot_module(name, target)
+    cranelift_new_aot_module(bounded_name, target)
 
 fn cranelift_declare_and_compile_functions(cl_module: i64, module: MirModule,
     global_handles: Dict<i64, CraneliftGlobalBinding>, jit: bool) -> text:
@@ -1126,7 +1201,8 @@ fn cl_translate_instruction_with_promotion(
                         val addr = cranelift_stack_addr(ctx, slot_map[dest.id], 0)
                         cranelift_store(ctx, array, addr, 0)
                 case Struct(_):
-                    val size = cranelift_iconst(ctx, CL_TYPE_I64, operands.len() * 8)
+                    val alloc_bytes = if operands.len() > 0: operands.len() * 8 else: 8
+                    val size = cranelift_iconst(ctx, CL_TYPE_I64, alloc_bytes)
                     val base = translate_runtime_import_call_i64(ctx, cl_module, "rt_alloc", [size])
                     var offset = 0
                     for op in operands:
@@ -1143,7 +1219,8 @@ fn cl_translate_instruction_with_promotion(
                     # Tuple values can escape through returns, so their storage
                     # must outlive the callee frame. Structs use the same word
                     # layout above but add a heap tag; tuples stay raw pointers.
-                    val size = cranelift_iconst(ctx, CL_TYPE_I64, operands.len() * 8)
+                    val tup_alloc_bytes = if operands.len() > 0: operands.len() * 8 else: 8
+                    val size = cranelift_iconst(ctx, CL_TYPE_I64, tup_alloc_bytes)
                     val base = translate_runtime_import_call_i64(ctx, cl_module, "rt_alloc", [size])
                     var offset = 0
                     for op in operands:

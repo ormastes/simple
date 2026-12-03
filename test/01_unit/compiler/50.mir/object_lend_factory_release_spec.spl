@@ -1,0 +1,245 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+"""
+# Factory results and lent instances are released; loop exits free too (todo 611, slice 2)
+
+Pure-Simple MIR twin of the seed's Fix 2 (argument half) and Fix 3 (factory
+half), `doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md`.
+Slice 1 released `val p = Pt(..)` only when every other mention was a field
+chain. This slice adds:
+
+- **Lends.** A bare mention may be a positional argument of a direct call of a
+  free function whose parameter there is only field-accessed
+  (`object_borrow_params`).
+- **Factories.** `val p = make(..)` is treated like a literal when every result
+  of `make` is directly a literal of its return type, or a local bound once to
+  one (`fresh_object_returns`).
+- **Loop exits.** `break` and `continue` release the locals of the frames
+  opened inside the innermost loop, and nothing of an enclosing loop.
+
+Everything else keeps the instance: a callee that returns, aliases, stores,
+captures or boxes its parameter, a callee that calls a method on it, a named
+argument, a method receiver, a forwarding callee, a factory that returns a
+global, a parameter, a stored local or a conditional.
+
+This spec checks MIR shape only. The executed twin is
+`test/01_unit/compiler/backend/k1_jit_object_lend_factory_release_exec_spec.spl`.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val LEND_SOURCE = "class Pt:\n    var x: i64\n    var y: i64\n\n    fn sum() -> i64:\n        self.x + self.y\n\n    me bump():\n        self.x = self.x + 1\n\nstruct Sv:\n    a: i64\n    b: i64\n\nclass Box:\n    var held: Pt\n\nvar G_LIST: [Pt] = []\nval G_PT = Pt(x: 5, y: 6)\n\nfn take(p: Pt) -> i64:\n    p.x + p.y\n\nfn take_sv(s: Sv) -> i64:\n    s.a + s.b\n\nfn take2(a: Pt, b: Pt) -> i64:\n    a.x + b.y\n\nfn keep_ret(p: Pt) -> Pt:\n    p\n\nfn keep_alias(p: Pt) -> i64:\n    val q = p\n    q.x\n\nfn keep_box(p: Pt) -> Box:\n    Box(held: p)\n\nfn keep_lambda(p: Pt) -> i64:\n    val f = \\k: k + p.x\n    f(1)\n\nfn keep_method(p: Pt) -> i64:\n    p.sum()\n\nfn keep_me(p: Pt) -> i64:\n    p.bump()\n    p.x\n\nfn keep_array(p: Pt) -> i64:\n    val items = [p]\n    items.len()\n\nfn keep_global(p: Pt) -> i64:\n    G_LIST = G_LIST.push(p)\n    1\n\nfn keep_opt(p: Pt) -> i64:\n    val o: Pt? = Some(p)\n    if o.?:\n        return 1\n    0\n\nfn keep_match(p: Pt) -> i64:\n    match p:\n        case _: 1\n\nfn keep_forward(p: Pt) -> i64:\n    take(p)\n\nfn make(v: i64) -> Pt:\n    Pt(x: v, y: 2)\n\nfn make_local(v: i64) -> Pt:\n    val p = Pt(x: v, y: 3)\n    p.x = p.x + 1\n    p\n\nfn make_ret(v: i64) -> Pt:\n    if v > 5:\n        return Pt(x: v, y: 4)\n    Pt(x: 0, y: 4)\n\nfn make_sv(v: i64) -> Sv:\n    Sv(a: v, b: 5)\n\nfn stale_global(v: i64) -> Pt:\n    G_PT\n\nfn stale_param(p: Pt) -> Pt:\n    p\n\nfn stale_stored(v: i64) -> Pt:\n    val p = Pt(x: v, y: 1)\n    G_LIST = G_LIST.push(p)\n    p\n\nfn stale_branch(v: i64) -> Pt:\n    if v > 1: G_PT else: Pt(x: v, y: 1)\n\nfn checked(n: i64) -> Result<i64, text>:\n    if n > 3:\n        return Err(\"big\")\n    Ok(n)\n\nfn lend_arg(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    take(p)\n\nfn lend_many(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    take(p) + take2(p, p) + p.x\n\nfn lend_sv(n: i64) -> i64:\n    val s = Sv(a: n, b: 1)\n    take_sv(s)\n\nfn factory_fields(n: i64) -> i64:\n    val p = make(n)\n    p.x + p.y\n\nfn factory_local(n: i64) -> i64:\n    val p = make_local(n)\n    p.x\n\nfn factory_ret(n: i64) -> i64:\n    val p = make_ret(n)\n    p.x\n\nfn factory_sv(n: i64) -> i64:\n    val s = make_sv(n)\n    s.a\n\nfn factory_lend(n: i64) -> i64:\n    val p = make(n)\n    take(p)\n\nfn loop_edges(n: i64) -> i64:\n    var total = 0\n    var i = 0\n    while i < n:\n        i = i + 1\n        val p = Pt(x: i, y: 1)\n        if i % 2 == 0:\n            continue\n        if i > 50:\n            break\n        total = total + p.x\n    total\n\nfn nested_break(n: i64) -> i64:\n    var total = 0\n    var i = 0\n    while i < n:\n        val outer = Pt(x: i, y: 1)\n        var j = 0\n        while j < 3:\n            val inner = Pt(x: j, y: 1)\n            if j == 1:\n                break\n            total = total + inner.x\n            j = j + 1\n        total = total + outer.x\n        i = i + 1\n    total\n\nfn for_range_edges(n: i64) -> i64:\n    val outer = Pt(x: 100, y: 1)\n    var total = 0\n    for i in 0..n:\n        val p = make(i)\n        if i % 2 == 0:\n            continue\n        if i > 6:\n            break\n        total = total + take(p)\n    total + outer.x\n\nfn for_array_edges(n: i64) -> i64:\n    val outer = Pt(x: 200, y: 1)\n    var total = 0\n    for v in [1, 2, 3, 4, 5, 6, 7, 8, 9]:\n        val p = make(v)\n        if v % 2 == 0:\n            continue\n        if v > 6:\n            break\n        total = total + take(p)\n    total + outer.x\n\nfn loop_form_edges(n: i64) -> i64:\n    val outer = Pt(x: 300, y: 1)\n    var total = 0\n    var i = 0\n    loop:\n        i = i + 1\n        val p = make(i)\n        if i % 2 == 0:\n            continue\n        if i > 6:\n            break\n        total = total + take(p)\n    total + outer.x\n\nfn try_exit(n: i64) -> Result<i64, text>:\n    val p = Pt(x: n, y: 1)\n    val v = checked(n)?\n    Ok(v + p.x)\n\nfn k_ret(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    keep_ret(p).x\n\nfn k_alias(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    keep_alias(p)\n\nfn k_box(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    keep_box(p).held.x\n\nfn k_lambda(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    keep_lambda(p)\n\nfn k_method(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    keep_method(p)\n\nfn k_me(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    keep_me(p)\n\nfn k_array(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    keep_array(p)\n\nfn k_global(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    keep_global(p)\n\nfn k_opt(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    keep_opt(p)\n\nfn k_match(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    keep_match(p)\n\nfn k_forward(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    keep_forward(p)\n\nfn k_named(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    take(p: p)\n\nfn k_receiver(n: i64) -> i64:\n    val p = make(n)\n    p.sum()\n\nfn k_me_receiver(n: i64) -> i64:\n    val p = make(n)\n    p.bump()\n    p.x\n\nfn k_factory_alias(n: i64) -> i64:\n    val p = make(n)\n    val q = p\n    q.x + p.y\n\nfn k_factory_lambda(n: i64) -> i64:\n    val p = make(n)\n    val f = \\k: k + p.x\n    f(1)\n\nfn k_factory_return(n: i64) -> Pt:\n    val p = make(n)\n    p\n\nfn k_factory_option(n: i64) -> i64:\n    val p = make(n)\n    val o: Pt? = Some(p)\n    if o.?:\n        return 1\n    0\n\nfn k_factory_loop_alias(n: i64) -> i64:\n    var last = make(0)\n    var i = 0\n    while i < n:\n        val p = make(i)\n        last = p\n        i = i + 1\n    last.x\n\nfn k_stale_global(n: i64) -> i64:\n    val p = stale_global(n)\n    p.x\n\nfn k_stale_param(n: i64) -> i64:\n    val p = stale_param(G_PT)\n    p.x\n\nfn k_stale_stored(n: i64) -> i64:\n    val p = stale_stored(n)\n    p.x\n\nfn k_stale_branch(n: i64) -> i64:\n    val p = stale_branch(n)\n    p.x\n\nfn main() -> i64:\n    lend_arg(1) + lend_many(1) + lend_sv(1) + factory_fields(1) + factory_local(1) + factory_ret(1) + factory_sv(1) + factory_lend(1) + loop_edges(9) + nested_break(2) + for_range_edges(10) + for_array_edges(10) + loop_form_edges(10) + k_ret(1) + k_alias(1) + k_box(1) + k_lambda(1) + k_method(1) + k_me(1) + k_array(1) + k_global(1) + k_opt(1) + k_match(1) + k_forward(1) + k_named(1) + k_receiver(1) + k_me_receiver(1) + k_factory_alias(1) + k_factory_lambda(1) + k_factory_return(1).x + k_factory_option(1) + k_factory_loop_alias(2) + k_stale_global(1) + k_stale_param(1) + k_stale_stored(1) + k_stale_branch(1)\n"
+
+val DEFER_SOURCE = "class Pt:\n    var x: i64\n    var y: i64\n\nvar G_SEEN = 0\n\nfn take(p: Pt) -> i64:\n    p.x + p.y\n\nfn defer_read(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    defer:\n        G_SEEN = G_SEEN + take(p)\n    if n > 3:\n        return p.x\n    p.y\n\nfn main() -> i64:\n    defer_read(1) + defer_read(9) + G_SEEN\n"
+
+# Fatal MIR lowering errors of every fixture lowered so far (must stay empty:
+# the todo 611 proof re-checks report through `error_fatal`).
+var _LEND_FATALS = ""
+
+fn lend_lower(src: text, enabled: bool) -> MirModule:
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_literal_object_locals = enabled
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    val lowered = mir_lowering.lower_module(hir)
+    for lowering_error in mir_lowering.errors:
+        if lowering_error.fatal:
+            _LEND_FATALS = _LEND_FATALS + lowering_error.message + "; "
+    lowered
+
+var _LEND_MIR_ON: MirModule? = None
+var _LEND_MIR_OFF: MirModule? = None
+var _DEFER_MIR_ON: MirModule? = None
+
+fn lend_mir(enabled: bool) -> MirModule:
+    if enabled:
+        if not _LEND_MIR_ON.?:
+            _LEND_MIR_ON = Some(lend_lower(LEND_SOURCE, true))
+        return _LEND_MIR_ON.unwrap()
+    if not _LEND_MIR_OFF.?:
+        _LEND_MIR_OFF = Some(lend_lower(LEND_SOURCE, false))
+    _LEND_MIR_OFF.unwrap()
+
+fn defer_mir() -> MirModule:
+    if not _DEFER_MIR_ON.?:
+        _DEFER_MIR_ON = Some(lend_lower(DEFER_SOURCE, true))
+    _DEFER_MIR_ON.unwrap()
+
+fn lend_function_matches(function_name: text, wanted: text) -> bool:
+    function_name == wanted or function_name.ends_with(".{wanted}") or function_name.ends_with("__{wanted}")
+
+fn lend_rt_free_calls(mir: MirModule, wanted: text) -> i64:
+    """Calls to rt_free in the named function; -1 when the function is missing."""
+    var count = -1
+    for function in mir.functions.values():
+        if lend_function_matches(function.name, wanted):
+            count = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == "rt_free":
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+fn lend_total_frees(mir: MirModule) -> i64:
+    var total = 0
+    for function in mir.functions.values():
+        total = total + lend_rt_free_calls(mir, function.name)
+    total
+
+describe "lent and factory-built instances are released":
+    it "frees a literal lent to a borrowing function":
+        val mir = lend_mir(true)
+        expect(lend_rt_free_calls(mir, "lend_arg")).to_equal(1)
+        expect(lend_rt_free_calls(mir, "lend_sv")).to_equal(1)
+
+    it "frees once when the local is lent several times and field-read":
+        val mir = lend_mir(true)
+        expect(lend_rt_free_calls(mir, "lend_many")).to_equal(1)
+
+    it "frees the result of a literal factory":
+        val mir = lend_mir(true)
+        expect(lend_rt_free_calls(mir, "factory_fields")).to_equal(1)
+        expect(lend_rt_free_calls(mir, "factory_sv")).to_equal(1)
+
+    it "frees the result of a factory that returns a bound literal or returns early":
+        val mir = lend_mir(true)
+        expect(lend_rt_free_calls(mir, "factory_local")).to_equal(1)
+        expect(lend_rt_free_calls(mir, "factory_ret")).to_equal(1)
+
+    it "frees a factory result that is then lent":
+        val mir = lend_mir(true)
+        expect(lend_rt_free_calls(mir, "factory_lend")).to_equal(1)
+
+    it "never frees inside the borrowing callee or the factory":
+        val mir = lend_mir(true)
+        expect(lend_rt_free_calls(mir, "take")).to_equal(0)
+        expect(lend_rt_free_calls(mir, "take2")).to_equal(0)
+        expect(lend_rt_free_calls(mir, "make")).to_equal(0)
+        expect(lend_rt_free_calls(mir, "make_local")).to_equal(0)
+        expect(lend_rt_free_calls(mir, "make_ret")).to_equal(0)
+
+describe "loop and propagate exits release the frame locals":
+    it "frees on continue, on break and on fall-through":
+        val mir = lend_mir(true)
+        expect(lend_rt_free_calls(mir, "loop_edges")).to_equal(3)
+
+    it "an inner break frees the inner local only":
+        val mir = lend_mir(true)
+        # inner: break edge and fall-through; outer: fall-through
+        expect(lend_rt_free_calls(mir, "nested_break")).to_equal(3)
+
+    it "`for` over a range, `for` over an array and `loop:` release on every exit":
+        val mir = lend_mir(true)
+        # the loop local: continue, break, fall-through; the outer local: once
+        expect(lend_rt_free_calls(mir, "for_range_edges")).to_equal(4)
+        expect(lend_rt_free_calls(mir, "for_array_edges")).to_equal(4)
+        expect(lend_rt_free_calls(mir, "loop_form_edges")).to_equal(4)
+
+    it "frees on the `?` propagate edge and on fall-through":
+        val mir = lend_mir(true)
+        expect(lend_rt_free_calls(mir, "try_exit")).to_equal(2)
+
+describe "an instance the callee may keep is never released":
+    it "callee returns or aliases the parameter":
+        val mir = lend_mir(true)
+        expect(lend_rt_free_calls(mir, "k_ret")).to_equal(0)
+        expect(lend_rt_free_calls(mir, "k_alias")).to_equal(0)
+
+    it "callee stores the parameter in a field, an array or a global":
+        val mir = lend_mir(true)
+        expect(lend_rt_free_calls(mir, "k_box")).to_equal(0)
+        expect(lend_rt_free_calls(mir, "k_array")).to_equal(0)
+        expect(lend_rt_free_calls(mir, "k_global")).to_equal(0)
+
+    it "callee captures the parameter in a closure":
+        val mir = lend_mir(true)
+        expect(lend_rt_free_calls(mir, "k_lambda")).to_equal(0)
+
+    it "callee calls a method on the parameter, `fn` or `me`":
+        val mir = lend_mir(true)
+        expect(lend_rt_free_calls(mir, "k_method")).to_equal(0)
+        expect(lend_rt_free_calls(mir, "k_me")).to_equal(0)
+
+    it "callee wraps the parameter in an Option or matches on it":
+        val mir = lend_mir(true)
+        expect(lend_rt_free_calls(mir, "k_opt")).to_equal(0)
+        expect(lend_rt_free_calls(mir, "k_match")).to_equal(0)
+
+    it "callee forwards the parameter (transitive lends are not ported)":
+        val mir = lend_mir(true)
+        expect(lend_rt_free_calls(mir, "k_forward")).to_equal(0)
+
+    it "a named argument is not a lend":
+        val mir = lend_mir(true)
+        expect(lend_rt_free_calls(mir, "k_named")).to_equal(0)
+
+describe "a factory result that is used beyond field chains and lends is kept":
+    it "method receiver, `fn` or `me`":
+        val mir = lend_mir(true)
+        expect(lend_rt_free_calls(mir, "k_receiver")).to_equal(0)
+        expect(lend_rt_free_calls(mir, "k_me_receiver")).to_equal(0)
+
+    it "alias, closure capture, return, Option and a loop-carried alias":
+        val mir = lend_mir(true)
+        expect(lend_rt_free_calls(mir, "k_factory_alias")).to_equal(0)
+        expect(lend_rt_free_calls(mir, "k_factory_lambda")).to_equal(0)
+        expect(lend_rt_free_calls(mir, "k_factory_return")).to_equal(0)
+        expect(lend_rt_free_calls(mir, "k_factory_option")).to_equal(0)
+        expect(lend_rt_free_calls(mir, "k_factory_loop_alias")).to_equal(0)
+
+    it "a function that returns a global, a parameter, a stored local or a conditional is no factory":
+        val mir = lend_mir(true)
+        expect(lend_rt_free_calls(mir, "k_stale_global")).to_equal(0)
+        expect(lend_rt_free_calls(mir, "k_stale_param")).to_equal(0)
+        expect(lend_rt_free_calls(mir, "k_stale_stored")).to_equal(0)
+        expect(lend_rt_free_calls(mir, "k_stale_branch")).to_equal(0)
+
+describe "module totals and the opt-in":
+    it "emits exactly the releases listed above":
+        # lends 3, factories 5, loop_edges 3, nested_break 3, try_exit 2,
+        # for_range_edges 4, for_array_edges 4, loop_form_edges 4
+        expect(lend_total_frees(lend_mir(true))).to_equal(28)
+
+    it "emits no release when the opt-in is off":
+        expect(lend_total_frees(lend_mir(false))).to_equal(0)
+
+    it "a top-level `defer` is replayed before each exit, so the release follows it":
+        val mir = defer_mir()
+        # The frontend replays the deferred body as ordinary statements before
+        # the `return` and at the end of the body: one free per exit, after it.
+        expect(lend_rt_free_calls(mir, "defer_read")).to_equal(2)
+        expect(lend_total_frees(mir)).to_equal(2)
+
+    it "no fixture raises a fatal lowering error (the proof re-checks stay silent)":
+        val on = lend_mir(true)
+        val off = lend_mir(false)
+        val deferred = defer_mir()
+        expect(_LEND_FATALS).to_equal("")

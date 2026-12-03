@@ -1,6 +1,7 @@
 # Geometry differ: list items are reparented, desyncing every later nth-path
 
-- status: OPEN
+**Status:** FIXED (2026-12-03) — already on release/1.0.0 (`find_tag_in_list_item_scope` in `html_tree_builder.spl`); `test/01_unit/browser_engine/li_nested_list_scope_spec.spl` 5/5 passed, verdict `outcome=OK executed=5 passed=5 failed=0`.
+
 - area: app / chrome_showcase geometry differ + browser_engine Draw IR parentage
 - found: 2026-09-13, Chrome parity round 6
 - files: `src/app/ui/chrome_showcase/layout_geometry_diff.spl` (keying),

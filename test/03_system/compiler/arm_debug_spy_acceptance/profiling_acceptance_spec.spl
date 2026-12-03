@@ -1,0 +1,115 @@
+# Purpose and audience: executable acceptance evidence for ARM64 profiling via XraySpyV1, `simple spy profile`, and native profile counters.
+# @cover src/app/spy/main.spl 80%
+# @cover src/lib/common/trace/observer_profile_v1.spl 80%
+# @req REQ-ARM-DEBUG-SPY-PROFILE
+
+"""
+## Linux ARM64 Profiling Acceptance Spec
+
+Verifies real end-to-end profiling on Linux ARM64:
+1. Captures a live 96-byte trace stream from an `--xray` native ARM64 executable and feeds it
+   into `simple spy profile <trace_file>`.
+2. Checks `simple spy` usage and missing-file diagnostics.
+3. Checks `XraySpyV1.profile()` folding over structured entry/exit sequences.
+"""
+
+use std.spec.*
+use app.io.cli_ops.{cli_kernel_executable_path}
+use std.common.trace.observer_contract_v1.{TraceEventV1, TraceEventKindV1}
+use std.common.trace.observer_event_codec_v1.{trace_event_encode_v1}
+use std.common.trace.observer_profile_v1.{trace_profile_fold_v1}
+use std.nogc_sync_mut.io_runtime.{
+    env_get, file_exists, file_size, file_write_bytes, dir_create_all, dir_remove_all, process_run, getpid
+}
+
+fn acceptance_bin() -> text:
+    val configured = env_get("SIMPLE_BINARY")
+    if configured != "" and file_exists(configured):
+        return configured
+    val qualified = env_get("SIMPLE_QUALIFIED_RUNTIME")
+    if qualified != "" and file_exists(qualified):
+        return qualified
+    cli_kernel_executable_path()
+
+fn run_spy(args: [text]) -> (text, text, i64):
+    val spy_bin = env_get("SIMPLE_SPY_BINARY")
+    if spy_bin != "" and file_exists(spy_bin):
+        return process_run(spy_bin, args)
+    var full: [text] = ["spy"]
+    for a in args:
+        full = full.push(a)
+    process_run(acceptance_bin(), full)
+
+fn mk_edge(kind: TraceEventKindV1, fid: u32, seq: u64, ts: u64) -> TraceEventV1:
+    TraceEventV1(
+        kind: kind, flags: 0, generation: 1, module_instance: 1,
+        function_id: fid, site_id: fid, context_id: 1,
+        sequence: seq, timestamp: ts, span_token: 0,
+        payload0: 0, payload1: 0, payload2: 0
+    )
+
+describe "Linux ARM64 profiling acceptance":
+    it "captures live ARM64 XRay events and folds them with simple spy profile":
+        step("Compile live_llvm_spy_smoke with --xray and record live .trace file")
+        val bin = acceptance_bin()
+        val work = "build/tmp/arm_debug_spy_acceptance/prof_live_{getpid()}"
+        expect(dir_create_all(work)).to_equal(true)
+        val exe = "{work}/live_llvm_spy_smoke"
+        val cache_dir = "{work}/cache"
+        val trace_file = "{work}/live_arm64.trace"
+        val cmd = "env -u SIMPLE_NATIVE_BUILD_TARGET SIMPLE_LIB=src '" + bin + "' native-build test/fixtures/arm_debug_spy_acceptance/live_llvm_spy_smoke.spl --entry-closure --source src --source test --profile=dev --debug --no-strip --xray --mode one-binary --threads=4 --cache-dir '" + cache_dir + "' -o '" + exe + "' 2>&1"
+        val (build_out, _, build_rc) = process_run("/bin/sh", ["-c", cmd])
+        expect(build_rc).to_equal(0)
+
+        val (run_out, _, run_rc) = process_run(exe, [trace_file])
+        expect(run_rc).to_equal(0)
+        expect(run_out).to_contain("TRACE_WRITTEN=true")
+        expect(file_exists(trace_file)).to_equal(true)
+        val bytes_len = file_size(trace_file)
+        expect(bytes_len).to_be_greater_than(0)
+        expect(bytes_len % 96).to_equal(0)
+
+        step("Feed the live-captured trace file into simple spy profile")
+        val (spy_out, spy_err, spy_rc) = run_spy(["profile", trace_file])
+        expect(spy_rc).to_equal(0)
+        expect(spy_out).to_contain("spy profile")
+        expect(spy_out).to_contain("function")
+        expect(spy_out).to_contain("rejected_records=0")
+        expect(spy_out).to_contain("trailing_bytes=0")
+        val _cleaned = dir_remove_all(work)
+
+    it "folds synthetic nested call edges accurately in trace_profile_fold_v1 and spy CLI":
+        step("Write synthetic nested edge stream and inspect spy profile report")
+        val work = "build/tmp/arm_debug_spy_acceptance/prof_syn_{getpid()}"
+        expect(dir_create_all(work)).to_equal(true)
+        val events = [
+            mk_edge(TraceEventKindV1.Entry, 10u32, 1u64, 100u64),
+            mk_edge(TraceEventKindV1.Entry, 20u32, 2u64, 120u64),
+            mk_edge(TraceEventKindV1.Exit, 20u32, 3u64, 170u64),
+            mk_edge(TraceEventKindV1.Exit, 10u32, 4u64, 220u64)
+        ]
+        val folded = trace_profile_fold_v1(events)
+        expect(folded.events).to_equal(4u64)
+        expect(folded.functions.len()).to_equal(2)
+
+        var stream: [u8] = []
+        for ev in events:
+            for b in trace_event_encode_v1(ev):
+                stream.push(b)
+        val trace_path = "{work}/nested.trace"
+        expect(file_write_bytes(trace_path, stream)).to_equal(true)
+
+        val (out, _, rc) = run_spy(["profile", trace_path])
+        expect(rc).to_equal(0)
+        expect(out).to_contain("4 event(s)")
+        expect(out).to_contain("2 function(s)")
+        expect(out).to_contain("status: complete")
+
+        val (bad_out, _, bad_rc) = run_spy([])
+        expect(bad_rc).to_equal(2)
+        expect(bad_out).to_contain("Usage: simple spy profile")
+
+        val (miss_out, _, miss_rc) = run_spy(["profile", "{work}/missing.trace"])
+        expect(miss_rc).to_equal(1)
+        expect(miss_out).to_contain("trace file not found")
+        val _cleaned = dir_remove_all(work)

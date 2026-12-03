@@ -2579,6 +2579,7 @@ impl CompilerDriver:
                 scv_rebind_sources.push(rebind_source)
         val scv_rebound = build_cache_rebind_scv_snapshot_all_v1(
             build_cache, scv_rebind_sources)
+        var build_cache_dirty = scv_rebound > 0
         if trace:
             print "[NATIVE] scv snapshot rebind: {scv_rebound} entries"
         for name in module_names:
@@ -2669,6 +2670,7 @@ impl CompilerDriver:
                                 phase2_native_items_handled[handled_path] = true
                                 if materialized:
                                     phase2_native_reuse_hits = phase2_native_reuse_hits + 1
+                                    build_cache_dirty = true
                                 else:
                                     phase2_native_rejections = phase2_native_rejections + 1
                 val recorded_witness = build_cache_module_witness(
@@ -2786,6 +2788,7 @@ impl CompilerDriver:
                         used_cache = true
                     elif not all_in_scope or not outputs_exist or not capsule_matches:
                         build_cache.remove_entry(cache_source)
+                        build_cache_dirty = true
             if not used_cache:
                 uncached_names = uncached_names.push(name)
             if progress_cache_scanned % 64 == 0:
@@ -3204,17 +3207,20 @@ impl CompilerDriver:
             if low_memory:
                 ctx.evict_mir_modules(uncached_names)
             log_phase("aot:native_compile:post_codegen_collect:done outputs={reconstructed_outputs.len()}")
+            build_cache_dirty = true
 
         # Save build cache. Done BEFORE the fail-closed check so the modules that
         # did build stay reusable on the retry (a failing build must not also
         # throw away the good work it did). A non-final staged batch saves the
-        # entries only; the final save publishes the reverse-reference receipt.
+        # entries only when mutated; the final save publishes reverse-references.
         val mir_shard_worker = native_mir_shard_queue_v1() != "" and native_mir_shard_link_ledger_v1() == ""
         log_phase("aot:native_compile:cache_save:start entries={build_cache.entries.keys().len()}")
-        if staged_flushing or mir_shard_worker:
+        if staged_flushing:
+            if build_cache_dirty:
+                build_cache.save_entries()
+        elif mir_shard_worker:
             build_cache.save_entries()
-            if not staged_flushing:
-                _clear_staged_active_build_cache_v1()
+            _clear_staged_active_build_cache_v1()
         else:
             build_cache.save()
             _clear_staged_active_build_cache_v1()

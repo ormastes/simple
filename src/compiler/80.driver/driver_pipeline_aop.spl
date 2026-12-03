@@ -6,7 +6,10 @@ use compiler.mir.mir_instructions.{MirModule, MirFunction}
 use compiler.frontend.core.aop.{
     weave_function,
     weavingconfig_all_rules,
-    WeavingConfig
+    WeavingConfig,
+    WeavingRule,
+    WeavingResult,
+    AdviceCallInfo
 }
 use compiler.frontend.core.aop_log_policy.{
     AopLogInstrumentationConfig,
@@ -34,6 +37,54 @@ use compiler.driver.driver_compiler_type.{CompilerDriver}
 use compiler.driver.driver_xray_policy.{XrayBuildPolicy, xray_policy_apply}
 use compiler.driver.driver_log_helpers.{log_debug, log_build_progress}
 use common.plugin.aspect_params.{AspectParamsV1, aspect_coverage_cutover_state_v1, aspect_log_level_to_text}
+
+fn _aop_short_func_name_v1(func_name: text, mod_name: text) -> text:
+    if mod_name != "" and func_name.starts_with(mod_name + "."):
+        return func_name.substring(mod_name.byte_len() + 1)
+    func_name
+
+fn _aop_is_advice_function_v1(func_name: text, short_name: text, all_rules: [WeavingRule]) -> bool:
+    for rule in all_rules:
+        if rule.advice_function == func_name or rule.advice_function == short_name:
+            return true
+        if func_name.ends_with("." + rule.advice_function):
+            return true
+    false
+
+fn _aop_resolve_advice_symbol_v1(advice_name: text, mod_name: text, mir_module: MirModule, mir_modules: Dict<text, MirModule>) -> text:
+    for f in mir_module.functions.values():
+        if f.name == advice_name:
+            return advice_name
+    if mod_name != "":
+        val local_qual = mod_name + "." + advice_name
+        for f in mir_module.functions.values():
+            if f.name == local_qual:
+                return local_qual
+    val suffix = "." + advice_name
+    for other_mod_name in mir_modules.keys():
+        val other_mod = mir_modules[other_mod_name]
+        for f in other_mod.functions.values():
+            if f.name == advice_name or f.name.ends_with(suffix):
+                return f.name
+    advice_name
+
+fn _aop_resolve_weaving_result_v1(result: WeavingResult, mod_name: text, mir_module: MirModule, mir_modules: Dict<text, MirModule>) -> WeavingResult:
+    var resolved_calls: [AdviceCallInfo] = []
+    for call in result.advice_calls:
+        val resolved_fn = _aop_resolve_advice_symbol_v1(call.advice_function, mod_name, mir_module, mir_modules)
+        resolved_calls.push(AdviceCallInfo(
+            join_point_kind: call.join_point_kind,
+            advice_function: resolved_fn,
+            form: call.form,
+            block_id: call.block_id,
+            instruction_index: call.instruction_index
+        ))
+    WeavingResult(
+        join_points_woven: result.join_points_woven,
+        advices_inserted: result.advices_inserted,
+        advice_calls: resolved_calls,
+        diagnostics: result.diagnostics
+    )
 
 impl CompilerDriver:
     me weave_aop():
@@ -122,11 +173,16 @@ impl CompilerDriver:
             val mir_module = self.ctx.mir_modules[mod_name]
             var woven_functions: Dict<SymbolId, MirFunction> = {}
             for func in mir_module.functions.values():
+                val short_name = _aop_short_func_name_v1(func.name, mod_name)
+                if _aop_is_advice_function_v1(func.name, short_name, all_rules):
+                    woven_functions[func.symbol] = func
+                    continue
                 val blocks = extract_mir_block_info(func.blocks)
                 val result = weave_function(
-                    config, func.name, mod_name, [], [], blocks)
+                    config, short_name, mod_name, [], [], blocks)
                 if result.advices_inserted > 0:
-                    match apply_weaving_result_checked_v1(func, result):
+                    val resolved_result = _aop_resolve_weaving_result_v1(result, mod_name, mir_module, self.ctx.mir_modules)
+                    match apply_weaving_result_checked_v1(func, resolved_result):
                         case Ok(woven_func):
                             woven_functions[func.symbol] = woven_func
                             aop_weave_accounting_add(result.advices_inserted)

@@ -41,6 +41,10 @@ use compiler.mir.mir_instructions.*
 
 val LITERAL_RELEASE_SOURCE = "class Pt:\n    var x: i64\n    var y: i64\n\n    fn sum() -> i64:\n        self.x + self.y\n\nstruct Sv:\n    a: i64\n    b: i64\n\nclass Box:\n    var held: Pt\n\nfn take(p: Pt) -> i64:\n    p.x\n\nfn hold(b: Box) -> i64:\n    b.held.x\n\nval G_PT = Pt(x: 5, y: 6)\n\nfn read_g() -> i64:\n    G_PT.x + G_PT.y\n\nfn churn(n: i64) -> i64:\n    var total = 0\n    var i = 0\n    while i < n:\n        val p = Pt(x: i, y: 1)\n        total = total + p.x + p.y\n        i = i + 1\n    total\n\nfn churn_struct(n: i64) -> i64:\n    var total = 0\n    var i = 0\n    while i < n:\n        val s = Sv(a: i, b: 2)\n        total = total + s.a + s.b\n        i = i + 1\n    total\n\nfn field_write(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    p.x = p.x + 5\n    val r = p.x + p.y\n    r\n\nfn early_return(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    if n > 3:\n        return p.x\n    val r = p.y + 1\n    r\n\nfn esc_arg(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    take(p)\n\nfn esc_receiver(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    p.sum()\n\nfn esc_alias(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    val q = p\n    q.x + p.y\n\nfn esc_return(n: i64) -> Pt:\n    val p = Pt(x: n, y: 1)\n    p\n\nfn esc_array(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    val items = [p]\n    items.len() + p.x\n\nfn esc_field(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    val b = Box(held: p)\n    hold(b)\n\nfn esc_lambda(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    val f = \\k: k + p.x\n    f(1)\n\nfn esc_reassign(n: i64) -> i64:\n    var p = Pt(x: n, y: 1)\n    p = Pt(x: n, y: 2)\n    p.x + p.y\n\nfn main() -> i64:\n    read_g() + churn(3) + churn_struct(3) + field_write(1) + early_return(1) + esc_arg(1) + esc_receiver(1) + esc_alias(1) + esc_return(1).x + esc_array(1) + esc_field(1) + esc_lambda(1) + esc_reassign(1)\n"
 
+# Fatal MIR lowering errors of every fixture lowered so far (must stay empty:
+# the todo 611 proof re-checks report through `error_fatal`).
+var _LIT_FATALS = ""
+
 fn lower_literal_source(enabled: bool) -> MirModule:
     val ast = parse_full_frontend(LITERAL_RELEASE_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
     var modules: Dict<text, Module> = {}
@@ -54,7 +58,11 @@ fn lower_literal_source(enabled: bool) -> MirModule:
     var mir_lowering = MirLowering.new(hir.symbols)
     mir_lowering.free_literal_object_locals = enabled
     mir_lowering.prescan_module_struct_names(providers, "app.main")
-    mir_lowering.lower_module(hir)
+    val lowered = mir_lowering.lower_module(hir)
+    for lowering_error in mir_lowering.errors:
+        if lowering_error.fatal:
+            _LIT_FATALS = _LIT_FATALS + lowering_error.message + "; "
+    lowered
 
 var _LIT_MIR_ON: MirModule? = None
 var _LIT_MIR_OFF: MirModule? = None
@@ -129,9 +137,9 @@ describe "literal-bound object locals are released at block end":
         val mir = literal_mir(true)
         expect(lit_rt_free_calls(mir, "early_return")).to_equal(2)
 
-    it "never frees an instance that escapes: arg":
+    it "frees an instance lent to a borrowing function (slice 2)":
         val mir = literal_mir(true)
-        expect(lit_rt_free_calls(mir, "esc_arg")).to_equal(0)
+        expect(lit_rt_free_calls(mir, "esc_arg")).to_equal(1)
 
     it "never frees an instance that escapes: receiver":
         val mir = literal_mir(true)
@@ -149,9 +157,10 @@ describe "literal-bound object locals are released at block end":
         val mir = literal_mir(true)
         expect(lit_rt_free_calls(mir, "esc_array")).to_equal(0)
 
-    it "never frees an instance that escapes: field":
+    it "keeps an instance stored in a field; the lent holder is freed (slice 2)":
         val mir = literal_mir(true)
-        expect(lit_rt_free_calls(mir, "esc_field")).to_equal(0)
+        # `p` is held by the Box and kept; the Box is lent to `hold` and freed.
+        expect(lit_rt_free_calls(mir, "esc_field")).to_equal(1)
 
     it "never frees an instance that escapes: lambda":
         val mir = literal_mir(true)
@@ -172,8 +181,14 @@ describe "literal-bound object locals are released at block end":
     it "never frees a module-level instance that another function reads":
         val mir = literal_mir(true)
         expect(lit_rt_free_calls(mir, "read_g")).to_equal(0)
-        # churn, churn_struct, field_write: one each; early_return: two.
+        # churn, churn_struct, field_write: one each; early_return: two;
+        # slice 2: esc_arg (lent `p`) and esc_field (lent Box): one each.
         var total = 0
         for function in mir.functions.values():
             total = total + lit_rt_free_calls(mir, function.name)
-        expect(total).to_equal(5)
+        expect(total).to_equal(7)
+
+    it "raises no fatal lowering error with the release on or off":
+        val on = literal_mir(true)
+        val off = literal_mir(false)
+        expect(_LIT_FATALS).to_equal("")

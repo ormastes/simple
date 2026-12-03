@@ -388,18 +388,23 @@ impl JsInterpreter:
     me _script_binding(name: text, env: i64) -> Option<JsValue>:
         if name == "arguments":
             self._materialize_arguments(env)
-        val holder = self.env_stack._resolve_env(env, name)
-        if holder < 0:
-            return None
-        val frame = self.env_stack.frames[holder]
-        val value = frame.bindings[name]
-        if holder == self.global_env:
-            match value:
-                JsValue.Undefined: return None
-                _: pass_dn
-            if _js_is_host_object_name(name):
-                return None
-        Some(value)
+        val local_holder = self.env_stack._resolve_above_global(env, name)
+        if local_holder > 0:
+            val frame = self.env_stack.frames[local_holder]
+            return Some(frame.bindings[name])
+        if self.env_stack.has_global_lexical(name):
+            return Some(self.env_stack.global_lexical[name])
+        if self.env_stack.frames.len() > 0:
+            val gframe = self.env_stack.frames[self.global_env]
+            if gframe.bindings.has(name):
+                val value = gframe.bindings[name]
+                match value:
+                    JsValue.Undefined: return None
+                    _: pass_dn
+                if _js_is_host_object_name(name):
+                    return None
+                return Some(value)
+        None
 
     # Create the `arguments` object of the call that owns `env`, if that
     # call has not had one yet, and bind it in the call's frame.
@@ -482,16 +487,7 @@ impl JsInterpreter:
             if env >= popped_from:
                 val obj_id = self.margs_obj[r]
                 val names = self.margs_names[r]
-                val last = self.margs_obj.len() - 1
-                self.margs_index[obj_id] = -1
-                if r != last:
-                    self.margs_index[self.margs_obj[last]] = r
-                self.margs_obj[r] = self.margs_obj[last]
-                self.margs_env[r] = self.margs_env[last]
-                self.margs_names[r] = self.margs_names[last]
-                self.margs_obj.pop()
-                self.margs_env.pop()
-                self.margs_names.pop()
+                self._margs_drop_at(r)
                 var i = 0
                 while i < names.len():
                     if names[i] != "":
@@ -1189,7 +1185,9 @@ impl JsInterpreter:
             val new_val = JsValue.Number(v: n + 1.0)
             match operand:
                 JsExpression.Identifier(name):
-                    self.env_stack.set_var(env, name, new_val)
+                    self._assign_var_binding(env, name, new_val)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                 _: pass_dn
             if op == "++pre":
                 return Ok(new_val)
@@ -1200,7 +1198,9 @@ impl JsInterpreter:
             val new_val = JsValue.Number(v: n - 1.0)
             match operand:
                 JsExpression.Identifier(name):
-                    self.env_stack.set_var(env, name, new_val)
+                    self._assign_var_binding(env, name, new_val)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                 _: pass_dn
             if op == "--pre":
                 return Ok(new_val)
@@ -2084,7 +2084,7 @@ impl JsInterpreter:
                             val arr_len = self.object_store.array_length(arg_id)
                             var ai = 0
                             while ai < arr_len:
-                                items.push(self.object_store.get_by_index(arg_id, ai))
+                                items.push(self.get_object_property(arg_id, "{ai}"))
                                 ai = ai + 1
                     if self.control_thrown:
                         return Ok(JsValue.Undefined)
