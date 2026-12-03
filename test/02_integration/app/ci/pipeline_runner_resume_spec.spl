@@ -1,0 +1,335 @@
+# A restarted CI runner resumes its in-flight native-container jobs.
+#
+# @req ORCH-006 ORCH-014
+# **Requirements:** N/A
+# **Plan:** doc/03_plan/agent_tasks/simple_orchestrator_status_20261126.md
+# **Design:** N/A
+# **Research:** doc/01_research/os/container/simple_orchestrator_and_container_2026-09-06.md
+#
+# ## Overview
+#
+# With a caller-owned `state_root`, each container job keeps its provider
+# journal at `<state_root>/<pod_uid>`. A runner restarted with the same run id
+# and root finds that journal again and settles the attempt through the
+# provider's `recover`, by the recovered phase: a running or exited orphan is
+# adopted (wait, logs, destroy), a completed attempt returns its persisted
+# receipt with no engine call, a vanished container is never recreated, and an
+# ambiguous inspect fails with the journal retained. An attempt is never run
+# twice.
+#
+# The scripted examples drive the shared attempt path with the provider's
+# exact-argv scripted executor: its strict cursor is the double-run oracle,
+# since an unscripted `create` cannot match. The live example SIGKILLs a child
+# runner mid-wait on rootless Podman and records pending("BLOCKED: ...") when
+# the lane or the local pinned BusyBox is unavailable; it never pulls.
+#
+# ## Examples
+#
+# Adopt a running orphan; settle an orphan that exited unobserved; reuse a
+# persisted receipt; refuse to recreate a vanished container; retain the
+# journal on an ambiguous inspect or an unreachable engine; and the live
+# SIGKILL restart.
+
+use std.spec.*
+use app.io.mod.{current_time_ms, process_run_timeout}
+use std.io_runtime.{dir_remove_all}
+use std.nogc_sync_mut.io.dir_entry_ops.{directory_create_mode}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.spec.engine_probe.{self_exe_path}
+use std.common.contracts.orchestration.resource_v1.{ObjectMetaV1, PodSpecV1}
+use std.common.contracts.orchestration.ci_v1.*
+use std.common.contracts.container.runtime_v1.*
+use std.nogc_async_mut.container.providers.linux.oci_runtime_v1.*
+use app.ci.pipeline_runner.*
+
+val FAKE_IMAGE = "docker.io/library/busybox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val BOOT = "boot-1"
+val RUN_ID = "resume-scripted"
+
+fn empty_job() -> JobV1:
+    JobV1(meta: ObjectMetaV1(name: "", ns: "", labels: {}), backoff_limit: 0,
+          template: PodSpecV1(os_name: "", runtime_class: "", network_profile: "", containers: []))
+
+fn container_script_job(name: text, image: text, script: text) -> JobV1:
+    val src = "apiVersion: " + CI_API_VERSION_V1 + "\n" +
+              "kind: Job\n" +
+              "metadata:\n" +
+              "    name: " + name + "\n" +
+              "spec:\n" +
+              "    template:\n" +
+              "        spec:\n" +
+              "            os:\n" +
+              "                name: linux\n" +
+              "            runtimeClassName: native-container\n" +
+              "            containers:\n" +
+              "                - name: step\n" +
+              "                  image: \"" + image + "\"\n" +
+              "                  command: [\"/bin/sh\", \"-c\", \"" + script + "\"]\n" +
+              "                  resources:\n" +
+              "                      limits:\n" +
+              "                          cpu: \"500m\"\n" +
+              "                          memory: \"64Mi\"\n"
+    match decode_job(src):
+        case Ok(j): j
+        case Err(_): empty_job()
+
+fn boxed_spec() -> PodSpecV1:
+    container_script_job("boxed", FAKE_IMAGE, "echo SIMPLEORCH-RESUME").template
+
+fn boxed_request() -> LinuxOciRequestV1:
+    ci_container_request_v1("boxed", boxed_spec().containers[0], RUN_ID)
+
+fn scripted_result(command: RuntimeCommandV1, stdout: text, exit_code: i64) -> ScriptedCommandResultV1:
+    ScriptedCommandResultV1(operation: command.operation, program: command.program,
+        args: command.args, stdout: stdout, stderr: "", exit_code: exit_code)
+
+fn not_found(command: RuntimeCommandV1, stderr: text) -> ScriptedCommandResultV1:
+    ScriptedCommandResultV1(operation: command.operation, program: command.program,
+        args: command.args, stdout: "", stderr: stderr, exit_code: 125)
+
+fn create_cmd(dir: text) -> RuntimeCommandV1:
+    build_create_command(OCI_ENGINE_PODMAN, dir, boxed_request(), "create-1", 1, BOOT).1
+
+fn inspect_out(phase: text) -> text:
+    boxed_request().pod_uid + "|1|" + BOOT + "|1|create-1|ctr-777|" + phase
+
+# One runner lifetime over the durable journal directory.
+fn lifetime(dir: text, results: [ScriptedCommandResultV1]) -> LinuxOciRuntimeProviderV1:
+    LinuxOciRuntimeProviderV1.scripted("linux", OCI_ENGINE_PODMAN, dir, BOOT, 1,
+        results, 60000, true)
+
+# A runner that created and started the job's container, then died.
+fn crashed_after_start(dir: text):
+    val first = lifetime(dir, [scripted_result(create_cmd(dir), "ctr-777\n", 0),
+        scripted_result(build_start_command(OCI_ENGINE_PODMAN, dir, "ctr-777").1, "ctr-777\n", 0)])
+    val r = boxed_request()
+    expect(first.prepare_pod(r).status).to_equal(RUNTIME_STATUS_OK)
+    expect(first.create(r).status).to_equal(RUNTIME_STATUS_OK)
+    expect(first.start(r).status).to_equal(RUNTIME_STATUS_OK)
+
+fn private_root(prefix: text) -> text:
+    match secure_temp_dir("/tmp", prefix):
+        case Ok(path): path
+        case Err(_): ""
+
+# The job's journal directory, made the way run_container_job makes it.
+fn job_dir(root: text) -> text:
+    val dir = root + "/" + boxed_request().pod_uid
+    val made = directory_create_mode(dir, 0o700)
+    expect(made == 0 or made == -17).to_be(true)
+    dir
+
+fn resume(provider: LinuxOciRuntimeProviderV1, root: text) -> JobReceiptV1:
+    drive_container_attempt_v1(provider, "boxed", boxed_spec(), BOOT,
+        boxed_request(), job_dir(root), true)
+
+# Digest-pinned local BusyBox, or "" (this spec never pulls).
+fn local_busybox_digest_ref() -> text:
+    val r = process_run_timeout("podman", ["image", "inspect", "--format",
+        "{{{{.Digest}}}}", "docker.io/library/busybox:1.36"], 15000)
+    val digest = r.0.trim()
+    if r.2.to_i64() != 0 or not digest.starts_with("sha256:"):
+        return ""
+    "docker.io/library/busybox@" + digest
+
+fn labelled_ids(pod_uid: text) -> text:
+    process_run_timeout("podman", ["ps", "-a", "-q", "--no-trunc", "--filter",
+        "label=io.simpleorch.pod_uid=" + pod_uid], 15000).0.trim()
+
+fn remove_labelled(pod_uid: text):
+    for id in labelled_ids(pod_uid).split("\n"):
+        if id.trim() != "":
+            process_run_timeout("podman", ["rm", "--force", id.trim()], 30000)
+
+fn one_job_pipeline() -> PipelineV1:
+    val src = "apiVersion: " + CI_API_VERSION_V1 + "\n" +
+        "kind: Pipeline\nmetadata:\n    name: resume-spec\nspec:\n    jobs:\n" +
+        "        - name: boxed\n          jobTemplateRef: boxed\n"
+    match decode_pipeline(src):
+        case Ok(p): p
+        case Err(_): PipelineV1(meta: ObjectMetaV1(name: "", ns: "", labels: {}), jobs: [])
+
+fn only_receipt(result: Result<RunReceiptV1, RejectionV1>) -> JobReceiptV1:
+    match result:
+        case Ok(run):
+            if run.jobs.len() == 1: return run.jobs[0]
+        case Err(_): pass
+    JobReceiptV1(job_name: "boxed", attempt: -1, runtime_class: "", verdict: "MISSING",
+        reason: "no single receipt", exit_code: -1, stdout: "", node_boot_id: "",
+        native_id: "", provider_generation: 0, operation_id: "", runtime_state_dir: "")
+
+describe "A restarted CI runner resumes its native-container jobs":
+
+    it "adopts a running orphan and never creates the attempt again":
+        val root = private_root("simpleorch-resume-spec-")
+        expect(root).to_not_equal("")
+        val dir = job_dir(root)
+        crashed_after_start(dir)
+        val restarted = lifetime(dir, [
+            scripted_result(build_inspect_command(OCI_ENGINE_PODMAN, dir, "ctr-777").1, inspect_out("running"), 0),
+            scripted_result(build_wait_command(OCI_ENGINE_PODMAN, dir, "ctr-777").1, "0\n", 0),
+            scripted_result(build_logs_command(OCI_ENGINE_PODMAN, dir, "ctr-777").1, "SIMPLEORCH-RESUME\n", 0),
+            scripted_result(build_destroy_command(OCI_ENGINE_PODMAN, dir, "ctr-777", false).1, "", 0)])
+        val receipt = resume(restarted, root)
+        expect(receipt.verdict).to_equal(VERDICT_PASS)
+        expect(receipt.attempt).to_equal(1)
+        expect(receipt.native_id).to_equal("ctr-777")
+        expect(receipt.operation_id).to_equal("create-1")
+        expect(receipt.stdout).to_contain("SIMPLEORCH-RESUME")
+        expect(receipt.reason).to_contain("recovered running")
+        expect(receipt.runtime_state_dir).to_equal("")
+        # inspect, wait, logs, destroy: no create and no start reached the engine.
+        expect(restarted.executor_call_count()).to_equal(4)
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "settles an orphan that exited while no runner watched, with its real exit status":
+        val root = private_root("simpleorch-resume-spec-")
+        val dir = job_dir(root)
+        crashed_after_start(dir)
+        val restarted = lifetime(dir, [
+            scripted_result(build_inspect_command(OCI_ENGINE_PODMAN, dir, "ctr-777").1, inspect_out("exited"), 0),
+            scripted_result(build_wait_command(OCI_ENGINE_PODMAN, dir, "ctr-777").1, "137\n", 0),
+            scripted_result(build_logs_command(OCI_ENGINE_PODMAN, dir, "ctr-777").1, "SIMPLEORCH-RESUME\n", 0),
+            scripted_result(build_destroy_command(OCI_ENGINE_PODMAN, dir, "ctr-777", false).1, "", 0)])
+        val receipt = resume(restarted, root)
+        expect(receipt.verdict).to_equal(VERDICT_FAIL)
+        expect(receipt.exit_code).to_equal(137)
+        expect(receipt.reason).to_contain("exit status 137")
+        expect(receipt.reason).to_contain("recovered exited")
+        expect(receipt.stdout).to_contain("SIMPLEORCH-RESUME")
+        expect(restarted.executor_call_count()).to_equal(4)
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "returns a completed attempt's persisted receipt with no engine call":
+        val root = private_root("simpleorch-resume-spec-")
+        val dir = job_dir(root)
+        val first = lifetime(dir, [scripted_result(create_cmd(dir), "ctr-777\n", 0),
+            scripted_result(build_start_command(OCI_ENGINE_PODMAN, dir, "ctr-777").1, "ctr-777\n", 0),
+            scripted_result(build_wait_command(OCI_ENGINE_PODMAN, dir, "ctr-777").1, "0\n", 0),
+            scripted_result(build_logs_command(OCI_ENGINE_PODMAN, dir, "ctr-777").1, "SIMPLEORCH-RESUME\n", 0),
+            scripted_result(build_destroy_command(OCI_ENGINE_PODMAN, dir, "ctr-777", false).1, "", 0)])
+        val done = resume(first, root)
+        expect(done.verdict).to_equal(VERDICT_PASS)
+        expect(done.runtime_state_dir).to_equal("")
+        val again = lifetime(dir, [])
+        val replay = resume(again, root)
+        expect(again.executor_call_count()).to_equal(0)
+        expect(replay.verdict).to_equal(VERDICT_PASS)
+        expect(replay.exit_code).to_equal(0)
+        expect(replay.native_id).to_equal("ctr-777")
+        expect(replay.operation_id).to_equal("create-1")
+        expect(replay.stdout).to_equal(done.stdout)
+        expect(replay.reason).to_contain("persisted receipt")
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "never recreates an attempt whose container vanished":
+        val root = private_root("simpleorch-resume-spec-")
+        val dir = job_dir(root)
+        crashed_after_start(dir)
+        val restarted = lifetime(dir, [
+            not_found(build_inspect_command(OCI_ENGINE_PODMAN, dir, "ctr-777").1,
+                "Error: no such object: \"ctr-777\"")])
+        val receipt = resume(restarted, root)
+        expect(receipt.verdict).to_equal(VERDICT_FAIL)
+        expect(receipt.reason).to_contain("previous-native-workload-missing")
+        expect(restarted.executor_call_count()).to_equal(1)
+        # The decision is durable: another restart gives it again with no engine call.
+        val third = lifetime(dir, [])
+        val replay = resume(third, root)
+        expect(replay.verdict).to_equal(VERDICT_FAIL)
+        expect(replay.reason).to_contain("previous-native-workload-missing")
+        expect(third.executor_call_count()).to_equal(0)
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "fails an ambiguous inspect and keeps the journal for the next restart":
+        val root = private_root("simpleorch-resume-spec-")
+        val dir = job_dir(root)
+        crashed_after_start(dir)
+        val transient = ScriptedCommandResultV1(operation: "inspect", program: "podman",
+            args: build_inspect_command(OCI_ENGINE_PODMAN, dir, "ctr-777").1.args,
+            stdout: "", stderr: "connection reset by peer", exit_code: 125)
+        val restarted = lifetime(dir, [transient])
+        val receipt = resume(restarted, root)
+        expect(receipt.verdict).to_equal(VERDICT_FAIL)
+        expect(receipt.reason).to_contain("native-recover-inspect-failed")
+        expect(receipt.reason).to_contain("runtime-state-retained-for-recovery")
+        expect(receipt.runtime_state_dir).to_equal(dir)
+        expect(restarted.executor_call_count()).to_equal(1)
+        # The journal still binds the attempt: a later runner adopts it.
+        val later = lifetime(dir, [
+            scripted_result(build_inspect_command(OCI_ENGINE_PODMAN, dir, "ctr-777").1, inspect_out("running"), 0),
+            scripted_result(build_wait_command(OCI_ENGINE_PODMAN, dir, "ctr-777").1, "0\n", 0),
+            scripted_result(build_logs_command(OCI_ENGINE_PODMAN, dir, "ctr-777").1, "SIMPLEORCH-RESUME\n", 0),
+            scripted_result(build_destroy_command(OCI_ENGINE_PODMAN, dir, "ctr-777", false).1, "", 0)])
+        expect(resume(later, root).verdict).to_equal(VERDICT_PASS)
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "keeps an orphan's journal when the restarted runner cannot reach the engine":
+        val root = private_root("simpleorch-resume-spec-")
+        val dir = job_dir(root)
+        crashed_after_start(dir)
+        val unreachable = LinuxOciRuntimeProviderV1.new("linux", OCI_ENGINE_PODMAN,
+            dir, BOOT, 1, false)
+        val receipt = resume(unreachable, root)
+        expect(receipt.verdict).to_equal(VERDICT_BLOCKED)
+        expect(unreachable.executor_call_count()).to_equal(0)
+        # The next runner that reaches the engine still adopts the same container.
+        val later = lifetime(dir, [
+            scripted_result(build_inspect_command(OCI_ENGINE_PODMAN, dir, "ctr-777").1, inspect_out("running"), 0),
+            scripted_result(build_wait_command(OCI_ENGINE_PODMAN, dir, "ctr-777").1, "0\n", 0),
+            scripted_result(build_logs_command(OCI_ENGINE_PODMAN, dir, "ctr-777").1, "SIMPLEORCH-RESUME\n", 0),
+            scripted_result(build_destroy_command(OCI_ENGINE_PODMAN, dir, "ctr-777", false).1, "", 0)])
+        val adopted = resume(later, root)
+        expect(adopted.verdict).to_equal(VERDICT_PASS)
+        expect(adopted.native_id).to_equal("ctr-777")
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "resumes a job whose runner was SIGKILLed mid-wait on rootless Podman":
+        val probe = probe_container_lane()
+        val image = local_busybox_digest_ref()
+        if not probe.available:
+            pending("BLOCKED: " + probe.reason)
+            return
+        if image == "":
+            pending("BLOCKED: docker.io/library/busybox:1.36 is not in local Podman storage (this spec never pulls)")
+            return
+        val exe = self_exe_path() ?? ""
+        expect(exe).to_not_equal("")
+        val root = private_root("simpleorch-resume-live-")
+        expect(root).to_not_equal("")
+        val tag = current_time_ms().to_text()
+        val run_id = "resume-live-" + tag
+        val nonce = "SIMPLEORCH-RESUME-" + tag
+        val pod_uid = "run-" + run_id + "-boxed"
+
+        step("A child runner starts the job and is SIGKILLed while it waits")
+        val child = process_run_timeout(exe, ["run",
+            "test/02_integration/app/ci/pipeline_runner_resume_child.spl",
+            root, run_id, image, nonce, "15"], 180000)
+        val child_rc = child.2.to_i64()
+        expect(child_rc == -137 or child_rc == 137).to_be(true)
+        val orphan = labelled_ids(pod_uid)
+        expect(orphan.len()).to_equal(64)
+
+        step("The restarted runner adopts that container and finishes the attempt")
+        var templates: Dict<text, JobV1> = {}
+        templates["boxed"] = container_script_job("boxed", image,
+            "echo " + nonce + "; sleep 30; echo " + nonce + "-done")
+        val resumed = only_receipt(run_pipeline(one_job_pipeline(), templates, run_id,
+            ENGINE_PODMAN, root))
+        expect(resumed.verdict).to_equal(VERDICT_PASS)
+        expect(resumed.attempt).to_equal(1)
+        expect(resumed.native_id).to_equal(orphan)
+        expect(resumed.stdout).to_contain(nonce + "-done")
+        expect(resumed.reason).to_contain("recovered running")
+        expect(labelled_ids(pod_uid)).to_equal("")
+
+        step("A third runner reuses the receipt and launches nothing")
+        val replay = only_receipt(run_pipeline(one_job_pipeline(), templates, run_id,
+            ENGINE_PODMAN, root))
+        expect(replay.verdict).to_equal(VERDICT_PASS)
+        expect(replay.native_id).to_equal(orphan)
+        expect(replay.reason).to_contain("persisted receipt")
+        expect(labelled_ids(pod_uid)).to_equal("")
+        remove_labelled(pod_uid)
+        expect(dir_remove_all(root)).to_equal(true)

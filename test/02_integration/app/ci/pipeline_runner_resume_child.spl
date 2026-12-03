@@ -1,0 +1,46 @@
+# Child CI runner for pipeline_runner_resume_spec: runs a one-job pipeline whose
+# native-container job sleeps, and is SIGKILLed mid-wait by a detached killer so
+# no shutdown path runs. Args: <state_root> <run_id> <image> <nonce> <kill_after_s>.
+use std.sffi.cli.{cli_get_args}
+use std.io_runtime.{getpid}
+use app.io.mod.{process_run_timeout}
+use std.common.contracts.orchestration.resource_v1.{ObjectMetaV1, PodSpecV1}
+use std.common.contracts.orchestration.ci_v1.*
+use app.ci.pipeline_runner.*
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.len() < 5: return 80
+    val base = args.len() - 5
+    val state_root = args[base]
+    val run_id = args[base + 1]
+    val image = args[base + 2]
+    val nonce = args[base + 3]
+    val job_src = "apiVersion: " + CI_API_VERSION_V1 + "\n" +
+        "kind: Job\nmetadata:\n    name: boxed\nspec:\n    template:\n        spec:\n" +
+        "            os:\n                name: linux\n" +
+        "            runtimeClassName: native-container\n" +
+        "            containers:\n                - name: step\n" +
+        "                  image: \"" + image + "\"\n" +
+        "                  command: [\"/bin/sh\", \"-c\", \"echo " + nonce +
+        "; sleep 30; echo " + nonce + "-done\"]\n" +
+        "                  resources:\n                      limits:\n" +
+        "                          cpu: \"500m\"\n                          memory: \"64Mi\"\n"
+    val job = match decode_job(job_src):
+        case Ok(j): j
+        case Err(_): return 81
+    val pipeline_src = "apiVersion: " + CI_API_VERSION_V1 + "\n" +
+        "kind: Pipeline\nmetadata:\n    name: resume-spec\nspec:\n    jobs:\n" +
+        "        - name: boxed\n          jobTemplateRef: boxed\n"
+    val pipeline = match decode_pipeline(pipeline_src):
+        case Ok(p): p
+        case Err(_): return 82
+    var templates: Dict<text, JobV1> = {}
+    templates["boxed"] = job
+    # Detached killer: the runner is blocked in the container wait when it fires.
+    val killer = "(sleep " + args[base + 4] + "; kill -9 " + getpid().to_text() +
+        ") </dev/null >/dev/null 2>&1 &"
+    process_run_timeout("sh", ["-c", killer], 5000)
+    match run_pipeline(pipeline, templates, run_id, ENGINE_PODMAN, state_root):
+        case Ok(_): 83
+        case Err(_): 84
