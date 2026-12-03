@@ -111,3 +111,41 @@ logged), but the two-real-native-builds measurement cannot run on Windows
 (native-build hang class; never retry a hung build). The Linux grant in the
 record is the unblock path.
 
+
+## Measured 2026-12-03 (lane work/native-cache-second-build-20261203, Rust engine)
+
+Base `db894161b67` (origin/release/1.0.0). Seed
+`C:/dev/keep/seeds/simple-local-20261203-lazyjit.exe`, Windows host, flags
+`SIMPLE_NATIVE_BUILD_RUST=1 native-build --backend cranelift --runtime-bundle
+core-c-bootstrap --entry-closure --threads 3`, the same `--cache-dir` for both
+builds. This is the **Rust native-build engine** (`native_project/mod.rs`),
+not the pure-Simple driver in `driver_aot_native_output.spl`.
+
+Single-module probe (`main.spl` only; the closure is the entry alone, the same
+shape as the original `hello_world.spl` fixture):
+
+```
+build 1: [native-build] compiled=1 reused=0 failed=0 scope=scope-aded45c7ad2e13a0
+build 2: [native-build] compiled=1 reused=0 failed=0 scope=scope-aded45c7ad2e13a0
+objects/ after both builds: empty
+```
+
+Two-module probe (`main.spl` imports `helper.spl`), fresh cache dir,
+`SIMPLE_NATIVE_BUILD_RUST_TRACE=1`:
+
+```
+build 1: step 4 dirty set: cached=0 to_compile=2
+         [native-build] compiled=2 reused=0 failed=0 scope=scope-aded45c7ad2e13a0
+build 2: step 4 global fingerprint: global inputs unchanged (dirty 1/2)
+         compile[1]=...\probe2\main.spl
+         [native-build] compiled=1 reused=1 failed=0 scope=scope-aded45c7ad2e13a0
+```
+
+So the key is stable. The scope, the global fingerprint and the per-module
+key are identical across runs, and the non-entry module hits. The miss is the
+**entry module**, which is never stored or looked up.
+`object_cache_eligible(is_entry, source)` returned `false` for every entry, on
+the stale premise "its main->spl_main renaming depends on is_entry". That
+premise is already covered, because `is_entry` is hashed into
+`object_cache_key`. For a program whose closure is only the entry, every
+rebuild recompiles 100% of its modules.
