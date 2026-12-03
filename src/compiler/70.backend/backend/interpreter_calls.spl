@@ -281,6 +281,7 @@ pub fn interp_build_module_index(m: HirModule) -> InterpModuleIndex:
         val s: HirStruct = s_
         if not struct_by_name.has(s.name):
             struct_by_name[s.name] = s
+    var scope_owner_map: Dict<text, text> = {}
     var class_by_name: ClassByNameMap = {}
     for c_ in m.classes.values():
         val c: HirClass = c_
@@ -293,6 +294,7 @@ pub fn interp_build_module_index(m: HirModule) -> InterpModuleIndex:
         method_by_key: method_by_key,
         struct_by_name: struct_by_name,
         class_by_name: class_by_name,
+        scope_owner: scope_owner_map,
         ready: true
     )
 
@@ -307,6 +309,10 @@ fn interp_scope_binding_owner(m: HirModule, name: text) -> text:
         val sym: HirSymbol = sym_
         return sym.defining_module ?? ""
     ""
+
+fn interp_cache_scope_owner(cache: Dict<text, text>, name: text, owner: text):
+    """Record `owner` in a module's shared `scope_owner` Dict."""
+    cache[name] = owner
 
 impl InterpreterBackendImpl:
     fn resolve_function_by_name(name: text, ctx: EvalContext) -> HirFunction?:
@@ -356,37 +362,30 @@ impl InterpreterBackendImpl:
         Some(self.module_context(owner, ctx))
 
     fn scoped_owner_module(name: text, ctx: EvalContext) -> HirModule?:
-        """The loaded module that defines function `name` as the caller's own
-        module scope binds it: an explicit or glob import binds it to the
-        exporting module, and a re-export (`pub use` / `export use`) is
-        followed through that module's own binding. Cached per (calling
-        module, name) on the shared env, so the walk runs once per pair."""
-        val key = "{ctx.module.name}#{name}"
-        if ctx.env.scope_owner.has(key):
-            val cached: text = ctx.env.scope_owner[key]
-            if cached == "" or not ctx.env.modules_by_name.has(cached):
+        """The loaded module that defines function `name`, as the calling
+        module's own scope binds it. Import registration records the
+        declaring module as the bound symbol's `defining_module` for explicit
+        and glob imports and through `pub use` / `export use` re-exports.
+        Cached in the calling module's `scope_owner` Dict: one lookup per
+        repeat call, no allocation."""
+        val cache: Dict<text, text> = ctx.scope_owner
+        if cache.has(name):
+            val cached: text = cache[name]
+            if cached == "":
                 return None
             val cached_mod: HirModule = ctx.env.modules_by_name[cached]
             return Some(cached_mod)
         var owner_name = ""
-        var at: HirModule = ctx.module
-        var hops = 0
-        while hops < 8:
-            val bound_raw = interp_scope_binding_owner(at, name)
-            if bound_raw == "":
-                break
-            # `defining_module` and `HirModule.name` (often the source path)
-            # meet only after owner-name normalization.
+        val bound_raw = interp_scope_binding_owner(ctx.module, name)
+        if bound_raw != "":
+            # `defining_module` is the module name; `HirModule.name` is often
+            # the source path. They meet only after owner-name normalization.
             val bound_to = hir_symbol_owner_module(bound_raw)
-            if bound_to == hir_symbol_owner_module(at.name) or not ctx.env.modules_by_name.has(bound_to):
-                break
-            val next_mod: HirModule = ctx.env.modules_by_name[bound_to]
-            if self.ensure_module_index(next_mod, ctx).fn_by_name.has(name):
-                owner_name = bound_to
-                break
-            at = next_mod
-            hops = hops + 1
-        ctx.env.cache_scope_owner(key, owner_name)
+            if bound_to != hir_symbol_owner_module(ctx.module.name) and ctx.env.modules_by_name.has(bound_to):
+                val bound_mod: HirModule = ctx.env.modules_by_name[bound_to]
+                if self.ensure_module_index(bound_mod, ctx).fn_by_name.has(name):
+                    owner_name = bound_to
+        interp_cache_scope_owner(cache, name, owner_name)
         if owner_name == "":
             return None
         val found: HirModule = ctx.env.modules_by_name[owner_name]
@@ -408,6 +407,7 @@ impl InterpreterBackendImpl:
             has_method_index: true,
             struct_by_name: oidx.struct_by_name,
             class_by_name: oidx.class_by_name,
+            scope_owner: oidx.scope_owner,
             has_struct_index: true,
             module_indexes: ctx.module_indexes,
             provider_method_by_key: ctx.provider_method_by_key,

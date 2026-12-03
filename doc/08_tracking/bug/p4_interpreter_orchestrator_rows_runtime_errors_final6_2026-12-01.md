@@ -212,15 +212,21 @@ names are defined in more than one module.
   - It looks up the caller's module-scope binding
     (`symbols.root_scope_symbols[name]`). HIR import registration fills that
     binding for explicit, glob and re-exported imports.
-  - It takes that symbol's `defining_module`.
-  - If the bound module does not define the name itself, it follows that
-    module's own binding, for at most 8 hops.
+  - It takes that symbol's `defining_module`. Import registration already
+    records the declaring module there, through re-exports too, so no walk
+    is needed. An imported `extern fn` is in its owner's `functions`
+    (`is_extern`), so it resolves the same way.
   - Owner names are compared through `hir_symbol_owner_module`.
     `HirModule.name` is the source path (`xm_main.spl`), while
     `defining_module` is the module name (`xm_real`). Comparing them raw
-    matched nothing, which was the first green attempt's failure.
-  - The answer is cached once per (calling module, name) in
-    `Environment.scope_owner`.
+    matched nothing, which was the first green attempt's failure. A probe
+    with driver-shaped rows (canonical `lib.nogc_sync_mut.xm.real` plus a
+    `std.xm.real` alias row, imported through the alias) showed
+    `defining_module` = `lib.nogc_sync_mut.xm.real`, which equals the
+    normalized path name.
+  - The answer is cached in the calling module's
+    `InterpModuleIndex.scope_owner`. The Dict is shared by reference, so a
+    repeat call is one lookup with no allocation.
   - The global first-provider `fn_owner` is now only the fallback for names
     that the caller's scope does not bind.
 - **Red → green** (`interpreter_backend_cross_module_spec`, seed

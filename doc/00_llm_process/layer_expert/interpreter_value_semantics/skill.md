@@ -70,13 +70,24 @@ gives `nil`, so in safe code index an array by a dense id instead. The JS
 
 In the pure-Simple HIR interpreter (`src/compiler/70.backend/backend/`), a
 bare call `f()` that the calling module does not define itself goes to
-`provider_context_for`. That function first asks `scoped_owner_module`. It
-reads the caller's module-scope binding (`symbols.root_scope_symbols[f]`),
-which HIR lowering filled from the import, and follows the bound symbol's
-`defining_module`. If that module does not define `f` itself, it follows that
-module's own binding (a `pub use` / `export use` re-export), for at most 8
-hops. The answer is cached once per `(calling module, f)` in
-`Environment.scope_owner`.
+`provider_context_for`. That function first asks `scoped_owner_module`, which
+reads the caller's module-scope binding (`symbols.root_scope_symbols[f]`).
+Import registration fills that binding and records the declaring module as
+the symbol's `defining_module`. That is true for explicit imports, glob
+imports and `pub use` / `export use` re-exports, so no re-export walk is
+needed.
+
+- **Owner names must be normalized.** `HirModule.name` is the source path,
+  while `defining_module` is the canonical name (the driver admits
+  `lib.nogc_sync_mut.x.y` plus a `std.x.y` alias row, and imports through
+  the alias still record the canonical owner). Compare the two only through
+  `hir_symbol_owner_module`; a raw compare matched nothing.
+- **Externs are included.** An `extern fn` is in its module's `functions`
+  (`is_extern`), so an imported extern resolves the same way.
+- **The answer is cached** in the calling module's
+  `InterpModuleIndex.scope_owner`. That Dict is shared by reference with
+  every EvalContext for the module, so a repeat call costs one lookup and no
+  allocation.
 
 The first-provider-wins `fn_owner` map is only the fallback, for names the
 caller's scope does not bind. Before this change it decided every imported
