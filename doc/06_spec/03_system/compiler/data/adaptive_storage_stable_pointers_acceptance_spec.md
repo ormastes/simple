@@ -2,17 +2,23 @@
 
 > **Manual Provenance:** Hand-authored scenario manual mirror of
 > `test/03_system/compiler/data/adaptive_storage_stable_pointers_acceptance_spec.spl`
-> (SHA-256: `28800c6e42434fb35200dddda498b27067e8dc418da9be8cf9bcfca10a71687d`,
+> (SHA-256: `88ab8bc0eef0835154cf59cb15ee4b08d0fbe796b274ffd140f2d20de35491db`,
 > base revision `26f793995767fc468798aa3ebf8731f29bcd783c`).
 > This file is Markdown documentation only; executable `.spl` specs live
 > strictly under `test/`.
 >
-> **Execution Status (Interpreter Lane):** Executed **10/10 PASS** (`outcome=OK`,
-> `declared>=10 executed=10 passed=10 failed=0 skipped=0 blocked=0 dropped=0`)
-> via the pinned stage2-runtime-authority interpreter runner (`$S_TEST`).
-> Branch/MC/DC coverage on this run is `UNMEASURED` (the pinned runner reports
-> `MC/DC: unavailable`); native AOT/JIT and `spipe-docgen` runs remain separate
-> release-lane receipts.
+> **Admitted Pure-Simple Stage 4 SSpec Status:** **`AUTHORED_UNRUN` / `TEST_BLOCKED`**
+> (awaiting deployed pure-Simple Stage 4 `bin/simple` and
+> `scripts/check/check-sspec-count-truthful.shs` admission). Branch/MC/DC
+> coverage is `UNMEASURED`; native AOT/JIT and `spipe-docgen` runs remain
+> separate release-lane receipts.
+>
+> **Diagnostic Bootstrap-Seed Run (non-admitting, Rust seed `stage2-runtime-authority/simple`):**
+> Pre-landing diagnostic verification executed **10/10 PASS** (`outcome=OK`,
+> `declared>=10 executed=10 passed=10 failed=0 skipped=0 blocked=0 dropped=0`,
+> 0 spec warnings, `MC/DC: unavailable`). This diagnostic seed run confirms the
+> spec executes cleanly against current `release/1.0.0` modules; it is **not**
+> admitted self-hosted product evidence.
 
 ## Purpose and Audience
 
@@ -38,17 +44,16 @@ flowchart TD
     Perf --> Oracle
 ```
 
-## Operator Runner Command
+## Operator Runner Commands
 
-Run the executable acceptance suite directly in interpreter mode:
+Run the executable acceptance suite with the deployed pure-Simple CLI:
 
 ```bash
-S_TEST="/home/yoon/dev/simple/build/bootstrap/pinned-src/pinned-464f53c55335/.simple/storage/build/bootstrap/stage3/aarch64-unknown-linux-gnu/stage2-runtime-authority/simple"
-SIMPLE_LIB="$PWD/src" "$S_TEST" test test/03_system/compiler/data/adaptive_storage_stable_pointers_acceptance_spec.spl --mode=interpreter
+bin/simple test test/03_system/compiler/data/adaptive_storage_stable_pointers_acceptance_spec.spl --mode=interpreter
 ```
 
-When an admitted pure-Simple self-hosted CLI is available on `PATH`, run the
-same spec through the fail-closed count gate:
+For admitted release-gate evidence, run the spec through the fail-closed count
+and self-hosted identity gate:
 
 ```bash
 sh scripts/check/check-sspec-count-truthful.shs test/03_system/compiler/data/adaptive_storage_stable_pointers_acceptance_spec.spl
@@ -56,16 +61,16 @@ sh scripts/check/check-sspec-count-truthful.shs test/03_system/compiler/data/ada
 
 ## Requirement Traceability Matrix
 
-| `@req` ID | Scenarios | Production Owners Exercised | Closed Evidence Profile IDs | Adverse Controls / Fault Calibration |
+| `@req` ID | Scenarios | Exercised Production Scope & Owners | Closed Evidence Profile IDs | Adverse Controls / Fault Calibration |
 |---|---|---|---|---|
-| `PTR-POLICY-01` | 2 | `data_schema_resolver.spl`, `resolved_collection_policy.spl`, `attribute_schema_v1.spl` | `ptr/policy/parity/1` (7 checks), `ptr/policy/adverse/1` (6 checks) | Conflicting SPL vs SDN hard pins rejected on both collection and AST attribute resolvers; legacy `array_ptr` / `hash_ptr` emit M0 fail-closed diagnostics |
-| `PTR-ENGINE-01` | 1 | `expr_attr_switch.spl`, `attribute_schema_v1.spl` | `ptr/engine/slice/1` (18 checks) | Unsupported `array_ptr` and `hash_ptr` rejected by V1 switch, resetting active placement to `direct` |
-| `PTR-LOAD-01` | 2 | `data_policy_cache_identity_v1.spl`, `hot_swap_pin.spl`, `smf_writer.spl`, `unit_identity.spl` | `ptr/load/cache/1` (10 checks), `ptr/load/hotswap/1` (8 checks) | Wrong contract version, corrupt artifact, incomplete RR, wrong snapshot, replayed generation all rejected; stale hot-swap rollback rejected with `SMF-E-HOTSWAP-STALE` |
-| `PTR-WEB-01` | 1 | `dom_arena_types.spl`, `dom_arena_build.spl`, `dom_identity_index.spl`, `dom_bridge.spl` | `ptr/web/dom/1` (15 checks) | Stale node generation and out-of-range `DomNodeId` rejected; detached route loses lookup and listeners; foreign generation-99 route rejected for read, write, and listener registration |
-| `PTR-RACE-01` | 2 | `representation_migration.spl` | `ptr/race/lease/1` (8 checks), `ptr/race/aborts/1` (7 checks) | Post-publication blind rollback forbidden (`post-publication-blind-rollback-forbidden`); exclusive lease blocks staging; OOM, cancel, stale epoch, and checksum mismatch abort pre-publish leaving epoch 1 intact |
-| `PTR-PERF-01` | 2 | `attribute_schema_v1.spl` (`AttributeStoreV1`, `AttrI64StoreV1`, `AttrGroupStoreV1`), `std.common.spec.evidence.*` | `ptr/perf/receipt/1` (9 checks), `ptr/perf/fault/1` (4 RED probes) | Live 4-fault calibration: mutated selector, dropped closed-oracle check, corrupted checksum parity, and truncated JSON all return `EvidenceStatus.failed` |
+| `PTR-POLICY-01` | 2 | Resolver API (`data_schema_resolver.spl`, `resolved_collection_policy.spl`, `attribute_schema_v1.spl`) | `ptr/policy/parity/1` (7 checks), `ptr/policy/adverse/1` (6 checks) | Conflicting SPL vs SDN hard pins rejected on both collection and AST attribute resolvers; legacy `array_ptr` / `hash_ptr` emit M0 fail-closed diagnostics |
+| `PTR-ENGINE-01` | 1 | `expr_attr_switch` API & store API (`expr_attr_switch.spl`, `attribute_schema_v1.spl`) | `ptr/engine/slice/1` (18 checks) | Unsupported `array_ptr` and `hash_ptr` rejected independently by V1 switch, resetting active placement to `direct` for both `extra` and `s_val` |
+| `PTR-LOAD-01` | 2 | In-process cache identity & hot-swap API (`data_policy_cache_identity_v1.spl`, `hot_swap_pin.spl`, `smf_writer.spl`, `unit_identity.spl`) | `ptr/load/cache/1` (10 checks), `ptr/load/hotswap/1` (8 checks) | Wrong contract version, corrupt artifact, incomplete RR, wrong snapshot, replayed generation all rejected; stale hot-swap rollback rejected with `SMF-E-HOTSWAP-STALE` |
+| `PTR-WEB-01` | 1 | DOM arena & script bridge API (`dom_arena_types.spl`, `dom_arena_build.spl`, `dom_identity_index.spl`, `dom_bridge.spl`) | `ptr/web/dom/1` (15 checks) | Stale node generation and out-of-range `DomNodeId` rejected; detached route loses lookup and listeners; foreign generation-99 route rejected for read, write, and listener registration |
+| `PTR-RACE-01` | 2 | Migration coordinator API (`representation_migration.spl`) | `ptr/race/lease/1` (8 checks), `ptr/race/aborts/1` (7 checks) | Post-publication blind rollback forbidden (`post-publication-blind-rollback-forbidden`); exclusive lease blocks staging; OOM, cancel, stale epoch, and checksum mismatch abort pre-publish leaving epoch 1 intact |
+| `PTR-PERF-01` | 2 | Attribute store API & typed evidence comparator (`attribute_schema_v1.spl`, `std.common.spec.evidence.*`) | `ptr/perf/receipt/1` (10 checks), `ptr/perf/fault/1` (4 RED probes) | Live 4-fault calibration: mutated selector, dropped closed-oracle check, corrupted live `AttrI64StoreV1` element, and truncated JSON all return `EvidenceStatus.failed` |
 
-Total declared and executed examples: **10** (88 closed RFC 6901 JSON Pointer checks across 9 green evidence verifications + 4 explicit RED fault-calibration verifications).
+Total declared examples: **10** (89 closed RFC 6901 JSON Pointer checks across 9 green evidence verifications + 4 explicit RED fault-calibration verifications).
 
 ---
 
@@ -80,7 +85,7 @@ Total declared and executed examples: **10** (88 closed RFC 6901 JSON Pointer ch
   1. `Resolve equivalent SPL and SDN collection pins on an AST binary-expression site`
      - Builds `CollectionOriginV1` (`ast://compiler/ast/binary_expr#ops#1`) and resolves `"hash"` once from `collection_source_rules_v1` (SPL) and once from `data_policy_rules_from_sdn_v1` (SDN) via `resolved_collection_policy_for_site_v1(..., "new_snapshot")`.
   2. `Resolve @node_tree attribute storage precedence across site, type, module, and project rules`
-     - Resolves `compiler.ast.BinaryExpr.extra` through `data_attr_storage_resolve_v1` with project (`direct`), module (`column`), and exact-site (`sparse_hash`) SDN rules alongside an equivalent SPL pin.
+     - Resolves `compiler.ast.BinaryExpr.extra` through `data_attr_storage_resolve_v1` with all four specificity levels — project (`direct`), module (`column`), owning type (`array_index`), and exact site (`sparse_hash`) — alongside an equivalent SPL pin.
   3. `Verify SPL vs SDN parity and provenance preservation via closed JSON evidence`
      - **Profile:** `ptr/policy/parity/1` (closed `oracle_spec`, 7 checks).
 
@@ -91,7 +96,7 @@ Total declared and executed examples: **10** (88 closed RFC 6901 JSON Pointer ch
 | `/digest_len` | `"64"` | Full SHA-256 hex digest width |
 | `/spl_origin_path` | `"src/compiler/ast/binary_expr.spl"` | SPL rule provenance preserved separately from digest |
 | `/sdn_origin_path` | `"config/data_policy/compiler_ast_binary_expr.sdn"` | SDN rule provenance preserved separately from digest |
-| `/attr_sdn_choice` | `"sparse_hash"` | Exact-site SDN rule wins over module and project defaults |
+| `/attr_sdn_choice` | `"sparse_hash"` | Exact-site SDN rule wins over type, module, and project defaults |
 | `/attr_spl_choice` | `"sparse_hash"` | Equivalent SPL pin resolves identically |
 
 #### 1.2 Adverse Controls — Conflicting hard pins and M0 legacy `array_ptr`/`hash_ptr` diagnostics
@@ -118,7 +123,7 @@ Total declared and executed examples: **10** (88 closed RFC 6901 JSON Pointer ch
   2. `Switch real expr_attr_switch across direct, column, array_index, sparse_hash, and SDN rules`
      - Verifies default-off state (`direct`, present `-1`), applies `"extra=array_index,s_val=sparse_hash,op=column,layout=aos"`, exercises `expr_attr_extra_write`/`read`, `expr_attr_s_val_write`/`read`, `expr_attr_op_write`/`read`/`retire`, and switches `extra` to `sparse_hash` via `expr_attr_switch_apply_sdn`.
   3. `Verify adverse control: V1 switch rejects array_ptr and hash_ptr and resets to direct`
-     - Applies `"extra=array_ptr"` and `"s_val=hash_ptr"`, asserting `Err(...)` and immediate fallback reset to `"direct"`.
+     - Applies `"extra=array_ptr"` (asserting `Err` and reset of `extra` to `"direct"`), explicitly re-enables `"s_val=sparse_hash"`, and then applies `"s_val=hash_ptr"` (asserting `Err` and independent reset of `s_val` to `"direct"`).
   4. `Verify all engine vertical-slice invariants via closed JSON evidence`
      - **Profile:** `ptr/engine/slice/1` (closed `oracle_spec`, 18 checks):
        `/placements_passed` (`"4"`), `/zero_vs_absent_all` (`"true"`), `/retired_gone_all` (`"true"`), `/off_placement` (`"direct"`), `/off_present` (`"-1"`), `/active_extra` (`"array_index"`), `/active_sval` (`"sparse_hash"`), `/active_op` (`"column"`), `/active_layout` (`"aos"`), `/extra_zero_read` (`"0"`), `/extra_absent_read` (`"-1"`), `/extra_after_retire` (`"1"`), `/sval_read` (`"bin_add"`), `/op_read` (`"17"`), `/op_after_retire` (`"0"`), `/sdn_extra` (`"sparse_hash"`), `/array_ptr_rejected` (`"true"`), `/hash_ptr_rejected` (`"true"`).
@@ -203,19 +208,20 @@ Total declared and executed examples: **10** (88 closed RFC 6901 JSON Pointer ch
 - **Requirements:** `PTR-PERF-01`
 - **Ordered Operator Steps:**
   1. `Execute identical sparse workload across baseline column, AttrI64StoreV1, and AoS/SoA AttrGroupStoreV1`
-     - Runs 120 sparse node IDs (`i * 4`, max ID `476`), retiring every 4th node (`30` retired, `90` live) across baseline dense `AttributeStoreV1<i64>` (`Column`, 477 allocated slots), compact `AttrI64StoreV1` (`ArrayIndex` and `SparseHash`), and 3-field `AttrGroupStoreV1<i64>` (`ArrayIndex`, AoS vs SoA, 90 live rows).
-  2. `Verify all nine closed receipt selectors against independent expected counts and parity invariants`
-     - **Profile:** `ptr/perf/receipt/1` (closed `oracle_spec`, 9 checks):
+     - Runs 120 sparse node IDs (`i * 4`, max ID `476`), retiring every 4th node (`30` retired, `90` live) across baseline dense `AttributeStoreV1<i64>` (`Column`, 477 allocated slots), compact `AttrI64StoreV1` (`ArrayIndex` and `SparseHash`), and 3-field `AttrGroupStoreV1<i64>` (`ArrayIndex`, AoS vs SoA: `grp_soa.rows() == 90` live rows, `grp_soa.live.len() == 120` allocated row slots vs `477` dense slots).
+  2. `Verify all ten closed receipt selectors against independent expected counts and parity invariants`
+     - **Profile:** `ptr/perf/receipt/1` (closed `oracle_spec`, 10 checks):
 
 | JSON Pointer | Expected Value | Meaning |
 |---|---|---|
 | `/baseline_live` | `"90"` | Baseline dense column live count after retirements |
 | `/candidate_i64_live` | `"90"` | Concrete `AttrI64StoreV1` (`array_index`) live count |
 | `/candidate_hash_live` | `"90"` | Concrete `AttrI64StoreV1` (`sparse_hash`) live count |
-| `/aos_rows` | `"90"` | Multi-field AoS `AttrGroupStoreV1` live rows |
-| `/soa_rows` | `"90"` | Multi-field SoA `AttrGroupStoreV1` live rows |
+| `/aos_rows` | `"90"` | Multi-field AoS `AttrGroupStoreV1` live rows (`grp_aos.rows()`) |
+| `/soa_rows` | `"90"` | Multi-field SoA `AttrGroupStoreV1` live rows (`grp_soa.rows()`) |
+| `/compact_allocated` | `"120"` | Compact side-array allocated row capacity (`grp_soa.live.len()`) |
 | `/checksum_parity` | `"true"` | Exact value sum agreement across all five stores |
-| `/compact_footprint_lt_dense` | `"true"` | Compact side-array rows (`90`) strictly below dense column slots (`477`) |
+| `/compact_footprint_lt_dense` | `"true"` | Allocated compact capacity (`120`) strictly below dense column slots (`477`) |
 | `/aos_layout` | `"aos"` | AoS group store layout token |
 | `/soa_layout` | `"soa"` | SoA group store layout token |
 
@@ -226,7 +232,7 @@ Total declared and executed examples: **10** (88 closed RFC 6901 JSON Pointer ch
   1. `Capture the live green receipt, then inject four adverse oracle and producer faults`
      - **Fault 1 (Mutated selector):** flips expected `/compact_footprint_lt_dense` from `"true"` to `"false"`.
      - **Fault 2 (Dropped closed check):** removes `/soa_layout` from the closed `oracle_spec` so an undeclared field remains in the receipt.
-     - **Fault 3 (Corrupted candidate parity):** emits a receipt with `checksum_parity: false` against the strict oracle.
+     - **Fault 3 (Corrupted live producer store):** mutates one live element (`node 4 -> -999999`) inside the real `AttrI64StoreV1` producer (`_emit_perf_receipt_json(true)`) and compares the resulting real receipt against the strict oracle.
      - **Fault 4 (Truncated receipt):** passes malformed JSON `{"baseline_live":90` into `json_to_evidence`.
   2. `Confirm all four fault-calibration probes produce EvidenceStatus.failed`
      - Verifies `fault1.status == EvidenceStatus.failed`, `fault2.status == EvidenceStatus.failed`, `fault3.status == EvidenceStatus.failed`, `truncated_evidence.parse_ok == false`, and `fault4.status == EvidenceStatus.failed`.
@@ -236,13 +242,17 @@ Total declared and executed examples: **10** (88 closed RFC 6901 JSON Pointer ch
 ## Execution Receipt & Audit Summary
 
 - **Executable Spec:** `test/03_system/compiler/data/adaptive_storage_stable_pointers_acceptance_spec.spl`
-- **Spec SHA-256:** `28800c6e42434fb35200dddda498b27067e8dc418da9be8cf9bcfca10a71687d`
-- **Spec Compiler Warnings:** `0`
-- **Verdict (`$S_TEST --mode=interpreter`):**
-  ```text
-  SPEC FILE VERDICT: test/03_system/compiler/data/adaptive_storage_stable_pointers_acceptance_spec.spl outcome=OK declared>=10 executed=10 passed=10 failed=0 skipped=0 blocked=0 dropped=0
-  Results: 10 total, 10 passed, 0 failed
-  ```
+- **Spec SHA-256:** `88ab8bc0eef0835154cf59cb15ee4b08d0fbe796b274ffd140f2d20de35491db`
+- **Admitted Pure-Simple Stage 4 SSpec Status:** `AUTHORED_UNRUN` / `TEST_BLOCKED` (awaiting deployed pure-Simple Stage 4 `bin/simple` + `scripts/check/check-sspec-count-truthful.shs`)
+- **Diagnostic Bootstrap-Seed Run (non-admitting, Rust seed `stage2-runtime-authority/simple`, `--mode=interpreter`):**
+  - Spec Compiler Warnings: `0`
+  - MC/DC Coverage: `UNMEASURED` (`MC/DC: unavailable` on Rust bootstrap seed)
+  - Exact Diagnostic Verdict:
+    ```text
+    SPEC FILE VERDICT: test/03_system/compiler/data/adaptive_storage_stable_pointers_acceptance_spec.spl outcome=OK declared>=10 executed=10 passed=10 failed=0 skipped=0 blocked=0 dropped=0
+    Results: 10 total, 10 passed, 0 failed
+    ```
 - **Policy Guard Checks:**
   - `find doc/06_spec -name '*_spec.spl' | wc -l` == `0`
   - `sh scripts/audit/direct-env-runtime-guard.shs --working` == PASS
+  - `sh scripts/audit/direct-env-runtime-guard.shs --staged` == PASS

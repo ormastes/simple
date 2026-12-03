@@ -26,13 +26,16 @@ Category: System Acceptance.
 
 ## Operator workflow
 ```bash
-SIMPLE_LIB="$PWD/src" "$S_TEST" test test/03_system/compiler/data/adaptive_storage_stable_pointers_acceptance_spec.spl --mode=interpreter
+bin/simple test test/03_system/compiler/data/adaptive_storage_stable_pointers_acceptance_spec.spl --mode=interpreter
+sh scripts/check/check-sspec-count-truthful.shs test/03_system/compiler/data/adaptive_storage_stable_pointers_acceptance_spec.spl
 ```
 
 ## Compatibility and limitations
-Exercises the self-hosted interpreter lane over the production owners currently
-on `release/1.0.0`. Native AOT/JIT and future M2/M3 pointer-impl extensions
-issue separate execution receipts when landed.
+Exercises the real production owners currently on `release/1.0.0`. Admitted
+pure-Simple Stage 4 CLI (`bin/simple test`) qualification runs once the Stage 4
+CLI is deployed; diagnostic pre-landing verification ran under the Rust
+bootstrap seed interpreter (non-admitting). Native AOT/JIT and future M2/M3
+pointer-impl extensions issue separate execution receipts when landed.
 
 ## Verification guidance and troubleshooting
 - Every `compare_evidence` call uses a closed `oracle_spec(...)`: undeclared
@@ -222,7 +225,7 @@ fn _build_bridge_dom_fixture() -> BeDomNode:
     doc.children.push(body)
     doc
 
-fn _emit_perf_receipt_json() -> text:
+fn _emit_perf_receipt_json(corrupt_candidate: bool) -> text:
     # Deterministic sparse workload: 120 node IDs at stride 4 (0..476),
     # retiring every 4th node (30 retired -> 90 live).
     var baseline_col = attr_store_detached_v1<i64>("extra", AttrPlacementV1.Column).unwrap()
@@ -259,6 +262,11 @@ fn _emit_perf_receipt_json() -> text:
             val _rs = grp_soa.retire(node)
         i = i + 1
 
+    if corrupt_candidate:
+        # Live fault-calibration injection: mutate one live candidate element
+        # in the real producer store before computing parity checksums.
+        val _fault = cand_i64.set(4, -999999)
+
     var base_sum: i64 = 0
     var cand_sum: i64 = 0
     var hash_sum: i64 = 0
@@ -277,10 +285,10 @@ fn _emit_perf_receipt_json() -> text:
 
     val checksum_parity = (base_sum == cand_sum) and (cand_sum == hash_sum) and (aos_sum == soa_sum) and (base_sum > 0)
     # Dense column allocates slots up to max node id + 1 (477), while compact array_index
-    # stores at most 120 allocated rows (90 live + 30 recycled).
+    # allocates 120 row slots (grp_soa.live.len() == 120) holding 90 live rows (grp_soa.rows() == 90).
     val dense_slots = baseline_col.side_slots()
-    val compact_rows = grp_soa.rows()
-    val compact_lt_dense = compact_rows < dense_slots and dense_slots == 477
+    val compact_allocated = grp_soa.live.len()
+    val compact_lt_dense = compact_allocated < dense_slots and compact_allocated == 120 and dense_slots == 477
 
     _json_obj([
         _json_i64("baseline_live", baseline_col.len()),
@@ -288,6 +296,7 @@ fn _emit_perf_receipt_json() -> text:
         _json_i64("candidate_hash_live", cand_hash.len()),
         _json_i64("aos_rows", grp_aos.rows()),
         _json_i64("soa_rows", grp_soa.rows()),
+        _json_i64("compact_allocated", compact_allocated),
         _json_bool("checksum_parity", checksum_parity),
         _json_bool("compact_footprint_lt_dense", compact_lt_dense),
         _json_str("aos_layout", grp_aos.layout_token()),
@@ -314,7 +323,7 @@ describe "PTR-POLICY-01: adaptive storage policy resolution and fail-closed diag
         val pol_sdn = resolved_collection_policy_for_site_v1(origin, sdn_col_rules, "new_snapshot").unwrap()
 
         step("Resolve @node_tree attribute storage precedence across site, type, module, and project rules")
-        val attr_sdn_src = "data_policy:\n    rules:\n        proj_default:\n            project: \"simple\"\n            layout: \"direct\"\n            pin: false\n        mod_rule:\n            module: \"compiler.ast\"\n            layout: \"column\"\n            pin: false\n        site_rule:\n            site: \"compiler.ast.BinaryExpr.extra\"\n            layout: \"sparse_hash\"\n            pin: false\n"
+        val attr_sdn_src = "data_policy:\n    rules:\n        proj_default:\n            project: \"simple\"\n            layout: \"direct\"\n            pin: false\n        mod_rule:\n            module: \"compiler.ast\"\n            layout: \"column\"\n            pin: false\n        type_rule:\n            type: \"compiler.ast.BinaryExpr\"\n            layout: \"array_index\"\n            pin: false\n        site_rule:\n            site: \"compiler.ast.BinaryExpr.extra\"\n            layout: \"sparse_hash\"\n            pin: false\n"
         val attr_sdn_rules = data_policy_rules_from_sdn_v1(
             attr_sdn_src, "config/data_policy/compiler_ast_binary_expr.sdn", "compiler.ast"
         ).unwrap()
@@ -478,6 +487,8 @@ describe "PTR-ENGINE-01: AST storage switch vertical slice across all four place
         step("Verify adverse control: V1 switch rejects array_ptr and hash_ptr and resets to direct")
         val ptr_err_a = expr_attr_switch_apply_config("extra=array_ptr")
         val post_err_a = expr_attr_extra_placement()
+        expect(expr_attr_switch_apply_config("s_val=sparse_hash").is_ok()).to_equal(true)
+        expect(expr_attr_s_val_placement()).to_equal("sparse_hash")
         val ptr_err_h = expr_attr_switch_apply_config("s_val=hash_ptr")
         val post_err_h = expr_attr_s_val_placement()
         val _reset = expr_attr_switch_apply_config("")
@@ -845,9 +856,9 @@ describe "PTR-PERF-01: controlled baseline vs candidate receipt validation and f
     it "emits a verified closed JSON receipt comparing AttributeStoreV1, AttrI64StoreV1, and AoS vs SoA AttrGroupStoreV1":
         # @req PTR-PERF-01
         step("Execute identical sparse workload across baseline column, AttrI64StoreV1, and AoS/SoA AttrGroupStoreV1")
-        val receipt_json = _emit_perf_receipt_json()
+        val receipt_json = _emit_perf_receipt_json(false)
 
-        step("Verify all nine closed receipt selectors against independent expected counts and parity invariants")
+        step("Verify all ten closed receipt selectors against independent expected counts and parity invariants")
         val evidence = json_to_evidence(receipt_json, "ptr/perf/receipt/1")
         expect(evidence.parse_ok).to_equal(true)
         val oracle = oracle_spec("ptr/perf/receipt/1", [
@@ -856,6 +867,7 @@ describe "PTR-PERF-01: controlled baseline vs candidate receipt validation and f
             check_exact_selector(selector_json_pointer("/candidate_hash_live"), "90"),
             check_exact_selector(selector_json_pointer("/aos_rows"), "90"),
             check_exact_selector(selector_json_pointer("/soa_rows"), "90"),
+            check_exact_selector(selector_json_pointer("/compact_allocated"), "120"),
             check_exact_selector(selector_json_pointer("/checksum_parity"), "true"),
             check_exact_selector(selector_json_pointer("/compact_footprint_lt_dense"), "true"),
             check_exact_selector(selector_json_pointer("/aos_layout"), "aos"),
@@ -863,12 +875,12 @@ describe "PTR-PERF-01: controlled baseline vs candidate receipt validation and f
         ])
         val verdict = compare_evidence(evidence, oracle)
         expect(verdict.status).to_equal(EvidenceStatus.passed)
-        expect(verdict.summary).to_equal("9 check(s) passed")
+        expect(verdict.summary).to_equal("10 check(s) passed")
 
-    it "proves live fault calibration: mutated selector, dropped closed check, bad checksum, and truncated receipt all turn RED":
+    it "proves live fault calibration: mutated selector, dropped closed check, corrupted live store, and truncated receipt all turn RED":
         # @req PTR-PERF-01
         step("Capture the live green receipt, then inject four adverse oracle and producer faults")
-        val good_json = _emit_perf_receipt_json()
+        val good_json = _emit_perf_receipt_json(false)
         val good_evidence = json_to_evidence(good_json, "ptr/perf/fault/1")
         expect(good_evidence.parse_ok).to_equal(true)
 
@@ -879,6 +891,7 @@ describe "PTR-PERF-01: controlled baseline vs candidate receipt validation and f
             check_exact_selector(selector_json_pointer("/candidate_hash_live"), "90"),
             check_exact_selector(selector_json_pointer("/aos_rows"), "90"),
             check_exact_selector(selector_json_pointer("/soa_rows"), "90"),
+            check_exact_selector(selector_json_pointer("/compact_allocated"), "120"),
             check_exact_selector(selector_json_pointer("/checksum_parity"), "true"),
             check_exact_selector(selector_json_pointer("/compact_footprint_lt_dense"), "false"),
             check_exact_selector(selector_json_pointer("/aos_layout"), "aos"),
@@ -893,30 +906,22 @@ describe "PTR-PERF-01: controlled baseline vs candidate receipt validation and f
             check_exact_selector(selector_json_pointer("/candidate_hash_live"), "90"),
             check_exact_selector(selector_json_pointer("/aos_rows"), "90"),
             check_exact_selector(selector_json_pointer("/soa_rows"), "90"),
+            check_exact_selector(selector_json_pointer("/compact_allocated"), "120"),
             check_exact_selector(selector_json_pointer("/checksum_parity"), "true"),
             check_exact_selector(selector_json_pointer("/compact_footprint_lt_dense"), "true"),
             check_exact_selector(selector_json_pointer("/aos_layout"), "aos")
         ])
         val fault2 = compare_evidence(good_evidence, dropped_check_oracle)
 
-        # Fault 3: corrupt candidate parity receipt (checksum_parity: false) checked against the strict oracle.
-        val bad_receipt_json = _json_obj([
-            _json_i64("baseline_live", 90),
-            _json_i64("candidate_i64_live", 90),
-            _json_i64("candidate_hash_live", 90),
-            _json_i64("aos_rows", 90),
-            _json_i64("soa_rows", 90),
-            _json_bool("checksum_parity", false),
-            _json_bool("compact_footprint_lt_dense", true),
-            _json_str("aos_layout", "aos"),
-            _json_str("soa_layout", "soa")
-        ])
+        # Fault 3: corrupt one live element in the real AttrI64StoreV1 producer and emit its actual receipt.
+        val bad_receipt_json = _emit_perf_receipt_json(true)
         val strict_oracle = oracle_spec("ptr/perf/fault/1", [
             check_exact_selector(selector_json_pointer("/baseline_live"), "90"),
             check_exact_selector(selector_json_pointer("/candidate_i64_live"), "90"),
             check_exact_selector(selector_json_pointer("/candidate_hash_live"), "90"),
             check_exact_selector(selector_json_pointer("/aos_rows"), "90"),
             check_exact_selector(selector_json_pointer("/soa_rows"), "90"),
+            check_exact_selector(selector_json_pointer("/compact_allocated"), "120"),
             check_exact_selector(selector_json_pointer("/checksum_parity"), "true"),
             check_exact_selector(selector_json_pointer("/compact_footprint_lt_dense"), "true"),
             check_exact_selector(selector_json_pointer("/aos_layout"), "aos"),
