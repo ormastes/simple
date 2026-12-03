@@ -210,3 +210,25 @@ describe "HIR interpreter bare-call resolution follows the caller's imports":
         val paths = [root + "decoy.spl", root + "real.spl", root + "main.spl"]
         val got = xm_closure_at(names, paths, [XM_DECOY, XM_REAL, "use std.xm_scope.real.\{pick\}\n\nfn main() -> i64:\n    pick()\n"], names[2], ["std.xm_scope.real"], [1])
         expect(got).to_equal("int:2")
+
+# The three shapes PR #13952 left on the load-order path. Each loads the
+# decoy first, so a load-order answer is visibly wrong.
+describe "HIR interpreter cross-module names follow the declaring scope":
+    it "calls the function an aliased import names, not a same-named one loaded first":
+        # `use m.{f as g}` binds `g` to m.f; HIR keeps the physical name
+        # `pick` in the symbol and `g` only as the scope key.
+        val got = xm_closure(["xm_decoy", "xm_real", "xm_main"], [XM_DECOY, XM_REAL, "use xm_real.\{pick as choose\}\n\nfn main() -> i64:\n    choose()\n"], "xm_main")
+        expect(got).to_equal("int:2")
+
+    it "builds the imported struct, not a same-named one loaded first":
+        val decoy = "pub struct Box:\n    a: i64\n"
+        val real = "pub struct Box:\n    v: i64 = 2\n    w: i64 = 5\n"
+        val got = xm_closure(["xm_decoy", "xm_real", "xm_main"], [decoy, real, "use xm_real.\{Box\}\n\nfn main() -> i64:\n    val b = Box(v: 3)\n    b.v + b.w\n"], "xm_main")
+        expect(got).to_equal("int:8")
+
+    it "runs a function value in its defining module, not where it is invoked":
+        # `pick` is named in xm_main (bound to xm_real.pick) and invoked in
+        # xm_runner, whose own `pick` must not capture it.
+        val runner = "fn pick() -> i64:\n    9\n\npub fn call_it(f: fn() -> i64) -> i64:\n    f()\n"
+        val got = xm_closure(["xm_decoy", "xm_real", "xm_runner", "xm_main"], [XM_DECOY, XM_REAL, runner, "use xm_real.\{pick\}\nuse xm_runner.\{call_it\}\n\nfn main() -> i64:\n    call_it(pick)\n"], "xm_main")
+        expect(got).to_equal("int:2")
