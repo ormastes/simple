@@ -813,6 +813,9 @@ impl MirLowering:
         self.fresh_wrapped_returns = {}
         self.fresh_wrapped_enum = {}
         self.fresh_wrapped_inner = {}
+        # The literal-object release (todo 611) stands down for the same
+        # late-use producers as the returned-struct pass below.
+        self.literal_object_release_blocked = self.verification_capture_enabled or module.aop_advices.len() > 0 or aop_advices_requested() > 0 or module.mock_decls.len() > 0
         if not self.free_returned_structs or self.verification_capture_enabled:
             return
         if module.aop_advices.len() > 0 or aop_advices_requested() > 0 or module.mock_decls.len() > 0:
@@ -1341,7 +1344,11 @@ impl MirLowering:
         self.returned_struct_inner_syms = {}
         self.returned_struct_wrapped_syms = {}
         self.returned_struct_release_frames = []
-        if not self.free_returned_structs or (self.fresh_struct_returns.len() == 0 and self.fresh_wrapped_returns.len() == 0):
+        self.literal_object_release_syms = {}
+        self.last_literal_object_local = -1
+        val scan_returns = self.free_returned_structs and (self.fresh_struct_returns.len() > 0 or self.fresh_wrapped_returns.len() > 0)
+        val scan_literals = self.free_literal_object_locals and not self.literal_object_release_blocked
+        if not scan_returns and not scan_literals:
             return
         if fn_.has_suspension or fn_.is_async or fn_.is_gpu_kernel or rsf_has_try_catch_v1(fn_.body) or self.rsf_has_transient_scope_control_v1(fn_.body):
             return
@@ -1361,7 +1368,15 @@ impl MirLowering:
                 val sid = rsf_let_symbol_id_v1(stmt.kind)
                 if sid >= 0 and not param_ids.has(sid):
                     val init_expr = rsf_let_init_v1(stmt.kind, fallback_expr)
-                    val call_link = self.rsf_expr_fresh_call_link_v1(init_expr)
+                    val call_link = if scan_returns: self.rsf_expr_fresh_call_link_v1(init_expr) else: ""
+                    if call_link == "" and scan_literals and self.rsf_expr_is_object_literal_v1(init_expr):
+                        # todo 611 slice 1: no declared-type check is needed, the
+                        # binding is registered only when it holds the Aggregate dest.
+                        if rsf_escape_scan_v1(fn_.body, sid, sid) == 0:
+                            val lit_total = rsf_count_symbol_mentions_block_v1(fn_.body, sid)
+                            val lit_later = rsf_count_symbol_mentions_tail_v1(blk.stmts, si + 1, blk.has, blk.value, sid)
+                            if lit_total == 1 + lit_later:
+                                self.literal_object_release_syms[sid] = true
                     if call_link != "":
                         val expected_layout = self.fresh_struct_returns[call_link]
                         var let_type_ok = true
@@ -1592,11 +1607,11 @@ impl MirLowering:
                     self.emit_guarded_struct_free_with_inner_v1(rv, inner_fields)
 
     me push_struct_release_frame_v1():
-        if self.free_returned_structs:
+        if self.free_returned_structs or self.free_literal_object_locals:
             self.returned_struct_release_frames = self.returned_struct_release_frames.push([])
 
     me pop_struct_release_frame_v1(emit_frees: bool):
-        if not self.free_returned_structs or self.returned_struct_release_frames.len() == 0:
+        if (not self.free_returned_structs and not self.free_literal_object_locals) or self.returned_struct_release_frames.len() == 0:
             return
         val last_idx = self.returned_struct_release_frames.len() - 1
         val frame: [i64] = self.returned_struct_release_frames[last_idx]
@@ -1611,7 +1626,47 @@ impl MirLowering:
                         val inner_fields: [i64] = self.returned_struct_inner_syms.get(sid) ?? []
                         self.emit_guarded_struct_free_with_inner_v1(LocalId(id: lid), inner_fields)
 
+    fn rsf_expr_is_object_literal_v1(expr: HirExpr) -> bool:
+        """True when `expr` is a struct literal or a direct constructor call of a
+        struct or class symbol (the shapes routed to lower_struct_construct)."""
+        match expr.kind:
+            case HirExprKind.StructLit(_, _): true
+            case HirExprKind.Call(callee, _, _):
+                var ctor_symbol = SymbolId(id: -1)
+                match callee.kind:
+                    case HirExprKind.Var(symbol):
+                        ctor_symbol = symbol
+                    case HirExprKind.NamedVar(symbol, _):
+                        ctor_symbol = symbol
+                    case _:
+                        return false
+                if ctor_symbol.id < 0 or self.find_local(ctor_symbol.id).id >= 0:
+                    return false
+                if val ctor_info = self.symbols.get_symbol_raw(ctor_symbol.id):
+                    val info: HirSymbol = ctor_info
+                    return info.kind == SymbolKind.Struct or info.kind == SymbolKind.Class
+                false
+            case _: false
+
+    me maybe_register_literal_object_let_v1(sym_id: i64, init_local: LocalId, bound_local: LocalId):
+        """Register `val p = Pt(..)` for block-end release when the binding holds
+        the Aggregate(Struct) dest that lower_struct_construct_core just emitted."""
+        val literal_local = self.last_literal_object_local
+        self.last_literal_object_local = -1
+        if not self.free_literal_object_locals or not self.literal_object_release_syms.has(sym_id):
+            return
+        if bound_local.id < 0 or bound_local.id != init_local.id or init_local.id != literal_local:
+            return
+        if self.returned_struct_release_frames.len() == 0:
+            return
+        self.returned_struct_bound_locals[sym_id] = bound_local.id
+        val top_idx = self.returned_struct_release_frames.len() - 1
+        var top: [i64] = self.returned_struct_release_frames[top_idx]
+        top = top.push(sym_id)
+        self.returned_struct_release_frames[top_idx] = top
+
     me maybe_register_struct_return_let_v1(sym_id: i64, init_expr: HirExpr, init_local: LocalId, bound_local: LocalId):
+        self.maybe_register_literal_object_let_v1(sym_id, init_local, bound_local)
         if not self.free_returned_structs or not self.returned_struct_release_syms.has(sym_id):
             return
         # A wrapped call result is copied into its binding (the Result/Option handle word is the
@@ -1629,7 +1684,7 @@ impl MirLowering:
         self.returned_struct_release_frames[top_idx] = top
 
     me emit_pending_struct_releases_for_return_v1():
-        if not self.free_returned_structs or self.returned_struct_release_frames.len() == 0:
+        if (not self.free_returned_structs and not self.free_literal_object_locals) or self.returned_struct_release_frames.len() == 0:
             return
         var fi = 0
         while fi < self.returned_struct_release_frames.len():
