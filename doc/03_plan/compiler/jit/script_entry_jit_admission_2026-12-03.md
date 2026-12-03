@@ -142,16 +142,20 @@ Six more error-path scripts, opted in vs base:
 | missing dict key read | prints `nil`, exit 0 | same |
 
 (The sixth, an i64 overflow, was refused by the ordering rule and matched.)
+Filed as `doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md`
+(with `fn main` repros; division by zero on locals is a SIGILL there).
 These are the known blockers for default-on; 11 admitted scripts are not
 enough to call the list complete.
 
-Ratchet: `test/05_perf/compiler/script_entry_jit_admission_spec.spl` (4
+Ratchet: `test/05_perf/compiler/script_entry_jit_admission_spec.spl`, tagged
+`@tag:in-development` until the seed carrying this change is deployed (4
 examples; 3 fail on the base binary, 4 pass on the new one). Unit tests:
 `exec_core::tests::*script_main*`.
 
 ## Next
 
-1. Close the four JIT error-path gaps in the table above, widen the parity
+1. Close `jit_error_paths_diverge_from_interpreter_2026-12-03` (the blocker
+   for default-on), widen the parity
    corpus, then decide on default-on for `SIMPLE_JIT_SCRIPT_ENTRY`.
 2. Relax the ordering rule: a late binding whose initializer is a literal
    or reads no earlier-mutated global is safe to keep in place.
