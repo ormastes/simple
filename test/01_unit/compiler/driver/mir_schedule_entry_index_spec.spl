@@ -1,0 +1,40 @@
+use std.spec.{describe, it, expect}
+use std.spec.step
+use compiler.common.driver_core_types.{CompileOptions, SourceFile}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.driver.driver_phase_gates.{bootstrap_entry_source_index}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn schedule_source(name: text) -> SourceFile:
+    SourceFile(path: "src/{name}.spl", content: "", module_name: name)
+
+fn find_schedule_entry(sources: [SourceFile], requested: text) -> i64:
+    val ctx = CompileContext(options: CompileOptions.default(), sources: sources,
+        config: {"compiler_source_entry": requested})
+    bootstrap_entry_source_index(ctx)
+
+describe "MIR schedule fallback entry identity":
+    it "resolves an explicitly requested entry after the first source":
+        step("Resolve the requested entry against the complete source list")
+        val sources = [schedule_source("helper"), schedule_source("main")]
+        val entry_index = find_schedule_entry(sources, "src/main.spl")
+        expect(entry_index).to_equal(1)
+
+    it "keeps fallback state outside the direct schedule loop":
+        step("Check the cache lifetime, guarded lookup and physical index comparison in direct lowering")
+        val path = "src/compiler/80.driver/driver_pipeline_lowering.spl"
+        val lowering = (rt_file_read_text(path) ?? "").replace("\r\n", "\n")
+        expect(lowering).to_contain("var fallback_entry_index = -1\n            while direct_pos < mir_source_indices.len():")
+        expect(lowering).to_contain("if not matches_entry and fallback_entry_index < 0:\n                            fallback_entry_index = bootstrap_entry_source_index(self.ctx)")
+        expect(lowering).to_contain("val is_entry_direct = matches_entry or direct_idx == fallback_entry_index")
+
+    it "selects the historical bootstrap entry for an unknown request":
+        step("Place the bootstrap entry after another module")
+        val sources = [schedule_source("helper"), schedule_source("app.cli.bootstrap_main")]
+        expect(find_schedule_entry(sources, "src/missing.spl")).to_equal(1)
+
+    it "falls back to the first source when both entry lookups miss":
+        step("Resolve an unknown request against ordinary modules")
+        val sources = [schedule_source("helper"), schedule_source("main")]
+        expect(find_schedule_entry(sources, "src/missing.spl")).to_equal(0)
