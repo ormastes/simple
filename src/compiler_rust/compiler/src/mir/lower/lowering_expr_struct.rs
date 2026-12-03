@@ -1,7 +1,7 @@
 //! Struct/field/index expression lowering: StructInit, FieldAccess, Index.
 
 use super::lowering_core::{MirLowerError, MirLowerResult, MirLowerer};
-use crate::hir::{HirExpr, HirType, TypeId};
+use crate::hir::{HirExpr, HirExprKind, HirType, TypeId};
 use crate::mir::effects::CallTarget;
 use crate::mir::instructions::{MirInst, UnitOverflowBehavior, VReg};
 
@@ -185,9 +185,20 @@ impl<'a> MirLowerer<'a> {
         // field initialiser must be snapshotted. `field_types` here is the
         // DECLARED field type list, so the kind decision is made on the
         // declaration, not on whatever happened to flow in.
+        //
+        // An initialiser written INLINE as a struct literal of exactly the
+        // declared field type is built in place instead: its block was
+        // allocated by the `StructInit` just emitted for it, the literal has
+        // no name and its register no other use, so the snapshot would copy a
+        // block nobody else can reach and then leak the source (one block
+        // per construction, bug native_struct_arg_per_call_leak_2026-12-01,
+        // "Inline literal built in place").
         let mut field_regs = field_regs;
         for (i, field_ty) in field_types.iter().enumerate() {
             if i < field_regs.len() {
+                if self.is_inline_struct_literal_block(fields.get(i), field_regs[i], *field_ty)? {
+                    continue;
+                }
                 field_regs[i] = self.copy_if_value_type(field_regs[i], *field_ty)?;
             }
         }
@@ -216,6 +227,27 @@ impl<'a> MirLowerer<'a> {
             self.struct_init_raw_fields.insert(dest, raw_fields);
         }
         Ok(dest)
+    }
+
+    /// `reg` holds the block of the inline struct literal `init`: the HIR
+    /// node is a `StructInit` of exactly `field_ty`, and `reg` is defined by
+    /// a `MirInst::StructInit` of that type (not an `@inject` constructor
+    /// call, a boxed scalar, or anything else the literal may lower to). Such
+    /// a block is freshly allocated and reachable only through `reg`.
+    fn is_inline_struct_literal_block(&mut self, init: Option<&HirExpr>, reg: VReg, field_ty: TypeId) -> MirLowerResult<bool> {
+        let Some(init) = init else {
+            return Ok(false);
+        };
+        if !matches!(&init.kind, HirExprKind::StructInit { ty, .. } if *ty == field_ty) || init.ty != field_ty {
+            return Ok(false);
+        }
+        self.with_func(|func, _| {
+            func.blocks
+                .iter()
+                .rev()
+                .flat_map(|b| b.instructions.iter().rev())
+                .any(|inst| matches!(inst, MirInst::StructInit { dest, type_id, .. } if *dest == reg && *type_id == field_ty))
+        })
     }
 
     pub(super) fn lower_field_access_expr(

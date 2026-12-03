@@ -8,7 +8,7 @@ Writers targeting the same publication root share
 the pre-owned `.publication.lock` leaf. Serving infrastructure exposes only
 the planned metadata resources and applies the media types from the plan.
 
-The private approval binds the exact roots and their retained identities,
+The private approval binds the exact roots and their nonempty, distinct retained identities,
 the current durable head, both public role keys, the signed snapshot and
 the planned immutable object set. The writer compares the approval bytes
 with the protected content-addressed record before and under the lock.

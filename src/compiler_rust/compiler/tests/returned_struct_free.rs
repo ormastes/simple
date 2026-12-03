@@ -291,8 +291,11 @@ fn dropped_relay_result_is_freed() {
 #[test]
 fn dropped_alias_results_not_freed() {
     // global, field, array element, a mixed branch, a call leaf (not proven in
-    // v1), a stored local, and a class.
-    assert_eq!(frees_in("drop_aliases"), 0);
+    // v1), a stored local, and a class: none of the RESULTS is freed. The 2
+    // frees are `drop_aliases`'s own entry copy of `h` (outer + its
+    // deep-copied `m` block), lent only to `get_field`, which copies on
+    // entry (`struct_param_copy_exit_free.rs`).
+    assert_eq!(frees_in("drop_aliases"), 2);
 }
 
 #[test]
@@ -383,7 +386,10 @@ fn field_read_result_is_freed_on_early_return_too() {
 
 #[test]
 fn field_read_result_in_loop_body_is_freed_each_iteration() {
-    assert_eq!(frees_in("read_in_loop"), 2); // outer + the relay entry copy's deep-copied inner
+    // The relay result (outer + the entry copy's deep-copied inner) and the
+    // `make(i)` argument temporary relay copied from (outer + inline inner;
+    // see `returned_struct_arg_temp_free.rs`).
+    assert_eq!(frees_in("read_in_loop"), 4);
 }
 
 #[test]

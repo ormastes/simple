@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 7 | 7 | 0 | 0 |
+| 8 | 8 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -24,7 +24,7 @@ Read bounded metadata through a single retained handle. STORE payload ranges are
 | Design | doc/05_design/infra/archived_candidate_preflight.md |
 | Research | N/A |
 | Source | `test/01_unit/lib/nogc_sync_mut/archive/retained_zip_inventory_spec.spl` |
-| Updated | 2026-12-02 |
+| Updated | 2026-12-03 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Overview
@@ -339,12 +339,41 @@ expect(_bind(changed, ["a.bin", "b.sha"], limits, 65733u64, changed_digest).unwr
 
 </details>
 
+### Private staging member readback
+
+#### checks exact retained member content without moving its cursor
+
+- Bind the standard archive to its independent SHA-256
+- Read back the separate physical member with exact digest
+   - Expected: _readback(bytes, receipts[0]).unwrap() is true
+- Refuse incomplete readback
+   - Expected: _readback([bytes[0]], receipts[0]).unwrap_err() equals `ZIP_RETAINED_MEMBER_READBACK_SIZE`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 7 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Bind the standard archive to its independent SHA-256")
+val receipts = _bind(_fixture(), ["a.bin", "b.sha"], _limits(), 199u64, "99f84d0081959e7dc537427a4921f31cfd50272788331ce93d81ca6f42a303f4").unwrap()
+step("Read back the separate physical member with exact digest")
+val bytes = [_fixture()[35], _fixture()[36], _fixture()[37]]
+expect(_readback(bytes, receipts[0]).unwrap()).to_equal(true)
+step("Refuse incomplete readback")
+expect(_readback([bytes[0]], receipts[0]).unwrap_err()).to_equal("ZIP_RETAINED_MEMBER_READBACK_SIZE")
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 7 |
-| Active scenarios | 7 |
+| Total scenarios | 8 |
+| Active scenarios | 8 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

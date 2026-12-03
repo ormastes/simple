@@ -1182,3 +1182,65 @@ denies S1 release for `Let`s declared directly in a list holding
 Spec:
 `test/01_unit/compiler/driver/jit_lambda_early_return_spec.spl`. Bug:
 `doc/08_tracking/bug/jit_spec_it_early_return_after_class_binding_sigill_2026-12-01.md`.
+
+## Fresh struct call-argument temporaries (seed, 2026-12-03)
+
+`f(g(x))`: when `g` is in `fresh_struct_returns` and `f`'s parameter is in
+`entry_copy_params` (`returned_struct_free::compute_entry_copy_params`: every
+definition keeps the site-J entry copy and mentions the parameter only as a
+field chain, a result leaf, or a bare argument to another copying parameter),
+the caller frees the temporary after the call. `lower_expr` records the
+temporary's register (`record_struct_arg_temp`, plain call arm only, poisoned
+on a second lowering) and the `Call` arm releases it
+(`release_struct_arg_temps`) after checking the register sits at that position
+of the emitted `Call`. Inner frees are `fresh_inner_fields(g)` intersected with
+`entry_copy_deep_value_fields`. Widening `site_j_keeps_entry_copy` elision
+moves this proof with it. Tests:
+`src/compiler_rust/compiler/tests/returned_struct_arg_temp_free.rs`.
+
+## 2026-12-03 — pure-Simple twin: literal-bound object locals released on the Cranelift JIT lane (todo 611, slice 1)
+
+- The self-hosted JIT lane had no instance release at all. The driver JIT path
+  runs `cranelift_jit_run_main`, where `Aggregate(Struct)` is an `rt_alloc`
+  block tagged with bit 0. `CodegenPipeline` (stack slots) is only behind the
+  HIR entry points, so the "stack slots" comments do not describe that path.
+- Opt-in `MirLowering.free_literal_object_locals`, set by
+  `driver_mir_frees_literal_object_locals` (JIT mode and lane name `cranelift`).
+  It reuses the returned-struct release frames in `returned_struct_free_v1.spl`;
+  both opt-ins share the frames, the escape scan and the guarded `rt_free`.
+- Two proofs are needed: the HIR one (`rsf_expr_is_object_literal_v1`, escape
+  scan, `total == 1 + later`) and the lowering one (the bound local is
+  `last_literal_object_local`, the Aggregate dest just emitted).
+- Trap: a runtime import needs its exact provider signature. `rt_free` is
+  `(i64) -> ()`; the adapter's default `i64 -> i64` import is refused as
+  `E-JIT-RUNTIME-EXTERN-UNBOUND`. A MIR-shape spec cannot see this. Run the
+  code through `k1_jit_lane_run_modules_v1`
+  (`test/01_unit/compiler/backend/k1_jit_literal_object_release_exec_spec.spl`).
+- Trap: a holder that is itself only field-read is released. In
+  `val b = Box(held: p); b.held.x` the `Box` block is freed and `p` is kept.
+- Measured: 8,000,000 instances cost 576 MB with the release off and nothing
+  with it on. Not ported: seed Fix 2 to Fix 6 and the array release S1 to S3.
+  See `doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md`.
+## Site F in place, entry-copy exit plan, gated wrapped release (seed, 2026-12-03)
+
+- Site F (`lower_struct_init_expr`): a field initialiser that is an inline
+  `StructInit` of exactly the declared field type, and lowered to a
+  `MirInst::StructInit` of that type, is stored without `copy_if_value_type`
+  (`is_inline_struct_literal_block`). Anything else keeps the copy.
+- Site-J exit free: `returned_struct_free::param_copy_exit_plan` replaces the
+  bare `struct_param_copy_escapes` gate. A bare argument at an
+  `entry_copy_params` position is a lend, not an escape (a result leaf IS an
+  escape here); each lend must be confirmed by `confirm_param_copy_lends`
+  (plain `Call <callee>`, operand count, a `Load` of the parameter slot at
+  that position) or the copy is kept. `ParamCopyFree::inner` lists the
+  deep-copied blocks freed with it, only when all other mentions are scalar
+  field reads. Trap: a `mut` relay returns the caller's block, so "every
+  callee copies anyway" is false; sabotaging the lend rule SEGVs.
+- `emit_wrapped_release`: the seed gates the payload free on the heap tag
+  only, so a `Result` with a heap `Err` type (`WrappedStruct::err_gated`) must
+  read `rt_enum_check_variant(r, 0, Ok)` BEFORE `rt_enum_release_fresh` and
+  free the payload in the `Ok` branch only. Count tests cannot see a missing
+  gate; `returned_result_free.rs` has a reachability test for it.
+
+Tests: `struct_literal_inline_field_in_place.rs`,
+`struct_param_copy_exit_free.rs`, `returned_result_free.rs`.

@@ -1,6 +1,6 @@
 # Hosted GUI producer for the shared WM content-frame boundary.
 
-use common.ui.wm_gui_content_frame.{wm_gui_content_frame_from_pixels}
+use common.ui.wm_gui_content_frame.{wm_gui_content_frame_from_pixels, wm_gui_content_frame_device_resident}
 use common.ui.wm_chrome_theme.{active_wm_theme_id}
 use std.nogc_sync_mut.ui.theme_package.{default_theme_id}
 
@@ -28,6 +28,7 @@ use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
     engine2d_draw_ir_command_samples_parent,
     engine2d_draw_ir_render_composition_damaged,
     engine2d_draw_ir_adv_composition_owner_with_images,
+    engine2d_draw_ir_adv_composition_owner_device_resident_with_images,
     engine2d_draw_ir_retained_idle,
     engine2d_draw_ir_retained_rejected,
 }
@@ -801,6 +802,191 @@ pub class GuiContentEngineCache:
             fallback_reason: cpu.fallback_reason,
             gpu_fallback_reason: backend + ": " + first.fallback_reason)
 
+    # --- On-device present hop (R8) -------------------------------------
+    # A GUI content window whose consumer is on the same Vulkan device hands
+    # over its retained engine's framebuffer instead of pixels. Design:
+    # doc/03_plan/ui/gpu_offload/ondevice_present_path_2026-12-01.md.
+
+    # reason: mirrors _render_retained: pixel extent of the retained engine.
+    # @allow(primitive_api)
+    me _acquire_device_engine(window_id: text, width: i32, height: i32) -> text:
+        """Make `window_id`'s retained engine a `width`x`height` Vulkan engine.
+
+        Same replacement and reset rules as `_render_retained`. Returns "" on
+        success, otherwise why no device engine is available."""
+        var index = self._index(window_id)
+        if index >= 0 and (self.widths[index] != width or self.heights[index] != height or
+                           self.backends[index] != GUI_CONTENT_DEVICE_BACKEND):
+            self._drop_at(index)
+            index = -1
+        if index < 0:
+            val created = match Engine2D.create_requested_backend(width, height, GUI_CONTENT_DEVICE_BACKEND):
+                Ok(engine): engine
+                Err(reason):
+                    return "backend-unavailable: " + reason
+            self.engines_created = self.engines_created + 1
+            self.window_ids.push(window_id)
+            self.engines.push(created)
+            self.widths.push(width)
+            self.heights.push(height)
+            self.backends.push(GUI_CONTENT_DEVICE_BACKEND)
+        else:
+            var reused = self.engines[index]
+            reused.vulkan_discard_stale_pending_compute()
+            reused.clear_clip()
+            reused.clear_mask()
+            self.engines[index] = reused
+        ""
+
+    # reason: mirrors render_selected: pixel extent and scene/content revision counters.
+    # @allow(primitive_api)
+    me render_device_resident(
+        session: UISession, window_id: text, width: i32, height: i32,
+        scene_revision: i64, content_revision: i64,
+        images: [Engine2dResolvedDrawIrImage], backend: text,
+    ) -> GuiContentDeviceFrame:
+        """Render `window_id` on its retained Vulkan engine and leave the
+        frame on the device: no present, no readback, no pixels.
+
+        `backend` is the caller's concrete selection; only "vulkan" is
+        admitted. Any decline (`decline_reason != ""`) means nothing was
+        handed over and the caller renders with `render_selected`, which is
+        unchanged. An engine that failed a frame is released, as in
+        `_render_retained`."""
+        val requested = backend.trim().lower()
+        if requested != GUI_CONTENT_DEVICE_BACKEND:
+            return _gui_declined_device_frame(
+                window_id, width, height, scene_revision, content_revision,
+                "", "not-a-device-lane:" + requested)
+        if width <= 0 or height <= 0:
+            return _gui_declined_device_frame(
+                window_id, width, height, scene_revision, content_revision,
+                "", "empty-target")
+        val unavailable = self._acquire_device_engine(window_id, width, height)
+        if unavailable != "":
+            return _gui_declined_device_frame(
+                window_id, width, height, scene_revision, content_revision,
+                "", unavailable)
+        val index = self._index(window_id)
+        var target = self.engines[index]
+        val composition = session.submit_widget_draw_ir(width, height, target.backend_name())
+        target.clear(gui_content_frame_clear_color())
+        val owned = engine2d_draw_ir_adv_composition_owner_device_resident_with_images(
+            target, composition, images)
+        target = owned.engine
+        val rendered = owned.result
+        var reason = _gui_gpu_lane_failure_reason(target, rendered, false)
+        if reason == "" and rendered.fallback_required:
+            reason = if rendered.fallback_reason != "": rendered.fallback_reason else: "render-incomplete"
+        if reason == "" and rendered.skipped_command_count != rendered.occluded_command_count:
+            reason = "render-incomplete"
+        if reason == "" and not target.finalize_compute_frame_no_readback():
+            reason = "device-finalize-failed"
+        var frame_index: i64 = 0
+        var backend_handle: i64 = 0
+        var device_identity: i64 = 0
+        if reason == "":
+            if val Some(receipt) = target.latest_vulkan_frame_receipt():
+                if (receipt.present_mode != "device-retained" or not receipt.no_readback or
+                    receipt.readback_bytes != 0 or not receipt.completion_known or
+                    receipt.cpu_fallback_used or receipt.backend_handle <= 0 or
+                    receipt.device_identity <= 0):
+                    reason = "device-receipt-unproven"
+                else:
+                    frame_index = receipt.frame_index
+                    backend_handle = receipt.backend_handle
+                    device_identity = receipt.device_identity
+            else:
+                reason = "device-receipt-missing"
+        val resolved = target.backend_name()
+        self.engines[index] = target
+        if reason != "":
+            self._drop_at(index)
+            return _gui_declined_device_frame(
+                window_id, width, height, scene_revision, content_revision,
+                resolved, reason)
+        GuiContentDeviceFrame(
+            window_id: window_id, width: width, height: height,
+            scene_revision: scene_revision, content_revision: content_revision,
+            resolved_backend: resolved,
+            provenance: GUI_CONTENT_DEVICE_RESIDENT,
+            frame_index: frame_index, backend_handle: backend_handle,
+            device_identity: device_identity, decline_reason: "")
+
+    me _device_frame_decline(frame: GuiContentDeviceFrame) -> text:
+        """Empty text when `frame` is still the live frame of its retained engine."""
+        if frame.decline_reason != "" or frame.provenance != GUI_CONTENT_DEVICE_RESIDENT:
+            return "frame-not-device-resident"
+        val index = self._index(frame.window_id)
+        if index < 0:
+            return "producer-engine-released"
+        if self.widths[index] != frame.width or self.heights[index] != frame.height:
+            return "stale-frame-size"
+        var producer = self.engines[index]
+        if val Some(receipt) = producer.latest_vulkan_frame_receipt():
+            if (receipt.frame_index != frame.frame_index or
+                receipt.backend_handle != frame.backend_handle or
+                receipt.device_identity != frame.device_identity or
+                receipt.present_mode != "device-retained"):
+                return "stale-frame"
+            return ""
+        "producer-receipt-missing"
+
+    # reason: raw device identity of the consumer engine, as carried by VulkanFrameReceipt.
+    # @allow(primitive_api)
+    me device_frame_layer(frame: GuiContentDeviceFrame, consumer_device_identity: i64) -> Engine2D?:
+        """The retained engine holding `frame`, for a consumer that composites
+        it on the device (`engine2d_resolved_draw_ir_device_image`).
+
+        None unless the frame is still its window's live frame and the
+        consumer is on the frame's device; the caller then renders the
+        window with `render_selected`."""
+        if consumer_device_identity <= 0 or consumer_device_identity != frame.device_identity:
+            return None
+        if self._device_frame_decline(frame) != "":
+            return None
+        Some(self.engines[self._index(frame.window_id)])
+
+val GUI_CONTENT_DEVICE_BACKEND: text = "vulkan"
+val GUI_CONTENT_DEVICE_RESIDENT: text = "device_resident"
+
+# reason: mirrors GuiContentFrameReceipt: pixel extent, revision counters and raw device handles of a pixel-free frame.
+# @allow(primitive_api)
+pub struct GuiContentDeviceFrame:
+    """A GUI content frame left on its retained engine's device: no pixels.
+
+    Produced by `GuiContentEngineCache.render_device_resident`, consumed by
+    the compositor's Draw IR executor (`device_frame_layer`) inside the same
+    compositor frame."""
+    window_id: text
+    width: i32
+    height: i32
+    scene_revision: i64
+    content_revision: i64
+    resolved_backend: text
+    # GUI_CONTENT_DEVICE_RESIDENT, or "not_rendered" for a decline. Never
+    # "device_readback": nothing was copied to the host.
+    provenance: text
+    # Producer receipt identity; a later frame on the engine makes this stale.
+    frame_index: i64
+    backend_handle: i64
+    device_identity: i64
+    # "" when device resident; otherwise why the caller uses the pixel path.
+    decline_reason: text
+
+# reason: mirrors GuiContentDeviceFrame construction for a declined hop.
+# @allow(primitive_api)
+fn _gui_declined_device_frame(
+    window_id: text, width: i32, height: i32, scene_revision: i64,
+    content_revision: i64, resolved: text, reason: text
+) -> GuiContentDeviceFrame:
+    GuiContentDeviceFrame(
+        window_id: window_id, width: width, height: height,
+        scene_revision: scene_revision, content_revision: content_revision,
+        resolved_backend: resolved,
+        provenance: "not_rendered", frame_index: 0, backend_handle: 0,
+        device_identity: 0, decline_reason: reason)
+
 # reason: mirrors HostedWindow.id raw i64 handle and readback provenance counters for pixel-free GUI content receipts.
 # @allow(primitive_api)
 pub struct GuiContentFrameReceipt:
@@ -831,6 +1017,67 @@ pub fn gui_content_frame_receipt(window_id: i64, selected_backend: text,
         frame_checksum: rendered.frame.checksum,
         fallback_reason: rendered.fallback_reason,
         gpu_fallback_reason: rendered.gpu_fallback_reason)
+
+# reason: stands where WmContentFrame.checksum (u64) stands for a pixel frame.
+# @allow(primitive_api)
+pub fn gui_content_device_frame_token(frame: GuiContentDeviceFrame) -> u64:
+    """Non-zero identity of one device-resident frame: stands where a pixel
+    frame carries its checksum (`WmContentFrame.checksum`, image URI, cache
+    keys). A new frame on the engine has a new frame index, so a new token.
+    0 for a declined frame."""
+    if frame.decline_reason != "" or frame.provenance != GUI_CONTENT_DEVICE_RESIDENT:
+        return 0u64
+    val mixed = (frame.device_identity.to_u64() * 1099511628211u64) ^ (
+        frame.backend_handle.to_u64() * 6364136223846793005u64) ^ (
+        frame.frame_index.to_u64() * 1442695040888963407u64)
+    mixed | 1u64
+
+# reason: mirrors gui_session_content_frame_on_backend: pixel extent and scene/content revision counters.
+# @allow(primitive_api)
+pub fn gui_content_cpu_frame_after_device_failure(
+    session: UISession, window_id: text, width: i32, height: i32,
+    scene_revision: i64, content_revision: i64, backend: text, reason: text
+) -> GuiContentBackendFrame:
+    """The CPU frame for a window whose device-resident render failed, with
+    `gpu_fallback_reason` naming the failure: the same visible fallback
+    `render_selected` gives a GPU frame that fails."""
+    val cpu = gui_session_content_frame_on_backend(
+        session, window_id, "", 0, 0, width, height,
+        scene_revision, content_revision, [], "cpu")
+    GuiContentBackendFrame(
+        frame: cpu.frame, requested_backend: backend,
+        resolved_backend: cpu.resolved_backend, readback: cpu.readback,
+        font_identity: cpu.font_identity,
+        fallback_reason: cpu.fallback_reason,
+        gpu_fallback_reason: backend + ": " + reason)
+
+pub fn gui_content_device_frame_none(window_id: text) -> GuiContentDeviceFrame:
+    """The frame of a hop that was not attempted."""
+    _gui_declined_device_frame(window_id, 0, 0, 0, 0, "", "not-requested")
+
+pub fn gui_content_device_wm_frame(frame: GuiContentDeviceFrame) -> WmContentFrame:
+    """The pixel-free WM content frame for a device-resident frame. A declined
+    frame yields the zero-checksum frame no consumer admits."""
+    wm_gui_content_frame_device_resident(
+        frame.window_id, frame.width, frame.height, frame.scene_revision,
+        frame.content_revision, _gui_renderer_theme(), frame.resolved_backend,
+        gui_content_device_frame_token(frame))
+
+# reason: mirrors gui_content_frame_receipt: HostedWindow.id raw i64 handle.
+# @allow(primitive_api)
+pub fn gui_content_device_frame_receipt(window_id: i64, selected_backend: text,
+                                        frame: GuiContentDeviceFrame) -> GuiContentFrameReceipt:
+    """Receipt of a frame handed over on the device: no pixels were read."""
+    GuiContentFrameReceipt(
+        window_id: window_id, selected_backend: selected_backend,
+        resolved_backend: frame.resolved_backend,
+        readback_source: frame.provenance,
+        backend_handle: frame.backend_handle,
+        device_identity: frame.device_identity,
+        pixel_count: 0,
+        frame_checksum: gui_content_device_frame_token(frame),
+        fallback_reason: frame.decline_reason,
+        gpu_fallback_reason: "")
 
 fn gui_session_content_frame(
     session: UISession,

@@ -3199,17 +3199,6 @@ pub(super) fn expr_children<'e>(e: &'e HirExpr, out: &mut Vec<&'e HirExpr>) {
     }
 }
 
-/// Site-J free-on-exit gate: `true` unless every mention of parameter `p` is
-/// the root of a pure `FieldAccess` chain. A bare mention (returned, bound,
-/// passed, stored, method receiver, array element), a lambda capture, any
-/// mention inside a deferred body (lambda, generator, future, actor) or any
-/// suspension point (`yield` / `await`) means the entry copy's outer block may
-/// outlive the frame, so it must not be freed. Field reads only hand out
-/// inner words (text, arrays, nested blocks), never the outer block.
-pub(super) fn struct_param_copy_escapes(body: &[HirStmt], p: usize) -> bool {
-    local_escapes_except(body, p, &EscapeExempt::default())
-}
-
 /// Mentions [`local_escapes_except`] does not count as escapes: listed
 /// expression nodes (a callee's own result leaves) and the one `Let` that
 /// binds the local (`returned_struct_free`).
@@ -3219,9 +3208,15 @@ pub(super) struct EscapeExempt {
     pub let_stmt: Option<*const HirStmt>,
 }
 
-/// [`struct_param_copy_escapes`] for any local, with `ex` exempted. Any
-/// other `Let`, `for` binding or `LetIn` of the local is an escape, so with
-/// `ex.let_stmt` set the local is bound exactly once.
+/// Free-on-exit / release gate: `true` unless every mention of local `p` is
+/// the root of a pure `FieldAccess` chain or listed in `ex`. A bare mention
+/// (returned, bound, passed, stored, method receiver, array element), a
+/// lambda capture, any mention inside a deferred body (lambda, generator,
+/// future, actor) or any suspension point (`yield` / `await`) means the outer
+/// block may outlive the frame, so it must not be freed. Field reads only
+/// hand out inner words (text, arrays, nested blocks), never the outer block.
+/// Any other `Let`, `for` binding or `LetIn` of the local is an escape, so
+/// with `ex.let_stmt` set the local is bound exactly once.
 pub(super) fn local_escapes_except(body: &[HirStmt], p: usize, ex: &EscapeExempt) -> bool {
     body.iter().any(|s| stmt_param_escapes(s, p, ex))
 }

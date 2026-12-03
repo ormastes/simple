@@ -107,7 +107,12 @@ exit 0, no error. Case 1 is kept here for that reason.
 ## Side observation (interpreter, not part of this bug)
 
 The mainless form of repro 4 on the interpreter printed `start` twice and
-exited 101 instead of 1. Not investigated.
+exited 101 instead of 1. Investigated and fixed 2026-12-03:
+`mainless_failed_assert_runs_twice_exit_101_2026-12-03.md` (module-level
+`assert` raised a Rust panic; the JIT lane's panic arm re-ran the already
+started program on the interpreter). That record also names one place this
+bug's fix must keep in mind: an `Err` from `em.execute("main")` is still
+treated as "nothing ran" and falls back.
 
 ## Expected
 

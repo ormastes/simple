@@ -22,6 +22,7 @@ from verify_offline_stream_install import long_path
 PACKAGE = "@fixture/phase4-preview"
 TARGET = "x86_64-pc-windows-msvc"
 LINUX_TARGET = "x86_64-unknown-linux-gnu"
+MACOS_TARGET = "aarch64-apple-darwin"
 EXPECTED_MEMBERS = {"bin/simple.exe", "share/simple/LICENSE", "share/simple/THIRD_PARTY_NOTICES.md",
                     "metadata/package.sdn", "metadata/integrity.sdn"}
 
@@ -134,7 +135,26 @@ def verify_installed_closure(installed_compiler, inventory, executable="bin/simp
         assert stat.S_IMODE(installed_compiler.stat().st_mode) == 0o755
 
 
+def native_header_matches(target, header):
+    if target == LINUX_TARGET:
+        return len(header) >= 20 and header[:6] == b"\x7fELF\x02\x01" and header[18:20] == b"\x3e\x00"
+    if target == MACOS_TARGET:
+        # Thin little-endian MH_MAGIC_64, CPU_TYPE_ARM64, MH_EXECUTE.
+        return (len(header) == 32 and header[:4] == b"\xcf\xfa\xed\xfe"
+                and header[4:8] == b"\x0c\x00\x00\x01"
+                and header[12:16] == b"\x02\x00\x00\x00")
+    return False
+
+
 def closure_selfcheck():
+    arm64_header = (b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01" + bytes(4)
+                    + b"\x02\x00\x00\x00" + bytes(16))
+    assert native_header_matches(MACOS_TARGET, arm64_header)
+    assert not native_header_matches(MACOS_TARGET, arm64_header[:20])
+    assert not native_header_matches(MACOS_TARGET, b"\xca\xfe\xba\xbe" + arm64_header[4:])
+    assert not native_header_matches(MACOS_TARGET, arm64_header[:4] + b"\x07\x00\x00\x01" + arm64_header[8:])
+    assert not native_header_matches(MACOS_TARGET, arm64_header[:12] + b"\x06\x00\x00\x00" + arm64_header[16:])
+    assert not native_header_matches(LINUX_TARGET, arm64_header)
     with tempfile.TemporaryDirectory(prefix="pkg-closure-oracle-") as temporary:
         root = Path(temporary)
         archive = root / "fixture.tar.gz"
@@ -255,7 +275,7 @@ def main():
     parser.add_argument("--legacy-bootstrap-archive", type=Path)
     parser.add_argument("--temp-parent", type=Path)
     parser.add_argument("--strict-closure", action="store_true")
-    parser.add_argument("--target", choices=(TARGET, LINUX_TARGET), default=TARGET)
+    parser.add_argument("--target", choices=(TARGET, LINUX_TARGET, MACOS_TARGET), default=TARGET)
     parser.add_argument("--expected-client-sha256")
     parser.add_argument("--expected-legacy-sha256")
     parser.add_argument("--toolchain-version", type=Path)
@@ -275,17 +295,22 @@ def main():
             parser.error("Linux closure requires strict x86-64 native Linux")
         if not (os.confstr("CS_GNU_LIBC_VERSION") or "").startswith("glibc "):
             parser.error("Linux closure requires GNU libc")
+    elif args.target == MACOS_TARGET:
+        if args.toolchain_version is None or not args.strict_closure:
+            parser.error("macOS native closure requires strict closure and the explicit approved toolchain manifest")
+        if sys.platform != "darwin" or platform.machine() != "arm64":
+            parser.error("macOS closure requires native Apple Silicon arm64 (not Rosetta)")
     elif os.name != "nt":
         parser.error("This fixture runs an exact Windows/MSVC compiler payload")
-    executable = "bin/simple" if args.target == LINUX_TARGET else "bin/simple.exe"
-    if args.target == LINUX_TARGET:
+    executable = "bin/simple.exe" if args.target == TARGET else "bin/simple"
+    if args.target != TARGET:
         for native in (args.client, args.compiler):
             if native.is_symlink() or not native.is_file():
-                parser.error("Linux native inputs must be regular files, not symlinks")
+                parser.error("Native inputs must be regular files, not symlinks")
             with native.open("rb") as stream:
-                header = stream.read(20)
-            if len(header) != 20 or header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
-                parser.error("Linux native inputs must be x86-64 little-endian ELF64 binaries")
+                header = stream.read(32)
+            if not native_header_matches(args.target, header):
+                parser.error("Native inputs must match the selected thin executable architecture")
     client = args.client.resolve(strict=True)
     compiler = args.compiler.resolve(strict=True)
     if not 16 * 1024 * 1024 < compiler.stat().st_size < 128 * 1024 * 1024:
@@ -344,7 +369,7 @@ def main():
     env = dict(os.environ, SIMPLE_USER_STORAGE_ROOT=str(store),
                SIMPLE_WORKTREE_STORAGE_ROOT=str(worktree))
     env.pop("SIMPLE_LIB", None)
-    if args.target == LINUX_TARGET:
+    if args.target != TARGET:
         home = root / "home"
         home.mkdir()
         env = {"PATH": os.environ["PATH"], "HOME": str(home), "LANG": "C",
@@ -394,6 +419,8 @@ def main():
     assert file_digest(installed_compiler) == args.expected_sha256
     if args.strict_closure:
         verify_installed_closure(installed_compiler, inventory, executable)
+    if args.target == MACOS_TARGET:
+        run("codesign", ["/usr/bin/codesign", "--verify", "--strict", installed_compiler])
     assert run("version", [installed_compiler, "--version"]).strip() == f"Simple v{args.version}".encode()
 
     project = root / "project"
@@ -408,8 +435,10 @@ def main():
     if args.strict_closure:
         assert b"PACKAGED_COMPILER_HELLO" in hello.splitlines()
         print(f"PASS exact installed compiler closure payload={args.expected_sha256} members=5")
-        if args.target == LINUX_TARGET:
+        if args.target != TARGET:
             print(f"PASS native target={args.target} installed mode=0755 payload={args.expected_sha256}")
+        if args.target == MACOS_TARGET:
+            print("PASS local installed Mach-O codesign verification")
     else:
         assert b"PACKAGED_COMPILER_HELLO" in hello
     print(f"PASS signed Phase 4 preview, archive={digest}, payload={args.expected_sha256}, {root}")

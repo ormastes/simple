@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 11 | 11 | 0 | 0 |
+| 14 | 14 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -339,6 +339,152 @@ match mixed:
 
 </details>
 
+#### proposes an exact successor catalog and makes a same-byte replay a no-op
+
+- Prepare admission against the independently pinned empty catalog
+   - Expected: first.base_catalog_sha256 equals `input.scope.existing_catalog_sha256`
+   - Expected: first.next_catalog.len() equals `1`
+   - Expected: first.next_catalog_sha256 == first.base_catalog_sha256 is false
+   - Expected: input.existing.len() equals `0`
+   - Expected: first.next_catalog_sha256 equals `expected`
+- Replay the exact proposal on the pinned successor without duplicating the release
+   - Expected: replay.prepared.disposition equals `PackageReleaseAdmissionDispositionV1.AlreadyAdmittedSameBytes`
+   - Expected: replay.next_catalog_sha256 equals `replay.base_catalog_sha256`
+   - Expected: replay.next_catalog.len() equals `1`
+   - Expected: replay.next_catalog[0].sidecar.sha256 equals `first.prepared.release_export.sidecar.sha256`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 25 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Prepare admission against the independently pinned empty catalog")
+var input = _must_input()
+val first = match plan_release_admission_transition_v1(input):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+expect(first.base_catalog_sha256).to_equal(input.scope.existing_catalog_sha256)
+expect(first.next_catalog.len()).to_equal(1)
+expect(first.next_catalog_sha256 == first.base_catalog_sha256).to_equal(false)
+expect(input.existing.len()).to_equal(0)
+val expected = match release_admission_catalog_sha256_v1([first.prepared.release_export]):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+expect(first.next_catalog_sha256).to_equal(expected)
+step("Replay the exact proposal on the pinned successor without duplicating the release")
+var scope = input.scope
+scope.existing_catalog_sha256 = first.next_catalog_sha256
+input.scope = scope
+input.existing = first.next_catalog
+val replay = match plan_release_admission_transition_v1(input):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+expect(replay.prepared.disposition).to_equal(PackageReleaseAdmissionDispositionV1.AlreadyAdmittedSameBytes)
+expect(replay.next_catalog_sha256).to_equal(replay.base_catalog_sha256)
+expect(replay.next_catalog.len()).to_equal(1)
+expect(replay.next_catalog[0].sidecar.sha256).to_equal(first.prepared.release_export.sidecar.sha256)
+```
+
+</details>
+
+#### rejects stale catalog base and retains all prior versions in a fresh transition
+
+- Prepare the first release, then simulate a concurrent version admission
+- Refuse to prepare a successor from an outdated scope
+- Refresh the protected base and retain the prior immutable release
+   - Expected: plan.next_catalog.len() equals `2`
+   - Expected: plan.next_catalog[0].sidecar.sha256 equals `first.sidecar.sha256`
+   - Expected: plan.next_catalog[1].sidecar.identity.version equals `1.1.0`
+   - Expected: plan.next_catalog_sha256 equals `reversed`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 26 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Prepare the first release, then simulate a concurrent version admission")
+val first = _must_prepare(_must_input()).release_export
+var next_input = match _fixture_input(ADMISSION_C, false, false, "1.1.0"):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+next_input.existing = [first]
+step("Refuse to prepare a successor from an outdated scope")
+match plan_release_admission_transition_v1(next_input):
+    case Ok(_): panic("Stale base must not produce a successor")
+    case Err(reason): expect(reason).to_equal("admission_catalog_base_mismatch")
+step("Refresh the protected base and retain the prior immutable release")
+var scope = next_input.scope
+scope.existing_catalog_sha256 = match release_admission_catalog_sha256_v1([first]):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+next_input.scope = scope
+val plan = match plan_release_admission_transition_v1(next_input):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+expect(plan.next_catalog.len()).to_equal(2)
+expect(plan.next_catalog[0].sidecar.sha256).to_equal(first.sidecar.sha256)
+expect(plan.next_catalog[1].sidecar.identity.version).to_equal("1.1.0")
+val reversed = match release_admission_catalog_sha256_v1([plan.next_catalog[1], plan.next_catalog[0]]):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+expect(plan.next_catalog_sha256).to_equal(reversed)
+```
+
+</details>
+
+#### feeds the exact proposed catalog to the existing unsigned snapshot exporter
+
+- Prepare a two-variant release and its successor catalog
+- Export unsigned metadata from that catalog without fabricating signatures
+   - Expected: object.bytes equals `plan.prepared.release_export.sidecar_bytes`
+   - Expected: sidecars equals `1`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 28 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Prepare a two-variant release and its successor catalog")
+val input = _must_input(true)
+val plan = match plan_release_admission_transition_v1(input):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+var snapshot_key: [u8] = []
+var shard_key: [u8] = []
+for index in 0..32:
+    snapshot_key.push(1u8)
+    shard_key.push(2u8)
+val previous_denial_digest = match package_bytes_sha256(text_to_bytes_linear("[]\n")):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+step("Export unsigned metadata from that catalog without fabricating signatures")
+val exported = match export_unsigned_package_snapshot(PackageSnapshotExportInput(registry: input.scope.registry,
+    generation: 2, previous_generation: 1, policy_revision: 2, previous_policy_revision: 1,
+    previous_denial_content_sha256: Some(previous_denial_digest), issued_unix_seconds: 1000,
+    expires_unix_seconds: 2000, now_unix_seconds: 1000, snapshot_public_key: snapshot_key,
+    release_shard_public_key: shard_key, releases: plan.next_catalog, denials: input.policy.denials)):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+var sidecars = 0
+for object in exported.objects:
+    if object.sha256 == plan.prepared.release_export.sidecar.sha256:
+        expect(object.bytes).to_equal(plan.prepared.release_export.sidecar_bytes)
+        sidecars = sidecars + 1
+expect(sidecars).to_equal(1)
+expect(exported.signing_requests.len()).to_be_greater_than(0)
+```
+
+</details>
+
 ## At a Glance
 
 | Field | Value |
@@ -346,7 +492,7 @@ match mixed:
 | Category | Application |
 | Status | Active |
 | Source | `test/01_unit/app/pkg/registry_release_admission_spec.spl` |
-| Updated | 2026-12-02 |
+| Updated | 2026-12-03 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Overview
@@ -358,8 +504,8 @@ Tests covering protected release admission evidence preparation.
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 11 |
-| Active scenarios | 11 |
+| Total scenarios | 14 |
+| Active scenarios | 14 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

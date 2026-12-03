@@ -15,7 +15,6 @@ use compiler.common.cache.darwin_runtime_provider_manifest.{
     darwin_runtime_artifact_error_v1,
     darwin_runtime_provider_manifest_content_identity_v1
 }
-use compiler.backend.linker.macho_inspect.{macho_parse_header, MH_OBJECT}
 use std.nogc_sync_mut.io_runtime.{file_read_bytes}
 use compiler.common.mir_target_context.{mir_target_context_normalize_arch}
 
@@ -71,17 +70,27 @@ fn darwin_macho_slice_error_v1(path: text, architecture: text) -> text:
     val error = darwin_runtime_artifact_error_v1(path, architecture)
     if error == "": "" else: "target-identity-error: " + error
 
+fn _darwin_macho_object_header_error_v1(bytes: [u8]) -> text:
+    if bytes.len() < 32:
+        return "target-identity-error: object-header-invalid: data too small for Mach-O header"
+    val is_le = bytes[0] == 0xcfu8 and bytes[1] == 0xfau8 and bytes[2] == 0xedu8 and bytes[3] == 0xfeu8
+    val is_be = bytes[0] == 0xfeu8 and bytes[1] == 0xedu8 and bytes[2] == 0xfau8 and bytes[3] == 0xcfu8
+    if not is_le and not is_be:
+        return "target-identity-error: object-header-invalid: not a Mach-O 64-bit file"
+    val filetype_ok = if is_le:
+        bytes[12] == 1u8 and bytes[13] == 0u8 and bytes[14] == 0u8 and bytes[15] == 0u8
+    else:
+        bytes[12] == 0u8 and bytes[13] == 0u8 and bytes[14] == 0u8 and bytes[15] == 1u8
+    if not filetype_ok:
+        return "target-identity-error: object-artifact-kind-mismatch"
+    ""
+
 # Object output is a target-specific relocatable artifact, not runtime linkage.
 # A matching CPU alone would also admit executable/archive bytes as an object.
 fn darwin_object_artifact_error_v1(path: text, architecture: text) -> text:
     val slice_error = darwin_macho_slice_error_v1(path, architecture)
     if slice_error != "": return slice_error
-    val header = match macho_parse_header(file_read_bytes(path)):
-        case Ok(value): value
-        case Err(reason): return "target-identity-error: object-header-invalid: " + reason
-    if header.filetype != MH_OBJECT:
-        return "target-identity-error: object-artifact-kind-mismatch"
-    ""
+    _darwin_macho_object_header_error_v1(file_read_bytes(path))
 
 # Archive output is an unlinked Mach-O static archive (`!<arch>\n`), not runtime linkage.
 fn darwin_archive_artifact_error_v1(path: text, architecture: text) -> text:

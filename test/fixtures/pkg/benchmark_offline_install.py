@@ -17,6 +17,7 @@ import tempfile
 import time
 
 import signed_registry as fixture
+import benchmark_process_work as process_work
 
 
 def file_digest(path):
@@ -36,6 +37,29 @@ def distribution(samples):
     median = str(twice // 2) + (".5" if twice % 2 else "")
     return {"samples_ns": samples, "median_ns_decimal": median,
             "p95_nearest_rank_ns": ordered[math.ceil(0.95 * len(ordered)) - 1]}
+
+
+def process_work_distribution(samples, unit):
+    if unit not in ("ns", "bytes", "operations"):
+        raise ValueError("unknown process observation unit")
+    if any(type(value) is not int for value in samples):
+        raise ValueError("process counters require exact integer observations")
+    timing_shape = distribution(samples)
+    return {"unit": unit, "samples": timing_shape["samples_ns"],
+            "median_decimal": timing_shape["median_ns_decimal"],
+            "p95_nearest_rank": timing_shape["p95_nearest_rank_ns"]}
+
+
+def summarize_process_work(rows):
+    units = {"cpu_kernel_ns": "ns", "cpu_user_ns": "ns",
+             "peak_working_set_bytes": "bytes", "io_read_operations": "operations",
+             "io_write_operations": "operations", "io_other_operations": "operations",
+             "io_read_transfer_bytes": "bytes", "io_write_transfer_bytes": "bytes",
+             "io_other_transfer_bytes": "bytes"}
+    if not rows or any(set(row) != set(units) for row in rows):
+        raise ValueError("missing or unexpected process work counters")
+    return {key: process_work_distribution([row[key] for row in rows], unit)
+            for key, unit in units.items()}
 
 
 def long_path(path):
@@ -211,6 +235,8 @@ def main():
                         help="aggregate install/version workload deadline, at most 900 seconds")
     parser.add_argument("--binary-source-commit", default="unspecified")
     parser.add_argument("--filesystem-description", default="unmeasured")
+    parser.add_argument("--observe-process-work", action="store_true",
+                        help="require exact Windows CPython child lifetime CPU, peak working set and OS I/O counters")
     parser.add_argument("--observe-stages", action="store_true",
                         help="require native monotonic planning/apply observations in addition to process timing")
     parser.add_argument("--self-check", action="store_true")
@@ -222,6 +248,14 @@ def main():
         assert fixture.sdn({"schema": "simple-package-benchmark/1", "counts": [1, 2]})
         check_observation_fixture()
         check_stage_fixture()
+        assert process_work_distribution([1, 2], "bytes") == {
+            "unit": "bytes", "samples": [1, 2], "median_decimal": "1.5", "p95_nearest_rank": 2}
+        try:
+            summarize_process_work([{}])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("missing process counters accepted")
         assert remaining_timeout(10_000_000_000, 20, 5_000_000_000) == 5
         assert remaining_timeout(10_000_000_000, 2, 5_000_000_000) == 2
         try:
@@ -230,8 +264,13 @@ def main():
             pass
         else:
             raise AssertionError("expired deadline accepted")
-        print("PASS statistics, SDN, archive inventory, committed-file observation stage observations and deadline smoke; no native benchmark executed")
+        print("PASS statistics, SDN, archive inventory, committed-file, stage, process-work record and deadline smoke; no native benchmark executed")
         return
+    if args.observe_process_work:
+        try:
+            process_work.require_provider()
+        except RuntimeError as error:
+            parser.error(str(error))
     if not args.binary or not args.archive or not args.target:
         parser.error("binary, archive and --target are required")
     if (not 3 <= args.trials <= 30 or not 1 <= args.timeout <= 3600 or
@@ -273,15 +312,21 @@ def main():
                    SIMPLE_WORKTREE_STORAGE_ROOT=str(root / (store.name + "-worktree")),
                    SIMPLE_CACHE=str(root / (store.name + "-cache")))
         started = time.perf_counter_ns()
-        child = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True,
-                               timeout=remaining_timeout(deadline_ns, args.timeout, started))
-        elapsed = time.perf_counter_ns() - started
+        timeout = remaining_timeout(deadline_ns, args.timeout, started)
+        work = None
+        if args.observe_process_work and expected is not None:
+            elapsed, child, work = process_work.run_observed(
+                command, cwd=root, env=env, timeout=timeout, started_ns=started)
+        else:
+            child = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True,
+                                   timeout=timeout)
+            elapsed = time.perf_counter_ns() - started
         (root / (label + ".log")).write_text(child.stdout + child.stderr, encoding="utf-8")
         if expected is not None:
             assert child.returncode == 0, (label, root, child.returncode)
             observation = require_install_result(child.stdout, expected, archive_sha, args.observe_stages)
-            return elapsed, observation
-        return elapsed, child
+            return elapsed, observation, work
+        return elapsed, child, work
 
     # Correctness is separate from the sample arrays. Successful command JSON
     # alone does not establish installed member bytes or unchanged activation.
@@ -306,7 +351,7 @@ def main():
         source.seek(0)
         source.write(bytes([original[0] ^ 1]))
     try:
-        _, corrupt = run("correctness-corrupt", root / "corrupt")
+        _, corrupt, _ = run("correctness-corrupt", root / "corrupt")
         refusal = (corrupt.stdout + corrupt.stderr).lower()
         assert corrupt.returncode != 0 and ("sha256" in refusal or "sha-256" in refusal), root
         assert not list(long_path(root / "corrupt").rglob("active.sdn")), root
@@ -315,10 +360,13 @@ def main():
             source.write(original)
 
     cold = []
+    cold_work = []
     cold_stages = {"planning_ns": [], "apply_ns": []}
     for trial in range(args.trials):
         store = root / f"fresh-{trial}"
-        elapsed, stages = run(f"cold-{trial}", store, "activated")
+        elapsed, stages, work = run(f"cold-{trial}", store, "activated")
+        if work is not None:
+            cold_work.append(work)
         if stages is not None:
             for key in cold_stages:
                 cold_stages[key].append(stages[key])
@@ -332,9 +380,12 @@ def main():
     verify_generation_inventory(warm_before, expected_inventory)
     warm_metadata = metadata_only(warm_before)
     warm = []
+    warm_work = []
     warm_stages = {"planning_ns": [], "apply_ns": []}
     for trial in range(args.trials):
-        elapsed, stages = run(f"warm-{trial}", warm_store, "already_active")
+        elapsed, stages, work = run(f"warm-{trial}", warm_store, "already_active")
+        if work is not None:
+            warm_work.append(work)
         if stages is not None:
             for key in warm_stages:
                 warm_stages[key].append(stages[key])
@@ -377,12 +428,19 @@ def main():
                   "committed_files_including_pointer_and_receipt": len(warm_before),
                   "unchanged_paths_size_mtime_and_reported_file_identity": True,
                   "unchanged_final_committed_file_sha256": True},
-              "work_counters": "not instrumented; no transfer/decode/build/RSS claims"}
+              "work_counters": "package-internal operations not instrumented; no transfer/decode/build counts"}
     if args.observe_stages:
         report["native_stage_observations"] = {
             "scope": "planning after argument parsing through metadata/graph/lock preparation; apply through returned activation outcome",
             "fresh_store": {key: distribution(values) for key, values in cold_stages.items()},
             "already_active": {key: distribution(values) for key, values in warm_stages.items()}}
+    if args.observe_process_work:
+        assert len(cold_work) == args.trials and len(warm_work) == args.trials
+        report["observed_process_work"] = {
+            "provider": "Windows CPython retained direct-child process handle",
+            "scope": "direct child lifetime, including non-package I/O, excluding descendants; kernel peak working set, not sampled RSS",
+            "fresh_store": summarize_process_work(cold_work),
+            "already_active": summarize_process_work(warm_work)}
     report_path = root / "benchmark.sdn"
     report_path.write_text(fixture.sdn(report) + "\n", encoding="utf-8")
     print(report_path)

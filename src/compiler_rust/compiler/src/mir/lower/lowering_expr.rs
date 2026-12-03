@@ -192,10 +192,17 @@ impl<'a> MirLowerer<'a> {
         let pending = !self.fresh_obj_pending.is_empty() && self.fresh_obj_pending.contains(&key);
         // Todo 611: an unbound class temporary whose consumer may free it.
         let temp = !self.temp_object_releases.sources.is_empty() && self.temp_object_releases.sources.contains(&key);
-        if !pending && !temp {
+        // A fresh struct call passed by value to a copying parameter
+        // (`StructReturnReleases::arg_temp_sources`).
+        let arg_temp = !self.struct_return_releases.arg_temp_sources.is_empty()
+            && self.struct_return_releases.arg_temp_sources.contains(&key);
+        if !pending && !temp && !arg_temp {
             return self.lower_expr_kind(expr);
         }
         let reg = self.lower_expr_kind(expr)?;
+        if arg_temp {
+            self.record_struct_arg_temp(expr, reg);
+        }
         if pending {
             self.confirm_fresh_object_source(expr, reg)?;
         }
@@ -239,6 +246,8 @@ impl<'a> MirLowerer<'a> {
                     let plain = self.last_plain_call.clone();
                     self.release_temp_objects(expr, reg, plain.as_ref())?;
                 }
+                self.release_struct_arg_temps(expr, reg)?;
+                self.confirm_param_copy_lends(expr, reg)?;
                 Ok(reg)
             }
             HirExprKind::BuiltinCall { name, args } => self.lower_builtin_call_expr(name, args, expr_ty),

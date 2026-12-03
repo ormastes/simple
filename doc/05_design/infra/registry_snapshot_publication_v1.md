@@ -151,3 +151,15 @@ client install planner; and covers replay, rollback, same-generation conflicts,
 policy-revision conflicts, signature/path corruption, changed documents and the
 unsupported fixed-signature route. These cases remain unrun in this lane; no
 competing native build or remote mutation was started.
+
+### Hosted serving-base preflight
+
+The shared approval/readback preflight refuses ambiguous doubled separators.
+Explicit local TLS fixture profiles remain usable without granting them live
+public qualification. It proves the selected HTTPS base
+can form both the public pointer and longest content-addressed signature route
+under the bounded HTTP target contract before any immutable write or request.
+The syntactic check does not attest that the origin actually serves the
+approved root: operator-provisioned approval and real TLS readback remain
+mandatory. Both readback entrypoints reject an invalid base even if role keys
+match. Offline tests cover refusal before the signed-plan or transport path.

@@ -28,6 +28,7 @@ to inspect an existing archive without installing it.
 use std.spec.*
 use std.spec.step
 use app.pkg.install.{do_install}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
 use app.pkg.register.{register_local_submission}
 use app.pkg.manifest.{Dependency}
 use app.pkg.lock.{LockEntry}
@@ -139,9 +140,17 @@ describe "Package manager author and installation manual":
         expect(pack_status).to_equal(0)
         expect(packed + pack_errors).to_contain("sha256")
         expect(file_exists(output)).to_be(true)
+        val original_archive = match file_read_regular_no_follow_bounded_bytes(output, 3145728):
+            case Ok(value): value
+            case Err(message):
+                fail(message)
+                return
+        expect(original_archive.len()).to_be_greater_than(0)
         val (replace_output, replace_errors, replace_status) = process_run(binary, args)
         expect(replace_status).to_equal(1)
         expect(replace_output + replace_errors).to_contain("output already exists")
+        step("Read back the original archive to prove refusal did not replace its bytes")
+        expect(file_read_regular_no_follow_bounded_bytes(output, 3145728)).to_equal(Ok(original_archive))
         step("Inspect the new archive and read its payload inventory")
         val (inspection, _, inspect_status) = process_run(binary, ["pkg", "inspect", "--archive", output])
         expect(inspect_status).to_equal(0)
@@ -250,6 +259,8 @@ describe "Package manager author and installation manual":
         expect(repeated.request_id).to_equal(submission.request_id)
         expect(repeated.record_path).to_equal(submission.record_path)
         expect(repeated.reused).to_be(true)
+        step("Read the persisted registration again to verify retry did not change the record")
+        expect(read_file_text_result(repeated.record_path)).to_equal(Ok(bytes))
 
     # @manual: fold
     it "should replay the exact Git commit on cold and warm cache after the publisher branch moves":

@@ -11,6 +11,8 @@
 # - _build_request: build a BrowserRequest with cookie header attached
 
 use std.gc_async_mut.gpu.browser_engine.browser_renderer.{BrowserRenderer, BeRenderResult}
+use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
+use std.gc_async_mut.gpu.browser_engine.script.page_canvas_replay.{page_canvas_resources_from_snapshot}
 
 pub struct BrowserDomPresentationAttribute:
     route: DomNodeRoute
@@ -4615,7 +4617,7 @@ impl BrowserSession:
         val animation_time_ms = self.monotonic_time_ms - self.animation_start_time_ms
         var result = renderer.render_html_to_pixels_at_time_with_animations_with_images(
             html, animation_time_ms, self.css_animation_instances,
-            self.image_resources
+            self.render_image_resources(html, 1)
         )
         result.node_count = _browser_session_dom_node_count(self.current_dom)
         result
@@ -4680,15 +4682,31 @@ impl BrowserSession:
         var result = if active_scroll_id != "":
             renderer.render_html_to_pixels_at_time_with_animations_with_images_with_element_scroll(
                 html, animation_time_ms, self.css_animation_instances,
-                self.image_resources, active_scroll_id, active_scroll_top
+                self.render_image_resources(html, 1), active_scroll_id, active_scroll_top
             )
         else:
             renderer.render_html_to_pixels_at_time_with_animations_with_images(
                 html, animation_time_ms, self.css_animation_instances,
-                self.image_resources
+                self.render_image_resources(html, 1)
             )
         result.node_count = _browser_session_dom_node_count(self.current_dom)
         result
+
+    # Every <canvas> the shim recorded, in document order (page_canvas_replay.spl).
+    me page_canvas_snapshot_text() -> text:
+        match self.eval_script("typeof __simple_canvas_snapshot === 'function' ? __simple_canvas_snapshot() : ''"):
+            Ok(JsValue.String(t)): t
+            _: ""
+
+    # Image resources for a render of `html` at device scale k: the loaded
+    # images plus one per drawn <canvas>. Without "<canvas" no JS runs and the
+    # list is the loaded images alone, so canvas-free pages render as before.
+    # reason: html is the document text render() already holds; k is the device pixel ratio
+    # @allow(primitive_api)
+    me render_image_resources(html: text, k: i32) -> [SimpleOsHostGpuImageResource]:
+        if not html.contains("<canvas"):
+            return self.image_resources
+        self.image_resources + page_canvas_resources_from_snapshot(self.page_canvas_snapshot_text(), k)
 
     me render_html_document() -> text:
         val title = if self.current_title != "": self.current_title else: self.current_url
@@ -4950,7 +4968,11 @@ impl BrowserSession:
                 "typeof require + ':' + typeof process + ':' + typeof Buffer"
             ):
                 Ok(JsValue.String(value)):
-                    native_globals_diagnostic = "browser native globals: {value}"
+                    # A browser page has no Node globals; only a leaked one is
+                    # worth a warning. The healthy all-undefined result stays
+                    # silent so a clean scripted load reports zero warnings.
+                    if value != "undefined:undefined:undefined":
+                        native_globals_diagnostic = "browser native globals: {value}"
                 Ok(_):
                     state.close()
                     return Err("browser runtime initialization returned invalid result")
@@ -5324,7 +5346,8 @@ impl BrowserSession:
                         self._push_runtime_history_entry()
                     else if navigation_mode == "pushState":
                         self._push_runtime_history_entry()
-                    else if (navigation_mode == "replaceState" and
+                    else if ((navigation_mode == "replaceState" or
+                        navigation_mode == "replace") and
                         self.current_index >= 0 and
                         self.current_index < self.history.len()):
                         val current_entry = self.history[self.current_index]

@@ -218,8 +218,10 @@ fn dropped_fresh_literal_inner_is_freed() {
 
 #[test]
 fn dropped_relay_inner_is_freed() {
-    // outer + the deep-copied inner (the entry copy is kept: relay returns the param bare).
-    assert_eq!(frees_in("drop_relay"), 2);
+    // outer + the deep-copied inner (the entry copy is kept: relay returns the param bare),
+    // plus `drop_relay`'s own entry copy of `m`, outer + inner
+    // (`struct_param_copy_exit_free.rs`).
+    assert_eq!(frees_in("drop_relay"), 4);
 }
 
 #[test]
@@ -275,14 +277,21 @@ fn inner_from_param_not_freed() {
 
 #[test]
 fn relay_inner_pushed_to_stash_not_freed() {
+    // The relay RESULT keeps its inner (outer only); the other 2 frees are
+    // the caller's own entry copy of `m`, which `relay_leak` never saw (it
+    // stashed the inner of ITS copy).
     let n = frees_in("drop_relay_leak");
-    assert!(n <= NEG_RELAY_ESCAPE, "relay inner read out must never be freed (got {n})");
+    assert_eq!(n, NEG_RELAY_ESCAPE + 2, "relay inner read out must never be freed (got {n})");
 }
 
 #[test]
 fn relay_inner_bound_then_stashed_not_freed() {
     let n = frees_in("drop_relay_reslot");
-    assert!(n <= NEG_RELAY_ESCAPE, "relay inner bound to a local and stashed must never be freed (got {n})");
+    assert_eq!(
+        n,
+        NEG_RELAY_ESCAPE + 2,
+        "relay inner bound to a local and stashed must never be freed (got {n})"
+    );
 }
 
 #[test]

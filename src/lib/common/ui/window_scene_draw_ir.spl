@@ -46,6 +46,7 @@ use common.ui.window_scene.{
     WM_CONTENT_ORIGIN_GUI,
     WM_CONTENT_ORIGIN_PIXEL_SURFACE,
     wm_content_frame_checksum,
+    wm_content_frame_device_resident_valid,
     wm_content_frame_web_provenance_valid,
     shared_wm_scene_chrome,
     shared_wm_scene_layout_key,
@@ -225,6 +226,33 @@ pub fn shared_wm_top_content_frame_index(frames: [WmContentFrame], scene_revisio
             matching_count = matching_count + 1
             val valid = scene_revision > 0 and _wm_content_frame_origin_valid(frame.origin_kind) and frame.scene_revision == scene_revision and frame.content_revision > 0 and frame.checksum > 0u64 and frame.checksum == wm_content_frame_checksum(frame.pixels) and frame.width == expected_width and frame.height == expected_height and frame.width > 0 and frame.height > 0 and frame.pixels.len().to_i64() == frame.width.to_i64() * frame.height.to_i64()
             if valid:
+                found = i
+        i = i + 1
+    if matching_count == 1:
+        return found
+    -1
+
+# reason: mirrors shared_wm_top_content_frame_index: revision counter and pixel extent of the content rect.
+# @allow(primitive_api)
+pub fn shared_wm_top_device_content_frame_index(frames: [WmContentFrame], scene_revision: i64, window_id: text, expected_width: i32, expected_height: i32) -> i64:
+    """Index of `window_id`'s device-resident top frame, or -1.
+
+    The pixel-free twin of `shared_wm_top_content_frame_index`: the same
+    uniqueness, revision and size rules, with
+    `wm_content_frame_device_resident_valid` in place of the pixel and
+    checksum checks. `scene_revision` 0 accepts any positive frame revision,
+    as the composition builder does for pixel frames. Only a caller that
+    composites on the producer's device may use it."""
+    var found: i64 = -1
+    var matching_count = 0
+    var i = 0
+    while i < frames.len():
+        val frame = frames[i]
+        if frame.window_id == window_id and frame.parent_window_id == "":
+            matching_count = matching_count + 1
+            val revision_valid = if scene_revision > 0: frame.scene_revision == scene_revision else: frame.scene_revision > 0
+            if (revision_valid and wm_content_frame_device_resident_valid(frame) and
+                frame.width == expected_width and frame.height == expected_height):
                 found = i
         i = i + 1
     if matching_count == 1:
@@ -826,7 +854,18 @@ pub fn shared_wm_scene_draw_ir_composition_with_content_and_metrics(scene: Share
                         for child_batch in _wm_draw_ir_child_content_batches_recursive(content_frames, window.window_id, content.x, content.y, content, frame.scene_revision, backend_target, 1):
                             batches.push(child_batch)
                     else:
-                        batches.push(_wm_draw_ir_invalid_top_content_frame_batch(window, content, backend_target))
+                        # A frame left on its producer's device has no pixels
+                        # for the check above; the image command names it and
+                        # only a same-device executor can resolve that name.
+                        val device_index = shared_wm_top_device_content_frame_index(
+                            content_frames, 0, window.window_id, content.width, content.height)
+                        if device_index >= 0:
+                            val device_frame = content_frames[device_index]
+                            batches.push(_wm_draw_ir_top_content_frame_batch(window, device_frame, content, backend_target))
+                            for child_batch in _wm_draw_ir_child_content_batches_recursive(content_frames, window.window_id, content.x, content.y, content, device_frame.scene_revision, backend_target, 1):
+                                batches.push(child_batch)
+                        else:
+                            batches.push(_wm_draw_ir_invalid_top_content_frame_batch(window, content, backend_target))
     draw_ir_composition(WM_DRAW_IR_COMPOSITION_ID, shared_wm_scene_layout_key(scene), backend_target, batches)
 
 fn shared_wm_scene_draw_ir_composition_with_content(scene: SharedWmScene, taskbar: TaskbarModel, content_frames: [WmContentFrame], backend_target: text, dpi_scale_milli: i32, clock_label: text, right_icon_count: i32) -> DrawIrComposition:

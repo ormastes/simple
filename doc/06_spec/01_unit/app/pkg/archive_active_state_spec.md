@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 3 | 3 | 0 | 0 |
+| 4 | 4 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -24,7 +24,7 @@ An already-active result depends on an exact, current pointer witness. The fixtu
 | Design | doc/05_design/infra/simple_registry_package_distribution.md |
 | Research | N/A |
 | Source | `test/01_unit/app/pkg/archive_active_state_spec.spl` |
-| Updated | 2026-12-02 |
+| Updated | 2026-12-03 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Overview
@@ -142,6 +142,57 @@ expect(read_file_text_result(parent + "/active.sdn").unwrap()).to_equal(next)
 
 </details>
 
+#### reports both byte-verified graph generation roots without authorizing deletion
+
+- Create exact sibling slots containing independently bound root and dependency receipts
+- Verify exact physical member bytes and retain both graph payload roots
+   - Expected: proof.pointer_sha256 equals `activation_fixture_digest(pointer)`
+   - Expected: proof.packages equals `2`
+   - Expected: proof.proof.file_count equals `4`
+   - Expected: proof.retained_payload_roots equals `[parent + "/.simple-package-stage-fixture", dependency + "/.simple-package-st... (full value in folded executable source)`
+- Require refusal after modifying dependency bytes; leave both roots and pointer intact
+   - Expected: verify_active_registry_graph_bytes(parent, "fixture", "example").is_err() is true
+   - Expected: read_file_text_result(parent + "/active.sdn").unwrap() equals `pointer`
+   - Expected: read_file_text_result(parent + "/.simple-package-stage-fixture/metadata/package.sdn").unwrap() equals `fixture descriptor`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 26 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Create exact sibling slots containing independently bound root and dependency receipts")
+val store = host_path_canonical(activation_fixture_parent())
+val parent = store + "/" + "a".repeat(64)
+val dependency = store + "/" + "b".repeat(64)
+val root_node = activation_graph_fixture_node(parent, "example")
+val dep_node = activation_graph_fixture_node(dependency, "dependency")
+val graph = sdn_encode_canonical(SdnValue.Dict({"schema": SdnValue.String("simple-registry-graph-generation/1"),
+    "registry": SdnValue.String("fixture"), "root_package": SdnValue.String("example"),
+    "nodes": SdnValue.Array([root_node, dep_node]), "edges": SdnValue.Array([])}))
+val digest = activation_fixture_digest(graph)
+assert(file_write(parent + "/graph-" + digest + ".sdn", graph))
+val pointer = sdn_encode_canonical(SdnValue.Dict({"schema": SdnValue.String("simple-registry-graph-active/1"),
+    "registry": SdnValue.String("fixture"), "root_package": SdnValue.String("example"),
+    "receipt_sha256": SdnValue.String(digest)}))
+assert(file_write(parent + "/active.sdn", pointer))
+step("Verify exact physical member bytes and retain both graph payload roots")
+val proof = verify_active_registry_graph_bytes(parent, "fixture", "example").unwrap()
+expect(proof.pointer_sha256).to_equal(activation_fixture_digest(pointer))
+expect(proof.packages).to_equal(2)
+expect(proof.proof.file_count).to_equal(4)
+expect(proof.retained_payload_roots).to_equal([parent + "/.simple-package-stage-fixture", dependency + "/.simple-package-stage-fixture"])
+step("Require refusal after modifying dependency bytes; leave both roots and pointer intact")
+assert(file_write(dependency + "/.simple-package-stage-fixture/metadata/package.sdn", "changed descriptor"))
+expect(verify_active_registry_graph_bytes(parent, "fixture", "example").is_err()).to_equal(true)
+expect(read_file_text_result(parent + "/active.sdn").unwrap()).to_equal(pointer)
+expect(read_file_text_result(parent + "/.simple-package-stage-fixture/metadata/package.sdn").unwrap()).to_equal("fixture descriptor")
+```
+
+</details>
+
 ### active payload parent spelling on POSIX
 
 #### reads the literal backslash parent without following the slash-shaped sibling
@@ -180,8 +231,8 @@ expect(read_active_package_generation(separate, "fixture", "example").is_err()).
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 3 |
-| Active scenarios | 3 |
+| Total scenarios | 4 |
+| Active scenarios | 4 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

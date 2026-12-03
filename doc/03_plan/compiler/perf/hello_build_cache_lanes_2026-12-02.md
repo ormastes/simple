@@ -38,3 +38,5 @@ Direct compiler peak working set on Windows is queried using the retained child 
 The user-requested top-20 per-file profiling remains a separate diagnostic campaign using the existing native worker proof and ranking command (SIMPLE_COMPILER_PHASE_PROFILE=1, SIMPLE_FILE_WORKER_BATCH=1), never the normal direct Hello timing.
 
 Post-measurement canonical Stage 3/4 verification must pass before publishing timings or ratios. No measured lanes is unavailable (exit 2); peer-only verified controls remain explicitly partial.
+
+- [ ] Record an admitted Stage 3/4 run of the fresh-app target with immutable runtime objects and a maximum compile-and-link duration of 500 ms. Retain the raw per-build evidence.

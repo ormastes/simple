@@ -687,9 +687,9 @@ Template: `.spipe/spipe/doc/00_llm_process/template/feature_skill.md`
 `cuCtxCreate` returns `CUDA_ERROR_OUT_OF_MEMORY` (-2) when the NVIDIA kernel driver
 cannot allocate a graphics-context buffer (`NVRM ... kgrctxAllocMainCtxBuffer
 NV_ERR_NO_MEMORY` in `journalctl -k`). It tracks host memory fragmentation:
-check for 0 free order-9 blocks in `/proc/buddyinfo`. A plain C program fails
+check for 0 free order-9 and order-10 blocks in `/proc/buddyinfo` (columns 14 and 15 of zone Normal). A plain C program fails
 the same way, so it is not a seed or lib bug. `CudaSession.init` retries -2
-with backoff under a process-wide 10 s budget, and the probe reason names the
+every 50, 100, then 200 ms up to a 10 s wall ceiling (each attempt is an independent draw, so the ceiling goes to attempts, not sleep; 2026-12-03), and the probe reason names the
 CUresult, attempt count and backoff. Before calling a lane red, read the reason
 and `buddyinfo`. Do not switch to `cuDevicePrimaryCtxRetain`: it fails as
 often. Record: `doc/08_tracking/bug/cuda_context_create_transient_oom_2026-12-01.md`.
@@ -772,3 +772,36 @@ seed. Rules that follow:
 - Under device contention `vkCreateDevice` fails after 5 attempts (todo 801)
   and a spec with `SIMPLE_GPU_REQUIRED=1` then fails closed on its probe: a
   rerun is the remedy, not a code change.
+
+## On-device present hop for GUI content (2026-12-03)
+
+With a Vulkan `Engine2dCompositorBackend` (offscreen, CPU presenter),
+`HostCompositor.render_frame_engine2d` leaves each GUI window on its retained
+engine and the Draw IR executor composites the device layer: one readback per
+frame (the desktop) instead of one more per window (R8;
+`doc/03_plan/ui/gpu_offload/ondevice_present_path_2026-12-01.md`). Traps met
+while wiring it:
+
+- **Vulkan `present()` is a readback** (host-cache refresh) that
+  `vulkan_readback_count()` does not count. Assert a device-only hop with both
+  `vulkan_readback_count()` and `vulkan_host_mirror_refresh_count()`, against
+  a control host with `gui_content_device_hop_off` set.
+- The public composition owner entry always presents and reads back; the
+  producer uses
+  `engine2d_draw_ir_adv_composition_owner_device_resident_with_images`.
+- A device-resident `WmContentFrame` has no pixels and its `checksum` is a
+  frame token. Only `wm_content_frame_device_resident_valid` admits it; do not
+  relax `shared_wm_content_frame_for_window`, which also feeds pixel blits.
+- WM content batches are embeddings, so the image command runs on a pooled
+  offscreen engine, not the desktop engine. A device image is declared opaque
+  by its producer; a translucent producer must not use it (SRC_OVER would
+  differ from the pixel path's replace).
+- `read_pixels_with_source()` hands the host mirror to the caller, so the next
+  frame allocates a new one. Measure array capacity on a readback-free churn.
+- This compositor lane grows about 2.3 MB of array capacity and about 8.5 MB of
+  RSS per frame over its render calls, on the pixel hop and on the device hop
+  alike (capacity is recorded in
+  `doc/08_tracking/bug/host_compositor_draw_ir_frame_residue_2026-12-03.md`);
+  re-creating a content engine grows about 59 MB
+  (`doc/08_tracking/bug/gui_content_engine_recreate_array_capacity_growth_2026-12-03.md`).
+- The window swapchain executor is not switched over (todo row 518).

@@ -23,6 +23,10 @@ not establish executable qualification.
 """
 use std.spec.*
 use std.spec.step
+use app.pkg.registry_install_cli.{parse_registry_install_arguments, read_registry_install_preferences}
+use std.io_runtime.{cwd, dir_create_all}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_write_bytes, file_read_regular_no_follow_bounded_bytes}
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorPhase, PackageDescriptorVariant}
 use app.pkg.archive_host.{PackageArchiveHost}
 use app.pkg.archive_selection.{PackageArchiveCandidate, PackageReleaseArtifacts, PackageArchiveRequest, PackageArchiveSelection, select_package_archive}
@@ -426,3 +430,56 @@ describe "compatible graph lock preferences":
         val reason = graph_refusal(solve_registry_package_graph(graph_root_selection(root), root, [low, high],
             graph_host(), [graph_root_selection(low), graph_root_selection(high)]))
         expect(reason).to_contain("duplicate preferences")
+
+
+describe "explicit registry preference lock input":
+    it "separates soft prior choices from immutable replay and frozen switches":
+        step("construct absolute input and new output lock arguments")
+        val base = cwd()
+        val args = ["@test/root@1.0.0", "--registry=simple.official", "--registry-binding=" + base + "/binding.sdn", "--toolchain-version=" + base + "/version.sdn"]
+        val input = "--registry-preference-lock=" + base + "/previous.sdn"
+        val output = "--registry-lock=" + base + "/next.sdn"
+        expect(parse_registry_install_arguments(args + [input, output]).is_ok()).to_equal(true)
+        step("refuse frozen preferences, missing output, duplicate inputs and input/output alias")
+        expect(parse_registry_install_arguments(args + [input, output, "--frozen"]).is_err()).to_equal(true)
+        expect(parse_registry_install_arguments(args + [input]).is_err()).to_equal(true)
+        expect(parse_registry_install_arguments(args + [input, input, output]).is_err()).to_equal(true)
+        expect(parse_registry_install_arguments(args + [input, "--registry-lock=" + base + "/previous.sdn"]).is_err()).to_equal(true)
+        expect(parse_registry_install_arguments(args + ["--registry-preference-lock=relative.sdn", output]).is_err()).to_equal(true)
+        expect(parse_registry_install_arguments(args + [output, "--frozen"]).is_ok()).to_equal(true)
+
+    it "reads prior lock bytes and passes only compatible selections to the solver":
+        step("write the old graph lock into a private fixture directory")
+        val parent = cwd() + "/build/test-artifacts/pkg-preference-lock"
+        assert(dir_create_all(parent))
+        val directory = secure_temp_dir(parent, "case-").unwrap()
+        val previous = directory + "/previous.sdn"
+        val root = graph_root([graph_dependency("@test/a", "*")])
+        val old_release = graph_release("@test/a", "1.0.0")
+        val prior = graph_or_fail(solve_graph_fixture(root, [old_release]))
+        val bytes = encode_registry_graph_lock(prior, GRAPH_DIGEST).unwrap()
+        assert(file_write_bytes(previous, bytes))
+        val identity = prior.root.identity
+        val args = [identity.name + "@" + identity.version, "--registry=" + identity.registry, "--kind=" + identity.kind,
+            "--registry-binding=" + directory + "/binding.sdn", "--toolchain-version=" + directory + "/version.sdn",
+            "--registry-preference-lock=" + previous, "--registry-lock=" + directory + "/next.sdn"]
+        val options = parse_registry_install_arguments(args).unwrap()
+        step("decode exact matching inputs and solve against current candidate metadata")
+        val preferred = read_registry_install_preferences(options, GRAPH_DIGEST).unwrap()
+        val newer = graph_release("@test/a", "2.0.0")
+        val resolved = graph_or_fail(solve_registry_package_graph(graph_root_selection(root), root, [newer, old_release], graph_host(), preferred))
+        expect(graph_version(resolved, "@test/a")).to_equal("1.0.0")
+        val absent = graph_or_fail(solve_registry_package_graph(graph_root_selection(root), root, [newer], graph_host(), preferred))
+        expect(graph_version(absent, "@test/a")).to_equal("2.0.0")
+        step("reject mismatched inputs or malformed prior bytes without altering the old lock")
+        expect(read_registry_install_preferences(options, GRAPH_OTHER_DIGEST).is_err()).to_equal(true)
+        expect(file_read_regular_no_follow_bounded_bytes(previous, 1048576).unwrap()).to_equal(bytes)
+        assert(file_write_bytes(previous, text_to_bytes_linear("invalid")))
+        expect(read_registry_install_preferences(options, GRAPH_DIGEST).is_err()).to_equal(true)
+
+        step("refuse an existing output instead of replaying or replacing it")
+        val output = directory + "/next.sdn"
+        assert(file_write_bytes(previous, bytes))
+        assert(file_write_bytes(output, bytes))
+        expect(read_registry_install_preferences(options, GRAPH_DIGEST).is_err()).to_equal(true)
+        expect(file_read_regular_no_follow_bounded_bytes(output, 1048576).unwrap()).to_equal(bytes)

@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 29 | 29 | 0 | 0 |
+| 31 | 31 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -24,7 +24,7 @@ Evidence class: source-contract. These unit scenarios construct typed host and s
 | Design | doc/05_design/infra/simple_registry_package_distribution.md |
 | Research | N/A |
 | Source | `test/01_unit/app/pkg/registry_graph_resolver_spec.spl` |
-| Updated | 2026-12-02 |
+| Updated | 2026-12-03 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Overview
@@ -759,12 +759,111 @@ expect(reason).to_contain("duplicate preferences")
 
 </details>
 
+### explicit registry preference lock input
+
+#### separates soft prior choices from immutable replay and frozen switches
+
+- construct absolute input and new output lock arguments
+   - Expected: parse_registry_install_arguments(args + [input, output]).is_ok() is true
+- refuse frozen preferences, missing output, duplicate inputs and input/output alias
+   - Expected: parse_registry_install_arguments(args + [input, output, "--frozen"]).is_err() is true
+   - Expected: parse_registry_install_arguments(args + [input]).is_err() is true
+   - Expected: parse_registry_install_arguments(args + [input, input, output]).is_err() is true
+   - Expected: parse_registry_install_arguments(args + [input, "--registry-lock=" + base + "/previous.sdn"]).is_err() is true
+   - Expected: parse_registry_install_arguments(args + ["--registry-preference-lock=relative.sdn", output]).is_err() is true
+   - Expected: parse_registry_install_arguments(args + [output, "--frozen"]).is_ok() is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 13 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("construct absolute input and new output lock arguments")
+val base = cwd()
+val args = ["@test/root@1.0.0", "--registry=simple.official", "--registry-binding=" + base + "/binding.sdn", "--toolchain-version=" + base + "/version.sdn"]
+val input = "--registry-preference-lock=" + base + "/previous.sdn"
+val output = "--registry-lock=" + base + "/next.sdn"
+expect(parse_registry_install_arguments(args + [input, output]).is_ok()).to_equal(true)
+step("refuse frozen preferences, missing output, duplicate inputs and input/output alias")
+expect(parse_registry_install_arguments(args + [input, output, "--frozen"]).is_err()).to_equal(true)
+expect(parse_registry_install_arguments(args + [input]).is_err()).to_equal(true)
+expect(parse_registry_install_arguments(args + [input, input, output]).is_err()).to_equal(true)
+expect(parse_registry_install_arguments(args + [input, "--registry-lock=" + base + "/previous.sdn"]).is_err()).to_equal(true)
+expect(parse_registry_install_arguments(args + ["--registry-preference-lock=relative.sdn", output]).is_err()).to_equal(true)
+expect(parse_registry_install_arguments(args + [output, "--frozen"]).is_ok()).to_equal(true)
+```
+
+</details>
+
+#### reads prior lock bytes and passes only compatible selections to the solver
+
+- write the old graph lock into a private fixture directory
+- decode exact matching inputs and solve against current candidate metadata
+   - Expected: graph_version(resolved, "@test/a") equals `1.0.0`
+   - Expected: graph_version(absent, "@test/a") equals `2.0.0`
+- reject mismatched inputs or malformed prior bytes without altering the old lock
+   - Expected: read_registry_install_preferences(options, GRAPH_OTHER_DIGEST).is_err() is true
+   - Expected: file_read_regular_no_follow_bounded_bytes(previous, 1048576).unwrap() equals `bytes`
+   - Expected: read_registry_install_preferences(options, GRAPH_DIGEST).is_err() is true
+- refuse an existing output instead of replaying or replacing it
+   - Expected: read_registry_install_preferences(options, GRAPH_DIGEST).is_err() is true
+   - Expected: file_read_regular_no_follow_bounded_bytes(output, 1048576).unwrap() equals `bytes`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 34 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("write the old graph lock into a private fixture directory")
+val parent = cwd() + "/build/test-artifacts/pkg-preference-lock"
+assert(dir_create_all(parent))
+val directory = secure_temp_dir(parent, "case-").unwrap()
+val previous = directory + "/previous.sdn"
+val root = graph_root([graph_dependency("@test/a", "*")])
+val old_release = graph_release("@test/a", "1.0.0")
+val prior = graph_or_fail(solve_graph_fixture(root, [old_release]))
+val bytes = encode_registry_graph_lock(prior, GRAPH_DIGEST).unwrap()
+assert(file_write_bytes(previous, bytes))
+val identity = prior.root.identity
+val args = [identity.name + "@" + identity.version, "--registry=" + identity.registry, "--kind=" + identity.kind,
+    "--registry-binding=" + directory + "/binding.sdn", "--toolchain-version=" + directory + "/version.sdn",
+    "--registry-preference-lock=" + previous, "--registry-lock=" + directory + "/next.sdn"]
+val options = parse_registry_install_arguments(args).unwrap()
+step("decode exact matching inputs and solve against current candidate metadata")
+val preferred = read_registry_install_preferences(options, GRAPH_DIGEST).unwrap()
+val newer = graph_release("@test/a", "2.0.0")
+val resolved = graph_or_fail(solve_registry_package_graph(graph_root_selection(root), root, [newer, old_release], graph_host(), preferred))
+expect(graph_version(resolved, "@test/a")).to_equal("1.0.0")
+val absent = graph_or_fail(solve_registry_package_graph(graph_root_selection(root), root, [newer], graph_host(), preferred))
+expect(graph_version(absent, "@test/a")).to_equal("2.0.0")
+step("reject mismatched inputs or malformed prior bytes without altering the old lock")
+expect(read_registry_install_preferences(options, GRAPH_OTHER_DIGEST).is_err()).to_equal(true)
+expect(file_read_regular_no_follow_bounded_bytes(previous, 1048576).unwrap()).to_equal(bytes)
+assert(file_write_bytes(previous, text_to_bytes_linear("invalid")))
+expect(read_registry_install_preferences(options, GRAPH_DIGEST).is_err()).to_equal(true)
+
+step("refuse an existing output instead of replaying or replacing it")
+val output = directory + "/next.sdn"
+assert(file_write_bytes(previous, bytes))
+assert(file_write_bytes(output, bytes))
+expect(read_registry_install_preferences(options, GRAPH_DIGEST).is_err()).to_equal(true)
+expect(file_read_regular_no_follow_bounded_bytes(output, 1048576).unwrap()).to_equal(bytes)
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 29 |
-| Active scenarios | 29 |
+| Total scenarios | 31 |
+| Active scenarios | 31 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

@@ -1198,6 +1198,23 @@ pub fn native_build_peak_producer_key_v1(producer: text) -> text:
         return "unknown"
     sha256_text(producer).substring(0, 16)
 
+var _cached_peak_producer_identity: text = ""
+
+pub fn native_build_peak_producer_from_v1(scope_env: text, fallback_identity: text) -> text:
+    if scope_env != "":
+        return scope_env
+    if fallback_identity == "" or fallback_identity.starts_with("uncacheable-"):
+        return ""
+    fallback_identity
+
+fn native_build_peak_producer_v1() -> text:
+    val scope = env_get("SIMPLE_FRONTEND_CACHE_SCOPE") ?? ""
+    if scope != "":
+        return scope
+    if _cached_peak_producer_identity == "":
+        _cached_peak_producer_identity = native_build_frontend_identity()
+    native_build_peak_producer_from_v1("", _cached_peak_producer_identity)
+
 # Canonical path for a phase worker's persisted `.peak_kib` record under
 # `parent_dir`. Avoids introducing `//` when `parent_dir` is a root separator.
 pub fn native_build_peak_record_path_v1(parent_dir: text, label: text, producer: text) -> text:
@@ -1275,13 +1292,17 @@ pub fn native_build_recorded_worker_peaks_for_root_v1(root: text, producer: text
 # run never inflates HIR or unit file-worker estimates.
 fn native_build_recorded_worker_peaks_v1(args: [text]) -> [i64]:
     val (root, _sel) = shard_ledger_root_v1(args)
-    val producer = env_get("SIMPLE_FRONTEND_CACHE_SCOPE") ?? ""
+    val producer = native_build_peak_producer_v1()
+    if producer == "":
+        return []
     val labels = if native_build_unit_pool_selected_v1(): ["file-worker"] else: ["hir-shard", "file-worker"]
     native_build_recorded_worker_peaks_for_labels_v1(root, producer, labels)
 
 fn native_build_recorded_mir_worker_peaks_v1(args: [text]) -> [i64]:
     val (root, _sel) = shard_ledger_root_v1(args)
-    val producer = env_get("SIMPLE_FRONTEND_CACHE_SCOPE") ?? ""
+    val producer = native_build_peak_producer_v1()
+    if producer == "":
+        return []
     val labels = if native_build_unit_pool_selected_v1(): ["file-worker"] else: ["mir-shard"]
     native_build_recorded_worker_peaks_for_labels_v1(root, producer, labels)
 
@@ -1471,13 +1492,13 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
     # Keyed on producer identity (the published frontend cache scope hashes
     # the compiler binary): a redeployed compiler, whose footprint may differ
     # (BuildSession memory model), starts from static + live observation.
-    val producer = env_get("SIMPLE_FRONTEND_CACHE_SCOPE") ?? ""
-    val peak_record = native_build_peak_record_path_v1(native_build_path_parent_v1(queue_dir), label, producer)
+    val producer = native_build_peak_producer_v1()
+    val peak_record = if producer == "": "" else: native_build_peak_record_path_v1(native_build_path_parent_v1(queue_dir), label, producer)
     val old_dataset_cap = native_build_env_saved_v1("SIMPLE_GLOBAL_DATASET_MAX_BYTES")
     val budget_knob = if label == "mir-shard": "SIMPLE_MIR_SHARD_WORKER_KB" else: "SIMPLE_HIR_SHARD_WORKER_KB"
     val static_kib = if label == "mir-shard": native_build_mir_worker_budget_kb_v1() else: native_build_hir_worker_budget_kb_v1()
     val override_kib = shard_mem_available_kb_from_field(env_get(budget_knob) ?? "")
-    val recorded_peak = native_build_peak_record_read_v1(peak_record)
+    val recorded_peak = if producer == "": 0 else: native_build_peak_record_read_v1(peak_record)
     var observed_peak_kib: i64 = 0
     var persisted_peak_kib: i64 = recorded_peak
     # Commit is measured from the registered host headroom probe only (works
@@ -1565,7 +1586,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                     0
                 if sample_peak_kib > observed_peak_kib:
                     observed_peak_kib = sample_peak_kib
-                    if observed_peak_kib > persisted_peak_kib:
+                    if producer != "" and observed_peak_kib > persisted_peak_kib:
                         if native_build_peak_record_write_v1(peak_record, observed_peak_kib):
                             persisted_peak_kib = observed_peak_kib
                 probe_at_ms = round_ms
@@ -1878,10 +1899,10 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         else:
             worker_hir_shared_exec_pin_retain_unstopped_v1(hir_shared_pins[0])
     if observed_peak_kib > 0:
-        var peak_written = observed_peak_kib <= persisted_peak_kib
+        var peak_written = producer == "" or observed_peak_kib <= persisted_peak_kib
         if not peak_written:
             peak_written = native_build_peak_record_write_v1(peak_record, observed_peak_kib)
-        if not peak_written:
+        if producer != "" and not peak_written:
             eprint "[{label}] WARNING: failed to persist worker peak record {peak_record} ({observed_peak_kib} kB)"
         print "[{label}] measured worker peak commit={observed_peak_kib} kB (static estimate {static_kib} kB, previous run {recorded_peak} kB)"
     val unfinished = if all_stopped: hir_shard_recovery_close_inventory(queue_dir, fail_fast) else: -1
