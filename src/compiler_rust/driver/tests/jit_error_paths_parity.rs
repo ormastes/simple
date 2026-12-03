@@ -365,3 +365,118 @@ fn typed_word_reads_in_bounds_are_unchanged() {
         "10\n30\n30\n10\n7\n-8\n4611686018427387904\n-4611686018427387905\n-4611686018427387905\n200\n3\n3\n4000000000\n4000000000\n9\n5\n",
     );
 }
+
+/// A typed word reader handed a value that is not an array (through an
+/// untyped caller) must stop with an error and exit 1 on the JIT, never read
+/// the value's words as a length and a data pointer (SIGSEGV). The interpreter
+/// reports `cannot index value of type ..`; the JIT reports through its
+/// out-of-bounds reporter, so only the exit code and the output are compared.
+fn assert_not_an_array_stops(name: &str, program: &str, interpreter_message: Option<&str>) {
+    if let Some(message) = interpreter_message {
+        let interp = run("interpret", name, program);
+        assert_eq!(interp.code, Some(1), "{name}: interpreter exit code; stderr: {}", interp.stderr);
+        assert_eq!(interp.stdout, "start\n", "{name}: interpreter stdout");
+        assert!(interp.stderr.contains(message), "{name}: interpreter stderr {:?}", interp.stderr);
+    }
+    let jit = run("jit", name, program);
+    assert_ran_on_jit(name, &jit);
+    assert_eq!(jit.code, Some(1), "{name}: JIT must exit 1, not crash; stderr: {:?}", jit.stderr);
+    assert_eq!(jit.stdout, "start\n", "{name}: JIT stdout");
+    assert!(jit.stderr.contains("error: semantic:"), "{name}: JIT stderr {:?}", jit.stderr);
+}
+
+#[test]
+fn typed_word_readers_stop_on_a_receiver_that_is_not_an_array() {
+    // (value, interpreter's type name; None where the interpreter indexes it)
+    let values: [(&str, &str, Option<&str>); 6] = [
+        ("big_u64", "18446744073709551615u64", Some("u64")),
+        ("wide_negative", "0 - 4611686018427387905", Some("i64")),
+        ("float", "0 - 2.5", Some("f64")),
+        ("text", "\"hello\"", None),
+        ("nil", "nil", Some("nil")),
+        ("int", "7", Some("i64")),
+    ];
+    for (label, value, type_name) in values {
+        for reader in ["r", "r32", "r64"] {
+            let name = format!("not_array_{label}_{reader}.spl");
+            let program = format!(
+                "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn at64(xs: [u64], k: i64) -> u64:\n    xs[k]\nfn atu(xs: [i64], k: u64) -> i64:\n    xs[k]\nfn r(data, k: i64) -> i64:\n    at(data, k)\nfn r32(data, k: i64) -> u32:\n    at32(data, k)\nfn r64(data, k: i64) -> u64:\n    at64(data, k)\nfn main():\n    val v = {value}\n    print \"start\"\n    print {reader}(v, 0)\n    print \"after\"\n"
+            );
+            let message = type_name.map(|t| format!("cannot index value of type {t}"));
+            assert_not_an_array_stops(&name, &program, message.as_deref());
+        }
+    }
+}
+
+#[test]
+fn typed_u32_read_below_negative_len_is_an_error() {
+    assert_error_parity(
+        "e_u32_neg.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn at64(xs: [u64], k: i64) -> u64:\n    xs[k]\nfn atu(xs: [i64], k: u64) -> i64:\n    xs[k]\nfn r(data, k: i64) -> i64:\n    at(data, k)\nfn r32(data, k: i64) -> u32:\n    at32(data, k)\nfn r64(data, k: i64) -> u64:\n    at64(data, k)\nfn main():\n    val xs: [u32] = [1u32, 2u32]\n    print \"start\"\n    print at32(xs, 0 - 3)\n    print \"after\"\n",
+        "array index out of bounds: index is -3 but length is 2",
+    );
+}
+
+#[test]
+fn typed_u64_read_at_len_is_an_error() {
+    assert_error_parity(
+        "e_u64.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn at64(xs: [u64], k: i64) -> u64:\n    xs[k]\nfn atu(xs: [i64], k: u64) -> i64:\n    xs[k]\nfn r(data, k: i64) -> i64:\n    at(data, k)\nfn r32(data, k: i64) -> u32:\n    at32(data, k)\nfn r64(data, k: i64) -> u64:\n    at64(data, k)\nfn main():\n    val xs: [u64] = [1u64, 2u64]\n    print \"start\"\n    print at64(xs, 2)\n    print \"after\"\n",
+        "array index out of bounds: index is 2 but length is 2",
+    );
+}
+
+#[test]
+fn typed_u64_read_below_negative_len_is_an_error() {
+    assert_error_parity(
+        "e_u64_neg.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn at64(xs: [u64], k: i64) -> u64:\n    xs[k]\nfn atu(xs: [i64], k: u64) -> i64:\n    xs[k]\nfn r(data, k: i64) -> i64:\n    at(data, k)\nfn r32(data, k: i64) -> u32:\n    at32(data, k)\nfn r64(data, k: i64) -> u64:\n    at64(data, k)\nfn main():\n    val xs: [u64] = [1u64, 2u64]\n    print \"start\"\n    print at64(xs, 0 - 3)\n    print \"after\"\n",
+        "array index out of bounds: index is -3 but length is 2",
+    );
+}
+
+#[test]
+fn typed_i64_read_with_unsigned_index_at_len_is_an_error() {
+    assert_error_parity(
+        "e_uidx.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn at64(xs: [u64], k: i64) -> u64:\n    xs[k]\nfn atu(xs: [i64], k: u64) -> i64:\n    xs[k]\nfn r(data, k: i64) -> i64:\n    at(data, k)\nfn r32(data, k: i64) -> u32:\n    at32(data, k)\nfn r64(data, k: i64) -> u64:\n    at64(data, k)\nfn main():\n    val xs: [i64] = [10, 20, 30]\n    val k: u64 = 3u64\n    print \"start\"\n    print atu(xs, k)\n    print \"after\"\n",
+        "array index out of bounds: index is 3 but length is 3",
+    );
+}
+
+#[test]
+fn typed_word_reads_with_unsigned_and_negative_indices_are_unchanged() {
+    assert_success_parity(
+        "ok_uidx.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn at64(xs: [u64], k: i64) -> u64:\n    xs[k]\nfn atu(xs: [i64], k: u64) -> i64:\n    xs[k]\nfn r(data, k: i64) -> i64:\n    at(data, k)\nfn r32(data, k: i64) -> u32:\n    at32(data, k)\nfn r64(data, k: i64) -> u64:\n    at64(data, k)\nfn main():\n    val xs: [i64] = [10, 20, 30]\n    val k: u64 = 2u64\n    print atu(xs, k)\n    val ws: [u32] = [5u32, 6u32]\n    print at32(ws, 0 - 2)\n    val qs: [u64] = [8u64, 9u64]\n    print at64(qs, 0 - 2)\n    print at64(qs, 1)\n",
+        "30\n5\n8\n9\n",
+    );
+}
+
+/// A native (AOT) build keeps its lane's convention: an out-of-range typed
+/// read, or a typed reader handed a value that is not an array, yields 0 and
+/// the program runs on. It must not read the value's words as an array
+/// header: before the receiver check, the wide-integer, float, nil and text
+/// receivers below crashed the native binary.
+#[test]
+fn native_typed_word_reads_yield_zero_out_of_range_and_on_non_arrays() {
+    let dir = tempdir().expect("tempdir");
+    let source = dir.path().join("native_oob.spl");
+    fs::write(&source, "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn at64(xs: [u64], k: i64) -> u64:\n    xs[k]\nfn r(data, k: i64) -> i64:\n    at(data, k)\nfn r32(data, k: i64) -> u32:\n    at32(data, k)\nfn r64(data, k: i64) -> u64:\n    at64(data, k)\nfn main():\n    val xs: [i64] = [10, 20, 30]\n    val ws: [u32] = [5u32, 6u32]\n    val qs: [u64] = [8u64, 9u64]\n    print at(xs, 2)\n    print at(xs, 0 - 3)\n    print at32(ws, 1)\n    print at64(qs, 0 - 2)\n    print at(xs, 3)\n    print at(xs, 0 - 4)\n    print at32(ws, 2)\n    print at32(ws, 0 - 3)\n    print at64(qs, 2)\n    print at64(qs, 0 - 3)\n    val big = 18446744073709551615u64\n    val wide = 0 - 4611686018427387905\n    val f = 0 - 2.5\n    print r(big, 0)\n    print r32(wide, 0)\n    print r64(f, 0)\n    print r(nil, 0)\n    print r32(nil, 0)\n    print r64(7, 0)\n    print r32(\"hello\", 0)\n    print \"end\"\n").expect("write source");
+    let binary = dir.path().join("native_oob");
+    Command::new(assert_cmd::cargo::cargo_bin!("simple"))
+        .current_dir(project_root())
+        .arg("compile")
+        .arg(&source)
+        .arg("--native")
+        .arg("-o")
+        .arg(&binary)
+        .assert()
+        .success();
+    let output = Command::new(&binary).output().expect("run native binary");
+    assert_eq!(output.status.code(), Some(0), "native exit code");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "30\n10\n6\n8\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\nend\n"
+    );
+}

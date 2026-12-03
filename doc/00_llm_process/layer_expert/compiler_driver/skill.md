@@ -384,8 +384,9 @@ age-based. Do not reintroduce `file_lock` in `src/app/compiler_entrypoint/`,
   two registers later). Found later: pinned to one core, layout alone moves this
   loop 12-14% on the pre-fix seed too, and the check costs about 1% on
   average (likely cause, unproven: 6-7 taken branches per read). The typed word readers now reach the word load
-  and the join by fallthrough (`brif_word_path`, `codegen/instr/calls.rs`):
-  -13%..-24% on those eight variants, record
+  and the join by fallthrough (`brif_word_slot`, `codegen/instr/calls.rs`),
+  after a header test that sends any receiver that is not an array to a cold
+  error path: -2%..-25% on those eight variants, record
   `doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md` item 1.
 - Measuring JIT loops on this host: pin to one X925 core (`taskset -c`, cores
   5-9 and 15-19; the others are A725), read user CPU, and judge a tight loop

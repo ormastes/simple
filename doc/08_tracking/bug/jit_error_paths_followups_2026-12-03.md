@@ -60,13 +60,20 @@ The parent record's numbers were unpinned wall time at load 12-28.
   the sandbox's and Rust's stack-overflow handler and be ported to FreeBSD and
   macOS.
 - (b) Merged check: taken. `normalized_index <u len` replaces
-  `0 <= i && i < len` (a length is never negative), and is the direct operand
-  of its branch.
-- (c) Reader layout: taken. Bounds branch, then the byte-packed flag branch
-  with a cold byte load, then the word load falls through; the word-packed
-  block of the `[i64]` reader is cold, so the tagged read falls through to the
-  join. Hoisting the length out of the loop was not done: the per-iteration
-  safepoint call sits between reads.
+  `0 <= i && i < len`, and is the direct operand of its branch. It is sound
+  only for a real array: a typed reader can be handed any value through an
+  untyped caller, and a boxed wide integer or float has a negative word where
+  an array has its length. So the reader first tests the heap tag, then one
+  16-bit header load against "object type Array, byte-packed bit clear". That
+  one compare replaces the separate byte-packed test and also closes crashes
+  the readers already had (a text receiver on every reader; nil or a plain int
+  on the `[u32]`/`[u64]` readers, which had no tag test).
+- (c) Reader layout: taken. Heap tag, header, bounds: three branches, none
+  taken, then the word load by fallthrough. Everything else (byte-packed
+  array, receiver that is not an array, out of range) is cold. The
+  word-packed block of the `[i64]` reader is cold, so the tagged read falls
+  through to the join. Hoisting the length out of the loop was not done: the
+  per-iteration safepoint call sits between reads.
 - (d) Division: the explicit zero test stays on every target. aarch64 needs
   it (`sdiv` answers 0) and it measures 0.0% on the division loop. x86_64 was
   not measured; a hardware `#DE` would need the handler rejected in (a).
@@ -75,45 +82,60 @@ Four forms were built behind a switch and measured on 14 variants: cold byte
 block only (no consistent gain), the two-branch bounds test with the unsigned compare
 (0.47 s on 8, 0.545 s on 6), the same with a cold word-packed block (0.47 s on
 12, 0.545 s on 2), and a branch-free `select` join (no better than the two-branch
-form, slower on its own). The third is what landed.
+form, slower on its own). The third, with the header test of (b) in place of
+its flag branch, is what landed.
 
 ### Result
 
 Base `5fbfb737...cbae45d1a` (release tip `85c36f8efed`, after #13970), new
-`6496689c...49aabf32`, 5 alternating pairs, medians:
+`4d51cb81...ba409c59` (this change on the same tip). aarch64, one idle X925
+core unless marked, user-CPU seconds, medians; x86_64 was not measured.
 
-| workload | base | new | change |
-|---|---|---|---|
-| nbody, 2 M steps | 1.651 | 1.655 | +0.2% |
-| binary_trees, depth 15 | 2.836 | 2.807 | -1.0% |
-| `n / i + n % i`, 600 M | 1.933 | 1.933 | 0.0% |
-| `[i64]` index loop, 1.2 G reads, the 8 variants of #13970 | 1.906-2.477 | 1.643-2.166 | -12.6% to -24.1% |
-| the same against the pre-fix seed `bcd591c1` (3 pairs) | 2.167-2.200 | 1.718-2.164 | -0.6% to -20.7% |
-| 32-variant layout sweep, 300 M reads (3 pairs) | 0.478-0.553, mean 0.544 | 0.414-0.545, mean 0.464 | -0.2% to -21.0% |
-| `[u64]` loop / `[u32]` loop / word-packed `[i64]` loop | 0.621 / 0.947 / 0.546 | 0.499 / 0.932 / 0.545 | -19.6% / -1.6% / -0.2% |
-| `[u32]` loop, 6 layouts (3 pairs) | 0.414-0.469 | 0.402-0.413 | -2.2% to -14.3% |
-| word-packed `[i64]` loop, 6 layouts (3 pairs) | 0.469-0.546 | 0.469-0.547 | -13.6% to +0.4% |
-| A725 core: 5 `[i64]` variants and 2 `[u32]` (3 pairs) | 1.017-1.232 | 0.844-1.059 | -14.0% to -17.0% |
+| workload | pairs | base | new | change |
+|---|---|---|---|---|
+| nbody, 2 M steps | 5 | 1.659 | 1.638 | -1.3% |
+| binary_trees, depth 15 | 5 | 2.749 | 2.798 | +1.8% |
+| `n / i + n % i`, 600 M | 5 | 1.935 | 1.935 | 0.0% |
+| `[i64]` index loop, 1.2 G reads, the 8 variants of #13970 | 5 | 1.899-2.479 | 1.860-2.170 | -2.0% to -24.8% |
+| the same against the pre-fix seed `bcd591c1` | 3 | 2.167-2.201 | 1.860-2.168 | -0.4% to -15.1% |
+| `[i64]` 32-variant layout sweep, 300 M reads | 3 | 0.482-0.561, mean 0.545 | 0.431-0.546, mean 0.476 | -0.2% to -20.9% |
+| `[u64]` loop | 5 | 0.622 | 0.558 | -10.3% |
+| `[u32]` loop, 6 layouts | 5 | 0.416-0.470 | 0.406-0.470 | -7.9% to +6.4% |
+| word-packed `[i64]` loop, 6 layouts | 5 | 0.466-0.548 | 0.468-0.546 | -14.4% to +16.2% |
+| A725 core: 5 `[i64]` variants, 2 `[u32]` | 3 | 1.016-1.232 | 0.930-1.080 | -8.3% to -19.5% |
 
-All rows are aarch64 on this host (X925 unless marked); x86_64 was not
-measured.
+binary_trees moved -1.0% and +1.8% in two runs of the same comparison; its
+runs spread 2.68-2.93 s.
+
+No `[i64]` variant is slower than base. Two things are not uniformly better:
+
+- `[u32]`: two of six layouts are 5-6% slower, two are 2-8% faster, the mean
+  is unchanged. The `[u32]`/`[u64]` readers gained the heap-tag branch they
+  lacked (they crashed on nil or a plain int).
+- Word-packed `[i64]` (an array after a wide store): one of six layouts is 16%
+  slower, three are 13-14% faster. Its block is now out of line.
+
+A single program's time still moves with layout (0.43-0.55 s over the sweep),
+so judge these loops on a set of variants, not on one.
 
 `brif_word_path` used to carry a note that a separate flag branch made a
 `[u32]` loop 2.9x slower (1.87 s -> 5.42 s for 1e9 reads). Its program is not
-recorded. The separate flag branch is what this change emits, and no `[u32]`
-layout measured here is slower (0.67-0.69 s per 1e9 reads on X925).
+recorded and nothing measured here comes near that.
 
-The seven cases added to `jit_error_paths_parity.rs` pass before and after:
-they pin behaviour at the boundaries the new compare touches. The evidence
-for the change is the table.
+The reader reshape applies to every lane (AOT included). Values are unchanged
+for arrays. For a receiver that is not an array the JIT now reports and exits
+1 on every typed word reader, and a native binary yields 0 where it used to
+crash on the wide-integer, float, nil and text receivers. The JIT message is
+the out-of-bounds one (`length is 0`), not the interpreter's
+`cannot index value of type ..`; a text receiver is indexed by the
+interpreter and stops the JIT. Native output is no longer byte-identical to
+the previous seed's. No bootstrap was run.
 
-A single program's time still moves with layout (0.41-0.55 s over the sweep),
-so judge this loop on the set of variants, not on one. No `[i64]` or `[u32]`
-variant is slower than base; the word-packed loop is within +0.4%.
-
-The reader reshape applies to every lane (AOT included): layout and an
-equivalent compare only, same values. Native output is no longer byte-identical
-to the previous seed's.
+Tests added to `jit_error_paths_parity.rs` (36 in all): the boundaries of all
+three readers, signed and unsigned index; six kinds of receiver that are not
+arrays on each reader; a native build over the same inputs. The receiver cases
+on `[u32]`/`[u64]` with nil or an int, the text cases and the native case fail
+on base (crash); the boundary cases pass before and after.
 
 Left open: the safepoint call inside the loop goes through an inline literal
 (`ldr; b; .quad; blr`), two taken branches per iteration plus the call; the
