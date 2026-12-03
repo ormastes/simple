@@ -237,3 +237,13 @@ end of the band was measured in the same lane and stays at 1920x1080
   policy; the 7 of 25 `cuda_vulkan` count was not re-measured. Record:
   `doc/08_tracking/bug/cuda_context_create_transient_oom_2026-12-01.md`
   § Follow-up 2026-12-03.
+- 2026-12-03, row 512 closed (Vulkan retry matched to CUDA): `vulkan_session.spl`
+  now uses the 50/100/200 ms backoff and 48-attempt backstop under the 10 s wall
+  ceiling (`VK_CREATE_DEVICE_MAX_ATTEMPTS = 48`), `vulkan_create_device_retry.rs`
+  caps per-retry sleep at 200 ms (`[50, 100, 200, 200, 200]`, 6 attempts in
+  750 ms), and probe/spec failure diagnostics preserve `probe.reason` /
+  `vk_sess.init_error`. Verified via `vk_create_device_retry` Rust tests (8/8),
+  `vulkan_create_device_retry_spec.spl` (8/8 interpreter & JIT, 12 injected `-3`s),
+  and `vulkan_named_retry_spec.spl` (4/4 interpreter & JIT, 12 injected `-3`s).
+  Record: `doc/08_tracking/bug/cuda_vulkan_vk_create_device_driver_ctx_oom_2026-12-01.md`
+  § Follow-up 2026-12-03.

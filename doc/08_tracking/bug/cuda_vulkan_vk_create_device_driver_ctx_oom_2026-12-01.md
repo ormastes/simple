@@ -108,3 +108,30 @@ the lane came up.
 
 Fresh-process A/B of a named cuda_vulkan create under a CUDA-context contender: see the
 PR body (measured inside the GPU perf lock).
+
+## Follow-up 2026-12-03: match the CUDA retry cadence (todo 512)
+
+PR #13948 established on the same GB10 host (`NVRM kgrctxAllocMainCtxBuffer NV_ERR_NO_MEMORY`)
+that each retry attempt is an independent draw while free high-order host blocks are scarce,
+so sleeping 400/800 ms buys nothing and an 8-attempt cap stops early with half the 10 s wall
+ceiling unused. The Vulkan retry path now uses the same cadence and limits:
+
+- `src/compiler_rust/runtime/src/vulkan_create_device_retry.rs`:
+  `VK_CREATE_DEVICE_RETRY_DELAYS_MS` changed from `[50, 100, 200, 400]` (5 attempts, 750 ms)
+  to `[50, 100, 200, 200, 200]` (6 attempts in the same 750 ms total sleep cap).
+- `src/lib/gc_async_mut/gpu/engine2d/vulkan_session.spl`:
+  `vk_create_device_retry_delay_ms` backs off `50, 100, then 200 ms` per attempt
+  (`VK_CREATE_DEVICE_RETRY_MAX_DELAY_MS = 200`), and `VK_CREATE_DEVICE_MAX_ATTEMPTS = 48`
+  serves as the backstop for instant attempts under the 10 s wall ceiling
+  (`VK_CREATE_DEVICE_RETRY_CEILING_MS = 10000`) and 10 s process-wide sleep budget
+  (`VK_CREATE_DEVICE_RETRY_BUDGET_MS = 10000`). Candidate/auto probes still make one init
+  attempt. Extracted `vk_create_device_attempts` / `_vk_reserve_next_retry_ms` for deterministic
+  wall-ceiling and budget testing.
+- `src/lib/gc_async_mut/gpu/engine2d/backend_cuda_vulkan.spl` and `engine.spl`:
+  preserve `vk_sess.init_error` (with `"shared-session-invalid"` fallback) in `BackendProbeResult`
+  and `CudaVulkanBackend.last_error` so retry attempt counts and backoff remain visible.
+- Tests: `cargo test -j4 -p simple-runtime --lib vk_create_device_retry` (8/8),
+  `vulkan_create_device_retry_spec.spl` (8/8 interpreter and Cranelift JIT, including 12
+  injected `-3`s on `probe_backend_viable("cuda_vulkan")` past the old 8-attempt cap), and
+  `vulkan_named_retry_spec.spl` (4/4 interpreter and Cranelift JIT, including 12 injected `-3`s
+  on `create_requested_backend(64, 64, "vulkan")`).
