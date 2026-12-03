@@ -266,6 +266,10 @@ extern fn spl_rdma_poll_status(cq_handle: i64, index: i64) -> i64
 fn rdma_probe_devices() -> i64:
     unsafe(capabilities: [ffi, raw_ptr]): spl_rdma_probe_devices()
 
+@representation_boundary(kind: "ffi", reason: "RDMA verbs library probe boundary", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+fn rdma_has_verbs_library() -> bool:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_rdma_has_verbs_library() != 0
+
 @representation_boundary(kind: "ffi", reason: "RDMA PD allocation boundary", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
 fn rdma_alloc_pd(dev_index: i64) -> i64:
     unsafe(capabilities: [ffi, raw_ptr]): spl_rdma_alloc_pd(dev_index)
@@ -363,3 +367,91 @@ fn rdma_sffi_host_evidence(pd_handle: i64, has_mr: bool, has_qp: bool, has_cq: b
         "host-sffi",
         "host-process"
     )
+
+# ============================================================================
+# Provider selection (real entry point)
+# ============================================================================
+
+enum RdmaError:
+    NoDevice
+    LibraryUnavailable
+    InvalidArgument
+    PdAllocFailed
+    InvalidHandle
+    OutOfBounds
+    NoReceivePosted
+    AccessDenied
+
+enum RdmaProviderRequest:
+    Auto
+    LoopbackOnly
+    HardwareOnly
+
+struct RdmaProviderChoice:
+    name: text
+    is_hardware: bool
+
+fn rdma_error_message(e: RdmaError) -> text:
+    match e:
+        case NoDevice: "rdma: no RDMA device present (devs=0)"
+        case LibraryUnavailable: "rdma: libibverbs is not available on this host"
+        case InvalidArgument: "rdma: invalid argument"
+        case PdAllocFailed: "rdma: protection domain allocation failed"
+        case InvalidHandle: "rdma: invalid or released handle"
+        case OutOfBounds: "rdma: range exceeds the registered region"
+        case NoReceivePosted: "rdma: no receive buffer posted at the peer"
+        case AccessDenied: "rdma: region does not grant the required access"
+
+fn rdma_select_provider(request: RdmaProviderRequest, device_count: i64, has_verbs_library: bool) -> Result<RdmaProviderChoice, RdmaError>:
+    """Pick a provider from probed host facts; HardwareOnly never falls back."""
+    val hw_possible = has_verbs_library and device_count > 0
+    val hw = RdmaProviderChoice(name: "libibverbs-host", is_hardware: true)
+    val lo = RdmaProviderChoice(name: "rdma-loopback-host", is_hardware: false)
+    match request:
+        case LoopbackOnly:
+            Ok(lo)
+        case Auto:
+            if hw_possible:
+                Ok(hw)
+            else:
+                Ok(lo)
+        case HardwareOnly:
+            if not has_verbs_library:
+                Err(RdmaError.LibraryUnavailable)
+            else if device_count <= 0:
+                Err(RdmaError.NoDevice)
+            else:
+                Ok(hw)
+
+fn rdma_choice_evidence(choice: RdmaProviderChoice, has_mr: bool, has_qp: bool, has_cq: bool) -> RdmaProviderEvidence:
+    """Honest evidence for a selected provider: host mode, never device-ready."""
+    rdma_provider_evidence(
+        "sffi-host",
+        choice.name,
+        choice.is_hardware,
+        has_mr,
+        true,
+        has_qp,
+        has_cq,
+        false,
+        false,
+        "host-sffi",
+        "host-process"
+    )
+
+fn rdma_open_pd_probed(request: RdmaProviderRequest, device_count: i64, has_verbs_library: bool) -> Result<i64, RdmaError>:
+    """Select a provider, then allocate its PD. HardwareOnly never falls back to soft."""
+    val choice = rdma_select_provider(request, device_count, has_verbs_library)
+    if choice.is_err():
+        return Err(choice.unwrap_err())
+    val pd = rdma_alloc_pd(if choice.unwrap().is_hardware: 0 else: -1)
+    if pd <= 0:
+        return Err(RdmaError.PdAllocFailed)
+    if choice.unwrap().is_hardware and not rdma_pd_is_hardware(pd):
+        rdma_dealloc_pd(pd)
+        return Err(RdmaError.NoDevice)
+    Ok(pd)
+
+fn rdma_open_pd(request: RdmaProviderRequest) -> Result<i64, RdmaError>:
+    """Probe the host (libibverbs presence, device count) and open a PD for the request."""
+    rdma_open_pd_probed(request, rdma_probe_devices(), rdma_has_verbs_library())

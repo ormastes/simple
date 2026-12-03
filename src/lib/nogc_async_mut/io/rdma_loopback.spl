@@ -1,92 +1,24 @@
 """
-# RDMA Provider Selection and Pure-Simple Loopback Provider
+# Pure-Simple RDMA Loopback Provider
 
-Typed, hardware-free half of the RDMA transport. `rdma_select_provider` decides
-between the host loopback provider and a hardware (libibverbs) provider from the
-probed device count and library presence; asking for hardware where none exists
-is a typed `RdmaError`, never a silent fall back and never a fake success.
-`RdmaLoopback` is an in-process send/recv/RDMA-write model with bounds, access
+Hardware-free half of the RDMA transport (provider selection and `RdmaError`
+live in rdma.spl). `RdmaLoopback` is an in-process send/recv/RDMA-write model with bounds, access
 and handle checks. It never reports `is_hardware() == true`.
 
 Hardware behavior (real HCA memory registration, QP state transitions, wire
 latency) is not modelled here; see the rdma-hw TODO markers in rdma.spl.
 """
 
-use std.io.rdma.{RdmaCompletion, RdmaProviderEvidence, rdma_provider_evidence}
+use std.io.rdma.{RdmaCompletion, RdmaError}
 
 val RDMA_ACCESS_LOCAL_WRITE: i64 = 1
 val RDMA_ACCESS_REMOTE_WRITE: i64 = 2
-
-enum RdmaError:
-    NoDevice
-    LibraryUnavailable
-    InvalidArgument
-    InvalidHandle
-    OutOfBounds
-    NoReceivePosted
-    AccessDenied
-
-enum RdmaProviderRequest:
-    Auto
-    LoopbackOnly
-    HardwareOnly
-
-struct RdmaProviderChoice:
-    name: text
-    is_hardware: bool
 
 struct RdmaSge:
     """One scatter-gather element: a slice of a registered region."""
     mr: i64
     offset: i64
     len: i64
-
-fn rdma_error_message(e: RdmaError) -> text:
-    match e:
-        case NoDevice: "rdma: no RDMA device present (devs=0)"
-        case LibraryUnavailable: "rdma: libibverbs is not available on this host"
-        case InvalidArgument: "rdma: invalid argument"
-        case InvalidHandle: "rdma: invalid or released handle"
-        case OutOfBounds: "rdma: range exceeds the registered region"
-        case NoReceivePosted: "rdma: no receive buffer posted at the peer"
-        case AccessDenied: "rdma: region does not grant the required access"
-
-fn rdma_select_provider(request: RdmaProviderRequest, device_count: i64, has_verbs_library: bool) -> Result<RdmaProviderChoice, RdmaError>:
-    """Pick a provider from probed host facts; HardwareOnly never falls back."""
-    val hw_possible = has_verbs_library and device_count > 0
-    val hw = RdmaProviderChoice(name: "libibverbs-host", is_hardware: true)
-    val lo = RdmaProviderChoice(name: "rdma-loopback-host", is_hardware: false)
-    match request:
-        case LoopbackOnly:
-            Ok(lo)
-        case Auto:
-            if hw_possible:
-                Ok(hw)
-            else:
-                Ok(lo)
-        case HardwareOnly:
-            if not has_verbs_library:
-                Err(RdmaError.LibraryUnavailable)
-            else if device_count <= 0:
-                Err(RdmaError.NoDevice)
-            else:
-                Ok(hw)
-
-fn rdma_choice_evidence(choice: RdmaProviderChoice, has_mr: bool, has_qp: bool, has_cq: bool) -> RdmaProviderEvidence:
-    """Honest evidence for a selected provider: host mode, never device-ready."""
-    rdma_provider_evidence(
-        "sffi-host",
-        choice.name,
-        choice.is_hardware,
-        has_mr,
-        true,
-        has_qp,
-        has_cq,
-        false,
-        false,
-        "host-sffi",
-        "host-process"
-    )
 
 class RdmaLoopback:
     bufs: [[u8]]
