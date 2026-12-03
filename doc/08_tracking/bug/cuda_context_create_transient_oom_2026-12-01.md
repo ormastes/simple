@@ -62,7 +62,7 @@ make `vkCreateDevice` fail in other processes.)
 
 1. **Bounded retry for callers that name CUDA**, `CudaSession.init_with_retry`
    (`cuda_session.spl`). `cuCtxCreate` is retried only on
-   `CUDA_ERROR_OUT_OF_MEMORY`, after 50, 100, 200, 400 ms, then 800 ms per attempt.
+   `CUDA_ERROR_OUT_OF_MEMORY`, after 50, 100, then 200 ms per attempt (was 50, 100, 200, 400, then 800 ms until 2026-12-03; see the follow-up below).
    - **Who retries.** Any caller that names cuda or cuda_vulkan (owner order
      "CUDA context creation fail should be fixed"; coordinator decision):
      - `probe_cuda`
@@ -86,7 +86,7 @@ make `vkCreateDevice` fail in other processes.)
      `AtomicI64` with a lockless compare-exchange, so concurrent inits cannot
      each wait the full budget, and a host that never recovers pays it once.
    - **Per-call cap (2026-12-01):** one retrying init also stops at
-     `CUDA_CTX_CREATE_MAX_ATTEMPTS` = 8 attempts, or when its elapsed time since the
+     `CUDA_CTX_CREATE_MAX_ATTEMPTS` attempts (8 until 2026-12-03, now a 48-attempt backstop), or when its elapsed time since the
      first attempt (attempt time included) plus the next backoff would pass
      `CUDA_CTX_CREATE_RETRY_CEILING_MS` = 10 s, whichever comes first. The check
      runs before each retry, so a call can still end up to one attempt's duration
@@ -153,3 +153,68 @@ needed 2 to 11 attempts. Three processes exhausted that run's then-6 s budget
   compact host memory without root (`/proc/sys/vm/compact_memory`).
 - `vkCreateDevice` -3 has the same cause and the same policy since #13370:
   `cuda_vulkan_vk_create_device_driver_ctx_oom_2026-12-01.md`.
+
+## Follow-up 2026-12-03: the retry gave up at 8 attempts (todo 512)
+
+After the bounded retry, fresh processes naming `cuda` still ran on the CPU.
+Every such failure had the same reason text: `CUDA_ERROR_OUT_OF_MEMORY (2)
+after 8 cuCtxCreate attempt(s), 3150 ms backoff`. No other process held the
+GPU at any of the 8 failing launches (`nvidia-smi --query-compute-apps`), so it is
+not contention for the device.
+
+Measured with plain C (`cuInit`, `cuDeviceGet`, `cuCtxCreate_v2`), one fresh
+process per run, arms alternated:
+
+- **The driver needs a free order-10 (4 MiB) block, not order-9.** One-shot
+  creates: 41 of 43 succeeded when `/proc/buddyinfo` showed a free order-10
+  block at launch, 57 of 77 when it showed none. With none, success depends on
+  compaction inside the driver's allocation.
+- **Each attempt is an independent draw; sleeping longer buys nothing.**
+  Retrying until success (30 s wall, 50 processes per arm), the attempts needed
+  were the same at an 800 ms and a 250 ms cadence (median 5.5 in both, range 2
+  to 11 and 2 to 29), so the time to recover scaled with the sleep: median
+  4.4 s against 2.2 s. 0 of 160 processes failed within 30 s.
+- A failed attempt costs 60 to 350 ms. The old policy made 8 attempts in about
+  4.5 s and stopped with half of its 10 s ceiling unused.
+- Faulting and releasing transparent huge pages before the create (512 MiB or
+  2 GiB, `MADV_HUGEPAGE`) does not help: 33 and 34 of 40 one-shot creates
+  succeeded against 31 of 40 without it, and the priming itself took up to
+  12 s. Not adopted.
+
+Fix (`cuda_session.spl` only): the backoff is 50, 100, then 200 ms per
+attempt, and the 10 s wall ceiling is the bound. `CUDA_CTX_CREATE_MAX_ATTEMPTS`
+is now a 48-attempt backstop for attempts that return at once. The process-wide
+10 s sleep budget, the one-attempt candidate paths and the success path (one
+call, no sleep) are unchanged. A host that never recovers now waits about 10 s
+once per process instead of about 4.5 s, and reports the same CUresult text
+with the real attempt count.
+
+Evidence. Seed sha256 `ea197a5440096eb5` (a pinned copy; `strace` showed it
+reads `src/lib` from the measuring worktree). One fresh process per run
+creates a 256x256 engine with `create_with_backend("cuda")`, draws 2 frames
+and reads each back. Base `5f2c3575639` and fix alternate per process, and
+the order alternates per pair. Load 27 to 43, 8 to 13 of 25 launches per arm
+with no free order-10 block.
+
+| run | base: 2 of 2 frames from the device | fix |
+|---|---|---|
+| base only, 20 processes | 17 of 20 | - |
+| A/B round 1, 25 pairs | 23 of 25 | 25 of 25 |
+| A/B round 2, 25 pairs | 22 of 25 | 25 of 25 |
+| total | 62 of 70 | **50 of 50** |
+
+In round 2 the fix arm needed 1 attempt in 15 runs and 2 to 8 in 5; the other
+5 recovered on attempt 10, 11, 12, 13 and 29 (1.6 to 5.4 s of backoff), which
+the 8-attempt cap would have left on the CPU.
+
+Spec: `cuda_session_contract_spec` red 16 passed / 4 failed against the old
+policy, green 20 of 20 in the interpreter and under `SIMPLE_JIT_SPEC_ENTRY=1`.
+The new case scripts 19 OUT_OF_MEMORY results at 150 ms each and then a handle
+(recovers on attempt 20 at 6550 ms), and a host that never recovers (stops
+after 30 attempts at 10050 ms with status 2).
+
+Residual: a host that frees no 4 MiB block within 10 s still fails, with the
+CUresult text. `vkCreateDevice` keeps its own 8-attempt, 800 ms policy
+(`VK_CREATE_DEVICE_MAX_ATTEMPTS`); the cadence result above was measured for
+`cuCtxCreate` only, so the `cuda_vulkan` and `vulkan` lanes were not changed
+(row 801).
