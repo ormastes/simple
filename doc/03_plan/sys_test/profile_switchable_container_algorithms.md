@@ -17,6 +17,16 @@ Verified against `origin/release/1.0.0` and its git log on 2026-10-25. Docs-only
 
 Item 7 is **not DONE** on any host.
 
+**2026-12-03:** The status above still holds. On a Linux aarch64 host, the Rust
+seed ran 13 of the specs as a diagnostic. The interpreter-level unit, loader
+and attribute specs pass. The system spec refuses the seed when
+`SIMPLE_QUALIFIED_RUNTIME` points at it, through the banner check. The CLI and
+native feedback specs cannot run on the seed. The umbrella `item07_containers_spec`
+fails 8/8 with NOT_IMPLEMENTED. No NFR receipt was taken, and no result is
+admitted. The receipts and the per-platform resume plans
+(TODO 342-346) are in
+[the platform qualification doc](../../08_tracking/todo/profile_switchable_container_platform_qualification_2026-09-28.md).
+
 ## Item 7 acceptance contract (2026-10-03)
 
 This list is the completion gate, not a claim that the existing narrow probes
@@ -62,7 +72,7 @@ successful TDD execution or production readiness.
 
 The focused text-set, text-map, generic map/set capture, AVL tree, parser, and `.sprof` unit specs plus `test/02_integration/compiler/profile_switchable_attribute_it_spec.spl`, `test/02_integration/compiler/profile_switchable_cli_feedback_it_spec.spl`, and `test/02_integration/app/optimize/sprof_collection_sample_limit_it_spec.spl` are preliminary evidence only. The CLI probe captures real text-set and text-map sites, measured lookups and public snapshots, appends a second run, and checks early algorithm switches when that profile is loaded. It also checks explicit attribute precedence, workload and target rejection, and rejected append preserving a corrupt prior file. These Simple tests have not run on an admitted source-matched runner. The executable SPipe system scenario and mirrored manual now include text, integer-key generic, and typed factory paths through interpreter and LLVM native builds, but remain unrun under an admitted pure-Simple compiler with no stub fallback. Additional scenarios for aggregate generic keys, typed-MIR, other backends, and NFR requirements are still required.
 
-Windows and WSL admission use the same `test/03_system/qualified_pure_simple_runtime.spl`
+Windows and WSL admission use the same `test/fixtures/system_support/qualified_pure_simple_runtime.spl`
 helper. It reads `SIMPLE_QUALIFIED_RUNTIME` from the runtime facade first, then
 from `/bin/sh` on WSL or `cmd.exe` on Windows when an older test runner hides
 the caller environment. A missing path, unidentified binary, or Rust-seed

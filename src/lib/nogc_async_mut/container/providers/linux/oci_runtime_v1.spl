@@ -157,6 +157,8 @@ pub class LinuxOciRuntimeProviderV1:
     var operation_sequence: i64
     var scripted_cursor: i64
     var executor_calls: i64
+    # Step of the most recent failed journal save, "" after a durable one.
+    var journal_failure_step: text = ""
 
 impl LinuxOciRuntimeProviderV1:
     pub static fn new(platform: text, engine: text, state_dir: text,
@@ -1046,9 +1048,10 @@ impl LinuxOciRuntimeProviderV1:
                 "state-evicted-during-create", run.stdout, run.stderr, run.exit_code)
         self.states[created_index] = created
         if not self._save_intent(request, operation_id, native_id, RUNTIME_PHASE_CREATED):
+            val update_failure = self._journal_update_failed_reason()
             val cleanup = self.destroy(request, true)
             var failed = self._rejected_with_output("create", created, command.1,
-                "intent-journal-update-failed", run.stdout, run.stderr, run.exit_code)
+                update_failure, run.stdout, run.stderr, run.exit_code)
             failed.reason = failed.reason + "; cleanup: " + cleanup.reason
             return failed
         self._ok("create", created, command.1, "created")
@@ -1291,7 +1294,7 @@ impl LinuxOciRuntimeProviderV1:
         if not self._save_intent(request, current.identity.operation_id,
                 current.identity.native_id, RUNTIME_PHASE_STOPPED):
             return self._rejected_with_output("stop", stopped, command.1,
-                "intent-journal-update-failed", run.stdout, run.stderr, run.exit_code)
+                self._journal_update_failed_reason(), run.stdout, run.stderr, run.exit_code)
         self._ok("stop", stopped, command.1, "stopped")
 
     me destroy(request: LinuxOciRequestV1, force: bool = false,
@@ -1331,7 +1334,7 @@ impl LinuxOciRuntimeProviderV1:
             if saved.phase != RUNTIME_PHASE_DESTROYED and
                     not self._save_intent(request, current.identity.operation_id,
                         current.identity.native_id, RUNTIME_PHASE_DESTROYED):
-                return self._rejected("destroy", "intent-journal-update-failed",
+                return self._rejected("destroy", self._journal_update_failed_reason(),
                     runtime_command_empty())
             return self._ok("destroy", current,
                 RuntimeCommandV1(operation: "destroy", program: "", args: []),
@@ -1367,7 +1370,7 @@ impl LinuxOciRuntimeProviderV1:
         if not self._save_intent(request, current.identity.operation_id,
                 current.identity.native_id, RUNTIME_PHASE_DESTROYED):
             return self._rejected_with_output("destroy", destroyed, command.1,
-                "intent-journal-update-failed", run.stdout, run.stderr, run.exit_code)
+                self._journal_update_failed_reason(), run.stdout, run.stderr, run.exit_code)
         self._compact_destroyed()
         self._ok("destroy", destroyed, command.1, "destroyed")
 
@@ -1514,6 +1517,16 @@ impl LinuxOciRuntimeProviderV1:
     # Host capability/version probe subprocesses are outside this counter.
     pub fn executor_call_count() -> i64:
         self.executor_calls
+
+    # Which step failed the last journal save ("" when it was durable), e.g.
+    # lock-unavailable, reread-rejected, stage-write-failed, write-failed,
+    # dir-fsync-failed. Reason codes stay stable; this carries the detail.
+    pub fn last_journal_failure_v1() -> text:
+        self.journal_failure_step
+
+    fn _journal_update_failed_reason() -> text:
+        if self.journal_failure_step == "": return "intent-journal-update-failed"
+        "intent-journal-update-failed: " + self.journal_failure_step
 
     pub fn retained_scripted_result_count() -> i64:
         self.scripted_results.len()
@@ -1691,36 +1704,41 @@ impl LinuxOciRuntimeProviderV1:
                 true
             case Err(_): false
 
-    fn _write_intent_journal(request: LinuxOciRequestV1, legacy: bool = false) -> bool:
+    # Returns "" when the record is durable, else the step that failed, so a
+    # journal failure under host load names its step instead of only a bool.
+    fn _write_intent_journal(request: LinuxOciRequestV1, legacy: bool = false) -> text:
         val intent = self._intent_for(request.pod_uid, request.attempt)
         if legacy:
-            if self._legacy_reconciliation_error(request, intent) != "": return false
-            if self.scripted and not self.persist_scripted_journal: return true
+            if self._legacy_reconciliation_error(request, intent) != "": return "legacy-transition-rejected"
+            if self.scripted and not self.persist_scripted_journal: return ""
             val path = self._journal_path(request)
             val lock = file_lock(path + ".lock", 5)
-            if lock < 0: return false
+            if lock < 0: return "lock-unavailable"
             var allowed = false
             match self._read_legacy_intent(request):
                 case Ok(previous):
                     allowed = self._legacy_transition_error(previous, intent) == ""
                 case Err(_): allowed = false
-            val written = if allowed: file_atomic_write_mode(path, self._intent_line(intent), 0o600) else: false
-            val durable = written and directory_fsync(self.state_dir)
+            var step = ""
+            if not allowed: step = "reread-rejected"
+            elif not file_atomic_write_mode(path, self._intent_line(intent), 0o600): step = "write-failed"
+            elif not directory_fsync(self.state_dir): step = "dir-fsync-failed"
             file_unlock(lock)
-            return durable
+            return step
         val digest = match linux_oci_request_digest_v1(request):
             case Ok(value): value
-            case Err(_): return false
+            case Err(_): return "request-digest-invalid"
         val bound = RuntimeBoundIntentV2(identity: intent, request_digest: digest)
         val bytes = match runtime_bound_intent_encode_v2(bound):
             case Ok(value): value
-            case Err(_): return false
+            case Err(_): return "encode-failed"
         if self.scripted and not self.persist_scripted_journal:
-            return self._remember_request_binding(request, intent)
-        if self.state_dir == "": return false
+            if self._remember_request_binding(request, intent): return ""
+            return "binding-remember-failed"
+        if self.state_dir == "": return "state-dir-unset"
         val path = self._journal_path(request)
         val lock = file_lock(path + ".lock", 5)
-        if lock < 0: return false
+        if lock < 0: return "lock-unavailable"
         # Re-read while holding the stable writer lock, before publication.
         var allowed = self._request_binding_error(request) == ""
         var first_publication = false
@@ -1734,25 +1752,30 @@ impl LinuxOciRuntimeProviderV1:
             case Err(reason):
                 if reason == "intent-absent": first_publication = true
                 else: allowed = false
-        var written = false
-        if allowed:
-            if first_publication:
-                # Existence probes can miss dangling links. No-clobber publication
-                # is the authoritative absence check before any native side effect.
-                val staged = path + ".pending"
-                if file_atomic_write_mode(staged, bytes, 0o600):
-                    match file_publish_noreplace(staged, path):
-                        case Ok(published): written = published
-                        case Err(_): written = false
-                    file_remove(staged)
+        var step = ""
+        if not allowed:
+            step = "reread-rejected"
+        elif first_publication:
+            # Existence probes can miss dangling links. No-clobber publication
+            # is the authoritative absence check before any native side effect.
+            val staged = path + ".pending"
+            if file_atomic_write_mode(staged, bytes, 0o600):
+                match file_publish_noreplace(staged, path):
+                    case Ok(published):
+                        if not published: step = "publish-target-exists"
+                    case Err(_): step = "publish-failed"
+                file_remove(staged)
             else:
-                written = file_atomic_write_mode(path, bytes, 0o600)
+                step = "stage-write-failed"
+        elif not file_atomic_write_mode(path, bytes, 0o600):
+            step = "write-failed"
         # The file helper flushes bytes; directory publication needs its own
         # barrier. Keep a written record on barrier failure for reconciliation.
-        if written and not directory_fsync(self.state_dir): written = false
+        if step == "" and not directory_fsync(self.state_dir): step = "dir-fsync-failed"
         file_unlock(lock)
-        if written: return self._remember_request_binding(request, intent)
-        false
+        if step != "": return step
+        if self._remember_request_binding(request, intent): return ""
+        "binding-remember-failed"
 
 
     fn _read_persisted_intent(request: LinuxOciRequestV1) -> RuntimeIntentV1:
@@ -1887,27 +1910,38 @@ impl LinuxOciRuntimeProviderV1:
                 return intent
         _empty_intent()
 
+    # Records the failing step for `last_journal_failure_v1` and fails closed.
+    me _journal_reject(step: text) -> bool:
+        self.journal_failure_step = step
+        false
+
     me _save_intent(request: LinuxOciRequestV1, operation_id: text,
-            native_id: text, phase: text):
+            native_id: text, phase: text) -> bool:
+        self.journal_failure_step = ""
         while not self.request_bindings.has(self._binding_key(request)) and
                 self.request_bindings.len() >= OCI_MAX_RETAINED_RECORDS:
-            if not self._evict_oldest_destroyed(request.pod_uid, request.attempt): return false
+            if not self._evict_oldest_destroyed(request.pod_uid, request.attempt):
+                return self._journal_reject("binding-capacity-exhausted")
         val previous_intent = self._intent_for(request.pod_uid, request.attempt)
         val legacy = previous_intent.operation_id != "" and not self._has_bound_intent(request)
-        if self._request_binding_error(request, legacy) != "": return false
+        if self._request_binding_error(request, legacy) != "": return self._journal_reject("binding-rejected")
         val retained = self._durable_intent_for(request)
         if retained.operation_id != "":
-            if retained.operation_id != operation_id: return false
-            if retained.phase == RUNTIME_PHASE_DESTROYED and phase != RUNTIME_PHASE_DESTROYED: return false
-            if retained.native_id != "" and retained.native_id != native_id: return false
+            if retained.operation_id != operation_id: return self._journal_reject("retained-operation-mismatch")
+            if retained.phase == RUNTIME_PHASE_DESTROYED and phase != RUNTIME_PHASE_DESTROYED:
+                return self._journal_reject("retained-destroyed")
+            if retained.native_id != "" and retained.native_id != native_id:
+                return self._journal_reject("retained-native-mismatch")
         if legacy:
             val next = RuntimeIntentV1(pod_uid: request.pod_uid, attempt: request.attempt,
                 provider_generation: self.provider_generation, operation_id: operation_id,
                 engine: self.engine, native_id: native_id, node_boot_id: self.node_boot_id, phase: phase)
-            if self._legacy_transition_error(previous_intent, next) != "": return false
+            if self._legacy_transition_error(previous_intent, next) != "":
+                return self._journal_reject("legacy-transition-rejected")
         val binding_key = self._binding_key(request)
         if self.request_bindings.has(binding_key):
-            if self.request_bindings[binding_key].identity.operation_id != operation_id: return false
+            if self.request_bindings[binding_key].identity.operation_id != operation_id:
+                return self._journal_reject("binding-operation-mismatch")
         var index = 0
         while index < self.intents.len():
             if self.intents[index].pod_uid == request.pod_uid and
@@ -1917,32 +1951,34 @@ impl LinuxOciRuntimeProviderV1:
                     attempt: request.attempt, provider_generation: self.provider_generation,
                     operation_id: operation_id, engine: self.engine,
                     native_id: native_id, node_boot_id: self.node_boot_id, phase: phase)
-                if self._write_intent_journal(request, legacy): return true
+                val step = self._write_intent_journal(request, legacy)
+                if step == "": return true
                 self.intents[index] = previous
-                return false
+                return self._journal_reject(step)
             index = index + 1
         while self.intents.len() >= OCI_MAX_RETAINED_RECORDS:
             if not self._evict_oldest_destroyed(request.pod_uid, request.attempt):
-                return false
+                return self._journal_reject("intent-capacity-exhausted")
         val installed_binding = not legacy and not self.request_bindings.has(binding_key)
         if installed_binding:
             if not self._remember_request_binding(request, RuntimeIntentV1(pod_uid: request.pod_uid,
                     attempt: request.attempt, provider_generation: self.provider_generation,
                     operation_id: operation_id, engine: self.engine, native_id: native_id,
                     node_boot_id: self.node_boot_id, phase: phase)):
-                return false
+                return self._journal_reject("binding-remember-failed")
         self.intents.push(RuntimeIntentV1(pod_uid: request.pod_uid,
             attempt: request.attempt, provider_generation: self.provider_generation,
             operation_id: operation_id, engine: self.engine,
             native_id: native_id, node_boot_id: self.node_boot_id, phase: phase))
-        if self._write_intent_journal(request, legacy): return true
+        val step = self._write_intent_journal(request, legacy)
+        if step == "": return true
         self.intents.pop()
         if installed_binding:
             var kept: Dict<text, RuntimeBoundIntentV2> = {}
             for key in self.request_bindings.keys():
                 if key != binding_key: kept[key] = self.request_bindings[key]
             self.request_bindings = kept
-        false
+        self._journal_reject(step)
 
 
     fn _execution_failure_reason_v1(run: RuntimeExecResultV1, fallback: text) -> text:

@@ -1,8 +1,22 @@
+"""Windows RC1 package verification contract.
+
+## Purpose
+
+Check exact manifest ordering, sidecar identities and compatibility against
+synthetic bytes. These unit fixtures do not grant release admission or native
+runtime qualification; the physical integration SSpec covers persisted state.
+
+**Requirements:** doc/02_requirements/feature/release_process_hardening.md
+**Plan:** doc/03_plan/sys_test/release_process_hardening.md
+**Design:** doc/05_design/infra/windows_rc1_package_preflight_v1.md
+"""
+# @req: REQ-012
 # AUTHORED_UNRUN. Pure binding fixtures do not grant persisted admission or
 # Windows runtime qualification; filesystem/session authority is separate.
-use std.spec.{describe, it, expect}
+use std.spec.{describe, it, expect, step}
 use app.release.windows_package_artifacts.{windows_rc1_package_artifact_names, check_windows_rc1_package_checksum_records,
-    check_windows_rc1_package_sidecar_bytes, check_windows_rc1_packaged_local_artifacts, WindowsRc1PackageFileEvidence}
+    check_windows_rc1_package_sidecar_bytes, check_windows_rc1_packaged_local_artifacts, WindowsRc1PackageFileEvidence,
+    windows_rc1_staged_promotion_names}
 use app.release.windows_local_artifacts.{windows_rc1_artifact_names}
 use app.devhub.version_manifest.{VersionManifest}
 use app.pkg.archive_integrity.{package_bytes_sha256}
@@ -44,12 +58,17 @@ fn package_test_binding(data: [u8], expected_sidecar: text) -> bool:
 
 describe "Windows RC1 additive package evidence profile":
     it "preserves six legacy roles and requires exactly eight package roles without a circular qualification hash":
+        step("Preserve legacy checksum roles and explicitly append the two separately admitted receipt names")
         expect(windows_rc1_artifact_names().len()).to_equal(6)
         expect(windows_rc1_package_artifact_names().len()).to_equal(8)
         expect(windows_rc1_package_artifact_names().contains("qualification.json")).to_equal(false)
+        expect(windows_rc1_staged_promotion_names()).to_equal(windows_rc1_package_artifact_names() + ["artifacts.sha256", "qualification.json"])
+        expect(windows_rc1_staged_promotion_names().len()).to_equal(10)
+        step("Validate the eight-record manifest without adding either receipt to its digest cycle")
         expect(check_windows_rc1_package_checksum_records(package_test_checksums(), package_test_digests()).valid).to_equal(true)
 
     it "rejects incomplete, appended, CRLF-normalized or stale package checksum evidence":
+        step("Refuse each altered ordered checksum record against the same expected bytes")
         expect(check_windows_rc1_package_checksum_records(package_test_checksums(), []).valid).to_equal(false)
         expect(check_windows_rc1_package_checksum_records(package_test_checksums() + "extra\n", package_test_digests()).valid).to_equal(false)
         expect(check_windows_rc1_package_checksum_records(package_test_checksums().replace("\n", "\r\n"), package_test_digests()).valid).to_equal(false)
@@ -58,6 +77,7 @@ describe "Windows RC1 additive package evidence profile":
         expect(check_windows_rc1_package_checksum_records(package_test_checksums(), changed).valid).to_equal(false)
 
     it "binds the exact Windows Phase4 compiler ABI and archive bytes":
+        step("Hash the canonical fixture sidecar and check all selected compatibility dimensions")
         val data = package_test_sidecar("x86_64-pc-windows-msvc", 4, 7, 3, PACKAGE_TEST_DIGEST, 256)
         val digest = match package_bytes_sha256(data):
             case Ok(value): value
@@ -65,6 +85,7 @@ describe "Windows RC1 additive package evidence profile":
         expect(package_test_binding(data, digest)).to_equal(true)
 
     it "rejects wrong host, phase, compiler ABI, package epoch, digest and length":
+        step("Enumerate independently changed sidecar dimensions and refuse each mismatch")
         for data in [package_test_sidecar("x86_64-unknown-linux-gnu", 4, 7, 3, PACKAGE_TEST_DIGEST, 256),
                 package_test_sidecar("x86_64-pc-windows-msvc", 3, 7, 3, PACKAGE_TEST_DIGEST, 256),
                 package_test_sidecar("x86_64-pc-windows-msvc", 4, 8, 3, PACKAGE_TEST_DIGEST, 256),
@@ -77,6 +98,7 @@ describe "Windows RC1 additive package evidence profile":
             expect(package_test_binding(data, digest)).to_equal(false)
 
     it "hashes the actual persisted sidecar bytes including its chosen trailing newline":
+        step("Compare old and current digest after appending one byte")
         var data = package_test_sidecar("x86_64-pc-windows-msvc", 4, 7, 3, PACKAGE_TEST_DIGEST, 256)
         val original = match package_bytes_sha256(data):
             case Ok(value): value
@@ -89,6 +111,7 @@ describe "Windows RC1 additive package evidence profile":
         expect(package_test_binding(data, persisted)).to_equal(true)
 
     it "rejects another package identity even when its supplied sidecar digest is internally consistent":
+        step("Rehash the alternate identity and refuse its binding to the official compiler")
         val original = package_test_sidecar("x86_64-pc-windows-msvc", 4, 7, 3, PACKAGE_TEST_DIGEST, 256)
         val source = match validated_utf8_bytes_to_text_linear(original):
             case Ok(value): value
@@ -100,5 +123,6 @@ describe "Windows RC1 additive package evidence profile":
         expect(package_test_binding(changed, digest)).to_equal(false)
 
     it "rejects other release versions and hosts before consulting persisted authority":
+        step("Reject wrong release or target before retaining any physical files")
         expect(check_windows_rc1_packaged_local_artifacts("missing", "1.0.0-rc.2", 1, "", "x86_64-pc-windows-msvc", "missing").valid).to_equal(false)
         expect(check_windows_rc1_packaged_local_artifacts("missing", "1.0.0-rc.1", 1, "", "x86_64-unknown-linux-gnu", "missing").valid).to_equal(false)

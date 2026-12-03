@@ -19,7 +19,7 @@ use compiler.core.ast.{decl_fn, expr_get}
 use compiler.core.ast_expr.{EXPR_FIELD_ACCESS, EXPR_IDENT, EXPR_INDEX, expr_owner_int, expr_owner_int_set}
 use compiler.core.ast_stmt.{stmt_expr_stmt}
 use compiler.core.interpreter.env.{env_assign, env_has_frame, env_set_local}
-use compiler.core.interpreter.eval_state.{eval_current_decl_id, eval_had_error, eval_return_value, eval_returning}
+use compiler.core.interpreter.eval_state.{eval_current_decl_id, eval_had_error, eval_post_call_trap_active, eval_return_value, eval_returning}
 use compiler.core.interpreter.eval.{eval_caller_file, eval_expr, eval_option_binding_value, eval_set_error}
 use compiler.core.interpreter.eval_ops.{eval_enum_variant_access}
 use compiler.core.interpreter.eval_tables.{enum_table_lookup_in, func_module_namespace_lookup, func_resolve_module_member_for_caller, func_table_lookup, func_table_register}
@@ -115,9 +115,10 @@ fn eval_field_access(eid: i64) -> i64:
     val base_eid = e_node.left
     val field_name = e_node.s_val
     val special = eval_resolve_special_field_read(eid)
+    if eval_post_call_trap_active(): return -1
     if special != -2: return special
     val base_val = eval_expr(base_eid)
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
 
     if val_is_struct(base_val):
         # Fast path: cached field index from previous access
@@ -132,6 +133,7 @@ fn eval_field_access(eid: i64) -> i64:
             expr_owner_int_set(eid, fi)
             return val_struct_get_field_idx(base_val, fi)
         val fwd = eval_forward_struct_field_read(base_val, field_name)
+        if eval_post_call_trap_active(): return -1
         if fwd != -2:
             return fwd
         eval_set_error("no field '" + field_name + "' on struct " + val_get_struct_name(base_val))
@@ -148,9 +150,9 @@ fn eval_index_expr(eid: i64) -> i64:
     val index_eid = e_node.right
 
     val base_val = eval_expr(base_eid)
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
     val index_val = eval_expr(index_eid)
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
 
     if val_is_array(base_val):
         if val_is_int(index_val):
@@ -200,11 +202,11 @@ fn eval_slice_expr(eid: i64) -> i64:
     val end_eid = e_node.extra
 
     val base_val = eval_expr(base_eid)
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
     val start_val = eval_expr(start_eid)
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
     val end_val = eval_expr(end_eid)
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
 
     if val_is_text(base_val):
         val s = val_get_text(base_val)
@@ -288,13 +290,13 @@ fn eval_dict_lit(eid: i64) -> i64:
     var i: i64 = 0
     for k_eid in key_eids:
         val key_val = eval_expr(k_eid)
-        if eval_had_error: return -1
+        if eval_post_call_trap_active(): return -1
         # Convert key to text for struct field name
         val key_text = val_to_text(key_val)
         field_names.push(key_text)
 
         val v_val = eval_expr(value_eids[i])
-        if eval_had_error: return -1
+        if eval_post_call_trap_active(): return -1
         field_values.push(val_copy_if_value_struct(v_val))
         i = i + 1
 
@@ -308,7 +310,7 @@ fn eval_assign_expr(eid: i64) -> i64:
     val value_eid = e_node.right
 
     val incoming = eval_expr(value_eid)
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
     val new_val = val_copy_if_value_struct(incoming)
 
     val target_node = expr_get(target_eid)
@@ -339,7 +341,7 @@ fn eval_assign_expr(eid: i64) -> i64:
         val base_eid2 = target_node.left
         val field_name = target_node.s_val
         val base_val = eval_mutable_value_place(base_eid2)
-        if eval_had_error: return -1
+        if eval_post_call_trap_active(): return -1
         if val_is_struct(base_val):
             # S1 copy-site 4 (struct field store). Kept identical to the copy of
             # this same function in _EvalOps/access_literal_assign_eval.spl,
@@ -369,13 +371,13 @@ fn eval_assign_expr(eid: i64) -> i64:
         val idx_base_eid = target_node.left
         val idx_key_eid = target_node.right
         val base_place = eval_prepare_value_place(idx_base_eid)
-        if eval_had_error: return -1
+        if eval_post_call_trap_active(): return -1
         val key_val = eval_expr(idx_key_eid)
-        if eval_had_error: return -1
+        if eval_post_call_trap_active(): return -1
         # A final-index callback can snapshot an ancestor. Detach only after
         # all target expressions have run, using the already frozen path.
         val base_val = base_place.mutable_value()
-        if eval_had_error: return -1
+        if eval_post_call_trap_active(): return -1
 
         if val_is_struct(base_val):
             val key_text = val_to_text(key_val)
@@ -486,7 +488,7 @@ fn eval_interpolated_string(eid: i64) -> i64:
     while i < parts.len():
         val part_eid = parts[i]
         val part_val = eval_expr(part_eid)
-        if eval_had_error: return -1
+        if eval_post_call_trap_active(): return -1
         result_parts.push(val_to_text(part_val))
         result_parts.push(segments[i + 1])
         i = i + 1
@@ -497,10 +499,12 @@ fn eval_interpolated_string(eid: i64) -> i64:
 fn eval_null_coalesce(eid: i64) -> i64:
     val e_node = expr_get(eid)
     val left = eval_expr(e_node.left)
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
     # Plain nil → use right side
     if val_is_nil(left):
-        return eval_expr(e_node.right)
+        val right = eval_expr(e_node.right)
+        if eval_post_call_trap_active(): return -1
+        return right
     # Constructed `Option::*` / `Result::*` structs: None/Err (and a nil
     # Some/Ok payload) take the fallback, Some/Ok unwrap — same as the seed.
     # (core_interp_option_coalesce_and_presence_gaps_2026-11-06)
@@ -509,7 +513,9 @@ fn eval_null_coalesce(eid: i64) -> i64:
         if variant_name.starts_with("Option::") or variant_name.starts_with("Result::"):
             val unwrapped = eval_option_binding_value(left)
             if val_is_nil(unwrapped):
-                return eval_expr(e_node.right)
+                val right = eval_expr(e_node.right)
+                if eval_post_call_trap_active(): return -1
+                return right
             return unwrapped
     # Enum/Option handling: struct with __tag field
     if val_is_struct(left):
@@ -518,7 +524,9 @@ fn eval_null_coalesce(eid: i64) -> i64:
             val tag_text = val_get_text(tag_field)
             if tag_text == "None" or tag_text == "nil":
                 # None variant → use right side (fallback)
-                return eval_expr(e_node.right)
+                val right = eval_expr(e_node.right)
+                if eval_post_call_trap_active(): return -1
+                return right
             if tag_text == "Some" or tag_text == "Ok":
                 # Some/Ok variant → unwrap payload
                 val payload = val_struct_get_field(left, "__payload")
@@ -536,7 +544,7 @@ fn eval_null_coalesce(eid: i64) -> i64:
 fn eval_try(eid: i64) -> i64:
     val e_node = expr_get(eid)
     val left = eval_expr(e_node.left)
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
     # Plain nil → propagate nil out of the enclosing function.
     if val_is_nil(left):
         eval_returning = true

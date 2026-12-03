@@ -441,6 +441,7 @@ int8_t   rt_value_as_bool(int64_t value);
 int8_t   rt_value_truthy(int64_t value);
 int64_t  rt_value_nil(void);
 int8_t   rt_value_is_nil(int64_t value);
+int8_t   rt_value_is_array(int64_t value);
 int8_t   rt_value_is_bool(int64_t value);
 int8_t   rt_value_is_int(int64_t value);
 void     rt_alloc_probe_reset_v1(void);
@@ -2066,6 +2067,7 @@ int64_t spl_wffi_call_i32_i64_u32_u32_f64_bits(int64_t fptr, int64_t arg0,
                                                  int64_t arg1, int64_t arg2,
                                                  int64_t arg3_bits);
 int64_t rt_bytes_from_raw(int64_t ptr, int64_t len);
+int64_t spl_static_llvm_coff_baseline_object_v1(int64_t ir_bytes);
 int64_t spl_backend_plugin_run_v1(int64_t path_bytes, int64_t request_bytes,
                                   int64_t mir_bytes);
 int64_t spl_backend_plugin_describe_v1(int64_t provider_bytes);

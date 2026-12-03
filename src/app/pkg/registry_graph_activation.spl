@@ -372,6 +372,13 @@ pub fn verify_active_registry_graph_bytes(parent: text, registry: text,
     val file = file_read_under_root_bytes(parent, "graph-" + receipt_digest + ".sdn", REGISTRY_GRAPH_RECEIPT_MAX)?
     if package_bytes_sha256(file)? != receipt_digest:
         return Err("Active graph receipt digest mismatch")
+    val pointer_digest = package_bytes_sha256(pointer_bytes)?
+    val result = _verify_registry_graph_receipt(parent, registry, root_package, file, pointer_digest)?
+    require_unchanged_package_pointer(parent, pointer_digest)?
+    Ok(result)
+
+fn _verify_registry_graph_receipt(parent: text, registry: text, root_package: text,
+        file: [u8], pointer_digest: text) -> Result<VerifiedRegistryGraphBytes, text>:
     val receipt = _graph_parse_record(file)?
     if _release_text(receipt, "schema")? != "simple-registry-graph-generation/1" or
             _release_text(receipt, "registry")? != registry or _release_text(receipt, "root_package")? != root_package:
@@ -410,10 +417,6 @@ pub fn verify_active_registry_graph_bytes(parent: text, registry: text,
         bytes = proof.bytes + bytes
     if not seen.contains_key(root_package):
         return Err("Active graph is missing its root package")
-    val pointer_digest = package_bytes_sha256(pointer_bytes)?
-    val current = file_read_under_root_bytes(parent, REGISTRY_GRAPH_POINTER, 8192)?
-    if package_bytes_sha256(current)? != pointer_digest:
-        return Err("Active graph pointer changed during verification")
     Ok(VerifiedRegistryGraphBytes(pointer_sha256: pointer_digest, packages: nodes.len(),
         proof: PackageGenerationByteProof(file_count: files, bytes: bytes), retained_payload_roots: retained_payload_roots))
 
@@ -438,3 +441,54 @@ fn _verify_active_registry_graph_node(node: SdnValue, registry: text, name: text
             _release_text(receipt, "sidecar_sha256")? != _release_text(node, "sidecar_sha256")?:
         return Err("Active graph node receipt identity mismatch")
     verify_bound_generation_member_bytes(payload, receipt)
+
+# Positive active and immediately previous committed reachability evidence.
+# This is not a collection plan: other roots and in-progress preparation may
+# exist, and the witness is valid only for the observed pointer bytes.
+pub struct VerifiedRegistryGraphRetention:
+    pointer_sha256: text
+    active_payload_roots: [text]
+    rollback_payload_roots: [text]
+
+pub fn verify_registry_graph_retention(parent: text, registry: text,
+        root_package: text) -> Result<VerifiedRegistryGraphRetention, text>:
+    val active = verify_active_registry_graph_bytes(parent, registry, root_package)?
+    val pointer_bytes = file_read_under_root_bytes(parent, REGISTRY_GRAPH_POINTER, 8192)?
+    if package_bytes_sha256(pointer_bytes)? != active.pointer_sha256:
+        return Err("Graph pointer changed during retention verification")
+    val pointer = _graph_parse_record(pointer_bytes)?
+    val previous_digest = _release_text(pointer, "previous_receipt_sha256")?
+    val previous_path = _release_text(pointer, "previous_receipt_path")?
+    var rollback_roots: [text] = []
+    if previous_digest != "" or previous_path != "":
+        rollback_roots = _verify_graph_rollback_roots(parent, registry, root_package, previous_digest, previous_path, active.pointer_sha256)?
+    require_unchanged_package_pointer(parent, active.pointer_sha256)?
+    Ok(VerifiedRegistryGraphRetention(pointer_sha256: active.pointer_sha256,
+        active_payload_roots: active.retained_payload_roots, rollback_payload_roots: rollback_roots))
+
+fn _verify_graph_rollback_roots(parent: text, registry: text, root_package: text,
+        digest: text, path: text, pointer_digest: text) -> Result<[text], text>:
+    if not sha256_lower_hex_valid(digest):
+        return Err("Rollback receipt digest is invalid")
+    if path == "graph-" + digest + ".sdn":
+        val file = file_read_under_root_bytes(parent, path, REGISTRY_GRAPH_RECEIPT_MAX)?
+        if package_bytes_sha256(file)? != digest:
+            return Err("Rollback graph receipt digest mismatch")
+        val verified = _verify_registry_graph_receipt(parent, registry, root_package, file, pointer_digest)?
+        return Ok(verified.retained_payload_roots)
+    if not path.ends_with(".sdn"):
+        return Err("Rollback receipt path is invalid")
+    val generation = path.substring(0, path.byte_len() - 4)
+    val payload = host_path_canonical(parent) + "/" + generation
+    if _package_stage_generation(host_path_canonical(parent), payload)? != generation or not dir_is_real_no_follow(payload):
+        return Err("Rollback generation is unavailable")
+    val bytes = file_read_under_root_bytes(parent, path, 4194304)?
+    if package_bytes_sha256(bytes)? != digest:
+        return Err("Rollback generation receipt digest mismatch")
+    val receipt = decode_installed_generation_receipt(bytes)?
+    if _release_text(receipt, "schema")? != "simple-package-generation/1" or
+            _release_text(receipt, "registry")? != registry or _release_text(receipt, "package")? != root_package or
+            _release_text(receipt, "generation")? != generation:
+        return Err("Rollback generation receipt identity mismatch")
+    verify_bound_generation_member_bytes(payload, receipt)?
+    Ok([payload])

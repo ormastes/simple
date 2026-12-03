@@ -34,7 +34,20 @@ static int simple_runtime_filter_startup_args(int argc, char **argv,
     int target = 0;
     enum { inline_capacity = 8 };
     static char *inline_argv[inline_capacity + 1];
-    int use_inline = argc >= 0 && argc <= inline_capacity;
+    if (argc <= 1 || argv == NULL) {
+        /* No option tokens exist. Snapshot argv[0] before releasing a
+         * previously published heap view, which may also be the input. */
+        int count = argc == 1 && argv != NULL;
+        if (count) inline_argv[0] = argv[0];
+        inline_argv[count] = NULL;
+        if (*owned_argv) {
+            free(*owned_argv);
+            *owned_argv = NULL;
+        }
+        *visible_argv = inline_argv;
+        return count;
+    }
+    int use_inline = argc <= inline_capacity;
     char **filtered = use_inline ? inline_argv :
         (char**)malloc(((size_t)argc + 1) * sizeof(char*));
     if (!filtered) {
@@ -44,7 +57,7 @@ static int simple_runtime_filter_startup_args(int argc, char **argv,
     if (argc > 0) filtered[target++] = argv[0];
     for (source = 1; source < argc; source++) {
         char *arg = argv[source];
-        enum simple_startup_arg_kind kind = simple_startup_arg_kind(arg);
+        enum simple_startup_arg_kind kind = arg ? simple_startup_arg_kind(arg) : SIMPLE_STARTUP_ARG_OTHER;
         if (kind == SIMPLE_STARTUP_ARG_DELIMITER) {
             /* The delimiter and every following token are application-owned.
              * memmove also permits reinitializing from the previous inline

@@ -1,6 +1,7 @@
 use compiler.backend.linker.macho.input.{MachOInput, macho_put}
 use compiler.backend.linker.macho.layout.{MachOLayout, macho_align, macho_segment, macho_section_header_64, macho_section_ignored}
 use compiler.backend.linker.macho.provider_types.{MachOProviderV1}
+use compiler.backend.linker.macho.export_trie.{macho_encode_exports_trie}
 use compiler.backend.linker.macho.hosted_fixups.{MachOHostedFixups, macho_hosted_bind_stream, macho_hosted_rebase_stream}
 use compiler.backend.linker.macho.hosted_signature.{macho_hosted_sign, macho_hosted_signature_size}
 use compiler.backend.linker.macho.symbols.{MachOBinding}
@@ -75,7 +76,15 @@ fn macho_hosted_dead_strip_live(inputs: [MachOInput], definitions: {text: MachOB
                 val sec_ignored = macho_section_ignored(section.segname, section.sectname, allow_darwin_abi)
                 input_ignored.push(sec_ignored)
                 val sec_init_root = not sec_ignored and (section.flags & 255) == 9
-                val sec_live = (not sec_ignored) and (sec_init_root or not macho_hosted_section_dead_strippable(section.segname))
+                val sec_meta_root = not sec_ignored and (
+                    section.sectname == "__xray_fn_slots" or
+                    section.sectname == "xray_instr_map" or
+                    section.sectname == "__xray_instr_map" or
+                    section.sectname == "xray_fn_idx" or
+                    section.sectname == "__xray_fn_idx" or
+                    section.sectname == "__objc_imageinfo"
+                )
+                val sec_live = (not sec_ignored) and (sec_init_root or sec_meta_root or not macho_hosted_section_dead_strippable(section.segname))
                 input_live.push(sec_live)
                 input_queued.push(sec_live)
                 if sec_live:
@@ -93,6 +102,11 @@ fn macho_hosted_dead_strip_live(inputs: [MachOInput], definitions: {text: MachOB
         if retained != "" and not root_seen.has(retained):
             root_seen[retained] = true
             roots.push(retained)
+    if allow_darwin_abi:
+        for darwin_root in ["___simple_darwin_xray_host_edge_v1", "___simple_darwin_xray_edge_v1"]:
+            if not root_seen.has(darwin_root):
+                root_seen[darwin_root] = true
+                roots.push(darwin_root)
     for root in roots:
         if definitions.has(root):
             val binding = definitions[root]
@@ -201,18 +215,118 @@ fn macho_hosted_stubs(bytes: [u8], got: i64, stubs: i64, values: [i64], arm: boo
             for pad in 6..16: out[at + pad] = 0x90u8
     Ok(out)
 
+fn _macho_hosted_symtab_bytes(layout: MachOLayout, entry_name: text, entry: i64,
+        exported_symbols: [(text, i64)]) -> (i64, [u8], [u8]):
+    var raw_syms: [(text, i64)] = []
+    if entry_name != "":
+        raw_syms.push((entry_name, entry))
+    for pair in exported_symbols:
+        raw_syms.push((pair.0, 0x100000000 + pair.1))
+    var sym_seen: {text: bool} = {}
+    var sym_entries: [(text, i64)] = []
+    for pair in raw_syms:
+        if pair.0 != "" and not sym_seen.has(pair.0):
+            sym_seen[pair.0] = true
+            sym_entries.push(pair)
+    var si: i64 = 0
+    while si < sym_entries.len():
+        var sj: i64 = si + 1
+        while sj < sym_entries.len():
+            if sym_entries[sj].0 < sym_entries[si].0:
+                val tmp = sym_entries[si]
+                sym_entries[si] = sym_entries[sj]
+                sym_entries[sj] = tmp
+            sj = sj + 1
+        si = si + 1
+    var data_sec_ranges: [(i64, i64, i64)] = []
+    var next_ord: i64 = 2
+    if layout.mod_init_size > 0:
+        val start = 0x100000000 + layout.mod_init_offset
+        data_sec_ranges.push((next_ord, start, start + layout.mod_init_size))
+        next_ord = next_ord + 1
+    if layout.xray_slots_size > 0:
+        val start = 0x100000000 + layout.xray_slots_offset
+        data_sec_ranges.push((next_ord, start, start + layout.xray_slots_size))
+        next_ord = next_ord + 1
+    if layout.has_local_tls:
+        if layout.tls_vars_size > 0:
+            val start = 0x100000000 + layout.tls_vars_offset
+            data_sec_ranges.push((next_ord, start, start + layout.tls_vars_size))
+            next_ord = next_ord + 1
+        if layout.tls_data_size > 0:
+            val start = 0x100000000 + layout.tls_data_offset
+            data_sec_ranges.push((next_ord, start, start + layout.tls_data_size))
+            next_ord = next_ord + 1
+        if layout.tls_bss_size > 0:
+            val start = 0x100000000 + layout.tls_bss_offset
+            data_sec_ranges.push((next_ord, start, start + layout.tls_bss_size))
+            next_ord = next_ord + 1
+    var strtab: [u8] = [0u8]
+    var sym_bytes: [u8] = []
+    for sym in sym_entries:
+        val sym_name = sym.0
+        val sym_addr = sym.1
+        val n_strx = strtab.len()
+        for k in 0..sym_name.byte_len():
+            strtab.push(sym_name.byte_at(k) as u8)
+        strtab.push(0u8)
+        var n_type: i64 = 0x0f
+        var n_sect: i64 = 1
+        if sym_addr < 0x100000000:
+            n_type = 0x03
+            n_sect = 0
+        elif sym_addr >= 0x100000000 + layout.data_offset:
+            for sec_r in data_sec_ranges:
+                if sym_addr >= sec_r.1 and sym_addr < sec_r.2:
+                    n_sect = sec_r.0
+                    break
+        for b_idx in 0..4:
+            sym_bytes.push(((n_strx >> (b_idx * 8)) & 255) as u8)
+        sym_bytes.push(n_type as u8)
+        sym_bytes.push(n_sect as u8)
+        sym_bytes.push(0u8)
+        sym_bytes.push(0u8)
+        for b_idx in 0..8:
+            sym_bytes.push(((sym_addr >> (b_idx * 8)) & 255) as u8)
+    while strtab.len() % 8 != 0:
+        strtab.push(0u8)
+    (sym_entries.len(), sym_bytes, strtab)
+
 fn macho_hosted_image(payload: [u8], layout: MachOLayout, libraries: [MachOProviderV1],
         fixups: MachOHostedFixups, entry: i64, arm: bool, minimum_os: i64, sdk: i64,
-        identifier: text, rpaths: [text], limit: i64) -> Result<[u8], text>:
+        identifier: text, rpaths: [text], limit: i64, stack_size: i64 = 0,
+        exported_symbols: [(text, i64)] = [], hosted_darwin_abi: bool = false,
+        entry_name: text = "_main") -> Result<[u8], text>:
     val rebases = macho_hosted_rebase_stream(fixups.rebases, layout.data_offset)
     val binds = macho_hosted_bind_stream(fixups.binds, layout.data_offset)
+    val export_bytes = macho_encode_exports_trie(exported_symbols)
+    val export_raw_len = export_bytes.len()
     val linkedit = macho_align(payload.len(), 0x4000)
     if linkedit > limit or rebases.len() > limit - linkedit: return Err("hosted rebase stream exceeds image budget")
     val bind_offset = linkedit + rebases.len()
     if binds.len() > limit - bind_offset: return Err("hosted bind stream exceeds image budget")
     val export_offset = bind_offset + binds.len()
-    if 2 > limit - export_offset: return Err("hosted export trie exceeds image budget")
-    val signature_offset = macho_align(export_offset + 2, 16)
+    if export_raw_len > limit - export_offset: return Err("hosted export trie exceeds image budget")
+    var nsyms: i64 = 0
+    var sym_bytes: [u8] = []
+    var strtab: [u8] = []
+    var sym_offset: i64 = 0
+    var str_offset: i64 = 0
+    var signature_offset: i64 = 0
+    if hosted_darwin_abi:
+        val sym_built = _macho_hosted_symtab_bytes(layout, entry_name, entry, exported_symbols)
+        nsyms = sym_built.0
+        sym_bytes = sym_built.1
+        strtab = sym_built.2
+        sym_offset = macho_align(export_offset + export_raw_len, 8)
+        if sym_offset > limit or sym_bytes.len() > limit - sym_offset:
+            return Err("hosted symtab exceeds image budget")
+        str_offset = sym_offset + sym_bytes.len()
+        if strtab.len() > limit - str_offset:
+            return Err("hosted strtab exceeds image budget")
+        signature_offset = macho_align(str_offset + strtab.len(), 16)
+    else:
+        signature_offset = macho_align(export_offset + export_raw_len, 16)
     val signature_size = macho_hosted_signature_size(signature_offset, identifier)
     if signature_offset > limit or signature_size > limit - signature_offset: return Err("hosted signature exceeds image budget")
     val image_size = signature_offset + signature_size
@@ -224,12 +338,15 @@ fn macho_hosted_image(payload: [u8], layout: MachOLayout, libraries: [MachOProvi
     var data_sect_count: i64 = 0
     if layout.mod_init_size > 0:
         data_sect_count = data_sect_count + 1
+    if layout.xray_slots_size > 0:
+        data_sect_count = data_sect_count + 1
     if layout.has_local_tls:
         if layout.tls_vars_size > 0: data_sect_count = data_sect_count + 1
         if layout.tls_data_size > 0: data_sect_count = data_sect_count + 1
         if layout.tls_bss_size > 0: data_sect_count = data_sect_count + 1
     val data_cmd_size = 72 + data_sect_count * 80
-    var command_size: i64 = 288 + data_sect_count * 80 + 48 + 24 + 32 + 24 + 16 + 24 + system_size
+    val abi_extra_cmd_size: i64 = if hosted_darwin_abi: 184 else: 0
+    var command_size: i64 = 288 + data_sect_count * 80 + 48 + 24 + 32 + 24 + 16 + 24 + abi_extra_cmd_size + system_size
     for library in libraries: command_size = command_size + macho_align(24 + library.install_name.len() + 1, 8)
     for path in rpaths: command_size = command_size + macho_align(12 + path.len() + 1, 8)
     if command_size > 0x4000 - 32: return Err("hosted load commands exceed reserved header")
@@ -239,20 +356,33 @@ fn macho_hosted_image(payload: [u8], layout: MachOLayout, libraries: [MachOProvi
     out = macho_put(out, 4, 4, if arm: 0x0100000c else: 0x01000007)
     out = macho_put(out, 8, 4, if arm: 0 else: 3)
     out = macho_put(out, 12, 4, 2)
-    out = macho_put(out, 16, 4, 10 + libraries.len() + rpaths.len() + (if system_declared: 0 else: 1))
+    val base_ncmds: i64 = if hosted_darwin_abi: 12 else: 10
+    out = macho_put(out, 16, 4, base_ncmds + libraries.len() + rpaths.len() + (if system_declared: 0 else: 1))
     out = macho_put(out, 20, 4, command_size)
     out = macho_put(out, 24, 4, if layout.has_local_tls: 0xa00085 else: 0x200085)
     out = macho_segment(out, 32, "__PAGEZERO", 0, 0x100000000, 0, 0, 0)
-    out = macho_segment(out, 104, "__TEXT", 0x100000000, layout.data_offset, 0, layout.data_offset, 5)
+    if hosted_darwin_abi:
+        out = macho_segment(out, 104, "__TEXT", 0x100000000, layout.data_offset, 0, layout.data_offset, 5, 1, 152)
+        val text_sec_size = if layout.data_offset > 0x4000: layout.data_offset - 0x4000 else: 0
+        out = macho_section_header_64(out, 176, "__text", "__TEXT",
+            0x100004000, text_sec_size, 0x4000, 2, 0x80000400)
+    else:
+        out = macho_segment(out, 104, "__TEXT", 0x100000000, layout.data_offset, 0, layout.data_offset, 5)
+    val data_cmd_at: i64 = if hosted_darwin_abi: 256 else: 176
     val data_vm_end = macho_align(if layout.size > linkedit: layout.size else: linkedit, 0x4000)
-    out = macho_segment(out, 176, "__DATA", 0x100000000 + layout.data_offset,
+    out = macho_segment(out, data_cmd_at, "__DATA", 0x100000000 + layout.data_offset,
         data_vm_end - layout.data_offset, layout.data_offset, linkedit - layout.data_offset, 3,
         data_sect_count, data_cmd_size)
-    var sect_at: i64 = 248
+    var sect_at: i64 = data_cmd_at + 72
     if layout.mod_init_size > 0:
         out = macho_section_header_64(out, sect_at, "__mod_init_func", "__DATA",
             0x100000000 + layout.mod_init_offset, layout.mod_init_size,
             layout.mod_init_offset, layout.mod_init_align, 0x09)
+        sect_at = sect_at + 80
+    if layout.xray_slots_size > 0:
+        out = macho_section_header_64(out, sect_at, "__xray_fn_slots", "__DATA",
+            0x100000000 + layout.xray_slots_offset, layout.xray_slots_size,
+            layout.xray_slots_offset, layout.xray_slots_align, 0x00)
         sect_at = sect_at + 80
     if layout.has_local_tls:
         if layout.tls_vars_size > 0:
@@ -270,7 +400,7 @@ fn macho_hosted_image(payload: [u8], layout: MachOLayout, libraries: [MachOProvi
                 0x100000000 + layout.tls_bss_offset, layout.tls_bss_size,
                 0, layout.tls_bss_align, 0x12)
             sect_at = sect_at + 80
-    val linkedit_cmd_at = 176 + data_cmd_size
+    val linkedit_cmd_at = data_cmd_at + data_cmd_size
     out = macho_segment(out, linkedit_cmd_at, "__LINKEDIT", 0x100000000 + data_vm_end,
         macho_align(image_size - linkedit, 0x4000), linkedit, image_size - linkedit, 1)
     var at: i64 = linkedit_cmd_at + 72
@@ -281,11 +411,30 @@ fn macho_hosted_image(payload: [u8], layout: MachOLayout, libraries: [MachOProvi
     out = macho_put(out, at + 16, 4, bind_offset)
     out = macho_put(out, at + 20, 4, binds.len())
     out = macho_put(out, at + 40, 4, export_offset)
-    out = macho_put(out, at + 44, 4, 2)
+    out = macho_put(out, at + 44, 4, export_raw_len)
     at = at + 48
+    if hosted_darwin_abi:
+        out = macho_put(out, at, 4, 2)
+        out = macho_put(out, at + 4, 4, 24)
+        out = macho_put(out, at + 8, 4, sym_offset)
+        out = macho_put(out, at + 12, 4, nsyms)
+        out = macho_put(out, at + 16, 4, str_offset)
+        out = macho_put(out, at + 20, 4, strtab.len())
+        at = at + 24
+        out = macho_put(out, at, 4, 11)
+        out = macho_put(out, at + 4, 4, 80)
+        out = macho_put(out, at + 8, 4, 0)
+        out = macho_put(out, at + 12, 4, 0)
+        out = macho_put(out, at + 16, 4, 0)
+        out = macho_put(out, at + 20, 4, nsyms)
+        out = macho_put(out, at + 24, 4, nsyms)
+        out = macho_put(out, at + 28, 4, 0)
+        at = at + 80
     out = macho_put(out, at, 4, 0x80000028)
     out = macho_put(out, at + 4, 4, 24)
     out = macho_put(out, at + 8, 8, entry - 0x100000000)
+    if stack_size > 0:
+        out = macho_put(out, at + 16, 8, stack_size)
     at = at + 24
     out = macho_put(out, at, 4, 14)
     out = macho_put(out, at + 4, 4, 32)
@@ -330,6 +479,10 @@ fn macho_hosted_image(payload: [u8], layout: MachOLayout, libraries: [MachOProvi
     out = macho_put(out, at + 12, 4, signature_size)
     for index in 0..rebases.len(): out[linkedit + index] = rebases[index]
     for index in 0..binds.len(): out[bind_offset + index] = binds[index]
+    for index in 0..export_bytes.len(): out[export_offset + index] = export_bytes[index]
+    if hosted_darwin_abi:
+        for index in 0..sym_bytes.len(): out[sym_offset + index] = sym_bytes[index]
+        for index in 0..strtab.len(): out[str_offset + index] = strtab[index]
     # Content-derived UUID is fixed before hashing signed pages. This digest is
     # over the unsigned image with the UUID bytes initially zero, avoiding a cycle.
     val identity_hex = sha256_u8_fast_hex(out[0:signature_offset])

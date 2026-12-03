@@ -645,11 +645,24 @@ class BrowserScriptBlock:
             csp_policy: self.csp_policy
         )
 
+# Lifecycle of one image binding. A discovered source has not been started;
+# every entry of `BrowserSession.admitted_image_sources` carries one of the
+# other four states. Only an `admitted` binding owns a non-empty
+# `render_resource_key` (an opaque `simple-render-image:<n>` key, issued once
+# per session and never reused); `blocked` (CSP), `limit` (resource cap) and
+# `failed` (load error) bindings keep an empty key and paint as blocked.
+pub val BROWSER_IMAGE_DISCOVERED: text = "discovered"
+pub val BROWSER_IMAGE_ADMITTED: text = "admitted"
+pub val BROWSER_IMAGE_BLOCKED: text = "blocked"
+pub val BROWSER_IMAGE_LIMIT: text = "limit"
+pub val BROWSER_IMAGE_FAILED: text = "failed"
+
 class BrowserImageSource:
     authored_src: text
     resolved_url: text
     resource_key: text
     render_resource_key: text
+    load_state: text
     render_node_id: i64
     render_node_kind: text
     source_offset: i64
@@ -670,6 +683,7 @@ class BrowserImageSource:
             resolved_url: resolved_url,
             resource_key: resource_key,
             render_resource_key: "",
+            load_state: BROWSER_IMAGE_DISCOVERED,
             render_node_id: -1,
             render_node_kind: "",
             source_offset: -1,
@@ -684,18 +698,23 @@ class BrowserImageSource:
             resolved_url: self.resolved_url,
             resource_key: self.resource_key,
             render_resource_key: self.render_resource_key,
+            load_state: self.load_state,
             render_node_id: self.render_node_id,
             render_node_kind: self.render_node_kind,
             source_offset: source_offset,
             csp_policy: csp_policy
         )
 
-    me with_render_resource_key(render_resource_key: text) -> BrowserImageSource:
+    # `render_resource_key` is non-empty only for BROWSER_IMAGE_ADMITTED.
+    me with_binding(
+        load_state: text, render_resource_key: text
+    ) -> BrowserImageSource:
         BrowserImageSource(
             authored_src: self.authored_src,
             resolved_url: self.resolved_url,
             resource_key: self.resource_key,
             render_resource_key: render_resource_key,
+            load_state: load_state,
             render_node_id: self.render_node_id,
             render_node_kind: self.render_node_kind,
             source_offset: self.source_offset,
@@ -710,6 +729,7 @@ class BrowserImageSource:
             resolved_url: self.resolved_url,
             resource_key: self.resource_key,
             render_resource_key: self.render_resource_key,
+            load_state: self.load_state,
             render_node_id: render_node_id,
             render_node_kind: render_node_kind,
             source_offset: self.source_offset,
@@ -3168,9 +3188,14 @@ impl BrowserRuntimeState:
                         if next_id != prev_id_snap:
                             identity_changed = true
                     mutation_bytes = mutation_bytes + element_bytes
+                    # Dropping a url() also counts: reconcile must retire the
+                    # node's failed/blocked binding so a later re-set retries.
                     if (
                         next_style != prev_style_snap and
-                        next_style.lower().contains("url(")
+                        (
+                            next_style.lower().contains("url(") or
+                            prev_style_snap.lower().contains("url(")
+                        )
                     ):
                         image_source_changed = true
             index = index + 1
@@ -3324,6 +3349,11 @@ class BrowserSession:
     wasm_modules: [BrowserWasmModuleRecord]
     image_resources: [SimpleOsHostGpuImageResource]
     admitted_image_sources: [BrowserImageSource]
+    # Monotonic per-session source of `simple-render-image:<n>` and
+    # `simple-blocked-image:<n>` numbers. Never derived from a list length
+    # and never reset, so pruning a binding cannot hand its number to a new
+    # image while another binding still renders under it.
+    next_image_render_key_id: i64
     home_url: text
     favorite_links: [Pair<text, text>]
     address_draft: text
@@ -3447,6 +3477,7 @@ class BrowserSession:
             wasm_modules: [],
             image_resources: [],
             admitted_image_sources: [],
+            next_image_render_key_id: 0,
             home_url: "about:blank",
             favorite_links: [],
             address_draft: "",

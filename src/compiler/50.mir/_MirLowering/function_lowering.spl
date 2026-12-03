@@ -815,6 +815,8 @@ impl MirLowering:
         val caller_literal_dests: Dict<i64, bool> = self.literal_object_dest_locals
         val caller_frame_loops: [i64] = self.returned_struct_release_frame_loops
         val caller_fresh_object_symbol: i64 = self.current_fresh_object_symbol
+        val caller_borrow_proof_syms: Dict<i64, bool> = self.object_borrow_proof_syms
+        val caller_proof_suffix_skipped: bool = self.object_proof_suffix_skipped
         val array_move_sites = if am_block_has_place_let(fn_.body):
             array_move_sites_for(fn_.body, self.symbols, self.array_move_ctor_tables(fn_.body))
         else:
@@ -1648,6 +1650,8 @@ impl MirLowering:
         self.literal_object_dest_locals = caller_literal_dests
         self.returned_struct_release_frame_loops = caller_frame_loops
         self.current_fresh_object_symbol = caller_fresh_object_symbol
+        self.object_borrow_proof_syms = caller_borrow_proof_syms
+        self.object_proof_suffix_skipped = caller_proof_suffix_skipped
         fn_result
 
     me lower_vulkan_kernel_param_type(param: HirParam) -> MirType:
@@ -2027,6 +2031,23 @@ impl MirLowering:
                     ]))
                 case _:
                     self.type_payload_decode_failed("HirTypeKind.Optional", type_.span)
+        # Predispatch Array/Slice like Dict/Named/Optional above: overlapping
+        # `Array` variant names in MIR scope can mis-dispatch in the broad match.
+        val array_type_disc = _sffi_hir_type_discriminant(HirTypeKind.Array(type_, None))
+        if _sffi_hir_type_discriminant(type_.kind) == array_type_disc:
+            match type_.kind:
+                case HirTypeKind.Array(element, size):
+                    val array_size = if size != None: size else: 0
+                    return MirType(kind: MirTypeKind.Array(self.lower_collection_element_type(element, type_), array_size))
+                case _:
+                    self.type_payload_decode_failed("HirTypeKind.Array", type_.span)
+        val slice_type_disc = _sffi_hir_type_discriminant(HirTypeKind.Slice(type_))
+        if _sffi_hir_type_discriminant(type_.kind) == slice_type_disc:
+            match type_.kind:
+                case HirTypeKind.Slice(element):
+                    return MirType(kind: MirTypeKind.Slice(self.lower_collection_element_type(element, type_)))
+                case _:
+                    self.type_payload_decode_failed("HirTypeKind.Slice", type_.span)
         match type_.kind:
             case HirTypeKind.Int(bits, signed):
                 if signed:
@@ -2331,6 +2352,10 @@ impl MirLowering:
             # unreachable suffix (including the tail) would finalize it again
             # and replace both the live instructions and its terminator.
             if self.builder.current_block_has_explicit_terminator():
+                # todo 611: an unreachable suffix is never lowered, so a lend
+                # counted there is never confirmed (not a failed proof).
+                if blk_i + 1 < block_stmts.len() or block.has:
+                    self.object_proof_suffix_skipped = true
                 self.pop_struct_release_frame_v1(false)
                 return None
             if trace_enabled:
