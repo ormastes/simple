@@ -12,11 +12,20 @@
 # Design: doc/05_design/ui/web/page_canvas_image_channel.md.
 
 use std.spec.{describe, it, expect}
-use std.io_runtime.{file_read, env_set}
+use std.io_runtime.{file_read, env_get, env_set}
 use std.nogc_sync_mut.sffi.io.{file_read_bytes}
 use std.common.image.png_decode.{decode_png_to_argb}
 use std.gc_async_mut.gpu.browser_engine.script.canvas_api.{canvas_create, canvas_measure_text}
-use std.gc_async_mut.gpu.browser_engine.script.page_canvas_replay.{page_canvas_parse_number}
+use std.gc_async_mut.gpu.browser_engine.script.page_canvas_replay.{page_canvas_parse_number, page_canvas_resources}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale_with_images,
+    web_draw_ir_gpu_route_policy_reset, web_draw_ir_gpu_route_policy_consult_count,
+    web_draw_ir_gpu_route_last_evidence
+}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_ui_access.*
 use std.gc_async_mut.gpu.browser_engine.script.page_canvas_bridge.{
     page_canvas_run_scripts, simple_web_page_canvas_render_at_device_scale,
     simple_web_page_canvas_render_pixels_at_device_scale
@@ -126,7 +135,7 @@ describe "two page <canvas> elements through the default render paths":
         val expected = canvas_measure_text(ctx, "Simple")
         print "two_canvas_measure js={w} simple={expected}"
         expect(expected > 40.0).to_equal(true)
-        expect(absd((w * 1000000.0) as i32, (expected * 1000000.0) as i32) <= 1).to_equal(true)
+        expect(w).to_equal(expected)
 
     it "records strokeText with its align and baseline":
         val html = "<canvas id=\"s\" width=\"40\" height=\"20\"></canvas><script>var s = document.getElementById('s').getContext('2d'); s.textAlign = 'center'; s.textBaseline = 'middle'; s.strokeText('hi', 20, 10);</script>"
@@ -147,7 +156,7 @@ describe "two page <canvas> elements through the default render paths":
         expect(inked(p1, 1, 8, 8, 128, 78)).to_equal(120 * 70)
         expect(inked(p1, 1, 140, 4, 200, 38)).to_be_greater_than(52 * 30 - 1)
 
-    it "Vulkan == cpu_simd byte for byte at 4x and 1x, and on the GPU paint route":
+    it "Vulkan == cpu_simd byte for byte at 4x and 1x":
         val html = file_read(PAGE)
         val r = simple_web_page_canvas_render_at_device_scale(html, CSS_W, CSS_H, 4, "vulkan")
         print "two_canvas_vk backend={r.resolved_backend} source={r.readback.source}"
@@ -160,17 +169,18 @@ describe "two page <canvas> elements through the default render paths":
         val vk1 = simple_web_page_canvas_render_pixels_at_device_scale(html, CSS_W, CSS_H, 1, "vulkan")
         expect(vk1.len()).to_equal(cpu1().len())
         expect(px_off(vk1, cpu1(), 0)).to_equal(0)
-        val _ = env_set("SIMPLE_WEB_GPU_PAINT", "1")
-        val gp4 = simple_web_page_canvas_render_pixels_at_device_scale(html, CSS_W, CSS_H, 4, "vulkan")
-        val _r = env_set("SIMPLE_WEB_GPU_PAINT", "0")
-        expect(gp4.len()).to_equal(cpu4().len())
-        expect(px_off(gp4, cpu4(), 0)).to_equal(0)
 
-    it "the session render paints the canvases (simple_web_render_html_with_scripts_to_rgba_pixels)":
+    it "the session renders paint the canvases (script renderer, BrowserSession.render)":
         val px = rgba_to_argb(simple_web_render_html_with_scripts_to_rgba_pixels(file_read(PAGE), CSS_W as i64, CSS_H as i64))
         expect(px.len()).to_equal(CSS_W * CSS_H)
         expect(inked(px, 1, 8, 8, 128, 78)).to_equal(120 * 70)
         expect(inked(px, 1, 140, 4, 200, 38)).to_be_greater_than(52 * 30 - 1)
+        var session = BrowserSession.new()
+        val _ = session.open_html("about:document", file_read(PAGE))
+        val r = session.render(CSS_W, CSS_H)
+        expect(r.pixel_data.len()).to_equal(CSS_W * CSS_H)
+        expect(inked(r.pixel_data, 1, 8, 8, 128, 78)).to_equal(120 * 70)
+        expect(inked(r.pixel_data, 1, 140, 4, 200, 38)).to_be_greater_than(52 * 30 - 1)
 
     it "px off vs Chrome 159 CPU raster stays under the measured ceilings":
         val c4 = decode_png_to_argb(file_read_bytes(CHROME4)).unwrap()
@@ -183,3 +193,28 @@ describe "two page <canvas> elements through the default render paths":
         print "two_canvas_chrome_px_off k4={off4} k1={off1}"
         expect(off4 <= CHROME4_PX_OFF_CEILING).to_equal(true)
         expect(off1 <= CHROME1_PX_OFF_CEILING).to_equal(true)
+
+    # Last: it sets SIMPLE_WEB_GPU_PAINT and restores the prior value.
+    it "SIMPLE_WEB_GPU_PAINT route: 3 sampling frames, gpu leg pixel-exact with the canvas images":
+        val html = file_read(PAGE)
+        val images = page_canvas_resources(page_canvas_run_scripts(html).canvases, 4)
+        expect(images.len()).to_equal(2)
+        val prior = env_get("SIMPLE_WEB_GPU_PAINT")
+        val _ = env_set("SIMPLE_WEB_GPU_PAINT", "1")
+        web_draw_ir_gpu_route_policy_reset()
+        var frame = 0
+        var off = 0
+        while frame < 3:
+            val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale_with_images(html, CSS_W, CSS_H, 4, "vulkan", images)
+            off = off + (if px.len() == cpu4().len(): px_off(px, cpu4(), 0) else: 1000000)
+            frame = frame + 1
+        val ev = web_draw_ir_gpu_route_last_evidence()
+        val consults = web_draw_ir_gpu_route_policy_consult_count()
+        val _r = env_set("SIMPLE_WEB_GPU_PAINT", prior)
+        print "two_canvas_gpu_route consults={consults} samples={ev.sample_count} match={ev.pixels_match} gpu_proven={ev.gpu_device_proven} complete={ev.commands_complete} off={off}"
+        expect(consults).to_equal(3)
+        expect(ev.sample_count).to_equal(3)
+        expect(ev.pixels_match).to_equal(true)
+        expect(ev.gpu_device_proven).to_equal(true)
+        expect(ev.commands_complete).to_equal(true)
+        expect(off).to_equal(0)
