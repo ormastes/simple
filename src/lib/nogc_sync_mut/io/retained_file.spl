@@ -1,9 +1,12 @@
 # Bounded binary IO with a retained native regular-file handle. Callers close
 # every handle, including failed reads. Parents must be trusted against rename.
-# Windows denies write/delete sharing; Linux checks inode/size/mtime/ctime at
+# Windows denies write/delete sharing; Linux and Darwin rooted readers check inode/size/mtime/ctime at
 # finish. Unsupported host owners fail closed, never fall back to path reads.
 use std.nogc_sync_mut.io.volatile_ops.{volatile_read_u8, volatile_read_u16, volatile_read_u32, volatile_read_u64, volatile_write_u8, volatile_write_u16}
 use std.common.base_encoding.utilities.{base_encoding_text_to_bytes}
+@when(os="macos"):
+use std.nogc_sync_mut.io.descriptor_stat_v1.{descriptor_stat_snapshot_into_v1}
+@end
 @when(os="linux"):
 use std.nogc_sync_mut.io.retained_directory_stage_v1.{retained_stage_directory_fd_v1, retained_stage_file_bytes_v1, retained_stage_leaf_v1}
 use std.nogc_sync_mut.io.anchored_io_linux_v1.anchored_linux_metadata_v1
@@ -361,6 +364,15 @@ fn _retained_metadata(handle: i64) -> Result<(u64, [u8]), text>:
             for index in 136..144: identity.push(volatile_read_u8(ptr + index) as u8)
             valid = true
         _retained_free(empty)
+    @elif(os="macos"):
+    # Existing SDK-backed fstat provider writes a stable 80-byte wire record.
+    # Never decode Darwin struct stat layout or consult the former pathname.
+    if descriptor_stat_snapshot_into_v1(handle, ptr) == 0 and volatile_read_u64(ptr + 72) == 1:
+        size = volatile_read_u64(ptr + 24) as u64
+        for index in 0..24: identity.push(volatile_read_u8(ptr + index) as u8)
+        # Mode/link count/mtime/ctime, but not allocation or access time.
+        for index in 40..72: identity.push(volatile_read_u8(ptr + index) as u8)
+        valid = true
     @end
     @end
     _retained_free(ptr)
@@ -547,6 +559,10 @@ pub fn retained_file_open_under_root_v1(root: text, relative: text, maximum: u64
     @else:
     @when(os="linux"):
     val supported = true
+    @elif(os="macos"):
+    # The interpreter/JIT may not back the native descriptor-stat wire ABI.
+    # Do not acquire a descriptor before refusing an unsupported execution lane.
+    val supported = not rt_is_interpreter_runtime() and not rt_is_jit_runtime()
     @else:
     val supported = false
     @end

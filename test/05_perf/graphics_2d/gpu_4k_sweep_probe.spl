@@ -3,7 +3,11 @@
 
 Env: SWEEP_SCENE = scene2d | web_sparse | web_text | web_list | gui | gui_form2 |
                    ide | ide_oneshot
-     SWEEP_LANE  = software | vulkan | cuda | cuda_vulkan | auto
+     SWEEP_LANE  = software | vulkan | cuda | cuda_vulkan | auto | auto_gpu
+                   (gui scenes: `auto` is the shipped unpinned request; `auto_gpu`
+                   is `auto` with the D1 window band on, so the first frame is
+                   CPU, `device_start_ms` times the deferred device start, and
+                   `rendered`/`source` come from the steady frames)
      SWEEP_FRAMES (default 20), SWEEP_W / SWEEP_H (default 3840x2160)
 Prints one `[4k-sweep]` line: software oracle (cold) ms, first lane frame ms,
 steady median / p95 ms, capacity and RSS KB per steady frame, mismatches vs
@@ -40,6 +44,7 @@ use app.editor.ide_gui_frame.{IdeGuiFrameEngine, ide_render_gui_frame}
 use common.ui.widget.{UIEvent}
 use nogc_sync_mut.ui.session.{UISession}
 use os.compositor.host_wm_theme_bootstrap.{install_default_host_wm_theme}
+use std.gc_async_mut.gpu.engine2d.auto_lane.{ENGINE2D_AUTO_GUI_OUTPUT_MIN_PIXELS}
 use std.gc_async_mut.ui.gui_content_renderer.{
     GuiContentEngineCache, gui_session_content_frame_on_backend
 }
@@ -345,8 +350,13 @@ fn main():
         oracle0 = o_on.frame.pixels
         oracle1 = o_off.frame.pixels
         var cache = GuiContentEngineCache.empty()
+        val deferred = lane == "auto_gpu"
+        val request = if deferred: "auto" else: lane
+        if deferred:
+            cache.auto_gpu_min_pixels = ENGINE2D_AUTO_GUI_OUTPUT_MIN_PIXELS
+            cache.set_output_size(w, h)
         t0 = gpu_perf_now_us()
-        val f0 = cache.render_selected(gui_session(form2, true, w, h), "1", "", 0, 0, w, h, 2, 2, [], lane)
+        val f0 = cache.render_selected(gui_session(form2, true, w, h), "1", "", 0, 0, w, h, 2, 2, [], request)
         first_us = gpu_perf_now_us() - t0
         sources = f0.readback.source
         resolved = f0.resolved_backend
@@ -354,9 +364,16 @@ fn main():
             note = note + " fallback=" + f0.gpu_fallback_reason
         mismatches = mismatches + gpu_perf_count_mismatches(f0.frame.pixels, oracle0)
         unsafe(capabilities: [ffi]): heap_release_sole_u32_array(f0.frame.pixels)
+        if deferred:
+            # D1: the first frame was the CPU engine's; the device starts now,
+            # after it (the hosted loop does this after present). Timed apart.
+            note = note + " first=" + f0.resolved_backend
+            val ds0 = gpu_perf_now_us()
+            val started = cache.start_deferred_devices()
+            note = note + " device_start_ms=" + _ms(gpu_perf_now_us() - ds0) + " started=" + started.to_string()
         var k: i64 = 0
         while k < 2:
-            val wf = cache.render_selected(gui_session(form2, (k % 2) == 1, w, h), "1", "", 0, 0, w, h, 3 + k, 3 + k, [], lane)
+            val wf = cache.render_selected(gui_session(form2, (k % 2) == 1, w, h), "1", "", 0, 0, w, h, 3 + k, 3 + k, [], request)
             unsafe(capabilities: [ffi]): heap_release_sole_u32_array(wf.frame.pixels)
             k = k + 1
         val cap0 = heap_array_capacity_bytes()
@@ -366,8 +383,11 @@ fn main():
             val on = (n % 2) == 0
             val sess = gui_session(form2, on, w, h)
             val t1 = gpu_perf_now_us()
-            val got = cache.render_selected(sess, "1", "", 0, 0, w, h, 10 + n, 10 + n, [], lane)
+            val got = cache.render_selected(sess, "1", "", 0, 0, w, h, 10 + n, 10 + n, [], request)
             samples.push(gpu_perf_now_us() - t1)
+            if deferred and n == 0:
+                sources = got.readback.source
+                resolved = got.resolved_backend
             mismatches = mismatches + gpu_perf_count_mismatches(got.frame.pixels, if on: oracle0 else: oracle1)
             if got.readback.source != sources:
                 note = note + " src=" + got.readback.source
@@ -431,6 +451,6 @@ fn main():
         note = note + " device_frames=" + device_frames.to_string() + "/" + frames.to_string()
         resolved = if device_frames == frames: _rendered_on(lane, "device_readback") else: (if device_frames == 0: "software" else: "mixed")
     val frame_kb = (w.to_i64() * h.to_i64() * 8) / 1024
-    print "[4k-sweep] scene={scene} lane={lane} rendered={resolved} size={w}x{h} jit={is_jit} frames={frames} cold_ms={_ms(cold_us)} first_ms={_ms(first_us)} median_ms={_ms(_pct(samples, 500))} p95_ms={_ms(_pct(samples, 950))} min_ms={_ms(_pct(samples, 0))} max_ms={_ms(_pct(samples, 999))} cap_kb_per_frame={cap_kb} rss_kb_per_frame={rss_kb} frame_kb={frame_kb} rss_total_mb={(_rss_kb() - rss_start) / 1024} hwm_mb={_hwm_kb() / 1024} keep={keep} mismatches={mismatches} source={sources}{note} verdict={gpu_perf_lane_verdict(lane, resolved, sources, device_frames, frames)}"
+    print "[4k-sweep] scene={scene} lane={lane} rendered={resolved} size={w}x{h} jit={is_jit} frames={frames} cold_ms={_ms(cold_us)} first_ms={_ms(first_us)} median_ms={_ms(_pct(samples, 500))} p95_ms={_ms(_pct(samples, 950))} min_ms={_ms(_pct(samples, 0))} max_ms={_ms(_pct(samples, 999))} cap_kb_per_frame={cap_kb} rss_kb_per_frame={rss_kb} frame_kb={frame_kb} rss_total_mb={(_rss_kb() - rss_start) / 1024} hwm_mb={_hwm_kb() / 1024} keep={keep} mismatches={mismatches} source={sources}{note} verdict={gpu_perf_lane_verdict(if lane == "auto_gpu": "vulkan" else: lane, resolved, sources, device_frames, frames)}"
 
 main()

@@ -159,6 +159,16 @@ pub extern "C" fn rt_value_is_bool(v: RuntimeValue) -> bool {
 pub extern "C" fn rt_value_is_heap(v: RuntimeValue) -> bool {
     v.is_heap()
 }
+/// True for an array (word- or byte-packed), false for anything else: nil, a
+/// scalar, or a heap value of another type. The same validated header check
+/// as `rt_array_len_safe`. Twin: `rt_value_is_array` in runtime_native.c.
+/// An array pattern on a subject not declared an array tests it before the
+/// length (hir/lower/expr/control.rs `sequence_condition_typed`).
+#[no_mangle]
+pub extern "C" fn rt_value_is_array(v: RuntimeValue) -> bool {
+    crate::value::heap::get_typed_ptr_packed::<crate::value::RuntimeArray>(v, crate::value::heap::HeapObjectType::Array)
+        .is_some()
+}
 #[no_mangle]
 pub extern "C" fn rt_value_type_tag(v: RuntimeValue) -> u8 {
     v.tag() as u8

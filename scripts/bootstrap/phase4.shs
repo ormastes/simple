@@ -39,6 +39,13 @@ Options:
   --backend=llvm|cranelift         Compiler backend (default: llvm)
   --needed-backends=auto|all|none|csv
                                    Backend dynlibs to build (default: auto)
+  --composition=default|core-host-slim
+                                   Phase 4 composition overlay (default: default)
+  --closure-budget=<N>             Fail if measured source_closure exceeds N (default: 0)
+  --with-slim-acceptance           Run check-slim-core-acceptance.shs after P4b
+  --no-slim-acceptance             Skip check-slim-core-acceptance.shs after P4b
+  --p4-stage5-tools=all|none       Build Stage-5 essential tools during P4b (default: all)
+  --linker=auto|internal|external  Native linker engine (default: auto)
   --link-mode=one-binary           CLI link mode (fixed: one-binary)
   --output=<dir>                   Output / build root
   --build-root=<dir>               Explicit build root (overrides --output)
@@ -85,6 +92,11 @@ release_only=0
 build_mode=file
 backend=llvm
 needed_backends="${SIMPLE_P4_NEEDED_BACKENDS:-auto}"
+composition="${SIMPLE_P4_COMPOSITION:-default}"
+closure_budget="${SIMPLE_P4_CLOSURE_BUDGET:-0}"
+slim_acceptance="${SIMPLE_P4_SLIM_ACCEPTANCE:-auto}"
+p4_stage5_tools="${SIMPLE_P4_STAGE5_TOOLS:-all}"
+build_linker="${SIMPLE_BUILD_LINKER:-auto}"
 link_mode=one-binary
 output_arg=''
 build_root_arg=''
@@ -129,6 +141,7 @@ while [ "$argc" -gt 0 ]; do
   arg=$1; shift; argc=$((argc - 1))
   case "$arg" in
     --build-mode|--compile-mode|--backend|--needed-backends|--p4-needed-backends|\
+    --composition|--closure-budget|--p4-stage5-tools|--linker|\
     --link-mode|--p4-link-mode|--output|--build-root|--source-root|--cache-dir|\
     --seed-dir|--runtime-path|--p2-bin|--p3a-bin|--p3b-bin|--jobs|--threads|\
     --target|--arch|--win-config|--profile|--bootstrap-receipt|--produce-receipt|\
@@ -179,6 +192,31 @@ while [ "$#" -gt 0 ]; do
       case "$needed_backends" in
         ''|*[!A-Za-z0-9_,-]*)
           arg_error "invalid --needed-backends='$needed_backends' (expected auto, all, none, or csv)" ;;
+      esac ;;
+    --composition=*)
+      composition=${1#*=}
+      case "$composition" in
+        default|core-host-slim) ;;
+        *) arg_error "invalid --composition='$composition' (expected default or core-host-slim)" ;;
+      esac ;;
+    --closure-budget=*)
+      closure_budget=${1#*=}
+      case "$closure_budget" in
+        ''|*[!0-9]*) arg_error "invalid --closure-budget='$closure_budget' (expected non-negative integer)" ;;
+      esac ;;
+    --with-slim-acceptance) slim_acceptance=1 ;;
+    --no-slim-acceptance) slim_acceptance=0 ;;
+    --p4-stage5-tools=*)
+      p4_stage5_tools=${1#*=}
+      case "$p4_stage5_tools" in
+        all|none) ;;
+        *) arg_error "invalid --p4-stage5-tools='$p4_stage5_tools' (expected all or none)" ;;
+      esac ;;
+    --linker=*)
+      build_linker=${1#*=}
+      case "$build_linker" in
+        auto|internal|external) ;;
+        *) arg_error "invalid --linker='$build_linker' (expected auto, internal, or external)" ;;
       esac ;;
     --link-mode=*|--p4-link-mode=*)
       _lm=${1#*=}
@@ -474,7 +512,10 @@ build_delegate_args() {
   _bda_phase=$1; shift
   set -- "$@" "--phase=$_bda_phase" "--compile-mode=$compile_mode" "--p4-link-mode=one-binary" \
     "--needed-backends=$resolved_needed_backends" "--backend=$backend" "--win-config=$win_config" \
-    "--non-interactive"
+    "--composition=$composition" "--closure-budget=$closure_budget" \
+    "--p4-stage5-tools=$p4_stage5_tools" "--linker=$build_linker" "--non-interactive"
+  [ "$slim_acceptance" = "1" ] && set -- "$@" --with-slim-acceptance
+  [ "$slim_acceptance" = "0" ] && set -- "$@" --no-slim-acceptance
   [ -n "$target_arg" ] && set -- "$@" "--target=$target_arg"
   [ -n "$jobs" ] && set -- "$@" "--threads=$jobs"
   set -- "$@" "--source-root=$source_root" "--build-root=$build_root" "--runtime-path=$runtime_path"
@@ -608,6 +649,8 @@ compute_debug_cache_key() {
     printf 'build_mode=%s\n' "$build_mode"
     printf 'win_config=%s\n' "$win_config"
     printf 'needed_backends=%s\n' "$resolved_needed_backends"
+    printf 'composition=%s\n' "$composition"
+    printf 'build_linker=%s\n' "$build_linker"
     printf 'xray=%s\n' "$p4_xray"
   } > "$_cdck_tmp" || return 1
   _cdck_key=$(host_sha256_file "$_cdck_tmp" 2>/dev/null) || { rm -f "$_cdck_tmp"; return 1; }
@@ -778,6 +821,8 @@ write_debug_cache_stamp() {
     printf 'build_mode=%s\n' "$build_mode"
     printf 'win_config=%s\n' "$win_config"
     printf 'needed_backends=%s\n' "$resolved_needed_backends"
+    printf 'composition=%s\n' "$composition"
+    printf 'build_linker=%s\n' "$build_linker"
   } > "$_wdcs_tmp" || { rm -f "$_wdcs_tmp"; return 1; }
   mv -f "$_wdcs_tmp" "$p4_debug_stamp" || { rm -f "$_wdcs_tmp"; return 1; }
 }

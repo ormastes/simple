@@ -1040,7 +1040,7 @@ class JsCodeBuilder:
         self.emit(JS_BC_GETG, r, eidx, 0, _bc_is_host_ident(name), self.name_index(name))
         r
 
-    me emit_store_ident(name: text, src_reg: i64, is_decl: bool):
+    me emit_store_ident(name: text, src_reg: i64, decl_kind: i64):
         val did = self.resolve_decl(name)
         if did >= 0 and not self.analysis.decls_is_global[did]:
             val reg = self.analysis.decls_reg[did]
@@ -1054,8 +1054,7 @@ class JsCodeBuilder:
             self.emit(JS_BC_SETUP, src_reg, uidx, 0, 0, 0)
             return
         val eidx = self.expr_index(JsExpression.Identifier(name: name))
-        val dc = if is_decl: 1 else: 0
-        self.emit(JS_BC_PUTG, src_reg, eidx, dc, 0, self.name_index(name))
+        self.emit(JS_BC_PUTG, src_reg, eidx, decl_kind, 0, self.name_index(name))
 
     # Return local register number if `expr` is a direct, uncaptured local identifier, else -1.
     me direct_local_reg(expr: JsExpression) -> i64:
@@ -1391,7 +1390,7 @@ class JsCodeBuilder:
                 val amount = self.load_const(JsValue.Number(v: fdelta))
                 val stepped = self.temp()
                 self.emit(JS_BC_BIN, stepped, old, amount, JS_BC_FAST_SUB, self.name_index("-"))
-                self.emit_store_ident(name, stepped, false)
+                self.emit_store_ident(name, stepped, 0)
                 if is_pre == 1:
                     if dst >= 0 and dst != stepped:
                         self.emit(JS_BC_MOVE, dst, stepped, 0, 0, 0)
@@ -1512,7 +1511,7 @@ class JsCodeBuilder:
                 else:
                     val target_reg = if is_direct_local and not (need_value and dst < 0): self.analysis.decls_reg[did] else: dst
                     res = self.compile_expr(rhs_expr, target_reg)
-                self.emit_store_ident(name, res, false)
+                self.emit_store_ident(name, res, 0)
                 if dst >= 0 and dst != res:
                     self.emit(JS_BC_MOVE, dst, res, 0, 0, 0)
                     return dst
@@ -1793,12 +1792,12 @@ class JsCodeBuilder:
             self.compile_statement(stmts[i], track_result)
             i = i + 1
 
-    me compile_var_bind(name: text, init: JsExpression, is_decl: bool, track_result: bool):
+    me compile_var_bind(name: text, init: JsExpression, decl_kind: i64, track_result: bool):
         val did = self.resolve_decl(name)
         val is_direct = did >= 0 and not self.analysis.decls_is_global[did] and not self.analysis.decls_captured[did]
         val dst = if is_direct: self.analysis.decls_reg[did] elif track_result and self.analysis.is_script: self.result_reg else: -1
         val vreg = self.compile_expr(init, dst)
-        self.emit_store_ident(name, vreg, is_decl)
+        self.emit_store_ident(name, vreg, decl_kind)
         if track_result and self.analysis.is_script and vreg != self.result_reg:
             self.emit(JS_BC_MOVE, self.result_reg, vreg, 0, 0, 0)
 
@@ -1808,11 +1807,11 @@ class JsCodeBuilder:
         self.pending_loop_label = ""
         match stmt:
             JsStatement.VarDecl(name, init):
-                self.compile_var_bind(name, init, true, track_result)
+                self.compile_var_bind(name, init, 1, track_result)
             JsStatement.LetDecl(name, init):
-                self.compile_var_bind(name, init, true, track_result)
+                self.compile_var_bind(name, init, 2, track_result)
             JsStatement.ConstDecl(name, init):
-                self.compile_var_bind(name, init, true, track_result)
+                self.compile_var_bind(name, init, 3, track_result)
             JsStatement.VarHoist(names):
                 if self.analysis.is_script and self.cur_scope == 0:
                     for n in names:
@@ -1943,7 +1942,7 @@ class JsCodeBuilder:
             JsStatement.FnDecl(name, params, body):
                 val dst = if track_result and self.analysis.is_script: self.result_reg else: -1
                 val fn_reg = self.compile_closure(name, params, body, false, dst)
-                self.emit_store_ident(name, fn_reg, true)
+                self.emit_store_ident(name, fn_reg, 1)
                 if track_result and self.analysis.is_script and fn_reg != self.result_reg:
                     self.emit(JS_BC_MOVE, self.result_reg, fn_reg, 0, 0, 0)
             JsStatement.Switch(discriminant, cases):

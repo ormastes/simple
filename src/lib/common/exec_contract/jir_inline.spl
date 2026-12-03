@@ -1,0 +1,323 @@
+# JIR Cross-Function Inliner (Bounded, Non-Recursive, Invalidation-Preserving)
+# MDSOC: feature dimension
+#
+# Inlines small, non-recursive single-return-block JIR callees at `JIR_OP_CALL`
+# sites before `jir_validate_with_imports` / JIT compilation while preserving
+# register types, definite assignment, `JIR_OP_HOST_CALL` boundaries, and
+# tracked invalidation tags.
+
+use std.common.exec_contract.jir_v1.{
+    JirModule, JirFunction, JirBlock, JirInst, JirTerminator, JirSignature,
+    JirImport, JirLimits, jir_limits_hard, jir_instruction_units,
+    jir_lowered_block_count, jir_copy, jir_call, jir_host_call,
+    JIR_MAX_CALL_ARGS,
+    JIR_OP_CONST_I32, JIR_OP_CONST_I64, JIR_OP_CONST_F32, JIR_OP_CONST_F64,
+    JIR_OP_CONST_BOOL, JIR_OP_COPY,
+    JIR_OP_DIV_S, JIR_OP_DIV_U, JIR_OP_REM_S, JIR_OP_REM_U,
+    JIR_OP_I32_WRAP_I64, JIR_OP_I64_EXTEND_I32_U,
+    JIR_OP_F64_CONVERT_I32_S, JIR_OP_I64_TRUNC_F64_S,
+    JIR_OP_SELECT, JIR_OP_CALL, JIR_OP_HOST_CALL,
+    JIR_TERM_RET, JIR_TERM_JUMP,
+    JIR_TYPE_UNIT
+}
+
+pub val JIR_INLINE_MAX_INSTS: i64 = 8
+pub val JIR_INLINE_MAX_PARAMS: i64 = JIR_MAX_CALL_ARGS
+pub val JIR_INLINE_MAX_DEPTH: i64 = 2
+
+# HOST_EFFECT_MAY_TRAP (0x02) | HOST_EFFECT_MAY_REENTER_SCRIPT (0x04) |
+# HOST_EFFECT_MAY_SUSPEND (0x08) | HOST_EFFECT_INVALIDATES_ASSUMPTIONS (0x20)
+val JIR_INLINE_UNSAFE_HOST_EFFECTS: i64 = 0x2E
+
+@allow(primitive_api) # reason: reports cross-function JIR inline count and tracked callee invalidation tags
+pub struct JirInlineResult:
+    module: JirModule
+    inlined_count: i64
+    inlined_callee_indices: [i64]
+    inlined_callee_tags: [i64]
+
+fn _jir_inline_single_ret_block(func: JirFunction) -> i64:
+    val nblocks = func.blocks.len()
+    if nblocks == 0:
+        return -1
+    if nblocks == 1:
+        if func.blocks[0].term.tag == JIR_TERM_RET:
+            return 0
+        return -1
+    # Follow empty prologue jump trampolines (e.g. block 0 -> body block while
+    # block 1 is an unreachable deopt trap) so lowered leaf functions qualify.
+    var cur = 0
+    var hops = 0
+    while hops < nblocks:
+        val blk = func.blocks[cur]
+        if blk.insts.len() == 0 and blk.term.tag == JIR_TERM_JUMP:
+            val nxt = blk.term.target
+            if nxt < 0 or nxt >= nblocks:
+                return -1
+            cur = nxt
+            hops = hops + 1
+            continue
+        if blk.term.tag == JIR_TERM_RET:
+            return cur
+        return -1
+    -1
+
+fn _jir_inline_inst_is_safe(inst: JirInst, imports: [JirImport]) -> bool:
+    if inst.op == JIR_OP_DIV_S or inst.op == JIR_OP_DIV_U or inst.op == JIR_OP_REM_S or inst.op == JIR_OP_REM_U:
+        return false
+    if inst.op == JIR_OP_HOST_CALL:
+        if inst.a < 0 or inst.a >= imports.len():
+            return false
+        if (imports[inst.a].effects & JIR_INLINE_UNSAFE_HOST_EFFECTS) != 0:
+            return false
+    true
+
+fn _jir_inline_is_unary(op: i64) -> bool:
+    if op == JIR_OP_COPY:
+        return true
+    if op >= JIR_OP_I32_WRAP_I64 and op <= JIR_OP_I64_EXTEND_I32_U:
+        return true
+    op >= JIR_OP_F64_CONVERT_I32_S and op <= JIR_OP_I64_TRUNC_F64_S
+
+fn _jir_inline_is_const(op: i64) -> bool:
+    (op == JIR_OP_CONST_I32 or op == JIR_OP_CONST_I64 or
+        op == JIR_OP_CONST_F32 or op == JIR_OP_CONST_F64 or op == JIR_OP_CONST_BOOL)
+
+fn _jir_inline_remap_inst(inst: JirInst, reg_map: [i64]) -> JirInst:
+    val new_dst = if inst.dst >= 0: reg_map[inst.dst] else: -1
+    if inst.op == JIR_OP_HOST_CALL:
+        var new_args: [i64] = []
+        for arg in inst.args:
+            new_args.push(reg_map[arg])
+        return jir_host_call(new_dst, inst.a, new_args)
+    if _jir_inline_is_const(inst.op):
+        return JirInst(op: inst.op, dst: new_dst, a: inst.a, b: inst.b, imm: inst.imm, args: [])
+    if _jir_inline_is_unary(inst.op):
+        return JirInst(op: inst.op, dst: new_dst, a: reg_map[inst.a], b: inst.b, imm: inst.imm, args: [])
+    if inst.op == JIR_OP_SELECT:
+        return JirInst(op: inst.op, dst: new_dst, a: reg_map[inst.a], b: reg_map[inst.b], imm: reg_map[inst.imm], args: [])
+    JirInst(op: inst.op, dst: new_dst, a: reg_map[inst.a], b: reg_map[inst.b], imm: inst.imm, args: [])
+
+fn _jir_inline_eligible_block(
+    orig_module: JirModule,
+    imports: [JirImport],
+    callee_tags: [i64],
+    callee_idx: i64,
+    active_stack: [i64]
+) -> i64:
+    if callee_idx < 0 or callee_idx >= orig_module.functions.len():
+        return -1
+    if active_stack.contains(callee_idx):
+        return -1
+    if callee_idx >= callee_tags.len() or callee_tags[callee_idx] <= 0:
+        return -1
+    val callee = orig_module.functions[callee_idx]
+    if callee.signature < 0 or callee.signature >= orig_module.signatures.len():
+        return -1
+    val sig = orig_module.signatures[callee.signature]
+    if sig.params.len() > JIR_INLINE_MAX_PARAMS:
+        return -1
+    val body_bid = _jir_inline_single_ret_block(callee)
+    if body_bid < 0:
+        return -1
+    val body_blk = callee.blocks[body_bid]
+    if body_blk.insts.len() > JIR_INLINE_MAX_INSTS:
+        return -1
+    for inst in body_blk.insts:
+        if not _jir_inline_inst_is_safe(inst, imports):
+            return -1
+    body_bid
+
+class _JirInlineContext:
+    orig_module: JirModule
+    imports: [JirImport]
+    callee_tags: [i64]
+    limits: JirLimits
+    remaining_inst_units: i64
+    remaining_lowered_blocks: i64
+    inlined_count: i64
+    inlined_callee_indices: [i64]
+    inlined_callee_tags: [i64]
+    cur_locals: [i64]
+    cur_insts: [JirInst]
+
+    me record_inlined(callee_idx: i64, tag: i64):
+        self.inlined_count = self.inlined_count + 1
+        if not self.inlined_callee_indices.contains(callee_idx):
+            self.inlined_callee_indices.push(callee_idx)
+            self.inlined_callee_tags.push(tag)
+
+    me expand_call(
+        caller_param_count: i64,
+        callee_idx: i64,
+        caller_dst: i64,
+        caller_args: [i64],
+        depth: i64,
+        active_stack: [i64]
+    ) -> bool:
+        if depth + 1 > JIR_INLINE_MAX_DEPTH:
+            return false
+        val body_bid = _jir_inline_eligible_block(
+            self.orig_module, self.imports, self.callee_tags, callee_idx, active_stack
+        )
+        if body_bid < 0:
+            return false
+        val callee = self.orig_module.functions[callee_idx]
+        val callee_sig = self.orig_module.signatures[callee.signature]
+        val callee_body = callee.blocks[body_bid]
+        val param_count = callee_sig.params.len()
+        if caller_args.len() != param_count:
+            return false
+        if callee_sig.result == JIR_TYPE_UNIT:
+            if caller_dst >= 0 or callee_body.term.code != 0:
+                return false
+        else:
+            if caller_dst < 0 or callee_body.term.code != 1:
+                return false
+
+        val added_regs = param_count + callee.locals.len()
+        val total_regs = caller_param_count + self.cur_locals.len() + added_regs
+        if total_regs > self.limits.max_registers:
+            return false
+
+        val added_ret_copy = if callee_sig.result == JIR_TYPE_UNIT: 0 else: 1
+        val added_units = added_regs + param_count + callee_body.insts.len() + added_ret_copy
+        if added_units > self.remaining_inst_units:
+            return false
+
+        var added_blocks = 0
+        for cinst in callee_body.insts:
+            if cinst.op == JIR_OP_SELECT:
+                added_blocks = added_blocks + 3
+            elif cinst.op == JIR_OP_CALL or cinst.op == JIR_OP_HOST_CALL:
+                added_blocks = added_blocks + 1
+        if added_blocks > self.remaining_lowered_blocks:
+            return false
+
+        self.remaining_inst_units = self.remaining_inst_units - added_units
+        self.remaining_lowered_blocks = self.remaining_lowered_blocks - added_blocks
+
+        var reg_map: [i64] = []
+        var pi = 0
+        while pi < param_count:
+            val r = caller_param_count + self.cur_locals.len()
+            self.cur_locals.push(callee_sig.params[pi])
+            reg_map.push(r)
+            pi = pi + 1
+        for l_ty in callee.locals:
+            val r = caller_param_count + self.cur_locals.len()
+            self.cur_locals.push(l_ty)
+            reg_map.push(r)
+
+        pi = 0
+        while pi < param_count:
+            self.cur_insts.push(jir_copy(reg_map[pi], caller_args[pi]))
+            pi = pi + 1
+
+        self.record_inlined(callee_idx, self.callee_tags[callee_idx])
+
+        var next_stack: [i64] = []
+        for s_idx in active_stack:
+            next_stack.push(s_idx)
+        next_stack.push(callee_idx)
+
+        for cinst in callee_body.insts:
+            if cinst.op == JIR_OP_CALL:
+                var mapped_args: [i64] = []
+                for arg in cinst.args:
+                    mapped_args.push(reg_map[arg])
+                val mapped_dst = if cinst.dst >= 0: reg_map[cinst.dst] else: -1
+                if not self.expand_call(
+                    caller_param_count,
+                    cinst.a, mapped_dst, mapped_args, depth + 1, next_stack
+                ):
+                    self.cur_insts.push(jir_call(mapped_dst, cinst.a, mapped_args))
+            else:
+                self.cur_insts.push(_jir_inline_remap_inst(cinst, reg_map))
+
+        if callee_sig.result != JIR_TYPE_UNIT and caller_dst >= 0:
+            self.cur_insts.push(jir_copy(caller_dst, reg_map[callee_body.term.reg]))
+        true
+
+@allow(primitive_api) # reason: bounded JIR cross-function inliner preserving tracked callee invalidation tags
+pub fn jir_inline_module_with_tags(
+    module: JirModule,
+    imports: [JirImport],
+    callee_tags: [i64]
+) -> JirInlineResult:
+    val limits = jir_limits_hard()
+    var used_units = 0
+    var used_blocks = 0
+    for f in module.functions:
+        used_units = used_units + jir_instruction_units(f)
+        used_blocks = used_blocks + jir_lowered_block_count(f)
+
+    var ctx = _JirInlineContext(
+        orig_module: module,
+        imports: imports,
+        callee_tags: callee_tags,
+        limits: limits,
+        remaining_inst_units: limits.max_instructions - used_units,
+        remaining_lowered_blocks: limits.max_blocks - used_blocks,
+        inlined_count: 0,
+        inlined_callee_indices: [],
+        inlined_callee_tags: [],
+        cur_locals: [],
+        cur_insts: []
+    )
+
+    var new_functions: [JirFunction] = []
+    var fi = 0
+    while fi < module.functions.len():
+        val func = module.functions[fi]
+        if func.signature < 0 or func.signature >= module.signatures.len():
+            new_functions.push(func)
+            fi = fi + 1
+            continue
+        val caller_param_count = module.signatures[func.signature].params.len()
+        ctx.cur_locals = []
+        for l_ty in func.locals:
+            ctx.cur_locals.push(l_ty)
+        var new_blocks: [JirBlock] = []
+        for blk in func.blocks:
+            ctx.cur_insts = []
+            for inst in blk.insts:
+                if inst.op == JIR_OP_CALL:
+                    if not ctx.expand_call(
+                        caller_param_count,
+                        inst.a, inst.dst, inst.args, 0, [fi]
+                    ):
+                        ctx.cur_insts.push(inst)
+                else:
+                    ctx.cur_insts.push(inst)
+            new_blocks.push(JirBlock(insts: ctx.cur_insts, term: blk.term))
+        new_functions.push(JirFunction(
+            signature: func.signature,
+            locals: ctx.cur_locals,
+            blocks: new_blocks,
+            entry_counter: func.entry_counter
+        ))
+        fi = fi + 1
+
+    val out_mod = JirModule(
+        language: module.language,
+        semantic_version: module.semantic_version,
+        target_id: module.target_id,
+        host_abi_id: module.host_abi_id,
+        signatures: module.signatures,
+        functions: new_functions
+    )
+    JirInlineResult(
+        module: out_mod,
+        inlined_count: ctx.inlined_count,
+        inlined_callee_indices: ctx.inlined_callee_indices,
+        inlined_callee_tags: ctx.inlined_callee_tags
+    )
+
+pub fn jir_inline_module(module: JirModule) -> JirInlineResult:
+    var default_tags: [i64] = []
+    var i = 0
+    while i < module.functions.len():
+        default_tags.push(i + 1)
+        i = i + 1
+    jir_inline_module_with_tags(module, [], default_tags)

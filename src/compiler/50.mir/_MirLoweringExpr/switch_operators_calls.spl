@@ -5927,7 +5927,12 @@ impl MirLowering:
                         gr = bget.emit_call(gf, [mir_operand_copy(tuple_local), mir_operand_copy(idx_local)], MirType.i64())
                     self.builder = bget
                     if val gl = gr:
-                        val tuple_owner_key = if enum_key != "": enum_key else: enum_name
+                        val tuple_owner_key = if enum_key != "":
+                            enum_key
+                        elif scrut_enum_key != "" and self.enum_variant_discriminant(scrut_enum_key, enum_variants[ci]) >= 0:
+                            scrut_enum_key
+                        else:
+                            enum_name
                         val tuple_payload_key = "{tuple_owner_key}::{enum_variants[ci]}"
                         var bound_slot = gl
                         var slot_resolved_non_text = false
@@ -5972,6 +5977,22 @@ impl MirLowering:
                                 match instantiated_slot.kind:
                                     case HirTypeKind.Str | HirTypeKind.TypeParam(_, _) | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
                                     case _: slot_resolved_non_text = true
+                        elif not self.is_generic_enum_constructor_owner(tuple_owner_key):
+                            # Fallback when variant metadata missed (e.g. cross-module bare collision):
+                            # recover concrete slot type from the pattern binding symbol, matching single-slot.
+                            if val bind_symbol = self.symbols.get_symbol_raw(bind_syms[fi].id):
+                                val found_bind_symbol: HirSymbol = bind_symbol
+                                if val bind_declared = found_bind_symbol.type_:
+                                    val bind_slot_type: HirType = bind_declared
+                                    val bind_concrete = match bind_slot_type.kind:
+                                        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Str | HirTypeKind.Named(_, _) | HirTypeKind.Optional(_): true
+                                        case _: false
+                                    if bind_concrete and hir_type_is_concrete(bind_slot_type):
+                                        bound_slot = self.decode_enum_tuple_payload_slot_v1(gl, bind_slot_type)
+                                        self.remember_local_hir_type(bound_slot.id, bind_slot_type, 0, 0)
+                                        match bind_slot_type.kind:
+                                            case HirTypeKind.Str: ()
+                                            case _: slot_resolved_non_text = true
                         # Text retag: mirror the single-field path — if this
                         # slot was observed TEXT at the construction site,
                         # rt_interp_cstr(gl) produces a genuinely
@@ -9407,7 +9428,7 @@ impl MirLowering:
         match declared.kind:
             case HirTypeKind.TypeParam(_, _):
                 match instantiated.kind:
-                    case HirTypeKind.Named(_, _) | HirTypeKind.Float(_) | HirTypeKind.Int(_, _) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str:
+                    case HirTypeKind.Named(_, _) | HirTypeKind.Float(_) | HirTypeKind.Int(_, _) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _):
                         return self.decode_enum_tuple_payload_slot_v1(slot, instantiated)
                     case _: ()
             case HirTypeKind.Named(declared_symbol, _):
@@ -9422,6 +9443,12 @@ impl MirLowering:
                     return self.decode_enum_tuple_payload_slot_v1(slot, instantiated)
             case HirTypeKind.Str:
                 if not self.local_is_str(slot):
+                    return self.decode_enum_tuple_payload_slot_v1(slot, instantiated)
+            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                if not self.runtime_array_locals.contains(slot.id):
+                    return self.decode_enum_tuple_payload_slot_v1(slot, instantiated)
+            case HirTypeKind.Dict(_, _):
+                if not self.runtime_dict_locals.contains(slot.id):
                     return self.decode_enum_tuple_payload_slot_v1(slot, instantiated)
             case _: ()
         slot
@@ -11177,6 +11204,11 @@ impl MirLowering:
         var arg_temp_positions: [i64] = []
         var arg_temp_regs: [i64] = []
         var arg_temp_producers: [text] = []
+        # Planned site-J entry-copy lends (`relay(m)`, #13963 twin), confirmed after the call by
+        # confirm_param_copy_lends_v1: HIR position, register and param symbol of each.
+        var lend_positions: [i64] = []
+        var lend_regs: [i64] = []
+        var lend_sids: [i64] = []
         for arg in args:
             val current_arg_index = if named_slots.len() > 0: named_slots[direct_arg_index] else: direct_arg_index
             direct_arg_index = direct_arg_index + 1
@@ -11260,6 +11292,12 @@ impl MirLowering:
                     arg_temp_positions.push(direct_arg_index - 1)
                     arg_temp_regs.push(arg_local.id)
                     arg_temp_producers.push(arg_temp_producer)
+            if is_direct and not has_named_arguments and named_slots.len() == 0 and self.param_copy_lend_planned.len() > 0:
+                val lend_sid = self.rsf_planned_lend_sid_v1(arg_value)
+                if lend_sid >= 0:
+                    lend_positions.push(direct_arg_index - 1)
+                    lend_regs.push(arg_local.id)
+                    lend_sids.push(lend_sid)
             arg_source_locals[arg_operands.len()] = arg_local.id
             var boundary_transfer_mode = MirTransferMode.Copy
             var boundary_transfer_payload = MirTransferPayload.InlineCopy
@@ -11615,6 +11653,7 @@ impl MirLowering:
                 self.last_plain_struct_call_name = resolved_name
                 self.last_plain_struct_call_local = final_call_result.id
             self.release_struct_arg_temps_v1(resolved_name, args, arg_temp_positions, arg_temp_regs, arg_temp_producers, final_call_result)
+            self.confirm_param_copy_lends_v1(resolved_name, args, lend_positions, lend_regs, lend_sids, final_call_result)
             return final_call_result
 
         # Field-method fallback can supply the projected callable so its

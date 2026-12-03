@@ -259,10 +259,52 @@ fn _disk_bound_sweep_at(dir: text, target_bytes: i64, now_secs: i64, protect_sin
 pub fn disk_bound_sweep(dir: text, target_bytes: i64) -> i64:
     _disk_bound_sweep_at(dir, target_bytes, time_now_seconds(), disk_bound_build_epoch_secs())
 
-# Cap from env_name (bytes) or fallback.
+# Parse a non-negative byte cap from text, supporting plain integer bytes or
+# case-insensitive binary unit suffixes (B, K/KB/KiB, M/MB/MiB, G/GB/GiB,
+# T/TB/TiB). Returns -1 on empty, negative, malformed, unknown-suffix, or
+# overflowing input so callers fail closed to their fallback.
+# reason: byte-cap parser returns a signed byte count or -1 sentinel matching disk_bound_cap_bytes
+@allow(primitive_api)
+pub fn disk_bound_parse_byte_cap_v1(raw: text) -> i64:
+    val trimmed = raw.trim()
+    val n = trimmed.byte_len()
+    if n == 0:
+        return -1
+    var idx: i64 = 0
+    var value: i64 = 0
+    val max_i64: i64 = 9223372036854775807
+    while idx < n:
+        val b = trimmed.byte_at(idx)
+        if b < 48 or b > 57:
+            break
+        val digit: i64 = b - 48
+        if value > (max_i64 - digit) / 10:
+            return -1
+        value = value * 10 + digit
+        idx = idx + 1
+    if idx == 0:
+        return -1
+    val suffix = trimmed.substring(idx).trim().lower()
+    val mult: i64 = if suffix == "" or suffix == "b":
+        1
+    elif suffix == "k" or suffix == "kb" or suffix == "kib":
+        1024
+    elif suffix == "m" or suffix == "mb" or suffix == "mib":
+        1048576
+    elif suffix == "g" or suffix == "gb" or suffix == "gib":
+        1073741824
+    elif suffix == "t" or suffix == "tb" or suffix == "tib":
+        1099511627776
+    else:
+        return -1
+    if mult > 1 and value > max_i64 / mult:
+        return -1
+    value * mult
+
+# Cap from env_name (bytes, optionally with K/M/G/T suffix) or fallback.
 pub fn disk_bound_cap_bytes(env_name: text, fallback: i64) -> i64:
     val raw = (env_get_opt(env_name) ?? "").trim()
-    val parsed = if raw == "": 0 else: raw.to_i64() ?? 0
+    val parsed = if raw == "": -1 else: disk_bound_parse_byte_cap_v1(raw)
     if parsed > 0: parsed else: fallback
 
 # After a publish: if dir is over cap, sweep it to 75% of cap. Returns files

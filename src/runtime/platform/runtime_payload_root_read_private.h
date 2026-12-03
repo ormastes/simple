@@ -32,7 +32,7 @@ int64_t rt_file_open_under_root_read_v1(const uint8_t* root_ptr, int64_t root_le
     }
     rt_ur_close(chain); free(chain);
     return file == INVALID_HANDLE_VALUE ? -1 : (int64_t)(intptr_t)file;
-#elif defined(__linux__) && defined(O_NOFOLLOW)
+#elif (defined(__linux__) || defined(__APPLE__)) && defined(O_NOFOLLOW)
     while (root_size > 1 && root[root_size - 1] == '/') root[--root_size] = 0;
     int parent = rt_ur_walk(root, segments, count - 1, 0);
     if (parent < 0) return -1;

@@ -1,0 +1,44 @@
+use std.spec.{describe, it, expect}
+use std.spec.step
+use compiler.backend.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir.*
+
+fn bounds_guard_ir(debug: bool, result_used: bool) -> text:
+    val slot = LocalId(id: 0)
+    val result: LocalId? = if result_used: Some(slot) else: nil
+    val args = [mir_operand_const_int(1), mir_operand_const_int(4)]
+    val function = MirFunction(
+        symbol: SymbolId(id: 7), name: "test_guard",
+        signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+        locals: [MirLocal(id: slot, name: Some("result"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false)],
+        blocks: [MirBlock(id: BlockId.entry(), label: Some("entry"),
+            instructions: [MirInst(kind: MirInstKind.Intrinsic(result, "bounds_check", args), span: nil)],
+            terminator: MirTerminator.Ret(Some(if result_used: mir_operand_copy(slot) else: mir_operand_const_int(0))))],
+        entry_block: BlockId.entry(), span: Span.empty(), generic_params: [],
+        is_generic_template: false, specialization_of: nil, type_bindings: {},
+        layout_phase: nil, is_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_export_c: false, export_name: "", has_fast_math: false)
+    var functions: Dict<SymbolId, MirFunction> = {}
+    functions[function.symbol] = function
+    val module = MirModule(name: "bounds", functions: functions, statics: {}, constants: {}, types: {})
+    var translator = MirToLlvm.create("bounds", CodegenTarget.X86_64, nil)
+    if debug:
+        translator.enable_debug_info()
+    translator.translate_module(module)
+
+describe "LLVM array bounds guards":
+    it "branches before calling the failure handler for a discarded guard":
+        step("Lower the bounds guard and retain both signed comparisons")
+        val ir = bounds_guard_ir(false, false)
+        expect(ir).to_contain("call void @simple.bounds.guard(i64 1, i64 4)")
+        expect(ir).to_contain("icmp sge i64 %index, 0")
+        expect(ir).to_contain("icmp slt i64 %index, %len")
+        expect(ir).to_contain("call i64 @__simple_intrinsic_bounds_check(i64 %index, i64 %len)")
+
+    it "preserves result-producing and debug calls":
+        step("Keep provider return values and debugger-visible calls")
+        expect(bounds_guard_ir(false, true)).to_contain("call i64 @__simple_intrinsic_bounds_check(i64 1, i64 4)")
+        expect(bounds_guard_ir(true, false)).to_contain("call void @__simple_intrinsic_bounds_check(i64 1, i64 4)")

@@ -4,6 +4,8 @@ use compiler.backend.backend_types.{BackendError, Value, backend_value_option_v1
 # Split from interpreter.spl to bound the largest physical parser surface.
 
 use compiler.hir.hir.*
+use compiler.hir.hir_types.{SymbolId}
+use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext}
 use compiler.backend.interpreter.{
@@ -42,6 +44,26 @@ fn interp_enum_unit_value(enum_name: text, variant: text, ctx: EvalContext) -> V
     None
 
 impl InterpreterBackendImpl:
+    fn interp_lookup_checked(name: text, symbol: SymbolId, allow_fn_fallback: bool, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        val hit = ctx.env.lookup(name)
+        if hit.?:
+            if ctx.strict_mem and ctx.env.is_uninit(name):
+                return Err(BackendError.runtime_error("strict-mem: read of uninitialized variable '{name}'", Some(span)))
+            if allow_fn_fallback and interp_trace_enabled():
+                itrace("[EE] NamedVar env-hit")
+            return Ok(hit.unwrap())
+        if allow_fn_fallback:
+            if interp_trace_enabled():
+                itrace("[EE] NamedVar fallback")
+            # Stamp the module this scope resolves the name in, so the
+            # value runs there wherever it is invoked.
+            val nv_fv: FunctionValue = FunctionValue(symbol: symbol, name: name, owner: self.function_value_owner(name, ctx))
+            if interp_trace_enabled():
+                itrace("[EE] NamedVar fv_nil={nv_fv == nil}")
+            val nv_fn_value: Value = Value.Function(nv_fv)
+            return Ok(nv_fn_value)
+        Err(BackendError.runtime_error("undefined variable", Some(span)))
+
     fn eval_expr(expr: HirExpr, ctx: EvalContext) -> Result<Value, BackendError>:
         val ee_disc: i64 = interp_enum_discriminant_raw(expr.kind)
         if interp_trace_enabled():
@@ -143,19 +165,7 @@ impl InterpreterBackendImpl:
                 val var_name = resolve_sym_name(symbol, ctx)
                 if interp_trace_enabled():
                     itrace("[EE] Var arm name={var_name}")
-                val value = ctx.env.lookup(var_name)
-                if value.?:
-                    # M5 strict-mem (SIMPLE_STRICT_MEM): trap a read of a
-                    # binding still marked uninitialized before returning the
-                    # placeholder value. Gated on the cached ctx.strict_mem
-                    # bool so the off-by-default path costs exactly one bool
-                    # test more than before.
-                    if ctx.strict_mem and ctx.env.is_uninit(var_name):
-                        Err(BackendError.runtime_error("strict-mem: read of uninitialized variable '{var_name}'", Some(expr.span)))
-                    else:
-                        Ok(value.unwrap())
-                else:
-                    Err(BackendError.runtime_error("undefined variable", Some(expr.span)))
+                self.interp_lookup_checked(var_name, symbol, false, ctx, expr.span)
 
             case HirExprKind.NamedVar(symbol, name):
                 # Typed rebinds (stage4 extracted-payload hazard, iteration 18).
@@ -169,33 +179,7 @@ impl InterpreterBackendImpl:
                     return Ok(backend_value_option_v1(none_v))
                 # Name-keyed lookup (iteration 21): the NamedVar's `symbol` is a
                 # corrupt looked-up handle on stage4, but `name` is reliable.
-                val nv_value = ctx.env.lookup(nv_name_t)
-                if nv_value.?:
-                    # M5 strict-mem (SIMPLE_STRICT_MEM): same trap as the Var
-                    # arm above, keyed on the reliable `name` this arm already
-                    # uses for the env lookup.
-                    if ctx.strict_mem and ctx.env.is_uninit(nv_name_t):
-                        return Err(BackendError.runtime_error("strict-mem: read of uninitialized variable '{nv_name_t}'", Some(expr.span)))
-                    if interp_trace_enabled():
-                        itrace("[EE] NamedVar env-hit")
-                    Ok(nv_value.unwrap())
-                else:
-                    # Builtins and module functions are dispatched by NAME in
-                    # call_function/try_call_builtin; fall back to a Function
-                    # value carrying the name (SymbolId-keyed env lookup can
-                    # also miss under the seed's struct-keyed-Dict defect).
-                    # HOISTED nested construction: a struct literal used
-                    # directly as an enum-constructor argument stores a NIL
-                    # payload on stage4 ([CF] f_nil=true, iteration 18).
-                    if interp_trace_enabled():
-                        itrace("[EE] NamedVar fallback")
-                    # Stamp the module this scope resolves the name in, so the
-                    # value runs there wherever it is invoked.
-                    val nv_fv: FunctionValue = FunctionValue(symbol: symbol, name: nv_name_t, owner: self.function_value_owner(nv_name_t, ctx))
-                    if interp_trace_enabled():
-                        itrace("[EE] NamedVar fv_nil={nv_fv == nil}")
-                    val nv_fn_value: Value = Value.Function(nv_fv)
-                    Ok(nv_fn_value)
+                self.interp_lookup_checked(nv_name_t, symbol, true, ctx, expr.span)
 
             case HirExprKind.ArrayLit(elements, _):
                 if interp_trace_enabled():
@@ -203,7 +187,7 @@ impl InterpreterBackendImpl:
                 var values: [Value] = []
                 for elem in elements:
                     val v = self.eval_expr(elem, ctx)?
-                    values = values.push(v)
+                    values.push(v)
                 Ok(Value.Array(values))
 
             case HirExprKind.ArrayRepeat(value, count, _):
@@ -217,7 +201,7 @@ impl InterpreterBackendImpl:
                 var repeated: [Value] = []
                 var ri: i64 = 0
                 while ri < n:
-                    repeated = repeated.push(repeat_val)
+                    repeated.push(repeat_val)
                     ri = ri + 1
                 Ok(Value.Array(repeated))
 
@@ -227,7 +211,7 @@ impl InterpreterBackendImpl:
                 var values: [Value] = []
                 for elem in elements:
                     val v = self.eval_expr(elem, ctx)?
-                    values = values.push(v)
+                    values.push(v)
                 Ok(Value.Tuple(values))
 
             case HirExprKind.Index(base, index):
@@ -238,11 +222,14 @@ impl InterpreterBackendImpl:
             case HirExprKind.DictLit(entries, _, _):
                 if interp_trace_enabled():
                     itrace("[EE] DictLit arm")
+                # Typed rebind: extracted ANY-ish payload array misreads on stage4
+                # when indexed directly (see Call/TupleIndex arms below).
+                val entries_t: [(HirExpr, HirExpr)] = entries
                 var dict: Dict<text, Value> = {}
-                for i in 0..entries.len():
-                    val entry = entries[i]
-                    val key_expr = entry[0]
-                    val value_expr = entry[1]
+                for i in 0..entries_t.len():
+                    val entry = entries_t[i]
+                    val key_expr: HirExpr = entry[0]
+                    val value_expr: HirExpr = entry[1]
                     val key = self.eval_expr(key_expr, ctx)?
                     val value = self.eval_expr(value_expr, ctx)?
                     match key:
@@ -329,7 +316,7 @@ impl InterpreterBackendImpl:
                     if evaluated_arg.is_err():
                         return Err(evaluated_arg.unwrap_err())
                     val v: Value = evaluated_arg.unwrap()
-                    arg_values = arg_values.push(v)
+                    arg_values.push(v)
                 # Builtin fast-path keyed on the callee NAME: the Value.Function
                 # payload channel loses its FunctionValue on stage4 ([CF]
                 # f_nil=true even for a freshly constructed global — enum
@@ -414,7 +401,7 @@ impl InterpreterBackendImpl:
                         var arg_values: [Value] = []
                         for arg in args:
                             val v = self.eval_expr(arg.value, ctx)?
-                            arg_values = arg_values.push(v)
+                            arg_values.push(v)
 
                         # Look up method by symbol ID
                         self.call_function_by_id(method_id, arg_values, ctx, expr.span)
@@ -424,10 +411,10 @@ impl InterpreterBackendImpl:
                         val receiver_val = self.eval_expr(receiver, ctx)?
 
                         var arg_values: [Value] = []
-                        arg_values = arg_values.push(receiver_val)  # Receiver as first arg
+                        arg_values.push(receiver_val)  # Receiver as first arg
                         for arg in args:
                             val v = self.eval_expr(arg.value, ctx)?
-                            arg_values = arg_values.push(v)
+                            arg_values.push(v)
 
                         self.call_function_by_id(method_id, arg_values, ctx, expr.span)
 
@@ -436,10 +423,10 @@ impl InterpreterBackendImpl:
                         val receiver_val = self.eval_expr(receiver, ctx)?
 
                         var arg_values: [Value] = []
-                        arg_values = arg_values.push(receiver_val)
+                        arg_values.push(receiver_val)
                         for arg in args:
                             val v = self.eval_expr(arg.value, ctx)?
-                            arg_values = arg_values.push(v)
+                            arg_values.push(v)
 
                         self.call_function_by_id(func_id, arg_values, ctx, expr.span)
 
@@ -456,7 +443,7 @@ impl InterpreterBackendImpl:
                         var arg_values: [Value] = []
                         for arg in args:
                             val v = self.eval_expr(arg.value, ctx)?
-                            arg_values = arg_values.push(v)
+                            arg_values.push(v)
 
                         self.call_function_by_id(method_id, arg_values, ctx, expr.span)
 
@@ -568,6 +555,13 @@ impl InterpreterBackendImpl:
                 self.eval_block(body, ctx)
             case HirExprKind.LossBlock(body):
                 self.eval_block(body, ctx)
+
+            # Host interpreter treats inline assembly intrinsics as no-ops
+            # (matching core/interpreter/eval.spl and baremetal barrier contracts).
+            case HirExprKind.InlineAsm(_):
+                Ok(Value.Nil)
+            case HirExprKind.InlineAsmMatch(_):
+                Ok(Value.Nil)
 
             case _:
                 if interp_trace_enabled():

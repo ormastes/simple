@@ -1,0 +1,125 @@
+# native_const_type_void_untyped_if_match_value_join_2026-12-03 (P1, workaround — lane-only source workaround active; compiler fix open)
+
+## Symptom
+
+The p4clean lane P3b (Stage 3 shard build, `--link-mode=dynlib`,
+`--go-to-end`) from source `0353b6db094` (a `release/1.0.0` tip) with the
+P3a producer `tail-p3b/out/simple`
+(sha256 `9935b2f569b4cbd9ad3f1ea3ad37c3aaacdd46b75c10e3f6297ce16686efc1e1`)
+finished on 2026-12-03 at 15:35 with rc=1. It built 1598 of 1599 objects.
+The one failure was a codegen error:
+
+```
+E-BACKEND-LLVM-CONST-TYPE: integer constant cannot define void; use an explicit
+MIR Cast for numeric conversion (dest=_70 const_type=i64 value=0)
+[module=compiler.driver.driver_source_parse_selected
+ function=...CompilerDriver.parse_full_frontend_unscoped_selected_v1
+ at=src/compiler/80.driver/driver_source_parse_selected.spl:280:22]
+```
+
+Because the module has no object, the trial link left these 7
+`CompilerDriver` methods undefined: `parse_full_frontend_selected_v1`,
+`parse_exact_frontend_selected_v1`, `parse_visibility_manifest_policy_v1`,
+`parse_full_frontend_in_borrowed_scope_selected_uncached_v1`,
+`parse_full_frontend_in_borrowed_scope_selected_v1`,
+`promote_target_cfg_receipt_v1` and `add_streaming_module_surface`. The
+remaining 8 undefined symbols (`rt_rwlock_*` and `rt_thread_local_get/set`
+from `lib.nogc_sync_mut.sffi.concurrent`) are older. The P3a that built this
+P3b does not define them either.
+
+## Site
+
+Commit `8c0969b3208` ("perf(compiler): enable non-AOT parse scoping, ...")
+turned an early `return` followed by a tail `match` into an untyped value
+join:
+
+```simple
+val result = if self.ctx.runtime_std_full_inventory_selection.is_some():
+    self.parse_target_cfg_selected_v1(source_content, source_path,
+        source_module_name, false)
+else:
+    match parse_full_frontend_with_advisory_policy_v1(...):
+        case Ok(module): Ok(module)
+        case Err(_): Err("required environment variant frontend provider unavailable for {source_path}")
+if transient_array_scope_state_v1() == 0:
+    ...release parse scratch...
+result
+```
+
+Column 22 of line 280 is the `if` of `val result = if`. The self-hosted P3a
+LLVM lowering gives the join slot `_70` the type void and then stores the
+default `Const 0 : i64` into it. This is the same backend diagnostic as
+`native_const_type_void_unit_tail_if_join_2026-11-13`, which was a unit
+tail join. Here the join is an untyped `val` initializer whose arms are a
+method call and a `match`. The value is non-unit
+(`Result<ParserModule, text>`), so the slot should never be void.
+
+## Reproduction status
+
+- **The full P3b reproduces it.** Log:
+  `/home/yoon/dev/p4clean-lane-20261201/build-p3b-0353/logs/stage3-b.log`
+  lines 17229-17239. Manifest:
+  `build-p3b-0353/phase3-b/simple.go-to-end.sdn`.
+- **Two reduced fixtures do not reproduce it** under the same P3a
+  (`native-build --backend llvm --runtime-bundle core-c-bootstrap`, 10G cap,
+  about 2 min each). Both returned rc=0 and printed the correct result `n=11`.
+  - `fail_shape.spl`: free functions with the same if/match join followed by
+    an `if` statement and a `result` tail.
+  - `fail_shape2.spl`: a `me` method on a class. The condition is an Option
+    field. The payload is a struct inside a `Result`. The `match` arm
+    rebuilds `Ok(module)`.
+
+  Both fixtures are in
+  `/home/yoon/dev/p4clean-lane-20261201/tail-p3b-0353/repro/`.
+- **Hypothesis, not verified.** In the real module, the then-arm calls
+  `self.parse_target_cfg_selected_v1`, which another file's `impl
+  CompilerDriver` block defines. If the shard lowering does not resolve that
+  method's return type, the join's type falls back to void. Both fixtures
+  define the callee in the same file. The next repro should split the `impl`
+  block across two modules.
+
+## Workaround (lane-only)
+
+The lane worktree `/home/yoon/dev/simple-p4clean-src-0353b6db094` carries
+the workaround in local commit `d8a7dd2ff7a`. That commit is not pushed and
+is not on `release/1.0.0`. The workaround marker is:
+
+```
+# @workaround bug=native_const_type_void_untyped_if_match_value_join_2026-12-03 recover=8c0969b3208 reason=...
+```
+
+It moves the join into a private helper,
+`parse_full_frontend_unscoped_dispatch_v1`. The helper uses the shape from
+before `8c0969b3208`: an early `return` and then a tail `match`. The caller
+binds `val result = self.parse_full_frontend_unscoped_dispatch_v1(...)`,
+runs the same scratch-release block, and returns `result`. Behaviour does
+not change: `pp_declare_parse_scope`, both arms, the error text and the
+release step are all kept.
+
+Any binary built from that tree is labelled
+**diagnostic-with-workaround**. It is not an admitted Stage 3.
+
+## Removal condition
+
+Remove the workaround once a P3 producer that carries the compiler fix
+compiles the original `8c0969b3208` shape of `driver_source_parse_selected.spl`
+without the diagnostic. Verify with a Phase 3 to Phase 3 self-build or a
+per-module native compile by that producer.
+
+## Fix owner
+
+Open. The compiler fix belongs in the MIR join lowering
+(`src/compiler/50.mir/mir_lowering_stmts.spl` `lower_if` /
+`lower_if_chain`, and the `switch_operators_calls.spl` match join). The
+`expected_type == None` value-join path needs to take the slot type from the
+arm types, never void, and must never emit a `Const` default into a void
+slot. The 2026-11-13 hardening covered unit and payloadless slots. It did not
+cover a non-unit join whose arm type failed to resolve.
+
+## Evidence
+
+- `/home/yoon/dev/p4clean-lane-20261201/LANE_NOTES.txt` (takeover3 entries)
+- `/home/yoon/dev/p4clean-lane-20261201/build-p3b-0353/` (original failure,
+  manifest, trial link command)
+- `/home/yoon/dev/p4clean-lane-20261201/tail-p3b-0353/repro/` (fixtures and
+  logs)

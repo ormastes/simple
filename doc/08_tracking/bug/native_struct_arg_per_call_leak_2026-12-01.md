@@ -1045,3 +1045,84 @@ the re-counted expectations; every negative passed), green after.
 (`deref_assignment_after_multiline_call_lowers_to_mir`, unrelated, as
 before; fixed since by #13958). Pure-Simple twin: none of the three is
 ported.
+
+## Pure-Simple twin of #13963 (2026-12-03) -- MIR level only
+
+Twin of the three seed items above, in `src/compiler/50.mir/`. Verified with
+MIR-level specs only; no Stage 2 build, native run, RSS or UAF probe.
+
+**1. Inline literal built in place: no twin change needed.** The twin's
+`lower_struct_construct_core` (`_MirLoweringExpr/switch_operators_calls.spl`)
+has no site-F copy at all: every field operand goes straight into the outer
+`Aggregate(Struct)`. Pinned by
+`test/01_unit/compiler/50.mir/struct_literal_inline_field_in_place_spec.spl`
+(green on the base): `make` has 2 struct aggregates with the `Inner` literal's
+own register stored raw, `make_nested` 3 / 2, `make_bound` 2. **Gap, named not
+fixed:** the initialisers the seed still snapshots are shared in the twin.
+`Memo(inner: i)` for a local `i` stores `i`'s block raw (2 aggregates, 1 raw),
+and `Memo(inner: G_INNER)` stores the global's block (1 aggregate). Field and
+param initialisers are stored from the entry copy without a further copy. The
+spec pins these counts so a change is visible; whether the twin should copy
+them like the seed (value semantics) is a separate decision.
+
+**2. Entry copy lent to a copying parameter.** `rsf_param_copy_exit_plan_v1`
+(`returned_struct_free_v1.spl`) replaces `struct_param_copy_escapes_v1`
+(deleted). The site-J copy is freed on exit when every bare mention of the
+parameter (`rsf_escape_scan_v1`) is a positional argument of a direct call at a
+position `entry_copy_params` lists with the same layout
+(`rsf_param_copy_lend_count_v1`). A result leaf is not exempt. The lends are
+planned only while `arg_temp_enabled` holds, which requires
+`free_returned_structs` plus no suspension, no `async` and no transient-scope
+control. Every planned lend must be confirmed in the call arm
+(`confirm_param_copy_lends_v1`, called after `release_struct_arg_temps_v1`):
+
+- `Call <callee>` went into exactly the call result;
+- the operand at that position is the parameter's own bound local;
+- the callee's layout at that position matches.
+
+The copy is kept unless the confirmed count equals the planned count and no
+lend went bad (`param_copy_lends_confirmed_v1`). A lend lowered twice, or
+through any other arm, keeps it. The state is saved and restored around nested
+`lower_function`. The deep-copied inner blocks (`rsf_entry_copy_inner_indices_v1`)
+are freed with the outer block in `emit_param_copy_frees_v1` when the frame is
+plain and every field chain ends in a primitive scalar
+(`rsf_field_chains_all_scalar_v1`). This applies to the old field-read-only shape
+too. The twin has no HIR `defer` node, so the seed's `has_defer` check has no
+counterpart.
+
+Spec `struct_param_copy_free_on_exit_spec.spl`:
+
+- Existing examples (copy free only): `non_escaping` 2 -> 4, `mutates` 1 -> 2
+  (the inner frees). `method_on_field` stays 1 (`m.inner` is a receiver).
+  `escapes_by_arg` stays 0: with only `free_param_struct_copies` set there is
+  no `entry_copy_params`.
+- New examples, with both opt-ins, are the seed's `struct_param_copy_exit_free.rs`:
+  - `reader` 2, `drop_relay` 4, `lend_reader` 2;
+  - `lend_twice` 2, `two` 8;
+  - `rec` 4, `early` 6;
+  - `lend_inner_out` 3, `inner_bound` 1;
+  - returned / stored / aliased / captured 2 (the relay result only);
+  - to_mut / via_mut / to_leaf / to_keep / to_generic 0;
+  - transient frame: `reader` 2, `lend_in_transient` 0, `read_in_transient` 1.
+- Red first: 8 of 13 failed on the base lowering.
+
+**3. Heap `Err` payload.** `rsf_wrapped_enum_name_v1` no longer requires an
+Int/Bool `Err` type. This was the only gate left. `emit_wrapped_release_v1` has
+always freed the payload only inside the `rt_enum_check_variant(w, id, 0)` (Ok)
+branch, with the payload and variant read before `rt_enum_release_fresh`.
+`rsf_def_returns_fresh_wrapped_v1` already admitted any `Err(..)` leaf. So the
+twin has no ungated scalar-`Err` path, and the seed's "scalar Err stays
+ungated" test has no twin analogue. Spec `returned_result_free_spec.spl`, with
+counts as (releases, frees):
+
+- `drop_text_err` and `drop_struct_err` are (1,2); `read_text_err` is (2,4).
+- A structural check (`err_gate_verdict`) confirms three things:
+  - the variant test and the payload read precede the release in the release
+    block;
+  - the block branches on that test against constant 0;
+  - the Ok branch reaches 2 `rt_free` blocks and the Err branch reaches 0.
+- `drop_via_try_text` and `drop_via_try_i64` stay (0,0): a `?` exit is not a
+  wrapper leaf.
+- `drop_aliases` and `read_aliases` now use `global_text_err`.
+- `err_text_reused` is now a live negative and stays (0,0).
+- Red first: 2 of 16 failed; green 16/16.

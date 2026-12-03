@@ -154,6 +154,39 @@ impl JsInterpreter:
                 self.wasm_export_const_values = keep_val
         val _ = self.wasm_engine.sweep_freed(freed)
 
+    # Swap-pop mapped `arguments` record `r` and mark its object id detached.
+    me _margs_drop_at(r: i64):
+        val obj_id = self.margs_obj[r]
+        val last = self.margs_obj.len() - 1
+        self.margs_index[obj_id] = -1
+        if r != last:
+            self.margs_index[self.margs_obj[last]] = r
+        self.margs_obj[r] = self.margs_obj[last]
+        self.margs_env[r] = self.margs_env[last]
+        self.margs_names[r] = self.margs_names[last]
+        self.margs_obj.pop()
+        self.margs_env.pop()
+        self.margs_names.pop()
+
+    # Drop mapped `arguments` records whose env frame is gone, whose object was
+    # freed by GC, or whose indices have all been unmapped.
+    me _sweep_freed_margs(freed: [bool]):
+        if self.margs_obj.len() == 0:
+            return
+        var r = self.margs_obj.len() - 1
+        while r >= 0:
+            val obj_id = self.margs_obj[r]
+            val env = self.margs_env[r]
+            val env_dead = env < 0 or env >= self.env_stack.frames.len()
+            val obj_freed = obj_id < 0 or (obj_id < freed.len() and freed[obj_id])
+            var has_live_alias = false
+            for mname in self.margs_names[r]:
+                if mname != "":
+                    has_live_alias = true
+            if env_dead or obj_freed or not has_live_alias:
+                self._margs_drop_at(r)
+            r = r - 1
+
     me collect_garbage() -> i64:
         """Reachability-based reclamation of the object heap.
 
@@ -189,6 +222,24 @@ impl JsInterpreter:
                 val bid = self._gc_root_id_for_value(env_frame.bindings[binding_name])
                 if bid >= 0:
                     roots.push(bid)
+        for lex_name in self.env_stack.global_lexical.keys():
+            val lbid = self._gc_root_id_for_value(self.env_stack.global_lexical[lex_name])
+            if lbid >= 0:
+                roots.push(lbid)
+        # Active mapped `arguments` objects stay rooted while their owning frame
+        # is alive and at least one parameter alias remains mapped.
+        var mai = 0
+        while mai < self.margs_obj.len():
+            val mobj = self.margs_obj[mai]
+            val menv = self.margs_env[mai]
+            if mobj >= 0 and menv >= 0 and menv < self.env_stack.frames.len():
+                var has_live_alias = false
+                for mname in self.margs_names[mai]:
+                    if mname != "":
+                        has_live_alias = true
+                if has_live_alias:
+                    roots.push(mobj)
+            mai = mai + 1
         for call in self.call_stack:
             val tid = self._gc_root_id_for_value(call.this_value)
             if tid >= 0:
@@ -408,6 +459,7 @@ impl JsInterpreter:
             if free_id >= 0 and free_id < freed.len():
                 freed[free_id] = true
         self._sweep_freed_wasm_instances(freed)
+        self._sweep_freed_margs(freed)
         var ci = 0
         while ci < self.coroutines.len():
             var co = self.coroutines[ci]
@@ -578,7 +630,9 @@ impl JsInterpreter:
         # The window object is the global scope (todo 635): a write to a name
         # the script declared (`var gv; window.gv = 5`) is that binding.
         if obj_id == self.host_window_id and obj_id >= 0:
-            if self.env_stack.get_var(self.global_env, key).is_some():
+            if self._is_unforgeable_host_global(key) or self._host_global_attached(key):
+                return
+            if self.env_stack.get_var_scope_binding(key).is_some() or self.global_var_dict.has(key) or _js_is_builtin_global_name(key):
                 self.env_stack.define_var(self.global_env, key, stored_value)
 
         # Mutate through the single owner (self.object_store.<field>). Taking
@@ -592,14 +646,33 @@ impl JsInterpreter:
         # The nested array writes go through ObjectStore `me` methods: the seed
         # interpreter drops `self.object_store.<array>.push(x)` made from here
         # (the array is read as a copy), which left every property write lost.
+        if key == "__proto__" or key == "prototype":
+            self.object_store.bump_proto_epoch()
+            self.object_store.invalidate_object_shape(obj_id)
+            if key == "__proto__":
+                self.object_store.set_obj_proto_id_from_val(obj_id, stored_value)
+        elif key.starts_with("__simple_"):
+            self.object_store.mark_special_object(obj_id)
+        elif (obj_id >= 1 and obj_id != self.host_window_id and obj_id != self.host_document_id
+                and obj_id != self.host_body_id and obj_id != self.host_location_id
+                and obj_id != self.host_navigator_id and obj_id != self.host_chrome_id
+                and obj_id != self.host_session_storage_id and obj_id != self.host_local_storage_id
+                and obj_id != self.host_promise_id and obj_id != self.host_dom_element_list_id):
+            if self.object_store.set_plain_shaped_property(obj_id, key, stored_value):
+                return
+
         self.object_store.sync_prop_slots()
         val existing_i = self.object_store.find_prop_slot(obj_id, key)
         if existing_i >= 0:
             if self.object_store.prop_enumerables[existing_i] or self.object_store.prop_configurables[existing_i]:
                 self.object_store.update_slot(existing_i, stored_value)
+                if self.object_store.is_proto_object(obj_id):
+                    self.object_store.bump_proto_epoch()
                 return
         self.object_store.append_slot(obj_id, key, stored_value)
         self.object_store.sync_prop_slots()
+        if self.object_store.is_proto_object(obj_id):
+            self.object_store.bump_proto_epoch()
 
     me get_object_property(obj_id: i64, key: text) -> JsValue:
         # A mapped `arguments` index reads its parameter (todo 632).
@@ -653,13 +726,13 @@ impl JsInterpreter:
                     _:
                         pass_dn
         # The window object is the global scope (todo 635): a declared global
-        # is read from its binding, so `gw = 6` shows as `window.gw`. An
-        # undefined binding (a hoisted `var`) leaves an earlier window write.
+        # is read from its binding, so `gw = 6` shows as `window.gw`. Attached
+        # host globals (`window`, `document`, ...) cannot be shadowed via
+        # `global_env` (matching `_script_binding`).
         if obj_id == self.host_window_id and obj_id >= 0:
-            if val Some(bound) = self.env_stack.get_var(self.global_env, key):
-                match bound:
-                    JsValue.Undefined: pass_dn
-                    _: return bound
+            if not self._host_global_attached(key):
+                if val Some(bound) = self.env_stack.get_var_scope_binding(key):
+                    return bound
         val slot = self.object_store.find_prop_slot(obj_id, key)
         if slot >= 0:
             return self.object_store.prop_values[slot]
@@ -678,6 +751,8 @@ impl JsInterpreter:
         # The window object mirrors the global scope: a top-level `var X`
         # or undeclared assignment is readable as `window.X`. Miss path only.
         if obj_id == self.host_window_id and obj_id >= 0:
+            if key == "window" or key == "self" or key == "globalThis":
+                return JsValue.Object(id: self.host_window_id)
             if val Some(global_value) = self.lookup_global_value(key):
                 return global_value
             # Builtins resolved by the identifier path (`Array`, `Math`,
@@ -715,30 +790,7 @@ impl JsInterpreter:
     me _mark_object_frozen(obj_id: i64):
         if self._is_object_frozen(obj_id):
             return
-
-        var object_store = self.object_store
-        var prop_obj_ids: [i64] = object_store.prop_obj_ids
-        var prop_keys: [text] = object_store.prop_keys
-        var prop_values: [JsValue] = object_store.prop_values
-        var prop_ref_tags: [text] = object_store.prop_ref_tags
-        var prop_ref_ids: [text] = object_store.prop_ref_ids
-        var prop_enumerables: [bool] = object_store.prop_enumerables
-        var prop_configurables: [bool] = object_store.prop_configurables
-        prop_obj_ids.push(obj_id)
-        prop_keys.push("__simple_frozen")
-        prop_values.push(JsValue.Boolean(v: true))
-        prop_ref_tags.push("")
-        prop_ref_ids.push("")
-        prop_enumerables.push(false)
-        prop_configurables.push(false)
-        object_store.prop_obj_ids = prop_obj_ids
-        object_store.prop_keys = prop_keys
-        object_store.prop_values = prop_values
-        object_store.prop_ref_tags = prop_ref_tags
-        object_store.prop_ref_ids = prop_ref_ids
-        object_store.prop_enumerables = prop_enumerables
-        object_store.prop_configurables = prop_configurables
-        self.object_store = object_store
+        self.object_store.append_frozen_marker(obj_id)
 
     me _is_object_frozen(obj_id: i64) -> bool:
         match self.get_object_property(obj_id, "__simple_frozen"):
@@ -746,8 +798,65 @@ impl JsInterpreter:
             _:
                 false
 
+    fn _host_global_attached(name: text) -> bool:
+        ((name == "window" and self.host_window_id >= 0)
+            or (name == "self" and self.host_window_id >= 0)
+            or (name == "document" and self.host_document_id >= 0)
+            or (name == "location" and self.host_location_id >= 0)
+            or (name == "navigator" and self.host_navigator_id >= 0)
+            or (name == "chrome" and self.host_chrome_id >= 0)
+            or (name == "sessionStorage" and self.host_session_storage_id >= 0)
+            or (name == "localStorage" and self.host_local_storage_id >= 0))
+
+    fn _is_unforgeable_host_global(name: text) -> bool:
+        (name == "window" and self.host_window_id >= 0) or (name == "document" and self.host_document_id >= 0)
+
+    fn _is_nonconfigurable_builtin_global(name: text) -> bool:
+        name == "undefined" or name == "NaN" or name == "Infinity"
+
+    fn _is_builtin_global_name(name: text) -> bool:
+        _js_is_builtin_global_name(name)
+
+    me _sync_window_global_slot(name: text, value: JsValue, non_configurable: bool):
+        if self.host_window_id < 0 or name.starts_with("__simple_") or self._host_global_attached(name):
+            return
+        self.object_store.sync_prop_slots()
+        val slot = self.object_store.find_prop_slot(self.host_window_id, name)
+        if slot >= 0:
+            if self.object_store.prop_enumerables[slot] or self.object_store.prop_configurables[slot]:
+                self.object_store.update_slot(slot, value)
+            return
+        self.object_store.append_slot(self.host_window_id, name, value)
+        self.object_store.sync_prop_slots()
+        if non_configurable:
+            val new_slot = self.object_store.find_prop_slot(self.host_window_id, name)
+            if new_slot >= 0:
+                self.object_store.set_slot_configurable(new_slot, false)
+
+    me _define_global_var(name: text, value: JsValue, non_configurable: bool):
+        if self._is_unforgeable_host_global(name) or self._host_global_attached(name):
+            return
+        self.env_stack.define_var(self.global_env, name, value)
+        self._sync_window_global_slot(name, value, non_configurable)
+
+    me _assign_var_binding(env: i64, name: text, value: JsValue) -> JsBrowserResult<JsValue>:
+        if self.env_stack.is_const_binding(env, name):
+            return self._throw_type_error("Assignment to constant variable '" + name + "'")
+        val holder = self.env_stack._resolve_above_global(env, name)
+        if holder > 0:
+            self.env_stack.set_var(env, name, value)
+            return Ok(value)
+        if self.env_stack.has_global_lexical(name):
+            self.env_stack.set_var(env, name, value)
+            return Ok(value)
+        if self._is_unforgeable_host_global(name) or self._host_global_attached(name):
+            return Ok(value)
+        self.env_stack.set_var(env, name, value)
+        self._sync_window_global_slot(name, value, false)
+        Ok(value)
+
     me lookup_global_value(name: text) -> Option<JsValue>:
-        if val Some(found) = self.env_stack.get_var(self.global_env, name):
+        if val Some(found) = self.env_stack.get_var_scope_binding(name):
             return Some(found)
         if self.global_var_dict.has(name):
             return Some(self.global_var_dict[name])
@@ -878,7 +987,7 @@ export use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 # Globals the identifier path defines on demand rather than as stored
 # bindings; readable as `window.<name>` too.
 fn _js_is_builtin_global_name(name: text) -> bool:
-    name == "Array" or name == "Object" or name == "Function" or name == "String" or name == "Number" or name == "Boolean" or name == "Symbol" or name == "Math" or name == "JSON" or name == "Date" or name == "RegExp" or name == "Error" or name == "TypeError" or name == "RangeError" or name == "Promise" or name == "parseInt" or name == "parseFloat" or name == "isNaN" or name == "isFinite" or name == "setTimeout" or name == "clearTimeout" or name == "setInterval" or name == "clearInterval" or name == "requestAnimationFrame" or name == "cancelAnimationFrame" or name == "encodeURIComponent" or name == "decodeURIComponent" or name == "console" or name == "Uint8Array" or name == "ArrayBuffer" or name == "Map" or name == "Set" or name == "WeakMap"
+    name == "Array" or name == "Object" or name == "Function" or name == "String" or name == "Number" or name == "Boolean" or name == "Symbol" or name == "Math" or name == "JSON" or name == "Date" or name == "RegExp" or name == "Error" or name == "TypeError" or name == "RangeError" or name == "ReferenceError" or name == "SyntaxError" or name == "Promise" or name == "parseInt" or name == "parseFloat" or name == "isNaN" or name == "isFinite" or name == "setTimeout" or name == "clearTimeout" or name == "setInterval" or name == "clearInterval" or name == "setImmediate" or name == "clearImmediate" or name == "queueMicrotask" or name == "requestAnimationFrame" or name == "cancelAnimationFrame" or name == "encodeURIComponent" or name == "decodeURIComponent" or name == "console" or name == "Uint8Array" or name == "ArrayBuffer" or name == "DataView" or name == "TextEncoder" or name == "TextDecoder" or name == "fetch" or name == "Map" or name == "Set" or name == "WeakMap" or name == "WeakSet"
 
 # Date, Map, Set, WeakMap and WeakSet as JS source, installed into the global
 # scope on the first lookup of one of those names (`_install_builtin_polyfills`).

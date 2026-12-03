@@ -296,3 +296,613 @@ fn present_values_on_every_checked_path_are_unchanged() {
         "2.5\nb\n2\n3\n3\n4\n5\n6\n1\n",
     );
 }
+
+// Boundary cases of the inlined typed word readers (`[i64]`, `[u32]`, `[u64]`),
+// whose bounds test and block layout were reshaped for speed: the first index
+// past either end, an empty array, a byte-packed `[u8]` reaching the `[i64]`
+// reader through an untyped caller, and every slot representation in bounds.
+// Bug: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 1)
+
+#[test]
+fn typed_i64_read_at_len_is_an_error() {
+    assert_error_parity(
+        "e_len.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn any_at(data, k: i64) -> i64:\n    at(data, k)\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn main():\n    val xs: [i64] = [10, 20, 30]\n    print \"start\"\n    print at(xs, 3)\n    print \"after\"\n",
+        "array index out of bounds: index is 3 but length is 3",
+    );
+}
+
+#[test]
+fn typed_i64_read_below_negative_len_is_an_error() {
+    assert_error_parity(
+        "e_neg.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn any_at(data, k: i64) -> i64:\n    at(data, k)\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn main():\n    val xs: [i64] = [10, 20, 30]\n    print \"start\"\n    print at(xs, 0 - 4)\n    print \"after\"\n",
+        "array index out of bounds: index is -4 but length is 3",
+    );
+}
+
+#[test]
+fn typed_i64_read_of_empty_array_is_an_error() {
+    assert_error_parity(
+        "e_empty.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn any_at(data, k: i64) -> i64:\n    at(data, k)\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn main():\n    var xs: [i64] = []\n    print \"start\"\n    print at(xs, 0)\n    print \"after\"\n",
+        "array index out of bounds: index is 0 but length is 0",
+    );
+}
+
+#[test]
+fn byte_array_through_i64_reader_at_len_is_an_error() {
+    assert_error_parity(
+        "e_bytes.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn any_at(data, k: i64) -> i64:\n    at(data, k)\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn main():\n    val xs: [u8] = [1u8, 2u8, 3u8]\n    print \"start\"\n    print any_at(xs, 3)\n    print \"after\"\n",
+        "array index out of bounds: index is 3 but length is 3",
+    );
+}
+
+#[test]
+fn byte_array_through_i64_reader_below_negative_len_is_an_error() {
+    assert_error_parity(
+        "e_bytes_neg.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn any_at(data, k: i64) -> i64:\n    at(data, k)\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn main():\n    val xs: [u8] = [1u8, 2u8, 3u8]\n    print \"start\"\n    print any_at(xs, 0 - 4)\n    print \"after\"\n",
+        "array index out of bounds: index is -4 but length is 3",
+    );
+}
+
+#[test]
+fn typed_u32_read_at_len_is_an_error() {
+    assert_error_parity(
+        "e_u32.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn any_at(data, k: i64) -> i64:\n    at(data, k)\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn main():\n    val xs: [u32] = [1u32, 2u32]\n    print \"start\"\n    print at32(xs, 2)\n    print \"after\"\n",
+        "array index out of bounds: index is 2 but length is 2",
+    );
+}
+
+#[test]
+fn typed_word_reads_in_bounds_are_unchanged() {
+    assert_success_parity(
+        "ok_edges.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn at64(xs: [u64], k: i64) -> u64:\n    xs[k]\nfn any_at(data, k: i64) -> i64:\n    at(data, k)\nfn main():\n    val lit: [i64] = [10, 20, 30]\n    var pushed: [i64] = []\n    pushed.push(7)\n    pushed.push(0 - 8)\n    pushed.push(4611686018427387904)\n    pushed.push(0 - 4611686018427387905)\n    val n3 = 0 - 3\n    val n1 = 0 - 1\n    print at(lit, 0)\n    print at(lit, 2)\n    print at(lit, n1)\n    print at(lit, n3)\n    print at(pushed, 0)\n    print at(pushed, 1)\n    print at(pushed, 2)\n    print at(pushed, 3)\n    print at(pushed, n1)\n    val bs: [u8] = [200u8, 2u8, 3u8]\n    print any_at(bs, 0)\n    print any_at(bs, 2)\n    print any_at(bs, n1)\n    val ws: [u32] = [5u32, 4000000000u32]\n    print at32(ws, 1)\n    print at32(ws, n1)\n    val qs: [u64] = [5u64, 9u64]\n    print at64(qs, 1)\n    print at64(qs, 0 - 2)\n",
+        "10\n30\n30\n10\n7\n-8\n4611686018427387904\n-4611686018427387905\n-4611686018427387905\n200\n3\n3\n4000000000\n4000000000\n9\n5\n",
+    );
+}
+
+/// A typed word reader handed a value that is not an array (through an
+/// untyped caller) must stop with an error and exit 1 on the JIT, never read
+/// the value's words as a length and a data pointer (SIGSEGV). The interpreter
+/// reports `cannot index value of type ..`; the JIT reports through its
+/// out-of-bounds reporter, so only the exit code and the output are compared.
+fn assert_not_an_array_stops(name: &str, program: &str, interpreter_message: Option<&str>) {
+    if let Some(message) = interpreter_message {
+        let interp = run("interpret", name, program);
+        assert_eq!(interp.code, Some(1), "{name}: interpreter exit code; stderr: {}", interp.stderr);
+        assert_eq!(interp.stdout, "start\n", "{name}: interpreter stdout");
+        assert!(interp.stderr.contains(message), "{name}: interpreter stderr {:?}", interp.stderr);
+    }
+    let jit = run("jit", name, program);
+    assert_ran_on_jit(name, &jit);
+    assert_eq!(jit.code, Some(1), "{name}: JIT must exit 1, not crash; stderr: {:?}", jit.stderr);
+    assert_eq!(jit.stdout, "start\n", "{name}: JIT stdout");
+    assert!(jit.stderr.contains("error: semantic:"), "{name}: JIT stderr {:?}", jit.stderr);
+}
+
+#[test]
+fn typed_word_readers_stop_on_a_receiver_that_is_not_an_array() {
+    // (value, interpreter's type name; None where the interpreter indexes it)
+    let values: [(&str, &str, Option<&str>); 6] = [
+        ("big_u64", "18446744073709551615u64", Some("u64")),
+        ("wide_negative", "0 - 4611686018427387905", Some("i64")),
+        ("float", "0 - 2.5", Some("f64")),
+        ("text", "\"hello\"", None),
+        ("nil", "nil", Some("nil")),
+        ("int", "7", Some("i64")),
+    ];
+    for (label, value, type_name) in values {
+        for reader in ["r", "r32", "r64"] {
+            let name = format!("not_array_{label}_{reader}.spl");
+            let program = format!(
+                "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn at64(xs: [u64], k: i64) -> u64:\n    xs[k]\nfn atu(xs: [i64], k: u64) -> i64:\n    xs[k]\nfn r(data, k: i64) -> i64:\n    at(data, k)\nfn r32(data, k: i64) -> u32:\n    at32(data, k)\nfn r64(data, k: i64) -> u64:\n    at64(data, k)\nfn main():\n    val v = {value}\n    print \"start\"\n    print {reader}(v, 0)\n    print \"after\"\n"
+            );
+            let message = type_name.map(|t| format!("cannot index value of type {t}"));
+            assert_not_an_array_stops(&name, &program, message.as_deref());
+        }
+    }
+}
+
+#[test]
+fn typed_u32_read_below_negative_len_is_an_error() {
+    assert_error_parity(
+        "e_u32_neg.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn at64(xs: [u64], k: i64) -> u64:\n    xs[k]\nfn atu(xs: [i64], k: u64) -> i64:\n    xs[k]\nfn r(data, k: i64) -> i64:\n    at(data, k)\nfn r32(data, k: i64) -> u32:\n    at32(data, k)\nfn r64(data, k: i64) -> u64:\n    at64(data, k)\nfn main():\n    val xs: [u32] = [1u32, 2u32]\n    print \"start\"\n    print at32(xs, 0 - 3)\n    print \"after\"\n",
+        "array index out of bounds: index is -3 but length is 2",
+    );
+}
+
+#[test]
+fn typed_u64_read_at_len_is_an_error() {
+    assert_error_parity(
+        "e_u64.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn at64(xs: [u64], k: i64) -> u64:\n    xs[k]\nfn atu(xs: [i64], k: u64) -> i64:\n    xs[k]\nfn r(data, k: i64) -> i64:\n    at(data, k)\nfn r32(data, k: i64) -> u32:\n    at32(data, k)\nfn r64(data, k: i64) -> u64:\n    at64(data, k)\nfn main():\n    val xs: [u64] = [1u64, 2u64]\n    print \"start\"\n    print at64(xs, 2)\n    print \"after\"\n",
+        "array index out of bounds: index is 2 but length is 2",
+    );
+}
+
+#[test]
+fn typed_u64_read_below_negative_len_is_an_error() {
+    assert_error_parity(
+        "e_u64_neg.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn at64(xs: [u64], k: i64) -> u64:\n    xs[k]\nfn atu(xs: [i64], k: u64) -> i64:\n    xs[k]\nfn r(data, k: i64) -> i64:\n    at(data, k)\nfn r32(data, k: i64) -> u32:\n    at32(data, k)\nfn r64(data, k: i64) -> u64:\n    at64(data, k)\nfn main():\n    val xs: [u64] = [1u64, 2u64]\n    print \"start\"\n    print at64(xs, 0 - 3)\n    print \"after\"\n",
+        "array index out of bounds: index is -3 but length is 2",
+    );
+}
+
+#[test]
+fn typed_i64_read_with_unsigned_index_at_len_is_an_error() {
+    assert_error_parity(
+        "e_uidx.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn at64(xs: [u64], k: i64) -> u64:\n    xs[k]\nfn atu(xs: [i64], k: u64) -> i64:\n    xs[k]\nfn r(data, k: i64) -> i64:\n    at(data, k)\nfn r32(data, k: i64) -> u32:\n    at32(data, k)\nfn r64(data, k: i64) -> u64:\n    at64(data, k)\nfn main():\n    val xs: [i64] = [10, 20, 30]\n    val k: u64 = 3u64\n    print \"start\"\n    print atu(xs, k)\n    print \"after\"\n",
+        "array index out of bounds: index is 3 but length is 3",
+    );
+}
+
+#[test]
+fn typed_word_reads_with_unsigned_and_negative_indices_are_unchanged() {
+    assert_success_parity(
+        "ok_uidx.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn at64(xs: [u64], k: i64) -> u64:\n    xs[k]\nfn atu(xs: [i64], k: u64) -> i64:\n    xs[k]\nfn r(data, k: i64) -> i64:\n    at(data, k)\nfn r32(data, k: i64) -> u32:\n    at32(data, k)\nfn r64(data, k: i64) -> u64:\n    at64(data, k)\nfn main():\n    val xs: [i64] = [10, 20, 30]\n    val k: u64 = 2u64\n    print atu(xs, k)\n    val ws: [u32] = [5u32, 6u32]\n    print at32(ws, 0 - 2)\n    val qs: [u64] = [8u64, 9u64]\n    print at64(qs, 0 - 2)\n    print at64(qs, 1)\n",
+        "30\n5\n8\n9\n",
+    );
+}
+
+/// A native (AOT) build keeps its lane's convention: an out-of-range typed
+/// read, or a typed reader handed a value that is not an array, yields 0 and
+/// the program runs on. It must not read the value's words as an array
+/// header: before the receiver check, the wide-integer, float, nil and text
+/// receivers below crashed the native binary.
+#[test]
+fn native_typed_word_reads_yield_zero_out_of_range_and_on_non_arrays() {
+    let dir = tempdir().expect("tempdir");
+    let source = dir.path().join("native_oob.spl");
+    fs::write(&source, "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn at64(xs: [u64], k: i64) -> u64:\n    xs[k]\nfn r(data, k: i64) -> i64:\n    at(data, k)\nfn r32(data, k: i64) -> u32:\n    at32(data, k)\nfn r64(data, k: i64) -> u64:\n    at64(data, k)\nfn main():\n    val xs: [i64] = [10, 20, 30]\n    val ws: [u32] = [5u32, 6u32]\n    val qs: [u64] = [8u64, 9u64]\n    print at(xs, 2)\n    print at(xs, 0 - 3)\n    print at32(ws, 1)\n    print at64(qs, 0 - 2)\n    print at(xs, 3)\n    print at(xs, 0 - 4)\n    print at32(ws, 2)\n    print at32(ws, 0 - 3)\n    print at64(qs, 2)\n    print at64(qs, 0 - 3)\n    val big = 18446744073709551615u64\n    val wide = 0 - 4611686018427387905\n    val f = 0 - 2.5\n    print r(big, 0)\n    print r32(wide, 0)\n    print r64(f, 0)\n    print r(nil, 0)\n    print r32(nil, 0)\n    print r64(7, 0)\n    print r32(\"hello\", 0)\n    print \"end\"\n").expect("write source");
+    let binary = dir.path().join("native_oob");
+    Command::new(assert_cmd::cargo::cargo_bin!("simple"))
+        .current_dir(project_root())
+        .arg("compile")
+        .arg(&source)
+        .arg("--native")
+        .arg("-o")
+        .arg(&binary)
+        .assert()
+        .success();
+    let output = Command::new(&binary).output().expect("run native binary");
+    assert_eq!(output.status.code(), Some(0), "native exit code");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "30\n10\n6\n8\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\nend\n"
+    );
+}
+
+/// The array-ness test of an array pattern on an untyped subject
+/// (`rt_value_is_array`) links and answers the same in a native build. The
+/// subject is an `any` enum payload: a native build refuses a match on an
+/// untyped parameter.
+#[test]
+fn native_array_patterns_on_untyped_subjects_match_arrays_only() {
+    let dir = tempdir().expect("tempdir");
+    let source = dir.path().join("native_array_pattern.spl");
+    fs::write(&source, "enum W:\n    V(any)\nfn kind(w: W) -> text:\n    match w:\n        case V([]): \"empty\"\n        case V([x, y]): \"arr2\"\n        case _: \"other\"\nfn main():\n    print kind(W.V([]))\n    print kind(W.V([1, 2]))\n    print kind(W.V(\"ab\"))\n    print kind(W.V(\"\"))\n    print kind(W.V((1, 2)))\n    print kind(W.V(5))\n    print kind(W.V(nil))\n").expect("write source");
+    let binary = dir.path().join("native_array_pattern");
+    Command::new(assert_cmd::cargo::cargo_bin!("simple"))
+        .current_dir(project_root())
+        .arg("compile")
+        .arg(&source)
+        .arg("--native")
+        .arg("-o")
+        .arg(&binary)
+        .assert()
+        .success();
+    let output = Command::new(&binary).output().expect("run native binary");
+    assert_eq!(output.status.code(), Some(0), "native exit code");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "empty\narr2\nother\nother\nother\nother\nother\n"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Follow-ups: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md
+// ---------------------------------------------------------------------------
+
+/// Item 2. `for x in xs` iterates the array as it was at loop entry; a body
+/// that shrinks it still sees every element. The JIT walked the live array:
+/// sum 6, then (with the bounds check) `array index out of bounds`, exit 1.
+#[test]
+fn for_loop_over_an_array_its_body_shrinks_sees_the_entry_contents() {
+    assert_success_parity(
+        "for_pop.spl",
+        "fn main():\n    var xs = [1, 2, 3, 4, 5, 6]\n    var s = 0\n    for x in xs:\n        s = s + x\n        xs.pop()\n    print s\n    print xs.len()\n",
+        "21\n0\n",
+    );
+}
+
+/// A body that appends or overwrites a later element does not change what
+/// the loop yields (the JIT read the overwritten element: 53).
+#[test]
+fn for_loop_over_an_array_its_body_grows_or_overwrites_sees_the_entry_contents() {
+    assert_success_parity(
+        "for_push_over.spl",
+        "fn main():\n    var xs = [1, 2, 3]\n    var s = 0\n    for x in xs:\n        s = s + x\n        if xs.len() < 10:\n            xs.push(100)\n    print s\n    print xs.len()\n    var ys = [1, 2, 3]\n    var t = 0\n    for y in ys:\n        t = t + y\n        ys[2] = 50\n    print t\n    print ys[2]\n",
+        "6\n6\n6\n50\n",
+    );
+}
+
+/// The entry contents are kept in the array's own layout: packed bytes,
+/// `[f64]`, `[u64]` and text elements.
+#[test]
+fn for_loop_entry_contents_keep_the_element_layout() {
+    assert_success_parity(
+        "for_typed.spl",
+        "fn main():\n    var bs: [u8] = [1u8, 2u8, 3u8, 4u8]\n    var s = 0\n    for b in bs:\n        s = s + b\n        bs.pop()\n    print s\n    var fs: [f64] = [1.5, 2.5, 3.0]\n    var t = 0.0\n    for f in fs:\n        t = t + f\n        fs.pop()\n    print t\n    var us: [u64] = [10u64, 20u64, 30u64]\n    var u = 0u64\n    for w in us:\n        u = u + w\n        us.pop()\n    print u\n    var ts = [\"a\", \"b\", \"c\"]\n    var cat = \"\"\n    for w in ts:\n        cat = cat + w\n        ts.pop()\n    print cat\n",
+        "10\n7.0\n60\nabc\n",
+    );
+}
+
+/// The iterated place is a field, and the array is handed to a callee that
+/// shrinks it.
+#[test]
+fn for_loop_over_a_field_or_an_array_a_callee_shrinks_sees_the_entry_contents() {
+    assert_success_parity(
+        "for_field_callee.spl",
+        "class Bag:\n    items: [i64]\n    me drain() -> i64:\n        var s = 0\n        for x in self.items:\n            s = s + x\n            self.items.pop()\n        s\nfn shrink(xs: [i64]):\n    xs.pop()\nfn main():\n    val b = Bag(items: [1, 2, 3, 4, 5, 6])\n    print b.drain()\n    print b.items.len()\n    var xs = [1, 2, 3, 4]\n    var s = 0\n    for x in xs:\n        s = s + x\n        shrink(xs)\n    print s\n    print xs.len()\n",
+        "21\n0\n10\n0\n",
+    );
+}
+
+/// Nested loops over the same array, `break`, and `return` out of a loop
+/// whose body mutates its array.
+#[test]
+fn for_loop_entry_contents_hold_across_nesting_break_and_return() {
+    assert_success_parity(
+        "for_nested_break.spl",
+        "fn first_big(xs: [i64]) -> i64:\n    var ys = xs\n    for y in ys:\n        ys.pop()\n        if y > 1:\n            return y\n    0\nfn main():\n    var xs = [1, 2, 3]\n    var s = 0\n    for x in xs:\n        for y in xs:\n            s = s + x * y\n        if xs.len() > 1:\n            xs.pop()\n    print s\n    print xs.len()\n    var zs = [1, 2, 3]\n    var t = 0\n    for z in zs:\n        zs.push(9)\n        if z == 2:\n            break\n        t = t + z\n    print t\n    print zs.len()\n    print first_big([1, 5, 7])\n",
+        "15\n1\n1\n5\n5\n",
+    );
+}
+
+/// A loop whose body does not name its array is unchanged.
+#[test]
+fn for_loop_over_an_array_its_body_does_not_touch_is_unchanged() {
+    assert_success_parity(
+        "for_plain.spl",
+        "fn total(xs: [i64]) -> i64:\n    var s = 0\n    for x in xs:\n        s = s + x\n    s\nfn main():\n    val xs = [1, 2, 3, 4]\n    print total(xs)\n    var fs: [f64] = [0.5, 0.25]\n    var t = 0.0\n    for f in fs:\n        t = t + f\n    print t\n",
+        "10\n0.75\n",
+    );
+}
+
+/// Item 3. A tuple read past either end is the interpreter's error; the JIT
+/// printed `nil` and ran on.
+#[test]
+fn out_of_bounds_tuple_read_is_an_error() {
+    assert_error_parity(
+        "oob_tuple.spl",
+        "fn main():\n    val t = (1, 2, 3)\n    val k = 7\n    print \"start\"\n    print t[k]\n    print \"after\"\n",
+        "tuple index out of bounds: index is 7 but length is 3",
+    );
+}
+
+#[test]
+fn out_of_bounds_negative_tuple_index_is_an_error() {
+    assert_error_parity(
+        "oob_tuple_neg.spl",
+        "fn main():\n    val t = (1, 2, 3)\n    val k = 0 - 5\n    print \"start\"\n    print t[k]\n    print \"after\"\n",
+        "tuple index out of bounds: index is -5 but length is 3",
+    );
+}
+
+/// A negative tuple index in range counts from the end (the JIT gave nil),
+/// and a nil element is a value, not an error.
+#[test]
+fn tuple_reads_in_range_are_values() {
+    assert_success_parity(
+        "tuple_ok.spl",
+        "fn main():\n    val t = (1, 2, 3)\n    val k = 0 - 1\n    val j = 1\n    print t[k]\n    print t[j]\n    val u = (1, nil)\n    print u[j]\n",
+        "3\n2\nnil\n",
+    );
+}
+
+/// Item 4. `rt_bytes_u8_at` and `rt_bytes_u32_le_at` are reached only through
+/// an explicit `extern fn` declaration, never through an index expression,
+/// and their contract on both engines is 0 for a read outside the array
+/// (`interpreter_extern/sffi_array.rs`). The inlined JIT readers keep it.
+#[test]
+fn extern_byte_readers_answer_zero_out_of_range_on_both_engines() {
+    assert_success_parity(
+        "bytes_extern.spl",
+        "extern fn rt_bytes_u8_at(arr: [u8], idx: i64) -> i64\nextern fn rt_bytes_u32_le_at(arr: [u8], idx: i64) -> i64\nfn main():\n    val bs: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8]\n    val k = 9\n    print rt_bytes_u8_at(bs, 1)\n    print rt_bytes_u8_at(bs, k)\n    print rt_bytes_u32_le_at(bs, 0)\n    print rt_bytes_u32_le_at(bs, 3)\n",
+        "2\n0\n67305985\n0\n",
+    );
+}
+
+/// Item 7. A module with 64 or more functions is translated on parallel
+/// workers through a different module type. The JIT lane was recognised by
+/// the module's type name, which the workers' type did not match, so their
+/// code carried no bounds check: the read printed a value and exited 0.
+#[test]
+fn out_of_bounds_read_in_a_module_translated_on_workers_is_an_error() {
+    let mut program = String::new();
+    for i in 0..80 {
+        program.push_str(&format!("fn pad{i}(n: i64) -> i64:\n    n + {i}\n"));
+    }
+    program.push_str("fn pick(xs: [i64], k: i64) -> i64:\n    xs[k]\n");
+    program.push_str("fn main():\n    val xs = [1, 2, 3]\n    var t = 0\n");
+    for i in 0..80 {
+        program.push_str(&format!("    t = t + pad{i}(1)\n"));
+    }
+    program.push_str("    print \"start\"\n    print pick(xs, 7)\n    print \"after\"\n");
+    assert_error_parity(
+        "oob_workers.spl",
+        &program,
+        "array index out of bounds: index is 7 but length is 3",
+    );
+}
+
+/// `t.get(i)` is not `t[i]`: outside the tuple it answers nil on both
+/// engines. It shares the runtime reader `t[i]` uses and must not inherit
+/// its error.
+#[test]
+fn tuple_get_past_the_end_stays_nil_on_both_engines() {
+    assert_success_parity(
+        "tuple_get.spl",
+        "fn main():\n    val t = (1, 2, 3)\n    val k = 9\n    val j = 1\n    val v = t.get(k)\n    if v == nil:\n        print \"none\"\n    print t.get(j)\n",
+        "none\n2\n",
+    );
+}
+
+/// A tuple pattern matches a tuple of its own arity. A pattern longer than
+/// the tuple read past its end: nil on the old JIT (so `(x, y, 0)` fell
+/// through by luck and `(a, b, c)` was taken with nil bindings), an error
+/// once the read is checked. Both engines take the arm of the right arity.
+/// Bug: doc/08_tracking/bug/jit_tuple_pattern_no_arity_test_2026-12-03.md
+#[test]
+fn tuple_pattern_longer_than_a_typed_tuple_falls_through() {
+    assert_success_parity(
+        "tuple_pattern_typed.spl",
+        "fn main():\n    val t = (1, 2)\n    match t:\n        case (x, y, 0): print \"triple\"\n        case (x, y): print \"pair\"\n",
+        "pair\n",
+    );
+}
+
+#[test]
+fn tuple_pattern_longer_than_an_untyped_tuple_falls_through() {
+    assert_success_parity(
+        "tuple_pattern_untyped.spl",
+        "fn anyt(n: i64):\n    if n > 0:\n        return (1, 2, 3)\n    (1, 2)\nfn main():\n    val t = anyt(0)\n    match t:\n        case (a, b, c): print \"three\"\n        case (a, b): print \"two\"\n        case _: print \"other\"\n    val u = anyt(1)\n    match u:\n        case (a, b): print \"two\"\n        case (a, b, c): print a + b + c\n        case _: print \"other\"\n",
+        "two\n6\n",
+    );
+}
+
+/// Tuple patterns of the right arity are unchanged: a literal element, a
+/// destructuring `val`, a `for` over pairs and over a dict.
+#[test]
+fn tuple_patterns_of_the_right_arity_are_unchanged() {
+    assert_success_parity(
+        "tuple_pattern_ok.spl",
+        "fn pair(n: i64) -> (i64, i64):\n    (n, n + 1)\nfn main():\n    val t = pair(1)\n    match t:\n        case (1, b): print b\n        case _: print \"other\"\n    val (x, y) = pair(5)\n    print x + y\n    for (i, v) in [(1, 2), (3, 4)]:\n        print i + v\n    val d = {\"a\": 1, \"b\": 2}\n    for (k, v) in d:\n        print k\n",
+        "2\n11\n3\n7\na\nb\n",
+    );
+}
+
+/// A body that hands its array to a function that only reads it, and leaves
+/// by `break`, walks the array in place and still sees every element.
+#[test]
+fn for_loop_whose_body_hands_its_array_to_a_reader_is_unchanged() {
+    assert_success_parity(
+        "for_reader_callee.spl",
+        "fn peek(xs: [i64], i: i64) -> i64:\n    xs[i]\nfn main():\n    val xs = [5, 6, 7, 8]\n    var s = 0\n    for x in xs:\n        s = s + x + peek(xs, 0)\n        if x == 7:\n            break\n    print s\n",
+        "33\n",
+    );
+}
+
+/// A sequence pattern on a subject that is not a sequence fails and falls to
+/// the next arm; the arity test must not read a length off a non-heap value
+/// (exit 139 on the JIT).
+#[test]
+fn tuple_pattern_on_a_scalar_subject_falls_through() {
+    assert_success_parity(
+        "tuple_pattern_scalar.spl",
+        "fn pick(t) -> text:\n    match t:\n        case (0, y): \"tuple\"\n        case 5: \"five\"\n        case _: \"other\"\nfn main():\n    val t = 5\n    match t:\n        case (0, y): print \"tuple\"\n        case 5: print \"five\"\n        case _: print \"other\"\n    print pick(5)\n    print pick((0, 1))\n",
+        "five\nfive\ntuple\n",
+    );
+}
+
+#[test]
+fn nested_tuple_pattern_on_a_scalar_element_falls_through() {
+    assert_success_parity(
+        "tuple_pattern_nested.spl",
+        "fn main():\n    val t = (1, 2)\n    match t:\n        case ((0, b), c): print \"nested\"\n        case (a, _): print \"wild\"\n",
+        "wild\n",
+    );
+}
+
+#[test]
+fn array_pattern_on_a_scalar_subject_falls_through() {
+    assert_success_parity(
+        "array_pattern_scalar.spl",
+        "fn pick(t) -> text:\n    match t:\n        case [a, b]: \"arr\"\n        case 5: \"five\"\n        case _: \"other\"\nfn main():\n    val t = 5\n    match t:\n        case [a, b]: print \"arr\"\n        case 5: print \"five\"\n        case _: print \"other\"\n    print pick(5)\n    print pick([1, 2])\n",
+        "five\nfive\narr\n",
+    );
+}
+
+/// A callee that only reads its parameter can still change a global array by
+/// name: the loop over that global keeps its entry contents.
+#[test]
+fn for_loop_over_a_global_a_reader_callee_shrinks_sees_the_entry_contents() {
+    assert_success_parity(
+        "for_global_sneaky.spl",
+        "var g_arr: [i64] = [1, 2, 3, 4]\nfn sneaky(xs: [i64]) -> i64:\n    g_arr.pop()\n    xs.len()\nfn main():\n    var s = 0\n    for x in g_arr:\n        s = s + x\n        sneaky(g_arr)\n    print s\n",
+        "10\n",
+    );
+}
+
+/// `case []` matches an empty array only: a text, a tuple, a scalar and a
+/// non-empty array fall to the later arms.
+#[test]
+fn empty_array_pattern_matches_only_an_empty_array() {
+    assert_success_parity(
+        "array_pattern_empty.spl",
+        "fn kind(v) -> text:\n    match v:\n        case []: \"empty-list\"\n        case \"ab\": \"text-ab\"\n        case _: \"other\"\nfn main():\n    print kind([])\n    print kind(\"ab\")\n    print kind((1, 2))\n    print kind(5)\n    print kind([1])\n",
+        "empty-list\ntext-ab\nother\nother\nother\n",
+    );
+}
+
+/// An array pattern matches arrays only. A heap value that is not an array
+/// (text, dict, tuple, object, enum) falls to the next arm even when its
+/// length equals the pattern's.
+#[test]
+fn array_pattern_on_a_non_array_heap_value_falls_through() {
+    assert_success_parity(
+        "array_pattern_heap.spl",
+        "class P:\n    a: i64\n    b: i64\nenum E:\n    A(i64)\nfn kind(v) -> text:\n    match v:\n        case [x]: \"arr1\"\n        case [x, y]: \"arr2\"\n        case [x, ...]: \"arr-rest\"\n        case _: \"other\"\nfn main():\n    print kind(\"a\")\n    print kind(\"ab\")\n    print kind(\"abc\")\n    print kind({\"a\": 1})\n    print kind({\"a\": 1, \"b\": 2})\n    print kind((1, 2))\n    print kind(P(a: 1, b: 2))\n    print kind(E.A(3))\n    print kind([7])\n    print kind([7, 8])\n    print kind([7, 8, 9])\n    val fs: [f64] = [1.5]\n    print kind(fs)\n",
+        "other\nother\nother\nother\nother\nother\nother\nother\narr1\narr2\narr-rest\narr1\n",
+    );
+}
+
+/// The same for a closure and a `Some`, and `case []` / `case [...]` on an
+/// empty text or dict.
+#[test]
+fn empty_and_rest_array_patterns_on_non_array_heap_values_fall_through() {
+    assert_success_parity(
+        "array_pattern_heap_empty.spl",
+        "fn kind(v) -> text:\n    match v:\n        case [x]: \"arr1\"\n        case [x, y]: \"arr2\"\n        case _: \"other\"\nfn empty(v) -> text:\n    match v:\n        case []: \"empty\"\n        case [...]: \"any-arr\"\n        case _: \"other\"\nfn main():\n    print kind(\\k: k + 1)\n    print kind(Some(1))\n    print empty(\"\")\n    print empty({})\n    print empty(\"ab\")\n    print empty(Some(1))\n    print empty([])\n    print empty([1])\n",
+        "other\nother\nother\nother\nother\nother\nempty\nany-arr\n",
+    );
+}
+
+/// A subject declared `text` never matches a tuple or array pattern: the arm
+/// is decided at compile time, and the text literal arm is reached.
+#[test]
+fn sequence_patterns_on_a_text_subject_fall_through() {
+    assert_success_parity(
+        "sequence_pattern_text.spl",
+        "fn tt(t: text) -> text:\n    match t:\n        case (x, y): \"tup2\"\n        case [x, y]: \"arr2\"\n        case []: \"empty\"\n        case \"ab\": \"ab\"\n        case _: \"other\"\nfn main():\n    print tt(\"ab\")\n    print tt(\"\")\n    print tt(\"xy\")\n",
+        "ab\nother\nother\n",
+    );
+}
+
+/// A nil subject of an optional tuple or array type does not match a tuple
+/// or array pattern of the declared shape.
+#[test]
+fn sequence_pattern_on_a_nil_optional_subject_falls_through() {
+    assert_success_parity(
+        "sequence_pattern_nil_optional.spl",
+        "fn pair(n: i64) -> (i64, i64)?:\n    if n > 0:\n        return (n, n + 1)\n    nil\nfn arr(n: i64) -> [i64]?:\n    if n > 0:\n        return [n]\n    nil\nfn show(p: (i64, i64)?) -> text:\n    match p:\n        case (a, b): \"pair\"\n        case _: \"none\"\nfn showa(p: [i64]?) -> text:\n    match p:\n        case []: \"empty\"\n        case [...]: \"any\"\n        case _: \"none\"\nfn main():\n    print show(pair(0))\n    print showa(arr(0))\n    val q = pair(0)\n    match q:\n        case (a, b): print \"pair\"\n        case _: print \"none\"\n",
+        "none\nnone\nnone\n",
+    );
+}
+
+/// A reader callee that is also given an object holding the same array can
+/// shrink it through the object: the loop keeps its entry contents.
+#[test]
+fn for_loop_over_a_local_a_callee_shrinks_through_an_object_sees_the_entry_contents() {
+    assert_success_parity(
+        "for_object_route.spl",
+        "class Holder:\n    items: [i64]\nfn hpop_then_len(ys: [i64], h: Holder) -> i64:\n    h.items.pop()\n    ys.len()\nfn main():\n    var ys = [1, 2, 3, 4, 5, 6]\n    val h = Holder(items: ys)\n    var s = 0\n    for y in ys:\n        s = s + y\n        hpop_then_len(ys, h)\n    print s\n",
+        "21\n",
+    );
+}
+
+/// The same through a closure that captured the array before the loop and
+/// is handed to the reader callee.
+#[test]
+fn for_loop_over_a_local_a_callee_shrinks_through_a_closure_sees_the_entry_contents() {
+    assert_success_parity(
+        "for_closure_route.spl",
+        "fn call_then_len(xs: [i64], f: fn(i64) -> i64) -> i64:\n    f(0)\n    xs.len()\nfn main():\n    var xs = [1, 2, 3, 4, 5, 6]\n    val f = \\k: xs.pop()\n    var s = 0\n    for x in xs:\n        s = s + x\n        call_then_len(xs, f)\n    print s\n",
+        "21\n",
+    );
+}
+
+/// A `for` loop inside a lambda. HIR drops the lambda's locals from the
+/// enclosing function's table, and the loop's counter slot was allocated at
+/// the table's end, which was the loop variable's (or a lambda parameter's)
+/// index: the element overwrote the counter, the loop ran once or skipped
+/// elements, and the lambda returned the wrong element. Each lambda sits in a
+/// function with few locals of its own; in a larger `main` the indices did
+/// not meet and the loop was right by accident.
+/// Bug: doc/08_tracking/bug/jit_lambda_loop_return_element_2026-12-03.md
+#[test]
+fn for_loop_in_a_lambda_returns_the_matching_element() {
+    assert_success_parity(
+        "lambda_for_return.spl",
+        "fn closure_over_local():\n    val xs = [1, 2, 3]\n    val f = \\k:\n        for x in xs:\n            if x > k:\n                return x\n        0\n    print f(0)\n    print f(1)\n    print f(2)\n    print f(5)\nfn array_as_parameter():\n    val g = \\ys, k:\n        for y in ys:\n            if y > k:\n                return y\n        0\n    print g([10, 20, 30, 40, 50], 15)\nfn computed_return():\n    val h = \\k:\n        for x in [10, 20, 30]:\n            if x == k:\n                return x * 100\n        0\n    print h(20)\n    print h(30)\nfn summed():\n    val xs = [1, 2, 3, 4]\n    val f = \\k:\n        var s = 0\n        for x in xs:\n            s = s + x * k\n        s\n    print f(1)\n    print f(10)\nfn main():\n    closure_over_local()\n    array_as_parameter()\n    computed_return()\n    summed()\n",
+        "1\n2\n3\n0\n20\n2000\n3000\n10\n100\n",
+    );
+}
+
+/// Item 11. A tuple pattern matches only a tuple, as on the interpreter: a
+/// length-2 array (declared `[i64]` or untyped) matched `case (a, b)` through
+/// an `rt_array_len_safe` alternative.
+#[test]
+fn tuple_pattern_matches_only_a_tuple() {
+    assert_success_parity(
+        "tuple_only.spl",
+        "fn kind(v) -> text:\n    match v:\n        case (a, b): \"tup2\"\n        case [a, b]: \"arr2\"\n        case _: \"other\"\nfn tk(xs: [i64]) -> text:\n    match xs:\n        case (a, b): \"tup2\"\n        case [a, b]: \"arr2\"\n        case _: \"other\"\nfn main():\n    val xs: [i64] = [1, 2]\n    print kind(xs)\n    print tk(xs)\n    print kind((1, 2))\n    print kind(\"ab\")\n    print kind([1, 2, 3])\n    print kind((1, 2, 3))\n    for p in {\"a\": 1}:\n        print kind(p)\n    for p in [5, 6].enumerate():\n        print kind(p)\n    if val (e, f) = xs:\n        print \"iflet\"\n    else:\n        print \"iflet-miss\"\n",
+        "arr2\narr2\ntup2\nother\nother\nother\ntup2\ntup2\ntup2\niflet-miss\n",
+    );
+}
+
+/// Item 11, native lane: the C runtime keeps a tuple as an array flagged
+/// TUPLE, and its `rt_tuple_len` answers the length of any array, so
+/// `V([1, 2])` matched `V((a, b))`.
+#[test]
+fn native_tuple_pattern_matches_only_a_tuple() {
+    let dir = tempdir().expect("tempdir");
+    let source = dir.path().join("native_tuple_pattern.spl");
+    fs::write(&source, "enum W:\n    V(any)\nfn kind(w: W) -> text:\n    match w:\n        case V((a, b)): \"tup2\"\n        case V([a, b]): \"arr2\"\n        case _: \"other\"\nfn main():\n    print kind(W.V([1, 2]))\n    print kind(W.V((1, 2)))\n    print kind(W.V(\"ab\"))\n    print kind(W.V(5))\n    print kind(W.V(nil))\n    print kind(W.V((1, 2, 3)))\n").expect("write source");
+    let binary = dir.path().join("native_tuple_pattern");
+    Command::new(assert_cmd::cargo::cargo_bin!("simple"))
+        .current_dir(project_root())
+        .arg("compile")
+        .arg(&source)
+        .arg("--native")
+        .arg("-o")
+        .arg(&binary)
+        .assert()
+        .success();
+    let output = Command::new(&binary).output().expect("run native binary");
+    assert_eq!(output.status.code(), Some(0), "native exit code");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "arr2\ntup2\nother\nother\nother\nother\n"
+    );
+}
+
+/// Nested lambdas on a native build (the strict JIT refuses a lambda inside a
+/// lambda): an inner lambda reading its own parameter in a `for` loop, one
+/// capturing an outer lambda's local, two sibling inner lambdas, a lambda
+/// built inside a loop, and an `f64` accumulator. HIR used to truncate the
+/// function's local table after each lambda body, so lambda locals shared
+/// indices with each other, with the parent's later locals and with the `for`
+/// counter (base printed `4 46 7 24` and stopped). Every lambda local now has
+/// its own index. The lambdas are bound with a declared `fn(i64) -> ..` type:
+/// an untyped call boundary between two lambdas is a separate native defect
+/// (follow-ups item 13).
+/// Bug: doc/08_tracking/bug/jit_lambda_loop_return_element_2026-12-03.md
+#[test]
+fn native_nested_lambdas_with_for_loops_keep_their_locals_apart() {
+    let dir = tempdir().expect("tempdir");
+    let source = dir.path().join("native_nested_lambdas.spl");
+    fs::write(&source, "fn own_param():\n    val xs = [1, 2, 3, 4]\n    val outer: fn(i64) -> i64 = \\k:\n        val inner: fn(i64) -> i64 = \\j:\n            var s = 0\n            for x in xs:\n                s = s + j\n            s\n        inner(k)\n    print outer(2)\nfn captures_outer_local():\n    val xs = [1, 2, 3]\n    val outer: fn(i64) -> i64 = \\k:\n        val m = k * 10\n        val inner: fn(i64) -> i64 = \\j:\n            var s = 0\n            for x in xs:\n                s = s + x + m + j\n            s\n        inner(1)\n    print outer(2)\nfn siblings():\n    val xs = [1, 2, 3]\n    val outer: fn(i64) -> i64 = \\k:\n        val a: fn(i64) -> i64 = \\j:\n            var s = 0\n            for x in xs:\n                s = s + x * j\n            s\n        val b: fn(i64) -> i64 = \\j:\n            var t = 0\n            for x in xs:\n                if x > j:\n                    return x\n            t\n        a(k) + b(k)\n    print outer(1)\nfn in_loop():\n    val xs = [1, 2, 3]\n    var total = 0\n    for y in xs:\n        val f: fn(i64) -> i64 = \\j:\n            var s = 0\n            for x in xs:\n                s = s + x * j\n            s\n        total = total + f(y)\n    print total\nfn f64_acc():\n    val xs = [1.0, 2.0, 3.0, 4.0, 5.0]\n    val f: fn(i64) -> f64 = \\k:\n        var s = 0.0\n        for x in xs:\n            s = s + x\n        s\n    print f(0)\nfn main():\n    own_param()\n    captures_outer_local()\n    siblings()\n    in_loop()\n    f64_acc()\n").expect("write source");
+    let binary = dir.path().join("native_nested_lambdas");
+    Command::new(assert_cmd::cargo::cargo_bin!("simple"))
+        .current_dir(project_root())
+        .arg("compile")
+        .arg(&source)
+        .arg("--native")
+        .arg("-o")
+        .arg(&binary)
+        .assert()
+        .success();
+    let output = Command::new(&binary).output().expect("run native binary");
+    assert_eq!(output.status.code(), Some(0), "native exit code; stderr: {}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "8\n69\n8\n36\n15.0\n");
+}

@@ -20,9 +20,9 @@
 # when SIMPLE_LAZY_PARSE=1 (see lazy_parse_enabled). Default behavior is
 # completely unchanged. The Rust-seed parser is not modified.
 #
-# State note: the lazy registry is dict-backed (not parallel arrays) because
-# in interpreter mode module-level array mutations made inside a callee are
-# not always visible to later cross-module calls, while dict key writes are.
+# State note: the lazy registry uses a module slot arena (flat parallel arrays
+# plus a slot-lookup Dict) and epoch-keyed span tombstones so releasing or
+# re-registering a module is O(1)/O(F_mod) without whole-dict rebuilds.
 
 use compiler.core.frontend.{core_frontend_parse_append}
 use compiler.core.parser_preprocessor.{_pp_preprocess_conditionals}
@@ -34,7 +34,7 @@ use compiler.core.interpreter.module_loader_core.{
     module_is_loaded,
     register_deferred_module
 }
-use compiler.core.interpreter.module_loader_resolve.{resolve_module_path}
+use compiler.core.interpreter.module_loader_resolve.{resolve_module_path, resolve_simple_lib_cached}
 use std.io_runtime.{env_get_opt, file_read_result}
 
 # AST declaration tags (mirror of ast.spl / module_loader_core.spl)
@@ -45,7 +45,9 @@ val LAZY_DECL_EXTERN_FN = 2
 
 # -1 = not read yet, 0 = disabled, 1 = enabled
 var _lazy_enabled_cache: i64 = -1
-var _lazy_lib_root_cache: text = "@@unset@@"
+
+fn lazy_env_cache_reset():
+    _lazy_enabled_cache = -1
 
 fn lazy_parse_enabled() -> i64:
     # Read SIMPLE_LAZY_PARSE once and cache the answer.
@@ -70,124 +72,139 @@ fn lazy_in_fallback() -> i64:
         return 1
     0
 
-# ===== Lazy Module Registry (dict-backed) =====
+# ===== Lazy Module Registry (slot-arena + epoch span maps) =====
 
-# module -> registered marker
-var _lazy_mod_set: {text: bool} = {}
-# module -> resolved file path
-var _lazy_mod_file_map: {text: text} = {}
-# module -> importer file (current_file at defer time)
-var _lazy_mod_current_map: {text: text} = {}
-# module -> raw source text (sliced on demand)
-var _lazy_mod_source_map: {text: text} = {}
-# module -> "\n"-joined top-level function names
-var _lazy_mod_fns_map: {text: text} = {}
-# module -> "\n"-joined top-level declaration names (fns + structs + vals...)
-var _lazy_mod_decls_map: {text: text} = {}
-# "module|fn" -> 0-based body span start line / exclusive end line
+var _lazy_path_to_slot: Dict<text, i64> = {}
+var _lazy_slot_active: [bool] = []
+var _lazy_free_slots: [i64] = []
+var _lazy_slot_epochs: [i64] = []
+var _lazy_slot_names: [text] = []
+var _lazy_slot_files: [text] = []
+var _lazy_slot_currents: [text] = []
+var _lazy_slot_sources: [text] = []
+var _lazy_slot_fns: [[text]] = []
+var _lazy_slot_decls: [[text]] = []
+var _lazy_active_count: i64 = 0
+
+# "slot:epoch|fn" -> 0-based body span start line / exclusive end line
 var _lazy_span_start_map: {text: i64} = {}
 var _lazy_span_end_map: {text: i64} = {}
+var _lazy_dead_spans: i64 = 0
 # bookkeeping counters ("count")
 var _lazy_meta: {text: i64} = {}
 
 fn lazy_loader_reset():
-    _lazy_mod_set = {}
-    _lazy_mod_file_map = {}
-    _lazy_mod_current_map = {}
-    _lazy_mod_source_map = {}
-    _lazy_mod_fns_map = {}
-    _lazy_mod_decls_map = {}
+    _lazy_path_to_slot = {}
+    _lazy_slot_active = []
+    _lazy_free_slots = []
+    _lazy_slot_epochs = []
+    _lazy_slot_names = []
+    _lazy_slot_files = []
+    _lazy_slot_currents = []
+    _lazy_slot_sources = []
+    _lazy_slot_fns = []
+    _lazy_slot_decls = []
+    _lazy_active_count = 0
     _lazy_span_start_map = {}
     _lazy_span_end_map = {}
+    _lazy_dead_spans = 0
     _lazy_meta = {}
     _lazy_flags = {}
     _lazy_meta["count"] = 0
     _lazy_flags["fallback_depth"] = 0
-    _lazy_enabled_cache = -1
-    _lazy_lib_root_cache = "@@unset@@"
+    lazy_env_cache_reset()
 
-fn _lazy_drop_text_key(m: {text: text}, drop_key: text) -> {text: text}:
-    if not m.has(drop_key):
-        return m
-    var kept: {text: text} = {}
-    for k in m.keys():
-        if k != drop_key:
-            kept[k] = m[k]
-    kept
+fn _lazy_span_key(slot: i64, epoch: i64, fn_name: text) -> text:
+    slot.to_text() + ":" + epoch.to_text() + "|" + fn_name
 
-fn _lazy_drop_span_keys(m: {text: i64}, drop_keys: {text: bool}) -> {text: i64}:
-    var kept: {text: i64} = {}
-    for k in m.keys():
-        if not drop_keys.has(k):
-            kept[k] = m[k]
-    kept
+fn _lazy_compact_spans():
+    var kept_starts: {text: i64} = {}
+    var kept_ends: {text: i64} = {}
+    for k in _lazy_span_start_map.keys():
+        val s = _lazy_span_start_map[k]
+        if s >= 0:
+            kept_starts[k] = s
+            kept_ends[k] = _lazy_span_end_map[k] ?? -1
+    _lazy_span_start_map = kept_starts
+    _lazy_span_end_map = kept_ends
+    _lazy_dead_spans = 0
 
 fn lazy_release_module(module_name: text):
-    # Release retained source text and outline/span metadata after full load or unload.
-    if not _lazy_mod_set.has(module_name) and not _lazy_mod_source_map.has(module_name):
+    # Release retained source text and outline/span metadata in O(1) / O(F_mod).
+    if not _lazy_path_to_slot.has(module_name):
         return
-    val fn_names = lazy_module_fn_names(module_name)
-    if fn_names.len() > 0:
-        var drop_spans: {text: bool} = {}
-        for fname in fn_names:
-            drop_spans[module_name + "|" + fname] = true
-        _lazy_span_start_map = _lazy_drop_span_keys(_lazy_span_start_map, drop_spans)
-        _lazy_span_end_map = _lazy_drop_span_keys(_lazy_span_end_map, drop_spans)
-    _lazy_mod_source_map = _lazy_drop_text_key(_lazy_mod_source_map, module_name)
-    _lazy_mod_fns_map = _lazy_drop_text_key(_lazy_mod_fns_map, module_name)
-    _lazy_mod_decls_map = _lazy_drop_text_key(_lazy_mod_decls_map, module_name)
-    _lazy_mod_file_map = _lazy_drop_text_key(_lazy_mod_file_map, module_name)
-    _lazy_mod_current_map = _lazy_drop_text_key(_lazy_mod_current_map, module_name)
-    if _lazy_mod_set.has(module_name):
-        var kept_set: {text: bool} = {}
-        for k in _lazy_mod_set.keys():
-            if k != module_name:
-                kept_set[k] = _lazy_mod_set[k]
-        _lazy_mod_set = kept_set
-        val prev_count = _lazy_meta["count"] ?? 0
-        if prev_count > 0:
-            _lazy_meta["count"] = prev_count - 1
+    val slot = _lazy_path_to_slot[module_name]
+    if slot < 0 or slot >= _lazy_slot_active.len() or not _lazy_slot_active[slot]:
+        return
+    val epoch = _lazy_slot_epochs[slot]
+    for fname in _lazy_slot_fns[slot]:
+        val key = _lazy_span_key(slot, epoch, fname)
+        _lazy_span_start_map[key] = -1
+        _lazy_span_end_map[key] = -1
+        _lazy_dead_spans = _lazy_dead_spans + 1
+    _lazy_slot_active[slot] = false
+    _lazy_path_to_slot[module_name] = -1
+    _lazy_slot_names[slot] = ""
+    _lazy_slot_files[slot] = ""
+    _lazy_slot_currents[slot] = ""
+    _lazy_slot_sources[slot] = ""
+    val empty_fns: [text] = []
+    val empty_decls: [text] = []
+    _lazy_slot_fns[slot] = empty_fns
+    _lazy_slot_decls[slot] = empty_decls
+    _lazy_free_slots.push(slot)
+    if _lazy_active_count > 0:
+        _lazy_active_count = _lazy_active_count - 1
+    _lazy_meta["count"] = _lazy_active_count
+    if _lazy_dead_spans > 2048 and _lazy_dead_spans * 2 >= _lazy_span_start_map.len():
+        _lazy_compact_spans()
 
 fn lazy_module_count() -> i64:
-    val n = _lazy_meta["count"] ?? 0
-    return n
+    _lazy_active_count
 
 fn lazy_module_known(module_name: text) -> i64:
-    if _lazy_mod_set.has(module_name):
+    if not _lazy_path_to_slot.has(module_name):
+        return 0
+    val slot = _lazy_path_to_slot[module_name]
+    if slot >= 0 and slot < _lazy_slot_active.len() and _lazy_slot_active[slot]:
         return 1
     0
 
-fn _lazy_split_names(joined: text) -> [text]:
-    if joined == "":
+fn lazy_module_fn_names(module_name: text) -> [text]:
+    if lazy_module_known(module_name) == 0:
         val empty: [text] = []
         return empty
-    val parts = joined.split("\n")
-    parts
-
-fn lazy_module_fn_names(module_name: text) -> [text]:
-    val joined = _lazy_mod_fns_map[module_name] ?? ""
-    _lazy_split_names(joined)
+    val slot = _lazy_path_to_slot[module_name]
+    _lazy_slot_fns[slot]
 
 fn lazy_module_decl_names(module_name: text) -> [text]:
-    val joined = _lazy_mod_decls_map[module_name] ?? ""
-    _lazy_split_names(joined)
+    if lazy_module_known(module_name) == 0:
+        val empty: [text] = []
+        return empty
+    val slot = _lazy_path_to_slot[module_name]
+    _lazy_slot_decls[slot]
 
 fn lazy_module_fn_count(module_name: text) -> i64:
-    val names = lazy_module_fn_names(module_name)
-    val n = names.len()
-    return n
+    if lazy_module_known(module_name) == 0:
+        return 0
+    val slot = _lazy_path_to_slot[module_name]
+    _lazy_slot_fns[slot].len()
 
 fn lazy_fn_span_start(module_name: text, fn_name: text) -> i64:
     # 0-based start line of the recorded function declaration, or -1.
-    val key = module_name + "|" + fn_name
-    val s = _lazy_span_start_map[key] ?? -1
-    return s
+    if lazy_module_known(module_name) == 0:
+        return -1
+    val slot = _lazy_path_to_slot[module_name]
+    val key = _lazy_span_key(slot, _lazy_slot_epochs[slot], fn_name)
+    _lazy_span_start_map[key] ?? -1
 
 fn lazy_fn_span_end(module_name: text, fn_name: text) -> i64:
     # 0-based exclusive end line of the recorded function body span, or -1.
-    val key = module_name + "|" + fn_name
-    val e = _lazy_span_end_map[key] ?? -1
-    return e
+    if lazy_module_known(module_name) == 0:
+        return -1
+    val slot = _lazy_path_to_slot[module_name]
+    val key = _lazy_span_key(slot, _lazy_slot_epochs[slot], fn_name)
+    _lazy_span_end_map[key] ?? -1
 
 # ===== Outline Scanner (thin span-based variant) =====
 #
@@ -220,10 +237,17 @@ fn lazy_scan_probe(path: text) -> text:
         return "ok:"
     "ok: " + _scan_fn_names_out.join(" ")
 
-fn _count_triple_quotes(line: text) -> i64:
-    val stripped = line.replace("\"\"\"", "")
-    val removed = line.len() - stripped.len()
-    removed / 3
+fn _count_triple_quotes_range(source: text, start: i64, end_pos: i64) -> i64:
+    var count: i64 = 0
+    var i = start
+    val limit = end_pos - 2
+    while i < limit:
+        if (source.byte_at(i) as i64) == 34 and (source.byte_at(i + 1) as i64) == 34 and (source.byte_at(i + 2) as i64) == 34:
+            count = count + 1
+            i = i + 3
+        else:
+            i = i + 1
+    count
 
 fn _trim_ws(s: text) -> text:
     var a: i64 = 0
@@ -269,8 +293,8 @@ fn _push_export_names(rest: text):
             _scan_decl_names.push(name)
 
 fn _scan_source(source: text):
-    # Populates _scan_* module vars. _scan_ok = 1 only when every top-level
-    # line was recognized.
+    # Populates _scan_* module vars using a single-pass byte-offset scanner.
+    # Slices only zero-indent top-level declaration candidate lines.
     _scan_fn_names_out = []
     _scan_fn_starts_out = []
     _scan_fn_ends_out = []
@@ -278,39 +302,53 @@ fn _scan_source(source: text):
     _scan_ok = 1
     _scan_fail_line = -1
 
-    val lines = source.split("\n")
-    val total = lines.len()
+    val total_bytes = source.byte_len()
     var in_triple = false
     var pending_attr: i64 = -1
     var open_fn: i64 = -1
     var li: i64 = -1
+    var pos: i64 = 0
+    var at_eof_trailing_empty = false
 
-    for line in lines:
+    while pos <= total_bytes:
+        if pos == total_bytes and not at_eof_trailing_empty and total_bytes > 0:
+            break
+        at_eof_trailing_empty = false
+        val line_start = pos
+        var line_end = pos
+        while line_end < total_bytes and (source.byte_at(line_end) as i64) != 10:
+            line_end = line_end + 1
+        if line_end < total_bytes and line_end + 1 == total_bytes:
+            at_eof_trailing_empty = true
+        pos = line_end + 1
         li = li + 1
-        val triples = _count_triple_quotes(line)
+
         if in_triple:
+            val triples = _count_triple_quotes_range(source, line_start, line_end)
             if triples % 2 == 1:
                 in_triple = false
             continue
-        if line.len() == 0:
+        if line_end == line_start:
             continue
-        val c0 = line.substring(0, 1)
-        if c0 == " " or c0 == "\t" or c0 == "\r":
+        val b0 = source.byte_at(line_start) as i64
+        if b0 == 32 or b0 == 9 or b0 == 13:
             # Indented body/continuation line; may open a docstring.
+            val triples = _count_triple_quotes_range(source, line_start, line_end)
             if triples % 2 == 1:
                 in_triple = true
             continue
-        if c0 == "#":
+        if b0 == 35:
             continue
-        if c0 == "\"":
+        if b0 == 34:
             # Module-level docstring / string line.
             if open_fn >= 0:
                 _scan_fn_ends_out[open_fn] = li
                 open_fn = -1
+            val triples = _count_triple_quotes_range(source, line_start, line_end)
             if triples % 2 == 1:
                 in_triple = true
             continue
-        if c0 == "@":
+        if b0 == 64:
             # Attribute/decorator: belongs to the next declaration.
             if open_fn >= 0:
                 _scan_fn_ends_out[open_fn] = li
@@ -324,6 +362,7 @@ fn _scan_source(source: text):
             _scan_fn_ends_out[open_fn] = li
             open_fn = -1
 
+        val line = source.substring(line_start, line_end)
         var fn_name_off: i64 = -1
         if line.starts_with("fn "):
             fn_name_off = 3
@@ -345,7 +384,7 @@ fn _scan_source(source: text):
             pending_attr = -1
             _scan_fn_names_out.push(name)
             _scan_fn_starts_out.push(start_line)
-            _scan_fn_ends_out.push(total)
+            _scan_fn_ends_out.push(li + 1)
             _scan_decl_names.push(name)
             open_fn = _scan_fn_names_out.len() - 1
             continue
@@ -397,6 +436,9 @@ fn _scan_source(source: text):
         _scan_fail_line = li
         return
 
+    if open_fn >= 0:
+        _scan_fn_ends_out[open_fn] = li + 1
+
 # ===== Source Reading =====
 
 fn _lazy_try_read(path: text) -> Result<text, text>:
@@ -405,9 +447,10 @@ fn _lazy_try_read(path: text) -> Result<text, text>:
     file_read_result(path)
 
 fn _lazy_lib_root() -> text:
-    if _lazy_lib_root_cache == "@@unset@@":
-        _lazy_lib_root_cache = env_get_opt("SIMPLE_LIB") ?? "src"
-    _lazy_lib_root_cache
+    val lib = resolve_simple_lib_cached()
+    if lib != "":
+        return lib
+    "src"
 
 fn _lazy_std_candidates(module_name: text) -> [text]:
     # Direct stdlib path candidates for std./lib. modules. Used when the
@@ -538,24 +581,44 @@ fn load_module_lazy(module_name: text, current_file: text) -> i64:
         # Nothing to defer (no functions) — eager load is both correct and cheap.
         return _lazy_load_whole(module_name, current_file)
 
-    # Record the outline so bodies/slices can be materialized later.
+    # Release any stale lazy slot before allocating a fresh slot for module_name.
+    if lazy_module_known(module_name) == 1:
+        lazy_release_module(module_name)
+    # Record the outline in the module-slot arena so bodies/slices can be materialized later.
+    var slot: i64 = -1
+    if _lazy_free_slots.len() > 0:
+        slot = _lazy_free_slots[_lazy_free_slots.len() - 1]
+        _lazy_free_slots.pop()
+        _lazy_slot_epochs[slot] = _lazy_slot_epochs[slot] + 1
+        _lazy_slot_active[slot] = true
+        _lazy_slot_names[slot] = module_name
+        _lazy_slot_files[slot] = resolved
+        _lazy_slot_currents[slot] = current_file
+        _lazy_slot_sources[slot] = readable_source
+        _lazy_slot_fns[slot] = _scan_fn_names_out
+        _lazy_slot_decls[slot] = _scan_decl_names
+    else:
+        slot = _lazy_slot_active.len()
+        _lazy_slot_active.push(true)
+        _lazy_slot_epochs.push(0)
+        _lazy_slot_names.push(module_name)
+        _lazy_slot_files.push(resolved)
+        _lazy_slot_currents.push(current_file)
+        _lazy_slot_sources.push(readable_source)
+        _lazy_slot_fns.push(_scan_fn_names_out)
+        _lazy_slot_decls.push(_scan_decl_names)
+
+    val epoch = _lazy_slot_epochs[slot]
     var fi: i64 = 0
     for fname in _scan_fn_names_out:
-        val key = module_name + "|" + fname
+        val key = _lazy_span_key(slot, epoch, fname)
         _lazy_span_start_map[key] = _scan_fn_starts_out[fi]
         _lazy_span_end_map[key] = _scan_fn_ends_out[fi]
         fi = fi + 1
-    val fn_joined = _scan_fn_names_out.join("\n")
-    val decl_joined = _scan_decl_names.join("\n")
 
-    _lazy_mod_set[module_name] = true
-    _lazy_mod_file_map[module_name] = resolved
-    _lazy_mod_current_map[module_name] = current_file
-    _lazy_mod_source_map[module_name] = readable_source
-    _lazy_mod_fns_map[module_name] = fn_joined
-    _lazy_mod_decls_map[module_name] = decl_joined
-    val prev_count = _lazy_meta["count"] ?? 0
-    _lazy_meta["count"] = prev_count + 1
+    _lazy_path_to_slot[module_name] = slot
+    _lazy_active_count = _lazy_active_count + 1
+    _lazy_meta["count"] = _lazy_active_count
 
     # Bridge into the existing deferred mechanism: first use of any scanned
     # symbol triggers eval_ident -> try_force_any_deferred_for -> full load.
@@ -568,26 +631,38 @@ fn lazy_fn_slice(module_name: text, fn_name: text) -> text:
     # Reconstruct the exact source text of one function from its recorded
     # body span (declaration line through last body line). Returns "" when
     # the module/function is not in the lazy registry.
-    val key = module_name + "|" + fn_name
+    if lazy_module_known(module_name) == 0:
+        return ""
+    val slot = _lazy_path_to_slot[module_name]
+    val key = _lazy_span_key(slot, _lazy_slot_epochs[slot], fn_name)
     val start_line = _lazy_span_start_map[key] ?? -1
     val end_line = _lazy_span_end_map[key] ?? -1
     if start_line < 0:
         return ""
     if end_line <= start_line:
         return ""
-    val source = _lazy_mod_source_map[module_name] ?? ""
+    val source = _lazy_slot_sources[slot]
     if source == "":
         return ""
-    val lines = source.split("\n")
-    val total = lines.len()
-    var slice_lines: [text] = []
-    var li = start_line
-    while li < end_line and li < total:
-        slice_lines.push(lines[li])
-        li = li + 1
-    if slice_lines.len() == 0:
+    val total_bytes = source.byte_len()
+    var line_idx: i64 = 0
+    var pos: i64 = 0
+    var start_byte: i64 = -1
+    var end_byte: i64 = total_bytes
+    if start_line == 0:
+        start_byte = 0
+    while pos < total_bytes:
+        if (source.byte_at(pos) as i64) == 10:
+            line_idx = line_idx + 1
+            if line_idx == start_line:
+                start_byte = pos + 1
+            if line_idx == end_line:
+                end_byte = pos
+                break
+        pos = pos + 1
+    if start_byte < 0 or end_byte < start_byte:
         return ""
-    slice_lines.join("\n") + "\n"
+    source.substring(start_byte, end_byte) + "\n"
 
 fn lazy_force_function(module_name: text, fn_name: text) -> i64:
     # Parse and register a single function from its recorded body span.
@@ -601,11 +676,12 @@ fn lazy_force_function(module_name: text, fn_name: text) -> i64:
     if slice == "":
         return 0
 
+    val slot = _lazy_path_to_slot[module_name]
     val decls_before = module_get_decls()
     val before = decls_before.len()
-    val file_path = _lazy_mod_file_map[module_name] ?? ""
+    val file_path = _lazy_slot_files[slot]
     if not core_frontend_parse_append(slice, file_path):
-        val current_file = _lazy_mod_current_map[module_name] ?? ""
+        val current_file = _lazy_slot_currents[slot]
         return _lazy_load_whole(module_name, current_file)
 
     val decls = module_get_decls()
@@ -631,7 +707,7 @@ fn lazy_force_function(module_name: text, fn_name: text) -> i64:
         return 0
     1
 
-export load_module_lazy, lazy_parse_enabled, lazy_in_fallback, lazy_loader_reset, lazy_release_module
+export load_module_lazy, lazy_parse_enabled, lazy_in_fallback, lazy_loader_reset, lazy_release_module, lazy_env_cache_reset
 export lazy_force_function, lazy_fn_slice, lazy_module_count, lazy_module_known, lazy_scan_probe
 export lazy_module_fn_count, lazy_module_fn_names, lazy_module_decl_names
 export lazy_fn_span_start, lazy_fn_span_end

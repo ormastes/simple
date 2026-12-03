@@ -1,0 +1,41 @@
+"""Run under an admitted native Windows compiler with SIMPLE_LLVM_COFF_LIBRARY_TEST
+set to composed or unavailable, matching the compiler's static runtime composition."""
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{env_get, file_read, file_write, file_exists}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use compiler.backend.backend.backend_types.{OptimizationLevel}
+use compiler.backend.llvm_target.{LlvmTargetConfig, llvm_explicit_target_config}
+use compiler.backend.llvm_backend_tools.{LlvmObjectPathProviderV1, compile_ir_to_object_path}
+
+describe "Explicit uncached LLVM COFF library path":
+    it "publishes only a fresh object or reports an unavailable static provider":
+        val mode = env_get("SIMPLE_LLVM_COFF_LIBRARY_TEST")
+        if mode != "composed" and mode != "unavailable":
+            pending("Requires an admitted native Windows compiler composition")
+            return
+        val stage = secure_temp_dir(".", "llvm-coff-library").ok().unwrap()
+        val target = llvm_explicit_target_config("x86_64-pc-windows-msvc", false).ok().unwrap()
+        val config = LlvmTargetConfig(triple: target.triple, cpu: "x86-64", features: [], abi: target.abi)
+        val ir = file_read("scripts/check/llvm-coff-section-parity.ll")
+        val output = stage + "/fresh.obj"
+        val diagnostic = stage + "/diagnostic.txt"
+        step("Select the checked provider on the canonical object-to-path entry")
+        val code = compile_ir_to_object_path(ir, config, OptimizationLevel.None_, output, diagnostic,
+            retain_target_arguments: true, object_provider: LlvmObjectPathProviderV1.StaticCoffBaseline)
+        if mode == "unavailable":
+            expect(code).to_equal(1)
+            expect(file_exists(output)).to_equal(false)
+            expect(file_read(diagnostic)).to_contain("unavailable")
+        else:
+            expect(code).to_equal(0)
+            expect(file_exists(output)).to_equal(true)
+            val occupied = stage + "/occupied.obj"
+            expect(file_write(occupied, "existing bytes")).to_equal(true)
+            step("Preserve a destination already owned by another invocation")
+            val collision = compile_ir_to_object_path(ir, config, OptimizationLevel.None_, occupied,
+                diagnostic, retain_target_arguments: true, object_provider: LlvmObjectPathProviderV1.StaticCoffBaseline)
+            expect(collision).to_equal(1)
+            expect(file_read(occupied)).to_equal("existing bytes")
+        expect(dir_remove(stage, true)).to_equal(true)

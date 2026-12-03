@@ -645,11 +645,24 @@ class BrowserScriptBlock:
             csp_policy: self.csp_policy
         )
 
+# Lifecycle of one image binding. A discovered source has not been started;
+# every entry of `BrowserSession.admitted_image_sources` carries one of the
+# other four states. Only an `admitted` binding owns a non-empty
+# `render_resource_key` (an opaque `simple-render-image:<n>` key, issued once
+# per session and never reused); `blocked` (CSP), `limit` (resource cap) and
+# `failed` (load error) bindings keep an empty key and paint as blocked.
+pub val BROWSER_IMAGE_DISCOVERED: text = "discovered"
+pub val BROWSER_IMAGE_ADMITTED: text = "admitted"
+pub val BROWSER_IMAGE_BLOCKED: text = "blocked"
+pub val BROWSER_IMAGE_LIMIT: text = "limit"
+pub val BROWSER_IMAGE_FAILED: text = "failed"
+
 class BrowserImageSource:
     authored_src: text
     resolved_url: text
     resource_key: text
     render_resource_key: text
+    load_state: text
     render_node_id: i64
     render_node_kind: text
     source_offset: i64
@@ -670,6 +683,7 @@ class BrowserImageSource:
             resolved_url: resolved_url,
             resource_key: resource_key,
             render_resource_key: "",
+            load_state: BROWSER_IMAGE_DISCOVERED,
             render_node_id: -1,
             render_node_kind: "",
             source_offset: -1,
@@ -684,18 +698,23 @@ class BrowserImageSource:
             resolved_url: self.resolved_url,
             resource_key: self.resource_key,
             render_resource_key: self.render_resource_key,
+            load_state: self.load_state,
             render_node_id: self.render_node_id,
             render_node_kind: self.render_node_kind,
             source_offset: source_offset,
             csp_policy: csp_policy
         )
 
-    me with_render_resource_key(render_resource_key: text) -> BrowserImageSource:
+    # `render_resource_key` is non-empty only for BROWSER_IMAGE_ADMITTED.
+    me with_binding(
+        load_state: text, render_resource_key: text
+    ) -> BrowserImageSource:
         BrowserImageSource(
             authored_src: self.authored_src,
             resolved_url: self.resolved_url,
             resource_key: self.resource_key,
             render_resource_key: render_resource_key,
+            load_state: load_state,
             render_node_id: self.render_node_id,
             render_node_kind: self.render_node_kind,
             source_offset: self.source_offset,
@@ -710,6 +729,7 @@ class BrowserImageSource:
             resolved_url: self.resolved_url,
             resource_key: self.resource_key,
             render_resource_key: self.render_resource_key,
+            load_state: self.load_state,
             render_node_id: render_node_id,
             render_node_kind: render_node_kind,
             source_offset: self.source_offset,
@@ -736,6 +756,10 @@ class BrowserLoadState:
     image_sources: [BrowserImageSource]
     next_image_idx: i32
     pending_module: BrowserPendingModuleEval?
+    # Resolved URLs of stylesheet bindings (`render_node_id < 0`) that a
+    # rediscovery pass must not bind again; one entry is consumed per
+    # matching `url()` occurrence, in document order.
+    stylesheet_claims: [text]
 
     static fn create(
         document_url: text, source_html: text,
@@ -764,7 +788,8 @@ class BrowserLoadState:
             simple_script_style_html: "",
             image_sources: image_sources,
             next_image_idx: 0,
-            pending_module: None
+            pending_module: None,
+            stylesheet_claims: []
         )
 
 impl BrowserLoadState:
@@ -801,6 +826,8 @@ impl BrowserLoadState:
                         existing_node_binding = true
             if existing_node_binding:
                 continue
+            if render_node_id < 0 and self._consume_stylesheet_claim(resolved):
+                continue
             var key_conflict = false
             for existing in self.image_sources:
                 if existing.resource_key == resource_key:
@@ -823,6 +850,18 @@ impl BrowserLoadState:
                     source_offset, csp_policy
                 ).with_render_node(render_node_id, "background")
             )
+
+    me _consume_stylesheet_claim(resolved: text) -> bool:
+        var remaining: [text] = []
+        var consumed = false
+        for claim in self.stylesheet_claims:
+            if not consumed and claim == resolved:
+                consumed = true
+            else:
+                remaining.push(claim)
+        if consumed:
+            self.stylesheet_claims = remaining
+        consumed
 
     me append_warning(warning: text):
         if self.warnings.len() >= BROWSER_WARNING_MAX_ENTRIES:
@@ -3168,9 +3207,14 @@ impl BrowserRuntimeState:
                         if next_id != prev_id_snap:
                             identity_changed = true
                     mutation_bytes = mutation_bytes + element_bytes
+                    # Dropping a url() also counts: reconcile must retire the
+                    # node's failed/blocked binding so a later re-set retries.
                     if (
                         next_style != prev_style_snap and
-                        next_style.lower().contains("url(")
+                        (
+                            next_style.lower().contains("url(") or
+                            prev_style_snap.lower().contains("url(")
+                        )
                     ):
                         image_source_changed = true
             index = index + 1
@@ -3324,6 +3368,11 @@ class BrowserSession:
     wasm_modules: [BrowserWasmModuleRecord]
     image_resources: [SimpleOsHostGpuImageResource]
     admitted_image_sources: [BrowserImageSource]
+    # Monotonic per-session source of `simple-render-image:<n>` and
+    # `simple-blocked-image:<n>` numbers. Never derived from a list length
+    # and never reset, so pruning a binding cannot hand its number to a new
+    # image while another binding still renders under it.
+    next_image_render_key_id: i64
     home_url: text
     favorite_links: [Pair<text, text>]
     address_draft: text
@@ -3447,6 +3496,7 @@ class BrowserSession:
             wasm_modules: [],
             image_resources: [],
             admitted_image_sources: [],
+            next_image_render_key_id: 0,
             home_url: "about:blank",
             favorite_links: [],
             address_draft: "",

@@ -10,6 +10,8 @@ use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.json.parser.{JsonParseLimits}
 use std.common.json.value.{JsonValue, json_parse_value_strict_bounded, json_value_as_array, json_value_as_bool, json_value_as_text, json_value_field}
 use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1, bounded_http_target_v1}
+use std.nogc_sync_mut.http_client.bounded_response_v1.{BoundedHttpReadV1}
+use std.nogc_sync_mut.http_client.github_artifact_endpoint_v1.{github_public_provider_address_v1}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
 use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open_under_root_v1, retained_file_read_exact_at, retained_file_identity_unchanged}
 
@@ -118,6 +120,86 @@ pub fn plan_archived_candidate_metadata_targets(candidate: CandidateManifest,
     if api_address.starts_with("127.") or api_address.starts_with("0."):
         return Err("Provider metadata requires an approved non-loopback dial address")
     Ok(ArchivedCandidateMetadataTargets(attempt: attempt, artifact: artifact))
+
+# Non-secret binding selected independently by the trusted configuration owner.
+# The slot identifies a configured credential, never the credential bytes. An
+# ordinary caller-supplied record cannot establish provider authorization.
+pub struct ArchivedCandidateMetadataAuthority:
+    credential_slot: text
+    repository: text
+    workflow: text
+    run_id: text
+    run_attempt: text
+    artifact_id: text
+    candidate_ref: text
+    commit_sha: text
+    api_address: text
+
+fn _credential_slot_valid(slot: text) -> bool:
+    if slot.byte_len() < 1 or slot.byte_len() > 64:
+        return false
+    for ch in slot.chars():
+        if not "abcdefghijklmnopqrstuvwxyz0123456789-".contains(ch):
+            return false
+    true
+
+# The configured credential authority and the selected candidate are separate
+# inputs. Only exact GitHub metadata GETs may proceed. No credential is loaded
+# or returned by this helper, and no archive or redirect target is authorized.
+pub fn plan_archived_candidate_scoped_metadata(candidate: CandidateManifest,
+        approved: ArchivedCandidateIdentity, authority: ArchivedCandidateMetadataAuthority,
+        selected_credential_slot: text) -> Result<ArchivedCandidateMetadataTargets, text>:
+    _check_archived_candidate_pins(candidate, approved)?
+    if not _credential_slot_valid(authority.credential_slot) or selected_credential_slot != authority.credential_slot:
+        return Err("Provider metadata credential binding refused")
+    if authority.repository != approved.repository or authority.workflow != approved.workflow or
+            authority.run_id != approved.run_id or authority.run_attempt != approved.run_attempt or
+            authority.artifact_id != approved.artifact_id or authority.candidate_ref != approved.candidate_ref or
+            authority.commit_sha != approved.commit_sha:
+        return Err("Provider credential authority does not match the approved candidate scope")
+    github_public_provider_address_v1(authority.api_address)?
+    plan_archived_candidate_metadata_targets(candidate, approved, authority.api_address)
+
+fn _metadata_target_equal(expected: BoundedHttpTargetV1, observed: BoundedHttpTargetV1) -> bool:
+    expected.tls == observed.tls and expected.host == observed.host and expected.port == observed.port and
+        expected.address == observed.address and expected.path == observed.path
+
+# Called by a future credential-owning transport before sending an authenticated
+# metadata GET. Recompute the scope, and reject even a syntactically valid HTTP
+# target unless it is precisely one of the approved resources.
+pub fn check_archived_candidate_scoped_metadata_target(candidate: CandidateManifest,
+        approved: ArchivedCandidateIdentity, authority: ArchivedCandidateMetadataAuthority,
+        selected_credential_slot: text, target: BoundedHttpTargetV1) -> Result<(), text>:
+    val targets = plan_archived_candidate_scoped_metadata(candidate, approved, authority, selected_credential_slot)?
+    if not _metadata_target_equal(targets.attempt, target) and not _metadata_target_equal(targets.artifact, target):
+        return Err("Provider credential target is outside the approved metadata scope")
+    Ok(())
+
+# Retained response association from the credential-owning exchange; wire
+# contains a bounded complete response, never a request or authorization header.
+pub struct ArchivedCandidateMetadataResponse:
+    target: BoundedHttpTargetV1
+    credential_slot: text
+    wire: [u8]
+
+fn _checked_metadata_response(response: ArchivedCandidateMetadataResponse, expected: BoundedHttpTargetV1,
+        credential_slot: text) -> Result<text, text>:
+    if response.credential_slot != credential_slot or not _metadata_target_equal(expected, response.target):
+        return Err("Provider response does not preserve its approved resource association")
+    var reader = BoundedHttpReadV1.create_for_media(1048576, "application/vnd.github+json")
+    reader.feed(response.wire)?
+    reader.finish()
+
+# Offline verification of the exact response pair; a matching result is not
+# proof of TLS/authentication. Only the credential-owning exchange can attest
+# that these responses came from its authenticated GETs.
+pub fn check_archived_candidate_scoped_metadata_pair(candidate: CandidateManifest,
+        approved: ArchivedCandidateIdentity, authority: ArchivedCandidateMetadataAuthority,
+        attempt: ArchivedCandidateMetadataResponse, artifact: ArchivedCandidateMetadataResponse) -> Result<(), text>:
+    val targets = plan_archived_candidate_scoped_metadata(candidate, approved, authority, attempt.credential_slot)?
+    val run = _checked_metadata_response(attempt, targets.attempt, authority.credential_slot)?
+    val archived = _checked_metadata_response(artifact, targets.artifact, authority.credential_slot)?
+    check_archived_candidate_provider_metadata(candidate, approved, run, archived)
 
 pub fn check_archived_candidate_identity(candidate: CandidateManifest, approved: ArchivedCandidateIdentity,
         acquisition: ArchivedCandidateAcquisition) -> Result<(), text>:

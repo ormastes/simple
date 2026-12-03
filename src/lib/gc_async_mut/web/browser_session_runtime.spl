@@ -82,7 +82,7 @@ fn _admitted_blocks_have_js(blocks: [BrowserScriptBlock]) -> bool:
         if b.script_type != "text/simple" and not agent_script_is_type(b.script_type):
             return true
     false
-use std.gc_async_mut.web.browser_session.{BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_listener_view, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, browser_history_push_bounded}
+use std.gc_async_mut.web.browser_session.{BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_listener_view, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, BROWSER_IMAGE_ADMITTED, BROWSER_IMAGE_FAILED, BROWSER_IMAGE_LIMIT, browser_history_push_bounded}
 use std.gc_async_mut.web.browser_session_storage.{sync_storage_runtime_state, pair_value, upsert_pair, is_storage_api_property, is_storage_internal_property, storage_public_key_from_internal, js_value_to_storage_text, storage_pairs_enforce_quota}
 use std.common.js.types.pair.{Pair}
 use std.gc_async_mut.web.browser_session_url.{
@@ -687,6 +687,37 @@ fn _queue_inline_style_background_images(
             child, load, document_url, depth + 1, csp_policy
         )
 
+fn _image_binding_retirable(source: BrowserImageSource) -> bool:
+    source.load_state != BROWSER_IMAGE_ADMITTED and
+        source.render_node_id >= 0 and
+        source.render_node_kind == "background"
+
+fn _inline_background_binding_key(node_id: i64, resolved_url: text) -> text:
+    node_id.to_text() + "\u0000" + resolved_url
+
+# Every (node, resolved URL) inline-background pair in the DOM, uncapped and
+# resolved exactly as `_queue_inline_style_background_images` resolves them.
+fn _collect_inline_background_bindings(
+    node: BeDomNode, document_url: text, depth: i32, found: [text]
+) -> [text]:
+    var out = found
+    if depth >= BROWSER_INLINE_STYLE_MAX_DEPTH:
+        return out
+    val inline_style = be_dom_get_attr(node, "style").trim()
+    if inline_style != "":
+        for authored in _css_background_image_urls(inline_style):
+            out.push(_inline_background_binding_key(
+                node.node_id,
+                collapse_url_dot_segments(
+                    resolve_relative_url(document_url, authored)
+                )
+            ))
+    for child in node.children:
+        out = _collect_inline_background_bindings(
+            child, document_url, depth + 1, out
+        )
+    out
+
 fn _bind_next_body_image_source(
     mut sources: [BrowserImageSource], source_index: i64,
     body_source_start: i64, resolved_url: text, node_id: i64,
@@ -737,9 +768,28 @@ fn _bind_body_image_source_nodes(
         )
     next_index
 
+# Ids of nodes whose authored inline style names a background `url()` but
+# whose hidden render style is gone: a `style` write clears
+# `\u0000simple-render-image-style`, so their bindings must be re-applied.
+fn _nodes_missing_render_style(
+    node: BeDomNode, depth: i32, found: [i64]
+) -> [i64]:
+    var out = found
+    if depth >= BROWSER_INLINE_STYLE_MAX_DEPTH:
+        return out
+    if (
+        be_dom_get_attr(node, "\u0000simple-render-image-style") == "" and
+        _css_background_image_urls(be_dom_get_attr(node, "style")).len() > 0
+    ):
+        out.push(node.node_id)
+    for child in node.children:
+        out = _nodes_missing_render_style(child, depth + 1, out)
+    out
+
 fn _set_node_image_render_key(
     node: BeDomNode, target_node_id: i64, node_kind: text,
-    resolved_url: text, render_resource_key: text, document_url: text
+    resolved_url: text, render_resource_key: text, document_url: text,
+    previous_key: text
 ) -> BeDomNode:
     var next = node
     if next.node_id == target_node_id:
@@ -764,7 +814,7 @@ fn _set_node_image_render_key(
                 "\u0000simple-render-image-style",
                 bind_render_background_url(
                     render_style, document_url, resolved_url,
-                    render_resource_key
+                    render_resource_key, previous_key
                 )
             )
         return next
@@ -772,7 +822,7 @@ fn _set_node_image_render_key(
     for child in next.children:
         children.push(_set_node_image_render_key(
             child, target_node_id, node_kind, resolved_url,
-            render_resource_key, document_url
+            render_resource_key, document_url, previous_key
         ))
     next.children = children
     next
@@ -1057,6 +1107,25 @@ fn _browser_session_add_callable_bucket(
             )
     next
 
+# Callable tokens belong to one dispatch. BeDomNode is a class, so writing
+# them onto the path node itself would leave them in the live DOM, and a
+# later dispatch would report retired (once/removed) listeners as actions.
+fn _browser_session_dispatch_local_node(node: BeDomNode) -> BeDomNode:
+    var copy = be_dom_set_children(node, node.children)
+    var types: [text] = []
+    var actions: [text] = []
+    var captures: [bool] = []
+    var i = 0
+    while i < node.event_listener_types.len():
+        types.push(node.event_listener_types[i])
+        actions.push(node.event_listener_actions[i])
+        captures.push(node.event_listener_capture[i])
+        i = i + 1
+    copy.event_listener_types = types
+    copy.event_listener_actions = actions
+    copy.event_listener_capture = captures
+    copy
+
 fn _browser_session_add_callable_tokens(
     node: BeDomNode, state: BrowserRuntimeState, event_type: text
 ) -> BeDomNode:
@@ -1069,7 +1138,7 @@ fn _browser_session_add_callable_tokens(
     val route_indices = state.listener_indices_for_target_event(
         Some(route), -1, event_type
     )
-    var next = node
+    var next = _browser_session_dispatch_local_node(node)
     if node.tag_name == "#document":
         val window_indices = state.listener_indices_for_target_event(
             nil, state.window_id, event_type
@@ -1802,6 +1871,21 @@ fn storage_pairs_from_object(state: BrowserRuntimeState, object_id: i64) -> [Pai
                 out.push(Pair(first: pub_key, second: text_val))
     out
 
+# US layout Shift+digit. A bare trailing `match` inside an `if` body is a
+# discarded statement value, so this lives in its own function.
+fn _browser_dom_shifted_digit_key(key_code: i64) -> text:
+    match key_code:
+        48: ")"
+        49: "!"
+        50: "@"
+        51: "#"
+        52: "$"
+        53: "%"
+        54: "^"
+        55: "&"
+        56: "*"
+        _: "("
+
 fn browser_dom_keyboard_key(key_code: i64, shift_key: bool) -> text:
     if key_code >= 65 and key_code <= 90:
         return if shift_key:
@@ -1811,17 +1895,7 @@ fn browser_dom_keyboard_key(key_code: i64, shift_key: bool) -> text:
     if key_code >= 48 and key_code <= 57:
         if not shift_key:
             return key_code.to_char()
-        match key_code:
-            48: ")"
-            49: "!"
-            50: "@"
-            51: "#"
-            52: "$"
-            53: "%"
-            54: "^"
-            55: "&"
-            56: "*"
-            _: "("
+        return _browser_dom_shifted_digit_key(key_code)
     if key_code >= 112 and key_code <= 123:
         return "F" + (key_code - 111).to_text()
     match key_code:
@@ -2074,8 +2148,8 @@ impl BrowserSession:
             ) or
             self.text_selection_anchor_byte < 0 or
             self.text_selection_focus_byte < 0 or
-            self.text_selection_anchor_byte > value.len() or
-            self.text_selection_focus_byte > value.len() or
+            self.text_selection_anchor_byte > value.byte_len() or
+            self.text_selection_focus_byte > value.byte_len() or
             not _browser_session_is_utf8_boundary(
                 value, self.text_selection_anchor_byte
             ) or
@@ -2084,7 +2158,7 @@ impl BrowserSession:
             )
         ):
             val _ = self.set_dom_text_selection_route(
-                route, value.len(), value.len()
+                route, value.byte_len(), value.byte_len()
             )
         value
 
@@ -2102,7 +2176,7 @@ impl BrowserSession:
         val value = _browser_session_text_control_value(target)
         if (
             anchor_byte < 0 or focus_byte < 0 or
-            anchor_byte > value.len() or focus_byte > value.len() or
+            anchor_byte > value.byte_len() or focus_byte > value.byte_len() or
             not _browser_session_is_utf8_boundary(value, anchor_byte) or
             not _browser_session_is_utf8_boundary(value, focus_byte)
         ):
@@ -2178,7 +2252,7 @@ impl BrowserSession:
                 anchor_number != anchor.to_f64() or
                 focus_number != focus.to_f64() or
                 anchor < 0 or focus < 0 or
-                anchor > value.len() or focus > value.len() or
+                anchor > value.byte_len() or focus > value.byte_len() or
                 not _browser_session_is_utf8_boundary(value, anchor) or
                 not _browser_session_is_utf8_boundary(value, focus)
             ):
@@ -3131,18 +3205,88 @@ impl BrowserSession:
         self.current_dom = _set_node_image_render_key(
             self.current_dom, source.render_node_id,
             source.render_node_kind, source.resolved_url,
-            render_resource_key, self.document_url
+            render_resource_key, self.document_url,
+            source.render_resource_key
         )
 
+    # A `style` write drops the node's hidden render style, so its bindings
+    # are re-applied from the authored style: an admitted image keeps its
+    # render key and an unadmitted one its blocked paint, instead of the
+    # node falling back to its authored (never-resolving) URL.
+    me _reapply_cleared_background_bindings():
+        val cleared = _nodes_missing_render_style(self.current_dom, 0, [])
+        if cleared.len() == 0:
+            return
+        for source in self.admitted_image_sources:
+            if source.render_node_id < 0 or source.render_node_kind != "background":
+                continue
+            var hit = false
+            for node_id in cleared:
+                if node_id == source.render_node_id:
+                    hit = true
+            if not hit:
+                continue
+            val key = if source.load_state == BROWSER_IMAGE_ADMITTED:
+                source.render_resource_key
+            elif source.load_state == BROWSER_IMAGE_FAILED:
+                "simple-blocked-image:load-error"
+            elif source.load_state == BROWSER_IMAGE_LIMIT:
+                "simple-blocked-image:resource-limit"
+            else:
+                "simple-blocked-image:" + self._issue_image_key_id()
+            self._record_node_image_render_key(
+                source.with_binding(source.load_state, ""), key
+            )
+
+    # Retire a blocked, limit or failed inline-background binding once its
+    # node no longer carries that URL (node removed, URL changed or cleared),
+    # so the next discovery of the URL issues a fresh request. Until then the
+    # binding keeps the node's blocked / load-error paint and suppresses a
+    # retry storm. Stylesheet bindings (`render_node_id < 0`) are positional
+    # (`bind_render_stylesheet_image_urls`) and `src`/`poster` bindings are
+    # not rediscovered here, so both are left alone.
+    me _retire_stale_unadmitted_image_bindings():
+        var candidates = 0
+        for source in self.admitted_image_sources:
+            if _image_binding_retirable(source):
+                candidates = candidates + 1
+        if candidates == 0:
+            return
+        val live = _collect_inline_background_bindings(
+            self.current_dom, self.document_url, 0, []
+        )
+        var retained: [BrowserImageSource] = []
+        for source in self.admitted_image_sources:
+            var keep = not _image_binding_retirable(source)
+            if not keep:
+                val binding = _inline_background_binding_key(
+                    source.render_node_id, source.resolved_url
+                )
+                for current in live:
+                    if current == binding:
+                        keep = true
+            if keep:
+                retained.push(source)
+        self.admitted_image_sources = retained
+
     me _reconcile_dynamic_image_sources(load: BrowserLoadState?):
+        self._retire_stale_unadmitted_image_bindings()
+        self._reapply_cleared_background_bindings()
         val admitted_count = self.admitted_image_sources.len()
         var known_sources: [BrowserImageSource] = []
+        var claims: [text] = []
         for source in self.admitted_image_sources:
             known_sources.push(source)
+            if source.render_node_id < 0:
+                claims.push(source.resolved_url)
         var discovered = BrowserLoadState.create(
             self.document_url, "", "GET", "", "", -1, false, [], [],
             known_sources
         )
+        # Stylesheet `url()`s already bound keep their bindings (and their
+        # source-position CSP decision); only occurrences beyond them, e.g.
+        # a `<style>` a script inserted, are bound under the final policy.
+        discovered.stylesheet_claims = claims
         _queue_inline_style_background_images(
             self.current_dom, discovered, self.document_url, 0,
             self.content_security_policy
@@ -4247,7 +4391,7 @@ impl BrowserSession:
                 elif is_home:
                     next_focus = 0
                 else:
-                    next_focus = value.len()
+                    next_focus = value.byte_len()
                 self.text_selection_focus_byte = next_focus
                 if not shift_key:
                     self.text_selection_anchor_byte = next_focus
@@ -4456,7 +4600,7 @@ impl BrowserSession:
         if not self._read_dom_text_runtime_selection(route, current_value):
             return Err("DOM input selection is not valid UTF-8")
         var start = 0
-        var end = current_value.len()
+        var end = current_value.byte_len()
         if not replace_all:
             start = self.text_selection_anchor_byte
             end = self.text_selection_focus_byte
@@ -4512,7 +4656,7 @@ impl BrowserSession:
             self.current_dom, index, route,
             "set-attr:data-input-dirty=true", false, false
         )
-        val caret = prefix.len() + accepted_insertion.len()
+        val caret = prefix.byte_len() + accepted_insertion.byte_len()
         self.text_selection_route = Some(route)
         self.text_selection_anchor_byte = caret
         self.text_selection_focus_byte = caret

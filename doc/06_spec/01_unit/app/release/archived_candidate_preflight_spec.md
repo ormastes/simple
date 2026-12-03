@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 8 | 8 | 0 | 0 |
+| 10 | 10 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -285,6 +285,118 @@ expect(plan_archived_candidate_metadata_targets(_candidate(), _pins("7/zip"), "1
 
 </details>
 
+#### binds a nonsecret configured credential slot to exactly the approved metadata routes
+
+- Select matching independent candidate and credential authority without reading a credential
+   - Expected: check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", targets.attempt).is_ok() is true
+   - Expected: check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", targets.artifact).is_ok() is true
+- Refuse other credential slots, repositories, attempts and nonpublic metadata dial addresses
+   - Expected: plan_archived_candidate_scoped_metadata(candidate, pins, authority, "other-reader").is_err() is true
+   - Expected: plan_archived_candidate_scoped_metadata(candidate, pins, wrong, "fixture-reader").is_err() is true
+   - Expected: plan_archived_candidate_scoped_metadata(candidate, pins, wrong, "fixture-reader").is_err() is true
+   - Expected: plan_archived_candidate_scoped_metadata(candidate, pins, wrong, "fixture-reader").is_err() is true
+- Refuse non-metadata routes, alternate hosts, ports and transport addresses
+   - Expected: check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", changed).is_err() is true
+   - Expected: check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", changed).is_err() is true
+   - Expected: check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", changed).is_err() is true
+   - Expected: check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", changed).is_err() is true
+   - Expected: check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", changed).is_err() is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 35 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Select matching independent candidate and credential authority without reading a credential")
+val candidate = _candidate()
+val pins = _pins("7")
+val authority = _metadata_authority()
+val targets = plan_archived_candidate_scoped_metadata(candidate, pins, authority, "fixture-reader").unwrap()
+expect(check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", targets.attempt).is_ok()).to_equal(true)
+expect(check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", targets.artifact).is_ok()).to_equal(true)
+step("Refuse other credential slots, repositories, attempts and nonpublic metadata dial addresses")
+expect(plan_archived_candidate_scoped_metadata(candidate, pins, authority, "other-reader").is_err()).to_equal(true)
+var wrong = authority
+wrong.repository = "other/simple"
+expect(plan_archived_candidate_scoped_metadata(candidate, pins, wrong, "fixture-reader").is_err()).to_equal(true)
+wrong = authority
+wrong.run_attempt = "3"
+expect(plan_archived_candidate_scoped_metadata(candidate, pins, wrong, "fixture-reader").is_err()).to_equal(true)
+for address in ["127.0.0.1", "10.1.2.3", "169.254.1.1", "192.168.1.1", "192.0.2.1", "0.0.0.0"]:
+    wrong = authority
+    wrong.api_address = address
+    expect(plan_archived_candidate_scoped_metadata(candidate, pins, wrong, "fixture-reader").is_err()).to_equal(true)
+step("Refuse non-metadata routes, alternate hosts, ports and transport addresses")
+var changed = targets.artifact
+changed.path = changed.path + "/zip"
+expect(check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", changed).is_err()).to_equal(true)
+changed = targets.artifact
+changed.host = "example.invalid"
+expect(check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", changed).is_err()).to_equal(true)
+changed = targets.artifact
+changed.port = 444
+expect(check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", changed).is_err()).to_equal(true)
+changed = targets.artifact
+changed.address = "1.1.1.1"
+expect(check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", changed).is_err()).to_equal(true)
+changed = targets.artifact
+changed.tls = false
+expect(check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", changed).is_err()).to_equal(true)
+```
+
+</details>
+
+#### validates the scoped framed response pair before interpreting provider metadata
+
+- Associate bounded synthetic responses with their exact attempt and artifact requests
+   - Expected: check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, attempt, artifact).is_ok() is true
+- Refuse swapped response association, mixed credential scope, and mismatched exact artifact identity
+   - Expected: check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, artifact, attempt).is_err() is true
+   - Expected: check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, attempt, changed).is_err() is true
+   - Expected: check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, attempt, changed).is_err() is true
+- Refuse trailing or truncated frame data even when the original response was valid
+   - Expected: check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, attempt, changed).is_err() is true
+   - Expected: check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, attempt, changed).is_err() is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 24 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Associate bounded synthetic responses with their exact attempt and artifact requests")
+val candidate = _candidate()
+val pins = _pins("7")
+val authority = _metadata_authority()
+val targets = plan_archived_candidate_scoped_metadata(candidate, pins, authority, "fixture-reader").unwrap()
+val attempt = _metadata_response(targets.attempt, _provider_run())
+val artifact = _metadata_response(targets.artifact, _provider_artifact())
+expect(check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, attempt, artifact).is_ok()).to_equal(true)
+step("Refuse swapped response association, mixed credential scope, and mismatched exact artifact identity")
+expect(check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, artifact, attempt).is_err()).to_equal(true)
+var changed = artifact
+changed.credential_slot = "other-reader"
+expect(check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, attempt, changed).is_err()).to_equal(true)
+changed = _metadata_response(targets.artifact, _provider_artifact().replace("\"id\":7", "\"id\":8"))
+expect(check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, attempt, changed).is_err()).to_equal(true)
+step("Refuse trailing or truncated frame data even when the original response was valid")
+changed = artifact
+var extra = changed.wire
+extra.push(32u8)
+changed.wire = extra
+expect(check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, attempt, changed).is_err()).to_equal(true)
+changed = artifact
+changed.wire = text_to_bytes_linear("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.github+json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{")
+expect(check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, attempt, changed).is_err()).to_equal(true)
+```
+
+</details>
+
 #### admits only bounded explicit GitHub JSON response framing
 
 - Accept a small JSON response with an explicit UTF-8 media type
@@ -406,8 +518,8 @@ expect(dir_remove(root, false)).to_equal(true)
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 8 |
-| Active scenarios | 8 |
+| Total scenarios | 10 |
+| Active scenarios | 10 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
