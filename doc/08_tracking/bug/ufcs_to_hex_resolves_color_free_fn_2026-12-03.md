@@ -53,3 +53,33 @@ Test-side workarounds (hex digits by hand) are in `browser_session_spec.spl`
 (`_browser_image_hex`, #13955) and
 `simple_web_browser_engine_security_spec.spl` (`_csp_alias_png_hex`,
 lane work/browser-inline-bg-error-csp-20261203). The compiler bug stays open.
+
+## Investigation 2026-12-04 (record only; fix is in the Rust seed)
+
+Root cause: `src/compiler_rust/compiler/src/interpreter_method/mod.rs:501`
+`try_exec_ufcs_method` looks up the free fn by method name only
+(`caller_bound_function(method, functions)`) and binds the receiver as arg 0
+without checking it against `func.params[0]`'s type. It is called from the
+method-dispatch fallback at `:1982` and `:2305`, and runs for an `i64` receiver
+whenever the builtin int methods did not claim the call first.
+`to_hex` is a builtin on int/uint (`interpreter_method/primitives.rs:96`,
+`interpreter_method/mod.rs:1096`), but in the nested-call path
+`x.f().to_hex()` it is not reached (see below), so the `Color` free fn wins.
+
+Repro (seed f43f68c218e):
+- `run` of a file with `val x: i64 = 255; print x.to_hex()`, with or without
+  `use std.common.color.convert.*`: prints `ff` (does NOT reproduce).
+- Same call inside a helper `fn hx(bytes: [u8])` doing
+  `byte.to_i64().to_hex()`, run via `simple test` with the browser_session_runtime
+  import: `semantic: undefined field 'r': cannot access field on value of type 'i64'`.
+  Without any import: `method 'to_hex' not found on value of type i64 in nested
+  call context` (`interpreter_helpers/method_dispatch.rs`), so the builtin is
+  missing on the chained-receiver path and UFCS fills the gap when a free
+  `to_hex` is visible.
+- Free `to_hex(` in `src/lib`: `common/color/convert.spl:194` (Color); the
+  other three are `static fn` members (trace32 x2, lldb_dap).
+
+Fix (seed, needs redeploy, owner decision): in `try_exec_ufcs_method`, reject
+the candidate when `func.params[0]` has a declared type that does not accept
+`recv_val`; and route int `to_hex/to_bin/to_oct` on the chained-receiver path
+to the builtin. Not fixed here: Rust seed change.
