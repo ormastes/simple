@@ -115,7 +115,7 @@ pub(crate) mod place;
 mod node_exec;
 pub(crate) use node_exec::{
     coerce_to_declared_field_of, coerce_to_declared_type, coerce_let_value, coerce_to_declared_unsigned, exec_assignment, lazy_assign_target,
-    exec_augmented_assignment, exec_node, fixed_array_zero_element, record_let_declared_width,
+    bind_block_enum_statics, exec_augmented_assignment, exec_node, fixed_array_zero_element, record_let_declared_width,
     noinit_named_type_default_decl as node_exec_noinit_named_type_default_decl,
 };
 
@@ -191,7 +191,7 @@ use interpreter_call::{
 mod module_cache;
 pub(crate) use module_cache::bump_registry_generation;
 pub use module_cache::{
-    clear_entry_owner_classes, owner_module_class, owner_module_enum, record_entry_owner_class, record_flattened_owner_class,
+    clear_entry_owner_classes, owner_module_class, owner_module_enum, record_entry_owner_class, record_entry_owner_enum, record_flattened_owner_class,
     record_flattened_owner_enum, refresh_cached_class, resolve_class_for_instance, resolve_class_for_receiver,
     resolve_class_in_scope, owner_qualified_class_symbol, owner_qualified_classes_enabled, owner_qualified_namespace_class_symbol,
 };

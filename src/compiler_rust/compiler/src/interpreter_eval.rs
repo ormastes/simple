@@ -752,6 +752,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                 simple_runtime::value::register_enum_variants(e.variants.iter().map(|v| v.name.as_str()));
                 let arc_e = Arc::new(e.clone());
                 crate::interpreter::record_flattened_owner_enum(&arc_e);
+                crate::interpreter::record_entry_owner_enum(&arc_e);
                 // Census before any static registers (second pass): an enum's
                 // statics, and an `impl` of it anywhere in the unit, key by
                 // `enum_static_key`.

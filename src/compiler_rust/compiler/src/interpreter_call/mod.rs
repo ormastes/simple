@@ -1758,7 +1758,8 @@ pub(crate) fn evaluate_identifier_user_call(
     // `Opt__make(..)` where another module also declares an enum `Opt` and the
     // bare entry belongs to the first one loaded: follow the `Opt` the calling
     // module sees.
-    if crate::interpreter::is_shared_enum_static(name) {
+    // A lexical local `Opt__m` (a block-scoped enum's static) is not redirected.
+    if crate::interpreter::is_shared_enum_static(name) && !env.is_local(name) {
         let splits = name.match_indices("__").map(|(at, _)| (&name[..at], &name[at + 2..]));
         if let Some(scoped) = splits.filter(|(class, method)| !class.is_empty() && !method.is_empty()).find_map(|(class, method)| scoped_static_name(class, method, functions)) {
             return evaluate_identifier_user_call(&scoped, args, env, functions, classes, enums, impl_methods);

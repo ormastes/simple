@@ -477,6 +477,30 @@ macro_rules! check_timeout {
     };
 }
 
+/// Bind the statics of an enum declared in a function body or block as
+/// `Enum__m` LEXICAL locals of that scope. They never enter the module-wide
+/// function table: under the bare name they clobbered a module-level enum's
+/// statics and another scope's same-named enum, and outlived the scope.
+/// Calls reach them first (`evaluate_identifier_user_call` Priority 3.9, and
+/// the `Enum.m(..)` dispatch on an `EnumType` receiver).
+pub(crate) fn bind_block_enum_statics(e: &simple_parser::ast::EnumDef, env: &mut Env) {
+    for method in &e.methods {
+        let is_static = method.is_static || !method.params.iter().any(|p| p.name == "self");
+        if is_static {
+            let mangled = format!("{}__{}", e.name, method.name);
+            env.mark_local(mangled.clone());
+            env.insert(
+                mangled.clone(),
+                Value::Function {
+                    name: mangled,
+                    def: Arc::new(method.clone()),
+                    captured_env: Arc::new(Env::new()),
+                },
+            );
+        }
+    }
+}
+
 pub(crate) fn exec_node(
     node: &Node,
     env: &mut Env,
@@ -1067,23 +1091,7 @@ pub(crate) fn exec_node(
                     enum_name: e.name.clone(),
                 },
             );
-            // Register enum static methods as mangled free functions
-            for method in &e.methods {
-                let is_static = method.is_static || !method.params.iter().any(|p| p.name == "self");
-                if is_static {
-                    let mangled = format!("{}__{}", e.name, method.name);
-                    let arc_method = Arc::new(method.clone());
-                    functions.insert(mangled.clone(), Arc::clone(&arc_method));
-                    env.insert(
-                        mangled.clone(),
-                        Value::Function {
-                            name: mangled,
-                            def: arc_method,
-                            captured_env: Arc::new(Env::new()),
-                        },
-                    );
-                }
-            }
+            bind_block_enum_statics(e, env);
             Ok(Control::Next)
         }
         // A `use` written inside a function body or any block. Without this arm

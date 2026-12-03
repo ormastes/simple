@@ -1584,6 +1584,13 @@ pub(crate) fn evaluate_method_call(
                     }
                 }
 
+                // A function- or block-local enum binds its statics as lexical
+                // `Enum__m` locals (`bind_block_enum_statics`); they shadow the
+                // module-wide table.
+                let local = format!("{enum_name}__{method}");
+                if env.is_local(&local) {
+                    return super::interpreter_call::evaluate_identifier_user_call(&local, args, env, functions, classes, enums, impl_methods);
+                }
                 // A static of the enum is registered as `Enum__m`: dispatch it like
                 // `Enum__m(..)` so every overload is scored, not the first by name.
                 if let Some(mangled) = super::interpreter_call::mangled_static_name(enum_name, method, functions) {

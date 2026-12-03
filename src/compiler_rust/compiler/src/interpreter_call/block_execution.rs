@@ -1109,6 +1109,8 @@ pub(super) fn exec_block_closure_into(
                 BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow_mut().insert(e.name.clone(), Arc::new(e.clone())));
                 // Also register in GLOBAL_ENUMS for cross-function enum visibility
                 GLOBAL_ENUMS.with(|cell| cell.borrow_mut().insert(e.name.clone(), Arc::new(e.clone())));
+                // Statics as lexical locals of this block (never the module-wide table).
+                crate::interpreter::bind_block_enum_statics(e, local_env);
                 last_value = Value::Nil;
             }
             Node::Struct(s) => {
@@ -2009,6 +2011,8 @@ fn exec_block_closure_mut_inner(
                 BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow_mut().insert(e.name.clone(), Arc::new(e.clone())));
                 // Also register in GLOBAL_ENUMS for cross-function enum visibility
                 GLOBAL_ENUMS.with(|cell| cell.borrow_mut().insert(e.name.clone(), Arc::new(e.clone())));
+                // Statics as lexical locals of this block (never the module-wide table).
+                crate::interpreter::bind_block_enum_statics(e, local_env);
                 last_value = Value::Nil;
             }
             Node::Struct(s) => {
