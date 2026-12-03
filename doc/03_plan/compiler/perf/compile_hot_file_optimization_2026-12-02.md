@@ -1,7 +1,7 @@
 # Compile-time hotspots: per-file ranking and optimization waves
 
 **Target:** release/1.0.0. Inventory revision: 0e6157c2429f55c5a0fa2b5c4bc877c7e9ece2a6.
-**Status:** implementation plan; current file ranking contains proxies, not measured individual-file wall times.
+**Status:** historical seed-native per-file timings and source inventory proxies; current admitted pure-Simple per-file timing pending.
 
 ## Goal and evidence boundary
 
@@ -10,6 +10,79 @@ Reduce cold and incremental build time without removing language behavior, weake
 The retained Linux diagnostic Hello build was 38.429 s cold and 1.111 s exact-cache warm (C 0.337/0.357 s, Go 9.269/0.380 s), based on a provisional P1 artifact, not the newest admitted self-hosted compiler. The release branch has advanced. Do not relabel these as current release qualification.
 
 RC72 progress output contains elapsed_ms, dt_ms and current file, but the delta covers progress batches (such as 64 completions), not isolated file time. Worker receipts in the Phase 2 cache report module, hir_start_ms, hir_done_ms, deps_ready_ms, mir_done_ms, obj_done_ms, status and object. Multiple modules can share a worker/shard interval. Rank actual comparable shard intervals separately from individual-file receipts. Do not divide by shard member count or assign the entire interval to a single file.
+
+## Historical Linux per-file diagnostic (added 2026-12-03)
+
+The successful Linux x86-64 rung-1 **seed-native producer**, not an admitted
+pure-Simple compiler, now provides an actual individual-file ranking.
+[Run 47010349769](https://github.com/ormastes/simple/actions/runs/47010349769),
+source `e043093fca2537eaa867471b2de0805d80c67a24`, diagnostic artifact
+`bootstrap-ladder-diagnostics-linux-x86_64-r1` (ID 15674724715).
+Its `evidence/attempt.sdn` records role seed-native, four seed threads,
+native_file_timing enabled, exit 0, admission none, continuation validation
+pending-owner. SHA-256 of `evidence/step.log`:
+`cdb951e7217d25835ae7cd5793fff509b5d2175bb61984d441ae28d27eeab1d7`.
+
+Reproduce by selecting complete `[native-file-timing] wall=<s>s cpu=<s>s <path>`
+records, remove the checkout prefix, join each path to the seven
+`[native-file-phase] <phase>=<s>s <path>` records, then sort descending wall
+time with path as deterministic tie-break. There are 1,716 unique timed paths
+and 1,716 complete seven-phase sets; no duplicate path timing records.
+Wall/CPU samples are rounded to 0.1 s, phase samples to 0.01 s; sum of file
+wall spans is 5,607.2 s and CPU spans 5,510.8 s. Parallel work spans overlap:
+neither sum is elapsed build time. A zero-rounded phase is not proof of zero work.
+
+| Rank | File | Wall s | CPU s | HIR s | Codegen s | Other phases s* |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | `src/app/cli/bootstrap_main.spl` | 35.5 | 34.5 | 34.12 | 0.61 | 0.74 |
+| 2 | `src/app/io/_CliCompile/compile_targets.spl` | 35.0 | 34.4 | 32.35 | 1.79 | 0.88 |
+| 3 | `src/app/cli/bootstrap_surface_inspection_v1.spl` | 34.5 | 33.9 | 34.07 | 0.08 | 0.34 |
+| 4 | `src/app/cli/native_build_worker_entry.spl` | 33.8 | 32.9 | 33.41 | 0.05 | 0.32 |
+| 5 | `src/app/cli/bootstrap_focused_native_build.spl` | 33.6 | 33.0 | 32.99 | 0.09 | 0.46 |
+| 6 | `src/compiler/80.driver/driver_aot_native_output.spl` | 33.0 | 32.4 | 29.01 | 2.71 | 1.29 |
+| 7 | `src/compiler/80.driver/driver_pipeline_lowering.spl` | 32.0 | 31.8 | 28.27 | 2.58 | 1.18 |
+| 8 | `src/app/cli/native_build_main.spl` | 31.8 | 31.0 | 28.69 | 1.83 | 1.24 |
+| 9 | `src/compiler/20.hir/generated/hir_codec.spl` | 31.2 | 30.5 | 5.30 | 24.49 | 1.39 |
+| 10 | `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl` | 30.9 | 30.2 | 10.11 | 18.02 | 2.74 |
+| 11 | `src/compiler/80.driver/driver_aot_pipeline.spl` | 30.5 | 29.9 | 28.67 | 0.98 | 0.84 |
+| 12 | `src/compiler/80.driver/driver.spl` | 30.3 | 29.7 | 29.13 | 0.13 | 0.99 |
+| 13 | `src/compiler/80.driver/driver_orchestration.spl` | 30.1 | 29.6 | 28.52 | 0.50 | 1.06 |
+| 14 | `src/compiler/80.driver/driver_aot_output.spl` | 29.7 | 28.7 | 29.18 | 0.02 | 0.45 |
+| 15 | `src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl` | 29.6 | 29.2 | 9.75 | 17.49 | 2.32 |
+| 16 | `src/compiler/80.driver/driver_build/native_file_worker_incremental_io_v1.spl` | 29.4 | 29.2 | 28.85 | 0.13 | 0.42 |
+| 17 | `src/app/io/_CliCompile/native_collection_profile.spl` | 29.3 | 28.4 | 28.88 | 0.04 | 0.35 |
+| 18 | `src/app/cli/bootstrap_source_authority_route.spl` | 29.2 | 28.6 | 28.82 | 0.07 | 0.27 |
+| 19 | `src/compiler/80.driver/bootstrap_api_fixed.spl` | 29.1 | 28.8 | 28.73 | 0.04 | 0.35 |
+| 20 | `src/compiler/80.driver/driver_hir_pipeline_lowering.spl` | 28.9 | 28.3 | 24.26 | 3.14 | 1.48 |
+
+*Other phases = reported parse + pre_hir + MIR + MIR qualification + MIR post;
+not wall minus HIR and codegen. These rounded phase totals need not equal wall.
+
+**Priority from this evidence:** first ten and next ten are shown together above.
+Seventeen of the twenty are HIR-dominant, including all first eight; the
+exceptions are generated HIR codec (#9), MIR operator/call dispatch (#10),
+and expression dispatch (#15), where codegen dominates. For the top
+bootstrap/driver files, first instrument actual HIR import resolution,
+global declaration/provider context construction, and reuse counts under a
+current admitted producer; the historical HIR timer alone cannot distinguish
+these causes. For #9/#10/#15, use generated function/IR-size and codegen
+subphase evidence before selecting a backend optimization, not a file split.
+Keep the existing macro, aspect, file-size and import-count fallback inventory
+below as independent candidate hypotheses; none is a measured macro/aspect
+cost.
+
+The later r2/r3 attempts of the same run failed with exit 124 in phase 2
+after 175/168 complete four-module batches, respectively. Their repeated
+whole-provider HIR progress is batch/aggregate evidence, not attributable
+to individual files. The current branch includes SCV decode optimization
+(#14039), pre-session source authority memo seeding (#14042), and exact
+same-run predecessor cache restoration (#14086); these target observed
+phase-2 repeated decoding/session/continuation work and must not be credited
+with an unmeasured improvement in the historical seed HIR table. A new
+admitted producer and phase-specific before/after control are required.
+No current pure-Simple per-file wall ranking or new product speed claim is
+made. Existing component optimization results and acceptance tests remain
+in the companion wave-results document.
 
 ## Historical measured work-unit ranking
 
