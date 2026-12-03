@@ -1,0 +1,85 @@
+# JS numeric literals: hex/octal/binary prefixes, legacy octal, numeric
+# separators, exponents and large values, on the tree-walker and the bytecode
+# tier. Expected values are node's. BigInt (`0x1Fn`) is not supported by the
+# engine (JsValue has no BigInt), so it is not covered.
+
+use std.spec.*
+use std.js.types.js_types.{JsValue}
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+# Evaluate `source` (sets global r) with the bytecode tier on or off.
+fn lit_run(source: text, bytecode: bool) -> text:
+    val logger = JsLogger.new("js-numeric-literal-spec", LogLevel.Error)
+    var interpreter = JsInterpreter.new(logger)
+    var cache = interpreter.bytecode
+    cache.enabled = bytecode
+    interpreter.bytecode = cache
+    match JsParser.new(source, logger).parse_program():
+        Ok(statements):
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+# The literal evaluated at top level and inside a function, on both tiers;
+# returns the value when all four agree, else the disagreement.
+fn lit(literal: text) -> text:
+    val top_w = lit_run("var r = '' + ({literal});", false)
+    val top_b = lit_run("var r = '' + ({literal});", true)
+    val fn_src = "function f() \{ return {literal}; } var r = '' + f();"
+    val fn_w = lit_run(fn_src, false)
+    val fn_b = lit_run(fn_src, true)
+    if top_w == top_b and top_w == fn_w and top_w == fn_b:
+        return top_w
+    "DIFF top_walker={top_w} top_bc={top_b} fn_walker={fn_w} fn_bc={fn_b}"
+
+describe "JS numeric literals":
+    it "parses hex literals":
+        expect(lit("0xD83D")).to_equal("55357")
+        expect(lit("0XFF")).to_equal("255")
+        expect(lit("0x0")).to_equal("0")
+
+    it "parses octal and binary literals":
+        expect(lit("0o17")).to_equal("15")
+        expect(lit("0O17")).to_equal("15")
+        expect(lit("0b101")).to_equal("5")
+        expect(lit("0B101")).to_equal("5")
+
+    it "parses legacy octal in sloppy mode":
+        expect(lit("017")).to_equal("15")
+        expect(lit("089")).to_equal("89")
+
+    it "parses numeric separators":
+        expect(lit("1_000_000")).to_equal("1000000")
+        expect(lit("0xFF_FF")).to_equal("65535")
+
+    it "parses exponents and leading-dot decimals":
+        expect(lit("1e3")).to_equal("1000")
+        expect(lit("1.5E-2")).to_equal("0.015")
+        expect(lit(".5")).to_equal("0.5")
+
+    it "rounds values above 2^53 like node":
+        expect(lit("0x20000000000001")).to_equal("9007199254740992")
+        expect(lit("0xFFFFFFFFFFFFFFFFF")).to_equal("295147905179352830000")
+
+    it "uses hex literals in expressions":
+        expect(lit("0xD83D + 1")).to_equal("55358")
+        expect(lit("0xFF - 0b11")).to_equal("252")
+
+    it "rounds long radix literals correctly at and above 2^58 and 2^64":
+        expect(lit("0xFFFFFFFFFFFFFFFF")).to_equal("18446744073709552000")
+        expect(lit("0x1FFFFFFFFFFFFFF")).to_equal("144115188075855870")
+        expect(lit("0x3FFFFFFFFFFFFFF")).to_equal("288230376151711740")
+        expect(lit("0x4000000000000001")).to_equal("4611686018427388000")
+        expect(lit("0x7FFFFFFFFFFFFFFF")).to_equal("9223372036854776000")
+        expect(lit("0x1234567890ABCDEF1234567890ABCDEF12345678")).to_equal("1.0392900530792776e+47")
+        expect(lit("0x20000000000001FFF")).to_equal("36893488147419110000")
+        expect(lit("0x1000000000000081")).to_equal("1152921504606847200")
+        expect(lit("0x10000000000000800001")).to_equal("7.555786372591434e+22")

@@ -83,6 +83,13 @@ impl Filesystem for HostFilesystem:
             if not file_write(path, ""): return Err("cannot create: {path}")
         elif not file_exists(path) and not is_dir(path):
             return Err("no such file or directory: {path}")
+        var slot: i64 = 0
+        while slot < _host_open_paths.len():
+            if _host_open_paths[slot] == "":
+                _host_open_paths[slot] = path
+                _host_open_offsets[slot] = 0
+                return Ok((slot + 1) as u64)
+            slot = slot + 1
         _host_open_paths.push(path)
         _host_open_offsets.push(0)
         Ok(_host_open_paths.len() as u64)
@@ -91,9 +98,10 @@ impl Filesystem for HostFilesystem:
         val idx = _host_slot(handle)?
         val all = file_read_bytes_result(_host_open_paths[idx])?
         val start = _host_open_offsets[idx] as i64
-        if start >= all.len(): return Ok([])
-        var end = start + size as i64
-        if end > all.len(): end = all.len()
+        if start < 0 or start >= all.len(): return Ok([])
+        val remaining = all.len() - start
+        val take: i64 = if size > (remaining as u64): remaining else: size as i64
+        val end = start + take
         _host_open_offsets[idx] = end as u64
         Ok(all.slice(start, end))
 
@@ -106,20 +114,27 @@ impl Filesystem for HostFilesystem:
     fn close(handle: u64) -> Result<bool, text>:
         val idx = _host_slot(handle)?
         _host_open_paths[idx] = ""
+        _host_open_offsets[idx] = 0
         Ok(true)
 
     fn seek(handle: u64, offset: i64, whence: SeekWhence) -> Result<u64, text>:
         val idx = _host_slot(handle)?
         match whence:
             SeekWhence.Set:
+                if offset < 0:
+                    return Err("invalid negative seek offset")
                 _host_open_offsets[idx] = offset as u64
                 Ok(offset as u64)
             SeekWhence.Cur:
                 val next = _host_open_offsets[idx] as i64 + offset
+                if next < 0:
+                    return Err("invalid negative seek offset")
                 _host_open_offsets[idx] = next as u64
                 Ok(next as u64)
             SeekWhence.End:
                 val next = file_size(_host_open_paths[idx]) + offset
+                if next < 0:
+                    return Err("invalid negative seek offset")
                 _host_open_offsets[idx] = next as u64
                 Ok(next as u64)
 

@@ -12,6 +12,7 @@ use common.ui.builder.{
 }
 
 pub val MAX_MUSIC_TRACKS: i32 = 128
+pub val MAX_VISIBLE_TRACKS: i32 = 16
 pub val MUSIC_SEEK_STEP_MS: i64 = 10000
 pub val MUSIC_VOLUME_STEP: i32 = 5
 pub val EQ_MIN_DB: i32 = -12
@@ -128,7 +129,7 @@ pub class MusicPlayerApp:
         if self.tracks.len() >= MAX_MUSIC_TRACKS:
             self.status_message = "Library full (max {MAX_MUSIC_TRACKS})"
             return false
-        self.tracks = self.tracks.push(track)
+        self.tracks.push(track)
         if self.tracks.len() == 1:
             self.current_index = 0
             self.position_ms = 0
@@ -178,9 +179,14 @@ pub class MusicPlayerApp:
 
     fn progress_percent() -> i32:
         val dur = self.current_duration_ms()
-        if dur <= 0:
+        if dur <= 0 or self.position_ms <= 0:
             return 0
-        val pct = (self.position_ms * 100) / dur
+        if self.position_ms >= dur:
+            return 100
+        val pct = if self.position_ms > 90000000000000000:
+            self.position_ms / (dur / 100)
+        else:
+            (self.position_ms * 100) / dur
         if pct < 0:
             return 0
         if pct > 100:
@@ -231,20 +237,22 @@ pub class MusicPlayerApp:
         self.status_message = "Selected: {self.current_title()}"
 
     me next_track():
-        val count = self.tracks.len()
+        val count = self.tracks.len() as i32
         if count == 0:
             return
+        val base_idx = if self.current_index < 0 or self.current_index >= count: 0 else: self.current_index
         if self.shuffle and count > 1:
-            self.shuffle_step = (self.shuffle_step + 1) % count
-            var candidate = (self.current_index + 1 + (self.shuffle_step % (count - 1))) % count
-            if candidate == self.current_index:
-                candidate = (self.current_index + 1) % count
+            val safe_step = if self.shuffle_step < 0: 0 else: self.shuffle_step
+            self.shuffle_step = (safe_step + 1) % count
+            var candidate = (base_idx + 1 + (self.shuffle_step % (count - 1))) % count
+            if candidate == base_idx:
+                candidate = (base_idx + 1) % count
             self.current_index = candidate
             self.position_ms = 0
             self.status_message = "Shuffle: {self.current_title()}"
             return
-        if self.current_index + 1 < count:
-            self.current_index = self.current_index + 1
+        if base_idx + 1 < count:
+            self.current_index = base_idx + 1
             self.position_ms = 0
             self.status_message = "Next: {self.current_title()}"
         else:
@@ -288,7 +296,21 @@ pub class MusicPlayerApp:
         self.status_message = "Seek {music_format_time(self.position_ms)}"
 
     me seek_by(delta_ms: i64):
-        self.seek_to(self.position_ms + delta_ms)
+        if not self.has_track():
+            self.position_ms = 0
+            return
+        val dur = self.current_duration_ms()
+        if delta_ms >= 0:
+            val rem = if dur > self.position_ms: dur - self.position_ms else: 0
+            if delta_ms >= rem:
+                self.seek_to(dur)
+            else:
+                self.seek_to(self.position_ms + delta_ms)
+        else:
+            if delta_ms <= -self.position_ms:
+                self.seek_to(0)
+            else:
+                self.seek_to(self.position_ms + delta_ms)
 
     me toggle_shuffle():
         self.shuffle = not self.shuffle
@@ -417,19 +439,17 @@ pub class MusicPlayerApp:
         elif action == "music.next":
             self.next_track()
         elif action.starts_with("music.select:"):
-            val parts = action.split(":")
-            if parts.len() >= 2:
-                if val idx = parts[1].parse_int():
-                    self.select_track(clamp_music_index(idx, self.tracks.len()))
+            val payload = action.slice(13, action.byte_len())
+            if val idx = payload.parse_int():
+                self.select_track(clamp_music_index(idx, self.tracks.len()))
         elif action == "music.seek.back":
             self.seek_by(-MUSIC_SEEK_STEP_MS)
         elif action == "music.seek.forward":
             self.seek_by(MUSIC_SEEK_STEP_MS)
         elif action.starts_with("music.seek:"):
-            val parts = action.split(":")
-            if parts.len() >= 2:
-                if val ms = parts[1].parse_int():
-                    self.seek_to(ms)
+            val payload = action.slice(11, action.byte_len())
+            if val ms = payload.parse_int():
+                self.seek_to(ms)
         elif action == "music.shuffle.toggle":
             self.toggle_shuffle()
         elif action == "music.repeat.cycle":
@@ -463,9 +483,7 @@ pub class MusicPlayerApp:
         elif action == "music.eq.toggle":
             self.toggle_eq_panel()
         elif action.starts_with("music.eq.preset:"):
-            val parts = action.split(":")
-            if parts.len() >= 2:
-                self.apply_eq_preset(parts[1])
+            self.apply_eq_preset(action.slice(16, action.byte_len()))
 
     me handle_key(key: text):
         """Dispatch keyboard shortcuts."""
@@ -487,6 +505,14 @@ pub class MusicPlayerApp:
 
     me build_ui() -> UISession:
         """Build the CutefishOS Music Player & Mixer widget tree."""
+        val has_t = self.has_track()
+        val cur_title = if has_t: self.tracks[self.current_index].title else: "No Track"
+        val cur_artist = if has_t: self.tracks[self.current_index].artist else: "--"
+        val cur_album = if has_t: self.tracks[self.current_index].album else: "--"
+        val cur_dur = self.current_duration_ms()
+        val bass_txt = format_db(self.eq_bass)
+        val mid_txt = format_db(self.eq_mid)
+        val treble_txt = format_db(self.eq_treble)
         val state_txt = self.state_label()
         val play_label = match self.state:
             MusicState.Playing => "Pause"
@@ -494,17 +520,17 @@ pub class MusicPlayerApp:
         val shuffle_label = if self.shuffle: "Shuffle: ON" else: "Shuffle: OFF"
         val repeat_txt = "Repeat: {self.repeat_label()}"
         val vol_txt = if self.muted: "Muted ({self.volume}%)" else: "Vol {self.volume}%"
-        val time_txt = "{music_format_time(self.position_ms)} / {music_format_time(self.current_duration_ms())}"
+        val time_txt = "{music_format_time(self.position_ms)} / {music_format_time(cur_dur)}"
 
-        val meta_extra = if self.has_track():
+        val meta_extra = if has_t:
             val t = self.tracks[self.current_index]
             "{t.genre} | {t.bitrate_kbps} kbps"
         else:
             "--"
 
         val now_playing = panel("music_now_playing", "Now Playing", [
-            text_widget("music_track_title", self.current_title()),
-            text_widget("music_track_artist", "Artist: {self.current_artist()}  |  Album: {self.current_album()}"),
+            text_widget("music_track_title", cur_title),
+            text_widget("music_track_artist", "Artist: {cur_artist}  |  Album: {cur_album}"),
             label("music_track_meta", "{state_txt} | {meta_extra}"),
             row("music_seek_row", [
                 text_widget("music_timecode", time_txt),
@@ -540,19 +566,19 @@ pub class MusicPlayerApp:
                 row("eq_bass_row", [
                     label("lbl_eq_bass", "Bass:"),
                     button("btn_eq_bass_down", "-", "music.eq.bass.down"),
-                    text_widget("val_eq_bass", format_db(self.eq_bass)),
+                    text_widget("val_eq_bass", bass_txt),
                     button("btn_eq_bass_up", "+", "music.eq.bass.up")
                 ]),
                 row("eq_mid_row", [
                     label("lbl_eq_mid", "Mid:"),
                     button("btn_eq_mid_down", "-", "music.eq.mid.down"),
-                    text_widget("val_eq_mid", format_db(self.eq_mid)),
+                    text_widget("val_eq_mid", mid_txt),
                     button("btn_eq_mid_up", "+", "music.eq.mid.up")
                 ]),
                 row("eq_treble_row", [
                     label("lbl_eq_treble", "Treble:"),
                     button("btn_eq_treble_down", "-", "music.eq.treble.down"),
-                    text_widget("val_eq_treble", format_db(self.eq_treble)),
+                    text_widget("val_eq_treble", treble_txt),
                     button("btn_eq_treble_up", "+", "music.eq.treble.up")
                 ]),
                 row("eq_preset_row", [
@@ -562,26 +588,38 @@ pub class MusicPlayerApp:
                     button("btn_eq_rock", "Rock", "music.eq.preset:rock")
                 ])
             ])
-            right_children = right_children.push(eq_panel)
+            right_children.push(eq_panel)
 
         var track_nodes: [WidgetNode] = []
-        var idx: i32 = 0
-        for track in self.tracks:
-            val marker = if idx == self.current_index: "> " else: "  "
-            track_nodes = track_nodes.push(
-                button("music_track_{idx}", "{marker}{track.title} - {track.artist}", "music.select:{idx}")
-            )
-            idx = idx + 1
-        if track_nodes.len() == 0:
-            track_nodes = track_nodes.push(label("music_empty_lib", "No tracks in library"))
+        val total_tracks = self.tracks.len() as i32
+        if total_tracks == 0:
+            track_nodes.push(label("music_empty_lib", "No tracks in library"))
+        else:
+            val half = MAX_VISIBLE_TRACKS / 2
+            var start_idx = self.current_index - half
+            if start_idx + MAX_VISIBLE_TRACKS > total_tracks:
+                start_idx = total_tracks - MAX_VISIBLE_TRACKS
+            if start_idx < 0:
+                start_idx = 0
+            var end_idx = start_idx + MAX_VISIBLE_TRACKS
+            if end_idx > total_tracks:
+                end_idx = total_tracks
+            var idx = start_idx
+            while idx < end_idx:
+                val track = self.tracks[idx]
+                val marker = if idx == self.current_index: "> " else: "  "
+                track_nodes.push(
+                    button("music_track_{idx}", "{marker}{track.title} - {track.artist}", "music.select:{idx}")
+                )
+                idx = idx + 1
 
-        val library_panel = with_flex(panel("music_library", "Library ({self.track_count()})", track_nodes), 1)
+        val library_panel = with_flex(panel("music_library", "Library ({total_tracks})", track_nodes), 1)
         val main_panel = with_flex(column("music_main_col", right_children), 2)
 
-        val eq_summary = "EQ {format_db(self.eq_bass)}/{format_db(self.eq_mid)}/{format_db(self.eq_treble)}"
+        val eq_summary = "EQ {bass_txt}/{mid_txt}/{treble_txt}"
         val status = statusbar(
             "music_status",
-            "{state_txt} | {self.current_title()} - {self.current_artist()}",
+            "{state_txt} | {cur_title} - {cur_artist}",
             "{vol_txt} | {repeat_txt} | {eq_summary}"
         )
 

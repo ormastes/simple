@@ -12,6 +12,7 @@ use common.ui.builder.{
 }
 
 pub val MAX_VIDEO_PLAYLIST: i32 = 64
+pub val MAX_VISIBLE_PLAYLIST: i32 = 16
 pub val VIDEO_SEEK_STEP_MS: i64 = 5000
 pub val VIDEO_VOLUME_STEP: i32 = 5
 
@@ -115,7 +116,7 @@ pub class VideoPlayerApp:
         if self.playlist.len() >= MAX_VIDEO_PLAYLIST:
             self.status_message = "Playlist full (max {MAX_VIDEO_PLAYLIST})"
             return false
-        self.playlist = self.playlist.push(clip)
+        self.playlist.push(clip)
         if self.playlist.len() == 1:
             self.current_index = 0
             self.position_ms = 0
@@ -130,7 +131,7 @@ pub class VideoPlayerApp:
         var i: i32 = 0
         for item in self.playlist:
             if i != index:
-                updated = updated.push(item)
+                updated.push(item)
             i = i + 1
         val was_current = index == self.current_index
         self.playlist = updated
@@ -183,9 +184,18 @@ pub class VideoPlayerApp:
         if not self.has_clip():
             return 0
         val fps = self.playlist[self.current_index].fps
-        if fps <= 0:
+        if fps <= 0 or self.position_ms <= 0:
             return 0
-        (self.position_ms * (fps as i64)) / 1000
+        val fps64 = fps as i64
+        val secs = self.position_ms / 1000
+        val rem = self.position_ms % 1000
+        if secs > 9223372036854775807 / fps64:
+            return 9223372036854775807
+        val base = secs * fps64
+        val frac = (rem * fps64) / 1000
+        if frac > 9223372036854775807 - base:
+            return 9223372036854775807
+        base + frac
 
     fn total_frames() -> i64:
         if not self.has_clip():
@@ -193,7 +203,16 @@ pub class VideoPlayerApp:
         val clip = self.playlist[self.current_index]
         if clip.fps <= 0 or clip.duration_ms <= 0:
             return 0
-        (clip.duration_ms * (clip.fps as i64)) / 1000
+        val fps64 = clip.fps as i64
+        val secs = clip.duration_ms / 1000
+        val rem = clip.duration_ms % 1000
+        if secs > 9223372036854775807 / fps64:
+            return 9223372036854775807
+        val base = secs * fps64
+        val frac = (rem * fps64) / 1000
+        if frac > 9223372036854775807 - base:
+            return 9223372036854775807
+        base + frac
 
     fn playback_state_label() -> text:
         match self.playback_state:
@@ -219,9 +238,14 @@ pub class VideoPlayerApp:
 
     fn progress_percent() -> i32:
         val dur = self.current_duration_ms()
-        if dur <= 0:
+        if dur <= 0 or self.position_ms <= 0:
             return 0
-        val pct = (self.position_ms * 100) / dur
+        if self.position_ms >= dur:
+            return 100
+        val pct = if self.position_ms > 90000000000000000:
+            self.position_ms / (dur / 100)
+        else:
+            (self.position_ms * 100) / dur
         if pct < 0:
             return 0
         if pct > 100:
@@ -273,7 +297,21 @@ pub class VideoPlayerApp:
         self.status_message = "Seek {format_time_ms(self.position_ms)}"
 
     me seek_by(delta_ms: i64):
-        self.seek_to(self.position_ms + delta_ms)
+        if not self.has_clip():
+            self.position_ms = 0
+            return
+        val dur = self.current_duration_ms()
+        if delta_ms >= 0:
+            val rem = if dur > self.position_ms: dur - self.position_ms else: 0
+            if delta_ms >= rem:
+                self.seek_to(dur)
+            else:
+                self.seek_to(self.position_ms + delta_ms)
+        else:
+            if delta_ms <= -self.position_ms:
+                self.seek_to(0)
+            else:
+                self.seek_to(self.position_ms + delta_ms)
 
     me set_speed_percent(pct: i32):
         if pct <= 50:
@@ -395,19 +433,22 @@ pub class VideoPlayerApp:
         match self.playback_state:
             PlaybackState.Playing:
                 val dur = self.current_duration_ms()
-                val speed = self.speed_percent as i64
+                val speed: i64 = if self.speed_percent <= 0: 100 else: self.speed_percent as i64
                 val rem = if dur > self.position_ms: dur - self.position_ms else: 0
                 var reached_end = dur <= 0 or rem <= 0
                 var advance: i64 = 0
                 if not reached_end:
                     val q = dt_ms / 100
                     val r = dt_ms % 100
-                    if q >= (rem / speed) + 1:
+                    if q > rem / speed:
                         reached_end = true
                     else:
-                        advance = q * speed + (r * speed) / 100
-                        if advance >= rem:
+                        val q_part = q * speed
+                        val r_part = (r * speed) / 100
+                        if r_part >= rem - q_part:
                             reached_end = true
+                        else:
+                            advance = q_part + r_part
                 if reached_end:
                     if self.current_index + 1 < self.playlist.len():
                         self.current_index = self.current_index + 1
@@ -443,10 +484,9 @@ pub class VideoPlayerApp:
         elif action == "video.seek.start":
             self.seek_to(0)
         elif action.starts_with("video.seek:"):
-            val parts = action.split(":")
-            if parts.len() >= 2:
-                if val target = parts[1].parse_int():
-                    self.seek_to(target)
+            val payload = action.slice(11, action.byte_len())
+            if val target = payload.parse_int():
+                self.seek_to(target)
         elif action == "video.speed.cycle":
             self.cycle_speed()
         elif action == "video.speed.slower":
@@ -476,10 +516,9 @@ pub class VideoPlayerApp:
         elif action == "video.playlist.toggle":
             self.toggle_playlist()
         elif action.starts_with("video.playlist.select:"):
-            val parts = action.split(":")
-            if parts.len() >= 2:
-                if val idx = parts[1].parse_int():
-                    self.select_clip(clamp_video_index(idx, self.playlist.len()))
+            val payload = action.slice(22, action.byte_len())
+            if val idx = payload.parse_int():
+                self.select_clip(clamp_video_index(idx, self.playlist.len()))
 
     me handle_key(key: text):
         """Dispatch keyboard shortcuts."""
@@ -507,6 +546,11 @@ pub class VideoPlayerApp:
 
     me build_ui() -> UISession:
         """Build the CutefishOS Video Player widget tree and return a UISession."""
+        val has_c = self.has_clip()
+        val cur_title = self.current_title()
+        val cur_res = self.current_resolution()
+        val cur_aspect = self.aspect_ratio_label()
+        val cur_speed = self.speed_label()
         val state_txt = self.playback_state_label()
         val play_btn_label = match self.playback_state:
             PlaybackState.Playing => "Pause"
@@ -516,29 +560,29 @@ pub class VideoPlayerApp:
         val sub_label = if self.subtitles_enabled: "CC: ON" else: "CC: OFF"
         val vol_display = if self.muted: "Muted ({self.volume}%)" else: "Vol {self.volume}%"
         val time_display = "{format_time_ms(self.position_ms)} / {format_time_ms(self.current_duration_ms())}"
-        val frame_display = "Frame {self.current_frame()} / {self.total_frames()} | {self.current_resolution()} @ {self.current_fps()}fps | {self.aspect_ratio_label()}"
+        val frame_display = "Frame {self.current_frame()} / {self.total_frames()} | {cur_res} @ {self.current_fps()}fps | {cur_aspect}"
 
         val top_bar = panel("video_toolbar", "Cutefish Video Player", [
             row("video_top_actions", [
-                button("btn_aspect", "Aspect: {self.aspect_ratio_label()}", "video.aspect.cycle"),
+                button("btn_aspect", "Aspect: {cur_aspect}", "video.aspect.cycle"),
                 button("btn_subtitles", sub_label, "video.subtitles"),
                 button("btn_playlist", "Playlist ({self.clip_count()})", "video.playlist.toggle"),
                 button("btn_fullscreen", fs_label, "video.fullscreen")
             ])
         ])
 
-        val subtitle_text = if self.subtitles_enabled and self.has_clip():
+        val subtitle_text = if self.subtitles_enabled and has_c:
             self.playlist[self.current_index].subtitle_cue
         else:
             ""
 
         var viewport_children: [WidgetNode] = [
-            text_widget("video_now_playing", "{self.current_title()} [{state_txt}]"),
-            text_widget("video_canvas", "[Video Frame — {self.current_resolution()} {self.aspect_ratio_label()}]"),
+            text_widget("video_now_playing", "{cur_title} [{state_txt}]"),
+            text_widget("video_canvas", "[Video Frame — {cur_res} {cur_aspect}]"),
             label("video_frame_info", frame_display)
         ]
         if self.subtitles_enabled:
-            viewport_children = viewport_children.push(text_widget("video_subtitle_bar", subtitle_text))
+            viewport_children.push(text_widget("video_subtitle_bar", subtitle_text))
 
         val viewport = with_flex(panel("video_viewport", "Viewport", viewport_children), 3)
 
@@ -557,7 +601,7 @@ pub class VideoPlayerApp:
             ]),
             row("video_mixer_row", [
                 button("btn_speed_slower", "Slower", "video.speed.slower"),
-                button("btn_speed", "Speed {self.speed_label()}", "video.speed.cycle"),
+                button("btn_speed", "Speed {cur_speed}", "video.speed.cycle"),
                 button("btn_speed_faster", "Faster", "video.speed.faster"),
                 button("btn_vol_down", "Vol -", "video.volume.down"),
                 label("video_volume_label", vol_display),
@@ -569,21 +613,33 @@ pub class VideoPlayerApp:
         var main_row_children: [WidgetNode] = [viewport]
         if self.show_playlist:
             var pl_widgets: [WidgetNode] = []
-            var idx: i32 = 0
-            for clip in self.playlist:
-                val marker = if idx == self.current_index: "> " else: "  "
-                pl_widgets = pl_widgets.push(
-                    button("video_pl_{idx}", "{marker}{clip.title} ({format_time_ms(clip.duration_ms)})", "video.playlist.select:{idx}")
-                )
-                idx = idx + 1
-            if pl_widgets.len() == 0:
-                pl_widgets = pl_widgets.push(label("video_pl_empty", "Queue is empty"))
-            main_row_children = main_row_children.push(
+            val total_clips = self.playlist.len() as i32
+            if total_clips == 0:
+                pl_widgets.push(label("video_pl_empty", "Queue is empty"))
+            else:
+                val half = MAX_VISIBLE_PLAYLIST / 2
+                var start_idx = self.current_index - half
+                if start_idx + MAX_VISIBLE_PLAYLIST > total_clips:
+                    start_idx = total_clips - MAX_VISIBLE_PLAYLIST
+                if start_idx < 0:
+                    start_idx = 0
+                var end_idx = start_idx + MAX_VISIBLE_PLAYLIST
+                if end_idx > total_clips:
+                    end_idx = total_clips
+                var idx = start_idx
+                while idx < end_idx:
+                    val clip = self.playlist[idx]
+                    val marker = if idx == self.current_index: "> " else: "  "
+                    pl_widgets.push(
+                        button("video_pl_{idx}", "{marker}{clip.title} ({format_time_ms(clip.duration_ms)})", "video.playlist.select:{idx}")
+                    )
+                    idx = idx + 1
+            main_row_children.push(
                 with_flex(panel("video_playlist_panel", "Playlist", pl_widgets), 1)
             )
 
-        val status_left = "{state_txt} | {self.current_title()} | {time_display}"
-        val status_right = "{self.aspect_ratio_label()} | {self.speed_label()} | {vol_display} | {self.current_resolution()}"
+        val status_left = "{state_txt} | {cur_title} | {time_display}"
+        val status_right = "{cur_aspect} | {cur_speed} | {vol_display} | {cur_res}"
         val status = statusbar("video_status", status_left, status_right)
 
         val root = column("video_player_root", [
