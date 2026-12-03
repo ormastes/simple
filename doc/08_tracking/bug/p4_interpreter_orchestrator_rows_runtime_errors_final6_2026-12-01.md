@@ -198,13 +198,52 @@ time, each capped at 10 GB, from a repro worktree at `9132cff388a`.
 - A three-line probe with no orchestrator import (`fn give -> Result`, then `r.is_ok()`) reproduces it on `final6`.
 - Now pinned in `native_interpreter_gaps_spec` "Result queries": red with the arm removed, green at HEAD.
 
-**Open, not fixed here: bare-name cross-module resolution.** Provider
-order, not the caller's imports, decides which `getpid` (or any duplicated
-name) a call reaches. At HEAD both candidates now return the pid, so this
-spec is unaffected. Any other duplicated name whose definitions differ will
-behave differently depending on which modules are loaded. In the
-143-module probe closure (`sosix.host` + `sosix.time` + `sha256` + `secure_memory` + `stdin_command_v1`), 77 function names are defined in more than one
-module.
+**Fixed 2026-12-03 (work/interp-scoped-fn-resolution): bare-name
+cross-module resolution.** Provider order, not the caller's imports, decided
+which `getpid` (or any other duplicated name) a call reached. At #13931 both
+candidates returned the pid, so this spec was unaffected. Any other
+duplicated name whose definitions differ behaved differently depending on
+which modules were loaded. In the 143-module probe closure (`sosix.host` +
+`sosix.time` + `sha256` + `secure_memory` + `stdin_command_v1`), 77 function
+names are defined in more than one module.
+
+- **Fix.** `provider_context_for` (`interpreter_calls.spl`) first asks
+  `scoped_owner_module`, which uses the resolver's own answer:
+  - It looks up the caller's module-scope binding
+    (`symbols.root_scope_symbols[name]`). HIR import registration fills that
+    binding for explicit, glob and re-exported imports.
+  - It takes that symbol's `defining_module`. Import registration already
+    records the declaring module there, through re-exports too, so no walk
+    is needed. An imported `extern fn` is in its owner's `functions`
+    (`is_extern`), so it resolves the same way.
+  - Owner names are compared through `hir_symbol_owner_module`.
+    `HirModule.name` is the source path (`xm_main.spl`), while
+    `defining_module` is the module name (`xm_real`). Comparing them raw
+    matched nothing, which was the first green attempt's failure. A probe
+    with driver-shaped rows (canonical `lib.nogc_sync_mut.xm.real` plus a
+    `std.xm.real` alias row, imported through the alias) showed
+    `defining_module` = `lib.nogc_sync_mut.xm.real`, which equals the
+    normalized path name.
+  - The answer is cached in the calling module's
+    `InterpModuleIndex.scope_owner` / `scope_unbound`. These Dicts are
+    shared by reference, so a repeat call costs what a `fn_owner` hit costs.
+  - The global first-provider `fn_owner` is now only the fallback for names
+    that the caller's scope does not bind.
+- **Red → green** (`interpreter_backend_cross_module_spec`, seed
+  `ea197a54…`, decoy loaded first). Five cases went red to green: explicit
+  import, glob import, `pub use` re-export, `export use` re-export, and a
+  call inside a provider (the `getpid` shape). The red results were `int:1`
+  for the first four and `int:10` for the provider case. Three cases were
+  already green and now pin behaviour: a provider's own definition, the
+  entry's own definition, and the decoy loaded last.
+- **Still open:**
+  - Aliased imports (`use m.{f as g}`) take the old path.
+  - `try_construct_struct` still uses first-provider `fn_owner` for imported
+    type names.
+  - A `Value.Function` passed across modules resolves in the module that
+    invokes it.
+  - Not re-run on a P4 binary. The fix is source-only and needs the next P4
+    rebuild.
 
 Logs, not committed: `/home/yoon/dev/p4-le-isok-evidence-20261203/`
 (`probe_*.log`, `trace_*.log`, `trace2_gb.log`, `hostid_pidlit.log`,
