@@ -179,6 +179,7 @@ static void gate_open(void) { atomic_store(&g_gate_open, 1); }
  * function activation to skip the back-edge safepoint off the pool. */
 static void drain_state(int64_t state, int64_t* tasks, int n);
 static void case_worker_active(void) {
+    g_case = "worker_active";
     CHECK_EQ(rt_pool_worker_active(), 0);
     int64_t s = rt_pool_state_create_v1(4);
     CHECK(s > 0);

@@ -392,7 +392,7 @@ age-based. Do not reintroduce `file_lock` in `src/app/compiler_entrypoint/`,
   function reads `rt_pool_worker_active()` once at the top of its entry block
   and each back edge tests that value (`compile_jit_safepoint`,
   `codegen/instr/calls.rs`). Sound because a thread's worker flag is set once
-  and never cleared. Tight index loops -22%..-49%. Ordinary JIT only; AOT
+  and never cleared. Tight index loops -22%..-48% vs release `df8fade8082`. Ordinary JIT only; AOT
   still calls the safepoint every iteration.
 - Measuring JIT loops on this host: pin to one X925 core (`taskset -c`, cores
   5-9 and 15-19; the others are A725), read user CPU, and judge a tight loop

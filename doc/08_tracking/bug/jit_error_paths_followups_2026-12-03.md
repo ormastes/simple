@@ -217,34 +217,55 @@ runtimes that define `rt_pool_safepoint` (SimpleOS, the freestanding kernels)
 need no twin. `rt_pool_worker_active` is defined in `runtime_pool.c` (the
 seed's lane) and `runtime_thread.c`.
 
-aarch64, one idle X925 core, user-CPU seconds, medians of alternating pairs.
-Base `4d51cb81` (#14010 as merged), new `8b0abf78`.
+aarch64, X925 core 19 (`taskset -c 19`), user-CPU seconds, medians of 5
+alternating base/new pairs. Programs: `[i64]` = `idx4x.spl` (1.2 G reads);
+`[u32]`/`[u64]` = the `u32ux_*`/`u64ux_*` layout variants (unsigned `u64`
+index, 300 M reads); nbody 2 M steps; binary_trees depth 15.
+
+- base: `origin/release/1.0.0` `df8fade8082`, seed sha256
+  `276514ecc112b4fb8ef01b44d1a924be27a236712324c873b0c898c9785128ed`
+- new: that tip plus this change (merge `28a62fc879d`), seed sha256
+  `ce8f354b14ef8cb202ae87f3dba0a0a8ba04266a51e5cc36c3206cc2592554e0`
 
 | workload | pairs | base | new | change |
 |---|---|---|---|---|
-| `[i64]` index loop, 1.2 G reads, the 8 variants of #13970 | 5 | 1.860-2.168 | 1.026-1.396 | -24.9% to -47.1% |
-| `[i64]` 32-variant layout sweep, 300 M reads | 3 | 0.433-0.546 | 0.277-0.321 | -28.6% to -44.1% |
-| `[u32]`, unsigned index, 6 layouts | 5 | 0.398-0.468 | 0.240-0.276 | -30.8% to -47.4% |
-| `[u32]`, signed index, 12 layouts | 5 | 0.407-0.470 | 0.237-0.279 | -32.5% to -49.3% |
-| `[u64]`, unsigned index, 6 layouts | 5 | 0.486-0.546 | 0.375-0.397 | -22.8% to -29.9% |
-| `[u64]`, signed index, 6 layouts | 5 | 0.539-0.559 | 0.389-0.433 | -21.6% to -30.3% |
-| `n / i + n % i`, 600 M | 5 | 1.933 | 1.878 | -2.8% |
-| nbody, 2 M steps | 10 | 1.641 | 1.618 | -1.4% |
-| binary_trees, depth 15 | 10 | 2.681 | 2.678 | -0.1% |
+| `[i64]` index loop | 5 | 2.167 | 1.147 | -47.1% |
+| `[u32]`, unsigned index, 6 layouts | 5 | 0.392-0.468 | 0.240-0.276 | -38.3% to -47.9% |
+| `[u64]`, unsigned index, 6 layouts | 5 | 0.482-0.546 | 0.376-0.398 | -22.0% to -29.7% |
+| nbody, 2 M steps | 5 | 1.639 | 1.626 | -0.8% |
+| binary_trees, depth 15 | 5 | 2.551 | 2.659 | +4.2% |
+| binary_trees, depth 15, second run | 10 | 2.789 | 2.771 | -0.7% |
 
-Every `[u32]`/`[u64]` layout is now 20% or more below the pre-#14010 base
-(0.404-0.415 s for unsigned `[u32]`), which closes this item. A function with
-a loop pays one extra call per activation; binary_trees, which is all short
-activations, is the workload to watch for that (+2.0% at 5 pairs, -0.1% at
-10; its runs spread 2.61-2.73 s).
+Every `[u32]`/`[u64]` layout is now 20% or more below the base, which
+includes #14033, and that closes this item. A function with a loop pays one
+extra call per activation. binary_trees is the workload to watch for that,
+but its hot functions (`make_tree`, `item_check`) have no loop, and its runs
+spread 2.38-2.94 s. The +4.2% at 5 pairs and -0.7% at 10 pairs are within
+that spread.
 
-Tests: `driver/tests/jit_pool_safepoint.rs` runs
-`test/fixtures/concurrency/multicore_green_spin_safepoint_fixture.spl` on the
-JIT: two workers that only spin saturate a pool of two, and a third task must
-finish while they spin, which only the back-edge safepoint allows.
-MUTATION_NOTE `src/runtime/test/rt_pool_characterization_selfcheck.c`
-checks on both C lanes that `rt_pool_worker_active()` is 0 off the pool and 1
-inside a task.
+Tests:
+
+- `driver/tests/jit_pool_safepoint.rs` runs
+  `test/fixtures/concurrency/multicore_green_spin_safepoint_fixture.spl` on
+  the JIT. Two workers that only spin saturate a pool of two, and a third
+  task must finish while they spin, which only the back-edge safepoint
+  allows.
+- Mutation proof, 10 runs each: a seed whose `compile_jit_safepoint` emits
+  nothing exits 72 with `quick_done_while_spinning=false` every time. The new
+  seed and the base seed both exit 0 with `true` every time.
+- `src/runtime/test/rt_pool_characterization_selfcheck.c` (`case
+  worker_active`) checks, on both C lanes, that `rt_pool_worker_active()` is 0
+  off the pool and 1 inside a task. With the function made to return 0, the
+  case fails on both lanes (`11 != 1`, `12 != 2`).
+- Suites on the new seed: `interpreter_jit` 119/119, `jit_error_paths_parity`
+  59/59, `jit_pool_safepoint` 1/1, and `simple-compiler --lib codegen`
+  1139 passed. Two tests fail on the base seed `df8fade8082` too, so this
+  change does not cause them:
+  `jit_extern_native_link_tests::seed5f_generic_collect_and_default_jit_matches_interpreter`
+  (unresolved `array_dot_from_iter`) and
+  `native_untyped_packed_index_parity::native_raw_deflate_of_multiple_of_eight_bytes_matches_interpreter`.
+- Found while measuring, not caused by this change, filed separately:
+  `doc/08_tracking/bug/jit_lambda_loop_return_element_2026-12-03.md`.
 
 ## 2. JIT `for` loop walks the live array, not a snapshot
 
