@@ -1,6 +1,6 @@
 # Hosted GUI producer for the shared WM content-frame boundary.
 
-use common.ui.wm_gui_content_frame.{wm_gui_content_frame_from_pixels}
+use common.ui.wm_gui_content_frame.{wm_gui_content_frame_from_pixels, wm_gui_content_frame_device_resident}
 use common.ui.wm_chrome_theme.{active_wm_theme_id}
 use std.nogc_sync_mut.ui.theme_package.{default_theme_id}
 
@@ -933,44 +933,20 @@ pub class GuiContentEngineCache:
             return ""
         "producer-receipt-missing"
 
-    # reason: destination pixel offset inside the consumer surface.
+    # reason: raw device identity of the consumer engine, as carried by VulkanFrameReceipt.
     # @allow(primitive_api)
-    me composite_device_frame(frame: GuiContentDeviceFrame, target: Engine2D,
-                              dst_x: i32, dst_y: i32) -> GuiContentDeviceComposite:
-        """Draw `frame` onto `target` on the device (SRC_OVER, unscaled).
+    me device_frame_layer(frame: GuiContentDeviceFrame, consumer_device_identity: i64) -> Engine2D?:
+        """The retained engine holding `frame`, for a consumer that composites
+        it on the device (`engine2d_resolved_draw_ir_device_image`).
 
-        The consumer must be a Vulkan engine on the frame's device and the
-        frame must still be its window's live frame. A decline leaves
-        `target` untouched; the caller then uses the pixel path."""
-        var consumer = target
-        var reason = self._device_frame_decline(frame)
-        if reason == "" and consumer.backend_name() != GUI_CONTENT_DEVICE_BACKEND:
-            reason = "consumer-not-on-device:" + consumer.backend_name()
-        if reason == "":
-            if val Some(receipt) = consumer.latest_vulkan_frame_receipt():
-                if receipt.device_identity != frame.device_identity:
-                    reason = "different-device"
-            else:
-                reason = "consumer-device-unknown"
-        if reason == "":
-            val index = self._index(frame.window_id)
-            if not consumer.draw_ir_composite_device_milli(
-                    self.engines[index], dst_x, dst_y, frame.width, frame.height, 1000):
-                reason = "device-composite-declined"
-        GuiContentDeviceComposite(
-            engine: consumer, composited: reason == "", decline_reason: reason)
-
-    me read_device_frame(frame: GuiContentDeviceFrame) -> Engine2DReadback:
-        """Readback on demand (evidence, oracles, tests): exact pixels of a
-        live device-resident frame, source `device_readback`. The array is
-        the caller's. A frame that is no longer live reads `not_rendered`."""
+        None unless the frame is still its window's live frame and the
+        consumer is on the frame's device; the caller then renders the
+        window with `render_selected`."""
+        if consumer_device_identity <= 0 or consumer_device_identity != frame.device_identity:
+            return None
         if self._device_frame_decline(frame) != "":
-            return engine2d_readback([], "not_rendered")
-        val index = self._index(frame.window_id)
-        var producer = self.engines[index]
-        val out = producer.read_pixels_with_source()
-        self.engines[index] = producer
-        out
+            return None
+        Some(self.engines[self._index(frame.window_id)])
 
 val GUI_CONTENT_DEVICE_BACKEND: text = "vulkan"
 val GUI_CONTENT_DEVICE_RESIDENT: text = "device_resident"
@@ -981,7 +957,8 @@ pub struct GuiContentDeviceFrame:
     """A GUI content frame left on its retained engine's device: no pixels.
 
     Produced by `GuiContentEngineCache.render_device_resident`, consumed by
-    `composite_device_frame` inside the same compositor frame."""
+    the compositor's Draw IR executor (`device_frame_layer`) inside the same
+    compositor frame."""
     window_id: text
     width: i32
     height: i32
@@ -998,14 +975,6 @@ pub struct GuiContentDeviceFrame:
     device_identity: i64
     font_identity: text
     # "" when device resident; otherwise why the caller uses the pixel path.
-    decline_reason: text
-
-# reason: composited is the hop verdict beside its decline_reason, as engine_ok is in GuiEngineContentRender.
-# @allow(primitive_api)
-pub struct GuiContentDeviceComposite:
-    """The consumer engine as the device composite left it."""
-    engine: Engine2D
-    composited: bool
     decline_reason: text
 
 # reason: mirrors GuiContentDeviceFrame construction for a declined hop.
@@ -1051,6 +1020,48 @@ pub fn gui_content_frame_receipt(window_id: i64, selected_backend: text,
         frame_checksum: rendered.frame.checksum,
         fallback_reason: rendered.fallback_reason,
         gpu_fallback_reason: rendered.gpu_fallback_reason)
+
+# reason: stands where WmContentFrame.checksum (u64) stands for a pixel frame.
+# @allow(primitive_api)
+pub fn gui_content_device_frame_token(frame: GuiContentDeviceFrame) -> u64:
+    """Non-zero identity of one device-resident frame: stands where a pixel
+    frame carries its checksum (`WmContentFrame.checksum`, image URI, cache
+    keys). A new frame on the engine has a new frame index, so a new token.
+    0 for a declined frame."""
+    if frame.decline_reason != "" or frame.provenance != GUI_CONTENT_DEVICE_RESIDENT:
+        return 0u64
+    val mixed = (frame.device_identity.to_u64() * 1099511628211u64) ^ (
+        frame.backend_handle.to_u64() * 6364136223846793005u64) ^ (
+        frame.frame_index.to_u64() * 1442695040888963407u64)
+    mixed | 1u64
+
+pub fn gui_content_device_frame_none(window_id: text) -> GuiContentDeviceFrame:
+    """The frame of a hop that was not attempted."""
+    _gui_declined_device_frame(window_id, 0, 0, 0, 0, "", "", "not-requested")
+
+pub fn gui_content_device_wm_frame(frame: GuiContentDeviceFrame) -> WmContentFrame:
+    """The pixel-free WM content frame for a device-resident frame. A declined
+    frame yields the zero-checksum frame no consumer admits."""
+    wm_gui_content_frame_device_resident(
+        frame.window_id, frame.width, frame.height, frame.scene_revision,
+        frame.content_revision, _gui_renderer_theme(), frame.resolved_backend,
+        gui_content_device_frame_token(frame))
+
+# reason: mirrors gui_content_frame_receipt: HostedWindow.id raw i64 handle.
+# @allow(primitive_api)
+pub fn gui_content_device_frame_receipt(window_id: i64, selected_backend: text,
+                                        frame: GuiContentDeviceFrame) -> GuiContentFrameReceipt:
+    """Receipt of a frame handed over on the device: no pixels were read."""
+    GuiContentFrameReceipt(
+        window_id: window_id, selected_backend: selected_backend,
+        resolved_backend: frame.resolved_backend,
+        readback_source: frame.provenance,
+        backend_handle: frame.backend_handle,
+        device_identity: frame.device_identity,
+        pixel_count: 0,
+        frame_checksum: gui_content_device_frame_token(frame),
+        fallback_reason: frame.decline_reason,
+        gpu_fallback_reason: "")
 
 fn gui_session_content_frame(
     session: UISession,

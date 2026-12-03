@@ -264,6 +264,9 @@ struct Engine2dResolvedDrawIrImage:
     height: i32
     pixels: [u32]
     opaque: bool
+    # A frame left on its producer's device instead of `pixels`
+    # (`engine2d_resolved_draw_ir_device_image`); None for a pixel image.
+    device_layer: Engine2D? = None
 
 struct Engine2dCssBackgroundPixels:
     valid: bool
@@ -1675,6 +1678,21 @@ fn engine2d_resolved_draw_ir_image(image_uri: text, width: i32, height: i32, pix
         image_uri: image_uri, width: width, height: height, pixels: pixels,
         opaque: opaque)
 
+# reason: mirrors engine2d_resolved_draw_ir_image: pixel extent of the image.
+# @allow(primitive_api)
+fn engine2d_resolved_draw_ir_device_image(image_uri: text, width: i32, height: i32, layer: Engine2D) -> Engine2dResolvedDrawIrImage:
+    """An image whose pixels are `layer`'s device framebuffer, not a host array.
+
+    The caller guarantees `layer` is a finished `width`x`height` frame with
+    every pixel opaque (a GUI content frame starts with an opaque surface
+    fill), so compositing it SRC_OVER equals the pixel path's replace and the
+    occlusion plan is the same. Only a Vulkan executor on the layer's device
+    draws it; any other executor skips the command and reports
+    `image-device-layer`, which invalidates the frame."""
+    Engine2dResolvedDrawIrImage(
+        image_uri: image_uri, width: width, height: height, pixels: [],
+        opaque: true, device_layer: Some(layer))
+
 fn _engine2d_draw_ir_resolved_image_index(images: [Engine2dResolvedDrawIrImage], image_uri: text) -> i32:
     var index = 0
     while index < images.len():
@@ -1684,7 +1702,11 @@ fn _engine2d_draw_ir_resolved_image_index(images: [Engine2dResolvedDrawIrImage],
     -1
 
 fn _engine2d_draw_ir_valid_resolved_image(image: Engine2dResolvedDrawIrImage) -> bool:
-    image.width > 0 and image.height > 0 and image.pixels.len() == image.width.to_i64() * image.height.to_i64()
+    # A device-layer image is valid without host pixels; only
+    # `draw_device_layer_image` draws it.
+    image.width > 0 and image.height > 0 and (
+        image.device_layer.is_some() or
+        image.pixels.len() == image.width.to_i64() * image.height.to_i64())
 
 fn _engine2d_draw_ir_image_is_opaque(image: Engine2dResolvedDrawIrImage) -> bool:
     image.opaque
@@ -3497,7 +3519,15 @@ class _Engine2dDrawIrLoopState:
                 command_clip, active_clip, lcd_enabled)
         elif command_kind == DRAW_IR_COMMAND_IMAGE:
             val image_index = _engine2d_draw_ir_resolved_image_index(images, command.image_uri)
-            if image_index >= 0 and _engine2d_draw_ir_valid_resolved_image(images[image_index]):
+            if image_index >= 0 and images[image_index].device_layer.is_some():
+                if self.draw_device_layer_image(
+                        images[image_index], command, x, y, offset_x, offset_y, active_clip):
+                    self.rendered = self.rendered + 1
+                else:
+                    self.skipped = self.skipped + 1
+                    self.unsupported_kinds = _engine2d_draw_ir_note_unsupported_kind(
+                        self.unsupported_kinds, "image-device-layer")
+            elif image_index >= 0 and _engine2d_draw_ir_valid_resolved_image(images[image_index]):
                 val image = images[image_index]
                 if _engine2d_draw_ir_has_css_background_role(command.computed_style):
                     val metadata = _engine2d_draw_ir_css_background_metadata(
@@ -3597,6 +3627,42 @@ class _Engine2dDrawIrLoopState:
                 )
             else:
                 self.engine.clear_clip()
+
+    # reason: destination pixel origin and Draw IR offsets, as execute_valid_command.
+    # @allow(primitive_api)
+    me draw_device_layer_image(
+        image: Engine2dResolvedDrawIrImage, command: DrawIrCommand,
+        x: i32, y: i32, offset_x: i32, offset_y: i32, active_clip: DrawIrRect
+    ) -> bool:
+        """Composite a device-resident image on the device: no upload.
+
+        Unscaled and SRC_OVER, clipped to the command's bounds, the active
+        clip and its own clip rect, as the pixel path crops. False (nothing
+        drawn) when this engine cannot read the layer on the device, or the
+        command scales it or uses it as a CSS background."""
+        if (command.width != image.width or command.height != image.height or
+            _engine2d_draw_ir_has_css_background_role(command.computed_style)):
+            return false
+        var clip = draw_ir_rect_bounds(x, y, command.width, command.height)
+        if active_clip.present:
+            clip = draw_ir_rect_intersection(clip, active_clip)
+        if command.clip_rect.present:
+            clip = draw_ir_rect_intersection(
+                clip, draw_ir_rect_translate(command.clip_rect, offset_x, offset_y))
+        if clip.width <= 0 or clip.height <= 0:
+            return true
+        var drawn = false
+        if val Some(layer) = image.device_layer:
+            self.engine.set_clip(clip.x, clip.y, clip.width, clip.height)
+            drawn = self.engine.draw_ir_composite_device_milli(
+                layer, x, y, image.width, image.height, 1000)
+            if active_clip.present:
+                self.engine.set_clip(
+                    active_clip.x, active_clip.y,
+                    active_clip.width, active_clip.height)
+            else:
+                self.engine.clear_clip()
+        drawn
 
     fn to_outcome() -> Engine2dDrawIrRenderOutcome:
         _engine2d_draw_ir_render_outcome(
@@ -5933,6 +5999,7 @@ export Engine2dDrawIrAdvOwnerResult
 export engine2d_draw_ir_adv_batch_owner_with_images
 export engine2d_draw_ir_adv_composition_owner_with_images
 export engine2d_draw_ir_adv_composition_owner_device_resident_with_images
+export engine2d_resolved_draw_ir_device_image
 export Engine2dDrawIrAdvSubmitResult
 export Engine2dDrawIrWindowPresentOwnerResult
 export Engine2dVulkanObservedDelta
