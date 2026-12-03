@@ -248,4 +248,3 @@ ERROR/CRASHED classification, JIT detection) are tracked in
 - `scripts/check/check-runtime-contract-provider-native.shs` fails to link on
   the unmodified tree (`rt_value_is_float` and nine more undefined); the fix
   adds `rt_trap_div_zero` to that list.
-- The side observation above (mainless assert on the interpreter exits 101).
