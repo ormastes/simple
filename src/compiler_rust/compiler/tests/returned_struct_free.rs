@@ -273,7 +273,8 @@ fn dropped_fresh_branch_result_is_freed() {
 #[test]
 fn dropped_relay_result_is_freed() {
     // `relay(x) -> x` returns its site-J entry copy, never the caller's `m`.
-    assert_eq!(frees_in("drop_relay"), 2);
+    // (outer + the deep-copied inner of the entry copy) for each of the two relays
+    assert_eq!(frees_in("drop_relay"), 4);
     // The proof leans on that copy (`site_j_keeps_entry_copy`): if a widened
     // elision ever dropped it, `relay` would return the caller's own block.
     for callee in ["relay", "relay_early"] {
@@ -382,7 +383,7 @@ fn field_read_result_is_freed_on_early_return_too() {
 
 #[test]
 fn field_read_result_in_loop_body_is_freed_each_iteration() {
-    assert_eq!(frees_in("read_in_loop"), 1);
+    assert_eq!(frees_in("read_in_loop"), 2); // outer + the relay entry copy's deep-copied inner
 }
 
 #[test]

@@ -1,0 +1,64 @@
+# Purpose: ratchet the static source closure of the slim-core entries so it can only shrink (M8).
+# plan: doc/03_plan/compiler/frontend/dsl_frontend_backend_plugin_plan.md
+# method: doc/10_metrics/perf/slim_core_closure_baseline_2026-12-02.md (BFS over driver_closure_import_specs_v1 + driver_resolve_closure_import_v1)
+# Scope: only default_composition is enforced here. The main.spl (ceiling 2217, PR #13728) and
+# bootstrap_main.spl (ceiling 1756, baseline 2026-12-02) closures do not finish under the seed
+# interpreter (no result after 900s in the test runner; standalone probe stalled >30 min), so they are
+# NOT ratcheted yet. Re-add them once the BFS is fast enough.
+
+# @tag: unit, compiler, driver, slim_core, closure
+
+use std.spec
+use compiler.driver.driver_entry_closure_core.{driver_closure_import_specs_v1, driver_resolve_closure_import_v1, driver_closure_native_owner_v1, driver_closure_importer_module_v1, _driver_physical_source_key, _driver_entry_import_dirname}
+use compiler.common.source_root_resolution.{SourceRootResolutionV1}
+
+# Ceiling: the closure may shrink but must never grow past this (PR #13710).
+val DEFAULT_COMPOSITION_CLOSURE_CEILING = 26 # src/compiler/15.blocks/blocks/default_composition.spl
+
+val CLOSURE_ROOTS = [
+    "src/compositions/kernel_llvm_cranelift",
+    "src/compositions/cuda_disabled",
+    "src/compositions/backends_host_only",
+    "src/compiler",
+    "src/app",
+    "src/lib",
+    "src/os"
+]
+
+# Unique physical source files reachable from `entry` (entry included), plus the
+# number of import specs that did not resolve. Same walk as
+# test/01_unit/compiler/bootstrap/closure_walk_parity_spec.spl (native-owner redirect).
+fn slim_closure(entry: text) -> (i64, i64):
+    var queue: [text] = [entry]
+    var queued: Dict<text, bool> = {}
+    queued[_driver_physical_source_key(entry)] = true
+    var seen: Dict<text, bool> = {}
+    var unresolved: i64 = 0
+    var head: i64 = 0
+    while head < queue.len():
+        val current = queue[head]
+        head = head + 1
+        val dir = _driver_entry_import_dirname(current)
+        val module = driver_closure_importer_module_v1(current)
+        for spec in driver_closure_import_specs_v1(current):
+            val spelling = if spec.starts_with(".") and not spec.starts_with(".."): module + spec else: spec
+            if seen.contains_key(dir + "|" + spelling): continue
+            seen[dir + "|" + spelling] = true
+            match driver_resolve_closure_import_v1(spec, CLOSURE_ROOTS, dir):
+                case SourceRootResolutionV1.Found(path):
+                    val owner = driver_closure_native_owner_v1(path, spelling, dir)
+                    val key = _driver_physical_source_key(owner)
+                    if not queued.contains_key(key):
+                        queued[key] = true
+                        queue = queue.push(owner)
+                case _: unresolved = unresolved + 1
+    (queue.len(), unresolved)
+
+describe "slim-core static closure ratchet":
+    it "default_composition closure resolves fully and stays within its ceiling":
+        val (count, unresolved) = slim_closure("src/compiler/15.blocks/blocks/default_composition.spl")
+        print("slim-closure default_composition=" + count.to_string() + " unresolved=" + unresolved.to_string())
+        # A non-resolving walk would count 1 and pass the ceiling vacuously.
+        expect(unresolved).to_equal(0)
+        expect(count > 1).to_equal(true)
+        expect(count <= DEFAULT_COMPOSITION_CLOSURE_CEILING).to_equal(true)

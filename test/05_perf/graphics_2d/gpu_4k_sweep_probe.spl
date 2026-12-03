@@ -7,7 +7,13 @@ Env: SWEEP_SCENE = scene2d | web_sparse | web_text | web_list | gui | gui_form2 
      SWEEP_FRAMES (default 20), SWEEP_W / SWEEP_H (default 3840x2160)
 Prints one `[4k-sweep]` line: software oracle (cold) ms, first lane frame ms,
 steady median / p95 ms, capacity and RSS KB per steady frame, mismatches vs
-the software oracle, readback sources. Every frame is released by the caller.
+the software oracle, readback sources. Every frame is released by the caller;
+`SWEEP_KEEP=1` keeps every frame instead, and `SWEEP_KEEP=prev` (scene2d) is a
+product-shaped holder: it keeps the latest frame and releases the one it
+replaces when the next frame arrives, as a window host does.
+Web scenes also print `frame_hash` (position-sensitive, of one more untimed
+frame: compare it across two trees, the in-process oracle moves with the
+tree), the readback `checksum` and `checksum_us` (best of 5 on that frame).
 `rendered=` is the backend the frames were actually drawn on: the engine's
 selected backend (scene2d), the frame's resolved backend (gui), and for web
 the timed frames' readback sources (all `device_readback` = the lane, none =
@@ -21,6 +27,7 @@ Run: `SIMPLE_JIT_SPEC_ENTRY=1 simple run test/05_perf/graphics_2d/gpu_4k_sweep_p
 
 use std.io_runtime.{file_read, env_get}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend.{engine2d_pixel_checksum}
 use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
     simple_web_render_html_to_readback_with_engine2d_backend
 }
@@ -54,6 +61,9 @@ fn _hwm_kb() -> i64:
         if line.starts_with("VmHWM:"):
             return line.replace("VmHWM:", "").replace("kB", "").trim().to_int() ?? -1
     -1
+
+struct HeldFrame:
+    pixels: [u32]
 
 fn _release(px: [u32], keep: bool):
     if not keep:
@@ -96,6 +106,15 @@ fn _pct(samples: [i64], permille: i64) -> i64:
     if idx >= s.len():
         idx = s.len() - 1
     s[idx]
+
+# Position-sensitive frame hash (the readback checksum is a plain sum).
+fn _frame_hash(px: [u32]) -> i64:
+    var hsh: i64 = 7
+    var i: i64 = 0
+    while i < px.len():
+        hsh = (hsh * 65599 + (px[i] as i64)) % 2147483647
+        i = i + 1
+    hsh
 
 fn _ms(us: i64) -> text:
     val whole = us / 1000
@@ -208,7 +227,9 @@ fn main():
     val frames = _env_int("SWEEP_FRAMES", 20)
     val w = _env_int("SWEEP_W", 3840) as i32
     val h = _env_int("SWEEP_H", 2160) as i32
-    val keep = env_get("SWEEP_KEEP") == "1"
+    val keep_prev = env_get("SWEEP_KEEP") == "prev"
+    val keep = env_get("SWEEP_KEEP") == "1" or keep_prev
+    var held: [HeldFrame] = []
     val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
     val rss_start = _rss_kb()
     var oracle0: [u32] = []
@@ -259,7 +280,14 @@ fn main():
                 note = note + " src=" + rb.source
             if rb.source == "device_readback":
                 device_frames = device_frames + 1
-            _release(rb.pixels, keep)
+            if keep_prev:
+                if held.len() == 0:
+                    held.push(HeldFrame(pixels: rb.pixels))
+                else:
+                    unsafe(capabilities: [ffi]): heap_release_sole_u32_array(held[0].pixels)
+                    held[0] = HeldFrame(pixels: rb.pixels)
+            else:
+                _release(rb.pixels, keep)
             n = n + 1
         cap_kb = (heap_array_capacity_bytes() - cap0) / 1024 / frames
         rss_kb = (_rss_kb() - rss0) / frames
@@ -383,6 +411,23 @@ fn main():
             n = n + 1
         cap_kb = (heap_array_capacity_bytes() - cap0) / 1024 / frames
         rss_kb = (_rss_kb() - rss0) / frames
+        # One more frame, not timed: a position-sensitive hash for before/after
+        # comparison across trees (the in-process oracle moves with the tree),
+        # and the cost of the readback checksum alone on that frame.
+        val hf = simple_web_render_html_to_readback_with_engine2d_backend(html0, w, h, lane)
+        var ck_best: i64 = -1
+        var ck_i: i64 = 0
+        while ck_i < 5:
+            val c0 = gpu_perf_now_us()
+            val ck = engine2d_pixel_checksum(hf.pixels, w.to_i64())
+            val c1 = gpu_perf_now_us() - c0
+            if ck_best < 0 or c1 < ck_best:
+                ck_best = c1
+            if ck != hf.checksum:
+                note = note + " checksum-drift"
+            ck_i = ck_i + 1
+        note = note + " frame_hash=" + _frame_hash(hf.pixels).to_string() + " checksum=" + hf.checksum.to_string() + " checksum_us=" + ck_best.to_string()
+        _release(hf.pixels, false)
         note = note + " device_frames=" + device_frames.to_string() + "/" + frames.to_string()
         resolved = if device_frames == frames: _rendered_on(lane, "device_readback") else: (if device_frames == 0: "software" else: "mixed")
     val frame_kb = (w.to_i64() * h.to_i64() * 8) / 1024

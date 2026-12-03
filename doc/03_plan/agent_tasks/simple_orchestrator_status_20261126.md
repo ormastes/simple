@@ -260,6 +260,7 @@ started. Evidence logs are in `/home/yoon/dev/orch-p3a-evidence-20261130/`
 | Rootless Podman | `podman info`; `podman run --rm docker.io/library/busybox:latest echo hi-from-busybox` | **PASS**: rc=0, `rootless: true`, cgroup v2 with the systemd manager, runc, and busybox printed `hi-from-busybox`. | `podman-info.txt`, `podman-smoke.txt` |
 | CI runner `native-container` Job through rootless Podman (2026-12-01) | `bin/simple test test/02_integration/app/ci/pipeline_runner_spec.spl` (Rust seed interpreter, diagnostic) | **PASS 8/8** after two probe false negatives were fixed (runner `unshare`/`newuidmap --version`, provider leaf `cgroup.subtree_control`). The busybox digest Job prints the run nonce, `/run/.containerenv`, a read-only rootfs and cgroup `memory.max=67108864 cpu.max=50000 100000`, then is destroyed with no container left. The seed binary also ran from a local `debian` image via the runner (`hello-from-simple-in-podman`). Restart/recover live proof landed in Slice 2d (next row). | `.spipe/simple_orchestrator/state.md` § Slice 2c |
 | Provider restart/recover and churn on rootless Podman, TODO row 194 (2026-12-01) | `bin/simple test test/02_integration/lib/container/oci_restart_recover_live_spec.spl` (Rust seed interpreter, diagnostic; `SIMPLEORCH_CHURN_N=60` for churn) | **PASS 4/4**. Of 2/4 first-run reds, only one was a product defect; the other was the spec's own expectations. A SIGKILLed child runner's container is recovered `running` by a new provider: identity matches the engine label lookup, the nonce is in its logs, a foreign generation is refused, and it is then stopped and destroyed. The tombstone is honoured with no recreate. An out-of-band `podman kill` is reconciled as `exited` with exit 137. Live defect fixed: Podman 4.9.3 `inspect` says `no such object`, so an absent journaled create was misreported as `native-recover-inspect-failed`; the same attempt now retries and runs. Churn n=60: p50 1148 ms, p95 1395 ms, RSS 249420 to 247388 KiB, 0 leftovers. Open: a self-hosted re-run, runner-level resume in `pipeline_runner.spl`, and the 10k scripted churn collector. | `.spipe/simple_orchestrator/state.md` § Slice 2d |
+| Re-verification of TODO rows 193/194/195 on `release/1.0.0` `322990d3257` (2026-12-03) | Rust seed (diagnostic, sha256 `35d215c03762…ff80`), one spec at a time under `systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=0`, `--no-session-daemon`, `podman events` captured per run | **PASS on the seed.** `pipeline_runner_spec` 8/8, with the native-container Job creating, starting and removing `simpleorch-run-run-ctr-…-boxed-1`. `oci_runtime_v1_spec` 27/27. `oci_restart_recover_live_spec` 4/4 with no `pending`: 14 engine creates, 14 removes, 0 containers left. Churn n=10: p50 2017 ms, p95 2714 ms, flat RSS. Max RSS was 312–330 MB per spec. Host userns is not a blocker: rootless Podman 4.9.3 works with `apparmor_restrict_unprivileged_userns=1`. Nothing was pulled; the specs use the local `busybox:1.36` digest. Rows 193 and 195 stay closed. Row 194 stays BLOCKED on the self-hosted re-run, because P4 `final6` stops with `indexing requires an array` (see § P4 final6 above). Runner-level resume and the 10k churn collector are also still open. | `doc/08_tracking/todo/simple_orchestrator_native_container_lane_blocked_2026-09-07.md` § 2026-12-03 |
 | Workspace start → exec → stop → destroy through the orchestrator client | `caret-client <rt> launch … --container busybox:1.36 --workspace <dir>`, then `close` and `cleanup` | **NOT RUN**: no native peer exists. `caret-client launch` takes `--container` (`caret_session_service_v1.spl:47-72`, the rootless cs container lifecycle, store root overridable through `SIMPLE_CONTAINER_SESSION_ROOT`), so this needs a linked peer, not root. | — |
 | Shared-API Linux Podman fresh route | `podman_shared_api_live_spec.spl` | **BLOCKED.** It opens the root-owned `/etc/simple/container` (`linux_machine_policy_owner_v1.spl:443-449`, no caller override), and that path is absent on this host, as is `/var/lib/simple/container`. Missing prerequisite: a root-installed machine policy plus a fresh-owner launch template. | — |
 | Peer build, plain + `SIMPLE_BOOTSTRAP=1` (no namespace, `MemorySwapMax=0`) | `SIMPLE_BOOTSTRAP=1 P3A native-build src/app/orchestrator/main.spl --threads 4` | **OOM-killed** at 16.0 G (0 swap) after 2 min, in `phase=source_closure`. There was no SCV-E failure on this route. | `build-bootstrap1.log` |
@@ -523,7 +524,8 @@ was not changed). The guest logged no OOM kills.
      `BLOCKED: dedicated Linux provision-to-startup fixture is unset`.
      `simple run` exits 6 for a BLOCKED spec.
    - The MainPID assertion itself has not executed yet. It sits behind
-     `binding.sdn` (todo 484), and the seed `gettid` gap is on the same path.
+     `binding.sdn` (todo 484). The seed main-thread defect on the same path is fixed
+     (see the table note below).
    - Related guest-assumption fix: the generator now writes `engine-policy.sdn`
      into `$F/input`, so `provisionInputDir` is written only when
      `input/binding.sdn` exists. Otherwise the spec would have reported
@@ -539,9 +541,35 @@ default cover check stays on, and no `ORCH_SCV_PRESEED` was set.
 | `podman_shared_api_live_spec` | BLOCKED: 6 blocked |
 | `linux_agent_attachment_v6_spec` | BLOCKED |
 | `caret_configured_ssh_gateway_spec` | BLOCKED |
-| `linux_service_native_identity_v3_spec` | FAIL: 3 failed with `real installed epoch unavailable:linux-machine-policy-main-thread-required`, which is newly visible. The machine-policy opener needs the main thread, and the seed runs the spec in a runner child. Not fixed here. |
+| `linux_service_native_identity_v3_spec` | FAIL: 3 failed with `real installed epoch unavailable:linux-machine-policy-main-thread-required`. Cause: the Rust seed ran every program on a 64 MB helper thread (`simple-main`), so `gettid() != getpid()` in `run` and in each `simple test` child alike; a runner child is its own thread-group leader. The library check is correct. Fixed in the seed `main()` (raise soft `RLIMIT_STACK`, re-exec once, pid kept). Host repro on the guest seed: probe `tid != pid`, origin refused under `run` and `test`; patched seed `277ed6eef050`: `tid == pid`, origin `ok` under both. The spec on the host then stops at the next real gate, `linux-machine-policy-required-installation-or-proc-entry-missing` (no installed machine policy). Guest re-run NOT_RUN. Record: `doc/08_tracking/bug/seed_interpreter_off_main_thread_2026-12-03.md`. |
 
 Evidence: `/home/yoon/dev/orch-guest-evidence-20261203/` (`run1*`, `run2*`).
+
+**Todo 484 producers (2026-12-03, host seed only, guest NOT_RUN).**
+
+- `encode_host_config_v1` (`src/lib/common/contracts/orchestration/host_config_v1.spl`) is the strict
+  decoder's exact inverse. It emits CPU in millicores, memory in bytes, keys in canonical order and
+  one trailing newline. It refuses any value that does not decode back to the same bytes. Red: the
+  spec failed with `encode_host_config_v1 not found`. Green: `host_config_encode_v1_spec` 4/4.
+- The generator writes `input/host-config.sdn` with the values `host_linux_service_static_check_v4`
+  compares. It then measures the installed supervisor cgroup
+  (`test/fixtures/orchestrator/enrolled_host_template_measure_v1.spl`): statx device (glibc makedev)
+  and inode, plus `cpu.max` / `memory.max`, read the way the Host reads them at bind. From that it
+  writes `broker-policy.sdn` and both helper templates.
+  - The policy digest is the machine-policy digest.
+  - Program and executable digests are the installed provider and broker.
+  - The generation is 1, the first epoch slot of a fresh Host process.
+  - A missing cgroup or a wrong reserve prints `FIXTURE BLOCKED helper-templates: <reason>`.
+- Partition cgroup fix: the Host opens `/sys/fs/cgroup` + `partitionCgroup`, so the default and the
+  guest wrapper now pass `/system.slice`, not `/sys/fs/cgroup/system.slice`.
+- `enrolled_host_signed_fixture_spec` on the seed: 14 executed, 11 passed, 3 blocked (was 9 / 5).
+  The host generator run prints `FIXTURE OK host-config` and then
+  `FIXTURE BLOCKED helper-templates: fixture-broker-cgroup-absent:...` because no Host unit runs on
+  the host.
+- Still open:
+  - In the guest, `binding.sdn` is written only once the Host supervisor cgroup exists when the
+    generator runs.
+  - `enrolled_fixture_engine_identity_v1` is not yet compared against the live podman observer.
 
 ## On the release branch
 

@@ -33,10 +33,18 @@ use os.drivers.virtio.virtio_input_ops.{
     REL_Y,
     REL_WHEEL
 }
-use os.drivers.framebuffer.fb_driver.{FramebufferDriver}
+use os.drivers.framebuffer.fb_driver.{FramebufferDriver, FbColor}
 use os.compositor.arm64_virtio_input_backend.{Arm64VirtioInputBackend}
 use os.compositor.compositor.{Compositor}
+use os.compositor.cursor.{CursorShape, CURSOR_WIDTH, CURSOR_HEIGHT, cursor_bitmap}
 use os.compositor.compositor_engine2d.{Engine2dCompositorBackend}
+use os.desktop.shell_types.{APP_ID_SHELL, APP_ID_EDITOR, APP_ID_CALCULATOR, APP_ID_FILE_MANAGER}
+
+extern fn rt_gui_set_fb(addr: u64, width: u64)
+extern fn rt_gui_set_fb_size(addr: u64, width: u64, height: u64)
+extern fn rt_arm64_cpu_yield() -> i64
+extern fn rt_arm64_heap_used_bytes() -> i64
+extern fn rt_arm64_heap_alloc_count() -> i64
 use os.compositor.engine2d_baremetal_core.{
     baremetal_simd_fill_enabled,
     baremetal_simd_fill_hits,
@@ -86,6 +94,50 @@ fn arm64_wm_action_from_virtio_key(event: KeyEvent) -> WmAction:
                 Key.R: WmAction.Restore
                 Key.T: WmAction.ToggleTheme
                 _: WmAction.None
+
+fn _arm64_cursor_restore(fb: FramebufferDriver, saved_x: i32, saved_y: i32, saved: [u32], valid: bool):
+    if not valid or saved.len() < (CURSOR_WIDTH * CURSOR_HEIGHT).to_i64():
+        return
+    var row: i32 = 0
+    while row < CURSOR_HEIGHT:
+        val py = saved_y + row
+        if py >= 0 and py < fb.height.to_i32():
+            var col: i32 = 0
+            while col < CURSOR_WIDTH:
+                val px = saved_x + col
+                if px >= 0 and px < fb.width.to_i32():
+                    val argb = saved[(row * CURSOR_WIDTH + col).to_i64()]
+                    fb.framebuffer_put_pixel_argb(px.to_u32(), py.to_u32(), argb)
+                col = col + 1
+        row = row + 1
+
+fn _arm64_cursor_save_and_draw(fb: FramebufferDriver, cx: i32, cy: i32, saved: [u32]):
+    val pixels = cursor_bitmap(CursorShape.Arrow)
+    var row: i32 = 0
+    while row < CURSOR_HEIGHT:
+        val py = cy + row
+        var col: i32 = 0
+        while col < CURSOR_WIDTH:
+            val px = cx + col
+            val idx = (row * CURSOR_WIDTH + col).to_i64()
+            if px >= 0 and px < fb.width.to_i32() and py >= 0 and py < fb.height.to_i32():
+                if idx < saved.len():
+                    saved[idx] = fb.read_pixel(px.to_u32(), py.to_u32())
+                if idx < pixels.len():
+                    val argb = pixels[idx]
+                    if argb != 0u32:
+                        fb.framebuffer_put_pixel_argb(px.to_u32(), py.to_u32(), argb)
+            col = col + 1
+        row = row + 1
+
+fn _arm64_focused_is_text_tool(compositor: Compositor) -> bool:
+    val idx = compositor.focused_idx
+    if idx < 0 or idx >= compositor.surfaces.len():
+        return false
+    val app_id = compositor.surfaces[idx].app_id
+    (app_id == "terminal" or app_id == APP_ID_SHELL or
+     app_id == "editor" or app_id == APP_ID_EDITOR or
+     app_id == "calculator" or app_id == APP_ID_CALCULATOR)
 
 fn arm64_emit_ramfb_visual_commit(
     input_sequence: i64,
@@ -148,6 +200,7 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
         ramfb_scratch
     ):
         uart_writeln("[desktop-gui-arm64] ramfb unavailable; rendering remains local")
+    rt_gui_set_fb_size(framebuffer_address.to_u64(), screen_width.to_u64(), screen_height.to_u64())
 
     var framebuffer = FramebufferDriver.from_scanout_raw(
         framebuffer_address.to_u64(),
@@ -181,9 +234,11 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
         uart_writeln("[desktop-gui-arm64] font unavailable fallback=bitmap")
     var engine = create_fb_engine_sized(framebuffer, screen_width, screen_height)
     val compositor_backend = Engine2dCompositorBackend.create(engine)
-    var input_backend = Arm64VirtioInputBackend.create(
+    var input_backend = Arm64VirtioInputBackend.create_with_poller(
         screen_width.to_i64(),
-        screen_height.to_i64()
+        screen_height.to_i64(),
+        arm64_virtio_input_poll,
+        false
     )
     # The C MMIO owner has already discovered both producer devices before
     # this backend is handed to the canonical compositor ingress.  A failed
@@ -192,22 +247,22 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
     val virtio_input_enabled = input_backend.admit_producer(virtio_input_mask)
     var compositor = Compositor.with_backends(
         compositor_backend,
-        nil,
+        input_backend,
         screen_width,
         screen_height
     )
 
     val terminal_id = compositor.compositor_materialize_process_surface_scalar(
-        "Terminal", 60, 60, 420, 260, 0, "terminal",
-        "<pre>simple$ uname -m\naarch64\nsimple$ simple check\nAll checks passed\nsimple$</pre>"
+        "Terminal", 60, 60, 420, 260, 0, APP_ID_SHELL,
+        "<pre>SimpleOS Terminal v0.1 — type 'help' for commands\nsimple$ uname -m\naarch64\nsimple$ _</pre>"
     )
     val editor_id = compositor.compositor_materialize_process_surface_scalar(
-        "Editor", 300, 160, 480, 300, 0, "editor",
-        "<pre>fn main():\n    val x = 42\n    print x\n\n# Comment\nfn square(n):\n    n * n</pre>"
+        "Editor", 300, 160, 480, 300, 0, APP_ID_EDITOR,
+        "<pre>1: fn main():\n2:     val x = 42\n3:     print x\n4: \n5: # SimpleOS Editor\n-- Untitled (Ready) --</pre>"
     )
     val finder_id = compositor.compositor_materialize_process_surface_scalar(
-        "Finder", 540, 300, 360, 240, 0, "finder",
-        "<h2>Favorites</h2><p>Desktop</p><p>Documents</p><p>Downloads</p><h3>Project</h3><p>Photos</p>"
+        "Finder", 540, 300, 360, 240, 0, APP_ID_FILE_MANAGER,
+        "<h2>Files: /</h2><p>Ready</p><p>Desktop | Documents | Downloads | THEME.CSS</p>"
     )
     if terminal_id <= 0 or editor_id <= 0 or finder_id <= 0:
         uart_writeln("[desktop-gui-arm64] fatal reason=surface-materialization")
@@ -231,11 +286,14 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
             backend_required
         )
 
+    val first_frame_start_us = boot_monotonic_now_us()
     val first_revision = shell.render_baremetal_first_frame(wm_frame_executor)
+    val first_frame_us = boot_monotonic_now_us() - first_frame_start_us
     if first_revision <= 0:
         uart_writeln("[desktop-gui-arm64] fatal reason=first-frame")
         return
     var ramfb_frame_id: i64 = 1
+    uart_writeln("[wm-perf] frame_id={ramfb_frame_id} frame_us={first_frame_us} heap_bytes={rt_arm64_heap_used_bytes()} allocs={rt_arm64_heap_alloc_count()} path={wm_frame_executor.last_present_path}")
     val first_frame_checksum = arm64_emit_ramfb_visual_commit(
         0,
         framebuffer_address.to_u64(),
@@ -262,11 +320,14 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
         showcase_compositor.resize_window(
             editor_id.to_u64(), showcase_width, showcase_height)
         shell.compositor = showcase_compositor
+        val showcase_start_us = boot_monotonic_now_us()
         val showcase_revision = shell.render_baremetal_frame(wm_frame_executor)
+        val showcase_frame_us = boot_monotonic_now_us() - showcase_start_us
         if showcase_revision <= 0:
             uart_writeln("[desktop-gui-arm64] fatal reason=showcase-animation-render tick={showcase_tick}")
             return
         ramfb_frame_id = ramfb_frame_id + 1
+        uart_writeln("[wm-perf] frame_id={ramfb_frame_id} frame_us={showcase_frame_us} heap_bytes={rt_arm64_heap_used_bytes()} allocs={rt_arm64_heap_alloc_count()} path={wm_frame_executor.last_present_path}")
         val showcase_checksum = arm64_emit_ramfb_visual_commit(
             0,
             framebuffer_address.to_u64(),
@@ -331,7 +392,34 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
     var observed_pointer_sequence: i64 = 0
     var showcase_animation_tick: i64 = 0
     var showcase_animation_next_us = boot_monotonic_now_us() + 16667
+    var cursor_saved_patch: [u32] = [0u32; CURSOR_WIDTH * CURSOR_HEIGHT]
+    var cursor_saved_valid = false
+    var cursor_saved_x: i32 = 0
+    var cursor_saved_y: i32 = 0
+    _arm64_cursor_save_and_draw(framebuffer, shell.compositor.cursor.x, shell.compositor.cursor.y, cursor_saved_patch)
+    cursor_saved_x = shell.compositor.cursor.x
+    cursor_saved_y = shell.compositor.cursor.y
+    cursor_saved_valid = true
     while running:
+        val polled_event = if virtio_input_enabled:
+            input_backend.poll_host_event()
+        else:
+            nil
+        val uart_ready = if polled_event == nil and not virtio_input_enabled:
+            uart_data_ready() == 1
+        else:
+            false
+        val anim_due = (
+            backend_required and
+            preferred_backend_code == SIMPLEOS_HOST_GPU_BACKEND_VULKAN and
+            showcase_animation_tick < 20 and
+            polled_event == nil and
+            boot_monotonic_now_us() >= showcase_animation_next_us
+        )
+        if polled_event == nil and not uart_ready and not anim_due:
+            val _y = rt_arm64_cpu_yield()
+            continue
+
         var input_compositor = shell.compositor
         var action = WmAction.None
         var changed = false
@@ -349,10 +437,12 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
         var key_ctrl = false
         var key_alt = false
         var key_chord = ""
+        var tool_key_char = ""
         var animation_event_pending = false
 
         if virtio_input_enabled:
-            input_compositor.handle_input()
+            if val ev = polled_event:
+                input_compositor.apply_polled_input_backend_event(ev)
             if input_backend.delivered_key_sequence > observed_key_sequence:
                 observed_key_sequence = input_backend.delivered_key_sequence
                 key_event_pending = true
@@ -395,7 +485,29 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
                     uart_writeln("[backend2d-event-blocker] backend=simpleos-qemu-arm64 event_backend=virtio-mmio reason=unexpected-key-order step={backend2d_event_step} value={key_value}")
                     backend2d_event_step = -1
                 if val key_event = input_backend.delivered_key:
-                    action = arm64_wm_action_from_virtio_key(key_event)
+                    val text_tool_focused = _arm64_focused_is_text_tool(input_compositor)
+                    if key_value != 0u32 and key_code == 87u16:
+                        # F11 fullscreen toggle on focused window
+                        val fidx = input_compositor.focused_idx
+                        if fidx >= 0 and fidx < input_compositor.surfaces.len():
+                            val fwid = input_compositor.surfaces[fidx].id.to_u64()
+                            if input_compositor.surfaces[fidx].maximized:
+                                input_compositor.restore_window(fwid)
+                            else:
+                                input_compositor.maximize_window(fwid)
+                            changed = true
+                    elif key_value != 0u32 and key_alt and key_code == 62u16:
+                        # Alt+F4 close focused window
+                        action = WmAction.Close
+                    elif text_tool_focused and not key_alt and not key_ctrl:
+                        match key_event:
+                            case KeyEvent.Press(pressed_key):
+                                if val Some(ch) = input_backend.key_to_char(pressed_key):
+                                    tool_key_char = ch
+                            case KeyEvent.Release(_k):
+                                pass
+                    else:
+                        action = arm64_wm_action_from_virtio_key(key_event)
             if input_backend.delivered_mouse_sequence > observed_pointer_sequence:
                 observed_pointer_sequence = input_backend.delivered_mouse_sequence
                 pointer_event_pending = input_compositor.pending_wm_pointer_valid
@@ -489,6 +601,9 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
             if pointer_event_pending or key_event_pending:
                 event_count = event_count + 1
             shell.compositor = input_compositor
+            if tool_key_char != "":
+                if shell.handle_focused_tool_key(tool_key_char):
+                    changed = true
             if pointer_event_pending:
                 uart_writeln("[wm-pointer-poll] source=poll input_seq={pointer_sequence} x={pointer_x} y={pointer_y} button_code={pointer_button_code} kind_code={pointer_kind_code}")
                 shell.handle_pending_wm_pointer_step()
@@ -511,22 +626,56 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
                 uart_writeln("[desktop-gui-arm64] fatal reason=multi-input-frame-attribution")
                 running = false
             else:
-                rendered_revision = shell.render_baremetal_frame(wm_frame_executor)
-            if rendered_revision > 0:
-                ramfb_frame_id = ramfb_frame_id + 1
-                val frame_input_sequence = if key_event_pending:
-                    key_sequence
-                else:
-                    pointer_sequence
-                val frame_checksum = arm64_emit_ramfb_visual_commit(
-                    frame_input_sequence,
-                    framebuffer_address.to_u64(),
-                    rendered_revision,
-                    ramfb_frame_id
+                val cur_scene_rev = shell.runtime_scene_revision()
+                val cur_taskbar_rev = shell.runtime_taskbar_revision()
+                val scene_dirty = (
+                    changed or
+                    cur_scene_rev != shell.last_rendered_scene_revision or
+                    cur_taskbar_rev != shell.last_rendered_taskbar_revision
                 )
-                if frame_checksum <= 0:
-                    uart_writeln("[desktop-gui-arm64] fatal reason=changed-frame-ramfb-receipt")
-                    running = false
+                val cursor_only_hover = (
+                    pointer_event_pending and
+                    pointer_kind_code != 1 and
+                    not scene_dirty and
+                    not key_event_pending
+                )
+                val frame_start_us = boot_monotonic_now_us()
+                if cursor_only_hover:
+                    _arm64_cursor_restore(framebuffer, cursor_saved_x, cursor_saved_y, cursor_saved_patch, cursor_saved_valid)
+                    _arm64_cursor_save_and_draw(framebuffer, shell.compositor.cursor.x, shell.compositor.cursor.y, cursor_saved_patch)
+                    cursor_saved_x = shell.compositor.cursor.x
+                    cursor_saved_y = shell.compositor.cursor.y
+                    cursor_saved_valid = true
+                    rendered_revision = cur_scene_rev
+                elif scene_dirty or pointer_kind_code == 1 or key_event_pending:
+                    _arm64_cursor_restore(framebuffer, cursor_saved_x, cursor_saved_y, cursor_saved_patch, cursor_saved_valid)
+                    cursor_saved_valid = false
+                    rendered_revision = shell.render_baremetal_frame(wm_frame_executor)
+                    if rendered_revision > 0:
+                        _arm64_cursor_save_and_draw(framebuffer, shell.compositor.cursor.x, shell.compositor.cursor.y, cursor_saved_patch)
+                        cursor_saved_x = shell.compositor.cursor.x
+                        cursor_saved_y = shell.compositor.cursor.y
+                        cursor_saved_valid = true
+                else:
+                    rendered_revision = cur_scene_rev
+                val frame_elapsed_us = boot_monotonic_now_us() - frame_start_us
+                val frame_path = if cursor_only_hover: "cursor-only-12x19" else: wm_frame_executor.last_present_path
+                if rendered_revision > 0:
+                    ramfb_frame_id = ramfb_frame_id + 1
+                    uart_writeln("[wm-perf] frame_id={ramfb_frame_id} frame_us={frame_elapsed_us} heap_bytes={rt_arm64_heap_used_bytes()} allocs={rt_arm64_heap_alloc_count()} path={frame_path}")
+                    val frame_input_sequence = if key_event_pending:
+                        key_sequence
+                    else:
+                        pointer_sequence
+                    val frame_checksum = arm64_emit_ramfb_visual_commit(
+                        frame_input_sequence,
+                        framebuffer_address.to_u64(),
+                        rendered_revision,
+                        ramfb_frame_id
+                    )
+                    if frame_checksum <= 0:
+                        uart_writeln("[desktop-gui-arm64] fatal reason=changed-frame-ramfb-receipt")
+                        running = false
             if rendered_revision > 0 and pointer_event_pending:
                 uart_writeln("[wm-pointer-frame] input_seq={pointer_sequence} rendered_revision={rendered_revision} frame_id={ramfb_frame_id}")
             if rendered_revision > 0 and key_event_pending:

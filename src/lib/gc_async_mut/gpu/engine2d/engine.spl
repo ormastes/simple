@@ -176,7 +176,7 @@ pub fn engine2d_env_backend_override() -> text:
     raw.trim()
 
 fn engine2d_env_get(key: text) -> text:
-    env_get(key)
+    env_get(key) ?? ""
 
 fn engine2d_injected_probe_fault(canon: text) -> bool:
     """Fault-injection hook: SIMPLE_2D_PROBE_FAULT names ONE canonical backend
@@ -541,13 +541,15 @@ var _vec_blit_probe_count: i32 = 0
 var _vec_entry_probe_count: i32 = 0
 var _font_batch_receipt_count: i32 = 0
 # Glyph-quad memo (Engine2D._draw_glyph_quad_memo): composited quads keyed by
-# "w:h:atlas_x:atlas_y:color:bg", each slot holding the atlas cells it was
+# an integer mix of (lcd, w, h, atlas_x, atlas_y, color, bg) with the fields
+# themselves kept five words per slot, each slot holding the atlas cells it was
 # made from (the validation) and the composited pixels. Cleared whole when
 # full. Every entry is a pure function of its cells and colors, so the memo is
 # shared by all engines.
 val _GLYPH_QUAD_MEMO_LIMIT: i64 = 512
 val _GLYPH_QUAD_MEMO_MAX_PIXELS: i64 = 65536
-var _glyph_quad_memo_slots: Dict<text, i64> = {}
+var _glyph_quad_memo_slots: Dict<i64, i64> = {}
+var _glyph_quad_memo_fields: [i64] = []
 var _glyph_quad_memo_cells: [[u32]] = []
 var _glyph_quad_memo_pixels: [[u32]] = []
 var _glyph_quad_memo_lcd: [bool] = []
@@ -915,6 +917,40 @@ pub fn engine2d_sfnt_ascender_px(font_size: f64, font_path: text) -> f64:
         return font_size * 0.8
     val slot = _e2d_sfnt_cache[slot_idx]
     (slot.asc as f64) * font_size / (slot.upem as f64)
+
+# reason: low-level SFNT descender metric (positive magnitude) mirrors engine2d_sfnt_ascender_px
+# @allow(primitive_api)
+pub fn engine2d_sfnt_descender_px(font_size: f64, font_path: text) -> f64:
+    val resolved = engine2d_sfnt_resolve_path(font_path)
+    val slot_idx = _e2d_sfnt_load_slot(resolved)
+    if slot_idx < 0:
+        return font_size * 0.2
+    val slot = _e2d_sfnt_cache[slot_idx]
+    val d = if slot.desc < 0: 0 - slot.desc else: slot.desc
+    (d as f64) * font_size / (slot.upem as f64)
+
+# reason: advance width of a run exactly as engine2d_sfnt_rasterize_run lays it out
+# (hmtx advance * size / upem per glyph, no kerning); Canvas measureText uses it.
+# @allow(primitive_api)
+pub fn engine2d_sfnt_text_advance_px(text_val: text, font_size: f64, font_path: text) -> f64:
+    if text_val.len() == 0 or font_size <= 0.0:
+        return 0.0
+    val resolved = engine2d_sfnt_resolve_path(font_path)
+    val slot_idx = _e2d_sfnt_load_slot(resolved)
+    if slot_idx < 0:
+        return 0.0
+    val slot = _e2d_sfnt_cache[slot_idx]
+    val cps = text_codepoints(text_val)
+    if cps.len() == 0:
+        return 0.0
+    var gids: [i64] = [0i64; cps.len()]
+    sfnt_glyf_cmap_ids_into(slot.font, cps, gids)
+    var total: i64 = 0
+    var i = 0
+    while i < gids.len():
+        total = total + _e2d_sfnt_glyph_advance_fu(slot, gids[i])
+        i = i + 1
+    (total as f64) * font_size / (slot.upem as f64)
 
 fn _e2d_sfnt_glyph_advance_fu(slot: _E2dSfntSlot, gid: i64) -> i64:
     if slot.hmtx_off < 0 or slot.num_hm <= 0:
@@ -3475,11 +3511,22 @@ class Engine2D with DrawIrRenderTarget:
         while row < h:
             cells.write_span(atlas, row * w, (ay + row) * aw + ax, w)
             row = row + 1
-        val key = "{lcd}:{w}:{h}:{ax}:{ay}:{quad.color}:{bg}"
+        # Integer key: an interpolated text of these seven fields cost 2.9 us
+        # per glyph under the seed JIT, more than the rest of a memo hit. The
+        # mix only finds the slot (no product overflows: w, h <= 65536, the
+        # rest are below 2^32); the slot's own fields are compared exactly, so
+        # two field sets with one mix can never serve each other's pixels.
+        val f_geom = (w * 131072 + h) * 2 + (if lcd: 1 else: 0)
+        val f_color = quad.color as i64
+        val f_bg = bg as i64
+        val key = (f_geom * 1000003) ^ (ax * 268435399) ^ (ay * 16777213) ^ (f_color * 524287) ^ (f_bg * 134217689)
         var composed: [u32] = []
         var kind_lcd = false
         if val Some(slot) = _glyph_quad_memo_slots.get(key):
-            if _glyph_quad_memo_cells[slot] == cells:
+            val f = slot * 5
+            if (_glyph_quad_memo_fields[f] == f_geom and _glyph_quad_memo_fields[f + 1] == ax and
+                    _glyph_quad_memo_fields[f + 2] == ay and _glyph_quad_memo_fields[f + 3] == f_color and
+                    _glyph_quad_memo_fields[f + 4] == f_bg and _glyph_quad_memo_cells[slot] == cells):
                 composed = _glyph_quad_memo_pixels[slot]
                 kind_lcd = _glyph_quad_memo_lcd[slot]
         if composed.len() != n:
@@ -3492,10 +3539,12 @@ class Engine2D with DrawIrRenderTarget:
                 composed = _engine2d_glyph_quad_over(cells, quad.color, bg)
             if _glyph_quad_memo_cells.len() >= _GLYPH_QUAD_MEMO_LIMIT:
                 _glyph_quad_memo_slots = {}
+                _glyph_quad_memo_fields = []
                 _glyph_quad_memo_cells = []
                 _glyph_quad_memo_pixels = []
                 _glyph_quad_memo_lcd = []
             _glyph_quad_memo_slots[key] = _glyph_quad_memo_cells.len()
+            _glyph_quad_memo_fields = _glyph_quad_memo_fields.push(f_geom).push(ax).push(ay).push(f_color).push(f_bg)
             _glyph_quad_memo_cells = _glyph_quad_memo_cells.push(cells)
             cells_kept = true
             _glyph_quad_memo_pixels = _glyph_quad_memo_pixels.push(composed)

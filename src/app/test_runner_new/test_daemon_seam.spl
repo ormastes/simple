@@ -1,0 +1,399 @@
+# Lightweight daemon, session-classification, QEMU-lane, and verdict seam
+# for test_runner_main.
+#
+# Keeps app.test_daemon.*, std.daemon_sdk.*, std.test_runner.test_classification,
+# and std.test_runner.qemu_test_runner out of the core CLI / test_runner_main
+# static closure while preserving full behavior via child lanes when needed.
+
+use std.common.convert.{try_parse_int}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, file_atomic_write, file_remove}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.io_runtime.{getpid}
+use std.test_runner.test_runner_types.{TestFileResult, TestOptions, TEST_OUTPUT_CAPTURE_BYTES}
+use std.nogc_sync_mut.test_runner.test_executor_parsing.{find_simple_binary}
+
+# reason: slim-core seam mirroring app.test_daemon.types response constants
+@allow(primitive_api)
+pub val TRESP_COMPLETED: i64 = 2
+# reason: slim-core seam mirroring app.test_daemon.types response constants
+@allow(primitive_api)
+pub val TRESP_FAILED: i64 = 3
+# reason: slim-core seam mirroring app.test_daemon.types response constants
+@allow(primitive_api)
+pub val TRESP_CACHED: i64 = 6
+
+val TEST_DAEMON_LANE_ENTRY: text = "src/app/test_runner_new/test_daemon_lane_main.spl"
+val TEST_QEMU_LANE_ENTRY: text = "src/app/test_runner_new/test_qemu_lane_main.spl"
+var _seam_seq_v1: i64 = 0
+
+# reason: slim-core seam mirroring app.test_daemon.types.TestDaemonConfig
+@allow(primitive_api)
+pub struct TestDaemonConfig:
+    lock_path: text
+    qemu_session_timeout_ms: i64
+    max_qemu_sessions: i64
+    session_share: bool
+    session_daemon: bool
+    session_idle_timeout_ms: i64
+    session_startup_timeout_ms: i64
+
+pub fn test_daemon_config_default() -> TestDaemonConfig:
+    TestDaemonConfig(
+        lock_path: ".build/test_daemon/test_daemon.lock",
+        qemu_session_timeout_ms: 300000,
+        max_qemu_sessions: 4,
+        session_share: false,
+        session_daemon: false,
+        session_idle_timeout_ms: 300000,
+        session_startup_timeout_ms: 60000
+    )
+
+# reason: slim-core seam mirroring app.test_daemon.types.TestResult
+@allow(primitive_api)
+pub struct TestResult:
+    test_path: text
+    status: i64
+    passed: i64
+    failed: i64
+    skipped: i64
+    duration_ms: i64
+    output: text
+    cached: bool
+
+# reason: slim-core seam mirroring app.test_daemon.session_types.TestSessionMeta
+@allow(primitive_api)
+pub struct TestSessionMeta:
+    file_path: text
+    session_kind: text
+    target: text
+    reuse_mode: text
+    reset_policy: text
+
+pub struct TestSessionSchedule:
+    file_paths: [text]
+    summary_text: text
+
+fn _daemon_config_args(config: TestDaemonConfig) -> [text]:
+    [
+        "--max-qemu-sessions={config.max_qemu_sessions}",
+        "--session-idle-timeout-ms={config.session_idle_timeout_ms}",
+        "--session-startup-timeout-ms={config.session_startup_timeout_ms}",
+        if config.session_share: "--session-share=true" else: "--session-share=false",
+        if config.session_daemon: "--session-daemon=true" else: "--session-daemon=false"
+    ]
+
+# reason: slim-core seam mirroring app.test_daemon.client.test_daemon_ensure_responsive
+@allow(primitive_api)
+pub fn test_daemon_ensure_responsive(config: TestDaemonConfig) -> bool:
+    if not file_exists(config.lock_path):
+        return false
+    var child_args: [text] = ["run", TEST_DAEMON_LANE_ENTRY, "ensure-responsive"]
+    for a in _daemon_config_args(config):
+        child_args.push(a)
+    val (_stdout, _stderr, code) = process_run_bounded(find_simple_binary(), child_args, 10000, TEST_OUTPUT_CAPTURE_BYTES)
+    code == 0
+
+fn _parse_daemon_result_file(path: text, raw: text) -> TestResult:
+    val lines = raw.split("\n")
+    if lines.len() < 7:
+        return TestResult(test_path: path, status: -1, passed: 0, failed: 1, skipped: 0, duration_ms: 0, output: "test daemon lane returned malformed result", cached: false)
+    val status = try_parse_int(lines[0].trim()) ?? -1
+    val passed = try_parse_int(lines[1].trim()) ?? 0
+    val failed = try_parse_int(lines[2].trim()) ?? 0
+    val skipped = try_parse_int(lines[3].trim()) ?? 0
+    val duration_ms = try_parse_int(lines[4].trim()) ?? 0
+    val cached = lines[5].trim() == "true"
+    val msg_count = try_parse_int(lines[6].trim()) ?? 0
+    var msg_lines: [text] = []
+    var idx = 7
+    var i = 0
+    while i < msg_count and idx < lines.len():
+        msg_lines.push(lines[idx])
+        idx = idx + 1
+        i = i + 1
+    TestResult(
+        test_path: path,
+        status: status,
+        passed: passed,
+        failed: failed,
+        skipped: skipped,
+        duration_ms: duration_ms,
+        output: msg_lines.join("\n"),
+        cached: cached
+    )
+
+# reason: slim-core seam mirroring app.test_daemon.client.test_submit_and_wait
+@allow(primitive_api)
+pub fn test_submit_and_wait(path: text, config: TestDaemonConfig, clean: bool, timeout_ms: i64) -> TestResult:
+    if not file_exists(config.lock_path):
+        return TestResult(test_path: path, status: -1, passed: 0, failed: 1, skipped: 0, duration_ms: 0, output: "test daemon unavailable", cached: false)
+    dir_create_all("build/test_runner")
+    _seam_seq_v1 = _seam_seq_v1 + 1
+    val out_path = "build/test_runner/daemon_resp_{getpid()}_{time_now_unix_micros()}_{_seam_seq_v1}.txt"
+    val clean_str = if clean: "true" else: "false"
+    var child_args: [text] = [
+        "run", TEST_DAEMON_LANE_ENTRY, "submit",
+        "--path={path}",
+        "--clean={clean_str}",
+        "--timeout-ms={timeout_ms}",
+        "--output={out_path}"
+    ]
+    for a in _daemon_config_args(config):
+        child_args.push(a)
+    val wait_ms = if timeout_ms > 0: timeout_ms + 35000 else: 60000
+    val (_stdout, _stderr, code) = process_run_bounded(find_simple_binary(), child_args, wait_ms, TEST_OUTPUT_CAPTURE_BYTES)
+    val raw = file_read(out_path) ?? ""
+    file_remove(out_path)
+    if code != 0 or raw == "":
+        return TestResult(test_path: path, status: -1, passed: 0, failed: 1, skipped: 0, duration_ms: 0, output: "test daemon lane failed (exit {code})", cached: false)
+    _parse_daemon_result_file(path, raw)
+
+pub fn test_submit_native_and_wait(path: text, config: TestDaemonConfig, options: TestOptions) -> TestResult:
+    if not file_exists(config.lock_path):
+        return TestResult(test_path: path, status: -1, passed: 0, failed: 1, skipped: 0, duration_ms: 0, output: "test daemon does not support pinned native execution", cached: false)
+    dir_create_all("build/test_runner")
+    _seam_seq_v1 = _seam_seq_v1 + 1
+    val out_path = "build/test_runner/daemon_native_{getpid()}_{time_now_unix_micros()}_{_seam_seq_v1}.txt"
+    var child_args: [text] = [
+        "run", TEST_DAEMON_LANE_ENTRY, "submit-native",
+        "--path={path}",
+        "--native-backend={options.native_backend}",
+        "--arch={options.arch}",
+        "--compiler={options.compiler}",
+        "--compiler-binary={options.compiler_binary}",
+        "--timeout={options.timeout}",
+        "--output={out_path}"
+    ]
+    for a in _daemon_config_args(config):
+        child_args.push(a)
+    val wait_ms = if options.timeout > 0: options.timeout * 1000 + 35000 else: 60000
+    val (_stdout, _stderr, code) = process_run_bounded(find_simple_binary(), child_args, wait_ms, TEST_OUTPUT_CAPTURE_BYTES)
+    val raw = file_read(out_path) ?? ""
+    file_remove(out_path)
+    if code != 0 or raw == "":
+        return TestResult(test_path: path, status: -1, passed: 0, failed: 1, skipped: 0, duration_ms: 0, output: "test daemon native lane failed (exit {code})", cached: false)
+    _parse_daemon_result_file(path, raw)
+
+pub fn separate_qemu_tests(files: [text]) -> ([text], [text]):
+    var normal: [text] = []
+    var qemu: [text] = []
+    for f in files:
+        if f.contains("/qemu/") or f.contains("/baremetal/"):
+            qemu.push(f)
+        elif f.contains("/system/") and (f.contains("qemu") or f.contains("baremetal")):
+            qemu.push(f)
+        else:
+            normal.push(f)
+    (normal, qemu)
+
+pub fn classify_test_session(file_path: text) -> TestSessionMeta:
+    val content = file_read(file_path) ?? ""
+    var kind = "local"
+    var target = ""
+    var reuse = "fresh_per_test"
+    var reset = "none"
+    if content != "":
+        val lines = content.split("\n")
+        var i = 0
+        while i < lines.len() and i < 30:
+            val line = lines[i].trim()
+            if line.starts_with("# @session-kind:"):
+                kind = line.replace("# @session-kind:", "").trim()
+            elif line.starts_with("# @target:"):
+                target = line.replace("# @target:", "").trim()
+            elif line.starts_with("# @reuse:"):
+                reuse = line.replace("# @reuse:", "").trim()
+            elif line.starts_with("# @reset:"):
+                reset = line.replace("# @reset:", "").trim()
+            i = i + 1
+    TestSessionMeta(
+        file_path: file_path,
+        session_kind: kind,
+        target: target,
+        reuse_mode: reuse,
+        reset_policy: reset
+    )
+
+pub fn separate_session_tests(files: [text]) -> ([text], [text]):
+    var regular: [text] = []
+    var session: [text] = []
+    for f in files:
+        val meta = classify_test_session(f)
+        if meta.session_kind != "local" and meta.session_kind != "":
+            session.push(f)
+        else:
+            regular.push(f)
+    (regular, session)
+
+fn _reuse_priority(mode: text) -> i64:
+    if mode == "shared_read_only": return 0
+    if mode == "shared_with_snapshot": return 1
+    if mode == "shared_with_reset": return 2
+    if mode == "exclusive_reused": return 3
+    if mode == "fresh_per_test": return 4
+    5
+
+pub fn schedule_session_tests(metas: [TestSessionMeta]) -> TestSessionSchedule:
+    var ordered: [text] = []
+    var p = 0
+    while p <= 5:
+        for m in metas:
+            if _reuse_priority(m.reuse_mode) == p:
+                ordered.push(m.file_path)
+        p = p + 1
+    TestSessionSchedule(
+        file_paths: ordered,
+        summary_text: "{ordered.len()} session test(s) scheduled"
+    )
+
+pub fn schedule_session_file_paths(schedule: TestSessionSchedule) -> [text]:
+    schedule.file_paths
+
+pub fn schedule_summary(schedule: TestSessionSchedule) -> text:
+    schedule.summary_text
+
+pub fn run_qemu_tests_all(files: [text], options: TestOptions) -> [TestFileResult]:
+    if files.len() == 0:
+        return []
+    dir_create_all("build/test_runner")
+    _seam_seq_v1 = _seam_seq_v1 + 1
+    val tag = "{getpid()}_{time_now_unix_micros()}_{_seam_seq_v1}"
+    val files_path = "build/test_runner/qemu_files_{tag}.txt"
+    val out_path = "build/test_runner/qemu_out_{tag}.txt"
+    if not file_atomic_write(files_path, files.join("\n")):
+        return [TestFileResult(path: files[0], passed: 0, failed: 1, skipped: 0, pending: 0, duration_ms: 0, setup_ms: 0, error: "qemu lane could not write file list", timed_out: false, cached: false)]
+
+    val fmt_str = if options.format != "": options.format else: "text"
+    val child_args: [text] = [
+        "run", TEST_QEMU_LANE_ENTRY,
+        "--files={files_path}",
+        "--output={out_path}",
+        "--timeout={options.timeout}",
+        "--format={fmt_str}",
+        if options.verbose: "--verbose=true" else: "--verbose=false",
+        if options.fail_fast: "--fail-fast=true" else: "--fail-fast=false",
+        if options.safe_mode: "--safe-mode=true" else: "--safe-mode=false",
+        if options.force_rebuild: "--force-rebuild=true" else: "--force-rebuild=false",
+        if options.keep_artifacts: "--keep-artifacts=true" else: "--keep-artifacts=false",
+        if options.gc_log: "--gc-log=true" else: "--gc-log=false",
+        if options.gc_off: "--gc-off=true" else: "--gc-off=false"
+    ]
+    val (stdout, stderr, code) = process_run_bounded(find_simple_binary(), child_args, 1800000, TEST_OUTPUT_CAPTURE_BYTES)
+    if stdout != "":
+        val clean_out = if stdout.ends_with("\n"): stdout[0:stdout.len() - 1] else: stdout
+        print clean_out
+    if stderr != "":
+        val clean_err = if stderr.ends_with("\n"): stderr[0:stderr.len() - 1] else: stderr
+        eprint clean_err
+    val raw = file_read(out_path) ?? ""
+    file_remove(files_path)
+    file_remove(out_path)
+    if code != 0 or raw == "":
+        return [TestFileResult(path: files[0], passed: 0, failed: 1, skipped: 0, pending: 0, duration_ms: 0, setup_ms: 0, error: "qemu lane failed (exit {code})", timed_out: false, cached: false)]
+
+    val lines = raw.split("\n")
+    if lines.len() == 0:
+        return []
+    val count = try_parse_int(lines[0].trim()) ?? 0
+    var results: [TestFileResult] = []
+    var idx = 1
+    var item = 0
+    while item < count and idx + 11 < lines.len():
+        val path = lines[idx]
+        val passed = try_parse_int(lines[idx + 1].trim()) ?? 0
+        val failed = try_parse_int(lines[idx + 2].trim()) ?? 0
+        val skipped = try_parse_int(lines[idx + 3].trim()) ?? 0
+        val pending = try_parse_int(lines[idx + 4].trim()) ?? 0
+        val duration_ms = try_parse_int(lines[idx + 5].trim()) ?? 0
+        val setup_ms = try_parse_int(lines[idx + 6].trim()) ?? 0
+        val timed_out = lines[idx + 7].trim() == "true"
+        val cached = lines[idx + 8].trim() == "true"
+        val mcdc_skip_reason = lines[idx + 9]
+        val degraded_reason = lines[idx + 10]
+        val err_count = try_parse_int(lines[idx + 11].trim()) ?? 0
+        idx = idx + 12
+        var err_lines: [text] = []
+        var j = 0
+        while j < err_count and idx < lines.len():
+            err_lines.push(lines[idx])
+            idx = idx + 1
+            j = j + 1
+        results.push(TestFileResult(
+            path: path,
+            passed: passed,
+            failed: failed,
+            skipped: skipped,
+            pending: pending,
+            duration_ms: duration_ms,
+            setup_ms: setup_ms,
+            error: err_lines.join("\n"),
+            timed_out: timed_out,
+            cached: cached,
+            mcdc_skip_reason: mcdc_skip_reason,
+            degraded_reason: degraded_reason
+        ))
+        item = item + 1
+    results
+
+fn _timeout_verdict_line(path: text, reason: text, budget_ms: i64) -> text:
+    "SPEC FILE VERDICT: {path} declared>=1 executed=1 passed=0 failed=1 dropped=0 timeout=1 reason={reason} budget_ms={budget_ms}"
+
+fn _unrun_verdict_line(path: text, reason: text) -> text:
+    "SPEC FILE VERDICT: {path} outcome=ERROR declared>=1 executed=0 passed=0 failed=1 dropped=1 unrun=1 reason={reason}"
+
+fn _process_failure_verdict_line(path: text, passed: i64, in_development: i64 = 0) -> text:
+    val executed = passed + in_development
+    "SPEC FILE VERDICT: {path} outcome=ERROR declared>={executed} executed={executed} passed={passed} failed=0 in_development={in_development} dropped=0 process_error=1 reason=child-exit-nonzero"
+
+fn _unrun_reason(output: text) -> text:
+    if output.starts_with("COVER ADMISSION FAILED:"):
+        return "cover-admission-failed"
+    if output == "no parseable pass/fail summary in test output; refusing synthetic pass":
+        return "bdd-evidence-unavailable"
+    if output.contains("test-runner: structured BDD evidence unavailable"):
+        return "bdd-evidence-unavailable"
+    if output.contains("--assert-ran: no BDD examples executed"):
+        return "zero-examples"
+    if output.contains("Cannot resolve module:"):
+        return "unresolved-module"
+    if output.contains("compile failed: parse:") or output.contains("error: parse") or output.contains("error: syntax") or output.contains("Unexpected token"):
+        return "parse-error"
+    if output.contains("Cannot resolve") or output.contains("unresolved symbol"):
+        return "unresolved-symbol"
+    return "zero-examples"
+
+fn _is_unrun_failure(output: text) -> bool:
+    if output.starts_with("test-runner: authenticated BDD assertion failure:"):
+        return false
+    val reason = _unrun_reason(output)
+    reason != "zero-examples" or output.contains("--assert-ran: no BDD examples executed")
+
+fn _verdict_outcome_token(executed: i64, failed: i64, blocked: i64 = 0) -> text:
+    if failed > 0:
+        return "ERROR"
+    if blocked > 0:
+        return "BLOCKED"
+    if executed <= 0:
+        return "NOT_RUN"
+    "OK"
+
+fn _ran_verdict_line(path: text, passed: i64, failed: i64, in_development: i64 = 0, degraded: text = "", blocked: i64 = 0) -> text:
+    val executed = passed + failed + in_development + blocked
+    val outcome = _verdict_outcome_token(executed, failed, blocked)
+    val base = "SPEC FILE VERDICT: {path} outcome={outcome} declared>={executed} executed={executed} passed={passed} failed={failed} in_development={in_development} blocked={blocked} dropped=0"
+    if degraded == "": base else: base + " degraded={degraded}"
+
+# reason: slim-core seam mirroring light_protocol.aggregate_spec_file_verdict_line
+@allow(primitive_api)
+pub fn aggregate_spec_file_verdict_line(path: text, passed: i64, failed: i64,
+        in_development: i64, error: text, degraded: text,
+        timed_out: bool, duration_ms: i64, blocked: i64 = 0) -> text:
+    if timed_out:
+        return _timeout_verdict_line(path, "aggregate-lane-timeout", duration_ms)
+    if error.starts_with("test-runner: BDD process failure after authenticated pass"):
+        return _process_failure_verdict_line(path, passed, in_development)
+    if error != "" and _is_unrun_failure(error):
+        return _unrun_verdict_line(path, _unrun_reason(error))
+    _ran_verdict_line(path, passed, failed, in_development, degraded, blocked)

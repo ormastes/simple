@@ -3,9 +3,105 @@ use nogc_sync_mut.ui.session.{UISession}
 use common.ui.builder.{column, row, panel, text_widget, button, label, statusbar, build_tree_with_title}
 
 class TextEditor:
+    lines: [text]
+    cursor_line: i32
+    file_path: text
+    modified: bool
+    status_msg: text
+    undo_lines: [text]
 
     static fn new() -> TextEditor:
-        TextEditor()
+        val initial = [
+            "fn main():",
+            "    val x = 42",
+            "    print x",
+            "",
+            "# SimpleOS Editor"
+        ]
+        TextEditor(
+            lines: initial,
+            cursor_line: 4,
+            file_path: "Untitled",
+            modified: false,
+            status_msg: "Ready",
+            undo_lines: initial
+        )
+
+    me _save_undo():
+        var copy: [text] = []
+        var i: i64 = 0
+        while i < me.lines.len():
+            copy.push(me.lines[i])
+            i = i + 1
+        me.undo_lines = copy
+
+    me handle_key(key: text) -> bool:
+        if key == "":
+            return false
+        if me.lines.len() == 0:
+            me.lines = [""]
+            me.cursor_line = 0
+        if me.cursor_line < 0:
+            me.cursor_line = 0
+        if me.cursor_line as i64 >= me.lines.len():
+            me.cursor_line = (me.lines.len() - 1).to_i32()
+        me._save_undo()
+        if key == "\n" or key == "\r" or key == "enter" or key == "Enter":
+            me.lines.push("")
+            me.cursor_line = (me.lines.len() - 1).to_i32()
+            me.modified = true
+            me.status_msg = "Edited"
+            return true
+        if key == "\b" or key == "backspace" or key == "Backspace":
+            val idx = me.cursor_line as i64
+            val cur = me.lines[idx]
+            if cur.len() > 0:
+                me.lines[idx] = cur.slice(0, cur.len() - 1)
+                me.modified = true
+                return true
+            elif me.lines.len() > 1:
+                me.lines.pop()
+                me.cursor_line = (me.lines.len() - 1).to_i32()
+                me.modified = true
+                return true
+            return false
+        val idx = me.cursor_line as i64
+        me.lines[idx] = "{me.lines[idx]}{key}"
+        me.modified = true
+        me.status_msg = "Edited"
+        true
+
+    me handle_action(action: text) -> bool:
+        if action == "editor.file.new":
+            me._save_undo()
+            me.lines = [""]
+            me.cursor_line = 0
+            me.file_path = "Untitled"
+            me.modified = false
+            me.status_msg = "New buffer"
+            return true
+        if action == "editor.file.save":
+            me.modified = false
+            me.status_msg = "Saved {me.file_path}"
+            return true
+        if action == "editor.edit.undo":
+            if me.undo_lines.len() > 0:
+                me.lines = me.undo_lines
+                me.cursor_line = (me.lines.len() - 1).to_i32()
+                me.status_msg = "Undone"
+                return true
+            return false
+        false
+
+    fn render_html() -> text:
+        var body = ""
+        var i: i64 = 0
+        while i < me.lines.len():
+            val ln = i + 1
+            body = "{body}{ln}: {me.lines[i]}\n"
+            i = i + 1
+        val mod_tag = if me.modified: "*" else: ""
+        "<pre>{body}-- {me.file_path}{mod_tag} ({me.status_msg}) --</pre>"
 
     me build_ui() -> UISession:
         val file_menu = panel("file_menu", "File", [
@@ -33,28 +129,25 @@ class TextEditor:
             edit_menu
         ])
 
-        val line_numbers = panel("line_numbers", "Lines", [
-            text_widget("ln_1", "1"),
-            text_widget("ln_2", "2"),
-            text_widget("ln_3", "3"),
-            text_widget("ln_4", "4"),
-            text_widget("ln_5", "5")
-        ])
-
-        val text_area = panel("text_area", "Content", [
-            text_widget("line1", "# Welcome to Text Editor"),
-            text_widget("line2", ""),
-            text_widget("line3", "Start typing your document here."),
-            text_widget("line4", ""),
-            text_widget("line5", "Use File menu to open or save files.")
-        ])
+        var ln_widgets: [WidgetNode] = []
+        var text_widgets: [WidgetNode] = []
+        var i: i64 = 0
+        while i < me.lines.len():
+            val ln = i + 1
+            ln_widgets.push(text_widget("ln_{ln}", "{ln}"))
+            text_widgets.push(text_widget("line{ln}", me.lines[i]))
+            i = i + 1
+        val line_numbers = panel("line_numbers", "Lines", ln_widgets)
+        val text_area = panel("text_area", "Content", text_widgets)
 
         val editor_body = row("editor_body", [
             line_numbers,
             text_area
         ])
 
-        val status = statusbar("editor_status", "Ln 1, Col 1  |  UTF-8  |  Plain Text", "Untitled")
+        val ln_now = me.cursor_line + 1
+        val mod_tag = if me.modified: " [Modified]" else: ""
+        val status = statusbar("editor_status", "Ln {ln_now}  |  UTF-8  |  {me.status_msg}{mod_tag}", me.file_path)
 
         val root = column("editor_root", [
             menu_bar,

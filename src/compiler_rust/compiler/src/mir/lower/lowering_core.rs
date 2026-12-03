@@ -385,6 +385,9 @@ pub struct MirLowerer<'a> {
     pub(super) fresh_obj_pending: std::collections::HashSet<usize>,
     /// Todo 611: result locals of that factory; their lends are re-checked.
     pub(super) fresh_obj_result_locals: std::collections::HashSet<usize>,
+    /// Todo 611: owned fields the summary promises for the factory being
+    /// lowered; each literal result source must have stored them raw.
+    pub(super) fresh_obj_owned: Vec<super::object_borrow::OwnedField>,
     /// Todo 611: unbound class temporaries of the function being lowered
     /// (`object_borrow::compute_temp_object_releases`; empty unless
     /// `block_array_release`).
@@ -562,6 +565,7 @@ impl<'a> MirLowerer<'a> {
             borrowed_obj_params: std::collections::HashSet::new(),
             fresh_obj_pending: std::collections::HashSet::new(),
             fresh_obj_result_locals: std::collections::HashSet::new(),
+            fresh_obj_owned: Vec::new(),
             temp_object_releases: Default::default(),
             temp_object_regs: HashMap::new(),
             fresh_struct_returns: HashMap::new(),
@@ -641,6 +645,7 @@ impl<'a> MirLowerer<'a> {
             borrowed_obj_params: std::collections::HashSet::new(),
             fresh_obj_pending: std::collections::HashSet::new(),
             fresh_obj_result_locals: std::collections::HashSet::new(),
+            fresh_obj_owned: Vec::new(),
             temp_object_releases: Default::default(),
             temp_object_regs: HashMap::new(),
             fresh_struct_returns: HashMap::new(),
@@ -1258,6 +1263,26 @@ impl<'a> MirLowerer<'a> {
             });
             dest
         })
+    }
+
+    /// Field slots of struct `ty` that `copy_if_value_type` deep-copies into
+    /// a block of their own (the `AggregateCopy::deep_fields` word indices),
+    /// with each field's type.
+    pub(super) fn entry_copy_deep_value_fields(&self, ty: TypeId) -> Vec<(usize, TypeId)> {
+        let Some(registry) = self.type_registry else {
+            return Vec::new();
+        };
+        let Some(name) = registry.get_type_name(ty).map(str::to_owned) else {
+            return Vec::new();
+        };
+        let Some(crate::hir::HirType::Struct { fields, .. }) = registry.get(ty) else {
+            return Vec::new();
+        };
+        let mut path = vec![name];
+        let deep = Self::struct_deep_fields(registry, &self.type_value_kinds, fields, &mut path);
+        deep.iter()
+            .filter_map(|d| fields.get(d.word_index as usize).map(|(_, fty)| (d.word_index as usize, *fty)))
+            .collect()
     }
 
     /// `true` when `copy_if_value_type` copies a value of type `ty`: a
@@ -2940,6 +2965,13 @@ impl<'a> MirLowerer<'a> {
                     },
                 );
                 self.borrow_summary.set_fresh_objects(fresh);
+                // Todo 611: the fields each of those factories fills with
+                // fresh values (freed with a released result).
+                let owned =
+                    super::object_borrow::compute_fresh_owned(&hir.functions, registry, &self.borrow_summary, &|ty| {
+                        self.owned_field_class_ok(registry, ty)
+                    });
+                self.borrow_summary.set_fresh_owned(owned);
             }
         }
 
@@ -2979,9 +3011,19 @@ impl<'a> MirLowerer<'a> {
         };
         self.fresh_inner_fields = {
             let this = &self;
-            super::returned_struct_free::compute_fresh_inner_fields(&hir.functions, &this.fresh_struct_returns, &|ty| {
+            let mut inner = super::returned_struct_free::compute_fresh_inner_fields(&hir.functions, &this.fresh_struct_returns, &|ty| {
                 this.copies_as_value_struct(ty)
-            })
+            }, &|ty| this.entry_copy_deep_value_fields(ty), None);
+            // Wrapped lane: names are disjoint from the plain lane (a function
+            // returns one type), keyed to the payload struct's fields.
+            inner.extend(super::returned_struct_free::compute_fresh_inner_fields(
+                &hir.functions,
+                &this.fresh_wrapped_returns,
+                &|ty| this.copies_as_value_struct(ty),
+                &|ty| this.entry_copy_deep_value_fields(ty),
+                Some(&|ty| this.wrapped_value_struct(ty)),
+            ));
+            inner
         };
 
         let mut dup_def_counters: HashMap<&str, usize> = HashMap::new();
@@ -3262,6 +3304,7 @@ impl<'a> MirLowerer<'a> {
             .map(|params| params.iter().enumerate().filter(|(_, p)| p.is_some()).map(|(i, _)| i).collect())
             .unwrap_or_default();
         self.arm_fresh_object_checks(func)?;
+        self.check_field_keep_summary(func)?;
         // Return scopes are per function body; never inherit a stale one.
         self.lambda_frames.clear();
         self.example_scopes.clear();

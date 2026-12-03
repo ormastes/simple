@@ -677,6 +677,15 @@ fn _vulkan_font_sub_batch(batch: FontRenderBatch, buckets: [i64],
     _vulkan_font_batch_with_quads(batch, members,
         if want == 0: batch.dirty_rects else: no_dirty)
 
+fn _vulkan_font_quad_span(quads: [FontRenderQuad], start: i64, stop: i64) -> [FontRenderQuad]:
+    """Quads `start` up to `stop` (exclusive), in order."""
+    var members: [FontRenderQuad] = []
+    var i = start
+    while i < stop:
+        members.push(quads[i])
+        i = i + 1
+    members
+
 fn _vulkan_font_batch_with_quads(batch: FontRenderBatch, quads: [FontRenderQuad],
                                  dirty_rects: [FontRenderQuad]) -> FontRenderBatch:
     """`batch` with only `quads` and `dirty_rects` replaced. Keep the field list
@@ -1665,7 +1674,7 @@ impl VulkanBackend:
             self._composite_font_sub_batches(origin_x, origin_y, drawn, buckets,
                 bucket_count, clock)
         else:
-            self._composite_font_batch_impl(origin_x, origin_y, drawn, clock)
+            self._composite_font_batch_capped(origin_x, origin_y, drawn, clock)
         # The font kernels bypass the dispatch funnel that accounts damage, so
         # fold the glyphs' bounding box in here; without it a damage-scoped
         # mirror refresh never re-reads the text.
@@ -1716,14 +1725,14 @@ impl VulkanBackend:
         continuing would paint later glyphs over a hole the caller was never
         told about.
         """
-        var evidence = self._composite_font_batch_impl(origin_x, origin_y,
+        var evidence = self._composite_font_batch_capped(origin_x, origin_y,
             _vulkan_font_sub_batch(batch, buckets, 0), clock)
         if _vulkan_font_status_is_failure(evidence.status):
             evidence.quad_count = batch.quads.len()
             return evidence
         var b: i64 = 1
         while b < bucket_count:
-            evidence = self._composite_font_batch_impl(origin_x, origin_y,
+            evidence = self._composite_font_batch_capped(origin_x, origin_y,
                 _vulkan_font_sub_batch(batch, buckets, b), clock)
             if _vulkan_font_status_is_failure(evidence.status):
                 evidence.quad_count = batch.quads.len()
@@ -1731,6 +1740,42 @@ impl VulkanBackend:
             b = b + 1
         evidence.quad_count = batch.quads.len()
         evidence.sub_batch_count = bucket_count
+        evidence
+
+    me _composite_font_batch_capped(origin_x: i32, origin_y: i32,
+                                    batch: FontRenderBatch, clock: FrameClock) -> VulkanFontCompositeEvidence:
+        """Composite one overlap-free batch as dispatches of at most
+        VULKAN_FONT_FRAME_GLYPH_CAP glyphs, in painter order.
+
+        The frame command holds at most that many glyphs, so a larger batch
+        used to be rejected and redrawn by the host composite, which reads the
+        destination back once per glyph (a whole-framebuffer download each on
+        this backend). Each chunk goes through the impl, whose cap flush
+        submits the pending frame command before the next chunk is recorded.
+        Consecutive slices keep the batch overlap-free and ordered. Only the
+        first chunk carries `dirty_rects` (see `_vulkan_font_sub_batch`), and
+        `quad_count` is restored to the whole batch's, as callers read it.
+        """
+        val total = batch.quads.len().to_i64()
+        if total <= VULKAN_FONT_FRAME_GLYPH_CAP:
+            return self._composite_font_batch_impl(origin_x, origin_y, batch, clock)
+        var no_dirty: [FontRenderQuad] = []
+        var evidence = self._composite_font_batch_impl(origin_x, origin_y,
+            _vulkan_font_batch_with_quads(batch,
+                _vulkan_font_quad_span(batch.quads, 0, VULKAN_FONT_FRAME_GLYPH_CAP),
+                batch.dirty_rects), clock)
+        var chunks: i64 = 1
+        var start: i64 = VULKAN_FONT_FRAME_GLYPH_CAP
+        while start < total and not _vulkan_font_status_is_failure(evidence.status):
+            val stop = if start + VULKAN_FONT_FRAME_GLYPH_CAP > total: total else: start + VULKAN_FONT_FRAME_GLYPH_CAP
+            evidence = self._composite_font_batch_impl(origin_x, origin_y,
+                _vulkan_font_batch_with_quads(batch,
+                    _vulkan_font_quad_span(batch.quads, start, stop), no_dirty), clock)
+            chunks = chunks + 1
+            start = stop
+        evidence.quad_count = batch.quads.len()
+        if not _vulkan_font_status_is_failure(evidence.status):
+            evidence.sub_batch_count = chunks
         evidence
 
     me _composite_font_batch_impl(origin_x: i32, origin_y: i32,

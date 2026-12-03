@@ -878,6 +878,33 @@ impl MirLowering:
                     out.push(slot.0)
         out
 
+    fn rsf_relay_param_index_v1(fn_def: HirFunction, sid: i64, layout: text) -> i64:
+        """Index of the by-value param `sid` of result layout `layout` whose entry copy is kept; else -1."""
+        var pi = 0
+        while pi < fn_def.params.len():
+            if fn_def.params[pi].symbol.id == sid:
+                if self.rsf_value_struct_layout_key_v1(fn_def.params[pi].type_) != layout:
+                    return -1
+                if not self.rsf_param_keeps_entry_copy_v1(fn_def, pi, layout):
+                    return -1
+                return pi
+            pi = pi + 1
+        -1
+
+    fn rsf_entry_copy_inner_indices_v1(layout: text) -> [i64]:
+        """Top-level fields `copy_struct_value_recursive` deep-copies into a block of their own."""
+        var out: [i64] = []
+        if not self.struct_field_hir_type.has(layout):
+            return out
+        val types = self.struct_field_hir_type[layout]
+        var fi = 0
+        while fi < types.len():
+            val nested = self.rsf_value_struct_layout_key_v1(types[fi])
+            if nested != "" and nested != layout:
+                out.push(fi)
+            fi = fi + 1
+        out
+
     fn rsf_def_inner_indices_v1(fn_def: HirFunction, layout: text) -> [i64]:
         """Inline-literal field indices common to every result leaf; [] unless every leaf is a direct literal."""
         val leaves_opt = rsf_collect_return_leaves_v1(fn_def.body)
@@ -885,13 +912,24 @@ impl MirLowering:
         var common: [i64] = []
         var first = true
         for leaf in leaves:
+            var here: [i64] = []
             match leaf.kind:
                 case HirExprKind.StructLit(_, _) | HirExprKind.Call(_, _, _):
                     if not self.rsf_is_fresh_struct_ctor_v1(leaf, layout):
                         return []
+                    here = self.rsf_leaf_inner_indices_v1(leaf, layout)
+                case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                    # Relay shape: the leaf is a by-value parameter. The fresh set
+                    # already proved it keeps the site-J entry copy (rsf_def_returns_fresh_v1
+                    # -> rsf_param_keeps_entry_copy_v1), whose value-struct fields are
+                    # blocks of their own; they are solely held by the result block when
+                    # every other mention is a scalar field chain.
+                    val relay_idx = self.rsf_relay_param_index_v1(fn_def, sym.id, layout)
+                    if relay_idx < 0 or not self.rsf_field_chains_all_scalar_v1(fn_def.body, sym.id, layout):
+                        return []
+                    here = self.rsf_entry_copy_inner_indices_v1(layout)
                 case _:
                     return []
-            val here = self.rsf_leaf_inner_indices_v1(leaf, layout)
             if first:
                 common = here
                 first = false
@@ -1070,7 +1108,10 @@ impl MirLowering:
                                         stmt_work = stmt_work.push(HirNode.Expr(f_iter))
                                         block_queue = block_queue.push(lb)
                                         step_into = false
-                                    case HirExprKind.Loop(lb, _) | HirExprKind.Block(lb):
+                                    case HirExprKind.Loop(lb, _):
+                                        block_queue = block_queue.push(lb)
+                                        step_into = false
+                                    case HirExprKind.Block(lb):
                                         block_queue = block_queue.push(lb)
                                         step_into = false
                                     case HirExprKind.Lambda(_, _, _) | HirExprKind.TryCatch(_, _, _):

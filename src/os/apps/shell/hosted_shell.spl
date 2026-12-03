@@ -26,13 +26,32 @@ fn _host_join_lines(lines: [text]) -> text:
         result = "{result}{line}\n"
     result
 
-fn _host_find_char(s: text, target: text) -> i32:
-    var pos: i32 = 0
-    for c in s:
-        if c == target:
-            return pos
-        pos = pos + 1
-    -1
+fn _host_find_char(s: text, target: text) -> i64:
+    s.find_str(target)
+
+fn _host_utf8_floor_cut(s: text, max_bytes: i64) -> i64:
+    val bs = s.bytes()
+    val n = bs.len()
+    if max_bytes <= 0:
+        return 0
+    if max_bytes >= n:
+        return n
+    var cut = max_bytes
+    while cut > 0 and ((bs[cut] as i64) & 0xC0) == 0x80:
+        cut = cut - 1
+    cut
+
+fn _host_utf8_ceil_start(s: text, start_bytes: i64) -> i64:
+    val bs = s.bytes()
+    val n = bs.len()
+    if start_bytes <= 0:
+        return 0
+    if start_bytes >= n:
+        return n
+    var start = start_bytes
+    while start < n and ((bs[start] as i64) & 0xC0) == 0x80:
+        start = start + 1
+    start
 
 fn _host_printf_format(args: [text]) -> text:
     if args.len() == 0:
@@ -149,11 +168,18 @@ impl HostedShell:
 
     me feed_remote_input(input: text) -> bool:
         """Feed transport text into the hosted shell and execute complete lines."""
-        for ch in input:
-            self.input_buffer = "{self.input_buffer}{ch}"
-            if self.check_input():
-                if not self.process_pending():
-                    return false
+        val max_in: i64 = 65536
+        if input != "" and self.input_buffer.byte_len() < max_in:
+            val remain = max_in - self.input_buffer.byte_len()
+            val piece = if input.byte_len() > remain:
+                val cut = _host_utf8_floor_cut(input, remain)
+                input.slice(0, cut)
+            else:
+                input
+            self.input_buffer = "{self.input_buffer}{piece}"
+        while self.check_input():
+            if not self.process_pending():
+                return false
         self.running
 
     me take_remote_output() -> text:
@@ -166,13 +192,16 @@ impl HostedShell:
         self.input_buffer.contains("\n")
 
     me process_pending() -> bool:
-        val nl = _host_find_char(self.input_buffer, "\n")
+        val nl = self.input_buffer.find_str("\n")
         if nl >= 0:
             val line = self.input_buffer.slice(0, nl + 1)
-            self.input_buffer = self.input_buffer.slice(nl + 1, self.input_buffer.len())
+            self.input_buffer = self.input_buffer.slice(nl + 1, self.input_buffer.byte_len())
             val cmd_line = line.trim()
             if cmd_line != "":
-                self.history = self.history.push(cmd_line)
+                val max_hist: i64 = 1000
+                if self.history.len() >= max_hist:
+                    self.history = self.history.slice(max_hist / 2, self.history.len())
+                self.history.push(cmd_line)
                 self._write_inline("\n")
                 self.execute(cmd_line)
             else:
@@ -183,25 +212,41 @@ impl HostedShell:
     fn parse_command(input: text) -> [text]:
         shell_parse_command(input)
 
+    me _append_output_bounded(s: text):
+        val max_out: i64 = 262144
+        val cur_b = self.output_buffer.byte_len()
+        val add_b = s.byte_len()
+        if cur_b + add_b <= max_out:
+            self.output_buffer = "{self.output_buffer}{s}"
+        else:
+            val combined = "{self.output_buffer}{s}"
+            val c_len = combined.byte_len()
+            val raw_start = if c_len > max_out: c_len - max_out else: 0
+            val keep_start = _host_utf8_ceil_start(combined, raw_start)
+            self.output_buffer = combined.slice(keep_start, c_len)
+
     me _write_inline(s: text):
         if self.capture_mode:
-            self.capture_lines = self.capture_lines.push(s)
+            self.capture_lines.push(s)
         else:
-            self.output_buffer = "{self.output_buffer}{s}"
+            self._append_output_bounded(s)
 
     me _write_line(line: text):
         if self.capture_mode:
-            self.capture_lines = self.capture_lines.push(line)
+            self.capture_lines.push(line)
         else:
-            self.output_buffer = "{self.output_buffer}{line}\n"
-        self.output_lines = self.output_lines.push(line)
+            self._append_output_bounded("{line}\n")
+        val max_lines: i64 = 4096
+        if self.output_lines.len() >= max_lines:
+            self.output_lines = self.output_lines.slice(max_lines / 2, self.output_lines.len())
+        self.output_lines.push(line)
 
     me _write_error(msg: text):
         val esc = "\u{001b}"
         if self.capture_mode:
-            self.capture_lines = self.capture_lines.push(msg)
+            self.capture_lines.push(msg)
         else:
-            self.output_buffer = "{self.output_buffer}{esc}[31m{msg}{esc}[0m\n"
+            self._append_output_bounded("{esc}[31m{msg}{esc}[0m\n")
 
     fn _get_env(key: text) -> text:
         for pair in self.env:
@@ -210,17 +255,15 @@ impl HostedShell:
         ""
 
     me _set_env(key: text, value: text):
-        var new_env: [(text, text)] = []
-        var found = false
-        for pair in self.env:
-            if pair.0 == key:
-                new_env = new_env.push((key, value))
-                found = true
-            else:
-                new_env = new_env.push(pair)
-        if not found:
-            new_env = new_env.push((key, value))
-        self.env = new_env
+        var i: i64 = 0
+        val n = self.env.len()
+        while i < n:
+            if self.env[i].0 == key:
+                self.env[i] = (key, value)
+                shell_host_export(key, value)
+                return
+            i = i + 1
+        self.env.push((key, value))
         shell_host_export(key, value)
 
     fn _resolve_path(path: text) -> text:
@@ -229,7 +272,7 @@ impl HostedShell:
         if path == "~":
             return self._get_env("HOME")
         if path.starts_with("~/"):
-            return "{self._get_env("HOME")}{path.slice(1, path.len())}"
+            return "{self._get_env("HOME")}{path.slice(1, path.byte_len())}"
         if path == "..":
             return shell_parent_path(self.cwd)
         if path == ".":
@@ -238,47 +281,67 @@ impl HostedShell:
         path_normalize(full)
 
     me _expand_cmd_substitution(s: text) -> text:
-        var result = ""
-        var i = 0
-        while i < s.len():
-            val ch = s.slice(i, i + 1)
-            if ch == "$" and i + 1 < s.len() and s.slice(i + 1, i + 2) == "(":
+        val bs = s.bytes()
+        val slen = bs.len()
+        var parts: [text] = []
+        var plain_start: i64 = 0
+        var i: i64 = 0
+        while i < slen:
+            val b = bs[i] as i64
+            if b == 36 and i + 1 < slen and (bs[i + 1] as i64) == 40:
+                if i > plain_start:
+                    parts.push(s.slice(plain_start, i))
                 var depth = 1
                 var j = i + 2
-                while j < s.len() and depth > 0:
-                    val jch = s.slice(j, j + 1)
-                    if jch == "(":
+                while j < slen and depth > 0:
+                    val jb = bs[j] as i64
+                    if jb == 40:
                         depth = depth + 1
-                    elif jch == ")":
+                    elif jb == 41:
                         depth = depth - 1
                     j = j + 1
+                if depth != 0:
+                    parts.push(s.slice(i, slen))
+                    plain_start = slen
+                    break
                 val inner = s.slice(i + 2, j - 1)
                 val output = self.execute_capture(inner)
-                result = "{result}{output}"
+                parts.push(output)
                 i = j
-            elif ch == "`":
+                plain_start = j
+            elif b == 96:
+                if i > plain_start:
+                    parts.push(s.slice(plain_start, i))
                 var j = i + 1
-                while j < s.len() and s.slice(j, j + 1) != "`":
+                while j < slen and (bs[j] as i64) != 96:
                     j = j + 1
+                if j >= slen:
+                    parts.push(s.slice(i, slen))
+                    plain_start = slen
+                    break
                 val inner = s.slice(i + 1, j)
                 val output = self.execute_capture(inner)
-                result = "{result}{output}"
+                parts.push(output)
                 i = j + 1
+                plain_start = j + 1
             else:
-                result = "{result}{ch}"
                 i = i + 1
-        result
+        if plain_start == 0:
+            return s
+        if plain_start < slen:
+            parts.push(s.slice(plain_start, slen))
+        parts.join("")
 
     me execute_capture(cmd: text) -> text:
         val trimmed = cmd.trim()
         if trimmed == "pwd":
             return self.cwd
         if trimmed.starts_with("echo "):
-            return trimmed.slice(5, trimmed.len()).trim()
+            return trimmed.slice(5, trimmed.byte_len()).trim()
         if trimmed.starts_with("dirname "):
-            return shell_parent_path(shell_unquote_simple(trimmed.slice(8, trimmed.len()).trim()))
+            return shell_parent_path(shell_unquote_simple(trimmed.slice(8, trimmed.byte_len()).trim()))
         if trimmed.starts_with("basename "):
-            return shell_basename_of(shell_unquote_simple(trimmed.slice(9, trimmed.len()).trim()))
+            return shell_basename_of(shell_unquote_simple(trimmed.slice(9, trimmed.byte_len()).trim()))
         val old_lines = self.capture_lines
         self.capture_lines = []
         self.capture_mode = true
@@ -613,7 +676,7 @@ impl HostedShell:
             val eq_pos = _host_find_char(arg, "=")
             if eq_pos >= 0:
                 val key = arg.slice(0, eq_pos)
-                val value = arg.slice(eq_pos + 1, arg.len())
+                val value = arg.slice(eq_pos + 1, arg.byte_len())
                 self._set_env(key, value)
             else:
                 self._write_error("export: invalid format, use KEY=VALUE")
@@ -646,7 +709,7 @@ impl HostedShell:
             val eq_pos = _host_find_char(arg, "=")
             if eq_pos >= 0:
                 val name = arg.slice(0, eq_pos)
-                val value = shell_unquote_simple(arg.slice(eq_pos + 1, arg.len()))
+                val value = shell_unquote_simple(arg.slice(eq_pos + 1, arg.byte_len()))
                 var new_aliases: [(text, text)] = []
                 var found = false
                 for pair in self.aliases:

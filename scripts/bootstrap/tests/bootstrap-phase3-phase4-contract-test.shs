@@ -1,0 +1,366 @@
+#!/bin/sh
+# Contract test for Phase 3 (scripts/bootstrap/phase3.shs), Phase 4
+# (scripts/bootstrap/phase4.shs), and the updated protected bootstrap gate
+# (scripts/check/check-protected-bootstrap-user-permission.shs):
+#   - top-12 PROTECTED BOOTSTRAP SCRIPT banner and permission gate enforcement
+#   - --dry-run, --path-check (with poisoned compilers), --build-mode=file|phased
+#   - --needed-backends=auto|all|none|csv (excluding static host CPU backend)
+#   - //bootstrap:stage4 receipt validation & refusal
+#   - live mock P3 -> P4 debug-skip cache key hit/miss, gpu dynload check,
+#     simple_test_runner check, in-CLI lint check, and G-P4A-DYN-SPY-SANITY gate
+# Plan: doc/03_plan/infra/bootstrap/bootstrap_7phase_redesign_2026-12-01.md
+set -eu
+
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+. "$repo/scripts/lib/host.shs"
+
+bootstrap_shs="$repo/scripts/bootstrap/bootstrap.shs"
+phase3="$repo/scripts/bootstrap/phase3.shs"
+phase4="$repo/scripts/bootstrap/phase4.shs"
+perm_gate="$repo/scripts/check/check-protected-bootstrap-user-permission.shs"
+
+fixture=$(mktemp -d)
+trap 'rm -rf "$fixture"' EXIT HUP INT TERM
+log="$fixture/log"
+
+poison="$fixture/poison-bin"
+mkdir -p "$poison"
+for tool in cargo rustc clang clang++ clang-cl lld ld.lld lld-link llvm-ar; do
+  cat >"$poison/$tool" <<'EOF_POISON'
+#!/bin/sh
+echo "FATAL: heavy tool invoked during --path-check ($0 $*)" >&2
+exit 99
+EOF_POISON
+  chmod +x "$poison/$tool"
+done
+
+run_p3() { code=0; sh "$phase3" "$@" >"$log" 2>&1 || code=$?; }
+run_p4() { code=0; sh "$phase4" "$@" >"$log" 2>&1 || code=$?; }
+run_bs() { code=0; sh "$bootstrap_shs" "$@" >"$log" 2>&1 || code=$?; }
+fail() { echo "FAIL: $*" >&2; cat "$log" >&2; exit 1; }
+
+# 1. Protected banner & syntax check
+for s in "$phase3" "$phase4"; do
+  [ -f "$s" ] || fail "missing script $s"
+  sh -n "$s" || fail "sh -n failed on $s"
+  head -n 12 "$s" | tr -d '\r' | grep -Eq '^[[:space:]]*#.*PROTECTED BOOTSTRAP SCRIPT.*DO NOT MODIFY UNLESS EXPLICITLY REQUESTED BY USER' ||
+    fail "missing protected banner in top 12 lines of $s"
+done
+sh -n "$perm_gate" || fail "sh -n failed on $perm_gate"
+
+# 2. Help
+run_p3 --help; [ "$code" -eq 0 ] || fail "phase3 --help exit $code"
+grep -q 'phase4.shs --debug-only' "$log" || fail "phase3 help mentions phase4.shs --debug-only"
+run_p4 --help; [ "$code" -eq 0 ] || fail "phase4 --help exit $code"
+grep -q -- '--build-mode=file|phased' "$log" || fail "phase4 help mentions --build-mode"
+
+# 3. --dry-run contracts
+run_p3 --dry-run --simulate-host=linux-x86_64
+[ "$code" -eq 0 ] || fail "phase3 --dry-run exit $code"
+grep -q '^PHASE3_PLAN|.*delegates_to=phase4.shs --debug-only' "$log" || fail "phase3 dry-run missing PHASE3_PLAN"
+grep -q '^PHASE4_PLAN|from_p3=1|debug_only=1|.*|build_mode=file|compile_mode=file|' "$log" || fail "phase3 dry-run missing PHASE4_PLAN"
+grep -q '^CMD_P4_DEBUG_XRAY:' "$log" || fail "phase3 dry-run missing CMD_P4_DEBUG_XRAY"
+grep -q '^CMD_P4_RELEASE:' "$log" && fail "phase3 dry-run must not plan CMD_P4_RELEASE"
+
+run_p4 --dry-run --simulate-host=linux-x86_64
+[ "$code" -eq 0 ] || fail "phase4 --dry-run default exit $code"
+grep -q '^PHASE4_PLAN|from_p3=0|debug_only=0|release_only=0|build_mode=file|compile_mode=file|backend=llvm|link_mode=one-binary|needed_backends=c,wasm,vulkan,cuda,hip,opencl,lean,lua,vhdl|' "$log" ||
+  fail "phase4 default dry-run plan mismatch"
+grep -q 'COMPILE_MODE=file' "$log" || fail "phase4 default should map to COMPILE_MODE=file"
+grep -q 'P4_LINK_MODE=one-binary' "$log" || fail "phase4 default should use one-binary"
+grep -q '^CMD_P4_DEBUG_XRAY:' "$log" || fail "phase4 default missing CMD_P4_DEBUG_XRAY"
+grep -q '^CMD_P4_RELEASE:' "$log" || fail "phase4 default missing CMD_P4_RELEASE"
+grep -q '^PHASE4_CMD|.*check-gpu-provider-dynload-registry\.shs' "$log" || fail "phase4 dry-run missing gpu dynload registry check"
+grep -q '^PHASE4_CMD|.* lint .*/src/app/cli/lint_entry\.spl' "$log" || fail "phase4 dry-run missing lint_entry.spl"
+
+run_p4 --dry-run --build-mode=phased --simulate-host=darwin-aarch64
+[ "$code" -eq 0 ] || fail "phase4 --build-mode=phased exit $code"
+grep -q '^PHASE4_PLAN|.*|build_mode=phased|compile_mode=shard|.*|needed_backends=c,wasm,vulkan,opencl,metal,lean,lua,vhdl|' "$log" ||
+  fail "phase4 darwin phased plan mismatch"
+grep -q 'COMPILE_MODE=shard' "$log" || fail "phase4 phased should map to COMPILE_MODE=shard"
+
+run_p4 --dry-run --needed-backends=c,llvm_lib,native,wasm --simulate-host=linux-x86_64
+[ "$code" -eq 0 ] || fail "phase4 --needed-backends filter exit $code"
+grep -q '|needed_backends=c,wasm|' "$log" || fail "phase4 must exclude static host CPU backends (llvm_lib/native)"
+
+run_p4 --dry-run --needed-backends=none --simulate-host=simpleos-riscv64
+[ "$code" -eq 0 ] || fail "phase4 --needed-backends=none exit $code"
+grep -q '|needed_backends=none|' "$log" || fail "phase4 needed_backends=none mismatch"
+
+run_p4 --dry-run --release-only --simulate-host=linux-x86_64
+[ "$code" -eq 0 ] || fail "phase4 --release-only dry-run exit $code"
+grep -q '^CMD_P4_RELEASE:' "$log" || fail "phase4 --release-only missing CMD_P4_RELEASE"
+grep -q '^CMD_P4_DEBUG_XRAY:' "$log" && fail "phase4 --release-only must not plan CMD_P4_DEBUG_XRAY"
+
+run_p4 --dry-run --simulate-p4a-fail --simulate-host=linux-x86_64
+[ "$code" -ne 0 ] || fail "phase4 --simulate-p4a-fail dry-run must fail"
+grep -q 'G-P4A-DYN-SPY-SANITY' "$log" || fail "phase4 --simulate-p4a-fail missing gate diagnostic"
+grep -q '^CMD_P4_RELEASE:' "$log" && fail "phase4 --simulate-p4a-fail must block CMD_P4_RELEASE"
+
+# Argument validation / fail-closed checks
+run_p4 --dry-run --debug-only --release-only; [ "$code" -eq 2 ] || fail "debug+release conflict exit $code"
+run_p4 --dry-run --link-mode=dynlib;           [ "$code" -eq 2 ] || fail "link-mode=dynlib exit $code"
+run_p4 --dry-run --p4-link-mode=dynload;       [ "$code" -eq 2 ] || fail "p4-link-mode=dynload exit $code"
+run_p4 --dry-run --build-mode=bogus;           [ "$code" -eq 2 ] || fail "bad build-mode exit $code"
+run_p4 --dry-run --backend=gcc;                [ "$code" -eq 2 ] || fail "bad backend exit $code"
+run_p4 --dry-run --no-such-flag;               [ "$code" -eq 2 ] || fail "unknown flag exit $code"
+
+# 4. --path-check matrix (poisoned heavy compilers)
+PATH="$poison:$PATH" run_p3 --path-check --simulate-host=linux-x86_64
+[ "$code" -eq 0 ] || fail "phase3 linux path-check exit $code"
+grep -q '^PATH_ACTION|script=phase3\.shs|platform=linux|cpu=x86_64|.*|phase=p3|step=cli-debug-xray|compile_mode=file|.*|xray=1|release=0|status=ALIVE$' "$log" ||
+  fail "phase3 linux path-check missing cli-debug-xray"
+grep -q '^PATH_ACTION|script=phase3\.shs|.*|phase=p3|step=gpu-provider-dynload-registry|' "$log" ||
+  fail "phase3 linux path-check missing gpu-provider-dynload-registry"
+grep -q '^PATH_SUMMARY|script=phase3\.shs|.*|status=PASS$' "$log" || fail "phase3 path-check summary"
+
+PATH="$poison:$PATH" run_p4 --path-check --simulate-host=windows-x86_64 --msvc --build-mode=phased
+[ "$code" -eq 0 ] || fail "phase4 windows msvc phased path-check exit $code"
+grep -q '^PATH_ACTION|script=phase4\.shs|platform=windows|cpu=x86_64|win_config=msvc|phase=p4|step=cli-release|compile_mode=shard|link_mode=one-binary|xray=0|release=1|status=ALIVE$' "$log" ||
+  fail "phase4 windows msvc phased path-check missing cli-release"
+grep -q '^PATH_ACTION|script=phase4\.shs|.*|phase=p4|step=cli-lint-entry|' "$log" ||
+  fail "phase4 path-check missing cli-lint-entry"
+grep -q '^PATH_SUMMARY|script=phase4\.shs|platform=windows|cpu=x86_64|target=x86_64-pc-windows-msvc|.*|status=PASS$' "$log" ||
+  fail "phase4 windows msvc summary"
+
+PATH="$poison:$PATH" run_p4 --path-check --simulate-host=darwin-aarch64 --target=x86_64-unknown-linux-gnu
+[ "$code" -ne 0 ] || fail "native host mismatch must fail"
+grep -q 'STAGE3-E-NATIVE-HOST-MISMATCH' "$log" || fail "native host mismatch missing STAGE3-E-NATIVE-HOST-MISMATCH"
+
+PATH="$poison:$PATH" run_bs --from=3 --to=4 --dry-run
+[ "$code" -eq 0 ] || fail "bootstrap --from=3 --to=4 --dry-run exit $code"
+grep -q '^PHASE_PLAN|phase=3|' "$log" || fail "bootstrap from=3 to=4 missing phase=3"
+grep -q '^PHASE_PLAN|phase=4|' "$log" || fail "bootstrap from=3 to=4 missing phase=4"
+
+PATH="$poison:$PATH" run_bs --from=4 --to=4 --path-check
+[ "$code" -eq 0 ] || fail "bootstrap --from=4 --to=4 --path-check exit $code"
+grep -q '^PATH_ACTION|script=phase4\.shs|.*|phase=p4|step=cli-release|' "$log" || fail "bootstrap p4 path-check missing cli-release"
+grep -q '^PATH_SUMMARY|script=bootstrap\.shs|.*|status=PASS$' "$log" || fail "bootstrap p4 path-check summary"
+
+# 5. Receipt validation & fail-closed checks
+run_p4 --validate-bootstrap-receipt
+[ "$code" -eq 64 ] || fail "validate without receipt exit $code"
+run_p4 --validate-bootstrap-receipt --bootstrap-receipt="$fixture/missing.rcpt"
+[ "$code" -eq 64 ] || fail "validate missing receipt exit $code"
+run_p4 --dry-run --produce-receipt=verify-landed-compiler-fix
+[ "$code" -eq 64 ] || fail "stage3 reason on phase4 exit $code"
+run_p4 --dry-run --produce-receipt=bogus-reason
+[ "$code" -eq 64 ] || fail "bogus produce-receipt on phase4 exit $code"
+run_p4 --dry-run --produce-receipt=release-trust-verification
+[ "$code" -eq 0 ] || fail "valid stage4 produce-receipt dry-run exit $code"
+grep -q 'produce-bootstrap-planner-admission-v2\.shs --target=//bootstrap:stage4 --reason=release-trust-verification' "$log" ||
+  fail "phase4 produce-receipt cmd missing"
+
+# 6. Live mock execution: P3 -> P4 debug-skip cache key + gpu dynload + lint + G-P4A-DYN-SPY-SANITY
+live_fx="$fixture/live-fx"
+mkdir -p "$live_fx/scripts/bootstrap/lib" "$live_fx/scripts/lib" "$live_fx/scripts/check/lib" \
+  "$live_fx/src/compiler" "$live_fx/src/app/cli" "$live_fx/src/runtime" \
+  "$live_fx/src/plugins/backend_c" "$live_fx/src/plugins/backend_llvm_lib" \
+  "$live_fx/test/04_smoke" "$live_fx/runtime"
+
+cp "$phase3" "$phase4" \
+  "$repo/scripts/bootstrap/build-phase3-phase4.shs" \
+  "$repo/scripts/bootstrap/stage3-native-host-link-policy.shs" \
+  "$repo/scripts/bootstrap/stage3-native-host-link-policy.sdn" \
+  "$live_fx/scripts/bootstrap/"
+cp "$repo/scripts/bootstrap/lib/run-timeout.shs" "$live_fx/scripts/bootstrap/lib/"
+cp "$repo/scripts/lib/host.shs" "$live_fx/scripts/lib/"
+
+cat >"$live_fx/scripts/check/lib/bootstrap-planner-admission-bound.shs" <<'EOF_BOUND'
+#!/bin/sh
+bootstrap_planner_v2_verify() { [ -f "$1" ] && grep -q '^status=pass$' "$1"; }
+bootstrap_planner_v2_field() { sed -n "s/^$1=//p" "$2" | head -n 1; }
+bootstrap_planner_v2_reason_allowed() {
+  case "$1:$2" in
+    //bootstrap:stage4:release-trust-verification|//bootstrap:stage4:self-host-convergence-check) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+EOF_BOUND
+
+cat >"$live_fx/scripts/check/check-gpu-provider-dynload-registry.shs" <<'EOF_GPU'
+#!/bin/sh
+if [ -n "${SIMPLE_MOCK_GPU_TRACE:-}" ]; then
+  printf 'GPU_DYNLOAD_CHECK\n' >> "$SIMPLE_MOCK_GPU_TRACE"
+fi
+if [ "${SIMPLE_MOCK_GPU_FAIL:-0}" = "1" ]; then
+  echo "mock gpu dynload check failed" >&2
+  exit 1
+fi
+echo "gpu_provider_dynamic_load=true"
+EOF_GPU
+chmod +x "$live_fx/scripts/check/check-gpu-provider-dynload-registry.shs"
+
+printf 'fn sample() -> i64:\n    1\n' >"$live_fx/src/compiler/sample.spl"
+printf 'fn main() -> i64:\n    0\n' >"$live_fx/src/app/cli/lint_entry.spl"
+printf 'fn c_entry():\n    0\n' >"$live_fx/src/plugins/backend_c/provider_entry.spl"
+printf 'fn llvm_lib_entry():\n    0\n' >"$live_fx/src/plugins/backend_llvm_lib/provider_entry.spl"
+printf '/* runtime */\n' >"$live_fx/src/runtime/runtime_native.c"
+printf 'fn main():\n    print("hello")\n' >"$live_fx/test/04_smoke/bootstrap_hello_world.spl"
+
+exe_suf=$(host_exe_suffix 2>/dev/null || printf '')
+cat >"$live_fx/mock-p3b${exe_suf}" <<'EOF_MOCK'
+#!/bin/sh
+set -eu
+case "${1:-}" in
+  --version)
+    echo "simple-bootstrap-mock"
+    exit 0 ;;
+  lint)
+    if [ -n "${SIMPLE_MOCK_BUILD_TRACE:-}" ]; then
+      printf 'LINT|%s\n' "$*" >> "$SIMPLE_MOCK_BUILD_TRACE"
+    fi
+    if [ "${2:-}" = "--help" ]; then
+      echo "Usage: simple lint"
+      exit 0
+    fi
+    if [ "${SIMPLE_MOCK_LINT_FAIL:-0}" = "1" ]; then
+      echo "mock lint failure" >&2
+      exit 1
+    fi
+    echo "Lint passed: all files clean"
+    exit 0 ;;
+  native-build)
+    shift ;;
+  *)
+    exit 2 ;;
+esac
+out=""
+is_hello=0
+args_str="$*"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out=$2; shift 2 ;;
+    test/04_smoke/bootstrap_hello_world.spl) is_hello=1; shift ;;
+    *) shift ;;
+  esac
+done
+[ -n "$out" ] || exit 3
+mkdir -p "$(dirname -- "$out")"
+if [ "$is_hello" -eq 1 ]; then
+  printf '#!/bin/sh\necho hello\n# %02048d\n' 0 >"$out"
+  chmod +x "$out"
+  exit 0
+fi
+if [ -n "${SIMPLE_MOCK_BUILD_TRACE:-}" ]; then
+  printf 'BUILD|%s|%s\n' "$out" "$args_str" >> "$SIMPLE_MOCK_BUILD_TRACE"
+fi
+cp "$0" "$out"
+chmod +x "$out"
+EOF_MOCK
+chmod +x "$live_fx/mock-p3b${exe_suf}"
+
+# Valid and wrong-target receipts in live_fx
+printf 'status=pass\ntarget=//bootstrap:stage4\nreason=release-trust-verification\n' >"$live_fx/valid-s4.rcpt"
+printf 'status=pass\ntarget=//bootstrap:stage3\nreason=verify-landed-compiler-fix\n' >"$live_fx/wrong-s3.rcpt"
+
+code=0; sh "$live_fx/scripts/bootstrap/phase4.shs" --validate-bootstrap-receipt --bootstrap-receipt="$live_fx/valid-s4.rcpt" >"$log" 2>&1 || code=$?
+[ "$code" -eq 0 ] || fail "valid s4 receipt check exit $code"
+grep -q 'receipt-valid target=//bootstrap:stage4' "$log" || fail "valid s4 receipt message missing"
+
+code=0; sh "$live_fx/scripts/bootstrap/phase4.shs" --validate-bootstrap-receipt --bootstrap-receipt="$live_fx/wrong-s3.rcpt" >"$log" 2>&1 || code=$?
+[ "$code" -eq 64 ] || fail "wrong s3 receipt check exit $code"
+
+live_out="$live_fx/out"
+trace_file="$live_fx/trace.txt"
+export SIMPLE_MOCK_BUILD_TRACE="$trace_file"
+export SIMPLE_MOCK_GPU_TRACE="$trace_file"
+export SIMPLE_P4_FORCE_GPU_DYNLOAD_CHECK=1
+
+run_live_p3() {
+  : >"$trace_file"
+  code=0
+  sh "$live_fx/scripts/bootstrap/phase3.shs" \
+    --source-root="$live_fx" --output="$live_out" --runtime-path="$live_fx/runtime" \
+    --p3b-bin="$live_fx/mock-p3b${exe_suf}" --jobs=1 --no-internal-linker-gate \
+    --needed-backends=none --bootstrap-receipt="$live_fx/valid-s4.rcpt" "$@" >"$log" 2>&1 || code=$?
+}
+run_live_p4() {
+  : >"$trace_file"
+  code=0
+  sh "$live_fx/scripts/bootstrap/phase4.shs" \
+    --source-root="$live_fx" --output="$live_out" --runtime-path="$live_fx/runtime" \
+    --p3b-bin="$live_fx/mock-p3b${exe_suf}" --jobs=1 --no-internal-linker-gate \
+    --needed-backends=none --bootstrap-receipt="$live_fx/valid-s4.rcpt" "$@" >"$log" 2>&1 || code=$?
+}
+
+# Step A: P3 builds debug only + gpu dynload check + writes debug cache stamp
+run_live_p3
+[ "$code" -eq 0 ] || fail "live phase3 exit $code"
+grep -q '^BUILD|.*/bin/simple-debug' "$trace_file" || fail "Step A: phase3 did not build simple-debug"
+grep -q '^GPU_DYNLOAD_CHECK$' "$trace_file" || fail "Step A: phase3 did not run gpu dynload check"
+grep -Eq '^BUILD\|.*/bin/simple(\.exe)?\|' "$trace_file" && fail "Step A: phase3 must not build release simple"
+[ -f "$live_out/p4-from-p3b/debug-build.cache-key" ] || fail "Step A: missing debug-build.cache-key"
+[ "$(cat "$live_out/p4-from-p3b/p4a-sanity.status")" = "PASS" ] || fail "Step A: p4a-sanity.status not PASS"
+key_a=$(sed -n 's/^cache_key=//p' "$live_out/p4-from-p3b/debug-build.cache-key")
+
+# Step B: P4 (not from P3) on identical source & compiler -> SKIPS debug build, runs P4b + test_runner + lint
+run_live_p4
+[ "$code" -eq 0 ] || fail "Step B: live phase4 cache-hit exit $code"
+grep -q 'Skipping debug build (content-keyed key=' "$log" || fail "Step B: phase4 did not skip debug build on cache hit"
+grep -q '^BUILD|.*/bin/simple-debug' "$trace_file" && fail "Step B: simple-debug must not rebuild on cache hit"
+grep -Eq '^BUILD\|.*/bin/simple(\.exe)?\|' "$trace_file" || fail "Step B: release simple not built"
+grep -q '^BUILD|.*/essentials/simple_test_runner' "$trace_file" || fail "Step B: simple_test_runner not built"
+grep -q '^LINT|lint .*/src/app/cli/lint_entry\.spl$' "$trace_file" || fail "Step B: in-CLI lint did not run"
+
+# Step C: Modify source file -> P4 cache MISS -> rebuilds debug AND release
+printf 'fn sample() -> i64:\n    2\n' >"$live_fx/src/compiler/sample.spl"
+run_live_p4
+[ "$code" -eq 0 ] || fail "Step C: live phase4 after source edit exit $code"
+grep -q 'Skipping debug build' "$log" && fail "Step C: phase4 wrongly skipped debug build after source edit"
+grep -q '^BUILD|.*/bin/simple-debug' "$trace_file" || fail "Step C: simple-debug did not rebuild after source edit"
+grep -Eq '^BUILD\|.*/bin/simple(\.exe)?\|' "$trace_file" || fail "Step C: release simple did not build after source edit"
+key_c=$(sed -n 's/^cache_key=//p' "$live_out/p4-from-p3b/debug-build.cache-key")
+[ "$key_a" != "$key_c" ] || fail "Step C: debug cache key did not change after source edit"
+
+# Step D: Change --needed-backends -> cache MISS -> rebuilds debug & builds real backend_c dynlib (never llvm_lib)
+: >"$trace_file"
+code=0
+sh "$live_fx/scripts/bootstrap/phase4.shs" \
+  --source-root="$live_fx" --output="$live_out" --runtime-path="$live_fx/runtime" \
+  --p3b-bin="$live_fx/mock-p3b${exe_suf}" --jobs=1 --no-internal-linker-gate \
+  --needed-backends=c,llvm_lib --bootstrap-receipt="$live_fx/valid-s4.rcpt" >"$log" 2>&1 || code=$?
+[ "$code" -eq 0 ] || fail "Step D: live phase4 needed-backends=c,llvm_lib exit $code"
+grep -q '^BUILD|.*/bin/simple-debug' "$trace_file" || fail "Step D: simple-debug did not rebuild when needed-backends changed"
+grep -q '^BUILD|.*/bin/lib/libbackend_c-.*-v1-debug\.' "$trace_file" || fail "Step D: debug backend_c dynlib not built"
+grep -q '^BUILD|.*/bin/lib/libbackend_c-.*-v1\.' "$trace_file" || fail "Step D: release backend_c dynlib not built"
+grep -q 'libbackend_llvm_lib' "$trace_file" && fail "Step D: static llvm_lib must not be built as dynlib"
+
+# Step E: P3 on unchanged source -> NEVER skips debug build
+run_live_p3
+[ "$code" -eq 0 ] || fail "Step E: live phase3 on unchanged source exit $code"
+grep -q '^BUILD|.*/bin/simple-debug' "$trace_file" || fail "Step E: phase3 must never skip debug build"
+
+# Step F: P4 --fresh-cache on unchanged source -> NEVER skips debug build
+run_live_p4 --fresh-cache
+[ "$code" -eq 0 ] || fail "Step F: live phase4 --fresh-cache exit $code"
+grep -q '^BUILD|.*/bin/simple-debug' "$trace_file" || fail "Step F: --fresh-cache must rebuild simple-debug"
+
+# Step G: GPU dynload failure blocks P4b
+SIMPLE_MOCK_GPU_FAIL=1 run_live_p4 --fresh-cache
+[ "$code" -ne 0 ] || fail "Step G: gpu dynload failure must fail phase4"
+grep -q 'G-P4A-DYN-SPY-SANITY' "$log" || fail "Step G: missing G-P4A-DYN-SPY-SANITY"
+grep -Eq '^BUILD\|.*/bin/simple(\.exe)?\|' "$trace_file" && fail "Step G: gpu failure must block P4b release"
+[ "$(cat "$live_out/p4-from-p3b/p4a-sanity.status")" = "FAIL" ] || fail "Step G: p4a-sanity.status not FAIL"
+
+# Subsequent --release-only must remain blocked while p4a-sanity.status == FAIL
+run_live_p4 --release-only
+[ "$code" -ne 0 ] || fail "Step G2: --release-only must remain blocked after P4a FAIL"
+grep -q 'G-P4A-DYN-SPY-SANITY' "$log" || fail "Step G2: missing G-P4A-DYN-SPY-SANITY"
+
+# Step H: Clean --release-only skips debug and builds P4b + runs lint
+rm -rf "$live_out"
+run_live_p4 --release-only
+[ "$code" -eq 0 ] || fail "Step H: clean --release-only exit $code"
+grep -q '^BUILD|.*/bin/simple-debug' "$trace_file" && fail "Step H: --release-only must not build simple-debug"
+grep -Eq '^BUILD\|.*/bin/simple(\.exe)?\|' "$trace_file" || fail "Step H: --release-only did not build release simple"
+grep -q '^LINT|lint .*/src/app/cli/lint_entry\.spl$' "$trace_file" || fail "Step H: --release-only did not run lint"
+
+# Step I: In-CLI lint failure fails closed
+SIMPLE_MOCK_LINT_FAIL=1 run_live_p4 --release-only
+[ "$code" -ne 0 ] || fail "Step I: lint failure must fail closed"
+
+# 7. Protected-script permission gate selftest
+sh "$perm_gate" --selftest >"$log" 2>&1 || fail "protected bootstrap permission gate selftest failed"
+
+echo "PASS - bootstrap phase3 & phase4 contract"
