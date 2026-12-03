@@ -227,6 +227,10 @@ pub struct InstrContext<'a, M: Module> {
     pub nil_tainted: &'a mut HashMap<VReg, (BlockId, cranelift_codegen::ir::Value)>,
     /// Local slot indices currently holding a nil-flagged value. See `nil_tainted`.
     pub nil_tainted_locals: &'a mut HashMap<usize, (BlockId, cranelift_codegen::ir::Value)>,
+    /// The function's pool-worker flag (`rt_pool_worker_active()`), read once
+    /// at the top of the entry block the first time a back-edge safepoint is
+    /// compiled; `None` until then. See `calls::compile_jit_safepoint`.
+    pub pool_worker_flag: &'a mut Option<cranelift_codegen::ir::Value>,
     /// Mangled function name → declared parameter count for cross-module free functions.
     pub fn_arities: &'a std::sync::Arc<std::collections::HashMap<String, usize>>,
     /// Unqualified/raw symbols colliding across multiple modules in a native project.
@@ -384,6 +388,7 @@ impl<'a, M: Module> InstrContext<'a, M> {
             vreg_types,
             nil_tainted,
             nil_tainted_locals,
+            pool_worker_flag: Box::leak(Box::new(None)),
             fn_arities,
             ambiguous_names,
             enum_defs,
