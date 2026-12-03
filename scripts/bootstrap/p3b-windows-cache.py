@@ -58,7 +58,7 @@ def legacy_matches(old, identity, producer_path):
             and data["native_mode"] == ("dynload" if identity["link"] == "dynlib" else "one-binary"))
 
 
-def admit(destination, previous, source, producer, target, backend, link, mode, config, producer_path):
+def admit(destination, previous, source, producer, target, backend, link, mode, config, producer_path, build_root=None):
     destination = Path(destination)
     source = Path(source).resolve(strict=True)
     name = "p3b-cache-identity.sdn"
@@ -72,7 +72,8 @@ def admit(destination, previous, source, producer, target, backend, link, mode, 
         old = Path(previous)
         for component in (old, *old.parents):
             regular(component, directory=True)
-        if destination.resolve().is_relative_to(old.resolve()):
+        fresh_root = Path(build_root) if build_root else destination
+        if fresh_root.resolve().is_relative_to(old.resolve()):
             raise ValueError("fresh cache must be outside previous cache")
         if (old / name).exists():
             regular(old / name)
@@ -83,14 +84,18 @@ def admit(destination, previous, source, producer, target, backend, link, mode, 
             raise ValueError("P3b cache identity mismatch")
         if not clean:
             raise ValueError("P3b cache continuation requires clean compiler sources")
+        if build_root:
+            fresh_root.mkdir(parents=True, exist_ok=False)
     destination.mkdir(parents=True, exist_ok=False)
     if previous:
         old_hir = old / "hir"
-        regular(old_hir, directory=True)
+        if old_hir.exists() or old_hir.is_symlink():
+            regular(old_hir, directory=True)
         hir = destination / "hir"
         hir.mkdir()
         count = 0
-        for path in old_hir.iterdir():
+        rejected = 0
+        for path in (old_hir.iterdir() if old_hir.exists() else ()):
             if not re.fullmatch(r"[0-9a-f]{64}\.parser-v4\.hir", path.name):
                 continue
             regular(path)
@@ -101,12 +106,11 @@ def admit(destination, previous, source, producer, target, backend, link, mode, 
                     or b"frontend-exe=" + producer.encode() + b";" not in header
                     or checksum != b"C " + hashlib.sha256(body).hexdigest().encode()
                     or not body):
-                raise ValueError(f"invalid parser HIR entry: {path.name}")
+                rejected += 1
+                continue
             (hir / path.name).write_bytes(data)
             count += 1
-        if not count:
-            raise ValueError("previous cache has no completed parser HIR entries")
-        print(f"P3b admitted {count} parser HIR entries")
+        print(f"P3b admitted {count} parser HIR entries, skipped {rejected} invalid entries")
     with (destination / name).open("x", encoding="utf-8") as receipt:
         receipt.write(record)
 

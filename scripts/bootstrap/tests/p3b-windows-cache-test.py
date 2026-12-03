@@ -29,6 +29,7 @@ def main():
 
         cache = root / "fresh"
         invoke("fresh", "", settings, True)
+        assert "admitted 0" in invoke("empty", cache, settings, True)
         hir = cache / "hir"
         hir.mkdir()
         name = "2" * 64 + ".parser-v4.hir"
@@ -45,9 +46,14 @@ def main():
             changed = settings.copy()
             changed[index] += "-changed"
             assert "mismatch" in invoke("wrong" + str(index), cache, changed, False)
+        child = cache / "nested" / "build"
+        result = invoke(child / "phase3-b" / "cache", cache, [*settings, str(child)], False)
+        assert "outside previous cache" in result
+        assert not (cache / "nested").exists()
         (hir / name).write_bytes(envelope[:-1])
-        assert "invalid parser HIR" in invoke("corrupt", cache, settings, False)
-        assert not (root / "corrupt" / "p3b-cache-identity.sdn").exists()
+        output = invoke("corrupt", cache, settings, True)
+        assert "admitted 0" in output and "skipped 1" in output
+        assert not (root / "corrupt" / "hir" / name).exists()
     print("Windows P3b cache admission controls passed")
 
 
