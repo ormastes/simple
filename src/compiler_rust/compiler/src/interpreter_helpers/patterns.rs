@@ -109,9 +109,6 @@ pub(crate) fn bind_pattern(pattern: &Pattern, value: &Value, env: &mut Env) -> b
 
 // === Helper functions to reduce duplication in interpreter.rs ===
 
-/// Handle functional update expression: target.&method(args)
-/// Returns Ok(Some(new_value)) if successfully processed, Ok(None) if not applicable
-#[allow(clippy::too_many_arguments)] // reason: ABI-locked or codegen entry signature; refactoring would break caller contract
 fn arrow_update_result_replaces(recv: &Value, result: &Value) -> bool {
     match (recv, result) {
         (_, Value::Nil) => false,
@@ -120,6 +117,9 @@ fn arrow_update_result_replaces(recv: &Value, result: &Value) -> bool {
     }
 }
 
+/// Handle functional update expression: target.&method(args)
+/// Returns Ok(Some(new_value)) if successfully processed, Ok(None) if not applicable
+#[allow(clippy::too_many_arguments)] // reason: ABI-locked or codegen entry signature; refactoring would break caller contract
 pub(crate) fn handle_functional_update(
     target: &Expr,
     method: &str,
@@ -194,18 +194,35 @@ pub(crate) fn handle_functional_update(
                 ErrorContext::new().with_code(codes::INVALID_PATTERN),
             ));
         };
-        let assign = simple_parser::ast::AssignmentStmt {
-            span: simple_parser::token::Span { start: 0, end: 0, line: 0, column: 0 },
-            target: target.clone(),
-            op: simple_parser::ast::AssignOp::Assign,
-            value: Expr::MethodCall {
-                receiver: Box::new(target.clone()),
-                method: method.to_string(),
-                args: args.to_vec(),
-                generic_args: vec![],
-            },
+        // const/val rules for the place are the ordinary assignment path's.
+        let old_field = evaluate_expr(target, env, functions, classes, enums, impl_methods)?;
+        let method_call = Expr::MethodCall {
+            receiver: Box::new(target.clone()),
+            method: method.to_string(),
+            args: args.to_vec(),
+            generic_args: vec![],
         };
-        crate::interpreter::exec_assignment(&assign, env, functions, classes, enums, impl_methods)?;
+        // Persists in-place mutation of the field (e.g. `h.items->push(v)`).
+        let (result, update) =
+            handle_method_call_with_self_update(&method_call, env, functions, classes, enums, impl_methods)?;
+        if let Some((n, v)) = update {
+            env.insert(n, v);
+        }
+        if arrow_update_result_replaces(&old_field, &result) {
+            // Assign through the ordinary path; the value is bound to a
+            // private temp so the method is not evaluated a second time.
+            const TMP: &str = "__arrow_update_result";
+            env.insert(TMP.to_string(), result);
+            let assign = simple_parser::ast::AssignmentStmt {
+                span: simple_parser::token::Span { start: 0, end: 0, line: 0, column: 0 },
+                target: target.clone(),
+                op: simple_parser::ast::AssignOp::Assign,
+                value: Expr::Identifier(TMP.to_string()),
+            };
+            let assigned = crate::interpreter::exec_assignment(&assign, env, functions, classes, enums, impl_methods);
+            env.remove(TMP);
+            assigned?;
+        }
         let root_value = env.get(root_name).cloned().unwrap_or(Value::Nil);
         Ok(Some((root_name.clone(), root_value)))
     } else {
@@ -1149,7 +1166,13 @@ pub(crate) fn handle_method_call_with_self_update(
     // through to a plain method call and dropped the result.
     if let Expr::FunctionalUpdate { target, method, args } = value_expr {
         let update = handle_functional_update(target, method, args, env, functions, classes, enums, impl_methods)?;
-        return Ok((Value::Nil, update));
+        // Value position (`let y = x->m(a)`, tail, argument) yields the
+        // updated place, matching `x = x.m(a)` followed by reading `x`.
+        let value = match (&update, target.as_ref()) {
+            (Some((_, v)), Expr::Identifier(_)) => v.clone(),
+            _ => evaluate_expr(target, env, functions, classes, enums, impl_methods)?,
+        };
+        return Ok((value, update));
     }
     if let Expr::MethodCall { receiver, .. } = value_expr {
         if let Some(name) = crate::interpreter::expr::receiver_root_identifier(receiver) {
