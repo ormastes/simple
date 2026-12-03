@@ -1105,50 +1105,64 @@ half of Fix 2 and the literal-factory half of Fix 3 to
 
 Evidence. Pure-Simple compiler source executed by the seed
 `bin/local/simple` (54,272,768 bytes, 2026-12-03 09:04:52, sha256 prefix
-`ea197a5440096eb5`), `MemoryMax=12G`, base `95d9df62c3d`.
+`ea197a5440096eb5`), `MemoryMax=12G`. Red runs: a detached worktree at the
+base `95d9df62c3d` with the committed spec files. Green runs: this branch
+rebased on `bfa2ce780a8`.
 
 - MIR shape, `test/01_unit/compiler/50.mir/object_lend_factory_release_spec.spl`:
-  red 14 of 22 on the base (the 8 lend, factory and loop-exit cases), green
-  22 of 22. Zero frees for a callee that returns, aliases, boxes, stores in
-  an array or a global, captures, calls a `fn` or `me` method on, wraps in an
-  Option, matches on or forwards its parameter; for a named argument; for a
-  factory result used as a receiver, aliased, captured, returned, wrapped or
-  loop-carried; and for a "factory" that returns a global, a parameter, a
-  stored local or a conditional.
+  red 14 of 24 on the base (the lend, factory, loop-exit, `defer` and total
+  cases; 8 frees where 28 are expected), green 24 of 24. Zero frees for a
+  callee that returns, aliases, boxes, stores in an array or a global,
+  captures, calls a `fn` or `me` method on, wraps in an Option, matches on or
+  forwards its parameter; for a named argument; for a factory result used as
+  a receiver, aliased, captured, returned, wrapped or loop-carried; and for a
+  "factory" that returns a global, a parameter, a stored local or a
+  conditional. `while`, `for` over a range, `for` over an array and `loop:`
+  each release on `continue`, `break` and fall-through.
 - Executed code, `test/01_unit/compiler/backend/k1_jit_object_lend_factory_release_exec_spec.spl`:
-  red on the base (2 frees where 18 are expected), green 3 of 3. Eight
-  instances stay alive across the churn and are read after it. The fixture
-  also runs a top-level `defer` that lends the local, a nested `break`, and
-  `continue`.
+  red 1 of 3 on the base (4 frees where 26 are expected; the checksum is
+  already right there), green 3 of 3. Eight instances stay alive across the
+  churn and are read after it. The fixture also runs a top-level `defer` that
+  lends the local, a nested `break`, and `continue` in `while`, `for` and
+  `loop:`, each with an outer local read after the loop.
+- Fatal lowering errors: the proof re-checks report through `error_fatal`,
+  which a free count cannot see. Every fixture of the four specs (slice 1 and
+  slice 2, release on and off) now expects an empty fatal list.
 - Memory safety: the exec spec passes with `SIMPLE_MEM_HARDEN=1`, with
   `SIMPLE_ARRAY_FREE_QUARANTINE=1`, and with both at 1,000,000 iterations
-  (exit 0, no HIT line, no double-free line, checksum equal).
+  (exit 0, no HIT line, no double-free line, checksum equal). HARDEN is the
+  knob that observes instance blocks; QUARANTINE covers array frees only.
 - Positive control (`OBJ_RELEASE_CONTROL=1`, every `rt_free` of `main`
   doubled in the MIR): with `SIMPLE_MEM_HARDEN=1` the run dies with
   `SIMPLE_MEM_HARDEN: double free of block ... (size 16 bytes)`; plain, glibc
   aborts with `double free or corruption (fasttop)`.
-- RSS at 2,000,000 iterations (12,000,000 instances), order on, off, off, on:
+- Memory at 2,000,000 iterations (12,000,000 instances), run order on, off,
+  off, on. The figure is the cgroup `memory.peak` of the run's scope (the
+  whole runner, compiler included):
 
-  | lowering | max RSS | wall |
+  | lowering | cgroup peak | wall |
   |---|---|---|
-  | release on | 1,444,808 KB | 123.2 s and 131.8 s |
-  | release off (`OBJ_RELEASE_OFF=1`) | 2,599,940 KB | 136.6 s and 122.3 s |
-  | release on, 100,000 iterations | 1,448,132 KB | 123.9 s |
+  | release on | 2,151,915,520 and 2,275,278,848 bytes | 136.0 s and 144.0 s |
+  | release off (`OBJ_RELEASE_OFF=1`) | 3,433,865,216 and 3,346,731,008 bytes | 143.3 s and 137.3 s |
+  | release on, 100,000 iterations | 2,161,672,192 bytes | 132.2 s |
+  | release off, 100,000 iterations | 2,314,944,512 bytes | 139.0 s |
 
-  One on run and one off run reported only the runner parent (about
-  280 MB), so each side has one RSS reading. Off grows by about 1,155 MB;
-  on matches the 100,000-iteration run. Wall time is the seed interpreting
-  the compiler and shows no difference.
-- Reruns, all green: `literal_object_local_release_spec` 15 of 15 (pins
-  moved: `esc_arg` and `esc_field` now free one block each, total 7), the
-  slice-1 exec spec 3 of 3 with HARDEN (10 frees), `returned_struct_free_spec`
-  11 of 11, `returned_struct_nested_free_spec` 9 of 9,
-  `returned_result_free_spec` 10 of 10.
+  Off grows by about 1.1 GB from 100,000 to 2,000,000 iterations; on does
+  not grow. Wall time is the seed interpreting the compiler and shows no
+  difference.
+- Reruns on the rebased tip, all green: `literal_object_local_release_spec`
+  16 of 16 (pins moved: `esc_arg` and `esc_field` now free one block each,
+  total 7), the slice-1 exec spec 3 of 3 with HARDEN and QUARANTINE (10
+  frees), `returned_struct_free_spec` 11 of 11,
+  `returned_struct_nested_free_spec` 9 of 9, `returned_result_free_spec`
+  13 of 13.
 
 Not ported: method receivers and method arguments, transitive lends,
 forwarding, recursive and conditional factories, Fix 4 to Fix 6, and the
-array release S1 to S3. Closures do not run on this lane
-(`rt_closure_get_capture` is unbound), so closure cases are MIR-shape only.
+array release S1 to S3. Closures and array literals do not run on this lane
+(`rt_closure_get_capture`, `rt_array_push` are unbound), so those cases are
+MIR-shape only. No spec makes the fail-closed paths fire (revoked lend, lend
+count mismatch, non-literal factory result).
 
 ## Not covered (still leaks)
 
