@@ -115,3 +115,39 @@ first frame 1,907 ms, `device_readback`, 0 px, capacity 41 KB/frame; before,
 KB/frame. Callers that create an unpinned 2D engine above 1920x1080 (for
 example `Engine2D.create`, the Skia bridge with backend ""/"auto") now get
 vulkan when the device proves viable, and software otherwise.
+
+## 2026-12-03 — R7: GUI `auto` at 4K, CPU first frame + deferred device (decision D1)
+
+Binary: deployed seed `bin/local/simple` sha256 `ea197a5440096eb5`, 54,272,768 B, 2026-12-03 09:04
+(vulkan,cuda). Probe: `test/05_perf/graphics_2d/gpu_4k_sweep_probe.spl`, 3840x2160, 10 timed
+frames, frames released, NVIDIA ICD, flock-serialised, alternated order, host load 33-62.
+`auto` = shipped unpinned request (the band is off, so CPU). `auto_gpu` = `auto` with the D1 band
+on: the first frame comes from the window's CPU engine, then `start_deferred_devices()` runs, timed
+apart as `device_start`.
+
+| scene | lane | first ms | steady median ms | p95 ms | ratio vs sw | rss_total MB | hwm MB | px diff |
+|---|---|---|---|---|---|---|---|---|
+| gui | software (3 rounds) | 546 / 487 / 752 | 296 / 300 / 302 | 298-475 | 1 | -76..133 | 2272-2331 | 0 |
+| gui | auto (shipped) | 630 | 305 | 575 | 1.03 | -14 | 2341 | 0 |
+| gui | auto_gpu (3 rounds) | 974 / 318 / 931 (CPU) | 125 / 129 / 114 | 148-195 | 0.42 / 0.43 / 0.38 | 224-261 | 2238-2358 | 0 |
+| gui_form2 | software (3 rounds) | 948 / 1243 / 674 | 338 / 329 / 324 | 441-614 | 1 | -96..471 | 2242-2439 | 0 |
+| gui_form2 | auto (shipped) | 528 | 328 | 631 | 0.97 | -160 | 2288 | 0 |
+| gui_form2 | auto_gpu (3 rounds) | 828 / 351 / 975 (CPU) | 127 / 126 / 133 | 134-154 | 0.38 / 0.38 / 0.41 | 134-281 | 2255-2343 | 0 |
+| ide (retained) | software / vulkan (3 rounds) | 709-860 / 973-3683 | 56 / 56 / 36 vs 43 / 40 / 60 | — | 0.76 / 0.70 / 1.69 | — | 2208-2396 | 0 |
+| ide_oneshot | software / vulkan | 78 / 608 | 63 / 64 | — | 1.02 | 448 / 598 | 2435 / 2647 | 0 |
+
+Deferred device start (off the first-frame path): 0.39-6.3 s per window, six runs.
+
+The `auto_gpu` first frame runs the same CPU code path as software. It differs from software by
+-169 to +428 ms across rounds, which is load noise; in two of three rounds it was under 300 ms.
+
+Verdict: steady vulkan is at or below 0.5x software on two forms. The IDE frame is not (0.70-1.69x
+retained, about 1.0x one-shot), so the D1 bar is **not met**. The band is opt-in
+(`SIMPLE_GUI_AUTO_GPU=4k`; unset or `off` is the default, any other value is reported as an
+error and leaves it off). The IDE does not use the GUI window band:
+it resolves `auto` through `engine2d_auto_lane("gui", 960, 600)`.
+
+Band keying: `SIMPLE_GUI_AUTO_GPU=4k` keys the band on the compositor output (3840x2160 pixels or
+more) plus a window floor of 3840x1920 (7,372,800 px). A maximized hosted window on a 3840x2160
+output has 3832x2020 content (7,740,640 px), so it is in the band. Smaller windows were not
+measured and stay on CPU.

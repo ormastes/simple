@@ -164,9 +164,9 @@ impl JsInterpreter:
             JsStatement.ClassDecl(name, parent_name, constructor, methods):
                 return self._nest_out(self.exec_class_decl(name, parent_name, constructor, methods, env), 2)
             JsStatement.LetDecl(name, init):
-                return self._nest_out(self.exec_var_decl(name, init, env), 2)
+                return self._nest_out(self.exec_var_decl(name, init, false, env), 2)
             JsStatement.ConstDecl(name, init):
-                return self._nest_out(self.exec_var_decl(name, init, env), 2)
+                return self._nest_out(self.exec_var_decl(name, init, true, env), 2)
             JsStatement.DestructVarDecl(pattern, init, kind):
                 return self._nest_out(self.exec_destruct_decl(pattern, init, kind, env), 2)
             JsStatement.DoWhile(cond, body):
@@ -205,7 +205,11 @@ impl JsInterpreter:
     # parser put at the start of the body.
     me exec_var_stmt(name: text, init: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
         val value = self.eval_expression(init, env)?
-        self.env_stack.define_var(self.env_stack.var_scope(env), name, value)
+        val scope = self.env_stack.var_scope(env)
+        if scope == self.global_env:
+            self._define_global_var(name, value, true)
+        else:
+            self.env_stack.define_var(scope, name, value)
         Ok(value)
 
     # True when `name` is already bound in the global environment (an explicit
@@ -214,7 +218,7 @@ impl JsInterpreter:
         if self.lookup_global_value(name).is_some():
             return true
         if self.host_window_id >= 0:
-            if name == "window" or name == "self":
+            if name == "window" or name == "self" or name == "globalThis":
                 return true
             if self.object_store.find_prop_slot(self.host_window_id, name) >= 0:
                 return true
@@ -239,7 +243,7 @@ impl JsInterpreter:
         if (name == "setImmediate" or name == "clearImmediate" or name == "setTimeout"
             or name == "clearTimeout" or name == "requestAnimationFrame" or name == "cancelAnimationFrame"):
             return true
-        if _js_is_polyfilled_builtin(name):
+        if _js_is_polyfilled_builtin(name) or self._is_builtin_global_name(name):
             return true
         name == "Array" or name == "Object" or name == "Function"
 
@@ -253,7 +257,7 @@ impl JsInterpreter:
             return
         for name in names:
             if not self._global_already_bound(name):
-                self.env_stack.define_var(scope, name, JsValue.Undefined)
+                self._define_global_var(name, JsValue.Undefined, true)
 
     # Bind a for-in/of loop variable for one iteration. A `var` head
     # (var_head) also writes the function-scoped binding, which outlives the
@@ -261,21 +265,44 @@ impl JsInterpreter:
     me _bind_loop_var(iter_env: i64, env: i64, binding: text, var_head: bool, value: JsValue):
         self.env_stack.define_var(iter_env, binding, value)
         if var_head:
-            self.env_stack.define_var(self.env_stack.var_scope(env), binding, value)
+            val vscope = self.env_stack.var_scope(env)
+            if vscope == self.global_env:
+                self._define_global_var(binding, value, true)
+            else:
+                self.env_stack.define_var(vscope, binding, value)
 
-    # let/const declaration (block-scoped: the current env)
-    me exec_var_decl(name: text, init: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
+    me _bind_decl_name(name: text, value: JsValue, kind: text, env: i64):
+        if kind == "var":
+            val scope = self.env_stack.var_scope(env)
+            if scope == self.global_env:
+                self._define_global_var(name, value, true)
+            else:
+                self.env_stack.define_var(scope, name, value)
+        elif env == self.global_env:
+            self.env_stack.define_global_lexical(name, value, kind == "const")
+        else:
+            self.env_stack.define_var(env, name, value)
+
+    # let/const declaration (block-scoped: the current env; top-level goes into
+    # global_lexical so it does not leak onto window).
+    me exec_var_decl(name: text, init: JsExpression, is_const: bool, env: i64) -> JsBrowserResult<JsValue>:
         val value = self.eval_expression(init, env)?
-        self.env_stack.define_var(env, name, value)
+        if env == self.global_env:
+            self.env_stack.define_global_lexical(name, value, is_const)
+        else:
+            self.env_stack.define_var(env, name, value)
         Ok(value)
 
     # Destructuring declaration: const {a, b} = obj; const [x, y] = arr
     me exec_destruct_decl(pattern: JsExpression, init: JsExpression, kind: text, env: i64) -> JsBrowserResult<JsValue>:
         val value = self.eval_expression(init, env)?
-        self._bind_pattern(pattern, value, if kind == "var": self.env_stack.var_scope(env) else: env)
+        self._bind_pattern_kind(pattern, value, kind, env)
         Ok(value)
 
     me _bind_pattern(pattern: JsExpression, value: JsValue, env: i64):
+        self._bind_pattern_kind(pattern, value, "let", env)
+
+    me _bind_pattern_kind(pattern: JsExpression, value: JsValue, kind: text, env: i64):
         match pattern:
             JsExpression.ObjectPattern(props):
                 match value:
@@ -284,7 +311,7 @@ impl JsInterpreter:
                         while i < props.len():
                             val dp = props[i]
                             val bound_val = self.get_object_property(id, dp.key)
-                            self._bind_target(dp.value, bound_val, env)
+                            self._bind_target_kind(dp.value, bound_val, kind, env)
                             i = i + 1
                     _: pass_dn
             JsExpression.ArrayPattern(elements):
@@ -297,7 +324,7 @@ impl JsInterpreter:
                         _: pass_dn
                 match self.iterable_values_up_to(value, want):
                     Ok(Some(values)):
-                        self._bind_pattern(pattern, JsValue.Array(id: self.object_store.create_array_from(values)), env)
+                        self._bind_pattern_kind(pattern, JsValue.Array(id: self.object_store.create_array_from(values)), kind, env)
                         return
                     _: pass_dn
                 match value:
@@ -316,10 +343,10 @@ impl JsInterpreter:
                                                 rest.push(self.object_store.get_by_index(id, ri))
                                                 ri = ri + 1
                                             val rest_id = self.object_store.create_array_from(rest)
-                                            self.env_stack.define_var(env, name, JsValue.Array(id: rest_id))
+                                            self._bind_decl_name(name, JsValue.Array(id: rest_id), kind, env)
                                         _: pass_dn
                                 _:
-                                    self._bind_target(elem, self.object_store.get_by_index(id, i), env)
+                                    self._bind_target_kind(elem, self.object_store.get_by_index(id, i), kind, env)
                             i = i + 1
                     _: pass_dn
             _: pass_dn
@@ -327,9 +354,12 @@ impl JsInterpreter:
     # One destructuring target: a name, a nested pattern, or `target = default`
     # (the default is evaluated only when the value is undefined).
     me _bind_target(target: JsExpression, value: JsValue, env: i64):
+        self._bind_target_kind(target, value, "let", env)
+
+    me _bind_target_kind(target: JsExpression, value: JsValue, kind: text, env: i64):
         match target:
             JsExpression.Identifier(name):
-                self.env_stack.define_var(env, name, value)
+                self._bind_decl_name(name, value, kind, env)
             JsExpression.Assignment(inner, default_expr):
                 var v = value
                 match value:
@@ -338,9 +368,9 @@ impl JsInterpreter:
                             Ok(dv): v = dv
                             Err(_): pass_dn
                     _: pass_dn
-                self._bind_target(inner, v, env)
+                self._bind_target_kind(inner, v, kind, env)
             _:
-                self._bind_pattern(target, value, env)
+                self._bind_pattern_kind(target, value, kind, env)
 
     # Do-while loop
     me exec_do_while(cond: JsExpression, body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
@@ -548,7 +578,10 @@ impl JsInterpreter:
         val js_fn = JsFunction.make(name, params, body, env, false)
         self.functions.push(js_fn)
         val fn_val = JsValue.Function(id: fn_id)
-        self.env_stack.define_var(env, name, fn_val)
+        if env == self.global_env:
+            self._define_global_var(name, fn_val, true)
+        else:
+            self.env_stack.define_var(env, name, fn_val)
         Ok(fn_val)
 
     # Try/catch/finally
@@ -920,7 +953,10 @@ impl JsInterpreter:
                 # Track constructor → prototype mapping for new operator
                 self._register_class_proto(ctor_id, proto_id)
                 val class_val = JsValue.Function(id: ctor_id)
-                self.env_stack.define_var(env, name, class_val)
+                if env == self.global_env:
+                    self.env_stack.define_global_lexical(name, class_val, false)
+                else:
+                    self.env_stack.define_var(env, name, class_val)
                 # Static methods, accessors and fields live on the class itself.
                 val class_props_id = self._js_prop_id_w(class_val)
                 var si = 0

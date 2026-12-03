@@ -16,6 +16,7 @@ The fixture exercises the normal user-visible indexing syntax, not a test-only c
 | Byte one-past-end, extreme negative and positive | Checked zero sentinel, no diagnostic |
 | Byte negative relative index | Last byte of nonempty input, zero for empty |
 | Generic word one-past-end | Exit 1, no successful stdout, bounds diagnostic |
+| Generic word index computed from input length | Index zero prints 11. Index −1 exits 1 with empty stdout and a bounds diagnostic. |
 | Stale/missing/duplicate receipt fields | Fail acceptance preflight |
 | Missing/unknown mode | Exit 2 without outputs |
 

@@ -1219,7 +1219,7 @@ moves this proof with it. Tests:
 - Trap: a holder that is itself only field-read is released. In
   `val b = Box(held: p); b.held.x` the `Box` block is freed and `p` is kept.
 - Measured: 8,000,000 instances cost 576 MB with the release off and nothing
-  with it on. Not ported: seed Fix 2 to Fix 6 and the array release S1 to S3.
+  with it on. The slice 2 section below ports part of Fix 2 and Fix 3.
   See `doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md`.
 
 ## Fresh struct call-argument temporaries, pure-Simple twin (2026-12-03)
@@ -1257,3 +1257,57 @@ twin" in `doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`.
 
 Tests: `struct_literal_inline_field_in_place.rs`,
 `struct_param_copy_exit_free.rs`, `returned_result_free.rs`.
+
+
+## 2026-12-03 — pure-Simple twin, slice 2: factory results, lends, loop exits (todo 611)
+
+- Same opt-in (`free_literal_object_locals`), same frames. All of it is in
+  `returned_struct_free_v1.spl` below the slice-2 banner.
+- Two per-module summaries, built by `compute_object_borrow_summaries_v1`:
+  - `object_borrow_params`: link name to one entry per parameter. The entry is
+    the struct or class symbol id when every mention of the parameter is a
+    field chain (`rsf_escape_scan_v1 == 0`), else -1.
+  - `fresh_object_returns`: link name to the result's symbol id. Every
+    `return e` and the tail must be a literal of the declared return type, or
+    a local bound once to one and otherwise only field-accessed.
+- Caller rule (`scan_object_release_let_v1`): the bare-mention count of the
+  local must equal its lend count (`rsf_object_lend_count_v1`). A lend is a
+  positional argument of a direct call at a borrowed parameter of the same
+  symbol. Named arguments and an arity mismatch are not lends.
+- Lowering re-checks, as in the seed:
+  - A lend is confirmed in `lower_call` when the call left
+    `last_plain_struct_call_name` equal to the summarized link. An unconfirmed
+    lend revokes the release. If a free was already emitted on an earlier
+    edge it is a fatal `internal: object release proof failed` error.
+  - A factory body is checked at each `return` and at the tail: the result
+    local must be in `literal_object_dest_locals`. Otherwise it is a fatal
+    `internal: fresh object factory result is not a literal instance` error.
+  - A caller binding of a factory result is released only when it holds the
+    result of the plain direct call of that factory.
+- `break` and `continue` release every frame whose recorded
+  `loop_stack.len()` (`returned_struct_release_frame_loops`) is at least the
+  current one. The frames stay on the stack. `?` exits already released in
+  slice 1; they share the `return` path.
+- Trap: a top-level `defer` is not a HIR node. The frontend replays its body
+  as plain statements before each `return` and at the end of the body
+  (`convert_nodes.spl`, bug #172), and saves the return value first. So the
+  release follows the deferred body. The exec spec runs this shape.
+- Trap: closures do not run on this lane yet (`rt_closure_get_capture` is
+  unbound in the provider table), so closure negatives are MIR-shape only.
+- Trap: ineligible definitions poison by bare name. A method named `take`
+  drops a free function `take` from both summaries (fail-safe: it leaks).
+- Not ported: method receivers and method arguments, transitive lends,
+  forwarding and conditional factories, unbound temporaries (Fix 4), heap
+  field values (Fix 5, 6), and the array release S1 to S3.
+- Specs: `test/01_unit/compiler/50.mir/object_lend_factory_release_spec.spl`
+  and `test/01_unit/compiler/backend/k1_jit_object_lend_factory_release_exec_spec.spl`.
+  `OBJ_RELEASE_CONTROL=1` on the exec spec doubles the frees of `main`;
+  `SIMPLE_MEM_HARDEN=1` then reports `double free of block`.
+- Overlap with the argument-temporary pass (`release_struct_arg_temps_v1`,
+  `free_returned_structs`): the two cannot free one value. That pass frees
+  only an unbound call-expression argument; the lend release frees only a
+  `Let`-bound local passed as a bare name. A binding of a
+  `fresh_struct_returns` call belongs to the returned-struct scan
+  (`call_link != ""`), and the lend scan stands down for it. The exec spec
+  runs the three shapes with both opt-ins on. The per-function slice state is
+  saved and restored around a nested `lower_function`, like the frames.

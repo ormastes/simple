@@ -56,6 +56,10 @@ fn exec_expected(n: i64) -> i64:
     # keep = 16, take(lent) = 111, made = 42
     churn + 13 + 4 + 625 + 16 + 111 + 42
 
+# Fatal MIR lowering errors of every fixture lowered so far (must stay empty:
+# the todo 611 proof re-checks report through `error_fatal`).
+var _LIT_EXEC_FATALS = ""
+
 fn exec_lower(src: text, enabled: bool) -> MirModule:
     val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
     var modules: Dict<text, Module> = {}
@@ -69,7 +73,11 @@ fn exec_lower(src: text, enabled: bool) -> MirModule:
     var mir_lowering = MirLowering.new(hir.symbols)
     mir_lowering.free_literal_object_locals = enabled
     mir_lowering.prescan_module_struct_names(providers, "app.main")
-    mir_lowering.lower_module(hir)
+    val lowered = mir_lowering.lower_module(hir)
+    for lowering_error in mir_lowering.errors:
+        if lowering_error.fatal:
+            _LIT_EXEC_FATALS = _LIT_EXEC_FATALS + lowering_error.message + "; "
+    lowered
 
 fn exec_rt_free_calls(mir: MirModule) -> i64:
     var count = 0
@@ -101,11 +109,12 @@ describe "literal-bound object release on the Cranelift JIT lane":
         val n = exec_churn_count()
         val enabled = (env_get("LIT_RELEASE_OFF") ?? "") != "1"
         val mir = exec_lower(exec_source(n), enabled)
+        expect(_LIT_EXEC_FATALS).to_equal("")
         if enabled:
-            # churn: p and s; skip: fall-through only (break and continue
-            # edges keep the instance); early: return edge and fall-through;
-            # main: keep
-            expect(exec_rt_free_calls(mir)).to_equal(6)
+            # churn: p and s; skip: fall-through, continue and break edges
+            # (slice 2); early: return edge and fall-through; main: keep,
+            # lent (lent to `take`) and made (factory result), slice 2
+            expect(exec_rt_free_calls(mir)).to_equal(10)
         else:
             expect(exec_rt_free_calls(mir)).to_equal(0)
         expect(exec_verdict(k1_jit_lane_run_modules_v1([mir]))).to_equal("success:{exec_expected(n)}")

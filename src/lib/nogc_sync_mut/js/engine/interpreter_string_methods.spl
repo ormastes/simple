@@ -1587,7 +1587,10 @@ impl JsInterpreter:
                 val dst = base + ops[at + 1]
                 val gname = names[ops[at + 5]]
                 var resolved = false
-                if ops[at + 4] == 0 and self.env_stack.frames.len() > 0:
+                if self.env_stack.has_global_lexical(gname):
+                    _bc_unbox(r_tags, r_nums, r_ints, r_vals, dst, self.env_stack.global_lexical[gname])
+                    resolved = true
+                elif ops[at + 4] == 0 and not self._host_global_attached(gname) and self.env_stack.frames.len() > 0:
                     val gframe = self.env_stack.frames[global_scope]
                     if gframe.bindings.has(gname):
                         val gv = gframe.bindings[gname]
@@ -1621,7 +1624,20 @@ impl JsInterpreter:
             elif op == JS_BC_PUTG:
                 val v = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1])
                 val gname = names[ops[at + 5]]
-                self.env_stack.define_var(global_scope, gname, v)
+                val decl_kind = ops[at + 3]
+                if decl_kind == 2:
+                    self.env_stack.define_global_lexical(gname, v, false)
+                elif decl_kind == 3:
+                    self.env_stack.define_global_lexical(gname, v, true)
+                elif decl_kind == 1:
+                    self._define_global_var(gname, v, true)
+                elif self.env_stack.global_const.has(gname):
+                    thrown_val = JsValue.String(v: "TypeError: Assignment to constant variable '" + gname + "'")
+                    throw_pc = pc - 1
+                    vm_throwing = true
+                    continue
+                else:
+                    val _ = self._assign_var_binding(global_scope, gname, v)
 
             elif op == JS_BC_CALL or op == JS_BC_CALLM or op == JS_BC_CALLI or op == JS_BC_NEW:
                 val a = ops[at + 1]
@@ -1643,7 +1659,10 @@ impl JsInterpreter:
                     else:
                         match exprs[e]:
                             JsExpression.Identifier(cname):
-                                if self.env_stack.frames.len() > 0:
+                                if self.env_stack.has_global_lexical(cname):
+                                    callee_val = self.env_stack.global_lexical[cname]
+                                    callee_ready = true
+                                elif not self._host_global_attached(cname) and self.env_stack.frames.len() > 0:
                                     val gframe = self.env_stack.frames[global_scope]
                                     if gframe.bindings.has(cname):
                                         val gv = gframe.bindings[cname]
