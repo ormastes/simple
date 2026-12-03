@@ -219,6 +219,72 @@ pub fn open_verified_windows_rc1_staged_artifact(root: text, version: text, atte
             if not owner.close(): return Err("Cannot close rejected retained Windows promotion artifact: " + reason)
             return Err(reason)
 
+# One bounded owner for the complete selected promotion inventory. All ten
+# descriptors are retained before any consumer receives a successful result.
+# Consumers must not close individual descriptors or reopen their paths.
+class WindowsRc1RetainedPromotionBatch:
+    names: [text]
+    owners: [RetainedFile]
+    var closed: bool
+
+    me close() -> bool:
+        if self.closed: return false
+        self.closed = true
+        _close_promotion_owners(self.owners)
+
+fn _close_promotion_owners(owners: [RetainedFile]) -> bool:
+    var closed_all = true
+    for item in owners:
+        var owner = item
+        if not owner.close(): closed_all = false
+    closed_all
+
+@allow(primitive_api) # reason: existing immutable candidate attempt lookup
+pub fn open_verified_windows_rc1_staged_batch(root: text, version: text, attempt: i64,
+        state_digest: text, target: text, staging_dir: text, expected: WindowsRc1PromotionEvidence) -> Result<WindowsRc1RetainedPromotionBatch, text>:
+    verify_windows_rc1_staged_promotion(root, version, attempt, state_digest, target, staging_dir, expected)?
+    val names = windows_rc1_staged_promotion_names()
+    var owners: [RetainedFile] = []
+    for name in names:
+        val opened = retained_file_open_under_root_v1(staging_dir, name, 1099511627776u64)
+        match opened:
+            case Err(reason):
+                if not _close_promotion_owners(owners): return Err("Cannot close partial Windows promotion batch: " + reason)
+                return Err(reason)
+            case Ok(owner): owners.push(owner)
+    val batch = WindowsRc1RetainedPromotionBatch(names: names, owners: owners, closed: false)
+    match verify_windows_rc1_retained_batch(root, version, attempt, state_digest, expected, batch):
+        case Ok(_): Ok(batch)
+        case Err(reason):
+            if not _close_promotion_owners(owners): return Err("Cannot close rejected Windows promotion batch: " + reason)
+            Err(reason)
+
+# Revalidate the exact retained bytes and authority at the consumer boundary.
+# This does not attest the bytes received remotely or authorize publication.
+@allow(primitive_api) # reason: existing immutable candidate attempt lookup
+pub fn verify_windows_rc1_retained_batch(root: text, version: text, attempt: i64,
+        state_digest: text, expected: WindowsRc1PromotionEvidence, batch: WindowsRc1RetainedPromotionBatch) -> Result<(), text>:
+    val names = windows_rc1_staged_promotion_names()
+    val digests = expected.artifact_sha256 + [expected.artifact_manifest_sha256, expected.qualification_sha256]
+    if batch.closed or batch.names != names or batch.owners.len() != names.len() or digests.len() != names.len() or expected.artifact_names != windows_rc1_package_artifact_names() or expected.state_digest != state_digest:
+        return Err("Windows RC1 retained promotion batch does not match selected inventory")
+    val status = load_candidate_status(root, version, attempt)
+    if not status.valid or not status.admission_present or status.state_digest != state_digest or status.candidate_identity != expected.candidate_identity or status.candidate.commit_sha != expected.commit_sha or status.admission.artifact_manifest_sha256 != expected.artifact_manifest_sha256 or status.admission.qualification_receipt_sha256 != expected.qualification_sha256:
+        return Err("Windows RC1 retained promotion batch admission changed")
+    val manifest_owner = batch.owners[8]
+    if manifest_owner.size > 16384u64: return Err("Windows RC1 retained promotion manifest exceeds its bound")
+    val manifest_bytes = retained_file_read_exact_at(manifest_owner, 0u64, manifest_owner.size as i64)?
+    if package_bytes_sha256(manifest_bytes)? != status.admission.artifact_manifest_sha256:
+        return Err("Windows RC1 retained promotion manifest differs from admission")
+    _check_package_records(validated_utf8_bytes_to_text_linear(manifest_bytes)?, expected.artifact_sha256)?
+    for index in 0..names.len():
+        _verify_retained_staged_artifact(batch.owners[index], digests[index], names[index], expected, root, version, attempt, state_digest)?
+    for owner in batch.owners:
+        retained_file_identity_unchanged(owner)?
+    val final_plan = plan_persisted_candidate_promotion(root, version, attempt, state_digest)
+    if not final_plan.valid: return Err(final_plan.reason)
+    Ok(())
+
 @allow(primitive_api) # reason: existing immutable candidate attempt lookup
 fn _verify_retained_staged_artifact(owner: RetainedFile, digest: text, name: text,
         expected: WindowsRc1PromotionEvidence, root: text, version: text, attempt: i64,
@@ -260,3 +326,5 @@ export windows_rc1_package_artifact_names, check_windows_rc1_package_checksum_re
 export check_windows_rc1_package_sidecar_bytes, check_windows_rc1_packaged_local_artifacts
 export WindowsRc1PromotionEvidence, plan_windows_rc1_packaged_artifact_promotion, verify_windows_rc1_staged_promotion
 export windows_rc1_staged_promotion_names, open_verified_windows_rc1_staged_artifact
+
+export WindowsRc1RetainedPromotionBatch, open_verified_windows_rc1_staged_batch, verify_windows_rc1_retained_batch

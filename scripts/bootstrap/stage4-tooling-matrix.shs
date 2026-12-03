@@ -545,6 +545,8 @@ task_input_fingerprint() {
         path_fingerprint "$(tool_output cli)"
         path_fingerprint "$source_root/test/01_unit/lib/tooling/bootstrap_stage_split_spec.spl"
         path_fingerprint "$source_root/test/02_integration/app/cli/stage4_tools_only_manifest_spec.spl"
+        path_fingerprint "$source_root/test/02_integration/bootstrap_stage4_tooling_matrix_test.shs"
+        path_fingerprint "$link_wrapper"
         ;;
       mcp_unit_tests)
         path_fingerprint "$(tool_output cli)"
@@ -827,6 +829,16 @@ tool_receipt_valid() {
   valid_journal=$(tool_journal "$valid_tool")
   [ -f "$valid_journal" ] && [ ! -L "$valid_journal" ] || return 1
   [ "$(field tool_compile_journal_hash "$valid_receipt")" = "$(hash_file "$valid_journal")" ] || return 1
+  env_keys_once "$valid_journal" compiler_manifest_hash tool_id entry_path || return 1
+  [ "$(field compiler_manifest_hash "$valid_receipt")" = "$(field compiler_manifest_hash "$valid_journal")" ] || return 1
+  [ "$(field tool_id "$valid_journal")" = "$valid_tool" ] || return 1
+  [ "$(field entry_path "$valid_journal")" = "$(tool_entry "$valid_tool")" ] || return 1
+  valid_sources_hash=$(awk -F '\t' '$1 == "unit" { print $2 }' "$valid_journal" | hash_text)
+  valid_objects_hash=$(awk -F '\t' '$1 == "unit" { print $4 }' "$valid_journal" | hash_text)
+  [ "$(field source_set_hash "$valid_receipt")" = "$valid_sources_hash" ] || return 1
+  [ "$(field object_set_hash "$valid_receipt")" = "$valid_objects_hash" ] || return 1
+  valid_entry_count=0
+  valid_entry=$(tool_entry "$valid_tool")
   valid_units=0
   valid_tab=$(printf '\t')
   while IFS="$valid_tab" read -r valid_kind valid_source valid_source_hash valid_object valid_object_hash valid_extra; do
@@ -838,8 +850,14 @@ tool_receipt_valid() {
     [ -f "$valid_object_path" ] && [ ! -L "$valid_object_path" ] || return 1
     [ "$(hash_file "$valid_source_path")" = "$valid_source_hash" ] || return 1
     [ "$(hash_file "$valid_object_path")" = "$valid_object_hash" ] || return 1
+    if [ "${valid_source#./}" = "$valid_entry" ]; then
+      valid_entry_count=$((valid_entry_count + 1))
+      [ "$(field entry_source_hash "$valid_receipt")" = "$valid_source_hash" ] || return 1
+      [ "$(field entry_object_hash "$valid_receipt")" = "$valid_object_hash" ] || return 1
+    fi
     valid_units=$((valid_units + 1))
   done <"$valid_journal"
+  [ "$valid_entry_count" -eq 1 ] || return 1
   [ "$valid_units" -eq "$(field compiled_unit_count "$valid_receipt")" ] || return 1
   [ "$(field compiler_manifest_file_hash "$valid_receipt")" = "$(hash_file "$compiler_manifest")" ] || return 1
   [ "$(field source_hash "$valid_receipt")" = "$(field source_hash "$compiler_manifest")" ] || return 1

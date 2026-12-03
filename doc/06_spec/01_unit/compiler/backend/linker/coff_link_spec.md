@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 45 | 45 | 0 | 0 |
+| 46 | 46 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -24,7 +24,7 @@ Evidence class: host-fixture. These scenarios call the owned linker and inspect 
 | Design | doc/05_design/compiler/linker/linker_configured_dispatch.md |
 | Research | N/A |
 | Source | `test/01_unit/compiler/backend/linker/coff_link_spec.spl` |
-| Updated | 2026-12-02 |
+| Updated | 2026-12-03 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Overview
@@ -970,6 +970,60 @@ expect(primary.is_ok()).to_equal(true)
 
 </details>
 
+#### writes the selected weak or fallback target RVA into the emitted PE call
+
+- Give the primary and default distinct named executable sections
+- Link each valid definition set under both GC modes and decode the actual REL32 call operand
+   - Expected: entry equals `section.virtual_address`
+   - Expected: image[entry_offset] as i64 equals `0xe8`
+   - Expected: image[entry_offset + 5] as i64 equals `0xc3`
+- Require the relocated call to land at the chosen definition
+   - Expected: entry + 5 + displacement equals `wanted_rva`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 32 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Give the primary and default distinct named executable sections")
+val caller = _cl_weak_calling_object()
+val weak_def = _cl_set_section_name(_cl_object("weak", 1), ".weak")
+val strong_def = _cl_set_section_name(_cl_object("strong", 1), ".strong")
+step("Link each valid definition set under both GC modes and decode the actual REL32 call operand")
+for gc in [false, true]:
+    val cases = [[caller, strong_def], [caller, weak_def], [caller, strong_def, weak_def]]
+    val expected = [".strong", ".weak", ".weak"]
+    var i: i64 = 0
+    while i < cases.len():
+        val image = coff_link_amd64_retained_image_policy_gc(
+            CoffLinkRequest(objects: cases[i], archives: [], entry: "_start"),
+            [], PeImagePolicy.default(), 0x140000000, gc).unwrap()
+        val pe = pe_inspect(image).unwrap()
+        val entry = pe.header.entry_point_rva
+        var entry_offset: i64 = -1
+        var wanted_rva: i64 = -1
+        for section in pe.sections:
+            if section.name == ".text":
+                expect(entry).to_equal(section.virtual_address)
+                entry_offset = section.raw_pointer
+            if section.name == expected[i]:
+                wanted_rva = section.virtual_address
+        expect(entry_offset).to_be_greater_than(0)
+        expect(wanted_rva).to_be_greater_than(0)
+        expect(image[entry_offset] as i64).to_equal(0xe8)
+        expect(image[entry_offset + 5] as i64).to_equal(0xc3)
+        val displacement = _cl_read_u32(image, entry_offset + 1)
+        # Both target sections are ordered after .text, so REL32 is positive.
+        step("Require the relocated call to land at the chosen definition")
+        expect(entry + 5 + displacement).to_equal(wanted_rva)
+        i = i + 1
+```
+
+</details>
+
 #### ignores weak fallback padding during archive selection and non-GC validation
 
 - Resolve a live REL32 fallback reference and select its default library
@@ -977,7 +1031,9 @@ expect(primary.is_ok()).to_equal(true)
 - Change the same relocation to ABSOLUTE and omit the fallback library
    - Expected: coff_link_default_libraries(padded, []).unwrap().len() equals `0`
 - Link without the fallback archive with section GC both disabled and enabled
-   - Expected: coff_link_amd64(without_archive).is_ok() is true
+   - Expected: entry_section.name equals `.text`
+   - Expected: pe.header.entry_point_rva equals `entry_section.virtual_address`
+   - Expected: _cl_read_u32(image, entry_section.raw_pointer + 1) equals `0`
 - Require a real unresolved REL32 reference to fail in the GC link
    - Expected: direct_gc.is_err() is true
 
@@ -985,7 +1041,7 @@ expect(primary.is_ok()).to_equal(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 26 lines folded for reproduction.
+Runnable source: 32 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -1003,9 +1059,15 @@ val padded = CoffLinkRequest(objects: [caller, primary], archives: [archive], en
 expect(coff_link_default_libraries(padded, []).unwrap().len()).to_equal(0)
 step("Link without the fallback archive with section GC both disabled and enabled")
 val without_archive = CoffLinkRequest(objects: [caller, primary], archives: [], entry: "_start")
-expect(coff_link_amd64(without_archive).is_ok()).to_equal(true)
-expect(coff_link_amd64_retained_image_policy_gc(
-    without_archive, [], PeImagePolicy.default(), 0x140000000, true).is_ok()).to_equal(true)
+for gc in [false, true]:
+    val image = coff_link_amd64_retained_image_policy_gc(
+        without_archive, [], PeImagePolicy.default(), 0x140000000, gc).unwrap()
+    val pe = pe_inspect(image).unwrap()
+    val entry_section = pe.sections[0]
+    expect(entry_section.name).to_equal(".text")
+    expect(pe.header.entry_point_rva).to_equal(entry_section.virtual_address)
+    # The synthetic padding record does not modify its original four bytes.
+    expect(_cl_read_u32(image, entry_section.raw_pointer + 1)).to_equal(0)
 
 step("Require a real unresolved REL32 reference to fail in the GC link")
 var direct = _cl_weak_calling_object()
@@ -1469,8 +1531,8 @@ expect(inspected.sections[0].virtual_size).to_equal(1)
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 45 |
-| Active scenarios | 45 |
+| Total scenarios | 46 |
+| Active scenarios | 46 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

@@ -4,7 +4,7 @@ use app.pkg.archive.{package_online_archive_limits}
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorPhase}
 use app.pkg.archive_host.{PackageArchiveHost, PackageHostCompatibility, collect_package_archive_host}
 use app.pkg.archive_integrity.{package_bytes_sha256}
-use app.pkg.archive_selection.{PackageArchiveRequest}
+use app.pkg.archive_selection.{PackageArchiveRequest, PackageArchiveSelection}
 use app.pkg.register.{validate_registration_package}
 use app.pkg.registry_apply.{RegistryPackageInstallResult, apply_registry_install_plan, apply_offline_registry_install_plan, _apply_registry_graph_plan, _registry_generation_parent}
 use app.pkg.registry_binding.{load_package_registry_binding}
@@ -36,6 +36,7 @@ struct RegistryInstallOptions:
     request: PackageArchiveRequest
     snapshot_directory: text?
     lock_path: text?
+    preference_lock_path: text?
     frozen: bool
     observe_stages: bool
 
@@ -54,6 +55,7 @@ fn parse_registry_install_arguments(args: [text]) -> Result<RegistryInstallOptio
     var phase_number = 0
     var snapshot_directory: text? = None
     var lock_path: text? = None
+    var preference_lock_path: text? = None
     var frozen = false
     var observe_stages = false
     for arg in args:
@@ -68,6 +70,11 @@ fn parse_registry_install_arguments(args: [text]) -> Result<RegistryInstallOptio
             if not is_absolute_path(path) or path.ends_with("/") or path_basename(path) == "":
                 return Err("Registry lock requires an explicit absolute filename")
             lock_path = Some(path)
+        elif arg.starts_with("--registry-preference-lock=") and preference_lock_path.is_none():
+            val path = host_path_canonical(arg.substring(27))
+            if not is_absolute_path(path) or path.ends_with("/") or path_basename(path) == "":
+                return Err("Registry preference lock requires an explicit absolute filename")
+            preference_lock_path = Some(path)
         elif arg == "--observe-stages" and not observe_stages:
             observe_stages = true
         elif arg == "--frozen" and not frozen:
@@ -93,6 +100,12 @@ fn parse_registry_install_arguments(args: [text]) -> Result<RegistryInstallOptio
         return Err("Registry install requires explicit absolute binding and toolchain version files")
     if frozen and lock_path.is_none():
         return Err("Frozen registry install requires --registry-lock=FILE")
+    if val prior = preference_lock_path:
+        if frozen or lock_path.is_none():
+            return Err("Registry preference lock requires a separate output lock and forbids --frozen")
+        if val output = lock_path:
+            if prior == output:
+                return Err("Registry preference lock cannot also be the output lock")
     if kind == "":
         kind = "app"
     if kind == "compiler":
@@ -115,7 +128,7 @@ fn parse_registry_install_arguments(args: [text]) -> Result<RegistryInstallOptio
         phase = Some(PackageDescriptorPhase(schema: "simple-bootstrap-phase/1", number: phase_number))
     val request = PackageArchiveRequest(role: "distribution", profile: "release", phase: phase)
     Ok(RegistryInstallOptions(binding_path: binding, toolchain_version_path: toolchain, identity: identity,
-        request: request, snapshot_directory: snapshot_directory, lock_path: lock_path, frozen: frozen, observe_stages: observe_stages))
+        request: request, snapshot_directory: snapshot_directory, lock_path: lock_path, preference_lock_path: preference_lock_path, frozen: frozen, observe_stages: observe_stages))
 
 fn run_registry_install_command(args: [text], as_json: bool) -> i64:
     match _install_registry_release(args):
@@ -139,6 +152,7 @@ fn _install_registry_release(args: [text]) -> Result<(text, text, bool, Registry
     val lock_inputs = match options.lock_path:
         case Some(_): _registry_lock_inputs(options, host)?
         case None: ""
+    val preferred = read_registry_install_preferences(options, lock_inputs)?
     val locked = _read_explicit_registry_lock(options, lock_inputs)?
     val locked_root = match locked:
         case Some(lock): Some(lock.graph.root)
@@ -157,7 +171,7 @@ fn _install_registry_release(args: [text]) -> Result<(text, text, bool, Registry
     if root.sidecar.dependencies.len() > 0 or active_graph or options.lock_path.?:
         val graph = match locked:
             case Some(lock): replay_authenticated_registry_graph(lock, root, source, host)?
-            case None: plan_authenticated_registry_graph(root.plan, root.sidecar, root.catalog, root.snapshot, source, host)?
+            case None: plan_authenticated_registry_graph(root.plan, root.sidecar, root.catalog, root.snapshot, source, host, preferred)?
         if not locked.?:
             match options.lock_path:
                 case Some(path): write_registry_graph_lock_noreplace(path_parent(path), path_basename(path), graph.graph, lock_inputs)?
@@ -200,9 +214,34 @@ fn _read_explicit_registry_lock(options: RegistryInstallOptions, inputs: text) -
     match options.lock_path:
         case None: Ok(None)
         case Some(path):
+            if options.preference_lock_path.?:
+                if file_exists(path):
+                    return Err("Registry preference install requires a new output lock filename")
+                return Ok(None)
             if not file_exists(path):
                 if options.frozen:
                     return Err("Frozen registry install requires an existing registry lock")
                 return Ok(None)
             val bytes = file_read_regular_no_follow_bounded_bytes(path, REGISTRY_GRAPH_LOCK_MAX_BYTES)?
             Ok(Some(decode_registry_graph_lock(bytes, inputs)?))
+
+# The old graph is a preference only, never replay authority. Require exact
+# matching install inputs; current authenticated metadata must select every byte.
+fn read_registry_install_preferences(options: RegistryInstallOptions, inputs: text) -> Result<[PackageArchiveSelection], text>:
+    match options.preference_lock_path:
+        case None: Ok([])
+        case Some(path):
+            match options.lock_path:
+                case Some(output):
+                    if file_exists(output):
+                        return Err("Registry preference install requires a new output lock filename")
+                case None: return Err("Registry preference install requires an output lock filename")
+            if options.frozen:
+                return Err("Registry preference install forbids --frozen")
+            val bytes = file_read_regular_no_follow_bounded_bytes(path, REGISTRY_GRAPH_LOCK_MAX_BYTES)?
+            val prior = decode_registry_graph_lock(bytes, inputs)?
+            val prior_identity = prior.graph.root.identity
+            if prior_identity.registry != options.identity.registry or prior_identity.name != options.identity.name or
+                    prior_identity.version != options.identity.version or prior_identity.kind != options.identity.kind:
+                return Err("Registry preference root differs from requested install")
+            Ok(prior.graph.nodes)

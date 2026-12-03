@@ -238,10 +238,58 @@ executable checks follow below.
 See [the test plan](../../../../../03_plan/sys_test/package_manager_manual.md)
 for traceability, fixture settings, execution commands, and remaining gates.
 
+The pack refusal and registration retry also re-read persisted bytes to
+prove the original archive and registration record were not changed.
+
 ## SSpec steps and expected results
 
-The native SSpec generator rendered these steps and assertions from the linked
-spec. Capture annotations identify planned evidence collection.
+# package_manager_manual_spec
+
+> Evidence class: host-fixture. Git operations create local repositories only; they do not create GitHub accounts or remote repositories. Registration uses an explicit local development registry and remains identity-unverified. No authored scenario or capture annotation is an execution receipt.
+
+| Tests | Active | Skipped | Pending |
+|-------|--------|---------|--------:|
+| 7 | 7 | 0 | 0 |
+
+<details>
+<summary>Full Scenario Manual</summary>
+
+# package_manager_manual_spec
+
+Evidence class: host-fixture. Git operations create local repositories only; they do not create GitHub accounts or remote repositories. Registration uses an explicit local development registry and remains identity-unverified. No authored scenario or capture annotation is an execution receipt.
+
+## At a Glance
+
+| Field | Value |
+|-------|-------|
+| Category | Application |
+| Status | Active |
+| Requirements | doc/03_plan/sys_test/package_manager_manual.md |
+| Plan | doc/03_plan/agent_tasks/simple_registry_package_distribution.md |
+| Design | doc/05_design/infra/simple_registry_package_distribution.md |
+| Research | N/A |
+| Source | `test/03_system/app/pkg/feature/package_manager_manual_spec.spl` |
+| Updated | 2026-12-03 |
+| Generator | `simple spipe-docgen` (Simple) |
+
+## Overview
+
+Evidence class: host-fixture. Git operations create local repositories only;
+they do not create GitHub accounts or remote repositories. Registration uses
+an explicit local development registry and remains identity-unverified.
+No authored scenario or capture annotation is an execution receipt.
+
+## Examples
+
+Start with `simple pkg --help`. Use `simple pkg inspect --archive <file.spk>`
+to inspect an existing archive without installing it.
+
+**Requirements:** doc/03_plan/sys_test/package_manager_manual.md
+**Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
+**Design:** doc/05_design/infra/simple_registry_package_distribution.md
+**Research:** N/A
+
+## Scenarios
 
 ### Package manager author and installation manual
 
@@ -289,6 +337,8 @@ expect(install_output + install_errors).to_contain("--registry-binding=FILE")
 - Pack the exact target without replacing existing files
    - Expected: pack_status equals `0`
    - Expected: replace_status equals `1`
+- Read back the original archive to prove refusal did not replace its bytes
+   - Expected: file_read_regular_no_follow_bounded_bytes(output, 3145728) equals `Ok(original_archive)`
 - Inspect the new archive and read its payload inventory
    - Expected: inspect_status equals `0`
 
@@ -296,7 +346,7 @@ expect(install_output + install_errors).to_contain("--registry-binding=FILE")
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 36 lines folded for reproduction.
+Runnable source: 44 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -327,9 +377,17 @@ val (packed, pack_errors, pack_status) = process_run(binary, args)
 expect(pack_status).to_equal(0)
 expect(packed + pack_errors).to_contain("sha256")
 expect(file_exists(output)).to_be(true)
+val original_archive = match file_read_regular_no_follow_bounded_bytes(output, 3145728):
+    case Ok(value): value
+    case Err(message):
+        fail(message)
+        return
+expect(original_archive.len()).to_be_greater_than(0)
 val (replace_output, replace_errors, replace_status) = process_run(binary, args)
 expect(replace_status).to_equal(1)
 expect(replace_output + replace_errors).to_contain("output already exists")
+step("Read back the original archive to prove refusal did not replace its bytes")
+expect(file_read_regular_no_follow_bounded_bytes(output, 3145728)).to_equal(Ok(original_archive))
 step("Inspect the new archive and read its payload inventory")
 val (inspection, _, inspect_status) = process_run(binary, ["pkg", "inspect", "--archive", output])
 expect(inspect_status).to_equal(0)
@@ -383,7 +441,7 @@ expect(payload).to_equal(LIBRARY_PAYLOAD)
 
 - Install a package
    - Exec capture: after_step
-   - Capture oracle checks: 1 expected check
+   - Evidence: execution result verified by 1 expected check
    - Expected: status equals `0`
 - Read the installed payload and durable lock record
    - Expected: payload equals `LIBRARY_PAYLOAD`
@@ -434,12 +492,14 @@ expect(file_exists("{root}/consumer/package.lock.sdn")).to_be(true)
 - Retry the same submission without changing its identity
    - Expected: repeated.request_id equals `submission.request_id`
    - Expected: repeated.record_path equals `submission.record_path`
+- Read the persisted registration again to verify retry did not change the record
+   - Expected: read_file_text_result(repeated.record_path) equals `Ok(bytes)`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 53 lines folded for reproduction.
+Runnable source: 55 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -496,6 +556,8 @@ val repeated = match register_local_submission("{root}/registry", "@manual/greet
 expect(repeated.request_id).to_equal(submission.request_id)
 expect(repeated.record_path).to_equal(submission.record_path)
 expect(repeated.reused).to_be(true)
+step("Read the persisted registration again to verify retry did not change the record")
+expect(read_file_text_result(repeated.record_path)).to_equal(Ok(bytes))
 ```
 
 </details>
@@ -509,7 +571,7 @@ expect(repeated.reused).to_be(true)
 - Move the publisher branch to different source bytes
 - Resolve the locked commit with an empty object cache
    - Exec capture: after_step
-   - Capture oracle checks: 5 expected checks
+   - Evidence: execution result verified by 5 expected checks
    - Expected: cold.git_commit equals `locked_commit`
    - Expected: cold_code equals `0`
    - Expected: cold_error equals ``
@@ -654,6 +716,26 @@ expect(file_exists("{root}/consumer/package.lock.sdn")).to_be(false)
 ```
 
 </details>
+
+
+</details>
+
+## Scenario Summary
+
+| Metric | Count |
+|--------|------:|
+| Total scenarios | 7 |
+| Active scenarios | 7 |
+| Slow scenarios | 0 |
+| Skipped scenarios | 0 |
+| Pending scenarios | 0 |
+
+
+## Related Documentation
+
+- **Requirements:** `doc/03_plan/sys_test/package_manager_manual.md`
+- **Plan:** `doc/03_plan/agent_tasks/simple_registry_package_distribution.md`
+- **Design:** `doc/05_design/infra/simple_registry_package_distribution.md`
 
 
 </details>

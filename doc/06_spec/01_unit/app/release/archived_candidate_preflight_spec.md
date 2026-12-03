@@ -1,17 +1,17 @@
 # Archived Windows candidate preflight
 
-> Read-only admission, exact archive and provider metadata checks. Provider responses in these scenarios are synthetic. They do not establish a live authenticated acquisition or provider attempt provenance.
+> Read-only admission, exact archive and provider metadata checks. Provider responses in these scenarios are synthetic. The independently pinned summary checks model a reviewed producer step without establishing live authentication.
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 7 | 7 | 0 | 0 |
+| 8 | 8 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
 
 # Archived Windows candidate preflight
 
-Read-only admission, exact archive and provider metadata checks. Provider responses in these scenarios are synthetic. They do not establish a live authenticated acquisition or provider attempt provenance.
+Read-only admission, exact archive and provider metadata checks. Provider responses in these scenarios are synthetic. The independently pinned summary checks model a reviewed producer step without establishing live authentication.
 
 ## At a Glance
 
@@ -24,14 +24,14 @@ Read-only admission, exact archive and provider metadata checks. Provider respon
 | Design | doc/05_design/infra/archived_candidate_preflight.md |
 | Research | N/A |
 | Source | `test/01_unit/app/release/archived_candidate_preflight_spec.spl` |
-| Updated | 2026-12-02 |
+| Updated | 2026-12-03 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Overview
 
 Read-only admission, exact archive and provider metadata checks. Provider
-responses in these scenarios are synthetic. They do not establish a live
-authenticated acquisition or provider attempt provenance.
+responses in these scenarios are synthetic. The independently pinned summary
+checks model a reviewed producer step without establishing live authentication.
 
 ## Examples
 
@@ -168,6 +168,47 @@ expect(_check_provider(run_record, artifact_record.replace("\"expired\":false,",
 
 </details>
 
+#### requires independently pinned producer evidence for the exact rerun attempt
+
+- Verify the exact producer summary and its independently computed digest
+   - Expected: package_bytes_sha256(bytes).unwrap() equals `FIXTURE_SUMMARY_SHA`
+   - Expected: check_archived_candidate_attempt_summary(candidate, pins, FIXTURE_SUMMARY_SHA, bytes).is_ok() is true
+- Reject evidence whose bytes differ from its independent pin
+   - Expected: check_archived_candidate_attempt_summary(candidate, pins, EVIDENCE, bytes).is_err() is true
+   - Expected: check_archived_candidate_attempt_summary(candidate, pins, FIXTURE_SUMMARY_SHA, []).is_err() is true
+   - Expected: check_archived_candidate_attempt_summary(candidate, pins, "", bytes).is_err() is true
+- Reject wrong attempt or artifact even when the summary digest matches those bytes
+   - Expected: check_archived_candidate_attempt_summary(candidate, pins, package_bytes_sha256(wrong_bytes).unwrap(), wrong_bytes).is_err() is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 17 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Verify the exact producer summary and its independently computed digest")
+val candidate = _candidate()
+val pins = _pins("7")
+val summary = _attempt_summary()
+val bytes = text_to_bytes_linear(summary)
+expect(package_bytes_sha256(bytes).unwrap()).to_equal(FIXTURE_SUMMARY_SHA)
+expect(check_archived_candidate_attempt_summary(candidate, pins, FIXTURE_SUMMARY_SHA, bytes).is_ok()).to_equal(true)
+step("Reject evidence whose bytes differ from its independent pin")
+expect(check_archived_candidate_attempt_summary(candidate, pins, EVIDENCE, bytes).is_err()).to_equal(true)
+expect(check_archived_candidate_attempt_summary(candidate, pins, FIXTURE_SUMMARY_SHA, []).is_err()).to_equal(true)
+expect(check_archived_candidate_attempt_summary(candidate, pins, "", bytes).is_err()).to_equal(true)
+step("Reject wrong attempt or artifact even when the summary digest matches those bytes")
+for wrong in [summary.replace("attempt: 2", "attempt: 1"), summary.replace("artifact-id: 7", "artifact-id: 8"),
+              summary.replace(ARCHIVE, EVIDENCE), summary.replace("run-id: 42", "run-id: 43"),
+              summary + "- workflow-run-attempt: 3\n", summary.replace("\n", "\r\n")]:
+    val wrong_bytes = text_to_bytes_linear(wrong)
+    expect(check_archived_candidate_attempt_summary(candidate, pins, package_bytes_sha256(wrong_bytes).unwrap(), wrong_bytes).is_err()).to_equal(true)
+```
+
+</details>
+
 #### plans exact repository scoped reads only from approved candidate coordinates
 
 - Derive the attempt, artifact and archive resource from the validated pins
@@ -295,11 +336,16 @@ expect(binary.feed(text_to_bytes_linear(wire)).is_err()).to_equal(true)
    - Expected: file.read_exact(4).unwrap() equals `[80u8, 75u8, 3u8, 4u8]`
    - Expected: check_archived_candidate_provider_archive(_candidate(), pins, run, artifact, file).is_ok() is true
    - Expected: file.position equals `4u64`
+- Bind the same retained bytes to the independent producer attempt evidence
+   - Expected: check_archived_candidate_attempt_archive(_candidate(), pins, run, artifact, FIXTURE_ZIP_SUMMARY_SHA, summary_bytes, file).is_ok() is true
+   - Expected: file.position equals `4u64`
+   - Expected: check_archived_candidate_attempt_archive(_candidate(), pins, run, artifact, EVIDENCE, summary_bytes, file).is_err() is true
    - Expected: file.close() is true
    - Expected: file_remove(path) is true
 - Reject a same-length changed ZIP even with matching provider metadata
    - Expected: changed_output.close() is true
    - Expected: check_archived_candidate_provider_archive(_candidate(), pins, run, artifact, changed_file).is_err() is true
+   - Expected: check_archived_candidate_attempt_archive(_candidate(), pins, run, artifact, FIXTURE_ZIP_SUMMARY_SHA, summary_bytes, changed_file).is_err() is true
    - Expected: changed_file.close() is true
    - Expected: file_remove(path) is true
    - Expected: dir_remove(root, false) is true
@@ -308,7 +354,7 @@ expect(binary.feed(text_to_bytes_linear(wire)).is_err()).to_equal(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 33 lines folded for reproduction.
+Runnable source: 40 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -330,6 +376,12 @@ step("Verify exact bytes while retaining the caller's descriptor and sequential 
 expect(file.read_exact(4).unwrap()).to_equal([80u8, 75u8, 3u8, 4u8])
 expect(check_archived_candidate_provider_archive(_candidate(), pins, run, artifact, file).is_ok()).to_equal(true)
 expect(file.position).to_equal(4u64)
+step("Bind the same retained bytes to the independent producer attempt evidence")
+val summary = _attempt_summary().replace(ARCHIVE, FIXTURE_ARCHIVE_SHA)
+val summary_bytes = text_to_bytes_linear(summary)
+expect(check_archived_candidate_attempt_archive(_candidate(), pins, run, artifact, FIXTURE_ZIP_SUMMARY_SHA, summary_bytes, file).is_ok()).to_equal(true)
+expect(file.position).to_equal(4u64)
+expect(check_archived_candidate_attempt_archive(_candidate(), pins, run, artifact, EVIDENCE, summary_bytes, file).is_err()).to_equal(true)
 expect(check_archived_candidate_provider_archive(_candidate(), pins, run,
     artifact.replace("\"id\":7", "\"id\":8"), file).is_err()).to_equal(true)
 expect(file.close()).to_equal(true)
@@ -342,6 +394,7 @@ changed_output.write(changed).unwrap()
 expect(changed_output.close()).to_equal(true)
 var changed_file = retained_file_open(path, 120u64).unwrap()
 expect(check_archived_candidate_provider_archive(_candidate(), pins, run, artifact, changed_file).is_err()).to_equal(true)
+expect(check_archived_candidate_attempt_archive(_candidate(), pins, run, artifact, FIXTURE_ZIP_SUMMARY_SHA, summary_bytes, changed_file).is_err()).to_equal(true)
 expect(changed_file.close()).to_equal(true)
 expect(file_remove(path)).to_equal(true)
 expect(dir_remove(root, false)).to_equal(true)
@@ -353,8 +406,8 @@ expect(dir_remove(root, false)).to_equal(true)
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 7 |
-| Active scenarios | 7 |
+| Total scenarios | 8 |
+| Active scenarios | 8 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

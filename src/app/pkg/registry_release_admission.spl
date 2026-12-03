@@ -273,3 +273,29 @@ fn _admission_existing(release: PackageReviewedReleaseExport, locations: SdnValu
             return Err("admission_location_change_requires_separate_authority")
         return Ok(PackageReleaseAdmissionDispositionV1.AlreadyAdmittedSameBytes)
     Ok(PackageReleaseAdmissionDispositionV1.NewRelease)
+
+# Pure compare-and-swap plan for the protected catalog writer. The caller must
+# hold/recheck the independently authenticated catalog and policy base during
+# durable commit; constructing this plan does not mutate or admit anything.
+pub struct PackageReleaseAdmissionTransitionV1:
+    prepared: PreparedPackageReleaseAdmissionV1
+    base_catalog_sha256: text
+    next_catalog_sha256: text
+    next_catalog: [PackageReviewedReleaseExport]
+
+pub fn plan_release_admission_transition_v1(input: PackageReleaseAdmissionInputV1) -> Result<PackageReleaseAdmissionTransitionV1, text>:
+    # Always run the full preflight on the supplied current catalog, not a
+    # forgeable prepared result supplied by a caller.
+    val prepared = prepare_release_admission(input)?
+    var next_catalog: [PackageReviewedReleaseExport] = []
+    for release in input.existing:
+        next_catalog.push(release)
+    if prepared.disposition == PackageReleaseAdmissionDispositionV1.NewRelease:
+        next_catalog.push(prepared.release_export)
+    # Revalidate the entire successor including its size bounds and stable
+    # publisher bindings before proposing the new expected catalog hash.
+    val next_digest = release_admission_catalog_sha256_v1(next_catalog)?
+    if prepared.disposition == PackageReleaseAdmissionDispositionV1.AlreadyAdmittedSameBytes and next_digest != input.scope.existing_catalog_sha256:
+        return Err("admission_replay_catalog_changed")
+    Ok(PackageReleaseAdmissionTransitionV1(prepared: prepared, base_catalog_sha256: input.scope.existing_catalog_sha256,
+        next_catalog_sha256: next_digest, next_catalog: next_catalog))

@@ -278,6 +278,12 @@ budget, then contribute one canonical graph edge to solving and frozen replay.
 The signed sidecar data and digest stay unchanged. Different ranges or host
 lists remain distinct declarations, and all active constraints are intersected.
 `--registry-lock=FILE` records and replays the selected graph.
+`--registry-preference-lock=OLD --registry-lock=NEW` instead treats OLD as a
+soft preference source for the same exact root install inputs. OLD must be an
+existing bounded valid lock, NEW must not exist, and `--frozen` is prohibited.
+The current authenticated catalog, target, policy and constraints determine all
+selected bytes; unavailable or incompatible preferences may be abandoned.
+The original OLD lock is never overwritten and normal exact replay is unchanged.
 The canonical graph lock uses the same single host, profile and package epoch
 as ordinary resolution. It refuses mixed selected variants, edges whose host
 conditions exclude that host, and compiler dependency edges until an explicit

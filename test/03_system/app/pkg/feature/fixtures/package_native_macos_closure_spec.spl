@@ -1,0 +1,139 @@
+# @platform: macos
+# codex-system-test
+# @req REL-01 INSTALL-01
+# @manual_section Qualify an installed Apple Silicon macOS compiler product closure
+# @evidence-display: links
+"""
+Explicit opt-in Apple Silicon macOS native compiler package qualification.
+
+## Overview
+
+The operator supplies independently approved compiler, package client, legacy
+notice archive and toolchain manifest bytes under one fixture root. The expected
+record itself has an independently supplied SHA-256. The existing Python
+fixture is an independent archive and process oracle; it invokes the real
+package client and the installed product with isolated stores. No network
+installation or artifact discovery is needed.
+The fixtures directory excludes this suite from ordinary test discovery;
+selecting its exact path runs the case and enforces its prerequisites.
+
+## Examples
+
+Set the absolute fixture root and admitted oracle executable using the
+qualification instructions. Run this exact suite on the admitted macOS AOT
+runner. Missing inputs, hash mismatch and unsuccessful execution are errors.
+
+**Requirements:** doc/05_design/infra/simple_registry_package_distribution.md
+**Plan:** doc/03_plan/sys_test/package_native_macos_closure.md
+**Design:** doc/05_design/infra/simple_registry_package_distribution.md
+**Research:** N/A
+"""
+use std.spec.*
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.release_sidecar.{_release_integer, _release_text}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded_observed_v1}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes, file_is_regular_no_follow}
+use std.nogc_sync_mut.io.path_identity.{path_entry_present}
+use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
+use std.io_runtime.{cwd, getpid, time_now_unix_micros, dir_create_all, file_write}
+
+fn native_macos_closure_record(fixture: text, approved_sha256: text) -> Result<SdnValue, text>:
+    if not is_absolute_path(fixture) or not dir_is_real_no_follow(fixture) or not sha256_lower_hex_valid(approved_sha256):
+        return Err("Native closure requires an explicit real fixture root and approved expected-record SHA-256")
+    val bytes = file_read_regular_no_follow_bounded_bytes(fixture + "/expected.sdn", 8192)?
+    if package_bytes_sha256(bytes)? != approved_sha256:
+        return Err("Native closure expected record differs from its approved digest")
+    val limits = SdnStrictLimitsV1(max_source_bytes: 8192, max_depth: 4, max_nodes: 128,
+        max_rows: 0, max_cells: 0, max_columns: 0)
+    val value = match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(document): document.value
+        case Err(issue): return Err("Invalid native closure expected record: " + issue.code)
+    if _release_text(value, "schema")? != "simple-package-native-macos-closure-fixture/1":
+        return Err("Invalid native closure expected record schema")
+    for key in ["client_sha256", "compiler_sha256", "legacy_archive_sha256", "toolchain_sha256"]:
+        if not sha256_lower_hex_valid(_release_text(value, key)?):
+            return Err("Missing exact approved native closure digest: " + key)
+    if _release_integer(value, "compiler_abi")? < 0 or _release_integer(value, "package_epoch")? < 1:
+        return Err("Native closure requires valid installed compatibility epochs")
+    _release_text(value, "version")?
+    Ok(value)
+
+fn native_macos_closure_arguments(repository: text, fixture: text, scratch: text, record: SdnValue) -> Result<[text], text>:
+    val compiler_sha256 = _release_text(record, "compiler_sha256")?
+    val client_sha256 = _release_text(record, "client_sha256")?
+    val legacy_sha256 = _release_text(record, "legacy_archive_sha256")?
+    val toolchain_sha256 = _release_text(record, "toolchain_sha256")?
+    val version = _release_text(record, "version")?
+    val abi = _release_integer(record, "compiler_abi")?
+    val epoch = _release_integer(record, "package_epoch")?
+    Ok(["-E", repository + "/test/fixtures/pkg/verify_compiler_registry_install.py",
+        fixture + "/client", fixture + "/compiler", "--target=aarch64-apple-darwin",
+        "--expected-sha256=" + compiler_sha256, "--version=" + version,
+        "--compiler-abi=" + str(abi), "--package-epoch=" + str(epoch),
+        "--legacy-bootstrap-archive=" + fixture + "/legacy-bootstrap.tar.gz",
+        "--toolchain-version=" + fixture + "/toolchain-version.sdn",
+        "--expected-client-sha256=" + client_sha256, "--expected-legacy-sha256=" + legacy_sha256,
+        "--expected-toolchain-sha256=" + toolchain_sha256, "--temp-parent=" + scratch, "--strict-closure"])
+
+describe "REL-01 INSTALL-01: native macOS compiler payload closure":
+    it "installs an independently pinned compiler and runs it from its new generation":
+        step("Read the digest-approved fixture record containing every native input identity")
+        val fixture = env_get("SIMPLE_PKG_NATIVE_MACOS_CLOSURE_FIXTURE_ROOT").replace("\\", "/")
+        val approved = env_get("SIMPLE_PKG_NATIVE_MACOS_CLOSURE_EXPECTED_SHA256")
+        val record = match native_macos_closure_record(fixture, approved):
+            case Ok(value): value
+            case Err(reason):
+                fail(reason)
+                return
+        val compiler_sha256 = match _release_text(record, "compiler_sha256"):
+            case Ok(value): value
+            case Err(reason):
+                fail(reason)
+                return
+        step("Create an isolated scratch root and select the explicit approved oracle executable")
+        val oracle = env_get("SIMPLE_PKG_NATIVE_MACOS_CLOSURE_PYTHON")
+        if not is_absolute_path(oracle) or not file_is_regular_no_follow(oracle):
+            fail("Native closure requires an explicit absolute real Python executable")
+            return
+        val repository = cwd().replace("\\", "/")
+        val scratch = "{repository}/build/test-artifacts/pkg-native-macos-closure-{getpid()}-{time_now_unix_micros()}"
+        match path_entry_present(scratch):
+            case Ok(false): ()
+            case _:
+                fail("Native closure scratch path must be absent")
+                return
+        if not dir_create_all(scratch):
+            fail("Cannot create isolated native closure scratch")
+            return
+        val arguments = match native_macos_closure_arguments(repository, fixture, scratch, record):
+            case Ok(value): value
+            case Err(reason):
+                fail(reason)
+                return
+        # @capture(exec)
+        step("Pack and install the signed native fixture with the real package client, verify every installed member length and digest against the archive, and verify local Mach-O signature and execute version and Hello")
+        val run = match process_run_bounded_observed_v1(oracle, arguments, 3300000, 65536):
+            case Ok(value): value
+            case Err(reason):
+                fail("Native closure requires the matching macOS AOT provider: " + reason)
+                return
+        if not file_write(scratch + "/oracle-output.txt", run.stdout + run.stderr):
+            fail("Cannot retain native closure oracle output")
+            return
+        expect(run.limit_exceeded).to_equal(false)
+        expect(run.exit_code).to_equal(0)
+        if run.limit_exceeded or run.exit_code != 0:
+            fail("Native closure oracle refused or exceeded its bounds; see " + scratch)
+            return
+        step("Require the exact installed compiler closure receipt")
+        expect(run.stdout.replace("\r\n", "\n").split("\n").contains("PASS exact installed compiler closure payload=" + compiler_sha256 + " members=5")).to_equal(true)
+        step("Require the exact native Apple Silicon macOS target and installed executable mode receipt")
+        expect(run.stdout.replace("\r\n", "\n").split("\n").contains("PASS native target=aarch64-apple-darwin installed mode=0755 payload=" + compiler_sha256)).to_equal(true)
+        step("Require successful local verification of the installed Mach-O code signature")
+        expect(run.stdout.replace("\r\n", "\n").split("\n").contains("PASS local installed Mach-O codesign verification")).to_equal(true)
