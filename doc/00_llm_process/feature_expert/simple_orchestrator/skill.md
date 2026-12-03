@@ -852,5 +852,5 @@ remote enrollment, operator key-policy enrollment, agent workspace close) has an
   P4 pays ~20 MB per module.
 - Trap: do not rely on the seed to reject an owner-field read on the wrong struct type (it is lax about
   imports and visibility). After touching these types, grep each owner field name and check the receiver by hand.
-- Static closure: `host_identity_v1_spec` 753 -> 153 (P4: 818 -> 186, 5.0 GB in 1:27, was >18 GB at a 900 s timeout), `host_identity_profile_v1_spec` 759 -> 161.
+- Static closure: `host_identity_v1_spec` 753 -> 153 (P4: 818 -> 186, loads at 5.0 GB in 1:27 instead of >18 GB at a 900 s timeout; P4 then stops on a separate `invalid operands for <=` interpreter defect), `host_identity_profile_v1_spec` 759 -> 161.
   Record: `doc/08_tracking/bug/orchestrator_spec_closure_18gb_2026-12-03.md`.

@@ -3,7 +3,7 @@
 - **Date:** 2026-12-03
 - **Status:**
   - `caret_native_loopback_spec`: **fixed** on `release/1.0.0`. The spec's closure went from 838 modules to 172. The P4 child peaks at 4.6 GB in 1:53, down from more than 18 GB at the 900 s timeout.
-  - `host_identity_v1_spec`: **fixed** on `work/orch-validation-reply-cleanup-split-20261203` (owner decision 2026-12-03, "Split cleanup out"). P4 closure 818 -> 186; the P4 child peaks at 5.0 GB in 1:27, down from more than 18 GB at the 900 s timeout. See "Fix: host_identity_v1".
+  - `host_identity_v1_spec`: **fixed** on `work/orch-validation-reply-cleanup-split-20261203` (owner decision 2026-12-03, "Split cleanup out"). P4 closure 818 -> 186; the P4 child now loads in 1:27 at 5.0 GB, down from more than 18 GB at the 900 s timeout, then stops on a separate P4 interpreter defect before any example (open). See "Fix: host_identity_v1".
 - **Area:** module layering in `src/app/orchestrator` and `src/lib/nogc_sync_mut/sosix`. P4's per-module interpreter footprint makes the layering cost visible.
 - **Follows:** `p4_test_runner_rejects_green_spec_no_summary_2026-12-01.md` ("What did not shrink") and `p4_interpreter_orchestrator_rows_runtime_errors_final6_2026-12-01.md`.
 
@@ -111,7 +111,7 @@ Owner decision 2026-12-03: "Split cleanup out".
 - `OrchestratorOwnedReplyV1` (new, `owned_reply_v1.spl`) is the old struct's flat shape: `exit_code`, `output` and the 13 owner fields. It is returned by every writer that can retain an owner, by `orchestrator_command_v1`, by `orchestrator_reply_cleanup_v2` (body unchanged, so cleanup order and error text are unchanged), by the gateway dispatch, and by the caret readers. Because it stays flat, every `.exit_code` and `.output` reader is unchanged.
 - Light commands still return the validation reply. The dispatcher lifts them with `orchestrator_owned_reply_v1`. They hold no owner, so nothing can be dropped.
 - The host identity family (`host_identity_command_v1`, `host_identity_profile_v1`) returns `HostIdentityReplyV1` from the leaf `host_identity_reply_v1.spl`. It holds `exit_code`, `output` and `host_identity_cleanup`. The heavy callers (`controller_authority_issue_v1`, `host_identity_exchange_v1`, `command.spl`) lift it with `orchestrator_owned_host_identity_reply_v1`.
-- `test/01_unit/app/orchestrator/validation_reply_closure_v1_spec.spl` pins this. It checks the reply's fields and that no owner module is imported by `validation.spl` or by the three modules `host_identity_v1_spec` imports. It was red before the change (1/3) and is green after (3/3). `owned_reply_v1_spec` (4/4) covers the lift and the dispatcher.
+- `test/01_unit/app/orchestrator/validation_reply_closure_v1_spec.spl` pins this. It checks the reply's fields and that no owner module is imported by `validation.spl` or by the three modules `host_identity_v1_spec` imports. It fails on base `322990d3257` (0/3) and passes after the change (3/3). `owned_reply_v1_spec` (4/4) covers the lift and the dispatcher.
 
 ### Results
 
@@ -131,13 +131,15 @@ P4 `final6` byte copy (exe sha256 `ca27041c…`), `run host_identity_v1_spec`, 1
 | before (lane record) | 818 | >18 GB | 900 s timeout |
 | after | **186** | **5.0 GB** | **1:27** |
 
-The "after" run loads the whole closure, then stops with `Interpret error … invalid operands for <=` before printing any example. On the seed the same spec passes 27/27. The P4 run never got this far before the change, so this is a separate P4 interpreter defect that had been hidden. It is not caused by the split, which changes no comparison, and it is still open.
+The closure and load memory are fixed, but the spec is **not yet green on P4**. The 5.0 GB is the load-phase peak. The run loads all 186 modules, then stops with `Interpret error … invalid operands for <=` before any example runs. On the seed the same spec passes 27/27. The same `invalid operands for <=` error already ended the 2026-12-01 P4 run of `src/app/orchestrator/main.spl` (`orch-p4-evidence-20261201/orch-p4.stderr`), before this change. A P4 probe that keeps only the first `describe` and imports only the untouched `host_identity_public_v1` also stops before any example, at 4.2 GB, but with a different error: `unresolved method call: is_ok (receiver kind result)`. These are P4 interpreter defects, still open, and are not caused by the split.
 
 Seed (diagnostic `bin/local/simple` copy), 37 specs that import the reply, its writers or `reply_cleanup_v2`. Pass counts are identical before and after:
 - Green on both: 32. Examples: `host_identity_v1` 27/27, `controller_gateway_v1` 36/36, `controller_authority_issue_v1` 12/12, `host_identity_exchange_v1` 17/17, `server_contexts` 4/4, `controller_workload_store_owned_v2` 6/6.
 - Pre-existing failures, the same on both: `wa_src_lane6_profile_reexport` 0/1 and `host_linux_service_remote_build_v4_open_authority` 5/6.
 - Blocked by environment on both: `caret_native_loopback`, `caret_orchestrator_container_agy_acceptance`, `controller_host_route_v3`, `host_linux_provision_startup_v3` and `enrolled_host_signed_fixture` (9 passed, 5 blocked).
-- `remote_run_drive_v1` hits the 900 s timeout on both.
-- Seed RSS for the host identity specs went from 0.73 GB to 0.33 GB.
+- `remote_run_drive_v1` hits the 900 s timeout on both. It ran 0 examples on either side. As a substitute check, all 103 `contains`/`index_of` source literals it asserts against `remote_run_command_v1`, `remote_run_abandon_v1` and `remote_run_v1` occur the same number of times before and after.
+- `controller_host_route_v3` is blocked on both sides, so the type edit in it is not covered by a seed run.
+- Seed RSS is not used as evidence. It is bimodal, about 0.3 GB or 0.8 GB, and it swings both ways on specs whose closure did not change.
+- `seed-simple check` cannot audit the types. A negative-control file that reads `.journal_cleanup` from a validation reply stops at `unresolved type: OrchestratorValidationReplyV1`, because `check` does not resolve cross-module types. Every owner-field read was classified by hand instead: no light-typed receiver remains.
 
 The general lever is still TODO 510: per-module interpreter cost (P4 build quality, the SCV decode passes) or lazy module loading.
