@@ -1,7 +1,7 @@
 # Trusted-base gate never scans a NEW `scripts/check/*.shs` added by the PR itself
 
 Date: 2026-12-03. Lane: required check "Code Idiom & Structural Ratchet Gates".
-Status: open. Found on `release/1.0.0` @ `2f163dc0ed2`.
+Status: fixed 2026-12-03 for `local-shs-host-constructs` (see "Fix"). Found on `release/1.0.0` @ `2f163dc0ed2`.
 
 ## Symptom
 
@@ -40,9 +40,44 @@ scanned, and a candidate fix to a BASE-broken file is never seen either.
   `release/1.0.0` for every subsequent PR.
 - The fixing PR cannot go green by itself and needs an admin merge.
 
-## Possible directions (not implemented)
+## Directions considered
 
 - Scan the candidate's added `scripts/check` files with the BASE checker
   program, the way `SHRINK_ONLY_BASELINES` overlays candidate data.
 - Run the host-constructs row against candidate content for paths that are
   absent at BASE.
+
+## Fix (2026-12-03, branch `work/trusted-base-new-script-scan-20261203`)
+
+- `run-trusted-base-gate.shs` exports every stage-0 regular `scripts/**.shs`
+  and `config/**.shs` entry of the candidate index into a scratch data root
+  (`export_candidate_shs_data`) and passes it to the dispatcher as
+  `TRUSTED_GATE_CANDIDATE_DATA_ROOT`. Nothing in it is executed.
+- `check-shs-host-constructs.shs` scans that root when the variable is set and
+  no `--root` is given. The executed checker, the manifest and the baseline
+  all stay BASE's, so a PR cannot weaken the checker or excuse itself.
+- Selftest (`run-trusted-base-gate.shs --selftest`, 7 -> 11 fixtures, using
+  the real checker): a new script with an inline `uname -s` FAILs; fixing a
+  BASE-broken script PASSes; a candidate that neuters the checker to `exit 0`
+  and adds a baseline row excusing its violation still FAILs, and the executed
+  checker is byte-identical to BASE's blob. With the pre-fix checker the three
+  new fixtures are red (rc 0 / 1 / 0 against expected 1 / 0 / 1).
+- Replay through the launcher, using a synthetic BASE (incident base plus this
+  fix, because the historical BASE carries the old checker) with the incident's
+  exact delta on top:
+  - #13839 (`3321d52c739..20586da6b96`): `local-shs-host-constructs` FAIL,
+    `scripts/check/check-chrome-gpu-three-way.shs (0 -> 1)`.
+  - #13849 merge (`2f163dc0ed2..ebf8a1e39be`): `local-shs-host-constructs` pass.
+  - In both runs the only other red row was `local-nvme-fw-xc-elf-selftest`,
+    which fails on this host because the cross-fixture builds are unavailable.
+- Bootstrap: the fix takes effect for PRs whose BASE already contains it. The
+  PR landing it is checked by the old BASE launcher.
+
+## Still uncovered
+
+- `local-no-global-git-config-write` (`check-no-global-git-config-write.shs`)
+  walks `scripts/` of the trusted tree the same way, so a new or fixed
+  `scripts/check` file is still read from BASE there. It can opt in to
+  `TRUSTED_GATE_CANDIDATE_DATA_ROOT` the same way. A sweep of every
+  local-tier tree row for `find`/`ls-files` over `scripts/` found no other row.
+- Symlinked `.shs` entries are not exported to the data root.
