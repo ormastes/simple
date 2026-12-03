@@ -2598,23 +2598,126 @@ impl Lowerer {
         };
         let slot_types: Vec<TypeId> = (0..slots.len()).map(element_ty).collect();
 
-        let mut combined: Option<HirExpr> = None;
-        if is_array {
-            let has_rest = patterns.iter().any(|p| matches!(p, Pattern::Rest));
-            let (op, want) = if has_rest {
-                (BinOp::GtEq, (patterns.len() - 1) as i64)
-            } else {
-                (BinOp::Eq, patterns.len() as i64)
-            };
-            combined = Some(HirExpr {
-                kind: HirExprKind::Binary {
-                    op,
-                    left: Box::new(Self::array_len_expr(slot)),
-                    right: Box::new(Self::seq_i64_const(want)),
-                },
+        // A sequence pattern matches a sequence of its own length. The test
+        // leads the condition, so a pattern of the wrong length never reads
+        // an element. Without it a tuple pattern longer than the tuple read
+        // past its end: the element came back nil and the arm was taken with
+        // nil bindings (`case (a, b, c)` on a 2-tuple printed "three"), and
+        // once that read is an error the program stopped where the
+        // interpreter takes the next arm.
+        //
+        // The subject need not be a sequence at all (`case (0, y)` on `5`,
+        // the nested `(0, b)` of `((0, b), c)` on `(1, 2)`). A subject
+        // declared as a raw scalar cannot match and is never handed to a
+        // length reader, which would take its raw word for a handle. Any
+        // other subject not declared as the sequence is asked through the
+        // type-checked readers `rt_tuple_len` (-1 for a non-tuple) and, for a
+        // tuple pattern,
+        // `rt_array_len_safe` (0 for a non-array); `rt_array_len` is inlined
+        // unchecked by the JIT and faults on a non-heap value, so an array
+        // pattern rules those out first.
+        // Bug: doc/08_tracking/bug/jit_tuple_pattern_no_arity_test_2026-12-03.md
+        let has_rest = patterns.iter().any(|p| matches!(p, Pattern::Rest));
+        let fixed = patterns.len() - usize::from(has_rest);
+        let declared = self.module.types.get(resolved_seq_ty);
+        if matches!(
+            resolved_seq_ty,
+            TypeId::BOOL
+                | TypeId::I8
+                | TypeId::I16
+                | TypeId::I32
+                | TypeId::I64
+                | TypeId::U8
+                | TypeId::U16
+                | TypeId::U32
+                | TypeId::U64
+                | TypeId::F32
+                | TypeId::F64
+        ) {
+            return Some(HirExpr {
+                kind: HirExprKind::Bool(false),
                 ty: TypeId::BOOL,
             });
         }
+        let op = if has_rest { BinOp::GtEq } else { BinOp::Eq };
+        let len_test = |reader: &str| HirExpr {
+            kind: HirExprKind::Binary {
+                op,
+                left: Box::new(HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: reader.to_string(),
+                        args: vec![slot.clone()],
+                    },
+                    ty: TypeId::I64,
+                }),
+                right: Box::new(Self::seq_i64_const(fixed as i64)),
+            },
+            ty: TypeId::BOOL,
+        };
+        let either = |left: HirExpr, right: HirExpr| HirExpr {
+            kind: HirExprKind::Binary {
+                op: BinOp::Or,
+                left: Box::new(left),
+                right: Box::new(right),
+            },
+            ty: TypeId::BOOL,
+        };
+        let mut combined: Option<HirExpr> = if is_array {
+            if matches!(declared, Some(HirType::Array { .. })) {
+                // Declared an array: the inlined reader, as before.
+                Some(len_test("rt_array_len"))
+            } else {
+                // Not declared an array. A nil, int, float or bool value
+                // fails the pattern before any reader sees it; a heap value
+                // keeps the reader this test always used, so its answers are
+                // unchanged (an array of the wrong length, a text or a tuple
+                // does not match `[]`). `rt_array_len_safe` cannot stand in:
+                // it answers 0 for every non-array, which made `[]` match
+                // them all.
+                let is_kind = |predicate: &str| HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: predicate.to_string(),
+                        args: vec![slot.clone()],
+                    },
+                    ty: TypeId::BOOL,
+                };
+                let scalar = either(
+                    either(is_kind("rt_value_is_nil"), is_kind("rt_value_is_int")),
+                    either(is_kind("rt_value_is_float"), is_kind("rt_value_is_bool")),
+                );
+                Some(HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: BinOp::And,
+                        left: Box::new(HirExpr {
+                            kind: HirExprKind::Unary {
+                                op: UnaryOp::Not,
+                                operand: Box::new(scalar),
+                            },
+                            ty: TypeId::BOOL,
+                        }),
+                        right: Box::new(len_test("rt_array_len")),
+                    },
+                    ty: TypeId::BOOL,
+                })
+            }
+        } else {
+            let declared_arity = match declared {
+                Some(HirType::Tuple(types)) => Some(types.len()),
+                Some(HirType::LabeledTuple(fields)) => Some(fields.len()),
+                _ => None,
+            };
+            // A subject declared as a tuple of this arity needs no test.
+            // Otherwise: a runtime tuple, or an array that flowed into a
+            // tuple slot. `rt_array_len_safe` answers 0 for a non-array, so
+            // it is asked only for a pattern with at least one element.
+            if declared_arity.is_some_and(|n| if has_rest { n >= fixed } else { n == fixed }) {
+                None
+            } else if fixed == 0 {
+                Some(len_test("rt_tuple_len"))
+            } else {
+                Some(either(len_test("rt_tuple_len"), len_test("rt_array_len_safe")))
+            }
+        };
 
         for ((elem_expr, sub), elem_ty) in slots.iter().zip(slot_types) {
             let Some(test) = self.subpattern_condition_typed(elem_expr, elem_ty, sub, ctx) else {

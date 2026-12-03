@@ -55,3 +55,17 @@ These scenarios used to die on "function `_browser_route` not found" (or
 | deletes one UTF-8 scalar from focused text input | `expected <input id='name' value='café' data-focused> to contain value="caf"` |
 | edits UTF-8 text at the caret and replaces selections | `expected <input ... value="aXéz" ...> to contain value="aéXz"` |
 | exposes canonical raw keyboard payload without retaining key state | `expected Unidentified to equal !` |
+
+## Fixed 2026-12-03 (branch `work/browser-session-reds-b-20261203`): the 7 non-image reds
+
+All 7 were red at base `999cd18c84c` and green after the fix (focused
+copy of the 7 scenarios, seed `920f2c1f1c3`, `simple run`). The 7 image-key
+rows above (including the line ~615 scenario mislabelled "once-listener")
+are untouched; they belong to the image-key lane.
+
+| scenario | root cause | fix |
+|---|---|---|
+| commits imported background CSS before its parent remainder | The `@import` ordering was already right (`active_load.stylesheet_html()` held child then parent). `current_style_html` was published only at load finalization, which waits on the pending `parent.png` image request. | Publish the cascade when the stylesheet phase completes, like Chrome. `_commit_load_style_html` (`browser_session_loading.spl`) advances `style_revision` only when the text changes, so the publish at stylesheet completion and the one at finalization count as one style change. |
+| retires target capture and bubble once listeners after one dispatch; retires a once listener before reentrant dispatch; keeps duplicate and removal identity independent of once | The once listeners did retire. `_browser_session_add_callable_tokens` wrote the dispatch-local `js-listener:<n>` tokens onto the live path nodes (`BeDomNode` is a class), so the next dispatch reported the retired listeners as actions. | Add the tokens to a dispatch-local copy of each path node (`_browser_session_dispatch_local_node`, `browser_session_runtime.spl`). |
+| deletes one UTF-8 scalar from focused text input; edits UTF-8 text at the caret and replaces selections | The caret and selection are byte offsets, but their bounds used `text.len()`, which counts characters under the seed (`"café".len() == 4`, `byte_len() == 5`). The end-of-text caret landed inside `é` or one scalar early. | Use `byte_len()` for every selection bound, the End key, the replace-all end, and the post-edit caret. JS-visible `selectionStart` units are unchanged. |
+| exposes canonical raw keyboard payload without retaining key state | In `browser_dom_keyboard_key`, the Shift+digit `match` was the last statement of an `if` body, so its value was discarded and the code fell through to `Unidentified`. | Move it to `_browser_dom_shifted_digit_key` and `return` its value. |

@@ -2554,6 +2554,19 @@ fn report_index_oob_under_jit(array: RuntimeValue, index: i64) {
     }
 }
 
+/// `t[i]` outside a tuple, read through `rt_index_get`: the interpreter's error
+/// (`interpreter/expr/collections.rs`) and exit 1 while seed-JIT code runs; the
+/// read used to yield nil and the program ran on. Every other lane keeps nil.
+/// Bug: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 3)
+#[cold]
+fn report_tuple_index_oob_under_jit(index: i64, len: i64) {
+    if super::sffi::config::rt_is_jit_runtime() {
+        eprintln!("error: semantic: tuple index out of bounds: index is {index} but length is {len}");
+        crate::sandbox_exit::before_fatal();
+        std::process::exit(1);
+    }
+}
+
 /// `rt_any_div` / `rt_any_mod` on a zero integer divisor: the interpreter's
 /// error while seed-JIT code runs, the lanes' shared answer 0 otherwise.
 #[cold]
@@ -7728,8 +7741,19 @@ pub extern "C" fn rt_index_get(collection: RuntimeValue, index: RuntimeValue) ->
             None => RuntimeValue::NIL,
         },
         Some(HeapObjectType::Tuple) => match index.as_index_i64() {
-            Some(idx) if idx >= 0 => rt_tuple_get(collection, idx as u64),
-            _ => RuntimeValue::NIL,
+            Some(idx) => {
+                // A negative index counts from the end, as on an array and in
+                // the interpreter. An index outside the tuple is the
+                // interpreter's runtime error on a JIT run, nil elsewhere.
+                let len = rt_tuple_len(collection);
+                let normalized = normalize_index(idx, len);
+                if normalized < 0 || normalized >= len {
+                    report_tuple_index_oob_under_jit(idx, len);
+                    return RuntimeValue::NIL;
+                }
+                rt_tuple_get(collection, normalized as u64)
+            }
+            None => RuntimeValue::NIL,
         },
         Some(HeapObjectType::String) => {
             // `s[i]` (ADR-005): per code point, negative from the end, and an
@@ -7760,18 +7784,25 @@ pub extern "C" fn rt_index_get(collection: RuntimeValue, index: RuntimeValue) ->
 /// negative or past-the-end index), per the owner decision that `a.get(i)`
 /// returns `T?` on every lane while `a[i]` stays the direct form
 /// (doc/08_tracking/bug/array_get_contract_drift_crypto_2026-10-18.md).
-/// Every other receiver keeps `rt_index_get`'s answer, so dict/tuple/text
-/// `.get` is unchanged. The index arrives as a tagged RuntimeValue, exactly
-/// as for `rt_index_get`, so the codegen boxing rules are shared.
+/// Every other receiver keeps `rt_index_get`'s answer, so dict/text `.get`
+/// is unchanged. A TUPLE receiver keeps nil for an index outside the tuple
+/// or below zero, as on the interpreter: `t.get(i)` is not `t[i]`, whose
+/// out-of-range read `rt_index_get` reports on a JIT run. The index arrives
+/// as a tagged RuntimeValue, exactly as for `rt_index_get`, so the codegen
+/// boxing rules are shared.
 #[no_mangle]
 pub extern "C" fn rt_get(collection: RuntimeValue, index: RuntimeValue) -> RuntimeValue {
-    if collection.heap_type() == Some(HeapObjectType::Array) {
-        return match index.as_index_i64() {
+    match collection.heap_type() {
+        Some(HeapObjectType::Array) => match index.as_index_i64() {
             Some(idx) => rt_array_at(collection, idx),
             None => rt_option_none(),
-        };
+        },
+        Some(HeapObjectType::Tuple) => match index.as_index_i64() {
+            Some(idx) if idx >= 0 => rt_tuple_get(collection, idx as u64),
+            _ => RuntimeValue::NIL,
+        },
+        _ => rt_index_get(collection, index),
     }
-    rt_index_get(collection, index)
 }
 
 #[cfg(test)]

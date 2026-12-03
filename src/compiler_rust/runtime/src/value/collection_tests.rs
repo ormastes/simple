@@ -5065,3 +5065,22 @@ fn split_on_a_byte_inside_a_utf8_character_does_not_panic() {
     let limited = collections::rt_string_split_limit(text_value(text), delimiter, 5);
     assert_eq!(rt_array_len(limited), 2);
 }
+
+/// `rt_index_get` on a tuple counts a negative index from the end, like the
+/// array arm and the interpreter (it answered nil), and an index outside the
+/// tuple is nil on every lane but a JIT run, which reports it.
+/// Bug: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 3)
+#[test]
+fn index_get_tuple_negative_index_counts_from_the_end() {
+    let tuple = rt_tuple_new(3);
+    for i in 0..3u64 {
+        rt_tuple_set(tuple, i, RuntimeValue::from_int(10 + i as i64));
+    }
+    let at = |i: i64| rt_index_get(tuple, RuntimeValue::from_int(i));
+    assert_eq!(at(0).as_int(), 10);
+    assert_eq!(at(2).as_int(), 12);
+    assert_eq!(at(-1).as_int(), 12);
+    assert_eq!(at(-3).as_int(), 10);
+    assert!(at(3).is_nil());
+    assert!(at(-4).is_nil());
+}

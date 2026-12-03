@@ -1057,6 +1057,25 @@ fn _browser_session_add_callable_bucket(
             )
     next
 
+# Callable tokens belong to one dispatch. BeDomNode is a class, so writing
+# them onto the path node itself would leave them in the live DOM, and a
+# later dispatch would report retired (once/removed) listeners as actions.
+fn _browser_session_dispatch_local_node(node: BeDomNode) -> BeDomNode:
+    var copy = be_dom_set_children(node, node.children)
+    var types: [text] = []
+    var actions: [text] = []
+    var captures: [bool] = []
+    var i = 0
+    while i < node.event_listener_types.len():
+        types.push(node.event_listener_types[i])
+        actions.push(node.event_listener_actions[i])
+        captures.push(node.event_listener_capture[i])
+        i = i + 1
+    copy.event_listener_types = types
+    copy.event_listener_actions = actions
+    copy.event_listener_capture = captures
+    copy
+
 fn _browser_session_add_callable_tokens(
     node: BeDomNode, state: BrowserRuntimeState, event_type: text
 ) -> BeDomNode:
@@ -1069,7 +1088,7 @@ fn _browser_session_add_callable_tokens(
     val route_indices = state.listener_indices_for_target_event(
         Some(route), -1, event_type
     )
-    var next = node
+    var next = _browser_session_dispatch_local_node(node)
     if node.tag_name == "#document":
         val window_indices = state.listener_indices_for_target_event(
             nil, state.window_id, event_type
@@ -1802,6 +1821,21 @@ fn storage_pairs_from_object(state: BrowserRuntimeState, object_id: i64) -> [Pai
                 out.push(Pair(first: pub_key, second: text_val))
     out
 
+# US layout Shift+digit. A bare trailing `match` inside an `if` body is a
+# discarded statement value, so this lives in its own function.
+fn _browser_dom_shifted_digit_key(key_code: i64) -> text:
+    match key_code:
+        48: ")"
+        49: "!"
+        50: "@"
+        51: "#"
+        52: "$"
+        53: "%"
+        54: "^"
+        55: "&"
+        56: "*"
+        _: "("
+
 fn browser_dom_keyboard_key(key_code: i64, shift_key: bool) -> text:
     if key_code >= 65 and key_code <= 90:
         return if shift_key:
@@ -1811,17 +1845,7 @@ fn browser_dom_keyboard_key(key_code: i64, shift_key: bool) -> text:
     if key_code >= 48 and key_code <= 57:
         if not shift_key:
             return key_code.to_char()
-        match key_code:
-            48: ")"
-            49: "!"
-            50: "@"
-            51: "#"
-            52: "$"
-            53: "%"
-            54: "^"
-            55: "&"
-            56: "*"
-            _: "("
+        return _browser_dom_shifted_digit_key(key_code)
     if key_code >= 112 and key_code <= 123:
         return "F" + (key_code - 111).to_text()
     match key_code:
@@ -2074,8 +2098,8 @@ impl BrowserSession:
             ) or
             self.text_selection_anchor_byte < 0 or
             self.text_selection_focus_byte < 0 or
-            self.text_selection_anchor_byte > value.len() or
-            self.text_selection_focus_byte > value.len() or
+            self.text_selection_anchor_byte > value.byte_len() or
+            self.text_selection_focus_byte > value.byte_len() or
             not _browser_session_is_utf8_boundary(
                 value, self.text_selection_anchor_byte
             ) or
@@ -2084,7 +2108,7 @@ impl BrowserSession:
             )
         ):
             val _ = self.set_dom_text_selection_route(
-                route, value.len(), value.len()
+                route, value.byte_len(), value.byte_len()
             )
         value
 
@@ -2102,7 +2126,7 @@ impl BrowserSession:
         val value = _browser_session_text_control_value(target)
         if (
             anchor_byte < 0 or focus_byte < 0 or
-            anchor_byte > value.len() or focus_byte > value.len() or
+            anchor_byte > value.byte_len() or focus_byte > value.byte_len() or
             not _browser_session_is_utf8_boundary(value, anchor_byte) or
             not _browser_session_is_utf8_boundary(value, focus_byte)
         ):
@@ -2178,7 +2202,7 @@ impl BrowserSession:
                 anchor_number != anchor.to_f64() or
                 focus_number != focus.to_f64() or
                 anchor < 0 or focus < 0 or
-                anchor > value.len() or focus > value.len() or
+                anchor > value.byte_len() or focus > value.byte_len() or
                 not _browser_session_is_utf8_boundary(value, anchor) or
                 not _browser_session_is_utf8_boundary(value, focus)
             ):
@@ -4247,7 +4271,7 @@ impl BrowserSession:
                 elif is_home:
                     next_focus = 0
                 else:
-                    next_focus = value.len()
+                    next_focus = value.byte_len()
                 self.text_selection_focus_byte = next_focus
                 if not shift_key:
                     self.text_selection_anchor_byte = next_focus
@@ -4456,7 +4480,7 @@ impl BrowserSession:
         if not self._read_dom_text_runtime_selection(route, current_value):
             return Err("DOM input selection is not valid UTF-8")
         var start = 0
-        var end = current_value.len()
+        var end = current_value.byte_len()
         if not replace_all:
             start = self.text_selection_anchor_byte
             end = self.text_selection_focus_byte
@@ -4512,7 +4536,7 @@ impl BrowserSession:
             self.current_dom, index, route,
             "set-attr:data-input-dirty=true", false, false
         )
-        val caret = prefix.len() + accepted_insertion.len()
+        val caret = prefix.byte_len() + accepted_insertion.byte_len()
         self.text_selection_route = Some(route)
         self.text_selection_anchor_byte = caret
         self.text_selection_focus_byte = caret
