@@ -1825,3 +1825,64 @@ fn test_force_unwrap_on_raw_i64_local_is_identity() {
         "raw i64 force-unwrap must not re-tag via rt_unwrap_or_self: {repr}"
     );
 }
+
+/// HIR of the only function in `source`, as text.
+fn sequence_pattern_repr(source: &str) -> String {
+    let module = parse_and_lower(source).unwrap();
+    format!("{:?}", module.functions[0].body)
+}
+
+/// Array and tuple patterns on subjects declared as arrays or tuples cost
+/// nothing extra: a `[i64]` subject keeps the inlined length test alone, and
+/// a tuple of the pattern's arity has no test at all.
+/// Bug: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 8)
+#[test]
+fn sequence_patterns_on_declared_sequences_add_no_runtime_probe() {
+    let array = sequence_pattern_repr(
+        "fn f(xs: [i64]) -> i64:\n    match xs:\n        case [a, b]: a + b\n        case _: 0\n",
+    );
+    assert!(array.contains("rt_array_len"), "{array}");
+    for probe in [
+        "rt_value_is_array",
+        "rt_value_is_nil",
+        "rt_value_is_int",
+        "rt_tuple_len",
+    ] {
+        assert!(!array.contains(probe), "declared array gained {probe}: {array}");
+    }
+
+    let tuple = sequence_pattern_repr(
+        "fn f(p: (i64, i64)) -> i64:\n    match p:\n        case (a, b): a + b\n        case _: 0\n",
+    );
+    for probe in ["rt_value_is_array", "rt_value_is_nil", "rt_tuple_len", "rt_array_len"] {
+        assert!(!tuple.contains(probe), "declared tuple gained {probe}: {tuple}");
+    }
+}
+
+/// An untyped (`any`) subject asks `rt_value_is_array` before the length; a `text`
+/// subject never matches, with no runtime probe; an optional tuple or array
+/// subject is tested for nil.
+#[test]
+fn sequence_patterns_on_other_subjects_test_what_they_need() {
+    let untyped = sequence_pattern_repr(
+        "enum W:\n    V(any)\nfn f(w: W) -> i64:\n    match w:\n        case V([a, b]): 1\n        case _: 0\n",
+    );
+    assert!(untyped.contains("rt_value_is_array"), "{untyped}");
+    assert!(!untyped.contains("rt_value_is_int"), "{untyped}");
+
+    let text = sequence_pattern_repr(
+        "fn f(t: text) -> i64:\n    match t:\n        case (a, b): 2\n        case [a, b]: 1\n        case _: 0\n",
+    );
+    for probe in ["rt_value_is_array", "rt_array_len", "rt_tuple_len"] {
+        assert!(!text.contains(probe), "text subject probed {probe}: {text}");
+    }
+
+    let optional_tuple = sequence_pattern_repr(
+        "fn f(p: (i64, i64)?) -> i64:\n    match p:\n        case (a, b): 1\n        case _: 0\n",
+    );
+    assert!(optional_tuple.contains("rt_value_is_nil"), "{optional_tuple}");
+
+    let optional_array =
+        sequence_pattern_repr("fn f(xs: [i64]?) -> i64:\n    match xs:\n        case []: 1\n        case _: 0\n");
+    assert!(optional_array.contains("rt_value_is_nil"), "{optional_array}");
+}

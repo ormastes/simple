@@ -7,7 +7,8 @@
   (fixed by PR #13970; independent review verdict LAND-WITH-FOLLOWUP).
 - **Affects:** seed Cranelift JIT lane; items 5 and 6 touch every lane.
 - **Items 2-7:** resolved on `work/jit-robust-followups-20261203` (see each
-  item). Item 1 and the full-bootstrap half of item 5 stay open.
+  item). Item 1 and the full-bootstrap half of item 5 stay open. Item 8:
+  resolved on `work/jit-pattern-heap-len-20261203`. Items 9-10: open.
 
 Items the fix left open. Line numbers are on the PR #13970 branch.
 
@@ -143,7 +144,7 @@ Left open: the safepoint call inside the loop goes through an inline literal
 (`ldr; b; .quad; blr`), two taken branches per iteration plus the call; the
 generic `rt_array_get` reader reaches its word load through a taken branch.
 
-### 1a. OPEN: `[u32]` / `[u64]` reads with an unsigned index are 3-4% slower
+### 1a. FIXED: `[u32]` / `[u64]` reads with an unsigned index were 3-4% slower
 
 Filed 2026-12-03 after the review of #14010. The fix above gave the
 `[u32]`/`[u64]` readers a heap-tag test and a header test they did not have
@@ -192,6 +193,80 @@ it is clear. That needs a new runtime entry on both lanes and is its own
 change. Hoisting the tag and header tests out of the loop needs a
 loop-invariance pass in MIR lowering, which the seed does not have for these
 readers.
+
+#### Fix: the back-edge safepoint is tested once per activation
+
+Branch `work/jit-safepoint-hoist-20261203`. The guard stays; the loop overhead
+around it went. Every loop back edge called `rt_pool_safepoint`, which on a
+thread that is not a pool worker is a thread-local load and a return. An
+ordinary JIT run now calls the new `rt_pool_worker_active()` once at the top
+of the function's entry block and, on each back edge, tests that value and
+calls the safepoint only when it is set (a cold block).
+
+Why once per activation is enough: `g_pool_worker_tls` is written in exactly
+one place per C lane (`rt_pool_worker_main`, before the worker's first task)
+and never cleared, so a thread's answer cannot change, and an activation runs
+on one thread. A long loop in `main` while a pool spins up is not affected:
+`main`'s thread never becomes a worker, and its safepoint call was already a
+no-op. The safepoint is a pool yield (blocked-worker accounting, compensation
+worker, `sched_yield`), not a GC poll.
+
+Scope: ordinary JIT only (not AOT objects, sandboxed modules, which drop the
+safepoint, or the FAM ABI). Both calls go through the runtime's address as a
+constant, so no object file gains an import of the new entry; the other
+runtimes that define `rt_pool_safepoint` (SimpleOS, the freestanding kernels)
+need no twin. `rt_pool_worker_active` is defined in `runtime_pool.c` (the
+seed's lane) and `runtime_thread.c`.
+
+aarch64, X925 core 19 (`taskset -c 19`), user-CPU seconds, medians of 5
+alternating base/new pairs. Programs: `[i64]` = `idx4x.spl` (1.2 G reads);
+`[u32]`/`[u64]` = the `u32ux_*`/`u64ux_*` layout variants (unsigned `u64`
+index, 300 M reads); nbody 2 M steps; binary_trees depth 15.
+
+- base: `origin/release/1.0.0` `df8fade8082`, seed sha256
+  `276514ecc112b4fb8ef01b44d1a924be27a236712324c873b0c898c9785128ed`
+- new: that tip plus this change (merge `28a62fc879d`), seed sha256
+  `ce8f354b14ef8cb202ae87f3dba0a0a8ba04266a51e5cc36c3206cc2592554e0`
+
+| workload | pairs | base | new | change |
+|---|---|---|---|---|
+| `[i64]` index loop | 5 | 2.167 | 1.147 | -47.1% |
+| `[u32]`, unsigned index, 6 layouts | 5 | 0.392-0.468 | 0.240-0.276 | -38.3% to -47.9% |
+| `[u64]`, unsigned index, 6 layouts | 5 | 0.482-0.546 | 0.376-0.398 | -22.0% to -29.7% |
+| nbody, 2 M steps | 5 | 1.639 | 1.626 | -0.8% |
+| binary_trees, depth 15 | 5 | 2.551 | 2.659 | +4.2% |
+| binary_trees, depth 15, second run | 10 | 2.789 | 2.771 | -0.7% |
+
+Every `[u32]`/`[u64]` layout is now 20% or more below the base, which
+includes #14033, and that closes this item. A function with a loop pays one
+extra call per activation. binary_trees is the workload to watch for that,
+but its hot functions (`make_tree`, `item_check`) have no loop, and its runs
+spread 2.38-2.94 s. The +4.2% at 5 pairs and -0.7% at 10 pairs are within
+that spread.
+
+Tests:
+
+- `driver/tests/jit_pool_safepoint.rs` runs
+  `test/fixtures/concurrency/multicore_green_spin_safepoint_fixture.spl` on
+  the JIT. Two workers that only spin saturate a pool of two, and a third
+  task must finish while they spin, which only the back-edge safepoint
+  allows.
+- Mutation proof, 10 runs each: a seed whose `compile_jit_safepoint` emits
+  nothing exits 72 with `quick_done_while_spinning=false` every time. The new
+  seed and the base seed both exit 0 with `true` every time.
+- `src/runtime/test/rt_pool_characterization_selfcheck.c` (`case
+  worker_active`) checks, on both C lanes, that `rt_pool_worker_active()` is 0
+  off the pool and 1 inside a task. With the function made to return 0, the
+  case fails on both lanes (`11 != 1`, `12 != 2`).
+- Suites on the new seed: `interpreter_jit` 119/119, `jit_error_paths_parity`
+  59/59, `jit_pool_safepoint` 1/1, and `simple-compiler --lib codegen`
+  1139 passed. Two tests fail on the base seed `df8fade8082` too, so this
+  change does not cause them:
+  `jit_extern_native_link_tests::seed5f_generic_collect_and_default_jit_matches_interpreter`
+  (unresolved `array_dot_from_iter`) and
+  `native_untyped_packed_index_parity::native_raw_deflate_of_multiple_of_eight_bytes_matches_interpreter`.
+- Found while measuring, not caused by this change, filed separately:
+  `doc/08_tracking/bug/jit_lambda_loop_return_element_2026-12-03.md`.
 
 ## 2. JIT `for` loop walks the live array, not a snapshot
 
@@ -423,3 +498,79 @@ read 0. Perf, a `while` index loop over `[i64]` in an 81-function module,
 Two other sites still test the module's type name
 (`common_backend.rs` `is_jit_module` for global linkage, `xlate_view::is_jit_module`);
 they are outside this record.
+
+## 8. Array and tuple patterns: three JIT-vs-interpreter divergences
+
+Found after #14018, all present on its base. Each case below printed the
+first value on the JIT and the second on the interpreter.
+
+- (a) `case [x]` / `case [x, y]` on a heap value that is not an array (text,
+  dict, tuple, object, enum, `Some`): `arr1`/`arr2` vs `other`. `case []`
+  matched an empty text or dict. The inlined `rt_array_len` loads the word at
+  offset 8 of any heap object and takes it for a length.
+- (b) `fn tt(t: text)` with `case (x, y)`, `case [x, y]`, `case "ab"` on
+  `"ab"`: `arr2` vs `ab`. Same cause.
+- (c) A nil subject declared `(T, T)?` matched `case (a, b)` (`pair` vs
+  `none`), and a nil `[i64]?` matched `case []`. The optional layer is
+  stripped before the declared shape is read, so no test was emitted.
+
+**Fixed** in `sequence_condition_typed` (hir/lower/expr/control.rs), every lane:
+
+- An array pattern on a subject not declared an array is
+  `rt_value_is_array(v) and rt_array_len(v) == n`. `rt_value_is_array` is new,
+  in both runtimes: the Rust one is the validated header check
+  `rt_array_len_safe` uses; the C one is `rt_core_as_registered_array` minus
+  arrays flagged `RT_CORE_ARRAY_FLAG_TUPLE` (a C-runtime tuple is an array, so
+  `[x, y]` matched `(1, 2)` in a native build). It replaces the four
+  `rt_value_is_nil/int/float/bool` calls, so this path makes one call where it
+  made four.
+- A subject declared `text` makes a tuple or array pattern `false` at compile
+  time.
+- A subject whose declared type has an optional layer over an array or a
+  tuple gets `not rt_value_is_nil(v)` in front of the shape test.
+
+A subject declared as an array keeps the inlined length test alone, and a
+tuple of the pattern's arity has no test; pinned by
+`sequence_patterns_on_declared_sequences_add_no_runtime_probe`
+(hir/lower/tests/control_flow_tests.rs).
+
+Tests (`driver/tests/jit_error_paths_parity.rs`, red before the fix):
+`array_pattern_on_a_non_array_heap_value_falls_through`,
+`empty_and_rest_array_patterns_on_non_array_heap_values_fall_through`,
+`sequence_patterns_on_a_text_subject_fall_through`,
+`sequence_pattern_on_a_nil_optional_subject_falls_through`; native:
+`native_array_patterns_on_untyped_subjects_match_arrays_only`.
+
+Not changed, stated:
+
+- A `[u8]` array through an untyped parameter matches `[x, y]` on the JIT; the
+  interpreter answers `other` (its byte array is not an array value there).
+  Present on base too.
+- Returning `(n, n + 1)` from a `-> (i64, i64)?` function: the interpreter
+  does not match it against `case (a, b)` (it takes `case _`); the JIT does.
+  An Optional representation difference, outside this record.
+- A native build refuses a `match` on an untyped parameter
+  (`[PatternMatch]` requires the interpreter), and on a `text` subject with an
+  array arm.
+
+## 9. OPEN: a closure mutates the iterated array without the body naming it
+
+Item 2's snapshot is taken only when the loop body may change the iterated
+place through its name. A closure created before the loop that captured the
+array and changes it, called from the body without the body naming the array
+(`f()` where `f = \: xs.pop()`), is not seen: the JIT walks the live array and
+stops with `array index out of bounds: index is 3 but length is 3` (exit 1)
+where the interpreter iterates the entry contents and prints 21 (measured on
+this branch, 6 elements, one `pop` per iteration). The case where the closure is handed to a callee together
+with the array is covered
+(`for_loop_over_a_local_a_callee_shrinks_through_a_closure_sees_the_entry_contents`).
+
+## 10. OPEN: `self.items` changed through a method on `self`
+
+`for x in self.items:` with a body that calls a method on `self` which
+changes `self.items` (`self.drop_last()`): the body never names
+`self.items` as a changed place, so no snapshot is taken and the JIT walks the
+live array (item 2, "Not covered"). Measured on this branch with a `Bag` of
+six items and `me drop_last(): self.items.pop()`: the interpreter prints 21,
+the JIT stops with `array index out of bounds: index is 3 but length is 3`
+(exit 1).

@@ -441,6 +441,7 @@ int8_t   rt_value_as_bool(int64_t value);
 int8_t   rt_value_truthy(int64_t value);
 int64_t  rt_value_nil(void);
 int8_t   rt_value_is_nil(int64_t value);
+int8_t   rt_value_is_array(int64_t value);
 int8_t   rt_value_is_bool(int64_t value);
 int8_t   rt_value_is_int(int64_t value);
 void     rt_alloc_probe_reset_v1(void);
