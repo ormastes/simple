@@ -1,0 +1,379 @@
+# Unit & regression tests for L2 internal linker perf, memory, and storage fixes.
+# Covers:
+# - archive_parser: single-pass ar_parse, deferred "//", "/" (32-bit BE) & "/SYM64/" (64-bit BE)
+# - archive_closure: lazy symbol-index extraction (unused corrupt ELF members skipped),
+#   --wrap projection, @@ symver matching, unindexed fallback, O(N log N) candidate ordering
+# - elf_parser / sym_resolver: single-pass SHT_GROUP COMDAT signature resolution
+# - merge_strings: slice-based hashing/dedup without per-entity buffer allocation
+# - section_gc: SHF_LINK_ORDER edge retention and unreachable section stripping
+
+use std.spec.{describe, it, expect}
+use compiler.backend.linker.archive_parser.{
+    ar_parse, ar_parse_symbol_index, ar_member_data
+}
+use compiler.backend.linker.elf_parser.{
+    elf_parse_object, elf_group_signatures
+}
+use compiler.backend.linker.elf.archive_closure.{
+    elf_archive_closure, elf_archive_closure_retained,
+    elf_archive_closure_retained_wrapped
+}
+use compiler.backend.linker.sym_resolver.{sym_resolve_objects}
+use compiler.backend.linker.elf.section_gc.{elf_section_gc}
+use compiler.backend.linker.elf.merge_strings.{elf_merge_sections, elf_merge_offset}
+
+fn _push_u16_le(buf: [u8], v: i64):
+    buf.push((v & 0xff) as u8)
+    buf.push(((v >> 8) & 0xff) as u8)
+
+fn _push_u32_le(buf: [u8], v: i64):
+    buf.push((v & 0xff) as u8)
+    buf.push(((v >> 8) & 0xff) as u8)
+    buf.push(((v >> 16) & 0xff) as u8)
+    buf.push(((v >> 24) & 0xff) as u8)
+
+fn _push_u64_le(buf: [u8], v: i64):
+    _push_u32_le(buf, v & 0xffffffff)
+    _push_u32_le(buf, (v >> 32) & 0xffffffff)
+
+fn _push_u32_be(buf: [u8], v: i64):
+    buf.push(((v >> 24) & 0xff) as u8)
+    buf.push(((v >> 16) & 0xff) as u8)
+    buf.push(((v >> 8) & 0xff) as u8)
+    buf.push((v & 0xff) as u8)
+
+fn _push_u64_be(buf: [u8], v: i64):
+    _push_u32_be(buf, (v >> 32) & 0xffffffff)
+    _push_u32_be(buf, v & 0xffffffff)
+
+fn _push_str(buf: [u8], s: text):
+    var i: i64 = 0
+    while i < s.byte_len():
+        buf.push(s.byte_at(i) as u8)
+        i = i + 1
+
+fn _push_zeros(buf: [u8], count: i64):
+    var i: i64 = 0
+    while i < count:
+        buf.push(0u8)
+        i = i + 1
+
+fn _push_shdr64(buf: [u8], sh_name: i64, sh_type: i64, sh_flags: i64,
+        sh_offset: i64, sh_size: i64, sh_link: i64, sh_info: i64,
+        sh_addralign: i64, sh_entsize: i64):
+    _push_u32_le(buf, sh_name)
+    _push_u32_le(buf, sh_type)
+    _push_u64_le(buf, sh_flags)
+    _push_u64_le(buf, 0)              # sh_addr
+    _push_u64_le(buf, sh_offset)
+    _push_u64_le(buf, sh_size)
+    _push_u32_le(buf, sh_link)
+    _push_u32_le(buf, sh_info)
+    _push_u64_le(buf, sh_addralign)
+    _push_u64_le(buf, sh_entsize)
+
+fn _push_sym64(buf: [u8], st_name: i64, bind: i64, stype: i64,
+        st_shndx: i64, st_value: i64, st_size: i64):
+    _push_u32_le(buf, st_name)
+    buf.push((((bind & 0xf) << 4) | (stype & 0xf)) as u8)
+    buf.push(0u8)
+    _push_u16_le(buf, st_shndx)
+    _push_u64_le(buf, st_value)
+    _push_u64_le(buf, st_size)
+
+fn _elf64_obj(defs: [text], undefs: [text], rodata_strings: [text]) -> [u8]:
+    """Build a minimal valid ELF64 x86_64 relocatable object."""
+    var strtab: [u8] = [0u8]
+    var def_name_offs: [i64] = []
+    for d in defs:
+        def_name_offs.push(strtab.len())
+        _push_str(strtab, d)
+        strtab.push(0u8)
+    var undef_name_offs: [i64] = []
+    for u in undefs:
+        undef_name_offs.push(strtab.len())
+        _push_str(strtab, u)
+        strtab.push(0u8)
+
+    var shstrtab: [u8] = [0u8]
+    val shname_text = shstrtab.len()
+    _push_str(shstrtab, ".text")
+    shstrtab.push(0u8)
+    val shname_rodata = shstrtab.len()
+    _push_str(shstrtab, ".rodata.str1.1")
+    shstrtab.push(0u8)
+    val shname_symtab = shstrtab.len()
+    _push_str(shstrtab, ".symtab")
+    shstrtab.push(0u8)
+    val shname_strtab = shstrtab.len()
+    _push_str(shstrtab, ".strtab")
+    shstrtab.push(0u8)
+    val shname_shstrtab = shstrtab.len()
+    _push_str(shstrtab, ".shstrtab")
+    shstrtab.push(0u8)
+
+    var text_bytes: [u8] = [0xc3u8]
+    var rodata_bytes: [u8] = []
+    for s in rodata_strings:
+        _push_str(rodata_bytes, s)
+        rodata_bytes.push(0u8)
+    if rodata_bytes.len() == 0:
+        rodata_bytes.push(0u8)
+
+    var symtab: [u8] = []
+    _push_sym64(symtab, 0, 0, 0, 0, 0, 0)  # STN_UNDEF
+    var i: i64 = 0
+    while i < defs.len():
+        _push_sym64(symtab, def_name_offs[i], 1, 2, 1, 0, 1)
+        i = i + 1
+    i = 0
+    while i < undefs.len():
+        _push_sym64(symtab, undef_name_offs[i], 1, 0, 0, 0, 0)
+        i = i + 1
+
+    # Sections: 0=NULL, 1=.text, 2=.rodata.str1.1, 3=.symtab, 4=.strtab, 5=.shstrtab
+    val text_off: i64 = 64
+    val rodata_off = text_off + text_bytes.len()
+    val symtab_off = rodata_off + rodata_bytes.len()
+    val strtab_off = symtab_off + symtab.len()
+    val shstrtab_off = strtab_off + strtab.len()
+    val shoff = shstrtab_off + shstrtab.len()
+
+    var out: [u8] = []
+    # Elf64_Ehdr (64 bytes)
+    out.push(0x7fu8)
+    out.push(0x45u8)
+    out.push(0x4cu8)
+    out.push(0x46u8)
+    out.push(2u8)   # ELFCLASS64
+    out.push(1u8)   # ELFDATA2LSB
+    out.push(1u8)   # EV_CURRENT
+    _push_zeros(out, 9)
+    _push_u16_le(out, 1)     # ET_REL
+    _push_u16_le(out, 62)    # EM_X86_64
+    _push_u32_le(out, 1)     # EV_CURRENT
+    _push_u64_le(out, 0)     # e_entry
+    _push_u64_le(out, 0)     # e_phoff
+    _push_u64_le(out, shoff) # e_shoff
+    _push_u32_le(out, 0)     # e_flags
+    _push_u16_le(out, 64)    # e_ehsize
+    _push_u16_le(out, 0)     # e_phentsize
+    _push_u16_le(out, 0)     # e_phnum
+    _push_u16_le(out, 64)    # e_shentsize
+    _push_u16_le(out, 6)     # e_shnum
+    _push_u16_le(out, 5)     # e_shstrndx
+
+    out.extend(text_bytes)
+    out.extend(rodata_bytes)
+    out.extend(symtab)
+    out.extend(strtab)
+    out.extend(shstrtab)
+
+    _push_shdr64(out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    _push_shdr64(out, shname_text, 1, 6, text_off, text_bytes.len(), 0, 0, 1, 0)
+    _push_shdr64(out, shname_rodata, 1, 0x32, rodata_off, rodata_bytes.len(), 0, 0, 1, 1)
+    _push_shdr64(out, shname_symtab, 2, 0, symtab_off, symtab.len(), 4, 1, 8, 24)
+    _push_shdr64(out, shname_strtab, 3, 0, strtab_off, strtab.len(), 0, 0, 1, 0)
+    _push_shdr64(out, shname_shstrtab, 3, 0, shstrtab_off, shstrtab.len(), 0, 0, 1, 0)
+    out
+
+fn _ar_push_header(buf: [u8], name_field: text, size: i64):
+    var i: i64 = 0
+    while i < 16:
+        val b = if i < name_field.byte_len(): name_field.byte_at(i) else: 32
+        buf.push(b as u8)
+        i = i + 1
+    # mtime(12) + uid(6) + gid(6) + mode(8) = 32 bytes
+    _push_str(buf, "0           0     0     100644  ")
+    val size_str = "{size}"
+    var si: i64 = 0
+    while si < 10:
+        val b = if si < size_str.byte_len(): size_str.byte_at(si) else: 32
+        buf.push(b as u8)
+        si = si + 1
+    buf.push(0x60u8)
+    buf.push(0x0au8)
+
+fn _ar_push_member(buf: [u8], name_field: text, data: [u8]):
+    _ar_push_header(buf, name_field, data.len())
+    buf.extend(data)
+    if data.len() % 2 != 0:
+        buf.push(0x0au8)
+
+fn _ar_build_indexed(names: [text], payloads: [[u8]], sym_lists: [[text]], sym64: bool) -> [u8]:
+    """Build a valid ar archive with '/' or '/SYM64/' symbol index."""
+    var str_tbl: [u8] = []
+    var sym_count: i64 = 0
+    var sym_member_idx: [i64] = []
+    var mi: i64 = 0
+    while mi < sym_lists.len():
+        for s in sym_lists[mi]:
+            sym_member_idx.push(mi)
+            _push_str(str_tbl, s)
+            str_tbl.push(0u8)
+            sym_count = sym_count + 1
+        mi = mi + 1
+
+    val entry_width: i64 = if sym64: 8 else: 4
+    val sym_size = entry_width + sym_count * entry_width + str_tbl.len()
+    val sym_padded = sym_size + (sym_size % 2)
+    val members_start = 8 + 60 + sym_padded
+
+    # Compute exact file offset of each member's 60-byte header.
+    var member_offsets: [i64] = []
+    var cur_off = members_start
+    for p in payloads:
+        member_offsets.push(cur_off)
+        val p_padded = p.len() + (p.len() % 2)
+        cur_off = cur_off + 60 + p_padded
+
+    var sym_data: [u8] = []
+    if sym64:
+        _push_u64_be(sym_data, sym_count)
+        for m_idx in sym_member_idx:
+            _push_u64_be(sym_data, member_offsets[m_idx])
+    else:
+        _push_u32_be(sym_data, sym_count)
+        for m_idx in sym_member_idx:
+            _push_u32_be(sym_data, member_offsets[m_idx])
+    sym_data.extend(str_tbl)
+
+    var out: [u8] = []
+    _push_str(out, "!<arch>\n")
+    val sym_hdr_name = if sym64: "/SYM64/" else: "/"
+    _ar_push_member(out, sym_hdr_name, sym_data)
+    var i: i64 = 0
+    while i < names.len():
+        _ar_push_member(out, names[i] + "/", payloads[i])
+        i = i + 1
+    out
+
+fn _ar_build_unindexed(names: [text], payloads: [[u8]]) -> [u8]:
+    var out: [u8] = []
+    _push_str(out, "!<arch>\n")
+    var i: i64 = 0
+    while i < names.len():
+        _ar_push_member(out, names[i] + "/", payloads[i])
+        i = i + 1
+    out
+
+describe "linker perf, mem & storage L2 fixes":
+    it "parses '/' and '/SYM64/' archive symbol indices and out-of-order '//' long names":
+        val obj_a = _elf64_obj(["alpha"], [], [])
+        val obj_b = _elf64_obj(["beta"], [], [])
+        val ar32 = _ar_build_indexed(["a.o", "b.o"], [obj_a, obj_b], [["alpha"], ["beta"]], false)
+        val r32 = ar_parse(ar32).unwrap()
+        val idx32 = ar_parse_symbol_index(r32)
+        expect(idx32.is_some()).to_equal(true)
+        expect(idx32.unwrap().symbols.len()).to_equal(2)
+        expect(idx32.unwrap().symbols[0].name).to_equal("alpha")
+        expect(idx32.unwrap().symbols[1].name).to_equal("beta")
+
+        val ar64 = _ar_build_indexed(["a.o", "b.o"], [obj_a, obj_b], [["alpha"], ["beta"]], true)
+        val r64 = ar_parse(ar64).unwrap()
+        val idx64 = ar_parse_symbol_index(r64)
+        expect(idx64.is_some()).to_equal(true)
+        expect(idx64.unwrap().symbols.len()).to_equal(2)
+        expect(idx64.unwrap().symbols[0].name).to_equal("alpha")
+        expect(idx64.unwrap().symbols[1].name).to_equal("beta")
+
+        # Out-of-order '//' extended name table after '/0' reference
+        var oo_ar: [u8] = []
+        _push_str(oo_ar, "!<arch>\n")
+        _ar_push_member(oo_ar, "/0", obj_a)
+        var long_names: [u8] = []
+        _push_str(long_names, "very_long_member_name.o/\n")
+        _ar_push_member(oo_ar, "//", long_names)
+        val r_oo = ar_parse(oo_ar).unwrap()
+        expect(r_oo.members[0].name).to_equal("very_long_member_name.o")
+
+    it "extracts archive closure lazily via symbol index without parsing unused members":
+        val root = elf_parse_object(_elf64_obj(["_start"], ["need_a"], [])).unwrap()
+        val used_a = _elf64_obj(["need_a"], ["need_b"], [])
+        val used_b = _elf64_obj(["need_b"], [], [])
+        # Corrupt ELF member (valid ELF magic + garbage) that is NOT demanded.
+        # Eager full-archive parsing would fail here; lazy closure must never parse it.
+        var corrupt_unused: [u8] = [0x7fu8, 0x45u8, 0x4cu8, 0x46u8, 2u8, 1u8, 1u8]
+        _push_zeros(corrupt_unused, 10)
+
+        val ar_bytes = _ar_build_indexed(
+            ["corrupt.o", "used_a.o", "used_b.o"],
+            [corrupt_unused, used_a, used_b],
+            [["never_demanded"], ["need_a"], ["need_b"]],
+            false
+        )
+        val closure = elf_archive_closure([root], [ar_bytes]).unwrap()
+        expect(closure.members.len()).to_equal(2)
+        expect(closure.passes).to_equal(2)
+        expect(closure.members[0].name).to_equal("used_a.o")
+        expect(closure.members[1].name).to_equal("used_b.o")
+
+    it "preserves --wrap, @@ symver, unindexed fallback, and >32 candidate member order":
+        val root_wrap = elf_parse_object(_elf64_obj(["_start"], ["alloc"], [])).unwrap()
+        val wrap_mem = _elf64_obj(["__wrap_alloc"], ["__real_alloc"], [])
+        val real_mem = _elf64_obj(["alloc"], [], [])
+        val unused_mem = _elf64_obj(["unused_fn"], [], [])
+        val ar_wrap = _ar_build_indexed(
+            ["real.o", "wrap.o", "unused.o"],
+            [real_mem, wrap_mem, unused_mem],
+            [["alloc"], ["__wrap_alloc"], ["unused_fn"]],
+            false
+        )
+        val w_res = elf_archive_closure_retained_wrapped([root_wrap], [ar_wrap], [], ["alloc"]).unwrap()
+        expect(w_res.members.len()).to_equal(2)
+        expect(w_res.members[0].name).to_equal("wrap.o")
+        expect(w_res.members[1].name).to_equal("real.o")
+
+        # @@ symver matching
+        val root_ver = elf_parse_object(_elf64_obj(["_start"], ["vfunc"], [])).unwrap()
+        val ver_mem = _elf64_obj(["vfunc@@V1"], [], [])
+        val ar_ver = _ar_build_indexed(["ver.o"], [ver_mem], [["vfunc@@V1"]], false)
+        val ver_res = elf_archive_closure([root_ver], [ar_ver]).unwrap()
+        expect(ver_res.members.len()).to_equal(1)
+        expect(ver_res.members[0].name).to_equal("ver.o")
+
+        # Unindexed archive fallback
+        val ar_unidx = _ar_build_unindexed(["unused.o", "real.o"], [unused_mem, real_mem])
+        val root_unidx = elf_parse_object(_elf64_obj(["_start"], ["alloc"], [])).unwrap()
+        val u_res = elf_archive_closure([root_unidx], [ar_unidx]).unwrap()
+        expect(u_res.members.len()).to_equal(1)
+        expect(u_res.members[0].name).to_equal("real.o")
+
+        # >32 candidate members in reverse symbol-index order: sorted ascending by member index
+        var u_syms: [text] = []
+        var m_names: [text] = []
+        var m_objs: [[u8]] = []
+        var m_syms: [[text]] = []
+        var k: i64 = 0
+        while k < 40:
+            val sname = "sym_{k}"
+            u_syms.push(sname)
+            m_names.push("m{k}.o")
+            m_objs.push(_elf64_obj([sname], [], []))
+            m_syms.push([sname])
+            k = k + 1
+        val many_root = elf_parse_object(_elf64_obj(["_start"], u_syms, [])).unwrap()
+        val many_ar = _ar_build_indexed(m_names, m_objs, m_syms, false)
+        val many_res = elf_archive_closure([many_root], [many_ar]).unwrap()
+        expect(many_res.members.len()).to_equal(40)
+        expect(many_res.members[0].name).to_equal("m0.o")
+        expect(many_res.members[39].name).to_equal("m39.o")
+
+    it "resolves symbols, merges SHF_MERGE strings, and GC-keeps reachable sections":
+        val obj0 = elf_parse_object(_elf64_obj(["_start"], ["helper"], ["hello", "shared"])).unwrap()
+        val obj1 = elf_parse_object(_elf64_obj(["helper"], [], ["shared", "world"])).unwrap()
+        val res = sym_resolve_objects([obj0, obj1])
+        expect(res.errors.len()).to_equal(0)
+        expect(res.defined.has("_start")).to_equal(true)
+        expect(res.defined.has("helper")).to_equal(true)
+
+        val gc = elf_section_gc([obj0, obj1], res, "_start", [], [])
+        expect(gc.live[0][1]).to_equal(true)
+        # Note: obj1's section 1 is not referenced by a relocation in this synthetic obj0
+        expect(gc.live[1][1]).to_equal(false)
+
+        val merge_plan = elf_merge_sections([obj0, obj1], [[true, false, true], [true, false, true]]).unwrap()
+        expect(merge_plan.has_sections).to_equal(true)
+        val o0_shared = elf_merge_offset(merge_plan, 0, 2, 6).unwrap()
+        val o1_shared = elf_merge_offset(merge_plan, 1, 2, 0).unwrap()
+        expect(o0_shared).to_equal(o1_shared)

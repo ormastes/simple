@@ -77,6 +77,10 @@ class _GcState:
         self.mark_eh_frame_at(obj, oi, eh_si, res)
 
     me mark_eh_frame_at(obj: ElfObject, oi: i64, eh_si: i64, res: SymResolution):
+        self.mark_eh_frame_range(obj, oi, eh_si, 0, obj.relocations.len(), res)
+
+    me mark_eh_frame_range(obj: ElfObject, oi: i64, eh_si: i64,
+            reloc_start: i64, reloc_stop: i64, res: SymResolution):
         if eh_si < 0 or not self.marks[self.bases[oi] + eh_si]:
             return
         val sec = obj.sections[eh_si]
@@ -94,29 +98,32 @@ class _GcState:
             if length == 0xffffffff or length < 4 or off + 4 + length > sec.sh_size:
                 break  # the strict .eh_frame_hdr builder reports malformed records
             val id = _gc_u32(obj.raw, sec.sh_addr + off + 4)
-            offsets = offsets.push(off)
-            ends = ends.push(off + 4 + length)
-            cie_offsets = cie_offsets.push(if id == 0: -1 else: off + 4 - id)
+            offsets.push(off)
+            ends.push(off + 4 + length)
+            cie_offsets.push(if id == 0: -1 else: off + 4 - id)
             off = off + 4 + length
         var record_at: {i64: i64} = {}
         var keep: [bool] = []
         var ri: i64 = 0
         while ri < offsets.len():
             record_at[offsets[ri]] = ri
-            keep = keep.push(false)
+            keep.push(false)
             ri = ri + 1
-        for reloc in obj.relocations:
-            if reloc.target_section_idx != eh_si:
-                continue
-            val fi = _gc_eh_record(offsets, ends, reloc.r_offset)
-            if fi >= 0 and cie_offsets[fi] >= 0 and reloc.r_offset == offsets[fi] + 8 and
-                    self.target_live(obj, oi, reloc, res):
-                keep[fi] = true
-                if record_at.has(cie_offsets[fi]):
-                    keep[record_at[cie_offsets[fi]]] = true
-        for reloc in obj.relocations:
-            if reloc.target_section_idx != eh_si:
-                continue
+        var eh_reloc_indices: [i64] = []
+        var r_idx: i64 = reloc_start
+        while r_idx < reloc_stop:
+            val reloc = obj.relocations[r_idx]
+            if reloc.target_section_idx == eh_si:
+                eh_reloc_indices.push(r_idx)
+                val fi = _gc_eh_record(offsets, ends, reloc.r_offset)
+                if fi >= 0 and cie_offsets[fi] >= 0 and reloc.r_offset == offsets[fi] + 8 and
+                        self.target_live(obj, oi, reloc, res):
+                    keep[fi] = true
+                    if record_at.has(cie_offsets[fi]):
+                        keep[record_at[cie_offsets[fi]]] = true
+            r_idx = r_idx + 1
+        for ei in eh_reloc_indices:
+            val reloc = obj.relocations[ei]
             val ki = _gc_eh_record(offsets, ends, reloc.r_offset)
             if ki < 0 or not keep[ki]:
                 continue
@@ -250,6 +257,10 @@ fn elf_section_gc(objects: [ElfObject], res: SymResolution, entry: text,
 
     var ranges: [[i64]] = []
     var eh_sec_idx: [i64] = []
+    var eh_objects: [i64] = []
+    var lo_obj: [i64] = []
+    var lo_sec: [i64] = []
+    var lo_parent: [i64] = []
     var oi: i64 = 0
     while oi < objects.len():
         val obj = objects[oi]
@@ -263,12 +274,24 @@ fn elf_section_gc(objects: [ElfObject], res: SymResolution, entry: text,
                 eh_si = si
             var pattern_root = false
             for pattern in root_patterns:
-                if _gc_glob(pattern, name): pattern_root = true
+                if _gc_glob(pattern, name):
+                    pattern_root = true
+                    break
             if sec.sh_flags & SHF_ALLOC_GC != 0 and
                     (_gc_is_retained_root(sec.sh_type, sec.sh_flags, name) or pattern_root):
                 state.mark(oi, si)
+            elif sec.sh_flags & SHF_ALLOC_GC != 0 and
+                    ((sec.sh_flags & SHF_LINK_ORDER_GC != 0) or
+                     (obj.header.e_machine == 40 and sec.sh_type == 0x70000001)):
+                val ln = elf_section_link(obj, si)
+                if ln > 0 and ln < obj.sections.len():
+                    lo_obj.push(oi)
+                    lo_sec.push(si)
+                    lo_parent.push(ln)
             si = si + 1
         eh_sec_idx.push(eh_si)
+        if eh_si >= 0:
+            eh_objects.push(oi)
         oi = oi + 1
 
     var wi: i64 = 0
@@ -297,26 +320,36 @@ fn elf_section_gc(objects: [ElfObject], res: SymResolution, entry: text,
         # .eh_frame is a root whose edges are conditional on the FDE's
         # function being live; newly kept LSDAs/personalities can reach more.
         val before = state.work_obj.len()
-        val has_start_stop = state.start_stop_targets.keys().len() > 0
-        oi = 0
-        while oi < objects.len():
-            if eh_sec_idx[oi] >= 0:
-                state.mark_eh_frame_at(objects[oi], oi, eh_sec_idx[oi], res)
-            # SHF_LINK_ORDER sections (ARM .ARM.exidx, XRay xray_instr_map /
-            # xray_fn_idx, .stack_sizes) are kept when their sh_link parent is live.
-            var xi: i64 = 1
-            while xi < objects[oi].sections.len():
-                val xsec = objects[oi].sections[xi]
-                if not state.marks[state.bases[oi] + xi] and xsec.sh_flags & SHF_ALLOC_GC != 0:
-                    if has_start_stop and state.start_stop_targets.has(elf_section_name(objects[oi], xi)):
-                        state.mark(oi, xi)
-                    elif (xsec.sh_flags & SHF_LINK_ORDER_GC != 0) or
-                            (objects[oi].header.e_machine == 40 and xsec.sh_type == 0x70000001):
-                        val ln = elf_section_link(objects[oi], xi)
-                        if ln > 0 and ln < objects[oi].sections.len() and state.marks[state.bases[oi] + ln]:
+        val has_start_stop = state.start_stop_targets.len() > 0
+        for eh_oi in eh_objects:
+            val eh_si = eh_sec_idx[eh_oi]
+            val obj = objects[eh_oi]
+            if ranges[eh_oi].len() > 0 and ranges[eh_oi][0] == -2:
+                state.mark_eh_frame_range(obj, eh_oi, eh_si, 0, obj.relocations.len(), res)
+            elif eh_si * 2 + 1 < ranges[eh_oi].len() and ranges[eh_oi][eh_si * 2] >= 0:
+                state.mark_eh_frame_range(obj, eh_oi, eh_si,
+                    ranges[eh_oi][eh_si * 2], ranges[eh_oi][eh_si * 2 + 1], res)
+        # SHF_LINK_ORDER sections (ARM .ARM.exidx, XRay xray_instr_map /
+        # xray_fn_idx, .stack_sizes) are kept when their sh_link parent is live.
+        var loi: i64 = 0
+        while loi < lo_obj.len():
+            val p_oi = lo_obj[loi]
+            val p_si = lo_sec[loi]
+            val p_ln = lo_parent[loi]
+            if not state.marks[state.bases[p_oi] + p_si] and state.marks[state.bases[p_oi] + p_ln]:
+                state.mark(p_oi, p_si)
+            loi = loi + 1
+        if has_start_stop:
+            oi = 0
+            while oi < objects.len():
+                var xi: i64 = 1
+                while xi < objects[oi].sections.len():
+                    val xsec = objects[oi].sections[xi]
+                    if not state.marks[state.bases[oi] + xi] and xsec.sh_flags & SHF_ALLOC_GC != 0:
+                        if state.start_stop_targets.has(elf_section_name(objects[oi], xi)):
                             state.mark(oi, xi)
-                xi = xi + 1
-            oi = oi + 1
+                    xi = xi + 1
+                oi = oi + 1
         scanning = state.work_obj.len() > before
     ElfSectionGc(live: state.rows(), common_live: state.commons)
 
@@ -326,8 +359,8 @@ fn elf_section_keep_all(objects: [ElfObject], res: SymResolution) -> ElfSectionG
     for obj in objects:
         var row: [bool] = []
         for section in obj.sections:
-            row = row.push(section.sh_flags & SHF_ALLOC_GC != 0)
-        live = live.push(row)
+            row.push(section.sh_flags & SHF_ALLOC_GC != 0)
+        live.push(row)
     var commons: {text: bool} = {}
     for name in res.defined.keys():
         if res.defined[name].section_idx == SHN_COMMON_GC:
@@ -353,7 +386,7 @@ fn elf_gc_undefined(objects: [ElfObject], live: [[bool]], res: SymResolution) ->
             if sym.st_shndx == SHN_UNDEF and elf_symbol_binding(sym) == STB_GLOBAL and sym.name != "" and
                     not res.defined.has(sym.name) and not seen.has(sym.name):
                 seen[sym.name] = true
-                out = out.push(sym.name)
+                out.push(sym.name)
         oi = oi + 1
     out
 

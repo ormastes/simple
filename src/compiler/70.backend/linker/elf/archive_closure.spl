@@ -13,10 +13,13 @@ use compiler.backend.linker.elf_parser.{
     ElfObject, ElfSymbol, elf_parse_object, elf_symbol_binding,
     SHN_UNDEF, STB_GLOBAL, STB_WEAK
 }
-use compiler.backend.linker.archive_parser.{ar_parse, ar_member_data}
+use compiler.backend.linker.archive_parser.{
+    ar_parse, ar_member_data, ar_parse_symbol_index, ArReader
+}
 use compiler.backend.linker.elf.symbol_wrap.{elf_wrap_object}
 
 val SHN_COMMON: i64 = 0xfff2
+val _AR_HDR_BYTES: i64 = 60
 
 # ============================================================================
 # Types
@@ -72,7 +75,7 @@ fn elf_archive_members(archives: [[u8]]) -> Result<[ElfArchiveMember], text>:
             val parsed = elf_parse_object(data)
             if parsed.is_err():
                 return Err("archive {ai} member {m.name}: {parsed.unwrap_err()}")
-            out = out.push(ElfArchiveMember(archive_idx: ai, name: m.name,
+            out.push(ElfArchiveMember(archive_idx: ai, name: m.name,
                 raw: data, obj: parsed.unwrap()))
         ai = ai + 1
     Ok(out)
@@ -86,20 +89,97 @@ fn elf_archive_closure_retained(roots: [ElfObject], archives: [[u8]],
     """Archive closure with `-u/--undefined`-style extraction roots."""
     elf_archive_closure_retained_wrapped(roots, archives, retained_symbols, [])
 
+class _ClosureSymIndex:
+    """Mutable symbol -> candidate slot table updated in place (avoids map copy on helper calls)."""
+    var map: {text: [i64]}
+
+    me add(name: text, mi: i64):
+        if self.map.has(name):
+            var list = self.map[name]
+            if list[list.len() - 1] != mi:
+                list.push(mi)
+                self.map[name] = list
+        else:
+            self.map[name] = [mi]
+
 fn elf_archive_closure_retained_wrapped(roots: [ElfObject], archives: [[u8]],
         retained_symbols: [text], wraps: [text]) -> Result<ElfClosureResult, text>:
-    """Archive closure after applying the same --wrap view as relocation."""
+    """Archive closure after applying the same --wrap view as relocation.
+
+    Uses each archive's '/' or '/SYM64/' symbol index to extract and ELF-parse
+    only members demanded by unresolved symbols, avoiding parsing unused archive
+    members. Falls back to scanning members only for unindexed archives.
+    """
     var wrapped_roots: [ElfObject] = []
-    for root in roots: wrapped_roots = wrapped_roots.push(elf_wrap_object(root, wraps))
-    var members: [ElfArchiveMember] = []
-    val parsed_members = elf_archive_members(archives)?
-    for member in parsed_members:
-        members = members.push(ElfArchiveMember(
-            archive_idx: member.archive_idx, name: member.name, raw: member.raw,
-            obj: elf_wrap_object(member.obj, wraps)))
-    var taken: [bool] = []
-    for _m in members:
-        taken = taken.push(false)
+    for root in roots: wrapped_roots.push(elf_wrap_object(root, wraps))
+
+    var readers: [ArReader] = []
+    var slot_archive: [i64] = []
+    var slot_member: [i64] = []
+    var slot_taken: [bool] = []
+    var slot_non_elf: [bool] = []
+    var slot_cached_idx: [i64] = []
+    var cached_members: [ElfArchiveMember] = []
+    var sym_index_map = _ClosureSymIndex(map: {})
+
+    var ai: i64 = 0
+    while ai < archives.len():
+        val reader = ar_parse(archives[ai])?
+        readers.push(reader)
+        val first_mi = slot_archive.len()
+        var offset_to_slot: {i64: i64} = {}
+        var li: i64 = 0
+        while li < reader.members.len():
+            val m = reader.members[li]
+            if m.name != "" and not m.name.starts_with("/"):
+                val mi = slot_archive.len()
+                slot_archive.push(ai)
+                slot_member.push(li)
+                slot_taken.push(false)
+                slot_non_elf.push(false)
+                slot_cached_idx.push(-1)
+                offset_to_slot[m.data_offset - _AR_HDR_BYTES] = mi
+            li = li + 1
+
+        match ar_parse_symbol_index(reader):
+            case Some(sym_index):
+                for entry in sym_index.symbols:
+                    if entry.name == "":
+                        continue
+                    if offset_to_slot.has(entry.member_offset):
+                        val cmi = offset_to_slot[entry.member_offset]
+                        sym_index_map.add(entry.name, cmi)
+                        # Mirror elf_parse_object's @@ default-version stripping so
+                        # plain undefined names still match versioned index entries.
+                        val vat = entry.name.find("@@")
+                        if vat > 0:
+                            sym_index_map.add(entry.name.substring(0, vat), cmi)
+            case None:
+                # Unindexed archive fallback: parse its ELF members up front.
+                var mi = first_mi
+                while mi < slot_archive.len():
+                    val m = reader.members[slot_member[mi]]
+                    val data = ar_member_data(reader, m)
+                    if not elf_closure_is_elf(data):
+                        slot_non_elf[mi] = true
+                    else:
+                        val parsed = elf_parse_object(data)
+                        if parsed.is_err():
+                            return Err("archive {ai} member {m.name}: {parsed.unwrap_err()}")
+                        val wrapped = elf_wrap_object(parsed.unwrap(), wraps)
+                        val member = ElfArchiveMember(archive_idx: ai, name: m.name,
+                            raw: data, obj: wrapped)
+                        slot_cached_idx[mi] = cached_members.len()
+                        cached_members.push(member)
+                        for sym in wrapped.symbols:
+                            if sym.name != "" and sym.st_shndx != SHN_UNDEF:
+                                val bind = elf_symbol_binding(sym)
+                                if bind == STB_GLOBAL or bind == STB_WEAK:
+                                    sym_index_map.add(sym.name, mi)
+                    mi = mi + 1
+        ai = ai + 1
+
+    val sym_to_members = sym_index_map.map
 
     # Incremental fixpoint with exactly the per-pass semantics of a full
     # recomputation: `defined` only grows, a satisfied name leaves `undef` as
@@ -131,23 +211,6 @@ fn elf_archive_closure_retained_wrapped(roots: [ElfObject], archives: [[u8]],
             undef[name] = false
         elif name != "" and defined[name] == 2:
             undef[name] = true
-    # Index defined global/weak symbols -> candidate member indices once so each
-    # fixpoint pass inspects only members that define a currently-demanded symbol.
-    var sym_to_members: {text: [i64]} = {}
-    var idx_mi: i64 = 0
-    while idx_mi < members.len():
-        for sym in members[idx_mi].obj.symbols:
-            if sym.name != "" and sym.st_shndx != SHN_UNDEF:
-                val bind = elf_symbol_binding(sym)
-                if bind == STB_GLOBAL or bind == STB_WEAK:
-                    if sym_to_members.has(sym.name):
-                        var list = sym_to_members[sym.name]
-                        if list[list.len() - 1] != idx_mi:
-                            list.push(idx_mi)
-                            sym_to_members[sym.name] = list
-                    else:
-                        sym_to_members[sym.name] = [idx_mi]
-        idx_mi = idx_mi + 1
 
     while undef.len() > 0:
         var candidates: [i64] = []
@@ -155,25 +218,75 @@ fn elf_archive_closure_retained_wrapped(roots: [ElfObject], archives: [[u8]],
         for uname in undef.keys():
             if sym_to_members.has(uname):
                 for cmi in sym_to_members[uname]:
-                    if not taken[cmi] and not cand_seen.has(cmi):
+                    if not slot_taken[cmi] and not slot_non_elf[cmi] and not cand_seen.has(cmi):
                         cand_seen[cmi] = true
                         candidates.push(cmi)
-        var ci: i64 = 1
-        while ci < candidates.len():
-            val cur = candidates[ci]
-            var cj = ci
-            while cj > 0 and candidates[cj - 1] > cur:
-                candidates[cj] = candidates[cj - 1]
-                cj = cj - 1
-            candidates[cj] = cur
-            ci = ci + 1
+        # Sort candidates in ascending archive/member order via iterative quicksort.
+        if candidates.len() > 1:
+            var stack_lo: [i64] = [0]
+            var stack_hi: [i64] = [candidates.len() - 1]
+            while stack_lo.len() > 0:
+                val sp = stack_lo.len() - 1
+                val lo = stack_lo[sp]
+                val hi = stack_hi[sp]
+                stack_lo.pop()
+                stack_hi.pop()
+                if hi - lo <= 16:
+                    var ci = lo + 1
+                    while ci <= hi:
+                        val cur = candidates[ci]
+                        var cj = ci
+                        while cj > lo and candidates[cj - 1] > cur:
+                            candidates[cj] = candidates[cj - 1]
+                            cj = cj - 1
+                        candidates[cj] = cur
+                        ci = ci + 1
+                else:
+                    val mid = lo + (hi - lo) / 2
+                    val pivot = candidates[mid]
+                    var i = lo
+                    var j = hi
+                    while i <= j:
+                        while candidates[i] < pivot: i = i + 1
+                        while candidates[j] > pivot: j = j - 1
+                        if i <= j:
+                            val tmp = candidates[i]
+                            candidates[i] = candidates[j]
+                            candidates[j] = tmp
+                            i = i + 1
+                            j = j - 1
+                    if lo < j:
+                        stack_lo.push(lo)
+                        stack_hi.push(j)
+                    if i < hi:
+                        stack_lo.push(i)
+                        stack_hi.push(hi)
         var taken_now: [i64] = []
         for mi in candidates:
-            if not taken[mi] and elf_closure_member_satisfies(members[mi].obj, undef):
-                taken[mi] = true
-                selected = selected.push(members[mi])
+            if slot_taken[mi] or slot_non_elf[mi]:
+                continue
+            if slot_cached_idx[mi] < 0:
+                val cai = slot_archive[mi]
+                val cli = slot_member[mi]
+                val ar_m = readers[cai].members[cli]
+                val data = ar_member_data(readers[cai], ar_m)
+                if not elf_closure_is_elf(data):
+                    slot_non_elf[mi] = true
+                    continue
+                val parsed = elf_parse_object(data)
+                if parsed.is_err():
+                    return Err("archive {cai} member {ar_m.name}: {parsed.unwrap_err()}")
+                val wrapped = elf_wrap_object(parsed.unwrap(), wraps)
+                val member = ElfArchiveMember(archive_idx: cai, name: ar_m.name,
+                    raw: data, obj: wrapped)
+                slot_cached_idx[mi] = cached_members.len()
+                cached_members.push(member)
+            val member = cached_members[slot_cached_idx[mi]]
+            if elf_closure_member_satisfies(member.obj, undef):
+                slot_taken[mi] = true
+                selected.push(member)
                 taken_now.push(mi)
-                for sym in members[mi].obj.symbols:
+                for sym in member.obj.symbols:
                     if sym.name != "" and sym.st_shndx != SHN_UNDEF:
                         val bind = elf_symbol_binding(sym)
                         if bind == STB_GLOBAL or bind == STB_WEAK:
@@ -181,7 +294,7 @@ fn elf_archive_closure_retained_wrapped(roots: [ElfObject], archives: [[u8]],
                             if not defined.has(sym.name) or rank > defined[sym.name]: defined[sym.name] = rank
                 # A newly extracted COMMON changes real demand to tentative
                 # demand: another COMMON/weak member must not be extracted.
-                for sym in members[mi].obj.symbols:
+                for sym in member.obj.symbols:
                     if sym.name != "" and undef.has(sym.name) and defined.has(sym.name):
                         if defined[sym.name] == 2:
                             undef[sym.name] = true
@@ -191,7 +304,8 @@ fn elf_archive_closure_retained_wrapped(roots: [ElfObject], archives: [[u8]],
             break
         passes = passes + 1
         for ti in taken_now:
-            for sym in members[ti].obj.symbols:
+            val t_obj = cached_members[slot_cached_idx[ti]].obj
+            for sym in t_obj.symbols:
                 if elf_closure_is_strong_demand(sym):
                     if not defined.has(sym.name):
                         undef[sym.name] = false
