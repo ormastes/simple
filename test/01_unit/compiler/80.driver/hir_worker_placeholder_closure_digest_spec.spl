@@ -25,7 +25,9 @@ Audience: compiler engineers maintaining the HIR cache and the shard route.
 
 use std.spec.{describe, it, expect}
 use std.spec.step
-use std.io_runtime.{env_get, env_remove_process}
+use std.io_runtime.{env_get, env_remove_process, env_set, file_read}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_remove_all, getpid}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_inventory}
 use compiler.common.config.{Logger}
 use compiler.common.driver_core_types.{SourceFile}
 use compiler.frontend.frontend.{parse_full_frontend}
@@ -39,20 +41,36 @@ val WPD_USER: text = "use wpd.leaf.\{Pt, area\}\n\npub fn run() -> i64:\n    are
 
 # `real_leaf` / `real_user`: which modules this process parsed for real; the
 # other one is a placeholder parsed from "" with identity from the source.
-fn wpd_registry(real_leaf: bool, real_user: bool) -> ModuleSurfacesByName:
+fn wpd_registry(real_leaf: bool, real_user: bool, sibling: text = "") -> ModuleSurfacesByName:
     val log = Logger(level: 0)
     var modules: Dict<text, ParserModule> = {}
     modules["wpd.leaf"] = parse_full_frontend(if real_leaf: WPD_LEAF else: "", "wpd/leaf.spl", "wpd.leaf", log)
     modules["wpd.user"] = parse_full_frontend(if real_user: WPD_USER else: "", "wpd/user.spl", "wpd.user", log)
-    val sources = [
+    var sources = [
         SourceFile(path: "wpd/leaf.spl", content: WPD_LEAF, module_name: "wpd.leaf"),
         SourceFile(path: "wpd/user.spl", content: WPD_USER, module_name: "wpd.user")
     ]
+    if sibling != "":
+        modules["wpd.sibling"] = parse_full_frontend(sibling, "wpd/sibling.spl", "wpd.sibling", log)
+        sources = sources.push(SourceFile(path: "wpd/sibling.spl", content: sibling, module_name: "wpd.sibling"))
     module_surfaces_from_test_modules(modules, sources).unwrap()
 
-describe "HIR shard workers with different placeholder splits agree on the closure digest":
-    it "uses the default closure key (no SIMPLE_HIR_CACHE_CLOSURE_KEY)":
+var wpd_previous_closure_key: text? = None
+
+fn wpd_restore_closure_key():
+    if wpd_previous_closure_key.is_some():
+        val _restored = env_set("SIMPLE_HIR_CACHE_CLOSURE_KEY", wpd_previous_closure_key.unwrap())
+    else:
         val _cleared = env_remove_process("SIMPLE_HIR_CACHE_CLOSURE_KEY")
+
+describe "HIR shard workers with different placeholder splits agree on the closure digest":
+    before_each:
+        wpd_previous_closure_key = env_get("SIMPLE_HIR_CACHE_CLOSURE_KEY")
+        val _cleared = env_remove_process("SIMPLE_HIR_CACHE_CLOSURE_KEY")
+
+    after_each:
+        wpd_restore_closure_key()
+    it "uses the default closure key (no SIMPLE_HIR_CACHE_CLOSURE_KEY)":
         expect(env_get("SIMPLE_HIR_CACHE_CLOSURE_KEY") ?? "").to_equal("")
 
     it "gives two workers seeded from different entry modules the same digest":
@@ -91,3 +109,42 @@ describe "HIR shard workers with different placeholder splits agree on the closu
         ]
         val after = hir_cache_closure_digest(module_surfaces_from_test_modules(modules, sources).unwrap())
         expect(after).to_not_equal(before)
+
+describe "cross-revision HIR admission for sharded workers":
+    before_each:
+        wpd_previous_closure_key = env_get("SIMPLE_HIR_CACHE_CLOSURE_KEY")
+        val _set = env_set("SIMPLE_HIR_CACHE_CLOSURE_KEY", "interface")
+
+    after_each:
+        wpd_restore_closure_key()
+
+    it "invalidates the consumer when an unimported sibling adds another declaration owner":
+        step("Keep the importing source and its imported module unchanged")
+        val sibling = "pub struct Other:\n    x: i64\n"
+        val before = hir_cache_closure_digest(wpd_registry(true, true, sibling))
+        step("Give the sibling a declaration name also exported by the imported module")
+        val change = sibling + "\npub struct Pt:\n    y: bool\n"
+        val after = hir_cache_closure_digest(wpd_registry(true, true, change))
+        expect(before.len()).to_equal(64)
+        expect(after.len()).to_equal(64)
+        expect(after == before).to_equal(false)
+
+    it "rejects a sliced semantic registry against the coordinator's published inventory":
+        val complete = hir_cache_closure_digest(wpd_registry(true, true))
+        val sliced = hir_cache_closure_digest(wpd_registry(true, false))
+        val paths = ["wpd/leaf.spl", "wpd/user.spl"]
+        val queue = "build/test/hir_registry_authority_{getpid()}"
+        val _removed = dir_remove_all(queue)
+        val _created = dir_create_all(queue)
+        step("Publish the complete registry before admitting any shard")
+        val published = hir_shard_recovery_inventory(queue, complete, paths)
+        val original = file_read("{queue}/inventory")
+        step("Try the same source list with a worker-local placeholder")
+        val accepted = hir_shard_recovery_inventory(queue, sliced, paths)
+        val retained = file_read("{queue}/inventory")
+        val _cleanup = dir_remove_all(queue)
+        expect(complete.len()).to_equal(64)
+        expect(sliced.len()).to_equal(64)
+        expect(published).to_equal(true)
+        expect(accepted).to_equal(false)
+        expect(retained).to_equal(original)
