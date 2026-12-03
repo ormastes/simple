@@ -72,11 +72,11 @@ fn rt_free_calls(mir: MirModule, mir_function_name: text) -> i64:
 
 describe "struct parameter copy free on exit":
     it "frees the copy on every return path of a non-escaping callee":
-        step("Early return plus the implicit tail: one guarded free each")
-        expect(rt_free_calls(free_mir(true), "non_escaping")).to_equal(2)
+        step("Early return plus the implicit tail: outer + scalar-read inner on each (#13963 twin)")
+        expect(rt_free_calls(free_mir(true), "non_escaping")).to_equal(4)
 
-    it "frees the copy of a callee that writes a field of the parameter":
-        expect(rt_free_calls(free_mir(true), "mutates")).to_equal(1)
+    it "frees the copy (outer + inner) of a callee that writes a scalar field of the parameter":
+        expect(rt_free_calls(free_mir(true), "mutates")).to_equal(2)
 
     it "frees the copy when a method runs on a field of the parameter":
         step("The receiver is a nested block, never the outer block")
@@ -99,3 +99,78 @@ describe "struct parameter copy free on exit":
         expect(rt_free_calls(mir, "escapes_by_interpolation")).to_equal(0)
         expect(rt_free_calls(mir, "escapes_by_receiver")).to_equal(0)
         expect(rt_free_calls(mir, "cast_of_field")).to_equal(0)
+
+# Twin of the seed's struct_param_copy_exit_free.rs (#13963): an entry copy lent
+# bare to a parameter the callee copies on entry and never keeps
+# (`entry_copy_params`) is freed on exit, and when every other mention is a field
+# chain ending in a primitive scalar its deep-copied inner block is freed too.
+# Counts include a dropped `relay(m)` result (outer + inner = 2, #13447/#13869 twins).
+val LEND_SOURCE = "struct Inner:\n    v: i64\n\nstruct Memo:\n    content: text\n    length: i64\n    inner: Inner\n\nvar STASH: [Memo] = []\nvar STASH_INNER: [Inner] = []\n\nfn helper(x: i64) -> i64:\n    return x + 1\n\nfn relay(x: Memo) -> Memo:\n    x\n\nfn leaf(m: Memo) -> i64:\n    m.length\n\nfn mutp(mut m: Memo) -> i64:\n    m.length = 7\n    m.length\n\nfn keep(m: Memo) -> i64:\n    STASH.push(m)\n    m.length\n\nfn gen<T>(x: T) -> T:\n    x\n\nfn reader(m: Memo) -> i64:\n    helper(m.length) + m.inner.v\n\nfn drop_relay(m: Memo) -> i64:\n    relay(m)\n    0\n\nfn lend_reader(m: Memo) -> i64:\n    reader(m)\n\nfn two(a: Memo, n: i64, b: Memo) -> i64:\n    relay(a)\n    relay(b)\n    n\n\nfn lend_twice(m: Memo) -> i64:\n    two(m, 1, m)\n\nfn rec(m: Memo, n: i64) -> i64:\n    if n == 0:\n        return m.length\n    rec(m, n - 1)\n\nfn early(m: Memo, n: i64) -> i64:\n    if n < 0:\n        return 0\n    relay(m)\n    m.length\n\nfn lend_inner_out(m: Memo) -> i64:\n    relay(m)\n    STASH_INNER.push(m.inner)\n    0\n\nfn inner_bound(m: Memo) -> i64:\n    val k = m.inner\n    helper(k.v) + reader(m)\n\nfn returned(m: Memo) -> Memo:\n    relay(m)\n    m\n\nfn stored(m: Memo) -> i64:\n    relay(m)\n    STASH.push(m)\n    0\n\nfn aliased(m: Memo) -> i64:\n    val k = m\n    relay(m)\n    helper(k.length)\n\nfn captured(m: Memo) -> i64:\n    relay(m)\n    val f = \\: m.length\n    f()\n\nfn to_mut(m: Memo) -> i64:\n    mutp(m)\n\nfn relay_mut(mut x: Memo) -> Memo:\n    x\n\nfn via_mut(m: Memo) -> Memo:\n    relay_mut(m)\n\nfn to_leaf(m: Memo) -> i64:\n    helper(1)\n    leaf(m)\n\nfn to_keep(m: Memo) -> i64:\n    keep(m)\n\nfn to_generic(m: Memo) -> i64:\n    gen(m)\n    0\n"
+
+val LEND_TRANSIENT_SOURCE = "struct Inner:\n    v: i64\n\nstruct Memo:\n    content: text\n    length: i64\n    inner: Inner\n\nfn helper(x: i64) -> i64:\n    return x + 1\n\nfn relay(x: Memo) -> Memo:\n    x\n\nfn transient_scope_begin() -> bool:\n    true\n\nfn transient_scope_end() -> bool:\n    true\n\nfn reader(m: Memo) -> i64:\n    helper(m.length) + m.inner.v\n\nfn lend_in_transient(m: Memo) -> i64:\n    transient_scope_begin()\n    val n = reader(m)\n    transient_scope_end()\n    n\n\nfn read_in_transient(m: Memo) -> i64:\n    transient_scope_begin()\n    val n = helper(m.length) + m.inner.v\n    transient_scope_end()\n    n\n"
+
+fn lend_mir(src: text) -> MirModule:
+    """Both opt-ins on, as the AOT-LLVM driver sets them: the lend proof needs `entry_copy_params`."""
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_param_struct_copies = true
+    mir_lowering.free_returned_structs = true
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.lower_module(hir)
+
+var _LEND_MIR: MirModule? = None
+
+fn lend_fixture() -> MirModule:
+    if not _LEND_MIR.?:
+        _LEND_MIR = Some(lend_mir(LEND_SOURCE))
+    _LEND_MIR.unwrap()
+
+describe "entry copy lent to a copying parameter (#13963 twin)":
+    it "frees the deep-copied inner block of a scalar-read copy":
+        expect(rt_free_calls(lend_fixture(), "reader")).to_equal(2)
+
+    it "frees a copy lent to a copying parameter":
+        val mir = lend_fixture()
+        # dropped relay result (2) + own entry copy, outer + inner (2)
+        expect(rt_free_calls(mir, "drop_relay")).to_equal(4)
+        expect(rt_free_calls(mir, "lend_reader")).to_equal(2)
+
+    it "frees a copy lent twice in one call once":
+        val mir = lend_fixture()
+        expect(rt_free_calls(mir, "lend_twice")).to_equal(2)
+        # two dropped relay results (2 + 2) + both entry copies (2 + 2)
+        expect(rt_free_calls(mir, "two")).to_equal(8)
+
+    it "frees a lent copy on every return":
+        val mir = lend_fixture()
+        expect(rt_free_calls(mir, "rec")).to_equal(4)
+        expect(rt_free_calls(mir, "early")).to_equal(6)
+
+    it "keeps an inner block that a field read hands out":
+        val mir = lend_fixture()
+        expect(rt_free_calls(mir, "lend_inner_out")).to_equal(3)
+        expect(rt_free_calls(mir, "inner_bound")).to_equal(1)
+
+    it "keeps a returned, stored, aliased or captured copy":
+        val mir = lend_fixture()
+        for name in ["returned", "stored", "aliased", "captured"]:
+            expect(rt_free_calls(mir, name)).to_equal(2)
+
+    it "keeps a copy passed to a non-copying parameter":
+        val mir = lend_fixture()
+        for name in ["to_mut", "via_mut", "to_leaf", "to_keep", "to_generic"]:
+            expect(rt_free_calls(mir, name)).to_equal(0)
+
+    it "keeps the old rule in a transient-scope frame":
+        val mir = lend_mir(LEND_TRANSIENT_SOURCE)
+        expect(rt_free_calls(mir, "reader")).to_equal(2)
+        expect(rt_free_calls(mir, "lend_in_transient")).to_equal(0)
+        expect(rt_free_calls(mir, "read_in_transient")).to_equal(1)
