@@ -21,6 +21,7 @@ use common.ui.window_scene_draw_ir.{
     shared_wm_scene_render_desktop_chrome,
     shared_wm_taskbar_object_rect,
     shared_wm_top_content_frame_index,
+    shared_wm_top_device_content_frame_index,
     shared_wm_scene_window_content_rect_with_titlebar,
     shared_wm_browser_content_extra_height,
     shared_wm_browser_toolbar_control_at
@@ -53,12 +54,18 @@ use os.compositor.host_frame_ack.{
 use os.compositor.dirty_rect.{DirtyRegion, DirtyRegionCheckpoint, IRect, irect_intersection, irect_is_empty, irect_union}
 use os.compositor.simple_web_window_renderer.{simple_web_content_frame_cached_at_time, simple_web_content_revision_with_theme, content_paint_full_height}
 use os.compositor.shared_mdi_framebuffer_scene.{SharedMdiRenderWindow, shared_mdi_render_window, shared_mdi_scene_from_render_windows}
-use std.gc_async_mut.ui.gui_content_renderer.{GuiContentEngineCache, GuiContentFrameReceipt, gui_content_frame_receipt}
+use std.gc_async_mut.ui.gui_content_renderer.{
+    GuiContentEngineCache, GuiContentFrameReceipt, gui_content_frame_receipt,
+    GuiContentDeviceFrame, gui_content_device_frame_receipt,
+    gui_content_device_frame_token, gui_content_device_frame_none,
+    gui_content_cpu_frame_after_device_failure,
+    gui_content_device_wm_frame
+}
 use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
 use std.gc_async_mut.gpu.engine2d.backend.{engine2d_readback_pixels_are_callers}
 use common.ui.wm_gui_content_frame.{wm_gui_content_frame_from_pixels}
 use std.gc_async_mut.ui.web_render_pixel_backend.{WebRenderPixelArtifactCache, web_render_pixel_artifact_cache}
-use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{Engine2dDrawIrAdvResult, Engine2dResolvedDrawIrImage, engine2d_resolved_draw_ir_image}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{Engine2dDrawIrAdvResult, Engine2dResolvedDrawIrImage, engine2d_resolved_draw_ir_image, engine2d_resolved_draw_ir_device_image}
 use std.common.gpu.simpleos_host_gpu_draw_ir.{
     SimpleOsHostGpuImageResource, simpleos_host_gpu_image_resource
 }
@@ -790,6 +797,10 @@ class HostCompositor:
     # GUI-session content frames rendered for the last render input. This
     # compositor is their only holder (see `_release_gui_content_frames`).
     gui_content_frames_live: [WmContentFrame]
+    # GUI frames of the last render input that were left on the executor's
+    # device (on-device present hop), and why the hop was stopped ("" = live).
+    gui_content_device_frames: [GuiContentDeviceFrame]
+    gui_content_device_hop_off: text
     # Scene background this compositor resolves at render time (color/image/
     # motion, see common.ui.window_scene.BackgroundSpec). Defaults to a plain
     # color matching the historical hardcoded compositor_bg fill so a
@@ -868,6 +879,8 @@ class HostCompositor:
             gui_content_fallback_logged: "",
             gui_content_engines: GuiContentEngineCache.empty(),
             gui_content_frames_live: [],
+            gui_content_device_frames: [],
+            gui_content_device_hop_off: "",
             background: shared_wm_background_color(wm_chrome_theme().compositor_bg),
             render_revision: 0,
             dirty: DirtyRegion.new(),
@@ -2050,19 +2063,75 @@ class HostCompositor:
             i = i + 1
         self.gui_content_frames_live = []
 
+    me _gui_content_device_hop_stop(reason: text):
+        """Stop handing GUI frames over on the device; logged once."""
+        if self.gui_content_device_hop_off == "":
+            self.gui_content_device_hop_off = reason
+            print "[hosted-wm] gui-content-device-hop-off reason={reason}"
+
+    # reason: mirrors HostedWindow.id, the content rect extent and VulkanFrameReceipt.device_identity.
+    # @allow(primitive_api)
+    me _gui_content_device_frame(
+        session: UISession, window_id: i64, cw: i32, ch: i32, backend: text,
+        consumer_device_identity: i64
+    ) -> GuiContentDeviceFrame:
+        """Render a GUI window on its retained engine and leave it on the
+        consumer's device (`consumer_device_identity` > 0: the executor is an
+        offscreen Vulkan engine). `decline_reason == ""` means the frame was
+        handed over. A decline with `resolved_backend == ""` attempted
+        nothing; one with a resolved backend is a device that failed the
+        frame (its engine is already released)."""
+        val id_text = ui_native_i64_text(window_id)
+        if consumer_device_identity <= 0 or self.gui_content_device_hop_off != "":
+            return gui_content_device_frame_none(id_text)
+        val device = self.gui_content_engines.render_device_resident(
+            session, id_text, cw, ch, self.render_revision, self.render_revision,
+            [], backend)
+        if device.decline_reason != "":
+            return device
+        if device.device_identity != consumer_device_identity:
+            # Not a failure: the frame is fine, the consumer cannot read it.
+            self._gui_content_device_hop_stop("different-device")
+            return gui_content_device_frame_none(id_text)
+        self.gui_content_device_frames.push(device)
+        self._note_gui_content_frame(gui_content_device_frame_receipt(
+            window_id, backend, device))
+        device
+
+    # reason: mirrors VulkanFrameReceipt.device_identity of the executor.
+    # @allow(primitive_api)
+    me _gui_content_device_image(frame: WmContentFrame, consumer_device_identity: i64) -> Engine2dResolvedDrawIrImage?:
+        """The Draw IR image for a device-resident GUI frame of this render
+        input: its producer's live device layer. None fails the frame closed."""
+        var i = 0
+        while i < self.gui_content_device_frames.len():
+            val device = self.gui_content_device_frames[i]
+            if (device.window_id == frame.window_id and
+                gui_content_device_frame_token(device) == frame.checksum):
+                if val Some(layer) = self.gui_content_engines.device_frame_layer(
+                        device, consumer_device_identity):
+                    return Some(engine2d_resolved_draw_ir_device_image(
+                        shared_wm_content_frame_image_uri(frame),
+                        frame.width, frame.height, layer))
+                return None
+            i = i + 1
+        None
+
     me _note_gui_content_frame(receipt: GuiContentFrameReceipt):
         self.gui_content_receipts.push(receipt)
         if receipt.gpu_fallback_reason == "":
             # Only a proven device frame clears the latch, so a recurrence
             # after recovery logs again.
-            if receipt.readback_source == "device_readback":
+            if (receipt.readback_source == "device_readback" or
+                receipt.readback_source == "device_resident"):
                 self.gui_content_fallback_logged = ""
             return
         if receipt.gpu_fallback_reason != self.gui_content_fallback_logged:
             self.gui_content_fallback_logged = receipt.gpu_fallback_reason
             print "[hosted-wm] gui-content-gpu-fallback window={receipt.window_id} selected={receipt.selected_backend} resolved={receipt.resolved_backend} reason={receipt.gpu_fallback_reason}"
 
-    me _taskbar_render_input(theme: WmChromeColors, frame_time: i64, web_backend_name: text) -> SharedWmTaskbarRenderInput:
+    me _taskbar_render_input(theme: WmChromeColors, frame_time: i64, web_backend_name: text, gui_device_identity: i64) -> SharedWmTaskbarRenderInput:
+        self.gui_content_device_frames = []
         self.gui_content_receipts = []
         self._release_gui_content_frames()
         var shared_windows: [SharedMdiRenderWindow] = []
@@ -2124,16 +2193,32 @@ class HostCompositor:
                                 UIEvent.FocusEvent(focused_id, "focus")
                             )
                         gui_session.dispatch(UIEvent.Resize(cw, ch))
-                        val gui_frame = self.gui_content_engines.render_selected(
-                            gui_session, ui_native_i64_text(win.id), "", 0, 0,
-                            cw, ch, self.render_revision, self.render_revision,
-                            [], web_backend_name
-                        )
-                        self._note_gui_content_frame(gui_content_frame_receipt(
-                            win.id, web_backend_name, gui_frame))
-                        content_frames.push(gui_frame.frame)
-                        if engine2d_readback_pixels_are_callers(gui_frame.resolved_backend):
-                            self.gui_content_frames_live.push(gui_frame.frame)
+                        val device = self._gui_content_device_frame(
+                            gui_session, win.id, cw, ch, web_backend_name,
+                            gui_device_identity)
+                        if device.decline_reason == "":
+                            content_frames.push(gui_content_device_wm_frame(device))
+                        else:
+                            # An engine that failed the device frame was
+                            # released; this frame is CPU with the reason on
+                            # its receipt, as `render_selected` reports a GPU
+                            # failure. Otherwise nothing was attempted.
+                            val gui_frame = if device.resolved_backend != "":
+                                gui_content_cpu_frame_after_device_failure(
+                                    gui_session, ui_native_i64_text(win.id), cw, ch,
+                                    self.render_revision, self.render_revision,
+                                    web_backend_name, device.decline_reason)
+                            else:
+                                self.gui_content_engines.render_selected(
+                                    gui_session, ui_native_i64_text(win.id), "", 0, 0,
+                                    cw, ch, self.render_revision, self.render_revision,
+                                    [], web_backend_name
+                                )
+                            self._note_gui_content_frame(gui_content_frame_receipt(
+                                win.id, web_backend_name, gui_frame))
+                            content_frames.push(gui_frame.frame)
+                            if engine2d_readback_pixels_are_callers(gui_frame.resolved_backend):
+                                self.gui_content_frames_live.push(gui_frame.frame)
                     else:
                         # A GUI-owned window without a live tree fails closed;
                         # never fall back into Simple Web HTML rendering.
@@ -2169,6 +2254,11 @@ class HostCompositor:
 
     me _reject_engine2d_frame() -> bool:
         print "[hosted-wm] draw-ir-rejected retry=compatibility"
+        # A rejected frame that carried device-resident GUI frames ends the
+        # device hop: the compatibility retry and later frames use pixels.
+        if self.gui_content_device_frames.len() > 0:
+            self._gui_content_device_hop_stop("frame-rejected")
+            self.gui_content_device_frames = []
         self.render_revision = self.render_revision - 1
         false
 
@@ -2609,9 +2699,18 @@ class HostCompositor:
         # The same persistent Engine2D session that will execute the parent
         # Draw IR selects the backend for every child Web cache. This preserves
         # actual Metal/Vulkan selection, or its honest software fallback.
+        # On-device present hop: when this executor is an offscreen Vulkan
+        # engine, a GUI window's frame stays on that device and the Draw IR
+        # image command composites it there. A window swapchain executor keeps
+        # the pixel path: its resource snapshot is built from pixels and it
+        # cannot be run on this host (todo row 518).
+        var gui_device_identity: i64 = 0
+        if selected_backend == "vulkan" and not executor.window_present_enabled():
+            if val Some(consumer) = executor.latest_vulkan_frame_receipt():
+                gui_device_identity = consumer.device_identity
         val taskbar_input = self._taskbar_render_input(
             wm_chrome_theme(), rt_time_now_unix_micros(),
-            selected_backend
+            selected_backend, gui_device_identity
         )
 
         val scene = taskbar_input.render.scene
@@ -2644,8 +2743,27 @@ class HostCompositor:
                     images.push(engine2d_resolved_draw_ir_image(image_uri, frame.width, frame.height, frame.pixels))
                     top_frames.push(frame)
                 else:
-                    print "[hosted-wm] draw-ir-reject-detail reason=content-frame-missing window_id={window.window_id} scene_revision={self.render_revision}"
-                    return self._reject_engine2d_frame()
+                    # A GUI window left on the device has no pixels for the
+                    # index above; resolve it to its producer's device layer.
+                    val device_index = shared_wm_top_device_content_frame_index(
+                        frames, self.render_revision, window.window_id, content.width, content.height)
+                    var device_image: Engine2dResolvedDrawIrImage? = None
+                    if device_index >= 0:
+                        device_image = self._gui_content_device_image(
+                            frames[device_index], gui_device_identity)
+                    if val Some(resolved) = device_image:
+                        var taken = false
+                        for image in images:
+                            if image.image_uri == resolved.image_uri:
+                                taken = true
+                        if taken:
+                            print "[hosted-wm] draw-ir-reject-detail reason=duplicate-or-empty-content-uri window_id={window.window_id} uri={resolved.image_uri}"
+                            return self._reject_engine2d_frame()
+                        images.push(resolved)
+                        top_frames.push(frames[device_index])
+                    else:
+                        print "[hosted-wm] draw-ir-reject-detail reason=content-frame-missing window_id={window.window_id} scene_revision={self.render_revision}"
+                        return self._reject_engine2d_frame()
             wi = wi + 1
         if images.len() != expected_images or top_frames.len() != expected_images:
             print "[hosted-wm] draw-ir-reject-detail reason=content-image-count images={images.len()} frames={frames.len()} expected={expected_images}"
@@ -2802,7 +2920,7 @@ class HostCompositor:
         # historical independent auto selection outside the hosted Draw IR lane.
         # Content-frame building still runs unconditionally so per-window
         # WebRenderPixelArtifactCache hit accounting stays live.
-        val taskbar_input = self._taskbar_render_input(theme, frame_time, "auto")
+        val taskbar_input = self._taskbar_render_input(theme, frame_time, "auto", 0)
         if not had_damage:
             self.skipped_frame_count = self.skipped_frame_count + 1
             return
