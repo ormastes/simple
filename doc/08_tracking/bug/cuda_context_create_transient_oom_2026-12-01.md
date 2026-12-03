@@ -214,6 +214,28 @@ The new case scripts 19 OUT_OF_MEMORY results at 150 ms each and then a handle
 (recovers on attempt 20 at 6550 ms), and a host that never recovers (stops
 after 30 attempts at 10050 ms with status 2).
 
+Probe-gated spec, same seed and trees: `gpu_offload_web_cuda_device_spec`
+(8 gates on `Engine2D.probe_backend_viable("cuda")`), 10 alternated pairs,
+about 2 minutes per run.
+
+| pairs | host | base: runs with every gate exercised | fix |
+|---|---|---|---|
+| 1 to 8 | not sampled during the runs | 7 of 8 (one run: 4 gates `not exercised`) | 8 of 8 |
+| 9 and 10 | memory exhausted (sampled after pair 10) | 1 of 2 (4 gates) | 0 of 2 (2 and 8 gates) |
+
+Right after pair 10 the host had 118 of 121 GB in use and 0 GB free (other
+sessions' native builds held about 100 GB), with 0 free order-9 and order-10
+blocks and 215 free order-8 blocks. In that state the 2-frame cell above ran
+on the device in 3 of 5 fix runs and 1 of 2 base runs; one fix run that
+succeeded needed 28 attempts. The fix does not make a memory-exhausted host
+reliable. The spec printed only `probe not initialized` for these gates, so
+their CUresult was not captured; it now prints the probe's reason.
+
+Cost on the success path (one attempt, no sleep, unchanged code path): wall
+median 11 s for both arms over the A/B runs that reached the device (base 45,
+fix 50). Max RSS was 1.02 to 1.10 GB on both arms (`/usr/bin/time`, 2 runs per
+arm on the exhausted host; 3 of those 4 runs fell back to the CPU).
+
 Residual: a host where no attempt succeeds within 10 s still fails, with the
 CUresult text. `vkCreateDevice` keeps its own 8-attempt, 800 ms policy
 (`VK_CREATE_DEVICE_MAX_ATTEMPTS`); the cadence result above was measured for
