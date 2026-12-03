@@ -128,3 +128,56 @@ fn jit_lazy_import_reachable_from_main_is_loaded() {
         "a namespace lazy import used by main behaves like the eager import"
     );
 }
+
+const PT: &str = "pub struct Pt:\n    x: i64\n\npub fn pt_make(v: i64) -> Pt:\n    Pt(x: v)\n";
+
+const PT_DBL_IMPL: &str = "impl Pt:\n    fn dbl(self) -> i64:\n        self.x * 2\n";
+
+/// A lazy module that adds an `impl` to a type declared elsewhere has an
+/// effect no bound name shows: `main` calls `Pt.dbl` without naming anything
+/// the `use lazy` binds. It must still be loaded, as the eager closure is,
+/// both when the impl sits in the lazy module itself and one import below it.
+#[test]
+fn jit_lazy_module_with_foreign_impl_is_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "pt.spl", PT);
+    write(
+        dir.path(),
+        "pt_ext.spl",
+        &format!("use pt.{{Pt}}\n\n{PT_DBL_IMPL}\npub fn ext_marker() -> i64:\n    0\n"),
+    );
+    write(dir.path(), "pt_impl.spl", &format!("use pt.{{Pt}}\n\n{PT_DBL_IMPL}"));
+    write(dir.path(), "pt_hop.spl", "use pt_impl.*\n\npub fn hop_marker() -> i64:\n    0\n");
+    let main = "\n\nfn main() -> i64:\n    pt_make(4).dbl()\n";
+    let eager = write(dir.path(), "eager.spl", &format!("use pt.{{pt_make}}\nuse pt_ext.{{ext_marker}}{main}"));
+    let lazy = write(dir.path(), "lazy.spl", &format!("use pt.{{pt_make}}\nuse lazy pt_ext.{{ext_marker}}{main}"));
+    let hop = write(dir.path(), "hop.spl", &format!("use pt.{{pt_make}}\nuse lazy pt_hop.{{hop_marker}}{main}"));
+    assert_eq!(run_jit(&eager), Ok(8), "the eager closure carries the impl");
+    assert_eq!(run_jit(&lazy), Ok(8), "a lazy module with a foreign impl is loaded");
+    assert_eq!(run_jit(&hop), Ok(8), "a foreign impl one import below a lazy module is loaded");
+}
+
+/// An aliased `use lazy` binds `t3`, but the flattened closure also exposes
+/// the source name `triple` and the module's other symbols (`quad`). Another
+/// module calling either must still resolve, as with the eager closure, and
+/// so must the importer itself calling the source name.
+#[test]
+fn jit_deferred_lazy_alias_source_and_sibling_names_are_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "x.spl",
+        "pub fn triple(v: i64) -> i64:\n    v * 3\n\npub fn quad(v: i64) -> i64:\n    v * 4\n",
+    );
+    write(dir.path(), "m.spl", "use lazy x.{triple as t3}\n\npub fn m_val() -> i64:\n    1\n");
+    write(dir.path(), "m_self.spl", "use lazy x.{triple as t3}\n\npub fn m_val() -> i64:\n    triple(1)\n");
+    write(dir.path(), "n_source.spl", "pub fn n_val() -> i64:\n    triple(4)\n");
+    write(dir.path(), "n_sibling.spl", "pub fn n_val() -> i64:\n    quad(4)\n");
+    let main = "\n\nfn main() -> i64:\n    m_val() * 100 + n_val()\n";
+    let source = write(dir.path(), "source.spl", &format!("use m.{{m_val}}\nuse n_source.{{n_val}}{main}"));
+    let sibling = write(dir.path(), "sibling.spl", &format!("use m.{{m_val}}\nuse n_sibling.{{n_val}}{main}"));
+    let own = write(dir.path(), "own.spl", "use m_self.{m_val}\n\nfn main() -> i64:\n    m_val()\n");
+    assert_eq!(run_jit(&source), Ok(112), "another module calling the aliased source name");
+    assert_eq!(run_jit(&sibling), Ok(116), "another module calling an unlisted sibling");
+    assert_eq!(run_jit(&own), Ok(3), "the importer calling the aliased source name");
+}
