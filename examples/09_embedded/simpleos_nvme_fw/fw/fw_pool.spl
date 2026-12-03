@@ -10,38 +10,117 @@ use nvme_types.*
 
 val POOL_CAP: i64 = 16
 
+# ── Cross-pool handle check verdict codes ─────────────────────────────────────
+val POOL_CHECK_OK:                i64 = 0
+val POOL_CHECK_INVALID_HANDLE:    i64 = 1
+val POOL_CHECK_WRONG_POOL:        i64 = 2
+val POOL_CHECK_RETIRED_POOL:      i64 = 3
+val POOL_CHECK_STALE_GENERATION:  i64 = 4
+val POOL_CHECK_SLOT_FREE:         i64 = 5
+val POOL_CHECK_SLOT_RETIRED:      i64 = 6
+val POOL_CHECK_ALREADY_COMPLETED: i64 = 7
+val POOL_CHECK_POOL_FULL:         i64 = 8
+
+var _NEXT_POOL_ID: i64 = 1
+
+fn _alloc_pool_id() -> i64:
+    val id = _NEXT_POOL_ID
+    if _NEXT_POOL_ID < FW_SAFE_I64_LIMIT:
+        _NEXT_POOL_ID = _NEXT_POOL_ID + 1
+    id
+
+# ── CrossPoolTaskHandle (owner-qualified generation handle) ───────────────────
+struct CrossPoolTaskHandle:
+    pool_id:          i64
+    pool_incarnation: i64
+    slot_idx:         i64
+    generation:       i64
+
+fn cross_pool_handle_invalid() -> CrossPoolTaskHandle:
+    CrossPoolTaskHandle(
+        pool_id: NULL_IDX,
+        pool_incarnation: NULL_IDX,
+        slot_idx: NULL_IDX,
+        generation: NULL_IDX
+    )
+
+fn cross_pool_handle_is_valid(h: CrossPoolTaskHandle) -> bool:
+    h.pool_id > 0 and h.pool_incarnation > 0 and h.slot_idx >= 0 and h.generation >= 0
+
+fn cross_pool_check_name(code: i64) -> text:
+    if code == POOL_CHECK_OK:
+        return "ok"
+    if code == POOL_CHECK_INVALID_HANDLE:
+        return "invalid_handle"
+    if code == POOL_CHECK_WRONG_POOL:
+        return "wrong_pool"
+    if code == POOL_CHECK_RETIRED_POOL:
+        return "retired_pool"
+    if code == POOL_CHECK_STALE_GENERATION:
+        return "stale_generation"
+    if code == POOL_CHECK_SLOT_FREE:
+        return "slot_free"
+    if code == POOL_CHECK_SLOT_RETIRED:
+        return "slot_retired"
+    if code == POOL_CHECK_ALREADY_COMPLETED:
+        return "already_completed"
+    if code == POOL_CHECK_POOL_FULL:
+        return "pool_full"
+    "unknown"
+
 # ── TaskPool ──────────────────────────────────────────────────────────────────
 struct TaskPool:
-    gen:      [i64]   # generation counter per slot
-    used:     [i64]   # 1 = slot is live, 0 = free
-    t_cid:    [i64]   # NVMe command id
-    t_lba:    [i64]   # starting LBA
-    t_nblk:   [i64]   # nblocks
-    t_data:   [i64]   # simulated payload byte
-    t_phase:  [i64]   # PH_* write-task phase
-    t_oldppn: [i64]   # previous physical page (UNMAP = none)
-    t_newppn: [i64]   # newly allocated physical page (UNMAP = not yet alloc'd)
-    t_seq:    [i64]   # write-sequence number
-    t_status: [i64]   # final SC_* status
-    cap:      i64
-    live:     i64
+    gen:                  [i64]   # generation counter per slot (saturates at max_gen)
+    used:                 [i64]   # 1 = slot is live, 0 = free
+    completed:            [i64]   # 1 = completion already accepted for current live task
+    t_cid:                [i64]   # NVMe command id
+    t_lba:                [i64]   # starting LBA
+    t_nblk:               [i64]   # nblocks
+    t_data:               [i64]   # simulated payload byte
+    t_phase:              [i64]   # PH_* write-task phase
+    t_oldppn:             [i64]   # previous physical page (UNMAP = none)
+    t_newppn:             [i64]   # newly allocated physical page (UNMAP = not yet alloc'd)
+    t_seq:                [i64]   # write-sequence number
+    t_status:             [i64]   # final SC_* status
+    cap:                  i64
+    live:                 i64
+    pool_id:              i64     # unique nonzero owner id
+    incarnation:          i64     # bumped on pool reset; invalidates all prior handles
+    max_gen:              i64     # saturation limit; reaching max_gen permanently retires slot
+    retired_slots:        i64     # number of permanently retired slots
+    completions_accepted: i64     # exact-once accepted completion count
+    completions_rejected: i64     # rejected stale/wrong-pool/retired/duplicate completions
+    post_init_allocs:     i64     # invariant counter: remains 0 after init
 
-fn task_pool_new() -> TaskPool:
-    var gen:      [i64] = []
-    var used:     [i64] = []
-    var t_cid:    [i64] = []
-    var t_lba:    [i64] = []
-    var t_nblk:   [i64] = []
-    var t_data:   [i64] = []
-    var t_phase:  [i64] = []
-    var t_oldppn: [i64] = []
-    var t_newppn: [i64] = []
-    var t_seq:    [i64] = []
-    var t_status: [i64] = []
+fn task_pool_new_bounded(pool_id: i64, cap: i64, max_gen: i64) -> TaskPool:
+    var eff_pool_id: i64 = pool_id
+    if eff_pool_id <= 0:
+        eff_pool_id = _alloc_pool_id()
+    var eff_cap: i64 = cap
+    if eff_cap < 0:
+        eff_cap = 0
+    if eff_cap > POOL_CAP:
+        eff_cap = POOL_CAP
+    var eff_max_gen: i64 = max_gen
+    if eff_max_gen <= 0 or eff_max_gen > FW_SAFE_I64_LIMIT:
+        eff_max_gen = FW_SAFE_I64_LIMIT
+    var gen:       [i64] = []
+    var used:      [i64] = []
+    var completed: [i64] = []
+    var t_cid:     [i64] = []
+    var t_lba:     [i64] = []
+    var t_nblk:    [i64] = []
+    var t_data:    [i64] = []
+    var t_phase:   [i64] = []
+    var t_oldppn:  [i64] = []
+    var t_newppn:  [i64] = []
+    var t_seq:     [i64] = []
+    var t_status:  [i64] = []
     var i: i64 = 0
     while i < POOL_CAP:
         gen.push(0)
         used.push(0)
+        completed.push(0)
         t_cid.push(0)
         t_lba.push(0)
         t_nblk.push(0)
@@ -53,18 +132,27 @@ fn task_pool_new() -> TaskPool:
         t_status.push(SC_SUCCESS)
         i = i + 1
     TaskPool(
-        gen: gen, used: used,
+        gen: gen, used: used, completed: completed,
         t_cid: t_cid, t_lba: t_lba, t_nblk: t_nblk, t_data: t_data,
         t_phase: t_phase, t_oldppn: t_oldppn, t_newppn: t_newppn,
         t_seq: t_seq, t_status: t_status,
-        cap: POOL_CAP, live: 0
+        cap: eff_cap, live: 0,
+        pool_id: eff_pool_id, incarnation: 1, max_gen: eff_max_gen,
+        retired_slots: 0, completions_accepted: 0, completions_rejected: 0,
+        post_init_allocs: 0
     )
+
+fn task_pool_new_with_id(pool_id: i64) -> TaskPool:
+    task_pool_new_bounded(pool_id, POOL_CAP, FW_SAFE_I64_LIMIT)
+
+fn task_pool_new() -> TaskPool:
+    task_pool_new_bounded(_alloc_pool_id(), POOL_CAP, FW_SAFE_I64_LIMIT)
 
 impl TaskPool:
     me counted_live() -> i64:
         var n: i64 = 0
         var i: i64 = 0
-        while i < me.cap and i < POOL_CAP:
+        while i < me.cap and i < POOL_CAP and i < me.used.len():
             if me.used[i] != 0:
                 n = n + 1
             i = i + 1
@@ -74,20 +162,23 @@ impl TaskPool:
             return me.live
         n
 
-    # acquire: find a free slot, stamp it, return a valid Handle.
-    # Returns handle_invalid() when the pool is full.
-    me acquire(cid: i64, lba: i64, nblk: i64, data: i64) -> Handle:
-        var slot: i64 = -1
+    # Internal fixed-slot acquisition (zero post-init allocation).
+    me _acquire_slot(cid: i64, lba: i64, nblk: i64, data: i64) -> i64:
+        if me.cap <= 0 or me.cap > POOL_CAP or me.cap > me.used.len():
+            return NULL_IDX
+        var slot: i64 = NULL_IDX
         var i: i64 = 0
         while i < me.cap:
             val u = me.used[i]
-            if u == 0:
+            val g = me.gen[i]
+            if u == 0 and g >= 0 and g < me.max_gen:
                 if slot < 0:
                     slot = i
             i = i + 1
         if slot < 0:
-            return handle_invalid()
+            return NULL_IDX
         me.used[slot] = 1
+        me.completed[slot] = 0
         me.t_cid[slot] = cid
         me.t_lba[slot] = lba
         me.t_nblk[slot] = nblk
@@ -97,19 +188,52 @@ impl TaskPool:
         me.t_newppn[slot] = UNMAP
         me.t_seq[slot] = 0
         me.t_status[slot] = SC_SUCCESS
+        if me.live < 0:
+            me.live = 0
         me.live = me.live + 1
-        Handle(pool: 0, index: slot, generation: me.gen[slot])
+        slot
 
-    # valid: true iff the handle references a live slot with matching generation.
+    # Internal fixed-slot release with saturating generation bump (never wraps).
+    me _release_slot(slot: i64):
+        me.used[slot] = 0
+        me.completed[slot] = 0
+        val og = me.gen[slot]
+        if og < 0 or og >= me.max_gen - 1:
+            if og >= 0 and og < me.max_gen:
+                me.retired_slots = me.retired_slots + 1
+            me.gen[slot] = me.max_gen
+        else:
+            me.gen[slot] = og + 1
+        if me.live > 0:
+            me.live = me.live - 1
+        else:
+            me.live = 0
+
+    # acquire: find a free non-retired slot, stamp it, return a valid Handle.
+    # Returns handle_invalid() when the pool is full or disabled.
+    me acquire(cid: i64, lba: i64, nblk: i64, data: i64) -> Handle:
+        val slot = me._acquire_slot(cid, lba, nblk, data)
+        if slot < 0:
+            return handle_invalid()
+        Handle(pool: me.pool_id, index: slot, generation: me.gen[slot])
+
+    # valid: true iff the handle belongs to this pool and references a live
+    # non-saturated slot with matching generation.
     me valid(h: Handle) -> bool:
-        if h.index < 0:
+        if me.cap <= 0 or me.cap > POOL_CAP or me.cap > me.used.len():
             return false
-        if h.index >= me.cap:
+        if h.pool <= 0 or h.pool != me.pool_id:
+            return false
+        if h.index < 0 or h.index >= me.cap:
             return false
         val u = me.used[h.index]
-        if u == 0:
+        if u != 1:
             return false
         val g = me.gen[h.index]
+        if g < 0 or g >= me.max_gen:
+            return false
+        if h.generation < 0 or h.generation >= me.max_gen:
+            return false
         g == h.generation
 
     # phase: current PH_* phase, or -1 if the handle is invalid.
@@ -178,17 +302,180 @@ impl TaskPool:
             return me.t_seq[h.index]
         0
 
-    # release: free the slot and bump the generation (stale-handle guard).
+    # release: free the slot and bump the generation (saturating stale-handle guard).
     me release(h: Handle):
         val v = me.valid(h)
         if v:
-            me.used[h.index] = 0
-            val og = me.gen[h.index]
-            me.gen[h.index] = og + 1
-            me.live = me.live - 1
+            me._release_slot(h.index)
 
     me live_count() -> i64:
-        me.live
+        me.counted_live()
+
+    # ── Owner-checked cross-pool API (M5 PTR-FW-01 hardening) ─────────────────
+
+    me acquire_checked(cid: i64, lba: i64, nblk: i64, data: i64) -> CrossPoolTaskHandle:
+        val slot = me._acquire_slot(cid, lba, nblk, data)
+        if slot < 0:
+            return cross_pool_handle_invalid()
+        CrossPoolTaskHandle(
+            pool_id: me.pool_id,
+            pool_incarnation: me.incarnation,
+            slot_idx: slot,
+            generation: me.gen[slot]
+        )
+
+    me to_cross_handle(h: Handle) -> CrossPoolTaskHandle:
+        if not me.valid(h):
+            return cross_pool_handle_invalid()
+        CrossPoolTaskHandle(
+            pool_id: me.pool_id,
+            pool_incarnation: me.incarnation,
+            slot_idx: h.index,
+            generation: h.generation
+        )
+
+    # check_cross_handle: fail-closed owner, incarnation, slot, retirement, and
+    # generation validation. Never mutates pool state.
+    me check_cross_handle(h: CrossPoolTaskHandle) -> i64:
+        if not cross_pool_handle_is_valid(h):
+            return POOL_CHECK_INVALID_HANDLE
+        if h.pool_id != me.pool_id:
+            return POOL_CHECK_WRONG_POOL
+        if h.pool_incarnation != me.incarnation:
+            return POOL_CHECK_RETIRED_POOL
+        if me.cap <= 0 or me.cap > POOL_CAP or me.cap > me.used.len():
+            return POOL_CHECK_INVALID_HANDLE
+        if h.slot_idx < 0 or h.slot_idx >= me.cap:
+            return POOL_CHECK_INVALID_HANDLE
+        val g = me.gen[h.slot_idx]
+        if g < 0 or g >= me.max_gen:
+            return POOL_CHECK_SLOT_RETIRED
+        val u = me.used[h.slot_idx]
+        if u == 0:
+            if g != h.generation:
+                return POOL_CHECK_STALE_GENERATION
+            return POOL_CHECK_SLOT_FREE
+        if u != 1:
+            return POOL_CHECK_INVALID_HANDLE
+        if g != h.generation:
+            return POOL_CHECK_STALE_GENERATION
+        POOL_CHECK_OK
+
+    me valid_checked(h: CrossPoolTaskHandle) -> bool:
+        me.check_cross_handle(h) == POOL_CHECK_OK
+
+    me lookup_cid_checked(h: CrossPoolTaskHandle) -> i64:
+        if me.check_cross_handle(h) == POOL_CHECK_OK:
+            return me.t_cid[h.slot_idx]
+        -1
+
+    me lookup_lba_checked(h: CrossPoolTaskHandle) -> i64:
+        if me.check_cross_handle(h) == POOL_CHECK_OK:
+            return me.t_lba[h.slot_idx]
+        -1
+
+    me lookup_data_checked(h: CrossPoolTaskHandle) -> i64:
+        if me.check_cross_handle(h) == POOL_CHECK_OK:
+            return me.t_data[h.slot_idx]
+        -1
+
+    me lookup_phase_checked(h: CrossPoolTaskHandle) -> i64:
+        if me.check_cross_handle(h) == POOL_CHECK_OK:
+            return me.t_phase[h.slot_idx]
+        -1
+
+    me lookup_status_checked(h: CrossPoolTaskHandle) -> i64:
+        if me.check_cross_handle(h) == POOL_CHECK_OK:
+            return me.t_status[h.slot_idx]
+        -1
+
+    me set_phase_checked(h: CrossPoolTaskHandle, ph: i64) -> i64:
+        val chk = me.check_cross_handle(h)
+        if chk != POOL_CHECK_OK:
+            return chk
+        me.t_phase[h.slot_idx] = ph
+        POOL_CHECK_OK
+
+    # complete_checked: exact-once owner-checked completion delivery.
+    # Rejects stale, wrong-pool, retired-pool, retired-slot, and duplicate
+    # completions without touching replacement task state.
+    me complete_checked(h: CrossPoolTaskHandle, status: i64, result_data: i64) -> i64:
+        val chk = me.check_cross_handle(h)
+        if chk != POOL_CHECK_OK:
+            me.completions_rejected = me.completions_rejected + 1
+            return chk
+        if me.completed[h.slot_idx] != 0:
+            me.completions_rejected = me.completions_rejected + 1
+            return POOL_CHECK_ALREADY_COMPLETED
+        me.completed[h.slot_idx] = 1
+        me.t_status[h.slot_idx] = status
+        me.t_data[h.slot_idx] = result_data
+        me.t_phase[h.slot_idx] = PH_COMPLETE
+        me.completions_accepted = me.completions_accepted + 1
+        POOL_CHECK_OK
+
+    me release_checked(h: CrossPoolTaskHandle) -> i64:
+        val chk = me.check_cross_handle(h)
+        if chk != POOL_CHECK_OK:
+            return chk
+        me._release_slot(h.slot_idx)
+        POOL_CHECK_OK
+
+    me complete_and_release_checked(h: CrossPoolTaskHandle, status: i64, result_data: i64) -> i64:
+        val chk = me.complete_checked(h, status, result_data)
+        if chk != POOL_CHECK_OK:
+            return chk
+        me._release_slot(h.slot_idx)
+        POOL_CHECK_OK
+
+    # reset: bump pool incarnation (invalidates all outstanding handles),
+    # clear all slots in place without any dynamic allocation, and bump live
+    # slot generations with saturation so legacy handles are also invalidated.
+    me reset():
+        if me.incarnation < FW_SAFE_I64_LIMIT:
+            me.incarnation = me.incarnation + 1
+        var i: i64 = 0
+        while i < me.cap and i < POOL_CAP and i < me.used.len():
+            if me.used[i] != 0:
+                val og = me.gen[i]
+                if og < 0 or og >= me.max_gen - 1:
+                    if og >= 0 and og < me.max_gen:
+                        me.retired_slots = me.retired_slots + 1
+                    me.gen[i] = me.max_gen
+                else:
+                    me.gen[i] = og + 1
+            me.used[i] = 0
+            me.completed[i] = 0
+            me.t_cid[i] = 0
+            me.t_lba[i] = 0
+            me.t_nblk[i] = 0
+            me.t_data[i] = 0
+            me.t_phase[i] = PH_INIT
+            me.t_oldppn[i] = UNMAP
+            me.t_newppn[i] = UNMAP
+            me.t_seq[i] = 0
+            me.t_status[i] = SC_SUCCESS
+            i = i + 1
+        me.live = 0
+
+    me is_slot_retired(slot_idx: i64) -> bool:
+        if slot_idx < 0 or slot_idx >= me.cap or slot_idx >= me.gen.len():
+            return false
+        val g = me.gen[slot_idx]
+        g < 0 or g >= me.max_gen
+
+    me usable_capacity() -> i64:
+        var n: i64 = 0
+        var i: i64 = 0
+        while i < me.cap and i < POOL_CAP and i < me.gen.len():
+            val g = me.gen[i]
+            if g >= 0 and g < me.max_gen:
+                n = n + 1
+            i = i + 1
+        n
+
+    me storage_capacity() -> i64:
+        me.gen.len()
 
 # ── Self-test ─────────────────────────────────────────────────────────────────
 fn fw_pool_selftest() -> i64:
@@ -291,3 +578,13 @@ fn fw_pool_selftest() -> i64:
     fail = fail + expect_eq(inv, 1, "full pool: acquire returns invalid handle")
 
     fail
+
+export POOL_CAP
+export POOL_CHECK_OK, POOL_CHECK_INVALID_HANDLE, POOL_CHECK_WRONG_POOL
+export POOL_CHECK_RETIRED_POOL, POOL_CHECK_STALE_GENERATION
+export POOL_CHECK_SLOT_FREE, POOL_CHECK_SLOT_RETIRED
+export POOL_CHECK_ALREADY_COMPLETED, POOL_CHECK_POOL_FULL
+export CrossPoolTaskHandle, cross_pool_handle_invalid, cross_pool_handle_is_valid
+export cross_pool_check_name
+export TaskPool, task_pool_new, task_pool_new_with_id, task_pool_new_bounded
+export fw_pool_selftest

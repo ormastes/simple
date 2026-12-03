@@ -1,0 +1,547 @@
+# Purpose and audience: executable integration specification for M5 consumer pointer hardening.
+# @req PTR-GUI-01 PTR-WEB-01 PTR-BUILD-01
+# @cover src/lib/nogc_sync_mut/ui/ui_scene_column_arena_v2.spl 80%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/js/dom_bridge.spl 80%
+# @cover src/app/buildrunner/task_database.spl 80%
+# @tag: integration, pointer_hardening, ptr_gui_01, ptr_web_01, ptr_build_01
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.common.crypto.sha256.{sha256_text}
+
+# --- GUI production owners (PTR-GUI-01) ---
+use std.nogc_sync_mut.ui.ui_scene_column_arena_v2.{
+    UiSceneColumnArenaV2,
+    UI_SCENE_V2_OK,
+    UI_SCENE_V2_SWAP_BLOCKED,
+    UI_SCENE_V2_PARTITION_OVERFLOW
+}
+use std.nogc_sync_mut.ui.draw_ir_v3_direct_writer_v2.{
+    ui_scene_v2_write_row,
+    ui_scene_v2_update_word,
+    ui_scene_v2_commit
+}
+use std.nogc_sync_mut.ui.ui_scene_ports_v3.{ui_scene_v3_build_delta}
+use std.common.ui.ui_scene_delta_v2.{SceneDeltaCursor, SCENE_DELTA_V2_OK, SCENE_DELTA_V2_STALE_GENERATION}
+use std.nogc_sync_mut.mem.gen_arena.{GenArena, GenHandle}
+use std.common.ui.draw_ir_v3.{
+    DRAW_IR_V3_NO_ID,
+    DRAW_IR_V3_HIT_RECT,
+    DRAW_IR_V3_KIND_RECT,
+    DrawIrV3Scene,
+    draw_ir_v3_empty_scene,
+    draw_ir_v3_empty_command,
+    draw_ir_v3_scene_push_command,
+    draw_ir_v3_hit_shape_append
+}
+use std.common.ui.draw_ir_v3_group_resolve.{draw_ir_v3_group_resolve, draw_ir_v3_port_surface_state_empty}
+use std.common.ui.ui_scene_counts.{UI_PRODUCER_GUI}
+use std.common.ui.ui_scene_owner_table.{
+    UiOwnerRecord,
+    MenuActionBinding,
+    UI_SCENE_EVENT_POLICY_HIT_OPAQUE,
+    UI_SCENE_DISPATCH_OK,
+    UI_SCENE_DISPATCH_REFUSE_STALE_APP_GENERATION,
+    UI_SCENE_DISPATCH_REFUSE_STALE_MENU_REVISION,
+    ui_scene_validate_menu_action_dispatch
+}
+use std.common.ui.ui_scene_event_route.{
+    UI_SCENE_ROUTE_OK,
+    UI_SCENE_ROUTE_REFUSE_STALE_GENERATION,
+    ui_scene_route_event
+}
+
+# --- Browser DOM bridge production owners (PTR-WEB-01) ---
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{
+    DomDocumentGeneration,
+    DomNodeRoute,
+    dom_identity_index_build
+}
+use std.gc_async_mut.gpu.browser_engine.js.dom_bridge.{JsDomBridge}
+
+# --- BuildRunner production owners (PTR-BUILD-01) ---
+use std.common.build_manager.contracts.{
+    BuildHostV1,
+    BuildInputV1,
+    BuildTaskV1,
+    BuildRunV1,
+    BuildResultV1,
+    builder_task_identity_v1
+}
+use std.common.task_runner.contracts.{task_runner_identity_v1}
+use std.common.task_runner.scheduler.{
+    task_runner_start,
+    task_runner_ready,
+    task_runner_dispatch,
+    task_runner_reap,
+    task_runner_accept,
+    task_runner_done,
+    task_runner_succeeded,
+    task_runner_encode_v1,
+    task_runner_decode_v1,
+    task_runner_resume_with_v1
+}
+use std.nogc_sync_mut.task_runner.journal.{
+    task_runner_journal_history_v1,
+    task_runner_journal_missing_v1,
+    task_runner_journal_release_v1
+}
+use app.buildrunner.task_context.{BuildRunnerTaskContextV1, build_runner_context_encode_v1}
+use app.buildrunner.process_evidence.{BuildRunnerProcessEvidenceV1, build_runner_process_evidence_encode_v1}
+use app.buildrunner.task_database.{
+    build_runner_task_identity_v1,
+    build_runner_database_open_v1,
+    build_runner_database_mode_v1,
+    build_runner_database_collect_v1,
+    build_runner_database_finish_v1
+}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io_runtime.{dir_remove}
+
+fn _gui_button_scene(component_id: u32, component_generation: u32) -> DrawIrV3Scene:
+    var scene = draw_ir_v3_empty_scene(1u32, 1u32)
+    scene.hit_shapes = draw_ir_v3_hit_shape_append(
+        scene.hit_shapes, 10, 10, 40, 24, DRAW_IR_V3_HIT_RECT, 0u16, component_id
+    )
+    var cmd = draw_ir_v3_empty_command()
+    cmd.kind = DRAW_IR_V3_KIND_RECT
+    cmd.component_id = component_id
+    cmd.component_generation = component_generation
+    cmd.hit_shape_id = 0u32
+    draw_ir_v3_scene_push_command(scene, cmd)
+
+fn _gui_owner(semantic_id: u32, semantic_generation: u32, action_binding_id: u32) -> UiOwnerRecord:
+    UiOwnerRecord(
+        producer_kind: UI_PRODUCER_GUI,
+        event_policy: UI_SCENE_EVENT_POLICY_HIT_OPAQUE,
+        semantic_id: semantic_id,
+        semantic_generation: semantic_generation,
+        parent_owner_id: DRAW_IR_V3_NO_ID,
+        action_binding_id: action_binding_id
+    )
+
+fn _dom_fixture_root() -> BeDomNode:
+    var doc = BeDomNode.document()
+    doc.node_id = 1
+    var body = BeDomNode.element("body")
+    body.node_id = 2
+    body.set_attr("id", "root-body")
+    var existing = BeDomNode.element("div")
+    existing.node_id = 3
+    existing.set_attr("id", "existing-card")
+    body.children.push(existing)
+    doc.children.push(body)
+    doc
+
+fn _build_task_context(backend: text, policy_seed: text) -> text:
+    build_runner_context_encode_v1(BuildRunnerTaskContextV1(
+        backend: backend,
+        runtime_digest: sha256_text("runtime-v1"),
+        policy_digest: sha256_text(policy_seed),
+        environment_digest: sha256_text("env-v1")
+    )).unwrap()
+
+fn _build_task(
+    id: text, attempt: i64, deps: [text], src_digest: text,
+    ctx_payload: text, out_path: text
+) -> BuildTaskV1:
+    BuildTaskV1(
+        id: id,
+        attempt: attempt,
+        phase: "native",
+        producer_digest: sha256_text("compiler-v1"),
+        source_digest: src_digest,
+        toolchain_digest: sha256_text("toolchain-v1"),
+        dependencies: deps,
+        program: "tools/simple",
+        args: ["compile", id],
+        inputs: [
+            BuildInputV1("src/" + id + ".spl", src_digest),
+            BuildInputV1("task-context/" + id + ".sdn", sha256_text(ctx_payload))
+        ],
+        outputs: [out_path],
+        cache_key: sha256_text("cache:" + id),
+        timeout_ms: 5000,
+        memory_limit_bytes: 1048576,
+        links: [],
+        memory_policy: "enforce"
+    )
+
+fn _build_process_evidence(
+    task: BuildTaskV1, pid: i64, proc_gen: i64,
+    exit_code: i64, signal_number: i64, outcome: text,
+    stdout_digest: text, stderr_digest: text
+) -> text:
+    build_runner_process_evidence_encode_v1(BuildRunnerProcessEvidenceV1(
+        task_identity: builder_task_identity_v1(task),
+        pid: pid,
+        process_generation: proc_gen,
+        native_identity_digest: sha256_text("native:" + task.id + ":" + str(task.attempt)),
+        exit_code: exit_code,
+        signal_number: signal_number,
+        outcome: outcome,
+        stdout_digest: stdout_digest,
+        stderr_digest: stderr_digest,
+        transport_execution_digest: sha256_text("transport:" + task.id + ":" + str(task.attempt))
+    )).unwrap()
+
+fn _witness_file_absent(path: text) -> bool:
+    false
+
+describe "M5 Consumer Pointer Hardening Oracles":
+    it "PTR-GUI-01: keeps front frame isolated during back partition writes with zero commit_copy_bytes":
+        # @req PTR-GUI-01
+        step("Create UiSceneColumnArenaV2, lease partitions, and present frame 1")
+        val arena = UiSceneColumnArenaV2.create([4, 2], [8, 4])
+        val geom_part = arena.lease_partition(1, 0, 4)
+        val meta_part = arena.lease_partition(2, 1, 2)
+        expect(geom_part).to_equal(0)
+        expect(meta_part).to_equal(1)
+
+        expect(ui_scene_v2_write_row(arena, geom_part, 0, [100, 10, 80, 24])).to_equal(UI_SCENE_V2_OK)
+        expect(ui_scene_v2_write_row(arena, geom_part, 1, [200, 40, 80, 24])).to_equal(UI_SCENE_V2_OK)
+        expect(ui_scene_v2_write_row(arena, meta_part, 0, [1, 77])).to_equal(UI_SCENE_V2_OK)
+        expect(ui_scene_v2_commit(arena)).to_equal(UI_SCENE_V2_OK)
+        expect(arena.front_generation).to_equal(1u32)
+
+        step("Mutate back partition while reader holds presented front frame 1")
+        expect(ui_scene_v2_write_row(arena, geom_part, 0, [110, 12, 80, 24])).to_equal(UI_SCENE_V2_OK)
+        expect(ui_scene_v2_update_word(arena, geom_part, 1, 0, 210)).to_equal(UI_SCENE_V2_OK)
+        expect(ui_scene_v2_write_row(arena, geom_part, 4, [1, 2, 3, 4])).to_equal(UI_SCENE_V2_PARTITION_OVERFLOW)
+
+        # Front frame reader still observes uncorrupted frame 1 values while back holds frame 2.
+        expect(arena.front_word(0, 0, 0)).to_equal(100u32)
+        expect(arena.front_word(0, 1, 0)).to_equal(200u32)
+        expect(arena.back_word(0, 0, 0)).to_equal(110u32)
+        expect(arena.back_word(0, 1, 0)).to_equal(210u32)
+
+        # Unsealed swap is refused; pre-swap SceneDeltaRef captures exact dirty range for back_generation.
+        expect(arena.try_swap()).to_equal(UI_SCENE_V2_SWAP_BLOCKED)
+        val delta = ui_scene_v3_build_delta(arena)
+        expect(delta.scene_generation).to_equal(arena.back_generation)
+        expect(delta.changed_table_mask).to_equal(1u32)
+        expect(delta.dirty_range_start).to_equal(0u32)
+        expect(delta.dirty_range_count).to_equal(2u32)
+        val cursor = SceneDeltaCursor.create()
+        expect(cursor.accept(delta)).to_equal(SCENE_DELTA_V2_OK)
+        expect(cursor.accept(delta)).to_equal(SCENE_DELTA_V2_STALE_GENERATION)
+
+        step("Seal and present frame 2 and verify zero commit-copy bytes and single allocation")
+        expect(ui_scene_v2_commit(arena)).to_equal(UI_SCENE_V2_OK)
+        expect(arena.front_word(0, 0, 0)).to_equal(110u32)
+        expect(arena.front_word(0, 1, 0)).to_equal(210u32)
+        expect(arena.commit_copy_bytes).to_equal(0u32)
+        expect(arena.alloc_count).to_equal(1u32)
+
+    it "PTR-GUI-01: rejects stale widget handle and queued input generation after widget remove and reuse":
+        # @req PTR-GUI-01
+        step("Allocate widget slot in GenArena, bind scene command generation 1, then remove and reuse the slot")
+        var widgets = GenArena<i64>.new()
+        val old_widget: GenHandle = widgets.alloc(1001)
+        expect(widgets.get(old_widget)).to_equal(Some(1001))
+
+        val scene_gen1 = _gui_button_scene(50u32, 1u32)
+        val resolved_gen1 = draw_ir_v3_group_resolve(scene_gen1, draw_ir_v3_port_surface_state_empty())
+        val owners_gen1 = [_gui_owner(50u32, 1u32, 7u32)]
+        val ok_route = ui_scene_route_event(scene_gen1, resolved_gen1, owners_gen1, 20, 20)
+        expect(ok_route.accepted).to_equal(true)
+        expect(ok_route.reason).to_equal(UI_SCENE_ROUTE_OK)
+        expect(ok_route.action_binding_id).to_equal(7u32)
+
+        # Remove old widget and reuse its slot for replacement widget (generation bumps 1 -> 2).
+        expect(widgets.free(old_widget)).to_equal(true)
+        val replacement: GenHandle = widgets.alloc(2002)
+        expect(replacement.idx).to_equal(old_widget.idx)
+        expect(replacement.generation).to_equal(old_widget.generation + 1)
+
+        step("Deliver queued stale handle and stale scene input against recycled widget slot")
+        expect(widgets.get(old_widget)).to_equal(None)
+        expect(widgets.set(old_widget, 9999)).to_equal(false)
+        expect(widgets.stale_count).to_equal(2)
+        expect(widgets.get(replacement)).to_equal(Some(2002))
+
+        val owners_gen2 = [_gui_owner(50u32, 2u32, 8u32)]
+        val stale_route = ui_scene_route_event(scene_gen1, resolved_gen1, owners_gen2, 20, 20)
+        expect(stale_route.accepted).to_equal(false)
+        expect(stale_route.reason).to_equal(UI_SCENE_ROUTE_REFUSE_STALE_GENERATION)
+
+        # Fresh scene generation 2 routes cleanly to replacement action 8.
+        val scene_gen2 = _gui_button_scene(50u32, 2u32)
+        val resolved_gen2 = draw_ir_v3_group_resolve(scene_gen2, draw_ir_v3_port_surface_state_empty())
+        val fresh_route = ui_scene_route_event(scene_gen2, resolved_gen2, owners_gen2, 20, 20)
+        expect(fresh_route.accepted).to_equal(true)
+        expect(fresh_route.reason).to_equal(UI_SCENE_ROUTE_OK)
+        expect(fresh_route.action_binding_id).to_equal(8u32)
+
+        # Queued menu action dispatch also rejects stale app_generation and stale menu_revision.
+        val stale_app_binding = MenuActionBinding(
+            app_id: 1u32, app_generation: 1u32, menu_revision: 5u32,
+            action_id: 7u32, default_target_owner_id: 0u32
+        )
+        val stale_app_v = ui_scene_validate_menu_action_dispatch(stale_app_binding, 2u32, 5u32)
+        expect(stale_app_v.accepted).to_equal(false)
+        expect(stale_app_v.reason).to_equal(UI_SCENE_DISPATCH_REFUSE_STALE_APP_GENERATION)
+        val stale_menu_v = ui_scene_validate_menu_action_dispatch(stale_app_binding, 1u32, 6u32)
+        expect(stale_menu_v.accepted).to_equal(false)
+        expect(stale_menu_v.reason).to_equal(UI_SCENE_DISPATCH_REFUSE_STALE_MENU_REVISION)
+        val fresh_menu_v = ui_scene_validate_menu_action_dispatch(stale_app_binding, 1u32, 5u32)
+        expect(fresh_menu_v.accepted).to_equal(true)
+        expect(fresh_menu_v.reason).to_equal(UI_SCENE_DISPATCH_OK)
+
+    it "PTR-WEB-01: atomically rolls back failed DOM append_child and insert_before and rejects detached routes":
+        # @req PTR-WEB-01
+        step("Build JsDomBridge over real BeDomNode root and DomIdentityIndex")
+        val root = _dom_fixture_root()
+        val gen = DomDocumentGeneration.create(1).unwrap()
+        val index = dom_identity_index_build(root, gen).unwrap()
+        var bridge = JsDomBridge.new(root, index)
+
+        val body_route = bridge.route_for_author_id("root-body").unwrap()
+        val existing_route = bridge.route_for_author_id("existing-card").unwrap()
+        expect(bridge.node_for_route(body_route).unwrap().children.len()).to_equal(1)
+
+        step("Reject duplicate-id append_child and insert_before without mutating _root or _dirty")
+        var dup_append = BeDomNode.element("span")
+        dup_append.node_id = existing_route.node_id
+        dup_append.set_attr("id", "dup-append")
+        expect(bridge.append_child(body_route, dup_append)).to_equal(false)
+        expect(bridge.dirty()).to_equal(false)
+        expect(bridge.node_for_route(body_route).unwrap().children.len()).to_equal(1)
+        expect(bridge.route_for_author_id("dup-append")).to_equal(None)
+
+        var dup_insert = BeDomNode.element("span")
+        dup_insert.node_id = existing_route.node_id
+        dup_insert.set_attr("id", "dup-insert")
+        expect(bridge.insert_before(body_route, dup_insert, existing_route)).to_equal(false)
+        expect(bridge.dirty()).to_equal(false)
+        expect(bridge.node_for_route(body_route).unwrap().children.len()).to_equal(1)
+        expect(bridge.route_for_author_id("dup-insert")).to_equal(None)
+
+        step("Append a fresh child, remove it, and verify the detached route cannot alias a replacement")
+        var fresh = BeDomNode.element("p")
+        fresh.set_attr("id", "ephemeral")
+        expect(bridge.append_child(body_route, fresh)).to_equal(true)
+        expect(bridge.dirty()).to_equal(true)
+        val ephemeral_route = bridge.route_for_author_id("ephemeral").unwrap()
+        expect(bridge.node_for_route(body_route).unwrap().children.len()).to_equal(2)
+
+        expect(bridge.remove_child(body_route, ephemeral_route)).to_equal(true)
+        expect(bridge.node_for_route(ephemeral_route)).to_equal(None)
+        expect(bridge.set_attribute(ephemeral_route, "data-stale", "1")).to_equal(false)
+        expect(bridge.add_event_listener(ephemeral_route, "click", 99)).to_equal(false)
+
+        var replacement = BeDomNode.element("p")
+        replacement.set_attr("id", "replacement")
+        expect(bridge.append_child(body_route, replacement)).to_equal(true)
+        val repl_route = bridge.route_for_author_id("replacement").unwrap()
+        expect(repl_route.node_id != ephemeral_route.node_id).to_equal(true)
+        expect(bridge.node_for_route(ephemeral_route)).to_equal(None)
+
+    it "PTR-BUILD-01: retries crashed task, rejects stale previous-attempt completion, and preserves outputs across restart":
+        # @req PTR-BUILD-01
+        step("Create a 2-task dependency graph and open BuildRunner task database owner")
+        val root = secure_temp_dir("/tmp", "ptr-build-01").unwrap()
+        val src_digest = sha256_text("fn main(): 0\n")
+        val ctx_lib = _build_task_context("llvm", "policy-v1")
+        val ctx_app = _build_task_context("llvm", "policy-v1")
+        val task_lib_a1 = _build_task("compile_lib", 1, [], src_digest, ctx_lib, "out/lib.o")
+        val task_app_a1 = _build_task("link_app", 1, ["compile_lib"], src_digest, ctx_app, "out/app.bin")
+        val run = BuildRunV1(
+            hosts: [BuildHostV1(
+                id: "worker_1",
+                transport: "local",
+                endpoint: "",
+                workspace: "workspace",
+                worker_program: "tools/simple",
+                worker_digest: sha256_text("worker-v1"),
+                slots: 2
+            )],
+            tasks: [task_lib_a1, task_app_a1],
+            max_attempts: 3,
+            keep_going: false
+        )
+        var contexts: Dict<text, text> = {}
+        contexts["compile_lib"] = ctx_lib
+        contexts["link_app"] = ctx_app
+
+        val nonce_1 = sha256_text("parent-session-1")
+        var owner = build_runner_database_open_v1(root + "/task-db", nonce_1, run, contexts).unwrap()
+
+        step("Submit graph, crash attempt 1 of compile_lib, retry attempt 2, and inject stale attempt-1 completion")
+        var sched = task_runner_start(run)
+        expect(sched.error).to_equal("")
+        expect(task_runner_ready(sched)).to_equal([0])
+
+        sched = task_runner_dispatch(sched, 0, "worker_1")
+        sched = task_runner_reap(sched, "compile_lib", 1)
+
+        val crash_stdout = sha256_text("")
+        val crash_stderr = sha256_text("segfault on attempt 1")
+        val crash_result = BuildResultV1(
+            task_id: "compile_lib",
+            attempt: 1,
+            identity_digest: builder_task_identity_v1(task_lib_a1),
+            host_id: "worker_1",
+            status: "CRASHED",
+            exit_code: 139,
+            outputs: [],
+            cache_hits: 0,
+            cache_misses: 1,
+            cache_stores: 0
+        )
+        val crash_proc = _build_process_evidence(
+            task_lib_a1, 1001, 1, 139, 11, "crashed", crash_stdout, crash_stderr
+        )
+        val pre_append_owner = owner
+        owner = build_runner_database_collect_v1(
+            owner, task_lib_a1, ctx_lib, "run-1", "grouped", crash_result, [],
+            crash_proc, crash_stdout, crash_stderr, true
+        ).unwrap()
+        # Reusing a stale pre-append journal owner handle must fail closed.
+        expect(build_runner_database_collect_v1(
+            pre_append_owner, task_lib_a1, ctx_lib, "run-1", "grouped", crash_result, [],
+            crash_proc, crash_stdout, crash_stderr, true
+        ).is_err()).to_equal(true)
+
+        # Scheduler transitions compile_lib to retry attempt 2 (PENDING).
+        sched = task_runner_accept(sched, crash_result, [])
+        expect(sched.error).to_equal("")
+        expect(sched.statuses[0]).to_equal("PENDING")
+        expect(sched.tasks[0].attempt).to_equal(2)
+
+        # Dispatch attempt 2; while attempt 2 is active, deliver a stale attempt-1 OK completion.
+        sched = task_runner_dispatch(sched, 0, "worker_1")
+        val stale_lib_out = [BuildInputV1("out/lib.o", sha256_text("stale-attempt-1-bytes"))]
+        val stale_a1_ok = BuildResultV1(
+            task_id: "compile_lib",
+            attempt: 1,
+            identity_digest: builder_task_identity_v1(task_lib_a1),
+            host_id: "worker_1",
+            status: "OK",
+            exit_code: 0,
+            outputs: stale_lib_out,
+            cache_hits: 0,
+            cache_misses: 1,
+            cache_stores: 1
+        )
+        sched = task_runner_accept(sched, stale_a1_ok, stale_lib_out)
+        # Stale previous-attempt completion is discarded without completing or poisoning attempt 2.
+        expect(sched.error).to_equal("")
+        expect(sched.statuses[0]).to_equal("RUNNING")
+        expect(sched.tasks[0].attempt).to_equal(2)
+
+        val task_lib_a2 = sched.tasks[0]
+        val stale_a1_proc = _build_process_evidence(
+            task_lib_a1, 1001, 1, 0, 0, "exited", sha256_text("stale ok"), sha256_text("")
+        )
+        # Task database also rejects stale attempt-1 result against current attempt-2 task.
+        expect(build_runner_database_collect_v1(
+            owner, task_lib_a2, ctx_lib, "run-1", "grouped", stale_a1_ok, stale_lib_out,
+            stale_a1_proc, sha256_text("stale ok"), sha256_text(""), true
+        ).is_err()).to_equal(true)
+
+        step("Complete attempt 2 of compile_lib and dependent link_app with reproducible output digests")
+        sched = task_runner_reap(sched, "compile_lib", 2)
+        val lib_out_digest = sha256_text("reproducible-lib-object-v2")
+        val lib_observed = [BuildInputV1("out/lib.o", lib_out_digest)]
+        val lib_ok_stdout = sha256_text("compile_lib ok")
+        val lib_ok_stderr = sha256_text("")
+        val lib_a2_result = BuildResultV1(
+            task_id: "compile_lib",
+            attempt: 2,
+            identity_digest: builder_task_identity_v1(task_lib_a2),
+            host_id: "worker_1",
+            status: "OK",
+            exit_code: 0,
+            outputs: lib_observed,
+            cache_hits: 0,
+            cache_misses: 1,
+            cache_stores: 1
+        )
+        val lib_a2_proc = _build_process_evidence(
+            task_lib_a2, 1002, 2, 0, 0, "exited", lib_ok_stdout, lib_ok_stderr
+        )
+        owner = build_runner_database_collect_v1(
+            owner, task_lib_a2, ctx_lib, "run-1", "grouped", lib_a2_result, lib_observed,
+            lib_a2_proc, lib_ok_stdout, lib_ok_stderr, true
+        ).unwrap()
+        sched = task_runner_accept(sched, lib_a2_result, lib_observed)
+        expect(sched.error).to_equal("")
+        expect(sched.statuses[0]).to_equal("SUCCEEDED")
+        expect(task_runner_ready(sched)).to_equal([1])
+
+        sched = task_runner_dispatch(sched, 1, "worker_1")
+        sched = task_runner_reap(sched, "link_app", 1)
+        val app_out_digest = sha256_text("reproducible-app-binary-v1")
+        val app_observed = [BuildInputV1("out/app.bin", app_out_digest)]
+        val app_ok_stdout = sha256_text("link_app ok")
+        val app_ok_stderr = sha256_text("")
+        val app_result = BuildResultV1(
+            task_id: "link_app",
+            attempt: 1,
+            identity_digest: builder_task_identity_v1(task_app_a1),
+            host_id: "worker_1",
+            status: "OK",
+            exit_code: 0,
+            outputs: app_observed,
+            cache_hits: 0,
+            cache_misses: 1,
+            cache_stores: 1
+        )
+        val app_proc = _build_process_evidence(
+            task_app_a1, 1003, 3, 0, 0, "exited", app_ok_stdout, app_ok_stderr
+        )
+        owner = build_runner_database_collect_v1(
+            owner, task_app_a1, ctx_app, "run-1", "grouped", app_result, app_observed,
+            app_proc, app_ok_stdout, app_ok_stderr, true
+        ).unwrap()
+        sched = task_runner_accept(sched, app_result, app_observed)
+        expect(task_runner_done(sched)).to_equal(true)
+        expect(task_runner_succeeded(sched)).to_equal(true)
+
+        step("Commit database, encode scheduler journal, and verify terminal state + reproducible outputs after restart")
+        val encoded_sched = task_runner_encode_v1(sched)
+        expect(encoded_sched != "").to_equal(true)
+        val committed_rev = build_runner_database_finish_v1(owner).unwrap()
+        expect(committed_rev != "").to_equal(true)
+
+        val reopened = build_runner_database_open_v1(
+            root + "/task-db", sha256_text("restarted-parent-session-2"), run, contexts
+        ).unwrap()
+        expect(reopened.revision).to_equal(committed_rev)
+        expect(task_runner_journal_missing_v1(reopened).unwrap().len()).to_equal(0)
+        # Superseded session-1 owner handle must be rejected under session-2's lease.
+        expect(task_runner_journal_release_v1(owner).is_err()).to_equal(true)
+
+        val lib_id = task_runner_identity_v1(build_runner_task_identity_v1(task_lib_a1, ctx_lib).unwrap()).unwrap()
+        val app_id = task_runner_identity_v1(build_runner_task_identity_v1(task_app_a1, ctx_app).unwrap()).unwrap()
+        val lib_history = task_runner_journal_history_v1(reopened, lib_id).unwrap()
+        val app_history = task_runner_journal_history_v1(reopened, app_id).unwrap()
+        expect(lib_history.len()).to_equal(2)
+        expect(lib_history[0].attempt).to_equal(1)
+        expect(lib_history[0].status).to_equal("crashed")
+        expect(lib_history[1].attempt).to_equal(2)
+        expect(lib_history[1].status).to_equal("passed")
+        expect(app_history.len()).to_equal(1)
+        expect(app_history[0].status).to_equal("passed")
+        expect(build_runner_database_mode_v1(reopened, task_lib_a2, ctx_lib).is_ok()).to_equal(true)
+        expect(task_runner_journal_release_v1(reopened).unwrap()).to_equal(true)
+
+        # Decode scheduler journal after restart: verifies attempt numbers and rehashed output digests.
+        var restarted = task_runner_decode_v1(run, encoded_sched).unwrap()
+        expect(restarted.tasks[0].attempt).to_equal(2)
+        expect(restarted.tasks[1].attempt).to_equal(1)
+        # Tampered output digest must be refused on resume.
+        val tampered = task_runner_resume_with_v1(
+            restarted, lib_a2_result,
+            [BuildInputV1("out/lib.o", sha256_text("tampered-bytes"))],
+            _witness_file_absent
+        )
+        expect(tampered.error != "").to_equal(true)
+        # Exact reproducible output digests resume cleanly to terminal SUCCEEDED states.
+        restarted = task_runner_resume_with_v1(restarted, lib_a2_result, lib_observed, _witness_file_absent)
+        restarted = task_runner_resume_with_v1(restarted, app_result, app_observed, _witness_file_absent)
+        expect(task_runner_succeeded(restarted)).to_equal(true)
+
+        expect(dir_remove(root, true)).to_equal(true)
