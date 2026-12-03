@@ -1566,10 +1566,7 @@ fn _js_parser_primary_at(ps: JsParseState, d: i64, expr: text, pos_in: i64) -> J
     val num_end = _js_parser_number_end(expr, pos)
     if num_end > pos:
         val num_token = expr.slice(pos, num_end)
-        val parsed = num_token.parse_float()
-        if parsed.is_some():
-            val num_val = parsed ?? 0.0
-            return JsExpression.Literal(value: JsValue.Number(v: num_val))
+        return JsExpression.Literal(value: JsValue.Number(v: _js_parser_number_value(num_token)))
     val end = _js_parser_identifier_end(expr, pos)
     val token = expr.slice(pos, end)
     if token == "true":
@@ -1711,6 +1708,41 @@ fn _js_parser_function_expression(ps: JsParseState, d: i64, expr: text, pos: i64
 fn _js_parser_is_digit(ch: text) -> bool:
     ch >= "0" and ch <= "9"
 
+# Value of a hex digit byte (0-9, a-f, A-F), or -1.
+fn _js_digit_value(b: i64) -> i64:
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 97 and b <= 102:
+        return b - 87
+    if b >= 65 and b <= 70:
+        return b - 55
+    -1
+
+# Radix of a `0x` / `0o` / `0b` prefix at `pos` (either case), or 0.
+fn _js_number_prefix_radix(expr: text, pos: i64) -> i64:
+    if pos + 2 >= expr.byte_len() or expr.byte_at(pos) != 48:
+        return 0
+    val p = expr.byte_at(pos + 1)
+    val radix = if p == 120 or p == 88: 16 elif p == 111 or p == 79: 8 elif p == 98 or p == 66: 2 else: 0
+    if radix == 0:
+        return 0
+    val first = _js_digit_value(expr.byte_at(pos + 2))
+    if first < 0 or first >= radix:
+        return 0
+    radix
+
+# True when the `_` at `i` is a numeric separator between two digits.
+fn _js_is_number_separator(expr: text, i: i64) -> bool:
+    i > 0 and i + 1 < expr.byte_len() and expr.byte_at(i) == 95 and _js_is_digit_byte(expr.byte_at(i - 1)) and _js_is_digit_byte(expr.byte_at(i + 1))
+
+# End of a run of decimal digits (with `_` separators) starting at `i`.
+fn _js_decimal_run_end(expr: text, i_in: i64) -> i64:
+    val n = expr.byte_len()
+    var i = i_in
+    while i < n and (_js_is_digit_byte(expr.byte_at(i)) or _js_is_number_separator(expr, i)):
+        i = i + 1
+    i
+
 fn _js_parser_number_end(expr: text, pos: i64) -> i64:
     val n = expr.byte_len()
     if pos >= n:
@@ -1719,14 +1751,20 @@ fn _js_parser_number_end(expr: text, pos: i64) -> i64:
     val starts_dot_num = first == 46 and pos + 1 < n and _js_is_digit_byte(expr.byte_at(pos + 1))
     if not _js_is_digit_byte(first) and not starts_dot_num:
         return pos
-    var i = pos
-    while i < n and _js_is_digit_byte(expr.byte_at(i)):
-        i = i + 1
+    val radix = _js_number_prefix_radix(expr, pos)
+    if radix > 0:
+        var r = pos + 2
+        while r < n:
+            val dv = _js_digit_value(expr.byte_at(r))
+            if (dv >= 0 and dv < radix) or (expr.byte_at(r) == 95 and r + 1 < n and _js_digit_value(expr.byte_at(r + 1)) >= 0 and _js_digit_value(expr.byte_at(r + 1)) < radix and _js_digit_value(expr.byte_at(r - 1)) >= 0):
+                r = r + 1
+            else:
+                break
+        return r
+    var i = _js_decimal_run_end(expr, pos)
     if i < n and expr.byte_at(i) == 46:
         if i + 1 < n and _js_is_digit_byte(expr.byte_at(i + 1)):
-            i = i + 1
-            while i < n and _js_is_digit_byte(expr.byte_at(i)):
-                i = i + 1
+            i = _js_decimal_run_end(expr, i + 1)
     if i < n:
         val exp_b = expr.byte_at(i)
         if exp_b == 101 or exp_b == 69:
@@ -1736,10 +1774,50 @@ fn _js_parser_number_end(expr: text, pos: i64) -> i64:
                 if sign_b == 43 or sign_b == 45:
                     j = j + 1
             if j < n and _js_is_digit_byte(expr.byte_at(j)):
-                i = j
-                while i < n and _js_is_digit_byte(expr.byte_at(i)):
-                    i = i + 1
+                i = _js_decimal_run_end(expr, j)
     i
+
+# Numeric value of a literal token produced by `_js_parser_number_end`:
+# 0x/0o/0b prefixes, legacy octal (`017`, all digits < 8), `_` separators.
+fn _js_parser_number_value(token: text) -> f64:
+    val radix = _js_number_prefix_radix(token, 0)
+    var legacy = false
+    if radix == 0 and token.byte_len() > 1 and token.byte_at(0) == 48:
+        legacy = true
+        var k = 1
+        while k < token.byte_len():
+            val b = token.byte_at(k)
+            if b < 48 or b > 55:
+                legacy = false
+            k = k + 1
+    if radix > 0 or legacy:
+        val base = if radix > 0: radix else: 8
+        var k = if radix > 0: 2 else: 1
+        # Radix is a power of two, so the value is exactly (mantissa * base^dropped).
+        # Digits past 2^58 are dropped into a sticky low bit, so the single
+        # i64 -> f64 conversion below is the only (correctly rounded) rounding.
+        var acc_i = 0
+        var sticky = false
+        var dropped = 0
+        while k < token.byte_len():
+            val dv = _js_digit_value(token.byte_at(k))
+            if dv >= 0:
+                if acc_i < 288230376151711744:
+                    acc_i = acc_i * base + dv
+                else:
+                    dropped = dropped + 1
+                    if dv != 0:
+                        sticky = true
+            k = k + 1
+        if sticky:
+            acc_i = acc_i + 1 - (acc_i % 2)
+        var scaled = acc_i.to_f64()
+        while dropped > 0:
+            scaled = scaled * base.to_f64()
+            dropped = dropped - 1
+        return scaled
+    val clean = if token.contains("_"): token.replace("_", "") else: token
+    clean.parse_float() ?? 0.0
 
 fn _js_parser_identifier_end(expr: text, pos: i64) -> i64:
     val n = expr.byte_len()
