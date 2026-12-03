@@ -1245,11 +1245,14 @@ impl ExecCore {
             spec_entry_candidate.then(simple_compiler::pipeline::module_loader::FlattenPackageSymbolImportsScope::enter)
         };
         let load_error = |e| format!("module load error: {}", e);
-        // A `use lazy` whose importer names a name it binds is loaded in place,
-        // exactly as the eager load does. One its importer never names is left
-        // unloaded; if some other kept item names it after all (checked by the
-        // AST prune below), or nothing is scoped to `main` (no `main`, prune
-        // off), the closure is reloaded eagerly, reusing the first parses.
+        // A `use lazy` whose importer names a name it brings in (alias or
+        // source name) is loaded in place, exactly as the eager load does. One
+        // its importer never names is left unloaded. The closure is reloaded
+        // eagerly, reusing the first parses, when the unloaded part of its tree
+        // holds an item with an effect no name shows (a foreign `impl`, a
+        // top-level statement, ...), when some other kept item names one of
+        // its names after all (checked by the AST prune below), or when
+        // nothing is scoped to `main` (no `main`, prune off).
         // See doc/08_tracking/bug/seed_use_lazy_loads_eagerly_2026-11-29.md.
         let reload_eagerly = |parsed| {
             let _scope = package_symbol_scope();
@@ -1261,13 +1264,15 @@ impl ExecCore {
         drop(scope);
         let mut ast = first.module;
         let mut first_parses = first.parsed;
-        let mut deferred_lazy_names = first.deferred_names;
-        if !deferred_lazy_names.is_empty()
-            && (!prune_enabled
-                || !ast
-                    .items
-                    .iter()
-                    .any(|i| matches!(i, simple_parser::ast::Node::Function(f) if f.name == "main")))
+        let unnamed_effect = first.deferred_names.is_none();
+        let mut deferred_lazy_names = first.deferred_names.unwrap_or_default();
+        if unnamed_effect
+            || (!deferred_lazy_names.is_empty()
+                && (!prune_enabled
+                    || !ast
+                        .items
+                        .iter()
+                        .any(|i| matches!(i, simple_parser::ast::Node::Function(f) if f.name == "main"))))
         {
             ast = reload_eagerly(std::mem::take(&mut first_parses))?;
             deferred_lazy_names.clear();

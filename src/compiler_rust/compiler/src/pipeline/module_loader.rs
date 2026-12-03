@@ -2167,12 +2167,17 @@ thread_local! {
     /// JIT lane: defer only a `use lazy` its importer never names; a named one
     /// is loaded in place, exactly as the eager load does.
     static DEFER_ONLY_UNNAMED_LAZY_IMPORTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The names bound by every `use lazy` the current deferring load left
-    /// unloaded, from the entry and from nested modules (a nested module's
-    /// bare `UseStmt` does not survive flattening, so the JIT lane can only
-    /// see it here). A glob adds none; the JIT lane never defers one.
+    /// JIT lane: the names bound by every `use lazy` the current deferring
+    /// load left unloaded (aliases and their source names), from the entry
+    /// and from nested modules (a nested module's bare `UseStmt` does not
+    /// survive flattening, so the JIT lane can only see it here). A glob adds
+    /// none; the JIT lane never defers one.
     static DEFERRED_LAZY_NAMES: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    /// Modules the current deferring load parsed.
+    /// JIT lane: the resolved target of every `use lazy` left unloaded. After
+    /// the load, the part of each target's tree the closure lacks is scanned
+    /// for its top-level names and for items with an effect no name shows.
+    static DEFERRED_LAZY_TARGETS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    /// JIT lane: modules the current deferring load parsed.
     static DEFERRED_PASS_PARSES: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
     /// Set during `load_module_with_imports_reusing_parses`: these modules
     /// take their already-printed parse from the cross-lane cache.
@@ -2185,9 +2190,10 @@ fn defer_lazy_import(use_stmt: &UseStmt, importer: &Path) -> bool {
         && !(DEFER_ONLY_UNNAMED_LAZY_IMPORTS.with(std::cell::Cell::get) && importer_names_lazy_binding(use_stmt, importer))
 }
 
-/// Does the importer's own text name a name this `use lazy` binds, outside
-/// its `use` lines? Errs toward yes: a glob, an unreadable file, and a comment,
-/// string or continuation line mentioning the name all count.
+/// Does the importer's own text name a name this `use lazy` brings in (an
+/// alias or its source name), outside its `use` lines? Errs toward yes: a
+/// glob, an unreadable file, and a comment, string or continuation line
+/// mentioning the name all count.
 fn importer_names_lazy_binding(use_stmt: &UseStmt, importer: &Path) -> bool {
     let Ok(source) = read_module_source_text_cached(importer) else {
         return true;
@@ -2208,18 +2214,21 @@ fn importer_names_lazy_binding(use_stmt: &UseStmt, importer: &Path) -> bool {
         })
 }
 
-/// The names a `use` binds in its importer: each group item (or its alias)
-/// plus the module's namespace name, or the single item / alias. `None` for a
-/// glob, whose names are unknown until its target is parsed.
+/// The names a `use` makes reachable in a flattened closure: each group item,
+/// its alias AND its source name (flattening exposes the source name too),
+/// plus the module's namespace name; or the single item and its alias.
+/// `None` for a glob, whose names are unknown until its target is parsed.
 fn lazy_binding_names(use_stmt: &UseStmt) -> Option<Vec<&str>> {
     let mut names: Vec<&str> = Vec::new();
     match &use_stmt.target {
         ImportTarget::Glob => return None,
-        ImportTarget::Single(name) | ImportTarget::Aliased { alias: name, .. } => names.push(name),
+        ImportTarget::Single(name) => names.push(name),
+        ImportTarget::Aliased { name, alias } => names.extend([name.as_str(), alias.as_str()]),
         ImportTarget::Group(items) => {
             for item in items {
                 match item {
-                    ImportTarget::Single(name) | ImportTarget::Aliased { alias: name, .. } => names.push(name),
+                    ImportTarget::Single(name) => names.push(name),
+                    ImportTarget::Aliased { name, alias } => names.extend([name.as_str(), alias.as_str()]),
                     ImportTarget::Glob | ImportTarget::Group(_) => return None,
                 }
             }
@@ -2227,6 +2236,190 @@ fn lazy_binding_names(use_stmt: &UseStmt) -> Option<Vec<&str>> {
         }
     }
     Some(names)
+}
+
+/// The top-level names of the part of the deferred `use lazy` trees that
+/// `closure` (the modules the load flattened) lacks, or `None` when some
+/// module there must be loaded although nothing names it (see
+/// [`scan_lazy_tree_file`]). Text only: a deferred module is never parsed.
+fn scan_deferred_lazy_trees(roots: &[PathBuf], closure: &HashSet<PathBuf>) -> Option<HashSet<String>> {
+    let mut names = HashSet::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut work: Vec<PathBuf> = roots.to_vec();
+    while let Some(path) = work.pop() {
+        let path = path.canonicalize().unwrap_or(path);
+        if closure.contains(&path) || !seen.insert(path.clone()) {
+            continue;
+        }
+        let (file_names, imports) = scan_lazy_tree_file(&path)?;
+        names.extend(file_names);
+        work.extend(imports);
+    }
+    Some(names)
+}
+
+/// One module of a deferred `use lazy` tree, read as text: its column-0
+/// declared names and the files its `use` / `export` / `common use` lines
+/// resolve to (package siblings included, as the eager load takes them).
+/// `None` (load eagerly) when the module has an item with an effect no name
+/// shows -- an `impl` / trait impl / `extend` of a type it does not declare,
+/// a `literal fn`, a top-level statement, a global initializer that calls
+/// something -- or when the scan cannot tell: an unreadable file, `use` lines
+/// that do not parse, or a column-0 line it does not recognise.
+fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
+    let raw = fs::read_to_string(path).ok()?.replace('\r', "");
+    let source = if raw.contains("@when") {
+        crate::pipeline::cfg_strip::strip_os_when_blocks(&raw, &crate::pipeline::cfg_strip::cfg_target()).ok()?
+    } else {
+        raw
+    };
+    let calls_something = |text: &str| {
+        let bytes = text.as_bytes();
+        bytes.iter().enumerate().any(|(i, &b)| {
+            b == b'(' && i > 0 && is_simple_ident_char(bytes[i - 1] as char) && {
+                let start = text[..i].rfind(|c: char| !is_simple_ident_char(c)).map_or(0, |p| p + 1);
+                text[start..].starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+            }
+        })
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut impl_targets: Vec<String> = Vec::new();
+    // The module's import lines, one statement per line, parsed at the end.
+    let mut use_src = String::new();
+    let mut use_depth = 0i32;
+    // Append one line of an import statement; true while it continues.
+    let push_use_line = |line: &str, use_src: &mut String, use_depth: &mut i32| {
+        use_src.push_str(line.trim_end_matches('\\'));
+        use_src.push(' ');
+        *use_depth += bracket_delta(line);
+        let open = *use_depth > 0 || line.ends_with([',', '\\']);
+        if !open {
+            use_src.push('\n');
+            *use_depth = 0;
+        }
+        open
+    };
+    let mut in_use = false;
+    let mut in_global_init = false;
+    let mut in_docstring = false;
+    for raw_line in source.lines() {
+        let was_in_docstring = in_docstring;
+        let code = strip_comment_outside_quotes(raw_line, &mut in_docstring);
+        let trimmed = code.trim();
+        if was_in_docstring || trimmed.is_empty() {
+            continue;
+        }
+        if in_use {
+            in_use = push_use_line(trimmed, &mut use_src, &mut use_depth);
+            continue;
+        }
+        if raw_line.starts_with([' ', '\t']) || trimmed.starts_with([')', ']', '}']) {
+            // A body or continuation line; under a global initializer it is
+            // part of the value.
+            if in_global_init && calls_something(trimmed) {
+                return None;
+            }
+            continue;
+        }
+        in_global_init = false;
+        if trimmed.starts_with(['@', '"']) {
+            // A decorator (its item is classified on its own line) or a
+            // module docstring.
+            continue;
+        }
+        let mut rest = trimmed;
+        let mut saw_export = false;
+        while let Some((word, after)) = next_word(rest) {
+            match word {
+                "pub" => rest = skip_balanced_parens(after),
+                "priv" | "internal" | "async" | "extern" | "unsafe" | "mut" => rest = after,
+                "export" => {
+                    saw_export = true;
+                    rest = after;
+                }
+                _ => break,
+            }
+        }
+        let Some((kw, after_kw)) = next_word(rest) else {
+            if saw_export {
+                continue;
+            }
+            return None;
+        };
+        match kw {
+            "fn" | "me" | "type" | "alias" | "class" | "struct" | "enum" | "trait" | "bitfield" | "actor" | "unit"
+            | "macro" | "mixin" | "newtype" => names.extend(next_word(after_kw).map(|(name, _)| name.to_string())),
+            "let" | "val" | "var" | "const" | "static" => {
+                let (lhs, rhs) = after_kw.split_once('=').unwrap_or((after_kw, ""));
+                let lhs = lhs.split(':').next().unwrap_or(lhs);
+                names.extend(lhs.split(|c: char| !is_simple_ident_char(c)).filter(|w| !w.is_empty()).map(str::to_string));
+                if calls_something(rhs) {
+                    return None;
+                }
+                in_global_init = true;
+            }
+            "impl" | "extend" => {
+                let header = after_kw.trim_end().trim_end_matches(':');
+                let header = header.trim_start().strip_prefix('<').map_or(header, |generic| {
+                    generic.split_once('>').map_or("", |(_, after)| after)
+                });
+                let target = header.rsplit_once(" for ").map_or(header, |(_, target)| target);
+                impl_targets.push(next_word(target)?.0.to_string());
+            }
+            // `export a, b` / `export a from m` is a (re-)export, no declaration.
+            "use" | "common" => in_use = push_use_line(trimmed, &mut use_src, &mut use_depth),
+            _ if saw_export => in_use = push_use_line(trimmed, &mut use_src, &mut use_depth),
+            // A top-level statement, a `literal fn`, or a form not known here.
+            _ => return None,
+        }
+    }
+    if impl_targets.iter().any(|target| !names.contains(target)) {
+        return None;
+    }
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut imports = Vec::new();
+    for item in simple_parser::Parser::new(&use_src).parse().ok()?.items {
+        let use_stmt = match item {
+            Node::UseStmt(use_stmt) => use_stmt,
+            Node::ExportUseStmt(export_use) if !export_use.path.segments.is_empty() => UseStmt {
+                span: export_use.span,
+                path: export_use.path,
+                target: export_use.target,
+                is_type_only: false,
+                is_lazy: false,
+                attributes: export_use.attributes,
+            },
+            Node::CommonUseStmt(common_use) => UseStmt {
+                span: common_use.span,
+                path: common_use.path,
+                target: common_use.target,
+                is_type_only: false,
+                is_lazy: false,
+                attributes: vec![],
+            },
+            _ => continue,
+        };
+        let Some(resolved) = resolve_use_to_path(&use_stmt, dir) else {
+            continue;
+        };
+        if resolved.file_name().is_some_and(|name| name == "__init__.spl") {
+            imports.extend(sibling_package_module_path(&resolved));
+            imports.extend(collect_matching_package_sibling_paths(&resolved, &use_stmt).ok()?);
+        }
+        imports.push(resolved);
+    }
+    Some((names, imports))
+}
+
+/// Net `(`/`[`/`{` nesting a line opens.
+fn bracket_delta(line: &str) -> i32 {
+    line.chars()
+        .map(|c| match c {
+            '(' | '[' | '{' => 1,
+            ')' | ']' | '}' => -1,
+            _ => 0,
+        })
+        .sum()
 }
 
 /// `load_module_with_imports` for the interpreter lane: a `use lazy` import is
@@ -2244,9 +2437,13 @@ pub fn load_module_with_imports_deferring_lazy(
 /// Result of [`load_module_with_imports_deferring_unnamed_lazy`].
 pub struct DeferredLazyLoad {
     pub module: Module,
-    /// The names bound by every `use lazy` left unloaded (entry and nested
-    /// modules).
-    pub deferred_names: HashSet<String>,
+    /// Every name the `use lazy` imports left unloaded (entry and nested
+    /// modules) would have brought in: aliases, their source names, and each
+    /// top-level name of the part of their trees the closure lacks. `None`
+    /// when that part holds an item with an effect no name shows (a foreign
+    /// `impl`, a top-level statement, ...), or one the scan cannot read: the
+    /// caller must reload eagerly.
+    pub deferred_names: Option<HashSet<String>>,
     /// Every module parsed; hand it to
     /// [`load_module_with_imports_reusing_parses`] for an eager reload.
     pub parsed: HashSet<PathBuf>,
@@ -2268,25 +2465,33 @@ fn load_deferring_lazy(
     visited: &mut HashSet<PathBuf>,
     only_unnamed: bool,
 ) -> Result<DeferredLazyLoad, CompileError> {
-    struct Restore(bool, bool, HashSet<String>, HashSet<PathBuf>);
+    struct Restore(bool, bool, HashSet<String>, Vec<PathBuf>, HashSet<PathBuf>);
     impl Drop for Restore {
         fn drop(&mut self) {
             DEFER_LAZY_IMPORTS.with(|flag| flag.set(self.0));
             DEFER_ONLY_UNNAMED_LAZY_IMPORTS.with(|flag| flag.set(self.1));
             DEFERRED_LAZY_NAMES.with(|log| *log.borrow_mut() = std::mem::take(&mut self.2));
-            DEFERRED_PASS_PARSES.with(|set| *set.borrow_mut() = std::mem::take(&mut self.3));
+            DEFERRED_LAZY_TARGETS.with(|log| *log.borrow_mut() = std::mem::take(&mut self.3));
+            DEFERRED_PASS_PARSES.with(|set| *set.borrow_mut() = std::mem::take(&mut self.4));
         }
     }
     let _restore = Restore(
         DEFER_LAZY_IMPORTS.with(|flag| flag.replace(true)),
         DEFER_ONLY_UNNAMED_LAZY_IMPORTS.with(|flag| flag.replace(only_unnamed)),
         DEFERRED_LAZY_NAMES.with(|log| std::mem::take(&mut *log.borrow_mut())),
+        DEFERRED_LAZY_TARGETS.with(|log| std::mem::take(&mut *log.borrow_mut())),
         DEFERRED_PASS_PARSES.with(|set| std::mem::take(&mut *set.borrow_mut())),
     );
     let module = load_module_with_imports(path, visited)?;
+    let targets = DEFERRED_LAZY_TARGETS.with(|log| std::mem::take(&mut *log.borrow_mut()));
+    let deferred_names = scan_deferred_lazy_trees(&targets, visited).map(|tree_names| {
+        let mut names = DEFERRED_LAZY_NAMES.with(|log| std::mem::take(&mut *log.borrow_mut()));
+        names.extend(tree_names);
+        names
+    });
     Ok(DeferredLazyLoad {
         module,
-        deferred_names: DEFERRED_LAZY_NAMES.with(|log| std::mem::take(&mut *log.borrow_mut())),
+        deferred_names,
         parsed: DEFERRED_PASS_PARSES.with(|set| std::mem::take(&mut *set.borrow_mut())),
     })
 }
@@ -3352,7 +3557,7 @@ fn load_module_with_imports_internal(
             if let Some(raw) = raw_source {
                 crate::interpreter::shared_source_seed(&path, raw, &source, &module);
             }
-            if DEFER_LAZY_IMPORTS.with(std::cell::Cell::get) {
+            if DEFER_ONLY_UNNAMED_LAZY_IMPORTS.with(std::cell::Cell::get) {
                 DEFERRED_PASS_PARSES.with(|set| set.borrow_mut().insert(path.clone()));
             }
             module
@@ -3403,9 +3608,15 @@ fn load_module_with_imports_internal(
         if let Node::UseStmt(use_stmt) = &item {
             if defer_lazy_import(use_stmt, &path) {
                 // Interpreter lane: keep the bare `use lazy`; the target is
-                // neither resolved nor parsed until first use.
-                if let Some(names) = lazy_binding_names(use_stmt) {
-                    DEFERRED_LAZY_NAMES.with(|log| log.borrow_mut().extend(names.into_iter().map(str::to_string)));
+                // neither resolved nor parsed until first use. JIT lane: log
+                // what it would have brought in, for the reload guard.
+                if DEFER_ONLY_UNNAMED_LAZY_IMPORTS.with(std::cell::Cell::get) {
+                    if let Some(names) = lazy_binding_names(use_stmt) {
+                        DEFERRED_LAZY_NAMES.with(|log| log.borrow_mut().extend(names.into_iter().map(str::to_string)));
+                    }
+                    if let Some(target) = resolve_use_to_path(use_stmt, path.parent().unwrap_or(Path::new("."))) {
+                        DEFERRED_LAZY_TARGETS.with(|log| log.borrow_mut().push(target));
+                    }
                 }
                 items.push(item);
                 continue;
@@ -4076,7 +4287,7 @@ mod tests {
             .expect("a lazy target must not be parsed while deferring");
         let module = load.module;
         assert_eq!(load.parsed.len(), 2, "entry and mid were parsed, the lazy target was not");
-        let mut names: Vec<_> = load.deferred_names.into_iter().collect();
+        let mut names: Vec<_> = load.deferred_names.expect("the lazy target has no unnamed effect").into_iter().collect();
         names.sort();
         assert_eq!(names, ["b2", "broken", "lazy_broken"], "entry and nested `use lazy` names are both logged");
         assert_eq!(
@@ -4087,7 +4298,7 @@ mod tests {
         let plain = temp.path().join("plain.spl");
         fs::write(&plain, "fn main() -> i64:\n    0\n").unwrap();
         let again = load_module_with_imports_deferring_unnamed_lazy(&plain, &mut HashSet::new()).unwrap();
-        assert!(again.deferred_names.is_empty(), "each load starts from an empty log");
+        assert!(again.deferred_names.is_some_and(|names| names.is_empty()), "each load starts from an empty log");
     }
 
     /// The JIT lane's eager reload after a deferring pass reuses that pass's
@@ -4107,7 +4318,8 @@ mod tests {
 
         let eager = load_module_with_imports(&entry, &mut HashSet::new()).expect("eager load");
         let first = load_module_with_imports_deferring_unnamed_lazy(&entry, &mut HashSet::new()).expect("deferring load");
-        assert_eq!(first.deferred_names.len(), 2, "mid names heavy_value (loaded in place); the entry never names `hv`");
+        let deferred = first.deferred_names.as_ref().map(HashSet::len);
+        assert_eq!(deferred, Some(3), "`hv` and its source `heavy_value` + `heavy`; mid names heavy_value, so its tree is in the closure");
         let reloaded =
             load_module_with_imports_reusing_parses(&entry, &mut HashSet::new(), first.parsed).expect("reload");
         assert_eq!(format!("{reloaded:?}"), format!("{eager:?}"));
@@ -4118,7 +4330,7 @@ mod tests {
         fs::write(&named, "use mid.{mid_on}\n\nfn main() -> i64:\n    mid_on()\n").unwrap();
         let eager = load_module_with_imports(&named, &mut HashSet::new()).expect("eager load");
         let split = load_module_with_imports_deferring_unnamed_lazy(&named, &mut HashSet::new()).expect("split load");
-        assert!(split.deferred_names.is_empty());
+        assert!(split.deferred_names.is_some_and(|names| names.is_empty()));
         assert_eq!(format!("{:?}", split.module), format!("{eager:?}"));
     }
 
