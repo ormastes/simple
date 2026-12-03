@@ -1191,10 +1191,12 @@ same `free_literal_object_locals`.
   parameter, a factory result local) that does not lower as the plain call
   is a fatal `internal: object borrow proof failed` error, because callers
   already rely on the summary.
-- **Fixed on the way.** `lower_block` drops the statements after a `return`.
-  A lend there was counted and never confirmed, so
-  `val p = Pt(..); return take(p); take(p)` was a fatal `internal:` error in
-  slice 2. The skip is now recorded and the count check accepts it.
+- **Dead code.** `lower_block` drops the statements after a `return`. A lend
+  there is counted and never confirmed. The skip is now recorded and the
+  count check of a released local accepts fewer confirmations in that
+  function. This relaxes the slice-2 check for the whole function. By
+  reading, slice 2 reports `val p = Pt(..); return take(p); take(p)` as a
+  failed proof; that was not run on the base.
 
 Evidence. Pure-Simple compiler source executed by the seed
 `bin/local/simple` (54,272,768 bytes, 2026-12-03 09:04:52, sha256 prefix
@@ -1266,6 +1268,11 @@ S1 to S3. Left open:
   negatives are MIR-shape only.
 - A trait method called on the concrete class (`p.area()`) lowers as the
   direct call of that body and is a lend. That case is MIR-shape only.
+- The implicit-`self` guard (`rsf_body_calls_symbol_in_v1`) is unproven: the
+  spec's receiver-less `stash()` emitted no call at all, so nothing shows
+  the frontend can produce the shape it refuses.
+- No spec lowers a large method-heavy module with the opt-in on, so the new
+  fatal path has only met small fixtures.
 - The fail-closed paths (revoked lend, `object borrow proof failed`) are not
   made to fire by any spec.
 

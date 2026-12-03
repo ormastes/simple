@@ -1349,11 +1349,14 @@ Tests: `struct_literal_inline_field_in_place.rs`,
 - Trap: `lower_block` does not lower the statements after a `return`,
   `break` or `continue`. A lend there is counted by the HIR scan and never
   confirmed. `object_proof_suffix_skipped` records the skip, and the count
-  check of a released local then accepts fewer confirmations. Before slice 3
-  `val p = Pt(..); return take(p); take(p)` was a fatal error.
-- Trap: a method body that calls a method WITHOUT a receiver may hand `self`
-  on with no mention of it. Such a method is never summarized
-  (`rsf_body_calls_symbol_in_v1`).
+  check of a released local then accepts fewer confirmations in that whole
+  function (a relaxation of the slice-2 check). By reading, slice 2 reports
+  `val p = Pt(..); return take(p); take(p)` as a failed proof; that was not
+  run. The spec pins the new behaviour (`k_dead_local`).
+- Guard: a method body with a direct call of a method symbol (no receiver)
+  is never summarized (`rsf_body_calls_symbol_in_v1`), since `self` could be
+  handed on with no mention. Whether the frontend can produce that call was
+  not established: in the spec `stash()` inside a method emitted no call.
 - Trap: a method named like a builtin may not be `InstanceMethod` in HIR. In
   the spec one of `len`, `is_empty`, `get`, `contains`, `push`, `first`,
   `slice`, `map`, `unwrap` is kept for that reason. It only leaks.
