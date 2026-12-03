@@ -1297,6 +1297,25 @@ impl ExecCore {
             }
         }
 
+        // A mainless SCRIPT (module-level statements, no BDD examples) can get
+        // the same treatment: without it every such program runs whole on the
+        // tree-walk interpreter (fib(28): 3.07 s there vs 0.19 s here).
+        // Opt-in (`SIMPLE_JIT_SCRIPT_ENTRY=1`) until the JIT's error paths
+        // match the interpreter's: today an out-of-bounds index and a division
+        // by zero print a value and exit 0 on the JIT, and `opt!` on None
+        // continues, so default-on would turn a script's loud failure into
+        // silent output.
+        // See doc/08_tracking/bug/jit_array_oob_read_leaks_raw_rt_nil_sentinel_2026-08-07.md
+        // and doc/03_plan/compiler/jit/script_entry_jit_admission_2026-12-03.md.
+        // A JIT compile error below still falls back to the interpreter,
+        // which reloads the module from disk.
+        let script_entry = !spec_entry
+            && std::env::var_os("SIMPLE_JIT_SCRIPT_ENTRY").is_some_and(|v| v != "0")
+            && synthesize_script_main(&mut ast.items);
+        if script_entry && trace {
+            eprintln!("[jit-script-entry] synthesized main for {}", path.display());
+        }
+
         // HIR lowering has no list/dict comprehension form: under the lenient
         // lowering used below it becomes `nil` (`[x*2 for x in xs].len()` prints
         // -1). Only the interpreter evaluates comprehensions, so drop the whole
@@ -1574,7 +1593,8 @@ impl ExecCore {
             }
             eprintln!(
                 "[jit-fallback] jit-bail:no-main-fn: {} has no `main`; running on the interpreter \
-                 (set SIMPLE_JIT_SPEC_ENTRY=1 to run a spec's module-level examples on the JIT)",
+                 (set SIMPLE_JIT_SPEC_ENTRY=1 to run a spec's module-level examples on the JIT, \
+                 SIMPLE_JIT_SCRIPT_ENTRY=1 to run a script's module-level statements on it)",
                 path.display()
             );
             // From here on the program itself runs: a failure is its verdict,
@@ -1611,7 +1631,7 @@ impl ExecCore {
         // Count only the ENTRY file's own statements: `ast` is the flattened import
         // closure, and imported modules carry top-level statements of their own
         // that must not demote every JIT run.
-        let skipped_statements = Self::jit_entry_skipped_statements(path, &ast.items, spec_entry);
+        let skipped_statements = Self::jit_entry_skipped_statements(path, &ast.items, spec_entry || script_entry);
         if skipped_statements > 0 {
             return Err(format!(
                 "module has {skipped_statements} top-level statement(s) that the JIT entry path \
@@ -1800,6 +1820,54 @@ pub(crate) fn synthesize_spec_main(items: &mut Vec<simple_parser::ast::Node>) ->
     if simple_parser::test_analyzer::extract_file_test_meta(items, None).total_tests == 0 {
         return false;
     }
+    wrap_module_statements_into_main(items)
+}
+
+/// Wrap the module-level executable statements of a `main`-less script into a
+/// synthesized `fn main() -> i64`, so `simple run script.spl` executes on the
+/// JIT instead of bailing with `jit-bail:no-main-fn` to the tree-walk
+/// interpreter (measured 7x-16x slower on loop- and call-heavy scripts).
+/// The caller gates this behind `SIMPLE_JIT_SCRIPT_ENTRY=1`.
+///
+/// Fires only when all of these hold; otherwise the module keeps the
+/// interpreter path unchanged:
+/// - no `main`, and no module-level BDD examples (specs stay with
+///   [`synthesize_spec_main`] and its opt-in gate);
+/// - at least one executable statement;
+/// - no global binding after the first executable statement. The JIT runs
+///   every global initializer, in source order, before `main`; a statement
+///   moved into `main` therefore runs after ALL of them. `var s = 1` /
+///   `s = s + 1` / `val t = s * 2` would compute `t` from the un-incremented
+///   `s`, so that shape is refused.
+///
+/// Returns true if a `main` was synthesized.
+/// See doc/03_plan/compiler/jit/script_entry_jit_admission_2026-12-03.md.
+pub(crate) fn synthesize_script_main(items: &mut Vec<simple_parser::ast::Node>) -> bool {
+    use simple_parser::ast::Node as N;
+    if items.iter().any(|i| matches!(i, N::Function(f) if f.name == "main")) {
+        return false;
+    }
+    if simple_parser::test_analyzer::extract_file_test_meta(items, None).total_tests != 0 {
+        return false;
+    }
+    let mut seen_statement = false;
+    for item in items.iter() {
+        if matches!(item, N::Let(_) | N::Const(_) | N::Static(_)) {
+            if seen_statement {
+                return false;
+            }
+        } else if !ExecCore::is_pure_declaration(item) {
+            seen_statement = true;
+        }
+    }
+    seen_statement && wrap_module_statements_into_main(items)
+}
+
+/// Move every module-level item that is neither a global binding
+/// (`val`/`var`/`const`/`static`) nor a pure declaration into a new
+/// `fn main() -> i64` (source order kept, `0` tail), appended to `items`.
+fn wrap_module_statements_into_main(items: &mut Vec<simple_parser::ast::Node>) -> bool {
+    use simple_parser::ast::Node as N;
     let mut parser = simple_parser::Parser::new("fn main() -> i64:\n    0\n");
     let Ok(stub) = parser.parse() else { return false };
     let Some(N::Function(mut main_fn)) = stub.items.into_iter().next() else {
@@ -2362,6 +2430,62 @@ mod tests {
         assert!(!super::synthesize_spec_main(&mut ast.items));
         let mut plain = simple_parser::Parser::new("print \"hi\"\n").parse().unwrap();
         assert!(!super::synthesize_spec_main(&mut plain.items));
+    }
+
+    fn script_main_len(source: &str) -> Option<usize> {
+        use simple_parser::ast::Node as N;
+        let mut ast = simple_parser::Parser::new(source).parse().expect("fixture must parse");
+        if !super::synthesize_script_main(&mut ast.items) {
+            return None;
+        }
+        ast.items.iter().find_map(|i| match i {
+            N::Function(f) if f.name == "main" => Some(f.body.statements.len()),
+            _ => None,
+        })
+    }
+
+    /// A mainless script (module-level statements, no BDD examples) gets a
+    /// synthesized `main` so it runs on the JIT instead of bailing with
+    /// `jit-bail:no-main-fn`. Globals and declarations stay at module level.
+    #[test]
+    fn synthesizes_script_main_for_mainless_script() {
+        use simple_parser::ast::Node as N;
+        let source = "var s = 1\n\nfn twice(n: i64) -> i64:\n    n * 2\n\nwhile s < 10:\n    s = twice(s)\nprint \"s={s}\"\n";
+        let mut ast = simple_parser::Parser::new(source).parse().expect("fixture must parse");
+        assert!(super::synthesize_script_main(&mut ast.items));
+        let main = ast
+            .items
+            .iter()
+            .find_map(|i| match i {
+                N::Function(f) if f.name == "main" => Some(f),
+                _ => None,
+            })
+            .expect("main synthesized");
+        // while + print moved into main (+ the `0` tail), in source order.
+        assert_eq!(main.body.statements.len(), 3);
+        assert!(matches!(main.body.statements[0], N::While(_)));
+        assert!(ast.items.iter().any(|i| matches!(i, N::Let(_))));
+        assert!(ast.items.iter().any(|i| matches!(i, N::Function(f) if f.name == "twice")));
+        // Nothing is left for the entry path to skip, and it is idempotent.
+        assert_eq!(super::ExecCore::jit_skipped_top_level_statements(&ast.items), 0);
+        assert!(!super::synthesize_script_main(&mut ast.items));
+    }
+
+    /// Moving a statement into `main` runs it AFTER every global initializer.
+    /// A binding that follows a statement would therefore be initialized
+    /// before that statement instead of after it: refuse, keep the interpreter.
+    #[test]
+    fn script_main_refuses_a_binding_after_a_statement() {
+        assert_eq!(script_main_len("var s = 1\ns = s + 1\nval t = s * 2\nprint \"t={t}\"\n"), None);
+        // Same statements with every binding first are admitted.
+        assert_eq!(script_main_len("var s = 1\nvar t = 0\ns = s + 1\nt = s * 2\nprint \"t={t}\"\n"), Some(4));
+    }
+
+    #[test]
+    fn script_main_never_fires_for_main_spec_or_declaration_only_modules() {
+        assert_eq!(script_main_len("print \"a\"\nfn main():\n    print \"b\"\n"), None);
+        assert_eq!(script_main_len("describe \"g\":\n    it \"a\":\n        expect(1).to_equal(1)\n"), None);
+        assert_eq!(script_main_len("val k = 1\n\nfn helper() -> i64:\n    k\n"), None);
     }
 
     /// Regression: the skipped-statement demotion guard re-parses the entry
