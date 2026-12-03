@@ -5,7 +5,7 @@
 # this module owns the driver-side pool prefetch/emit/publish hooks and
 # capsule input validation.
 
-use std.nogc_sync_mut.io_runtime.{file_read_bytes_result, env_get_nullable}
+use std.nogc_sync_mut.io_runtime.{file_exists, file_read_bytes_result, env_get_nullable}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove, dir_create_all}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw}
 use std.nogc_sync_mut.io.pipe.{stdout_flush}
@@ -56,7 +56,24 @@ pub fn _driver_codegen_pool_publish_object_v1(staged_path: text, obj_path: text)
             if bytes.len() == 0:
                 return false
             match write_elf_bytes_to_file(obj_path, bytes):
-                case Ok(_): true
+                case Ok(_):
+                    val staged_dwo = if staged_path.ends_with(".o"):
+                        staged_path.substring(0, staged_path.len() - 2) + ".dwo"
+                    else:
+                        staged_path + ".dwo"
+                    if file_exists(staged_dwo):
+                        val obj_dwo = if obj_path.ends_with(".o"):
+                            obj_path.substring(0, obj_path.len() - 2) + ".dwo"
+                        else:
+                            obj_path + ".dwo"
+                        match file_read_bytes_result(staged_dwo):
+                            case Ok(dwo_bytes):
+                                if dwo_bytes.len() > 0:
+                                    match write_elf_bytes_to_file(obj_dwo, dwo_bytes):
+                                        case Ok(_): pass
+                                        case Err(_): return false
+                            case Err(_): return false
+                    true
                 case Err(_): false
         case Err(_): false
 
@@ -77,6 +94,11 @@ pub fn _driver_codegen_pool_lane_reason_v1(backend_name: text, is_release: bool,
         if backend_session_present:
             return "backend session owns codegen"
         return "backend {backend_name} is not the built-in llvm lane"
+    val pool_lto = (env_get_nullable("SIMPLE_NATIVE_BUILD_LTO") ?? "").trim().to_lower()
+    val pool_dbg_storage = (env_get_nullable("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE") ?? "").trim().to_lower()
+    val pool_dbg_info = (env_get_nullable("SIMPLE_NATIVE_BUILD_DEBUG_INFO") ?? "").trim().to_lower()
+    if (pool_lto == "thin" or pool_lto == "full" or pool_dbg_storage == "split-dwarf" or (pool_dbg_info != "" and pool_dbg_info != "none")) and llvm_object_llc_v1() != "":
+        return "LTO/split-dwarf/debug-info requires clang serial validation"
     # llvm_module_ir_to_path_v1 wraps every module's IR emission in a per-module
     # transient scope by default and when SIMPLE_CODEGEN_MODULE_SCOPE=1, so explicit
     # =1 stays eligible for the concurrent llc/clang process pool.

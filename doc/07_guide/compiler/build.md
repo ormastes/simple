@@ -681,3 +681,24 @@ For the investigated Linux/WSL bootstrap path, see
 one-thread crash diagnosis, host-local CUDA configuration, cache-parent staging,
 owned-child cleanup, final receipt publication and full-CLI qualification. These
 are scoped workflow lessons, not new compiler defaults or completed build claims.
+
+---
+
+## Native Build Modes (`--profile=dev|debug|release`)
+
+`simple native-build` exposes three public build presets via `--profile=dev|debug|release` (with `--mode=dynload|one-binary` reserved strictly for packaging):
+
+| Preset | Purpose | Backend (default) | Optimization | Debug Info / Storage | Spy | LTO |
+|---|---|---|---|---|---|---|
+| `dev` | Fast edit, build, and test | `cranelift` (falls back to `llvm` until target qualifies) | `O2` (`standard`) | `line-tables` / `external` | `balanced` | `off` |
+| `debug` | Reliable stepping and inspection | `llvm` | `O0` (`none`) | `full` / `external` | `full_functions` | `off` |
+| `release` | Deployment binaries | `llvm` | `O3` (`aggressive`) | `none` (`--debug-info=full --debug-storage=external` optional) | `off` | `thin` |
+
+Fine-grained flags remain independently configurable and follow strict precedence `preset -> simple.sdn profiles: -> target -> env (SIMPLE_LINKER) -> cli`:
+
+- `--lto=off|thin|full`
+- `--spy=off|balanced|full_functions`
+- `--debug-info=none|line-tables|minimal|full`
+- `--debug-storage=auto|embedded|external|split-dwarf|pdb`
+- `--linker=auto|internal|lld|lld-link|mold|ld|native_prefer_mold`
+- `--explain-profile` prints the effective resolution, provenance layer, and any fallback reason as SDN without running a build.

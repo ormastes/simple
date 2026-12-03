@@ -1,5 +1,12 @@
 use app.cli.bootstrap_focused_native_build_args.{native_startup_extension_request_error}
 use app.cli.bootstrap_focused_native_build_args.{focused_native_build_target_profile_v1}
+use compiler.common.build_mode_resolver.{BuildModeCapabilityV1, ResolvedNativeBuildModeV1,
+    build_mode_resolve_from_args_v1, build_mode_resolve_with_cap_from_args_v1, build_mode_explain_sdn_v1,
+    build_mode_normalize_profile_name_v1, build_mode_default_profile_from_args_v1,
+    resolved_native_mode_export_linker_env_v1,
+    build_mode_valid_lto_v1, build_mode_valid_spy_v1,
+    build_mode_valid_debug_info_v1, build_mode_valid_debug_storage_v1, build_mode_valid_linker_v1}
+use compiler.backend.linker.mold.{probe_build_mode_capability_v1}
 #![allow(REQC004)]
 # CLI compile — target backends (simpleos/c/cuda/opencl/vhdl/native)
 use app.io._CliCompile.compile_options.{cli_native_default_opt_level, cli_parse_opt_level, cli_print_shared_opt_level_help, cli_print_shared_optimization_inventory}
@@ -15,7 +22,7 @@ use app.io.env_ops (env_get, env_set)
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 use compiler.driver.driver_log_helpers.{log_build_trace}
 use app.io.process_ops (process_run)
-use app.io.file_ops (file_exists, file_write, file_remove)
+use app.io.file_ops (file_exists, file_read, file_write, file_remove)
 use app.io.dir_ops (dir_create)
 use compiler.backend.introspection.elf_artifact_gate.{native_artifact_functionless_reason}
 use app.io.sysinfo_ops (getpid)
@@ -373,6 +380,27 @@ fn cli_native_build_inline_policy_flag(arg: text) -> bool:
         arg.starts_with("--frontend-offload=") or
         arg.starts_with("--frontend-offload-fallback=")
 
+pub fn cli_native_build_default_profile_v1(args: [text]) -> text:
+    build_mode_default_profile_from_args_v1(args, env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? "")
+
+pub fn cli_native_build_resolve_mode_v1(args: [text], sdn_text: text,
+        defer_xray_release_error: text = "false") -> Result<ResolvedNativeBuildModeV1, text>:
+    var explicit_target = ""
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--target" and i + 1 < args.len():
+            explicit_target = args[i + 1]
+            i = i + 2
+            continue
+        elif a.starts_with("--target="):
+            explicit_target = a.substring(9)
+        i = i + 1
+    val cap = probe_build_mode_capability_v1(explicit_target)
+    build_mode_resolve_with_cap_from_args_v1(
+        args, sdn_text, env_get("SIMPLE_LINKER") ?? "", host_os(),
+        cap, "true", cli_native_build_default_profile_v1(args), defer_xray_release_error)
+
 # Reject malformed build invocations before they can reach the compiler or
 # publish an output. The compile loop below intentionally stays focused on
 # decoding already-valid options.
@@ -387,7 +415,7 @@ fn cli_native_build_option_error(args: [text], require_entry: bool = false) -> t
         if arg == "native-build":
             i = i + 1
             continue
-        if arg == "--help" or arg == "-h" or arg == "--list-optimizations":
+        if arg == "--help" or arg == "-h" or arg == "--list-optimizations" or arg == "--explain-profile":
             informational = true
             i = i + 1
             continue
@@ -415,10 +443,35 @@ fn cli_native_build_option_error(args: [text], require_entry: bool = false) -> t
                 return "--backend-plugin requires a non-empty path"
             i = i + 2
             continue
-        if arg == "--backend" or arg == "--runtime-bundle" or arg == "--runtime-owner" or arg == "--runtime-path" or arg == "--linker-script" or arg == "--entry" or arg == "--source" or arg == "-o" or arg == "--output" or arg == "--mode" or arg == "--build-mode" or arg == "--cache-dir" or arg == "--target" or arg == "--cpu" or arg == "--opt-level" or arg == "--profile" or arg == "--managed-build-phase" or arg == "--collection-profile" or arg == "--collection-workload" or arg == "--collection-target" or arg == "--collection-policy" or arg == "--collection-memory-budget" or cli_native_build_policy_value_flag(arg):
+        if arg == "--backend" or arg == "--runtime-bundle" or arg == "--runtime-owner" or arg == "--runtime-path" or arg == "--linker-script" or arg == "--entry" or arg == "--source" or arg == "-o" or arg == "--output" or arg == "--mode" or arg == "--build-mode" or arg == "--cache-dir" or arg == "--target" or arg == "--cpu" or arg == "--opt-level" or arg == "--profile" or arg == "--managed-build-phase" or arg == "--lto" or arg == "--spy" or arg == "--debug-info" or arg == "--debug-storage" or arg == "--linker" or arg == "--collection-profile" or arg == "--collection-workload" or arg == "--collection-target" or arg == "--collection-policy" or arg == "--collection-memory-budget" or cli_native_build_policy_value_flag(arg):
             val error = cli_native_build_value_error(args, i, arg, false)
             if error != "":
                 return error
+            val next_val = args[i + 1]
+            if arg == "--profile":
+                match build_mode_normalize_profile_name_v1(next_val):
+                    case Err(msg): return msg
+                    case Ok(_): pass
+            elif arg == "--lto":
+                match build_mode_valid_lto_v1(next_val):
+                    case Err(msg): return msg
+                    case Ok(_): pass
+            elif arg == "--spy":
+                match build_mode_valid_spy_v1(next_val):
+                    case Err(msg): return msg
+                    case Ok(_): pass
+            elif arg == "--debug-info":
+                match build_mode_valid_debug_info_v1(next_val):
+                    case Err(msg): return msg
+                    case Ok(_): pass
+            elif arg == "--debug-storage":
+                match build_mode_valid_debug_storage_v1(next_val):
+                    case Err(msg): return msg
+                    case Ok(_): pass
+            elif arg == "--linker":
+                match build_mode_valid_linker_v1(next_val):
+                    case Err(msg): return msg
+                    case Ok(_): pass
             i = i + 2
             continue
         if arg == "--timeout":
@@ -490,8 +543,45 @@ fn cli_native_build_option_error(args: [text], require_entry: bool = false) -> t
         elif arg.starts_with("--collection-policy=") or arg.starts_with("--collection-memory-budget="):
             # Validated by the shared semantic parser above.
             pass
-        elif arg.starts_with("--profile=") or arg.starts_with("--managed-build-phase="):
+        elif arg.starts_with("--profile="):
+            val pval = arg.substring(10)
+            if pval == "":
+                return "--profile requires a value (dev, debug, release, or prod)"
+            match build_mode_normalize_profile_name_v1(pval):
+                case Err(msg): return msg
+                case Ok(_): pass
+        elif arg.starts_with("--managed-build-phase="):
             pass  # Shared target profile intake validates values.
+        elif arg.starts_with("--lto="):
+            val err = cli_native_build_inline_value_error(arg, "--lto=", "--lto", false)
+            if err != "": return err
+            match build_mode_valid_lto_v1(arg.substring(6)):
+                case Err(msg): return msg
+                case Ok(_): pass
+        elif arg.starts_with("--spy="):
+            val err = cli_native_build_inline_value_error(arg, "--spy=", "--spy", false)
+            if err != "": return err
+            match build_mode_valid_spy_v1(arg.substring(6)):
+                case Err(msg): return msg
+                case Ok(_): pass
+        elif arg.starts_with("--debug-info="):
+            val err = cli_native_build_inline_value_error(arg, "--debug-info=", "--debug-info", false)
+            if err != "": return err
+            match build_mode_valid_debug_info_v1(arg.substring(13)):
+                case Err(msg): return msg
+                case Ok(_): pass
+        elif arg.starts_with("--debug-storage="):
+            val err = cli_native_build_inline_value_error(arg, "--debug-storage=", "--debug-storage", false)
+            if err != "": return err
+            match build_mode_valid_debug_storage_v1(arg.substring(16)):
+                case Err(msg): return msg
+                case Ok(_): pass
+        elif arg.starts_with("--linker="):
+            val err = cli_native_build_inline_value_error(arg, "--linker=", "--linker", false)
+            if err != "": return err
+            match build_mode_valid_linker_v1(arg.substring(9)):
+                case Err(msg): return msg
+                case Ok(_): pass
         elif arg.starts_with("--collection-profile="):
             val error = cli_native_build_inline_value_error(arg, "--collection-profile=", "--collection-profile", false)
             if error != "": return error
@@ -536,7 +626,10 @@ fn cli_native_build_option_error(args: [text], require_entry: bool = false) -> t
         i = i + 1
     if require_entry and entry_count == 0 and not informational:
         return "No entry point specified for native-build backend"
-    ""
+    val sdn_text = if _cli_file_exists_impl("simple.sdn"): file_read("simple.sdn") else: ""
+    match cli_native_build_resolve_mode_v1(args, sdn_text, "true"):
+        case Err(msg): return msg
+        case Ok(_): ""
 
 fn cli_native_build_add_bootstrap_input(options: CompileOptions, input_path: text) -> CompileOptions:
     var result = options
@@ -739,6 +832,7 @@ pub struct CliNativeBuildParsedOptionsV1:
     @allow(primitive_api)
     disable_startup_extensions: bool = false
     profile: text = "prod"
+    backend: text = "llvm"
     managed_build_phase: text = ""
     opt_level: i64 = 0
     native_target: text = ""
@@ -762,6 +856,13 @@ pub struct CliNativeBuildParsedOptionsV1:
     low_memory: bool = false
     print_intermediates: bool = false
     keep_intermediates: bool = false
+    lto_mode: text = "off"
+    spy_mode: text = "off"
+    debug_info_level: text = ""
+    debug_storage: text = "auto"
+    linker_choice: text = "auto"
+    linker_env_export: text = ""
+    explain_profile: text = "false"
 
 fn cli_native_build_parse_failure_v1() -> CliNativeBuildParsedOptionsV1:
     # Construct the default failure carrier once, not at each parse error site.
@@ -784,17 +885,36 @@ pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOp
     var emit_shared = false
     var source_dirs: [text] = []
     var entry_closure = false
-    val target_selection = focused_native_build_target_profile_v1(args)
-    if target_selection.is_err():
-        _cli_eprint(target_selection.unwrap_err())
-        return cli_native_build_parse_failure_v1()
-    val target_profile = target_selection.unwrap()
-    var release = target_profile.release
-    var debug_info = not release
-    var xray_enabled = false
+    val sdn_text = if _cli_file_exists_impl("simple.sdn"): file_read("simple.sdn") else: ""
+    val resolved_mode = match cli_native_build_resolve_mode_v1(args, sdn_text, "true"):
+        case Err(msg):
+            _cli_eprint(msg)
+            return cli_native_build_parse_failure_v1()
+        case Ok(v): v
+    val target_selection = focused_native_build_target_profile_v1(
+        args, resolved_mode.release_mode == "true")
+    match target_selection:
+        case Err(msg):
+            _cli_eprint(msg)
+            return cli_native_build_parse_failure_v1()
+        case Ok(_): pass
+    var target_profile = match target_selection:
+        case Ok(v): v
+        case Err(_): return cli_native_build_parse_failure_v1()
+    var release = resolved_mode.release_mode == "true"
+    var debug_info = resolved_mode.debug_info != "none"
+    var xray_enabled = resolved_mode.spy != "off"
     var xray_startup_consumer_v1 = false
     var disable_startup_extensions = false
-    var opt_level = if release: cli_native_default_opt_level() else: 0
+    var opt_level = if resolved_mode.opt_level_num == "0": 0 elif resolved_mode.opt_level_num == "1": 1 elif resolved_mode.opt_level_num == "2": 2 else: 3
+    var lto_mode = resolved_mode.lto
+    var spy_mode = resolved_mode.spy
+    var debug_info_level = resolved_mode.debug_info
+    var debug_storage = resolved_mode.debug_storage
+    var linker_choice = resolved_mode.linker_effective
+    var explicit_debug_info_cli = false
+    var explicit_spy_cli = false
+    var explain_profile = "false"
     var native_target = ""
     var native_cpu = ""
     var build_mode = "dynload"
@@ -904,7 +1024,8 @@ pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOp
         elif a == "--no-strip":
             strip = false
         elif a == "--debug" or a == "-g":
-            debug_info = true
+            # Resolved mode already applied -g/--debug vs simple.sdn and explicit --debug-info.
+            pass
         elif a == "--keep-intermediates":
             keep_intermediates = true
         elif a == "--print-intermediates":
@@ -1007,20 +1128,88 @@ pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOp
             pass  # Shared intake above validated and selected this policy.
         elif a == "--no-startup-extensions":
             disable_startup_extensions = true
+        elif a == "--explain-profile":
+            explain_profile = "true"
+        elif a == "--lto" and j + 1 < args.len():
+            j = j + 1
+            match build_mode_valid_lto_v1(args[j]):
+                case Err(msg):
+                    _cli_eprint("Error: " + msg)
+                    return cli_native_build_parse_failure_v1()
+                case Ok(_): pass
+        elif a.starts_with("--lto="):
+            match build_mode_valid_lto_v1(a.substring(6)):
+                case Err(msg):
+                    _cli_eprint("Error: " + msg)
+                    return cli_native_build_parse_failure_v1()
+                case Ok(_): pass
+        elif a == "--spy" and j + 1 < args.len():
+            j = j + 1
+            match build_mode_valid_spy_v1(args[j]):
+                case Err(msg):
+                    _cli_eprint("Error: " + msg)
+                    return cli_native_build_parse_failure_v1()
+                case Ok(_):
+                    explicit_spy_cli = true
+        elif a.starts_with("--spy="):
+            match build_mode_valid_spy_v1(a.substring(6)):
+                case Err(msg):
+                    _cli_eprint("Error: " + msg)
+                    return cli_native_build_parse_failure_v1()
+                case Ok(_):
+                    explicit_spy_cli = true
+        elif a == "--debug-info" and j + 1 < args.len():
+            j = j + 1
+            match build_mode_valid_debug_info_v1(args[j]):
+                case Err(msg):
+                    _cli_eprint("Error: " + msg)
+                    return cli_native_build_parse_failure_v1()
+                case Ok(_):
+                    explicit_debug_info_cli = true
+        elif a.starts_with("--debug-info="):
+            match build_mode_valid_debug_info_v1(a.substring(13)):
+                case Err(msg):
+                    _cli_eprint("Error: " + msg)
+                    return cli_native_build_parse_failure_v1()
+                case Ok(_):
+                    explicit_debug_info_cli = true
+        elif a == "--debug-storage" and j + 1 < args.len():
+            j = j + 1
+            match build_mode_valid_debug_storage_v1(args[j]):
+                case Err(msg):
+                    _cli_eprint("Error: " + msg)
+                    return cli_native_build_parse_failure_v1()
+                case Ok(_): pass
+        elif a.starts_with("--debug-storage="):
+            match build_mode_valid_debug_storage_v1(a.substring(16)):
+                case Err(msg):
+                    _cli_eprint("Error: " + msg)
+                    return cli_native_build_parse_failure_v1()
+                case Ok(_): pass
+        elif a == "--linker" and j + 1 < args.len():
+            j = j + 1
+            match build_mode_valid_linker_v1(args[j]):
+                case Err(msg):
+                    _cli_eprint("Error: " + msg)
+                    return cli_native_build_parse_failure_v1()
+                case Ok(_): pass
+        elif a.starts_with("--linker="):
+            match build_mode_valid_linker_v1(a.substring(9)):
+                case Err(msg):
+                    _cli_eprint("Error: " + msg)
+                    return cli_native_build_parse_failure_v1()
+                case Ok(_): pass
         elif a == "--xray-startup-consumer":
             xray_startup_consumer_v1 = true
         elif a == "--xray":
             xray_enabled = true
+            if spy_mode == "off":
+                spy_mode = "full_functions"
         elif a == "--release":
             release = true
-            debug_info = false
-            if not optimization_requested:
-                opt_level = 2
             optimization_requested = true
         elif a == "--release-optimized":
             release = true
-            debug_info = false
-            opt_level = cli_native_default_opt_level()
             optimization_requested = true
         elif a.starts_with("--opt-level="):
             val opt_text = a.substring(12)
@@ -1167,6 +1356,7 @@ pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOp
         xray_startup_consumer_v1: xray_startup_consumer_v1,
         disable_startup_extensions: disable_startup_extensions,
         profile: target_profile.profile,
+        backend: resolved_mode.backend,
         managed_build_phase: target_profile.managed_build_phase,
         opt_level: opt_level,
         native_target: native_target,
@@ -1189,7 +1379,15 @@ pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOp
         no_mangle: no_mangle,
         low_memory: low_memory,
         print_intermediates: print_intermediates,
-        keep_intermediates: keep_intermediates
+        keep_intermediates: keep_intermediates,
+        lto_mode: lto_mode,
+        spy_mode: spy_mode,
+        debug_info_level: debug_info_level,
+        debug_storage: debug_storage,
+        linker_choice: linker_choice,
+        linker_env_export: resolved_native_mode_export_linker_env_v1(
+            resolved_mode, native_target, host_os(), host_arch()),
+        explain_profile: explain_profile
     )
 
 fn cli_native_build_print_help_v1() -> i64:
@@ -1213,8 +1411,14 @@ fn cli_native_build_print_help_v1() -> i64:
     print "  --collection-policy <name>    moderate, strict, robust, or critical"
     print "  --collection-memory-budget <bytes>  Proven extra-storage budget"
     print "  --release            Release target profile (optimization is independent)"
-    print "  --profile <dev|prod>  Native target profile (default: prod)"
+    print "  --profile <dev|debug|release|prod>  Native target profile (default: dev)"
     print "  --no-startup-extensions  Reject extension requests with exit 125 (x64 Windows MSVC, LLVM, core-c-bootstrap, one-binary entry closure)"
+    print "  --explain-profile    Print effective build-mode profile resolution as SDN and exit"
+    print "  --lto <off|thin|full>  Link-time optimization mode"
+    print "  --spy <off|balanced|full_functions>  Spy instrumentation mode"
+    print "  --debug-info <none|line-tables|minimal|full>  Debug metadata level"
+    print "  --debug-storage <auto|embedded|external|split-dwarf|pdb>  Debug output storage"
+    print "  --linker <auto|internal|lld|lld-link|mold|ld|native_prefer_mold>  Linker selection"
     print "  --xray-startup-consumer Request a checked resident startup consumer (requires explicit --xray, LLVM/Linux executable)"
     print "  --xray               Request XRay instrumentation (requires --profile dev --mode one-binary and a supported backend/target)"
     print "  --managed-build-phase <phase3|phase4>  Managed target policy; never admission authority"
@@ -1306,6 +1510,10 @@ struct CliNativeBuildSavedEnvV1:
     closure_coordinator_digest: text?
     parse_closure_request: text?
     parse_closure_request_digest: text?
+    simple_linker: text?
+    native_lto: text?
+    native_debug_storage: text?
+    native_debug_info: text?
 
 fn cli_native_build_save_env_v1() -> CliNativeBuildSavedEnvV1:
     CliNativeBuildSavedEnvV1(
@@ -1336,7 +1544,11 @@ fn cli_native_build_save_env_v1() -> CliNativeBuildSavedEnvV1:
         dynlib_explicit: native_build_env_saved_v1("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT"),
         closure_coordinator_digest: native_build_env_saved_v1("SIMPLE_NATIVE_CLOSURE_COORDINATOR_DIGEST"),
         parse_closure_request: native_build_env_saved_v1("SIMPLE_PARSE_CLOSURE_REQUEST"),
-        parse_closure_request_digest: native_build_env_saved_v1("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST")
+        parse_closure_request_digest: native_build_env_saved_v1("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST"),
+        simple_linker: native_build_env_saved_v1("SIMPLE_LINKER"),
+        native_lto: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_LTO"),
+        native_debug_storage: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE"),
+        native_debug_info: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_DEBUG_INFO")
     )
 
 fn cli_native_build_restore_env_v1(saved: CliNativeBuildSavedEnvV1):
@@ -1368,6 +1580,10 @@ fn cli_native_build_restore_env_v1(saved: CliNativeBuildSavedEnvV1):
     native_build_env_restore_v1("SIMPLE_NATIVE_CLOSURE_COORDINATOR_DIGEST", saved.closure_coordinator_digest)
     native_build_env_restore_v1("SIMPLE_PARSE_CLOSURE_REQUEST", saved.parse_closure_request)
     native_build_env_restore_v1("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST", saved.parse_closure_request_digest)
+    native_build_env_restore_v1("SIMPLE_LINKER", saved.simple_linker)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_LTO", saved.native_lto)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE", saved.native_debug_storage)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_DEBUG_INFO", saved.native_debug_info)
 
 fn _cli_native_build(
     args: [text], collection: EnvironmentVariantPolicyCollectionV1?
@@ -1397,6 +1613,15 @@ fn _cli_native_build_inner(
     if option_error != "":
         _cli_eprint("Error: {option_error}")
         return 2
+    if args.contains("--explain-profile"):
+        val sdn_text = if _cli_file_exists_impl("simple.sdn"): file_read("simple.sdn") else: ""
+        match cli_native_build_resolve_mode_v1(args, sdn_text):
+            case Err(msg):
+                _cli_eprint("Error: " + msg)
+                return 2
+            case Ok(resolved):
+                print build_mode_explain_sdn_v1(resolved)
+                return 0
     val library_policy = match library_mode_parse_args_v1(args):
         case Ok(value): value
         case Err(reason):
@@ -1489,7 +1714,13 @@ fn _cli_native_build_inner(
         i = i + 1
 
     if not backend_explicit:
-        backend = "llvm"
+        val pre_sdn = if _cli_file_exists_impl("simple.sdn"): file_read("simple.sdn") else: ""
+        match cli_native_build_resolve_mode_v1(args, pre_sdn, "true"):
+            case Ok(resolved_pre):
+                backend = if resolved_pre.backend != "": resolved_pre.backend else: "llvm"
+            case Err(reason):
+                _cli_eprint(reason)
+                return 2
         backend_explicit = true
 
     # The internal worker reaches this point only after its policy handoff has
@@ -1819,6 +2050,10 @@ fn _cli_native_build_inner(
             env_set("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT", "")
         env_set("SIMPLE_KEEP_BUILD_INTERMEDIATES", if keep_intermediates: "1" else: "")
         env_set("SIMPLE_PRINT_BUILD_INTERMEDIATES", if print_intermediates: "1" else: "")
+        env_set("SIMPLE_NATIVE_BUILD_LTO", parsed.lto_mode)
+        env_set("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE", parsed.debug_storage)
+        env_set("SIMPLE_NATIVE_BUILD_DEBUG_INFO", parsed.debug_info_level)
+        env_set("SIMPLE_LINKER", parsed.linker_env_export)
         val result = if emit_smf:
             # --emit-smf: produce native binary + SMF cache file
             use compiler.driver.driver_types (CompileOptions, CompileMode)
@@ -1867,6 +2102,11 @@ fn _cli_native_build_inner(
             options.managed_build_phase = managed_build_phase
             options.strip_output = strip
             options.opt_level = opt_level
+            options.lto_mode = parsed.lto_mode
+            options.spy_mode = parsed.spy_mode
+            options.debug_info_level = parsed.debug_info_level
+            options.debug_storage = parsed.debug_storage
+            options.linker_choice = parsed.linker_choice
             options.collection_policy = collection_planner.policy
             options.collection_memory_budget_bytes = collection_planner.memory_budget_bytes
             options.low_memory = low_memory
@@ -1929,6 +2169,11 @@ fn _cli_native_build_inner(
             options.managed_build_phase = managed_build_phase
             options.strip_output = strip
             options.opt_level = opt_level
+            options.lto_mode = parsed.lto_mode
+            options.spy_mode = parsed.spy_mode
+            options.debug_info_level = parsed.debug_info_level
+            options.debug_storage = parsed.debug_storage
+            options.linker_choice = parsed.linker_choice
             options.collection_policy = collection_planner.policy
             options.collection_memory_budget_bytes = collection_planner.memory_budget_bytes
             options.low_memory = low_memory

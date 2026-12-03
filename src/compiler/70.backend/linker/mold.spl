@@ -16,6 +16,7 @@ use std.nogc_sync_mut.io_runtime.{shell, shell_output, shell_bool, process_run, 
 use std.nogc_sync_mut.io_runtime.{process_run_bounded}
 use std.string_builder.{StringBuilder}
 
+use compiler.common.build_mode_resolver.{BuildModeCapabilityV1}
 use compiler.backend.linker.obj_taker (SymbolType)
 use compiler.backend.linker.link.{LinkConfig}
 
@@ -25,6 +26,38 @@ extern fn rt_getpid() -> i64
 # ============================================================================
 # Linker Detection (Pure Simple)
 # ============================================================================
+
+fn _find_tool_on_path_v1(names: [text]) -> text?:
+    """Scan PATH (and standard LLVM prefixes on Windows) without spawning `which`."""
+    val is_win = host_os() == "windows"
+    if is_win:
+        val llvm_prefix = (env_get("LLVM_SYS_231_PREFIX") ?? "").trim()
+        if llvm_prefix != "":
+            val norm_prefix = llvm_prefix.replace("\\", "/")
+            for name in names:
+                val candidate = norm_prefix + "/bin/" + name
+                if file_exists(candidate):
+                    return Some(candidate)
+    val raw_path = env_get("PATH") ?? ""
+    val sep = if is_win: ";" else: ":"
+    if raw_path != "":
+        for raw_dir in raw_path.split(sep):
+            val trimmed = raw_dir.trim()
+            if trimmed == "":
+                continue
+            val dir = trimmed.replace("\\", "/")
+            val base = if dir.ends_with("/"): dir else: dir + "/"
+            for name in names:
+                val candidate = base + name
+                if file_exists(candidate):
+                    return Some(candidate)
+    if is_win:
+        val pf = (env_get("ProgramFiles") ?? "C:/Program Files").replace("\\", "/")
+        for name in names:
+            val candidate = pf + "/LLVM/bin/" + name
+            if file_exists(candidate):
+                return Some(candidate)
+    None
 
 fn find_mold_path() -> text?:
     """Find mold executable. Checks local bundled names first, then PATH."""
@@ -42,12 +75,8 @@ fn find_mold_path() -> text?:
         if file_exists(candidate):
             return Some(candidate)
 
-    # Check PATH
-    val which_result = shell_output("which mold 2>/dev/null")
-    if which_result.len() > 0:
-        Some(which_result)
-    else:
-        None
+    val path_names = if host_os() == "windows": ["mold.exe", "mold"] else: ["mold"]
+    _find_tool_on_path_v1(path_names)
 
 fn mold_platform_binary_name() -> text:
     """Return the bundled mold filename used by the Rust SFFI path."""
@@ -73,24 +102,24 @@ fn mold_platform_binary_name() -> text:
     "mold"
 
 fn find_lld_path() -> text?:
-    """Find LLD executable in PATH, preferring the GNU-compatible ld.lld frontend."""
-    val ld_lld_result = shell_output("which ld.lld 2>/dev/null")
-    if ld_lld_result.len() > 0:
-        return Some(ld_lld_result)
-
-    val lld_result = shell_output("which lld 2>/dev/null")
-    if lld_result.len() > 0:
-        Some(lld_result)
+    """Find LLD executable in PATH across POSIX (`ld.lld`/`lld`) and Windows (`lld-link.exe`/`ld.lld.exe`)."""
+    val names = if host_os() == "windows":
+        ["ld.lld.exe", "lld-link.exe", "lld.exe", "ld.lld", "lld-link", "lld"]
     else:
-        None
+        ["ld.lld", "lld"]
+    _find_tool_on_path_v1(names)
 
 fn find_ld_path() -> text?:
     """Find system ld executable in PATH."""
-    val which_result = shell_output("which ld 2>/dev/null")
-    if which_result.len() > 0:
-        Some(which_result)
-    else:
-        None
+    val names = if host_os() == "windows": ["ld.exe", "ld"] else: ["ld"]
+    _find_tool_on_path_v1(names)
+
+pub fn probe_build_mode_capability_v1(target_triple: text) -> BuildModeCapabilityV1:
+    """Probe available external native linkers for unified build-mode resolution."""
+    val mold_flag = if find_mold_path().?: "true" else: "false"
+    val lld_flag = if find_lld_path().?: "true" else: "false"
+    val ld_flag = if find_ld_path().?: "true" else: "false"
+    BuildModeCapabilityV1.from_probes(target_triple, host_os(), mold_flag, lld_flag, ld_flag)
 
 fn linker_type_for_path(linker_path: text) -> LinkerType:
     """Classify a resolved linker executable from its path.
@@ -122,10 +151,23 @@ fn find_requested_linker(name: text) -> Result<text, text>:
             return Ok(mold_path.unwrap())
         return Err("SIMPLE_LINKER=mold requested but mold was not found")
 
-    if requested == "lld" or requested == "ld.lld" or requested == "lld-link":
+    if requested == "lld-link":
+        val lld_link_names = if host_os() == "windows":
+            ["lld-link.exe", "lld-link"]
+        else:
+            ["lld-link", "lld"]
+        val lld_link_path = _find_tool_on_path_v1(lld_link_names)
+        if val found_lld_link = lld_link_path:
+            return Ok(found_lld_link)
+        val lld_fallback = find_lld_path()
+        if val found_fallback = lld_fallback:
+            return Ok(found_fallback)
+        return Err("SIMPLE_LINKER={name} requested but LLD was not found")
+
+    if requested == "lld" or requested == "ld.lld":
         val lld_path = find_lld_path()
-        if lld_path.?:
-            return Ok(lld_path.unwrap())
+        if val found_lld = lld_path:
+            return Ok(found_lld)
         return Err("SIMPLE_LINKER={name} requested but LLD was not found")
 
     if requested == "ld" or requested == "gnu" or requested == "bfd":
@@ -875,6 +917,10 @@ fn cleanup_temp_dir(path: text):
 export LinkerError
 export linker_error_to_text
 export find_requested_linker
+export find_mold_path
+export find_lld_path
+export find_ld_path
+export probe_build_mode_capability_v1
 export find_size_linker_path
 export linker_type_for_path
 export requested_linker_override
