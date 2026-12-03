@@ -403,8 +403,9 @@ age-based. Do not reintroduce `file_lock` in `src/app/compiler_entrypoint/`,
 - `for x in xs` on the JIT yields the elements `xs` held at loop entry, like
   the interpreter. The loop walks a private `rt_array_copy` only when its body
   may change the iterated place through its name (`stmts_may_change_place`:
-  a mutating method, an index or plain assignment, an argument, a capture);
-  the copy is freed at the loop exit and on `return`. Reads (`xs[i]`,
+  a mutating method, an index or plain assignment, an argument of a callee
+  that may write it, a capture);
+  the copy is freed at the loop exit and on `return` (function, lambda, example). Reads (`xs[i]`,
   `xs.len()`, a nested `for y in xs`) keep the in-place walk at no cost.
   Measured: 0% on loops that do not change their array; a loop that does pays
   about 100 ns per loop entry plus one copy (+10% on a 4M-element walk). Not
@@ -415,7 +416,9 @@ age-based. Do not reintroduce `file_lock` in `src/app/compiler_entrypoint/`,
   counts from the end; outside the tuple is the interpreter's error on a JIT
   run). Only a literal index inside the static arity keeps `rt_tuple_get`,
   which answers nil past the end and is still what `.get(i)` and tuple
-  patterns use.
+  patterns use. A tuple pattern tests the subject's arity first (HIR, every
+  lane) unless its declared type is a tuple of that arity, so a longer
+  pattern falls to the next arm instead of reading past the end.
 - A parity test for a JIT behaviour must set `SIMPLE_JIT_STRICT=1
   SIMPLE_JIT_STRICT_ALL=1`: otherwise a JIT compile error demotes the module
   to the interpreter and the comparison passes vacuously.

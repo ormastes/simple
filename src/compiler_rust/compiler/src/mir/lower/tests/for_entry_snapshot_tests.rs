@@ -215,3 +215,11 @@ fn body_that_hands_its_array_to_a_reader_walks_it_in_place() {
     assert_eq!(jit_copy_free(&with("        acc = acc + x + peek2(p)\n")), (0, 0));
     assert_eq!(jit_copy_free(&with("        acc = acc + x + poke(p)\n")), (1, 1));
 }
+
+/// A `return` in a lambda body leaves the lambda from inside the loop: the
+/// copy is released on that edge as well as at the loop exit.
+#[test]
+fn return_out_of_a_copied_walk_in_a_lambda_body_releases_the_copy() {
+    let source = "fn f(p: [i64], h: Holder) -> i64:\n    val g = \\k:\n        for x in p:\n            p.pop()\n            if x > k:\n                return x\n        0\n    g(1)\n";
+    assert_eq!(jit_copy_free(source), (1, 2));
+}

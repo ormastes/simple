@@ -162,9 +162,12 @@ what produced 6 for 21.
 The JIT lowering (`mir/lower/lowering_stmt.rs`) now walks a private
 `rt_array_copy` when the loop body may change the iterated place through its
 name (`array_move::stmts_may_change_place`): a mutating method, an index or
-plain assignment, the array as an argument, a closure capturing it. The copy
-is freed where the loop exits and on a `return` out of the body. A body that
-only reads the array (`xs[i]`, `xs.len()`, a nested `for y in xs`) or never
+plain assignment, the array as an argument of a function that may change it, a
+closure capturing it. The copy
+is freed where the loop exits and on a `return` out of the body, whether it
+leaves a function, a lambda body or an inlined BDD example. A body that
+only reads the array (`xs[i]`, `xs.len()`, a nested `for y in xs`, a call to a
+function that only reads that parameter: `compute_read_only_params`) or never
 names it keeps the in-place walk. An unconditional copy was rejected: nothing
 frees it on the AOT lanes, and on the JIT a first version that copied on any
 mention cost 8x on a 4-element loop and leaked 2.5 GB over 30M early returns.
@@ -185,21 +188,28 @@ alternating runs, load 12-17, min wall / peak RSS):
 So 0% for loops that do not change their array, and about 100 ns per loop
 entry plus one copy for those that do.
 
+Review round (#14018): an argument handed to any callee counted as a change,
+so a loop that passed its array to a reader and left by `break` copied the
+whole array each time: 1M elements, 2000 loop entries, 0.21 s -> 0.89 s. A
+callee that only reads the parameter no longer triggers the copy (a summary
+over `BorrowSummary`, greatest fixpoint so recursion and reader-to-reader
+calls qualify): 0.05 s on both seeds (min of four; the first base run was
+0.22 s cold). Methods and callees outside the summary still count as a
+change.
+
 Not covered, stated:
 
 - A change that reaches the array through another name: a callee given the
   owning object while `self.items` is iterated, an alias. The loop still
   walks the live array there.
 - An iterable that is not statically an array (an untyped parameter).
-- A `return` out of a loop inside a lambda body or an inlined BDD example
-  leaves that loop's copy unreleased.
 - AOT lowering (seed `native-build`, every bootstrap stage) is unchanged: it
   has no release for the copy. The pure-Simple native lane is unchanged too.
 
 Tests: `driver/tests/jit_error_paths_parity.rs` (`for_loop_*`, six programs:
 pop, push, overwrite, `[u8]`/`[f64]`/`[u64]`/text, field place, callee,
 nesting, `break`, `return`), `mir/lower/tests/for_entry_snapshot_tests.rs`
-(14 MIR-shape pins, AOT included).
+(17 MIR-shape pins, AOT included).
 
 ## 3. Tuple read with an out-of-range runtime index still yields nil
 
@@ -237,14 +247,14 @@ Tests: `out_of_bounds_tuple_read_is_an_error`,
 it keeps its nil outside the tuple, as on the interpreter
 (`tuple_get_past_the_end_stays_nil_on_both_engines`).
 
-Known consequence, filed as
-`doc/08_tracking/bug/jit_tuple_pattern_no_arity_test_2026-12-03.md`: a tuple
-pattern carries no arity test (`sequence_condition_typed` adds one for array
-patterns only). On an untyped subject, `case (a, b, c)` against a 2-element
-tuple used to bind nil and take that arm; it now stops with the tuple error
-on the element read. The interpreter takes the next arm.
-`val (a, b, c) = two_tuple` is an error on both engines now (it bound nil on
-the JIT).
+Consequence, found in review and fixed in the same PR
+(`doc/08_tracking/bug/jit_tuple_pattern_no_arity_test_2026-12-03.md`): a tuple
+pattern carried no arity test, so a pattern longer than the tuple read past
+its end and now stopped with the tuple error (`case (x, y, 0)` on a typed
+2-tuple went from `pair` to exit 1). Tuple patterns now test the arity first
+and fall to the next arm; that part is HIR lowering and is shared by every
+lane. `val (a, b, c) = two_tuple` has no arm to fall to and is an error on
+both engines (it bound nil on the JIT).
 
 ## 4. Two inlined readers still return 0 out of range
 
