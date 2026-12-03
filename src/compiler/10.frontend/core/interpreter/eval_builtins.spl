@@ -12,7 +12,7 @@
 # Explicit owners for names the seed resolved through its flat namespace;
 # the pure-Simple HIR resolves per module and reported them as unresolved.
 use compiler.core.ast.{decl_get, decl_get_field_types, decl_get_fields, expr_get, module_get_decls}
-use compiler.core.interpreter.eval_state.{EVAL_DECL_LAZY_VAL, eval_current_decl_id, eval_error_msg, eval_had_error}
+use compiler.core.interpreter.eval_state.{EVAL_DECL_LAZY_VAL, eval_current_decl_id, eval_depth_overflow, eval_error_msg, eval_fuel_exhausted, eval_had_error, eval_post_call_trap_active, eval_runtime_trap}
 use compiler.core.interpreter.eval.{eval_expr, eval_set_error}
 use compiler.core.interpreter.eval_calls.val_copy_if_value_struct
 use compiler.core.interpreter.value_places.eval_prepare_value_place
@@ -96,30 +96,32 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if arg_eids.len() == 0:
             return val_make_text("")
         val key_value = eval_expr(arg_eids[0])
-        if eval_had_error: return -1
+        if eval_post_call_trap_active(): return -1
         return val_make_text(rt_env_get(val_to_text(key_value)) ?? "")
 
     if name == "rt_file_exists":
         if arg_eids.len() == 0:
             return val_make_bool(false)
         val path_value = eval_expr(arg_eids[0])
-        if eval_had_error: return -1
+        if eval_post_call_trap_active(): return -1
         return val_make_bool(rt_file_exists(val_to_text(path_value)))
 
     if name == "rt_file_delete":
         if arg_eids.len() == 0:
             return val_make_bool(false)
         val delete_path_value = eval_expr(arg_eids[0])
-        if eval_had_error: return -1
+        if eval_post_call_trap_active(): return -1
         return val_make_bool(rt_file_delete(val_to_text(delete_path_value)))
 
     if name == "rt_file_write_text_at":
         if arg_eids.len() < 3:
             return val_make_int(-1)
         val write_path = eval_expr(arg_eids[0])
+        if eval_post_call_trap_active(): return -1
         val write_offset = eval_expr(arg_eids[1])
+        if eval_post_call_trap_active(): return -1
         val write_data = eval_expr(arg_eids[2])
-        if eval_had_error: return -1
+        if eval_post_call_trap_active(): return -1
         return val_make_int(rt_file_write_text_at(
             val_to_text(write_path), val_get_int(write_offset), val_to_text(write_data)
         ))
@@ -128,7 +130,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
     if name == "sizeof" or name == "size_of":
         if arg_eids.len() > 0:
             val arg_val = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             val type_name = val_to_text(arg_val)
             var size = 8
             if type_name == "f32" or type_name == "i32" or type_name == "u32":
@@ -148,7 +150,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
     if name == "align_of":
         if arg_eids.len() > 0:
             val arg_val = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             val type_name = val_to_text(arg_val)
             var align = 8
             if type_name == "f32" or type_name == "i32" or type_name == "u32":
@@ -163,7 +165,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
     if name == "print":
         if arg_eids.len() > 0:
             val arg_val = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             print val_to_text(arg_val)
         else:
             print ""
@@ -172,7 +174,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
     if name == "println":
         if arg_eids.len() > 0:
             val arg_val = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             print val_to_text(arg_val)
         else:
             print ""
@@ -187,7 +189,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
     if name == "__mixin":
         if arg_eids.len() >= 1:
             val mx_code_val = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             val mx_code = val_to_text(mx_code_val)
             val mx_old_count = module_get_decls().len()
             parse_module_file(mx_code, "mixin_generated.spl")
@@ -212,7 +214,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
                 mx_i = mx_i + 1
             mx_i = mx_old_count
             while mx_i < mx_new_count:
-                if eval_had_error: break
+                if eval_post_call_trap_active(): break
                 val mx_did2 = mx_all_decls[mx_i]
                 val mx_tag2 = decl_get(mx_did2).tag
                 if mx_tag2 == DECL_VAL or mx_tag2 == DECL_VAR or mx_tag2 == DECL_ENUM or mx_tag2 == EVAL_DECL_LAZY_VAL:
@@ -225,14 +227,14 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
     if name == "pragma_msg":
         if arg_eids.len() > 0:
             val pm_val = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             print val_to_text(pm_val)
         return val_make_nil()
 
     if name == "int":
         if arg_eids.len() > 0:
             val arg_val = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             val kind = val_get_kind(arg_val)
             if kind == VAL_INT: return arg_val
             if kind == VAL_FLOAT:
@@ -251,14 +253,14 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
     if name == "type_of":
         if arg_eids.len() > 0:
             val arg_val = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             return val_make_text(val_kind_name(val_get_kind(arg_val)))
         return val_make_text("nil")
 
     if name == "len":
         if arg_eids.len() > 0:
             val arg_val = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             val kind = val_get_kind(arg_val)
             if kind == VAL_ARRAY: return val_make_int(val_get_array(arg_val).len())
             if kind == VAL_TEXT: return val_make_int(val_get_text(arg_val).len())
@@ -267,7 +269,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
     if name == "to_text":
         if arg_eids.len() > 0:
             val arg_val = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             return val_make_text(val_to_text(arg_val))
         return val_make_text("")
 
@@ -276,16 +278,16 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
     if name == "@static_assert":
         if arg_eids.len() >= 2:
             val sa_cond = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             if val_is_truthy(sa_cond) == false:
                 val sa_msg_val = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val sa_msg = val_to_text(sa_msg_val)
                 eval_set_error("static_assert failed: " + sa_msg)
                 return -1
         elif arg_eids.len() == 1:
             val sa_cond2 = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             if val_is_truthy(sa_cond2) == false:
                 eval_set_error("static_assert failed")
                 return -1
@@ -296,11 +298,11 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
     if name == "__assert":
         if arg_eids.len() >= 1:
             val as_cond = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             if val_is_truthy(as_cond) == false:
                 if arg_eids.len() >= 2:
                     val as_msg_val = eval_expr(arg_eids[1])
-                    if eval_had_error: return -1
+                    if eval_post_call_trap_active(): return -1
                     eval_set_error("assertion failed: " + val_to_text(as_msg_val))
                     return -1
                 eval_set_error("assertion failed")
@@ -312,14 +314,14 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if arg_eids.len() < 1:
             return val_make_array([])
         val tr_query_val = eval_expr(arg_eids[0])
-        if eval_had_error: return -1
+        if eval_post_call_trap_active(): return -1
         val tr_query = val_to_text(tr_query_val)
 
         # @traits("fields", "TypeName") — returns [text] of field names
         if tr_query == "fields":
             if arg_eids.len() >= 2:
                 val tr_type_val = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_type_name = val_to_text(tr_type_val)
                 val tr_struct_decl = struct_table_lookup(tr_type_name)
                 if tr_struct_decl >= 0:
@@ -334,9 +336,9 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "has_member":
             if arg_eids.len() >= 3:
                 val tr_type_val2 = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_member_val = eval_expr(arg_eids[2])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_type_name2 = val_to_text(tr_type_val2)
                 val tr_member_name = val_to_text(tr_member_val)
                 val tr_struct_decl2 = struct_table_lookup(tr_type_name2)
@@ -352,7 +354,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "enum_members":
             if arg_eids.len() >= 2:
                 val tr_enum_type_val = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_enum_name = val_to_text(tr_enum_type_val)
                 val tr_variants_csv = enum_table_lookup(tr_enum_name)
                 if tr_variants_csv != "":
@@ -379,7 +381,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "is_struct":
             if arg_eids.len() >= 2:
                 val tr_is_type_val = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_is_type_name = val_to_text(tr_is_type_val)
                 val tr_is_struct_decl = struct_table_lookup(tr_is_type_name)
                 return val_make_bool(tr_is_struct_decl >= 0)
@@ -389,7 +391,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "is_enum":
             if arg_eids.len() >= 2:
                 val tr_ie_type_val = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_ie_type_name = val_to_text(tr_ie_type_val)
                 val tr_ie_variants = enum_table_lookup(tr_ie_type_name)
                 return val_make_bool(tr_ie_variants != "")
@@ -399,7 +401,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "is_phantom":
             if arg_eids.len() >= 2:
                 val tr_ip_type_val = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_ip_type_name = val_to_text(tr_ip_type_val)
                 return val_make_bool(phantom_struct_is_registered(tr_ip_type_name))
             return val_make_bool(false)
@@ -408,9 +410,9 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "get_member":
             if arg_eids.len() >= 3:
                 val tr_gm_obj = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_gm_field_val = eval_expr(arg_eids[2])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_gm_field = val_to_text(tr_gm_field_val)
                 val tr_gm_fields = val_get_struct_fields(tr_gm_obj)
                 val tr_gm_values = val_get_struct_values(tr_gm_obj)
@@ -426,7 +428,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "type_name":
             if arg_eids.len() >= 2:
                 val tr_tn_val = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 return val_make_text(val_to_text(tr_tn_val))
             return val_make_text("unknown")
 
@@ -446,16 +448,16 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "static_assert":
             if arg_eids.len() >= 3:
                 val sa_tr_cond = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 if val_is_truthy(sa_tr_cond) == false:
                     val sa_tr_msg_val = eval_expr(arg_eids[2])
-                    if eval_had_error: return -1
+                    if eval_post_call_trap_active(): return -1
                     val sa_tr_msg = val_to_text(sa_tr_msg_val)
                     eval_set_error("static_assert failed: " + sa_tr_msg)
                     return -1
             elif arg_eids.len() == 2:
                 val sa_tr_cond2 = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 if val_is_truthy(sa_tr_cond2) == false:
                     eval_set_error("static_assert failed")
                     return -1
@@ -466,7 +468,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "methods":
             if arg_eids.len() >= 2:
                 val tr_mth_type_val = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_mth_type_name = val_to_text(tr_mth_type_val)
                 val tr_mth_prefix = tr_mth_type_name + "__"
                 val tr_mth_prefix_len = tr_mth_prefix.len()
@@ -484,7 +486,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "all_members":
             if arg_eids.len() >= 2:
                 val tr_am_type_val = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_am_type_name = val_to_text(tr_am_type_val)
                 var tr_am_result: [i64] = []
                 # Add fields
@@ -509,7 +511,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "enum_count":
             if arg_eids.len() >= 2:
                 val tr_ec_type_val = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_ec_type_name = val_to_text(tr_ec_type_val)
                 val tr_ec_variants_csv = enum_table_lookup(tr_ec_type_name)
                 if tr_ec_variants_csv == "":
@@ -528,7 +530,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "is_class":
             if arg_eids.len() >= 2:
                 val tr_ic_type_val = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_ic_type_name = val_to_text(tr_ic_type_val)
                 val tr_ic_struct_decl = struct_table_lookup(tr_ic_type_name)
                 if tr_ic_struct_decl < 0:
@@ -547,7 +549,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "is_fn":
             if arg_eids.len() >= 2:
                 val tr_if_val = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_if_name = val_to_text(tr_if_val)
                 val tr_if_decl = func_table_lookup(tr_if_name)
                 return val_make_bool(tr_if_decl >= 0)
@@ -557,7 +559,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "is_integral":
             if arg_eids.len() >= 2:
                 val tr_ii_val = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_ii_name = val_to_text(tr_ii_val)
                 if tr_ii_name == "i64": return val_make_bool(true)
                 if tr_ii_name == "i32": return val_make_bool(true)
@@ -576,7 +578,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "is_float":
             if arg_eids.len() >= 2:
                 val tr_ifl_val = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_ifl_name = val_to_text(tr_ifl_val)
                 if tr_ifl_name == "f64": return val_make_bool(true)
                 if tr_ifl_name == "f32": return val_make_bool(true)
@@ -587,7 +589,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "is_numeric":
             if arg_eids.len() >= 2:
                 val tr_in_val = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_in_name = val_to_text(tr_in_val)
                 if tr_in_name == "i64": return val_make_bool(true)
                 if tr_in_name == "i32": return val_make_bool(true)
@@ -608,7 +610,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "is_array":
             if arg_eids.len() >= 2:
                 val tr_ia_val = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_ia_name = val_to_text(tr_ia_val)
                 if tr_ia_name.len() >= 2:
                     val tr_ia_first = tr_ia_name[0:1]
@@ -620,7 +622,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "is_dict":
             if arg_eids.len() >= 2:
                 val tr_id_val = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_id_name = val_to_text(tr_id_val)
                 if tr_id_name.len() >= 2:
                     val tr_id_first = tr_id_name[0:1]
@@ -632,9 +634,9 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "member_type":
             if arg_eids.len() >= 3:
                 val tr_mt_type_val = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_mt_field_val = eval_expr(arg_eids[2])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_mt_type_name = val_to_text(tr_mt_type_val)
                 val tr_mt_field_name = val_to_text(tr_mt_field_val)
                 val tr_mt_struct_decl = struct_table_lookup(tr_mt_type_name)
@@ -655,17 +657,17 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "set_member":
             if arg_eids.len() >= 4:
                 val tr_sm_place = eval_prepare_value_place(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_sm_field_val = eval_expr(arg_eids[2])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_sm_new_val = eval_expr(arg_eids[3])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val tr_sm_snapshot = val_copy_if_value_struct(tr_sm_new_val)
                 val tr_sm_field = val_to_text(tr_sm_field_val)
                 # Later field/value expressions may share an ancestor. Resolve
                 # uniqueness after all callbacks, using the frozen receiver.
                 val tr_sm_obj = tr_sm_place.mutable_value()
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 if not val_is_struct(tr_sm_obj):
                     eval_set_error("set_member requires a struct or class receiver")
                     return -1
@@ -682,7 +684,9 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
                 eval_error_msg = ""
                 val comp_eid = arg_eids[1]
                 eval_expr(comp_eid)
-                val compiled_ok = not eval_had_error
+                val compiled_ok = not eval_post_call_trap_active()
+                if eval_fuel_exhausted or eval_depth_overflow or eval_runtime_trap:
+                    return -1
                 eval_had_error = old_had_error
                 eval_error_msg = old_error_msg
                 return val_make_bool(compiled_ok)
@@ -692,7 +696,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "get_annotations":
             if arg_eids.len() >= 2:
                 val ann_sym = val_to_text(eval_expr(arg_eids[1]))
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 var ann_list: [i64] = []
                 if must_use_is_registered(ann_sym):
                     ann_list.push(val_make_text("must_use"))
@@ -703,9 +707,9 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "has_annotation":
             if arg_eids.len() >= 3:
                 val ha_sym = val_to_text(eval_expr(arg_eids[1]))
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val ha_ann = val_to_text(eval_expr(arg_eids[2]))
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 if ha_ann == "must_use":
                     return val_make_bool(must_use_is_registered(ha_sym))
                 return val_make_bool(false)
@@ -722,7 +726,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
                 if expr_get(id_eid).tag == 6:
                     return val_make_text(expr_get(id_eid).s_val)
                 val id_val = eval_expr(id_eid)
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 return val_make_text(val_to_text(id_val))
             return val_make_text("")
 
@@ -730,7 +734,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "module_file":
             if arg_eids.len() >= 2:
                 val mf_mod_val = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val mf_mod_name = val_to_text(mf_mod_val)
                 val mf_file_path = module_get_file_path(mf_mod_name)
                 val mf_exists = mf_file_path != ""
@@ -746,7 +750,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "class_info":
             if arg_eids.len() >= 2:
                 val ci_type_val = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val ci_type_name = val_to_text(ci_type_val)
                 val ci_struct_decl = struct_table_lookup(ci_type_name)
                 if ci_struct_decl < 0:
@@ -782,7 +786,7 @@ pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
         if tr_query == "module_wildcard":
             if arg_eids.len() >= 2:
                 val mw_prefix_val = eval_expr(arg_eids[1])
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 val mw_prefix = val_to_text(mw_prefix_val) + "."
                 var mw_result: [i64] = []
                 var mw_i: i64 = 0
