@@ -56,7 +56,7 @@ scanned, and a candidate fix to a BASE-broken file is never seen either.
 - `check-shs-host-constructs.shs` scans that root when the variable is set and
   no `--root` is given. The executed checker, the manifest and the baseline
   all stay BASE's, so a PR cannot weaken the checker or excuse itself.
-- Selftest (`run-trusted-base-gate.shs --selftest`, 7 -> 11 fixtures, using
+- Selftest (`run-trusted-base-gate.shs --selftest`, 7 -> 12 fixtures, using
   the real checker): a new script with an inline `uname -s` FAILs; fixing a
   BASE-broken script PASSes; a candidate that neuters the checker to `exit 0`
   and adds a baseline row excusing its violation still FAILs, and the executed
@@ -70,6 +70,15 @@ scanned, and a candidate fix to a BASE-broken file is never seen either.
   - #13849 merge (`2f163dc0ed2..ebf8a1e39be`): `local-shs-host-constructs` pass.
   - In both runs the only other red row was `local-nvme-fw-xc-elf-selftest`,
     which fails on this host because the cross-fixture builds are unavailable.
+- Sparse CI clone: the required job checks out a sparse cone, so many
+  `scripts/**.shs` entries are skip-worktree. Those are left out of the data
+  root (the trusted tree does not materialise them either). Measured in a
+  sparse clone (`scripts/check config/check` cone): 1,118 skip-worktree
+  `scripts/**.shs` entries; a plain `checkout-index --stdin` of them dies, the
+  filtered export writes 1,782 files and host-constructs PASSes on them.
+  Fixture `data-sparse-entry-skipped` pins this.
+- The second incident, `1d2d223eb63` (`check-slim-core-acceptance.shs`, then
+  #13882), is the same class: inline `uname -s`/`uname -m` and `stat -c%s`.
 - Bootstrap: the fix takes effect for PRs whose BASE already contains it. The
   PR landing it is checked by the old BASE launcher.
 
@@ -78,6 +87,8 @@ scanned, and a candidate fix to a BASE-broken file is never seen either.
 - `local-no-global-git-config-write` (`check-no-global-git-config-write.shs`)
   walks `scripts/` of the trusted tree the same way, so a new or fixed
   `scripts/check` file is still read from BASE there. It can opt in to
-  `TRUSTED_GATE_CANDIDATE_DATA_ROOT` the same way. A sweep of every
-  local-tier tree row for `find`/`ls-files` over `scripts/` found no other row.
+  `TRUSTED_GATE_CANDIDATE_DATA_ROOT` the same way. A grep over the scripts that
+  local-tier tree rows invoke directly, for `find`/`ls-files` walks of
+  `scripts/`, found no other row. It cannot see a row that reads one named
+  `scripts/check` file by path, or a walk inside a sourced helper.
 - Symlinked `.shs` entries are not exported to the data root.

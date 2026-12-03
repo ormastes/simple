@@ -106,14 +106,16 @@ overlay_shrink_only_baselines() {
 # entry of TROOT's index (the candidate) under DEST. DEST is never executed:
 # the dispatcher still runs BASE's programs from TROOT, and only checkers that
 # read TRUSTED_GATE_CANDIDATE_DATA_ROOT scan it, against their BASE baseline.
+# Skip-worktree entries (outside the CI job's sparse cone) are not materialised
+# in the trusted tree either, so they are left out (checkout-index refuses them).
 export_candidate_shs_data() {
     ec_troot=$1 ec_dest=$2
     mkdir "$ec_dest" || die "cannot create $ec_dest"
-    git -C "$ec_troot" -c core.quotePath=false ls-files --stage -- 'scripts/*.shs' 'config/*.shs' \
+    git -C "$ec_troot" -c core.quotePath=false ls-files -t --stage -- 'scripts/*.shs' 'config/*.shs' \
         > "$ec_dest.idx" || die "cannot list candidate .shs data"
     awk '{ split($0, m, " "); p = $0; sub(/^[^\t]*\t/, "", p) }
-        m[3] != "0" { bad = 1; next }
-        m[1] == "100644" || m[1] == "100755" { print p }
+        m[4] != "0" { bad = 1; next }
+        m[1] == "H" && (m[2] == "100644" || m[2] == "100755") { print p }
         END { exit bad }' "$ec_dest.idx" > "$ec_dest.list" ||
         die "candidate .shs data has unmerged index entries"
     [ -s "$ec_dest.list" ] || die "candidate index has no scripts/ or config/ .shs data"
@@ -211,7 +213,7 @@ run_selftest() {
     # data_case NAME BASE EXPECT_RC SETUP — trusted tree built like the launcher
     # builds it, then the BASE checker runs from it the way the dispatcher does.
     data_case() {
-        c_name=$1 c_base=$2 c_expect=$3 c_setup=$4
+        c_name=$1 c_base=$2 c_expect=$3 c_setup=$4 c_sparse=${5:-}
         gd checkout -q --detach "$c_base" && gd clean -qfdx || return 2
         ( cd "$d" && eval "$c_setup" ) || return 2
         gd add -A >/dev/null && gd commit -q --allow-empty -m "$c_name" || return 2
@@ -219,6 +221,10 @@ run_selftest() {
         gd worktree add -q --detach "$t" HEAD || return 2
         rm -rf -- "$t/scripts/check" "$t/config/check"
         git -C "$d" archive "$c_base" scripts/check config/check | tar -xf - -C "$t"
+        # Emulate the CI job's sparse cone: a skip-worktree entry is not exported.
+        if [ -n "$c_sparse" ]; then
+            git -C "$t" update-index --skip-worktree -- "$c_sparse" && rm -f -- "$t/$c_sparse" || return 2
+        fi
         ( export_candidate_shs_data "$t" "$st/data-$c_name" ) > "$st/dlog-$c_name" 2>&1 || {
             echo "selftest: FAIL $c_name: export errored: $(cat "$st/dlog-$c_name")"; return 1; }
         ( cd "$t" && TRUSTED_GATE_CANDIDATE_DATA_ROOT="$st/data-$c_name" \
@@ -240,13 +246,15 @@ run_selftest() {
         fails=$((fails + 1))
     data_case data-neutered-checker-not-trusted "$dbase" 1 "$addbad; printf '#!/bin/sh\necho PASS\nexit 0\n' > scripts/check/check-shs-host-constructs.shs; printf '1\tscripts/check/x.shs\n' >> scripts/check/shs_host_constructs_baseline.tsv" ||
         fails=$((fails + 1))
+    data_case data-sparse-entry-skipped "$dbase" 0 "mkdir -p scripts/other; printf '#!/bin/sh\necho ok\n' > scripts/other/o.shs" scripts/other/o.shs ||
+        fails=$((fails + 1))
     for wt in "$st"/dt-*; do [ -d "$wt" ] && git -C "$d" worktree remove --force "$wt" 2>/dev/null; done
     rm -rf -- "$st"
     if [ "$fails" -ne 0 ]; then
-        echo "FAIL — run-trusted-base-gate selftest: $fails of 11 fixture(s) failed"
+        echo "FAIL — run-trusted-base-gate selftest: $fails of 12 fixture(s) failed"
         return 1
     fi
-    echo "PASS — run-trusted-base-gate selftest: 11 fixture(s) checked"
+    echo "PASS — run-trusted-base-gate selftest: 12 fixture(s) checked"
 }
 
 while [ "$#" -gt 0 ]; do
