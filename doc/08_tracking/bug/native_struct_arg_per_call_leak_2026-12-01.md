@@ -727,3 +727,21 @@ is a copy of the handle (bound local != call temp), so the frame releases the
 binding. Spec: `returned_result_free_spec.spl` (counts are
 `(rt_enum_release_fresh, rt_free)`: drop_ok (3,3), read_ok/read_some (2,2),
 loop (1,1), every escape/alias negative (0,0)). MIR level only; no Stage 2 build.
+
+## Wrapped inner free twin (2026-12-03)
+
+Pure-Simple twin of seed PR #13883, on top of the outer wrapped free (#13924).
+Callee: `compute_fresh_wrapped_inner_v1` examines only the `Ok`/`Some` payload
+leaves through `rsf_leaves_inner_indices_v1` (shared with plain results): an
+inline literal inner, or a relay param whose entry copy is kept and whose other
+mentions are scalar field chains. A payload bound to a local (`val m = ..; Ok(m)`)
+or a param/global inner rejects the whole function (outer-only). Caller: a dropped
+call, or `val r = f(..)` whose `unwrap()` chains all end in a primitive scalar
+(`rsf_unwrap_chains_all_scalar_v1`); `r.unwrap().inner` stays outer-only. The inner
+fields are freed by `emit_guarded_struct_free_with_inner_v1` INSIDE the variant-0
+gate and the heap guard of `emit_wrapped_release_v1`. Spec counts
+`(rt_enum_release_fresh, rt_free)` in `returned_result_free_spec.spl`:
+drop_ok (3,3)->(3,5) (make_ok, make_some literal inner; make_ok_local stays 1),
+drop_relay (1,1)->(1,2), read_ok/read_ok_cast/read_some (2,2)->(2,4) (two exits,
+outer+inner each), read_in_loop (1,1)->(1,2). Negatives stay outer-only (1,1):
+drop_ok_local, drop_relay_leak, drop_param_inner, read_inner_escapes. MIR level only.
