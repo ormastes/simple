@@ -143,6 +143,56 @@ Left open: the safepoint call inside the loop goes through an inline literal
 (`ldr; b; .quad; blr`), two taken branches per iteration plus the call; the
 generic `rt_array_get` reader reaches its word load through a taken branch.
 
+### 1a. OPEN: `[u32]` / `[u64]` reads with an unsigned index are 3-4% slower
+
+Filed 2026-12-03 after the review of #14010. The fix above gave the
+`[u32]`/`[u64]` readers a heap-tag test and a header test they did not have
+(they crashed on nil, an int or a text receiver). Those are two more
+never-taken branches on a path that had one.
+
+aarch64, one idle X925 core, user-CPU seconds for 300 M reads, medians of 5
+alternating pairs, six layouts per shape. Base `5fbfb737` (release tip before
+#14010), new `4d51cb81` (#14010 as merged).
+
+| loop shape | base | new | per layout | mean |
+|---|---|---|---|---|
+| `[u32]`, unsigned index | 0.404-0.415 | 0.402-0.468 | -1.0% to +15.0% | +3.7% |
+| `[u64]`, unsigned index | 0.481-0.552 | 0.486-0.547 | -6.4% to +13.5% | +2.7% |
+| `[u32]`, signed index, array passed in | 0.412-0.469 | 0.406-0.469 | -8.1% to +6.1% | +0.5% |
+| `[u32]`, signed index, array built in the function | 0.429-0.469 | 0.406-0.469 | -13.2% to +5.2% | -6.0% |
+| `[u64]`, signed index, array built in the function | 0.601-0.621 | 0.539-0.558 | -10.5% to -7.3% | -9.3% |
+
+The unsigned-index `[u32]` loop is over the 3% bar on the mean: four layouts
+are within 1%, two are +9% and +15%. With a signed index the readers are level
+or faster. The reviewer's figures (unsigned `[u32]` +14%, local `[u32]` +6%)
+are single layouts inside these ranges.
+
+Tried, about one hour, neither kept:
+
+- **Heap tag without a branch** (`7f69d11a`): read the header through
+  `select(is_heap, array, zeroed stack word)`, so one branch covers tag and
+  header. Slower: over 18 `[u32]` layouts the mean rose about 5% against base
+  and three of six unsigned layouts went to 0.468 s.
+- **Safepoint call without its inline literal** (`316b9adc`): call
+  `rt_pool_safepoint` through a constant address, which removes the jump over
+  the literal, one taken branch per iteration. No gain: mean within 1% of
+  #14010 over the same 18 layouts.
+
+What this says about the cause given above: the merged `[u32]` reader has no
+taken branch at all (disassembly: tag, header, bounds, load, untag, fall
+through), and removing one more taken branch from the loop changed nothing.
+So "limited by taken branches" does not hold for this loop at 0.40 s; what
+separates the 0.40, 0.43, 0.47 and 0.55 s classes is still not known, and
+without performance counters (`perf_event_paranoid=4`) it cannot be read off.
+
+Next step that would move every loop rather than one layout: the loop body is
+mostly the safepoint call (`blr`, a thread-local load, `ret`). Test the pool
+worker flag once per function activation and skip the per-iteration call when
+it is clear. That needs a new runtime entry on both lanes and is its own
+change. Hoisting the tag and header tests out of the loop needs a
+loop-invariance pass in MIR lowering, which the seed does not have for these
+readers.
+
 ## 2. JIT `for` loop walks the live array, not a snapshot
 
 The interpreter iterates a snapshot. The JIT walks the original length over
