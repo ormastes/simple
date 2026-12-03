@@ -9151,10 +9151,10 @@ fn test_cache_invalid_read_never_unlinks_concurrent_publication_path() {
 }
 
 #[test]
-fn test_cache_excludes_entry_and_inline_asm_objects() {
-    assert!(!super::object_cache_eligible(true, "fn main():\n    return 0\n"));
-    assert!(!super::object_cache_eligible(false, "asm { nop }\n"));
-    assert!(super::object_cache_eligible(false, "fn helper():\n    return 0\n"));
+fn test_cache_admits_entry_and_excludes_inline_asm_objects() {
+    assert!(super::object_cache_eligible("fn main():\n    return 0\n"));
+    assert!(!super::object_cache_eligible("asm { nop }\n"));
+    assert!(super::object_cache_eligible("fn helper():\n    return 0\n"));
 }
 
 /// Regression test for a suspected cache hit/miss mix bug (issue #64): when an

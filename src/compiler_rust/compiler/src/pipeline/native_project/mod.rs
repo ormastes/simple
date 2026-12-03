@@ -1377,7 +1377,7 @@ impl NativeProjectBuilder {
                         return DirtyEntry::Skip;
                     }
                     let is_entry = is_entry_file(path, &canon_entry_for_cache);
-                    let cache_eligible = object_cache_eligible(is_entry, source);
+                    let cache_eligible = object_cache_eligible(source);
                     let mut immediate_cache = None;
                     if cache_eligible {
                         let per_file_root = self.effective_source_root_for(path);
@@ -1813,8 +1813,14 @@ fn source_may_emit_inline_asm_sidecar(source: &str) -> bool {
     })
 }
 
-fn object_cache_eligible(is_entry: bool, source: &str) -> bool {
-    !is_entry && !source_may_emit_inline_asm_sidecar(source)
+/// Whether a module's object may be stored in and served from the object
+/// cache. The entry module is eligible: its `main` -> `spl_main` rename is
+/// keyed by the `is_entry` input of `object_cache_key`, so excluding it made
+/// every rebuild of an entry-only program recompile all of it
+/// (`native_cache_misses_identical_second_build_2026-09-13`). Inline-asm
+/// modules stay excluded because their sidecar is not cached with the object.
+fn object_cache_eligible(source: &str) -> bool {
+    !source_may_emit_inline_asm_sidecar(source)
 }
 
 fn source_may_declare_security(source: &str) -> bool {
