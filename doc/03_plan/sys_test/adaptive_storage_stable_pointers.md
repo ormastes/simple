@@ -34,11 +34,11 @@ The acceptance unit is one **production route × backend × target × scenario**
 
 ## 2. Closed Typed Evidence Schemas (`simple.sspec.evidence.v1`) & All 16 `PTR-*` Scenarios
 
-Every schema below is **closed**: unexpected fallback fields, missing counters, or cardinality mismatches fail `compare_evidence`. Every runtime evidence payload also carries execution-route witness fields (`/route_executed`, `/plan_digest`, `/fallback_used`) so a producer that silently falls back to `direct` fails the oracle.
+Every schema below is **closed**: each `oracle_spec` MUST declare the **exact** set of JSON-pointer selectors emitted by its probe — including any execution-route witness pointers (`/route_executed`, `/plan_digest`, `/fallback_used`) emitted by that probe — with **zero undeclared or extra keys**. Any missing counter, extra undeclared key, unexpected fallback field, or cardinality mismatch fails `compare_evidence`.
 
 ### 2.1 `PTR-POLICY-01` — Tag vs. SDN Resolution & Digest Parity
-- **Scope / Layer:** Unit + System (`test/01_unit/compiler/data/ptr_policy_resolution_spec.spl` + Lane 6 system spec)
-- **Production Action & Oracle:** Resolve `@node_tree` + `@pointer_impl` SPL pin and equivalent SDN `data_policy.rules` pin across `ExactSite`, `OwningType`, `Module`, and `ProjectDefault`; execute generated accessors and compare digests.
+- **Scope / Layer:** Unit + System (`test/01_unit/compiler/data/resolved_pointer_policy_spec.spl` + Lane 6 system spec)
+- **Production Action & Oracle:** Resolve `@node_tree` + `@pointer_impl` SPL pin and equivalent SDN `data_policy.rules` pin across `ExactSite`, `OwningType`, `Module`, and `ProjectDefault` (with mixed V1 + pointer SDN rule separation); execute generated accessors and compare digests.
 - **Closed Evidence Schema (`ptr/policy/resolve`):**
   - `/spl_policy_digest` (exact match with `/sdn_policy_digest`)
   - `/spl_plan_digest` (exact match with `/sdn_plan_digest`)
@@ -49,7 +49,7 @@ Every schema below is **closed**: unexpected fallback fields, missing counters, 
 - **Adverse Control:** Conflicting hard pins across SPL/SDN fail closed before materialization; stale/low-coverage/wrong-target profile falls back to deterministic default for `auto` with explicit `fallback_reason`.
 
 ### 2.2 `PTR-LIFE-01` — Three-Version Lifetime, Cross-Pool Isolation & Exhaustion
-- **Scope / Layer:** Unit + System (`test/01_unit/lib/nogc_sync_mut/mem/checked_gen_arena_v1_spec.spl` + Lane 6)
+- **Scope / Layer:** Unit + System (`test/01_unit/lib/nogc_sync_mut/mem/gen_arena_hardened_spec.spl`, `test/01_unit/lib/common/structural/identity/stable_handle_v1_spec.spl` + Lane 6)
 - **Production Action & Oracle:** Allocate Pool A and Pool B with identical initial `(local_id=0, slot_generation=1)`; exercise growth, pool reset (`owner_incarnation` bump), slot reuse, read-only lookup, and bounded generation saturation.
 - **Closed Evidence Schema (`ptr/life/checked_pool`):**
   - `/wrong_owner_reject` (`"WrongOwner"`)
@@ -62,7 +62,7 @@ Every schema below is **closed**: unexpected fallback fields, missing counters, 
 - **Adverse Control:** Supply Pool B's handle `(0, 1)` to Pool A (`FC-02`); inject `max_generation = 2` and verify permanent slot retirement (`FC-03`); disable generation check in isolated build and observe RED (`FC-01`).
 
 ### 2.3 `PTR-SWITCH-01` — Backing Transitions, Copy Preservation & Group Parity
-- **Scope / Layer:** Integration + System (`test/02_integration/compiler/data/ptr_backing_switch_spec.spl` + `ptr_switch_probe` `grow-rehash-retire`)
+- **Scope / Layer:** Unit + System (`test/01_unit/compiler/data/stable_attr_store_v2_spec.spl` + `ptr_switch_probe` `grow-rehash-retire`)
 - **Production Action & Oracle:** Execute read, write, presence, clear, and retire across `direct`, `column`, `array_index`, `sparse_hash`, `array_ptr`, `hash_ptr`; run `ptr_switch_probe grow-rehash-retire` (create node A=41, copy handle twice, grow + switch `array -> hash`, read copy 1, retire A, reuse slot for B=99, read copy 2); validate AoS/SoA grouped rows and neighbor preservation.
 - **Closed Evidence Schema (`ptr/switch/reuse`):**
   - `/old_backing` (`"array"`)
@@ -74,10 +74,10 @@ Every schema below is **closed**: unexpected fallback fields, missing counters, 
   - `/resize_rehash_count` (`>= 1`, exact fixture count)
   - `/publication_epoch` (`"2"`)
   - `/pin_refusal_reason` (`"PhysicalAddressPinActive"` on adverse control)
-- **Adverse Control:** Deliberately drop one row or swap two IDs during test conversion (`FC-04`); attempt switch while holding `ScopedPhysicalPin` and require reasoned refusal (`FC-05`).
+- **Adverse Control:** Deliberately drop one row or swap two IDs during test conversion (`FC-04`); attempt switch while holding `ScopedPhysicalPinV1` and require reasoned refusal (`FC-05`).
 
 ### 2.4 `PTR-TX-01` — Transactional Pre-Publish Rollback & Post-Publish Lease Retention
-- **Scope / Layer:** Unit + System (`test/01_unit/compiler/data/ptr_migration_tx_v2_spec.spl` + Lane 6)
+- **Scope / Layer:** Unit + System (`test/01_unit/compiler/data/stable_attr_store_v2_spec.spl` + Lane 6)
 - **Production Action & Oracle:** Inject OOM and cancellation immediately before publication; verify unchanged root, epoch, and contents. After successful publish `E -> E+1`, write new value through live handle while pinned reader on epoch `E` reads old value; release lease and verify exact-once reclamation.
 - **Closed Evidence Schema (`ptr/tx/migration`):**
   - `/pre_publish_oom_epoch` (`"1"`)
@@ -104,7 +104,7 @@ Every schema below is **closed**: unexpected fallback fields, missing counters, 
 - **Adverse Control:** Force backend refusal or fallback route; explicit placement lane must reject or surface `fallback_used == "true"` with distinct `fallback_reason`.
 
 ### 2.6 `PTR-LOAD-01` — Cross-Process Artifact Reload & Fresh Local Authority
-- **Scope / Layer:** Integration + System (`test/02_integration/compiler/loader/ptr_artifact_reload_spec.spl` + Lane 6)
+- **Scope / Layer:** Unit + Integration + System (`test/01_unit/compiler/cache/data_policy_cache_identity_v2_spec.spl`, `test/02_integration/compiler/loader/ptr_artifact_reload_spec.spl` + Lane 6)
 - **Production Action & Oracle:** Persist snapshot/artifact in Process 1, reload in fresh Process 2, resolve durable `EntityKey`s into new owner, verify topology/values and fresh `minted_incarnation`; load new module code generation while an old revision remains leased.
 - **Closed Evidence Schema (`ptr/load/reload`):**
   - `/reloaded_topology_digest` (exact match with Process 1)
@@ -115,7 +115,7 @@ Every schema below is **closed**: unexpected fallback fields, missing counters, 
 - **Adverse Control:** Mutate schema/codec/ABI/target or truncate section; assert clean rejection before publication and preservation of active root.
 
 ### 2.7 `PTR-SPY-01` — Dynamic Spy Tag `260`, Exact Unsampled Counts & Reload Isolation
-- **Scope / Layer:** Integration + System (`test/02_integration/lib/trace/ptr_spy_dynamic_capture_spec.spl` + Lane 6)
+- **Scope / Layer:** Unit + System (`test/01_unit/lib/common/trace/data/pointer_observation_v1_spec.spl` + Lane 6)
 - **Production Action & Oracle:** Construct pool under `XrayDataProfilingModeV1.Session`; issue 3 reads while inactive, 2 while active, and 4 after stop (all 9 return fixed expected values); lossless unsampled reader verifies exact count `2` on optional tag `260` with matching `(site_id, session_generation, code_generation)`.
 - **Closed Evidence Schema (`ptr/spy/dynamic`):**
   - `/all_nine_reads_ok` (`"true"`)
@@ -129,7 +129,7 @@ Every schema below is **closed**: unexpected fallback fields, missing counters, 
 - **Adverse Control:** Restart session, reload module reusing numeric `site_id`, overflow bounded capture ring (`FC-08`), and verify zero synthetic field writes on backing transition.
 
 ### 2.8 `PTR-GUI-01` — GUI Scene Arena Side-Index & Stale Input Rejection
-- **Scope / Layer:** Integration + System (`test/02_integration/lib/nogc_sync_mut/ui/ptr_gui_scene_handle_spec.spl` + Lane 6)
+- **Scope / Layer:** Integration + System (`test/02_integration/compiler/data/consumer_pointer_hardening_spec.spl` + Lane 6)
 - **Production Action & Oracle:** Drive real input adapter to focus/activate nested control across scrolling animation and frame-boundary backing switch; assert target/focus ID, single callback, geometry/clip selectors, and `UiSceneColumnArenaV2.commit_copy_bytes == 0`.
 - **Closed Evidence Schema (`ptr/gui/scene`):**
   - `/focus_target_id` (exact expected widget ID)
@@ -140,8 +140,8 @@ Every schema below is **closed**: unexpected fallback fields, missing counters, 
 - **Adverse Control:** Delete and recycle widget while input event is queued (`FC-10`); stale event must never activate replacement widget. Pixel check restricted to named software renderer/viewport/font/scale.
 
 ### 2.9 `PTR-WEB-01` — Browser DOM Bridge Snapshot Attributes & Detached Wrapper Expiry
-- **Scope / Layer:** Integration + System (`test/02_integration/lib/gc_async_mut/browser/ptr_web_dom_handle_spec.spl` + Lane 6)
-- **Production Action & Oracle:** Mutate, detach, and reinsert DOM nodes across `JsDomBridge` with sparse optional attribute store on new snapshot; compare canonical DOM order, script reads/writes, event targets, and layout output against baseline.
+- **Scope / Layer:** Integration + System (`test/02_integration/compiler/data/consumer_pointer_hardening_spec.spl` + Lane 6)
+- **Production Action & Oracle:** Mutate, detach, and reinsert DOM nodes across `JsDomBridge` with atomic child-insert and sparse optional attribute store on new snapshot; compare canonical DOM order, script reads/writes, event targets, and layout output against baseline.
 - **Closed Evidence Schema (`ptr/web/dom`):**
   - `/canonical_dom_digest` (exact match with baseline)
   - `/document_order_preserved` (`"true"`)
@@ -151,8 +151,8 @@ Every schema below is **closed**: unexpected fallback fields, missing counters, 
 - **Adverse Control:** Navigate/close document while retaining JS wrapper; assert expired-wrapper behavior, unchanged old snapshot, and zero redirection to a recycled DOM node.
 
 ### 2.10 `PTR-FW-01` — Embedded NVMe Bounded Pool Cross-Pool Check & Zero Post-Init Allocs
-- **Scope / Layer:** Integration + System (`test/02_integration/examples/nvme_fw/ptr_nvme_pool_handle_spec.spl` + Lane 6)
-- **Production Action & Oracle:** Saturate 16-slot `TaskPool`, queue handle, retire and reuse slot, deliver stale completion; assert exact completion status/data, exact-once release, cross-pool rejection, and intact replacement task.
+- **Scope / Layer:** Unit + System (`test/01_unit/examples/nvme_fw_pool_hardened_spec.spl` + Lane 6)
+- **Production Action & Oracle:** Saturate 16-slot `TaskPool`, queue handle, retire and reuse slot, deliver stale completion; assert exact completion status/data, exact-once release, cross-pool rejection, `hil.spl` `pool.valid(h)` gate, and intact replacement task.
 - **Closed Evidence Schema (`ptr/fw/nvme_pool`):**
   - `/execution_env` (`"host-sim"` | `"qemu-rv32"` | `"board"`)
   - `/stale_completion_rejected` (`"true"`)
@@ -174,7 +174,7 @@ Every schema below is **closed**: unexpected fallback fields, missing counters, 
 - **Adverse Control:** Disable candidate path (`FC-09`); receipt must visibly change; missing/reordered samples or zero-sample provider marks lane `BLOCKED`, never PASS.
 
 ### 2.12 `PTR-MODEL-01` — Deterministic State-Machine Model Checking
-- **Scope / Layer:** Unit (`test/01_unit/compiler/data/ptr_state_machine_model_spec.spl`)
+- **Scope / Layer:** Integration (`test/02_integration/compiler/data/ptr_state_machine_oracle_spec.spl`)
 - **Production Action & Oracle:** Run deterministic command sequences covering all 12 state transitions (`alloc`, `alias`, `get`, `set`, `remove`, `reuse`, `grow`, `rehash`, `switch`, `snapshot`, `reset`, `restore`), checking every live value, stale outcome, presence bit, and snapshot after every command against an independent monotonic-ID map oracle.
 - **Closed Evidence Schema (`ptr/model/sm`):**
   - `/seed` (exact deterministic seed)
@@ -194,7 +194,7 @@ Every schema below is **closed**: unexpected fallback fields, missing counters, 
 - **Adverse Control:** Keep reader pinned past `max_retained_epochs` and assert time/memory-bounded refusal with zero leaks or double drops.
 
 ### 2.14 `PTR-CACHE-01` — Cache Partitioning V2, Capability Refusal & JIT Frame Safety
-- **Scope / Layer:** Integration (`test/02_integration/compiler/cache/ptr_cache_partition_v2_spec.spl`)
+- **Scope / Layer:** Unit + System (`test/01_unit/compiler/cache/data_policy_cache_identity_v2_spec.spl` + Lane 6)
 - **Production Action & Oracle:** In fresh processes, compile two callers against the same logical schema with different physical pointer plans; assert `semantic_digest` reuse, `physical_digest` miss, legacy V1 manifest compatibility, and live old JIT frame reading from its admitted generation.
 - **Closed Evidence Schema (`ptr/cache/v2`):**
   - `/semantic_digest_reused` (`"true"`)
@@ -203,11 +203,11 @@ Every schema below is **closed**: unexpected fallback fields, missing counters, 
   - `/legacy_v1_admitted` (`"true"`)
   - `/unknown_cap_rejected` (`"true"`)
   - `/old_jit_frame_isolated` (`"true"`)
-- **Adverse Control:** Inject unknown mandatory capability `"ptr.future_cap.v9"`, truncated manifest section, and replayed generation (`FC-07`).
+- **Adverse Control:** Inject unknown mandatory capability `"ptr.future_cap.v9"`, empty `snapshot_id`, `generation <= 0`, truncated manifest section, and replayed generation (`FC-07`).
 
 ### 2.15 `PTR-API-01` — Semantic Edge Cases, Map-Key Invariance & GC/no-GC Ownership
-- **Scope / Layer:** Unit (`test/01_unit/compiler/data/ptr_api_semantics_spec.spl`)
-- **Production Action & Oracle:** Verify scalar `0`/empty string vs. absent, explicit `None`, `Pending` required fields, nested updates, move-only drop counts, ordered-map iteration, and `StableHandleV1` inserted as a `Dict` key before and queried after a backing switch; test GC and no-GC payload owners separately.
+- **Scope / Layer:** Disjoint split — **Lane 1 (handle/arena):** `test/01_unit/lib/nogc_sync_mut/mem/gen_arena_hardened_spec.spl`, `test/01_unit/lib/common/structural/identity/stable_handle_v1_spec.spl`; **Lane 3 (store/switch):** `test/01_unit/compiler/data/stable_attr_store_v2_spec.spl`, `test/02_integration/compiler/data/ptr_state_machine_oracle_spec.spl`
+- **Production Action & Oracle:** **Lane 1:** zero-vs-absent, payload clearing on `free()`, epoch-invariant equality/hash. **Lane 3:** `StableHandleV1` inserted as a `Dict` key before and queried after a live backing switch, zero/empty vs. absent, zero synthetic setters, explicit `None`, `Pending` required fields, nested updates, move-only drop counts, ordered-map iteration, and GC vs. no-GC payload ownership.
 - **Closed Evidence Schema (`ptr/api/semantics`):**
   - `/zero_vs_absent_distinct` (`"true"`)
   - `/handle_map_key_post_switch_hit` (`"true"`)
@@ -216,7 +216,7 @@ Every schema below is **closed**: unexpected fallback fields, missing counters, 
 - **Adverse Control:** Verify `representation_epoch` mutation does NOT alter `stable_handle_hash_v1` or `stable_handle_equal_v1`.
 
 ### 2.16 `PTR-BUILD-01` — BuildRunner Per-Run Private Index & Stale Attempt Isolation
-- **Scope / Layer:** Integration (`test/02_integration/app/buildrunner/ptr_buildrunner_index_spec.spl`)
+- **Scope / Layer:** Integration + System (`test/02_integration/compiler/data/consumer_pointer_hardening_spec.spl` + Lane 6)
 - **Production Action & Oracle:** Execute multi-worker build graph under two owner-private index policies, restart from journal, and forcibly deliver a stale prior-attempt worker result; compare admission, terminal states, and reproducible output digests against hand-authored dependency/attempt oracle.
 - **Closed Evidence Schema (`ptr/build/runner`):**
   - `/output_digests_match_oracle` (`"true"`)
@@ -250,22 +250,19 @@ bin/simple test test/01_unit/compiler/data/representation_migration_spec.spl
 bin/simple test test/02_integration/compiler/data/ast_attr_apply_spec.spl
 bin/simple test test/01_unit/lib/nogc_sync_mut/trace/xray_data_profiling_v1_spec.spl
 
-# Lane 1–5 targeted unit, integration & perf suites (as lanes land)
-bin/simple test test/01_unit/lib/nogc_sync_mut/mem/checked_gen_arena_v1_spec.spl
-bin/simple test test/01_unit/compiler/data/ptr_api_semantics_spec.spl
-bin/simple test test/01_unit/compiler/data/ptr_policy_resolution_spec.spl
-bin/simple test test/02_integration/compiler/cache/ptr_cache_partition_v2_spec.spl
+# Lane 1–5 targeted unit, integration & perf suites (disjoint paths)
+bin/simple test test/01_unit/lib/nogc_sync_mut/mem/gen_arena_hardened_spec.spl
+bin/simple test test/01_unit/lib/common/structural/identity/stable_handle_v1_spec.spl
+bin/simple test test/01_unit/compiler/data/resolved_pointer_policy_spec.spl
+bin/simple test test/01_unit/compiler/cache/data_policy_cache_identity_v2_spec.spl
 bin/simple test test/02_integration/compiler/loader/ptr_artifact_reload_spec.spl
-bin/simple test test/02_integration/compiler/data/ptr_backing_switch_spec.spl
-bin/simple test test/01_unit/compiler/data/ptr_migration_tx_v2_spec.spl
-bin/simple test test/01_unit/compiler/data/ptr_state_machine_model_spec.spl
+bin/simple test test/01_unit/compiler/data/stable_attr_store_v2_spec.spl
+bin/simple test test/02_integration/compiler/data/ptr_state_machine_oracle_spec.spl
 bin/simple test test/02_integration/compiler/data/ptr_safepoint_race_spec.spl
-bin/simple test test/02_integration/lib/trace/ptr_spy_dynamic_capture_spec.spl
-bin/simple test test/02_integration/lib/nogc_sync_mut/ui/ptr_gui_scene_handle_spec.spl
-bin/simple test test/02_integration/lib/gc_async_mut/browser/ptr_web_dom_handle_spec.spl
-bin/simple test test/02_integration/examples/nvme_fw/ptr_nvme_pool_handle_spec.spl
-bin/simple test test/02_integration/app/buildrunner/ptr_buildrunner_index_spec.spl
+bin/simple test test/01_unit/lib/common/trace/data/pointer_observation_v1_spec.spl
 bin/simple test test/05_perf/compiler/data/ptr_adaptive_storage_perf_spec.spl
+bin/simple test test/01_unit/examples/nvme_fw_pool_hardened_spec.spl
+bin/simple test test/02_integration/compiler/data/consumer_pointer_hardening_spec.spl
 
 # Lane 6 canonical system acceptance suite
 bin/simple test test/03_system/compiler/data/adaptive_storage_stable_pointers_acceptance_spec.spl
@@ -296,5 +293,5 @@ find doc/06_spec -name '*_spec.spl' | wc -l   # MUST print 0
 | `PTR-MODEL-01` | `ptr/model/sm` | Lane 3 / Lane 6 | `Carbon-Store-Tx` | Minimized failing seed fixture | `PROPOSED` |
 | `PTR-RACE-01` | `ptr/race/safepoint` | Lane 3 / Lane 6 | `Carbon-Store-Tx` | Pinned reader cap refusal | `PROPOSED` |
 | `PTR-CACHE-01` | `ptr/cache/v2` | Lane 2 / Lane 6 | `Carbon-Policy-Cache` | `FC-07` | `PROPOSED` |
-| `PTR-API-01` | `ptr/api/semantics` | Lane 1 / Lane 3 | `Carbon-Identity-Safety` | Epoch-invariant key hash | `PROPOSED` |
+| `PTR-API-01` | `ptr/api/semantics` | Lane 1 (handle/arena) + Lane 3 (store/switch) | `Carbon-Identity-Safety` + `Carbon-Store-Tx` | Epoch-invariant key hash | `PROPOSED` |
 | `PTR-BUILD-01` | `ptr/build/runner` | Lane 5 / Lane 6 | `Carbon-Consumers-Acceptance` | `FC-10` (stale worker attempt) | `PROPOSED` |
