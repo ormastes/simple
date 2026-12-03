@@ -400,7 +400,10 @@ fn scoped_static_name(class: &str, method: &str, functions: &HashMap<String, Arc
 /// `Type__m(..)` does. `None` when no such function is registered.
 pub(crate) fn mangled_static_name(type_name: &str, method_name: &str, functions: &HashMap<String, Arc<FunctionDef>>) -> Option<String> {
     let plain = format!("{type_name}__{method_name}");
-    let mangled = if crate::interpreter::enum_name_is_shared(type_name) || crate::interpreter::class_name_is_shared(type_name) {
+    let mangled = if crate::interpreter::enum_name_is_shared(type_name)
+        || crate::interpreter::class_name_is_shared(type_name)
+        || crate::interpreter::is_shared_enum_static(&plain)
+    {
         scoped_static_name(type_name, method_name, functions).unwrap_or(plain)
     } else {
         plain
