@@ -7636,6 +7636,33 @@ The arc cell keeps 136 px off: dashes line up to within about a pixel but the la
 
 Page `<canvas>` Vulkan parity is NOT done here: a page canvas paints transparent and there is no script-to-frame bridge or Draw IR image resource channel (another lane owns it).
 
+## 2026-12-03 1x shape AA: filled rrect corners are Skia's flattened arc, not a distance ramp (`work/render-1x-shape-aa-20261203`)
+
+- **Start (1x, tol 8, cpu_simd vs Chrome 159 CPU, seed f43f68c218e):** css-layout 68 (`.badge` pill caps, r 16), animation 16, forms-media 10, overview 11, others 0.
+- **Cause (css-layout).** A FILLED rounded box is not the ring painter: `draw_ir_adv.spl` sends it to `eng.draw_rounded_rect`, whose corner is a one-pixel linear distance ramp (`r + 0.5 - dist`, the "shared rounded-rect corner coverage formula v1"). Chrome fills the rrect from conic quarters chopped to quads, so its corner is the exact area under a polyline. The ring arc chop of #13858 (thresholds 16.5/66/264) is a different code path (`_e2d_build_corner_arc_pts`) and is untouched: all 4x ring results stay byte-identical.
+- **Probe (Chrome 159 CPU, 10 black boxes r 2..40 at 1x and at 4x, scratch Node).** Area-model fit of the corner block against Chrome, px over tol 8 per corner: the ramp gives 19 (r 16), 31 (r 24), 55 (r 40); the polyline of Skia's quads with their natural leaf segment count gives 12 / 16..24 / 21 (2 quads), i.e. about half. r 2..3 fit 1 quad (Skia's rule: no chop up to r 4.1); r >= 5 fit 4 quads at both scales (4x r 12..160 fit 4 quads too), so `pow2 = max(Skia rule, 2)` for r > 4. Fits are flat across 2/3 chops for r 12..40; no rule explains the last 10..20 px per corner (see "Left").
+- **Fix.** `engine2d_rrect_fill_corner_table(r)` (`draw_ir_box_effects.spl`): r x r coverage from `_e2d_append_arc_conic` + `_e2d_mono_arc_cov_tl` (the disc marker's integrator). `engine2d_draw_ir_render_aa_rrect_fill` paints the straight spans as rects and the four corners with `_e2d_corner_table_blend`; `draw_ir_adv.spl` calls it for the uniform, unclipped, non-thick-border background in place of `draw_rounded_rect`. The framebuffer painter (`_fb_rounded_rect_corners_opacity_clip_in_place`, used for a BOX WITHOUT CHILDREN in the 1x lane) takes the same tables. The two lanes differ by content: an empty rounded `div` goes through the framebuffer painter, a box with a text child (the badge) through Draw IR. The spec pins both.
+- **Spec** `test/01_unit/browser_engine/rrect_fill_aa_1x_chrome159_spec.spl` (numbers captured from Chrome 159: r 16 corner of an 80x80 box, a 4x4 r 2 dot, the 12x12 cap of a 60x24 pill, the same pill with a text child). Misses over tol 8 base -> fixed: 19 -> 9, 12 -> 0, 14 -> 9, 14 -> 9 (limits 11 / 1 / 11 / 11); red on base 0/4, green 4/4. The pill max delta is not pinned (it rose 29 -> 39 at the tangent end pixels while the count fell).
+- **Results (px over tol 8 vs Chrome CPU).**
+
+  | page | 1x before | 1x after | 4x before | 4x after |
+  |---|---|---|---|---|
+  | overview | 11 | 11 | 651 | 651 (identical) |
+  | html | 0 | 0 | 933 | 933 (identical) |
+  | css-layout | 68 | 24 | 1591 | 1480 |
+  | css-paint | 0 | 0 | 614 | 614 (identical) |
+  | forms-media | 10 | 10 | 4112 | 4112 (identical) |
+  | animation | 16 | 16 (160 px changed, sum of deltas 70211 -> 70083) | 1337 | 1337 (674 px changed, sum 1505006 -> 1504556) |
+  | evidence | 0 | 0 | 61 | 61 (identical) |
+  | tab-bar | 0 | 0 | 1116 | 1116 (identical) |
+
+  Same Chrome frame per before/after pair (animation's Chrome frame drifts between captures: 639 / 775 / 1337 on the same Simple frame). Vulkan is byte-identical to cpu_simd on all 8 pages at 1x and at 4x. 4x improves only where a filled rrect is a corner (css-layout pills, animation).
+- **Left, classified (none guessed).**
+  - css-layout 24 = the four pill caps, 5..7 px each at the two tangent ends of the arc (Chrome has less coverage on the first pixel of the flat end, 15 vs 36 on the top row of an r 12 cap). Area under any quad/segment count fits to about 10 px per corner and no better; the rest is Skia AAA's per-edge fixed-point and quarter-row y snapping, i.e. its full AA model. Not guessed.
+  - animation 16 = three stacked 4x4 `ul` disc bullets (x 566..569, y 302/307/312), not a rounded box: Chrome's bullet is `dd 69 69 dd / 78 00 00 80` (left and right edge differ), Simple's measured 1x table `e4 6e 6e e4 / 6f 00 00 6f`; the 9-level gap over tol 8 is the disc's sub-pixel phase in `chrome_disc_spans`, the disc lane's table.
+  - forms-media 10 = check mark / `x` edge (a path stroke, `_FCC` shapes), overview 11 = cross-node kerning (PR #13903).
+- **Traps.** (1) `scripts/check/check-chrome-catalog-pixel-diff.shs` at 1x calls `simple_web_render_html_to_pixels_with_engine2d_backend`, at k > 1 `simple_web_layout_render_html_pixels_engine2d_at_device_scale`; both reach Draw IR for a box with children, so a one-lane edit looks inert on one of them. (2) A childless rounded `div` is painted by the framebuffer painter, so a fixture made of empty divs does not exercise the Draw IR hook. Always diff a catalog page (frames `cmp` base vs new) before claiming an effect. (3) `simple test` stdout hides `step(...)`: reproduce the numbers with `examples/06_io/ui/web_render_page_ppm.spl` and a Node differ.
+
 ## 2026-12-03 page canvas (`work/web-canvas-image-channel-20261203`)
 
 A `<canvas>` drawn by page script now paints through `simple_web_page_canvas_render_at_device_scale` (other render paths: see the split below). Design note: `doc/05_design/ui/web/page_canvas_image_channel.md`.
