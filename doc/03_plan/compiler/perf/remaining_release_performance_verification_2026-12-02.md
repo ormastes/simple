@@ -89,3 +89,19 @@ The release target is **at most 0.500 seconds** wall time to compile and link a 
 Start the monotonic timer immediately before launching the compiler directly. Stop it after successful compile and link to the new executable. Include compiler startup and linker execution. Run that exact executable separately and assert its expected stdout bytes and exit status. Retain raw per-run timings and flag every sample exceeding 500 ms. Report fully cold and unchanged-application cache-hit measurements separately. The target remains unverified pending an admitted run.
 
 **Windows cache-resume TODO.** Record actual dependency hits, misses and invalidations and paired cold-application timings on Windows after the resume change. Preserve the producer and dependency cache identities with the evidence. [Windows cache-resume PR #13900](https://github.com/ormastes/simple/pull/13900)
+## A11 CSR BFS checked reads
+
+The retained Linux x86-64 P1 LLVM object `83b6ad4bb6d3b470e1469c3521c9a928233fe5f56cd5f275550abe2ed631cc17` contains six `rt_array_get` and two `rt_array_set` call sites in `main.matched_csr_bfs`. Three inner reads each call `rt_array_len`, `__simple_intrinsic_bounds_check`, and `rt_array_get`. GNU linker wrappers counted calls between entry to and return from the original Simple BFS. Input preparation, oracle construction and vector validation ran outside the counters. All four complete distance vectors matched the C reference.
+
+| Vertices | Degree | Length calls | Bounds checks | Gets | Sets |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 4 | 12,251 | 11,374 | 10,499 | 875 |
+| 10,000 | 8 | 192,501 | 183,749 | 174,999 | 8,750 |
+| 100,000 | 4 | 1,225,001 | 1,137,499 | 1,049,999 | 87,500 |
+| 100,000 | 16 | 3,325,001 | 3,237,499 | 3,149,999 | 87,500 |
+
+Separate uninstrumented retained push-path measurements put Simple at 2.9093 ms versus C at 0.3134 ms for 10,000 vertices of degree 8, and 87.6077 ms versus 12.2942 ms for 100,000 of degree 16. These diagnostic measurements establish a target for investigation. The time attributable to bounds checks and the effect of a combined getter remain unmeasured.
+
+**Implementation TODO.** Prototype a provider operation returning the same runtime word as `rt_array_get` after validating a generic read. Preserve the source-level trap for a negative index or an index at or beyond the current length, including the diagnostic and exit status. Validate the receiver once and retain representation-specific decoding and boxing. Test empty arrays, endpoints, alias growth, receiver replacement, packed doubles, tagged words and invalid receivers. Typed byte reads preserve their negative-index and sentinel behavior. Typed raw-word accessors retain their current result contracts.
+
+Enable the operation only for a proven runtime array where MIR would emit `rt_array_len`, the generic bounds check and `rt_array_get`. Confirm the ABI in the selected C or PureCore runtime bundle and backend import path. Use the existing checked sequence for older bundles, unknown providers and unsupported backends. Validate dynamic negative and positive out-of-bounds cases in `compiler_checked_array_loop_spec.spl`. Before making a speed claim, inspect the newly compiled BFS object and rerun the four matched workloads against independent distance vectors, with counting and timing in separate processes.
