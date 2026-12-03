@@ -334,3 +334,59 @@ describe "GenArena<T> hardened PTR-LIFE-01":
         expect(_result_tag(arena.set_scoped(h, 10))).to_equal("err:generation_exhausted")
         expect(_result_tag(arena.free_scoped(h))).to_equal("err:generation_exhausted")
 
+    it "round-trips sentinel values (0, 3, empty text, 9e9, +-2^60) through Some/None Option ABI":
+        var int_arena = GenArena<i64>.new()
+        val h_zero = int_arena.alloc_scoped(0)
+        val h_three = int_arena.alloc_scoped(3)
+        val h_big = int_arena.alloc_scoped(9000000000)
+        val h_pos_2p60 = int_arena.alloc_scoped(1152921504606846976)
+        val h_neg_2p60 = int_arena.alloc_scoped(-1152921504606846976)
+
+        val raw_three = GenHandle(idx: h_three.idx, generation: h_three.generation)
+        val raw_pos = GenHandle(idx: h_pos_2p60.idx, generation: h_pos_2p60.generation)
+        val raw_neg = GenHandle(idx: h_neg_2p60.idx, generation: h_neg_2p60.generation)
+
+        expect(int_arena.get_scoped_readonly(h_zero) ?? -99).to_equal(0)
+        expect(int_arena.get_scoped_frozen(h_three) ?? -99).to_equal(3)
+        expect(int_arena.get(raw_three) ?? -99).to_equal(3)
+        expect(int_arena.get_readonly(raw_three) ?? -99).to_equal(3)
+        expect(int_arena.get_scoped_readonly(h_big) ?? -99).to_equal(9000000000)
+        expect(int_arena.get_scoped_readonly(h_pos_2p60) ?? 0).to_equal(1152921504606846976)
+        expect(int_arena.get(raw_pos) ?? 0).to_equal(1152921504606846976)
+        expect(int_arena.get_scoped_readonly(h_neg_2p60) ?? 0).to_equal(-1152921504606846976)
+        expect(int_arena.get_frozen(raw_neg) ?? 0).to_equal(-1152921504606846976)
+
+        # Update sentinel slot via set_scoped and verify.
+        expect(_result_tag(int_arena.set_scoped(h_three, 0))).to_equal("ok_true")
+        expect(int_arena.get_scoped_readonly(h_three) ?? -99).to_equal(0)
+
+        # Empty text must stay distinct from absent/None.
+        var txt_arena = GenArena<text>.new()
+        val h_empty = txt_arena.alloc_scoped("")
+        expect(txt_arena.get_scoped_readonly(h_empty) ?? "MISSING").to_equal("")
+        expect(txt_arena.get_scoped_frozen(h_empty) ?? "MISSING").to_equal("")
+        expect(_result_tag(txt_arena.free_scoped(h_empty))).to_equal("ok_true")
+        expect(txt_arena.get_scoped_readonly(h_empty)).to_be_nil()
+
+    it "rotates owner_id instead of overflowing incarnation at i64::MAX":
+        var arena = GenArena<i64>.new()
+        val old_owner = arena.owner_id
+        arena.incarnation = 9223372036854775807
+        val h_before = arena.alloc_scoped(88)
+        expect(h_before.owner_id).to_equal(old_owner)
+        expect(h_before.incarnation).to_equal(9223372036854775807)
+
+        arena.reset_incarnation()
+
+        expect(arena.owner_id).to_be_greater_than(old_owner)
+        expect(arena.incarnation).to_equal(1)
+        expect(arena.len()).to_equal(0)
+        expect(_status_tag(arena.check_scoped(h_before))).to_equal("wrong_owner")
+        expect(arena.get_scoped_readonly(h_before)).to_be_nil()
+
+        val h_after = arena.alloc_scoped(99)
+        expect(h_after.owner_id).to_equal(arena.owner_id)
+        expect(h_after.incarnation).to_equal(1)
+        expect(arena.get_scoped_readonly(h_after) ?? -1).to_equal(99)
+
+

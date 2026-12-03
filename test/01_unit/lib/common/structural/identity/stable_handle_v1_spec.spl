@@ -10,8 +10,10 @@
 # - ScopedPhysicalPinV1 blocking relocation while active until released
 
 use std.spec
-use std.common.structural.identity.stable_handle_v1.{
+use std.common.structural.identity.{
     STABLE_HANDLE_CONTRACT_V1,
+    STABLE_U32_MAX,
+    STABLE_U64_MAX,
     OwnerVersionTripletV1,
     ScopedPhysicalPinV1,
     SnapshotLeaseV1,
@@ -36,6 +38,9 @@ use std.common.structural.identity.stable_handle_v1.{
     stable_handle_status_name_v1,
     stable_handle_v1,
     stable_handle_validate_v1,
+    version_triplet_can_advance_epoch_v1,
+    version_triplet_can_advance_incarnation_v1,
+    version_triplet_can_advance_slot_gen_v1,
     version_triplet_equal_v1,
     version_triplet_on_backing_switch_v1,
     version_triplet_on_owner_reset_v1,
@@ -195,3 +200,64 @@ describe "StableHandleV1 contract (PTR-LIFE-01 / PTR-API-01)":
         expect(released.active).to_equal(false)
         expect(physical_pin_blocks_relocation_v1(released)).to_equal(false)
         expect(stable_handle_status_name_v1(physical_pin_check_relocation_v1(released, 77))).to_equal("valid")
+
+    it "handles high-bit unsigned version transitions (2^31 and 2^63) and saturates at MAX without wraparound":
+        # High-bit u64 boundary: 0x7FFFFFFFFFFFFFFF -> 0x8000000000000000
+        val i64_max_u64 = 9223372036854775807 as u64
+        val high_bit_u64 = (-9223372036854775807 - 1) as u64
+        val v_i64max = owner_version_triplet_v1(i64_max_u64, 2147483647, 2147483647)
+
+        expect(version_triplet_can_advance_incarnation_v1(v_i64max)).to_equal(true)
+        expect(version_triplet_can_advance_slot_gen_v1(v_i64max)).to_equal(true)
+        expect(version_triplet_can_advance_epoch_v1(v_i64max)).to_equal(true)
+
+        val v_inc_hi = version_triplet_on_owner_reset_v1(v_i64max)
+        expect(v_inc_hi.owner_incarnation).to_equal(high_bit_u64)
+        expect(is_owner_reset_transition_v1(v_i64max, v_inc_hi)).to_equal(true)
+
+        val v_gen_hi = version_triplet_on_slot_reuse_v1(v_i64max)
+        expect(v_gen_hi.slot_generation).to_equal(2147483648)
+        expect(is_slot_reuse_transition_v1(v_i64max, v_gen_hi)).to_equal(true)
+
+        val v_ep_hi = version_triplet_on_backing_switch_v1(v_i64max)
+        expect(v_ep_hi.representation_epoch).to_equal(2147483648)
+        expect(is_pure_representation_switch_v1(v_i64max, v_ep_hi)).to_equal(true)
+
+        # Max-bound saturation: never wraps to 0, can_advance == false, transition == false
+        val v_max = owner_version_triplet_v1(STABLE_U64_MAX, STABLE_U32_MAX, STABLE_U32_MAX)
+        expect(version_triplet_can_advance_incarnation_v1(v_max)).to_equal(false)
+        expect(version_triplet_can_advance_slot_gen_v1(v_max)).to_equal(false)
+        expect(version_triplet_can_advance_epoch_v1(v_max)).to_equal(false)
+
+        val v_max_reset = version_triplet_on_owner_reset_v1(v_max)
+        expect(v_max_reset.owner_incarnation).to_equal(STABLE_U64_MAX)
+        expect(is_owner_reset_transition_v1(v_max, v_max_reset)).to_equal(false)
+
+        val v_max_reuse = version_triplet_on_slot_reuse_v1(v_max)
+        expect(v_max_reuse.slot_generation).to_equal(STABLE_U32_MAX)
+        expect(is_slot_reuse_transition_v1(v_max, v_max_reuse)).to_equal(false)
+
+        val v_max_switch = version_triplet_on_backing_switch_v1(v_max)
+        expect(v_max_switch.representation_epoch).to_equal(STABLE_U32_MAX)
+        expect(is_pure_representation_switch_v1(v_max, v_max_switch)).to_equal(false)
+
+    it "rejects zero stored_generation as GenerationExhausted and zero handle generation as StaleGeneration":
+        val h_gen0 = stable_handle_v1(100, 1, 0, 0)
+        val h_gen1 = stable_handle_v1(100, 1, 0, 1)
+
+        # stored_generation == 0 -> GenerationExhausted even if handle also has gen 0 or slot_live is true
+        expect(stable_handle_status_name_v1(
+            stable_handle_validate_v1(h_gen0, 100, 1, 8, true, 0, false)
+        )).to_equal("generation_exhausted")
+        expect(stable_handle_status_name_v1(
+            stable_handle_validate_v1(h_gen1, 100, 1, 8, true, 0, false)
+        )).to_equal("generation_exhausted")
+
+        # h.slot_generation == 0 when stored_generation > 0 -> StaleGeneration
+        expect(stable_handle_status_name_v1(
+            stable_handle_validate_v1(h_gen0, 100, 1, 8, true, 1, false)
+        )).to_equal("stale_generation")
+        expect(stable_handle_status_name_v1(
+            stable_handle_validate_v1(h_gen0, 100, 1, 8, false, 1, false)
+        )).to_equal("stale_generation")
+

@@ -31,14 +31,21 @@
 use std.io_runtime.{env_get}
 
 val GEN_ARENA_DEFAULT_MAX_GENERATION: i64 = 2147483647
+val GEN_ARENA_MAX_I64: i64 = 9223372036854775807
 
 var _GEN_ARENA_CHECK_READ: bool = false
 var _GEN_ARENA_CHECK: bool = false
-var _GEN_ARENA_NEXT_OWNER_ID: i64 = 1
+var _GEN_ARENA_NEXT_OWNER_ID_SLOT: [i64] = [1]
 
 fn _alloc_gen_arena_owner_id() -> i64:
-    val id = _GEN_ARENA_NEXT_OWNER_ID
-    _GEN_ARENA_NEXT_OWNER_ID = _GEN_ARENA_NEXT_OWNER_ID + 1
+    if _GEN_ARENA_NEXT_OWNER_ID_SLOT == nil or _GEN_ARENA_NEXT_OWNER_ID_SLOT.len() == 0:
+        _GEN_ARENA_NEXT_OWNER_ID_SLOT = [1]
+    var id = _GEN_ARENA_NEXT_OWNER_ID_SLOT[0]
+    if id <= 0 or id >= GEN_ARENA_MAX_I64:
+        id = 1
+        _GEN_ARENA_NEXT_OWNER_ID_SLOT[0] = 2
+    else:
+        _GEN_ARENA_NEXT_OWNER_ID_SLOT[0] = id + 1
     id
 
 fn _gen_arena_check_enabled() -> bool:
@@ -164,7 +171,9 @@ impl GenArena<T>:
         arena state or diagnostic counters."""
         match self.check_handle(h):
             case GenHandleStatus.Valid:
-                self.slots[h.idx]
+                match self.slots[h.idx]:
+                    case Some(v): Some(v)
+                    case None: None
             case _:
                 None
 
@@ -188,7 +197,9 @@ impl GenArena<T>:
         arena state or diagnostic counters."""
         match self.check_scoped(h):
             case GenHandleStatus.Valid:
-                self.slots[h.idx]
+                match self.slots[h.idx]:
+                    case Some(v): Some(v)
+                    case None: None
             case _:
                 None
 
@@ -203,14 +214,14 @@ impl GenArena<T>:
             val idx = self.free_list[self.free_list.len() - 1]
             self.free_list.pop()
             if idx >= 0 and idx < self.slots.len() and not self.retired_slots[idx] and self.gens[idx] > 0:
-                self.slots[idx] = value
+                self.slots[idx] = Some(value)
                 self.live[idx] = true
                 self.live_count = self.live_count + 1
                 if self.live_count > self.peak_count:
                     self.peak_count = self.live_count
                 return GenHandle(idx: idx, generation: self.gens[idx])
         val idx = self.slots.len()
-        self.slots.push(value)
+        self.slots.push(Some(value))
         self.gens.push(1)
         self.live.push(true)
         self.retired_slots.push(false)
@@ -240,7 +251,9 @@ impl GenArena<T>:
             self.stale_count = self.stale_count + 1
             _report_stale(h.idx, stored_gen, h.generation)
             return None
-        self.slots[h.idx]
+        match self.slots[h.idx]:
+            case Some(v): Some(v)
+            case None: None
 
     me set(h: GenHandle, value: T) -> bool:
         """Overwrite the value for h. Returns false if the handle is
@@ -252,7 +265,7 @@ impl GenArena<T>:
             self.stale_count = self.stale_count + 1
             _report_stale(h.idx, stored_gen, h.generation)
             return false
-        self.slots[h.idx] = value
+        self.slots[h.idx] = Some(value)
         true
 
     me set_scoped(h: ScopedGenHandle, value: T) -> Result<bool, GenHandleStatus>:
@@ -262,7 +275,7 @@ impl GenArena<T>:
         val status = self.check_scoped(h)
         match status:
             case GenHandleStatus.Valid:
-                self.slots[h.idx] = value
+                self.slots[h.idx] = Some(value)
                 Ok(true)
             case GenHandleStatus.WrongOwner:
                 self.wrong_owner_count = self.wrong_owner_count + 1
@@ -349,7 +362,11 @@ impl GenArena<T>:
                     self.free_list.push(i)
             i = i + 1
         self.live_count = 0
-        self.incarnation = self.incarnation + 1
+        if self.incarnation <= 0 or self.incarnation >= GEN_ARENA_MAX_I64:
+            self.owner_id = _alloc_gen_arena_owner_id()
+            self.incarnation = 1
+        else:
+            self.incarnation = self.incarnation + 1
 
     fn len() -> i64:
         """Number of live (allocated, not-yet-freed) slots."""

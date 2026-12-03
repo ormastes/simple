@@ -24,9 +24,53 @@
 
 val STABLE_HANDLE_CONTRACT_V1: i64 = 1
 
+# Exact unsigned upper bounds for version axes (prevent wraparound to 0).
+val STABLE_U32_MAX: u32 = 4294967295
+val STABLE_U64_MAX: u64 = (-1) as u64
+
 # FNV-1a 64-bit parameters (0xcbf29ce484222325 as signed i64, 0x100000001b3).
 val _STABLE_FNV1A_OFFSET_BASIS: i64 = -3750763034362895579
 val _STABLE_FNV1A_PRIME: i64 = 1099511628211
+
+# ----------------------------------------------------------------------------
+# Unsigned comparison & saturating-increment helpers
+#
+# Mirrors placement_contracts.spl `place_u64_lt`: works identically whether
+# the runtime carries u64/u32 in signed i64 bit patterns (interpreter) or
+# native unsigned registers (LLVM/Cranelift), without sign-bit inversion or
+# signed overflow at 2^31 / 2^63 / MAX.
+# ----------------------------------------------------------------------------
+
+fn _u32_to_nonneg_i64(v: u32) -> i64:
+    (v as i64) & 0xFFFFFFFF
+
+fn _u32_gt(a: u32, b: u32) -> bool:
+    _u32_to_nonneg_i64(a) > _u32_to_nonneg_i64(b)
+
+fn _u32_saturating_inc(v: u32) -> u32:
+    val n = _u32_to_nonneg_i64(v)
+    if n >= 4294967295:
+        return STABLE_U32_MAX
+    (n + 1) as u32
+
+fn _u64_lt(a: u64, b: u64) -> bool:
+    val ai = a as i64
+    val bi = b as i64
+    if (ai < 0) != (bi < 0):
+        return bi < 0
+    ai < bi
+
+fn _u64_gt(a: u64, b: u64) -> bool:
+    _u64_lt(b, a)
+
+fn _u64_saturating_inc(v: u64) -> u64:
+    val vi = v as i64
+    if vi == -1:
+        return STABLE_U64_MAX
+    if vi == 9223372036854775807:
+        # 0x7FFFFFFFFFFFFFFF + 1 == 0x8000000000000000 without signed overflow
+        return (-9223372036854775807 - 1) as u64
+    (vi + 1) as u64
 
 # ----------------------------------------------------------------------------
 # Status enum — distinct rejection codes for every lifetime/authority failure
@@ -203,26 +247,41 @@ fn version_triplet_equal_v1(a: OwnerVersionTripletV1, b: OwnerVersionTripletV1) 
         and a.slot_generation == b.slot_generation
         and a.representation_epoch == b.representation_epoch
 
+fn version_triplet_can_advance_epoch_v1(v: OwnerVersionTripletV1) -> bool:
+    """True when representation_epoch is strictly below u32::MAX."""
+    _u32_to_nonneg_i64(v.representation_epoch) < 4294967295
+
+fn version_triplet_can_advance_slot_gen_v1(v: OwnerVersionTripletV1) -> bool:
+    """True when slot_generation is strictly below u32::MAX."""
+    _u32_to_nonneg_i64(v.slot_generation) < 4294967295
+
+fn version_triplet_can_advance_incarnation_v1(v: OwnerVersionTripletV1) -> bool:
+    """True when owner_incarnation is strictly below u64::MAX."""
+    (v.owner_incarnation as i64) != -1
+
 fn version_triplet_on_backing_switch_v1(v: OwnerVersionTripletV1) -> OwnerVersionTripletV1:
-    """Physical conversion or rehash: bumps ONLY representation_epoch."""
+    """Physical conversion or rehash: bumps ONLY representation_epoch
+    (saturates at u32::MAX, never wraps to 0)."""
     OwnerVersionTripletV1(
         owner_incarnation: v.owner_incarnation,
         slot_generation: v.slot_generation,
-        representation_epoch: ((v.representation_epoch as i64) + 1) as u32
+        representation_epoch: _u32_saturating_inc(v.representation_epoch)
     )
 
 fn version_triplet_on_slot_reuse_v1(v: OwnerVersionTripletV1) -> OwnerVersionTripletV1:
-    """Slot recycle: bumps ONLY slot_generation."""
+    """Slot recycle: bumps ONLY slot_generation
+    (saturates at u32::MAX, never wraps to 0)."""
     OwnerVersionTripletV1(
         owner_incarnation: v.owner_incarnation,
-        slot_generation: ((v.slot_generation as i64) + 1) as u32,
+        slot_generation: _u32_saturating_inc(v.slot_generation),
         representation_epoch: v.representation_epoch
     )
 
 fn version_triplet_on_owner_reset_v1(v: OwnerVersionTripletV1) -> OwnerVersionTripletV1:
-    """Pool replacement/reset: bumps owner_incarnation."""
+    """Pool replacement/reset: bumps owner_incarnation
+    (saturates at u64::MAX, never wraps to 0)."""
     OwnerVersionTripletV1(
-        owner_incarnation: ((v.owner_incarnation as i64) + 1) as u64,
+        owner_incarnation: _u64_saturating_inc(v.owner_incarnation),
         slot_generation: v.slot_generation,
         representation_epoch: v.representation_epoch
     )
@@ -231,28 +290,29 @@ fn is_pure_representation_switch_v1(
     before: OwnerVersionTripletV1,
     after: OwnerVersionTripletV1
 ) -> bool:
-    """True when only representation_epoch advanced (live logical handles
-    retain their identity)."""
+    """True when only representation_epoch strictly advanced (live logical
+    handles retain their identity; returns false on saturation)."""
     after.owner_incarnation == before.owner_incarnation
         and after.slot_generation == before.slot_generation
-        and (after.representation_epoch as i64) > (before.representation_epoch as i64)
+        and _u32_gt(after.representation_epoch, before.representation_epoch)
 
 fn is_slot_reuse_transition_v1(
     before: OwnerVersionTripletV1,
     after: OwnerVersionTripletV1
 ) -> bool:
-    """True when only slot_generation advanced (old slot handle must fail
-    even if backing stayed identical)."""
+    """True when only slot_generation strictly advanced (old slot handle must
+    fail even if backing stayed identical; returns false on saturation)."""
     after.owner_incarnation == before.owner_incarnation
-        and (after.slot_generation as i64) > (before.slot_generation as i64)
+        and _u32_gt(after.slot_generation, before.slot_generation)
         and after.representation_epoch == before.representation_epoch
 
 fn is_owner_reset_transition_v1(
     before: OwnerVersionTripletV1,
     after: OwnerVersionTripletV1
 ) -> bool:
-    """True when owner_incarnation advanced (all prior handles retired)."""
-    (after.owner_incarnation as i64) > (before.owner_incarnation as i64)
+    """True when owner_incarnation strictly advanced using unsigned 64-bit
+    order (all prior handles retired; returns false on saturation)."""
+    _u64_gt(after.owner_incarnation, before.owner_incarnation)
 
 fn handle_survives_version_transition_v1(
     before: OwnerVersionTripletV1,
@@ -354,24 +414,31 @@ fn stable_handle_validate_v1(
     slot_retired: bool
 ) -> StableHandleStatusV1:
     """Pure validation predicate distinguishing wrong owner, retired owner,
-    out-of-range index, generation exhaustion, free slot, and stale generation."""
+    out-of-range index, generation exhaustion (including stored_generation == 0),
+    free slot, and stale generation (including h.slot_generation == 0)."""
     if h.owner_id != expected_owner_id:
         return StableHandleStatusV1.WrongOwner
     if h.owner_incarnation != expected_incarnation:
         return StableHandleStatusV1.RetiredOwner
-    val idx_i64 = h.slot_index as i64
-    val cap_i64 = slot_capacity as i64
-    if idx_i64 < 0 or idx_i64 >= cap_i64:
+    val idx_u = _u32_to_nonneg_i64(h.slot_index)
+    val cap_u = _u32_to_nonneg_i64(slot_capacity)
+    if (h.slot_index as i64) < 0 or idx_u >= cap_u:
         return StableHandleStatusV1.OutOfRange
+    val h_gen = _u32_to_nonneg_i64(h.slot_generation)
+    val s_gen = _u32_to_nonneg_i64(stored_generation)
+    if s_gen == 0:
+        return StableHandleStatusV1.GenerationExhausted
     if slot_retired:
-        if (h.slot_generation as i64) < (stored_generation as i64):
+        if h_gen < s_gen:
             return StableHandleStatusV1.StaleGeneration
         return StableHandleStatusV1.GenerationExhausted
+    if h_gen == 0:
+        return StableHandleStatusV1.StaleGeneration
     if not slot_live:
-        if h.slot_generation != stored_generation:
+        if h_gen != s_gen:
             return StableHandleStatusV1.StaleGeneration
         return StableHandleStatusV1.SlotFree
-    if h.slot_generation != stored_generation:
+    if h_gen != s_gen:
         return StableHandleStatusV1.StaleGeneration
     StableHandleStatusV1.Valid
 
@@ -402,3 +469,20 @@ fn stable_handle_status_name_v1(status: StableHandleStatusV1) -> text:
             "expired_lease"
         case StableHandleStatusV1.PinnedBlocked:
             "pinned_blocked"
+
+export STABLE_HANDLE_CONTRACT_V1, STABLE_U32_MAX, STABLE_U64_MAX
+export StableHandleStatusV1
+export StableHandleV1, OwnerVersionTripletV1, SnapshotLeaseV1, ScopedPhysicalPinV1
+export stable_handle_v1, owner_version_triplet_v1, snapshot_lease_v1, scoped_physical_pin_v1
+export stable_handle_equal_v1, stable_handle_hash_v1
+export version_triplet_equal_v1
+export version_triplet_can_advance_epoch_v1, version_triplet_can_advance_slot_gen_v1
+export version_triplet_can_advance_incarnation_v1
+export version_triplet_on_backing_switch_v1, version_triplet_on_slot_reuse_v1
+export version_triplet_on_owner_reset_v1
+export is_pure_representation_switch_v1, is_slot_reuse_transition_v1
+export is_owner_reset_transition_v1, handle_survives_version_transition_v1
+export snapshot_lease_release_v1, snapshot_lease_validate_v1, snapshot_lease_allows_handle_v1
+export physical_pin_blocks_relocation_v1, physical_pin_release_v1
+export physical_pin_check_relocation_v1
+export stable_handle_validate_v1, stable_handle_is_valid_v1, stable_handle_status_name_v1
