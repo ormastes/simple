@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 
 
-def check(provider, tools, static_host=None):
+def check(provider, tools, static_host=None, boxed_host=None):
     ir = Path(__file__).with_name("llvm-coff-section-parity.ll").resolve()
     dll = ctypes.CDLL(str(provider.resolve()))
     emit = dll.simple_llvm_coff_split_object
@@ -51,6 +51,13 @@ def check(provider, tools, static_host=None):
             if registered.read_bytes() != obj:
                 raise ValueError("Statically registered provider produced different COFF")
         canonical = root / "canonical.obj"
+        link_objects = [emitted, canonical]
+        if boxed_host:
+            boxed = root / "boxed.obj"
+            subprocess.run([boxed_host.resolve(), ir, boxed], check=True)
+            if boxed.read_bytes() != obj:
+                raise ValueError("Native packed-array bridge produced different COFF")
+            link_objects.append(boxed)
         subprocess.run([tools / "clang.exe", "-c", "-x", "ir", "-ffunction-sections",
                         "-fdata-sections", "-O0", "--target=" + triple.decode(),
                         "-march=x86-64", "-o", canonical, ir], check=True)
@@ -66,7 +73,7 @@ def check(provider, tools, static_host=None):
                        ".gfids$y", "__guard_dispatch_icall_fptr"):
             if marker not in info:
                 raise ValueError("Missing COFF evidence: " + marker)
-        for artifact in (emitted, canonical):
+        for artifact in link_objects:
             image = artifact.with_suffix(".exe")
             subprocess.run([tools / "lld-link.exe", "/subsystem:console", "/defaultlib:libcmt",
                             "/defaultlib:oldnames", "/guard:cf", "/opt:ref",
@@ -80,6 +87,8 @@ def check(provider, tools, static_host=None):
     print("LLVM split COFF parity passed")
     if static_host:
         print("Statically registered LLVM provider passed")
+    if boxed_host:
+        print("Native packed-array LLVM bridge passed")
 
 
 if __name__ == "__main__":
@@ -87,5 +96,6 @@ if __name__ == "__main__":
     cli.add_argument("provider", type=Path)
     cli.add_argument("tools", type=Path)
     cli.add_argument("--static-host", type=Path)
+    cli.add_argument("--boxed-host", type=Path)
     args = cli.parse_args()
-    check(args.provider, args.tools, args.static_host)
+    check(args.provider, args.tools, args.static_host, args.boxed_host)

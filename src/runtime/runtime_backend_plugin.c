@@ -3,6 +3,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32) && defined(SIMPLE_STATIC_LLVM_COFF_V1) && SIMPLE_STATIC_LLVM_COFF_V1
+#include "../compiler/70.backend/backend_plugin/abi/simple_llvm_ir_object_v1.h"
+#endif
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -123,6 +126,42 @@ static const uint8_t *boxed_bytes(int64_t value, int64_t *len) {
     if (*len < 0) return NULL;
     return (const uint8_t *)(uintptr_t)
         rt_array_data_ptr((SplArray *)(uintptr_t)value);
+}
+
+/* Packed [u8] interface used by the native compiler. Success is a complete
+ * COFF object. A one-byte result is a status, never a truncated object. */
+int64_t spl_static_llvm_coff_baseline_object_v1(int64_t ir_value) {
+    uint8_t status = 4; /* This compiler did not link the optional provider. */
+#if defined(_WIN32) && defined(SIMPLE_STATIC_LLVM_COFF_V1) && SIMPLE_STATIC_LLVM_COFF_V1
+    int64_t length = 0;
+    const uint8_t *ir = boxed_bytes(ir_value, &length);
+    const simple_llvm_ir_object_provider_v1 *p = simple_static_llvm_coff_provider_v1();
+    if (p && p->version == 1 && p->size == sizeof(*p) && p->emit && p->release) {
+        const simple_llvm_ir_object_request_v1 request = {
+            1, sizeof(request), "x86_64-pc-windows-msvc", "x86-64", "", "",
+            0, 0, 0, 0,
+            SIMPLE_LLVM_IR_FUNCTION_SECTIONS | SIMPLE_LLVM_IR_DATA_SECTIONS |
+            SIMPLE_LLVM_IR_ADDRSIG | SIMPLE_LLVM_IR_INIT_ARRAY |
+            SIMPLE_LLVM_IR_CFG_FROM_MODULE | SIMPLE_LLVM_IR_UNWIND_FROM_MODULE
+        };
+        void *object = NULL;
+        size_t object_size = 0;
+        int code = p->emit(&request, (const char *)ir, length > 0 ? (size_t)length : 0,
+                           &object, &object_size);
+        if (code == SIMPLE_LLVM_IR_OBJECT_OK && object && object_size >= 20 &&
+            object_size <= INT64_MAX) {
+            int64_t result = rt_bytes_from_raw((int64_t)(uintptr_t)object, (int64_t)object_size);
+            p->release(object);
+            return result;
+        }
+        if (object) p->release(object);
+        status = code == SIMPLE_LLVM_IR_OBJECT_OK ? SIMPLE_LLVM_IR_OBJECT_EMISSION_FAILED :
+            (uint8_t)code;
+    }
+#else
+    (void)ir_value;
+#endif
+    return rt_bytes_from_raw((int64_t)(uintptr_t)&status, 1);
 }
 
 static int64_t bridge_envelope(int32_t status, uint32_t kind,
