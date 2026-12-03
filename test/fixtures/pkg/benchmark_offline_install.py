@@ -40,7 +40,7 @@ def distribution(samples):
 
 
 def process_work_distribution(samples, unit):
-    if unit not in ("ns", "bytes", "operations"):
+    if unit not in ("ns", "bytes", "operations", "members"):
         raise ValueError("unknown process observation unit")
     if any(type(value) is not int for value in samples):
         raise ValueError("process counters require exact integer observations")
@@ -496,9 +496,9 @@ def main():
         assert len(cold_apply_work) == args.trials and len(warm_apply_work) == args.trials
         report["native_apply_work_observations"] = {
             "scope": "successful apply-boundary completions; no physical I/O or decoder counts",
-            "fresh_store": {key: process_work_distribution([row[key] for row in cold_apply_work], "operations")
+            "fresh_store": {key: process_work_distribution([row[key] for row in cold_apply_work], "members" if key == "staged_members" else "operations")
                             for key in cold_apply_work[0]},
-            "already_active": {key: process_work_distribution([row[key] for row in warm_apply_work], "operations")
+            "already_active": {key: process_work_distribution([row[key] for row in warm_apply_work], "members" if key == "staged_members" else "operations")
                                for key in warm_apply_work[0]}}
     report_path = root / "benchmark.sdn"
     report_path.write_text(fixture.sdn(report) + "\n", encoding="utf-8")
