@@ -1008,6 +1008,73 @@ again on it in all three modes; the sweep and GPU runs were not repeated.
   `expr_children` being an exhaustive `match` (no wildcard arm). 28 pins;
   `mir::` 932 pass plus the 1 pre-existing parse failure.
 
+## Pure-Simple twin, slice 1 (2026-12-03, todo 611): literal-bound locals on the Cranelift JIT lane
+
+Before this slice the self-hosted compiler had no release for class or struct
+instances on its JIT lane. `mir_array_move.spl` still carries the TODO for the
+seed's block-end release (`block_release_locals` / `ReleaseScan`), and there is
+no twin of `object_borrow.rs`. The only frees were the returned-struct pass
+(`returned_struct_free_v1.spl`), enabled for AOT LLVM alone.
+
+On the driver's JIT path (`jit_compile_and_run` -> `k1_jit_lane_run_modules_v1`
+-> `cranelift_jit_run_main`) a struct or class literal is an
+`Aggregate(Struct)`, and `cranelift_codegen_adapter.spl` builds it with
+`rt_alloc` and tags it with bit 0. So the instance is a heap block there. The
+"stack slots" note in `driver_mir_target.spl` describes `CodegenPipeline`, which
+only the HIR entry points (`hir_jit_fn`, `hir_aot_fn`) use.
+
+What the slice does, mirroring the seed's first fix (section "Fix"):
+- `MirLowering.free_literal_object_locals` (default off). The driver sets it
+  through `driver_mir_frees_literal_object_locals`: JIT mode and the installed
+  JIT lane is `cranelift`.
+- `compute_struct_return_releases_v1` admits a `Let` whose initialiser is a
+  struct literal or a direct constructor call of a struct or class symbol,
+  when `rsf_escape_scan_v1` finds every other mention to be a field chain and
+  every mention follows the `Let` in its declaring block.
+- At lowering the binding is registered only when it holds the dest of the
+  `Aggregate(Struct)` that `lower_struct_construct_core` just emitted
+  (`last_literal_object_local`).
+- The release is the existing guarded outer `rt_free`, on block fall-through
+  and on `return`. `break` and `continue` skip it (a leak, not a double free).
+- The adapter declares `rt_free` as `(i64) -> ()`. With the default
+  `i64 -> i64` shape the provider refused it
+  (`E-JIT-RUNTIME-EXTERN-UNBOUND: rt_free`), which the executable spec caught.
+
+Evidence. Every run is the pure-Simple compiler source executed by the seed
+`bin/local/simple` (54,272,768 bytes, 2026-12-03 09:04:52, sha256 prefix
+`ea197a5440096eb5`, seed-rev `0ddecf0d`), under `MemoryMax=12G`. No full-CLI
+self-hosted binary is deployed on this host, so there is no run by one.
+
+- MIR shape, `test/01_unit/compiler/50.mir/literal_object_local_release_spec.spl`:
+  red 3 of 7 (the four release cases read `expected 0 to equal 1`), green
+  14 of 14 after the escape cases were split one per shape.
+- Executed code, `test/01_unit/compiler/backend/k1_jit_literal_object_release_exec_spec.spl`:
+  the module is lowered with the release on and run natively by the Cranelift
+  JIT lane. `main` returns a checksum over 200,000 churned `Pt` and `Sv`
+  instances plus three instances that stay alive. Red: the `rt_free` refusal
+  above. Green: 2 of 2, checksum `40000600186`.
+- Memory safety: the same spec passes with `SIMPLE_MEM_HARDEN=1`, with
+  `SIMPLE_ARRAY_FREE_QUARANTINE=1`, and with both at 1,000,000 iterations
+  (exit 0, no HIT line, checksum equal).
+- RSS at 4,000,000 iterations (8,000,000 instances), alternated order:
+
+  | lowering | max RSS | wall |
+  |---|---|---|
+  | release on | 1,510,628 KB and 1,515,600 KB | 84.7 s and 98.9 s |
+  | release off (`LIT_RELEASE_OFF=1`) | 2,085,296 KB and 2,093,904 KB | 95.0 s and 95.2 s |
+  | release on, 200,000 iterations | 1,515,768 KB | 87.1 s |
+
+  The off runs grow by about 576 MB, 72 bytes per instance, the figure in
+  "Symptom". The on runs match the 200,000-iteration run. Wall time is
+  dominated by the seed interpreting the compiler and shows no regression.
+- `returned_struct_free_spec.spl` 11 of 11 and
+  `returned_struct_nested_free_spec.spl` 9 of 9, unchanged.
+
+Not ported: Fix 2 to Fix 6 (borrowing receivers and arguments, factory
+results, unbound temporaries, heap field values, factory-built lent
+instances), and the array block-end release S1 to S3. An instance used as a
+method receiver or call argument is still kept on the self-hosted lane.
+
 ## Not covered (still leaks)
 
 These shapes still leak (todo 611, narrowed 2026-12-03):
