@@ -29,13 +29,14 @@ use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.release.archived_candidate_preflight.{ArchivedCandidateIdentity, ArchivedCandidateAcquisition, preflight_archived_windows_candidate}
 use app.release.policy.{ReleaseSession, CandidateManifest, ReleaseAdmission, candidate_identity}
 use app.release.session_authority.{register_release_session}
+use app.release.main.{run_release}
 use app.release.candidate_authority.{create_candidate_plan, load_candidate_status, record_candidate_admission}
 use app.release.support_policy.{parse_support_policy, required_support_json}
 use app.release.windows_local_artifacts.{windows_rc1_artifact_names, check_windows_rc1_local_artifacts}
 use app.release.windows_package_artifacts.{WINDOWS_RC1_PACKAGE_NAME, WINDOWS_RC1_SIDECAR_NAME, windows_rc1_package_artifact_names,
     WindowsRc1PromotionEvidence, plan_windows_rc1_packaged_artifact_promotion, verify_windows_rc1_staged_promotion,
     windows_rc1_staged_promotion_names, open_verified_windows_rc1_staged_artifact,
-    open_verified_windows_rc1_staged_batch, verify_windows_rc1_retained_batch}
+    open_verified_windows_rc1_staged_batch, verify_windows_rc1_retained_batch, check_windows_rc1_packaged_local_artifacts}
 
 fn run_checked(command: text, arguments: [text]) -> text:
     val (stdout, _stderr, code) = process_run_bounded(command, arguments, 60000, 262144)
@@ -254,6 +255,20 @@ describe "Windows RC1 physical artifacts and persisted authority":
             expect(retained_file_read_exact_at(owner, 0u64, original.len()).unwrap()).to_equal(original)
             expect(retained_file_identity_unchanged(owner).unwrap()).to_equal(true)
             expect(owner.close()).to_equal(true)
+        step("Run the read-only protected release command with distinct session and artifact targets")
+        val command = ["windows-local-check", "--root=" + root, "--session=" + session.session_id,
+            "--workspace=" + session.workspace_path, "--main-workspace=" + session.main_workspace_path,
+            "--branch=" + session.work_branch, "--target=" + session.target_ref, "--base-sha=" + session.base_sha,
+            "--target-sha=" + session.expected_target_sha, "--policy-sha256=" + session.policy_sha256,
+            "--version=" + candidate.version, "--attempt=" + candidate.attempt.to_text(),
+            "--state-digest=" + recorded.state_digest, "--artifact-dir=" + staging_dir, "--artifact-profile=canonical-spk-v1"]
+        val artifact_target = "--artifact-target=x86_64-pc-windows-msvc"
+        expect(run_release(command)).to_equal(1)
+        expect(run_release(command + [artifact_target, "--target=x86_64-pc-windows-msvc"])).to_equal(1)
+        expect(run_release(command + [artifact_target, artifact_target])).to_equal(1)
+        expect(run_release(command + [artifact_target])).to_equal(0)
+        expect(check_windows_rc1_packaged_local_artifacts(root, candidate.version, candidate.attempt, recorded.state_digest,
+            "x86_64-pc-windows-msvc", staging_dir).valid).to_equal(true)
         step("Retain the complete ordered inventory simultaneously and verify the exact bytes before handoff")
         var batch = open_verified_windows_rc1_staged_batch(root, candidate.version, candidate.attempt, recorded.state_digest,
             "x86_64-pc-windows-msvc", staging_dir, plan).unwrap()
@@ -278,6 +293,7 @@ describe "Windows RC1 physical artifacts and persisted authority":
             "x86_64-pc-windows-msvc", staging_dir, plan, "simple.exe").is_err()).to_equal(true)
         expect(open_verified_windows_rc1_staged_batch(root, candidate.version, candidate.attempt, recorded.state_digest,
             "x86_64-pc-windows-msvc", staging_dir, plan).is_err()).to_equal(true)
+        expect(run_release(command + [artifact_target])).to_equal(1)
         expect(file_read_under_root_bytes(artifacts, "simple.exe", 65536).unwrap()).to_equal(selected)
     it "rejects unadmitted and stale state, then validates exact physical files and rejects a missing file":
         val (root, artifacts, session, candidate) = fixture()

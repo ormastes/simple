@@ -10,6 +10,9 @@ use app.pkg.archive_stream_stage.{download_stage_registry_archive_v1, load_stage
 use app.pkg.registry_graph_activation.{PreparedRegistryGraphNode, activate_registry_graph, read_registry_graph_active_digest, registry_graph_is_active}
 use app.pkg.registry_graph_plan.{PackageRegistryGraphInstallPlan}
 use app.pkg.registry_install.{PackageRegistryInstallPlan}
+use app.pkg.registry_install_observation.{RegistryApplyWork, registry_apply_work_empty,
+    registry_apply_record_stage, registry_apply_record_leaf_activation, registry_apply_record_graph_preparation,
+    registry_apply_record_graph_activation, registry_apply_record_active_replay}
 use app.pkg.registry_offline.{require_registry_snapshot_directory, read_offline_registry_archive}
 use app.pkg.registry_policy.{PackageInstallPolicyContext, require_registry_install_policy}
 use app.pkg.registry_release_shard.{package_release_archive_endpoint}
@@ -29,17 +32,24 @@ pub enum RegistryPackageInstallResult:
 @allow(primitive_api)
 pub fn apply_registry_install_plan(plan: PackageRegistryInstallPlan,
         host: PackageArchiveHost, limits: PackageArchiveLimits, timeout_ms: i64) -> Result<RegistryPackageInstallResult, text>:
-    _apply_registry_install_plan(plan, host, limits, timeout_ms, None)
+    val observed = _apply_registry_install_plan_with_work(plan, host, limits, timeout_ms, None, false)?
+    Ok(observed.0)
 
 pub fn apply_offline_registry_install_plan(plan: PackageRegistryInstallPlan,
         host: PackageArchiveHost, limits: PackageArchiveLimits,
         snapshot_directory: text) -> Result<RegistryPackageInstallResult, text>:
-    val root = require_registry_snapshot_directory(snapshot_directory)?
-    _apply_registry_install_plan(plan, host, limits, 0, Some(root))
+    val observed = _apply_registry_install_plan_with_work(plan, host, limits, 0, Some(snapshot_directory), false)?
+    Ok(observed.0)
 
-fn _apply_registry_install_plan(plan: PackageRegistryInstallPlan,
+# CLI observation entry; the same provider validation and apply path is used
+# when counters are disabled. No member traversal is added for observation.
+fn _apply_registry_install_plan_with_work(plan: PackageRegistryInstallPlan,
         host: PackageArchiveHost, limits: PackageArchiveLimits, timeout_ms: i64,
-        snapshot_directory: text?) -> Result<RegistryPackageInstallResult, text>:
+        snapshot_directory: text?, observe: bool) -> Result<(RegistryPackageInstallResult, RegistryApplyWork?), text>:
+    val validated_directory: text? = match snapshot_directory:
+        case Some(directory): Some(require_registry_snapshot_directory(directory)?)
+        case None: None
+    var work = registry_apply_work_empty()
     _require_registry_apply_preflight(plan, host, time_now_unix_micros() / 1000000)?
     val policy = plan.policy_context.policy
     val parent = _registry_generation_parent(plan.selection, "registry-generations-v1")?
@@ -50,29 +60,54 @@ fn _apply_registry_install_plan(plan: PackageRegistryInstallPlan,
         if active_package_matches_plan(active, plan, time_now_unix_micros() / 1000000)?:
             require_current_registry_snapshot(policy.registry, policy.generation, policy.revision, policy.snapshot_sha256)?
             require_unchanged_package_pointer(parent, active.pointer_sha256)?
-            return Ok(RegistryPackageInstallResult.AlreadyActive(active))
+            if observe:
+                work = registry_apply_record_active_replay(work)
+            return Ok((RegistryPackageInstallResult.AlreadyActive(active), _registry_apply_reported_work(work, observe)))
         previous_digest = Some(active.pointer_sha256)
-    val stage = _stage_registry_install_selection(plan, host, limits, timeout_ms, snapshot_directory, parent)?
+    val stage = _stage_registry_install_selection(plan, host, limits, timeout_ms, validated_directory, parent)?
+    if observe:
+        work = registry_apply_record_stage(work, stage.members.len() as i64)
     val activated = activate_package_generation(stage, plan, parent, previous_digest)?
-    Ok(RegistryPackageInstallResult.Activated(activated))
+    if observe:
+        work = registry_apply_record_leaf_activation(work)
+    Ok((RegistryPackageInstallResult.Activated(activated), _registry_apply_reported_work(work, observe)))
 
 fn _apply_registry_graph_plan(plan: PackageRegistryGraphInstallPlan, host: PackageArchiveHost,
         limits: PackageArchiveLimits, timeout_ms: i64, snapshot_directory: text?) -> Result<text, text>:
+    val observed = _apply_registry_graph_plan_with_work(plan, host, limits, timeout_ms, snapshot_directory, false)?
+    Ok(observed.0)
+
+fn _apply_registry_graph_plan_with_work(plan: PackageRegistryGraphInstallPlan, host: PackageArchiveHost,
+        limits: PackageArchiveLimits, timeout_ms: i64, snapshot_directory: text?, observe: bool) -> Result<(text, RegistryApplyWork?), text>:
+    var work = registry_apply_work_empty()
     val parent = _registry_generation_parent(plan.root.selection, "registry-generations-v1")?
     val previous = read_registry_graph_active_digest(parent)?
     _require_registry_graph_preflight(plan, host)?
     if registry_graph_is_active(plan.graph, plan.root, parent)?:
         _require_registry_graph_preflight(plan, host)?
         require_unchanged_package_pointer(parent, previous ?? "")?
-        return Ok("already_active")
+        if observe:
+            work = registry_apply_record_active_replay(work)
+        return Ok(("already_active", _registry_apply_reported_work(work, observe)))
     var prepared: [PreparedRegistryGraphNode] = []
     for node in plan.nodes:
         val node_parent = _registry_generation_parent(node.selection, "registry-generations-v1")?
         val stage = _stage_registry_install_selection(node, host, limits, timeout_ms, snapshot_directory, node_parent)?
+        if observe:
+            work = registry_apply_record_stage(work, stage.members.len() as i64)
         val generation = prepare_package_generation(stage, node, time_now_unix_micros() / 1000000, node_parent)?
+        if observe:
+            work = registry_apply_record_graph_preparation(work)
         prepared.push(PreparedRegistryGraphNode(plan: node, prepared: generation, owned_parent: node_parent))
     activate_registry_graph(plan.graph, plan.root, prepared, parent, previous)?
-    Ok("activated")
+    if observe:
+        work = registry_apply_record_graph_activation(work)
+    Ok(("activated", _registry_apply_reported_work(work, observe)))
+
+fn _registry_apply_reported_work(work: RegistryApplyWork, observe: bool) -> RegistryApplyWork?:
+    if observe:
+        return Some(work)
+    None
 
 fn _require_registry_graph_preflight(plan: PackageRegistryGraphInstallPlan, host: PackageArchiveHost) -> Result<(), text>:
     val now = time_now_unix_micros() / 1000000

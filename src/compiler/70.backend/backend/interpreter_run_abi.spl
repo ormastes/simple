@@ -26,9 +26,11 @@ use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure, time_samp
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid_checked}
 use std.nogc_sync_mut.sffi.io.{file_size as sffi_io_file_size, file_delete as sffi_io_file_delete,
     file_copy as sffi_io_file_copy, file_move as sffi_io_file_move, file_hash_sha256 as sffi_io_file_hash_sha256,
+    file_lock as sffi_io_file_lock, file_unlock as sffi_io_file_unlock,
     dir_exists as sffi_io_dir_exists, dir_list_nullable as sffi_io_dir_list_nullable,
     dir_create as sffi_io_dir_create, dir_create_all as sffi_io_dir_create_all,
     dir_remove as sffi_io_dir_remove, dir_remove_all as sffi_io_dir_remove_all}
+use std.nogc_sync_mut.sffi.file_bytes.{file_write_bytes_tagged_native}
 use std.nogc_sync_mut.io_runtime.{rename_path as io_rename_path, thread_sleep as io_thread_sleep,
     time_now_monotonic_ms as io_time_now_monotonic_ms, shell_exec as io_shell_exec, hash_text as io_hash_text}
 use std.nogc_sync_mut.sffi.env.{env_cwd_nullable_raw}
@@ -70,6 +72,26 @@ fn _interp_zero_array_alloc(name: text, args: [Value], fill: Value) -> Result<Va
             items.push(fill)
             i = i + 1
     Ok(Value.Array(items))
+
+fn _interp_bytes_alloc_abi(name: text, args: [Value], zero_fill: bool, optional_return: bool) -> Result<Value, BackendError>:
+    """Allocate a byte buffer for rt_bytes_alloc, rt_byte_array_new, and rt_byte_array_new_len."""
+    if args.len() != 1:
+        return Err(BackendError.runtime_error(name + " takes one argument", None))
+    var count: i64 = 0
+    match args[0]:
+        case Value.Int(n): count = n
+        case _: return Err(BackendError.type_error(name + " length must be integer", None))
+    if count < 0:
+        if optional_return:
+            return Ok(backend_value_option_v1(None))
+        return Ok(Value.Nil)
+    val arr_val = if zero_fill:
+        _interp_zero_array_alloc(name, args, Value.Int(0))?
+    else:
+        Value.Array([])
+    if optional_return:
+        return Ok(backend_value_option_v1(Some(arr_val)))
+    Ok(arr_val)
 
 fn interpreter_math_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
     if args.len() == 1:
@@ -357,22 +379,27 @@ fn interpreter_bytes_value(s: text) -> Value:
     for b in s.bytes(): out.push(Value.Int(b))
     Value.Array(out)
 
-# The runtime consumes real byte arrays. Interpreted array elements must be
-# unboxed and checked before crossing the runtime boundary.
-fn interpreter_bytes_to_text_abi(args: [Value]) -> Result<Value, BackendError>:
-    if args.len() != 1:
-        return Err(BackendError.runtime_error("rt_bytes_to_text takes one argument", None))
+fn _interp_abi_bytes(v: Value) -> [u8]?:
+    """Extract a validated `[u8]` byte list from an interpreted `Value.Array`."""
     var bytes: [u8] = []
-    match args[0]:
+    match v:
         case Value.Array(items):
             for item in items:
                 match item:
                     case Value.Int(byte):
                         if byte < 0 or byte > 255:
-                            return Ok(Value.Nil)
+                            return None
                         bytes.push(byte as u8)
-                    case _: return Ok(Value.Nil)
-        case _: return Ok(Value.Nil)
+                    case _: return None
+        case _: return None
+    Some(bytes)
+
+# The runtime consumes real byte arrays. Interpreted array elements must be
+# unboxed and checked before crossing the runtime boundary.
+fn interpreter_bytes_to_text_abi(args: [Value]) -> Result<Value, BackendError>:
+    if args.len() != 1:
+        return Err(BackendError.runtime_error("rt_bytes_to_text takes one argument", None))
+    val bytes = _interp_abi_bytes(args[0]) ?? return Ok(Value.Nil)
     match bytes_to_text_checked(bytes):
         case Ok(converted): Ok(Value.String(converted))
         case Err(_): Ok(Value.Nil)
@@ -380,17 +407,7 @@ fn interpreter_bytes_to_text_abi(args: [Value]) -> Result<Value, BackendError>:
 fn interpreter_tls13_sha256_abi(args: [Value]) -> Result<Value, BackendError>:
     if args.len() != 1:
         return Err(BackendError.runtime_error("rt_tls13_sha256 takes one argument", None))
-    var bytes: [u8] = []
-    match args[0]:
-        case Value.Array(items):
-            for item in items:
-                match item:
-                    case Value.Int(byte):
-                        if byte < 0 or byte > 255:
-                            return Ok(Value.Array([]))
-                        bytes.push(byte as u8)
-                    case _: return Ok(Value.Array([]))
-        case _: return Ok(Value.Array([]))
+    val bytes = _interp_abi_bytes(args[0]) ?? return Ok(Value.Array([]))
     val digest = sha256_bytes(bytes)
     var out: [Value] = []
     for b in digest:
@@ -611,11 +628,11 @@ fn interpreter_fs_env_abi(name: text, args: [Value]) -> Result<Value, BackendErr
 # re-resolve the tool and rewrite the path, so they are not a pass-through).
 fn _io_rt_arity(name: text) -> i64:
     if name == "rt_time_now_monotonic_ms" or name == "rt_env_cwd": return 0
-    if name == "rt_file_size" or name == "rt_file_delete" or name == "rt_file_hash_sha256": return 1
+    if name == "rt_file_size" or name == "rt_file_delete" or name == "rt_file_hash_sha256" or name == "rt_file_unlock": return 1
     if name == "rt_dir_exists" or name == "rt_dir_list" or name == "rt_dir_create_all" or name == "rt_dir_remove_all": return 1
     if name == "rt_thread_sleep" or name == "rt_hash_text" or name == "rt_shell_exec": return 1
     if name == "rt_process_is_running" or name == "rt_process_kill": return 1
-    if name == "rt_file_copy" or name == "rt_file_move" or name == "rt_file_rename": return 2
+    if name == "rt_file_copy" or name == "rt_file_move" or name == "rt_file_rename" or name == "rt_file_lock" or name == "rt_file_write_bytes": return 2
     if name == "rt_dir_create" or name == "rt_dir_remove" or name == "rt_env_get_i64": return 2
     # A bare trailing `-1` here folds into the line above
     # (parser_bare_trailing_neg_literal_folds_prev_line_2026-07-27).
@@ -648,6 +665,9 @@ fn _io_rt_call(name: text, args: [Value]) -> Result<Value, BackendError>:
         return Ok(Value.Nil)
     if name == "rt_process_is_running": return Ok(Value.Bool(_process_is_running_raw(_io_rt_int(name, args, 0)?)))
     if name == "rt_process_kill": return Ok(Value.Bool(_process_kill_raw(_io_rt_int(name, args, 0)?)))
+    if name == "rt_file_unlock":
+        val unlocked = unsafe(capabilities: [ffi]): sffi_io_file_unlock(_io_rt_int(name, args, 0)?)
+        return Ok(Value.Bool(unlocked))
     val a = _io_rt_text(name, args, 0)?
     if name == "rt_file_size": return Ok(Value.Int(sffi_io_file_size(a)))
     if name == "rt_file_delete": return Ok(Value.Bool(sffi_io_file_delete(a)))
@@ -666,6 +686,12 @@ fn _io_rt_call(name: text, args: [Value]) -> Result<Value, BackendError>:
     if name == "rt_dir_create": return Ok(Value.Bool(sffi_io_dir_create(a, _io_rt_bool(name, args, 1)?)))
     if name == "rt_dir_remove": return Ok(Value.Bool(sffi_io_dir_remove(a, _io_rt_bool(name, args, 1)?)))
     if name == "rt_env_get_i64": return Ok(Value.Int(sffi_env_get_i64(a, _io_rt_int(name, args, 1)?)))
+    if name == "rt_file_lock":
+        val locked = unsafe(capabilities: [ffi]): sffi_io_file_lock(a, _io_rt_int(name, args, 1)?)
+        return Ok(Value.Int(locked))
+    if name == "rt_file_write_bytes":
+        val bytes = _interp_abi_bytes(args[1]) ?? return Err(BackendError.type_error(name + " argument 2 must be [u8]", None))
+        return Ok(Value.Bool(file_write_bytes_tagged_native(a, bytes)))
     val b = _io_rt_text(name, args, 1)?
     if name == "rt_file_copy": return Ok(Value.Bool(sffi_io_file_copy(a, b)))
     if name == "rt_file_move": return Ok(Value.Bool(sffi_io_file_move(a, b)))
@@ -748,6 +774,9 @@ fn interpreter_simd_vec_abi(name: text, args: [Value]) -> Result<Value, BackendE
     None
 
 fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], program_args: [text]) -> Result<Value, BackendError>?:
+    interpreter_run_abi_typed(name, owner, external, args, program_args, false)
+
+fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Value], program_args: [text], optional_return: bool) -> Result<Value, BackendError>?:
     if not external: return None
     if val fs_env_res = interpreter_fs_env_abi(name, args):
         return Some(fs_env_res)
@@ -765,6 +794,10 @@ fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], p
         return Some(_interp_zero_array_alloc(name, args, backend_value_float_v1(0.0)))
     if name == "rt_i64_array_alloc" or name == "rt_i32_array_alloc":
         return Some(_interp_zero_array_alloc(name, args, Value.Int(0)))
+    if name == "rt_bytes_alloc" or name == "rt_byte_array_new_len":
+        return Some(_interp_bytes_alloc_abi(name, args, true, optional_return))
+    if name == "rt_byte_array_new":
+        return Some(_interp_bytes_alloc_abi(name, args, false, optional_return))
     if name == "rt_simd_detect_profile":
         if args.len() != 0:
             return Some(Err(BackendError.runtime_error("rt_simd_detect_profile takes no arguments", None)))
@@ -907,10 +940,10 @@ fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], p
             return Some(Err(BackendError.runtime_error("rt_text_to_bytes takes one argument", None)))
         match args[0]:
             case Value.String(s): return Some(Ok(interpreter_bytes_value(s)))
-            case _: return Some(Ok(Value.Nil))
+            case _: return Some(Ok(Value.Array([])))
     if name == "rt_tls13_sha256":
         return Some(interpreter_tls13_sha256_abi(args))
-    if name == "rt_bytes_to_text" and (module_name == "lib.common.base_encoding.utilities" or module_name == "lib.common.text_bytes"):
+    if name == "rt_bytes_to_text":
         return Some(interpreter_bytes_to_text_abi(args))
     if module_name == "lib.nogc_sync_mut.io.file_ops":
         if name == "rt_file_read_regular_no_follow_bounded_bytes":
@@ -984,4 +1017,4 @@ fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], p
         collection_capture_note_lookup(site, target, first == 1)
     Some(Ok(Value.Int(if accepted: 1 else: 0)))
 
-export interpreter_run_abi
+export interpreter_run_abi, interpreter_run_abi_typed

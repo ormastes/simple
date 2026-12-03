@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 31 | 31 | 0 | 0 |
+| 33 | 33 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -602,6 +602,86 @@ expect(graph_version(graph, "@test/library79")).to_equal("1.0.0")
 
 ### compatible graph lock preferences
 
+#### backtracks from an oversized preferred closure without relaxing the graph limit
+
+- construct a preferred release requiring 127 distinct leaf nodes
+- solve the exact root using the preferred high version as a hint
+   - Expected: graph.nodes.len() equals `2`
+   - Expected: graph_version(graph, "@test/a") equals `1.0.0`
+   - Expected: graph.edges.len() equals `1`
+- remove the smaller candidate and require explicit node-limit refusal
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 24 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("construct a preferred release requiring 127 distinct leaf nodes")
+val root = graph_root([graph_dependency("@test/a", "*")])
+var dependencies: [PackageRegistryDependency] = []
+var leaves: [PackageReleaseSidecar] = []
+for index in 0..127:
+    val name = "@test/leaf{index}"
+    dependencies.push(graph_dependency(name, "1.0.0"))
+    leaves.push(graph_release(name, "1.0.0"))
+val large = graph_release("@test/a", "2.0.0", dependencies)
+val small = graph_release("@test/a", "1.0.0")
+var candidates = [small, large]
+for leaf in leaves:
+    candidates.push(leaf)
+step("solve the exact root using the preferred high version as a hint")
+val graph = graph_or_fail(solve_registry_package_graph(graph_root_selection(root), root,
+    candidates, graph_host(), [graph_root_selection(large)]))
+expect(graph.nodes.len()).to_equal(2)
+expect(graph_version(graph, "@test/a")).to_equal("1.0.0")
+expect(graph.edges.len()).to_equal(1)
+step("remove the smaller candidate and require explicit node-limit refusal")
+var only_large = [large]
+for leaf in leaves:
+    only_large.push(leaf)
+expect(graph_refusal(solve_graph_fixture(root, only_large))).to_contain("128-node limit")
+```
+
+</details>
+
+#### counts distinct required names at the exact 128-node boundary
+
+- construct a release with 126 distinct leaves and a repeated declaration
+- resolve within the exact node limit and deduplicate the repeated graph edge
+   - Expected: graph.nodes.len() equals `128`
+   - Expected: graph.edges.len() equals `127`
+   - Expected: graph_version(graph, "@test/leaf125") equals `1.0.0`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 15 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("construct a release with 126 distinct leaves and a repeated declaration")
+val root = graph_root([graph_dependency("@test/a", "*")])
+var dependencies: [PackageRegistryDependency] = []
+var candidates: [PackageReleaseSidecar] = []
+for index in 0..126:
+    val name = "@test/leaf{index}"
+    dependencies.push(graph_dependency(name, "1.0.0"))
+    candidates.push(graph_release(name, "1.0.0"))
+dependencies.push(graph_dependency("@test/leaf0", "1.0.0"))
+candidates.push(graph_release("@test/a", "1.0.0", dependencies))
+step("resolve within the exact node limit and deduplicate the repeated graph edge")
+val graph = graph_or_fail(solve_graph_fixture(root, candidates))
+expect(graph.nodes.len()).to_equal(128)
+expect(graph.edges.len()).to_equal(127)
+expect(graph_version(graph, "@test/leaf125")).to_equal("1.0.0")
+```
+
+</details>
+
 #### retains exact compatible locked nodes, independently of catalog arrival order
 
 - resolve the previous graph
@@ -862,8 +942,8 @@ expect(file_read_regular_no_follow_bounded_bytes(output, 1048576).unwrap()).to_e
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 31 |
-| Active scenarios | 31 |
+| Total scenarios | 33 |
+| Active scenarios | 33 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

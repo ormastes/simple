@@ -29,6 +29,11 @@ use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_
 
 # SFFI for reading files (object code + optimized IR)
 extern fn rt_file_read_bytes(path: text) -> [u8]?
+@unsafe(
+    reason: "runtime owns both packed arrays and copies the statically registered provider's object before release",
+    capabilities: [ffi],
+)
+extern fn spl_static_llvm_coff_baseline_object_v1(ir: [u8]) -> [u8]
 extern fn rt_env_get(key: text) -> text?  # nil when unset; callers here use `?? ""` because unset == empty is the intended semantics
 extern fn rt_secure_temp_dir(parent: text, prefix: text) -> text
 extern fn rt_file_publish_noreplace(staged_path: text, destination: text) -> i64
@@ -641,8 +646,10 @@ fn llvm_compile_ir_at_paths_v1(llvm_ir: text, config: LlvmTargetConfig, opt_leve
 
 fn llvm_object_stage_fail(
     stage_dir: text, diagnostic_path: text,
-    message: text, status: i64
+    message: text, status: i64, ir_on_failure: text = ""
 ) -> i64:
+    if ir_on_failure.byte_len() > 0:
+        llvm_write_ir_file_v1(stage_dir + "/module.ll", ir_on_failure)
     var final_message = message
     # Preserve the IR the diagnostic NAMES, unconditionally, beside the
     # caller-owned diagnostic file -- BEFORE the staging directory is removed
@@ -675,11 +682,20 @@ fn llvm_object_stage_fail(
     backend_aot_write_diagnostic(diagnostic_path, final_message)
     if status == 0: 1 else: status
 
+enum LlvmObjectPathProviderV1:
+    Toolchain
+    StaticCoffBaseline
+
 pub fn compile_ir_to_object_path(
     llvm_ir: text, config: LlvmTargetConfig, opt_level: OptimizationLevel,
-    obj_path: text, diagnostic_path: text, retain_target_arguments: bool = false
+    obj_path: text, diagnostic_path: text, retain_target_arguments: bool = false,
+    object_provider: LlvmObjectPathProviderV1 = LlvmObjectPathProviderV1.Toolchain
 ) -> i64:
-    """Compile directly into caller-owned storage and return scalar status."""
+    """Compile directly into caller-owned storage and return scalar status.
+
+    StaticCoffBaseline selects trusted compiler-generated IR in a composed
+    Windows x64 host. It requires a fresh destination and performs no cache lookup.
+    """
     if llvm_ir.byte_len() == 0:
         backend_aot_write_diagnostic(diagnostic_path, "Cannot compile empty LLVM IR")
         return 1
@@ -713,7 +729,29 @@ pub fn compile_ir_to_object_path(
     val ir_path = stage_dir + "/module.ll"
     val bitcode_path = stage_dir + "/module.bc"
     val staged_obj_path = stage_dir + "/module.o"
-    # clang compiles the IR by default; llc only when no clang resolves.
+    if object_provider == LlvmObjectPathProviderV1.StaticCoffBaseline:
+        # This route emits from memory into a fresh, uncached destination.
+        if (frozen_target_triple != "x86_64-pc-windows-msvc" or config.cpu != "x86-64"
+            or config.features.len() != 0 or config.abi.is_some() or opt_level != OptimizationLevel.None_):
+            return llvm_object_stage_fail(stage_dir, diagnostic_path,
+                "unsupported static LLVM COFF target or optimization", 1, llvm_ir)
+        if env_get("SIMPLE_BOOTSTRAP") == "1" or env_get("SIMPLE_LLVM_BITCODE_DEBUG") == "1":
+            return llvm_object_stage_fail(stage_dir, diagnostic_path,
+                "unsupported static LLVM COFF bootstrap or bitcode mode", 1, llvm_ir)
+        val ir_bytes = text_to_bytes(llvm_ir)
+        val object_bytes = unsafe(capabilities: [ffi]):
+            spl_static_llvm_coff_baseline_object_v1(ir_bytes)
+        if object_bytes.len() == 1 and object_bytes[0] == 4:
+            return llvm_object_stage_fail(stage_dir, diagnostic_path,
+                "static LLVM COFF provider is unavailable in this compiler", 1, llvm_ir)
+        if object_bytes.len() < 20 or object_bytes[0] != 0x64 or object_bytes[1] != 0x86:
+            return llvm_object_stage_fail(stage_dir, diagnostic_path,
+                "static LLVM COFF object emission failed", 1, llvm_ir)
+        if not file_write_bytes(staged_obj_path, object_bytes):
+            return llvm_object_stage_fail(stage_dir, diagnostic_path,
+                "static LLVM COFF staged object write failed", 1, llvm_ir)
+        return llvm_publish_staged_object_v1(stage_dir, staged_obj_path, obj_path,
+            diagnostic_path, false, llvm_ir)
     val (llc, clang, probe_diag) = _llvm_resolve_object_tools_v1()
     if llc == "" and clang == "":
         return llvm_object_stage_fail(
@@ -782,19 +820,23 @@ pub fn compile_ir_to_object_path(
         return llvm_object_stage_fail(stage_dir, diagnostic_path,
             "llc failed (exit {llc_code}):\n{llc_out}{llc_err}",
             1)
+    return llvm_publish_staged_object_v1(stage_dir, staged_obj_path, obj_path, diagnostic_path)
+
+fn llvm_publish_staged_object_v1(stage_dir: text, staged_obj_path: text, obj_path: text,
+    diagnostic_path: text, replace_existing: bool = true, ir_on_failure: text = "") -> i64:
     if (not file_exists(staged_obj_path)
         or not file_is_regular_no_follow(staged_obj_path)
         or file_size_raw(staged_obj_path) <= 0):
         return llvm_object_stage_fail(stage_dir, diagnostic_path,
-            "llc produced invalid private staged object", 1)
+            "llc produced invalid private staged object", 1, ir_on_failure)
     val produced_opt = rt_file_read_bytes(staged_obj_path)
     if produced_opt == nil:
         return llvm_object_stage_fail(stage_dir, diagnostic_path,
-            "cannot read private staged object", 1)
+            "cannot read private staged object", 1, ir_on_failure)
     val produced_bytes = produced_opt.unwrap()
     if produced_bytes.len() < 4:
         return llvm_object_stage_fail(stage_dir, diagnostic_path,
-            "llc produced object without recognized magic", 1)
+            "llc produced object without recognized magic", 1, ir_on_failure)
     val b0 = produced_bytes[0].to_i64()
     val b1 = produced_bytes[1].to_i64()
     val b2 = produced_bytes[2].to_i64()
@@ -810,7 +852,7 @@ pub fn compile_ir_to_object_path(
         (b0 == 0x64 and b1 == 0xAA))
     if not elf_magic and not macho_magic and not coff_magic:
         return llvm_object_stage_fail(stage_dir, diagnostic_path,
-            "llc produced object without recognized magic", 1)
+            "llc produced object without recognized magic", 1, ir_on_failure)
     # Clear a destination left behind by an EARLIER build in this cache scope.
     #
     # `obj_path` is `"{output_base}.{module}.o"` -- keyed by cache scope and
@@ -832,7 +874,7 @@ pub fn compile_ir_to_object_path(
     # The publish itself stays no-replace on purpose. Clearing first is not the
     # same as clobbering: a publisher that wins the window between these two
     # calls still makes this one fail closed rather than being overwritten.
-    if file_exists(obj_path):
+    if replace_existing and file_exists(obj_path):
         file_delete(obj_path)
     val publish_status = rt_file_publish_noreplace(staged_obj_path, obj_path)
     if publish_status == 1:
@@ -844,9 +886,9 @@ pub fn compile_ir_to_object_path(
         return 0
     if publish_status == 0:
         return llvm_object_stage_fail(stage_dir, diagnostic_path,
-            "AOT object destination already exists", 1)
+            "AOT object destination already exists", 1, ir_on_failure)
     llvm_object_stage_fail(stage_dir, diagnostic_path,
-        "AOT object publication failed", 1)
+        "AOT object publication failed", 1, ir_on_failure)
 
 fn llvm_target_flags(config: LlvmTargetConfig) -> text:
     var flags = ""
@@ -1060,7 +1102,7 @@ export llvm_bootstrap_last_object_path, extract_symbols_nm
 export llvm_target_flags, generate_wasm_runtime_declarations
 export compile_ir_to_wasm, to_mir_opt_level
 export compile_ir_to_object
-export compile_ir_to_object_path, llvm_llc_object_argv_v1
+export LlvmObjectPathProviderV1, compile_ir_to_object_path, llvm_llc_object_argv_v1
 export llvm_object_llc_v1, llvm_object_tool_for_v1, llvm_object_tool_v1, llvm_object_argv_v1, llvm_llc_not_found_message_v1, llvm_combine_tool_probe_diagnostics_v1
 export find_llc, find_opt, opt_available, llc_available
 export find_wasm_ld, find_wasm_opt, find_wasi_sysroot

@@ -1,7 +1,9 @@
 #!/bin/sh
-# Phase 7 (optional): relink `simple` with a pure-Simple linker and compare.
-# No pure-Simple linker exists yet (plan §7 Q5; todo row 804), so this phase
-# always SKIPs: exit 75 with the reason as the LAST stdout line.
+# Phase 7 (optional): relink `simple` with the pure-Simple internal linker
+# (`SIMPLE_LINKER=internal`, `--go-to-end`) and run a second-generation
+# pure-Simple link smoke test.
+# Exit 0 = PASS; exit 75 = SKIP with the reason as the LAST stdout line
+# (bootstrap.shs reports it as PHASE_RESULT|status=SKIP); other = FAIL.
 # Plan: doc/03_plan/infra/bootstrap/bootstrap_7phase_redesign_2026-12-01.md
 set -u
 
@@ -10,25 +12,437 @@ repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd -P)
 . "$repo_root/scripts/lib/host.shs"
 . "$script_dir/lib/phase-host.shs"
 
-path_check=0 simulate_host='' win_config=${SIMPLE_WIN_CONFIG:-mingw}
+arg_error() { echo "error: $*" >&2; exit 2; }
+skip() { echo "SKIP: $*"; exit 75; }
+
+output='' build_root='' source_root="$repo_root" runtime_path='' cache_dir=''
+p4_bin='' p4_debug_bin='' backend='llvm' jobs='2' target_arg=''
+composition="${SIMPLE_P4_COMPOSITION:-default}"
+p4_stage5_tools="${SIMPLE_P4_STAGE5_TOOLS:-all}"
+dry_run=0 path_check=0 simulate_host='' win_config=${SIMPLE_WIN_CONFIG:-mingw}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --help|-h) echo "Usage: sh scripts/bootstrap/phase7.shs   (SKIPs until a pure-Simple linker exists)"; exit 0 ;;
+    --help|-h)
+      cat <<'EOF'
+Usage: sh scripts/bootstrap/phase7.shs [options]
+  --p4-bin=<file>          Phase-4 release compiler (default <build-root>/p4-from-p3b/bin/simple)
+  --p4-debug-bin=<file>    Phase-4 debug(spy) compiler (default <build-root>/p4-from-p3b/bin/simple-debug)
+  --output=<dir>           Output root (artifacts under <output>/p7-internal-linker)
+  --build-root=<dir>       Phase-4 build root (default <output>/phased-selfhost)
+  --source-root=<dir>      Repository source root
+  --runtime-path=<dir>     Runtime archive directory containing libsimple_runtime.a
+  --cache-dir=<dir>        Override phase-7 build root directory
+  --backend=llvm|cranelift
+  --composition=default|core-host-slim
+  --p4-stage5-tools=all|none
+  --jobs=<N>|--threads=<N>
+  --target=<triple>
+  --dry-run | --path-check | --simulate-host=<plat-cpu> | --msvc | --mingw
+EOF
+      exit 0 ;;
+    --output=*) output=${1#*=} ;;
+    --build-root=*) build_root=${1#*=} ;;
+    --source-root=*) source_root=${1#*=} ;;
+    --runtime-path=*) runtime_path=${1#*=} ;;
+    --seed-dir=*) runtime_path=${1#*=} ;;
+    --cache-dir=*) cache_dir=${1#*=} ;;
+    --p4-bin=*) p4_bin=${1#*=} ;;
+    --p4-debug-bin=*) p4_debug_bin=${1#*=} ;;
+    --backend=*) backend=${1#*=} ;;
+    --composition=*)
+      composition=${1#*=}
+      case "$composition" in
+        default|core-host-slim) ;;
+        *) arg_error "invalid --composition='$composition' (expected default or core-host-slim)" ;;
+      esac ;;
+    --p4-stage5-tools=*)
+      p4_stage5_tools=${1#*=}
+      case "$p4_stage5_tools" in
+        all|none) ;;
+        *) arg_error "invalid --p4-stage5-tools='$p4_stage5_tools' (expected all or none)" ;;
+      esac ;;
+    --p4-stage5-tools)
+      [ "$#" -ge 2 ] || arg_error "--p4-stage5-tools requires a value"
+      p4_stage5_tools=$2
+      case "$p4_stage5_tools" in
+        all|none) ;;
+        *) arg_error "invalid --p4-stage5-tools='$p4_stage5_tools' (expected all or none)" ;;
+      esac
+      shift ;;
+    --jobs=*|--threads=*) jobs=${1#*=} ;;
+    --target=*) target_arg=${1#*=} ;;
+    --dry-run) dry_run=1 ;;
     --path-check) path_check=1 ;;
     --simulate-host=*) simulate_host=${1#*=} ;;
     --msvc|/msvc) win_config=msvc ;;
+    --mingw|/mingw) win_config=mingw ;;
     --win-config=*) win_config=${1#*=} ;;
-    -*) ;;
-    *) echo "error: unknown argument for phase7: '$1'" >&2; exit 2 ;;
+    --build-mode=*|--compile-mode=*|--needed-backends=*|--p4-needed-backends=*|\
+    --p4-link-mode=*|--link-mode=*|--verbose|--keep-going|--fail-fast|--keep-artifacts|\
+    --clean|--fresh-cache|--no-cache|--clean-rebuild|--progress|--progress=*|\
+    --progress-interval=*|--progress-log=*|--strategy=*|--max-rss-kib=*|--rss-cap-mode=*|\
+    --jobs-memory-policy=*|--timeout-seconds=*|--arch=*|--bootstrap-receipt=*|--produce-receipt=*)
+      ;;
+    *) arg_error "unknown argument for phase7: '$1'" ;;
   esac
   shift
 done
 
+phase_host_resolve "$simulate_host" "$win_config"
+if [ -n "$target_arg" ]; then
+  ph_target="$target_arg"
+fi
+
 if [ "$path_check" -eq 1 ]; then
-  phase_host_resolve "$simulate_host" "$win_config"
   phase_host_action phase7.shs p7 pure-simple-linker-relink file one-binary 0 1
   phase_host_summary phase7.shs 1
   exit 0
 fi
-echo "SKIP: pure-Simple linker not implemented (todo 804)"
-exit 75
+
+[ -n "$build_root" ] || build_root="${output:-$repo_root/build}/phased-selfhost"
+p4_dir="$build_root/p4-from-p3b"
+[ -n "$p4_bin" ] || p4_bin="$p4_dir/bin/simple$ph_exe"
+[ -n "$p4_debug_bin" ] || p4_debug_bin="$p4_dir/bin/simple-debug$ph_exe"
+if [ -n "$cache_dir" ]; then
+  p7_root="$cache_dir"
+elif [ -n "$output" ]; then
+  p7_root="$output/p7-internal-linker"
+else
+  p7_root="$build_root/p7-internal-linker"
+fi
+
+if [ -z "$runtime_path" ]; then
+  for _rt_cand in \
+    "$build_root/seed/runtime" \
+    "$source_root/src/compiler_rust/target/bootstrap" \
+    "$p4_dir/lib"; do
+    if [ -f "$_rt_cand/libsimple_runtime.a" ] || [ -f "$_rt_cand/simple_runtime.lib" ]; then
+      runtime_path="$_rt_cand"
+      break
+    fi
+  done
+  [ -n "$runtime_path" ] || runtime_path="$build_root/seed/runtime"
+fi
+
+k1_root='src/compositions/kernel_llvm_cranelift'
+if [ "$backend" = 'cranelift' ]; then
+  k1_root='src/compositions/kernel_cranelift_only'
+fi
+
+p7_rel_bin="$p7_root/bin/simple$ph_exe"
+p7_dbg_bin="$p7_root/bin/simple-debug$ph_exe"
+
+if [ "$dry_run" -eq 1 ]; then
+  printf 'PHASE7_PLAN|target=%s|backend=%s|composition=%s|p4_stage5_tools=%s|p4_bin=%s|p7_root=%s|linker=internal\n' \
+    "$ph_target" "$backend" "$composition" "$p4_stage5_tools" "$p4_bin" "$p7_root"
+  printf 'PHASE7_CMD|SIMPLE_LINKER=internal %s native-build --target %s --backend %s --profile=prod --release --strip --go-to-end --mode one-binary --entry src/app/cli/main.spl -o %s\n' \
+    "$p4_bin" "$ph_target" "$backend" "$p7_rel_bin"
+  if [ -x "$p4_debug_bin" ] && { [ "$ph_plat" = "darwin" ] || [ "$ph_plat" = "linux" ]; }; then
+    printf 'PHASE7_CMD|SIMPLE_LINKER=internal %s native-build --target %s --backend %s --profile=dev --debug --no-strip --xray --go-to-end --mode one-binary --entry src/app/cli/main.spl -o %s\n' \
+      "$p4_bin" "$ph_target" "$backend" "$p7_dbg_bin"
+  fi
+  if [ "$p4_stage5_tools" = "all" ]; then
+    for tool_spec in \
+      "simple_test_runner:src/app/test_runner_new/main.spl" \
+      "simple_build_runner:src/app/buildrunner/main.spl" \
+      "simple_mcp_server:src/app/mcp/main.spl" \
+      "simple_lsp_mcp_server:src/app/simple_lsp_mcp/main.spl"; do
+      t_name="${tool_spec%%:*}"
+      t_entry="${tool_spec#*:}"
+      printf 'PHASE7_CMD|SIMPLE_LINKER=internal %s native-build --target %s --backend %s --profile=prod --release --strip --go-to-end --mode one-binary --entry %s -o %s/essentials/%s%s\n' \
+        "$p4_bin" "$ph_target" "$backend" "$t_entry" "$p7_root" "$t_name" "$ph_exe"
+    done
+  fi
+  printf 'PHASE7_CMD|SIMPLE_LINKER=internal %s native-build --target %s --backend %s --runtime-bundle core-c-bootstrap --profile=prod --release --strip --go-to-end --mode one-binary test/04_smoke/bootstrap_hello_world.spl -o %s\n' \
+    "$p7_rel_bin" "$ph_target" "$backend" "$p7_root/hello/hello$ph_exe"
+  exit 0
+fi
+
+case "$ph_plat" in
+  darwin|linux|freebsd|windows) ;;
+  *) skip "pure-Simple internal linker unsupported on host ($ph_plat)" ;;
+esac
+
+[ -x "$p4_bin" ] || skip "phase-4 release compiler not built ($p4_bin)"
+
+if [ "$ph_plat" = "darwin" ]; then
+  export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
+  if [ -z "${SDKROOT:-}" ] && command -v xcrun >/dev/null 2>&1; then
+    _p7_sdk=$(xcrun --show-sdk-path 2>/dev/null || true)
+    [ -n "$_p7_sdk" ] && export SDKROOT="$_p7_sdk"
+  fi
+fi
+
+seed_cache_cow() {
+  _src_cache=$1
+  _dst_cache=$2
+  [ -d "$_src_cache" ] || return 0
+  if [ -d "$_dst_cache" ]; then
+    rm -rf "$_dst_cache"
+  fi
+  mkdir -p "$(dirname -- "$_dst_cache")"
+  if [ "$ph_plat" = "darwin" ]; then
+    cp -cR "$_src_cache" "$_dst_cache" 2>/dev/null || cp -R -p "$_src_cache" "$_dst_cache"
+  else
+    cp -R -p "$_src_cache" "$_dst_cache"
+  fi
+}
+
+verify_darwin_signature() {
+  _vds_bin=$1
+  _vds_tag=$2
+  [ "$ph_plat" = "darwin" ] || return 0
+  command -v codesign >/dev/null 2>&1 || return 0
+  if codesign --verify --strict "$_vds_bin" >/dev/null 2>&1; then
+    return 0
+  fi
+  codesign -s - --force "$_vds_bin" >/dev/null 2>&1 || {
+    echo "ERROR: [$_vds_tag] codesign verification and ad-hoc signing failed on $_vds_bin" >&2
+    return 1
+  }
+  codesign --verify --strict "$_vds_bin" >/dev/null 2>&1 || {
+    echo "ERROR: [$_vds_tag] codesign --verify --strict failed after signing on $_vds_bin" >&2
+    return 1
+  }
+}
+
+run_internal_native_build() {
+  _compiler=$1
+  _cache=$2
+  _tmp=$3
+  _scope=$4
+  _is_stage4_compiler=$5
+  shift 5
+  mkdir -p "$_cache/frontend" "$_cache/hir" "$_tmp"
+  (
+    cd "$source_root" || exit 1
+    export TMPDIR="$_tmp"
+    export SIMPLE_LIB="$source_root/src"
+    if [ "$_is_stage4_compiler" = "1" ]; then
+      export SIMPLE_BOOTSTRAP="1"
+      export SIMPLE_BOOTSTRAP_STAGE4="1"
+      export SIMPLE_STAGE4_STREAMING_SURFACES="1"
+    else
+      if unset SIMPLE_BOOTSTRAP SIMPLE_BOOTSTRAP_STAGE3 SIMPLE_BOOTSTRAP_STAGE4 SIMPLE_STAGE2 SIMPLE_STAGE3 SIMPLE_STAGE4 SIMPLE_STAGE4_STREAMING_SURFACES 2>/dev/null; then :; fi
+    fi
+    export SIMPLE_NATIVE_GO_TO_END="1"
+    export SIMPLE_LINKER="internal"
+    export SIMPLE_CACHE_SCOPE="$_scope"
+    export SIMPLE_FRONTEND_CACHE="1"
+    export SIMPLE_FRONTEND_CACHE_DIR="$_cache/frontend"
+    export SIMPLE_HIR_CACHE="1"
+    export SIMPLE_HIR_CACHE_DIR="$_cache/hir"
+    export SIMPLE_NATIVE_ARENA_DECLS="1"
+    export SIMPLE_NO_STUB_FALLBACK="1"
+    export SIMPLE_NO_DEPRECATED_WARNINGS="1"
+    export SIMPLE_PACKAGE_INDEX_COLD_INIT="1"
+    export LLVM_DISABLE_ABI_BREAKING_CHECKS_ENFORCING="1"
+    export SIMPLE_NATIVE_BUILD_TARGET="$ph_target"
+    export SIMPLE_NATIVE_BUILD_THREADS="$jobs"
+    export SIMPLE_NATIVE_BUILD_CACHE_DIR="$_cache"
+    export SIMPLE_RUNTIME_PATH="$runtime_path"
+    export SIMPLE_BINARY="$_compiler"
+    export SIMPLE_FILE_WORKERS="0"
+    export SIMPLE_HIR_SHARDING="1"
+    export SIMPLE_MIR_SHARDING="1"
+    exec "$_compiler" native-build "$@"
+  )
+}
+
+mkdir -p "$p7_root/bin" "$p7_root/hello" "$p7_root/logs"
+rm -f "$p7_rel_bin" "$p7_dbg_bin"
+rm -rf "$p7_root/cli-release/tmp" "$p7_root/cli-debug/tmp" "$p7_root/hello/tmp"
+
+seed_cache_cow "$p4_dir/cli-release/cache" "$p7_root/cli-release/cache"
+
+echo "=== [P7:release] Pure-Simple linker relink (SIMPLE_LINKER=internal, --go-to-end) -> $p7_rel_bin ==="
+set -- \
+  --target "$ph_target" \
+  --backend "$backend" \
+  --runtime-bundle core-c-bootstrap \
+  --source "$k1_root" \
+  --source src/compositions/cuda_disabled
+if [ "$composition" = "core-host-slim" ] && [ -d "$source_root/src/compositions/core_host_slim" ]; then
+  set -- "$@" --source src/compositions/core_host_slim
+fi
+if [ -d "$source_root/src/compositions/backends_host_only" ]; then
+  set -- "$@" --source src/compositions/backends_host_only
+fi
+set -- "$@" \
+  --source src/compiler \
+  --source src/app \
+  --source src/lib
+if [ "$composition" != "core-host-slim" ]; then
+  set -- "$@" --source src/os
+fi
+set -- "$@" \
+  --entry-closure \
+  --profile=prod --release --strip --go-to-end \
+  --threads "$jobs" \
+  --cache-dir "$p7_root/cli-release/cache" \
+  --mode one-binary \
+  --entry src/app/cli/main.spl \
+  --runtime-path "$runtime_path" \
+  --timeout 14400 \
+  -o "$p7_rel_bin"
+
+run_internal_native_build "$p4_bin" "$p7_root/cli-release/cache" "$p7_root/cli-release/tmp" "stage4" 1 "$@" \
+  > "$p7_root/logs/p7-cli-release.log" 2>&1 || {
+    echo "ERROR: [P7:release] pure-Simple linker relink failed (see $p7_root/logs/p7-cli-release.log)" >&2
+    tail -n 30 "$p7_root/logs/p7-cli-release.log" >&2 || true
+    exit 1
+  }
+
+[ -x "$p7_rel_bin" ] || { echo "ERROR: [P7:release] missing binary $p7_rel_bin" >&2; exit 1; }
+verify_darwin_signature "$p7_rel_bin" "P7:release" || exit 1
+"$p7_rel_bin" --version >/dev/null || { echo "ERROR: [P7:release] --version failed on $p7_rel_bin" >&2; exit 1; }
+
+# Relink debug(spy) CLI using the fast release $p4_bin whenever P4 produced $p4_debug_bin.
+if [ -x "$p4_debug_bin" ] && { [ "$ph_plat" = "darwin" ] || [ "$ph_plat" = "linux" ]; }; then
+  seed_cache_cow "$p4_dir/cli-debug/cache" "$p7_root/cli-debug/cache"
+  echo "=== [P7:debug(spy)] Pure-Simple linker relink (SIMPLE_LINKER=internal, --xray, --go-to-end) -> $p7_dbg_bin ==="
+  set -- \
+    --target "$ph_target" \
+    --backend "$backend" \
+    --runtime-bundle core-c-bootstrap \
+    --source "$k1_root" \
+    --source src/compositions/cuda_disabled
+  if [ "$composition" = "core-host-slim" ] && [ -d "$source_root/src/compositions/core_host_slim" ]; then
+    set -- "$@" --source src/compositions/core_host_slim
+  fi
+  if [ -d "$source_root/src/compositions/backends_host_only" ]; then
+    set -- "$@" --source src/compositions/backends_host_only
+  fi
+  set -- "$@" \
+    --source src/compiler \
+    --source src/app \
+    --source src/lib
+  if [ "$composition" != "core-host-slim" ]; then
+    set -- "$@" --source src/os
+  fi
+  set -- "$@" \
+    --entry-closure \
+    --profile=dev --debug --no-strip --xray --go-to-end \
+    --threads "$jobs" \
+    --cache-dir "$p7_root/cli-debug/cache" \
+    --mode one-binary \
+    --entry src/app/cli/main.spl \
+    --runtime-path "$runtime_path" \
+    --timeout 14400 \
+    -o "$p7_dbg_bin"
+
+  run_internal_native_build "$p4_bin" "$p7_root/cli-debug/cache" "$p7_root/cli-debug/tmp" "stage4-debug-xray" 1 "$@" \
+    > "$p7_root/logs/p7-cli-debug-xray.log" 2>&1 || {
+      echo "ERROR: [P7:debug(spy)] pure-Simple linker relink failed (see $p7_root/logs/p7-cli-debug-xray.log)" >&2
+      tail -n 30 "$p7_root/logs/p7-cli-debug-xray.log" >&2 || true
+      exit 1
+    }
+  [ -x "$p7_dbg_bin" ] || { echo "ERROR: [P7:debug] missing binary $p7_dbg_bin" >&2; exit 1; }
+  verify_darwin_signature "$p7_dbg_bin" "P7:debug" || exit 1
+  if [ "$ph_plat" = "darwin" ] && command -v otool >/dev/null 2>&1; then
+    otool -l "$p7_dbg_bin" | grep -q "__xray_fn_slots" || {
+      echo "ERROR: [P7:debug] missing __xray_fn_slots section in $p7_dbg_bin" >&2
+      exit 1
+    }
+  fi
+  "$p7_dbg_bin" --version >/dev/null || { echo "ERROR: [P7:debug] --version failed on $p7_dbg_bin" >&2; exit 1; }
+fi
+
+if [ "$p4_stage5_tools" = "all" ]; then
+  mkdir -p "$p7_root/essentials"
+  seed_cache_cow "$p4_dir/tools-cache" "$p7_root/tools-cache"
+  for tool_spec in \
+    "simple_test_runner:src/app/test_runner_new/main.spl" \
+    "simple_build_runner:src/app/buildrunner/main.spl" \
+    "simple_mcp_server:src/app/mcp/main.spl" \
+    "simple_lsp_mcp_server:src/app/simple_lsp_mcp/main.spl"; do
+    t_name="${tool_spec%%:*}"
+    t_entry="${tool_spec#*:}"
+    t_out="$p7_root/essentials/${t_name}${ph_exe}"
+    rm -f "$t_out"
+    rm -rf "$p7_root/$t_name/tmp"
+    echo "=== [P7:$t_name] Pure-Simple linker relink (SIMPLE_LINKER=internal, --go-to-end) -> $t_out ==="
+    set -- \
+      --target "$ph_target" \
+      --backend "$backend" \
+      --runtime-bundle core-c-bootstrap \
+      --source "$k1_root" \
+      --source src/compositions/cuda_disabled
+    if [ -d "$source_root/src/compositions/backends_host_only" ]; then
+      set -- "$@" --source src/compositions/backends_host_only
+    fi
+    set -- "$@" \
+      --source src/compiler \
+      --source src/app \
+      --source src/lib \
+      --entry-closure \
+      --profile=prod --release --strip --go-to-end \
+      --threads "$jobs" \
+      --cache-dir "$p7_root/tools-cache" \
+      --mode one-binary \
+      --entry "$t_entry" \
+      --runtime-path "$runtime_path" \
+      --timeout 14400 \
+      -o "$t_out"
+
+    run_internal_native_build "$p4_bin" "$p7_root/tools-cache" "$p7_root/$t_name/tmp" "stage5-tools" 0 "$@" \
+      > "$p7_root/logs/p7-${t_name}.log" 2>&1 || {
+        echo "ERROR: [P7:$t_name] pure-Simple linker relink failed (see $p7_root/logs/p7-${t_name}.log)" >&2
+        tail -n 30 "$p7_root/logs/p7-${t_name}.log" >&2 || true
+        exit 1
+      }
+    [ -x "$t_out" ] || { echo "ERROR: [P7:$t_name] missing binary $t_out" >&2; exit 1; }
+    verify_darwin_signature "$t_out" "P7:$t_name" || exit 1
+    case "$t_name" in
+      simple_test_runner)
+        SIMPLE_BINARY="$p7_rel_bin" SIMPLE_LIB="$source_root/src" "$t_out" --list --no-db --no-cache "$source_root/test/fixtures/pure_simple_tooling/sibling_describe_green_spec.spl" >/dev/null || {
+          echo "ERROR: [P7:$t_name] --list smoke check failed on $t_out" >&2
+          exit 1
+        }
+        ;;
+      simple_build_runner)
+        "$t_out" --help >/dev/null || {
+          echo "ERROR: [P7:$t_name] --help smoke check failed on $t_out" >&2
+          exit 1
+        }
+        ;;
+      simple_mcp_server|simple_lsp_mcp_server)
+        "$t_out" --version >/dev/null || {
+          echo "ERROR: [P7:$t_name] --version smoke check failed on $t_out" >&2
+          exit 1
+        }
+        ;;
+    esac
+    rm -rf "$p7_root/$t_name/tmp"
+  done
+fi
+
+echo "=== [P7:relink-smoke] Second-generation link via $p7_rel_bin (SIMPLE_LINKER=internal, --go-to-end) ==="
+hello_src="$source_root/test/04_smoke/bootstrap_hello_world.spl"
+hello_out="$p7_root/hello/hello$ph_exe"
+rm -f "$hello_out" "$p7_root/hello/stdout"
+run_internal_native_build "$p7_rel_bin" "$p7_root/hello/cache" "$p7_root/hello/tmp" "p7-hello" 0 \
+  --target "$ph_target" \
+  --backend "$backend" \
+  --runtime-bundle core-c-bootstrap \
+  --runtime-path "$runtime_path" \
+  --mode one-binary \
+  --profile=prod --release --strip --go-to-end \
+  --threads 1 \
+  --cache-dir "$p7_root/hello/cache" \
+  "$hello_src" -o "$hello_out" \
+  > "$p7_root/logs/p7-hello-link.log" 2>&1 || {
+    echo "ERROR: [P7:relink-smoke] pure-Simple hello link failed" >&2
+    tail -n 25 "$p7_root/logs/p7-hello-link.log" >&2 || true
+    exit 1
+  }
+
+[ -x "$hello_out" ] || { echo "ERROR: [P7:relink-smoke] missing $hello_out" >&2; exit 1; }
+hello_stdout=$("$hello_out") || { echo "ERROR: [P7:relink-smoke] $hello_out failed to execute" >&2; exit 1; }
+[ "$hello_stdout" = "hello" ] || { echo "ERROR: [P7:relink-smoke] expected 'hello', got '$hello_stdout'" >&2; exit 1; }
+
+rm -rf "$p7_root/cli-release/tmp" "$p7_root/cli-debug/tmp" "$p7_root/hello/tmp"
+printf 'PASS\n' > "$p7_root/STATUS"
+echo "=== [P7] PASS ($p7_rel_bin) ==="
+exit 0

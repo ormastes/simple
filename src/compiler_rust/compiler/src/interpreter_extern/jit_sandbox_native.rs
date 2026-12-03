@@ -295,7 +295,7 @@ const LANGUAGE_RUNTIME: &[&str] = &[
     "rt_typed_words_u32_at", "rt_typed_words_u32_push", "rt_typed_words_u32_set", "rt_typed_words_u64_at",
     "rt_typed_words_u64_push", "rt_typed_words_u64_set", "rt_unwrap_or_self", "rt_value_as_bool", "rt_value_as_float",
     "rt_value_as_int", "rt_value_as_u64", "rt_value_bool", "rt_value_compare", "rt_value_eq", "rt_value_float",
-    "rt_value_format_string", "rt_value_int", "rt_value_is_bool", "rt_value_is_float", "rt_value_is_int",
+    "rt_value_format_string", "rt_value_int", "rt_value_is_array", "rt_value_is_bool", "rt_value_is_float", "rt_value_is_int",
     "rt_value_is_nil", "rt_value_nil", "rt_value_raw_i64", "rt_value_to_string", "rt_value_truthy", "rt_value_u64",
     "rt_value_unbox_int",
 ];
