@@ -12,12 +12,13 @@ requires a passing native run. The native generator rendered its current
 steps and expected results with zero stubs.
 
 Scenario source
-[`package_manager_signed_offline_manual_spec.spl`](../../../../../../test/03_system/app/pkg/feature/package_manager_signed_offline_manual_spec.spl).
+[`package_manager_signed_offline_manual_spec.spl`](../../../../../../../test/03_system/app/pkg/feature/fixtures/package_manager_signed_offline_manual_spec.spl).
 
 Select this suite by its exact path after preparing a fresh fixture. It requires
-an absolute `SIMPLE_PKG_SIGNED_FIXTURE_ROOT`; absent configuration fails rather
+an absolute `SIMPLE_PKG_SIGNED_FIXTURE_ROOT` and independently pinned
+`SIMPLE_PKG_SIGNED_EXPECTED_SHA256`; absent configuration fails rather
 than skips or passes. The earlier seven-case manual suite is unchanged.
-The [shared test plan](../../../../../03_plan/sys_test/package_manager_manual.md#signed-offline-fixture-opt-in)
+The [shared test plan](../../../../../../03_plan/sys_test/package_manager_manual.md#signed-offline-fixture-opt-in)
 contains the external fixture layout, reproducible setup, and native runner
 selection. Python/OpenSSL generate independent test data; the package CLI still
 performs its production verification and archive algorithms.
@@ -33,7 +34,8 @@ after 900 seconds, so prepare the data after compiling the test executable.
 The fixture also supplies `expected.sdn` with independent archive/payload
 SHA-256 values and the relative installed payload path. `expected-payload.bin`
 contains the original publisher file, not content copied from an installation.
-The scenario checks those bytes and the exact archive object before installing.
+The scenario checks those bytes, the exact archive, the binding, snapshot and
+toolchain digest pins before installing; the committed snapshot digest must match.
 
 ## Install into an empty isolated store
 
@@ -90,28 +92,79 @@ and executable SSpec maintenance review remain pending.
 
 ## SSpec steps and expected results
 
-The native SSpec generator rendered these steps and assertions from the linked
-spec. Capture annotations identify planned evidence collection.
+# package_manager_signed_offline_manual_spec
+
+> Select this suite by its exact path; it fails when fixture configuration is absent. Independent fixtures come from test/fixtures/pkg/signed_registry.py plus original publisher bytes and independently calculated SHA-256 oracle values. An earlier Windows native run activated the package before its receipt lookup failed. Independent checks confirmed the payload and unchanged active pointer. This revised fixture requires a passing scenario receipt.
+
+| Tests | Active | Skipped | Pending |
+|-------|--------|---------|--------:|
+| 1 | 1 | 0 | 0 |
+
+<details>
+<summary>Full Scenario Manual</summary>
+
+# package_manager_signed_offline_manual_spec
+
+Select this suite by its exact path; it fails when fixture configuration is absent. Independent fixtures come from test/fixtures/pkg/signed_registry.py plus original publisher bytes and independently calculated SHA-256 oracle values. An earlier Windows native run activated the package before its receipt lookup failed. Independent checks confirmed the payload and unchanged active pointer. This revised fixture requires a passing scenario receipt.
+
+## At a Glance
+
+| Field | Value |
+|-------|-------|
+| Category | Application |
+| Status | Active |
+| Requirements | doc/03_plan/sys_test/package_manager_manual.md |
+| Plan | doc/03_plan/agent_tasks/simple_registry_package_distribution.md |
+| Design | doc/05_design/infra/simple_registry_package_distribution.md |
+| Research | N/A |
+| Source | `test/03_system/app/pkg/feature/fixtures/package_manager_signed_offline_manual_spec.spl` |
+| Updated | 2026-12-03 |
+| Generator | `simple spipe-docgen` (Simple) |
+
+## Overview
+
+Select this suite by its exact path; it fails when fixture configuration is absent.
+Independent fixtures come from test/fixtures/pkg/signed_registry.py plus original
+publisher bytes and independently calculated SHA-256 oracle values.
+An earlier Windows native run activated the package before its receipt lookup
+failed. Independent checks confirmed the payload and unchanged active pointer.
+This revised fixture requires a passing scenario receipt.
+
+## Examples
+
+Prepare a fresh fixture following the test plan, set its absolute path in
+`SIMPLE_PKG_SIGNED_FIXTURE_ROOT`, independently pin `SIMPLE_PKG_SIGNED_EXPECTED_SHA256`,
+and select only this suite under the fixture exclusion directory.
+
+**Requirements:** doc/03_plan/sys_test/package_manager_manual.md
+**Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
+**Design:** doc/05_design/infra/simple_registry_package_distribution.md
+**Research:** N/A
+
+## Scenarios
 
 ### Signed offline package installation manual
 
 #### should activate an exact signed offline package and retain its pointer on a no-op repeat
 
+- Reject an absent or mismatched independent fixture pin before installation
 - Check the independently generated signed fixture and expected payload
    - Expected: checked_expected equals `payload_digest`
+- Check independently pinned trust binding, snapshot and toolchain bytes
    - Expected: checked_archive equals `digest`
 - Install the signed offline package into an empty isolated store
    - Exec capture: after_step
-   - Capture oracle checks: 1 expected check
+   - Evidence: execution result verified by 1 expected check
    - Expected: first.exit_code equals `0`
 - Read the committed activation receipt and exact installed source bytes
    - Expected: active.pointer.archive_sha256 equals `digest`
    - Expected: active.pointer.version equals `1.0.0`
+   - Expected: active.pointer.snapshot_sha256 equals `snapshot_digest`
    - Expected: payload equals `expected_payload`
    - Expected: package_bytes_sha256(payload) equals `Ok(payload_digest)`
 - Repeat the signed offline install without rewriting the active generation
    - Exec capture: after_step
-   - Capture oracle checks: 6 expected checks
+   - Evidence: execution result verified by 6 expected checks
    - Expected: repeated.exit_code equals `0`
    - Expected: pointer_after equals `pointer_before`
    - Expected: signed_manual_pointer_mtime(root, pointer_path) equals `Ok(modified_before)`
@@ -123,7 +176,7 @@ spec. Capture annotations identify planned evidence collection.
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 143 lines folded for reproduction.
+Runnable source: 165 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -133,7 +186,10 @@ if selected_fixture == "":
     fail("Explicit signed offline suite requires an absolute SIMPLE_PKG_SIGNED_FIXTURE_ROOT")
     return
 val fixture = selected_fixture.replace("\\", "/")
-val oracle = match signed_manual_record(fixture):
+step("Reject an absent or mismatched independent fixture pin before installation")
+expect(signed_manual_record(fixture, "").is_err()).to_be(true)
+expect(signed_manual_record(fixture, "0000000000000000000000000000000000000000000000000000000000000000").is_err()).to_be(true)
+val oracle = match signed_manual_record(fixture, env_get("SIMPLE_PKG_SIGNED_EXPECTED_SHA256")):
     case Ok(value): value
     case Err(message):
         fail(message)
@@ -146,7 +202,10 @@ val digest = signed_manual_text(oracle, "archive_sha256")
 val payload_digest = signed_manual_text(oracle, "payload_sha256")
 val payload_path = signed_manual_text(oracle, "payload_relative_path")
 val slot = signed_manual_text(oracle, "generation_slot")
-if not sha256_lower_hex_valid(digest) or not sha256_lower_hex_valid(payload_digest) or not sha256_lower_hex_valid(slot) or payload_path == "":
+val snapshot_digest = signed_manual_text(oracle, "snapshot_sha256")
+val binding_digest = signed_manual_text(oracle, "binding_sha256")
+val toolchain_digest = signed_manual_text(oracle, "toolchain_sha256")
+if not sha256_lower_hex_valid(digest) or not sha256_lower_hex_valid(payload_digest) or not sha256_lower_hex_valid(slot) or payload_path != "lib/greeting/greeting.spl":
     fail("Signed manual fixture must declare archive/payload SHA-256, a generation slot, and a relative payload path")
     return
 step("Check the independently generated signed fixture and expected payload")
@@ -164,6 +223,21 @@ expect(checked_expected).to_equal(payload_digest)
 if checked_expected != payload_digest:
     return
 val snapshot = "{fixture}/snapshot"
+step("Check independently pinned trust binding, snapshot and toolchain bytes")
+for (relative, pin) in [("snapshot/binding.sdn", binding_digest),
+                        ("snapshot/snapshot.sdn", snapshot_digest),
+                        ("toolchain-version.sdn", toolchain_digest)]:
+    if not sha256_lower_hex_valid(pin):
+        fail("Missing independently pinned fixture digest: {relative}")
+        return
+    val checked = match file_read_under_root_bytes(fixture, relative, 65536):
+        case Ok(value): value
+        case Err(message):
+            fail(message)
+            return
+    if package_bytes_sha256(checked) != Ok(pin):
+        fail("Fixture bytes differ from independent pin: {relative}")
+        return
 val archive = match file_read_under_root_bytes(snapshot, "objects/sha256/{digest}.spk", 3145728):
     case Ok(value): value
     case Err(message):
@@ -216,6 +290,7 @@ val active = match read_active_package_generation(parent, "simple.fixture", "@or
         return
 expect(active.pointer.archive_sha256).to_equal(digest)
 expect(active.pointer.version).to_equal("1.0.0")
+expect(active.pointer.snapshot_sha256).to_equal(snapshot_digest)
 val payload = match file_read_under_root_bytes(active.payload_root, payload_path, 65536):
     case Ok(value): value
     case Err(message):
@@ -271,5 +346,25 @@ expect(repeated_payload).to_equal(expected_payload)
 if not file_write("{root}/repeat-output.sdn", repeated.stdout):
     fail("Cannot retain no-op command evidence")
 ```
+
+</details>
+
+## Scenario Summary
+
+| Metric | Count |
+|--------|------:|
+| Total scenarios | 1 |
+| Active scenarios | 1 |
+| Slow scenarios | 0 |
+| Skipped scenarios | 0 |
+| Pending scenarios | 0 |
+
+
+## Related Documentation
+
+- **Requirements:** `doc/03_plan/sys_test/package_manager_manual.md`
+- **Plan:** `doc/03_plan/agent_tasks/simple_registry_package_distribution.md`
+- **Design:** `doc/05_design/infra/simple_registry_package_distribution.md`
+
 
 </details>

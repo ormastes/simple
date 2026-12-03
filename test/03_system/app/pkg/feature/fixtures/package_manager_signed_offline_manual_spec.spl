@@ -1,3 +1,4 @@
+# @platform: windows
 # @cover src/app/pkg/registry_apply.spl 80%
 # codex-system-test
 # @req INSTALL-01 PERF-01
@@ -19,7 +20,8 @@ This revised fixture requires a passing scenario receipt.
 ## Examples
 
 Prepare a fresh fixture following the test plan, set its absolute path in
-`SIMPLE_PKG_SIGNED_FIXTURE_ROOT`, and select only this suite.
+`SIMPLE_PKG_SIGNED_FIXTURE_ROOT`, independently pin `SIMPLE_PKG_SIGNED_EXPECTED_SHA256`,
+and select only this suite under the fixture exclusion directory.
 
 **Requirements:** doc/03_plan/sys_test/package_manager_manual.md
 **Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
@@ -30,6 +32,7 @@ use std.spec.*
 use std.spec.step
 use app.pkg.archive_active_state.{read_active_package_generation}
 use app.pkg.archive_integrity.{package_bytes_sha256}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.sdn.{parse, SdnValue}
 use std.nogc_sync_mut.io.env_ops.{env_get}
@@ -101,10 +104,19 @@ fn signed_manual_pointer_mtime(root: text, path: text) -> Result<text, text>:
     Ok(ticks)
 
 # @inline
-fn signed_manual_record(root: text) -> Result<SdnValue, text>:
+fn signed_manual_record(root: text, expected_sha256: text) -> Result<SdnValue, text>:
     if not is_absolute_path(root) or not dir_is_real_no_follow(root):
         return Err("SIMPLE_PKG_SIGNED_FIXTURE_ROOT must name an existing absolute real directory")
+    if not sha256_lower_hex_valid(expected_sha256):
+        return Err("Require independent SIMPLE_PKG_SIGNED_EXPECTED_SHA256 pin")
+    val wire = file_read_under_root_bytes(root, "expected.sdn", 8192)?
+    val wire_digest = package_bytes_sha256(wire)?
+    if wire_digest != expected_sha256:
+        return Err("Signed manual expected.sdn differs from independent pin")
     val source = file_read_regular_no_follow_bounded("{root}/expected.sdn", 8192)?
+    val source_digest = package_bytes_sha256(text_to_bytes_linear(source))?
+    if source_digest != expected_sha256:
+        return Err("Signed manual expected.sdn changed during read")
     val record = match parse(source):
         case Ok(value): value
         case Err(_): return Err("Signed manual expected.sdn is not valid SDN")
@@ -121,7 +133,10 @@ describe "Signed offline package installation manual":
             fail("Explicit signed offline suite requires an absolute SIMPLE_PKG_SIGNED_FIXTURE_ROOT")
             return
         val fixture = selected_fixture.replace("\\", "/")
-        val oracle = match signed_manual_record(fixture):
+        step("Reject an absent or mismatched independent fixture pin before installation")
+        expect(signed_manual_record(fixture, "").is_err()).to_be(true)
+        expect(signed_manual_record(fixture, "0000000000000000000000000000000000000000000000000000000000000000").is_err()).to_be(true)
+        val oracle = match signed_manual_record(fixture, env_get("SIMPLE_PKG_SIGNED_EXPECTED_SHA256")):
             case Ok(value): value
             case Err(message):
                 fail(message)
@@ -134,7 +149,10 @@ describe "Signed offline package installation manual":
         val payload_digest = signed_manual_text(oracle, "payload_sha256")
         val payload_path = signed_manual_text(oracle, "payload_relative_path")
         val slot = signed_manual_text(oracle, "generation_slot")
-        if not sha256_lower_hex_valid(digest) or not sha256_lower_hex_valid(payload_digest) or not sha256_lower_hex_valid(slot) or payload_path == "":
+        val snapshot_digest = signed_manual_text(oracle, "snapshot_sha256")
+        val binding_digest = signed_manual_text(oracle, "binding_sha256")
+        val toolchain_digest = signed_manual_text(oracle, "toolchain_sha256")
+        if not sha256_lower_hex_valid(digest) or not sha256_lower_hex_valid(payload_digest) or not sha256_lower_hex_valid(slot) or payload_path != "lib/greeting/greeting.spl":
             fail("Signed manual fixture must declare archive/payload SHA-256, a generation slot, and a relative payload path")
             return
         step("Check the independently generated signed fixture and expected payload")
@@ -152,6 +170,21 @@ describe "Signed offline package installation manual":
         if checked_expected != payload_digest:
             return
         val snapshot = "{fixture}/snapshot"
+        step("Check independently pinned trust binding, snapshot and toolchain bytes")
+        for (relative, pin) in [("snapshot/binding.sdn", binding_digest),
+                                ("snapshot/snapshot.sdn", snapshot_digest),
+                                ("toolchain-version.sdn", toolchain_digest)]:
+            if not sha256_lower_hex_valid(pin):
+                fail("Missing independently pinned fixture digest: {relative}")
+                return
+            val checked = match file_read_under_root_bytes(fixture, relative, 65536):
+                case Ok(value): value
+                case Err(message):
+                    fail(message)
+                    return
+            if package_bytes_sha256(checked) != Ok(pin):
+                fail("Fixture bytes differ from independent pin: {relative}")
+                return
         val archive = match file_read_under_root_bytes(snapshot, "objects/sha256/{digest}.spk", 3145728):
             case Ok(value): value
             case Err(message):
@@ -205,6 +238,7 @@ describe "Signed offline package installation manual":
                 return
         expect(active.pointer.archive_sha256).to_equal(digest)
         expect(active.pointer.version).to_equal("1.0.0")
+        expect(active.pointer.snapshot_sha256).to_equal(snapshot_digest)
         val payload = match file_read_under_root_bytes(active.payload_root, payload_path, 65536):
             case Ok(value): value
             case Err(message):

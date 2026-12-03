@@ -136,9 +136,9 @@ refusal. An inventory count or a generated manual cannot qualify the runtime.
 ## Signed offline fixture opt-in
 
 The dedicated executable is
-`test/03_system/app/pkg/feature/package_manager_signed_offline_manual_spec.spl`;
+`test/03_system/app/pkg/feature/fixtures/package_manager_signed_offline_manual_spec.spl`;
 its authored manual mirror is
-`doc/06_spec/03_system/app/pkg/feature/package_manager_signed_offline_manual_spec.md`.
+`doc/06_spec/03_system/app/pkg/feature/fixtures/package_manager_signed_offline_manual_spec.md`.
 Select this exact path to opt in; the original seven-case manual spec is
 unchanged. Missing `SIMPLE_PKG_SIGNED_FIXTURE_ROOT` fails the dedicated suite.
 Missing files, invalid paths, expired signatures, wrong bytes, unavailable
@@ -169,7 +169,8 @@ The variable must be an absolute, explicitly selected fixture directory:
 ```
 
 `expected.sdn` has schema `simple-package-signed-manual-fixture/1` and quoted
-text fields `archive_sha256`, `payload_sha256`, `payload_relative_path`, and `generation_slot`.
+text fields `archive_sha256`, `payload_sha256`, `payload_relative_path`, `generation_slot`,
+`snapshot_sha256`, `binding_sha256`, and `toolchain_sha256`.
 The expected payload is the original publisher file, not extracted or read
 back from the installation. `fixture-export.json` is the existing Python
 fixture tool's explicit interoperability receipt; the SSpec does not trust
@@ -204,17 +205,21 @@ shutil.copyfile("release/version.sdn", root / "toolchain-version.sdn")
     f'archive_sha256: "{archive_hash}"\n'
     f'payload_sha256: "{payload_hash}"\n'
     f'generation_slot: "{generation_slot}"\n'
+    f'snapshot_sha256: "{hashlib.sha256((root / "snapshot/snapshot.sdn").read_bytes()).hexdigest()}"\n'
+    f'binding_sha256: "{hashlib.sha256((root / "snapshot/binding.sdn").read_bytes()).hexdigest()}"\n'
+    f'toolchain_sha256: "{hashlib.sha256((root / "toolchain-version.sdn").read_bytes()).hexdigest()}"\n'
     'payload_relative_path: "lib/greeting/greeting.spl"\n', encoding="utf-8")
 print(root)
 '@ | python - C:/absolute/greeting.spk C:/absolute/publisher/payload/lib/greeting/greeting.spl C:/absolute/fresh-signed-fixture
 $env:SIMPLE_PKG_SIGNED_FIXTURE_ROOT = 'C:/absolute/fresh-signed-fixture'
+$env:SIMPLE_PKG_SIGNED_EXPECTED_SHA256 = (Get-FileHash -Algorithm SHA256 -LiteralPath "$env:SIMPLE_PKG_SIGNED_FIXTURE_ROOT/expected.sdn").Hash.ToLowerInvariant()
 ```
 
 Select only this suite with a source-matched qualified native producer and the
 existing package-client selector, for example:
 
 ```text
-simple test test/03_system/app/pkg/feature/package_manager_signed_offline_manual_spec.spl --native-backend=llvm --assert-ran --no-cache --no-db --no-session-daemon --sequential --keep-artifacts
+simple test test/03_system/app/pkg/feature/fixtures/package_manager_signed_offline_manual_spec.spl --native-backend=llvm --assert-ran --no-cache --no-db --no-session-daemon --sequential --keep-artifacts
 ```
 
 `SIMPLE_PACKAGE_CLI` selects the absolute package client; otherwise the existing
@@ -265,3 +270,5 @@ invocations are retained under `D:/t/simple-pkg-preview-20261130/` in
 `signed-manual-canonical-source-generation.log`,
 `signed-manual-direct-20261130/`, and
 `signed-manual-tracked-native-20261130/`.
+
+Follow-up: retain the expected.sdn digest independently after fixture preparation. The suite now lives below the explicit fixtures exclusion and verifies the bound archive, binding, snapshot and toolchain plus committed snapshot digest. The standard manual additionally reads back exact pack bytes after overwrite refusal and registration bytes after retry. Native verdicts remain deferred.
