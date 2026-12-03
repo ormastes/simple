@@ -8,23 +8,10 @@
 use compiler.driver.driver_api_types (_combine_driver_api_process_error)
 use compiler.common.driver_core_types (CompileOptions, CompileMode, CompileResult, driver_core_compile_options_default, compileoptions_normalize_mir_optimization, driver_output_format_native, representation_project_root_from_inputs_v1)
 use compiler.driver.driver.{compiler_driver_create, compiler_driver_run_compile}
-# HOISTED (2026-08-21): `HeaderGenerator` and `get_shared_lib_flags` were
-# FUNCTION-LOCAL `use` lines inside `generate_headers` / `aot_shared_library`.
-# The parser DISCARDS function-local `use` outright
-# (10.frontend/core/parser_stmts.spl -> parse_use_stmt_inline returns a bare
-# `pass`), so neither name was ever bound and both bodies were one HIR lowering
-# away from `unresolved name`. `use lazy` keeps this tier's stated intent of not
-# paying the header_gen import chain eagerly -- an import the parser throws away
-# is not "lazy", it is absent.
-# Imported from the defining file `header_gen/mod.spl`: the `mod_` sibling alias
-# does not resolve under the self-hosted compiler (see header_gen/__init__.spl).
-use lazy compiler.tools.header_gen.mod (HeaderGenerator)
+use compiler.driver.driver_public_headers.{generate_headers as public_generate_headers}
 use compiler.common.shared_lib_flags.{get_shared_lib_flags, SharedLibFlags}
-use std.io_runtime.{process_run, file_delete, dir_create}
+use std.io_runtime.{process_run, file_delete}
 use compiler.backend.runtime_compiler.{find_c_compiler, cxx_driver_for_c_driver_v1}
-use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
-
-extern fn rt_path_join(a: text, b: text) -> text
 
 fn _project_build_compile(options: CompileOptions) -> CompileResult:
     val driver = compiler_driver_create(options)
@@ -54,42 +41,7 @@ pub fn aot_native_project_with_backend(source_dirs: [text], entry: text, output:
     result
 
 pub fn generate_headers(path: text, output_dir: text, lib_name: text, emit_c: bool, emit_cpp: bool) -> CompileResult:
-    var options = driver_core_compile_options_default()
-    options.input_files = [path]
-    options.mode = CompileMode.Aot
-    val driver = compiler_driver_create(options)
-    # BSM P6: mir_modules is read after compile(); keep it out of the session.
-    driver.ctx.config["build-session-retain-products"] = "1"
-    val result = compiler_driver_run_compile(driver)
-
-    match result:
-        case CompileResult.Success(_):
-            var generated = false
-            for mir_module in driver.ctx.mir_modules.values():
-                val header_generator = HeaderGenerator.create(mir_module)
-                if not header_generator.has_exports():
-                    continue
-                generated = true
-
-                dir_create(output_dir, true)
-
-                if emit_c:
-                    val c_header = header_generator.generate_c_header(lib_name)
-                    val c_path = rt_path_join(output_dir, lib_name + ".h")
-                    file_atomic_write(c_path, c_header)
-                    print "[header-gen] Generated C header: {c_path}"
-
-                if emit_cpp:
-                    val cpp_header = header_generator.generate_cpp_header(lib_name)
-                    val cpp_path = rt_path_join(output_dir, lib_name + ".hpp")
-                    file_atomic_write(cpp_path, cpp_header)
-                    print "[header-gen] Generated C++ header: {cpp_path}"
-
-            if not generated:
-                print "[header-gen] Warning: no @export(\"C\") items found"
-            result
-        case _:
-            result
+    public_generate_headers(path, output_dir, lib_name, emit_c, emit_cpp)
 
 pub fn aot_shared_library(path: text, output: text) -> CompileResult:
     var options = driver_core_compile_options_default()

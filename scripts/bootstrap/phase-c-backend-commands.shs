@@ -113,8 +113,41 @@ bootstrap_phase_c_frontend_policy_error() {
   return 1
 }
 
+# Bounded small-host single-unit per-file route: when the whole-build tree RSS
+# policy reduced a limited host (<= 12 GiB enforced cap, i.e. 16 GiB CI runners
+# where 3/4 of RAM is <= 12 GiB and raw_avail - reserve < 10 GiB so neither two
+# per-file workers nor a 9-26 GiB MIR shard worker can fit) to
+# small-host-one-worker (1 thread), use the compiler's bounded single-unit
+# per-file worker pool (SIMPLE_FILE_WORKERS=1 + SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1)
+# under the unchanged enforcing RSS watchdog, full closure, and sealed-ledger gates.
+bootstrap_phase_c_small_host_single_unit_active() {
+  pcb_sh_threads=$1
+  [ "$pcb_sh_threads" = 1 ] || return 1
+  [ "${BOOTSTRAP_PHASE_C_SINGLE_UNIT_DIAGNOSTIC:-0}" = 0 ] || return 1
+  [ "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE:-}" = phase-policy ] || return 1
+  case "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND:-}" in
+    small-host-one-worker*) ;;
+    *) return 1 ;;
+  esac
+  case "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB:-}" in
+    ''|0*|*[!0-9]*|??????????????????*) return 1 ;;
+  esac
+  [ "$SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB" -le 12582912 ] || return 1
+  [ "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:-enforce}" = enforce ] || return 1
+  [ "${SIMPLE_SHARD_MEM_CLAMP:-1}" != 0 ] || return 1
+  [ "${SIMPLE_FILE_WORKERS:-1}" = 1 ] || return 1
+  [ "${SIMPLE_MIR_SHARDING:-1}" != 0 ] || return 1
+  [ "${SIMPLE_HIR_CACHE:-1}" != 0 ] || return 1
+  [ "${SIMPLE_PARSE_SHARDING:-1}" != 0 ] || return 1
+  [ "${SIMPLE_HIR_SHARDING:-1}" != 0 ] || return 1
+  [ "${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-0}" != 1 ] || return 1
+  [ -z "${SIMPLE_FILE_WORKER_UNIT+x}" ] || return 1
+  return 0
+}
+
 bootstrap_phase_c_apply_frontend_policy() {
   pcb_single_diagnostic=0
+  pcb_small_host_single=0
   if [ "${BOOTSTRAP_PHASE_C_SINGLE_UNIT_DIAGNOSTIC:-0}" = 1 ]; then
     [ "${SIMPLE_FILE_WORKERS:-}" = 1 ] &&
       [ "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY:-}" = 1 ] &&
@@ -125,8 +158,12 @@ bootstrap_phase_c_apply_frontend_policy() {
         return 1
       }
     pcb_single_diagnostic=1
+  elif [ "${SIMPLE_FILE_WORKERS:-0}" = 1 ] &&
+       [ "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY:-0}" = 1 ] &&
+       bootstrap_phase_c_small_host_single_unit_active "$pure_tool_threads"; then
+    pcb_small_host_single=1
   fi
-  if [ "${SIMPLE_FILE_WORKERS:-0}" = 1 ] && [ "$pure_tool_threads" -lt 2 ] && [ "$pcb_single_diagnostic" != 1 ]; then
+  if [ "${SIMPLE_FILE_WORKERS:-0}" = 1 ] && [ "$pure_tool_threads" -lt 2 ] && [ "$pcb_single_diagnostic" != 1 ] && [ "$pcb_small_host_single" != 1 ]; then
     bootstrap_phase_c_frontend_policy_error "per-file tool builds require at least 2 workers; requested $pure_tool_threads (no compiler launched)"
     return 1
   fi
@@ -150,7 +187,7 @@ bootstrap_phase_c_apply_frontend_policy() {
     return 1
   pcb_effective_budget=${pcb_frontend_rows##*=}
   if ! bootstrap_product_frontend_fanout_host &&
-     [ "${SIMPLE_FILE_WORKERS:-0}" = 1 ] && [ "$pcb_single_diagnostic" != 1 ] && [ "$pcb_effective_budget" -lt 10485760 ]; then
+     [ "${SIMPLE_FILE_WORKERS:-0}" = 1 ] && [ "$pcb_single_diagnostic" != 1 ] && [ "$pcb_small_host_single" != 1 ] && [ "$pcb_effective_budget" -lt 10485760 ]; then
     bootstrap_phase_c_frontend_policy_error "per-file tool build budget $pcb_effective_budget KiB cannot fit the 10485760 KiB coordinator/two-worker floor (no compiler launched)"
     return 1
   fi
@@ -162,6 +199,8 @@ bootstrap_phase_c_apply_frontend_policy() {
       'verification_static_memory_fit=unproven' \
       'verification_current_normal_mir_admission=not-retried' \
       'verification_full_closure_and_strict_gates=unchanged'
+  elif [ "$pcb_small_host_single" = 1 ]; then
+    printf '%s\n' 'verification_memory_mode=small-host-single-unit-low-memory'
   fi
   while IFS= read -r pcb_frontend_setting; do
     export "$pcb_frontend_setting" ||
@@ -242,14 +281,19 @@ bootstrap_phase_c_run_tool_build() {
   fi
   pcb_fw_was_set=${SIMPLE_FILE_WORKERS+x}
   pcb_fw_previous=${SIMPLE_FILE_WORKERS-}
+  pcb_small_host_single=0
+  if bootstrap_phase_c_small_host_single_unit_active "$pcb_threads"; then
+    pcb_small_host_single=1
+  fi
   pcb_file_workers_default=1
   [ "$pcb_threads" -ne 1 ] || pcb_file_workers_default=0
   [ "$pcb_single_requested" != 1 ] || pcb_file_workers_default=1
+  [ "$pcb_small_host_single" != 1 ] || pcb_file_workers_default=1
   SIMPLE_FILE_WORKERS=${SIMPLE_FILE_WORKERS:-$pcb_file_workers_default}
   export SIMPLE_FILE_WORKERS
   pcb_single_was_set=${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY+x}
   pcb_single_previous=${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY-}
-  if [ "$pcb_single_requested" = 1 ]; then
+  if [ "$pcb_single_requested" = 1 ] || [ "$pcb_small_host_single" = 1 ]; then
     SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1
     export SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY
   fi

@@ -25,6 +25,28 @@ use os.apps.archive_manager.archive_model.{
     archive_basename, archive_replace_extension, archive_parse_nonneg_int
 }
 
+pub val ARCHIVE_MAX_ENTRIES: i64 = 4096
+pub val ARCHIVE_MAX_VISIBLE_ROWS: i64 = 24
+pub val ARCHIVE_MAX_QUERY_LEN: i32 = 128
+
+fn _cap_archive_query(s: text, max_chars: i32) -> text:
+    if (s.len() as i32) <= max_chars:
+        return s
+    var parts: [text] = []
+    var count: i32 = 0
+    for ch in s:
+        if count >= max_chars:
+            break
+        parts.push(ch)
+        count = count + 1
+    parts.join("")
+
+fn _build_path_index(entries: [ArchiveEntry]) -> Dict<text, bool>:
+    var idx: Dict<text, bool> = {}
+    for e in entries:
+        idx[e.path] = entry_kind_is_dir(e.kind)
+    idx
+
 # =========================================================================
 # ArchiveManagerApp
 # =========================================================================
@@ -33,6 +55,7 @@ pub class ArchiveManagerApp:
     archive_path: text
     format: ArchiveFormat
     entries: [ArchiveEntry]
+    path_is_dir: Dict<text, bool>
     current_dir: text
     selected_index: i64
     extract_target: text
@@ -54,6 +77,7 @@ impl ArchiveManagerApp:
             archive_path: "/home/user/simpleos-sample.spk",
             format: fmt,
             entries: entries,
+            path_is_dir: _build_path_index(entries),
             current_dir: "",
             selected_index: 0,
             extract_target: "/home/user/Extracted",
@@ -74,6 +98,7 @@ impl ArchiveManagerApp:
             archive_path: resolved_path,
             format: fmt,
             entries: [],
+            path_is_dir: {},
             current_dir: "",
             selected_index: -1,
             extract_target: "/home/user/Extracted",
@@ -94,6 +119,7 @@ impl ArchiveManagerApp:
         self.archive_path = resolved
         self.format = fmt
         self.entries = []
+        self.path_is_dir = {}
         self.current_dir = ""
         self.selected_index = -1
         self.search_query = ""
@@ -110,13 +136,16 @@ impl ArchiveManagerApp:
         self.archive_path = path.trim()
         self.format = fmt
         self.entries = []
+        self.path_is_dir = {}
         self.current_dir = ""
         self.search_query = ""
         self.last_extraction = nil
         self.progress_percent = 0
         self.is_open = true
         for raw_entry in loaded_entries:
-            val _ = self.add_entry(raw_entry.path, raw_entry.kind, raw_entry.size)
+            if self.entries.len() >= ARCHIVE_MAX_ENTRIES:
+                break
+            val _ = self._add_entry_internal(raw_entry.path, raw_entry.kind, raw_entry.size, false)
         self.modified = false
         val vis = self.visible_entries()
         self.selected_index = if vis.len() > 0: 0 else: -1
@@ -135,10 +164,12 @@ impl ArchiveManagerApp:
         """Switch archive format and recompute compressed sizes."""
         self.format = fmt
         self.archive_path = archive_replace_extension(self.archive_path, fmt)
-        var updated: [ArchiveEntry] = []
-        for entry in self.entries:
+        var i: i64 = 0
+        val n = self.entries.len()
+        while i < n:
+            val entry = self.entries[i]
             val comp = archive_compressed_estimate(entry.size, fmt, entry.kind)
-            updated = updated.push(ArchiveEntry(
+            self.entries[i] = ArchiveEntry(
                 path: entry.path,
                 name: entry.name,
                 parent_dir: entry.parent_dir,
@@ -146,8 +177,8 @@ impl ArchiveManagerApp:
                 size: entry.size,
                 compressed_size: comp,
                 modified: entry.modified
-            ))
-        self.entries = updated
+            )
+            i = i + 1
         self.modified = true
         val fmt_id = archive_format_id(fmt)
         self.status_message = "Format switched to {fmt_id} ({self.archive_path})"
@@ -172,20 +203,18 @@ impl ArchiveManagerApp:
         var dirs: [ArchiveEntry] = []
         var files: [ArchiveEntry] = []
         val q = self.search_query.trim().lower()
+        val has_q = q != ""
         for entry in self.entries:
             if entry.parent_dir == self.current_dir:
-                val matches_query = (q == "") or entry.name.lower().contains(q)
+                val matches_query = (not has_q) or entry.name.lower().contains(q)
                 if matches_query:
                     if entry_kind_is_dir(entry.kind):
-                        dirs = dirs.push(entry)
+                        dirs.push(entry)
                     else:
-                        files = files.push(entry)
-        var combined: [ArchiveEntry] = []
-        for d in dirs:
-            combined = combined.push(d)
+                        files.push(entry)
         for f in files:
-            combined = combined.push(f)
-        combined
+            dirs.push(f)
+        dirs
 
     pub fn selected_entry() -> ArchiveEntry?:
         val vis = self.visible_entries()
@@ -266,10 +295,7 @@ impl ArchiveManagerApp:
         if norm == "":
             self.status_message = "Invalid directory: {dir_name}"
             return false
-        var exists = false
-        for entry in self.entries:
-            if entry.path == norm and entry_kind_is_dir(entry.kind):
-                exists = true
+        val exists = self.path_is_dir.contains_key(norm) and self.path_is_dir[norm]
         if not exists:
             self.status_message = "Folder not found: {norm}"
             return false
@@ -305,14 +331,8 @@ impl ArchiveManagerApp:
 
     # -- Entry Mutation (Add / Remove) ---------------------------------------
 
-    fn _find_entry_by_path(norm_path: text) -> ArchiveEntry?:
-        for entry in self.entries:
-            if entry.path == norm_path:
-                return Some(entry)
-        nil
-
     fn _has_path(norm_path: text) -> bool:
-        self._find_entry_by_path(norm_path).is_some()
+        self.path_is_dir.contains_key(norm_path)
 
     fn _non_dir_ancestor(norm_path: text) -> text:
         val parts = norm_path.split("/")
@@ -321,15 +341,25 @@ impl ArchiveManagerApp:
         var prefix = ""
         var i: i64 = 0
         while i < parts.len() - 1:
-            if i > 0:
-                prefix = "{prefix}/"
-            prefix = "{prefix}{parts[i]}"
-            val existing = self._find_entry_by_path(prefix)
-            if val Some(entry) = existing:
-                if not entry_kind_is_dir(entry.kind):
-                    return prefix
+            prefix = if i > 0: "{prefix}/{parts[i]}" else: parts[i]
+            if self.path_is_dir.contains_key(prefix) and not self.path_is_dir[prefix]:
+                return prefix
             i = i + 1
         ""
+
+    fn _count_missing_parent_dirs(norm_path: text) -> i64:
+        val parts = norm_path.split("/")
+        if parts.len() <= 1:
+            return 0
+        var missing: i64 = 0
+        var prefix = ""
+        var i: i64 = 0
+        while i < parts.len() - 1:
+            prefix = if i > 0: "{prefix}/{parts[i]}" else: parts[i]
+            if not self.path_is_dir.contains_key(prefix):
+                missing = missing + 1
+            i = i + 1
+        missing
 
     me _ensure_parent_dirs(norm_path: text):
         val parts = norm_path.split("/")
@@ -338,17 +368,15 @@ impl ArchiveManagerApp:
         var prefix = ""
         var i: i64 = 0
         while i < parts.len() - 1:
-            if i > 0:
-                prefix = "{prefix}/"
-            prefix = "{prefix}{parts[i]}"
-            if not self._has_path(prefix):
+            prefix = if i > 0: "{prefix}/{parts[i]}" else: parts[i]
+            if not self.path_is_dir.contains_key(prefix):
                 val built = make_archive_entry(prefix, ArchiveEntryKind.Directory, 0, self.format, "2026-12-02")
                 if val Some(dir_entry) = built:
-                    self.entries = self.entries.push(dir_entry)
+                    self.entries.push(dir_entry)
+                    self.path_is_dir[dir_entry.path] = true
             i = i + 1
 
-    pub me add_entry(rel_path: text, kind: ArchiveEntryKind, size: i64) -> bool:
-        """Add a file, folder, or symlink entry to the archive."""
+    me _add_entry_internal(rel_path: text, kind: ArchiveEntryKind, size: i64, clamp_sel: bool) -> bool:
         val norm = normalize_archive_path(rel_path)
         if norm == "":
             self.status_message = "Invalid entry path: {rel_path}"
@@ -360,15 +388,25 @@ impl ArchiveManagerApp:
         if bad_parent != "":
             self.status_message = "Cannot add entry under non-directory: {bad_parent}"
             return false
+        val needed = self._count_missing_parent_dirs(norm) + 1
+        if self.entries.len() + needed > ARCHIVE_MAX_ENTRIES:
+            self.status_message = "Archive entry limit reached ({ARCHIVE_MAX_ENTRIES})"
+            return false
         self._ensure_parent_dirs(norm)
         val built = make_archive_entry(norm, kind, size, self.format, "2026-12-02")
         if val Some(entry) = built:
-            self.entries = self.entries.push(entry)
+            self.entries.push(entry)
+            self.path_is_dir[entry.path] = entry_kind_is_dir(entry.kind)
             self.modified = true
-            self._clamp_selection()
+            if clamp_sel and self.selected_index < 0:
+                self._clamp_selection()
             self.status_message = "Added {entry.path}"
             return true
         false
+
+    pub me add_entry(rel_path: text, kind: ArchiveEntryKind, size: i64) -> bool:
+        """Add a file, folder, or symlink entry to the archive."""
+        self._add_entry_internal(rel_path, kind, size, true)
 
     pub me remove_entry(rel_path: text) -> bool:
         """Remove an entry (and descendants if it is a folder)."""
@@ -376,18 +414,24 @@ impl ArchiveManagerApp:
         if norm == "":
             self.status_message = "Invalid entry path: {rel_path}"
             return false
+        if not self.path_is_dir.contains_key(norm):
+            self.status_message = "Entry not found: {norm}"
+            return false
         val prefix = "{norm}/"
         var kept: [ArchiveEntry] = []
+        var kept_idx: Dict<text, bool> = {}
         var removed_count: i64 = 0
         for entry in self.entries:
             if entry.path == norm or entry.path.starts_with(prefix):
                 removed_count = removed_count + 1
             else:
-                kept = kept.push(entry)
+                kept.push(entry)
+                kept_idx[entry.path] = entry_kind_is_dir(entry.kind)
         if removed_count == 0:
             self.status_message = "Entry not found: {norm}"
             return false
         self.entries = kept
+        self.path_is_dir = kept_idx
         if self.current_dir == norm or self.current_dir.starts_with(prefix):
             val pair = archive_split_parent_and_name(norm)
             self.current_dir = pair.0
@@ -424,7 +468,7 @@ impl ArchiveManagerApp:
         var extracted: [text] = []
         var total_bytes: i64 = 0
         for entry in self.entries:
-            extracted = extracted.push(entry.path)
+            extracted.push(entry.path)
             total_bytes = total_bytes + entry.size
         val rec = ExtractionRecord(
             target_path: dest,
@@ -454,10 +498,10 @@ impl ArchiveManagerApp:
                 val prefix = "{entry.path}/"
                 for item in self.entries:
                     if item.path == entry.path or item.path.starts_with(prefix):
-                        extracted = extracted.push(item.path)
+                        extracted.push(item.path)
                         total_bytes = total_bytes + item.size
             else:
-                extracted = extracted.push(entry.path)
+                extracted.push(entry.path)
                 total_bytes = entry.size
             val rec = ExtractionRecord(
                 target_path: dest,
@@ -475,9 +519,14 @@ impl ArchiveManagerApp:
         nil
 
     pub me set_search(query: text):
-        self.search_query = query.trim()
-        self._clamp_selection()
+        self.search_query = _cap_archive_query(query.trim(), ARCHIVE_MAX_QUERY_LEN)
         val vis = self.visible_entries()
+        if vis.len() == 0:
+            self.selected_index = -1
+        elif self.selected_index < 0:
+            self.selected_index = 0
+        elif self.selected_index >= vis.len():
+            self.selected_index = vis.len() - 1
         if self.search_query == "":
             self.status_message = "Cleared archive filter ({vis.len()} item(s))"
         else:
@@ -520,21 +569,21 @@ impl ArchiveManagerApp:
         elif action == "archive.format.zip":
             self.set_format(ArchiveFormat.Zip)
         elif action.starts_with("archive.select."):
-            val idx_str = action.slice(15, action.len())
+            val idx_str = action.slice(15, action.byte_len())
             val idx = archive_parse_nonneg_int(idx_str)
             if idx >= 0:
                 self.select_index(idx)
         elif action.starts_with("archive.enter."):
-            val dir_name = action.slice(14, action.len())
+            val dir_name = action.slice(14, action.byte_len())
             val _ = self.enter_dir(dir_name)
         elif action.starts_with("archive.target."):
-            val path_str = action.slice(15, action.len())
+            val path_str = action.slice(15, action.byte_len())
             val _ = self.set_extract_target(path_str)
         elif action.starts_with("archive.open:"):
-            val path_str = action.slice(13, action.len())
+            val path_str = action.slice(13, action.byte_len())
             self.open_sample_archive(path_str)
         elif action.starts_with("archive.search:"):
-            val query_str = action.slice(15, action.len())
+            val query_str = action.slice(15, action.byte_len())
             self.set_search(query_str)
         elif action == "archive.clear_search":
             self.set_search("")
@@ -606,21 +655,32 @@ impl ArchiveManagerApp:
         ])
 
         var entry_rows: [WidgetNode] = [header]
-        if vis.len() == 0:
-            entry_rows = entry_rows.push(text_widget("archive_empty_state", "(Empty folder)"))
+        val vis_len = vis.len()
+        if vis_len == 0:
+            entry_rows.push(text_widget("archive_empty_state", "(Empty folder)"))
         else:
-            var idx: i64 = 0
-            while idx < vis.len():
+            val half = ARCHIVE_MAX_VISIBLE_ROWS / 2
+            var start_idx = self.selected_index - half
+            if start_idx + ARCHIVE_MAX_VISIBLE_ROWS > vis_len:
+                start_idx = vis_len - ARCHIVE_MAX_VISIBLE_ROWS
+            if start_idx < 0:
+                start_idx = 0
+            var end_idx = start_idx + ARCHIVE_MAX_VISIBLE_ROWS
+            if end_idx > vis_len:
+                end_idx = vis_len
+            var idx: i64 = start_idx
+            while idx < end_idx:
                 val item = vis[idx]
                 val is_sel = (idx == self.selected_index)
                 val marker = if is_sel: "> " else: "  "
-                val icon = if entry_kind_is_dir(item.kind): "[DIR] " else: ""
+                val is_dir = entry_kind_is_dir(item.kind)
+                val icon = if is_dir: "[DIR] " else: ""
                 val kind_txt = entry_kind_label(item.kind)
-                val size_txt = if entry_kind_is_dir(item.kind): "-" else: format_archive_bytes(item.size)
-                val comp_txt = if entry_kind_is_dir(item.kind): "-" else: format_archive_bytes(item.compressed_size)
-                val ratio_val = archive_ratio_percent(item.size, item.compressed_size)
-                val ratio_txt = if entry_kind_is_dir(item.kind): "-" else: "{ratio_val}%"
-                val row_id = "archive_row_{idx}"
+                val size_txt = if is_dir: "-" else: format_archive_bytes(item.size)
+                val comp_txt = if is_dir: "-" else: format_archive_bytes(item.compressed_size)
+                val ratio_txt = if is_dir: "-" else: "{archive_ratio_percent(item.size, item.compressed_size)}%"
+                val slot = idx - start_idx
+                val row_id = "archive_row_{slot}"
                 val entry_row = row(row_id, [
                     button("{row_id}_btn", "{marker}{icon}{item.name}", "archive.select.{idx}"),
                     text_widget("{row_id}_type", kind_txt),
@@ -628,7 +688,7 @@ impl ArchiveManagerApp:
                     text_widget("{row_id}_comp", comp_txt),
                     text_widget("{row_id}_ratio", ratio_txt)
                 ])
-                entry_rows = entry_rows.push(entry_row)
+                entry_rows.push(entry_row)
                 idx = idx + 1
 
         val base_name = archive_basename(self.archive_path)
@@ -639,9 +699,14 @@ impl ArchiveManagerApp:
             text_widget("archive_status_detail", self.status_message)
         ])
 
-        val total_raw = format_archive_bytes(self.total_uncompressed_size())
-        val total_comp = format_archive_bytes(self.total_compressed_size())
-        val ratio_all = self.overall_ratio_percent()
+        var sum_raw: i64 = 0
+        var sum_comp: i64 = 0
+        for e in self.entries:
+            sum_raw = sum_raw + e.size
+            sum_comp = sum_comp + e.compressed_size
+        val total_raw = format_archive_bytes(sum_raw)
+        val total_comp = format_archive_bytes(sum_comp)
+        val ratio_all = archive_ratio_percent(sum_raw, sum_comp)
         val fmt_lbl = archive_format_label(self.format)
         val dirty_mark = if self.modified: " *" else: ""
         val status = statusbar(

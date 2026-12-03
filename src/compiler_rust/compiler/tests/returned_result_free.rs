@@ -1,7 +1,9 @@
 //! Free a `Result<Struct, E>` / `Option<Struct>` a call returned, when the
 //! caller provably drops it: the wrapper box (through the fail-closed
 //! `rt_enum_release_fresh`) and the OUTER block of its `Ok`/`Some` payload
-//! (behind the heap-tag check). Inner blocks are never freed.
+//! (behind the heap-tag check). Inline-literal / entry-copied value-struct inner
+//! blocks of the payload are freed with it when solely owned (see
+//! `returned_struct_nested_free.rs`); other inner blocks are never freed.
 //!
 //! Callee side: every result leaf is `Ok(<fresh struct>)` / `Some(<fresh
 //! struct>)` (the #13447 freshness rule for the payload), `Err(<scalar>)` or
@@ -238,8 +240,9 @@ fn releases(mir: &simple_compiler::mir::MirModule, func_name: &str) -> (usize, u
 #[test]
 fn dropped_fresh_wrapped_results_are_freed() {
     let mir = lowered();
-    // three dropped calls: wrapper + outer payload block each
-    assert_eq!(releases(&mir, "drop_ok"), (3, 3));
+    // three dropped calls: wrapper + outer payload block each, plus the
+    // inline inner block of the two literal-payload callees
+    assert_eq!(releases(&mir, "drop_ok"), (3, 5));
 }
 
 #[test]
@@ -255,15 +258,15 @@ fn dropped_alias_wrapped_results_not_freed() {
 fn field_read_wrapped_result_is_freed_on_every_exit() {
     let mir = lowered();
     // `return` inside the `if` plus the fall-through tail.
-    assert_eq!(releases(&mir, "read_ok"), (2, 2));
-    assert_eq!(releases(&mir, "read_ok_cast"), (2, 2));
-    assert_eq!(releases(&mir, "read_some"), (2, 2));
+    assert_eq!(releases(&mir, "read_ok"), (2, 4));
+    assert_eq!(releases(&mir, "read_ok_cast"), (2, 4));
+    assert_eq!(releases(&mir, "read_some"), (2, 4));
 }
 
 #[test]
 fn field_read_wrapped_result_in_loop_body_is_freed() {
     let mir = lowered();
-    assert_eq!(releases(&mir, "read_in_loop"), (1, 1));
+    assert_eq!(releases(&mir, "read_in_loop"), (1, 2));
 }
 
 #[test]

@@ -4,6 +4,7 @@ use std.js.engine.js_error.{JsError, js_script_error, JsLogger, LogLevel, JsBrow
 use std.js.types.pair.{Pair}
 use std.common.binary_io.{f64_to_bits}
 use std.common.js.types.js_string.{js_string_compare, js_string_from_text}
+use std.common.encoding.utf8.{char_from_codepoint}
 use std.js.types.js_types.JsValue
 use std.js.types.js_types.JsObject
 use std.js.types.js_types.JsProperty
@@ -204,6 +205,8 @@ impl JsInterpreter:
                 # named function, so `x instanceof C` answers by its name.
                 if name == "Array" or name == "Object" or name == "Function":
                     return self._nest_out(Ok(self._js_builtin_ctor(name)), 2)
+                if name == "Math" or name == "JSON":
+                    return self._nest_out(Ok(self._js_builtin_namespace(name)), 2)
                 if not self.node_compat_enabled and (name == "require" or name == "process" or name == "Buffer"):
                     return self._nest_out(Err(js_script_error("ReferenceError: {name} is not defined")), 2)
                 # Global object and global scope are one namespace: a name
@@ -1855,6 +1858,40 @@ impl JsInterpreter:
                         return Ok(JsValue.Number(v: js_parse_float_str(s)))
                 return Ok(JsValue.Boolean(v: false))
 
+        # Symbol.for(key): symbols are strings in this engine, so the shared
+        # registry is the key-derived string itself.
+        if is_member and member_method == "for":
+            val callee_obj_name_sf = self.ident_name(member_obj_expr)
+            if callee_obj_name_sf == "Symbol":
+                var sf_key = "undefined"
+                if args.len() > 0:
+                    sf_key = js_to_string(self.eval_expression(args[0], env)?)
+                return Ok(JsValue.String(v: "Symbol.for(" + sf_key + ")"))
+
+        # String.fromCharCode(...units): each argument is ToUint16'd; a
+        # high/low pair joins into one character.
+        if is_member and member_method == "fromCharCode":
+            val callee_obj_name_fc = self.ident_name(member_obj_expr)
+            if callee_obj_name_fc == "String":
+                var units: [i64] = []
+                for fc_arg in args:
+                    val fc_val = self.eval_expression(fc_arg, env)?
+                    units.push(js_to_uint32(to_number(fc_val)) % 65536)
+                var fc_text = ""
+                var fc_i = 0
+                while fc_i < units.len():
+                    val fc_u = units[fc_i]
+                    if fc_u >= 0xD800 and fc_u <= 0xDBFF and fc_i + 1 < units.len() and units[fc_i + 1] >= 0xDC00 and units[fc_i + 1] <= 0xDFFF:
+                        fc_text = fc_text + char_from_codepoint(0x10000 + ((fc_u - 0xD800) * 1024) + (units[fc_i + 1] - 0xDC00))
+                        fc_i = fc_i + 2
+                    elif fc_u >= 0xD800 and fc_u <= 0xDFFF:
+                        fc_text = fc_text + char_from_codepoint(0xFFFD)
+                        fc_i = fc_i + 1
+                    else:
+                        fc_text = fc_text + char_from_codepoint(fc_u)
+                        fc_i = fc_i + 1
+                return Ok(JsValue.String(v: fc_text))
+
         # JSON.stringify
         if is_member and member_method == "stringify":
             val callee_obj_name_js = self.ident_name(member_obj_expr)
@@ -2246,8 +2283,9 @@ impl JsInterpreter:
                     if val Some(fallback_result) = self._member_call_fallback(this_val_for_call, member_method, arg_vals, env):
                         return fallback_result
                 # Trying to call a non-function
-                self.logger.warn("TypeError: {js_to_string(callee_val)} is not a function")
-                return Ok(JsValue.Undefined)
+                if is_member:
+                    return self._throw_type_error(member_method + " is not a function")
+                return self._throw_type_error(js_to_string(callee_val) + " is not a function")
 
     me _uint8_array_prototype_method_name(expr: JsExpression) -> text:
         var resolved_method = ""

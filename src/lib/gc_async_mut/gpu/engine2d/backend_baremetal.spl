@@ -17,6 +17,7 @@ use std.gpu.engine2d.color.{color_a, blend, lerp_color}
 use std.gpu.engine2d.glyph.{glyph_data, glyph_height, glyph_advance, render_text_to_buffer}
 use std.common.string_core.{char_from_code}
 use std.gpu.engine2d.framebuffer_surface.{FramebufferSurface}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
 use std.gpu.engine2d.backend_emu.{
     emu_draw_ellipse, emu_draw_ellipse_filled,
     emu_draw_arc, emu_draw_bezier,
@@ -350,6 +351,8 @@ impl RenderBackend for BaremetalBackend:
                 pi = pi + 1
             print("[e2d-text-probe] bm len={buf.len()} tw={text_w} th={text_h} nz={nz}")
         self.draw_image(x, y, text_w, text_h, buf)
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(buf)
 
     me draw_image(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
         """Blit a pixel array to the framebuffer."""
@@ -470,6 +473,26 @@ impl RenderBackend for BaremetalBackend:
             i = i + 1
         engine2d_readback(copy, "framebuffer_surface")
 
+    me read_pixels_region(x: i32, y: i32, rw: i32, rh: i32) -> [u32]:
+        """Read only the clipped sub-rectangle directly from the framebuffer."""
+        if self.w <= 0 or self.h <= 0 or rw <= 0 or rh <= 0:
+            return []
+        val total = rw * rh
+        var out: [u32] = [0u32; total]
+        var dy = 0
+        while dy < rh:
+            val sy = y + dy
+            if sy >= 0 and sy < self.h:
+                val row_off = dy * rw
+                var dx = 0
+                while dx < rw:
+                    val sx = x + dx
+                    if sx >= 0 and sx < self.w:
+                        out[row_off + dx] = self.fb.framebuffer_read_pixel_argb(sx.to_u32(), sy.to_u32())
+                    dx = dx + 1
+            dy = dy + 1
+        out
+
     fn width() -> i32:
         self.w
 
@@ -510,7 +533,50 @@ impl RenderBackend for BaremetalBackend:
         emu_draw_radial_gradient(self, cx, cy, r, center_color, edge_color)
 
     me draw_rect_blend(x: i32, y: i32, w: i32, h: i32, color: u32):
-        emu_draw_rect_blend(self, x, y, w, h, color)
+        # Avoid emu_draw_rect_blend's full-screen read_pixels() copy on baremetal
+        # (6.3 MiB + 786K pixel reads per call). Fast-path opaque fills to NEON
+        # fill_rect, and blend translucent rects directly row-by-row via
+        # framebuffer_blend_span_argb with a single clipped row buffer.
+        if not self.initialized or w <= 0 or h <= 0 or self.w <= 0 or self.h <= 0:
+            return
+        val a = color_a(color)
+        if a == 0:
+            return
+        if a == 255 and self.mask_buf.len() == 0:
+            self.draw_rect_filled(x, y, w, h, color)
+            return
+        if self.mask_buf.len() > 0:
+            emu_draw_rect_blend(self, x, y, w, h, color)
+            return
+        var x0: i64 = x as i64
+        var y0: i64 = y as i64
+        var x1: i64 = x0 + (w as i64)
+        var y1: i64 = y0 + (h as i64)
+        if self.clip_enabled:
+            val cx0 = self.clip_x as i64
+            val cy0 = self.clip_y as i64
+            val cx1 = cx0 + (self.clip_w as i64)
+            val cy1 = cy0 + (self.clip_h as i64)
+            if x0 < cx0: x0 = cx0
+            if y0 < cy0: y0 = cy0
+            if x1 > cx1: x1 = cx1
+            if y1 > cy1: y1 = cy1
+        if x0 < 0: x0 = 0
+        if y0 < 0: y0 = 0
+        if x1 > (self.w as i64): x1 = self.w as i64
+        if y1 > (self.h as i64): y1 = self.h as i64
+        val rw = (x1 - x0) as i32
+        val rh = (y1 - y0) as i32
+        if rw <= 0 or rh <= 0:
+            return
+        val row_buf: [u32] = [color; rw]
+        var ry: i32 = y0 as i32
+        val ry_end: i32 = y1 as i32
+        while ry < ry_end:
+            self.fb.framebuffer_blend_span_argb((x0 as i32).to_u32(), ry.to_u32(), row_buf, 0, rw)
+            ry = ry + 1
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(row_buf)
 
     me draw_image_blend(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
         # draw_image already alpha-blends directly against the framebuffer.
@@ -551,6 +617,8 @@ impl Engine2DExtended for BaremetalBackend:
         var buf: [u32] = [bg; buf_size]
         buf = render_text_to_buffer(buf, text_w, text_h, 0, 0, text_val, fg, font_size)
         self.draw_image(x, y, text_w, text_h, buf)
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(buf)
 
 # ============================================================================
 # Internal Helpers

@@ -1,6 +1,8 @@
 # DesktopShell extension owner extracted from shell.spl.
 use os.desktop.shell.*
 
+val _WM_TRACE: bool = false
+
 impl DesktopShell:
     me run(executor: Engine2dWmFrameExecutor):
         """Main desktop shell loop.
@@ -25,7 +27,8 @@ impl DesktopShell:
 
         Apps that own the remote-window protocol publish their surface through
         WmService. Other successful launches are materialized immediately as a
-        compositor-owned surface. A failed launch leaves no visible window.
+        compositor-owned surface. Built-in primitive tools materialize as
+        interactive GUI/document windows when no external binary is present.
         """
         if not self.launcher_initialized:
             launcher_init()
@@ -35,6 +38,8 @@ impl DesktopShell:
             log_info("[desktop] " + "[shell] launched (baremetal): {name} pid={pid}")
             if not self.materialize_process_launch(name, pid.to_u64()):
                 log_info("[desktop] " + "[shell] baremetal materialization failed for {name} pid={pid}")
+        elif self.open_builtin_primitive_tool(name):
+            log_info("[desktop] " + "[shell] opened built-in primitive tool: {name}")
         else:
             log_info("[desktop] " + "[shell] launcher launch failed for {name}; no window created")
 
@@ -76,7 +81,7 @@ impl DesktopShell:
         if _WM_TRACE: serial_println("[wm-render-step] at=scene-revision")
         val scene_revision = self.runtime_scene_revision()
         if _WM_TRACE: serial_println("[wm-render-step] at=taskbar-revision")
-        val taskbar_revision = self.runtime_taskbar_revision()
+        val taskbar_revision = simpleos_runtime_taskbar_revision(taskbar, self.clock_text)
         if _WM_TRACE: serial_println("[wm-render-step] at=content-frames scene_revision={scene_revision}")
         val content_frames = self.runtime_content_frames(scene_revision)
         self.admit_dirty_frame_damage(scene_revision, taskbar_revision)
@@ -466,16 +471,19 @@ impl DesktopShell:
                         val render_h = content_paint_full_height(
                             content_h, surface.scroll_y
                         )
-                        var cache = WebRenderPixelArtifactCache.create(content_w, render_h, "software")
                         var cache_index = -1
                         var cache_scan = 0
                         while cache_scan < self.baremetal_web_cache_ids.len():
                             if self.baremetal_web_cache_ids[cache_scan] == surface.id as i64:
                                 cache_index = cache_scan
                             cache_scan = cache_scan + 1
-                        if cache_index >= 0:
-                            cache = self.baremetal_web_caches[cache_index]
+                        var cache = if cache_index >= 0:
+                            self.baremetal_web_caches[cache_index]
+                        else:
+                            WebRenderPixelArtifactCache.create(content_w, render_h, "software")
                         if cache.width != content_w or cache.height != render_h:
+                            if cache.pixel_cache.last_pixels.len() > 0:
+                                heap_release_sole_u32_array(cache.pixel_cache.last_pixels)
                             cache = WebRenderPixelArtifactCache.create(content_w, render_h, "software")
                         val content_revision = simple_web_content_revision_with_theme(
                             content_theme_id, surface.title, surface.content_html,
@@ -497,14 +505,14 @@ impl DesktopShell:
                             surface.content_handle
                         )
                         if length == content_w * content_h:
-                            var pixels: [u32] = []
+                            var pixels: [u32] = [0u32; length]
                             var pixel: i64 = 0
                             while pixel < length:
-                                pixels.push(pixel_content_store_color(
+                                pixels[pixel] = pixel_content_store_color(
                                     self.compositor.pixel_content_registry_addr,
                                     surface.content_handle,
                                     pixel
-                                ))
+                                )
                                 pixel = pixel + 1
                             # Same active-or-default resolution as the web
                             # branch above: the compositor admits a frame only
@@ -588,3 +596,21 @@ impl DesktopShell:
             running: running,
             tray: tray
         )
+
+    me _evict_baremetal_web_cache(window_id: i64):
+        """Release and drop retained baremetal web pixel cache entries on window close."""
+        var kept_ids: [i64] = []
+        var kept_caches: [WebRenderPixelArtifactCache] = []
+        var i: i64 = 0
+        while i < self.baremetal_web_cache_ids.len():
+            val cid = self.baremetal_web_cache_ids[i]
+            val cache = self.baremetal_web_caches[i]
+            if cid == window_id:
+                if cache.pixel_cache.last_pixels.len() > 0:
+                    heap_release_sole_u32_array(cache.pixel_cache.last_pixels)
+            else:
+                kept_ids.push(cid)
+                kept_caches.push(cache)
+            i = i + 1
+        self.baremetal_web_cache_ids = kept_ids
+        self.baremetal_web_caches = kept_caches

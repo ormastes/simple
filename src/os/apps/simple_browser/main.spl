@@ -72,13 +72,16 @@ fn _read_file_via_vfs(path: text) -> text?:
     val handle = vfs_open(path, _O_RDONLY)
     if handle < 0:
         return nil
-    var text_out = ""
+    var lines: [text] = []
     var line = vfs_read_line(handle)
     while line != "":
-        text_out = "{text_out}{line}\n"
+        lines.push(line)
         line = vfs_read_line(handle)
     vfs_close(handle)
-    if text_out == "": nil else: text_out
+    if lines.len() == 0:
+        return nil
+    val joined = lines.join("\n")
+    "{joined}\n"
 
 fn _read_bytes_via_vfs(path: text) -> [u8]:
     val guest_path = if path.starts_with("/"): path else: "/" + path
@@ -116,18 +119,28 @@ fn _ppm_header(width: i32, height: i32) -> text:
     "P6\n{width} {height}\n255\n"
 
 fn _pixels_to_ppm_bytes(pixels: [u32], width: i32, height: i32) -> [u8]:
-    """Encode an 0xAARRGGBB pixel buffer as a binary PPM (P6) byte stream —
-    the framebuffer-capture artifact for the board gate. Fixed 160x120 (19.2K
-    px) smoke-test viewport to keep the per-pixel array-append loop cheap."""
-    var out: [u8] = rt_text_to_bytes(_ppm_header(width, height))
-    var i: i32 = 0
-    val total = width * height
-    while i < total:
+    """Encode an 0xAARRGGBB pixel buffer as a binary PPM (P6) byte stream in O(N)
+    with a single pre-allocated output byte array."""
+    if width <= 0 or height <= 0:
+        return []
+    val total64: i64 = (width as i64) * (height as i64)
+    if total64 <= 0 or total64 > pixels.len():
+        return []
+    val header: [u8] = rt_text_to_bytes(_ppm_header(width, height))
+    val hlen: i64 = header.len()
+    var out: [u8] = [0u8; hlen + total64 * 3]
+    var h: i64 = 0
+    while h < hlen:
+        out[h] = header[h]
+        h = h + 1
+    var i: i64 = 0
+    var pos: i64 = hlen
+    while i < total64:
         val px = pixels[i]
-        val r = ((px >> 16) & 0xFFu32) as u8
-        val g = ((px >> 8) & 0xFFu32) as u8
-        val b = (px & 0xFFu32) as u8
-        out = out + [r, g, b]
+        out[pos] = ((px >> 16) & 0xFFu32) as u8
+        out[pos + 1] = ((px >> 8) & 0xFFu32) as u8
+        out[pos + 2] = (px & 0xFFu32) as u8
+        pos = pos + 3
         i = i + 1
     out
 

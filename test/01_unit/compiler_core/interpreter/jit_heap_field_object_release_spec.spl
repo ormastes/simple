@@ -20,11 +20,21 @@
 # its own contents (a wrong free lets those reuse the block; with
 # SIMPLE_MEM_HARDEN=1 a double free exits 86).
 #
+# Run it three ways (bin/simple test <this file>):
+#   plain                             values and RSS budgets
+#   SIMPLE_MEM_HARDEN=1               a double rt_free of an instance block
+#                                     aborts with exit 86
+#   SIMPLE_ARRAY_FREE_QUARANTINE=1    a second rt_array_free of one buffer, or a
+#                                     read of a freed one, aborts (exit 134, an
+#                                     [array-free-quarantine] HIT line). The
+#                                     RSS budgets are skipped: the quarantine
+#                                     keeps freed buffers on purpose.
+#
 # @jit_spec_entry
 # RSS only moves on the JIT lane; the interpreter never leaked.
 
 use std.spec.step
-use std.io_runtime.{file_exists, file_read}
+use std.io_runtime.{file_exists, file_read, env_get}
 
 class Pt:
     x: i64
@@ -108,6 +118,14 @@ fn _rss_kb() -> i64:
                 if kb > 0:
                     return kb
     -1
+
+# The RSS budget. The quarantine keeps every freed buffer on purpose, so
+# under SIMPLE_ARRAY_FREE_QUARANTINE=1 only the values and the absence of
+# a HIT are checked.
+fn _growth_ok(before: i64, after: i64) -> bool:
+    if env_get("SIMPLE_ARRAY_FREE_QUARANTINE") == "1":
+        return true
+    after - before < 16384
 
 # Allocate fresh blocks, arrays and strings that would reuse a wrongly freed one.
 fn churn() -> i64:
@@ -448,7 +466,7 @@ describe "seed JIT releases the heap field values of a freed instance":
         expect(acc).to_equal(499500 + 5000 + 499999500000 + 5000000)
         expect(before > 0).to_equal(true)
         print "[rss] array field x1000000: before_kb={before} after_kb={after}"
-        expect(after - before < 16384).to_equal(true)
+        expect(_growth_ok(before, after)).to_equal(true)
 
     it "fresh string field: 500,000 instances stay under 16 MB of RSS growth":
         step("Verify: exact result and no per-instance RSS growth")
@@ -458,7 +476,7 @@ describe "seed JIT releases the heap field values of a freed instance":
         val after = _rss_kb()
         expect(acc).to_equal(1000 + 3890 + 500000 + 3388890)
         print "[rss] string field x500000: before_kb={before} after_kb={after}"
-        expect(after - before < 16384).to_equal(true)
+        expect(_growth_ok(before, after)).to_equal(true)
 
     it "nested class literal field: 500,000 instances stay under 16 MB of RSS growth":
         step("Verify: exact result and no per-instance RSS growth")
@@ -468,7 +486,7 @@ describe "seed JIT releases the heap field values of a freed instance":
         val after = _rss_kb()
         expect(acc).to_equal(499500 + 2000 + 124999750000 + 1000000)
         print "[rss] nested field x500000: before_kb={before} after_kb={after}"
-        expect(after - before < 16384).to_equal(true)
+        expect(_growth_ok(before, after)).to_equal(true)
 
     it "two-level literal with an array and a string: 500,000 instances stay flat":
         step("Verify: exact result and no per-instance RSS growth")
@@ -478,7 +496,7 @@ describe "seed JIT releases the heap field values of a freed instance":
         val after = _rss_kb()
         expect(acc).to_equal(6000 + 3000000)
         print "[rss] deep field x500000: before_kb={before} after_kb={after}"
-        expect(after - before < 16384).to_equal(true)
+        expect(_growth_ok(before, after)).to_equal(true)
 
     it "array field released on a continue edge":
         step("Verify: exact result and no per-instance RSS growth")
@@ -488,7 +506,7 @@ describe "seed JIT releases the heap field values of a freed instance":
         val after = _rss_kb()
         expect(acc).to_equal(1000 + 1000000)
         print "[rss] field continue x1000000: before_kb={before} after_kb={after}"
-        expect(after - before < 16384).to_equal(true)
+        expect(_growth_ok(before, after)).to_equal(true)
 
     it "class with array buffers created and released in a loop: 2,000 frames stay flat":
         step("Verify: exact result; 2,000 x 64 KB of buffers would be 128 MB if kept")
@@ -498,7 +516,7 @@ describe "seed JIT releases the heap field values of a freed instance":
         val after = _rss_kb()
         expect(acc).to_equal(19900 + 833400 + 1999000 + 8334000)
         print "[rss] frame buffers x2000: before_kb={before} after_kb={after}"
-        expect(after - before < 16384).to_equal(true)
+        expect(_growth_ok(before, after)).to_equal(true)
 
 describe "seed JIT keeps a field value that something else holds":
     it "a field value stored into a global":
@@ -543,7 +561,7 @@ describe "seed JIT releases a static or method factory result":
         val after = _rss_kb()
         expect(acc).to_equal(499500 + 1000 + 124999750000 + 500000)
         print "[rss] static factory x500000: before_kb={before} after_kb={after}"
-        expect(after - before < 16384).to_equal(true)
+        expect(_growth_ok(before, after)).to_equal(true)
 
     it "static factory returning a local, result lent to a borrowing receiver":
         step("Verify: exact result and no per-instance RSS growth")
@@ -553,7 +571,7 @@ describe "seed JIT releases a static or method factory result":
         val after = _rss_kb()
         expect(acc).to_equal(999000 + 1000 + 999999000000 + 1000000)
         print "[rss] static factory local x1000000: before_kb={before} after_kb={after}"
-        expect(after - before < 16384).to_equal(true)
+        expect(_growth_ok(before, after)).to_equal(true)
 
     it "method factory: 1,000,000 results stay under 16 MB of RSS growth":
         step("Verify: exact result and no per-instance RSS growth")
@@ -563,7 +581,7 @@ describe "seed JIT releases a static or method factory result":
         val after = _rss_kb()
         expect(acc).to_equal(8000 + 8000000)
         print "[rss] method factory x1000000: before_kb={before} after_kb={after}"
-        expect(after - before < 16384).to_equal(true)
+        expect(_growth_ok(before, after)).to_equal(true)
 
     it "method factory called on self":
         step("Verify: exact result and no per-instance RSS growth")
@@ -573,7 +591,7 @@ describe "seed JIT releases a static or method factory result":
         val after = _rss_kb()
         expect(acc).to_equal(8000 + 8000000)
         print "[rss] self factory x1000000: before_kb={before} after_kb={after}"
-        expect(after - before < 16384).to_equal(true)
+        expect(_growth_ok(before, after)).to_equal(true)
 
     it "static factory temporary consumed by a field read":
         step("Verify: exact result and no per-instance RSS growth")
@@ -583,7 +601,7 @@ describe "seed JIT releases a static or method factory result":
         val after = _rss_kb()
         expect(acc).to_equal(499500 + 499999500000)
         print "[rss] static temporary x1000000: before_kb={before} after_kb={after}"
-        expect(after - before < 16384).to_equal(true)
+        expect(_growth_ok(before, after)).to_equal(true)
 
 describe "seed JIT keeps an instance a static or method factory lets escape":
     it "a static factory returns a cached instance":

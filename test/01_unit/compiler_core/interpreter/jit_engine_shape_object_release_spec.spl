@@ -1,24 +1,48 @@
-# @tag:in-development
-# Tracks: doc/08_tracking/todo/todo_db.sdn row 611 (heap field values of a factory-built, lent instance)
 # Purpose and audience: executable specification evidence for the owning engineering team.
-# bug: doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md (todo 611, "Not covered")
+# bug: doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md (todo 611, "Fix 6")
+# design: same file, "Fix 6 design"
 #
-# Expected to FAIL until the seed JIT can free the field values of an
-# instance that comes from a factory and is lent to its own methods. This is
-# the shape of a per-frame engine object: `Engine2D.create_with_backend(..)`,
-# drawing calls on it, `shutdown()`, then the instance dies while its
-# buffers stay allocated (measured 2026-12-03: 20,000 such frames of 64 KB
-# keep 1.33 GB on the seed JIT, before and after todo 611 "Fix 5").
+# The per-frame engine shape: an instance that comes from a FACTORY and is
+# LENT to its own methods (`me` methods included), then dies:
 #
-# The literal-bound, never-lent sibling of this shape is released and is
-# pinned green in jit_heap_field_object_release_spec.spl ("class with array
-# buffers created and released in a loop").
+#     var eng = Eng.create(64)
+#     eng.clear(i)
+#     acc = acc + eng.checksum() + eng.shutdown()
+#
+# Fix 5 freed a field value only for a literal-bound, never-lent local, so
+# every frame kept its buffers (measured 2026-12-03: 20,000 such frames of
+# 64 KB kept 1.33 GB). The seed JIT now frees them when
+#   - the factory fills the field with a fresh value nothing else holds, and
+#   - no body the instance is lent to holds or replaces that field.
+#
+# Positive examples: 2,000 frames of 64 KB stay under 16 MB of RSS growth
+# (128 MB if kept). Negative examples: the field value is held, replaced or
+# already freed somewhere. It must NOT be freed with the instance: after the
+# loop, fresh same-size arrays are allocated (`churn`), and every kept value
+# must still read its own contents.
+#
+# Run it three ways (bin/simple test <this file>):
+#   plain                             values and RSS budgets
+#   SIMPLE_MEM_HARDEN=1               a double rt_free of an instance block
+#                                     aborts with exit 86
+#   SIMPLE_ARRAY_FREE_QUARANTINE=1    a second rt_array_free of one buffer,
+#                                     or a read of a freed one, aborts with
+#                                     exit 134 and an [array-free-quarantine]
+#                                     HIT line. HARDEN does not see those, so
+#                                     this mode is what makes the "shutdown
+#                                     already frees the field" examples
+#                                     behavioural.
 #
 # @jit_spec_entry
 # RSS only moves on the JIT lane; the interpreter never leaked.
 
 use std.spec.step
-use std.io_runtime.{file_exists, file_read}
+use std.io_runtime.{file_exists, file_read, env_get}
+
+@unsafe(reason: "raw runtime ABI for rt_array_free; frees the array's buffer", capabilities: [ffi])
+extern fn rt_array_free<T>(array: [T])
+
+# ---- positive shapes: frame-sized buffers -------------------------------------
 
 class Eng:
     pixels: [i64]
@@ -28,14 +52,29 @@ class Eng:
     static fn create(w: i64) -> Eng:
         Eng(pixels: [0; 4096], depth: [0; 4096], w: w)
 
+    static fn create_default() -> Eng:
+        Eng.create(64)
+
+    static fn create_cleared(w: i64) -> Eng:
+        var e = Eng(pixels: [0; 4096], depth: [0; 4096], w: w)
+        e.clear(7)
+        e
+
     me clear(c: i64):
         self.pixels[0] = c
+
+    me draw(c: i64):
+        self.clear(c)
+        self.depth[1] = c
 
     fn checksum() -> i64:
         self.pixels[0] + self.depth[1] + self.w
 
     fn shutdown() -> i64:
         0
+
+fn eng_total(e: Eng) -> i64:
+    e.pixels[0] + e.depth[1] + e.w + e.pixels.len()
 
 fn _rss_kb() -> i64:
     if file_exists("/proc/self/status"):
@@ -45,6 +84,14 @@ fn _rss_kb() -> i64:
                 if kb > 0:
                     return kb
     -1
+
+# The RSS budget. The quarantine keeps every freed buffer on purpose, so
+# under SIMPLE_ARRAY_FREE_QUARANTINE=1 only the values and the absence of
+# a HIT are checked.
+fn _growth_ok(before: i64, after: i64) -> bool:
+    if env_get("SIMPLE_ARRAY_FREE_QUARANTINE") == "1":
+        return true
+    after - before < 16384
 
 fn frames(n: i64) -> i64:
     var i = 0
@@ -56,6 +103,300 @@ fn frames(n: i64) -> i64:
         i = i + 1
     acc
 
+fn frames_lent_to_function(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        var eng = Eng.create(64)
+        eng.clear(i)
+        acc = acc + eng_total(eng)
+        i = i + 1
+    acc
+
+fn frames_factory_chain(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        var eng = Eng.create_default()
+        eng.draw(i)
+        acc = acc + eng.checksum()
+        i = i + 1
+    acc
+
+fn frames_factory_local(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val eng = Eng.create_cleared(64)
+        acc = acc + eng.checksum() + i
+        i = i + 1
+    acc
+
+# ---- negative shapes: small buffers that `churn` would reuse ------------------
+
+var g_items: [i64] = [0, 0, 0, 0]
+var g_shared: [i64] = [41, 42, 43, 44]
+var g_rows: [[i64]] = []
+
+class Holder:
+    rows: [[i64]]
+
+class Sm:
+    buf: [i64]
+    aux: [i64]
+    n: i64
+
+    static fn create(i: i64) -> Sm:
+        Sm(buf: [i, 7, 8, 9], aux: [i, 1, 2, 3], n: 1)
+
+    # A factory that parks the value it is about to store.
+    static fn create_parked(i: i64) -> Sm:
+        val e = Sm(buf: [i, 7, 8, 9], aux: [i, 1, 2, 3], n: 1)
+        g_items = e.buf
+        e
+
+    # A factory whose result's own method parks a field.
+    static fn create_then_park(i: i64) -> Sm:
+        var e = Sm(buf: [i, 7, 8, 9], aux: [i, 1, 2, 3], n: 1)
+        e.park()
+        e
+
+    # A factory that stores a shared array.
+    static fn create_shared(i: i64) -> Sm:
+        Sm(buf: g_shared, aux: [i, 1, 2, 3], n: 1)
+
+    me touch(c: i64):
+        self.aux[1] = c
+
+    me park():
+        g_items = self.buf
+
+    # A bare field read: `buf` is `self.buf`, resolved only at lowering.
+    fn park_bare():
+        g_items = buf
+
+    me park_through():
+        self.park()
+
+    fn buffer() -> [i64]:
+        self.buf
+
+    fn give(h: Holder):
+        h.rows.push(self.buf)
+
+    me push_global():
+        g_rows.push(self.buf)
+
+    me replace_with_shared():
+        self.buf = g_shared
+
+    me take_from(o: Sm):
+        self.buf = o.buf
+
+    # Frees the buffer and leaves the field dangling: the instance must not
+    # free it a second time (exit 86 with SIMPLE_MEM_HARDEN=1).
+    me free_buf():
+        unsafe(capabilities: [ffi]): rt_array_free(self.buf)
+
+    # The same through a helper: the field is passed on and freed there.
+    me free_buf_through():
+        release_array(self.buf)
+
+    fn first() -> i64:
+        self.buf[0] + self.aux[0]
+
+fn release_array(a: [i64]):
+    unsafe(capabilities: [ffi]): rt_array_free(a)
+
+var g_cached: Sm = Sm(buf: [500, 7, 8, 9], aux: [500, 1, 2, 3], n: 1)
+
+fn cached_sm() -> Sm:
+    g_cached
+
+fn park_fn(e: Sm):
+    g_items = e.buf
+
+# Allocate fresh arrays that would reuse a wrongly freed one.
+fn churn() -> i64:
+    var i = 0
+    var acc = 0
+    var arrs: [[i64]] = []
+    while i < 4000:
+        arrs.push([-5, -6, -7, -8])
+        i = i + 1
+    for a in arrs:
+        acc = acc + a[0] + 10
+    acc
+
+fn n_me_stores_field_to_global() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        var e = Sm.create(i)
+        e.touch(i)
+        e.park()
+        acc = acc + e.n
+        i = i + 1
+    acc + churn() + g_items[0] + g_items[1] + g_items[3]
+
+fn n_me_stores_field_transitively() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        var e = Sm.create(i)
+        e.park_through()
+        acc = acc + e.n
+        i = i + 1
+    acc + churn() + g_items[0] + g_items[1] + g_items[3]
+
+fn n_method_stores_bare_field_to_global() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val e = Sm.create(i)
+        e.park_bare()
+        acc = acc + e.n
+        i = i + 1
+    acc + churn() + g_items[0] + g_items[1] + g_items[3]
+
+fn n_method_returns_field() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        var e = Sm.create(i)
+        e.touch(i)
+        g_items = e.buffer()
+        acc = acc + e.n
+        i = i + 1
+    acc + churn() + g_items[0] + g_items[1] + g_items[3]
+
+fn n_method_pushes_field_into_object() -> i64:
+    var i = 0
+    var acc = 0
+    val h = Holder(rows: [])
+    while i < 1000:
+        var e = Sm.create(i)
+        e.touch(i)
+        e.give(h)
+        acc = acc + e.n
+        i = i + 1
+    acc = acc + churn()
+    var k = 0
+    while k < 1000:
+        acc = acc + h.rows[k][0] + h.rows[k][3]
+        k = k + 1
+    acc
+
+fn n_me_pushes_field_into_global() -> i64:
+    var i = 0
+    var acc = 0
+    g_rows = []
+    while i < 1000:
+        var e = Sm.create(i)
+        e.push_global()
+        acc = acc + e.n
+        i = i + 1
+    acc = acc + churn()
+    var k = 0
+    while k < 1000:
+        acc = acc + g_rows[k][0] + g_rows[k][3]
+        k = k + 1
+    acc
+
+fn n_fields_moved_between_instances() -> i64:
+    var i = 0
+    var acc = 0
+    var keep = Sm.create(-1)
+    while i < 1000:
+        var e = Sm.create(i)
+        keep.take_from(e)
+        acc = acc + e.n
+        i = i + 1
+    acc + churn() + keep.buf[0] + keep.buf[1] + keep.buf[3]
+
+fn n_factory_returns_cached_instance() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        var e = cached_sm()
+        e.touch(i)
+        acc = acc + e.first()
+        i = i + 1
+    acc + churn() + g_cached.buf[0] + g_cached.buf[3] + g_cached.aux[1]
+
+fn n_factory_parks_field() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        var e = Sm.create_parked(i)
+        e.touch(i)
+        acc = acc + e.n
+        i = i + 1
+    acc + churn() + g_items[0] + g_items[1] + g_items[3]
+
+fn n_factory_result_method_parks_field() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        var e = Sm.create_then_park(i)
+        e.touch(i)
+        acc = acc + e.n
+        i = i + 1
+    acc + churn() + g_items[0] + g_items[1] + g_items[3]
+
+fn n_factory_stores_shared_array() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        var e = Sm.create_shared(i)
+        e.touch(i)
+        acc = acc + e.n
+        i = i + 1
+    acc + churn() + g_shared[0] + g_shared[3]
+
+fn n_me_replaces_field_with_shared() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        var e = Sm.create(i)
+        e.replace_with_shared()
+        acc = acc + e.n
+        i = i + 1
+    acc + churn() + g_shared[0] + g_shared[3]
+
+fn n_shutdown_already_frees_field() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        var e = Sm.create(i)
+        e.touch(i)
+        acc = acc + e.first()
+        e.free_buf()
+        i = i + 1
+    acc + churn()
+
+fn n_shutdown_frees_field_through_helper() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        var e = Sm.create(i)
+        e.touch(i)
+        acc = acc + e.first()
+        e.free_buf_through()
+        i = i + 1
+    acc + churn()
+
+fn n_lent_function_parks_field() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        var e = Sm.create(i)
+        e.touch(i)
+        park_fn(e)
+        acc = acc + e.n
+        i = i + 1
+    acc + churn() + g_items[0] + g_items[1] + g_items[3]
+
 describe "seed JIT releases the buffers of a factory-built engine object per frame":
     it "2,000 frames of a created, drawn-on and shut-down engine stay under 16 MB":
         step("Verify: exact result; 2,000 x 64 KB of buffers is 128 MB if kept")
@@ -66,4 +407,79 @@ describe "seed JIT releases the buffers of a factory-built engine object per fra
         expect(acc).to_equal(19900 + 12800 + 1999000 + 128000)
         expect(before > 0).to_equal(true)
         print "[rss] engine frames x2000: before_kb={before} after_kb={after}"
-        expect(after - before < 16384).to_equal(true)
+        expect(_growth_ok(before, after)).to_equal(true)
+
+    it "an engine lent to a borrowing function":
+        var acc = frames_lent_to_function(200)
+        val before = _rss_kb()
+        acc = acc + frames_lent_to_function(2000)
+        val after = _rss_kb()
+        expect(acc).to_equal(19900 + 200 * 4160 + 1999000 + 2000 * 4160)
+        print "[rss] engine lent to function x2000: before_kb={before} after_kb={after}"
+        expect(_growth_ok(before, after)).to_equal(true)
+
+    it "an engine from a factory that calls a factory, drawn by a me method that calls a me method":
+        var acc = frames_factory_chain(200)
+        val before = _rss_kb()
+        acc = acc + frames_factory_chain(2000)
+        val after = _rss_kb()
+        expect(acc).to_equal(2 * 19900 + 12800 + 2 * 1999000 + 128000)
+        print "[rss] engine factory chain x2000: before_kb={before} after_kb={after}"
+        expect(_growth_ok(before, after)).to_equal(true)
+
+    it "an engine from a factory that builds, clears and returns a local":
+        var acc = frames_factory_local(200)
+        val before = _rss_kb()
+        acc = acc + frames_factory_local(2000)
+        val after = _rss_kb()
+        expect(acc).to_equal(200 * 71 + 19900 + 2000 * 71 + 1999000)
+        print "[rss] engine factory local x2000: before_kb={before} after_kb={after}"
+        expect(_growth_ok(before, after)).to_equal(true)
+
+describe "seed JIT keeps a field value that is held, replaced or freed elsewhere":
+    it "a me method that stores the field into a global":
+        expect(n_me_stores_field_to_global()).to_equal(1000 + 20000 + 999 + 7 + 9)
+
+    it "a me method that reaches the storing method through another method":
+        expect(n_me_stores_field_transitively()).to_equal(1000 + 20000 + 999 + 7 + 9)
+
+    it "a method that stores the field through a bare field name":
+        expect(n_method_stores_bare_field_to_global()).to_equal(1000 + 20000 + 999 + 7 + 9)
+
+    it "a method that returns the field":
+        expect(n_method_returns_field()).to_equal(1000 + 20000 + 999 + 7 + 9)
+
+    it "a method that pushes the field into another object":
+        expect(n_method_pushes_field_into_object()).to_equal(1000 + 20000 + 499500 + 9000)
+
+    it "a me method that pushes the field into a global array":
+        expect(n_me_pushes_field_into_global()).to_equal(1000 + 20000 + 499500 + 9000)
+
+    it "a field moved from one instance into another":
+        expect(n_fields_moved_between_instances()).to_equal(1000 + 20000 + 999 + 7 + 9)
+
+    it "a factory that returns a cached instance":
+        expect(n_factory_returns_cached_instance()).to_equal(1000 * 1000 + 20000 + 500 + 9 + 999)
+
+    it "a factory that parks the field value it stores":
+        expect(n_factory_parks_field()).to_equal(1000 + 20000 + 999 + 7 + 9)
+
+    it "a factory whose result parks its field through a method":
+        expect(n_factory_result_method_parks_field()).to_equal(1000 + 20000 + 999 + 7 + 9)
+
+    it "a factory that stores a shared array":
+        expect(n_factory_stores_shared_array()).to_equal(1000 + 20000 + 41 + 44)
+
+    it "a me method that replaces the field with a shared array":
+        expect(n_me_replaces_field_with_shared()).to_equal(1000 + 20000 + 41 + 44)
+
+    # Behavioural under SIMPLE_ARRAY_FREE_QUARANTINE=1: a release that also
+    # freed the field would be the second rt_array_free of that buffer.
+    it "a shutdown method that already frees the field":
+        expect(n_shutdown_already_frees_field()).to_equal(999000 + 20000)
+
+    it "a shutdown method that frees the field through a helper":
+        expect(n_shutdown_frees_field_through_helper()).to_equal(999000 + 20000)
+
+    it "a borrowing function that stores the field into a global":
+        expect(n_lent_function_parks_field()).to_equal(1000 + 20000 + 999 + 7 + 9)

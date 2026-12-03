@@ -82,12 +82,17 @@ static void simple_tls_sigpipe_end(SimpleTlsSigpipeMask *mask) {
     if (!mask->was_pending && sigpending(&pending) == 0 &&
         sigismember(&pending, SIGPIPE) == 1) {
         sigset_t only_sigpipe;
-        struct timespec no_wait;
         sigemptyset(&only_sigpipe);
         sigaddset(&only_sigpipe, SIGPIPE);
+#if defined(__APPLE__)
+        int caught_sig = 0;
+        (void)sigwait(&only_sigpipe, &caught_sig);
+#else
+        struct timespec no_wait;
         no_wait.tv_sec = 0;
         no_wait.tv_nsec = 0;
         (void)sigtimedwait(&only_sigpipe, NULL, &no_wait);
+#endif
     }
     (void)pthread_sigmask(SIG_SETMASK, &mask->previous, NULL);
 }
@@ -366,6 +371,15 @@ static int64_t simple_tls_connect_impl(
         ? existing_fd
         : simple_tls_connect_socket(host, port, deadline_ms, numeric_only);
     if (connection->fd < 0) goto cleanup;
+#ifdef SO_NOSIGPIPE
+    {
+        int nosigpipe_enabled = 1;
+        (void)setsockopt(
+            connection->fd, SOL_SOCKET, SO_NOSIGPIPE,
+            &nosigpipe_enabled, sizeof(nosigpipe_enabled)
+        );
+    }
+#endif
     connection->ssl = SSL_new(simple_tls_client_ctx);
     if (!connection->ssl ||
         simple_tls_identity(connection->ssl, server_name) == 0 ||

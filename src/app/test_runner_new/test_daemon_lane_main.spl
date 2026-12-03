@@ -1,0 +1,91 @@
+# Test-daemon client lane child entry.
+#
+# Invoked only when an active test daemon lockfile is present, keeping
+# app.test_daemon.* and std.daemon_sdk.* out of the core CLI /
+# test_runner_main static closure.
+
+use std.sffi.cli_args.{cli_get_args}
+use std.common.convert.{try_parse_int}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.test_runner.test_runner_args.{parse_test_args}
+use app.test_daemon.client.{test_daemon_ensure_responsive, test_submit_and_wait, test_submit_native_and_wait}
+use app.test_daemon.types.{TestDaemonConfig, test_daemon_config_default, TestResult}
+
+fn _flag_val(args: [text], key: text) -> text:
+    val prefix = "--{key}="
+    for arg in args:
+        if arg.starts_with(prefix):
+            return arg[prefix.len():]
+    ""
+
+fn _has_verb(args: [text], verb: text) -> bool:
+    for arg in args:
+        if arg == verb:
+            return true
+    false
+
+fn _build_config(args: [text]) -> TestDaemonConfig:
+    var dc = test_daemon_config_default()
+    val max_q = _flag_val(args, "max-qemu-sessions")
+    if max_q != "":
+        dc.max_qemu_sessions = try_parse_int(max_q) ?? dc.max_qemu_sessions
+    val idle = _flag_val(args, "session-idle-timeout-ms")
+    if idle != "":
+        dc.session_idle_timeout_ms = try_parse_int(idle) ?? dc.session_idle_timeout_ms
+    val startup = _flag_val(args, "session-startup-timeout-ms")
+    if startup != "":
+        dc.session_startup_timeout_ms = try_parse_int(startup) ?? dc.session_startup_timeout_ms
+    dc.session_share = _flag_val(args, "session-share") == "true"
+    dc.session_daemon = _flag_val(args, "session-daemon") == "true"
+    dc
+
+fn _write_result(output_path: text, res: TestResult) -> i64:
+    var out_lines: [text] = [
+        "{res.status}",
+        "{res.passed}",
+        "{res.failed}",
+        "{res.skipped}",
+        "{res.duration_ms}",
+        if res.cached: "true" else: "false"
+    ]
+    val msg_lines = if res.output == "": [] else: res.output.split("\n")
+    out_lines.push("{msg_lines.len()}")
+    for ml in msg_lines:
+        out_lines.push(ml)
+    if not file_atomic_write(output_path, out_lines.join("\n")):
+        eprint "test-daemon lane error: failed to write {output_path}"
+        return 2
+    0
+
+fn main() -> i64:
+    val args = cli_get_args()
+    val dc = _build_config(args)
+    if _has_verb(args, "ensure-responsive"):
+        return if test_daemon_ensure_responsive(dc): 0 else: 1
+
+    val path = _flag_val(args, "path")
+    val output_path = _flag_val(args, "output")
+    if path == "" or output_path == "":
+        eprint "test-daemon lane error: --path and --output are required"
+        return 2
+
+    if _has_verb(args, "submit-native"):
+        var opts = parse_test_args([])
+        opts.native_backend = _flag_val(args, "native-backend")
+        opts.arch = _flag_val(args, "arch")
+        opts.compiler = _flag_val(args, "compiler")
+        opts.compiler_binary = _flag_val(args, "compiler-binary")
+        val timeout_raw = _flag_val(args, "timeout")
+        if timeout_raw != "":
+            opts.timeout = try_parse_int(timeout_raw) ?? opts.timeout
+        val res = test_submit_native_and_wait(path, dc, opts)
+        return _write_result(output_path, res)
+
+    if _has_verb(args, "submit"):
+        val clean = _flag_val(args, "clean") == "true"
+        val timeout_ms = try_parse_int(_flag_val(args, "timeout-ms")) ?? 60000
+        val res = test_submit_and_wait(path, dc, clean, timeout_ms)
+        return _write_result(output_path, res)
+
+    eprint "test-daemon lane error: unknown subcommand"
+    2
