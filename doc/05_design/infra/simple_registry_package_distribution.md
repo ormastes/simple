@@ -277,6 +277,12 @@ Repeated identical active dependency declarations count against the raw edge
 budget, then contribute one canonical graph edge to solving and frozen replay.
 The signed sidecar data and digest stay unchanged. Different ranges or host
 lists remain distinct declarations, and all active constraints are intersected.
+The 128-node limit applies to a selected graph, not to all candidate choices.
+The resolver checks the union of selected and active required names before
+materializing a larger search prefix. An oversized candidate branch is a
+conflict and may backtrack to an eligible smaller version; the hard global
+search, work and pending-state budgets remain unchanged. Repeated names do
+not inflate the node count, including at the exact bound.
 `--registry-lock=FILE` records and replays the selected graph.
 `--registry-preference-lock=OLD --registry-lock=NEW` instead treats OLD as a
 soft preference source for the same exact root install inputs. OLD must be an

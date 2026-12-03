@@ -5,8 +5,10 @@ tag mutation, upload or publication occurred in this lane.
 
 Explicit read-only route:
 `simple release windows-local-check --artifact-profile=canonical-spk-v1` plus the
-existing registered-session, candidate version/attempt/state digest, target and
-artifact-directory options. The same existing source-session and candidate-HEAD
+existing registered-session, candidate version/attempt/state digest,
+`--artifact-target=x86_64-pc-windows-msvc` and artifact-directory options.
+The separate registered-session `--target` remains the Git target ref. Duplicate
+claims, missing artifact targets, or non-MSVC artifact targets are refused. The same existing source-session and candidate-HEAD
 gates run first. Omitting the option invokes the unchanged legacy six-role check;
 unknown profile values fail. There is no second admission record.
 
@@ -101,3 +103,11 @@ reported `Simple v1.0.0-rc.1`, and ran a committed `src/hello.spl` in a
 fresh Git project without a `SIMPLE_LIB` override. The fixture includes the
 compiler and its notice files. Full compiler and stdlib closure, non-Git
 launch, candidate admission, and release promotion require separate evidence.
+
+Canonical preflight now opens and verifies the complete retained ten-file batch
+through the shared owner before closing it and reporting success; the CLI
+requires the admitted source HEAD and active registered release session first.
+A path-only hash observation is not sufficient for this profile. Legacy
+six-role checks retain their existing behavior with the explicit artifact
+target option. This is still a read-only preflight: its successful status
+never means that a remote draft was uploaded, verified or published.

@@ -103,3 +103,30 @@ and native interoperability qualification remain separate implementation gates.
 Run `test/01_unit/app/pkg/archive_local_pax_spec.spl --mode=interpreter --assert-ran`
 with an admitted FullCLI. The authored scenarios require exact limits, optional
 fields, and malformed/ambiguous record refusal; no runtime PASS is claimed.
+
+
+### Explicit bounded local PAX framing
+
+`UstarStreamReader.create_with_local_pax` opts into one checksum-validated
+local `x` envelope followed immediately by one regular member. The reader
+retains at most the selected metadata cap (1?4096 bytes), verifies its zero
+padding, parses the existing typed local metadata, and uses the selected path
+and size for the following member's regular events and byte accounting. Local
+metadata emits no Start/Data/End events and is not counted as a package file.
+Duplicate detection is on the resolved regular path, not the envelope name.
+Consecutive metadata and missing following headers refuse; global and other
+entry types remain unsupported. The regular raw header must independently pass
+canonical USTAR validation, even when a field has an override. The archive
+budget includes metadata header, payload and padding, and all regular entries.
+
+`PackageArchiveStream.create_with_local_pax(limits, max_entry_bytes,
+max_pax_bytes)` composes the same profile with canonical gzip, explicitly
+for structural inspection. The default constructors and installed-package
+integrity paths remain strict USTAR only; this is not filesystem authority.
+UTF-8 metadata, broader PAX keys, package-profile admission and native
+interoperability qualification remain separate gates.
+
+Focused acceptance: `test/01_unit/app/pkg/archive_local_pax_framing_spec.spl`
+with `--mode=interpreter --assert-ran` on an admitted FullCLI. Independent
+Python tarfile validates the fixed local header checksum and selected regular
+path, size and binary data; actual Simple execution remains AUTHORED_UNRUN.

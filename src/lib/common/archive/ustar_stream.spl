@@ -1,7 +1,8 @@
 # Bounded incremental pure-Simple USTAR decoder. No filesystem, codec or payload
 # retention. Start is emitted only after the shared header validation succeeds;
 # callers apply package host-path policy before accepting Data into private staging.
-use std.common.archive.ustar.{UstarEntryHeader, ustar_decode_header}
+use std.common.archive.ustar.{UstarEntryHeader, ustar_decode_header, ustar_decode_local_pax_header}
+use std.common.archive.pax_local.{PaxLocalMetadataV1, pax_local_metadata_v1}
 
 enum UstarStreamEvent:
     Start(UstarEntryHeader)
@@ -32,11 +33,28 @@ pub struct UstarStreamReader:
     payload_remaining: i64
     padding_remaining: i64
     terminator_bytes: i64
+    max_pax_bytes: i64
+    reading_pax: bool
+    pax_bytes: [u8]
+    pending_pax: PaxLocalMetadataV1?
 
 impl UstarStreamReader:
     @allow(primitive_api) # reason: explicit bounded byte and member counts at the archive stream boundary
     static fn create(max_archive_bytes: i64, max_files: i64, max_entry_bytes: i64,
             max_chunk_bytes: i64) -> Result<UstarStreamReader, text>:
+        UstarStreamReader._create(max_archive_bytes, max_files, max_entry_bytes, max_chunk_bytes, 0)
+
+    # Explicit structural-only profile; canonical package readers call create().
+    @allow(primitive_api) # reason: explicit archive, member and local metadata wire budgets
+    static fn create_with_local_pax(max_archive_bytes: i64, max_files: i64, max_entry_bytes: i64,
+            max_chunk_bytes: i64, max_pax_bytes: i64) -> Result<UstarStreamReader, text>:
+        if max_pax_bytes <= 0 or max_pax_bytes > 4096 or max_entry_bytes > 1099511627776:
+            return Err("Invalid local PAX stream limits")
+        UstarStreamReader._create(max_archive_bytes, max_files, max_entry_bytes, max_chunk_bytes, max_pax_bytes)
+
+    @allow(primitive_api) # reason: internal exact wire byte budgets
+    static fn _create(max_archive_bytes: i64, max_files: i64, max_entry_bytes: i64,
+            max_chunk_bytes: i64, max_pax_bytes: i64) -> Result<UstarStreamReader, text>:
         if max_archive_bytes < 1024 or max_files < 0 or max_entry_bytes < 0 or
                 max_entry_bytes > max_archive_bytes or max_chunk_bytes <= 0 or
                 max_chunk_bytes > max_archive_bytes:
@@ -44,7 +62,8 @@ impl UstarStreamReader:
         Ok(UstarStreamReader(max_archive_bytes: max_archive_bytes, max_files: max_files,
             max_entry_bytes: max_entry_bytes, max_chunk_bytes: max_chunk_bytes,
             phase: UstarStreamPhase.Header, header: [], seen: {}, input_bytes: 0,
-            files: 0, payload_remaining: 0, padding_remaining: 0, terminator_bytes: 0))
+            files: 0, payload_remaining: 0, padding_remaining: 0, terminator_bytes: 0,
+            max_pax_bytes: max_pax_bytes, reading_pax: false, pax_bytes: [], pending_pax: None))
 
     me feed(chunk: [u8]) -> Result<[UstarStreamEvent], text>:
         if self.phase == UstarStreamPhase.Failed:
@@ -56,6 +75,8 @@ impl UstarStreamReader:
             case Err(reason):
                 self.phase = UstarStreamPhase.Failed
                 self.header = []
+                self.pax_bytes = []
+                self.pending_pax = None
                 Err(reason)
 
     me _consume(chunk: [u8]) -> Result<[UstarStreamEvent], text>:
@@ -73,13 +94,19 @@ impl UstarStreamReader:
                 while offset < count:
                     payload.push(chunk[position + offset])
                     offset = offset + 1
-                events.push(UstarStreamEvent.Data(payload))
+                if self.reading_pax:
+                    for byte in payload: self.pax_bytes.push(byte)
+                else:
+                    events.push(UstarStreamEvent.Data(payload))
                 position = position + count
                 self.input_bytes = self.input_bytes + count
                 self.payload_remaining = self.payload_remaining - count
                 if self.payload_remaining == 0:
                     if self.padding_remaining == 0:
-                        events.push(UstarStreamEvent.End)
+                        if self.reading_pax:
+                            self._finish_pax()?
+                        else:
+                            events.push(UstarStreamEvent.End)
                         self.phase = UstarStreamPhase.Header
                     else:
                         self.phase = UstarStreamPhase.Padding
@@ -92,7 +119,10 @@ impl UstarStreamReader:
                     return Err("Nonzero USTAR payload padding")
                 self.padding_remaining = self.padding_remaining - 1
                 if self.padding_remaining == 0:
-                    events.push(UstarStreamEvent.End)
+                    if self.reading_pax:
+                        self._finish_pax()?
+                    else:
+                        events.push(UstarStreamEvent.End)
                     self.phase = UstarStreamPhase.Header
                 continue
             if self.phase == UstarStreamPhase.Terminator:
@@ -108,13 +138,38 @@ impl UstarStreamReader:
                 if header_byte != 0u8:
                     zero = false
             if zero:
+                if val metadata = self.pending_pax:
+                    return Err("Local PAX header has no following regular member")
                 self.header = []
                 self.terminator_bytes = 512
                 self.phase = UstarStreamPhase.Terminator
                 continue
             if self.files >= self.max_files:
                 return Err("USTAR member limit exceeded")
-            val entry = ustar_decode_header(self.header)?
+            if self.max_pax_bytes > 0 and self.header[156] == 120u8:
+                if val metadata = self.pending_pax:
+                    return Err("Consecutive local PAX headers are unsupported")
+                val envelope = ustar_decode_local_pax_header(self.header)?
+                val padding = (512 - envelope.size % 512) % 512
+                if envelope.size <= 0 or envelope.size > self.max_pax_bytes or
+                        envelope.size + padding > self.max_archive_bytes - self.input_bytes - 1536:
+                    return Err("Local PAX metadata limit exceeded")
+                self.header = []
+                self.reading_pax = true
+                self.pax_bytes = []
+                self.payload_remaining = envelope.size
+                self.padding_remaining = padding
+                self.phase = UstarStreamPhase.Payload
+                continue
+            val raw_entry = ustar_decode_header(self.header)?
+            var entry = raw_entry
+            if val metadata = self.pending_pax:
+                var path = raw_entry.path
+                var size = raw_entry.size
+                if val selected_path = metadata.path: path = selected_path
+                if val selected_size = metadata.size: size = selected_size
+                entry = UstarEntryHeader(path: path, mode: raw_entry.mode, size: size)
+                self.pending_pax = None
             self.header = []
             if self.seen.contains_key(entry.path):
                 return Err("Duplicate USTAR path: {entry.path}")
@@ -133,6 +188,13 @@ impl UstarStreamReader:
             else:
                 self.phase = UstarStreamPhase.Payload
         Ok(events)
+
+    me _finish_pax() -> Result<(), text>:
+        val metadata = pax_local_metadata_v1(self.pax_bytes, self.max_pax_bytes, self.max_entry_bytes)?
+        self.pending_pax = Some(metadata)
+        self.pax_bytes = []
+        self.reading_pax = false
+        Ok(())
 
     me finish() -> Result<(), text>:
         if self.phase == UstarStreamPhase.Failed:

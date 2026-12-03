@@ -150,6 +150,20 @@ expect(read_file_text_result(parent + "/active.sdn").unwrap()).to_equal(next)
    - Expected: proof.packages equals `2`
    - Expected: proof.proof.file_count equals `4`
    - Expected: proof.retained_payload_roots equals `[parent + "/.simple-package-stage-fixture", dependency + "/.simple-package-st... (full value in folded executable source)`
+- Retain the previous committed generation under the same exact pointer witness
+   - Expected: retention.pointer_sha256 equals `proof.pointer_sha256`
+   - Expected: retention.active_payload_roots equals `proof.retained_payload_roots`
+   - Expected: retention.rollback_payload_roots equals `[parent + "/.simple-package-stage-prior"]`
+- Refuse changed rollback bytes without affecting the active graph or prior generation
+   - Expected: verify_registry_graph_retention(parent, "fixture", "example").is_err() is true
+   - Expected: verify_active_registry_graph_bytes(parent, "fixture", "example").is_ok() is true
+   - Expected: read_file_text_result(parent + "/active.sdn").unwrap() equals `pointer`
+- Restore the prior bytes and bind a distinct preceding graph receipt
+   - Expected: previous_graph_digest == digest is false
+- Retain only the distinct prior graph roots in the rollback list
+   - Expected: graph_retention.pointer_sha256 equals `activation_fixture_digest(previous_graph_pointer)`
+   - Expected: graph_retention.active_payload_roots equals `proof.retained_payload_roots`
+   - Expected: graph_retention.rollback_payload_roots equals `[parent + "/.simple-package-stage-prior"]`
 - Require refusal after modifying dependency bytes; leave both roots and pointer intact
    - Expected: verify_active_registry_graph_bytes(parent, "fixture", "example").is_err() is true
    - Expected: read_file_text_result(parent + "/active.sdn").unwrap() equals `pointer`
@@ -159,7 +173,7 @@ expect(read_file_text_result(parent + "/active.sdn").unwrap()).to_equal(next)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 26 lines folded for reproduction.
+Runnable source: 58 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -167,6 +181,8 @@ step("Create exact sibling slots containing independently bound root and depende
 val store = host_path_canonical(activation_fixture_parent())
 val parent = store + "/" + "a".repeat(64)
 val dependency = store + "/" + "b".repeat(64)
+val previous_node = activation_graph_fixture_node(parent, "example", ".simple-package-stage-prior")
+val previous = read_active_package_generation(parent, "fixture", "example").unwrap()
 val root_node = activation_graph_fixture_node(parent, "example")
 val dep_node = activation_graph_fixture_node(dependency, "dependency")
 val graph = sdn_encode_canonical(SdnValue.Dict({"schema": SdnValue.String("simple-registry-graph-generation/1"),
@@ -176,7 +192,8 @@ val digest = activation_fixture_digest(graph)
 assert(file_write(parent + "/graph-" + digest + ".sdn", graph))
 val pointer = sdn_encode_canonical(SdnValue.Dict({"schema": SdnValue.String("simple-registry-graph-active/1"),
     "registry": SdnValue.String("fixture"), "root_package": SdnValue.String("example"),
-    "receipt_sha256": SdnValue.String(digest)}))
+    "receipt_sha256": SdnValue.String(digest), "previous_receipt_sha256": SdnValue.String(previous.pointer.receipt_sha256),
+    "previous_receipt_path": SdnValue.String(previous.pointer.generation + ".sdn")}))
 assert(file_write(parent + "/active.sdn", pointer))
 step("Verify exact physical member bytes and retain both graph payload roots")
 val proof = verify_active_registry_graph_bytes(parent, "fixture", "example").unwrap()
@@ -184,6 +201,35 @@ expect(proof.pointer_sha256).to_equal(activation_fixture_digest(pointer))
 expect(proof.packages).to_equal(2)
 expect(proof.proof.file_count).to_equal(4)
 expect(proof.retained_payload_roots).to_equal([parent + "/.simple-package-stage-fixture", dependency + "/.simple-package-stage-fixture"])
+step("Retain the previous committed generation under the same exact pointer witness")
+val retention = verify_registry_graph_retention(parent, "fixture", "example").unwrap()
+expect(retention.pointer_sha256).to_equal(proof.pointer_sha256)
+expect(retention.active_payload_roots).to_equal(proof.retained_payload_roots)
+expect(retention.rollback_payload_roots).to_equal([parent + "/.simple-package-stage-prior"])
+step("Refuse changed rollback bytes without affecting the active graph or prior generation")
+assert(file_write(parent + "/.simple-package-stage-prior/metadata/package.sdn", "corrupted prior descriptor"))
+expect(verify_registry_graph_retention(parent, "fixture", "example").is_err()).to_equal(true)
+expect(verify_active_registry_graph_bytes(parent, "fixture", "example").is_ok()).to_equal(true)
+expect(read_file_text_result(parent + "/active.sdn").unwrap()).to_equal(pointer)
+step("Restore the prior bytes and bind a distinct preceding graph receipt")
+assert(file_write(parent + "/.simple-package-stage-prior/metadata/package.sdn", "fixture descriptor"))
+val previous_graph = sdn_encode_canonical(SdnValue.Dict({"schema": SdnValue.String("simple-registry-graph-generation/1"),
+    "registry": SdnValue.String("fixture"), "root_package": SdnValue.String("example"),
+    "nodes": SdnValue.Array([previous_node]), "edges": SdnValue.Array([])}))
+val previous_graph_digest = activation_fixture_digest(previous_graph)
+expect(previous_graph_digest == digest).to_equal(false)
+assert(file_write(parent + "/graph-" + previous_graph_digest + ".sdn", previous_graph))
+val previous_graph_pointer = sdn_encode_canonical(SdnValue.Dict({"schema": SdnValue.String("simple-registry-graph-active/1"),
+    "registry": SdnValue.String("fixture"), "root_package": SdnValue.String("example"),
+    "receipt_sha256": SdnValue.String(digest), "previous_receipt_sha256": SdnValue.String(previous_graph_digest),
+    "previous_receipt_path": SdnValue.String("graph-" + previous_graph_digest + ".sdn")}))
+assert(file_write(parent + "/active.sdn", previous_graph_pointer))
+step("Retain only the distinct prior graph roots in the rollback list")
+val graph_retention = verify_registry_graph_retention(parent, "fixture", "example").unwrap()
+expect(graph_retention.pointer_sha256).to_equal(activation_fixture_digest(previous_graph_pointer))
+expect(graph_retention.active_payload_roots).to_equal(proof.retained_payload_roots)
+expect(graph_retention.rollback_payload_roots).to_equal([parent + "/.simple-package-stage-prior"])
+assert(file_write(parent + "/active.sdn", pointer))
 step("Require refusal after modifying dependency bytes; leave both roots and pointer intact")
 assert(file_write(dependency + "/.simple-package-stage-fixture/metadata/package.sdn", "changed descriptor"))
 expect(verify_active_registry_graph_bytes(parent, "fixture", "example").is_err()).to_equal(true)
