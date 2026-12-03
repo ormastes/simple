@@ -86,6 +86,35 @@ run "$b/phase5.shs" --list-backends --simulate-host=macos-aarch64
 grep -q metal "$log" || fail "darwin metal dynlib"
 grep -q 'Common pluggable interface' "$b/phase5.shs" || fail "phase5 interface comment"
 
+# 6b. phase5 live (mocked checks): core missing = not-built rc0, --only, missing tool = not-built rc1, --deploy accepted.
+p5br="$fixture/p5br"; p5out="$fixture/p5out"
+run "$b/phase5.shs" --dry-run "--build-root=$p5br" "--output=$p5out"
+p5bin=$(sed -n 's/^PHASE5_PLAN|p4_bin=\([^|]*\)|.*/\1/p' "$log")
+p5tools=$(sed -n 's/^PHASE5_TOOL|[^|]*|//p' "$log")
+mkdir -p "$(dirname "$p5bin")"
+for f in "$p5bin" $p5tools; do mkdir -p "$(dirname "$f")"; printf '#!/bin/sh\n' >"$f"; chmod +x "$f"; done
+printf '#!/bin/sh\nexit 0\n' >"$fixture/smoke.shs"
+printf '#!/bin/sh\n[ -f "$2" ] || exit 7\nexit 0\n' >"$fixture/apps.shs"
+export SIMPLE_PHASE5_TOOLS_SMOKE="$fixture/smoke.shs" SIMPLE_PHASE5_APPS_CHECK="$fixture/apps.shs"
+p5() { run "$b/phase5.shs" "--build-root=$p5br" "--output=$p5out" "$@"; }
+p5 --core-archive="$fixture/no-core.a"
+[ "$code" -eq 0 ] || fail "p5 core missing must be rc 0 (got $code)"
+has '^devhub: not-built: simple-core archive missing' "p5 core missing row"
+: >"$fixture/core.a"; : >"$p5bin.provenance.env"
+p5 --core-archive="$fixture/core.a" --only=devhub --deploy
+[ "$code" -eq 0 ] || fail "p5 --only=devhub exit $code"
+has '^devhub: ok$' "p5 --only devhub ok"
+has '^caret: not-built: excluded by --only$' "p5 --only excludes caret"
+has 'deploy accepted' "p5 --deploy accepted"
+rm -f "$p5bin.provenance.env"
+p5 --core-archive="$fixture/core.a" --only=devhub
+has '^devhub: failed' "p5 apps check sees missing provenance"
+rm -f $(printf '%s\n' $p5tools | head -n 1)
+p5 --skip-apps
+[ "$code" -eq 1 ] || fail "p5 missing tool must be rc 1 (got $code)"
+has ': not-built: missing ' "p5 missing tool row"
+unset SIMPLE_PHASE5_TOOLS_SMOKE SIMPLE_PHASE5_APPS_CHECK
+
 # 7. path-check under poisoned compilers through the main entry (no placeholders).
 PATH="$poison:$PATH" run "$b/bootstrap.shs" --path-check --from=3 --to=5 --with-p6 --with-p7
 [ "$code" -eq 0 ] || fail "path-check 3..7 exit $code"
