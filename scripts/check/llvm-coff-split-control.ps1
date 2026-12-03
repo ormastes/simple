@@ -26,6 +26,7 @@ foreach ($name in $referenceTools.Keys) {
     Write-Output "$path SHA256 $($referenceTools[$name])"
 }
 Confirm-Hash "$sdk/bin/llvm-config.exe" '5979FCB812C5E3265FD3F6E517436C08CB2212811CD08252B88BE205013247E2'
+Confirm-Hash "$sdk/bin/opt.exe" 'BEDE83CAABAAD9068BA4DC25F695282DBC7364EF2BBB0FE3B560CB70ECB333C5'
 Confirm-Hash $zlib 'BB329A0A2CD0274D05519D61C667C062E06990D72E125EE2DFA8DE64F0119D16'
 Confirm-Hash $zstd 'EB33E51F49A15E023950CD7825CA74A4A2B43DB8354825AC24FC1B7EE09E6FA3'
 # --libnames avoids tokenizing paths containing spaces.
@@ -64,7 +65,21 @@ try {
     & "$tools/clang-cl.exe" /nologo /W4 /WX /MT /c "$owner/coff_static_provider.c" /Foregistration.obj
     & "$tools/clang-cl.exe" /nologo /W4 /WX /MT /c "$PSScriptRoot/llvm_coff_static_host.c" /Fohost.obj
     & "$tools/lld-link.exe" /subsystem:console /out:static-host.exe host.obj registration.obj @linkInputs
-    & python "$PSScriptRoot/llvm_coff_section_parity.py" provider.dll $tools --static-host ./static-host.exe
+    # Exercise the real native packed-array ABI without building the rest of
+    # the compiler. Internalization keeps the three runtime functions and all
+    # of their reachable helpers and globals.
+    & "$tools/clang.exe" -O1 -flto -D_CRT_SECURE_NO_WARNINGS -c "$root/src/runtime/runtime_native.c" -o runtime.bc
+    & "$sdk/bin/opt.exe" '-passes=internalize,globaldce' '-internalize-public-api-list=rt_bytes_from_raw,rt_array_data_ptr,rt_array_len_safe' runtime.bc -o packed.bc
+    & "$tools/clang.exe" -O1 -c packed.bc -o packed.obj
+    $bridge = "$root/src/runtime/runtime_backend_plugin.c"
+    & "$tools/clang.exe" -O1 -ffunction-sections -fdata-sections -c $bridge -o absent.obj
+    & "$tools/clang.exe" -O1 -ffunction-sections -fdata-sections -DSIMPLE_STATIC_LLVM_COFF_V1=1 -c $bridge -o composed.obj
+    & "$tools/clang.exe" -Werror -c "$PSScriptRoot/llvm_coff_boxed_host.c" -o boxed-host.obj
+    $boxedLink = @('/subsystem:console','/defaultlib:libcmt','/defaultlib:oldnames','/opt:ref','packed.obj','boxed-host.obj')
+    & "$tools/lld-link.exe" /out:absent.exe absent.obj @boxedLink
+    & ./absent.exe --unavailable
+    & "$tools/lld-link.exe" /out:composed.exe composed.obj registration.obj @boxedLink @linkInputs
+    & python "$PSScriptRoot/llvm_coff_section_parity.py" provider.dll $tools --static-host ./static-host.exe --boxed-host ./composed.exe
 } finally {
     Pop-Location
     $parent = [IO.Path]::GetDirectoryName($dir)
