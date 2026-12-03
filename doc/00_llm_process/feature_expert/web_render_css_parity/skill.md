@@ -7629,7 +7629,7 @@ Page `<canvas>` Vulkan parity is NOT done here: a page canvas paints transparent
 
 ## 2026-12-03 page canvas (`work/web-canvas-image-channel-20261203`)
 
-A `<canvas>` drawn by page script now paints. Design note: `doc/05_design/ui/web/page_canvas_image_channel.md`.
+A `<canvas>` drawn by page script now paints through `simple_web_page_canvas_render_at_device_scale` (other render paths: see the split below). Design note: `doc/05_design/ui/web/page_canvas_image_channel.md`.
 
 - **No new channel was needed.** `<img>` already reaches the frame as a `DRAW_IR_COMMAND_IMAGE` keyed by uri, emitted by `_html_draw_ir_image_command` only when the caller's `[SimpleOsHostGpuImageResource]` holds that uri, and resolved by `engine2d_draw_ir_adv_composition_with_images`. `<canvas>` reuses it with `image_uri = "simple-canvas:<n>"` (`page_canvas_image_uri`, n = ordinal among `<canvas>` nodes). No resource => no command, so a script-less canvas (catalog `animation.html`) stays transparent.
 - **Bridge.** The session DOM shim (`browser_session.spl`, `__simple_canvas_get_context`) gives `CANVAS` elements `getContext('2d')` = a JS recorder: one op line per draw call, with the style state (fillStyle / gradient + stops, strokeStyle, lineWidth, join, cap, miter, globalAlpha, font) recorded before each draw op, since property assignment cannot be intercepted. `__simple_canvas_snapshot()` returns all canvases in document order. `script/page_canvas_bridge.spl` replays them on `CanvasContext2D` (one new method there: `to_argb_pixels`, a dense O(stored) export; `get_image_data` is O(stored) per px), upscales, and `simple_web_page_canvas_render_at_device_scale` calls the existing readback-at-device-scale entry with the resources.
