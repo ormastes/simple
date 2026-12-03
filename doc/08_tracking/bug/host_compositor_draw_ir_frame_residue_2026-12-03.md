@@ -62,21 +62,34 @@ Not released by the caller: the contract of `read_pixels_damaged` is a
 borrowed mirror ("valid only until the next read"), so a caller cannot prove
 it is the only holder.
 
-### 2. Both executors: one clipped copy of the content image per frame
+### 2. Both executors: per-frame growth inside the render call
 
 Measured: 1,983-2,061 KB per frame inside the executor's render call on both
-lanes, after the result frame is accounted for. That is 92-96 % of the
-content frame.
+lanes, after the result frame is accounted for.
 
-Attribution is by size and by reading, not by instrumenting the function:
-`_engine2d_draw_ir_materialize_image_damage`
-(`src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl`) allocates a fresh
-`cropped` array whenever the active clip is smaller than the image command,
-and its caller draws it and drops it.
+**Corrected 2026-12-03 (lane `gui-host-mem-growth`).** The earlier
+attribution here, a clipped copy of the content image in
+`_engine2d_draw_ir_materialize_image_damage`, was wrong: instrumented, the
+`wm.content` image command cost 0-1 KB per frame. About 1.7 MB of the growth
+was the WM title batch switching back to the bundled (registry-managed) GUI
+face every frame, which re-read and re-hashed the 1.7 MB face file and kept
+the copy. Fixed by the managed-face memo `_managed_face_load`
+(`src/lib/nogc_sync_mut/text_layout/font_renderer.spl`,
+`test/01_unit/lib/nogc_sync_mut/text_layout/managed_face_memo_spec.spl`).
 
-Not released: whether every backend's `draw_image` / `draw_image_blend` copies
-the array before returning was checked only by reading the Vulkan arm. A
-backend that buffers commands until submit would be left with a freed array.
+Same binary (sha256 `ea197a5440096eb5`), 50 frames, KB per frame over the
+render calls: Vulkan 2,277 -> 612, software 10,199 -> 8,523, direct 216. The
+spec bounds are tightened to Vulkan 1,200 and software 9,000.
+
+**Left: about 612 KB per frame of per-draw scratch, no single owner.**
+Attributed by instrumentation, per frame: box shadows
+(`engine2d_draw_ir_render_typed_outer_shadows` -> `draw_shadow_rect_outside`)
+about 97-122 KB per material rect; glass
+(`_engine2d_draw_ir_render_glass_material`) 20-61 KB; each text run about
+17 KB; the root rect 150 KB and body rect 185 KB; the content engine's widget
+tree render about 222 KB (todo 611). Likely fresh `[u8]`/`[u32]` arrays built
+for each Vulkan dispatch (for example the `_pixels_to_bytes` calls in
+`backend_vulkan.spl`) that the seed JIT never frees. Not fixed.
 
 ## Callers audited and not changed
 
