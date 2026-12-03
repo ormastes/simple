@@ -276,3 +276,45 @@ fn third_module_imports_second_loaded_enum() {
 fn third_module_imports_class_loaded_after_enum() {
     both_lanes(&program("b.{Opt}", "n.{n_val}", "n_val", 60, CONCRETE_CHECKS));
 }
+
+// An enum the entry itself declares, beside another module's class `Opt`.
+
+#[test]
+fn entry_declared_enum_beside_imported_class_runs_its_own_static() {
+    let main = "use pkg.k.{kval}
+
+enum Opt:
+    Yes
+    No
+
+    static fn make(v: i64) -> i64:
+        1
+
+fn main() -> i64:
+    if kval() != 9:
+        return 9
+    if Opt__make(5) != 1:
+        return 1
+    if Opt.make(5) != 1:
+        return 2
+    0
+";
+    both_lanes(main);
+}
+
+// Variant access on an imported enum while another module's class shares its name.
+
+#[test]
+fn imported_enum_variant_beside_class_loaded_first() {
+    let main = "use pkg.k.{kval}
+use pkg.b.{Opt}
+
+fn main() -> i64:
+    if kval() != 9:
+        return 9
+    match Opt.Yes:
+        Opt.Yes: 0
+        Opt.No: 1
+";
+    both_lanes(main);
+}

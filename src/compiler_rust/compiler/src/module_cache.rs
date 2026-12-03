@@ -2678,6 +2678,35 @@ mod class_collision_tests {
     }
 
     #[test]
+    fn selective_clear_drops_non_stdlib_enum_owner_state() {
+        clear_module_cache();
+        note_enum_owner("SelOpt", "/sel/a.spl");
+        note_enum_owner("SelOpt", "/sel/b.spl");
+        note_shared_enum_static("SelOpt__make".to_string());
+        note_enum_owner("SelLib", "/r/src/lib/x.spl");
+        note_enum_owner("SelLib", "/r/src/lib/y.spl");
+        note_shared_enum_static("SelLib__make".to_string());
+        clear_module_cache_selective();
+        assert!(!enum_name_declared("SelOpt"));
+        assert!(!is_shared_enum_static("SelOpt__make"));
+        assert!(enum_name_is_shared("SelLib"));
+        assert!(is_shared_enum_static("SelLib__make"));
+        clear_module_cache();
+    }
+
+    #[test]
+    fn entry_clear_drops_shared_statics_the_entry_made_shared() {
+        clear_module_cache();
+        note_enum_owner("EntOpt", "/ent/a.spl");
+        note_enum_owner("EntOpt", ENTRY_OWNER);
+        note_shared_enum_static("EntOpt__make".to_string());
+        clear_entry_owner_classes();
+        assert!(enum_declared_by("EntOpt", "/ent/a.spl"));
+        assert!(!is_shared_enum_static("EntOpt__make"));
+        clear_module_cache();
+    }
+
+    #[test]
     fn resolve_class_in_scope_falls_back_to_the_unique_owned_definition() {
         let only = class_def("class Only:\n    n: i64\n");
         let (geo, user) = ("/probe/unique/geo.spl", "/probe/unique/user.spl");
