@@ -12,7 +12,7 @@
 use std.common.js.types.pair.{Pair}
 use lib.js.types.js_types.{JsValue}
 use std.common.encoding.external_text.{bytes_to_text_checked}
-use std.gc_async_mut.web.browser_session.{BrowserSession, BrowserLoadState, BrowserImageSource, BrowserPendingModuleEval, BrowserScriptBlock, BrowserHistoryEntry, BrowserResponse, BrowserWasmModuleRecord, BrowserHstsPolicy, BrowserHstsSnapshot, BrowserHstsSnapshotEntry, browser_header_media_type, browser_header_is_javascript, browser_header_has_nosniff, browser_history_push_bounded}
+use std.gc_async_mut.web.browser_session.{BrowserSession, BrowserLoadState, BrowserImageSource, BROWSER_IMAGE_ADMITTED, BROWSER_IMAGE_BLOCKED, BROWSER_IMAGE_LIMIT, BROWSER_IMAGE_FAILED, BrowserPendingModuleEval, BrowserScriptBlock, BrowserHistoryEntry, BrowserResponse, BrowserWasmModuleRecord, BrowserHstsPolicy, BrowserHstsSnapshot, BrowserHstsSnapshotEntry, browser_header_media_type, browser_header_is_javascript, browser_header_has_nosniff, browser_history_push_bounded}
 use std.gc_async_mut.web.browser_session_limits.{BROWSER_MAX_IMAGE_RESOURCES, BROWSER_MAX_IMAGE_PIXELS}
 use std.gc_async_mut.web.browser_session_storage.{pair_value, upsert_pair}
 use std.gc_async_mut.web.browser_session_url.{
@@ -806,6 +806,10 @@ impl BrowserSession:
         self._advance_resource_revision()
         ""
 
+    # A failed load keeps its binding (state `failed`) and records the
+    # load-error render key on its node; `_reconcile_dynamic_image_sources` retires it
+    # once the node drops or re-sets the URL, which lets a later discovery
+    # issue a fresh request.
     me _remove_failed_image_source(image_uri: text):
         for resource in self.image_resources:
             if resource.image_uri == image_uri:
@@ -813,11 +817,14 @@ impl BrowserSession:
         var retained: [BrowserImageSource] = []
         var changed = false
         for source in self.admitted_image_sources:
-            if source.render_resource_key == image_uri:
+            if (
+                source.load_state == BROWSER_IMAGE_ADMITTED and
+                source.render_resource_key == image_uri
+            ):
                 self._record_node_image_render_key(
                     source, "simple-blocked-image:load-error"
                 )
-                retained.push(source.with_render_resource_key(""))
+                retained.push(source.with_binding(BROWSER_IMAGE_FAILED, ""))
                 changed = true
             else:
                 retained.push(source)
@@ -825,10 +832,12 @@ impl BrowserSession:
         if changed:
             self._advance_resource_revision()
 
+    # Drop admitted bindings whose resource never committed (canceled
+    # requests). Blocked, limit and failed bindings own no resource and stay.
     me _prune_admitted_image_sources_to_resources():
         var retained: [BrowserImageSource] = []
         for source in self.admitted_image_sources:
-            var loaded = source.render_resource_key == ""
+            var loaded = source.load_state != BROWSER_IMAGE_ADMITTED
             for resource in self.image_resources:
                 if resource.image_uri == source.render_resource_key:
                     loaded = true
@@ -856,6 +865,11 @@ impl BrowserSession:
         self.admitted_image_sources = retained
         self._advance_resource_revision()
 
+    me _issue_image_key_id() -> text:
+        val issued = self.next_image_render_key_id
+        self.next_image_render_key_id = issued + 1
+        issued.to_text()
+
     me _start_image_source(
         source: BrowserImageSource
     ) -> Result<bool, text>:
@@ -872,23 +886,24 @@ impl BrowserSession:
         ):
             self._record_node_image_render_key(
                 source,
-                "simple-blocked-image:" +
-                    self.admitted_image_sources.len().to_text()
+                "simple-blocked-image:" + self._issue_image_key_id()
             )
-            self._record_image_binding(source)
+            self._record_image_binding(
+                source.with_binding(BROWSER_IMAGE_BLOCKED, "")
+            )
             return Err("CSP blocked image: {csp_target_url}")
 
         for existing in self.admitted_image_sources:
             if (
                 existing.resolved_url == source.resolved_url and
-                existing.render_resource_key != ""
+                existing.load_state == BROWSER_IMAGE_ADMITTED
             ):
                 self._record_node_image_render_key(
                     source, existing.render_resource_key
                 )
                 self._record_image_binding(
-                    source.with_render_resource_key(
-                        existing.render_resource_key
+                    source.with_binding(
+                        BROWSER_IMAGE_ADMITTED, existing.render_resource_key
                     )
                 )
                 return Ok(false)
@@ -896,17 +911,18 @@ impl BrowserSession:
             self._record_node_image_render_key(
                 source, "simple-blocked-image:resource-limit"
             )
-            self._record_image_binding(source)
+            self._record_image_binding(
+                source.with_binding(BROWSER_IMAGE_LIMIT, "")
+            )
             return Err(
                 "image resource limit reached; additional images ignored"
             )
 
         val render_resource_key = (
-            "simple-render-image:" +
-            self.admitted_image_sources.len().to_text()
+            "simple-render-image:" + self._issue_image_key_id()
         )
-        val bound_source = source.with_render_resource_key(
-            render_resource_key
+        val bound_source = source.with_binding(
+            BROWSER_IMAGE_ADMITTED, render_resource_key
         )
         self._record_node_image_render_key(source, render_resource_key)
         self._record_image_binding(bound_source)
