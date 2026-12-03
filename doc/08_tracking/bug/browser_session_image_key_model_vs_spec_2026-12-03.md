@@ -54,24 +54,61 @@ Per-binding render keys stay (the CSP alias scenario in
   two `admitted_image_sources.len() == 0` oracles after a 503 became
   "0 admitted, 1 failed" — option B keeps the failed binding by design.
 
-### Still open — found by this lane, pre-existing at base `9ad829cfb4b` (seed `f43f68c218e`)
+### Resolved 2026-12-03 — lane work/browser-inline-bg-error-csp-20261203
 
-- **Inline-background load-error paint is never applied.** After a 503 the
-  render document still shows `url("simple-render-image:0")`, not
-  `simple-blocked-image:load-error`. `_set_node_image_render_key`
-  (`browser_session_runtime.spl`) re-binds against the hidden
-  `\u0000simple-render-image-style`, whose `url()` is already the render key,
-  so `bind_render_background_url`'s `resolved_url` match never fires. Any
-  later `style` write clears the hidden attribute, and the node then renders
-  its authored URL. The output is identical at base and head (focused probe;
-  not committed).
-- **The CSP binding scenarios in `simple_web_browser_engine_security_spec.spl`
-  are red at base.** Both die in `register_resource` with
-  `undefined field 'r' ... i64`: `_csp_alias_png_hex` calls
-  `byte.to_i64().to_hex()`, which the seed resolves to a colour `to_hex`.
-  With a digit-table hex helper in a focused copy, they still fail
-  identically at base and head (`expected 3 to equal 2`,
-  `expected 1 to equal 4`, `expected -1 to be greater than -1`).
+Both items below were found by the lane above, pre-existing at base
+`9ad829cfb4b`, and fixed here (base `ad7624ff4d4`, seed `f43f68c218e`,
+seed runs — no pure-Simple binary is deployed).
+
+- **Inline-background load-error paint.** After a 503 the render document
+  kept `url("simple-render-image:0")`: `_set_node_image_render_key`
+  (`browser_session_runtime.spl`) re-bound against the hidden
+  `\u0000simple-render-image-style`, whose `url()` was already the render key,
+  so `bind_render_background_url`'s `resolved_url` match never fired. Fix:
+  the rebind also matches the span whose `url()` is the binding's previous
+  key. Related, same root: any later `style` write clears the hidden
+  attribute and the node rendered its authored URL — an *admitted* image
+  vanished (0 of 12 pixels after `style.width = '3px'`), a failed one lost
+  its load-error key. `_reapply_cleared_background_bindings` now re-applies
+  the node's bindings at the start of reconcile. Chrome-visible result: a
+  failed background image paints nothing, so the background colour shows.
+  Note: Chrome fires no element `error` event for a failed CSS background
+  image, so none is dispatched. New `browser_session_spec` rows "paints the
+  load-error image for a failed inline background" and "keeps an admitted
+  inline background across an unrelated style write" (base: red; head:
+  green). The 16-pixel assertion right after the 503 was already green at
+  base — the stale key resolves to no resource either way; the red parts
+  were the load-error key and the post-style-write paint.
+- **CSP binding scenarios in `simple_web_browser_engine_security_spec.spl`.**
+  Four separate causes:
+  1. `_csp_alias_png_hex` called `byte.to_i64().to_hex()`, which the seed
+     binds to the free `to_hex(color: Color)` (compiler side stays open in
+     `ufcs_to_hex_resolves_color_free_fn_2026-12-03.md`). The helper now
+     writes the hex digits by hand.
+  2. **Engine:** `expected 3 to equal 2`. `_reconcile_dynamic_image_sources`
+     re-reads every `<style>` node under the final CSP, and
+     `_queue_background_image_sources` had no dedup for stylesheet sources,
+     so each reconcile appended another binding for `#allowed`'s URL —
+     here a third, `blocked` twin of the source-position-admitted one.
+     `BrowserLoadState.stylesheet_claims` now consumes one occurrence per
+     existing stylesheet binding (before the 64-source cap), so only new
+     occurrences bind. New `browser_session_spec` row "binds each
+     stylesheet background once across style writes" (base: `expected 2 to
+     equal 1`).
+  3. **Fixture:** `expected 1 to equal 4`. The helper encoded a 1x1 PNG; with
+     `background-repeat:no-repeat` Chrome paints one pixel in the 2x2 box.
+     The oracle says "the single 2x2 admitted image", so the helper now
+     encodes a 2x2 PNG.
+  4. **Fixture:** `expected -1 to be greater than -1` was the stylesheet
+     step, not the reorder. Its `<body>` had no `margin:0`, so on a 4x4
+     canvas the div sat at (8,8), off canvas, and the draw IR held only
+     `html-canvas` / `html_1`. Added `margin:0`, as the sibling fixtures do.
+- **Open question, not changed:** the engine binds a `<style>` that precedes
+  a meta CSP under the pre-meta (empty) policy. Chrome fetches CSS
+  background images at style resolution, after the meta has applied, so it
+  may block `#allowed` too. Unverified against Chrome here; the spec's
+  source-order model ("should apply head meta CSP in source order") was
+  kept. Needs a Chrome capture and an owner call.
 
 ## Separate: @import parent remainder never commits
 

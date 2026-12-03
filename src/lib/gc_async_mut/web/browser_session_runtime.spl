@@ -82,7 +82,7 @@ fn _admitted_blocks_have_js(blocks: [BrowserScriptBlock]) -> bool:
         if b.script_type != "text/simple" and not agent_script_is_type(b.script_type):
             return true
     false
-use std.gc_async_mut.web.browser_session.{BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_listener_view, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, BROWSER_IMAGE_ADMITTED, browser_history_push_bounded}
+use std.gc_async_mut.web.browser_session.{BrowserDomSyncResult, BrowserRenderSnapshot, BrowserRenderRevisions, BrowserScriptBlock, _browser_dom_listener_bucket_key, _browser_dom_listener_view, _browser_dom_route_key, _browser_session_inline_fetch_url, _browser_session_inline_fetch_option, BrowserSession, BrowserRuntimeState, BrowserDomCallableListener, BrowserLoadState, BrowserRequest, BrowserHistoryEntry, BrowserOriginStorage, BrowserImageSource, BROWSER_IMAGE_ADMITTED, BROWSER_IMAGE_FAILED, BROWSER_IMAGE_LIMIT, browser_history_push_bounded}
 use std.gc_async_mut.web.browser_session_storage.{sync_storage_runtime_state, pair_value, upsert_pair, is_storage_api_property, is_storage_internal_property, storage_public_key_from_internal, js_value_to_storage_text, storage_pairs_enforce_quota}
 use std.common.js.types.pair.{Pair}
 use std.gc_async_mut.web.browser_session_url.{
@@ -768,9 +768,28 @@ fn _bind_body_image_source_nodes(
         )
     next_index
 
+# Ids of nodes whose authored inline style names a background `url()` but
+# whose hidden render style is gone: a `style` write clears
+# `\u0000simple-render-image-style`, so their bindings must be re-applied.
+fn _nodes_missing_render_style(
+    node: BeDomNode, depth: i32, found: [i64]
+) -> [i64]:
+    var out = found
+    if depth >= BROWSER_INLINE_STYLE_MAX_DEPTH:
+        return out
+    if (
+        be_dom_get_attr(node, "\u0000simple-render-image-style") == "" and
+        _css_background_image_urls(be_dom_get_attr(node, "style")).len() > 0
+    ):
+        out.push(node.node_id)
+    for child in node.children:
+        out = _nodes_missing_render_style(child, depth + 1, out)
+    out
+
 fn _set_node_image_render_key(
     node: BeDomNode, target_node_id: i64, node_kind: text,
-    resolved_url: text, render_resource_key: text, document_url: text
+    resolved_url: text, render_resource_key: text, document_url: text,
+    previous_key: text
 ) -> BeDomNode:
     var next = node
     if next.node_id == target_node_id:
@@ -795,7 +814,7 @@ fn _set_node_image_render_key(
                 "\u0000simple-render-image-style",
                 bind_render_background_url(
                     render_style, document_url, resolved_url,
-                    render_resource_key
+                    render_resource_key, previous_key
                 )
             )
         return next
@@ -803,7 +822,7 @@ fn _set_node_image_render_key(
     for child in next.children:
         children.push(_set_node_image_render_key(
             child, target_node_id, node_kind, resolved_url,
-            render_resource_key, document_url
+            render_resource_key, document_url, previous_key
         ))
     next.children = children
     next
@@ -3186,8 +3205,38 @@ impl BrowserSession:
         self.current_dom = _set_node_image_render_key(
             self.current_dom, source.render_node_id,
             source.render_node_kind, source.resolved_url,
-            render_resource_key, self.document_url
+            render_resource_key, self.document_url,
+            source.render_resource_key
         )
+
+    # A `style` write drops the node's hidden render style, so its bindings
+    # are re-applied from the authored style: an admitted image keeps its
+    # render key and an unadmitted one its blocked paint, instead of the
+    # node falling back to its authored (never-resolving) URL.
+    me _reapply_cleared_background_bindings():
+        val cleared = _nodes_missing_render_style(self.current_dom, 0, [])
+        if cleared.len() == 0:
+            return
+        for source in self.admitted_image_sources:
+            if source.render_node_id < 0 or source.render_node_kind != "background":
+                continue
+            var hit = false
+            for node_id in cleared:
+                if node_id == source.render_node_id:
+                    hit = true
+            if not hit:
+                continue
+            val key = if source.load_state == BROWSER_IMAGE_ADMITTED:
+                source.render_resource_key
+            elif source.load_state == BROWSER_IMAGE_FAILED:
+                "simple-blocked-image:load-error"
+            elif source.load_state == BROWSER_IMAGE_LIMIT:
+                "simple-blocked-image:resource-limit"
+            else:
+                "simple-blocked-image:" + self._issue_image_key_id()
+            self._record_node_image_render_key(
+                source.with_binding(source.load_state, ""), key
+            )
 
     # Retire a blocked, limit or failed inline-background binding once its
     # node no longer carries that URL (node removed, URL changed or cleared),
@@ -3222,14 +3271,22 @@ impl BrowserSession:
 
     me _reconcile_dynamic_image_sources(load: BrowserLoadState?):
         self._retire_stale_unadmitted_image_bindings()
+        self._reapply_cleared_background_bindings()
         val admitted_count = self.admitted_image_sources.len()
         var known_sources: [BrowserImageSource] = []
+        var claims: [text] = []
         for source in self.admitted_image_sources:
             known_sources.push(source)
+            if source.render_node_id < 0:
+                claims.push(source.resolved_url)
         var discovered = BrowserLoadState.create(
             self.document_url, "", "GET", "", "", -1, false, [], [],
             known_sources
         )
+        # Stylesheet `url()`s already bound keep their bindings (and their
+        # source-position CSP decision); only occurrences beyond them, e.g.
+        # a `<style>` a script inserted, are bound under the final policy.
+        discovered.stylesheet_claims = claims
         _queue_inline_style_background_images(
             self.current_dom, discovered, self.document_url, 0,
             self.content_security_policy
