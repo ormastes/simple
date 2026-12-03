@@ -84,3 +84,22 @@ Concur: pinning a frame-time budget requires an owner decision and per-size
 measurements on a known reference host; a number from this shared Windows lane
 would invent the budget this record says must not be invented. No in-lane
 change.
+
+---
+
+## 2026-12-03 progress — BLOCKED on host (no budget added)
+
+**Host:** Windows 11 Pro 10.0.26300 (lane `C:/dev/lanes/css3`, release/1.0.0
+`f2c2124c5b8`). The 4K overview lane needs the `vulkan` headless-readback backend on a
+GPU host; this run did not execute it, so no frame-time number was measured here.
+
+**What was checked:** the spec `test/02_integration/ui/web_showcase/overview_4k_render_spec.spl`
+still asserts only geometry and GPU-boundary counters, and
+`scripts/check/check-web-showcase-4k-receipt.shs` still pins no timing ceiling. Nothing
+in the tree has changed since the 2026-09-13 record.
+
+**Remaining host work:** run the 4K overview on the Vulkan host (Linux/AMD
+or Apple M-series) at 160x90, 320x180, 3840x2160 with the same command, repeated
+at least 3 times, and record medians. Only then decide whether 4K frame time is a gated
+property and what budget to pin per size. The non-monotonic 160x90 vs 320x180 result
+still needs an explanation (layout or per-call setup) before any budget.
