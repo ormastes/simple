@@ -67,3 +67,46 @@ device-to-swapchain, 0 readback bytes; on-demand readback 0 px. Not timed
   (see the design note).
 - The hosted WM end to end: the device-resident content-window path is not
   wired.
+
+## 2026-12-03: the product hop (GUI content window -> same-device consumer)
+
+Replan item R8. The hop is now product code:
+`GuiContentEngineCache.render_device_resident` / `composite_device_frame` /
+`read_device_frame` (`src/lib/gc_async_mut/ui/gui_content_renderer.spl`).
+Spec `test/05_perf/gui/gui_content_ondevice_present_hop_spec.spl`.
+
+- Binary `bin/local/simple`, seed rev `0ddecf0d828a`, features `vulkan,cuda`,
+  sha256 `ea197a5440096eb5`, 54,272,768 bytes, cranelift JIT
+  (`SIMPLE_JIT_SPEC_ENTRY=1`), NVIDIA ICD, `MemoryMax=12G`, tree
+  `origin/release/1.0.0` at `5f2c3575639` plus this change. One run each;
+  the 4K timing under the shared GPU perf lock.
+- Scene: a real widget tree (label, two buttons, checkbox toggled every
+  frame), content 1280x800 placed at (16, 40) on a 1312x880 consumer.
+
+| check | result |
+|---|---|
+| readbacks on the hop (`vulkan_readback_count`), 6 frames | 0 |
+| present host refreshes on the hop (`vulkan_present_host_refresh_count`) | 0 |
+| same counters on today's pixel hop, same engines, 6 frames (control) | 6 |
+| consumer on-demand readback vs software round trip | 0 px |
+| producer on-demand readback vs software content frame | 0 px |
+| steady churn, 40 frames: array capacity / RSS per frame | 316 KB / 442 KB |
+| same churn on the pixel hop (frame released by the caller) | 316 KB / 528 KB |
+| device memory (`nvidia-smi`, 200 frames with 40 engine re-creations) | 342 MiB at every sample |
+| 3840x2160 full frame, median of 5, arms alternated: pixel hop / device hop | 162.6 ms / 15.2 ms (0.093x) |
+
+The 4K figure is a whole content frame (widget render, hop, consumer
+finalize), not the hop alone as in the table above it.
+
+Software fallback: `render_selected` for `cpu`, `auto` and `software`, and the
+one-shot software producer, at 1280x800 and 640x480 with the checkbox on and
+off, print the same frame checksum and the same FNV-1a over all pixels on
+`5f2c3575639` and on this change (15 lines compared, identical).
+
+An engine re-creation (resize) grows array capacity by about 59 MB on both
+hops; filed as
+`doc/08_tracking/bug/gui_content_engine_recreate_array_capacity_growth_2026-12-03.md`.
+
+Not covered: the hosted compositor's `window_present_enabled()` branch still
+re-uploads `WmContentFrame.pixels`. It needs a real window swapchain to run
+(todo row 518), and its admission sites require pixels and a checksum.

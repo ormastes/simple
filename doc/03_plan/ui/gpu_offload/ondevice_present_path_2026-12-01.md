@@ -109,3 +109,30 @@ bytes, and 0 px on demand. Runs on lavapipe; prints `not exercised` on an ICD
 without `VK_EXT_headless_surface`.
 
 Measured numbers: `doc/10_metrics/ui/gpu_offload/ondevice_present_handover_2026-12-01.md`.
+
+## Update 2026-12-03: producer and consumer hop wired (R8)
+
+Steps 1-4 of the design exist as product code on `GuiContentEngineCache`
+(`gui_content_renderer.spl`), additive to `render_selected`:
+
+- `render_device_resident(...)` -> `GuiContentDeviceFrame`: renders on the
+  window's retained Vulkan engine through
+  `engine2d_draw_ir_adv_composition_owner_device_resident_with_images` (no
+  present, no readback), finalizes with `finalize_compute_frame_no_readback`
+  and admits the frame only on a `device-retained`, `no_readback` receipt.
+  The frame carries no pixels; its provenance is `device_resident`.
+- `composite_device_frame(frame, target, x, y)`: SRC_OVER, unscaled, through
+  `draw_ir_composite_device_milli`. Declines, leaving the target untouched,
+  for a CPU consumer, a different device, a frame superseded by a newer one
+  on its engine (receipt frame index), or a released producer.
+- `read_device_frame(frame)`: readback on demand, `device_readback`.
+- Only a concrete `vulkan` selection is admitted. `cuda_vulkan` declines (its
+  engine exposes no frame receipt to bind the handover to).
+
+Still open, unchanged from "Why it is not wired": the compositor branch in
+`host_compositor_core.spl` (pixel-free `WmContentFrame` admission and the
+device-layer arm of the window executor). It runs only with a window
+swapchain, which this host cannot create (todo row 518).
+
+Evidence: `test/05_perf/gui/gui_content_ondevice_present_hop_spec.spl`;
+numbers in `doc/10_metrics/ui/gpu_offload/ondevice_present_handover_2026-12-01.md`.

@@ -772,3 +772,27 @@ seed. Rules that follow:
 - Under device contention `vkCreateDevice` fails after 5 attempts (todo 801)
   and a spec with `SIMPLE_GPU_REQUIRED=1` then fails closed on its probe: a
   rerun is the remedy, not a code change.
+
+## On-device present hop for GUI content (2026-12-03)
+
+`GuiContentEngineCache.render_device_resident` + `composite_device_frame`
+hand a GUI content window to a same-device Vulkan consumer with no pixels
+(R8; `doc/03_plan/ui/gpu_offload/ondevice_present_path_2026-12-01.md`). Traps
+met while wiring it:
+
+- **Vulkan `present()` is a readback** (host-cache refresh) that
+  `vulkan_readback_count()` does not count. Assert a device-only hop with both
+  `vulkan_readback_count()` and `vulkan_present_host_refresh_count()` at rest,
+  and include a control that moves them.
+- The public composition owner entry always presents and reads back; the
+  device hop uses
+  `engine2d_draw_ir_adv_composition_owner_device_resident_with_images`.
+- `read_pixels_with_source()` hands the host mirror to the caller, so the next
+  frame allocates a new one. Do not measure array capacity across a hop that
+  is interleaved with proof readbacks; measure a readback-free churn.
+- Re-creating a content engine (resize) grows array capacity by about 59 MB
+  on the pixel path too
+  (`doc/08_tracking/bug/gui_content_engine_recreate_array_capacity_growth_2026-12-03.md`).
+  Steady frames grow 316 KB on either hop.
+- The compositor's `window_present_enabled()` branch is not switched over; it
+  cannot run without a window swapchain (todo row 518).
