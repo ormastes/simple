@@ -1,6 +1,7 @@
 # browser_session_spec: remaining 14 reds after the helper and diagnostic fixes
 
-Status: open — design decision needed (source contract vs spec oracle).
+Status: fixed 2026-12-03 — the 7 image-key rows (owner option B) and the 7
+non-image rows, each by its own lane; see the two resolution sections below.
 Found while fixing `test/01_unit/lib/common/web/browser_session_spec.spl` on
 release/1.0.0 `5f2c3575639`, seed `f43f68c218e`.
 
@@ -27,6 +28,50 @@ source in `admitted_image_sources` with an empty render key
 
 The render keys came from `c6f78c24834` ("retain frames and bind resource
 identity"); the spec rows were not migrated with it.
+
+### Resolved 2026-12-03 — owner option B (lane work/browser-image-key-state-20261203)
+
+Per-binding render keys stay (the CSP alias scenario in
+`simple_web_browser_engine_security_spec.spl` needs them). Changes:
+
+- `BrowserImageSource.load_state` = `admitted` / `blocked` / `limit` /
+  `failed` replaces the overloaded empty render key; only `admitted` owns a
+  key.
+- A failed (or CSP-blocked) inline-background binding stays (and suppresses
+  re-requests) until its node drops or re-sets the URL;
+  `_retire_stale_unadmitted_image_bindings` then retires it and the next
+  discovery issues a fresh request. This was the root of both
+  `unwrap on None` rows: the retry row never re-requested, and in the CSP row
+  64 stale blocked bindings on one node filled discovery's 64-image cap, so
+  `allowed.png` was never queued.
+- Render keys number from `BrowserSession.next_image_render_key_id`, not
+  `admitted_image_sources.len()`. The suspected key reuse reproduced: a
+  pending image pruned by `stop_loading` let the next image take the key of a
+  live one (new spec row "never reissues a live render key after stop and a
+  new dynamic image").
+- The 4 naming rows (and the naming asserts inside the lifecycle rows) now
+  assert the bound `resolved_url` plus the `simple-render-image:` prefix. The
+  two `admitted_image_sources.len() == 0` oracles after a 503 became
+  "0 admitted, 1 failed" — option B keeps the failed binding by design.
+
+### Still open — found by this lane, pre-existing at base `9ad829cfb4b` (seed `f43f68c218e`)
+
+- **Inline-background load-error paint is never applied.** After a 503 the
+  render document still shows `url("simple-render-image:0")`, not
+  `simple-blocked-image:load-error`. `_set_node_image_render_key`
+  (`browser_session_runtime.spl`) re-binds against the hidden
+  `\u0000simple-render-image-style`, whose `url()` is already the render key,
+  so `bind_render_background_url`'s `resolved_url` match never fires. Any
+  later `style` write clears the hidden attribute, and the node then renders
+  its authored URL. The output is identical at base and head (focused probe;
+  not committed).
+- **The CSP binding scenarios in `simple_web_browser_engine_security_spec.spl`
+  are red at base.** Both die in `register_resource` with
+  `undefined field 'r' ... i64`: `_csp_alias_png_hex` calls
+  `byte.to_i64().to_hex()`, which the seed resolves to a colour `to_hex`.
+  With a digit-table hex helper in a focused copy, they still fail
+  identically at base and head (`expected 3 to equal 2`,
+  `expected 1 to equal 4`, `expected -1 to be greater than -1`).
 
 ## Separate: @import parent remainder never commits
 
