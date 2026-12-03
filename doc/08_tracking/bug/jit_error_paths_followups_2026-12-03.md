@@ -141,7 +141,7 @@ Left open: the safepoint call inside the loop goes through an inline literal
 (`ldr; b; .quad; blr`), two taken branches per iteration plus the call; the
 generic `rt_array_get` reader reaches its word load through a taken branch.
 
-### 1a. OPEN: `[u32]` / `[u64]` reads with an unsigned index are 3-4% slower
+### 1a. FIXED: `[u32]` / `[u64]` reads with an unsigned index were 3-4% slower
 
 Filed 2026-12-03 after the review of #14010. The fix above gave the
 `[u32]`/`[u64]` readers a heap-tag test and a header test they did not have
@@ -190,6 +190,59 @@ it is clear. That needs a new runtime entry on both lanes and is its own
 change. Hoisting the tag and header tests out of the loop needs a
 loop-invariance pass in MIR lowering, which the seed does not have for these
 readers.
+
+#### Fix: the back-edge safepoint is tested once per activation
+
+Branch `work/jit-safepoint-hoist-20261203`. The guard stays; the loop overhead
+around it went. Every loop back edge called `rt_pool_safepoint`, which on a
+thread that is not a pool worker is a thread-local load and a return. An
+ordinary JIT run now calls the new `rt_pool_worker_active()` once at the top
+of the function's entry block and, on each back edge, tests that value and
+calls the safepoint only when it is set (a cold block).
+
+Why once per activation is enough: `g_pool_worker_tls` is written in exactly
+one place per C lane (`rt_pool_worker_main`, before the worker's first task)
+and never cleared, so a thread's answer cannot change, and an activation runs
+on one thread. A long loop in `main` while a pool spins up is not affected:
+`main`'s thread never becomes a worker, and its safepoint call was already a
+no-op. The safepoint is a pool yield (blocked-worker accounting, compensation
+worker, `sched_yield`), not a GC poll.
+
+Scope: ordinary JIT only (not AOT objects, sandboxed modules, which drop the
+safepoint, or the FAM ABI). Both calls go through the runtime's address as a
+constant, so no object file gains an import of the new entry; the other
+runtimes that define `rt_pool_safepoint` (SimpleOS, the freestanding kernels)
+need no twin. `rt_pool_worker_active` is defined in `runtime_pool.c` (the
+seed's lane) and `runtime_thread.c`.
+
+aarch64, one idle X925 core, user-CPU seconds, medians of alternating pairs.
+Base `4d51cb81` (#14010 as merged), new `8b0abf78`.
+
+| workload | pairs | base | new | change |
+|---|---|---|---|---|
+| `[i64]` index loop, 1.2 G reads, the 8 variants of #13970 | 5 | 1.860-2.168 | 1.026-1.396 | -24.9% to -47.1% |
+| `[i64]` 32-variant layout sweep, 300 M reads | 3 | 0.433-0.546 | 0.277-0.321 | -28.6% to -44.1% |
+| `[u32]`, unsigned index, 6 layouts | 5 | 0.398-0.468 | 0.240-0.276 | -30.8% to -47.4% |
+| `[u32]`, signed index, 12 layouts | 5 | 0.407-0.470 | 0.237-0.279 | -32.5% to -49.3% |
+| `[u64]`, unsigned index, 6 layouts | 5 | 0.486-0.546 | 0.375-0.397 | -22.8% to -29.9% |
+| `[u64]`, signed index, 6 layouts | 5 | 0.539-0.559 | 0.389-0.433 | -21.6% to -30.3% |
+| `n / i + n % i`, 600 M | 5 | 1.933 | 1.878 | -2.8% |
+| nbody, 2 M steps | 10 | 1.641 | 1.618 | -1.4% |
+| binary_trees, depth 15 | 10 | 2.681 | 2.678 | -0.1% |
+
+Every `[u32]`/`[u64]` layout is now 20% or more below the pre-#14010 base
+(0.404-0.415 s for unsigned `[u32]`), which closes this item. A function with
+a loop pays one extra call per activation; binary_trees, which is all short
+activations, is the workload to watch for that (+2.0% at 5 pairs, -0.1% at
+10; its runs spread 2.61-2.73 s).
+
+Tests: `driver/tests/jit_pool_safepoint.rs` runs
+`test/fixtures/concurrency/multicore_green_spin_safepoint_fixture.spl` on the
+JIT: two workers that only spin saturate a pool of two, and a third task must
+finish while they spin, which only the back-edge safepoint allows.
+MUTATION_NOTE `src/runtime/test/rt_pool_characterization_selfcheck.c`
+checks on both C lanes that `rt_pool_worker_active()` is 0 off the pool and 1
+inside a task.
 
 ## 2. JIT `for` loop walks the live array, not a snapshot
 

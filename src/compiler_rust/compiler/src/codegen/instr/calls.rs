@@ -2305,6 +2305,65 @@ fn compile_inline_typed_words_at<M: Module>(
     Ok(true)
 }
 
+/// The per-back-edge `rt_pool_safepoint` of an ordinary JIT run, guarded by a
+/// flag read once per function activation: `rt_pool_worker_active()` is called
+/// at the top of the entry block, and each back edge tests that value and
+/// calls the safepoint only on a pool worker (a cold block).
+///
+/// Sound because a thread's worker status never changes: the runtime sets the
+/// flag once, in the worker's thread entry before its first task, and never
+/// clears it, and an activation runs on one thread. On every other thread the
+/// safepoint is a no-op (`rt_pool_safepoint` returns at its own flag test), so
+/// the call, its return and the thread-local load were pure loop overhead.
+///
+/// Both calls go through the runtime's address as a constant: the JIT runs in
+/// the process that holds the runtime, and this needs no symbol in objects
+/// built for runtimes that do not define the new entry. Returns false, and
+/// the ordinary call is emitted, on every other lane.
+/// Record: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 1a)
+fn compile_jit_safepoint<M: Module>(ctx: &mut InstrContext<'_, M>, builder: &mut FunctionBuilder) -> bool {
+    use cranelift_codegen::cursor::{Cursor, FuncCursor};
+    if !jit_reports_runtime_errors(ctx) {
+        return false;
+    }
+    let (Some(active_addr), Some(safepoint_addr)) = (
+        crate::elf_utils::resolve_runtime_symbol("rt_pool_worker_active"),
+        crate::elf_utils::resolve_runtime_symbol("rt_pool_safepoint"),
+    ) else {
+        return false;
+    };
+    let mut signature = cranelift_codegen::ir::Signature::new(ctx.module.isa().default_call_conv());
+    signature.returns.push(cranelift_codegen::ir::AbiParam::new(types::I64));
+    let sig_ref = builder.import_signature(signature);
+
+    let flag = match *ctx.pool_worker_flag {
+        Some(flag) => flag,
+        None => {
+            // Top of the entry block: it dominates every back edge, and runs
+            // on each activation (and each resume of a state machine).
+            let mut cursor = FuncCursor::new(builder.func).at_first_insertion_point(ctx.entry_block);
+            let target = cursor.ins().iconst(types::I64, active_addr as i64);
+            let call = cursor.ins().call_indirect(sig_ref, target, &[]);
+            let flag = cursor.func.dfg.inst_results(call)[0];
+            *ctx.pool_worker_flag = Some(flag);
+            flag
+        }
+    };
+
+    let worker_block = builder.create_block();
+    let continue_block = builder.create_block();
+    builder.set_cold_block(worker_block);
+    builder.ins().brif(flag, worker_block, &[], continue_block, &[]);
+    builder.switch_to_block(worker_block);
+    builder.seal_block(worker_block);
+    let target = builder.ins().iconst(types::I64, safepoint_addr as i64);
+    builder.ins().call_indirect(sig_ref, target, &[]);
+    builder.ins().jump(continue_block, &[]);
+    builder.switch_to_block(continue_block);
+    builder.seal_block(continue_block);
+    true
+}
+
 /// Inline `rt_typed_words_i64_at` (`[i64]` signed read). Hot paths, no call and
 /// no registry lock: a heap-tagged array, in bounds, then either the packed raw
 /// word (flag 0x10) or the tagged inline int (`>> 3`). Only a heap-boxed wide
@@ -4612,6 +4671,9 @@ pub fn compile_call<M: Module>(
         return Ok(());
     }
     if sffi_name == "rt_typed_bytes_u8_data_at" && compile_inline_typed_bytes_data_at(ctx, builder, dest, args)? {
+        return Ok(());
+    }
+    if sffi_name == "rt_pool_safepoint" && dest.is_none() && compile_jit_safepoint(ctx, builder) {
         return Ok(());
     }
     if sffi_name == "rt_typed_words_u32_at" && compile_inline_typed_words_at(ctx, builder, dest, args, 4)? {

@@ -480,3 +480,16 @@ fn native_typed_word_reads_yield_zero_out_of_range_and_on_non_arrays() {
         "30\n10\n6\n8\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\n0\nend\n"
     );
 }
+
+/// OPEN bug: on the JIT a `return` inside a `for .. in` loop in a lambda does
+/// not leave the loop, so the last match is returned (`1 3 3 0`).
+/// Bug: doc/08_tracking/bug/jit_lambda_for_return_continues_loop_2026-12-03.md
+#[test]
+#[ignore = "open bug: jit_lambda_for_return_continues_loop_2026-12-03"]
+fn return_inside_for_loop_in_lambda_leaves_the_loop() {
+    assert_success_parity(
+        "lambda_for_return.spl",
+        "fn main():\n    val xs = [1, 2, 3]\n    val f = \\k:\n        for x in xs:\n            if x > k:\n                return x\n        0\n    print f(0)\n    print f(1)\n    print f(2)\n    print f(5)\n",
+        "1\n2\n3\n0\n",
+    );
+}

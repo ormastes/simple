@@ -42,6 +42,7 @@ extern int64_t rt_pool_get_parallelism(void);
 extern int64_t rt_pool_uses_global_fifo_queue(void);
 extern int64_t rt_pool_uses_work_stealing(void);
 extern int64_t rt_pool_safepoint(void);
+extern int64_t rt_pool_worker_active(void);
 extern int64_t rt_pool_submit(int64_t arg0, int64_t arg1);
 extern int64_t rt_pool_is_done(int64_t handle);
 extern int64_t rt_pool_join(int64_t handle);
@@ -92,6 +93,7 @@ static atomic_long g_sum;
 
 static int64_t t_plus_one(int64_t x) { return x + 1; }
 static int64_t t_square(int64_t x) { return x * x; }
+static int64_t t_worker_active(int64_t x) { return rt_pool_worker_active() * 10 + x; }
 static int64_t t_gate(int64_t x) {
     atomic_fetch_add(&g_gate_entered, 1);
     while (!atomic_load(&g_gate_open)) char_yield();
@@ -121,6 +123,7 @@ static int64_t t_block_probe(int64_t x) {
 /* Direct-function records: {entry, marker}, 16-byte aligned data. */
 static int64_t rec_plus_one[2] __attribute__((aligned(16)));
 static int64_t rec_square[2] __attribute__((aligned(16)));
+static int64_t rec_worker_active[2] __attribute__((aligned(16)));
 static int64_t rec_gate[2] __attribute__((aligned(16)));
 static int64_t rec_record[2] __attribute__((aligned(16)));
 static int64_t rec_add_sum[2] __attribute__((aligned(16)));
@@ -132,6 +135,7 @@ static void init_records(void) {
 #define SET_REC(r, f) do { (r)[0] = (int64_t)(intptr_t)(f); (r)[1] = DIRECT_MARKER; } while (0)
     SET_REC(rec_plus_one, t_plus_one);
     SET_REC(rec_square, t_square);
+    SET_REC(rec_worker_active, t_worker_active);
     SET_REC(rec_gate, t_gate);
     SET_REC(rec_record, t_record);
     SET_REC(rec_add_sum, t_add_sum);
@@ -169,6 +173,25 @@ static int wait_gate_entered(int want) {
 }
 static void gate_reset(void) { atomic_store(&g_gate_open, 0); atomic_store(&g_gate_entered, 0); }
 static void gate_open(void) { atomic_store(&g_gate_open, 1); }
+
+/* rt_pool_worker_active: 0 on a thread that is not a pool worker, before and
+ * after the pool runs tasks; 1 inside a task. Compiled code reads it once per
+ * function activation to skip the back-edge safepoint off the pool. */
+static void drain_state(int64_t state, int64_t* tasks, int n);
+static void case_worker_active(void) {
+    CHECK_EQ(rt_pool_worker_active(), 0);
+    int64_t s = rt_pool_state_create_v1(4);
+    CHECK(s > 0);
+    int64_t tasks[2];
+    tasks[0] = submit(s, rec_worker_active, 1);
+    tasks[1] = submit(s, rec_worker_active, 2);
+    CHECK(tasks[0] > 0);
+    CHECK(tasks[1] > 0);
+    CHECK_EQ(rt_pool_task_join_i64_v1(tasks[0]), 11);
+    CHECK_EQ(rt_pool_task_join_i64_v1(tasks[1]), 12);
+    CHECK_EQ(rt_pool_worker_active(), 0);
+    drain_state(s, tasks, 2);
+}
 
 /* Releases every task, closes and destroys the state. */
 static void drain_state(int64_t state, int64_t* tasks, int n) {
@@ -829,6 +852,7 @@ int main(int argc, char** argv) {
     case_stress(64, quick ? 50 : 500, 1024);
     case_stress(8, m, 8); /* capacity pressure: -1 retries */
     case_global_balance();
+    case_worker_active();
     printf("%s: %u checks, %u failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }
