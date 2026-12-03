@@ -21,9 +21,9 @@ counted frame), `doc/10_metrics/ui/gpu_offload/`:
   the 4K readback and frame-memory fixes, the 2D scene at 3840x2160 is faster
   on vulkan in every alternated run, so the 2D band now ends at 3840x2160.
   The 4K web pages split (sparse wins, text loses, list ties) and stay capped
-  at 1920x1080. The 4K GUI window is faster on vulkan too, but compositor GUI
-  content does not read this rule ("auto" renders on CPU by contract,
-  `gui_content_renderer.spl`), so the GUI workload is unchanged.
+  at 1920x1080. The 4K GUI window is faster on vulkan too; compositor GUI
+  content windows have their own band (`engine2d_gui_window_auto_lane`,
+  decision D1, below), which ships off, so the GUI workload is unchanged.
 - `web_jit_size_sweep_2026-12-01.md` and
   `web_small_page_font_evidence_cut_2026-12-01.md` — web pages: at 320x200
   every GPU lane ties or loses; at 1280x720 and 1920x1080 vulkan is
@@ -92,6 +92,38 @@ fn engine2d_backend_request_lane(requested: text, workload: text, width: i32, he
         return engine2d_auto_lane(workload, width, height)
     requested
 
+
+# GUI content windows (decision D1, gpu offload replan 2026-12-01): an
+# unpinned window may render on vulkan only from 3840x2160 pixels, never on a
+# cuda lane, and only behind a CPU first frame with the device started
+# afterwards (`GuiContentEngineCache.render_selected`). Measured 2026-12-03 at
+# 3840x2160 (gpu_4k_sweep_probe, seed JIT, 0 px in every run): steady vulkan
+# is 0.38-0.43x software on both forms, but the IDE frame is 0.70-1.69x
+# (retained) and ~1.0x (one-shot), so the D1 bar (<= 0.5x on two forms AND
+# the IDE frame) is not met: the band is opt-in (SIMPLE_GUI_AUTO_GPU=4k) and
+# off by default until the IDE frame is fast enough.
+val ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS: i64 = 8294400
+
+fn engine2d_gui_window_auto_gpu_min_pixels(setting: text) -> Result<i64, text>:
+    """The GUI window band for a SIMPLE_GUI_AUTO_GPU value: "" / "off" = 0
+    (off, every window on software), "4k" = 3840x2160 pixels (vulkan only).
+    Any other value is an error, never a silent default."""
+    val s = setting.trim().lower()
+    if s == "" or s == "off":
+        return Ok(0)
+    if s == "4k":
+        return Ok(ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS)
+    Err("SIMPLE_GUI_AUTO_GPU=" + setting + " is not one of: 4k, off")
+
+fn engine2d_gui_window_auto_lane(width: i32, height: i32, min_pixels: i64) -> text:
+    """Lane for an unpinned GUI content window: "vulkan" from `min_pixels`
+    pixels when the band is on (`min_pixels > 0`), "software" otherwise."""
+    if min_pixels <= 0 or width <= 0 or height <= 0:
+        return "software"
+    if width.to_i64() * height.to_i64() >= min_pixels:
+        return "vulkan"
+    "software"
+
 fn engine2d_auto_lane_platform_measured(platform: text) -> bool:
     """The rule covers the platform it was measured on (hosted Linux). Other
     platforms keep the Engine2D probe order until they are measured."""
@@ -102,3 +134,5 @@ export ENGINE2D_AUTO_2D_MIN_PIXELS, ENGINE2D_AUTO_WEB_MIN_PIXELS
 export ENGINE2D_AUTO_2D_MAX_PIXELS, ENGINE2D_AUTO_WEB_MAX_PIXELS
 export engine2d_backend_request_is_unpinned, engine2d_auto_lane
 export engine2d_backend_request_lane, engine2d_auto_lane_platform_measured
+export ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS
+export engine2d_gui_window_auto_gpu_min_pixels, engine2d_gui_window_auto_lane
