@@ -970,8 +970,12 @@ fn internal_elf_allow_multiple_definitions(extra_flags: [text]) -> bool:
     var i: i64 = 0
     while i < extra_flags.len():
         val flag = extra_flags[i]
-        if flag == "-z" and i + 1 < extra_flags.len():
-            if extra_flags[i + 1] == "muldefs": return true
+        if flag == "-rpath":
+            i = i + 2
+            continue
+        if flag == "-z":
+            if i + 1 < extra_flags.len() and extra_flags[i + 1] == "muldefs":
+                return true
             i = i + 2
             continue
         if flag == "--allow-multiple-definition" or
@@ -980,6 +984,21 @@ fn internal_elf_allow_multiple_definitions(extra_flags: [text]) -> bool:
             return true
         i = i + 1
     false
+
+struct InternalElfCrtInputsV1:
+    before: [text]
+    after: [text]
+
+fn internal_elf_hosted_linux_crt_inputs_v1(crt: CrtFiles) -> InternalElfCrtInputsV1:
+    """Build ordered hosted-Linux CRT prologue/epilogue for internal ELF links."""
+    var before: [text] = [crt.crt1, crt.crti]
+    if crt.crtbegin != "":
+        before.push(crt.crtbegin)
+    var after: [text] = []
+    if crt.crtend != "":
+        after.push(crt.crtend)
+    after.push(crt.crtn)
+    InternalElfCrtInputsV1(before: before, after: after)
 
 fn internal_elf_as_needed(extra_flags: [text]) -> Result<bool, text>:
     var enabled = false
@@ -1960,13 +1979,9 @@ fn _internal_link_native_with_operations_impl(os: text, arch: text, config: Nati
         val libc = "{libdir}/libc.so.6"
         if not file_exists(libc):
             return Err("internal engine: unsupported host (no {libc} found)")
-        before = [crt.crt1, crt.crti]
-        if crt.crtbegin != "":
-            before.push(crt.crtbegin)
-        after = []
-        if crt.crtend != "":
-            after.push(crt.crtend)
-        after.push(crt.crtn)
+        val crt_inputs = internal_elf_hosted_linux_crt_inputs_v1(crt)
+        before = crt_inputs.before
+        after = crt_inputs.after
         system_shared = [libc]
         # The CRT directory is target-qualified already. libm.so may be a
         # linker script; the actual DSO is libm.so.6 for the admitted glibc ABI.

@@ -62,6 +62,8 @@ fn _ehgc_transform_object(obj: ElfObject, oi: i64, live: [[bool]],
         return obj
     val sec = obj.sections[eh_si]
     val start = sec.sh_addr
+    if obj.raw.len() == 0 or start < 0 or sec.sh_size < 0 or start + sec.sh_size > obj.raw.len():
+        return obj
     var offsets: [i64] = []
     var sizes: [i64] = []
     var cie_offsets: [i64] = []
@@ -98,33 +100,53 @@ fn _ehgc_transform_object(obj: ElfObject, oi: i64, live: [[bool]],
         ri = ri + 1
 
     var new_offsets: [i64] = []
-    # Slice obj.raw[0:0] so compact preserves obj.raw's backing layout
-    # (RT_CORE_ARRAY_FLAG_BYTES for file bytes vs generic [u8] in unit tests);
-    # native rt_array_extend_i64 rejects mixed BYTES/generic layouts.
-    var compact: [u8] = obj.raw[0:0]
+    # Seed compact from the first kept non-empty slice of obj.raw so compact
+    # inherits obj.raw's backing layout on both C (RT_CORE_ARRAY_FLAG_BYTES)
+    # and Rust (BYTE_PACKED; empty [0:0] is unpacked in Rust collections.rs).
+    var compact: [u8] = []
+    var compact_seeded = false
     ri = 0
     while ri < offsets.len():
         new_offsets = new_offsets.push(compact.len())
-        if keep[ri]:
-            compact.extend(obj.raw[start + offsets[ri]:start + offsets[ri] + sizes[ri]])
+        if keep[ri] and sizes[ri] > 0:
+            val rec_start = start + offsets[ri]
+            val rec_end = rec_start + sizes[ri]
+            if not compact_seeded:
+                compact = obj.raw[rec_start:rec_end]
+                compact_seeded = true
+            else:
+                compact.extend(obj.raw[rec_start:rec_end])
         ri = ri + 1
-    compact = compact.push(0u8)
-    compact = compact.push(0u8)
-    compact = compact.push(0u8)
-    compact = compact.push(0u8)
 
-    ri = 0
-    while ri < offsets.len():
-        if keep[ri] and cie_offsets[ri] >= 0:
-            val ci = _ehgc_record_index(offsets, cie_offsets[ri])
-            if ci >= 0:
-                val field = new_offsets[ri] + 4
-                val pointer = field - new_offsets[ci]
-                compact[field] = (pointer & 0xff) as u8
-                compact[field + 1] = ((pointer >> 8) & 0xff) as u8
-                compact[field + 2] = ((pointer >> 16) & 0xff) as u8
-                compact[field + 3] = ((pointer >> 24) & 0xff) as u8
-        ri = ri + 1
+    var raw = obj.raw[0:obj.raw.len()]
+    val new_start = raw.len()
+    var compact_len: i64 = 4
+    if compact_seeded:
+        compact = compact.push(0u8)
+        compact = compact.push(0u8)
+        compact = compact.push(0u8)
+        compact = compact.push(0u8)
+        ri = 0
+        while ri < offsets.len():
+            if keep[ri] and cie_offsets[ri] >= 0:
+                val ci = _ehgc_record_index(offsets, cie_offsets[ri])
+                if ci >= 0:
+                    val field = new_offsets[ri] + 4
+                    val pointer = field - new_offsets[ci]
+                    compact[field] = (pointer & 0xff) as u8
+                    compact[field + 1] = ((pointer >> 8) & 0xff) as u8
+                    compact[field + 2] = ((pointer >> 16) & 0xff) as u8
+                    compact[field + 3] = ((pointer >> 24) & 0xff) as u8
+            ri = ri + 1
+        compact_len = compact.len()
+        raw.extend(compact)
+    else:
+        # Zero kept records: append the 4-byte terminator directly to raw so
+        # we never call raw.extend() with an unpacked empty array.
+        raw = raw.push(0u8)
+        raw = raw.push(0u8)
+        raw = raw.push(0u8)
+        raw = raw.push(0u8)
 
     var relocs: [ElfRelocation] = []
     for reloc in obj.relocations:
@@ -137,16 +159,13 @@ fn _ehgc_transform_object(obj: ElfObject, oi: i64, live: [[bool]],
                 r_info: reloc.r_info, r_addend: reloc.r_addend,
                 section_idx: reloc.section_idx, target_section_idx: reloc.target_section_idx))
 
-    var raw = obj.raw[0:obj.raw.len()]
-    val new_start = raw.len()
-    raw.extend(compact)
     var sections: [ElfSectionHeader] = []
     si = 0
     while si < obj.sections.len():
         val old = obj.sections[si]
         if si == eh_si:
             sections = sections.push(ElfSectionHeader(sh_name: old.sh_name, sh_type: old.sh_type,
-                sh_flags: old.sh_flags, sh_addr: new_start, sh_size: compact.len(), sh_info: old.sh_info))
+                sh_flags: old.sh_flags, sh_addr: new_start, sh_size: compact_len, sh_info: old.sh_info))
         else:
             sections = sections.push(old)
         si = si + 1

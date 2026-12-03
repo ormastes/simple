@@ -1,13 +1,18 @@
 # Regression spec for hosted internal ELF linker fixes:
-# 1. eh_frame_gc preserves obj.raw's backing layout (RT_CORE_ARRAY_FLAG_BYTES vs
-#    generic [u8]) so compact.extend(obj.raw[...]) and raw.extend(compact) do
-#    not silently drop bytes under native rt_array_extend_i64 (index=4 len=4 panic),
-#    and does not mutate the caller's obj.raw buffer in place.
-# 2. Hosted Linux internal ELF link includes crt.crtbegin and crt.crtend
-#    alongside crt1/crti/crtn so C runtime objects referencing __dso_handle link.
+# 1. eh_frame_gc seeds compact from the first kept non-empty slice of obj.raw
+#    (preserving RT_CORE_ARRAY_FLAG_BYTES on C and BYTE_PACKED on Rust),
+#    handles all-dead-FDE and empty-raw inputs safely, and never mutates
+#    the caller's obj.raw buffer in place.
+# 2. Hosted Linux internal ELF link includes crtbegin/crtend in exact order
+#    [crt1, crti, crtbegin, ...objects..., crtend, crtn] for PIE and non-PIE.
+# 3. internal:elf supports --allow-multiple-definition / -z muldefs with
+#    first-definition-wins and weak-vs-strong precedence while staying strict
+#    by default and skipping -rpath argument values.
 #
 # @cover src/compiler/70.backend/linker/elf/eh_frame_gc.spl
 # @cover src/compiler/70.backend/linker/_LinkerWrapper/native_linking.spl
+# @cover src/compiler/70.backend/linker/sym_resolver.spl
+# @cover src/compiler/70.backend/linker/elf/elf_static_link.spl
 
 use compiler.backend.linker.elf.eh_frame_gc.{elf_gc_eh_frames}
 use compiler.backend.linker.elf_parser.{
@@ -15,7 +20,13 @@ use compiler.backend.linker.elf_parser.{
 }
 use compiler.backend.linker.elf_inspect.{ElfHeader, ElfSectionHeader}
 use compiler.backend.linker.sym_resolver.{sym_resolve_objects, sym_resolve_objects_with_policy}
-use std.io_runtime.{file_read, file_write_bytes, file_read_bytes, file_delete, getpid}
+use compiler.backend.linker.crt_discovery.{CrtFiles}
+use compiler.backend.linker.linker_wrapper.{
+    internal_elf_hosted_linux_crt_inputs_v1,
+    internal_elf_allow_multiple_definitions,
+    internal_elf_runpath
+}
+use std.io_runtime.{file_write_bytes, file_read_bytes, file_delete, getpid}
 
 fn _put_u32_le(buf: [u8], at: i64, value: i64) -> [u8]:
     var out = buf
@@ -28,6 +39,16 @@ fn _put_u32_le(buf: [u8], at: i64, value: i64) -> [u8]:
 fn _get_u32_le(buf: [u8], at: i64) -> i64:
     (buf[at] as i64) | ((buf[at + 1] as i64) << 8) |
         ((buf[at + 2] as i64) << 16) | ((buf[at + 3] as i64) << 24)
+
+fn _bytes_equal(a: [u8], b: [u8]) -> bool:
+    if a.len() != b.len():
+        return false
+    var i: i64 = 0
+    while i < a.len():
+        if (a[i] as i64) != (b[i] as i64):
+            return false
+        i = i + 1
+    true
 
 fn _build_aarch64_eh_object(raw_bytes: [u8]) -> ElfObject:
     # Sections:
@@ -70,6 +91,25 @@ fn _build_aarch64_eh_object(raw_bytes: [u8]) -> ElfObject:
         raw: raw_bytes
     )
 
+fn _build_symbol_object(sym_name: text, binding_info: i64) -> ElfObject:
+    val empty = ElfStringTable(data: [], offset: 0)
+    ElfObject(
+        header: ElfHeader(e_type: 1, e_machine: 183, e_entry: 0, e_phoff: 0,
+            e_shoff: 0, e_shnum: 2, e_shstrndx: 0),
+        sections: [
+            ElfSectionHeader(sh_name: 0, sh_type: 0, sh_flags: 0, sh_addr: 0, sh_size: 0, sh_info: 0),
+            ElfSectionHeader(sh_name: 0, sh_type: 1, sh_flags: 6, sh_addr: 0, sh_size: 4, sh_info: 0)
+        ],
+        symbols: [
+            ElfSymbol(st_name: 0, st_info: 0, st_other: 0, st_shndx: 0, st_value: 0, st_size: 0, name: ""),
+            ElfSymbol(st_name: 0, st_info: binding_info, st_other: 0, st_shndx: 1, st_value: 0, st_size: 4, name: sym_name)
+        ],
+        relocations: [],
+        strtab: empty,
+        shstrtab: empty,
+        raw: [0u8, 0u8, 0u8, 0u8]
+    )
+
 fn _make_eh_raw_bytes() -> [u8]:
     var raw: [u8] = []
     while raw.len() < 0x80:
@@ -90,15 +130,22 @@ fn _make_eh_raw_bytes() -> [u8]:
     raw = _put_u32_le(raw, 0x74, 0)
     raw
 
-describe "eh_frame_gc packed-bytes layout and Linux internal CRT prologue":
+fn _assemble_link_order(crt: CrtFiles, user_objs: [text]) -> [text]:
+    val inputs = internal_elf_hosted_linux_crt_inputs_v1(crt)
+    var ordered: [text] = []
+    for p in inputs.before: ordered.push(p)
+    for p in user_objs: ordered.push(p)
+    for p in inputs.after: ordered.push(p)
+    ordered
+
+describe "eh_frame_gc packed-bytes layout, Linux CRT ordering, and muldefs policy":
     it "compacts .eh_frame from file-read packed bytes without losing records or mutating input raw":
         val tmp_path = "/tmp/simple_eh_frame_gc_test_{getpid()}.bin"
         val initial_raw = _make_eh_raw_bytes()
-        val initial_len = initial_raw.len()
         expect(file_write_bytes(tmp_path, initial_raw)).to_equal(true)
         val packed_raw = file_read_bytes(tmp_path)
         val _del = file_delete(tmp_path)
-        expect(packed_raw.len()).to_equal(initial_len)
+        expect(_bytes_equal(packed_raw, initial_raw)).to_equal(true)
 
         val obj = _build_aarch64_eh_object(packed_raw)
         val res = sym_resolve_objects([obj])
@@ -108,8 +155,8 @@ describe "eh_frame_gc packed-bytes layout and Linux internal CRT prologue":
         expect(out_objs.len()).to_equal(1)
 
         val out_obj = out_objs[0]
-        # Original packed_raw must remain untouched (no in-place aliasing mutation).
-        expect(packed_raw.len()).to_equal(initial_len)
+        # Original packed_raw must remain byte-for-byte identical (no in-place mutation).
+        expect(_bytes_equal(packed_raw, initial_raw)).to_equal(true)
         # Compacted .eh_frame = CIE(16) + Live FDE(20) + zero terminator(4) = 40 bytes.
         val eh_sec = out_obj.sections[3]
         expect(eh_sec.sh_size).to_equal(40)
@@ -126,25 +173,131 @@ describe "eh_frame_gc packed-bytes layout and Linux internal CRT prologue":
         expect(out_obj.relocations.len()).to_equal(1)
         expect(out_obj.relocations[0].r_offset).to_equal(24)
 
-    it "includes crtbegin and crtend in hosted Linux internal ELF link prologue/epilogue":
-        val src = file_read("src/compiler/70.backend/linker/_LinkerWrapper/native_linking.spl")
-        val fn_pos = src.index_of("fn _internal_link_native_with_operations_impl(") ?? -1
-        expect(fn_pos).to_be_greater_than(-1)
-        val begin_pos = src.index_of("before.push(crt.crtbegin)", fn_pos) ?? -1
-        val end_pos = src.index_of("after.push(crt.crtend)", fn_pos) ?? -1
-        val crtn_pos = src.index_of("after.push(crt.crtn)", fn_pos) ?? -1
-        expect(begin_pos).to_be_greater_than(fn_pos)
-        expect(end_pos).to_be_greater_than(begin_pos)
-        expect(crtn_pos).to_be_greater_than(end_pos)
+    it "handles all-dead-FDE .eh_frame and empty raw safely without mutating caller raw":
+        val tmp_path = "/tmp/simple_eh_frame_gc_dead_{getpid()}.bin"
+        val initial_raw = _make_eh_raw_bytes()
+        expect(file_write_bytes(tmp_path, initial_raw)).to_equal(true)
+        val packed_raw = file_read_bytes(tmp_path)
+        val _del = file_delete(tmp_path)
 
-    it "honors allow_multiple_definitions policy with first-definition-wins while staying strict by default":
-        val raw = _make_eh_raw_bytes()
-        val obj0 = _build_aarch64_eh_object(raw)
-        val obj1 = _build_aarch64_eh_object(raw)
+        val obj = _build_aarch64_eh_object(packed_raw)
+        val res = sym_resolve_objects([obj])
+        # Mark both .text.dead (1) and .text.live (2) dead; only .eh_frame (3) live.
+        val all_dead: [[bool]] = [[false, false, false, true]]
+        val out_objs = elf_gc_eh_frames([obj], all_dead, res)
+        val out_obj = out_objs[0]
+        expect(_bytes_equal(packed_raw, initial_raw)).to_equal(true)
+        expect(out_obj.sections[3].sh_size).to_equal(4)
+        expect(_get_u32_le(out_obj.raw, out_obj.sections[3].sh_addr)).to_equal(0)
+        expect(out_obj.relocations.len()).to_equal(0)
 
-        val strict_res = sym_resolve_objects([obj0, obj1])
+        # Empty obj.raw returns object unchanged without out-of-bounds slicing.
+        val empty_raw: [u8] = []
+        val empty_obj = _build_aarch64_eh_object(empty_raw)
+        val empty_res = sym_resolve_objects([empty_obj])
+        val empty_out = elf_gc_eh_frames([empty_obj], [[false, false, true, true]], empty_res)
+        expect(empty_out.len()).to_equal(1)
+        expect(empty_out[0].raw.len()).to_equal(0)
+
+    it "orders hosted Linux CRT prologue/epilogue for PIE, non-PIE, and absent crtbegin/crtend":
+        val pie_crt = CrtFiles(
+            crt1: "/usr/lib/aarch64-linux-gnu/Scrt1.o",
+            crti: "/usr/lib/aarch64-linux-gnu/crti.o",
+            crtn: "/usr/lib/aarch64-linux-gnu/crtn.o",
+            crtbegin: "/usr/lib/gcc/aarch64-linux-gnu/13/crtbeginS.o",
+            crtend: "/usr/lib/gcc/aarch64-linux-gnu/13/crtendS.o",
+            dynamic_linker: "/lib/ld-linux-aarch64.so.1",
+            lib_dirs: [],
+            found: true
+        )
+        val pie_order = _assemble_link_order(pie_crt, ["app.o", "rt.o"])
+        expect(pie_order.len()).to_equal(7)
+        expect(pie_order[0]).to_equal("/usr/lib/aarch64-linux-gnu/Scrt1.o")
+        expect(pie_order[1]).to_equal("/usr/lib/aarch64-linux-gnu/crti.o")
+        expect(pie_order[2]).to_equal("/usr/lib/gcc/aarch64-linux-gnu/13/crtbeginS.o")
+        expect(pie_order[3]).to_equal("app.o")
+        expect(pie_order[4]).to_equal("rt.o")
+        expect(pie_order[5]).to_equal("/usr/lib/gcc/aarch64-linux-gnu/13/crtendS.o")
+        expect(pie_order[6]).to_equal("/usr/lib/aarch64-linux-gnu/crtn.o")
+
+        val exec_crt = CrtFiles(
+            crt1: "/usr/lib/aarch64-linux-gnu/crt1.o",
+            crti: "/usr/lib/aarch64-linux-gnu/crti.o",
+            crtn: "/usr/lib/aarch64-linux-gnu/crtn.o",
+            crtbegin: "/usr/lib/gcc/aarch64-linux-gnu/13/crtbegin.o",
+            crtend: "/usr/lib/gcc/aarch64-linux-gnu/13/crtend.o",
+            dynamic_linker: "/lib/ld-linux-aarch64.so.1",
+            lib_dirs: [],
+            found: true
+        )
+        val exec_order = _assemble_link_order(exec_crt, ["app.o"])
+        expect(exec_order.len()).to_equal(6)
+        expect(exec_order[0]).to_equal("/usr/lib/aarch64-linux-gnu/crt1.o")
+        expect(exec_order[1]).to_equal("/usr/lib/aarch64-linux-gnu/crti.o")
+        expect(exec_order[2]).to_equal("/usr/lib/gcc/aarch64-linux-gnu/13/crtbegin.o")
+        expect(exec_order[3]).to_equal("app.o")
+        expect(exec_order[4]).to_equal("/usr/lib/gcc/aarch64-linux-gnu/13/crtend.o")
+        expect(exec_order[5]).to_equal("/usr/lib/aarch64-linux-gnu/crtn.o")
+
+        val minimal_crt = CrtFiles(
+            crt1: "/usr/lib/crt1.o",
+            crti: "/usr/lib/crti.o",
+            crtn: "/usr/lib/crtn.o",
+            crtbegin: "",
+            crtend: "",
+            dynamic_linker: "/lib/ld-linux-aarch64.so.1",
+            lib_dirs: [],
+            found: false
+        )
+        val min_order = _assemble_link_order(minimal_crt, ["app.o"])
+        expect(min_order.len()).to_equal(4)
+        expect(min_order[0]).to_equal("/usr/lib/crt1.o")
+        expect(min_order[1]).to_equal("/usr/lib/crti.o")
+        expect(min_order[2]).to_equal("app.o")
+        expect(min_order[3]).to_equal("/usr/lib/crtn.o")
+
+    it "parses internal ELF muldefs flags cleanly while skipping -rpath values and handling trailing -z":
+        expect(internal_elf_allow_multiple_definitions([])).to_equal(false)
+        expect(internal_elf_allow_multiple_definitions(["--gc-sections", "-z", "relro"])).to_equal(false)
+        expect(internal_elf_allow_multiple_definitions(["-z"])).to_equal(false)
+        expect(internal_elf_allow_multiple_definitions(["-rpath", "-zmuldefs"])).to_equal(false)
+        expect(internal_elf_allow_multiple_definitions(["-rpath", "--allow-multiple-definition"])).to_equal(false)
+        expect(internal_elf_allow_multiple_definitions(["-rpath"])).to_equal(false)
+
+        expect(internal_elf_allow_multiple_definitions(["--allow-multiple-definition"])).to_equal(true)
+        expect(internal_elf_allow_multiple_definitions(["-Wl,--allow-multiple-definition"])).to_equal(true)
+        expect(internal_elf_allow_multiple_definitions(["-z", "muldefs"])).to_equal(true)
+        expect(internal_elf_allow_multiple_definitions(["-zmuldefs"])).to_equal(true)
+        expect(internal_elf_allow_multiple_definitions(["-Wl,-z,muldefs"])).to_equal(true)
+        expect(internal_elf_allow_multiple_definitions(["-rpath", "/opt/lib", "-z", "muldefs"])).to_equal(true)
+
+        expect(internal_elf_runpath(["--allow-multiple-definition"]).is_ok()).to_equal(true)
+        expect(internal_elf_runpath(["-Wl,--allow-multiple-definition"]).is_ok()).to_equal(true)
+        expect(internal_elf_runpath(["-z", "muldefs"]).is_ok()).to_equal(true)
+        expect(internal_elf_runpath(["-zmuldefs"]).is_ok()).to_equal(true)
+        expect(internal_elf_runpath(["-Wl,-z,muldefs"]).is_ok()).to_equal(true)
+
+    it "honors allow_multiple_definitions first-definition-wins and weak-vs-strong precedence":
+        val strong0 = _build_symbol_object("sym_a", (1 << 4) | 2)
+        val strong1 = _build_symbol_object("sym_a", (1 << 4) | 2)
+        val weak0 = _build_symbol_object("sym_a", (2 << 4) | 2)
+        val weak1 = _build_symbol_object("sym_a", (2 << 4) | 2)
+
+        # Strict default rejects strong duplicate.
+        val strict_res = sym_resolve_objects([strong0, strong1])
         expect(strict_res.errors.len()).to_be_greater_than(0)
 
-        val muldef_res = sym_resolve_objects_with_policy([obj0, obj1], true)
-        expect(muldef_res.errors.len()).to_equal(0)
-        expect(muldef_res.defined["live_fn"].obj_idx).to_equal(0)
+        # Muldefs keeps first strong definition (obj 0).
+        val muldef_strong = sym_resolve_objects_with_policy([strong0, strong1], true)
+        expect(muldef_strong.errors.len()).to_equal(0)
+        expect(muldef_strong.defined["sym_a"].obj_idx).to_equal(0)
+
+        # Under muldefs, strong (obj 1) still overrides weak (obj 0).
+        val weak_then_strong = sym_resolve_objects_with_policy([weak0, strong1], true)
+        expect(weak_then_strong.errors.len()).to_equal(0)
+        expect(weak_then_strong.defined["sym_a"].obj_idx).to_equal(1)
+
+        # Under muldefs, weak (obj 1) does not override strong (obj 0).
+        val strong_then_weak = sym_resolve_objects_with_policy([strong0, weak1], true)
+        expect(strong_then_weak.errors.len()).to_equal(0)
+        expect(strong_then_weak.defined["sym_a"].obj_idx).to_equal(0)
