@@ -1754,14 +1754,12 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                         // Assertion passed, continue
                     }
                     Value::Bool(false) => {
-                        // Assertion failed - panic with message
-                        let base_msg = "Assertion violation: condition failed";
-                        let msg = if let Some(ref custom_msg) = assert_stmt.message {
-                            format!("{} ({})", base_msg, custom_msg)
-                        } else {
-                            base_msg.to_string()
-                        };
-                        panic!("{}", msg);
+                        // An error, never a Rust panic: same text and exit
+                        // status as a failed `assert` inside a `fn` body.
+                        return Err(super::interpreter_control::assert_stmt_failure(
+                            assert_stmt,
+                            &condition_value,
+                        ));
                     }
                     _ => {
                         let ctx = ErrorContext::new()

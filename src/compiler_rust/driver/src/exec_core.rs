@@ -1097,7 +1097,7 @@ impl ExecCore {
                 }
                 if self.execution_mode.is_jit() {
                     // Try JIT first, fall back to interpreter on failure
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_file_jit_outcome(path))) {
+                    match guarded_jit_attempt(|| self.run_file_jit_outcome(path)) {
                         Ok(Ok(exit_code)) => Ok(exit_code),
                         // The program already ran (on the interpreter, in the
                         // no-main arm) and failed: that is the program's own
@@ -1134,6 +1134,8 @@ impl ExecCore {
                             );
                             self.run_file_interpreted_with_args(path, args)
                         }
+                        // Only a panic raised before the program started gets
+                        // here; `guarded_jit_attempt` resumes any later one.
                         Err(payload) => {
                             simple_common::engine_receipt::record_demotion(
                                 "jit-panic",
@@ -1599,6 +1601,7 @@ impl ExecCore {
             );
             // From here on the program itself runs: a failure is its verdict,
             // never a reason to fall back and run it again.
+            mark_program_started();
             let outcome = evaluate_module(&ast.items).map_err(|e| JitRunError::AlreadyExecuted(format!("{}", e)));
             phase.mark("interpret_no_main");
             set_current_file(None);
@@ -1701,6 +1704,10 @@ impl ExecCore {
         // rt_is_jit_runtime(). Cleared afterwards so a later interpreter
         // fallback in the same process does not misreport.
         simple_runtime::rt_set_jit_runtime(true);
+        // Module init and `main` run from here: a panic is final (see
+        // `guarded_jit_attempt`). An `Err` is still returned only before
+        // `main` is entered, so it stays a fallback.
+        mark_program_started();
         let exit_code = em.execute("main", &[]);
         simple_runtime::rt_set_jit_runtime(false);
         phase.mark("execute_main");
@@ -2291,6 +2298,31 @@ fn import_target_names_window_winit(target: &simple_parser::ast::ImportTarget) -
         T::Aliased { name, .. } => name == "window_winit",
         T::Group(items) => items.iter().any(import_target_names_window_winit),
         T::Glob => false,
+    }
+}
+
+thread_local! {
+    /// Set once the user's program begins executing inside a JIT-lane attempt.
+    static PROGRAM_STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Record that the program itself is about to run. From here on a failure,
+/// including a panic, is final: nothing may run the program a second time.
+fn mark_program_started() {
+    PROGRAM_STARTED.with(|started| started.set(true));
+}
+
+/// Run a JIT-lane attempt and return its panic payload for the interpreter
+/// fallback, but only while none of the program has run. A panic raised after
+/// [`mark_program_started`] is resumed, because falling back would repeat the
+/// output and side effects the program already produced.
+fn guarded_jit_attempt<T>(attempt: impl FnOnce() -> T) -> Result<T, Box<dyn std::any::Any + Send>> {
+    let outer = PROGRAM_STARTED.with(|started| started.replace(false));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(attempt));
+    let started = PROGRAM_STARTED.with(|started| started.replace(outer));
+    match result {
+        Err(payload) if started => std::panic::resume_unwind(payload),
+        other => other,
     }
 }
 
@@ -2888,6 +2920,68 @@ mod execution_mode_validation_tests {
         assert!(err.contains("index out of bounds"), "unexpected error: {err}");
         let written = std::fs::read_to_string(&side).expect("side-effect file");
         assert_eq!(written.lines().count(), 1, "program ran more than once: {written:?}");
+    }
+
+    /// jit_error_paths_diverge_from_interpreter_2026-12-03, side observation:
+    /// a main-less script with a failed module-level `assert` ran twice and
+    /// exited 101. The module-level `assert` raised a Rust panic instead of an
+    /// error, and the JIT lane's panic arm re-ran the already started program
+    /// on the interpreter. Red before the fix: the second run's panic escaped
+    /// `run_file_with_args` and the side-effect file held two lines.
+    #[test]
+    fn no_main_failed_assert_runs_once_and_is_an_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let side = dir.path().join("side.txt");
+        let entry = dir.path().join("noman_assert.spl");
+        std::fs::write(
+            &entry,
+            format!(
+                "extern fn rt_file_append_text(path: text, content: text) -> bool\n\
+                 val ok = rt_file_append_text(\"{}\", \"A\\n\")\n\
+                 print \"start\"\n\
+                 assert 1 == 2\n\
+                 print \"end\"\n",
+                side.display().to_string().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        let core = super::ExecCore::new();
+        let _env = jit_env_lock();
+        for lane in ["default", "interpreted"] {
+            let result = if lane == "default" {
+                core.run_file_with_args(&entry, vec![])
+            } else {
+                core.run_file_interpreted_with_args(&entry, vec![])
+            };
+            let err = result.expect_err("a failed assert must fail the run");
+            assert!(
+                err.contains("assertion failed: condition evaluated to false"),
+                "{lane}: unexpected error: {err}"
+            );
+            let written = std::fs::read_to_string(&side).expect("side-effect file");
+            assert_eq!(written.lines().count(), 1, "{lane}: program ran more than once: {written:?}");
+            std::fs::remove_file(&side).unwrap();
+        }
+    }
+
+    /// A panic raised after the program started must reach the caller: the
+    /// interpreter fallback is only for a JIT attempt that ran none of it.
+    #[test]
+    fn jit_attempt_panic_after_program_start_is_not_recoverable() {
+        let escaped = std::panic::catch_unwind(|| {
+            super::guarded_jit_attempt(|| {
+                super::mark_program_started();
+                panic!("after start");
+            })
+        });
+        let payload = escaped.expect_err("a panic after program start must propagate");
+        assert_eq!(super::panic_payload_to_string(payload.as_ref()), "after start");
+
+        let recovered = super::guarded_jit_attempt(|| -> i32 { panic!("before start") });
+        let payload = recovered.expect_err("a panic before program start is returned for fallback");
+        assert_eq!(super::panic_payload_to_string(payload.as_ref()), "before start");
+
+        assert_eq!(super::guarded_jit_attempt(|| 7).ok(), Some(7));
     }
 
     /// The JIT lane's no-main arm runs the module on the interpreter; the
