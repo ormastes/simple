@@ -119,7 +119,7 @@ pub class ImageViewerApp:
         if self.gallery.len() >= MAX_GALLERY_IMAGES:
             self.status_message = "Gallery full (max {MAX_GALLERY_IMAGES})"
             return false
-        self.gallery = self.gallery.push(img)
+        self.gallery.push(img)
         if self.gallery.len() == 1:
             self.current_index = 0
         self.status_message = "Added: {img.filename}"
@@ -230,11 +230,11 @@ pub class ImageViewerApp:
         self.status_message = "Fit to window"
 
     me rotate_right():
-        self.rotation_deg = (self.rotation_deg + 90) % 360
+        self.rotation_deg = (((self.rotation_deg % 360) + 360) + 90) % 360
         self.status_message = "Rotated {self.rotation_deg} deg"
 
     me rotate_left():
-        self.rotation_deg = (self.rotation_deg + 270) % 360
+        self.rotation_deg = (((self.rotation_deg % 360) + 360) + 270) % 360
         self.status_message = "Rotated {self.rotation_deg} deg"
 
     me flip_horizontal():
@@ -261,6 +261,8 @@ pub class ImageViewerApp:
             self.slideshow_interval_ms = DEFAULT_SLIDESHOW_MS
         else:
             self.slideshow_interval_ms = ms
+        if self.slideshow_elapsed_ms < 0 or self.slideshow_elapsed_ms >= self.slideshow_interval_ms:
+            self.slideshow_elapsed_ms = 0
 
     me tick_slideshow(dt_ms: i64):
         """Advance slideshow timer and wrap to the next image when interval elapses."""
@@ -269,6 +271,8 @@ pub class ImageViewerApp:
         if self.slideshow_interval_ms <= 0:
             return
         val interval = self.slideshow_interval_ms
+        if self.slideshow_elapsed_ms < 0 or self.slideshow_elapsed_ms >= interval:
+            self.slideshow_elapsed_ms = 0
         val whole_steps = dt_ms / interval
         val rem_dt = dt_ms % interval
         var extra_step: i64 = 0
@@ -281,7 +285,8 @@ pub class ImageViewerApp:
         val count64 = self.gallery.len() as i64
         val step_mod = ((whole_steps % count64) + (extra_step % count64)) % count64
         if whole_steps > 0 or extra_step > 0:
-            val next_idx = (((self.current_index as i64) + step_mod) % count64) as i32
+            val base_idx: i64 = if self.current_index < 0 or self.current_index >= self.gallery.len(): 0 else: self.current_index as i64
+            val next_idx = ((base_idx + step_mod) % count64) as i32
             self.current_index = next_idx
             self.rotation_deg = 0
             self.flip_h = false
@@ -298,10 +303,9 @@ pub class ImageViewerApp:
         elif action == "image.next":
             self.next_image()
         elif action.starts_with("image.select:"):
-            val parts = action.split(":")
-            if parts.len() >= 2:
-                if val parsed = parts[1].parse_int():
-                    self.select_image(clamp_index_i64(parsed, self.gallery.len()))
+            val payload = action.slice(13, action.byte_len())
+            if val parsed = payload.parse_int():
+                self.select_image(clamp_index_i64(parsed, self.gallery.len()))
         elif action == "image.zoom.in":
             self.zoom_in()
         elif action == "image.zoom.out":
@@ -349,10 +353,13 @@ pub class ImageViewerApp:
 
     me build_ui() -> UISession:
         """Build the interactive CutefishOS Image Viewer widget tree."""
+        val has_img = self.has_image()
+        val cur_name = self.current_filename()
+        val cur_dims = self.dimensions_label()
         val zoom_display = if self.fit_to_window: "Fit ({self.zoom_percent}%)" else: "{self.zoom_percent}%"
         val slide_label = if self.slideshow_active: "Stop Slideshow" else: "Slideshow"
         val info_label = if self.show_info: "Hide EXIF" else: "EXIF Info"
-        val idx_label = if self.has_image():
+        val idx_label = if has_img:
             "{self.current_index + 1} / {self.image_count()}"
         else:
             "0 / 0"
@@ -375,20 +382,20 @@ pub class ImageViewerApp:
         ])
 
         val image_area = with_flex(panel("img_display", "Image ({idx_label})", [
-            text_widget("img_filename", self.current_filename()),
-            text_widget("img_viewport", "[Image Canvas — {self.dimensions_label()} | {zoom_display}]"),
+            text_widget("img_filename", cur_name),
+            text_widget("img_viewport", "[Image Canvas — {cur_dims} | {zoom_display}]"),
             label("img_transforms", self.transform_summary())
         ]), 3)
 
         var content_children: [WidgetNode] = [image_area]
         if self.show_info:
             var exif_nodes: [WidgetNode] = []
-            if self.has_image():
+            if has_img:
                 val img = self.gallery[self.current_index]
                 exif_nodes = [
                     text_widget("exif_file", "File: {img.filename}"),
                     text_widget("exif_path", "Path: {img.path}"),
-                    text_widget("exif_dims", "Dimensions: {img.width}x{img.height} (View: {self.dimensions_label()})"),
+                    text_widget("exif_dims", "Dimensions: {img.width}x{img.height} (View: {cur_dims})"),
                     text_widget("exif_format", "Format: {img.format} ({img.size_kb} KB)"),
                     text_widget("exif_camera", "Camera: {img.camera}"),
                     text_widget("exif_date", "Date: {img.taken_date}"),
@@ -396,15 +403,15 @@ pub class ImageViewerApp:
                 ]
             else:
                 exif_nodes = [label("exif_empty", "No image selected")]
-            content_children = content_children.push(
+            content_children.push(
                 with_flex(panel("img_exif_panel", "EXIF & Dimensions", exif_nodes), 1)
             )
 
         val slide_status = if self.slideshow_active: " | Slideshow ON" else: ""
         val status = statusbar(
             "img_status",
-            "{self.current_filename()} ({idx_label}){slide_status}",
-            "{zoom_display} | {self.dimensions_label()} | {self.rotation_deg} deg"
+            "{cur_name} ({idx_label}){slide_status}",
+            "{zoom_display} | {cur_dims} | {self.rotation_deg} deg"
         )
 
         val root = column("image_viewer_root", [

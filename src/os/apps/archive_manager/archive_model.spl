@@ -106,7 +106,7 @@ pub fn archive_compressed_estimate(size: i64, fmt: ArchiveFormat, kind: ArchiveE
         ArchiveFormat.Spk: 55
         ArchiveFormat.TarGz: 42
         ArchiveFormat.Zip: 48
-    val est = (size * keep_pct) / 100
+    val est = (size / 100) * keep_pct + ((size % 100) * keep_pct) / 100
     if est <= 0:
         return 1
     est
@@ -119,19 +119,23 @@ pub fn archive_ratio_percent(size: i64, compressed_size: i64) -> i64:
         return 0
     if compressed_size <= 0:
         return 100
-    ((size - compressed_size) * 100) / size
+    val saved = size - compressed_size
+    if saved > 90000000000000000:
+        return saved / (size / 100)
+    (saved * 100) / size
 
 pub fn format_archive_bytes(bytes: i64) -> text:
     if bytes < 0:
         return "0 B"
     if bytes < 1024:
         return "{bytes} B"
-    val kb_x10 = (bytes * 10) / 1024
+    val kb_x10 = (bytes / 1024) * 10 + ((bytes % 1024) * 10) / 1024
     if kb_x10 < 10240:
         val whole = kb_x10 / 10
         val frac = kb_x10 % 10
         return "{whole}.{frac} KB"
-    val mb_x10 = (bytes * 10) / (1024 * 1024)
+    val mb_unit: i64 = 1048576
+    val mb_x10 = (bytes / mb_unit) * 10 + ((bytes % mb_unit) * 10) / mb_unit
     val whole_mb = mb_x10 / 10
     val frac_mb = mb_x10 % 10
     "{whole_mb}.{frac_mb} MB"
@@ -142,15 +146,19 @@ pub fn normalize_archive_path(raw: text) -> text:
     Converts backslashes, strips leading/trailing slashes, and rejects
     path traversal ('..'), drive prefixes (':'), or NUL bytes by returning "".
     """
-    var trimmed = raw.trim().replace("\\", "/")
-    if trimmed.contains("\0"):
+    val replaced = raw.trim().replace("\\", "/")
+    if replaced.contains("\0"):
         return ""
-    while trimmed.starts_with("/"):
-        trimmed = trimmed.slice(1, trimmed.len())
-    while trimmed.ends_with("/"):
-        trimmed = trimmed.slice(0, trimmed.len() - 1)
-    if trimmed == "":
+    val bs = replaced.bytes()
+    var start_b: i64 = 0
+    var end_b: i64 = bs.len()
+    while start_b < end_b and (bs[start_b] as i64) == 47:
+        start_b = start_b + 1
+    while end_b > start_b and (bs[end_b - 1] as i64) == 47:
+        end_b = end_b - 1
+    if start_b >= end_b:
         return ""
+    val trimmed = if start_b == 0 and end_b == bs.len(): replaced else: replaced.slice(start_b, end_b)
     val parts = trimmed.split("/")
     var clean: [text] = []
     for part in parts:
@@ -159,17 +167,10 @@ pub fn normalize_archive_path(raw: text) -> text:
             continue
         if seg == ".." or seg.contains(":"):
             return ""
-        clean = clean.push(seg)
+        clean.push(seg)
     if clean.len() == 0:
         return ""
-    var out = ""
-    var i: i64 = 0
-    while i < clean.len():
-        if i > 0:
-            out = "{out}/"
-        out = "{out}{clean[i]}"
-        i = i + 1
-    out
+    clean.join("/")
 
 pub fn archive_is_safe_target_path(target: text) -> bool:
     val trimmed = target.trim()
@@ -187,28 +188,28 @@ pub fn archive_is_safe_target_path(target: text) -> bool:
     true
 
 pub fn archive_split_parent_and_name(norm_path: text) -> (text, text):
-    val parts = norm_path.split("/")
-    if parts.len() <= 1:
-        return ("", norm_path)
-    var parent = ""
-    var i: i64 = 0
-    while i < parts.len() - 1:
-        if i > 0:
-            parent = "{parent}/"
-        parent = "{parent}{parts[i]}"
-        i = i + 1
-    val leaf = parts[parts.len() - 1]
-    (parent, leaf)
+    val bs = norm_path.bytes()
+    var i: i64 = bs.len() - 1
+    while i >= 0:
+        if (bs[i] as i64) == 47:
+            return (norm_path.slice(0, i), norm_path.slice(i + 1, bs.len()))
+        i = i - 1
+    ("", norm_path)
 
 pub fn archive_basename(path: text) -> text:
     val trimmed = path.trim()
     if trimmed == "":
         return "untitled"
-    val parts = trimmed.split("/")
-    val last = parts[parts.len() - 1]
-    if last == "":
-        return "untitled"
-    last
+    val bs = trimmed.bytes()
+    var i: i64 = bs.len() - 1
+    while i >= 0:
+        if (bs[i] as i64) == 47:
+            val tail = trimmed.slice(i + 1, bs.len())
+            if tail == "":
+                return "untitled"
+            return tail
+        i = i - 1
+    trimmed
 
 pub fn archive_replace_extension(path: text, fmt: ArchiveFormat) -> text:
     val ext = archive_format_extension(fmt)
@@ -216,41 +217,25 @@ pub fn archive_replace_extension(path: text, fmt: ArchiveFormat) -> text:
     if base == "":
         return "/home/user/archive{ext}"
     val lower = base.lower()
-    if lower.ends_with(".tar.gz"):
-        base = base.slice(0, base.len() - 7)
-    elif lower.ends_with(".spk"):
-        base = base.slice(0, base.len() - 4)
-    elif lower.ends_with(".tar"):
-        base = base.slice(0, base.len() - 4)
-    elif lower.ends_with(".zip"):
-        base = base.slice(0, base.len() - 4)
-    elif lower.ends_with(".tgz"):
-        base = base.slice(0, base.len() - 4)
+    val blen = base.byte_len()
+    if lower.ends_with(".tar.gz") and blen >= 7:
+        base = base.slice(0, blen - 7)
+    elif (lower.ends_with(".spk") or lower.ends_with(".tar") or lower.ends_with(".zip") or lower.ends_with(".tgz")) and blen >= 4:
+        base = base.slice(0, blen - 4)
     "{base}{ext}"
 
 pub fn archive_parse_nonneg_int(s: text) -> i64:
     val trimmed = s.trim()
-    if trimmed == "":
+    val bytes = trimmed.bytes()
+    if bytes.len() == 0:
         return -1
     var acc: i64 = 0
-    for ch in trimmed:
-        val digit: i64 = match ch:
-            "0": 0
-            "1": 1
-            "2": 2
-            "3": 3
-            "4": 4
-            "5": 5
-            "6": 6
-            "7": 7
-            "8": 8
-            "9": 9
-            _: -1
-        if digit < 0:
+    for b in bytes:
+        if b < 48 or b > 57:
             return -1
         if acc > 900000000000000000:
             return -1
-        acc = (acc * 10) + digit
+        acc = (acc * 10) + ((b - 48) as i64)
     acc
 
 pub fn make_archive_entry(rel_path: text, kind: ArchiveEntryKind, size: i64, fmt: ArchiveFormat, modified: text) -> ArchiveEntry?:
@@ -287,5 +272,5 @@ pub fn default_sample_entries(fmt: ArchiveFormat) -> [ArchiveEntry]:
     for item in specs:
         val built = make_archive_entry(item.0, item.1, item.2, fmt, "2026-12-02")
         if val Some(entry) = built:
-            entries = entries.push(entry)
+            entries.push(entry)
     entries

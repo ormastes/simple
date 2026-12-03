@@ -354,3 +354,302 @@ fn flattened_use_reimport_does_not_overwrite_same_named_enum_after_lowering() {
     let (hir_ret, _) = lowerer.lower_module_with_return_types(&ast).expect("HIR with return types");
     crate::mir::lower_to_mir(&hir_ret).expect("MIR lowering after HIR with return types");
 }
+
+/// Regression for Stage 3a ARM64 `mir_lower` SIGSEGV (-139) in
+/// `returned_struct_free_v1.spl:compute_struct_return_releases_v1`:
+///
+/// `case ExprKind.Loop(lb, _) | ExprKind.Block(lb):` in a module that ALSO
+/// declares `struct Block { stmts: [i64] }`. Previously `bind_subpattern` and
+/// `subpattern_condition_typed` called `is_real_enum_variant_name("Block")`,
+/// ignoring both the explicit enum qualifier `ExprKind` and `slot.ty`:
+/// - `Block(lb)` fell into `bind_struct_fields("Block", [(0, lb)])`, emitting
+///   `FieldAccess` at offset 0 (the RuntimeEnum HeapHeader) instead of
+///   `rt_enum_payload`;
+/// - `bind_struct_fields` overwrote `ctx.locals[lb].ty` to `[i64]` (field 0 of
+///   `struct Block`), causing MIR lowering to emit `rt_array_copy` on `lb` in
+///   BOTH `Loop` and `Block` branches, which returned `RuntimeValue::NIL` (0x3)
+///   and crashed with NULL deref on `lb.stmts.len()`.
+const OR_VARIANT_COLLIDING_WITH_STRUCT: &str = concat!(
+    "struct Block:\n",
+    "    stmts: [i64]\n\n",
+    "struct HirBlock:\n",
+    "    stmts: [i64]\n",
+    "    tag: i64\n\n",
+    "enum ExprKind:\n",
+    "    Loop(body: HirBlock, label: i64)\n",
+    "    Block(body: HirBlock)\n",
+    "    Other\n\n",
+    "fn extract_qualified(k: ExprKind) -> i64:\n",
+    "    var out: [HirBlock] = []\n",
+    "    match k:\n",
+    "        case ExprKind.Loop(lb, _) | ExprKind.Block(lb):\n",
+    "            out = out.push(lb)\n",
+    "        case _: ()\n",
+    "    out.len()\n\n",
+    "fn extract_unqualified(k: ExprKind) -> i64:\n",
+    "    var out: [HirBlock] = []\n",
+    "    match k:\n",
+    "        case Loop(lb, _) | Block(lb):\n",
+    "            out = out.push(lb)\n",
+    "        case _: ()\n",
+    "    out.len()\n\n",
+    "enum Wrapper:\n",
+    "    Wrap(inner: ExprKind)\n\n",
+    "fn extract_nested(w: Wrapper) -> i64:\n",
+    "    var out: [HirBlock] = []\n",
+    "    match w:\n",
+    "        case Wrapper.Wrap(ExprKind.Block(lb)):\n",
+    "            out = out.push(lb)\n",
+    "        case _: ()\n",
+    "    out.len()\n",
+);
+
+#[test]
+fn or_pattern_enum_variant_colliding_with_struct_uses_enum_payload_not_struct_field_access() {
+    let (hir, mir) = lower_entry(&[], OR_VARIANT_COLLIDING_WITH_STRUCT);
+    for fn_name in ["extract_qualified", "extract_unqualified", "extract_nested"] {
+        let hir_fn = hir
+            .functions
+            .iter()
+            .find(|f| f.name == fn_name)
+            .unwrap_or_else(|| panic!("{fn_name} not lowered to HIR"));
+        let body_dbg = format!("{:?}", hir_fn.body);
+        assert!(
+            !body_dbg.contains("FieldAccess"),
+            "{fn_name}: enum variant `Block` must not be lowered as struct FieldAccess: {body_dbg}"
+        );
+        assert!(
+            body_dbg.contains("\"rt_enum_payload\""),
+            "{fn_name}: enum variant `Block` must extract payload via rt_enum_payload: {body_dbg}"
+        );
+
+        let lb_local = hir_fn
+            .locals
+            .iter()
+            .find(|l| l.name == "lb")
+            .unwrap_or_else(|| panic!("{fn_name}: missing local `lb`"));
+        assert!(
+            !matches!(hir.types.get(lb_local.ty), Some(crate::hir::HirType::Array { .. })),
+            "{fn_name}: local `lb` must not be mistyped as Array (`[i64]` from struct Block), got {:?}",
+            hir.types.get(lb_local.ty)
+        );
+        // `extract_array_or` takes `ks: [ExprKind]`, which legitimately emits
+        // `rt_array_copy` for the array match subject itself; every other
+        // function has no array subject and must emit zero `rt_array_copy` calls.
+        if fn_name != "extract_array_or" {
+            let mir_fn = mir
+                .functions
+                .iter()
+                .find(|f| f.name == fn_name)
+                .unwrap_or_else(|| panic!("{fn_name} not lowered to MIR"));
+            let has_array_copy = mir_fn.blocks.iter().any(|b| {
+                b.instructions.iter().any(|inst| {
+                    matches!(
+                        inst,
+                        crate::mir::MirInst::Call { target, .. }
+                            if target == &crate::mir::CallTarget::from_name("rt_array_copy")
+                    )
+                })
+            });
+            assert!(
+                !has_array_copy,
+                "{fn_name}: HirBlock binding `lb` must not be mistyped as [i64] and passed to rt_array_copy"
+            );
+        }
+    }
+    // Both qualified and unqualified Or-patterns must test Loop(0) and Block(1) in their binding guards.
+    for fn_name in ["extract_qualified", "extract_unqualified"] {
+        let mut tested = tested_discriminants(&hir, fn_name);
+        tested.sort();
+        assert_eq!(
+            tested,
+            vec![0, 0, 1, 1],
+            "{fn_name}: arm test + binding guard must each test Loop(0) and Block(1), got {tested:?}"
+        );
+    }
+    let mut nested_tested = tested_discriminants(&hir, "extract_nested");
+    nested_tested.sort();
+    assert_eq!(
+        nested_tested,
+        vec![0, 1],
+        "extract_nested: must test Wrap(0) and Block(1), got {nested_tested:?}"
+    );
+}
+
+#[test]
+fn colliding_variant_in_expr_match_sequences_optional_and_any_uses_enum_payload() {
+    const SRC: &str = concat!(
+        "struct Block:\n",
+        "    stmts: [i64]\n\n",
+        "struct HirBlock:\n",
+        "    stmts: [i64]\n",
+        "    tag: i64\n\n",
+        "enum ExprKind:\n",
+        "    Loop(body: HirBlock, label: i64)\n",
+        "    Block(body: HirBlock)\n",
+        "    Other\n\n",
+        "enum Wrapper:\n",
+        "    Wrap(inner: ExprKind)\n",
+        "    Items(items: [ExprKind])\n",
+        "    Opt(opt_inner: ExprKind?)\n\n",
+        "fn extract_expr_any(k: Any) -> i64:\n",
+        "    val r = match k:\n",
+        "        case ExprKind.Block(lb): lb.tag\n",
+        "        case _: 0\n",
+        "    r\n\n",
+        "fn extract_any_or(k: Any) -> i64:\n",
+        "    var out: [HirBlock] = []\n",
+        "    match k:\n",
+        "        case Block(lb) | Loop(lb, _):\n",
+        "            out = out.push(lb)\n",
+        "        case _: ()\n",
+        "    out.len()\n\n",
+        "fn extract_array_or(ks: [ExprKind]) -> i64:\n",
+        "    var out: [HirBlock] = []\n",
+        "    match ks:\n",
+        "        case [Loop(lb, _) | Block(lb)]:\n",
+        "            out = out.push(lb)\n",
+        "        case _: ()\n",
+        "    out.len()\n\n",
+        "fn extract_tuple_or(pair: (ExprKind, i64)) -> i64:\n",
+        "    var out: [HirBlock] = []\n",
+        "    match pair:\n",
+        "        case (Loop(lb, _) | Block(lb), _):\n",
+        "            out = out.push(lb)\n",
+        "        case _: ()\n",
+        "    out.len()\n\n",
+        "fn extract_nested_array(w: Wrapper) -> i64:\n",
+        "    var out: [HirBlock] = []\n",
+        "    match w:\n",
+        "        case Wrapper.Items([Block(lb)]):\n",
+        "            out = out.push(lb)\n",
+        "        case _: ()\n",
+        "    out.len()\n\n",
+        "fn extract_opt_or(w: Wrapper) -> i64:\n",
+        "    var out: [HirBlock] = []\n",
+        "    match w:\n",
+        "        case Wrapper.Opt(Loop(lb, _) | Block(lb)):\n",
+        "            out = out.push(lb)\n",
+        "        case _: ()\n",
+        "    out.len()\n\n",
+        "fn extract_nested_unqual(w: Wrapper) -> i64:\n",
+        "    var out: [HirBlock] = []\n",
+        "    match w:\n",
+        "        case Wrapper.Wrap(Block(lb)):\n",
+        "            out = out.push(lb)\n",
+        "        case _: ()\n",
+        "    out.len()\n\n",
+        "fn extract_nested_or(w: Wrapper) -> i64:\n",
+        "    var out: [HirBlock] = []\n",
+        "    match w:\n",
+        "        case Wrapper.Wrap(Loop(lb, _) | Block(lb)):\n",
+        "            out = out.push(lb)\n",
+        "        case _: ()\n",
+        "    out.len()\n",
+    );
+    let (hir, mir) = lower_entry(&[], SRC);
+    // Expression-form match on `Any` with qualified `ExprKind.Block(lb)` must
+    // test discriminant 1 (not treat Block as an irrefutable class pattern) and
+    // extract payload via `rt_enum_payload` without `rt_array_copy`.
+    let expr_any_tested = tested_discriminants(&hir, "extract_expr_any");
+    assert_eq!(
+        expr_any_tested,
+        vec![1],
+        "extract_expr_any: qualified ExprKind.Block on Any must emit discriminant test 1, got {expr_any_tested:?}"
+    );
+    let expr_any_hir = hir.functions.iter().find(|f| f.name == "extract_expr_any").unwrap();
+    let expr_any_dbg = format!("{:?}", expr_any_hir.body);
+    assert!(
+        expr_any_dbg.contains("\"rt_enum_payload\""),
+        "extract_expr_any: must extract payload via rt_enum_payload: {expr_any_dbg}"
+    );
+
+    // Every statement-form case below pushes `lb: HirBlock` without reading fields
+    // off `lb`, so ZERO FieldAccess expressions and ZERO rt_array_copy calls may appear.
+    for fn_name in [
+        "extract_any_or",
+        "extract_array_or",
+        "extract_tuple_or",
+        "extract_nested_array",
+        "extract_opt_or",
+        "extract_nested_unqual",
+        "extract_nested_or",
+    ] {
+        let hir_fn = hir
+            .functions
+            .iter()
+            .find(|f| f.name == fn_name)
+            .unwrap_or_else(|| panic!("{fn_name} not lowered to HIR"));
+        let body_dbg = format!("{:?}", hir_fn.body);
+        assert!(
+            !body_dbg.contains("FieldAccess"),
+            "{fn_name}: enum variant `Block` must not be lowered as struct FieldAccess: {body_dbg}"
+        );
+        assert!(
+            body_dbg.contains("\"rt_enum_payload\""),
+            "{fn_name}: enum variant `Block` must extract payload via rt_enum_payload: {body_dbg}"
+        );
+        let lb_local = hir_fn
+            .locals
+            .iter()
+            .find(|l| l.name == "lb")
+            .unwrap_or_else(|| panic!("{fn_name}: missing local `lb`"));
+        assert!(
+            !matches!(hir.types.get(lb_local.ty), Some(crate::hir::HirType::Array { .. })),
+            "{fn_name}: local `lb` must not be mistyped as Array (`[i64]` from struct Block), got {:?}",
+            hir.types.get(lb_local.ty)
+        );
+        // `extract_array_or` takes `ks: [ExprKind]`, which legitimately emits
+        // `rt_array_copy` for the array match subject itself; every other
+        // function has no array subject and must emit zero `rt_array_copy` calls.
+        if fn_name != "extract_array_or" {
+            let mir_fn = mir
+                .functions
+                .iter()
+                .find(|f| f.name == fn_name)
+                .unwrap_or_else(|| panic!("{fn_name} not lowered to MIR"));
+            let has_array_copy = mir_fn.blocks.iter().any(|b| {
+                b.instructions.iter().any(|inst| {
+                    matches!(
+                        inst,
+                        crate::mir::MirInst::Call { target, .. }
+                            if target == &crate::mir::CallTarget::from_name("rt_array_copy")
+                    )
+                })
+            });
+            assert!(
+                !has_array_copy,
+                "{fn_name}: HirBlock binding `lb` must not be mistyped as [i64] and passed to rt_array_copy"
+            );
+        }
+    }
+    let mut any_or_tested = tested_discriminants(&hir, "extract_any_or");
+    any_or_tested.sort();
+    assert_eq!(
+        any_or_tested,
+        vec![0, 0, 1, 1],
+        "extract_any_or: must test Loop(0) and Block(1) in both arm and binder guards, got {any_or_tested:?}"
+    );
+}
+
+#[test]
+fn positional_struct_subpattern_still_binds_struct_fields() {
+    const SRC: &str = concat!(
+        "struct Pt6953:\n",
+        "    x: i64\n",
+        "    y: i64\n\n",
+        "enum Bag6953:\n",
+        "    Items(pts: [Pt6953])\n\n",
+        "fn first_sum(b: Bag6953) -> i64:\n",
+        "    match b:\n",
+        "        case Items([Pt6953(a, c)]): a + c\n",
+        "        case _: 0\n",
+    );
+    let (hir, _mir) = lower_entry(&[], SRC);
+    let hir_fn = hir.functions.iter().find(|f| f.name == "first_sum").expect("first_sum lowered");
+    let body_dbg = format!("{:?}", hir_fn.body);
+    assert!(
+        body_dbg.contains("FieldAccess"),
+        "positional struct subpattern Pt6953(a, c) must still bind via FieldAccess: {body_dbg}"
+    );
+}

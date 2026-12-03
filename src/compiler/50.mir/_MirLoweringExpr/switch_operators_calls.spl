@@ -36,6 +36,7 @@ use compiler.mir._MirLoweringExpr.enum_constructor_payload.*
 use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{enum_payload_nominal_kind}
 use compiler.mir._MirLowering.global_initializer_guard.*
 use compiler.mir._MirLowering.named_call_arguments_v1.*
+use compiler.mir._MirLowering.transient_owner_sffi.{promote_and_release_transient_owner_roots}
 # MIR Lowering - Expression Lowering
 #
 # Expression lowering from HIR to MIR:
@@ -158,6 +159,28 @@ fn erased_hir_binding_actual_ready_v1(actual: HirType) -> bool:
 # module identity and a deterministic module-key hash/fold tag so parallel MIR
 # shard workers never vary by module claim order or collide on lifted symbols.
 var _mir_lambda_lift_counters_by_module: Dict<text, i64> = {}
+var _mir_lambda_lift_counters_dirty: bool = false
+
+pub fn mir_lambda_lift_counters_reset_v1():
+    _mir_lambda_lift_counters_by_module = {}
+    # Mark dirty so a reset inside an active transient scope still promotes
+    # the freshly allocated Dict handle before scope end.
+    _mir_lambda_lift_counters_dirty = true
+
+pub fn mir_lambda_lift_counters_discard_if_dirty_v1():
+    # Called only after a doomed transient scope has ended so the replacement
+    # Dict is allocated outside the ended scope and no freed keys remain.
+    if _mir_lambda_lift_counters_dirty:
+        _mir_lambda_lift_counters_by_module = {}
+        _mir_lambda_lift_counters_dirty = false
+
+pub fn mir_lambda_lift_counters_promote_v1() -> bool:
+    if not _mir_lambda_lift_counters_dirty:
+        return true
+    val ok = promote_and_release_transient_owner_roots([_mir_lambda_lift_counters_by_module])
+    if ok:
+        _mir_lambda_lift_counters_dirty = false
+    ok
 
 fn _mir_lambda_lift_module_key(module_id: text) -> text:
     if module_id != "":
@@ -188,6 +211,7 @@ fn _mir_lambda_lift_take_index(module_id: text) -> i64:
     val key = _mir_lambda_lift_module_key(module_id)
     val cur = _mir_lambda_lift_counters_by_module[key] ?? 0
     _mir_lambda_lift_counters_by_module[key] = cur + 1
+    _mir_lambda_lift_counters_dirty = true
     cur
 
 # NOTE (bug #9 fix): print(x.contains(y)) etc. used to rely on a hardcoded

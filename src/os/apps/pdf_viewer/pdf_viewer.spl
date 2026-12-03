@@ -14,6 +14,7 @@ use common.ui.builder.{
 
 pub val MAX_PDF_PAGES: i32 = 512
 pub val MAX_PDF_OUTLINE: i32 = 64
+pub val MAX_VISIBLE_OUTLINE: i32 = 16
 pub val MAX_PDF_MATCHES: i32 = 128
 pub val PDF_MIN_ZOOM: i32 = 25
 pub val PDF_MAX_ZOOM: i32 = 400
@@ -38,6 +39,8 @@ pub class PdfViewerApp:
     doc_title: text
     doc_path: text
     pages: [PdfPage]
+    pages_heading_lower: [text]
+    pages_body_lower: [text]
     outline: [PdfOutlineItem]
     current_page: i32
     zoom_percent: i32
@@ -78,6 +81,11 @@ pub class PdfViewerApp:
                 body: "CutefishOS media and preview parity suite includes Video Player, Music Player, Preview, PDF Viewer, and Image Viewer."
             )
         ]
+        var heading_lowers: [text] = []
+        var body_lowers: [text] = []
+        for p in default_pages:
+            heading_lowers.push(p.heading.to_lower())
+            body_lowers.push(p.body.to_lower())
         val default_outline = [
             PdfOutlineItem(title: "1. SimpleOS Architecture", page_number: 1, level: 0),
             PdfOutlineItem(title: "2. Compositor & Toolkit", page_number: 2, level: 0),
@@ -89,6 +97,8 @@ pub class PdfViewerApp:
             doc_title: "SimpleOS_Manual.pdf",
             doc_path: "/usr/share/doc/SimpleOS_Manual.pdf",
             pages: default_pages,
+            pages_heading_lower: heading_lowers,
+            pages_body_lower: body_lowers,
             outline: default_outline,
             current_page: 1,
             zoom_percent: 100,
@@ -107,6 +117,8 @@ pub class PdfViewerApp:
             doc_title: title,
             doc_path: path,
             pages: [],
+            pages_heading_lower: [],
+            pages_body_lower: [],
             outline: [],
             current_page: 1,
             zoom_percent: 100,
@@ -125,7 +137,9 @@ pub class PdfViewerApp:
             self.status_message = "Document page limit reached ({MAX_PDF_PAGES})"
             return false
         val num = self.pages.len() + 1
-        self.pages = self.pages.push(PdfPage(page_number: num, heading: heading, body: body))
+        self.pages.push(PdfPage(page_number: num, heading: heading, body: body))
+        self.pages_heading_lower.push(heading.to_lower())
+        self.pages_body_lower.push(body.to_lower())
         if self.pages.len() == 1:
             self.current_page = 1
         true
@@ -135,7 +149,7 @@ pub class PdfViewerApp:
         if self.outline.len() >= MAX_PDF_OUTLINE:
             return false
         val safe_page = if page_number < 1: 1 else: page_number
-        self.outline = self.outline.push(PdfOutlineItem(title: title, page_number: safe_page, level: level))
+        self.outline.push(PdfOutlineItem(title: title, page_number: safe_page, level: level))
         true
 
     fn page_count() -> i32:
@@ -169,7 +183,7 @@ pub class PdfViewerApp:
     fn match_count() -> i32:
         self.search_matches.len()
 
-    me jump_to_page(page: i32):
+    me _set_page_silent(page: i32):
         val total = self.page_count()
         if total <= 0:
             self.current_page = 1
@@ -180,13 +194,30 @@ pub class PdfViewerApp:
             self.current_page = total
         else:
             self.current_page = page
+
+    me jump_to_page(page: i32):
+        val total = self.page_count()
+        if total <= 0:
+            self.current_page = 1
+            return
+        self._set_page_silent(page)
         self.status_message = "Page {self.current_page} / {total}"
 
     me next_page():
-        self.jump_to_page(self.current_page + 1)
+        val total = self.page_count()
+        if total <= 0:
+            self.current_page = 1
+            return
+        if self.current_page < total:
+            self.jump_to_page(self.current_page + 1)
+        else:
+            self.jump_to_page(total)
 
     me prev_page():
-        self.jump_to_page(self.current_page - 1)
+        if self.current_page > 1:
+            self.jump_to_page(self.current_page - 1)
+        else:
+            self.jump_to_page(1)
 
     me first_page():
         self.jump_to_page(1)
@@ -224,11 +255,11 @@ pub class PdfViewerApp:
         self.status_message = "Zoom: Fit Page"
 
     me rotate_right():
-        self.rotation_deg = (self.rotation_deg + 90) % 360
+        self.rotation_deg = (((self.rotation_deg % 360) + 360) + 90) % 360
         self.status_message = "Rotated {self.rotation_deg} deg"
 
     me rotate_left():
-        self.rotation_deg = (self.rotation_deg + 270) % 360
+        self.rotation_deg = (((self.rotation_deg % 360) + 360) + 270) % 360
         self.status_message = "Rotated {self.rotation_deg} deg"
 
     me toggle_outline():
@@ -249,34 +280,47 @@ pub class PdfViewerApp:
             self.status_message = "Search cleared"
             return
         val needle = query.to_lower()
-        for page in self.pages:
+        val n_pages = self.pages.len()
+        val has_cache = self.pages_heading_lower.len() == n_pages and self.pages_body_lower.len() == n_pages
+        var i: i64 = 0
+        while i < n_pages:
             if self.search_matches.len() >= MAX_PDF_MATCHES:
                 break
-            val h = page.heading.to_lower()
-            val b = page.body.to_lower()
-            if h.contains(needle) or b.contains(needle):
-                self.search_matches = self.search_matches.push(page.page_number)
+            val h = if has_cache: self.pages_heading_lower[i] else: self.pages[i].heading.to_lower()
+            var matched = h.contains(needle)
+            if not matched:
+                val b = if has_cache: self.pages_body_lower[i] else: self.pages[i].body.to_lower()
+                matched = b.contains(needle)
+            if matched:
+                self.search_matches.push(self.pages[i].page_number)
+            i = i + 1
         if self.search_matches.len() > 0:
             self.current_match_index = 0
-            self.jump_to_page(self.search_matches[0])
+            self._set_page_silent(self.search_matches[0])
             self.status_message = "Match 1/{self.search_matches.len()} for '{query}'"
         else:
             self.status_message = "No matches for '{query}'"
 
     me next_match():
-        val count = self.search_matches.len()
+        val count = self.search_matches.len() as i32
         if count == 0:
             return
-        self.current_match_index = (self.current_match_index + 1) % count
-        self.jump_to_page(self.search_matches[self.current_match_index])
+        if self.current_match_index < 0 or self.current_match_index + 1 >= count:
+            self.current_match_index = 0
+        else:
+            self.current_match_index = self.current_match_index + 1
+        self._set_page_silent(self.search_matches[self.current_match_index])
         self.status_message = "Match {self.current_match_index + 1}/{count}"
 
     me prev_match():
-        val count = self.search_matches.len()
+        val count = self.search_matches.len() as i32
         if count == 0:
             return
-        self.current_match_index = (self.current_match_index + count - 1) % count
-        self.jump_to_page(self.search_matches[self.current_match_index])
+        if self.current_match_index <= 0 or self.current_match_index >= count:
+            self.current_match_index = count - 1
+        else:
+            self.current_match_index = self.current_match_index - 1
+        self._set_page_silent(self.search_matches[self.current_match_index])
         self.status_message = "Match {self.current_match_index + 1}/{count}"
 
     me clear_search():
@@ -296,10 +340,9 @@ pub class PdfViewerApp:
         elif action == "pdf.page.last":
             self.last_page()
         elif action.starts_with("pdf.page.jump:"):
-            val parts = action.split(":")
-            if parts.len() >= 2:
-                if val page = parts[1].parse_int():
-                    self.jump_to_page(clamp_pdf_page(page, self.page_count()))
+            val payload = action.slice(14, action.byte_len())
+            if val page = payload.parse_int():
+                self.jump_to_page(clamp_pdf_page(page, self.page_count()))
         elif action == "pdf.zoom.in":
             self.zoom_in()
         elif action == "pdf.zoom.out":
@@ -317,10 +360,9 @@ pub class PdfViewerApp:
         elif action == "pdf.outline.toggle":
             self.toggle_outline()
         elif action.starts_with("pdf.outline.select:"):
-            val parts = action.split(":")
-            if parts.len() >= 2:
-                if val idx = parts[1].parse_int():
-                    self.select_outline(clamp_pdf_index(idx, self.outline.len()))
+            val payload = action.slice(19, action.byte_len())
+            if val idx = payload.parse_int():
+                self.select_outline(clamp_pdf_index(idx, self.outline.len()))
         elif action == "pdf.search.next":
             self.next_match()
         elif action == "pdf.search.prev":
@@ -363,6 +405,7 @@ pub class PdfViewerApp:
     me build_ui() -> UISession:
         """Build the CutefishOS PDF Viewer widget tree."""
         val total = self.page_count()
+        val zoom_lbl = self.zoom_mode_label()
         val page_label = if total > 0: "Page {self.current_page} / {total}" else: "No Pages"
         val search_label = if self.search_query == "":
             "Search: --"
@@ -382,7 +425,7 @@ pub class PdfViewerApp:
             ]),
             row("pdf_view_row", [
                 button("btn_pdf_zoom_out", "-", "pdf.zoom.out"),
-                button("btn_pdf_zoom_reset", self.zoom_mode_label(), "pdf.zoom.reset"),
+                button("btn_pdf_zoom_reset", zoom_lbl, "pdf.zoom.reset"),
                 button("btn_pdf_zoom_in", "+", "pdf.zoom.in"),
                 button("btn_pdf_fit_w", "Fit Width", "pdf.zoom.fit_width"),
                 button("btn_pdf_fit_p", "Fit Page", "pdf.zoom.fit_page"),
@@ -401,31 +444,61 @@ pub class PdfViewerApp:
 
         if self.show_outline:
             var toc_nodes: [WidgetNode] = []
-            var idx: i32 = 0
-            for entry in self.outline:
-                val indent = if entry.level > 0: "  " else: ""
-                val marker = if entry.page_number == self.current_page: "> " else: "  "
-                toc_nodes = toc_nodes.push(
-                    button("pdf_toc_{idx}", "{marker}{indent}{entry.title} (p.{entry.page_number})", "pdf.outline.select:{idx}")
-                )
-                idx = idx + 1
-            if toc_nodes.len() == 0:
-                toc_nodes = toc_nodes.push(label("pdf_toc_empty", "No table of contents"))
-            content_children = content_children.push(
+            val total_toc = self.outline.len() as i32
+            if total_toc == 0:
+                toc_nodes.push(label("pdf_toc_empty", "No table of contents"))
+            else:
+                var active_toc: i32 = 0
+                var k: i32 = 0
+                while k < total_toc:
+                    if self.outline[k].page_number <= self.current_page:
+                        active_toc = k
+                    k = k + 1
+                val half = MAX_VISIBLE_OUTLINE / 2
+                var start_idx = active_toc - half
+                if start_idx + MAX_VISIBLE_OUTLINE > total_toc:
+                    start_idx = total_toc - MAX_VISIBLE_OUTLINE
+                if start_idx < 0:
+                    start_idx = 0
+                var end_idx = start_idx + MAX_VISIBLE_OUTLINE
+                if end_idx > total_toc:
+                    end_idx = total_toc
+                var idx = start_idx
+                while idx < end_idx:
+                    val entry = self.outline[idx]
+                    val indent = if entry.level > 0: "  " else: ""
+                    val marker = if entry.page_number == self.current_page: "> " else: "  "
+                    toc_nodes.push(
+                        button("pdf_toc_{idx}", "{marker}{indent}{entry.title} (p.{entry.page_number})", "pdf.outline.select:{idx}")
+                    )
+                    idx = idx + 1
+            content_children.push(
                 with_flex(panel("pdf_outline_panel", "Table of Contents", toc_nodes), 1)
             )
 
+        val page_idx = self.current_page - 1
+        val cur_heading = if total > 0 and page_idx >= 0 and page_idx < total:
+            self.pages[page_idx].heading
+        else:
+            "No Document Loaded"
+        val cur_body = if total > 0 and page_idx >= 0 and page_idx < total:
+            self.pages[page_idx].body
+        else if total == 0:
+            "Open a PDF document to begin reading."
+        else:
+            ""
+
         val page_canvas = with_flex(panel("pdf_page_canvas", "{self.doc_title} — {page_label}", [
-            text_widget("pdf_page_heading", self.current_page_heading()),
-            text_widget("pdf_page_body", self.current_page_body()),
-            label("pdf_page_meta", "Zoom: {self.zoom_mode_label()} | Rotation: {self.rotation_deg} deg")
+            text_widget("pdf_page_heading", cur_heading),
+            text_widget("pdf_page_body", cur_body),
+            label("pdf_page_meta", "Zoom: {zoom_lbl} | Rotation: {self.rotation_deg} deg")
         ]), 3)
-        content_children = content_children.push(page_canvas)
+        content_children.push(page_canvas)
 
         val status = statusbar(
             "pdf_status",
             "{self.doc_title} | {page_label} | {search_label}",
-            "{self.zoom_mode_label()} | {self.rotation_deg} deg"
+            "{zoom_lbl} | {self.rotation_deg} deg"
         )
 
         val root = column("pdf_viewer_root", [
