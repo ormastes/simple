@@ -130,8 +130,62 @@ Source inventory pinned to release/1.0.0 commit `ac9ff6646ad46599ad87714af467f11
 - **Windows RC68 historical continuation:** `host-stage3-cache-continuation-v1` pinned source `8dd47263f9d8f225c9de440cca2463bf1376f40e`, historical bootstrap-only producer SHA-256 `35ca37211f484d4cc687e0f0242daced83627add92d88a89ffefdcb66cb7c26f`. Retained `actual-hir-cache-hit-evidence/receipt.sdn` proves 382 actual adopted hits from 382 admitted HIR entries, 1,377 lowered of 1,759 modules, 1,310 stores and 61 refusals; 1,692 verified cache entries (382 + 1,310). The subsequent MIR worker timed out at 7,200s with 224 claims/seals, zero PASS/objects/run key; failed old producer and no reusable completed MIR rows. Prior source error regressions and poisoned-ledger protections merged, but the old producer run remains failed. No transfer of RC68 HIR to RC75 identity.
 - **Windows RC75 alternate bootstrap-only producer:** historical source `c6a67125d50e955a2d8b9a46ebb64eaf06b487c9`, exact producer SHA-256 `7e957cf7999b891de91709f8f5b3837059bf17a4894a63a462d470315e20386a`, provenance SHA-256 `4f41c600760c80a7b87d2d62da40535bd630620567d819e3c7c2a78bbd2c46c0`, MSVC LLVM. Official historical Hello native object+link+run passed. Four focused object controls passed: IfChain 678 B, friend/internal export 730 B, enum re-export 2,058 B, typed pairing 2,256 B. The latter two initially refused memory and each passed one bounded resource-recovered retry; no semantic verdict from resource refusal. These are object controls, not current full CLI admission.
 - **Current Windows preparation:** `msvc-rc75-cf0e00d6/prepared.sdn` pins source `cf0e00d6fc5b79b28a0ec46e73f6876b6d5f35c5` and fresh RC75 cache, canonical Stage3 dynload via dynlib, dry-run PASS. Actual compiler had not launched at preparation receipt. Sustained authoritative >=60 GiB free commit and physical headroom, no overlapping compiler/prewarm, required before launch. Independent 2026-12-03 16:31:42+09:00 sample observed 64.61 GiB free commit and 71.2 GiB free physical; a single recovered sample is not sustained clearance. Later release commits are excluded from that pinned source unless a new admitted projection is established. Local evidence owner: `C:/dev/wt-perf/remaining-host-bootstrap-20261202`, files `producer-rc75-msvc/selection.sdn`, `rc75-focused-controls/{receipt.json,resource-recovery-receipt.json}` and `msvc-rc75-cf0e00d6/prepared.sdn`.
-- **RC75 warm-library Hello diagnostic, not current release:** private `C:/dev/wt-perf/rc75-hello-diagnostic-dcca2a55` attempt produced no Simple executable. First compile failed runtime source resolution; private prewarm `prime.sdn` records exit 3 under 696 MiB RAM/commit headroom versus 24,576 MiB reserve. C and Go outputs from that diagnostic cannot be paired with a missing Simple result or used to qualify 500ms. Retain the exact no-executable/resource-refusal outcome and wait for admitted current compiler and resource clearance.
+- **RC75 warm-library Hello diagnostic, not current release:** private `C:/dev/wt-perf/rc75-hello-diagnostic-dcca2a55` initial attempt produced no Simple executable. First compile failed runtime source resolution; private prewarm `prime.sdn` records exit 3 under 696 MiB RAM/commit headroom versus 24,576 MiB reserve. C and Go outputs from that diagnostic cannot be paired with a missing Simple result or used to qualify 500ms. Retain that initial no-executable/resource-refusal outcome; the later successful historical diagnostic is recorded below, not current compiler admission or a 500ms qualification.
 - **Linux hosted run [47010349769](https://github.com/ormastes/simple/actions/runs/47010349769):** head `e043093fca2537eaa867471b2de0805d80c67a24`. At the independently checked 2026-12-03 checkpoint, rung1 job 143926292202 SUCCESS, rung2 job 143944888215 FAILURE, rung3 job 144087281503 in progress. The rung2 owner investigation identified timeout in repeated semantic-inventory work under tiny batches; retain the failed rung and actual traces for focused correction. Rung3 in-progress is not a successor admission. Neither this historical head nor rung1 result qualifies the current release tree.
 - **Windows hosted selected run [47032328107](https://github.com/ormastes/simple/actions/runs/47032328107):** exact head `95d9df62c3d8ac0f7646e20adf4da53c2c3e21b2`. Later independent checkpoint on 2026-12-03: MSVC selected rung1 job 144005083638 has actual Climb in progress. MSVC slow-rung1 through slow-rung4 jobs 144005083742, 144043859036, 144050757047 and 144058664759 each reported SUCCESS but their Climb step was SKIPPED. Neither skipped Climb nor in-progress selected Climb admits a producer.
 
 All performance and integrated acceptance TODOs remain open or blocked at this checkpoint. Rebase only owned source work against current release, rebuild with a qualifying current-source producer, and measure real artifacts; do not wait on integrated runs to implement independent source corrections, nor mark authored regressions as executed tests.
+
+
+## Subsequent Windows source and historical Hello evidence — 2026-12-03
+
+Source inventory verified through release/1.0.0 commit `2ecae3342a0a62d772b16609346450160e94c2af`; these later landed changes strengthen the intended paths, not current host admission.
+
+| Lane | Merged source | Required actual verification |
+|---|---|---|
+| LLVM COFF static host | [#14069](https://github.com/ormastes/simple/pull/14069) typed Windows object provider registration; [#14078](https://github.com/ormastes/simple/pull/14078) checked uncached LLVM COFF library route | Admit actual current compiler provider and executable, preserve ABI/target selection and exact normal link outputs. TODO725/732/762. |
+| Hosted argv | [#14070](https://github.com/ormastes/simple/pull/14070) empty argv view when startup has no vector | Normal emitted M00/M10 plus actual argument-consuming fixtures, no fabricated arguments or unintended normalization. TODO726–728/762. |
+| Compile/link control work | [#14074](https://github.com/ormastes/simple/pull/14074) skip host probes when shard floor cannot raise admission; [#14075](https://github.com/ormastes/simple/pull/14075) discover MSVC target CRT paths once | Retain exact admission/CRT selection and measure current cold application with warm runtime, cold full/warm exact/edit and attributed file/work-unit timings. TODO738/755–758. |
+| PE attribution | [#14080](https://github.com/ormastes/simple/pull/14080) capture Windows LLD link maps with native reproduction receipts | Use emitted current maps to explain retained code/imports/initializers and audit loader compatibility, not extrapolate from experimental relinks. TODO727/732/762. |
+
+**Historical RC75 fresh application / warm runtime diagnostic:** local receipt root
+`C:/dev/wt-perf/rc75-hello-diagnostic-dcca2a55`. Subsequent `fresh-closure.sdn` records successful
+compile and execution, elapsed **127.5075432 s**, source SHA-256
+`0a54fa4984fbf8560d38bbb9cfd6671c41d17e49af0c16a0f0f8188376ea1181`,
+artifact SHA-256 `a6098b2ca317724ed229f916a4928074d1010c31b5dd0e3e09b2e74c9307791e`,
+stdout hex `77696e646f7773206e61746976652068656c6c6f0a`, empty stderr, exit 0.
+`fresh-cache-witness.sdn` records 45 distinct used runtime object digests, zero object or key
+modifications after launch: cache witness, not absence of application compilation. The historical
+127.508 s observation exceeds the 0.500 s target; that target still requires admitted current
+compiler and repeated valid fresh-app trials. Earlier resource refusal remains historical, not erased.
+
+| Historical Windows Hello | Build seconds | Executable bytes | Direct-launch samples | p50 ms | p95 ms |
+|---|---:|---:|---:|---:|---:|
+| Simple RC75 (fresh app, warm runtime) | 127.508 | 15,360 | 30 | 1543.104 | 5367.658 |
+| C / Clang | 11.958 | 114,688 | 30 | 1553.531 | 8973.104 |
+| Go | 19.600 | 2,502,656 | 30 | 1656.639 | 7200.142 |
+
+Raw controller receipts `interleaved-launches.csv` and `interleaved-launches.sdn`, build receipts
+`c-receipt.txt` and `go-receipt.txt` own these observations. Host variability is extreme: Simple
+27.871–7772.201 ms, C 131.536–9768.665 ms, Go 170.260–7206.382 ms. These are descriptive
+direct-launch observations, not a reliable matched-speed ranking or startup-to-main measurement.
+C produced CRLF while Simple and Go produced LF, so C is a separate default-text-API case.
+File lengths are not fresh-install closure or RAM. Simple imports KERNEL32/VCRUNTIME140
+and UCRT API sets; the raw PE map lists 7,680 B text, 4,608 B rdata, and 512 B each
+data, pdata, tls and reloc. Go includes symbol/debug sections; stripping/build composition
+was not matched. No memory, current release compiler or M00–M30 qualification follows.
+
+**Strict startup composition prototype, not shipped compiler:** untimed external LLD replay under
+`C:/dev/wt-perf/msvc-strict-startup-component-atii2pnx` with archived RC75 input, original archived
+entry versus independent proposed C entry and guard. `standard.exe` 15,360 B versus
+`strict.exe` 13,824 B (10% file reduction); both Hello exit 0. Strict mode refused environment
+and split/joined forbidden flag forms with 125, accepted post-delimiter/hyphen application data.
+Maps `standard.map`, `strict.map`, `link/response.txt`, source `entry.c`, `guard.c` and replay
+script `C:/dev/wt-perf/hosted-strict-archived-component.py` preserve provenance. This is a
+controlled archived component experiment; no current production CLI, performance, or general
+argument-compatibility qualification. Verify actual integrated startup route and exact fixtures
+before accepting size savings as shipped behavior.
+
+TODO726–728, 732, 736, 738, 755–758 and 762 remain open. None of these source changes or
+historical diagnostic results substitutes for current full host/compiler admission, matched
+benchmark correctness or named memory measurements.
