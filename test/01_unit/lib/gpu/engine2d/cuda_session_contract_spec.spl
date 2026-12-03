@@ -186,9 +186,9 @@ describe "CudaSession compute contract":
     it "retries only a transient CUDA_ERROR_OUT_OF_MEMORY context create, with bounded backoff":
         # @req: REQ-ENGINE2D-CudaSessionContract-001
         # Tracks: cuda_context_create_transient_oom_2026-12-01
-        step("Verify: OOM backs off 50/100/200/400/800 ms; other statuses never retry; a spent process-wide budget stops at once")
+        step("Verify: OOM backs off 50/100/200 ms, then 200 ms per attempt; other statuses never retry; a spent process-wide budget stops at once")
         val oom = "{cuda_ctx_create_retry_delay_ms(2, 1, 0)} {cuda_ctx_create_retry_delay_ms(2, 2, 50)} {cuda_ctx_create_retry_delay_ms(2, 3, 150)} {cuda_ctx_create_retry_delay_ms(2, 4, 350)} {cuda_ctx_create_retry_delay_ms(2, 5, 750)} {cuda_ctx_create_retry_delay_ms(2, 6, 1550)}"
-        expect(oom).to_equal("50 100 200 400 800 800")
+        expect(oom).to_equal("50 100 200 200 200 200")
         val stop = "{cuda_ctx_create_retry_delay_ms(0, 1, 0)} {cuda_ctx_create_retry_delay_ms(1, 1, 0)} {cuda_ctx_create_retry_delay_ms(100, 1, 0)} {cuda_ctx_create_retry_delay_ms(201, 1, 0)} {cuda_ctx_create_retry_delay_ms(2, 99, CUDA_CTX_CREATE_RETRY_BUDGET_MS)} {cuda_ctx_create_retry_delay_ms(2, 1, CUDA_CTX_CREATE_RETRY_BUDGET_MS - 10)}"
         expect(stop).to_equal("-1 -1 -1 -1 -1 -1")
 
@@ -213,34 +213,54 @@ describe "CudaSession compute contract":
         step("Verify: one shared atomic budget caps total backoff across inits")
         val budget = atomic_i64_new(0)
         val oom = _oom_results(64)
-        # Each call stops at the 8-attempt cap (3150 ms); three calls spend 9450.
-        var k = 0
-        while k < 3:
-            var capped = _CtxScript(results: oom, calls: 0, slept: [], now: 0, create_ms: 0)
-            val out = cuda_ctx_create_attempts(\: capped.next(), \ms: capped.sleep(ms), \: capped.now_ms(), true, budget)
-            expect(_outcome_text(out, capped)).to_equal("status=2 attempts=8 waited=3150 calls=8 slept=[50, 100, 200, 400, 800, 800, 800]")
-            k = k + 1
-        # The next init only gets the 550 ms left (9450 + 350 <= 10000).
+        # Instant attempts: the first call stops at the 48-attempt backstop
+        # after 50 + 100 + 45 * 200 = 9150 ms of backoff.
+        var capped = _CtxScript(results: oom, calls: 0, slept: [], now: 0, create_ms: 0)
+        val out = cuda_ctx_create_attempts(\: capped.next(), \ms: capped.sleep(ms), \: capped.now_ms(), true, budget)
+        expect(_outcome_counts(out, capped)).to_equal("status=2 attempts=48 waited=9150 calls=48 clock=9150")
+        # The next init only gets the 850 ms left (9150 + 750 <= 10000).
         var second = _CtxScript(results: oom, calls: 0, slept: [], now: 0, create_ms: 0)
         val b = cuda_ctx_create_attempts(\: second.next(), \ms: second.sleep(ms), \: second.now_ms(), true, budget)
-        expect(_outcome_text(b, second)).to_equal("status=2 attempts=4 waited=350 calls=4 slept=[50, 100, 200]")
+        expect(_outcome_text(b, second)).to_equal("status=2 attempts=6 waited=750 calls=6 slept=[50, 100, 200, 200, 200]")
         var third = _CtxScript(results: oom, calls: 0, slept: [], now: 0, create_ms: 0)
         val t = cuda_ctx_create_attempts(\: third.next(), \ms: third.sleep(ms), \: third.now_ms(), true, budget)
-        expect(_outcome_text(t, third)).to_equal("status=2 attempts=3 waited=150 calls=3 slept=[50, 100]")
+        expect(_outcome_text(t, third)).to_equal("status=2 attempts=2 waited=50 calls=2 slept=[50]")
         expect(budget.load(MemoryOrdering.SeqCst)).to_equal(9950)
         var invalid = _CtxScript(results: [-201, 4096], calls: 0, slept: [], now: 0, create_ms: 0)
         val c = cuda_ctx_create_attempts(\: invalid.next(), \ms: invalid.sleep(ms), \: invalid.now_ms(), true, atomic_i64_new(0))
         expect(_outcome_text(c, invalid)).to_equal("status=201 attempts=1 waited=0 calls=1 slept=[]")
 
-    it "caps one named context create at 8 attempts and 10 s since its first attempt":
+    it "spends the 10 s wall ceiling on attempts: a create that succeeds on attempt 20 recovers":
+        # @req: REQ-ENGINE2D-CudaSessionContract-001
+        # Tracks: cuda_context_create_transient_oom_2026-12-01 (todo 512)
+        # Measured on GB10 with no free order-10 block: each cuCtxCreate is an
+        # independent draw (about 1 in 4 succeeds) whatever the sleep before it,
+        # and a failed attempt costs 60-350 ms. An 8-attempt cap gave up after
+        # about 4.5 s; recoveries needed up to 29 attempts.
+        step("Verify: 19 OUT_OF_MEMORY results at 150 ms each, then a handle")
+        var results = _oom_results(19)
+        results.push(4096)
+        var late = _CtxScript(results: results, calls: 0, slept: [], now: 0, create_ms: 150)
+        val out = cuda_ctx_create_attempts(\: late.next(), \ms: late.sleep(ms), \: late.now_ms(), true, atomic_i64_new(0))
+        expect(_outcome_counts(out, late)).to_equal("status=0 attempts=20 waited=3550 calls=20 clock=6550")
+        expect(out.raw).to_equal(4096)
+        step("Verify: a host that never recovers stops at the wall ceiling and names the CUresult")
+        # Attempt k ends at 350k - 450 ms; 29 ends at 9700 (+200 <= 10000), so a
+        # 30th runs and ends at 10050, where the next backoff would pass 10 s.
+        var never = _CtxScript(results: _oom_results(64), calls: 0, slept: [], now: 0, create_ms: 150)
+        val gave_up = cuda_ctx_create_attempts(\: never.next(), \ms: never.sleep(ms), \: never.now_ms(), true, atomic_i64_new(0))
+        expect(_outcome_counts(gave_up, never)).to_equal("status=2 attempts=30 waited=5550 calls=30 clock=10050")
+        expect(gave_up.raw).to_equal(-2)
+
+    it "caps one named context create at 10 s since its first attempt, with a 48-attempt backstop":
         # @req: REQ-ENGINE2D-CudaSessionContract-001
         step("Verify: the per-call limits, whichever comes first")
-        expect(CUDA_CTX_CREATE_MAX_ATTEMPTS).to_equal(8)
+        expect(CUDA_CTX_CREATE_MAX_ATTEMPTS).to_equal(48)
         expect(CUDA_CTX_CREATE_RETRY_CEILING_MS).to_equal(10000)
-        expect(cuda_ctx_create_retry_within_limits(7, 0, 800)).to_equal(true)
-        expect(cuda_ctx_create_retry_within_limits(8, 0, 50)).to_equal(false)
-        expect(cuda_ctx_create_retry_within_limits(3, 9200, 800)).to_equal(true)
-        expect(cuda_ctx_create_retry_within_limits(3, 9201, 800)).to_equal(false)
+        expect(cuda_ctx_create_retry_within_limits(47, 0, 200)).to_equal(true)
+        expect(cuda_ctx_create_retry_within_limits(48, 0, 50)).to_equal(false)
+        expect(cuda_ctx_create_retry_within_limits(3, 9800, 200)).to_equal(true)
+        expect(cuda_ctx_create_retry_within_limits(3, 9801, 200)).to_equal(false)
         expect(cuda_ctx_create_retry_within_limits(1, 0, -1)).to_equal(false)
         step("Verify: slow attempts stop at the wall ceiling, attempt time included")
         # Each cuCtxCreate takes 3 s. Attempts end at 3000, 6050 and 9150 ms;
@@ -323,3 +343,6 @@ fn _oom_results(n: i64) -> [i64]:
 
 fn _outcome_text(out: CudaCtxCreateOutcome, script: _CtxScript) -> text:
     "status={out.status} attempts={out.attempts} waited={out.waited_ms} calls={script.calls} slept={script.slept}"
+
+fn _outcome_counts(out: CudaCtxCreateOutcome, script: _CtxScript) -> text:
+    "status={out.status} attempts={out.attempts} waited={out.waited_ms} calls={script.calls} clock={script.now}"
