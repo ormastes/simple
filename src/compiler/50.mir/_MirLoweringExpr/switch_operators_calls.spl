@@ -5927,7 +5927,12 @@ impl MirLowering:
                         gr = bget.emit_call(gf, [mir_operand_copy(tuple_local), mir_operand_copy(idx_local)], MirType.i64())
                     self.builder = bget
                     if val gl = gr:
-                        val tuple_owner_key = if enum_key != "": enum_key else: enum_name
+                        val tuple_owner_key = if enum_key != "":
+                            enum_key
+                        elif scrut_enum_key != "" and self.enum_variant_discriminant(scrut_enum_key, enum_variants[ci]) >= 0:
+                            scrut_enum_key
+                        else:
+                            enum_name
                         val tuple_payload_key = "{tuple_owner_key}::{enum_variants[ci]}"
                         var bound_slot = gl
                         var slot_resolved_non_text = false
@@ -5972,6 +5977,22 @@ impl MirLowering:
                                 match instantiated_slot.kind:
                                     case HirTypeKind.Str | HirTypeKind.TypeParam(_, _) | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
                                     case _: slot_resolved_non_text = true
+                        elif not self.is_generic_enum_constructor_owner(tuple_owner_key):
+                            # Fallback when variant metadata missed (e.g. cross-module bare collision):
+                            # recover concrete slot type from the pattern binding symbol, matching single-slot.
+                            if val bind_symbol = self.symbols.get_symbol_raw(bind_syms[fi].id):
+                                val found_bind_symbol: HirSymbol = bind_symbol
+                                if val bind_declared = found_bind_symbol.type_:
+                                    val bind_slot_type: HirType = bind_declared
+                                    val bind_concrete = match bind_slot_type.kind:
+                                        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Str | HirTypeKind.Named(_, _) | HirTypeKind.Optional(_): true
+                                        case _: false
+                                    if bind_concrete and hir_type_is_concrete(bind_slot_type):
+                                        bound_slot = self.decode_enum_tuple_payload_slot_v1(gl, bind_slot_type)
+                                        self.remember_local_hir_type(bound_slot.id, bind_slot_type, 0, 0)
+                                        match bind_slot_type.kind:
+                                            case HirTypeKind.Str: ()
+                                            case _: slot_resolved_non_text = true
                         # Text retag: mirror the single-field path — if this
                         # slot was observed TEXT at the construction site,
                         # rt_interp_cstr(gl) produces a genuinely
@@ -9407,7 +9428,7 @@ impl MirLowering:
         match declared.kind:
             case HirTypeKind.TypeParam(_, _):
                 match instantiated.kind:
-                    case HirTypeKind.Named(_, _) | HirTypeKind.Float(_) | HirTypeKind.Int(_, _) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str:
+                    case HirTypeKind.Named(_, _) | HirTypeKind.Float(_) | HirTypeKind.Int(_, _) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _):
                         return self.decode_enum_tuple_payload_slot_v1(slot, instantiated)
                     case _: ()
             case HirTypeKind.Named(declared_symbol, _):
@@ -9422,6 +9443,12 @@ impl MirLowering:
                     return self.decode_enum_tuple_payload_slot_v1(slot, instantiated)
             case HirTypeKind.Str:
                 if not self.local_is_str(slot):
+                    return self.decode_enum_tuple_payload_slot_v1(slot, instantiated)
+            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                if not self.runtime_array_locals.contains(slot.id):
+                    return self.decode_enum_tuple_payload_slot_v1(slot, instantiated)
+            case HirTypeKind.Dict(_, _):
+                if not self.runtime_dict_locals.contains(slot.id):
                     return self.decode_enum_tuple_payload_slot_v1(slot, instantiated)
             case _: ()
         slot
