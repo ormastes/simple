@@ -974,6 +974,10 @@ pub struct CodegenBackend<M: Module> {
     /// defined back on the calling thread in submission order, so code layout is
     /// identical to the serial path. Requires `codegen_isa`.
     pub codegen_workers: usize,
+    /// True for the in-process JIT backend (`JitCompiler` sets it). Carried
+    /// into every `InstrContext`, on the calling thread and on translation
+    /// workers, as the lane marker for the JIT's runtime error reports.
+    pub jit_runtime_errors: bool,
     /// The module's ISA, for codegen workers (`module.isa()` borrows the module).
     pub codegen_isa: Option<OwnedTargetIsa>,
     /// Counters for the most recent `compile_all_functions` body loop.
@@ -1070,6 +1074,7 @@ struct XlateInputs<'a> {
     tag_runtime_pool_join_result: bool,
     baremetal: bool,
     fam_arrays: bool,
+    jit_runtime_errors: bool,
 }
 
 /// Why a translation failed. The caller prints it ([`XlateFailure::report`]):
@@ -1147,6 +1152,7 @@ fn translate_body<M: Module>(
             inputs.tag_runtime_pool_join_result,
             inputs.baremetal,
             inputs.fam_arrays,
+            inputs.jit_runtime_errors,
             live_ins,
         )
     }));
@@ -1868,6 +1874,7 @@ impl<M: Module> CodegenBackend<M> {
             vtable_type_ids: BTreeMap::new(),
             vtable_trait_redirects: BTreeMap::new(),
             codegen_workers: 0,
+            jit_runtime_errors: false,
             codegen_isa: None,
             body_loop_stats: BodyLoopStats::default(),
             capture_code: None,
@@ -2595,6 +2602,7 @@ impl<M: Module> CodegenBackend<M> {
             enum_defs,
             tag_runtime_pool_join_result,
             target,
+            jit_runtime_errors,
             body_loop_stats: stats,
             capture_code,
             ..
@@ -2615,6 +2623,7 @@ impl<M: Module> CodegenBackend<M> {
             tag_runtime_pool_join_result: *tag_runtime_pool_join_result,
             baremetal: target.is_baremetal(),
             fam_arrays: target.uses_fam_array_abi(),
+            jit_runtime_errors: *jit_runtime_errors,
         };
         let inputs = &inputs;
         std::thread::scope(|scope| {
@@ -2880,6 +2889,7 @@ impl<M: Module> CodegenBackend<M> {
             tag_runtime_pool_join_result: self.tag_runtime_pool_join_result,
             baremetal: self.target.is_baremetal(),
             fam_arrays: self.target.uses_fam_array_abi(),
+            jit_runtime_errors: self.jit_runtime_errors,
         };
         let func_id = match translate_body(
             &mut self.module,

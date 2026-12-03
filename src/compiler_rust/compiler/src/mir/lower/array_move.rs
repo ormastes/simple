@@ -146,6 +146,225 @@ pub(super) fn expr_mentions_local(e: &HirExpr, target_idx: usize) -> bool {
     children.into_iter().any(|c| expr_mentions_local(c, target_idx))
 }
 
+/// The local a storage place is rooted at: `xs` for `xs`, `self` for
+/// `self.a.items`. None for a global-rooted path or anything that is not a
+/// place (a call result, a literal).
+fn place_root_local(e: &HirExpr) -> Option<usize> {
+    match &e.kind {
+        HirExprKind::Local(idx) => Some(*idx),
+        HirExprKind::FieldAccess { receiver, .. } => place_root_local(receiver),
+        _ => None,
+    }
+}
+
+/// True when `a` and `b` name the same storage place: the same local, the
+/// same global, or the same field path on the same place. Types are ignored.
+fn same_place(a: &HirExpr, b: &HirExpr) -> bool {
+    match (&a.kind, &b.kind) {
+        (HirExprKind::Local(x), HirExprKind::Local(y)) => x == y,
+        (HirExprKind::Global(x), HirExprKind::Global(y)) => x == y,
+        (
+            HirExprKind::FieldAccess {
+                receiver: ra,
+                field_index: fa,
+            },
+            HirExprKind::FieldAccess {
+                receiver: rb,
+                field_index: fb,
+            },
+        ) => fa == fb && same_place(ra, rb),
+        _ => false,
+    }
+}
+
+/// True when the assignment target `e` names `place` anywhere.
+fn expr_mentions_place(e: &HirExpr, place: &HirExpr, root: Option<usize>) -> bool {
+    if same_place(e, place) {
+        return true;
+    }
+    match &e.kind {
+        // Not a shape an assignment target takes; count it.
+        HirExprKind::Block(_) | HirExprKind::UnsafeBlock { .. } => true,
+        HirExprKind::Lambda { captures, .. } if root.is_some_and(|r| captures.contains(&r)) => true,
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children.into_iter().any(|c| expr_mentions_place(c, place, root))
+        }
+    }
+}
+
+/// Builtin array methods that read their receiver and neither change nor
+/// keep it.
+const READ_ONLY_ARRAY_METHODS: &[&str] = &["len", "size", "is_empty", "contains", "first", "last", "index_of", "get"];
+
+/// `(callee, position, argument count)`: the callee only reads the array it
+/// is given at that position (`BorrowSummary::reads_param_only`).
+pub(super) type ReadsParamOnly<'a> = &'a dyn Fn(&str, usize, usize) -> bool;
+
+/// True when evaluating `e` may change the array held in `place` or hand it
+/// to code that may. A read leaves it alone: `place[i]` as a value, a
+/// `READ_ONLY_ARRAY_METHODS` call on `place`, and `place` as the argument of
+/// a function that only reads that parameter, when `place` is a local. Every
+/// other mention counts
+/// (a mutating method, any other argument, a capture, a bare read that may
+/// alias).
+fn expr_may_change_place(e: &HirExpr, place: &HirExpr, root: Option<usize>, ro: ReadsParamOnly<'_>) -> bool {
+    if same_place(e, place) {
+        return true;
+    }
+    match &e.kind {
+        HirExprKind::MethodCall {
+            receiver, method, args, ..
+        } if same_place(receiver, place) && READ_ONLY_ARRAY_METHODS.contains(&method.as_str()) => {
+            args.iter().any(|a| expr_may_change_place(a, place, root, ro))
+        }
+        HirExprKind::Index { receiver, index } if same_place(receiver, place) => {
+            expr_may_change_place(index, place, root, ro)
+        }
+        HirExprKind::Call { func, args } if matches!(func.kind, HirExprKind::Global(_)) => {
+            let HirExprKind::Global(callee) = &func.kind else {
+                return true;
+            };
+            // The callee reaches a caller's local only through its
+            // parameter, unless another argument carries a second route to
+            // the same array: a closure that captured it, an object that
+            // holds it, the array again. So the shortcut needs a local place
+            // and every other argument a scalar. A global, or a field, the
+            // callee can change by name or through its owner.
+            let reader_shortcut = |pos: usize| {
+                matches!(place.kind, HirExprKind::Local(_))
+                    && args.iter().enumerate().all(|(j, other)| j == pos || is_primitive(other.ty))
+                    && ro(callee, pos, args.len())
+            };
+            args.iter().enumerate().any(|(pos, a)| {
+                if same_place(a, place) {
+                    !reader_shortcut(pos)
+                } else {
+                    expr_may_change_place(a, place, root, ro)
+                }
+            })
+        }
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts_may_change_place(stmts, place, ro)
+        }
+        // A closure that captures the place's root can reach the place.
+        HirExprKind::Lambda { captures, .. } if root.is_some_and(|r| captures.contains(&r)) => true,
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children.into_iter().any(|c| expr_may_change_place(c, place, root, ro))
+        }
+    }
+}
+
+/// True when running `stmts` may change the array held in the storage place
+/// `place` (a local, a global or a field path on one), or hand it to code
+/// that may: nested statement lists, block expressions and lambda bodies
+/// included. False when `place` is not a place.
+///
+/// The `for` lowering asks this about a loop body and its iterable. A body
+/// that only reads the array it iterates (`xs[i]`, `xs.len()`, a nested
+/// `for y in xs`, a call to a function that only reads it) or never names it
+/// cannot push to, pop from or overwrite it through the name, so the loop
+/// may walk it in place. A change that reaches the array through another
+/// name (a callee that takes the owning object, an alias) is not seen.
+pub(super) fn stmts_may_change_place(stmts: &[HirStmt], place: &HirExpr, ro: ReadsParamOnly<'_>) -> bool {
+    if !matches!(
+        place.kind,
+        HirExprKind::Local(_) | HirExprKind::Global(_) | HirExprKind::FieldAccess { .. }
+    ) {
+        return false;
+    }
+    let root = place_root_local(place);
+    stmts.iter().any(|stmt| match stmt {
+        // Any mention in an assignment target writes the place or into it.
+        HirStmt::Assign { target, value } => {
+            expr_mentions_place(target, place, root) || expr_may_change_place(value, place, root, ro)
+        }
+        // A nested loop over the same array reads it.
+        HirStmt::For { iterable, body, .. } => {
+            (!same_place(iterable, place) && expr_may_change_place(iterable, place, root, ro))
+                || stmts_may_change_place(body, place, ro)
+        }
+        _ => {
+            child_stmt_lists(stmt)
+                .into_iter()
+                .any(|list| stmts_may_change_place(list, place, ro))
+                || stmt_direct_exprs(stmt)
+                    .into_iter()
+                    .any(|e| expr_may_change_place(e, place, root, ro))
+        }
+    })
+}
+
+/// For every function in `summary` (free functions whose array parameters
+/// are only borrowed, with the dispatch caveats that summary already
+/// excludes): which of those parameters the body only READS. A borrowed
+/// parameter may still be written through indexing or `push`; a read-only one
+/// is not, so a caller iterating that array need not copy it first.
+///
+/// Greatest fixpoint: every borrowed parameter starts read-only and loses the
+/// mark when its body may change it, where handing it to another function
+/// counts as a read only while that function's parameter still holds the
+/// mark. Recursion therefore does not disqualify a function by itself.
+pub(super) fn compute_read_only_params(
+    functions: &[HirFunction],
+    summary: &BorrowSummary,
+) -> HashMap<String, Vec<bool>> {
+    let mut table: HashMap<String, Vec<bool>> = summary
+        .params
+        .iter()
+        .map(|(name, params)| (name.clone(), params.iter().map(Option::is_some).collect()))
+        .collect();
+    loop {
+        let mut next = table.clone();
+        for func in functions {
+            let Some(marks) = next.get_mut(&func.name) else {
+                continue;
+            };
+            if marks.len() != func.params.len() {
+                marks.iter_mut().for_each(|m| *m = false);
+                continue;
+            }
+            for (pos, mark) in marks.iter_mut().enumerate() {
+                if !*mark {
+                    continue;
+                }
+                // Every other parameter must be declared a scalar: a closure
+                // or an object parameter can carry a second route to the
+                // same array (it captured it, or holds it), and an untyped
+                // one can be either.
+                let others_scalar = func
+                    .params
+                    .iter()
+                    .enumerate()
+                    .all(|(j, other)| j == pos || is_primitive(other.ty));
+                if !others_scalar {
+                    *mark = false;
+                    continue;
+                }
+                let place = HirExpr {
+                    kind: HirExprKind::Local(pos),
+                    ty: func.params[pos].ty,
+                };
+                let ro = |name: &str, p: usize, nargs: usize| {
+                    table
+                        .get(name)
+                        .is_some_and(|m| m.len() == nargs && m.get(p).copied().unwrap_or(false))
+                };
+                if stmts_may_change_place(&func.body, &place, &ro) {
+                    *mark = false;
+                }
+            }
+        }
+        if next == table {
+            return table;
+        }
+        table = next;
+    }
+}
+
 /// `obj.f = Local(o)` field store of an array value: the hand-over candidate.
 fn field_store_source(a: &Analysis<'_>, target: &HirExpr, value: &HirExpr) -> Option<usize> {
     match (&target.kind, &value.kind) {
@@ -270,6 +489,9 @@ pub(crate) struct BorrowSummary {
     /// recorded type (`object_borrow::compute_fresh_objects`). Not part of
     /// `contains`: a call that does not lower plain is simply not released.
     fresh_objects: HashMap<String, TypeId>,
+    /// Which borrowed array parameters (`params`) the body only reads
+    /// (`compute_read_only_params`). Empty until `set_read_only_params`.
+    read_only: HashMap<String, Vec<bool>>,
     /// Todo 611: for a borrowed object parameter (name, position), the
     /// top-level fields whose value the body or a callee it lends to may
     /// hold or replace (`object_borrow::compute_field_dirty`). No entry:
@@ -302,6 +524,18 @@ impl BorrowSummary {
     /// Class type of the fresh block every call to `name` returns (todo 611).
     pub(crate) fn returns_fresh_object(&self, name: &str) -> Option<TypeId> {
         self.fresh_objects.get(name).copied()
+    }
+
+    /// Every definition of the free function `name` takes `nargs` arguments
+    /// and only reads the array it is given at `pos`.
+    pub(crate) fn reads_param_only(&self, name: &str, pos: usize, nargs: usize) -> bool {
+        self.read_only
+            .get(name)
+            .is_some_and(|marks| marks.len() == nargs && marks.get(pos).copied().unwrap_or(false))
+    }
+
+    pub(crate) fn set_read_only_params(&mut self, read_only: HashMap<String, Vec<bool>>) {
+        self.read_only = read_only;
     }
 
     pub(crate) fn set_fresh_objects(&mut self, fresh: HashMap<String, TypeId>) {

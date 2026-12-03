@@ -292,6 +292,9 @@ pub(super) struct ExampleScope {
     pub(super) exit: crate::mir::BlockId,
     /// `lambda_frames.len()` when the example began; the innermost scope wins.
     pub(super) lambda_depth: usize,
+    /// `for_entry_snapshots.len()` when the example began: a `return` in the
+    /// body releases the snapshots of the loops opened since.
+    pub(super) snapshot_base: usize,
 }
 
 /// Lowers HIR to MIR with explicit state tracking
@@ -539,6 +542,11 @@ pub struct MirLowerer<'a> {
     /// function, and runs none of the enclosing function's contracts, defers
     /// or drops.
     pub(super) lambda_frames: Vec<LambdaFrame>,
+    /// Entry snapshots of the `for` loops being lowered, innermost last: the
+    /// private `rt_array_copy` a loop walks when its body may change the array
+    /// it iterates, with `lambda_frames.len()` at the loop. A `return` in the
+    /// same frame releases them; the loop exit releases its own.
+    pub(super) for_entry_snapshots: Vec<(VReg, usize)>,
     /// Inlined BDD examples being lowered, innermost last. A `return` in an
     /// example body leaves the EXAMPLE (jumps to its `rt_bdd_it_end`), not the
     /// enclosing function.
@@ -644,6 +652,7 @@ impl<'a> MirLowerer<'a> {
             signed_word_lane: true,
             lambda_param_types: Vec::new(),
             lambda_frames: Vec::new(),
+            for_entry_snapshots: Vec::new(),
             example_scopes: Vec::new(),
             hir_functions_by_name: HashMap::new(),
             pending_specializations: Vec::new(),
@@ -721,6 +730,7 @@ impl<'a> MirLowerer<'a> {
             signed_word_lane: true,
             lambda_param_types: Vec::new(),
             lambda_frames: Vec::new(),
+            for_entry_snapshots: Vec::new(),
             example_scopes: Vec::new(),
             decision_counter: 0,
             condition_counters: HashMap::new(),
@@ -3057,6 +3067,12 @@ impl<'a> MirLowerer<'a> {
         } else {
             Default::default()
         };
+        // Which of those borrowed array parameters are only read: a `for`
+        // loop that hands its array to such a callee walks it in place.
+        if self.block_array_release {
+            let read_only = super::array_move::compute_read_only_params(&hir.functions, &self.borrow_summary);
+            self.borrow_summary.set_read_only_params(read_only);
+        }
         // Todo 611: class factories that return a fresh, unaliased instance
         // (same lane and advice gate as the summary above). Classes only:
         // a value struct `copies_as_value_struct` belongs to the
@@ -3441,6 +3457,7 @@ impl<'a> MirLowerer<'a> {
         self.check_field_keep_summary(func)?;
         // Return scopes are per function body; never inherit a stale one.
         self.lambda_frames.clear();
+        self.for_entry_snapshots.clear();
         self.example_scopes.clear();
         // Keyed by function-scoped local indices: a stale entry would make a
         // loop pre-header read another function's slot.
