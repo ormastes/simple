@@ -130,17 +130,30 @@ class MsvcConfig:
     extra_args: [text]          # Additional linker flags
 
 impl MsvcConfig:
-    static fn default() -> MsvcConfig:
+    # The explicit-path route does no discovery. Preserve the caller's exact
+    # ordered list, including intentional repeats; only avoid a second probe
+    # when the ordinary target-aware constructor already owns the discovery.
+    static fn from_crt_paths(arch: text, paths: [text]) -> MsvcConfig:
+        val lib_arch = msvc_lib_arch_dir(arch)
+        val machine = if lib_arch == "arm64": "ARM64" elif lib_arch == "x86": "X86" else: "X64"
         MsvcConfig(
             link_exe: "",
-            lib_paths: find_msvc_crt_paths(),
+            lib_paths: paths,
             libs: default_windows_libs_with_suffix(),
             entry_point: "mainCRTStartup",
             subsystem: "console",
-            machine: "X64",
+            machine: machine,
             debug: false,
             extra_args: []
         )
+
+    # Resolve the requested target's CRT/SDK directories exactly once. The
+    # strict sealed LIB branch stays inside the canonical discovery owner.
+    static fn default_for_arch(arch: text) -> MsvcConfig:
+        MsvcConfig.from_crt_paths(arch, find_msvc_crt_paths_for_arch(msvc_lib_arch_dir(arch)))
+
+    static fn default() -> MsvcConfig:
+        MsvcConfig.default_for_arch("x86_64")
 
     fn build_args(output: text, object_files: [text]) -> [text]:
         var args: [text] = []
@@ -293,8 +306,6 @@ impl MsvcLinker:
 
     # Link from LinkConfig
     static fn link_from_config(config: LinkConfig, object_files: [text]) -> Result<(), LinkError>:
-        var msvc_config = MsvcConfig.default()
-
         # Detect machine type from target flags
         var machine = "X64"  # Default to X64
         for flag in config.target_flags:
@@ -304,13 +315,12 @@ impl MsvcLinker:
                 machine = "ARM64"
             elif flag.contains("i386") or flag.contains("i686"):
                 machine = "X86"
-        msvc_config.machine = machine
+        # LinkConfig owns explicit paths. Do not discover x64 paths only to
+        # overwrite them; this route previously performed an unused probe.
+        var msvc_config = MsvcConfig.from_crt_paths(machine, config.library_paths)
 
         # Set debug mode
         msvc_config.debug = config.debug
-
-        # Add library paths
-        msvc_config.lib_paths = config.library_paths
 
         # Add libraries
         for lib in config.libraries:
