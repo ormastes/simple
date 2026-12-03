@@ -116,6 +116,7 @@ class SymResolveState:
     var errors: [text]
     var local_tables: [[SymEntry]]
     var grouped: {text: text}  # name -> COMDAT group signature of the winning definition
+    var allow_multiple_definitions: bool = false
 
     me add_object(obj: ElfObject, obj_idx: i64):
         var locals: [SymEntry] = []
@@ -160,7 +161,8 @@ class SymResolveState:
                         self.grouped.has(sym.name) and self.grouped[sym.name] == sig:
                     pass  # same COMDAT signature: first group's definition wins (ld.lld)
                 else if is_strong(existing) and is_strong(entry):
-                    self.errors.push("duplicate symbol: {sym.name} (object {existing.obj_idx} and {obj_idx})")
+                    if not self.allow_multiple_definitions:
+                        self.errors.push("duplicate symbol: {sym.name} (object {existing.obj_idx} and {obj_idx})")
                 else if is_strong(entry) and is_weak(existing):
                     self.defined[sym.name] = entry
                     if sig != "": self.grouped[sym.name] = sig
@@ -248,7 +250,12 @@ fn sym_collect_undefined(res: SymResolution, objects: [ElfObject]) -> SymResolut
 
 # reason: positional linker sym_resolver API
 fn sym_resolve_objects(objects: [ElfObject]) -> SymResolution:
-    var state = SymResolveState(defined: {}, errors: [], local_tables: [], grouped: {})
+    sym_resolve_objects_with_policy(objects, false)
+
+# reason: positional linker sym_resolver API
+fn sym_resolve_objects_with_policy(objects: [ElfObject], allow_multiple_definitions: bool) -> SymResolution:
+    var state = SymResolveState(defined: {}, errors: [], local_tables: [], grouped: {},
+        allow_multiple_definitions: allow_multiple_definitions)
     var idx: i64 = 0
     for obj in objects:
         state.add_object(obj, idx)
@@ -287,7 +294,7 @@ fn sym_local_count(res: SymResolution, obj_idx: i64) -> i64:
 
 export SymBinding, SymEntry, SymResolution
 export sym_resolution_new, sym_add_object, sym_collect_undefined
-export sym_resolve_objects, sym_get, sym_is_resolved
+export sym_resolve_objects, sym_resolve_objects_with_policy, sym_get, sym_is_resolved
 export sym_defined_count, sym_undefined_count, sym_error_count
 export sym_has_symbol, sym_local_count
 export elf_binding_to_sym, sym_entry_from_elf, is_strong, is_weak
