@@ -5,7 +5,7 @@ use std.js.types.ast_types.{DestructProp, JsStatement, JsExpression, SwitchCase}
 use std.js.engine.js_error.{JsError, JsLogger, js_script_error}
 use std.js.engine.lexer.{JsLexer}
 use std.js.types.js_types.{JsValue}
-use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{JS_CO_NONE, JS_CO_ASYNC, JS_CO_GENERATOR, JS_CO_ASYNC_GENERATOR, js_coroutine_mark_body, js_coroutine_kind}
+use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{JS_CO_NONE, JS_CO_ASYNC, JS_CO_GENERATOR, JS_CO_ASYNC_GENERATOR, js_coroutine_mark_body, js_coroutine_kind, js_strict_directive, js_body_is_strict}
 
 class JsBinaryOpMatch:
     first: i64
@@ -16,6 +16,9 @@ class JsBinaryOpMatch:
 # each call, so `d` is the parser's real recursion depth.
 class JsParseState:
     error: text
+    # Inside strict code (a `"use strict"` prologue or a class body): a function
+    # parsed here inherits the directive (_js_parser_inherit_strict).
+    strict: bool
 
 # Parser recursion bound, in parser calls. The subset parser runs on the seed
 # interpreter, which aborts the whole host at 1000 Simple frames; each parser
@@ -45,7 +48,7 @@ pub fn js_parse_program_result(source: text) -> Result<[JsStatement], text>:
     val syntax_error = js_source_syntax_error(source)
     if syntax_error != "":
         return Err(syntax_error)
-    val ps = JsParseState(error: "")
+    val ps = JsParseState(error: "", strict: false)
     val program = _js_parse_program_at(ps, 0, _js_parser_blank_comments(source))
     if ps.error != "":
         return Err(ps.error)
@@ -140,9 +143,28 @@ fn _js_parser_hoist_vars(body: [JsStatement]) -> [JsStatement]:
         i = i + 1
     out
 
+# `source` opens with a `"use strict"` directive (comments are already blanked).
+fn _js_parser_has_strict_prologue(source: text) -> bool:
+    val t = source.trim()
+    t.starts_with("'use strict'") or t.starts_with("\"use strict\"")
+
+# A function body parsed inside strict code gets the directive itself, so its
+# strictness is a property of the body. Only `arguments` mapping reads it, so a
+# body that never names `arguments` (or an empty one) is left unchanged.
+fn _js_parser_inherit_strict(outer_strict: bool, body_text: text, body: [JsStatement]) -> [JsStatement]:
+    if not outer_strict or body.len() == 0 or not body_text.contains("arguments") or js_body_is_strict(body):
+        return body
+    var out: [JsStatement] = [js_strict_directive()]
+    for s in body:
+        out.push(s)
+    out
+
 fn _js_parse_program_at(ps: JsParseState, d: i64, source: text) -> [JsStatement]:
     if _js_parse_too_deep(ps, d):
         return []
+    val outer_strict = ps.strict
+    if _js_parser_has_strict_prologue(source):
+        ps.strict = true
     var statements: [JsStatement] = []
     var hoisted: [bool] = []
     val parts = _js_parser_split_top_level_d(source, ";", d)
@@ -187,6 +209,7 @@ fn _js_parse_program_at(ps: JsParseState, d: i64, source: text) -> [JsStatement]
                 hoisted.push(fn_decl)
                 statements.push(s)
         i = i + 1
+    ps.strict = outer_strict
     _js_parser_hoist_fn_decls(statements, hoisted)
 
 # `function name(...) {...}` (a declaration, not an expression statement).
@@ -787,7 +810,13 @@ fn _js_parser_class_statement(ps: JsParseState, d: i64, stmt: text) -> JsStateme
         val mbe = _js_parser_matching_brace_d(stmt, body_start, d)
         if mbe < 0 or mbe > body_end:
             break
-        val mbody_plain = _js_parser_hoist_vars(_js_parse_program_at(ps, d + 1, lowered.prologue + stmt.slice(body_start + 1, mbe)))
+        # Class bodies are strict code.
+        val class_outer_strict = ps.strict
+        ps.strict = true
+        val mbody_text = stmt.slice(body_start + 1, mbe)
+        val mbody_parsed = _js_parser_hoist_vars(_js_parse_program_at(ps, d + 1, lowered.prologue + mbody_text))
+        ps.strict = class_outer_strict
+        val mbody_plain = _js_parser_inherit_strict(true, mbody_text, mbody_parsed)
         val mbody = if mkind != JS_CO_NONE: js_coroutine_mark_body(mbody_plain, mkind) else: mbody_plain
         var member_key = mname
         if accessor != "":
@@ -1703,7 +1732,9 @@ fn _js_parser_function_expression(ps: JsParseState, d: i64, expr: text, pos: i64
     if body_end < 0:
         return JsExpression.ArrowFunction(params: params, body: [], is_arrow: false)
     val body_text = expr.slice(body_start + 1, body_end)
-    JsExpression.ArrowFunction(params: params, body: _js_parser_hoist_vars(_js_parse_program_at(ps, d, lowered.prologue + body_text)), is_arrow: false)
+    val fn_outer_strict = ps.strict
+    val fn_body = _js_parser_hoist_vars(_js_parse_program_at(ps, d, lowered.prologue + body_text))
+    JsExpression.ArrowFunction(params: params, body: _js_parser_inherit_strict(fn_outer_strict, body_text, fn_body), is_arrow: false)
 
 fn _js_parser_is_digit(ch: text) -> bool:
     ch >= "0" and ch <= "9"
@@ -2700,7 +2731,7 @@ impl JsParser:
             Err(message): Err(js_script_error(message))
 
     me parse_assignment() -> Result<JsExpression, JsError>:
-        val ps = JsParseState(error: "")
+        val ps = JsParseState(error: "", strict: false)
         val expr = _js_parser_expression(ps, 0, _js_parser_blank_comments(self.source))
         if ps.error != "":
             return Err(js_script_error(ps.error))

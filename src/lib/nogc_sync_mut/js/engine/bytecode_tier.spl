@@ -7,6 +7,7 @@
 
 use std.js.types.js_types.JsValue
 use std.js.types.ast_types.{JsExpression, JsStatement, SwitchCase, DestructProp}
+use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{js_body_is_strict}
 
 # Instructions are six integers: opcode, a, b, c, d, e.
 pub val JS_BC_WIDTH: i64 = 6
@@ -2084,6 +2085,15 @@ fn js_bc_coroutine_body(body: [JsStatement]) -> bool:
                 _: return false
         _: return false
 
+# At least one parameter and none lowered from a default, rest or pattern.
+fn _js_bc_simple_params(params: [text]) -> bool:
+    if params.len() == 0:
+        return false
+    for p in params:
+        if p.starts_with("__simple_"):
+            return false
+    true
+
 fn _js_compile_inner(params: [text], body: [JsStatement], is_arrow: bool, is_script: bool, parent_analysis: JsBcScopeAnalysis, parent_upval_map: Dict<text, i64>) -> Option<JsCompiledPair>:
     if not is_script and js_bc_coroutine_body(body):
         return None
@@ -2093,6 +2103,10 @@ fn _js_compile_inner(params: [text], body: [JsStatement], is_arrow: bool, is_scr
     else:
         analysis.walk_fn_body(params, body)
     if analysis.has_uncompilable:
+        return None
+    # A sloppy-mode `arguments` object aliases the parameters (todo 632); the
+    # registers here cannot, so such a function runs on the tree walker.
+    if not is_script and not is_arrow and analysis.uses_arguments and _js_bc_simple_params(params) and not js_body_is_strict(body):
         return None
     analysis.assign_registers([])
     var extra_start = 0
