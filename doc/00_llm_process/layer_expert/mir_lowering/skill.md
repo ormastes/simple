@@ -1182,3 +1182,18 @@ denies S1 release for `Let`s declared directly in a list holding
 Spec:
 `test/01_unit/compiler/driver/jit_lambda_early_return_spec.spl`. Bug:
 `doc/08_tracking/bug/jit_spec_it_early_return_after_class_binding_sigill_2026-12-01.md`.
+
+## Fresh struct call-argument temporaries (seed, 2026-12-03)
+
+`f(g(x))`: when `g` is in `fresh_struct_returns` and `f`'s parameter is in
+`entry_copy_params` (`returned_struct_free::compute_entry_copy_params`: every
+definition keeps the site-J entry copy and mentions the parameter only as a
+field chain, a result leaf, or a bare argument to another copying parameter),
+the caller frees the temporary after the call. `lower_expr` records the
+temporary's register (`record_struct_arg_temp`, plain call arm only, poisoned
+on a second lowering) and the `Call` arm releases it
+(`release_struct_arg_temps`) after checking the register sits at that position
+of the emitted `Call`. Inner frees are `fresh_inner_fields(g)` intersected with
+`entry_copy_deep_value_fields`. Widening `site_j_keeps_entry_copy` elision
+moves this proof with it. Tests:
+`src/compiler_rust/compiler/tests/returned_struct_arg_temp_free.rs`.

@@ -3298,6 +3298,96 @@ impl<'a> MirLowerer<'a> {
                 .is_some_and(|(n, r)| n == name && *r == result)
     }
 
+    /// A planned fresh call-argument temporary (`arg_temp_sources`) just
+    /// lowered to `reg`: keep the register only when it is the result of the
+    /// plain call to the fresh-struct (not wrapped) callee. A second lowering
+    /// of the same node before its consumer ran poisons the entry.
+    pub(super) fn record_struct_arg_temp(&mut self, expr: &HirExpr, reg: VReg) {
+        let fresh = self.is_plain_fresh_struct_call(expr, reg) && !self.is_wrapped_fresh_call(expr);
+        let key = expr as *const HirExpr as usize;
+        let slot = (fresh && !self.arg_temp_regs.contains_key(&key)).then_some(reg);
+        self.arg_temp_regs.insert(key, slot);
+    }
+
+    /// The call `expr` lowered to `result`. Free each planned fresh struct
+    /// temporary it consumed (`arg_temp_consumers`): the callee copied the
+    /// argument on entry and never kept the incoming block
+    /// (`entry_copy_params`), and the temporary has no other holder, so it is
+    /// dead once the call returned. Freed only when the plain call arm emitted
+    /// `Call <callee>` into exactly `result` with the temporary's own register
+    /// at the planned position and nowhere else. The inner blocks freed with
+    /// it are those the temporary solely owns (`fresh_inner_fields` of its
+    /// producer) AND the entry copy duplicated (`entry_copy_deep_value_fields`).
+    pub(super) fn release_struct_arg_temps(&mut self, expr: &HirExpr, result: VReg) -> MirLowerResult<()> {
+        if self.struct_return_releases.arg_temp_consumers.is_empty() {
+            return Ok(());
+        }
+        let Some(temps) = self
+            .struct_return_releases
+            .arg_temp_consumers
+            .get(&(expr as *const HirExpr as usize))
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let regs: Vec<(usize, Option<VReg>)> = temps
+            .iter()
+            .map(|(key, pos)| (*pos, self.arg_temp_regs.remove(key).flatten()))
+            .collect();
+        let HirExprKind::Call { func, args } = &expr.kind else {
+            return Ok(());
+        };
+        let HirExprKind::Global(name) = &func.kind else {
+            return Ok(());
+        };
+        if !self
+            .last_plain_call
+            .as_ref()
+            .is_some_and(|(n, r)| n == name && *r == result)
+        {
+            return Ok(());
+        }
+        let Some(flags) = self.entry_copy_params.get(name).cloned() else {
+            return Ok(());
+        };
+        let operands = self.with_func(|func, _| {
+            func.blocks.iter().flat_map(|b| &b.instructions).find_map(|inst| match inst {
+                MirInst::Call {
+                    dest: Some(dest),
+                    target,
+                    args,
+                } if *dest == result && target.name() == name.as_str() => Some(args.clone()),
+                _ => None,
+            })
+        })?;
+        let Some(operands) = operands else {
+            return Ok(());
+        };
+        if operands.len() != args.len() || flags.len() != args.len() {
+            return Ok(());
+        }
+        for (pos, reg) in regs {
+            let Some(reg) = reg else {
+                continue;
+            };
+            let arg = &args[pos];
+            if operands[pos] != reg || operands.iter().filter(|r| **r == reg).count() != 1 || flags[pos] != Some(arg.ty) {
+                continue;
+            }
+            let Some(producer) = super::returned_struct_free::fresh_call_name(arg, &self.fresh_struct_returns) else {
+                continue;
+            };
+            let copied = self.entry_copy_deep_value_fields(arg.ty);
+            let inner: Vec<(usize, TypeId)> = self
+                .fresh_inner_fields
+                .get(producer)
+                .map(|fields| fields.iter().filter(|f| copied.contains(f)).copied().collect())
+                .unwrap_or_default();
+            self.emit_guarded_struct_free_with_inner(reg, arg.ty, &inner)?;
+        }
+        Ok(())
+    }
+
     /// `expr` calls a `fresh_wrapped_returns` function (a `Result`/`Option`
     /// around a fresh struct), not a plain fresh-struct one.
     fn is_wrapped_fresh_call(&self, expr: &HirExpr) -> bool {
@@ -3455,7 +3545,7 @@ impl<'a> MirLowerer<'a> {
     /// field words are read only when the outer handle is a heap block. With
     /// no inner fields, or no registry name for `outer_ty` (the field load
     /// needs the owner's layout), this is the outer-only free.
-    fn emit_guarded_struct_free_with_inner(
+    pub(super) fn emit_guarded_struct_free_with_inner(
         &mut self,
         value: VReg,
         outer_ty: TypeId,
