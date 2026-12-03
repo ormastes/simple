@@ -261,6 +261,7 @@ impl JsInterpreter:
         val proto_slot = self.object_store.prop_obj_ids.len()
         self.object_store.append_hidden_slot(fn_store, "prototype", JsValue.Object(id: default_proto))
         self.object_store.sync_prop_slots()
+        self.object_store.mark_proto_object(default_proto)
         self._remember_ctor_proto_slot(fn_id, proto_slot)
         default_proto
 
@@ -275,8 +276,7 @@ impl JsInterpreter:
     # `__proto__` slot, so Object.keys / for-in / JSON.stringify skip it.
     # One trailing sync folds every pending append, so none is needed before.
     me _link_proto_hidden(obj_id: i64, proto_id: i64):
-        self.object_store.append_hidden_slot(obj_id, "__proto__", JsValue.Object(id: proto_id))
-        self.object_store.sync_prop_slots()
+        self.object_store.link_proto_hidden_slot(obj_id, proto_id)
 
     # Constructor whose prototype the class `fn_id`'s prototype extends, or -1.
     me _class_parent_fn(fn_id: i64) -> i64:
@@ -409,6 +409,7 @@ impl JsInterpreter:
         if val Some(cached) = self.lookup_global_value(cache_key):
             return _get_obj_id(cached)
         val proto_id = self.create_object()
+        self.object_store.mark_proto_object(proto_id)
         for method in methods:
             val method_key = if name == "Object" and method == "toString": "__object_toString" else: method
             self.object_store.append_hidden_slot(proto_id, method, self._proto_method_value(method_key))
@@ -733,11 +734,17 @@ impl JsInterpreter:
             val pid = _get_obj_id(a1)
             if oid >= 0 and strict_equals(a1, JsValue.Null):
                 self._set_hidden_property(oid, "__proto__", JsValue.Null)
+                self.object_store.set_obj_proto_id_from_val(oid, JsValue.Null)
+                self.object_store.bump_proto_epoch()
+                self.object_store.invalidate_object_shape(oid)
             elif oid >= 0 and pid >= 0:
                 if self.object_store.find_prop_slot(oid, "__proto__") >= 0:
                     self.set_object_property(oid, "__proto__", a1)
                 else:
                     self._link_proto_hidden(oid, pid)
+                self.object_store.set_obj_proto_id_from_val(oid, a1)
+                self.object_store.bump_proto_epoch()
+                self.object_store.invalidate_object_shape(oid)
             return Some(Ok(a0))
         if method == "getOwnPropertyNames" or method == "getOwnPropertySymbols":
             var items: [JsValue] = []
@@ -837,6 +844,9 @@ impl JsInterpreter:
         val desc_id = self._js_prop_id(desc)
         if desc_id < 0:
             return
+        self.object_store.invalidate_object_shape(target_id)
+        if self.object_store.is_proto_object(target_id) or key == "__proto__" or key == "prototype":
+            self.object_store.bump_proto_epoch()
         val getter = self._proto_lookup(desc_id, "get")
         val setter = self._proto_lookup(desc_id, "set")
         val enumerable = is_truthy(self._proto_lookup(desc_id, "enumerable"))
@@ -850,6 +860,8 @@ impl JsInterpreter:
                 return
         if _get_fn_id(getter) >= 0 or _get_fn_id(setter) >= 0:
             self.has_accessors = true
+            self.object_store.mark_special_object(target_id)
+            self.object_store.bump_proto_epoch()
             if _get_fn_id(getter) >= 0:
                 self._set_hidden_property(target_id, "__simple_get_" + key, getter)
             if _get_fn_id(setter) >= 0:
@@ -912,12 +924,20 @@ impl JsInterpreter:
         Ok(JsValue.Undefined)
 
     me _set_hidden_property(obj_id: i64, key: text, value: JsValue):
+        if key == "__proto__":
+            self.object_store.bump_proto_epoch()
+            self.object_store.invalidate_object_shape(obj_id)
+            self.object_store.set_obj_proto_id_from_val(obj_id, value)
+        elif key.starts_with("__simple_"):
+            self.object_store.mark_special_object(obj_id)
         if self.object_store.find_prop_slot(obj_id, key) >= 0:
             self.set_object_property(obj_id, key, value)
             return
         self.object_store.sync_prop_slots()
         self.object_store.append_hidden_slot(obj_id, key, value)
         self.object_store.sync_prop_slots()
+        if self.object_store.is_proto_object(obj_id):
+            self.object_store.bump_proto_epoch()
 
     # The object on obj_id's `__proto__` chain whose own `property` is an
     # accessor, or -1 when a data property is found first (or none at all).
@@ -1230,6 +1250,7 @@ impl JsInterpreter:
                         body_style_snapshot = self.host_dom_style_snapshots[old_index]
                 old_index = old_index + 1
             val element_list_id = self.create_object()
+            self.object_store.mark_special_object(element_list_id)
             var element_ids: [i64] = []
             var style_ids: [i64] = []
             var id_snapshots: [text] = []
@@ -1246,6 +1267,8 @@ impl JsInterpreter:
                     old_style_id
                 else:
                     self.create_object()
+                self.object_store.mark_special_object(element_id)
+                self.object_store.mark_special_object(style_id)
                 if not element.is_body:
                     self.set_object_property(
                         style_id, "cssText", JsValue.String(v: "")
@@ -1577,7 +1600,21 @@ impl JsInterpreter:
                                     self.object_store.truncate_array(obj_id, new_len)
                             _: pass_dn
                     _: pass_dn
-            return self._assign_object_property(obj_id, property, rhs)
+            val assign_res = self._assign_object_property(obj_id, property, rhs)?
+            match obj_val:
+                JsValue.Array(_):
+                    if property != "length" and not self._is_object_frozen(obj_id):
+                        val idx = property.parse_int() ?? -1
+                        if idx >= 0 and property == "{idx}" and self.object_store.find_prop_slot(obj_id, property) >= 0:
+                            val lslot = self.object_store.find_prop_slot(obj_id, "length")
+                            if lslot >= 0:
+                                match self.object_store.prop_values[lslot]:
+                                    JsValue.Number(lv):
+                                        if idx + 1 > f64_to_i64(lv):
+                                            self.set_object_property(obj_id, "length", JsValue.Number(v: (idx + 1).to_f64()))
+                                    _: pass_dn
+                _: pass_dn
+            return Ok(assign_res)
         Ok(JsValue.Undefined)
 
     # Compound assignment `t op= v` (the parser marks it as value
@@ -1758,6 +1795,7 @@ impl JsInterpreter:
                 self._copy_own_enumerables(obj_id, pv)
             elif prop.key.starts_with("__simple_get_") or prop.key.starts_with("__simple_set_"):
                 self.has_accessors = true
+                self.object_store.mark_special_object(obj_id)
                 self._set_hidden_property(obj_id, prop.key, pv)
             elif prop.key == "__proto__":
                 if _get_obj_id(pv) >= 0 or strict_equals(pv, JsValue.Null):
@@ -1847,6 +1885,14 @@ impl JsInterpreter:
                     before, self.get_object_property(id, property)
                 ):
                     self._mark_host_dom_mutation()
+                return Ok(JsValue.Boolean(v: true))
+            JsValue.Array(id):
+                if property == "length" or self._is_object_frozen(id):
+                    return Ok(JsValue.Boolean(v: false))
+                val slot = self.object_store.find_prop_slot(id, property)
+                if slot >= 0 and not self.object_store.prop_configurables[slot]:
+                    return Ok(JsValue.Boolean(v: false))
+                self.object_store.remove_property(id, property)
                 return Ok(JsValue.Boolean(v: true))
             JsValue.Function(fn_id):
                 val fn_prop_id = self._fn_prop_id(fn_id, false)
