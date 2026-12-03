@@ -812,6 +812,7 @@ impl MirLowering:
         self.fresh_inner_fields = {}
         self.fresh_wrapped_returns = {}
         self.fresh_wrapped_enum = {}
+        self.fresh_wrapped_inner = {}
         if not self.free_returned_structs or self.verification_capture_enabled:
             return
         if module.aop_advices.len() > 0 or aop_advices_requested() > 0 or module.mock_decls.len() > 0:
@@ -854,6 +855,7 @@ impl MirLowering:
                 self.fresh_struct_returns[link_name] = candidate_layouts[link_name]
         self.compute_fresh_inner_fields_v1(module)
         self.compute_fresh_wrapped_returns_v1(module)
+        self.compute_fresh_wrapped_inner_v1(module)
 
     fn rsf_expr_fresh_call_link_v1(expr: HirExpr) -> text:
         """Resolved link name if `expr` is a direct Call targeting `fresh_struct_returns`."""
@@ -974,7 +976,11 @@ impl MirLowering:
     fn rsf_def_inner_indices_v1(fn_def: HirFunction, layout: text) -> [i64]:
         """Inline-literal field indices common to every result leaf; [] unless every leaf is a direct literal."""
         val leaves_opt = rsf_collect_return_leaves_v1(fn_def.body)
-        val leaves = leaves_opt ?? []
+        self.rsf_leaves_inner_indices_v1(fn_def, leaves_opt ?? [], layout)
+
+    fn rsf_leaves_inner_indices_v1(fn_def: HirFunction, leaves: [HirExpr], layout: text) -> [i64]:
+        """Inner indices common to the given struct leaves (result leaves, or the Ok/Some payloads of a
+        wrapped result). A leaf bound to a local, or any non-literal non-relay leaf, yields []."""
         var common: [i64] = []
         var first = true
         for leaf in leaves:
@@ -1217,6 +1223,75 @@ impl MirLowering:
                 self.fresh_wrapped_returns[link_name] = cand_layout[link_name]
                 self.fresh_wrapped_enum[link_name] = cand_enum[link_name]
 
+    fn rsf_def_wrapped_inner_indices_v1(fn_def: HirFunction, enum_name: text, layout: text) -> [i64]:
+        """Inner indices common to every Ok/Some payload leaf (twin of seed `compute_fresh_inner_fields(.., Some(wrapped))`);
+        Err / None leaves carry no block."""
+        val leaves_opt = rsf_collect_return_leaves_v1(fn_def.body)
+        val payload_name = if enum_name == "Option": "Some" else: "Ok"
+        var payloads: [HirExpr] = []
+        for leaf in leaves_opt ?? []:
+            if self.rsf_wrapper_ctor_name_v1(leaf) == payload_name:
+                match leaf.kind:
+                    case HirExprKind.Call(_, args, _):
+                        payloads.push(args[0].value)
+                    case _: return []
+        if payloads.len() == 0:
+            return []
+        self.rsf_leaves_inner_indices_v1(fn_def, payloads, layout)
+
+    me compute_fresh_wrapped_inner_v1(module: HirModule):
+        """Inline value-struct fields only a fresh wrapped result's payload block holds."""
+        self.fresh_wrapped_inner = {}
+        if self.fresh_wrapped_returns.len() == 0:
+            return
+        val fn_values: [HirFunction] = module.functions.values()
+        var acc: Dict<text, [i64]> = {}
+        var rejected: Dict<text, bool> = {}
+        var order: [text] = []
+        var fi = 0
+        while fi < fn_values.len():
+            val fn_opt: HirFunction? = fn_values[fi]
+            fi = fi + 1
+            if val fn_def = fn_opt:
+                val link_name = self.provider_callable_symbol_name(fn_def.symbol, fn_def.name)
+                if not self.fresh_wrapped_returns.has(link_name) or rejected.has(link_name):
+                    continue
+                val idxs = self.rsf_def_wrapped_inner_indices_v1(fn_def, self.fresh_wrapped_enum[link_name], self.fresh_wrapped_returns[link_name])
+                val merged = if acc.has(link_name): rsf_intersect_indices_v1(acc[link_name], idxs) else: idxs
+                if merged.len() == 0:
+                    rejected[link_name] = true
+                else:
+                    if not acc.has(link_name):
+                        order.push(link_name)
+                    acc[link_name] = merged
+        for link_name in order:
+            if not rejected.has(link_name):
+                self.fresh_wrapped_inner[link_name] = acc[link_name]
+
+    fn rsf_unwrap_chains_all_scalar_v1(body: HirBlock, target_id: i64, root_layout: text) -> bool:
+        """Every `target.unwrap().f1..fn` chain in `body` ends in a primitive scalar (twin of
+        seed `wrapped_mentions_are_scalar_reads`)."""
+        var work: [HirNode] = hir_children_of_block(body)
+        var index = 0
+        while index < work.len():
+            val node: HirNode = work[index]
+            index = index + 1
+            var descend = true
+            match node:
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.Field(_, _, _):
+                            if rsf_unwrap_field_chain_v1(expr, target_id):
+                                if not self.rsf_field_chain_ends_scalar_v1(expr, root_layout):
+                                    return false
+                                descend = false
+                        case _: ()
+                case _: ()
+            if descend:
+                for child in hir_children_of(node):
+                    work = work.push(child)
+        true
+
     fn rsf_let_type_wrapped_ok_v1(ht: HirType, layout: text) -> bool:
         """Case (b) annotation check for a wrapped local: Infer, or the same wrapper over `layout`."""
         match ht.kind:
@@ -1316,6 +1391,8 @@ impl MirLowering:
                                     if wtotal == 1 + wlater:
                                         self.returned_struct_release_syms[sid] = true
                                         self.returned_struct_wrapped_syms[sid] = self.fresh_wrapped_enum[wrapped_link]
+                                        if self.fresh_wrapped_inner.has(wrapped_link) and self.rsf_unwrap_chains_all_scalar_v1(fn_.body, sid, wrapped_layout):
+                                            self.returned_struct_inner_syms[sid] = self.fresh_wrapped_inner[wrapped_link]
                 # Queue nested statement-list blocks (not lambdas) so Let bindings inside
                 # if/while/for/block statements are also inspected.
                 var stmt_work: [HirNode] = hir_children_of(HirNode.Stmt(stmt))
@@ -1461,7 +1538,7 @@ impl MirLowering:
         b.switch_to_block(join_block)
         self.builder = b
 
-    me emit_wrapped_release_v1(wrapped: LocalId, enum_name: text):
+    me emit_wrapped_release_v1(wrapped: LocalId, enum_name: text, inner_fields: [i64]):
         """Release a dropped fresh Result/Option (twin of seed `emit_wrapped_release`): read the payload
         word and variant, release the box through the fail-closed `rt_enum_release_fresh`, then free the
         payload's outer block only for the payload-carrying variant (`Ok` / `Some`, discriminant 0).
@@ -1486,7 +1563,7 @@ impl MirLowering:
         b.terminate_if(mir_operand_copy(has_payload), free_block, join_block)
         b.switch_to_block(free_block)
         self.builder = b
-        self.emit_guarded_struct_free_v1(payload)
+        self.emit_guarded_struct_free_with_inner_v1(payload, inner_fields)
         b = self.builder
         b.terminate_goto(join_block)
         b.switch_to_block(join_block)
@@ -1497,7 +1574,7 @@ impl MirLowering:
             if self.is_plain_fresh_struct_call_v1(expr, result_local):
                 val wrapped_link = self.rsf_expr_wrapped_call_link_v1(expr)
                 if wrapped_link != "":
-                    self.emit_wrapped_release_v1(result_local, self.fresh_wrapped_enum[wrapped_link])
+                    self.emit_wrapped_release_v1(result_local, self.fresh_wrapped_enum[wrapped_link], self.fresh_wrapped_inner.get(wrapped_link) ?? [])
                     return
                 val inner_fields: [i64] = self.fresh_inner_fields.get(self.rsf_expr_fresh_call_link_v1(expr)) ?? []
                 self.emit_guarded_struct_free_with_inner_v1(result_local, inner_fields)
@@ -1509,7 +1586,7 @@ impl MirLowering:
                 if rv.id >= 0 and self.is_plain_fresh_struct_call_v1(block.value, rv):
                     val wrapped_link = self.rsf_expr_wrapped_call_link_v1(block.value)
                     if wrapped_link != "":
-                        self.emit_wrapped_release_v1(rv, self.fresh_wrapped_enum[wrapped_link])
+                        self.emit_wrapped_release_v1(rv, self.fresh_wrapped_enum[wrapped_link], self.fresh_wrapped_inner.get(wrapped_link) ?? [])
                         return
                     val inner_fields: [i64] = self.fresh_inner_fields.get(self.rsf_expr_fresh_call_link_v1(block.value)) ?? []
                     self.emit_guarded_struct_free_with_inner_v1(rv, inner_fields)
@@ -1529,7 +1606,7 @@ impl MirLowering:
                 if self.returned_struct_bound_locals.has(sid):
                     val lid = self.returned_struct_bound_locals[sid]
                     if self.returned_struct_wrapped_syms.has(sid):
-                        self.emit_wrapped_release_v1(LocalId(id: lid), self.returned_struct_wrapped_syms[sid])
+                        self.emit_wrapped_release_v1(LocalId(id: lid), self.returned_struct_wrapped_syms[sid], self.returned_struct_inner_syms.get(sid) ?? [])
                     else:
                         val inner_fields: [i64] = self.returned_struct_inner_syms.get(sid) ?? []
                         self.emit_guarded_struct_free_with_inner_v1(LocalId(id: lid), inner_fields)
@@ -1561,7 +1638,7 @@ impl MirLowering:
                 if self.returned_struct_bound_locals.has(sid):
                     val lid = self.returned_struct_bound_locals[sid]
                     if self.returned_struct_wrapped_syms.has(sid):
-                        self.emit_wrapped_release_v1(LocalId(id: lid), self.returned_struct_wrapped_syms[sid])
+                        self.emit_wrapped_release_v1(LocalId(id: lid), self.returned_struct_wrapped_syms[sid], self.returned_struct_inner_syms.get(sid) ?? [])
                     else:
                         val inner_fields: [i64] = self.returned_struct_inner_syms.get(sid) ?? []
                         self.emit_guarded_struct_free_with_inner_v1(LocalId(id: lid), inner_fields)
