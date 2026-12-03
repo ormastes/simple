@@ -225,8 +225,8 @@ names are defined in more than one module.
     `defining_module` = `lib.nogc_sync_mut.xm.real`, which equals the
     normalized path name.
   - The answer is cached in the calling module's
-    `InterpModuleIndex.scope_owner`. The Dict is shared by reference, so a
-    repeat call is one lookup with no allocation.
+    `InterpModuleIndex.scope_owner` / `scope_unbound`. These Dicts are
+    shared by reference, so a repeat call costs what a `fn_owner` hit costs.
   - The global first-provider `fn_owner` is now only the fallback for names
     that the caller's scope does not bind.
 - **Red → green** (`interpreter_backend_cross_module_spec`, seed

@@ -281,7 +281,8 @@ pub fn interp_build_module_index(m: HirModule) -> InterpModuleIndex:
         val s: HirStruct = s_
         if not struct_by_name.has(s.name):
             struct_by_name[s.name] = s
-    var scope_owner_map: Dict<text, text> = {}
+    var scope_owner_map: ModuleByNameMap = {}
+    var scope_unbound_map: Dict<text, bool> = {}
     var class_by_name: ClassByNameMap = {}
     for c_ in m.classes.values():
         val c: HirClass = c_
@@ -295,6 +296,7 @@ pub fn interp_build_module_index(m: HirModule) -> InterpModuleIndex:
         struct_by_name: struct_by_name,
         class_by_name: class_by_name,
         scope_owner: scope_owner_map,
+        scope_unbound: scope_unbound_map,
         ready: true
     )
 
@@ -310,9 +312,13 @@ fn interp_scope_binding_owner(m: HirModule, name: text) -> text:
         return sym.defining_module ?? ""
     ""
 
-fn interp_cache_scope_owner(cache: Dict<text, text>, name: text, owner: text):
+fn interp_cache_scope_owner(cache: ModuleByNameMap, name: text, owner: HirModule):
     """Record `owner` in a module's shared `scope_owner` Dict."""
     cache[name] = owner
+
+fn interp_cache_scope_unbound(cache: Dict<text, bool>, name: text):
+    """Record that a module's scope gives `name` no owner."""
+    cache[name] = true
 
 impl InterpreterBackendImpl:
     fn resolve_function_by_name(name: text, ctx: EvalContext) -> HirFunction?:
@@ -366,19 +372,17 @@ impl InterpreterBackendImpl:
         module's own scope binds it. Import registration records the
         declaring module as the bound symbol's `defining_module` for explicit
         and glob imports and through `pub use` / `export use` re-exports.
-        Cached in the calling module's `scope_owner` Dict: one lookup per
-        repeat call, no allocation."""
-        # Read and write through `ctx.scope_owner` itself. On the Rust seed a
-        # typed rebind `val c: Dict<text, text> = ctx.scope_owner` does not
-        # alias the field: writes through it were lost and every call
-        # re-walked (measured 200 walks for 200 calls; 1 walk this way).
+        Cached in the calling module's `scope_owner` / `scope_unbound` Dicts:
+        a repeat call costs one has + one index, like a `fn_owner` hit."""
+        # Read and write through the `ctx` fields themselves. On the Rust seed
+        # a typed rebind `val c: Dict<..> = ctx.scope_owner` does not alias
+        # the field: writes through it were lost and every call re-walked
+        # (measured 200 walks for 200 calls; 1 walk this way).
         if ctx.scope_owner.has(name):
-            val cached: text = ctx.scope_owner[name]
-            if cached == "":
-                return None
-            val cached_mod: HirModule = ctx.env.modules_by_name[cached]
+            val cached_mod: HirModule = ctx.scope_owner[name]
             return Some(cached_mod)
-        var owner_name = ""
+        if ctx.scope_unbound.has(name):
+            return None
         val bound_raw = interp_scope_binding_owner(ctx.module, name)
         if bound_raw != "":
             # `defining_module` is the module name; `HirModule.name` is often
@@ -387,12 +391,10 @@ impl InterpreterBackendImpl:
             if bound_to != hir_symbol_owner_module(ctx.module.name) and ctx.env.modules_by_name.has(bound_to):
                 val bound_mod: HirModule = ctx.env.modules_by_name[bound_to]
                 if self.ensure_module_index(bound_mod, ctx).fn_by_name.has(name):
-                    owner_name = bound_to
-        interp_cache_scope_owner(ctx.scope_owner, name, owner_name)
-        if owner_name == "":
-            return None
-        val found: HirModule = ctx.env.modules_by_name[owner_name]
-        Some(found)
+                    interp_cache_scope_owner(ctx.scope_owner, name, bound_mod)
+                    return Some(bound_mod)
+        interp_cache_scope_unbound(ctx.scope_unbound, name)
+        None
 
     fn module_context(owner: HirModule, ctx: EvalContext) -> EvalContext:
         """Context that evaluates in `owner`, reusing pre-indexed module tables in O(1)."""
@@ -411,6 +413,7 @@ impl InterpreterBackendImpl:
             struct_by_name: oidx.struct_by_name,
             class_by_name: oidx.class_by_name,
             scope_owner: oidx.scope_owner,
+            scope_unbound: oidx.scope_unbound,
             has_struct_index: true,
             module_indexes: ctx.module_indexes,
             provider_method_by_key: ctx.provider_method_by_key,

@@ -85,9 +85,10 @@ needed.
 - **Externs are included.** An `extern fn` is in its module's `functions`
   (`is_extern`), so an imported extern resolves the same way.
 - **The answer is cached** in the calling module's
-  `InterpModuleIndex.scope_owner`. That Dict is shared by reference with
-  every EvalContext for the module, so a repeat call costs one lookup and no
-  allocation.
+  `InterpModuleIndex.scope_owner` (name to `HirModule`) and `scope_unbound`.
+  These Dicts are shared by reference with every EvalContext for the module,
+  so a repeat call costs one `has` plus one index, the same as a `fn_owner`
+  hit.
 - **Trap: write through the field.** On the Rust seed, a typed rebind
   `val c: Dict<text, text> = ctx.scope_owner` does not alias the field, so
   writes through `c` are lost. The first version did this: 200 calls made
