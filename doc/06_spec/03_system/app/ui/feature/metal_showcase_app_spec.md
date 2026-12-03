@@ -54,9 +54,9 @@ metal_gui_web_showcase -> gui_renderer
 
 #### 1. executes JS and SimpleScript DOM mutations and rasterizes Web mode with honest backend provenance
 
-1. Build HTML containing `<script>` (JS DOM mutation) and `<script type="text/simple">` (`set_text #ss-pill`).
-2. Call `web_multi_script_run_and_render_html` and `simple_web_layout_render_html_readback_engine2d_result` using the backend resolved by `simple_web_engine2d_resolved_backend_name_with_reason(640, 420, "metal")`.
-   - Expected: `ms.ok == true`, `ms.js_scripts_run == 1`, `ms.simple_scripts_run == 1`, and `ms.render_html` contains `"JS ON (pure_simple)"` and `"SimpleScript + JS OK"`.
+1. Build HTML containing `<style>`, `<script>` (JS DOM mutation), and `<script type="text/simple">` (`set_text #ss-pill`, `set_text #fw-body`).
+2. Verify `be_dom_find_by_id(parsed_dom, "ss-pill")` returns `"span"` and `be_dom_query_selector(parsed_dom, "#fw-body")` returns `"div"`, then call `web_multi_script_run_and_render_html` and `simple_web_layout_render_html_readback_engine2d_result` using the backend resolved by `simple_web_engine2d_resolved_backend_name_with_reason(640, 420, "metal")`.
+   - Expected: `ms.ok == true`, `ms.js_scripts_run == 1`, `ms.simple_scripts_run == 1`, `<style>html,body{margin:0;` remains intact, and `ms.render_html` updates `#js-pill`, `#ss-pill`, and `#fw-body` cleanly.
    - Expected: pixel count is `268800`, non-background pixel count and checksum are greater than `0`.
    - Expected: on macOS with Metal initialized, `resolved_backend == "metal"`, `readback.source == "device_readback"`, and `readback.device_identity > 0`.
 
