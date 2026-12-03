@@ -1,0 +1,117 @@
+# The two-canvas page (two_canvas_probe.html) on the session render paths and
+# the SIMPLE_WEB_GPU_PAINT route. Split from two_canvas_render_chrome_spec.spl
+# so each file stays small (both timed out once under host load 154).
+# Design: doc/05_design/ui/web/page_canvas_image_channel.md.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, env_get, env_set}
+use std.gc_async_mut.gpu.browser_engine.script.page_canvas_replay.{page_canvas_resources}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale_with_images,
+    web_draw_ir_gpu_route_policy_reset, web_draw_ir_gpu_route_policy_consult_count,
+    web_draw_ir_gpu_route_last_evidence
+}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_ui_access.*
+use std.gc_async_mut.gpu.browser_engine.script.page_canvas_bridge.{
+    page_canvas_run_scripts, simple_web_page_canvas_render_pixels_at_device_scale
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_script_renderer.{
+    simple_web_render_html_with_scripts_to_rgba_pixels
+}
+
+val PAGE: text = "test/01_unit/browser/script/canvas_chrome/two_canvas_probe.html"
+val CSS_W: i32 = 210
+val CSS_H: i32 = 100
+var _cpu4: [u32] = []
+
+fn cpu4() -> [u32]:
+    if _cpu4.len() == 0:
+        _cpu4 = simple_web_page_canvas_render_pixels_at_device_scale(file_read(PAGE), CSS_W, CSS_H, 4, "cpu_simd")
+    _cpu4
+
+fn chan(p: u32, shift: i32) -> i32:
+    ((p >> shift) & 0xFFu32) as i32
+
+fn absd(a: i32, b: i32) -> i32:
+    if a > b: a - b else: b - a
+
+# Device px inside a css box (x0,y0)-(x1,y1) that are not white.
+fn inked(px: [u32], k: i32, x0: i32, y0: i32, x1: i32, y1: i32) -> i32:
+    val w = CSS_W * k
+    var n = 0
+    var y = y0 * k
+    while y < y1 * k:
+        var x = x0 * k
+        while x < x1 * k:
+            if (px[y * w + x] & 0xFFFFFFu32) != 0xFFFFFFu32:
+                n = n + 1
+            x = x + 1
+        y = y + 1
+    n
+
+fn px_off(a: [u32], b: [u32], tol: i32) -> i32:
+    var n = 0
+    var i = 0
+    while i < a.len():
+        val p = a[i]
+        val q = b[i]
+        if absd(chan(p, 16), chan(q, 16)) > tol or absd(chan(p, 8), chan(q, 8)) > tol or absd(chan(p, 0), chan(q, 0)) > tol:
+            n = n + 1
+        i = i + 1
+    n
+
+# RGBA bytes (session renderer) -> ARGB words.
+fn rgba_to_argb(b: [u8]) -> [u32]:
+    var out: [u32] = []
+    var i = 0
+    while i + 3 < b.len():
+        out.push(((b[i + 3] as u32) << 24) | ((b[i] as u32) << 16) | ((b[i + 1] as u32) << 8) | (b[i + 2] as u32))
+        i = i + 4
+    out
+
+describe "two page <canvas> elements on the session and GPU-paint routes":
+    it "the session renders paint the canvases (script renderer, BrowserSession.render)":
+        val px = rgba_to_argb(simple_web_render_html_with_scripts_to_rgba_pixels(file_read(PAGE), CSS_W as i64, CSS_H as i64))
+        expect(px.len()).to_equal(CSS_W * CSS_H)
+        expect(inked(px, 1, 8, 8, 128, 78)).to_equal(120 * 70)
+        expect(inked(px, 1, 140, 4, 200, 38)).to_be_greater_than(52 * 30 - 1)
+        var session = BrowserSession.new()
+        val _ = session.open_html("about:document", file_read(PAGE))
+        val r = session.render(CSS_W, CSS_H)
+        expect(r.pixel_data.len()).to_equal(CSS_W * CSS_H)
+        expect(inked(r.pixel_data, 1, 8, 8, 128, 78)).to_equal(120 * 70)
+        expect(inked(r.pixel_data, 1, 140, 4, 200, 38)).to_be_greater_than(52 * 30 - 1)
+
+    # Last: it sets SIMPLE_WEB_GPU_PAINT and restores the prior value.
+    # Measured 2026-12-03: frame 2 starts a fresh route state (samples 1,1,2,3
+    # over 4 frames) with or without images on this branch (images [] gives the
+    # base key); not checked on base. 4 frames reach 3 samples.
+    it "SIMPLE_WEB_GPU_PAINT route: 4 frames reach 3 samples, gpu leg pixel-exact with the canvas images":
+        val html = file_read(PAGE)
+        val images = page_canvas_resources(page_canvas_run_scripts(html).canvases, 4)
+        expect(images.len()).to_equal(2)
+        # Oracle first: it renders too, and must not count as a route consult.
+        val oracle = cpu4()
+        expect(oracle.len()).to_equal(CSS_W * CSS_H * 16)
+        val prior = env_get("SIMPLE_WEB_GPU_PAINT")
+        val _ = env_set("SIMPLE_WEB_GPU_PAINT", "1")
+        web_draw_ir_gpu_route_policy_reset()
+        var frame = 0
+        var off = 0
+        while frame < 4:
+            val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale_with_images(html, CSS_W, CSS_H, 4, "vulkan", images)
+            off = off + (if px.len() == oracle.len(): px_off(px, oracle, 0) else: 1000000)
+            frame = frame + 1
+        val ev = web_draw_ir_gpu_route_last_evidence()
+        val consults = web_draw_ir_gpu_route_policy_consult_count()
+        val _r = env_set("SIMPLE_WEB_GPU_PAINT", prior)
+        print "two_canvas_gpu_route consults={consults} samples={ev.sample_count} match={ev.pixels_match} gpu_proven={ev.gpu_device_proven} complete={ev.commands_complete} off={off}"
+        expect(consults).to_equal(4)
+        expect(ev.sample_count).to_equal(3)
+        expect(ev.pixels_match).to_equal(true)
+        expect(ev.gpu_device_proven).to_equal(true)
+        expect(ev.commands_complete).to_equal(true)
+        expect(off).to_equal(0)

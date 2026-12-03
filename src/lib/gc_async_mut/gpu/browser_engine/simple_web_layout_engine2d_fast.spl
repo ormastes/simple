@@ -1030,13 +1030,14 @@ pub fn web_draw_ir_route_stage_line() -> text:
     " cached_reuses=" + _web_draw_ir_route_cached_reuses.to_text()
 
 fn _web_draw_ir_upload_route(
-    composition: DrawIrComposition, width: i32, height: i32, backend_name: text
+    composition: DrawIrComposition, width: i32, height: i32, backend_name: text,
+    images: [SimpleOsHostGpuImageResource]
 ) -> _WebDrawIrTimedRoute:
     val start_us = _fast_clock.now_micros()
     _web_draw_ir_route_canonical_submissions = (
         _web_draw_ir_route_canonical_submissions + 1)
     val oracle = _simple_web_layout_render_draw_ir_composition(
-        composition, width, height, "software", [])
+        composition, width, height, "software", images)
     val oracle_end_us = _fast_clock.now_micros()
     val readback = present_layout_pixels_with_engine2d_readback(
         oracle.pixels, width, height, backend_name, 0u32)
@@ -1060,12 +1061,13 @@ fn _web_draw_ir_upload_route(
 # is still a canonical route submission and still reports the oracle's skipped
 # command count, so both remain observable exactly as before.
 fn _web_draw_ir_oracle_route(
-    composition: DrawIrComposition, width: i32, height: i32
+    composition: DrawIrComposition, width: i32, height: i32,
+    images: [SimpleOsHostGpuImageResource]
 ) -> _WebDrawIrTimedRoute:
     _web_draw_ir_route_canonical_submissions = _web_draw_ir_route_canonical_submissions + 1
     val oracle_start_us = _fast_clock.now_micros()
     val oracle = _simple_web_layout_render_draw_ir_composition(
-        composition, width, height, "software", [])
+        composition, width, height, "software", images)
     if _web_route_stages_enabled():
         _web_route_stage_oracle_us = _web_route_stage_oracle_us + (_fast_clock.now_micros() - oracle_start_us)
         _web_route_stage_oracle_n = _web_route_stage_oracle_n + 1
@@ -1099,13 +1101,13 @@ pub fn web_draw_ir_readback_absence(readback: Engine2DReadback) -> text:
 
 fn _web_draw_ir_gpu_route(
     composition: DrawIrComposition, width: i32, height: i32,
-    backend_name: text
+    backend_name: text, images: [SimpleOsHostGpuImageResource]
 ) -> _WebDrawIrTimedRoute:
     val start_us = _fast_clock.now_micros()
     _web_draw_ir_route_canonical_submissions = (
         _web_draw_ir_route_canonical_submissions + 1)
     val render = _simple_web_layout_render_draw_ir_composition(
-        composition, width, height, backend_name, [])
+        composition, width, height, backend_name, images)
     _web_draw_ir_last_comparison_receipt = (
         "backend=" + render.selected_backend +
         ";source=" + render.readback_source +
@@ -1175,11 +1177,20 @@ pub fn web_draw_ir_route_device_authorized(
     """Pure contract seam for the steady-frame GPU authorization test."""
     pixels_match and gpu_device_proven and commands_complete
 
+# Image pixels are not in the composition, so a frame with images keys its
+# route state on their uri + pixel checksum too: a redrawn <canvas> under the
+# same uri must not reuse the validated frame. No images: the key is unchanged.
+fn _web_draw_ir_images_key(images: [SimpleOsHostGpuImageResource]) -> text:
+    var out = ""
+    for img in images:
+        out = out + "|img=" + _web_draw_ir_key_text(img.image_uri) + ":" + img.pixel_checksum.to_text()
+    out
+
 fn _web_draw_ir_choose_route(
     composition: DrawIrComposition, width: i32, height: i32,
-    backend_name: text
+    backend_name: text, images: [SimpleOsHostGpuImageResource]
 ) -> [u32]:
-    val key = _web_draw_ir_key(composition, width, height, backend_name)
+    val key = _web_draw_ir_key(composition, width, height, backend_name) + _web_draw_ir_images_key(images)
     var state = _web_draw_ir_state(key, backend_name, composition.generation)
     val exact_pixel_count = width.to_i64() * height.to_i64()
     _web_draw_ir_route_consults = _web_draw_ir_route_consults + 1
@@ -1200,7 +1211,7 @@ fn _web_draw_ir_choose_route(
                 _web_draw_ir_last_evidence = _web_draw_ir_copy_evidence(state.evidence)
                 return state.validated_pixels
             val gpu = _web_draw_ir_gpu_route(
-                composition, width, height, backend_name)
+                composition, width, height, backend_name, images)
             val gpu_proven = _web_draw_ir_proven(
                 gpu.readback, exact_pixel_count, state.device_identity)
             # Two distinct steady cases, and neither renders a software oracle.
@@ -1265,7 +1276,7 @@ fn _web_draw_ir_choose_route(
             if gpu.skipped_command_count != 0:
                 return []
             val fallback = _web_draw_ir_upload_route(
-                composition, width, height, backend_name)
+                composition, width, height, backend_name, images)
             if fallback.skipped_command_count != 0:
                 return []
             return fallback.oracle_pixels
@@ -1289,7 +1300,7 @@ fn _web_draw_ir_choose_route(
         # no longer lands here — that diverted a proven, pixel-exact device
         # onto the software raster for every steady frame. The margin verdict
         # is published in `state.evidence.should_offload` as evidence only.
-        val oracle = _web_draw_ir_oracle_route(composition, width, height)
+        val oracle = _web_draw_ir_oracle_route(composition, width, height, images)
         if oracle.skipped_command_count != 0:
             return []
         _web_draw_ir_last_evidence = _web_draw_ir_copy_evidence(state.evidence)
@@ -1303,13 +1314,13 @@ fn _web_draw_ir_choose_route(
         readback: engine2d_readback([], "not_requested"),
         oracle_pixels: [], elapsed_us: 0, skipped_command_count: 0)
     if sample % 2 == 0:
-        upload = _web_draw_ir_upload_route(composition, width, height, backend_name)
+        upload = _web_draw_ir_upload_route(composition, width, height, backend_name, images)
         gpu = _web_draw_ir_gpu_route(
-            composition, width, height, backend_name)
+            composition, width, height, backend_name, images)
     else:
         gpu = _web_draw_ir_gpu_route(
-            composition, width, height, backend_name)
-        upload = _web_draw_ir_upload_route(composition, width, height, backend_name)
+            composition, width, height, backend_name, images)
+        upload = _web_draw_ir_upload_route(composition, width, height, backend_name, images)
 
     state.upload_samples.push(upload.elapsed_us)
     state.gpu_samples.push(gpu.elapsed_us)
@@ -1399,7 +1410,7 @@ pub fn web_draw_ir_gpu_route_sample(
     backend_name: text
 ) -> [u32]:
     _web_draw_ir_choose_route(
-        composition, width, height, backend_name.trim().lower())
+        composition, width, height, backend_name.trim().lower(), [])
 
 # Render `html` to a flat ARGB [u32] framebuffer through the layout Draw IR on an
 # Engine2D in native-only fast mode. On Metal this is GPU-rendered with a
@@ -1431,7 +1442,7 @@ fn _simple_web_layout_execute_pixels_from_result(
         web_gpu_paint_backend_verdict(backend_name) == "gpu-paint-candidate"
     ):
         return _web_draw_ir_choose_route(
-            layout_result.composition, width, height, backend_name)
+            layout_result.composition, width, height, backend_name, [])
     val prior = _web_font_frame_evidence_dropped
     _web_font_frame_evidence_dropped = true
     val execution = _simple_web_layout_execute_draw_ir_composition(
@@ -1490,6 +1501,17 @@ pub fn simple_web_layout_render_html_pixels_engine2d_at_scroll(
 pub fn simple_web_layout_render_html_pixels_engine2d_at_device_scale(
     html: text, css_width: i32, css_height: i32, device_scale: i32, backend_name: text
 ) -> [u32]:
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale_with_images(
+        html, css_width, css_height, device_scale, backend_name, [])
+
+# Same, with image resources (each sized at device px, e.g. a page <canvas>
+# bitmap from page_canvas_replay.spl). The SIMPLE_WEB_GPU_PAINT route gets them too.
+# reason: mirrors simple_web_layout_render_html_pixels_engine2d_at_device_scale (html, css size, scale, backend)
+# @allow(primitive_api)
+pub fn simple_web_layout_render_html_pixels_engine2d_at_device_scale_with_images(
+    html: text, css_width: i32, css_height: i32, device_scale: i32, backend_name: text,
+    images: [SimpleOsHostGpuImageResource]
+) -> [u32]:
     if css_width <= 0 or css_height <= 0 or device_scale < 1:
         return []
     val _phase_on = (env_get("SIMPLE_WEB_PHASE_TRACE") ?? "") == "1"
@@ -1497,7 +1519,7 @@ pub fn simple_web_layout_render_html_pixels_engine2d_at_device_scale(
     # paint so nothing after this call, and no 1x render, runs at k.
     layout_device_scale_set(device_scale)
     val layout_result = _simple_web_layout_draw_ir_cached(
-        html, css_width, css_height, -1, [], [], true)
+        html, css_width, css_height, -1, [], images, true)
     layout_device_scale_set(1)
     if _phase_on:
         print "[web-phase] phase=document elapsed_ms={web_document_pipeline_ms()} cache_hit={web_document_cache_hit()}"
@@ -1512,11 +1534,11 @@ pub fn simple_web_layout_render_html_pixels_engine2d_at_device_scale(
         web_gpu_paint_enabled() and
         web_gpu_paint_backend_verdict(backend_name) == "gpu-paint-candidate"
     ):
-        return _web_draw_ir_choose_route(composition, width, height, backend_name)
+        return _web_draw_ir_choose_route(composition, width, height, backend_name, images)
     val _phase_paint_start_us = _fast_clock.now_micros()
     val execution = _simple_web_layout_execute_draw_ir_composition(
         composition, layout_result.material_witness,
-        width, height, backend_name, [])
+        width, height, backend_name, images)
     if _phase_on:
         print "[web-phase] phase=paint elapsed_ms={(_fast_clock.now_micros() - _phase_paint_start_us) / 1000}"
     if execution.render.skipped_command_count != 0:
@@ -1623,7 +1645,7 @@ pub fn simple_web_layout_render_html_presentable_engine2d(html: text, width: i32
         web_gpu_paint_backend_verdict(backend_name) == "gpu-paint-candidate"
     ):
         return SimpleWebLayoutEngine2DPresentableFrame(
-            pixels: _web_draw_ir_choose_route(layout_result.composition, width, height, backend_name),
+            pixels: _web_draw_ir_choose_route(layout_result.composition, width, height, backend_name, []),
             skipped_command_count: 0, occluded_command_count: 0, skip_reason: "")
     val execution = _simple_web_layout_execute_draw_ir_composition(
         layout_result.composition, layout_result.material_witness,
@@ -1831,7 +1853,7 @@ pub fn engine2d_fast_metal_available() -> bool:
     val probe = Engine2D.probe_backend(1, 1, "metal")
     probe.status == BackendStatus.Initialized
 
-export simple_web_layout_render_html_pixels_engine2d, simple_web_layout_render_html_pixels_engine2d_at_scroll, simple_web_layout_render_html_pixels_engine2d_at_device_scale
+export simple_web_layout_render_html_pixels_engine2d, simple_web_layout_render_html_pixels_engine2d_at_scroll, simple_web_layout_render_html_pixels_engine2d_at_device_scale, simple_web_layout_render_html_pixels_engine2d_at_device_scale_with_images
 export simple_web_layout_render_html_pixels_engine2d_with_images, simple_web_layout_render_html_pixels_engine2d_at_time, simple_web_layout_render_html_pixels_engine2d_at_time_with_images
 export simple_web_layout_render_html_pixels_engine2d_at_time_with_animations, simple_web_layout_render_html_pixels_engine2d_at_time_with_animations_with_images
 export web_draw_ir_engine_cache_reuse_count

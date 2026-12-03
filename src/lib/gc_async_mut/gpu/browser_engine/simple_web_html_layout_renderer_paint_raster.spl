@@ -1338,11 +1338,33 @@ fn _raster_image_for(uri: text) -> i32:
         k = k + 1
     -1
 
-# <img> pixels at the Draw IR geometry (content box, object-fit/position,
+# A page <canvas> drawn by script reaches the frame as an image resource
+# named by its ordinal among <canvas> nodes in document order (the order the
+# session's __simple_canvas_snapshot walks). No resource => no command, so a
+# canvas without a 2d context stays transparent.
+# See doc/05_design/ui/web/page_canvas_image_channel.md.
+# reason: the ordinal is a plain document-order index shared with the session snapshot
+# @allow(primitive_api)
+pub fn page_canvas_image_uri(ordinal: i32) -> text:
+    "simple-canvas:{ordinal}"
+
+# Index of node i among the <canvas> nodes before it (document order).
+# reason: i is the node index every paint helper here takes alongside nodes
+# @allow(primitive_api)
+pub fn html_canvas_ordinal(nodes: [HNode], i: i32) -> i32:
+    var count = 0
+    var j = 0
+    # cpu-lane-loop-ok: counts the <canvas> nodes before one painted canvas; bound is the node index, once per canvas and only when image resources were supplied
+    while j < i:
+        if nodes[j].tag == "canvas":
+            count = count + 1
+        j = j + 1
+    count
+
+# <img> (or page <canvas>) pixels at the Draw IR geometry (content box, object-fit/position,
 # content-box clip). ponytail: nearest-neighbour sampling - exact only for
 # uniform images; Chrome resamples with a filter for non-uniform ones.
-fn _fb_paint_img_clip(mut out: [u32], fbw: i32, fbh: i32, nd: HNode, st: Style, x: i32, y: i32, w: i32, h: i32, clip: ClipRect) -> [u32]:
-    val uri = attr_value(nd.attrs_raw, "src").trim()
+fn _fb_paint_img_clip(mut out: [u32], fbw: i32, fbh: i32, uri: text, st: Style, x: i32, y: i32, w: i32, h: i32, clip: ClipRect) -> [u32]:
     val idx = _raster_image_for(uri)
     if idx < 0:
         return out
@@ -1678,8 +1700,9 @@ fn _raster_paint_node_box_and_img(
                 out = _paint_node_border(out, fbw, fbh, x, y, w, h, nd, st, clip)
             if paint_outline:
                 out = _fb_outline_clip_in_place(out, fbw, fbh, x, y, w, h, st.outline_w, st.outline_offset_px, st.outline_color, clip)
-        if non_widget_mode and nd.tag == "img" and not nd.has_widget_image_class and _raster_images.len() > 0:
-            out = _fb_paint_img_clip(out, fbw, fbh, nd, st, x, y, w, h, paint_clip_at(clip_cache, i))
+        if non_widget_mode and (nd.tag == "img" or nd.tag == "canvas") and not nd.has_widget_image_class and _raster_images.len() > 0:
+            val uri = if nd.tag == "canvas": page_canvas_image_uri(html_canvas_ordinal(nodes, i)) else: attr_value(nd.attrs_raw, "src").trim()
+            out = _fb_paint_img_clip(out, fbw, fbh, uri, st, x, y, w, h, paint_clip_at(clip_cache, i))
     if non_widget_mode and visible_node and nd.has_widget_panel_class and y < fbh:
         val panel_h = h
         if st.bg == 0u32 and st.background_gradient_from == 0u32:
