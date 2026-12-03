@@ -192,23 +192,35 @@ describe "Transactional backing switch, pins, snapshots, and budget guards (PTR-
         val calls0 = s.user_setter_calls
 
         val oom_res = s.switch_backing_v2(AttrPlacementV1.HashPointer, true, false, false)
-        expect(oom_res.is_err()).to_equal(true)
+        expect(oom_res.unwrap_err()).to_equal("oom-during-stage")
         expect(s.placement_token()).to_equal("array_ptr")
         expect(s.representation_epoch).to_equal(epoch0)
         expect(s.semantic_revision).to_equal(rev0)
         expect(s.user_setter_calls).to_equal(calls0)
 
         val cancel_res = s.switch_backing_v2(AttrPlacementV1.HashPointer, false, true, false)
-        expect(cancel_res.is_err()).to_equal(true)
+        expect(cancel_res.unwrap_err()).to_equal("cancelled-before-publish")
         expect(s.placement_token()).to_equal("array_ptr")
         expect(s.representation_epoch).to_equal(epoch0)
 
         val corrupt_res = s.switch_backing_v2(AttrPlacementV1.HashPointer, false, false, true)
-        expect(corrupt_res.is_err()).to_equal(true)
+        expect(corrupt_res.unwrap_err()).to_equal("corrupt-staged-candidate")
         expect(s.placement_token()).to_equal("array_ptr")
         expect(s.representation_epoch).to_equal(epoch0)
         expect(s.get_handle(h1).unwrap()).to_equal(100)
         expect(s.get_handle(h2).unwrap()).to_equal(200)
+
+        step("Verify inject_corrupt still fails closed when first two entries hold equal values (0 and 0) and on text sentinel")
+        var eq_store = stable_attr_i64_store_v2("eq_corrupt", AttrPlacementV1.ArrayPointer)
+        val _e0 = eq_store.set(0, 0).unwrap()
+        val _e1 = eq_store.set(1, 0).unwrap()
+        expect(eq_store.switch_backing_v2(AttrPlacementV1.HashPointer, false, false, true).unwrap_err()).to_equal("corrupt-staged-candidate")
+        expect(eq_store.representation_epoch).to_equal(1)
+
+        var txt_corrupt = stable_attr_text_store_v2("txt_corrupt", AttrPlacementV1.ArrayPointer)
+        val _tc = txt_corrupt.set(0, "__corrupt__").unwrap()
+        expect(txt_corrupt.switch_backing_v2(AttrPlacementV1.HashPointer, false, false, true).unwrap_err()).to_equal("corrupt-staged-candidate")
+        expect(txt_corrupt.get(0).unwrap()).to_equal("__corrupt__")
 
         step("Verify pure committed switch bumps only representation_epoch, not semantic_revision or user_setter_calls")
         val ok_receipt = s.switch_backing_v2(AttrPlacementV1.HashPointer, false, false, false).unwrap()
@@ -231,7 +243,7 @@ describe "Transactional backing switch, pins, snapshots, and budget guards (PTR-
         val pin = s.acquire_physical_pin()
         expect(s.has_physical_pin()).to_equal(true)
         val blocked = s.switch_backing_v2(AttrPlacementV1.HashPointer, false, false, false)
-        expect(blocked.is_err()).to_equal(true)
+        expect(blocked.unwrap_err()).to_equal("pinned-address-blocks-switch")
         expect(s.release_physical_pin(pin)).to_equal(true)
         expect(s.has_physical_pin()).to_equal(false)
 
@@ -248,7 +260,7 @@ describe "Transactional backing switch, pins, snapshots, and budget guards (PTR-
         step("Hit max_retained_epochs=1 cap with a second lease, then release lease1 to reclaim and proceed")
         val lease2 = s.acquire_snapshot_lease()
         val cap_err = s.switch_backing_v2(AttrPlacementV1.Column, false, false, false)
-        expect(cap_err.is_err()).to_equal(true)
+        expect(cap_err.unwrap_err()).to_equal("retired-retention-cap-exceeded")
         expect(s.representation_epoch).to_equal(2)
 
         expect(s.release_snapshot_lease(lease1.lease_id)).to_equal(true)
@@ -264,44 +276,67 @@ describe "Transactional backing switch, pins, snapshots, and budget guards (PTR-
         expect(s.release_snapshot_lease(lease2.lease_id)).to_equal(true)
         expect(s.retained_snapshot_count()).to_equal(0)
 
-    it "enforces migration budget guards, oscillation cooldowns, physical pins, and stale-commit-epoch":
+    it "enforces migration budget guards, oscillation cooldowns, negative-param fail-closed, physical pins, and stale-commit-epoch":
         # @req PTR-TX-01
-        step("Verify MigrationBudgetGuardV1 rejection reasons directly and through store")
+        step("Verify MigrationBudgetGuardV1 exact rejection reasons and negative parameter fail-closed checks")
         var g = migration_budget_guard_new_v1(5, 3, 2, 2)
-        expect(migration_guard_check_v1(g, 2, 0).is_err()).to_equal(true)
-        expect(migration_guard_check_v1(g, 5, 2).is_err()).to_equal(true)
+        expect(migration_guard_check_v1(g, 2, 0).unwrap_err()).to_equal("insufficient-observation-window")
+        expect(migration_guard_check_v1(g, 5, 2).unwrap_err()).to_equal("retained-epoch-cap-exceeded")
+        expect(migration_guard_check_v1(g, -1, 0).unwrap_err()).to_equal("invalid-observation-param")
+        expect(migration_guard_check_v1(g, 5, -1).unwrap_err()).to_equal("invalid-observation-param")
         expect(migration_guard_check_v1(g, 5, 0).is_ok()).to_equal(true)
 
+        # Clamped negative constructor params & zero max_retained_epochs boundary fail closed.
+        val clamped = migration_budget_guard_new_v1(-5, -3, -2, -1)
+        expect(clamped.min_obs_ops).to_equal(0)
+        expect(clamped.cooldown_ops).to_equal(0)
+        expect(clamped.max_switches).to_equal(0)
+        expect(clamped.max_retained_epochs).to_equal(0)
+        expect(migration_guard_check_v1(clamped, 10, 0).unwrap_err()).to_equal("invalid-budget-guard-param")
+
+        val bad_literal = MigrationBudgetGuardV1(
+            min_obs_ops: -1,
+            cooldown_ops: 0,
+            max_switches: 2,
+            max_retained_epochs: 2,
+            switches_done: 0,
+            ops_since_last_switch: 0
+        )
+        expect(migration_guard_check_v1(bad_literal, 10, 0).unwrap_err()).to_equal("invalid-budget-guard-param")
+
+        val zero_cap = migration_budget_guard_new_v1(0, 0, 2, 0)
+        expect(migration_guard_check_v1(zero_cap, 10, 0).unwrap_err()).to_equal("retained-epoch-cap-exceeded")
+
         g = migration_guard_record_switch_v1(g)
-        expect(migration_guard_check_v1(g, 6, 0).is_err()).to_equal(true)
+        expect(migration_guard_check_v1(g, 6, 0).unwrap_err()).to_equal("cooldown-active")
         g = migration_guard_record_op_v1(g, 3)
         expect(migration_guard_check_v1(g, 9, 0).is_ok()).to_equal(true)
         g = migration_guard_record_switch_v1(g)
         g = migration_guard_record_op_v1(g, 10)
-        expect(migration_guard_check_v1(g, 19, 0).is_err()).to_equal(true)
+        expect(migration_guard_check_v1(g, 19, 0).unwrap_err()).to_equal("max-switches-reached")
 
         step("Verify store refuses rapid oscillation when budget guard is enabled")
         var s = stable_attr_i64_store_v2("osc", AttrPlacementV1.ArrayPointer)
         s.set_budget_guard(migration_budget_guard_new_v1(2, 3, 2, 2))
         val _h0 = s.set(1, 10).unwrap()
-        expect(s.switch_backing_v2(AttrPlacementV1.HashPointer, false, false, false).is_err()).to_equal(true)
+        expect(s.switch_backing_v2(AttrPlacementV1.HashPointer, false, false, false).unwrap_err()).to_equal("insufficient-observation-window")
         val _h1 = s.set(2, 20).unwrap()
         expect(s.switch_backing_v2(AttrPlacementV1.HashPointer, false, false, false).is_ok()).to_equal(true)
         # Immediate oscillation back is blocked by cooldown-active.
-        expect(s.switch_backing_v2(AttrPlacementV1.ArrayPointer, false, false, false).is_err()).to_equal(true)
+        expect(s.switch_backing_v2(AttrPlacementV1.ArrayPointer, false, false, false).unwrap_err()).to_equal("cooldown-active")
 
         step("Verify MigrationCoordinatorV1 physical pins, receipt emission, and stale-commit-epoch")
         val coord = migration_coordinator_new_v1("array_ptr", 10, 555)
         val cpin = migration_acquire_physical_pin_v1(coord)
         expect(migration_has_physical_pin_v1(coord)).to_equal(true)
-        expect(migration_stage_v1(coord, 1, "hash_ptr", 10, 555, false, false).is_err()).to_equal(true)
+        expect(migration_stage_v1(coord, 1, "hash_ptr", 10, 555, false, false).unwrap_err()).to_equal("incompatible-physical-pin-blocks-migration")
         expect(migration_release_physical_pin_v1(coord, cpin)).to_equal(true)
 
         expect(migration_stage_v1(coord, 1, "hash_ptr", 10, 555, false, false).is_ok()).to_equal(true)
         expect(migration_validate_v1(coord).is_ok()).to_equal(true)
         # Simulate root advancing before commit -> must reject with stale-commit-epoch.
         coord.root.epoch = 99
-        expect(migration_commit_v1(coord).is_err()).to_equal(true)
+        expect(migration_commit_v1(coord).unwrap_err()).to_equal("stale-commit-epoch")
         coord.root.epoch = 1
         val receipt = migration_commit_receipt_v1(coord).unwrap()
         expect(receipt.committed).to_equal(true)

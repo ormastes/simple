@@ -44,6 +44,7 @@ struct AttrHandleV2:
     slot_index: i64
     slot_generation: i64
 
+# @allow(primitive_api) Equality predicate over two typed AttrHandleV2 values returns bool directly.
 pub fn attr_handle_equal_v2(a: AttrHandleV2, b: AttrHandleV2) -> bool:
     a.owner_id == b.owner_id and a.owner_incarnation == b.owner_incarnation and a.logical_node == b.logical_node and a.slot_index == b.slot_index and a.slot_generation == b.slot_generation
 
@@ -166,6 +167,7 @@ class StableAttrI64StoreV2:
     obs_ops: i64
     budget_guard: MigrationBudgetGuardV1
 
+# @allow(primitive_api) Explicit owner_id and max_generation bounds mirror GenArena/NodeLifetime numeric IDs for deterministic tests and concrete i64 stores.
 pub fn stable_attr_i64_store_with_owner_v2(
     attr: text,
     owner_id: i64,
@@ -241,19 +243,21 @@ impl StableAttrI64StoreV2:
         self.slab_retired[slot_index]
 
     me set_max_retained_epochs(cap: i64):
-        self.max_retained_epochs = cap
+        val safe_cap = if cap < 0: 0 else: cap
+        self.max_retained_epochs = safe_cap
         self.budget_guard = MigrationBudgetGuardV1(
             min_obs_ops: self.budget_guard.min_obs_ops,
             cooldown_ops: self.budget_guard.cooldown_ops,
             max_switches: self.budget_guard.max_switches,
-            max_retained_epochs: cap,
+            max_retained_epochs: safe_cap,
             switches_done: self.budget_guard.switches_done,
             ops_since_last_switch: self.budget_guard.ops_since_last_switch
         )
 
     me set_budget_guard(guard: MigrationBudgetGuardV1):
+        val safe_cap = if guard.max_retained_epochs < 0: 0 else: guard.max_retained_epochs
         self.budget_guard = guard
-        self.max_retained_epochs = guard.max_retained_epochs
+        self.max_retained_epochs = safe_cap
         self.guard_enabled = true
 
     fn _uses_hash_index() -> bool:
@@ -650,8 +654,19 @@ impl StableAttrI64StoreV2:
         if needs_retain and self.retained_snapshots.len() >= self.max_retained_epochs:
             return Err("retired-retention-cap-exceeded")
         if self.guard_enabled:
+            val guard_for_check = if not needs_retain and self.budget_guard.max_retained_epochs == 0:
+                MigrationBudgetGuardV1(
+                    min_obs_ops: self.budget_guard.min_obs_ops,
+                    cooldown_ops: self.budget_guard.cooldown_ops,
+                    max_switches: self.budget_guard.max_switches,
+                    max_retained_epochs: 1,
+                    switches_done: self.budget_guard.switches_done,
+                    ops_since_last_switch: self.budget_guard.ops_since_last_switch
+                )
+            else:
+                self.budget_guard
             val retained_check = if needs_retain: self.retained_snapshots.len() else: 0
-            match migration_guard_check_v1(self.budget_guard, self.obs_ops, retained_check):
+            match migration_guard_check_v1(guard_for_check, self.obs_ops, retained_check):
                 case Err(reason): return Err(reason)
                 case Ok(_): pass
         if simulate_oom:
@@ -734,19 +749,21 @@ impl StableAttrI64StoreV2:
                 val v1 = staged_vals[1]
                 val s0 = staged_slots[0]
                 val s1 = staged_slots[1]
+                val corrupt_v0 = if v0 == v1: v0 + 1 else: v1
+                val corrupt_v1 = if v0 == v1: v1 else: v0
                 match target_placement:
                     case Embedded:
-                        new_embedded_vals[n0] = v1
-                        new_embedded_vals[n1] = v0
+                        new_embedded_vals[n0] = corrupt_v0
+                        new_embedded_vals[n1] = corrupt_v1
                     case Column:
-                        new_col_vals[n0] = v1
-                        new_col_vals[n1] = v0
+                        new_col_vals[n0] = corrupt_v0
+                        new_col_vals[n1] = corrupt_v1
                     case SparseHash:
-                        new_hash_vals[n0] = v1
-                        new_hash_vals[n1] = v0
+                        new_hash_vals[n0] = corrupt_v0
+                        new_hash_vals[n1] = corrupt_v1
                     case _:
-                        new_slab_vals[s0] = v1
-                        new_slab_vals[s1] = v0
+                        new_slab_vals[s0] = corrupt_v0
+                        new_slab_vals[s1] = corrupt_v1
             elif staged_nodes.len() == 1:
                 val n0 = staged_nodes[0]
                 match target_placement:
@@ -932,6 +949,7 @@ class StableAttrTextStoreV2:
     retired_epochs: [i64]
     max_retained_epochs: i64
 
+# @allow(primitive_api) Explicit owner_id and max_generation bounds mirror GenArena/NodeLifetime numeric IDs for concrete text stores.
 pub fn stable_attr_text_store_with_owner_v2(
     attr: text,
     owner_id: i64,
@@ -1369,11 +1387,12 @@ impl StableAttrTextStoreV2:
             if staged_nodes.len() >= 1:
                 val n0 = staged_nodes[0]
                 val s0 = staged_slots[0]
+                val corrupt_s = staged_vals[0] + "_corrupt"
                 match target_placement:
-                    case Embedded: new_embedded_vals[n0] = "__corrupt__"
-                    case Column: new_col_vals[n0] = "__corrupt__"
-                    case SparseHash: new_hash_vals[n0] = "__corrupt__"
-                    case _: new_slab_vals[s0] = "__corrupt__"
+                    case Embedded: new_embedded_vals[n0] = corrupt_s
+                    case Column: new_col_vals[n0] = corrupt_s
+                    case SparseHash: new_hash_vals[n0] = corrupt_s
+                    case _: new_slab_vals[s0] = corrupt_s
             else:
                 return Err("corrupt-staged-candidate")
 
@@ -1471,6 +1490,7 @@ class StableAttrStoreV2<T>:
     hash_slots: Dict<i64, T?>
     key_to_slot: Dict<i64, i64>
 
+# @allow(primitive_api) Explicit owner_id and max_generation bounds mirror GenArena/NodeLifetime numeric IDs for generic handle-backed stores.
 pub fn stable_attr_store_with_owner_v2<T>(
     attr: text,
     owner_id: i64,
