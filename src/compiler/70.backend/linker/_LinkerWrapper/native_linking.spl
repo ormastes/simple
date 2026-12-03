@@ -151,6 +151,8 @@ fn _direct_linker_translate_single_token_v1(tok: text, os: text) -> [text]:
     val darwin = os == "macos" or os == "darwin" or os == "Darwin"
     if tok == "":
         return []
+    if tok == "-flto" or tok == "-flto=thin" or tok == "-flto=full" or tok == "-gsplit-dwarf":
+        return []
     if tok == "-export_dynamic" or tok == "--export-dynamic":
         return if darwin: ["-export_dynamic"] else: ["--export-dynamic"]
     if tok == "--no-gc-sections":
@@ -867,7 +869,10 @@ fn internal_elf_unsupported_config_field(config: NativeLinkConfig) -> text:
     if elf_as_needed.is_err(): return "extra_flags"
     val elf_gc_sections: Result<bool, text> = internal_elf_gc_sections(config.extra_flags)
     if elf_gc_sections.is_err(): return "extra_flags"
-    if config.debug: return "debug"
+    if config.debug:
+        return "debug (internal:elf does not yet preserve debug sections; pass --linker=lld or --debug-info=none)"
+    if config.lto_mode == "thin" or config.lto_mode == "full":
+        return "lto (internal:elf does not support LTO; pass --linker=lld or --lto=off)"
     ""
 
 fn internal_elf_runpath(extra_flags: [text]) -> Result<text, text>:
@@ -1030,7 +1035,10 @@ fn internal_coff_unsupported_config_field(config: NativeLinkConfig) -> text:
         config.extra_flags, _windows_link_arch(config))
     if coff_flags.is_err():
         return "extra_flags"
-    if config.debug: return "debug"
+    if config.debug:
+        return "debug (internal:coff does not yet preserve debug sections; pass --linker=lld-link or --debug-info=none)"
+    if config.lto_mode == "thin" or config.lto_mode == "full":
+        return "lto (internal:coff does not support LTO; pass --linker=lld-link or --lto=off)"
     ""
 
 fn _internal_coff_number(value: text) -> Result<i64, text>:
@@ -2760,6 +2768,8 @@ fn cc_requested_fuse_ld_flag(os_name: text, hosted_cross: bool) -> Result<text, 
     if requested == "":
         return Ok("")
     if os_name == "macos" or os_name == "darwin":
+        if requested == "ld":
+            return Ok("")
         return Err("SIMPLE_LINKER={requested} is not supported on the macOS cc link path (ld64 has no -fuse-ld= equivalent for mold/lld); unset SIMPLE_LINKER or use the direct linker path")
     if hosted_cross:
         return Err("SIMPLE_LINKER={requested} is not supported for hosted cross links: the alias resolves a host linker, which the cross compiler driver cannot use")
@@ -3373,6 +3383,9 @@ fn _link_native_msvc_with_engine(object_files: [text], output: text, config: Nat
     # Resolve exactly once and pass that executable explicitly. MsvcLinker
     # probes only when link_exe is empty; it has no hidden success fallback.
     if msvc_config.link_exe == "":
+        val req_linker = requested_linker_override().to_lower()
+        if req_linker != "" and req_linker != "auto" and req_linker != "lld" and req_linker != "lld-link" and req_linker != "ld.lld" and req_linker != "native_prefer_mold":
+            return Err("Windows MSVC linking failed: unsupported SIMPLE_LINKER='{req_linker}' (use lld-link)")
         match find_link_exe():
             case Some(path): msvc_config.link_exe = path
             case None:
@@ -3390,7 +3403,7 @@ fn _link_native_msvc_with_engine(object_files: [text], output: text, config: Nat
     @end
 
 fn native_msvc_extra_args(extra_flags: [text]) -> [text]:
-    """Drop Unix rpath options before invoking an MSVC/COFF linker."""
+    """Drop Unix rpath and compiler-driver LTO/split-dwarf flags before invoking an MSVC/COFF linker."""
     var result: [text] = []
     var index = 0
     while index < extra_flags.len():
@@ -3400,6 +3413,8 @@ fn native_msvc_extra_args(extra_flags: [text]) -> [text]:
             if index < extra_flags.len():
                 index = index + 1
         elif flag.starts_with("-Wl,-rpath,"):
+            index = index + 1
+        elif flag == "-flto" or flag == "-flto=thin" or flag == "-flto=full" or flag == "-gsplit-dwarf":
             index = index + 1
         else:
             result.push(flag)

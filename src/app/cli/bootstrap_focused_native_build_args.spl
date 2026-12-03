@@ -78,6 +78,7 @@ pub fn focused_native_build_strip(args: [text], exact_stage4_capsule: bool) -> b
     var explicit_strip = false
     var explicit_value = false
     var non_strip_profile = false
+    var has_debug_info = false
     var i = 0
     while i < args.len():
         val arg = args[i]
@@ -87,14 +88,30 @@ pub fn focused_native_build_strip(args: [text], exact_stage4_capsule: bool) -> b
         elif arg == "--no-strip":
             explicit_strip = true
             explicit_value = false
-        elif arg == "--debug" or arg == "-g" or arg == "--xray" or arg == "--profile=dev":
+        elif arg == "--debug" or arg == "-g" or arg == "--xray" or arg == "--profile=dev" or arg == "--profile=debug":
             non_strip_profile = true
-        elif arg == "--profile" and i + 1 < args.len() and args[i + 1] == "dev":
-            non_strip_profile = true
+        elif arg == "--release" or arg == "--release-optimized" or arg == "--profile=release" or arg == "--profile=prod":
+            non_strip_profile = false
+        elif arg == "--profile":
+            if i + 1 < args.len():
+                val pv = args[i + 1]
+                if pv == "dev" or pv == "debug":
+                    non_strip_profile = true
+                elif pv == "release" or pv == "prod":
+                    non_strip_profile = false
+                i = i + 1
+        elif arg == "--debug-info":
+            if i + 1 < args.len():
+                val dbg_v = args[i + 1].trim().to_lower()
+                has_debug_info = dbg_v != "none" and dbg_v != "off" and dbg_v != "0"
+                i = i + 1
+        elif arg.starts_with("--debug-info="):
+            val dbg_v = arg.substring(13).trim().to_lower()
+            has_debug_info = dbg_v != "none" and dbg_v != "off" and dbg_v != "0"
         i = i + 1
     if explicit_strip:
         return explicit_value
-    if non_strip_profile:
+    if non_strip_profile or has_debug_info:
         return false
     exact_stage4_capsule
 
@@ -115,12 +132,14 @@ pub fn focused_native_build_source_at(sources: [text], index: i64) -> text:
 
 pub fn focused_native_build_opt_level(args: [text]) -> i64:
     val value = focused_native_build_arg_value(args, "--opt-level")
-    if value == "none" or value == "0":
+    if value == "none" or value == "0" or value == "debug":
         0
-    elif value == "basic" or value == "1":
+    elif value == "basic" or value == "size" or value == "1":
         1
-    elif value == "standard" or value == "2" or value == "speed":
+    elif value == "standard" or value == "speed" or value == "2":
         2
+    elif value == "aggressive" or value == "3":
+        3
     else:
         3
 
@@ -241,8 +260,8 @@ pub fn focused_native_build_target_profile_v1(args: [text], default_release: boo
             phase_value = arg.substring(22)
             if phase_value == "": return Err("TARGET-PROFILE-E-ARG: empty managed phase")
         if profile_value != "":
-            if profile_value != "dev" and profile_value != "prod":
-                return Err("TARGET-PROFILE-E-ARG: native profile must be dev or prod")
+            if profile_value != "dev" and profile_value != "debug" and profile_value != "prod" and profile_value != "release":
+                return Err("TARGET-PROFILE-E-ARG: native profile must be dev, debug, release, or prod")
             if explicit_profile != "" and explicit_profile != profile_value:
                 return Err("TARGET-PROFILE-E-CONFLICT: conflicting explicit profiles")
             explicit_profile = profile_value
@@ -267,8 +286,9 @@ pub fn focused_native_build_target_profile_v1(args: [text], default_release: boo
         "prod"
     else:
         "dev"
-    if release_requested and selected == "dev":
+    val selected_is_release = selected == "prod" or selected == "release"
+    if release_requested and not selected_is_release:
         return Err("TARGET-PROFILE-E-CONFLICT: release and development both requested")
-    if debug_requested and selected == "prod":
+    if debug_requested and selected_is_release:
         return Err("TARGET-PROFILE-E-CONFLICT: release and development both requested")
-    Ok(FocusedNativeTargetProfileV1(selected == "prod", selected, phase))
+    Ok(FocusedNativeTargetProfileV1(selected_is_release, selected, phase))

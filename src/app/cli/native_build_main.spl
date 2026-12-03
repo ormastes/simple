@@ -24,7 +24,10 @@ use app.io.cli_ops.{_cli_self_exe_via_pid_query, cli_kernel_executable_path}
 use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
 use app.cli.native_build_producer_binding.{bootstrap_native_build_producer_binding}
 use app.cli.bootstrap_native_worker_runtime.{native_build_select_worker_runtime, native_build_worker_preflight_code}
-use app.io.file_ops.{path_absolute, file_size_raw}
+use app.io.file_ops.{path_absolute, file_size_raw, file_exists, file_read}
+use compiler.common.build_mode_resolver.{build_mode_resolve_with_cap_from_args_v1, build_mode_explain_sdn_v1, build_mode_default_profile_from_args_v1}
+use compiler.backend.linker.mold.{probe_build_mode_capability_v1}
+use app.cli.bootstrap_focused_native_build_args.{focused_native_build_target}
 use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1,
     compiler_source_authority_acquire_v1,
     compiler_source_authority_publish_v1, compiler_source_authority_clear_v1,
@@ -3901,10 +3904,28 @@ pub fn run_native_build_entry_v1(raw_args: [text]) -> i64:
     if native_build_has_help(args):
         print_help()
         return 0
+    val entry_sdn_text = if file_exists("simple.sdn"): file_read("simple.sdn") else: ""
+    val entry_default_prof = build_mode_default_profile_from_args_v1(args, env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? "")
+    val entry_cap = probe_build_mode_capability_v1(focused_native_build_target(args))
+    if args.contains("--explain-profile"):
+        match build_mode_resolve_with_cap_from_args_v1(
+            args, entry_sdn_text, env_get("SIMPLE_LINKER") ?? "", host_os(), entry_cap, "true", entry_default_prof, "false"):
+            case Err(msg):
+                eprint "Error: " + msg
+                return 2
+            case Ok(resolved):
+                print build_mode_explain_sdn_v1(resolved)
+                return 0
     if not native_build_has_entry(args):
         eprint "Error: No entry point specified for native-build backend"
         eprint "Usage: simple native-build --backend=llvm --entry <file.spl> -o <output> [--source <dir>]..."
         return 1
+    match build_mode_resolve_with_cap_from_args_v1(
+        args, entry_sdn_text, env_get("SIMPLE_LINKER") ?? "", host_os(), entry_cap, "true", entry_default_prof, "true"):
+        case Err(msg):
+            eprint "Error: " + msg
+            return 2
+        case Ok(_): pass
     run_native_build_worker(args)
 
 
