@@ -1,0 +1,130 @@
+//! `use lazy` defers module loading on the seed JIT lane.
+//!
+//! The JIT compiles the whole closure before `main` runs, so it cannot load a
+//! module at runtime first use. A `use lazy` whose importer names a name it
+//! binds is loaded in place, as before. One its importer never names is not
+//! flattened, lowered or compiled (an entry-level one is not even opened),
+//! unless another kept item names it, which reloads the closure eagerly. HIR
+//! import loading still reads a NESTED module's lazy target for signature
+//! types, and ignores a failure there, as it did before.
+//! Bug: doc/08_tracking/bug/seed_use_lazy_loads_eagerly_2026-11-29.md
+
+use simple_driver::exec_core::ExecCore;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Does not parse: any attempt to open+parse it fails the JIT load.
+const BROKEN: &str = "fn broken(:\n    this is not ( valid simple\n";
+
+const HEAVY: &str = "pub fn heavy_value(x: i64) -> i64:\n    x * 6\n";
+
+fn write(dir: &Path, name: &str, src: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, src).unwrap();
+    path
+}
+
+fn run_jit(entry: &Path) -> Result<i32, String> {
+    ExecCore::new().run_file_jit(entry)
+}
+
+#[test]
+fn jit_unused_lazy_import_never_parses_its_module() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "lazy_broken.spl", BROKEN);
+    let entry = write(
+        dir.path(),
+        "entry.spl",
+        "use lazy lazy_broken.{broken}\n\nfn main() -> i64:\n    3\n",
+    );
+    assert_eq!(run_jit(&entry), Ok(3), "an unused lazy import must not be loaded on the JIT lane");
+
+    // Control: the same import WITHOUT `lazy` is loaded and fails the JIT.
+    let eager = write(dir.path(), "eager.spl", "use lazy_broken.{broken}\n\nfn main() -> i64:\n    3\n");
+    assert!(run_jit(&eager).is_err(), "eager import of a broken module must fail the JIT load");
+}
+
+#[test]
+fn jit_nested_lazy_import_its_importer_never_names_is_not_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "lazy_broken.spl", BROKEN);
+    write(
+        dir.path(),
+        "mid.spl",
+        "use lazy lazy_broken.{broken}\n\npub fn mid_ok() -> i64:\n    5\n",
+    );
+    let entry = write(dir.path(), "entry.spl", "use mid.{mid_ok}\n\nfn main() -> i64:\n    mid_ok()\n");
+    assert_eq!(run_jit(&entry), Ok(5), "a nested lazy import its importer never names must not be loaded");
+}
+
+/// Guard: M lazily imports `triple` and never names it, but N (which does
+/// not import it) calls it. The flattened JIT closure resolved that call
+/// before, so the closure is reloaded eagerly and the result is unchanged.
+#[test]
+fn jit_deferred_lazy_name_used_by_another_module_is_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "x.spl", "pub fn triple(v: i64) -> i64:\n    v * 3\n");
+    write(dir.path(), "m.spl", "use lazy x.{triple}\n\npub fn m_val() -> i64:\n    1\n");
+    write(dir.path(), "m_eager.spl", "use x.{triple}\n\npub fn m_val() -> i64:\n    1\n");
+    write(dir.path(), "n.spl", "pub fn n_val() -> i64:\n    triple(4)\n");
+    let main = "\n\nfn main() -> i64:\n    m_val() * 100 + n_val()\n";
+    let lazy = write(dir.path(), "lazy.spl", &format!("use m.{{m_val}}\nuse n.{{n_val}}{main}"));
+    let eager = write(dir.path(), "eager.spl", &format!("use m_eager.{{m_val}}\nuse n.{{n_val}}{main}"));
+    assert_eq!(run_jit(&eager), Ok(112), "the eager closure resolves N's call");
+    assert_eq!(run_jit(&lazy), Ok(112), "same result as the eager closure");
+}
+
+/// Deferring a lazy import changes where its module is first visited when
+/// another module imports it eagerly. Same-named functions in two modules must
+/// still resolve to their owners, as on the interpreter.
+#[test]
+fn jit_deferred_lazy_import_keeps_owner_resolution_when_also_imported_eagerly() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.spl", "pub fn shared() -> i64:\n    1\n\npub fn helper_a() -> i64:\n    shared()\n");
+    write(dir.path(), "c.spl", "pub fn shared() -> i64:\n    2\n\npub fn cval() -> i64:\n    shared()\n");
+    write(dir.path(), "b.spl", "use a.{helper_a}\n\npub fn bval() -> i64:\n    helper_a() + 4\n");
+    let entry = write(
+        dir.path(),
+        "entry.spl",
+        "use lazy a.{helper_a}\nuse c.{cval}\nuse b.{bval}\n\nfn main() -> i64:\n    cval() * 10 + bval()\n",
+    );
+    let interpreted = simple_driver::runner::Runner::new().run_file_interpreted(&entry);
+    assert_eq!(interpreted, Ok(25), "interpreter ground truth");
+    assert_eq!(run_jit(&entry), interpreted, "JIT agrees with the interpreter");
+}
+
+#[test]
+fn jit_lazy_import_reachable_from_main_is_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "lazy_heavy.spl", HEAVY);
+    write(
+        dir.path(),
+        "mid.spl",
+        "use lazy lazy_heavy.{heavy_value}\n\npub fn mid_on() -> i64:\n    heavy_value(7)\n",
+    );
+    let nested = write(dir.path(), "nested.spl", "use mid.{mid_on}\n\nfn main() -> i64:\n    mid_on()\n");
+    assert_eq!(run_jit(&nested), Ok(42), "a nested lazy import reached from main is loaded");
+
+    let direct = write(
+        dir.path(),
+        "direct.spl",
+        "use lazy lazy_heavy.{heavy_value}\n\nfn main() -> i64:\n    heavy_value(4)\n",
+    );
+    assert_eq!(run_jit(&direct), Ok(24), "a lazy import used by main is loaded");
+
+    let namespace = write(
+        dir.path(),
+        "namespace.spl",
+        "use lazy lazy_heavy\n\nfn main() -> i64:\n    lazy_heavy.heavy_value(2)\n",
+    );
+    let eager_namespace = write(
+        dir.path(),
+        "eager_namespace.spl",
+        "use lazy_heavy\n\nfn main() -> i64:\n    lazy_heavy.heavy_value(2)\n",
+    );
+    assert_eq!(
+        run_jit(&namespace),
+        run_jit(&eager_namespace),
+        "a namespace lazy import used by main behaves like the eager import"
+    );
+}

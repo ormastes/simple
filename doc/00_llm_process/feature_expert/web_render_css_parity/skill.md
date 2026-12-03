@@ -7669,3 +7669,22 @@ Every edge is pixel-exact; total ink is within 1.2%. Spec time 8.4 s. Before: `s
 
 - **Not done:** `strokeText` still only records a command (needs glyph outlines through the stroker); glyph scale/rotation under a transform (the origin follows the transform, the size scales by sqrt|det|); kerning/shaping for other fonts; font fallback when a face file is missing (the engine's default face is used). Do not call `get_image_data` on large regions in a spec: it is a linear scan per pixel (read `_pixel_xs/_pixel_data` instead).
 - **Traps:** `str.slice(..).to_f64()` / `.replace(..).to_f64()` fail on the seed ("method to_f64 not found on value of type str"); parse with `to_i64`. A `s.indexOf('\n\n')` cut of a function followed directly by `use` lines deleted every `use` below it while editing; re-run the specs after any scripted edit. The save stack is now 13 entries per save (added textBaseline); an earlier revision stored dash and offset in swapped order, which this PR also fixes (the spec pins it).
+
+## 2026-12-03 canvas 2D PR 6: strokeText, transformed text, zero-length dashes (Chrome 159 CPU raster)
+
+- **strokeText:** new `engine2d_sfnt_text_outline` returns the run's glyph outlines flattened (quads subdivided like the glyph rasterizer) in device space with the CTM applied, as contours + closed flags; `stroke_text` feeds them to `_raster_stroke_contours`, so join, cap, miterLimit, dash and lineWidth all apply. textAlign/textBaseline offsets are shared with fillText.
+- **Transformed fillText:** when the matrix has any linear part (rotate, skew, scale) `fill_text` calls `engine2d_sfnt_rasterize_run` with `use_ctm=true` and the canvas matrix (m00=a, m01=c, m02=e, m10=b, m11=d, m12=f), so glyphs are rasterized from the outline under the full CTM instead of origin + sqrt(det). Pure translation keeps the exact axis-aligned path.
+- **Zero-length dashes:** a dash of length 0 is a dot: round cap = disc, square cap = square aligned with the line direction (`_stroke_dot`). Only dots on a segment interior are drawn; a zero-length dash exactly at the path end is not.
+
+Probe `canvas_chrome/canvas_text2_probe.html`; spec `canvas_text2_chrome_spec.spl`. Text cells: ink box (alpha >= 64) and ink sum; dot cells: alpha per pixel (tolerance 8).
+
+| cell | Chrome | before | after |
+|---|---|---|---|
+| strokeText "Hi" 64px lw 3 | 11 11 65 61 / 260894 | nothing drawn | 11 12 65 61 / 259597 |
+| fillText rotate(0.3) 48px | 38 19 141 78 / 304932 | 38 14 141 49 (origin only) | 38 19 141 78 / 305128 |
+| fillText scale(1.6, 0.7) 48px | 14 36 179 59 / 337391 | 12 23 121 60 | 14 35 179 60 / 341025 |
+| strokeText bold lw 2 | 11 12 68 60 / 180198 | nothing drawn | 11 12 68 60 / 179783 |
+| round-cap dots, dash [0,16] lw 8 | (alpha) | 120 px off (255) | 45 px off (46) |
+| square-cap dots, dash [0,12] lw 6 | (alpha) | 108 px off (255) | 0 px off (0) |
+
+Edges are within 1 px (rotated text exact), ink within 2%. All canvas_chrome specs run on the final tree: clip_grad 8, dash 7, path_fill 6, stroke 10, text 8, text2 6, `canvas_api_spec` 65/71 (same 6 pre-existing f64 text-format failures). Trap: `git checkout -- .` to "clean" a tracked-files diff reverts uncommitted work; re-applying the edit script recovered it.

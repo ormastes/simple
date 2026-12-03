@@ -1102,7 +1102,7 @@ fn strip_flattened_import_nodes(module: Module, module_path: &Path) -> Module {
 
         match item {
             Node::UseStmt(use_stmt) => {
-                if !defer_lazy_import(&use_stmt) {
+                if !defer_lazy_import(&use_stmt, module_path) {
                     append_flattened_import_binding_markers(&mut items, &use_stmt, module_path, &owner_name);
                 }
                 next_global_already_tagged = false;
@@ -2160,14 +2160,73 @@ pub fn load_module_with_imports(path: &Path, visited: &mut HashSet<PathBuf>) -> 
 }
 
 thread_local! {
-    /// Set only while the INTERPRETER lane flattens its entry closure. The
-    /// native/JIT/compile lanes need the whole closure up front, so they
-    /// keep loading `use lazy` imports eagerly.
+    /// Set while the interpreter lane, or the JIT lane's first attempt,
+    /// flattens its entry closure. Compile and native lanes need the whole
+    /// closure up front, so they keep loading `use lazy` imports eagerly.
     static DEFER_LAZY_IMPORTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// JIT lane: defer only a `use lazy` its importer never names; a named one
+    /// is loaded in place, exactly as the eager load does.
+    static DEFER_ONLY_UNNAMED_LAZY_IMPORTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The names bound by every `use lazy` the current deferring load left
+    /// unloaded, from the entry and from nested modules (a nested module's
+    /// bare `UseStmt` does not survive flattening, so the JIT lane can only
+    /// see it here). A glob adds none; the JIT lane never defers one.
+    static DEFERRED_LAZY_NAMES: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// Modules the current deferring load parsed.
+    static DEFERRED_PASS_PARSES: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
+    /// Set during `load_module_with_imports_reusing_parses`: these modules
+    /// take their already-printed parse from the cross-lane cache.
+    static REUSE_DEFERRED_PASS_PARSES: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
 }
 
-fn defer_lazy_import(use_stmt: &UseStmt) -> bool {
-    use_stmt.is_lazy && DEFER_LAZY_IMPORTS.with(std::cell::Cell::get)
+fn defer_lazy_import(use_stmt: &UseStmt, importer: &Path) -> bool {
+    use_stmt.is_lazy
+        && DEFER_LAZY_IMPORTS.with(std::cell::Cell::get)
+        && !(DEFER_ONLY_UNNAMED_LAZY_IMPORTS.with(std::cell::Cell::get) && importer_names_lazy_binding(use_stmt, importer))
+}
+
+/// Does the importer's own text name a name this `use lazy` binds, outside
+/// its `use` lines? Errs toward yes: a glob, an unreadable file, and a comment,
+/// string or continuation line mentioning the name all count.
+fn importer_names_lazy_binding(use_stmt: &UseStmt, importer: &Path) -> bool {
+    let Ok(source) = read_module_source_text_cached(importer) else {
+        return true;
+    };
+    let Some(names) = lazy_binding_names(use_stmt) else {
+        return true;
+    };
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    source
+        .lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            !(line.starts_with("use ") || line.starts_with("export use "))
+        })
+        .any(|line| {
+            line.split(|c: char| !is_ident(c))
+                .any(|word| names.contains(&word))
+        })
+}
+
+/// The names a `use` binds in its importer: each group item (or its alias)
+/// plus the module's namespace name, or the single item / alias. `None` for a
+/// glob, whose names are unknown until its target is parsed.
+fn lazy_binding_names(use_stmt: &UseStmt) -> Option<Vec<&str>> {
+    let mut names: Vec<&str> = Vec::new();
+    match &use_stmt.target {
+        ImportTarget::Glob => return None,
+        ImportTarget::Single(name) | ImportTarget::Aliased { alias: name, .. } => names.push(name),
+        ImportTarget::Group(items) => {
+            for item in items {
+                match item {
+                    ImportTarget::Single(name) | ImportTarget::Aliased { alias: name, .. } => names.push(name),
+                    ImportTarget::Glob | ImportTarget::Group(_) => return None,
+                }
+            }
+            names.extend(use_stmt.path.segments.last().map(String::as_str));
+        }
+    }
+    Some(names)
 }
 
 /// `load_module_with_imports` for the interpreter lane: a `use lazy` import is
@@ -2179,13 +2238,75 @@ pub fn load_module_with_imports_deferring_lazy(
     path: &Path,
     visited: &mut HashSet<PathBuf>,
 ) -> Result<Module, CompileError> {
-    struct Restore(bool);
+    load_deferring_lazy(path, visited, false).map(|load| load.module)
+}
+
+/// Result of [`load_module_with_imports_deferring_unnamed_lazy`].
+pub struct DeferredLazyLoad {
+    pub module: Module,
+    /// The names bound by every `use lazy` left unloaded (entry and nested
+    /// modules).
+    pub deferred_names: HashSet<String>,
+    /// Every module parsed; hand it to
+    /// [`load_module_with_imports_reusing_parses`] for an eager reload.
+    pub parsed: HashSet<PathBuf>,
+}
+
+/// JIT lane load. A `use lazy` whose importer names a name it binds is loaded
+/// in place, as the eager load does; one its importer never names is left
+/// unloaded and reported, with every module parsed, so the caller can reload
+/// eagerly if some other module turns out to name it.
+pub fn load_module_with_imports_deferring_unnamed_lazy(
+    path: &Path,
+    visited: &mut HashSet<PathBuf>,
+) -> Result<DeferredLazyLoad, CompileError> {
+    load_deferring_lazy(path, visited, true)
+}
+
+fn load_deferring_lazy(
+    path: &Path,
+    visited: &mut HashSet<PathBuf>,
+    only_unnamed: bool,
+) -> Result<DeferredLazyLoad, CompileError> {
+    struct Restore(bool, bool, HashSet<String>, HashSet<PathBuf>);
     impl Drop for Restore {
         fn drop(&mut self) {
             DEFER_LAZY_IMPORTS.with(|flag| flag.set(self.0));
+            DEFER_ONLY_UNNAMED_LAZY_IMPORTS.with(|flag| flag.set(self.1));
+            DEFERRED_LAZY_NAMES.with(|log| *log.borrow_mut() = std::mem::take(&mut self.2));
+            DEFERRED_PASS_PARSES.with(|set| *set.borrow_mut() = std::mem::take(&mut self.3));
         }
     }
-    let _restore = Restore(DEFER_LAZY_IMPORTS.with(|flag| flag.replace(true)));
+    let _restore = Restore(
+        DEFER_LAZY_IMPORTS.with(|flag| flag.replace(true)),
+        DEFER_ONLY_UNNAMED_LAZY_IMPORTS.with(|flag| flag.replace(only_unnamed)),
+        DEFERRED_LAZY_NAMES.with(|log| std::mem::take(&mut *log.borrow_mut())),
+        DEFERRED_PASS_PARSES.with(|set| std::mem::take(&mut *set.borrow_mut())),
+    );
+    let module = load_module_with_imports(path, visited)?;
+    Ok(DeferredLazyLoad {
+        module,
+        deferred_names: DEFERRED_LAZY_NAMES.with(|log| std::mem::take(&mut *log.borrow_mut())),
+        parsed: DEFERRED_PASS_PARSES.with(|set| std::mem::take(&mut *set.borrow_mut())),
+    })
+}
+
+/// Plain eager `load_module_with_imports`, after a deferring load of the same
+/// entry: each module in `parsed` reuses that pass's parse when the cross-lane
+/// cache still holds it for the same text, so it is neither parsed nor has
+/// its parser hints printed a second time. The result is the eager AST.
+pub fn load_module_with_imports_reusing_parses(
+    path: &Path,
+    visited: &mut HashSet<PathBuf>,
+    parsed: HashSet<PathBuf>,
+) -> Result<Module, CompileError> {
+    struct Restore(HashSet<PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REUSE_DEFERRED_PASS_PARSES.with(|set| *set.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = Restore(REUSE_DEFERRED_PASS_PARSES.with(|set| set.replace(parsed)));
     load_module_with_imports(path, visited)
 }
 
@@ -2262,7 +2383,7 @@ fn append_root_import_binding_markers(module: &mut Module, path: &Path) {
     for item in &module.items {
         match item {
             Node::UseStmt(use_stmt) => {
-                if !defer_lazy_import(use_stmt) {
+                if !defer_lazy_import(use_stmt, path) {
                     append_flattened_import_binding_markers(&mut markers, use_stmt, path, "<entry>");
                 }
             }
@@ -3212,15 +3333,31 @@ fn load_module_with_imports_internal(
             source = lenient;
         }
     }
-    let mut parser = simple_parser::Parser::new(&source);
-    let mut module = parser
-        .parse()
-        .map_err(|e| CompileError::Parse(format!("in {}: {e}", crate::display_path::display_path(&path))))?;
-    // Hand this parse to the cross-lane cache so HIR import loading does not
-    // parse the same file again (375 second parses on the web renderer).
-    if let Some(raw) = raw_source {
-        crate::interpreter::shared_source_seed(&path, raw, &source, &module);
-    }
+    // The JIT lane's eager reload after a deferring pass reuses the parse that
+    // pass made of this module (its hints were printed then).
+    let reused = raw_source
+        .as_deref()
+        .filter(|_| REUSE_DEFERRED_PASS_PARSES.with(|set| set.borrow().contains(&path)))
+        .and_then(|raw| crate::interpreter::shared_source_reuse(&path, raw, &source));
+    let mut parser = None;
+    let mut module = match reused {
+        Some(module) => module,
+        None => {
+            let module = parser
+                .insert(simple_parser::Parser::new(&source))
+                .parse()
+                .map_err(|e| CompileError::Parse(format!("in {}: {e}", crate::display_path::display_path(&path))))?;
+            // Hand this parse to the cross-lane cache so HIR import loading does not
+            // parse the same file again (375 second parses on the web renderer).
+            if let Some(raw) = raw_source {
+                crate::interpreter::shared_source_seed(&path, raw, &source, &module);
+            }
+            if DEFER_LAZY_IMPORTS.with(std::cell::Cell::get) {
+                DEFERRED_PASS_PARSES.with(|set| set.borrow_mut().insert(path.clone()));
+            }
+            module
+        }
+    };
     crate::pipeline::cfg_strip::strip_inactive_cfg_arch_fns(&mut module, target_arch);
     // Private fn names must be known before any importer's flattened top-level
     // initializer runs, and to the JIT lane, which never runs the interpreter
@@ -3238,7 +3375,9 @@ fn load_module_with_imports_internal(
     }
 
     // Display error hints (warnings, etc.) from parser
-    display_parser_hints(&parser, &source, &path);
+    if let Some(parser) = &parser {
+        display_parser_hints(parser, &source, &path);
+    }
 
     // Auto-import std.shell.* for .shs files
     if path.extension().and_then(|e| e.to_str()) == Some("shs") {
@@ -3262,9 +3401,12 @@ fn load_module_with_imports_internal(
     let mut items = Vec::new();
     for item in module.items {
         if let Node::UseStmt(use_stmt) = &item {
-            if defer_lazy_import(use_stmt) {
+            if defer_lazy_import(use_stmt, &path) {
                 // Interpreter lane: keep the bare `use lazy`; the target is
                 // neither resolved nor parsed until first use.
+                if let Some(names) = lazy_binding_names(use_stmt) {
+                    DEFERRED_LAZY_NAMES.with(|log| log.borrow_mut().extend(names.into_iter().map(str::to_string)));
+                }
                 items.push(item);
                 continue;
             }
@@ -3911,8 +4053,73 @@ mod tests {
 
         assert!(
             load_module_with_imports(&entry, &mut HashSet::new()).is_err(),
-            "compile/JIT lanes still load `use lazy` eagerly"
+            "the compile lane still loads `use lazy` eagerly"
         );
+    }
+
+    /// The JIT lane sees every deferred `use lazy`, including a nested
+    /// module's, whose bare `UseStmt` does not survive flattening.
+    #[test]
+    fn deferring_load_logs_entry_and_nested_lazy_imports() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("lazy_broken.spl"), "fn broken(:\n    nope (\n").unwrap();
+        fs::write(
+            temp.path().join("mid.spl"),
+            "use lazy lazy_broken.{broken}\n\npub fn mid_ok() -> i64:\n    5\n",
+        )
+        .unwrap();
+        let entry = temp.path().join("main.spl");
+        fs::write(&entry, "use mid.{mid_ok}\nuse lazy lazy_broken.{broken as b2}\n\nfn main() -> i64:\n    mid_ok()\n").unwrap();
+        clear_module_source_text_cache();
+
+        let load = load_module_with_imports_deferring_unnamed_lazy(&entry, &mut HashSet::new())
+            .expect("a lazy target must not be parsed while deferring");
+        let module = load.module;
+        assert_eq!(load.parsed.len(), 2, "entry and mid were parsed, the lazy target was not");
+        let mut names: Vec<_> = load.deferred_names.into_iter().collect();
+        names.sort();
+        assert_eq!(names, ["b2", "broken", "lazy_broken"], "entry and nested `use lazy` names are both logged");
+        assert_eq!(
+            module.items.iter().filter(|i| matches!(i, Node::UseStmt(u) if u.is_lazy)).count(),
+            1,
+            "only the entry's bare `use lazy` survives flattening"
+        );
+        let plain = temp.path().join("plain.spl");
+        fs::write(&plain, "fn main() -> i64:\n    0\n").unwrap();
+        let again = load_module_with_imports_deferring_unnamed_lazy(&plain, &mut HashSet::new()).unwrap();
+        assert!(again.deferred_names.is_empty(), "each load starts from an empty log");
+    }
+
+    /// The JIT lane's eager reload after a deferring pass reuses that pass's
+    /// parses and must still produce exactly the plain eager AST.
+    #[test]
+    fn reload_reusing_deferred_parses_equals_eager_load() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("heavy.spl"), "pub fn heavy_value() -> i64:\n    7\n").unwrap();
+        fs::write(
+            temp.path().join("mid.spl"),
+            "use lazy heavy.{heavy_value}\n\npub fn mid_on() -> i64:\n    heavy_value()\n",
+        )
+        .unwrap();
+        let entry = temp.path().join("main.spl");
+        fs::write(&entry, "use mid.{mid_on}\nuse lazy heavy.{heavy_value as hv}\n\nfn main() -> i64:\n    mid_on()\n").unwrap();
+        clear_module_source_text_cache();
+
+        let eager = load_module_with_imports(&entry, &mut HashSet::new()).expect("eager load");
+        let first = load_module_with_imports_deferring_unnamed_lazy(&entry, &mut HashSet::new()).expect("deferring load");
+        assert_eq!(first.deferred_names.len(), 2, "mid names heavy_value (loaded in place); the entry never names `hv`");
+        let reloaded =
+            load_module_with_imports_reusing_parses(&entry, &mut HashSet::new(), first.parsed).expect("reload");
+        assert_eq!(format!("{reloaded:?}"), format!("{eager:?}"));
+
+        // A closure whose every `use lazy` is named by its importer loads in
+        // one pass, exactly as the eager load does.
+        let named = temp.path().join("named.spl");
+        fs::write(&named, "use mid.{mid_on}\n\nfn main() -> i64:\n    mid_on()\n").unwrap();
+        let eager = load_module_with_imports(&named, &mut HashSet::new()).expect("eager load");
+        let split = load_module_with_imports_deferring_unnamed_lazy(&named, &mut HashSet::new()).expect("split load");
+        assert!(split.deferred_names.is_empty());
+        assert_eq!(format!("{:?}", split.module), format!("{eager:?}"));
     }
 
     /// Ordering pin for the fix above: a same-named `<pkg>.spl` file next to a
