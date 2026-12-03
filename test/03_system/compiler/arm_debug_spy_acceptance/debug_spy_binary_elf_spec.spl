@@ -1,0 +1,95 @@
+# Purpose and audience: executable acceptance evidence for Linux ARM64 debug/spy ELF sections and target propagation.
+# @cover src/compiler/70.backend/backend/runtime_compiler.spl 80%
+# @cover src/app/cli/bootstrap_main.spl 80%
+# @req REQ-ARM-DEBUG-SPY-ELF
+
+"""
+## Linux ARM64 Debug/Spy ELF Acceptance Spec
+
+Verifies that the Linux ARM64 debug (`spy` / `--xray`) build retains DWARF debug sections,
+LLVM XRay maps, semantic metadata, and compiler-rt hooks, and that `--xray` native-builds
+work cleanly without requiring `SIMPLE_NATIVE_BUILD_TARGET` in the environment.
+"""
+
+use std.spec.*
+use app.io.cli_ops.{cli_kernel_executable_path}
+use std.nogc_sync_mut.io_runtime.{
+    env_get, file_exists, file_size, dir_create_all, dir_remove_all, process_run, getpid
+}
+
+fn acceptance_bin() -> text:
+    val configured = env_get("SIMPLE_BINARY")
+    if configured != "" and file_exists(configured):
+        return configured
+    val qualified = env_get("SIMPLE_QUALIFIED_RUNTIME")
+    if qualified != "" and file_exists(qualified):
+        return qualified
+    cli_kernel_executable_path()
+
+fn run_shell(cmd: text) -> (text, text, i64):
+    process_run("/bin/sh", ["-c", cmd])
+
+fn elf_sections_of(bin_path: text) -> text:
+    val (out, err, code) = run_shell("(command -v llvm-readelf >/dev/null 2>&1 && llvm-readelf -S -W '" + bin_path + "' || readelf -S -W '" + bin_path + "') 2>&1")
+    out + "\n" + err
+
+describe "Linux ARM64 debug/spy ELF and build profiles":
+    it "carries aarch64 debug and XRay sections on the debug/spy binary":
+        step("Inspect current debug/spy binary headers and sections")
+        val bin = acceptance_bin()
+        val (file_out, _, file_rc) = run_shell("file '" + bin + "' 2>&1 || uname -m")
+        expect(file_rc).to_equal(0)
+        expect(file_out).to_contain("aarch64")
+        val sections = elf_sections_of(bin)
+        expect(sections).to_contain("xray_instr_map")
+        expect(sections).to_contain("xray_fn_idx")
+        expect(sections).to_contain("simple_xray_semantic_v1")
+        expect(sections).to_contain(".debug_")
+
+    it "builds an --xray debug executable without SIMPLE_NATIVE_BUILD_TARGET env":
+        step("Compile hello smoke binary with --profile=dev --debug --no-strip --xray and unset env target")
+        val bin = acceptance_bin()
+        val work = "build/tmp/arm_debug_spy_acceptance/elf_{getpid()}"
+        expect(dir_create_all(work)).to_equal(true)
+        val out_dbg = "{work}/hello_dbg"
+        val cache_dir = "{work}/cache"
+        val cmd = "env -u SIMPLE_NATIVE_BUILD_TARGET SIMPLE_LIB=src '" + bin + "' native-build test/04_smoke/bootstrap_hello_world.spl --entry-closure --source src --source test --profile=dev --debug --no-strip --xray --mode one-binary --threads=4 --cache-dir '" + cache_dir + "' -o '" + out_dbg + "' 2>&1"
+        val (build_out, _, build_rc) = run_shell(cmd)
+        expect(build_rc).to_equal(0)
+        expect(file_exists(out_dbg)).to_equal(true)
+        expect(file_size(out_dbg)).to_be_greater_than(1000)
+
+        val (run_out, _, run_rc) = process_run(out_dbg, [])
+        expect(run_rc).to_equal(0)
+        expect(run_out.trim()).to_equal("hello")
+
+        val dbg_sections = elf_sections_of(out_dbg)
+        expect(dbg_sections).to_contain("xray_instr_map")
+        expect(dbg_sections).to_contain("xray_fn_idx")
+        expect(dbg_sections).to_contain("simple_xray_semantic_v1")
+        expect(dbg_sections).to_contain(".debug_")
+        val _cleaned = dir_remove_all(work)
+
+    it "builds a clean stripped release binary without XRay or DWARF sections":
+        step("Compile hello smoke binary with --profile=prod --release --strip")
+        val bin = acceptance_bin()
+        val work = "build/tmp/arm_debug_spy_acceptance/elf_rel_{getpid()}"
+        expect(dir_create_all(work)).to_equal(true)
+        val out_rel = "{work}/hello_rel"
+        val cache_dir = "{work}/cache"
+        val (build_out, _, build_rc) = process_run(bin, [
+            "native-build", "test/04_smoke/bootstrap_hello_world.spl",
+            "--entry-closure", "--source", "src", "--source", "test",
+            "--profile=prod", "--release", "--strip", "--mode", "one-binary", "--threads=1",
+            "--cache-dir", cache_dir, "-o", out_rel
+        ])
+        expect(build_rc).to_equal(0)
+        expect(file_exists(out_rel)).to_equal(true)
+        val (run_out, _, run_rc) = process_run(out_rel, [])
+        expect(run_rc).to_equal(0)
+        expect(run_out.trim()).to_equal("hello")
+
+        val rel_sections = elf_sections_of(out_rel)
+        expect(rel_sections.contains("xray_instr_map")).to_equal(false)
+        expect(rel_sections.contains(".debug_info")).to_equal(false)
+        val _cleaned = dir_remove_all(work)

@@ -1,0 +1,124 @@
+# Purpose and audience: executable acceptance evidence for incremental and dual-mode rebuilds on Linux ARM64.
+# @cover scripts/bootstrap/build-phase3-phase4.shs 80%
+# @cover src/compiler/80.driver/driver_aot_pipeline.spl 80%
+# @req REQ-ARM-DEBUG-SPY-REBUILD
+
+"""
+## Linux ARM64 Incremental & Dual-Mode Rebuild Acceptance Spec
+
+Exercises a real multi-step rebuild workflow on `test/fixtures/arm_debug_spy_acceptance/rebuild_target/`:
+1. Cold `--xray` debug build -> runs (`REBUILD_VAL=41`), retains `xray_instr_map` and `.debug_`.
+2. Warm no-op rebuild sharing the same `--cache-dir` -> runs (`REBUILD_VAL=41`).
+3. Single-file source edit -> incremental rebuild updates output (`REBUILD_VAL=47`).
+4. Dual-mode switch to `--profile=prod --release --strip` sharing the same `--cache-dir` -> zero XRay/DWARF sections.
+5. Switch back to `--xray` sharing the same `--cache-dir` -> XRay/DWARF sections cleanly restored.
+"""
+
+use std.spec.*
+use app.io.cli_ops.{cli_kernel_executable_path}
+use std.nogc_sync_mut.io_runtime.{
+    env_get, file_exists, file_read, file_write, dir_create_all, dir_remove_all, process_run, getpid
+}
+
+fn acceptance_bin() -> text:
+    val configured = env_get("SIMPLE_BINARY")
+    if configured != "" and file_exists(configured):
+        return configured
+    val qualified = env_get("SIMPLE_QUALIFIED_RUNTIME")
+    if qualified != "" and file_exists(qualified):
+        return qualified
+    cli_kernel_executable_path()
+
+fn elf_sections_of(bin_path: text) -> text:
+    val (out, err, _) = process_run("/bin/sh", [
+        "-c",
+        "(command -v llvm-readelf >/dev/null 2>&1 && llvm-readelf -S -W '" + bin_path + "' || readelf -S -W '" + bin_path + "') 2>&1"
+    ])
+    out + "\n" + err
+
+describe "Linux ARM64 incremental and dual-mode rebuilds":
+    it "rebuilds accurately across warm noop, 1-file edit, release strip, and back to xray":
+        step("Run cold xray -> warm xray -> edited xray -> release strip -> xray using shared cache")
+        val bin = acceptance_bin()
+        val work = "build/tmp/arm_debug_spy_acceptance/rebuild_{getpid()}"
+        expect(dir_create_all(work)).to_equal(true)
+        val cache_dir = "{work}/cache"
+        val src_root = "test/fixtures/arm_debug_spy_acceptance/rebuild_target"
+        val entry = "{src_root}/main.spl"
+        val helper_path = "{src_root}/helper.spl"
+        val orig_helper = file_read(helper_path)
+
+        val dbg1 = "{work}/app_dbg1"
+        val (_, _, rc1) = process_run(bin, [
+            "native-build", entry, "--entry-closure",
+            "--source", "src", "--source", src_root,
+            "--profile=dev", "--debug", "--no-strip", "--xray", "--mode", "one-binary", "--threads=4",
+            "--cache-dir", cache_dir, "-o", dbg1
+        ])
+        expect(rc1).to_equal(0)
+        val (out1, _, rrc1) = process_run(dbg1, [])
+        expect(rrc1).to_equal(0)
+        expect(out1.trim()).to_equal("REBUILD_VAL=41")
+        val sec1 = elf_sections_of(dbg1)
+        expect(sec1).to_contain("xray_instr_map")
+        expect(sec1).to_contain(".debug_")
+
+        val dbg2 = "{work}/app_dbg2"
+        val (_, _, rc2) = process_run(bin, [
+            "native-build", entry, "--entry-closure",
+            "--source", "src", "--source", src_root,
+            "--profile=dev", "--debug", "--no-strip", "--xray", "--mode", "one-binary", "--threads=4",
+            "--cache-dir", cache_dir, "-o", dbg2
+        ])
+        expect(rc2).to_equal(0)
+        val (out2, _, rrc2) = process_run(dbg2, [])
+        expect(rrc2).to_equal(0)
+        expect(out2.trim()).to_equal("REBUILD_VAL=41")
+
+        # Edit helper module to 47, verify incremental rebuild, then restore helper.spl
+        expect(file_write(helper_path, "pub fn helper_value() -> i64:\n    47\n")).to_equal(true)
+        val dbg3 = "{work}/app_dbg3"
+        val (_, _, rc3) = process_run(bin, [
+            "native-build", entry, "--entry-closure",
+            "--source", "src", "--source", src_root,
+            "--profile=dev", "--debug", "--no-strip", "--xray", "--mode", "one-binary", "--threads=4",
+            "--cache-dir", cache_dir, "-o", dbg3
+        ])
+        val _restored = file_write(helper_path, orig_helper)
+        expect(rc3).to_equal(0)
+        val (out3, _, rrc3) = process_run(dbg3, [])
+        expect(rrc3).to_equal(0)
+        expect(out3.trim()).to_equal("REBUILD_VAL=47")
+
+        # Switch to release strip on same cache_dir -> verify restored 41 and stripped sections
+        val rel1 = "{work}/app_rel"
+        val (_, _, rcrel) = process_run(bin, [
+            "native-build", entry, "--entry-closure",
+            "--source", "src", "--source", src_root,
+            "--profile=prod", "--release", "--strip", "--mode", "one-binary", "--threads=4",
+            "--cache-dir", cache_dir, "-o", rel1
+        ])
+        expect(rcrel).to_equal(0)
+        val (outrel, _, rrcrel) = process_run(rel1, [])
+        expect(rrcrel).to_equal(0)
+        expect(outrel.trim()).to_equal("REBUILD_VAL=41")
+        val secrel = elf_sections_of(rel1)
+        expect(secrel.contains("xray_instr_map")).to_equal(false)
+        expect(secrel.contains(".debug_info")).to_equal(false)
+
+        # Switch back to xray on same cache_dir -> sections restored
+        val dbg4 = "{work}/app_dbg4"
+        val (_, _, rc4) = process_run(bin, [
+            "native-build", entry, "--entry-closure",
+            "--source", "src", "--source", src_root,
+            "--profile=dev", "--debug", "--no-strip", "--xray", "--mode", "one-binary", "--threads=4",
+            "--cache-dir", cache_dir, "-o", dbg4
+        ])
+        expect(rc4).to_equal(0)
+        val (out4, _, rrc4) = process_run(dbg4, [])
+        expect(rrc4).to_equal(0)
+        expect(out4.trim()).to_equal("REBUILD_VAL=41")
+        val sec4 = elf_sections_of(dbg4)
+        expect(sec4).to_contain("xray_instr_map")
+        expect(sec4).to_contain("simple_xray_semantic_v1")
+        val _cleaned = dir_remove_all(work)
