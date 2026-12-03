@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 7 | 7 | 0 | 0 |
+| 9 | 9 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -214,6 +214,95 @@ match pointer_checked:
 
 </details>
 
+#### validates the serving base before any immutable write or network request
+
+- Accept the independently configured syntactically valid fixture origin
+   - Expected: _hosted_publication_base(_hosted_base()).is_ok() is true
+- Retain the explicitly selected local TLS fixture profile
+   - Expected: _hosted_publication_base(local).is_ok() is true
+- Reject a malformed connection target or ambiguous serving path
+   - Expected: _hosted_publication_base(malformed).is_err() is true
+   - Expected: _hosted_publication_base(repeated).is_err() is true
+- Reject a base that fits the pointer but cannot fit detached signature routes
+   - Expected: registry_snapshot_target(overlong, false).is_ok() is true
+   - Expected: _hosted_publication_base(overlong).is_err() is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 20 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Accept the independently configured syntactically valid fixture origin")
+expect(_hosted_publication_base(_hosted_base()).is_ok()).to_equal(true)
+step("Retain the explicitly selected local TLS fixture profile")
+val local = BoundedHttpTargetV1(tls: true, host: "127.0.0.1", port: 65535,
+    address: "127.0.0.1", path: "/metadata")
+expect(_hosted_publication_base(local).is_ok()).to_equal(true)
+step("Reject a malformed connection target or ambiguous serving path")
+val malformed = BoundedHttpTargetV1(tls: true, host: "packages.example.org", port: 443,
+    address: "192.0.2.999", path: "/metadata")
+val repeated = BoundedHttpTargetV1(tls: true, host: "packages.example.org", port: 443,
+    address: "192.0.2.100", path: "/metadata//objects")
+expect(_hosted_publication_base(malformed).is_err()).to_equal(true)
+expect(_hosted_publication_base(repeated).is_err()).to_equal(true)
+step("Reject a base that fits the pointer but cannot fit detached signature routes")
+var path = "/"
+for index in 0..180: path = path + "a"
+val overlong = BoundedHttpTargetV1(tls: true, host: "packages.example.org", port: 443,
+    address: "192.0.2.100", path: path)
+expect(registry_snapshot_target(overlong, false).is_ok()).to_equal(true)
+expect(_hosted_publication_base(overlong).is_err()).to_equal(true)
+```
+
+</details>
+
+#### refuses an ambiguous serving route at both readback entrypoints without fetching bytes
+
+- Preactivation dependency verification rejects origin before plan or transport execution
+- Postactivation pointer verification applies the same route restriction
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 27 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val snapshot = PackageUnsignedRegistryObject(relative_path: "snapshot.sdn", sha256: DOCUMENT_DIGEST, bytes: [])
+val unsigned = PackageUnsignedSnapshotExport(objects: [], snapshot: snapshot, signing_requests: [],
+    denial_content_sha256: DOCUMENT_DIGEST)
+val signed = PackageSnapshotDetachedSignatures(registry: "simple.official", snapshot_sha256: DOCUMENT_DIGEST,
+    denial_content_sha256: DOCUMENT_DIGEST, signatures: [])
+val snapshot_key = text_to_bytes_linear("snapshot public key fixture")
+val shard_key = text_to_bytes_linear("shard public key fixture")
+val scope = PackageSnapshotSigningScope(registry: "simple.official", generation: 1, policy_revision: 1,
+    now_unix_seconds: 100, snapshot_sha256: DOCUMENT_DIGEST, denial_content_sha256: DOCUMENT_DIGEST,
+    snapshot_public_key: snapshot_key, release_shard_public_key: shard_key)
+val approval = PackageSnapshotPublicationApprovalV1(signing_scope: scope, approval_receipt_sha256: DOCUMENT_DIGEST,
+    signature_route: PackageSnapshotSignatureRoute.ContentAddressed)
+val base = BoundedHttpTargetV1(tls: true, host: "packages.example.org", port: 443,
+    address: "127.0.0.1", path: "/metadata//objects")
+val binding = PackageRegistryBinding(registry: "simple.official", metadata: base,
+    snapshot_signature_route: PackageSnapshotSignatureRoute.ContentAddressed,
+    snapshot_key: snapshot_key, release_shard_key: shard_key)
+step("Preactivation dependency verification rejects origin before plan or transport execution")
+match verify_hosted_package_snapshot_dependencies_v1(unsigned, signed, approval,
+        PackageRegistryPublicationStateV1.Uninitialized, binding, 1000):
+    case Ok(_): panic("unexpected ambiguous route acceptance")
+    case Err(reason): expect(reason).to_equal("hosted_publication_route_invalid")
+step("Postactivation pointer verification applies the same route restriction")
+match verify_hosted_package_snapshot_pointer_v1(unsigned, signed, approval,
+        PackageRegistryPublicationStateV1.Uninitialized, binding, 1000):
+    case Ok(_): panic("unexpected ambiguous route acceptance")
+    case Err(reason): expect(reason).to_equal("hosted_publication_route_invalid")
+```
+
+</details>
+
 ## At a Glance
 
 | Field | Value |
@@ -221,7 +310,7 @@ match pointer_checked:
 | Category | Application |
 | Status | Active |
 | Source | `test/01_unit/app/pkg/registry_hosted_readback_spec.spl` |
-| Updated | 2026-12-02 |
+| Updated | 2026-12-03 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Overview
@@ -233,8 +322,8 @@ Tests covering Hosted registry publication readback.
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 7 |
-| Active scenarios | 7 |
+| Total scenarios | 9 |
+| Active scenarios | 9 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

@@ -29,11 +29,17 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def mcpgdb_gdb_mi_receipts_valid_v1(output: str) -> bool:
+def mcpgdb_gdb_mi_receipts_valid_v1(output: str, *, diagnostics: bool = False) -> bool:
     """Require exact ordered raw result headers; stream/OOB text is not a receipt."""
     if not isinstance(output, str):
         return False
+    try:
+        if len(output.encode("utf-8")) > 1048576:
+            return False
+    except UnicodeEncodeError:
+        return False
     results = []
+    version_seen = configuration_seen = False
     for original in output.split("\n"):
         line = original[:-1] if original.endswith("\r") else original
         if line in ("", "(gdb)", "(gdb) "):
@@ -41,6 +47,11 @@ def mcpgdb_gdb_mi_receipts_valid_v1(output: str) -> bool:
         if line[0] in "~@&":
             if len(line) < 3 or line[1] != '"' or line[-1] != '"':
                 return False
+            if line[0] == "~":
+                if not results and line.startswith(('~"GNU gdb ', '~"GNU GDB ')):
+                    version_seen = True
+                if len(results) == 1 and line.startswith('~"This GDB was configured as follows:'):
+                    configuration_seen = True
             continue
         record = re.fullmatch(r"([0-9]*)([\^*+=])([A-Za-z][A-Za-z0-9_-]*)(?:,.*)?", line)
         if record is None:
@@ -50,7 +61,8 @@ def mcpgdb_gdb_mi_receipts_valid_v1(output: str) -> bool:
             results.append((token, cls))
             if results != [("1", "done"), ("2", "done"), ("3", "exit")][:len(results)]:
                 return False
-    return results == [("1", "done"), ("2", "done"), ("3", "exit")]
+    return results == [("1", "done"), ("2", "done"), ("3", "exit")] and (
+        not diagnostics or (version_seen and configuration_seen))
 
 
 def root_peak_working_set(process):
@@ -377,8 +389,8 @@ def protocol(binary, kind, timeout, profile="baseline", child_environment=None, 
                         probe.get("stdout_eof") is True and probe.get("process_exit_code") == 0 and
                         probe.get("cleanup") == "owned-process-closed", "real GDB MI lifecycle proof missing")
                 output = probe.get("output", "")
-                require(mcpgdb_gdb_mi_receipts_valid_v1(output) and
-                        ("GNU gdb" in output or "GNU GDB" in output), "real GDB MI output missing")
+                require(mcpgdb_gdb_mi_receipts_valid_v1(output, diagnostics=True),
+                        "real GDB MI version/configuration output missing")
                 checks += 1
                 # This profile intentionally does not admit persistent debugger,
                 # clangd or hardware behavior; they need separate real fixtures.

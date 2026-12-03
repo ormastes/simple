@@ -34,7 +34,8 @@ use app.release.support_policy.{parse_support_policy, required_support_json}
 use app.release.windows_local_artifacts.{windows_rc1_artifact_names, check_windows_rc1_local_artifacts}
 use app.release.windows_package_artifacts.{WINDOWS_RC1_PACKAGE_NAME, WINDOWS_RC1_SIDECAR_NAME, windows_rc1_package_artifact_names,
     WindowsRc1PromotionEvidence, plan_windows_rc1_packaged_artifact_promotion, verify_windows_rc1_staged_promotion,
-    windows_rc1_staged_promotion_names, open_verified_windows_rc1_staged_artifact}
+    windows_rc1_staged_promotion_names, open_verified_windows_rc1_staged_artifact,
+    open_verified_windows_rc1_staged_batch, verify_windows_rc1_retained_batch}
 
 fn run_checked(command: text, arguments: [text]) -> text:
     val (stdout, _stderr, code) = process_run_bounded(command, arguments, 60000, 262144)
@@ -253,6 +254,19 @@ describe "Windows RC1 physical artifacts and persisted authority":
             expect(retained_file_read_exact_at(owner, 0u64, original.len()).unwrap()).to_equal(original)
             expect(retained_file_identity_unchanged(owner).unwrap()).to_equal(true)
             expect(owner.close()).to_equal(true)
+        step("Retain the complete ordered inventory simultaneously and verify the exact bytes before handoff")
+        var batch = open_verified_windows_rc1_staged_batch(root, candidate.version, candidate.attempt, recorded.state_digest,
+            "x86_64-pc-windows-msvc", staging_dir, plan).unwrap()
+        expect(batch.names).to_equal(windows_rc1_staged_promotion_names())
+        expect(batch.owners.len()).to_equal(10)
+        for index in 0..batch.names.len():
+            val bytes = file_read_under_root_bytes(artifacts, batch.names[index], 65536).unwrap()
+            expect(retained_file_read_exact_at(batch.owners[index], 0u64, bytes.len()).unwrap()).to_equal(bytes)
+        expect(verify_windows_rc1_retained_batch(root, candidate.version, candidate.attempt, recorded.state_digest, plan, batch).is_ok()).to_equal(true)
+        expect(verify_windows_rc1_retained_batch(root, candidate.version, candidate.attempt, pending.state_digest, plan, batch).is_err()).to_equal(true)
+        expect(batch.close()).to_equal(true)
+        expect(batch.close()).to_equal(false)
+        expect(verify_windows_rc1_retained_batch(root, candidate.version, candidate.attempt, recorded.state_digest, plan, batch).is_err()).to_equal(true)
         step("Reject a same-size staged artifact substitution without changing the selected source")
         val selected = file_read_under_root_bytes(artifacts, "simple.exe", 65536).unwrap()
         val substituted = text_to_bytes_linear("Isolated fixture simple.exe\n")
@@ -262,6 +276,8 @@ describe "Windows RC1 physical artifacts and persisted authority":
             "x86_64-pc-windows-msvc", staging_dir, plan))).to_contain("checksum records are stale")
         expect(open_verified_windows_rc1_staged_artifact(root, candidate.version, candidate.attempt, recorded.state_digest,
             "x86_64-pc-windows-msvc", staging_dir, plan, "simple.exe").is_err()).to_equal(true)
+        expect(open_verified_windows_rc1_staged_batch(root, candidate.version, candidate.attempt, recorded.state_digest,
+            "x86_64-pc-windows-msvc", staging_dir, plan).is_err()).to_equal(true)
         expect(file_read_under_root_bytes(artifacts, "simple.exe", 65536).unwrap()).to_equal(selected)
     it "rejects unadmitted and stale state, then validates exact physical files and rejects a missing file":
         val (root, artifacts, session, candidate) = fixture()

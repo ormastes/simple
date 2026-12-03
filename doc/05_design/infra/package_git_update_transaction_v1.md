@@ -23,7 +23,7 @@ and the new digest completes the new view. The selected lock entry must
 match the journal's source and commit. Recovery only replaces a view that
 matches one of the verified Git witnesses. Unknown bytes, targets or missing
 checkouts preserve the journal and stop the operation. Recovery synchronizes
-both directories before removing the journal and synchronizes the workspace
+both directories (whose supplied spellings must be exact canonical real paths) before removing the journal and synchronizes the workspace
 again after removal. Post-commit failures return a committed outcome that
 requires recovery.
 

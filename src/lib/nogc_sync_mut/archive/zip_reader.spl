@@ -557,3 +557,26 @@ pub fn bind_retained_flat_zip_members(file: RetainedFile, expected_names: [text]
     if (archive_hash.finish_hex() ?? "") != expected_archive_sha256:
         return Err("ZIP_RETAINED_ARCHIVE_DIGEST")
     Ok(receipts)
+
+# Verify one caller-owned, already-opened private staging file. The caller
+# remains responsible for membership, directory ownership and activation.
+# Preserve the retained cursor and reject incomplete readback.
+@allow(primitive_api) # reason: bounded byte ranges from retained ZIP member receipt
+pub fn verify_retained_zip_member_readback(file: RetainedFile, expected: RetainedZipMemberDigest) -> Result<bool, text>:
+    if not sha256_lower_hex_valid(expected.sha256):
+        return Err("ZIP_RETAINED_MEMBER_DIGEST_REQUIRED")
+    if file.size != expected.size:
+        return Err("ZIP_RETAINED_MEMBER_READBACK_SIZE")
+    retained_file_identity_unchanged(file)?
+    var hash = sha256_stream_v1_new()
+    var offset = 0u64
+    while offset < expected.size:
+        val remaining = expected.size - offset
+        val count = if remaining > 65536u64: 65536 else: remaining as i64
+        val chunk = retained_file_read_exact_at(file, offset, count)?
+        if not hash.update(chunk): return Err("ZIP_RETAINED_MEMBER_READBACK_HASH")
+        offset = offset + (count as u64)
+    retained_file_identity_unchanged(file)?
+    if (hash.finish_hex() ?? "") != expected.sha256:
+        return Err("ZIP_RETAINED_MEMBER_READBACK_DIGEST")
+    Ok(true)

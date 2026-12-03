@@ -19,7 +19,7 @@ use std.spec.{describe, it, expect, step}
 use app.pkg.archive_files.{publish_package_bytes_noreplace}
 use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.git_update_transaction.{GitUpdateJournal, GitUpdateRecoveryResult,
-    _git_update_encode_journal, _git_update_decode_journal, _git_update_recovery_decision,
+    _git_update_encode_journal, _git_update_decode_journal, _git_update_recovery_decision, _git_update_require_sync,
     recover_workspace_git_update}
 use app.pkg.git_update_cli.{run_workspace_git_recovery_command}
 use app.pkg.install.{create_package_link, package_link_matches}
@@ -113,6 +113,11 @@ fn _txn_exercise_recovery(project: text, journal: GitUpdateJournal, envelope: [u
             not publish_package_bytes_noreplace(project, GIT_UPDATE_JOURNAL, envelope)? or
             not create_package_link(packages, journal.alias, journal.new_target):
         return Err("Cannot stage interrupted old-lock fixture")
+    expect(recover_workspace_git_update(project + "/.").is_err()).to_be(true)
+    expect(path_entry_present(project + "/package.lock.sdn.view-writer")?).to_be(false)
+    expect(file_read_regular_no_follow_bounded_bytes(project + "/" + GIT_UPDATE_JOURNAL, 65536)?).to_equal(envelope)
+    expect(package_link_matches(view, journal.new_target)).to_be(true)
+    expect(file_read_regular_no_follow_bounded_bytes(lock_path, 4194304)?).to_equal(old_lock)
     expect(recover_workspace_git_update(project)?).to_equal(GitUpdateRecoveryResult.RestoredOldView)
     expect(package_link_matches(view, journal.old_target)).to_be(true)
     expect(file_read_regular_no_follow_bounded_bytes(lock_path, 4194304)?).to_equal(old_lock)
@@ -157,8 +162,20 @@ fn _txn_exercise_recovery_noop_and_malformed() -> Result<(), text>:
 
 @when(os="linux"):
 describe "Git workspace update interrupted on disk":
+    it "requires exact real workspace and package directory spelling before synchronization":
+        step("Prepare an isolated real workspace and package directory")
+        val raw = secure_temp_dir("/tmp", ".simple-git-sync-fixture-").unwrap()
+        val project = file_canonicalize(raw) ?? ""
+        expect(project == "").to_be(false)
+        expect(dir_create_all(project + "/packages")).to_be(true)
+        step("Accept the exact physical workspace and refuse alternate path spelling")
+        expect(_git_update_require_sync(project).is_ok()).to_be(true)
+        expect(_git_update_require_sync(project + "/").is_err()).to_be(true)
+        expect(_git_update_require_sync(project + "/.").is_err()).to_be(true)
+        expect(path_entry_present(project + "/" + GIT_UPDATE_JOURNAL).unwrap()).to_be(false)
     it "restores old or committed views against real Git clones without rewriting lock bytes":
         step("Create real Git clones for interrupted workspace recovery")
+        step("Refuse alternate workspace spelling and retain both view and journal before recovery")
         step("Recover an interrupted view using the exact old lock or committed new lock")
         step("Refuse conflicting witness bytes and preserve the physical journal")
         match _txn_exercise_interrupted_swap():

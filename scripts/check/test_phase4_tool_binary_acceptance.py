@@ -488,6 +488,20 @@ class GdbMiReceiptAdmissionTests(unittest.TestCase):
         self.assertTrue(acceptance.mcpgdb_gdb_mi_receipts_valid_v1(
             '~"GDB café 日本語 🐛 1^error"\r\n1^done\r\n2^done\r\n3^exit\r\n'))
 
+    def test_version_configuration_are_bound_to_command_intervals(self):
+        version = '~"GNU gdb (GDB) 18.1\\n"\n'
+        configuration = '~"This GDB was configured as follows:\\n"\n'
+        for transcript, expected in (
+            (version + '1^done\n' + configuration + '2^done\n3^exit\n', True),
+            (version + '1^done\n2^done\n3^exit\n', False),
+            (version + configuration + '1^done\n2^done\n3^exit\n', False),
+            (version.replace('~', '&') + '1^done\n' + configuration + '2^done\n3^exit\n', False),
+        ):
+            with self.subTest(transcript=transcript):
+                self.assertEqual(acceptance.mcpgdb_gdb_mi_receipts_valid_v1(transcript, diagnostics=True), expected)
+        oversize = '~"' + '\U0001f41b' * 262144 + '"\n1^done\n2^done\n3^exit\n'
+        self.assertFalse(acceptance.mcpgdb_gdb_mi_receipts_valid_v1(oversize))
+
     def test_stream_markers_cannot_replace_result_records(self):
         for text in ('~"1^done 2^done 3^exit"\n', '@"1^done"\n&"2^done 3^exit"\n',
                      '1^done\n~"2^done"\n3^exit\n'):

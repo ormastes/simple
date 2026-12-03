@@ -184,6 +184,28 @@ pub fn check_archived_candidate_provider_metadata(candidate: CandidateManifest, 
         return Err("Provider artifact does not bind the exact approved run and source")
     Ok(())
 
+# The reviewed producer emits this exact LF-terminated summary block from the
+# upload action outputs. The digest must be independently approved from the
+# authenticated attempt-scoped producer job and reviewed workflow revision.
+# A caller-provided digest does not by itself authenticate the job or summary.
+pub fn check_archived_candidate_attempt_summary(candidate: CandidateManifest, approved: ArchivedCandidateIdentity,
+        approved_summary_sha256: text, summary: [u8]) -> Result<(), text>:
+    _check_archived_candidate_pins(candidate, approved)?
+    if summary.len() == 0 or summary.len() > 4096 or not sha256_lower_hex_valid(approved_summary_sha256):
+        return Err("Attempt summary requires bounded bytes and an approved digest")
+    val digest = package_bytes_sha256(summary)?
+    if digest != approved_summary_sha256:
+        return Err("Attempt summary differs from the independently approved evidence")
+    val expected = "## Immutable candidate artifact identity\n\n" +
+        "- artifact-id: " + approved.artifact_id + "\n" +
+        "- artifact-digest: " + approved.archive_sha256 + "\n" +
+        "- artifact-name: " + approved.artifact_name + "\n" +
+        "- workflow-run-id: " + approved.run_id + "\n" +
+        "- workflow-run-attempt: " + approved.run_attempt + "\n"
+    if summary != text_to_bytes_linear(expected):
+        return Err("Producer summary does not bind the approved artifact to this exact attempt")
+    Ok(())
+
 pub fn check_archived_candidate_qualification(candidate: CandidateManifest, admission: ReleaseAdmission,
         acquisition: ArchivedCandidateAcquisition, support: [u8], qualification: [u8]) -> Result<(), text>:
     if candidate.version != "1.0.0-rc.1" or acquisition.target != REQUIRED_WINDOWS_TARGET:
@@ -264,6 +286,15 @@ pub fn check_archived_candidate_provider_archive(candidate: CandidateManifest, a
         run_record: text, artifact_record: text, file: RetainedFile) -> Result<(), text>:
     check_archived_candidate_provider_metadata(candidate, approved, run_record, artifact_record)?
     _check_archive_bytes(file, approved)
+
+# Stronger read-only handoff: verify the independently approved attempt summary,
+# the authenticated metadata and the retained archive before extraction. A
+# producer without the reviewed summary step cannot use this profile.
+pub fn check_archived_candidate_attempt_archive(candidate: CandidateManifest, approved: ArchivedCandidateIdentity,
+        run_record: text, artifact_record: text, approved_summary_sha256: text, summary: [u8],
+        file: RetainedFile) -> Result<(), text>:
+    check_archived_candidate_attempt_summary(candidate, approved, approved_summary_sha256, summary)?
+    check_archived_candidate_provider_archive(candidate, approved, run_record, artifact_record, file)
 
 fn _read_archived_candidate_status(root: text, version: text, attempt: i64, state_digest: text) -> Result<CandidateStatus, text>:
     val promotion = plan_persisted_candidate_promotion(root, version, attempt, state_digest)

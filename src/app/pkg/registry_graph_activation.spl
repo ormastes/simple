@@ -354,6 +354,8 @@ pub struct VerifiedRegistryGraphBytes:
     @allow(primitive_api) # reason: bounded count of verified graph package nodes
     packages: i64
     proof: PackageGenerationByteProof
+    # Positive reachability evidence only; never authority to reclaim another root.
+    retained_payload_roots: [text]
 
 pub fn verify_active_registry_graph_bytes(parent: text, registry: text,
         root_package: text) -> Result<VerifiedRegistryGraphBytes, text>:
@@ -383,7 +385,11 @@ pub fn verify_active_registry_graph_bytes(parent: text, registry: text,
     if not sha256_lower_hex_valid(path_basename(root)):
         return Err("Graph verification requires the owned package slot")
     val directory = path_dirname(root)
+    val prefix = if directory.ends_with("/"): directory else: directory + "/"
+    if directory == "" or root != prefix + path_basename(root):
+        return Err("Graph verification requires an exact owned package slot")
     var seen: Dict<text, text> = {}
+    var retained_payload_roots: [text] = []
     var files = 0
     var bytes = 0
     for node in nodes:
@@ -392,10 +398,14 @@ pub fn verify_active_registry_graph_bytes(parent: text, registry: text,
         if seen.contains_key(name):
             return Err("Active graph contains duplicate package nodes")
         if path_dirname(location) != directory or not sha256_lower_hex_valid(path_basename(location)) or
-                (name == root_package and location != root):
+                location != prefix + path_basename(location) or (name == root_package and location != root):
             return Err("Graph node generation lies outside the owned slot directory")
         seen[name] = location
         val proof = _verify_active_registry_graph_node(node, registry, name, location)?
+        val payload = location + "/" + _release_text(node, "generation")?
+        if retained_payload_roots.contains(payload):
+            return Err("Active graph contains duplicate generation roots")
+        retained_payload_roots.push(payload)
         files = proof.file_count + files
         bytes = proof.bytes + bytes
     if not seen.contains_key(root_package):
@@ -405,7 +415,7 @@ pub fn verify_active_registry_graph_bytes(parent: text, registry: text,
     if package_bytes_sha256(current)? != pointer_digest:
         return Err("Active graph pointer changed during verification")
     Ok(VerifiedRegistryGraphBytes(pointer_sha256: pointer_digest, packages: nodes.len(),
-        proof: PackageGenerationByteProof(file_count: files, bytes: bytes)))
+        proof: PackageGenerationByteProof(file_count: files, bytes: bytes), retained_payload_roots: retained_payload_roots))
 
 fn _verify_active_registry_graph_node(node: SdnValue, registry: text, name: text,
         parent: text) -> Result<PackageGenerationByteProof, text>:

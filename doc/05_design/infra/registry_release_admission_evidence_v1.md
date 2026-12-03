@@ -101,3 +101,24 @@ These new cases remain authored and unexecuted until that compiler is
 available. The earlier native diagnostic does not qualify these changes.
 Publish-only suspensions and durable authenticated admission remain an
 independent authority concern.
+
+### Protected catalog transition planning
+
+`plan_release_admission_transition_v1` re-runs full evidence validation against
+an independently supplied catalog base, copies the validated catalog, and
+appends only a newly admitted release. An exact replay returns an unchanged
+catalog digest, never a duplicate. The complete proposed successor is checked
+again by the existing catalog digest owner (including bounds and immutable
+publisher bindings). The typed plan returns both base and successor hashes and
+the actual successor rows for the protected writer/exporter. A stale base is
+rejected; the plan is not a durable CAS, signed decision or authorization token.
+The protected writer must still hold and recheck the current catalog, policy,
+namespace and provider authority before committing the exact successor; no
+private storage or provider writes are introduced by this API.
+
+The modern admission SSpec includes real fixture transitions for new admission,
+exact replay, stale base refusal and an admitted successor exported by the
+existing unsigned snapshot owner. Execute the same focused admission spec with
+an admitted source-matched FullCLI and `--assert-ran`. Authored cases are not
+native proof; the durable transaction and actual provider registration remain
+open.

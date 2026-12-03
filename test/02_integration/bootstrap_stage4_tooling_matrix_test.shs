@@ -20,7 +20,11 @@ mkdir -p "$fake_root/scripts/bootstrap" "$fake_root/scripts/check/cert/redeploy_
 
 cp "$repo_root/scripts/bootstrap/stage4-tools-only.sh" "$fake_root/scripts/bootstrap/"
 cp "${STAGE4_TEST_MATRIX_SOURCE:-$repo_root/scripts/bootstrap/stage4-tooling-matrix.shs}" "$fake_root/scripts/bootstrap/stage4-tooling-matrix.shs"
-cp "$repo_root/scripts/bootstrap/run-process-group-timeout.shs" "$fake_root/scripts/bootstrap/"
+# Keep the timeout owner in its actual source tree: it resolves shared RSS
+# policy, watchdog and platform session helpers relative to its own location.
+STAGE4_TEST_REAL_TIMEOUT_RUNNER="$repo_root/scripts/bootstrap/run-process-group-timeout.shs"
+export STAGE4_TEST_REAL_TIMEOUT_RUNNER
+printf '%s\n' '#!/bin/sh' 'exec sh "$STAGE4_TEST_REAL_TIMEOUT_RUNNER" "$@"' >"$fake_root/scripts/bootstrap/run-process-group-timeout.shs"
 chmod +x "$fake_root/scripts/bootstrap/stage4-tools-only.sh" \
   "$fake_root/scripts/bootstrap/stage4-tooling-matrix.shs" \
   "$fake_root/scripts/bootstrap/run-process-group-timeout.shs"
@@ -152,6 +156,7 @@ fake_linker="$fake_root/fake-linker"
 printf '%s\n' \
   '#!/bin/sh' \
   'set -eu' \
+  'if [ "${1:-}" = --version ]; then printf "clang version 0.0 synthetic test linker\n"; exit 0; fi' \
   'printf "%s\t%s\t%s\t%s\n" "${STAGE4_MATRIX_ID:-missing}" "${STAGE4_MATRIX_TASK_ID:-missing}" "$HOME" "$TMPDIR" >>"$FAKE_TASK_AUDIT"' \
   'fake_active=' \
   'if [ "${FAKE_GATE_DELAY:-0}" != 0 ]; then' \
@@ -374,6 +379,62 @@ printf 'fake smux suite spec\n' >"$fake_root/test/01_unit/os/smux/fake_spec.spl"
 
 runner="$fake_root/scripts/bootstrap/stage4-tooling-matrix.shs"
 common_args="--source-root=$fake_root --compiler-manifest=$manifest --cli-journal=$fake_root/build/journals/cli.env --mcp-journal=$fake_root/build/journals/mcp.env --lsp-journal=$fake_root/build/journals/lsp.env --linker=$fake_linker --timeout-seconds=30 --build-jobs=16"
+
+
+# Focused SSpec entry points share the existing synthetic Stage3/journal fixture.
+# The fake linker checks orchestration only; no fixture output is a native tool.
+if [ "${1:-}" = --link-contract ]; then
+  (
+    cd "$fake_root"
+    export TMPDIR="$fixture" FAKE_SLEEP_TASK=none
+    publish_dir=build/stage4-tools/contract-cli
+    "$fake_root/scripts/bootstrap/stage4-tools-only.sh" \
+      "--compiler-manifest=$manifest" --tool-compile-journal=build/journals/cli.env \
+      --cache-dir=build/mini_cache_stage4_contract_cli "--publish-dir=$publish_dir" \
+      --tool-id=cli --entry=src/app/cli/main.spl "--linker=$fake_linker"
+    receipt="$publish_dir/ToolingLinkReceiptV1.env"
+    [ -s "$publish_dir/simple" ] && [ -f "$receipt" ] || fail "link output absent"
+    grep -Fxq "tool_id=cli" "$receipt" || fail "link tool identity"
+    grep -Fxq "compiler_manifest_hash=$manifest_hash" "$receipt" || fail "link manifest identity"
+    grep -Fxq "output_hash=$(hash_file "$publish_dir/simple")" "$receipt" || fail "link output digest"
+    grep -Fxq 'compiler_sources_compiled=0' "$receipt" || fail "link compiler scope"
+    grep -Fxq 'help_smoke_passed=false' "$receipt" || fail "link cannot attest help smoke"
+    grep -Fxq 'version_smoke_passed=false' "$receipt" || fail "link cannot attest version smoke"
+    # A separately prepared journal with a mismatched source digest must not publish.
+    sed "s/^source_hash=.*/source_hash=$producer_hash/" build/journals/cli.env >build/journals/refused.env
+    if "$fake_root/scripts/bootstrap/stage4-tools-only.sh" \
+      "--compiler-manifest=$manifest" --tool-compile-journal=build/journals/refused.env \
+      --cache-dir=build/mini_cache_stage4_contract_refused --publish-dir=build/stage4-tools/contract-refused \
+      --tool-id=cli --entry=src/app/cli/main.spl "--linker=$fake_linker"; then
+      fail "mismatched journal published"
+    fi
+    [ ! -e build/stage4-tools/contract-refused ] || fail "refused publication remained"
+    printf 'STAGE4 LINK CONTRACT PASS\n'
+  )
+  exit 0
+fi
+
+if [ "${1:-}" = --receipt-contract ]; then
+  # Verify actual matrix reuse against the independent journal, not a source substring.
+  # This mode is for the POSIX scheduler host used by the Stage4 matrix.
+  # shellcheck disable=SC2086
+  "$runner" --matrix-id=receipt-contract --scope=link-only $common_args --build-jobs=3
+  receipt="$fake_root/build/stage4-tools/receipt-contract_cli/ToolingLinkReceiptV1.env"
+  [ -f "$receipt" ] || fail "matrix link receipt absent"
+  cp "$receipt" "$fixture/expected-link-receipt.env"
+  before=$(wc -l <"$FAKE_LINK_COUNT" | tr -d ' ')
+  for receipt_field in entry_object_hash source_set_hash object_set_hash; do
+    sed "s/^$receipt_field=.*/$receipt_field=$producer_hash/" "$fixture/expected-link-receipt.env" >"$receipt"
+    # shellcheck disable=SC2086
+    "$runner" --matrix-id=receipt-contract --scope=link-only --resume $common_args --build-jobs=3
+    cmp "$receipt" "$fixture/expected-link-receipt.env" || fail "stale $receipt_field retained"
+    after=$(wc -l <"$FAKE_LINK_COUNT" | tr -d ' ')
+    [ "$after" -eq "$((before+1))" ] || fail "stale $receipt_field did not relink exactly one tool"
+    before=$after
+  done
+  printf 'STAGE4 RECEIPT CONTRACT PASS\n'
+  exit 0
+fi
 
 run_signal_cleanup_contract() {
 # TERM owns the exact active worker groups, waits for them, writes a partial
