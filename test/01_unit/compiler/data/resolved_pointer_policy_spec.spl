@@ -1,0 +1,337 @@
+# @cover src/compiler/35.semantics/perf/resolved_pointer_policy.spl 85%
+"""
+## Purpose and audience
+Verifies deterministic pointer implementation policy resolution, source-vs-SDN
+canonical digest parity, conflicting-pin refusal with dual provenance,
+specificity ordering, safety/ABI hard-constraint intersection, fail-closed
+profile admission for `auto`, and deterministic explain output (PTR-POLICY-01).
+Category: Compiler / Data Policy.
+## Operator workflow
+bin/simple test test/01_unit/compiler/data/resolved_pointer_policy_spec.spl
+"""
+# @req PTR-POLICY-01
+
+use std.spec.*
+use compiler.common.data.data_schema_contracts.*
+use compiler.semantics.perf.resolved_pointer_policy.*
+
+fn expr_origin() -> PointerSiteOriginV1:
+    pointer_site_origin_v1(
+        "compiler.ast.ExprPool.left",
+        "compiler.ast.ExprPool",
+        "compiler.ast",
+        "aarch64-unknown-linux-gnu",
+        "cranelift"
+    )
+
+fn all_pointer_impls() -> [PointerImplKindV1]:
+    [
+        PointerImplKindV1.LocalIndex,
+        PointerImplKindV1.GenerationalLocal,
+        PointerImplKindV1.GroupSnapshot,
+        PointerImplKindV1.GroupGenerational,
+        PointerImplKindV1.DurableRef,
+        PointerImplKindV1.ScopedPhysicalPin
+    ]
+
+describe "Resolved pointer policy (PTR-POLICY-01)":
+    it "registers Pointer kind code 3 and round-trips all six pointer implementation tokens":
+        # @req PTR-POLICY-01
+        step("Verify DataPolicyKindV1 numeric codes preserve Layout/Collection and add Pointer")
+        expect(data_policy_kind_code_v1(DataPolicyKindV1.Layout)).to_equal(1)
+        expect(data_policy_kind_code_v1(DataPolicyKindV1.Collection)).to_equal(2)
+        expect(data_policy_kind_code_v1(DataPolicyKindV1.Pointer)).to_equal(3)
+
+        step("Verify every PointerImplKindV1 token round-trips and unknown tokens fail")
+        val pairs = [
+            (PointerImplKindV1.LocalIndex, "local_index"),
+            (PointerImplKindV1.GenerationalLocal, "generational_local"),
+            (PointerImplKindV1.GroupSnapshot, "group_snapshot"),
+            (PointerImplKindV1.GroupGenerational, "group_generational"),
+            (PointerImplKindV1.DurableRef, "durable_ref"),
+            (PointerImplKindV1.ScopedPhysicalPin, "scoped_physical_pin")
+        ]
+        for pair in pairs:
+            val tok = pointer_impl_token_v1(pair.0)
+            expect(tok).to_equal(pair.1)
+            val parsed = pointer_impl_from_token_v1(tok).unwrap()
+            expect(pointer_impl_token_v1(parsed)).to_equal(pair.1)
+        expect(pointer_impl_from_token_v1("raw_ptr").is_err()).to_equal(true)
+
+    it "produces byte-identical canonical_policy_digest for equivalent source and SDN pins while keeping provenance":
+        # @req PTR-POLICY-01
+        step("Create equivalent source @pointer_impl pin and SDN ExactSite pin")
+        val src_rules = pointer_source_rules_v1(
+            "compiler.ast.ExprPool.left", "group_generational",
+            "src/compiler/10.frontend/expr_pool.spl", 42, "compiler.ast"
+        ).unwrap()
+        val sdn_rule = pointer_sdn_rule_v1(
+            DataRuleSpecificityV1.ExactSite, "compiler.ast.ExprPool.left",
+            "group_generational", true, "config/data_policy/expr_pool.sdn", 14, "compiler.ast"
+        ).unwrap()
+
+        val from_src = resolved_pointer_policy_for_site_v1(
+            expr_origin(), src_rules, all_pointer_impls(), [],
+            "new_snapshot", "layout-dig-1", "col-dig-1", None, "schema-dig-1", 800
+        ).unwrap()
+        val from_sdn = resolved_pointer_policy_for_site_v1(
+            expr_origin(), [sdn_rule], all_pointer_impls(), [],
+            "new_snapshot", "layout-dig-1", "col-dig-1", None, "schema-dig-1", 800
+        ).unwrap()
+        var both_rules = src_rules
+        both_rules.push(sdn_rule)
+        val from_both = resolved_pointer_policy_for_site_v1(
+            expr_origin(), both_rules, all_pointer_impls(), [],
+            "new_snapshot", "layout-dig-1", "col-dig-1", None, "schema-dig-1", 800
+        ).unwrap()
+
+        step("Verify canonical digests are byte-identical while provenance distinguishes SPL and SDN")
+        expect(from_src.contract_version).to_equal(RESOLVED_POINTER_POLICY_CONTRACT_V1)
+        expect(pointer_impl_token_v1(from_src.selected_impl)).to_equal("group_generational")
+        expect(from_src.canonical_policy_digest.len()).to_equal(64)
+        expect(from_src.canonical_policy_digest).to_equal(from_sdn.canonical_policy_digest)
+        expect(from_src.canonical_policy_digest).to_equal(from_both.canonical_policy_digest)
+        expect(data_decl_provenance_text_v1(from_src.provenances[0])).to_equal("spl:src/compiler/10.frontend/expr_pool.spl:42")
+        expect(data_decl_provenance_text_v1(from_sdn.provenances[0])).to_equal("sdn:config/data_policy/expr_pool.sdn:14")
+        expect(from_src.decision_reason).to_equal("explicit-policy-choice")
+
+    it "fails closed on conflicting pins and cites both provenances in either order":
+        # @req PTR-POLICY-01
+        step("Combine a source pin with a disagreeing SDN pin")
+        val src_rules = pointer_source_rules_v1(
+            "compiler.ast.ExprPool.left", "group_generational",
+            "src/compiler/10.frontend/expr_pool.spl", 42, "compiler.ast"
+        ).unwrap()
+        val sdn_conflict = pointer_sdn_rule_v1(
+            DataRuleSpecificityV1.ExactSite, "compiler.ast.ExprPool.left",
+            "group_snapshot", true, "config/data_policy/expr_pool.sdn", 19, "compiler.ast"
+        ).unwrap()
+        val fwd = resolved_pointer_policy_for_site_v1(
+            expr_origin(), [src_rules[0], sdn_conflict], all_pointer_impls(), [],
+            "next_build", "", "", None, "schema-1", 800
+        )
+        val bwd = resolved_pointer_policy_for_site_v1(
+            expr_origin(), [sdn_conflict, src_rules[0]], all_pointer_impls(), [],
+            "next_build", "", "", None, "schema-1", 800
+        )
+
+        step("Verify both orders fail and cite both provenance locations")
+        expect(fwd.is_err()).to_equal(true)
+        expect(bwd.is_err()).to_equal(true)
+        val err_msg = fwd.unwrap_err()
+        expect(err_msg).to_equal(bwd.unwrap_err())
+        expect(err_msg.contains("spl:src/compiler/10.frontend/expr_pool.spl:42")).to_equal(true)
+        expect(err_msg.contains("sdn:config/data_policy/expr_pool.sdn:19")).to_equal(true)
+
+    it "applies ExactSite > OwningType > Module > ProjectDefault specificity order and ignores other kinds":
+        # @req PTR-POLICY-01
+        step("Create rules at all four specificity levels plus an unrelated layout pin")
+        val proj = pointer_sdn_rule_v1(
+            DataRuleSpecificityV1.ProjectDefault, "*", "durable_ref", false, "cfg.sdn", 1, "compiler.ast"
+        ).unwrap()
+        val mod_r = pointer_sdn_rule_v1(
+            DataRuleSpecificityV1.Module, "compiler.ast", "group_snapshot", false, "cfg.sdn", 2, "compiler.ast"
+        ).unwrap()
+        val type_r = pointer_sdn_rule_v1(
+            DataRuleSpecificityV1.OwningType, "compiler.ast.ExprPool", "generational_local", false, "cfg.sdn", 3, "compiler.ast"
+        ).unwrap()
+        val site_r = pointer_sdn_rule_v1(
+            DataRuleSpecificityV1.ExactSite, "compiler.ast.ExprPool.left", "group_generational", false, "cfg.sdn", 4, "compiler.ast"
+        ).unwrap()
+        val other_site = pointer_sdn_rule_v1(
+            DataRuleSpecificityV1.ExactSite, "compiler.ast.ExprPool.right", "local_index", true, "cfg.sdn", 5, "compiler.ast"
+        ).unwrap()
+        val layout_pin = data_policy_rule_v1(
+            DataPolicyKindV1.Layout, "compiler.ast.ExprPool.left", DataRuleSpecificityV1.ExactSite,
+            DataRuleStrengthV1.Pin, "column", false,
+            data_decl_provenance_v1(DataDeclOriginV1.Sdn, "cfg.sdn", 6, "compiler.ast")
+        )
+
+        step("Verify each specificity tier wins over broader tiers")
+        val r_proj = resolved_pointer_policy_for_site_v1(
+            expr_origin(), [proj, other_site, layout_pin], all_pointer_impls(), [], "next_build", "", "", None, "", 800
+        ).unwrap()
+        expect(pointer_impl_token_v1(r_proj.selected_impl)).to_equal("durable_ref")
+
+        val r_mod = resolved_pointer_policy_for_site_v1(
+            expr_origin(), [proj, mod_r], all_pointer_impls(), [], "next_build", "", "", None, "", 800
+        ).unwrap()
+        expect(pointer_impl_token_v1(r_mod.selected_impl)).to_equal("group_snapshot")
+
+        val r_type = resolved_pointer_policy_for_site_v1(
+            expr_origin(), [proj, mod_r, type_r], all_pointer_impls(), [], "next_build", "", "", None, "", 800
+        ).unwrap()
+        expect(pointer_impl_token_v1(r_type.selected_impl)).to_equal("generational_local")
+
+        val r_site = resolved_pointer_policy_for_site_v1(
+            expr_origin(), [proj, mod_r, type_r, site_r], all_pointer_impls(), [], "next_build", "", "", None, "", 800
+        ).unwrap()
+        expect(pointer_impl_token_v1(r_site.selected_impl)).to_equal("group_generational")
+
+    it "intersects safety and ABI hard constraints before selecting or admitting pins":
+        # @req PTR-POLICY-01
+        step("Apply cross_owner_copy and recyclable_slot hard constraints with auto selection")
+        val auto_rules = pointer_source_rules_v1(
+            "compiler.ast.ExprPool.left", "auto", "expr.spl", 10, "compiler.ast"
+        ).unwrap()
+        expect(auto_rules.len()).to_equal(0)
+
+        val constrained = resolved_pointer_policy_for_site_v1(
+            expr_origin(), auto_rules,
+            [PointerImplKindV1.LocalIndex, PointerImplKindV1.GenerationalLocal, PointerImplKindV1.GroupSnapshot, PointerImplKindV1.GroupGenerational],
+            ["recyclable_slot", "cross_owner_copy"],
+            "exclusive_live", "", "", None, "schema-1", 800
+        ).unwrap()
+
+        step("Verify unsafe candidates are rejected with explicit reasons and canonical order")
+        expect(pointer_impl_token_v1(constrained.selected_impl)).to_equal("group_generational")
+        expect(constrained.allowed_impls.len()).to_equal(1)
+        expect(constrained.rejected_impls.len()).to_equal(3)
+        expect(constrained.rejected_impls[0]).to_equal("generational_local:disallowed-by-cross_owner_copy")
+        expect(constrained.rejected_impls[1]).to_equal("group_snapshot:disallowed-by-recyclable_slot")
+        expect(constrained.rejected_impls[2]).to_equal("local_index:disallowed-by-cross_owner_copy,recyclable_slot")
+
+        step("Verify constraint reordering keeps canonical_policy_digest identical")
+        val reordered = resolved_pointer_policy_for_site_v1(
+            expr_origin(), auto_rules,
+            [PointerImplKindV1.LocalIndex, PointerImplKindV1.GenerationalLocal, PointerImplKindV1.GroupSnapshot, PointerImplKindV1.GroupGenerational],
+            ["cross_owner_copy", "recyclable_slot"],
+            "exclusive_live", "", "", None, "schema-1", 800
+        ).unwrap()
+        expect(reordered.canonical_policy_digest).to_equal(constrained.canonical_policy_digest)
+
+        step("Verify pinning a constraint-rejected or disallowed impl fails closed")
+        val bad_pin = pointer_source_rules_v1(
+            "compiler.ast.ExprPool.left", "local_index", "expr.spl", 15, "compiler.ast"
+        ).unwrap()
+        val pinned_unsafe = resolved_pointer_policy_for_site_v1(
+            expr_origin(), bad_pin,
+            [PointerImplKindV1.LocalIndex, PointerImplKindV1.GroupGenerational],
+            ["cross_owner_copy"],
+            "next_build", "", "", None, "schema-1", 800
+        )
+        expect(pinned_unsafe.is_err()).to_equal(true)
+        expect(pinned_unsafe.unwrap_err().contains("cross_owner_copy")).to_equal(true)
+
+        val outside_pin = pointer_source_rules_v1(
+            "compiler.ast.ExprPool.left", "durable_ref", "expr.spl", 16, "compiler.ast"
+        ).unwrap()
+        val pinned_outside = resolved_pointer_policy_for_site_v1(
+            expr_origin(), outside_pin,
+            [PointerImplKindV1.GroupGenerational],
+            [],
+            "next_build", "", "", None, "schema-1", 800
+        )
+        expect(pinned_outside.is_err()).to_equal(true)
+
+    it "admits valid profiles for auto and falls back deterministically on stale, mismatched, low-coverage, or ineligible profiles":
+        # @req PTR-POLICY-01
+        val candidates = [PointerImplKindV1.GroupSnapshot, PointerImplKindV1.GroupGenerational, PointerImplKindV1.DurableRef]
+        val expected_schema = "schema-abc123"
+
+        step("Admit a fresh, matching, high-coverage profile recommending an eligible impl")
+        val good_prof = pointer_profile_evidence_v1(
+            "prof-digest-01", "aarch64-unknown-linux-gnu", expected_schema, "group_generational", 920, false
+        )
+        val admitted = resolved_pointer_policy_for_site_v1(
+            expr_origin(), [], candidates, [], "next_build", "", "", Some(good_prof), expected_schema, 800
+        ).unwrap()
+        expect(pointer_impl_token_v1(admitted.selected_impl)).to_equal("group_generational")
+        expect(admitted.consumed_profile_digest).to_equal("prof-digest-01")
+        expect(admitted.decision_reason).to_equal("profile-admitted")
+
+        step("Reject stale, wrong-target, wrong-schema, low-coverage, and ineligible profiles with deterministic default fallback")
+        val stale_prof = pointer_profile_evidence_v1(
+            "prof-stale", "aarch64-unknown-linux-gnu", expected_schema, "group_generational", 950, true
+        )
+        val r_stale = resolved_pointer_policy_for_site_v1(
+            expr_origin(), [], candidates, [], "next_build", "", "", Some(stale_prof), expected_schema, 800
+        ).unwrap()
+        expect(pointer_impl_token_v1(r_stale.selected_impl)).to_equal("group_snapshot")
+        expect(r_stale.consumed_profile_digest).to_equal("")
+        expect(r_stale.decision_reason).to_equal("profile-stale-fallback")
+
+        val wrong_target = pointer_profile_evidence_v1(
+            "prof-x86", "x86_64-unknown-linux-gnu", expected_schema, "group_generational", 950, false
+        )
+        val r_target = resolved_pointer_policy_for_site_v1(
+            expr_origin(), [], candidates, [], "next_build", "", "", Some(wrong_target), expected_schema, 800
+        ).unwrap()
+        expect(pointer_impl_token_v1(r_target.selected_impl)).to_equal("group_snapshot")
+        expect(r_target.decision_reason).to_equal("profile-target-mismatch-fallback")
+
+        val wrong_schema = pointer_profile_evidence_v1(
+            "prof-old-schema", "aarch64-unknown-linux-gnu", "schema-other", "group_generational", 950, false
+        )
+        val r_schema = resolved_pointer_policy_for_site_v1(
+            expr_origin(), [], candidates, [], "next_build", "", "", Some(wrong_schema), expected_schema, 800
+        ).unwrap()
+        expect(pointer_impl_token_v1(r_schema.selected_impl)).to_equal("group_snapshot")
+        expect(r_schema.decision_reason).to_equal("profile-schema-mismatch-fallback")
+
+        val low_cov = pointer_profile_evidence_v1(
+            "prof-low-cov", "aarch64-unknown-linux-gnu", expected_schema, "group_generational", 450, false
+        )
+        val r_cov = resolved_pointer_policy_for_site_v1(
+            expr_origin(), [], candidates, [], "next_build", "", "", Some(low_cov), expected_schema, 800
+        ).unwrap()
+        expect(pointer_impl_token_v1(r_cov.selected_impl)).to_equal("group_snapshot")
+        expect(r_cov.decision_reason).to_equal("profile-low-coverage-fallback")
+
+        val unsafe_rec = pointer_profile_evidence_v1(
+            "prof-unsafe", "aarch64-unknown-linux-gnu", expected_schema, "local_index", 990, false
+        )
+        val r_ineligible = resolved_pointer_policy_for_site_v1(
+            expr_origin(), [], [PointerImplKindV1.LocalIndex, PointerImplKindV1.GroupGenerational],
+            ["cross_owner_copy"], "next_build", "", "", Some(unsafe_rec), expected_schema, 800
+        ).unwrap()
+        expect(pointer_impl_token_v1(r_ineligible.selected_impl)).to_equal("group_generational")
+        expect(r_ineligible.consumed_profile_digest).to_equal("")
+        expect(r_ineligible.decision_reason).to_equal("profile-ineligible-impl-fallback")
+        expect(r_ineligible.rejected_impls[0]).to_equal("local_index:disallowed-by-cross_owner_copy")
+
+        val r_none = resolved_pointer_policy_for_site_v1(
+            expr_origin(), [], candidates, [], "report_only", "", "", None, expected_schema, 800
+        ).unwrap()
+        expect(pointer_impl_token_v1(r_none.selected_impl)).to_equal("group_snapshot")
+        expect(r_none.decision_reason).to_equal("no-profile-deterministic-default")
+
+    it "validates application modes, rejects malformed inputs, and renders deterministic explain output":
+        # @req PTR-POLICY-01
+        step("Verify all six application modes succeed and invalid mode fails")
+        val modes = ["report_only", "next_build", "next_instance", "new_snapshot", "exclusive_live", "shared_safe_point"]
+        for mode in modes:
+            val res = resolved_pointer_policy_for_site_v1(
+                expr_origin(), [], [PointerImplKindV1.GroupGenerational], [], mode, "", "", None, "", 0
+            )
+            expect(res.is_ok()).to_equal(true)
+        expect(resolved_pointer_policy_for_site_v1(
+            expr_origin(), [], [PointerImplKindV1.GroupGenerational], [], "live_magic", "", "", None, "", 0
+        ).is_err()).to_equal(true)
+
+        step("Generate deterministic multi-line explain output and verify all required fields")
+        val sdn_pin = pointer_sdn_rule_v1(
+            DataRuleSpecificityV1.OwningType, "compiler.ast.ExprPool", "group_generational",
+            true, "config/data_policy/expr_pool.sdn", 22, "compiler.ast"
+        ).unwrap()
+        val policy = resolved_pointer_policy_for_site_v1(
+            expr_origin(), [sdn_pin],
+            [PointerImplKindV1.LocalIndex, PointerImplKindV1.GroupGenerational],
+            ["cross_owner_copy"],
+            "new_snapshot", "lay-ref-9", "col-ref-3", None, "schema-1", 800
+        ).unwrap()
+        val explained = pointer_policy_explain_v1(policy)
+        expect(explained).to_equal(pointer_policy_explain_v1(policy))
+        expect(explained.contains("site=compiler.ast.ExprPool.left")).to_equal(true)
+        expect(explained.contains("owner=compiler.ast.ExprPool")).to_equal(true)
+        expect(explained.contains("target=aarch64-unknown-linux-gnu")).to_equal(true)
+        expect(explained.contains("backend=cranelift")).to_equal(true)
+        expect(explained.contains("mode=new_snapshot")).to_equal(true)
+        expect(explained.contains("selected_impl=group_generational")).to_equal(true)
+        expect(explained.contains("allowed=[group_generational]")).to_equal(true)
+        expect(explained.contains("rejected=[local_index:disallowed-by-cross_owner_copy]")).to_equal(true)
+        expect(explained.contains("constraints=[cross_owner_copy]")).to_equal(true)
+        expect(explained.contains("provenance=[sdn:config/data_policy/expr_pool.sdn:22]")).to_equal(true)
+        expect(explained.contains("profile_digest=")).to_equal(true)
+        expect(explained.contains("reason=explicit-policy-choice")).to_equal(true)
+        expect(explained.contains("canonical_policy_digest={policy.canonical_policy_digest}")).to_equal(true)

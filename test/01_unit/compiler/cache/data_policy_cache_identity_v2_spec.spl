@@ -1,0 +1,251 @@
+# @cover src/compiler/00.common/cache_contract/data_policy_cache_identity_v1.spl 85%
+"""
+## Purpose and audience
+Verifies data-policy cache identity V2 partitioning (semantic vs physical/pointer/
+profile/ABI/target vs instrumentation), session start/stop invariance, and
+fail-closed V2 artifact admission including truncation, target mismatch, public
+layout ABI mismatch, unknown required capabilities, and fresh process-local
+owner instance minting (PTR-CACHE-01).
+Category: Compiler / Cache Identity.
+## Operator workflow
+bin/simple test test/01_unit/compiler/cache/data_policy_cache_identity_v2_spec.spl
+"""
+# @req PTR-CACHE-01
+
+use std.spec.*
+use compiler.common.cache_contract.data_policy_cache_identity_v1.*
+
+fn base_key_v2() -> DataPolicyCacheIdentityV2:
+    data_policy_cache_key_v2(
+        "sch-v1",
+        "exp-v1",
+        "layout-aos",
+        "col-hash",
+        "ptr-group-gen",
+        "prof-001",
+        "pub-abi-v1",
+        "aarch64-unknown-linux-gnu",
+        "codec-v2",
+        false,
+        "aapcs64",
+        1
+    )
+
+fn valid_scope_v2(key: DataPolicyCacheIdentityV2) -> DataPolicyArtifactScopeV2:
+    DataPolicyArtifactScopeV2(
+        contract_version: DATA_POLICY_CACHE_CONTRACT_V2,
+        snapshot_id: "snap-100",
+        artifact_digest: key.combined_cache_key,
+        rr_complete: true,
+        corrupt: false,
+        truncated: false,
+        generation: 7,
+        public_layout_abi_digest: key.public_layout_abi_digest,
+        target_triple: "aarch64-unknown-linux-gnu",
+        required_capabilities: ["ptr_policy_v1", "gen_arena_v1"]
+    )
+
+describe "Data-policy cache identity V2 and artifact admission (PTR-CACHE-01)":
+    it "preserves semantic_digest across pure layout, pointer, profile, ABI, and target changes while changing physical_digest":
+        # @req PTR-CACHE-01
+        step("Compute baseline V2 key and vary physical-plan dimensions independently")
+        expect(DATA_POLICY_CACHE_CONTRACT_V1).to_equal(1)
+        expect(DATA_POLICY_CACHE_CONTRACT_V2).to_equal(2)
+
+        val base = base_key_v2()
+        val layout_diff = data_policy_cache_key_v2(
+            "sch-v1", "exp-v1", "layout-soa", "col-hash", "ptr-group-gen",
+            "prof-001", "pub-abi-v1", "aarch64-unknown-linux-gnu", "codec-v2",
+            false, "aapcs64", 1
+        )
+        val pointer_diff = data_policy_cache_key_v2(
+            "sch-v1", "exp-v1", "layout-aos", "col-hash", "ptr-local-index",
+            "prof-001", "pub-abi-v1", "aarch64-unknown-linux-gnu", "codec-v2",
+            false, "aapcs64", 1
+        )
+        val profile_diff = data_policy_cache_key_v2(
+            "sch-v1", "exp-v1", "layout-aos", "col-hash", "ptr-group-gen",
+            "prof-002", "pub-abi-v1", "aarch64-unknown-linux-gnu", "codec-v2",
+            false, "aapcs64", 1
+        )
+        val abi_diff = data_policy_cache_key_v2(
+            "sch-v1", "exp-v1", "layout-aos", "col-hash", "ptr-group-gen",
+            "prof-001", "pub-abi-v2", "aarch64-unknown-linux-gnu", "codec-v2",
+            false, "aapcs64", 1
+        )
+        val target_diff = data_policy_cache_key_v2(
+            "sch-v1", "exp-v1", "layout-aos", "col-hash", "ptr-group-gen",
+            "prof-001", "pub-abi-v1", "x86_64-unknown-linux-gnu", "codec-v2",
+            false, "aapcs64", 1
+        )
+        val semantic_diff = data_policy_cache_key_v2(
+            "sch-v2", "exp-v1", "layout-aos", "col-hash", "ptr-group-gen",
+            "prof-001", "pub-abi-v1", "aarch64-unknown-linux-gnu", "codec-v2",
+            false, "aapcs64", 1
+        )
+
+        step("Verify pure layout and pointer changes keep semantic_digest intact and update physical_digest + combined_cache_key")
+        expect(base.semantic_digest.len()).to_equal(64)
+        expect(base.physical_digest.len()).to_equal(64)
+        expect(base.combined_cache_key.len()).to_equal(64)
+        expect(base.consumed_profile_digest).to_equal("prof-001")
+        expect(base.public_layout_abi_digest).to_equal("pub-abi-v1")
+
+        expect(layout_diff.semantic_digest).to_equal(base.semantic_digest)
+        expect(layout_diff.physical_digest == base.physical_digest).to_equal(false)
+        expect(layout_diff.combined_cache_key == base.combined_cache_key).to_equal(false)
+
+        expect(pointer_diff.semantic_digest).to_equal(base.semantic_digest)
+        expect(pointer_diff.physical_digest == base.physical_digest).to_equal(false)
+        expect(pointer_diff.combined_cache_key == base.combined_cache_key).to_equal(false)
+
+        expect(profile_diff.semantic_digest).to_equal(base.semantic_digest)
+        expect(profile_diff.physical_digest == base.physical_digest).to_equal(false)
+        expect(profile_diff.combined_cache_key == base.combined_cache_key).to_equal(false)
+
+        expect(abi_diff.semantic_digest).to_equal(base.semantic_digest)
+        expect(abi_diff.physical_digest == base.physical_digest).to_equal(false)
+        expect(abi_diff.combined_cache_key == base.combined_cache_key).to_equal(false)
+
+        expect(target_diff.semantic_digest).to_equal(base.semantic_digest)
+        expect(target_diff.physical_digest == base.physical_digest).to_equal(false)
+        expect(target_diff.combined_cache_key == base.combined_cache_key).to_equal(false)
+
+        expect(semantic_diff.semantic_digest == base.semantic_digest).to_equal(false)
+        expect(semantic_diff.physical_digest == base.physical_digest).to_equal(false)
+        expect(semantic_diff.combined_cache_key == base.combined_cache_key).to_equal(false)
+
+    it "keeps compiled identity intact across session start/stop and separates XRay instrumentation changes":
+        # @req PTR-CACHE-01
+        step("Compare two calls representing session start/stop with unchanged xray_enabled and manifest_incarnation")
+        val before_session = data_policy_cache_key_v2(
+            "sch-v1", "exp-v1", "layout-aos", "col-hash", "ptr-group-gen",
+            "prof-001", "pub-abi-v1", "aarch64-unknown-linux-gnu", "codec-v2",
+            true, "aapcs64", 3
+        )
+        val after_session = data_policy_cache_key_v2(
+            "sch-v1", "exp-v1", "layout-aos", "col-hash", "ptr-group-gen",
+            "prof-001", "pub-abi-v1", "aarch64-unknown-linux-gnu", "codec-v2",
+            true, "aapcs64", 3
+        )
+        val xray_disabled = data_policy_cache_key_v2(
+            "sch-v1", "exp-v1", "layout-aos", "col-hash", "ptr-group-gen",
+            "prof-001", "pub-abi-v1", "aarch64-unknown-linux-gnu", "codec-v2",
+            false, "aapcs64", 3
+        )
+        val manifest_bumped = data_policy_cache_key_v2(
+            "sch-v1", "exp-v1", "layout-aos", "col-hash", "ptr-group-gen",
+            "prof-001", "pub-abi-v1", "aarch64-unknown-linux-gnu", "codec-v2",
+            true, "aapcs64", 4
+        )
+
+        step("Verify session start/stop is a no-op on identity while instrumentation changes fork only instrumentation + combined key")
+        expect(after_session.combined_cache_key).to_equal(before_session.combined_cache_key)
+        expect(after_session.instrumentation_digest).to_equal(before_session.instrumentation_digest)
+        expect(xray_disabled.semantic_digest).to_equal(before_session.semantic_digest)
+        expect(xray_disabled.physical_digest).to_equal(before_session.physical_digest)
+        expect(xray_disabled.instrumentation_digest == before_session.instrumentation_digest).to_equal(false)
+        expect(xray_disabled.combined_cache_key == before_session.combined_cache_key).to_equal(false)
+        expect(manifest_bumped.instrumentation_digest == before_session.instrumentation_digest).to_equal(false)
+
+    it "admits valid V2 artifacts with fresh process-local owner IDs and fails closed on every negative gate":
+        # @req PTR-CACHE-01
+        val key = base_key_v2()
+        val caps = ["ptr_policy_v1", "gen_arena_v1", "group_snapshot_v1"]
+        val good = valid_scope_v2(key)
+
+        step("Admit the same valid artifact twice and check fresh distinct process-local owner_instance_id")
+        val a1 = data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", caps, 7, good)
+        val a2 = data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", caps, 7, good)
+        expect(a1.admitted).to_equal(true)
+        expect(a1.reason).to_equal("admitted")
+        expect(a2.admitted).to_equal(true)
+        expect(a2.owner_instance_id > a1.owner_instance_id).to_equal(true)
+        expect(a1.cache_key).to_equal(key.combined_cache_key)
+
+        step("Verify every fail-closed rejection reason")
+        val legacy_ver = DataPolicyArtifactScopeV2(
+            contract_version: DATA_POLICY_CACHE_CONTRACT_V1, snapshot_id: "snap-100",
+            artifact_digest: key.combined_cache_key, rr_complete: true, corrupt: false, truncated: false,
+            generation: 7, public_layout_abi_digest: key.public_layout_abi_digest,
+            target_triple: "aarch64-unknown-linux-gnu", required_capabilities: []
+        )
+        val r_ver = data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", caps, 7, legacy_ver)
+        expect(r_ver.admitted).to_equal(false)
+        expect(r_ver.reason).to_equal("cache-version-mismatch")
+        expect(r_ver.owner_instance_id).to_equal(-1)
+
+        val corrupt = DataPolicyArtifactScopeV2(
+            contract_version: 2, snapshot_id: "snap-100", artifact_digest: key.combined_cache_key,
+            rr_complete: true, corrupt: true, truncated: false, generation: 7,
+            public_layout_abi_digest: key.public_layout_abi_digest,
+            target_triple: "aarch64-unknown-linux-gnu", required_capabilities: []
+        )
+        expect(data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", caps, 7, corrupt).reason).to_equal("corrupt-artifact-rejected")
+
+        val truncated = DataPolicyArtifactScopeV2(
+            contract_version: 2, snapshot_id: "snap-100", artifact_digest: key.combined_cache_key,
+            rr_complete: true, corrupt: false, truncated: true, generation: 7,
+            public_layout_abi_digest: key.public_layout_abi_digest,
+            target_triple: "aarch64-unknown-linux-gnu", required_capabilities: []
+        )
+        expect(data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", caps, 7, truncated).reason).to_equal("truncated-artifact-rejected")
+
+        val incomplete = DataPolicyArtifactScopeV2(
+            contract_version: 2, snapshot_id: "snap-100", artifact_digest: key.combined_cache_key,
+            rr_complete: false, corrupt: false, truncated: false, generation: 7,
+            public_layout_abi_digest: key.public_layout_abi_digest,
+            target_triple: "aarch64-unknown-linux-gnu", required_capabilities: []
+        )
+        expect(data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", caps, 7, incomplete).reason).to_equal("incomplete-rr-requires-rebuild")
+
+        val wrong_snap = DataPolicyArtifactScopeV2(
+            contract_version: 2, snapshot_id: "snap-99", artifact_digest: key.combined_cache_key,
+            rr_complete: true, corrupt: false, truncated: false, generation: 7,
+            public_layout_abi_digest: key.public_layout_abi_digest,
+            target_triple: "aarch64-unknown-linux-gnu", required_capabilities: []
+        )
+        expect(data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", caps, 7, wrong_snap).reason).to_equal("wrong-snapshot-reference")
+
+        val wrong_target = DataPolicyArtifactScopeV2(
+            contract_version: 2, snapshot_id: "snap-100", artifact_digest: key.combined_cache_key,
+            rr_complete: true, corrupt: false, truncated: false, generation: 7,
+            public_layout_abi_digest: key.public_layout_abi_digest,
+            target_triple: "x86_64-unknown-linux-gnu", required_capabilities: []
+        )
+        expect(data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", caps, 7, wrong_target).reason).to_equal("target-mismatch")
+
+        val wrong_abi = DataPolicyArtifactScopeV2(
+            contract_version: 2, snapshot_id: "snap-100", artifact_digest: key.combined_cache_key,
+            rr_complete: true, corrupt: false, truncated: false, generation: 7,
+            public_layout_abi_digest: "pub-abi-incompatible",
+            target_triple: "aarch64-unknown-linux-gnu", required_capabilities: []
+        )
+        expect(data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", caps, 7, wrong_abi).reason).to_equal("public-layout-abi-mismatch")
+
+        val unknown_cap = DataPolicyArtifactScopeV2(
+            contract_version: 2, snapshot_id: "snap-100", artifact_digest: key.combined_cache_key,
+            rr_complete: true, corrupt: false, truncated: false, generation: 7,
+            public_layout_abi_digest: key.public_layout_abi_digest,
+            target_triple: "aarch64-unknown-linux-gnu",
+            required_capabilities: ["ptr_policy_v1", "shared_epoch_rcu_v9"]
+        )
+        val r_cap = data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", caps, 7, unknown_cap)
+        expect(r_cap.admitted).to_equal(false)
+        expect(r_cap.reason).to_equal("unknown-required-capability:shared_epoch_rcu_v9")
+
+        val wrong_key = DataPolicyArtifactScopeV2(
+            contract_version: 2, snapshot_id: "snap-100", artifact_digest: "deadbeef",
+            rr_complete: true, corrupt: false, truncated: false, generation: 7,
+            public_layout_abi_digest: key.public_layout_abi_digest,
+            target_triple: "aarch64-unknown-linux-gnu", required_capabilities: []
+        )
+        expect(data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", caps, 7, wrong_key).reason).to_equal("cache-key-mismatch")
+
+        val replayed = DataPolicyArtifactScopeV2(
+            contract_version: 2, snapshot_id: "snap-100", artifact_digest: key.combined_cache_key,
+            rr_complete: true, corrupt: false, truncated: false, generation: 6,
+            public_layout_abi_digest: key.public_layout_abi_digest,
+            target_triple: "aarch64-unknown-linux-gnu", required_capabilities: []
+        )
+        expect(data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", caps, 7, replayed).reason).to_equal("replayed-generation-rejected")
