@@ -17,7 +17,7 @@ use compiler.common.cache.visibility_manifest_read_v1.{VisibilityManifestEvidenc
 # compiler graph.
 
 export use compiler.common.driver_core_types.*
-use compiler.common.driver_compile_options.{CompileOptions, compileoptions_normalize_mir_optimization}
+use compiler.common.driver_compile_options.{CompileOptions, TargetBuildProfileV1, compileoptions_normalize_mir_optimization}
 use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
 use compiler.common.assurance.representation_context_v1.{RepresentationSourceContextV1, representation_contexts_identity_v1}
 use compiler.driver.native_aot_artifacts.{native_aot_object_path_v1}
@@ -30,7 +30,7 @@ use compiler.hir.hir.*
 use compiler.semantics.param_effects.ownership_source_authority.{OwnershipSourceAuthorityV1}
 use std.env.{env_get}
 use compiler.driver.compile_failure_policy.{compile_fail_fast_requested}
-use compiler.driver.driver_xray_policy.{xray_policy_resolve, xray_observer_request_error_for_build, driver_target_profile_identity_v1, xray_startup_consumer_request_error_v1}
+use compiler.driver.driver_xray_policy.{xray_policy_resolve, spy_mode_resolve_v1, xray_observer_request_error_for_build, driver_target_profile_identity_v1, xray_startup_consumer_request_error_v1}
 use compiler.driver.session.build_session.{BuildSession, build_session_inactive}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.nogc_sync_mut.io.kernel_image_digest_v1.{
@@ -630,9 +630,18 @@ class CompileContext:
         match driver_target_profile_identity_v1(normalized_options):
             case Ok(identity): config["target_profile_identity_v1"] = identity
             case Err(reason): config["xray_config_error"] = reason
-        # XRay static switch: the single resolution point (driver_xray_policy).
+        # XRay / Spy static switch: the single resolution point (driver_xray_policy).
         # Off never writes a key, so the default config is unchanged.
-        if normalized_options.xray_enabled:
+        if normalized_options.spy_mode != "" and normalized_options.spy_mode != "off":
+            val spy_profile = if normalized_options.release: TargetBuildProfileV1.Release else: TargetBuildProfileV1.Development
+            match spy_mode_resolve_v1(normalized_options.spy_mode, selected_mode_text, normalized_options.backend, spy_profile, normalized_options.output_format.to_text()):
+                case Ok(policy):
+                    if policy.enabled:
+                        config["xray"] = "on"
+                        config["spy_mode"] = normalized_options.spy_mode
+                case Err(reason):
+                    config["xray_config_error"] = reason
+        elif normalized_options.xray_enabled:
             match xray_policy_resolve(true, selected_mode_text, normalized_options.backend, normalized_options.release, normalized_options.output_format.to_text()):
                 case Ok(_): config["xray"] = "on"
                 case Err(reason): config["xray_config_error"] = reason
@@ -1635,7 +1644,7 @@ fn compute_options_hash(opts: CompileOptions) -> CompileOptionsHash:
     val normalized = compileoptions_normalize_mir_optimization(opts)
     val opt_level = compileoptions_effective_mir_opt_level(normalized)
     val target_identity = driver_target_profile_identity_v1(normalized).unwrap_or("invalid-target-profile-v1")
-    compile_options_hash_compute(normalized.backend, opt_level, normalized.release, normalized.debug_info, normalized.gc_off, normalized.profile, normalized.allowed_families, normalized.native_libraries, normalized.native_library_paths, normalized.native_linker_flags, normalized.collection_policy, normalized.collection_memory_budget_bytes, normalized.native_target, representation_contexts_identity_v1(normalized.representation_sources), normalized.library_mode, normalized.xray_enabled, target_identity)
+    compile_options_hash_compute(normalized.backend, opt_level, normalized.release, normalized.debug_info, normalized.gc_off, normalized.profile, normalized.allowed_families, normalized.native_libraries, normalized.native_library_paths, normalized.native_linker_flags, normalized.collection_policy, normalized.collection_memory_budget_bytes, normalized.native_target, representation_contexts_identity_v1(normalized.representation_sources), normalized.library_mode, normalized.xray_enabled, target_identity, "off", normalized.lto_mode, normalized.spy_mode, normalized.debug_info_level, normalized.debug_storage, normalized.linker_choice)
 
 # ============================================================================
 # Exports

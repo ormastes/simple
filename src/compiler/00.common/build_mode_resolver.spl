@@ -1,0 +1,767 @@
+# Unified Native Build Mode Resolver
+#
+# Resolves `--profile=dev|debug|release` presets, legacy aliases (`prod`,
+# `--release`, `-g`, `--debug`, `--xray`), `simple.sdn` `profiles:` overrides,
+# target overrides, documented env overrides (`SIMPLE_LINKER`), and explicit
+# CLI flags in strict precedence:
+#   preset -> project -> target -> env -> cli
+#
+# Every resolved field carries provenance so `--explain-profile` and build
+# receipts report both the effective selection and why any fallback occurred.
+
+use std.common.sdn.parser.{parse}
+use std.common.sdn.value.{SdnValue}
+
+enum BuildProfilePresetV1:
+    Dev
+    Debug
+    Release
+
+enum BuildModeFieldSourceV1:
+    Preset
+    Project
+    Target
+    Env
+    Cli
+
+struct BuildModeCapabilityV1:
+    """Backend and linker capabilities available on the active host/target."""
+    target_triple: text = ""
+    host_os_name: text = ""
+    cranelift_qualified: text = "false"
+    internal_elf_qualified: text = "false"
+    internal_coff_qualified: text = "false"
+    internal_macho_qualified: text = "false"
+    mold_available: text = "false"
+    mold_lto_plugin: text = "false"
+    lld_available: text = "false"
+    ld_available: text = "false"
+    ld_lto_plugin: text = "false"
+
+impl BuildModeCapabilityV1:
+    static fn from_probes(target_triple: text, host_os_name: text, mold_found: text, lld_found: text, ld_found: text) -> BuildModeCapabilityV1:
+        var cap = BuildModeCapabilityV1.for_target(target_triple, host_os_name)
+        cap.mold_available = if mold_found == "true": "true" else: "false"
+        cap.lld_available = if lld_found == "true": "true" else: "false"
+        cap.ld_available = if ld_found == "true": "true" else: "false"
+        cap
+
+    static fn for_target(target_triple: text, host_os_name: text) -> BuildModeCapabilityV1:
+        val eff = if target_triple != "": target_triple else: host_os_name
+        val is_win = eff.contains("windows") or eff.contains("mingw") or host_os_name == "windows"
+        val is_darwin = eff.contains("darwin") or eff.contains("macos")
+        BuildModeCapabilityV1(
+            target_triple: target_triple,
+            host_os_name: host_os_name,
+            cranelift_qualified: "false",
+            internal_elf_qualified: if is_win or is_darwin: "false" else: "true",
+            internal_coff_qualified: "false",
+            internal_macho_qualified: if is_darwin: "true" else: "false",
+            mold_available: if is_win: "false" else: "true",
+            mold_lto_plugin: "false",
+            lld_available: "true",
+            ld_available: "true",
+            ld_lto_plugin: if is_darwin: "true" else: "false"
+        )
+
+struct ProjectProfileOverrideV1:
+    """Per-profile overrides parsed from simple.sdn `profiles:`."""
+    backend: text = ""
+    opt_level: text = ""
+    linker: text = ""
+    lto: text = ""
+    spy: text = ""
+    debug_info: text = ""
+    debug_storage: text = ""
+    symbol_retention: text = ""
+    recorder: text = ""
+
+impl ProjectProfileOverrideV1:
+    static fn empty() -> ProjectProfileOverrideV1:
+        ProjectProfileOverrideV1(
+            backend: "", opt_level: "", linker: "", lto: "", spy: "",
+            debug_info: "", debug_storage: "", symbol_retention: "", recorder: ""
+        )
+
+struct ResolvedFieldV1:
+    """Single resolved setting with value, source layer, and optional note."""
+    name: text
+    value: text
+    source: BuildModeFieldSourceV1
+    note: text = ""
+
+struct BuildModeCliRequestV1:
+    """Normalized request inputs supplied across CLI, env, project, and target."""
+    profile_arg: text = ""
+    release_flag: text = "false"
+    debug_flag: text = "false"
+    xray_flag: text = "false"
+    managed_build_phase: text = ""
+    default_profile: text = "dev"
+    target_triple: text = ""
+    backend_cli: text = ""
+    opt_level_cli: text = ""
+    linker_cli: text = ""
+    linker_env: text = ""
+    lto_cli: text = ""
+    spy_cli: text = ""
+    debug_info_cli: text = ""
+    debug_storage_cli: text = ""
+    symbol_retention_cli: text = ""
+    recorder_cli: text = ""
+    defer_xray_release_error: text = "false"
+
+impl BuildModeCliRequestV1:
+    static fn empty() -> BuildModeCliRequestV1:
+        BuildModeCliRequestV1(
+            profile_arg: "", release_flag: "false", debug_flag: "false", xray_flag: "false",
+            managed_build_phase: "", default_profile: "dev", target_triple: "",
+            backend_cli: "", opt_level_cli: "", linker_cli: "", linker_env: "",
+            lto_cli: "", spy_cli: "", debug_info_cli: "", debug_storage_cli: "",
+            symbol_retention_cli: "", recorder_cli: "", defer_xray_release_error: "false"
+        )
+
+struct ResolvedNativeBuildModeV1:
+    """Effective native build configuration plus per-field provenance."""
+    preset: BuildProfilePresetV1
+    profile_name: text
+    legacy_profile: text
+    release_mode: text
+    backend: text
+    opt_level: text
+    opt_level_num: text
+    linker_requested: text
+    linker_effective: text
+    lto: text
+    spy: text
+    debug_info: text
+    debug_storage: text
+    symbol_retention: text
+    recorder: text
+    fallback_reason: text
+    fields: [ResolvedFieldV1]
+
+pub fn build_mode_source_name_v1(src: BuildModeFieldSourceV1) -> text:
+    match src:
+        case BuildModeFieldSourceV1.Preset: "preset"
+        case BuildModeFieldSourceV1.Project: "project"
+        case BuildModeFieldSourceV1.Target: "target"
+        case BuildModeFieldSourceV1.Env: "env"
+        case BuildModeFieldSourceV1.Cli: "cli"
+
+pub fn build_mode_preset_name_v1(preset: BuildProfilePresetV1) -> text:
+    match preset:
+        case BuildProfilePresetV1.Dev: "dev"
+        case BuildProfilePresetV1.Debug: "debug"
+        case BuildProfilePresetV1.Release: "release"
+
+fn _bm_sdn_scalar(node: SdnValue) -> text:
+    match node.as_str():
+        case Some(s): return s
+        case None: ()
+    match node.as_i64():
+        case Some(i): return i.to_text()
+        case None: ()
+    match node.as_bool():
+        case Some(b): return if b: "true" else: "false"
+        case None: ()
+    ""
+
+pub fn build_mode_normalize_profile_name_v1(raw: text) -> Result<BuildProfilePresetV1, text>:
+    val v = raw.trim().to_lower()
+    if v == "dev" or v == "development":
+        return Ok(BuildProfilePresetV1.Dev)
+    if v == "debug" or v == "dbg":
+        return Ok(BuildProfilePresetV1.Debug)
+    if v == "release" or v == "prod" or v == "production":
+        return Ok(BuildProfilePresetV1.Release)
+    Err("TARGET-PROFILE-E-ARG: profile must be dev, debug, release, or prod (got '{raw}')")
+
+pub fn build_mode_normalize_opt_level_v1(raw: text) -> Result<text, text>:
+    val v = raw.trim().to_lower()
+    if v == "none" or v == "0" or v == "debug":
+        return Ok("none")
+    if v == "size" or v == "1" or v == "basic":
+        return Ok("size")
+    if v == "speed" or v == "2" or v == "standard":
+        return Ok("standard")
+    if v == "aggressive" or v == "3" or v == "max":
+        return Ok("aggressive")
+    Err("BUILD-MODE-E-OPT: invalid --opt-level '{raw}' (expected none|0|size|1|speed|standard|2|aggressive|3)")
+
+pub fn build_mode_opt_level_number_v1(norm_opt: text) -> text:
+    if norm_opt == "none": return "0"
+    if norm_opt == "size": return "1"
+    if norm_opt == "standard": return "2"
+    if norm_opt == "aggressive": return "3"
+    "0"
+
+pub fn build_mode_valid_lto_v1(raw: text) -> Result<text, text>:
+    val v = raw.trim().to_lower()
+    if v == "off" or v == "none": return Ok("off")
+    if v == "thin": return Ok("thin")
+    if v == "full": return Ok("full")
+    Err("BUILD-MODE-E-LTO: invalid --lto '{raw}' (expected off, thin, or full)")
+
+pub fn build_mode_valid_spy_v1(raw: text) -> Result<text, text>:
+    val v = raw.trim().to_lower()
+    if v == "off" or v == "none": return Ok("off")
+    if v == "balanced" or v == "selected": return Ok("balanced")
+    if v == "full" or v == "full_functions" or v == "functions": return Ok("full_functions")
+    Err("BUILD-MODE-E-SPY: invalid --spy '{raw}' (expected off, balanced, or full_functions)")
+
+pub fn build_mode_valid_debug_info_v1(raw: text) -> Result<text, text>:
+    val v = raw.trim().to_lower()
+    if v == "none" or v == "off": return Ok("none")
+    if v == "line-tables" or v == "lines" or v == "line_tables": return Ok("line-tables")
+    if v == "minimal" or v == "min": return Ok("minimal")
+    if v == "full": return Ok("full")
+    Err("BUILD-MODE-E-DEBUG-INFO: invalid --debug-info '{raw}' (expected none, line-tables, minimal, or full)")
+
+pub fn build_mode_valid_debug_storage_v1(raw: text) -> Result<text, text>:
+    val v = raw.trim().to_lower()
+    if v == "auto": return Ok("auto")
+    if v == "embedded": return Ok("embedded")
+    if v == "external": return Ok("external")
+    if v == "split-dwarf" or v == "split_dwarf": return Ok("split-dwarf")
+    if v == "pdb": return Ok("pdb")
+    Err("BUILD-MODE-E-DEBUG-STORAGE: invalid --debug-storage '{raw}' (expected auto, embedded, external, split-dwarf, or pdb)")
+
+pub fn build_mode_valid_linker_v1(raw: text) -> Result<text, text>:
+    val v = raw.trim().to_lower()
+    if v == "auto" or v == "internal" or v == "lld" or v == "lld-link" or v == "mold" or v == "ld" or v == "native_prefer_mold":
+        return Ok(v)
+    Err("BUILD-MODE-E-LINKER: invalid --linker '{raw}' (expected auto, internal, lld, lld-link, mold, ld, or native_prefer_mold)")
+
+fn _bm_preset_defaults(preset: BuildProfilePresetV1) -> ProjectProfileOverrideV1:
+    match preset:
+        case BuildProfilePresetV1.Dev:
+            ProjectProfileOverrideV1(
+                backend: "cranelift",
+                opt_level: "standard",
+                linker: "internal",
+                lto: "off",
+                spy: "balanced",
+                debug_info: "line-tables",
+                debug_storage: "external",
+                symbol_retention: "direct",
+                recorder: "on_demand"
+            )
+        case BuildProfilePresetV1.Debug:
+            ProjectProfileOverrideV1(
+                backend: "llvm",
+                opt_level: "none",
+                linker: "internal",
+                lto: "off",
+                spy: "full_functions",
+                debug_info: "full",
+                debug_storage: "external",
+                symbol_retention: "direct",
+                recorder: "on_demand"
+            )
+        case BuildProfilePresetV1.Release:
+            ProjectProfileOverrideV1(
+                backend: "llvm",
+                opt_level: "aggressive",
+                linker: "native_prefer_mold",
+                lto: "thin",
+                spy: "off",
+                debug_info: "none",
+                debug_storage: "external",
+                symbol_retention: "policy",
+                recorder: "none"
+            )
+
+pub fn build_mode_parse_sdn_profile_v1(sdn_text: text, profile_key: text) -> ProjectProfileOverrideV1:
+    """Extract `profiles.<profile_key>` overrides from simple.sdn text."""
+    var out = ProjectProfileOverrideV1.empty()
+    if sdn_text.trim() == "":
+        return out
+    match parse(sdn_text):
+        case Ok(root):
+            val normalized_key = if profile_key == "prod": "release" else: profile_key
+            var prof_node = root.get_path("profiles." + profile_key)
+            if not prof_node.? and normalized_key != profile_key:
+                prof_node = root.get_path("profiles." + normalized_key)
+            if val pnode = prof_node:
+                match pnode.as_dict():
+                    case Some(d):
+                        if d.has("backend"): out.backend = _bm_sdn_scalar(d["backend"])
+                        if d.has("opt_level"): out.opt_level = _bm_sdn_scalar(d["opt_level"])
+                        if d.has("linker"): out.linker = _bm_sdn_scalar(d["linker"])
+                        if d.has("lto"): out.lto = _bm_sdn_scalar(d["lto"])
+                        if d.has("spy"): out.spy = _bm_sdn_scalar(d["spy"])
+                        if d.has("debug_info"): out.debug_info = _bm_sdn_scalar(d["debug_info"])
+                        if d.has("debug_storage"): out.debug_storage = _bm_sdn_scalar(d["debug_storage"])
+                        if d.has("symbol_retention"): out.symbol_retention = _bm_sdn_scalar(d["symbol_retention"])
+                        if d.has("recorder"): out.recorder = _bm_sdn_scalar(d["recorder"])
+                    case None: ()
+            out
+        case Err(_): out
+
+fn _bm_pick(name: text, preset_val: text, proj_val: text, target_val: text, env_val: text, cli_val: text) -> ResolvedFieldV1:
+    if cli_val != "":
+        return ResolvedFieldV1(name: name, value: cli_val, source: BuildModeFieldSourceV1.Cli, note: "")
+    if env_val != "":
+        return ResolvedFieldV1(name: name, value: env_val, source: BuildModeFieldSourceV1.Env, note: "")
+    if target_val != "":
+        return ResolvedFieldV1(name: name, value: target_val, source: BuildModeFieldSourceV1.Target, note: "")
+    if proj_val != "":
+        return ResolvedFieldV1(name: name, value: proj_val, source: BuildModeFieldSourceV1.Project, note: "")
+    ResolvedFieldV1(name: name, value: preset_val, source: BuildModeFieldSourceV1.Preset, note: "")
+
+fn _bm_internal_qualified_for_target(cap: BuildModeCapabilityV1) -> bool:
+    val t = cap.target_triple.to_lower()
+    if t.contains("windows") or t.contains("mingw"):
+        return cap.internal_coff_qualified == "true"
+    if t.contains("darwin") or t.contains("macos"):
+        return cap.internal_macho_qualified == "true"
+    cap.internal_elf_qualified == "true"
+
+fn _bm_native_lld_name(cap: BuildModeCapabilityV1) -> text:
+    val t = cap.target_triple.to_lower()
+    val h = cap.host_os_name.to_lower()
+    if t.contains("windows-msvc"):
+        return "lld-link"
+    if t.contains("windows") and not t.contains("gnu") and not t.contains("mingw"):
+        return "lld-link"
+    if t == "" and h == "windows":
+        return "lld-link"
+    "lld"
+
+fn _bm_is_darwin_target_v1(target_triple: text, host_os_name: text) -> bool:
+    val t = target_triple.trim().to_lower()
+    if t != "":
+        return t.contains("darwin") or t.contains("macos")
+    val h = host_os_name.trim().to_lower()
+    h == "darwin" or h == "macos"
+
+fn _bm_pick_external_linker_v1(cap: BuildModeCapabilityV1, prefer_mold: bool, needs_lto: bool) -> Result<text, text>:
+    if _bm_is_darwin_target_v1(cap.target_triple, cap.host_os_name):
+        if cap.ld_available == "true":
+            return Ok("ld")
+        if cap.lld_available == "true":
+            return Ok(_bm_native_lld_name(cap))
+        if needs_lto:
+            return Err("BUILD-MODE-E-LTO: no LTO-capable Darwin linker (ld64 or lld) was found; pass --lto=off")
+        return Err("BUILD-MODE-E-LINKER: no native Darwin external linker (ld or lld) was found on PATH")
+    if prefer_mold and cap.mold_available == "true":
+        if not needs_lto or cap.mold_lto_plugin == "true":
+            return Ok("mold")
+    if cap.lld_available == "true":
+        return Ok(_bm_native_lld_name(cap))
+    if cap.mold_available == "true" and (not needs_lto or cap.mold_lto_plugin == "true"):
+        return Ok("mold")
+    if cap.ld_available == "true" and (not needs_lto or cap.ld_lto_plugin == "true"):
+        return Ok("ld")
+    if needs_lto:
+        return Err("BUILD-MODE-E-LTO: no LTO-capable external linker (lld or mold+LLVMgold) was found; pass --lto=off")
+    Err("BUILD-MODE-E-LINKER: no native external linker (mold, lld, or ld) was found on PATH")
+
+pub fn build_mode_resolve_v1(
+    req: BuildModeCliRequestV1,
+    project_override: ProjectProfileOverrideV1,
+    target_override: ProjectProfileOverrideV1,
+    cap: BuildModeCapabilityV1
+) -> Result<ResolvedNativeBuildModeV1, text>:
+    # 1. Resolve canonical preset & legacy conflicts
+    if req.managed_build_phase != "" and req.managed_build_phase != "phase3" and req.managed_build_phase != "phase4":
+        return Err("TARGET-PROFILE-E-PHASE: unknown managed build phase '{req.managed_build_phase}'")
+    val has_explicit_preset = req.profile_arg != ""
+    val explicit_preset = if has_explicit_preset:
+        build_mode_normalize_profile_name_v1(req.profile_arg)?
+    else:
+        BuildProfilePresetV1.Dev
+    if req.managed_build_phase == "phase3" and has_explicit_preset:
+        if explicit_preset != BuildProfilePresetV1.Dev:
+            return Err("TARGET-PROFILE-E-CONFLICT: managed phase3 requires dev profile")
+    if req.release_flag == "true" and has_explicit_preset:
+        if explicit_preset != BuildProfilePresetV1.Release:
+            return Err("TARGET-PROFILE-E-CONFLICT: --release conflicts with non-release profile")
+    val preset = if has_explicit_preset:
+        explicit_preset
+    elif req.release_flag == "true":
+        BuildProfilePresetV1.Release
+    elif req.managed_build_phase == "phase3":
+        BuildProfilePresetV1.Dev
+    elif req.debug_flag == "true":
+        BuildProfilePresetV1.Debug
+    elif req.managed_build_phase == "phase4":
+        BuildProfilePresetV1.Release
+    else:
+        build_mode_normalize_profile_name_v1(req.default_profile)?
+
+    val preset_name = build_mode_preset_name_v1(preset)
+    val legacy_profile = if preset == BuildProfilePresetV1.Release:
+        if req.profile_arg.trim().to_lower() == "release": "release" else: "prod"
+    elif preset == BuildProfilePresetV1.Debug:
+        "debug"
+    else:
+        "dev"
+    val is_release = preset == BuildProfilePresetV1.Release
+    val is_legacy_prod = is_release and legacy_profile == "prod"
+
+    # 2. Precedence: preset -> project -> target -> env -> cli
+    var defs = _bm_preset_defaults(preset)
+    if is_legacy_prod:
+        defs.lto = "off"
+        defs.linker = "auto"
+    var f_backend = _bm_pick("backend", defs.backend, project_override.backend, target_override.backend, "", req.backend_cli)
+    var f_opt = _bm_pick("opt_level", defs.opt_level, project_override.opt_level, target_override.opt_level, "", req.opt_level_cli)
+    var f_linker = _bm_pick("linker", defs.linker, project_override.linker, target_override.linker, req.linker_env, req.linker_cli)
+    var f_lto = _bm_pick("lto", defs.lto, project_override.lto, target_override.lto, "", req.lto_cli)
+    var f_spy = _bm_pick("spy", defs.spy, project_override.spy, target_override.spy, "", req.spy_cli)
+    var f_dbg_info = _bm_pick("debug_info", defs.debug_info, project_override.debug_info, target_override.debug_info, "", req.debug_info_cli)
+    var f_dbg_store = _bm_pick("debug_storage", defs.debug_storage, project_override.debug_storage, target_override.debug_storage, "", req.debug_storage_cli)
+    var f_sym_ret = _bm_pick("symbol_retention", defs.symbol_retention, project_override.symbol_retention, target_override.symbol_retention, "", req.symbol_retention_cli)
+    var f_recorder = _bm_pick("recorder", defs.recorder, project_override.recorder, target_override.recorder, "", req.recorder_cli)
+
+    # Apply legacy shorthand overrides cleanly
+    if req.debug_flag == "true" and req.debug_info_cli == "":
+        f_dbg_info = ResolvedFieldV1(name: "debug_info", value: "full", source: BuildModeFieldSourceV1.Cli, note: "from --debug/-g")
+    if req.xray_flag == "true" and req.spy_cli == "":
+        if is_release and req.defer_xray_release_error != "true":
+            return Err("TARGET-PROFILE-E-CONFLICT: --xray cannot be enabled with release profile (use --profile=dev or --profile=debug)")
+        if not is_release:
+            f_spy = ResolvedFieldV1(name: "spy", value: "full_functions", source: BuildModeFieldSourceV1.Cli, note: "from --xray")
+
+    # 3. Validate individual normalized field values
+    var norm_opt = build_mode_normalize_opt_level_v1(f_opt.value)?
+    f_opt = ResolvedFieldV1(name: "opt_level", value: norm_opt, source: f_opt.source, note: f_opt.note)
+    var norm_lto = build_mode_valid_lto_v1(f_lto.value)?
+    f_lto = ResolvedFieldV1(name: "lto", value: norm_lto, source: f_lto.source, note: f_lto.note)
+    var norm_spy = build_mode_valid_spy_v1(f_spy.value)?
+    f_spy = ResolvedFieldV1(name: "spy", value: norm_spy, source: f_spy.source, note: f_spy.note)
+    val norm_dbg_info = build_mode_valid_debug_info_v1(f_dbg_info.value)?
+    f_dbg_info = ResolvedFieldV1(name: "debug_info", value: norm_dbg_info, source: f_dbg_info.source, note: f_dbg_info.note)
+    val norm_dbg_store = build_mode_valid_debug_storage_v1(f_dbg_store.value)?
+    f_dbg_store = ResolvedFieldV1(name: "debug_storage", value: norm_dbg_store, source: f_dbg_store.source, note: f_dbg_store.note)
+    val norm_linker = build_mode_valid_linker_v1(f_linker.value)?
+    f_linker = ResolvedFieldV1(name: "linker", value: norm_linker, source: f_linker.source, note: f_linker.note)
+
+    # 4. Contradiction & capability checks
+    if is_release and norm_spy != "off":
+        return Err("TARGET-PROFILE-E-CONFLICT: release profile forbids --spy={norm_spy} (use --profile=dev or --profile=debug, or set --spy=off)")
+
+    val target_lower = cap.target_triple.to_lower()
+    if norm_dbg_store == "pdb" and target_lower != "" and not target_lower.contains("windows"):
+        return Err("BUILD-MODE-E-CAPABILITY: --debug-storage=pdb is supported on Windows targets only (got '{cap.target_triple}'); use --debug-storage=external or split-dwarf")
+    if norm_dbg_store == "split-dwarf" and target_lower.contains("windows-msvc"):
+        return Err("BUILD-MODE-E-CAPABILITY: --debug-storage=split-dwarf is unsupported on windows-msvc (use --debug-storage=pdb or embedded)")
+
+    var fallbacks: [text] = []
+
+    # Backend qualification / fallback
+    var eff_backend = f_backend.value.trim().to_lower()
+    if eff_backend == "llvmlib" or eff_backend == "llvm-lib":
+        eff_backend = "llvm"
+    if eff_backend == "cranelift" and cap.cranelift_qualified != "true":
+        if f_backend.source != BuildModeFieldSourceV1.Preset:
+            return Err("BUILD-MODE-E-CAPABILITY: requested backend 'cranelift' is unqualified on this host/target; pass --backend=llvm")
+        eff_backend = "llvm"
+        fallbacks.push("backend=cranelift->llvm (cranelift unqualified)")
+        f_backend = ResolvedFieldV1(name: "backend", value: "llvm", source: f_backend.source, note: "fallback from cranelift preset")
+
+    if eff_backend == "llvm" and preset == BuildProfilePresetV1.Dev and f_spy.source == BuildModeFieldSourceV1.Preset and norm_spy != "off":
+        fallbacks.push("spy={norm_spy}->off (simple-spy-provider-unqualified-on-llvm)")
+        f_spy = ResolvedFieldV1(name: "spy", value: "off", source: f_spy.source, note: "Cranelift Simple Spy provider unavailable on LLVM fallback")
+        norm_spy = "off"
+
+    if norm_lto != "off" and eff_backend != "llvm" and eff_backend != "auto":
+        if f_lto.source == BuildModeFieldSourceV1.Preset:
+            fallbacks.push("lto={norm_lto}->off ({eff_backend} backend does not support LTO)")
+            f_lto = ResolvedFieldV1(name: "lto", value: "off", source: f_lto.source, note: "fallback on non-LLVM backend")
+            norm_lto = "off"
+        else:
+            return Err("BUILD-MODE-E-LTO: --lto={norm_lto} requires LLVM backend (got '{eff_backend}'); pass --backend=llvm or --lto=off")
+
+    # Linker qualification, LTO gating, debug-section policy, & fallback
+    val req_linker = norm_linker
+    var eff_linker = req_linker
+    val needs_lto_linker = norm_lto != "off"
+
+    if req_linker == "internal":
+        if needs_lto_linker:
+            if f_linker.source != BuildModeFieldSourceV1.Preset:
+                return Err("BUILD-MODE-E-LTO: internal linker does not support --lto={norm_lto}; pass --linker=lld or --lto=off")
+            eff_linker = _bm_pick_external_linker_v1(cap, false, true)?
+            fallbacks.push("linker=internal->{eff_linker} (internal linker does not support LTO)")
+            f_linker = ResolvedFieldV1(name: "linker", value: eff_linker, source: f_linker.source, note: "fallback for LTO")
+        elif norm_dbg_info != "none":
+            if f_linker.source != BuildModeFieldSourceV1.Preset:
+                return Err("BUILD-MODE-E-INTERNAL-DEBUG: internal linker does not yet preserve debug sections; pass --linker=lld or --debug-info=none")
+            eff_linker = _bm_pick_external_linker_v1(cap, false, false)?
+            fallbacks.push("linker=internal->{eff_linker} (internal linker does not yet preserve debug sections)")
+            f_linker = ResolvedFieldV1(name: "linker", value: eff_linker, source: f_linker.source, note: "fallback from internal preset for debug info")
+        elif f_linker.source == BuildModeFieldSourceV1.Preset and not _bm_internal_qualified_for_target(cap):
+            eff_linker = _bm_pick_external_linker_v1(cap, false, false)?
+            fallbacks.push("linker=internal->{eff_linker} (internal linker unqualified for target)")
+            f_linker = ResolvedFieldV1(name: "linker", value: eff_linker, source: f_linker.source, note: "fallback from internal preset")
+    elif req_linker == "native_prefer_mold" or req_linker == "auto":
+        if needs_lto_linker:
+            eff_linker = _bm_pick_external_linker_v1(cap, true, true)?
+            if eff_linker != "mold":
+                if cap.mold_available == "true" and cap.mold_lto_plugin != "true":
+                    fallbacks.push("linker=mold->{eff_linker} (LTO plugin unavailable)")
+                elif f_linker.source == BuildModeFieldSourceV1.Preset:
+                    fallbacks.push("linker={req_linker}->{eff_linker} (LTO requires {eff_linker})")
+            f_linker = ResolvedFieldV1(name: "linker", value: eff_linker, source: f_linker.source, note: "LTO-capable candidate")
+        elif cap.mold_available == "true":
+            eff_linker = "mold"
+            f_linker = ResolvedFieldV1(name: "linker", value: "mold", source: f_linker.source, note: "preferred mold")
+        elif cap.lld_available == "true":
+            eff_linker = _bm_native_lld_name(cap)
+            f_linker = ResolvedFieldV1(name: "linker", value: eff_linker, source: f_linker.source, note: "mold unavailable")
+        elif cap.ld_available == "true":
+            eff_linker = "ld"
+            f_linker = ResolvedFieldV1(name: "linker", value: "ld", source: f_linker.source, note: "mold and lld unavailable")
+        elif _bm_internal_qualified_for_target(cap) and norm_dbg_info == "none":
+            eff_linker = "internal"
+            f_linker = ResolvedFieldV1(name: "linker", value: "internal", source: f_linker.source, note: "external linkers unavailable")
+        else:
+            return Err("BUILD-MODE-E-LINKER: no native linker (mold, lld, or ld) was found on PATH")
+    elif req_linker == "mold":
+        if cap.mold_available != "true":
+            return Err("BUILD-MODE-E-LINKER: explicit --linker=mold requested but mold is unavailable (use --linker=lld)")
+        if needs_lto_linker and cap.mold_lto_plugin != "true":
+            return Err("BUILD-MODE-E-LTO: explicit --linker=mold with --lto={norm_lto} requires LLVMgold plugin (use --linker=lld or --lto=off)")
+    elif req_linker == "lld" or req_linker == "lld-link":
+        if cap.lld_available != "true":
+            return Err("BUILD-MODE-E-LINKER: explicit --linker={req_linker} requested but lld is unavailable on PATH")
+    elif req_linker == "ld":
+        if cap.ld_available != "true":
+            return Err("BUILD-MODE-E-LINKER: explicit --linker=ld requested but system ld is unavailable on PATH")
+        if needs_lto_linker and cap.ld_lto_plugin != "true":
+            return Err("BUILD-MODE-E-LTO: explicit --linker=ld with --lto={norm_lto} is not supported without LTO plugin support (use --linker=lld or --lto=off)")
+
+    val all_fields: [ResolvedFieldV1] = [
+        f_backend, f_opt, f_linker, f_lto, f_spy, f_dbg_info, f_dbg_store, f_sym_ret, f_recorder
+    ]
+    Ok(ResolvedNativeBuildModeV1(
+        preset: preset,
+        profile_name: preset_name,
+        legacy_profile: legacy_profile,
+        release_mode: if is_release: "true" else: "false",
+        backend: eff_backend,
+        opt_level: norm_opt,
+        opt_level_num: build_mode_opt_level_number_v1(norm_opt),
+        linker_requested: req_linker,
+        linker_effective: eff_linker,
+        lto: norm_lto,
+        spy: norm_spy,
+        debug_info: norm_dbg_info,
+        debug_storage: norm_dbg_store,
+        symbol_retention: f_sym_ret.value,
+        recorder: f_recorder.value,
+        fallback_reason: fallbacks.join("; "),
+        fields: all_fields
+    ))
+
+pub fn build_mode_explain_sdn_v1(resolved: ResolvedNativeBuildModeV1) -> text:
+    """Format resolved build mode and provenance as canonical SDN."""
+    var lines: [text] = [
+        "build_mode_profile:",
+        "  profile: " + resolved.profile_name,
+        "  release: " + resolved.release_mode,
+        "  backend: " + resolved.backend,
+        "  opt_level: " + resolved.opt_level + " (O" + resolved.opt_level_num + ")",
+        "  linker_requested: " + resolved.linker_requested,
+        "  linker: " + resolved.linker_effective,
+        "  lto: " + resolved.lto,
+        "  spy: " + resolved.spy,
+        "  debug_info: " + resolved.debug_info,
+        "  debug_storage: " + resolved.debug_storage,
+        "  symbol_retention: " + resolved.symbol_retention,
+        "  recorder: " + resolved.recorder,
+        "  fallback_reason: \"" + resolved.fallback_reason + "\"",
+        "  provenance:"
+    ]
+    for f in resolved.fields:
+        val note_suffix = if f.note != "": " # " + f.note else: ""
+        lines.push("    " + f.name + ": " + f.value + " (" + build_mode_source_name_v1(f.source) + ")" + note_suffix)
+    lines.join("\n") + "\n"
+
+pub fn build_mode_resolve_from_args_v1(
+    args: [text],
+    sdn_text: text,
+    linker_env: text,
+    host_os_name: text,
+    default_profile: text = "dev",
+    defer_xray_release_error: text = "false"
+) -> Result<ResolvedNativeBuildModeV1, text>:
+    build_mode_resolve_with_cap_from_args_v1(
+        args, sdn_text, linker_env, host_os_name,
+        BuildModeCapabilityV1.for_target("", host_os_name), "false",
+        default_profile, defer_xray_release_error)
+
+fn _bm_is_hosted_cross_target_v1(target_triple: text, host_os_name: text, host_arch_name: text) -> bool:
+    val t = target_triple.trim().to_lower()
+    if t == "":
+        return false
+    val h_os = host_os_name.trim().to_lower()
+    val norm_os = if h_os == "macos" or h_os == "darwin":
+        "darwin"
+    elif h_os == "windows":
+        "windows"
+    else:
+        h_os
+    val h_arch = host_arch_name.trim().to_lower()
+    val norm_arch = if h_arch == "amd64": "x86_64" elif h_arch == "arm64": "aarch64" else: h_arch
+    val target_os = if t.contains("darwin") or t.contains("macos"):
+        "darwin"
+    elif t.contains("windows") or t.contains("mingw"):
+        "windows"
+    elif t.contains("freebsd"):
+        "freebsd"
+    elif t.contains("linux"):
+        "linux"
+    else:
+        "other"
+    if target_os != norm_os:
+        return true
+    if norm_arch != "" and not t.contains(norm_arch):
+        return true
+    false
+
+pub fn resolved_native_mode_export_linker_env_v1(
+    resolved: ResolvedNativeBuildModeV1,
+    target_triple: text,
+    host_os_name: text,
+    host_arch_name: text
+) -> text:
+    """Compute the safe SIMPLE_LINKER value to export to native_linking without breaking macOS cc or cross links."""
+    val eff = resolved.linker_effective.trim().to_lower()
+    if eff == "":
+        return ""
+    if eff == "internal":
+        return "internal"
+    var explicit_override = resolved.linker_requested != "auto" and resolved.linker_requested != "native_prefer_mold"
+    for f in resolved.fields:
+        if f.name == "linker":
+            if f.source == BuildModeFieldSourceV1.Preset:
+                explicit_override = false
+            elif f.source == BuildModeFieldSourceV1.Project or f.source == BuildModeFieldSourceV1.Target:
+                explicit_override = resolved.linker_requested != "auto" and resolved.linker_requested != "native_prefer_mold"
+    if _bm_is_darwin_target_v1(target_triple, host_os_name):
+        # macOS cc routes non-internal links to ld64; cc_requested_fuse_ld_flag rejects host LLD/mold flags.
+        if eff == "ld" or not explicit_override:
+            return ""
+    if _bm_is_hosted_cross_target_v1(target_triple, host_os_name, host_arch_name):
+        # Hosted cross links invoke the target cross-driver and reject host SIMPLE_LINKER values unless forced.
+        if not explicit_override:
+            return ""
+    eff
+
+pub fn build_mode_default_profile_from_args_v1(args: [text], bootstrap_stage4_env: text) -> text:
+    """Determine implicit default profile (dev vs prod) consistently across CLI entrypoints."""
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--release" or a == "--release-optimized" or a == "--managed-build-phase=phase4" or a == "--profile=prod":
+            return "prod"
+        if a == "--managed-build-phase" and i + 1 < args.len() and args[i + 1] == "phase4":
+            return "prod"
+        if a == "--profile" and i + 1 < args.len() and args[i + 1] == "prod":
+            return "prod"
+        i = i + 1
+    if bootstrap_stage4_env == "1":
+        return "prod"
+    "dev"
+
+pub fn build_mode_resolve_with_cap_from_args_v1(
+    args: [text],
+    sdn_text: text,
+    linker_env: text,
+    host_os_name: text,
+    base_cap: BuildModeCapabilityV1,
+    probe_mode: text = "true",
+    default_profile: text = "dev",
+    defer_xray_release_error: text = "false"
+) -> Result<ResolvedNativeBuildModeV1, text>:
+    """Parse build-mode options from argv and resolve against simple.sdn and target."""
+    var req = BuildModeCliRequestV1.empty()
+    req.default_profile = default_profile
+    req.linker_env = linker_env
+    req.defer_xray_release_error = defer_xray_release_error
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--release" or a == "--release-optimized":
+            req.release_flag = "true"
+        elif a == "--debug" or a == "-g":
+            req.debug_flag = "true"
+        elif a == "--xray":
+            req.xray_flag = "true"
+        elif a == "--profile" and i + 1 < args.len():
+            i = i + 1
+            req.profile_arg = args[i]
+        elif a.starts_with("--profile="):
+            req.profile_arg = a.substring(10)
+        elif a == "--managed-build-phase" and i + 1 < args.len():
+            i = i + 1
+            req.managed_build_phase = args[i]
+        elif a.starts_with("--managed-build-phase="):
+            req.managed_build_phase = a.substring(22)
+        elif a == "--target" and i + 1 < args.len():
+            i = i + 1
+            req.target_triple = args[i]
+        elif a.starts_with("--target="):
+            req.target_triple = a.substring(9)
+        elif a == "--backend" and i + 1 < args.len():
+            i = i + 1
+            req.backend_cli = args[i]
+        elif a.starts_with("--backend="):
+            req.backend_cli = a.substring(10)
+        elif a == "--opt-level" and i + 1 < args.len():
+            i = i + 1
+            req.opt_level_cli = args[i]
+        elif a.starts_with("--opt-level="):
+            req.opt_level_cli = a.substring(12)
+        elif a == "--linker" and i + 1 < args.len():
+            i = i + 1
+            req.linker_cli = args[i]
+        elif a.starts_with("--linker="):
+            req.linker_cli = a.substring(9)
+        elif a == "--lto" and i + 1 < args.len():
+            i = i + 1
+            req.lto_cli = args[i]
+        elif a.starts_with("--lto="):
+            req.lto_cli = a.substring(6)
+        elif a == "--spy" and i + 1 < args.len():
+            i = i + 1
+            req.spy_cli = args[i]
+        elif a.starts_with("--spy="):
+            req.spy_cli = a.substring(6)
+        elif a == "--debug-info" and i + 1 < args.len():
+            i = i + 1
+            req.debug_info_cli = args[i]
+        elif a.starts_with("--debug-info="):
+            req.debug_info_cli = a.substring(13)
+        elif a == "--debug-storage" and i + 1 < args.len():
+            i = i + 1
+            req.debug_storage_cli = args[i]
+        elif a.starts_with("--debug-storage="):
+            req.debug_storage_cli = a.substring(16)
+        i = i + 1
+    val prelim_preset = if req.profile_arg != "":
+        req.profile_arg.trim().to_lower()
+    elif req.release_flag == "true":
+        "release"
+    elif req.managed_build_phase == "phase3":
+        "dev"
+    elif req.debug_flag == "true":
+        "debug"
+    elif req.managed_build_phase == "phase4":
+        "release"
+    else:
+        default_profile
+    val proj = build_mode_parse_sdn_profile_v1(sdn_text, prelim_preset)
+    val cap = if probe_mode == "true":
+        var c = BuildModeCapabilityV1.for_target(req.target_triple, host_os_name)
+        c.mold_available = base_cap.mold_available
+        c.lld_available = base_cap.lld_available
+        c.ld_available = base_cap.ld_available
+        c
+    else:
+        BuildModeCapabilityV1.for_target(req.target_triple, host_os_name)
+    build_mode_resolve_v1(req, proj, ProjectProfileOverrideV1.empty(), cap)

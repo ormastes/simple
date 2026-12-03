@@ -76,7 +76,8 @@ use compiler.driver.driver_build.library_unit_link_v1.{
     library_unit_select_build_mode_v1, library_unit_env_bindings_for_inputs_v1}
 use app.cli.native_build_worker_entry.{run_native_build_worker_entry,
     native_build_worker_publish_failure_receipt_v1}
-use app.io._CliCompile.compile_targets.{cli_native_build_option_error}
+use app.io._CliCompile.compile_targets.{cli_native_build_option_error, cli_native_build_parse_options_v1, cli_native_build_resolve_mode_v1}
+use compiler.common.build_mode_resolver.{build_mode_resolve_from_args_v1, build_mode_explain_sdn_v1}
 use app.io._CliCompile.compile_options.{cli_print_shared_optimization_inventory}
 use app.cli.native_build_output_plan.{native_build_apply_failure_policy_v1, native_build_output_format_v1}
 use app.cli.bootstrap_backend_installer.{bootstrap_install_worker_backends_v1,
@@ -85,7 +86,7 @@ use app.cli.bootstrap_backend_installer.{bootstrap_install_worker_backends_v1,
 use app.io.env_ops.{env_get, env_set}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 use std.nogc_sync_mut.io_runtime.{env_get_nullable}
-use std.nogc_sync_mut.io_runtime.{file_exists, file_size, remove_file_if_exists, dir_create}
+use std.nogc_sync_mut.io_runtime.{file_exists, file_read, file_size, remove_file_if_exists, dir_create}
 use std.nogc_sync_mut.io.env_ops.{host_os, host_arch}
 
 fn native_build_help() -> i64:
@@ -679,6 +680,13 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
         print "   SIMPLE_FILE_WORKERS=0 two-pass shards, or"
         print "   SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 whole-program)"
         print "  --no-borrow-check           Skip the borrow checker"
+        print "  --profile <dev|debug|release|prod>  Native target profile"
+        print "  --explain-profile           Print effective build-mode resolution as SDN"
+        print "  --lto <off|thin|full>       Link-time optimization mode"
+        print "  --spy <off|balanced|full_functions>  Spy instrumentation mode"
+        print "  --debug-info <none|line-tables|minimal|full>  Debug metadata level"
+        print "  --debug-storage <auto|embedded|external|split-dwarf|pdb>  Debug storage"
+        print "  --linker <auto|internal|lld|lld-link|mold|ld|native_prefer_mold>  Linker"
         print "  --entry <file.spl>          Explicit entry module"
         print "  --source <dir>              Bound the scanned source roots"
         print "  --refresh-source-authority  Admit current checkout sources in the coordinator"
@@ -688,6 +696,20 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
     if removed_bundle == "--list-optimizations":
         cli_print_shared_optimization_inventory("native-build")
         return 0
+    if removed_bundle == "--explain-profile" or args.contains("--explain-profile"):
+        val explain_args = bootstrap_native_build_worker_args(args)
+        val explain_err = cli_native_build_option_error(explain_args, false)
+        if explain_err != "":
+            print "Error: {explain_err}"
+            return 2
+        val sdn_text = if file_exists("simple.sdn"): file_read("simple.sdn") else: ""
+        match cli_native_build_resolve_mode_v1(explain_args, sdn_text):
+            case Err(msg):
+                print "Error: " + msg
+                return 2
+            case Ok(resolved):
+                print build_mode_explain_sdn_v1(resolved)
+                return 0
     # There is nothing to build, so fail like `compile` does.
     if args.len() < 3:
         print "error: missing source file"
@@ -891,6 +913,11 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
     # the whole build itself).
     if bootstrap_file_worker_requested(args):
         return run_native_file_worker_v1(args)
+    if not bootstrap_build_role_child_requested(args):
+        val pos_opt_err = cli_native_build_option_error(bootstrap_native_build_worker_args(args), false)
+        if pos_opt_err != "":
+            print "Error: {pos_opt_err}"
+            return 2
     if not _bootstrap_admit_native_build_memory_v1(args, lease):
         return 3
     bootstrap_capsule_shard_child_env(args)
@@ -1003,25 +1030,34 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
     options.native_target = positional_target
     options.backend_plugin_path = native_build_backend_plugin_from_args(args, 0)
     options.low_memory = native_build_low_memory_from_args(args)
-    val target_selection = focused_native_build_target_profile_v1(args)
-    if target_selection.is_err():
-        print target_selection.unwrap_err()
-        return 1
-    val target_profile = target_selection.unwrap()
-    options.release = target_profile.release
-    options.debug_info = if positional_debug_flag: true else: not target_profile.release
+    val pos_parsed = cli_native_build_parse_options_v1(bootstrap_native_build_worker_args(args))
+    if not pos_parsed.ok:
+        return pos_parsed.status
+    val target_selection = focused_native_build_target_profile_v1(args, pos_parsed.release)
+    var target_profile = match target_selection:
+        case Ok(v): v
+        case Err(msg):
+            print msg
+            return 1
+    if focused_native_build_arg_value(args, "--backend") == "" and pos_parsed.backend != "":
+        options.backend = pos_parsed.backend
+    options.release = pos_parsed.release
+    options.debug_info = pos_parsed.debug_info
     options.strip_output = focused_native_build_strip(args, false)
-    options.xray_enabled = positional_xray
+    options.xray_enabled = pos_parsed.xray_enabled or positional_xray
     options.xray_startup_consumer_v1 = positional_xray_startup
     options.disable_startup_extensions = args.contains("--no-startup-extensions")
-    options.profile = target_profile.profile
+    options.profile = pos_parsed.profile
     options.managed_build_phase = target_profile.managed_build_phase
-    # Cranelift V2 has exact O0/O1/O2 readback and rejects O3. Select its
-    # highest supported mode here instead of asking the provider to substitute.
-    options.opt_level = if not target_profile.release: 0 elif backend == "cranelift": 2 else: 3
-    if focused_native_build_arg_value(args, "--opt-level") != "":
-        options.opt_level = focused_native_build_opt_level(args)
+    options.opt_level = pos_parsed.opt_level
     options.no_borrow_check = native_build_no_borrow_check_from_args(args, 0)
+    options.lto_mode = pos_parsed.lto_mode
+    options.spy_mode = pos_parsed.spy_mode
+    options.debug_info_level = pos_parsed.debug_info_level
+    options.debug_storage = pos_parsed.debug_storage
+    options.linker_choice = pos_parsed.linker_choice
+    if options.spy_mode == "off" and options.xray_enabled:
+        options.spy_mode = "full_functions"
     options = compileoptions_normalize_mir_optimization(options)
     # Positional builds enter the driver directly. Bind the same CLI-over-env
     # cache selection used by focused builds before any driver/cache work.
@@ -1056,6 +1092,14 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
     val old_pos_lib_units = native_build_env_saved_v1(LIBRARY_UNITS_ENV_V1)
     val old_pos_stage3_dynlib = native_build_env_saved_v1(STAGE3_LIB_DYNLIB_ENV_V1)
     val old_pos_dynlib_explicit = native_build_env_saved_v1("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT")
+    val old_pos_linker = native_build_env_saved_v1("SIMPLE_LINKER")
+    val old_pos_lto = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_LTO")
+    val old_pos_dbg_storage = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE")
+    val old_pos_dbg_info = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_DEBUG_INFO")
+    env_set("SIMPLE_NATIVE_BUILD_LTO", options.lto_mode)
+    env_set("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE", options.debug_storage)
+    env_set("SIMPLE_NATIVE_BUILD_DEBUG_INFO", options.debug_info_level)
+    env_set("SIMPLE_LINKER", pos_parsed.linker_env_export)
     if positional_target != "":
         env_set("SIMPLE_NATIVE_BUILD_TARGET", positional_target)
     if positional_runtime_path != "":
@@ -1099,6 +1143,10 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
     native_build_env_restore_v1(LIBRARY_UNITS_ENV_V1, old_pos_lib_units)
     native_build_env_restore_v1(STAGE3_LIB_DYNLIB_ENV_V1, old_pos_stage3_dynlib)
     native_build_env_restore_v1("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT", old_pos_dynlib_explicit)
+    native_build_env_restore_v1("SIMPLE_LINKER", old_pos_linker)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_LTO", old_pos_lto)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE", old_pos_dbg_storage)
+    native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_DEBUG_INFO", old_pos_dbg_info)
     # Restore before every result-dependent return, including compile failure
     # and missing/stub output refusal. Absent and empty are distinct states.
     val output_restored = native_build_output_mode_restore(previous_output_mode)

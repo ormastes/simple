@@ -94,6 +94,12 @@ struct CompileOptions:
     log_level: i64
     profile: text
     no_borrow_check: bool
+    # Unified native build mode axes (preset/CLI/project/env resolved)
+    lto_mode: text = "off"
+    spy_mode: text = "off"
+    debug_info_level: text = ""
+    debug_storage: text = "auto"
+    linker_choice: text = "auto"
     # Conforming no-GC build: every admitted module must be `@no_gc(strict)`
     # and checked; an unchecked legacy module or an empty checked closure is
     # a fatal NOGC-POLICY error instead of a NOGC-NOTE-001 warning.
@@ -203,6 +209,17 @@ pub fn driver_core_compile_options_default() -> CompileOptions:
         log_level: 4,
         profile: "dev",
         no_borrow_check: false,
+        lto_mode: "off",
+        spy_mode: "off",
+        debug_info_level: "",
+        debug_storage: "auto",
+        linker_choice: "auto",
+        nogc_require_strict: false,
+        diagnostics_to_stderr: false,
+        collection_policy: "moderate",
+        collection_memory_budget_bytes: -1,
+        managed_build_phase: "",
+        target_debug_request: TargetDebugRequestV1.Default,
         backend: "auto",
         native_target: "",
         backend_plugin_path: "",
@@ -240,7 +257,7 @@ pub fn driver_core_compile_options_default() -> CompileOptions:
 pub fn compileoptions_effective_mir_opt_level(opts: CompileOptions) -> i64:
     if opts.opt_level.?:
         return opts.opt_level ?? 0
-    if opts.release or opts.profile == "prod" or opts.build_mode == "release" or opts.optimize:
+    if opts.release or opts.profile == "prod" or opts.profile == "release" or opts.build_mode == "release" or opts.optimize:
         return 2
     0
 
@@ -263,6 +280,11 @@ pub fn compileoptions_normalize_mir_optimization(opts: CompileOptions) -> Compil
     val xray_startup_consumer_v1 = opts.xray_startup_consumer_v1
     val disable_startup_extensions = opts.disable_startup_extensions
     val no_borrow_check = opts.no_borrow_check
+    val lto_mode = opts.lto_mode
+    val spy_mode = opts.spy_mode
+    val debug_info_level = opts.debug_info_level
+    val debug_storage = opts.debug_storage
+    val linker_choice = opts.linker_choice
     val nogc_require_strict = opts.nogc_require_strict
     val diagnostics_to_stderr = opts.diagnostics_to_stderr
     var normalized = opts
@@ -270,8 +292,11 @@ pub fn compileoptions_normalize_mir_optimization(opts: CompileOptions) -> Compil
     normalized.optimize = effective > 0
     normalized.opt_level = effective
     # Optimization is independent of development/release semantics.
-    normalized.release = opts.release or opts.profile == "prod" or opts.build_mode == "release"
-    normalized.profile = if normalized.release: "prod" else: opts.profile
+    normalized.release = opts.release or opts.profile == "prod" or opts.profile == "release" or opts.build_mode == "release"
+    normalized.profile = if normalized.release:
+        if opts.profile == "release": "release" else: "prod"
+    else:
+        opts.profile
     normalized.build_mode = if normalized.release: "release" else: "debug"
     normalized.mcdc_mode_text = mcdc_mode_text
     normalized.mcdc_owner_bytes = mcdc_owner_bytes
@@ -287,6 +312,11 @@ pub fn compileoptions_normalize_mir_optimization(opts: CompileOptions) -> Compil
     normalized.xray_startup_consumer_v1 = xray_startup_consumer_v1
     normalized.disable_startup_extensions = disable_startup_extensions
     normalized.no_borrow_check = no_borrow_check
+    normalized.lto_mode = lto_mode
+    normalized.spy_mode = spy_mode
+    normalized.debug_info_level = debug_info_level
+    normalized.debug_storage = debug_storage
+    normalized.linker_choice = linker_choice
     normalized.nogc_require_strict = nogc_require_strict
     normalized.managed_build_phase = opts.managed_build_phase
     normalized.target_debug_request = opts.target_debug_request
@@ -297,21 +327,25 @@ pub fn compileoptions_target_profile_v1(raw_options: CompileOptions,
     val raw_phase = raw_options.managed_build_phase
     if raw_phase != "" and raw_phase != "phase3" and raw_phase != "phase4":
         return Err("TARGET-PROFILE-E-PHASE: unknown managed build phase")
-    if raw_options.profile != "dev" and raw_options.profile != "prod":
+    val is_dev_family = raw_options.profile == "dev" or raw_options.profile == "debug"
+    val is_rel_family = raw_options.profile == "prod" or raw_options.profile == "release"
+    if not is_dev_family and not is_rel_family:
         return Err("TARGET-PROFILE-E-CONFLICT: managed phase and target profile differ")
-    if (raw_options.release and raw_options.profile != "prod") or
-            (not raw_options.release and raw_options.profile != "dev") or
-            (raw_options.build_mode == "release" and raw_options.profile != "prod"):
+    if (raw_options.release and not is_rel_family) or
+            (not raw_options.release and not is_dev_family) or
+            (raw_options.build_mode == "release" and not is_rel_family):
         return Err("TARGET-PROFILE-E-CONFLICT: managed phase and target profile differ")
     val options = compileoptions_normalize_mir_optimization(raw_options)
     val phase = options.managed_build_phase
-    if (options.release and options.profile != "prod") or
-            (not options.release and options.profile != "dev"):
+    val opt_dev = options.profile == "dev" or options.profile == "debug"
+    val opt_rel = options.profile == "prod" or options.profile == "release"
+    if (options.release and not opt_rel) or
+            (not options.release and not opt_dev):
         return Err("TARGET-PROFILE-E-CONFLICT: managed phase and target profile differ")
-    if phase == "phase3" and (options.release or options.profile != "dev"):
+    if phase == "phase3" and (options.release or not opt_dev):
         return Err("TARGET-PROFILE-E-CONFLICT: managed phase and target profile differ")
-    if phase == "phase4" and not ((options.release and options.profile == "prod") or
-            (not options.release and options.profile == "dev")):
+    if phase == "phase4" and not ((options.release and opt_rel) or
+            (not options.release and opt_dev)):
         return Err("TARGET-PROFILE-E-CONFLICT: managed phase and target profile differ")
     if options.release and options.xray_enabled:
         return Err("TARGET-PROFILE-E-CONFLICT: release forbids XRay instrumentation")

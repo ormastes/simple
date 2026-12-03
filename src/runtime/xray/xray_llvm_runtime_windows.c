@@ -156,9 +156,29 @@ uint64_t __simple_xray_slots_end_v1 = 0;
 SIMPLE_XRAY_EXPORT SimpleWinXrayDescriptorV1 __simple_xray_descriptor_v1 = { 0, { NULL } };
 SIMPLE_XRAY_EXPORT SimpleWinXrayNamesV1 __simple_xray_names_v1 = { 0, { NULL } };
 SIMPLE_XRAY_EXPORT simple_xray_hook_fn_v1 __simple_xray_hook_v1 = NULL;
-SIMPLE_XRAY_EXPORT SimpleXrayRingV2 __simple_xray_ring_v2 = {
-    SIMPLE_XRAY_RING_CAP_V2, 0ULL, 0ULL, { { 0ULL, 0, 0, 0ULL, 0ULL } }
-};
+SIMPLE_XRAY_EXPORT SimpleXrayRingV2 __simple_xray_ring_v2 = { 0 };
+
+static void win_xray_store_u64_rel(volatile uint64_t *cell, uint64_t value);
+static uint64_t win_xray_load_u64_acq(const volatile uint64_t *cell);
+
+static void win_xray_init_ring_capacity(void) {
+    win_xray_store_u64_rel(&__simple_xray_ring_v2.capacity, SIMPLE_XRAY_RING_CAP_V2);
+}
+
+#ifdef _MSC_VER
+#pragma section(".CRT$XCU", read)
+#ifdef _M_IX86
+#pragma comment(linker, "/include:___simple_xray_ring_ctor_v2")
+#else
+#pragma comment(linker, "/include:__simple_xray_ring_ctor_v2")
+#endif
+__declspec(allocate(".CRT$XCU")) void (__cdecl *const __simple_xray_ring_ctor_v2)(void) = win_xray_init_ring_capacity;
+#else
+__attribute__((constructor, used))
+static void __simple_xray_ring_ctor_v2(void) {
+    win_xray_init_ring_capacity();
+}
+#endif
 
 static SimpleWinXraySlotV1 **g_win_slots = NULL;
 static uint32_t g_win_slot_count = 0;
@@ -605,9 +625,13 @@ SIMPLE_XRAY_EXPORT void __simple_xray_win_edge_v1(SimpleWinXraySlotV1 *slot, int
         return;
     }
 
+    uint64_t cap = win_xray_load_u64_acq(&__simple_xray_ring_v2.capacity);
+    if (cap == 0ULL) {
+        cap = SIMPLE_XRAY_RING_CAP_V2;
+        win_xray_store_u64_rel(&__simple_xray_ring_v2.capacity, cap);
+    }
     uint64_t site0 = (uint64_t)(uint32_t)(fid - 1);
     if (win_xray_load_u32_acq(&g_win_ring_wrap) != 0u) {
-        uint64_t cap = __simple_xray_ring_v2.capacity;
         uint64_t claim = win_xray_fetch_add_u64_rel(&__simple_xray_ring_v2.write_idx, 1ULL);
         SimpleXrayRingRecordV2 *rec = &__simple_xray_ring_v2.records[claim % cap];
         win_xray_store_u64_relaxed(&rec->seq, 0ULL);
@@ -619,7 +643,7 @@ SIMPLE_XRAY_EXPORT void __simple_xray_win_edge_v1(SimpleWinXraySlotV1 *slot, int
         win_xray_store_u64_rel(&rec->seq, claim + 1ULL);
     } else {
         uint64_t idx = win_xray_fetch_add_u64_rel(&__simple_xray_ring_v2.write_idx, 1ULL);
-        if (idx < __simple_xray_ring_v2.capacity) {
+        if (idx < cap) {
             SimpleXrayRingRecordV2 *rec = &__simple_xray_ring_v2.records[idx];
             rec->site = site0;
             rec->kind = kind;
