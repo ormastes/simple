@@ -1,0 +1,191 @@
+# Bounded churn collector for the Linux OCI provider (no container).
+#
+# @req ORCH-006
+# **Requirements:** N/A
+# **Plan:** doc/08_tracking/todo/simple_orchestrator_native_container_lane_blocked_2026-09-07.md
+# **Design:** N/A
+# **Research:** doc/01_research/os/container/simple_orchestrator_and_container_2026-09-06.md
+#
+# ## Overview
+#
+# The TODO's bounded-churn row asks for a no-container scripted
+# create/recover/destroy churn of 10,000 attempts through ONE provider whose
+# 256-record caches are warm, with raw per-operation samples, p95 provider
+# operation latency <= 5 ms and post-warmup RSS growth <= 16 MiB. This spec is
+# that collector. The engine is the provider's exact-argv scripted executor,
+# so every sample is provider overhead (validation, binding, durable journal
+# writes and locks, cache eviction), never engine latency. The journal is
+# persisted to a private temp directory, so durable I/O is in every sample;
+# `SIMPLEORCH_CHURN_JOURNAL=memory` keeps it in memory to separate that cost.
+#
+# `SIMPLEORCH_SCRIPTED_CHURN_N` (default 300, past the 256-record cache) sets
+# the attempt count. `SIMPLEORCH_CHURN_RECEIPT_DIR`, when set, receives
+# `receipt.txt` and `samples_us.txt`. The receipt verdict is PASS only when
+# every one of 10,000 attempts completed within both budgets; a smaller run is
+# INCOMPLETE however fast it is. The examples assert correctness and bounded
+# caches, not the latency budget, so a loaded host cannot turn them red.
+#
+# ## Examples
+#
+# The reload seam is scripted-only; the churn completes every attempt with
+# bounded caches and prints its receipt.
+
+use std.spec.*
+use std.io_runtime.{file_read, env_get_opt, dir_remove_all, time_now_unix_micros}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.sffi.fs.{file_atomic_write_mode}
+use std.common.contracts.container.runtime_v1.*
+use std.nogc_async_mut.container.providers.linux.oci_runtime_v1.*
+
+val BOOT = "boot-churn"
+val IMAGE = "docker.io/library/busybox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val REQUIRED_N = 10000
+val WARM = 256
+val BUDGET_P95_US = 5000
+val BUDGET_RSS_GROWTH_KIB = 16384
+
+fn churn_request(index: i64) -> LinuxOciRequestV1:
+    LinuxOciRequestV1(pod_uid: "churn-" + index.to_text(), attempt: 1,
+        operation_id: "op-" + index.to_text(), image: IMAGE, bundle_path: "",
+        command: ["/bin/busybox", "true"], args: [], timeout_ms: 5000,
+        cpu_limit_millis: 500, memory_limit_bytes: 67108864, pid_limit: 64,
+        network_policy: "bridge", filesystem_policy: "read-only")
+
+fn scripted_result(command: RuntimeCommandV1, stdout: text) -> ScriptedCommandResultV1:
+    ScriptedCommandResultV1(operation: command.operation, program: command.program,
+        args: command.args, stdout: stdout, stderr: "", exit_code: 0)
+
+# The exact create, inspect (recover) and destroy argv of one attempt.
+fn attempt_script(dir: text, index: i64) -> [ScriptedCommandResultV1]:
+    val r = churn_request(index)
+    val native = "ctr-" + index.to_text()
+    [scripted_result(build_create_command(OCI_ENGINE_PODMAN, dir, r, r.operation_id, 1, BOOT).1, native + "\n"),
+     scripted_result(build_inspect_command(OCI_ENGINE_PODMAN, dir, native).1,
+        r.pod_uid + "|1|" + BOOT + "|1|" + r.operation_id + "|" + native + "|created"),
+     scripted_result(build_destroy_command(OCI_ENGINE_PODMAN, dir, native, false).1, "")]
+
+fn rss_kib() -> i64:
+    for line in (file_read("/proc/self/status") ?? "").split("\n"):
+        if line.starts_with("VmRSS:"):
+            return line.substring(6).trim().split(" ")[0].to_i64()
+    -1
+
+# Nearest-rank percentile over an already sorted array.
+fn percentile(sorted_values: [i64], pct: i64) -> i64:
+    val n = sorted_values.len()
+    if n == 0: return -1
+    var rank = (pct * n + 99) / 100
+    if rank < 1: rank = 1
+    sorted_values[rank - 1]
+
+fn summary(label: text, samples: [i64]) -> (text, i64):
+    var ordered = samples
+    ordered.sort()
+    val p95 = percentile(ordered, 95)
+    val max = if ordered.len() > 0 then ordered[ordered.len() - 1] else -1
+    (label + "_p50_us=" + percentile(ordered, 50).to_text() + " " + label + "_p95_us=" +
+        p95.to_text() + " " + label + "_max_us=" + max.to_text(), p95)
+
+fn sample_line(label: text, samples: [i64]) -> text:
+    var parts: [text] = [label]
+    for v in samples: parts.push(v.to_text())
+    parts.join(" ")
+
+describe "Linux OCI provider bounded scripted churn":
+
+    it "reloads a script only on a scripted provider":
+        val live = LinuxOciRuntimeProviderV1.new("linux", OCI_ENGINE_PODMAN,
+            "/var/lib/simpleorch", BOOT, 1, false)
+        expect(live.scripted_reload_v1(attempt_script("/var/lib/simpleorch", 0))).to_equal(false)
+        expect(live.retained_scripted_result_count()).to_equal(0)
+        val scripted = LinuxOciRuntimeProviderV1.scripted("linux", OCI_ENGINE_PODMAN,
+            "/var/lib/simpleorch", BOOT, 1, [])
+        expect(scripted.scripted_reload_v1(attempt_script("/var/lib/simpleorch", 0))).to_equal(true)
+        expect(scripted.retained_scripted_result_count()).to_equal(3)
+        expect(scripted.create(churn_request(0)).status).to_equal(RUNTIME_STATUS_OK)
+        expect(scripted.executor_call_count()).to_equal(1)
+
+    it "churns create/recover/destroy through one warm provider and reports a receipt":
+        val n = (env_get_opt("SIMPLEORCH_SCRIPTED_CHURN_N") ?? "300").to_i64()
+        val dir = match secure_temp_dir("/tmp", "simpleorch-churn-collector-"):
+            case Ok(path): path
+            case Err(_): ""
+        expect(dir).to_not_equal("")
+        val journal = env_get_opt("SIMPLEORCH_CHURN_JOURNAL") ?? "persisted"
+        val provider = LinuxOciRuntimeProviderV1.scripted("linux", OCI_ENGINE_PODMAN,
+            dir, BOOT, 1, [], 5000, journal != "memory")
+        var create_us: [i64] = []
+        var recover_us: [i64] = []
+        var destroy_us: [i64] = []
+        var failures = 0
+        var first_failure = ""
+        var rss_warm = -1
+        var rss_trend: [text] = []
+        val rss_start = rss_kib()
+        var index = 0
+        while index < n:
+            expect(provider.scripted_reload_v1(attempt_script(dir, index))).to_equal(true)
+            val r = churn_request(index)
+            val t0 = time_now_unix_micros()
+            val created = provider.create(r)
+            val t1 = time_now_unix_micros()
+            val recovered = provider.recover(r)
+            val t2 = time_now_unix_micros()
+            val destroyed = provider.destroy(r, false)
+            val t3 = time_now_unix_micros()
+            create_us.push(t1 - t0)
+            recover_us.push(t2 - t1)
+            destroy_us.push(t3 - t2)
+            if created.status != RUNTIME_STATUS_OK or recovered.status != RUNTIME_STATUS_OK or
+                    recovered.state.phase != RUNTIME_PHASE_CREATED or
+                    destroyed.state.phase != RUNTIME_PHASE_DESTROYED:
+                failures = failures + 1
+                if first_failure == "":
+                    first_failure = index.to_text() + ":" + created.reason + "/" +
+                        recovered.reason + "/" + destroyed.reason
+            index = index + 1
+            if index == WARM: rss_warm = rss_kib()
+            if index % 1000 == 0: rss_trend.push(index.to_text() + ":" + rss_kib().to_text())
+        val rss_end = rss_kib()
+        if rss_warm < 0: rss_warm = rss_start
+        val growth = rss_end - rss_warm
+        var all_us: [i64] = []
+        for v in create_us: all_us.push(v)
+        for v in recover_us: all_us.push(v)
+        for v in destroy_us: all_us.push(v)
+        val sc = summary("create", create_us)
+        val sr = summary("recover", recover_us)
+        val sd = summary("destroy", destroy_us)
+        val so = summary("op", all_us)
+        val within = sc.1 <= BUDGET_P95_US and sr.1 <= BUDGET_P95_US and
+            sd.1 <= BUDGET_P95_US and growth <= BUDGET_RSS_GROWTH_KIB
+        var verdict = "INCOMPLETE"
+        if failures > 0: verdict = "FAIL"
+        elif n >= REQUIRED_N and within: verdict = "PASS"
+        elif n >= REQUIRED_N: verdict = "FAIL"
+        val receipt = "SIMPLEORCH-SCRIPTED-CHURN verdict=" + verdict +
+            " mode=scripted-no-container journal=" + journal + " requested_n=" + n.to_text() +
+            " required_n=" + REQUIRED_N.to_text() + " completed=" + (n - failures).to_text() +
+            " failures=" + failures.to_text() + " " + sc.0 + " " + sr.0 + " " + sd.0 + " " + so.0 +
+            " budget_p95_us=" + BUDGET_P95_US.to_text() +
+            " rss_start_kib=" + rss_start.to_text() + " rss_warm_kib=" + rss_warm.to_text() +
+            " rss_end_kib=" + rss_end.to_text() + " rss_growth_kib=" + growth.to_text() +
+            " budget_rss_growth_kib=" + BUDGET_RSS_GROWTH_KIB.to_text() +
+            " retained_states=" + provider.retained_state_count().to_text() +
+            " retained_intents=" + provider.retained_intent_count().to_text() +
+            " executor_calls=" + provider.executor_call_count().to_text() +
+            " rss_trend=" + rss_trend.join(",") +
+            (if first_failure != "" then " first_failure=" + first_failure else "")
+        print(receipt)
+        val out = env_get_opt("SIMPLEORCH_CHURN_RECEIPT_DIR") ?? ""
+        if out != "":
+            expect(file_atomic_write_mode(out + "/receipt.txt", receipt + "\n", 0o644)).to_equal(true)
+            val raw = sample_line("create_us", create_us) + "\n" +
+                sample_line("recover_us", recover_us) + "\n" +
+                sample_line("destroy_us", destroy_us) + "\n"
+            expect(file_atomic_write_mode(out + "/samples_us.txt", raw, 0o644)).to_equal(true)
+        expect(failures).to_equal(0)
+        expect(provider.executor_call_count()).to_equal(n * 3)
+        expect(provider.retained_state_count() <= OCI_MAX_RETAINED_RECORDS).to_be(true)
+        expect(provider.retained_intent_count() <= OCI_MAX_RETAINED_RECORDS).to_be(true)
+        expect(dir_remove_all(dir)).to_equal(true)
