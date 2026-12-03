@@ -155,7 +155,7 @@ fn vulkan_ready() -> bool:
         return false
     true
 
-# [capacity KB per frame over the render calls, RSS KB per frame, frames
+# [capacity KB and RSS KB per frame, both summed over the render calls only, frames
 #  refused, frames off the expected lane, mismatched content px, engines created]
 fn churn(hop_off: bool, frames: i64) -> [i64]:
     val oracle_on = oracle_pixels(true)
@@ -166,24 +166,25 @@ fn churn(hop_off: bool, frames: i64) -> [i64]:
     val expected_source = if hop_off: "device_readback" else: "device_resident"
     var exec = Engine2dCompositorBackend.create_named(DESK_W, DESK_H, "vulkan")
     var grown: i64 = 0
-    var rss0: i64 = 0
+    var rss_grown: i64 = 0
     var refused: i64 = 0
     var off_lane: i64 = 0
     var mismatches: i64 = 0
     val warm: i64 = 6
     var n: i64 = 0
     while n < warm + frames:
-        if n == warm:
-            rss0 = _rss_kb()
         val on = (n % 2) == 0
         expect(host.attach_window_gui_tree(1, scene_tree(on))).to_equal(true)
         host.dirty.add_full_screen(DESK_W, DESK_H)
+        val rss_before = _rss_kb()
         val before = heap_array_capacity_bytes()
         if not host.render_frame_engine2d(exec):
             refused = refused + 1
         val after = heap_array_capacity_bytes()
+        val rss_after = _rss_kb()
         if n >= warm:
             grown = grown + (after - before)
+            rss_grown = rss_grown + (rss_after - rss_before)
         if (host.gui_content_receipts.len() != 1 or
             host.gui_content_receipts[0].readback_source != expected_source):
             off_lane = off_lane + 1
@@ -191,7 +192,7 @@ fn churn(hop_off: bool, frames: i64) -> [i64]:
             host.pure_simple_pixel_buffer(), if on: oracle_on else: oracle_off)
         n = n + 1
     val cap_kb = grown / 1024 / frames
-    val rss_kb = (_rss_kb() - rss0) / frames
+    val rss_kb = rss_grown / frames
     val engines = host.gui_content_engines.engines_created
     print "[ondevice-hop] churn compositor vulkan content {CONTENT_W}x{CONTENT_H} hop={expected_source}: frames={frames} capacity_kb_per_frame={cap_kb} rss_kb_per_frame={rss_kb} mismatches={mismatches} refused={refused} off_lane={off_lane} engines_created={engines}"
     host.release_gui_content_engines()
@@ -206,6 +207,17 @@ describe "GUI content window on-device present hop":
             val oracle_on = oracle_pixels(true)
             val oracle_off = oracle_pixels(false)
             expect(gpu_perf_count_mismatches(oracle_on, oracle_off) > 0).to_equal(true)
+            step("Control for the second counter: a present with no prior readback moves it")
+            val probe_made = Engine2D.create_requested_backend(64, 64, "vulkan")
+            expect(probe_made.is_ok()).to_equal(true)
+            if val Ok(probe_live) = probe_made:
+                var probe = probe_live
+                probe.clear(0xFF204060u32)
+                probe.submit_batch()
+                val p0 = vulkan_host_mirror_refresh_count()
+                probe.present()
+                expect(vulkan_host_mirror_refresh_count() - p0).to_equal(1)
+                probe.shutdown()
             var device_host = new_host(DESK_W, DESK_H, WIN_X, WIN_Y, WIN_W, WIN_H)
             var control_host = new_host(DESK_W, DESK_H, WIN_X, WIN_Y, WIN_W, WIN_H)
             control_host.gui_content_device_hop_off = "spec-control"

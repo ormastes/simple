@@ -88,15 +88,18 @@ engine and the Draw IR executor composites the device layer (design update in
 | check | device hop | pixel hop (control) |
 |---|---|---|
 | full-surface readbacks, 8 frames (`vulkan_readback_count`) | 8 | 16 |
-| other device->host copies, 8 frames (`vulkan_host_mirror_refresh_count`) | 0 | 0 |
+| other device->host copies, 8 frames (`vulkan_host_mirror_refresh_count`; a bare `present()` moves it by 1) | 0 | 0 |
 | window receipt | `device_resident`, 0 pixels | `device_readback` |
 | content rect vs one-shot software render | 0 px | 0 px |
 | whole desktop, device host vs control host | 0 px | |
 | churn, 40 frames: array capacity per frame | 2,277 KB | 2,277 KB |
-| churn, 40 frames: RSS per frame | 10.7 MB | 10.9 MB |
-| 3840x2160 desktop, 3760x2000 window, whole frame, median of 5, arms alternated | 248.7 ms | 486.5 ms |
+| churn, 40 frames: RSS per frame, summed over the render calls | 8.6 MB | 8.4 MB |
+| churn, 300 frames: array capacity / RSS per frame | 2,332 KB / 8.7 MB | 2,277 KB / 8.4 MB |
+| device memory over the 300-frame churn (`nvidia-smi`, sampled every 2 s) | 346 MiB at all 12 samples | 346 MiB at all 11 samples |
+| 3840x2160 desktop, 3760x2000 window, whole frame, median of 5, arms alternated, two runs | 248.7 ms, 376.1 ms | 486.5 ms, 430.0 ms |
 
-The one readback per frame that remains is the compositor's own result for
+The 4K runs shared the host with other jobs; the second ran beside a lint
+batch. The one readback per frame that remains is the compositor's own result for
 its CPU presenter; the window no longer adds one. The per-frame capacity and
 RSS growth of this lane is the same on both hops (it predates this change;
 capacity is recorded in
@@ -105,7 +108,9 @@ capacity is recorded in
 Unchanged paths, base `c88dd46de64` against this change: the desktop above
 the taskbar (the taskbar holds a clock) has the same FNV-1a over all pixels
 on the direct lane, the software executor and the Vulkan executor, for four
-frames each with the checkbox alternated (12 lines compared, identical). On
+frames each with the checkbox alternated, and on both executors again with a
+second window over the first and a third hanging off the desktop edge (20
+lines compared, identical). On
 the Vulkan executor that compares the device hop with the base's pixel hop.
 
 `SIMPLE_ARRAY_FREE_QUARANTINE=1`: 4 examples, 0 failures, rc 0, no HIT line.

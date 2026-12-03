@@ -798,8 +798,9 @@ while wiring it:
   differ from the pixel path's replace).
 - `read_pixels_with_source()` hands the host mirror to the caller, so the next
   frame allocates a new one. Measure array capacity on a readback-free churn.
-- This compositor lane grows about 2.3 MB of array capacity and about 11 MB of
-  RSS per frame on the pixel hop and on the device hop alike (see
+- This compositor lane grows about 2.3 MB of array capacity and about 8.5 MB of
+  RSS per frame over its render calls, on the pixel hop and on the device hop
+  alike (capacity is recorded in
   `doc/08_tracking/bug/host_compositor_draw_ir_frame_residue_2026-12-03.md`);
   re-creating a content engine grows about 59 MB
   (`doc/08_tracking/bug/gui_content_engine_recreate_array_capacity_growth_2026-12-03.md`).
