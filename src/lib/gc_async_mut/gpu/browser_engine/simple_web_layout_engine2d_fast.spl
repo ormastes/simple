@@ -1190,7 +1190,12 @@ fn _web_draw_ir_choose_route(
     composition: DrawIrComposition, width: i32, height: i32,
     backend_name: text, images: [SimpleOsHostGpuImageResource]
 ) -> [u32]:
-    val key = _web_draw_ir_key(composition, width, height, backend_name) + _web_draw_ir_images_key(images)
+    val images_key = _web_draw_ir_images_key(images)
+    val document_identity = _web_draw_ir_document_identity(composition)
+    val entry_device_token = _web_fast_engine_cached_device_token(
+        width, height, backend_name)
+    val key = web_draw_ir_route_key(
+        document_identity, width, height, backend_name, entry_device_token) + images_key
     var state = _web_draw_ir_state(key, backend_name, composition.generation)
     val exact_pixel_count = width.to_i64() * height.to_i64()
     _web_draw_ir_route_consults = _web_draw_ir_route_consults + 1
@@ -1393,7 +1398,39 @@ fn _web_draw_ir_choose_route(
         else:
             state.validated_checksum = web_draw_ir_device_checksum(
                 upload.oracle_pixels)
-    val state_index = _web_draw_ir_state_index(key)
+    # A first frame on a device that is not parked yet is keyed with an EMPTY
+    # device token; this very frame parks the engine, so the next frame's key
+    # names the device and used to open a fresh state (samples 1,1,2,3 over
+    # four frames instead of 1,2,3,3). Carry the state over to the device key,
+    # but only when the device that just produced this sample's readback is
+    # the parked owner and the same device the state proved, and only a clean
+    # state: a latched failure (no device yet, mismatch, skipped commands) is
+    # left behind so the device key re-arms fresh. A token that changes from
+    # one device to another still re-arms.
+    var store_key = key
+    if (
+        entry_device_token == "" and state.device_identity > 0 and
+        gpu.readback.device_identity == state.device_identity and
+        state.pixels_match and state.upload_device_proven and
+        state.gpu_device_proven and state.commands_complete and
+        state.readback_absence == ""
+    ):
+        val bound_token = _web_fast_engine_validated_device_token(
+            gpu.readback, width, height, backend_name)
+        if bound_token != "":
+            val bound_key = web_draw_ir_route_key(
+                document_identity, width, height, backend_name, bound_token) + images_key
+            if bound_key != key:
+                val entry_index = _web_draw_ir_state_index(key)
+                if entry_index >= 0:
+                    _web_draw_ir_route_states.remove(entry_index)
+                val stale_index = _web_draw_ir_state_index(bound_key)
+                if stale_index >= 0:
+                    _web_draw_ir_route_states.remove(stale_index)
+                state.key = bound_key
+                _web_draw_ir_route_states.push(state)
+                store_key = bound_key
+    val state_index = _web_draw_ir_state_index(store_key)
     if state_index >= 0:
         _web_draw_ir_route_states[state_index] = state
     _web_draw_ir_last_evidence = _web_draw_ir_copy_evidence(evidence)
