@@ -193,6 +193,62 @@ function __simple_dialog_close(v) {
 }
 function __simple_is_connected(n) { var top = n; while (top.parentNode) { top = top.parentNode; } return top === document.documentElement || top === document.body; }
 function __simple_find_id_in(n, k) { var ch = n.children || []; for (var i = 0; i < ch.length; i = i + 1) { if (ch[i].id === k) { return ch[i]; } var hit = __simple_find_id_in(ch[i], k); if (hit) { return hit; } } return null; }
+// <canvas> getContext('2d'): a recorder. Each draw call appends one op line
+// that page_canvas_bridge.spl replays on CanvasContext2D after load. Property
+// assignment cannot be intercepted, so a draw op first records the style
+// state it reads. See doc/05_design/ui/web/page_canvas_image_channel.md.
+function __simple_canvas_grad(kind, nums) { var g = { __simple_grad: kind + ';' + nums.join(';'), __stops: [] }; g.addColorStop = function (o, c) { this.__stops.push(String(Number(o)) + '~' + String(c)); }; return g; }
+function __simple_canvas_paint(v) { if (v && typeof v === 'object' && v.__simple_grad) { var s = v.__simple_grad; for (var i = 0; i < v.__stops.length; i = i + 1) { s = s + ';' + v.__stops[i]; } return s; } return 'c;' + String(v); }
+function __simple_canvas_get_context(kind) {
+  if (String(kind) !== '2d') { return null; }
+  if (this.__simple_ctx2d) { return this.__simple_ctx2d; }
+  var x = { canvas: this, __ops: [], __stack: [], fillStyle: '#000000', strokeStyle: '#000000', lineWidth: 1, lineJoin: 'miter', lineCap: 'butt', miterLimit: 10, globalAlpha: 1, font: '10px sans-serif' };
+  x.__op = function (s) { this.__ops.push(s); };
+  x.__fs = function () { this.__op('fs|' + __simple_canvas_paint(this.fillStyle)); this.__op('ga|' + Number(this.globalAlpha)); };
+  x.__ss = function () { this.__op('ss|' + __simple_canvas_paint(this.strokeStyle)); this.__op('ga|' + Number(this.globalAlpha)); this.__op('lw|' + Number(this.lineWidth)); this.__op('lj|' + String(this.lineJoin)); this.__op('lc|' + String(this.lineCap)); this.__op('ml|' + Number(this.miterLimit)); };
+  x.fillRect = function (a, b, c, d) { this.__fs(); this.__op('fillRect|' + a + '|' + b + '|' + c + '|' + d); };
+  x.strokeRect = function (a, b, c, d) { this.__ss(); this.__op('strokeRect|' + a + '|' + b + '|' + c + '|' + d); };
+  x.clearRect = function (a, b, c, d) { this.__op('clearRect|' + a + '|' + b + '|' + c + '|' + d); };
+  x.beginPath = function () { this.__op('beginPath'); };
+  x.closePath = function () { this.__op('closePath'); };
+  x.moveTo = function (a, b) { this.__op('moveTo|' + a + '|' + b); };
+  x.lineTo = function (a, b) { this.__op('lineTo|' + a + '|' + b); };
+  x.rect = function (a, b, c, d) { this.__op('rect|' + a + '|' + b + '|' + c + '|' + d); };
+  x.arc = function (a, b, r, s, e, ccw) { this.__op('arc|' + a + '|' + b + '|' + r + '|' + s + '|' + e + '|' + (ccw ? 1 : 0)); };
+  x.ellipse = function (a, b, rx, ry, rot, s, e, ccw) { this.__op('ellipse|' + a + '|' + b + '|' + rx + '|' + ry + '|' + rot + '|' + s + '|' + e + '|' + (ccw ? 1 : 0)); };
+  x.quadraticCurveTo = function (a, b, c, d) { this.__op('quadraticCurveTo|' + a + '|' + b + '|' + c + '|' + d); };
+  x.bezierCurveTo = function (a, b, c, d, e, f) { this.__op('bezierCurveTo|' + a + '|' + b + '|' + c + '|' + d + '|' + e + '|' + f); };
+  x.fill = function (rule) { this.__fs(); this.__op('fill|' + (rule === 'evenodd' ? 'evenodd' : 'nonzero')); };
+  x.stroke = function () { this.__ss(); this.__op('stroke'); };
+  x.clip = function (rule) { this.__op('clip|' + (rule === 'evenodd' ? 'evenodd' : 'nonzero')); };
+  x.fillText = function (t, a, b) { this.__fs(); this.__op('ft|' + String(this.font)); this.__op('fillText|' + a + '|' + b + '|' + String(t).replace(/[|\n]/g, ' ')); };
+  x.strokeText = function (t, a, b) { this.__ss(); this.__op('ft|' + String(this.font)); this.__op('strokeText|' + a + '|' + b + '|' + String(t).replace(/[|\n]/g, ' ')); };
+  x.save = function () { this.__stack.push([this.fillStyle, this.strokeStyle, this.lineWidth, this.lineJoin, this.lineCap, this.miterLimit, this.globalAlpha, this.font]); this.__op('save'); };
+  x.restore = function () { var s = this.__stack.pop(); if (s) { this.fillStyle = s[0]; this.strokeStyle = s[1]; this.lineWidth = s[2]; this.lineJoin = s[3]; this.lineCap = s[4]; this.miterLimit = s[5]; this.globalAlpha = s[6]; this.font = s[7]; } this.__op('restore'); };
+  x.translate = function (a, b) { this.__op('translate|' + a + '|' + b); };
+  x.rotate = function (a) { this.__op('rotate|' + a); };
+  x.scale = function (a, b) { this.__op('scale|' + a + '|' + b); };
+  x.setTransform = function (a, b, c, d, e, f) { this.__op('setTransform|' + a + '|' + b + '|' + c + '|' + d + '|' + e + '|' + f); };
+  x.resetTransform = function () { this.__op('setTransform|1|0|0|1|0|0'); };
+  x.createLinearGradient = function (a, b, c, d) { return __simple_canvas_grad('lin', [a, b, c, d]); };
+  x.createRadialGradient = function (a, b, r0, c, d, r1) { return __simple_canvas_grad('rad', [a, b, r0, c, d, r1]); };
+  this.__simple_ctx2d = x;
+  return x;
+}
+// Every <canvas> in document order: '#canvas|w|h' then its op lines.
+function __simple_canvas_snapshot() {
+  var all = document.__simple_elements || []; var out = [];
+  for (var i = 0; i < all.length; i = i + 1) {
+    var el = all[i];
+    if (String(el.tagName || '').toUpperCase() !== 'CANVAS') { continue; }
+    var a = el.__attrs || {};
+    var w = typeof el.width === 'number' ? el.width : Number(a.width !== undefined ? a.width : 300);
+    var h = typeof el.height === 'number' ? el.height : Number(a.height !== undefined ? a.height : 150);
+    out.push('#canvas|' + w + '|' + h);
+    if (el.__simple_ctx2d) { for (var j = 0; j < el.__simple_ctx2d.__ops.length; j = j + 1) { out.push(el.__simple_ctx2d.__ops[j]); } }
+  }
+  return out.join('\n');
+}
 """
 # BROWSER_MAX_IMAGE_RESOURCES / BROWSER_MAX_IMAGE_PIXELS moved to
 # browser_session_limits.spl: browser_session_html.spl and
@@ -2352,7 +2408,7 @@ impl BrowserRuntimeState:
                 "document.createElement = function(tag) { var upper = String(tag || 'div').toUpperCase(); var defaultTi = (upper === 'BUTTON' || upper === 'INPUT' || upper === 'SELECT' || upper === 'TEXTAREA' || upper === 'A') ? 0 : -1; var el = { nodeType: 1, tagName: upper, nodeName: upper, id: '', className: '', value: '', checked: false, disabled: false, selected: false, hidden: false, tabIndex: defaultTi, scrollTop: 0, scrollLeft: 0, textContent: '', innerText: '', innerHTML: '', parentNode: null, children: [], childNodes: [], __attrs: {}, style: { cssText: '' } }; return __simple_dom_install(el); }; " +
                 "document.createTextNode = function(txt) { var s = String(txt || ''); return { nodeType: 3, tagName: '#text', nodeName: '#text', data: s, nodeValue: s, textContent: s, parentNode: null, children: [], childNodes: [] }; }; " +
                 "function __simple_walk_subtree(root, sel, firstOnly, out) { var ch = root.children || []; for (var i = 0; i < ch.length; i = i + 1) { var n = ch[i]; if (n.nodeType !== 3 && __simple_dom_matches(n, sel)) { out.push(n); if (firstOnly) { return true; } } if (__simple_walk_subtree(n, sel, firstOnly, out) && firstOnly) { return true; } } return false; } " +
-                "function __simple_dom_install(el) { if (!el || el.__simple_dom_ready) { return el; } el.__simple_dom_ready = true; if (!el.__attrs) { el.__attrs = {}; } if (!el.children) { el.children = []; } if (!el.childNodes) { el.childNodes = el.children; } if (el.parentNode === undefined) { el.parentNode = null; } if (el.hidden === undefined) { el.hidden = el.__attrs.hidden !== undefined; } if (el.tabIndex === undefined) { var __tag = String(el.tagName || '').toUpperCase(); el.tabIndex = el.__attrs.tabindex !== undefined ? Number(el.__attrs.tabindex) : ((__tag === 'BUTTON' || __tag === 'INPUT' || __tag === 'SELECT' || __tag === 'TEXTAREA' || __tag === 'A') ? 0 : -1); } if (el.scrollTop === undefined) { el.scrollTop = Number(el.__attrs['data-scroll-top'] || 0); } if (el.scrollLeft === undefined) { el.scrollLeft = Number(el.__attrs['data-scroll-left'] || 0); } if (!el.addEventListener) { el.addEventListener = document.addEventListener; el.removeEventListener = document.removeEventListener; el.dispatchEvent = document.dispatchEvent; } el.closest = __simple_el_closest; el.matches = __simple_el_matches; el.remove = __simple_el_remove; el.click = __simple_el_click; if (el.tagName === 'DETAILS' || el.tagName === 'DIALOG') { el.open = el.__attrs.open !== undefined && el.__attrs.open !== null; } if (el.tagName === 'DIALOG') { el.returnValue = ''; el.show = __simple_dialog_show; el.showModal = __simple_dialog_show; el.close = __simple_dialog_close; } " +
+                "function __simple_dom_install(el) { if (!el || el.__simple_dom_ready) { return el; } el.__simple_dom_ready = true; if (!el.__attrs) { el.__attrs = {}; } if (String(el.tagName || '').toUpperCase() === 'CANVAS') { el.getContext = __simple_canvas_get_context; } if (!el.children) { el.children = []; } if (!el.childNodes) { el.childNodes = el.children; } if (el.parentNode === undefined) { el.parentNode = null; } if (el.hidden === undefined) { el.hidden = el.__attrs.hidden !== undefined; } if (el.tabIndex === undefined) { var __tag = String(el.tagName || '').toUpperCase(); el.tabIndex = el.__attrs.tabindex !== undefined ? Number(el.__attrs.tabindex) : ((__tag === 'BUTTON' || __tag === 'INPUT' || __tag === 'SELECT' || __tag === 'TEXTAREA' || __tag === 'A') ? 0 : -1); } if (el.scrollTop === undefined) { el.scrollTop = Number(el.__attrs['data-scroll-top'] || 0); } if (el.scrollLeft === undefined) { el.scrollLeft = Number(el.__attrs['data-scroll-left'] || 0); } if (!el.addEventListener) { el.addEventListener = document.addEventListener; el.removeEventListener = document.removeEventListener; el.dispatchEvent = document.dispatchEvent; } el.closest = __simple_el_closest; el.matches = __simple_el_matches; el.remove = __simple_el_remove; el.click = __simple_el_click; if (el.tagName === 'DETAILS' || el.tagName === 'DIALOG') { el.open = el.__attrs.open !== undefined && el.__attrs.open !== null; } if (el.tagName === 'DIALOG') { el.returnValue = ''; el.show = __simple_dialog_show; el.showModal = __simple_dialog_show; el.close = __simple_dialog_close; } " +
                 "el.style.setProperty = function(name, value) { this[__simple_css_key(name)] = String(value); }; el.style.getPropertyValue = function(name) { var value = this[__simple_css_key(name)]; return value === undefined || value === null ? '' : String(value); }; el.style.removeProperty = function(name) { var key = __simple_css_key(name); var old = this.getPropertyValue(name); this[key] = ''; return old; }; " +
                 "el.getAttribute = function(name) { var k = String(name); if (k === 'id') { return this.id === '' ? (this.__attrs.id !== undefined ? String(this.__attrs.id) : null) : String(this.id); } if (k === 'class') { return this.className === '' ? (this.__attrs['class'] !== undefined ? String(this.__attrs['class']) : null) : String(this.className); } if (k === 'value') { return this.__attrs.value !== undefined ? String(this.__attrs.value) : (this.value !== '' ? String(this.value) : null); } if (k === 'hidden') { return this.hidden ? (this.__attrs.hidden !== undefined && this.__attrs.hidden !== null ? String(this.__attrs.hidden) : '') : null; } if (k === 'open' && (this.tagName === 'DETAILS' || this.tagName === 'DIALOG')) { return this.open ? (this.__attrs.open !== undefined && this.__attrs.open !== null ? String(this.__attrs.open) : '') : null; } if (k === 'tabindex') { return (this.__attrs.tabindex !== undefined && this.__attrs.tabindex !== null) ? String(this.tabIndex) : null; } var v = this.__attrs[k]; return v === undefined || v === null ? null : String(v); }; " +
                 "el.hasAttribute = function(name) { var k = String(name); if (k === 'checked') { return !!this.checked || this.__attrs.checked !== undefined; } if (k === 'disabled') { return !!this.disabled || this.__attrs.disabled !== undefined; } if (k === 'selected') { return !!this.selected || this.__attrs.selected !== undefined; } if (k === 'hidden') { return !!this.hidden; } if (k === 'open' && (this.tagName === 'DETAILS' || this.tagName === 'DIALOG')) { return !!this.open; } return this.getAttribute(k) !== null; }; " +

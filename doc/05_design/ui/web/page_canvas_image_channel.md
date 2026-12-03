@@ -58,8 +58,9 @@ So the channel already exists. No new Draw IR command kind is needed.
 ## Byte identity, CPU vs Vulkan
 
 Resampling and the canvas raster both run in shared Simple code, before the
-backend. The backend sees one 1:1 image blend, the op the catalog already
-proves byte-identical for glyph quads. No GPU sampler or filtering is involved.
+backend. The backend sees one 1:1 SRC_OVER image blend and no GPU sampler or
+filtering. Measured: Vulkan (nvidia ICD, strict) equals cpu_simd byte for
+byte on the probe page (`page_canvas_render_chrome_spec.spl`).
 
 ## Limits (stated, not closed)
 
