@@ -242,16 +242,6 @@ fn struct_param_pure_read_method_v1(receiver: HirExpr, method: text) -> bool:
         case _: false
     builtin_receiver and (method == "len" or method == "byte_len" or method == "is_empty" or method == "starts_with" or method == "ends_with" or method == "contains" or method == "index_of")
 
-fn struct_param_copy_escapes_v1(body: HirBlock, param_id: i64) -> bool:
-    """Site-J free-on-exit gate, twin of the seed's struct_param_copy_escapes
-    (mir/lower/array_move.rs). False only when every mention of the parameter
-    is the root of a pure Field chain: a field read hands out an inner word
-    (text, array, nested block), never the copy's outer block. A bare mention
-    (returned, bound, passed, receiver, element, interpolated), any mention
-    under a lambda, cast or block form whose children are not all walked, and
-    any suspension point keep the copy alive (fail closed)."""
-    rsf_escape_scan_v1(body, param_id, -1) != 0
-
 fn struct_param_mentioned_v1(root: HirNode, param_id: i64) -> bool:
     """Any Var/NamedVar of the parameter anywhere under `root`."""
     rsf_mentioned_v1(root, param_id)
@@ -805,6 +795,10 @@ impl MirLowering:
         val caller_ret_struct_wrapped: Dict<i64, text> = self.returned_struct_wrapped_syms
         val caller_ret_struct_frames: [[i64]] = self.returned_struct_release_frames
         val caller_arg_temp_enabled: bool = self.arg_temp_enabled
+        val caller_lend_planned: Dict<i64, i64> = self.param_copy_lend_planned
+        val caller_lend_confirmed_copy: Dict<i64, i64> = self.param_copy_lend_confirmed
+        val caller_lend_layout: Dict<i64, text> = self.param_copy_lend_layout
+        val caller_lend_bad: Dict<i64, bool> = self.param_copy_lend_bad
         # todo 611: the literal / factory / lend release state is per function too.
         val caller_literal_syms: Dict<i64, bool> = self.literal_object_release_syms
         val caller_factory_syms: Dict<i64, text> = self.factory_object_release_syms
@@ -823,6 +817,10 @@ impl MirLowering:
             array_move_sites_empty()
         self.array_move_let_symbols = array_move_sites.let_symbols
         self.compute_struct_return_releases_v1(fn_)
+        self.param_copy_lend_planned = {}
+        self.param_copy_lend_confirmed = {}
+        self.param_copy_lend_layout = {}
+        self.param_copy_lend_bad = {}
         if bootstrap_trace:
             print "[mir-lower] real-lower:start {fn_.name}"
 
@@ -1041,6 +1039,8 @@ impl MirLowering:
         val parameter_local_offset = self.builder.locals.len() - signature.params.len()
         var freed_copy_incoming_words: [LocalId] = []
         var freed_copy_words: [LocalId] = []
+        var freed_copy_sids: [i64] = []
+        var freed_copy_inner: [[i64]] = []
         if trace_enabled:
             print "[mir-lower] lower_function:param-map-start {fn_.name} count={fn_.params.len()}"
         while pli < fn_.params.len():
@@ -1331,14 +1331,20 @@ impl MirLowering:
                         val copy_local = self.copy_struct_value_recursive(local, parameter_type_name, type_symbol, [parameter_type_name])
                         self.bind_local(param_symbol_id, copy_local)
                         # Free on exit (emit_param_copy_frees_v1) when only
-                        # field chains mention the parameter. Words are taken
-                        # here, before the body, so the frees compare exactly
-                        # the incoming handle and the copy this entry made.
-                        if self.free_param_struct_copies and not is_gpu_kernel and not fn_.is_async and not struct_param_copy_escapes_v1(fn_.body, param_symbol_id):
-                            var word_bldr = self.builder
-                            freed_copy_incoming_words.push(word_bldr.emit_bitcast(mir_operand_copy(local), MirType.i64()))
-                            freed_copy_words.push(word_bldr.emit_bitcast(mir_operand_copy(copy_local), MirType.i64()))
-                            self.builder = word_bldr
+                        # field chains, or bare lends to a parameter the
+                        # callee copies on entry (#13963 twin), mention the
+                        # parameter. Words are taken here, before the body, so
+                        # the frees compare exactly the incoming handle and the
+                        # copy this entry made.
+                        if self.free_param_struct_copies and not is_gpu_kernel and not fn_.is_async:
+                            val copy_plan = self.rsf_param_copy_exit_plan_v1(fn_, param_symbol_id, self.rsf_value_struct_layout_key_v1(param.type_))
+                            if copy_plan.0:
+                                var word_bldr = self.builder
+                                freed_copy_incoming_words.push(word_bldr.emit_bitcast(mir_operand_copy(local), MirType.i64()))
+                                freed_copy_words.push(word_bldr.emit_bitcast(mir_operand_copy(copy_local), MirType.i64()))
+                                self.builder = word_bldr
+                                freed_copy_sids.push(param_symbol_id)
+                                freed_copy_inner.push(copy_plan.1)
                 case _:
                     ()
             pli = pli + 1
@@ -1592,7 +1598,20 @@ impl MirLowering:
                 bldr2.terminate_return(None)
         self.builder = bldr2
         if freed_copy_words.len() > 0:
-            self.emit_param_copy_frees_v1(freed_copy_incoming_words, freed_copy_words)
+            # A lent copy is freed only when EVERY planned lend lowered as the
+            # plain call the proof assumed (confirm_param_copy_lends_v1).
+            var kept_incoming: [LocalId] = []
+            var kept_words: [LocalId] = []
+            var kept_inner: [[i64]] = []
+            var fci = 0
+            while fci < freed_copy_words.len():
+                if self.param_copy_lends_confirmed_v1(freed_copy_sids[fci]):
+                    kept_incoming.push(freed_copy_incoming_words[fci])
+                    kept_words.push(freed_copy_words[fci])
+                    kept_inner.push(freed_copy_inner[fci])
+                fci = fci + 1
+            if kept_words.len() > 0:
+                self.emit_param_copy_frees_v1(kept_incoming, kept_words, kept_inner)
 
         var bldr3 = self.builder
         if bootstrap_trace:
@@ -1641,6 +1660,10 @@ impl MirLowering:
         self.returned_struct_wrapped_syms = caller_ret_struct_wrapped
         self.returned_struct_release_frames = caller_ret_struct_frames
         self.arg_temp_enabled = caller_arg_temp_enabled
+        self.param_copy_lend_planned = caller_lend_planned
+        self.param_copy_lend_confirmed = caller_lend_confirmed_copy
+        self.param_copy_lend_layout = caller_lend_layout
+        self.param_copy_lend_bad = caller_lend_bad
         self.literal_object_release_syms = caller_literal_syms
         self.factory_object_release_syms = caller_factory_syms
         self.object_lend_expected = caller_lend_expected
@@ -1707,7 +1730,7 @@ impl MirLowering:
             return MirType.ptr(self.lower_type(element), param.is_mutable)
         self.lower_type(param.type_)
 
-    me emit_param_copy_frees_v1(incoming_words: [LocalId], copy_words: [LocalId]):
+    me emit_param_copy_frees_v1(incoming_words: [LocalId], copy_words: [LocalId], inner_lists: [[i64]]):
         """Site-J free-on-exit, twin of the seed's emit_param_copy_frees
         (lowering_core.rs). Rewrites every block whose terminator is Ret, so
         early returns and every tail form are covered without per-exit hooks;
@@ -1715,8 +1738,10 @@ impl MirLowering:
         listed copy: `if copy != incoming: rt_free(copy & ~7)` (an untagged
         LLVM pointer is unchanged by the mask), then the original Ret. The Ret
         moves by direct terminator write: set_terminator would re-emit the
-        mut-ref write-backs. Only the outer block is freed; a field read may
-        have handed out a nested one."""
+        mut-ref write-backs. The deep-copied inner blocks listed in
+        `inner_lists` (#13963 twin: every field chain ends in a primitive
+        scalar, so none was handed out or replaced) are freed first, each
+        behind its own guard; otherwise only the outer block is freed."""
         var b = self.builder
         if b.loop_view_capture_v1.? or b.unwind_target.?:
             return
@@ -1747,6 +1772,14 @@ impl MirLowering:
                 val distinct = b.emit_binop(MirBinOp.Ne, mir_operand_copy(copy_words[ci]), mir_operand_copy(incoming_words[ci]), MirType.bool())
                 b.terminate_if(mir_operand_copy(distinct), free_block, done_block)
                 b.switch_to_block(free_block)
+                if inner_lists[ci].len() > 0:
+                    self.builder = b
+                    for field_index in inner_lists[ci]:
+                        var field_b = self.builder
+                        val inner_word = field_b.emit_get_field(mir_operand_copy(copy_words[ci]), field_index, MirType.i64())
+                        self.builder = field_b
+                        self.emit_guarded_struct_free_v1(inner_word)
+                    b = self.builder
                 val untag_mask = b.emit_const_int(-8)
                 val untagged = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(copy_words[ci]), mir_operand_copy(untag_mask), MirType.i64())
                 val free_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_free"), free_type), call_origin: MirCallOrigin.Runtime)

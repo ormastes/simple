@@ -5,7 +5,7 @@
 
 Pure-Simple MIR twin of `src/compiler_rust/compiler/tests/returned_result_free.rs`.
 A callee whose every result is `Ok(<fresh struct>)` / `Some(<fresh struct>)` /
-scalar `Err(..)` / `None` returns a fresh wrapper. A caller that drops it, or
+`Err(..)` (any declared Err type, #13963) / `None` returns a fresh wrapper. A caller that drops it, or
 only reads it through `is_ok()`-style variant tests and `unwrap().field` chains,
 releases the wrapper box (`rt_enum_release_fresh`) and the Ok/Some payload's
 OUTER block (`rt_free`, behind the variant test and the free guard).
@@ -29,7 +29,7 @@ use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir._MirLowering.returned_struct_free_v1.*
 use compiler.mir.mir_instructions.*
 
-val RESULT_FREE_SOURCE = "struct Inner:\n    v: i64\n\nstruct Memo:\n    content: text\n    length: i64\n    inner: Inner\n\nclass Cell:\n    n: i64\n\nval G_MEMO = Memo(content: \"g\", length: 1, inner: Inner(v: 1))\nval G_RES: Result<Memo, i64> = Ok(Memo(content: \"gr\", length: 2, inner: Inner(v: 2)))\n\nvar STASH: [Memo] = []\nvar STASH_RES: [Result<Memo, i64>] = []\nvar STASH_INNER: [Inner] = []\nvar STASH_OPT: [Memo?] = []\nvar STASH_ERR: [i64?] = []\n\nfn make_ok(n: i64) -> Result<Memo, i64>:\n    if n < 0:\n        return Err(-9)\n    Ok(Memo(content: \"m\", length: n, inner: Inner(v: n)))\n\nfn make_ok_local(n: i64) -> Result<Memo, i64>:\n    if n < 0:\n        return Err(n)\n    val m = Memo(content: \"m\", length: n, inner: Inner(v: n))\n    Ok(m)\n\nfn make_some(n: i64) -> Option<Memo>:\n    if n < 0:\n        return None\n    Some(Memo(content: \"s\", length: n, inner: Inner(v: n)))\n\nfn relay_ok(x: Memo) -> Result<Memo, i64>:\n    Ok(x)\n\nfn relay_ok_mut(mut x: Memo) -> Result<Memo, i64>:\n    Ok(x)\n\nfn relay_ok_leak(x: Memo) -> Result<Memo, i64>:\n    STASH_INNER.push(x.inner)\n    Ok(x)\n\nfn ok_param_inner(i: Inner) -> Result<Memo, i64>:\n    Ok(Memo(content: \"p\", length: 1, inner: i))\n\nfn ok_global(n: i64) -> Result<Memo, i64>:\n    if n < 0:\n        return Err(-1)\n    Ok(G_MEMO)\n\nfn res_global() -> Result<Memo, i64>:\n    G_RES\n\nfn ok_stashed(n: i64) -> Result<Memo, i64>:\n    val m = Memo(content: \"m\", length: n, inner: Inner(v: n))\n    STASH.push(m)\n    Ok(m)\n\nfn ok_text_err(n: i64) -> Result<Memo, text>:\n    if n < 0:\n        return Err(\"neg\")\n    Ok(Memo(content: \"t\", length: n, inner: Inner(v: n)))\n\nfn ok_via_call(n: i64) -> Result<Memo, i64>:\n    make_ok(n)\n\nfn some_cell(n: i64) -> Option<Cell>:\n    Some(Cell(n: n))\n\nfn nested(n: i64) -> Option<Result<Memo, i64>>:\n    Some(Ok(Memo(content: \"n\", length: n, inner: Inner(v: n))))\n\nfn generic_ok<T>(x: T) -> Result<T, i64>:\n    Ok(x)\n\nfn drop_ok() -> i64:\n    make_ok(1)\n    make_ok_local(2)\n    make_some(3)\n    0\n\nfn drop_relay(m: Memo) -> i64:\n    relay_ok(m)\n    0\n\nfn drop_ok_local() -> i64:\n    make_ok_local(2)\n    0\n\nfn drop_relay_leak(m: Memo) -> i64:\n    relay_ok_leak(m)\n    0\n\nfn drop_param_inner(i: Inner) -> i64:\n    ok_param_inner(i)\n    0\n\nfn read_inner_escapes(n: i64) -> i64:\n    val r = make_ok(n)\n    if r.is_ok():\n        val k = r.unwrap().inner\n        STASH_INNER.push(k)\n    0\n\nfn read_bare_unwrap(n: i64) -> i64:\n    val r = make_ok(n)\n    val m = r.unwrap()\n    m.length\n\nfn drop_aliases() -> i64:\n    ok_global(1)\n    res_global()\n    ok_stashed(1)\n    ok_text_err(1)\n    ok_via_call(1)\n    some_cell(1)\n    nested(1)\n    relay_ok_mut(G_MEMO)\n    0\n\nfn read_ok(n: i64) -> i64:\n    val r = make_ok(n)\n    if r.is_ok():\n        return r.unwrap().length + r.unwrap().inner.v\n    -1\n\nfn read_ok_cast(n: i64) -> i64:\n    val r = make_ok(n)\n    if r.is_err():\n        return -1\n    r.unwrap().length as i64\n\nfn read_some(n: i64) -> i64:\n    val r = make_some(n)\n    if r.is_some():\n        return r.unwrap().length\n    0\n\nfn read_in_loop() -> i64:\n    var acc = 0\n    var i = 0\n    while i < 3:\n        val r = make_ok(i)\n        if r.is_ok():\n            acc = acc + r.unwrap().length\n        i = i + 1\n    acc\n\nfn wrapper_returned() -> Result<Memo, i64>:\n    val r = make_ok(1)\n    r\n\nfn payload_returned() -> Memo:\n    val r = make_ok(1)\n    r.unwrap()\n\nfn payload_bound() -> i64:\n    val r = make_ok(1)\n    val m = r.unwrap()\n    m.length\n\nfn payload_pushed() -> i64:\n    val r = make_ok(1)\n    STASH.push(r.unwrap())\n    0\n\nfn wrapper_captured() -> i64:\n    val r = make_ok(1)\n    val f = \\x: x + r.unwrap().length\n    f(1)\n\nfn wrapper_matched() -> i64:\n    val r = make_ok(1)\n    match r:\n        case Ok(m): m.length\n        case Err(_): 0\n\nfn err_payload_reused() -> i64:\n    val r = make_ok(-1)\n    r.unwrap_err()\n\nfn err_text_reused() -> i64:\n    val r = ok_text_err(-1)\n    r.unwrap_err().len()\n\nfn wrapper_stored() -> i64:\n    val r = make_ok(1)\n    STASH_RES.push(r)\n    0\n\nfn takes(r: Result<Memo, i64>) -> bool:\n    r.is_ok()\n\nfn wrapper_passed() -> bool:\n    val r = make_ok(1)\n    takes(r)\n\nfn try_propagated() -> Result<i64, i64>:\n    val m = make_ok(1)?\n    Ok(m.length)\n\nfn ok_proj_returned() -> Memo?:\n    val r = make_ok(1)\n    r.ok\n\nfn ok_proj_stashed() -> i64:\n    val r = make_ok(1)\n    STASH_OPT.push(r.ok)\n    0\n\nfn err_proj_returned() -> i64?:\n    val r = make_ok(-1)\n    r.err\n\nfn err_proj_stashed() -> i64:\n    val r = make_ok(-1)\n    STASH_ERR.push(r.err)\n    0\n\nfn some_field_returned() -> Inner:\n    val r = make_some(1)\n    if r.is_some():\n        return r.inner\n    Inner(v: 0)\n\nfn some_field_stashed() -> i64:\n    val r = make_some(1)\n    if r.is_some():\n        STASH_INNER.push(r.inner)\n    0\n\nfn opt_chain_returned() -> Inner?:\n    val r = make_ok(1)\n    r?.inner\n\nfn read_aliases() -> i64:\n    val a = ok_global(1)\n    val b = ok_text_err(1)\n    val c = some_cell(1)\n    val d = nested(1)\n    val e = generic_ok(G_MEMO)\n    var acc = 0\n    if a.is_ok():\n        acc = acc + a.unwrap().length\n    if b.is_ok():\n        acc = acc + b.unwrap().length\n    if c.is_some():\n        acc = acc + c.unwrap().n\n    if d.is_some():\n        acc = acc + 1\n    if e.is_ok():\n        acc = acc + e.unwrap().length\n    acc\n"
+val RESULT_FREE_SOURCE = "struct Inner:\n    v: i64\n\nstruct Memo:\n    content: text\n    length: i64\n    inner: Inner\n\nclass Cell:\n    n: i64\n\nval G_MEMO = Memo(content: \"g\", length: 1, inner: Inner(v: 1))\nval G_RES: Result<Memo, i64> = Ok(Memo(content: \"gr\", length: 2, inner: Inner(v: 2)))\n\nvar STASH: [Memo] = []\nvar STASH_RES: [Result<Memo, i64>] = []\nvar STASH_INNER: [Inner] = []\nvar STASH_OPT: [Memo?] = []\nvar STASH_ERR: [i64?] = []\n\nfn make_ok(n: i64) -> Result<Memo, i64>:\n    if n < 0:\n        return Err(-9)\n    Ok(Memo(content: \"m\", length: n, inner: Inner(v: n)))\n\nfn make_ok_local(n: i64) -> Result<Memo, i64>:\n    if n < 0:\n        return Err(n)\n    val m = Memo(content: \"m\", length: n, inner: Inner(v: n))\n    Ok(m)\n\nfn make_some(n: i64) -> Option<Memo>:\n    if n < 0:\n        return None\n    Some(Memo(content: \"s\", length: n, inner: Inner(v: n)))\n\nfn relay_ok(x: Memo) -> Result<Memo, i64>:\n    Ok(x)\n\nfn relay_ok_mut(mut x: Memo) -> Result<Memo, i64>:\n    Ok(x)\n\nfn relay_ok_leak(x: Memo) -> Result<Memo, i64>:\n    STASH_INNER.push(x.inner)\n    Ok(x)\n\nfn ok_param_inner(i: Inner) -> Result<Memo, i64>:\n    Ok(Memo(content: \"p\", length: 1, inner: i))\n\nfn ok_global(n: i64) -> Result<Memo, i64>:\n    if n < 0:\n        return Err(-1)\n    Ok(G_MEMO)\n\nfn res_global() -> Result<Memo, i64>:\n    G_RES\n\nfn ok_stashed(n: i64) -> Result<Memo, i64>:\n    val m = Memo(content: \"m\", length: n, inner: Inner(v: n))\n    STASH.push(m)\n    Ok(m)\n\nfn ok_text_err(n: i64) -> Result<Memo, text>:\n    if n < 0:\n        return Err(\"neg\")\n    Ok(Memo(content: \"t\", length: n, inner: Inner(v: n)))\n\nfn ok_struct_err(n: i64) -> Result<Memo, Memo>:\n    if n < 0:\n        return Err(G_MEMO)\n    Ok(Memo(content: \"s\", length: n, inner: Inner(v: n)))\n\nfn global_text_err(n: i64) -> Result<Memo, text>:\n    if n < 0:\n        return Err(\"neg\")\n    Ok(G_MEMO)\n\nval G_NUM_TEXT: Result<i64, text> = Err(\"shared\")\nval G_NUM_I64: Result<i64, i64> = Err(-7)\n\nfn fallible_text(n: i64) -> Result<i64, text>:\n    G_NUM_TEXT\n\nfn fallible_i64(n: i64) -> Result<i64, i64>:\n    G_NUM_I64\n\nfn via_try_text(n: i64) -> Result<Memo, text>:\n    val k = fallible_text(n)?\n    Ok(Memo(content: \"v\", length: k, inner: Inner(v: k)))\n\nfn via_try_i64(n: i64) -> Result<Memo, i64>:\n    val k = fallible_i64(n)?\n    Ok(Memo(content: \"v\", length: k, inner: Inner(v: k)))\n\nfn ok_via_call(n: i64) -> Result<Memo, i64>:\n    make_ok(n)\n\nfn some_cell(n: i64) -> Option<Cell>:\n    Some(Cell(n: n))\n\nfn nested(n: i64) -> Option<Result<Memo, i64>>:\n    Some(Ok(Memo(content: \"n\", length: n, inner: Inner(v: n))))\n\nfn generic_ok<T>(x: T) -> Result<T, i64>:\n    Ok(x)\n\nfn drop_ok() -> i64:\n    make_ok(1)\n    make_ok_local(2)\n    make_some(3)\n    0\n\nfn drop_relay(m: Memo) -> i64:\n    relay_ok(m)\n    0\n\nfn drop_ok_local() -> i64:\n    make_ok_local(2)\n    0\n\nfn drop_relay_leak(m: Memo) -> i64:\n    relay_ok_leak(m)\n    0\n\nfn drop_param_inner(i: Inner) -> i64:\n    ok_param_inner(i)\n    0\n\nfn read_inner_escapes(n: i64) -> i64:\n    val r = make_ok(n)\n    if r.is_ok():\n        val k = r.unwrap().inner\n        STASH_INNER.push(k)\n    0\n\nfn read_bare_unwrap(n: i64) -> i64:\n    val r = make_ok(n)\n    val m = r.unwrap()\n    m.length\n\nfn drop_aliases() -> i64:\n    ok_global(1)\n    res_global()\n    ok_stashed(1)\n    global_text_err(1)\n    ok_via_call(1)\n    some_cell(1)\n    nested(1)\n    relay_ok_mut(G_MEMO)\n    0\n\nfn drop_via_try_text() -> i64:\n    via_try_text(1)\n    0\n\nfn drop_via_try_i64() -> i64:\n    via_try_i64(1)\n    0\n\nfn drop_text_err() -> i64:\n    ok_text_err(1)\n    0\n\nfn drop_struct_err() -> i64:\n    ok_struct_err(1)\n    0\n\nfn read_text_err(n: i64) -> i64:\n    val r = ok_text_err(n)\n    if r.is_err():\n        return 0\n    r.unwrap().length\n\nfn read_ok(n: i64) -> i64:\n    val r = make_ok(n)\n    if r.is_ok():\n        return r.unwrap().length + r.unwrap().inner.v\n    -1\n\nfn read_ok_cast(n: i64) -> i64:\n    val r = make_ok(n)\n    if r.is_err():\n        return -1\n    r.unwrap().length as i64\n\nfn read_some(n: i64) -> i64:\n    val r = make_some(n)\n    if r.is_some():\n        return r.unwrap().length\n    0\n\nfn read_in_loop() -> i64:\n    var acc = 0\n    var i = 0\n    while i < 3:\n        val r = make_ok(i)\n        if r.is_ok():\n            acc = acc + r.unwrap().length\n        i = i + 1\n    acc\n\nfn wrapper_returned() -> Result<Memo, i64>:\n    val r = make_ok(1)\n    r\n\nfn payload_returned() -> Memo:\n    val r = make_ok(1)\n    r.unwrap()\n\nfn payload_bound() -> i64:\n    val r = make_ok(1)\n    val m = r.unwrap()\n    m.length\n\nfn payload_pushed() -> i64:\n    val r = make_ok(1)\n    STASH.push(r.unwrap())\n    0\n\nfn wrapper_captured() -> i64:\n    val r = make_ok(1)\n    val f = \\x: x + r.unwrap().length\n    f(1)\n\nfn wrapper_matched() -> i64:\n    val r = make_ok(1)\n    match r:\n        case Ok(m): m.length\n        case Err(_): 0\n\nfn err_payload_reused() -> i64:\n    val r = make_ok(-1)\n    r.unwrap_err()\n\nfn err_text_reused() -> i64:\n    val r = ok_text_err(-1)\n    r.unwrap_err().len()\n\nfn wrapper_stored() -> i64:\n    val r = make_ok(1)\n    STASH_RES.push(r)\n    0\n\nfn takes(r: Result<Memo, i64>) -> bool:\n    r.is_ok()\n\nfn wrapper_passed() -> bool:\n    val r = make_ok(1)\n    takes(r)\n\nfn try_propagated() -> Result<i64, i64>:\n    val m = make_ok(1)?\n    Ok(m.length)\n\nfn ok_proj_returned() -> Memo?:\n    val r = make_ok(1)\n    r.ok\n\nfn ok_proj_stashed() -> i64:\n    val r = make_ok(1)\n    STASH_OPT.push(r.ok)\n    0\n\nfn err_proj_returned() -> i64?:\n    val r = make_ok(-1)\n    r.err\n\nfn err_proj_stashed() -> i64:\n    val r = make_ok(-1)\n    STASH_ERR.push(r.err)\n    0\n\nfn some_field_returned() -> Inner:\n    val r = make_some(1)\n    if r.is_some():\n        return r.inner\n    Inner(v: 0)\n\nfn some_field_stashed() -> i64:\n    val r = make_some(1)\n    if r.is_some():\n        STASH_INNER.push(r.inner)\n    0\n\nfn opt_chain_returned() -> Inner?:\n    val r = make_ok(1)\n    r?.inner\n\nfn read_aliases() -> i64:\n    val a = ok_global(1)\n    val b = global_text_err(1)\n    val c = some_cell(1)\n    val d = nested(1)\n    val e = generic_ok(G_MEMO)\n    var acc = 0\n    if a.is_ok():\n        acc = acc + a.unwrap().length\n    if b.is_ok():\n        acc = acc + b.unwrap().length\n    if c.is_some():\n        acc = acc + c.unwrap().n\n    if d.is_some():\n        acc = acc + 1\n    if e.is_ok():\n        acc = acc + e.unwrap().length\n    acc\n"
 
 val PLAIN_SOURCE = "struct Memo:\n    length: i64\n\nfn make(n: i64) -> Memo:\n    Memo(length: n)\n\nfn read() -> i64:\n    val r = make(2)\n    r.length\n"
 
@@ -110,6 +110,122 @@ fn calls_to_in(mir: MirModule, mir_function_name: text, callee_name: text) -> i6
 fn releases_in(mir: MirModule, mir_function_name: text) -> [i64]:
     [calls_to_in(mir, mir_function_name, "rt_enum_release_fresh"), calls_to_in(mir, mir_function_name, "rt_free")]
 
+fn inst_call_name(inst: MirInst) -> text:
+    match inst.kind:
+        case MirInstKind.Call(_, callee, _):
+            match callee.kind:
+                case MirOperandKind.Const(MirConstValue.Str(name), _): name
+                case _: ""
+        case _: ""
+
+fn inst_call_dest(inst: MirInst) -> i64:
+    match inst.kind:
+        case MirInstKind.Call(dest, _, _):
+            if val d = dest: d.id else: -1
+        case _: -1
+
+fn inst_call_arg_local(inst: MirInst, pos: i64) -> i64:
+    match inst.kind:
+        case MirInstKind.Call(_, _, call_args):
+            if pos < call_args.len(): rsf_operand_local_id_v1(call_args[pos]) else: -1
+        case _: -1
+
+fn inst_const_int_of(inst: MirInst, local_id: i64) -> i64?:
+    match inst.kind:
+        case MirInstKind.Const(dest, MirConstValue.Int(value), _):
+            if dest.id == local_id: Some(value) else: None
+        case _: None
+
+fn free_blocks_reachable(function: MirFunction, start: i64) -> i64:
+    """Blocks reachable from `start` (inclusive) that contain an rt_free call."""
+    var seen: Dict<i64, bool> = {}
+    seen[start] = true
+    var work: [i64] = [start]
+    var wi = 0
+    var n = 0
+    while wi < work.len():
+        val id = work[wi]
+        wi = wi + 1
+        for block in function.blocks:
+            if block.id.id == id:
+                var frees_here = false
+                for inst in block.instructions:
+                    if inst_call_name(inst) == "rt_free":
+                        frees_here = true
+                if frees_here:
+                    n = n + 1
+                var succs: [i64] = []
+                match block.terminator:
+                    case MirTerminator.Goto(target): succs.push(target.id)
+                    case MirTerminator.If(_, then_, else_):
+                        succs.push(then_.id)
+                        succs.push(else_.id)
+                    case MirTerminator.Switch(_, targets, default):
+                        for case_ in targets:
+                            succs.push(case_.target.id)
+                        succs.push(default.id)
+                    case _: ()
+                for s in succs:
+                    if not seen.has(s):
+                        seen[s] = true
+                        work.push(s)
+    n
+
+fn err_gate_verdict(mir: MirModule, mir_function_name: text) -> text:
+    """"ok" when the payload free of a heap-Err release sits only behind the Ok variant test,
+    read while the box is alive; otherwise the first violated property."""
+    for function in mir.functions.values():
+        if function.name == mir_function_name or function.name.ends_with(".{mir_function_name}") or function.name.ends_with("__{mir_function_name}"):
+            for block in function.blocks:
+                var release_at = -1
+                var check_at = -1
+                var payload_at = -1
+                var free_here = false
+                var ii = 0
+                while ii < block.instructions.len():
+                    val name = inst_call_name(block.instructions[ii])
+                    if name == "rt_enum_release_fresh" and release_at < 0:
+                        release_at = ii
+                    if name == "rt_enum_check_variant" and check_at < 0:
+                        check_at = ii
+                    if name == "rt_enum_payload" and payload_at < 0:
+                        payload_at = ii
+                    if name == "rt_free":
+                        free_here = true
+                    ii = ii + 1
+                if release_at < 0:
+                    continue
+                if check_at < 0 or payload_at < 0:
+                    return "no variant test or payload read in the release block"
+                if check_at > release_at or payload_at > release_at:
+                    return "the box is read after it may be freed"
+                if free_here:
+                    return "rt_free in the release block itself"
+                val check = block.instructions[check_at]
+                val disc_local = inst_call_arg_local(check, 2)
+                var disc_ok = false
+                for inst in block.instructions:
+                    if val v = inst_const_int_of(inst, disc_local):
+                        if v == 0:
+                            disc_ok = true
+                if not disc_ok:
+                    return "the gate does not test variant 0 (Ok)"
+                match block.terminator:
+                    case MirTerminator.If(cond, then_, else_):
+                        if rsf_operand_local_id_v1(cond) != inst_call_dest(check):
+                            return "the release block does not branch on the variant test"
+                        val then_frees = free_blocks_reachable(function, then_.id)
+                        val else_frees = free_blocks_reachable(function, else_.id)
+                        if then_frees != 2:
+                            return "Ok branch frees {then_frees} blocks, expected outer + inner"
+                        if else_frees != 0:
+                            return "Err branch frees {else_frees} blocks"
+                        return "ok"
+                    case _:
+                        return "the release block does not branch"
+            return "no release block"
+    "missing function"
+
 describe "freeing dropped or field-read fresh Result/Option returns":
     it "frees wrapper and outer payload of every dropped fresh result":
         # make_ok and make_some write an inline Inner literal (outer + inner = 2 rt_free each);
@@ -119,7 +235,25 @@ describe "freeing dropped or field-read fresh Result/Option returns":
     it "frees wrapper and kept entry copy of a dropped relay result":
         expect(releases_in(result_free_mir(true), "drop_relay")).to_equal([1, 2])
 
-    it "frees nothing for alias, text-Err, call, class, nested and mut-relay results":
+    it "frees wrapper, payload and inline inner of a dropped heap-Err result":
+        # Result<Memo, text> and Result<Memo, Memo> (#13963 twin): the payload free is gated on Ok
+        val mir = result_free_mir(true)
+        expect(releases_in(mir, "drop_text_err")).to_equal([1, 2])
+        expect(releases_in(mir, "drop_struct_err")).to_equal([1, 2])
+        # the `return` inside the `if` plus the fall-through tail
+        expect(releases_in(mir, "read_text_err")).to_equal([2, 4])
+
+    it "reaches the heap-Err payload free only through the Ok branch":
+        val mir = result_free_mir(true)
+        expect(err_gate_verdict(mir, "drop_text_err")).to_equal("ok")
+        expect(err_gate_verdict(mir, "drop_struct_err")).to_equal("ok")
+
+    it "keeps a callee with a try exit unreleased for both Err flavours":
+        val mir = result_free_mir(true)
+        expect(releases_in(mir, "drop_via_try_text")).to_equal([0, 0])
+        expect(releases_in(mir, "drop_via_try_i64")).to_equal([0, 0])
+
+    it "frees nothing for alias, heap-Err alias, call, class, nested and mut-relay results":
         expect(releases_in(result_free_mir(true), "drop_aliases")).to_equal([0, 0])
 
     it "frees on every exit of a result only read through is_ok/unwrap().field":

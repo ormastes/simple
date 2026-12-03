@@ -1413,9 +1413,8 @@ fn test_try_operator_on_any_subject_keeps_propagate_behavior() {
 }
 
 /// Find the params of the first `HirExprKind::Lambda` reachable from a
-/// function body (lambda-local params are truncated out of `ctx.locals`
-/// once the lambda body is lowered, so `function.locals` never carries
-/// them — the params must be read off the `Lambda` node itself). Only
+/// function body (`function.locals` carries a lambda's params, but by index
+/// only — the params must be read off the `Lambda` node itself). Only
 /// covers the node shapes these tests' fixtures actually produce
 /// (`val f = <lambda-or-call>`, `<receiver>.method(<lambda>)`,
 /// `return <expr>`).
@@ -1885,4 +1884,44 @@ fn sequence_patterns_on_other_subjects_test_what_they_need() {
     let optional_array =
         sequence_pattern_repr("fn f(xs: [i64]?) -> i64:\n    match xs:\n        case []: 1\n        case _: 0\n");
     assert!(optional_array.contains("rt_value_is_nil"), "{optional_array}");
+}
+
+/// A tuple pattern matches only a tuple: never a subject declared as an array
+/// (no runtime probe), and on an untyped subject the tuple length is followed
+/// by `not rt_value_is_array` (a C-runtime tuple is a flagged array whose
+/// `rt_tuple_len` answers for any array). No `rt_array_len_safe` alternative.
+/// Bug: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 11)
+#[test]
+fn tuple_patterns_match_only_tuples() {
+    let array = sequence_pattern_repr(
+        "fn f(xs: [i64]) -> i64:\n    match xs:\n        case (a, b): 2\n        case _: 0\n",
+    );
+    for probe in ["rt_value_is_array", "rt_array_len", "rt_tuple_len"] {
+        assert!(!array.contains(probe), "declared array probed {probe}: {array}");
+    }
+
+    let untyped = sequence_pattern_repr(
+        "enum W:\n    V(any)\nfn f(w: W) -> i64:\n    match w:\n        case V((a, b)): 1\n        case _: 0\n",
+    );
+    assert!(untyped.contains("rt_tuple_len"), "{untyped}");
+    assert!(untyped.contains("rt_value_is_array"), "{untyped}");
+    assert!(!untyped.contains("rt_array_len_safe"), "{untyped}");
+}
+
+/// A lambda's locals keep their own slots in the function's local table: a
+/// local declared after the lambda, and a sibling lambda's parameter, get
+/// indices of their own. HIR used to truncate the table after the lambda
+/// body, so they reused the lambda's indices, and MIR's `for` counter landed
+/// on a lambda local.
+/// Bug: doc/08_tracking/bug/jit_lambda_loop_return_element_2026-12-03.md
+#[test]
+fn lambda_locals_keep_their_own_slots() {
+    let module = parse_and_lower(
+        "fn f() -> i64:\n    val g = \\x: x + 1\n    val h = \\y: y + 2\n    val b = 2\n    g(b) + h(b)\n",
+    )
+    .unwrap();
+    let names: Vec<&str> = module.functions[0].locals.iter().map(|l| l.name.as_str()).collect();
+    for name in ["x", "g", "y", "h", "b"] {
+        assert_eq!(names.iter().filter(|n| **n == name).count(), 1, "{name} in {names:?}");
+    }
 }
