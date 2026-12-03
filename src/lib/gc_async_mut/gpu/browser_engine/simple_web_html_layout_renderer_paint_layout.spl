@@ -65,16 +65,41 @@ fn _html_draw_ir_image_index_by_uri(
         index = index + 1
     by_uri
 
+# A page <canvas> drawn by script reaches the frame as an image resource
+# named by its ordinal among <canvas> nodes in document order (the order the
+# session's __simple_canvas_snapshot walks). No resource => no command, so a
+# canvas without a 2d context stays transparent.
+# See doc/05_design/ui/web/page_canvas_image_channel.md.
+# reason: the ordinal is a plain document-order index shared with the session snapshot
+# @allow(primitive_api)
+pub fn page_canvas_image_uri(ordinal: i32) -> text:
+    "simple-canvas:{ordinal}"
+
+fn _html_draw_ir_canvas_ordinal(nodes: [HNode], i: i32) -> i32:
+    var count = 0
+    var j = 0
+    # cpu-lane-loop-ok: counts the <canvas> nodes before one painted canvas; bound is the node index, once per canvas and only when image resources were supplied
+    while j < i:
+        if nodes[j].tag == "canvas":
+            count = count + 1
+        j = j + 1
+    count
+
 fn _html_draw_ir_image_command(
     nodes: [HNode], styles: [Style], boxes: LayoutResult,
     i: i32, images: [SimpleOsHostGpuImageResource],
     image_index_by_uri: Dict<text, i32>, ancestor_clip: ClipRect
 ) -> DrawIrCommand?:
     val node = nodes[i]
-    if node.tag != "img" and node.tag != "video":
+    if node.tag != "img" and node.tag != "video" and node.tag != "canvas":
+        return None
+    if node.tag == "canvas" and images.len() == 0:
         return None
     val image_attr = if node.tag == "video": "poster" else: "src"
-    val image_uri = attr_value(node.attrs_raw, image_attr).trim()
+    val image_uri = if node.tag == "canvas":
+        page_canvas_image_uri(_html_draw_ir_canvas_ordinal(nodes, i))
+    else:
+        attr_value(node.attrs_raw, image_attr).trim()
     val image_index = _html_draw_ir_image_index(image_index_by_uri, image_uri)
     if image_index < 0:
         return None
