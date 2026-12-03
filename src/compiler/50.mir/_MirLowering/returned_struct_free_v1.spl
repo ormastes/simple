@@ -1110,6 +1110,119 @@ impl MirLowering:
                     inner.push(field_index)
             self.emit_guarded_struct_free_with_inner_v1(LocalId(id: reg), inner)
 
+    fn rsf_param_copy_lend_count_v1(body: HirBlock, sid: i64, layout: text) -> i64:
+        """Positional bare arguments `sid` of direct calls at a position whose callee copies the
+        parameter on entry and never keeps the incoming block (`entry_copy_params`)."""
+        var count: i64 = 0
+        var work: [HirNode] = hir_children_of_block(body)
+        var index = 0
+        while index < work.len():
+            val node: HirNode = work[index]
+            index = index + 1
+            match node:
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.Call(callee, call_args, _):
+                            val callee_link = self.rsf_direct_callee_link_v1(callee)
+                            if callee_link != "" and self.entry_copy_params.has(callee_link) and self.entry_copy_params[callee_link].len() == call_args.len():
+                                val callee_layouts = self.entry_copy_params[callee_link]
+                                var pos = 0
+                                while pos < call_args.len():
+                                    val call_arg = call_args[pos]
+                                    if not call_arg.has_name and callee_layouts[pos] == layout and rsf_bare_symbol_v1(call_arg.value) == sid:
+                                        count = count + 1
+                                    pos = pos + 1
+                        case _: ()
+                case _: ()
+            for child in hir_children_of(node):
+                work = work.push(child)
+        count
+
+    me rsf_param_copy_exit_plan_v1(fn_: HirFunction, sid: i64, layout: text) -> (bool, [i64]):
+        """Twin of seed `param_copy_exit_plan` (#13963). The site-J entry copy of by-value struct
+        param `sid` is freed on exit when every mention is a field chain or a bare lend to a copying
+        parameter (each planned here, confirmed by `confirm_param_copy_lends_v1`). Returns
+        (admitted, inner field indices to free with the outer block). Unlike the result-leaf rule of
+        `rsf_param_mentions_private_v1`, returning the param is an escape: it hands the copy out.
+        Inner blocks are freed only in a plain frame where every field chain ends in a primitive
+        scalar, so no inner block was read out or replaced."""
+        val bare = rsf_escape_scan_v1(fn_.body, sid, -1)
+        if bare < 0:
+            return (false, [])
+        var lends: i64 = 0
+        if layout != "" and self.arg_temp_enabled:
+            lends = self.rsf_param_copy_lend_count_v1(fn_.body, sid, layout)
+        if bare != lends:
+            return (false, [])
+        if lends > 0:
+            self.param_copy_lend_planned[sid] = lends
+            self.param_copy_lend_layout[sid] = layout
+        val plain_frame = not fn_.has_suspension and not fn_.is_async and not self.rsf_has_transient_scope_control_v1(fn_.body)
+        var inner: [i64] = []
+        if plain_frame and layout != "" and self.rsf_field_chains_all_scalar_v1(fn_.body, sid, layout):
+            inner = self.rsf_entry_copy_inner_indices_v1(layout)
+        (true, inner)
+
+    fn rsf_plain_call_operands_v1(resolved_name: text, result: LocalId) -> [MirOperand]?:
+        """Operands of the `Call <resolved_name>` the plain call arm just emitted into `result`."""
+        val insts = self.builder.instructions
+        var k = insts.len() - 1
+        var scanned = 0
+        while k >= 0 and scanned < 96:
+            match insts[k].kind:
+                case MirInstKind.Call(dest, callee, call_args):
+                    if dest.? and (dest ?? LocalId(id: -1)).id == result.id:
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(callee_name), _):
+                                if callee_name == resolved_name:
+                                    return Some(call_args)
+                            case _: ()
+                case _: ()
+            k = k - 1
+            scanned = scanned + 1
+        None
+
+    me confirm_param_copy_lends_v1(resolved_name: text, args: [HirCallArg], positions: [i64], regs: [i64], sids: [i64], result: LocalId):
+        """Confirm the planned entry-copy lends this direct call carried (twin of seed
+        `confirm_param_copy_lends`): the plain call arm emitted `Call <callee>` into exactly `result`,
+        the callee copies that position (`entry_copy_params`, same layout), and the operand there is
+        the param's own bound local. Anything else marks the param bad; its copy is then kept."""
+        if positions.len() == 0:
+            return
+        var call_ok = resolved_name != "" and result.id >= 0 and self.entry_copy_params.has(resolved_name)
+        call_ok = call_ok and self.last_plain_struct_call_name == resolved_name and self.last_plain_struct_call_local == result.id
+        val flags = self.entry_copy_params.get(resolved_name) ?? []
+        call_ok = call_ok and flags.len() == args.len()
+        val operands = self.rsf_plain_call_operands_v1(resolved_name, result) ?? []
+        call_ok = call_ok and operands.len() == args.len()
+        var ti = 0
+        while ti < positions.len():
+            val pos = positions[ti]
+            val reg = regs[ti]
+            val sid = sids[ti]
+            ti = ti + 1
+            var ok = false
+            if call_ok and pos >= 0 and pos < operands.len():
+                if rsf_operand_local_id_v1(operands[pos]) == reg and reg == self.find_local(sid).id:
+                    ok = flags[pos] == (self.param_copy_lend_layout.get(sid) ?? "")
+            if ok:
+                self.param_copy_lend_confirmed[sid] = (self.param_copy_lend_confirmed.get(sid) ?? 0) + 1
+            else:
+                self.param_copy_lend_bad[sid] = true
+
+    fn rsf_planned_lend_sid_v1(expr: HirExpr) -> i64:
+        """Param symbol id when `expr` is a bare mention of a param with a planned lend, else -1."""
+        val sid = rsf_bare_symbol_v1(expr)
+        if sid >= 0 and self.param_copy_lend_planned.has(sid): sid else: -1
+
+    fn param_copy_lends_confirmed_v1(sid: i64) -> bool:
+        """No lend planned, or every planned lend of `sid` lowered exactly once as the plain call."""
+        if not self.param_copy_lend_planned.has(sid):
+            return true
+        if self.param_copy_lend_bad.has(sid):
+            return false
+        (self.param_copy_lend_confirmed.get(sid) ?? 0) == self.param_copy_lend_planned[sid]
+
     fn rsf_expr_fresh_call_link_v1(expr: HirExpr) -> text:
         """Resolved link name if `expr` is a direct Call targeting `fresh_struct_returns`."""
         self.rsf_expr_call_link_in_v1(expr, false)
