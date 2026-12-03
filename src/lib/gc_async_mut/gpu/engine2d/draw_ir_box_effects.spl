@@ -1131,6 +1131,11 @@ fn _e2d_build_corner_arc_pts(rx_i: i32, ry_i: i32) -> [f64]:
 # where `pts` starts at `(0, ry)` and ends at `(rx, 0)`. Fast-rejects interior
 # and exterior pixels outside the arc band so only perimeter pixels integrate.
 fn _e2d_mono_arc_cov_tl(lx: i32, ly: i32, ox: i32, oy: i32, pts: [f64]) -> i32:
+    _e2d_mono_arc_cov_tl_q(lx, ly, ox, oy, pts, 0.5)
+
+# The same, with `bias` added before the area is cut to 1/256: 0.5 rounds,
+# 0.0 truncates (Skia's analytic coverage truncates to an alpha level).
+fn _e2d_mono_arc_cov_tl_q(lx: i32, ly: i32, ox: i32, oy: i32, pts: [f64], bias: f64) -> i32:
     val npts = pts.len()
     if npts < 4:
         return if lx >= ox and ly >= oy: 256 else: 0
@@ -1206,7 +1211,7 @@ fn _e2d_mono_arc_cov_tl(lx: i32, ly: i32, ox: i32, oy: i32, pts: [f64]) -> i32:
                     val yc = if ya > uy1: uy1 elif ya < cy0: cy0 else: ya
                     area = area + (uy1 - yc) * (sx1 - sx0)
             idx = idx + 2
-    var cov = (area * 256.0 + 0.5) as i32
+    var cov = (area * 256.0 + bias) as i32
     if cov < 0:
         cov = 0
     elif cov > 256:
@@ -1810,11 +1815,12 @@ fn _e2d_shrunk_corner_table(r: i32) -> [i32]:
         py = py + 1
     table
 
-# Quad count of a filled rrect's quarter-circle conic of radius `r` device px.
-# Skia's computeQuadPOW2 (tolerance 0.25) gives 0 up to r 4.1, 1 up to 16.5, 2
-# up to 66, 3 up to 264; measured against Chrome 159 at 1x (probe of r 2..40),
-# 4 quads from r 5 up fits the pixels better than 2 for r 5..16 (css-layout
-# pill 30 -> 24 px, the 80x80 r 16 corner 13 -> 11), so that is the floor.
+# Quad count of a filled rrect's quarter-circle conic of radius `r` device px:
+# Skia's computeQuadPOW2 (tolerance 0.25), 0 up to r 4.1, 1 up to 16.5, 2 up
+# to 66, 3 up to 264. (A floor of 2 fitted Chrome better only while the
+# polyline was integrated unsnapped; with Skia's quarter-row y snap, below,
+# the plain rule fits: the css-layout pill r 12 cap and the r 16 corner of
+# rrect_fill_aa_1x_chrome159_spec.)
 fn _e2d_fill_arc_pow2(r: i32) -> i32:
     var err = (1.0 - 0.7071067811865475) / (4.0 * (1.0 + 0.7071067811865475)) * r.to_f64() * 1.4142135623730951
     var pow2 = 0
@@ -1822,25 +1828,33 @@ fn _e2d_fill_arc_pow2(r: i32) -> i32:
     while err > 0.25 and pow2 < 4:
         err = err * 0.25
         pow2 = pow2 + 1
-    if pow2 < 2 and r > 4:
-        pow2 = 2
     pow2
 
 # Coverage (0..256) of the r x r top-left corner block of a filled rrect: the
 # exact area under Skia's flattened corner arc (same polyline and integrator as
-# the disc marker and the border ring), not a distance ramp.
+# the disc marker and the border ring), not a distance ramp. Skia's analytic
+# edge rounds every segment end's y to a quarter device px (half up) before it
+# integrates, so the flat end of a pill cap starts lighter than the exact arc
+# (Chrome 159 r 12 top row: 15 where the unsnapped polyline gives 36). The
+# area is truncated to 1/256, as Skia truncates its alpha: Chrome leaves the
+# sub-level sliver of an r 6 corner white (border_per_corner_radius raster).
 # @allow(primitive_api): device-px corner radius and 0..256 coverage cells for the filled rrect corners
 pub fn engine2d_rrect_fill_corner_table(r: i32) -> [i32]:
     var table: [i32] = [0; r * r]
     val rf = r.to_f64()
     var pts: [f64] = [0.0, rf]
     pts = _e2d_append_arc_conic(pts, 0.0, rf, 0.0, 0.0, rf, 0.0, 0.7071067811865475, _e2d_fill_arc_pow2(r), true)
+    var si = 1
+    # cpu-lane-loop-ok: the y of each point of one corner polyline (<= 128)
+    while si < pts.len():
+        pts[si] = (pts[si] * 4.0 + 0.5).floor() / 4.0
+        si = si + 2
     var py = 0
     # cpu-lane-loop-ok: one corner block, radius^2 pixels
     while py < r:
         var px = 0
         while px < r:
-            table[py * r + px] = _e2d_mono_arc_cov_tl(px, py, 0, 0, pts)
+            table[py * r + px] = _e2d_mono_arc_cov_tl_q(px, py, 0, 0, pts, 0.0)
             px = px + 1
         py = py + 1
     table
