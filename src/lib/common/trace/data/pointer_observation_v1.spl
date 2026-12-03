@@ -1,0 +1,927 @@
+# ============================================================================
+# common/trace/data/pointer_observation_v1.spl — M4 Dynamic Spy Pointer Data
+# Sites & `.sprof` Extension (adaptive_storage_stable_pointers_2026-12-03.md
+# sections 8 and 10 PTR-SPY-01).
+#
+# Extends the V1 data-observation wire and `.sprof` contracts via reserved
+# optional record tag 260 (inside DATA_RECORD_TAG_OPTIONAL_MIN_V1..MAX_V1 =
+# 256..511), so existing V1 binary readers and `data_sprof_load_v1` cleanly
+# frame-skip pointer records without modifying frozen V1 layouts, event
+# ordinals 1..9, or metric states.
+#
+# Hot records are pure numeric values: zero keys, payloads, text, or raw
+# addresses. Cold site metadata lives in PointerSiteRegistryV1 keyed by
+# (module_instance, code_generation, site_id).
+# ============================================================================
+
+use std.common.plugin.aspect_params.AspectParamsV1
+use std.common.trace.data.data_observation_contracts.*
+use std.common.trace.data.data_sprof_v1.*
+use std.nogc_sync_mut.trace.xray_data_profiling_v1.*
+
+pub const DATA_RECORD_TAG_POINTER_V1: i64 = 260
+pub const POINTER_OBSERVATION_SCHEMA_V1: i64 = 1
+pub const POINTER_OBSERVATION_RECORD_BYTES_V1: i64 = 72
+pub const POINTER_SPROF_MAX_RECORDS_V1: i64 = 65536
+pub const POINTER_SPROF_MAX_DIAGNOSTICS_V1: i64 = 8
+const POINTER_U64_MAX_V1: u64 = 18446744073709551615u64
+const POINTER_U32_MAX_V1: u64 = 4294967295u64
+
+pub enum PointerObsKindV1:
+    LogicalRead
+    LogicalWrite
+    HandleResolveSameGroup
+    HandleResolveCrossGroup
+    ValidationFailureStale
+    ValidationFailureWrongOwner
+    SlotReuse
+    BackingTransition
+    BlockedPin
+    DeferredReclaim
+
+pub fn pointer_obs_kind_code_v1(kind: PointerObsKindV1) -> i64:
+    match kind:
+        case PointerObsKindV1.LogicalRead: 1
+        case PointerObsKindV1.LogicalWrite: 2
+        case PointerObsKindV1.HandleResolveSameGroup: 3
+        case PointerObsKindV1.HandleResolveCrossGroup: 4
+        case PointerObsKindV1.ValidationFailureStale: 5
+        case PointerObsKindV1.ValidationFailureWrongOwner: 6
+        case PointerObsKindV1.SlotReuse: 7
+        case PointerObsKindV1.BackingTransition: 8
+        case PointerObsKindV1.BlockedPin: 9
+        case PointerObsKindV1.DeferredReclaim: 10
+
+pub fn pointer_obs_kind_from_code_v1(code: i64) -> Result<PointerObsKindV1, text>:
+    match code:
+        case 1: Ok(PointerObsKindV1.LogicalRead)
+        case 2: Ok(PointerObsKindV1.LogicalWrite)
+        case 3: Ok(PointerObsKindV1.HandleResolveSameGroup)
+        case 4: Ok(PointerObsKindV1.HandleResolveCrossGroup)
+        case 5: Ok(PointerObsKindV1.ValidationFailureStale)
+        case 6: Ok(PointerObsKindV1.ValidationFailureWrongOwner)
+        case 7: Ok(PointerObsKindV1.SlotReuse)
+        case 8: Ok(PointerObsKindV1.BackingTransition)
+        case 9: Ok(PointerObsKindV1.BlockedPin)
+        case 10: Ok(PointerObsKindV1.DeferredReclaim)
+        case _: Err("unknown pointer observation kind {code}")
+
+pub fn pointer_obs_kind_name_v1(kind: PointerObsKindV1) -> text:
+    match kind:
+        case PointerObsKindV1.LogicalRead: "logical_read"
+        case PointerObsKindV1.LogicalWrite: "logical_write"
+        case PointerObsKindV1.HandleResolveSameGroup: "handle_resolve_same_group"
+        case PointerObsKindV1.HandleResolveCrossGroup: "handle_resolve_cross_group"
+        case PointerObsKindV1.ValidationFailureStale: "validation_failure_stale"
+        case PointerObsKindV1.ValidationFailureWrongOwner: "validation_failure_wrong_owner"
+        case PointerObsKindV1.SlotReuse: "slot_reuse"
+        case PointerObsKindV1.BackingTransition: "backing_transition"
+        case PointerObsKindV1.BlockedPin: "blocked_pin"
+        case PointerObsKindV1.DeferredReclaim: "deferred_reclaim"
+
+pub fn pointer_obs_kind_from_name_v1(name: text) -> Result<PointerObsKindV1, text>:
+    if name == "logical_read": return Ok(PointerObsKindV1.LogicalRead)
+    if name == "logical_write": return Ok(PointerObsKindV1.LogicalWrite)
+    if name == "handle_resolve_same_group": return Ok(PointerObsKindV1.HandleResolveSameGroup)
+    if name == "handle_resolve_cross_group": return Ok(PointerObsKindV1.HandleResolveCrossGroup)
+    if name == "validation_failure_stale": return Ok(PointerObsKindV1.ValidationFailureStale)
+    if name == "validation_failure_wrong_owner": return Ok(PointerObsKindV1.ValidationFailureWrongOwner)
+    if name == "slot_reuse": return Ok(PointerObsKindV1.SlotReuse)
+    if name == "backing_transition": return Ok(PointerObsKindV1.BackingTransition)
+    if name == "blocked_pin": return Ok(PointerObsKindV1.BlockedPin)
+    if name == "deferred_reclaim": return Ok(PointerObsKindV1.DeferredReclaim)
+    Err("unknown pointer observation kind '{name}'")
+
+# Pure numeric hot observation record. Carries zero keys, payloads, text, or
+# raw addresses.
+pub struct PointerObservationV1:
+    kind: PointerObsKindV1
+    generation: u64
+    module_instance: u64
+    code_generation: u64
+    site_id: u32
+    schema_index: u32
+    representation_epoch: u32
+    count: DataMetricV1
+    aux: DataMetricV1
+
+fn pointer_metric_canonical_v1(metric: DataMetricV1) -> bool:
+    data_metric_state_code_v1(metric.state) == 1 or metric.value == 0u64
+
+pub fn pointer_observation_valid_v1(o: PointerObservationV1) -> bool:
+    if o.generation == 0u64 or o.module_instance == 0u64 or o.code_generation == 0u64:
+        return false
+    if o.site_id == 0u32 or o.schema_index == 0u32:
+        return false
+    pointer_metric_canonical_v1(o.count) and pointer_metric_canonical_v1(o.aux)
+
+fn pointer_read_le_v1(bytes: [u8], offset: i64, width: i64) -> u64:
+    var value: u64 = 0u64
+    var index = 0
+    while index < width:
+        value = value | ((bytes[offset + index] as u64) << (index * 8))
+        index = index + 1
+    value
+
+fn pointer_metric_decode_v1(state_code: u64, value: u64) -> Result<DataMetricV1, text>:
+    val state = data_metric_state_from_code_v1(state_code as i64)?
+    val metric = DataMetricV1(state: state, value: value)
+    if not pointer_metric_canonical_v1(metric):
+        return Err("non-measured pointer metric carries a value")
+    Ok(metric)
+
+# Layout (little-endian, 72 bytes):
+#   0..2   frame magic u16 (DATA_RECORD_FRAME_MAGIC_V1 = 17491, "SD")
+#   2..4   size u16 (72)
+#   4..6   tag u16 (DATA_RECORD_TAG_POINTER_V1 = 260, optional 256..511)
+#   6..8   record version u16 (POINTER_OBSERVATION_SCHEMA_V1 = 1)
+#   8..16  generation u64
+#   16..24 module_instance u64
+#   24..32 code_generation u64
+#   32..36 site_id u32
+#   36..40 schema_index u32
+#   40..44 representation_epoch u32
+#   44..46 kind u16 (1..10)
+#   46..47 count_state u8 (1..5)
+#   47..48 aux_state u8 (1..5)
+#   48..56 count u64
+#   56..64 aux u64
+#   64..72 reserved-zero u64
+pub fn pointer_observation_encode_v1(o: PointerObservationV1) -> Result<[u8], text>:
+    if o.generation == 0u64 or o.module_instance == 0u64 or o.code_generation == 0u64 or o.site_id == 0u32 or o.schema_index == 0u32:
+        return Err("invalid pointer observation identity")
+    if not pointer_metric_canonical_v1(o.count) or not pointer_metric_canonical_v1(o.aux):
+        return Err("non-measured pointer metric carries a value")
+    var b: [u8] = []
+    val fields: [u64] = [
+        DATA_RECORD_FRAME_MAGIC_V1 as u64,
+        POINTER_OBSERVATION_RECORD_BYTES_V1 as u64,
+        DATA_RECORD_TAG_POINTER_V1 as u64,
+        POINTER_OBSERVATION_SCHEMA_V1 as u64,
+        o.generation,
+        o.module_instance,
+        o.code_generation,
+        o.site_id as u64,
+        o.schema_index as u64,
+        o.representation_epoch as u64,
+        pointer_obs_kind_code_v1(o.kind) as u64,
+        data_metric_state_code_v1(o.count.state) as u64,
+        data_metric_state_code_v1(o.aux.state) as u64,
+        o.count.value,
+        o.aux.value,
+        0u64
+    ]
+    val widths: [i64] = [2, 2, 2, 2, 8, 8, 8, 4, 4, 4, 2, 1, 1, 8, 8, 8]
+    for fi in 0..fields.len():
+        val v = fields[fi]
+        val w = widths[fi]
+        var bi = 0
+        while bi < w:
+            b.push(((v >> (bi * 8)) & 255u64) as u8)
+            bi = bi + 1
+    Ok(b)
+
+pub fn pointer_observation_decode_v1(bytes: [u8]) -> Result<PointerObservationV1, text>:
+    val frame = data_record_frame_peek_v1(bytes)?
+    if frame.tag != DATA_RECORD_TAG_POINTER_V1:
+        return Err("not a pointer observation record tag {frame.tag}")
+    if frame.version != POINTER_OBSERVATION_SCHEMA_V1:
+        return Err("unsupported pointer observation version {frame.version}")
+    if frame.size != POINTER_OBSERVATION_RECORD_BYTES_V1 or bytes.len() != POINTER_OBSERVATION_RECORD_BYTES_V1:
+        return Err("invalid pointer observation record size")
+    if pointer_read_le_v1(bytes, 64, 8) != 0u64:
+        return Err("pointer observation reserved bytes must be zero")
+    val kind = pointer_obs_kind_from_code_v1(pointer_read_le_v1(bytes, 44, 2) as i64)?
+    val count = pointer_metric_decode_v1(pointer_read_le_v1(bytes, 46, 1), pointer_read_le_v1(bytes, 48, 8))?
+    val aux = pointer_metric_decode_v1(pointer_read_le_v1(bytes, 47, 1), pointer_read_le_v1(bytes, 56, 8))?
+    val o = PointerObservationV1(
+        kind: kind,
+        generation: pointer_read_le_v1(bytes, 8, 8),
+        module_instance: pointer_read_le_v1(bytes, 16, 8),
+        code_generation: pointer_read_le_v1(bytes, 24, 8),
+        site_id: pointer_read_le_v1(bytes, 32, 4) as u32,
+        schema_index: pointer_read_le_v1(bytes, 36, 4) as u32,
+        representation_epoch: pointer_read_le_v1(bytes, 40, 4) as u32,
+        count: count,
+        aux: aux
+    )
+    if not pointer_observation_valid_v1(o):
+        return Err("invalid pointer observation identity")
+    Ok(o)
+
+# ============================================================================
+# `.sprof` line codec (`data_opt;tag=260;...`)
+# ============================================================================
+
+fn pointer_sprof_field_v1(line: text, key: text) -> text:
+    for part in line.split(";"):
+        val eq = part.index_of("=")
+        if eq > 0 and part.slice(0, eq) == key:
+            return part.slice(eq + 1, part.byte_len())
+    ""
+
+fn pointer_sprof_duplicate_key_v1(line: text) -> text:
+    var seen: [text] = []
+    for part in line.split(";"):
+        val eq = part.index_of("=")
+        if eq > 0:
+            val key = part.slice(0, eq)
+            for k in seen:
+                if k == key:
+                    return key
+            seen.push(key)
+    ""
+
+fn pointer_sprof_u64_v1(token: text) -> Result<u64, text>:
+    if token.len() == 0 or token.len() > 20:
+        return Err("missing or oversized number")
+    var value: u64 = 0u64
+    for ch in token.chars():
+        val code = ch as i64
+        if code < 48 or code > 57:
+            return Err("not a decimal number: {token}")
+        val d = (code - 48) as u64
+        if value > (POINTER_U64_MAX_V1 - d) / 10u64:
+            return Err("number overflows u64: {token}")
+        value = value * 10u64 + d
+    Ok(value)
+
+fn pointer_sprof_u32_field_v1(line: text, key: text) -> Result<u32, text>:
+    val v = pointer_sprof_u64_v1(pointer_sprof_field_v1(line, key))?
+    if v > POINTER_U32_MAX_V1:
+        return Err("'{key}' exceeds u32")
+    Ok(v as u32)
+
+pub fn pointer_sprof_line_v1(o: PointerObservationV1) -> Result<text, text>:
+    pointer_observation_encode_v1(o)?
+    val kind_name = pointer_obs_kind_name_v1(o.kind)
+    val count_tok = data_sprof_metric_token_v1(o.count)
+    val aux_tok = data_sprof_metric_token_v1(o.aux)
+    Ok("data_opt;tag={DATA_RECORD_TAG_POINTER_V1};ver={POINTER_OBSERVATION_SCHEMA_V1};kind={kind_name};gen={o.generation};module={o.module_instance};codegen={o.code_generation};site={o.site_id};schema={o.schema_index};epoch={o.representation_epoch};count={count_tok};aux={aux_tok}")
+
+pub fn pointer_sprof_parse_line_v1(line: text) -> Result<PointerObservationV1, text>:
+    val duplicate = pointer_sprof_duplicate_key_v1(line)
+    if duplicate.len() > 0:
+        return Err("key '{duplicate}' repeated")
+    val parts = line.split(";")
+    if parts.len() == 0 or parts[0] != "data_opt":
+        return Err("not a data_opt pointer record line")
+    val tag = pointer_sprof_u64_v1(pointer_sprof_field_v1(line, "tag"))?
+    if tag != DATA_RECORD_TAG_POINTER_V1 as u64:
+        return Err("unexpected optional tag {tag} for pointer observation")
+    val ver = pointer_sprof_u64_v1(pointer_sprof_field_v1(line, "ver"))?
+    if ver != POINTER_OBSERVATION_SCHEMA_V1 as u64:
+        return Err("unsupported pointer observation version {ver}")
+    val kind = pointer_obs_kind_from_name_v1(pointer_sprof_field_v1(line, "kind"))?
+    val o = PointerObservationV1(
+        kind: kind,
+        generation: pointer_sprof_u64_v1(pointer_sprof_field_v1(line, "gen"))?,
+        module_instance: pointer_sprof_u64_v1(pointer_sprof_field_v1(line, "module"))?,
+        code_generation: pointer_sprof_u64_v1(pointer_sprof_field_v1(line, "codegen"))?,
+        site_id: pointer_sprof_u32_field_v1(line, "site")?,
+        schema_index: pointer_sprof_u32_field_v1(line, "schema")?,
+        representation_epoch: pointer_sprof_u32_field_v1(line, "epoch")?,
+        count: data_sprof_metric_parse_v1(pointer_sprof_field_v1(line, "count"))?,
+        aux: data_sprof_metric_parse_v1(pointer_sprof_field_v1(line, "aux"))?
+    )
+    if not pointer_observation_valid_v1(o):
+        return Err("invalid pointer observation identity")
+    Ok(o)
+
+pub struct PointerSprofLoadV1:
+    envelope: text
+    minor: i64
+    records: [PointerObservationV1]
+    skipped_other_optional: i64
+    diagnostics: [text]
+    diagnostics_dropped: i64
+
+pub fn pointer_sprof_export_profile_v1(module_identity: text, workload: text, records: [PointerObservationV1]) -> Result<text, text>:
+    if module_identity == "" or workload == "":
+        return Err("module_identity and workload are required")
+    var out: [text] = [
+        "header;schema={DATA_SPROF_ENVELOPE_V1};module={module_identity};workload={workload}",
+        DATA_SPROF_EXT_LINE_V1
+    ]
+    for r in records:
+        out.push(pointer_sprof_line_v1(r)?)
+    Ok(out.join("\n"))
+
+pub fn pointer_sprof_load_v1(profile_text: text) -> PointerSprofLoadV1:
+    var envelope = ""
+    var minor: u64 = 0u64
+    var records: [PointerObservationV1] = []
+    var skipped: i64 = 0
+    var diags: [text] = []
+    var ptr_lines: [text] = []
+    var index = 0
+    for raw in profile_text.split("\n"):
+        index = index + 1
+        val line = raw.trim()
+        if line.starts_with("header;"):
+            envelope = pointer_sprof_field_v1(line, "schema")
+        elif line.starts_with("ext;"):
+            val value = pointer_sprof_field_v1(line, "data_minor")
+            if value.len() > 0:
+                match pointer_sprof_u64_v1(value):
+                    case Ok(v): minor = v
+                    case Err(e): diags.push("line {index}: data_minor {e}")
+        elif line.starts_with("data_opt;"):
+            match pointer_sprof_u64_v1(pointer_sprof_field_v1(line, "tag")):
+                case Ok(tag):
+                    if tag == DATA_RECORD_TAG_POINTER_V1 as u64:
+                        ptr_lines.push("{index}\t{line}")
+                    elif tag >= DATA_RECORD_TAG_OPTIONAL_MIN_V1 as u64 and tag <= DATA_RECORD_TAG_OPTIONAL_MAX_V1 as u64:
+                        skipped = skipped + 1
+                    else:
+                        diags.push("line {index}: optional record tag {tag} outside 256..511")
+                case Err(e):
+                    diags.push("line {index}: optional record tag {e}")
+    if ptr_lines.len() > 0 or skipped > 0:
+        if envelope != DATA_SPROF_ENVELOPE_V1:
+            diags.push("pointer records need envelope {DATA_SPROF_ENVELOPE_V1}, found '{envelope}'")
+            ptr_lines = []
+            skipped = 0
+        elif minor == 0u64:
+            diags.push("pointer records without '{DATA_SPROF_EXT_LINE_V1}'")
+            ptr_lines = []
+            skipped = 0
+        elif minor > DATA_SPROF_MINOR_V1 as u64:
+            diags.push("unsupported data_minor {minor}")
+            ptr_lines = []
+            skipped = 0
+    for entry in ptr_lines:
+        val tab = entry.index_of("\t")
+        val where = entry.slice(0, tab)
+        if records.len() >= POINTER_SPROF_MAX_RECORDS_V1:
+            diags.push("pointer record limit {POINTER_SPROF_MAX_RECORDS_V1} reached at line {where}")
+            break
+        match pointer_sprof_parse_line_v1(entry.slice(tab + 1, entry.byte_len())):
+            case Ok(o): records.push(o)
+            case Err(e): diags.push("line {where}: {e}")
+    var kept: [text] = []
+    var dropped: i64 = 0
+    for d in diags:
+        if kept.len() < POINTER_SPROF_MAX_DIAGNOSTICS_V1:
+            kept.push(d)
+        else:
+            dropped = dropped + 1
+    val reported_minor: i64 = if minor > DATA_SPROF_MINOR_V1 as u64: -1 else: minor as i64
+    PointerSprofLoadV1(
+        envelope: envelope,
+        minor: reported_minor,
+        records: records,
+        skipped_other_optional: skipped,
+        diagnostics: kept,
+        diagnostics_dropped: dropped
+    )
+
+# ============================================================================
+# Bounded per-worker ring sink (`PointerObservationSinkV1`)
+# ============================================================================
+
+pub struct PointerDrainV1:
+    records: [PointerObservationV1]
+    recorded_count: u64
+    dropped_count: u64
+    complete: bool
+
+fn pointer_obs_drop_key_v1(o: PointerObservationV1) -> text:
+    "{pointer_obs_kind_code_v1(o.kind)}|{o.generation}|{o.module_instance}|{o.code_generation}|{o.site_id}|{o.schema_index}|{o.representation_epoch}"
+
+pub class PointerObservationSinkV1:
+    max_records: i64
+    active: bool
+    records: [PointerObservationV1]
+    recorded_count: u64
+    dropped_count: u64
+    overflowed: bool
+    dropped_templates: [PointerObservationV1]
+    dropped_keys: Dict<text, bool>
+
+impl PointerObservationSinkV1:
+    static fn create(max_records: i64, active: bool) -> Result<PointerObservationSinkV1, text>:
+        if max_records <= 0:
+            return Err("max_records must be positive")
+        Ok(PointerObservationSinkV1(
+            max_records: max_records,
+            active: active,
+            records: [],
+            recorded_count: 0u64,
+            dropped_count: 0u64,
+            overflowed: false,
+            dropped_templates: [],
+            dropped_keys: {}
+        ))
+
+    fn is_active() -> bool:
+        self.active
+
+    me set_active(active: bool):
+        self.active = active
+
+    fn buffered_count() -> i64:
+        self.records.len()
+
+    me record(obs: PointerObservationV1) -> bool:
+        if not self.active:
+            return false
+        if not pointer_observation_valid_v1(obs):
+            return false
+        if self.records.len() >= self.max_records:
+            if self.dropped_count < POINTER_U64_MAX_V1:
+                self.dropped_count = self.dropped_count + 1u64
+            self.overflowed = true
+            val key = pointer_obs_drop_key_v1(obs)
+            if not self.dropped_keys.contains_key(key):
+                self.dropped_keys[key] = true
+                self.dropped_templates.push(PointerObservationV1(
+                    kind: obs.kind,
+                    generation: obs.generation,
+                    module_instance: obs.module_instance,
+                    code_generation: obs.code_generation,
+                    site_id: obs.site_id,
+                    schema_index: obs.schema_index,
+                    representation_epoch: obs.representation_epoch,
+                    count: data_metric_dropped_v1(),
+                    aux: data_metric_dropped_v1()
+                ))
+            return false
+        self.records.push(obs)
+        if self.recorded_count < POINTER_U64_MAX_V1:
+            self.recorded_count = self.recorded_count + 1u64
+        true
+
+    me drain_v1() -> PointerDrainV1:
+        var out: [PointerObservationV1] = []
+        var any_incomplete = self.overflowed or self.dropped_count > 0u64
+        for r in self.records:
+            val cs = data_metric_state_code_v1(r.count.state)
+            val xs = data_metric_state_code_v1(r.aux.state)
+            if cs == 4 or cs == 5 or xs == 4 or xs == 5:
+                any_incomplete = true
+            out.push(r)
+        if self.overflowed or self.dropped_count > 0u64:
+            for dt in self.dropped_templates:
+                out.push(dt)
+        val drain = PointerDrainV1(
+            records: out,
+            recorded_count: self.recorded_count,
+            dropped_count: self.dropped_count,
+            complete: not any_incomplete
+        )
+        self.records = []
+        self.recorded_count = 0u64
+        self.dropped_count = 0u64
+        self.overflowed = false
+        self.dropped_templates = []
+        self.dropped_keys = {}
+        drain
+
+# ============================================================================
+# Dynamic provider & module-reload cold map (`PointerSiteRegistryV1`)
+# ============================================================================
+
+pub struct PointerSiteMapEntryV1:
+    module_instance: u64
+    executable_digest: text
+    code_generation: u64
+    site_id: u32
+    logical_site: text
+    schema_digest: text
+    target_triple: text
+    active: bool
+    in_flight: i64
+
+fn pointer_site_key_v1(module_instance: u64, code_generation: u64, site_id: u32) -> text:
+    "{module_instance}|{code_generation}|{site_id}"
+
+fn pointer_site_entry_valid_v1(entry: PointerSiteMapEntryV1) -> Result<bool, text>:
+    if entry.module_instance == 0u64:
+        return Err("module_instance must be nonzero")
+    if entry.code_generation == 0u64:
+        return Err("code_generation must be nonzero")
+    if entry.site_id == 0u32:
+        return Err("site_id must be nonzero")
+    if entry.executable_digest == "":
+        return Err("executable_digest is required")
+    if entry.logical_site == "":
+        return Err("logical_site is required")
+    if entry.schema_digest == "":
+        return Err("schema_digest is required")
+    if entry.target_triple == "":
+        return Err("target_triple is required")
+    if entry.in_flight < 0:
+        return Err("in_flight cannot be negative")
+    Ok(true)
+
+pub class PointerSiteRegistryV1:
+    entries: [PointerSiteMapEntryV1]
+    retired_entries: [PointerSiteMapEntryV1]
+    session_active: bool
+    active_generation: u64
+    adopted_generations: Dict<text, u64>
+
+impl PointerSiteRegistryV1:
+    static fn create() -> PointerSiteRegistryV1:
+        PointerSiteRegistryV1(
+            entries: [],
+            retired_entries: [],
+            session_active: false,
+            active_generation: 0u64,
+            adopted_generations: {}
+        )
+
+    fn _find_entry_index(module_instance: u64, code_generation: u64, site_id: u32) -> i64:
+        var i = 0
+        while i < self.entries.len():
+            val e = self.entries[i]
+            if e.module_instance == module_instance and e.code_generation == code_generation and e.site_id == site_id:
+                return i
+            i = i + 1
+        -1
+
+    fn is_retired_v1(module_instance: u64, code_generation: u64, site_id: u32) -> bool:
+        for e in self.retired_entries:
+            if e.module_instance == module_instance and e.code_generation == code_generation and e.site_id == site_id:
+                return true
+        false
+
+    me set_session_state_v1(active: bool, generation: u64) -> Result<bool, text>:
+        if active and generation == 0u64:
+            return Err("active capture session requires nonzero generation")
+        self.session_active = active
+        self.active_generation = if active: generation else: 0u64
+        if active:
+            for e in self.entries:
+                if e.active:
+                    val key = pointer_site_key_v1(e.module_instance, e.code_generation, e.site_id)
+                    self.adopted_generations[key] = generation
+        Ok(true)
+
+    # Binds (module_instance, code_generation, site_id) -> cold metadata.
+    # A prepared module loaded mid-session adopts the active capture generation
+    # ONLY after registration succeeds.
+    me register_site_v1(entry: PointerSiteMapEntryV1) -> Result<u64, text>:
+        pointer_site_entry_valid_v1(entry)?
+        if self._find_entry_index(entry.module_instance, entry.code_generation, entry.site_id) >= 0:
+            return Err("site ({entry.module_instance}, {entry.code_generation}, {entry.site_id}) already registered")
+        if self.is_retired_v1(entry.module_instance, entry.code_generation, entry.site_id):
+            return Err("site ({entry.module_instance}, {entry.code_generation}, {entry.site_id}) was already retired")
+        self.entries.push(entry)
+        val key = pointer_site_key_v1(entry.module_instance, entry.code_generation, entry.site_id)
+        val adopted = if self.session_active and entry.active: self.active_generation else: 0u64
+        self.adopted_generations[key] = adopted
+        Ok(adopted)
+
+    fn adopted_generation_v1(module_instance: u64, code_generation: u64, site_id: u32) -> u64:
+        val key = pointer_site_key_v1(module_instance, code_generation, site_id)
+        if self.adopted_generations.contains_key(key):
+            self.adopted_generations[key]
+        else:
+            0u64
+
+    # Resolves an exact (module_instance, code_generation, site_id) map entry,
+    # including entries currently draining in-flight records during unload.
+    fn resolve_site_v1(module_instance: u64, code_generation: u64, site_id: u32) -> PointerSiteMapEntryV1?:
+        val idx = self._find_entry_index(module_instance, code_generation, site_id)
+        if idx >= 0:
+            Some(self.entries[idx])
+        else:
+            None
+
+    # Resolves the live active site map for (module_instance, site_id).
+    # When a reloaded module reuses numeric site_id at code_generation + 1,
+    # this resolves strictly to the new active map.
+    fn resolve_active_site_v1(module_instance: u64, site_id: u32) -> PointerSiteMapEntryV1?:
+        var found: PointerSiteMapEntryV1? = None
+        var best_gen: u64 = 0u64
+        for e in self.entries:
+            if e.module_instance == module_instance and e.site_id == site_id and e.active:
+                if e.code_generation >= best_gen:
+                    best_gen = e.code_generation
+                    found = Some(e)
+        found
+
+    me enter_in_flight_v1(module_instance: u64, code_generation: u64, site_id: u32) -> Result<i64, text>:
+        val idx = self._find_entry_index(module_instance, code_generation, site_id)
+        if idx < 0:
+            return Err("unknown site ({module_instance}, {code_generation}, {site_id})")
+        var e = self.entries[idx]
+        if not e.active:
+            return Err("site ({module_instance}, {code_generation}, {site_id}) is unloading; new production disabled")
+        e.in_flight = e.in_flight + 1
+        self.entries[idx] = e
+        Ok(e.in_flight)
+
+    me complete_in_flight_v1(module_instance: u64, code_generation: u64, site_id: u32) -> Result<i64, text>:
+        val idx = self._find_entry_index(module_instance, code_generation, site_id)
+        if idx < 0:
+            return Err("unknown site ({module_instance}, {code_generation}, {site_id})")
+        var e = self.entries[idx]
+        if e.in_flight <= 0:
+            return Err("no in-flight records to complete for site ({module_instance}, {code_generation}, {site_id})")
+        e.in_flight = e.in_flight - 1
+        self.entries[idx] = e
+        Ok(e.in_flight)
+
+    # Disables new production while retaining the entry so in-flight records
+    # drain under their original map.
+    me begin_unload_v1(module_instance: u64, code_generation: u64, site_id: u32) -> Result<PointerSiteMapEntryV1, text>:
+        val idx = self._find_entry_index(module_instance, code_generation, site_id)
+        if idx < 0:
+            return Err("cannot unload unknown site ({module_instance}, {code_generation}, {site_id})")
+        var e = self.entries[idx]
+        e.active = false
+        self.entries[idx] = e
+        Ok(e)
+
+    # Retires an unloading entry only once all in-flight records have drained.
+    me drain_and_retire_v1(module_instance: u64, code_generation: u64, site_id: u32) -> Result<PointerSiteMapEntryV1, text>:
+        val idx = self._find_entry_index(module_instance, code_generation, site_id)
+        if idx < 0:
+            return Err("cannot retire unknown site ({module_instance}, {code_generation}, {site_id})")
+        val e = self.entries[idx]
+        if e.active:
+            return Err("cannot retire active site ({module_instance}, {code_generation}, {site_id}); call begin_unload_v1 first")
+        if e.in_flight > 0:
+            return Err("cannot retire site ({module_instance}, {code_generation}, {site_id}) with {e.in_flight} in-flight record(s)")
+        var remaining: [PointerSiteMapEntryV1] = []
+        var i = 0
+        while i < self.entries.len():
+            if i != idx:
+                remaining.push(self.entries[i])
+            i = i + 1
+        self.entries = remaining
+        self.retired_entries.push(e)
+        val key = pointer_site_key_v1(module_instance, code_generation, site_id)
+        self.adopted_generations[key] = 0u64
+        Ok(e)
+
+pub fn register_site_v1(registry: PointerSiteRegistryV1, entry: PointerSiteMapEntryV1) -> Result<u64, text>:
+    var reg = registry
+    reg.register_site_v1(entry)
+
+pub fn begin_unload_v1(registry: PointerSiteRegistryV1, module_instance: u64, code_generation: u64, site_id: u32) -> Result<PointerSiteMapEntryV1, text>:
+    var reg = registry
+    reg.begin_unload_v1(module_instance, code_generation, site_id)
+
+pub fn drain_and_retire_v1(registry: PointerSiteRegistryV1, module_instance: u64, code_generation: u64, site_id: u32) -> Result<PointerSiteMapEntryV1, text>:
+    var reg = registry
+    reg.drain_and_retire_v1(module_instance, code_generation, site_id)
+
+# ============================================================================
+# Profile Admission (`admit_profile_for_site_v1`)
+# ============================================================================
+
+pub struct PointerProfileSummaryV1:
+    module_instance: u64
+    code_generation: u64
+    site_id: u32
+    logical_site: text
+    schema_digest: text
+    target_triple: text
+    generation: u64
+    logical_reads: u64
+    logical_writes: u64
+    resolve_same_group: u64
+    resolve_cross_group: u64
+    validation_stale: u64
+    validation_wrong_owner: u64
+    slot_reuses: u64
+    backing_transitions: u64
+    blocked_pins: u64
+    deferred_reclaims: u64
+    record_count: i64
+
+fn pointer_checked_add_u64_v1(acc: u64, delta: u64) -> Result<u64, text>:
+    if acc > POINTER_U64_MAX_V1 - delta:
+        return Err("profile summary counter overflowed; falling back to default")
+    Ok(acc + delta)
+
+pub fn admit_profile_for_site_v1(
+    entry: PointerSiteMapEntryV1,
+    records: [PointerObservationV1],
+    expected_schema_digest: text,
+    expected_target: text
+) -> Result<PointerProfileSummaryV1, text>:
+    pointer_site_entry_valid_v1(entry)?
+    if expected_schema_digest == "" or entry.schema_digest != expected_schema_digest:
+        return Err("schema mismatch for site '{entry.logical_site}': entry '{entry.schema_digest}' != expected '{expected_schema_digest}'; falling back to default")
+    if expected_target == "" or entry.target_triple != expected_target:
+        return Err("target mismatch for site '{entry.logical_site}': entry '{entry.target_triple}' != expected '{expected_target}'; falling back to default")
+    if records.len() == 0:
+        return Err("empty profile for site '{entry.logical_site}'; falling back to default")
+
+    val expected_gen = records[0].generation
+    var logical_reads: u64 = 0u64
+    var logical_writes: u64 = 0u64
+    var resolve_same_group: u64 = 0u64
+    var resolve_cross_group: u64 = 0u64
+    var validation_stale: u64 = 0u64
+    var validation_wrong_owner: u64 = 0u64
+    var slot_reuses: u64 = 0u64
+    var backing_transitions: u64 = 0u64
+    var blocked_pins: u64 = 0u64
+    var deferred_reclaims: u64 = 0u64
+
+    for rec in records:
+        if not pointer_observation_valid_v1(rec):
+            return Err("invalid pointer observation record for site '{entry.logical_site}'; falling back to default")
+        if rec.module_instance != entry.module_instance:
+            return Err("module_instance mismatch: record has {rec.module_instance}, site expects {entry.module_instance}; falling back to default")
+        if rec.code_generation != entry.code_generation:
+            return Err("code_generation mismatch: record has {rec.code_generation}, site expects {entry.code_generation}; old-generation events cannot tune reloaded module")
+        if rec.site_id != entry.site_id:
+            return Err("site_id mismatch: record has {rec.site_id}, site expects {entry.site_id}; falling back to default")
+        if rec.generation != expected_gen:
+            return Err("mixed capture generations ({expected_gen} vs {rec.generation}) for site '{entry.logical_site}'; falling back to default")
+        match rec.count.state:
+            case DataMetricStateV1.Dropped:
+                return Err("profile incomplete: Dropped observations for site '{entry.logical_site}'; falling back to default")
+            case DataMetricStateV1.Overflowed:
+                return Err("profile incomplete: Overflowed observations for site '{entry.logical_site}'; falling back to default")
+            case DataMetricStateV1.Unsupported:
+                return Err("profile incomplete: Unsupported metric for site '{entry.logical_site}'; falling back to default")
+            case DataMetricStateV1.NotMeasured:
+                return Err("profile incomplete: NotMeasured count for site '{entry.logical_site}'; falling back to default")
+            case DataMetricStateV1.Measured:
+                val _ok = true
+        match rec.aux.state:
+            case DataMetricStateV1.Dropped:
+                return Err("profile incomplete: Dropped aux metric for site '{entry.logical_site}'; falling back to default")
+            case DataMetricStateV1.Overflowed:
+                return Err("profile incomplete: Overflowed aux metric for site '{entry.logical_site}'; falling back to default")
+            case _:
+                val _ok_aux = true
+        val count_val = data_metric_value_v1(rec.count)?
+        match rec.kind:
+            case PointerObsKindV1.LogicalRead:
+                logical_reads = pointer_checked_add_u64_v1(logical_reads, count_val)?
+            case PointerObsKindV1.LogicalWrite:
+                logical_writes = pointer_checked_add_u64_v1(logical_writes, count_val)?
+            case PointerObsKindV1.HandleResolveSameGroup:
+                resolve_same_group = pointer_checked_add_u64_v1(resolve_same_group, count_val)?
+            case PointerObsKindV1.HandleResolveCrossGroup:
+                resolve_cross_group = pointer_checked_add_u64_v1(resolve_cross_group, count_val)?
+            case PointerObsKindV1.ValidationFailureStale:
+                validation_stale = pointer_checked_add_u64_v1(validation_stale, count_val)?
+            case PointerObsKindV1.ValidationFailureWrongOwner:
+                validation_wrong_owner = pointer_checked_add_u64_v1(validation_wrong_owner, count_val)?
+            case PointerObsKindV1.SlotReuse:
+                slot_reuses = pointer_checked_add_u64_v1(slot_reuses, count_val)?
+            case PointerObsKindV1.BackingTransition:
+                backing_transitions = pointer_checked_add_u64_v1(backing_transitions, count_val)?
+            case PointerObsKindV1.BlockedPin:
+                blocked_pins = pointer_checked_add_u64_v1(blocked_pins, count_val)?
+            case PointerObsKindV1.DeferredReclaim:
+                deferred_reclaims = pointer_checked_add_u64_v1(deferred_reclaims, count_val)?
+
+    Ok(PointerProfileSummaryV1(
+        module_instance: entry.module_instance,
+        code_generation: entry.code_generation,
+        site_id: entry.site_id,
+        logical_site: entry.logical_site,
+        schema_digest: entry.schema_digest,
+        target_triple: entry.target_triple,
+        generation: expected_gen,
+        logical_reads: logical_reads,
+        logical_writes: logical_writes,
+        resolve_same_group: resolve_same_group,
+        resolve_cross_group: resolve_cross_group,
+        validation_stale: validation_stale,
+        validation_wrong_owner: validation_wrong_owner,
+        slot_reuses: slot_reuses,
+        backing_transitions: backing_transitions,
+        blocked_pins: blocked_pins,
+        deferred_reclaims: deferred_reclaims,
+        record_count: records.len()
+    ))
+
+# ============================================================================
+# Pointer Spy Lifecycle Helper (`PointerSpyParticipantV1`)
+# ============================================================================
+
+pub class PointerSpyParticipantV1:
+    policy: XrayDataProfilingV1
+    sink: PointerObservationSinkV1
+    module_instance: u64
+    code_generation: u64
+    site_id: u32
+    schema_index: u32
+    session_generation: u64
+    representation_epoch: u32
+
+impl PointerSpyParticipantV1:
+    static fn create(
+        policy: XrayDataProfilingV1,
+        max_records: i64,
+        module_instance: u64,
+        code_generation: u64,
+        site_id: u32,
+        schema_index: u32,
+        session_generation: u64
+    ) -> Result<PointerSpyParticipantV1, text>:
+        if module_instance == 0u64 or code_generation == 0u64 or site_id == 0u32 or schema_index == 0u32 or session_generation == 0u64:
+            return Err("invalid pointer spy participant identity")
+        val sink = PointerObservationSinkV1.create(max_records, policy.initial())?
+        Ok(PointerSpyParticipantV1(
+            policy: policy,
+            sink: sink,
+            module_instance: module_instance,
+            code_generation: code_generation,
+            site_id: site_id,
+            schema_index: schema_index,
+            session_generation: session_generation,
+            representation_epoch: 1u32
+        ))
+
+    static fn from_aspect(
+        params: AspectParamsV1,
+        max_records: i64,
+        module_instance: u64,
+        code_generation: u64,
+        site_id: u32,
+        schema_index: u32,
+        session_generation: u64
+    ) -> Result<PointerSpyParticipantV1, text>:
+        val policy = XrayDataProfilingV1.from_aspect(params)
+        PointerSpyParticipantV1.create(policy, max_records, module_instance, code_generation, site_id, schema_index, session_generation)
+
+    fn is_profiling_active() -> bool:
+        self.sink.is_active()
+
+    me on_adapter_state(adapter_state: i64) -> bool:
+        val next_active = self.policy.after(adapter_state)
+        var s = self.sink
+        s.set_active(next_active)
+        next_active
+
+    me start_session(adapter_state: i64, next_generation: u64) -> Result<bool, text>:
+        if next_generation == 0u64:
+            return Err("session generation must be nonzero")
+        self.session_generation = next_generation
+        Ok(self.on_adapter_state(adapter_state))
+
+    me _emit(kind: PointerObsKindV1, count: DataMetricV1, aux: DataMetricV1) -> bool:
+        var s = self.sink
+        if not s.is_active():
+            return false
+        s.record(PointerObservationV1(
+            kind: kind,
+            generation: self.session_generation,
+            module_instance: self.module_instance,
+            code_generation: self.code_generation,
+            site_id: self.site_id,
+            schema_index: self.schema_index,
+            representation_epoch: self.representation_epoch,
+            count: count,
+            aux: aux
+        ))
+
+    me observe_logical_read() -> bool:
+        self._emit(PointerObsKindV1.LogicalRead, data_metric_measured_v1(1u64), data_metric_not_measured_v1())
+
+    me observe_logical_write() -> bool:
+        self._emit(PointerObsKindV1.LogicalWrite, data_metric_measured_v1(1u64), data_metric_not_measured_v1())
+
+    me observe_handle_resolve(same_group: bool) -> bool:
+        val kind = if same_group: PointerObsKindV1.HandleResolveSameGroup else: PointerObsKindV1.HandleResolveCrossGroup
+        self._emit(kind, data_metric_measured_v1(1u64), data_metric_not_measured_v1())
+
+    me observe_validation_failure(stale: bool) -> bool:
+        val kind = if stale: PointerObsKindV1.ValidationFailureStale else: PointerObsKindV1.ValidationFailureWrongOwner
+        self._emit(kind, data_metric_measured_v1(1u64), data_metric_not_measured_v1())
+
+    me observe_slot_reuse() -> bool:
+        self._emit(PointerObsKindV1.SlotReuse, data_metric_measured_v1(1u64), data_metric_not_measured_v1())
+
+    # Physical backing switch: bumps representation_epoch and emits exactly 1
+    # BackingTransition and 0 synthetic LogicalWrite events.
+    me observe_backing_transition(transition_ns: u64) -> bool:
+        self.representation_epoch = self.representation_epoch + 1u32
+        self._emit(PointerObsKindV1.BackingTransition, data_metric_measured_v1(1u64), data_metric_measured_v1(transition_ns))
+
+    me observe_blocked_pin(blocked_count: u64) -> bool:
+        self._emit(PointerObsKindV1.BlockedPin, data_metric_measured_v1(1u64), data_metric_measured_v1(blocked_count))
+
+    me observe_deferred_reclaim(retained_bytes: u64) -> bool:
+        self._emit(PointerObsKindV1.DeferredReclaim, data_metric_measured_v1(1u64), data_metric_measured_v1(retained_bytes))
+
+    me drain_v1() -> PointerDrainV1:
+        var s = self.sink
+        s.drain_v1()
+
+export DATA_RECORD_TAG_POINTER_V1, POINTER_OBSERVATION_SCHEMA_V1, POINTER_OBSERVATION_RECORD_BYTES_V1
+export POINTER_SPROF_MAX_RECORDS_V1, POINTER_SPROF_MAX_DIAGNOSTICS_V1
+export PointerObsKindV1, pointer_obs_kind_code_v1, pointer_obs_kind_from_code_v1
+export pointer_obs_kind_name_v1, pointer_obs_kind_from_name_v1
+export PointerObservationV1, pointer_observation_valid_v1
+export pointer_observation_encode_v1, pointer_observation_decode_v1
+export pointer_sprof_line_v1, pointer_sprof_parse_line_v1
+export PointerSprofLoadV1, pointer_sprof_export_profile_v1, pointer_sprof_load_v1
+export PointerDrainV1, PointerObservationSinkV1
+export PointerSiteMapEntryV1, PointerSiteRegistryV1
+export register_site_v1, begin_unload_v1, drain_and_retire_v1
+export PointerProfileSummaryV1, admit_profile_for_site_v1
+export PointerSpyParticipantV1
