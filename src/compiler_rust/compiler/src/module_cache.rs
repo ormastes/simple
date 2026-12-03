@@ -391,6 +391,23 @@ pub fn shared_source_seed(path: &Path, raw: String, parsed_text: &str, ast: &sim
     );
 }
 
+/// The cached parse of `path`, when it is exactly the parse of `parsed_text`:
+/// the cached file text equals `raw` and `parsed_text` is what
+/// `shared_source_for_target` parses for that text (the condition
+/// [`shared_source_seed`] fills under). Lets the JIT lane's eager reload after
+/// a deferring pass skip parsing every module a second time.
+pub fn shared_source_reuse(path: &Path, raw: &str, parsed_text: &str) -> Option<simple_parser::ast::Module> {
+    let target = crate::pipeline::cfg_strip::cfg_target();
+    let key = (normalize_path_key(path), target);
+    let hit = PARSED_SOURCE_CACHE.with(|cache| cache.borrow().get(&key))?;
+    let SharedSource::Parsed { source, ast: Ok(ast) } = hit else {
+        return None;
+    };
+    let same_text = source.as_str() == raw
+        && crate::pipeline::cfg_strip::strip_os_when_blocks(raw, &key.1).is_ok_and(|selected| selected == parsed_text);
+    same_text.then(|| (*ast).clone())
+}
+
 /// Preserve original source bytes while selecting OS branches before parsing.
 /// Callers provide the conditional-compilation target names (`cfg_target()`).
 pub fn shared_source_for_target(path: &Path, target: crate::pipeline::cfg_strip::CfgTarget) -> SharedSource {

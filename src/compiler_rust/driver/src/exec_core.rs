@@ -1200,7 +1200,9 @@ impl ExecCore {
         use simple_compiler::hir;
         use simple_compiler::interpreter::{evaluate_module, set_current_file};
         use simple_compiler::mir::lower_to_mir_jit_with_coverage as lower_to_mir_jit;
-        use simple_compiler::pipeline::module_loader::load_module_with_imports;
+        use simple_compiler::pipeline::module_loader::{
+            load_module_with_imports_deferring_unnamed_lazy, load_module_with_imports_reusing_parses,
+        };
         use std::collections::HashSet;
 
         let trace = std::env::var("SIMPLE_NATIVE_BUILD_RUST_TRACE").ok().as_deref() == Some("1");
@@ -1236,13 +1238,38 @@ impl ExecCore {
                         .any(|i| matches!(i, simple_parser::ast::Node::Function(f) if f.name == "main"))
                         && simple_parser::test_analyzer::extract_file_test_meta(&entry.items, None).total_tests > 0
                 });
-        let package_symbol_scope = spec_entry_candidate
-            .then(simple_compiler::pipeline::module_loader::FlattenPackageSymbolImportsScope::enter);
-
-        // Load with import resolution (handles `use` statements)
-        let mut ast =
-            load_module_with_imports(path, &mut HashSet::new()).map_err(|e| format!("module load error: {}", e))?;
-        drop(package_symbol_scope);
+        // Load with import resolution (handles `use` statements).
+        let package_symbol_scope = || {
+            spec_entry_candidate.then(simple_compiler::pipeline::module_loader::FlattenPackageSymbolImportsScope::enter)
+        };
+        let load_error = |e| format!("module load error: {}", e);
+        // A `use lazy` whose importer names a name it binds is loaded in place,
+        // exactly as the eager load does. One its importer never names is left
+        // unloaded; if some other kept item names it after all (checked by the
+        // AST prune below), or nothing is scoped to `main` (no `main`, prune
+        // off), the closure is reloaded eagerly, reusing the first parses.
+        // See doc/08_tracking/bug/seed_use_lazy_loads_eagerly_2026-11-29.md.
+        let reload_eagerly = |parsed| {
+            let _scope = package_symbol_scope();
+            load_module_with_imports_reusing_parses(path, &mut HashSet::new(), parsed).map_err(load_error)
+        };
+        let prune_enabled = std::env::var("SIMPLE_JIT_AST_PRUNE").map_or(true, |v| v != "0");
+        let scope = package_symbol_scope();
+        let first = load_module_with_imports_deferring_unnamed_lazy(path, &mut HashSet::new()).map_err(load_error)?;
+        drop(scope);
+        let mut ast = first.module;
+        let mut first_parses = first.parsed;
+        let mut deferred_lazy_names = first.deferred_names;
+        if !deferred_lazy_names.is_empty()
+            && (!prune_enabled
+                || !ast
+                    .items
+                    .iter()
+                    .any(|i| matches!(i, simple_parser::ast::Node::Function(f) if f.name == "main")))
+        {
+            ast = reload_eagerly(std::mem::take(&mut first_parses))?;
+            deferred_lazy_names.clear();
+        }
         phase.mark("load_module_with_imports");
 
         // Drop wrong-arch @cfg(<arch>) fn variants: the JIT executes on the
@@ -1294,24 +1321,29 @@ impl ExecCore {
         // -1). Only the interpreter evaluates comprehensions, so drop the whole
         // module to it rather than miscompile.
         // See doc/08_tracking/bug/seed_run_comprehension_empty_hybrid_splice_2026-11-04.md.
-        let comprehension_fn = simple_compiler::compilability::analyze_module(
-            &ast.items,
-            simple_compiler::compilability::CompilabilityMode::HybridJit,
-        )
-        .into_iter()
-        .find(|(_, status)| {
-            status
-                .reasons()
-                .contains(&simple_compiler::compilability::FallbackReason::Comprehension)
-        })
-        .map(|(name, _)| name);
+        let comprehension_error = |ast: &simple_parser::ast::Module| {
+            simple_compiler::compilability::analyze_module(
+                &ast.items,
+                simple_compiler::compilability::CompilabilityMode::HybridJit,
+            )
+            .into_iter()
+            .find(|(_, status)| {
+                status
+                    .reasons()
+                    .contains(&simple_compiler::compilability::FallbackReason::Comprehension)
+            })
+            .map(|(name, _)| {
+                jit_strict_fallback_error_for(
+                    "list/dict comprehension has no JIT lowering",
+                    &format!("function `{name}`"),
+                    Some(path),
+                )
+            })
+        };
+        let comprehension_fn = comprehension_error(&ast);
         phase.mark("compilability");
-        if let Some(name) = comprehension_fn {
-            return Err(jit_strict_fallback_error_for(
-                "list/dict comprehension has no JIT lowering",
-                &format!("function `{name}`"),
-                Some(path),
-            ));
+        if let Some(err) = comprehension_fn {
+            return Err(err);
         }
 
         // Drop imported functions nothing reachable can name BEFORE HIR/MIR
@@ -1322,10 +1354,35 @@ impl ExecCore {
         // name in the AST and would be pruned here (`__module_init*`
         // are safe). Methods are pruned by bare name (see mir/ast_reachability.rs). HIR/MIR errors in pruned dead code no longer force the
         // interpreter fallback.
-        if std::env::var("SIMPLE_JIT_AST_PRUNE").map_or(true, |v| v != "0") {
-            if let Some((before, after)) = simple_compiler::mir::retain_reachable_ast_functions(&mut ast.items, path) {
-                if trace {
+        if prune_enabled {
+            let pruned = simple_compiler::mir::retain_reachable_ast_functions_naming(
+                &mut ast.items,
+                path,
+                &deferred_lazy_names,
+            );
+            if deferred_lazy_names.is_empty() {
+                if let (Some(((before, after), _)), true) = (pruned, trace) {
                     eprintln!("[rust-jit] ast-reachability items={before} kept={after}");
+                }
+            } else if let Some(((before, after), false)) = pruned {
+                // No kept item names a deferred `use lazy`: drop the entry's
+                // bare statements so HIR pass 0.5b does not parse their targets.
+                ast.items
+                    .retain(|item| !matches!(item, simple_parser::ast::Node::UseStmt(u) if u.is_lazy));
+                if trace {
+                    eprintln!("[rust-jit] ast-reachability items={before} kept={after} (use lazy deferred)");
+                }
+            } else {
+                // A kept item names a deferred `use lazy`: load as before.
+                ast = reload_eagerly(std::mem::take(&mut first_parses))?;
+                simple_compiler::pipeline::cfg_strip::strip_inactive_cfg_arch_fns_for_host(&mut ast);
+                if let Some(err) = comprehension_error(&ast) {
+                    return Err(err);
+                }
+                if let Some((before, after)) = simple_compiler::mir::retain_reachable_ast_functions(&mut ast.items, path) {
+                    if trace {
+                        eprintln!("[rust-jit] ast-reachability items={before} kept={after} (use lazy reloaded)");
+                    }
                 }
             }
         }
