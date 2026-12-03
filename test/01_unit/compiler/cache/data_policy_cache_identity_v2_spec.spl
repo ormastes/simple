@@ -2,10 +2,11 @@
 """
 ## Purpose and audience
 Verifies data-policy cache identity V2 partitioning (semantic vs physical/pointer/
-profile/ABI/target vs instrumentation), session start/stop invariance, and
-fail-closed V2 artifact admission including truncation, target mismatch, public
-layout ABI mismatch, unknown required capabilities, and fresh process-local
-owner instance minting (PTR-CACHE-01).
+profile/ABI/target vs instrumentation), delimiter-injection resistance via
+length-prefixed framing, session start/stop invariance, and fail-closed V2
+artifact admission including empty inputs, non-positive generations, truncation,
+target mismatch, public layout ABI mismatch, empty or unknown required
+capabilities, and fresh process-local owner instance minting (PTR-CACHE-01).
 Category: Compiler / Cache Identity.
 ## Operator workflow
 bin/simple test test/01_unit/compiler/cache/data_policy_cache_identity_v2_spec.spl
@@ -46,7 +47,7 @@ fn valid_scope_v2(key: DataPolicyCacheIdentityV2) -> DataPolicyArtifactScopeV2:
     )
 
 describe "Data-policy cache identity V2 and artifact admission (PTR-CACHE-01)":
-    it "preserves semantic_digest across pure layout, pointer, profile, ABI, and target changes while changing physical_digest":
+    it "preserves semantic_digest across pure layout, pointer, profile, ABI, and target changes while resisting delimiter injection":
         # @req PTR-CACHE-01
         step("Compute baseline V2 key and vary physical-plan dimensions independently")
         expect(DATA_POLICY_CACHE_CONTRACT_V1).to_equal(1)
@@ -115,6 +116,21 @@ describe "Data-policy cache identity V2 and artifact admission (PTR-CACHE-01)":
         expect(semantic_diff.physical_digest == base.physical_digest).to_equal(false)
         expect(semantic_diff.combined_cache_key == base.combined_cache_key).to_equal(false)
 
+        step("Verify length-prefixed framing prevents newline/colon delimiter injection between adjacent fields")
+        val inj_a = data_policy_cache_key_v2(
+            "a\nb", "c", "l1\nl2", "c1", "p1",
+            "prof", "abi", "aarch64-unknown-linux-gnu", "codec-v2",
+            false, "aapcs64", 1
+        )
+        val inj_b = data_policy_cache_key_v2(
+            "a", "b\nc", "l1", "l2\nc1", "p1",
+            "prof", "abi", "aarch64-unknown-linux-gnu", "codec-v2",
+            false, "aapcs64", 1
+        )
+        expect(inj_a.semantic_digest == inj_b.semantic_digest).to_equal(false)
+        expect(inj_a.physical_digest == inj_b.physical_digest).to_equal(false)
+        expect(inj_a.combined_cache_key == inj_b.combined_cache_key).to_equal(false)
+
     it "keeps compiled identity intact across session start/stop and separates XRay instrumentation changes":
         # @req PTR-CACHE-01
         step("Compare two calls representing session start/stop with unchanged xray_enabled and manifest_incarnation")
@@ -148,7 +164,7 @@ describe "Data-policy cache identity V2 and artifact admission (PTR-CACHE-01)":
         expect(xray_disabled.combined_cache_key == before_session.combined_cache_key).to_equal(false)
         expect(manifest_bumped.instrumentation_digest == before_session.instrumentation_digest).to_equal(false)
 
-    it "admits valid V2 artifacts with fresh process-local owner IDs and fails closed on every negative gate":
+    it "admits valid V2 artifacts with fresh process-local owner IDs and fails closed on every negative and empty-input gate":
         # @req PTR-CACHE-01
         val key = base_key_v2()
         val caps = ["ptr_policy_v1", "gen_arena_v1", "group_snapshot_v1"]
@@ -199,6 +215,15 @@ describe "Data-policy cache identity V2 and artifact admission (PTR-CACHE-01)":
         )
         expect(data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", caps, 7, incomplete).reason).to_equal("incomplete-rr-requires-rebuild")
 
+        val empty_snap_art = DataPolicyArtifactScopeV2(
+            contract_version: 2, snapshot_id: "", artifact_digest: key.combined_cache_key,
+            rr_complete: true, corrupt: false, truncated: false, generation: 7,
+            public_layout_abi_digest: key.public_layout_abi_digest,
+            target_triple: "aarch64-unknown-linux-gnu", required_capabilities: []
+        )
+        expect(data_policy_cache_admit_v2(key, "", "aarch64-unknown-linux-gnu", caps, 7, empty_snap_art).reason).to_equal("empty-snapshot-reference")
+        expect(data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", caps, 7, empty_snap_art).reason).to_equal("empty-snapshot-reference")
+
         val wrong_snap = DataPolicyArtifactScopeV2(
             contract_version: 2, snapshot_id: "snap-99", artifact_digest: key.combined_cache_key,
             rr_complete: true, corrupt: false, truncated: false, generation: 7,
@@ -206,6 +231,15 @@ describe "Data-policy cache identity V2 and artifact admission (PTR-CACHE-01)":
             target_triple: "aarch64-unknown-linux-gnu", required_capabilities: []
         )
         expect(data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", caps, 7, wrong_snap).reason).to_equal("wrong-snapshot-reference")
+
+        val empty_target_art = DataPolicyArtifactScopeV2(
+            contract_version: 2, snapshot_id: "snap-100", artifact_digest: key.combined_cache_key,
+            rr_complete: true, corrupt: false, truncated: false, generation: 7,
+            public_layout_abi_digest: key.public_layout_abi_digest,
+            target_triple: "", required_capabilities: []
+        )
+        expect(data_policy_cache_admit_v2(key, "snap-100", "", caps, 7, empty_target_art).reason).to_equal("empty-target-triple")
+        expect(data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", caps, 7, empty_target_art).reason).to_equal("empty-target-triple")
 
         val wrong_target = DataPolicyArtifactScopeV2(
             contract_version: 2, snapshot_id: "snap-100", artifact_digest: key.combined_cache_key,
@@ -223,6 +257,15 @@ describe "Data-policy cache identity V2 and artifact admission (PTR-CACHE-01)":
         )
         expect(data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", caps, 7, wrong_abi).reason).to_equal("public-layout-abi-mismatch")
 
+        val empty_cap = DataPolicyArtifactScopeV2(
+            contract_version: 2, snapshot_id: "snap-100", artifact_digest: key.combined_cache_key,
+            rr_complete: true, corrupt: false, truncated: false, generation: 7,
+            public_layout_abi_digest: key.public_layout_abi_digest,
+            target_triple: "aarch64-unknown-linux-gnu",
+            required_capabilities: ["ptr_policy_v1", ""]
+        )
+        expect(data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", ["ptr_policy_v1", ""], 7, empty_cap).reason).to_equal("empty-required-capability")
+
         val unknown_cap = DataPolicyArtifactScopeV2(
             contract_version: 2, snapshot_id: "snap-100", artifact_digest: key.combined_cache_key,
             rr_complete: true, corrupt: false, truncated: false, generation: 7,
@@ -234,6 +277,20 @@ describe "Data-policy cache identity V2 and artifact admission (PTR-CACHE-01)":
         expect(r_cap.admitted).to_equal(false)
         expect(r_cap.reason).to_equal("unknown-required-capability:shared_epoch_rcu_v9")
 
+        val empty_key_ident = DataPolicyCacheIdentityV2(
+            semantic_digest: key.semantic_digest, physical_digest: key.physical_digest,
+            instrumentation_digest: key.instrumentation_digest, consumed_profile_digest: key.consumed_profile_digest,
+            public_layout_abi_digest: key.public_layout_abi_digest, combined_cache_key: ""
+        )
+        val empty_digest_art = DataPolicyArtifactScopeV2(
+            contract_version: 2, snapshot_id: "snap-100", artifact_digest: "",
+            rr_complete: true, corrupt: false, truncated: false, generation: 7,
+            public_layout_abi_digest: key.public_layout_abi_digest,
+            target_triple: "aarch64-unknown-linux-gnu", required_capabilities: []
+        )
+        expect(data_policy_cache_admit_v2(empty_key_ident, "snap-100", "aarch64-unknown-linux-gnu", caps, 7, empty_digest_art).reason).to_equal("empty-cache-key-rejected")
+        expect(data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", caps, 7, empty_digest_art).reason).to_equal("empty-cache-key-rejected")
+
         val wrong_key = DataPolicyArtifactScopeV2(
             contract_version: 2, snapshot_id: "snap-100", artifact_digest: "deadbeef",
             rr_complete: true, corrupt: false, truncated: false, generation: 7,
@@ -241,6 +298,16 @@ describe "Data-policy cache identity V2 and artifact admission (PTR-CACHE-01)":
             target_triple: "aarch64-unknown-linux-gnu", required_capabilities: []
         )
         expect(data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", caps, 7, wrong_key).reason).to_equal("cache-key-mismatch")
+
+        val zero_gen = DataPolicyArtifactScopeV2(
+            contract_version: 2, snapshot_id: "snap-100", artifact_digest: key.combined_cache_key,
+            rr_complete: true, corrupt: false, truncated: false, generation: 0,
+            public_layout_abi_digest: key.public_layout_abi_digest,
+            target_triple: "aarch64-unknown-linux-gnu", required_capabilities: []
+        )
+        expect(data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", caps, 0, zero_gen).reason).to_equal("invalid-generation-rejected")
+        expect(data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", caps, 1, zero_gen).reason).to_equal("invalid-generation-rejected")
+        expect(data_policy_cache_admit_v2(key, "snap-100", "aarch64-unknown-linux-gnu", caps, 0, good).reason).to_equal("invalid-generation-rejected")
 
         val replayed = DataPolicyArtifactScopeV2(
             contract_version: 2, snapshot_id: "snap-100", artifact_digest: key.combined_cache_key,

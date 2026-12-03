@@ -6,8 +6,8 @@
 # Source attributes (`@pointer_impl(...)`) and SDN `data_policy.rules` rows
 # both lower through the shared W1 resolver (`data_policy_resolve_rules_v1`).
 # The canonical digest excludes provenance, so equivalent source and SDN pins
-# produce byte-identical `canonical_policy_digest` while retaining full
-# provenance in `provenances`.
+# (and equivalent source and SDN `auto` rules) produce byte-identical
+# `canonical_policy_digest` while retaining full provenance in `provenances`.
 # ============================================================================
 
 use std.common.crypto.sha256.{sha256_text}
@@ -56,21 +56,27 @@ pub fn pointer_site_origin_v1(site_id: text, owner_type: text, module_key: text,
     PointerSiteOriginV1(site_id: site_id, owner_type: owner_type, module_key: module_key,
                         target_triple: target_triple, backend: backend)
 
+# @allow(primitive_api)  # reason: matches frozen V1 data-policy contract scalars (permille i64, stale bool)
 pub struct PointerProfileEvidenceV1:
     profile_digest: text
+    site_id: text
     target_triple: text
+    backend: text
     schema_digest: text
     recommended_impl: text
     coverage_permille: i64
     stale: bool
 
-pub fn pointer_profile_evidence_v1(profile_digest: text, target_triple: text, schema_digest: text,
-                                   recommended_impl: text, coverage_permille: i64,
-                                   stale: bool) -> PointerProfileEvidenceV1:
-    PointerProfileEvidenceV1(profile_digest: profile_digest, target_triple: target_triple,
+# @allow(primitive_api)  # reason: constructor for PointerProfileEvidenceV1 V1 contract scalars
+pub fn pointer_profile_evidence_v1(profile_digest: text, site_id: text, target_triple: text,
+                                   backend: text, schema_digest: text, recommended_impl: text,
+                                   coverage_permille: i64, stale: bool) -> PointerProfileEvidenceV1:
+    PointerProfileEvidenceV1(profile_digest: profile_digest, site_id: site_id,
+                             target_triple: target_triple, backend: backend,
                              schema_digest: schema_digest, recommended_impl: recommended_impl,
                              coverage_permille: coverage_permille, stale: stale)
 
+# @allow(primitive_api)  # reason: contract_version i64 matches ResolvedCollectionPolicyV1/ResolvedDataPolicyV1
 pub struct ResolvedPointerPolicyV1:
     contract_version: i64
     origin: PointerSiteOriginV1
@@ -118,6 +124,7 @@ fn pointer_texts_contain_v1(items: [text], value: text) -> bool:
             return true
     false
 
+# @allow(primitive_api)  # reason: predicate matching resolved_collection_switch_policy_valid_v1
 pub fn resolved_pointer_application_mode_valid_v1(mode: text) -> bool:
     mode == "report_only" or mode == "next_build" or mode == "next_instance" or
         mode == "new_snapshot" or mode == "exclusive_live" or mode == "shared_safe_point"
@@ -129,7 +136,7 @@ fn pointer_constraint_violations_v1(kind: PointerImplKindV1, constraints: [text]
     for c in constraints:
         val violates = match kind:
             case PointerImplKindV1.LocalIndex:
-                c == "cross_owner_copy" or c == "recyclable_slot" or
+                c == "cross_owner_copy" or c == "recyclable_slot" or c == "mutable_reuse" or
                     c == "persisted_identity" or c == "physical_pin_required"
             case PointerImplKindV1.GenerationalLocal:
                 c == "cross_owner_copy" or c == "persisted_identity" or c == "physical_pin_required"
@@ -141,7 +148,8 @@ fn pointer_constraint_violations_v1(kind: PointerImplKindV1, constraints: [text]
             case PointerImplKindV1.DurableRef:
                 c == "physical_pin_required"
             case PointerImplKindV1.ScopedPhysicalPin:
-                c == "persisted_identity" or c == "relocatable_backing"
+                c == "cross_owner_copy" or c == "recyclable_slot" or c == "mutable_reuse" or
+                    c == "persisted_identity" or c == "relocatable_backing"
         if violates:
             violations.push(c)
     violations
@@ -152,6 +160,7 @@ fn pointer_constraint_violations_v1(kind: PointerImplKindV1, constraints: [text]
 # still apply; any concrete implementation token yields a binding ExactSite
 # source pin so a conflicting SDN pin fails closed with PinConflict.
 # ---------------------------------------------------------------------------
+# @allow(primitive_api)  # reason: line i64 matches DataDeclProvenanceV1 and collection_source_rules_v1
 pub fn pointer_source_rules_v1(site_id: text, impl_token: text, path: text, line: i64,
                                owner: text) -> Result<[DataPolicyRuleV1], text>:
     if site_id.len() == 0:
@@ -164,17 +173,21 @@ pub fn pointer_source_rules_v1(site_id: text, impl_token: text, path: text, line
         DataRuleStrengthV1.Pin, impl_token, false,
         data_decl_provenance_v1(DataDeclOriginV1.Spl, path, line, owner))])
 
+# @allow(primitive_api)  # reason: is_pin bool and line i64 match DataPolicyRuleV1/DataDeclProvenanceV1
 pub fn pointer_sdn_rule_v1(specificity: DataRuleSpecificityV1, subject: text, impl_token: text,
                            is_pin: bool, path: text, line: i64, owner: text) -> Result<DataPolicyRuleV1, text>:
     val is_project = data_rule_specificity_rank_v1(specificity) == data_rule_specificity_rank_v1(DataRuleSpecificityV1.ProjectDefault)
     if not is_project and subject.len() == 0:
         return Err("pointer SDN rule requires a non-empty subject")
+    if impl_token == "auto" and is_pin:
+        return Err("pointer SDN rule cannot pin 'auto'")
     if impl_token != "auto":
         pointer_impl_from_token_v1(impl_token)?
     val strength = if is_pin: DataRuleStrengthV1.Pin else: DataRuleStrengthV1.Hint
     Ok(data_policy_rule_v1(DataPolicyKindV1.Pointer, subject, specificity, strength, impl_token, false,
         data_decl_provenance_v1(DataDeclOriginV1.Sdn, path, line, owner)))
 
+# @allow(primitive_api)  # reason: boolean rule-match predicate mirroring collection_rule_applies_v1
 pub fn pointer_rule_applies_v1(origin: PointerSiteOriginV1, rule: DataPolicyRuleV1) -> bool:
     if data_policy_kind_code_v1(rule.kind) != data_policy_kind_code_v1(DataPolicyKindV1.Pointer):
         return false
@@ -184,6 +197,7 @@ pub fn pointer_rule_applies_v1(origin: PointerSiteOriginV1, rule: DataPolicyRule
         case DataRuleSpecificityV1.Module: rule.subject == origin.module_key
         case DataRuleSpecificityV1.ProjectDefault: true
 
+# @allow(primitive_api)  # reason: min_coverage_permille i64 matches PointerProfileEvidenceV1 contract
 pub fn resolved_pointer_policy_v1(
     origin: PointerSiteOriginV1,
     choice: DataPolicyChoiceV1,
@@ -200,6 +214,8 @@ pub fn resolved_pointer_policy_v1(
         return Err("pointer policy needs a site_id")
     if origin.target_triple.len() == 0:
         return Err("pointer policy needs a target_triple")
+    if origin.backend.len() == 0:
+        return Err("pointer policy needs a backend")
     if data_policy_kind_code_v1(choice.kind) != data_policy_kind_code_v1(DataPolicyKindV1.Pointer):
         return Err("choice is not a pointer policy")
     if allowed.len() == 0:
@@ -216,7 +232,8 @@ pub fn resolved_pointer_policy_v1(
     var seen_tokens: [text] = []
     var eligible_allowed: [PointerImplKindV1] = []
     var eligible_tokens: [text] = []
-    var rejected: [text] = []
+    var constraint_rejected: [text] = []
+    var explain_rejected: [text] = []
     var constraint_rejected_tokens: [text] = []
 
     for candidate in allowed:
@@ -226,7 +243,9 @@ pub fn resolved_pointer_policy_v1(
         seen_tokens.push(token)
         val violations = pointer_constraint_violations_v1(candidate, constraints)
         if violations.len() > 0:
-            rejected.push("{token}:disallowed-by-{pointer_join_v1(violations, \",\")}")
+            val entry = "{token}:disallowed-by-{pointer_join_v1(violations, \",\")}"
+            constraint_rejected.push(entry)
+            explain_rejected.push(entry)
             constraint_rejected_tokens.push(token)
         else:
             eligible_allowed.push(candidate)
@@ -261,15 +280,23 @@ pub fn resolved_pointer_policy_v1(
                     selected_impl = eligible_allowed[0]
                     consumed_profile_digest = ""
                     decision_reason = "profile-stale-fallback"
-                elif prof.target_triple != origin.target_triple:
+                elif prof.site_id.len() == 0 or prof.site_id != origin.site_id:
+                    selected_impl = eligible_allowed[0]
+                    consumed_profile_digest = ""
+                    decision_reason = "profile-site-mismatch-fallback"
+                elif prof.target_triple.len() == 0 or prof.target_triple != origin.target_triple:
                     selected_impl = eligible_allowed[0]
                     consumed_profile_digest = ""
                     decision_reason = "profile-target-mismatch-fallback"
-                elif prof.schema_digest != expected_schema_digest:
+                elif prof.backend.len() == 0 or prof.backend != origin.backend:
+                    selected_impl = eligible_allowed[0]
+                    consumed_profile_digest = ""
+                    decision_reason = "profile-backend-mismatch-fallback"
+                elif expected_schema_digest.len() == 0 or prof.schema_digest.len() == 0 or prof.schema_digest != expected_schema_digest:
                     selected_impl = eligible_allowed[0]
                     consumed_profile_digest = ""
                     decision_reason = "profile-schema-mismatch-fallback"
-                elif prof.coverage_permille < min_coverage_permille:
+                elif min_coverage_permille <= 0 or prof.coverage_permille <= 0 or prof.coverage_permille < min_coverage_permille:
                     selected_impl = eligible_allowed[0]
                     consumed_profile_digest = ""
                     decision_reason = "profile-low-coverage-fallback"
@@ -280,7 +307,7 @@ pub fn resolved_pointer_policy_v1(
                 else:
                     match pointer_impl_from_token_v1(prof.recommended_impl):
                         case Err(_):
-                            rejected.push("{prof.recommended_impl}:profile-unknown-impl")
+                            explain_rejected.push("{prof.recommended_impl}:profile-unknown-impl")
                             selected_impl = eligible_allowed[0]
                             consumed_profile_digest = ""
                             decision_reason = "profile-ineligible-impl-fallback"
@@ -292,16 +319,20 @@ pub fn resolved_pointer_policy_v1(
                                 decision_reason = "profile-admitted"
                             else:
                                 if not pointer_texts_contain_v1(constraint_rejected_tokens, rec_token):
-                                    rejected.push("{rec_token}:profile-not-in-allowed")
+                                    explain_rejected.push("{rec_token}:profile-not-in-allowed")
                                 selected_impl = eligible_allowed[0]
                                 consumed_profile_digest = ""
                                 decision_reason = "profile-ineligible-impl-fallback"
 
-    val sorted_rejected = pointer_sorted_v1(rejected)
+    val sorted_constraint_rejected = pointer_sorted_v1(constraint_rejected)
+    val sorted_explain_rejected = pointer_sorted_v1(explain_rejected)
     val sorted_allowed_tokens = pointer_sorted_v1(eligible_tokens)
 
-    # Canonical digest excludes provenance so equivalent SPL and SDN pins
-    # produce byte-identical canonical_policy_digest.
+    # Normalize `from_default` for `auto` so equivalent SPL `@pointer_impl("auto")`
+    # and SDN `pointer_impl: "auto"` produce byte-identical canonical digests.
+    # Also exclude provenance and rejected-profile fallback notes from the digest
+    # so any rejected profile yields the exact same canonical digest as `None`.
+    val canonical_from_default = if choice.choice == "auto": true else: choice.from_default
     var canonical = RESOLVED_POINTER_POLICY_DIGEST_DOMAIN_V1 +
         "\nsite=" + pointer_lp_v1(origin.site_id) +
         "\nowner=" + pointer_lp_v1(origin.owner_type) +
@@ -309,15 +340,15 @@ pub fn resolved_pointer_policy_v1(
         "\ntarget=" + pointer_lp_v1(origin.target_triple) +
         "\nbackend=" + pointer_lp_v1(origin.backend) +
         "\nchoice=" + pointer_lp_v1(choice.choice) +
-        "\ndefault={choice.from_default}" +
+        "\ndefault={canonical_from_default}" +
         "\nselected=" + pointer_lp_v1(pointer_impl_token_v1(selected_impl)) +
-        "\nallowed="
+        "\nallowed={sorted_allowed_tokens.len()}:"
     for token in sorted_allowed_tokens:
         canonical = canonical + pointer_lp_v1(token)
-    canonical = canonical + "\nrejected="
-    for r in sorted_rejected:
+    canonical = canonical + "\nrejected={sorted_constraint_rejected.len()}:"
+    for r in sorted_constraint_rejected:
         canonical = canonical + pointer_lp_v1(r)
-    canonical = canonical + "\nconstraints="
+    canonical = canonical + "\nconstraints={constraints.len()}:"
     for c in constraints:
         canonical = canonical + pointer_lp_v1(c)
     canonical = canonical +
@@ -332,7 +363,7 @@ pub fn resolved_pointer_policy_v1(
         choice: choice,
         selected_impl: selected_impl,
         allowed_impls: eligible_allowed,
-        rejected_impls: sorted_rejected,
+        rejected_impls: sorted_explain_rejected,
         hard_constraints: constraints,
         application_mode: application_mode,
         layout_policy_ref: layout_policy_ref,
@@ -343,6 +374,7 @@ pub fn resolved_pointer_policy_v1(
         canonical_policy_digest: sha256_text(canonical)
     ))
 
+# @allow(primitive_api)  # reason: min_coverage_permille i64 forwards to resolved_pointer_policy_v1
 pub fn resolved_pointer_policy_for_site_v1(
     origin: PointerSiteOriginV1,
     rules: [DataPolicyRuleV1],
