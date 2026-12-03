@@ -1,0 +1,332 @@
+#!/bin/sh
+# Linux process-tree RSS sampler for Container Plan S2 (MIR shard-worker RSS).
+#
+# Runs a command (typically a native build with MIR shard workers) and samples
+# the WHOLE process tree rooted at it: descendants are found by walking the
+# ppid field of every /proc/<pid>/stat, and VmRSS / VmHWM are read from
+# /proc/<pid>/status. Definition: doc/05_design/compiler/data/node_tree_storage.md
+# section 1.3 ("total RSS = sum of /proc/<pid>/status VmRSS over the process tree").
+#
+# Linux twin of the Windows S1/S3 harness check-native-container-s123-p5.shs
+# (#13665): same tree walk (BFS over parent links), same key=value metrics file
+# contract (rc, wall_ms, tree_peak_*, tree_max_procs) and verdict convention.
+#
+# Usage:
+#   SIMPLE_MIR_SHARDING=1 SIMPLE_MIR_SHARD_INTERFACE_HIR=1 \
+#     sh scripts/check/check-process-tree-rss.shs [--out DIR] [--interval SEC] -- \
+#        bin/simple build native src/app/cli/main.spl
+#   sh scripts/check/check-process-tree-rss.shs --selftest
+#
+# Output: S2_RUN summary, one WORKER line per descendant, S2_THRESHOLD note,
+# metrics in DIR/s2.metrics, command stdout/stderr in DIR/cmd.stdout|stderr.
+# Verdict (last line of stdout): PASS (exit 0) / FAIL (exit 1) / ERROR (exit 2).
+# Fail-closed: a non-Linux host, 0 samples, or 0 workers is ERROR, never PASS.
+# "Worker" = any non-root descendant (the WORKER lines carry comm, so a reader
+# can tell shard workers from e.g. clang/lld); a root that is a wrapper script
+# rather than the compiler shows up as such in the binary= line.
+# Exit statuses are read directly, never through a pipe.
+#
+# Threshold: node_tree_storage.md defines no numeric S2 limit, so this harness
+# records numbers only and says so in its output.
+
+# sample_tree PROC_ROOT ROOT_PID
+# Prints one line "R <state>" for the root ("R gone" when it has no stat),
+# then "P <pid> <ppid> <comm> <vmrss_kb> <vmhwm_kb>" for every process in the
+# tree that has a VmRSS line (zombies and raced exits carry none and are skipped).
+sample_tree() {
+    _proc=$1
+    _root=$2
+    # Pids go in on stdin and each stat is opened with getline, so a process
+    # that exits between the glob and the read is skipped (a missing file
+    # operand is fatal in mawk and would truncate the whole sample).
+    for _d in "$_proc"/[0-9]*; do
+        echo "${_d##*/}"
+    done | awk -v root="$_root" -v proc="$_proc" '
+        {
+            sf = proc "/" $1 "/stat"
+            ok = (getline line < sf) > 0
+            close(sf)
+            if (!ok) next
+            n = 0; r = line
+            while ((i = index(r, ")")) > 0) { n += i; r = substr(r, i + 1) }
+            if (n == 0) next
+            o = index(line, "(")
+            pid = substr(line, 1, o - 2) + 0
+            comm = substr(line, o + 1, n - o - 1)
+            gsub(/[ \t]/, "_", comm)
+            split(substr(line, n + 2), f, " ")
+            ppid_of[pid] = f[2] + 0
+            state_of[pid] = f[1]
+            comm_of[pid] = comm
+            kids[f[2] + 0] = kids[f[2] + 0] " " pid
+        }
+        END {
+            if (!(root in state_of)) { print "R gone"; exit }
+            print "R " state_of[root]
+            q[1] = root; head = 1; tail = 1; seen[root] = 1
+            while (head <= tail) {
+                cur = q[head++]
+                rss = ""; hwm = 0
+                file = proc "/" cur "/status"
+                while ((getline s < file) > 0) {
+                    if (s ~ /^VmRSS:/) { split(s, a, " "); rss = a[2] + 0 }
+                    else if (s ~ /^VmHWM:/) { split(s, a, " "); hwm = a[2] + 0 }
+                }
+                close(file)
+                if (rss != "") print "P " cur " " ppid_of[cur] " " comm_of[cur] " " rss " " hwm
+                nk = split(kids[cur], k, " ")
+                for (j = 1; j <= nk; j++) {
+                    c = k[j] + 0
+                    if (!(c in seen)) { seen[c] = 1; q[++tail] = c }
+                }
+            }
+        }
+    '
+}
+
+# summarize SAMPLES_FILE ROOT_PID CMD_RC WALL_MS METRICS_FILE
+# SAMPLES_FILE holds "<sample_no> <pid> <ppid> <comm> <rss_kb> <hwm_kb>" rows.
+# Prints S2_RUN / WORKER / S2_THRESHOLD lines and the verdict; returns 0/1/2.
+summarize() {
+    _samples=$1
+    _root=$2
+    _rc=$3
+    _wall=$4
+    _metrics=$5
+    _summary=$(awk -v root="$_root" '
+        {
+            s = $1; pid = $2; rss = $5; hwm = $6
+            if (!(s in tot)) { ns++; tot[s] = 0; cnt[s] = 0 }
+            tot[s] += rss; cnt[s]++
+            if (pid == root) {
+                if (rss > root_rss) root_rss = rss
+                if (hwm > root_hwm) root_hwm = hwm
+                next
+            }
+            if (!(pid in wpeak)) { nw++; order[nw] = pid; wcomm[pid] = $4; wpeak[pid] = 0; whwm[pid] = 0 }
+            if (rss > wpeak[pid]) wpeak[pid] = rss
+            if (hwm > whwm[pid]) whwm[pid] = hwm
+            wsamp[pid]++
+        }
+        END {
+            peak = 0; maxp = 0
+            for (s in tot) { if (tot[s] > peak) peak = tot[s]; if (cnt[s] > maxp) maxp = cnt[s] }
+            hwm_sum = root_hwm; wmax = 0
+            for (i = 1; i <= nw; i++) {
+                p = order[i]; hwm_sum += whwm[p]
+                if (wpeak[p] > wmax) wmax = wpeak[p]
+            }
+            printf "M samples=%d workers=%d tree_peak_rss_kb=%d tree_max_procs=%d root_peak_rss_kb=%d root_hwm_kb=%d worker_max_peak_rss_kb=%d tree_hwm_sum_upper_bound_kb=%d\n", ns, nw, peak, maxp, root_rss, root_hwm, wmax, hwm_sum
+            for (i = 1; i <= nw; i++) {
+                p = order[i]
+                printf "W pid=%s comm=%s peak_rss_kb=%d hwm_kb=%d samples=%d\n", p, wcomm[p], wpeak[p], whwm[p], wsamp[p]
+            }
+        }
+    ' "$_samples")
+    _m=$(printf '%s\n' "$_summary" | sed -n 's/^M //p')
+    _ns=$(printf '%s\n' "$_m" | sed -n 's/.*samples=\([0-9]*\).*/\1/p')
+    _nw=$(printf '%s\n' "$_m" | sed -n 's/.*workers=\([0-9]*\).*/\1/p')
+    _peak=$(printf '%s\n' "$_m" | sed -n 's/.*tree_peak_rss_kb=\([0-9]*\).*/\1/p')
+    echo "S2_RUN rc=$_rc wall_ms=$_wall $_m"
+    printf '%s\n' "$_summary" | sed -n 's/^W /WORKER /p'
+    printf 'rc=%s\nwall_ms=%s\n%s\n' "$_rc" "$_wall" "$_m" | tr ' ' '\n' > "$_metrics"
+    echo "S2_THRESHOLD none: node_tree_storage.md defines no numeric S2 limit; numbers recorded only"
+    if [ "${_ns:-0}" -eq 0 ]; then
+        echo "ERROR - nothing was checked: 0 process-tree samples taken"
+        return 2
+    fi
+    if [ "${_nw:-0}" -eq 0 ]; then
+        echo "ERROR - nothing was checked: $_ns sample(s) but 0 worker processes seen under root pid $_root"
+        return 2
+    fi
+    if [ "$_rc" -ne 0 ]; then
+        echo "FAIL - measured command exited rc=$_rc ($_ns sample(s), $_nw worker(s))"
+        return 1
+    fi
+    echo "PASS - $_ns sample(s), $_nw worker(s), tree peak VmRSS ${_peak} kB recorded (no S2 threshold defined; record only)"
+    return 0
+}
+
+# selftest_expect NAME WANT_RC GOT_RC OUTPUT WANT_LAST_PREFIX
+selftest_expect() {
+    _last=$(printf '%s\n' "$4" | tail -n 1)
+    case "$_last" in
+        "$5"*) _okp=1 ;;
+        *) _okp=0 ;;
+    esac
+    if [ "$3" -eq "$2" ] && [ "$_okp" -eq 1 ]; then
+        echo "selftest ok: $1"
+        return 0
+    fi
+    echo "selftest FAIL: $1 (want rc=$2 '$5...', got rc=$3 '$_last')"
+    st_bad=$((st_bad + 1))
+}
+
+selftest() {
+    st_bad=0
+    st=$(mktemp -d 2>/dev/null) || { echo "ERROR - selftest cannot create temp dir"; exit 2; }
+    pr="$st/proc"
+    mkproc() { # pid "stat line" [status body]
+        mkdir -p "$pr/$1"
+        printf '%s\n' "$2" > "$pr/$1/stat"
+        [ $# -ge 3 ] && printf '%s\n' "$3" > "$pr/$1/status"
+    }
+    mkproc 100 "100 (simple) S 1 100 100 0 -1" "$(printf 'Name:\tsimple\nVmHWM:\t    1500 kB\nVmRSS:\t    1000 kB')"
+    mkproc 101 "101 (mir (shard) 1) S 100 100 100 0 -1" "$(printf 'Name:\tmir\nVmHWM:\t    2500 kB\nVmRSS:\t    2000 kB')"
+    mkproc 102 "102 (cc1) R 101 100 100 0 -1" "$(printf 'Name:\tcc1\nVmHWM:\t     400 kB\nVmRSS:\t     300 kB')"
+    mkproc 103 "103 (dead) Z 100 100 100 0 -1" "$(printf 'Name:\tdead\nState:\tZ (zombie)')"
+    mkproc 104 "104 (raced) S 100 100 100 0 -1"
+    mkproc 200 "200 (unrelated) S 1 200 200 0 -1" "$(printf 'Name:\tx\nVmHWM:\t9999 kB\nVmRSS:\t9999 kB')"
+    mkdir -p "$pr/105"  # exited before its stat could be read
+
+    out=$(sample_tree "$pr" 100)
+    want="R S
+P 100 1 simple 1000 1500
+P 101 100 mir_(shard)_1 2000 2500
+P 102 101 cc1 300 400"
+    if [ "$out" = "$want" ]; then
+        echo "selftest ok: sample_tree walks ppid tree (grandchild in, unrelated/zombie/raced/stat-less out, comm with ') ' parsed)"
+    else
+        echo "selftest FAIL: sample_tree output:"; printf '%s\n' "$out" | sed 's/^/  /'
+        st_bad=$((st_bad + 1))
+    fi
+
+    out=$(sample_tree "$pr" 999)
+    [ "$out" = "R gone" ] && echo "selftest ok: missing root reports gone" || { echo "selftest FAIL: missing root -> '$out'"; st_bad=$((st_bad + 1)); }
+    out=$(sample_tree "$pr" 103 | head -n 1)
+    [ "$out" = "R Z" ] && echo "selftest ok: zombie root state seen (loop terminator)" || { echo "selftest FAIL: zombie root -> '$out'"; st_bad=$((st_bad + 1)); }
+
+    # Two samples: sample 1 from the fixture tree, sample 2 after worker 101 grew.
+    sample_tree "$pr" 100 | sed -n 's/^P /1 /p' > "$st/samples"
+    printf '%s\n' "2 100 1 simple 1100 1500" "2 101 100 mir_(shard)_1 2600 2600" >> "$st/samples"
+    out=$(summarize "$st/samples" 100 0 1234 "$st/m")
+    rc=$?
+    selftest_expect "summarize PASS on 2 samples / 2 workers" 0 "$rc" "$out" "PASS - 2 sample(s), 2 worker(s), tree peak VmRSS 3700 kB"
+    case "$out" in
+        *"tree_peak_rss_kb=3700 tree_max_procs=3 root_peak_rss_kb=1100"*) echo "selftest ok: peak = max simultaneous VmRSS sum (3300 vs 3700)" ;;
+        *) echo "selftest FAIL: peak/max-procs line wrong"; printf '%s\n' "$out" | sed 's/^/  /'; st_bad=$((st_bad + 1)) ;;
+    esac
+    case "$out" in
+        *"WORKER pid=101 comm=mir_(shard)_1 peak_rss_kb=2600 hwm_kb=2600 samples=2"*"WORKER pid=102 comm=cc1 peak_rss_kb=300 hwm_kb=400 samples=1"*) echo "selftest ok: per-worker peaks" ;;
+        *) echo "selftest FAIL: per-worker lines wrong"; printf '%s\n' "$out" | sed 's/^/  /'; st_bad=$((st_bad + 1)) ;;
+    esac
+    case "$out" in
+        *"tree_hwm_sum_upper_bound_kb=4500"*) echo "selftest ok: HWM sum labelled upper bound" ;;
+        *) echo "selftest FAIL: HWM upper bound wrong"; st_bad=$((st_bad + 1)) ;;
+    esac
+    if grep -qx 'tree_peak_rss_kb=3700' "$st/m" && grep -qx 'rc=0' "$st/m"; then
+        echo "selftest ok: metrics file key=value"
+    else
+        echo "selftest FAIL: metrics file"; st_bad=$((st_bad + 1))
+    fi
+
+    out=$(summarize "$st/samples" 100 3 1234 "$st/m")
+    rc=$?
+    selftest_expect "nonzero command rc is FAIL" 1 "$rc" "$out" "FAIL - measured command exited rc=3"
+
+    : > "$st/empty"
+    out=$(summarize "$st/empty" 100 0 0 "$st/m")
+    rc=$?
+    selftest_expect "0 samples is ERROR" 2 "$rc" "$out" "ERROR - nothing was checked: 0 process-tree samples"
+
+    grep '^1 100 ' "$st/samples" > "$st/rootonly"
+    out=$(summarize "$st/rootonly" 100 0 0 "$st/m")
+    rc=$?
+    selftest_expect "0 workers is ERROR" 2 "$rc" "$out" "ERROR - nothing was checked: 1 sample(s) but 0 worker"
+
+    mkdir -p "$st/noproc"
+    out=$(host_gate "$st/noproc" 2>&1)
+    rc=$?
+    selftest_expect "host without /proc/self/status VmRSS is ERROR" 2 "$rc" "$out" "ERROR - nothing was checked"
+
+    rm -rf "$st"
+    if [ "$st_bad" -eq 0 ]; then
+        echo "PASS - selftest: 12 check(s), 0 failed"
+        exit 0
+    fi
+    echo "FAIL - selftest: $st_bad check(s) failed"
+    exit 1
+}
+
+# host_gate PROC_ROOT: Linux kernel AND a VmRSS-bearing /proc, else ERROR.
+host_gate() {
+    if [ ! -r "$1/self/status" ] || ! grep -q '^VmRSS:' "$1/self/status" 2>/dev/null; then
+        echo "ERROR - nothing was checked: $1/self/status has no VmRSS (not a Linux /proc)"
+        return 2
+    fi
+    if [ "$(uname -s)" != "Linux" ]; then
+        echo "ERROR - nothing was checked: host is $(uname -s), not Linux (S2 is Linux-host-only)"
+        return 2
+    fi
+    return 0
+}
+
+OUT=""
+INTERVAL=0.5
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --selftest) selftest ;;
+        --out)
+            [ $# -ge 2 ] || { echo "ERROR - --out requires a directory"; exit 2; }
+            OUT=$2; shift 2 ;;
+        --interval)
+            [ $# -ge 2 ] || { echo "ERROR - --interval requires seconds"; exit 2; }
+            case "$2" in
+                ""|*[!0-9.]*|*.*.*) echo "ERROR - --interval must be a positive number of seconds: $2"; exit 2 ;;
+            esac
+            case "$2" in
+                *[1-9]*) ;;
+                *) echo "ERROR - --interval must be a positive number of seconds: $2"; exit 2 ;;
+            esac
+            INTERVAL=$2; shift 2 ;;
+        --) shift; break ;;
+        *) echo "ERROR - unknown argument $1 (command goes after --)"; exit 2 ;;
+    esac
+done
+[ $# -gt 0 ] || { echo "ERROR - nothing was checked: no command given (usage: ... -- CMD ARGS)"; exit 2; }
+
+host_gate /proc
+gate_rc=$?
+[ "$gate_rc" -eq 0 ] || exit "$gate_rc"
+
+[ -n "$OUT" ] || OUT=$(mktemp -d) || { echo "ERROR - cannot create out dir"; exit 2; }
+mkdir -p "$OUT" || { echo "ERROR - cannot create out dir: $OUT"; exit 2; }
+
+echo "release=$(git rev-parse HEAD 2>/dev/null)"
+cmd_path=$(command -v "$1" 2>/dev/null)
+if [ -n "$cmd_path" ] && [ -f "$cmd_path" ]; then
+    real=$(readlink -f "$cmd_path")
+    echo "binary=$real $(stat -c '%s %y' "$real")"
+fi
+echo "command=$*"
+
+samples="$OUT/samples"
+: > "$samples"
+t0=$(date +%s%N)
+"$@" > "$OUT/cmd.stdout" 2> "$OUT/cmd.stderr" &
+root=$!
+n=0
+sampler_failed=0
+while :; do
+    snap=$(sample_tree /proc "$root")
+    state=$(printf '%s\n' "$snap" | sed -n 's/^R //p')
+    case "$state" in
+        gone|Z|X) break ;;
+        "") sampler_failed=1; break ;;
+    esac
+    n=$((n + 1))
+    printf '%s\n' "$snap" | sed -n "s/^P /$n /p" >> "$samples"
+    sleep "$INTERVAL"
+done
+wait "$root"
+cmd_rc=$?
+t1=$(date +%s%N)
+wall_ms=$(( (t1 - t0) / 1000000 ))
+if [ "$sampler_failed" -eq 1 ]; then
+    echo "S2_RUN rc=$cmd_rc wall_ms=$wall_ms samples=$n (sampler returned no root state; tree truncated)"
+    echo "ERROR - nothing was checked: /proc sampler produced no output after $n sample(s)"
+    exit 2
+fi
+
+summarize "$samples" "$root" "$cmd_rc" "$wall_ms" "$OUT/s2.metrics"
+exit $?
