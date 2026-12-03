@@ -247,6 +247,7 @@ impl<'a> MirLowerer<'a> {
                     self.release_temp_objects(expr, reg, plain.as_ref())?;
                 }
                 self.release_struct_arg_temps(expr, reg)?;
+                self.confirm_param_copy_lends(expr, reg)?;
                 Ok(reg)
             }
             HirExprKind::BuiltinCall { name, args } => self.lower_builtin_call_expr(name, args, expr_ty),

@@ -540,9 +540,9 @@ fn struct_param_beside_user_type_operator_keeps_copy() {
 // guarded at runtime by `copy != incoming`, because `AggregateCopy` hands back
 // its source unchanged for a non-heap handle.
 //
-// SABOTAGE CHECK: making `struct_param_copy_escapes` return `true`
+// SABOTAGE CHECK: making `param_copy_exit_plan` return `None`
 // unconditionally makes `non_escaping_struct_param_copy_is_freed` fail; making
-// it return `false` makes every `*_copy_not_freed` test fail.
+// it admit every parameter makes every `*_copy_not_freed` test fail.
 
 const FREE_SITE_SOURCE: &str = r#"
 struct Inner:
@@ -624,9 +624,10 @@ fn frees_in(func_name: &str) -> usize {
 
 #[test]
 fn non_escaping_struct_param_copy_is_freed() {
-    // Two return paths (early `return` and the implicit tail): one guarded
-    // free on each.
-    assert_eq!(frees_in("non_escaping"), 2, "every return path must free the entry copy");
+    // Two return paths (early `return` and the implicit tail): on each, the
+    // guarded free of the copy's outer block and of its deep-copied inner
+    // block (every mention is a scalar field read; `struct_param_copy_exit_free`).
+    assert_eq!(frees_in("non_escaping"), 4, "every return path must free the entry copy");
 }
 
 #[test]
@@ -635,8 +636,11 @@ fn returned_struct_param_copy_not_freed() {
 }
 
 #[test]
-fn passed_struct_param_copy_not_freed() {
-    assert_eq!(frees_in("escapes_by_arg"), 0);
+fn struct_param_copy_passed_to_a_copying_param_is_freed() {
+    // `keep` takes its own entry copy and never keeps the incoming block
+    // (`entry_copy_params`), so the pass is not an escape: outer + inner.
+    // Non-copying callees are pinned in `struct_param_copy_exit_free.rs`.
+    assert_eq!(frees_in("escapes_by_arg"), 2);
 }
 
 #[test]

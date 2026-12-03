@@ -408,6 +408,14 @@ pub struct MirLowerer<'a> {
     /// keeps (`returned_struct_free::compute_entry_copy_params`): a fresh
     /// struct passed there is freed by the caller after the call.
     pub(super) entry_copy_params: HashMap<String, Vec<Option<TypeId>>>,
+    /// Entry-copy exit free (`returned_struct_free::param_copy_exit_plan`):
+    /// the planned lends of the current function, by `Call` expression
+    /// address -> `(parameter local, callee, argument position, confirmed)`.
+    /// A lend is confirmed when its call lowered as a plain `Call <callee>`
+    /// with the parameter's own load at that position; a parameter whose lend
+    /// lowered any other way lands in `param_copy_lend_bad`.
+    pub(super) param_copy_lends: HashMap<usize, Vec<(usize, String, usize, bool)>>,
+    pub(super) param_copy_lend_bad: HashSet<usize>,
     /// Registers of the planned fresh call-argument temporaries
     /// (`struct_return_releases.arg_temp_sources`), by expression address;
     /// `None` once a node lowered twice or not through the plain call arm.
@@ -549,6 +557,19 @@ pub struct MirLowerer<'a> {
     pub(super) active_local_type_overrides: HashMap<usize, TypeId>,
 }
 
+/// One site-J entry copy released on function exit (`emit_param_copy_frees`).
+#[derive(Debug, Clone)]
+struct ParamCopyFree {
+    /// Parameter local index.
+    param: usize,
+    /// The incoming handle and the entry copy made from it.
+    incoming: VReg,
+    copy: VReg,
+    ty: TypeId,
+    /// Deep-copied inner value-struct fields freed with the outer block.
+    inner: Vec<(usize, TypeId)>,
+}
+
 impl<'a> MirLowerer<'a> {
     pub fn new() -> Self {
         Self {
@@ -581,6 +602,8 @@ impl<'a> MirLowerer<'a> {
             fresh_inner_fields: HashMap::new(),
             entry_copy_params: HashMap::new(),
             arg_temp_regs: HashMap::new(),
+            param_copy_lends: HashMap::new(),
+            param_copy_lend_bad: HashSet::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             trait_infos: None,
@@ -663,6 +686,8 @@ impl<'a> MirLowerer<'a> {
             fresh_inner_fields: HashMap::new(),
             entry_copy_params: HashMap::new(),
             arg_temp_regs: HashMap::new(),
+            param_copy_lends: HashMap::new(),
+            param_copy_lend_bad: HashSet::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             trait_infos: None,
@@ -1330,8 +1355,19 @@ impl<'a> MirLowerer<'a> {
             .and_then(|(_, payload)| payload.as_ref())
             .filter(|fields| fields.len() == 1)
             .map(|fields| fields[0])?;
+        // The declared `Err` payload; anything but a single never-heap scalar
+        // makes the caller gate its payload free on the variant.
+        let err_scalar = variants
+            .iter()
+            .find(|(name, _)| name == "Err")
+            .and_then(|(_, payload)| payload.as_ref())
+            .is_some_and(|fields| fields.len() == 1 && super::returned_struct_free::scalar_payload(fields[0]));
         self.copies_as_value_struct(payload)
-            .then_some(super::returned_struct_free::WrappedStruct { payload, is_option })
+            .then_some(super::returned_struct_free::WrappedStruct {
+                payload,
+                is_option,
+                err_gated: !is_option && !err_scalar,
+            })
     }
 
     /// Build the recursive deep-copy descriptor for a struct's fields. A field
@@ -1498,29 +1534,32 @@ impl<'a> MirLowerer<'a> {
     /// Site-J free-on-exit: before every `return` of the current function,
     /// release each listed entry copy's OUTER block with `rt_free`.
     ///
-    /// The caller has established (`array_move::struct_param_copy_escapes`)
-    /// that only field chains mention the parameter, so no pointer to the
-    /// outer block leaves the frame. Nested deep-copied blocks are NOT freed:
-    /// a field read may have handed one out.
+    /// The caller has established (`returned_struct_free::param_copy_exit_plan`)
+    /// that only field chains and confirmed lends to copying parameters
+    /// mention the parameter, so no pointer to the outer block leaves the
+    /// frame. The deep-copied inner blocks listed in `ParamCopyFree::inner`
+    /// are freed first; they are listed only when no mention can have handed
+    /// one out or replaced it (every field chain ends in a primitive scalar).
     ///
     /// Guarded at runtime: `AggregateCopy` returns its source unchanged for a
     /// non-heap handle, and then `copy == incoming` and nothing is freed. The
     /// pointer is untagged (`& !7`) because the struct ABI tags bit 0.
-    fn emit_param_copy_frees(&mut self, copies: &[(VReg, VReg)]) -> MirLowerResult<()> {
+    fn emit_param_copy_frees(&mut self, copies: &[ParamCopyFree]) -> MirLowerResult<()> {
         if copies.is_empty() {
             return Ok(());
         }
-        let copies = copies.to_vec();
-        self.with_func(|func, _| {
-            let returning: Vec<BlockId> = func
-                .blocks
+        let returning: Vec<BlockId> = self.with_func(|func, _| {
+            func.blocks
                 .iter()
                 .filter(|b| matches!(b.terminator, Terminator::Return(_)))
                 .map(|b| b.id)
-                .collect();
-            for block_id in returning {
-                let mut tail = block_id;
-                for &(incoming, copy) in &copies {
+                .collect()
+        })?;
+        for block_id in returning {
+            let mut tail = block_id;
+            for c in copies {
+                let (incoming, copy) = (c.incoming, c.copy);
+                let (free_block, next) = self.with_func(|func, _| {
                     let ret = func.block_mut(tail).unwrap().terminator.clone();
                     let distinct = func.new_vreg();
                     let free_block = func.new_block();
@@ -1537,27 +1576,104 @@ impl<'a> MirLowerer<'a> {
                         then_block: free_block,
                         else_block: next,
                     };
-                    let mask = func.new_vreg();
-                    let untagged = func.new_vreg();
-                    let fb = func.block_mut(free_block).unwrap();
-                    fb.instructions.push(MirInst::ConstInt { dest: mask, value: !7i64 });
-                    fb.instructions.push(MirInst::BinOp {
-                        dest: untagged,
-                        op: BinOp::BitAnd,
-                        left: copy,
-                        right: mask,
-                    });
-                    fb.instructions.push(MirInst::Call {
-                        dest: None,
-                        target: CallTarget::from_name("rt_free"),
-                        args: vec![untagged],
-                    });
-                    fb.terminator = Terminator::Jump(next);
                     func.block_mut(next).unwrap().terminator = ret;
-                    tail = next;
+                    (free_block, next)
+                })?;
+                if c.inner.is_empty() {
+                    self.with_func(|func, _| {
+                        let mask = func.new_vreg();
+                        let untagged = func.new_vreg();
+                        let fb = func.block_mut(free_block).unwrap();
+                        fb.instructions.push(MirInst::ConstInt { dest: mask, value: !7i64 });
+                        fb.instructions.push(MirInst::BinOp {
+                            dest: untagged,
+                            op: BinOp::BitAnd,
+                            left: copy,
+                            right: mask,
+                        });
+                        fb.instructions.push(MirInst::Call {
+                            dest: None,
+                            target: CallTarget::from_name("rt_free"),
+                            args: vec![untagged],
+                        });
+                        fb.terminator = Terminator::Jump(next);
+                    })?;
+                } else {
+                    // Inner blocks first, each behind its own heap-tag check,
+                    // then the outer block; lowering ends in a join block.
+                    self.set_current_block(free_block)?;
+                    self.emit_guarded_struct_free_with_inner(copy, c.ty, &c.inner)?;
+                    self.with_func(|func, current_block| {
+                        func.block_mut(current_block).unwrap().terminator = Terminator::Jump(next);
+                    })?;
                 }
+                tail = next;
             }
-        })
+        }
+        Ok(())
+    }
+
+    /// The call `expr` lowered to `result`. Confirm the entry-copy lends
+    /// planned on it (`param_copy_lends`): the plain call arm emitted
+    /// `Call <callee>` into exactly `result`, with one operand per argument
+    /// and, at the planned position, a register loaded from the parameter's
+    /// own slot. Anything else marks the parameter bad, and its entry copy is
+    /// then not freed on exit.
+    pub(super) fn confirm_param_copy_lends(&mut self, expr: &HirExpr, result: VReg) -> MirLowerResult<()> {
+        if self.param_copy_lends.is_empty() {
+            return Ok(());
+        }
+        let key = expr as *const HirExpr as usize;
+        let Some(planned) = self.param_copy_lends.get(&key).cloned() else {
+            return Ok(());
+        };
+        let nargs = match &expr.kind {
+            HirExprKind::Call { args, .. } => args.len(),
+            _ => usize::MAX,
+        };
+        let plain = self.last_plain_call.clone();
+        let verdicts: Vec<bool> = self.with_func(|func, _| {
+            let insts = || func.blocks.iter().flat_map(|b| &b.instructions);
+            planned
+                .iter()
+                .map(|(param, callee, pos, _)| {
+                    if !plain.as_ref().is_some_and(|(n, r)| n == callee && *r == result) {
+                        return false;
+                    }
+                    let Some(operands) = insts().find_map(|inst| match inst {
+                        MirInst::Call {
+                            dest: Some(dest),
+                            target,
+                            args,
+                        } if *dest == result && target.name() == callee.as_str() => Some(args),
+                        _ => None,
+                    }) else {
+                        return false;
+                    };
+                    if operands.len() != nargs {
+                        return false;
+                    }
+                    let Some(addr) = insts().find_map(|inst| match inst {
+                        MirInst::Load { dest, addr, .. } if *dest == operands[*pos] => Some(*addr),
+                        _ => None,
+                    }) else {
+                        return false;
+                    };
+                    insts().any(
+                        |inst| matches!(inst, MirInst::LocalAddr { dest, local_index } if *dest == addr && local_index == param),
+                    )
+                })
+                .collect()
+        })?;
+        let entry = self.param_copy_lends.get_mut(&key).unwrap();
+        for (site, ok) in entry.iter_mut().zip(verdicts) {
+            if ok {
+                site.3 = true;
+            } else {
+                self.param_copy_lend_bad.insert(site.0);
+            }
+        }
+        Ok(())
     }
 
     /// Site-J elision gate. `true` only when the site-J entry copy of
@@ -3426,14 +3542,41 @@ impl<'a> MirLowerer<'a> {
         //
         // Free on exit: a copy that is still made is released before every
         // return when only field chains mention the parameter
-        // (`array_move::struct_param_copy_escapes`, `emit_param_copy_frees`).
-        let mut freed_param_copies: Vec<(VReg, VReg)> = Vec::new();
+        // (`returned_struct_free::param_copy_exit_plan`, `emit_param_copy_frees`).
+        //
+        // A bare pass to a parameter the callee copies on entry and never
+        // keeps (`entry_copy_params`) does not let the copy escape either,
+        // and when every other mention is a scalar field read the copy's
+        // deep-copied inner blocks are freed with it
+        // (`returned_struct_free::param_copy_exit_plan`).
+        let mut freed_param_copies: Vec<ParamCopyFree> = Vec::new();
+        self.param_copy_lends.clear();
+        self.param_copy_lend_bad.clear();
         for (i, param) in func.params.iter().enumerate() {
             if self.site_j_keeps_entry_copy(func, i) {
-                if let Some(pair) = self.copy_param_if_value_type(i, param.ty)? {
-                    if !super::array_move::struct_param_copy_escapes(&func.body, i) {
-                        freed_param_copies.push(pair);
+                if let Some((incoming, copy)) = self.copy_param_if_value_type(i, param.ty)? {
+                    let Some(plan) = super::returned_struct_free::param_copy_exit_plan(func, i, &self.entry_copy_params)
+                    else {
+                        continue;
+                    };
+                    let inner = if plan.scalar_only {
+                        self.entry_copy_deep_value_fields(param.ty)
+                    } else {
+                        Vec::new()
+                    };
+                    for (call, callee, pos) in plan.lends {
+                        self.param_copy_lends
+                            .entry(call)
+                            .or_default()
+                            .push((i, callee, pos, false));
                     }
+                    freed_param_copies.push(ParamCopyFree {
+                        param: i,
+                        incoming,
+                        copy,
+                        ty: param.ty,
+                        inner,
+                    });
                 }
             }
         }
@@ -3491,6 +3634,17 @@ impl<'a> MirLowerer<'a> {
             }
         })?;
 
+        // A copy that was lent is freed only when EVERY planned lend lowered
+        // as the plain call the proof assumed.
+        let unconfirmed: HashSet<usize> = self
+            .param_copy_lends
+            .values()
+            .flatten()
+            .filter(|(_, _, _, confirmed)| !confirmed)
+            .map(|(param, ..)| *param)
+            .collect();
+        freed_param_copies.retain(|c| !unconfirmed.contains(&c.param) && !self.param_copy_lend_bad.contains(&c.param));
+        self.param_copy_lends.clear();
         self.emit_param_copy_frees(&freed_param_copies)?;
 
         self.drop_unused_collection_write_results()?;
