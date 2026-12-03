@@ -539,6 +539,11 @@ pub struct MirLowerer<'a> {
     /// function, and runs none of the enclosing function's contracts, defers
     /// or drops.
     pub(super) lambda_frames: Vec<LambdaFrame>,
+    /// Entry snapshots of the `for` loops being lowered, innermost last: the
+    /// private `rt_array_copy` a loop walks when its body may change the array
+    /// it iterates, with `lambda_frames.len()` at the loop. A `return` in the
+    /// same frame releases them; the loop exit releases its own.
+    pub(super) for_entry_snapshots: Vec<(VReg, usize)>,
     /// Inlined BDD examples being lowered, innermost last. A `return` in an
     /// example body leaves the EXAMPLE (jumps to its `rt_bdd_it_end`), not the
     /// enclosing function.
@@ -644,6 +649,7 @@ impl<'a> MirLowerer<'a> {
             signed_word_lane: true,
             lambda_param_types: Vec::new(),
             lambda_frames: Vec::new(),
+            for_entry_snapshots: Vec::new(),
             example_scopes: Vec::new(),
             hir_functions_by_name: HashMap::new(),
             pending_specializations: Vec::new(),
@@ -721,6 +727,7 @@ impl<'a> MirLowerer<'a> {
             signed_word_lane: true,
             lambda_param_types: Vec::new(),
             lambda_frames: Vec::new(),
+            for_entry_snapshots: Vec::new(),
             example_scopes: Vec::new(),
             decision_counter: 0,
             condition_counters: HashMap::new(),
@@ -3441,6 +3448,7 @@ impl<'a> MirLowerer<'a> {
         self.check_field_keep_summary(func)?;
         // Return scopes are per function body; never inherit a stale one.
         self.lambda_frames.clear();
+        self.for_entry_snapshots.clear();
         self.example_scopes.clear();
         // Keyed by function-scoped local indices: a stale entry would make a
         // loop pre-header read another function's slot.

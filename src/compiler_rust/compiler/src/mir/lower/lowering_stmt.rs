@@ -1617,6 +1617,28 @@ impl<'a> MirLowerer<'a> {
                 // array locals this edge leaves.
                 self.emit_exit_array_releases(stmt)?;
 
+                // A `return` out of a `for` body leaves the loop without
+                // passing its exit block: release the entry snapshots of the
+                // loops this frame is inside (not an enclosing function's,
+                // when this is a lambda body).
+                let frame = self.lambda_frames.len();
+                let snapshots: Vec<VReg> = self
+                    .for_entry_snapshots
+                    .iter()
+                    .filter(|(_, depth)| *depth == frame)
+                    .map(|(snapshot, _)| *snapshot)
+                    .collect();
+                for snapshot in snapshots.into_iter().rev() {
+                    self.with_func(|func, current_block| {
+                        let block = func.block_mut(current_block).unwrap();
+                        block.instructions.push(MirInst::Call {
+                            dest: None,
+                            target: CallTarget::from_name("rt_array_free"),
+                            args: vec![snapshot],
+                        });
+                    })?;
+                }
+
                 // Emit drop instructions for all locals before returning
                 // This ensures proper cleanup in LIFO order (Rust-level memory safety)
                 self.emit_function_drops()?;
@@ -2443,6 +2465,50 @@ impl<'a> MirLowerer<'a> {
                     dest
                 })?;
 
+                // `for x in xs` yields the elements `xs` held at loop entry,
+                // as the interpreter does (it iterates a copy). The loop below
+                // reads the array in place, by index, up to the entry length,
+                // so a body that shrank, grew or overwrote the array it
+                // iterates read past the end (sum 6 for 21, then `array index
+                // out of bounds` once reads were checked) or saw the new
+                // elements. On the JIT lane, walk a private shallow copy when
+                // the body may change the iterated array through its name
+                // (`stmts_may_change_place`); a body that only reads it or
+                // never names it keeps the in-place walk and pays nothing.
+                // `rt_array_copy` keeps the element layout the typed readers
+                // below expect. The copy is released where the loop exits
+                // and on a `return` out of the body (`for_entry_snapshots`).
+                // Text and dict iterables are fresh arrays already. AOT lanes
+                // keep the in-place walk: they have no release for the copy.
+                // Bug: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 2)
+                let iterable_is_array_place = !iterable_is_text
+                    && (list_items_field.is_some()
+                        || self
+                            .type_registry
+                            .and_then(|registry| registry.get(iterable.ty))
+                            .is_some_and(|ty| matches!(ty, HirType::Array { .. })));
+                let entry_snapshot = if self.block_array_release
+                    && iterable_is_array_place
+                    && super::array_move::stmts_may_change_place(body, iterable)
+                {
+                    Some(self.with_func(|func, current_block| {
+                        let dest = func.new_vreg();
+                        let block = func.block_mut(current_block).unwrap();
+                        block.instructions.push(MirInst::Call {
+                            dest: Some(dest),
+                            target: CallTarget::from_name("rt_array_copy"),
+                            args: vec![collection_reg],
+                        });
+                        dest
+                    })?)
+                } else {
+                    None
+                };
+                let collection_reg = entry_snapshot.unwrap_or(collection_reg);
+                if let Some(snapshot) = entry_snapshot {
+                    self.for_entry_snapshots.push((snapshot, self.lambda_frames.len()));
+                }
+
                 // Bind the loop variable. Prefer the exact local index that
                 // HIR lowering allocated for it (`pattern_local`): the body's
                 // `Local(idx)` references that slot, and resolving by NAME is
@@ -2833,6 +2899,17 @@ impl<'a> MirLowerer<'a> {
 
                 self.pop_loop()?;
                 self.set_current_block(exit_id)?;
+                if let Some(snapshot) = entry_snapshot {
+                    self.for_entry_snapshots.pop();
+                    self.with_func(|func, current_block| {
+                        let block = func.block_mut(current_block).unwrap();
+                        block.instructions.push(MirInst::Call {
+                            dest: None,
+                            target: CallTarget::from_name("rt_array_free"),
+                            args: vec![snapshot],
+                        });
+                    })?;
+                }
                 Ok(())
             }
 

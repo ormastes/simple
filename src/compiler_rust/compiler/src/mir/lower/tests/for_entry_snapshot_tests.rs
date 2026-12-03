@@ -1,0 +1,183 @@
+//! MIR-shape pins for the `for` loop's entry contents on the JIT lane
+//! (`lowering_stmt.rs`, `array_move::stmts_may_change_place`).
+//!
+//! `for x in xs` yields the elements `xs` held at loop entry. A loop whose
+//! body may change the array it iterates walks a private `rt_array_copy`, released
+//! where the loop exits and on a `return` out of it; every other loop walks the
+//! array in place and emits neither call. AOT lowering never copies. The
+//! runtime effect is pinned by driver/tests/jit_error_paths_parity.rs.
+//! Bug: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 2)
+
+use crate::hir;
+use crate::mir::lower::{lower_to_mir, lower_to_mir_jit};
+use crate::mir::{CallTarget, MirInst, MirModule};
+use simple_parser::Parser;
+
+const PRELUDE: &str = "struct Holder:
+    xs: [i64]
+    n: i64
+
+var g_arr: [i64] = [1, 2, 3]
+
+fn shrink(x: [i64]):
+    x.pop()
+
+";
+
+fn lower(body: &str, jit: bool) -> MirModule {
+    let source = format!("{PRELUDE}{body}");
+    let mut parser = Parser::new(&source);
+    let ast = parser.parse().expect("parse failed");
+    let hir_module = hir::lower(&ast).expect("hir lower failed");
+    if jit {
+        lower_to_mir_jit(&hir_module)
+    } else {
+        lower_to_mir(&hir_module)
+    }
+    .expect("source must lower to MIR")
+}
+
+fn calls_in(mir: &MirModule, callee: &str) -> usize {
+    let f = mir
+        .functions
+        .iter()
+        .find(|f| f.name == "f")
+        .expect("function f not found");
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name(callee)))
+        .count()
+}
+
+/// (`rt_array_copy` count, `rt_array_free` count) of `fn f` on the JIT lane.
+fn jit_copy_free(source: &str) -> (usize, usize) {
+    let mir = lower(source, true);
+    (calls_in(&mir, "rt_array_copy"), calls_in(&mir, "rt_array_free"))
+}
+
+/// `fn f(p: [i64], h: Holder) -> i64` with one `for` loop over `iterable`.
+fn loop_over(iterable: &str, body: &str) -> String {
+    format!("fn f(p: [i64], h: Holder) -> i64:\n    var acc = 0\n    for x in {iterable}:\n{body}    acc\n")
+}
+
+#[test]
+fn body_that_pops_its_array_walks_a_released_copy() {
+    assert_eq!(
+        jit_copy_free(&loop_over("p", "        acc = acc + x\n        p.pop()\n")),
+        (1, 1)
+    );
+}
+
+#[test]
+fn body_that_overwrites_its_array_walks_a_released_copy() {
+    assert_eq!(
+        jit_copy_free(&loop_over("g_arr", "        acc = acc + x\n        g_arr[0] = 9\n")),
+        (1, 1)
+    );
+}
+
+#[test]
+fn body_that_reassigns_its_array_walks_a_released_copy() {
+    assert_eq!(
+        jit_copy_free(&loop_over("g_arr", "        acc = acc + x\n        g_arr = [9]\n")),
+        (1, 1)
+    );
+}
+
+#[test]
+fn body_that_hands_its_array_to_a_callee_walks_a_released_copy() {
+    assert_eq!(
+        jit_copy_free(&loop_over("p", "        acc = acc + x\n        shrink(p)\n")),
+        (1, 1)
+    );
+}
+
+#[test]
+fn body_that_captures_its_array_walks_a_released_copy() {
+    assert_eq!(
+        jit_copy_free(&loop_over(
+            "p",
+            "        val g = \\k: k + p.len()\n        acc = acc + g(x)\n"
+        )),
+        (1, 1)
+    );
+}
+
+#[test]
+fn body_that_changes_the_iterated_field_walks_a_released_copy() {
+    assert_eq!(
+        jit_copy_free(&loop_over("h.xs", "        acc = acc + x\n        h.xs.pop()\n")),
+        (1, 1)
+    );
+}
+
+/// The copy is released on the `return` edge and where the loop exits.
+#[test]
+fn return_out_of_a_copied_walk_releases_the_copy() {
+    assert_eq!(
+        jit_copy_free(&loop_over(
+            "p",
+            "        p.pop()\n        if x > 1:\n            return x\n"
+        )),
+        (1, 2)
+    );
+}
+
+#[test]
+fn return_out_of_nested_copied_walks_releases_both_copies() {
+    assert_eq!(
+        jit_copy_free(&loop_over(
+            "p",
+            "        p.pop()\n        for y in h.xs:\n            h.xs.pop()\n            if y > 1:\n                return y\n"
+        )),
+        (2, 4)
+    );
+}
+
+#[test]
+fn body_that_does_not_name_its_array_walks_it_in_place() {
+    assert_eq!(jit_copy_free(&loop_over("p", "        acc = acc + x\n")), (0, 0));
+}
+
+#[test]
+fn body_that_only_reads_its_array_walks_it_in_place() {
+    assert_eq!(
+        jit_copy_free(&loop_over(
+            "p",
+            "        acc = acc + x + p.len() + p[0]\n        if p.is_empty():\n            acc = 0\n"
+        )),
+        (0, 0)
+    );
+}
+
+#[test]
+fn nested_loop_over_the_same_array_walks_it_in_place() {
+    assert_eq!(
+        jit_copy_free(&loop_over("p", "        for y in p:\n            acc = acc + x * y\n")),
+        (0, 0)
+    );
+}
+
+#[test]
+fn body_that_names_another_field_walks_the_field_in_place() {
+    assert_eq!(
+        jit_copy_free(&loop_over("h.xs", "        acc = acc + x + h.n\n")),
+        (0, 0)
+    );
+}
+
+#[test]
+fn body_that_changes_another_array_walks_its_own_in_place() {
+    assert_eq!(
+        jit_copy_free(&loop_over("p", "        acc = acc + x\n        h.xs.pop()\n")),
+        (0, 0)
+    );
+}
+
+#[test]
+fn aot_lowering_walks_the_array_in_place() {
+    let mir = lower(&loop_over("p", "        acc = acc + x\n        p.pop()\n"), false);
+    assert_eq!(calls_in(&mir, "rt_array_copy"), 0);
+    assert_eq!(calls_in(&mir, "rt_array_free"), 0);
+}
