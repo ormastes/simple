@@ -306,6 +306,10 @@ were added after review. `class_identity_kind_propagation`
 32/32, `generic_struct_arg_value_semantics_jit` 2/2, `--lib mir::` 773 passed,
 1 failed (`deref_assignment_after_multiline_call_lowers_to_mir`, the parser
 failure recorded in the generic-alias bug, unrelated).
+(2026-12-03: that failure was a stale test fixture, not a compiler defect;
+fixed, see
+`deref_assign_after_multiline_call_parsed_as_multiply_2026-09-01.md`
+§ "Superseded 2026-11-29".)
 
 Cross-language suite: all 17 workload binaries have byte-identical
 disassembly between the two seeds (no workload drops or field-reads a fresh
