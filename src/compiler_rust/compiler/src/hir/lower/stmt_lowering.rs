@@ -2693,19 +2693,7 @@ impl Lowerer {
             // path; a subject KNOWN to be a struct keeps the positional-struct
             // path; an unknown/ANY subject falls back to the variant-name test
             // so closure type degradation cannot re-trigger the miscompile.
-            let subject_is_known_enum = matches!(self.module.types.get(subject_ty), Some(HirType::Enum { .. }));
-            let subject_is_known_struct = matches!(self.module.types.get(subject_ty), Some(HirType::Struct { .. }));
-            let variant_of_some_enum = || {
-                self.global_enum_defs.as_ref().is_some_and(|defs| {
-                    defs.values()
-                        .any(|vs| vs.iter().any(|(v, _)| v == enum_variant.as_str()))
-                }) || self.module.types.iter().any(|(_, ty)| {
-                    matches!(ty, HirType::Enum { variants, .. }
-                        if variants.iter().any(|(v, _)| v == enum_variant.as_str()))
-                })
-            };
-            let struct_reinterpret_ok =
-                enum_name == "_" && !subject_is_known_enum && (subject_is_known_struct || !variant_of_some_enum());
+            let struct_reinterpret_ok = !self.is_enum_variant_for_pattern(enum_name, enum_variant, subject_ty);
             let class_struct_fields: Option<Vec<(String, TypeId)>> = if struct_reinterpret_ok {
                 self.module.types.lookup(enum_variant.as_str()).and_then(|tid| {
                     if let Some(HirType::Struct { fields, .. }) = self.module.types.get(tid) {
@@ -3034,7 +3022,14 @@ impl Lowerer {
                     // was already on the stack — the arm was selected
                     // correctly but bound `x = 0, y = 0`. See
                     // doc/08_tracking/bug/seed_interp_nested_struct_pattern_in_enum_payload_binds_zeros_2026-07-16.md.
-                    let struct_info = (nested_enum_name == "_")
+                    let nested_slot_ty = self
+                        .get_enum_variant_field_types_with_hint(enum_name, enum_variant, subject_ty)
+                        .and_then(|types| types.get(i).copied())
+                        .unwrap_or(TypeId::ANY);
+                    let nested_is_enum_variant =
+                        self.is_enum_variant_for_pattern(nested_enum_name, nested_variant_name, nested_slot_ty);
+                    let struct_info = (!nested_is_enum_variant
+                        && (nested_enum_name.is_empty() || nested_enum_name == "_"))
                         .then(|| self.module.types.lookup(nested_variant_name))
                         .flatten()
                         .and_then(|tid| match self.module.types.get(tid) {
@@ -3152,7 +3147,7 @@ impl Lowerer {
                                 value: Some(value),
                             });
                         }
-                    } else if self.is_real_enum_variant_name(nested_variant_name)
+                    } else if nested_is_enum_variant
                         || self.is_builtin_optional_variant_name(nested_variant_name)
                     {
                         // Nested ENUM-variant pattern inside an enum payload:
@@ -3173,14 +3168,18 @@ impl Lowerer {
                             kind: HirExprKind::Local(subject_idx),
                             ty: subject_ty,
                         };
-                        let slot_expr =
+                        let mut slot_expr =
                             Self::payload_slot_expr(enum_variant, &outer_subject_ref, i, payload_patterns.len());
+                        if nested_slot_ty != TypeId::ANY {
+                            slot_expr.ty = nested_slot_ty;
+                        }
                         // Walk the inner variant's own payload. Recursive, so a
                         // binder at depth 3+ (`C(L2.S(L3.X(n)), tag)`) is
                         // emitted too; the previous non-recursive loop bound
                         // only `Identifier` sub-patterns exactly one level in,
                         // leaving `n` at its stack zero.
                         self.bind_nested_payload(
+                            nested_enum_name,
                             nested_variant_name,
                             &slot_expr,
                             nested_patterns,
@@ -3230,6 +3229,7 @@ impl Lowerer {
     /// from another.
     pub(crate) fn bind_nested_payload(
         &mut self,
+        enum_name: &str,
         variant: &str,
         enum_expr: &HirExpr,
         payload_patterns: &[Pattern],
@@ -3244,20 +3244,17 @@ impl Lowerer {
         let arity = payload_patterns.len();
         for (j, sub) in payload_patterns.iter().enumerate() {
             let slot = Self::payload_slot_expr(variant, enum_expr, j, arity);
-            let slot = if enum_expr.ty == TypeId::ANY {
-                slot
-            } else {
-                self.or_pattern_payload_slot(slot, "_", variant, enum_expr.ty, j, sub)
-            };
+            let slot = self.or_pattern_payload_slot(slot, enum_name, variant, enum_expr.ty, j, sub);
             self.bind_subpattern(&slot, sub, binding_type_map, ctx, out);
         }
     }
 
-    /// #6953: a payload slot expression is ANY-typed. An or-pattern sitting in
-    /// it types its per-alternative binding guards by `slot.ty`, so give the
-    /// slot the variant's DECLARED field type -- the type
-    /// `nested_payload_condition` tests the same slot with. Other sub-pattern
-    /// kinds keep the ANY slot they always had.
+    /// #6953: a payload slot expression is ANY-typed. Sub-patterns that need
+    /// the declared field type for per-alternative guards, enum-vs-struct
+    /// disambiguation, or sequence element typing receive the variant's
+    /// DECLARED field type -- the type `nested_payload_condition` tests the
+    /// same slot with. Other sub-pattern kinds keep the ANY slot they always
+    /// had.
     fn or_pattern_payload_slot(
         &self,
         slot: HirExpr,
@@ -3267,7 +3264,14 @@ impl Lowerer {
         index: usize,
         sub: &Pattern,
     ) -> HirExpr {
-        if !matches!(sub, Pattern::Or(_)) {
+        if !matches!(
+            sub,
+            Pattern::Or(_)
+                | Pattern::Enum { .. }
+                | Pattern::Typed { .. }
+                | Pattern::Tuple(_)
+                | Pattern::Array(_)
+        ) {
             return slot;
         }
         let ty = self
@@ -3343,22 +3347,25 @@ impl Lowerer {
                 self.bind_subpattern(slot, pattern, binding_type_map, ctx, out);
             }
             Pattern::Enum {
+                name,
                 variant,
                 payload: Some(inner_patterns),
-                ..
-            } if self.is_real_enum_variant_name(variant) || self.is_builtin_optional_variant_name(variant) => {
-                self.bind_nested_payload(variant, slot, inner_patterns, binding_type_map, ctx, out);
+            } if self.is_enum_variant_for_pattern(name, variant, slot.ty)
+                || self.is_builtin_optional_variant_name(variant)
+                || ((variant == "Some" || variant == "None") && self.slot_is_builtin_option(slot.ty)) =>
+            {
+                self.bind_nested_payload(name, variant, slot, inner_patterns, binding_type_map, ctx, out);
             }
             // Positional struct spelling `Point(x, y)`. The parser cannot tell
             // it from an enum-variant pattern, so it also arrives as
-            // `Pattern::Enum`; the arm above claimed the real variant names, so
-            // anything reaching here is a struct/class name (or unresolvable,
-            // in which case `bind_struct_fields` bails and nothing is emitted).
+            // `Pattern::Enum { name: "_" | "", .. }`; qualified enum patterns
+            // (`name != "_" && !name.is_empty()`) are always enum variants and
+            // never fall here.
             Pattern::Enum {
+                name,
                 variant,
                 payload: Some(fields),
-                ..
-            } => {
+            } if name.is_empty() || name == "_" => {
                 let positional: Vec<(usize, &Pattern)> = fields.iter().enumerate().collect();
                 self.bind_struct_fields(slot, &variant.clone(), &positional, binding_type_map, ctx, out);
             }
@@ -3556,7 +3563,18 @@ impl Lowerer {
         let Some(slots) = Self::sequence_element_slots(slot, patterns, is_array) else {
             return;
         };
-        for (elem_expr, sub) in slots {
+        let resolved_seq_ty = self.unwrap_slot_type_id(slot.ty);
+        let slot_types: Vec<TypeId> = (0..slots.len())
+            .map(|i| match self.module.types.get(resolved_seq_ty) {
+                Some(HirType::Tuple(types)) if !is_array => types.get(i).copied().unwrap_or(TypeId::ANY),
+                Some(HirType::Array { element, .. }) if is_array => *element,
+                _ => TypeId::ANY,
+            })
+            .collect();
+        for ((mut elem_expr, sub), ty) in slots.into_iter().zip(slot_types) {
+            if ty != TypeId::ANY {
+                elem_expr.ty = ty;
+            }
             self.bind_subpattern(&elem_expr, sub, binding_type_map, ctx, out);
         }
     }
@@ -4087,18 +4105,7 @@ impl Lowerer {
                 // Unknown/ANY subjects fall back to the variant-name test
                 // (enum wins on collision), mirroring the .spl lowering's
                 // `not enum_variant_names.has(variant)` guard.
-                let subject_is_known_enum = matches!(self.module.types.get(subject_ty), Some(HirType::Enum { .. }));
-                let subject_is_known_struct = matches!(self.module.types.get(subject_ty), Some(HirType::Struct { .. }));
-                let variant_of_some_enum = self
-                    .global_enum_defs
-                    .as_ref()
-                    .is_some_and(|defs| defs.values().any(|vs| vs.iter().any(|(v, _)| v == variant.as_str())))
-                    || self.module.types.iter().any(|(_, ty)| {
-                        matches!(ty, HirType::Enum { variants, .. }
-                        if variants.iter().any(|(v, _)| v == variant.as_str()))
-                    });
-                let is_class_pattern = !subject_is_known_enum
-                    && (subject_is_known_struct || !variant_of_some_enum)
+                let is_class_pattern = !self.is_enum_variant_for_pattern(pattern_enum, variant, subject_ty)
                     && self.module.types.lookup(variant.as_str()).map_or(false, |tid| {
                         matches!(self.module.types.get(tid), Some(HirType::Struct { .. }))
                     });
