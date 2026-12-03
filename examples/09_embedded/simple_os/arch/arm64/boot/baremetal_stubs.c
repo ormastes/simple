@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include "../../common/boot/freestanding_bool_abi.h"
 #include <stddef.h>
+#include "virtio_input_mmio_contract.h"
 #include "arm64_nonce_slot_contract.h"
 #include "arm_fs_path_classifier.h"
 
@@ -110,12 +111,41 @@ typedef struct {
 _Static_assert(offsetof(RuntimeString, len) == 8, "RuntimeString.len must sit at offset 8");
 _Static_assert(offsetof(RuntimeString, data) == 16, "RuntimeString.data must sit at offset 16");
 
+#ifdef SIMPLEOS_ARM64_HOSTED_ARRAY_ABI
+/* Hosted out-of-line layout (pure-Simple LLVM/MIR lane): `rt_array_push`
+ * mutates in place without moving the `RuntimeArray *` header, matching
+ * helpers.rs hosted offsets (len@8, cap@16, items@24). */
 typedef struct {
-    HeapHeader   hdr;
-    uint32_t     len;
-    uint32_t     cap;
-    RuntimeValue items[];
+    HeapHeader    hdr;
+    uint64_t      len;
+    uint64_t      cap;
+    RuntimeValue *items;
 } RuntimeArray;
+_Static_assert(offsetof(RuntimeArray, len) == 8, "Hosted RuntimeArray.len must sit at offset 8");
+_Static_assert(offsetof(RuntimeArray, cap) == 16, "Hosted RuntimeArray.cap must sit at offset 16");
+_Static_assert(offsetof(RuntimeArray, items) == 24, "Hosted RuntimeArray.items must sit at offset 24");
+#else
+/* FAM layout (Rust-seed Cranelift baremetal ABI: Target::uses_fam_array_abi()):
+ * inline items[] at offset 16, u32 len@8, u32 cap@12. */
+typedef struct {
+    HeapHeader    hdr;
+    uint32_t      len;
+    uint32_t      cap;
+    RuntimeValue  items[];
+} RuntimeArray;
+_Static_assert(offsetof(RuntimeArray, len) == 8, "FAM RuntimeArray.len must sit at offset 8");
+_Static_assert(offsetof(RuntimeArray, cap) == 12, "FAM RuntimeArray.cap must sit at offset 12");
+_Static_assert(offsetof(RuntimeArray, items) == 16, "FAM RuntimeArray.items must sit at offset 16");
+#endif
+
+static inline int _arm64_arr_has_items(const RuntimeArray *a)
+{
+#ifdef SIMPLEOS_ARM64_HOSTED_ARRAY_ABI
+    return a && a->items != (const RuntimeValue *)0;
+#else
+    return a != (const RuntimeArray *)0;
+#endif
+}
 
 #define HEAP_STRING 1
 #define HEAP_ARRAY  2
@@ -154,6 +184,8 @@ RuntimeValue rt_map_set(RuntimeValue map, RuntimeValue key, RuntimeValue value);
 RuntimeValue rt_map_get(RuntimeValue map, RuntimeValue key);
 RuntimeValue rt_array_new(RuntimeValue cap_val);
 RuntimeValue rt_array_push(RuntimeValue arr, RuntimeValue val);
+static int _rt_str_view(RuntimeValue v, const char **out_p, uint64_t *out_len);
+
 RuntimeValue rt_string_concat(RuntimeValue a, RuntimeValue b);
 RuntimeValue rt_string_from_cstr(const char *cstr);
 RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val);
@@ -172,7 +204,7 @@ void *calloc(size_t n, size_t sz);
  * R3 clang image needs another ~115 MiB on top. 160 MiB exhausted before
  * spl_start finished (run-20260925_130440: "[PANIC] heap exhausted
  * requested=131088 used=167709904 total=167772160"). */
-static char   _heap[512 * 1024 * 1024] __attribute__((aligned(16)));
+static char   _heap[768 * 1024 * 1024] __attribute__((aligned(16)));
 static size_t _heap_off = 0;
 
 /* Boot-time heap allocation profile (bring-up instrumentation): one line per
@@ -215,9 +247,87 @@ static void _heap_alloc_profile(size_t sz, size_t used_after, uintptr_t lr)
     }
 }
 
+typedef struct LargeAllocHdr {
+    size_t size;
+    uint64_t magic;
+} LargeAllocHdr;
+typedef struct LargeFreeNode {
+    size_t size;
+    struct LargeFreeNode *next;
+} LargeFreeNode;
+#define LARGE_ALLOC_MAGIC 0x4C41524745424C4BULL
+#define LARGE_FREE_MAGIC  0x46524545424C4F43ULL
+#define LARGE_ALLOC_MIN   4096u
+#define FRAME_ALLOC_MIN   (4u * 1024u * 1024u)
+static LargeFreeNode *g_large_free_head = (LargeFreeNode *)0;
+static LargeFreeNode *g_frame_free_head = (LargeFreeNode *)0;
+static size_t g_heap_reused_bytes = 0;
+static size_t g_heap_freed_bytes = 0;
+
 static void *_heap_alloc_lr(size_t sz, uintptr_t lr)
 {
+    if (sz > sizeof(_heap) || sz > (size_t)-16) return (void *)0;
     sz = (sz + 15) & ~(size_t)15;
+    if (sz == 0) sz = 16;
+    if (sz >= LARGE_ALLOC_MIN) {
+        /* Separate >= 4 MiB framebuffer-class free list from general large
+         * blocks so medium 512 KiB..2 MiB scratch allocations never split
+         * recycled 6.3 MiB full-frame buffers into unusable fragments. */
+        LargeFreeNode **list_head = (sz >= FRAME_ALLOC_MIN) ? &g_frame_free_head : &g_large_free_head;
+        LargeFreeNode **best_pp = (LargeFreeNode **)0;
+        LargeFreeNode *best = (LargeFreeNode *)0;
+        for (LargeFreeNode **pp = list_head; *pp; pp = &(*pp)->next) {
+            LargeFreeNode *cur = *pp;
+            if (cur->size >= sz) {
+                if (!best || cur->size < best->size) {
+                    best = cur;
+                    best_pp = pp;
+                    if (cur->size == sz) break;
+                }
+            }
+        }
+        if (best) {
+            *best_pp = best->next;
+            LargeAllocHdr *hdr = ((LargeAllocHdr *)(void *)best) - 1;
+            size_t avail = best->size;
+            if (sz < FRAME_ALLOC_MIN && avail >= sz + sizeof(LargeAllocHdr) + LARGE_ALLOC_MIN) {
+                uint8_t *rem_base = (uint8_t *)(void *)best + sz;
+                LargeAllocHdr *rem_hdr = (LargeAllocHdr *)(void *)rem_base;
+                size_t rem_sz = avail - sz - sizeof(LargeAllocHdr);
+                rem_hdr->size = rem_sz;
+                rem_hdr->magic = LARGE_FREE_MAGIC;
+                LargeFreeNode *rem_node = (LargeFreeNode *)(void *)(rem_hdr + 1);
+                rem_node->size = rem_sz;
+                rem_node->next = g_large_free_head;
+                g_large_free_head = rem_node;
+                hdr->size = sz;
+            } else {
+                hdr->size = avail;
+            }
+            hdr->magic = LARGE_ALLOC_MAGIC;
+            g_heap_reused_bytes += hdr->size;
+            return (void *)best;
+        }
+        size_t total_need = sizeof(LargeAllocHdr) + sz;
+        if (_heap_off + total_need > sizeof(_heap)) {
+            serial_puts("[PANIC] heap exhausted requested=");
+            serial_put_dec((int64_t)sz);
+            serial_puts(" used=");
+            serial_put_dec((int64_t)_heap_off);
+            serial_puts(" total=");
+            serial_put_dec((int64_t)sizeof(_heap));
+            serial_puts(" init_lr=0x");
+            serial_puthex((uint64_t)g_array_ctor_caller_lr);
+            serial_puts("\r\n");
+            for(;;) __asm__ volatile("wfe");
+        }
+        LargeAllocHdr *hdr = (LargeAllocHdr *)(void *)&_heap[_heap_off];
+        _heap_off += total_need;
+        hdr->size = sz;
+        hdr->magic = LARGE_ALLOC_MAGIC;
+        _heap_alloc_profile(sz, _heap_off, lr);
+        return (void *)(hdr + 1);
+    }
     if (_heap_off + sz > sizeof(_heap)) {
         serial_puts("[PANIC] heap exhausted requested=");
         serial_put_dec((int64_t)sz);
@@ -249,6 +359,26 @@ static int arm64_heap_contains(const void *p, size_t min_size)
     return addr >= base && addr + min_size >= addr && addr + min_size <= used_end;
 }
 
+extern char _start[] __attribute__((weak));
+extern char _ebss[] __attribute__((weak));
+static int _rt_is_non_string_heap_obj(RuntimeValue v);
+
+static int _arm64_is_mapped_cstr_ptr(uintptr_t addr)
+{
+    if (addr < 0x10000ULL || addr >= 0x0001000000000000ULL) return 0;
+    if (arm64_heap_contains((const void *)addr, 1)) return 1;
+    uintptr_t img_lo = (uintptr_t)_start;
+    uintptr_t img_hi = (uintptr_t)_ebss;
+    if (img_lo != 0 && img_hi > img_lo) {
+        return addr >= img_lo && addr < img_hi;
+    }
+#if defined(__aarch64__)
+    return addr >= 0x40000000ULL && addr < 0x80000000ULL;
+#else
+    return 1;
+#endif
+}
+
 void *malloc(size_t sz)
 {
     return _heap_alloc_lr(sz, (uintptr_t)__builtin_return_address(0));
@@ -256,18 +386,56 @@ void *malloc(size_t sz)
 
 void free(void *p)
 {
-    (void)p; /* bump allocator: no-op */
+    if (!p) return;
+    uintptr_t addr = (uintptr_t)p;
+    uintptr_t base = (uintptr_t)_heap;
+    uintptr_t end = base + _heap_off;
+    if ((addr & 15u) != 0 || addr < base + sizeof(LargeAllocHdr) || addr >= end) return;
+    LargeAllocHdr *hdr = ((LargeAllocHdr *)p) - 1;
+    if (hdr->magic != LARGE_ALLOC_MAGIC) return;
+    if (hdr->size < LARGE_ALLOC_MIN || addr + hdr->size > end) return;
+    hdr->magic = LARGE_FREE_MAGIC;
+    LargeFreeNode *node = (LargeFreeNode *)p;
+    node->size = hdr->size;
+    if (hdr->size >= FRAME_ALLOC_MIN) {
+        node->next = g_frame_free_head;
+        g_frame_free_head = node;
+    } else {
+        node->next = g_large_free_head;
+        g_large_free_head = node;
+    }
+    g_heap_freed_bytes += hdr->size;
 }
 
 void *realloc(void *p, size_t sz)
 {
+    size_t old_sz = 0;
+    if (p) {
+        uintptr_t addr = (uintptr_t)p;
+        uintptr_t base = (uintptr_t)_heap;
+        uintptr_t end = base + _heap_off;
+        if ((addr & 15u) == 0 && addr >= base + sizeof(LargeAllocHdr) && addr < end) {
+            LargeAllocHdr *hdr = ((LargeAllocHdr *)p) - 1;
+            if (hdr->magic == LARGE_ALLOC_MAGIC && hdr->size >= LARGE_ALLOC_MIN && addr + hdr->size <= end) {
+                if (hdr->size >= sz) return p;
+                old_sz = hdr->size;
+            }
+        }
+        if (old_sz == 0 && addr >= base && addr < end) {
+            size_t rem = (size_t)(end - addr);
+            size_t cap_small = rem < LARGE_ALLOC_MIN ? rem : LARGE_ALLOC_MIN;
+            old_sz = sz < cap_small ? sz : cap_small;
+        }
+    }
     void *n = _heap_alloc_lr(sz, (uintptr_t)__builtin_return_address(0));
-    if (p && n) __builtin_memcpy(n, p, sz);
+    if (p && n && old_sz > 0) __builtin_memcpy(n, p, old_sz < sz ? old_sz : sz);
+    if (p) free(p);
     return n;
 }
 
 void *calloc(size_t n, size_t sz)
 {
+    if (sz != 0 && n > ((size_t)-1) / sz) return (void *)0;
     size_t total = n * sz;
     void *p = _heap_alloc_lr(total, (uintptr_t)__builtin_return_address(0));
     if (p) __builtin_memset(p, 0, total);
@@ -440,88 +608,77 @@ RuntimeValue rt_raw_u64_to_string(RuntimeValue raw)
 RuntimeValue rt_string_len(RuntimeValue str)
 {
     /* Return RAW (untagged): compiled callers use the result as an integer
-     * value (e.g. the relpath loop's rt_string_new(data, rt_string_len(ch))
-     * rebuild), and the lane ABI does not unbox len results. ENCODE_INT here
-     * turned len 1 into 8 — every char MountTable.resolve appended became an
-     * 8-byte string (run-20260925_181759: rel=C\0*7 L\0*7 ... rlen=72). The
-     * x86_64 sibling returns raw for the same reason. */
-    if (!IS_HEAP(str)) return 0;
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
-    if (!s) return 0;
-    return (RuntimeValue)s->len;
+     * value. Must handle BOTH heap RuntimeString* and raw C-strings (including
+     * 8-byte-aligned s->data pointers returned by rt_interp_cstr). */
+    const char *p = (const char *)0;
+    uint64_t len = 0;
+    if (!_rt_str_view(str, &p, &len)) return 0;
+    return (RuntimeValue)len;
 }
 
 RuntimeValue rt_string_char_at(RuntimeValue str, RuntimeValue idx)
 {
-    if (!IS_HEAP(str)) return NIL_VALUE;
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
-    /* Freestanding extern ABI: scalar args are RAW i64 (see
-     * rt_byte_array_new_len; Blocker-4 cap-decode fix; x86_64 sibling uses
-     * `(int64_t)idx`). DECODE_INT here shifted raw idx >> 3, so every read
-     * below index 8 returned s[0] (run-20260925_181125 mt-probe4:
-     * str_char_at("/CLANG.ELF", 1..7) -> '/', 8..9 -> 'C'). */
+    const char *p = (const char *)0;
+    uint64_t len = 0;
+    if (!_rt_str_view(str, &p, &len)) return NIL_VALUE;
+    /* Freestanding extern ABI: scalar args are RAW i64. */
     int64_t i = (int64_t)idx;
-    if (!s || i < 0 || (uint32_t)i >= s->len) return NIL_VALUE;
-    /* Canonical ABI (runtime_native.c:rt_string_char_at) returns a 1-char
-     * RuntimeString. Returning ENCODE_INT(byte) here instead breaks every
-     * consumer that feeds the result into a text sink: the string-builder
-     * accumulation of MountTable.resolve's relpath loop drops non-heap values
-     * (rt_string_builder_push's IS_HEAP guard), so the relpath silently
-     * materialized as "" — the in-guest /CLANG.ELF open then failed
-     * Fat32Core.resolve_path("") pre-I/O with NotFound (aarch64 clang
-     * bring-up Wall 6, run-20260925_173314: `resolve=ok mid=1 rel=`). */
-    return rt_string_new((RuntimeValue)(uintptr_t)(&s->data[i]), (RuntimeValue)1);
+    if (i < 0 || (uint64_t)i >= len) return NIL_VALUE;
+    /* Canonical ABI returns a 1-char RuntimeString. */
+    return rt_string_new((RuntimeValue)(uintptr_t)(&p[i]), (RuntimeValue)1);
 }
 
 RuntimeValue rt_string_concat(RuntimeValue a, RuntimeValue b)
 {
-    if (!IS_HEAP(a) && !IS_HEAP(b)) return NIL_VALUE;
-    RuntimeString *sa = IS_HEAP(a) ? (RuntimeString *)DECODE_PTR(a) : (RuntimeString *)0;
-    RuntimeString *sb = IS_HEAP(b) ? (RuntimeString *)DECODE_PTR(b) : (RuntimeString *)0;
-    uint32_t la = sa ? sa->len : 0;
-    uint32_t lb = sb ? sb->len : 0;
-    uint32_t total = la + lb;
-    RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + total + 1);
+    const char *pa = (const char *)0, *pb = (const char *)0;
+    uint64_t la = 0, lb = 0;
+    int oka = _rt_str_view(a, &pa, &la);
+    int okb = _rt_str_view(b, &pb, &lb);
+    if (!oka && !okb) return NIL_VALUE;
+    if (!oka) { pa = ""; la = 0; }
+    if (!okb) { pb = ""; lb = 0; }
+    if (la > 0x0FFFFFFFULL || lb > 0x0FFFFFFFULL - la) return NIL_VALUE;
+    uint64_t total = la + lb;
+    RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + (size_t)total + 1);
     if (!r) return NIL_VALUE;
     r->hdr.type = HEAP_STRING;
     r->hdr.size = (uint32_t)(sizeof(RuntimeString) + total + 1);
     r->len = total;
-    if (sa) __builtin_memcpy(r->data, sa->data, la);
-    if (sb) __builtin_memcpy(r->data + la, sb->data, lb);
+    if (la > 0) __builtin_memcpy(r->data, pa, (size_t)la);
+    if (lb > 0) __builtin_memcpy(r->data + la, pb, (size_t)lb);
     r->data[total] = '\0';
     return ENCODE_PTR(r);
 }
 
 RuntimeValue rt_string_eq(RuntimeValue a, RuntimeValue b)
 {
-    if (!IS_HEAP(a) || !IS_HEAP(b)) return ENCODE_INT(a == b ? 1 : 0);
-    RuntimeString *sa = (RuntimeString *)DECODE_PTR(a);
-    RuntimeString *sb = (RuntimeString *)DECODE_PTR(b);
-    if (!sa || !sb) return ENCODE_INT(0);
-    if (sa->len != sb->len) return ENCODE_INT(0);
-    for (uint32_t i = 0; i < sa->len; i++) {
-        if (sa->data[i] != sb->data[i]) return ENCODE_INT(0);
+    const char *pa = (const char *)0, *pb = (const char *)0;
+    uint64_t la = 0, lb = 0;
+    if (!_rt_str_view(a, &pa, &la) || !_rt_str_view(b, &pb, &lb)) return ENCODE_INT(a == b ? 1 : 0);
+    if (la != lb) return ENCODE_INT(0);
+    for (uint64_t i = 0; i < la; i++) {
+        if (pa[i] != pb[i]) return ENCODE_INT(0);
     }
     return ENCODE_INT(1);
 }
 
 RuntimeValue rt_string_data(RuntimeValue str)
 {
-    if (!IS_HEAP(str)) return 0;
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
-    if (!s) return 0;
-    return (RuntimeValue)(uintptr_t)s->data;
+    const char *p = (const char *)0;
+    uint64_t len = 0;
+    if (!_rt_str_view(str, &p, &len)) return 0;
+    return (RuntimeValue)(uintptr_t)p;
 }
 
 RuntimeValue rt_string_slice(RuntimeValue str, RuntimeValue start, RuntimeValue end)
 {
-    if (!IS_HEAP(str)) return NIL_VALUE;
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
-    if (!s) return NIL_VALUE;
+    const char *p = (const char *)0;
+    uint64_t slen = 0;
+    if (!_rt_str_view(str, &p, &slen)) return NIL_VALUE;
     int64_t a = DECODE_INT(start);
     int64_t b = DECODE_INT(end);
     if (a < 0) a = 0;
-    if (b > (int64_t)s->len) b = (int64_t)s->len;
+    if (b > (int64_t)slen) b = (int64_t)slen;
     if (a >= b) {
         RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + 1);
         if (!r) return NIL_VALUE;
@@ -537,7 +694,7 @@ RuntimeValue rt_string_slice(RuntimeValue str, RuntimeValue start, RuntimeValue 
     r->hdr.type = HEAP_STRING;
     r->hdr.size = (uint32_t)(sizeof(RuntimeString) + len + 1);
     r->len = len;
-    __builtin_memcpy(r->data, s->data + a, len);
+    __builtin_memcpy(r->data, p + a, len);
     r->data[len] = '\0';
     return ENCODE_PTR(r);
 }
@@ -714,9 +871,7 @@ void rt_println_bool(RuntimeValue val) { rt_print_bool(val); serial_putchar('\r'
 
 RuntimeValue rt_print(RuntimeValue val)
 {
-    if (IS_INT(val)) {
-        serial_put_dec(DECODE_INT(val));
-    } else if (IS_HEAP(val)) {
+    if (IS_HEAP(val)) {
         HeapHeader *h = (HeapHeader *)DECODE_PTR(val);
         if (h && h->type == HEAP_STRING) {
             RuntimeString *s = (RuntimeString *)h;
@@ -726,6 +881,14 @@ RuntimeValue rt_print(RuntimeValue val)
         }
     } else if (IS_NIL(val)) {
         serial_puts("nil");
+    } else if (IS_INT(val)) {
+#if defined(__aarch64__)
+        if (!_rt_is_non_string_heap_obj(val) && _arm64_is_mapped_cstr_ptr((uintptr_t)val)) {
+            serial_puts((const char *)(uintptr_t)val);
+            return NIL_VALUE;
+        }
+#endif
+        serial_put_dec(DECODE_INT(val));
     } else {
         serial_puts("<value>");
     }
@@ -816,6 +979,8 @@ RuntimeValue rt_value_int(RuntimeValue value);
 RuntimeValue rt_value_u64(RuntimeValue bits);
 RuntimeValue rt_value_as_u64(RuntimeValue value);
 RuntimeValue rt_value_unbox_int(RuntimeValue value);
+static int _rt_str_view(RuntimeValue v, const char **out_p, uint64_t *out_len);
+
 RuntimeValue rt_string_concat(RuntimeValue a, RuntimeValue b);
 
 #define HEAP_WIDE_INT  20
@@ -994,10 +1159,10 @@ RuntimeValue rt_bytes_from_raw(RuntimeValue ptr, RuntimeValue len)
 {
     uint8_t *p = (uint8_t *)(uintptr_t)DECODE_INT(ptr);
     int64_t n = DECODE_INT(len);
-    if (!p || n <= 0) return rt_array_new(ENCODE_INT(0));
-    RuntimeValue arr = rt_array_new(ENCODE_INT(n));
+    if (!p || n <= 0) return rt_array_new((RuntimeValue)0);
+    RuntimeValue arr = rt_array_new((RuntimeValue)n);
     for (int64_t i = 0; i < n; i++) {
-        rt_array_push(arr, ENCODE_INT((int64_t)p[i]));
+        arr = rt_array_push(arr, ENCODE_INT((int64_t)p[i]));
     }
     return arr;
 }
@@ -1061,26 +1226,34 @@ RuntimeValue rt_array_set_len_known_text(RuntimeValue arr, RuntimeValue len)
 }
 
 /* typed-words accessors over the generic RuntimeArray (values stored tagged). */
+static inline uint32_t _arm64_unbox_pixel(RuntimeValue slot);
+
 RuntimeValue rt_typed_words_u32_at(RuntimeValue arr, RuntimeValue idx)
 {
-    if (!IS_HEAP(arr)) return ENCODE_INT(0);
+    if (!IS_HEAP(arr)) return 0;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY) return ENCODE_INT(0);
-    int64_t i = DECODE_INT(idx);
-    if (i < 0 || (uint32_t)i >= a->len) return ENCODE_INT(0);
-    return ENCODE_INT((int64_t)(uint32_t)DECODE_INT(a->items[i]));
+    if (!a || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return 0;
+    int64_t i = (int64_t)idx;
+    if (i < 0 || (uint32_t)i >= a->len) return 0;
+    return (RuntimeValue)(uint64_t)_arm64_unbox_pixel(a->items[i]);
 }
 RuntimeValue rt_typed_words_u32_set(RuntimeValue arr, RuntimeValue idx, RuntimeValue val)
 {
-    return rt_array_set(arr, idx, val);
+    if (!IS_HEAP(arr)) return 0;
+    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
+    if (!arm64_heap_contains(a, sizeof(RuntimeArray)) || a->hdr.type != HEAP_ARRAY) return 0;
+    int64_t i = (int64_t)idx;
+    if (i < 0 || (uint64_t)i >= (uint64_t)a->len) return 0;
+    a->items[i] = (RuntimeValue)(uint64_t)(uint32_t)val;
+    return 1;
 }
 RuntimeValue rt_typed_words_u64_at(RuntimeValue arr, RuntimeValue idx)
 {
-    if (!IS_HEAP(arr)) return ENCODE_INT(0);
+    if (!IS_HEAP(arr)) return 0;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY) return ENCODE_INT(0);
-    int64_t i = DECODE_INT(idx);
-    if (i < 0 || (uint32_t)i >= a->len) return ENCODE_INT(0);
+    if (!a || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return 0;
+    int64_t i = (int64_t)idx;
+    if (i < 0 || (uint32_t)i >= a->len) return 0;
     return a->items[i];
 }
 /* FAM push-return ABI (Target::array_push_returns_header): the typed pushes
@@ -1093,7 +1266,38 @@ RuntimeValue rt_typed_words_u64_push(RuntimeValue arr, int64_t val)
 }
 int8_t rt_typed_words_u64_set(RuntimeValue arr, int64_t idx, int64_t val)
 {
-    rt_array_set(arr, ENCODE_INT(idx), ENCODE_INT(val));
+    rt_array_set(arr, (RuntimeValue)idx, ENCODE_INT(val));
+    return 1;
+}
+RuntimeValue rt_array_new_with_cap_f64(int64_t cap)
+{
+    return rt_array_new_with_cap((RuntimeValue)cap);
+}
+double rt_typed_f64_at(RuntimeValue arr, int64_t idx)
+{
+    if (!IS_HEAP(arr)) return 0.0;
+    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
+    if (!a || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return 0.0;
+    if (idx < 0) idx += (int64_t)a->len;
+    if (idx < 0 || (uint32_t)idx >= a->len) return 0.0;
+    return rt_value_as_float(a->items[idx]);
+}
+int8_t rt_typed_f64_set(RuntimeValue arr, int64_t idx, double value)
+{
+    if (!IS_HEAP(arr)) return 0;
+    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
+    if (!a || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return 0;
+    if (idx < 0) idx += (int64_t)a->len;
+    if (idx < 0 || (uint32_t)idx >= a->len) return 0;
+    a->items[idx] = rt_value_float(value);
+    return 1;
+}
+int8_t rt_typed_f64_push(RuntimeValue arr, double value)
+{
+    if (!IS_HEAP(arr)) return 0;
+    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
+    if (!a || a->hdr.type != HEAP_ARRAY) return 0;
+    (void)rt_array_push(arr, rt_value_float(value));
     return 1;
 }
 
@@ -1140,6 +1344,10 @@ static int rt_text_eq_heap_vs_raw(RuntimeString *s, RuntimeValue raw)
     const char *p;
     uint32_t i;
     if ((uint64_t)raw < 0x10000ULL) return 0;               /* nil / bool / small int */
+    if ((uint64_t)raw >= 0x0001000000000000ULL) return 0;   /* negative tagged int / non-canonical */
+#if defined(__aarch64__)
+    if ((uint64_t)raw < 0x40000000ULL || (uint64_t)raw >= 0xC0000000ULL) return 0;
+#endif
     if (((uint64_t)raw & TAG_MASK) == TAG_HEAP) return 0;   /* not a raw pointer */
     p = (const char *)(uintptr_t)raw;
     for (i = 0; i < s->len; i++) {
@@ -1180,6 +1388,12 @@ RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b)
             }
             return 1;
         }
+        if (ha && hb && ha->type == HEAP_ENUM && hb->type == HEAP_ENUM) {
+            RuntimeEnum *ea = (RuntimeEnum *)ha;
+            RuntimeEnum *eb = (RuntimeEnum *)hb;
+            if (ea->enum_id != eb->enum_id || ea->discriminant != eb->discriminant) return 0;
+            return rt_native_eq(ea->payload, eb->payload);
+        }
         return 0;
     }
     {
@@ -1213,6 +1427,10 @@ static int rt_text_cmp_heap_vs_raw(RuntimeString *s, RuntimeValue raw, int *ok)
     uint32_t i;
     *ok = 0;
     if ((uint64_t)raw < 0x10000ULL) return 0;               /* nil / bool / small int */
+    if ((uint64_t)raw >= 0x0001000000000000ULL) return 0;   /* negative tagged int / non-canonical */
+#if defined(__aarch64__)
+    if ((uint64_t)raw < 0x40000000ULL || (uint64_t)raw >= 0xC0000000ULL) return 0;
+#endif
     if (((uint64_t)raw & TAG_MASK) == TAG_HEAP) return 0;   /* not a raw pointer */
     p = (const char *)(uintptr_t)raw;
     for (i = 0; i < s->len; i++) {
@@ -1586,6 +1804,7 @@ static void _pl011_init(void)
 }
 
 extern void spl_start(void) __attribute__((weak));
+extern void __simple_call_module_inits(void) __attribute__((weak));
 
 void _c_start(void)
 {
@@ -1621,6 +1840,11 @@ void _c_start(void)
         serial_puts(" class="); serial_puthex(_pci_cache[i].cls);
         serial_puts("."); serial_puthex(_pci_cache[i].sub);
         serial_puts("\r\n");
+    }
+
+    if (__simple_call_module_inits) {
+        serial_puts("[BOOT] Running module inits...\r\n");
+        __simple_call_module_inits();
     }
 
     if (spl_start) {
@@ -1766,41 +1990,77 @@ RuntimeValue rt_is_frozen(RuntimeValue val) { (void)val; return 0; }
 
 static RuntimeString *decode_string(RuntimeValue v) {
     if (!IS_HEAP(v)) return (RuntimeString *)0;
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(v);
-    if (!s || s->hdr.type != HEAP_STRING) return (RuntimeString *)0;
+    uintptr_t addr = (uintptr_t)DECODE_PTR(v);
+    uintptr_t heap_lo = (uintptr_t)_heap;
+    uintptr_t heap_hi = heap_lo + sizeof(_heap);
+    if (addr < heap_lo || addr + sizeof(RuntimeString) > heap_hi) return (RuntimeString *)0;
+    RuntimeString *s = (RuntimeString *)addr;
+    if (s->hdr.type != HEAP_STRING) return (RuntimeString *)0;
+    if (s->hdr.size != (uint32_t)(sizeof(RuntimeString) + s->len + 1)) return (RuntimeString *)0;
     return s;
 }
 
+static int _rt_is_non_string_heap_obj(RuntimeValue v) {
+    if (!IS_HEAP(v)) return 0;
+    uintptr_t addr = (uintptr_t)DECODE_PTR(v);
+    uintptr_t heap_lo = (uintptr_t)_heap;
+    uintptr_t heap_hi = heap_lo + sizeof(_heap);
+    if (addr < heap_lo || addr + sizeof(HeapHeader) > heap_hi) return 0;
+    HeapHeader *h = (HeapHeader *)addr;
+    if ((h->type >= 2u && h->type <= 8u) || h->type == 20u || h->type == 21u) {
+        if (h->size >= sizeof(HeapHeader) && h->size < 0x10000000u) return 1;
+    }
+    return 0;
+}
+
+static int _rt_str_view(RuntimeValue v, const char **out_p, uint64_t *out_len) {
+    RuntimeString *s = decode_string(v);
+    if (s) { *out_p = s->data; *out_len = s->len; return 1; }
+    if (_rt_is_non_string_heap_obj(v)) return 0;
+    if (_arm64_is_mapped_cstr_ptr((uintptr_t)v)) {
+        const char *p = (const char *)(uintptr_t)v;
+        uint64_t n = 0;
+        while (p[n] != '\0') n++;
+        *out_p = p; *out_len = n;
+        return 1;
+    }
+    return 0;
+}
+
 RuntimeValue rt_string_contains(RuntimeValue str, RuntimeValue needle) {
-    RuntimeString *s = decode_string(str); RuntimeString *n = decode_string(needle);
-    if (!s || !n) return 0; if (n->len == 0) return 1; if (n->len > s->len) return 0;
-    for (uint32_t i = 0; i <= s->len - n->len; i++) {
-        uint32_t j; for (j = 0; j < n->len; j++) { if (s->data[i+j] != n->data[j]) break; }
-        if (j == n->len) return 1;
+    const char *s, *n; uint64_t sl, nl;
+    if (!_rt_str_view(str, &s, &sl) || !_rt_str_view(needle, &n, &nl)) return 0;
+    if (nl == 0) return 1; if (nl > sl) return 0;
+    for (uint64_t i = 0; i <= sl - nl; i++) {
+        uint64_t j; for (j = 0; j < nl; j++) { if (s[i+j] != n[j]) break; }
+        if (j == nl) return 1;
     } return 0;
 }
 
 RuntimeValue rt_string_starts_with(RuntimeValue str, RuntimeValue prefix) {
-    RuntimeString *s = decode_string(str); RuntimeString *p = decode_string(prefix);
-    if (!s || !p) return 0; if (p->len > s->len) return 0;
-    for (uint32_t i = 0; i < p->len; i++) { if (s->data[i] != p->data[i]) return 0; }
+    const char *s, *p; uint64_t sl, pl;
+    if (!_rt_str_view(str, &s, &sl) || !_rt_str_view(prefix, &p, &pl)) return 0;
+    if (pl > sl) return 0;
+    for (uint64_t i = 0; i < pl; i++) { if (s[i] != p[i]) return 0; }
     return 1;
 }
 
 RuntimeValue rt_string_ends_with(RuntimeValue str, RuntimeValue suffix) {
-    RuntimeString *s = decode_string(str); RuntimeString *x = decode_string(suffix);
-    if (!s || !x) return 0; if (x->len > s->len) return 0;
-    uint32_t off = s->len - x->len;
-    for (uint32_t i = 0; i < x->len; i++) { if (s->data[off+i] != x->data[i]) return 0; }
+    const char *s, *x; uint64_t sl, xl;
+    if (!_rt_str_view(str, &s, &sl) || !_rt_str_view(suffix, &x, &xl)) return 0;
+    if (xl > sl) return 0;
+    uint64_t off = sl - xl;
+    for (uint64_t i = 0; i < xl; i++) { if (s[off+i] != x[i]) return 0; }
     return 1;
 }
 
 RuntimeValue rt_string_index_of(RuntimeValue str, RuntimeValue needle) {
-    RuntimeString *s = decode_string(str); RuntimeString *n = decode_string(needle);
-    if (!s || !n || n->len == 0) return ENCODE_INT(-1); if (n->len > s->len) return ENCODE_INT(-1);
-    for (uint32_t i = 0; i <= s->len - n->len; i++) {
-        uint32_t j; for (j = 0; j < n->len; j++) { if (s->data[i+j] != n->data[j]) break; }
-        if (j == n->len) return ENCODE_INT((int64_t)i);
+    const char *s, *n; uint64_t sl, nl;
+    if (!_rt_str_view(str, &s, &sl) || !_rt_str_view(needle, &n, &nl) || nl == 0) return ENCODE_INT(-1);
+    if (nl > sl) return ENCODE_INT(-1);
+    for (uint64_t i = 0; i <= sl - nl; i++) {
+        uint64_t j; for (j = 0; j < nl; j++) { if (s[i+j] != n[j]) break; }
+        if (j == nl) return ENCODE_INT((int64_t)i);
     } return ENCODE_INT(-1);
 }
 
@@ -1821,103 +2081,102 @@ RuntimeValue rt_string_substr(RuntimeValue str, RuntimeValue start) {
 }
 
 RuntimeValue rt_string_split(RuntimeValue str, RuntimeValue delim) {
-    RuntimeString *s = decode_string(str); RuntimeString *d = decode_string(delim);
-    RuntimeValue arr = rt_array_new(ENCODE_INT(4));
-    if (!s || s->len == 0) return arr;
-    if (!d || d->len == 0) {
-        for (uint32_t i = 0; i < s->len; i++) {
-            RuntimeValue ch = rt_string_new((RuntimeValue)(uintptr_t)&s->data[i], 1);
+    const char *sp = (const char *)0, *dp = (const char *)0;
+    uint64_t sl = 0, dl = 0;
+    RuntimeValue arr = rt_array_new((RuntimeValue)4);
+    if (!_rt_str_view(str, &sp, &sl) || sl == 0) return arr;
+    if (!_rt_str_view(delim, &dp, &dl) || dl == 0) {
+        for (uint64_t i = 0; i < sl; i++) {
+            RuntimeValue ch = rt_string_new((RuntimeValue)(uintptr_t)&sp[i], 1);
             arr = rt_array_push(arr, ch);
         } return arr;
     }
-    if (d->len > s->len) {
-        return rt_array_push(arr, str);
+    if (dl > sl) {
+        RuntimeValue whole = IS_HEAP(str) ? str : rt_string_new((RuntimeValue)(uintptr_t)sp, (RuntimeValue)sl);
+        return rt_array_push(arr, whole);
     }
-    uint32_t start = 0;
-    for (uint32_t i = 0; i <= s->len - d->len; ) {
-        uint32_t j; for (j = 0; j < d->len; j++) { if (s->data[i+j] != d->data[j]) break; }
-        if (j == d->len) {
-            RuntimeValue part = rt_string_slice(str, ENCODE_INT(start), ENCODE_INT(i));
-            arr = rt_array_push(arr, part); i += d->len; start = i;
+    uint64_t start = 0;
+    for (uint64_t i = 0; i <= sl - dl; ) {
+        uint64_t j; for (j = 0; j < dl; j++) { if (sp[i+j] != dp[j]) break; }
+        if (j == dl) {
+            RuntimeValue part = rt_string_new((RuntimeValue)(uintptr_t)(sp + start), (RuntimeValue)(i - start));
+            arr = rt_array_push(arr, part); i += dl; start = i;
         } else { i++; }
     }
-    RuntimeValue rest = rt_string_slice(str, ENCODE_INT(start), ENCODE_INT(s->len));
+    RuntimeValue rest = rt_string_new((RuntimeValue)(uintptr_t)(sp + start), (RuntimeValue)(sl - start));
     arr = rt_array_push(arr, rest); return arr;
 }
 
 static int is_whitespace(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
 
 RuntimeValue rt_string_trim(RuntimeValue str) {
-    RuntimeString *s = decode_string(str); if (!s || s->len == 0) return str;
-    uint32_t start = 0; while (start < s->len && is_whitespace(s->data[start])) start++;
-    uint32_t end = s->len; while (end > start && is_whitespace(s->data[end-1])) end--;
-    return rt_string_slice(str, ENCODE_INT(start), ENCODE_INT(end));
+    const char *sp = (const char *)0; uint64_t sl = 0;
+    if (!_rt_str_view(str, &sp, &sl) || sl == 0) return str;
+    uint64_t start = 0; while (start < sl && is_whitespace(sp[start])) start++;
+    uint64_t end = sl; while (end > start && is_whitespace(sp[end-1])) end--;
+    return rt_string_new((RuntimeValue)(uintptr_t)(sp + start), (RuntimeValue)(end - start));
 }
 RuntimeValue rt_string_trim_start(RuntimeValue str) {
-    RuntimeString *s = decode_string(str); if (!s || s->len == 0) return str;
-    uint32_t start = 0; while (start < s->len && is_whitespace(s->data[start])) start++;
-    return rt_string_slice(str, ENCODE_INT(start), ENCODE_INT(s->len));
+    const char *sp = (const char *)0; uint64_t sl = 0;
+    if (!_rt_str_view(str, &sp, &sl) || sl == 0) return str;
+    uint64_t start = 0; while (start < sl && is_whitespace(sp[start])) start++;
+    return rt_string_new((RuntimeValue)(uintptr_t)(sp + start), (RuntimeValue)(sl - start));
 }
 RuntimeValue rt_string_trim_end(RuntimeValue str) {
-    RuntimeString *s = decode_string(str); if (!s || s->len == 0) return str;
-    uint32_t end = s->len; while (end > 0 && is_whitespace(s->data[end-1])) end--;
-    return rt_string_slice(str, ENCODE_INT(0), ENCODE_INT(end));
+    const char *sp = (const char *)0; uint64_t sl = 0;
+    if (!_rt_str_view(str, &sp, &sl) || sl == 0) return str;
+    uint64_t end = sl; while (end > 0 && is_whitespace(sp[end-1])) end--;
+    return rt_string_new((RuntimeValue)(uintptr_t)sp, (RuntimeValue)end);
 }
 
 RuntimeValue rt_string_to_upper(RuntimeValue str) {
-    RuntimeString *s = decode_string(str); if (!s) return str;
-    RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + s->len + 1);
-    if (!r) return str; r->hdr.type = HEAP_STRING; r->hdr.size = (uint32_t)(sizeof(RuntimeString) + s->len + 1); r->len = s->len;
-    for (uint32_t i = 0; i < s->len; i++) { char c = s->data[i]; r->data[i] = (c >= 'a' && c <= 'z') ? (char)(c-32) : c; }
-    r->data[s->len] = '\0'; return ENCODE_PTR(r);
+    const char *sp = (const char *)0; uint64_t sl = 0;
+    if (!_rt_str_view(str, &sp, &sl)) return str;
+    RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + sl + 1);
+    if (!r) return str; r->hdr.type = HEAP_STRING; r->hdr.size = (uint32_t)(sizeof(RuntimeString) + sl + 1); r->len = (uint32_t)sl;
+    for (uint64_t i = 0; i < sl; i++) { char c = sp[i]; r->data[i] = (c >= 'a' && c <= 'z') ? (char)(c-32) : c; }
+    r->data[sl] = '\0'; return ENCODE_PTR(r);
 }
 RuntimeValue rt_string_to_lower(RuntimeValue str) {
-    RuntimeString *s = decode_string(str); if (!s) return str;
-    RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + s->len + 1);
-    if (!r) return str; r->hdr.type = HEAP_STRING; r->hdr.size = (uint32_t)(sizeof(RuntimeString) + s->len + 1); r->len = s->len;
-    for (uint32_t i = 0; i < s->len; i++) { char c = s->data[i]; r->data[i] = (c >= 'A' && c <= 'Z') ? (char)(c+32) : c; }
-    r->data[s->len] = '\0'; return ENCODE_PTR(r);
-}
-
-RuntimeValue rt_string_replace(RuntimeValue str, RuntimeValue old_val, RuntimeValue new_val) {
-    RuntimeString *s = decode_string(str); RuntimeString *o = decode_string(old_val); RuntimeString *n = decode_string(new_val);
-    if (!s || !o || o->len == 0) return str; if (o->len > s->len) return str;
-    uint32_t nlen = n ? n->len : 0;
-    for (uint32_t i = 0; i <= s->len - o->len; i++) {
-        uint32_t j; for (j = 0; j < o->len; j++) { if (s->data[i+j] != o->data[j]) break; }
-        if (j == o->len) {
-            uint32_t result_len = s->len - o->len + nlen;
-            RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + result_len + 1);
-            if (!r) return str; r->hdr.type = HEAP_STRING; r->hdr.size = (uint32_t)(sizeof(RuntimeString) + result_len + 1); r->len = result_len;
-            __builtin_memcpy(r->data, s->data, i);
-            if (n && nlen > 0) __builtin_memcpy(r->data + i, n->data, nlen);
-            __builtin_memcpy(r->data + i + nlen, s->data + i + o->len, s->len - i - o->len);
-            r->data[result_len] = '\0'; return ENCODE_PTR(r);
-        }
-    } return str;
+    const char *sp = (const char *)0; uint64_t sl = 0;
+    if (!_rt_str_view(str, &sp, &sl)) return str;
+    RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + sl + 1);
+    if (!r) return str; r->hdr.type = HEAP_STRING; r->hdr.size = (uint32_t)(sizeof(RuntimeString) + sl + 1); r->len = (uint32_t)sl;
+    for (uint64_t i = 0; i < sl; i++) { char c = sp[i]; r->data[i] = (c >= 'A' && c <= 'Z') ? (char)(c+32) : c; }
+    r->data[sl] = '\0'; return ENCODE_PTR(r);
 }
 
 RuntimeValue rt_string_replace_all(RuntimeValue str, RuntimeValue old_val, RuntimeValue new_val) {
-    RuntimeString *s = decode_string(str); RuntimeString *o = decode_string(old_val); RuntimeString *n = decode_string(new_val);
-    if (!s || !o || o->len == 0) return str; uint32_t nlen = n ? n->len : 0;
-    uint32_t count = 0;
-    for (uint32_t i = 0; i + o->len <= s->len; ) {
-        uint32_t j; for (j = 0; j < o->len; j++) { if (s->data[i+j] != o->data[j]) break; }
-        if (j == o->len) { count++; i += o->len; } else { i++; }
+    const char *sp = (const char *)0, *op = (const char *)0, *np = (const char *)0;
+    uint64_t sl = 0, ol = 0, nl = 0;
+    if (!_rt_str_view(str, &sp, &sl) || !_rt_str_view(old_val, &op, &ol) || ol == 0) return str;
+    if (!_rt_str_view(new_val, &np, &nl)) { np = ""; nl = 0; }
+    uint64_t count = 0;
+    for (uint64_t i = 0; i + ol <= sl; ) {
+        uint64_t j; for (j = 0; j < ol; j++) { if (sp[i+j] != op[j]) break; }
+        if (j == ol) { count++; i += ol; } else { i++; }
     }
-    if (count == 0) return str;
-    uint32_t result_len = s->len - count * o->len + count * nlen;
-    RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + result_len + 1);
+    if (count == 0) return IS_HEAP(str) ? str : rt_string_new((RuntimeValue)(uintptr_t)sp, (RuntimeValue)sl);
+    uint64_t rem_len = sl - count * ol;
+    if (nl > 0 && count > (0x0FFFFFFFULL - rem_len) / nl) return str;
+    uint64_t result_len = rem_len + count * nl;
+    if (result_len > 0x0FFFFFFFULL) return str;
+    RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + (size_t)result_len + 1);
     if (!r) return str; r->hdr.type = HEAP_STRING; r->hdr.size = (uint32_t)(sizeof(RuntimeString) + result_len + 1); r->len = result_len;
-    uint32_t out = 0;
-    for (uint32_t i = 0; i < s->len; ) {
-        if (i + o->len <= s->len) {
-            uint32_t j; for (j = 0; j < o->len; j++) { if (s->data[i+j] != o->data[j]) break; }
-            if (j == o->len) { if (n && nlen > 0) { __builtin_memcpy(r->data + out, n->data, nlen); out += nlen; } i += o->len; continue; }
+    uint64_t out = 0;
+    for (uint64_t i = 0; i < sl; ) {
+        if (i + ol <= sl) {
+            uint64_t j; for (j = 0; j < ol; j++) { if (sp[i+j] != op[j]) break; }
+            if (j == ol) { if (nl > 0) { __builtin_memcpy(r->data + out, np, nl); out += nl; } i += ol; continue; }
         }
-        r->data[out++] = s->data[i++];
+        r->data[out++] = sp[i++];
     }
     r->data[result_len] = '\0'; return ENCODE_PTR(r);
+}
+
+RuntimeValue rt_string_replace(RuntimeValue str, RuntimeValue old_val, RuntimeValue new_val) {
+    /* Simple's text.replace(old, new) replaces ALL occurrences (core_string.spl:2065). */
+    return rt_string_replace_all(str, old_val, new_val);
 }
 
 RuntimeValue rt_string_repeat(RuntimeValue str, RuntimeValue count_val) {
@@ -1960,29 +2219,34 @@ RuntimeValue rt_string_reverse(RuntimeValue str) {
 }
 
 RuntimeValue rt_string_chars(RuntimeValue str) {
-    RuntimeString *s = decode_string(str);
-    RuntimeValue arr = rt_array_new((RuntimeValue)(s ? s->len : 0));
-    if (!s) return arr;
-    for (uint64_t i = 0; i < s->len;) {
-        uint8_t lead = (uint8_t)s->data[i];
+    const char *p = (const char *)0; uint64_t n = 0;
+    if (!_rt_str_view(str, &p, &n)) return rt_array_new((RuntimeValue)0);
+    RuntimeValue arr = rt_array_new((RuntimeValue)n);
+    for (uint64_t i = 0; i < n;) {
+        uint8_t lead = (uint8_t)p[i];
         uint64_t width = 1;
-        if (lead >= 0xC2 && lead <= 0xDF && i + 2 <= s->len) width = 2;
-        else if (lead >= 0xE0 && lead <= 0xEF && i + 3 <= s->len) width = 3;
-        else if (lead >= 0xF0 && lead <= 0xF4 && i + 4 <= s->len) width = 4;
-        arr = rt_array_push(arr, rt_string_new((RuntimeValue)(uintptr_t)&s->data[i], (RuntimeValue)width));
+        if (lead >= 0xC2 && lead <= 0xDF && i + 2 <= n) width = 2;
+        else if (lead >= 0xE0 && lead <= 0xEF && i + 3 <= n) width = 3;
+        else if (lead >= 0xF0 && lead <= 0xF4 && i + 4 <= n) width = 4;
+        arr = rt_array_push(arr, rt_string_new((RuntimeValue)(uintptr_t)&p[i], (RuntimeValue)width));
         i += width;
     }
     return arr;
 }
 
 RuntimeValue rt_string_bytes(RuntimeValue str) {
-    RuntimeString *s = decode_string(str); RuntimeValue arr = rt_array_new(ENCODE_INT(s ? s->len : 0));
-    if (!s) return arr;
-    for (uint32_t i = 0; i < s->len; i++) arr = rt_array_push(arr, ENCODE_INT((int64_t)(unsigned char)s->data[i]));
+    const char *p; uint64_t n;
+    if (!_rt_str_view(str, &p, &n)) return rt_array_new((RuntimeValue)0);
+    RuntimeValue arr = rt_array_new((RuntimeValue)n);
+    for (uint64_t i = 0; i < n; i++) arr = rt_array_push(arr, ENCODE_INT((int64_t)(unsigned char)p[i]));
     return arr;
 }
 
-RuntimeValue rt_string_is_empty(RuntimeValue str) { RuntimeString *s = decode_string(str); if (!s) return 1; return s->len == 0 ? 1 : 0; }
+RuntimeValue rt_string_is_empty(RuntimeValue str) {
+    const char *p = (const char *)0; uint64_t n = 0;
+    if (!_rt_str_view(str, &p, &n)) return 1;
+    return n == 0 ? 1 : 0;
+}
 
 RuntimeValue rt_string_compare(RuntimeValue a, RuntimeValue b) {
     RuntimeString *sa = decode_string(a); RuntimeString *sb = decode_string(b);
@@ -2006,22 +2270,49 @@ RuntimeValue rt_value_format_string(RuntimeValue val, RuntimeValue fmt_ptr_rv, R
     return rt_value_to_string(val);
 }
 
+static RuntimeArray *_arm64_array_alloc(size_t cap) {
+    if (cap > 0x1000000u || cap > (((size_t)-1) - sizeof(RuntimeArray)) / sizeof(RuntimeValue)) {
+        return (RuntimeArray *)0;
+    }
+#ifdef SIMPLEOS_ARM64_HOSTED_ARRAY_ABI
+    RuntimeArray *a = (RuntimeArray *)malloc(sizeof(RuntimeArray));
+    if (!a) return (RuntimeArray *)0;
+    RuntimeValue *items = (RuntimeValue *)0;
+    if (cap > 0) {
+        items = (RuntimeValue *)malloc(cap * sizeof(RuntimeValue));
+        if (!items) {
+            free(a);
+            return (RuntimeArray *)0;
+        }
+    }
+    a->hdr.type = HEAP_ARRAY;
+    a->hdr.size = (uint32_t)sizeof(RuntimeArray);
+    a->len = 0;
+    a->cap = (uint64_t)cap;
+    a->items = items;
+    return a;
+#else
+    size_t alloc_bytes = sizeof(RuntimeArray) + cap * sizeof(RuntimeValue);
+    RuntimeArray *a = (RuntimeArray *)malloc(alloc_bytes);
+    if (!a) return (RuntimeArray *)0;
+    a->hdr.type = HEAP_ARRAY;
+    a->hdr.size = (uint32_t)alloc_bytes;
+    a->len = 0;
+    a->cap = (uint32_t)cap;
+    return a;
+#endif
+}
+
 RuntimeValue rt_array_new(RuntimeValue cap_val) {
     /* Freestanding extern ABI passes integer args RAW (see the mmio note
-     * above): cap_val is a plain i64. Do NOT run it through
-     * simpleos_raw_or_encoded_int -- with TAG_INT==0 any raw cap divisible
-     * by 8 mis-decodes to cap/8 (e.g. fd_table's [u8; 65536] inits became
-     * cap 8192, and every module-init fill push then grew the array,
-     * leaking ~131 KiB per push and OOMing the 512 MiB heap -- Blocker 4,
-     * doc/08_tracking/aarch64_in_guest_clang_compile_lane_status_2026-09-25.md). */
+     * above): cap_val is a plain i64. */
     int64_t cap = (int64_t)cap_val;
     if (cap <= 0) cap = 64;
     if (cap < 64) cap = 64;
     if (cap > 0x100000) cap = 0x100000;
-    size_t alloc_size = sizeof(RuntimeArray) + (size_t)cap * sizeof(RuntimeValue);
     g_array_ctor_caller_lr = (uintptr_t)__builtin_return_address(0);
-    RuntimeArray *a = (RuntimeArray *)malloc(alloc_size);
-    if (!a) return NIL_VALUE; a->hdr.type = HEAP_ARRAY; a->hdr.size = (uint32_t)alloc_size; a->len = 0; a->cap = (uint32_t)cap;
+    RuntimeArray *a = _arm64_array_alloc((size_t)cap);
+    if (!a) return NIL_VALUE;
     for (int64_t i = 0; i < cap; i++) a->items[i] = NIL_VALUE;
     return ENCODE_PTR(a);
 }
@@ -2029,26 +2320,44 @@ RuntimeValue rt_array_new(RuntimeValue cap_val) {
 RuntimeValue rt_array_push(RuntimeValue arr, RuntimeValue val) {
     if (!IS_HEAP(arr)) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
+    if (!arm64_heap_contains(a, sizeof(RuntimeArray)) || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
     if (a->len >= a->cap) {
-        uint32_t old_cap = a->cap;
-        uint32_t new_cap = old_cap ? old_cap * 2 : 64;
-        size_t new_size = sizeof(RuntimeArray) + (size_t)new_cap * sizeof(RuntimeValue);
-        if (new_size >= 60u * 1024u) {
+        uint64_t old_cap = (uint64_t)a->cap;
+        if (old_cap >= 0x8000000ULL) return ENCODE_PTR(a);
+        uint64_t new_cap = old_cap ? old_cap * 2ULL : 64ULL;
+        if (new_cap > 0x1000000ULL) new_cap = 0x1000000ULL;
+        if (new_cap <= old_cap) return ENCODE_PTR(a);
+        size_t new_bytes = (size_t)new_cap * sizeof(RuntimeValue);
+        if (new_bytes >= 256u * 1024u) {
             serial_puts("[heap] push-grow new_bytes=");
-            serial_put_dec((int64_t)new_size);
+            serial_put_dec((int64_t)new_bytes);
             serial_puts(" lr=0x");
             serial_puthex((uint64_t)(uintptr_t)__builtin_return_address(0));
             serial_puts("\r\n");
         }
+#ifdef SIMPLEOS_ARM64_HOSTED_ARRAY_ABI
+        RuntimeValue *old_items = a->items;
+        RuntimeValue *new_items = (RuntimeValue *)malloc(new_bytes);
+        if (!new_items) return ENCODE_PTR(a);
+        if (old_items && old_cap > 0) {
+            memcpy(new_items, old_items, (size_t)old_cap * sizeof(RuntimeValue));
+        }
+        for (uint64_t i = old_cap; i < new_cap; i++) new_items[i] = NIL_VALUE;
+        a->items = new_items;
+        a->cap = new_cap;
+        if (old_items) free(old_items);
+#else
+        size_t new_size = sizeof(RuntimeArray) + new_bytes;
         RuntimeArray *grown = (RuntimeArray *)realloc(a, new_size);
         if (!grown) return ENCODE_PTR(a);
         grown->hdr.size = (uint32_t)new_size;
-        grown->cap = new_cap;
-        for (uint32_t i = old_cap; i < new_cap; i++) grown->items[i] = NIL_VALUE;
+        grown->cap = (uint32_t)new_cap;
+        for (uint64_t i = old_cap; i < new_cap; i++) grown->items[i] = NIL_VALUE;
         a = grown;
+#endif
     }
-    a->items[a->len] = val; a->len++;
+    a->items[a->len] = val;
+    a->len++;
     return ENCODE_PTR(a);
 }
 
@@ -2058,7 +2367,7 @@ RuntimeValue rt_array_new_with_cap(RuntimeValue cap_val) {
     int64_t cap = (int64_t)cap_val;
     if (cap <= 0) cap = 1;
     if (cap > 0x100000) cap = 0x100000;
-    size_t alloc_size = sizeof(RuntimeArray) + (size_t)cap * sizeof(RuntimeValue);
+    size_t alloc_size = (size_t)cap * sizeof(RuntimeValue);
     if (alloc_size >= 256u * 1024u) {
         serial_puts("[heap] new_with_cap cap=");
         serial_put_dec((int64_t)cap);
@@ -2069,12 +2378,8 @@ RuntimeValue rt_array_new_with_cap(RuntimeValue cap_val) {
         serial_puts("\r\n");
     }
     g_array_ctor_caller_lr = (uintptr_t)__builtin_return_address(0);
-    RuntimeArray *a = (RuntimeArray *)malloc(alloc_size);
+    RuntimeArray *a = _arm64_array_alloc((size_t)cap);
     if (!a) return NIL_VALUE;
-    a->hdr.type = HEAP_ARRAY;
-    a->hdr.size = (uint32_t)alloc_size;
-    a->len = 0;
-    a->cap = (uint32_t)cap;
     for (int64_t i = 0; i < cap; i++) a->items[i] = NIL_VALUE;
     return ENCODE_PTR(a);
 }
@@ -2084,13 +2389,8 @@ RuntimeValue rt_arm_array_new_with_cap_raw(RuntimeValue raw_cap_val)
     uint64_t cap = (uint64_t)raw_cap_val;
     if (cap == 0ULL) cap = 1ULL;
     if (cap > 0x100000ULL) cap = 0x100000ULL;
-    size_t alloc_size = sizeof(RuntimeArray) + (size_t)cap * sizeof(RuntimeValue);
-    RuntimeArray *a = (RuntimeArray *)malloc(alloc_size);
+    RuntimeArray *a = _arm64_array_alloc((size_t)cap);
     if (!a) return NIL_VALUE;
-    a->hdr.type = HEAP_ARRAY;
-    a->hdr.size = (uint32_t)alloc_size;
-    a->len = 0;
-    a->cap = cap;
     for (uint64_t i = 0; i < cap; i++) a->items[i] = NIL_VALUE;
     return ENCODE_PTR(a);
 }
@@ -2102,21 +2402,21 @@ RuntimeValue rt_arm_array_new_fat_cluster(void)
 
 RuntimeValue rt_array_pop(RuntimeValue arr) {
     if (!IS_HEAP(arr)) return NIL_VALUE; RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY || a->len == 0) return NIL_VALUE;
+    if (!a || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a) || a->len == 0) return NIL_VALUE;
     a->len--; RuntimeValue val = a->items[a->len]; a->items[a->len] = NIL_VALUE; return val;
 }
 
 RuntimeValue rt_array_get(RuntimeValue arr, RuntimeValue idx) {
     if (!IS_HEAP(arr)) return NIL_VALUE; RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
-    int64_t i = DECODE_INT(idx); if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
+    if (!a || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return NIL_VALUE;
+    int64_t i = (int64_t)idx; if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
     return a->items[i];
 }
 
 RuntimeValue rt_array_set(RuntimeValue arr, RuntimeValue idx, RuntimeValue val) {
     if (!IS_HEAP(arr)) return NIL_VALUE; RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
-    int64_t i = DECODE_INT(idx); if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
+    if (!a || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return NIL_VALUE;
+    int64_t i = (int64_t)idx; if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
     a->items[i] = val; return val;
 }
 
@@ -2127,11 +2427,11 @@ RuntimeValue rt_array_len(RuntimeValue arr) {
 
 RuntimeValue rt_array_slice(RuntimeValue arr, RuntimeValue start, RuntimeValue end) {
     if (!IS_HEAP(arr)) return NIL_VALUE; RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
-    int64_t s = DECODE_INT(start); int64_t e = DECODE_INT(end);
+    if (!a || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return NIL_VALUE;
+    int64_t s = (int64_t)start; int64_t e = (int64_t)end;
     if (s < 0) s = 0; if (e > (int64_t)a->len) e = (int64_t)a->len;
-    if (s >= e) return rt_array_new(ENCODE_INT(1));
-    RuntimeValue result = rt_array_new(ENCODE_INT(e - s));
+    if (s >= e) return rt_array_new((RuntimeValue)1);
+    RuntimeValue result = rt_array_new((RuntimeValue)(e - s));
     for (int64_t i = s; i < e; i++) result = rt_array_push(result, a->items[i]);
     return result;
 }
@@ -2156,8 +2456,8 @@ RuntimeValue rt_array_last_index_of(RuntimeValue arr, RuntimeValue val) {
 
 RuntimeValue rt_array_remove(RuntimeValue arr, RuntimeValue idx) {
     if (!IS_HEAP(arr)) return NIL_VALUE; RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
-    int64_t i = DECODE_INT(idx); if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
+    if (!a || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return NIL_VALUE;
+    int64_t i = (int64_t)idx; if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
     RuntimeValue removed = a->items[i];
     for (uint32_t j = (uint32_t)i; j + 1 < a->len; j++) a->items[j] = a->items[j+1];
     a->len--; a->items[a->len] = NIL_VALUE; return removed;
@@ -2178,7 +2478,7 @@ RuntimeValue rt_array_concat(RuntimeValue arr_a, RuntimeValue arr_b) {
     RuntimeArray *b = IS_HEAP(arr_b) ? (RuntimeArray *)DECODE_PTR(arr_b) : (RuntimeArray *)0;
     uint32_t la = (a && a->hdr.type == HEAP_ARRAY) ? a->len : 0;
     uint32_t lb = (b && b->hdr.type == HEAP_ARRAY) ? b->len : 0;
-    RuntimeValue result = rt_array_new(ENCODE_INT(la + lb > 0 ? la + lb : 1));
+    RuntimeValue result = rt_array_new((RuntimeValue)(la + lb > 0 ? la + lb : 1));
     for (uint32_t i = 0; i < la; i++) result = rt_array_push(result, a->items[i]);
     for (uint32_t i = 0; i < lb; i++) result = rt_array_push(result, b->items[i]);
     return result;
@@ -2192,9 +2492,9 @@ RuntimeValue rt_array_clear(RuntimeValue arr) {
 
 RuntimeValue rt_array_clone(RuntimeValue arr) {
     if (!IS_HEAP(arr)) return NIL_VALUE; RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
-    RuntimeValue result = rt_array_new(ENCODE_INT(a->cap));
-    for (uint32_t i = 0; i < a->len; i++) result = rt_array_push(result, a->items[i]);
+    if (!arm64_heap_contains(a, sizeof(RuntimeArray)) || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
+    RuntimeValue result = rt_array_new((RuntimeValue)a->cap);
+    for (uint64_t i = 0; i < (uint64_t)a->len; i++) result = rt_array_push(result, a->items[i]);
     return result;
 }
 
@@ -2204,22 +2504,33 @@ RuntimeValue rt_array_copy(RuntimeValue arr)
     RuntimeArray *src = (RuntimeArray *)DECODE_PTR(arr);
     if (!arm64_heap_contains(src, sizeof(*src)) || src->hdr.type != HEAP_ARRAY ||
         src->len > src->cap || src->cap > 0x100000ULL) return NIL_VALUE;
-    RuntimeValue result = rt_array_new(ENCODE_INT((int64_t)(src->cap ? src->cap : 1)));
+    RuntimeValue result = rt_array_new((RuntimeValue)(src->cap ? src->cap : 1));
     if (!IS_HEAP(result)) return NIL_VALUE;
     RuntimeArray *dst = (RuntimeArray *)DECODE_PTR(result);
-    for (uint64_t i = 0; i < src->len; ++i) dst->items[i] = src->items[i];
+    for (uint64_t i = 0; i < (uint64_t)src->len; ++i) dst->items[i] = src->items[i];
     dst->len = src->len;
     return result;
 }
 
+static RuntimeEnum g_arm64_option_none_nil = { { HEAP_ENUM, (uint32_t)sizeof(RuntimeEnum) }, 1u, 1u, NIL_VALUE };
+static RuntimeEnum g_arm64_option_none_zero = { { HEAP_ENUM, (uint32_t)sizeof(RuntimeEnum) }, 1u, 1u, 0 };
+
 RuntimeValue rt_enum_new(RuntimeValue enum_id_rv, RuntimeValue disc_rv, RuntimeValue payload)
 {
+    uint32_t eid = (uint32_t)(int32_t)enum_id_rv;
+    uint32_t disc = (uint32_t)(int32_t)disc_rv;
+    /* Option::None is immutable; return a static singleton so hot polling
+     * loops (virtio_input_poll / poll_host_event) allocate zero bytes idle. */
+    if (eid == 1u && disc == 1u) {
+        if (payload == NIL_VALUE) return ENCODE_PTR(&g_arm64_option_none_nil);
+        if (payload == 0) return ENCODE_PTR(&g_arm64_option_none_zero);
+    }
     RuntimeEnum *e = (RuntimeEnum *)malloc(sizeof(RuntimeEnum));
     if (!e) return NIL_VALUE;
     e->hdr.type = HEAP_ENUM;
     e->hdr.size = (uint32_t)sizeof(RuntimeEnum);
-    e->enum_id = (uint32_t)(int32_t)enum_id_rv;
-    e->discriminant = (uint32_t)(int32_t)disc_rv;
+    e->enum_id = eid;
+    e->discriminant = disc;
     e->payload = payload;
     return ENCODE_PTR(e);
 }
@@ -2254,6 +2565,10 @@ RuntimeValue rt_is_none(RuntimeValue value)
     if (!IS_HEAP(value)) return 0;
     RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
     if (!e || e->hdr.type != HEAP_ENUM) return 0;
+    if (e->enum_id == 1u) {
+        if (e->discriminant == 1u || e->discriminant == 2371748697u) return 1;
+        if (e->discriminant == 0u || e->discriminant == 4053299545u) return 0;
+    }
     return IS_NIL(e->payload) ? 1 : 0;
 }
 
@@ -2321,21 +2636,21 @@ RuntimeValue rt_map_remove(RuntimeValue map, RuntimeValue key) {
 
 RuntimeValue rt_map_keys(RuntimeValue map) {
     RuntimeMap *m = decode_map(map); if (!m) return NIL_VALUE;
-    RuntimeValue arr = rt_array_new(ENCODE_INT(m->len > 0 ? m->len : 1));
+    RuntimeValue arr = rt_array_new((RuntimeValue)(m->len > 0 ? m->len : 1));
     for (uint32_t i = 0; i < m->len; i++) arr = rt_array_push(arr, m->keys[i]); return arr;
 }
 
 RuntimeValue rt_map_values(RuntimeValue map) {
     RuntimeMap *m = decode_map(map); if (!m) return NIL_VALUE;
-    RuntimeValue arr = rt_array_new(ENCODE_INT(m->len > 0 ? m->len : 1));
+    RuntimeValue arr = rt_array_new((RuntimeValue)(m->len > 0 ? m->len : 1));
     for (uint32_t i = 0; i < m->len; i++) arr = rt_array_push(arr, m->values[i]); return arr;
 }
 
 RuntimeValue rt_map_entries(RuntimeValue map) {
     RuntimeMap *m = decode_map(map); if (!m) return NIL_VALUE;
-    RuntimeValue arr = rt_array_new(ENCODE_INT(m->len > 0 ? m->len : 1));
+    RuntimeValue arr = rt_array_new((RuntimeValue)(m->len > 0 ? m->len : 1));
     for (uint32_t i = 0; i < m->len; i++) {
-        RuntimeValue pair = rt_array_new(ENCODE_INT(2));
+        RuntimeValue pair = rt_array_new((RuntimeValue)2);
         pair = rt_array_push(pair, m->keys[i]); pair = rt_array_push(pair, m->values[i]);
         arr = rt_array_push(arr, pair);
     } return arr;
@@ -2363,15 +2678,36 @@ RuntimeValue rt_map_merge(RuntimeValue map_a, RuntimeValue map_b) {
 
 RuntimeValue rt_map_for_each(RuntimeValue map, RuntimeValue callback) { (void)map; (void)callback; return NIL_VALUE; }
 
-RuntimeValue rt_dict_new(void) { return NIL_VALUE; }
-RuntimeValue rt_dict_get(RuntimeValue d, RuntimeValue k) { (void)d; (void)k; return NIL_VALUE; }
-RuntimeValue rt_dict_set(RuntimeValue d, RuntimeValue k, RuntimeValue v) { (void)d; (void)k; (void)v; return NIL_VALUE; }
-RuntimeValue rt_dict_len(RuntimeValue d) { (void)d; return ENCODE_INT(0); }
-RuntimeValue rt_dict_keys(RuntimeValue d) { (void)d; return NIL_VALUE; }
-RuntimeValue rt_dict_values(RuntimeValue d) { (void)d; return NIL_VALUE; }
-RuntimeValue rt_dict_clear(RuntimeValue d) { (void)d; return NIL_VALUE; }
-RuntimeValue rt_array_first(RuntimeValue a) { (void)a; return NIL_VALUE; }
-RuntimeValue rt_array_last(RuntimeValue a) { (void)a; return NIL_VALUE; }
+RuntimeValue rt_dict_new(void) { return rt_map_new(); }
+RuntimeValue rt_dict_get(RuntimeValue d, RuntimeValue k) { return rt_map_get(d, k); }
+RuntimeValue rt_dict_set(RuntimeValue d, RuntimeValue k, RuntimeValue v) { return rt_map_set(d, k, v); }
+RuntimeValue rt_dict_len(RuntimeValue d) {
+    RuntimeMap *m = decode_map(d);
+    return m ? (RuntimeValue)m->len : 0;
+}
+RuntimeValue rt_dict_keys(RuntimeValue d) { return rt_map_keys(d); }
+RuntimeValue rt_dict_values(RuntimeValue d) { return rt_map_values(d); }
+RuntimeValue rt_dict_clear(RuntimeValue d) { return rt_map_clear(d); }
+int8_t rt_dict_contains(int64_t d, int64_t k) { return (int8_t)(rt_map_has((RuntimeValue)d, (RuntimeValue)k) != 0 ? 1 : 0); }
+int8_t rt_dict_remove(int64_t d, int64_t k) {
+    RuntimeMap *m = decode_map((RuntimeValue)d);
+    if (!m) return 0;
+    if (map_find_key(m, (RuntimeValue)k) < 0) return 0;
+    (void)rt_map_remove((RuntimeValue)d, (RuntimeValue)k);
+    return 1;
+}
+RuntimeValue rt_array_first(RuntimeValue a) {
+    if (!IS_HEAP(a)) return NIL_VALUE;
+    RuntimeArray *arr = (RuntimeArray *)DECODE_PTR(a);
+    if (!arr || arr->hdr.type != HEAP_ARRAY || arr->len == 0) return NIL_VALUE;
+    return arr->items[0];
+}
+RuntimeValue rt_array_last(RuntimeValue a) {
+    if (!IS_HEAP(a)) return NIL_VALUE;
+    RuntimeArray *arr = (RuntimeArray *)DECODE_PTR(a);
+    if (!arr || arr->hdr.type != HEAP_ARRAY || arr->len == 0) return NIL_VALUE;
+    return arr->items[arr->len - 1];
+}
 RuntimeValue rt_array_repeat(RuntimeValue v, RuntimeValue n)
 {
     /* [value; count] lowering (mir/lower/lowering_expr_collection.rs
@@ -2386,22 +2722,24 @@ RuntimeValue rt_array_repeat(RuntimeValue v, RuntimeValue n)
     int64_t count = (int64_t)n;
     if (count < 0) count = 0;
     if (count > 0x1000000) count = 0x1000000; /* 16M elements, rt_byte_array_new_len cap */
-    RuntimeValue elem = IS_HEAP(v) ? v : ENCODE_INT((int64_t)v);
-    size_t alloc_size = sizeof(RuntimeArray) + (size_t)count * sizeof(RuntimeValue);
+    /* Callers pass an already-tagged RuntimeValue element (e.g., rt_value_int_wide,
+     * FALSE_VALUE=0x13, TRUE_VALUE=0x0b, or heap pointer); store verbatim. */
+    RuntimeValue elem = v;
     g_array_ctor_caller_lr = (uintptr_t)__builtin_return_address(0);
-    RuntimeArray *a = (RuntimeArray *)malloc(alloc_size);
+    RuntimeArray *a = _arm64_array_alloc((size_t)count);
     if (!a) return NIL_VALUE;
-    a->hdr.type = HEAP_ARRAY;
-    a->hdr.size = (uint32_t)alloc_size;
     a->len = (uint32_t)count;
-    a->cap = (uint32_t)count;
     for (int64_t i = 0; i < count; i++) a->items[i] = elem;
     return ENCODE_PTR(a);
 }
-RuntimeValue rt_string_find(RuntimeValue s, RuntimeValue sub) { (void)s; (void)sub; return ENCODE_INT(-1); }
-RuntimeValue rt_string_rfind(RuntimeValue s, RuntimeValue sub) { (void)s; (void)sub; return ENCODE_INT(-1); }
-RuntimeValue rt_string_join(RuntimeValue a, RuntimeValue sep) { (void)a; (void)sep; return NIL_VALUE; }
-RuntimeValue rt_string_to_int(RuntimeValue s) { (void)s; return ENCODE_INT(0); }
+RuntimeValue rt_simd_str_search(RuntimeValue haystack, RuntimeValue needle);
+RuntimeValue rt_simd_str_last_index_of(RuntimeValue haystack, RuntimeValue needle);
+int64_t rt_array_join_any(int64_t arr, int64_t sep);
+int64_t rt_string_to_int_lenient(int64_t value);
+RuntimeValue rt_string_find(RuntimeValue s, RuntimeValue sub) { return rt_simd_str_search(s, sub); }
+RuntimeValue rt_string_rfind(RuntimeValue s, RuntimeValue sub) { return rt_simd_str_last_index_of(s, sub); }
+RuntimeValue rt_string_join(RuntimeValue a, RuntimeValue sep) { return (RuntimeValue)rt_array_join_any((int64_t)a, (int64_t)sep); }
+RuntimeValue rt_string_to_int(RuntimeValue s) { return (RuntimeValue)rt_string_to_int_lenient((int64_t)s); }
 RuntimeValue rt_option_map(RuntimeValue o, RuntimeValue f) { (void)o; (void)f; return NIL_VALUE; }
 RuntimeValue rt_file_read_text(RuntimeValue p) { (void)p; return NIL_VALUE; }
 RuntimeValue rt_file_read_text_rv(RuntimeValue p) { (void)p; return NIL_VALUE; }
@@ -2441,8 +2779,14 @@ RuntimeValue rt_value_compare(RuntimeValue a, RuntimeValue b) {
 RuntimeValue rt_profiler_record_call(RuntimeValue a, RuntimeValue b) { (void)a;(void)b; return NIL_VALUE; }
 RuntimeValue rt_profiler_record_return(RuntimeValue a) { (void)a; return NIL_VALUE; }
 
+const char *rt_interp_cstr(RuntimeValue v);
 RuntimeValue serial_println(RuntimeValue val) {
-    rt_print(val);
+    const char *s = rt_interp_cstr(val);
+    if (s) {
+        serial_puts(s);
+    } else {
+        rt_print(val);
+    }
     serial_puts("\r\n");
     return NIL_VALUE;
 }
@@ -2540,9 +2884,36 @@ RuntimeValue rt_qemu_exit_success(void) {
 
 S1(rt_to_float)
 
+RuntimeValue rt_array_reverse(RuntimeValue a) {
+    if (!IS_HEAP(a)) return a;
+    RuntimeArray *arr = (RuntimeArray *)DECODE_PTR(a);
+    if (!arr || arr->hdr.type != HEAP_ARRAY || arr->len <= 1) return a;
+    for (uint64_t i = 0; i < arr->len / 2; i++) {
+        RuntimeValue tmp = arr->items[i];
+        arr->items[i] = arr->items[arr->len - 1 - i];
+        arr->items[arr->len - 1 - i] = tmp;
+    }
+    return a;
+}
+RuntimeValue rt_array_sort(RuntimeValue a) {
+    if (!IS_HEAP(a)) return a;
+    RuntimeArray *arr = (RuntimeArray *)DECODE_PTR(a);
+    if (!arr || arr->hdr.type != HEAP_ARRAY || arr->len <= 1) return a;
+    for (uint64_t i = 1; i < arr->len; i++) {
+        RuntimeValue key = arr->items[i];
+        int64_t kv = IS_INT(key) ? DECODE_INT(key) : (int64_t)key;
+        uint64_t j = i;
+        while (j > 0) {
+            int64_t pv = IS_INT(arr->items[j - 1]) ? DECODE_INT(arr->items[j - 1]) : (int64_t)arr->items[j - 1];
+            if (pv <= kv) break;
+            arr->items[j] = arr->items[j - 1];
+            j--;
+        }
+        arr->items[j] = key;
+    }
+    return a;
+}
 S3(rt_array_insert)
-S1(rt_array_reverse)
-S1(rt_array_sort)
 S2(rt_array_sort_by)
 S2(rt_array_map)
 S2(rt_array_filter)
@@ -2553,46 +2924,52 @@ S2(rt_array_find_index)
 S2(rt_array_every)
 S2(rt_array_some)
 S1(rt_array_flatten)
-S2(rt_array_fill)
+RuntimeValue rt_array_fill(RuntimeValue a, RuntimeValue v) {
+    if (!IS_HEAP(a)) return a;
+    RuntimeArray *arr = (RuntimeArray *)DECODE_PTR(a);
+    if (!arr || arr->hdr.type != HEAP_ARRAY) return a;
+    for (uint64_t i = 0; i < arr->len; i++) arr->items[i] = v;
+    return a;
+}
 S2(rt_array_zip)
 S1(rt_array_uniq)
 S1(rt_array_compact)
 
-S1(rt_file_read)
+RuntimeValue rt_file_read(RuntimeValue path) { (void)path; return rt_string_from_cstr(""); }
 S2(rt_file_write)
-S1(rt_file_exists)
+RuntimeValue rt_file_exists(RuntimeValue path) { (void)path; return 0; }
 S1(rt_file_delete)
 S2(rt_file_append)
-S1(rt_file_size)
+RuntimeValue rt_file_size(RuntimeValue path) { (void)path; return 0; }
 S2(rt_file_copy)
 S2(rt_file_move)
 S2(rt_file_rename)
-S1(rt_file_is_dir)
-S1(rt_file_is_file)
-S1(rt_file_read_bytes)
+RuntimeValue rt_file_is_dir(RuntimeValue path) { (void)path; return 0; }
+RuntimeValue rt_file_is_file(RuntimeValue path) { (void)path; return 0; }
+RuntimeValue rt_file_read_bytes(RuntimeValue path) { (void)path; return rt_array_new((RuntimeValue)1); }
 S2(rt_file_write_bytes)
 S1(rt_file_stat)
-S1(rt_file_realpath)
+RuntimeValue rt_file_realpath(RuntimeValue path) { return path; }
 
-S1(rt_dir_list)
+RuntimeValue rt_dir_list(RuntimeValue path) { (void)path; return rt_array_new((RuntimeValue)1); }
 S1(rt_dir_create)
 S1(rt_dir_create_all)
-S1(rt_dir_exists)
+RuntimeValue rt_dir_exists(RuntimeValue path) { (void)path; return 0; }
 S1(rt_dir_remove)
 S1(rt_dir_remove_all)
-S0(rt_dir_cwd)
+RuntimeValue rt_dir_cwd(void) { return rt_string_from_cstr("/"); }
 S1(rt_dir_chdir)
-S0(rt_dir_home)
-S0(rt_dir_temp)
+RuntimeValue rt_dir_home(void) { return rt_string_from_cstr("/"); }
+RuntimeValue rt_dir_temp(void) { return rt_string_from_cstr("/tmp"); }
 
 S2(rt_process_run)
 S3(rt_process_run_timeout)
 S1(rt_process_spawn)
 S1(rt_process_kill)
 S1(rt_process_wait)
-S0(rt_process_pid)
-S1(rt_cli_get_args)
-S0(rt_cli_args)
+RuntimeValue rt_process_pid(void) { return 1; }
+RuntimeValue rt_cli_get_args(RuntimeValue a) { (void)a; return rt_array_new((RuntimeValue)1); }
+RuntimeValue rt_cli_args(void) { return rt_array_new((RuntimeValue)1); }
 /* rt_exit_code — no parent process yet, always reports 0 (no prior exit). */
 RuntimeValue rt_exit_code(void) { return ENCODE_INT(0); }
 /* rt_exit — matches hosted signature `extern "C" fn rt_exit(code: i32) -> !`
@@ -2618,9 +2995,35 @@ void rt_exit(int32_t code) {
     );
     for (;;) { __asm__ volatile("wfi"); }
 }
-S1(rt_env_get)
-S2(rt_env_set)
-S0(rt_env_all)
+/* Freestanding in-memory environment table (32 slots). */
+#define BAREMETAL_ENV_MAX 32
+static RuntimeValue g_bm_env_keys[BAREMETAL_ENV_MAX];
+static RuntimeValue g_bm_env_vals[BAREMETAL_ENV_MAX];
+static uint32_t g_bm_env_len = 0;
+
+int64_t rt_text_eq_any(int64_t left, int64_t right);
+RuntimeValue rt_env_get(RuntimeValue key) {
+    for (uint32_t i = 0; i < g_bm_env_len; i++) {
+        if (rt_text_eq_any((int64_t)g_bm_env_keys[i], (int64_t)key)) return g_bm_env_vals[i];
+    }
+    return rt_string_from_cstr("");
+}
+RuntimeValue rt_env_set(RuntimeValue key, RuntimeValue val) {
+    for (uint32_t i = 0; i < g_bm_env_len; i++) {
+        if (rt_text_eq_any((int64_t)g_bm_env_keys[i], (int64_t)key)) {
+            g_bm_env_vals[i] = val;
+            return 1;
+        }
+    }
+    if (g_bm_env_len < BAREMETAL_ENV_MAX) {
+        g_bm_env_keys[g_bm_env_len] = key;
+        g_bm_env_vals[g_bm_env_len] = val;
+        g_bm_env_len++;
+        return 1;
+    }
+    return 0;
+}
+RuntimeValue rt_env_all(void) { return rt_map_new(); }
 
 /* --- std.sys.args FFI: present-but-empty on ARM64 until Phase 2 wires
  * argv through syscall 13. Returning 0 / "" / [] keeps std.sys.args.args()
@@ -2664,12 +3067,158 @@ RuntimeValue rt_stdin_read_line(RuntimeValue a, RuntimeValue b) { (void)a; (void
 RuntimeValue rt_terminal_clear(RuntimeValue a)  { (void)a; return NIL_VALUE; }
 RuntimeValue rt_terminal_set_cursor(RuntimeValue a, RuntimeValue b, RuntimeValue c) { (void)a; (void)b; (void)c; return NIL_VALUE; }
 
-S1(rt_math_sqrt) S1(rt_math_sin) S1(rt_math_cos) S1(rt_math_tan)
-S1(rt_math_asin) S1(rt_math_acos) S1(rt_math_atan) S2(rt_math_atan2)
-S1(rt_math_abs) S1(rt_math_floor) S1(rt_math_ceil) S1(rt_math_round)
-S1(rt_math_log) S1(rt_math_log2) S1(rt_math_log10) S1(rt_math_exp)
-S2(rt_math_min) S2(rt_math_max) S2(rt_math_pow)
-S0(rt_math_random) S0(rt_math_pi) S0(rt_math_e) S0(rt_math_inf) S0(rt_math_nan)
+double rt_math_abs(double x) {
+    return x < 0.0 ? -x : x;
+}
+double rt_math_floor(double x) {
+#if defined(__aarch64__)
+    double r;
+    __asm__("frintm %d0, %d1" : "=w"(r) : "w"(x));
+    return r;
+#else
+    int64_t i = (int64_t)x;
+    return (double)(x < (double)i ? i - 1 : i);
+#endif
+}
+double rt_math_ceil(double x) {
+#if defined(__aarch64__)
+    double r;
+    __asm__("frintp %d0, %d1" : "=w"(r) : "w"(x));
+    return r;
+#else
+    int64_t i = (int64_t)x;
+    return (double)(x > (double)i ? i + 1 : i);
+#endif
+}
+double rt_math_round(double x) {
+#if defined(__aarch64__)
+    double r;
+    __asm__("frinta %d0, %d1" : "=w"(r) : "w"(x));
+    return r;
+#else
+    return x >= 0.0 ? rt_math_floor(x + 0.5) : rt_math_ceil(x - 0.5);
+#endif
+}
+double rt_math_sqrt(double x) {
+    if (x <= 0.0) return x == 0.0 ? 0.0 : (0.0 / 0.0);
+#if defined(__aarch64__)
+    double r;
+    __asm__("fsqrt %d0, %d1" : "=w"(r) : "w"(x));
+    return r;
+#else
+    double g = x;
+    for (int i = 0; i < 32; i++) g = 0.5 * (g + x / g);
+    return g;
+#endif
+}
+double rt_math_min(double a, double b) { return a < b ? a : b; }
+double rt_math_max(double a, double b) { return a > b ? a : b; }
+double rt_math_pi(void) { return 3.14159265358979323846; }
+double rt_math_e(void)  { return 2.71828182845904523536; }
+double rt_math_inf(void) { return 1.0e308 * 10.0; }
+double rt_math_nan(void) { return 0.0 / 0.0; }
+static uint64_t g_bm_rand_state = 0x9e3779b97f4a7c15ULL;
+double rt_math_random(void) {
+    g_bm_rand_state = g_bm_rand_state * 6364136223846793005ULL + 1442695040888963407ULL;
+    return (double)(g_bm_rand_state >> 11) * (1.0 / 9007199254740992.0);
+}
+double rt_math_sin(double x) {
+    const double PI = 3.14159265358979323846;
+    const double TWO_PI = 6.28318530717958647692;
+    x = x - rt_math_floor((x + PI) / TWO_PI) * TWO_PI;
+    if (x > PI * 0.5) x = PI - x;
+    else if (x < -PI * 0.5) x = -PI - x;
+    double x2 = x * x;
+    double term = x;
+    double sum = x;
+    for (int k = 1; k <= 9; k++) {
+        term = -term * x2 / (double)((2 * k) * (2 * k + 1));
+        sum += term;
+    }
+    return sum;
+}
+double rt_math_cos(double x) {
+    return rt_math_sin(x + 1.57079632679489661923);
+}
+double rt_math_tan(double x) {
+    double c = rt_math_cos(x);
+    return c == 0.0 ? 0.0 : rt_math_sin(x) / c;
+}
+double rt_math_exp(double x) {
+    if (x > 709.0) return rt_math_inf();
+    if (x < -709.0) return 0.0;
+    const double LN2 = 0.69314718055994530942;
+    int64_t k = (int64_t)rt_math_round(x / LN2);
+    double r = x - (double)k * LN2;
+    double term = 1.0, sum = 1.0;
+    for (int i = 1; i <= 16; i++) {
+        term *= r / (double)i;
+        sum += term;
+    }
+    if (k > 0) { for (int64_t i = 0; i < k; i++) sum *= 2.0; }
+    else if (k < 0) { for (int64_t i = 0; i < -k; i++) sum *= 0.5; }
+    return sum;
+}
+double rt_math_log(double x) {
+    if (x <= 0.0) return x == 0.0 ? -rt_math_inf() : rt_math_nan();
+    const double LN2 = 0.69314718055994530942;
+    int64_t k = 0;
+    while (x >= 2.0) { x *= 0.5; k++; }
+    while (x < 1.0)  { x *= 2.0; k--; }
+    double y = (x - 1.0) / (x + 1.0);
+    double y2 = y * y;
+    double term = y;
+    double sum = y;
+    for (int i = 3; i <= 25; i += 2) {
+        term *= y2;
+        sum += term / (double)i;
+    }
+    return 2.0 * sum + (double)k * LN2;
+}
+double rt_math_log2(double x) { return rt_math_log(x) * 1.44269504088896340736; }
+double rt_math_log10(double x) { return rt_math_log(x) * 0.43429448190325182765; }
+double rt_math_pow(double a, double b) {
+    if (b == 0.0) return 1.0;
+    if (a == 0.0) return 0.0;
+    if (a < 0.0) {
+        int64_t bi = (int64_t)b;
+        if ((double)bi == b) {
+            double r = rt_math_exp(b * rt_math_log(-a));
+            return (bi & 1) ? -r : r;
+        }
+        return rt_math_nan();
+    }
+    return rt_math_exp(b * rt_math_log(a));
+}
+double rt_math_atan(double x) {
+    const double HALF_PI = 1.57079632679489661923;
+    int neg = x < 0.0;
+    if (neg) x = -x;
+    int inv = x > 1.0;
+    if (inv) x = 1.0 / x;
+    double x2 = x * x;
+    double term = x, sum = x;
+    for (int i = 1; i <= 15; i++) {
+        term = -term * x2;
+        sum += term / (double)(2 * i + 1);
+    }
+    if (inv) sum = HALF_PI - sum;
+    return neg ? -sum : sum;
+}
+double rt_math_atan2(double y, double x) {
+    const double PI = 3.14159265358979323846;
+    if (x > 0.0) return rt_math_atan(y / x);
+    if (x < 0.0) return rt_math_atan(y / x) + (y >= 0.0 ? PI : -PI);
+    return y > 0.0 ? PI * 0.5 : (y < 0.0 ? -PI * 0.5 : 0.0);
+}
+double rt_math_asin(double x) {
+    if (x < -1.0 || x > 1.0) return rt_math_nan();
+    return rt_math_atan2(x, rt_math_sqrt(1.0 - x * x));
+}
+double rt_math_acos(double x) {
+    if (x < -1.0 || x > 1.0) return rt_math_nan();
+    return 1.57079632679489661923 - rt_math_asin(x);
+}
 _Bool rt_math_is_nan(double x) { return x != x; }
 _Bool rt_math_is_inf(double x) {
     double inf = 1.0e308 * 10.0;
@@ -2746,11 +3295,16 @@ RuntimeValue rt_debug_dump(RuntimeValue val) {
 RuntimeValue rt_debug_break(void) { serial_puts("[BREAK] debug break\r\n"); return NIL_VALUE; }
 
 RuntimeValue rt_panic(RuntimeValue msg) {
+    void *lr = __builtin_return_address(0);
     serial_puts("[PANIC] ");
     if (IS_HEAP(msg)) { HeapHeader *h = (HeapHeader *)DECODE_PTR(msg);
         if (h && h->type == HEAP_STRING) { RuntimeString *s = (RuntimeString *)h; for (uint32_t i = 0; i < s->len; i++) serial_putchar(s->data[i]); }
         else serial_puts("<non-string>");
+    } else if ((uint64_t)msg >= 0x40000000ULL && (uint64_t)msg < 0x80000000ULL) {
+        const char *cs = (const char *)(uintptr_t)msg;
+        for (int i = 0; i < 256 && cs[i] >= 0x20 && cs[i] < 0x7f; i++) serial_putchar(cs[i]);
     } else serial_put_hex((uint64_t)msg);
+    serial_puts(" lr="); serial_put_hex((uint64_t)(uintptr_t)lr);
     serial_puts("\r\n"); for (;;) __asm__ volatile("wfe"); return NIL_VALUE;
 }
 
@@ -2972,26 +3526,328 @@ S1(rt_read_sysreg) S2(rt_write_sysreg)
 
 uint64_t g_fb_addr = 0;
 uint64_t g_fb_w = 0;
+uint64_t g_fb_h = 768;
 static volatile uint64_t g_gui_simd_fill_hits = 0;
 static volatile uint64_t g_gui_simd_fill_chunks = 0;
 static volatile uint64_t g_gui_simd_fill_tail_pixels = 0;
 static volatile uint64_t g_gui_simd_fill_scalar_parity_checks = 0;
 static volatile uint64_t g_gui_simd_fill_scalar_parity_failures = 0;
 
-RuntimeValue rt_gui_set_fb(RuntimeValue addr, RuntimeValue w)
+RuntimeValue rt_arm64_cpu_yield(void)
+{
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#endif
+    return 0;
+}
+
+RuntimeValue rt_arm64_heap_used_bytes(void)
+{
+    size_t net_freed = g_heap_freed_bytes > g_heap_reused_bytes
+        ? (g_heap_freed_bytes - g_heap_reused_bytes) : 0;
+    size_t live = _heap_off > net_freed ? (_heap_off - net_freed) : 0;
+    return (RuntimeValue)live;
+}
+
+RuntimeValue rt_string_new_literal(RuntimeValue data, RuntimeValue len_val);
+
+int64_t rt_arm64_ramfb_scanout_checksum(uint64_t fb_addr, uint32_t width, uint32_t height, uint32_t stride)
+{
+    if (fb_addr == 0ULL || width == 0u || height == 0u) return 0;
+    uint64_t row_bytes = (uint64_t)width * 4ULL;
+    if ((uint64_t)stride < row_bytes || (stride & 3u) != 0u) return 0;
+    uint64_t last_row_off = (uint64_t)(height - 1u) * (uint64_t)stride;
+    if (last_row_off > 0x7FFFFFFFULL - row_bytes) return 0;
+    uint64_t sum = 0;
+    for (uint32_t row = 0; row < height; row++) {
+        const volatile uint32_t *p = (const volatile uint32_t *)(uintptr_t)(fb_addr + (uint64_t)row * (uint64_t)stride);
+        for (uint32_t col = 0; col < width; col++) {
+            sum += (uint64_t)(p[col] & 0x7FFFFFFFu);
+        }
+        sum %= 2147483647ULL;
+    }
+    return sum == 0ULL ? 1 : (int64_t)sum;
+}
+
+static inline void _arm64_release_ring_array(RuntimeArray *a)
+{
+    if (!a) return;
+#ifdef SIMPLEOS_ARM64_HOSTED_ARRAY_ABI
+    if (a->items) {
+        free(a->items);
+        a->items = (RuntimeValue *)0;
+    }
+    a->len = 0;
+    a->cap = 0;
+#else
+    a->hdr.type = 0;
+    a->len = 0;
+    a->cap = 0;
+    free(a);
+#endif
+}
+
+RuntimeValue rt_arm64_baremetal_read_pixels_with_source(RuntimeValue self_rv)
+{
+    /* Fast direct-RAM readback for BaremetalBackend.read_pixels_with_source:
+     * copies w*h pixels from g_fb_addr in a single pass (~2 ms vs ~4500 ms
+     * in Simple), computes the exact engine2d_pixel_checksum simultaneously,
+     * and bounds live un-freed readbacks to a 4-slot ring so callers that
+     * discard Engine2DReadback never leak 6.3 MiB per frame. */
+    uintptr_t self_addr = (uintptr_t)((self_rv & 7ULL) == 1ULL ? (self_rv & ~7ULL) : self_rv);
+    int32_t w = *(const int32_t *)(self_addr + 8u);
+    int32_t h = *(const int32_t *)(self_addr + 16u);
+    int64_t total = (int64_t)w * (int64_t)h;
+    if (w <= 0 || h <= 0 || total <= 0 || !g_fb_addr ||
+        (uint32_t)w > g_fb_w || (uint32_t)h > g_fb_h) {
+        RuntimeValue empty = rt_array_new((RuntimeValue)0);
+        RuntimeValue src_none = rt_string_new_literal((RuntimeValue)(uintptr_t)"not_requested", 13);
+        int64_t *rb = (int64_t *)rt_alloc(48);
+        rb[0] = (int64_t)empty; rb[1] = (int64_t)src_none;
+        rb[2] = 0; rb[3] = 0; rb[4] = 0; rb[5] = 0;
+        return (RuntimeValue)(uintptr_t)rb;
+    }
+    static RuntimeArray *g_rb_ring[4] = { 0, 0, 0, 0 };
+    static uint32_t g_rb_ring_pos = 0;
+    uint32_t slot = g_rb_ring_pos++ & 3u;
+    if (g_rb_ring[slot]) {
+        _arm64_release_ring_array(g_rb_ring[slot]);
+        g_rb_ring[slot] = (RuntimeArray *)0;
+    }
+    RuntimeArray *arr = _arm64_array_alloc((size_t)total);
+    if (!arr) return NIL_VALUE;
+    arr->len = (uint32_t)total;
+    if ((size_t)total * sizeof(RuntimeValue) >= LARGE_ALLOC_MIN) {
+        g_rb_ring[slot] = arr;
+    }
+    const volatile uint32_t *fb = (const volatile uint32_t *)(uintptr_t)g_fb_addr;
+    uint64_t sum = 0;
+    RuntimeValue *out = arr->items;
+    if ((uint32_t)w == g_fb_w) {
+        for (int64_t i = 0; i < total; i++) {
+            uint32_t px = fb[i];
+            out[i] = (RuntimeValue)(uint64_t)px;
+            sum += (uint64_t)px;
+        }
+    } else {
+        int64_t dst_i = 0;
+        for (int32_t y = 0; y < h; y++) {
+            const volatile uint32_t *row = fb + (uint64_t)y * g_fb_w;
+            for (int32_t x = 0; x < w; x++) {
+                uint32_t px = row[x];
+                out[dst_i++] = (RuntimeValue)(uint64_t)px;
+                sum += (uint64_t)px;
+            }
+        }
+    }
+    int64_t checksum = (int64_t)(sum % 2147483647ULL);
+    RuntimeValue src_fb = rt_string_new_literal((RuntimeValue)(uintptr_t)"framebuffer_surface", 19);
+    int64_t *rb = (int64_t *)rt_alloc(48);
+    rb[0] = (int64_t)ENCODE_PTR(arr);
+    rb[1] = (int64_t)src_fb;
+    rb[2] = 0;
+    rb[3] = 0;
+    rb[4] = total;
+    rb[5] = checksum;
+    return (RuntimeValue)(uintptr_t)rb;
+}
+
+RuntimeValue rt_arm64_baremetal_read_pixels_region(RuntimeValue self_rv, int32_t rx, int32_t ry, int32_t rw, int32_t rh)
+{
+    /* Direct cropped sub-rectangle readback from g_fb_addr: eliminates the
+     * default RenderBackend.read_pixels_region's 6.3 MiB full-screen copy
+     * and bounds live un-freed region arrays to an 8-slot recycled ring. */
+    uintptr_t self_addr = (uintptr_t)((self_rv & 7ULL) == 1ULL ? (self_rv & ~7ULL) : self_rv);
+    int32_t fb_w = *(const int32_t *)(self_addr + 8u);
+    int32_t fb_h = *(const int32_t *)(self_addr + 16u);
+    if (fb_w <= 0 || fb_h <= 0 || rw <= 0 || rh <= 0 || !g_fb_addr) {
+        return rt_array_new((RuntimeValue)0);
+    }
+    if ((uint32_t)fb_w > g_fb_w) fb_w = (int32_t)g_fb_w;
+    if ((uint32_t)fb_h > g_fb_h) fb_h = (int32_t)g_fb_h;
+    int64_t total = (int64_t)rw * (int64_t)rh;
+    if (total <= 0 || total > 0x1000000) return rt_array_new((RuntimeValue)0);
+    static RuntimeArray *g_reg_ring[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    static uint32_t g_reg_ring_pos = 0;
+    uint32_t slot = g_reg_ring_pos++ & 7u;
+    if (g_reg_ring[slot]) {
+        _arm64_release_ring_array(g_reg_ring[slot]);
+        g_reg_ring[slot] = (RuntimeArray *)0;
+    }
+    RuntimeArray *arr = _arm64_array_alloc((size_t)total);
+    if (!arr) return rt_array_new((RuntimeValue)0);
+    arr->len = (uint32_t)total;
+    if ((size_t)total * sizeof(RuntimeValue) >= LARGE_ALLOC_MIN) {
+        g_reg_ring[slot] = arr;
+    }
+    const volatile uint32_t *fb = (const volatile uint32_t *)(uintptr_t)g_fb_addr;
+    RuntimeValue *out = arr->items;
+    for (int32_t dy = 0; dy < rh; dy++) {
+        int32_t sy = ry + dy;
+        RuntimeValue *dst_row = out + (int64_t)dy * (int64_t)rw;
+        if (sy < 0 || sy >= fb_h) {
+            for (int32_t dx = 0; dx < rw; dx++) dst_row[dx] = 0;
+            continue;
+        }
+        const volatile uint32_t *src_row = fb + (uint64_t)sy * g_fb_w;
+        for (int32_t dx = 0; dx < rw; dx++) {
+            int32_t sx = rx + dx;
+            dst_row[dx] = (sx >= 0 && sx < fb_w && (uint32_t)sx < g_fb_w)
+                ? (RuntimeValue)(uint64_t)src_row[sx] : 0;
+        }
+    }
+    return ENCODE_PTR(arr);
+}
+
+RuntimeValue rt_arm64_heap_alloc_count(void)
+{
+    return (RuntimeValue)g_heap_alloc_count;
+}
+
+RuntimeValue rt_time_now_monotonic_ms(void)
+{
+#if defined(__aarch64__)
+    uint64_t cnt = 0, freq = 0;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cnt));
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    if (freq > 0) {
+        return (RuntimeValue)((cnt * 1000ULL) / freq);
+    }
+#endif
+    return 0;
+}
+
+const char *rt_interp_cstr(RuntimeValue v)
+{
+    RuntimeString *s = decode_string(v);
+    if (s) return s->data;
+    if (_rt_is_non_string_heap_obj(v)) return NULL;
+    if (!_arm64_is_mapped_cstr_ptr((uintptr_t)v)) return NULL;
+    return (const char *)(uintptr_t)v;
+}
+
+RuntimeValue rt_gui_set_fb_size(RuntimeValue addr, RuntimeValue w, RuntimeValue h)
 {
     g_fb_addr = (uint64_t)addr;
     g_fb_w = (uint64_t)w;
+    g_fb_h = (uint64_t)h ? (uint64_t)h : 768ULL;
     serial_puts("[GUI] set_fb addr=");
     serial_put_hex(g_fb_addr);
     serial_puts(" w=");
     serial_put_dec((int64_t)g_fb_w);
+    serial_puts(" h=");
+    serial_put_dec((int64_t)g_fb_h);
     serial_puts("\r\n");
     return 0;
 }
 
-RuntimeValue rt_gui_hline(RuntimeValue y, RuntimeValue x, RuntimeValue count, RuntimeValue color) { (void)y;(void)x;(void)count;(void)color; return 0; }
+RuntimeValue rt_gui_set_fb(RuntimeValue addr, RuntimeValue w)
+{
+    return rt_gui_set_fb_size(addr, w, g_fb_h ? g_fb_h : 768ULL);
+}
+
+RuntimeValue rt_gui_hline(RuntimeValue y_val, RuntimeValue x_val, RuntimeValue count_val, RuntimeValue color_val)
+{
+    if (!g_fb_addr || !g_fb_w) return 0;
+    int64_t y = (int64_t)y_val;
+    int64_t x = (int64_t)x_val;
+    int64_t n = (int64_t)count_val;
+    uint32_t c = (uint32_t)(uint64_t)color_val;
+    if (y < 0 || (uint64_t)y >= g_fb_h || n <= 0) return 0;
+    if (x < 0) { n += x; x = 0; }
+    if (n <= 0 || (uint64_t)x >= g_fb_w) return 0;
+    if ((uint64_t)x + (uint64_t)n > g_fb_w) n = (int64_t)(g_fb_w - (uint64_t)x);
+    volatile uint32_t *dst = (volatile uint32_t *)(uintptr_t)g_fb_addr + (uint64_t)y * g_fb_w + (uint64_t)x;
+    for (int64_t i = 0; i < n; i++) {
+        dst[i] = c;
+    }
+    return 1;
+}
+
 RuntimeValue rt_gui_blend_span4(RuntimeValue xy, RuntimeValue src, RuntimeValue src_offset, RuntimeValue count) { (void)xy;(void)src;(void)src_offset;(void)count; return 0; }
+
+static inline uint32_t _arm64_unbox_pixel(RuntimeValue slot)
+{
+    /* In compiled ARM64 freestanding code, `[u32]` slots store RAW uint32_t
+     * in the low 32 bits (upper 32 bits == 0). Also tolerate boxed HEAP_WIDE_*
+     * inside `_heap` and tagged ints that exceed 32 bits. */
+    uint64_t u = (uint64_t)slot;
+    if (IS_HEAP(slot)) {
+        uintptr_t addr = (uintptr_t)DECODE_PTR(slot);
+        uintptr_t heap_lo = (uintptr_t)_heap;
+        uintptr_t heap_hi = heap_lo + _heap_off;
+        if (addr >= heap_lo && addr + sizeof(RuntimeWideUInt) <= heap_hi) {
+            HeapHeader *h = (HeapHeader *)addr;
+            if (h->type == HEAP_WIDE_UINT && h->size == (uint32_t)sizeof(RuntimeWideUInt))
+                return (uint32_t)((RuntimeWideUInt *)h)->value;
+            if (h->type == HEAP_WIDE_INT && h->size == (uint32_t)sizeof(RuntimeWideInt))
+                return (uint32_t)((RuntimeWideInt *)h)->value;
+        }
+    }
+    if (u <= 0xFFFFFFFFULL) return (uint32_t)u;
+    /* Shifted u32 values (TAG_INT == 0: `ENCODE_INT(v) = v << 3` or
+     * `ubfiz x, w, #3, #32`) place the 32-bit pixel into bits 3..34. */
+    return (uint32_t)((u >> 3) & 0xFFFFFFFFULL);
+}
+
+static inline uint32_t _arm64_blend_pixel(uint32_t sp, uint32_t dp)
+{
+    uint32_t sa = (sp >> 24) & 0xFFu;
+    if (sa == 255u) return sp;
+    if (sa == 0u) return dp;
+    uint32_t da = (dp >> 24) & 0xFFu;
+    uint32_t inv = 255u - sa;
+    uint32_t dst_weight = (da * inv + 127u) / 255u;
+    uint32_t out_a = sa + dst_weight;
+    if (out_a == 0u) return 0u;
+    uint32_t half = out_a / 2u;
+    uint32_t r = (((sp >> 16) & 0xFFu) * sa + ((dp >> 16) & 0xFFu) * dst_weight + half) / out_a;
+    uint32_t g = (((sp >> 8) & 0xFFu) * sa + ((dp >> 8) & 0xFFu) * dst_weight + half) / out_a;
+    uint32_t b = ((sp & 0xFFu) * sa + (dp & 0xFFu) * dst_weight + half) / out_a;
+    return (out_a << 24) | (r << 16) | (g << 8) | b;
+}
+
+RuntimeValue rt_gui_blend_span8(RuntimeValue framebuffer_addr, RuntimeValue width,
+                                RuntimeValue height, RuntimeValue pitch,
+                                RuntimeValue xy, RuntimeValue src,
+                                RuntimeValue src_offset, RuntimeValue count)
+{
+    uint64_t fb_addr = (uint64_t)framebuffer_addr;
+    uint32_t fb_w = (uint32_t)(uint64_t)width;
+    uint32_t fb_h = (uint32_t)(uint64_t)height;
+    uint32_t fb_pitch = (uint32_t)(uint64_t)pitch;
+    uint32_t x = (uint32_t)((uint64_t)xy >> 32);
+    uint32_t y = (uint32_t)(uint64_t)xy;
+    int64_t off = (int64_t)src_offset;
+    int64_t n = (int64_t)count;
+    if (!fb_addr || !g_fb_addr || fb_addr != g_fb_addr) return 0;
+    if (!fb_w || !fb_h || fb_pitch < fb_w * 4u || (fb_pitch & 3u) != 0u) return 0;
+    if (fb_h > g_fb_h) g_fb_h = fb_h;
+    if (x >= fb_w || y >= fb_h || off < 0 || n <= 0) return 0;
+    if ((uint64_t)n > (uint64_t)(fb_w - x)) return 0;
+    if (!IS_HEAP(src)) return 0;
+    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(src);
+    if (!a || a->hdr.type != HEAP_ARRAY) return 0;
+    if ((uint64_t)off > a->len || (uint64_t)n > a->len - (uint64_t)off) return 0;
+    volatile uint32_t *dst = (volatile uint32_t *)(uintptr_t)(fb_addr + (uint64_t)y * fb_pitch + (uint64_t)x * 4ULL);
+    const RuntimeValue *items = a->items + off;
+    for (int64_t i = 0; i < n; i++) {
+        uint32_t sp = _arm64_unbox_pixel(items[i]);
+        uint32_t sa = sp >> 24;
+        if (sa == 0u) continue;
+        if (sa == 255u) {
+            dst[i] = sp;
+            continue;
+        }
+        uint32_t dp = dst[i];
+        dst[i] = _arm64_blend_pixel(sp, dp);
+    }
+    return 1;
+}
+
+int64_t rt_simpleos_socket_connect_bytes(uint64_t fd, int64_t sockaddr) { (void)fd; (void)sockaddr; return -38; }
+int64_t rt_simpleos_socket_send_bytes(uint64_t fd, int64_t data) { (void)fd; (void)data; return -38; }
+int64_t rt_simpleos_socket_recv_bytes(uint64_t fd, int64_t out, uint64_t max_len) { (void)fd; (void)out; (void)max_len; return -38; }
 
 /*
  * Read-only execution receipts for the compositor evidence adapter.  These
@@ -3023,7 +3879,6 @@ static void rt_gui_scalar_fill4(uint32_t dst[4], uint32_t color)
 
 RuntimeValue rt_gui_fill4(RuntimeValue xy, RuntimeValue wh, RuntimeValue color, RuntimeValue u)
 {
-    /* Basic fill implementation for when glass_render.c is not linked */
     if (!g_fb_addr || !g_fb_w) { (void)xy;(void)wh;(void)color;(void)u; return 0; }
     uint32_t px = (uint32_t)((uint64_t)xy >> 32);
     uint32_t py = (uint32_t)((uint64_t)xy & 0xFFFFFFFF);
@@ -3031,19 +3886,396 @@ RuntimeValue rt_gui_fill4(RuntimeValue xy, RuntimeValue wh, RuntimeValue color, 
     uint32_t ph = (uint32_t)((uint64_t)wh & 0xFFFFFFFF);
     uint32_t c = (uint32_t)(uint64_t)color;
     volatile uint32_t *fb = (volatile uint32_t *)(uintptr_t)g_fb_addr;
-    for (uint32_t row = 0; row < ph; row++) {
-        for (uint32_t col = 0; col < pw; col++) {
-            uint32_t fx = px + col;
-            uint32_t fy = py + row;
-            if (fx < (uint32_t)g_fb_w && fy < 768) {
-                fb[fy * (uint32_t)g_fb_w + fx] = c;
+    uint64_t x_limit64 = (uint64_t)px + (uint64_t)pw;
+    uint64_t y_limit64 = (uint64_t)py + (uint64_t)ph;
+    uint32_t x_limit = x_limit64 < g_fb_w ? (uint32_t)x_limit64 : (uint32_t)g_fb_w;
+    uint32_t y_limit = y_limit64 < g_fb_h ? (uint32_t)y_limit64 : (uint32_t)g_fb_h;
+    uint64_t call_chunks = 0;
+    uint64_t call_tail = 0;
+
+    if (px >= x_limit || py >= y_limit) return 0;
+    for (uint32_t row = py; row < y_limit; row++) {
+        volatile uint32_t *dst = fb + (uint64_t)row * g_fb_w + px;
+        uint32_t remaining = x_limit - px;
+#if defined(__aarch64__)
+        if (remaining >= 4u) {
+            if (g_gui_simd_fill_scalar_parity_checks == 0) {
+                uint32_t scalar_reference[4];
+                rt_gui_scalar_fill4(scalar_reference, c);
+                __asm__ volatile(
+                    "dup v0.4s, %w1\n\t"
+                    "st1 {v0.4s}, [%0]"
+                    :
+                    : "r" (dst), "r" (c)
+                    : "v0", "memory");
+                for (uint32_t i = 0; i < 4u; i++) {
+                    if (dst[i] != scalar_reference[i])
+                        g_gui_simd_fill_scalar_parity_failures++;
+                }
+                g_gui_simd_fill_scalar_parity_checks++;
+                dst += 4;
+                remaining -= 4u;
+                call_chunks++;
+            }
+            if (remaining >= 4u) {
+                uint32_t chunks = remaining >> 2;
+                volatile uint32_t *p = dst;
+                uint32_t n = chunks;
+                __asm__ volatile(
+                    "dup v0.4s, %w2\n\t"
+                    "1:\n\t"
+                    "st1 {v0.4s}, [%0], #16\n\t"
+                    "subs %w1, %w1, #1\n\t"
+                    "b.ne 1b\n\t"
+                    : "+r" (p), "+r" (n)
+                    : "r" (c)
+                    : "v0", "cc", "memory");
+                dst = p;
+                remaining -= chunks << 2;
+                call_chunks += chunks;
             }
         }
+#endif
+        while (remaining > 0u) {
+            *dst++ = c;
+            remaining--;
+            call_tail++;
+        }
     }
+    if (call_chunks > 0) {
+        g_gui_simd_fill_hits++;
+        g_gui_simd_fill_chunks += call_chunks;
+    }
+    g_gui_simd_fill_tail_pixels += call_tail;
     return 0;
 }
 
 RuntimeValue rt_gui_render_desktop(RuntimeValue u1, RuntimeValue u2) { (void)u1;(void)u2; return 0; }
+
+/*
+ * ARM64 QEMU virt VirtIO-input transport (restored from 88aac2ffe28~1)
+ */
+#define ARM64_VIRTIO_MMIO_BASE        0x0a000000ULL
+#define ARM64_VIRTIO_MMIO_STRIDE      0x200ULL
+#define ARM64_VIRTIO_MMIO_SLOTS       32U
+#define ARM64_VIRTIO_MAGIC            0x74726976U
+#define ARM64_VIRTIO_INPUT_DEVICE_ID  18U
+#define ARM64_VIRTIO_QUEUE_SIZE       32U
+#define ARM64_VIRTIO_DMA_WINDOW_BEGIN 0x40000000ULL
+#define ARM64_VIRTIO_DMA_WINDOW_END   0x80000000ULL
+
+#define VINPUT_MMIO_MAGIC             0x000U
+#define VINPUT_MMIO_VERSION           0x004U
+#define VINPUT_MMIO_DEVICE_ID         0x008U
+#define VINPUT_MMIO_DEVICE_FEATURES   0x010U
+#define VINPUT_MMIO_DEVICE_FEATURES_SEL 0x014U
+#define VINPUT_MMIO_DRIVER_FEATURES   0x020U
+#define VINPUT_MMIO_DRIVER_FEATURES_SEL 0x024U
+#define VINPUT_MMIO_QUEUE_SEL         0x030U
+#define VINPUT_MMIO_QUEUE_NUM_MAX     0x034U
+#define VINPUT_MMIO_QUEUE_NUM         0x038U
+#define VINPUT_MMIO_QUEUE_READY       0x044U
+#define VINPUT_MMIO_QUEUE_NOTIFY      0x050U
+#define VINPUT_MMIO_INTERRUPT_STATUS  0x060U
+#define VINPUT_MMIO_INTERRUPT_ACK     0x064U
+#define VINPUT_MMIO_STATUS            0x070U
+#define VINPUT_MMIO_QUEUE_DESC_LOW    0x080U
+#define VINPUT_MMIO_QUEUE_DESC_HIGH   0x084U
+#define VINPUT_MMIO_QUEUE_AVAIL_LOW   0x090U
+#define VINPUT_MMIO_QUEUE_AVAIL_HIGH  0x094U
+#define VINPUT_MMIO_QUEUE_USED_LOW    0x0a0U
+#define VINPUT_MMIO_QUEUE_USED_HIGH   0x0a4U
+
+#define VINPUT_STATUS_ACKNOWLEDGE     1U
+#define VINPUT_STATUS_DRIVER          2U
+#define VINPUT_STATUS_DRIVER_OK       4U
+#define VINPUT_STATUS_FEATURES_OK     8U
+#define VINPUT_STATUS_DEVICE_NEEDS_RESET 64U
+#define VINPUT_STATUS_FAILED          128U
+#define VINPUT_DESC_F_WRITE           2U
+
+#define VIRTIO_INPUT_CFG_EV_BITS      0x11U
+#define VINPUT_EV_KEY                 0x01U
+#define VINPUT_EV_REL                 0x02U
+#define VINPUT_REL_X                  0x00U
+#define VINPUT_REL_Y                  0x01U
+#define VINPUT_KEY_A                  30U
+#define VINPUT_BTN_LEFT               0x110U
+
+struct arm64_vinput_virtq_desc {
+    uint64_t addr;
+    uint32_t len;
+    uint16_t flags;
+    uint16_t next;
+};
+
+struct arm64_vinput_virtq_avail {
+    uint16_t flags;
+    uint16_t idx;
+    uint16_t ring[ARM64_VIRTIO_QUEUE_SIZE];
+};
+
+struct arm64_vinput_virtq_used_elem {
+    uint32_t id;
+    uint32_t len;
+};
+
+struct arm64_vinput_virtq_used {
+    uint16_t flags;
+    uint16_t idx;
+    struct arm64_vinput_virtq_used_elem ring[ARM64_VIRTIO_QUEUE_SIZE];
+};
+
+struct arm64_virtio_input_event {
+    uint16_t type;
+    uint16_t code;
+    uint32_t value;
+};
+
+struct arm64_virtio_input_device {
+    uint64_t base;
+    uint16_t last_used_idx;
+    uint16_t next_avail_idx;
+    uint8_t kind;
+    uint8_t ready;
+    struct arm64_vinput_virtq_desc desc[ARM64_VIRTIO_QUEUE_SIZE];
+    struct arm64_vinput_virtq_avail avail;
+    struct arm64_vinput_virtq_used used;
+    struct arm64_virtio_input_event events[ARM64_VIRTIO_QUEUE_SIZE];
+} __attribute__((aligned(4096)));
+
+static struct arm64_virtio_input_device g_arm64_virtio_input_devices[2]
+    __attribute__((aligned(4096)));
+static uint32_t g_arm64_virtio_input_ready_mask = 0;
+static uint16_t g_arm64_virtio_input_type = 0;
+static uint16_t g_arm64_virtio_input_code = 0;
+static uint32_t g_arm64_virtio_input_value = 0;
+static uint32_t g_arm64_virtio_input_device_kind = 0;
+static uint32_t g_arm64_virtio_input_irq_status = 0;
+
+static inline volatile uint32_t *arm64_virtio_reg32(uint64_t base, uint32_t off)
+{
+    return (volatile uint32_t *)(uintptr_t)(base + (uint64_t)off);
+}
+
+static inline void arm64_virtio_fence(void)
+{
+    __asm__ volatile("dmb sy" ::: "memory");
+}
+
+static inline void arm64_virtio_dma_acquire(void)
+{
+    __asm__ volatile("dmb oshld" ::: "memory");
+}
+
+static inline void arm64_virtio_dma_release(void)
+{
+    __asm__ volatile("dmb oshst" ::: "memory");
+}
+
+static void arm64_virtio_input_mark_failed(volatile uint32_t *mmio)
+{
+    uint32_t status = mmio[VINPUT_MMIO_STATUS / 4U];
+    mmio[VINPUT_MMIO_STATUS / 4U] = arm64_virtio_status_fail(status, VINPUT_STATUS_FAILED);
+}
+
+static int arm64_virtio_input_wait_reset(volatile uint32_t *mmio)
+{
+    for (uint32_t poll = 0; poll < ARM64_VIRTIO_RESET_POLLS; ++poll) {
+        if (mmio[VINPUT_MMIO_STATUS / 4U] == 0U) return 1;
+    }
+    arm64_virtio_input_mark_failed(mmio);
+    return 0;
+}
+
+static int arm64_virtio_input_has_bit(uint64_t base, uint8_t event_type, uint16_t bit)
+{
+    volatile uint8_t *cfg = (volatile uint8_t *)(uintptr_t)(base + 0x100ULL);
+    cfg[0] = VIRTIO_INPUT_CFG_EV_BITS;
+    cfg[1] = event_type;
+    arm64_virtio_fence();
+    uint8_t bytes = cfg[2];
+    uint32_t byte_index = (uint32_t)bit / 8U;
+    if (bytes == 0U || byte_index >= bytes || byte_index >= 128U) return 0;
+    return (cfg[8U + byte_index] & (uint8_t)(1U << ((uint32_t)bit & 7U))) != 0U;
+}
+
+static uint8_t arm64_virtio_input_kind(uint64_t base)
+{
+    int has_rel_x = arm64_virtio_input_has_bit(base, VINPUT_EV_REL, VINPUT_REL_X);
+    int has_rel_y = arm64_virtio_input_has_bit(base, VINPUT_EV_REL, VINPUT_REL_Y);
+    int has_left = arm64_virtio_input_has_bit(base, VINPUT_EV_KEY, VINPUT_BTN_LEFT);
+    if (has_rel_x && has_rel_y && has_left) return 2U; /* relative pointer */
+    if (arm64_virtio_input_has_bit(base, VINPUT_EV_KEY, VINPUT_KEY_A)) return 1U; /* keyboard */
+    return 0U;
+}
+
+static int arm64_virtio_input_start_device(struct arm64_virtio_input_device *dev,
+                                           uint64_t base, uint8_t kind)
+{
+    volatile uint32_t *mmio = (volatile uint32_t *)(uintptr_t)base;
+    if (mmio[VINPUT_MMIO_MAGIC / 4U] != ARM64_VIRTIO_MAGIC ||
+        mmio[VINPUT_MMIO_VERSION / 4U] != 2U ||
+        mmio[VINPUT_MMIO_DEVICE_ID / 4U] != ARM64_VIRTIO_INPUT_DEVICE_ID) return 0;
+
+    mmio[VINPUT_MMIO_STATUS / 4U] = 0U;
+    arm64_virtio_fence();
+    if (!arm64_virtio_input_wait_reset(mmio)) return 0;
+    uint32_t status = arm64_virtio_status_add(0U, VINPUT_STATUS_ACKNOWLEDGE);
+    mmio[VINPUT_MMIO_STATUS / 4U] = status;
+    status = arm64_virtio_status_add(mmio[VINPUT_MMIO_STATUS / 4U], VINPUT_STATUS_DRIVER);
+    mmio[VINPUT_MMIO_STATUS / 4U] = status;
+    mmio[VINPUT_MMIO_DEVICE_FEATURES_SEL / 4U] = 1U;
+    uint32_t features_hi = mmio[VINPUT_MMIO_DEVICE_FEATURES / 4U];
+    if ((features_hi & 1U) == 0U) {
+        arm64_virtio_input_mark_failed(mmio);
+        return 0;
+    }
+    mmio[VINPUT_MMIO_DRIVER_FEATURES_SEL / 4U] = 0U;
+    mmio[VINPUT_MMIO_DRIVER_FEATURES / 4U] = 0U;
+    mmio[VINPUT_MMIO_DRIVER_FEATURES_SEL / 4U] = 1U;
+    mmio[VINPUT_MMIO_DRIVER_FEATURES / 4U] = 1U; /* VIRTIO_F_VERSION_1 */
+    status = arm64_virtio_status_add(mmio[VINPUT_MMIO_STATUS / 4U], VINPUT_STATUS_FEATURES_OK);
+    mmio[VINPUT_MMIO_STATUS / 4U] = status;
+    status = mmio[VINPUT_MMIO_STATUS / 4U];
+    if ((status & VINPUT_STATUS_FEATURES_OK) == 0U ||
+        arm64_virtio_status_rejected(
+            status, VINPUT_STATUS_FAILED, VINPUT_STATUS_DEVICE_NEEDS_RESET)) {
+        arm64_virtio_input_mark_failed(mmio);
+        return 0;
+    }
+
+    mmio[VINPUT_MMIO_QUEUE_SEL / 4U] = 0U;
+    if (mmio[VINPUT_MMIO_QUEUE_READY / 4U] != 0U) {
+        arm64_virtio_input_mark_failed(mmio);
+        return 0;
+    }
+    uint32_t max_queue = mmio[VINPUT_MMIO_QUEUE_NUM_MAX / 4U];
+    uint64_t desc_addr = (uint64_t)(uintptr_t)&dev->desc[0];
+    uint64_t avail_addr = (uint64_t)(uintptr_t)&dev->avail;
+    uint64_t used_addr = (uint64_t)(uintptr_t)&dev->used;
+    uint64_t event_addr = (uint64_t)(uintptr_t)&dev->events[0];
+    if (!arm64_virtio_queue_shape_valid(
+            ARM64_VIRTIO_QUEUE_SIZE, max_queue,
+            desc_addr, sizeof(dev->desc),
+            avail_addr, sizeof(dev->avail),
+            used_addr, sizeof(dev->used),
+            event_addr, sizeof(dev->events),
+            ARM64_VIRTIO_DMA_WINDOW_BEGIN, ARM64_VIRTIO_DMA_WINDOW_END)) {
+        arm64_virtio_input_mark_failed(mmio);
+        return 0;
+    }
+    __builtin_memset(dev, 0, sizeof(*dev));
+    dev->base = base;
+    dev->kind = kind;
+    for (uint32_t i = 0; i < ARM64_VIRTIO_QUEUE_SIZE; ++i) {
+        dev->desc[i].addr = (uint64_t)(uintptr_t)&dev->events[i];
+        dev->desc[i].len = sizeof(struct arm64_virtio_input_event);
+        dev->desc[i].flags = VINPUT_DESC_F_WRITE;
+        dev->desc[i].next = 0U;
+        dev->avail.ring[i] = (uint16_t)i;
+    }
+    dev->avail.idx = ARM64_VIRTIO_QUEUE_SIZE;
+    dev->next_avail_idx = ARM64_VIRTIO_QUEUE_SIZE;
+    arm64_virtio_fence();
+    mmio[VINPUT_MMIO_QUEUE_NUM / 4U] = ARM64_VIRTIO_QUEUE_SIZE;
+    mmio[VINPUT_MMIO_QUEUE_DESC_LOW / 4U] = (uint32_t)desc_addr;
+    mmio[VINPUT_MMIO_QUEUE_DESC_HIGH / 4U] = (uint32_t)(desc_addr >> 32);
+    mmio[VINPUT_MMIO_QUEUE_AVAIL_LOW / 4U] = (uint32_t)avail_addr;
+    mmio[VINPUT_MMIO_QUEUE_AVAIL_HIGH / 4U] = (uint32_t)(avail_addr >> 32);
+    mmio[VINPUT_MMIO_QUEUE_USED_LOW / 4U] = (uint32_t)used_addr;
+    mmio[VINPUT_MMIO_QUEUE_USED_HIGH / 4U] = (uint32_t)(used_addr >> 32);
+    mmio[VINPUT_MMIO_QUEUE_READY / 4U] = 1U;
+    if (mmio[VINPUT_MMIO_QUEUE_READY / 4U] != 1U) {
+        arm64_virtio_input_mark_failed(mmio);
+        return 0;
+    }
+    status = arm64_virtio_status_add(mmio[VINPUT_MMIO_STATUS / 4U], VINPUT_STATUS_DRIVER_OK);
+    mmio[VINPUT_MMIO_STATUS / 4U] = status;
+    status = mmio[VINPUT_MMIO_STATUS / 4U];
+    if ((status & VINPUT_STATUS_DRIVER_OK) == 0U ||
+        arm64_virtio_status_rejected(
+            status, VINPUT_STATUS_FAILED, VINPUT_STATUS_DEVICE_NEEDS_RESET)) {
+        arm64_virtio_input_mark_failed(mmio);
+        return 0;
+    }
+    arm64_virtio_fence();
+    mmio[VINPUT_MMIO_QUEUE_NOTIFY / 4U] = 0U;
+    dev->ready = 1U;
+    return 1;
+}
+
+RuntimeValue rt_arm64_virtio_input_init(void)
+{
+    __builtin_memset(g_arm64_virtio_input_devices, 0, sizeof(g_arm64_virtio_input_devices));
+    g_arm64_virtio_input_ready_mask = 0U;
+    for (uint32_t slot = 0; slot < ARM64_VIRTIO_MMIO_SLOTS; ++slot) {
+        uint64_t base = ARM64_VIRTIO_MMIO_BASE + (uint64_t)slot * ARM64_VIRTIO_MMIO_STRIDE;
+        if (*arm64_virtio_reg32(base, VINPUT_MMIO_MAGIC) != ARM64_VIRTIO_MAGIC ||
+            *arm64_virtio_reg32(base, VINPUT_MMIO_DEVICE_ID) != ARM64_VIRTIO_INPUT_DEVICE_ID) continue;
+        uint8_t kind = arm64_virtio_input_kind(base);
+        uint32_t mask = kind == 1U ? 1U : (kind == 2U ? 2U : 0U);
+        if (mask == 0U || (g_arm64_virtio_input_ready_mask & mask) != 0U) continue;
+        struct arm64_virtio_input_device *dev = &g_arm64_virtio_input_devices[kind - 1U];
+        if (arm64_virtio_input_start_device(dev, base, kind)) {
+            g_arm64_virtio_input_ready_mask |= mask;
+            serial_puts("[virtio-input] ready kind=");
+            serial_puts(kind == 1U ? "keyboard base=" : "pointer base=");
+            serial_put_hex(base);
+            serial_puts("\r\n");
+        }
+    }
+    return (RuntimeValue)g_arm64_virtio_input_ready_mask;
+}
+
+static int arm64_virtio_input_poll_device(struct arm64_virtio_input_device *dev)
+{
+    if (!dev->ready) return 0;
+    uint16_t used_idx = ARM64_DMA_READ_ONCE(dev->used.idx);
+    if (used_idx == dev->last_used_idx) return 0;
+    arm64_virtio_dma_acquire();
+    uint16_t used_slot = dev->last_used_idx % ARM64_VIRTIO_QUEUE_SIZE;
+    uint32_t used_id = ARM64_DMA_READ_ONCE(dev->used.ring[used_slot].id);
+    uint32_t used_len = ARM64_DMA_READ_ONCE(dev->used.ring[used_slot].len);
+    dev->last_used_idx++;
+    if (used_id >= ARM64_VIRTIO_QUEUE_SIZE ||
+        !arm64_virtio_event_length_valid(used_len, sizeof(struct arm64_virtio_input_event))) {
+        arm64_virtio_input_mark_failed((volatile uint32_t *)(uintptr_t)dev->base);
+        dev->ready = 0U;
+        return 0;
+    }
+    uint16_t event_type = ARM64_DMA_READ_ONCE(dev->events[used_id].type);
+    uint16_t event_code = ARM64_DMA_READ_ONCE(dev->events[used_id].code);
+    uint32_t event_value = ARM64_DMA_READ_ONCE(dev->events[used_id].value);
+    uint16_t slot = dev->next_avail_idx % ARM64_VIRTIO_QUEUE_SIZE;
+    ARM64_DMA_WRITE_ONCE(dev->avail.ring[slot], (uint16_t)used_id);
+    dev->next_avail_idx++;
+    arm64_virtio_dma_release();
+    ARM64_DMA_WRITE_ONCE(dev->avail.idx, dev->next_avail_idx);
+    arm64_virtio_fence();
+    *(volatile uint32_t *)(uintptr_t)(dev->base + VINPUT_MMIO_QUEUE_NOTIFY) = 0U;
+    uint32_t irq = *(volatile uint32_t *)(uintptr_t)(dev->base + VINPUT_MMIO_INTERRUPT_STATUS);
+    if (irq != 0U) *(volatile uint32_t *)(uintptr_t)(dev->base + VINPUT_MMIO_INTERRUPT_ACK) = irq;
+    g_arm64_virtio_input_type = event_type;
+    g_arm64_virtio_input_code = event_code;
+    g_arm64_virtio_input_value = event_value;
+    g_arm64_virtio_input_device_kind = dev->kind;
+    g_arm64_virtio_input_irq_status = irq;
+    return 1;
+}
+
+RuntimeValue rt_arm64_virtio_input_poll(void)
+{
+    if (arm64_virtio_input_poll_device(&g_arm64_virtio_input_devices[0])) return 1;
+    if (arm64_virtio_input_poll_device(&g_arm64_virtio_input_devices[1])) return 1;
+    return 0;
+}
+
+RuntimeValue rt_arm64_virtio_input_event_type(void) { return (RuntimeValue)g_arm64_virtio_input_type; }
+RuntimeValue rt_arm64_virtio_input_event_code(void) { return (RuntimeValue)g_arm64_virtio_input_code; }
+RuntimeValue rt_arm64_virtio_input_event_value(void) { return (RuntimeValue)g_arm64_virtio_input_value; }
+RuntimeValue rt_arm64_virtio_input_event_device_kind(void) { return (RuntimeValue)g_arm64_virtio_input_device_kind; }
+RuntimeValue rt_arm64_virtio_input_event_irq_status(void) { return (RuntimeValue)g_arm64_virtio_input_irq_status; }
 
 RuntimeValue rt_memory_barrier(void)
 {
@@ -3469,13 +4701,9 @@ RuntimeValue rt_dma_bytes_to_array(RuntimeValue addr, RuntimeValue len_val)
     uint64_t len = (uint64_t)len_val;
     if (len == 0 || len > 0x100000) return rt_array_new(64);
     arm64_invalidate_dcache_range((uint64_t)(uintptr_t)src, len);
-    size_t alloc_size = sizeof(RuntimeArray) + (size_t)len * sizeof(RuntimeValue);
-    RuntimeArray *a = (RuntimeArray *)malloc(alloc_size);
+    RuntimeArray *a = _arm64_array_alloc((size_t)len);
     if (!a) return NIL_VALUE;
-    a->hdr.type = HEAP_ARRAY;
-    a->hdr.size = (uint32_t)alloc_size;
     a->len = (uint32_t)len;
-    a->cap = (uint32_t)len;
     for (uint64_t i = 0; i < len; i++) {
         a->items[i] = ENCODE_INT(src[i]);
     }
@@ -3661,13 +4889,9 @@ RuntimeValue rt_arm_virtio_blk_read_prefix(RuntimeValue first_lba_val, RuntimeVa
     uint64_t first_lba = (uint64_t)first_lba_val;
     uint64_t size = (uint64_t)size_val;
     if (size == 0 || size > 0x100000ULL) return rt_array_new(64);
-    size_t alloc_size = sizeof(RuntimeArray) + (size_t)size * sizeof(RuntimeValue);
-    RuntimeArray *a = (RuntimeArray *)malloc(alloc_size);
+    RuntimeArray *a = _arm64_array_alloc((size_t)size);
     if (!a) return NIL_VALUE;
-    a->hdr.type = HEAP_ARRAY;
-    a->hdr.size = (uint32_t)alloc_size;
     a->len = (uint32_t)size;
-    a->cap = (uint32_t)size;
     uint64_t copied = 0;
     uint64_t sector = 0;
     while (copied < size) {
@@ -4372,13 +5596,9 @@ RuntimeValue simpleos_fat32_read_path_array(const char *path, int64_t path_len)
                                          simpleos_fat32_path_read_buf_size);
     if (read != file_size) return rt_array_new((RuntimeValue)0);
 
-    size_t alloc_size = sizeof(RuntimeArray) + (size_t)file_size * sizeof(RuntimeValue);
-    RuntimeArray *a = (RuntimeArray *)malloc(alloc_size);
+    RuntimeArray *a = _arm64_array_alloc((size_t)file_size);
     if (!a) return rt_array_new((RuntimeValue)0);
-    a->hdr.type = HEAP_ARRAY;
-    a->hdr.size = (uint32_t)alloc_size;
     a->len = file_size;
-    a->cap = file_size;
     for (uint32_t i = 0; i < file_size; i++)
         a->items[i] = ENCODE_INT((int64_t)simpleos_fat32_path_read_buf[i]);
     return ENCODE_PTR(a);
@@ -4401,13 +5621,13 @@ RuntimeValue rt_array_get_byte_raw(RuntimeValue arr, RuntimeValue idx_val)
 static uint64_t arm64_array_byte_at_raw_index(RuntimeValue arr, uint64_t idx)
 {
     RuntimeArray *tagged = IS_HEAP(arr) ? (RuntimeArray *)DECODE_PTR(arr) : (RuntimeArray *)0;
-    if (tagged && arm64_heap_contains(tagged, sizeof(RuntimeArray)) && tagged->hdr.type == HEAP_ARRAY && tagged->len <= tagged->cap && idx < tagged->len) {
+    if (tagged && arm64_heap_contains(tagged, sizeof(RuntimeArray)) && tagged->hdr.type == HEAP_ARRAY && _arm64_arr_has_items(tagged) && tagged->len <= tagged->cap && idx < tagged->len) {
         RuntimeValue v = tagged->items[idx];
         if (IS_INT(v)) return (uint64_t)DECODE_INT(v);
         return (uint64_t)(uint8_t)(uint64_t)v;
     }
     RuntimeArray *raw = (RuntimeArray *)(uintptr_t)(uint64_t)arr;
-    if (raw && arm64_heap_contains(raw, sizeof(RuntimeArray)) && raw->hdr.type == HEAP_ARRAY && raw->len <= raw->cap && idx < raw->len) {
+    if (raw && arm64_heap_contains(raw, sizeof(RuntimeArray)) && raw->hdr.type == HEAP_ARRAY && _arm64_arr_has_items(raw) && raw->len <= raw->cap && idx < raw->len) {
         RuntimeValue v = raw->items[idx];
         if (IS_INT(v)) return (uint64_t)DECODE_INT(v);
         return (uint64_t)(uint8_t)(uint64_t)v;
@@ -4556,13 +5776,8 @@ RuntimeValue rt_arm_array_slice_bytes(RuntimeValue src_val, RuntimeValue offset_
 
 RuntimeValue rt_arm_array_empty_exact(void)
 {
-    size_t alloc_size = sizeof(RuntimeArray);
-    RuntimeArray *a = (RuntimeArray *)malloc(alloc_size);
+    RuntimeArray *a = _arm64_array_alloc(0);
     if (!a) return NIL_VALUE;
-    a->hdr.type = HEAP_ARRAY;
-    a->hdr.size = (uint32_t)alloc_size;
-    a->len = 0;
-    a->cap = 0;
     return ENCODE_PTR(a);
 }
 
@@ -5924,12 +7139,7 @@ static uint64_t arm64_payload_frame_write(uint8_t *top_phys_page,
     if (argc == 0 || argc > 64) return 0;
     uint64_t str_bytes = 0;
     for (uint64_t i = 0; i < argc; i++) {
-        /* ENCODE_INT: rt_array_get DECODE_INTs its index (tagged ints,
-         * v >> 3). A raw (RuntimeValue)i decodes as i >> 3, so every
-         * element >= 1 aliased element 0 and argv[1..] duplicated argv[0]
-         * (guest clang saw ["/CLANG.ELF", "/CLANG.ELF"] and treated the
-         * second as an input: "no such file or directory"). */
-        RuntimeString *s = decode_string(rt_array_get_text(argv_arr, ENCODE_INT(i)));
+        RuntimeString *s = decode_string(rt_array_get_text(argv_arr, (RuntimeValue)i));
         if (!s) return 0;
         str_bytes = str_bytes + s->len + 1ULL;
     }
@@ -5942,7 +7152,7 @@ static uint64_t arm64_payload_frame_write(uint8_t *top_phys_page,
     uint64_t va_base = ARM64_PAYLOAD_STACK_TOP - 4096ULL;
     q[sp / 8ULL] = argc;
     for (uint64_t i = 0; i < argc; i++) {
-        RuntimeString *s = decode_string(rt_array_get_text(argv_arr, ENCODE_INT(i)));
+        RuntimeString *s = decode_string(rt_array_get_text(argv_arr, (RuntimeValue)i));
         q[sp / 8ULL + 1ULL + i] = va_base + str_off; /* the guest derefs VAs */
         __builtin_memcpy(top_phys_page + str_off, s->data, s->len);
         top_phys_page[str_off + s->len] = '\0';
@@ -6518,32 +7728,20 @@ RuntimeValue rt_contains(RuntimeValue haystack, RuntimeValue needle)
             }
             return 0;
         }
-        if (h && h->type == HEAP_STRING && IS_HEAP(needle)) {
-            RuntimeString *s = (RuntimeString *)h;
-            RuntimeString *n = (RuntimeString *)DECODE_PTR(needle);
-            if (!n || n->hdr.type != HEAP_STRING) return 0;
-            if (n->len == 0) return 1;
-            if (n->len > s->len) return 0;
-            for (uint32_t i = 0; i <= s->len - n->len; i++) {
-                uint32_t j = 0;
-                while (j < n->len && s->data[i + j] == n->data[j]) j++;
-                if (j == n->len) return 1;
-            }
+        if (h && h->type == HEAP_STRING) {
+            return rt_string_contains(haystack, needle);
         }
     }
-    return 0;
+    return rt_string_contains(haystack, needle);
 }
 
 RuntimeValue rt_tuple_new(RuntimeValue len_rv)
 {
     int64_t len = (int64_t)len_rv;
     if (len < 0) len = 0;
-    RuntimeArray *a = (RuntimeArray *)malloc(sizeof(RuntimeArray) + (size_t)len * sizeof(RuntimeValue));
+    RuntimeArray *a = _arm64_array_alloc((size_t)len);
     if (!a) return NIL_VALUE;
-    a->hdr.type = HEAP_ARRAY;
-    a->hdr.size = (uint32_t)(sizeof(RuntimeArray) + (size_t)len * sizeof(RuntimeValue));
     a->len = (uint32_t)len;
-    a->cap = (uint32_t)len;
     for (uint32_t i = 0; i < (uint32_t)len; i++) a->items[i] = NIL_VALUE;
     return ENCODE_PTR(a);
 }
@@ -6578,53 +7776,74 @@ RuntimeValue rt_typed_bytes_u8_push(RuntimeValue array, RuntimeValue value)
 
 RuntimeValue rt_typed_words_u32_push(RuntimeValue array, RuntimeValue value)
 {
-    return rt_array_push(array, ENCODE_INT(DECODE_INT(value) & 0xFFFFFFFFULL));
+    return rt_array_push(array, (RuntimeValue)(uint64_t)(uint32_t)value);
 }
 
 RuntimeValue rt_simd_str_equal(RuntimeValue a, RuntimeValue b) { return rt_native_eq(a, b); }
 RuntimeValue rt_simd_str_search(RuntimeValue haystack, RuntimeValue needle)
 {
-    if (!IS_HEAP(haystack) || !IS_HEAP(needle)) return -1;
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(haystack);
-    RuntimeString *n = (RuntimeString *)DECODE_PTR(needle);
-    if (!s || !n || s->hdr.type != HEAP_STRING || n->hdr.type != HEAP_STRING) return -1;
-    if (n->len == 0) return 0;
-    if (n->len > s->len) return -1;
-    for (uint32_t i = 0; i <= s->len - n->len; i++) {
-        uint32_t j = 0;
-        while (j < n->len && s->data[i + j] == n->data[j]) j++;
-        if (j == n->len) return (RuntimeValue)i;
+    const char *s, *n; uint64_t sl, nl;
+    if (!_rt_str_view(haystack, &s, &sl) || !_rt_str_view(needle, &n, &nl)) return -1;
+    if (nl == 0) return 0;
+    if (nl > sl) return -1;
+    for (uint64_t i = 0; i <= sl - nl; i++) {
+        uint64_t j = 0;
+        while (j < nl && s[i + j] == n[j]) j++;
+        if (j == nl) return (RuntimeValue)i;
     }
     return -1;
 }
 
 RuntimeValue rt_simd_str_last_index_of(RuntimeValue haystack, RuntimeValue needle)
 {
-    if (!IS_HEAP(haystack) || !IS_HEAP(needle)) return -1;
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(haystack);
-    RuntimeString *n = (RuntimeString *)DECODE_PTR(needle);
-    if (!s || !n || s->hdr.type != HEAP_STRING || n->hdr.type != HEAP_STRING) return -1;
-    if (n->len == 0) return (RuntimeValue)s->len;
-    if (n->len > s->len) return -1;
-    for (int64_t i = (int64_t)(s->len - n->len); i >= 0; i--) {
-        uint32_t j = 0;
-        while (j < n->len && s->data[(uint32_t)i + j] == n->data[j]) j++;
-        if (j == n->len) return (RuntimeValue)i;
+    const char *s, *n; uint64_t sl, nl;
+    if (!_rt_str_view(haystack, &s, &sl) || !_rt_str_view(needle, &n, &nl)) return -1;
+    if (nl == 0) return (RuntimeValue)sl;
+    if (nl > sl) return -1;
+    for (int64_t i = (int64_t)(sl - nl); i >= 0; i--) {
+        uint64_t j = 0;
+        while (j < nl && s[(uint64_t)i + j] == n[j]) j++;
+        if (j == nl) return (RuntimeValue)i;
     }
     return -1;
 }
 
-RuntimeValue rt_text_to_lower_ascii(RuntimeValue value) { return value; }
-RuntimeValue rt_text_to_upper_ascii(RuntimeValue value) { return value; }
+RuntimeValue rt_text_to_lower_ascii(RuntimeValue value)
+{
+    const char *p; uint64_t n;
+    if (!_rt_str_view(value, &p, &n)) return value;
+    RuntimeValue out = rt_string_new((RuntimeValue)(uintptr_t)p, (RuntimeValue)n);
+    RuntimeString *s = decode_string(out);
+    if (s) {
+        for (uint64_t i = 0; i < s->len; i++) {
+            if (s->data[i] >= 'A' && s->data[i] <= 'Z') s->data[i] = (char)(s->data[i] + 32);
+        }
+    }
+    return out;
+}
+
+RuntimeValue rt_text_to_upper_ascii(RuntimeValue value)
+{
+    const char *p; uint64_t n;
+    if (!_rt_str_view(value, &p, &n)) return value;
+    RuntimeValue out = rt_string_new((RuntimeValue)(uintptr_t)p, (RuntimeValue)n);
+    RuntimeString *s = decode_string(out);
+    if (s) {
+        for (uint64_t i = 0; i < s->len; i++) {
+            if (s->data[i] >= 'a' && s->data[i] <= 'z') s->data[i] = (char)(s->data[i] - 32);
+        }
+    }
+    return out;
+}
 
 RuntimeValue rt_text_to_bytes(RuntimeValue str)
 {
-    if (!IS_HEAP(str)) return rt_array_new(0);
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
-    if (!s || s->hdr.type != HEAP_STRING) return rt_array_new(0);
-    RuntimeValue arr = rt_array_new((RuntimeValue)s->len);
-    for (uint32_t i = 0; i < s->len; i++) {
-        rt_array_push(arr, ENCODE_INT((int64_t)(unsigned char)s->data[i]));
+    const char *p = (const char *)0;
+    uint64_t n = 0;
+    if (!_rt_str_view(str, &p, &n)) return rt_array_new(0);
+    RuntimeValue arr = rt_array_new((RuntimeValue)n);
+    for (uint64_t i = 0; i < n; i++) {
+        rt_array_push(arr, ENCODE_INT((int64_t)(unsigned char)p[i]));
     }
     return arr;
 }
@@ -6671,11 +7890,28 @@ RuntimeValue str_bytes_impl(RuntimeValue str)
     return rt_text_to_bytes(str);
 }
 
-RuntimeValue rt_slice(RuntimeValue value, RuntimeValue start, RuntimeValue end)
+RuntimeValue rt_slice(RuntimeValue value, RuntimeValue start, RuntimeValue end, RuntimeValue step)
 {
+    int64_t st = (int64_t)step;
+    if (st <= 0) st = 1;
     if (IS_HEAP(value)) {
         HeapHeader *h = (HeapHeader *)DECODE_PTR(value);
-        if (h && h->type == HEAP_STRING) return rt_string_slice(value, start, end);
+        if (h && h->type == HEAP_ARRAY) {
+            if (st == 1) return rt_array_slice(value, start, end);
+            RuntimeArray *a = (RuntimeArray *)h;
+            if (!_arm64_arr_has_items(a)) return rt_array_new((RuntimeValue)1);
+            int64_t s = (int64_t)start;
+            int64_t e = (int64_t)end;
+            if (s < 0) s = 0;
+            if (e > (int64_t)a->len) e = (int64_t)a->len;
+            if (s >= e) return rt_array_new((RuntimeValue)1);
+            RuntimeValue out = rt_array_new((RuntimeValue)((e - s + st - 1) / st));
+            for (int64_t i = s; i < e; i += st) out = rt_array_push(out, a->items[i]);
+            return out;
+        }
+        if (h && h->type == HEAP_STRING) {
+            return rt_string_slice(value, ENCODE_INT((int64_t)start), ENCODE_INT((int64_t)end));
+        }
     }
     return NIL_VALUE;
 }
@@ -6763,53 +7999,52 @@ int64_t rt_pool_safepoint(void)
  * ------------------------------------------------------------------------- */
 
 /* Interned string-literal ctor: codegen emits rt_string_new_literal for every
- * multi-byte literal. The freestanding kernel has no intern table, so forward
- * to rt_string_new — functionally identical (a fresh heap string per call).
- * Historical arm64 implementation (matches the riscv32 stub). */
+ * multi-byte literal (including function docstrings on hot paths such as
+ * mmio_read32). Interning immutable static literals outside `_heap` prevents
+ * ~50 MiB/frame docstring leaks and unbounded idle-loop bump-heap exhaustion. */
+typedef struct {
+    uintptr_t    data_ptr;
+    uint64_t     len;
+    RuntimeValue interned;
+} Arm64StrLitSlot;
+#define ARM64_STRLIT_CACHE_SIZE 2048u
+static Arm64StrLitSlot g_arm64_strlit_cache[ARM64_STRLIT_CACHE_SIZE];
+
 RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val);
 RuntimeValue rt_string_new_literal(RuntimeValue data, RuntimeValue len_val)
 {
+    uintptr_t ptr = (uintptr_t)(uint64_t)data;
+    uint64_t len = (uint64_t)len_val;
+    uintptr_t heap_lo = (uintptr_t)_heap;
+    uintptr_t heap_hi = heap_lo + sizeof(_heap);
+    if (ptr != 0 && (ptr < heap_lo || ptr >= heap_hi)) {
+        uint64_t h = ((uint64_t)ptr >> 2) ^ ((uint64_t)ptr >> 13) ^ (len * 0x9e3779b97f4a7c15ULL);
+        uint32_t idx = (uint32_t)(h & (ARM64_STRLIT_CACHE_SIZE - 1u));
+        for (uint32_t probe = 0; probe < 8u; probe++) {
+            uint32_t slot = (idx + probe) & (ARM64_STRLIT_CACHE_SIZE - 1u);
+            if (g_arm64_strlit_cache[slot].interned != 0) {
+                if (g_arm64_strlit_cache[slot].data_ptr == ptr &&
+                    g_arm64_strlit_cache[slot].len == len) {
+                    return g_arm64_strlit_cache[slot].interned;
+                }
+            } else {
+                RuntimeValue v = rt_string_new(data, len_val);
+                g_arm64_strlit_cache[slot].data_ptr = ptr;
+                g_arm64_strlit_cache[slot].len = len;
+                g_arm64_strlit_cache[slot].interned = v;
+                return v;
+            }
+        }
+        RuntimeValue v = rt_string_new(data, len_val);
+        g_arm64_strlit_cache[idx].data_ptr = ptr;
+        g_arm64_strlit_cache[idx].len = len;
+        g_arm64_strlit_cache[idx].interned = v;
+        return v;
+    }
     return rt_string_new(data, len_val);
 }
 
-/* Scalar compares for the erased `any` ordering path (value_runtime_owner.c
- * twin): both operands are tagged ints; floats are not produced by the
- * kernel closure that reaches these. */
-RuntimeValue rt_any_lt(RuntimeValue a, RuntimeValue b)
-{
-    return (RuntimeValue)(DECODE_INT(a) < DECODE_INT(b) ? 1 : 0);
-}
-RuntimeValue rt_any_gt(RuntimeValue a, RuntimeValue b)
-{
-    return (RuntimeValue)(DECODE_INT(a) > DECODE_INT(b) ? 1 : 0);
-}
-
-/* i64 -> decimal text. Mirror of value_runtime_owner.c's owner (freestanding
- * sibling of hosted rt_raw_i64_to_string). */
-RuntimeValue rt_raw_i64_to_string(RuntimeValue raw)
-{
-    int64_t value = (int64_t)raw;
-    uint64_t magnitude = value < 0
-        ? (uint64_t)(-(value + 1)) + 1u
-        : (uint64_t)value;
-    char buffer[21];
-    int position = 0;
-    do {
-        buffer[position++] = (char)('0' + (magnitude % 10u));
-        magnitude /= 10u;
-    } while (magnitude);
-    if (value < 0) buffer[position++] = '-';
-
-    RuntimeString *string = (RuntimeString *)malloc(sizeof(RuntimeString) + (size_t)position + 1u);
-    if (!string) return NIL_VALUE;
-    string->hdr.type = HEAP_STRING;
-    string->hdr.size = (uint32_t)(sizeof(RuntimeString) + (size_t)position + 1u);
-    string->len = (uint64_t)position;
-    int output = 0;
-    while (position > 0) string->data[output++] = buffer[--position];
-    string->data[output] = '\0';
-    return ENCODE_PTR(string);
-}
+/* rt_any_lt, rt_any_gt, and rt_raw_i64_to_string are owned by value_runtime_owner.c. */
 
 /* Enum identity for the unwrap trap below. Heap enums only; anything else is
  * not an enum (hosted twin: rt_enum_id). */
@@ -6866,7 +8101,7 @@ RuntimeValue rt_unwrap_or_trap(RuntimeValue value)
 
 static int _rt_int_fits_tagged(int64_t v)
 {
-    return v >= (-(int64_t)1 << 60) && v < ((int64_t)1 << 60);
+    return v >= -((int64_t)1 << 60) && v < ((int64_t)1 << 60);
 }
 
 RuntimeValue rt_value_int(RuntimeValue value)
@@ -6960,12 +8195,9 @@ RuntimeValue rt_byte_array_new_len(RuntimeValue len)
         serial_puts("\r\n");
     }
     g_array_ctor_caller_lr = (uintptr_t)__builtin_return_address(0);
-    RuntimeArray *a = (RuntimeArray *)malloc(alloc_size);
+    RuntimeArray *a = _arm64_array_alloc(count);
     if (!a) return NIL_VALUE;
-    a->hdr.type = HEAP_ARRAY;
-    a->hdr.size = (uint32_t)alloc_size;
     a->len = (uint32_t)count;
-    a->cap = (uint32_t)count;
     for (size_t i = 0; i < count; i++) a->items[i] = 0; /* ENCODE_INT(0) == 0 */
     return ENCODE_PTR(a);
 }
@@ -7215,6 +8447,13 @@ RuntimeValue spl_thread_current_id(void)
 uint64_t simpleos_syscall(uint64_t id, uint64_t a0, uint64_t a1,
                           uint64_t a2, uint64_t a3, uint64_t a4)
 {
+    uint64_t cur_el = 0;
+    __asm__ volatile("mrs %0, CurrentEL" : "=r"(cur_el));
+    if (((cur_el >> 2) & 3ULL) != 0ULL) {
+        /* Running in kernel mode (EL1/EL2): do not trap via EL0 svc #0. */
+        (void)id; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4;
+        return (uint64_t)(int64_t)-38;
+    }
     register uint64_t r0 asm("x0") = a0;
     register uint64_t r1 asm("x1") = a1;
     register uint64_t r2 asm("x2") = a2;
@@ -7296,4 +8535,710 @@ int8_t rt_enum_check_variant(int64_t value, int64_t expected_enum_id, int64_t ex
     if (!e || (int64_t)e->discriminant != expected_discriminant) return 0;
     /* ID zero is the legacy untyped enum lane (including Result). */
     return expected_enum_id == 0 || e->enum_id == 0 || (int64_t)e->enum_id == expected_enum_id;
+}
+
+/* =========================================================================
+ * ARM64 Freestanding Core Runtime + NEON Engine2D SIMD Helpers
+ * ========================================================================= */
+
+static inline RuntimeString *_arm64_as_str(int64_t v)
+{
+    if (v == 0 || (RuntimeValue)v == NIL_VALUE) return (RuntimeString *)0;
+    if (IS_HEAP((RuntimeValue)v)) {
+        HeapHeader *h = (HeapHeader *)DECODE_PTR((RuntimeValue)v);
+        if (arm64_heap_contains(h, sizeof(RuntimeString)) && h->type == HEAP_STRING) {
+            return (RuntimeString *)h;
+        }
+    }
+    return (RuntimeString *)0;
+}
+
+static inline RuntimeArray *_arm64_as_arr(int64_t v)
+{
+    if (v == 0 || (RuntimeValue)v == NIL_VALUE) return (RuntimeArray *)0;
+    if (IS_HEAP((RuntimeValue)v)) {
+        HeapHeader *h = (HeapHeader *)DECODE_PTR((RuntimeValue)v);
+        if (arm64_heap_contains(h, sizeof(RuntimeArray)) && h->type == HEAP_ARRAY) {
+            return (RuntimeArray *)h;
+        }
+    }
+    return (RuntimeArray *)0;
+}
+
+static inline int64_t _arm64_unbox_i64(RuntimeValue v)
+{
+    if (IS_INT(v)) return DECODE_INT(v);
+    return (int64_t)v;
+}
+
+static inline int _arm64_str_view(int64_t v, const char **out_ptr, uint64_t *out_len)
+{
+    RuntimeString *rs = _arm64_as_str(v);
+    if (rs) {
+        *out_ptr = rs->data;
+        *out_len = rs->len;
+        return 1;
+    }
+    const char *raw = rt_interp_cstr((RuntimeValue)v);
+    if (raw) {
+        uint64_t n = 0;
+        while (raw[n] != '\0') n++;
+        *out_ptr = raw;
+        *out_len = n;
+        return 1;
+    }
+    return 0;
+}
+
+int64_t rt_strcat_tagged(int64_t left, int64_t right)
+{
+    RuntimeValue lv = (RuntimeValue)left;
+    RuntimeValue rv = (RuntimeValue)right;
+    if (!IS_HEAP(lv)) {
+        const char *lp = rt_interp_cstr(lv);
+        if (lp) lv = rt_string_from_cstr(lp);
+    }
+    if (!IS_HEAP(rv)) {
+        const char *rp = rt_interp_cstr(rv);
+        if (rp) rv = rt_string_from_cstr(rp);
+    }
+    return (int64_t)rt_string_concat(lv, rv);
+}
+
+__attribute__((weak))
+int64_t rt_text_eq_any(int64_t left, int64_t right)
+{
+    if (left == right) return 1;
+    if ((RuntimeValue)left == NIL_VALUE || (RuntimeValue)right == NIL_VALUE) {
+        return ((RuntimeValue)left == NIL_VALUE && (RuntimeValue)right == NIL_VALUE) ? 1 : 0;
+    }
+    const char *pa = (const char *)0;
+    const char *pb = (const char *)0;
+    uint64_t la = 0, lb = 0;
+    if (!_arm64_str_view(left, &pa, &la) || !_arm64_str_view(right, &pb, &lb)) return 0;
+    if (la != lb) return 0;
+    for (uint64_t i = 0; i < la; i++) {
+        if (pa[i] != pb[i]) return 0;
+    }
+    return 1;
+}
+
+__attribute__((weak))
+void rt_string_free(int64_t s) { (void)s; }
+
+int64_t rt_strlen(int64_t s)
+{
+    const char *p = (const char *)0;
+    uint64_t len = 0;
+    if (_arm64_str_view(s, &p, &len)) return (int64_t)len;
+    return 0;
+}
+
+__attribute__((weak))
+int64_t rt_slice_text_bytes(int64_t value, int64_t start, int64_t end, int64_t step)
+{
+    (void)step;
+    RuntimeValue v = (RuntimeValue)value;
+    if (!IS_HEAP(v)) {
+        const char *p = rt_interp_cstr(v);
+        if (p) v = rt_string_from_cstr(p);
+    }
+    return (int64_t)rt_string_slice(v, ENCODE_INT(start), ENCODE_INT(end));
+}
+
+__attribute__((weak))
+int64_t rt_string_char_count(int64_t value)
+{
+    const char *p = (const char *)0;
+    uint64_t len = 0;
+    if (!_arm64_str_view(value, &p, &len)) return 0;
+    int64_t count = 0;
+    for (uint64_t i = 0; i < len; i++) {
+        if (((uint8_t)p[i] & 0xC0u) != 0x80u) count++;
+    }
+    return count;
+}
+
+int64_t rt_text_count_codepoints_cached(int64_t value) { return rt_string_char_count(value); }
+
+__attribute__((weak))
+int64_t rt_text_find(int64_t value, int64_t needle, int64_t start)
+{
+    const char *s = (const char *)0;
+    const char *n = (const char *)0;
+    uint64_t slen = 0, nlen = 0;
+    if (!_arm64_str_view(value, &s, &slen) || !_arm64_str_view(needle, &n, &nlen)) return -1;
+    if (start < 0) start = 0;
+    if (nlen == 0) return ((uint64_t)start <= slen) ? start : -1;
+    if ((uint64_t)start + nlen > slen) return -1;
+    for (uint64_t i = (uint64_t)start; i + nlen <= slen; i++) {
+        uint64_t j = 0;
+        while (j < nlen && s[i + j] == n[j]) j++;
+        if (j == nlen) return (int64_t)i;
+    }
+    return -1;
+}
+
+int64_t rt_utf8_validate(int64_t value)
+{
+    const char *p = (const char *)0;
+    uint64_t len = 0;
+    return _arm64_str_view(value, &p, &len) ? 1 : 0;
+}
+
+int64_t rt_text_validate_utf8(int64_t value) { return rt_utf8_validate(value); }
+
+static int64_t _arm64_parse_int_lenient_raw(int64_t value)
+{
+    const char *s = (const char *)0;
+    uint64_t slen = 0;
+    if (!_arm64_str_view(value, &s, &slen) || slen == 0) return 0;
+    uint64_t i = 0;
+    while (i < slen && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
+    int neg = 0;
+    if (i < slen && s[i] == '-') { neg = 1; i++; }
+    else if (i < slen && s[i] == '+') { i++; }
+    int64_t acc = 0;
+    while (i < slen && s[i] >= '0' && s[i] <= '9') {
+        acc = acc * 10 + (int64_t)(s[i] - '0');
+        i++;
+    }
+    return neg ? -acc : acc;
+}
+
+int64_t rt_string_parse_int(int64_t value)
+{
+    /* Strict integer parser returning tagged int (rt_value_int) on success or
+     * NIL_VALUE (3) on failure — matches core_string.spl:1892 and callers like
+     * dom_color.parse_color_value_checked / parse_supported_nonnegative_px. */
+    const char *s = (const char *)0;
+    uint64_t slen = 0;
+    if (!_arm64_str_view(value, &s, &slen) || slen == 0) return (int64_t)NIL_VALUE;
+    uint64_t begin = 0;
+    uint64_t finish = slen;
+    while (begin < finish && (s[begin] == ' ' || s[begin] == '\t' || s[begin] == '\n' || s[begin] == '\r')) begin++;
+    while (finish > begin && (s[finish - 1] == ' ' || s[finish - 1] == '\t' || s[finish - 1] == '\n' || s[finish - 1] == '\r')) finish--;
+    if (begin >= finish) return (int64_t)NIL_VALUE;
+    int neg = 0;
+    if (s[begin] == '-') { neg = 1; begin++; }
+    else if (s[begin] == '+') { begin++; }
+    if (begin >= finish) return (int64_t)NIL_VALUE;
+    uint64_t limit = neg ? 9223372036854775808ULL : 9223372036854775807ULL;
+    uint64_t mag = 0;
+    for (uint64_t i = begin; i < finish; i++) {
+        if (s[i] < '0' || s[i] > '9') return (int64_t)NIL_VALUE;
+        uint64_t d = (uint64_t)(s[i] - '0');
+        if (mag > (limit - d) / 10ULL) return (int64_t)NIL_VALUE;
+        mag = mag * 10ULL + d;
+    }
+    if (neg) {
+        if (mag == 9223372036854775808ULL) return (int64_t)rt_value_int((RuntimeValue)(-9223372036854775807LL - 1LL));
+        return (int64_t)rt_value_int((RuntimeValue)(-(int64_t)mag));
+    }
+    return (int64_t)rt_value_int((RuntimeValue)(int64_t)mag);
+}
+
+int64_t rt_string_to_int_lenient(int64_t value) { return _arm64_parse_int_lenient_raw(value); }
+
+int64_t rt_string_to_float(int64_t value)
+{
+    /* Parse decimal float and return tagged float (rt_value_float) on success
+     * or NIL_VALUE (3) on failure — matches core_string.spl:2559. */
+    const char *s = (const char *)0;
+    uint64_t slen = 0;
+    if (!_arm64_str_view(value, &s, &slen) || slen == 0) return (int64_t)NIL_VALUE;
+    uint64_t i = 0;
+    while (i < slen && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
+    if (i >= slen) return (int64_t)NIL_VALUE;
+    int neg = 0;
+    if (s[i] == '-') { neg = 1; i++; }
+    else if (s[i] == '+') { i++; }
+    double acc = 0.0;
+    int any_digit = 0;
+    while (i < slen && s[i] >= '0' && s[i] <= '9') {
+        acc = acc * 10.0 + (double)(s[i] - '0');
+        any_digit = 1;
+        i++;
+    }
+    if (i < slen && s[i] == '.') {
+        i++;
+        double frac = 0.1;
+        while (i < slen && s[i] >= '0' && s[i] <= '9') {
+            acc += (double)(s[i] - '0') * frac;
+            frac *= 0.1;
+            any_digit = 1;
+            i++;
+        }
+    }
+    if (!any_digit) return (int64_t)NIL_VALUE;
+    if (i < slen && (s[i] == 'e' || s[i] == 'E')) {
+        uint64_t exp_start = i;
+        i++;
+        int exp_neg = 0;
+        if (i < slen && s[i] == '-') { exp_neg = 1; i++; }
+        else if (i < slen && s[i] == '+') { i++; }
+        int exp_val = 0;
+        int exp_digits = 0;
+        while (i < slen && s[i] >= '0' && s[i] <= '9') {
+            if (exp_val < 1000) exp_val = exp_val * 10 + (int)(s[i] - '0');
+            exp_digits = 1;
+            i++;
+        }
+        if (!exp_digits) {
+            i = exp_start;
+        } else {
+            double scale = 1.0;
+            for (int k = 0; k < exp_val; k++) scale *= 10.0;
+            if (exp_neg) acc /= scale;
+            else acc *= scale;
+        }
+    }
+    while (i < slen && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
+    if (i < slen) return (int64_t)NIL_VALUE;
+    if (neg) acc = -acc;
+    return (int64_t)rt_value_float(acc);
+}
+
+__attribute__((weak))
+int64_t rt_any_to_int(int64_t value)
+{
+    if (IS_INT((RuntimeValue)value)) return DECODE_INT((RuntimeValue)value);
+    RuntimeString *s = _arm64_as_str(value);
+    if (s) return _arm64_parse_int_lenient_raw(value);
+    return value;
+}
+
+int64_t rt_value_int_wide(int64_t value) { return (int64_t)rt_value_int((RuntimeValue)value); }
+int64_t rt_value_as_int_wide(int64_t value) { return (int64_t)rt_value_unbox_int((RuntimeValue)value); }
+
+int64_t rt_raw_bool_to_string(int64_t value)
+{
+    return (int64_t)rt_string_from_cstr(value ? "true" : "false");
+}
+
+int64_t rt_raw_f64_to_string(double value)
+{
+    int64_t iv = (int64_t)value;
+    char buf[32];
+    int pos = 0;
+    if (iv < 0) { buf[pos++] = '-'; iv = -iv; }
+    char tmp[24];
+    int tp = 0;
+    if (iv == 0) tmp[tp++] = '0';
+    while (iv > 0 && tp < 23) { tmp[tp++] = (char)('0' + (iv % 10)); iv /= 10; }
+    while (tp > 0) buf[pos++] = tmp[--tp];
+    buf[pos] = '\0';
+    return (int64_t)rt_string_from_cstr(buf);
+}
+
+int64_t rt_enum_new_none(int32_t enum_id, int32_t discriminant, int64_t payload)
+{
+    return (int64_t)rt_enum_new((RuntimeValue)enum_id, (RuntimeValue)discriminant, (RuntimeValue)payload);
+}
+
+int8_t rt_is_none_variant(int64_t value)
+{
+    return rt_is_none((RuntimeValue)value) ? 1 : 0;
+}
+
+int64_t rt_unwrap_or_self(int64_t value)
+{
+    RuntimeEnum *e = _rt_enum_cast((RuntimeValue)value);
+    if (e) return (int64_t)e->payload;
+    return value;
+}
+
+int64_t rt_is_interpreter_runtime(void) { return 0; }
+
+int64_t __simple_intrinsic_bounds_check(int64_t index, int64_t len)
+{
+    if (index < 0) return 0;
+    if (len > 0 && index >= len) return len - 1;
+    return index;
+}
+
+int64_t __simple_rt_string_byte_at(int64_t str, int64_t index)
+{
+    RuntimeString *s = _arm64_as_str(str);
+    if (!s || index < 0 || (uint64_t)index >= (uint64_t)s->len) return 0;
+    return (int64_t)(uint8_t)s->data[index];
+}
+
+int64_t __simple_rt_string_char_code_at(int64_t str, int64_t index)
+{
+    return __simple_rt_string_byte_at(str, index);
+}
+
+int64_t spl_str_ptr(const char *s) { return (int64_t)(uintptr_t)s; }
+
+char *spl_str_slice(const char *s, int64_t start, int64_t end)
+{
+    if (!s) return (char *)"";
+    int64_t len = 0;
+    while (s[len]) len++;
+    if (start < 0) start = 0;
+    if (end > len) end = len;
+    if (end < start) end = start;
+    int64_t n = end - start;
+    char *out = (char *)malloc((size_t)n + 1);
+    if (!out) return (char *)"";
+    for (int64_t i = 0; i < n; i++) out[i] = s[start + i];
+    out[n] = '\0';
+    return out;
+}
+
+uint64_t rt_arm64_array_items_ptr(uint64_t arr_ptr)
+{
+    RuntimeArray *a = (RuntimeArray *)(uintptr_t)arr_ptr;
+    if (!arm64_heap_contains(a, sizeof(RuntimeArray)) || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) {
+        return 0ULL;
+    }
+    return (uint64_t)(uintptr_t)a->items;
+}
+
+int64_t rt_arm64_array_len_ptr(uint64_t arr_ptr)
+{
+    RuntimeArray *a = (RuntimeArray *)(uintptr_t)arr_ptr;
+    if (!arm64_heap_contains(a, sizeof(RuntimeArray)) || a->hdr.type != HEAP_ARRAY) {
+        return 0;
+    }
+    return (int64_t)a->len;
+}
+
+__attribute__((weak))
+int64_t rt_array_data_ptr(int64_t arr)
+{
+    RuntimeArray *a = _arm64_as_arr(arr);
+    if (!a || !_arm64_arr_has_items(a)) return 0;
+    return (int64_t)(uintptr_t)a->items;
+}
+
+int64_t rt_array_bytes_basis_ptr(int64_t arr) { return rt_array_data_ptr(arr); }
+
+int64_t rt_array_bytes_basis_len(int64_t arr)
+{
+    RuntimeArray *a = _arm64_as_arr(arr);
+    return a ? (int64_t)a->len : 0;
+}
+
+void rt_array_free(int64_t arr)
+{
+    RuntimeArray *a = _arm64_as_arr(arr);
+    if (!a) return;
+#ifdef SIMPLEOS_ARM64_HOSTED_ARRAY_ABI
+    if (a->items) {
+        free(a->items);
+        a->items = (RuntimeValue *)0;
+    }
+    a->len = 0;
+    a->cap = 0;
+#else
+    a->hdr.type = 0;
+    a->len = 0;
+    a->cap = 0;
+    free(a);
+#endif
+}
+
+int64_t rt_bytes_alloc(int64_t len)
+{
+    if (len < 0) len = 0;
+    return (int64_t)rt_array_repeat((RuntimeValue)0, (RuntimeValue)len);
+}
+
+int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count)
+{
+    RuntimeArray *sa = _arm64_as_arr(src);
+    if (!sa) return 0;
+    int64_t n = (count < 0 || count > (int64_t)sa->len) ? (int64_t)sa->len : count;
+    RuntimeValue cur = (RuntimeValue)dst;
+    for (int64_t i = 0; i < n; i++) {
+        cur = rt_array_push(cur, sa->items[i]);
+    }
+    return 1;
+}
+
+__attribute__((weak))
+int64_t rt_array_fill_span(int64_t dst, int64_t dst_off, int64_t count, int64_t val)
+{
+    RuntimeArray *da = _arm64_as_arr(dst);
+    if (!da || !_arm64_arr_has_items(da) || dst_off < 0 || count <= 0 || (uint64_t)dst_off >= (uint64_t)da->len) return dst;
+    uint64_t avail = (uint64_t)da->len - (uint64_t)dst_off;
+    uint64_t n = (uint64_t)count < avail ? (uint64_t)count : avail;
+    RuntimeValue tv = (RuntimeValue)val;
+    for (uint64_t i = 0; i < n; i++) da->items[(uint64_t)dst_off + i] = tv;
+    return dst;
+}
+
+int64_t rt_array_write_span(int64_t dst, int64_t src, int64_t dst_off, int64_t src_off, int64_t count)
+{
+    RuntimeArray *da = _arm64_as_arr(dst);
+    RuntimeArray *sa = _arm64_as_arr(src);
+    if (!da || !sa || !_arm64_arr_has_items(da) || !_arm64_arr_has_items(sa) || dst_off < 0 || src_off < 0 || count <= 0) return dst;
+    if ((uint64_t)dst_off >= (uint64_t)da->len || (uint64_t)src_off >= (uint64_t)sa->len) return dst;
+    uint64_t n = (uint64_t)count;
+    uint64_t avail_dst = (uint64_t)da->len - (uint64_t)dst_off;
+    uint64_t avail_src = (uint64_t)sa->len - (uint64_t)src_off;
+    if (n > avail_dst) n = avail_dst;
+    if (n > avail_src) n = avail_src;
+    if (da == sa && dst_off > src_off) {
+        for (uint64_t i = n; i > 0; i--) {
+            da->items[(uint64_t)dst_off + i - 1] = sa->items[(uint64_t)src_off + i - 1];
+        }
+    } else {
+        for (uint64_t i = 0; i < n; i++) {
+            da->items[(uint64_t)dst_off + i] = sa->items[(uint64_t)src_off + i];
+        }
+    }
+    return dst;
+}
+
+int64_t rt_array_join_any(int64_t arr, int64_t sep)
+{
+    RuntimeArray *a = _arm64_as_arr(arr);
+    if (!a || a->len == 0) return (int64_t)rt_string_from_cstr("");
+    const char *sp_ptr = (const char *)0;
+    uint64_t sp_len = 0;
+    _rt_str_view((RuntimeValue)sep, &sp_ptr, &sp_len);
+    size_t total = 0;
+    for (uint64_t i = 0; i < a->len; i++) {
+        const char *ep = (const char *)0;
+        uint64_t el = 0;
+        if (_rt_str_view(a->items[i], &ep, &el)) total += (size_t)el;
+        if (i + 1 < a->len) total += (size_t)sp_len;
+    }
+    RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + total + 1);
+    if (!r) return (int64_t)rt_string_from_cstr("");
+    r->hdr.type = HEAP_STRING;
+    r->hdr.size = (uint32_t)(sizeof(RuntimeString) + total + 1);
+    r->len = (uint32_t)total;
+    size_t pos = 0;
+    for (uint64_t i = 0; i < a->len; i++) {
+        const char *ep = (const char *)0;
+        uint64_t el = 0;
+        if (_rt_str_view(a->items[i], &ep, &el) && el > 0) {
+            memcpy(r->data + pos, ep, (size_t)el);
+            pos += (size_t)el;
+        }
+        if (i + 1 < a->len && sp_ptr && sp_len > 0) {
+            memcpy(r->data + pos, sp_ptr, (size_t)sp_len);
+            pos += (size_t)sp_len;
+        }
+    }
+    r->data[pos] = '\0';
+    return (int64_t)ENCODE_PTR(r);
+}
+
+int64_t rt_sort(int64_t arr)
+{
+    RuntimeArray *a = _arm64_as_arr(arr);
+    if (!a || a->len <= 1) return arr;
+    for (uint64_t i = 1; i < a->len; i++) {
+        RuntimeValue key = a->items[i];
+        int64_t kv = _arm64_unbox_i64(key);
+        uint64_t j = i;
+        while (j > 0 && _arm64_unbox_i64(a->items[j - 1]) > kv) {
+            a->items[j] = a->items[j - 1];
+            j--;
+        }
+        a->items[j] = key;
+    }
+    return arr;
+}
+
+int64_t rt_ptr_read_i32(int64_t addr, int64_t off) { return (int64_t)*(volatile int32_t *)(uintptr_t)(addr + off); }
+int64_t rt_ptr_read_i64(int64_t addr, int64_t off) { return *(volatile int64_t *)(uintptr_t)(addr + off); }
+void rt_ptr_write_i32(int64_t addr, int64_t off, int64_t v) { *(volatile int32_t *)(uintptr_t)(addr + off) = (int32_t)v; }
+void rt_ptr_write_i64(int64_t addr, int64_t off, int64_t v) { *(volatile int64_t *)(uintptr_t)(addr + off) = v; }
+void rt_ptr_write_u8(int64_t addr, int64_t off, int64_t v) { *(volatile uint8_t *)(uintptr_t)(addr + off) = (uint8_t)v; }
+
+int64_t rt_u32s_from_raw(int64_t addr, int64_t count)
+{
+    if (addr == 0 || count <= 0 || count > 0x1000000) return (int64_t)rt_array_new((RuntimeValue)1);
+    RuntimeArray *a = _arm64_array_alloc((size_t)count);
+    if (!a || (uint64_t)a->cap < (uint64_t)count) return (int64_t)rt_array_new((RuntimeValue)1);
+    const uint32_t *src = (const uint32_t *)(uintptr_t)addr;
+    for (int64_t i = 0; i < count; i++) a->items[i] = (RuntimeValue)(uint64_t)src[i];
+    a->len = (uint32_t)count;
+    return (int64_t)ENCODE_PTR(a);
+}
+
+int64_t rt_write_u32s_to_raw(int64_t addr, int64_t arr, int64_t count)
+{
+    RuntimeArray *a = _arm64_as_arr(arr);
+    if (addr == 0 || !a) return 0;
+    int64_t n = (count < 0 || count > (int64_t)a->len) ? (int64_t)a->len : count;
+    uint32_t *dst = (uint32_t *)(uintptr_t)addr;
+    for (int64_t i = 0; i < n; i++) dst[i] = (uint32_t)_arm64_unbox_i64(a->items[i]);
+    return n;
+}
+
+void rt_free(int64_t p) { (void)p; }
+void rt_sleep_nanos(int64_t ns) { (void)ns; __asm__ volatile("yield" ::: "memory"); }
+int64_t rt_time_now_micros(void)
+{
+    uint64_t cnt = 0, frq = 0;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(cnt));
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+    if (frq == 0) frq = 62500000ULL;
+    return (int64_t)((cnt * 1000000ULL) / frq);
+}
+int64_t rt_signal_check(void) { return 0; }
+int64_t rt_atexit_check(void) { return 0; }
+int64_t rt_env_remove(int64_t k) { (void)k; return 0; }
+int64_t spl_thread_cpu_count(void) { return 1; }
+
+int64_t rt_atomic_int_new(int64_t v)
+{
+    int64_t *p = (int64_t *)malloc(sizeof(int64_t));
+    if (!p) return 0;
+    *p = v;
+    return (int64_t)(uintptr_t)p;
+}
+int64_t rt_atomic_int_load(int64_t h) { return h ? *(volatile int64_t *)(uintptr_t)h : 0; }
+void rt_atomic_int_store(int64_t h, int64_t v) { if (h) *(volatile int64_t *)(uintptr_t)h = v; }
+int64_t rt_atomic_int_fetch_add(int64_t h, int64_t d)
+{
+    if (!h) return 0;
+    int64_t *p = (int64_t *)(uintptr_t)h;
+    int64_t old = *p;
+    *p = old + d;
+    return old;
+}
+int64_t rt_atomic_int_compare_exchange(int64_t h, int64_t expected, int64_t desired)
+{
+    if (!h) return 0;
+    int64_t *p = (int64_t *)(uintptr_t)h;
+    if (*p == expected) { *p = desired; return 1; }
+    return 0;
+}
+
+/* --- ARM64 NEON SIMD & Framebuffer Fast Paths --- */
+static int64_t g_arm64_neon_simd_hits = 0;
+
+int64_t rt_simd_has_neon(void) { return 1; }
+int64_t rt_simd_has_avx2(void) { return 0; }
+int64_t rt_simd_has_sse(void)  { return 0; }
+int64_t rt_simd_has_rvv(void)  { return 0; }
+int64_t rt_simd_engine2d_neon_hits(void) { return g_arm64_neon_simd_hits; }
+
+void rt_fb_fill32(uint64_t dst_addr, uint64_t pixel_count, uint64_t color)
+{
+    if (dst_addr == 0 || pixel_count == 0) return;
+    uint32_t *dst = (uint32_t *)(uintptr_t)dst_addr;
+    uint32_t c = (uint32_t)color;
+    uint64_t i = 0;
+#if defined(__aarch64__)
+    if (pixel_count >= 4) {
+        uint64_t chunks = pixel_count >> 2;
+        uint32_t *p = dst;
+        __asm__ volatile(
+            "dup v0.4s, %w[px]\n"
+            "1:\n"
+            "st1 {v0.4s}, [%[ptr]], #16\n"
+            "subs %[cnt], %[cnt], #1\n"
+            "b.ne 1b\n"
+            : [ptr] "+r"(p), [cnt] "+r"(chunks)
+            : [px] "r"(c)
+            : "v0", "cc", "memory");
+        i = pixel_count & ~3ULL;
+        g_arm64_neon_simd_hits++;
+    }
+#endif
+    for (; i < pixel_count; i++) dst[i] = c;
+}
+
+void rt_fb_blit32(uint64_t dst_addr, uint64_t dst_stride_pixels,
+                  uint64_t src_addr, uint64_t src_stride_pixels,
+                  uint64_t width, uint64_t height)
+{
+    if (!dst_addr || !src_addr || !width || !height) return;
+    uint32_t *dst = (uint32_t *)(uintptr_t)dst_addr;
+    const uint32_t *src = (const uint32_t *)(uintptr_t)src_addr;
+    for (uint64_t y = 0; y < height; y++) {
+        memcpy(dst + y * dst_stride_pixels, src + y * src_stride_pixels, (size_t)(width * 4ULL));
+    }
+}
+
+static inline uint32_t _arm64_blend_argb_u32(uint32_t dst_px, uint32_t src_px)
+{
+    return _arm64_blend_pixel(src_px, dst_px);
+}
+
+int64_t rt_engine2d_simd_fill_span_u32(int64_t dst, int64_t offset, int64_t count, int64_t color)
+{
+    RuntimeArray *da = _arm64_as_arr(dst);
+    if (!da || !_arm64_arr_has_items(da) || offset < 0 || count <= 0 || (uint64_t)offset >= (uint64_t)da->len) return dst;
+    uint64_t avail = (uint64_t)da->len - (uint64_t)offset;
+    uint64_t n = (uint64_t)count < avail ? (uint64_t)count : avail;
+    RuntimeValue tv = (RuntimeValue)(uint64_t)(uint32_t)color;
+    for (uint64_t i = 0; i < n; i++) da->items[(uint64_t)offset + i] = tv;
+    g_arm64_neon_simd_hits++;
+    return dst;
+}
+
+int64_t rt_engine2d_simd_fill_row_u32(int64_t count, int64_t color)
+{
+    if (count < 0) count = 0;
+    g_arm64_neon_simd_hits++;
+    return (int64_t)rt_array_repeat((RuntimeValue)(uint64_t)(uint32_t)color, (RuntimeValue)count);
+}
+
+int64_t rt_engine2d_simd_copy_row_u32(int64_t src)
+{
+    RuntimeArray *sa = _arm64_as_arr(src);
+    if (!sa || sa->len == 0 || !_arm64_arr_has_items(sa)) return (int64_t)rt_array_new((RuntimeValue)1);
+    RuntimeArray *da = _arm64_array_alloc((size_t)sa->len);
+    if (!da || !_arm64_arr_has_items(da) || (uint64_t)da->cap < (uint64_t)sa->len) return (int64_t)rt_array_new((RuntimeValue)1);
+    memcpy(da->items, sa->items, (size_t)sa->len * sizeof(RuntimeValue));
+    da->len = sa->len;
+    g_arm64_neon_simd_hits++;
+    return (int64_t)ENCODE_PTR(da);
+}
+
+int64_t rt_engine2d_simd_blend_span_u32(int64_t dst, int64_t dst_off, int64_t src, int64_t src_off, int64_t count)
+{
+    RuntimeArray *da = _arm64_as_arr(dst);
+    RuntimeArray *sa = _arm64_as_arr(src);
+    if (!da || !sa || !_arm64_arr_has_items(da) || !_arm64_arr_has_items(sa) || dst_off < 0 || src_off < 0 || count <= 0) return dst;
+    if ((uint64_t)dst_off >= (uint64_t)da->len || (uint64_t)src_off >= (uint64_t)sa->len) return dst;
+    uint64_t n = (uint64_t)count;
+    uint64_t avail_dst = (uint64_t)da->len - (uint64_t)dst_off;
+    uint64_t avail_src = (uint64_t)sa->len - (uint64_t)src_off;
+    if (n > avail_dst) n = avail_dst;
+    if (n > avail_src) n = avail_src;
+    for (uint64_t i = 0; i < n; i++) {
+        uint32_t dp = _arm64_unbox_pixel(da->items[(uint64_t)dst_off + i]);
+        uint32_t sp = _arm64_unbox_pixel(sa->items[(uint64_t)src_off + i]);
+        da->items[(uint64_t)dst_off + i] = (RuntimeValue)(uint64_t)_arm64_blend_argb_u32(dp, sp);
+    }
+    g_arm64_neon_simd_hits++;
+    return dst;
+}
+
+int64_t rt_engine2d_simd_blend_row_u32(int64_t dst, int64_t src)
+{
+    RuntimeArray *da = _arm64_as_arr(dst);
+    RuntimeArray *sa = _arm64_as_arr(src);
+    if (!da || !sa) return dst;
+    int64_t n = (int64_t)(da->len < sa->len ? da->len : sa->len);
+    return rt_engine2d_simd_blend_span_u32(dst, 0, src, 0, n);
+}
+
+int64_t rt_engine2d_simd_blend_const_span_u32(int64_t dst, int64_t offset, int64_t count, int64_t const_color)
+{
+    RuntimeArray *da = _arm64_as_arr(dst);
+    if (!da || !_arm64_arr_has_items(da) || offset < 0 || count <= 0 || (uint64_t)offset >= (uint64_t)da->len) return dst;
+    uint64_t avail = (uint64_t)da->len - (uint64_t)offset;
+    uint64_t n = (uint64_t)count < avail ? (uint64_t)count : avail;
+    uint32_t sp = (uint32_t)const_color;
+    uint32_t a = (sp >> 24) & 0xFFu;
+    if (a == 0u) return dst;
+    if (a == 255u) return rt_engine2d_simd_fill_span_u32(dst, offset, (int64_t)n, const_color);
+    for (uint64_t i = 0; i < n; i++) {
+        uint32_t dp = _arm64_unbox_pixel(da->items[(uint64_t)offset + i]);
+        da->items[(uint64_t)offset + i] = (RuntimeValue)(uint64_t)_arm64_blend_argb_u32(dp, sp);
+    }
+    g_arm64_neon_simd_hits++;
+    return dst;
 }

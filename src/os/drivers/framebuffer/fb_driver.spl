@@ -304,6 +304,62 @@ impl FramebufferDriver:
             cache_policy: if self.front_addr == 0: "coherent" else: "uncached"
         )
 
+    me present_argb32_from_mmio(source_addr: u64, source_width: u32, source_height: u32, source_bytes: i64, expected_checksum: i64) -> bool:
+        """Validate and present one complete ARGB32 MMIO readback without allocating."""
+        if source_addr == 0u64 or source_addr % 4u64 != 0u64 or source_width == 0u32 or source_height == 0u32:
+            return false
+        if self.bpp != 32u32 or source_width != self.width or source_height != self.height or expected_checksum <= 0:
+            return false
+        val max_u64 = 0xFFFFFFFFFFFFFFFFu64
+        val pixel_count = source_width.to_u64() * source_height.to_u64()
+        if pixel_count == 0u64 or pixel_count > max_u64 / 4u64:
+            return false
+        val exact_bytes = pixel_count * 4u64
+        if source_bytes <= 0 or source_bytes.to_u64() != exact_bytes or source_addr > max_u64 - exact_bytes:
+            return false
+        val row_bytes = source_width.to_u64() * 4u64
+        if self.pitch.to_u64() < row_bytes or self.pitch % 4u32 != 0u32:
+            return false
+        val last_row_offset = (source_height.to_u64() - 1u64) * self.pitch.to_u64()
+        if last_row_offset > max_u64 - row_bytes:
+            return false
+        val destination_span = last_row_offset + row_bytes
+        val host_backed = self.front_addr == 0u64
+        if host_backed:
+            if destination_span / 4u64 > self.host_buffer.len().to_u64():
+                return false
+        else:
+            if self.front_addr % 4u64 != 0u64 or self.front_addr > max_u64 - destination_span:
+                return false
+            val source_end = source_addr + exact_bytes
+            val destination_end = self.front_addr + destination_span
+            if source_addr < destination_end and self.front_addr < source_end:
+                return false
+
+        var checksum: i64 = 0
+        var index: u64 = 0u64
+        while index < pixel_count:
+            checksum = simpleos_host_gpu_readback_checksum_step(checksum, mmio_read32(source_addr + index * 4u64))
+            index = index + 1u64
+        if simpleos_host_gpu_readback_checksum_finalize(checksum) != expected_checksum:
+            return false
+
+        var row: u64 = 0u64
+        while row < source_height.to_u64():
+            var col: u64 = 0u64
+            while col < source_width.to_u64():
+                val pixel = mmio_read32(source_addr + (row * source_width.to_u64() + col) * 4u64)
+                val destination_offset = row * self.pitch.to_u64() + col * 4u64
+                if host_backed:
+                    self.host_buffer[(destination_offset / 4u64).to_i64()] = pixel
+                else:
+                    mmio_write32(self.front_addr + destination_offset, pixel)
+                col = col + 1u64
+            row = row + 1u64
+        self.mark_dirty_rect(0u32, 0u32, self.width, self.height)
+        self.clear_dirty()
+        true
+
     me put_pixel(x: u32, y: u32, color: FbColor):
         """Set a single pixel on the active surface (MMIO or host buffer)."""
         if x >= self.width or y >= self.height:
@@ -322,6 +378,19 @@ impl FramebufferDriver:
         """Fill a rectangle on the active surface (MMIO or host buffer)."""
         val pixel = color.to_u32()
         val host_backed = self.front_addr == 0
+        if not host_backed and self.back_buffer.len() == 0:
+            if x < self.width and y < self.height and w > 0 and h > 0:
+                var clamped_w = w
+                if x + clamped_w > self.width:
+                    clamped_w = self.width - x
+                var clamped_h = h
+                if y + clamped_h > self.height:
+                    clamped_h = self.height - y
+                val xy = (x.to_u64() << 32) | y.to_u64()
+                val wh = (clamped_w.to_u64() << 32) | clamped_h.to_u64()
+                rt_gui_fill4(xy, wh, pixel.to_u64(), 0u64)
+            self.mark_dirty_rect(x, y, w, h)
+            return
         var row: u32 = 0
         while row < h:
             val py = y + row
@@ -394,11 +463,15 @@ impl FramebufferDriver:
         val pixel = color.to_u32()
         val total = self.width * self.height
         if self.front_addr != 0:
-            var i: u32 = 0
-            while i < total:
-                val offset = (i * 4).to_u64()
-                mmio_write32(self.front_addr + offset, pixel)
-                i = i + 1
+            if self.back_buffer.len() == 0:
+                val wh = (self.width.to_u64() << 32) | self.height.to_u64()
+                rt_gui_fill4(0u64, wh, pixel.to_u64(), 0u64)
+            else:
+                var i: u32 = 0
+                while i < total:
+                    val offset = (i * 4).to_u64()
+                    mmio_write32(self.front_addr + offset, pixel)
+                    i = i + 1
         else:
             val cap = self.host_buffer.length().to_i64()
             var j: i64 = 0
@@ -413,7 +486,11 @@ impl FramebufferDriver:
 
     me blend_pixel(x: u32, y: u32, color: FbColor, alpha: u8):
         """Alpha-blend a pixel on the active surface (MMIO or host buffer)."""
-        if x >= self.width or y >= self.height:
+        if x >= self.width or y >= self.height or alpha == 0:
+            return
+        if alpha == 255:
+            val opaque = FbColor(r: color.r, g: color.g, b: color.b, a: 255)
+            self.put_pixel(x, y, opaque)
             return
         # weights sum to 255, so the divide must be /255 (a >>8 left alpha=255
         # at 254/255 and alpha=0 darkening the background by one level).
@@ -531,7 +608,10 @@ impl FramebufferSurface for FramebufferDriver:
         while i < safe_count:
             val px = x + i.to_u32()
             val source = src[src_offset.to_i64() + i.to_i64()]
-            if (source >> 24) != 0u32:
+            val alpha = source >> 24
+            if alpha == 255u32:
+                self.framebuffer_put_pixel_argb(px, y, source)
+            elif alpha != 0u32:
                 val destination = self.read_pixel(px, y)
                 self.framebuffer_put_pixel_argb(px, y, blend(source, destination))
             i += 1
