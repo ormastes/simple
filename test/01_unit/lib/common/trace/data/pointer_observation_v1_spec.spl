@@ -1,4 +1,5 @@
 # @cover src/lib/common/trace/data/pointer_observation_v1.spl 80%
+# @cover src/lib/nogc_sync_mut/trace/pointer_spy_participant_v1.spl 80%
 """
 ## Purpose and audience
 M4 Dynamic Spy pointer data sites and `.sprof` extension (`PTR-SPY-01`).
@@ -32,6 +33,7 @@ use std.common.trace.data.data_sprof_v1.*
 use std.common.trace.data.pointer_observation_v1.*
 use std.nogc_sync_mut.src.collections.adaptive_text_set.{AdaptiveSetProfile}
 use std.nogc_sync_mut.src.collections.adaptive_trace_observation.*
+use std.nogc_sync_mut.trace.pointer_spy_participant_v1.*
 use std.nogc_sync_mut.trace.xray_data_profiling_v1.*
 use app.optimize.sprof_collection_profile.{sprof_ingest_data_observations_to_collection_metrics}
 use std.nogc_sync_mut.trace.xray_llvm_adapter_v1.{
@@ -533,4 +535,40 @@ describe "P0 regression controls: Dropped/Overflowed fail-closed across sink, ad
         val tainted_sprof = xray_export_sprof_data_lines_v1("mod", "work", [ok_obs, dropped_obs]).unwrap()
         expect(sprof_ingest_data_observations_to_collection_metrics(clean_sprof, "x86_64-v3").len()).to_equal(1)
         expect(sprof_ingest_data_observations_to_collection_metrics(tainted_sprof, "x86_64-v3").len()).to_equal(0)
+
+    it "rejects delimiter injection in .sprof headers, caps dropped_templates, and saturates representation_epoch":
+        # @req PTR-SPY-01
+        val obs = sample_pointer_obs(
+            PointerObsKindV1.LogicalRead,
+            1u64, 1u64, 1u64, 1u32,
+            data_metric_measured_v1(1u64),
+            data_metric_not_measured_v1()
+        )
+        expect(pointer_sprof_export_profile_v1("mod;evil", "work", [obs]).is_err()).to_equal(true)
+        expect(pointer_sprof_export_profile_v1("mod\nevil", "work", [obs]).is_err()).to_equal(true)
+        expect(pointer_sprof_export_profile_v1("mod", "work\revil", [obs]).is_err()).to_equal(true)
+
+        var sink = PointerObservationSinkV1.create(1, true).unwrap()
+        expect(sink.record(obs)).to_equal(true)
+        for i in 1..270:
+            val ov = sample_pointer_obs(
+                PointerObsKindV1.LogicalRead,
+                1u64, 1u64, 1u64, i as u32,
+                data_metric_measured_v1(1u64),
+                data_metric_not_measured_v1()
+            )
+            expect(sink.record(ov)).to_equal(false)
+        val drained = sink.drain_v1()
+        expect(drained.complete).to_equal(false)
+        expect(drained.dropped_count).to_equal(269u64)
+        # 1 buffered record + capped 256 dropped templates
+        expect(drained.records.len()).to_equal(1 + POINTER_SINK_MAX_DROPPED_TEMPLATES_V1)
+
+        val dynamic_params = aspect_params_with("dynamic", TRACE_CONFIG_SCHEMA_HASH_V1)
+        var spy = PointerSpyParticipantV1.from_aspect(dynamic_params, 8, 10u64, 1u64, 2u32, 3u32, 4u64).unwrap()
+        expect(spy.on_adapter_state(XRAY_LLVM_STATE_ACTIVE_V1)).to_equal(true)
+        spy.representation_epoch = 4294967295u32
+        expect(spy.observe_backing_transition(100u64)).to_equal(true)
+        expect(spy.representation_epoch).to_equal(4294967295u32)
+
 

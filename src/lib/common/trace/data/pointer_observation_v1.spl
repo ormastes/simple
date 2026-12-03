@@ -1,3 +1,4 @@
+#![allow(primitive_api)]  # reason: numeric-only wire/sprof trace record codec and cold site-map ABI
 # ============================================================================
 # common/trace/data/pointer_observation_v1.spl — M4 Dynamic Spy Pointer Data
 # Sites & `.sprof` Extension (adaptive_storage_stable_pointers_2026-12-03.md
@@ -11,19 +12,19 @@
 #
 # Hot records are pure numeric values: zero keys, payloads, text, or raw
 # addresses. Cold site metadata lives in PointerSiteRegistryV1 keyed by
-# (module_instance, code_generation, site_id).
+# (module_instance, code_generation, site_id). Pure common layer: imports only
+# `std.common.*`.
 # ============================================================================
 
-use std.common.plugin.aspect_params.AspectParamsV1
 use std.common.trace.data.data_observation_contracts.*
 use std.common.trace.data.data_sprof_v1.*
-use std.nogc_sync_mut.trace.xray_data_profiling_v1.*
 
 pub const DATA_RECORD_TAG_POINTER_V1: i64 = 260
 pub const POINTER_OBSERVATION_SCHEMA_V1: i64 = 1
 pub const POINTER_OBSERVATION_RECORD_BYTES_V1: i64 = 72
 pub const POINTER_SPROF_MAX_RECORDS_V1: i64 = 65536
 pub const POINTER_SPROF_MAX_DIAGNOSTICS_V1: i64 = 8
+pub const POINTER_SINK_MAX_DROPPED_TEMPLATES_V1: i64 = 256
 const POINTER_U64_MAX_V1: u64 = 18446744073709551615u64
 const POINTER_U32_MAX_V1: u64 = 4294967295u64
 
@@ -296,9 +297,16 @@ pub struct PointerSprofLoadV1:
     diagnostics: [text]
     diagnostics_dropped: i64
 
+fn pointer_sprof_header_token_safe_v1(token: text) -> bool:
+    if token == "":
+        return false
+    if token.contains(";") or token.contains("\n") or token.contains("\r"):
+        return false
+    true
+
 pub fn pointer_sprof_export_profile_v1(module_identity: text, workload: text, records: [PointerObservationV1]) -> Result<text, text>:
-    if module_identity == "" or workload == "":
-        return Err("module_identity and workload are required")
+    if not pointer_sprof_header_token_safe_v1(module_identity) or not pointer_sprof_header_token_safe_v1(workload):
+        return Err("module_identity and workload must be non-empty and must not contain ';', '\\n', or '\\r'")
     var out: [text] = [
         "header;schema={DATA_SPROF_ENVELOPE_V1};module={module_identity};workload={workload}",
         DATA_SPROF_EXT_LINE_V1
@@ -433,7 +441,7 @@ impl PointerObservationSinkV1:
                 self.dropped_count = self.dropped_count + 1u64
             self.overflowed = true
             val key = pointer_obs_drop_key_v1(obs)
-            if not self.dropped_keys.contains_key(key):
+            if not self.dropped_keys.contains_key(key) and self.dropped_templates.len() < POINTER_SINK_MAX_DROPPED_TEMPLATES_V1:
                 self.dropped_keys[key] = true
                 self.dropped_templates.push(PointerObservationV1(
                     kind: obs.kind,
@@ -798,122 +806,8 @@ pub fn admit_profile_for_site_v1(
         record_count: records.len()
     ))
 
-# ============================================================================
-# Pointer Spy Lifecycle Helper (`PointerSpyParticipantV1`)
-# ============================================================================
-
-pub class PointerSpyParticipantV1:
-    policy: XrayDataProfilingV1
-    sink: PointerObservationSinkV1
-    module_instance: u64
-    code_generation: u64
-    site_id: u32
-    schema_index: u32
-    session_generation: u64
-    representation_epoch: u32
-
-impl PointerSpyParticipantV1:
-    static fn create(
-        policy: XrayDataProfilingV1,
-        max_records: i64,
-        module_instance: u64,
-        code_generation: u64,
-        site_id: u32,
-        schema_index: u32,
-        session_generation: u64
-    ) -> Result<PointerSpyParticipantV1, text>:
-        if module_instance == 0u64 or code_generation == 0u64 or site_id == 0u32 or schema_index == 0u32 or session_generation == 0u64:
-            return Err("invalid pointer spy participant identity")
-        val sink = PointerObservationSinkV1.create(max_records, policy.initial())?
-        Ok(PointerSpyParticipantV1(
-            policy: policy,
-            sink: sink,
-            module_instance: module_instance,
-            code_generation: code_generation,
-            site_id: site_id,
-            schema_index: schema_index,
-            session_generation: session_generation,
-            representation_epoch: 1u32
-        ))
-
-    static fn from_aspect(
-        params: AspectParamsV1,
-        max_records: i64,
-        module_instance: u64,
-        code_generation: u64,
-        site_id: u32,
-        schema_index: u32,
-        session_generation: u64
-    ) -> Result<PointerSpyParticipantV1, text>:
-        val policy = XrayDataProfilingV1.from_aspect(params)
-        PointerSpyParticipantV1.create(policy, max_records, module_instance, code_generation, site_id, schema_index, session_generation)
-
-    fn is_profiling_active() -> bool:
-        self.sink.is_active()
-
-    me on_adapter_state(adapter_state: i64) -> bool:
-        val next_active = self.policy.after(adapter_state)
-        var s = self.sink
-        s.set_active(next_active)
-        next_active
-
-    me start_session(adapter_state: i64, next_generation: u64) -> Result<bool, text>:
-        if next_generation == 0u64:
-            return Err("session generation must be nonzero")
-        self.session_generation = next_generation
-        Ok(self.on_adapter_state(adapter_state))
-
-    me _emit(kind: PointerObsKindV1, count: DataMetricV1, aux: DataMetricV1) -> bool:
-        var s = self.sink
-        if not s.is_active():
-            return false
-        s.record(PointerObservationV1(
-            kind: kind,
-            generation: self.session_generation,
-            module_instance: self.module_instance,
-            code_generation: self.code_generation,
-            site_id: self.site_id,
-            schema_index: self.schema_index,
-            representation_epoch: self.representation_epoch,
-            count: count,
-            aux: aux
-        ))
-
-    me observe_logical_read() -> bool:
-        self._emit(PointerObsKindV1.LogicalRead, data_metric_measured_v1(1u64), data_metric_not_measured_v1())
-
-    me observe_logical_write() -> bool:
-        self._emit(PointerObsKindV1.LogicalWrite, data_metric_measured_v1(1u64), data_metric_not_measured_v1())
-
-    me observe_handle_resolve(same_group: bool) -> bool:
-        val kind = if same_group: PointerObsKindV1.HandleResolveSameGroup else: PointerObsKindV1.HandleResolveCrossGroup
-        self._emit(kind, data_metric_measured_v1(1u64), data_metric_not_measured_v1())
-
-    me observe_validation_failure(stale: bool) -> bool:
-        val kind = if stale: PointerObsKindV1.ValidationFailureStale else: PointerObsKindV1.ValidationFailureWrongOwner
-        self._emit(kind, data_metric_measured_v1(1u64), data_metric_not_measured_v1())
-
-    me observe_slot_reuse() -> bool:
-        self._emit(PointerObsKindV1.SlotReuse, data_metric_measured_v1(1u64), data_metric_not_measured_v1())
-
-    # Physical backing switch: bumps representation_epoch and emits exactly 1
-    # BackingTransition and 0 synthetic LogicalWrite events.
-    me observe_backing_transition(transition_ns: u64) -> bool:
-        self.representation_epoch = self.representation_epoch + 1u32
-        self._emit(PointerObsKindV1.BackingTransition, data_metric_measured_v1(1u64), data_metric_measured_v1(transition_ns))
-
-    me observe_blocked_pin(blocked_count: u64) -> bool:
-        self._emit(PointerObsKindV1.BlockedPin, data_metric_measured_v1(1u64), data_metric_measured_v1(blocked_count))
-
-    me observe_deferred_reclaim(retained_bytes: u64) -> bool:
-        self._emit(PointerObsKindV1.DeferredReclaim, data_metric_measured_v1(1u64), data_metric_measured_v1(retained_bytes))
-
-    me drain_v1() -> PointerDrainV1:
-        var s = self.sink
-        s.drain_v1()
-
 export DATA_RECORD_TAG_POINTER_V1, POINTER_OBSERVATION_SCHEMA_V1, POINTER_OBSERVATION_RECORD_BYTES_V1
-export POINTER_SPROF_MAX_RECORDS_V1, POINTER_SPROF_MAX_DIAGNOSTICS_V1
+export POINTER_SPROF_MAX_RECORDS_V1, POINTER_SPROF_MAX_DIAGNOSTICS_V1, POINTER_SINK_MAX_DROPPED_TEMPLATES_V1
 export PointerObsKindV1, pointer_obs_kind_code_v1, pointer_obs_kind_from_code_v1
 export pointer_obs_kind_name_v1, pointer_obs_kind_from_name_v1
 export PointerObservationV1, pointer_observation_valid_v1
@@ -924,4 +818,3 @@ export PointerDrainV1, PointerObservationSinkV1
 export PointerSiteMapEntryV1, PointerSiteRegistryV1
 export register_site_v1, begin_unload_v1, drain_and_retire_v1
 export PointerProfileSummaryV1, admit_profile_for_site_v1
-export PointerSpyParticipantV1
