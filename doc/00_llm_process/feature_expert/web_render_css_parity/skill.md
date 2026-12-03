@@ -7593,3 +7593,21 @@ Probe `canvas_chrome/canvas_clip_grad_probe.html` (320x40, 40x40 cells at x4 coo
 Star non-zero was already close before because the single self-overlapping contour was filled by abs area. Wall time of the 8-cell probe on the seed interpreter: 11.7 s (API stubs, nothing rasterized) -> 21.6 s. The 85-87 px-off donut cells and 52 clip cell are the circle-edge quantisation seen since PR 1 (max 46-54 levels at near-horizontal arc edges), not geometry. PR 1, PR 2 specs unchanged and green; `canvas_api_spec` 65/71 (same 6 pre-existing f64 text-format failures).
 
 Follow-ups: Draw IR route (Vulkan parity), dashes, pattern fills, clip for clearRect/fillText, three-level winding exactness, non-uniform-scale strokes, Skia AA model.
+
+## 2026-12-03 canvas 2D PR 4: setLineDash / getLineDash / lineDashOffset (Chrome 159 CPU raster)
+
+`stroke()` now honours `set_line_dash` / `get_line_dash` / `set_line_dash_offset`. The flattened contour (device space; dash lengths and offset scale by sqrt(|det|) like the line width) is split into dash runs before the outline is built; each run goes through `_stroke_collect` as an open polyline, so caps apply to every dash and joins survive inside a run. An odd-length array is stored repeated (getLineDash returns the repeated form, as Chrome does), negative or non-finite values are ignored, and dash + offset are saved/restored (12 stack entries per save now). A closed contour is walked as its perimeter from its first vertex. Zero-length dashes (dots with round caps) are not drawn yet.
+
+Probe `canvas_chrome/canvas_dash_probe.html` (200x40, 40x40 cells at x4); spec `canvas_dash_chrome_spec.spl`. px off (alpha |diff| > 8 of 1600) and max diff:
+
+| cell | before (solid stroke) | after |
+|---|---|---|
+| dashed line [6,4], lw 4 | 114 (255) | 31 (27) |
+| dashed arc [5,3.5], lw 3.5 | 239 (255) | 136 (120) |
+| dash offset 3 | 118 (255) | 38 (27) |
+| round caps [4,9], lw 5 | 107 (255) | 36 (40) |
+| odd array [5,3,2] | 68 (255) | 0 (0) |
+
+The arc cell keeps 136 px off: dashes line up to within about a pixel but the last dash at the start seam and the phase (Chrome measures the conic, we measure a 0.02 px chord polyline) differ. Wall time of the 5-cell probe 10.2 s (solid) -> about the same order; dashing adds only a polyline walk. Canvas specs run on the final tree: dash 7/7, clip_grad 8/8, stroke 10/10, path_fill 6/6, `canvas_api_spec` 65/71 (same 6 pre-existing failures).
+
+Page `<canvas>` Vulkan parity is NOT done here: a page canvas paints transparent and there is no script-to-frame bridge or Draw IR image resource channel (another lane owns it).
