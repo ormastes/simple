@@ -236,16 +236,30 @@ static void free_handle(int64_t handle) {
 #define SCALAR_TLS_SLOT_BITS 20
 #define SCALAR_TLS_SLOT_COUNT (UINT64_C(1) << SCALAR_TLS_SLOT_BITS)
 #define SCALAR_TLS_SLOT_MASK (SCALAR_TLS_SLOT_COUNT - 1)
-typedef struct {
 #ifdef SPL_THREAD_PTHREAD
-    pthread_key_t key;
+typedef pthread_key_t ScalarTlsOsKey;
 #else
-    DWORD key;
+typedef DWORD ScalarTlsOsKey;
 #endif
+
+typedef enum {
+    SCALAR_TLS_OWNER_NONE = 0,
+    SCALAR_TLS_OWNER_I64  = 1,
+    SCALAR_TLS_OWNER_VAL  = 2
+} ScalarTlsKeyOwner;
+
+typedef struct {
+    ScalarTlsOsKey primary_key;
+    ScalarTlsOsKey extra_key;
     int64_t handle;
     size_t next_free;
     bool active;
+    bool has_extra_key;
+    uint8_t primary_owner;
 } ScalarTlsEntry;
+
+#define RT_TLS_VALUE_NIL ((int64_t)RT_NIL)
+_Static_assert(RT_TLS_VALUE_NIL == 0x3, "RT_NIL tag mismatch in scalar TLS");
 
 static ScalarTlsEntry* g_scalar_tls_entries = NULL;
 static size_t g_scalar_tls_capacity = 0;
@@ -349,6 +363,68 @@ static VOID WINAPI scalar_tls_fls_free(PVOID cell) {
 }
 #endif
 
+static bool scalar_tls_alloc_os_key(ScalarTlsOsKey* out_key) {
+#ifdef SPL_THREAD_PTHREAD
+    return pthread_key_create(out_key, SCALAR_TLS_INLINE ? NULL : scalar_tls_pthread_free) == 0;
+#else
+    DWORD key = FlsAlloc(SCALAR_TLS_INLINE ? NULL : scalar_tls_fls_free);
+    if (key == FLS_OUT_OF_INDEXES) return false;
+    *out_key = key;
+    return true;
+#endif
+}
+
+static void scalar_tls_free_os_key(ScalarTlsOsKey key) {
+#ifdef SPL_THREAD_PTHREAD
+    if (!SCALAR_TLS_INLINE) {
+        void* cell = SCALAR_TLS_RAW_GET(key);
+        if (cell) {
+            (void)SCALAR_TLS_RAW_SET(key, NULL);
+            scalar_tls_cell_free(cell); /* calling thread's cell */
+        }
+    }
+    (void)pthread_key_delete(key);
+#else
+    /* FlsFree invokes scalar_tls_fls_free for every live thread/fiber
+     * with a non-NULL slot; freeing here first would double-free. */
+    (void)FlsFree(key);
+#endif
+}
+
+static int64_t scalar_tls_read_slot(ScalarTlsOsKey key, int64_t default_val, uint64_t inline_xor) {
+    void* raw = SCALAR_TLS_RAW_GET(key);
+    if (SCALAR_TLS_INLINE) {
+        uintptr_t bits = (uintptr_t)raw;
+        uint64_t raw_u64 = (uint64_t)bits ^ inline_xor;
+        int64_t out = 0;
+        memcpy(&out, &raw_u64, sizeof(out));
+        return out;
+    }
+    if (!raw) return default_val;
+    int64_t out = default_val;
+    memcpy(&out, raw, sizeof(out));
+    return out;
+}
+
+static void scalar_tls_write_slot(ScalarTlsOsKey key, int64_t value, uint64_t inline_xor) {
+    if (SCALAR_TLS_INLINE) {
+        uint64_t bits_u64 = 0;
+        memcpy(&bits_u64, &value, sizeof(bits_u64));
+        bits_u64 ^= inline_xor;
+        (void)SCALAR_TLS_RAW_SET(key, (void*)(uintptr_t)bits_u64);
+    } else {
+        int64_t* cell = (int64_t*)SCALAR_TLS_RAW_GET(key);
+        if (!cell) {
+            cell = scalar_tls_cell_alloc();
+            if (cell && !SCALAR_TLS_RAW_SET(key, cell)) {
+                scalar_tls_cell_free(cell);
+                cell = NULL;
+            }
+        }
+        if (cell) *cell = value;
+    }
+}
+
 int64_t rt_thread_local_new(void) {
     SCALAR_TLS_WRLOCK();
     size_t index = g_scalar_tls_free_head != SIZE_MAX
@@ -377,20 +453,10 @@ int64_t rt_thread_local_new(void) {
         g_scalar_tls_capacity = capacity;
     }
 
-#ifdef SPL_THREAD_PTHREAD
-    if (pthread_key_create(&g_scalar_tls_entries[index].key,
-                           SCALAR_TLS_INLINE ? NULL : scalar_tls_pthread_free) != 0) {
+    if (!scalar_tls_alloc_os_key(&g_scalar_tls_entries[index].primary_key)) {
         SCALAR_TLS_WRUNLOCK();
         return 0;
     }
-#else
-    DWORD key = FlsAlloc(SCALAR_TLS_INLINE ? NULL : scalar_tls_fls_free);
-    if (key == FLS_OUT_OF_INDEXES) {
-        SCALAR_TLS_WRUNLOCK();
-        return 0;
-    }
-    g_scalar_tls_entries[index].key = key;
-#endif
     if (g_scalar_tls_free_head != SIZE_MAX) {
         g_scalar_tls_free_head = g_scalar_tls_entries[index].next_free;
     } else {
@@ -399,6 +465,8 @@ int64_t rt_thread_local_new(void) {
     int64_t handle = (int64_t)(g_scalar_tls_serial * SCALAR_TLS_SLOT_COUNT + index + 1);
     g_scalar_tls_entries[index].handle = handle;
     g_scalar_tls_entries[index].active = true;
+    g_scalar_tls_entries[index].has_extra_key = false;
+    g_scalar_tls_entries[index].primary_owner = SCALAR_TLS_OWNER_NONE;
     g_scalar_tls_serial++;
     SCALAR_TLS_WRUNLOCK();
     return handle;
@@ -415,44 +483,92 @@ static ScalarTlsEntry* scalar_tls_live(int64_t handle, size_t* out_index) {
     return entry;
 }
 
-int64_t rt_thread_local_get_i64(int64_t handle) {
-    int64_t value = 0;
+static int64_t scalar_tls_get_typed(
+    int64_t handle,
+    ScalarTlsKeyOwner owner,
+    int64_t default_val,
+    uint64_t inline_xor
+) {
+    int64_t value = default_val;
     SCALAR_TLS_RDLOCK();
     ScalarTlsEntry* entry = scalar_tls_live(handle, NULL);
     if (entry) {
-        void* raw = SCALAR_TLS_RAW_GET(entry->key);
-        if (SCALAR_TLS_INLINE) {
-            uintptr_t bits = (uintptr_t)raw;
-            memcpy(&value, &bits, sizeof(bits));
-        } else if (raw) {
-            memcpy(&value, raw, sizeof(value));
+        if (entry->primary_owner == (uint8_t)owner) {
+            value = scalar_tls_read_slot(entry->primary_key, default_val, inline_xor);
+        } else if (entry->primary_owner != SCALAR_TLS_OWNER_NONE && entry->has_extra_key) {
+            value = scalar_tls_read_slot(entry->extra_key, default_val, inline_xor);
         }
     }
     SCALAR_TLS_RDUNLOCK();
     return value;
 }
 
-void rt_thread_local_set_i64(int64_t handle, int64_t value) {
+static void scalar_tls_set_typed(
+    int64_t handle,
+    int64_t value,
+    ScalarTlsKeyOwner owner,
+    int64_t default_val,
+    uint64_t inline_xor
+) {
     SCALAR_TLS_RDLOCK();
     ScalarTlsEntry* entry = scalar_tls_live(handle, NULL);
-    if (entry) {
-        if (SCALAR_TLS_INLINE) {
-            uintptr_t bits = 0;
-            memcpy(&bits, &value, sizeof(bits));
-            (void)SCALAR_TLS_RAW_SET(entry->key, (void*)bits);
-        } else {
-            int64_t* cell = (int64_t*)SCALAR_TLS_RAW_GET(entry->key);
-            if (!cell) {
-                cell = scalar_tls_cell_alloc();
-                if (cell && !SCALAR_TLS_RAW_SET(entry->key, cell)) {
-                    scalar_tls_cell_free(cell);
-                    cell = NULL;
-                }
-            }
-            if (cell) *cell = value;
-        }
+    if (!entry) {
+        SCALAR_TLS_RDUNLOCK();
+        return;
+    }
+    if (entry->primary_owner == (uint8_t)owner) {
+        scalar_tls_write_slot(entry->primary_key, value, inline_xor);
+        SCALAR_TLS_RDUNLOCK();
+        return;
+    }
+    if (entry->primary_owner != SCALAR_TLS_OWNER_NONE && entry->has_extra_key) {
+        scalar_tls_write_slot(entry->extra_key, value, inline_xor);
+        SCALAR_TLS_RDUNLOCK();
+        return;
+    }
+    /* Writing the unset default to a never-used lane leaves it implicit. */
+    if (value == default_val) {
+        SCALAR_TLS_RDUNLOCK();
+        return;
     }
     SCALAR_TLS_RDUNLOCK();
+
+    SCALAR_TLS_WRLOCK();
+    entry = scalar_tls_live(handle, NULL);
+    if (entry) {
+        if (entry->primary_owner == SCALAR_TLS_OWNER_NONE) {
+            entry->primary_owner = (uint8_t)owner;
+        }
+        if (entry->primary_owner == (uint8_t)owner) {
+            scalar_tls_write_slot(entry->primary_key, value, inline_xor);
+        } else {
+            if (!entry->has_extra_key && scalar_tls_alloc_os_key(&entry->extra_key)) {
+                entry->has_extra_key = true;
+            }
+            if (entry->has_extra_key) {
+                scalar_tls_write_slot(entry->extra_key, value, inline_xor);
+            }
+        }
+    }
+    SCALAR_TLS_WRUNLOCK();
+}
+
+int64_t rt_thread_local_get_i64(int64_t handle) {
+    return scalar_tls_get_typed(handle, SCALAR_TLS_OWNER_I64, 0, 0);
+}
+
+void rt_thread_local_set_i64(int64_t handle, int64_t value) {
+    scalar_tls_set_typed(handle, value, SCALAR_TLS_OWNER_I64, 0, 0);
+}
+
+int64_t rt_thread_local_get(int64_t handle) {
+    return scalar_tls_get_typed(
+        handle, SCALAR_TLS_OWNER_VAL, RT_TLS_VALUE_NIL, (uint64_t)RT_TLS_VALUE_NIL);
+}
+
+void rt_thread_local_set(int64_t handle, int64_t value) {
+    scalar_tls_set_typed(
+        handle, value, SCALAR_TLS_OWNER_VAL, RT_TLS_VALUE_NIL, (uint64_t)RT_TLS_VALUE_NIL);
 }
 
 void rt_thread_local_free(int64_t handle) {
@@ -460,20 +576,13 @@ void rt_thread_local_free(int64_t handle) {
     SCALAR_TLS_WRLOCK();
     ScalarTlsEntry* entry = scalar_tls_live(handle, &index);
     if (entry) {
-#ifdef SPL_THREAD_PTHREAD
-        if (!SCALAR_TLS_INLINE) {
-            void* cell = SCALAR_TLS_RAW_GET(entry->key);
-            if (cell) {
-                (void)SCALAR_TLS_RAW_SET(entry->key, NULL);
-                scalar_tls_cell_free(cell); /* calling thread's cell */
-            }
+        scalar_tls_free_os_key(entry->primary_key);
+        if (entry->has_extra_key) {
+            scalar_tls_free_os_key(entry->extra_key);
+            entry->has_extra_key = false;
         }
-        (void)pthread_key_delete(entry->key);
-#else
-        /* FlsFree invokes scalar_tls_fls_free for every live thread/fiber
-         * with a non-NULL slot; freeing here first would double-free. */
-        (void)FlsFree(entry->key);
-#endif
+        entry->primary_owner = SCALAR_TLS_OWNER_NONE;
+        entry->handle = 0;
         entry->active = false;
         entry->next_free = g_scalar_tls_free_head;
         g_scalar_tls_free_head = index;

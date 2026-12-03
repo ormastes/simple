@@ -312,10 +312,12 @@ bool rt_dir_create_cpath(const char* path, bool recursive) {
 #define RT_VALUE_HEAP_ENUM 0x04U
 #define RT_VALUE_HEAP_CLOSURE 0x06U
 #define RT_VALUE_HEAP_MUTEX 0x09U
+#define RT_VALUE_HEAP_RWLOCK 0x12U
 _Static_assert(RT_VALUE_HEAP_STRING == 0x53545231U, "RtCore string ABI changed");
 _Static_assert(RT_VALUE_HEAP_ARRAY == 0x02U, "RtCore array tag must match HeapObjectType");
 _Static_assert(RT_VALUE_HEAP_DICT == 0x03U, "RtCore dict tag must match HeapObjectType");
 _Static_assert(RT_VALUE_HEAP_CLOSURE == 0x06U, "RtCore closure tag must match HeapObjectType");
+_Static_assert(RT_VALUE_HEAP_RWLOCK == 0x12U, "RtCore rwlock tag must match HeapObjectType");
 /* Heap-boxed f64 (lossless container float). The inline TAG_FLOAT form stored
  * only (bits & ~7) | TAG_FLOAT, silently zeroing the low 3 mantissa bits, so a
  * container/Any float lost precision ([0.1][0] != 0.1). Container floats are now
@@ -1521,6 +1523,20 @@ typedef struct RtCoreMutex {
     int64_t value;
 } RtCoreMutex;
 
+typedef struct RtCoreRwLock {
+    uint8_t kind;
+    uint8_t reserved[3];
+    atomic_uint refs; /* 1 held by registry while live + 1 per in-flight op */
+#if defined(_WIN32)
+    SRWLOCK lock;
+#elif !defined(__simpleos__)
+    pthread_rwlock_t lock;
+#else
+    atomic_int state; /* 0 = unlocked, >0 = active readers, -1 = exclusive writer */
+#endif
+    int64_t value;
+} RtCoreRwLock;
+
 /* RtCoreEnum.reserved2 flag: a variant NAMED `None` of an enum other than the
  * builtin Option (set by rt_enum_new_none, read by rt_is_none_variant). */
 #define RT_ENUM_FLAG_NONE_VARIANT 1u
@@ -1716,6 +1732,10 @@ static RtCoreMutex** rt_core_mutex_registry = NULL;
 static size_t rt_core_mutex_registry_len = 0;
 static size_t rt_core_mutex_registry_cap = 0;
 static atomic_flag rt_core_mutex_registry_lock = ATOMIC_FLAG_INIT;
+static RtCoreRwLock** rt_core_rwlock_registry = NULL;
+static size_t rt_core_rwlock_registry_len = 0;
+static size_t rt_core_rwlock_registry_cap = 0;
+static atomic_flag rt_core_rwlock_registry_lock = ATOMIC_FLAG_INIT;
 
 static int rt_core_register_immortal_ptr(void* ptr);
 static int rt_core_is_registered_immortal_ptr(void* ptr);
@@ -1980,6 +2000,63 @@ static int rt_core_is_registered_mutex(RtCoreMutex* mutex) {
     }
     atomic_flag_clear_explicit(&rt_core_mutex_registry_lock, memory_order_release);
     return found;
+}
+
+static int rt_core_register_rwlock(RtCoreRwLock* rw) {
+    if (!rw) return 0;
+    while (atomic_flag_test_and_set_explicit(&rt_core_rwlock_registry_lock, memory_order_acquire)) { }
+    if (rt_core_rwlock_registry_len == rt_core_rwlock_registry_cap) {
+        if (rt_core_rwlock_registry_cap > SIZE_MAX / 2 / sizeof(RtCoreRwLock*)) {
+            atomic_flag_clear_explicit(&rt_core_rwlock_registry_lock, memory_order_release);
+            return 0;
+        }
+        size_t next_cap = rt_core_rwlock_registry_cap == 0 ? 16 : rt_core_rwlock_registry_cap * 2;
+        RtCoreRwLock** next = (RtCoreRwLock**)rt_observed_realloc_v1(rt_core_rwlock_registry, next_cap * sizeof(RtCoreRwLock*));
+        if (!next) {
+            atomic_flag_clear_explicit(&rt_core_rwlock_registry_lock, memory_order_release);
+            return 0;
+        }
+        rt_core_rwlock_registry = next;
+        rt_core_rwlock_registry_cap = next_cap;
+    }
+    rt_core_rwlock_registry[rt_core_rwlock_registry_len++] = rw;
+    atomic_fetch_add_explicit(&rt_core_heap_registry_count, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&rt_core_heap_total_allocs, 1, memory_order_relaxed);
+    atomic_flag_clear_explicit(&rt_core_rwlock_registry_lock, memory_order_release);
+    return 1;
+}
+
+static int rt_core_unregister_rwlock(RtCoreRwLock* rw) {
+    if (!rw) return 0;
+    int removed = 0;
+    while (atomic_flag_test_and_set_explicit(&rt_core_rwlock_registry_lock, memory_order_acquire)) { }
+    for (size_t i = 0; i < rt_core_rwlock_registry_len; i++) {
+        if (rt_core_rwlock_registry[i] == rw) {
+            rt_core_rwlock_registry[i] = rt_core_rwlock_registry[rt_core_rwlock_registry_len - 1];
+            rt_core_rwlock_registry_len--;
+            atomic_fetch_sub_explicit(&rt_core_heap_registry_count, 1, memory_order_relaxed);
+            removed = 1;
+            break;
+        }
+    }
+    atomic_flag_clear_explicit(&rt_core_rwlock_registry_lock, memory_order_release);
+    return removed;
+}
+
+static void rt_core_destroy_rwlock_storage(RtCoreRwLock* rw) {
+    if (!rw) return;
+#if !defined(_WIN32) && !defined(__simpleos__)
+    (void)pthread_rwlock_destroy(&rw->lock);
+#endif
+    rw->kind = 0;
+    free(rw);
+}
+
+static void rt_core_drop_rwlock_ref(RtCoreRwLock* rw) {
+    if (!rw) return;
+    if (atomic_fetch_sub_explicit(&rw->refs, 1u, memory_order_acq_rel) == 1u) {
+        rt_core_destroy_rwlock_storage(rw);
+    }
 }
 
 /* Bug (native_rt_is_none_heap_tag_collision_segv): a flat (unboxed) i64?/bool?
@@ -3768,6 +3845,25 @@ static inline RtCoreMutex* rt_core_as_mutex(int64_t value) {
     RtCoreMutex* mutex = (RtCoreMutex*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
     if (!rt_core_is_registered_mutex(mutex)) return NULL;
     return mutex->kind == RT_VALUE_HEAP_MUTEX ? mutex : NULL;
+}
+
+static RtCoreRwLock* rt_core_acquire_rwlock_ref(int64_t value) {
+    if (!rt_core_is_heap(value)) return NULL;
+    RtCoreRwLock* rw = (RtCoreRwLock*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+    if (!rw) return NULL;
+    RtCoreRwLock* found = NULL;
+    while (atomic_flag_test_and_set_explicit(&rt_core_rwlock_registry_lock, memory_order_acquire)) { }
+    for (size_t i = 0; i < rt_core_rwlock_registry_len; i++) {
+        if (rt_core_rwlock_registry[i] == rw) {
+            if (rw->kind == RT_VALUE_HEAP_RWLOCK) {
+                atomic_fetch_add_explicit(&rw->refs, 1u, memory_order_relaxed);
+                found = rw;
+            }
+            break;
+        }
+    }
+    atomic_flag_clear_explicit(&rt_core_rwlock_registry_lock, memory_order_release);
+    return found;
 }
 
 static inline RtCoreEnum* rt_core_as_enum(int64_t value) {
@@ -7157,6 +7253,166 @@ int64_t rt_mutex_unlock(int64_t handle, int64_t new_value) {
     mutex->value = new_value;
     atomic_flag_clear_explicit(&mutex->lock, memory_order_release);
     return 1;
+}
+
+static int rt_core_rwlock_init_os(RtCoreRwLock* rw) {
+#if defined(_WIN32)
+    InitializeSRWLock(&rw->lock);
+    return 1;
+#elif !defined(__simpleos__)
+    return pthread_rwlock_init(&rw->lock, NULL) == 0;
+#else
+    atomic_init(&rw->state, 0);
+    return 1;
+#endif
+}
+
+static int rt_core_rwlock_lock_shared(RtCoreRwLock* rw, int blocking) {
+#if defined(_WIN32)
+    if (blocking) {
+        AcquireSRWLockShared(&rw->lock);
+        return 1;
+    }
+    return TryAcquireSRWLockShared(&rw->lock) != 0;
+#elif !defined(__simpleos__)
+    return (blocking ? pthread_rwlock_rdlock(&rw->lock)
+                     : pthread_rwlock_tryrdlock(&rw->lock)) == 0;
+#else
+    int expected = atomic_load_explicit(&rw->state, memory_order_relaxed);
+    for (;;) {
+        if (expected < 0 || expected == INT_MAX) {
+            if (!blocking) return 0;
+            expected = atomic_load_explicit(&rw->state, memory_order_relaxed);
+            continue;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &rw->state, &expected, expected + 1,
+                memory_order_acquire, memory_order_relaxed)) {
+            return 1;
+        }
+    }
+#endif
+}
+
+static void rt_core_rwlock_unlock_shared(RtCoreRwLock* rw) {
+#if defined(_WIN32)
+    ReleaseSRWLockShared(&rw->lock);
+#elif !defined(__simpleos__)
+    (void)pthread_rwlock_unlock(&rw->lock);
+#else
+    atomic_fetch_sub_explicit(&rw->state, 1, memory_order_release);
+#endif
+}
+
+static int rt_core_rwlock_lock_exclusive(RtCoreRwLock* rw, int blocking) {
+#if defined(_WIN32)
+    if (blocking) {
+        AcquireSRWLockExclusive(&rw->lock);
+        return 1;
+    }
+    return TryAcquireSRWLockExclusive(&rw->lock) != 0;
+#elif !defined(__simpleos__)
+    return (blocking ? pthread_rwlock_wrlock(&rw->lock)
+                     : pthread_rwlock_trywrlock(&rw->lock)) == 0;
+#else
+    for (;;) {
+        int expected = 0;
+        if (atomic_compare_exchange_weak_explicit(
+                &rw->state, &expected, -1,
+                memory_order_acquire, memory_order_relaxed)) {
+            return 1;
+        }
+        if (!blocking) return 0;
+    }
+#endif
+}
+
+static void rt_core_rwlock_unlock_exclusive(RtCoreRwLock* rw) {
+#if defined(_WIN32)
+    ReleaseSRWLockExclusive(&rw->lock);
+#elif !defined(__simpleos__)
+    (void)pthread_rwlock_unlock(&rw->lock);
+#else
+    atomic_store_explicit(&rw->state, 0, memory_order_release);
+#endif
+}
+
+static int64_t rt_core_rwlock_snapshot(int64_t handle, int exclusive, int blocking) {
+    RtCoreRwLock* rw = rt_core_acquire_rwlock_ref(handle);
+    if (!rw) return rt_core_nil();
+    int64_t value = rt_core_nil();
+    if (exclusive) {
+        if (rt_core_rwlock_lock_exclusive(rw, blocking)) {
+            value = rw->value;
+            rt_core_rwlock_unlock_exclusive(rw);
+        }
+    } else {
+        if (rt_core_rwlock_lock_shared(rw, blocking)) {
+            value = rw->value;
+            rt_core_rwlock_unlock_shared(rw);
+        }
+    }
+    rt_core_drop_rwlock_ref(rw);
+    return value;
+}
+
+int64_t rt_rwlock_new(int64_t initial) {
+    RtCoreRwLock* rw = (RtCoreRwLock*)rt_observed_calloc_v1(1, sizeof(RtCoreRwLock));
+    if (!rw) return rt_core_nil();
+    if ((((uintptr_t)rw) & RT_VALUE_TAG_MASK) != 0) {
+        free(rw);
+        return rt_core_nil();
+    }
+    rw->kind = RT_VALUE_HEAP_RWLOCK;
+    atomic_init(&rw->refs, 1u);
+    rw->value = initial;
+    if (!rt_core_rwlock_init_os(rw)) {
+        rw->kind = 0;
+        free(rw);
+        return rt_core_nil();
+    }
+    if (!rt_core_register_rwlock(rw)) {
+        rt_core_destroy_rwlock_storage(rw);
+        return rt_core_nil();
+    }
+    return (int64_t)(((uintptr_t)rw) | RT_VALUE_TAG_HEAP);
+}
+
+int64_t rt_rwlock_read(int64_t handle) {
+    return rt_core_rwlock_snapshot(handle, 0, 1);
+}
+
+int64_t rt_rwlock_try_read(int64_t handle) {
+    return rt_core_rwlock_snapshot(handle, 0, 0);
+}
+
+int64_t rt_rwlock_write(int64_t handle) {
+    return rt_core_rwlock_snapshot(handle, 1, 1);
+}
+
+int64_t rt_rwlock_try_write(int64_t handle) {
+    return rt_core_rwlock_snapshot(handle, 1, 0);
+}
+
+int64_t rt_rwlock_set(int64_t handle, int64_t new_value) {
+    RtCoreRwLock* rw = rt_core_acquire_rwlock_ref(handle);
+    if (!rw) return 0;
+    int64_t updated = 0;
+    if (rt_core_rwlock_lock_exclusive(rw, 1)) {
+        rw->value = new_value;
+        rt_core_rwlock_unlock_exclusive(rw);
+        updated = 1;
+    }
+    rt_core_drop_rwlock_ref(rw);
+    return updated;
+}
+
+void rt_rwlock_free(int64_t handle) {
+    if (!rt_core_is_heap(handle)) return;
+    RtCoreRwLock* rw = (RtCoreRwLock*)(uintptr_t)(((uint64_t)handle) & ~RT_VALUE_TAG_MASK);
+    if (rt_core_unregister_rwlock(rw)) {
+        rt_core_drop_rwlock_ref(rw);
+    }
 }
 
 /* Task #178 (text3 lane): `.contains()` had a frontend extern declaration
