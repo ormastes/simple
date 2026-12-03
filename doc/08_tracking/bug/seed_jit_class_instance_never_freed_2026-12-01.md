@@ -1276,17 +1276,91 @@ S1 to S3. Left open:
 - The fail-closed paths (revoked lend, `object borrow proof failed`) are not
   made to fire by any spec.
 
+## Pure-Simple twin, slice 4 (2026-12-03, todo 611): unbound object temporaries and conditional, static, and method factories
+
+Slice 3 kept every unbound object temporary (literal or factory call not bound
+by a `Let`), every conditional factory whose branches all yield fresh
+instances, and every static or instance method factory. Slice 4 ports Fix 4 and
+the conditional, static-method, and instance-method factory summaries to
+`returned_struct_free_v1.spl`, `expr_dispatch.spl`,
+`switch_operators_calls.spl`, `method_calls_literals.spl`, and
+`mir_lowering_stmts.spl`, behind the same `free_literal_object_locals` opt-in
+(plus nested-`lower_function` save/restore in `function_lowering.spl`):
+
+- **Conditional factories.** `rsf_def_fresh_object_shape_v1` enumerates every
+  `Return(Some(e))` and tail leaf (`If`/`IfChain`/`Block`) via
+  `rsf_collect_return_leaves_v1` instead of requiring a single-return tail,
+  admitting `if`/`elif`/`else` and early-return conditional factories. During
+  lowering, `lower_if` / `lower_if_chain` call
+  `rsf_mark_joined_fresh_object_v1` when an `else` covers every reaching arm and
+  each arm yields a fresh local, and `confirm_fresh_object_result_v1` accepts
+  any fresh literal, factory call, local, or joined arm local.
+- **Static and method factories.** `compute_object_borrow_summaries_v1` admits
+  static methods (`fn_def.is_static`, noting HIR sets `is_method == false` on
+  `static fn`) and instance methods (`fn_def.is_method and not fn_def.is_static`)
+  passing `rsf_factory_method_name_ok_v1` into `fresh_object_returns` /
+  `fresh_object_method_links`. `note_plain_method_call_v1`,
+  `note_plain_static_method_call_v1`, and `rsf_fresh_object_call_link_v1`
+  (covering `StaticMethod`, `InstanceMethod`, and statically recovered
+  `Unresolved` method calls on known types/literals/factories) connect both
+  bound `Let` locals and temporary consumers.
+- **Unbound object temporaries (Fix 4).** `object_temp_enabled` tracks direct
+  literal (`plain_literal_object_symbols`) and fresh-factory
+  (`plain_object_factory_locals`) results on a plain expression path and frees
+  the unconsumed temporary immediately after:
+  - field reads (`release_field_temp_object_v1` in `HirExprKind.Field`,
+    suppressed around `&expr.field` via `object_temp_suppress`);
+  - positional borrowed arguments of plain calls (`release_call_temp_objects_v1`);
+  - borrowed receivers and positional arguments of `InstanceMethod` and resolved
+    non-trait/non-overloaded `Unresolved` instance calls
+    (`release_method_temp_objects_v1` / `release_resolved_method_temp_objects_v1`);
+  - discarded factory-call statements and loop/statement block values
+    (`maybe_free_discarded_object_call_v1`).
+
+Evidence (`MemoryMax=12G`, `SIMPLE_MEM_HARDEN=1`,
+`SIMPLE_ARRAY_FREE_QUARANTINE=1`):
+
+- MIR shape, `test/01_unit/compiler/50.mir/object_temp_conditional_factory_release_spec.spl`:
+  8 of 8 passed (27 total `rt_free` calls across `TEMP_FACTORY_SOURCE`, 0 with
+  opt-in off, zero frees inside factories or borrowing callees, and zero
+  releases across all escaping temporaries and non-fresh conditional, static,
+  and value-struct `me` shapes; `k_store_method_arg` frees only receiver `q`
+  while keeping the stored arg, and `k_sv_me_twin` frees only fresh `s2` while
+  keeping `Sv` `me` `self`).
+- Executed code, `test/01_unit/compiler/backend/k1_jit_object_temp_conditional_factory_release_exec_spec.spl`:
+  3 of 3 passed at default 100,000 churn (25 `rt_free` calls vs 0 off, identical
+  checksum). Positive control (`OBJ_RELEASE_CONTROL=1`, `SIMPLE_MEM_HARDEN=1`):
+  exits 86 with `SIMPLE_MEM_HARDEN: double free of block ... (size 16 bytes)`.
+- Peak RSS via `/usr/bin/time -v` at `OBJ_RELEASE_CHURN=1000000` (same runner
+  binary, compiler + JIT included): `2,513,644` kbytes with release on vs
+  `3,470,136` kbytes with `OBJ_RELEASE_OFF=1` (`-956,492` kbytes / ~934 MiB
+  reclaimed, both 3 of 3 passed).
+- Slices 1–3 regression runs on this branch under `SIMPLE_MEM_HARDEN=1` and
+  `SIMPLE_ARRAY_FREE_QUARANTINE=1`:
+  - `literal_object_local_release_spec.spl`: 16 of 16 (`total` pin moved 8 to 9
+    because `main` frees `esc_return(1)` temporary after `.x`);
+  - `object_lend_factory_release_spec.spl`: 24 of 24 (`k_box` 0 to 1, `total`
+    33 to 35 because `keep_box(p)` outer `Box` and `k_factory_return(1)` `.x`
+    are unbound temporaries);
+  - `object_method_lend_release_spec.spl`: 18 of 18 (`k_static` and
+    `k_cond_make` pins moved 0 to 1);
+  - `k1_jit_literal_object_release_exec_spec.spl`: 3 of 3;
+  - `k1_jit_object_lend_factory_release_exec_spec.spl`: 6 of 6 (`temp_copy`
+    `jit_only` count moved 0 to 1);
+  - `k1_jit_object_method_lend_release_exec_spec.spl`: 3 of 3.
+
+Not ported here: Fix 5/Fix 6 heap-field ownership summaries and the S1–S3
+proven-unique scalar array release on the pure-Simple MIR lane.
+
 ## Not covered (still leaks)
 
 These shapes still leak (todo 611, narrowed 2026-12-03):
 - lends to a trait-typed, generic, `mut`/`me` or extern parameter, to an
   array/builtin receiver, or to a callee that lets the instance escape (by
   design: these are escapes);
-- unbound temporaries of a VALUE struct (`V(a: 1, b: 2).a`), and class
-  temporaries whose consumer is not a field read or a borrowing call
+- unbound temporaries whose consumer is not a field read, a borrowing
+  call/method receiver or positional argument, or a discarded factory call
   (`print(mk(i))`, `"{C(1)}"`, an operator or builtin method);
-- a METHOD factory result that no name binds (`q.twin().x`); a bound one and
-  every static factory shape are released (Fix 5);
 - factories whose result reaches the tail only through an `if` STATEMENT
   (`if c: A(..) else: mk(..)` as the last statement). `return_leaves` does
   not enumerate those; an explicit `return` or an `if` expression works;

@@ -507,6 +507,19 @@ fn rsf_name_eligible_v1(name: text) -> bool:
         return false
     true
 
+fn rsf_factory_method_name_ok_v1(method: text) -> bool:
+    """Method names eligible for static/instance factory summaries (excludes
+    builtin/protocol/conversion names that codegen may intercept)."""
+    if not rsf_name_eligible_v1(method):
+        return false
+    if method.starts_with("to_"):
+        return false
+    match method:
+        case "len" | "size" | "count" | "is_empty" | "hash" | "eq" | "ne" | "cmp" | "lt" | "le" | "gt" | "ge" | "to_string" | "str" | "fmt" | "display" | "debug" | "clone" | "copy" | "unwrap" | "unwrap_err" | "unwrap_or" | "expect" | "ok" | "err" | "is_some" | "is_none" | "is_ok" | "is_err" | "get" | "has" | "contains" | "push" | "append" | "pop" | "insert" | "remove" | "set" | "keys" | "values" | "items" | "iter" | "next" | "map" | "filter" | "bytes" | "to_bytes" | "ord" | "codepoint" | "code_point" | "char_code_at" | "free" | "drop" | "new" | "init" | "call" | "trim" | "trim_start" | "trim_end" | "appended" | "prepended" | "unwrap_or_else" | "then":
+            false
+        case _:
+            true
+
 fn rsf_operand_local_id_v1(op: MirOperand) -> i64:
     """Local id of a Copy/Move operand, -1 for a constant."""
     match op.kind:
@@ -1109,6 +1122,7 @@ impl MirLowering:
                 if copied.contains(field_index):
                     inner.push(field_index)
             self.emit_guarded_struct_free_with_inner_v1(LocalId(id: reg), inner)
+            self.consume_temp_object_mark_v1(reg)
 
     fn rsf_param_copy_lend_count_v1(body: HirBlock, sid: i64, layout: text) -> i64:
         """Positional bare arguments `sid` of direct calls at a position whose callee copies the
@@ -1754,9 +1768,11 @@ impl MirLowering:
         self.reset_object_release_function_state_v1(fn_)
         val scan_returns = self.free_returned_structs and (self.fresh_struct_returns.len() > 0 or self.fresh_wrapped_returns.len() > 0)
         val scan_literals = self.free_literal_object_locals and not self.literal_object_release_blocked
+        val fn_temp_ok = not fn_.has_suspension and not fn_.is_async and not fn_.is_gpu_kernel and not rsf_has_try_catch_v1(fn_.body) and not self.rsf_has_transient_scope_control_v1(fn_.body)
+        self.object_temp_enabled = scan_literals and fn_temp_ok
         if not scan_returns and not scan_literals:
             return
-        if fn_.has_suspension or fn_.is_async or fn_.is_gpu_kernel or rsf_has_try_catch_v1(fn_.body) or self.rsf_has_transient_scope_control_v1(fn_.body):
+        if not fn_temp_ok:
             return
         var param_ids: Dict<i64, bool> = {}
         for p in fn_.params:
@@ -1989,26 +2005,37 @@ impl MirLowering:
         self.builder = b
 
     me maybe_free_discarded_call_stmt_v1(expr: HirExpr, result_local: LocalId):
-        if self.free_returned_structs and not self.builder.current_block_has_explicit_terminator():
-            if self.is_plain_fresh_struct_call_v1(expr, result_local):
+        if not self.builder.current_block_has_explicit_terminator():
+            if self.free_returned_structs and self.is_plain_fresh_struct_call_v1(expr, result_local):
                 val wrapped_link = self.rsf_expr_wrapped_call_link_v1(expr)
                 if wrapped_link != "":
                     self.emit_wrapped_release_v1(result_local, self.fresh_wrapped_enum[wrapped_link], self.fresh_wrapped_inner.get(wrapped_link) ?? [])
+                    self.consume_temp_object_mark_v1(result_local.id)
                     return
                 val inner_fields: [i64] = self.fresh_inner_fields.get(self.rsf_expr_fresh_call_link_v1(expr)) ?? []
                 self.emit_guarded_struct_free_with_inner_v1(result_local, inner_fields)
+                self.consume_temp_object_mark_v1(result_local.id)
+                return
+            if self.object_temp_enabled:
+                self.maybe_free_discarded_object_call_v1(expr, result_local)
 
     me maybe_free_discarded_block_value_v1(block: HirBlock, result_local: LocalId?):
-        if self.free_returned_structs and block.has and not self.builder.current_block_has_explicit_terminator():
+        if block.has and not self.builder.current_block_has_explicit_terminator():
             if result_local.?:
                 val rv = result_local ?? LocalId(id: -1)
-                if rv.id >= 0 and self.is_plain_fresh_struct_call_v1(block.value, rv):
-                    val wrapped_link = self.rsf_expr_wrapped_call_link_v1(block.value)
-                    if wrapped_link != "":
-                        self.emit_wrapped_release_v1(rv, self.fresh_wrapped_enum[wrapped_link], self.fresh_wrapped_inner.get(wrapped_link) ?? [])
+                if rv.id >= 0:
+                    if self.free_returned_structs and self.is_plain_fresh_struct_call_v1(block.value, rv):
+                        val wrapped_link = self.rsf_expr_wrapped_call_link_v1(block.value)
+                        if wrapped_link != "":
+                            self.emit_wrapped_release_v1(rv, self.fresh_wrapped_enum[wrapped_link], self.fresh_wrapped_inner.get(wrapped_link) ?? [])
+                            self.consume_temp_object_mark_v1(rv.id)
+                            return
+                        val inner_fields: [i64] = self.fresh_inner_fields.get(self.rsf_expr_fresh_call_link_v1(block.value)) ?? []
+                        self.emit_guarded_struct_free_with_inner_v1(rv, inner_fields)
+                        self.consume_temp_object_mark_v1(rv.id)
                         return
-                    val inner_fields: [i64] = self.fresh_inner_fields.get(self.rsf_expr_fresh_call_link_v1(block.value)) ?? []
-                    self.emit_guarded_struct_free_with_inner_v1(rv, inner_fields)
+                    if self.object_temp_enabled:
+                        self.maybe_free_discarded_object_call_v1(block.value, rv)
 
     me push_struct_release_frame_v1():
         if self.free_returned_structs or self.free_literal_object_locals:
@@ -2060,17 +2087,23 @@ impl MirLowering:
         # pointer word, or the dest itself): a factory may return it.
         if literal_local >= 0 and init_local.id == literal_local and bound_local.id >= 0:
             self.literal_object_dest_locals[bound_local.id] = true
-        # slice 3: inside a factory, the binding of another factory's result
-        # holds a fresh block too (a forwarding factory may return it).
-        if self.current_fresh_object_symbol >= 0 and bound_local.id >= 0 and init_local.id >= 0 and self.last_plain_struct_call_local == init_local.id and self.fresh_object_returns.has(self.last_plain_struct_call_name):
-            if self.fresh_object_returns[self.last_plain_struct_call_name] == self.current_fresh_object_symbol:
-                self.literal_object_dest_locals[bound_local.id] = true
+        # slice 3/4: inside a factory, the binding of another factory's result
+        # (free, static, or instance method) holds a fresh block too.
+        if self.current_fresh_object_symbol >= 0 and bound_local.id >= 0 and init_local.id >= 0:
+            if self.plain_object_factory_locals.has(init_local.id):
+                val init_flink = self.plain_object_factory_locals[init_local.id]
+                if (self.fresh_object_returns.get(init_flink) ?? -1) == self.current_fresh_object_symbol:
+                    self.literal_object_dest_locals[bound_local.id] = true
         if self.factory_object_release_syms.has(sym_id):
-            # slice 2: the binding must hold the result of the plain direct
-            # call of that factory; any other dispatch is kept, not an error.
+            # slice 2/4: the binding must hold the result of the plain direct
+            # call of that factory (free, static, or method); any other dispatch
+            # is kept, not an error.
             if bound_local.id < 0 or bound_local.id != init_local.id:
                 return
-            if self.last_plain_struct_call_local != init_local.id or self.last_plain_struct_call_name != self.factory_object_release_syms[sym_id]:
+            val wanted_link = self.factory_object_release_syms[sym_id]
+            val plain_fn_ok = self.last_plain_struct_call_local == init_local.id and self.last_plain_struct_call_name.replace("::", ".") == wanted_link
+            val plain_method_ok = self.last_plain_method_factory_local == init_local.id and self.last_plain_method_factory_name == wanted_link
+            if (not plain_fn_ok and not plain_method_ok) or (self.plain_object_factory_locals.get(init_local.id) ?? "") != wanted_link:
                 return
         elif not self.literal_object_release_syms.has(sym_id):
             return
@@ -2167,7 +2200,7 @@ impl MirLowering:
             case HirExprKind.Call(callee, args, type_args):
                 if type_args.len() > 0:
                     return 0
-                val link = self.rsf_direct_callee_link_v1(callee)
+                val link = self.rsf_direct_callee_link_v1(callee).replace("::", ".")
                 if link == "" or not self.object_borrow_params.has(link):
                     return 0
                 val borrows: [i64] = self.object_borrow_params[link]
@@ -2195,7 +2228,7 @@ impl MirLowering:
                 var owner_id: i64 = -1
                 match resolution:
                     case InstanceMethod(type_id, method_id):
-                        link = self.rsf_method_link_v1(method_id)
+                        link = self.rsf_method_link_norm_v1(method_id)
                         owner_id = type_id.id
                     case _: ()
                 if link == "" or not self.object_borrow_params.has(link):
@@ -2227,6 +2260,25 @@ impl MirLowering:
             val sym_info: HirSymbol = info
             return self.provider_callable_symbol_name(method_id, sym_info.name)
         ""
+
+    fn rsf_method_link_norm_v1(method_id: SymbolId) -> text:
+        self.rsf_method_link_v1(method_id).replace("::", ".")
+
+    fn rsf_static_method_shape_eligible_v1(fn_def: HirFunction) -> bool:
+        """Static-method twin of rsf_def_shape_eligible_v1."""
+        if self.hir_function_is_extern(fn_def) or not fn_def.is_static or fn_def.is_mutable or fn_def.is_const or fn_def.is_async or fn_def.has_suspension or fn_def.is_gpu_kernel or fn_def.is_generic_template:
+            return false
+        if fn_def.type_params.len() > 0 or fn_def.effects.len() > 0 or cold_has_vhdl_metadata_v1(fn_def.cold) or cold_has_export_attr_v1(fn_def.cold) or cold_has_driver_manifest_attr_v1(fn_def.cold):
+            return false
+        val attr = fn_def.func_attr
+        if attr.is_entry or attr.is_naked or attr.is_noreturn or attr.is_interrupt or attr.is_gpu_kernel:
+            return false
+        for p in fn_def.params:
+            if p.name == "self" or p.name == "me":
+                return false
+        if rsf_has_body_hazard_v1(fn_def.body) or self.rsf_has_transient_scope_control_v1(fn_def.body):
+            return false
+        true
 
     fn rsf_method_shape_eligible_v1(fn_def: HirFunction) -> bool:
         """Instance-method twin of rsf_def_shape_eligible_v1: `fn` or `me`, `self` first."""
@@ -2325,40 +2377,18 @@ impl MirLowering:
 
     fn rsf_def_fresh_object_shape_v1(fn_def: HirFunction) -> [i64]:
         """`[symbol, leaf local, lends, leaf local, lends, ..]` when every
-        `return e` and the tail of `fn_def` yields a fresh instance of the
-        declared return type, else `[]`. A result is a literal, the direct call
-        of a function already in `fresh_object_returns` (a forwarding factory),
-        or a local bound once to either and otherwise only field-accessed or
-        lent to a borrowing callee; `lends` counts those lends. Conditional
-        results and lambdas are refused."""
+        `return e` and the tail of `fn_def` (including `If`/`IfChain`/`Block`
+        branches) yields a fresh instance of the declared return type, else `[]`.
+        A result is a literal, the direct call of a function/method already in
+        `fresh_object_returns` (a forwarding factory), or a local bound once to
+        either and otherwise only field-accessed or lent to a borrowing callee;
+        `lends` counts those lends. Lambdas and non-enumerable conditionals are
+        refused."""
         val ret_symbol = self.rsf_object_type_symbol_v1(fn_def.return_type)
         if ret_symbol < 0:
             return []
-        var leaves: [HirExpr] = []
-        var work: [HirNode] = hir_children_of_block(fn_def.body)
-        var index = 0
-        while index < work.len():
-            val node: HirNode = work[index]
-            index = index + 1
-            match node:
-                case HirNode.Expr(expr):
-                    match expr.kind:
-                        case HirExprKind.Return(val_opt):
-                            match val_opt:
-                                case Some(ret_expr):
-                                    leaves = leaves.push(ret_expr)
-                                case None:
-                                    return []
-                        case HirExprKind.Lambda(_, _, _):
-                            return []
-                        case _: ()
-                case _: ()
-            for child in hir_children_of(node):
-                work = work.push(child)
-        if fn_def.body.has:
-            leaves = leaves.push(fn_def.body.value)
-        elif not rsf_block_unconditionally_returns_v1(fn_def.body):
-            return []
+        val leaves_opt = rsf_collect_return_leaves_v1(fn_def.body)
+        val leaves = leaves_opt ?? []
         if leaves.len() == 0:
             return []
         var leaf_counts: Dict<i64, i64> = {}
@@ -2397,18 +2427,21 @@ impl MirLowering:
     me compute_object_borrow_summaries_v1(module: HirModule):
         """Per module: which functions and methods only borrow an object
         parameter (`object_borrow_params`; entry 0 of a method is `self`) and
-        which free functions return a fresh instance (`fresh_object_returns`).
+        which free functions, static methods, or instance methods return a fresh
+        instance (`fresh_object_returns`).
 
         A parameter is borrowed when every bare mention of it is a lend to a
         borrowed parameter (greatest fixpoint: recursion is admitted). A
-        factory may forward another factory's result (least fixpoint).
+        factory may return conditional branches or forward another factory's
+        result (least fixpoint).
 
         A free function's bare or link name defined twice, or by an
-        ineligible free definition (generic, extern, async, static, ...), is
-        dropped. A method is reached only through its resolved symbol, so it
-        is keyed by link name alone and never disables a free function of the
-        same name; two methods with one link name (overloads) are dropped."""
+        ineligible free definition (generic, extern, async, ...), is
+        dropped. Methods are reached only through their resolved symbols, so
+        they are keyed by link name alone and never disable a free function of
+        the same name; two methods with one link name (overloads) are dropped."""
         self.fresh_object_returns = {}
+        self.fresh_object_method_links = {}
         self.object_borrow_params = {}
         self.object_borrow_proof_lends = {}
         if not self.free_literal_object_locals or self.literal_object_release_blocked:
@@ -2426,11 +2459,15 @@ impl MirLowering:
             fi = fi + 1
             if val fn_def = fn_opt:
                 val bare_name = fn_def.name
-                val link_name = self.provider_callable_symbol_name(fn_def.symbol, bare_name)
-                if fn_def.is_method:
-                    method_symbol_ids[fn_def.symbol.id] = true
+                val link_name = self.provider_callable_symbol_name(fn_def.symbol, bare_name).replace("::", ".")
                 if fn_def.is_method and not fn_def.is_static:
+                    method_symbol_ids[fn_def.symbol.id] = true
                     if seen_links.has(link_name) or not rsf_name_eligible_v1(bare_name) or self.global_symbol_ids.contains(fn_def.symbol.id) or not self.rsf_method_shape_eligible_v1(fn_def):
+                        bad_links[link_name] = true
+                    else:
+                        candidates = candidates.push(fn_def)
+                elif fn_def.is_static:
+                    if seen_links.has(link_name) or not rsf_name_eligible_v1(bare_name) or self.global_symbol_ids.contains(fn_def.symbol.id) or not self.rsf_static_method_shape_eligible_v1(fn_def):
                         bad_links[link_name] = true
                     else:
                         candidates = candidates.push(fn_def)
@@ -2447,12 +2484,13 @@ impl MirLowering:
         var links: [text] = []
         var bare_counts: Dict<text, [i64]> = {}
         for fn_def in candidates:
-            val link_name = self.provider_callable_symbol_name(fn_def.symbol, fn_def.name)
+            val link_name = self.provider_callable_symbol_name(fn_def.symbol, fn_def.name).replace("::", ".")
             val instance_method = fn_def.is_method and not fn_def.is_static
+            val any_method = fn_def.is_method or fn_def.is_static
             # A method body that calls a method without a receiver may pass
             # `self` on with no mention of it: never summarized.
             val implicit_self_call = instance_method and self.rsf_body_calls_symbol_in_v1(fn_def.body, method_symbol_ids)
-            if not implicit_self_call and not bad_links.has(link_name) and (instance_method or not bad_names.has(fn_def.name)):
+            if not implicit_self_call and not bad_links.has(link_name) and (any_method or not bad_names.has(fn_def.name)):
                 var borrows: [i64] = []
                 var bares: [i64] = []
                 var pi = 0
@@ -2460,7 +2498,7 @@ impl MirLowering:
                     val param: HirParam = fn_def.params[pi]
                     var borrowed: i64 = -1
                     var bare: i64 = -1
-                    if not param.is_mutable and not param.has_default:
+                    if not fn_def.is_static and not param.is_mutable and not param.has_default:
                         val object_symbol = self.rsf_object_type_symbol_v1(param.type_)
                         # A `me` method writes through `self`: classes only.
                         val me_value_self = pi == 0 and instance_method and fn_def.is_mutable and not self.rsf_symbol_is_class_v1(object_symbol)
@@ -2519,7 +2557,7 @@ impl MirLowering:
                 self.object_borrow_proof_lends[link_name] = proof
             ki = ki + 1
         self.object_borrow_params = final_borrows
-        # Least fixpoint: literal factories first, then the ones that forward them.
+        # Least fixpoint: literal/conditional factories first, then forwarding factories.
         var grew = true
         while grew:
             grew = false
@@ -2528,31 +2566,127 @@ impl MirLowering:
                 val fn_def: HirFunction = kept[ki]
                 val link_name = links[ki]
                 ki = ki + 1
-                if not fn_def.is_method and not self.fresh_object_returns.has(link_name):
-                    val shape = self.rsf_def_fresh_object_shape_v1(fn_def)
-                    if shape.len() > 0:
-                        self.fresh_object_returns[link_name] = shape[0]
-                        var proof: [i64] = self.object_borrow_proof_lends.get(link_name) ?? []
-                        var si = 1
-                        while si + 1 < shape.len():
-                            if shape[si + 1] > 0:
-                                proof = proof.push(shape[si])
-                                proof = proof.push(shape[si + 1])
-                            si = si + 2
-                        if proof.len() > 0:
-                            self.object_borrow_proof_lends[link_name] = proof
-                        grew = true
+                if not self.fresh_object_returns.has(link_name):
+                    var method_factory_ok = true
+                    if fn_def.is_method or fn_def.is_static:
+                        method_factory_ok = rsf_factory_method_name_ok_v1(fn_def.name)
+                        if method_factory_ok and not fn_def.is_static:
+                            method_factory_ok = fn_def.params.len() > 0 and self.rsf_object_type_symbol_v1(fn_def.params[0].type_) >= 0
+                    if method_factory_ok:
+                        val shape = self.rsf_def_fresh_object_shape_v1(fn_def)
+                        if shape.len() > 0:
+                            self.fresh_object_returns[link_name] = shape[0]
+                            if fn_def.is_method or fn_def.is_static:
+                                self.fresh_object_method_links[link_name] = true
+                            var proof: [i64] = self.object_borrow_proof_lends.get(link_name) ?? []
+                            var si = 1
+                            while si + 1 < shape.len():
+                                if shape[si + 1] > 0:
+                                    proof = proof.push(shape[si])
+                                    proof = proof.push(shape[si + 1])
+                                si = si + 2
+                            if proof.len() > 0:
+                                self.object_borrow_proof_lends[link_name] = proof
+                            grew = true
+
+    fn rsf_unresolved_static_method_link_v1(receiver: HirExpr, method: text) -> text:
+        """Link name when an Unresolved MethodCall targets a summarized static factory."""
+        var static_name = ""
+        var static_sym_id: i64 = -1
+        match receiver.kind:
+            case HirExprKind.NamedVar(sym, name):
+                static_name = name
+                static_sym_id = sym.id
+            case HirExprKind.Var(sym):
+                if val rs = self.symbols.get_symbol_raw(sym.id):
+                    match rs.kind:
+                        case SymbolKind.Class | SymbolKind.Struct:
+                            static_name = rs.name
+                            static_sym_id = sym.id
+                        case _: ()
+            case _: ()
+        if static_name == "":
+            return ""
+        val skey = "static::{static_name}::{method}"
+        var method_id = SymbolId(id: -1)
+        if self.struct_method_syms.has(skey):
+            method_id = self.struct_method_syms[skey]
+        else:
+            val owner = if static_sym_id >= 0: SymbolId(id: static_sym_id) else: self.symbols.lookup_or_invalid(static_name)
+            if owner.is_valid():
+                if val cand = self.symbols.lookup_method_in_type(owner, method):
+                    if val cs = self.symbols.get_symbol_raw(cand.id):
+                        match cs.kind:
+                            case SymbolKind.Function: method_id = cand
+                            case _: ()
+        if method_id.id < 0:
+            return ""
+        val link = self.rsf_method_link_norm_v1(method_id)
+        if link != "" and self.fresh_object_returns.has(link) and self.fresh_object_method_links.has(link):
+            return link
+        ""
+
+    fn rsf_unresolved_instance_method_link_v1(receiver: HirExpr, method: text) -> text:
+        """Link name when an Unresolved MethodCall targets a summarized instance factory."""
+        var owner_id = self.rsf_object_literal_symbol_v1(receiver)
+        if owner_id < 0:
+            val recv_link = self.rsf_fresh_object_call_link_v1(receiver)
+            if recv_link != "":
+                owner_id = self.fresh_object_returns.get(recv_link) ?? -1
+        if owner_id < 0:
+            if val recv_type = self.receiver_declared_type(receiver):
+                owner_id = self.rsf_object_type_symbol_v1(recv_type)
+        if owner_id < 0 or self.rsf_object_symbol_ok_v1(owner_id) < 0:
+            return ""
+        var method_id = SymbolId(id: -1)
+        if val owner_sym = self.symbols.get_symbol_raw(owner_id):
+            val mkey = "{owner_sym.name}::{method}"
+            if self.struct_method_syms.has(mkey):
+                method_id = self.struct_method_syms[mkey]
+        if method_id.id < 0:
+            if val cand = self.symbols.lookup_method_in_type(SymbolId(id: owner_id), method):
+                if val cs = self.symbols.get_symbol_raw(cand.id):
+                    match cs.kind:
+                        case SymbolKind.Method: method_id = cand
+                        case _: ()
+        if method_id.id < 0:
+            return ""
+        val link = self.rsf_method_link_norm_v1(method_id)
+        if link != "" and self.fresh_object_returns.has(link) and self.fresh_object_method_links.has(link):
+            return link
+        ""
 
     fn rsf_fresh_object_call_link_v1(expr: HirExpr) -> text:
-        """Link name when `expr` is a direct call of a `fresh_object_returns` function."""
+        """Link name when `expr` is a direct call of a `fresh_object_returns`
+        function, static method, or instance method."""
         match expr.kind:
             case HirExprKind.Call(callee, _, type_args):
                 if type_args.len() > 0:
                     return ""
-                val link = self.rsf_direct_callee_link_v1(callee)
-                if link != "" and self.fresh_object_returns.has(link):
+                val link = self.rsf_direct_callee_link_v1(callee).replace("::", ".")
+                if link != "" and self.fresh_object_returns.has(link) and not self.fresh_object_method_links.has(link):
                     return link
                 ""
+            case HirExprKind.MethodCall(receiver, method, _, resolution):
+                match resolution:
+                    case StaticMethod(_, method_id):
+                        val link = self.rsf_method_link_norm_v1(method_id)
+                        if link != "" and self.fresh_object_returns.has(link) and self.fresh_object_method_links.has(link):
+                            return link
+                        ""
+                    case InstanceMethod(type_id, method_id):
+                        if self.rsf_object_symbol_ok_v1(type_id.id) < 0:
+                            return ""
+                        val link = self.rsf_method_link_norm_v1(method_id)
+                        if link != "" and self.fresh_object_returns.has(link) and self.fresh_object_method_links.has(link):
+                            return link
+                        ""
+                    case Unresolved:
+                        val static_link = self.rsf_unresolved_static_method_link_v1(receiver, method)
+                        if static_link != "":
+                            return static_link
+                        self.rsf_unresolved_instance_method_link_v1(receiver, method)
+                    case _: ""
             case _: ""
 
     me reset_object_release_function_state_v1(fn_: HirFunction):
@@ -2563,16 +2697,22 @@ impl MirLowering:
         self.object_release_revoked_syms = {}
         self.literal_object_dest_locals = {}
         self.returned_struct_release_frame_loops = []
+        self.object_temp_enabled = false
+        self.object_temp_suppress = false
+        self.plain_literal_object_symbols = {}
+        self.plain_object_factory_locals = {}
+        self.last_plain_method_factory_name = ""
+        self.last_plain_method_factory_local = -1
         self.current_fresh_object_symbol = -1
         if self.fresh_object_returns.len() > 0:
-            val own_link = self.provider_callable_symbol_name(fn_.symbol, fn_.name)
+            val own_link = self.provider_callable_symbol_name(fn_.symbol, fn_.name).replace("::", ".")
             if self.fresh_object_returns.has(own_link):
                 self.current_fresh_object_symbol = self.fresh_object_returns[own_link]
         self.object_borrow_proof_syms = {}
         self.object_proof_suffix_skipped = false
         self.last_plain_method_call_name = ""
         if self.object_borrow_proof_lends.len() > 0:
-            val proof_link = self.provider_callable_symbol_name(fn_.symbol, fn_.name)
+            val proof_link = self.provider_callable_symbol_name(fn_.symbol, fn_.name).replace("::", ".")
             if self.object_borrow_proof_lends.has(proof_link):
                 # slice 3: lends this body's own summary entry relies on.
                 val proof: [i64] = self.object_borrow_proof_lends[proof_link]
@@ -2653,8 +2793,8 @@ impl MirLowering:
         have gone through the plain direct call arm of the summarized function.
         An unconfirmed lend revokes the release; if a free was already emitted
         on an earlier edge it is a hard lowering error, never a silent release."""
-        val link = self.rsf_direct_callee_link_v1(callee)
-        val plain = link != "" and self.last_plain_struct_call_name == link and self.last_plain_struct_call_local == call_result.id
+        val link = self.rsf_direct_callee_link_v1(callee).replace("::", ".")
+        val plain = link != "" and self.last_plain_struct_call_name.replace("::", ".") == link and self.last_plain_struct_call_local == call_result.id
         for call_arg in args:
             self.confirm_object_lend_v1(rsf_bare_symbol_v1(call_arg.value), plain, link)
 
@@ -2666,16 +2806,39 @@ impl MirLowering:
         else:
             self.revoke_object_release_v1(sid, "lend to `{link}` did not lower as a plain direct call")
 
-    me note_plain_method_call_v1(callee: MirOperand, operand_count: i64, receiver: HirExpr):
+    me note_plain_method_call_v1(callee: MirOperand, operand_count: i64, receiver: HirExpr, result: LocalId? = None):
         """InstanceMethod arm: remember the direct call it just emitted."""
         self.last_plain_method_call_name = ""
-        if self.object_lend_expected.len() == 0:
+        self.last_plain_method_factory_name = ""
+        self.last_plain_method_factory_local = -1
+        match callee.kind:
+            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                val norm = name.replace("::", ".")
+                if self.object_lend_expected.len() > 0:
+                    self.last_plain_method_call_name = norm
+                    self.last_plain_method_call_argc = operand_count
+                    self.last_plain_method_call_receiver = rsf_bare_symbol_v1(receiver)
+                if self.free_literal_object_locals:
+                    if val rl = result:
+                        if rl.id >= 0 and self.fresh_object_returns.has(norm) and self.fresh_object_method_links.has(norm):
+                            self.last_plain_method_factory_name = norm
+                            self.last_plain_method_factory_local = rl.id
+                            self.plain_object_factory_locals[rl.id] = norm
+            case _: ()
+
+    me note_plain_static_method_call_v1(callee: MirOperand, result: LocalId):
+        """StaticMethod arm: remember a plain direct static factory call."""
+        self.last_plain_method_factory_name = ""
+        self.last_plain_method_factory_local = -1
+        if not self.free_literal_object_locals or result.id < 0:
             return
         match callee.kind:
             case MirOperandKind.Const(MirConstValue.Str(name), _):
-                self.last_plain_method_call_name = name
-                self.last_plain_method_call_argc = operand_count
-                self.last_plain_method_call_receiver = rsf_bare_symbol_v1(receiver)
+                val norm = name.replace("::", ".")
+                if self.fresh_object_returns.has(norm) and self.fresh_object_method_links.has(norm):
+                    self.last_plain_method_factory_name = norm
+                    self.last_plain_method_factory_local = result.id
+                    self.plain_object_factory_locals[result.id] = norm
             case _: ()
 
     me confirm_object_method_lends_v1(receiver: HirExpr, args: [HirCallArg], resolution: MethodResolution):
@@ -2688,7 +2851,7 @@ impl MirLowering:
         var link = ""
         match resolution:
             case InstanceMethod(_, method_id):
-                link = self.rsf_method_link_v1(method_id).replace("::", ".")
+                link = self.rsf_method_link_norm_v1(method_id)
             case _: ()
         val receiver_sym = rsf_bare_symbol_v1(receiver)
         val plain = link != "" and emitted_name == link and self.last_plain_method_call_argc == args.len() + 1 and self.last_plain_method_call_receiver == receiver_sym
@@ -2720,17 +2883,196 @@ impl MirLowering:
                 if confirmed > expected or (confirmed < expected and not self.object_proof_suffix_skipped):
                     self.error_fatal("internal: object release proof failed (todo 611): {confirmed} of {expected} lends confirmed", None)
 
+    fn rsf_local_is_fresh_object_v1(local: LocalId) -> bool:
+        if self.current_fresh_object_symbol < 0 or local.id < 0:
+            return false
+        if self.literal_object_dest_locals.has(local.id):
+            return true
+        if local.id == self.last_plain_struct_call_local and self.fresh_object_returns.has(self.last_plain_struct_call_name.replace("::", ".")):
+            if self.fresh_object_returns[self.last_plain_struct_call_name.replace("::", ".")] == self.current_fresh_object_symbol:
+                return true
+        if self.plain_object_factory_locals.has(local.id):
+            val flink = self.plain_object_factory_locals[local.id]
+            if (self.fresh_object_returns.get(flink) ?? -1) == self.current_fresh_object_symbol:
+                return true
+        false
+
+    me rsf_mark_joined_fresh_object_v1(joined_result: LocalId, has_else: bool, reaching_arms: i64, merged_arm_locals: [LocalId]):
+        """Inside a fresh-object factory, mark an If/IfChain merge local fresh
+        when an else branch exists, every reaching arm produced a value, and
+        every arm local is itself fresh."""
+        if self.current_fresh_object_symbol < 0 or not has_else or joined_result.id < 0:
+            return
+        if reaching_arms <= 0 or merged_arm_locals.len() != reaching_arms:
+            return
+        for arm_local in merged_arm_locals:
+            if not self.rsf_local_is_fresh_object_v1(arm_local):
+                return
+        self.literal_object_dest_locals[joined_result.id] = true
+
     me confirm_fresh_object_result_v1(result: LocalId):
         """A function summarized as a fresh-object factory must hand back, on
         every result, an Aggregate(Struct) dest of its own, a local bound to
-        one, or the result of the plain direct call of another factory of the
-        same symbol; anything else is a hard lowering error (callers already
-        rely on the summary)."""
+        one, a conditional join of fresh arms, or the result of the plain direct
+        call of another factory of the same symbol; anything else is a hard
+        lowering error (callers already rely on the summary)."""
         if self.current_fresh_object_symbol < 0:
             return
-        if self.literal_object_dest_locals.has(result.id):
+        if self.rsf_local_is_fresh_object_v1(result):
             return
-        if result.id >= 0 and result.id == self.last_plain_struct_call_local and self.fresh_object_returns.has(self.last_plain_struct_call_name):
-            if self.fresh_object_returns[self.last_plain_struct_call_name] == self.current_fresh_object_symbol:
-                return
         self.error_fatal("internal: fresh object factory result is not a fresh instance (todo 611)", None)
+
+    # ------------------------------------------------------------------
+    # todo 611 slice 4: unbound object temporaries (field read, borrowing
+    # receiver, borrowing call/method argument, discarded factory call).
+    # ------------------------------------------------------------------
+
+    me note_plain_literal_object_v1(dest: LocalId, symbol_id: i64):
+        if self.free_literal_object_locals and dest.id >= 0 and self.rsf_object_symbol_ok_v1(symbol_id) >= 0:
+            self.plain_literal_object_symbols[dest.id] = symbol_id
+
+    me note_plain_factory_object_v1(dest: LocalId, link: text):
+        if not self.free_literal_object_locals or dest.id < 0:
+            return
+        val norm = link.replace("::", ".")
+        if norm != "" and self.fresh_object_returns.has(norm) and not self.fresh_object_method_links.has(norm):
+            self.plain_object_factory_locals[dest.id] = norm
+
+    me consume_temp_object_mark_v1(local_id: i64):
+        if self.plain_literal_object_symbols.has(local_id):
+            self.plain_literal_object_symbols.remove(local_id)
+        if self.plain_object_factory_locals.has(local_id):
+            self.plain_object_factory_locals.remove(local_id)
+
+    me consume_temp_object_release_v1(local_id: i64):
+        if local_id < 0 or self.builder.current_block_has_explicit_terminator():
+            return
+        self.consume_temp_object_mark_v1(local_id)
+        self.emit_guarded_struct_free_v1(LocalId(id: local_id))
+
+    fn rsf_temp_object_confirmed_v1(expr: HirExpr, local: LocalId) -> i64:
+        """Object symbol id when `expr` is an unbound literal or fresh-factory
+        call and `local` was directly produced by that construct/call."""
+        if not self.object_temp_enabled or local.id < 0:
+            return -1
+        val lit_sym = self.rsf_object_literal_symbol_v1(expr)
+        if lit_sym >= 0:
+            if (self.plain_literal_object_symbols.get(local.id) ?? -1) == lit_sym:
+                return lit_sym
+            return -1
+        val flink = self.rsf_fresh_object_call_link_v1(expr)
+        if flink != "":
+            if (self.plain_object_factory_locals.get(local.id) ?? "") == flink:
+                return self.fresh_object_returns.get(flink) ?? -1
+        -1
+
+    fn rsf_all_operand_uses_borrowed_v1(operands: [MirOperand], reg: i64, borrows: [i64], obj_sym: i64) -> bool:
+        var seen = false
+        var pi = 0
+        while pi < operands.len():
+            if rsf_operand_local_id_v1(operands[pi]) == reg:
+                seen = true
+                if pi >= borrows.len() or borrows[pi] != obj_sym:
+                    return false
+            pi = pi + 1
+        seen
+
+    me release_field_temp_object_v1(base: HirExpr, lowered_base: LocalId, base_local: LocalId, was_suppressed: bool):
+        """Free an unbound literal/factory temporary right after a field read."""
+        if was_suppressed or not self.object_temp_enabled or self.builder.current_block_has_explicit_terminator():
+            return
+        if lowered_base.id < 0 or lowered_base.id != base_local.id:
+            return
+        if self.rsf_temp_object_confirmed_v1(base, base_local) >= 0:
+            self.consume_temp_object_release_v1(base_local.id)
+
+    me release_call_temp_objects_v1(resolved_name: text, args: [HirCallArg], temp_positions: [i64], temp_regs: [i64], temp_syms: [i64], result: LocalId):
+        """Free each unbound literal/factory temporary consumed at a borrowed
+        position of the plain direct call `resolved_name`."""
+        if temp_positions.len() == 0 or not self.object_temp_enabled or resolved_name == "" or result.id < 0:
+            return
+        if self.builder.current_block_has_explicit_terminator():
+            return
+        val norm_name = resolved_name.replace("::", ".")
+        if self.last_plain_struct_call_name.replace("::", ".") != norm_name or self.last_plain_struct_call_local != result.id:
+            return
+        if not self.object_borrow_params.has(norm_name):
+            return
+        val borrows: [i64] = self.object_borrow_params[norm_name]
+        if borrows.len() != args.len():
+            return
+        val operands = self.rsf_plain_call_operands_v1(resolved_name, result) ?? []
+        if operands.len() != borrows.len():
+            return
+        var ti = 0
+        while ti < temp_positions.len():
+            val pos = temp_positions[ti]
+            val reg = temp_regs[ti]
+            val obj_sym = temp_syms[ti]
+            ti = ti + 1
+            if pos < 0 or pos >= operands.len() or reg < 0 or obj_sym < 0:
+                continue
+            if rsf_operand_local_id_v1(operands[pos]) != reg:
+                continue
+            val reg_sym = self.rsf_temp_object_confirmed_v1(args[pos].value, LocalId(id: reg))
+            if reg_sym == obj_sym and self.rsf_all_operand_uses_borrowed_v1(operands, reg, borrows, obj_sym):
+                self.consume_temp_object_release_v1(reg)
+
+    me release_resolved_method_temp_objects_v1(callee: MirOperand, receiver: HirExpr, args: [HirCallArg], method_id: SymbolId, owner_hint: i64, operands: [MirOperand]):
+        """Free unbound literal/factory temporaries consumed as the receiver or
+        a positional argument of a statically resolved borrowing instance method."""
+        if not self.object_temp_enabled or method_id.id < 0 or self.builder.current_block_has_explicit_terminator():
+            return
+        var emitted_name = ""
+        match callee.kind:
+            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                emitted_name = name.replace("::", ".")
+            case _: ()
+        if emitted_name == "":
+            return
+        val link = self.rsf_method_link_norm_v1(method_id)
+        if link == "" or link != emitted_name or not self.object_borrow_params.has(link):
+            return
+        val borrows: [i64] = self.object_borrow_params[link]
+        if borrows.len() != args.len() + 1 or operands.len() != borrows.len():
+            return
+        for named_probe in args:
+            if named_probe.has_name:
+                return
+        val owner_id = if owner_hint >= 0: owner_hint else: borrows[0]
+        if borrows[0] >= 0 and borrows[0] == owner_id and self.rsf_object_symbol_ok_v1(owner_id) >= 0:
+            val recv_id = rsf_operand_local_id_v1(operands[0])
+            if recv_id >= 0:
+                val recv_sym = self.rsf_temp_object_confirmed_v1(receiver, LocalId(id: recv_id))
+                if recv_sym == owner_id and self.rsf_all_operand_uses_borrowed_v1(operands, recv_id, borrows, recv_sym):
+                    self.consume_temp_object_release_v1(recv_id)
+        var ai = 0
+        while ai < args.len():
+            val arg_slot = ai + 1
+            if borrows[arg_slot] >= 0:
+                val arg_id = rsf_operand_local_id_v1(operands[arg_slot])
+                if arg_id >= 0:
+                    val arg_sym = self.rsf_temp_object_confirmed_v1(args[ai].value, LocalId(id: arg_id))
+                    if arg_sym >= 0 and borrows[arg_slot] == arg_sym and self.rsf_all_operand_uses_borrowed_v1(operands, arg_id, borrows, arg_sym):
+                        self.consume_temp_object_release_v1(arg_id)
+            ai = ai + 1
+
+    me release_method_temp_objects_v1(callee: MirOperand, receiver: HirExpr, args: [HirCallArg], resolution: MethodResolution, operands: [MirOperand]):
+        """Free unbound literal/factory temporaries for an explicit InstanceMethod."""
+        match resolution:
+            case InstanceMethod(type_id, method_id):
+                self.release_resolved_method_temp_objects_v1(callee, receiver, args, method_id, type_id.id, operands)
+            case _: ()
+
+    me maybe_free_discarded_object_call_v1(expr: HirExpr, result_local: LocalId):
+        """Free a discarded fresh-factory call statement or loop/statement block
+        value (never a function or branch tail)."""
+        if not self.object_temp_enabled or result_local.id < 0 or self.builder.current_block_has_explicit_terminator():
+            return
+        val link = self.rsf_fresh_object_call_link_v1(expr)
+        if link == "" or (self.plain_object_factory_locals.get(result_local.id) ?? "") != link:
+            return
+        val plain_fn_ok = self.last_plain_struct_call_local == result_local.id and self.last_plain_struct_call_name.replace("::", ".") == link
+        val plain_method_ok = self.last_plain_method_factory_local == result_local.id and self.last_plain_method_factory_name == link
+        if plain_fn_ok or plain_method_ok:
+            self.consume_temp_object_release_v1(result_local.id)
