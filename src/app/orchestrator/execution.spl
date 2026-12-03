@@ -1,6 +1,6 @@
 # CLI adaptation only. Domain owners perform all authentication, journaling,
 # provider routing and owner retention; this module never runs an engine.
-use app.orchestrator.validation.OrchestratorValidationReplyV1
+use app.orchestrator.owned_reply_v1.OrchestratorOwnedReplyV1
 use std.nogc_sync_mut.orchestration.controller_dispatch_config_v1.controller_dispatch_config_install_v1
 use std.nogc_sync_mut.orchestration.controller_dispatch_owner_v2.{controller_dispatch_v2, controller_inspect_execution_v2, controller_dispatch_preflight_v1, controller_inspect_preflight_v1}
 use std.nogc_sync_mut.orchestration.host_local_command_v1.host_local_command_v1
@@ -9,25 +9,25 @@ use std.common.build_manager.contracts.builder_identifier_valid_v1
 use std.common.sdn.value.SdnValue
 use std.common.sdn.encode.sdn_encode_canonical
 
-fn execution_error_v2(action: text, uid: text, reason: text, uncertain: bool) -> OrchestratorValidationReplyV1:
+fn execution_error_v2(action: text, uid: text, reason: text, uncertain: bool) -> OrchestratorOwnedReplyV1:
     val fields: Dict<text, SdnValue> = {"version": SdnValue.Int(2),
         "kind": SdnValue.String("orchestrator-local-execution-error"), "action": SdnValue.String(action),
         "requestUid": SdnValue.String(uid), "error": SdnValue.String(reason),
         "reconciliationRequired": SdnValue.Bool(uncertain)}
-    OrchestratorValidationReplyV1(exit_code: if uncertain: 2 else: 1,
+    OrchestratorOwnedReplyV1(exit_code: if uncertain: 2 else: 1,
         output: sdn_encode_canonical(SdnValue.Dict(fields)) + "\n")
 
-pub fn orchestrator_execution_command_v2(args: [text]) -> OrchestratorValidationReplyV1:
+pub fn orchestrator_execution_command_v2(args: [text]) -> OrchestratorOwnedReplyV1:
     orchestrator_execution_input_command_v2(args, None)
 
 # Framed transport supplies packet bytes without granting any signed-dispatch
 # capability. All existing domain checks and retained cleanup owners survive.
-pub fn orchestrator_execution_input_command_v2(args: [text], supplied: Option<text>) -> OrchestratorValidationReplyV1:
+pub fn orchestrator_execution_input_command_v2(args: [text], supplied: Option<text>) -> OrchestratorOwnedReplyV1:
     if args.len() == 0: return execution_error_v2("", "", "execution-command-required", false)
     val action = args[0]
     if action.starts_with("host-"):
         val reply = host_local_command_v1(args)
-        return OrchestratorValidationReplyV1(exit_code: reply.exit_code, output: reply.output,
+        return OrchestratorOwnedReplyV1(exit_code: reply.exit_code, output: reply.output,
             host_journal_cleanup: reply.journal_cleanup, host_cleanup_state: reply.cleanup_state)
     if action == "dispatch-init":
         if args.len() != 5: return execution_error_v2(action, "", "usage: dispatch-init <state-root> <controller-id> <config-file> <policy-file>", false)
@@ -39,7 +39,7 @@ pub fn orchestrator_execution_input_command_v2(args: [text], supplied: Option<te
         val fields: Dict<text, SdnValue> = {"version": SdnValue.Int(2), "kind": SdnValue.String("orchestrator-dispatch-installation"),
             "controllerId": SdnValue.String(installed.unwrap().config.controller_id), "target": SdnValue.String("local-inprocess"),
             "status": SdnValue.String("installed"), "executionAuthorized": SdnValue.Bool(false)}
-        return OrchestratorValidationReplyV1(exit_code: 0, output: sdn_encode_canonical(SdnValue.Dict(fields)) + "\n")
+        return OrchestratorOwnedReplyV1(exit_code: 0, output: sdn_encode_canonical(SdnValue.Dict(fields)) + "\n")
     val preflight = action == "preflight-dispatch" or action == "preflight-resume"
     val expected = if action == "inspect-execution" or action == "inspect-preflight": 4 else: if action == "dispatch" or action == "resume-execution" or preflight: 5 else: 0
     if expected == 0 or args.len() != expected: return execution_error_v2(action, "", "invalid-execution-command-arguments", false)
@@ -56,7 +56,7 @@ pub fn orchestrator_execution_input_command_v2(args: [text], supplied: Option<te
             if preflight: controller_dispatch_preflight_v1(args[1], args[2], uid, source.unwrap(), action == "preflight-resume")
             else: controller_dispatch_v2(args[1], args[2], uid, source.unwrap(), action == "resume-execution")
     var reply = if result.result.is_err(): execution_error_v2(action, uid, result.result.unwrap_err(), true)
-        else: OrchestratorValidationReplyV1(exit_code: 0, output: result.result.unwrap())
+        else: OrchestratorOwnedReplyV1(exit_code: 0, output: result.result.unwrap())
     reply.journal_cleanup = result.journal_cleanup
     reply.cleanup_state = result.cleanup_state
     reply.host_journal_cleanup = result.host_journal_cleanup
