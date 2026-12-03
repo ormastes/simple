@@ -159,22 +159,33 @@ test. Error cases assert exit 1, stdout `start\n` and the message substring on
 both engines; four control cases assert identical successful output. On the
 unmodified seed 11 of the first 13 fail; all 22 pass on the fixed seed.
 
+Also run on the final source: `cargo test -p simple-compiler --lib -- codegen
+hir::lower mir:: jit_sandbox`, 2719 passed, 2 failed
+(`deref_assignment_after_multiline_call_lowers_to_mir`, a parse error, and
+`seed_builtin_discriminants_are_the_declared_ordinal`; neither is in code this
+change touches, and neither was run on the unmodified tree). 12 specs under
+`test/01_unit/lib/common` and one `lint` gave the same exit code and result
+line on both seeds. No bootstrap was run.
+
 ### Performance
 
 aarch64, 20 cores, load 12-28. base `bcd591c1...9278bb56` (seed at
-`782bad6dd40`), new `30e24c30...fc0b3562`. JIT lane, order alternated per round,
-user CPU seconds, minimum of n runs.
+`782bad6dd40`). JIT lane, order alternated per round, user CPU seconds,
+minimum of n runs. Two new binaries: `30e24c30...fc0b3562` (n=8, and the
+eight-variant row) and the final `1077cb14...439202ea`, which differs only in
+the sandbox allow-list and the FAM-ABI exclusion (n=5, in brackets).
 
 | workload | base | new | change |
 |---|---|---|---|
-| nbody, 2 M steps (`[f64]` reads) | 1.71 | 1.69 | -1.2% (n=8) |
-| binary_trees, depth 15 | 2.72 | 2.70 | -0.7% (n=8) |
-| `n / i + n % i`, 600 M iterations | 1.94 | 1.94 | 0.0% (n=8) |
-| `pick(i)!`, 6 M iterations | 1.11 | 1.11 | 0.0% (n=8) |
+| nbody, 2 M steps (`[f64]` reads) | 1.71 [1.65] | 1.69 [1.67] | -1.2% [+1.2%] |
+| binary_trees, depth 15 | 2.72 [2.47] | 2.70 [2.53] | -0.7% [+2.4%] |
+| `n / i + n % i`, 600 M iterations | 1.94 [1.94] | 1.94 [1.93] | 0.0% [-0.5%] |
+| `pick(i)!`, 6 M iterations | 1.11 [1.34] | 1.11 [1.36] | 0.0% [+1.5%] |
 | `s = s + xs[i]` on `[i64]`, 1.2 G reads, 8 source variants | 2.16-2.22 | 2.01-2.47 | -6.9% to +14.4%, mean +5.0% (n=5-8 each) |
+| the same, two of the variants on the final binary | 2.17, 2.18 | 2.49, 1.91 | +14.7%, -12.4% (n=5) |
 
-The last row is over the 3% bar on five of the eight variants (+4.5, +5.5,
-+7.4, +13.8, +14.4; the other three are -6.9, 0.0, +1.4). The variants differ
+The `[i64]` rows are over the 3% bar on five of the eight variants (+4.5,
++5.5, +7.4, +13.8, +14.4; the other three are -6.9, 0.0, +1.4). The variants differ
 only in code after the loop or in whether the loop sits in `main`. What is
 known:
 

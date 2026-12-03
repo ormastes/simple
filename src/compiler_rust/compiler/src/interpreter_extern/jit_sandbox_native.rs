@@ -285,6 +285,10 @@ const LANGUAGE_RUNTIME: &[&str] = &[
     "rt_string_trim_start_matches", "rt_string_zfill", "rt_struct_alloc", "rt_struct_receiver_valid",
     "rt_text_cmp_any", "rt_text_count_codepoints", "rt_text_eq_any", "rt_text_find", "rt_text_to_bytes",
     "rt_text_to_lower_ascii", "rt_text_to_upper_ascii", "rt_text_validate_utf8", "rt_to_int_dynamic",
+    // Declared for every module with an indexed read or an integer `/`, `%`;
+    // sandboxed code never calls them (codegen keeps its trap-code guards
+    // there) and both leave through `sandbox_exit::before_fatal`.
+    "rt_trap_div_zero", "rt_trap_index_oob",
     "rt_try_is_absent", "rt_tuple_free", "rt_tuple_get", "rt_tuple_len", "rt_tuple_new", "rt_tuple_set",
     "rt_typed_bytes_u8_push", "rt_typed_f64_at", "rt_typed_f64_push", "rt_typed_f64_set",
     "rt_typed_f64_store_type_trap", "rt_typed_words_i64_at", "rt_typed_words_i64_push", "rt_typed_words_i64_set",

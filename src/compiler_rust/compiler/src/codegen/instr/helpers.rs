@@ -523,10 +523,13 @@ pub(crate) fn resolve_runtime_func<M: Module>(ctx: &InstrContext<'_, M>, func_na
 /// True when this function is compiled by the in-process JIT for an ordinary
 /// (unsandboxed) run: the lane whose runtime errors must match the
 /// interpreter's report and exit code. AOT objects and sandboxed modules keep
-/// their own conventions (a sandbox leaves through its trap codes).
+/// their own conventions (a sandbox leaves through its trap codes), and so
+/// does the freestanding FAM array ABI, which the hosted JIT never selects
+/// (its unit tests drive it through a `JITModule`).
 /// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
 pub(crate) fn jit_reports_runtime_errors<M: Module>(ctx: &InstrContext<'_, M>) -> bool {
     std::any::type_name::<M>().contains("JITModule")
+        && !ctx.fam_arrays
         && crate::codegen::jit_sandbox::sandbox_state_addr(ctx.func).is_none()
 }
 
