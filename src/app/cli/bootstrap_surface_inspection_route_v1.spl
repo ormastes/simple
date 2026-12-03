@@ -1,0 +1,71 @@
+# Shared `inspect-native-surfaces` route plus the coordinator SCV-authority
+# publication it needs. Lives outside the entry modules so that both
+# `app.cli.main` and `app.cli.bootstrap_main` dispatch the same handler
+# (an entry module cannot be imported: the flattened graph would bind its `main`).
+use app.cli.bootstrap_surface_inspection_v1.{bootstrap_surface_inspection_plan_v1,
+    bootstrap_surface_inspection_reserve_v1}
+use app.cli.bootstrap_focused_native_build.{run_focused_native_surface_inspection_v1}
+use compiler.driver.driver_build.native_entry_closure_owner.{native_entry_closure_handoff_clear_v1}
+use app.cli.native_build_main.{native_build_coordinator_prepublish_closure_v1,
+    native_build_capsule_admit_preclosed_v1}
+use app.io._CliCompile.native_build_snapshot_roots.{native_build_authority_source_roots_v1}
+use app.compiler_entrypoint.source_authority.{compiler_source_authority_acquire_v1,
+    compiler_source_authority_publish_v1}
+use std.scv.compile_source_inventory.{compile_source_inventory_plain_checkout_v1,
+    compile_source_inventory_checkout_cache_root_v1}
+use app.io.file_ops.{path_absolute}
+use app.io.env_ops.{env_get}
+
+# A shard child (or an externally driven link) never runs the pool itself;
+# the prepass returns "" for it by design, which is not a missing verdict.
+pub fn bootstrap_shard_child_active() -> bool:
+    (env_get("SIMPLE_MIR_SHARD") ?? "") != "" or (env_get("SIMPLE_HIR_SHARD") ?? "") != "" or
+        (env_get("SIMPLE_PARSE_SHARD") ?? "") != "" or (env_get("SIMPLE_MIR_SHARD_LINK") ?? "") != ""
+
+pub fn bootstrap_coordinator_needs_authority_v1(shard_child: bool, snapshot_root: text) -> bool:
+    not shard_child and snapshot_root == ""
+
+pub fn bootstrap_coordinator_publish_authority_v1(worker_args: [text]) -> bool:
+    if not bootstrap_coordinator_needs_authority_v1(bootstrap_shard_child_active(),
+            env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? ""):
+        return true
+    val scv_root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
+    val source_roots = native_build_authority_source_roots_v1(worker_args, scv_root)
+    if source_roots.len() == 0:
+        eprint "SCV-E-ADMISSION: source-inventory-scope-unsupported (entry and --source dirs must live under the git checkout root " + scv_root + ")"
+        return false
+    val authority = compiler_source_authority_acquire_v1(scv_root,
+        compile_source_inventory_checkout_cache_root_v1(scv_root), source_roots,
+        (env_get("SIMPLE_SCV_INVENTORY_COLD_INIT") ?? "") == "1")
+    if not authority.valid:
+        eprint "SCV-E-ADMISSION: " + authority.reason
+        return false
+    if not compiler_source_authority_publish_v1(authority):
+        eprint "SCV-E-ADMISSION: snapshot-authority-env-publish-failed"
+        return false
+    true
+
+pub fn run_bootstrap_surface_inspection_v1(args: [text]) -> i64:
+    val parsed_plan = match bootstrap_surface_inspection_plan_v1(args):
+        case Ok(value): value
+        case Err(reason):
+            print "error: surface inspection: {reason}"
+            return 1
+    val plan = match bootstrap_surface_inspection_reserve_v1(parsed_plan):
+        case Ok(value): value
+        case Err(reason):
+            print "error: surface inspection: {reason}"
+            return 1
+    # This is a coordinator request, not a parse/HIR/MIR worker lease.
+    native_entry_closure_handoff_clear_v1()
+    var code = 1
+    if bootstrap_coordinator_publish_authority_v1(plan.native_args):
+        if native_build_coordinator_prepublish_closure_v1(plan.native_args):
+            if native_build_capsule_admit_preclosed_v1(plan.native_args):
+                code = run_focused_native_surface_inspection_v1(plan.native_args, plan.request)
+    native_entry_closure_handoff_clear_v1()
+    code
+
+
+export bootstrap_shard_child_active, bootstrap_coordinator_needs_authority_v1,
+    bootstrap_coordinator_publish_authority_v1, run_bootstrap_surface_inspection_v1

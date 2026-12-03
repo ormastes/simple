@@ -22,10 +22,8 @@ use app.cli.bootstrap_driver_provider_client_v1.{
     BootstrapDriverProviderRouteV1, BootstrapDriverProviderOutcomeV1,
     bootstrap_driver_provider_route_v1, bootstrap_driver_provider_compile_v1
 }
-use app.cli.bootstrap_surface_inspection_v1.{bootstrap_surface_inspection_plan_v1,
-    bootstrap_surface_inspection_reserve_v1}
-use app.cli.bootstrap_focused_native_build.{run_focused_native_surface_inspection_v1}
-use compiler.driver.driver_build.native_entry_closure_owner.{native_entry_closure_handoff_clear_v1}
+use app.cli.bootstrap_surface_inspection_route_v1.{bootstrap_shard_child_active,
+    bootstrap_coordinator_publish_authority_v1, run_bootstrap_surface_inspection_v1}
 use compiler.driver.driver_build.incremental.{native_build_declare_linked_worker_entry_v1}
 use compiler.driver.bootstrap_k1_selected.{install_selected_k1_backend_table_v1,
     selected_k1_backend_policy_v1, selected_k1_backend_table_diagnostic_v1}
@@ -55,14 +53,8 @@ use app.cli.native_build_main.{run_native_build_worker, run_native_build_entry_v
     native_build_capsule_admit_preclosed_v1,
     native_build_memory_admission_refusal_v1, native_build_child_bind_parent_v1,
     native_build_cache_scope_retention_at_start_v1, native_build_closure_selected_count_v1}
-use app.io._CliCompile.native_build_snapshot_roots.{native_build_authority_source_roots_v1}
 use app.cli.native_build_hir_warmup_outcome.{native_build_stage3_capsule_shard_entry_selected_v1,
     native_build_stage3_capsule_mir_route_v1}
-use app.compiler_entrypoint.source_authority.{compiler_source_authority_acquire_v1,
-    compiler_source_authority_publish_v1}
-use std.scv.compile_source_inventory.{compile_source_inventory_plain_checkout_v1,
-    compile_source_inventory_checkout_cache_root_v1}
-use app.io.file_ops.{path_absolute}
 use compiler.driver.driver_build.native_file_worker_incremental_v1.{FILE_WORKER_INC_DIR_ENV_V1,
     FILE_WORKER_LINK_PLACED_ENV_V1, FILE_WORKER_INC_PRODUCER_ENV_V1}
 use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{file_worker_inc_commit_v1}
@@ -243,12 +235,6 @@ fn bootstrap_file_worker_requested(args: [text]) -> bool:
 fn bootstrap_capsule_shard_prepass(args: [text], allow_mir: bool) -> bool:
     bootstrap_capsule_shard_prepass_routed(args, allow_mir, false)
 
-# A shard child (or an externally driven link) never runs the pool itself;
-# the prepass returns "" for it by design, which is not a missing verdict.
-fn bootstrap_shard_child_active() -> bool:
-    (env_get("SIMPLE_MIR_SHARD") ?? "") != "" or (env_get("SIMPLE_HIR_SHARD") ?? "") != "" or
-        (env_get("SIMPLE_PARSE_SHARD") ?? "") != "" or (env_get("SIMPLE_MIR_SHARD_LINK") ?? "") != ""
-
 # Role-flag twin of bootstrap_shard_child_active for argv: shard/worker
 # children re-enter this binary with their role flag in argv and no role env
 # (the flag->env translation happens on the routes that spawn them). A child
@@ -353,29 +339,6 @@ pub fn bootstrap_capsule_prepass_worker_args_v1(args: [text], stage4_env: text) 
         return bootstrap_stage4_closure_worker_args_v1(worker_args)
     worker_args
 
-pub fn bootstrap_coordinator_needs_authority_v1(shard_child: bool, snapshot_root: text) -> bool:
-    not shard_child and snapshot_root == ""
-
-fn bootstrap_coordinator_publish_authority_v1(worker_args: [text]) -> bool:
-    if not bootstrap_coordinator_needs_authority_v1(bootstrap_shard_child_active(),
-            env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? ""):
-        return true
-    val scv_root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
-    val source_roots = native_build_authority_source_roots_v1(worker_args, scv_root)
-    if source_roots.len() == 0:
-        eprint "SCV-E-ADMISSION: source-inventory-scope-unsupported (entry and --source dirs must live under the git checkout root " + scv_root + ")"
-        return false
-    val authority = compiler_source_authority_acquire_v1(scv_root,
-        compile_source_inventory_checkout_cache_root_v1(scv_root), source_roots,
-        (env_get("SIMPLE_SCV_INVENTORY_COLD_INIT") ?? "") == "1")
-    if not authority.valid:
-        eprint "SCV-E-ADMISSION: " + authority.reason
-        return false
-    if not compiler_source_authority_publish_v1(authority):
-        eprint "SCV-E-ADMISSION: snapshot-authority-env-publish-failed"
-        return false
-    true
-
 fn _bootstrap_admit_native_build_memory_v1(args: [text], lease: NativeCacheLease) -> bool:
     val memory_refusal = native_build_memory_admission_refusal_v1(args)
     if memory_refusal != "":
@@ -386,27 +349,6 @@ fn _bootstrap_admit_native_build_memory_v1(args: [text], lease: NativeCacheLease
     # by the pass's own gate).
     native_build_cache_scope_retention_at_start_v1(args, lease)
     true
-
-fn run_bootstrap_surface_inspection_v1(args: [text]) -> i64:
-    val parsed_plan = match bootstrap_surface_inspection_plan_v1(args):
-        case Ok(value): value
-        case Err(reason):
-            print "error: surface inspection: {reason}"
-            return 1
-    val plan = match bootstrap_surface_inspection_reserve_v1(parsed_plan):
-        case Ok(value): value
-        case Err(reason):
-            print "error: surface inspection: {reason}"
-            return 1
-    # This is a coordinator request, not a parse/HIR/MIR worker lease.
-    native_entry_closure_handoff_clear_v1()
-    var code = 1
-    if bootstrap_coordinator_publish_authority_v1(plan.native_args):
-        if native_build_coordinator_prepublish_closure_v1(plan.native_args):
-            if native_build_capsule_admit_preclosed_v1(plan.native_args):
-                code = run_focused_native_surface_inspection_v1(plan.native_args, plan.request)
-    native_entry_closure_handoff_clear_v1()
-    code
 
 # Only an automatic request with a published one-file closure can skip the pool.
 # reason: testable CLI routing predicate over the optional environment value and published closure count
