@@ -388,18 +388,23 @@ impl JsInterpreter:
     me _script_binding(name: text, env: i64) -> Option<JsValue>:
         if name == "arguments":
             self._materialize_arguments(env)
-        val holder = self.env_stack._resolve_env(env, name)
-        if holder < 0:
-            return None
-        val frame = self.env_stack.frames[holder]
-        val value = frame.bindings[name]
-        if holder == self.global_env:
-            match value:
-                JsValue.Undefined: return None
-                _: pass_dn
-            if _js_is_host_object_name(name):
-                return None
-        Some(value)
+        val local_holder = self.env_stack._resolve_above_global(env, name)
+        if local_holder > 0:
+            val frame = self.env_stack.frames[local_holder]
+            return Some(frame.bindings[name])
+        if self.env_stack.has_global_lexical(name):
+            return Some(self.env_stack.global_lexical[name])
+        if self.env_stack.frames.len() > 0:
+            val gframe = self.env_stack.frames[self.global_env]
+            if gframe.bindings.has(name):
+                val value = gframe.bindings[name]
+                match value:
+                    JsValue.Undefined: return None
+                    _: pass_dn
+                if _js_is_host_object_name(name):
+                    return None
+                return Some(value)
+        None
 
     # Create the `arguments` object of the call that owns `env`, if that
     # call has not had one yet, and bind it in the call's frame.
@@ -1189,7 +1194,9 @@ impl JsInterpreter:
             val new_val = JsValue.Number(v: n + 1.0)
             match operand:
                 JsExpression.Identifier(name):
-                    self.env_stack.set_var(env, name, new_val)
+                    self._assign_var_binding(env, name, new_val)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                 _: pass_dn
             if op == "++pre":
                 return Ok(new_val)
@@ -1200,7 +1207,9 @@ impl JsInterpreter:
             val new_val = JsValue.Number(v: n - 1.0)
             match operand:
                 JsExpression.Identifier(name):
-                    self.env_stack.set_var(env, name, new_val)
+                    self._assign_var_binding(env, name, new_val)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                 _: pass_dn
             if op == "--pre":
                 return Ok(new_val)
