@@ -37,21 +37,26 @@ struct ScreenshotCapture:
     saved_to_disk: bool
 
 fn _pad_seq(n: i32) -> text:
-    if n < 10:
-        return "000{n}"
-    if n < 100:
-        return "00{n}"
-    if n < 1000:
-        return "0{n}"
-    "{n}"
+    val safe = if n < 0: 0 else: n
+    if safe < 10:
+        return "000{safe}"
+    if safe < 100:
+        return "00{safe}"
+    if safe < 1000:
+        return "0{safe}"
+    "{safe}"
 
 fn estimate_png_size_kb(width: i32, height: i32) -> i32:
     """Estimate deterministic PNG capture size in KB from pixel dimensions."""
-    val pixels = (width as i64) * (height as i64)
-    val kb = ((pixels * 3) / 10240) as i32
-    if kb < 1:
+    if width <= 0 or height <= 0:
         return 1
-    kb
+    val pixels: i64 = (width as i64) * (height as i64)
+    val kb64: i64 = (pixels / 10240) * 3 + ((pixels % 10240) * 3) / 10240
+    if kb64 < 1:
+        return 1
+    if kb64 > 2147483647:
+        return 2147483647
+    kb64 as i32
 
 # ============================================================================
 # ScreenshotApp
@@ -144,6 +149,8 @@ class ScreenshotApp:
     # ------------------------------------------------------------------------
 
     me _complete_capture():
+        if self.capture_seq >= 2147483647:
+            self.capture_seq = 0
         self.capture_seq = self.capture_seq + 1
         var w = DEFAULT_SCREEN_WIDTH
         var h = DEFAULT_SCREEN_HEIGHT
@@ -170,14 +177,15 @@ class ScreenshotApp:
             saved_to_disk: false
         )
         self.last_capture = Some(cap)
-        if self.history.len() >= MAX_CAPTURE_HISTORY:
-            var trimmed: [ScreenshotCapture] = []
-            var i: i32 = 1
-            while i < self.history.len():
-                trimmed.push(self.history[i])
+        val hlen = self.history.len()
+        if hlen >= MAX_CAPTURE_HISTORY:
+            var i: i64 = 0
+            while i + 1 < hlen:
+                self.history[i] = self.history[i + 1]
                 i = i + 1
-            self.history = trimmed
-        self.history.push(cap)
+            self.history[hlen - 1] = cap
+        else:
+            self.history.push(cap)
         self.capture_state = "captured"
         self.countdown_remaining = 0
         self.status_message = "Captured {w}x{h} ({self.mode}) -> {save_path}"
@@ -214,58 +222,58 @@ class ScreenshotApp:
         if self.capture_state == "countdown":
             self.status_message = "Cannot save while countdown is active"
             return false
-        if self.last_capture.is_none():
-            self.status_message = "No screenshot to save"
-            return false
-        val c = self.last_capture.unwrap()
-        val updated = ScreenshotCapture(
-            id: c.id,
-            mode: c.mode,
-            width: c.width,
-            height: c.height,
-            include_cursor: c.include_cursor,
-            format: c.format,
-            size_kb: c.size_kb,
-            filename: c.filename,
-            save_path: c.save_path,
-            copied_to_clipboard: c.copied_to_clipboard,
-            saved_to_disk: true
-        )
-        self.last_capture = Some(updated)
-        if self.history.len() > 0:
-            self.history[self.history.len() - 1] = updated
-        self.capture_state = "saved"
-        self.status_message = "Saved to {updated.save_path}"
-        true
+        if val c = self.last_capture:
+            val updated = ScreenshotCapture(
+                id: c.id,
+                mode: c.mode,
+                width: c.width,
+                height: c.height,
+                include_cursor: c.include_cursor,
+                format: c.format,
+                size_kb: c.size_kb,
+                filename: c.filename,
+                save_path: c.save_path,
+                copied_to_clipboard: c.copied_to_clipboard,
+                saved_to_disk: true
+            )
+            self.last_capture = Some(updated)
+            val hlen = self.history.len()
+            if hlen > 0 and self.history[hlen - 1].id == updated.id:
+                self.history[hlen - 1] = updated
+            self.capture_state = "saved"
+            self.status_message = "Saved to {updated.save_path}"
+            return true
+        self.status_message = "No screenshot to save"
+        false
 
     me copy_to_clipboard() -> bool:
         """Copy the current capture metadata/path to the clipboard state."""
         if self.capture_state == "countdown":
             self.status_message = "Cannot copy while countdown is active"
             return false
-        if self.last_capture.is_none():
-            self.status_message = "No screenshot to copy"
-            return false
-        val c = self.last_capture.unwrap()
-        val updated = ScreenshotCapture(
-            id: c.id,
-            mode: c.mode,
-            width: c.width,
-            height: c.height,
-            include_cursor: c.include_cursor,
-            format: c.format,
-            size_kb: c.size_kb,
-            filename: c.filename,
-            save_path: c.save_path,
-            copied_to_clipboard: true,
-            saved_to_disk: c.saved_to_disk
-        )
-        self.last_capture = Some(updated)
-        if self.history.len() > 0:
-            self.history[self.history.len() - 1] = updated
-        self.clipboard_text = "image/png:{updated.save_path}:{updated.width}x{updated.height}"
-        self.status_message = "Copied {updated.filename} to clipboard"
-        true
+        if val c = self.last_capture:
+            val updated = ScreenshotCapture(
+                id: c.id,
+                mode: c.mode,
+                width: c.width,
+                height: c.height,
+                include_cursor: c.include_cursor,
+                format: c.format,
+                size_kb: c.size_kb,
+                filename: c.filename,
+                save_path: c.save_path,
+                copied_to_clipboard: true,
+                saved_to_disk: c.saved_to_disk
+            )
+            self.last_capture = Some(updated)
+            val hlen = self.history.len()
+            if hlen > 0 and self.history[hlen - 1].id == updated.id:
+                self.history[hlen - 1] = updated
+            self.clipboard_text = "image/png:{updated.save_path}:{updated.width}x{updated.height}"
+            self.status_message = "Copied {updated.filename} to clipboard"
+            return true
+        self.status_message = "No screenshot to copy"
+        false
 
     me discard_capture():
         """Discard the active screenshot preview and return to idle."""
@@ -330,10 +338,18 @@ class ScreenshotApp:
                 else: self.set_delay(0)
             "c": self.toggle_cursor()
             "enter": self.trigger_capture()
+            "Enter": self.trigger_capture()
             "space": self.trigger_capture()
+            "Space": self.trigger_capture()
+            " ": self.trigger_capture()
             "s": self.save_capture()
             "y": self.copy_to_clipboard()
             "escape":
+                if self.capture_state == "countdown":
+                    self.cancel_countdown()
+                else:
+                    self.discard_capture()
+            "Escape":
                 if self.capture_state == "countdown":
                     self.cancel_countdown()
                 else:
@@ -387,8 +403,7 @@ class ScreenshotApp:
         if self.capture_state == "countdown":
             preview_children.push(text_widget("preview_countdown", "Capturing ({self.mode}) in {self.countdown_remaining}s..."))
             preview_children.push(button("btn_cancel_countdown", "Cancel Countdown", "screenshot.cancel"))
-        else if self.last_capture.is_some():
-            val cap = self.last_capture.unwrap()
+        else if val cap = self.last_capture:
             val cur_txt = if cap.include_cursor: "Yes" else: "No"
             val saved_txt = if cap.saved_to_disk: "Saved" else: "Unsaved"
             val clip_txt = if cap.copied_to_clipboard: "Copied" else: "Not copied"
@@ -410,7 +425,7 @@ class ScreenshotApp:
 
         val status = statusbar(
             "screenshot_status",
-            "{self.status_message}",
+            self.status_message,
             "{self.format} | {self.save_dir} | {self.history.len()}/{MAX_CAPTURE_HISTORY} captures"
         )
 
