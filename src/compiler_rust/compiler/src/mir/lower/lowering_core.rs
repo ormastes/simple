@@ -354,6 +354,9 @@ pub struct MirLowerer<'a> {
     /// Off on the JIT sandbox lane, whose import allow-list has no `rt_free`
     /// (`lower_to_mir_sandbox`).
     pub(super) struct_releases: bool,
+    /// `struct_releases` for literal-bound locals in the current module: off
+    /// too when the module has AOP advice (advice may wrap a lend's callee).
+    pub(super) literal_releases: bool,
     /// Locals of the current function whose `Let` stored a fresh array buffer
     /// raw into the slot (literal or emitted `rt_array_copy`), with the slot
     /// type. A release needs this AND `array_move_sites.block_release_locals`.
@@ -601,6 +604,7 @@ impl<'a> MirLowerer<'a> {
             array_move_sites: Default::default(),
             block_array_release: false,
             struct_releases: true,
+            literal_releases: false,
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
@@ -688,6 +692,7 @@ impl<'a> MirLowerer<'a> {
             array_move_sites: Default::default(),
             block_array_release: false,
             struct_releases: true,
+            literal_releases: false,
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
@@ -3204,6 +3209,7 @@ impl<'a> MirLowerer<'a> {
         } else {
             (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
         };
+        self.literal_releases = hir.aop_advices.is_empty() && self.struct_releases;
         // A literal local may be lent to an entry-copy position or a leaf
         // borrow; both leave its block (and inner blocks) the caller's alone.
         for (name, flags) in &self.entry_copy_params {
@@ -3539,7 +3545,7 @@ impl<'a> MirLowerer<'a> {
                 &self.fresh_wrapped_returns,
                 &self.fresh_inner_fields,
                 &self.entry_copy_params,
-                &|ty| self.struct_releases && self.copies_as_value_struct(ty),
+                &|ty| self.literal_releases && self.copies_as_value_struct(ty),
                 &self.literal_lend_params,
             );
         self.arg_temp_regs.clear();

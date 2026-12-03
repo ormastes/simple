@@ -1137,8 +1137,13 @@ The literal now joins the returned-struct `release_locals`
 - inline inner literal blocks (`literal_inner_fields`, every level) are freed
   with it only when every other mention is a scalar field chain.
 
-The JIT lane keeps one mechanism per slot: `struct_release_ready` is set
-before the block-release check, which then skips the slot.
+The JIT lane keeps one mechanism per slot: a slot the todo-611 object
+release already proved (`block_release_locals`, which also frees owned
+fresh text / array fields) stays with that path, so field-read-only
+literals behave there exactly as before; only slots it does not cover (a
+lend) get this release, and `struct_release_ready` then makes the
+block-release check skip them. A module with AOP advice releases no
+literal local (advice may wrap a lend's callee), like the other releases.
 
 Not admitted (nothing freed, `struct_literal_local_release.rs` pins it):
 returned, stored, captured, aliased (`val q = p`), reassigned, a method
@@ -1186,12 +1191,20 @@ JIT sandbox: its import allow-list (`LANGUAGE_RUNTIME`) has no `rt_free`, so
 the first literal local in a sandbox module made it uncompilable
 (`benign_corpus_runs_with_an_empty_allow_list`, corpus `t`). The sandbox now
 lowers through `lower_to_mir_sandbox` (`MirLowerer::with_struct_releases(false)`),
-which turns off every `returned_struct_free` release: fresh returns, wrapped
-returns, arg temporaries, lends and literal locals. Adding `rt_free` to the
-allow-list would let sandboxed code free arbitrary pointers. Final seed with
-the gate: sha256 `c2299b367f0dbe80` (probe rows unchanged).
+which turns off the `returned_struct_free` releases planned per module:
+fresh returns, wrapped returns, arg temporaries, entry-copy lends and literal
+locals. The #13383 field-read-only entry-copy exit free is NOT gated and
+still emits `rt_free` (no corpus entry has that shape; open). Adding
+`rt_free` to the allow-list would let sandboxed code free arbitrary
+pointers. Final seed with the sandbox, AOP, and JIT todo-611 gates: sha256
+`94eb843afc64f073` (probe rows re-verified: `l_read` / `l_leaf` / `l_pass`
+4,000,010 -> 10 live, `l_deep` 6,000,008 -> 8 live, `n_drop` / `n_read`
+2,000,008 -> 8 live, `n_relay` 4,000,008 -> 8 live, `l_copy` control
+12,000,010 unchanged, 0 bad frees; `uaf1` and `uaf2` byte-identical in all 5
+modes).
 
 Cross-language workloads (`native-build`, Rust lane): all 34 `bench.spl`
 binaries are byte-identical on base and new seeds (identical output too).
 That shows no collateral change, not coverage: no workload uses a
-literal-bound struct local or a two-level inner literal.
+literal-bound struct local or a two-level inner literal. No Stage 2 build
+ran on this seed.

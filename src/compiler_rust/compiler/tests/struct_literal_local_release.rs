@@ -174,17 +174,21 @@ fn lit_class() -> i64:
     c.n
 "#;
 
-fn frees_in(func_name: &str) -> usize {
-    let hir = parse_and_lower(SOURCE);
-    let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
+fn count_calls(mir: &simple_compiler::mir::MirModule, func_name: &str, callee: &str) -> usize {
     let funcs: Vec<_> = mir.functions.iter().filter(|f| f.name == func_name).collect();
     assert_eq!(funcs.len(), 1, "fixture must lower exactly one {func_name}");
     funcs
         .iter()
         .flat_map(|f| f.blocks.iter())
         .flat_map(|b| b.instructions.iter())
-        .filter(|i| matches!(i, simple_compiler::mir::MirInst::Call { target, .. } if target.name() == "rt_free"))
+        .filter(|i| matches!(i, simple_compiler::mir::MirInst::Call { target, .. } if target.name() == callee))
         .count()
+}
+
+fn frees_in(func_name: &str) -> usize {
+    let hir = parse_and_lower(SOURCE);
+    let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
+    count_calls(&mir, func_name, "rt_free")
 }
 
 // ---- POSITIVE ---------------------------------------------------------------
@@ -242,4 +246,68 @@ fn escaping_literal_local_not_freed() {
     ] {
         assert_eq!(frees_in(f), 0, "{f}: an escaping literal local must never be freed");
     }
+}
+
+#[test]
+fn sandbox_and_aop_lanes_free_no_literal_local() {
+    let hir = parse_and_lower(SOURCE);
+    let mir_sandbox = simple_compiler::mir::lower_to_mir_sandbox(&hir).expect("sandbox MIR lowering failed");
+    assert_eq!(count_calls(&mir_sandbox, "lit_loop_read", "rt_free"), 0);
+    assert_eq!(count_calls(&mir_sandbox, "lit_loop_pass_leaf", "rt_free"), 0);
+
+    let aop_source = format!(
+        "{SOURCE}\nfn advice_noop():\n    return 0\non pc{{ execution(* reader(..)) }} use advice_noop before priority 10\n"
+    );
+    let aop_hir = parse_and_lower(&aop_source);
+    assert!(!aop_hir.aop_advices.is_empty());
+    let mir_aop = lower_to_mir(&aop_hir, None).expect("AOP MIR lowering failed");
+    assert_eq!(count_calls(&mir_aop, "lit_loop_read", "rt_free"), 0);
+    assert_eq!(count_calls(&mir_aop, "lit_loop_pass_leaf", "rt_free"), 0);
+}
+
+#[test]
+fn jit_lane_keeps_todo611_object_release_for_field_read_and_uses_rsf_for_lend() {
+    let jit_source = r#"
+struct Inner:
+    v: i64
+
+struct Memo:
+    content: text
+    length: i64
+    inner: Inner
+
+fn relay(m: Memo) -> Memo:
+    m
+
+fn lit_fresh_text(a: text) -> i64:
+    val p = Memo(content: a + "_x", length: 1, inner: Inner(v: 2))
+    p.length
+
+fn lit_lent_fresh(a: text) -> i64:
+    val p = Memo(content: a + "_x", length: 1, inner: Inner(v: 2))
+    relay(p).length
+"#;
+    let hir = parse_and_lower(jit_source);
+    let mir_jit = simple_compiler::mir::lower_to_mir_jit(&hir).expect("JIT MIR lowering failed");
+    let count_drops = |name: &str| {
+        mir_jit
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap()
+            .blocks
+            .iter()
+            .flat_map(|b| b.instructions.iter())
+            .filter(|i| matches!(i, simple_compiler::mir::MirInst::Drop { .. }))
+            .count()
+    };
+    // Field-read-only literal stays on todo-611 `block_release_locals`, which frees
+    // the owned concatenated `content` string via `MirInst::Drop` and `p` via `rt_free`
+    // (1 `rt_free`, vs 2 if `returned_struct_free` had hijacked the slot).
+    assert_eq!(count_calls(&mir_jit, "lit_fresh_text", "rt_free"), 1);
+    assert_eq!(count_drops("lit_fresh_text"), 1);
+    // `relay` returns its parameter so todo-611 does not cover `p`; `returned_struct_free`
+    // takes over and frees `p` + `inner` = 2 `rt_free`s (and 0 `Drop`s).
+    assert_eq!(count_calls(&mir_jit, "lit_lent_fresh", "rt_free"), 2);
+    assert_eq!(count_drops("lit_lent_fresh"), 0);
 }

@@ -636,9 +636,13 @@ impl<'a> MirLowerer<'a> {
                     }
                     // ...or the block of a struct literal: the register is the
                     // `StructInit` just emitted (not an `@inject` constructor
-                    // call or any other lowering of the literal).
+                    // call or any other lowering of the literal). On the JIT
+                    // lane a slot the todo-611 object release already proved
+                    // stays with that path (it also frees owned text/array
+                    // fields), so its behaviour there is unchanged.
                     if vreg == raw_vreg
                         && self.struct_return_releases.literal_locals.contains_key(&local_idx)
+                        && !(self.block_array_release && self.array_move_sites.block_release_locals.contains(&local_idx))
                         && self.with_func(|func, current_block| {
                             func.block_mut(current_block).is_some_and(|block| {
                                 matches!(block.instructions.last(),
