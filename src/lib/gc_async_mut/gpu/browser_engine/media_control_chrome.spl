@@ -29,6 +29,7 @@
 # 1/64 device px, so every lane rasterizes the same spans.
 
 use std.gc_async_mut.gpu.browser_engine.form_control_chrome.{ChromeSpans}
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects.{engine2d_oval_fill_aaa_grid}
 
 val _MCC_DISABLED_DARK: u32 = 0x4D000000u32
 val _MCC_TRACK_DARK: u32 = 0x33000000u32
@@ -207,15 +208,42 @@ fn _mcc_icon(origin: i64, hundredths: i64, k: i64) -> i64:
 fn _mcc_ring(cx: i64, cy: i64, r0: i64, r1: i64, clip_x: i64) -> _MccShape:
     _MccShape(kind: 1, pts: [], cx: cx, cy: cy, r0: r0, r1: r1, clip_x: clip_x, x0: 0, x1: 0)
 
-# The three `more_vert` dots of the icon box at (ox, oy), 1/64 CSS px.
+# The three `more_vert` dots of the icon box at (ox, oy), 1/64 CSS px. Each
+# dot is a circle of radius 2 x 20/24 CSS px filled by Skia's analytic AA
+# walk (engine2d_oval_fill_aaa_grid): Chrome 159's 1x dot is left/right
+# asymmetric (dd 69 69 dd / 78 00 00 80), which the exact-area disc missed.
 fn _mcc_append_kebab(acc: ChromeSpans, ox: i64, oy: i64, k: i64, color: u32) -> ChromeSpans:
     var out = acc
-    val r = _mcc_icon(0, 200, k)
+    val d = 10.0 * (k as f64) / 3.0
     val cx = _mcc_icon(ox, 1200, k)
     # cpu-lane-loop-ok: the three dots of one kebab icon
     for unit_y in [600, 1200, 1800]:
         val cy = _mcc_icon(oy, unit_y as i64, k)
-        out = _mcc_append(out, _mcc_ring(cx, cy, 0, r, cx - r), cx - r, cy - r, cx + r, cy + r, color)
+        out = _mcc_append_dot(out, (cx as f64) / 64.0 - d * 0.5, (cy as f64) / 64.0 - d * 0.5, d, color)
+    out
+
+# One AAA-filled circle of diameter d whose box starts at device (l, t), as
+# 1 x 1 spans of its coverage.
+fn _mcc_append_dot(acc: ChromeSpans, l: f64, t: f64, d: f64, color: u32) -> ChromeSpans:
+    var out = acc
+    val gx = l.floor() as i32
+    val gy = t.floor() as i32
+    val fl = l - (gx as f64)
+    val ft = t - (gy as f64)
+    var n = ((if fl > ft: fl else: ft) + d).ceil() as i32
+    n = n + (n % 2)
+    val cells = engine2d_oval_fill_aaa_grid(fl, ft, d, n)
+    var i = 0
+    # cpu-lane-loop-ok: the cells of one dot (about 4 x 4 per device scale)
+    while i < n * n:
+        val c = cells[i]
+        if c > 0:
+            out.xs.push(gx + i % n)
+            out.ys.push(gy + i / n)
+            out.ws.push(1)
+            out.hs.push(1)
+            out.colors.push(_mcc_scale_alpha(color, c - 1))
+        i = i + 1
     out
 
 fn _mcc_append_track(acc: ChromeSpans, x0: i64, x1: i64, cy: i64, r: i64, color: u32) -> ChromeSpans:

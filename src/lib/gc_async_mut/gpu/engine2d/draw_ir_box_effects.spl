@@ -1488,6 +1488,7 @@ export engine2d_draw_ir_typed_box_shadows
 export engine2d_draw_ir_typed_corner_radii
 export engine2d_draw_ir_uniform_corner_radius
 export e2d_disc_alpha_grid
+export engine2d_oval_fill_aaa_grid
 export engine2d_draw_ir_clamp_uniform_radius
 export engine2d_draw_ir_uniform_corners
 export engine2d_draw_ir_render_typed_border_ring
@@ -2414,6 +2415,47 @@ fn _rrf_go_y(mut ed: [i64], e: i32, y: i64) -> [i64]:
 # short side.
 # @allow(primitive_api): device-px box size / corner radii and 0..256 coverage cells
 pub fn engine2d_rrect_fill_aaa_corner_cells(w: i32, h: i32, tl: i32, tr: i32, br: i32, bl: i32) -> [i32]:
+    _rrf_fill(_rrf_rrect_edges(w, h, tl, tr, br, bl), w, h, tl, tr, br, bl)
+
+# Coverage (0..256, 0 = untouched) of an n x n grid (n even) holding a circle
+# of diameter d device px whose bounding box starts at (l, t) in grid px, as
+# Chrome 159 fills SkPath::addOval (the same convex AAA walk). Used for the
+# media-controls kebab dots, whose sub-pixel phase a whole-px box cannot hold.
+# @allow(primitive_api): device-px geometry and 0..256 coverage cells
+pub fn engine2d_oval_fill_aaa_grid(l: f64, t: f64, d: f64, n: i32) -> [i32]:
+    val m = n / 2
+    val c = _rrf_fill(_rrf_oval_edges(l, t, d), n, n, m, m, m, m)
+    var out: [i32] = [0; n * n]
+    var y = 0
+    # cpu-lane-loop-ok: reassemble the four m x m blocks of one small grid
+    while y < n:
+        var x = 0
+        while x < n:
+            val blk = (if y < m: (if x < m: 0 else: 1) else: (if x < m: 3 else: 2))
+            out[y * n + x] = c[blk * m * m + (y % m) * m + (x % m)]
+            x = x + 1
+        y = y + 1
+    out
+
+# Edges of a circle of diameter d at (l, t): four conic quarters, SkPath::addRRect order.
+fn _rrf_oval_edges(l: f64, t: f64, d: f64) -> [i64]:
+    val r = d * 0.5
+    val rr = l + d
+    val bb = t + d
+    var err = (1.0 - 0.7071067811865476) / (4.0 * (1.0 + 0.7071067811865476)) * r * 1.4142135623730951
+    var lv = 0
+    # cpu-lane-loop-ok: Skia computeQuadPOW2, at most 5 halvings
+    while err > 0.25 and lv < 5:
+        err = err * 0.25
+        lv = lv + 1
+    var ed: [i64] = []
+    ed = _rrf_add_conic(ed, l + r, t, rr, t, rr, t + r, 0.7071067811865476, lv)
+    ed = _rrf_add_conic(ed, rr, t + r, rr, bb, l + r, bb, 0.7071067811865476, lv)
+    ed = _rrf_add_conic(ed, l + r, bb, l, bb, l, t + r, 0.7071067811865476, lv)
+    _rrf_add_conic(ed, l, t + r, l, t, l + r, t, 0.7071067811865476, lv)
+
+# The AAA walk over prebuilt edges; cells of the w x h box's four corner blocks.
+fn _rrf_fill(edges: [i64], w: i32, h: i32, tl: i32, tr: i32, br: i32, bl: i32) -> [i32]:
     val cells = tl * tl + tr * tr + br * br + bl * bl
     var out: [i32] = [0; cells]
     if cells == 0 or w <= 0 or h <= 0:
@@ -2422,7 +2464,7 @@ pub fn engine2d_rrect_fill_aaa_corner_cells(w: i32, h: i32, tl: i32, tr: i32, br
     val mask_flag = if mask: 1 else: 0
     val g: [i32] = [w, h, tl, tr, br, bl, mask_flag, cells]
     var acc: [i32] = [0; cells * 2]
-    var ed = _rrf_rrect_edges(w, h, tl, tr, br, bl)
+    var ed = edges
     val order = _rrf_sorted(ed)
     val stop_y = h as i64
     if order.len() >= 2:
