@@ -460,6 +460,42 @@ bodies only arrive over the network path. Specs:
 `test/01_unit/lib/skia/svg_render_spec.spl`;
 fixtures `test/fixtures/image/{jpeg,webp_lossless,webp_lossy,svg}/` (kept out of LFS by a local `.gitattributes`).
 
+## Image binding states and render keys (2026-12-03, lane work/browser-image-key-state-20261203)
+
+- **Keys are per binding, not per URL — on purpose.** `_start_image_source`
+  (`gc_async_mut/web/browser_session_loading.spl`) gives every started image
+  an opaque `simple-render-image:<n>` key. Paint resolves `url(...)` by plain
+  string match, so URL keys would alias pixels across CSP verdicts
+  (`simple_web_browser_engine_security_spec` "should bind identical image URLs
+  to each node CSP decision"). URL dedupe happens inside `_start_image_source`
+  (an `admitted` binding with the same `resolved_url` lends its key). Specs
+  assert the bound `resolved_url` plus the key prefix, never an authored key.
+- **`<n>` comes from `BrowserSession.next_image_render_key_id`** — monotonic,
+  never reset, never a list length. Numbering from
+  `admitted_image_sources.len()` let a pending image pruned by `stop_loading`
+  hand its successor the key of a still-live image, whose pixels the next
+  commit then overwrote (spec "never reissues a live render key after stop
+  and a new dynamic image").
+- **`BrowserImageSource.load_state`** is `discovered` before start and then
+  `admitted` / `blocked` (CSP) / `limit` (resource cap) / `failed` (load
+  error). Only `admitted` owns a non-empty `render_resource_key`; decide on
+  the state, never on key emptiness. `admitted_image_sources` therefore holds
+  every binding, not only admitted ones — count `load_state == "admitted"`.
+- **A failed or blocked inline-background binding is retired** by
+  `_retire_stale_unadmitted_image_bindings` (`browser_session_runtime.spl`,
+  start of `_reconcile_dynamic_image_sources`) once its node drops or no
+  longer carries that URL; until then it suppresses re-requests. (Trap: the
+  inline-background `simple-blocked-image:load-error` paint never actually
+  lands — `_set_node_image_render_key` re-binds against the hidden render
+  style whose `url()` is already the render key; see the bug record.) Reconcile only runs when the DOM sync
+  reports `image_source_changed`, which now also fires when a style *drops*
+  its `url(` (`browser_session.spl` DOM sync). Without that, `url(x)` ->
+  `none` -> `url(x)` never retried: the binding outlived the gap. The DOM walk is uncapped on purpose —
+  the discovery path stops at `BROWSER_MAX_IMAGE_RESOURCES` (64) and would
+  retire live bindings past that. Stylesheet (`render_node_id < 0`,
+  positional in `bind_render_stylesheet_image_urls`) and `img src`/`poster`
+  bindings are not retired: reconcile never rediscovers them.
+
 ## HTTP Content-Encoding (h1_client)
 `build_request_bytes` sends `Accept-Encoding: gzip, deflate` unless the caller set one. `parse_http_response_bytes` decodes `Content-Encoding` after chunked/length framing (list decoded in reverse; identity no-op; deflate = zlib first, raw fallback), then drops `content-encoding`/`content-length` from the returned header text. Unknown tokens (`br`, `zstd`: not advertised) and decode failures are parse errors, never a pass-through. Cap: decoded size > `BROWSER_MAX_RESOURCE_BYTES` errors, but the check is post-decode (decoders buffer fully). zstd is held back only because `std.common.compress.zstd` costs ~29 MB RSS per interpreted process (the decoder handles predefined/repeat tables since #3739) (gzip+deflate cost ~6 MB). Spec: `h1_content_encoding_spec.spl`.
 

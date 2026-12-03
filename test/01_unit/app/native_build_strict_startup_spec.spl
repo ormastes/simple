@@ -1,0 +1,58 @@
+# @req REQ-HOSTED-STARTUP-POLICY
+"""Check explicit startup policy admission across the two native-build entry points."""
+use std.spec.*
+use std.spec.step
+use app.cli.bootstrap_focused_native_build_args.{native_startup_extension_request_error}
+use app.io._CliCompile.compile_targets.{cli_native_build_parse_options_v1, cli_native_build_option_error}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default, compileoptions_normalize_mir_optimization}
+use app.cli.bootstrap_main.{run_native_build_bootstrap}
+use app.io.env_ops.{env_get, env_set, env_unset}
+
+fn restore_startup_test_env(name: text, prior: text?):
+    if val value = prior: env_set(name, value)
+    else: env_unset(name)
+
+describe "explicit x64 Windows hosted startup":
+    it "keeps native builds on the default policy until the flag is selected":
+        val args = ["--target", "x86_64-pc-windows-msvc", "--backend", "llvm",
+            "--runtime-bundle", "core-c-bootstrap", "--mode", "one-binary",
+            "--entry-closure", "--entry", "hello.spl"]
+        step("Parse the same executable request with and without the policy")
+        expect(cli_native_build_parse_options_v1(args).disable_startup_extensions).to_equal(false)
+        val selected = args + ["--no-startup-extensions"]
+        expect(native_startup_extension_request_error(selected)).to_equal("")
+        expect(cli_native_build_option_error(selected)).to_equal("")
+        val parsed = cli_native_build_parse_options_v1(selected)
+        expect(parsed.ok).to_equal(true)
+        expect(parsed.disable_startup_extensions).to_equal(true)
+        step("Preserve the selected scalar through compiler option normalization")
+        var options = driver_core_compile_options_default()
+        expect(compileoptions_normalize_mir_optimization(options).disable_startup_extensions).to_equal(false)
+        options.disable_startup_extensions = parsed.disable_startup_extensions
+        expect(compileoptions_normalize_mir_optimization(options).disable_startup_extensions).to_equal(true)
+        step("Reject an object-only request before executable reuse")
+        expect(native_startup_extension_request_error(selected + ["--emit-object"])).to_contain("--emit-object")
+
+    it "refuses other targets and ordinary build modes only when explicitly selected":
+        step("Request an ELF executable and the default build mode")
+        expect(native_startup_extension_request_error(["--target", "x86_64-unknown-linux-gnu"])).to_equal("")
+        expect(native_startup_extension_request_error(["--target", "x86_64-unknown-linux-gnu",
+            "--no-startup-extensions"])).to_contain("x86_64-pc-windows-msvc")
+        expect(native_startup_extension_request_error(["--target", "x86_64-pc-windows-msvc",
+            "--no-startup-extensions"])).to_contain("one-binary")
+
+    it "rejects Stage4 even when a worker already placed an output":
+        step("Present the Stage4 coordinator with a placed output and the strict startup flag")
+        val stage = env_get("SIMPLE_BOOTSTRAP_STAGE4")
+        val placed = env_get("SIMPLE_FILE_WORKER_LINK_PLACED")
+        val inc = env_get("SIMPLE_FILE_WORKER_INC_DIR")
+        env_set("SIMPLE_BOOTSTRAP_STAGE4", "1")
+        env_set("SIMPLE_FILE_WORKER_LINK_PLACED", "1")
+        env_set("SIMPLE_FILE_WORKER_INC_DIR", "build/strict-startup-placed-fixture")
+        val code = run_native_build_bootstrap(["--no-startup-extensions", "--entry-closure",
+            "--target", "x86_64-pc-windows-msvc", "--backend", "llvm", "--mode", "one-binary",
+            "--runtime-bundle", "core-c-bootstrap", "--entry", "hello.spl"])
+        restore_startup_test_env("SIMPLE_BOOTSTRAP_STAGE4", stage)
+        restore_startup_test_env("SIMPLE_FILE_WORKER_LINK_PLACED", placed)
+        restore_startup_test_env("SIMPLE_FILE_WORKER_INC_DIR", inc)
+        expect(code).to_equal(2)

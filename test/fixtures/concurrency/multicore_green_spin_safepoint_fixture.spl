@@ -1,0 +1,41 @@
+use std.concurrent.multicore_green.{multicore_green_spawn, multicore_green_set_parallelism}
+
+extern fn rt_thread_sleep(ms: i64)
+extern fn rt_time_now_unix_micros() -> i64
+extern fn rt_exit(code: i32)
+
+# A pool worker that never blocks: it spins for `micros`. The loop's back-edge
+# safepoint is the one place it can yield and let the pool start a
+# compensation worker for the queued quick task.
+fn spinner(micros: i64) -> i64:
+    val start = rt_time_now_unix_micros()
+    var turns = 0
+    while rt_time_now_unix_micros() - start < micros:
+        turns = turns + 1
+    turns
+
+fn main() -> i64:
+    multicore_green_set_parallelism(2)
+
+    val h0 = multicore_green_spawn(\: spinner(600000))
+    val h1 = multicore_green_spawn(\: spinner(600000))
+    rt_thread_sleep(20)
+
+    val quick = multicore_green_spawn(\: 7)
+    rt_thread_sleep(200)
+
+    val quick_done_while_spinning = quick.is_done()
+    val spinners_still_running = !h0.is_done() and !h1.is_done()
+    print "quick_done_while_spinning={quick_done_while_spinning}"
+    print "spinners_still_running={spinners_still_running}"
+
+    val q = quick.join()
+    val a = h0.join()
+    val b = h1.join()
+    print "quick={q} spun={a > 0 and b > 0}"
+
+    if !spinners_still_running:
+        rt_exit(73)
+    if !quick_done_while_spinning:
+        rt_exit(72)
+    0

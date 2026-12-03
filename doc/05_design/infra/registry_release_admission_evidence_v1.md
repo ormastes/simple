@@ -122,3 +122,28 @@ existing unsigned snapshot owner. Execute the same focused admission spec with
 an admitted source-matched FullCLI and `--assert-ran`. Authored cases are not
 native proof; the durable transaction and actual provider registration remain
 open.
+
+### Exact catalog persistence bytes and authority isolation
+
+The digest owner `release_admission_catalog_bytes_v1` returns the exact
+canonical projection bytes, including the terminal newline; the existing
+`release_admission_catalog_sha256_v1` hashes precisely those bytes. The
+transition now carries the exact successor bytes rather than requiring a
+storage adapter to reconstruct the digest preimage. They do not contain the
+sidecar bodies: the protected ledger must retain those immutable objects and
+bind their exact lengths/digests before a commit. A single-registry protected
+preflight rejects an existing row bound to any other registry even when the
+caller supplied the matching catalog digest. The general digest utility still
+supports review of all bounded, internally valid rows; it grants no authority.
+
+The actual durable writer is blocked until the admission source ledger has a
+protected read/conditional-write provider that holds the same mutation
+boundary for current namespace ownership, current policy and catalog revision.
+`registry_local_publication` operates on the separately approved signed
+snapshot deployment, while `registry_state` is the client rollback floor.
+Neither lock authorizes mutation of the admission ledger. A second private
+file or lock would not make a concurrent moderation decision atomic. Do not
+invent a source authority or independently accept a proposed catalog digest.
+The new tests reproduce exact successor projection/replay and foreign-registry
+refusal; execute the focused modern SSpec when the source-matched FullCLI is
+admitted. No durable transaction or native qualification is claimed here.

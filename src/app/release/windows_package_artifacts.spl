@@ -115,9 +115,16 @@ fn _check_package_sidecar(data: [u8], sidecar_sha256: text,
 @allow(primitive_api) # reason: immutable candidate attempt number preserves existing persisted release lookup protocol
 pub fn check_windows_rc1_packaged_local_artifacts(root: text, version: text, attempt: i64,
         state_digest: text, target: text, artifact_dir: text) -> ReleaseCheck:
-    match plan_windows_rc1_packaged_artifact_promotion(root, version, attempt, state_digest, target, artifact_dir):
-        case Ok(_): ReleaseCheck(valid: true, reason: "")
-        case Err(reason): ReleaseCheck(valid: false, reason: reason)
+    val planned = plan_windows_rc1_packaged_artifact_promotion(root, version, attempt, state_digest, target, artifact_dir)
+    match planned:
+        case Err(reason): return ReleaseCheck(valid: false, reason: reason)
+        case Ok(expected):
+            match _open_verified_windows_rc1_batch_after_plan(root, version, attempt, state_digest, artifact_dir, expected):
+                case Err(reason): ReleaseCheck(valid: false, reason: reason)
+                case Ok(opened):
+                    var batch = opened
+                    if not batch.close(): return ReleaseCheck(valid: false, reason: "Cannot close verified Windows promotion batch")
+                    ReleaseCheck(valid: true, reason: "")
 
 @allow(primitive_api) # reason: exact persisted candidate attempt counter, not new admission authority
 pub fn plan_windows_rc1_packaged_artifact_promotion(root: text, version: text, attempt: i64,
@@ -243,6 +250,13 @@ fn _close_promotion_owners(owners: [RetainedFile]) -> bool:
 pub fn open_verified_windows_rc1_staged_batch(root: text, version: text, attempt: i64,
         state_digest: text, target: text, staging_dir: text, expected: WindowsRc1PromotionEvidence) -> Result<WindowsRc1RetainedPromotionBatch, text>:
     verify_windows_rc1_staged_promotion(root, version, attempt, state_digest, target, staging_dir, expected)?
+    _open_verified_windows_rc1_batch_after_plan(root, version, attempt, state_digest, staging_dir, expected)
+
+# Private helper used only after full staged or local preflight. The retained
+# manifest and all descriptors are independently bound to persisted admission.
+@allow(primitive_api) # reason: existing immutable candidate attempt lookup
+fn _open_verified_windows_rc1_batch_after_plan(root: text, version: text, attempt: i64,
+        state_digest: text, staging_dir: text, expected: WindowsRc1PromotionEvidence) -> Result<WindowsRc1RetainedPromotionBatch, text>:
     val names = windows_rc1_staged_promotion_names()
     var owners: [RetainedFile] = []
     for name in names:

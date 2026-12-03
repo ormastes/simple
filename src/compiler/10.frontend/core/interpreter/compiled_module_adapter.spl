@@ -45,72 +45,104 @@ fn compiled_callable_from_jit(name: text, address: i64, template_name: text, typ
 
 var _cmr_names: [text] = []
 var _cmr_callables: [CompiledCallable] = []
+var _cmr_active: [bool] = []
+var _cmr_free_slots: [i64] = []
 var _cmr_count: i64 = 0
-var _cmr_module_exports: {text: text} = {}  # module_name -> comma-separated names
+var _cmr_name_idx: Dict<text, i64> = {}
+var _cmr_mod_slots: Dict<text, [i64]> = {}
+var _cmr_mod_export_lists: Dict<text, [text]> = {}
+var _cmr_mod_active: Dict<text, bool> = {}
 
 fn cmr_init():
     _cmr_names = []
     _cmr_callables = []
+    _cmr_active = []
+    _cmr_free_slots = []
     _cmr_count = 0
-    _cmr_module_exports = {}
+    _cmr_name_idx = {}
+    _cmr_mod_slots = {}
+    _cmr_mod_export_lists = {}
+    _cmr_mod_active = {}
 
 fn cmr_register(callable: CompiledCallable):
-    # Check for existing entry with same name (overwrite)
-    var i: i64 = 0
-    while i < _cmr_count:
-        if _cmr_names[i] == callable.name:
-            _cmr_callables[i] = callable
-            return
-        i = i + 1
-    # Append new
-    _cmr_names.push(callable.name)
-    _cmr_callables.push(callable)
-    _cmr_count = _cmr_count + 1
-    # Track module exports
-    val mod = callable.module_name
-    if _cmr_module_exports.contains_key(mod):
-        _cmr_module_exports[mod] = _cmr_module_exports[mod] + "," + callable.name
+    # Check for existing active entry with same name (overwrite in O(1))
+    val existing = _cmr_name_idx[callable.name] ?? -1
+    if existing >= 0 and _cmr_active[existing]:
+        val prev_mod = _cmr_callables[existing].module_name
+        _cmr_callables[existing] = callable
+        if prev_mod != callable.module_name:
+            val mod = callable.module_name
+            _cmr_mod_active[mod] = true
+            var slots = if _cmr_mod_slots.has(mod): _cmr_mod_slots[mod] else: []
+            slots.push(existing)
+            _cmr_mod_slots[mod] = slots
+            var exps = if _cmr_mod_export_lists.has(mod): _cmr_mod_export_lists[mod] else: []
+            exps.push(callable.name)
+            _cmr_mod_export_lists[mod] = exps
+        return
+    # Allocate slot from free-list or append
+    var slot: i64 = -1
+    if _cmr_free_slots.len() > 0:
+        slot = _cmr_free_slots[_cmr_free_slots.len() - 1]
+        _cmr_free_slots.pop()
+        _cmr_names[slot] = callable.name
+        _cmr_callables[slot] = callable
+        _cmr_active[slot] = true
     else:
-        _cmr_module_exports[mod] = callable.name
+        slot = _cmr_names.len()
+        _cmr_names.push(callable.name)
+        _cmr_callables.push(callable)
+        _cmr_active.push(true)
+    _cmr_count = _cmr_count + 1
+    _cmr_name_idx[callable.name] = slot
+    # Track module slots & exports
+    val mod = callable.module_name
+    _cmr_mod_active[mod] = true
+    var slots = if _cmr_mod_slots.has(mod): _cmr_mod_slots[mod] else: []
+    slots.push(slot)
+    _cmr_mod_slots[mod] = slots
+    var exps = if _cmr_mod_export_lists.has(mod): _cmr_mod_export_lists[mod] else: []
+    exps.push(callable.name)
+    _cmr_mod_export_lists[mod] = exps
 
 fn cmr_lookup(name: text) -> CompiledCallable?:
-    var i: i64 = 0
-    while i < _cmr_count:
-        if _cmr_names[i] == name:
-            return Some(_cmr_callables[i])
-        i = i + 1
+    val idx = _cmr_name_idx[name] ?? -1
+    if idx >= 0 and _cmr_active[idx]:
+        return Some(_cmr_callables[idx])
     None
 
 fn cmr_has_module(module_name: text) -> bool:
-    _cmr_module_exports.contains_key(module_name)
+    _cmr_mod_active[module_name] ?? false
 
 fn cmr_get_module_exports(module_name: text) -> text:
-    if _cmr_module_exports.contains_key(module_name):
-        return _cmr_module_exports[module_name]
+    if not (_cmr_mod_active[module_name] ?? false):
+        return ""
+    if _cmr_mod_export_lists.has(module_name):
+        return _cmr_mod_export_lists[module_name].join(",")
     ""
 
 fn cmr_unload_module(module_name: text):
-    # Tombstone entries for this module
-    var i: i64 = 0
-    while i < _cmr_count:
-        if _cmr_callables[i].module_name == module_name:
-            _cmr_names[i] = ""
-            _cmr_callables[i] = CompiledCallable(
-                name: "", origin_kind: "removed", decl_id: 0,
-                address: 0, symbol_name: "", template_name: "", type_args: "",
-                module_name: "", param_count: 0
-            )
-        i = i + 1
-    # Remove from module exports
-    if _cmr_module_exports.contains_key(module_name):
-        # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
-        # natively (rt_dict_remove); assigning it back destroys the map on the
-        # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
-        # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
-        var _kept_cmr_module_exports: {text: text} = {}
-        for _k in _cmr_module_exports.keys():
-            if _k != module_name:
-                _kept_cmr_module_exports[_k] = _cmr_module_exports[_k]
-        _cmr_module_exports = _kept_cmr_module_exports
+    # Tombstone entries for this module in O(exports_of_module)
+    if _cmr_mod_slots.has(module_name):
+        for slot in _cmr_mod_slots[module_name]:
+            if slot >= 0 and slot < _cmr_active.len() and _cmr_active[slot] and _cmr_callables[slot].module_name == module_name:
+                val name = _cmr_names[slot]
+                _cmr_name_idx[name] = -1
+                _cmr_names[slot] = ""
+                _cmr_active[slot] = false
+                _cmr_callables[slot] = CompiledCallable(
+                    name: "", origin_kind: "removed", decl_id: 0,
+                    address: 0, symbol_name: "", template_name: "", type_args: "",
+                    module_name: "", param_count: 0
+                )
+                _cmr_free_slots.push(slot)
+                if _cmr_count > 0:
+                    _cmr_count = _cmr_count - 1
+        val empty_slots: [i64] = []
+        _cmr_mod_slots[module_name] = empty_slots
+    val empty_exps: [text] = []
+    _cmr_mod_export_lists[module_name] = empty_exps
+    _cmr_mod_active[module_name] = false
+
 fn cmr_count() -> i64:
     _cmr_count

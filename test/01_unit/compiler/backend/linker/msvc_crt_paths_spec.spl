@@ -1,0 +1,71 @@
+# @manual_section MSVC CRT and Windows SDK path discovery
+"""
+MSVC CRT and Windows SDK path discovery for internal COFF and lld-link.
+"""
+use std.spec.*
+use compiler.backend.linker.msvc_sdk_discovery.{msvc_parse_lib_env_paths, msvc_sorted_version_dirs_desc}
+use compiler.backend.linker.msvc.{MsvcConfig}
+
+describe "msvc_parse_lib_env_paths":
+    it "parses quoted semicolon paths, normalizes slashes, and deduplicates case-insensitively":
+        val raw = "\"C:\\VC\\lib\\x64\\\"; ; c:/vc/lib/x64 ; C:\\SDK\\10.0.26100.0\\um\\x64\\;C:\\"
+        val got = msvc_parse_lib_env_paths(raw)
+        expect(got.join("|")).to_equal("C:/VC/lib/x64|C:/SDK/10.0.26100.0/um/x64|C:/")
+
+describe "msvc_sorted_version_dirs_desc":
+    it "ignores non-numeric SDK directories like winv6.3 and sorts numeric versions descending":
+        val entries = ["10.0.22000.0", "10.0.9999.0", "10.0.26100.0", "wdf", "win7", "win8", "winv6.3"]
+        val got = msvc_sorted_version_dirs_desc(entries)
+        expect(got.join("|")).to_equal("10.0.26100.0|10.0.22000.0|10.0.9999.0")
+
+    it "sorts MSVC toolset versions numerically descending":
+        val entries = ["14.9.0", "14.44.35207", "14.38.33130", "Auxiliary"]
+        val got = msvc_sorted_version_dirs_desc(entries)
+        expect(got.join("|")).to_equal("14.44.35207|14.38.33130|14.9.0")
+
+fn msvc_config_library_path_args_v1(args: [text]) -> [text]:
+    var paths: [text] = []
+    for arg in args:
+        if arg.starts_with("/LIBPATH:"):
+            paths.push(arg)
+    paths
+
+describe("MSVC target-aware link configuration"):
+    it("preserves discovered CRT and SDK order for each target machine [critical]"):
+        step("Build the actual linker argument vector from one discovery result for x64, ARM64 and x86")
+        val x64_paths = ["C:/VC/lib/x64", "C:/SDK/ucrt/x64", "C:/SDK/um/x64"]
+        val arm_paths = ["C:/VC/lib/arm64", "C:/SDK/ucrt/arm64", "C:/SDK/um/arm64"]
+        val x86_paths = ["C:/VC/lib/x86", "C:/SDK/ucrt/x86", "C:/SDK/um/x86"]
+        val x64 = MsvcConfig.from_crt_paths("x86_64", x64_paths)
+        val arm = MsvcConfig.from_crt_paths("aarch64", arm_paths)
+        val x86 = MsvcConfig.from_crt_paths("i686", x86_paths)
+        expect(x64.machine).to_equal("X64")
+        expect(arm.machine).to_equal("ARM64")
+        expect(x86.machine).to_equal("X86")
+        expect(x64.libs).to_equal(arm.libs)
+        expect(arm.libs).to_equal(x86.libs)
+        expect(x64.entry_point).to_equal("mainCRTStartup")
+        expect(arm.subsystem).to_equal("console")
+        val x64_args = x64.build_args("app.exe", ["app.obj"])
+        val arm_args = arm.build_args("app.exe", ["app.obj"])
+        val x86_args = x86.build_args("app.exe", ["app.obj"])
+        expect(x64_args.contains("/MACHINE:X64")).to_equal(true)
+        expect(arm_args.contains("/MACHINE:ARM64")).to_equal(true)
+        expect(x86_args.contains("/MACHINE:X86")).to_equal(true)
+        expect(msvc_config_library_path_args_v1(x64_args)).to_equal(
+            ["/LIBPATH:C:/VC/lib/x64", "/LIBPATH:C:/SDK/ucrt/x64", "/LIBPATH:C:/SDK/um/x64"])
+        expect(msvc_config_library_path_args_v1(arm_args)).to_equal(
+            ["/LIBPATH:C:/VC/lib/arm64", "/LIBPATH:C:/SDK/ucrt/arm64", "/LIBPATH:C:/SDK/um/arm64"])
+        expect(msvc_config_library_path_args_v1(x86_args)).to_equal(
+            ["/LIBPATH:C:/VC/lib/x86", "/LIBPATH:C:/SDK/ucrt/x86", "/LIBPATH:C:/SDK/um/x86"])
+
+    it("keeps explicit library paths and ordered duplicates without probing or global dedup"):
+        step("Use the explicit-path configuration for caller-provided LIBPATH semantics")
+        val paths = ["C:/Custom First", "C:/Custom Second", "C:/Custom First"]
+        val config = MsvcConfig.from_crt_paths("ARM64", paths)
+        expect(config.lib_paths).to_equal(paths)
+        expect(config.machine).to_equal("ARM64")
+        expect(msvc_config_library_path_args_v1(config.build_args("app.exe", ["app.obj"]))).to_equal(
+            ["/LIBPATH:C:/Custom First", "/LIBPATH:C:/Custom Second", "/LIBPATH:C:/Custom First"])
+        expect(MsvcConfig.from_crt_paths("X86", []).machine).to_equal("X86")
+        expect(MsvcConfig.from_crt_paths("X64", []).machine).to_equal("X64")

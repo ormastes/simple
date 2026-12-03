@@ -32,6 +32,25 @@ fn _native_macho_decimal(value: text, maximum: i64) -> Result<i64, text>:
     if result > maximum: return Err("internal engine: invalid Mach-O number exceeds bound")
     Ok(result)
 
+fn _native_macho_uint(value: text, maximum: i64) -> Result<i64, text>:
+    if value == "": return Err("internal engine: invalid Mach-O empty number")
+    if value.starts_with("0x") or value.starts_with("0X"):
+        val digits = value.substring(2)
+        if digits == "": return Err("internal engine: invalid Mach-O hex number '{value}'")
+        var result: i64 = 0
+        for index in 0..digits.byte_len():
+            val b = digits.byte_at(index) as i64
+            var d: i64 = -1
+            if b >= 48 and b <= 57: d = b - 48
+            elif b >= 97 and b <= 102: d = b - 87
+            elif b >= 65 and b <= 70: d = b - 55
+            if d < 0 or result > (maximum - d) / 16:
+                return Err("internal engine: invalid Mach-O numeric value '{value}'")
+            result = result * 16 + d
+        if result > maximum: return Err("internal engine: invalid Mach-O number exceeds bound")
+        return Ok(result)
+    _native_macho_decimal(value, maximum)
+
 fn _native_macho_version(value: text) -> Result<i64, text>:
     val parts = value.split(".")
     if parts.len() < 1 or parts.len() > 3: return Err("internal engine: invalid Mach-O version '{value}'")
@@ -73,6 +92,9 @@ fn native_macho_plan_v1(arch: text, config: NativeLinkConfig, output: text) -> R
     var client_name: Option<text> = None
     var hosted_darwin_abi = false
     var dead_strip = false
+    var stack_size: i64 = 0
+    var weak_undefs: [text] = []
+    var weak_undef_seen: {text: bool} = {}
     var seen: {text: bool} = {}
     var index = 0
     while index < config.extra_flags.len():
@@ -84,9 +106,10 @@ fn native_macho_plan_v1(arch: text, config: NativeLinkConfig, output: text) -> R
             continue
         if flag != "-platform_version" and flag != "-e" and flag != "-rpath" and
                 flag != "--macho-signing-identifier" and flag != "--macho-max-image-bytes" and
-                flag != "-syslibroot" and flag != "-client_name" and flag != "--macho-hosted-darwin-abi":
+                flag != "-syslibroot" and flag != "-client_name" and flag != "--macho-hosted-darwin-abi" and
+                flag != "-stack_size" and flag != "-U":
             return Err("internal engine: unsupported Mach-O flag '{flag}'")
-        if flag != "-rpath" and seen.has(flag): return Err("internal engine: invalid Mach-O duplicate flag '{flag}'")
+        if flag != "-rpath" and flag != "-U" and seen.has(flag): return Err("internal engine: invalid Mach-O duplicate flag '{flag}'")
         seen[flag] = true
         val operands = if flag == "-platform_version": 3 elif flag == "--macho-hosted-darwin-abi": 0 else: 1
         if config.extra_flags.len() - index - 1 < operands: return Err("internal engine: invalid Mach-O missing flag operand '{flag}'")
@@ -113,12 +136,24 @@ fn native_macho_plan_v1(arch: text, config: NativeLinkConfig, output: text) -> R
             elif flag == "-client_name":
                 if not _native_macho_ascii(value): return Err("internal engine: invalid Mach-O client name")
                 client_name = Some(value)
+            elif flag == "-stack_size":
+                val page_size = if arm: 0x4000 else: 0x1000
+                val parsed_stack = _native_macho_uint(value, 0x40000000)?
+                if parsed_stack != 0 and (parsed_stack < page_size or parsed_stack % page_size != 0):
+                    return Err("internal engine: invalid Mach-O stack_size alignment '{value}'")
+                stack_size = parsed_stack
+            elif flag == "-U":
+                if not _native_macho_ascii(value) or weak_undefs.len() >= 1024:
+                    return Err("internal engine: invalid Mach-O weak undefined symbol '{value}'")
+                if not weak_undef_seen.has(value):
+                    weak_undef_seen[value] = true
+                    weak_undefs.push(value)
             else:
                 if not _native_macho_ascii(value) or rpaths.contains(value) or rpaths.len() >= 128:
                     return Err("internal engine: invalid Mach-O rpath")
                 rpaths.push(value)
         index = index + operands + 1
-    if not dead_strip and config.retained_symbols.len() != 0:
+    if not dead_strip and not hosted_darwin_abi and config.retained_symbols.len() != 0:
         return Err("internal engine: unsupported Mach-O config field 'retained_symbols'")
     if minimum < 0xb0000 or sdk < minimum: return Err("internal engine: invalid Mach-O explicit macOS 11+ minimum/SDK versions required")
     if identifier == "": return Err("internal engine: invalid Mach-O explicit signing identifier required")
@@ -127,7 +162,8 @@ fn native_macho_plan_v1(arch: text, config: NativeLinkConfig, output: text) -> R
     Ok(MachONativePlanV1(request: MachOHostedRequest(target: if arm: RelocArch.AArch64 else: RelocArch.X86_64,
         entry: entry, minimum_os: minimum, sdk: sdk, max_image_bytes: limit,
         identifier: identifier, rpaths: rpaths, allow_duplicate_definitions: config.allow_duplicate_definitions,
-        hosted_darwin_abi: hosted_darwin_abi, dead_strip: dead_strip, retained_symbols: config.retained_symbols), libraries: config.libraries,
+        hosted_darwin_abi: hosted_darwin_abi, dead_strip: dead_strip, retained_symbols: config.retained_symbols,
+        stack_size: stack_size, weak_undefined_symbols: weak_undefs), libraries: config.libraries,
         library_paths: config.library_paths, runtime_path: config.runtime_path,
         runtime_bundle: config.runtime_bundle, verbose: config.verbose, sdk_root: sdk_root,
         client_name: client_name, hosted_darwin_abi: hosted_darwin_abi))

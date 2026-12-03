@@ -2196,6 +2196,7 @@ impl MirLowering:
                                         # proven numeric type of the initialiser.
                                         self.builtin_remember_numeric_init(let_init, local)
                                         self.remember_untyped_let_nominal_init(let_init, local)
+                                self.stamp_declared_container_flags_v1(local.id, effective_type)
                                 self.builtin_remember_array_literal_init(let_init, local)
                                 # Bug (array-of-structs field misread), CONFLICT-FLAG
                                 # (mir_lowering_stmts.spl is fenced, touched per the
@@ -2431,10 +2432,24 @@ impl MirLowering:
                         # raw GEP. (This arm is dead for Let today -- disc==1
                         # handles it above -- but kept in sync so the two paths
                         # cannot silently diverge.)
-                        val effective_type = if has_init and self.local_is_runtime_array(init_local):
+                        val annotated_is_dict_var = match mir_type.kind:
+                            case MirTypeKind.Dict(_, _): true
+                            case _: false
+                        val annotated_is_array_var = match mir_type.kind:
+                            case MirTypeKind.Array(_, _): true
+                            case MirTypeKind.Slice(_): true
+                            case _: false
+                        val effective_type = if type_ != None and annotated_is_dict_var and not (has_init and self.local_is_runtime_dict(init_local)):
+                            mir_type
+                        else if type_ != None and annotated_is_array_var and (not (has_init and self.local_is_runtime_array(init_local)) or (has_init and mir_stmts_should_upgrade_array_mir_type(self.local_mir_type_of(init_local), mir_type))):
+                            mir_type
+                        else if has_init and self.local_is_runtime_array(init_local):
                             self.local_mir_type_of(init_local) ?? mir_type
                         else if has_init and self.local_is_runtime_dict(init_local):
-                            self.local_mir_type_of(init_local) ?? mir_type
+                            if type_ != None and annotated_is_dict_var:
+                                mir_type
+                            else:
+                                self.local_mir_type_of(init_local) ?? mir_type
                         else if has_init and self.local_is_float(init_local):
                             self.local_mir_type_of(init_local) ?? mir_type
                         else if has_init and self.local_is_bool(init_local):
@@ -2552,6 +2567,7 @@ impl MirLowering:
                                             # proven numeric type of the initialiser.
                                             self.builtin_remember_numeric_init(untyped_init_expr, local)
                                             self.remember_untyped_let_nominal_init(untyped_init_expr, local)
+                                self.stamp_declared_container_flags_v1(local.id, effective_type)
                                 if val array_lit_init = init:
                                     self.builtin_remember_array_literal_init(array_lit_init, local)
                                 # Bug (array-of-structs field misread), CONFLICT-FLAG
@@ -5013,6 +5029,20 @@ impl MirLowering:
                             self.builder.set_local_type(dest, lowered_shared)
         elif self.find_local_hir_type(dest.id) == None:
             self.remember_merged_result_ctor_arm_type(dest, arm_locals, allow_untyped_ctor_join)
+
+    me stamp_declared_container_flags_v1(local_id: i64, effective_type: MirType):
+        """Stamp runtime_array_locals / runtime_dict_locals when a binding's
+        settled MIR type is Array/Slice or Dict (including annotated bindings
+        over erased enum payload slots)."""
+        match effective_type.kind:
+            case MirTypeKind.Array(_, _) | MirTypeKind.Slice(_):
+                self.runtime_array_locals[local_id] = true
+                self.mark_runtime_value_local(local_id)
+            case MirTypeKind.Dict(_, _):
+                self.runtime_dict_locals[local_id] = true
+                self.mark_runtime_value_local(local_id)
+            case _:
+                ()
 
     me remember_let_init_hir_metadata_v1(init_local_id: i64, local_id: i64, has_declared: bool, declared: HirType):
         """Record the declared override or copy the initializer's HIR metadata."""

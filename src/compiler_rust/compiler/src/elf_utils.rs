@@ -758,6 +758,7 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_pool_uses_global_fifo_queue" => simple_runtime::rt_pool_uses_global_fifo_queue as *const () as usize,
         "rt_pool_uses_work_stealing" => simple_runtime::rt_pool_uses_work_stealing as *const () as usize,
         "rt_pool_safepoint" => simple_runtime::rt_pool_safepoint as *const () as usize,
+        "rt_pool_worker_active" => simple_runtime::rt_pool_worker_active as *const () as usize,
         "rt_pool_submitted_count" => simple_runtime::rt_pool_submitted_count as *const () as usize,
         "rt_pool_completed_count" => simple_runtime::rt_pool_completed_count as *const () as usize,
         "rt_pool_pending_count" => simple_runtime::rt_pool_pending_count as *const () as usize,

@@ -1,3 +1,4 @@
+use compiler.backend.hosted_startup_extension_policy.{HostedStartupExtensionPolicy, strict_windows_startup_initializers}
 use compiler.common.cache_contract.native_initializer_result_v2.{NativeInitializerStartupV2, NativeEntryObjectV2, native_initializer_startup_observe_v2}
 use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io.file_ops.{file_hash_sha256, file_hardlink}
@@ -57,6 +58,7 @@ struct NativeLinkOptions:
     unit_dynlibs: [text] = []
     retained_symbols: [text] = []
     unit_init_symbols: [text] = []
+    startup_extensions: HostedStartupExtensionPolicy = HostedStartupExtensionPolicy.Enabled
     xray_thread_context_v1: bool = false
     xray_startup_consumer_v1: bool = false
 
@@ -192,8 +194,15 @@ pub fn compile_entry_point_c(user_objects: [text], pid: i64, verbose: bool, opt_
         case Err(message): Err(message)
 
 # @allow(primitive_api) cache-contract predicate/scalar: bool validity verdicts and i64 epochs/limits/pids match the sibling v1 cache API surface
-pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, verbose: bool, opt_level: i64, compiler: text = "", target_triple: text = "", xray_thread_context_v1: bool = false, xray_startup_consumer_v1: bool = false, extra_init_symbols: [text] = []) -> Result<NativeEntryObjectV2, text>:
+pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, verbose: bool, opt_level: i64, compiler: text = "", target_triple: text = "", xray_thread_context_v1: bool = false, xray_startup_consumer_v1: bool = false, extra_init_symbols: [text] = [], startup_extensions: HostedStartupExtensionPolicy = HostedStartupExtensionPolicy.Enabled, hosted_policy_target: text = "") -> Result<NativeEntryObjectV2, text>:
     """Compile entry point as C source (no llc needed)."""
+    val policy_error = startup_extensions.admission_error(hosted_policy_target)
+    if policy_error != "":
+        return Err(policy_error)
+    if startup_extensions == HostedStartupExtensionPolicy.Disabled and (target_triple != "" or
+            not hosted_c_target_matches_host(hosted_policy_target, host_os(), host_arch()) or
+            xray_thread_context_v1 or xray_startup_consumer_v1):
+        return Err("startup extension suppression requires the native x64 Windows MSVC entry")
     val cc = if native_tool_strict_requested_v1():
         native_tool_strict_resolve_v1("cc")?
     elif compiler != "":
@@ -220,8 +229,11 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
     val entry_o = "{entry_dir}/simple_entry{ext}"
     # Trace readiness requires successful symbol discovery, including a valid
     # empty result; tool failures must not masquerade as no initializers.
-    val startup_discovery_complete = xray_thread_context_v1 or native_tool_strict_requested_v1()
-    val discovered_init_names = if startup_discovery_complete:
+    val strict_extensions = startup_extensions == HostedStartupExtensionPolicy.Disabled
+    val startup_discovery_complete = strict_extensions or xray_thread_context_v1 or native_tool_strict_requested_v1()
+    val discovered_init_names = if strict_extensions:
+        strict_windows_startup_initializers(user_objects)?
+    elif startup_discovery_complete:
         match simpleos_module_init_symbols_checked_v1(user_objects):
             case Ok(names): names
             case Err(err):
@@ -243,25 +255,28 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
             init_seen[disc_init] = true
             init_names.push(disc_init)
     var c_parts: [text] = ["extern void spl_init_args(int argc, char** argv);\n"]
-    # The startup owner is optional until a native artifact carries a decoded
-    # manifest.  Keeping this a weak ABI lets ordinary native binaries retain
-    # their existing entry closure while a manifest-aware generated module can
-    # bind the exact same pre-main slot.  The call deliberately precedes
-    # runtime/module initialization: declared argv and file preloads must be
-    # admitted before user code can observe process state.
-    c_parts.push("#if defined(_MSC_VER)\n")
-    c_parts.push("int __simple_startup_before_main_default(int argc, char** argv) { (void)argc; (void)argv; return 0; }\n")
-    c_parts.push("#if defined(_M_IX86)\n")
-    c_parts.push("#pragma comment(linker, \"/alternatename:___simple_startup_before_main=___simple_startup_before_main_default\")\n")
-    c_parts.push("#else\n")
-    c_parts.push("#pragma comment(linker, \"/alternatename:__simple_startup_before_main=__simple_startup_before_main_default\")\n")
-    c_parts.push("#endif\n")
-    c_parts.push("extern int __simple_startup_before_main(int argc, char** argv);\n")
-    c_parts.push("#elif defined(__APPLE__) || defined(_WIN32)\n")
-    c_parts.push("int __attribute__((weak)) __simple_startup_before_main(int argc, char** argv) { (void)argc; (void)argv; return 0; }\n")
-    c_parts.push("#else\n")
-    c_parts.push("extern int __simple_startup_before_main(int argc, char** argv) __attribute__((weak));\n")
-    c_parts.push("#endif\n")
+    if startup_extensions == HostedStartupExtensionPolicy.Disabled:
+        c_parts.push("extern int __simple_check_disabled_startup_extensions_v1(int, char**);\n")
+    else:
+        # The startup owner is optional until a native artifact carries a decoded
+        # manifest.  Keeping this a weak ABI lets ordinary native binaries retain
+        # their existing entry closure while a manifest-aware generated module can
+        # bind the exact same pre-main slot.  The call deliberately precedes
+        # runtime/module initialization: declared argv and file preloads must be
+        # admitted before user code can observe process state.
+        c_parts.push("#if defined(_MSC_VER)\n")
+        c_parts.push("int __simple_startup_before_main_default(int argc, char** argv) { (void)argc; (void)argv; return 0; }\n")
+        c_parts.push("#if defined(_M_IX86)\n")
+        c_parts.push("#pragma comment(linker, \"/alternatename:___simple_startup_before_main=___simple_startup_before_main_default\")\n")
+        c_parts.push("#else\n")
+        c_parts.push("#pragma comment(linker, \"/alternatename:__simple_startup_before_main=__simple_startup_before_main_default\")\n")
+        c_parts.push("#endif\n")
+        c_parts.push("extern int __simple_startup_before_main(int argc, char** argv);\n")
+        c_parts.push("#elif defined(__APPLE__) || defined(_WIN32)\n")
+        c_parts.push("int __attribute__((weak)) __simple_startup_before_main(int argc, char** argv) { (void)argc; (void)argv; return 0; }\n")
+        c_parts.push("#else\n")
+        c_parts.push("extern int __simple_startup_before_main(int argc, char** argv) __attribute__((weak));\n")
+        c_parts.push("#endif\n")
     c_parts.push("extern void __simple_runtime_init(void);\n")
     if xray_thread_context_v1:
         c_parts.push("extern void simple_xray_resident_runtime_ready_v1(void);\n")
@@ -291,17 +306,20 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
     c_parts.push("    { extern char** environ; extern void rt_browser_renderer_preinit_enter(int, char**, char**); rt_browser_renderer_preinit_enter(argc, argv, environ); }\n")
     c_parts.push("#endif\n")
     c_parts.push("    spl_init_args(argc, argv);\n")
-    c_parts.push("#if defined(__ELF__)\n")
-    if xray_thread_context_v1:
-        c_parts.push("    if (__simple_startup_before_main && __simple_startup_before_main(argc, argv) != 0) { simple_xray_startup_window_seal_v1(); return 125; }\n")
+    if startup_extensions == HostedStartupExtensionPolicy.Disabled:
+        c_parts.push("    if (__simple_check_disabled_startup_extensions_v1(argc, argv)) return 125;\n")
     else:
-        c_parts.push("    if (__simple_startup_before_main && __simple_startup_before_main(argc, argv) != 0) return 125;\n")
-    c_parts.push("#else\n")
-    if xray_thread_context_v1:
-        c_parts.push("    if (__simple_startup_before_main(argc, argv) != 0) { simple_xray_startup_window_seal_v1(); return 125; }\n")
-    else:
-        c_parts.push("    if (__simple_startup_before_main(argc, argv) != 0) return 125;\n")
-    c_parts.push("#endif\n")
+        c_parts.push("#if defined(__ELF__)\n")
+        if xray_thread_context_v1:
+            c_parts.push("    if (__simple_startup_before_main && __simple_startup_before_main(argc, argv) != 0) { simple_xray_startup_window_seal_v1(); return 125; }\n")
+        else:
+            c_parts.push("    if (__simple_startup_before_main && __simple_startup_before_main(argc, argv) != 0) return 125;\n")
+        c_parts.push("#else\n")
+        if xray_thread_context_v1:
+            c_parts.push("    if (__simple_startup_before_main(argc, argv) != 0) { simple_xray_startup_window_seal_v1(); return 125; }\n")
+        else:
+            c_parts.push("    if (__simple_startup_before_main(argc, argv) != 0) return 125;\n")
+        c_parts.push("#endif\n")
     c_parts.push("    __simple_runtime_init();\n")
     for name in init_names:
         c_parts.push("    {name}();\n")
@@ -339,7 +357,7 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
         if cc_ver != "":
             val target_flags = entry_point_c_target_args(target_triple).join("|")
             val entry_key_material = "{cc}\n{cc_ver}\nopt={opt_level}|ext={ext}|target={target_flags}\n{c_source}"
-            val entry_key = sha256_text(entry_key_material).substring(0, 40)
+            val entry_key = sha256_text(startup_extensions.cache_material(entry_key_material)).substring(0, 40)
             val cache_root_env = (env_get("SIMPLE_RT_OBJ_CACHE_DIR") ?? "").trim()
             val cache_base = if cache_root_env != "": cache_root_env else: "{tmp_dir}/simple-rt-objcache"
             entry_cache_dir = "{cache_base}/entry-{entry_key}"

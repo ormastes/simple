@@ -4,7 +4,7 @@
 use compiler.core.ast.{decl_get, decl_get_field_types, decl_get_param_muts, decl_get_is_async, decl_struct_def, expr_get, stmts_contain_yield}
 use compiler.core.ast_expr.{EXPR_CALL, EXPR_FIELD_ACCESS, EXPR_IDENT, EXPR_LAMBDA, EXPR_METHOD_CALL, EXPR_TUPLE, expr_owner_int, expr_owner_int_set}
 use compiler.core.ast_expr.{EXPR_SPREAD, expr_get_arg_names, expr_get_left, expr_get_str, expr_get_tag}
-use compiler.core.interpreter.eval_state.{eval_current_decl_id, eval_defer_depth, eval_had_error, eval_implicit_new_stack, eval_return_value, eval_returning, eval_yield_stack}
+use compiler.core.interpreter.eval_state.{EVAL_MAX_CALL_DEPTH, eval_call_depth, eval_current_decl_id, eval_defer_depth, eval_had_error, eval_implicit_new_stack, eval_post_call_trap_active, eval_return_value, eval_returning, eval_yield_stack, interp_charge_fuel_step, interp_set_depth_overflow}
 use compiler.core.interpreter.eval.{eval_block, eval_expr, eval_run_scope_defers, eval_set_error}
 use compiler.core.interpreter.eval.{eval_caller_file, type_check_value, val_is_boxed_enum}
 use compiler.core.interpreter.eval_builtins.{eval_builtin_call}
@@ -44,7 +44,7 @@ use compiler.core.interpreter.value.*
 use compiler.core.interpreter.ops.*
 use compiler.core.interpreter.resolve.*
 use compiler.core.interpreter.jit.*
-use compiler.core.interpreter.eval_calls.{val_copy_for_parameter, val_copy_if_value_struct, val_make_array_snapshot,
+use compiler.core.interpreter.eval_calls.{eval_try_leaf_inline_call, val_copy_for_parameter, val_copy_if_value_struct, val_make_array_snapshot,
     eval_prepare_call_arguments, InterpreterCallArguments}
 use compiler.core.interpreter.value_places.{eval_prepare_value_place, InterpreterValuePlace}
 use std.common.string_core.{char_from_code_inline}
@@ -175,11 +175,15 @@ pub fn eval_call(eid: i64) -> i64:
                             eval_implicit_new_stack.push(new_decl)
                             val result = eval_function_call(new_decl, arg_eids, arg_names)
                             eval_implicit_new_stack.pop()
+                            if eval_post_call_trap_active(): return -1
                             return result
-                return eval_struct_constructor(struct_name, struct_decl, arg_eids, arg_names)
+                val ctor_res = eval_struct_constructor(struct_name, struct_decl, arg_eids, arg_names)
+                if eval_post_call_trap_active(): return -1
+                return ctor_res
 
         # Check for builtin
         val builtin_result = eval_builtin_call(name, arg_eids)
+        if eval_post_call_trap_active(): return -1
         if builtin_result >= -1:
             return builtin_result
 
@@ -193,20 +197,25 @@ pub fn eval_call(eid: i64) -> i64:
             eval_set_error(func_ambiguous_call_message(eval_caller_file(), name, func_owners_of(name)))
             return -1
         if decl_id >= 0:
-            return eval_function_call(decl_id, arg_eids, arg_names)
+            val fn_res = eval_function_call(decl_id, arg_eids, arg_names)
+            if eval_post_call_trap_active(): return -1
+            return fn_res
 
         # Check environment for function value
         val fn_vid = env_lookup(name)
         if fn_vid >= 0:
             if val_is_function(fn_vid):
                 val fn_decl = val_get_func_decl(fn_vid)
-                return eval_function_call(fn_decl, arg_eids, arg_names)
+                val fval_res = eval_function_call(fn_decl, arg_eids, arg_names)
+                if eval_post_call_trap_active(): return -1
+                return fval_res
 
         # Flat Option encoding for unit payloads only: with no Option enum in
         # scope, `Some(<unit>)` IS the unit value. Any other unresolved `Some`
         # stays an undefined-function error (Fable #9838).
         if name == "Some" and arg_eids.len() == 1:
             val some_vid = eval_expr(arg_eids[0])
+            if eval_post_call_trap_active(): return -1
             if some_vid >= 0 and val_is_unit(some_vid):
                 return some_vid
         eval_set_error("undefined function: " + name)
@@ -223,7 +232,9 @@ pub fn eval_call(eid: i64) -> i64:
             # Check enum variant constructor: Enum.Variant(payload)
             val enum_variants = enum_table_lookup(type_name)
             if enum_variants != "":
-                return eval_enum_variant_call(type_name, member_name, arg_eids)
+                val ev_res = eval_enum_variant_call(type_name, member_name, arg_eids)
+                if eval_post_call_trap_active(): return -1
+                return ev_res
             # Check static method: Type.method() → Type__method in func table,
             # in the owner module of a shared or aliased class.
             val path_struct = struct_resolve_for_caller(eval_caller_file(), type_name)
@@ -232,21 +243,29 @@ pub fn eval_call(eid: i64) -> i64:
             else:
                 func_table_lookup(type_name + "__" + member_name)
             if static_decl >= 0:
-                return eval_function_call(static_decl, arg_eids, arg_names)
+                val st_res = eval_function_call(static_decl, arg_eids, arg_names)
+                if eval_post_call_trap_active(): return -1
+                return st_res
             # Check struct constructor with module prefix: Module.Struct(args)
             val ns_struct = struct_resolve_module_member_for_caller(eval_caller_file(), type_name, member_name)
             if ns_struct >= 0:
-                return eval_struct_constructor(struct_decl_name_for(ns_struct, member_name), ns_struct, arg_eids, arg_names)
+                val nss_res = eval_struct_constructor(struct_decl_name_for(ns_struct, member_name), ns_struct, arg_eids, arg_names)
+                if eval_post_call_trap_active(): return -1
+                return nss_res
             val struct_decl2 = struct_table_lookup(member_name)
             if struct_decl2 >= 0:
-                return eval_struct_constructor(member_name, struct_decl2, arg_eids, arg_names)
+                val sd2_res = eval_struct_constructor(member_name, struct_decl2, arg_eids, arg_names)
+                if eval_post_call_trap_active(): return -1
+                return sd2_res
 
     # Indirect call (call on expression result)
     val callee_val = eval_expr(callee_eid)
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
     if val_is_function(callee_val):
         val fn_decl = val_get_func_decl(callee_val)
-        return eval_function_call(fn_decl, arg_eids, arg_names)
+        val ind_res = eval_function_call(fn_decl, arg_eids, arg_names)
+        if eval_post_call_trap_active(): return -1
+        return ind_res
 
     eval_set_error("value is not callable")
     return -1
@@ -265,15 +284,26 @@ fn eval_host_gpu_lane_call(name: text, arg_eids: [i64]) -> i64:
         return -1
 
     eval_expr(arg_eids[0])
-    if eval_had_error:
+    if eval_post_call_trap_active():
         return -1
 
     val result = eval_block(lambda_node.stmts, -1)
     result
 
 pub fn eval_function_call(decl_id: i64, arg_eids: [i64], arg_names: [text]) -> i64:
+    if eval_post_call_trap_active(): return -1
+    if not interp_charge_fuel_step(): return -1
+
     val d_node = decl_get(decl_id)
     val fn_name = d_node.name
+    if eval_call_depth >= EVAL_MAX_CALL_DEPTH:
+        interp_set_depth_overflow("runtime error: maximum call depth exceeded in '" + fn_name + "'")
+        return -1
+
+    val leaf_fast = eval_try_leaf_inline_call(decl_id, arg_eids, arg_names)
+    if leaf_fast.0:
+        return leaf_fast.1
+
     val param_names = d_node.param_names
     val param_types = d_node.param_types
     val body_stmts = d_node.body_stmts
@@ -283,7 +313,7 @@ pub fn eval_function_call(decl_id: i64, arg_eids: [i64], arg_names: [text]) -> i
 
     # Evaluate arguments
     val argument_context = eval_prepare_call_arguments(decl_id, arg_eids, arg_names, 0)
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
     var arg_values: [i64] = argument_context.values
 
     var has_named_args = false
@@ -364,6 +394,7 @@ pub fn eval_function_call(decl_id: i64, arg_eids: [i64], arg_names: [text]) -> i
     val local_count = resolve_cached_local_count(decl_id)
     val prev_decl_id = eval_current_decl_id
     eval_current_decl_id = decl_id
+    eval_call_depth = eval_call_depth + 1
     if local_count > 0:
         env_push_frame(local_count)
     env_push_scope()
@@ -397,7 +428,7 @@ pub fn eval_function_call(decl_id: i64, arg_eids: [i64], arg_names: [text]) -> i
     # Execute body
     var last_val = val_make_nil()
     for sid in body_stmts:
-        if eval_had_error: break
+        if eval_post_call_trap_active(): break
         if eval_returning: break
         last_val = eval_stmt(sid)
 
@@ -424,13 +455,20 @@ pub fn eval_function_call(decl_id: i64, arg_eids: [i64], arg_names: [text]) -> i
     last_val = val_copy_if_value_struct(last_val)
 
     eval_run_scope_defers(my_depth)
-    argument_context.capture_mutations(param_names)
+    val trapped = eval_post_call_trap_active()
+    if not trapped:
+        argument_context.capture_mutations(param_names)
     env_pop_scope()
     if local_count > 0:
         env_pop_frame()
+    eval_call_depth = eval_call_depth - 1
     eval_current_decl_id = prev_decl_id
 
+    if trapped:
+        return -1
     argument_context.apply_mutations()
+    if eval_post_call_trap_active():
+        return -1
 
     last_val
 
@@ -470,7 +508,7 @@ pub fn eval_struct_constructor(name: text, decl_id: i64, arg_eids: [i64], arg_na
         if etag == EXPR_SPREAD:
             val inner_eid = expr_get_left(aeid)
             base_struct = eval_expr(inner_eid)
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             if val_is_struct(base_struct):
                 # Spread copies fields even when its source is a class. Capture
                 # these values now, before later arguments can mutate them.
@@ -481,7 +519,7 @@ pub fn eval_struct_constructor(name: text, decl_id: i64, arg_eids: [i64], arg_na
                 base_struct = val_make_struct(val_get_struct_name(base_struct), spread_fields, spread_values)
         else:
             val av = eval_expr(aeid)
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             val arg_name = if arg_index < arg_names.len(): arg_names[arg_index] else: ""
             var target: i64 = -1
             if arg_name != "":
@@ -527,7 +565,7 @@ pub fn eval_struct_constructor(name: text, decl_id: i64, arg_eids: [i64], arg_na
                     val def_eid = field_defaults[i]
                     if def_eid >= 0:
                         fv = eval_expr(def_eid)
-                        if eval_had_error: return -1
+                        if eval_post_call_trap_active(): return -1
             if fv < 0:
                 fv = struct_field_zero_fill(decl_id, i)
             field_values[i] = val_copy_if_value_struct(fv)
@@ -600,7 +638,7 @@ fn eval_bdd_matcher(expect_eid: i64, method_name: text, arg_eids: [i64], arg_nam
         eval_set_error("`expect(..).not." + method_name + "` is not a BDD matcher: no ExpectHelper." + matcher)
         return -1
     val _subject = eval_expr(expect_eid)
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
     val slots = env_lookup("_expect_helper_slots")
     if slots < 0 or not val_is_array(slots) or val_get_array(slots).len() == 0:
         eval_set_error("`expect(..).not." + method_name + "`: expect() recorded no subject")
@@ -614,13 +652,15 @@ fn eval_bdd_matcher(expect_eid: i64, method_name: text, arg_eids: [i64], arg_nam
         val no_eids: [i64] = []
         val no_names: [text] = []
         helper = eval_method_with_args(not_decl, [helper], no_eids, no_names)
-        if eval_had_error: return -1
+        if eval_post_call_trap_active(): return -1
     var matcher_values: [i64] = [helper]
     for matcher_arg_eid in arg_eids:
         val matcher_arg = eval_expr(matcher_arg_eid)
-        if eval_had_error: return -1
+        if eval_post_call_trap_active(): return -1
         matcher_values.push(matcher_arg)
-    eval_method_with_args(matcher_decl, matcher_values, arg_eids, arg_names)
+    val bdd_res = eval_method_with_args(matcher_decl, matcher_values, arg_eids, arg_names)
+    if eval_post_call_trap_active(): return -1
+    bdd_res
 
 # ===== Method Call =====
 
@@ -713,7 +753,7 @@ fn eval_named_collection_projection(receiver: i64, args: [i64]) -> i64:
         var values: [i64] = []
         for path in paths:
             val value = eval_collection_projection_field(row, path)
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             values.push(val_copy_if_value_struct(value))
         val record = val_make_struct(schema, names, values)
         val_set_struct_decl(record, projection_decl)
@@ -779,7 +819,8 @@ pub fn eval_ordered_typed_initializer_v1(eid: i64, expected: i64, global_decl: i
     val row = ordered_concrete_row_v1(caller,args[0])
     val floor = val_count()
     val value = eval_expr(eid)
-    if eval_had_error or owner < 0 or val_get_struct_decl(value) != owner: return value
+    if eval_post_call_trap_active(): return -1
+    if owner < 0 or val_get_struct_decl(value) != owner: return value
     val previous = val_ordered_row_decl_v1(value)
     if previous >= 0 and previous != row and (row >= 0 or args[0] < TYPE_NAMED_BASE):
         eval_set_error("ordered collection instantiation mismatch")
@@ -826,7 +867,7 @@ fn eval_ordered_query_snapshot_v1(receiver: i64) -> i64:
         row = ordered_concrete_row_v1(module_name,element)
     if row < 0: return -1
     val rows = eval_method_with_cow_args(method,[val_copy_if_value_struct(receiver)],[],[],[],[])
-    if eval_had_error or val_get_kind(rows) != VAL_ARRAY: return -1
+    if eval_post_call_trap_active() or val_get_kind(rows) != VAL_ARRAY: return -1
     for i in 0..val_array_len(rows):
         if val_get_struct_decl(val_array_at(rows,i)) != row: return -1
     rows
@@ -842,7 +883,9 @@ pub fn eval_method_call(eid: i64) -> i64:
     # paren-less field form. User object methods retain ordinary dispatch.
     if (method_name == "to_be_nil" or method_name == "to_not_be_nil") and arg_eids.len() == 0:
         if bdd_nil_matcher_receiver(receiver_eid) >= 0:
-            return eval_bdd_nil_matcher(receiver_eid, method_name)
+            val nil_bdd_res = eval_bdd_nil_matcher(receiver_eid, method_name)
+            if eval_post_call_trap_active(): return -1
+            return nil_bdd_res
 
     # BDD negation link: `expect(x).not.to_equal(y)`. Without this the `.not`
     # is evaluated as a field of the expect() handle ("cannot access field on
@@ -850,7 +893,9 @@ pub fn eval_method_call(eid: i64) -> i64:
     if method_name.starts_with("to"):
         val negated_expect = peel_bdd_negation(receiver_eid)
         if negated_expect >= 0:
-            return eval_negated_bdd_matcher(negated_expect, method_name, arg_eids, arg_names)
+            val neg_bdd_res = eval_negated_bdd_matcher(negated_expect, method_name, arg_eids, arg_names)
+            if eval_post_call_trap_active(): return -1
+            return neg_bdd_res
 
     # Static class-method call: Type.method(args). The parser builds a
     # METHOD_CALL for this shape (parse_postfix_on), so the receiver is the
@@ -875,13 +920,17 @@ pub fn eval_method_call(eid: i64) -> i64:
             val member_decl = func_resolve_module_member_for_caller(
                 eval_caller_file(), type_name, method_name)
             if member_decl >= 0:
-                return eval_function_call(member_decl, arg_eids, arg_names)
+                val ns_fn_res = eval_function_call(member_decl, arg_eids, arg_names)
+                if eval_post_call_trap_active(): return -1
+                return ns_fn_res
             var member_struct = struct_resolve_module_member_for_caller(
                 eval_caller_file(), type_name, method_name)
             if member_struct < 0:
                 member_struct = struct_table_lookup(method_name)
             if member_struct >= 0:
-                return eval_struct_constructor(struct_decl_name_for(member_struct, method_name), member_struct, arg_eids, arg_names)
+                val ns_ctor_res = eval_struct_constructor(struct_decl_name_for(member_struct, method_name), member_struct, arg_eids, arg_names)
+                if eval_post_call_trap_active(): return -1
+                return ns_ctor_res
             eval_set_error("undefined namespace member: " + type_name + "." + method_name)
             return -1
         val enum_variants = enum_table_lookup(type_name)
@@ -893,7 +942,9 @@ pub fn eval_method_call(eid: i64) -> i64:
                     is_variant = true
                     break
             if is_variant:
-                return eval_enum_variant_call(type_name, method_name, arg_eids)
+                val ev_res = eval_enum_variant_call(type_name, method_name, arg_eids)
+                if eval_post_call_trap_active(): return -1
+                return ev_res
         if receiver_struct_decl >= 0:
             val static_decl = struct_member_decl(receiver_struct_decl, struct_decl_name_for(receiver_struct_decl, type_name), method_name)
             if static_decl >= 0:
@@ -905,10 +956,13 @@ pub fn eval_method_call(eid: i64) -> i64:
                     val row = ordered_concrete_row_v1(eval_caller_file(),applied[0])
                     val floor = val_count()
                     val value = eval_function_call(static_decl,arg_eids,arg_names)
-                    if not eval_had_error and row >= 0 and value >= floor and val_get_struct_decl(value) == receiver_struct_decl:
+                    if eval_post_call_trap_active(): return -1
+                    if row >= 0 and value >= floor and val_get_struct_decl(value) == receiver_struct_decl:
                         val_record_ordered_construction_v1(value,row)
                     return value
-                return eval_function_call(static_decl, arg_eids, arg_names)
+                val st_res = eval_function_call(static_decl, arg_eids, arg_names)
+                if eval_post_call_trap_active(): return -1
+                return st_res
 
     # Namespace-qualified static call: `ns.Type.method(args)`, where `ns` is a
     # module namespace bound in the caller, names the class that module owns.
@@ -925,10 +979,12 @@ pub fn eval_method_call(eid: i64) -> i64:
                 if ns_struct >= 0:
                     val ns_static = struct_member_decl(ns_struct, struct_decl_name_for(ns_struct, ns_member), method_name)
                     if ns_static >= 0:
-                        return eval_function_call(ns_static, arg_eids, arg_names)
+                        val ns_st_res = eval_function_call(ns_static, arg_eids, arg_names)
+                        if eval_post_call_trap_active(): return -1
+                        return ns_st_res
 
     val receiver_place = eval_prepare_value_place(receiver_eid)
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
     val receiver = receiver_place.value
 
     # Built-in methods on types
@@ -936,8 +992,9 @@ pub fn eval_method_call(eid: i64) -> i64:
     if method_name == ":collection:column" or method_name == ":collection:filter" or method_name == ":collection:project":
         if kind != VAL_ARRAY:
             val rows = if kind == VAL_STRUCT: eval_ordered_query_snapshot_v1(receiver) else: -1
+            if eval_post_call_trap_active(): return -1
             if rows < 0:
-                if not eval_had_error: eval_set_error("collection query bracket requires an array of records")
+                if not eval_post_call_trap_active(): eval_set_error("collection query bracket requires an array of records")
                 return -1
             if method_name == ":collection:project": return eval_named_collection_projection(rows,arg_eids)
             return eval_array_method(rows,method_name,arg_eids)
@@ -1006,21 +1063,29 @@ pub fn eval_method_call(eid: i64) -> i64:
             var matcher_values: [i64] = [matcher_receiver]
             for matcher_arg_eid in arg_eids:
                 val matcher_arg = eval_expr(matcher_arg_eid)
-                if eval_had_error: return -1
+                if eval_post_call_trap_active(): return -1
                 matcher_values.push(matcher_arg)
-            return eval_method_with_args(matcher_decl, matcher_values, arg_eids, arg_names)
+            val m_res = eval_method_with_args(matcher_decl, matcher_values, arg_eids, arg_names)
+            if eval_post_call_trap_active(): return -1
+            return m_res
 
     # Array methods
     if kind == VAL_ARRAY:
-        return eval_array_method_at_place(receiver, method_name, arg_eids, receiver_place)
+        val arr_res = eval_array_method_at_place(receiver, method_name, arg_eids, receiver_place)
+        if eval_post_call_trap_active(): return -1
+        return arr_res
 
     # Text methods
     if kind == VAL_TEXT:
-        return eval_text_method(receiver, method_name, arg_eids)
+        val txt_res = eval_text_method(receiver, method_name, arg_eids)
+        if eval_post_call_trap_active(): return -1
+        return txt_res
 
     # Int methods
     if kind == VAL_INT:
-        return eval_int_method(receiver, method_name, arg_eids)
+        val int_res = eval_int_method(receiver, method_name, arg_eids)
+        if eval_post_call_trap_active(): return -1
+        return int_res
 
     # Dictionary built-ins use the established dynamic-field struct.
     if kind == VAL_STRUCT and val_get_struct_name(receiver) == "__dict":
@@ -1036,28 +1101,30 @@ pub fn eval_method_call(eid: i64) -> i64:
         if method_name == "contains" or method_name == "contains_key":
             if arg_eids.len() == 0: return val_make_bool(false)
             val key = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             return val_make_bool(val_struct_find_field_idx(receiver, val_to_text(key)) >= 0)
         if method_name == "get":
             if arg_eids.len() == 0: return val_make_nil()
             val key = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             val field_value = val_struct_get_field(receiver, val_to_text(key))
             if field_value >= 0: return field_value
             return val_make_nil()
         if method_name == "get_or":
             if arg_eids.len() < 2: return val_make_nil()
             val key = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             val field_value = val_struct_get_field(receiver, val_to_text(key))
             if field_value >= 0: return field_value
-            return eval_expr(arg_eids[1])
+            val gor_res = eval_expr(arg_eids[1])
+            if eval_post_call_trap_active(): return -1
+            return gor_res
         if method_name == "set" or method_name == "insert":
             if arg_eids.len() < 2: return receiver
             val key = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             val new_value = eval_expr(arg_eids[1])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             val_struct_upsert_field(receiver, val_to_text(key), val_copy_if_value_struct(new_value))
             return receiver
 
@@ -1070,20 +1137,24 @@ pub fn eval_method_call(eid: i64) -> i64:
             val mutable_receiver = decl_get_is_async(decl_id) == 2
             val captured_receiver = if mutable_receiver: receiver else: val_copy_if_value_struct(receiver)
             val arguments = eval_prepare_call_arguments(decl_id, arg_eids, arg_names, 1)
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             val actual_receiver = if mutable_receiver: receiver_place.mutable_value() else: captured_receiver
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             var arg_values: [i64] = [actual_receiver]
             for argument in arguments.values: arg_values.push(argument)
-            return eval_method_with_cow_args(decl_id, arg_values, arg_eids, arg_names,
+            val sm_res = eval_method_with_cow_args(decl_id, arg_values, arg_eids, arg_names,
                 [arguments], [receiver_place])
+            if eval_post_call_trap_active(): return -1
+            return sm_res
 
         # Callable field fallback — if method_name is a fn-typed field, call it
         val field_val = val_struct_get_field(receiver, method_name)
         if field_val >= 0:
             if val_is_function(field_val):
                 val fn_decl = val_get_func_decl(field_val)
-                return eval_function_call(fn_decl, arg_eids, expr_get_arg_names(eid))
+                val cf_res = eval_function_call(fn_decl, arg_eids, expr_get_arg_names(eid))
+                if eval_post_call_trap_active(): return -1
+                return cf_res
 
     eval_set_error("no method '" + method_name + "' on " + val_kind_name(kind))
     return -1
@@ -1093,7 +1164,12 @@ fn eval_method_with_args(decl_id: i64, arg_values: [i64], arg_eids: [i64], arg_n
 
 fn eval_method_with_cow_args(decl_id: i64, arg_values: [i64], arg_eids: [i64], arg_names: [text],
         argument_contexts: [InterpreterCallArguments], receiver_places: [InterpreterValuePlace]) -> i64:
+    if eval_post_call_trap_active(): return -1
+    if not interp_charge_fuel_step(): return -1
     val d_node = decl_get(decl_id)
+    if eval_call_depth >= EVAL_MAX_CALL_DEPTH:
+        interp_set_depth_overflow("runtime error: maximum call depth exceeded in '" + d_node.name + "'")
+        return -1
     val param_names = d_node.param_names
     val body_stmts = d_node.body_stmts
     val parameter_mutability = decl_get_param_muts(decl_id)
@@ -1171,6 +1247,7 @@ fn eval_method_with_cow_args(decl_id: i64, arg_values: [i64], arg_eids: [i64], a
     val local_count = resolve_cached_local_count(decl_id)
     val prev_decl_id = eval_current_decl_id
     eval_current_decl_id = decl_id
+    eval_call_depth = eval_call_depth + 1
     if local_count > 0:
         env_push_frame(local_count)
     env_push_scope()
@@ -1193,7 +1270,7 @@ fn eval_method_with_cow_args(decl_id: i64, arg_values: [i64], arg_eids: [i64], a
 
     var last_val = val_make_nil()
     for sid in body_stmts:
-        if eval_had_error: break
+        if eval_post_call_trap_active(): break
         if eval_returning: break
         last_val = eval_stmt(sid)
 
@@ -1212,35 +1289,44 @@ fn eval_method_with_cow_args(decl_id: i64, arg_values: [i64], arg_eids: [i64], a
     # so a class return still hands back the same box (cases A/C/D/E stay REF).
     last_val = val_copy_if_value_struct(last_val)
 
-    var arg_i: i64 = 0
-    while arg_i < bound_eids.len():
-        val param_i = arg_i + 1
-        if argument_contexts.len() == 0 and param_i < param_names.len() and param_i < parameter_mutability.len() and parameter_mutability[param_i] == 1:
-            val arg_eid = bound_eids[arg_i]
-            if arg_eid >= 0 and expr_get_tag(arg_eid) == EXPR_IDENT:
-                val current_val = env_lookup(param_names[param_i])
-                val current_kind = val_get_kind(current_val)
-                if current_kind == VAL_ARRAY or current_kind == VAL_STRUCT:
-                    write_back_names.push(expr_get(arg_eid).s_val)
-                    write_back_values.push(current_val)
-        arg_i = arg_i + 1
-
-    if argument_contexts.len() > 0: argument_contexts[0].capture_mutations(param_names)
+    val trapped = eval_post_call_trap_active()
     var replacement_self: i64 = -1
-    if receiver_places.len() > 0 and decl_get_is_async(decl_id) == 2 and param_names.len() > 0:
-        val current_self = env_lookup(param_names[0])
-        if bound_values.len() > 0 and current_self != bound_values[0]: replacement_self = current_self
+    if not trapped:
+        var arg_i: i64 = 0
+        while arg_i < bound_eids.len():
+            val param_i = arg_i + 1
+            if argument_contexts.len() == 0 and param_i < param_names.len() and param_i < parameter_mutability.len() and parameter_mutability[param_i] == 1:
+                val arg_eid = bound_eids[arg_i]
+                if arg_eid >= 0 and expr_get_tag(arg_eid) == EXPR_IDENT:
+                    val current_val = env_lookup(param_names[param_i])
+                    val current_kind = val_get_kind(current_val)
+                    if current_kind == VAL_ARRAY or current_kind == VAL_STRUCT:
+                        write_back_names.push(expr_get(arg_eid).s_val)
+                        write_back_values.push(current_val)
+            arg_i = arg_i + 1
+
+        if argument_contexts.len() > 0: argument_contexts[0].capture_mutations(param_names)
+        if receiver_places.len() > 0 and decl_get_is_async(decl_id) == 2 and param_names.len() > 0:
+            val current_self = env_lookup(param_names[0])
+            if bound_values.len() > 0 and current_self != bound_values[0]: replacement_self = current_self
 
     env_pop_scope()
     if local_count > 0:
         env_pop_frame()
+    eval_call_depth = eval_call_depth - 1
     eval_current_decl_id = prev_decl_id
 
+    if trapped:
+        return -1
+
     if argument_contexts.len() > 0: argument_contexts[0].apply_mutations()
+    if eval_post_call_trap_active(): return -1
     if replacement_self >= 0: receiver_places[0].store(replacement_self)
+    if eval_post_call_trap_active(): return -1
 
     var wb_i: i64 = 0
     while wb_i < write_back_names.len():
+        if eval_post_call_trap_active(): return -1
         val replacement = val_copy_if_value_struct(write_back_values[wb_i])
         env_assign(write_back_names[wb_i], replacement)
         if prev_decl_id >= 0 and env_has_frame():
@@ -1344,10 +1430,10 @@ fn eval_array_method_at_place(receiver: i64, method_name: text, arg_eids: [i64],
     if method_name == "push":
         if arg_eids.len() > 0:
             val new_elem = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             val snapshot = val_copy_if_value_struct(new_elem)
             val target = place.mutable_value()
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             val _ = val_array_push(target, snapshot)
             return target
         return receiver
@@ -1359,12 +1445,12 @@ fn eval_array_method_at_place(receiver: i64, method_name: text, arg_eids: [i64],
     if method_name == "set":
         if arg_eids.len() == 2:
             val index_value = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             val new_value = eval_expr(arg_eids[1])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             val snapshot = val_copy_if_value_struct(new_value)
             val target = place.mutable_value()
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             if val_is_int(index_value):
                 var index = val_get_int(index_value)
                 if index < 0:
@@ -1376,13 +1462,13 @@ fn eval_array_method_at_place(receiver: i64, method_name: text, arg_eids: [i64],
 
     if method_name == "clear":
         val target = place.mutable_value()
-        if eval_had_error: return -1
+        if eval_post_call_trap_active(): return -1
         val _ = val_array_clear(target)
         return target
 
     if method_name == "pop":
         val target = place.mutable_value()
-        if eval_had_error: return -1
+        if eval_post_call_trap_active(): return -1
         return val_array_pop(target)
 
     # Functional methods may invoke guest callbacks. Keep a descriptor snapshot
@@ -1392,6 +1478,7 @@ fn eval_array_method_at_place(receiver: i64, method_name: text, arg_eids: [i64],
     # This descriptor is an internal traversal lease, never a guest binding.
     # Release it before returning so a read followed by a write can stay unique.
     val_free(read_receiver)
+    if eval_post_call_trap_active(): return -1
     result
 
 fn eval_array_read_method(read_receiver: i64, method_name: text, arg_eids: [i64]) -> i64:
@@ -1402,7 +1489,7 @@ fn eval_array_read_method(read_receiver: i64, method_name: text, arg_eids: [i64]
     if method_name == "at" or method_name == "get":
         if arg_eids.len() > 0:
             val index = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             if val_is_int(index):
                 val value = val_array_at(read_receiver, val_get_int(index))
                 if value >= 0: return val_copy_if_value_struct(value)
@@ -1413,7 +1500,7 @@ fn eval_array_read_method(read_receiver: i64, method_name: text, arg_eids: [i64]
         var separator = ""
         if arg_eids.len() > 0:
             val separator_value = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             separator = val_to_text(separator_value)
         var parts: [text] = []
         for join_value in elements:
@@ -1423,7 +1510,7 @@ fn eval_array_read_method(read_receiver: i64, method_name: text, arg_eids: [i64]
     if method_name == "contains":
         if arg_eids.len() > 0:
             val target = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             for e in elements:
                 if val_equals(e, target): return val_make_bool(true)
             return val_make_bool(false)
@@ -1437,7 +1524,7 @@ fn eval_array_read_method(read_receiver: i64, method_name: text, arg_eids: [i64]
     if method_name == "index_of":
         if arg_eids.len() > 0:
             val idx_target = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             var idx_i = 0
             while idx_i < elements.len():
                 if val_equals(elements[idx_i], idx_target): return val_make_int(idx_i)
@@ -1448,13 +1535,13 @@ fn eval_array_read_method(read_receiver: i64, method_name: text, arg_eids: [i64]
     if method_name == "map" or method_name == ":collection:column":
         if arg_eids.len() > 0:
             val fn_vid = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             if val_is_function(fn_vid):
                 val fn_decl = val_get_func_decl(fn_vid)
                 var map_result: [i64] = []
                 for item in elements:
                     val mapped = eval_method_with_args(fn_decl, [item], [], [])
-                    if eval_had_error: return -1
+                    if eval_post_call_trap_active(): return -1
                     map_result.push(mapped)
                 return val_make_array(map_result)
         return val_make_array_snapshot(elements)
@@ -1462,13 +1549,13 @@ fn eval_array_read_method(read_receiver: i64, method_name: text, arg_eids: [i64]
     if method_name == "filter" or method_name == ":collection:filter":
         if arg_eids.len() > 0:
             val fn_vid = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             if val_is_function(fn_vid):
                 val fn_decl = val_get_func_decl(fn_vid)
                 var filter_result: [i64] = []
                 for item in elements:
                     val keep = eval_method_with_args(fn_decl, [item], [], [])
-                    if eval_had_error: return -1
+                    if eval_post_call_trap_active(): return -1
                     if method_name == ":collection:filter" and val_get_kind(keep) != VAL_BOOL:
                         eval_set_error("collection query filter requires a Boolean predicate")
                         return -1
@@ -1480,13 +1567,13 @@ fn eval_array_read_method(read_receiver: i64, method_name: text, arg_eids: [i64]
     if method_name == "flat_map" or method_name == "flatmap":
         if arg_eids.len() > 0:
             val fn_vid = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             if val_is_function(fn_vid):
                 val fn_decl = val_get_func_decl(fn_vid)
                 var flat_result: [i64] = []
                 for item in elements:
                     val sub = eval_method_with_args(fn_decl, [item], [], [])
-                    if eval_had_error: return -1
+                    if eval_post_call_trap_active(): return -1
                     if val_is_array(sub):
                         val sub_elems = val_get_array(sub)
                         for se in sub_elems:
@@ -1502,15 +1589,15 @@ fn eval_array_read_method(read_receiver: i64, method_name: text, arg_eids: [i64]
         # receives [acc, item].
         if arg_eids.len() >= 2:
             val init_val = val_copy_if_value_struct(eval_expr(arg_eids[0]))
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             val reduce_fn_vid = eval_expr(arg_eids[1])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             if val_is_function(reduce_fn_vid):
                 val reduce_decl = val_get_func_decl(reduce_fn_vid)
                 var acc = init_val
                 for item in elements:
                     acc = eval_method_with_args(reduce_decl, [acc, item], [], [])
-                    if eval_had_error: return -1
+                    if eval_post_call_trap_active(): return -1
                 return acc
         eval_set_error("'" + method_name + "' expects (initial, fn(acc, item))")
         return -1
@@ -1518,12 +1605,12 @@ fn eval_array_read_method(read_receiver: i64, method_name: text, arg_eids: [i64]
     if method_name == "any":
         if arg_eids.len() > 0:
             val fn_vid = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             if val_is_function(fn_vid):
                 val fn_decl = val_get_func_decl(fn_vid)
                 for item in elements:
                     val ok = eval_method_with_args(fn_decl, [item], [], [])
-                    if eval_had_error: return -1
+                    if eval_post_call_trap_active(): return -1
                     if val_is_truthy(ok): return val_make_bool(true)
                 return val_make_bool(false)
         return val_make_bool(elements.len() > 0)
@@ -1531,12 +1618,12 @@ fn eval_array_read_method(read_receiver: i64, method_name: text, arg_eids: [i64]
     if method_name == "all":
         if arg_eids.len() > 0:
             val fn_vid = eval_expr(arg_eids[0])
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             if val_is_function(fn_vid):
                 val fn_decl = val_get_func_decl(fn_vid)
                 for item in elements:
                     val ok = eval_method_with_args(fn_decl, [item], [], [])
-                    if eval_had_error: return -1
+                    if eval_post_call_trap_active(): return -1
                     if not val_is_truthy(ok): return val_make_bool(false)
                 return val_make_bool(true)
         return val_make_bool(true)
@@ -1603,7 +1690,9 @@ fn eval_forward_struct_field_read(base_val: i64, field_name: text) -> i64:
         return -2
     val mutable_recv = decl_get_is_async(decl_id) == 2
     val recv = if mutable_recv: base_val else: val_copy_if_value_struct(base_val)
-    eval_method_with_cow_args(decl_id, [recv], [], [], [], [])
+    val fwd_r = eval_method_with_cow_args(decl_id, [recv], [], [], [], [])
+    if eval_post_call_trap_active(): return -1
+    fwd_r
 
 fn eval_forward_struct_field_read_at_place(base_place: InterpreterValuePlace, base_val: i64, field_name: text) -> i64:
     if field_name == "" or field_name.starts_with("_"):
@@ -1617,7 +1706,9 @@ fn eval_forward_struct_field_read_at_place(base_place: InterpreterValuePlace, ba
         return -2
     val mutable_recv = decl_get_is_async(decl_id) == 2
     val recv = if mutable_recv: base_val else: val_copy_if_value_struct(base_val)
-    eval_method_with_cow_args(decl_id, [recv], [], [], [], [base_place])
+    val fwd_rp = eval_method_with_cow_args(decl_id, [recv], [], [], [], [base_place])
+    if eval_post_call_trap_active(): return -1
+    fwd_rp
 
 fn eval_forward_struct_field_write(base_place: InterpreterValuePlace, base_val: i64, field_name: text, store_val: i64) -> i64:
     if field_name == "" or field_name.starts_with("_"):
@@ -1629,7 +1720,7 @@ fn eval_forward_struct_field_write(base_place: InterpreterValuePlace, base_val: 
     val recv = if mutable_recv: base_val else: val_copy_if_value_struct(base_val)
     val arg = val_copy_for_parameter(store_val)
     val _res = eval_method_with_cow_args(decl_id, [recv, arg], [], [], [], [base_place])
-    if eval_had_error:
+    if eval_post_call_trap_active():
         return -1
     store_val
 

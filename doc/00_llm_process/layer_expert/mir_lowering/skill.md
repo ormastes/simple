@@ -1281,7 +1281,7 @@ Tests: `struct_literal_inline_field_in_place.rs`,
     edge it is a fatal `internal: object release proof failed` error.
   - A factory body is checked at each `return` and at the tail: the result
     local must be in `literal_object_dest_locals`. Otherwise it is a fatal
-    `internal: fresh object factory result is not a literal instance` error.
+    `internal: fresh object factory result is not a fresh instance` error.
   - A caller binding of a factory result is released only when it holds the
     result of the plain direct call of that factory.
 - `break` and `continue` release every frame whose recorded
@@ -1294,11 +1294,11 @@ Tests: `struct_literal_inline_field_in_place.rs`,
   release follows the deferred body. The exec spec runs this shape.
 - Trap: closures do not run on this lane yet (`rt_closure_get_capture` is
   unbound in the provider table), so closure negatives are MIR-shape only.
-- Trap: ineligible definitions poison by bare name. A method named `take`
-  drops a free function `take` from both summaries (fail-safe: it leaks).
-- Not ported: method receivers and method arguments, transitive lends,
-  forwarding and conditional factories, unbound temporaries (Fix 4), heap
-  field values (Fix 5, 6), and the array release S1 to S3.
+- Trap: an ineligible FREE definition poisons its bare name. Methods no
+  longer do (slice 3).
+- Not ported here: unbound temporaries (Fix 4), heap field values (Fix 5,
+  6), and the array release S1 to S3. Slice 3 below adds method lends,
+  transitive lends and forwarding factories.
 - Specs: `test/01_unit/compiler/50.mir/object_lend_factory_release_spec.spl`
   and `test/01_unit/compiler/backend/k1_jit_object_lend_factory_release_exec_spec.spl`.
   `OBJ_RELEASE_CONTROL=1` on the exec spec doubles the frees of `main`;
@@ -1311,3 +1311,62 @@ Tests: `struct_literal_inline_field_in_place.rs`,
   (`call_link != ""`), and the lend scan stands down for it. The exec spec
   runs the three shapes with both opt-ins on. The per-function slice state is
   saved and restored around a nested `lower_function`, like the frames.
+
+## 2026-12-03 — pure-Simple twin, slice 3: method lends, transitive lends, forwarding factories (todo 611)
+
+- Same opt-in and frames. Code is in `returned_struct_free_v1.spl`
+  (`compute_object_borrow_summaries_v1` and the `*_method_*` helpers).
+- `object_borrow_params` now also holds instance methods, keyed by link name
+  (`app.main.Pt.sum`). Entry 0 is `self`. A `me` method's `self` is admitted
+  for classes only.
+- A method lend is `p.m(..)` or `q.m(.., p, ..)` whose HIR resolution is
+  `InstanceMethod(type_id, method_id)`. The receiver also needs
+  `type_id == the local's symbol`. Any other resolution (`Unresolved`,
+  trait, UFCS, static) is not a lend.
+- Transitive rule: a parameter is borrowed when its bare mentions are all
+  lends to borrowed parameters. It is a greatest fixpoint (start optimistic,
+  drop until stable), so direct and mutual recursion are admitted.
+- Forwarding factories: a result may be the direct call of a function already
+  in `fresh_object_returns`, or a local bound once to a literal or to such a
+  call. The local may be lent before it is returned. It is a least fixpoint,
+  so a self-recursive factory is not a factory.
+- Lowering re-checks:
+  - The `InstanceMethod` arm of `lower_method_call_by_resolution_v1` records
+    the call it emitted (`note_plain_method_call_v1`: callee name, operand
+    count, receiver symbol). The `MethodCall` dispatch in `expr_dispatch.spl`
+    then confirms or revokes (`confirm_object_method_lends_v1`).
+    `lower_method_call` has many early exits; none of them records, so they
+    all revoke.
+  - `object_borrow_proof_lends` lists, per link, the parameters and factory
+    result locals whose summary entry relies on lends in that body.
+    `reset_object_release_function_state_v1` loads them as
+    `object_borrow_proof_syms`. A lend of one of these that does not lower as
+    the plain call is a fatal `internal: object borrow proof failed` error at
+    that call, because callers already rely on the summary. They are checked
+    one by one, not counted.
+  - `confirm_fresh_object_result_v1` also accepts the result of the plain
+    direct call of a factory of the same symbol, and a local bound to one.
+- Trap: `lower_block` does not lower the statements after a `return`,
+  `break` or `continue`. A lend there is counted by the HIR scan and never
+  confirmed. `object_proof_suffix_skipped` records the skip, and the count
+  check of a released local then accepts fewer confirmations in that whole
+  function (a relaxation of the slice-2 check). By reading, slice 2 reports
+  `val p = Pt(..); return take(p); take(p)` as a failed proof; that was not
+  run. The spec pins the new behaviour (`k_dead_local`).
+- Guard: a method body with a direct call of a method symbol (no receiver)
+  is never summarized (`rsf_body_calls_symbol_in_v1`), since `self` could be
+  handed on with no mention. Whether the frontend can produce that call was
+  not established: in the spec `stash()` inside a method emitted no call.
+- Trap: a method named like a builtin may not be `InstanceMethod` in HIR. In
+  the spec one of `len`, `is_empty`, `get`, `contains`, `push`, `first`,
+  `slice`, `map`, `unwrap` is kept for that reason. It only leaks.
+- Trap: a method and a free function of one name have different link names
+  (`app.main.Pt.sum`, `app.main.sum`). Two methods with one link name
+  (overloads) drop each other.
+- Not ported: conditional factories (`if c: A(..) else: A(..)` as the
+  result), static and method factories, unbound temporaries (Fix 4), heap
+  field values (Fix 5, 6), the array release S1 to S3.
+- Specs: `test/01_unit/compiler/50.mir/object_method_lend_release_spec.spl`
+  and `test/01_unit/compiler/backend/k1_jit_object_method_lend_release_exec_spec.spl`.
+  Five slice-2 pins moved on purpose (`k_method`, `k_me`, `k_forward`,
+  `k_receiver`, `k_me_receiver`: 0 to 1).

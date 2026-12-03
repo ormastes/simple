@@ -210,14 +210,17 @@ fn _ustar_read_path_field(data: [u8], start: i64, width: i64) -> Result<text, te
 
 # Shared strict regular-file header parser. It validates no payload or filesystem
 # policy; callers check duplicate names and budgets in their own stream scope.
-fn _ustar_decode_header_at(data: [u8], start: i64) -> Result<UstarEntryHeader, text>:
+fn _ustar_decode_header_at(data: [u8], start: i64, local_pax: bool = false) -> Result<UstarEntryHeader, text>:
     if start < 0 or data.len() < 512 or start > data.len() - 512:
         return Err("Truncated USTAR header")
     val magic = _ustar_read_path_field(data, start + 257, 6)?
     if magic != "ustar" or data[start + 263] != 48u8 or data[start + 264] != 48u8:
         return Err("Unsupported USTAR header")
     val kind = data[start + 156]
-    if kind != 0u8 and kind != 48u8:
+    if local_pax:
+        if kind != 120u8:
+            return Err("Expected local PAX header")
+    elif kind != 0u8 and kind != 48u8:
         return Err("Unsupported USTAR entry type")
     val expected_checksum = _ustar_read_octal(data, start + 148, 8)?
     var checksum = 0
@@ -246,6 +249,13 @@ pub fn ustar_decode_header(header: [u8]) -> Result<UstarEntryHeader, text>:
     if header.len() != 512:
         return Err("USTAR header must contain exactly 512 bytes")
     _ustar_decode_header_at(header, 0)
+
+# Validate a local metadata envelope without altering the regular-file decoder.
+# The caller owns the metadata budget and immediate next-member association.
+pub fn ustar_decode_local_pax_header(header: [u8]) -> Result<UstarEntryHeader, text>:
+    if header.len() != 512:
+        return Err("PAX header must contain exactly 512 bytes")
+    _ustar_decode_header_at(header, 0, true)
 
 # Read a bounded in-memory archive and return only validated regular files.
 # Callers must apply host pathname/collision rules before any filesystem write.
