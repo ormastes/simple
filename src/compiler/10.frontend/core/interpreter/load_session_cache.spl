@@ -40,13 +40,23 @@ fn interpreter_load_config_source_only() -> InterpreterLoadConfig:
 # Load Session Cache
 # ============================================================================
 
-# Module-level cache storage (flat dicts, text-keyed)
+# Module-level cache storage (flat dicts, text-keyed, epoch tombstoned)
 var _lsc_target_kinds: {text: text} = {}
 var _lsc_target_paths: {text: text} = {}
+var _lsc_target_epochs: {text: i64} = {}
+var _lsc_target_modules: {text: text} = {}
+var _lsc_module_epoch: {text: i64} = {}
+var _lsc_module_paths: Dict<text, [text]> = {}
+var _lsc_mod_path_epoch: {text: i64} = {}
+var _lsc_module_target_count: {text: i64} = {}
 var _lsc_freshness: {text: bool} = {}
+var _lsc_freshness_epoch: {text: i64} = {}
+var _lsc_freshness_entry_epoch: {text: i64} = {}
 var _lsc_compiled: {text: bool} = {}
 var _lsc_template_meta: {text: bool} = {}
 var _lsc_regen_failures: {text: text} = {}
+var _lsc_regen_failure_active: {text: bool} = {}
+var _lsc_dead_entries: i64 = 0
 var _lsc_target_hits: i64 = 0
 var _lsc_target_misses: i64 = 0
 var _lsc_freshness_hits: i64 = 0
@@ -55,10 +65,20 @@ var _lsc_freshness_misses: i64 = 0
 fn lsc_init():
     _lsc_target_kinds = {}
     _lsc_target_paths = {}
+    _lsc_target_epochs = {}
+    _lsc_target_modules = {}
+    _lsc_module_epoch = {}
+    _lsc_module_paths = {}
+    _lsc_mod_path_epoch = {}
+    _lsc_module_target_count = {}
     _lsc_freshness = {}
+    _lsc_freshness_epoch = {}
+    _lsc_freshness_entry_epoch = {}
     _lsc_compiled = {}
     _lsc_template_meta = {}
     _lsc_regen_failures = {}
+    _lsc_regen_failure_active = {}
+    _lsc_dead_entries = 0
     _lsc_target_hits = 0
     _lsc_target_misses = 0
     _lsc_freshness_hits = 0
@@ -69,25 +89,49 @@ fn lsc_init():
 # ============================================================================
 
 fn _lsc_target_key(module_name: text, current_file: text) -> text:
-    module_name + "|" + current_file
+    module_name.byte_len().to_text() + ":" + module_name + "|" + current_file
 
 fn lsc_cache_target(module_name: text, current_file: text, kind: text, path: text):
     val key = _lsc_target_key(module_name, current_file)
+    val mod_epoch = _lsc_module_epoch[module_name] ?? 0
+    val prev_epoch = _lsc_target_epochs[key] ?? -1
+    if prev_epoch != mod_epoch:
+        _lsc_module_target_count[module_name] = (_lsc_module_target_count[module_name] ?? 0) + 1
     _lsc_target_kinds[key] = kind
     _lsc_target_paths[key] = path
+    _lsc_target_epochs[key] = mod_epoch
+    _lsc_target_modules[key] = module_name
+    if path != "":
+        val mp_key = module_name.byte_len().to_text() + ":" + module_name + "|" + path
+        if (_lsc_mod_path_epoch[mp_key] ?? -1) != mod_epoch:
+            _lsc_mod_path_epoch[mp_key] = mod_epoch
+            var plist = if _lsc_module_paths.has(module_name): _lsc_module_paths[module_name] else: []
+            plist.push(path)
+            _lsc_module_paths[module_name] = plist
+
+fn _lsc_target_is_live(key: text, module_name: text) -> bool:
+    match _lsc_target_epochs.get(key):
+        case Some(entry_epoch):
+            entry_epoch == (_lsc_module_epoch[module_name] ?? 0)
+        case None:
+            false
 
 fn lsc_get_cached_target_kind(module_name: text, current_file: text) -> text:
     val key = _lsc_target_key(module_name, current_file)
-    match _lsc_target_kinds.get(key):
-        case Some(kind):
-            _lsc_target_hits = _lsc_target_hits + 1
-            kind
-        case None:
-            _lsc_target_misses = _lsc_target_misses + 1
-            ""
+    if _lsc_target_is_live(key, module_name):
+        match _lsc_target_kinds.get(key):
+            case Some(kind):
+                _lsc_target_hits = _lsc_target_hits + 1
+                return kind
+            case None:
+                pass
+    _lsc_target_misses = _lsc_target_misses + 1
+    ""
 
 fn lsc_get_cached_target_path(module_name: text, current_file: text) -> text:
     val key = _lsc_target_key(module_name, current_file)
+    if not _lsc_target_is_live(key, module_name):
+        return ""
     match _lsc_target_paths.get(key):
         case Some(path): path
         case None: ""
@@ -98,16 +142,23 @@ fn lsc_get_cached_target_path(module_name: text, current_file: text) -> text:
 
 fn lsc_cache_freshness(source_path: text, is_fresh: bool):
     _lsc_freshness[source_path] = is_fresh
+    _lsc_freshness_entry_epoch[source_path] = _lsc_freshness_epoch[source_path] ?? 0
 
 fn lsc_get_cached_freshness(source_path: text) -> i64:
     # Returns 1 for fresh, 0 for stale, -1 for not cached
-    match _lsc_freshness.get(source_path):
-        case Some(is_fresh):
-            _lsc_freshness_hits = _lsc_freshness_hits + 1
-            if is_fresh: 1 else: 0
-        case None:
-            _lsc_freshness_misses = _lsc_freshness_misses + 1
-            return -1
+    val cur_epoch = _lsc_freshness_epoch[source_path] ?? 0
+    val entry_epoch = _lsc_freshness_entry_epoch[source_path] ?? -1
+    if entry_epoch == cur_epoch:
+        match _lsc_freshness.get(source_path):
+            case Some(is_fresh):
+                _lsc_freshness_hits = _lsc_freshness_hits + 1
+                if is_fresh: 1 else: 0
+            case None:
+                _lsc_freshness_misses = _lsc_freshness_misses + 1
+                return -1
+    else:
+        _lsc_freshness_misses = _lsc_freshness_misses + 1
+        return -1
 
 # ============================================================================
 # Compiled Module Tracking
@@ -139,11 +190,14 @@ fn lsc_has_template_metadata(module_id: text) -> bool:
 
 fn lsc_record_regen_failure(module_name: text, reason: text):
     _lsc_regen_failures[module_name] = reason
+    _lsc_regen_failure_active[module_name] = true
 
 fn lsc_has_regen_failure(module_name: text) -> bool:
-    _lsc_regen_failures.contains_key(module_name)
+    _lsc_regen_failure_active[module_name] ?? false
 
 fn lsc_get_regen_failure_reason(module_name: text) -> text:
+    if not (_lsc_regen_failure_active[module_name] ?? false):
+        return ""
     match _lsc_regen_failures.get(module_name):
         case Some(reason): reason
         case None: ""
@@ -152,69 +206,84 @@ fn lsc_get_regen_failure_reason(module_name: text) -> text:
 # Invalidation
 # ============================================================================
 
+fn _lsc_compact():
+    var kept_kinds: {text: text} = {}
+    var kept_paths: {text: text} = {}
+    var kept_epochs: {text: i64} = {}
+    var kept_mods: {text: text} = {}
+    for key in _lsc_target_kinds.keys():
+        val mod_name = _lsc_target_modules[key] ?? ""
+        if mod_name != "" and _lsc_target_is_live(key, mod_name):
+            kept_kinds[key] = _lsc_target_kinds[key]
+            kept_paths[key] = _lsc_target_paths[key] ?? ""
+            kept_epochs[key] = _lsc_target_epochs[key] ?? 0
+            kept_mods[key] = mod_name
+    _lsc_target_kinds = kept_kinds
+    _lsc_target_paths = kept_paths
+    _lsc_target_epochs = kept_epochs
+    _lsc_target_modules = kept_mods
+
+    var kept_fresh: {text: bool} = {}
+    var kept_fresh_ep: {text: i64} = {}
+    for src_path in _lsc_freshness.keys():
+        val cur_ep = _lsc_freshness_epoch[src_path] ?? 0
+        val ent_ep = _lsc_freshness_entry_epoch[src_path] ?? -1
+        if ent_ep == cur_ep:
+            kept_fresh[src_path] = _lsc_freshness[src_path]
+            kept_fresh_ep[src_path] = ent_ep
+    _lsc_freshness = kept_fresh
+    _lsc_freshness_entry_epoch = kept_fresh_ep
+
+    var kept_compiled: {text: bool} = {}
+    for k in _lsc_compiled.keys():
+        if _lsc_compiled[k]:
+            kept_compiled[k] = true
+    _lsc_compiled = kept_compiled
+
+    var kept_meta: {text: bool} = {}
+    for k in _lsc_template_meta.keys():
+        if _lsc_template_meta[k]:
+            kept_meta[k] = true
+    _lsc_template_meta = kept_meta
+
+    var kept_regen: {text: text} = {}
+    var kept_regen_active: {text: bool} = {}
+    for k in _lsc_regen_failure_active.keys():
+        if _lsc_regen_failure_active[k]:
+            kept_regen_active[k] = true
+            kept_regen[k] = _lsc_regen_failures[k] ?? ""
+    _lsc_regen_failures = kept_regen
+    _lsc_regen_failure_active = kept_regen_active
+    _lsc_dead_entries = 0
+
 fn lsc_invalidate_module(module_name: text):
     if module_name == "": return
-    # Remove target-cache entries for this module (key = module_name + "|" + current_file)
-    val prefix = module_name + "|"
-    if _lsc_target_kinds.len() > 0:
-        var kept_kinds: {text: text} = {}
-        for key in _lsc_target_kinds.keys():
-            if not key.starts_with(prefix):
-                kept_kinds[key] = _lsc_target_kinds[key]
-        _lsc_target_kinds = kept_kinds
-    var invalidated_paths: {text: bool} = {}
-    var invalidated_any = false
-    if _lsc_target_paths.len() > 0:
-        var kept_paths: {text: text} = {}
-        for key in _lsc_target_paths.keys():
-            if key.starts_with(prefix):
-                invalidated_paths[_lsc_target_paths[key]] = true
-                invalidated_any = true
-            else:
-                kept_paths[key] = _lsc_target_paths[key]
-        _lsc_target_paths = kept_paths
-    # Remove freshness entries for the module's resolved source path(s)
-    # (single reassignment after the loop — module-var reassignment inside a
-    # for-loop body is rejected by the interpreter)
-    if invalidated_any:
-        var kept_fresh: {text: bool} = {}
-        for key in _lsc_freshness.keys():
-            if not invalidated_paths.contains_key(key):
-                kept_fresh[key] = _lsc_freshness[key]
-        _lsc_freshness = kept_fresh
-    # Remove from compiled modules
-    if _lsc_compiled.contains_key(module_name):
-        # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
-        # natively (rt_dict_remove); assigning it back destroys the map on the
-        # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
-        # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
-        var _kept_lsc_compiled: {text: bool} = {}
-        for _k in _lsc_compiled.keys():
-            if _k != module_name:
-                _kept_lsc_compiled[_k] = _lsc_compiled[_k]
-        _lsc_compiled = _kept_lsc_compiled
-    # Remove from template metadata
-    if _lsc_template_meta.contains_key(module_name):
-        # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
-        # natively (rt_dict_remove); assigning it back destroys the map on the
-        # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
-        # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
-        var _kept_lsc_template_meta: {text: bool} = {}
-        for _k in _lsc_template_meta.keys():
-            if _k != module_name:
-                _kept_lsc_template_meta[_k] = _lsc_template_meta[_k]
-        _lsc_template_meta = _kept_lsc_template_meta
-    # Remove from regen failures
-    if _lsc_regen_failures.contains_key(module_name):
-        # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
-        # natively (rt_dict_remove); assigning it back destroys the map on the
-        # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
-        # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
-        var _kept_lsc_regen_failures: {text: text} = {}
-        for _k in _lsc_regen_failures.keys():
-            if _k != module_name:
-                _kept_lsc_regen_failures[_k] = _lsc_regen_failures[_k]
-        _lsc_regen_failures = _kept_lsc_regen_failures
+    val next_mod_epoch = (_lsc_module_epoch[module_name] ?? 0) + 1
+    _lsc_module_epoch[module_name] = next_mod_epoch
+    val prev_targets = _lsc_module_target_count[module_name] ?? 0
+    _lsc_dead_entries = _lsc_dead_entries + prev_targets
+    _lsc_module_target_count[module_name] = 0
+
+    if _lsc_module_paths.has(module_name):
+        for p in _lsc_module_paths[module_name]:
+            _lsc_freshness_epoch[p] = (_lsc_freshness_epoch[p] ?? 0) + 1
+            _lsc_dead_entries = _lsc_dead_entries + 1
+        val empty_paths: [text] = []
+        _lsc_module_paths[module_name] = empty_paths
+
+    if _lsc_compiled.has(module_name) and _lsc_compiled[module_name]:
+        _lsc_compiled[module_name] = false
+        _lsc_dead_entries = _lsc_dead_entries + 1
+    if _lsc_template_meta.has(module_name) and _lsc_template_meta[module_name]:
+        _lsc_template_meta[module_name] = false
+        _lsc_dead_entries = _lsc_dead_entries + 1
+    if _lsc_regen_failure_active.has(module_name) and _lsc_regen_failure_active[module_name]:
+        _lsc_regen_failure_active[module_name] = false
+        _lsc_dead_entries = _lsc_dead_entries + 1
+
+    val total = _lsc_target_kinds.len() + _lsc_freshness.len() + _lsc_compiled.len() + _lsc_template_meta.len() + _lsc_regen_failure_active.len()
+    if _lsc_dead_entries > 512 and _lsc_dead_entries * 2 >= total:
+        _lsc_compact()
 fn lsc_invalidate_all():
     lsc_init()
 
