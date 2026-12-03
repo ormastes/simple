@@ -89,6 +89,16 @@ pub(crate) struct StructReturnReleases {
     pub arg_temp_consumers: HashMap<usize, Vec<(usize, usize)>>,
     /// The argument expressions (by address) listed in `arg_temp_consumers`.
     pub arg_temp_sources: HashSet<usize>,
+    /// `release_locals` bound by their single `Let` to a struct literal of a
+    /// value-struct type (the block that `StructInit` allocated, which no one
+    /// else holds), with the inline inner literal blocks freed with it (empty
+    /// unless every mention other than a lend is a scalar field chain).
+    pub literal_locals: HashMap<usize, Vec<InnerFree>>,
+    /// Lends of a `literal_locals` member: `(Call expression address, local,
+    /// callee, position)` of a bare argument at a `lend_params` position.
+    /// Lowering must confirm each (`confirm_param_copy_lends`) before the
+    /// local is released.
+    pub literal_lends: Vec<(usize, usize, String, usize)>,
 }
 
 /// Functions whose every result is a fresh struct block of the recorded
@@ -696,13 +706,12 @@ pub(crate) fn compute_struct_return_releases(
     func: &HirFunction,
     fresh: &HashMap<String, TypeId>,
     wrapped: &HashMap<String, TypeId>,
-    inner: &HashMap<String, Vec<(usize, TypeId)>>,
+    inner: &HashMap<String, Vec<InnerFree>>,
     entry_copy_params: &HashMap<String, Vec<Option<TypeId>>>,
+    literal_value_struct: &dyn Fn(TypeId) -> bool,
+    lend_params: &HashMap<String, Vec<Option<TypeId>>>,
 ) -> StructReturnReleases {
     let mut plan = StructReturnReleases::default();
-    if fresh.is_empty() && wrapped.is_empty() {
-        return plan;
-    }
     let nparams = func.params.len();
     // A deferred body runs at function exit, after a list-end release, and a
     // transient-scope reclamation (`transient_scope_end`) batch-frees structs
@@ -765,12 +774,23 @@ pub(crate) fn compute_struct_return_releases(
                         continue;
                     };
                     let is_wrapped = fresh_call_name(v, wrapped).is_some();
-                    if (fresh_call_name(v, fresh).is_none() && !is_wrapped) || local.ty != v.ty {
+                    // A struct literal of exactly the slot's value-struct type:
+                    // the block its `StructInit` allocates has no other holder
+                    // (lowering confirms the stored register is that
+                    // `StructInit`'s, not an `@inject` constructor call).
+                    let literal_fields = match &v.kind {
+                        HirExprKind::StructInit { ty, fields } if *ty == v.ty && literal_value_struct(v.ty) => Some(fields),
+                        _ => None,
+                    };
+                    if (fresh_call_name(v, fresh).is_none() && !is_wrapped && literal_fields.is_none()) || local.ty != v.ty {
                         continue;
                     }
+                    let mut lends = Vec::new();
                     let ex = EscapeExempt {
                         exprs: if is_wrapped {
                             wrapped_read_exempt(&func.body, l)
+                        } else if literal_fields.is_some() {
+                            literal_lend_exempt(&func.body, l, v.ty, lend_params, &mut lends)
                         } else {
                             HashSet::new()
                         },
@@ -790,7 +810,20 @@ pub(crate) fn compute_struct_return_releases(
                         continue;
                     }
                     plan.release_locals.insert(l);
-                    if is_wrapped {
+                    if let Some(fields) = literal_fields {
+                        // A lend hands the block to a callee that copies it on
+                        // entry or only reads scalars through it; neither can
+                        // read an inner block out. Every other mention must be
+                        // a scalar field chain for the inner blocks to go too.
+                        let inner = if mentions_scalar_except(&func.body, l, &ex.exprs) {
+                            literal_inner_fields(fields, literal_value_struct)
+                        } else {
+                            Vec::new()
+                        };
+                        plan.literal_locals.insert(l, inner);
+                        plan.literal_lends
+                            .extend(lends.into_iter().map(|(call, callee, pos)| (call, l, callee, pos)));
+                    } else if is_wrapped {
                         plan.wrapped_locals.insert(l);
                         if let Some(name) = fresh_call_name(v, wrapped) {
                             if inner.contains_key(name) && wrapped_mentions_are_scalar_reads(&func.body, l) {
@@ -813,6 +846,90 @@ pub(crate) fn compute_struct_return_releases(
         }
     });
     plan
+}
+
+/// Bare mentions of the literal-bound local `l` (of type `ty`) that are
+/// arguments of a direct call at a `lend_params` position: the callee copies
+/// the parameter on entry and never keeps the incoming block
+/// ([`compute_entry_copy_params`]), or only reads scalars through it
+/// ([`compute_leaf_borrow_params`]). After the call the block is the
+/// caller's alone again. Each lend is recorded as `(Call address, callee,
+/// position)`; any other bare mention stays an escape.
+fn literal_lend_exempt(
+    body: &[HirStmt],
+    l: usize,
+    ty: TypeId,
+    lend_params: &HashMap<String, Vec<Option<TypeId>>>,
+    lends: &mut Vec<(usize, String, usize)>,
+) -> HashSet<*const HirExpr> {
+    let mut exempt = HashSet::new();
+    if lend_params.is_empty() {
+        return exempt;
+    }
+    visit_exprs(body, &mut |e| {
+        let HirExprKind::Call { func, args } = &e.kind else {
+            return;
+        };
+        let HirExprKind::Global(callee) = &func.kind else {
+            return;
+        };
+        let Some(flags) = lend_params.get(callee.as_str()).filter(|f| f.len() == args.len()) else {
+            return;
+        };
+        for (pos, a) in args.iter().enumerate() {
+            if matches!(a.kind, HirExprKind::Local(idx) if idx == l) && a.ty == ty && flags[pos] == Some(ty) {
+                exempt.insert(a as *const HirExpr);
+                lends.push((e as *const HirExpr as usize, callee.clone(), pos));
+            }
+        }
+    });
+    exempt
+}
+
+/// Parameters a callee only borrows: by-value, non-`mut` value-struct
+/// parameters whose site-J entry copy is elided (`leaf_borrow`, i.e. a
+/// read-only leaf with no `mut` sibling) in EVERY co-compiled definition,
+/// under the same definition gates as [`compute_entry_copy_params`]. Such a
+/// body mentions the parameter only as the root of a field-read chain whose
+/// result is not a value type, stores nothing through it and runs no user
+/// code, so it neither keeps the caller's block nor hands out an inner
+/// value-struct block of it.
+pub(crate) fn compute_leaf_borrow_params(
+    functions: &[HirFunction],
+    excluded: &dyn Fn(&str) -> bool,
+    value_struct: &dyn Fn(TypeId) -> bool,
+    leaf_borrow: &dyn Fn(&HirFunction, usize) -> bool,
+) -> HashMap<String, Vec<Option<TypeId>>> {
+    let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+    for func in functions {
+        by_name.entry(func.name.as_str()).or_default().push(func);
+    }
+    let mut out = HashMap::new();
+    for (name, defs) in &by_name {
+        if !borrow_summary_name_ok(name) || excluded(name) {
+            continue;
+        }
+        let nparams = defs[0].params.len();
+        if defs.iter().any(|d| {
+            d.params.len() != nparams || !borrow_summary_def_ok(d) || d.params.iter().any(|p| p.name == "self")
+        }) {
+            continue;
+        }
+        let flags: Vec<Option<TypeId>> = (0..nparams)
+            .map(|i| {
+                let ty = defs[0].params[i].ty;
+                (value_struct(ty)
+                    && defs
+                        .iter()
+                        .all(|d| d.params[i].ty == ty && !d.params[i].is_mutable() && leaf_borrow(d, i)))
+                .then_some(ty)
+            })
+            .collect();
+        if flags.iter().any(Option::is_some) {
+            out.insert((*name).to_string(), flags);
+        }
+    }
+    out
 }
 
 /// Builtins that only test which variant `args[0]` holds
@@ -884,21 +1001,67 @@ fn wrapped_read_exempt(body: &[HirStmt], l: usize) -> HashSet<*const HirExpr> {
     out
 }
 
+/// An inner value-struct field block freed with the block that holds it:
+/// word `index` of the owner, of type `ty`, and the blocks `nested` below it,
+/// freed first (`emit_guarded_struct_free_with_inner`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InnerFree {
+    pub index: usize,
+    pub ty: TypeId,
+    pub nested: Vec<InnerFree>,
+}
+
+/// The fields listed in both `a` and `b`, and below each the sub-fields
+/// listed in both.
+pub(crate) fn intersect_inner(a: &[InnerFree], b: &[InnerFree]) -> Vec<InnerFree> {
+    a.iter()
+        .filter_map(|x| {
+            b.iter().find(|y| y.index == x.index && y.ty == x.ty).map(|y| InnerFree {
+                index: x.index,
+                ty: x.ty,
+                nested: intersect_inner(&x.nested, &y.nested),
+            })
+        })
+        .collect()
+}
+
+/// Fields of a struct literal whose initializer is itself an inline struct
+/// literal of exactly the field's value-struct type, and below each the same
+/// for that literal's own fields. Such a block is built in place
+/// (`is_inline_struct_literal_block`) or, failing that, snapshotted by a deep
+/// site-F copy: either way only the enclosing block holds it.
+pub(crate) fn literal_inner_fields(fields: &[HirExpr], value_struct: &dyn Fn(TypeId) -> bool) -> Vec<InnerFree> {
+    fields
+        .iter()
+        .enumerate()
+        .filter_map(|(index, f)| match &f.kind {
+            HirExprKind::StructInit { ty, fields: sub } if *ty == f.ty && value_struct(f.ty) => Some(InnerFree {
+                index,
+                ty: f.ty,
+                nested: literal_inner_fields(sub, value_struct),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Inner value-struct fields of a `fresh` callee's result that only the
 /// result block holds: every result leaf of every definition is a struct
 /// literal written directly as the result (never a local, so nothing in the
 /// callee can have read the inner block out), and field `i` of each is itself
 /// an inline struct literal of a value-struct type (`value_struct`, the site-F
 /// copy gate: `lower_struct_init_expr` snapshots it into a block of its own,
-/// and the literal it copies has no other holder). One level only.
+/// and the literal it copies has no other holder). Every level of inline
+/// literal is listed ([`literal_inner_fields`]); a relay leaf lists the
+/// entry copy's deep-copied fields at every level.
 pub(crate) fn compute_fresh_inner_fields(
     functions: &[HirFunction],
     fresh: &HashMap<String, TypeId>,
     value_struct: &dyn Fn(TypeId) -> bool,
-    entry_copy_inner: &dyn Fn(TypeId) -> Vec<(usize, TypeId)>,
+    entry_copy_inner: &dyn Fn(TypeId) -> Vec<InnerFree>,
     wrapped: Option<&dyn Fn(TypeId) -> Option<WrappedStruct>>,
-) -> HashMap<String, Vec<(usize, TypeId)>> {
-    let mut out: HashMap<String, Vec<(usize, TypeId)>> = HashMap::new();
+) -> HashMap<String, Vec<InnerFree>> {
+    let mut out: HashMap<String, Vec<InnerFree>> = HashMap::new();
     let mut rejected: HashSet<String> = HashSet::new();
     for def in functions {
         let Some(&ret) = fresh.get(def.name.as_str()) else {
@@ -932,7 +1095,7 @@ pub(crate) fn compute_fresh_inner_fields(
             if leaves.is_empty() {
                 return None;
             }
-            let mut common: Option<Vec<(usize, TypeId)>> = None;
+            let mut common: Option<Vec<InnerFree>> = None;
             let leaf_ptrs: HashSet<*const HirExpr> = leaves.iter().map(|l| *l as *const HirExpr).collect();
             for leaf in leaves {
                 // Relay shape: the leaf is a by-value parameter. `fresh` already
@@ -950,7 +1113,7 @@ pub(crate) fn compute_fresh_inner_fields(
                         let here = entry_copy_inner(ret);
                         common = Some(match common {
                             None => here,
-                            Some(c) => c.into_iter().filter(|x| here.contains(x)).collect(),
+                            Some(c) => intersect_inner(&c, &here),
                         });
                         continue;
                     }
@@ -962,15 +1125,10 @@ pub(crate) fn compute_fresh_inner_fields(
                 if *ty != ret {
                     return None;
                 }
-                let here: Vec<(usize, TypeId)> = fields
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, f)| matches!(f.kind, HirExprKind::StructInit { ty, .. } if ty == f.ty) && value_struct(f.ty))
-                    .map(|(i, f)| (i, f.ty))
-                    .collect();
+                let here = literal_inner_fields(fields, value_struct);
                 common = Some(match common {
                     None => here,
-                    Some(c) => c.into_iter().filter(|x| here.contains(x)).collect(),
+                    Some(c) => intersect_inner(&c, &here),
                 });
             }
             common
@@ -979,7 +1137,7 @@ pub(crate) fn compute_fresh_inner_fields(
             Some(f) if !f.is_empty() => {
                 // Overloads under one name must all agree.
                 let entry = out.entry(def.name.clone()).or_insert_with(|| f.clone());
-                entry.retain(|x| f.contains(x));
+                *entry = intersect_inner(entry, &f);
                 if entry.is_empty() {
                     out.remove(&def.name);
                     rejected.insert(def.name.clone());

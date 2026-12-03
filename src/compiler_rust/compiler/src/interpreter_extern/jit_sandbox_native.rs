@@ -33,7 +33,7 @@ use crate::codegen::jit_sandbox::{
 };
 use crate::error::CompileError;
 use crate::hir::{self, TypeId};
-use crate::mir::{lower_to_mir, MirInst, MirModule};
+use crate::mir::{lower_to_mir_sandbox, MirInst, MirModule};
 use crate::runtime_bridge::{runtime_to_value_bounded, value_to_runtime};
 use crate::value::{Env, Value};
 use simple_runtime::RuntimeValue;
@@ -765,7 +765,7 @@ fn compile_pipeline(
             return Err(keep(format!("sandbox: type: {violation}")));
         }
     }
-    let mut mir = lower_to_mir(&hir_module).map_err(|e| keep(format!("mir: {e:?}")))?;
+    let mut mir = lower_to_mir_sandbox(&hir_module).map_err(|e| keep(format!("mir: {e:?}")))?;
     strip_pool_safepoints(&mut mir);
     if !allow_all_native {
         if let Some(violation) = mir_violation(&mir, sandbox) {

@@ -1016,6 +1016,60 @@ fn _unmanaged_face_load(ttf_path: text) -> FontFaceBytes:
     _browser_default_font_lock_release(store_lock)
     face
 
+# The same memo for MANAGED (registry-pinned) faces. A WM window title batch
+# switches from the bundled GUI face to a platform face and back on every
+# frame, and each switch back re-read the 1.7 MB asset, hashed it twice and
+# kept the copy: under the seed JIT the replaced copy is never freed, so the
+# hosted compositor grew by one face file per frame
+# (doc/08_tracking/bug/host_compositor_draw_ir_frame_residue_2026-12-03.md).
+# A hit hands out the holder of bytes `FontRasterizer.load_selected` read and
+# validated against the pinned digest in this process; the registry admission
+# (`selected_font_asset_candidate_for_path`) still runs on every load. Keyed
+# by path, the registry identity it names, and the two environment inputs
+# that choose and validate the file.
+var _managed_face_memo_keys: [text] = []
+var _managed_face_memo_faces: [FontFaceBytes] = []
+var _managed_face_memo_miss_count: i64 = 0
+
+fn _managed_face_memo_misses() -> i64:
+    _managed_face_memo_miss_count
+
+fn _managed_face_load(ttf_path: text) -> FontFaceBytes:
+    if selected_font_asset_candidate_for_path(ttf_path).is_none():
+        return FontFaceBytes(bytes: [])
+    val key = ttf_path + "|" + selected_font_asset_identity_for_path(ttf_path) + "|" + (env_get("SIMPLE_ASSET_ROOT") ?? "") + "|" + (env_get("SIMPLE_RUNTIME_MODE") ?? "")
+    val active_lock = _browser_default_font_lock_acquire()
+    var index: i64 = 0
+    while index < _managed_face_memo_keys.len():
+        if _managed_face_memo_keys[index] == key:
+            val face = _managed_face_memo_faces[index]
+            _browser_default_font_lock_release(active_lock)
+            return face
+        index = index + 1
+    _managed_face_memo_miss_count = _managed_face_memo_miss_count + 1
+    _browser_default_font_lock_release(active_lock)
+    val loaded = FontRasterizer.load_selected(ttf_path)
+    if loaded.loaded_generation <= 0:
+        return FontFaceBytes(bytes: [])
+    val face = FontFaceBytes(bytes: loaded.selected_blob)
+    val store_lock = _browser_default_font_lock_acquire()
+    var keys: [text] = []
+    var faces: [FontFaceBytes] = []
+    # Keep the newest MAX - 1 entries, then append this one.
+    var skip = _managed_face_memo_keys.len() - UNMANAGED_FACE_MEMO_MAX + 1
+    var at: i64 = 0
+    while at < _managed_face_memo_keys.len():
+        if skip > 0:
+            skip = skip - 1
+        else:
+            keys = keys.push(_managed_face_memo_keys[at])
+            faces = faces.push(_managed_face_memo_faces[at])
+        at = at + 1
+    _managed_face_memo_keys = keys.push(key)
+    _managed_face_memo_faces = faces.push(face)
+    _browser_default_font_lock_release(store_lock)
+    face
+
 fn _registered_selected_font_bytes(path: text) -> ([u8], bool):
     val active_lock = _browser_default_font_lock_acquire()
     var index: i64 = 0
@@ -1055,10 +1109,13 @@ pub fn font_renderer_use_registered_selected_bytes_only():
     # this reset invalidates, so it must go with it.
     _resolved_font_classifier_memo_reset()
     # Registered-bytes-only consumers never read a host file, so the
-    # unmanaged-face memo goes too.
+    # unmanaged-face memo goes too, and so does the managed one: those
+    # consumers load registered bytes, never the asset file.
     _unmanaged_face_memo_specs = []
     _unmanaged_face_memo_sizes = []
     _unmanaged_face_memo_faces = []
+    _managed_face_memo_keys = []
+    _managed_face_memo_faces = []
     _browser_default_font_lock_release(browser_lock)
     val metric_lock = _resolved_font_metric_lock_acquire()
     _resolved_font_metric_keys = []
@@ -1952,10 +2009,11 @@ class FontRenderer:
         for dylib_path in dylib_candidates:
             if self.try_enable_ttf(dylib_path, ttf_path):
                 return true
-        val selected_rasterizer = FontRasterizer.load_selected(ttf_path)
-        val installed = self._try_install_ttf(selected_rasterizer)
-        if installed:
-            self.selected_outline = FontFaceBytes(bytes: selected_rasterizer.selected_blob)
+        # The memo's holder becomes `selected_outline` and the rasterizer is
+        # built over the same bytes, so a switch back copies no face byte.
+        val managed = _managed_face_load(ttf_path)
+        if managed.bytes.len() > 0 and self._try_install_ttf(FontRasterizer.selected_face(ttf_path, managed.bytes)):
+            self.selected_outline = managed
             return true
         # The managed lane above answers `invalid()` for every path the pinned
         # registry does not own, WITHOUT looking at the file — which is why a

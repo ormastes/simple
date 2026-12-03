@@ -30,8 +30,11 @@ keeps the GUI frame or the executor's result frame there, but two arrays
 that are not caller-kept frames remain, and each lane's bound is what those
 cost plus under one content frame of margin, so one frame kept again fails:
 
-- both lanes: the Draw IR executor copies each clipped content image into a
-  fresh array per frame (about one content frame);
+- both lanes: about 612 KB of per-draw scratch (box shadows, glass, one
+  small array per text run, the retained GUI engine's own frame). Until
+  2026-12-03 this was 2,277 KB, and the size match made it look like a
+  clipped copy of the content image; it was the WM title switching back to
+  the bundled GUI face and re-reading the 1.7 MB face file every frame;
 - software only: the executor's mirror seed reads one whole desktop frame.
 
 Both are recorded in
@@ -54,7 +57,7 @@ use os.compositor.host_wm_theme_bootstrap.{install_default_host_wm_theme}
 use common.ui.wm_chrome_theme.{reset_wm_chrome_theme}
 use os.userlib.ipc_protocol.{COMP_CREATE_WINDOW}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
-use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
 use std.gc_async_mut.ui.gui_content_renderer.{
     gui_session_content_frame_on_backend
 }
@@ -76,12 +79,14 @@ val WARM_FRAMES: i64 = 4
 val STEADY_FRAMES: i64 = 50
 # Direct lane: a quarter of one content frame (measured 216).
 val MAX_CAPACITY_KB_PER_FRAME: i64 = 536
-# Draw IR on Vulkan: the clipped-image copy (measured 2,277-2,606; one GUI frame
-# kept again would be 4,423, the result frame 10,277).
-val MAX_DRAW_IR_VULKAN_KB_PER_FRAME: i64 = 3000
+# Draw IR on Vulkan: per-draw scratch (measured 612 after the managed-face
+# memo, 2,277-2,606 before; one GUI frame kept again would be 2,758, the face
+# re-read again 2,304).
+val MAX_DRAW_IR_VULKAN_KB_PER_FRAME: i64 = 1200
 # Draw IR on software: that plus one 8,000 KB desktop frame at the mirror
-# seed (measured 10,199; one GUI frame kept again would be 12,345).
-val MAX_DRAW_IR_SOFTWARE_KB_PER_FRAME: i64 = 10700
+# seed (measured 8,523, 10,199 before the memo; one GUI frame kept again
+# would be 10,669, the face re-read again 10,215).
+val MAX_DRAW_IR_SOFTWARE_KB_PER_FRAME: i64 = 9000
 
 fn scene_tree(checked: bool) -> UITree:
     build_tree(column("root", [
@@ -192,7 +197,7 @@ describe "Hosted compositor GUI-session frames":
 
     it "keeps no compositor frame over 50 render_frame_engine2d frames on vulkan":
         # @req REQ-2D-OFFLOAD-002
-        if not backend_probe_initialized(Engine2D.probe_backend_viable("vulkan")):
+        if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable("vulkan")):
             print "[host-frame-memory] lane=engine2d-vulkan: not exercised (probe not initialized)"
         else:
             val _theme = install_default_host_wm_theme()

@@ -48,3 +48,8 @@ fn main():
 
 Same class as `native_primitive_to_i64_ufcs_collision_2026-07-24.md`
 (leaf-name method resolution binding an unrelated imported function).
+
+Test-side workarounds (hex digits by hand) are in `browser_session_spec.spl`
+(`_browser_image_hex`, #13955) and
+`simple_web_browser_engine_security_spec.spl` (`_csp_alias_png_hex`,
+lane work/browser-inline-bg-error-csp-20261203). The compiler bug stays open.
