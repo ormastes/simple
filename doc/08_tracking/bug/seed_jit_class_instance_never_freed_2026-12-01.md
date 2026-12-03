@@ -1036,6 +1036,8 @@ What the slice does, mirroring the seed's first fix (section "Fix"):
   (`last_literal_object_local`).
 - The release is the existing guarded outer `rt_free`, on block fall-through
   and on `return`. `break` and `continue` skip it (a leak, not a double free).
+- The release stands down in a module with verification capture, AOP advice
+  or mocks (`literal_object_release_blocked`), as the returned-struct pass does.
 - The adapter declares `rt_free` as `(i64) -> ()`. With the default
   `i64 -> i64` shape the provider refused it
   (`E-JIT-RUNTIME-EXTERN-UNBOUND: rt_free`), which the executable spec caught.
@@ -1047,12 +1049,16 @@ self-hosted binary is deployed on this host, so there is no run by one.
 
 - MIR shape, `test/01_unit/compiler/50.mir/literal_object_local_release_spec.spl`:
   red 3 of 7 (the four release cases read `expected 0 to equal 1`), green
-  14 of 14 after the escape cases were split one per shape.
+  15 of 15 with one case per escape shape and a module-level `val` that
+  another function reads (zero frees, module total 5). Was: green
+  14 of 14 before those two additions.
 - Executed code, `test/01_unit/compiler/backend/k1_jit_literal_object_release_exec_spec.spl`:
   the module is lowered with the release on and run natively by the Cranelift
   JIT lane. `main` returns a checksum over 200,000 churned `Pt` and `Sv`
   instances plus three instances that stay alive. Red: the `rt_free` refusal
-  above. Green: 2 of 2, checksum `40000600186`.
+  above. Green: 3 of 3 (first run checksum `40000600186`); the fixture now
+  also has a loop with `continue` and `break`, and a case that the driver
+  gate is true for JIT and false for AOT once the lane is installed.
 - Memory safety: the same spec passes with `SIMPLE_MEM_HARDEN=1`, with
   `SIMPLE_ARRAY_FREE_QUARANTINE=1`, and with both at 1,000,000 iterations
   (exit 0, no HIT line, checksum equal).

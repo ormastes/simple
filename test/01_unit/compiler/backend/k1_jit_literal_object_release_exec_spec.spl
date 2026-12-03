@@ -26,10 +26,12 @@ use std.spec.*
 use std.io_runtime.{env_get}
 use compositions.kernel_llvm_cranelift.compiler.driver.bootstrap_k1_selected.{install_selected_k1_backend_table_v1}
 use compiler.backend.static_jit_lane.{installed_k1_jit_lane_name_v1, k1_jit_lane_run_modules_v1}
+use compiler.driver.driver_mir_target.{driver_mir_frees_literal_object_locals}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.frontend.parser_types.{Module}
 use compiler.common.config.{Logger}
-use compiler.common.driver_core_types.{SourceFile, CompileResult}
+use compiler.common.driver_core_types.{SourceFile, CompileResult, CompileOptions}
+use compiler.common.driver_core_modes.{CompileMode}
 use compiler.hir.hir_lowering.types.{hirlowering_for_module}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
@@ -45,13 +47,14 @@ fn exec_churn_count() -> i64:
     raw.parse_int()
 
 fn exec_source(n: i64) -> text:
-    "class Pt:\n    var x: i64\n    var y: i64\n\nstruct Sv:\n    a: i64\n    b: i64\n\nfn take(p: Pt) -> i64:\n    p.x + p.y\n\nfn make(v: i64) -> Pt:\n    val p = Pt(x: v, y: 2)\n    p\n\nfn churn(n: i64) -> i64:\n    var total = 0\n    var i = 0\n    while i < n:\n        val p = Pt(x: i, y: 1)\n        p.x = p.x + 1\n        val s = Sv(a: i, b: 2)\n        total = total + p.x + p.y + s.a + s.b\n        i = i + 1\n    total\n\nfn early(n: i64) -> i64:\n    val p = Pt(x: n, y: 3)\n    if n > 3:\n        return p.x + p.y\n    val r = p.y + 1\n    r\n\nfn main() -> i64:\n    val keep = Pt(x: 7, y: 9)\n    val lent = Pt(x: 100, y: 11)\n    val made = make(40)\n    val total = churn({n})\n    val tail = early(10) + early(1)\n    total + tail + keep.x + keep.y + take(lent) + made.x + made.y\n"
+    "class Pt:\n    var x: i64\n    var y: i64\n\nstruct Sv:\n    a: i64\n    b: i64\n\nfn take(p: Pt) -> i64:\n    p.x + p.y\n\nfn make(v: i64) -> Pt:\n    val p = Pt(x: v, y: 2)\n    p\n\nfn churn(n: i64) -> i64:\n    var total = 0\n    var i = 0\n    while i < n:\n        val p = Pt(x: i, y: 1)\n        p.x = p.x + 1\n        val s = Sv(a: i, b: 2)\n        total = total + p.x + p.y + s.a + s.b\n        i = i + 1\n    total\n\nfn skip(n: i64) -> i64:\n    var total = 0\n    var i = 0\n    while i < n:\n        i = i + 1\n        val p = Pt(x: i, y: 1)\n        if i % 2 == 0:\n            continue\n        if i > 50:\n            break\n        total = total + p.x\n    total\n\nfn early(n: i64) -> i64:\n    val p = Pt(x: n, y: 3)\n    if n > 3:\n        return p.x + p.y\n    val r = p.y + 1\n    r\n\nfn main() -> i64:\n    val keep = Pt(x: 7, y: 9)\n    val lent = Pt(x: 100, y: 11)\n    val made = make(40)\n    val total = churn({n})\n    val tail = early(10) + early(1) + skip(1000)\n    total + tail + keep.x + keep.y + take(lent) + made.x + made.y\n"
 
 fn exec_expected(n: i64) -> i64:
     # churn: sum over i of (i + 1) + 1 + i + 2 = 2 * i + 4
     val churn = n * (n - 1) + 4 * n
-    # early(10) = 13, early(1) = 4, keep = 16, take(lent) = 111, made = 42
-    churn + 13 + 4 + 16 + 111 + 42
+    # early(10) = 13, early(1) = 4, skip(1000) = 625 (odd i below 50),
+    # keep = 16, take(lent) = 111, made = 42
+    churn + 13 + 4 + 625 + 16 + 111 + 42
 
 fn exec_lower(src: text, enabled: bool) -> MirModule:
     val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
@@ -99,8 +102,10 @@ describe "literal-bound object release on the Cranelift JIT lane":
         val enabled = (env_get("LIT_RELEASE_OFF") ?? "") != "1"
         val mir = exec_lower(exec_source(n), enabled)
         if enabled:
-            # churn: p and s; early: return edge and fall-through; main: keep
-            expect(exec_rt_free_calls(mir)).to_equal(5)
+            # churn: p and s; skip: fall-through only (break and continue
+            # edges keep the instance); early: return edge and fall-through;
+            # main: keep
+            expect(exec_rt_free_calls(mir)).to_equal(6)
         else:
             expect(exec_rt_free_calls(mir)).to_equal(0)
         expect(exec_verdict(k1_jit_lane_run_modules_v1([mir]))).to_equal("success:{exec_expected(n)}")
@@ -110,3 +115,12 @@ describe "literal-bound object release on the Cranelift JIT lane":
         val mir = exec_lower(exec_source(1000), false)
         expect(exec_rt_free_calls(mir)).to_equal(0)
         expect(exec_verdict(k1_jit_lane_run_modules_v1([mir]))).to_equal("success:{exec_expected(1000)}")
+
+    it "is enabled by the driver for JIT mode once the Cranelift lane is installed":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        var jit_options = CompileOptions.default()
+        jit_options.mode = CompileMode.Jit
+        expect(driver_mir_frees_literal_object_locals(jit_options)).to_equal(true)
+        var aot_options = CompileOptions.default()
+        aot_options.mode = CompileMode.Aot
+        expect(driver_mir_frees_literal_object_locals(aot_options)).to_equal(false)
