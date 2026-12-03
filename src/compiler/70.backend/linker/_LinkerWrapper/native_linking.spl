@@ -15,6 +15,7 @@ use compiler.backend.linker._LinkerWrapper.shared_linking.{_link_native_mingw}
 use compiler.backend.linker._LinkerWrapper.native_link_reproduce_v1.{
     native_link_reproduce_reason_v1, native_link_reproduce_finish_v1
 }
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive}
 # Linker Wrapper - Unified Linking API
 #
 # This module provides a single entry point for all linking operations,
@@ -342,7 +343,9 @@ fn native_link_with_admitted_inputs_and_engine_v1(object_files: [text], output: 
         windows_flavor = windows_link_flavor_for_config(config)
     val os = native_windows_link_os_for_flavor(effective_os, windows_flavor)
     if reproduce_path != "" and os != "linux":
-        return Err("native-link-reproduce-requires-linux-lld")
+        if (os != "windows-msvc" and os != "windows") or _is_mingw_link(config) or
+                requested_linker_override().trim().lower() == "internal":
+            return Err("native-link-reproduce-requires-external-lld")
     if trace:
         print "[LINKER] os={os}"
     if not hosted_native_link_os_supported(os):
@@ -382,7 +385,7 @@ fn native_link_with_admitted_inputs_and_engine_v1(object_files: [text], output: 
             return link_native_windows_with_engine(object_files, output, config)
         return native_link_success_v1(_link_native_mingw(object_files, output, config), "cc")
     if os == "windows-msvc" or os == "windows":
-        return link_native_windows_with_engine(object_files, output, config)
+        return link_native_windows_with_engine(object_files, output, config, reproduce_path)
 
     # Unix-like: Linux, macOS, FreeBSD
     if trace:
@@ -3122,7 +3125,7 @@ fn native_windows_strict_extra_args_error(extra_flags: [text], allow_duplicate_d
     val allow_unresolved = allow_unresolved_trial_artifact or _native_windows_trial_artifact_unresolved_v1
     _native_windows_strict_extra_args_error_impl(extra_flags, allow_duplicate_definitions, allow_unresolved)
 
-fn link_native_windows_with_engine(object_files: [text], output: text, config: NativeLinkConfig) -> Result<NativeLinkSuccessV1, text>:
+fn link_native_windows_with_engine(object_files: [text], output: text, config: NativeLinkConfig, reproduce_path: text = "") -> Result<NativeLinkSuccessV1, text>:
     val allow_unresolved = _native_windows_trial_artifact_unresolved_v1 and output.ends_with(".go-to-end-trial")
     val argument_error = _native_windows_strict_extra_args_error_impl(config.extra_flags, config.allow_duplicate_definitions, allow_unresolved)
     if argument_error != "": return Err(argument_error)
@@ -3263,12 +3266,12 @@ fn link_native_windows_with_engine(object_files: [text], output: text, config: N
         return native_link_success_v1(_link_native_mingw(object_files, output, config), "cc")
 
     # MSVC: delegate to MsvcLinker with proper CRT paths
-    return _link_native_msvc_with_engine(object_files, output, config)
+    return _link_native_msvc_with_engine(object_files, output, config, reproduce_path)
 
 fn _link_native_msvc(object_files: [text], output: text, config: NativeLinkConfig) -> Result<text, text>:
     native_link_output_v1(_link_native_msvc_with_engine(object_files, output, config))
 
-fn _link_native_msvc_with_engine(object_files: [text], output: text, config: NativeLinkConfig) -> Result<NativeLinkSuccessV1, text>:
+fn _link_native_msvc_with_engine(object_files: [text], output: text, config: NativeLinkConfig, reproduce_path: text = "") -> Result<NativeLinkSuccessV1, text>:
     """Link using MSVC toolchain (link.exe or lld-link)."""
     @when(os = "windows" or feature = "coff"):
     val link_arch = _windows_link_arch(config)
@@ -3368,10 +3371,25 @@ fn _link_native_msvc_with_engine(object_files: [text], output: text, config: Nat
             case None:
                 return Err("Windows MSVC linking failed: {LLD_LINK_INSTALL_HINT}")
     val executed_path = msvc_config.link_exe
+    if reproduce_path != "":
+        val reason = native_link_reproduce_reason_v1(reproduce_path, output,
+            "windows-msvc", native_link_engine_id_for_path_v1(executed_path))
+        if reason != "": return Err(reason)
+        if (env_get("LINK") ?? "") != "" or (env_get("_LINK_") ?? "") != "" or
+                (env_get("LLD_REPRODUCE") ?? "") != "":
+            return Err("native-link-reproduce-conflicting-linker-environment")
+        if not file_create_exclusive(reproduce_path + ".receipt", "native-link-reproduce-pending\n"):
+            return Err("native-link-reproduce-receipt-reservation-failed")
+        msvc_config.extra_args.push("/reproduce:{reproduce_path}")
+        msvc_config.extra_args.push("/lldmap:{reproduce_path}.map")
     val linker = MsvcLinker.new(msvc_config)
     val result = linker.link(output, object_files)
     match result:
         case Ok(_):
+            if reproduce_path != "":
+                val reason = native_link_reproduce_finish_v1(reproduce_path, output,
+                    executed_path, reproduce_path + ".map")
+                if reason != "": return Err(reason)
             Ok(NativeLinkSuccessV1(output: output, engine_id: native_link_engine_id_for_path_v1(executed_path)))
         case Err(e):
             Err("Windows MSVC linking failed: {e.message}")
