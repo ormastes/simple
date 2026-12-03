@@ -75,3 +75,5 @@ byte on the probe page (`page_canvas_render_chrome_spec.spl`).
   (`__simple_canvas_metrics`); other code points measure upem / 2.
 - Edge AA inside the bitmap is `CanvasContext2D`'s, not Skia's. Earlier
   canvas PRs measured the residual.
+- A canvas page re-replays its ops and skips the document cache per frame;
+  `simple_web_layout_render_html_readback` (gpu-first presenter) takes no images.
