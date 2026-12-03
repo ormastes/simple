@@ -5790,14 +5790,15 @@ impl MirLowering:
                 var b = self.builder
                 val result = b.emit_call(method_operand, final_instance_args, return_type)
                 self.builder = b
-                # todo 611 slice 3: a bare-local receiver lent to this method is
-                # confirmed by the MethodCall dispatch from this record only.
-                self.note_plain_method_call_v1(method_operand, final_instance_args.len(), receiver)
+                # todo 611 slice 3/4: record plain InstanceMethod call and
+                # release any unbound receiver/argument temporaries.
+                self.note_plain_method_call_v1(method_operand, final_instance_args.len(), receiver, result)
                 # The callee mutates its receiver in place. Its return value
                 # is an independent result (bool/int/Self/unit), never an
                 # implicit replacement for the receiver's owning field/slot.
                 self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, wb_receiver)
                 self.emit_mut_ref_primitive_writebacks_v1(instance_pack.writebacks)
+                self.release_method_temp_objects_v1(method_operand, receiver, args, resolution, final_instance_args)
                 if val result_local = result:
                     self.remember_method_call_hir_return_operands_v1(result_local, method_id, adapted_arg_operands, Some(receiver))
                 else:
@@ -5978,6 +5979,7 @@ impl MirLowering:
                 val return_type = self.resolved_call_return_type(method_id)
                 val result = self.emit_resolved_direct_call(method_operand, arg_operands, return_type, None, None)
                 self.emit_mut_ref_primitive_writebacks_v1(static_pack.writebacks)
+                self.note_plain_static_method_call_v1(method_operand, result)
                 self.remember_call_hir_return(result, method_id)
                 # mir_generic_static_ctor_result_method_unresolved_2026-11-05:
                 # `val b = Box.of(4); b.get()` -- a generic struct's return
@@ -6132,8 +6134,10 @@ impl MirLowering:
                                                     self.canonical_mir_type_symbol(
                                                         static_result_symbol.id)))
                                         case _: ()
-                    val static_result = self.emit_resolved_direct_call(self.symbol_to_operand(resolved_static_method_id), static_args, static_return_type, None, None)
+                    val static_method_operand = self.symbol_to_operand(resolved_static_method_id)
+                    val static_result = self.emit_resolved_direct_call(static_method_operand, static_args, static_return_type, None, None)
                     self.emit_mut_ref_primitive_writebacks_v1(name_static_pack.writebacks)
+                    self.note_plain_static_method_call_v1(static_method_operand, static_result)
                     self.remember_call_hir_return(static_result, resolved_static_method_id)
                     self.remember_method_return_provenance(static_result, "{static_receiver_name}::{method}")
                     return static_result
@@ -6295,10 +6299,12 @@ impl MirLowering:
                             var im_b = self.builder
                             val im_result = im_b.emit_call(im_method_operand, im_final_args, im_return_type)
                             self.builder = im_b
+                            self.note_plain_method_call_v1(im_method_operand, im_final_args.len(), receiver, im_result)
                             # Keep the mutated receiver, independently of the
                             # method's declared return type and returned value.
                             self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, wb_receiver)
                             self.emit_mut_ref_primitive_writebacks_v1(im_pack.writebacks)
+                            self.release_resolved_method_temp_objects_v1(im_method_operand, receiver, args, resolved_method_id, -1, im_final_args)
                             if val im_result_local = im_result:
                                 val updated_im_local = self.remember_method_call_hir_return_v1(im_result_local, resolved_method_id, Some(unresolved_receiver_local), Some(receiver))
                                 self.remember_method_return_provenance(updated_im_local, unresolved_method_key)

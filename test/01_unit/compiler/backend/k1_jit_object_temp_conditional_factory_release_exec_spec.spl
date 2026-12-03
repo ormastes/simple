@@ -1,0 +1,165 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+"""
+# Unbound object temporaries and conditional/static/method factories are released on the Cranelift JIT lane (todo 611, slice 4)
+
+`object_temp_conditional_factory_release_spec.spl` pins the MIR shape. This spec
+runs the generated code on the kernel-facing Cranelift JIT lane. `main` returns
+a checksum, so releasing a live instance, or corrupting a kept one, changes the
+value.
+
+The fixture churns unbound temporaries (field reads, borrowing `fn`/`me`
+receivers, borrowing function/method arguments, factory temporaries, discarded
+factory calls) and conditional/static/method factories. Eight kept instances
+(identity method, identity function, parked arg, parked receiver, `Box.held`
+extracted from a temporary `Box`, non-fresh conditional, value-struct `me`
+receiver, non-fresh static) stay alive across the churn and are read after it,
+while `k8` verifies an early-returned conditional factory local is released.
+
+Environment:
+- `OBJ_RELEASE_CHURN` overrides the iteration count; `OBJ_RELEASE_OFF=1` lowers
+  without the release. Both exist for RSS measurements.
+- `OBJ_RELEASE_CONTROL=1` runs the positive control: the `rt_free` of `main`
+  is doubled in the MIR and the module is executed. The process is expected to
+  die (`SIMPLE_MEM_HARDEN=1` reports the double free).
+"""
+
+# @tag: unit, compiler, backend, jit, memory
+
+use std.spec.*
+use std.io_runtime.{env_get}
+use compositions.kernel_llvm_cranelift.compiler.driver.bootstrap_k1_selected.{install_selected_k1_backend_table_v1}
+use compiler.backend.static_jit_lane.{installed_k1_jit_lane_name_v1, k1_jit_lane_run_modules_v1}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, CompileResult}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+fn temp_exec_churn_count() -> i64:
+    val raw = env_get("OBJ_RELEASE_CHURN") ?? ""
+    if raw == "":
+        return 100000
+    raw.parse_int() ?? 100000
+
+fn temp_exec_source(n: i64) -> text:
+    "class Pt:\n    var x: i64\n    var y: i64\n\n    fn sum() -> i64:\n        self.x + self.y\n\n    me bump_sum() -> i64:\n        self.x = self.x + 1\n        self.x + self.y\n\n    fn add(o: Pt) -> i64:\n        self.x + o.x\n\n    fn twin() -> Pt:\n        Pt(x: self.x + 1, y: self.y)\n\n    me me_twin() -> Pt:\n        self.x = self.x + 1\n        Pt(x: self.x, y: self.y + 1)\n\n    fn keep() -> Pt:\n        self\n\n    fn park() -> i64:\n        G_PARK2 = self\n        1\n\n    static fn origin() -> Pt:\n        Pt(x: 0, y: 0)\n\n    static fn make_at(vx: i64, vy: i64) -> Pt:\n        Pt(x: vx, y: vy)\n\n    static fn bad_static() -> Pt:\n        G_BASE\n\nstruct Sv:\n    a: i64\n    b: i64\n\n    me me_twin() -> Sv:\n        Sv(a: self.a + 1, b: self.b)\n\nclass Box:\n    var held: Pt\n\nvar G_BASE = Pt(x: 3, y: 4)\nvar G_PARK1 = Pt(x: 0, y: 0)\nvar G_PARK2 = Pt(x: 0, y: 0)\n\nfn take(p: Pt) -> i64:\n    p.x + p.y\n\nfn same(p: Pt) -> Pt:\n    p\n\nfn take_park(p: Pt) -> i64:\n    G_PARK1 = p\n    p.x\n\nfn make(v: i64) -> Pt:\n    Pt(x: v, y: 2)\n\nfn cond_make(v: i64) -> Pt:\n    if v % 2 == 0:\n        Pt(x: v, y: 1)\n    else:\n        Pt(x: v + 1, y: 3)\n\nfn cond_chain_make(v: i64) -> Pt:\n    if v < 0:\n        Pt(x: 0, y: 1)\n    elif v == 0:\n        make(1)\n    else:\n        Pt.make_at(v, 3)\n\nfn cond_ret_make(v: i64) -> Pt:\n    if v > 2:\n        return Pt(x: v, y: 4)\n    return Pt.origin()\n\nfn bad_cond(v: i64) -> Pt:\n    if v > 1:\n        G_BASE\n    else:\n        Pt(x: v, y: 1)\n\nfn ret_early_fac(i: i64) -> Pt:\n    if i > 0:\n        return make(i)\n    make(0)\n\nfn churn(n: i64) -> i64:\n    var total = 0\n    var i = 0\n    while i < n:\n        make(i)\n        Pt.origin()\n        val b1 = cond_ret_make(i)\n        val b2 = Pt.origin()\n        val b3 = b1.twin()\n        val b4 = b2.me_twin()\n        total = total + Pt(x: i, y: 1).x + Sv(a: i, b: 2).a + Pt(x: i, y: 1).sum() + Pt(x: i, y: 1).bump_sum() + take(Pt(x: i, y: 1)) + Pt(x: i, y: 1).add(Pt(x: 1, y: i)) + make(i).y + make(i).sum() + take(make(i)) + Pt.make_at(i, 2).sum() + Pt(x: i, y: 1).twin().sum() + cond_make(i).x + cond_chain_make(i).x + b1.x + b3.x + b4.x + b4.y\n        i = i + 1\n    total\n\nfn kept(n: i64) -> i64:\n    val k1 = Pt(x: 11, y: 22).keep()\n    val k2 = same(Pt(x: 5, y: 6))\n    val r3 = take_park(Pt(x: 7, y: 70))\n    val r4 = Pt(x: 13, y: 14).park()\n    val k5 = Box(held: make(25)).held\n    val k6 = bad_cond(0)\n    val k7 = Sv(a: 40, b: 2)\n    val k7b = k7.me_twin()\n    val k8 = ret_early_fac(17)\n    val k9 = Pt.bad_static()\n    val mid = churn(n)\n    mid + k1.sum() + k2.sum() + G_PARK1.sum() + r3 + G_PARK2.sum() + r4 + k5.sum() + k6.sum() + k7.a + k7b.a + k8.sum() + k9.sum()\n\nfn main() -> i64:\n    G_BASE = Pt(x: 3, y: 4)\n    G_PARK1 = Pt(x: 0, y: 0)\n    G_PARK2 = Pt(x: 0, y: 0)\n    val lone = Pt(x: 10, y: 20)\n    kept({n}) + lone.sum()\n"
+
+fn temp_exec_expected(n: i64) -> i64:
+    val churn = 7 * n * (n - 1) + 18 * n + (n / 2) - 5
+    # kept: k1 33 + k2 11 + G_PARK1 77 + r3 7 + G_PARK2 27 + r4 1 + k5 27
+    # + k6 1 + k7.a 40 + k7b.a 41 + k8 19 + k9 7 = 291; lone.sum() = 30
+    churn + 291 + 30
+
+var _TEMP_EXEC_FATALS = ""
+
+fn temp_exec_lower(src: text, enabled: bool) -> MirModule:
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_literal_object_locals = enabled
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    val lowered = mir_lowering.lower_module(hir)
+    for lowering_error in mir_lowering.errors:
+        if lowering_error.fatal:
+            _TEMP_EXEC_FATALS = _TEMP_EXEC_FATALS + lowering_error.message + "; "
+    lowered
+
+fn temp_exec_is_rt_free(inst: MirInst) -> bool:
+    match inst.kind:
+        case MirInstKind.Call(_, callee, _):
+            match callee.kind:
+                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                    name == "rt_free"
+                case _: false
+        case _: false
+
+fn temp_exec_rt_free_calls(mir: MirModule) -> i64:
+    var count = 0
+    for function in mir.functions.values():
+        for block in function.blocks:
+            for inst in block.instructions:
+                if temp_exec_is_rt_free(inst):
+                    count = count + 1
+    count
+
+fn temp_exec_is_main(name: text) -> bool:
+    name == "main" or name.ends_with(".main") or name.ends_with("__main")
+
+fn temp_exec_double_free_main(mir: MirModule) -> MirModule:
+    """Positive control: repeat every rt_free call of `main`."""
+    var out = mir
+    for key in mir.functions.keys():
+        var function = mir.functions[key]
+        if temp_exec_is_main(function.name):
+            var blocks: [MirBlock] = []
+            for block in function.blocks:
+                var patched = block
+                var insts: [MirInst] = []
+                for inst in block.instructions:
+                    insts = insts.push(inst)
+                    if temp_exec_is_rt_free(inst):
+                        insts = insts.push(inst)
+                patched.instructions = insts
+                blocks = blocks.push(patched)
+            function.blocks = blocks
+            out.functions[key] = function
+    out
+
+fn temp_exec_verdict(result: CompileResult) -> text:
+    match result:
+        case Success(value): "success:{value ?? "<nil>"}"
+        case CodegenError(message): "codegen-error:{message}"
+        case RuntimeError(message): "runtime-error:{message}"
+        case _: "other"
+
+describe "unbound temporary and conditional/static/method factory release on the Cranelift JIT lane":
+
+    it "computes the checksum with the release on":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        expect(installed_k1_jit_lane_name_v1()).to_equal("cranelift")
+        val n = temp_exec_churn_count()
+        val enabled = (env_get("OBJ_RELEASE_OFF") ?? "") != "1"
+        val mir = temp_exec_lower(temp_exec_source(n), enabled)
+        expect(_TEMP_EXEC_FATALS).to_equal("")
+        if enabled:
+            # churn 21 (2 discarded + 4 bound + 15 temporaries across 13 exprs:
+            # add has 2, twin().sum() has 2); kept 3 (Box outer + k7b + k8); main 1 = 25
+            expect(temp_exec_rt_free_calls(mir)).to_equal(25)
+        else:
+            expect(temp_exec_rt_free_calls(mir)).to_equal(0)
+        expect(temp_exec_verdict(k1_jit_lane_run_modules_v1([mir]))).to_equal("success:{temp_exec_expected(n)}")
+
+    it "computes the same checksum with the release off":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        val mir = temp_exec_lower(temp_exec_source(1000), false)
+        expect(temp_exec_rt_free_calls(mir)).to_equal(0)
+        expect(temp_exec_verdict(k1_jit_lane_run_modules_v1([mir]))).to_equal("success:{temp_exec_expected(1000)}")
+
+    it "positive control: doubling the free of main is built, and executed only on request":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        val mir = temp_exec_lower(temp_exec_source(10), true)
+        val doubled = temp_exec_double_free_main(mir)
+        expect(temp_exec_rt_free_calls(doubled)).to_equal(temp_exec_rt_free_calls(mir) + 1)
+        if (env_get("OBJ_RELEASE_CONTROL") ?? "") == "1":
+            print "CONTROL: executing doubled rt_free"
+            val verdict = temp_exec_verdict(k1_jit_lane_run_modules_v1([doubled]))
+            print "CONTROL: survived with {verdict}"
+            expect(verdict).to_equal("control must not survive")

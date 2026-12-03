@@ -1415,3 +1415,38 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   `returned_result_free_spec.spl`.
 - Bug doc: "Pure-Simple twin of #13963" in
   `doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`.
+
+## 2026-12-03 — pure-Simple twin, slice 4: unbound object temporaries and conditional, static, and method factories (todo 611)
+
+- Conditional factories: `rsf_def_fresh_object_shape_v1` enumerates all
+  `Return(Some(e))` and tail `If`/`IfChain`/`Block` leaves via
+  `rsf_collect_return_leaves_v1`; `lower_if`/`lower_if_chain` call
+  `rsf_mark_joined_fresh_object_v1` when an `else` covers every reaching arm and
+  each arm yields a fresh local; `confirm_fresh_object_result_v1` checks
+  `rsf_local_is_fresh_object_v1`.
+- Static and method factories: in pure-Simple HIR, `static fn` has
+  `fn_def.is_method == false` and `fn_def.is_static == true`, so
+  `compute_object_borrow_summaries_v1` and `rsf_static_method_shape_eligible_v1`
+  must gate on `fn_def.is_static` directly (keeping `method_symbol_ids` strictly
+  for instance methods `fn_def.is_method and not fn_def.is_static`).
+- Method calls on unbound temporaries (`Pt(..).sum()`, `Pt(..).twin()`,
+  `Pt.origin()`, `Pt.make_at(..)`) frequently carry `MethodResolution.Unresolved`
+  under MIR lowering when type inference did not populate `resolution`:
+  - `method_calls_literals.spl` records `note_plain_static_method_call_v1` and
+    `note_plain_method_call_v1` + `release_resolved_method_temp_objects_v1` in
+    the `case Unresolved:` static-method and instance-method dispatch paths in
+    addition to `StaticMethod`/`InstanceMethod`;
+  - `rsf_fresh_object_call_link_v1` uses `rsf_unresolved_static_method_link_v1`
+    and `rsf_unresolved_instance_method_link_v1` so nested factory temporaries
+    (`Pt(..).twin().sum()`) and conditional static/method leaves are recognized
+    both in HIR scans and at lowering confirmation.
+- On the Cranelift JIT lane (`k1_jit_lane_run_modules_v1`), module-level class
+  globals (`G_BASE`, `G_PARK1`, `G_PARK2`) are not pre-initialized before
+  `main`, so JIT fixtures must assign them inside `main` rather than relying on
+  top-level non-constant struct initializers.
+- Specs: `test/01_unit/compiler/50.mir/object_temp_conditional_factory_release_spec.spl`
+  (8/8) and `test/01_unit/compiler/backend/k1_jit_object_temp_conditional_factory_release_exec_spec.spl`
+  (3/3; `+934 MiB` RSS saved at 1M churn under `SIMPLE_MEM_HARDEN=1` +
+  `SIMPLE_ARRAY_FREE_QUARANTINE=1`).
+- Not ported yet: heap-field ownership summaries (Fix 5/6) and scalar array
+  release (S1–S3).

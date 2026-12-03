@@ -8231,6 +8231,8 @@ impl MirLowering:
         self.last_plain_struct_call_name = ""
         self.last_plain_struct_call_local = -1
         self.last_plain_method_call_name = ""
+        self.last_plain_method_factory_name = ""
+        self.last_plain_method_factory_local = -1
         val nil_span = Span.empty()
         val nil_expr = HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: HirType(kind: HirTypeKind.Unit, span: nil_span), span: nil_span)
         var expr_value = nil_expr
@@ -8366,6 +8368,8 @@ impl MirLowering:
         if expr_disc == field_disc:
             match expr_value.kind:
                 case HirExprKind.Field(base, field_name, resolved):
+                    val field_temp_suppressed = self.object_temp_suppress
+                    self.object_temp_suppress = false
                     if val unit_enum_local = self.try_lower_declared_enum_unit_field(base, field_name):
                         return unit_enum_local
                     if field_name == "ok" or field_name == "err":
@@ -8376,7 +8380,8 @@ impl MirLowering:
                         if val payload_type = projection_type:
                             return self.lower_result_projection(base, payload_type, field_name == "err")
                     # A `T?` record receiver reads the record, not its Option box.
-                    val base_local = self.option_record_receiver_payload_v1(base, self.lower_expr(base))
+                    val lowered_field_base = self.lower_expr(base)
+                    val base_local = self.option_record_receiver_payload_v1(base, lowered_field_base)
                     # `.len`/`.length` on a native string must route to
                     # rt_strlen, not emit_get_field: the string is a raw char*
                     # and a struct get_field reads its first data byte (or
@@ -8567,6 +8572,7 @@ impl MirLowering:
                                     case HirTypeKind.Optional(_):
                                         self.native_trait_concrete_option_locals[final_field_result.id] = true
                                     case _: ()
+                        self.release_field_temp_object_v1(base, lowered_field_base, base_local, field_temp_suppressed)
                         return final_field_result
                     # Keep chained aggregate and array-field identity on the
                     # projected local for later field/index/method lowering.
@@ -8591,6 +8597,7 @@ impl MirLowering:
                                         self.mark_runtime_value_local(field_result.id)
                                     case _:
                                         ()
+                    self.release_field_temp_object_v1(base, lowered_field_base, base_local, field_temp_suppressed)
                     return field_result
                 case _:
                     self.payload_decode_failed("HirExprKind.Field", expr_value.span)
@@ -9063,10 +9070,14 @@ impl MirLowering:
                     # probe for it. For every operand that is not nil-shaped
                     # the two are identical, so this is a no-op there.
                     val is_logical_not = op_disc == _sffi_enum_discriminant<HirUnaryOp>(HirUnaryOp.Not)
+                    val saved_temp_suppress = self.object_temp_suppress
+                    if is_ref or is_ref_mut:
+                        self.object_temp_suppress = true
                     val operand_local = if is_logical_not:
                         self.lower_cond_operand(operand)
                     else:
                         self.lower_expr(operand)
+                    self.object_temp_suppress = saved_temp_suppress
                     var b = self.builder
                     val operand_type = self.local_mir_type_of(operand_local) ?? MirType.i64()
                     var unary_result: LocalId = 0
