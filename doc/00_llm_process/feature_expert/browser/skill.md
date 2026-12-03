@@ -772,7 +772,13 @@ receiver-before-arguments order are untouched:
   `js_to_string`, giving `[object Object]`) are no longer installed.
 - `_member_call_fallback` runs a call-site static (`_is_call_site_static`) on a
   held constructor value (`var O = Object; O.keys(x)`) through
-  `_invoke_static_method`, as the `Object.keys` value stub already did.
+  `_invoke_static_method`, as the `Object.keys` value stub already did. The
+  held-constructor set (`_builtin_ctor_name`) also covers `Symbol`,
+  `ArrayBuffer`, `Uint8Array`, so `Symbol.for`, `ArrayBuffer.isView`,
+  `Uint8Array.from`/`of` dispatch from a register too.
+- #13875's `literal_receiver` warn-only path in `_eval_call_resolved` (a
+  workaround for this bug) is removed: every non-function call throws
+  TypeError on both tiers (`var o = {}; o.nope()`).
 Aliases (`var J = JSON; J.stringify(..)`) now work on both tiers too. Pinned by
 `js_bytecode_tier_spec` "dispatches builtin namespace methods through a
 register-held receiver" (bare and `setup_globals` harnesses).

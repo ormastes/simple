@@ -37,13 +37,6 @@ fn _js_is_host_object_name(name: text) -> bool:
         or name == "navigator" or name == "chrome" or name == "sessionStorage"
         or name == "localStorage")
 
-# True when a member call's receiver is a literal value rather than source
-# text (the bytecode tier's re-dispatch of a register-held receiver).
-fn _js_call_has_literal_receiver(recv: JsExpression) -> bool:
-    match recv:
-        JsExpression.Literal(_): true
-        _: false
-
 # Standard ECMAScript and web-platform global names. An unresolved read of
 # one of these is an engine gap (a builtin this interpreter, or this host
 # setup, does not provide): it stays a warning and reads undefined. Any
@@ -2059,7 +2052,7 @@ impl JsInterpreter:
         # Evaluate arguments
         val alen = args.len()
         if alen == 0:
-            return self._eval_call_resolved(callee_val, _JS_EMPTY_ARG_VALS, env, is_member, member_method, this_val_for_call, is_member and _js_call_has_literal_receiver(member_obj_expr))
+            return self._eval_call_resolved(callee_val, _JS_EMPTY_ARG_VALS, env, is_member, member_method, this_val_for_call)
         var arg_vals = self._take_arg_vec()
         var i = 0
         while i < alen:
@@ -2069,11 +2062,11 @@ impl JsInterpreter:
                 return Ok(JsValue.Undefined)
             arg_vals.push(arg_val)
             i = i + 1
-        val call_res = self._eval_call_resolved(callee_val, arg_vals, env, is_member, member_method, this_val_for_call, is_member and _js_call_has_literal_receiver(member_obj_expr))
+        val call_res = self._eval_call_resolved(callee_val, arg_vals, env, is_member, member_method, this_val_for_call)
         self._give_arg_vec(arg_vals)
         call_res
 
-    me _eval_call_resolved(callee_val: JsValue, arg_vals: [JsValue], env: i64, is_member: bool, member_method: text, this_val_for_call: JsValue, literal_receiver: bool) -> JsBrowserResult<JsValue>:
+    me _eval_call_resolved(callee_val: JsValue, arg_vals: [JsValue], env: i64, is_member: bool, member_method: text, this_val_for_call: JsValue) -> JsBrowserResult<JsValue>:
         # Look up function
         match callee_val:
             JsValue.Function(fn_id):
@@ -2290,13 +2283,6 @@ impl JsInterpreter:
                     if val Some(fallback_result) = self._member_call_fallback(this_val_for_call, member_method, arg_vals, env):
                         return fallback_result
                 # Trying to call a non-function
-                # A call the bytecode tier re-dispatches carries its receiver
-                # as a literal, which loses the call-site name
-                # (`Object.create`, `JSON.stringify`): those reach here although
-                # the builtin exists, so only a source-level receiver throws.
-                if literal_receiver:
-                    self.logger.warn("TypeError: {member_method} is not a function")
-                    return Ok(JsValue.Undefined)
                 if is_member:
                     return self._throw_type_error(member_method + " is not a function")
                 return self._throw_type_error(js_to_string(callee_val) + " is not a function")
