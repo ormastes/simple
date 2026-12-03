@@ -1842,7 +1842,7 @@ pub extern "C" fn rt_array_new(capacity: u64) -> RuntimeValue {
 ///
 /// This matches `Vec::with_capacity`/`malloc` benchmark semantics: callers must
 /// write elements before publishing length or reading slots.
-fn rt_array_new_uninit(capacity: u64) -> RuntimeValue {
+pub(crate) fn rt_array_new_uninit(capacity: u64) -> RuntimeValue {
     let capacity = capacity.max(4);
     let header_size = std::mem::size_of::<RuntimeArray>();
     let header_layout = std::alloc::Layout::from_size_align(header_size, 8).unwrap();
