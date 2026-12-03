@@ -296,3 +296,140 @@ fn present_values_on_every_checked_path_are_unchanged() {
         "2.5\nb\n2\n3\n3\n4\n5\n6\n1\n",
     );
 }
+
+// ---------------------------------------------------------------------------
+// Follow-ups: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md
+// ---------------------------------------------------------------------------
+
+/// Item 2. `for x in xs` iterates the array as it was at loop entry; a body
+/// that shrinks it still sees every element. The JIT walked the live array:
+/// sum 6, then (with the bounds check) `array index out of bounds`, exit 1.
+#[test]
+fn for_loop_over_an_array_its_body_shrinks_sees_the_entry_contents() {
+    assert_success_parity(
+        "for_pop.spl",
+        "fn main():\n    var xs = [1, 2, 3, 4, 5, 6]\n    var s = 0\n    for x in xs:\n        s = s + x\n        xs.pop()\n    print s\n    print xs.len()\n",
+        "21\n0\n",
+    );
+}
+
+/// A body that appends or overwrites a later element does not change what
+/// the loop yields (the JIT read the overwritten element: 53).
+#[test]
+fn for_loop_over_an_array_its_body_grows_or_overwrites_sees_the_entry_contents() {
+    assert_success_parity(
+        "for_push_over.spl",
+        "fn main():\n    var xs = [1, 2, 3]\n    var s = 0\n    for x in xs:\n        s = s + x\n        if xs.len() < 10:\n            xs.push(100)\n    print s\n    print xs.len()\n    var ys = [1, 2, 3]\n    var t = 0\n    for y in ys:\n        t = t + y\n        ys[2] = 50\n    print t\n    print ys[2]\n",
+        "6\n6\n6\n50\n",
+    );
+}
+
+/// The entry contents are kept in the array's own layout: packed bytes,
+/// `[f64]`, `[u64]` and text elements.
+#[test]
+fn for_loop_entry_contents_keep_the_element_layout() {
+    assert_success_parity(
+        "for_typed.spl",
+        "fn main():\n    var bs: [u8] = [1u8, 2u8, 3u8, 4u8]\n    var s = 0\n    for b in bs:\n        s = s + b\n        bs.pop()\n    print s\n    var fs: [f64] = [1.5, 2.5, 3.0]\n    var t = 0.0\n    for f in fs:\n        t = t + f\n        fs.pop()\n    print t\n    var us: [u64] = [10u64, 20u64, 30u64]\n    var u = 0u64\n    for w in us:\n        u = u + w\n        us.pop()\n    print u\n    var ts = [\"a\", \"b\", \"c\"]\n    var cat = \"\"\n    for w in ts:\n        cat = cat + w\n        ts.pop()\n    print cat\n",
+        "10\n7.0\n60\nabc\n",
+    );
+}
+
+/// The iterated place is a field, and the array is handed to a callee that
+/// shrinks it.
+#[test]
+fn for_loop_over_a_field_or_an_array_a_callee_shrinks_sees_the_entry_contents() {
+    assert_success_parity(
+        "for_field_callee.spl",
+        "class Bag:\n    items: [i64]\n    me drain() -> i64:\n        var s = 0\n        for x in self.items:\n            s = s + x\n            self.items.pop()\n        s\nfn shrink(xs: [i64]):\n    xs.pop()\nfn main():\n    val b = Bag(items: [1, 2, 3, 4, 5, 6])\n    print b.drain()\n    print b.items.len()\n    var xs = [1, 2, 3, 4]\n    var s = 0\n    for x in xs:\n        s = s + x\n        shrink(xs)\n    print s\n    print xs.len()\n",
+        "21\n0\n10\n0\n",
+    );
+}
+
+/// Nested loops over the same array, `break`, and `return` out of a loop
+/// whose body mutates its array.
+#[test]
+fn for_loop_entry_contents_hold_across_nesting_break_and_return() {
+    assert_success_parity(
+        "for_nested_break.spl",
+        "fn first_big(xs: [i64]) -> i64:\n    var ys = xs\n    for y in ys:\n        ys.pop()\n        if y > 1:\n            return y\n    0\nfn main():\n    var xs = [1, 2, 3]\n    var s = 0\n    for x in xs:\n        for y in xs:\n            s = s + x * y\n        if xs.len() > 1:\n            xs.pop()\n    print s\n    print xs.len()\n    var zs = [1, 2, 3]\n    var t = 0\n    for z in zs:\n        zs.push(9)\n        if z == 2:\n            break\n        t = t + z\n    print t\n    print zs.len()\n    print first_big([1, 5, 7])\n",
+        "15\n1\n1\n5\n5\n",
+    );
+}
+
+/// A loop whose body does not name its array is unchanged.
+#[test]
+fn for_loop_over_an_array_its_body_does_not_touch_is_unchanged() {
+    assert_success_parity(
+        "for_plain.spl",
+        "fn total(xs: [i64]) -> i64:\n    var s = 0\n    for x in xs:\n        s = s + x\n    s\nfn main():\n    val xs = [1, 2, 3, 4]\n    print total(xs)\n    var fs: [f64] = [0.5, 0.25]\n    var t = 0.0\n    for f in fs:\n        t = t + f\n    print t\n",
+        "10\n0.75\n",
+    );
+}
+
+/// Item 3. A tuple read past either end is the interpreter's error; the JIT
+/// printed `nil` and ran on.
+#[test]
+fn out_of_bounds_tuple_read_is_an_error() {
+    assert_error_parity(
+        "oob_tuple.spl",
+        "fn main():\n    val t = (1, 2, 3)\n    val k = 7\n    print \"start\"\n    print t[k]\n    print \"after\"\n",
+        "tuple index out of bounds: index is 7 but length is 3",
+    );
+}
+
+#[test]
+fn out_of_bounds_negative_tuple_index_is_an_error() {
+    assert_error_parity(
+        "oob_tuple_neg.spl",
+        "fn main():\n    val t = (1, 2, 3)\n    val k = 0 - 5\n    print \"start\"\n    print t[k]\n    print \"after\"\n",
+        "tuple index out of bounds: index is -5 but length is 3",
+    );
+}
+
+/// A negative tuple index in range counts from the end (the JIT gave nil),
+/// and a nil element is a value, not an error.
+#[test]
+fn tuple_reads_in_range_are_values() {
+    assert_success_parity(
+        "tuple_ok.spl",
+        "fn main():\n    val t = (1, 2, 3)\n    val k = 0 - 1\n    val j = 1\n    print t[k]\n    print t[j]\n    val u = (1, nil)\n    print u[j]\n",
+        "3\n2\nnil\n",
+    );
+}
+
+/// Item 4. `rt_bytes_u8_at` and `rt_bytes_u32_le_at` are reached only through
+/// an explicit `extern fn` declaration, never through an index expression,
+/// and their contract on both engines is 0 for a read outside the array
+/// (`interpreter_extern/sffi_array.rs`). The inlined JIT readers keep it.
+#[test]
+fn extern_byte_readers_answer_zero_out_of_range_on_both_engines() {
+    assert_success_parity(
+        "bytes_extern.spl",
+        "extern fn rt_bytes_u8_at(arr: [u8], idx: i64) -> i64\nextern fn rt_bytes_u32_le_at(arr: [u8], idx: i64) -> i64\nfn main():\n    val bs: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8]\n    val k = 9\n    print rt_bytes_u8_at(bs, 1)\n    print rt_bytes_u8_at(bs, k)\n    print rt_bytes_u32_le_at(bs, 0)\n    print rt_bytes_u32_le_at(bs, 3)\n",
+        "2\n0\n67305985\n0\n",
+    );
+}
+
+/// Item 7. A module with 64 or more functions is translated on parallel
+/// workers through a different module type. The JIT lane was recognised by
+/// the module's type name, which the workers' type did not match, so their
+/// code carried no bounds check: the read printed a value and exited 0.
+#[test]
+fn out_of_bounds_read_in_a_module_translated_on_workers_is_an_error() {
+    let mut program = String::new();
+    for i in 0..80 {
+        program.push_str(&format!("fn pad{i}(n: i64) -> i64:\n    n + {i}\n"));
+    }
+    program.push_str("fn pick(xs: [i64], k: i64) -> i64:\n    xs[k]\n");
+    program.push_str("fn main():\n    val xs = [1, 2, 3]\n    var t = 0\n");
+    for i in 0..80 {
+        program.push_str(&format!("    t = t + pad{i}(1)\n"));
+    }
+    program.push_str("    print \"start\"\n    print pick(xs, 7)\n    print \"after\"\n");
+    assert_error_parity(
+        "oob_workers.spl",
+        &program,
+        "array index out of bounds: index is 7 but length is 3",
+    );
+}
