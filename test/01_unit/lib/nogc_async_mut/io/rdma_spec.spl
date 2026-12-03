@@ -10,10 +10,29 @@ use std.spec.step
 
 use std.spec.*
 use std.io.rdma.{
-
+    rdma_config_disabled,
+    rdma_config_explicit,
+    rdma_is_enabled,
+    rdma_register_memory,
+    rdma_deregister_memory,
+    rdma_create_queue_pair,
+    rdma_poll_completion,
+    rdma_benchmark_report,
+    rdma_benchmark_line,
     rdma_provider_evidence,
     rdma_provider_hardware_ready,
     rdma_provider_readiness_reason
+}
+use std.io.rdma_loopback.{
+    RdmaError,
+    RdmaProviderRequest,
+    rdma_error_message,
+    rdma_select_provider,
+    rdma_choice_evidence,
+    RdmaLoopback,
+    RdmaSge,
+    RDMA_ACCESS_LOCAL_WRITE,
+    RDMA_ACCESS_REMOTE_WRITE
 }
 
 describe "RDMA provider hardware evidence":
@@ -104,3 +123,137 @@ describe "RDMA provider hardware evidence":
 
         expect(rdma_provider_readiness_reason(ready)).to_equal("ready")
         expect(rdma_provider_hardware_ready(ready)).to_equal(true)
+
+
+describe "RDMA configuration and registration model":
+    it "is disabled by default and enabled only with an explicit nonzero protection domain":
+        # @req REQ-SSPEC-LIB
+        step("builds the disabled, explicit and zero-domain configurations")
+        val off = rdma_config_disabled()
+        val on = rdma_config_explicit("rdma-test", 7u32)
+        val zero = rdma_config_explicit("rdma-test", 0u32)
+        expect(rdma_is_enabled(off)).to_equal(false)
+        expect(rdma_is_enabled(on)).to_equal(true)
+        expect(rdma_is_enabled(zero)).to_equal(false)
+
+    it "registers and deregisters memory only for an enabled config":
+        # @req REQ-SSPEC-LIB
+        step("registers memory under enabled and disabled configs")
+        val on = rdma_config_explicit("rdma-test", 7u32)
+        val region = rdma_register_memory(on, 5u64, 4096u64, 64u64, "owner")
+        val refused = rdma_register_memory(rdma_config_disabled(), 5u64, 4096u64, 64u64, "owner")
+        val null_addr = rdma_register_memory(on, 5u64, 0u64, 64u64, "owner")
+        val ended = rdma_deregister_memory(region)
+        expect(region.registered).to_equal(true)
+        expect(region.lkey).to_equal(5u32)
+        expect(region.rkey).to_equal(6u32)
+        expect(refused.registered).to_equal(false)
+        expect(null_addr.registered).to_equal(false)
+        expect(ended.registered).to_equal(false)
+        expect(ended.rkey).to_equal(0u32)
+
+    it "creates active queue pairs only for enabled configs with a nonzero id and fails completions otherwise":
+        # @req REQ-SSPEC-LIB
+        step("creates queue pairs and polls completions")
+        val on = rdma_config_explicit("rdma-test", 7u32)
+        val qp = rdma_create_queue_pair(on, 3u64, "owner")
+        val dead = rdma_create_queue_pair(rdma_config_disabled(), 3u64, "owner")
+        val zero_id = rdma_create_queue_pair(on, 0u64, "owner")
+        expect(qp.active).to_equal(true)
+        expect(qp.send_cq_id).to_equal(6u64)
+        expect(qp.recv_cq_id).to_equal(7u64)
+        expect(zero_id.active).to_equal(false)
+        expect(rdma_poll_completion(qp, 9u64, 128u64, true).ok).to_equal(true)
+        expect(rdma_poll_completion(qp, 9u64, 128u64, false).ok).to_equal(false)
+        expect(rdma_poll_completion(dead, 9u64, 128u64, true).ok).to_equal(false)
+
+    it "formats the benchmark comparison line":
+        # @req REQ-SSPEC-LIB
+        step("formats a benchmark report")
+        val report = rdma_benchmark_report("fixture", 10u64, 20u64, 300u64, 150u64, "loopback")
+        expect(rdma_benchmark_line(report)).to_equal("fixture: portable_rps=10, rdma_rps=20, portable_p95_us=300, rdma_p95_us=150, backend=loopback")
+
+describe "RDMA provider readiness reasons":
+    it "names the first missing hardware evidence for each device-mode gap":
+        # @req REQ-SSPEC-LIB
+        step("walks each evidence field in gate order")
+        val off = rdma_provider_evidence("off", "none", false, false, false, false, false, false, false, "", "")
+        val bad_mode = rdma_provider_evidence("weird", "simple-driver", true, true, true, true, true, true, true, "", "")
+        val other = rdma_provider_evidence("device", "libibverbs-host", true, true, true, true, true, true, true, "", "")
+        val no_pci = rdma_provider_evidence("device", "simple-driver", false, true, true, true, true, true, true, "", "")
+        val no_mr = rdma_provider_evidence("device", "simple-driver", true, false, true, true, true, true, true, "", "")
+        val no_pd = rdma_provider_evidence("device", "simple-driver", true, true, false, true, true, true, true, "", "")
+        val no_qp = rdma_provider_evidence("device", "simple-driver", true, true, true, false, true, true, true, "", "")
+        val no_cq = rdma_provider_evidence("device", "simple-driver", true, true, true, true, false, true, true, "", "")
+        val no_dma = rdma_provider_evidence("device", "simple-driver", true, true, true, true, true, false, true, "", "")
+        val no_iommu = rdma_provider_evidence("device", "simple-driver", true, true, true, true, true, true, false, "", "")
+        expect(rdma_provider_readiness_reason(off)).to_equal("rdma-off")
+        expect(rdma_provider_readiness_reason(bad_mode)).to_equal("unsupported-rdma-mode:weird")
+        expect(rdma_provider_readiness_reason(other)).to_equal("rdma-provider-not-simple-driver:libibverbs-host")
+        expect(rdma_provider_readiness_reason(no_pci)).to_equal("missing-rdma-pci-enumeration")
+        expect(rdma_provider_readiness_reason(no_mr)).to_equal("missing-rdma-memory-registration")
+        expect(rdma_provider_readiness_reason(no_pd)).to_equal("missing-rdma-protection-domain")
+        expect(rdma_provider_readiness_reason(no_qp)).to_equal("missing-rdma-queue-pair")
+        expect(rdma_provider_readiness_reason(no_cq)).to_equal("missing-rdma-completion-queue")
+        expect(rdma_provider_readiness_reason(no_dma)).to_equal("missing-rdma-dma-isolation")
+        expect(rdma_provider_readiness_reason(no_iommu)).to_equal("missing-rdma-iommu-or-broker")
+
+describe "RDMA provider selection":
+    it "selects the loopback provider when no device is present unless hardware is required":
+        # @req REQ-SSPEC-LIB
+        step("selects with zero devices under each request")
+        val auto = rdma_select_provider(RdmaProviderRequest.Auto, 0, true)
+        val lo = rdma_select_provider(RdmaProviderRequest.LoopbackOnly, 4, true)
+        expect(auto.is_ok()).to_equal(true)
+        expect(auto.unwrap().is_hardware).to_equal(false)
+        expect(auto.unwrap().name).to_equal("rdma-loopback-host")
+        expect(lo.unwrap().is_hardware).to_equal(false)
+
+    it "rejects a hardware-only request with a typed error when there is no library or device":
+        # @req REQ-SSPEC-LIB
+        step("requests hardware with no library and with no device")
+        val no_lib = rdma_select_provider(RdmaProviderRequest.HardwareOnly, 0, false)
+        val no_dev = rdma_select_provider(RdmaProviderRequest.HardwareOnly, 0, true)
+        expect(no_lib.is_err()).to_equal(true)
+        expect(no_dev.is_err()).to_equal(true)
+        expect(rdma_error_message(no_lib.unwrap_err())).to_equal("rdma: libibverbs is not available on this host")
+        expect(rdma_error_message(no_dev.unwrap_err())).to_equal("rdma: no RDMA device present (devs=0)")
+
+    it "selects the hardware provider only when a device exists and still never claims hardware readiness":
+        # @req REQ-SSPEC-LIB
+        step("selects hardware with one device and builds its evidence")
+        val hw = rdma_select_provider(RdmaProviderRequest.HardwareOnly, 1, true).unwrap()
+        val evidence = rdma_choice_evidence(hw, true, true, true)
+        expect(hw.is_hardware).to_equal(true)
+        expect(evidence.mode).to_equal("sffi-host")
+        expect(rdma_provider_hardware_ready(evidence)).to_equal(false)
+
+describe "RDMA loopback provider":
+    it "round-trips a send into a posted receive with data intact":
+        # @req REQ-SSPEC-LIB
+        step("registers two regions, posts a receive and sends")
+        var lb = RdmaLoopback.create()
+        val src = lb.reg_mr(8, RDMA_ACCESS_LOCAL_WRITE).unwrap()
+        val dst = lb.reg_mr(8, RDMA_ACCESS_LOCAL_WRITE).unwrap()
+        lb.write_mr(src, 0, [1u8, 2u8, 3u8, 4u8]).unwrap()
+        lb.post_recv(11, dst, 2, 4).unwrap()
+        lb.post_send(12, src, 0, 4).unwrap()
+        val done = lb.poll(8)
+        expect(done.len()).to_equal(2)
+        expect(lb.read_mr(dst, 2, 4).unwrap()).to_equal([1u8, 2u8, 3u8, 4u8])
+        expect(lb.read_mr(dst, 0, 2).unwrap()).to_equal([0u8, 0u8])
+        expect(lb.is_hardware()).to_equal(false)
+
+    it "rejects invalid handles, bounds, missing receives and missing remote-write access":
+        # @req REQ-SSPEC-LIB
+        step("drives each adverse path")
+        var lb = RdmaLoopback.create()
+        val a = lb.reg_mr(4, RDMA_ACCESS_LOCAL_WRITE).unwrap()
+        val b = lb.reg_mr(4, RDMA_ACCESS_LOCAL_WRITE).unwrap()
+        expect(lb.reg_mr(0, 0).is_err()).to_equal(true)
+        expect(lb.post_send(1, 99, 0, 1).unwrap_err()).to_equal(RdmaError.InvalidHandle)
+        expect(lb.post_send(1, a, 3, 4).unwrap_err()).to_equal(RdmaError.OutOfBounds)
+        expect(lb.post_send(1, a, 0, 4).unwrap_err()).to_equal(RdmaError.NoReceivePosted)
+        expect(lb.post_write(1, a, 0, 4, b, 0).unwrap_err()).to_equal(RdmaError.AccessDenied)
+        expect(lb.dereg_mr(a).unwrap()).to_equal(true)
+        expect(lb.dereg_mr(a).unwrap_err()).to_equal(RdmaError.InvalidHandle)

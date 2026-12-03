@@ -1,0 +1,112 @@
+# Purpose and audience: integration evidence that RDMA provider selection, the loopback provider and the readiness evidence work together without hardware.
+# @req REQ-SSPEC-LIB
+# research: doc/01_research/lib/networking/net_rdma_transport.md ; plan: doc/03_plan/lib/networking/net_rdma_transport.md ; design: doc/05_design/hardware/net_rdma_transport.md
+
+use std.spec.step
+use std.spec.*
+use std.io.rdma.{rdma_provider_hardware_ready, rdma_provider_readiness_reason}
+use std.io.rdma_loopback.{
+    RdmaError,
+    RdmaProviderRequest,
+    RdmaLoopback,
+    RdmaSge,
+    rdma_error_message,
+    rdma_select_provider,
+    rdma_choice_evidence,
+    RDMA_ACCESS_LOCAL_WRITE,
+    RDMA_ACCESS_REMOTE_WRITE
+}
+
+fn pattern(n: i64, seed: i64) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < n:
+        out.push(((i * 7 + seed) % 251).to_u8())
+        i = i + 1
+    out
+
+describe "RDMA host without an HCA":
+    it "selects loopback end to end and keeps hardware readiness false":
+        # @req REQ-SSPEC-LIB
+        step("select a provider for a host with the library but zero devices")
+        val choice = rdma_select_provider(RdmaProviderRequest.Auto, 0, true).unwrap()
+        val evidence = rdma_choice_evidence(choice, true, true, true)
+        expect(choice.is_hardware).to_equal(false)
+        expect(evidence.provider_name).to_equal("rdma-loopback-host")
+        expect(evidence.pci_enumerated).to_equal(false)
+        expect(rdma_provider_hardware_ready(evidence)).to_equal(false)
+        expect(rdma_provider_readiness_reason(evidence)).to_equal("rdma-not-hardware:sffi-host")
+
+    it "round-trips a 4 KiB send into a posted receive":
+        # @req REQ-SSPEC-LIB
+        step("send 4096 bytes through the loopback provider")
+        var lb = RdmaLoopback.create()
+        val src = lb.reg_mr(4096, RDMA_ACCESS_LOCAL_WRITE).unwrap()
+        val dst = lb.reg_mr(4096, RDMA_ACCESS_LOCAL_WRITE).unwrap()
+        val payload = pattern(4096, 3)
+        lb.write_mr(src, 0, payload).unwrap()
+        lb.post_recv(100, dst, 0, 4096).unwrap()
+        lb.post_send(101, src, 0, 4096).unwrap()
+        val done = lb.poll(4)
+        expect(done.len()).to_equal(2)
+        expect(done[0].wr_id).to_equal(100u64)
+        expect(done[1].wr_id).to_equal(101u64)
+        expect(done[0].byte_len).to_equal(4096u64)
+        expect(lb.read_mr(dst, 0, 4096).unwrap()).to_equal(payload)
+
+    it "writes into a remote region without a posted receive":
+        # @req REQ-SSPEC-LIB
+        step("RDMA-write 64 bytes into a remote-writable region")
+        var lb = RdmaLoopback.create()
+        val src = lb.reg_mr(64, RDMA_ACCESS_LOCAL_WRITE).unwrap()
+        val dst = lb.reg_mr(128, RDMA_ACCESS_REMOTE_WRITE).unwrap()
+        val payload = pattern(64, 9)
+        lb.write_mr(src, 0, payload).unwrap()
+        lb.post_write(7, src, 0, 64, dst, 32).unwrap()
+        expect(lb.read_mr(dst, 32, 64).unwrap()).to_equal(payload)
+        expect(lb.read_mr(dst, 0, 32).unwrap().len()).to_equal(32)
+        expect(lb.poll(4).len()).to_equal(1)
+
+    it "gathers scattered segments into one receive":
+        # @req REQ-SSPEC-LIB
+        step("gather three segments from two regions into one contiguous receive")
+        var lb = RdmaLoopback.create()
+        val a = lb.reg_mr(16, RDMA_ACCESS_LOCAL_WRITE).unwrap()
+        val b = lb.reg_mr(16, RDMA_ACCESS_LOCAL_WRITE).unwrap()
+        val dst = lb.reg_mr(32, RDMA_ACCESS_LOCAL_WRITE).unwrap()
+        lb.write_mr(a, 4, [1u8, 2u8, 3u8]).unwrap()
+        lb.write_mr(b, 0, [9u8, 8u8]).unwrap()
+        lb.write_mr(a, 10, [5u8]).unwrap()
+        lb.post_recv(1, dst, 0, 32).unwrap()
+        lb.post_send_sg(2, [RdmaSge(mr: a, offset: 4, len: 3), RdmaSge(mr: b, offset: 0, len: 2), RdmaSge(mr: a, offset: 10, len: 1)]).unwrap()
+        expect(lb.read_mr(dst, 0, 6).unwrap()).to_equal([1u8, 2u8, 3u8, 9u8, 8u8, 5u8])
+        expect(lb.poll(4)[0].byte_len).to_equal(6u64)
+
+    it "rejects a scatter-gather list with a bad segment and delivers nothing":
+        # @req REQ-SSPEC-LIB
+        step("gather with one out-of-bounds segment")
+        var lb = RdmaLoopback.create()
+        val a = lb.reg_mr(8, RDMA_ACCESS_LOCAL_WRITE).unwrap()
+        val dst = lb.reg_mr(32, RDMA_ACCESS_LOCAL_WRITE).unwrap()
+        lb.post_recv(1, dst, 0, 32).unwrap()
+        val r = lb.post_send_sg(2, [RdmaSge(mr: a, offset: 0, len: 4), RdmaSge(mr: a, offset: 6, len: 4)])
+        expect(r.unwrap_err()).to_equal(RdmaError.OutOfBounds)
+        expect(lb.poll(4).len()).to_equal(0)
+
+    it "refuses a message larger than the posted receive":
+        # @req REQ-SSPEC-LIB
+        step("send 8 bytes into a 4-byte receive")
+        var lb = RdmaLoopback.create()
+        val src = lb.reg_mr(8, RDMA_ACCESS_LOCAL_WRITE).unwrap()
+        val dst = lb.reg_mr(8, RDMA_ACCESS_LOCAL_WRITE).unwrap()
+        lb.post_recv(1, dst, 0, 4).unwrap()
+        expect(lb.post_send(2, src, 0, 8).unwrap_err()).to_equal(RdmaError.OutOfBounds)
+
+describe "RDMA hardware-only request without a device":
+    it "fails with a typed error instead of falling back to loopback":
+        # @req REQ-SSPEC-LIB
+        step("request hardware on a host with the library and devs=0")
+        val r = rdma_select_provider(RdmaProviderRequest.HardwareOnly, 0, true)
+        expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err()).to_equal(RdmaError.NoDevice)
+        expect(rdma_error_message(r.unwrap_err())).to_contain("devs=0")
