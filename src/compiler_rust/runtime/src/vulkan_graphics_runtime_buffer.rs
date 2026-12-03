@@ -3,8 +3,8 @@ use super::vulkan_graphics_runtime_core::{alloc_handle, BufferUsage, VulkanBuffe
 #[cfg(feature = "vulkan")]
 use std::sync::Arc;
 use crate::value::{
-    byte_array_bytes, byte_array_write, rt_array_get, rt_array_len, rt_array_new, rt_array_push, rt_byte_array_new,
-    rt_byte_array_new_len, word_array_le_bytes, HeapObjectType, RuntimeArray, RuntimeValue,
+    byte_array_bytes, byte_array_write, rt_array_get, rt_array_len, rt_array_new, rt_array_new_uninit,
+    rt_byte_array_new, rt_byte_array_new_len, word_array_le_bytes, HeapObjectType, RuntimeArray, RuntimeValue,
 };
 
 // Raw-ABI transfer ceiling. Sized from the two DEFAULT render targets, not
@@ -660,6 +660,102 @@ pub extern "C" fn rt_vulkan_copy_from_buffer_array(
 /// legitimately-0 checksum, and a fail-open here silently redisplays the
 /// PREVIOUS frame's pixels while marking the host mirror valid. A real
 /// checksum is always in [0, 2^31-2], so -1 is unambiguous.
+/// Unpack little-endian `u32` pixel bytes into tagged `RuntimeValue` slots and
+/// return the `sum % 2147483647` identity checksum.
+///
+/// Every `u32` is non-negative and strictly below `2^60`, so its tagged
+/// `RuntimeValue` is always the inline `(px << 3)` representation (never heap-
+/// boxed), and addition modulo `2147483647` is a ring homomorphism so a single
+/// `u64` sum reduced once at the end is bit-identical to the sequential fold.
+#[cfg(any(feature = "vulkan", test))]
+fn unpack_u32_pixels_to_slots_and_checksum(slots: &mut [RuntimeValue], bytes: &[u8]) -> i64 {
+    if bytes.len() != slots.len().saturating_mul(4) {
+        return -1;
+    }
+    if slots.len() > (MAX_RAW_TRANSFER_BYTES as usize) / 4 {
+        return -1;
+    }
+    const {
+        assert!(std::mem::size_of::<RuntimeValue>() == 8);
+        assert!(std::mem::align_of::<RuntimeValue>() == 8);
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    let (mut sum, offset_px) = unsafe {
+        use std::arch::aarch64::*;
+        let mut src_ptr = bytes.as_ptr();
+        let mut dst_ptr = slots.as_mut_ptr() as *mut u64;
+        let simd_px = slots.len() & !7;
+        let mut acc0 = vdupq_n_u64(0);
+        let mut acc1 = vdupq_n_u64(0);
+        let mut i = 0usize;
+        while i < simd_px {
+            let v0 = core::ptr::read_unaligned(src_ptr as *const uint32x4_t);
+            let v1 = core::ptr::read_unaligned(src_ptr.add(16) as *const uint32x4_t);
+            let lo0 = vmovl_u32(vget_low_u32(v0));
+            let hi0 = vmovl_high_u32(v0);
+            let lo1 = vmovl_u32(vget_low_u32(v1));
+            let hi1 = vmovl_high_u32(v1);
+            acc0 = vaddq_u64(acc0, vaddq_u64(lo0, hi0));
+            acc1 = vaddq_u64(acc1, vaddq_u64(lo1, hi1));
+            core::ptr::write_unaligned(dst_ptr as *mut uint64x2_t, vshlq_n_u64::<3>(lo0));
+            core::ptr::write_unaligned(dst_ptr.add(2) as *mut uint64x2_t, vshlq_n_u64::<3>(hi0));
+            core::ptr::write_unaligned(dst_ptr.add(4) as *mut uint64x2_t, vshlq_n_u64::<3>(lo1));
+            core::ptr::write_unaligned(dst_ptr.add(6) as *mut uint64x2_t, vshlq_n_u64::<3>(hi1));
+            src_ptr = src_ptr.add(32);
+            dst_ptr = dst_ptr.add(8);
+            i += 8;
+        }
+        (vaddvq_u64(vaddq_u64(acc0, acc1)), simd_px)
+    };
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    let (mut sum, offset_px): (u64, usize) = (0, 0);
+
+    for (slot, chunk) in slots[offset_px..].iter_mut().zip(bytes[offset_px * 4..].chunks_exact(4)) {
+        let px = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as u64;
+        *slot = RuntimeValue::from_raw(px << 3);
+        sum += px;
+    }
+    (sum % 2_147_483_647u64) as i64
+}
+
+#[cfg(any(feature = "vulkan", test))]
+fn checksum_u32_bytes(bytes: &[u8]) -> i64 {
+    if bytes.len() % 4 != 0 || bytes.len() > MAX_RAW_TRANSFER_BYTES as usize {
+        return -1;
+    }
+    let pixel_count = bytes.len() / 4;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    let (mut sum, offset_px) = unsafe {
+        use std::arch::aarch64::*;
+        let mut src_ptr = bytes.as_ptr();
+        let simd_px = pixel_count & !7;
+        let mut acc0 = vdupq_n_u64(0);
+        let mut acc1 = vdupq_n_u64(0);
+        let mut i = 0usize;
+        while i < simd_px {
+            let v0 = core::ptr::read_unaligned(src_ptr as *const uint32x4_t);
+            let v1 = core::ptr::read_unaligned(src_ptr.add(16) as *const uint32x4_t);
+            let lo0 = vmovl_u32(vget_low_u32(v0));
+            let hi0 = vmovl_high_u32(v0);
+            let lo1 = vmovl_u32(vget_low_u32(v1));
+            let hi1 = vmovl_high_u32(v1);
+            acc0 = vaddq_u64(acc0, vaddq_u64(lo0, hi0));
+            acc1 = vaddq_u64(acc1, vaddq_u64(lo1, hi1));
+            src_ptr = src_ptr.add(32);
+            i += 8;
+        }
+        (vaddvq_u64(vaddq_u64(acc0, acc1)), simd_px)
+    };
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    let (mut sum, offset_px): (u64, usize) = (0, 0);
+
+    for chunk in bytes[offset_px * 4..].chunks_exact(4) {
+        let px = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as u64;
+        sum += px;
+    }
+    (sum % 2_147_483_647u64) as i64
+}
+
 #[no_mangle]
 #[cfg(feature = "vulkan")]
 pub extern "C" fn rt_vulkan_readback_u32_checksum(
@@ -720,24 +816,9 @@ pub extern "C" fn rt_vulkan_readback_u32_checksum(
                 return -1i64;
             }
             let t_slot = std::time::Instant::now();
-            // The checksum is defined as the sequential fold
-            // `acc = (acc + px) % 2147483647`. Every `px` is non-negative, and
-            // addition modulo M is a ring homomorphism, so that fold is
-            // exactly `(sum of px) % M`. Summing first and reducing ONCE is
-            // therefore byte-identical to the old result while removing a
-            // 64-bit integer division from the per-pixel dependency chain —
-            // the division, not the memory traffic, dominated this loop.
-            // A u128 accumulator cannot overflow for any transfer this runtime
-            // admits: MAX_RAW_TRANSFER_BYTES caps the count at 2^26 pixels and
-            // each px is below 2^32.
-            let mut sum: u128 = 0;
-            for (slot, chunk) in slots.iter_mut().zip(bytes.chunks_exact(4)) {
-                let px = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as i64;
-                *slot = RuntimeValue::from_int(px);
-                sum += px as u128;
-            }
+            let checksum = unpack_u32_pixels_to_slots_and_checksum(slots, bytes);
             t_slot_us = t_slot.elapsed().as_micros();
-            (sum % 2_147_483_647u128) as i64
+            checksum
         }) {
             Ok(v) => v,
             Err(_) => return -1,
@@ -958,15 +1039,31 @@ pub extern "C" fn rt_vulkan_readback_u32_array(handle: i64, pixel_count: i64, of
         Some(end) if end as u64 <= buf.size() => {}
         _ => return rt_array_new(0),
     }
-    let Ok(downloaded) = buf.download_range(offset as u64, byte_count as u64) else {
+    let array = rt_array_new_uninit(pixel_count as u64);
+    if array.is_nil() {
+        return rt_array_new(0);
+    }
+    let Some(arr) = crate::value::heap::get_typed_ptr_mut::<RuntimeArray>(array, HeapObjectType::Array) else {
         return rt_array_new(0);
     };
-    let array = rt_array_new(pixel_count as u64);
-    for chunk in downloaded.chunks_exact(4) {
-        let px = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        rt_array_push(array, RuntimeValue::from_int(i64::from(px)));
+    let data_ptr = unsafe { (*arr).data };
+    if data_ptr.is_null() {
+        return rt_array_new(0);
     }
-    array
+    let slots = unsafe { std::slice::from_raw_parts_mut(data_ptr, pixel_count as usize) };
+    let filled = buf.download_range_with(offset as u64, byte_count as u64, |bytes| {
+        if bytes.len() as i64 != byte_count {
+            return -1i64;
+        }
+        unpack_u32_pixels_to_slots_and_checksum(slots, bytes)
+    });
+    match filled {
+        Ok(c) if c >= 0 => {
+            unsafe { (*arr).len = pixel_count as u64 };
+            array
+        }
+        _ => rt_array_new(0),
+    }
 }
 
 #[no_mangle]
@@ -1000,15 +1097,15 @@ pub extern "C" fn rt_vulkan_readback_u32_array_checksum(handle: i64, pixel_count
         Some(end) if end as u64 <= buf.size() => {}
         _ => return -1,
     }
-    let Ok(downloaded) = buf.download_range(offset as u64, byte_count as u64) else {
-        return -1;
-    };
-    let mut checksum: i64 = 0;
-    for chunk in downloaded.chunks_exact(4) {
-        let px = i64::from(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        checksum = (checksum + px) % 2_147_483_647;
+    match buf.download_range_with(offset as u64, byte_count as u64, |bytes| {
+        if bytes.len() as i64 != byte_count {
+            return -1i64;
+        }
+        checksum_u32_bytes(bytes)
+    }) {
+        Ok(c) => c,
+        Err(_) => -1,
     }
-    checksum
 }
 
 #[no_mangle]
@@ -1059,10 +1156,56 @@ pub extern "C" fn rt_vulkan_copy_buffer(_dst: i64, _src: i64, _size: i64) -> i64
 #[cfg(test)]
 mod tests {
     use super::{
-        rt_vulkan_copy_from_buffer_regions_raw, rt_vulkan_copy_from_buffer_strided_raw, rt_vulkan_copy_to_buffer_raw,
-        rt_vulkan_read_buffer_bytes, MAX_RAW_TRANSFER_BYTES,
+        checksum_u32_bytes, rt_vulkan_copy_from_buffer_regions_raw, rt_vulkan_copy_from_buffer_strided_raw,
+        rt_vulkan_copy_to_buffer_raw, rt_vulkan_read_buffer_bytes, unpack_u32_pixels_to_slots_and_checksum,
+        MAX_RAW_TRANSFER_BYTES,
     };
-    use crate::value::{byte_array_bytes, rt_array_len};
+    use crate::value::{byte_array_bytes, rt_array_len, RuntimeValue};
+
+    #[test]
+    fn unpack_u32_pixels_matches_scalar_fold_across_lengths_and_alignment() {
+        let edge_pixels: [u32; 19] = [
+            0,
+            1,
+            0x00FF_FFFF,
+            0x7FFF_FFFF,
+            0x8000_0000,
+            0xFF10_2030,
+            0xFFFF_FFFF,
+            42,
+            0x1234_5678,
+            0x9ABC_DEF0,
+            0x0000_0100,
+            0x0102_0304,
+            0x8080_8080,
+            0x7F7F_7F7F,
+            0xDEAD_BEEF,
+            0xCAFE_BABE,
+            0,
+            u32::MAX,
+            123_456_789,
+        ];
+        // Test unaligned byte slice (+1 offset) and every length 0..=19 to exercise
+        // SIMD body + scalar tail + empty input.
+        let mut backing = vec![0xAAu8; 1 + edge_pixels.len() * 4];
+        for (i, &px) in edge_pixels.iter().enumerate() {
+            backing[1 + i * 4..1 + (i + 1) * 4].copy_from_slice(&px.to_le_bytes());
+        }
+        for len in 0..=edge_pixels.len() {
+            let bytes = &backing[1..1 + len * 4];
+            let mut slots = vec![RuntimeValue::NIL; len];
+            let got = unpack_u32_pixels_to_slots_and_checksum(&mut slots, bytes);
+            let got_ck = checksum_u32_bytes(bytes);
+
+            let mut expected_ck: i64 = 0;
+            for (idx, &px) in edge_pixels[..len].iter().enumerate() {
+                assert_eq!(slots[idx], RuntimeValue::from_int(i64::from(px)));
+                expected_ck = (expected_ck + i64::from(px)) % 2_147_483_647;
+            }
+            assert_eq!(got, expected_ck);
+            assert_eq!(got_ck, expected_ck);
+        }
+    }
 
     #[test]
     fn read_buffer_bytes_rejects_invalid_ranges_with_empty_bytes() {

@@ -551,7 +551,7 @@ impl VulkanBuffer {
         device.ensure_buffer_io_available()?;
         if std::env::var("SIMPLE_VK_DL_TRACE").as_deref() == Ok("1") {
             let t0 = std::time::Instant::now();
-            let staging = StagingBuffer::new(Arc::clone(&device), size)?;
+            let staging = StagingBuffer::new_download(Arc::clone(&device), size)?;
             let t_alloc = t0.elapsed().as_micros();
             let t1 = std::time::Instant::now();
             self.copy_to_staging(&device, &staging, offset, size)?;
@@ -565,7 +565,7 @@ impl VulkanBuffer {
             );
             return out;
         }
-        let staging = StagingBuffer::new(Arc::clone(&device), size)?;
+        let staging = StagingBuffer::new_download(Arc::clone(&device), size)?;
         self.copy_to_staging(&device, &staging, offset, size)?;
         staging.read(size as usize)
     }
@@ -608,7 +608,7 @@ impl VulkanBuffer {
             _ => false,
         };
         if !reused {
-            *cache = Some(StagingBuffer::new(Arc::clone(&device), size)?);
+            *cache = Some(StagingBuffer::new_download(Arc::clone(&device), size)?);
         }
         let staging = cache
             .as_ref()
@@ -643,7 +643,7 @@ impl VulkanBuffer {
         let device = self.device()?;
         let _direct_compute = device.direct_compute_gate().lock();
         device.ensure_buffer_io_available()?;
-        let staging = StagingBuffer::new(Arc::clone(&device), packed_size)?;
+        let staging = StagingBuffer::new_download(Arc::clone(&device), packed_size)?;
         self.copy_rows_to_staging(&device, &staging, src_offset, row_bytes, row_count, src_stride)?;
         staging.read(packed_size as usize)
     }
@@ -659,7 +659,7 @@ impl VulkanBuffer {
         let device = self.device()?;
         let _direct_compute = device.direct_compute_gate().lock();
         device.ensure_buffer_io_available()?;
-        let staging = StagingBuffer::new(Arc::clone(&device), packed_size)?;
+        let staging = StagingBuffer::new_download(Arc::clone(&device), packed_size)?;
         self.copy_regions_to_staging(&device, &staging, regions)?;
         staging.read(packed_size as usize)
     }
@@ -883,6 +883,24 @@ pub struct StagingBuffer {
 
 impl StagingBuffer {
     pub fn new(device: Arc<VulkanDevice>, size: u64) -> VulkanResult<Self> {
+        Self::new_with_location(device, size, MemoryLocation::CpuToGpu, "staging_buffer")
+    }
+
+    /// Staging buffer for GPU-to-CPU downloads.
+    ///
+    /// Uses `MemoryLocation::GpuToCpu` (`HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`)
+    /// instead of write-combined `CpuToGpu` so CPU readback loops hit host cache
+    /// rather than stalling on uncached loads.
+    pub fn new_download(device: Arc<VulkanDevice>, size: u64) -> VulkanResult<Self> {
+        Self::new_with_location(device, size, MemoryLocation::GpuToCpu, "download_staging_buffer")
+    }
+
+    fn new_with_location(
+        device: Arc<VulkanDevice>,
+        size: u64,
+        location: MemoryLocation,
+        alloc_name: &'static str,
+    ) -> VulkanResult<Self> {
         let buffer_info = vk::BufferCreateInfo::default()
             .size(size)
             .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
@@ -898,9 +916,9 @@ impl StagingBuffer {
         let requirements = unsafe { device.handle().get_buffer_memory_requirements(buffer) };
 
         let allocation = device.allocator().lock().allocate(&AllocationCreateDesc {
-            name: "staging_buffer",
+            name: alloc_name,
             requirements,
-            location: MemoryLocation::CpuToGpu,
+            location,
             linear: true,
             allocation_scheme: AllocationScheme::GpuAllocatorManaged,
         })?;
@@ -918,6 +936,25 @@ impl StagingBuffer {
             allocation: Some(allocation),
             size,
         })
+    }
+
+    fn invalidate_if_noncoherent(&self, allocation: &Allocation) -> VulkanResult<()> {
+        if allocation
+            .memory_properties()
+            .contains(vk::MemoryPropertyFlags::HOST_COHERENT)
+        {
+            return Ok(());
+        }
+        let range = vk::MappedMemoryRange::default()
+            .memory(unsafe { allocation.memory() })
+            .offset(0)
+            .size(vk::WHOLE_SIZE);
+        unsafe {
+            self.device
+                .handle()
+                .invalidate_mapped_memory_ranges(&[range])
+                .map_err(|e| VulkanError::BufferError(format!("Invalidate staging: {:?}", e)))
+        }
     }
 
     pub fn handle(&self) -> vk::Buffer {
@@ -952,6 +989,7 @@ impl StagingBuffer {
         let Some(allocation) = &self.allocation else {
             return Err(VulkanError::NotMapped);
         };
+        self.invalidate_if_noncoherent(allocation)?;
         let Some(ptr) = allocation.mapped_ptr() else {
             return Err(VulkanError::NotMapped);
         };
@@ -973,19 +1011,8 @@ impl StagingBuffer {
 
     /// Read data from staging buffer
     pub fn read(&self, size: usize) -> VulkanResult<Vec<u8>> {
-        if let Some(allocation) = &self.allocation {
-            if let Some(ptr) = allocation.mapped_ptr() {
-                let mut data = vec![0u8; size];
-                unsafe {
-                    std::ptr::copy_nonoverlapping(ptr.as_ptr() as *const u8, data.as_mut_ptr(), size);
-                }
-                Ok(data)
-            } else {
-                Err(VulkanError::NotMapped)
-            }
-        } else {
-            Err(VulkanError::NotMapped)
-        }
+        let mapped = self.mapped_slice(size)?;
+        Ok(mapped.to_vec())
     }
 }
 

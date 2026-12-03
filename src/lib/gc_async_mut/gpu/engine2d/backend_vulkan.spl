@@ -3126,12 +3126,15 @@ impl RenderBackend for VulkanBackend:
                 if self._can_delegate_cpu_fallback_readback():
                     return self._readback_cpu_fallback_host()
                 return engine2d_readback([], "readback_failed")
-            # Seed the host mirror from the download that just happened. Before
-            # this, an offscreen frame that read pixels and then presented paid
-            # for the SAME surface twice -- 48% of a 900x760 web frame -- to
-            # refresh a mirror no offscreen caller reads. `pixels` stays the
-            # caller's; the mirror takes its own copy (`_store_host_mirror`).
-            if not self._store_host_mirror(pixels):
+            # Seed the host mirror only when this backend already maintains one
+            # (present() / _refresh_host_full() was used) or on the
+            # interpreter where the bind is by-value. Offscreen callers that
+            # only call read_pixels_with_source() (IDE, GUI content, web)
+            # otherwise pay a 65 MB allocation + ~2.5 ms slot copy at 4K for a
+            # mirror they never read; if present() or a clean re-read is later
+            # called, it downloads from device on demand.
+            val keep_mirror = self.host_mirror_valid or gpu_sffi_uses_interpreter_array_abi()
+            if not keep_mirror or not self._store_host_mirror(pixels):
                 # No mirror for this frame: present() downloads it itself.
                 self.host_mirror_valid = false
                 self.host_mirror_frame_fresh = false
@@ -3151,26 +3154,41 @@ impl RenderBackend for VulkanBackend:
                 backend_handle: self.d_framebuffer,
                 device_identity: self.session.device,
                 pixel_count: pixels.len().to_i64(), checksum: checksum)
-        # A clean frame downloads nothing and patches nothing.
+        # A clean frame downloads nothing and patches nothing when the host
+        # mirror is populated; otherwise read directly from device.
         self.damage_rect_px = 0
         self.mirror_copy_iterations = 0
-        var copy: [u32] = [0u32; self.w * self.h]
-        if self.host_buf.len() == self.w * self.h:
+        if self.host_mirror_valid and self.host_buf.len() == self.w * self.h:
+            var copy: [u32] = [0u32; self.w * self.h]
             if not vulkan_sffi_copy_u32_into(copy, self.host_buf, self.w * self.h):
                 return engine2d_readback([], "readback_failed")
-        if self.cpu_fallback_used:
-            engine2d_readback(copy, "cpu_fallback")
-        else:
+            if self.cpu_fallback_used:
+                return engine2d_readback(copy, "cpu_fallback")
             # The cache was refreshed by a completed device-to-host copy. This
             # is not swapchain/device presentation; preserve that distinction.
             # The checksum was computed during that refresh — reuse it instead
             # of re-running the O(n) modulo loop over the copy.
-            Engine2DReadback(
+            return Engine2DReadback(
                 pixels: copy, source: "host_cache_after_device_copy",
                 backend_handle: self.d_framebuffer,
                 device_identity: self.session.device,
                 pixel_count: copy.len().to_i64(),
                 checksum: self.last_host_checksum)
+        var clean_pixels: [u32] = [0u32; self.w * self.h]
+        val clean_checksum = vulkan_sffi_readback_u32_into(
+            clean_pixels, self.d_framebuffer, self.w * self.h, 0)
+        if clean_checksum < 0:
+            if self._can_delegate_cpu_fallback_readback():
+                return self._readback_cpu_fallback_host()
+            return engine2d_readback([], "readback_failed")
+        if self.cpu_fallback_used:
+            return engine2d_readback(clean_pixels, "cpu_fallback")
+        Engine2DReadback(
+            pixels: clean_pixels, source: "device_readback",
+            backend_handle: self.d_framebuffer,
+            device_identity: self.session.device,
+            pixel_count: clean_pixels.len().to_i64(),
+            checksum: clean_checksum)
 
     fn width() -> i32:
         self.w

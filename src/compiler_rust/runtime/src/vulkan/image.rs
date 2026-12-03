@@ -338,7 +338,7 @@ impl VulkanImage {
 
         let _direct_compute = self.device.direct_compute_gate().lock();
         self.device.ensure_buffer_io_available()?;
-        let staging = StagingBuffer::new(self.device.clone(), data.len() as u64)?;
+        let staging = StagingBuffer::new_download(self.device.clone(), data.len() as u64)?;
 
         let cmd = self.device.begin_transfer_command()?;
 
