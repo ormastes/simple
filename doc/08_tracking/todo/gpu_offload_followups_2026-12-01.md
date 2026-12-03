@@ -228,10 +228,10 @@ end of the band was measured in the same lane and stays at 1920x1080
     different-colour download, 2,500 frames whose colour changes every frame
     and 600 steady frames. The rate before the fix was 2 of 10 runs.
   - 800-803: found by the same run.
-- 2026-12-03, row 512 (`cuda` part fixed, `cuda_vulkan` part moves to 801):
+- 2026-12-03, row 512 (`cuda` lane measured 50 of 50; row left open for the coordinator, `cuda_vulkan` not re-measured):
   every remaining failure read `after 8 cuCtxCreate attempt(s), 3150 ms
-  backoff`. Each attempt is an independent draw while no order-10 block is
-  free, so the retry now spends its 10 s ceiling on attempts (50, 100, then
+  backoff`. Each attempt is an independent draw while free high-order blocks are
+  scarce, so the retry now spends its 10 s ceiling on attempts (50, 100, then
   200 ms apart). Fresh processes naming `cuda`, base and fix alternated: base
   62 of 70 on the device, fix 50 of 50. `vkCreateDevice` keeps its 8-attempt
   policy; the 7 of 25 `cuda_vulkan` count was not re-measured. Record:

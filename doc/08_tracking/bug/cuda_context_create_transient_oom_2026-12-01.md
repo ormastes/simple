@@ -90,9 +90,9 @@ make `vkCreateDevice` fail in other processes.)
      first attempt (attempt time included) plus the next backoff would pass
      `CUDA_CTX_CREATE_RETRY_CEILING_MS` = 10 s, whichever comes first. The check
      runs before each retry, so a call can still end up to one attempt's duration
-     past 10 s (the scripted 3 s-per-attempt case ends at 12350 ms); the same limits as the
-     `vkCreateDevice` retry, so a named `cuda_vulkan` call is bounded in both
-     phases. `cuda_ctx_create_attempts` reads wall time through a `now_ms` closure.
+     past 10 s (the scripted 3 s-per-attempt case ends at 12350 ms). Until 2026-12-03 these were the limits of the
+     `vkCreateDevice` retry too; that retry keeps 8 attempts, and both phases of a named `cuda_vulkan` call stay bounded by a 10 s ceiling each.
+     `cuda_ctx_create_attempts` reads wall time through a `now_ms` closure.
    - The success path makes one call and never sleeps.
 2. **CUresult surfaced.** `CudaSession.init_failure_text()` gives the CUresult
    name, attempt count and backoff. `cuda_shared_session_error()` passes it
@@ -165,10 +165,11 @@ not contention for the device.
 Measured with plain C (`cuInit`, `cuDeviceGet`, `cuCtxCreate_v2`), one fresh
 process per run, arms alternated:
 
-- **The driver needs a free order-10 (4 MiB) block, not order-9.** One-shot
-  creates: 41 of 43 succeeded when `/proc/buddyinfo` showed a free order-10
-  block at launch, 57 of 77 when it showed none. With none, success depends on
-  compaction inside the driver's allocation.
+- **It tracks how scarce free high-order blocks are.** Unprimed one-shot
+  creates, by `/proc/buddyinfo` zone Normal at launch: 17 of 17 succeeded with
+  a free order-10 (4 MiB) block, 10 of 12 with order-9 blocks but no order-10,
+  and 4 of 11 with neither. This is a correlation from a snapshot taken before
+  the launch; the size the driver asks for was not established.
 - **Each attempt is an independent draw; sleeping longer buys nothing.**
   Retrying until success (30 s wall, 50 processes per arm), the attempts needed
   were the same at an 800 ms and a 250 ms cadence (median 5.5 in both, range 2
@@ -194,7 +195,7 @@ reads `src/lib` from the measuring worktree). One fresh process per run
 creates a 256x256 engine with `create_with_backend("cuda")`, draws 2 frames
 and reads each back. Base `5f2c3575639` and fix alternate per process, and
 the order alternates per pair. Load 27 to 43, 8 to 13 of 25 launches per arm
-with no free order-10 block.
+with no free order-10 block at launch.
 
 | run | base: 2 of 2 frames from the device | fix |
 |---|---|---|
@@ -213,7 +214,7 @@ The new case scripts 19 OUT_OF_MEMORY results at 150 ms each and then a handle
 (recovers on attempt 20 at 6550 ms), and a host that never recovers (stops
 after 30 attempts at 10050 ms with status 2).
 
-Residual: a host that frees no 4 MiB block within 10 s still fails, with the
+Residual: a host where no attempt succeeds within 10 s still fails, with the
 CUresult text. `vkCreateDevice` keeps its own 8-attempt, 800 ms policy
 (`VK_CREATE_DEVICE_MAX_ATTEMPTS`); the cadence result above was measured for
 `cuCtxCreate` only, so the `cuda_vulkan` and `vulkan` lanes were not changed

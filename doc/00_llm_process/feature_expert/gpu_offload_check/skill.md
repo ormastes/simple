@@ -687,7 +687,7 @@ Template: `.spipe/spipe/doc/00_llm_process/template/feature_skill.md`
 `cuCtxCreate` returns `CUDA_ERROR_OUT_OF_MEMORY` (-2) when the NVIDIA kernel driver
 cannot allocate a graphics-context buffer (`NVRM ... kgrctxAllocMainCtxBuffer
 NV_ERR_NO_MEMORY` in `journalctl -k`). It tracks host memory fragmentation:
-check for 0 free order-10 (4 MiB) blocks in `/proc/buddyinfo` (column 15 of zone Normal). A plain C program fails
+check for 0 free order-9 and order-10 blocks in `/proc/buddyinfo` (columns 14 and 15 of zone Normal). A plain C program fails
 the same way, so it is not a seed or lib bug. `CudaSession.init` retries -2
 every 50, 100, then 200 ms up to a 10 s wall ceiling (each attempt is an independent draw, so the ceiling goes to attempts, not sleep; 2026-12-03), and the probe reason names the
 CUresult, attempt count and backoff. Before calling a lane red, read the reason
