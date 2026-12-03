@@ -7729,3 +7729,32 @@ Probe `canvas_chrome/canvas_text2_probe.html`; spec `canvas_text2_chrome_spec.sp
 | square-cap dots, dash [0,12] lw 6 | (alpha) | 108 px off (255) | 0 px off (0) |
 
 Edges are within 1 px (rotated text exact), ink within 2%. All canvas_chrome specs run on the final tree: clip_grad 8, dash 7, path_fill 6, stroke 10, text 8, text2 6, `canvas_api_spec` 65/71 (same 6 pre-existing f64 text-format failures). Trap: `git checkout -- .` to "clean" a tracked-files diff reverts uncommitted work; re-applying the edit script recovered it.
+
+## 2026-12-03: GPU-paint route frame 2 reset — the first frame is keyed before the device is parked
+
+Trap: `_web_draw_ir_choose_route` keys the route state on `web_draw_ir_route_key`,
+which includes the PARKED engine's device token
+(`_web_fast_engine_cached_device_token`). On frame 1 of a page no engine is
+parked yet, so the token is `""`; that frame parks the vulkan engine, and frame 2's
+key names `vulkan;owner=..;surface=..;device=..`. Frame 2 therefore opened a
+fresh state: `sample_count` 1,1,2,3 over four frames instead of 1,2,3,3.
+Measured on the vulkan,cuda seed `f43f68c218e` with a no-canvas page, on the
+release tip AND on pre-#13953 `eb046187787^1` — not a #13953 regression. On a
+no-device host the token stays `""` and the bug does not show, so specs written
+there were green.
+
+Fix (`work/gpu-route-frame2-reset-20261203`): at the end of a sampling frame
+whose entry token was `""`, move the state to the device key, but only if the
+gpu readback is bound to the parked owner
+(`_web_fast_engine_validated_device_token`), its device matches the state's
+proved `device_identity`, and nothing latched a failure (pixels, both device
+proofs, commands, readback absence). A failed first frame stays behind and the
+device key re-arms fresh; a token change from device A to device B still re-arms.
+Pinned by `web_draw_ir_route_key_generation_independence_spec.spl`
+(`1,2,3,3,3,` over five frames on the vulkan seed).
+
+Open, for evidence only: the cold frame-1 sample now counts. Its upload leg runs
+first and absorbs device init (single run: upload p95 2.42 s vs p50 62 ms on a
+120x60 page), and p95 is the max, so `should_offload` can flip to true on a cold
+outlier. Routing is NOT affected — `_web_draw_ir_device_authorized` (pixels +
+gpu proof + commands) authorizes the steady gpu route, not the timing margin.
