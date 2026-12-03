@@ -1,0 +1,336 @@
+# GenArena<T> hardened safety & PTR-LIFE-01 acceptance tests.
+#
+# Verifies:
+# - Monotonic per-arena owner_id isolation (foreign handle -> WrongOwner)
+# - Read-only frozen lookup mutates zero diagnostic counters
+# - reset_incarnation invalidates all prior handles with RetiredOwner
+# - Bounded max_generation permanently retires exhausted slots without wrapping
+# - Negative/out-of-range bounds handling and zero-value vs absent distinction
+# - Growth across many slots
+
+use std.spec
+use std.mem.gen_arena.{
+    GEN_ARENA_DEFAULT_MAX_GENERATION,
+    GenArena,
+    GenHandle,
+    GenHandleStatus,
+    ScopedGenHandle
+}
+
+fn _status_tag(st: GenHandleStatus) -> text:
+    match st:
+        case GenHandleStatus.Valid: "valid"
+        case GenHandleStatus.OutOfRange: "out_of_range"
+        case GenHandleStatus.WrongOwner: "wrong_owner"
+        case GenHandleStatus.RetiredOwner: "retired_owner"
+        case GenHandleStatus.SlotFree: "slot_free"
+        case GenHandleStatus.StaleGeneration: "stale_generation"
+        case GenHandleStatus.GenerationExhausted: "generation_exhausted"
+
+fn _result_tag(res: Result<bool, GenHandleStatus>) -> text:
+    match res:
+        case Ok(v):
+            if v: "ok_true" else: "ok_false"
+        case Err(st):
+            "err:" + _status_tag(st)
+
+describe "GenArena<T> hardened PTR-LIFE-01":
+
+    it "assigns distinct monotonic owner_ids and rejects foreign handles with identical slot/gen":
+        var arena_a = GenArena<i64>.new()
+        var arena_b = GenArena<i64>.new()
+
+        expect(arena_a.owner_id).to_be_greater_than(0)
+        expect(arena_b.owner_id).to_be_greater_than(arena_a.owner_id)
+        expect(arena_a.incarnation).to_equal(1)
+        expect(arena_b.incarnation).to_equal(1)
+        expect(arena_a.max_generation).to_equal(GEN_ARENA_DEFAULT_MAX_GENERATION)
+
+        # Allocate first slot in both arenas: identical idx=0, generation=1, incarnation=1.
+        val ha = arena_a.alloc_scoped(111)
+        val hb = arena_b.alloc_scoped(222)
+        expect(ha.idx).to_equal(0)
+        expect(hb.idx).to_equal(0)
+        expect(ha.generation).to_equal(1)
+        expect(hb.generation).to_equal(1)
+        expect(ha.owner_id != hb.owner_id).to_equal(true)
+
+        # Foreign handle rejected by arena_a; arena_a's own slot 0 value is untouched.
+        expect(_status_tag(arena_a.check_scoped(hb))).to_equal("wrong_owner")
+        expect(arena_a.get_scoped_readonly(hb)).to_be_nil()
+        expect(_result_tag(arena_a.set_scoped(hb, 999))).to_equal("err:wrong_owner")
+        expect(arena_a.wrong_owner_count).to_equal(1)
+        expect(_result_tag(arena_a.free_scoped(hb))).to_equal("err:wrong_owner")
+        expect(arena_a.wrong_owner_count).to_equal(2)
+
+        # Unaffected value in arena_a and arena_b preserved exactly.
+        expect(arena_a.get_scoped_readonly(ha) ?? -1).to_equal(111)
+        expect(arena_b.get_scoped_readonly(hb) ?? -1).to_equal(222)
+        expect(arena_a.len()).to_equal(1)
+        expect(arena_b.len()).to_equal(1)
+
+    it "read-only frozen lookups mutate zero counters on valid and invalid handles":
+        var arena = GenArena<i64>.new_with_max_gen(2)
+        var foreign = GenArena<i64>.new()
+
+        val h_foreign = foreign.alloc_scoped(77)
+        val h1 = arena.alloc_scoped(10)
+        val h1_raw = GenHandle(idx: h1.idx, generation: h1.generation)
+        expect(arena.free_scoped(h1).is_ok()).to_equal(true)
+        val h2 = arena.alloc_scoped(20)
+        val h_oob = GenHandle(idx: 99, generation: 1)
+        val h_neg = GenHandle(idx: -1, generation: 1)
+        val h_scoped_oob = ScopedGenHandle(
+            owner_id: arena.owner_id,
+            incarnation: arena.incarnation,
+            idx: 42,
+            generation: 1
+        )
+
+        # Snapshot every counter before read-only probes.
+        val stale_before = arena.stale_count
+        val wrong_before = arena.wrong_owner_count
+        val exhausted_before = arena.exhausted_count
+        val alloc_before = arena.alloc_count
+        val free_before = arena.free_count
+        val live_before = arena.live_count
+
+        expect(_status_tag(arena.check_handle(h1_raw))).to_equal("stale_generation")
+        expect(arena.get_readonly(h1_raw)).to_be_nil()
+        expect(_status_tag(arena.check_handle(h_oob))).to_equal("out_of_range")
+        expect(arena.get_readonly(h_oob)).to_be_nil()
+        expect(_status_tag(arena.check_handle(h_neg))).to_equal("out_of_range")
+        expect(arena.get_readonly(h_neg)).to_be_nil()
+
+        expect(_status_tag(arena.check_scoped(h_foreign))).to_equal("wrong_owner")
+        expect(arena.get_scoped_readonly(h_foreign)).to_be_nil()
+        expect(_status_tag(arena.check_scoped(h1))).to_equal("stale_generation")
+        expect(arena.get_scoped_readonly(h1)).to_be_nil()
+        expect(_status_tag(arena.check_scoped(h_scoped_oob))).to_equal("out_of_range")
+        expect(arena.get_scoped_readonly(h_scoped_oob)).to_be_nil()
+        expect(_status_tag(arena.check_scoped(h2))).to_equal("valid")
+        expect(arena.get_scoped_readonly(h2) ?? -1).to_equal(20)
+
+        # Exhaust slot 0 and probe again via read-only methods.
+        expect(arena.free_scoped(h2).is_ok()).to_equal(true)
+        val stale_after_free = arena.stale_count
+        val wrong_after_free = arena.wrong_owner_count
+        val exhausted_after_free = arena.exhausted_count
+
+        expect(_status_tag(arena.check_scoped(h2))).to_equal("generation_exhausted")
+        expect(arena.get_scoped_readonly(h2)).to_be_nil()
+
+        # Verify read-only probes caused zero counter mutations.
+        expect(stale_before).to_equal(0)
+        expect(wrong_before).to_equal(0)
+        expect(exhausted_before).to_equal(0)
+        expect(stale_after_free).to_equal(0)
+        expect(wrong_after_free).to_equal(0)
+        expect(exhausted_after_free).to_equal(1)
+        expect(arena.stale_count).to_equal(stale_after_free)
+        expect(arena.wrong_owner_count).to_equal(wrong_after_free)
+        expect(arena.exhausted_count).to_equal(exhausted_after_free)
+        expect(arena.alloc_count).to_equal(alloc_before)
+        expect(arena.free_count).to_equal(free_before + 1)
+        expect(arena.live_count).to_equal(live_before - 1)
+
+    it "reset_incarnation clears live slots and rejects all prior handles with RetiredOwner":
+        var arena = GenArena<i64>.new()
+        val h1 = arena.alloc_scoped(50)
+        val h2 = arena.alloc_scoped(60)
+        val h1_raw = GenHandle(idx: h1.idx, generation: h1.generation)
+        expect(arena.len()).to_equal(2)
+        expect(arena.incarnation).to_equal(1)
+
+        arena.reset_incarnation()
+
+        expect(arena.len()).to_equal(0)
+        expect(arena.incarnation).to_equal(2)
+        expect(_status_tag(arena.check_scoped(h1))).to_equal("retired_owner")
+        expect(_status_tag(arena.check_scoped(h2))).to_equal("retired_owner")
+        expect(arena.get_scoped_readonly(h1)).to_be_nil()
+        expect(_result_tag(arena.set_scoped(h1, 500))).to_equal("err:retired_owner")
+        expect(_result_tag(arena.free_scoped(h2))).to_equal("err:retired_owner")
+
+        # New allocation in incarnation 2 succeeds while old handles stay rejected.
+        val h3 = arena.alloc_scoped(70)
+        expect(h3.incarnation).to_equal(2)
+        expect(_status_tag(arena.check_scoped(h3))).to_equal("valid")
+        expect(arena.get_scoped_readonly(h3) ?? -1).to_equal(70)
+        expect(_status_tag(arena.check_scoped(h1))).to_equal("retired_owner")
+        # Even unscoped GenHandle minted before reset cannot alias the new occupant.
+        expect(_status_tag(arena.check_handle(h1_raw))).to_equal("stale_generation")
+        expect(arena.get_readonly(h1_raw)).to_be_nil()
+
+    it "permanently retires slots at max_generation=2 without wrapping or aliasing":
+        var arena = GenArena<i64>.new_with_max_gen(2)
+        expect(arena.max_generation).to_equal(2)
+        expect(arena.exhausted_count).to_equal(0)
+
+        # Gen 1 on slot 0.
+        val h1 = arena.alloc_scoped(100)
+        expect(h1.idx).to_equal(0)
+        expect(h1.generation).to_equal(1)
+        expect(_result_tag(arena.free_scoped(h1))).to_equal("ok_true")
+        expect(arena.exhausted_count).to_equal(0)
+
+        # Gen 2 reuses slot 0.
+        val h2 = arena.alloc_scoped(200)
+        expect(h2.idx).to_equal(0)
+        expect(h2.generation).to_equal(2)
+        expect(arena.get_scoped_readonly(h2) ?? -1).to_equal(200)
+
+        # Freeing at max_generation=2 permanently retires slot 0.
+        expect(_result_tag(arena.free_scoped(h2))).to_equal("ok_true")
+        expect(arena.exhausted_count).to_equal(1)
+        expect(arena.len()).to_equal(0)
+        expect(arena.retired_slots[0]).to_equal(true)
+
+        # Next allocation must mint a brand-new slot 1 rather than reusing slot 0.
+        val h3 = arena.alloc_scoped(300)
+        expect(h3.idx).to_equal(1)
+        expect(h3.generation).to_equal(1)
+        expect(arena.get_scoped_readonly(h3) ?? -1).to_equal(300)
+
+        # Old handles to retired slot 0 are rejected deterministically.
+        expect(_status_tag(arena.check_scoped(h2))).to_equal("generation_exhausted")
+        expect(arena.get_scoped_readonly(h2)).to_be_nil()
+        expect(_result_tag(arena.set_scoped(h2, 999))).to_equal("err:generation_exhausted")
+        expect(_result_tag(arena.free_scoped(h2))).to_equal("err:generation_exhausted")
+        expect(_status_tag(arena.check_scoped(h1))).to_equal("stale_generation")
+        expect(arena.get_scoped_readonly(h1)).to_be_nil()
+
+        # New slot 1 remains unaffected.
+        expect(arena.get_scoped_readonly(h3) ?? -1).to_equal(300)
+
+    it "clamps max_generation < 1 to 1 and retires on first free":
+        var arena = GenArena<i64>.new_with_max_gen(0)
+        expect(arena.max_generation).to_equal(1)
+
+        var arena_neg = GenArena<i64>.new_with_max_gen(-7)
+        expect(arena_neg.max_generation).to_equal(1)
+
+        val h1 = arena.alloc_scoped(42)
+        expect(h1.idx).to_equal(0)
+        expect(h1.generation).to_equal(1)
+        expect(_result_tag(arena.free_scoped(h1))).to_equal("ok_true")
+        expect(arena.exhausted_count).to_equal(1)
+        expect(_status_tag(arena.check_scoped(h1))).to_equal("generation_exhausted")
+
+        val h2 = arena.alloc_scoped(43)
+        expect(h2.idx).to_equal(1)
+        expect(h2.generation).to_equal(1)
+
+    it "reports SlotFree when probing an unoccupied slot at its current generation":
+        var arena = GenArena<i64>.new()
+        val h1 = arena.alloc_scoped(10)
+        expect(arena.free_scoped(h1).is_ok()).to_equal(true)
+        # Slot 0 is now free with stored generation 2.
+        val forged_current_free = ScopedGenHandle(
+            owner_id: arena.owner_id,
+            incarnation: arena.incarnation,
+            idx: 0,
+            generation: 2
+        )
+        expect(_status_tag(arena.check_scoped(forged_current_free))).to_equal("slot_free")
+        expect(arena.get_scoped_readonly(forged_current_free)).to_be_nil()
+
+    it "distinguishes a stored zero value from an absent/freed slot":
+        var arena = GenArena<i64>.new()
+        val h_zero = arena.alloc_scoped(0)
+
+        expect(_status_tag(arena.check_scoped(h_zero))).to_equal("valid")
+        val got = arena.get_scoped_readonly(h_zero)
+        expect(got ?? -1).to_equal(0)
+
+        expect(_result_tag(arena.free_scoped(h_zero))).to_equal("ok_true")
+        expect(arena.get_scoped_readonly(h_zero)).to_be_nil()
+
+    it "handles growth across many slots with interleaved reuse and updates":
+        var arena = GenArena<i64>.new()
+        var handles: [ScopedGenHandle] = []
+
+        var i = 0
+        while i < 64:
+            handles.push(arena.alloc_scoped(i * 10))
+            i = i + 1
+        expect(arena.len()).to_equal(64)
+        expect(arena.peak_count).to_equal(64)
+
+        # Free all even slots.
+        var e = 0
+        while e < 64:
+            expect(_result_tag(arena.free_scoped(handles[e]))).to_equal("ok_true")
+            e = e + 2
+        expect(arena.len()).to_equal(32)
+
+        # Verify odd slots untouched and even handles stale.
+        var k = 0
+        while k < 64:
+            if k % 2 == 0:
+                expect(_status_tag(arena.check_scoped(handles[k]))).to_equal("stale_generation")
+                expect(arena.get_scoped_readonly(handles[k])).to_be_nil()
+            else:
+                expect(_status_tag(arena.check_scoped(handles[k]))).to_equal("valid")
+                expect(arena.get_scoped_readonly(handles[k]) ?? -1).to_equal(k * 10)
+            k = k + 1
+
+        # Reallocate 40 new items (32 reuse + 8 growth).
+        var replacements: [ScopedGenHandle] = []
+        var r = 0
+        while r < 40:
+            val nh = arena.alloc_scoped(1000 + r)
+            replacements.push(nh)
+            r = r + 1
+        expect(arena.len()).to_equal(72)
+        expect(arena.peak_count).to_equal(72)
+
+        # Update one replacement via set_scoped and verify.
+        expect(_result_tag(arena.set_scoped(replacements[0], 7777))).to_equal("ok_true")
+        expect(arena.get_scoped_readonly(replacements[0]) ?? -1).to_equal(7777)
+        # Old even handle still fails even though its slot index was reused.
+        expect(_status_tag(arena.check_scoped(handles[0]))).to_equal("stale_generation")
+
+    it "clears slot payload on free and reset for both i64 and text arenas and supports get_frozen":
+        var int_arena = GenArena<i64>.new()
+        val hi = int_arena.alloc_scoped(1234)
+        val hi_raw = GenHandle(idx: hi.idx, generation: hi.generation)
+        expect(int_arena.get_frozen(hi_raw) ?? -1).to_equal(1234)
+        expect(int_arena.get_scoped_frozen(hi) ?? -1).to_equal(1234)
+        expect(_result_tag(int_arena.free_scoped(hi))).to_equal("ok_true")
+        expect(int_arena.slots[hi.idx]).to_be_nil()
+        expect(int_arena.get_frozen(hi_raw)).to_be_nil()
+        expect(int_arena.get_scoped_frozen(hi)).to_be_nil()
+        expect(int_arena.stale_count).to_equal(0)
+
+        var text_arena = GenArena<text>.new()
+        val ht1 = text_arena.alloc_scoped("alpha")
+        val ht2 = text_arena.alloc_scoped("beta")
+        expect(text_arena.get_scoped_frozen(ht1) ?? "").to_equal("alpha")
+        expect(text_arena.get_scoped_frozen(ht2) ?? "").to_equal("beta")
+
+        # Freeing clears the payload slot immediately rather than retaining it.
+        expect(_result_tag(text_arena.free_scoped(ht1))).to_equal("ok_true")
+        expect(text_arena.slots[ht1.idx]).to_be_nil()
+        expect(text_arena.get_scoped_frozen(ht1)).to_be_nil()
+
+        # Resetting incarnation also clears remaining live payloads.
+        text_arena.reset_incarnation()
+        expect(text_arena.slots[ht2.idx]).to_be_nil()
+        expect(text_arena.get_scoped_frozen(ht2)).to_be_nil()
+        expect(_status_tag(text_arena.check_scoped(ht2))).to_equal("retired_owner")
+
+        # Re-allocating after reset stores new text cleanly.
+        val ht3 = text_arena.alloc_scoped("gamma")
+        expect(text_arena.get_scoped_frozen(ht3) ?? "").to_equal("gamma")
+
+    it "treats non-positive stored generation defensively as GenerationExhausted":
+        var arena = GenArena<i64>.new()
+        val h = arena.alloc_scoped(9)
+        # Simulate corrupted/wrapped generation <= 0.
+        arena.gens[h.idx] = 0
+        expect(_status_tag(arena.check_scoped(h))).to_equal("generation_exhausted")
+        expect(arena.get_scoped_readonly(h)).to_be_nil()
+        expect(_result_tag(arena.set_scoped(h, 10))).to_equal("err:generation_exhausted")
+        expect(_result_tag(arena.free_scoped(h))).to_equal("err:generation_exhausted")
+

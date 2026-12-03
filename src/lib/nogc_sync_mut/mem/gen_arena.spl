@@ -30,8 +30,16 @@
 
 use std.io_runtime.{env_get}
 
+val GEN_ARENA_DEFAULT_MAX_GENERATION: i64 = 2147483647
+
 var _GEN_ARENA_CHECK_READ: bool = false
 var _GEN_ARENA_CHECK: bool = false
+var _GEN_ARENA_NEXT_OWNER_ID: i64 = 1
+
+fn _alloc_gen_arena_owner_id() -> i64:
+    val id = _GEN_ARENA_NEXT_OWNER_ID
+    _GEN_ARENA_NEXT_OWNER_ID = _GEN_ARENA_NEXT_OWNER_ID + 1
+    id
 
 fn _gen_arena_check_enabled() -> bool:
     if not _GEN_ARENA_CHECK_READ:
@@ -43,23 +51,49 @@ fn _report_stale(idx: i64, have: i64, want: i64):
     if _gen_arena_check_enabled():
         print "gen-arena: stale handle idx={idx} have={have} want={want}"
 
+enum GenHandleStatus:
+    """Validation status for GenHandle and ScopedGenHandle lookups."""
+    Valid
+    OutOfRange
+    WrongOwner
+    RetiredOwner
+    SlotFree
+    StaleGeneration
+    GenerationExhausted
+
 struct GenHandle:
     """Opaque reference to a GenArena slot: (index, generation-at-alloc)."""
     idx: i64
     generation: i64
 
+struct ScopedGenHandle:
+    """Owner- and incarnation-qualified reference to a GenArena slot."""
+    owner_id: i64
+    incarnation: i64
+    idx: i64
+    generation: i64
+
 class GenArena<T>:
     """Generational-index arena. Reused slots bump their generation so
-    stale handles are rejected instead of aliasing the new occupant."""
-    slots: [T]
+    stale handles are rejected instead of aliasing the new occupant.
+    Slots whose generation reaches max_generation (or <= 0) are permanently
+    retired instead of wrapping, freed payloads are cleared to None, and
+    ScopedGenHandle qualifies lookups by owner_id and incarnation."""
+    slots: [T?]
     gens: [i64]
     free_list: [i64]
     live: [bool]
+    retired_slots: [bool]
+    owner_id: i64
+    incarnation: i64
+    max_generation: i64
     live_count: i64
     peak_count: i64
     alloc_count: i64
     free_count: i64
     stale_count: i64
+    exhausted_count: i64
+    wrong_owner_count: i64
 
 impl GenArena<T>:
     static fn new() -> GenArena<T>:
@@ -68,41 +102,141 @@ impl GenArena<T>:
             gens: [],
             free_list: [],
             live: [],
+            retired_slots: [],
+            owner_id: _alloc_gen_arena_owner_id(),
+            incarnation: 1,
+            max_generation: GEN_ARENA_DEFAULT_MAX_GENERATION,
             live_count: 0,
             peak_count: 0,
             alloc_count: 0,
             free_count: 0,
-            stale_count: 0
+            stale_count: 0,
+            exhausted_count: 0,
+            wrong_owner_count: 0
         )
+
+    static fn new_with_max_gen(max_gen: i64) -> GenArena<T>:
+        """Create an arena with an explicit maximum slot generation (clamped
+        to >= 1). When a slot is freed at max_generation it is permanently
+        retired rather than wrapping or returning to the free list."""
+        var effective_max = max_gen
+        if effective_max < 1:
+            effective_max = 1
+        GenArena(
+            slots: [],
+            gens: [],
+            free_list: [],
+            live: [],
+            retired_slots: [],
+            owner_id: _alloc_gen_arena_owner_id(),
+            incarnation: 1,
+            max_generation: effective_max,
+            live_count: 0,
+            peak_count: 0,
+            alloc_count: 0,
+            free_count: 0,
+            stale_count: 0,
+            exhausted_count: 0,
+            wrong_owner_count: 0
+        )
+
+    fn check_handle(h: GenHandle) -> GenHandleStatus:
+        """Read-only status check for an unscoped GenHandle.
+        Never mutates stale_count or any other arena field."""
+        if h.idx < 0 or h.idx >= self.slots.len():
+            return GenHandleStatus.OutOfRange
+        val stored_gen = self.gens[h.idx]
+        if self.retired_slots[h.idx] or stored_gen <= 0:
+            if stored_gen > 0 and h.generation < stored_gen:
+                return GenHandleStatus.StaleGeneration
+            return GenHandleStatus.GenerationExhausted
+        if not self.live[h.idx]:
+            if stored_gen != h.generation:
+                return GenHandleStatus.StaleGeneration
+            return GenHandleStatus.SlotFree
+        if stored_gen != h.generation:
+            return GenHandleStatus.StaleGeneration
+        GenHandleStatus.Valid
+
+    fn get_readonly(h: GenHandle) -> T?:
+        """Read-only frozen lookup for an unscoped GenHandle.
+        Returns the value when valid or None otherwise without mutating any
+        arena state or diagnostic counters."""
+        match self.check_handle(h):
+            case GenHandleStatus.Valid:
+                self.slots[h.idx]
+            case _:
+                None
+
+    fn get_frozen(h: GenHandle) -> T?:
+        """Pure frozen lookup alias for get_readonly (zero mutation, zero I/O)."""
+        self.get_readonly(h)
+
+    fn check_scoped(h: ScopedGenHandle) -> GenHandleStatus:
+        """Read-only status check for an owner-qualified ScopedGenHandle.
+        Distinguishes WrongOwner, RetiredOwner, OutOfRange, SlotFree,
+        StaleGeneration, and GenerationExhausted with zero mutation."""
+        if h.owner_id != self.owner_id:
+            return GenHandleStatus.WrongOwner
+        if h.incarnation != self.incarnation:
+            return GenHandleStatus.RetiredOwner
+        self.check_handle(GenHandle(idx: h.idx, generation: h.generation))
+
+    fn get_scoped_readonly(h: ScopedGenHandle) -> T?:
+        """Read-only frozen lookup for a ScopedGenHandle.
+        Returns the value when valid or None otherwise without mutating any
+        arena state or diagnostic counters."""
+        match self.check_scoped(h):
+            case GenHandleStatus.Valid:
+                self.slots[h.idx]
+            case _:
+                None
+
+    fn get_scoped_frozen(h: ScopedGenHandle) -> T?:
+        """Pure frozen lookup alias for get_scoped_readonly (zero mutation, zero I/O)."""
+        self.get_scoped_readonly(h)
 
     me alloc(value: T) -> GenHandle:
         """Store value in a free (or new) slot and return its handle."""
         self.alloc_count = self.alloc_count + 1
-        if self.free_list.len() > 0:
+        while self.free_list.len() > 0:
             val idx = self.free_list[self.free_list.len() - 1]
             self.free_list.pop()
-            self.slots[idx] = value
-            self.live[idx] = true
-            self.live_count = self.live_count + 1
-            if self.live_count > self.peak_count:
-                self.peak_count = self.live_count
-            return GenHandle(idx: idx, generation: self.gens[idx])
+            if idx >= 0 and idx < self.slots.len() and not self.retired_slots[idx] and self.gens[idx] > 0:
+                self.slots[idx] = value
+                self.live[idx] = true
+                self.live_count = self.live_count + 1
+                if self.live_count > self.peak_count:
+                    self.peak_count = self.live_count
+                return GenHandle(idx: idx, generation: self.gens[idx])
         val idx = self.slots.len()
         self.slots.push(value)
         self.gens.push(1)
         self.live.push(true)
+        self.retired_slots.push(false)
         self.live_count = self.live_count + 1
         if self.live_count > self.peak_count:
             self.peak_count = self.live_count
         GenHandle(idx: idx, generation: 1)
 
+    me alloc_scoped(value: T) -> ScopedGenHandle:
+        """Store value in a free (or new) slot and return an owner- and
+        incarnation-qualified handle."""
+        val raw = self.alloc(value)
+        ScopedGenHandle(
+            owner_id: self.owner_id,
+            incarnation: self.incarnation,
+            idx: raw.idx,
+            generation: raw.generation
+        )
+
     me get(h: GenHandle) -> T?:
         """Return the value for h, or nil if the handle is out of range,
-        free, or stale (generation mismatch)."""
+        free, retired, or stale (generation mismatch)."""
         if h.idx < 0 or h.idx >= self.slots.len():
             return None
         val stored_gen = self.gens[h.idx]
-        if not self.live[h.idx] or stored_gen != h.generation:
+        if self.retired_slots[h.idx] or stored_gen <= 0 or not self.live[h.idx] or stored_gen != h.generation:
             self.stale_count = self.stale_count + 1
             _report_stale(h.idx, stored_gen, h.generation)
             return None
@@ -110,34 +244,112 @@ impl GenArena<T>:
 
     me set(h: GenHandle, value: T) -> bool:
         """Overwrite the value for h. Returns false if the handle is
-        out of range, free, or stale."""
+        out of range, free, retired, or stale."""
         if h.idx < 0 or h.idx >= self.slots.len():
             return false
         val stored_gen = self.gens[h.idx]
-        if not self.live[h.idx] or stored_gen != h.generation:
+        if self.retired_slots[h.idx] or stored_gen <= 0 or not self.live[h.idx] or stored_gen != h.generation:
             self.stale_count = self.stale_count + 1
             _report_stale(h.idx, stored_gen, h.generation)
             return false
         self.slots[h.idx] = value
         true
 
+    me set_scoped(h: ScopedGenHandle, value: T) -> Result<bool, GenHandleStatus>:
+        """Overwrite the value for a ScopedGenHandle. Returns Ok(true) on
+        success or Err(status) distinguishing owner, incarnation, bounds,
+        staleness, and generation exhaustion."""
+        val status = self.check_scoped(h)
+        match status:
+            case GenHandleStatus.Valid:
+                self.slots[h.idx] = value
+                Ok(true)
+            case GenHandleStatus.WrongOwner:
+                self.wrong_owner_count = self.wrong_owner_count + 1
+                Err(GenHandleStatus.WrongOwner)
+            case GenHandleStatus.OutOfRange:
+                Err(GenHandleStatus.OutOfRange)
+            case _:
+                self.stale_count = self.stale_count + 1
+                if h.idx >= 0 and h.idx < self.gens.len():
+                    _report_stale(h.idx, self.gens[h.idx], h.generation)
+                Err(status)
+
     me free(h: GenHandle) -> bool:
-        """Release the slot for h, bumping its generation so any copy of
-        h still outstanding becomes stale. Returns false if the handle
-        is out of range, already free, or already stale."""
+        """Release the slot for h, clearing its payload and bumping its
+        generation so any copy of h still outstanding becomes stale, or
+        permanently retiring the slot when generation <= 0 or reaches
+        max_generation. Returns false if the handle is out of range, already
+        free, retired, or already stale."""
         if h.idx < 0 or h.idx >= self.slots.len():
             return false
         val stored_gen = self.gens[h.idx]
-        if not self.live[h.idx] or stored_gen != h.generation:
+        if self.retired_slots[h.idx] or stored_gen <= 0 or not self.live[h.idx] or stored_gen != h.generation:
             self.stale_count = self.stale_count + 1
             _report_stale(h.idx, stored_gen, h.generation)
             return false
+        self.slots[h.idx] = None
         self.live[h.idx] = false
-        self.gens[h.idx] = stored_gen + 1
-        self.free_list.push(h.idx)
         self.live_count = self.live_count - 1
         self.free_count = self.free_count + 1
+        if stored_gen <= 0 or stored_gen >= self.max_generation:
+            self.retired_slots[h.idx] = true
+            self.exhausted_count = self.exhausted_count + 1
+        else:
+            self.gens[h.idx] = stored_gen + 1
+            self.free_list.push(h.idx)
         true
+
+    me free_scoped(h: ScopedGenHandle) -> Result<bool, GenHandleStatus>:
+        """Release the slot for a ScopedGenHandle, clearing its payload.
+        Permanently retires the slot if its generation <= 0 or has reached
+        max_generation. Returns Ok(true) on success or Err(status) on rejection."""
+        val status = self.check_scoped(h)
+        match status:
+            case GenHandleStatus.Valid:
+                val stored_gen = self.gens[h.idx]
+                self.slots[h.idx] = None
+                self.live[h.idx] = false
+                self.live_count = self.live_count - 1
+                self.free_count = self.free_count + 1
+                if stored_gen <= 0 or stored_gen >= self.max_generation:
+                    self.retired_slots[h.idx] = true
+                    self.exhausted_count = self.exhausted_count + 1
+                else:
+                    self.gens[h.idx] = stored_gen + 1
+                    self.free_list.push(h.idx)
+                Ok(true)
+            case GenHandleStatus.WrongOwner:
+                self.wrong_owner_count = self.wrong_owner_count + 1
+                Err(GenHandleStatus.WrongOwner)
+            case GenHandleStatus.OutOfRange:
+                Err(GenHandleStatus.OutOfRange)
+            case _:
+                self.stale_count = self.stale_count + 1
+                if h.idx >= 0 and h.idx < self.gens.len():
+                    _report_stale(h.idx, self.gens[h.idx], h.generation)
+                Err(status)
+
+    me reset_incarnation():
+        """Clear all live slots (releasing stored payloads) and advance owner
+        incarnation so every prior ScopedGenHandle fails with RetiredOwner and
+        no prior unscoped GenHandle can alias a newly allocated slot."""
+        var i = 0
+        while i < self.slots.len():
+            if self.live[i]:
+                self.slots[i] = None
+                self.live[i] = false
+                self.free_count = self.free_count + 1
+                val stored_gen = self.gens[i]
+                if stored_gen <= 0 or stored_gen >= self.max_generation:
+                    self.retired_slots[i] = true
+                    self.exhausted_count = self.exhausted_count + 1
+                else:
+                    self.gens[i] = stored_gen + 1
+                    self.free_list.push(i)
+            i = i + 1
+        self.live_count = 0
+        self.incarnation = self.incarnation + 1
 
     fn len() -> i64:
         """Number of live (allocated, not-yet-freed) slots."""
