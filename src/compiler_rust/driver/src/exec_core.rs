@@ -2948,6 +2948,9 @@ mod execution_mode_validation_tests {
         let core = super::ExecCore::new();
         let _env = jit_env_lock();
         for lane in ["default", "interpreted"] {
+            if lane == "default" && !core.execution_mode.is_jit() {
+                continue; // SIMPLE_EXECUTION_MODE overrides the lane under test
+            }
             let result = if lane == "default" {
                 core.run_file_with_args(&entry, vec![])
             } else {
