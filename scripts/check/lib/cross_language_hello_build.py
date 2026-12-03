@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 import statistics
 import subprocess
@@ -129,6 +130,7 @@ def compile_environment(root, project, shared):
         "SIMPLE_USER_STORAGE_ROOT": str(project / "user"),
         "SIMPLE_WORKTREE_STORAGE_ROOT": str(project / "storage"),
         "SIMPLE_RT_OBJ_CACHE": "1",
+        "SIMPLE_COMPILER_TRACE": "1",
         "SIMPLE_RT_OBJ_CACHE_DIR": str(shared / "runtime"),
         "SIMPLE_NO_STUB_FALLBACK": "1",
         "SIMPLE_NO_BOOTSTRAP_DELEGATE": "1",
@@ -201,6 +203,29 @@ def cache_lane_error(lane, source_sha256, prior_source_sha256, exact_restore, ar
     return None
 
 
+def runtime_objects(shared):
+    directory = shared / "runtime"
+    return {path.relative_to(directory).as_posix(): digest(path)
+            for path in directory.rglob("*")
+            if path.is_file() and path.suffix.lower() in (".o", ".obj", ".a", ".lib")}
+
+
+def complete_runtime_hit(trace, shared, objects):
+    root = (shared / "runtime").resolve()
+    hits = []
+    for line in trace.splitlines():
+        if line.startswith(b"[RT-COMPILE] cache hit:"):
+            return False
+        match = re.fullmatch(rb"\[RT-COMPILE\] warm cache hit \(([1-9][0-9]*) entries\) dir=(.+)", line)
+        if match:
+            directory = Path(os.fsdecode(match[2])).resolve()
+            if not directory.is_relative_to(root):
+                return False
+            count = sum((root / name).parent == directory for name in objects)
+            hits.append(int(match[1]) <= count)
+    return hits == [True]
+
+
 def build_sample(language, compiler, project, shared, root, evidence, label, lane, timeout, simple_backend, simple_target):
     artifact = project / ("hello.exe" if os.name == "nt" else "hello")
     # Every build must produce a fresh output, even an exact cache restore.
@@ -212,6 +237,12 @@ def build_sample(language, compiler, project, shared, root, evidence, label, lan
            "source_sha256": digest(source_path(project, language)),
            "argv": argv, "cwd": str(project),
            "project_cache": str(project / "cache"), "status": "failed"}
+    measure_dependencies = language == "simple" and lane == "cold_project"
+    before = runtime_objects(shared) if measure_dependencies else {}
+    if measure_dependencies:
+        row["runtime_objects_before"] = len(before)
+        row["empty_app_cache"] = all(not any((project / name).iterdir())
+                                     for name in ("cache", "storage-cache"))
     compiled = False
     try:
         elapsed, exit_code, stdout, stderr, peak = compile_direct(argv, project, env, timeout)
@@ -229,6 +260,9 @@ def build_sample(language, compiler, project, shared, root, evidence, label, lan
             if error:
                 row["error"] = error
                 return row
+        if measure_dependencies:
+            row["runtime_objects_unchanged"] = runtime_objects(shared) == before
+            row["runtime_cache_hit"] = complete_runtime_hit(stdout + b"\n" + stderr, shared, before)
         wanted = expected(lane)
         run_sample([str(artifact)], b"", wanted, b"", 0, 20)
         artifact_sha = digest(artifact)
@@ -274,8 +308,9 @@ def write_receipt(path, report, json_export):
     lines += [""] + receipt_table("unavailable", ("language",),
                                    [{"language": value} for value in report["unavailable"]])
     sample_fields = (
-        "label", "language", "lane", "warmup", "status", "error_phase", "error",
+        "label", "language", "lane", "build_state", "warmup", "status", "error_phase", "error",
         "compile_ns", "exit", "memory_status", "peak_working_set_bytes",
+        "runtime_objects_before", "runtime_objects_unchanged", "runtime_cache_hit", "empty_app_cache",
         "source_sha256", "prior_source_sha256", "artifact_bytes", "artifact_sha256",
         "prior_artifact_sha256", "retained_artifact", "validated_stdout_sha256",
         "validated_stderr_bytes", "validated_exit", "exact_restore", "cwd", "project_cache",
@@ -352,7 +387,28 @@ def selftest():
         assert qualification_status([{"status": "complete"}], set(), False) == "failed"
         assert post_provenance(parent, parent / "absent.env", Path(sys.executable),
                                parent, 10) == "failed"
-    print("cross_language_hello_cache_contract=true controls=27")
+    with tempfile.TemporaryDirectory() as temporary:
+        shared = Path(temporary)
+        runtime = shared / "runtime"
+        runtime.mkdir()
+        assert runtime_objects(shared) == {}
+        (runtime / "unused.log").write_bytes(b"log")
+        assert runtime_objects(shared) == {}
+        obj = runtime / "core.obj"
+        obj.write_bytes(b"before")
+        original = runtime_objects(shared)
+        assert original == {"core.obj": digest(obj)}
+        obj.write_bytes(b"after")
+        assert runtime_objects(shared) != original
+        marker = b"[RT-COMPILE] warm cache hit (1 entries) dir=" + os.fsencode(runtime)
+        assert complete_runtime_hit(marker, shared, original)
+        assert not complete_runtime_hit(b"[RT-COMPILE] cache hit: core.c", shared, original)
+        assert not complete_runtime_hit(marker.replace(b"1 entries", b"2 entries"), shared, original)
+        assert not complete_runtime_hit(marker + b"-other", shared, original)
+        assert not complete_runtime_hit(marker, shared, {})
+        assert not complete_runtime_hit(marker + b"\n" + marker, shared, original)
+        assert not complete_runtime_hit(marker + b"\n[RT-COMPILE] cache hit: core.c", shared, original)
+    print("cross_language_hello_cache_contract=true controls=38")
     return 0
 
 
@@ -480,6 +536,11 @@ def main():
                 row = build_sample(language, binaries[language], project, shared, root,
                                    evidence, label, lane, args.timeout, args.simple_backend, args.simple_target)
                 row["warmup"] = warmup
+                row["build_state"] = lane
+                if lane == "cold_project":
+                    row["build_state"] = ("cold_app_cold_dependency_cache"
+                                          if round_no == -args.warmups
+                                          else "fresh_app_after_dependency_warmup")
                 if lane != "cold_project":
                     row["prior_source_sha256"] = previous_sources[language]
                     row["prior_artifact_sha256"] = previous_artifacts[language]
@@ -552,9 +613,23 @@ def main():
                         })
     report["comparisons"] = comparisons
     report["qualification_status"] = qualification_status(summaries, failed, report["identity_stable"])
+    fresh = [row for row in report["rows"] if row["language"] == "simple"
+             and row["lane"] == "cold_project" and not row["warmup"]]
+    admitted = (report["identity_stable"] and len(fresh) == args.runs and
+                all(row["status"] == "complete" and row["empty_app_cache"]
+                    and row["runtime_objects_before"] > 0 and row["runtime_objects_unchanged"]
+                    and row["runtime_cache_hit"] and not row["exact_restore"] for row in fresh))
+    report["fresh_app_warm_library_target_ns"] = 500_000_000
+    report["fresh_app_warm_library_status"] = "unqualified"
+    if admitted:
+        worst = max(row["compile_ns"] for row in fresh)
+        report["fresh_app_warm_library_max_ns"] = worst
+        report["fresh_app_warm_library_status"] = (
+            "passed" if worst <= report["fresh_app_warm_library_target_ns"] else "failed")
     persist()
     lines = ["# Direct Hello cache-lane compile campaign", "",
              f"- Source revision: {initial_revision}",
+             f"- Fresh app with warm libraries, 500 ms per build: {report['fresh_app_warm_library_status']}",
              f"- Qualification: {report['qualification_status']}",
              f"- Post-measurement provenance: {report['post_provenance']}",
              f"- Source/tool identity stable: {report['identity_stable']}",
@@ -578,6 +653,8 @@ def main():
         lines.append(f"- {comp['lane']}: Simple/{comp['reference']} p50 time ratio {comp['time_ratio_simple_over_reference_p50']:.3f}")
     (evidence / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"hello_cache_campaign={path}")
+    if "simple" in binaries and report["fresh_app_warm_library_status"] != "passed":
+        return 1 if report["fresh_app_warm_library_status"] == "failed" else 2
     return {"failed": 1, "unavailable": 2}.get(report["qualification_status"], 0)
 
 
