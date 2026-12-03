@@ -57,8 +57,14 @@ try {
     $owner = Join-Path $root 'src/runtime/providers/llvm'
     & "$tools/clang-cl.exe" /nologo /c /MT "/I$sdk/include" "$owner/coff_object.c" /Foparser.obj
     & "$tools/clang-cl.exe" /nologo /c /MT /std:c++17 /GR- /EHs-c- "/I$sdk/include" "$owner/coff_split_object.cpp" /Foemitter.obj
-    & "$tools/lld-link.exe" /dll /out:provider.dll /export:simple_llvm_coff_split_object /export:simple_llvm_coff_free parser.obj emitter.obj @libraries zlib/Release/zs.lib zstd/lib/Release/zstd_static.lib psapi.lib shell32.lib ole32.lib uuid.lib advapi32.lib ws2_32.lib ntdll.lib
-    & python "$PSScriptRoot/llvm_coff_section_parity.py" provider.dll $tools
+    $linkInputs = @('parser.obj','emitter.obj') + $libraries + @(
+        'zlib/Release/zs.lib','zstd/lib/Release/zstd_static.lib','psapi.lib','shell32.lib',
+        'ole32.lib','uuid.lib','advapi32.lib','ws2_32.lib','ntdll.lib')
+    & "$tools/lld-link.exe" /dll /out:provider.dll /export:simple_llvm_coff_split_object /export:simple_llvm_coff_free @linkInputs
+    & "$tools/clang-cl.exe" /nologo /W4 /WX /MT /c "$owner/coff_static_provider.c" /Foregistration.obj
+    & "$tools/clang-cl.exe" /nologo /W4 /WX /MT /c "$PSScriptRoot/llvm_coff_static_host.c" /Fohost.obj
+    & "$tools/lld-link.exe" /subsystem:console /out:static-host.exe host.obj registration.obj @linkInputs
+    & python "$PSScriptRoot/llvm_coff_section_parity.py" provider.dll $tools --static-host ./static-host.exe
 } finally {
     Pop-Location
     $parent = [IO.Path]::GetDirectoryName($dir)
