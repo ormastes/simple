@@ -20,6 +20,8 @@
 # Design: doc/03_plan/infra/binary_runtime_hardening/plan.md (Wave 3).
 
 set -u
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 cd "$(dirname "$0")/../.." || { echo "ERROR — cannot cd to repo root"; exit 2; }
 . scripts/lib/storage-roots.shs
 storage_roots_init || { echo "ERROR — centralized storage roots unavailable"; exit 2; }
@@ -237,8 +239,8 @@ track_b() {
       # rt_file_write_text to rt_file_write and self-collided every file).
       bare=$(grep -oE '[a-z0-9_]+' "$f" | grep -cx "${wrap}")
       [ "$bare" -gt 0 ] && continue
-      sed -i "s/^extern fn ${sym}(.*\$/use std.io_runtime.{${wrap}}/" "$f"
-      sed -i "s/\b${sym}(/${wrap}(/g" "$f"
+      host_sed_inplace "s/^extern fn ${sym}(.*\$/use std.io_runtime.{${wrap}}/" "$f"
+      host_sed_inplace "s/\b${sym}(/${wrap}(/g" "$f"
       echo "$f" >> "$WORK/tb_touched.txt"
       echo "$f $sym" >> "$WORK/tb_pairs.txt"
     done
@@ -258,16 +260,16 @@ track_b() {
     [ "$bare" -gt 0 ] && continue
     coalesced=$(grep -cE '^[^#]*\brt_file_read_text\([^()]*\) \?\? ""' "$f")
     [ "$coalesced" -gt 0 ] || continue
-    sed -i 's/\brt_file_read_text(\([^()]*\)) ?? ""/read_file_text(\1)/g' "$f"
+    host_sed_inplace 's/\brt_file_read_text(\([^()]*\)) ?? ""/read_file_text(\1)/g' "$f"
     remaining=$(grep -cE '^[^#]*\brt_file_read_text\(' "$f")
     if [ "$remaining" -eq 0 ]; then
       # every call migrated: the decl becomes the import
-      sed -i 's/^extern fn rt_file_read_text(.*$/use std.io_runtime.{read_file_text}/' "$f"
+      host_sed_inplace 's/^extern fn rt_file_read_text(.*$/use std.io_runtime.{read_file_text}/' "$f"
       echo "$f rt_file_read_text" >> "$WORK/tb_pairs.txt"
     else
       # mixed file: keep the extern for the remaining bare calls and add the
       # import on the line after it
-      sed -i '/^extern fn rt_file_read_text(/a use std.io_runtime.{read_file_text}' "$f"
+      host_sed_inplace '/^extern fn rt_file_read_text(/a use std.io_runtime.{read_file_text}' "$f"
     fi
     # per-site residual: the coalesced pattern itself must be gone
     if grep -qE '^[^#]*\brt_file_read_text\([^()]*\) \?\? ""' "$f"; then
@@ -302,7 +304,7 @@ track_b() {
       bare=$(grep -oE '[a-z0-9_]+' "$f" | grep -cx "${wrap}")
       [ "$bare" -gt 0 ] && continue
       sed -i -E "s@${declre}@use std.common.string_core.{${wrap}}@" "$f"
-      sed -i "s/\b${sym}(/${wrap}(/g" "$f"
+      host_sed_inplace "s/\b${sym}(/${wrap}(/g" "$f"
       echo "$f" >> "$WORK/tb_touched.txt"
       echo "$f $sym" >> "$WORK/tb_pairs.txt"
     done
@@ -383,7 +385,7 @@ fi
 while IFS= read -r sym; do
   /usr/bin/grep -rlE "^extern fn ${sym}\(" src --include='*.spl' >> "$WORK/touched.txt" 2>/dev/null
   for f in $(/usr/bin/grep -rlE "^extern fn ${sym}\(" src --include='*.spl' 2>/dev/null); do
-    sed -i "/^extern fn ${sym}(/d" "$f"
+    host_sed_inplace "/^extern fn ${sym}(/d" "$f"
   done
 done < "$WORK/batch.txt"
 sort -u "$WORK/touched.txt" > "$WORK/touched_u.txt"
