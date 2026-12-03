@@ -244,7 +244,11 @@ whole array each time: 1M elements, 2000 loop entries, 0.21 s -> 0.89 s. A
 callee that only reads the parameter no longer triggers the copy (a summary
 over `BorrowSummary`, greatest fixpoint so recursion and reader-to-reader
 calls qualify): 0.05 s on both seeds (min of four; the first base run was
-0.22 s cold). The shortcut is for a local only: a callee can change a global,
+0.22 s cold). The shortcut needs a local place and only scalar co-arguments:
+a closure or an object handed along can carry a second route to the array,
+so the callee's other parameters must be declared scalars
+(`for_loop_over_a_local_a_callee_shrinks_through_an_object_sees_the_entry_contents`),
+and a callee can change a global,
 or a field of an object it is also given, by another route
 (`for_loop_over_a_global_a_reader_callee_shrinks_sees_the_entry_contents`).
 Methods and callees outside the summary still count as a
@@ -262,7 +266,7 @@ Not covered, stated:
 Tests: `driver/tests/jit_error_paths_parity.rs` (`for_loop_*`, six programs:
 pop, push, overwrite, `[u8]`/`[f64]`/`[u64]`/text, field place, callee,
 nesting, `break`, `return`), `mir/lower/tests/for_entry_snapshot_tests.rs`
-(18 MIR-shape pins, AOT included).
+(19 MIR-shape pins, AOT included).
 
 ## 3. Tuple read with an out-of-range runtime index still yields nil
 

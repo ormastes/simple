@@ -233,3 +233,17 @@ fn body_that_hands_a_global_or_a_field_to_a_reader_walks_a_released_copy() {
     assert_eq!(jit_copy_free(&with("g_arr", "        acc = acc + x + peek(g_arr, 0)\n")), (1, 1));
     assert_eq!(jit_copy_free(&with("h.xs", "        acc = acc + x + peek(h.xs, 0)\n")), (1, 1));
 }
+
+/// The reader shortcut needs every other argument to be a scalar: an object
+/// or a closure handed along can carry a second route to the same array.
+#[test]
+fn body_that_hands_its_array_and_a_heap_value_to_a_reader_walks_a_released_copy() {
+    let readers = "fn peek(b: [i64], i: i64) -> i64:\n    b[i]\n\nfn peek_with(b: [i64], o: Holder) -> i64:\n    b.len() + o.n\n\nfn peek_fn(b: [i64], g: fn(i64) -> i64) -> i64:\n    b.len()\n\n";
+    let with = |body: &str| format!("{readers}{}", loop_over("p", body));
+    assert_eq!(jit_copy_free(&with("        acc = acc + x + peek(p, 0)\n")), (0, 0));
+    assert_eq!(jit_copy_free(&with("        acc = acc + x + peek_with(p, h)\n")), (1, 1));
+    assert_eq!(
+        jit_copy_free(&with("        val g = \\k: k + 1\n        acc = acc + x + peek_fn(p, g)\n")),
+        (1, 1)
+    );
+}

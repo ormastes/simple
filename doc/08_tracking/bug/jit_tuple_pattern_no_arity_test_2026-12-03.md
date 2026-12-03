@@ -61,12 +61,18 @@ pattern of the wrong arity never reads an element.
 The subject need not be a sequence (`case (0, y)` on `5`; the nested
 `(0, b)` of `((0, b), c)` on `(1, 2)`, which exited 139 with the first form
 of this fix). A subject declared as a raw scalar makes the condition `false`
-without a call. Any other subject is asked through the type-checked readers
-`rt_tuple_len` and `rt_array_len_safe`; the JIT inlines `rt_array_len`
-unchecked. An array pattern on a subject not declared an array uses
-`rt_array_len_safe` as well. Known gap: `rt_array_len_safe` answers 0 for a
-non-array, so an empty pattern (`[]`, or only a rest) still matches a
-non-sequence handle.
+without a call. Otherwise:
+
+- a tuple pattern asks the type-checked readers: `rt_tuple_len`, and for a
+  pattern with at least one element `rt_array_len_safe` (it answers 0 for a
+  non-array, so it is never asked about an empty pattern);
+- an array pattern on a subject not declared an array first rules out nil,
+  int, float and bool values (`rt_value_is_*`), then keeps `rt_array_len`,
+  the reader it always used. The JIT inlines that reader unchecked, which is
+  why a scalar faulted (also before this change); on a heap value its answers
+  are the old ones, so `case []` matches an empty array and not a text or a
+  tuple. A second form of this fix used `rt_array_len_safe` here and `[]`
+  matched every non-array.
 
 This is HIR lowering, shared by every lane: an AOT build gains the same test
 for a tuple pattern on a subject not declared as a tuple of that arity.
@@ -82,4 +88,5 @@ Tests (`driver/tests/jit_error_paths_parity.rs`):
 `tuple_patterns_of_the_right_arity_are_unchanged`,
 `tuple_pattern_on_a_scalar_subject_falls_through`,
 `nested_tuple_pattern_on_a_scalar_element_falls_through`,
-`array_pattern_on_a_scalar_subject_falls_through`.
+`array_pattern_on_a_scalar_subject_falls_through`,
+`empty_array_pattern_matches_only_an_empty_array`.

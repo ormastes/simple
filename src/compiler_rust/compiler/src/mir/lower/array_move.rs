@@ -226,12 +226,20 @@ fn expr_may_change_place(e: &HirExpr, place: &HirExpr, root: Option<usize>, ro: 
             let HirExprKind::Global(callee) = &func.kind else {
                 return true;
             };
+            // The callee reaches a caller's local only through its
+            // parameter, unless another argument carries a second route to
+            // the same array: a closure that captured it, an object that
+            // holds it, the array again. So the shortcut needs a local place
+            // and every other argument a scalar. A global, or a field, the
+            // callee can change by name or through its owner.
+            let reader_shortcut = |pos: usize| {
+                matches!(place.kind, HirExprKind::Local(_))
+                    && args.iter().enumerate().all(|(j, other)| j == pos || is_primitive(other.ty))
+                    && ro(callee, pos, args.len())
+            };
             args.iter().enumerate().any(|(pos, a)| {
                 if same_place(a, place) {
-                    // Only a local is out of the callee's reach but for the
-                    // parameter: a global, or a field of an object the callee
-                    // is also given, it can change by another route.
-                    !(matches!(place.kind, HirExprKind::Local(_)) && ro(callee, pos, args.len()))
+                    !reader_shortcut(pos)
                 } else {
                     expr_may_change_place(a, place, root, ro)
                 }
@@ -321,6 +329,19 @@ pub(super) fn compute_read_only_params(
             }
             for (pos, mark) in marks.iter_mut().enumerate() {
                 if !*mark {
+                    continue;
+                }
+                // Every other parameter must be declared a scalar: a closure
+                // or an object parameter can carry a second route to the
+                // same array (it captured it, or holds it), and an untyped
+                // one can be either.
+                let others_scalar = func
+                    .params
+                    .iter()
+                    .enumerate()
+                    .all(|(j, other)| j == pos || is_primitive(other.ty));
+                if !others_scalar {
+                    *mark = false;
                     continue;
                 }
                 let place = HirExpr {

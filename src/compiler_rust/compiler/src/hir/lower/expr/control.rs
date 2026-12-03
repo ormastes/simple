@@ -2611,9 +2611,11 @@ impl Lowerer {
         // declared as a raw scalar cannot match and is never handed to a
         // length reader, which would take its raw word for a handle. Any
         // other subject not declared as the sequence is asked through the
-        // type-checked readers `rt_tuple_len` (-1 for a non-tuple) and
-        // `rt_array_len_safe` (0 for a non-array): `rt_array_len` is inlined
-        // unchecked by the JIT and faulted on a non-heap value.
+        // type-checked readers `rt_tuple_len` (-1 for a non-tuple) and, for a
+        // tuple pattern,
+        // `rt_array_len_safe` (0 for a non-array); `rt_array_len` is inlined
+        // unchecked by the JIT and faults on a non-heap value, so an array
+        // pattern rules those out first.
         // Bug: doc/08_tracking/bug/jit_tuple_pattern_no_arity_test_2026-12-03.md
         let has_rest = patterns.iter().any(|p| matches!(p, Pattern::Rest));
         let fixed = patterns.len() - usize::from(has_rest);
@@ -2665,7 +2667,38 @@ impl Lowerer {
                 // Declared an array: the inlined reader, as before.
                 Some(len_test("rt_array_len"))
             } else {
-                Some(len_test("rt_array_len_safe"))
+                // Not declared an array. A nil, int, float or bool value
+                // fails the pattern before any reader sees it; a heap value
+                // keeps the reader this test always used, so its answers are
+                // unchanged (an array of the wrong length, a text or a tuple
+                // does not match `[]`). `rt_array_len_safe` cannot stand in:
+                // it answers 0 for every non-array, which made `[]` match
+                // them all.
+                let is_kind = |predicate: &str| HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: predicate.to_string(),
+                        args: vec![slot.clone()],
+                    },
+                    ty: TypeId::BOOL,
+                };
+                let scalar = either(
+                    either(is_kind("rt_value_is_nil"), is_kind("rt_value_is_int")),
+                    either(is_kind("rt_value_is_float"), is_kind("rt_value_is_bool")),
+                );
+                Some(HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: BinOp::And,
+                        left: Box::new(HirExpr {
+                            kind: HirExprKind::Unary {
+                                op: UnaryOp::Not,
+                                operand: Box::new(scalar),
+                            },
+                            ty: TypeId::BOOL,
+                        }),
+                        right: Box::new(len_test("rt_array_len")),
+                    },
+                    ty: TypeId::BOOL,
+                })
             }
         } else {
             let declared_arity = match declared {
@@ -2675,9 +2708,12 @@ impl Lowerer {
             };
             // A subject declared as a tuple of this arity needs no test.
             // Otherwise: a runtime tuple, or an array that flowed into a
-            // tuple slot.
+            // tuple slot. `rt_array_len_safe` answers 0 for a non-array, so
+            // it is asked only for a pattern with at least one element.
             if declared_arity.is_some_and(|n| if has_rest { n >= fixed } else { n == fixed }) {
                 None
+            } else if fixed == 0 {
+                Some(len_test("rt_tuple_len"))
             } else {
                 Some(either(len_test("rt_tuple_len"), len_test("rt_array_len_safe")))
             }

@@ -715,3 +715,36 @@ fn for_loop_over_a_global_a_reader_callee_shrinks_sees_the_entry_contents() {
         "10\n",
     );
 }
+
+/// `case []` matches an empty array only: a text, a tuple, a scalar and a
+/// non-empty array fall to the later arms.
+#[test]
+fn empty_array_pattern_matches_only_an_empty_array() {
+    assert_success_parity(
+        "array_pattern_empty.spl",
+        "fn kind(v) -> text:\n    match v:\n        case []: \"empty-list\"\n        case \"ab\": \"text-ab\"\n        case _: \"other\"\nfn main():\n    print kind([])\n    print kind(\"ab\")\n    print kind((1, 2))\n    print kind(5)\n    print kind([1])\n",
+        "empty-list\ntext-ab\nother\nother\nother\n",
+    );
+}
+
+/// A reader callee that is also given an object holding the same array can
+/// shrink it through the object: the loop keeps its entry contents.
+#[test]
+fn for_loop_over_a_local_a_callee_shrinks_through_an_object_sees_the_entry_contents() {
+    assert_success_parity(
+        "for_object_route.spl",
+        "class Holder:\n    items: [i64]\nfn hpop_then_len(ys: [i64], h: Holder) -> i64:\n    h.items.pop()\n    ys.len()\nfn main():\n    var ys = [1, 2, 3, 4, 5, 6]\n    val h = Holder(items: ys)\n    var s = 0\n    for y in ys:\n        s = s + y\n        hpop_then_len(ys, h)\n    print s\n",
+        "21\n",
+    );
+}
+
+/// The same through a closure that captured the array before the loop and
+/// is handed to the reader callee.
+#[test]
+fn for_loop_over_a_local_a_callee_shrinks_through_a_closure_sees_the_entry_contents() {
+    assert_success_parity(
+        "for_closure_route.spl",
+        "fn call_then_len(xs: [i64], f: fn(i64) -> i64) -> i64:\n    f(0)\n    xs.len()\nfn main():\n    var xs = [1, 2, 3, 4, 5, 6]\n    val f = \\k: xs.pop()\n    var s = 0\n    for x in xs:\n        s = s + x\n        call_then_len(xs, f)\n    print s\n",
+        "21\n",
+    );
+}
