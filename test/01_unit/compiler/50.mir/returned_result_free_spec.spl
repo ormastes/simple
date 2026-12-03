@@ -26,9 +26,10 @@ use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
 use compiler.hir.hir_types.*
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.returned_struct_free_v1.*
 use compiler.mir.mir_instructions.*
 
-val RESULT_FREE_SOURCE = "struct Inner:\n    v: i64\n\nstruct Memo:\n    content: text\n    length: i64\n    inner: Inner\n\nclass Cell:\n    n: i64\n\nval G_MEMO = Memo(content: \"g\", length: 1, inner: Inner(v: 1))\nval G_RES: Result<Memo, i64> = Ok(Memo(content: \"gr\", length: 2, inner: Inner(v: 2)))\n\nvar STASH: [Memo] = []\nvar STASH_RES: [Result<Memo, i64>] = []\nvar STASH_INNER: [Inner] = []\n\nfn make_ok(n: i64) -> Result<Memo, i64>:\n    if n < 0:\n        return Err(-9)\n    Ok(Memo(content: \"m\", length: n, inner: Inner(v: n)))\n\nfn make_ok_local(n: i64) -> Result<Memo, i64>:\n    if n < 0:\n        return Err(n)\n    val m = Memo(content: \"m\", length: n, inner: Inner(v: n))\n    Ok(m)\n\nfn make_some(n: i64) -> Option<Memo>:\n    if n < 0:\n        return None\n    Some(Memo(content: \"s\", length: n, inner: Inner(v: n)))\n\nfn relay_ok(x: Memo) -> Result<Memo, i64>:\n    Ok(x)\n\nfn relay_ok_mut(mut x: Memo) -> Result<Memo, i64>:\n    Ok(x)\n\nfn relay_ok_leak(x: Memo) -> Result<Memo, i64>:\n    STASH_INNER.push(x.inner)\n    Ok(x)\n\nfn ok_param_inner(i: Inner) -> Result<Memo, i64>:\n    Ok(Memo(content: \"p\", length: 1, inner: i))\n\nfn ok_global(n: i64) -> Result<Memo, i64>:\n    if n < 0:\n        return Err(-1)\n    Ok(G_MEMO)\n\nfn res_global() -> Result<Memo, i64>:\n    G_RES\n\nfn ok_stashed(n: i64) -> Result<Memo, i64>:\n    val m = Memo(content: \"m\", length: n, inner: Inner(v: n))\n    STASH.push(m)\n    Ok(m)\n\nfn ok_text_err(n: i64) -> Result<Memo, text>:\n    if n < 0:\n        return Err(\"neg\")\n    Ok(Memo(content: \"t\", length: n, inner: Inner(v: n)))\n\nfn ok_via_call(n: i64) -> Result<Memo, i64>:\n    make_ok(n)\n\nfn some_cell(n: i64) -> Option<Cell>:\n    Some(Cell(n: n))\n\nfn nested(n: i64) -> Option<Result<Memo, i64>>:\n    Some(Ok(Memo(content: \"n\", length: n, inner: Inner(v: n))))\n\nfn generic_ok<T>(x: T) -> Result<T, i64>:\n    Ok(x)\n\nfn drop_ok() -> i64:\n    make_ok(1)\n    make_ok_local(2)\n    make_some(3)\n    0\n\nfn drop_relay(m: Memo) -> i64:\n    relay_ok(m)\n    0\n\nfn drop_ok_local() -> i64:\n    make_ok_local(2)\n    0\n\nfn drop_relay_leak(m: Memo) -> i64:\n    relay_ok_leak(m)\n    0\n\nfn drop_param_inner(i: Inner) -> i64:\n    ok_param_inner(i)\n    0\n\nfn read_inner_escapes(n: i64) -> i64:\n    val r = make_ok(n)\n    if r.is_ok():\n        val k = r.unwrap().inner\n        STASH_INNER.push(k)\n    0\n\nfn read_bare_unwrap(n: i64) -> i64:\n    val r = make_ok(n)\n    val m = r.unwrap()\n    m.length\n\nfn drop_aliases() -> i64:\n    ok_global(1)\n    res_global()\n    ok_stashed(1)\n    ok_text_err(1)\n    ok_via_call(1)\n    some_cell(1)\n    nested(1)\n    relay_ok_mut(G_MEMO)\n    0\n\nfn read_ok(n: i64) -> i64:\n    val r = make_ok(n)\n    if r.is_ok():\n        return r.unwrap().length + r.unwrap().inner.v\n    -1\n\nfn read_ok_cast(n: i64) -> i64:\n    val r = make_ok(n)\n    if r.is_err():\n        return -1\n    r.unwrap().length as i64\n\nfn read_some(n: i64) -> i64:\n    val r = make_some(n)\n    if r.is_some():\n        return r.unwrap().length\n    0\n\nfn read_in_loop() -> i64:\n    var acc = 0\n    var i = 0\n    while i < 3:\n        val r = make_ok(i)\n        if r.is_ok():\n            acc = acc + r.unwrap().length\n        i = i + 1\n    acc\n\nfn wrapper_returned() -> Result<Memo, i64>:\n    val r = make_ok(1)\n    r\n\nfn payload_returned() -> Memo:\n    val r = make_ok(1)\n    r.unwrap()\n\nfn payload_bound() -> i64:\n    val r = make_ok(1)\n    val m = r.unwrap()\n    m.length\n\nfn payload_pushed() -> i64:\n    val r = make_ok(1)\n    STASH.push(r.unwrap())\n    0\n\nfn wrapper_captured() -> i64:\n    val r = make_ok(1)\n    val f = \\x: x + r.unwrap().length\n    f(1)\n\nfn wrapper_matched() -> i64:\n    val r = make_ok(1)\n    match r:\n        case Ok(m): m.length\n        case Err(_): 0\n\nfn err_payload_reused() -> i64:\n    val r = make_ok(-1)\n    r.unwrap_err()\n\nfn err_text_reused() -> i64:\n    val r = ok_text_err(-1)\n    r.unwrap_err().len()\n\nfn wrapper_stored() -> i64:\n    val r = make_ok(1)\n    STASH_RES.push(r)\n    0\n\nfn takes(r: Result<Memo, i64>) -> bool:\n    r.is_ok()\n\nfn wrapper_passed() -> bool:\n    val r = make_ok(1)\n    takes(r)\n\nfn try_propagated() -> Result<i64, i64>:\n    val m = make_ok(1)?\n    Ok(m.length)\n\nfn read_aliases() -> i64:\n    val a = ok_global(1)\n    val b = ok_text_err(1)\n    val c = some_cell(1)\n    val d = nested(1)\n    val e = generic_ok(G_MEMO)\n    var acc = 0\n    if a.is_ok():\n        acc = acc + a.unwrap().length\n    if b.is_ok():\n        acc = acc + b.unwrap().length\n    if c.is_some():\n        acc = acc + c.unwrap().n\n    if d.is_some():\n        acc = acc + 1\n    if e.is_ok():\n        acc = acc + e.unwrap().length\n    acc\n"
+val RESULT_FREE_SOURCE = "struct Inner:\n    v: i64\n\nstruct Memo:\n    content: text\n    length: i64\n    inner: Inner\n\nclass Cell:\n    n: i64\n\nval G_MEMO = Memo(content: \"g\", length: 1, inner: Inner(v: 1))\nval G_RES: Result<Memo, i64> = Ok(Memo(content: \"gr\", length: 2, inner: Inner(v: 2)))\n\nvar STASH: [Memo] = []\nvar STASH_RES: [Result<Memo, i64>] = []\nvar STASH_INNER: [Inner] = []\nvar STASH_OPT: [Memo?] = []\nvar STASH_ERR: [i64?] = []\n\nfn make_ok(n: i64) -> Result<Memo, i64>:\n    if n < 0:\n        return Err(-9)\n    Ok(Memo(content: \"m\", length: n, inner: Inner(v: n)))\n\nfn make_ok_local(n: i64) -> Result<Memo, i64>:\n    if n < 0:\n        return Err(n)\n    val m = Memo(content: \"m\", length: n, inner: Inner(v: n))\n    Ok(m)\n\nfn make_some(n: i64) -> Option<Memo>:\n    if n < 0:\n        return None\n    Some(Memo(content: \"s\", length: n, inner: Inner(v: n)))\n\nfn relay_ok(x: Memo) -> Result<Memo, i64>:\n    Ok(x)\n\nfn relay_ok_mut(mut x: Memo) -> Result<Memo, i64>:\n    Ok(x)\n\nfn relay_ok_leak(x: Memo) -> Result<Memo, i64>:\n    STASH_INNER.push(x.inner)\n    Ok(x)\n\nfn ok_param_inner(i: Inner) -> Result<Memo, i64>:\n    Ok(Memo(content: \"p\", length: 1, inner: i))\n\nfn ok_global(n: i64) -> Result<Memo, i64>:\n    if n < 0:\n        return Err(-1)\n    Ok(G_MEMO)\n\nfn res_global() -> Result<Memo, i64>:\n    G_RES\n\nfn ok_stashed(n: i64) -> Result<Memo, i64>:\n    val m = Memo(content: \"m\", length: n, inner: Inner(v: n))\n    STASH.push(m)\n    Ok(m)\n\nfn ok_text_err(n: i64) -> Result<Memo, text>:\n    if n < 0:\n        return Err(\"neg\")\n    Ok(Memo(content: \"t\", length: n, inner: Inner(v: n)))\n\nfn ok_via_call(n: i64) -> Result<Memo, i64>:\n    make_ok(n)\n\nfn some_cell(n: i64) -> Option<Cell>:\n    Some(Cell(n: n))\n\nfn nested(n: i64) -> Option<Result<Memo, i64>>:\n    Some(Ok(Memo(content: \"n\", length: n, inner: Inner(v: n))))\n\nfn generic_ok<T>(x: T) -> Result<T, i64>:\n    Ok(x)\n\nfn drop_ok() -> i64:\n    make_ok(1)\n    make_ok_local(2)\n    make_some(3)\n    0\n\nfn drop_relay(m: Memo) -> i64:\n    relay_ok(m)\n    0\n\nfn drop_ok_local() -> i64:\n    make_ok_local(2)\n    0\n\nfn drop_relay_leak(m: Memo) -> i64:\n    relay_ok_leak(m)\n    0\n\nfn drop_param_inner(i: Inner) -> i64:\n    ok_param_inner(i)\n    0\n\nfn read_inner_escapes(n: i64) -> i64:\n    val r = make_ok(n)\n    if r.is_ok():\n        val k = r.unwrap().inner\n        STASH_INNER.push(k)\n    0\n\nfn read_bare_unwrap(n: i64) -> i64:\n    val r = make_ok(n)\n    val m = r.unwrap()\n    m.length\n\nfn drop_aliases() -> i64:\n    ok_global(1)\n    res_global()\n    ok_stashed(1)\n    ok_text_err(1)\n    ok_via_call(1)\n    some_cell(1)\n    nested(1)\n    relay_ok_mut(G_MEMO)\n    0\n\nfn read_ok(n: i64) -> i64:\n    val r = make_ok(n)\n    if r.is_ok():\n        return r.unwrap().length + r.unwrap().inner.v\n    -1\n\nfn read_ok_cast(n: i64) -> i64:\n    val r = make_ok(n)\n    if r.is_err():\n        return -1\n    r.unwrap().length as i64\n\nfn read_some(n: i64) -> i64:\n    val r = make_some(n)\n    if r.is_some():\n        return r.unwrap().length\n    0\n\nfn read_in_loop() -> i64:\n    var acc = 0\n    var i = 0\n    while i < 3:\n        val r = make_ok(i)\n        if r.is_ok():\n            acc = acc + r.unwrap().length\n        i = i + 1\n    acc\n\nfn wrapper_returned() -> Result<Memo, i64>:\n    val r = make_ok(1)\n    r\n\nfn payload_returned() -> Memo:\n    val r = make_ok(1)\n    r.unwrap()\n\nfn payload_bound() -> i64:\n    val r = make_ok(1)\n    val m = r.unwrap()\n    m.length\n\nfn payload_pushed() -> i64:\n    val r = make_ok(1)\n    STASH.push(r.unwrap())\n    0\n\nfn wrapper_captured() -> i64:\n    val r = make_ok(1)\n    val f = \\x: x + r.unwrap().length\n    f(1)\n\nfn wrapper_matched() -> i64:\n    val r = make_ok(1)\n    match r:\n        case Ok(m): m.length\n        case Err(_): 0\n\nfn err_payload_reused() -> i64:\n    val r = make_ok(-1)\n    r.unwrap_err()\n\nfn err_text_reused() -> i64:\n    val r = ok_text_err(-1)\n    r.unwrap_err().len()\n\nfn wrapper_stored() -> i64:\n    val r = make_ok(1)\n    STASH_RES.push(r)\n    0\n\nfn takes(r: Result<Memo, i64>) -> bool:\n    r.is_ok()\n\nfn wrapper_passed() -> bool:\n    val r = make_ok(1)\n    takes(r)\n\nfn try_propagated() -> Result<i64, i64>:\n    val m = make_ok(1)?\n    Ok(m.length)\n\nfn ok_proj_returned() -> Memo?:\n    val r = make_ok(1)\n    r.ok\n\nfn ok_proj_stashed() -> i64:\n    val r = make_ok(1)\n    STASH_OPT.push(r.ok)\n    0\n\nfn err_proj_returned() -> i64?:\n    val r = make_ok(-1)\n    r.err\n\nfn err_proj_stashed() -> i64:\n    val r = make_ok(-1)\n    STASH_ERR.push(r.err)\n    0\n\nfn some_field_returned() -> Inner:\n    val r = make_some(1)\n    if r.is_some():\n        return r.inner\n    Inner(v: 0)\n\nfn some_field_stashed() -> i64:\n    val r = make_some(1)\n    if r.is_some():\n        STASH_INNER.push(r.inner)\n    0\n\nfn opt_chain_returned() -> Inner?:\n    val r = make_ok(1)\n    r?.inner\n\nfn read_aliases() -> i64:\n    val a = ok_global(1)\n    val b = ok_text_err(1)\n    val c = some_cell(1)\n    val d = nested(1)\n    val e = generic_ok(G_MEMO)\n    var acc = 0\n    if a.is_ok():\n        acc = acc + a.unwrap().length\n    if b.is_ok():\n        acc = acc + b.unwrap().length\n    if c.is_some():\n        acc = acc + c.unwrap().n\n    if d.is_some():\n        acc = acc + 1\n    if e.is_ok():\n        acc = acc + e.unwrap().length\n    acc\n"
 
 val PLAIN_SOURCE = "struct Memo:\n    length: i64\n\nfn make(n: i64) -> Memo:\n    Memo(length: n)\n\nfn read() -> i64:\n    val r = make(2)\n    r.length\n"
 
@@ -58,6 +59,35 @@ fn result_free_mir(enabled: bool) -> MirModule:
     if not _RESULT_MIR_OFF.?:
         _RESULT_MIR_OFF = Some(lower_source_to_mir(RESULT_FREE_SOURCE, false))
     _RESULT_MIR_OFF.unwrap()
+
+val CROSS_PROVIDER_SOURCE = "pub class SharedBox:\n    v: i64\n\npub struct Inner:\n    label: text\n    v: i64\n\npub struct Memo:\n    content: text\n    length: i64\n    inner: Inner\n    box_: SharedBox\n"
+
+val COLLISION_SOURCE = "struct DecoyScalar:\n    label: i64\n\nstruct Inner:\n    label: text\n    v: i64\n\nclass SharedBox:\n    v: i64\n\nstruct Memo:\n    content: text\n    length: i64\n    inner: Inner\n    box_: SharedBox\n\nfn relay_ok_coll(x: Memo) -> Result<Memo, i64>:\n    Ok(x)\n\nfn read_nonscalar_coll(m: Memo) -> text:\n    val r = relay_ok_coll(m)\n    if r.is_ok():\n        return r.unwrap().inner.label\n    \"\"\n"
+
+fn lower_consumer_to_mir(provider_src: text, consumer_src: text, enabled: bool) -> MirModule:
+    val log = Logger(level: 0)
+    val prov_ast = parse_full_frontend(provider_src, "lib/data.spl", "lib.data", log)
+    val cons_ast = parse_full_frontend(consumer_src, "app/main.spl", "app.main", log)
+    var modules: Dict<text, Module> = {}
+    modules["lib.data"] = prov_ast
+    modules["app.main"] = cons_ast
+    val sources = [
+        SourceFile(path: "lib/data.spl", content: provider_src, module_name: "lib.data"),
+        SourceFile(path: "app/main.spl", content: consumer_src, module_name: "app.main")
+    ]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var prov_lowering = hirlowering_for_module("lib.data", surfaces)
+    var cons_lowering = hirlowering_for_module("app.main", surfaces)
+    val prov_hir = prov_lowering.lower_module(prov_ast)
+    val cons_hir = cons_lowering.lower_module(cons_ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["lib.data"] = prov_hir
+    providers["app.main"] = cons_hir
+    var mir_lowering = MirLowering.new(cons_hir.symbols)
+    mir_lowering.free_returned_structs = enabled
+    mir_lowering.prescan_module_struct_names(providers, "lib.data")
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.lower_module(cons_hir, [prov_hir, cons_hir])
 
 fn calls_to_in(mir: MirModule, mir_function_name: text, callee_name: text) -> i64:
     """Calls to `callee_name` in the named function; -1 when the function is missing."""
@@ -124,3 +154,51 @@ describe "freeing dropped or field-read fresh Result/Option returns":
     it "keeps the plain struct release and adds no wrapper release":
         val mir = lower_source_to_mir(PLAIN_SOURCE, true)
         expect(releases_in(mir, "read")).to_equal([0, 1])
+
+    it "frees nothing when wrapped field projections or optional chaining escape":
+        val mir = result_free_mir(true)
+        for name in ["ok_proj_returned", "ok_proj_stashed", "err_proj_returned", "err_proj_stashed", "some_field_returned", "some_field_stashed", "opt_chain_returned"]:
+            expect(releases_in(mir, name)).to_equal([0, 0])
+
+    it "rebinds cross-module inner and class fields while gating scalar vs non-scalar chains":
+        val cons_imported = "struct Decoy0:\n    v: i64\n\nstruct Decoy1:\n    v: i64\n\nuse lib.data.{{Memo, Inner, SharedBox}}\n\nfn relay_ok_cross(x: Memo) -> Result<Memo, i64>:\n    Ok(x)\n\nfn drop_relay_cross(m: Memo) -> i64:\n    relay_ok_cross(m)\n    0\n\nfn read_nonscalar_cross(m: Memo) -> text:\n    val r = relay_ok_cross(m)\n    if r.is_ok():\n        return r.unwrap().inner.label\n    \"\"\n\nfn read_scalar_cross(m: Memo) -> i64:\n    val r = relay_ok_cross(m)\n    if r.is_ok():\n        return r.unwrap().inner.v\n    0\n"
+        val mir_imported = lower_consumer_to_mir(CROSS_PROVIDER_SOURCE, cons_imported, true)
+        expect(releases_in(mir_imported, "drop_relay_cross")).to_equal([1, 2])
+        expect(releases_in(mir_imported, "read_nonscalar_cross")).to_equal([2, 2])
+        expect(releases_in(mir_imported, "read_scalar_cross")).to_equal([2, 4])
+
+    it "rebinds colliding foreign SymbolIds and skips missing nested owners in entry copy and scalar checks":
+        val ast = parse_full_frontend(COLLISION_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+        var modules: Dict<text, Module> = {}
+        modules["app.main"] = ast
+        val sources = [SourceFile(path: "app/main.spl", content: COLLISION_SOURCE, module_name: "app.main")]
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var lowering = hirlowering_for_module("app.main", surfaces)
+        val hir = lowering.lower_module(ast)
+        var providers: Dict<text, HirModule> = {}
+        providers["app.main"] = hir
+        var ml = MirLowering.new(hir.symbols)
+        ml.free_returned_structs = true
+        ml.prescan_module_struct_names(providers, "app.main")
+        val decoy_sym = hir.symbols.lookup_or_invalid("DecoyScalar")
+        val memo_key = ml.declared_struct_layout_key("app.main::Memo")
+        val target_key = if ml.struct_field_hir_type.has(memo_key): memo_key else: "Memo"
+        val orig_types = ml.struct_field_hir_type[target_key]
+        val colliding_inner = HirType(kind: HirTypeKind.Named(decoy_sym, []), span: orig_types[2].span)
+        val colliding_box = HirType(kind: HirTypeKind.Named(decoy_sym, []), span: orig_types[3].span)
+        ml.struct_field_hir_type[target_key] = [orig_types[0], orig_types[1], colliding_inner, colliding_box]
+        # 1. Valid owner key rebinds colliding raw IDs back to Inner (index 2) and SharedBox (not struct -> skipped)
+        expect(ml.rsf_entry_copy_inner_indices_v1(target_key)).to_equal([2])
+        ml.compute_fresh_struct_returns_v1(hir)
+        expect(ml.fresh_wrapped_inner.get("app.main.relay_ok_coll") ?? []).to_equal([2])
+        var found_read = false
+        for fn_val in hir.functions.values():
+            if fn_val.name == "read_nonscalar_coll":
+                found_read = true
+                ml.compute_struct_return_releases_v1(fn_val)
+                expect(ml.returned_struct_inner_syms.len()).to_equal(0)
+        expect(found_read).to_equal(true)
+        # 2. Unavailable nested owner skips inner copy rather than falling back to colliding DecoyScalar
+        val orig_keys = ml.struct_field_type_ownership_key[target_key]
+        ml.struct_field_type_ownership_key[target_key] = [orig_keys[0], orig_keys[1], "lib.elsewhere::Inner", orig_keys[3]]
+        expect(ml.rsf_entry_copy_inner_indices_v1(target_key)).to_equal([])
