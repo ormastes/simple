@@ -1046,6 +1046,46 @@ These shapes still leak (todo 611, narrowed 2026-12-03):
   returns through `match` on a `Result`) and the trait-typed, doubly
   stored backend field block the summaries as well.
 
+## Explicit framebuffer release at shutdown (2026-12-03, todo 611 remainder)
+
+The replaced-field case above is closed for the software and cpu lanes in
+pure Simple, with no seed change: `Engine2D.shutdown` (software arm) and
+`CpuBackend.shutdown` call `SoftwareBackend.release_private_framebuffer`
+before `shutdown()`. Plain `SoftwareBackend.shutdown()` is unchanged.
+
+Ownership argument, per path:
+
+| path | released | why |
+|---|---|---|
+| `Engine2D` "software" (`create_requested_backend`, the `create_with_backend` fallback, `create_offscreen`) | yes | the engine builds the backend itself and no method returns it or its `buf`; `read_pixels*` return fresh copies; `buf_private` is set only by `init_with_initial_color` for its own fresh literal |
+| `CpuBackend` (`cpu`, `cpu_simd`) | yes | `sw` is built in `create()` and every method only forwards a call |
+| an offscreen lent by `draw_software_offscreen_opacity_consume` | no | the parent receives the array itself (`lend_framebuffer` clears the flag); whether a destination backend keeps it was not proven |
+| damage mirror (`SoftwareBackend.mirror`) | no | it exists only once `read_pixels_damaged` has returned it, so a caller may hold it |
+| "vulkan-poisoned-software" arm | no | `_poison_vulkan_font_surface` may adopt the caller's restore buffer as `buf` |
+| a `SoftwareBackend` held by anything else (GPU backends' CPU mirrors, the Vulkan font oracle, `interactive_shell`, `hud`) | no | those holders store arrays of their own into the public `buf` field; they call plain `shutdown()` |
+| Vulkan `host_buf` | no | not the same shape. The array is private on compiled lanes (`_store_host_mirror` and `_mirror_pixels_for_caller` copy both ways), but the backend object is not held by one owner: `CudaVulkanBackend.vk`, the Qualcomm backend's `_inner` and `Engine2D._vulkan_primitive_target()` hold or return it, `shutdown()` has two exits and the engine keeps the backend when `completion_unknown`. Whether those holders are one object or copies sharing `host_buf` was not measured (needs GPU runs under the quarantine) |
+
+Exactly once: the flag is cleared before the free and `buf` is detached
+right after. On the JIT the `software_backend` and `backend` fields name one
+object (measured: a write through the unwrapped field is read back through
+`backend`). The interpreter unwraps a detached copy
+(`engine_software_lane_contract_spec.spl`); the release does nothing there,
+and on a compiled lane the shut-down backend is stored back into both
+fields, so no field keeps the freed array.
+
+Residual: where a compiled lane unwraps a detached copy, the flag cleared by
+`lend_framebuffer` is lost with the copy. Not observed on the JIT (the lent
+offscreen keeps its 32 KB in the spec).
+
+Observed while writing the negative: `read_pixels_damaged` called straight on
+a `SoftwareBackend` leaves `mirror.len() == 0` and `mirror_valid == false`
+and grows capacity by one surface per call, so a damaged readback is a fresh
+array on this seed. See `host_compositor_draw_ir_frame_residue_2026-12-03.md`
+item 1.
+
+Spec: `test/05_perf/graphics_2d/engine2d_shutdown_framebuffer_release_spec.spl`
+(7 examples). Numbers are in the PR.
+
 This is the same design item as
 `caret_cs_jit_lane_never_frees_rss_growth_2026-11-14.md`.
 

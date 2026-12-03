@@ -45,7 +45,7 @@ Record: `doc/08_tracking/bug/vulkan_readback_1080p_intermittent_28px_mismatch_20
 
 ## 515
 
-One-shot CLI entries must pin the software lane at the call site: the auto lane pays about 300 ms Vulkan start per process at 1280x720 and above. PR 13286 follow-up. Owner lane: work/gpu-small-fixes-20261201
+One-shot CLI entries must pin the software lane at the call site: the auto lane pays about 300 ms Vulkan start per process at 1280x720 and above. PR 13286 follow-up. Owner lane: work/gpu-small-fixes-20261201 Owner closed it 2026-12-03 (no unpinned one-shot CLI entry at 1280x720+ found).
 
 
 ## 516
@@ -109,7 +109,7 @@ backend_cuda_text_fallback_spec.spl fails on release/1.0.0 before any change (0 
 
 ## 800
 
-GPU offload ratio ratchets over budget after the software lane got 2.3-6.8x faster and no GPU lane with a recorded absolute time got slower: engine2d_vulkan_jit, engine2d_cuda_vulkan_jit, ide_vulkan_jit, ide_cuda_vulkan_jit, gui_vulkan and gui_cuda_vulkan; re-baseline with both absolute times recorded or speed up the lanes. Owner lane: unassigned, needs an owner ruling on re-baselining
+GPU offload ratio ratchets over budget after the software lane got 2.3-6.8x faster and no GPU lane with a recorded absolute time got slower: engine2d_vulkan_jit, engine2d_cuda_vulkan_jit, ide_vulkan_jit, ide_cuda_vulkan_jit, gui_vulkan and gui_cuda_vulkan; re-baseline with both absolute times recorded or speed up the lanes. Owner lane: unassigned, needs an owner ruling on re-baselining Owner ruled 2026-12-03: budget basis is user-selectable via SIMPLE_GPU_PERF_BUDGET=ratio|absolute (default ratio; `gpu_perf_judge`, rows `<lane>_abs_us`). Remaining: ide_cuda_vulkan_jit has no committed absolute lane time, so no absolute row.
 
 Record: `doc/10_metrics/ui/gpu_offload/rebaseline_seed_a02ac5ab_2026-12-03.md`.
 
@@ -151,7 +151,7 @@ end of the band was measured in the same lane and stays at 1920x1080
   winit event-loop thread).
 - 524: `test/01_unit/lib/gpu/engine2d/draw_ir_adv_native_optional_contract_spec.spl`.
 - 525: `doc/10_metrics/ui/gpu_offload/cuda_2d_frame_split_2026-12-01.md`.
-- 515 (still open): no unpinned one-shot CLI entry at 1280x720 or above was
+- 515 (closed by the owner 2026-12-03): no unpinned one-shot CLI entry at 1280x720 or above was
   found in `src/app` on 2026-12-01. Callers of the unpinned resolvers and
   their class: `ide --gui-frame-once` (GUI workload, already software via
   #13286); `wm_showcase/session.spl` provenance probe (deliberately `auto`,

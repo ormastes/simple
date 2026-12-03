@@ -159,6 +159,55 @@ fn container_methods(item: &mut Node) -> Option<&mut Vec<FunctionDef>> {
 /// their original order. A method is alive when its bare name appears in any
 /// kept item or kept method, whatever the receiver type.
 pub fn retain_reachable_ast_functions(items: &mut Vec<Node>, entry: &Path) -> Option<(usize, usize)> {
+    retain_reachable_ast_functions_naming(items, entry, &HashSet::new()).map(|(counts, _)| counts)
+}
+
+/// [`retain_reachable_ast_functions`], also reporting whether a kept item
+/// names one of `names` (same conservative word scan: a word that only looks
+/// like a reference counts; a `use` statement naming it does not). The JIT
+/// lane passes the names its deferred `use lazy` imports bind.
+pub fn retain_reachable_ast_functions_naming(
+    items: &mut Vec<Node>,
+    entry: &Path,
+    names: &HashSet<String>,
+) -> Option<((usize, usize), bool)> {
+    let (keep, taken, named) = reachable_items(items, entry, names)?;
+    let n_items = items.len();
+    let before = n_items + taken.len();
+    let mut kept_methods = 0;
+    let (mut last_container, mut dropped) = (usize::MAX, 0);
+    // Ascending original position per container restores the original order.
+    for (t, tm) in taken.into_iter().enumerate() {
+        if tm.container != last_container {
+            (last_container, dropped) = (tm.container, 0);
+        }
+        if !keep[n_items + t] {
+            dropped += 1;
+            continue;
+        }
+        kept_methods += 1;
+        if let Some(methods) = container_methods(&mut items[tm.container]) {
+            // Earlier dropped siblings no longer occupy their slots.
+            let at = (tm.position - dropped).min(methods.len());
+            methods.insert(at, tm.method);
+        }
+    }
+    let mut idx = 0;
+    items.retain(|_| {
+        idx += 1;
+        keep[idx - 1]
+    });
+    Some(((before, items.len() + kept_methods), named))
+}
+
+/// The worklist: which free items and candidate methods (taken out of their
+/// containers and returned) are reachable, and whether a reachable item other
+/// than a `use` statement names a word (or a `.`/`:` part of one) in `names`.
+fn reachable_items(
+    items: &mut Vec<Node>,
+    entry: &Path,
+    names: &HashSet<String>,
+) -> Option<(Vec<bool>, Vec<TakenMethod>, bool)> {
     if !items.iter().any(|n| matches!(n, Node::Function(f) if f.name == "main")) {
         return None;
     }
@@ -194,15 +243,20 @@ pub fn retain_reachable_ast_functions(items: &mut Vec<Node>, entry: &Path) -> Op
     }
     let mut work: Vec<usize> = (0..keep.len()).filter(|&i| keep[i]).collect();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut named = false;
     while let Some(i) = work.pop() {
         let text = if i < n_items {
             format!("{:?}", items[i])
         } else {
             format!("{:?}", taken[i - n_items].method)
         };
+        let check = !named && !names.is_empty() && !(i < n_items && matches!(items[i], Node::UseStmt(_)));
         let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | ':');
         for quoted in quoted_strings(&text) {
             for word in quoted.split(|c: char| !is_word(c)).filter(|w| !w.is_empty()) {
+                if check && std::iter::once(word).chain(word.split(['.', ':'])).any(|part| names.contains(part)) {
+                    named = true;
+                }
                 if seen.contains(word) {
                     continue;
                 }
@@ -222,31 +276,7 @@ pub fn retain_reachable_ast_functions(items: &mut Vec<Node>, entry: &Path) -> Op
             }
         }
     }
-    let before = n_items + taken.len();
-    let mut kept_methods = 0;
-    let (mut last_container, mut dropped) = (usize::MAX, 0);
-    // Ascending original position per container restores the original order.
-    for (t, tm) in taken.into_iter().enumerate() {
-        if tm.container != last_container {
-            (last_container, dropped) = (tm.container, 0);
-        }
-        if !keep[n_items + t] {
-            dropped += 1;
-            continue;
-        }
-        kept_methods += 1;
-        if let Some(methods) = container_methods(&mut items[tm.container]) {
-            // Earlier dropped siblings no longer occupy their slots.
-            let at = (tm.position - dropped).min(methods.len());
-            methods.insert(at, tm.method);
-        }
-    }
-    let mut idx = 0;
-    items.retain(|_| {
-        idx += 1;
-        keep[idx - 1]
-    });
-    Some((before, items.len() + kept_methods))
+    Some((keep, taken, named))
 }
 
 #[cfg(test)]
@@ -454,5 +484,48 @@ impl Shape for Pt:
         let mut module = simple_parser::Parser::new("fn a():\n    0\n").parse().expect("parse");
         assert!(retain_reachable_ast_functions(&mut module.items, Path::new("/e.spl")).is_none());
         assert_eq!(names(&module.items), vec!["a".to_string()]);
+    }
+
+    /// JIT `use lazy` guard: a name counts only when a kept item names it; a
+    /// `use` statement naming it, or an imported function the prune drops,
+    /// does not. Pruning itself is unchanged by the names asked about.
+    #[test]
+    fn naming_counts_only_kept_items() {
+        let src = r#"
+use lazy heavy.{on_path, off_path, unused}
+
+fn main():
+    helper()
+
+fn helper():
+    on_path()
+
+fn dead():
+    off_path()
+"#;
+        let parse = || {
+            let mut module = simple_parser::Parser::new(src).parse().expect("parse");
+            for item in module.items.iter_mut() {
+                if let Node::Function(f) = item {
+                    let owner = if f.name == "main" { "/entry.spl" } else { "/lib/x.spl" };
+                    crate::interpreter::tag_function_module_owner(f, owner);
+                }
+            }
+            module
+        };
+        let entry = Path::new("/entry.spl");
+        let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<HashSet<String>>();
+        let mut plain = parse();
+        let counts = retain_reachable_ast_functions(&mut plain.items, entry).expect("has main");
+        for (name, named) in [("on_path", true), ("off_path", false), ("unused", false)] {
+            let mut module = parse();
+            let (got_counts, got_named) =
+                retain_reachable_ast_functions_naming(&mut module.items, entry, &set(&[name])).expect("has main");
+            assert_eq!(got_named, named, "{name}");
+            assert_eq!(got_counts, counts, "{name}: pruning unchanged");
+            assert_eq!(names(&module.items), names(&plain.items), "{name}: same items kept");
+        }
+        let mut no_main = simple_parser::Parser::new("fn a():\n    on_path()\n").parse().expect("parse");
+        assert!(retain_reachable_ast_functions_naming(&mut no_main.items, entry, &set(&["on_path"])).is_none());
     }
 }

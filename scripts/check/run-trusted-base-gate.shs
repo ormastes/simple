@@ -13,6 +13,10 @@
 # no longer FAILs "STALE baseline row" against the BASE copy; a row the PR ADDS
 # is never installed, so the violation it would excuse stays NEW.
 #
+# Candidate scripts/**.shs and config/**.shs are exported as DATA to a scratch
+# directory named by TRUSTED_GATE_CANDIDATE_DATA_ROOT for BASE checkers that
+# opt in (check-shs-host-constructs.shs); the executed programs stay BASE's.
+#
 # Usage:
 #   sh scripts/check/run-trusted-base-gate.shs --base <BASE_SHA> --ref <HEAD_SHA> \
 #       [--tier local] [--range <B..H>] [--jobs 8] [--budget 240] [--repo <ROOT>]
@@ -94,6 +98,32 @@ overlay_shrink_only_baselines() {
     done
 }
 
+# export_candidate_shs_data TROOT DEST
+# Candidate shell scripts as DATA (bug trusted_base_gate_new_scripts_check_file_unscanned):
+# the BASE overlay replaces the candidate's scripts/check, so a BASE checker that
+# scans .shs files in its own tree never sees a script the candidate adds or
+# fixes there. This writes every stage-0 regular scripts/**.shs and config/**.shs
+# entry of TROOT's index (the candidate) under DEST. DEST is never executed:
+# the dispatcher still runs BASE's programs from TROOT, and only checkers that
+# read TRUSTED_GATE_CANDIDATE_DATA_ROOT scan it, against their BASE baseline.
+# Skip-worktree entries (outside the CI job's sparse cone) are not materialised
+# in the trusted tree either, so they are left out (checkout-index refuses them).
+export_candidate_shs_data() {
+    ec_troot=$1 ec_dest=$2
+    mkdir "$ec_dest" || die "cannot create $ec_dest"
+    git -C "$ec_troot" -c core.quotePath=false ls-files -t --stage -- 'scripts/*.shs' 'config/*.shs' \
+        > "$ec_dest.idx" || die "cannot list candidate .shs data"
+    awk '{ split($0, m, " "); p = $0; sub(/^[^\t]*\t/, "", p) }
+        m[4] != "0" { bad = 1; next }
+        m[1] == "H" && (m[2] == "100644" || m[2] == "100755") { print p }
+        END { exit bad }' "$ec_dest.idx" > "$ec_dest.list" ||
+        die "candidate .shs data has unmerged index entries"
+    [ -s "$ec_dest.list" ] || die "candidate index has no scripts/ or config/ .shs data"
+    git -C "$ec_troot" checkout-index --prefix="$ec_dest/" --stdin < "$ec_dest.list" ||
+        die "cannot export candidate .shs data"
+    rm -f -- "$ec_dest.idx" "$ec_dest.list"
+}
+
 # selftest_ratchet ROOT BASELINE — toy ratchet with the real gates' verdict
 # shape: a src/ file containing BAD and absent from the baseline is NEW, a
 # baseline row with no such file is STALE; either one FAILs (exit 1).
@@ -114,7 +144,8 @@ run_selftest() {
     # A hook or caller may export GIT_DIR and friends; never let a fixture
     # command reach a real repository.
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
-        GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX || :
+        GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX \
+        TRUSTED_GATE_CANDIDATE_DATA_ROOT || :
     g() { git -C "$r" -c core.hooksPath=/dev/null -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@"; }
     mkdir -p "$r/src" "$r/scripts/check" "$r/config/check"
     git init -q "$r"
@@ -159,12 +190,71 @@ run_selftest() {
     case_run unchanged 0 ":" || fails=$((fails + 1))
     case_run baseline-deleted 1 "printf 'fine\n' > src/b.txt; rm scripts/check/demo_baseline.txt" || fails=$((fails + 1))
     for wt in "$st"/t-*; do [ -d "$wt" ] && git -C "$r" worktree remove --force "$wt" 2>/dev/null; done
+
+    # Candidate .shs files are scanned as DATA by the BASE host-constructs
+    # checker (the real one, copied from beside this launcher), while the
+    # executed checker stays BASE's. The inline host construct is assembled
+    # by printf so this launcher's own source does not carry one.
+    checker=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/check-shs-host-constructs.shs
+    [ -f "$checker" ] || { rm -rf "$st"; echo "selftest: ERROR — $checker missing"; return 2; }
+    d="$st/drepo"
+    gd() { git -C "$d" -c core.hooksPath=/dev/null -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@"; }
+    mkdir -p "$d/scripts/check" "$d/config/check"
+    git init -q "$d"
+    cp -- "$checker" "$d/scripts/check/check-shs-host-constructs.shs"
+    printf '# demo baseline\n' > "$d/scripts/check/shs_host_constructs_baseline.tsv"
+    printf '#!/bin/sh\necho ok\n' > "$d/scripts/check/ok.shs"
+    printf 'x\n' > "$d/config/check/keep.sdn"
+    gd add -A >/dev/null && gd commit -q -m clean-base || { rm -rf "$st"; echo "selftest: ERROR — data fixture base"; return 2; }
+    dbase=$(gd rev-parse HEAD)
+    printf '#!/bin/sh\n%s -%s\n' uname s > "$d/scripts/check/old.shs"
+    gd add -A >/dev/null && gd commit -q -m broken-base || { rm -rf "$st"; echo "selftest: ERROR — data fixture broken base"; return 2; }
+    dbroken=$(gd rev-parse HEAD)
+    # data_case NAME BASE EXPECT_RC SETUP — trusted tree built like the launcher
+    # builds it, then the BASE checker runs from it the way the dispatcher does.
+    data_case() {
+        c_name=$1 c_base=$2 c_expect=$3 c_setup=$4 c_sparse=${5:-}
+        gd checkout -q --detach "$c_base" && gd clean -qfdx || return 2
+        ( cd "$d" && eval "$c_setup" ) || return 2
+        gd add -A >/dev/null && gd commit -q --allow-empty -m "$c_name" || return 2
+        t="$st/dt-$c_name"
+        gd worktree add -q --detach "$t" HEAD || return 2
+        rm -rf -- "$t/scripts/check" "$t/config/check"
+        git -C "$d" archive "$c_base" scripts/check config/check | tar -xf - -C "$t"
+        # Emulate the CI job's sparse cone: a skip-worktree entry is not exported.
+        if [ -n "$c_sparse" ]; then
+            git -C "$t" update-index --skip-worktree -- "$c_sparse" && rm -f -- "$t/$c_sparse" || return 2
+        fi
+        ( export_candidate_shs_data "$t" "$st/data-$c_name" ) > "$st/dlog-$c_name" 2>&1 || {
+            echo "selftest: FAIL $c_name: export errored: $(cat "$st/dlog-$c_name")"; return 1; }
+        ( cd "$t" && TRUSTED_GATE_CANDIDATE_DATA_ROOT="$st/data-$c_name" \
+            sh scripts/check/check-shs-host-constructs.shs ) > "$st/dlog-$c_name" 2>&1
+        c_rc=$?
+        if [ "$c_rc" -ne "$c_expect" ]; then
+            echo "selftest: FAIL $c_name: host-constructs rc=$c_rc, expected $c_expect ($(tail -n 1 "$st/dlog-$c_name"))"
+            return 1
+        fi
+        git -C "$d" cat-file blob "$c_base:scripts/check/check-shs-host-constructs.shs" |
+            cmp -s - "$t/scripts/check/check-shs-host-constructs.shs" || {
+            echo "selftest: FAIL $c_name: executed checker is not BASE's"; return 1; }
+        echo "selftest: ok $c_name (rc=$c_rc)"
+    }
+    addbad='printf "#!/bin/sh\n%s -%s\n" uname s > scripts/check/x.shs'
+    data_case data-unchanged "$dbase" 0 ":" || fails=$((fails + 1))
+    data_case data-new-script-violation "$dbase" 1 "$addbad" || fails=$((fails + 1))
+    data_case data-fix-base-broken-script "$dbroken" 0 "printf '#!/bin/sh\necho ok\n' > scripts/check/old.shs" ||
+        fails=$((fails + 1))
+    data_case data-neutered-checker-not-trusted "$dbase" 1 "$addbad; printf '#!/bin/sh\necho PASS\nexit 0\n' > scripts/check/check-shs-host-constructs.shs; printf '1\tscripts/check/x.shs\n' >> scripts/check/shs_host_constructs_baseline.tsv" ||
+        fails=$((fails + 1))
+    data_case data-sparse-entry-skipped "$dbase" 0 "mkdir -p scripts/other; printf '#!/bin/sh\necho ok\n' > scripts/other/o.shs" scripts/other/o.shs ||
+        fails=$((fails + 1))
+    for wt in "$st"/dt-*; do [ -d "$wt" ] && git -C "$d" worktree remove --force "$wt" 2>/dev/null; done
     rm -rf -- "$st"
     if [ "$fails" -ne 0 ]; then
-        echo "FAIL — run-trusted-base-gate selftest: $fails of 7 fixture(s) failed"
+        echo "FAIL — run-trusted-base-gate selftest: $fails of 12 fixture(s) failed"
         return 1
     fi
-    echo "PASS — run-trusted-base-gate selftest: 7 fixture(s) checked"
+    echo "PASS — run-trusted-base-gate selftest: 12 fixture(s) checked"
 }
 
 while [ "$#" -gt 0 ]; do
@@ -426,6 +516,11 @@ if [ "$protected_state" = changed ]; then
         die "protected data does not pass BASE integrity/syntax/path validation"
 fi
 
+# Candidate scripts/config .shs files as DATA for BASE checkers that opt in;
+# see export_candidate_shs_data. Exported from the candidate index, never run.
+export_candidate_shs_data "$TRUSTED_ROOT" "$scratch/candidate-shs-data"
+
+TRUSTED_GATE_CANDIDATE_DATA_ROOT="$scratch/candidate-shs-data" \
 RUN_GATE_TIER_ROOT="$TRUSTED_ROOT" PRIVATE_IMPORT_BASE="$BASE_SHA" \
     sh "$TRUSTED_ROOT/scripts/check/run-gate-tier.shs" \
     --tier "$TIER" \
