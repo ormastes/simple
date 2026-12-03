@@ -298,3 +298,10 @@ Extracted from Simple `[build] phase=link state=succeeded dt_ms=...` telemetry a
 4. **P1 — Silent-Ignore `--lto` Flag Bug & Missing ThinLTO Wiring in `native-build`**: Positional `native-build <file>.spl --lto=thin|full` still emits byte-identical `sha256=fba27122428660a1`. Wire real `--lto=thin|full` targeting `ld.lld` (NOT `mold`/`ld`, which require `LLVMgold.so`).
 5. **P1 — `SIMPLE_CACHE_MAX_BYTES=200G` Unit-Suffix Parsing Bug**: Only raw numeric bytes (`214748364800`) work reliably; human suffixes (`200G`) truncate to `200`.
 6. **P2 — First-Time `core-c-bootstrap` C Runtime Archive Compile (`2–10.8 s`) & `internal:elf` Speed (`1.25 s`)**: Pre-shipping/caching O0/O2/O3 `core-c-bootstrap` archives inside the runtime capsule eliminates the one-time `10.1–10.8 s` first-build link spike, and optimizing `internal:elf` link time (`1,250 ms -> <250 ms`) + debug-section support will make Simple's zero-dependency internal linker competitive with `lld` and `mold`.
+
+---
+
+## 7. Companion Reports (Windows x86_64 Matrix, Runtime Agent Comparison & Build Modes Plan)
+
+- **Windows x86_64 5-Language & Runtime Agent Matrix**: [windows_x86_64_compiler_linker_agent_perf_matrix_2026-12-03.md](windows_x86_64_compiler_linker_agent_perf_matrix_2026-12-03.md) extends this ARM64 baseline with Windows x86_64 measurements across Simple Stage 4 (`rc71`), Clang 23.1.2, Rust 1.99.1, Go 1.27.4, and Java 21, plus a direct runtime agent comparison (`Simple --xray`, Java 21 `-javaagent` & JFR, Go `runtime/trace`/`pprof`/`-race`, Clang XRay) and Windows `.xray` PE section byte attribution.
+- **Design & Implementation Plan**: [simple_native_build_modes.md](../../05_design/simple_native_build_modes.md) defines the `--profile=dev|debug|release` presets, unified resolver, linker routing, LTO promotion gates, and lightweight Spy/debug budgets derived from these matrices.
