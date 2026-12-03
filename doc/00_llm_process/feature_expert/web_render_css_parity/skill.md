@@ -7611,3 +7611,24 @@ Probe `canvas_chrome/canvas_dash_probe.html` (200x40, 40x40 cells at x4); spec `
 The arc cell keeps 136 px off: dashes line up to within about a pixel but the last dash at the start seam and the phase (Chrome measures the conic, we measure a 0.02 px chord polyline) differ. Wall time of the 5-cell probe 10.2 s (solid) -> about the same order; dashing adds only a polyline walk. Canvas specs run on the final tree: dash 7/7, clip_grad 8/8, stroke 10/10, path_fill 6/6, `canvas_api_spec` 65/71 (same 6 pre-existing failures).
 
 Page `<canvas>` Vulkan parity is NOT done here: a page canvas paints transparent and there is no script-to-frame bridge or Draw IR image resource channel (another lane owns it).
+
+## 2026-12-03 canvas 2D PR 5: fillText with real fonts, textAlign/textBaseline, measureText (Chrome 159 CPU raster)
+
+`CanvasContext2D.fill_text` no longer draws the 5x7 bitmap glyphs. It calls the page renderer's SFNT rasterizer (`engine2d_sfnt_rasterize_run`, the same 4x4-supersampled run raster `draw_text_sfnt_baseline_aa` uses) and composites the glyph coverage through the masked blend, so `globalAlpha`, `clip()` and gradients apply. `font` is parsed from the CSS shorthand (px size incl. decimals, bold/600+, family class: sans-serif/Arial -> LiberationSans, serif/Times -> LiberationSerif, monospace/Courier -> DejaVuSansMono; same files the page path resolves). `set_text_align` (start/end/left/right/center) shifts by the run advance; `set_text_baseline` (alphabetic/top/middle/bottom, hanging = top, ideographic = bottom) uses Chrome's rule, measured on a 64px probe: ascent and descent are the hhea values rounded to whole px (58 / 14 at 64px, 14 / 3 at 16px), top = baseline - (size - descent), middle = (em ascent - descent) / 2, bottom = baseline + descent. `measure_width` / `canvas_measure_text` sum hmtx advances (two new engine2d helpers: `engine2d_sfnt_text_advance_px`, `engine2d_sfnt_descender_px`); Chrome applies no kerning to Liberation Sans "Hello", so `64px` = 145.84375, `16px` = 36.4609375, `bold 64px` = 156.46875 match to the last digit.
+
+Probe `canvas_chrome/canvas_text_probe.html` (1200x80, 200x80 cells, 64px = 16 css px at x4), spec `canvas_text_chrome_spec.spl`. Placement is judged by the ink bounding box (alpha >= 64) and total ink, not glyph AA (owned elsewhere):
+
+| cell | Chrome ink box (x0 y0 x1 y1) / ink sum | Simple |
+|---|---|---|
+| "Hello" alphabetic | 13 13 150 60 / 546690 | 13 13 150 60 / 545810 |
+| textAlign center | 32 13 169 60 / 546690 | 32 13 169 60 / 539996 |
+| textBaseline top | 13 11 150 58 / 546690 | 13 11 150 58 / 545810 |
+| textBaseline middle | 13 11 150 58 | 13 11 150 58 |
+| textBaseline bottom | 13 11 150 58 | 13 11 150 58 |
+| bold | 12 13 161 60 / 794632 | 12 13 161 60 / 788845 |
+| measureText Hello 64px | 145.84375 | 145.84375 (before: 40.0, a char-count estimate) |
+
+Every edge is pixel-exact; total ink is within 1.2%. Spec time 8.4 s. Before: `set_text_align`/`set_text_baseline` did not exist and `canvas_measure_text` returned 8 px per character.
+
+- **Not done:** `strokeText` still only records a command (needs glyph outlines through the stroker); glyph scale/rotation under a transform (the origin follows the transform, the size scales by sqrt|det|); kerning/shaping for other fonts; font fallback when a face file is missing (the engine's default face is used). Do not call `get_image_data` on large regions in a spec: it is a linear scan per pixel (read `_pixel_xs/_pixel_data` instead).
+- **Traps:** `str.slice(..).to_f64()` / `.replace(..).to_f64()` fail on the seed ("method to_f64 not found on value of type str"); parse with `to_i64`. A `s.indexOf('\n\n')` cut of a function followed directly by `use` lines deleted every `use` below it while editing; re-run the specs after any scripted edit. The save stack is now 13 entries per save (added textBaseline); an earlier revision stored dash and offset in swapped order, which this PR also fixes (the spec pins it).
