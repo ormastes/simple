@@ -18,7 +18,7 @@ use app.compiler_entrypoint.derived_composition.{compiler_source_authority_selec
 use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 use std.nogc_sync_mut.sffi.transient.{transient_scope_begin,
-    transient_scope_pause, transient_scope_end, transient_promote}
+    transient_scope_pause, transient_scope_end, transient_promote, transient_session_heap_live_v1}
 use std.scv.compile_snapshot.{ScvCompileSnapshotV1,
     scv_compile_snapshot_acquire_cost_v2, scv_compile_snapshot_open_v1}
 use std.scv.compile_source_inventory_core.{CompileSourceInventoryV1,
@@ -362,6 +362,30 @@ fn compiler_source_authority_open_published_v1(root: text) -> CompilerSourceAuth
         compile_source_inventory_checkout_cache_root_v1(root), snapshot,
         env_get("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST") ?? "",
         (env_get("SIMPLE_SCV_INVENTORY_GENERATION") ?? "").to_i64() ?? -1, true)
+
+# Preseed only while allocations can have persistent process lifetime. The
+# existing published-authority validator pins the inherited immutable digest,
+# not CURRENT; its full snapshot/membership/generation checks remain mandatory.
+# This is a cache preparation hint, never an authority grant to later callers.
+# reason: optional cache-preparation verdict only; canonical authority remains the typed CompilerSourceAuthorityV1
+@allow(primitive_api)
+pub fn compiler_source_authority_preseed_published_inventory_v1(root: text) -> bool:
+    if transient_array_scope_state_v1() != 0 or transient_session_heap_live_v1():
+        return false
+    if (env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "") == "" or
+            (env_get("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST") ?? "") == "":
+        return false
+    val authority = compiler_source_authority_open_published_v1(root)
+    if not authority.valid:
+        return false
+    compile_source_inventory_seed_admitted_digest_v1(
+        compile_source_inventory_checkout_cache_root_v1(root), authority.source_inventory_digest)
+
+# reason: inherited worker convenience returns the same optional preparation verdict, not an authority token
+@allow(primitive_api)
+pub fn compiler_source_authority_preseed_inherited_inventory_v1() -> bool:
+    compiler_source_authority_preseed_published_inventory_v1(
+        compile_source_inventory_plain_checkout_v1(path_absolute(".")))
 
 fn compiler_source_authority_publish_v1(authority: CompilerSourceAuthorityV1) -> bool:
     # The root is the permission marker. Stage every check before calling this
