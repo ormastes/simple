@@ -3,7 +3,7 @@
 - **Date:** 2026-12-03
 - **Status:**
   - `caret_native_loopback_spec`: **fixed** on `release/1.0.0`. The spec's closure went from 838 modules to 172. The P4 child peaks at 4.6 GB in 1:53, down from more than 18 GB at the 900 s timeout.
-  - `host_identity_v1_spec`: **open**. It needs an owner decision on the shape of `OrchestratorValidationReplyV1`. See "Open: host_identity_v1".
+  - `host_identity_v1_spec`: **fixed** on `work/orch-validation-reply-cleanup-split-20261203` (owner decision 2026-12-03, "Split cleanup out"). P4 closure 818 -> 186; the P4 child now loads in 1:27 at 5.0 GB, down from more than 18 GB at the 900 s timeout, then stops on a separate P4 interpreter defect before any example (open). See "Fix: host_identity_v1".
 - **Area:** module layering in `src/app/orchestrator` and `src/lib/nogc_sync_mut/sosix`. P4's per-module interpreter footprint makes the layering cost visible.
 - **Follows:** `p4_test_runner_rejects_green_spec_no_summary_2026-12-01.md` ("What did not shrink") and `p4_interpreter_orchestrator_rows_runtime_errors_final6_2026-12-01.md`.
 
@@ -84,9 +84,11 @@ Seed regression runs (diagnostic `bin/local/simple` copy):
 - `caret_native_loopback_spec` and `caret_orchestrator_container_agy_acceptance_spec` are blocked by environment, as on base.
 - `smux_sosix_boundary_spec` is 2/3 on both base and branch. The failing example is the existing direct `std.nogc_async_mut.container` and `std.nogc_sync_mut.orchestration` imports at `api.spl:63,67`, which this change does not touch.
 
-## Open: host_identity_v1
+## Fix: host_identity_v1
 
-`host_identity_command_v1` returns `OrchestratorValidationReplyV1` and sets its `host_identity_cleanup` field. The spec's closure (818) therefore runs through `validation.spl`. Counter, with the host-facade cut already applied:
+### Before
+
+`host_identity_command_v1` returned `OrchestratorValidationReplyV1` and set its `host_identity_cleanup` field. The spec's closure (818) therefore ran through `validation.spl`. Counter, with the host-facade cut already applied:
 
 | Validation edges kept | host_identity closure |
 |---|---|
@@ -96,11 +98,48 @@ Seed regression runs (diagnostic `bin/local/simple` copy):
 | only `runtime_connection_recovery_v5` | 745 |
 | only `controller_dispatch_owner_v3` | 636 |
 
-Moving those three owner types into leaf modules is not a small change:
+Moving those three owner types into leaf modules was not a small change:
 - `HostServiceCleanupV3` has variants holding `HostLinuxServiceCurrentV4` (about 600 modules).
 - `SmuxRuntimeServerTurnV5` holds the v5 connection owner and the domain.
 - `ControllerDispatchOwnerV3` is a class whose methods use dispatch internals.
 
-**Owner decision needed:** reshape `OrchestratorValidationReplyV1` so the reply no longer carries every cleanup owner type. One way is to return the cleanup separately, which affects about 20 writer modules. Until then this spec stays above 8 GB on P4.
+### Change
+
+Owner decision 2026-12-03: "Split cleanup out".
+
+- `OrchestratorValidationReplyV1` (`validation.spl`) now holds only `exit_code` and `output`. It imports no owner module.
+- `OrchestratorOwnedReplyV1` (new, `owned_reply_v1.spl`) is the old struct's flat shape: `exit_code`, `output` and the 13 owner fields. It is returned by every writer that can retain an owner, by `orchestrator_command_v1`, by `orchestrator_reply_cleanup_v2` (body unchanged, so cleanup order and error text are unchanged), by the gateway dispatch, and by the caret readers. Because it stays flat, every `.exit_code` and `.output` reader is unchanged.
+- Light commands still return the validation reply. The dispatcher lifts them with `orchestrator_owned_reply_v1`. They hold no owner, so nothing can be dropped.
+- The host identity family (`host_identity_command_v1`, `host_identity_profile_v1`) returns `HostIdentityReplyV1` from the leaf `host_identity_reply_v1.spl`. It holds `exit_code`, `output` and `host_identity_cleanup`. The heavy callers (`controller_authority_issue_v1`, `host_identity_exchange_v1`, `command.spl`) lift it with `orchestrator_owned_host_identity_reply_v1`.
+- `test/01_unit/app/orchestrator/validation_reply_closure_v1_spec.spl` pins this. It checks the reply's fields and that no owner module is imported by `validation.spl` or by the three modules `host_identity_v1_spec` imports. It fails on base `322990d3257` (0/3) and passes after the change (3/3). `owned_reply_v1_spec` (4/4) covers the lift and the dispatcher.
+
+### Results
+
+Static counter (`use` lines; it undercounts P4 but ranks correctly), base `322990d3257`:
+
+| Spec | Before | After |
+|---|---|---|
+| `host_identity_v1_spec` | 753 | 153 |
+| `host_identity_profile_v1_spec`, `_template_v2_spec`, `wa_src_lane6_profile_reexport_spec` | 759 | 161 |
+| `container_plan_prepare_v1_spec` | 755 | 514 |
+| other specs that reach the owned reply | — | +1 or +2 each (the new `owned_reply_v1` and `host_identity_reply_v1` modules) |
+
+P4 `final6` byte copy (exe sha256 `ca27041c…`), `run host_identity_v1_spec`, 16 GB scope, worktree SCV seeded by a Stage 2 `native-build` of `hello_world.spl`:
+
+| Run | P4 closure | Peak | Wall |
+|---|---|---|---|
+| before (lane record) | 818 | >18 GB | 900 s timeout |
+| after | **186** | **5.0 GB** | **1:27** |
+
+The closure and load memory are fixed, but the spec is **not yet green on P4**. The 5.0 GB is the load-phase peak. The run loads all 186 modules, then stops with `Interpret error … invalid operands for <=` before any example runs. On the seed the same spec passes 27/27. The same `invalid operands for <=` error already ended the 2026-12-01 P4 run of `src/app/orchestrator/main.spl` (`orch-p4-evidence-20261201/orch-p4.stderr`), before this change. A P4 probe that keeps only the first `describe` and imports only the untouched `host_identity_public_v1` also stops before any example, at 4.2 GB, but with a different error: `unresolved method call: is_ok (receiver kind result)`. These are P4 interpreter defects, still open, and are not caused by the split.
+
+Seed (diagnostic `bin/local/simple` copy), 37 specs that import the reply, its writers or `reply_cleanup_v2`. Pass counts are identical before and after:
+- Green on both: 32. Examples: `host_identity_v1` 27/27, `controller_gateway_v1` 36/36, `controller_authority_issue_v1` 12/12, `host_identity_exchange_v1` 17/17, `server_contexts` 4/4, `controller_workload_store_owned_v2` 6/6.
+- Pre-existing failures, the same on both: `wa_src_lane6_profile_reexport` 0/1 and `host_linux_service_remote_build_v4_open_authority` 5/6.
+- Blocked by environment on both: `caret_native_loopback`, `caret_orchestrator_container_agy_acceptance`, `controller_host_route_v3`, `host_linux_provision_startup_v3` and `enrolled_host_signed_fixture` (9 passed, 5 blocked).
+- `remote_run_drive_v1` hits the 900 s timeout on both. It ran 0 examples on either side. As a substitute check, all 103 `contains`/`index_of` source literals it asserts against `remote_run_command_v1`, `remote_run_abandon_v1` and `remote_run_v1` occur the same number of times before and after.
+- `controller_host_route_v3` is blocked on both sides, so the type edit in it is not covered by a seed run.
+- Seed RSS is not used as evidence. It is bimodal, about 0.3 GB or 0.8 GB, and it swings both ways on specs whose closure did not change.
+- `seed-simple check` cannot audit the types. A negative-control file that reads `.journal_cleanup` from a validation reply stops at `unresolved type: OrchestratorValidationReplyV1`, because `check` does not resolve cross-module types. Every owner-field read was classified by hand instead: no light-typed receiver remains.
 
 The general lever is still TODO 510: per-module interpreter cost (P4 build quality, the SCV decode passes) or lazy module loading.
