@@ -9,6 +9,7 @@ use std.io_runtime.{process_run, file_exists, env_get_opt, file_write}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use compiler.backend.linker._LinkerWrapper.link_command_record.{record_link_command}
 use compiler.backend.linker.msvc_response_file.{msvc_response_body}
+use compiler.backend.linker.msvc_sdk_discovery.{msvc_parse_lib_env_paths, msvc_sorted_version_dirs_desc}
 use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1, native_tool_strict_environment_v1}
 use compiler.backend.linker.link (LinkConfig, LinkError, LinkErrorKind, Linker)
 
@@ -417,38 +418,58 @@ fn find_msvc_crt_paths_for_arch(lib_arch: text) -> [text]:
             if path != "": paths.push(path)
         return paths
 
-    # 1. MSVC CRT: VC\Tools\MSVC\<ver>\lib\<arch>
+    var seen: {text: bool} = {}
+
+    # 1. Explicit LIB environment entries take priority when present on disk.
+    if val lib_env = env_get_opt("LIB"):
+        for candidate in msvc_parse_lib_env_paths(lib_env):
+            val key = candidate.lower()
+            if not seen.has(key) and file_exists(candidate):
+                seen[key] = true
+                paths.push(candidate)
+
+    # 2. MSVC CRT: VC\Tools\MSVC\<ver>\lib\<arch>
     val vs_opt = find_visual_studio()
     match vs_opt:
         case Some(vs_path):
-            val msvc_base = "{vs_path}/VC/Tools/MSVC"
+            val normalized_vs = vs_path.replace("\\", "/")
+            val msvc_base = "{normalized_vs}/VC/Tools/MSVC"
             val result = msvc_shell("dir /b \"{msvc_base}\" 2>nul")
             if result.exit_code == 0:
-                val versions = result.stdout.trim().split("\n")
-                if versions.len() > 0:
-                    # Use the latest version (last in sorted list)
-                    val ver = versions[versions.len() - 1].trim()
-                    if ver != "":
-                        val lib_dir = "{msvc_base}/{ver}/lib/{lib_arch}"
-                        if file_exists(lib_dir):
+                val versions = msvc_sorted_version_dirs_desc(result.stdout.trim().split("\n"))
+                for ver in versions:
+                    val lib_dir = "{msvc_base}/{ver}/lib/{lib_arch}"
+                    val key = lib_dir.lower()
+                    if file_exists(lib_dir):
+                        if not seen.has(key):
+                            seen[key] = true
                             paths.push(lib_dir)
+                        break
         case None:
             pass
 
-    # 2. Windows SDK: Windows Kits\10\Lib\<ver>\ucrt\<arch> and um\<arch>
+    # 3. Windows SDK: Windows Kits\10\Lib\<ver>\ucrt\<arch> and um\<arch>
     val sdk_base = "C:/Program Files (x86)/Windows Kits/10/Lib"
     val sdk_result = msvc_shell("dir /b \"{sdk_base}\" 2>nul")
     if sdk_result.exit_code == 0:
-        val sdk_versions = sdk_result.stdout.trim().split("\n")
-        if sdk_versions.len() > 0:
-            val sdk_ver = sdk_versions[sdk_versions.len() - 1].trim()
-            if sdk_ver != "":
-                val ucrt_dir = "{sdk_base}/{sdk_ver}/ucrt/{lib_arch}"
-                if file_exists(ucrt_dir):
-                    paths.push(ucrt_dir)
-                val um_dir = "{sdk_base}/{sdk_ver}/um/{lib_arch}"
-                if file_exists(um_dir):
-                    paths.push(um_dir)
+        val sdk_versions = msvc_sorted_version_dirs_desc(sdk_result.stdout.trim().split("\n"))
+        for sdk_ver in sdk_versions:
+            val ucrt_dir = "{sdk_base}/{sdk_ver}/ucrt/{lib_arch}"
+            val um_dir = "{sdk_base}/{sdk_ver}/um/{lib_arch}"
+            val has_ucrt = file_exists(ucrt_dir)
+            val has_um = file_exists(um_dir)
+            if has_ucrt or has_um:
+                if has_ucrt:
+                    val ukey = ucrt_dir.lower()
+                    if not seen.has(ukey):
+                        seen[ukey] = true
+                        paths.push(ucrt_dir)
+                if has_um:
+                    val mkey = um_dir.lower()
+                    if not seen.has(mkey):
+                        seen[mkey] = true
+                        paths.push(um_dir)
+                break
 
     paths
 

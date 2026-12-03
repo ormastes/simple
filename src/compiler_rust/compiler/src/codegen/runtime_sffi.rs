@@ -729,6 +729,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_value_as_float", &[I64], &[F64]),
     RuntimeFuncSpec::new("rt_value_as_bool", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_value_is_nil", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_value_is_array", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_value_is_int", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_value_is_float", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_value_is_bool", &[I64], &[I8]),

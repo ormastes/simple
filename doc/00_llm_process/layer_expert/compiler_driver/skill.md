@@ -381,9 +381,57 @@ age-based. Do not reintroduce `file_lock` in `src/app/compiler_entrypoint/`,
   binary_trees, a division loop and a `!` loop within about 2%; a tight
   `[i64]` sum loop moved -7%..+14% across eight source variants although the
   check adds no instruction to the in-bounds path (the temporaries only sit
-  two registers later). The cause of that spread is not established; the
-  numbers and the gdb recipe for dumping JIT code (`kill -INT` the run,
-  `frame 1`, `x/90i $pc-100`) are in the bug record.
+  two registers later). Found later: pinned to one core, layout alone moves this
+  loop 12-14% on the pre-fix seed too, and the check costs about 1% on
+  average (likely cause, unproven: 6-7 taken branches per read). The typed word readers now reach the word load
+  and the join by fallthrough (`brif_word_slot`, `codegen/instr/calls.rs`),
+  after a header test that sends any receiver that is not an array to a cold
+  error path: -2%..-25% on those eight variants, record
+  `doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md` item 1.
+- Array/tuple patterns (`sequence_condition_typed`, hir/lower/expr/control.rs):
+  a subject not declared an array is asked `rt_value_is_array` (Rust and C
+  runtimes; the C twin excludes tuple-flagged arrays) before the inlined
+  `rt_array_len`, which would read any heap object's offset-8 word as a
+  length. A `text` subject never matches (decided at compile time); an
+  optional array/tuple subject gets a nil test. Declared arrays and tuples
+  lower unchanged. Same record, item 8.
+- A JIT loop back edge no longer calls `rt_pool_safepoint` off the pool: the
+  function reads `rt_pool_worker_active()` once at the top of its entry block
+  and each back edge tests that value (`compile_jit_safepoint`,
+  `codegen/instr/calls.rs`). Sound because a thread's worker flag is set once
+  and never cleared. Tight index loops -22%..-48% vs release `df8fade8082`. Ordinary JIT only; AOT
+  still calls the safepoint every iteration.
+- Measuring JIT loops on this host: pin to one X925 core (`taskset -c`, cores
+  5-9 and 15-19; the others are A725), read user CPU, and judge a tight loop
+  on a set of layout variants, never one program. Dump JIT code with
+  `gdb -batch -ex run -ex 'x/300i 0xffffe0000000'` and `kill -INT` the child
+  (gdb disables ASLR, so the first JIT page is at that address).
+- The JIT lane is marked by a flag the backend sets
+  (`CodegenBackend::jit_runtime_errors` -> `InstrContext::jit_runtime_errors`,
+  set in `JitCompiler`), never by the module's type name. A module of 64 or
+  more functions is translated on workers through `XlateModule`, which is not
+  a `JITModule`: a type-name test left their code without the checks (an
+  out-of-bounds read printed 0 and exited 0). A new JIT-only lowering needs a
+  parity case with 64+ functions.
+- `for x in xs` on the JIT yields the elements `xs` held at loop entry, like
+  the interpreter. The loop walks a private `rt_array_copy` only when its body
+  may change the iterated place through its name (`stmts_may_change_place`:
+  a mutating method, an index or plain assignment, an argument of a callee
+  that may write it, a capture);
+  the copy is freed at the loop exit and on `return` (function, lambda, example). Reads (`xs[i]`,
+  `xs.len()`, a nested `for y in xs`) keep the in-place walk at no cost.
+  Measured: 0% on loops that do not change their array; a loop that does pays
+  about 100 ns per loop entry plus one copy (+10% on a 4M-element walk). Not
+  seen: a change through another name (a callee given the owning object). AOT
+  lowering keeps the in-place walk (it has no release for the copy); the
+  pure-Simple compiler reports the shape as E1048.
+- On the JIT lane `t[i]` on a tuple with a runtime index lowers to `rt_index_get` (negative
+  counts from the end; outside the tuple is the interpreter's error on a JIT
+  run). Only a literal index inside the static arity keeps `rt_tuple_get`,
+  which answers nil past the end and is still what `.get(i)` and tuple
+  patterns use. A tuple pattern tests the subject's arity first (HIR, every
+  lane) unless its declared type is a tuple of that arity, so a longer
+  pattern falls to the next arm instead of reading past the end.
 - A parity test for a JIT behaviour must set `SIMPLE_JIT_STRICT=1
   SIMPLE_JIT_STRICT_ALL=1`: otherwise a JIT compile error demotes the module
   to the interpreter and the comparison passes vacuously.

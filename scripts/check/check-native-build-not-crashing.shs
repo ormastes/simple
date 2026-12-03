@@ -46,12 +46,35 @@ selftest() {
     # the false-positive guard: too-short budget must be INCONCLUSIVE, not FAIL
     classify 124 "no";  [ $? -eq 2 ] || { _fail=1; echo "selftest: rc=124 without progress must be INCONCLUSIVE(2)"; }
     classify 0 "yes";   [ $? -eq 0 ] || { _fail=1; echo "selftest: rc=0 must PASS(0)"; }
+    # A runtime panic or failed assert ends the driver with exit 1, not a
+    # signal (it used to abort, rc=134). Its report on stderr is the crash
+    # evidence; an ordinary build error with the same status stays a pass.
+    _st_log=$(mktemp) || { echo "ERROR — selftest failed (mktemp)"; exit 2; }
+    printf 'panic: boom\n' > "$_st_log"
+    classify 1 "no" "$(fatal_report "$_st_log")"; [ $? -eq 1 ] || { _fail=1; echo "selftest: rc=1 with a panic report must be CRASH(1)"; }
+    printf 'assertion failed: Assertion violation in function '"'"'f'"'"': contract condition failed\n' > "$_st_log"
+    classify 1 "yes" "$(fatal_report "$_st_log")"; [ $? -eq 1 ] || { _fail=1; echo "selftest: rc=1 with a failed assert must be CRASH(1)"; }
+    printf 'error: cannot find module foo\n  note: a panic: in prose is not a report\n' > "$_st_log"
+    classify 1 "yes" "$(fatal_report "$_st_log")"; [ $? -eq 0 ] || { _fail=1; echo "selftest: rc=1 with an ordinary build error must PASS(0)"; }
+    rm -f "$_st_log"
     if [ "$_fail" -ne 0 ]; then echo "ERROR — selftest failed"; exit 2; fi
 }
 
-# classify <rc> <progressed:yes|no>  -> exit 0 = ok, 1 = crash
+# fatal_report <log> -> prints yes when the log carries a runtime fatal report
+# (`rt_panic`, a failed assert or contract check), no otherwise. These end the
+# process with exit 1 since PR #13970 (they used to abort, rc=134), so the
+# status alone no longer tells a compiler death from a build error.
+fatal_report() {
+    if grep -aqE "^panic: |^assertion failed: |^[A-Za-z]+ violation in function '" "$1"; then
+        echo yes
+    else
+        echo no
+    fi
+}
+
+# classify <rc> <progressed:yes|no> [<fatal report:yes|no>]  -> exit 0 = ok, 1 = crash
 classify() {
-    _rc=$1; _prog=$2
+    _rc=$1; _prog=$2; _fatal=${3:-no}
     # >=128 is a signal (134 SIGABRT, 139 SIGSEGV). Always a crash.
     if [ "$_rc" -ge 128 ]; then return 1; fi
     # 124 is our own timeout. With progress, the driver ran: PASS. WITHOUT
@@ -66,6 +89,9 @@ classify() {
         return 2
     fi
     [ "$_rc" -eq 0 ] && return 0
+    # A fatal runtime report with a non-zero status is the compiler dying, by
+    # exit 1 instead of a signal.
+    [ "$_fatal" = "yes" ] && return 1
     # any other non-zero: a real build error, but not the crash class this
     # gate exists for; the driver ran. Treat as pass and let other gates judge.
     return 0
@@ -93,7 +119,7 @@ for threads in 2 16; do
     RC=$?
     EXECUTED=$((EXECUTED + 1))
     if grep -aq '\[build\]' "$LOG"; then PROG=yes; else PROG=no; fi
-    classify "$RC" "$PROG"; VERDICT=$?
+    classify "$RC" "$PROG" "$(fatal_report "$LOG")"; VERDICT=$?
     if [ "$VERDICT" -eq 2 ]; then
         INCONCLUSIVE=$((INCONCLUSIVE + 1))
         echo "  inconclusive  native-build --threads $threads (rc=$RC, no [build] line within ${BUDGET}s; raise NATIVE_BUILD_LIVENESS_TIMEOUT)"
@@ -103,7 +129,7 @@ for threads in 2 16; do
         CRASHED=$((CRASHED + 1))
         OFFENDERS="$OFFENDERS --threads=$threads(rc=$RC,progressed=$PROG)"
         echo "  CRASH         native-build --threads $threads (rc=$RC, driver progressed=$PROG)"
-        grep -am1 'stack overflow\|fatal runtime error\|Segmentation' "$LOG" | sed 's/^/                /'
+        grep -am1 'stack overflow\|fatal runtime error\|Segmentation\|^panic: \|^assertion failed: \| violation in function ' "$LOG" | sed 's/^/                /'
     fi
 done
 
