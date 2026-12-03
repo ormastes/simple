@@ -297,6 +297,36 @@ fn is_enum_helper_method(name: &str) -> bool {
     )
 }
 
+/// Text builtin method leaves that codegen lowers directly to `rt_string_*`
+/// and whose underscore-delimited names must never be `_`-split by
+/// `resolve_unbound_by_suffix` (`last_index_of` -> `index_of`/`of`,
+/// `trim_end` -> `end`, `byte_len` -> `len`).
+fn is_codegen_text_builtin_leaf(leaf: &str) -> bool {
+    matches!(
+        leaf,
+        "byte_len"
+            | "char_count"
+            | "starts_with"
+            | "ends_with"
+            | "trim"
+            | "trim_start"
+            | "trim_end"
+            | "to_upper"
+            | "upper"
+            | "to_lower"
+            | "lower"
+            | "char_at"
+            | "char_code_at"
+            | "byte_at"
+            | "replace"
+            | "rfind"
+            | "last_index_of"
+            | "index_of"
+            | "find"
+            | "find_str"
+    )
+}
+
 /// Methods that exist ONLY on `text` and that codegen lowers itself
 /// (`byte_len` -> `rt_string_len`, `char_count` -> `rt_string_char_count`).
 fn is_text_only_builtin_leaf(name: &str) -> bool {
@@ -350,7 +380,8 @@ fn resolve_unbound_by_suffix(
     local_suffix_index: &std::collections::HashMap<String, Vec<String>>,
     suffix_index: &std::collections::HashMap<String, Vec<String>>,
 ) -> Option<String> {
-    if is_text_only_builtin_leaf(name) {
+    let leaf = name.rsplit('.').next().unwrap_or(name);
+    if is_text_only_builtin_leaf(name) || is_codegen_text_builtin_leaf(leaf) {
         return [local_suffix_index, suffix_index]
             .into_iter()
             .filter_map(|index| index.get(name))
@@ -1372,7 +1403,12 @@ fn resolve_method_call_static(
     // methods of types this module imports), but the closure-wide arms -- name
     // variants, lone suffix candidate, `resolve_unbound_by_suffix` -- know
     // nothing about what the module imported and must not capture it.
-    let text_builtin = is_text_builtin_method_call(lookup_name);
+    let text_builtin = is_text_builtin_method_call(lookup_name)
+        || lookup_name
+            .rsplit_once('.')
+            .is_some_and(|(owner, leaf)| {
+                matches!(owner, "str" | "text" | "String" | "string") && is_codegen_text_builtin_leaf(leaf)
+            });
     if text_builtin && lookup_name.contains('.') {
         return;
     }
