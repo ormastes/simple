@@ -1080,6 +1080,76 @@ results, unbound temporaries, heap field values, factory-built lent
 instances), and the array block-end release S1 to S3. An instance used as a
 method receiver or call argument is still kept on the self-hosted lane.
 
+## Pure-Simple twin, slice 2 (2026-12-03, todo 611): factory results, lends, loop exits
+
+Slice 1 kept every instance that was passed to a call or came from a
+factory, and leaked on `break` and `continue`. Slice 2 ports the argument
+half of Fix 2 and the literal-factory half of Fix 3 to
+`returned_struct_free_v1.spl`, behind the same `free_literal_object_locals`.
+
+- **Lends.** `object_borrow_params` records, per free function, each
+  parameter whose every mention is a field chain. A bare local passed
+  positionally to such a parameter of the same struct or class is a lend.
+  The local is released when its bare mentions are all lends.
+- **Factories.** `fresh_object_returns` records a free function whose every
+  `return e` and tail is a literal of its return type, or a local bound once
+  to one and otherwise only field-accessed. `val p = make(..)` is then
+  released like a literal.
+- **Loop exits.** `break` and `continue` release the frames opened inside the
+  innermost loop. `?` exits already released in slice 1 (pinned now).
+- **Lowering re-checks.** A lend must come out of the plain direct call of
+  the summarized link; otherwise the release is revoked, or it is a fatal
+  `internal:` error when a free was already emitted on an earlier edge. A
+  factory result must be an `Aggregate(Struct)` dest of the factory body,
+  else a fatal `internal:` error.
+
+Evidence. Pure-Simple compiler source executed by the seed
+`bin/local/simple` (54,272,768 bytes, 2026-12-03 09:04:52, sha256 prefix
+`ea197a5440096eb5`), `MemoryMax=12G`, base `95d9df62c3d`.
+
+- MIR shape, `test/01_unit/compiler/50.mir/object_lend_factory_release_spec.spl`:
+  red 14 of 22 on the base (the 8 lend, factory and loop-exit cases), green
+  22 of 22. Zero frees for a callee that returns, aliases, boxes, stores in
+  an array or a global, captures, calls a `fn` or `me` method on, wraps in an
+  Option, matches on or forwards its parameter; for a named argument; for a
+  factory result used as a receiver, aliased, captured, returned, wrapped or
+  loop-carried; and for a "factory" that returns a global, a parameter, a
+  stored local or a conditional.
+- Executed code, `test/01_unit/compiler/backend/k1_jit_object_lend_factory_release_exec_spec.spl`:
+  red on the base (2 frees where 18 are expected), green 3 of 3. Eight
+  instances stay alive across the churn and are read after it. The fixture
+  also runs a top-level `defer` that lends the local, a nested `break`, and
+  `continue`.
+- Memory safety: the exec spec passes with `SIMPLE_MEM_HARDEN=1`, with
+  `SIMPLE_ARRAY_FREE_QUARANTINE=1`, and with both at 1,000,000 iterations
+  (exit 0, no HIT line, no double-free line, checksum equal).
+- Positive control (`OBJ_RELEASE_CONTROL=1`, every `rt_free` of `main`
+  doubled in the MIR): with `SIMPLE_MEM_HARDEN=1` the run dies with
+  `SIMPLE_MEM_HARDEN: double free of block ... (size 16 bytes)`; plain, glibc
+  aborts with `double free or corruption (fasttop)`.
+- RSS at 2,000,000 iterations (12,000,000 instances), order on, off, off, on:
+
+  | lowering | max RSS | wall |
+  |---|---|---|
+  | release on | 1,444,808 KB | 123.2 s and 131.8 s |
+  | release off (`OBJ_RELEASE_OFF=1`) | 2,599,940 KB | 136.6 s and 122.3 s |
+  | release on, 100,000 iterations | 1,448,132 KB | 123.9 s |
+
+  One on run and one off run reported only the runner parent (about
+  280 MB), so each side has one RSS reading. Off grows by about 1,155 MB;
+  on matches the 100,000-iteration run. Wall time is the seed interpreting
+  the compiler and shows no difference.
+- Reruns, all green: `literal_object_local_release_spec` 15 of 15 (pins
+  moved: `esc_arg` and `esc_field` now free one block each, total 7), the
+  slice-1 exec spec 3 of 3 with HARDEN (10 frees), `returned_struct_free_spec`
+  11 of 11, `returned_struct_nested_free_spec` 9 of 9,
+  `returned_result_free_spec` 10 of 10.
+
+Not ported: method receivers and method arguments, transitive lends,
+forwarding, recursive and conditional factories, Fix 4 to Fix 6, and the
+array release S1 to S3. Closures do not run on this lane
+(`rt_closure_get_capture` is unbound), so closure cases are MIR-shape only.
+
 ## Not covered (still leaks)
 
 These shapes still leak (todo 611, narrowed 2026-12-03):
