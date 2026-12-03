@@ -1131,12 +1131,6 @@ fn _e2d_build_corner_arc_pts(rx_i: i32, ry_i: i32) -> [f64]:
 # where `pts` starts at `(0, ry)` and ends at `(rx, 0)`. Fast-rejects interior
 # and exterior pixels outside the arc band so only perimeter pixels integrate.
 fn _e2d_mono_arc_cov_tl(lx: i32, ly: i32, ox: i32, oy: i32, pts: [f64]) -> i32:
-    _e2d_mono_arc_cov_tl_q(lx, ly, ox, oy, pts, false)
-
-# The same; `drop_sliver` maps an area below one 1/256 level to 0 instead of
-# rounding it up (Skia's analytic alpha truncates, so such a sliver is never
-# inked).
-fn _e2d_mono_arc_cov_tl_q(lx: i32, ly: i32, ox: i32, oy: i32, pts: [f64], drop_sliver: bool) -> i32:
     val npts = pts.len()
     if npts < 4:
         return if lx >= ox and ly >= oy: 256 else: 0
@@ -1212,8 +1206,6 @@ fn _e2d_mono_arc_cov_tl_q(lx: i32, ly: i32, ox: i32, oy: i32, pts: [f64], drop_s
                     val yc = if ya > uy1: uy1 elif ya < cy0: cy0 else: ya
                     area = area + (uy1 - yc) * (sx1 - sx0)
             idx = idx + 2
-    if drop_sliver and area * 256.0 < 1.0:
-        return 0
     var cov = (area * 256.0 + 0.5) as i32
     if cov < 0:
         cov = 0
@@ -1496,6 +1488,7 @@ export engine2d_draw_ir_typed_box_shadows
 export engine2d_draw_ir_typed_corner_radii
 export engine2d_draw_ir_uniform_corner_radius
 export e2d_disc_alpha_grid
+export engine2d_oval_fill_aaa_grid
 export engine2d_draw_ir_clamp_uniform_radius
 export engine2d_draw_ir_uniform_corners
 export engine2d_draw_ir_render_typed_border_ring
@@ -1819,53 +1812,817 @@ fn _e2d_shrunk_corner_table(r: i32) -> [i32]:
     table
 
 # Quad count of a filled rrect's quarter-circle conic of radius `r` device px:
-# Skia's computeQuadPOW2 (tolerance 0.25), 0 up to r 4.1, 1 up to 16.5, 2 up
-# to 66, 3 up to 264. (A floor of 2 fitted Chrome better only while the
-# polyline was integrated unsnapped; with Skia's quarter-row y snap, below,
-# the plain rule fits: the css-layout pill r 12 cap and the r 16 corner of
-# rrect_fill_aa_1x_chrome159_spec.)
+# Skia's SkConic::computeQuadPOW2 (tolerance 0.25, at most 5 halvings).
 fn _e2d_fill_arc_pow2(r: i32) -> i32:
     var err = (1.0 - 0.7071067811865475) / (4.0 * (1.0 + 0.7071067811865475)) * r.to_f64() * 1.4142135623730951
     var pow2 = 0
-    # cpu-lane-loop-ok: Skia computeQuadPOW2, at most 4 halvings
-    while err > 0.25 and pow2 < 4:
+    # cpu-lane-loop-ok: Skia computeQuadPOW2, at most 5 halvings
+    while err > 0.25 and pow2 < 5:
         err = err * 0.25
         pow2 = pow2 + 1
     pow2
 
-# Coverage (0..256) of the r x r top-left corner block of a filled rrect: the
-# exact area under Skia's flattened corner arc (same polyline and integrator as
-# the disc marker and the border ring), not a distance ramp. Skia's analytic
-# edge rounds every segment end's y to a quarter device px (half up) before it
-# integrates, so the flat end of a pill cap starts lighter than the exact arc
-# (Chrome 159 r 12 top row: 15 where the unsnapped polyline gives 36). An
-# area under one 1/256 level is dropped: Chrome leaves that sliver of an r 6
-# corner white (border_per_corner_radius raster). Full truncation fits 1x
-# equally but costs css-layout 2 px at 4x, so other cells still round.
-# @allow(primitive_api): device-px corner radius and 0..256 coverage cells for the filled rrect corners
-pub fn engine2d_rrect_fill_corner_table(r: i32) -> [i32]:
-    var table: [i32] = [0; r * r]
-    val rf = r.to_f64()
-    var pts: [f64] = [0.0, rf]
-    pts = _e2d_append_arc_conic(pts, 0.0, rf, 0.0, 0.0, rf, 0.0, 0.7071067811865475, _e2d_fill_arc_pow2(r), true)
-    var si = 1
-    # cpu-lane-loop-ok: the y of each point of one corner polyline (<= 128)
-    while si < pts.len():
-        pts[si] = (pts[si] * 4.0 + 0.5).floor() / 4.0
-        si = si + 2
-    var py = 0
-    # cpu-lane-loop-ok: one corner block, radius^2 pixels
-    while py < r:
-        var px = 0
-        while px < r:
-            table[py * r + px] = _e2d_mono_arc_cov_tl_q(px, py, 0, 0, pts, true)
-            px = px + 1
-        py = py + 1
-    table
+# ---------------------------------------------------------------------------
+# Filled rrect corners by Skia's analytic AA scan converter (SkScan_AAAPath,
+# convex walk), which is what Chrome 159's CPU raster runs for drawRRect.
+# Values are 16.16 fixed point, as in Skia. The pieces that make Chrome's
+# corners differ from an exact-area table:
+#   - each conic quarter is chopped to quads (computeQuadPOW2, tol 0.25) and
+#     each quad is walked TOP-DOWN by forward differencing; a step's end y is
+#     snapped to a quarter px (to a whole px, x moved along the slope, when
+#     the step is 2 px or taller), its x is not snapped;
+#   - per row strip x is snapped to 1/16 px; a strip whose current segment is
+#     steep and smooth enough is extended to the row bottom with that slope;
+#   - partial rows add per-strip alphas (0..255, truncated); a run-blitter
+#     row (box wider than 32 px) snaps a sum > 247 to 255 and < 8 to 0;
+#   - multi-pixel spans use 5-bit triangle areas.
+# Because the walk is top-down, a bottom corner is NOT the mirror of its top
+# corner (css-layout .badge r 16: row 234 = 121, mirror row 251 = 144).
+#
+# Edge record (stride 21): 0 kind (0 line, 1 quad), 1 x, 2 dx (slope), 3 upper
+# x, 4 y, 5 upper y, 6 lower y, 7 dy (1 / slope), 8 curve count, 9 curve
+# shift, 10 qx, 11 qy, 12 qdx, 13 qdy, 14 qddx, 15 qddy, 16 last x, 17 last y,
+# 18 snapped x, 19 snapped y, 20 last update ok.
+
+val _RRF_ONE: i64 = 65536
+val _RRF_MAXS32: i64 = 2147483647
+val _RRF_STRIDE: i32 = 21
+
+fn _rrf_abs(v: i64) -> i64:
+    if v < 0: 0 - v else: v
+
+fn _rrf_min(a: i64, b: i64) -> i64:
+    if a < b: a else: b
+
+fn _rrf_max(a: i64, b: i64) -> i64:
+    if a > b: a else: b
+
+fn _rrf_fmul(a: i64, b: i64) -> i64:
+    (a * b) >> 16
+
+fn _rrf_snap_y(y: i64) -> i64:
+    ((y + 8192) >> 14) << 14
+
+fn _rrf_ceil(x: i64) -> i64:
+    ((x + 65535) >> 16) << 16
+
+fn _rrf_inv(x: i64) -> i64:
+    if x == 0: _RRF_MAXS32 else: 4194304 / x
+
+# QuickSkFDot6Div: FDot6 / FDot6 -> fixed, through the inverse table when small.
+fn _rrf_div(a: i64, b: i64) -> i64:
+    if _rrf_abs(b) < 1024 and _rrf_abs(a) < 512:
+        return (a * _rrf_inv(b)) >> 6
+    (a * 65536) / b
+
+# get_partial_alpha(0xFF, h): 255 scaled by a fixed-point height, rounded.
+fn _rrf_partial(h: i64) -> i64:
+    (255 * h + 32768) >> 16
+
+# get_partial_alpha(alpha, fullAlpha)
+fn _rrf_scale(a: i64, full: i64) -> i64:
+    (a * full) >> 8
+
+fn _rrf_trap(l1: i64, l2: i64) -> i64:
+    (((l1 + l2) / 2) >> 8) & 255
+
+# partial_triangle_to_alpha: right triangle (a, a * b), 5-bit operands.
+fn _rrf_tri(a: i64, b: i64) -> i64:
+    (((a >> 11) * (a >> 11) * (b >> 11)) >> 8) & 255
+
+fn _rrf_new_edge(mut ed: [i64]) -> [i64]:
+    var k = 0
+    # cpu-lane-loop-ok: one edge record
+    while k < _RRF_STRIDE:
+        ed.push(0)
+        k = k + 1
+    ed
+
+fn _rrf_set_line(mut ed: [i64], e: i32, x0: i64, y0: i64, x1: i64, y1: i64, slope: i64) -> [i64]:
+    val dx = (x1 - x0) >> 10
+    val abs_slope = _rrf_abs(slope >> 10)
+    ed[e + 1] = x0
+    ed[e + 2] = slope
+    ed[e + 3] = x0
+    ed[e + 4] = y0
+    ed[e + 5] = y0
+    ed[e + 6] = y1
+    ed[e + 7] = if dx == 0 or slope == 0: _RRF_MAXS32 elif abs_slope < 1024: _rrf_inv(abs_slope) else: _rrf_abs(_rrf_div((y1 - y0) >> 10, dx))
+    ed
+
+# Device px -> fixed the way SkAnalyticEdge::setLine converts (x4, FDot6, >>2).
+fn _rrf_line_fixed(v: f64) -> i64:
+    (((v * 256.0) as i64) << 10) >> 2
+
+fn _rrf_add_line(mut ed: [i64], ax: f64, ay: f64, bx: f64, by: f64) -> [i64]:
+    var x0 = _rrf_line_fixed(ax)
+    var y0 = _rrf_snap_y(_rrf_line_fixed(ay))
+    var x1 = _rrf_line_fixed(bx)
+    var y1 = _rrf_snap_y(_rrf_line_fixed(by))
+    if y0 > y1:
+        val tx = x0
+        x0 = x1
+        x1 = tx
+        val ty = y0
+        y0 = y1
+        y1 = ty
+    val dy = (y1 - y0) >> 10
+    if dy == 0:
+        return ed
+    val e = ed.len() as i32
+    ed = _rrf_new_edge(ed)
+    _rrf_set_line(ed, e, x0, y0, x1, y1, _rrf_div((x1 - x0) >> 10, dy))
+
+fn _rrf_diff_to_shift(dx: i64, dy: i64) -> i64:
+    val ax = _rrf_abs(dx)
+    val ay = _rrf_abs(dy)
+    var dist = if ax > ay: ax + (ay >> 1) else: ay + (ax >> 1)
+    dist = (dist + 16) >> 5
+    var bits: i64 = 0
+    # cpu-lane-loop-ok: bit length of one small integer
+    while dist > 0:
+        bits = bits + 1
+        dist = dist >> 1
+    bits >> 1
+
+# SkAnalyticQuadraticEdge::updateQuadratic: next non-empty segment of the quad.
+fn _rrf_update_quad(mut ed: [i64], e: i32) -> [i64]:
+    var success = false
+    var count = ed[e + 8]
+    var oldx = ed[e + 10]
+    var oldy = ed[e + 11]
+    var dx = ed[e + 12]
+    var dy = ed[e + 13]
+    val shift = ed[e + 9]
+    var nsx: i64 = 0
+    var nsy: i64 = 0
+    var again = true
+    # cpu-lane-loop-ok: forward-difference steps of one quad (<= 64)
+    while again:
+        var slope = _RRF_MAXS32
+        var newx: i64 = 0
+        var newy: i64 = 0
+        count = count - 1
+        if count > 0:
+            newx = oldx + (dx >> shift)
+            newy = oldy + (dy >> shift)
+            if _rrf_abs(dy >> shift) >= 2 * _RRF_ONE:
+                val diff_y = (newy - ed[e + 19]) >> 10
+                slope = if diff_y != 0: _rrf_div((newx - ed[e + 18]) >> 10, diff_y) else: _RRF_MAXS32
+                nsy = _rrf_min(ed[e + 17], ((newy + 32768) >> 16) << 16)
+                nsx = newx - _rrf_fmul(slope, newy - nsy)
+            else:
+                nsy = _rrf_min(ed[e + 17], _rrf_snap_y(newy))
+                nsx = newx
+                val diff_y = (nsy - ed[e + 19]) >> 10
+                slope = if diff_y != 0: _rrf_div((newx - ed[e + 18]) >> 10, diff_y) else: _RRF_MAXS32
+            dx = dx + ed[e + 14]
+            dy = dy + ed[e + 15]
+        else:
+            newx = ed[e + 16]
+            newy = ed[e + 17]
+            nsy = newy
+            nsx = newx
+            val diff_y = (newy - ed[e + 19]) >> 10
+            slope = if diff_y != 0: _rrf_div((newx - ed[e + 18]) >> 10, diff_y) else: _RRF_MAXS32
+        if slope < _RRF_MAXS32 and ((nsy - ed[e + 19]) >> 10) != 0:
+            ed = _rrf_set_line(ed, e, ed[e + 18], ed[e + 19], nsx, nsy, slope)
+            success = true
+        oldx = newx
+        oldy = newy
+        again = count > 0 and not success
+    ed[e + 8] = count
+    ed[e + 10] = oldx
+    ed[e + 11] = oldy
+    ed[e + 12] = dx
+    ed[e + 13] = dy
+    ed[e + 18] = nsx
+    ed[e + 19] = nsy
+    ed[e + 20] = if success: 1 else: 0
+    ed
+
+# SkAnalyticQuadraticEdge::setQuadratic (accuracy 2) for one y-monotone quad.
+fn _rrf_add_quad(mut ed: [i64], p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64) -> [i64]:
+    var x0 = (p0x * 256.0) as i64
+    var y0 = (p0y * 256.0) as i64
+    val x1 = (p1x * 256.0) as i64
+    val y1 = (p1y * 256.0) as i64
+    var x2 = (p2x * 256.0) as i64
+    var y2 = (p2y * 256.0) as i64
+    if y0 > y2:
+        val tx = x0
+        x0 = x2
+        x2 = tx
+        val ty = y0
+        y0 = y2
+        y2 = ty
+    if ((y0 + 32) >> 6) == ((y2 + 32) >> 6):
+        return ed
+    var shift = _rrf_diff_to_shift((2 * x1 - x0 - x2) >> 2, (2 * y1 - y0 - y2) >> 2)
+    if shift == 0:
+        shift = 1
+    elif shift > 6:
+        shift = 6
+    val ax = (x0 - x1 - x1 + x2) << 9
+    val bx = (x1 - x0) << 10
+    val ay = (y0 - y1 - y1 + y2) << 9
+    val by = (y1 - y0) << 10
+    val e = ed.len() as i32
+    ed = _rrf_new_edge(ed)
+    ed[e] = 1
+    ed[e + 8] = 1 << shift
+    ed[e + 9] = shift - 1
+    ed[e + 10] = (x0 << 10) >> 2
+    ed[e + 11] = _rrf_snap_y((y0 << 10) >> 2)
+    ed[e + 12] = (bx + (ax >> shift)) >> 2
+    ed[e + 13] = (by + (ay >> shift)) >> 2
+    ed[e + 14] = (ax >> (shift - 1)) >> 2
+    ed[e + 15] = (ay >> (shift - 1)) >> 2
+    ed[e + 16] = (x2 << 10) >> 2
+    ed[e + 17] = _rrf_snap_y((y2 << 10) >> 2)
+    ed[e + 18] = ed[e + 10]
+    ed[e + 19] = ed[e + 11]
+    ed = _rrf_update_quad(ed, e)
+    if ed[e + 20] == 0:
+        var trimmed: [i64] = []
+        var k = 0
+        # cpu-lane-loop-ok: drop the empty record just appended
+        while k < e:
+            trimmed.push(ed[k])
+            k = k + 1
+        return trimmed
+    ed
+
+# Conic (p0, p1, p2, w) chopped `level` times (SkConic::chopIntoQuadsPOW2),
+# each leaf added as a quad edge.
+fn _rrf_add_conic(mut ed: [i64], p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64, w: f64, level: i32) -> [i64]:
+    if level <= 0:
+        return _rrf_add_quad(ed, p0x, p0y, p1x, p1y, p2x, p2y)
+    val scale = 1.0 / (1.0 + w)
+    val mx = (p0x + 2.0 * w * p1x + p2x) * scale * 0.5
+    val my = (p0y + 2.0 * w * p1y + p2y) * scale * 0.5
+    val nw = (0.5 + w * 0.5).sqrt()
+    ed = _rrf_add_conic(ed, p0x, p0y, (p0x + w * p1x) * scale, (p0y + w * p1y) * scale, mx, my, nw, level - 1)
+    _rrf_add_conic(ed, mx, my, (w * p1x + p2x) * scale, (w * p1y + p2y) * scale, p2x, p2y, nw, level - 1)
+
+fn _rrf_add_corner(mut ed: [i64], p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64, r: i32) -> [i64]:
+    if r <= 0:
+        return ed
+    # 1/sqrt(2) as the nearest double (Math.SQRT1_2); one ulp lower flips the
+    # 1/256 px truncation of a chopped control point on some radii.
+    _rrf_add_conic(ed, p0x, p0y, p1x, p1y, p2x, p2y, 0.7071067811865476, _e2d_fill_arc_pow2(r))
+
+# Edges of SkPath::addRRect for a w x h box at the origin, radii tl/tr/br/bl.
+fn _rrf_rrect_edges(w: i32, h: i32, tl: i32, tr: i32, br: i32, bl: i32) -> [i64]:
+    val fw = w.to_f64()
+    val fh = h.to_f64()
+    var ed: [i64] = []
+    ed = _rrf_add_line(ed, tl.to_f64(), 0.0, fw - tr.to_f64(), 0.0)
+    ed = _rrf_add_corner(ed, fw - tr.to_f64(), 0.0, fw, 0.0, fw, tr.to_f64(), tr)
+    ed = _rrf_add_line(ed, fw, tr.to_f64(), fw, fh - br.to_f64())
+    ed = _rrf_add_corner(ed, fw, fh - br.to_f64(), fw, fh, fw - br.to_f64(), fh, br)
+    ed = _rrf_add_line(ed, fw - br.to_f64(), fh, bl.to_f64(), fh)
+    ed = _rrf_add_corner(ed, bl.to_f64(), fh, 0.0, fh, 0.0, fh - bl.to_f64(), bl)
+    ed = _rrf_add_line(ed, 0.0, fh - bl.to_f64(), 0.0, tl.to_f64())
+    _rrf_add_corner(ed, 0.0, tl.to_f64(), 0.0, 0.0, tl.to_f64(), 0.0, tl)
+
+# Edge record offsets sorted by (upper y, x, dx), as SkEdgeBuilder sorts.
+fn _rrf_sorted(ed: [i64]) -> [i32]:
+    var order: [i32] = []
+    var e = 0
+    # cpu-lane-loop-ok: one rrect's edges (<= 72)
+    while e < ed.len() as i32:
+        var pos = order.len() as i32
+        # cpu-lane-loop-ok: insertion sort over <= 72 edges
+        while pos > 0:
+            val o = order[pos - 1]
+            val before = ed[o + 5] > ed[e + 5] or (ed[o + 5] == ed[e + 5] and (ed[o + 1] > ed[e + 1] or (ed[o + 1] == ed[e + 1] and ed[o + 2] > ed[e + 2])))
+            if not before:
+                break
+            pos = pos - 1
+        var merged: [i32] = []
+        var q = 0
+        # cpu-lane-loop-ok: rebuild the sorted list with `e` at `pos`
+        while q < order.len() as i32:
+            if q == pos:
+                merged.push(e)
+            merged.push(order[q])
+            q = q + 1
+        if pos == order.len() as i32:
+            merged.push(e)
+        order = merged
+        e = e + _RRF_STRIDE
+    order
+
+# g = [w, h, tl, tr, br, bl, mask, cells]. Index of pixel (x, y) in the
+# concatenated TL/TR/BR/BL corner blocks, or -1 outside every block.
+fn _rrf_cell(g: [i32], x: i32, y: i32) -> i32:
+    val w = g[0]
+    val h = g[1]
+    if x < 0 or y < 0 or x >= w or y >= h:
+        return -1
+    val tl = g[2]
+    val tr = g[3]
+    val br = g[4]
+    val bl = g[5]
+    if x < tl and y < tl:
+        return y * tl + x
+    var base = tl * tl
+    if x >= w - tr and y < tr:
+        return base + y * tr + x - (w - tr)
+    base = base + tr * tr
+    if x >= w - br and y >= h - br:
+        return base + (y - (h - br)) * br + x - (w - br)
+    base = base + br * br
+    if x < bl and y >= h - bl:
+        return base + (y - (h - bl)) * bl + x
+    -1
+
+# One pixel's alpha: `real` overwrites (Skia's direct full-row blit), else adds
+# (the additive row blitter; the mask blitter always adds).
+fn _rrf_put(mut acc: [i32], g: [i32], x: i32, y: i32, v: i64, real: bool) -> [i32]:
+    val i = _rrf_cell(g, x, y)
+    if i < 0:
+        return acc
+    if real and g[6] == 0:
+        acc[i] = v as i32
+    else:
+        var s = acc[i] + (v as i32)
+        if s > 255:
+            s = 255
+        acc[i] = s
+        acc[i + g[7]] = 1
+    acc
+
+# blit_single_alpha: `alpha` is a full-row coverage; scaled by the strip
+# height unless written directly (run blitter, full row).
+fn _rrf_single(mut acc: [i32], g: [i32], x: i32, y: i32, alpha: i64, full: i64) -> [i32]:
+    if g[6] == 0 and full == 255:
+        return _rrf_put(acc, g, x, y, alpha, true)
+    _rrf_put(acc, g, x, y, _rrf_scale(alpha, full), false)
+
+# A run of `len` pixels at alpha v, visiting only the corner-block columns.
+fn _rrf_span(mut acc: [i32], g: [i32], x: i32, y: i32, len: i32, v: i64, real: bool) -> [i32]:
+    if y < 0 or y >= g[1]:
+        return acc
+    acc = _rrf_span_block(acc, g, x, x + len, y, true, v, real)
+    _rrf_span_block(acc, g, x, x + len, y, false, v, real)
+
+# The part of the run [x0, x1) on row y inside the left (or right) corner
+# block, written directly (no per-pixel block lookup: this is the hot loop).
+fn _rrf_span_block(mut acc: [i32], g: [i32], x0: i32, x1: i32, y: i32, left: bool, v: i64, real: bool) -> [i32]:
+    val w = g[0]
+    val h = g[1]
+    val tl = g[2]
+    val tr = g[3]
+    val br = g[4]
+    val bl = g[5]
+    var r = 0
+    var base = 0
+    var row = 0
+    if left:
+        if y < tl:
+            r = tl
+            row = y
+        elif y >= h - bl:
+            r = bl
+            base = tl * tl + tr * tr + br * br
+            row = y - (h - bl)
+    else:
+        if y < tr:
+            r = tr
+            base = tl * tl
+            row = y
+        elif y >= h - br:
+            r = br
+            base = tl * tl + tr * tr
+            row = y - (h - br)
+    if r <= 0:
+        return acc
+    val bx = if left: 0 else: w - r
+    var px = if x0 > bx: x0 else: bx
+    val end = if x1 < bx + r: x1 else: bx + r
+    val cells = g[7]
+    val vi = v as i32
+    var i = base + row * r + px - bx
+    val direct = real and g[6] == 0
+    # cpu-lane-loop-ok: the run's columns inside one corner block
+    while px < end:
+        if direct:
+            acc[i] = vi
+        else:
+            var s2 = acc[i] + vi
+            if s2 > 255:
+                s2 = 255
+            acc[i] = s2
+            acc[i + cells] = 1
+        i = i + 1
+        px = px + 1
+    acc
+
+# blit_aaa_trapezoid_row: a row strip whose edge spans several pixels.
+fn _rrf_trap_row_wide(mut acc: [i32], g: [i32], y: i32, ul: i64, ur: i64, ll: i64, lr: i64, ldy: i64, rdy: i64, full: i64) -> [i32]:
+    val real = full == 255
+    val l = ul >> 16
+    val len = (((lr + 65535) >> 16) - l) as i32
+    if len == 1:
+        return _rrf_single(acc, g, l as i32, y, _rrf_trap(ur - ul, lr - ll), full)
+    var al: [i64] = [full; len]
+    var tmp: [i64] = [0; len + 1]
+    val u_l = ul >> 16
+    val l_l = (ll + 65535) >> 16
+    if u_l + 2 == l_l:
+        val first = (u_l << 16) + _RRF_ONE - ul
+        val second = ll - ul - first
+        val a1 = full - _rrf_tri(first, ldy)
+        val a2 = _rrf_tri(second, ldy)
+        al[0] = if al[0] > a1: al[0] - a1 else: 0
+        al[1] = if al[1] > a2: al[1] - a2 else: 0
+    else:
+        # compute_alpha_below_line
+        val o = (u_l - l) as i32
+        val lf = ul - (u_l << 16)
+        val rf = ll - (u_l << 16)
+        val rn = ((rf + 65535) >> 16) as i32
+        if rn == 1:
+            tmp[o] = _rrf_scale(_rrf_trap(lf, rf), full)
+        elif rn > 1:
+            val first = _RRF_ONE - lf
+            val last = rf - (((rn as i64) - 1) << 16)
+            val last_h = _rrf_fmul(last, ldy)
+            tmp[o + rn - 1] = _rrf_fmul(last, last_h) >> 9
+            var a16 = last_h + (ldy >> 1)
+            var ib = rn - 2
+            # cpu-lane-loop-ok: pixels under one strip's edge
+            while ib > 0:
+                tmp[o + ib] = (a16 >> 8) & 255
+                a16 = a16 + ldy
+                ib = ib - 1
+            tmp[o] = full - _rrf_tri(first, ldy)
+        var iu = u_l
+        # cpu-lane-loop-ok: pixels under one strip's edge
+        while iu < l_l:
+            val ku = (iu - l) as i32
+            al[ku] = if al[ku] > tmp[ku]: al[ku] - tmp[ku] else: 0
+            iu = iu + 1
+    val u_r = ur >> 16
+    val l_r = (lr + 65535) >> 16
+    if u_r + 2 == l_r:
+        val first = (u_r << 16) + _RRF_ONE - ur
+        val second = lr - ur - first
+        val a1 = _rrf_tri(first, rdy)
+        val a2 = full - _rrf_tri(second, rdy)
+        al[len - 2] = if al[len - 2] > a1: al[len - 2] - a1 else: 0
+        al[len - 1] = if al[len - 1] > a2: al[len - 1] - a2 else: 0
+    else:
+        # compute_alpha_above_line
+        var t = 0
+        # cpu-lane-loop-ok: clear the scratch row
+        while t < len + 1:
+            tmp[t] = 0
+            t = t + 1
+        val o = (u_r - l) as i32
+        val lf = ur - (u_r << 16)
+        val rf = lr - (u_r << 16)
+        val rn = ((rf + 65535) >> 16) as i32
+        if rn == 1:
+            tmp[o] = _rrf_scale(((((rn as i64) << 17) - lf - rf) >> 9) & 255, full)
+        elif rn > 1:
+            val first = _RRF_ONE - lf
+            val last = rf - (((rn as i64) - 1) << 16)
+            val first_h = _rrf_fmul(first, rdy)
+            tmp[o] = _rrf_fmul(first, first_h) >> 9
+            var a16 = first_h + (rdy >> 1)
+            var ia = 1
+            # cpu-lane-loop-ok: pixels under one strip's edge
+            while ia < rn - 1:
+                tmp[o + ia] = (a16 >> 8) & 255
+                a16 = a16 + rdy
+                ia = ia + 1
+            tmp[o + rn - 1] = full - _rrf_tri(last, rdy)
+        var iv = u_r
+        # cpu-lane-loop-ok: pixels under one strip's edge
+        while iv < l_r:
+            val kv = (iv - l) as i32
+            al[kv] = if al[kv] > tmp[kv]: al[kv] - tmp[kv] else: 0
+            iv = iv + 1
+    var k = 0
+    # cpu-lane-loop-ok: one strip's pixels
+    while k < len:
+        acc = _rrf_put(acc, g, (l as i32) + k, y, al[k], real)
+        k = k + 1
+    acc
+
+# blit_trapezoid_row: one row strip between the left (ul..ll) and right (ur..lr) edges.
+fn _rrf_trap_row(mut acc: [i32], g: [i32], y: i32, ul0: i64, ur0: i64, ll0: i64, lr0: i64, ldy: i64, rdy: i64, full: i64) -> [i32]:
+    var ul = ul0
+    var ur = ur0
+    var ll = ll0
+    var lr = lr0
+    if ul > ur:
+        return acc
+    if ll > lr:
+        # approximate_intersection
+        val a1 = _rrf_min(ul, ll)
+        val b1 = _rrf_max(ul, ll)
+        val a2 = _rrf_min(ur, lr)
+        val b2 = _rrf_max(ur, lr)
+        val v = (_rrf_max(a1, a2) + _rrf_min(b1, b2)) / 2
+        ll = v
+        lr = v
+    if ul == ur and ll == lr:
+        return acc
+    if ul > ll:
+        val t = ul
+        ul = ll
+        ll = t
+    if ur > lr:
+        val t = ur
+        ur = lr
+        lr = t
+    val real = full == 255
+    val join_l = _rrf_ceil(ll)
+    val join_r = (ur >> 16) << 16
+    if join_l > join_r:
+        return _rrf_trap_row_wide(acc, g, y, ul, ur, ll, lr, ldy, rdy, full)
+    if ul < join_l:
+        val len = (join_l - ul + 65535) >> 16
+        if len == 1:
+            acc = _rrf_single(acc, g, (ul >> 16) as i32, y, _rrf_trap(join_l - ul, join_l - ll), full)
+        elif len == 2:
+            val first = join_l - _RRF_ONE - ul
+            val second = ll - ul - first
+            acc = _rrf_put(acc, g, (ul >> 16) as i32, y, _rrf_tri(first, ldy), real)
+            acc = _rrf_put(acc, g, ((ul >> 16) as i32) + 1, y, full - _rrf_tri(second, ldy), real)
+        else:
+            acc = _rrf_trap_row_wide(acc, g, y, ul, join_l, ll, join_l, ldy, _RRF_MAXS32, full)
+    if join_l < join_r:
+        acc = _rrf_span(acc, g, (join_l >> 16) as i32, y, ((join_r - join_l) >> 16) as i32, full, real)
+    if lr > join_r:
+        val len = (lr - join_r + 65535) >> 16
+        if len == 1:
+            acc = _rrf_single(acc, g, (join_r >> 16) as i32, y, _rrf_trap(ur - join_r, lr - join_r), full)
+        elif len == 2:
+            val first = join_r + _RRF_ONE - ur
+            val second = lr - ur - first
+            acc = _rrf_put(acc, g, (join_r >> 16) as i32, y, full - _rrf_tri(first, rdy), real)
+            acc = _rrf_put(acc, g, ((join_r >> 16) as i32) + 1, y, _rrf_tri(second, rdy), real)
+        else:
+            acc = _rrf_trap_row_wide(acc, g, y, join_r, ur, join_r, lr, _RRF_MAXS32, rdy, full)
+    acc
+
+# is_smooth_enough for one edge `e` whose successor is `n`.
+fn _rrf_smooth_one(ed: [i64], e: i32, n: i32) -> bool:
+    if ed[e + 8] > 0:
+        return (_rrf_abs(ed[e + 12]) >> 1) >= _rrf_abs(ed[e + 14]) and (_rrf_abs(ed[e + 13]) >> 1) >= _rrf_abs(ed[e + 15]) and ((ed[e + 13] - ed[e + 15]) >> ed[e + 9]) >= _RRF_ONE
+    _rrf_abs(ed[n + 2] - ed[e + 2]) <= _RRF_ONE and ed[n + 6] - ed[n + 5] >= _RRF_ONE
+
+fn _rrf_smooth(ed: [i64], l: i32, r: i32, order: [i32], ci: i32, stop_y: i64) -> bool:
+    if ci >= order.len() as i32:
+        return false
+    val c = order[ci]
+    if ed[c + 5] >= stop_y << 16:
+        return false
+    if ed[l + 6] + _RRF_ONE < ed[r + 6]:
+        return _rrf_smooth_one(ed, l, c)
+    if ed[l + 6] > ed[r + 6] + _RRF_ONE:
+        return _rrf_smooth_one(ed, r, c)
+    if ci + 1 >= order.len() as i32:
+        return false
+    var cl = c
+    var cr = order[ci + 1]
+    if ed[cr + 5] >= stop_y << 16:
+        return false
+    if ed[cr + 3] < ed[cl + 3]:
+        val t = cl
+        cl = cr
+        cr = t
+    _rrf_smooth_one(ed, l, cl) and _rrf_smooth_one(ed, r, cr)
+
+fn _rrf_go_y(mut ed: [i64], e: i32, y: i64) -> [i64]:
+    if y == ed[e + 4] + _RRF_ONE:
+        ed[e + 1] = ed[e + 1] + ed[e + 2]
+        ed[e + 4] = y
+    elif y != ed[e + 4]:
+        ed[e + 1] = ed[e + 3] + _rrf_fmul(ed[e + 2], y - ed[e + 5])
+        ed[e + 4] = y
+    ed
+
+# Coverage (0..256, 0 = untouched) of the TL, TR, BR, BL corner blocks (tl x tl,
+# tr x tr, br x br, bl x bl, row major, concatenated in that order, each in
+# its own orientation) of a w x h rrect filled the way Chrome 159's CPU raster
+# fills it (aaa_walk_convex_edges). Radii must already be clamped to half the
+# short side.
+# @allow(primitive_api): device-px box size / corner radii and 0..256 coverage cells
+pub fn engine2d_rrect_fill_aaa_corner_cells(w: i32, h: i32, tl: i32, tr: i32, br: i32, bl: i32) -> [i32]:
+    _rrf_fill(_rrf_rrect_edges(w, h, tl, tr, br, bl), w, h, tl, tr, br, bl)
+
+# Coverage (0..256, 0 = untouched) of an n x n grid (n even) holding a circle
+# of diameter d device px whose bounding box starts at (l, t) in grid px, as
+# Chrome 159 fills SkPath::addOval (the same convex AAA walk). Used for the
+# media-controls kebab dots, whose sub-pixel phase a whole-px box cannot hold.
+# @allow(primitive_api): device-px geometry and 0..256 coverage cells
+pub fn engine2d_oval_fill_aaa_grid(l: f64, t: f64, d: f64, n: i32) -> [i32]:
+    val m = n / 2
+    val c = _rrf_fill(_rrf_oval_edges(l, t, d), n, n, m, m, m, m)
+    var out: [i32] = [0; n * n]
+    var y = 0
+    # cpu-lane-loop-ok: reassemble the four m x m blocks of one small grid
+    while y < n:
+        var x = 0
+        while x < n:
+            val blk = (if y < m: (if x < m: 0 else: 1) else: (if x < m: 3 else: 2))
+            out[y * n + x] = c[blk * m * m + (y % m) * m + (x % m)]
+            x = x + 1
+        y = y + 1
+    out
+
+# Edges of a circle of diameter d at (l, t): four conic quarters, SkPath::addRRect order.
+fn _rrf_oval_edges(l: f64, t: f64, d: f64) -> [i64]:
+    val r = d * 0.5
+    val rr = l + d
+    val bb = t + d
+    var err = (1.0 - 0.7071067811865476) / (4.0 * (1.0 + 0.7071067811865476)) * r * 1.4142135623730951
+    var lv = 0
+    # cpu-lane-loop-ok: Skia computeQuadPOW2, at most 5 halvings
+    while err > 0.25 and lv < 5:
+        err = err * 0.25
+        lv = lv + 1
+    var ed: [i64] = []
+    ed = _rrf_add_conic(ed, l + r, t, rr, t, rr, t + r, 0.7071067811865476, lv)
+    ed = _rrf_add_conic(ed, rr, t + r, rr, bb, l + r, bb, 0.7071067811865476, lv)
+    ed = _rrf_add_conic(ed, l + r, bb, l, bb, l, t + r, 0.7071067811865476, lv)
+    _rrf_add_conic(ed, l, t + r, l, t, l + r, t, 0.7071067811865476, lv)
+
+# The AAA walk over prebuilt edges; cells of the w x h box's four corner blocks.
+fn _rrf_fill(edges: [i64], w: i32, h: i32, tl: i32, tr: i32, br: i32, bl: i32) -> [i32]:
+    val cells = tl * tl + tr * tr + br * br + bl * bl
+    var out: [i32] = [0; cells]
+    if cells == 0 or w <= 0 or h <= 0:
+        return out
+    val mask = w <= 32 and ((w + 3) / 4) * 4 * h <= 1024
+    val mask_flag = if mask: 1 else: 0
+    val g: [i32] = [w, h, tl, tr, br, bl, mask_flag, cells]
+    var acc: [i32] = [0; cells * 2]
+    var ed = edges
+    val order = _rrf_sorted(ed)
+    val stop_y = h as i64
+    if order.len() >= 2:
+        var li = order[0]
+        var ri = order[1]
+        var ci = 2
+        var y = _rrf_max(ed[li + 5], ed[ri + 5])
+        val top_band = if tl > tr: tl else: tr
+        val bot_band = if bl > br: bl else: br
+        var walking = true
+        # cpu-lane-loop-ok: one rrect's row strips (bounded by its edge segments)
+        while walking:
+            var changed = true
+            # cpu-lane-loop-ok: advance finished edge segments
+            while changed and walking:
+                changed = false
+                if ed[li + 6] <= y:
+                    var finished = true
+                    if ed[li + 8] > 0:
+                        ed = _rrf_update_quad(ed, li)
+                        finished = ed[li + 20] == 0
+                    if finished:
+                        if ci >= order.len() as i32 or (ed[order[ci] + 5] >> 16) >= stop_y:
+                            walking = false
+                        else:
+                            li = order[ci]
+                            ci = ci + 1
+                    changed = true
+                if walking and ed[ri + 6] <= y:
+                    var finished = true
+                    if ed[ri + 8] > 0:
+                        ed = _rrf_update_quad(ed, ri)
+                        finished = ed[ri + 20] == 0
+                    if finished:
+                        if ci >= order.len() as i32 or (ed[order[ci] + 5] >> 16) >= stop_y:
+                            walking = false
+                        else:
+                            ri = order[ci]
+                            ci = ci + 1
+                    changed = true
+            if not walking or (y >> 16) >= stop_y:
+                break
+            ed = _rrf_go_y(ed, li, y)
+            ed = _rrf_go_y(ed, ri, y)
+            if ed[li + 1] > ed[ri + 1] or (ed[li + 1] == ed[ri + 1] and ed[li + 2] > ed[ri + 2]):
+                val t = li
+                li = ri
+                ri = t
+            var bot = _rrf_min(ed[li + 6], ed[ri + 6])
+            if _rrf_smooth(ed, li, ri, order, ci, stop_y):
+                bot = _rrf_ceil(bot)
+            bot = _rrf_min(bot, stop_y << 16)
+            var left = ed[li + 1]
+            val dl = ed[li + 2]
+            var rite = ed[ri + 1]
+            val dr = ed[ri + 2]
+            if dl == 0 and dr == 0:
+                val full_l = (left + 65535) >> 16
+                val full_r = rite >> 16
+                val p_l = (full_l << 16) - left
+                val p_r = rite - (full_r << 16)
+                val full_t = (y + 65535) >> 16
+                val full_b = bot >> 16
+                var p_t = (full_t << 16) - y
+                var p_b = bot - (full_b << 16)
+                if full_t > full_b:
+                    p_t = p_t - (_RRF_ONE - p_b)
+                    p_b = 0
+                if p_t > 0:
+                    val row = (full_t - 1) as i32
+                    if p_l > 0:
+                        acc = _rrf_put(acc, g, (full_l - 1) as i32, row, _rrf_partial(_rrf_fmul(p_t, p_l)), false)
+                    acc = _rrf_span(acc, g, full_l as i32, row, (full_r - full_l) as i32, _rrf_partial(p_t), false)
+                    if p_r > 0:
+                        acc = _rrf_put(acc, g, full_r as i32, row, _rrf_partial(_rrf_fmul(p_t, p_r)), false)
+                var row = full_t as i32
+                # cpu-lane-loop-ok: full rows of a vertical run, only those inside the corner bands
+                while row < full_b as i32:
+                    if row >= top_band and row < h - bot_band:
+                        row = h - bot_band
+                        if row >= full_b as i32:
+                            break
+                    if p_l > 0:
+                        acc = _rrf_put(acc, g, (full_l - 1) as i32, row, _rrf_partial(p_l), true)
+                    acc = _rrf_span(acc, g, full_l as i32, row, (full_r - full_l) as i32, 255, true)
+                    if p_r > 0:
+                        acc = _rrf_put(acc, g, full_r as i32, row, _rrf_partial(p_r), true)
+                    row = row + 1
+                if p_b > 0:
+                    val brow = full_b as i32
+                    if p_l > 0:
+                        acc = _rrf_put(acc, g, (full_l - 1) as i32, brow, _rrf_partial(_rrf_fmul(p_b, p_l)), false)
+                    acc = _rrf_span(acc, g, full_l as i32, brow, (full_r - full_l) as i32, _rrf_partial(p_b), false)
+                    if p_r > 0:
+                        acc = _rrf_put(acc, g, full_r as i32, brow, _rrf_partial(_rrf_fmul(p_b, p_r)), false)
+                y = bot
+            else:
+                val snap_mask: i64 = 0 - 4096
+                left = left + 2048
+                rite = rite + 2048
+                var count = ((bot + 65535) >> 16) - (y >> 16)
+                if count > 1:
+                    if (y & 65535) != 0:
+                        count = count - 1
+                        val ny = _rrf_ceil(y + 1)
+                        val dy = ny - y
+                        val nl = left + _rrf_fmul(dl, dy)
+                        val nr = rite + _rrf_fmul(dr, dy)
+                        acc = _rrf_trap_row(acc, g, (y >> 16) as i32, left & snap_mask, rite & snap_mask, nl & snap_mask, nr & snap_mask, ed[li + 7], ed[ri + 7], _rrf_partial(dy))
+                        left = nl
+                        rite = nr
+                        y = ny
+                    # cpu-lane-loop-ok: full rows of one strip run
+                    while count > 1:
+                        count = count - 1
+                        val nl = left + dl
+                        val nr = rite + dr
+                        acc = _rrf_trap_row(acc, g, (y >> 16) as i32, left & snap_mask, rite & snap_mask, nl & snap_mask, nr & snap_mask, ed[li + 7], ed[ri + 7], 255)
+                        left = nl
+                        rite = nr
+                        y = y + _RRF_ONE
+                val dy = bot - y
+                val nl = left + _rrf_fmul(dl, dy)
+                val nr = rite + _rrf_fmul(dr, dy)
+                acc = _rrf_trap_row(acc, g, (y >> 16) as i32, left & snap_mask, rite & snap_mask, nl & snap_mask, nr & snap_mask, ed[li + 7], ed[ri + 7], _rrf_partial(dy))
+                left = nl - 2048
+                rite = nr - 2048
+                y = bot
+            ed[li + 1] = left
+            ed[ri + 1] = rite
+            ed[li + 4] = y
+            ed[ri + 4] = y
+    var i = 0
+    # cpu-lane-loop-ok: the corner cells
+    while i < cells:
+        var a = acc[i]
+        if not mask and acc[i + cells] == 1:
+            if a > 247:
+                a = 255
+            elif a < 8:
+                a = 0
+        out[i] = if a == 0: 0 else: a + 1
+        i = i + 1
+    out
+
+# The `r` x `r` block at cell offset `off` of engine2d_rrect_fill_aaa_corner_cells.
+fn _rrf_block(cells: [i32], off: i32, r: i32) -> [i32]:
+    var out: [i32] = [0; r * r]
+    var i = 0
+    # cpu-lane-loop-ok: one corner block
+    while i < r * r:
+        out[i] = cells[off + i]
+        i = i + 1
+    out
 
 # A filled rounded box (uniform radius `radius`, clamped to half the short
 # side) with Chrome's corner anti-aliasing: straight spans as solid rects, each
-# corner block blended from its analytic coverage table.
+# corner block blended from Skia's analytic AA coverage.
 fn engine2d_draw_ir_render_aa_rrect_fill(
     engine: Engine2D, x: i32, y: i32, width: i32, height: i32, radius: i32, color: u32
 ) -> Engine2D:
@@ -1879,15 +2636,15 @@ fn engine2d_draw_ir_render_aa_rrect_fill(
     if width - 2 * r > 0:
         eng.draw_rect_filled(x + r, y, width - 2 * r, r, color)
         eng.draw_rect_filled(x + r, y + height - r, width - 2 * r, r, color)
-    val table = engine2d_rrect_fill_corner_table(r)
-    eng = _e2d_corner_table_blend(eng, color, table, r, 256u32, x, y, false, false)
-    eng = _e2d_corner_table_blend(eng, color, table, r, 256u32, x + width - r, y, true, false)
-    eng = _e2d_corner_table_blend(eng, color, table, r, 256u32, x + width - r, y + height - r, true, true)
-    _e2d_corner_table_blend(eng, color, table, r, 256u32, x, y + height - r, false, true)
-
+    val cells = engine2d_rrect_fill_aaa_corner_cells(width, height, r, r, r, r)
+    val n = r * r
+    eng = _e2d_corner_table_blend(eng, color, _rrf_block(cells, 0, r), r, 256u32, x, y, false, false)
+    eng = _e2d_corner_table_blend(eng, color, _rrf_block(cells, n, r), r, 256u32, x + width - r, y, false, false)
+    eng = _e2d_corner_table_blend(eng, color, _rrf_block(cells, 2 * n, r), r, 256u32, x + width - r, y + height - r, false, false)
+    _e2d_corner_table_blend(eng, color, _rrf_block(cells, 3 * n, r), r, 256u32, x, y + height - r, false, false)
 
 export engine2d_draw_ir_hairline_rrect_border
 export engine2d_draw_ir_render_hairline_rrect_border
 export engine2d_draw_ir_render_shrunk_rrect_background
-export engine2d_rrect_fill_corner_table
+export engine2d_rrect_fill_aaa_corner_cells
 export engine2d_draw_ir_render_aa_rrect_fill

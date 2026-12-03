@@ -86,9 +86,12 @@ needed.
   (`is_extern`), so an imported extern resolves the same way.
 - **The answer is cached** in the calling module's
   `InterpModuleIndex.scope_owner` (name to `HirModule`) and `scope_unbound`.
-  These Dicts are shared by reference with every EvalContext for the module,
-  so a repeat call costs one `has` plus one index, the same as a `fn_owner`
-  hit.
+  `ctx.scope_owner` / `ctx.scope_unbound` serve in-context hits directly, and
+  cache misses also write back through `ctx.env.cache_scope_binding` into
+  `ctx.env.module_indexes` (read via `ensure_module_index`) because
+  `module_context` copies Dict fields when building a fresh `EvalContext`.
+  Without that write-back, repeated calls entering a provider module re-walked
+  on every call.
 - **Trap: write through the field.** On the Rust seed, a typed rebind
   `val c: Dict<text, text> = ctx.scope_owner` does not alias the field, so
   writes through `c` are lost. The first version did this: 200 calls made
@@ -96,14 +99,38 @@ needed.
   `ctx.scope_owner` made 1 walk.
 
 The first-provider-wins `fn_owner` map is only the fallback, for names the
-caller's scope does not bind. Before this change it decided every imported
-call, so the result depended on load order. Known gaps:
+caller's scope does not bind. Before #13952 it decided every imported
+call, so the result depended on load order.
 
-- an aliased import (`use m.{f as g}`)
-- imported struct construction (`try_construct_struct` still uses `fn_owner`)
-- a `Value.Function` passed across modules, which resolves in the module that
-  invokes it
+- **Imported struct construction** checks `type_owner` (structs/classes only,
+  separate from `fn_owner`) and asks `scoped_type_owner_module` before
+  falling back to `type_owner`. Keeping `type_owner` separate lets
+  `try_construct_struct` bail out in O(1) for imported function names without
+  entering a decoy provider `module_context` (fixing a ~60% hot-loop
+  regression). Import registration binds an imported type in the module scope
+  with the declaring module as `defining_module`, the same as a function, and
+  `scoped_type_owner_module` uses its own `scope_type_owner` /
+  `scope_type_unbound` caches so a type miss never marks a name unbound for
+  calls.
+- **A function value carries its owner.** `FunctionValue.owner: HirModule?`
+  works like `ClosureValue.owner`. The entry's globals get each function's
+  declaring module, normalized once per distinct `defining_module` spelling.
+  The NamedVar fallback stamps the module the current scope resolves the name
+  in (`function_value_owner`). `call_function` runs an owned value in its
+  owner first, so a callback passed to another module is no longer that
+  module's same-named function. None means "resolve where invoked".
+- **Aliases: partly.** HIR defines `use m.{f as g}` under the scope key `g`
+  and then renames the symbol to `f`, so the NamedVar at the call site says
+  `f`. In the entry module that already works, because the global for `f`
+  carries `m`. Two cases are still open:
+  - an alias inside a provider module, where `f` is not a scope key and the
+    call falls back to load order;
+  - an alias beside an own function named `f`, where the own function wins.
+
+  Only the NamedVar's SymbolId separates them. Using it as the authority is
+  an open design decision, since the backend avoids that id on stage4.
 
 Pinned in `interpreter_backend_cross_module_spec` ("bare-call resolution
-follows the caller's imports"). Bug:
+follows the caller's imports" and "cross-module names follow the declaring
+scope"). Bug:
 `doc/08_tracking/bug/p4_interpreter_orchestrator_rows_runtime_errors_final6_2026-12-01.md`.
