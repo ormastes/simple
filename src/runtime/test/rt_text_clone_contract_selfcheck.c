@@ -46,7 +46,11 @@ static int expect_failure(int route, int fault, const char* expected) {
         int64_t left = rt_string_new((const uint8_t*)"left", 4);
         int64_t right = rt_string_new((const uint8_t*)"right", 5);
         expected_registry = rt_heap_registry_count();
-        if (fault <= 2) rt_concat_test_fault_v1 = fault;
+        if (fault == 5 || fault == 6) {
+            if (fault == 5 && !rt_transient_array_scope_begin()) _exit(106);
+            if (fault == 6 && !rt_session_heap_begin()) _exit(107);
+            rt_concat_test_fault_v1 = 5;
+        } else if (fault <= 2) rt_concat_test_fault_v1 = fault;
         else {
             RtCoreString* source = rt_core_as_string(left);
             if (!source) _exit(104);
@@ -84,7 +88,9 @@ int main(void) {
         CHECK(text_is(blank, (const uint8_t*)"", 0));
         CHECK(rt_string_free(blank) == 1);
         CHECK(expect_failure(route, 1, "text concat: allocation failed\n"));
-        CHECK(expect_failure(route, 2, "text concat: registration failed\n"));
+        CHECK(expect_failure(route, 2, "text concat: registration failed (immortal pointer registry)\n"));
+        CHECK(expect_failure(route, 5, "text concat: registration failed (transient object list)\n"));
+        CHECK(expect_failure(route, 6, "text concat: registration failed (session object list)\n"));
         CHECK(expect_failure(route, 3, "text concat: length overflow\n"));
         CHECK(expect_failure(route, 4, "text concat: allocation size overflow\n"));
     }

@@ -12,14 +12,20 @@ use compiler.driver.driver_build.native_entry_closure_owner.{native_entry_closur
 use std.io_runtime.{dir_create_all, file_write, getpid}
 use app.io.file_ops.{path_absolute}
 
-fn staged_selection_fixture(label: text, source: text = "src/main.spl") -> (text, CompilerSourceAuthorityV1, NativeEntryClosureBindingV1):
+fn staged_selection_fixture(label: text, source: text = "src/main.spl", broad: bool = false) -> (text, CompilerSourceAuthorityV1, NativeEntryClosureBindingV1):
     val root = path_absolute("build/test-artifacts/staged-selection-{label}-{getpid()}")
     val cache = root + "/build/scv"
     val code = "fn main() -> i64: 42"
     val event = compile_source_inventory_git_event_v1("create", source, code)
-    val inventory = CompileSourceInventoryV1(1, 1, [CompileSourceInventoryEntryV1(
+    var entries: [CompileSourceInventoryEntryV1] = []
+    if broad:
+        val extra = compile_source_inventory_git_event_v1("create", "src/a.spl", "val a = 1")
+        entries = entries.push(CompileSourceInventoryEntryV1(extra.source_identity, extra.content_digest,
+            extra.semantic_digest, extra.export_digest, extra.initializer_digest, extra.provider_digest, extra.byte_count))
+    entries = entries.push(CompileSourceInventoryEntryV1(
         event.source_identity, event.content_digest, event.semantic_digest,
-        event.export_digest, event.initializer_digest, event.provider_digest, event.byte_count)])
+        event.export_digest, event.initializer_digest, event.provider_digest, event.byte_count))
+    val inventory = CompileSourceInventoryV1(1, 1, entries)
     val digest = compile_source_inventory_publish_v1(cache, inventory)
     expect(digest.len()).to_equal(64)
     val revision = "scv-revision-v1-" + sha256_text(label)
@@ -47,6 +53,19 @@ fn staged_driver_request(label: text) -> (NativeEntryClosureRequestV1, text):
         receipt_path, receipt.unwrap()), selected_path)
 
 describe "staged closure preparation retains final physical authentication":
+    it "projects requested rows from a broader inventory and preserves first path errors":
+        val (root, authority, binding) = staged_selection_fixture("넓은-projection", "src/main.spl", true)
+        val path = authority.snapshot.snapshot_root + "/src/main.spl"
+        val selected = compiler_entry_closure_prepare_v1(root, authority, binding, [path])
+        expect(selected.unwrap().identities).to_equal(["src/main.spl"])
+        val missing = authority.snapshot.snapshot_root + "/src/missing.spl"
+        val missing_first = compiler_entry_closure_prepare_v1(root, authority, binding, [missing, "outside"])
+        expect(missing_first.unwrap_err()).to_equal("entry-closure-source-not-admitted")
+        val outside_first = compiler_entry_closure_prepare_v1(root, authority, binding, ["outside", missing])
+        expect(outside_first.unwrap_err()).to_equal("entry-closure-source-outside-snapshot")
+        val duplicate = compiler_entry_closure_prepare_v1(root, authority, binding, [path, path])
+        expect(duplicate.unwrap_err()).to_equal("entry-closure-source-invalid")
+
     it "builds driver selection and visibility from the same authenticated inventory":
         val (request, selected_path) = staged_driver_request("driver-inputs")
         val result = native_entry_closure_request_driver_inputs_v1(request, request.binding.policy_digest)

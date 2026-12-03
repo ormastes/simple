@@ -756,6 +756,20 @@ that gate, but `_bc_expr_pure` rejected object and array literals, so
 elements (not spread, computed keys, accessors, `__proto__`). The seed `f43f68c218e` lacks `rt_jit_sandbox_create`, so
 5 other cases of `js_bytecode_tier_spec` fail there for that reason alone.
 
+## 2026-12-03 — script pump: cross-engine deadline order (TODO 799)
+
+`advance_time` steps by `_next_timer_step_ms()` (min over JS and Simple timers),
+but a catch-up turn after the 256-step cap starts with `monotonic_time_ms`
+already at the jump target, so the old drain at "now" ran every JS timer before
+every Simple timer. Each step now drains with a bound: `drain_due_timers_until(step_ms,
+now)` (JS) and `tick_until(step_us + 999, now_us)` -> `ScriptEventLoop.drain_expired_until`
+(Simple) fire only timers due at the step deadline; intervals still reschedule from
+`now`, so the interval backlog collapses to one fire (WEB-PUMP-005). Ties at one
+step keep JS-then-Simple (WEB-PUMP-001/009). Cross-engine registration order is not
+tracked, so equal deadlines are engine-ordered, not registration-ordered. Test
+observable: engines do not see each other's live title writes before a sync, so
+use absolute `document.title = 'J'` vs Simple `title "S"` and check who ran last.
+
 ## 2026-12-03 — FIXED: register-held builtin namespace receivers
 
 Was open after #13834: `JSON.stringify(g())`, `Object.keys(g())` (impure

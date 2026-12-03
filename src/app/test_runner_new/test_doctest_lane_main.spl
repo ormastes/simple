@@ -1,0 +1,156 @@
+# Doctest / SDoctest lane child entry.
+#
+# Keeps test_runner_modes, doctest_runner, doctest_child_execution, and
+# sdoctest.{config,discovery,glob,runner,transcript} out of the core CLI /
+# test_runner_main static closure unless `--sdoctest` / `--spl-doctest` runs.
+
+use std.sffi.cli_args.{cli_get_args}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_atomic_write}
+use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.parser.{parse as sdn_parse}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.nogc_sync_mut.test_runner.test_runner_args.{parse_test_args, apply_test_host_config_defaults}
+use std.nogc_sync_mut.test_runner.test_config.{load_test_config}
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestRunResult}
+use std.nogc_sync_mut.test_runner.test_runner_output.{combined_test_run_sdn, TEST_RUN_SDN_OUTPUT_MAX}
+use std.nogc_sync_mut.test_runner.sdoctest.config.{load_sdoctest_config}
+use std.nogc_sync_mut.test_runner.sdoctest.runner.{run_sdoctest_mode, print_sdoctest_summary}
+use std.nogc_sync_mut.test_runner.sdoctest.types.{SdoctestRunResult}
+use std.nogc_sync_mut.test_runner.test_runner_modes.{run_spl_doctest_mode}
+
+fn _flag_val(args: [text], key: text) -> text:
+    val prefix = "--{key}="
+    for arg in args:
+        if arg.starts_with(prefix):
+            return arg[prefix.len():]
+    ""
+
+fn _slice_after_entry(all_args: [text], suffix: text) -> [text]:
+    var start_idx = 0
+    var i = 0
+    while i < all_args.len():
+        val a = all_args[i]
+        if a.ends_with(suffix) or a == "src" + suffix:
+            start_idx = i + 1
+        i = i + 1
+    var out: [text] = []
+    var j = start_idx
+    while j < all_args.len():
+        val a = all_args[j]
+        if a == "--":
+            j = j + 1
+            while j < all_args.len():
+                out.push(all_args[j])
+                j = j + 1
+            return out
+        j = j + 1
+    out
+
+fn _merge_spec_sdn_with_docs(
+    spec_sdn_path: text,
+    docs_sdn_text: text,
+    runner_ok: bool,
+    docs_ok: bool
+) -> Result<text, text>:
+    val docs_val = match sdn_parse(docs_sdn_text):
+        case Ok(v): v
+        case Err(e): return Err("doctest lane failed to parse docs SDN: {e}")
+    var spec_field: SdnValue = SdnValue.Null
+    var spec_ok = true
+    if spec_sdn_path != "":
+        val spec_raw = file_read(spec_sdn_path) ?? ""
+        if spec_raw != "":
+            val spec_doc = match sdn_parse(spec_raw):
+                case Ok(v): v
+                case Err(e): return Err("doctest lane failed to parse spec SDN: {e}")
+            match spec_doc:
+                case SdnValue.Dict(sd):
+                    if sd.contains_key("spec"):
+                        spec_field = sd["spec"]
+                    if sd.contains_key("success"):
+                        match sd["success"]:
+                            case SdnValue.Bool(b): spec_ok = b
+                            case _: pass
+                case _: pass
+    var spl_field: SdnValue = SdnValue.Null
+    var sdoc_field: SdnValue = SdnValue.Null
+    match docs_val:
+        case SdnValue.Dict(dd):
+            if dd.contains_key("spl_doctest"):
+                spl_field = dd["spl_doctest"]
+            if dd.contains_key("sdoctest"):
+                sdoc_field = dd["sdoctest"]
+        case _: pass
+    var merged: Dict<text, SdnValue> = {}
+    merged["schema"] = SdnValue.String("simple.test-runner.output/v1")
+    merged["success"] = SdnValue.Bool(runner_ok and spec_ok and docs_ok)
+    merged["runner_ok"] = SdnValue.Bool(runner_ok)
+    merged["spec"] = spec_field
+    merged["spl_doctest"] = spl_field
+    merged["sdoctest"] = sdoc_field
+    val encoded = sdn_encode_canonical(SdnValue.Dict(merged))
+    if encoded.len() > TEST_RUN_SDN_OUTPUT_MAX:
+        return Err("test runner SDN output exceeds 1 MiB")
+    Ok(encoded)
+
+fn main() -> i64:
+    val all_args = cli_get_args()
+    val run_spl_doc = _flag_val(all_args, "run-spl-doc") == "true"
+    val run_sdoc = _flag_val(all_args, "run-sdoc") == "true"
+    val sdn_out = _flag_val(all_args, "sdn-worker-out")
+    val spec_sdn_in = _flag_val(all_args, "spec-sdn-in")
+    val runner_ok_flag = _flag_val(all_args, "runner-ok") != "false"
+    val test_args = _slice_after_entry(all_args, "/app/test_runner_new/test_doctest_lane_main.spl")
+
+    var options = parse_test_args(test_args)
+    val config = load_test_config()
+    options = apply_test_host_config_defaults(options, config, test_args)
+
+    var spl_doctest_result = SdoctestRunResult(files: [], total: 0, passed: 0, failed: 0, skipped: 0, errors: 0, accepted: 0, duration_ms: 0)
+    var sdoctest_result = SdoctestRunResult(files: [], total: 0, passed: 0, failed: 0, skipped: 0, errors: 0, accepted: 0, duration_ms: 0)
+    var exit_code = 0
+
+    if run_spl_doc:
+        print "=== Running SPL Doctests ==="
+        print ""
+        spl_doctest_result = run_spl_doctest_mode(options, config)
+        val spl_ok = spl_doctest_result.is_ok()
+        print "SPL Doctest: {spl_doctest_result.passed} passed, {spl_doctest_result.failed} failed, {spl_doctest_result.skipped} skipped"
+        print ""
+        if not spl_ok:
+            exit_code = 1
+
+    if run_sdoc:
+        val sdoctest_config = load_sdoctest_config("config/sdoctest.sdn")
+        sdoctest_result = run_sdoctest_mode(options, sdoctest_config)
+        print_sdoctest_summary(sdoctest_result)
+        if not sdoctest_result.is_ok():
+            exit_code = 1
+
+    if sdn_out != "":
+        val docs_ok = (not run_spl_doc or spl_doctest_result.is_ok()) and (not run_sdoc or sdoctest_result.is_ok())
+        val empty_spec = TestRunResult(files: [], total_passed: 0, total_failed: 0, total_skipped: 0, total_pending: 0, total_timed_out: 0, total_duration_ms: 0, total_setup_ms: 0, total_cached: 0)
+        match combined_test_run_sdn(
+            runner_ok_flag and exit_code == 0,
+            false,
+            empty_spec,
+            run_spl_doc,
+            spl_doctest_result,
+            run_sdoc,
+            sdoctest_result
+        ):
+            case Ok(docs_sdn):
+                match _merge_spec_sdn_with_docs(spec_sdn_in, docs_sdn, runner_ok_flag and exit_code == 0, docs_ok):
+                    case Ok(document):
+                        if not file_atomic_write(sdn_out, document):
+                            eprint "ERROR: cannot atomically write worker SDN output"
+                            return 3
+                    case Err(reason):
+                        eprint "ERROR: cannot encode worker SDN output: {reason}"
+                        return 3
+            case Err(reason):
+                eprint "ERROR: cannot encode doctest SDN output: {reason}"
+                return 3
+
+    exit_code

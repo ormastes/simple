@@ -1,0 +1,39 @@
+use std.spec.{describe, it, expect, fail, step}
+use compiler.backend.runtime_c_compile_pool_v1.{runtime_c_cache_publish_object_v1}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_remove_all, file_exists, file_read_bytes_result, file_write_bytes, getpid}
+
+describe "Native runtime object cache publication":
+    it "publishes complete binary bytes and preserves an existing object on a failed publication":
+        val parent = "build/test-artifacts/runtime-object-cache"
+        expect(dir_create_all(parent)).to_equal(true)
+        val root = match secure_temp_dir(parent, "publish-"):
+            case Ok(path): path
+            case Err(reason):
+                fail(reason)
+                return
+        val source = "{root}/source.o"
+        val cache = "{root}/cached.o"
+        val pid = getpid()
+        val bytes = [0u8, 10u8, 26u8, 128u8, 255u8, 0u8]
+        step("Publish an object containing zero and high-bit bytes")
+        expect(file_write_bytes(source, bytes)).to_equal(true)
+        expect(runtime_c_cache_publish_object_v1(source, cache, pid, 0)).to_equal(true)
+        expect(file_read_bytes_result(cache).unwrap()).to_equal(bytes)
+        step("Leave an occupied staging path and the published object intact")
+        val occupied = "{cache}.tmp.{pid}.4"
+        expect(file_write_bytes(occupied, [42u8])).to_equal(true)
+        expect(runtime_c_cache_publish_object_v1(source, cache, pid, 4)).to_equal(false)
+        expect(file_read_bytes_result(occupied).unwrap()).to_equal([42u8])
+        expect(file_read_bytes_result(cache).unwrap()).to_equal(bytes)
+        step("Reject a missing or empty source and keep the previous cache entry")
+        expect(runtime_c_cache_publish_object_v1("{root}/missing", cache, pid, 1)).to_equal(false)
+        expect(file_write_bytes(source, [])).to_equal(true)
+        expect(runtime_c_cache_publish_object_v1(source, cache, pid, 2)).to_equal(false)
+        expect(file_read_bytes_result(cache).unwrap()).to_equal(bytes)
+        step("Clean the temporary object after a failed rename")
+        expect(file_write_bytes(source, bytes)).to_equal(true)
+        expect(dir_create_all("{root}/conflict")).to_equal(true)
+        expect(runtime_c_cache_publish_object_v1(source, "{root}/conflict", pid, 3)).to_equal(false)
+        expect(file_exists("{root}/conflict.tmp.{pid}.3")).to_equal(false)
+        expect(dir_remove_all(root)).to_equal(true)

@@ -1,0 +1,126 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler_rust/driver/src/exec_core.rs 0%
+# @tag:in-development
+# Tracks: PR #13925 - green after the seed that carries this PR is deployed (3 of 4 fail on seed ea197a54); then delete the tag and this line.
+"""
+# Script entry JIT admission
+
+**Category:** Compiler / JIT admission
+**Status:** Perf ratchet
+
+A script with module-level statements and no `fn main` runs whole on the
+tree-walk interpreter (`jit-bail:no-main-fn`). `SIMPLE_JIT_SCRIPT_ENTRY=1`
+synthesizes `main` from those statements so the script runs on the JIT.
+
+Pins three things:
+
+1. opted in, the script is not demoted and prints the same answer;
+2. not opted in, behaviour is unchanged (still demoted). The default stays
+   off until the JIT traps on an out-of-bounds index like the interpreter
+   (doc/08_tracking/bug/jit_array_oob_read_leaks_raw_rt_nil_sentinel_2026-08-07.md);
+3. a global binding after a statement keeps the interpreter even when opted
+   in, because moving the statement into `main` would run it after that
+   binding's initializer.
+
+The time bound is relative (opted-in run at most half the demoted run) and
+measured 7x-16x apart on a box at load 38, so it does not depend on host speed.
+
+Needs a seed built from this change. Run against a specific binary with
+`SIMPLE_PERF_BINARY=/path/to/simple bin/simple test <this file>`.
+Plan: doc/03_plan/compiler/jit/script_entry_jit_admission_2026-12-03.md
+"""
+
+use std.spec.step
+use std.spec.*
+use std.io_runtime.{process_run}
+use app.io.env_ops.{env_get}
+
+val FIB_SCRIPT: text = r"""fn fib(n: i64) -> i64:
+    if n <= 1:
+        return n
+    fib(n - 1) + fib(n - 2)
+val r = fib(27)
+print "fib27={r}"
+"""
+
+val LOOP_SCRIPT: text = r"""var s: i64 = 1234567
+var i: i64 = 0
+while i < 2000000:
+    s = (s * 48271) % 2147483647
+    i = i + 1
+print "lcg_2m={s}"
+"""
+
+val LATE_BINDING_SCRIPT: text = r"""var s = 1
+print "s={s}"
+s = s + 1
+val t = s * 2
+print "t={t}"
+"""
+
+fn sea_binary() -> text:
+    var binary = "./bin/simple"
+    if (env_get("SIMPLE_PERF_BINARY") ?? "") != "":
+        binary = env_get("SIMPLE_PERF_BINARY")!
+    binary
+
+# Writes `body` to a private temp file, runs it, prints `ms=<elapsed>` last.
+fn sea_run(body: text, opt_in: bool) -> (text, i64):
+    var env_prefix = "env -u SIMPLE_JIT_SCRIPT_ENTRY -u SIMPLE_EXECUTION_MODE -u SIMPLE_NO_JIT "
+    if opt_in:
+        env_prefix = "env -u SIMPLE_EXECUTION_MODE -u SIMPLE_NO_JIT SIMPLE_JIT_SCRIPT_ENTRY=1 "
+    val command = "d=$(mktemp -d) && printf '%s' '" + body + "' > $d/script.spl && s=$(date +%s%N) && " + env_prefix + sea_binary() + " run $d/script.spl 2>&1; rc=$?; e=$(date +%s%N); rm -rf $d; echo \"ms=$(( (e - s) / 1000000 ))\"; exit $rc"
+    val out = process_run("sh", ["-c", command])
+    (out.0, out.2)
+
+fn sea_elapsed_ms(output: text) -> i64:
+    val marker = output.last_index_of("ms=") ?? -1
+    if marker < 0:
+        return -1
+    output.substring(marker + 3, output.len()).trim().to_int() ?? -1
+
+describe "script entry JIT admission":
+    # @manual scenario evidence
+
+    it "runs an opted-in mainless loop script on the JIT":
+        # @req REQ-SSPEC-COMPILER
+        step("runs an opted-in mainless loop script on the JIT")
+        val (out, code) = sea_run(LOOP_SCRIPT, true)
+        expect(code).to_equal(0)
+        expect(out).to_contain("lcg_2m=477511824")
+        expect(out.contains("jit-bail:no-main-fn")).to_equal(false)
+        expect(out.contains("falling back to interpreter")).to_equal(false)
+
+    it "keeps the interpreter for a mainless script that did not opt in":
+        # @req REQ-SSPEC-COMPILER
+        step("keeps the interpreter for a mainless script that did not opt in")
+        val (out, code) = sea_run(LOOP_SCRIPT, false)
+        expect(code).to_equal(0)
+        expect(out).to_contain("lcg_2m=477511824")
+        expect(out).to_contain("jit-bail:no-main-fn")
+        expect(out).to_contain("SIMPLE_JIT_SCRIPT_ENTRY=1")
+
+    it "keeps the interpreter when a global binding follows a statement":
+        # @req REQ-SSPEC-COMPILER
+        step("keeps the interpreter when a global binding follows a statement")
+        val (out, code) = sea_run(LATE_BINDING_SCRIPT, true)
+        expect(code).to_equal(0)
+        expect(out).to_contain("s=1")
+        expect(out).to_contain("t=4")
+        expect(out).to_contain("jit-bail:no-main-fn")
+
+    it "runs an opted-in recursive script in at most half the demoted time":
+        # @req REQ-SSPEC-COMPILER
+        step("runs an opted-in recursive script in at most half the demoted time")
+        val (jit_out, jit_code) = sea_run(FIB_SCRIPT, true)
+        val (interp_out, interp_code) = sea_run(FIB_SCRIPT, false)
+        expect(jit_code).to_equal(0)
+        expect(interp_code).to_equal(0)
+        expect(jit_out).to_contain("fib27=196418")
+        expect(interp_out).to_contain("fib27=196418")
+        val jit_ms = sea_elapsed_ms(jit_out)
+        val interp_ms = sea_elapsed_ms(interp_out)
+        expect(jit_ms).to_be_greater_than(-1)
+        expect(interp_ms).to_be_greater_than(-1)
+        expect(jit_ms * 2).to_be_less_than(interp_ms)

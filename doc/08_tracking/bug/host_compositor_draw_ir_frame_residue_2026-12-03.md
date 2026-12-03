@@ -48,6 +48,12 @@ are defined in the inherent `impl SoftwareBackend:` block, not in
 `Engine2D.backend` resolves to the `RenderBackend` default, which is a full
 `read_pixels()`. Which code runs instead was not traced.
 
+Added 2026-12-03 (engine shutdown release lane): the same happens without
+`Engine2D`. After `sw.read_pixels_damaged(16)` on a `SoftwareBackend` local
+(JIT, 640x480), `sw.mirror.len()` is 0 and `sw.mirror_valid` is false, every
+call grows array capacity by 2,400 KB, and a second read does not update the
+array the first returned. So the retained mirror is never used on this seed.
+
 Not measured: whether the retained-damage arm (`cpu_damage_pixels()`, the same
 call) ever uses a retained mirror on this lane. The spec damages the full
 screen every frame and never takes that arm.

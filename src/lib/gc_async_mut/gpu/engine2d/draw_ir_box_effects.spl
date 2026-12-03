@@ -1810,6 +1810,66 @@ fn _e2d_shrunk_corner_table(r: i32) -> [i32]:
         py = py + 1
     table
 
+# Quad count of a filled rrect's quarter-circle conic of radius `r` device px.
+# Skia's computeQuadPOW2 (tolerance 0.25) gives 0 up to r 4.1, 1 up to 16.5, 2
+# up to 66, 3 up to 264; measured against Chrome 159 at 1x (probe of r 2..40),
+# 4 quads from r 5 up fits the pixels better than 2 for r 5..16 (css-layout
+# pill 30 -> 24 px, the 80x80 r 16 corner 13 -> 11), so that is the floor.
+fn _e2d_fill_arc_pow2(r: i32) -> i32:
+    var err = (1.0 - 0.7071067811865475) / (4.0 * (1.0 + 0.7071067811865475)) * r.to_f64() * 1.4142135623730951
+    var pow2 = 0
+    # cpu-lane-loop-ok: Skia computeQuadPOW2, at most 4 halvings
+    while err > 0.25 and pow2 < 4:
+        err = err * 0.25
+        pow2 = pow2 + 1
+    if pow2 < 2 and r > 4:
+        pow2 = 2
+    pow2
+
+# Coverage (0..256) of the r x r top-left corner block of a filled rrect: the
+# exact area under Skia's flattened corner arc (same polyline and integrator as
+# the disc marker and the border ring), not a distance ramp.
+# @allow(primitive_api): device-px corner radius and 0..256 coverage cells for the filled rrect corners
+pub fn engine2d_rrect_fill_corner_table(r: i32) -> [i32]:
+    var table: [i32] = [0; r * r]
+    val rf = r.to_f64()
+    var pts: [f64] = [0.0, rf]
+    pts = _e2d_append_arc_conic(pts, 0.0, rf, 0.0, 0.0, rf, 0.0, 0.7071067811865475, _e2d_fill_arc_pow2(r), true)
+    var py = 0
+    # cpu-lane-loop-ok: one corner block, radius^2 pixels
+    while py < r:
+        var px = 0
+        while px < r:
+            table[py * r + px] = _e2d_mono_arc_cov_tl(px, py, 0, 0, pts)
+            px = px + 1
+        py = py + 1
+    table
+
+# A filled rounded box (uniform radius `radius`, clamped to half the short
+# side) with Chrome's corner anti-aliasing: straight spans as solid rects, each
+# corner block blended from its analytic coverage table.
+fn engine2d_draw_ir_render_aa_rrect_fill(
+    engine: Engine2D, x: i32, y: i32, width: i32, height: i32, radius: i32, color: u32
+) -> Engine2D:
+    var eng = engine
+    val r = _e2d_box_corner_radius(radius, width, height)
+    if r <= 0:
+        eng.draw_rect_filled(x, y, width, height, color)
+        return eng
+    if height - 2 * r > 0:
+        eng.draw_rect_filled(x, y + r, width, height - 2 * r, color)
+    if width - 2 * r > 0:
+        eng.draw_rect_filled(x + r, y, width - 2 * r, r, color)
+        eng.draw_rect_filled(x + r, y + height - r, width - 2 * r, r, color)
+    val table = engine2d_rrect_fill_corner_table(r)
+    eng = _e2d_corner_table_blend(eng, color, table, r, 256u32, x, y, false, false)
+    eng = _e2d_corner_table_blend(eng, color, table, r, 256u32, x + width - r, y, true, false)
+    eng = _e2d_corner_table_blend(eng, color, table, r, 256u32, x + width - r, y + height - r, true, true)
+    _e2d_corner_table_blend(eng, color, table, r, 256u32, x, y + height - r, false, true)
+
+
 export engine2d_draw_ir_hairline_rrect_border
 export engine2d_draw_ir_render_hairline_rrect_border
 export engine2d_draw_ir_render_shrunk_rrect_background
+export engine2d_rrect_fill_corner_table
+export engine2d_draw_ir_render_aa_rrect_fill

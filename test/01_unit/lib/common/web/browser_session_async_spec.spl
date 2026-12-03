@@ -1028,3 +1028,33 @@ describe "BrowserSession script turn pump":
         expect(_pump_eval_text(session, "String(n)")).to_equal("3")
         expect(session.current_body_html).to_contain("simple")
         expect(session.current_body_html.contains("n3")).to_equal(false)
+
+    it "runs a backlog across JS and Simple engines in deadline order":
+        # @req WEB-PUMP-009
+        step("a 1 ms JS interval spends the 256-step cap; Simple@300 and JS@900 stay due")
+        var session = BrowserSession.new()
+        val html = "<html><body><script>setInterval(function(){}, 1); setTimeout(function(){ document.title = 'J'; }, 900);</script><script type='text/simple'>callback 1|title \"S\"\ntimeout 1 300</script></body></html>"
+        expect(session.open_html("https://example.com/pump-order-9.html", html).is_ok()).to_equal(true)
+        val _t1 = session.advance_time(1000)
+        step("the next turn jumps to 1000: Simple (300) first, then JS (900) last, so the title is J not S")
+        val _t2 = session.advance_time(1000)
+        expect(session.current_title).to_equal("J")
+
+    it "keeps JS-then-Simple at equal backlog deadlines":
+        # @req WEB-PUMP-009
+        var session = BrowserSession.new()
+        val html = "<html><body><script>setInterval(function(){}, 1); setTimeout(function(){ document.title = 'J'; }, 500);</script><script type='text/simple'>callback 1|title \"S\"\ntimeout 1 500</script></body></html>"
+        expect(session.open_html("https://example.com/pump-tie-9.html", html).is_ok()).to_equal(true)
+        val _t1 = session.advance_time(1000)
+        val _t2 = session.advance_time(1000)
+        expect(session.current_title).to_equal("S")
+
+    it "does not drain a future Simple animation_frame before an earlier JS backlog timer":
+        # @req WEB-PUMP-009
+        step("Simple timeout@256 schedules animation_frame@272; JS@270 must still run before 272 on catch-up")
+        var session = BrowserSession.new()
+        val html = "<html><body><script>setInterval(function(){}, 1); setTimeout(function(){ document.title = 'J'; }, 270);</script><script type='text/simple'>callback 1|animation_frame 2\ncallback 2|title \"R\"\ntimeout 1 256</script></body></html>"
+        expect(session.open_html("https://example.com/pump-raf-order-9.html", html).is_ok()).to_equal(true)
+        val _t1 = session.advance_time(1000)
+        val _t2 = session.advance_time(1000)
+        expect(session.current_title).to_equal("R")
