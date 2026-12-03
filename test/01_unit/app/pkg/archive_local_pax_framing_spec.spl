@@ -7,6 +7,11 @@ Bounded local PAX archive framing
 An explicit local PAX reader binds bounded metadata to its immediate regular
 member. Strict USTAR and canonical package admission remain unchanged.
 
+## Examples
+
+Run this focused fixture with an admitted FullCLI using
+`--mode=interpreter --assert-ran`.
+
 **Requirements:** N/A
 **Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
 **Design:** doc/05_design/infra/package_stream_integrity_v1.md
@@ -34,13 +39,13 @@ fn _metadata_block() -> [u8]:
         wire.push(0u8)
     wire
 
-fn _fixture() -> [u8]:
+fn _fixture(second_path: text = "share/next") -> [u8]:
     var wire = _metadata_block()
     val first = ustar_encode_header(UstarEntryHeader(path: "placeholder", mode: 420, size: 0)).unwrap()
     for byte in first: wire.push(byte)
     for byte in [0u8, 255u8, 128u8, 1u8]: wire.push(byte)
     for index in 0..508: wire.push(0u8)
-    val next = ustar_encode_header(UstarEntryHeader(path: "share/next", mode: 420, size: 0)).unwrap()
+    val next = ustar_encode_header(UstarEntryHeader(path: second_path, mode: 420, size: 0)).unwrap()
     for byte in next: wire.push(byte)
     for index in 0..1024: wire.push(0u8)
     wire
@@ -92,11 +97,21 @@ describe "Bounded local PAX archive framing":
         expect(reader.finish().is_err()).to_be(true)
         expect(reader.feed([]).is_err()).to_be(true)
 
+    it "refuses consecutive local envelopes and duplicate resolved member names":
+        step("A completed local envelope must be followed by a regular header")
+        var pending = UstarStreamReader.create_with_local_pax(4096, 2, 4, 1024, 28).unwrap()
+        expect(pending.feed(_metadata_block()).unwrap().len()).to_equal(0)
+        expect(pending.feed(_metadata_block()).is_err()).to_be(true)
+        step("Require regular member names to remain unique after applying local metadata")
+        var duplicate = UstarStreamReader.create_with_local_pax(3584, 2, 4, 3584, 28).unwrap()
+        expect(duplicate.feed(_fixture("bin/simple")).is_err()).to_be(true)
+        expect(duplicate.finish().is_err()).to_be(true)
+
     it "exposes resolved regular-member events through the explicit package archive codec composition":
         step("Compress the independently checked local PAX fixture and select structural inspection")
         val wire = gzip_compress(_fixture())
         val limits = PackageArchiveLimits(compressed_bytes: 8192, expanded_bytes: 3584, files: 2)
-        val stream = PackageArchiveStream.create_with_local_pax(limits, 4, 28).unwrap()
+        var stream = PackageArchiveStream.create_with_local_pax(limits, 4, 28).unwrap()
         expect(stream.feed(wire).is_ok()).to_be(true)
         expect(stream.finish_input().is_ok()).to_be(true)
         var paths: [text] = []

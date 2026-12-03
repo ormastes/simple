@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 4 | 4 | 0 | 0 |
+| 5 | 5 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -31,6 +31,11 @@ An explicit local PAX reader binds bounded metadata to its immediate regular mem
 
 An explicit local PAX reader binds bounded metadata to its immediate regular
 member. Strict USTAR and canonical package admission remain unchanged.
+
+## Examples
+
+Run this focused fixture with an admitted FullCLI using
+`--mode=interpreter --assert-ran`.
 
 **Requirements:** N/A
 **Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
@@ -140,6 +145,32 @@ expect(reader.feed([]).is_err()).to_be(true)
 
 </details>
 
+#### refuses consecutive local envelopes and duplicate resolved member names
+
+- A completed local envelope must be followed by a regular header
+   - Expected: pending.feed(_metadata_block()).unwrap().len() equals `0`
+- Require regular member names to remain unique after applying local metadata
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 8 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("A completed local envelope must be followed by a regular header")
+var pending = UstarStreamReader.create_with_local_pax(4096, 2, 4, 1024, 28).unwrap()
+expect(pending.feed(_metadata_block()).unwrap().len()).to_equal(0)
+expect(pending.feed(_metadata_block()).is_err()).to_be(true)
+step("Require regular member names to remain unique after applying local metadata")
+var duplicate = UstarStreamReader.create_with_local_pax(3584, 2, 4, 3584, 28).unwrap()
+expect(duplicate.feed(_fixture("bin/simple")).is_err()).to_be(true)
+expect(duplicate.finish().is_err()).to_be(true)
+```
+
+</details>
+
 #### exposes resolved regular-member events through the explicit package archive codec composition
 
 - Compress the independently checked local PAX fixture and select structural inspection
@@ -159,7 +190,7 @@ Reproduction: this block contains the complete executable scenario source.
 step("Compress the independently checked local PAX fixture and select structural inspection")
 val wire = gzip_compress(_fixture())
 val limits = PackageArchiveLimits(compressed_bytes: 8192, expanded_bytes: 3584, files: 2)
-val stream = PackageArchiveStream.create_with_local_pax(limits, 4, 28).unwrap()
+var stream = PackageArchiveStream.create_with_local_pax(limits, 4, 28).unwrap()
 expect(stream.feed(wire).is_ok()).to_be(true)
 expect(stream.finish_input().is_ok()).to_be(true)
 var paths: [text] = []
@@ -189,8 +220,8 @@ expect(finished).to_be(true)
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 4 |
-| Active scenarios | 4 |
+| Total scenarios | 5 |
+| Active scenarios | 5 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
