@@ -27,6 +27,11 @@ COMPILE_MODE="${SIMPLE_P3_COMPILE_MODE:-shard}"
 LINK_MODE="${SIMPLE_P3_LINK_MODE:-one-binary}"
 P4_LINK_MODE="${SIMPLE_P4_LINK_MODE:-one-binary}"
 P4_NEEDED_BACKENDS="${SIMPLE_P4_NEEDED_BACKENDS:-auto}"
+P4_COMPOSITION="${SIMPLE_P4_COMPOSITION:-default}"
+P4_CLOSURE_BUDGET="${SIMPLE_P4_CLOSURE_BUDGET:-0}"
+P4_SLIM_ACCEPTANCE="${SIMPLE_P4_SLIM_ACCEPTANCE:-auto}"
+P4_STAGE5_TOOLS="${SIMPLE_P4_STAGE5_TOOLS:-all}"
+BUILD_LINKER="${SIMPLE_BUILD_LINKER:-auto}"
 WIN_CONFIG="${SIMPLE_WIN_CONFIG:-mingw}"
 TARGET_ARG=""
 BACKEND="llvm"
@@ -67,6 +72,14 @@ Options:
                                  Phase 4 CLI link mode (DEFAULT: one-binary static link)
   --needed-backends=<auto|all|none|csv>
                                  Phase 4 backend dynlibs to build (DEFAULT: auto; alias: --p4-needed-backends)
+  --composition=default|core-host-slim
+                                 Phase 4 composition overlay (DEFAULT: default; core-host-slim uses src/compositions/core_host_slim without src/os)
+  --closure-budget=<N>           Fail Phase 4 if measured source_closure exceeds N (0 disables, DEFAULT: 0)
+  --with-slim-acceptance         Run scripts/check/check-slim-core-acceptance.shs after P4b (auto-enabled for core-host-slim)
+  --no-slim-acceptance           Skip scripts/check/check-slim-core-acceptance.shs after P4b
+  --p4-stage5-tools=all|none     Build Stage 5 essential tools during P4b (DEFAULT: all)
+  --linker=auto|internal|external
+                                 Native linker engine for builds (DEFAULT: auto; internal exports SIMPLE_LINKER=internal)
   --win-config=mingw|msvc        Windows toolchain config (DEFAULT: mingw; optional: msvc)
   --target=<triple>              Target triple (checked against host via native_host_match tag)
   --backend=llvm|cranelift       Compiler backend (default: llvm)
@@ -110,6 +123,16 @@ while [ "$#" -gt 0 ]; do
       P4_NEEDED_BACKENDS=$2; shift 2 ;;
     --needed-backends=*|--p4-needed-backends=*)
       P4_NEEDED_BACKENDS=${1#*=}; shift ;;
+    --composition) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; P4_COMPOSITION=$2; shift 2 ;;
+    --composition=*) P4_COMPOSITION=${1#*=}; shift ;;
+    --closure-budget) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; P4_CLOSURE_BUDGET=$2; shift 2 ;;
+    --closure-budget=*) P4_CLOSURE_BUDGET=${1#*=}; shift ;;
+    --with-slim-acceptance) P4_SLIM_ACCEPTANCE="1"; shift ;;
+    --no-slim-acceptance) P4_SLIM_ACCEPTANCE="0"; shift ;;
+    --p4-stage5-tools) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; P4_STAGE5_TOOLS=$2; shift 2 ;;
+    --p4-stage5-tools=*) P4_STAGE5_TOOLS=${1#*=}; shift ;;
+    --linker) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; BUILD_LINKER=$2; shift 2 ;;
+    --linker=*) BUILD_LINKER=${1#*=}; shift ;;
     --win-config) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; WIN_CONFIG=$2; shift 2 ;;
     --win-config=*) WIN_CONFIG=${1#*=}; shift ;;
     --mingw|/mingw|-mingw) WIN_CONFIG="mingw"; shift ;;
@@ -212,6 +235,29 @@ run_selftest() {
   st_p4k=$(printf '%s\n' "$st_dry" | grep '^CMD_P4_[A-Z_]*: .* native-build ' | grep -Fc -- " --source $st_k1 " || true)
   if [ -z "$st_k1" ] || [ "$st_p4n" -lt 4 ] || [ "$st_p4k" -ne "$st_p4n" ]; then
     echo "SELFTEST FAIL (2g): every CMD_P4 native-build must carry the K1 root (k1=$st_k1 with=$st_p4k of $st_p4n)" >&2
+    st_fails=$((st_fails + 1))
+  fi
+
+  # 2h. Slim-core composition & linker options (--composition=core-host-slim, --closure-budget, --p4-stage5-tools=none, --linker=internal)
+  st_slim_dry=$(sh "$st_shs" --dry-run --phase=all --composition=core-host-slim --closure-budget=1200 --p4-stage5-tools=none --linker=internal --simulate-host=linux-x86_64 2>&1) || {
+    echo "SELFTEST FAIL (2h-a): slim-core --dry-run failed: $st_slim_dry" >&2
+    st_fails=$((st_fails + 1))
+  }
+  case "$st_slim_dry" in
+    *"P4_COMPOSITION=core-host-slim"*"P4_CLOSURE_BUDGET=1200"*"P4_SLIM_ACCEPTANCE=1"*"P4_STAGE5_TOOLS=none"*"BUILD_LINKER=internal"*) ;;
+    *) echo "SELFTEST FAIL (2h-b): slim-core --dry-run missing P4_COMPOSITION/P4_CLOSURE_BUDGET/P4_SLIM_ACCEPTANCE/P4_STAGE5_TOOLS/BUILD_LINKER headers" >&2; st_fails=$((st_fails + 1)) ;;
+  esac
+  if ! printf '%s\n' "$st_slim_dry" | grep -F 'CMD_P4_DEBUG_XRAY:' | grep -Fq -- 'src/compositions/core_host_slim' || \
+     ! printf '%s\n' "$st_slim_dry" | grep -F 'CMD_P4_RELEASE:' | grep -Fq -- 'src/compositions/core_host_slim' || \
+     printf '%s\n' "$st_slim_dry" | grep -F 'CMD_P4_RELEASE:' | grep -Fq -- '--source src/os' || \
+     ! printf '%s\n' "$st_slim_dry" | grep -Fq 'CMD_P4_SLIM_ACCEPTANCE:'; then
+    echo "SELFTEST FAIL (2h-c): slim-core --dry-run P4 source roots or acceptance hook mismatch" >&2
+    st_fails=$((st_fails + 1))
+  fi
+  if sh "$st_shs" --dry-run --composition=bogus --simulate-host=linux-x86_64 >/dev/null 2>&1 || \
+     sh "$st_shs" --dry-run --closure-budget=abc --simulate-host=linux-x86_64 >/dev/null 2>&1 || \
+     sh "$st_shs" --dry-run --linker=bogus --simulate-host=linux-x86_64 >/dev/null 2>&1; then
+    echo "SELFTEST FAIL (2h-d): invalid --composition, --closure-budget, or --linker did not fail closed" >&2
     st_fails=$((st_fails + 1))
   fi
 
@@ -384,6 +430,52 @@ case "$P4_NEEDED_BACKENDS" in
     echo "ERROR: invalid --needed-backends='$P4_NEEDED_BACKENDS' (expected auto, all, none, or comma-separated backend names)" >&2
     exit 2 ;;
 esac
+
+case "$P4_COMPOSITION" in
+  default|core-host-slim) ;;
+  *)
+    echo "ERROR: invalid --composition='$P4_COMPOSITION' (expected default or core-host-slim)" >&2
+    exit 2 ;;
+esac
+
+case "$P4_CLOSURE_BUDGET" in
+  ""|*[!0-9]*)
+    echo "ERROR: invalid --closure-budget='$P4_CLOSURE_BUDGET' (expected non-negative integer)" >&2
+    exit 2 ;;
+esac
+
+case "$P4_STAGE5_TOOLS" in
+  all|none) ;;
+  *)
+    echo "ERROR: invalid --p4-stage5-tools='$P4_STAGE5_TOOLS' (expected all or none)" >&2
+    exit 2 ;;
+esac
+case "$BUILD_LINKER" in
+  auto|internal|external) ;;
+  *)
+    echo "ERROR: invalid --linker='$BUILD_LINKER' (expected auto, internal, or external)" >&2
+    exit 2 ;;
+esac
+
+case "$P4_SLIM_ACCEPTANCE" in
+  auto)
+    if [ "$P4_COMPOSITION" = "core-host-slim" ]; then
+      P4_SLIM_ACCEPTANCE="1"
+    else
+      P4_SLIM_ACCEPTANCE="0"
+    fi
+    ;;
+  1|true) P4_SLIM_ACCEPTANCE="1" ;;
+  0|false) P4_SLIM_ACCEPTANCE="0" ;;
+  *)
+    echo "ERROR: invalid slim acceptance setting '$P4_SLIM_ACCEPTANCE' (expected auto, 0, or 1)" >&2
+    exit 2 ;;
+esac
+
+if [ "$P4_COMPOSITION" = "core-host-slim" ] && [ -d "$SOURCE_ROOT/src/compositions" ] && [ ! -d "$SOURCE_ROOT/src/compositions/core_host_slim" ]; then
+  echo "ERROR: [P4] missing slim composition root src/compositions/core_host_slim under $SOURCE_ROOT" >&2
+  exit 2
+fi
 
 stage4_default_needed_backends() {
   case "${STAGE3_HOST_PLATFORM:-}" in
@@ -738,10 +830,12 @@ run_path_check() {
       fi
       emit_path_action "p4" "cli-release" "$COMPILE_MODE" "$p4_lmode_label" "0" "1"
       emit_path_action "p4" "dynlib-backends-release" "$COMPILE_MODE" "dynlib" "0" "1"
-      emit_path_action "p4" "stage5-simple_test_runner" "$COMPILE_MODE" "one-binary" "0" "1"
-      emit_path_action "p4" "stage5-simple_build_runner" "$COMPILE_MODE" "one-binary" "0" "1"
-      emit_path_action "p4" "stage5-simple_mcp_server" "$COMPILE_MODE" "one-binary" "0" "1"
-      emit_path_action "p4" "stage5-simple_lsp_mcp_server" "$COMPILE_MODE" "one-binary" "0" "1"
+      if [ "$P4_STAGE5_TOOLS" = "all" ]; then
+        emit_path_action "p4" "stage5-simple_test_runner" "$COMPILE_MODE" "one-binary" "0" "1"
+        emit_path_action "p4" "stage5-simple_build_runner" "$COMPILE_MODE" "one-binary" "0" "1"
+        emit_path_action "p4" "stage5-simple_mcp_server" "$COMPILE_MODE" "one-binary" "0" "1"
+        emit_path_action "p4" "stage5-simple_lsp_mcp_server" "$COMPILE_MODE" "one-binary" "0" "1"
+      fi
       if [ "$INTERNAL_LINKER_GATE" = "1" ]; then
         emit_path_action "p4" "cli-internal-linker" "$COMPILE_MODE" "one-binary" "0" "1"
       fi
@@ -773,10 +867,16 @@ p4_require_k1_root() {
 
 build_p4_sources_str() {
   _bps_out="--source $STAGE3_POLICY_K1_ROOT --source src/compositions/cuda_disabled"
+  if [ "$P4_COMPOSITION" = "core-host-slim" ] && [ -d "$SOURCE_ROOT/src/compositions/core_host_slim" ]; then
+    _bps_out="$_bps_out --source src/compositions/core_host_slim"
+  fi
   if [ -d "$SOURCE_ROOT/src/compositions/backends_host_only" ]; then
     _bps_out="$_bps_out --source src/compositions/backends_host_only"
   fi
-  _bps_out="$_bps_out --source src/compiler --source src/app --source src/lib --source src/os"
+  _bps_out="$_bps_out --source src/compiler --source src/app --source src/lib"
+  if [ "$P4_COMPOSITION" != "core-host-slim" ]; then
+    _bps_out="$_bps_out --source src/os"
+  fi
   if [ "${SIMPLE_STAGE4_INCLUDE_PLUGINS:-0}" = "1" ]; then
     _bps_out="$_bps_out --source src/plugins"
   fi
@@ -799,6 +899,11 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "LINK_MODE=$LINK_MODE"
   echo "P4_LINK_MODE=$P4_LINK_MODE"
   echo "P4_NEEDED_BACKENDS=$(stage4_resolve_needed_backends)"
+  echo "P4_COMPOSITION=$P4_COMPOSITION"
+  echo "P4_CLOSURE_BUDGET=$P4_CLOSURE_BUDGET"
+  echo "P4_SLIM_ACCEPTANCE=$P4_SLIM_ACCEPTANCE"
+  echo "P4_STAGE5_TOOLS=$P4_STAGE5_TOOLS"
+  echo "BUILD_LINKER=$BUILD_LINKER"
   echo "HOST_SPY_SUPPORTED=$HOST_SPY_SUPPORTED"
   echo "THREADS=$THREADS"
   if [ "$HOST_SPY_SUPPORTED" -eq 1 ]; then
@@ -856,6 +961,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
       fi
       echo "CMD_P4_RELEASE: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap $dry_p4_sources --entry-closure${dry_plugin_arg} --profile=prod --release --strip --threads $THREADS --cache-dir $P4_DIR/cli-release/cache --mode $P4_LINK_MODE --entry src/app/cli/main.spl --runtime-path $RUNTIME_PATH -o $P4_DIR/bin/simple${EXE_EXT}"
       echo "CMD_P4_RELEASE_DYNLIBS: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap --source $STAGE3_POLICY_K1_ROOT --source src/compiler --source src/app --source src/lib --source src/plugins --entry-closure --emit-shared --profile=prod --release --strip --threads $THREADS --cache-dir $P4_DIR/dynlibs-release/cache --runtime-path $RUNTIME_PATH"
+      if [ "$P4_SLIM_ACCEPTANCE" = "1" ]; then
+        echo "CMD_P4_SLIM_ACCEPTANCE: sh $SOURCE_ROOT/scripts/check/check-slim-core-acceptance.shs --compiler $P4_DIR/bin/simple${EXE_EXT} --debug-compiler $P4_DIR/bin/simple-debug${EXE_EXT} --root $SOURCE_ROOT --results-dir $P4_DIR/slim-core-acceptance"
+      fi
       ;;
   esac
   exit 0
@@ -882,6 +990,15 @@ apply_windows_toolchain_env() {
       export SIMPLE_LINKER_FLAVOR="gnu"
     fi
   fi
+}
+
+apply_build_linker_env() {
+  case "${BUILD_LINKER:-auto}" in
+    internal) export SIMPLE_LINKER="internal" ;;
+    auto|external|"")
+      if unset SIMPLE_LINKER 2>/dev/null; then :; fi
+      ;;
+  esac
 }
 
 run_guarded_cmd() {
@@ -967,6 +1084,7 @@ run_stage3_hello() (
   cd "$SOURCE_ROOT" || return $?
   stage3_apply_native_host_link_policy "$STAGE3_RESOLVED_TARGET" "$COMPILE_MODE" "$WIN_CONFIG" one-binary || return $?
   apply_windows_toolchain_env || return $?
+  apply_build_linker_env
   unset SIMPLE_BOOTSTRAP SIMPLE_BOOTSTRAP_STAGE3 SIMPLE_BOOTSTRAP_STAGE4 SIMPLE_BOOTSTRAP_WHOLE_PROGRAM SIMPLE_FILE_WORKERS
   export SIMPLE_BINARY="$s3h_candidate"
   export SIMPLE_PROJECT_ROOT="$SOURCE_ROOT"
@@ -1028,6 +1146,7 @@ run_stage3_step() {
     cd "$SOURCE_ROOT"
     stage3_apply_native_host_link_policy "$STAGE3_RESOLVED_TARGET" "$COMPILE_MODE" "$WIN_CONFIG" "$LINK_MODE" || exit 1
     apply_windows_toolchain_env
+    apply_build_linker_env
     export TMPDIR="$s3_dir/tmp"
     export SIMPLE_LIB="$SOURCE_ROOT/src"
     export SIMPLE_CACHE_SCOPE="$s3_scope"
@@ -1148,8 +1267,9 @@ run_stage4_backend_dynlibs() {
     echo "=== [P4:${rsd_kind}:dynlib-backends] Building $rsd_lib ==="
     (
       cd "$SOURCE_ROOT"
-      if unset SIMPLE_BOOTSTRAP_STAGE3 SIMPLE_LINKER 2>/dev/null; then :; fi
+      if unset SIMPLE_BOOTSTRAP_STAGE3 2>/dev/null; then :; fi
       apply_windows_toolchain_env
+      apply_build_linker_env
       export TMPDIR="$P4_DIR/dynlibs-${rsd_kind}/tmp"
       export SIMPLE_LIB="$SOURCE_ROOT/src"
       export SIMPLE_BOOTSTRAP="1"
@@ -1220,6 +1340,36 @@ run_stage4_backend_dynlibs() {
   return 0
 }
 
+check_p4_closure_budget() {
+  _cpb_stage=$1
+  _cpb_log=$2
+  [ "$P4_CLOSURE_BUDGET" -gt 0 ] || return 0
+  _cpb_measured=$(sed -n 's/.*phase=source_closure.*total=\([0-9][0-9]*\).*current=complete.*/\1/p' "$_cpb_log" 2>/dev/null | tail -n 1)
+  if [ -z "$_cpb_measured" ]; then
+    _cpb_measured=$(sed -n 's/.*selected_source[=:] *\([0-9][0-9]*\).*/\1/p' "$_cpb_log" 2>/dev/null | tail -n 1)
+  fi
+  mkdir -p "$P4_DIR"
+  _cpb_status="PASS"
+  if [ -z "$_cpb_measured" ]; then
+    _cpb_status="UNKNOWN"
+  elif [ "$_cpb_measured" -gt "$P4_CLOSURE_BUDGET" ]; then
+    _cpb_status="FAIL"
+  fi
+  cat > "$P4_DIR/closure-budget.sdn" <<EOF_CB
+closure_budget_v1:
+  composition: "$P4_COMPOSITION"
+  stage: "$_cpb_stage"
+  budget: $P4_CLOSURE_BUDGET
+  measured: "${_cpb_measured:-unknown}"
+  status: "$_cpb_status"
+EOF_CB
+  if [ "$_cpb_status" = "FAIL" ]; then
+    echo "ERROR: [G-P4-CLOSURE-BUDGET] $_cpb_stage closure ${_cpb_measured} exceeds budget ${P4_CLOSURE_BUDGET}" >&2
+    return 1
+  fi
+  echo "=== [G-P4-CLOSURE-BUDGET] $_cpb_stage closure=${_cpb_measured:-unknown} budget=$P4_CLOSURE_BUDGET status=$_cpb_status ==="
+}
+
 run_p4a_debug_spy() {
   [ -x "$P3B_BIN" ] || { echo "ERROR: [P4a] Phase 3b compiler not executable: $P3B_BIN" >&2; exit 2; }
   mkdir -p "$P4_DIR/bin" "$P4_DIR/bin/lib" "$P4_DIR/essentials" \
@@ -1235,8 +1385,9 @@ run_p4a_debug_spy() {
   echo "=== [P4a:cli-debug-xray] Building Stage 4 Debug CLI (spy=${HOST_SPY_SUPPORTED:-0}) ($p4_dbg_bin) ==="
   (
     cd "$SOURCE_ROOT"
-    if unset SIMPLE_BOOTSTRAP_STAGE3 SIMPLE_LINKER 2>/dev/null; then :; fi
+    if unset SIMPLE_BOOTSTRAP_STAGE3 2>/dev/null; then :; fi
     apply_windows_toolchain_env
+    apply_build_linker_env
     export TMPDIR="$P4_DIR/cli-debug/tmp"
     export SIMPLE_LIB="$SOURCE_ROOT/src"
     export SIMPLE_BOOTSTRAP="1"
@@ -1258,6 +1409,9 @@ run_p4a_debug_spy() {
     export SIMPLE_NATIVE_BUILD_CACHE_DIR="$P4_DIR/cli-debug/cache"
     export SIMPLE_RUNTIME_PATH="$RUNTIME_PATH"
     export SIMPLE_BINARY="$P3B_BIN"
+    if [ "$P4_COMPOSITION" = "core-host-slim" ] || [ "$P4_CLOSURE_BUDGET" -gt 0 ]; then
+      export SIMPLE_CLOSURE_ATTRIBUTION="1"
+    fi
     if [ "$COMPILE_MODE" = "shard" ]; then
       export SIMPLE_FILE_WORKERS="0"
       export SIMPLE_HIR_SHARDING="1"
@@ -1273,14 +1427,19 @@ run_p4a_debug_spy() {
       --runtime-bundle core-c-bootstrap \
       --source "$STAGE3_POLICY_K1_ROOT" \
       --source src/compositions/cuda_disabled
+    if [ "$P4_COMPOSITION" = "core-host-slim" ] && [ -d "$SOURCE_ROOT/src/compositions/core_host_slim" ]; then
+      set -- "$@" --source src/compositions/core_host_slim
+    fi
     if [ -d "$SOURCE_ROOT/src/compositions/backends_host_only" ]; then
       set -- "$@" --source src/compositions/backends_host_only
     fi
     set -- "$@" \
       --source src/compiler \
       --source src/app \
-      --source src/lib \
-      --source src/os
+      --source src/lib
+    if [ "$P4_COMPOSITION" != "core-host-slim" ]; then
+      set -- "$@" --source src/os
+    fi
     if [ "${SIMPLE_STAGE4_INCLUDE_PLUGINS:-0}" = "1" ]; then
       set -- "$@" --source src/plugins
     fi
@@ -1305,6 +1464,10 @@ run_p4a_debug_spy() {
   ) || {
     printf 'FAIL\n' > "$p4a_status_file"
     echo "ERROR: [G-P4A-DYN-SPY-SANITY] P4a cli-debug-xray build failed; blocking P4b" >&2
+    return 1
+  }
+  check_p4_closure_budget "p4a-cli-debug" "$LOG_DIR/p4-cli-debug-xray.log" || {
+    printf 'FAIL\n' > "$p4a_status_file"
     return 1
   }
   sign_stage_outputs "$P4_DIR/bin" "$p4_dbg_bin" || {
@@ -1370,8 +1533,9 @@ run_p4b_release() {
   echo "=== [P4b:cli-release] Building Stage 4 Release CLI ($p4_rel_bin) ==="
   (
     cd "$SOURCE_ROOT"
-    if unset SIMPLE_BOOTSTRAP_STAGE3 SIMPLE_LINKER 2>/dev/null; then :; fi
+    if unset SIMPLE_BOOTSTRAP_STAGE3 2>/dev/null; then :; fi
     apply_windows_toolchain_env
+    apply_build_linker_env
     export TMPDIR="$P4_DIR/cli-release/tmp"
     export SIMPLE_LIB="$SOURCE_ROOT/src"
     export SIMPLE_BOOTSTRAP="1"
@@ -1393,6 +1557,9 @@ run_p4b_release() {
     export SIMPLE_NATIVE_BUILD_CACHE_DIR="$P4_DIR/cli-release/cache"
     export SIMPLE_RUNTIME_PATH="$RUNTIME_PATH"
     export SIMPLE_BINARY="$P3B_BIN"
+    if [ "$P4_COMPOSITION" = "core-host-slim" ] || [ "$P4_CLOSURE_BUDGET" -gt 0 ]; then
+      export SIMPLE_CLOSURE_ATTRIBUTION="1"
+    fi
     if [ "$COMPILE_MODE" = "shard" ]; then
       export SIMPLE_FILE_WORKERS="0"
       export SIMPLE_HIR_SHARDING="1"
@@ -1408,14 +1575,19 @@ run_p4b_release() {
       --runtime-bundle core-c-bootstrap \
       --source "$STAGE3_POLICY_K1_ROOT" \
       --source src/compositions/cuda_disabled
+    if [ "$P4_COMPOSITION" = "core-host-slim" ] && [ -d "$SOURCE_ROOT/src/compositions/core_host_slim" ]; then
+      set -- "$@" --source src/compositions/core_host_slim
+    fi
     if [ -d "$SOURCE_ROOT/src/compositions/backends_host_only" ]; then
       set -- "$@" --source src/compositions/backends_host_only
     fi
     set -- "$@" \
       --source src/compiler \
       --source src/app \
-      --source src/lib \
-      --source src/os
+      --source src/lib
+    if [ "$P4_COMPOSITION" != "core-host-slim" ]; then
+      set -- "$@" --source src/os
+    fi
     if [ "${SIMPLE_STAGE4_INCLUDE_PLUGINS:-0}" = "1" ]; then
       set -- "$@" --source src/plugins
     fi
@@ -1434,82 +1606,115 @@ run_p4b_release() {
       -o "$p4_rel_bin"
     run_guarded_cmd "P4-cli-release" "$LOG_DIR/p4-cli-release.log" "$P3B_BIN" native-build "$@"
   ) || return $?
+  check_p4_closure_budget "p4b-cli-release" "$LOG_DIR/p4-cli-release.log" || return $?
   sign_stage_outputs "$P4_DIR/bin" "$p4_rel_bin" || return $?
 
   run_stage4_backend_dynlibs "release" "$P4_DIR/dynlibs-release/cache" "$P4_DIR/bin/lib" || return $?
 
-  for tool_spec in \
-    "simple_test_runner:src/app/test_runner_new/main.spl" \
-    "simple_build_runner:src/app/buildrunner/main.spl" \
-    "simple_mcp_server:src/app/mcp/main.spl" \
-    "simple_lsp_mcp_server:src/app/simple_lsp_mcp/main.spl"; do
-    t_name="${tool_spec%%:*}"
-    t_entry="${tool_spec#*:}"
-    t_out="$P4_DIR/essentials/${t_name}${EXE_EXT}"
-    mkdir -p "$P4_DIR/$t_name/tmp"
-    echo "=== [P4b:$t_name] Building Stage 5 tool ($t_out) ==="
-    (
-      cd "$SOURCE_ROOT"
-      if unset SIMPLE_BOOTSTRAP SIMPLE_BOOTSTRAP_STAGE3 SIMPLE_BOOTSTRAP_STAGE4 SIMPLE_LINKER 2>/dev/null; then :; fi
-      apply_windows_toolchain_env
-      export TMPDIR="$P4_DIR/$t_name/tmp"
-      export SIMPLE_LIB="$SOURCE_ROOT/src"
-      export SIMPLE_CACHE_SCOPE="stage5-tools"
-      export SIMPLE_FRONTEND_CACHE="1"
-      export SIMPLE_FRONTEND_CACHE_DIR="$P4_DIR/tools-cache/frontend"
-      export SIMPLE_HIR_CACHE="1"
-      export SIMPLE_HIR_CACHE_DIR="$P4_DIR/tools-cache/hir"
-      export SIMPLE_NATIVE_ARENA_DECLS="1"
-      export SIMPLE_NO_STUB_FALLBACK="1"
-      export SIMPLE_NO_DEPRECATED_WARNINGS="1"
-      export SIMPLE_PACKAGE_INDEX_COLD_INIT="1"
-      export LLVM_DISABLE_ABI_BREAKING_CHECKS_ENFORCING="1"
-      export SIMPLE_NATIVE_BUILD_TARGET="$STAGE3_RESOLVED_TARGET"
-      export SIMPLE_NATIVE_BUILD_THREADS="$THREADS"
-      export SIMPLE_NATIVE_BUILD_CACHE_DIR="$P4_DIR/tools-cache"
-      export SIMPLE_RUNTIME_PATH="$RUNTIME_PATH"
-      export SIMPLE_BINARY="$P3B_BIN"
-      if [ "$COMPILE_MODE" = "shard" ]; then
-        export SIMPLE_FILE_WORKERS="0"
-        export SIMPLE_HIR_SHARDING="1"
-        export SIMPLE_MIR_SHARDING="1"
+  if [ "$P4_STAGE5_TOOLS" = "all" ]; then
+    for tool_spec in \
+      "simple_test_runner:src/app/test_runner_new/main.spl" \
+      "simple_build_runner:src/app/buildrunner/main.spl" \
+      "simple_mcp_server:src/app/mcp/main.spl" \
+      "simple_lsp_mcp_server:src/app/simple_lsp_mcp/main.spl"; do
+      t_name="${tool_spec%%:*}"
+      t_entry="${tool_spec#*:}"
+      t_out="$P4_DIR/essentials/${t_name}${EXE_EXT}"
+      mkdir -p "$P4_DIR/$t_name/tmp"
+      echo "=== [P4b:$t_name] Building Stage 5 tool ($t_out) ==="
+      (
+        cd "$SOURCE_ROOT"
+        if unset SIMPLE_BOOTSTRAP SIMPLE_BOOTSTRAP_STAGE3 SIMPLE_BOOTSTRAP_STAGE4 2>/dev/null; then :; fi
+        apply_windows_toolchain_env
+        apply_build_linker_env
+        export TMPDIR="$P4_DIR/$t_name/tmp"
+        export SIMPLE_LIB="$SOURCE_ROOT/src"
+        export SIMPLE_CACHE_SCOPE="stage5-tools"
+        export SIMPLE_FRONTEND_CACHE="1"
+        export SIMPLE_FRONTEND_CACHE_DIR="$P4_DIR/tools-cache/frontend"
+        export SIMPLE_HIR_CACHE="1"
+        export SIMPLE_HIR_CACHE_DIR="$P4_DIR/tools-cache/hir"
+        export SIMPLE_NATIVE_ARENA_DECLS="1"
+        export SIMPLE_NO_STUB_FALLBACK="1"
+        export SIMPLE_NO_DEPRECATED_WARNINGS="1"
+        export SIMPLE_PACKAGE_INDEX_COLD_INIT="1"
+        export LLVM_DISABLE_ABI_BREAKING_CHECKS_ENFORCING="1"
+        export SIMPLE_NATIVE_BUILD_TARGET="$STAGE3_RESOLVED_TARGET"
+        export SIMPLE_NATIVE_BUILD_THREADS="$THREADS"
+        export SIMPLE_NATIVE_BUILD_CACHE_DIR="$P4_DIR/tools-cache"
+        export SIMPLE_RUNTIME_PATH="$RUNTIME_PATH"
+        export SIMPLE_BINARY="$P3B_BIN"
+        if [ "$COMPILE_MODE" = "shard" ]; then
+          export SIMPLE_FILE_WORKERS="0"
+          export SIMPLE_HIR_SHARDING="1"
+          export SIMPLE_MIR_SHARDING="1"
+        else
+          export SIMPLE_FILE_WORKERS="1"
+          if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
+        fi
+        set -- \
+          --target "$STAGE3_RESOLVED_TARGET" \
+          --backend "$BACKEND" \
+          --runtime-bundle core-c-bootstrap \
+          --source "$STAGE3_POLICY_K1_ROOT" \
+          --source src/compositions/cuda_disabled
+        if [ -d "$SOURCE_ROOT/src/compositions/backends_host_only" ]; then
+          set -- "$@" --source src/compositions/backends_host_only
+        fi
+        set -- "$@" \
+          --source src/compiler \
+          --source src/app \
+          --source src/lib
+        if [ "${SIMPLE_STAGE4_INCLUDE_PLUGINS:-0}" = "1" ]; then
+          set -- "$@" --source src/plugins
+        fi
+        set -- "$@" --entry-closure
+        if [ -n "$BACKEND_PLUGIN" ]; then
+          set -- "$@" --backend-plugin "$BACKEND_PLUGIN"
+        fi
+        set -- "$@" \
+          --profile=prod --release --strip \
+          --threads "$THREADS" \
+          --cache-dir "$P4_DIR/tools-cache" \
+          --mode one-binary \
+          --entry "$t_entry" \
+          --runtime-path "$RUNTIME_PATH" \
+          --timeout 14400 \
+          -o "$t_out"
+        run_guarded_cmd "P4-$t_name" "$LOG_DIR/p4-${t_name}.log" "$P3B_BIN" native-build "$@"
+      ) || return $?
+      sign_stage_outputs "$P4_DIR/essentials" "$t_out" || return $?
+    done
+  fi
+
+  if [ "$P4_SLIM_ACCEPTANCE" = "1" ]; then
+    _p4b_rel_bytes=$(wc -c < "$p4_rel_bin" 2>/dev/null | tr -d ' \t\r\n')
+    _p4b_dbg_bin="$P4_DIR/bin/simple-debug${EXE_EXT}"
+    _p4b_dbg_bytes="0"
+    if [ -x "$_p4b_dbg_bin" ]; then
+      _p4b_dbg_bytes=$(wc -c < "$_p4b_dbg_bin" 2>/dev/null | tr -d ' \t\r\n')
+    fi
+    cat > "$P4_DIR/slim-core-size.sdn" <<EOF_SZ
+slim_core_size_v1:
+  composition: "$P4_COMPOSITION"
+  target: "$STAGE3_RESOLVED_TARGET"
+  backend: "$BACKEND"
+  phase4_release_bytes: ${_p4b_rel_bytes:-0}
+  phase4_debug_bytes: ${_p4b_dbg_bytes:-0}
+EOF_SZ
+    if [ -f "$SOURCE_ROOT/scripts/check/check-slim-core-acceptance.shs" ]; then
+      echo "=== [P4b:slim-acceptance] Running check-slim-core-acceptance.shs ==="
+      if [ -x "$_p4b_dbg_bin" ]; then
+        sh "$SOURCE_ROOT/scripts/check/check-slim-core-acceptance.shs" \
+          --compiler "$p4_rel_bin" --debug-compiler "$_p4b_dbg_bin" \
+          --root "$SOURCE_ROOT" --results-dir "$P4_DIR/slim-core-acceptance" || return $?
       else
-        export SIMPLE_FILE_WORKERS="1"
-        if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
+        sh "$SOURCE_ROOT/scripts/check/check-slim-core-acceptance.shs" \
+          --compiler "$p4_rel_bin" \
+          --root "$SOURCE_ROOT" --results-dir "$P4_DIR/slim-core-acceptance" || return $?
       fi
-      set -- \
-        --target "$STAGE3_RESOLVED_TARGET" \
-        --backend "$BACKEND" \
-        --runtime-bundle core-c-bootstrap \
-        --source "$STAGE3_POLICY_K1_ROOT" \
-        --source src/compositions/cuda_disabled
-      if [ -d "$SOURCE_ROOT/src/compositions/backends_host_only" ]; then
-        set -- "$@" --source src/compositions/backends_host_only
-      fi
-      set -- "$@" \
-        --source src/compiler \
-        --source src/app \
-        --source src/lib
-      if [ "${SIMPLE_STAGE4_INCLUDE_PLUGINS:-0}" = "1" ]; then
-        set -- "$@" --source src/plugins
-      fi
-      set -- "$@" --entry-closure
-      if [ -n "$BACKEND_PLUGIN" ]; then
-        set -- "$@" --backend-plugin "$BACKEND_PLUGIN"
-      fi
-      set -- "$@" \
-        --profile=prod --release --strip \
-        --threads "$THREADS" \
-        --cache-dir "$P4_DIR/tools-cache" \
-        --mode one-binary \
-        --entry "$t_entry" \
-        --runtime-path "$RUNTIME_PATH" \
-        --timeout 14400 \
-        -o "$t_out"
-      run_guarded_cmd "P4-$t_name" "$LOG_DIR/p4-${t_name}.log" "$P3B_BIN" native-build "$@"
-    ) || return $?
-    sign_stage_outputs "$P4_DIR/essentials" "$t_out" || return $?
-  done
+    fi
+  fi
   echo "=== [P4b] PASS ==="
 }
 
