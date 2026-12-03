@@ -5118,7 +5118,7 @@ class Engine2D with DrawIrRenderTarget:
         if val Some(sw) = src_software:
             if opacity_milli < 1000:
                 sw.scale_alpha_in_place(opacity_milli)
-            self.draw_image_blend(dst_x, dst_y, sw.w, sw.h, sw.buf)
+            self.draw_image_blend(dst_x, dst_y, sw.w, sw.h, sw.lend_framebuffer())
             return true
         false
 
@@ -5957,7 +5957,27 @@ class Engine2D with DrawIrRenderTarget:
                 return
         if self.selected_backend_name == "software":
             if val Some(software) = self.software_backend:
+                # todo 611: the seed JIT never frees a shut-down engine's
+                # framebuffer, so give it back here. This engine is the
+                # surface's only holder: every "software" engine builds its
+                # backend itself (create_requested_backend, the
+                # create_with_backend fallback, create_offscreen), no method
+                # returns the backend or its `buf`, and the readbacks hand
+                # out copies or the separate damage mirror. The one in-place
+                # reader, draw_software_offscreen_opacity_consume, lends the
+                # array through `lend_framebuffer`, after which the release
+                # is a no-op. On the JIT `backend` names this same object
+                # (measured), so the detach is seen through both fields. The
+                # "vulkan-poisoned-software" arm above does not release: its
+                # surface may be the caller's own restore buffer.
+                val released = software.release_private_framebuffer()
                 software.shutdown()
+                if released:
+                    # Both fields get the shut-down backend back, so that a
+                    # lane where the unwrap above is a detached copy leaves
+                    # no field naming the freed array.
+                    self.software_backend = Some(software)
+                    self.backend = software
                 return
         if val Some(vg) = self.virtio_gpu_backend:
             vg.shutdown()

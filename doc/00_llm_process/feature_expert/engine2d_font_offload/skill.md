@@ -212,6 +212,19 @@ O(n^2) `vulkan_font_partition_quads` + `vulkan_font_chain_ids` /
   `emu_draw_image_blend`, which allocates a region read and a result per run;
   both are released there. `cpu` takes the native blend and never reaches it.
 - IDE frames: render through `IdeGuiFrameEngine` (one retained engine per
-  window). `ide_render_gui_frame` is the one-shot oracle and still keeps one
-  framebuffer per frame on the seed JIT (todo 611). Spec:
+  window). `ide_render_gui_frame` is the one-shot oracle. Spec:
   `test/05_perf/gui/ide_retained_engine_frame_leak_spec.spl`.
+- One-shot engines: `Engine2D.shutdown` gives back a software/cpu
+  framebuffer the engine alone holds
+  (`SoftwareBackend.release_private_framebuffer`, todo 611). Rules: hand the
+  array itself out only through `lend_framebuffer` (it disables the release
+  for that surface); plain `SoftwareBackend.shutdown()` never frees, because
+  other holders store their own arrays into the public `buf`; the damage
+  mirror and Vulkan `host_buf` are not released. Ownership table:
+  `doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md`.
+  Spec: `test/05_perf/graphics_2d/engine2d_shutdown_framebuffer_release_spec.spl`
+  (run it with `SIMPLE_ARRAY_FREE_QUARANTINE=1` too).
+- Trap: a spec not written for the JIT can pin interpreter behaviour.
+  `engine_software_lane_contract_spec.spl` pins `software_backend` as a
+  detached copy; under `SIMPLE_JIT_SPEC_ENTRY=1` it is one object and that
+  example fails on release/1.0.0 as well.
