@@ -1303,3 +1303,11 @@ Tests: `struct_literal_inline_field_in_place.rs`,
   and `test/01_unit/compiler/backend/k1_jit_object_lend_factory_release_exec_spec.spl`.
   `OBJ_RELEASE_CONTROL=1` on the exec spec doubles the frees of `main`;
   `SIMPLE_MEM_HARDEN=1` then reports `double free of block`.
+- Overlap with the argument-temporary pass (`release_struct_arg_temps_v1`,
+  `free_returned_structs`): the two cannot free one value. That pass frees
+  only an unbound call-expression argument; the lend release frees only a
+  `Let`-bound local passed as a bare name. A binding of a
+  `fresh_struct_returns` call belongs to the returned-struct scan
+  (`call_link != ""`), and the lend scan stands down for it. The exec spec
+  runs the three shapes with both opt-ins on. The per-function slice state is
+  saved and restored around a nested `lower_function`, like the frames.

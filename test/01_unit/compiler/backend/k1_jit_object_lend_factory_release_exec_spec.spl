@@ -124,6 +124,52 @@ fn lend_exec_double_free_main(mir: MirModule) -> MirModule:
             out.functions[key] = function
     out
 
+# ---- overlap with the returned-struct passes (fc803dcbe3e, #13941 twin) -----
+# `free_returned_structs` also frees values passed to callees: a fresh struct
+# call-argument temporary after a copying callee. The driver never enables both
+# opt-ins (AOT LLVM vs. the Cranelift JIT lane), but the two analyses share the
+# frames and the direct call arm, so the three shapes where they could meet are
+# executed here with BOTH on: no value may be freed twice.
+
+fn overlap_source(n: i64) -> text:
+    "struct Sv:\n    a: i64\n    b: i64\n\nfn helper(x: i64) -> i64:\n    x + 1\n\nfn make_sv(v: i64) -> Sv:\n    Sv(a: v, b: 5)\n\nfn reader(s: Sv) -> i64:\n    helper(s.a) + s.b\n\nfn lend_named(i: i64) -> i64:\n    val named = Sv(a: i, b: 1)\n    reader(named)\n\nfn temp_copy(i: i64) -> i64:\n    reader(make_sv(i))\n\nfn factory_arg(i: i64) -> i64:\n    val built = make_sv(i)\n    reader(built)\n\nfn overlap(n: i64) -> i64:\n    var total = 0\n    var i = 0\n    while i < n:\n        total = total + lend_named(i) + temp_copy(i) + factory_arg(i)\n        i = i + 1\n    total\n\nfn main() -> i64:\n    val keep = Sv(a: 7, b: 9)\n    val total = overlap({n})\n    total + keep.a + keep.b\n"
+
+fn overlap_expected(n: i64) -> i64:
+    # per i: lend_named (i + 1) + 1, temp_copy (i + 1) + 5, factory_arg (i + 1) + 5; keep = 16
+    3 * (n * (n - 1) / 2) + 14 * n + 16
+
+fn overlap_lower(src: text, literal_objects: bool, returned_structs: bool) -> MirModule:
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_literal_object_locals = literal_objects
+    mir_lowering.free_returned_structs = returned_structs
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    val lowered = mir_lowering.lower_module(hir)
+    for lowering_error in mir_lowering.errors:
+        if lowering_error.fatal:
+            _LEND_EXEC_FATALS = _LEND_EXEC_FATALS + lowering_error.message + "; "
+    lowered
+
+fn overlap_frees_in(mir: MirModule, wanted: text) -> i64:
+    """Calls to rt_free in the named function; -1 when the function is missing."""
+    var count = -1
+    for function in mir.functions.values():
+        if function.name == wanted or function.name.ends_with(".{wanted}") or function.name.ends_with("__{wanted}"):
+            count = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    if lend_exec_is_rt_free(inst):
+                        count = count + 1
+    count
+
 fn lend_exec_verdict(result: CompileResult) -> text:
     match result:
         case Success(value): "success:{value ?? "<nil>"}"
@@ -170,3 +216,42 @@ describe "lent and factory-built object release on the Cranelift JIT lane":
             val verdict = lend_exec_verdict(k1_jit_lane_run_modules_v1([doubled]))
             print "CONTROL: survived with {verdict}"
             expect(verdict).to_equal("control must not survive")
+
+describe "no value is freed by both the lend release and the returned-struct passes":
+
+    it "a named local that is lent is freed once, by the lend release":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        val both = overlap_lower(overlap_source(20000), true, true)
+        val jit_only = overlap_lower(overlap_source(20000), true, false)
+        expect(_LEND_EXEC_FATALS).to_equal("")
+        expect(overlap_frees_in(both, "lend_named")).to_equal(1)
+        expect(overlap_frees_in(jit_only, "lend_named")).to_equal(1)
+        expect(lend_exec_verdict(k1_jit_lane_run_modules_v1([both]))).to_equal("success:{overlap_expected(20000)}")
+
+    it "a fresh temporary passed to a copying callee is freed once, by the argument-temporary pass":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        val both = overlap_lower(overlap_source(20000), true, true)
+        val jit_only = overlap_lower(overlap_source(20000), true, false)
+        val aot_only = overlap_lower(overlap_source(20000), false, true)
+        expect(_LEND_EXEC_FATALS).to_equal("")
+        # The lend release never touches an unbound temporary (kept on the
+        # JIT lane alone); the argument-temporary pass frees it exactly once.
+        expect(overlap_frees_in(jit_only, "temp_copy")).to_equal(0)
+        expect(overlap_frees_in(aot_only, "temp_copy")).to_equal(1)
+        expect(overlap_frees_in(both, "temp_copy")).to_equal(1)
+        expect(lend_exec_verdict(k1_jit_lane_run_modules_v1([jit_only]))).to_equal("success:{overlap_expected(20000)}")
+
+    it "a factory result passed as an argument is freed at most once":
+        expect(install_selected_k1_backend_table_v1()).to_equal(true)
+        val both = overlap_lower(overlap_source(20000), true, true)
+        val jit_only = overlap_lower(overlap_source(20000), true, false)
+        val aot_only = overlap_lower(overlap_source(20000), false, true)
+        expect(_LEND_EXEC_FATALS).to_equal("")
+        # JIT lane: the lend release frees the bound result. With the
+        # returned-struct pass on, that pass owns `val built = make_sv(..)`
+        # and keeps it (a bare argument is an escape there); the lend
+        # release stands down for a binding the other pass claims.
+        expect(overlap_frees_in(jit_only, "factory_arg")).to_equal(1)
+        expect(overlap_frees_in(aot_only, "factory_arg")).to_equal(0)
+        expect(overlap_frees_in(both, "factory_arg")).to_equal(0)
+        expect(lend_exec_verdict(k1_jit_lane_run_modules_v1([aot_only]))).to_equal("success:{overlap_expected(20000)}")
