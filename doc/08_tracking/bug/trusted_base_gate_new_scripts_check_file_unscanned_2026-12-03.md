@@ -1,7 +1,7 @@
 # Trusted-base gate never scans a NEW `scripts/check/*.shs` added by the PR itself
 
 Date: 2026-12-03. Lane: required check "Code Idiom & Structural Ratchet Gates".
-Status: fixed 2026-12-03 for `local-shs-host-constructs` (see "Fix"). Found on `release/1.0.0` @ `2f163dc0ed2`.
+Status: fixed 2026-12-03 for `local-shs-host-constructs` (#13911) and remaining local-tier tree checks (`local-no-global-git-config-write`, `local-stage2-build-input-app-dirs`). Found on `release/1.0.0` @ `2f163dc0ed2`.
 
 ## Symptom
 
@@ -82,13 +82,19 @@ scanned, and a candidate fix to a BASE-broken file is never seen either.
 - Bootstrap: the fix takes effect for PRs whose BASE already contains it. The
   PR landing it is checked by the old BASE launcher.
 
-## Still uncovered
+## Still uncovered (closed 2026-12-03)
 
+- `export_candidate_shs_data` in `run-trusted-base-gate.shs` now exports
+  `scripts/**.{shs,sh,spl}` and `config/**.shs` (stage-0 regular entries,
+  skipping sparse skip-worktree entries).
 - `local-no-global-git-config-write` (`check-no-global-git-config-write.shs`)
-  walks `scripts/` of the trusted tree the same way, so a new or fixed
-  `scripts/check` file is still read from BASE there. It can opt in to
-  `TRUSTED_GATE_CANDIDATE_DATA_ROOT` the same way. A grep over the scripts that
-  local-tier tree rows invoke directly, for `find`/`ls-files` walks of
-  `scripts/`, found no other row. It cannot see a row that reads one named
-  `scripts/check` file by path, or a walk inside a sourced helper.
-- Symlinked `.shs` entries are not exported to the data root.
+  now opts into `TRUSTED_GATE_CANDIDATE_DATA_ROOT` for `scripts/` while still
+  scanning `src/` from `ROOT` (fail-closed if `TRUSTED_GATE_CANDIDATE_DATA_ROOT/scripts`
+  is absent; `--root` overrides). `run-trusted-base-gate.shs --selftest`
+  covers 6 new fixtures (12 -> 18) including `.shs`/`.sh` violations under
+  `scripts/check/`, fixing a BASE-broken script, neutered-checker tamper
+  rejection, and candidate `src/` violations.
+- `local-stage2-build-input-app-dirs` (`stage2-build-input-app-dirs-check.shs`)
+  Channel 3 now reads `scripts/check/lib` from `TRUSTED_GATE_CANDIDATE_DATA_ROOT`
+  when set and no `--root` is given.
+- Symlinked script entries are still not exported to the data root.

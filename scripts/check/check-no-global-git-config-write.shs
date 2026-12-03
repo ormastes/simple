@@ -7,41 +7,52 @@
 #
 # Usage: sh scripts/check/check-no-global-git-config-write.shs [--root DIR] [--selftest]
 # Scope: src/ and scripts/ (*.spl *.shs *.sh), excluding vendor and this guard.
+#
+# TRUSTED_GATE_CANDIDATE_DATA_ROOT (set by run-trusted-base-gate.shs): when no
+# --root is given, scan scripts/ from that directory instead of this script's
+# own tree while keeping src/ from ROOT. It holds the candidate's scripts data;
+# the executed program still comes from the trusted BASE tree.
+#
 # Verdict (last stdout line): PASS — n file(s) scanned ... / FAIL — ... / ERROR — nothing was checked
 set -u
 export LC_ALL=C
 ROOT=.
+ROOT_GIVEN=0
 SELFTEST_ONLY=0
 SELF_NAME=check-no-global-git-config-write.shs
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --root) shift; [ $# -gt 0 ] || { echo "ERROR — nothing was checked (--root needs a value)"; exit 2; }; ROOT=$1 ;;
+        --root) shift; [ $# -gt 0 ] || { echo "ERROR — nothing was checked (--root needs a value)"; exit 2; }; ROOT=$1; ROOT_GIVEN=1 ;;
         --selftest) SELFTEST_ONLY=1 ;;
         *) echo "ERROR — nothing was checked (unknown argument $1)"; exit 2 ;;
     esac
     shift
 done
 
-# scan DIR: prints offending file:line:text lines to stdout, file count to FILES_N_FILE
+# scan DIR [SCRIPTS_ROOT]: prints offending file:line:text lines to stdout, file count to FILES_N_FILE
 scan() {
     _root=$1
+    _scripts_root=${2:-$_root}
     _list=$(mktemp) || return 2
-    for d in src scripts; do
-        [ -d "$_root/$d" ] && find "$_root/$d" -type f \( -name '*.spl' -o -name '*.shs' -o -name '*.sh' \) \
-            -not -path '*/vendor/*' -not -path '*/.git/*' -not -name "$SELF_NAME" 2>/dev/null
-    done > "$_list"
+    : > "$_list"
+    [ -d "$_root/src" ] && find "$_root/src" -type f \( -name '*.spl' -o -name '*.shs' -o -name '*.sh' \) \
+        -not -path '*/vendor/*' -not -path '*/.git/*' 2>/dev/null >> "$_list"
+    [ -d "$_scripts_root/scripts" ] && find "$_scripts_root/scripts" -type f \( -name '*.spl' -o -name '*.shs' -o -name '*.sh' \) \
+        -not -path '*/vendor/*' -not -path '*/.git/*' -not -name "$SELF_NAME" 2>/dev/null >> "$_list"
     wc -l < "$_list" | tr -d ' ' > "$_list.n"
-    xargs awk '
-            /^[ \t]*#/ { next }
-            {
-                l = $0
-                if (l ~ /gitconfig-global-optin/) next
-                w = (l ~ /(^|[^A-Za-z_-])config([^A-Za-z_-].*)?[ "\x27](--global|--system)([^A-Za-z-]|$)/) || (l ~ /=[ ]*--(global|system)([^A-Za-z-]|$)/)
-                if (!w) next
-                if (l ~ /--get|--list|--show-origin|[ "]-l[ "]/) next
-                printf "%s:%d:%s\n", FILENAME, FNR, l
-            }' < "$_list"
+    if [ -s "$_list" ]; then
+        xargs awk '
+                /^[ \t]*#/ { next }
+                {
+                    l = $0
+                    if (l ~ /gitconfig-global-optin/) next
+                    w = (l ~ /(^|[^A-Za-z_-])config([^A-Za-z_-].*)?[ "\x27](--global|--system)([^A-Za-z-]|$)/) || (l ~ /=[ ]*--(global|system)([^A-Za-z-]|$)/)
+                    if (!w) next
+                    if (l ~ /--get|--list|--show-origin|[ "]-l[ "]/) next
+                    printf "%s:%d:%s\n", FILENAME, FNR, l
+                }' < "$_list"
+    fi
     cat "$_list.n" > "${FILES_N_FILE:-/dev/null}"
     rm -f "$_list" "$_list.n"
 }
@@ -49,7 +60,7 @@ scan() {
 run_scan() {
     FILES_N_FILE=$(mktemp)
     export FILES_N_FILE
-    _out=$(scan "$1")
+    _out=$(scan "$1" "${2:-}")
     _n=$(cat "$FILES_N_FILE"); rm -f "$FILES_N_FILE"
     SCANNED=${_n:-0}
     OFFENDERS=$_out
@@ -57,26 +68,45 @@ run_scan() {
 
 if [ "$SELFTEST_ONLY" = 1 ] || true; then
     T=$(mktemp -d) || { echo "ERROR — nothing was checked (no temp dir)"; exit 2; }
-    mkdir -p "$T/clean/scripts" "$T/dirty/src" "$T/dirty/scripts" "$T/empty" "$T/optin/scripts" "$T/vendor/src/vendor/x"
+    mkdir -p "$T/clean/scripts" "$T/dirty/src" "$T/dirty/scripts" "$T/empty" "$T/optin/scripts" "$T/vendor/src/vendor/x" \
+        "$T/split_base/src" "$T/split_base/scripts/check" "$T/split_cand/scripts/check" \
+        "$T/split_base2/src" "$T/split_base2/scripts/check" "$T/split_cand2/scripts/check"
     printf '#!/bin/sh\ngit config --global --get user.name\ngit config --list --system\n# git config --global a b\ngit config --local a b\n' > "$T/clean/scripts/a.shs"
     printf 'git config --global user.name x\n' > "$T/dirty/scripts/w.shs"
     printf 'val r = process_run("git", ["config", "--global", "--add", "safe.directory", p])\n' > "$T/dirty/src/w.spl"
     printf '_scope=--system\n' > "$T/dirty/scripts/v.sh"
     printf '_scope=--global   # gitconfig-global-optin: explicit flag\n' > "$T/optin/scripts/o.shs"
     printf 'git config --global x y\n' > "$T/vendor/src/vendor/x/v.shs"
+    printf 'fn ok() -> i64:\n    0\n' > "$T/split_base/src/ok.spl"
+    printf '#!/bin/sh\necho ok\n' > "$T/split_base/scripts/check/w.shs"
+    printf 'git config --global user.name x\n' > "$T/split_cand/scripts/check/w.shs"
+    printf 'val r = process_run("git", ["config", "--global", "user.name", "x"])\n' > "$T/split_base2/src/bad.spl"
+    printf '#!/bin/sh\necho ok\n' > "$T/split_base2/scripts/check/ok.shs"
+    printf '#!/bin/sh\necho ok\n' > "$T/split_cand2/scripts/check/ok.shs"
     ok=1
     run_scan "$T/clean";  [ "$SCANNED" -eq 1 ] && [ -z "$OFFENDERS" ] || { echo "selftest: clean fixture must pass ($SCANNED/$OFFENDERS)"; ok=0; }
     run_scan "$T/dirty";  [ "$SCANNED" -eq 3 ] && [ "$(printf '%s\n' "$OFFENDERS" | wc -l | tr -d ' ')" -eq 3 ] || { echo "selftest: dirty fixture must flag 3 ($SCANNED/$OFFENDERS)"; ok=0; }
     run_scan "$T/optin";  [ "$SCANNED" -eq 1 ] && [ -z "$OFFENDERS" ] || { echo "selftest: opt-in marker must pass"; ok=0; }
     run_scan "$T/vendor"; [ -z "$OFFENDERS" ] || { echo "selftest: vendor must be excluded"; ok=0; }
     run_scan "$T/empty";  [ "$SCANNED" -eq 0 ] || { echo "selftest: empty root must scan 0"; ok=0; }
+    run_scan "$T/split_base" "$T/split_cand";   [ "$SCANNED" -eq 2 ] && [ "$(printf '%s\n' "$OFFENDERS" | wc -l | tr -d ' ')" -eq 1 ] || { echo "selftest: split candidate scripts must be scanned ($SCANNED/$OFFENDERS)"; ok=0; }
+    run_scan "$T/split_base2" "$T/split_cand2"; [ "$SCANNED" -eq 2 ] && [ "$(printf '%s\n' "$OFFENDERS" | wc -l | tr -d ' ')" -eq 1 ] || { echo "selftest: split base src must still be scanned ($SCANNED/$OFFENDERS)"; ok=0; }
     rm -rf "$T"
     [ "$ok" = 1 ] || { echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
-    [ "$SELFTEST_ONLY" = 1 ] && { echo "PASS — 5 selftest fixture(s) passed"; exit 0; }
+    [ "$SELFTEST_ONLY" = 1 ] && { echo "PASS — 7 selftest fixture(s) passed"; exit 0; }
 fi
 
-run_scan "$ROOT"
-if [ "$SCANNED" -eq 0 ]; then echo "ERROR — nothing was checked (0 files under $ROOT/src or $ROOT/scripts)"; exit 2; fi
+SCRIPTS_ROOT=$ROOT
+if [ "$ROOT_GIVEN" -eq 0 ] && [ -n "${TRUSTED_GATE_CANDIDATE_DATA_ROOT:-}" ]; then
+    if [ ! -d "$TRUSTED_GATE_CANDIDATE_DATA_ROOT/scripts" ]; then
+        echo "ERROR — nothing was checked (missing scripts/ under TRUSTED_GATE_CANDIDATE_DATA_ROOT=$TRUSTED_GATE_CANDIDATE_DATA_ROOT)"
+        exit 2
+    fi
+    SCRIPTS_ROOT=$TRUSTED_GATE_CANDIDATE_DATA_ROOT
+fi
+
+run_scan "$ROOT" "$SCRIPTS_ROOT"
+if [ "$SCANNED" -eq 0 ]; then echo "ERROR — nothing was checked (0 files under $ROOT/src or $SCRIPTS_ROOT/scripts)"; exit 2; fi
 if [ -n "$OFFENDERS" ]; then
     printf '%s\n' "$OFFENDERS"
     echo "FAIL — $SCANNED file(s) scanned, $(printf '%s\n' "$OFFENDERS" | wc -l | tr -d ' ') global/system git config write(s)"
