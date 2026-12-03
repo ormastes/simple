@@ -12,6 +12,7 @@ use compiler.common.attributes.{FunctionAttr}
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
 use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.transient_owner_sffi.{promote_and_release_transient_owner_roots}
 use compiler.mir.native_trait_metadata.{NativeTraitLayout, NativeTraitMethodSlot, NativeTraitImplementation}
 use compiler.types.type_layout.{layoutattr_default_}
 use std.io_runtime.{env_get_opt}
@@ -253,9 +254,28 @@ fn mir_provider_callable_identity_for_mode(owner: text, source_name: text, no_ma
 # modules defining one leaf would silently produce duplicate (or, in an
 # archive, first-wins) C symbols, so the second definition fails closed.
 var _mir_no_mangle_leaf_owners: Dict<text, text> = {}
+var _mir_no_mangle_leaf_owners_dirty: bool = false
 
 pub fn mir_no_mangle_leaf_claims_reset():
     _mir_no_mangle_leaf_owners = {}
+    # Mark dirty so a reset inside an active transient scope still promotes
+    # the freshly allocated Dict handle before scope end.
+    _mir_no_mangle_leaf_owners_dirty = true
+
+pub fn mir_no_mangle_leaf_owners_discard_if_dirty_v1():
+    # Called only after a doomed transient scope has ended so the replacement
+    # Dict is allocated outside the ended scope and no freed entries remain.
+    if _mir_no_mangle_leaf_owners_dirty:
+        _mir_no_mangle_leaf_owners = {}
+        _mir_no_mangle_leaf_owners_dirty = false
+
+pub fn mir_no_mangle_leaf_owners_promote_v1() -> bool:
+    if not _mir_no_mangle_leaf_owners_dirty:
+        return true
+    val ok = promote_and_release_transient_owner_roots([_mir_no_mangle_leaf_owners])
+    if ok:
+        _mir_no_mangle_leaf_owners_dirty = false
+    ok
 
 fn mir_no_mangle_claim_leaf(leaf: text, owner: text) -> text:
     val module_name = _hir_symbol_owner_module(owner)
@@ -265,6 +285,7 @@ fn mir_no_mangle_claim_leaf(leaf: text, owner: text) -> text:
             return "--no-mangle symbol collision: '{leaf}' is defined by both {prior} and {module_name}; rename one definition or build without --no-mangle"
         return ""
     _mir_no_mangle_leaf_owners[leaf] = module_name
+    _mir_no_mangle_leaf_owners_dirty = true
     ""
 
 fn mir_provider_default_is_error(expr: HirExpr) -> bool:
