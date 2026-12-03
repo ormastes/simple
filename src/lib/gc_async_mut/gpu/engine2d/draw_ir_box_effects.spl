@@ -1131,11 +1131,12 @@ fn _e2d_build_corner_arc_pts(rx_i: i32, ry_i: i32) -> [f64]:
 # where `pts` starts at `(0, ry)` and ends at `(rx, 0)`. Fast-rejects interior
 # and exterior pixels outside the arc band so only perimeter pixels integrate.
 fn _e2d_mono_arc_cov_tl(lx: i32, ly: i32, ox: i32, oy: i32, pts: [f64]) -> i32:
-    _e2d_mono_arc_cov_tl_q(lx, ly, ox, oy, pts, 0.5)
+    _e2d_mono_arc_cov_tl_q(lx, ly, ox, oy, pts, false)
 
-# The same, with `bias` added before the area is cut to 1/256: 0.5 rounds,
-# 0.0 truncates (Skia's analytic coverage truncates to an alpha level).
-fn _e2d_mono_arc_cov_tl_q(lx: i32, ly: i32, ox: i32, oy: i32, pts: [f64], bias: f64) -> i32:
+# The same; `drop_sliver` maps an area below one 1/256 level to 0 instead of
+# rounding it up (Skia's analytic alpha truncates, so such a sliver is never
+# inked).
+fn _e2d_mono_arc_cov_tl_q(lx: i32, ly: i32, ox: i32, oy: i32, pts: [f64], drop_sliver: bool) -> i32:
     val npts = pts.len()
     if npts < 4:
         return if lx >= ox and ly >= oy: 256 else: 0
@@ -1211,7 +1212,9 @@ fn _e2d_mono_arc_cov_tl_q(lx: i32, ly: i32, ox: i32, oy: i32, pts: [f64], bias: 
                     val yc = if ya > uy1: uy1 elif ya < cy0: cy0 else: ya
                     area = area + (uy1 - yc) * (sx1 - sx0)
             idx = idx + 2
-    var cov = (area * 256.0 + bias) as i32
+    if drop_sliver and area * 256.0 < 1.0:
+        return 0
+    var cov = (area * 256.0 + 0.5) as i32
     if cov < 0:
         cov = 0
     elif cov > 256:
@@ -1835,9 +1838,10 @@ fn _e2d_fill_arc_pow2(r: i32) -> i32:
 # the disc marker and the border ring), not a distance ramp. Skia's analytic
 # edge rounds every segment end's y to a quarter device px (half up) before it
 # integrates, so the flat end of a pill cap starts lighter than the exact arc
-# (Chrome 159 r 12 top row: 15 where the unsnapped polyline gives 36). The
-# area is truncated to 1/256, as Skia truncates its alpha: Chrome leaves the
-# sub-level sliver of an r 6 corner white (border_per_corner_radius raster).
+# (Chrome 159 r 12 top row: 15 where the unsnapped polyline gives 36). An
+# area under one 1/256 level is dropped: Chrome leaves that sliver of an r 6
+# corner white (border_per_corner_radius raster). Full truncation fits 1x
+# equally but costs css-layout 2 px at 4x, so other cells still round.
 # @allow(primitive_api): device-px corner radius and 0..256 coverage cells for the filled rrect corners
 pub fn engine2d_rrect_fill_corner_table(r: i32) -> [i32]:
     var table: [i32] = [0; r * r]
@@ -1854,7 +1858,7 @@ pub fn engine2d_rrect_fill_corner_table(r: i32) -> [i32]:
     while py < r:
         var px = 0
         while px < r:
-            table[py * r + px] = _e2d_mono_arc_cov_tl_q(px, py, 0, 0, pts, 0.0)
+            table[py * r + px] = _e2d_mono_arc_cov_tl_q(px, py, 0, 0, pts, true)
             px = px + 1
         py = py + 1
     table
