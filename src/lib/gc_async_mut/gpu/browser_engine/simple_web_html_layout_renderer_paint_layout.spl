@@ -4,6 +4,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_f
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{authored_height_frac_milli, layout_root_font_px, draw_ir_viewport_cull}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{input_button_label_text, input_button_label_exact_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_types.{Rules}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_primitives.{border_color_at_coverage}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
     HNode, web_argb, attr_value, build_child_index, html_generated_start, html_tree_order, parse_color, parse_color_any, parse_html, parse_int, decl_get, svg_number_milli, svg_view_box_milli,
     simple_web_backdrop_admission, _wsc_on, _wsc_now_us, _wlay_add,
@@ -577,6 +578,15 @@ fn _html_draw_ir_underline_commands(
                 val icepts = browser_face_skip_ink_intercepts_milli(st.font_family, st.bold, st.font_style_italic, run.text_value, (font_milli * k) as i64, band_top, band_top + dev_t_milli)
                 cuts = _html_draw_ir_skip_ink_cuts(icepts, text_codepoints(run.text_value), origin, dilation, (st.letter_spacing_milli * k) as i64, (st.word_spacing_milli * k) as i64)
             val rule_l = run.x * k
+            # Exact run box (milli px) of a one-line, edge-space-free node at
+            # 1x: its pen origin plus the resolved exact width.
+            val exact_ends = k == 1 and runs.len() == 1 and st.resolved_font_width_milli > 0 and node.text_data == node.text_trimmed
+            val l_milli: i64 = (run.x as i64) * 1000 + _html_draw_ir_prop_i64(run.computed_style, "pen-origin-milli")
+            val r_milli: i64 = l_milli + st.resolved_font_width_milli
+            val l_px = if l_milli >= 0: (l_milli / 1000) as i32 else: ((l_milli - 999) / 1000) as i32
+            val l_frac = (l_milli - (l_px as i64) * 1000) as i32
+            val r_frac = (r_milli % 1000) as i32
+            val r_px = (r_milli / 1000) as i32
             for span in _html_draw_ir_skip_ink_spans(rule_l, rule_l + run.width * k, cuts):  # cpu-lane-loop-ok: one rule per unclipped span of this line; bound is its glyph count + 1
                 val sl = span[0]
                 val sw = span[1] - span[0]
@@ -586,6 +596,19 @@ fn _html_draw_ir_underline_commands(
                     draw_ir_rect_clipped(run.component_id + "::underline", sl, run.y + css_top, sw, thickness, color, run.clip_rect)
                 if span[0] != rule_l or span[1] != rule_l + run.width * k:
                     rule.component_id = run.component_id + "::underline{sl}"
+                if k == 1 and exact_ends and l_px >= run.x - 1 and l_px <= run.x + 1 and r_px >= run.x + run.width - 2 and r_px <= run.x + run.width + 1:
+                    # Chrome paints the rule over the exact run box: the pixel
+                    # the box only partly covers takes that coverage as alpha.
+                    val a0 = if sl == rule_l and l_frac > 0: 255 - (l_frac * 255 + 500) / 1000 else: 255
+                    val a1 = if sl + sw == rule_l + run.width and r_frac > 0: (r_frac * 255 + 500) / 1000 else: 0
+                    val x_from = if sl != rule_l: sl else: (if a0 < 255: l_px + 1 else: l_px)
+                    val x_to = if sl + sw == rule_l + run.width: r_px else: sl + sw
+                    if x_to > x_from or a0 < 255 or a1 > 0:
+                        rule = draw_ir_rect_clipped(run.component_id + "::underline", x_from, run.y + css_top, if x_to > x_from: x_to - x_from else: 0, thickness, color, run.clip_rect)
+                        if a0 < 255:
+                            out.push(draw_ir_rect_clipped(run.component_id + "::uedge_l", l_px, run.y + css_top, 1, thickness, border_color_at_coverage(color, a0), run.clip_rect))
+                        if a1 > 0:
+                            out.push(draw_ir_rect_clipped(run.component_id + "::uedge_r", r_px, run.y + css_top, 1, thickness, border_color_at_coverage(color, a1), run.clip_rect))
                 if k > 1:
                     var props: [DrawIrStyleProp] = [
                         draw_ir_style_prop("device-rect", "{sl - rule_l},{dev_top - k * css_top},{sw},{dev_thickness}")

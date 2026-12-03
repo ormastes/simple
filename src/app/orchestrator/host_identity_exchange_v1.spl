@@ -1,6 +1,6 @@
 # Public-only identity exchange over the installed authenticated SSH gateway.
 # Transport/profile/allowlist admission belongs to the gateway and parent CLI.
-use app.orchestrator.validation.OrchestratorValidationReplyV1
+use app.orchestrator.owned_reply_v1.{OrchestratorOwnedReplyV1, orchestrator_owned_host_identity_reply_v1}
 use app.orchestrator.host_identity_public_v1.{HostPublicKeyV1, host_identity_public_parse_v1}
 use app.orchestrator.host_identity_command_v1.{host_identity_command_v1, host_identity_public_file_v1,
     host_identity_pin_received_v1, host_identity_reply_v1, host_identity_failure_v1,
@@ -112,23 +112,23 @@ fn identity_exchange_server_fields_v1(action: text, controller: text, uid: text,
 # configuration. No peer wire field selects these filesystem authorities.
 pub fn host_identity_gateway_v1(action: text, controller_id: text, request_uid: text,
         server_name: text, store_root: text, server_public_key_path: text,
-        source: text) -> OrchestratorValidationReplyV1:
+        source: text) -> OrchestratorOwnedReplyV1:
     if action != "identity-register" and action != "identity-server":
-        return host_identity_failure_v1("host-identity-exchange-action", 2)
+        return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("host-identity-exchange-action", 2))
     if not identity_exchange_correlation_v1(controller_id, request_uid, server_name):
-        return host_identity_failure_v1("host-identity-exchange-correlation", 2)
+        return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("host-identity-exchange-correlation", 2))
     if action == "identity-server" and source != "":
-        return host_identity_failure_v1("host-identity-exchange-unused-source", 2)
+        return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("host-identity-exchange-unused-source", 2))
     var client: Option<HostPublicKeyV1> = None
     if action == "identity-register":
         client = match host_identity_public_parse_v1(source):
-            case Err(reason): return host_identity_failure_v1(reason, 2)
+            case Err(reason): return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1(reason, 2))
             case Ok(value): Some(value)
     val server_key = match host_identity_public_file_v1(server_public_key_path):
-        case Err(reason): return host_identity_failure_v1(reason, 1)
+        case Err(reason): return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1(reason, 1))
         case Ok(value): value
     var fields = identity_exchange_server_fields_v1(action, controller_id, request_uid, server_name, server_key)
-    if action == "identity-server": return host_identity_reply_v1(fields, 0)
+    if action == "identity-server": return orchestrator_owned_host_identity_reply_v1(host_identity_reply_v1(fields, 0))
     val uploaded = client.unwrap()
     # Stable pending content excludes request IDs so retransmission by the same
     # public key is exactly idempotent; correlation lives in each response.
@@ -142,48 +142,48 @@ pub fn host_identity_gateway_v1(action: text, controller_id: text, request_uid: 
     val leaf = sha256_text("pending-registration:" + server_name + ":" + uploaded.fingerprint) + ".hosts"
     val opened = host_identity_store_open_v1(store_root)
     if not opened.ready or opened.owner.is_none() or opened.cleanup_pending or opened.error != "":
-        return host_identity_open_failure_v1(opened)
+        return orchestrator_owned_host_identity_reply_v1(host_identity_open_failure_v1(opened))
     val published = host_identity_store_publish_v1(opened.owner.unwrap(), leaf, pending_source.bytes())
     var owner = published.owner
     if published.cleanup_pending or published.error != "":
-        return host_identity_store_error_v1("host-identity-pending-publication-uncertain", owner)
+        return orchestrator_owned_host_identity_reply_v1(host_identity_store_error_v1("host-identity-pending-publication-uncertain", owner))
     if published.publication == HostIdentityStorePublicationV1.Existing:
         val actual = host_identity_store_read_v1(owner, leaf, 16384)
         owner = actual.owner
         if actual.cleanup_pending or actual.error != "" or actual.absent or actual.bytes.is_none():
-            return host_identity_store_error_v1("host-identity-pending-read", owner)
+            return orchestrator_owned_host_identity_reply_v1(host_identity_store_error_v1("host-identity-pending-read", owner))
         val actual_text = match host_identity_store_text_v1(actual.bytes.unwrap()):
             case Ok(t): t
-            case Err(reason): return host_identity_store_error_v1(reason, owner)
+            case Err(reason): return orchestrator_owned_host_identity_reply_v1(host_identity_store_error_v1(reason, owner))
         if actual_text != pending_source:
-            return host_identity_store_error_v1("host-identity-pending-conflict", owner)
+            return orchestrator_owned_host_identity_reply_v1(host_identity_store_error_v1("host-identity-pending-conflict", owner))
     elif published.publication != HostIdentityStorePublicationV1.Published or not published.file_synced:
-        return host_identity_store_error_v1("host-identity-pending-publication-uncertain", owner)
+        return orchestrator_owned_host_identity_reply_v1(host_identity_store_error_v1("host-identity-pending-publication-uncertain", owner))
     fields["clientPublicKey"] = SdnValue.String(uploaded.public_key)
     fields["clientFingerprint"] = SdnValue.String(uploaded.fingerprint)
     fields["fileSynced"] = SdnValue.Bool(published.file_synced)
     fields["namespaceSynced"] = SdnValue.Bool(published.namespace_synced)
-    host_identity_finish_v1(fields, 0, owner)
+    orchestrator_owned_host_identity_reply_v1(host_identity_finish_v1(fields, 0, owner))
 
-fn identity_exchange_rejected_reply_v1(reply: OrchestratorValidationReplyV1,
-        code: text) -> OrchestratorValidationReplyV1:
+fn identity_exchange_rejected_reply_v1(reply: OrchestratorOwnedReplyV1,
+        code: text) -> OrchestratorOwnedReplyV1:
     var rejected = reply
     rejected.exit_code = 1
     rejected.output = host_identity_failure_v1(code, 1).output
     rejected
 
-fn identity_exchange_has_cleanup_v1(reply: OrchestratorValidationReplyV1) -> bool:
+fn identity_exchange_has_cleanup_v1(reply: OrchestratorOwnedReplyV1) -> bool:
     (reply.journal_cleanup.is_some() or reply.cleanup_state.is_some() or reply.host_journal_cleanup.is_some() or
         reply.host_cleanup_state.is_some() or reply.transport_cleanup.is_some() or reply.transport_store_cleanup.is_some() or reply.transport_exit_unconfirmed or reply.host_identity_cleanup.is_some())
 
 # The callback owns actual SSH transport, frame hashing and installed profile
 # selection. Nonzero replies return unchanged, preserving cleanup capabilities.
 pub fn host_identity_exchange_send_v1(public_source: text, controller: text, uid: text,
-        server: text, call: fn(text) -> OrchestratorValidationReplyV1) -> OrchestratorValidationReplyV1:
+        server: text, call: fn(text) -> OrchestratorOwnedReplyV1) -> OrchestratorOwnedReplyV1:
     if not identity_exchange_correlation_v1(controller, uid, server):
-        return host_identity_failure_v1("host-identity-exchange-correlation", 2)
+        return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("host-identity-exchange-correlation", 2))
     val client = match host_identity_public_parse_v1(public_source):
-        case Err(reason): return host_identity_failure_v1(reason, 2)
+        case Err(reason): return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1(reason, 2))
         case Ok(value): value
     val reply = call(client.public_key)
     if reply.exit_code != 0: return reply
@@ -220,33 +220,33 @@ fn identity_exchange_exact_v1(options: Dict<text, text>, names: [text]) -> bool:
     true
 
 pub fn host_identity_exchange_client_v1(args: [text],
-        call: fn(text) -> OrchestratorValidationReplyV1) -> OrchestratorValidationReplyV1:
+        call: fn(text) -> OrchestratorOwnedReplyV1) -> OrchestratorOwnedReplyV1:
     val options = match identity_exchange_options_v1(args):
-        case Err(reason): return host_identity_failure_v1(reason, 2)
+        case Err(reason): return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1(reason, 2))
         case Ok(value): value
     val send = args[0] == "key-sendserver"
-    if not send and args[0] != "key-takeserver": return host_identity_failure_v1("host-identity-exchange-action", 2)
+    if not send and args[0] != "key-takeserver": return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("host-identity-exchange-action", 2))
     if send:
         if (not identity_exchange_exact_v1(options, ["--store-root", "--auth-ref", "--server", "--controller-id", "--request-uid"]) and
                 not identity_exchange_exact_v1(options, ["--public-key-file", "--server", "--controller-id", "--request-uid"])):
-            return host_identity_failure_v1("host-identity-exchange-send-usage", 2)
+            return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("host-identity-exchange-send-usage", 2))
     elif not identity_exchange_exact_v1(options,
             ["--store-root", "--trust-ref", "--server", "--controller-id", "--request-uid", "--expected-fingerprint"]):
-        return host_identity_failure_v1("host-identity-exchange-take-usage", 2)
+        return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("host-identity-exchange-take-usage", 2))
     val controller = options["--controller-id"]
     val uid = options["--request-uid"]
     val server = options["--server"]
     if not identity_exchange_correlation_v1(controller, uid, server):
-        return host_identity_failure_v1("host-identity-exchange-correlation", 2)
+        return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("host-identity-exchange-correlation", 2))
     if send:
         var source = ""
         if options.contains_key("--public-key-file"):
             val public_key = match host_identity_public_file_v1(options["--public-key-file"]):
-                case Err(reason): return host_identity_failure_v1(reason, 1)
+                case Err(reason): return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1(reason, 1))
                 case Ok(value): value
             source = public_key.public_key
         else:
-            val loaded = host_identity_command_v1(["key-public", "--store-root", options["--store-root"], "--auth-ref", options["--auth-ref"]])
+            val loaded = orchestrator_owned_host_identity_reply_v1(host_identity_command_v1(["key-public", "--store-root", options["--store-root"], "--auth-ref", options["--auth-ref"]]))
             if loaded.exit_code != 0: return loaded
             if identity_exchange_has_cleanup_v1(loaded): return identity_exchange_rejected_reply_v1(loaded, "host-identity-exchange-cleanup-pending")
             val fields = match identity_exchange_fields_v1(loaded.output):
@@ -258,7 +258,7 @@ pub fn host_identity_exchange_client_v1(args: [text],
         return host_identity_exchange_send_v1(source, controller, uid, server, call)
     match server_record_validate_v1(ServerRecordV1(name: server, transport: "ssh", host: "localhost", port: 22,
             container_host: "", auth_ref: "secret://exchange-validation", tls_ref: options["--trust-ref"], remote_executable: "/bin/true")):
-        case Err(_): return host_identity_failure_v1("host-identity-trust-reference", 2)
+        case Err(_): return orchestrator_owned_host_identity_reply_v1(host_identity_failure_v1("host-identity-trust-reference", 2))
         case Ok(_): ()
     val reply = call("")
     if reply.exit_code != 0: return reply
@@ -266,8 +266,8 @@ pub fn host_identity_exchange_client_v1(args: [text],
     val server_public = match host_identity_exchange_response_v1("identity-server", controller, uid, server, reply.output):
         case Err(reason): return identity_exchange_rejected_reply_v1(reply, reason)
         case Ok(value): value
-    host_identity_pin_received_v1(options["--store-root"], options["--trust-ref"], server,
-        server_public, options["--expected-fingerprint"])
+    orchestrator_owned_host_identity_reply_v1(host_identity_pin_received_v1(options["--store-root"], options["--trust-ref"], server,
+        server_public, options["--expected-fingerprint"]))
 
 export host_identity_gateway_v1, host_identity_exchange_response_v1
 export host_identity_exchange_client_v1, host_identity_exchange_send_v1
