@@ -102,6 +102,9 @@ is_protected_bootstrap_path() {
     scripts/bootstrap/build-phase3-phase4.bat|\
     scripts/bootstrap/stage3-native-host-link-policy.shs|\
     scripts/bootstrap/stage3-native-host-link-policy.sdn|\
+    scripts/bootstrap/phase3.shs|\
+    scripts/bootstrap/phase4.shs|\
+    scripts/bootstrap/phase5.shs|\
     config/check/bootstrap_protected_scripts.sdn|\
     config/check/bootstrap_protected_scripts.xxh3_*.csm|\
     scripts/check/check-protected-bootstrap-user-permission.shs)
@@ -232,6 +235,9 @@ run_selftest() {
   printf 'readme v1\n' > "$_st/repo/README.md"
   printf '#!/bin/sh\necho v1\n' > "$_st/repo/scripts/bootstrap/build-phase3-phase4.shs"
   printf '#!/bin/sh\necho wrapper v1\n' > "$_st/repo/scripts/bootstrap/build-phase3-phase4.sh"
+  printf '#!/bin/sh\necho p3 v1\n' > "$_st/repo/scripts/bootstrap/phase3.shs"
+  printf '#!/bin/sh\necho p4 v1\n' > "$_st/repo/scripts/bootstrap/phase4.shs"
+  printf '#!/bin/sh\necho p5 v1\n' > "$_st/repo/scripts/bootstrap/phase5.shs"
   printf '# manifest v1\n' > "$_st/repo/config/check/bootstrap_protected_scripts.sdn"
   git -C "$_st/repo" add -A
   git -C "$_st/repo" commit -q -m "base"
@@ -327,12 +333,36 @@ run_selftest() {
     _st_fails=$((_st_fails + 1))
   fi
 
+  # (h) phase3.shs, phase4.shs, and phase5.shs require permission and pass with label
+  for _p_name in phase3 phase4 phase5; do
+    git -C "$_st/repo" checkout -q -b "edit-${_p_name}" "$_base"
+    printf 'echo v2\n' >> "$_st/repo/scripts/bootstrap/${_p_name}.shs"
+    git -C "$_st/repo" commit -q -am "edit ${_p_name}"
+    _h_p=$(git -C "$_st/repo" rev-parse HEAD)
+
+    _out=$(env -u PR_LABELS -u ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT GITHUB_EVENT_NAME=pull_request \
+      sh "$SELF_SCRIPT" --root "$_st/repo" --base "$_base" --head "$_h_p" --require-permission 2>&1)
+    _rc=$?
+    if [ "$_rc" -ne 1 ] || ! printf '%s\n' "$_out" | grep -Fq "PROTECTED-BOOTSTRAP-E-USER-PERMISSION-REQUIRED"; then
+      echo "selftest FAIL (h-${_p_name}-denied): expected rc=1 + error code, got rc=$_rc: $_out"
+      _st_fails=$((_st_fails + 1))
+    fi
+
+    _out=$(env -u ALLOW_PROTECTED_BOOTSTRAP_SCRIPT_EDIT PR_LABELS="allow-protected-bootstrap-change" GITHUB_EVENT_NAME=pull_request \
+      sh "$SELF_SCRIPT" --root "$_st/repo" --base "$_base" --head "$_h_p" --require-permission 2>&1)
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then
+      echo "selftest FAIL (h-${_p_name}-allowed): expected rc=0, got rc=$_rc: $_out"
+      _st_fails=$((_st_fails + 1))
+    fi
+  done
+
   rm -rf "$_st"
   if [ "$_st_fails" -gt 0 ]; then
-    echo "FAIL — check-protected-bootstrap-user-permission selftest failed ($_st_fails/8 fixtures failed)"
+    echo "FAIL — check-protected-bootstrap-user-permission selftest failed ($_st_fails/14 fixtures failed)"
     return 1
   fi
-  echo "PASS — check-protected-bootstrap-user-permission selftest verified (8/8 fixtures)"
+  echo "PASS — check-protected-bootstrap-user-permission selftest verified (14/14 fixtures)"
   return 0
 }
 

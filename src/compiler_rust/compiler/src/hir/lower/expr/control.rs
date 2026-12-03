@@ -1442,6 +1442,7 @@ impl Lowerer {
                 // FIELD half is not, and returning a bare `Bool(true)` here discarded
                 // `payload` outright. See `class_pattern_condition`.
                 let is_class_pattern = !subject_enum_owns_variant
+                    && !self.is_enum_variant_for_pattern(pattern_enum, variant, subject_ty)
                     && self.module.types.lookup(variant.as_str()).map_or(false, |tid| {
                         matches!(self.module.types.get(tid), Some(HirType::Struct { .. }))
                     });
@@ -1563,6 +1564,61 @@ impl Lowerer {
             matches!(ty, HirType::Enum { variants, .. }
                 if variants.iter().any(|(v, _)| v == variant))
         })
+    }
+
+    /// Peel `HirType::Pointer` wrappers (`T?`, `&T`, etc.) from a pattern slot
+    /// type so enum/struct/sequence disambiguation sees the underlying type.
+    pub(crate) fn unwrap_slot_type_id(&self, mut ty: TypeId) -> TypeId {
+        for _ in 0..4 {
+            match self.module.types.get(ty) {
+                Some(HirType::Pointer { inner, .. }) => ty = *inner,
+                _ => break,
+            }
+        }
+        ty
+    }
+
+    /// True if any enum declared in `global_enum_defs` or `module.types`
+    /// defines a variant named `variant` (enum wins over struct on collision
+    /// when the slot type is unknown/ANY, matching `stmt_lowering.rs` and the
+    /// self-hosted `.spl` `not enum_variant_names.has(variant)` guard).
+    pub(crate) fn is_known_enum_variant_name(&self, variant: &str) -> bool {
+        self.global_enum_defs
+            .as_ref()
+            .is_some_and(|defs| defs.values().any(|vs| vs.iter().any(|(v, _)| v == variant)))
+            || self.module.types.iter().any(|(_, ty)| {
+                matches!(ty, HirType::Enum { variants, .. }
+                    if variants.iter().any(|(v, _)| v == variant))
+            })
+    }
+
+    /// Context-aware enum-variant vs positional-struct disambiguator for a
+    /// `Pattern::Enum { name, variant, .. }` sitting at a slot of type `slot_ty`.
+    ///
+    /// Single source of truth across pattern condition and binding lowering:
+    /// - A qualified pattern (`enum_name != "_" && !enum_name.is_empty()`, e.g.
+    ///   `HirExprKind.Block(lb)`) is always an enum variant, never a positional
+    ///   struct pattern, even when another module declares `struct Block`.
+    /// - When `slot_ty` (unwrapping `Pointer` for `T?`/refs) is a known
+    ///   `HirType::Enum`, an unqualified `Block(lb)` matches that enum's
+    ///   variant, never an unrelated struct.
+    /// - When `slot_ty` is a known `HirType::Struct`, an unqualified
+    ///   `Point(x, y)` is a positional struct pattern.
+    /// - When both `enum_name` is unqualified and `slot_ty` is unknown/ANY,
+    ///   enum wins on collision (`is_known_enum_variant_name(variant)`), so
+    ///   condition and binding lowering agree and closure type degradation
+    ///   cannot misclassify an enum variant as a colliding struct.
+    pub(crate) fn is_enum_variant_for_pattern(&self, enum_name: &str, variant: &str, slot_ty: TypeId) -> bool {
+        if !enum_name.is_empty() && enum_name != "_" {
+            return true;
+        }
+        let resolved_ty = self.unwrap_slot_type_id(slot_ty);
+        match self.module.types.get(resolved_ty) {
+            Some(HirType::Enum { .. }) => return true,
+            Some(HirType::Struct { .. }) => return false,
+            _ => {}
+        }
+        self.is_known_enum_variant_name(variant)
     }
 
     /// Is `variant` the BUILTIN optional's `Some`/`None` (nil-boxing `T?`
@@ -2353,7 +2409,7 @@ impl Lowerer {
                         },
                     });
                 }
-                if !self.is_real_enum_variant_name(variant) {
+                if !self.is_enum_variant_for_pattern(name, variant, slot_ty) {
                     let fields = payload.as_ref()?;
                     let positional: Vec<(usize, &Pattern)> = fields.iter().enumerate().collect();
                     return self.struct_fields_condition(slot, variant, &positional, ctx);
@@ -2532,8 +2588,9 @@ impl Lowerer {
         // Tuple slots are only ever leading positions (a tuple rest with
         // trailing elements has no addressable form, see
         // `sequence_element_slots`), so slot `i` is tuple element `i`.
+        let resolved_seq_ty = self.unwrap_slot_type_id(seq_ty);
         let element_ty = |i: usize| -> TypeId {
-            match self.module.types.get(seq_ty) {
+            match self.module.types.get(resolved_seq_ty) {
                 Some(HirType::Tuple(types)) if !is_array => types.get(i).copied().unwrap_or(TypeId::ANY),
                 Some(HirType::Array { element, .. }) if is_array => *element,
                 _ => TypeId::ANY,
@@ -3118,8 +3175,12 @@ impl Lowerer {
                     let field_types = self
                         .get_enum_variant_field_types_with_hint(enum_name, variant_name, expected_ty)
                         .or_else(|| {
-                            self.struct_field_list(variant_name)
-                                .map(|fields| fields.into_iter().map(|(_, ty)| ty).collect())
+                            if self.is_enum_variant_for_pattern(enum_name, variant_name, expected_ty) {
+                                None
+                            } else {
+                                self.struct_field_list(variant_name)
+                                    .map(|fields| fields.into_iter().map(|(_, ty)| ty).collect())
+                            }
                         });
 
                     for (i, p) in patterns.iter().enumerate() {
