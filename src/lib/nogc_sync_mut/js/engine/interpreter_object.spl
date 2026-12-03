@@ -154,6 +154,39 @@ impl JsInterpreter:
                 self.wasm_export_const_values = keep_val
         val _ = self.wasm_engine.sweep_freed(freed)
 
+    # Swap-pop mapped `arguments` record `r` and mark its object id detached.
+    me _margs_drop_at(r: i64):
+        val obj_id = self.margs_obj[r]
+        val last = self.margs_obj.len() - 1
+        self.margs_index[obj_id] = -1
+        if r != last:
+            self.margs_index[self.margs_obj[last]] = r
+        self.margs_obj[r] = self.margs_obj[last]
+        self.margs_env[r] = self.margs_env[last]
+        self.margs_names[r] = self.margs_names[last]
+        self.margs_obj.pop()
+        self.margs_env.pop()
+        self.margs_names.pop()
+
+    # Drop mapped `arguments` records whose env frame is gone, whose object was
+    # freed by GC, or whose indices have all been unmapped.
+    me _sweep_freed_margs(freed: [bool]):
+        if self.margs_obj.len() == 0:
+            return
+        var r = self.margs_obj.len() - 1
+        while r >= 0:
+            val obj_id = self.margs_obj[r]
+            val env = self.margs_env[r]
+            val env_dead = env < 0 or env >= self.env_stack.frames.len()
+            val obj_freed = obj_id < 0 or (obj_id < freed.len() and freed[obj_id])
+            var has_live_alias = false
+            for mname in self.margs_names[r]:
+                if mname != "":
+                    has_live_alias = true
+            if env_dead or obj_freed or not has_live_alias:
+                self._margs_drop_at(r)
+            r = r - 1
+
     me collect_garbage() -> i64:
         """Reachability-based reclamation of the object heap.
 
@@ -193,6 +226,20 @@ impl JsInterpreter:
             val lbid = self._gc_root_id_for_value(self.env_stack.global_lexical[lex_name])
             if lbid >= 0:
                 roots.push(lbid)
+        # Active mapped `arguments` objects stay rooted while their owning frame
+        # is alive and at least one parameter alias remains mapped.
+        var mai = 0
+        while mai < self.margs_obj.len():
+            val mobj = self.margs_obj[mai]
+            val menv = self.margs_env[mai]
+            if mobj >= 0 and menv >= 0 and menv < self.env_stack.frames.len():
+                var has_live_alias = false
+                for mname in self.margs_names[mai]:
+                    if mname != "":
+                        has_live_alias = true
+                if has_live_alias:
+                    roots.push(mobj)
+            mai = mai + 1
         for call in self.call_stack:
             val tid = self._gc_root_id_for_value(call.this_value)
             if tid >= 0:
@@ -412,6 +459,7 @@ impl JsInterpreter:
             if free_id >= 0 and free_id < freed.len():
                 freed[free_id] = true
         self._sweep_freed_wasm_instances(freed)
+        self._sweep_freed_margs(freed)
         var ci = 0
         while ci < self.coroutines.len():
             var co = self.coroutines[ci]
