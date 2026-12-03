@@ -33,6 +33,7 @@ use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
     engine2d_draw_ir_retained_rejected,
 }
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.font_owner.{Engine2DFontOwner}
 use std.gc_async_mut.gpu.engine2d.auto_lane.{
     ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS,
     engine2d_auto_lane_platform_measured, engine2d_gui_window_auto_gpu_min_pixels,
@@ -713,6 +714,12 @@ pub class GuiContentEngineCache:
     # Lifetime counters: engines this cache created / shut down.
     engines_created: i64
     engines_released: i64
+    # The font renderer of the last engine replaced for a size or backend
+    # change, adopted by the next engine created (empty `active` = none).
+    # A fresh renderer re-loads the face and rebuilds the glyph atlas glyph by
+    # glyph, which the seed JIT keeps: about 16 MB per re-creation
+    # (doc/08_tracking/bug/gui_content_engine_recreate_array_capacity_growth_2026-12-03.md).
+    spare_fonts: Engine2DFontOwner
     # GUI window band for unpinned requests: minimum output pixels (0 = off,
     # every window on CPU) and minimum window pixels.
     auto_gpu_min_pixels: i64
@@ -729,6 +736,7 @@ pub class GuiContentEngineCache:
         GuiContentEngineCache(
             window_ids: [], engines: [], widths: [], heights: [], backends: [],
             engines_created: 0, engines_released: 0,
+            spare_fonts: Engine2DFontOwner(active: []),
             auto_gpu_min_pixels: _gui_auto_gpu_min_pixels_from_env(),
             auto_gpu_min_window_pixels: ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS,
             output_width: 0, output_height: 0,
@@ -751,6 +759,26 @@ pub class GuiContentEngineCache:
     me _drop_at(index: i64):
         var engine = self.engines[index]
         engine.shutdown()
+        self._forget_at(index)
+
+    me _replace_at(index: i64):
+        """Shut down an engine replaced for a size or backend change and keep
+        its font renderer for the next engine. Never for a failed engine: its
+        renderer may be what failed (`_drop_at`)."""
+        var engine = self.engines[index]
+        self.spare_fonts = engine.take_font_owner()
+        engine.shutdown()
+        self._forget_at(index)
+
+    me _with_spare_fonts(engine: Engine2D) -> Engine2D:
+        """A new engine adopts the spare font renderer, if any (`_replace_at`)."""
+        var adopted = engine
+        if self.spare_fonts.active.len() > 0:
+            adopted.adopt_font_owner(self.spare_fonts)
+            self.spare_fonts = Engine2DFontOwner(active: [])
+        adopted
+
+    me _forget_at(index: i64):
         self.window_ids.remove(index)
         self.engines.remove(index)
         self.widths.remove(index)
@@ -769,6 +797,7 @@ pub class GuiContentEngineCache:
     me release_all():
         while self.window_ids.len() > 0:
             self._drop_at(self.window_ids.len() - 1)
+        self.spare_fonts = Engine2DFontOwner(active: [])
         self.auto_pending = []
         self.auto_latched = []
 
@@ -797,10 +826,10 @@ pub class GuiContentEngineCache:
         self.auto_pending = _gui_text_list_without(self.auto_pending, window_id)
         match _gui_create_content_engine(width, height, "vulkan", false):
             Ok(device):
-                self._drop_at(index)
+                self._replace_at(index)
                 self.engines_created = self.engines_created + 1
                 self.window_ids.push(window_id)
-                self.engines.push(device)
+                self.engines.push(self._with_spare_fonts(device))
                 self.widths.push(width)
                 self.heights.push(height)
                 self.backends.push("vulkan")
@@ -894,7 +923,7 @@ pub class GuiContentEngineCache:
         var index = self._index(window_id)
         if index >= 0 and (self.widths[index] != width or self.heights[index] != height or
                            self.backends[index] != backend):
-            self._drop_at(index)
+            self._replace_at(index)
             index = -1
         if width <= 0 or height <= 0:
             return _gui_empty_backend_frame(
@@ -910,7 +939,7 @@ pub class GuiContentEngineCache:
                         "backend-unavailable: " + reason)
             self.engines_created = self.engines_created + 1
             self.window_ids.push(window_id)
-            self.engines.push(created)
+            self.engines.push(self._with_spare_fonts(created))
             self.widths.push(width)
             self.heights.push(height)
             self.backends.push(backend)
@@ -997,7 +1026,7 @@ pub class GuiContentEngineCache:
         var index = self._index(window_id)
         if index >= 0 and (self.widths[index] != width or self.heights[index] != height or
                            self.backends[index] != GUI_CONTENT_DEVICE_BACKEND):
-            self._drop_at(index)
+            self._replace_at(index)
             index = -1
         if index < 0:
             val created = match Engine2D.create_requested_backend(width, height, GUI_CONTENT_DEVICE_BACKEND):
@@ -1006,7 +1035,7 @@ pub class GuiContentEngineCache:
                     return "backend-unavailable: " + reason
             self.engines_created = self.engines_created + 1
             self.window_ids.push(window_id)
-            self.engines.push(created)
+            self.engines.push(self._with_spare_fonts(created))
             self.widths.push(width)
             self.heights.push(height)
             self.backends.push(GUI_CONTENT_DEVICE_BACKEND)

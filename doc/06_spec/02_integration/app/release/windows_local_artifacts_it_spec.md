@@ -136,6 +136,11 @@ expect(preflight_error(preflight_archived_windows_candidate(root, candidate.vers
    - Expected: retained_file_read_exact_at(owner, 0u64, original.len()).unwrap() equals `original`
    - Expected: retained_file_identity_unchanged(owner).unwrap() is true
    - Expected: owner.close() is true
+- Run the read-only protected release command with distinct session and artifact targets
+   - Expected: run_release(command) equals `1`
+   - Expected: run_release(command + [artifact_target, "--target=x86_64-pc-windows-msvc"]) equals `1`
+   - Expected: run_release(command + [artifact_target, artifact_target]) equals `1`
+   - Expected: run_release(command + [artifact_target]) equals `0`
 - Retain the complete ordered inventory simultaneously and verify the exact bytes before handoff
    - Expected: batch.names equals `windows_rc1_staged_promotion_names()`
    - Expected: batch.owners.len() equals `10`
@@ -148,13 +153,14 @@ expect(preflight_error(preflight_archived_windows_candidate(root, candidate.vers
 - Reject a same-size staged artifact substitution without changing the selected source
    - Expected: substituted.len() equals `selected.len()`
    - Expected: file_write_bytes(staging_dir + "/simple.exe", substituted) is true
+   - Expected: run_release(command + [artifact_target]) equals `1`
    - Expected: file_read_under_root_bytes(artifacts, "simple.exe", 65536).unwrap() equals `selected`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 79 lines folded for reproduction.
+Runnable source: 94 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -212,6 +218,20 @@ for name in [WINDOWS_RC1_PACKAGE_NAME, "artifacts.sha256", "qualification.json"]
     expect(retained_file_read_exact_at(owner, 0u64, original.len()).unwrap()).to_equal(original)
     expect(retained_file_identity_unchanged(owner).unwrap()).to_equal(true)
     expect(owner.close()).to_equal(true)
+step("Run the read-only protected release command with distinct session and artifact targets")
+val command = ["windows-local-check", "--root=" + root, "--session=" + session.session_id,
+    "--workspace=" + session.workspace_path, "--main-workspace=" + session.main_workspace_path,
+    "--branch=" + session.work_branch, "--target=" + session.target_ref, "--base-sha=" + session.base_sha,
+    "--target-sha=" + session.expected_target_sha, "--policy-sha256=" + session.policy_sha256,
+    "--version=" + candidate.version, "--attempt=" + candidate.attempt.to_text(),
+    "--state-digest=" + recorded.state_digest, "--artifact-dir=" + staging_dir, "--artifact-profile=canonical-spk-v1"]
+val artifact_target = "--artifact-target=x86_64-pc-windows-msvc"
+expect(run_release(command)).to_equal(1)
+expect(run_release(command + [artifact_target, "--target=x86_64-pc-windows-msvc"])).to_equal(1)
+expect(run_release(command + [artifact_target, artifact_target])).to_equal(1)
+expect(run_release(command + [artifact_target])).to_equal(0)
+expect(check_windows_rc1_packaged_local_artifacts(root, candidate.version, candidate.attempt, recorded.state_digest,
+    "x86_64-pc-windows-msvc", staging_dir).valid).to_equal(true)
 step("Retain the complete ordered inventory simultaneously and verify the exact bytes before handoff")
 var batch = open_verified_windows_rc1_staged_batch(root, candidate.version, candidate.attempt, recorded.state_digest,
     "x86_64-pc-windows-msvc", staging_dir, plan).unwrap()
@@ -236,6 +256,7 @@ expect(open_verified_windows_rc1_staged_artifact(root, candidate.version, candid
     "x86_64-pc-windows-msvc", staging_dir, plan, "simple.exe").is_err()).to_equal(true)
 expect(open_verified_windows_rc1_staged_batch(root, candidate.version, candidate.attempt, recorded.state_digest,
     "x86_64-pc-windows-msvc", staging_dir, plan).is_err()).to_equal(true)
+expect(run_release(command + [artifact_target])).to_equal(1)
 expect(file_read_under_root_bytes(artifacts, "simple.exe", 65536).unwrap()).to_equal(selected)
 ```
 

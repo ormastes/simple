@@ -85,7 +85,10 @@ pub fn solve_registry_package_graph(root: PackageArchiveSelection, root_release:
             case None: return Ok(_graph_result(root, state, edges))
             case Some(name):
                 if state.choices.len() >= REGISTRY_GRAPH_NODE_LIMIT:
-                    return Err("Registry graph exceeds its 128-node limit")
+                    # This selected prefix cannot fit the unresolved dependency,
+                    # but a different pending version may have a smaller closure.
+                    last_conflict = "Registry graph exceeds its 128-node limit"
+                    continue
                 work = work + _graph_candidate_work(name, available, edges.len(), state.choices.len())
                 if work > REGISTRY_GRAPH_WORK_LIMIT:
                     return Err("Registry graph metadata-work budget exceeded; last conflict: " + last_conflict)
@@ -182,6 +185,17 @@ fn _graph_check_selected(state: RegistryGraphSearchState, available: [RegistryGr
                 if not registry_version_satisfies(available[choice.index].version, dependency.parsed_constraint):
                     return Err("Registry graph conflict: " + edge.source.name + "@" + edge.source.version +
                         " requires " + dependency.name + " " + dependency.constraint + "; selected " + identity.version)
+    # Every active dependency name needs one node in this linkage domain.
+    # Count their union with already selected nodes (the root need not have an
+    # incoming edge). This is a branch-local lower bound, not a global search
+    # budget: another version may have fewer dependencies. Reject before
+    # materializing a large impossible prefix on the pending-state stack.
+    var required_nodes = domains.len()
+    for choice in state.choices:
+        if not domains.contains_key(choice.selection.identity.name):
+            required_nodes = required_nodes + 1
+    if required_nodes > REGISTRY_GRAPH_NODE_LIMIT:
+        return Err("Registry graph exceeds its 128-node limit")
     Ok(())
 
 fn _graph_selected(state: RegistryGraphSearchState, name: text) -> RegistryGraphChoice?:

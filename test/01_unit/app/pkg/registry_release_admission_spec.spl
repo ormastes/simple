@@ -4,7 +4,7 @@ use std.spec.{describe, it, expect, step}
 use app.pkg.registry_release_admission.{PackageReleaseAdmissionScopeV1, PackageReleaseAdmissionProviderV1,
     PackageReleaseReceiptSubjectV1, TrustedPackageReleaseReceiptV1, PackageReleaseAdmissionVariantV1,
     PackageReleaseAdmissionInputV1, PackageReleaseAdmissionDispositionV1, PreparedPackageReleaseAdmissionV1,
-    prepare_release_admission, release_admission_catalog_sha256_v1, plan_release_admission_transition_v1}
+    prepare_release_admission, release_admission_catalog_sha256_v1, release_admission_catalog_bytes_v1, plan_release_admission_transition_v1}
 use app.pkg.publish_request_review.{TrustedGithubPublisherEvidenceV1, review_package_release_request_v1}
 use app.pkg.archive_selection.{PackageArchiveSelection}
 use app.pkg.archive_integrity.{package_bytes_sha256}
@@ -33,18 +33,19 @@ fn _fixture_candidate(host: text, sha: text, length: i64) -> SdnValue:
         "platform": SdnValue.Dict({"host": SdnValue.String(host), "profile": SdnValue.String("release")}),
         "compatibility": SdnValue.Dict({"package_epoch": SdnValue.Int(3)})})
 
-fn _fixture_input(digest: text = ADMISSION_A, multiple: bool = false, publisher_approval: bool = false, version: text = "1.0.0") -> Result<PackageReleaseAdmissionInputV1, text>:
-    val namespace = text_to_bytes_linear("""{schema: simple-registry-namespace/1, registry_id: simple.official, namespace: ormastes,
+fn _fixture_input(digest: text = ADMISSION_A, multiple: bool = false, publisher_approval: bool = false, version: text = "1.0.0", registry: text = "simple.official") -> Result<PackageReleaseAdmissionInputV1, text>:
+    val namespace_text = """{schema: simple-registry-namespace/1, registry_id: simple.official, namespace: ormastes,
 package_id: "@ormastes/greeting", repository: "https://github.com/ormastes/simple-package-greeting",
 github_owner_id: 2378857, github_repository_id: 1477678732, administrator_github_id: 2378857,
 submission_pr: 2, submission_head: "3bcbc6a53a24e10761e72e80c009bdf2141698d8",
-submission_sha256: "358bb3b69c2439401a922e32663e212c43f89ef849b2f1368be040b717afa3d8", trusted_base: "b666182510f5de5994ace78a1677f6970dc6b1bb"}""")
+submission_sha256: "358bb3b69c2439401a922e32663e212c43f89ef849b2f1368be040b717afa3d8", trusted_base: "b666182510f5de5994ace78a1677f6970dc6b1bb"}"""
+    val namespace = text_to_bytes_linear(namespace_text.replace("simple.official", registry))
     val tag = "v" + version
     val url = ADMISSION_REPO + "/releases/download/" + tag + "/greeting.spk"
     var candidates = [_fixture_candidate("x86_64-pc-windows-msvc", digest, 18)]
     if multiple: candidates.push(_fixture_candidate("x86_64-unknown-linux-gnu", ADMISSION_B, 19))
     val release = SdnValue.Dict({"schema": SdnValue.String("simple-registry-release/1"),
-        "package": SdnValue.Dict({"registry": SdnValue.String("simple.official"), "name": SdnValue.String("@ormastes/greeting"),
+        "package": SdnValue.Dict({"registry": SdnValue.String(registry), "name": SdnValue.String("@ormastes/greeting"),
             "version": SdnValue.String(version), "kind": SdnValue.String("library")}),
         "dependencies": SdnValue.Array([]), "artifacts": SdnValue.Array(candidates)})
     val sidecar = text_to_bytes_linear(sdn_encode_canonical(release))
@@ -89,7 +90,7 @@ submission_sha256: "358bb3b69c2439401a922e32663e212c43f89ef849b2f1368be040b717af
         reference: json_value_object_from([("ref", JsonValue.Str("refs/tags/" + tag)), ("url", JsonValue.Str(ADMISSION_API + "/git/refs/tags/" + tag)),
             ("object", json_value_object_from([("sha", JsonValue.Str(ADMISSION_SOURCE)), ("type", JsonValue.Str("commit")),
                 ("url", JsonValue.Str(ADMISSION_API + "/git/commits/" + ADMISSION_SOURCE))]))]), annotated_tags: [])
-    val scope = PackageReleaseAdmissionScopeV1(registry: "simple.official", publisher_id: "publisher:2378857", request_id: request_id,
+    val scope = PackageReleaseAdmissionScopeV1(registry: registry, publisher_id: "publisher:2378857", request_id: request_id,
         namespace_sha256: package_bytes_sha256(namespace)?, approved_source_commit: ADMISSION_SOURCE, review_receipt_sha256: ADMISSION_A,
         observation_receipt_sha256: ADMISSION_C, existing_catalog_sha256: release_admission_catalog_sha256_v1([])?, snapshot_sha256: ADMISSION_C,
         generation: 1, policy_revision: 1, now_unix_seconds: 1000, minimum_evidence_unix_seconds: 900, qualification_profile: "simple-package-runtime/1")
@@ -392,3 +393,48 @@ describe "protected release admission evidence preparation":
                 sidecars = sidecars + 1
         expect(sidecars).to_equal(1)
         expect(exported.signing_requests.len()).to_be_greater_than(0)
+
+    it "provides exact canonical successor bytes for a protected writer to compare and persist":
+        step("Prepare the bounded catalog successor from a reviewed fixture release")
+        val input = _must_input(true)
+        val plan = match plan_release_admission_transition_v1(input):
+            case Ok(value): value
+            case Err(reason): panic(reason)
+        step("Hash the actual proposed persisted bytes and check the digest owner agrees")
+        val digest = match package_bytes_sha256(plan.next_catalog_bytes):
+            case Ok(value): value
+            case Err(reason): panic(reason)
+        expect(digest).to_equal(plan.next_catalog_sha256)
+        val bytes = match release_admission_catalog_bytes_v1(plan.next_catalog):
+            case Ok(value): value
+            case Err(reason): panic(reason)
+        expect(bytes).to_equal(plan.next_catalog_bytes)
+        step("Replay the identical release and ensure the successor bytes do not change")
+        var replay_input = input
+        var scope = input.scope
+        scope.existing_catalog_sha256 = digest
+        replay_input.scope = scope
+        replay_input.existing = plan.next_catalog
+        val replay = match plan_release_admission_transition_v1(replay_input):
+            case Ok(value): value
+            case Err(reason): panic(reason)
+        expect(replay.next_catalog_bytes).to_equal(bytes)
+        expect(replay.base_catalog_sha256).to_equal(replay.next_catalog_sha256)
+
+    it "refuses a valid foreign registry catalog even when its digest is independently pinned":
+        step("Construct reviewed exports from two separate registry authorities")
+        val foreign = match _fixture_input(ADMISSION_A, false, false, "1.0.0", "simple.foreign"):
+            case Ok(value): value
+            case Err(reason): panic(reason)
+        val old = _must_prepare(foreign).release_export
+        var input = _must_input()
+        var scope = input.scope
+        scope.existing_catalog_sha256 = match release_admission_catalog_sha256_v1([old]):
+            case Ok(value): value
+            case Err(reason): panic(reason)
+        input.scope = scope
+        input.existing = [old]
+        step("Keep the new registry authority isolated despite a matching base digest")
+        match plan_release_admission_transition_v1(input):
+            case Ok(_): panic("Foreign registry rows must not enter this successor")
+            case Err(reason): expect(reason).to_equal("admission_catalog_registry_mismatch")

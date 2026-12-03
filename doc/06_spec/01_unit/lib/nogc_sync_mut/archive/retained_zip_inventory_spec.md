@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 8 | 8 | 0 | 0 |
+| 9 | 9 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -368,12 +368,71 @@ expect(_readback([bytes[0]], receipts[0]).unwrap_err()).to_equal("ZIP_RETAINED_M
 
 </details>
 
+### Approved flat staging member batch readback
+
+#### verifies all approved physical files and refuses a missing or changed member
+
+- Bind the independently hashed archive and prepare its two binary staged files
+   - Expected: first.write([bytes[35], bytes[36], bytes[37]]).unwrap() is true
+   - Expected: first.close() is true
+- Reject an incomplete batch before accepting the full inventory
+   - Expected: verify_retained_zip_stage_members(root, receipts).is_err() is true
+   - Expected: second.write([bytes[73], bytes[74]]).unwrap() is true
+   - Expected: second.close() is true
+   - Expected: verify_retained_zip_stage_members(root, receipts).unwrap() is true
+- Reject duplicate receipt identities and same-length changed bytes
+   - Expected: verify_retained_zip_stage_members(root, [receipts[0], receipts[0]]).unwrap_err() equals `ZIP_RETAINED_STAGE_MEMBER_IDENTITY`
+   - Expected: file_remove(root + "/b.sha") is true
+   - Expected: changed.write([0u8, 0u8]).unwrap() is true
+   - Expected: changed.close() is true
+   - Expected: verify_retained_zip_stage_members(root, receipts).unwrap_err() equals `ZIP_RETAINED_MEMBER_READBACK_DIGEST`
+- Release and remove only the private test fixture
+   - Expected: file_remove(root + "/a.bin") is true
+   - Expected: file_remove(root + "/b.sha") is true
+   - Expected: dir_remove(root, false) is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 24 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Bind the independently hashed archive and prepare its two binary staged files")
+val receipts = _bind(_fixture(), ["a.bin", "b.sha"], _limits(), 199u64, "99f84d0081959e7dc537427a4921f31cfd50272788331ce93d81ca6f42a303f4").unwrap()
+val root = secure_temp_dir(".", "retained-stage-readback-").unwrap()
+val bytes = _fixture()
+var first = retained_file_open(root + "/a.bin", 3u64, true).unwrap()
+expect(first.write([bytes[35], bytes[36], bytes[37]]).unwrap()).to_equal(true)
+expect(first.close()).to_equal(true)
+step("Reject an incomplete batch before accepting the full inventory")
+expect(verify_retained_zip_stage_members(root, receipts).is_err()).to_equal(true)
+var second = retained_file_open(root + "/b.sha", 2u64, true).unwrap()
+expect(second.write([bytes[73], bytes[74]]).unwrap()).to_equal(true)
+expect(second.close()).to_equal(true)
+expect(verify_retained_zip_stage_members(root, receipts).unwrap()).to_equal(true)
+step("Reject duplicate receipt identities and same-length changed bytes")
+expect(verify_retained_zip_stage_members(root, [receipts[0], receipts[0]]).unwrap_err()).to_equal("ZIP_RETAINED_STAGE_MEMBER_IDENTITY")
+expect(file_remove(root + "/b.sha")).to_equal(true)
+var changed = retained_file_open(root + "/b.sha", 2u64, true).unwrap()
+expect(changed.write([0u8, 0u8]).unwrap()).to_equal(true)
+expect(changed.close()).to_equal(true)
+expect(verify_retained_zip_stage_members(root, receipts).unwrap_err()).to_equal("ZIP_RETAINED_MEMBER_READBACK_DIGEST")
+step("Release and remove only the private test fixture")
+expect(file_remove(root + "/a.bin")).to_equal(true)
+expect(file_remove(root + "/b.sha")).to_equal(true)
+expect(dir_remove(root, false)).to_equal(true)
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 8 |
-| Active scenarios | 8 |
+| Total scenarios | 9 |
+| Active scenarios | 9 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

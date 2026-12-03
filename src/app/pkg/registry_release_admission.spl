@@ -98,6 +98,10 @@ pub fn prepare_release_admission(input: PackageReleaseAdmissionInputV1) -> Resul
         return Err("admission_package_kind_invalid")
     if package_bytes_sha256(input.namespace_bytes)? != scope.namespace_sha256:
         return Err("admission_namespace_scope_mismatch")
+    if input.existing.len() > 1024: return Err("admission_catalog_limit")
+    for prior in input.existing:
+        if prior.sidecar.identity.registry != scope.registry:
+            return Err("admission_catalog_registry_mismatch")
     if release_admission_catalog_sha256_v1(input.existing)? != scope.existing_catalog_sha256:
         return Err("admission_catalog_base_mismatch")
     val binding = PackageReleaseSidecarBinding(identity: reviewed.selection.identity,
@@ -230,6 +234,12 @@ fn _admission_identity(identity: PackageDescriptorIdentity) -> SdnValue:
 # Protected storage can use this stable catalog projection as its CAS base. The
 # caller must bind that base independently, not compute scope from untrusted rows.
 pub fn release_admission_catalog_sha256_v1(existing: [PackageReviewedReleaseExport]) -> Result<text, text>:
+    package_bytes_sha256(release_admission_catalog_bytes_v1(existing)?)
+
+# These exact canonical bytes, not a reconstructed JSON or SDN rendering, are
+# the digest preimage for the protected writer. They reference sidecar bytes;
+# the caller must retain the immutable sidecar objects separately.
+pub fn release_admission_catalog_bytes_v1(existing: [PackageReviewedReleaseExport]) -> Result<[u8], text>:
     if existing.len() > 1024: return Err("admission_catalog_limit")
     var rows: Dict<text, SdnValue> = {}
     var publishers: Dict<text, text> = {}
@@ -253,7 +263,7 @@ pub fn release_admission_catalog_sha256_v1(existing: [PackageReviewedReleaseExpo
         if rows.contains_key(key): return Err("admission_catalog_duplicate_release")
         rows[key] = SdnValue.Dict({"package": _admission_identity(identity), "publisher_id": SdnValue.String(release.publisher_id),
             "sidecar_sha256": SdnValue.String(release.sidecar.sha256), "sidecar_length": SdnValue.Int(release.sidecar.length), "locations": locations})
-    Ok(package_bytes_sha256(text_to_bytes_linear(sdn_encode_canonical(SdnValue.Dict(rows)) + "\n"))?)
+    Ok(text_to_bytes_linear(sdn_encode_canonical(SdnValue.Dict(rows)) + "\n"))
 
 fn _admission_existing(release: PackageReviewedReleaseExport, locations: SdnValue,
         existing: [PackageReviewedReleaseExport]) -> Result<PackageReleaseAdmissionDispositionV1, text>:
@@ -281,6 +291,7 @@ pub struct PackageReleaseAdmissionTransitionV1:
     prepared: PreparedPackageReleaseAdmissionV1
     base_catalog_sha256: text
     next_catalog_sha256: text
+    next_catalog_bytes: [u8]
     next_catalog: [PackageReviewedReleaseExport]
 
 pub fn plan_release_admission_transition_v1(input: PackageReleaseAdmissionInputV1) -> Result<PackageReleaseAdmissionTransitionV1, text>:
@@ -294,8 +305,9 @@ pub fn plan_release_admission_transition_v1(input: PackageReleaseAdmissionInputV
         next_catalog.push(prepared.release_export)
     # Revalidate the entire successor including its size bounds and stable
     # publisher bindings before proposing the new expected catalog hash.
-    val next_digest = release_admission_catalog_sha256_v1(next_catalog)?
+    val next_bytes = release_admission_catalog_bytes_v1(next_catalog)?
+    val next_digest = package_bytes_sha256(next_bytes)?
     if prepared.disposition == PackageReleaseAdmissionDispositionV1.AlreadyAdmittedSameBytes and next_digest != input.scope.existing_catalog_sha256:
         return Err("admission_replay_catalog_changed")
     Ok(PackageReleaseAdmissionTransitionV1(prepared: prepared, base_catalog_sha256: input.scope.existing_catalog_sha256,
-        next_catalog_sha256: next_digest, next_catalog: next_catalog))
+        next_catalog_sha256: next_digest, next_catalog_bytes: next_bytes, next_catalog: next_catalog))

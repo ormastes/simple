@@ -27,6 +27,7 @@ use std.common.exec_contract.jir_v1.{
     jir_copy, jir_unary, jir_op, jir_select, jir_call,
     jir_ret, jir_jump, jir_branch, jir_trap
 }
+use std.common.exec_contract.jir_inline.{jir_inline_module_with_tags}
 use std.jit.web_jir_executor.{
     WebSharedJitCoordinator, WebJirCallKind, WebJirCallResult, WEB_JIR_TRAP_DEOPT
 }
@@ -1483,7 +1484,18 @@ fn _js_jir_compile_group(
         signatures: signatures,
         functions: jir_funcs
     )
-    if not state.coordinator.compile_and_publish(pub_ids, pub_mod_indices, 1, module, steps_budget, 0):
+    var callee_tags: [i64] = []
+    for fid_t in group_fids:
+        callee_tags.push(_js_jir_slot_normal(fid_t) + 1)
+    if include_osr:
+        callee_tags.push(0)
+    val inlined = jir_inline_module_with_tags(module, [], callee_tags)
+    var inv_tag: i64 = 1
+    for ctag in inlined.inlined_callee_tags:
+        inv_tag = ((inv_tag * 131 + ctag) & 0x7FFFFFFF)
+        if inv_tag <= 0:
+            inv_tag = 1
+    if not state.coordinator.compile_and_publish(pub_ids, pub_mod_indices, inv_tag, inlined.module, steps_budget, 0):
         return false
 
     while state.fn_to_meta.len() <= group_fids[group_fids.len() - 1] + 4:

@@ -69,3 +69,68 @@ pub var eval_implicit_new_stack: [i64] = []
 # ===== Warning Tracking & Per-Site Memoization =====
 pub var eval_warnings: [text] = []
 pub var match_stmt_memo_found: bool = false
+
+# ===== Post-Call Trap & Per-Iteration Fuel Sandbox State =====
+pub val EVAL_MAX_CALL_DEPTH: i64 = 512
+pub var eval_fuel_enabled: bool = false
+pub var eval_fuel_remaining: i64 = 0
+pub var eval_fuel_exhausted: bool = false
+pub var eval_depth_overflow: bool = false
+pub var eval_runtime_trap: bool = false
+pub var eval_call_depth: i64 = 0
+pub var eval_trace_enabled: bool = false
+
+@allow(primitive_api) # reason: unified post-call trap check across interpreter call and statement boundaries
+pub fn eval_post_call_trap_active() -> bool:
+    eval_had_error or eval_fuel_exhausted or eval_depth_overflow or eval_runtime_trap
+
+@allow(primitive_api) # reason: records explicit runtime trap state and diagnostic message in evaluator state
+pub fn interp_set_runtime_trap(msg: text):
+    eval_runtime_trap = true
+    eval_had_error = true
+    if msg != "":
+        eval_error_msg = msg
+    elif eval_error_msg == "":
+        eval_error_msg = "runtime error: interpreter runtime trap"
+
+@allow(primitive_api) # reason: records call-depth overflow trap state and diagnostic message in evaluator state
+pub fn interp_set_depth_overflow(msg: text):
+    eval_depth_overflow = true
+    eval_had_error = true
+    eval_error_msg = if msg != "": msg else: "runtime error: maximum call depth exceeded"
+
+@allow(primitive_api) # reason: configures per-iteration fuelled sandbox step budget for interpreter execution
+pub fn interp_set_fuel_budget(steps: i64):
+    eval_fuel_enabled = true
+    if steps <= 0:
+        eval_fuel_remaining = 0
+        eval_fuel_exhausted = true
+        eval_had_error = true
+        eval_error_msg = "runtime error: interpreter step fuel exhausted"
+    else:
+        eval_fuel_remaining = steps
+        eval_fuel_exhausted = false
+
+pub fn interp_clear_fuel_budget():
+    eval_fuel_enabled = false
+    eval_fuel_remaining = 0
+    eval_fuel_exhausted = false
+
+@allow(primitive_api) # reason: reads remaining interpreter sandbox step fuel counter
+pub fn interp_fuel_remaining_get() -> i64:
+    eval_fuel_remaining
+
+@allow(primitive_api) # reason: charges one interpreter iteration/call step against sandbox fuel budget
+pub fn interp_charge_fuel_step() -> bool:
+    if not eval_fuel_enabled:
+        return true
+    if eval_fuel_exhausted:
+        return false
+    eval_fuel_remaining = eval_fuel_remaining - 1
+    if eval_fuel_remaining < 0:
+        eval_fuel_remaining = 0
+        eval_fuel_exhausted = true
+        eval_had_error = true
+        eval_error_msg = "runtime error: interpreter step fuel exhausted"
+        return false
+    true

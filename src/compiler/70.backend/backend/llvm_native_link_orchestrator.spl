@@ -1,3 +1,4 @@
+use compiler.backend.hosted_startup_extension_policy.{HostedStartupExtensionPolicy}
 use compiler.common.cache_contract.native_initializer_result_v2.{NativeInitializerStartupV2,
     NativeLinkedArtifactV2, native_link_without_startup_v2}
 use std.nogc_sync_mut.io.file_ops.{file_hash_sha256}
@@ -232,6 +233,8 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
     val policy_error = options.startup_extensions.admission_error(options.target_triple)
     if policy_error != "":
         return Err(policy_error)
+    if options.startup_extensions == HostedStartupExtensionPolicy.Disabled and options.bare_metal:
+        return Err("startup extension suppression requires hosted entry generation")
     if native_tool_strict_requested_v1():
         if (env_get("SIMPLE_LINK_OBJECTS") ?? "") != "":
             return Err("managed native links do not admit ambient SIMPLE_LINK_OBJECTS")
@@ -250,6 +253,8 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
         print "[LLVM-LINK] pid={pid}"
 
     val stage4_requested = (env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? "") == "1"
+    if stage4_requested and options.startup_extensions == HostedStartupExtensionPolicy.Disabled:
+        return Err("startup extension suppression is unavailable on the Stage4 capsule")
     if options.xray_thread_context_v1 and stage4_requested:
         return Err("XRAY-E-CONTEXT-RUNTIME: thread hooks reject Stage4 runtime providers")
     val stage4_entry = env_get("SIMPLE_NATIVE_BUILD_ENTRY") ?? ""
@@ -317,6 +322,11 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
     val hosted_target = options.target_triple
     val hosted_os = host_os()
     val hosted_arch = host_arch()
+    if options.startup_extensions == HostedStartupExtensionPolicy.Disabled and (
+            hosted_os != "windows" or (hosted_arch != "x86_64" and hosted_arch != "amd64") or
+            options.xray_thread_context_v1 or options.xray_startup_consumer_v1 or
+            (env_get("SIMPLE_LINKER") ?? "").trim().lower() == "internal"):
+        return Err("startup extension suppression requires the hosted x64 Windows MSVC core-c-bootstrap link")
     val hosted_plan = hosted_c_compiler_plan(hosted_target, hosted_os, hosted_arch)
     if not hosted_plan.supported:
         return Err("host C runtime/entry compilation unsupported: target '{hosted_target}' on host '{hosted_arch}-{hosted_os}'")
@@ -350,6 +360,12 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
     else:
         env_get("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
     # This initial observer profile never consumes prebuilt/native-all/Stage4 owners.
+    if options.startup_extensions == HostedStartupExtensionPolicy.Disabled:
+        if runtime_bundle != "core-c-bootstrap" or runtime_path != "" or
+                options.unit_dynlibs.len() > 0 or options.libraries.len() > 0 or
+                options.library_paths.len() > 0 or options.linker_flags.len() > 0 or
+                (env_get("SIMPLE_LINK_OBJECTS") ?? "") != "":
+            return Err("startup extension suppression requires source-built core-c-bootstrap without external link inputs")
     val allocation_observer = runtime_bundle == "core-c-alloc-observer-v1"
     if runtime_bundle == "core-c-alloc-observer-v1":
         if stage4_requested or runtime_path != "" or hosted_os != "linux" or hosted_plan.requires_cross:
@@ -367,6 +383,8 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
         val _admitted = native_runtime_strict_archives_v1(runtime_path, [bootstrap_native_all])?
     # One owner per rt_* symbol (--runtime-owner / SIMPLE_RUNTIME_OWNER).
     val runtime_owner = llvm_runtime_owner_v1()?
+    if options.startup_extensions == HostedStartupExtensionPolicy.Disabled and runtime_owner != "c":
+        return Err("startup extension suppression requires the qualified C runtime owner")
     if runtime_bundle == "core-c-alloc-observer-v1" and runtime_owner != "c":
         return Err("allocation observer v1 requires canonical C runtime owners")
     # Normalize the native default using the actual host architecture/driver;
@@ -457,7 +475,7 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
     # A mingw cross target (e.g. aarch64-pc-windows-gnu) needs the entry shim
     # built for the target arch, not the host's; native hosts stay untargeted.
     val entry_target = if hosted_plan.requires_cross and hosted_target.ends_with("-pc-windows-gnu"): hosted_target else: ""
-    val c_result = compile_entry_point_c_with_receipt_v2(user_objects, pid, verbose, options.opt_level, hosted_cc, entry_target, options.xray_thread_context_v1, options.xray_startup_consumer_v1, options.unit_init_symbols, options.startup_extensions)
+    val c_result = compile_entry_point_c_with_receipt_v2(user_objects, pid, verbose, options.opt_level, hosted_cc, entry_target, options.xray_thread_context_v1, options.xray_startup_consumer_v1, options.unit_init_symbols, options.startup_extensions, hosted_target)
     if trace:
         print "[LLVM-LINK] entry point compiled"
     val entry_result = match c_result:
@@ -893,6 +911,10 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
     match link_result:
         case Ok(completed):
             val path = completed.output
+            if options.startup_extensions == HostedStartupExtensionPolicy.Disabled and completed.engine_id != "lld-link":
+                if not remove_file_if_exists(path):
+                    return Err("startup extension suppression requires lld-link; could not remove unqualified output")
+                return Err("startup extension suppression requires lld-link")
             if not stage4_cleanup_ok:
                 if not remove_file_if_exists(path):
                     return Err("Stage4 selected-archive projection cleanup failed after linking; output cleanup also failed")

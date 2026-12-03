@@ -1,0 +1,476 @@
+# @cover src/lib/nogc_sync_mut/js/engine/interpreter_string_methods.spl
+# @cover src/lib/nogc_sync_mut/js/engine/vm_object_store.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/script/simple_script_vm.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/script/dom_api.spl
+# @tag: unit, js, dom, bytecode, performance
+
+"""
+## Bytecode Sidecar IC, ObjectStore Shapes, and SimpleScript DOM Fast-Path Spec
+
+Verifies correctness and invalidation invariants for:
+- ObjectStore hidden-class Shapes, proto_epoch, special-object guards, and GC ID reuse
+- Bytecode sidecar monomorphic IC for GETM, SETM, CALLM, and JS_BC_NEW constructor cache
+- Browser host_window_id >= 0 plain-object fast path vs window global reflection
+- Dense array GETI/SETI fast path and out-of-bounds/frozen fallback
+- SimpleScriptDomVm SsShape maps and DomIdentityIndex / O(depth) commit invalidation
+"""
+
+use std.spec.*
+use std.js.types.js_types.{JsValue}
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{
+    DomDocumentGeneration, dom_identity_index_build
+}
+use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{SimpleScriptDomVm}
+use std.gc_async_mut.gpu.browser_engine.script.dom_api.{
+    document_create_element, document_get_element_by_id_indexed,
+    document_query_selector_indexed, node_append_child, node_set_attribute,
+    node_parent_indexed, node_replace_indexed, node_get_attribute
+}
+
+fn _make_interp(bytecode_on: bool, with_window: bool) -> JsInterpreter:
+    val logger = JsLogger.new("web-interp-ic-spec", LogLevel.Error)
+    var interp = JsInterpreter.new(logger)
+    interp.setup_globals()
+    var cache = interp.bytecode
+    cache.enabled = bytecode_on
+    interp.bytecode = cache
+    if with_window:
+        val win_id = interp.create_object()
+        interp.host_window_id = win_id
+        interp.define_global_value("window", JsValue.Object(id: win_id))
+    interp
+
+fn _eval_global_r(interp: JsInterpreter, source: text) -> text:
+    val logger = JsLogger.new("web-interp-ic-spec", LogLevel.Error)
+    match JsParser.new(source, logger).parse_program():
+        Ok(stmts):
+            match interp.execute(stmts):
+                Ok(_):
+                    match interp.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(err): "ERR: {err.message}"
+        Err(err): "PARSE-ERR: {err.message}"
+
+fn _both_tiers(source: text, with_window: bool) -> text:
+    var w = _make_interp(false, with_window)
+    val walked = _eval_global_r(w, source)
+    var c = _make_interp(true, with_window)
+    val compiled = _eval_global_r(c, source)
+    if walked != compiled:
+        return "DIFF walker={walked} bytecode={compiled}"
+    compiled
+
+fn _build_test_dom() -> BeDomNode:
+    var root = BeDomNode.element_with_id(1, "html")
+    var body = BeDomNode.element_with_id(2, "body")
+    var list = BeDomNode.element_with_id(3, "div")
+    list.set_attr("id", "list")
+    var i: i64 = 0
+    while i < 10:
+        var card = BeDomNode.element_with_id(10 + i, "div")
+        card.set_attr("id", "item-{i}")
+        card.set_attr("class", if i % 2 == 0: "card even" else: "card odd")
+        list = node_append_child(list, card)
+        i = i + 1
+    body = node_append_child(body, list)
+    root = node_append_child(root, body)
+    root
+
+describe "Web JS bytecode sidecar IC and ObjectStore Shapes":
+    it "populates sidecar IC on GETM, SETM, CALLM, and NEW without store scans":
+        var interp = _make_interp(true, false)
+        val src = r"""
+function Point(x, y) {
+    this.x = x;
+    this.y = y;
+}
+Point.prototype.sum = function() {
+    return this.x + this.y;
+};
+function run() {
+    var acc = 0;
+    for (var i = 0; i < 40; i++) {
+        var p = new Point(i, i + 1);
+        p.x = p.x + 2;
+        acc = acc + p.sum();
+    }
+    return acc;
+}
+var r = run();
+"""
+        expect(_eval_global_r(interp, src)).to_equal("3280")
+        expect(interp.object_store.scan_ops).to_equal(0)
+        var ic_hits = 0
+        for kind in interp.bc_ic_kind:
+            if kind > 0:
+                ic_hits = ic_hits + 1
+        expect(ic_hits).to_be_greater_than(2)
+        expect(_both_tiers(src, false)).to_equal("3280")
+
+    it "tracks shape transitions and handles shape divergence":
+        val src = r"""
+function f(flag) {
+    var o = { a: 1, b: 2 };
+    if (flag) {
+        o.c = 10;
+    } else {
+        o.d = 20;
+    }
+    return o.a + o.b + (o.c || 0) + (o.d || 0);
+}
+var r = f(true) + ":" + f(false);
+"""
+        expect(_both_tiers(src, false)).to_equal("13:23")
+
+    it "invalidates IC on __proto__ mutation and Object.setPrototypeOf":
+        val src = r"""
+var p1 = { tag: function() { return "p1"; }, v: 10 };
+var p2 = { tag: function() { return "p2"; }, v: 99 };
+function readTag(o) { return o.tag() + ":" + o.v; }
+function run() {
+    var obj = Object.create(p1);
+    var first = readTag(obj);
+    obj.__proto__ = p2;
+    var second = readTag(obj);
+    Object.setPrototypeOf(obj, p1);
+    var third = readTag(obj);
+    return first + "|" + second + "|" + third;
+}
+var r = run();
+"""
+        expect(_both_tiers(src, false)).to_equal("p1:10|p2:99|p1:10")
+
+    it "invalidates JS_BC_NEW constructor cache on .prototype swap":
+        val src = r"""
+function Box(v) { this.v = v; }
+Box.prototype.kind = function() { return "A:" + this.v; };
+function run() {
+    var a = new Box(1);
+    var s1 = a.kind();
+    Box.prototype = { kind: function() { return "B:" + this.v; } };
+    var b = new Box(2);
+    return s1 + "|" + b.kind();
+}
+var r = run();
+"""
+        expect(_both_tiers(src, false)).to_equal("A:1|B:2")
+
+    it "invalidates shape and proto IC on delete":
+        val src = r"""
+function Holder(x) { this.x = x; }
+Holder.prototype.x = 777;
+Holder.prototype.m = function() { return 5; };
+function readX(o) { return o.x; }
+function callM(o) { return o.m(); }
+function run() {
+    var h = new Holder(12);
+    var x1 = readX(h);
+    delete h.x;
+    var x2 = readX(h);
+    var m1 = callM(h);
+    delete Holder.prototype.m;
+    var m2 = typeof h.m;
+    return x1 + ":" + x2 + ":" + m1 + ":" + m2;
+}
+var r = run();
+"""
+        expect(_both_tiers(src, false)).to_equal("12:777:5:undefined")
+
+    it "guards Object.freeze against bytecode SETM mutation":
+        var interp = _make_interp(true, false)
+        val src = r"""
+function writeX(o, v) { o.x = v; }
+function run() {
+    var o = { x: 42 };
+    writeX(o, 50);
+    Object.freeze(o);
+    writeX(o, 999);
+    return o.x;
+}
+var r = run();
+"""
+        expect(_eval_global_r(interp, src)).to_equal("50")
+        expect(_both_tiers(src, false)).to_equal("50")
+
+    it "resets shapes and bumps proto_epoch on GC object-ID reuse":
+        var interp = _make_interp(true, false)
+        val setup_src = r"""
+function Item(v) { this.v = v; }
+Item.prototype.getV = function() { return this.v; };
+function readItem(it) { return it.getV(); }
+var tmp = new Item(111);
+var r = readItem(tmp);
+tmp = null;
+"""
+        expect(_eval_global_r(interp, setup_src)).to_equal("111")
+        val epoch_before = interp.object_store.proto_epoch
+        val reclaimed = interp.collect_garbage()
+        expect(reclaimed).to_be_greater_than(0)
+        expect(interp.object_store.proto_epoch).to_be_greater_than(epoch_before)
+        val reuse_src = r"""
+function Other(v) { this.v = v; }
+Other.prototype.getV = function() { return this.v * 2; };
+var next_it = new Other(25);
+var r = readItem(next_it);
+"""
+        expect(_eval_global_r(interp, reuse_src)).to_equal("50")
+
+    it "unlocks plain-object bytecode IC with host_window_id >= 0 while preserving window reflection":
+        var interp = _make_interp(true, true)
+        val src = r"""
+var gx = 42;
+window.gy = 99;
+function Pair(a, b) {
+    this.a = a;
+    this.b = b;
+}
+Pair.prototype.total = function() { return this.a + this.b; };
+function sumPairs() {
+    var s = 0;
+    for (var i = 0; i < 10; i++) {
+        var p = new Pair(i, 10);
+        p.a = p.a + 1;
+        s = s + p.total();
+    }
+    return s;
+}
+var r = sumPairs() + ":" + window.gx + ":" + gy;
+"""
+        expect(_eval_global_r(interp, src)).to_equal("155:42:99")
+        expect(interp.object_store.is_special_object(interp.host_window_id)).to_equal(true)
+        var ic_hits = 0
+        for kind in interp.bc_ic_kind:
+            if kind > 0:
+                ic_hits = ic_hits + 1
+        expect(ic_hits).to_be_greater_than(2)
+        expect(_both_tiers(src, true)).to_equal("155:42:99")
+
+    it "accelerates dense integer-index GETI/SETI on arrays with safe fallback":
+        val src = r"""
+function run() {
+    var a = [10, 20, 30, 40];
+    var sum = 0;
+    for (var i = 0; i < a.length; i++) {
+        a[i] = a[i] + i;
+        sum = sum + a[i];
+    }
+    var oob = typeof a[99];
+    var neg = typeof a[-1];
+    a[6] = 5;
+    return sum + ":" + oob + ":" + neg + ":" + a[6];
+}
+var r = run();
+"""
+        expect(_both_tiers(src, true)).to_equal("106:undefined:undefined:5")
+
+    it "handles own-property CALLM reassignment, same-shape distinct closures, and non-callable overwrite":
+        val src = r"""
+function callM(o) { return o.m(); }
+function run() {
+    var o1 = { m: function() { return 1; } };
+    var o2 = { m: function() { return 2; } };
+    var s1 = callM(o1);
+    var s2 = callM(o2);
+    o1.m = function() { return 3; };
+    var s3 = callM(o1);
+    o1.m = 123;
+    var err = "none";
+    try {
+        callM(o1);
+    } catch (e) {
+        err = "caught";
+    }
+    return s1 + ":" + s2 + ":" + s3 + ":" + err;
+}
+var r = run();
+"""
+        expect(_both_tiers(src, true)).to_equal("1:2:3:caught")
+
+    it "keeps diverging ObjectStore shapes isolated without overwriting shape 0":
+        var interp = _make_interp(true, false)
+        val src = r"""
+function makeAB() { return { a: 1, b: 2 }; }
+function makeBC() { return { b: 10, c: 30 }; }
+function run() {
+    var o1 = makeAB();
+    var o2 = makeBC();
+    return o1.a + ":" + o1.b + ":" + (typeof o1.c) + "|" + (typeof o2.a) + ":" + o2.b + ":" + o2.c;
+}
+var r = run();
+"""
+        expect(_eval_global_r(interp, src)).to_equal("1:2:undefined|undefined:10:30")
+        expect(interp.object_store.shape_prop_offsets[0].len()).to_equal(0)
+        expect(_both_tiers(src, false)).to_equal("1:2:undefined|undefined:10:30")
+
+    it "prevents JS_BC_SETM ic_k==4 from bypassing inherited setters and defineProperty descriptors":
+        val src = r"""
+function setX(o, v) { o.x = v; }
+function run() {
+    var plainProto = {};
+    var o1 = Object.create(plainProto);
+    setX(o1, 11);
+    var setterLog = 0;
+    var setterProto = {
+        set x(v) { setterLog = v * 2; }
+    };
+    var o2 = Object.create(setterProto);
+    setX(o2, 77);
+    var accProto = {};
+    var accLog = 0;
+    Object.defineProperty(accProto, "x", {
+        get: function() { return accLog; },
+        set: function(v) { accLog = v + 100; },
+        configurable: true
+    });
+    var o3 = Object.create(accProto);
+    setX(o3, 5);
+    var ro = {};
+    Object.defineProperty(ro, "k", { value: 7, enumerable: false, configurable: false });
+    Object.defineProperty(ro, "k", { value: 88, configurable: true });
+    Object.freeze(ro);
+    function setK(o, v) { o.k = v; }
+    var kw = { k: 1 };
+    setK(kw, 2);
+    setK(ro, 99);
+    ro.k = 99;
+    return o1.x + ":" + setterLog + ":" + Object.prototype.hasOwnProperty.call(o2, "x") + ":" + o3.x + ":" + ro.k + ":" + Object.keys(ro).length;
+}
+var r = run();
+"""
+        expect(_both_tiers(src, true)).to_equal("11:154:false:105:7:0")
+
+    it "handles sparse array holes, delete a[i], and length truncation in bytecode":
+        val src = r"""
+function run() {
+    var a = [10, 20, 30, 40];
+    delete a[1];
+    var h1 = typeof a[1];
+    a.length = 2;
+    var h2 = typeof a[2];
+    var h3 = typeof a[3];
+    a[5] = 99;
+    var h4 = typeof a[4];
+    return h1 + ":" + h2 + ":" + h3 + ":" + h4 + ":" + a[5] + ":" + a.length;
+}
+var r = run();
+"""
+        expect(_both_tiers(src, true)).to_equal("undefined:undefined:undefined:undefined:99:6")
+
+describe "SimpleScriptDomVm SsShape and DomIdentityIndex fast paths":
+    it "shares SsShape descriptors across maps and handles diverging transitions without aliasing":
+        var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+        val src1 = """
+val m1 = {"x": 1, "y": 2}
+val m2 = {"x": 10, "y": 20}
+val m3 = {"x": 100, "z": 300}
+m1.x = 5
+"""
+        val ok = vm.execute(src1)
+        expect(ok).to_equal(true)
+        expect(vm.map_shape_ids.len()).to_equal(3)
+        expect(vm.map_shape_ids[0]).to_be_greater_than(0)
+        expect(vm.map_shape_ids[0]).to_equal(vm.map_shape_ids[1])
+        expect(vm.map_shape_ids[0] != vm.map_shape_ids[2]).to_equal(true)
+        expect(vm.ss_shape_offsets[0].len()).to_equal(0)
+        expect(vm._map_get_key(0, "x").as_int()).to_equal(5)
+        expect(vm._map_get_key(0, "z").kind).to_equal("none")
+        expect(vm._map_get_key(2, "y").kind).to_equal("none")
+        expect(vm._map_get_key(2, "z").as_int()).to_equal(300)
+        val src2 = """
+m2.z = 30
+"""
+        val ok2 = vm.execute(src2)
+        expect(ok2).to_equal(true)
+        expect(vm._map_get_key(1, "z").as_int()).to_equal(30)
+        expect(vm._map_get_key(0, "z").kind).to_equal("none")
+
+    it "keeps getElementById, querySelector, parentNode, and _commit_node coherent across mutations":
+        var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+        vm.install_document(_build_test_dom(), true)
+        val src = """
+val target = document.getElementById("item-5")
+val by_sel = document.querySelector("#item-5")
+target.setAttribute("class", "card active")
+val active_el = document.querySelector(".active")
+target.classList.add("hi")
+val has_hi = target.classList.contains("hi")
+target.classList.toggle("tog")
+val has_tog = target.classList.contains("tog")
+target.classList.remove("hi")
+val after_rm_hi = target.classList.contains("hi")
+target.style.setProperty("color", "red")
+val col_val = target.style.getPropertyValue("color")
+val rm_col = target.style.removeProperty("color")
+val col_after = target.style.getPropertyValue("color")
+target.setAttribute("id", "renamed-5")
+val gone = document.getElementById("item-5")
+val found_new = document.getElementById("renamed-5")
+found_new.id = "prop-renamed-5"
+val by_prop_id = document.getElementById("prop-renamed-5")
+val parent = by_prop_id.parentNode
+val extra = document.createElement("span")
+extra.setAttribute("id", "added-leaf")
+val ref_el = document.getElementById("item-0")
+parent.insertBefore(extra, ref_el)
+val added = document.getElementById("added-leaf")
+val first_child_id = parent.children[0].id
+parent.removeChild(added)
+val removed = document.getElementById("added-leaf")
+val rem_attr_el = document.getElementById("item-1")
+rem_attr_el.removeAttribute("id")
+val gone_item1 = document.getElementById("item-1")
+val compound_miss = document.querySelector("#item-2#item-3")
+by_prop_id.innerHTML = "<em id='inner-em'>ok</em>"
+val inner = document.getElementById("inner-em")
+"""
+        val ok = vm.execute(src)
+        expect(ok).to_equal(true)
+        expect(vm.var_index.contains_key("active_el")).to_equal(true)
+        expect(vm.var_values[vm.var_index["active_el"]].node_id).to_equal(15)
+        expect(vm.var_values[vm.var_index["by_sel"]].node_id).to_equal(15)
+        expect(vm.var_values[vm.var_index["has_hi"]].bool_val).to_equal(true)
+        expect(vm.var_values[vm.var_index["has_tog"]].bool_val).to_equal(true)
+        expect(vm.var_values[vm.var_index["after_rm_hi"]].bool_val).to_equal(false)
+        expect(vm.var_values[vm.var_index["col_val"]].as_text()).to_equal("red")
+        expect(vm.var_values[vm.var_index["rm_col"]].as_text()).to_equal("red")
+        expect(vm.var_values[vm.var_index["col_after"]].as_text()).to_equal("")
+        expect(vm.var_values[vm.var_index["gone"]].kind).to_equal("none")
+        expect(vm.var_values[vm.var_index["found_new"]].node_id).to_equal(15)
+        expect(vm.var_values[vm.var_index["by_prop_id"]].node_id).to_equal(15)
+        expect(vm.var_values[vm.var_index["parent"]].node_id).to_equal(3)
+        expect(vm.var_values[vm.var_index["first_child_id"]].as_text()).to_equal("added-leaf")
+        expect(vm.var_values[vm.var_index["removed"]].kind).to_equal("none")
+        expect(vm.var_values[vm.var_index["gone_item1"]].kind).to_equal("none")
+        expect(vm.var_values[vm.var_index["compound_miss"]].kind).to_equal("none")
+        expect(vm.var_values[vm.var_index["inner"]].node_id).to_be_greater_than(0)
+        vm._ensure_node_cache()
+        expect(vm.id_to_node_id.contains_key("item-5")).to_equal(false)
+        expect(vm.id_to_node_id.contains_key("item-1")).to_equal(false)
+        expect(vm.id_to_node_id.contains_key("prop-renamed-5")).to_equal(true)
+        expect(vm.id_to_node_id.contains_key("added-leaf")).to_equal(false)
+        expect(vm.id_to_node_id.contains_key("inner-em")).to_equal(true)
+
+    it "routes dom_api indexed helpers through DomIdentityIndex":
+        val root = _build_test_dom()
+        val gen = DomDocumentGeneration.create(1).unwrap()
+        val idx = dom_identity_index_build(root, gen).unwrap()
+        val by_id = document_get_element_by_id_indexed(root, idx, "item-7")
+        val by_sel = document_query_selector_indexed(root, idx, "#item-7")
+        expect(by_id.is_some()).to_equal(true)
+        expect(by_sel.is_some()).to_equal(true)
+        expect(by_id.unwrap().node_id).to_equal(by_sel.unwrap().node_id)
+        val p = node_parent_indexed(root, idx, by_id.unwrap())
+        expect(p.is_some()).to_equal(true)
+        expect(node_get_attribute(p.unwrap(), "id") ?? "").to_equal("list")
+        var updated = node_set_attribute(by_id.unwrap(), "data-v", "42")
+        val new_root = node_replace_indexed(root, idx, updated)
+        val refreshed = document_get_element_by_id_indexed(new_root, idx, "item-7")
+        expect(node_get_attribute(refreshed.unwrap(), "data-v") ?? "").to_equal("42")

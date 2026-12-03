@@ -23,8 +23,9 @@ to accept the matching fixtures and refuse the mismatches listed below.
 
 use std.spec.*
 use std.nogc_sync_mut.http_client.bounded_response_v1.{BoundedHttpReadV1}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1}
 use app.pkg.archive_integrity.{package_bytes_sha256}
-use app.release.archived_candidate_preflight.{ArchivedCandidateIdentity, ArchivedCandidateAcquisition, check_archived_candidate_identity, check_archived_candidate_qualification, check_archived_candidate_provider_metadata, plan_archived_candidate_provider_reads, plan_archived_candidate_metadata_targets, check_archived_candidate_provider_archive, check_archived_candidate_attempt_summary, check_archived_candidate_attempt_archive}
+use app.release.archived_candidate_preflight.{ArchivedCandidateIdentity, ArchivedCandidateAcquisition, check_archived_candidate_identity, check_archived_candidate_qualification, check_archived_candidate_provider_metadata, plan_archived_candidate_provider_reads, plan_archived_candidate_metadata_targets, check_archived_candidate_provider_archive, check_archived_candidate_attempt_summary, check_archived_candidate_attempt_archive, ArchivedCandidateMetadataAuthority, ArchivedCandidateMetadataResponse, plan_archived_candidate_scoped_metadata, check_archived_candidate_scoped_metadata_target, check_archived_candidate_scoped_metadata_pair}
 use app.release.policy.{CandidateManifest, ReleaseAdmission, candidate_identity}
 use app.release.support_policy.{parse_support_policy, required_support_json}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
@@ -80,6 +81,16 @@ fn _check_receipt(candidate: CandidateManifest, receipt: text) -> bool:
     val digest = _sha(receipt)
     check_archived_candidate_qualification(candidate, _admission(candidate, digest),
         _acquisition("7", WINDOWS, ARCHIVE, digest), text_to_bytes_linear(SUPPORT), text_to_bytes_linear(receipt)).is_ok()
+
+fn _metadata_authority() -> ArchivedCandidateMetadataAuthority:
+    ArchivedCandidateMetadataAuthority(credential_slot: "fixture-reader", repository: "ormastes/simple",
+        workflow: ".github/workflows/windows-candidate.yml", run_id: "42", run_attempt: "2", artifact_id: "7",
+        candidate_ref: "candidate/v1.0.0-rc.1/a002", commit_sha: COMMIT, api_address: "8.8.8.8")
+
+fn _metadata_response(target: BoundedHttpTargetV1, body: text) -> ArchivedCandidateMetadataResponse:
+    val wire = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.github+json\r\nContent-Length: " +
+        str(body.byte_len()) + "\r\nConnection: close\r\n\r\n" + body
+    ArchivedCandidateMetadataResponse(target: target, credential_slot: "fixture-reader", wire: text_to_bytes_linear(wire))
 
 fn _provider_run() -> text:
     "{\"id\":42,\"run_attempt\":2,\"head_sha\":\"" + COMMIT +
@@ -214,6 +225,69 @@ describe "Archived Windows candidate preflight":
         expect(plan_archived_candidate_metadata_targets(_candidate(), _pins("7"), "0.0.0.0").is_err()).to_equal(true)
         expect(plan_archived_candidate_metadata_targets(_candidate(), _pins("7"), "api.github.com").is_err()).to_equal(true)
         expect(plan_archived_candidate_metadata_targets(_candidate(), _pins("7/zip"), "192.0.2.10").is_err()).to_equal(true)
+
+    it "binds a nonsecret configured credential slot to exactly the approved metadata routes":
+        step("Select matching independent candidate and credential authority without reading a credential")
+        val candidate = _candidate()
+        val pins = _pins("7")
+        val authority = _metadata_authority()
+        val targets = plan_archived_candidate_scoped_metadata(candidate, pins, authority, "fixture-reader").unwrap()
+        expect(check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", targets.attempt).is_ok()).to_equal(true)
+        expect(check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", targets.artifact).is_ok()).to_equal(true)
+        step("Refuse other credential slots, repositories, attempts and nonpublic metadata dial addresses")
+        expect(plan_archived_candidate_scoped_metadata(candidate, pins, authority, "other-reader").is_err()).to_equal(true)
+        var wrong = authority
+        wrong.repository = "other/simple"
+        expect(plan_archived_candidate_scoped_metadata(candidate, pins, wrong, "fixture-reader").is_err()).to_equal(true)
+        wrong = authority
+        wrong.run_attempt = "3"
+        expect(plan_archived_candidate_scoped_metadata(candidate, pins, wrong, "fixture-reader").is_err()).to_equal(true)
+        for address in ["127.0.0.1", "10.1.2.3", "169.254.1.1", "192.168.1.1", "192.0.2.1", "0.0.0.0"]:
+            wrong = authority
+            wrong.api_address = address
+            expect(plan_archived_candidate_scoped_metadata(candidate, pins, wrong, "fixture-reader").is_err()).to_equal(true)
+        step("Refuse non-metadata routes, alternate hosts, ports and transport addresses")
+        var changed = targets.artifact
+        changed.path = changed.path + "/zip"
+        expect(check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", changed).is_err()).to_equal(true)
+        changed = targets.artifact
+        changed.host = "example.invalid"
+        expect(check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", changed).is_err()).to_equal(true)
+        changed = targets.artifact
+        changed.port = 444
+        expect(check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", changed).is_err()).to_equal(true)
+        changed = targets.artifact
+        changed.address = "1.1.1.1"
+        expect(check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", changed).is_err()).to_equal(true)
+        changed = targets.artifact
+        changed.tls = false
+        expect(check_archived_candidate_scoped_metadata_target(candidate, pins, authority, "fixture-reader", changed).is_err()).to_equal(true)
+
+    it "validates the scoped framed response pair before interpreting provider metadata":
+        step("Associate bounded synthetic responses with their exact attempt and artifact requests")
+        val candidate = _candidate()
+        val pins = _pins("7")
+        val authority = _metadata_authority()
+        val targets = plan_archived_candidate_scoped_metadata(candidate, pins, authority, "fixture-reader").unwrap()
+        val attempt = _metadata_response(targets.attempt, _provider_run())
+        val artifact = _metadata_response(targets.artifact, _provider_artifact())
+        expect(check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, attempt, artifact).is_ok()).to_equal(true)
+        step("Refuse swapped response association, mixed credential scope, and mismatched exact artifact identity")
+        expect(check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, artifact, attempt).is_err()).to_equal(true)
+        var changed = artifact
+        changed.credential_slot = "other-reader"
+        expect(check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, attempt, changed).is_err()).to_equal(true)
+        changed = _metadata_response(targets.artifact, _provider_artifact().replace("\"id\":7", "\"id\":8"))
+        expect(check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, attempt, changed).is_err()).to_equal(true)
+        step("Refuse trailing or truncated frame data even when the original response was valid")
+        changed = artifact
+        var extra = changed.wire
+        extra.push(32u8)
+        changed.wire = extra
+        expect(check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, attempt, changed).is_err()).to_equal(true)
+        changed = artifact
+        changed.wire = text_to_bytes_linear("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.github+json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{")
+        expect(check_archived_candidate_scoped_metadata_pair(candidate, pins, authority, attempt, changed).is_err()).to_equal(true)
 
     it "admits only bounded explicit GitHub JSON response framing":
         step("Accept a small JSON response with an explicit UTF-8 media type")

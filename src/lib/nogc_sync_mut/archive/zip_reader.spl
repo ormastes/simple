@@ -17,7 +17,7 @@ use std.common.crypto.crc32.{crc32, crc32_init, crc32_update_portable, crc32_fin
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.crypto.sha256.{sha256_stream_v1_new}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
-use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_read_exact_at, retained_file_identity_unchanged}
+use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_read_exact_at, retained_file_identity_unchanged, retained_file_open_under_root_v1}
 
 # ============================================================================
 # Constants
@@ -579,4 +579,25 @@ pub fn verify_retained_zip_member_readback(file: RetainedFile, expected: Retaine
     retained_file_identity_unchanged(file)?
     if (hash.finish_hex() ?? "") != expected.sha256:
         return Err("ZIP_RETAINED_MEMBER_READBACK_DIGEST")
+    Ok(true)
+
+# Read back the exact approved named members of a privately owned flat stage.
+# The caller must retain exclusive stage ownership until promotion. This does
+# not enumerate unlisted entries, write files, or confer activation authority.
+@allow(primitive_api) # reason: predicate returns true only after all approved named member readbacks succeed; typed errors convey every refusal
+pub fn verify_retained_zip_stage_members(root: text, expected: [RetainedZipMemberDigest]) -> Result<bool, text>:
+    if expected.len() == 0 or expected.len() > 256:
+        return Err("ZIP_RETAINED_STAGE_MEMBER_COUNT")
+    var seen: [text] = []
+    for member in expected:
+        val key = member.name.lower()
+        if not _retained_zip_flat_name(member.name) or seen.contains(key) or not sha256_lower_hex_valid(member.sha256):
+            return Err("ZIP_RETAINED_STAGE_MEMBER_IDENTITY")
+        seen.push(key)
+    for member in expected:
+        var file = retained_file_open_under_root_v1(root, member.name, member.size)?
+        val result = verify_retained_zip_member_readback(file, member)
+        if not file.close():
+            return Err("ZIP_RETAINED_STAGE_MEMBER_CLOSE")
+        result?
     Ok(true)
