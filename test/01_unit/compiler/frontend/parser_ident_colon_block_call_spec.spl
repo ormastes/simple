@@ -1,0 +1,70 @@
+# Bare identifier colon-block sugar (`before_each:`, `after_each:`, `before_all:`,
+# `after_all:`, and module-level `hook:`) parses as a zero-arg call with a
+# ColonBlock lambda, while inline `foo: bar` remains a parse error.
+#
+# @cover src/compiler/10.frontend/core/parser_stmts.spl
+# @cover src/compiler/10.frontend/core/_ParserDecls/enum_module_body.spl
+
+use std.spec.{describe, it, expect}
+use compiler.core.ast.{
+    EXPR_CALL, EXPR_IDENT, EXPR_LAMBDA,
+    STMT_EXPR,
+    expr_get_tag, expr_get_str, expr_get_left, expr_get_args, expr_get_int,
+    stmt_get_tag, stmt_get_expr,
+    decl_get_body, module_get_decls
+}
+use compiler.core.parser.{parse_module_silent_checked}
+
+fn _expect_colon_block_call(call_expr: i64, expected_name: text):
+    expect(expr_get_tag(call_expr)).to_equal(EXPR_CALL)
+    val callee = expr_get_left(call_expr)
+    expect(expr_get_tag(callee)).to_equal(EXPR_IDENT)
+    expect(expr_get_str(callee)).to_equal(expected_name)
+    val args = expr_get_args(call_expr)
+    expect(args.len()).to_equal(1)
+    val lam = args[0]
+    expect(expr_get_tag(lam)).to_equal(EXPR_LAMBDA)
+    expect(expr_get_int(lam)).to_equal(1)
+
+describe "bare identifier colon-block call parsing":
+    it "parses before_each/after_each/before_all/after_all inside a block":
+        val src =
+            "fn suite():\n" +
+            "    before_all:\n" +
+            "        pass\n" +
+            "    after_all:\n" +
+            "        pass\n" +
+            "    before_each:\n" +
+            "        pass\n" +
+            "    after_each:\n" +
+            "        pass\n"
+        val failed = parse_module_silent_checked(src, "ident_colon_stmt.spl")
+        expect(failed).to_equal(false)
+        val decls = module_get_decls()
+        expect(decls.len()).to_equal(1)
+        val body = decl_get_body(decls[0])
+        expect(body.len()).to_equal(4)
+        expect(stmt_get_tag(body[0])).to_equal(STMT_EXPR)
+        _expect_colon_block_call(stmt_get_expr(body[0]), "before_all")
+        _expect_colon_block_call(stmt_get_expr(body[1]), "after_all")
+        _expect_colon_block_call(stmt_get_expr(body[2]), "before_each")
+        _expect_colon_block_call(stmt_get_expr(body[3]), "after_each")
+
+    it "parses module-level bare identifier colon-block calls":
+        val src =
+            "before_all:\n" +
+            "    pass\n"
+        val failed = parse_module_silent_checked(src, "ident_colon_module.spl")
+        expect(failed).to_equal(false)
+        val decls = module_get_decls()
+        expect(decls.len()).to_equal(1)
+        val decl_body = decl_get_body(decls[0])
+        expect(decl_body.len()).to_equal(1)
+        _expect_colon_block_call(decl_body[0], "before_all")
+
+    it "still rejects inline `foo: bar` without a newline":
+        val src =
+            "fn bad():\n" +
+            "    foo: bar\n"
+        val failed = parse_module_silent_checked(src, "inline_colon_bad.spl")
+        expect(failed).to_equal(true)

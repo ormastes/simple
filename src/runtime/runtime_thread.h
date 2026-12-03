@@ -74,6 +74,7 @@ int64_t rt_pool_get_parallelism(void);
 int64_t rt_pool_uses_global_fifo_queue(void);
 int64_t rt_pool_uses_work_stealing(void);
 int64_t rt_pool_safepoint(void);
+int64_t rt_pool_worker_active(void);
 int64_t rt_pool_submitted_count(void);
 int64_t rt_pool_completed_count(void);
 int64_t rt_pool_pending_count(void);

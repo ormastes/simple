@@ -6,7 +6,7 @@ use app.pkg.archive_host.{PackageArchiveHost, PackageHostCompatibility, collect_
 use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.archive_selection.{PackageArchiveRequest, PackageArchiveSelection}
 use app.pkg.register.{validate_registration_package}
-use app.pkg.registry_apply.{RegistryPackageInstallResult, apply_registry_install_plan, apply_offline_registry_install_plan, _apply_registry_graph_plan, _registry_generation_parent}
+use app.pkg.registry_apply.{RegistryPackageInstallResult, _apply_registry_install_plan_with_work, _apply_registry_graph_plan_with_work, _registry_generation_parent}
 use app.pkg.registry_binding.{load_package_registry_binding}
 use app.pkg.registry_graph_activation.{registry_root_has_active_graph}
 use app.pkg.registry_graph_lock.{PackageRegistryGraphLock, REGISTRY_GRAPH_LOCK_MAX_BYTES, decode_registry_graph_lock, write_registry_graph_lock_noreplace}
@@ -19,7 +19,7 @@ use app.pkg.registry_snapshot.{PackageShardRequest}
 use app.pkg.version.{is_exact_package_semver}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.path_pure.{path_basename}
-use app.pkg.registry_install_observation.{RegistryInstallObservation, registry_install_observation, registry_install_summary}
+use app.pkg.registry_install_observation.{RegistryInstallObservation, RegistryApplyWork, registry_install_observation, registry_install_summary_with_work}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.value.{SdnValue}
 use std.log.{error}
@@ -39,6 +39,7 @@ struct RegistryInstallOptions:
     preference_lock_path: text?
     frozen: bool
     observe_stages: bool
+    observe_work: bool
 
 fn is_registry_install_request(args: [text]) -> bool:
     for arg in args:
@@ -58,6 +59,7 @@ fn parse_registry_install_arguments(args: [text]) -> Result<RegistryInstallOptio
     var preference_lock_path: text? = None
     var frozen = false
     var observe_stages = false
+    var observe_work = false
     for arg in args:
         if arg.starts_with("@") and selector == "":
             selector = arg
@@ -77,6 +79,8 @@ fn parse_registry_install_arguments(args: [text]) -> Result<RegistryInstallOptio
             preference_lock_path = Some(path)
         elif arg == "--observe-stages" and not observe_stages:
             observe_stages = true
+        elif arg == "--observe-work" and not observe_work:
+            observe_work = true
         elif arg == "--frozen" and not frozen:
             frozen = true
         elif arg.starts_with("--registry=") and registry == "":
@@ -128,18 +132,25 @@ fn parse_registry_install_arguments(args: [text]) -> Result<RegistryInstallOptio
         phase = Some(PackageDescriptorPhase(schema: "simple-bootstrap-phase/1", number: phase_number))
     val request = PackageArchiveRequest(role: "distribution", profile: "release", phase: phase)
     Ok(RegistryInstallOptions(binding_path: binding, toolchain_version_path: toolchain, identity: identity,
-        request: request, snapshot_directory: snapshot_directory, lock_path: lock_path, preference_lock_path: preference_lock_path, frozen: frozen, observe_stages: observe_stages))
+        request: request, snapshot_directory: snapshot_directory, lock_path: lock_path, preference_lock_path: preference_lock_path, frozen: frozen, observe_stages: observe_stages, observe_work: observe_work))
 
 fn run_registry_install_command(args: [text], as_json: bool) -> i64:
     match _install_registry_release(args):
         case Ok(result):
-            print registry_install_summary(result.0, result.1, as_json, result.2, result.3)
+            print registry_install_summary_with_work(result.status, result.digest, as_json, result.observe_stages, result.stages, result.work)
             0
         case Err(reason):
             error("pkg", "pkg install: {reason}")
             1
 
-fn _install_registry_release(args: [text]) -> Result<(text, text, bool, RegistryInstallObservation?), text>:
+struct RegistryInstallCommandResult:
+    status: text
+    digest: text
+    observe_stages: bool
+    stages: RegistryInstallObservation?
+    work: RegistryApplyWork?
+
+fn _install_registry_release(args: [text]) -> Result<RegistryInstallCommandResult, text>:
     val options = parse_registry_install_arguments(args)?
     val start_ns = _registry_stage_clock(options.observe_stages)
     val binding = load_package_registry_binding(options.binding_path, options.identity.registry)?
@@ -177,17 +188,23 @@ fn _install_registry_release(args: [text]) -> Result<(text, text, bool, Registry
                 case Some(path): write_registry_graph_lock_noreplace(path_parent(path), path_basename(path), graph.graph, lock_inputs)?
                 case None: ()
         val planning_end_ns = _registry_stage_clock(options.observe_stages)
-        val status = _apply_registry_graph_plan(graph, host, limits, 15000, options.snapshot_directory)?
+        val applied = _apply_registry_graph_plan_with_work(graph, host, limits, 15000, options.snapshot_directory, options.observe_work)?
         val stages = registry_install_observation(start_ns, planning_end_ns, _registry_stage_clock(options.observe_stages))
-        return Ok((status, root.plan.selection.artifact.sha256, options.observe_stages, stages))
+        return Ok(RegistryInstallCommandResult(status: applied.0, digest: root.plan.selection.artifact.sha256,
+            observe_stages: options.observe_stages, stages: stages, work: applied.1))
     val planning_end_ns = _registry_stage_clock(options.observe_stages)
     val result = match source:
-        case PackageRegistryMetadataSource.Offline(directory): apply_offline_registry_install_plan(root.plan, host, limits, directory)
-        case PackageRegistryMetadataSource.Https(_): apply_registry_install_plan(root.plan, host, limits, 15000)
+        case PackageRegistryMetadataSource.Offline(directory): _apply_registry_install_plan_with_work(root.plan, host, limits, 0, Some(directory), options.observe_work)
+        case PackageRegistryMetadataSource.Https(_): _apply_registry_install_plan_with_work(root.plan, host, limits, 15000, None, options.observe_work)
     val stages = registry_install_observation(start_ns, planning_end_ns, _registry_stage_clock(options.observe_stages))
-    match result?:
-        case RegistryPackageInstallResult.AlreadyActive(active): Ok(("already_active", active.pointer.archive_sha256, options.observe_stages, stages))
-        case RegistryPackageInstallResult.Activated(active): Ok(("activated", active.prepared.archive_sha256, options.observe_stages, stages))
+    val applied = result?
+    match applied.0:
+        case RegistryPackageInstallResult.AlreadyActive(active):
+            Ok(RegistryInstallCommandResult(status: "already_active", digest: active.pointer.archive_sha256,
+                observe_stages: options.observe_stages, stages: stages, work: applied.1))
+        case RegistryPackageInstallResult.Activated(active):
+            Ok(RegistryInstallCommandResult(status: "activated", digest: active.prepared.archive_sha256,
+                observe_stages: options.observe_stages, stages: stages, work: applied.1))
 
 fn _registry_stage_clock(observe: bool) -> i64:
     if observe:

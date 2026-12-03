@@ -847,6 +847,9 @@ pub fn compile_function_body<M: Module>(
     // inline array accessor fast paths emit `u32 len@8; items@16` instead of
     // the hosted `u64 len@8; data*@24` layout.
     fam_arrays: bool,
+    // True when the in-process JIT backend owns the module
+    // (`CodegenBackend::jit_runtime_errors`). Threaded into `InstrContext`.
+    jit_runtime_errors: bool,
     // The function's live-in sets when the caller already has them (the
     // JIT computes them on a helper thread, off the translation path).
     live_ins: Option<HashMap<BlockId, HashSet<VReg>>>,
@@ -891,6 +894,7 @@ pub fn compile_function_body<M: Module>(
     // Nil-flag provenance; see InstrContext::nil_tainted.
     let mut nil_tainted: HashMap<VReg, (BlockId, cranelift_codegen::ir::Value)> = HashMap::new();
     let mut nil_tainted_locals: HashMap<usize, (BlockId, cranelift_codegen::ir::Value)> = HashMap::new();
+    let mut pool_worker_flag: Option<cranelift_codegen::ir::Value> = None;
     // Dynamically-created variables for local indices not in the pre-allocated `variables` map
     let mut extra_variables: HashMap<usize, cranelift_frontend::Variable> = HashMap::new();
     // Reverse map: VReg → local_index (populated by Load, used by push to store back)
@@ -1341,12 +1345,14 @@ pub fn compile_function_body<M: Module>(
                     vreg_types: &mut vreg_types,
                     nil_tainted: &mut nil_tainted,
                     nil_tainted_locals: &mut nil_tainted_locals,
+                    pool_worker_flag: &mut pool_worker_flag,
                     fn_arities,
                     ambiguous_names,
                     enum_defs,
                     tag_runtime_pool_join_result,
                     baremetal,
                     fam_arrays,
+                    jit_runtime_errors,
                 };
                 compile_yield(&mut instr_ctx, &mut builder, *value)?;
                 // Sync vreg_values → Variables after yield
@@ -1387,12 +1393,14 @@ pub fn compile_function_body<M: Module>(
                     vreg_types: &mut vreg_types,
                     nil_tainted: &mut nil_tainted,
                     nil_tainted_locals: &mut nil_tainted_locals,
+                    pool_worker_flag: &mut pool_worker_flag,
                     fn_arities,
                     ambiguous_names,
                     enum_defs,
                     tag_runtime_pool_join_result,
                     baremetal,
                     fam_arrays,
+                    jit_runtime_errors,
                 };
                 compile_instruction(&mut instr_ctx, &mut builder, inst)?;
                 decode_float_call_result(&mut builder, inst, &mut vreg_values, &vreg_types);

@@ -1568,6 +1568,21 @@ impl Lowerer {
 
     /// Peel `HirType::Pointer` wrappers (`T?`, `&T`, etc.) from a pattern slot
     /// type so enum/struct/sequence disambiguation sees the underlying type.
+    /// True when one of the layers `unwrap_slot_type_id` strips from `ty` is
+    /// a source Optional (`T?`), so a value of that type may be nil.
+    pub(crate) fn slot_type_is_optional(&self, mut ty: TypeId) -> bool {
+        for _ in 0..4 {
+            if self.module.types.optional_inner(ty).is_some() {
+                return true;
+            }
+            match self.module.types.get(ty) {
+                Some(HirType::Pointer { inner, .. }) => ty = *inner,
+                _ => break,
+            }
+        }
+        false
+    }
+
     pub(crate) fn unwrap_slot_type_id(&self, mut ty: TypeId) -> TypeId {
         for _ in 0..4 {
             match self.module.types.get(ty) {
@@ -2598,21 +2613,154 @@ impl Lowerer {
         };
         let slot_types: Vec<TypeId> = (0..slots.len()).map(element_ty).collect();
 
-        let mut combined: Option<HirExpr> = None;
-        if is_array {
-            let has_rest = patterns.iter().any(|p| matches!(p, Pattern::Rest));
-            let (op, want) = if has_rest {
-                (BinOp::GtEq, (patterns.len() - 1) as i64)
+        // A sequence pattern matches a sequence of its own length. The test
+        // leads the condition, so a pattern of the wrong length never reads
+        // an element. Without it a tuple pattern longer than the tuple read
+        // past its end: the element came back nil and the arm was taken with
+        // nil bindings (`case (a, b, c)` on a 2-tuple printed "three"), and
+        // once that read is an error the program stopped where the
+        // interpreter takes the next arm.
+        //
+        // The subject need not be a sequence at all (`case (0, y)` on `5`,
+        // the nested `(0, b)` of `((0, b), c)` on `(1, 2)`). A subject
+        // declared as a raw scalar cannot match and is never handed to a
+        // length reader, which would take its raw word for a handle. Any
+        // other subject not declared as the sequence is asked through the
+        // type-checked readers `rt_tuple_len` (-1 for a non-tuple) and, for a
+        // tuple pattern,
+        // `rt_array_len_safe` (0 for a non-array); `rt_array_len` is inlined
+        // unchecked by the JIT and faults on a non-heap value, so an array
+        // pattern rules those out first.
+        // Bug: doc/08_tracking/bug/jit_tuple_pattern_no_arity_test_2026-12-03.md
+        let has_rest = patterns.iter().any(|p| matches!(p, Pattern::Rest));
+        let fixed = patterns.len() - usize::from(has_rest);
+        let declared = self.module.types.get(resolved_seq_ty);
+        if matches!(
+            resolved_seq_ty,
+            TypeId::BOOL
+                | TypeId::I8
+                | TypeId::I16
+                | TypeId::I32
+                | TypeId::I64
+                | TypeId::U8
+                | TypeId::U16
+                | TypeId::U32
+                | TypeId::U64
+                | TypeId::F32
+                | TypeId::F64
+                | TypeId::STRING
+        ) {
+            return Some(HirExpr {
+                kind: HirExprKind::Bool(false),
+                ty: TypeId::BOOL,
+            });
+        }
+        let op = if has_rest { BinOp::GtEq } else { BinOp::Eq };
+        let len_test = |reader: &str| HirExpr {
+            kind: HirExprKind::Binary {
+                op,
+                left: Box::new(HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: reader.to_string(),
+                        args: vec![slot.clone()],
+                    },
+                    ty: TypeId::I64,
+                }),
+                right: Box::new(Self::seq_i64_const(fixed as i64)),
+            },
+            ty: TypeId::BOOL,
+        };
+        let either = |left: HirExpr, right: HirExpr| HirExpr {
+            kind: HirExprKind::Binary {
+                op: BinOp::Or,
+                left: Box::new(left),
+                right: Box::new(right),
+            },
+            ty: TypeId::BOOL,
+        };
+        let mut combined: Option<HirExpr> = if is_array {
+            if matches!(declared, Some(HirType::Array { .. })) {
+                // Declared an array: the inlined reader, as before.
+                Some(len_test("rt_array_len"))
             } else {
-                (BinOp::Eq, patterns.len() as i64)
+                // Not declared an array: only an array matches. A heap
+                // value of another type (text, dict, tuple, object, enum,
+                // closure) has its own word at the length's offset, which
+                // the inlined `rt_array_len` would take for a length, and nil
+                // or a scalar is no pointer at all. `rt_value_is_array` (one
+                // validated header check, Rust and C runtimes) rules both
+                // out before the reader runs. `rt_array_len_safe` cannot
+                // replace the pair: it answers 0 for every non-array, so `[]`
+                // would match them all.
+                let is_array = HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: "rt_value_is_array".to_string(),
+                        args: vec![slot.clone()],
+                    },
+                    ty: TypeId::BOOL,
+                };
+                Some(HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: BinOp::And,
+                        left: Box::new(is_array),
+                        right: Box::new(len_test("rt_array_len")),
+                    },
+                    ty: TypeId::BOOL,
+                })
+            }
+        } else {
+            let declared_arity = match declared {
+                Some(HirType::Tuple(types)) => Some(types.len()),
+                Some(HirType::LabeledTuple(fields)) => Some(fields.len()),
+                _ => None,
             };
-            combined = Some(HirExpr {
-                kind: HirExprKind::Binary {
-                    op,
-                    left: Box::new(Self::array_len_expr(slot)),
-                    right: Box::new(Self::seq_i64_const(want)),
+            // A subject declared as a tuple of this arity needs no test.
+            // Otherwise: a runtime tuple, or an array that flowed into a
+            // tuple slot. `rt_array_len_safe` answers 0 for a non-array, so
+            // it is asked only for a pattern with at least one element.
+            if declared_arity.is_some_and(|n| if has_rest { n >= fixed } else { n == fixed }) {
+                None
+            } else if fixed == 0 {
+                Some(len_test("rt_tuple_len"))
+            } else {
+                Some(either(len_test("rt_tuple_len"), len_test("rt_array_len_safe")))
+            }
+        };
+
+        // A subject declared `T?` over an array or a tuple can be nil, and
+        // the declared-shape tests above (the inlined length reader, or none
+        // at all for a tuple of the right arity) do not reject it: `case
+        // (a, b)` matched a nil `(i64, i64)?`. Only an optional layer costs
+        // the test; a plain array or tuple subject lowers as before.
+        if self.slot_type_is_optional(seq_ty)
+            && matches!(
+                declared,
+                Some(HirType::Array { .. } | HirType::Tuple(_) | HirType::LabeledTuple(_))
+            )
+        {
+            let not_nil = HirExpr {
+                kind: HirExprKind::Unary {
+                    op: UnaryOp::Not,
+                    operand: Box::new(HirExpr {
+                        kind: HirExprKind::BuiltinCall {
+                            name: "rt_value_is_nil".to_string(),
+                            args: vec![slot.clone()],
+                        },
+                        ty: TypeId::BOOL,
+                    }),
                 },
                 ty: TypeId::BOOL,
+            };
+            combined = Some(match combined {
+                None => not_nil,
+                Some(test) => HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: BinOp::And,
+                        left: Box::new(not_nil),
+                        right: Box::new(test),
+                    },
+                    ty: TypeId::BOOL,
+                },
             });
         }
 

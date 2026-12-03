@@ -1795,6 +1795,15 @@ int64_t rt_pool_safepoint(void) {
     return pool_safepoint_yield_worker();
 }
 
+/* Nonzero when the calling thread is a pool worker. The answer is constant
+ * for the life of a thread: the flag is set once, in rt_pool_worker_main
+ * before the first task runs, and never cleared. Compiled code may therefore
+ * read it once per function activation and skip the per-back-edge
+ * rt_pool_safepoint call (a no-op on every other thread) while it is 0. */
+int64_t rt_pool_worker_active(void) {
+    return g_pool_worker_tls ? 1 : 0;
+}
+
 int64_t rt_pool_submit(int64_t arg0, int64_t arg1) {
     int64_t closure_ptr = (arg1 != 0) ? arg1 : arg0;
     if (!closure_ptr) return 0;

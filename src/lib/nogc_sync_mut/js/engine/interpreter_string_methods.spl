@@ -898,6 +898,123 @@ impl JsInterpreter:
             i = i + 1
         false
 
+    me _ensure_bc_ic_base(code_idx: i64, instr_count: i64) -> i64:
+        while self.bc_ic_code_base.len() <= code_idx:
+            self.bc_ic_code_base.push(-1)
+        val existing = self.bc_ic_code_base[code_idx]
+        if existing >= 0:
+            return existing
+        val ic_base = self.bc_ic_kind.len()
+        self.bc_ic_code_base[code_idx] = ic_base
+        var i = 0
+        while i < instr_count:
+            self.bc_ic_kind.push(0)
+            self.bc_ic_shape.push(-1)
+            self.bc_ic_epoch.push(-1)
+            self.bc_ic_slot_or_fn.push(-1)
+            self.bc_ic_holder.push(-1)
+            self.bc_ic_recv_proto.push(-1)
+            i = i + 1
+        ic_base
+
+    me _sync_host_special_objects():
+        if (self.host_window_id == self.bc_synced_win_id
+                and self.host_document_id == self.bc_synced_doc_id
+                and self.host_body_id == self.bc_synced_body_id
+                and self.host_location_id == self.bc_synced_loc_id
+                and self.host_navigator_id == self.bc_synced_nav_id
+                and self.host_chrome_id == self.bc_synced_chrome_id
+                and self.host_session_storage_id == self.bc_synced_sstorage_id
+                and self.host_local_storage_id == self.bc_synced_lstorage_id
+                and self.host_promise_id == self.bc_synced_promise_id
+                and self.host_dom_bridge_generation == self.bc_synced_dom_gen
+                and self.host_dom_element_ids.len() == self.bc_synced_dom_len):
+            return
+        self.object_store.mark_special_object(self.host_window_id)
+        self.object_store.mark_special_object(self.host_document_id)
+        self.object_store.mark_special_object(self.host_body_id)
+        self.object_store.mark_special_object(self.host_location_id)
+        self.object_store.mark_special_object(self.host_navigator_id)
+        self.object_store.mark_special_object(self.host_chrome_id)
+        self.object_store.mark_special_object(self.host_session_storage_id)
+        self.object_store.mark_special_object(self.host_local_storage_id)
+        self.object_store.mark_special_object(self.host_promise_id)
+        self.object_store.mark_special_object(self.host_dom_element_list_id)
+        var ei = 0
+        while ei < self.host_dom_element_ids.len():
+            self.object_store.mark_special_object(self.host_dom_element_ids[ei])
+            ei = ei + 1
+        var si = 0
+        while si < self.host_dom_style_ids.len():
+            self.object_store.mark_special_object(self.host_dom_style_ids[si])
+            si = si + 1
+        self.bc_synced_win_id = self.host_window_id
+        self.bc_synced_doc_id = self.host_document_id
+        self.bc_synced_body_id = self.host_body_id
+        self.bc_synced_loc_id = self.host_location_id
+        self.bc_synced_nav_id = self.host_navigator_id
+        self.bc_synced_chrome_id = self.host_chrome_id
+        self.bc_synced_sstorage_id = self.host_session_storage_id
+        self.bc_synced_lstorage_id = self.host_local_storage_id
+        self.bc_synced_promise_id = self.host_promise_id
+        self.bc_synced_dom_gen = self.host_dom_bridge_generation
+        self.bc_synced_dom_len = self.host_dom_element_ids.len()
+
+    fn _bc_is_plain_fast_obj(obj_id: i64) -> bool:
+        if obj_id < 1:
+            return false
+        if (obj_id == self.host_window_id or obj_id == self.host_document_id
+                or obj_id == self.host_body_id or obj_id == self.host_location_id
+                or obj_id == self.host_navigator_id or obj_id == self.host_chrome_id
+                or obj_id == self.host_session_storage_id or obj_id == self.host_local_storage_id
+                or obj_id == self.host_promise_id or obj_id == self.host_dom_element_list_id):
+            return false
+        if self.margs_obj.len() > 0 and (self.margs_index.get(obj_id) ?? -1) >= 0:
+            return false
+        not self.object_store.is_special_object(obj_id)
+
+    me _bc_store_ctor_cache(fn_id: i64, proto_id: i64, epoch: i64):
+        if fn_id < 0:
+            return
+        while self.ctor_cache_proto_id.len() <= fn_id:
+            self.ctor_cache_proto_id.push(-2)
+            self.ctor_cache_epoch.push(-1)
+        self.ctor_cache_proto_id[fn_id] = proto_id
+        self.ctor_cache_epoch[fn_id] = epoch
+
+    fn _bc_obj_proto_id(oid: i64) -> i64:
+        if oid >= 1 and oid <= self.object_store.obj_proto_ids.len():
+            val cached = self.object_store.obj_proto_ids[oid - 1]
+            if cached >= 1:
+                return cached
+        val pslot = self.object_store.find_prop_slot(oid, "__proto__")
+        if pslot >= 0:
+            return _get_obj_id(self.object_store.prop_values[pslot])
+        -1
+
+    me _bc_proto_lookup_holder(obj_id: i64, property: text) -> (i64, i64, i64):
+        """Returns (global_slot, holder_oid_or_neg1_for_own, slot_offset_in_holder)."""
+        val own_slot = self.object_store.find_prop_slot(obj_id, property)
+        if own_slot >= 0:
+            val own_off = self.object_store.slot_offset_in_obj(obj_id, property)
+            return (own_slot, -1, own_off)
+        var cur_id = self._bc_obj_proto_id(obj_id)
+        var depth = 0
+        while cur_id >= 1 and depth < 64:
+            if not self._bc_is_plain_fast_obj(cur_id):
+                return (-1, -1, -1)
+            self.object_store.mark_proto_object(cur_id)
+            val pslot = self.object_store.find_prop_slot(cur_id, property)
+            if pslot >= 0:
+                val poff = self.object_store.slot_offset_in_obj(cur_id, property)
+                return (pslot, cur_id, poff)
+            val next_id = self._bc_obj_proto_id(cur_id)
+            if next_id == cur_id:
+                return (-1, -1, -1)
+            cur_id = next_id
+            depth = depth + 1
+        (-1, -1, -1)
+
     me _register_bc_code(code: JsCode) -> i64:
         var sub_indices: [i64] = []
         var i = 0
@@ -973,12 +1090,14 @@ impl JsInterpreter:
         val saved_args_top = self.bc_call_args_top
         val saved_nesting = self.js_nesting
         var steps = self.execution_steps_remaining
+        self._sync_host_special_objects()
 
         var sp: i64 = 0
         var code_idx = entry_code_idx
         var fn_id = entry_fn_id
         var code = self.bytecode.codes[code_idx]
         var ops = code.ops
+        var ic_base = self._ensure_bc_ic_base(code_idx, ops.len() / JS_BC_WIDTH)
         var const_tags = code.const_tags
         var const_nums = code.const_nums
         var const_ints = code.const_ints
@@ -1125,6 +1244,7 @@ impl JsInterpreter:
                     frame_args_obj = self.bc_stack_args_obj[abs_sp]
                     code = self.bytecode.codes[code_idx]
                     ops = code.ops
+                    ic_base = self._ensure_bc_ic_base(code_idx, ops.len() / JS_BC_WIDTH)
                     const_tags = code.const_tags
                     const_nums = code.const_nums
                     const_ints = code.const_ints
@@ -1562,6 +1682,7 @@ impl JsInterpreter:
                 frame_args_obj = self.bc_stack_args_obj[abs_sp]
                 code = self.bytecode.codes[code_idx]
                 ops = code.ops
+                ic_base = self._ensure_bc_ic_base(code_idx, ops.len() / JS_BC_WIDTH)
                 const_tags = code.const_tags
                 const_nums = code.const_nums
                 const_ints = code.const_ints
@@ -1587,7 +1708,10 @@ impl JsInterpreter:
                 val dst = base + ops[at + 1]
                 val gname = names[ops[at + 5]]
                 var resolved = false
-                if ops[at + 4] == 0 and self.env_stack.frames.len() > 0:
+                if self.env_stack.has_global_lexical(gname):
+                    _bc_unbox(r_tags, r_nums, r_ints, r_vals, dst, self.env_stack.global_lexical[gname])
+                    resolved = true
+                elif ops[at + 4] == 0 and not self._host_global_attached(gname) and self.env_stack.frames.len() > 0:
                     val gframe = self.env_stack.frames[global_scope]
                     if gframe.bindings.has(gname):
                         val gv = gframe.bindings[gname]
@@ -1609,6 +1733,15 @@ impl JsInterpreter:
                         self.bc_call_args_top = saved_args_top
                         self.js_nesting = saved_nesting
                         return gres
+                    if self.execution_limit_hit:
+                        self.execution_steps_remaining = 0
+                        self.bc_reg_top = saved_top
+                        self.bc_stack_top = saved_sp
+                        self.bc_call_args_top = saved_args_top
+                        self.js_nesting = saved_nesting
+                        self.control_thrown = false
+                        self.thrown_value = _BC_UNDEF
+                        return Err(js_script_error("RangeError: Script execution step limit reached"))
                     if self.control_thrown:
                         thrown_val = self.thrown_value
                         self.control_thrown = false
@@ -1621,7 +1754,20 @@ impl JsInterpreter:
             elif op == JS_BC_PUTG:
                 val v = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1])
                 val gname = names[ops[at + 5]]
-                self.env_stack.define_var(global_scope, gname, v)
+                val decl_kind = ops[at + 3]
+                if decl_kind == 2:
+                    self.env_stack.define_global_lexical(gname, v, false)
+                elif decl_kind == 3:
+                    self.env_stack.define_global_lexical(gname, v, true)
+                elif decl_kind == 1:
+                    self._define_global_var(gname, v, true)
+                elif self.env_stack.global_const.has(gname):
+                    thrown_val = JsValue.String(v: "TypeError: Assignment to constant variable '" + gname + "'")
+                    throw_pc = pc - 1
+                    vm_throwing = true
+                    continue
+                else:
+                    val _ = self._assign_var_binding(global_scope, gname, v)
 
             elif op == JS_BC_CALL or op == JS_BC_CALLM or op == JS_BC_CALLI or op == JS_BC_NEW:
                 val a = ops[at + 1]
@@ -1643,7 +1789,10 @@ impl JsInterpreter:
                     else:
                         match exprs[e]:
                             JsExpression.Identifier(cname):
-                                if self.env_stack.frames.len() > 0:
+                                if self.env_stack.has_global_lexical(cname):
+                                    callee_val = self.env_stack.global_lexical[cname]
+                                    callee_ready = true
+                                elif not self._host_global_attached(cname) and self.env_stack.frames.len() > 0:
                                     val gframe = self.env_stack.frames[global_scope]
                                     if gframe.bindings.has(cname):
                                         val gv = gframe.bindings[cname]
@@ -1661,16 +1810,66 @@ impl JsInterpreter:
                             _: pass_dn
                 elif op == JS_BC_CALLM and b >= 0:
                     recv_val = _bc_box(r_tags, r_nums, r_ints, r_vals, base + b)
-                    val obj_id = self._js_prop_id(recv_val)
-                    if obj_id >= 0 and not self.has_accessors and not self.has_buffer_views and self.host_window_id < 0:
-                        val mval = self._proto_lookup(obj_id, names[e])
-                        match mval:
-                            JsValue.Function(mfid):
-                                if self._lookup_native_id(mfid) == 0 and not self._bc_is_bound_fn(mfid):
-                                    target_fid = mfid
-                                    callee_val = mval
-                                    callee_ready = true
-                            _: pass_dn
+                    match recv_val:
+                        JsValue.Object(obj_id):
+                            if self._bc_is_plain_fast_obj(obj_id):
+                                val cur_pc = pc - 1
+                                val ic_idx = ic_base + cur_pc
+                                val oid_shape = self.object_store.shape_of(obj_id)
+                                val cur_epoch = self.object_store.proto_epoch
+                                var callm_ic_resolved = false
+                                if (self.bc_ic_kind[ic_idx] == 5 and oid_shape >= 0
+                                        and oid_shape == self.bc_ic_shape[ic_idx]
+                                        and cur_epoch == self.bc_ic_epoch[ic_idx]):
+                                    if self.bc_ic_holder[ic_idx] < 0:
+                                        if (self.object_store._slot_lists_complete()
+                                                and obj_id < self.object_store.obj_slots_by_id.len()):
+                                            val off = self.bc_ic_slot_or_fn[ic_idx]
+                                            if off >= 0 and off < self.object_store.obj_slots_by_id[obj_id].len():
+                                                callm_ic_resolved = true
+                                                val slot = self.object_store.obj_slots_by_id[obj_id][off]
+                                                val cur_mval = self.object_store.prop_values[slot]
+                                                match cur_mval:
+                                                    JsValue.Function(cur_fid):
+                                                        if self._lookup_native_id(cur_fid) == 0 and (self.bound_function_ids.len() == 0 or not self._bc_is_bound_fn(cur_fid)):
+                                                            target_fid = cur_fid
+                                                            callee_val = cur_mval
+                                                            callee_ready = true
+                                                    _: pass_dn
+                                    elif self._bc_obj_proto_id(obj_id) == self.bc_ic_recv_proto[ic_idx]:
+                                        callm_ic_resolved = true
+                                        target_fid = self.bc_ic_slot_or_fn[ic_idx]
+                                        callee_val = JsValue.Function(id: target_fid)
+                                        callee_ready = true
+                                if not callm_ic_resolved and not callee_ready and (not self.has_accessors or self._accessor_owner(obj_id, names[e]) < 0):
+                                    val (mslot, mholder, moff) = self._bc_proto_lookup_holder(obj_id, names[e])
+                                    if mslot >= 0:
+                                        val mval = self.object_store.prop_values[mslot]
+                                        match mval:
+                                            JsValue.Function(mfid):
+                                                if self._lookup_native_id(mfid) == 0 and (self.bound_function_ids.len() == 0 or not self._bc_is_bound_fn(mfid)):
+                                                    target_fid = mfid
+                                                    callee_val = mval
+                                                    callee_ready = true
+                                                    if oid_shape >= 0 and (mholder >= 0 or moff >= 0):
+                                                        self.bc_ic_kind[ic_idx] = 5
+                                                        self.bc_ic_shape[ic_idx] = oid_shape
+                                                        self.bc_ic_epoch[ic_idx] = cur_epoch
+                                                        self.bc_ic_slot_or_fn[ic_idx] = if mholder < 0: moff else: mfid
+                                                        self.bc_ic_holder[ic_idx] = mholder
+                                                        self.bc_ic_recv_proto[ic_idx] = if mholder >= 0: self._bc_obj_proto_id(obj_id) else: -1
+                                            _: pass_dn
+                        _:
+                            val obj_id = self._js_prop_id(recv_val)
+                            if obj_id >= 0 and not self.has_accessors and self._bc_is_plain_fast_obj(obj_id):
+                                val mval = self._proto_lookup(obj_id, names[e])
+                                match mval:
+                                    JsValue.Function(mfid):
+                                        if self._lookup_native_id(mfid) == 0 and (self.bound_function_ids.len() == 0 or not self._bc_is_bound_fn(mfid)):
+                                            target_fid = mfid
+                                            callee_val = mval
+                                            callee_ready = true
+                                    _: pass_dn
 
                 if target_fid >= 0 and (self.bound_function_ids.len() == 0 or not self._bc_is_bound_fn(target_fid)) and self._lookup_native_id(target_fid) == 0:
                     if not is_new_op or (not self.functions[target_fid].is_arrow and self._find_class_proto(target_fid) < 0 and self._class_parent_fn(target_fid) < 0 and self._builtin_error_ctor_proto(target_fid) < 0):
@@ -1719,7 +1918,15 @@ impl JsInterpreter:
                     if is_new_op:
                         val new_oid = self.create_object()
                         new_this = JsValue.Object(id: new_oid)
-                        val proto_id = self._fn_plain_proto_id(target_fid, callee_val)
+                        var proto_id: i64 = -1
+                        val cur_epoch = self.object_store.proto_epoch
+                        if (target_fid >= 0 and target_fid < self.ctor_cache_proto_id.len()
+                                and self.ctor_cache_epoch[target_fid] == cur_epoch
+                                and self.ctor_cache_proto_id[target_fid] != -2):
+                            proto_id = self.ctor_cache_proto_id[target_fid]
+                        else:
+                            proto_id = self._fn_plain_proto_id(target_fid, callee_val)
+                            self._bc_store_ctor_cache(target_fid, proto_id, self.object_store.proto_epoch)
                         if proto_id >= 0:
                             self._link_proto_hidden(new_oid, proto_id)
                     val abs_sp = saved_sp + sp
@@ -1781,6 +1988,7 @@ impl JsInterpreter:
                     fn_id = target_fid
                     code = callee_code
                     ops = code.ops
+                    ic_base = self._ensure_bc_ic_base(code_idx, ops.len() / JS_BC_WIDTH)
                     const_tags = code.const_tags
                     const_nums = code.const_nums
                     const_ints = code.const_ints
@@ -1853,12 +2061,22 @@ impl JsInterpreter:
                         callee_expr = JsExpression.Literal(value: callee_val)
                     ext_res = self.eval_call(callee_expr, call_args, global_scope)
                 steps = self.execution_steps_remaining
+                self._sync_host_special_objects()
                 if ext_res.is_err():
                     self.bc_reg_top = saved_top
                     self.bc_stack_top = saved_sp
                     self.bc_call_args_top = saved_args_top
                     self.js_nesting = saved_nesting
                     return ext_res
+                if self.execution_limit_hit:
+                    self.execution_steps_remaining = 0
+                    self.bc_reg_top = saved_top
+                    self.bc_stack_top = saved_sp
+                    self.bc_call_args_top = saved_args_top
+                    self.js_nesting = saved_nesting
+                    self.control_thrown = false
+                    self.thrown_value = _BC_UNDEF
+                    return Err(js_script_error("RangeError: Script execution step limit reached"))
                 if self.control_thrown:
                     thrown_val = self.thrown_value
                     self.control_thrown = false
@@ -1871,19 +2089,72 @@ impl JsInterpreter:
                     allow_post_call_store = true
 
             elif op == JS_BC_GETM:
+                val cur_pc = pc - 1
                 val a = base + ops[at + 1]
                 val b = base + ops[at + 2]
                 val prop = names[ops[at + 5]]
                 val obj_v = _bc_box(r_tags, r_nums, r_ints, r_vals, b)
                 var fast_m = false
-                if not self.has_accessors and not self.has_buffer_views and self.host_window_id < 0 and prop != "prototype":
-                    match obj_v:
-                        JsValue.Object(oid):
-                            val slot = self.object_store.find_prop_slot(oid, prop)
-                            if slot >= 0:
-                                _bc_unbox(r_tags, r_nums, r_ints, r_vals, a, self.object_store.prop_values[slot])
-                                fast_m = true
-                        _: pass_dn
+                match obj_v:
+                    JsValue.Object(oid):
+                        if self._bc_is_plain_fast_obj(oid) and prop != "prototype":
+                            val ic_idx = ic_base + cur_pc
+                            val ic_k = self.bc_ic_kind[ic_idx]
+                            val oid_shape = self.object_store.shape_of(oid)
+                            val cur_epoch = self.object_store.proto_epoch
+                            if (ic_k == 1 and oid_shape >= 0 and oid_shape == self.bc_ic_shape[ic_idx]
+                                    and cur_epoch == self.bc_ic_epoch[ic_idx]
+                                    and self.object_store._slot_lists_complete()
+                                    and oid < self.object_store.obj_slots_by_id.len()):
+                                val off = self.bc_ic_slot_or_fn[ic_idx]
+                                if off >= 0 and off < self.object_store.obj_slots_by_id[oid].len():
+                                    val slot = self.object_store.obj_slots_by_id[oid][off]
+                                    _bc_unbox(r_tags, r_nums, r_ints, r_vals, a, self.object_store.prop_values[slot])
+                                    fast_m = true
+                            elif (ic_k == 2 and oid_shape >= 0 and oid_shape == self.bc_ic_shape[ic_idx]
+                                    and cur_epoch == self.bc_ic_epoch[ic_idx]
+                                    and self.object_store._slot_lists_complete()):
+                                val r_proto = self._bc_obj_proto_id(oid)
+                                if r_proto == self.bc_ic_recv_proto[ic_idx]:
+                                    val h_oid = self.bc_ic_holder[ic_idx]
+                                    val off = self.bc_ic_slot_or_fn[ic_idx]
+                                    if h_oid >= 1 and h_oid < self.object_store.obj_slots_by_id.len() and off >= 0 and off < self.object_store.obj_slots_by_id[h_oid].len():
+                                        val slot = self.object_store.obj_slots_by_id[h_oid][off]
+                                        _bc_unbox(r_tags, r_nums, r_ints, r_vals, a, self.object_store.prop_values[slot])
+                                        fast_m = true
+                            if not fast_m and (not self.has_accessors or self._accessor_owner(oid, prop) < 0):
+                                val (slot, holder_oid, off) = self._bc_proto_lookup_holder(oid, prop)
+                                if slot >= 0:
+                                    _bc_unbox(r_tags, r_nums, r_ints, r_vals, a, self.object_store.prop_values[slot])
+                                    fast_m = true
+                                    if oid_shape >= 0 and off >= 0:
+                                        if holder_oid < 0:
+                                            self.bc_ic_kind[ic_idx] = 1
+                                            self.bc_ic_shape[ic_idx] = oid_shape
+                                            self.bc_ic_epoch[ic_idx] = cur_epoch
+                                            self.bc_ic_slot_or_fn[ic_idx] = off
+                                            self.bc_ic_holder[ic_idx] = -1
+                                            self.bc_ic_recv_proto[ic_idx] = -1
+                                        else:
+                                            self.bc_ic_kind[ic_idx] = 2
+                                            self.bc_ic_shape[ic_idx] = oid_shape
+                                            self.bc_ic_epoch[ic_idx] = cur_epoch
+                                            self.bc_ic_slot_or_fn[ic_idx] = off
+                                            self.bc_ic_holder[ic_idx] = holder_oid
+                                            self.bc_ic_recv_proto[ic_idx] = self._bc_obj_proto_id(oid)
+                    JsValue.String(sv):
+                        if prop == "length":
+                            _bc_unbox(r_tags, r_nums, r_ints, r_vals, a, JsValue.Number(v: self.js_text_unit_len(sv).to_f64()))
+                            fast_m = true
+                    JsValue.Array(aid):
+                        if prop == "length" and not self.has_accessors and self._bc_is_plain_fast_obj(aid):
+                            val lslot = self.object_store.find_prop_slot(aid, "length")
+                            if lslot >= 0:
+                                _bc_unbox(r_tags, r_nums, r_ints, r_vals, a, self.object_store.prop_values[lslot])
+                            else:
+                                _bc_unbox(r_tags, r_nums, r_ints, r_vals, a, JsValue.Number(v: self.object_store.array_length(aid).to_f64()))
+                            fast_m = true
+                    _: pass_dn
                 if not fast_m:
                     self.execution_steps_remaining = steps
                     self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
@@ -1895,6 +2166,15 @@ impl JsInterpreter:
                         self.bc_call_args_top = saved_args_top
                         self.js_nesting = saved_nesting
                         return mres
+                    if self.execution_limit_hit:
+                        self.execution_steps_remaining = 0
+                        self.bc_reg_top = saved_top
+                        self.bc_stack_top = saved_sp
+                        self.bc_call_args_top = saved_args_top
+                        self.js_nesting = saved_nesting
+                        self.control_thrown = false
+                        self.thrown_value = _BC_UNDEF
+                        return Err(js_script_error("RangeError: Script execution step limit reached"))
                     if self.control_thrown:
                         thrown_val = self.thrown_value
                         self.control_thrown = false
@@ -1905,27 +2185,73 @@ impl JsInterpreter:
                     _bc_unbox(r_tags, r_nums, r_ints, r_vals, a, mres.unwrap())
 
             elif op == JS_BC_SETM:
+                val cur_pc = pc - 1
                 val rhs_v = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1])
                 val obj_v = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 2])
                 val prop = names[ops[at + 5]]
                 var fast_w = false
-                if not self.has_accessors and not self.has_buffer_views and self.host_window_id < 0 and prop != "length" and prop != "__proto__":
-                    match obj_v:
-                        JsValue.Object(oid):
-                            self.set_object_property(oid, prop, rhs_v)
-                            fast_w = true
-                        _: pass_dn
+                match obj_v:
+                    JsValue.Object(oid):
+                        if (self._bc_is_plain_fast_obj(oid) and prop != "length"
+                                and prop != "__proto__" and prop != "prototype"
+                                and not prop.starts_with("__simple_")):
+                            val ic_idx = ic_base + cur_pc
+                            val ic_k = self.bc_ic_kind[ic_idx]
+                            val cur_epoch = self.object_store.proto_epoch
+                            if ic_k == 3 and cur_epoch == self.bc_ic_epoch[ic_idx]:
+                                if self.object_store.ic_update_slot_at(oid, self.bc_ic_shape[ic_idx], self.bc_ic_slot_or_fn[ic_idx], rhs_v):
+                                    fast_w = true
+                            elif (ic_k == 4 and cur_epoch == self.bc_ic_epoch[ic_idx]
+                                    and (not self.has_accessors or (self._bc_obj_proto_id(oid) == self.bc_ic_recv_proto[ic_idx] and self._accessor_owner(oid, prop) < 0))):
+                                if self.object_store.ic_append_slot_with_shape(oid, prop, rhs_v, self.bc_ic_shape[ic_idx], self.bc_ic_slot_or_fn[ic_idx], self.bc_ic_holder[ic_idx]):
+                                    fast_w = true
+                            if not fast_w and (not self.has_accessors or self._accessor_owner(oid, prop) < 0):
+                                val pre_shape = self.object_store.shape_of(oid)
+                                if pre_shape >= 0 and self.object_store.set_plain_shaped_property(oid, prop, rhs_v):
+                                    fast_w = true
+                                    val post_shape = self.object_store.shape_of(oid)
+                                    if post_shape >= 0:
+                                        val off = self.object_store.shape_offset(post_shape, prop)
+                                        if off >= 0:
+                                            if post_shape == pre_shape:
+                                                self.bc_ic_kind[ic_idx] = 3
+                                                self.bc_ic_shape[ic_idx] = pre_shape
+                                                self.bc_ic_epoch[ic_idx] = self.object_store.proto_epoch
+                                                self.bc_ic_slot_or_fn[ic_idx] = off
+                                                self.bc_ic_holder[ic_idx] = -1
+                                                self.bc_ic_recv_proto[ic_idx] = -1
+                                            else:
+                                                self.bc_ic_kind[ic_idx] = 4
+                                                self.bc_ic_shape[ic_idx] = pre_shape
+                                                self.bc_ic_epoch[ic_idx] = self.object_store.proto_epoch
+                                                self.bc_ic_slot_or_fn[ic_idx] = off
+                                                self.bc_ic_holder[ic_idx] = post_shape
+                                                self.bc_ic_recv_proto[ic_idx] = self._bc_obj_proto_id(oid)
+                                elif not self.has_accessors and not self.has_buffer_views:
+                                    self.set_object_property(oid, prop, rhs_v)
+                                    fast_w = true
+                    _: pass_dn
                 if not fast_w:
                     self.execution_steps_remaining = steps
                     self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
                     val wres = self._write_member_value(obj_v, prop, rhs_v)
                     steps = self.execution_steps_remaining
+                    self._sync_host_special_objects()
                     if wres.is_err():
                         self.bc_reg_top = saved_top
                         self.bc_stack_top = saved_sp
                         self.bc_call_args_top = saved_args_top
                         self.js_nesting = saved_nesting
                         return wres
+                    if self.execution_limit_hit:
+                        self.execution_steps_remaining = 0
+                        self.bc_reg_top = saved_top
+                        self.bc_stack_top = saved_sp
+                        self.bc_call_args_top = saved_args_top
+                        self.js_nesting = saved_nesting
+                        self.control_thrown = false
+                        self.thrown_value = _BC_UNDEF
+                        return Err(js_script_error("RangeError: Script execution step limit reached"))
                     if self.control_thrown:
                         thrown_val = self.thrown_value
                         self.control_thrown = false
@@ -1935,48 +2261,127 @@ impl JsInterpreter:
                         continue
 
             elif op == JS_BC_GETI:
-                val obj_v = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 2])
-                val key_v = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 3])
-                self.execution_steps_remaining = steps
-                self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
-                val ires = self.eval_expression(JsExpression.ComputedMember(object: JsExpression.Literal(value: obj_v), property: JsExpression.Literal(value: key_v)), global_scope)
-                steps = self.execution_steps_remaining
-                if ires.is_err():
-                    self.bc_reg_top = saved_top
-                    self.bc_stack_top = saved_sp
-                    self.bc_call_args_top = saved_args_top
-                    self.js_nesting = saved_nesting
-                    return ires
-                if self.control_thrown:
-                    thrown_val = self.thrown_value
-                    self.control_thrown = false
-                    self.thrown_value = _BC_UNDEF
-                    throw_pc = pc - 1
-                    vm_throwing = true
-                    continue
-                _bc_unbox(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1], ires.unwrap())
+                val obj_reg = base + ops[at + 2]
+                val key_reg = base + ops[at + 3]
+                var fast_gi = false
+                if not self.has_accessors and r_tags[obj_reg] == JS_BC_TAG_VAL:
+                    var idx: i64 = -1
+                    val kt = r_tags[key_reg]
+                    if kt == JS_BC_TAG_INT:
+                        idx = r_ints[key_reg]
+                    elif kt == JS_BC_TAG_NUM:
+                        val kv = r_nums[key_reg]
+                        if _bc_is_safe_int_val(kv) and kv >= 0.0:
+                            idx = f64_to_i64(kv)
+                    if idx >= 0:
+                        match r_vals[obj_reg]:
+                            JsValue.Array(aid):
+                                if self._bc_is_plain_fast_obj(aid) and self.object_store._slot_lists_complete() and aid >= 1 and aid < self.object_store.obj_slots_by_id.len():
+                                    val kstr = "{idx}"
+                                    if idx < self.object_store.obj_slots_by_id[aid].len():
+                                        val cand_slot = self.object_store.obj_slots_by_id[aid][idx]
+                                        if self.object_store.prop_obj_ids[cand_slot] == aid and self.object_store.prop_keys[cand_slot] == kstr:
+                                            _bc_unbox(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1], self.object_store.prop_values[cand_slot])
+                                            fast_gi = true
+                                    if not fast_gi:
+                                        val fslot = self.object_store.find_prop_slot(aid, kstr)
+                                        if fslot >= 0:
+                                            _bc_unbox(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1], self.object_store.prop_values[fslot])
+                                            fast_gi = true
+                            _: pass_dn
+                if not fast_gi:
+                    val obj_v = _bc_box(r_tags, r_nums, r_ints, r_vals, obj_reg)
+                    val key_v = _bc_box(r_tags, r_nums, r_ints, r_vals, key_reg)
+                    self.execution_steps_remaining = steps
+                    self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
+                    val ires = self.eval_expression(JsExpression.ComputedMember(object: JsExpression.Literal(value: obj_v), property: JsExpression.Literal(value: key_v)), global_scope)
+                    steps = self.execution_steps_remaining
+                    if ires.is_err():
+                        self.bc_reg_top = saved_top
+                        self.bc_stack_top = saved_sp
+                        self.bc_call_args_top = saved_args_top
+                        self.js_nesting = saved_nesting
+                        return ires
+                    if self.execution_limit_hit:
+                        self.execution_steps_remaining = 0
+                        self.bc_reg_top = saved_top
+                        self.bc_stack_top = saved_sp
+                        self.bc_call_args_top = saved_args_top
+                        self.js_nesting = saved_nesting
+                        self.control_thrown = false
+                        self.thrown_value = _BC_UNDEF
+                        return Err(js_script_error("RangeError: Script execution step limit reached"))
+                    if self.control_thrown:
+                        thrown_val = self.thrown_value
+                        self.control_thrown = false
+                        self.thrown_value = _BC_UNDEF
+                        throw_pc = pc - 1
+                        vm_throwing = true
+                        continue
+                    _bc_unbox(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1], ires.unwrap())
 
             elif op == JS_BC_SETI:
                 val rhs_v = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1])
-                val obj_v = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 2])
-                val key_v = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 3])
-                self.execution_steps_remaining = steps
-                self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
-                val wres = self._write_member_value(obj_v, _bc_computed_key(key_v), rhs_v)
-                steps = self.execution_steps_remaining
-                if wres.is_err():
-                    self.bc_reg_top = saved_top
-                    self.bc_stack_top = saved_sp
-                    self.bc_call_args_top = saved_args_top
-                    self.js_nesting = saved_nesting
-                    return wres
-                if self.control_thrown:
-                    thrown_val = self.thrown_value
-                    self.control_thrown = false
-                    self.thrown_value = _BC_UNDEF
-                    throw_pc = pc - 1
-                    vm_throwing = true
-                    continue
+                val obj_reg = base + ops[at + 2]
+                val key_reg = base + ops[at + 3]
+                var fast_si = false
+                if not self.has_accessors and r_tags[obj_reg] == JS_BC_TAG_VAL:
+                    var idx: i64 = -1
+                    val kt = r_tags[key_reg]
+                    if kt == JS_BC_TAG_INT:
+                        idx = r_ints[key_reg]
+                    elif kt == JS_BC_TAG_NUM:
+                        val kv = r_nums[key_reg]
+                        if _bc_is_safe_int_val(kv) and kv >= 0.0:
+                            idx = f64_to_i64(kv)
+                    if idx >= 0:
+                        match r_vals[obj_reg]:
+                            JsValue.Array(aid):
+                                if self._bc_is_plain_fast_obj(aid) and self.object_store._slot_lists_complete() and aid >= 1 and aid < self.object_store.obj_slots_by_id.len():
+                                    val kstr = "{idx}"
+                                    if idx < self.object_store.obj_slots_by_id[aid].len():
+                                        val cand_slot = self.object_store.obj_slots_by_id[aid][idx]
+                                        if (self.object_store.prop_obj_ids[cand_slot] == aid
+                                                and self.object_store.prop_keys[cand_slot] == kstr
+                                                and (self.object_store.prop_enumerables[cand_slot] or self.object_store.prop_configurables[cand_slot])):
+                                            self.object_store.update_slot(cand_slot, rhs_v)
+                                            fast_si = true
+                                    if not fast_si:
+                                        val fslot = self.object_store.find_prop_slot(aid, kstr)
+                                        if fslot >= 0 and (self.object_store.prop_enumerables[fslot] or self.object_store.prop_configurables[fslot]):
+                                            self.object_store.update_slot(fslot, rhs_v)
+                                            fast_si = true
+                            _: pass_dn
+                if not fast_si:
+                    val obj_v = _bc_box(r_tags, r_nums, r_ints, r_vals, obj_reg)
+                    val key_v = _bc_box(r_tags, r_nums, r_ints, r_vals, key_reg)
+                    self.execution_steps_remaining = steps
+                    self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
+                    val wres = self._write_member_value(obj_v, _bc_computed_key(key_v), rhs_v)
+                    steps = self.execution_steps_remaining
+                    self._sync_host_special_objects()
+                    if wres.is_err():
+                        self.bc_reg_top = saved_top
+                        self.bc_stack_top = saved_sp
+                        self.bc_call_args_top = saved_args_top
+                        self.js_nesting = saved_nesting
+                        return wres
+                    if self.execution_limit_hit:
+                        self.execution_steps_remaining = 0
+                        self.bc_reg_top = saved_top
+                        self.bc_stack_top = saved_sp
+                        self.bc_call_args_top = saved_args_top
+                        self.js_nesting = saved_nesting
+                        self.control_thrown = false
+                        self.thrown_value = _BC_UNDEF
+                        return Err(js_script_error("RangeError: Script execution step limit reached"))
+                    if self.control_thrown:
+                        thrown_val = self.thrown_value
+                        self.control_thrown = false
+                        self.thrown_value = _BC_UNDEF
+                        throw_pc = pc - 1
+                        vm_throwing = true
+                        continue
 
             elif op == JS_BC_THIS:
                 _bc_unbox(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1], frame_this)
@@ -2204,6 +2609,7 @@ impl JsInterpreter:
                         self._copy_own_enumerables(obj_id, val_v)
                     elif kind == 3:
                         self.has_accessors = true
+                        self.object_store.mark_special_object(obj_id)
                         self._set_hidden_property(obj_id, names[ops[at + 5]], val_v)
                     else:
                         if _get_obj_id(val_v) >= 0 or strict_equals(val_v, JsValue.Null):
@@ -2278,6 +2684,7 @@ impl JsInterpreter:
                         frame_args_obj = self.bc_stack_args_obj[abs_sp]
                         code = self.bytecode.codes[code_idx]
                         ops = code.ops
+                        ic_base = self._ensure_bc_ic_base(code_idx, ops.len() / JS_BC_WIDTH)
                         const_tags = code.const_tags
                         const_nums = code.const_nums
                         const_ints = code.const_ints
@@ -2319,11 +2726,22 @@ impl JsInterpreter:
                             self.bc_call_args_top = saved_args_top
                             self.js_nesting = saved_nesting
                             return Err(tres.unwrap_err())
+                        if self.execution_limit_hit:
+                            break
                         if self.control_thrown:
                             break
                         out_s = out_s + tres.unwrap()
                     ti = ti + 1
                 steps = self.execution_steps_remaining
+                if self.execution_limit_hit:
+                    self.execution_steps_remaining = 0
+                    self.bc_reg_top = saved_top
+                    self.bc_stack_top = saved_sp
+                    self.bc_call_args_top = saved_args_top
+                    self.js_nesting = saved_nesting
+                    self.control_thrown = false
+                    self.thrown_value = _BC_UNDEF
+                    return Err(js_script_error("RangeError: Script execution step limit reached"))
                 if self.control_thrown:
                     thrown_val = self.thrown_value
                     self.control_thrown = false
@@ -2361,6 +2779,15 @@ impl JsInterpreter:
                     self.bc_call_args_top = saved_args_top
                     self.js_nesting = saved_nesting
                     return ires
+                if self.execution_limit_hit:
+                    self.execution_steps_remaining = 0
+                    self.bc_reg_top = saved_top
+                    self.bc_stack_top = saved_sp
+                    self.bc_call_args_top = saved_args_top
+                    self.js_nesting = saved_nesting
+                    self.control_thrown = false
+                    self.thrown_value = _BC_UNDEF
+                    return Err(js_script_error("RangeError: Script execution step limit reached"))
                 if self.control_thrown:
                     thrown_val = self.thrown_value
                     self.control_thrown = false
@@ -2391,6 +2818,15 @@ impl JsInterpreter:
                     self.bc_call_args_top = saved_args_top
                     self.js_nesting = saved_nesting
                     return dres
+                if self.execution_limit_hit:
+                    self.execution_steps_remaining = 0
+                    self.bc_reg_top = saved_top
+                    self.bc_stack_top = saved_sp
+                    self.bc_call_args_top = saved_args_top
+                    self.js_nesting = saved_nesting
+                    self.control_thrown = false
+                    self.thrown_value = _BC_UNDEF
+                    return Err(js_script_error("RangeError: Script execution step limit reached"))
                 if self.control_thrown:
                     thrown_val = self.thrown_value
                     self.control_thrown = false
@@ -2415,6 +2851,15 @@ impl JsInterpreter:
                     self.bc_call_args_top = saved_args_top
                     self.js_nesting = saved_nesting
                     return sres
+                if self.execution_limit_hit:
+                    self.execution_steps_remaining = 0
+                    self.bc_reg_top = saved_top
+                    self.bc_stack_top = saved_sp
+                    self.bc_call_args_top = saved_args_top
+                    self.js_nesting = saved_nesting
+                    self.control_thrown = false
+                    self.thrown_value = JsValue.Undefined
+                    return Err(js_script_error("RangeError: Script execution step limit reached"))
                 if self.control_thrown:
                     thrown_val = self.thrown_value
                     self.control_thrown = false
@@ -2468,6 +2913,7 @@ impl JsInterpreter:
                             frame_args_obj = self.bc_stack_args_obj[abs_sp]
                             code = self.bytecode.codes[code_idx]
                             ops = code.ops
+                            ic_base = self._ensure_bc_ic_base(code_idx, ops.len() / JS_BC_WIDTH)
                             const_tags = code.const_tags
                             const_nums = code.const_nums
                             const_ints = code.const_ints

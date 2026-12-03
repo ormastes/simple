@@ -1,15 +1,17 @@
-# Behavioral coverage for the seven-input fixed transport (six roots plus entry).
+# Behavioral coverage for fixed-arity bootstrap source-root transport (up to ten roots plus entry).
 use std.spec
 use compiler.common.driver_compile_options.{driver_core_compile_options_default}
 use compiler.common.driver_compile_result.{CompileResult, compile_result_errors, compile_result_is_success}
-use compiler.driver.bootstrap_api_fixed.{aot_native_project_with_backend_fixed, aot_native_project_with_backend_fixed_v2}
+use compiler.driver.bootstrap_api_fixed.{aot_native_project_with_backend_fixed, aot_native_project_with_backend_fixed_v2, bootstrap_native_driver_with_backend_fixed_v1}
 use compiler.driver.driver_phase_gates.{bootstrap_last_fixed_input}
 use compiler.driver.cache.native_noop_admission.{native_noop_normalized_invocation_v1}
 
-describe "focused six-root transport":
-    it "defaults the seventh input and selects the final entry at count seven":
+describe "focused ten-root transport":
+    it "defaults the extended inputs and selects the final entry at counts seven through eleven":
         var options = driver_core_compile_options_default()
         expect(options.bootstrap_input_6).to_equal("")
+        expect(options.bootstrap_input_7).to_equal("")
+        expect(options.bootstrap_input_10).to_equal("")
         options.bootstrap_input_count = 7
         options.bootstrap_input_5 = "sixth-root"
         options.bootstrap_input_6 = "entry.spl"
@@ -21,13 +23,52 @@ describe "focused six-root transport":
         options.bootstrap_input_6 = "changed-entry.spl"
         expect(changed_root == native_noop_normalized_invocation_v1(options, "output")).to_equal(false)
 
+        options.bootstrap_input_count = 8
+        options.bootstrap_input_6 = "seventh-root"
+        options.bootstrap_input_7 = "slim-entry.spl"
+        expect(bootstrap_last_fixed_input(options)).to_equal("slim-entry.spl")
+        val eight_inv = native_noop_normalized_invocation_v1(options, "output")
+        options.bootstrap_input_7 = "changed-slim-entry.spl"
+        expect(eight_inv == native_noop_normalized_invocation_v1(options, "output")).to_equal(false)
+
+        options.bootstrap_input_count = 11
+        options.bootstrap_input_10 = "ten-root-entry.spl"
+        expect(bootstrap_last_fixed_input(options)).to_equal("ten-root-entry.spl")
+
+    it "constructs a driver for the seven-root core-host-slim composition":
+        val built = bootstrap_native_driver_with_backend_fixed_v1(
+            "src/compositions/kernel_llvm_cranelift",
+            "src/compositions/cuda_disabled",
+            "src/compositions/core_host_slim",
+            "src/compositions/backends_host_only",
+            "src/compiler",
+            "src/app",
+            7,
+            "src/app/cli/main.spl",
+            "build/core-host-slim-proof",
+            "llvm", false, false, 0, false,
+            "", "", false, false, -1,
+            "src/lib"
+        )
+        match built:
+            case Ok(driver):
+                expect(driver.ctx.options.bootstrap_input_count).to_equal(8)
+                expect(driver.ctx.options.bootstrap_input_2).to_equal("src/compositions/core_host_slim")
+                expect(driver.ctx.options.bootstrap_input_6).to_equal("src/lib")
+                expect(driver.ctx.options.bootstrap_input_7).to_equal("src/app/cli/main.spl")
+                expect(driver.ctx.options.input_files.len()).to_equal(8)
+                expect(driver.ctx.options.input_files[6]).to_equal("src/lib")
+                expect(driver.ctx.options.input_files[7]).to_equal("src/app/cli/main.spl")
+            case Err(reason):
+                fail("seven-root core-host-slim driver construction failed: " + reason)
+
     it "rejects invalid v2 root counts before attempting compiler work":
-        for count in [-1, 7]:
+        for count in [-1, 11]:
             val result = aot_native_project_with_backend_fixed_v2(
                 "", "", "", "", "", "", count, "", "", "llvm", false, false, 0, false)
             match result:
                 case CompileResult.RuntimeError(message):
-                    expect(message).to_contain("zero to six source roots")
+                    expect(message).to_contain("zero to ten source roots")
                 case _:
                     fail("invalid count must be a RuntimeError")
 

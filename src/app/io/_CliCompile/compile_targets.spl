@@ -1,3 +1,4 @@
+use app.cli.bootstrap_focused_native_build_args.{native_startup_extension_request_error}
 use app.cli.bootstrap_focused_native_build_args.{focused_native_build_target_profile_v1}
 #![allow(REQC004)]
 # CLI compile — target backends (simpleos/c/cuda/opencl/vhdl/native)
@@ -23,6 +24,7 @@ use app.io.cli_ops.{cli_current_exe_path}
 use std.nogc_sync_mut.shell.file (rename)
 
 # Pure Simple compiler driver (use desugared static methods for interpreter compatibility)
+use app.compiler_entrypoint.source_authority.{compiler_source_authority_preseed_inherited_inventory_v1}
 use compiler.driver.driver (
     compiler_driver_create,
     compiler_driver_create_with_environment_variant_policy_v1,
@@ -553,6 +555,14 @@ fn cli_native_build_add_bootstrap_input(options: CompileOptions, input_path: tex
         result.bootstrap_input_5 = input_path
     elif slot == 6:
         result.bootstrap_input_6 = input_path
+    elif slot == 7:
+        result.bootstrap_input_7 = input_path
+    elif slot == 8:
+        result.bootstrap_input_8 = input_path
+    elif slot == 9:
+        result.bootstrap_input_9 = input_path
+    elif slot == 10:
+        result.bootstrap_input_10 = input_path
     result.bootstrap_input_count = slot + 1
     result
 
@@ -689,6 +699,16 @@ fn _cli_native_build_create_driver_with_environment_variant_policy_v1(
     options: CompileOptions,
     collection: EnvironmentVariantPolicyCollectionV1?
 ) -> Result<CompilerDriver, text>:
+    # Both direct native-build and the compiled internal worker reach this
+    # terminal driver creation. Only inherited HIR/MIR ledger children need
+    # this preseed; coordinators must not retain an extra large memo before
+    # spawning children. The driver still verifies its inherited authority.
+    val inherited_hir = (env_get("SIMPLE_HIR_SHARD_QUEUE") ?? "") != "" and
+        (env_get("SIMPLE_HIR_SHARD_OWNER") ?? "") != ""
+    val inherited_mir = (env_get("SIMPLE_MIR_SHARD_QUEUE") ?? "") != "" and
+        (env_get("SIMPLE_MIR_SHARD_OWNER") ?? "") != ""
+    if inherited_hir or inherited_mir:
+        val _seeded = compiler_source_authority_preseed_inherited_inventory_v1()
     match collection:
         case Some(value):
             compiler_driver_create_with_environment_variant_policy_v1(options, value)
@@ -715,6 +735,9 @@ pub struct CliNativeBuildParsedOptionsV1:
     debug_info: bool = true
     xray_enabled: bool = false
     xray_startup_consumer_v1: bool = false
+    # reason: Records presence of the explicit CLI switch for forwarding into CompileOptions.
+    @allow(primitive_api)
+    disable_startup_extensions: bool = false
     profile: text = "prod"
     managed_build_phase: text = ""
     opt_level: i64 = 0
@@ -770,6 +793,7 @@ pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOp
     var debug_info = not release
     var xray_enabled = false
     var xray_startup_consumer_v1 = false
+    var disable_startup_extensions = false
     var opt_level = if release: cli_native_default_opt_level() else: 0
     var native_target = ""
     var native_cpu = ""
@@ -981,6 +1005,8 @@ pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOp
             j = j + 1
         elif a.starts_with("--profile=") or a.starts_with("--managed-build-phase="):
             pass  # Shared intake above validated and selected this policy.
+        elif a == "--no-startup-extensions":
+            disable_startup_extensions = true
         elif a == "--xray-startup-consumer":
             xray_startup_consumer_v1 = true
         elif a == "--xray":
@@ -1108,6 +1134,12 @@ pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOp
         elif not a.starts_with("-") and entry_point == "":
             entry_point = a
         j = j + 1
+    if disable_startup_extensions and (native_target != "x86_64-pc-windows-msvc" or
+            build_mode != "one-binary" or not entry_closure or xray_enabled or
+            emit_smf or emit_object or emit_entry_object or emit_archive or emit_shared or
+            backend_plugin_path != "" or library_units_mode == "dynlib"):
+        _cli_eprint("--no-startup-extensions requires an x64 Windows MSVC one-binary entry-closure executable")
+        return cli_native_build_parse_failure_v1()
     if xray_startup_consumer_v1 and (not xray_enabled or build_mode != "one-binary" or
             emit_smf or emit_object or emit_entry_object or emit_archive or emit_shared):
         _cli_eprint("XRAY-E-STARTUP-CONSUMER: requires --xray --mode one-binary executable output")
@@ -1133,6 +1165,7 @@ pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOp
         debug_info: debug_info,
         xray_enabled: xray_enabled,
         xray_startup_consumer_v1: xray_startup_consumer_v1,
+        disable_startup_extensions: disable_startup_extensions,
         profile: target_profile.profile,
         managed_build_phase: target_profile.managed_build_phase,
         opt_level: opt_level,
@@ -1181,6 +1214,7 @@ fn cli_native_build_print_help_v1() -> i64:
     print "  --collection-memory-budget <bytes>  Proven extra-storage budget"
     print "  --release            Release target profile (optimization is independent)"
     print "  --profile <dev|prod>  Native target profile (default: prod)"
+    print "  --no-startup-extensions  Reject extension requests with exit 125 (x64 Windows MSVC, LLVM, core-c-bootstrap, one-binary entry closure)"
     print "  --xray-startup-consumer Request a checked resident startup consumer (requires explicit --xray, LLVM/Linux executable)"
     print "  --xray               Request XRay instrumentation (requires --profile dev --mode one-binary and a supported backend/target)"
     print "  --managed-build-phase <phase3|phase4>  Managed target policy; never admission authority"
@@ -1346,6 +1380,12 @@ fn _cli_native_build(
 fn _cli_native_build_inner(
     args: [text], collection: EnvironmentVariantPolicyCollectionV1?
 ) -> i64:
+    val startup_error = if args.contains("--no-startup-extensions"):
+        native_startup_extension_request_error(args, (env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? "") == "1")
+    else: ""
+    if startup_error != "":
+        eprint startup_error
+        return 2
     val native_group_requested = native_group_request_path_v1() != ""
     if native_group_requested:
         match native_group_request_v1():
@@ -1460,6 +1500,10 @@ fn _cli_native_build_inner(
         _cli_eprint("Error: {composition_error}")
         return 1
 
+    if args.contains("--no-startup-extensions") and (not backend_explicit or backend != "llvm" or
+            runtime_bundle != "core-c-bootstrap" or native_group_requested):
+        _cli_eprint("--no-startup-extensions requires explicit LLVM and core-c-bootstrap application output")
+        return 2
     if backend_explicit and (backend == "llvm-lib" or backend == "llvmlib" or backend == "llvm" or backend == "cranelift" or backend == "native" or backend_plugin_path != ""):
         # Pure Simple path: use CompilerDriver with LLVM lib backend
         # Parse native-build args: --source, --entry, -o, --strip, --no-mangle, etc.
@@ -1818,6 +1862,7 @@ fn _cli_native_build_inner(
             options.debug_info = debug_info
             options.xray_enabled = xray_enabled
             options.xray_startup_consumer_v1 = xray_startup_consumer_v1
+            options.disable_startup_extensions = parsed.disable_startup_extensions
             options.profile = target_profile
             options.managed_build_phase = managed_build_phase
             options.strip_output = strip
@@ -1879,6 +1924,7 @@ fn _cli_native_build_inner(
             options.debug_info = debug_info
             options.xray_enabled = xray_enabled
             options.xray_startup_consumer_v1 = xray_startup_consumer_v1
+            options.disable_startup_extensions = parsed.disable_startup_extensions
             options.profile = target_profile
             options.managed_build_phase = managed_build_phase
             options.strip_output = strip

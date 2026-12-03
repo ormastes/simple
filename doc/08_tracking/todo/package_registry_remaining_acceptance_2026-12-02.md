@@ -253,3 +253,20 @@ The modern unit/integration scenarios and mirrored manuals are authored; static 
 - Items 1, 3 and 8: the implicit exact FullCLI entry now includes mandatory tools_full provider selection; slim and explicit-source behavior unchanged. Phase C checks the real linked duplicate-check help before command-owner receipt, with four passing independent shell fixtures. Four modern source-selection cases and generated manuals cover implicit and explicit seven-root Stage4 ordinary native builds while preserving the focused six-root guard. Stage4 link receipt is bound to exact journal and executable; direct wrapper fixture passed. Actual Linux matrix, producer and affected context verification remain deferred.
 - Item 25: opt-in Apple Silicon native Mach-O, codesign and exact active closure/Hello SSpec alongside Windows/Linux. Header oracle and wrong-host refusal passed independently; actual macOS acceptance unrun and blocked on Darwin retained file metadata provider support for streaming-stored archives.
 - Item 26: opt-in retained Windows process handle CPU, peak working-set and I/O metrics for controlled benchmark, cold/warm distributions. Independent measurement self-check and benchmark self-check passed; actual native workload and package-internal counters remain.
+
+## Fifth parallel implementation wave
+
+Release integration base `d0d08166722`. Existing 26 acceptance states remain unchanged while the implementation slices below advance. A canonical source-matched FullCLI activation pointer is still absent.
+
+- Item 16: expose exact canonical catalog CAS persistence bytes and isolate every catalog row to the selected registry. Protected source-ledger conditional commit sharing namespace and policy authority is missing; do not substitute a separate snapshot or client-state lock.
+- Item 19: configured nonsecret credential slot binds exact candidate, dial authority and fixed HTTPS metadata routes; bounded framed response pairing feeds the existing strict metadata parser. Independently approved credential resolution, authenticated transport and private spool remain. No live requests or real credentials.
+- Item 21: separate release session target and Windows artifact target, reject duplicate/missing target claims, and route protected local preflight through the retained ten-file batch. Actual protected draft publication and admitted platform execution remain.
+- Item 22: impossible >128-node branch is a local conflict; solver can select another compatible release while preserving hard work bounds. Modern fixture covers both fallback and exact-limit refusal; native replay and broader solver qualification remain.
+- Item 23: verified active and immediately preceding rollback leaf/graph roots, bound to exact pointer and physical member bytes. No reclamation authority; preparation leases and GC remain.
+- Item 24: opt-in local PAX framing, exact following regular-member override and resolved path uniqueness, strict canonical USTAR unchanged. Independent tar oracle passed; UTF-8 and broader PAX, codecs and transport remain.
+
+Modern SSpec tests and generated mirrors accompany these slices. Native execution awaits an admitted runtime. No release publication, deployment, or activation of untrusted bytes is claimed.
+
+- Item 20: read-only approved flat staging member batch verification against exact digest receipts with no-follow handles and fail-closed bounds. Actual exclusive writes, complete staging inventory and rollback remain.
+- Item 25: native Darwin AOT rooted readonly retained file open and SDK-backed descriptor metadata recheck, with physical opt-in SSpec. Actual Darwin native verification and direct path write/spool provider remain; macOS streaming closure still blocked.
+- Item 26: optional successful apply-stage completion and staged member counts; benchmark independently verifies cold work and zero warm staging work. Python self-check passed; admitted native execution and finer physical counters remain.

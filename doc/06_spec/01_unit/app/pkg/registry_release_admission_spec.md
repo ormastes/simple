@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 14 | 14 | 0 | 0 |
+| 16 | 16 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -485,6 +485,86 @@ expect(exported.signing_requests.len()).to_be_greater_than(0)
 
 </details>
 
+#### provides exact canonical successor bytes for a protected writer to compare and persist
+
+- Prepare the bounded catalog successor from a reviewed fixture release
+- Hash the actual proposed persisted bytes and check the digest owner agrees
+   - Expected: digest equals `plan.next_catalog_sha256`
+   - Expected: bytes equals `plan.next_catalog_bytes`
+- Replay the identical release and ensure the successor bytes do not change
+   - Expected: replay.next_catalog_bytes equals `bytes`
+   - Expected: replay.base_catalog_sha256 equals `replay.next_catalog_sha256`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 25 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Prepare the bounded catalog successor from a reviewed fixture release")
+val input = _must_input(true)
+val plan = match plan_release_admission_transition_v1(input):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+step("Hash the actual proposed persisted bytes and check the digest owner agrees")
+val digest = match package_bytes_sha256(plan.next_catalog_bytes):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+expect(digest).to_equal(plan.next_catalog_sha256)
+val bytes = match release_admission_catalog_bytes_v1(plan.next_catalog):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+expect(bytes).to_equal(plan.next_catalog_bytes)
+step("Replay the identical release and ensure the successor bytes do not change")
+var replay_input = input
+var scope = input.scope
+scope.existing_catalog_sha256 = digest
+replay_input.scope = scope
+replay_input.existing = plan.next_catalog
+val replay = match plan_release_admission_transition_v1(replay_input):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+expect(replay.next_catalog_bytes).to_equal(bytes)
+expect(replay.base_catalog_sha256).to_equal(replay.next_catalog_sha256)
+```
+
+</details>
+
+#### refuses a valid foreign registry catalog even when its digest is independently pinned
+
+- Construct reviewed exports from two separate registry authorities
+- Keep the new registry authority isolated despite a matching base digest
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 16 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Construct reviewed exports from two separate registry authorities")
+val foreign = match _fixture_input(ADMISSION_A, false, false, "1.0.0", "simple.foreign"):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+val old = _must_prepare(foreign).release_export
+var input = _must_input()
+var scope = input.scope
+scope.existing_catalog_sha256 = match release_admission_catalog_sha256_v1([old]):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+input.scope = scope
+input.existing = [old]
+step("Keep the new registry authority isolated despite a matching base digest")
+match plan_release_admission_transition_v1(input):
+    case Ok(_): panic("Foreign registry rows must not enter this successor")
+    case Err(reason): expect(reason).to_equal("admission_catalog_registry_mismatch")
+```
+
+</details>
+
 ## At a Glance
 
 | Field | Value |
@@ -504,8 +584,8 @@ Tests covering protected release admission evidence preparation.
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 14 |
-| Active scenarios | 14 |
+| Total scenarios | 16 |
+| Active scenarios | 16 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

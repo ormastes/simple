@@ -78,6 +78,7 @@ static int64_t* owned_tuple3_value(int64_t stdout_value, int64_t stderr_value, S
 #include <CommonCrypto/CommonDigest.h>
 #include <libproc.h>
 #include <spawn.h>
+#include <sys/clonefile.h>
 #include <sys/proc_info.h>
 #include <sys/sysctl.h>
 #endif
@@ -5206,29 +5207,44 @@ static int64_t owned_darwin_pin_create(const char* canonical_path) {
     if (snprintf(pin.path, sizeof(pin.path), "%s/image", pin.directory) >= (int)sizeof(pin.path)) {
         pin.path[0] = '\0'; close(source); owned_darwin_pin_discard(&pin); return -1;
     }
-    int writer = open(pin.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    int ok = writer >= 0;
-    uint8_t buffer[16384]; off_t copied = 0;
-    while (ok && copied < st.st_size) {
-        size_t want = (size_t)(st.st_size - copied);
-        if (want > sizeof(buffer)) want = sizeof(buffer);
-        ssize_t count = pread(source, buffer, want, copied);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) { ok = 0; break; }
-        ssize_t done = 0;
-        while (ok && done < count) {
-            ssize_t written = write(writer, buffer + done, (size_t)(count - done));
-            if (written < 0 && errno == EINTR) continue;
-            if (written <= 0) ok = 0; else done += written;
+    int ok = 0;
+    off_t copied = 0;
+    /* Try zero-block APFS CoW clonefile first; fall back to read/write across filesystems. */
+    if (fclonefileat(source, AT_FDCWD, pin.path, CLONE_NOFOLLOW) == 0) {
+        pin.fd = open(pin.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (pin.fd >= 0 && fchmod(pin.fd, 0500) == 0) {
+            ok = 1;
+            copied = st.st_size;
+        } else {
+            if (pin.fd >= 0) { close(pin.fd); pin.fd = -1; }
+            (void)unlink(pin.path);
         }
-        copied += count;
     }
-    uint8_t probe;
-    if (ok && pread(source, &probe, 1, copied) != 0) ok = 0;
+    if (!ok) {
+        int writer = open(pin.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        ok = writer >= 0;
+        uint8_t buffer[16384];
+        while (ok && copied < st.st_size) {
+            size_t want = (size_t)(st.st_size - copied);
+            if (want > sizeof(buffer)) want = sizeof(buffer);
+            ssize_t count = pread(source, buffer, want, copied);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) { ok = 0; break; }
+            ssize_t done = 0;
+            while (ok && done < count) {
+                ssize_t written = write(writer, buffer + done, (size_t)(count - done));
+                if (written < 0 && errno == EINTR) continue;
+                if (written <= 0) ok = 0; else done += written;
+            }
+            copied += count;
+        }
+        uint8_t probe;
+        if (ok && pread(source, &probe, 1, copied) != 0) ok = 0;
+        if (ok && fchmod(writer, 0500) != 0) ok = 0;
+        if (writer >= 0 && close(writer) != 0) ok = 0;
+        if (ok) pin.fd = open(pin.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    }
     close(source);
-    if (ok && fchmod(writer, 0500) != 0) ok = 0;
-    if (writer >= 0 && close(writer) != 0) ok = 0;
-    if (ok) pin.fd = open(pin.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     struct stat snapshot;
     if (!ok || pin.fd < 0 || fstat(pin.fd, &snapshot) != 0 || snapshot.st_size != copied) {
         owned_darwin_pin_discard(&pin); return -1;

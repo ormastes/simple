@@ -90,35 +90,35 @@ fn eval_control_condition(condition_eid: i64, decision_id: i64) -> i64:
     if cond_tag == EXPR_UNARY:
         if expr_get_int(condition_eid) == 57:
             val operand_value = eval_control_condition(expr_get_left(condition_eid), decision_id)
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             return val_make_bool(not val_is_truthy(operand_value))
     elif cond_tag == EXPR_BINARY:
         val cond_op = expr_get_int(condition_eid)
         if cond_op == 55:
             val left_value = eval_control_condition(expr_get_left(condition_eid), decision_id)
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             if val_is_truthy(left_value) == false:
                 return val_make_bool(false)
             val right_value = eval_control_condition(expr_get_right(condition_eid), decision_id)
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             return val_make_bool(val_is_truthy(right_value))
         if cond_op == 56:
             val left_value = eval_control_condition(expr_get_left(condition_eid), decision_id)
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             if val_is_truthy(left_value):
                 return val_make_bool(true)
             val right_value = eval_control_condition(expr_get_right(condition_eid), decision_id)
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             return val_make_bool(val_is_truthy(right_value))
     elif cond_tag == EXPR_EXISTS_CHECK:
         val present_value = eval_expr(condition_eid)
-        if eval_had_error: return -1
+        if eval_post_call_trap_active(): return -1
         val present = not val_is_nil(present_value)
         if decision_id >= 0 and interp_coverage_enabled():
             record_control_condition(decision_id, condition_eid, present)
         return val_make_bool(present)
     val condition_value = eval_expr(condition_eid)
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
     if decision_id >= 0 and interp_coverage_enabled():
         val taken = val_is_truthy(condition_value)
         record_control_condition(decision_id, condition_eid, taken)
@@ -175,25 +175,35 @@ pub fn eval_unit_scope_file() -> text:
 # import-free leaf) so cyclic sibling imports never read `eval` mid-load.
 use compiler.core.interpreter.eval_state.{
     EVAL_STMT_STATIC_FOR, EVAL_STMT_COMPTIME, EVAL_STMT_BIND,
-    EVAL_STMT_LAZY_VAL_DECL, EVAL_DECL_LAZY_VAL,
+    EVAL_STMT_LAZY_VAL_DECL, EVAL_DECL_LAZY_VAL, EVAL_MAX_CALL_DEPTH,
     eval_toplevel_owner, eval_entry_file,
     eval_returning, eval_return_value, eval_breaking, eval_continuing,
     eval_had_error, eval_error_msg, eval_break_label, eval_continue_label,
     eval_label_stack, eval_defer_eids, eval_defer_depths, eval_defer_depth,
     eval_errdefer_eids, eval_errdefer_depths, eval_yield_stack,
     eval_current_decl_id, eval_implicit_new_stack, eval_warnings,
-    match_stmt_memo_found
+    match_stmt_memo_found,
+    eval_fuel_enabled, eval_fuel_remaining, eval_fuel_exhausted,
+    eval_depth_overflow, eval_runtime_trap, eval_call_depth, eval_trace_enabled,
+    eval_post_call_trap_active, interp_set_runtime_trap, interp_set_depth_overflow,
+    interp_set_fuel_budget, interp_clear_fuel_budget, interp_fuel_remaining_get,
+    interp_charge_fuel_step
 }
 export use compiler.core.interpreter.eval_state.{
     EVAL_STMT_STATIC_FOR, EVAL_STMT_COMPTIME, EVAL_STMT_BIND,
-    EVAL_STMT_LAZY_VAL_DECL, EVAL_DECL_LAZY_VAL,
+    EVAL_STMT_LAZY_VAL_DECL, EVAL_DECL_LAZY_VAL, EVAL_MAX_CALL_DEPTH,
     eval_toplevel_owner, eval_entry_file,
     eval_returning, eval_return_value, eval_breaking, eval_continuing,
     eval_had_error, eval_error_msg, eval_break_label, eval_continue_label,
     eval_label_stack, eval_defer_eids, eval_defer_depths, eval_defer_depth,
     eval_errdefer_eids, eval_errdefer_depths, eval_yield_stack,
     eval_current_decl_id, eval_implicit_new_stack, eval_warnings,
-    match_stmt_memo_found
+    match_stmt_memo_found,
+    eval_fuel_enabled, eval_fuel_remaining, eval_fuel_exhausted,
+    eval_depth_overflow, eval_runtime_trap, eval_call_depth, eval_trace_enabled,
+    eval_post_call_trap_active, interp_set_runtime_trap, interp_set_depth_overflow,
+    interp_set_fuel_budget, interp_clear_fuel_budget, interp_fuel_remaining_get,
+    interp_charge_fuel_step
 }
 
 # Explicit owners for names the seed resolved through its flat namespace;
@@ -518,6 +528,11 @@ fn eval_reset():
     eval_errdefer_eids = []
     eval_errdefer_depths = []
     eval_yield_stack = []
+    interp_clear_fuel_budget()
+    eval_depth_overflow = false
+    eval_runtime_trap = false
+    eval_call_depth = 0
+    eval_trace_enabled = false
     # Full enum-registry reset. Clearing only the two payload arrays left
     # `enum_hm_buckets`/`enum_hm_nexts` holding indices into the now-empty
     # arrays, so the next module's first enum lookup indexed out of bounds
@@ -562,7 +577,7 @@ fn eval_cast_expr(eid: i64) -> i64:
     val cast_unit_name = type_tag_name(cast_node.i_val)
     if unit_constraint_find(cast_unit_name) >= 0:
         val cast_payload = eval_expr(cast_node.left)
-        if eval_had_error: return -1
+        if eval_post_call_trap_active(): return -1
         return eval_unit_checked_cast(cast_unit_name, cast_payload)
     if not eval_integer_cast_type(cast_node.i_val):
         eval_set_error("core interpreter only supports enum/integer casts to integer types")
@@ -580,6 +595,7 @@ fn eval_cast_expr(eid: i64) -> i64:
                         if val_is_int(discriminant):
                             return discriminant
     val value = eval_expr(operand_id)
+    if eval_post_call_trap_active(): return -1
     if val_is_int(value):
         return value
     if val_is_struct(value):
@@ -596,7 +612,7 @@ fn eval_cast_expr(eid: i64) -> i64:
 
 pub fn eval_expr(eid: i64) -> i64:
     if eid < 0: return val_make_nil()
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
     if eval_returning: return eval_return_value
 
     val tag = expr_get_tag(eid)
@@ -664,7 +680,7 @@ pub fn eval_expr(eid: i64) -> i64:
         if tag == EXPR_EXISTS_CHECK:
             val ec_node = expr_get(eid)
             val base_vid = eval_expr(ec_node.left)
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             val normalized_vid = eval_option_binding_value(base_vid)
             if val_exists(normalized_vid):
                 return normalized_vid
@@ -676,7 +692,7 @@ pub fn eval_expr(eid: i64) -> i64:
         if tag == EXPR_FORCE_UNWRAP:
             val fu_node = expr_get(eid)
             val fu_base = eval_expr(fu_node.left)
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             val fu_value = eval_option_binding_value(fu_base)
             if val_exists(fu_value):
                 return fu_value
@@ -722,7 +738,7 @@ fn eval_ident(eid: i64) -> i64:
             if fast_val >= 0:
                 if val_is_thunk(fast_val):
                     val forced = val_copy_if_value_struct(eval_expr(val_thunk_get_expr(fast_val)))
-                    if eval_had_error: return -1
+                    if eval_post_call_trap_active(): return -1
                     env_set_local(local_idx, forced)
                     env_assign(expr_owner_str(eid), forced)
                     return forced
@@ -755,7 +771,7 @@ fn eval_ident(eid: i64) -> i64:
     if vid >= 0:
         if val_is_thunk(vid):
             val forced = val_copy_if_value_struct(eval_expr(val_thunk_get_expr(vid)))
-            if eval_had_error: return -1
+            if eval_post_call_trap_active(): return -1
             env_assign(name, forced)
             return forced
         return vid
@@ -790,13 +806,13 @@ fn eval_ident(eid: i64) -> i64:
 fn eval_binary(eid: i64) -> i64:
     val op = expr_get_int(eid)
     val left = eval_expr(expr_get_left(eid))
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
     if op == 55 and val_is_truthy(left) == false:
         return val_make_bool(false)
     if op == 56 and val_is_truthy(left):
         return val_make_bool(true)
     val right = eval_expr(expr_get_right(eid))
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
     val result = val_binary_op(op, left, right)
     if result < 0:
         val err = ops_get_error()
@@ -807,7 +823,7 @@ fn eval_binary(eid: i64) -> i64:
 fn eval_unary(eid: i64) -> i64:
     val op = expr_get_int(eid)
     val operand = eval_expr(expr_get_left(eid))
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
     val result = val_unary_op(op, operand)
     if result < 0:
         val err = ops_get_error()
@@ -827,7 +843,7 @@ fn eval_if_expr(eid: i64) -> i64:
     if cov_on:
         decision_id = coverage_span_decision_id(expr_get_span(eid))
     val cond_val = eval_control_condition(cond_id, decision_id)
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
 
     val taken = val_is_truthy(cond_val)
     if cov_on:
@@ -863,7 +879,8 @@ pub fn eval_run_scope_defers(my_depth: i64):
     var di = total_deferred - 1
     while di >= 0:
         if eval_defer_depths[di] == my_depth:
-            eval_expr(eval_defer_eids[di])
+            if not eval_post_call_trap_active():
+                eval_expr(eval_defer_eids[di])
             # Tombstone: mark as dead
             eval_defer_eids[di] = -1
             eval_defer_depths[di] = -1
@@ -875,7 +892,8 @@ pub fn eval_run_scope_defers(my_depth: i64):
         var edi = total_errdeferred - 1
         while edi >= 0:
             if eval_errdefer_depths[edi] == my_depth:
-                eval_expr(eval_errdefer_eids[edi])
+                if not eval_post_call_trap_active():
+                    eval_expr(eval_errdefer_eids[edi])
                 # Tombstone: mark as dead
                 eval_errdefer_eids[edi] = -1
                 eval_errdefer_depths[edi] = -1
@@ -891,7 +909,7 @@ pub fn eval_run_scope_defers(my_depth: i64):
             edi2 = edi2 - 1
 
     eval_returning = saved_returning
-    eval_had_error = saved_had_error
+    eval_had_error = saved_had_error or eval_had_error or eval_fuel_exhausted or eval_depth_overflow or eval_runtime_trap
     # Trim tombstones from the end (free O(1) pop cleanup)
     while eval_defer_eids.len() > 0 and eval_defer_eids[eval_defer_eids.len() - 1] == -1:
         eval_defer_eids.pop()
@@ -909,14 +927,14 @@ pub fn eval_block(stmts: [i64], value_expr: i64) -> i64:
     var last_val = val_make_nil()
 
     for sid in stmts:
-        if eval_had_error: break
+        if eval_post_call_trap_active(): break
         if eval_returning: break
         if eval_breaking: break
         if eval_continuing: break
         last_val = eval_stmt(sid)
 
     if value_expr >= 0:
-        val ctrl_interrupted = eval_had_error or eval_returning or eval_breaking or eval_continuing
+        val ctrl_interrupted = eval_post_call_trap_active() or eval_returning or eval_breaking or eval_continuing
         if ctrl_interrupted == false:
             last_val = eval_expr(value_expr)
 
@@ -924,6 +942,7 @@ pub fn eval_block(stmts: [i64], value_expr: i64) -> i64:
     eval_run_scope_defers(my_depth)
 
     env_pop_scope()
+    if eval_post_call_trap_active(): return -1
     last_val
 
 # Zero-allocation variant for statement blocks: reads body statements directly
@@ -938,7 +957,7 @@ pub fn eval_stmt_body_block(block_sid: i64) -> i64:
     val body_len = stmt_body_len(block_sid)
     var bi: i64 = 0
     while bi < body_len:
-        if eval_had_error: break
+        if eval_post_call_trap_active(): break
         if eval_returning: break
         if eval_breaking: break
         if eval_continuing: break
@@ -949,6 +968,7 @@ pub fn eval_stmt_body_block(block_sid: i64) -> i64:
     eval_run_scope_defers(my_depth)
 
     env_pop_scope()
+    if eval_post_call_trap_active(): return -1
     last_val
 
 # ===== For Expression =====
@@ -967,9 +987,9 @@ fn eval_for_expr(eid: i64) -> i64:
     if iterable_eid >= 0 and expr_get(iterable_eid).tag == EXPR_RANGE:
         val range_node = expr_get(iterable_eid)
         val start_val = eval_expr(range_node.left)
-        if eval_had_error: return -1
+        if eval_post_call_trap_active(): return -1
         val end_val = eval_expr(range_node.right)
-        if eval_had_error: return -1
+        if eval_post_call_trap_active(): return -1
         val inclusive = range_node.i_val
         val start_n = val_get_int(start_val)
         val end_n = val_get_int(end_val)
@@ -979,20 +999,22 @@ fn eval_for_expr(eid: i64) -> i64:
         while current <= limit:
             if eval_breaking: break
             if eval_returning: break
-            if eval_had_error: break
+            if eval_post_call_trap_active(): break
             if inclusive == 0:
                 if current == limit: break
+            if not interp_charge_fuel_step(): break
             eval_continuing = false
             eval_continue_label = ""
             env_push_scope()
             env_define(iter_name, val_make_int(current))
             for sid in body_stmts:
-                if eval_had_error: break
+                if eval_post_call_trap_active(): break
                 if eval_returning: break
                 if eval_breaking: break
                 if eval_continuing: break
                 range_last_val = eval_stmt(sid)
             env_pop_scope()
+            if eval_post_call_trap_active(): break
             # Seed parity: checked increment — stop at i64::MAX instead of
             # wrapping to a ~2^63-iteration loop (seed breaks on overflow).
             if current == 9223372036854775807: break
@@ -1003,10 +1025,11 @@ fn eval_for_expr(eid: i64) -> i64:
         if eval_continuing:
             if eval_continue_label == "":
                 eval_continuing = false
+        if eval_post_call_trap_active(): return -1
         return range_last_val
 
     val iterable = eval_expr(iterable_eid)
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
 
     val kind = val_get_kind(iterable)
     var last_val = val_make_nil()
@@ -1017,24 +1040,27 @@ fn eval_for_expr(eid: i64) -> i64:
         for elem_vid in elements:
             if eval_breaking: break
             if eval_returning: break
-            if eval_had_error: break
+            if eval_post_call_trap_active(): break
+            if not interp_charge_fuel_step(): break
             eval_continuing = false
             eval_continue_label = ""
             env_push_scope()
             env_define(iter_name, val_copy_if_value_struct(elem_vid))
             for sid in body_stmts:
-                if eval_had_error: break
+                if eval_post_call_trap_active(): break
                 if eval_returning: break
                 if eval_breaking: break
                 if eval_continuing: break
                 last_val = eval_stmt(sid)
             env_pop_scope()
+            if eval_post_call_trap_active(): break
         if eval_breaking:
             if eval_break_label == "":
                 eval_breaking = false
         if eval_continuing:
             if eval_continue_label == "":
                 eval_continuing = false
+        if eval_post_call_trap_active(): return -1
         return last_val
 
     eval_set_error("cannot iterate over " + val_kind_name(kind))
@@ -1048,17 +1074,19 @@ fn eval_for_expr(eid: i64) -> i64:
 fn eval_range(eid: i64) -> i64:
     val e_node = expr_get(eid)
     val start_val = eval_expr(e_node.left)
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
     val end_val = eval_expr(e_node.right)
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
     val inclusive = e_node.i_val
     val start_n = val_get_int(start_val)
     val end_n = val_get_int(end_val)
     var elements: [i64] = []
     var current = start_n
     while current <= end_n:
+        if eval_post_call_trap_active(): return -1
         if inclusive == 0:
             if current == end_n: break
+        if not interp_charge_fuel_step(): return -1
         elements.push(val_make_int(current))
         # Same checked-increment parity guard as eval_for_expr.
         if current == 9223372036854775807: break
@@ -1080,11 +1108,11 @@ fn eval_while_expr(eid: i64) -> i64:
         decision_id = coverage_span_decision_id(e_node.span_id)
 
     while iterations < max_iterations:
-        if eval_had_error: break
+        if eval_post_call_trap_active(): break
         if eval_returning: break
         if eval_breaking: break
         val cond_val = eval_control_condition(cond_eid, decision_id)
-        if eval_had_error: break
+        if eval_post_call_trap_active(): break
         val taken = val_is_truthy(cond_val)
         # Coverage bookkeeping (owner-file lookup, span line/col decode) is
         # gated on cached interp_coverage_enabled() BEFORE it is computed.
@@ -1093,15 +1121,17 @@ fn eval_while_expr(eid: i64) -> i64:
             if span_is_valid(span_id):
                 record_control_decision(coverage_owner_file(), span_line(span_id), span_col(span_id), span_start(span_id) + 1, taken)
         if taken == false: break
+        if not interp_charge_fuel_step(): break
         eval_continuing = false
         env_push_scope()
         for sid in body_stmts:
-            if eval_had_error: break
+            if eval_post_call_trap_active(): break
             if eval_returning: break
             if eval_breaking: break
             if eval_continuing: break
             last_val = eval_stmt(sid)
         env_pop_scope()
+        if eval_post_call_trap_active(): break
         iterations = iterations + 1
 
     if iterations >= max_iterations:
@@ -1109,6 +1139,7 @@ fn eval_while_expr(eid: i64) -> i64:
 
     eval_breaking = false
     eval_continuing = false
+    if eval_post_call_trap_active(): return -1
     last_val
 
 # ===== Match Expression =====
@@ -1116,7 +1147,7 @@ fn eval_while_expr(eid: i64) -> i64:
 fn eval_match_expr(eid: i64) -> i64:
     val e_node = expr_get(eid)
     val scrutinee = eval_expr(e_node.left)
-    if eval_had_error: return -1
+    if eval_post_call_trap_active(): return -1
     val arm_ids = e_node.args
 
     # Exhaustiveness check: warn if enum variants are not all covered (memoized per eid)
@@ -1132,7 +1163,7 @@ fn eval_match_expr(eid: i64) -> i64:
 
         env_push_scope()
         val matched = match_pattern(scrutinee, pattern_eid)
-        if eval_had_error:
+        if eval_post_call_trap_active():
             env_pop_scope()
             return -1
         if matched:
@@ -1143,7 +1174,7 @@ fn eval_match_expr(eid: i64) -> i64:
                 if cov_on:
                     guard_decision_id = coverage_span_decision_id(expr_get(guard_eid).span_id)
                 val guard_val = eval_control_condition(guard_eid, guard_decision_id)
-                if eval_had_error:
+                if eval_post_call_trap_active():
                     env_pop_scope()
                     return -1
                 val guard_taken = val_is_truthy(guard_val)
@@ -1173,11 +1204,12 @@ fn eval_match_expr(eid: i64) -> i64:
             val body_len = arm_body_len(arm_id)
             var bi: i64 = 0
             while bi < body_len:
-                if eval_had_error: break
+                if eval_post_call_trap_active(): break
                 if eval_returning: break
                 last_val = eval_stmt(arm_body_at(arm_id, bi))
                 bi = bi + 1
             env_pop_scope()
+            if eval_post_call_trap_active(): return -1
             return last_val
         env_pop_scope()
 
@@ -1359,7 +1391,7 @@ fn match_pattern(value_id: i64, pattern_eid: i64) -> bool:
 
     # Default: try equality comparison
     val pattern_val = eval_expr(pattern_eid)
-    if eval_had_error: return false
+    if eval_post_call_trap_active(): return false
     val_equals(value_id, pattern_val)
 
 fn name_is_spelled_like_a_variant(name: text) -> bool:
