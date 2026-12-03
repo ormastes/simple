@@ -74,6 +74,24 @@ impl Fixture {
             .expect("native archive build failed")
     }
 
+    fn build_with_entry(&self, tag: &str, entry: &str) -> NativeBuildResult {
+        NativeProjectBuilder::new(self.temp.path().to_path_buf(), self.archive(tag))
+            .config(NativeBuildConfig {
+                emit_archive: true,
+                incremental: true,
+                parallel: false,
+                no_mangle: false,
+                backend: "cranelift".to_string(),
+                num_threads: Some(1),
+                cache_dir: Some(self.cache_dir(tag)),
+                ..NativeBuildConfig::default()
+            })
+            .source_dir(self.src.clone())
+            .entry_file(self.src.join(format!("{entry}.spl")))
+            .build()
+            .expect("native archive build with entry failed")
+    }
+
     fn objects_dir(&self, tag: &str) -> PathBuf {
         self.cache_dir(tag).join(super::cache_scope_segment()).join("objects")
     }
@@ -692,4 +710,50 @@ fn precomputed_universal_slice_handles_member_only_and_ascii_tokens() {
     let pairs = source_dotted_pair_tokens("Type.method()");
     assert!(pairs.contains("type_method"));
     assert!(pairs.contains(&fuzzy_norm("Typemethod")));
+}
+
+/// `native_cache_misses_identical_second_build_2026-09-13`: the entry module
+/// was never cached, so an identical rebuild of a program whose closure is
+/// only its entry recompiled everything (`compiled=1 reused=0` twice). The
+/// entry's `main` -> `spl_main` rename is keyed by `is_entry`, so the entry is
+/// cached like any other module, rebuilt when an interface it names changes,
+/// and never served to a build where the same file is not the entry.
+#[test]
+fn identical_rebuild_reuses_the_entry_module_and_keys_it_by_role_and_interface() {
+    let _guard = crate::pipeline::execution::runtime_bundle_env_lock_for_tests()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    const MAIN: &str = "use prov.{provide}\n\nfn main() -> i64:\n    return provide()\n";
+    let fixture = Fixture::new(&[("prov", PROV_BASE), ("main", MAIN)]);
+    let cold = fixture.build_with_entry("e1", "main");
+    assert_eq!((cold.compiled, cold.cached), (2, 0), "cold build compiles every module");
+
+    let same = fixture.build_with_entry("e1", "main");
+    assert_eq!(
+        (same.compiled, same.cached),
+        (0, 2),
+        "an identical rebuild must serve the entry module from the cache too"
+    );
+
+    let before = fixture.object_files("e1");
+    let as_library = fixture.build("e1");
+    assert_eq!(
+        (as_library.compiled, as_library.cached),
+        (1, 1),
+        "the entry object must not be reused when the same file is not the entry"
+    );
+    assert_eq!(fixture.object_files("e1").difference(&before).count(), 1);
+
+    let before = fixture.object_files("e1");
+    fixture.write(
+        "prov",
+        &PROV_BASE.replace("fn provide() -> i64:\n    return 11\n", "fn provide(k: i64 = 11) -> i64:\n    return k\n"),
+    );
+    let changed = fixture.build_with_entry("e1", "main");
+    assert_eq!(
+        (changed.compiled, changed.cached),
+        (2, 0),
+        "an interface change the entry names must rebuild the cached entry object"
+    );
+    assert_eq!(fixture.object_files("e1").difference(&before).count(), 2);
 }
