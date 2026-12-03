@@ -296,3 +296,72 @@ fn present_values_on_every_checked_path_are_unchanged() {
         "2.5\nb\n2\n3\n3\n4\n5\n6\n1\n",
     );
 }
+
+// Boundary cases of the inlined typed word readers (`[i64]`, `[u32]`, `[u64]`),
+// whose bounds test and block layout were reshaped for speed: the first index
+// past either end, an empty array, a byte-packed `[u8]` reaching the `[i64]`
+// reader through an untyped caller, and every slot representation in bounds.
+// Bug: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 1)
+
+#[test]
+fn typed_i64_read_at_len_is_an_error() {
+    assert_error_parity(
+        "e_len.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn any_at(data, k: i64) -> i64:\n    at(data, k)\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn main():\n    val xs: [i64] = [10, 20, 30]\n    print \"start\"\n    print at(xs, 3)\n    print \"after\"\n",
+        "array index out of bounds: index is 3 but length is 3",
+    );
+}
+
+#[test]
+fn typed_i64_read_below_negative_len_is_an_error() {
+    assert_error_parity(
+        "e_neg.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn any_at(data, k: i64) -> i64:\n    at(data, k)\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn main():\n    val xs: [i64] = [10, 20, 30]\n    print \"start\"\n    print at(xs, 0 - 4)\n    print \"after\"\n",
+        "array index out of bounds: index is -4 but length is 3",
+    );
+}
+
+#[test]
+fn typed_i64_read_of_empty_array_is_an_error() {
+    assert_error_parity(
+        "e_empty.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn any_at(data, k: i64) -> i64:\n    at(data, k)\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn main():\n    var xs: [i64] = []\n    print \"start\"\n    print at(xs, 0)\n    print \"after\"\n",
+        "array index out of bounds: index is 0 but length is 0",
+    );
+}
+
+#[test]
+fn byte_array_through_i64_reader_at_len_is_an_error() {
+    assert_error_parity(
+        "e_bytes.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn any_at(data, k: i64) -> i64:\n    at(data, k)\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn main():\n    val xs: [u8] = [1u8, 2u8, 3u8]\n    print \"start\"\n    print any_at(xs, 3)\n    print \"after\"\n",
+        "array index out of bounds: index is 3 but length is 3",
+    );
+}
+
+#[test]
+fn byte_array_through_i64_reader_below_negative_len_is_an_error() {
+    assert_error_parity(
+        "e_bytes_neg.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn any_at(data, k: i64) -> i64:\n    at(data, k)\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn main():\n    val xs: [u8] = [1u8, 2u8, 3u8]\n    print \"start\"\n    print any_at(xs, 0 - 4)\n    print \"after\"\n",
+        "array index out of bounds: index is -4 but length is 3",
+    );
+}
+
+#[test]
+fn typed_u32_read_at_len_is_an_error() {
+    assert_error_parity(
+        "e_u32.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn any_at(data, k: i64) -> i64:\n    at(data, k)\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn main():\n    val xs: [u32] = [1u32, 2u32]\n    print \"start\"\n    print at32(xs, 2)\n    print \"after\"\n",
+        "array index out of bounds: index is 2 but length is 2",
+    );
+}
+
+#[test]
+fn typed_word_reads_in_bounds_are_unchanged() {
+    assert_success_parity(
+        "ok_edges.spl",
+        "fn at(xs: [i64], k: i64) -> i64:\n    xs[k]\nfn at32(xs: [u32], k: i64) -> u32:\n    xs[k]\nfn at64(xs: [u64], k: i64) -> u64:\n    xs[k]\nfn any_at(data, k: i64) -> i64:\n    at(data, k)\nfn main():\n    val lit: [i64] = [10, 20, 30]\n    var pushed: [i64] = []\n    pushed.push(7)\n    pushed.push(0 - 8)\n    pushed.push(4611686018427387904)\n    pushed.push(0 - 4611686018427387905)\n    val n3 = 0 - 3\n    val n1 = 0 - 1\n    print at(lit, 0)\n    print at(lit, 2)\n    print at(lit, n1)\n    print at(lit, n3)\n    print at(pushed, 0)\n    print at(pushed, 1)\n    print at(pushed, 2)\n    print at(pushed, 3)\n    print at(pushed, n1)\n    val bs: [u8] = [200u8, 2u8, 3u8]\n    print any_at(bs, 0)\n    print any_at(bs, 2)\n    print any_at(bs, n1)\n    val ws: [u32] = [5u32, 4000000000u32]\n    print at32(ws, 1)\n    print at32(ws, n1)\n    val qs: [u64] = [5u64, 9u64]\n    print at64(qs, 1)\n    print at64(qs, 0 - 2)\n",
+        "10\n30\n30\n10\n7\n-8\n4611686018427387904\n-4611686018427387905\n-4611686018427387905\n200\n3\n3\n4000000000\n4000000000\n9\n5\n",
+    );
+}

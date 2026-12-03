@@ -2284,15 +2284,10 @@ fn compile_inline_typed_words_at<M: Module>(
     builder.ins().jump(bounds_block, &[]);
 
     builder.switch_to_block(bounds_block);
-    let in_bounds = if index_is_unsigned {
-        builder.ins().icmp(IntCC::UnsignedLessThan, normalized_index, len)
-    } else {
-        let ge_zero = builder
-            .ins()
-            .icmp(IntCC::SignedGreaterThanOrEqual, normalized_index, zero);
-        let lt_len = builder.ins().icmp(IntCC::SignedLessThan, normalized_index, len);
-        builder.ins().band(ge_zero, lt_len)
-    };
+    // One unsigned compare covers both ends: a length is never negative, so a
+    // negative normalized index is, unsigned, above every length. It is the
+    // direct operand of the branch in `brif_word_path` (one `cmp` + `b.hs`).
+    let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, normalized_index, len);
     brif_word_path(
         ctx,
         builder,
@@ -2375,15 +2370,10 @@ fn compile_inline_typed_words_i64_at<M: Module>(
         let negative_index = builder.ins().iadd(len, index);
         builder.ins().select(index_is_negative, negative_index, index)
     };
-    let in_bounds = if index_is_unsigned {
-        builder.ins().icmp(IntCC::UnsignedLessThan, normalized_index, len)
-    } else {
-        let ge_zero = builder
-            .ins()
-            .icmp(IntCC::SignedGreaterThanOrEqual, normalized_index, zero);
-        let lt_len = builder.ins().icmp(IntCC::SignedLessThan, normalized_index, len);
-        builder.ins().band(ge_zero, lt_len)
-    };
+    // One unsigned compare covers both ends: a length is never negative, so a
+    // negative normalized index is, unsigned, above every length. It is the
+    // direct operand of the branch in `brif_word_path` (one `cmp` + `b.hs`).
+    let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, normalized_index, len);
     brif_word_path(
         ctx,
         builder,
@@ -2407,6 +2397,9 @@ fn compile_inline_typed_words_i64_at<M: Module>(
     builder.ins().brif(is_packed, packed_block, &[], tagged_block, &[]);
     builder.seal_block(load_block);
 
+    // An `[i64]` is word-packed only after a wide store; laid out of line, the
+    // common tagged read falls through to the join with no taken branch.
+    builder.set_cold_block(packed_block);
     builder.switch_to_block(packed_block);
     builder.ins().jump(done_block, &[raw]);
     builder.seal_block(packed_block);
@@ -2479,11 +2472,16 @@ fn brif_in_bounds_or_report<M: Module>(
 
 /// The bounds branch of a typed word reader, extended to a byte-packed `[u8]`
 /// (reached through an untyped caller): the word path is taken only when the
-/// index is in bounds AND the array holds word slots, and one cold block tells
-/// out-of-bounds (`oob`) from an in-bounds byte read. Folding the flag test
-/// into the existing branch matters: a separate never-taken flag branch made a
-/// `[u32]` read loop 2.9x slower (1.87 s -> 5.42 s for 1e9 reads, aarch64).
+/// index is in bounds AND the array holds word slots. Two branches, neither
+/// taken on the word path, which then falls through into `word_block`: the
+/// bounds compare fused into its branch, then the flag test, whose byte load
+/// is a cold block. The folded form (`in_bounds & !is_bytes` in one branch)
+/// materialised both conditions and reached the word path through a taken
+/// branch: measured 13-24% slower on `[i64]` loops and 2-14% on `[u32]`
+/// (aarch64). An earlier note here reported the opposite for `[u32]` (2.9x);
+/// it was not reproducible on any measured layout.
 /// FAM targets never byte-pack.
+/// Record: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 1)
 /// Bug: seed_jit_u8_array_into_i64_array_param_reads_zero_2026-11-27
 #[allow(clippy::too_many_arguments)]
 fn brif_word_path<M: Module>(
@@ -2502,15 +2500,14 @@ fn brif_word_path<M: Module>(
         brif_in_bounds_or_report(ctx, builder, in_bounds, word_block, done_block, oob, array, index);
         return;
     }
+    let flag_block = builder.create_block();
+    brif_in_bounds_or_report(ctx, builder, in_bounds, flag_block, done_block, oob, array, index);
+    builder.switch_to_block(flag_block);
+    builder.seal_block(flag_block);
     let is_bytes = byte_packed_condition(builder, header_ptr);
-    let word_path = builder.ins().band_not(in_bounds, is_bytes);
-    let other_block = builder.create_block();
-    builder.ins().brif(word_path, word_block, &[], other_block, &[]);
-    builder.set_cold_block(other_block);
-    builder.switch_to_block(other_block);
-    builder.seal_block(other_block);
     let bytes_block = builder.create_block();
-    brif_in_bounds_or_report(ctx, builder, in_bounds, bytes_block, done_block, oob, array, index);
+    builder.set_cold_block(bytes_block);
+    builder.ins().brif(is_bytes, bytes_block, &[], word_block, &[]);
     builder.switch_to_block(bytes_block);
     builder.seal_block(bytes_block);
     let base = array_items_base(builder, header_ptr, false);
