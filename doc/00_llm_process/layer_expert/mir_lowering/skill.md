@@ -1370,3 +1370,22 @@ Tests: `struct_literal_inline_field_in_place.rs`,
   and `test/01_unit/compiler/backend/k1_jit_object_method_lend_release_exec_spec.spl`.
   Five slice-2 pins moved on purpose (`k_method`, `k_me`, `k_forward`,
   `k_receiver`, `k_me_receiver`: 0 to 1).
+
+## Site F, lent entry copy, heap-Err release: pure-Simple twin of #13963 (2026-12-03)
+
+- Site F: the twin's struct construct never copied a field initialiser, so the
+  seed's in-place literal fix needs no twin. Local and global initialisers are
+  shared, not snapshotted (a named gap); pinned by
+  `struct_literal_inline_field_in_place_spec.spl`.
+- Lent entry copy: `rsf_param_copy_exit_plan_v1` replaces
+  `struct_param_copy_escapes_v1`. Bare lends to `entry_copy_params` positions
+  are planned while `arg_temp_enabled` holds and confirmed in the call arm by
+  `confirm_param_copy_lends_v1`; confirmed must equal planned or the copy is
+  kept. In a plain frame where every field chain ends in a primitive scalar,
+  the deep-copied inner blocks are freed too (`emit_param_copy_frees_v1`
+  `inner_lists`). Spec: `struct_param_copy_free_on_exit_spec.spl`.
+- Heap `Err`: `rsf_wrapped_enum_name_v1` admits any `Err` type, because
+  `emit_wrapped_release_v1` was always variant-gated. Spec:
+  `returned_result_free_spec.spl`.
+- Bug doc: "Pure-Simple twin of #13963" in
+  `doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`.

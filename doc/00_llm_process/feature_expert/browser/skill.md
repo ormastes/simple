@@ -484,17 +484,30 @@ fixtures `test/fixtures/image/{jpeg,webp_lossless,webp_lossy,svg}/` (kept out of
 - **A failed or blocked inline-background binding is retired** by
   `_retire_stale_unadmitted_image_bindings` (`browser_session_runtime.spl`,
   start of `_reconcile_dynamic_image_sources`) once its node drops or no
-  longer carries that URL; until then it suppresses re-requests. (Trap: the
-  inline-background `simple-blocked-image:load-error` paint never actually
-  lands — `_set_node_image_render_key` re-binds against the hidden render
-  style whose `url()` is already the render key; see the bug record.) Reconcile only runs when the DOM sync
+  longer carries that URL; until then it suppresses re-requests. Re-binding
+  a node (admitted -> `simple-blocked-image:load-error`) matches the hidden
+  render style's span by the *previous* key (`bind_render_background_url`
+  `previous_key`), since that `url()` is already the render key, not the
+  authored URL. A `style` write clears `\u0000simple-render-image-style`;
+  `_reapply_cleared_background_bindings` (start of reconcile) re-applies the
+  node's bindings from the authored style, else an admitted image vanished
+  and a failed one fell back to its authored URL. Reconcile only runs when the DOM sync
   reports `image_source_changed`, which now also fires when a style *drops*
   its `url(` (`browser_session.spl` DOM sync). Without that, `url(x)` ->
   `none` -> `url(x)` never retried: the binding outlived the gap. The DOM walk is uncapped on purpose —
   the discovery path stops at `BROWSER_MAX_IMAGE_RESOURCES` (64) and would
   retire live bindings past that. Stylesheet (`render_node_id < 0`,
   positional in `bind_render_stylesheet_image_urls`) and `img src`/`poster`
-  bindings are not retired: reconcile never rediscovers them.
+  bindings are not retired. Reconcile *does* re-read every `<style>` node
+  under the final CSP; `BrowserLoadState.stylesheet_claims` makes it skip one
+  `url()` occurrence per existing stylesheet binding (consumed before the
+  64-source cap), so only genuinely new occurrences bind. Before that every
+  reconcile appended a duplicate binding, judged under the final policy —
+  a `<style>` above a meta CSP gained a second, `blocked` twin.
+- **Image fixtures:** `encode_argb_to_png([p], 1, 1)` is 1x1; with
+  `background-repeat:no-repeat` Chrome paints one pixel, so a "2x2 image"
+  oracle needs a 2x2 PNG. A 4x4 render of a page without `margin:0` puts
+  body content at (8,8), off canvas — no draw-IR command at all.
 
 ## HTTP Content-Encoding (h1_client)
 `build_request_bytes` sends `Accept-Encoding: gzip, deflate` unless the caller set one. `parse_http_response_bytes` decodes `Content-Encoding` after chunked/length framing (list decoded in reverse; identity no-op; deflate = zlib first, raw fallback), then drops `content-encoding`/`content-length` from the returned header text. Unknown tokens (`br`, `zstd`: not advertised) and decode failures are parse errors, never a pass-through. Cap: decoded size > `BROWSER_MAX_RESOURCE_BYTES` errors, but the check is post-decode (decoders buffer fully). zstd is held back only because `std.common.compress.zstd` costs ~29 MB RSS per interpreted process (the decoder handles predefined/repeat tables since #3739) (gzip+deflate cost ~6 MB). Spec: `h1_content_encoding_spec.spl`.
