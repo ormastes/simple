@@ -901,8 +901,14 @@ impl Lowerer {
         let body_hir = Box::new(body_result?);
         let body_ty = body_hir.ty;
 
-        // Restore context; lambda-local variables must not leak to the outer function.
-        ctx.locals.truncate(saved_locals_len);
+        // Restore the name mapping; lambda-local variables must not leak to
+        // the outer function by name. Their SLOTS stay in the table, so every
+        // lambda local keeps a function-wide index of its own: truncating here
+        // handed the same indices to the parent's later locals and to sibling
+        // or nested lambdas, and MIR allocated its own slots (the `for`
+        // counter) at the table's end, on top of a lambda local. A `for` in a
+        // lambda stored each element into its counter.
+        // doc/08_tracking/bug/jit_lambda_loop_return_element_2026-12-03.md
         ctx.uninferred_locals.retain(|index, _| *index < saved_locals_len);
         ctx.local_map = saved_local_map;
 
@@ -2626,9 +2632,8 @@ impl Lowerer {
         // declared as a raw scalar cannot match and is never handed to a
         // length reader, which would take its raw word for a handle. Any
         // other subject not declared as the sequence is asked through the
-        // type-checked readers `rt_tuple_len` (-1 for a non-tuple) and, for a
-        // tuple pattern,
-        // `rt_array_len_safe` (0 for a non-array); `rt_array_len` is inlined
+        // type-checked reader `rt_tuple_len` (-1 for a non-tuple) for a tuple
+        // pattern; `rt_array_len` is inlined
         // unchecked by the JIT and faults on a non-heap value, so an array
         // pattern rules those out first.
         // Bug: doc/08_tracking/bug/jit_tuple_pattern_no_arity_test_2026-12-03.md
@@ -2670,14 +2675,6 @@ impl Lowerer {
             },
             ty: TypeId::BOOL,
         };
-        let either = |left: HirExpr, right: HirExpr| HirExpr {
-            kind: HirExprKind::Binary {
-                op: BinOp::Or,
-                left: Box::new(left),
-                right: Box::new(right),
-            },
-            ty: TypeId::BOOL,
-        };
         let mut combined: Option<HirExpr> = if is_array {
             if matches!(declared, Some(HirType::Array { .. })) {
                 // Declared an array: the inlined reader, as before.
@@ -2714,16 +2711,46 @@ impl Lowerer {
                 Some(HirType::LabeledTuple(fields)) => Some(fields.len()),
                 _ => None,
             };
-            // A subject declared as a tuple of this arity needs no test.
-            // Otherwise: a runtime tuple, or an array that flowed into a
-            // tuple slot. `rt_array_len_safe` answers 0 for a non-array, so
-            // it is asked only for a pattern with at least one element.
+            // A subject declared as a tuple of this arity needs no test, and
+            // one declared as an array never matches. Otherwise only a
+            // runtime tuple of this arity matches, as on the interpreter
+            // (`match_sequence_pattern` takes `Value::Tuple` only): a
+            // length-2 array used to match `case (a, b)` through an
+            // `rt_array_len_safe` alternative. `rt_tuple_len` is -1 for an
+            // array on the Rust runtime, but the C runtime keeps a tuple as an
+            // array flagged TUPLE and answers the length of any array, so the
+            // length is followed by `not rt_value_is_array` (false for a
+            // flagged tuple in C, for every tuple in Rust).
+            // doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 11)
             if declared_arity.is_some_and(|n| if has_rest { n >= fixed } else { n == fixed }) {
                 None
-            } else if fixed == 0 {
-                Some(len_test("rt_tuple_len"))
+            } else if matches!(declared, Some(HirType::Array { .. })) {
+                return Some(HirExpr {
+                    kind: HirExprKind::Bool(false),
+                    ty: TypeId::BOOL,
+                });
             } else {
-                Some(either(len_test("rt_tuple_len"), len_test("rt_array_len_safe")))
+                let not_array = HirExpr {
+                    kind: HirExprKind::Unary {
+                        op: UnaryOp::Not,
+                        operand: Box::new(HirExpr {
+                            kind: HirExprKind::BuiltinCall {
+                                name: "rt_value_is_array".to_string(),
+                                args: vec![slot.clone()],
+                            },
+                            ty: TypeId::BOOL,
+                        }),
+                    },
+                    ty: TypeId::BOOL,
+                };
+                Some(HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: BinOp::And,
+                        left: Box::new(len_test("rt_tuple_len")),
+                        right: Box::new(not_array),
+                    },
+                    ty: TypeId::BOOL,
+                })
             }
         };
 
