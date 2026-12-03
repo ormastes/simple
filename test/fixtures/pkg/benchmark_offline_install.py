@@ -256,6 +256,8 @@ def check_stage_fixture():
 
 
 def main():
+    if not __debug__:
+        raise RuntimeError("benchmark requires Python assertions; do not use -O or PYTHONOPTIMIZE")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, nargs="?")
     parser.add_argument("archive", type=Path, nargs="?")
