@@ -188,8 +188,8 @@ fn force_unwrap_of_nil_text_is_an_error() {
 fn force_unwrap_of_present_values_is_unchanged() {
     assert_success_parity(
         "unwrap_ok.spl",
-        "fn find(n: i64) -> i64?:\n    if n > 0:\n        return Some(n)\n    None\nfn name(n: i64) -> text?:\n    if n > 0:\n        return \"x\"\n    nil\nfn main():\n    val m = find(4)\n    print m!\n    print m! + 1\n    val t = name(1)\n    print t!\n",
-        "4\n5\nx\n",
+        "fn find(n: i64) -> i64?:\n    if n > 0:\n        return Some(n)\n    None\nfn name(n: i64) -> text?:\n    if n > 0:\n        return \"x\"\n    nil\nfn half(n: i64) -> f64?:\n    if n > 0:\n        return Some(0.5)\n    None\nfn main():\n    val m = find(4)\n    print m!\n    print m! + 1\n    val t = name(1)\n    print t!\n    val h = half(1)\n    print h!\n    print h! + 1.0\n",
+        "4\n5\nx\n0.5\n1.5\n",
     );
 }
 

@@ -377,11 +377,13 @@ age-based. Do not reintroduce `file_lock` in `src/app/compiler_entrypoint/`,
   `doc/03_plan/compiler/jit/script_entry_jit_admission_2026-12-03.md`.
 - The index and zero-divisor checks are emitted for the ordinary JIT only
   (`jit_reports_runtime_errors` in `codegen/instr/helpers.rs`), not for AOT
-  objects or sandboxed modules. A new cold call site in a function shifts the
-  register allocator's choices for the whole function: a tight `[i64]` loop
-  moved -7%..+14% with identical in-bounds instructions. Disassemble (gdb,
-  `kill -INT` the run, `frame 1`, `x/90i $pc-100`) before reading such a delta
-  as the cost of a check.
+  objects, sandboxed modules or the FAM array ABI. Measured cost: nbody,
+  binary_trees, a division loop and a `!` loop within about 2%; a tight
+  `[i64]` sum loop moved -7%..+14% across eight source variants although the
+  check adds no instruction to the in-bounds path (the temporaries only sit
+  two registers later). The cause of that spread is not established; the
+  numbers and the gdb recipe for dumping JIT code (`kill -INT` the run,
+  `frame 1`, `x/90i $pc-100`) are in the bug record.
 - A parity test for a JIT behaviour must set `SIMPLE_JIT_STRICT=1
   SIMPLE_JIT_STRICT_ALL=1`: otherwise a JIT compile error demotes the module
   to the interpreter and the comparison passes vacuously.

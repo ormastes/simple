@@ -2554,6 +2554,15 @@ fn report_index_oob_under_jit(array: RuntimeValue, index: i64) {
     }
 }
 
+/// `rt_any_div` / `rt_any_mod` on a zero integer divisor: the interpreter's
+/// error while seed-JIT code runs, the lanes' shared answer 0 otherwise.
+#[cold]
+fn report_div_zero_under_jit(is_modulo: i64) {
+    if super::sffi::config::rt_is_jit_runtime() {
+        rt_trap_div_zero(is_modulo);
+    }
+}
+
 /// Cold-branch entry for the JIT's integer `/` and `%`: a zero divisor is a
 /// runtime error with the interpreter's report and exit 1. Compiled code used
 /// to answer 0 (aarch64 `sdiv`) or die on SIGILL/SIGFPE.
@@ -5293,14 +5302,16 @@ pub extern "C" fn rt_any_mul(left: RuntimeValue, right: RuntimeValue) -> Runtime
 
 /// Runtime tag dispatch for `any / any`. Int/int keeps integer division;
 /// any float operand promotes both sides to f64. Integer division by zero
-/// is a runtime error (`rt_trap_div_zero`), as for typed operands.
+/// yields 0 on every lane (the three-lane contract pinned by
+/// test/01_unit/runtime/runtime_any_ops_contract_test.shs), except while
+/// seed-JIT code runs, where it is the interpreter's runtime error.
 #[no_mangle]
 pub extern "C" fn rt_any_div(left: RuntimeValue, right: RuntimeValue) -> RuntimeValue {
     if any_binop_is_float(left, right) {
         return RuntimeValue::from_float(any_as_f64(left) / any_as_f64(right));
     }
     if right.as_int() == 0 {
-        rt_trap_div_zero(0);
+        report_div_zero_under_jit(0);
     }
     RuntimeValue::from_int(left.as_int().checked_div(right.as_int()).unwrap_or(0))
 }
@@ -5312,7 +5323,7 @@ pub extern "C" fn rt_any_mod(left: RuntimeValue, right: RuntimeValue) -> Runtime
         return RuntimeValue::from_float(any_as_f64(left) % any_as_f64(right));
     }
     if right.as_int() == 0 {
-        rt_trap_div_zero(1);
+        report_div_zero_under_jit(1);
     }
     RuntimeValue::from_int(left.as_int().checked_rem(right.as_int()).unwrap_or(0))
 }

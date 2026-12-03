@@ -122,7 +122,7 @@ JIT, with no output after the failing statement.
 | # | root cause | fix |
 |---|---|---|
 | 1 | The inlined array readers (`compile_inline_array_get`, `_word`, `compile_inline_bytes_u8_at`, the typed word readers) branched to the join block with nil/0 when out of range; `rt_index_get` and `rt_typed_f64_at` returned nil/0.0. | The out-of-range edge goes to a cold block that calls `rt_trap_index_oob(array, index)`. The two out-of-line readers report through the same function while `rt_is_jit_runtime()` holds. Negative indexes still count from the end; only a normalized index outside the array is an error. A missing dict key is still nil on both engines. |
-| 2 | No zero-divisor check. A runtime zero gave 0 (aarch64 `sdiv`/`udiv` do not trap); a divisor folded to a constant 0 became a Cranelift trap (SIGILL). Module globals with a computed initializer are typed ANY and divide through `rt_any_div`, which answered 0 by design. | `/` and `%` on integers test the divisor first and call `rt_trap_div_zero` from a cold block. `rt_any_div` / `rt_any_mod` call it too (Rust and C twins). Float division and the `INT64_MIN / -1` wrap are unchanged. |
+| 2 | No zero-divisor check. A runtime zero gave 0 (aarch64 `sdiv`/`udiv` do not trap); a divisor folded to a constant 0 became a Cranelift trap (SIGILL). Module globals with a computed initializer are typed ANY and divide through `rt_any_div`, which answered 0 by design. | `/` and `%` on integers test the divisor first and call `rt_trap_div_zero` from a cold block. The Rust `rt_any_div` / `rt_any_mod` call it while `rt_is_jit_runtime()` holds; on every other lane they keep the documented answer 0 (three-lane contract, `test/01_unit/runtime/runtime_any_ops_contract_test.shs`), and the C twin is untouched. Float division and the `INT64_MIN / -1` wrap are unchanged. |
 | 3 | `lower_try` lowered `!` on a nullable subject to `rt_unwrap_or_self`, the identity on nil. On an `Option`/`Result`-typed subject `!` shared the `?` lowering: `Err` returned early from the enclosing function and `None` continued with a nil payload. A nil object reached the next field read (SEGV). | Every `!` branch is "absent -> `rt_panic("force unwrap failed: expected Some or Ok")`, else the previous unwrap". `?` is unchanged. |
 | 4, 5 | The Rust runtime's `rt_panic` and `simple_contract_check*` called `abort()`; `rt_panic` printed the bare message. The C twin of `rt_panic` already exited 1; the C contract checks aborted. | Both lanes exit 1. `rt_panic` prints `panic: <msg>`; a failed `assert` prints `assertion failed: Assertion violation in function '<f>': contract condition failed`. |
 
@@ -134,8 +134,10 @@ Scope:
   native-built binaries still yield nil/0; not changed here because no
   bootstrap could be run on this host to prove the compiler sources never rely
   on it.
-- The `!` lowering, `rt_any_div` / `rt_any_mod`, the `rt_panic` text and the
-  exit code of `rt_panic` and the contract checks are shared by every lane.
+- Shared by every lane: the `!` lowering, the `rt_panic` text, and exit 1 for
+  the Rust `rt_panic` and for the contract checks (Rust and C). A native
+  (`compile --native`) build of an indexing and dividing program is
+  byte-identical on both seeds.
 - New `rt_*` symbols: `rt_trap_index_oob`, `rt_trap_div_zero` (Rust runtime,
   C twins in `runtime_native.c`).
 
@@ -149,6 +151,11 @@ Message differences that remain (exit code and the quoted substring match):
   interpreter fails at the first read of `c` (`variable c not found`), the JIT
   now fails at the binding (`array index out of bounds`). Both exit 1; before
   the fix the JIT printed `nil`, `0` and exited 0.
+- `for x in xs:` whose body shrinks `xs`: the interpreter iterates a snapshot
+  (sum 21 for six elements popped down to two). The JIT walks the original
+  length over the live array; it used to read 0 past the end (sum 6, exit 0)
+  and now stops with `array index out of bounds`, exit 1. Neither JIT result
+  matches the interpreter; the loop lowering is a separate defect.
 
 ### Tests
 
@@ -156,7 +163,9 @@ Message differences that remain (exit code and the quoted substring match):
 program runs under `SIMPLE_EXECUTION_MODE=interpret` and `=jit`; the JIT run
 sets `SIMPLE_JIT_STRICT=1 SIMPLE_JIT_STRICT_ALL=1` so a demotion fails the
 test. Error cases assert exit 1, stdout `start\n` and the message substring on
-both engines; four control cases assert identical successful output. On the
+both engines; four control cases assert identical successful output (one of
+them `print h!` and `h! + 1.0` on an `f64?`, which printed raw bits on the
+unmodified JIT and is fixed by the `!` lowering). On the
 unmodified seed 11 of the first 13 fail; all 22 pass on the fixed seed.
 
 Also run on the final source: `cargo test -p simple-compiler --lib -- codegen
@@ -165,15 +174,23 @@ hir::lower mir:: jit_sandbox`, 2719 passed, 2 failed
 `seed_builtin_discriminants_are_the_declared_ordinal`; neither is in code this
 change touches, and neither was run on the unmodified tree). 12 specs under
 `test/01_unit/lib/common` and one `lint` gave the same exit code and result
-line on both seeds. No bootstrap was run.
+line on both seeds. Driver tests `interpreter_jit` (119), `jit_use_lazy_tests`
+(5) pass; `jit_extern_native_link_tests` 14 of 15 and
+`native_untyped_packed_index_parity` 5 of 6, the two failures reproduced with
+the unmodified seed binary (`array_dot_from_iter` unresolved under strict JIT;
+`compile --native` refusing `inflate_bounded: [TryOperator]`). No bootstrap
+was run, and the 237 integration tests under `compiler/tests` were not run.
 
 ### Performance
 
 aarch64, 20 cores, load 12-28. base `bcd591c1...9278bb56` (seed at
 `782bad6dd40`). JIT lane, order alternated per round, user CPU seconds,
 minimum of n runs. Two new binaries: `30e24c30...fc0b3562` (n=8, and the
-eight-variant row) and the final `1077cb14...439202ea`, which differs only in
-the sandbox allow-list and the FAM-ABI exclusion (n=5, in brackets).
+eight-variant row) and `1077cb14...439202ea`, which differs only in the
+sandbox allow-list and the FAM-ABI exclusion (n=5, in brackets). The branch
+tip builds `49e6d93a...c3e2788c`: the same code generator, with the Rust
+`rt_any_div` / `rt_any_mod` error limited to JIT runs (spot check, n=3: index
+loop 2.28 vs 2.49, division loop 1.94 vs 1.94).
 
 | workload | base | new | change |
 |---|---|---|---|
@@ -201,6 +218,10 @@ known:
   with a constant made after the call). All three moved the same loop by
   +9..14%.
 
+The disassembly was taken with gdb: run the seed under `gdb -batch`, `kill
+-INT` it about 2 s in (it stops in `rt_pool_safepoint`, called once per loop
+iteration), then `frame 1` and `x/90i $pc-100`.
+
 Not established: why the new binary's time varies with code after the loop
 while the base binary's does not. Options if the owner wants the row inside
 3%: report through a Cranelift trap code and a signal handler (no call site
@@ -209,8 +230,6 @@ on register choice.
 
 ### Not fixed here
 
-- `print h!` on an `f64?` prints the raw bits on the JIT
-  (`575334852396580864` for `Some(0.5)`), on the unmodified seed too.
 - `scripts/check/check-runtime-contract-provider-native.shs` fails to link on
   the unmodified tree (`rt_value_is_float` and nine more undefined); the fix
   adds `rt_trap_div_zero` to that list.
