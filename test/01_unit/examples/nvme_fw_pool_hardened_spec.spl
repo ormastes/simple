@@ -1,0 +1,285 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req PTR-FW-01
+# @cover examples/09_embedded/simpleos_nvme_fw/fw/fw_pool.spl 80%
+# @tag: unit, embedded, nvme, pointer_hardening, ptr_fw_01
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{process_run, file_write, file_exists, env_get, env_set, cwd, dir_remove}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_read_regular_no_follow_bounded}
+
+fn _nvme_fw_simple_bin() -> text:
+    val configured = env_get("SIMPLE_BINARY")
+    if configured != "":
+        return configured
+    if file_exists("/proc/self/exe"):
+        return "/proc/self/exe"
+    "bin/simple"
+
+fn _run_fw_pool_probe(name: text, body: text) -> (text, text, i64):
+    val root = secure_temp_dir("/tmp", "ptr-fw-01-" + name).unwrap()
+    val fw_dir = cwd() + "/examples/09_embedded/simpleos_nvme_fw/fw"
+    val ln1 = process_run("ln", ["-s", fw_dir + "/fw_pool.spl", root + "/fw_pool.spl"])
+    expect(ln1[2]).to_equal(0)
+    val ln2 = process_run("ln", ["-s", fw_dir + "/nvme_types.spl", root + "/nvme_types.spl"])
+    expect(ln2[2]).to_equal(0)
+    val ln3 = process_run("ln", ["-s", fw_dir + "/nvme_payload.spl", root + "/nvme_payload.spl"])
+    expect(ln3[2]).to_equal(0)
+    val harness = root + "/probe_" + name + ".spl"
+    expect(file_write(harness, body)).to_equal(true)
+    env_set("SIMPLE_RUST_SEED_WARNING", "0")
+    val bin = _nvme_fw_simple_bin()
+    val ran = process_run(bin, [harness])
+    val _ = dir_remove(root, true)
+    (ran[0], ran[1], ran[2])
+
+describe "NVMe firmware TaskPool hardening (PTR-FW-01)":
+    it "passes the legacy fw_pool_selftest with zero failures and unique nonzero pool ids":
+        # @req PTR-FW-01
+        step("Run the real fw_pool_selftest and verify unique nonzero pool_id allocation")
+        val source = """use fw_pool.*
+fn main():
+    val selftest_fails = fw_pool_selftest()
+    var p1 = task_pool_new()
+    var p2 = task_pool_new()
+    val h1 = p1.acquire(10, 100, 1, 42)
+    val h2 = p2.acquire(20, 200, 1, 99)
+    val cross_legacy_valid = if p2.valid(h1): 1 else: 0
+    val own_legacy_valid = if p1.valid(h1) and p2.valid(h2): 1 else: 0
+    val distinct_ids = if p1.pool_id > 0 and p2.pool_id > 0 and p1.pool_id != p2.pool_id: 1 else: 0
+    var p_explicit = task_pool_new_with_id(500)
+    var p_after = task_pool_new()
+    val no_explicit_collision = if p_explicit.pool_id == 500 and p_after.pool_id > 500: 1 else: 0
+    print("SELFTEST_FAILS={selftest_fails}")
+    print("DISTINCT_IDS={distinct_ids}")
+    print("OWN_LEGACY_VALID={own_legacy_valid}")
+    print("CROSS_LEGACY_VALID={cross_legacy_valid}")
+    print("NO_EXPLICIT_COLLISION={no_explicit_collision}")
+"""
+        val (out, err, code) = _run_fw_pool_probe("selftest", source)
+        expect(code).to_equal(0)
+        expect(out).to_contain("SELFTEST_FAILS=0")
+        expect(out).to_contain("DISTINCT_IDS=1")
+        expect(out).to_contain("OWN_LEGACY_VALID=1")
+        expect(out).to_contain("CROSS_LEGACY_VALID=0")
+        expect(out).to_contain("NO_EXPLICIT_COLLISION=1")
+
+    it "saturates a bounded task pool to capacity without corrupting live tasks or allocating post-init":
+        # @req PTR-FW-01
+        step("Fill all 16 bounded slots, attempt overflow acquisition, and verify live task integrity")
+        val source = """use fw_pool.*
+fn main():
+    var pool = task_pool_new_with_id(11)
+    val init_storage = pool.storage_capacity()
+    var handles: [CrossPoolTaskHandle] = []
+    var i: i64 = 0
+    while i < POOL_CAP:
+        val h = pool.acquire_checked(100 + i, 1000 + i, 1, 0x30 + i)
+        handles.push(h)
+        i = i + 1
+    val live_full = pool.live_count()
+    val overflow = pool.acquire_checked(999, 9999, 1, 0xFF)
+    val overflow_valid = if cross_pool_handle_is_valid(overflow): 1 else: 0
+    val live_after_overflow = pool.live_count()
+    var intact: i64 = 0
+    var j: i64 = 0
+    while j < POOL_CAP:
+        val hj = handles[j]
+        if pool.valid_checked(hj) and pool.lookup_cid_checked(hj) == 100 + j and pool.lookup_lba_checked(hj) == 1000 + j and pool.lookup_data_checked(hj) == 0x30 + j:
+            intact = intact + 1
+        j = j + 1
+    val final_storage = pool.storage_capacity()
+    val post_allocs = pool.post_init_allocs
+    print("LIVE_FULL={live_full}")
+    print("OVERFLOW_VALID={overflow_valid}")
+    print("LIVE_AFTER_OVERFLOW={live_after_overflow}")
+    print("INTACT={intact}")
+    print("STORAGE_FIXED={if init_storage == POOL_CAP and final_storage == POOL_CAP: 1 else: 0}")
+    print("POST_ALLOCS={post_allocs}")
+"""
+        val (out, err, code) = _run_fw_pool_probe("saturation", source)
+        expect(code).to_equal(0)
+        expect(out).to_contain("LIVE_FULL=16")
+        expect(out).to_contain("OVERFLOW_VALID=0")
+        expect(out).to_contain("LIVE_AFTER_OVERFLOW=16")
+        expect(out).to_contain("INTACT=16")
+        expect(out).to_contain("STORAGE_FIXED=1")
+        expect(out).to_contain("POST_ALLOCS=0")
+
+    it "rejects a queued stale completion after slot retire and reuse while preserving exact-once replacement state":
+        # @req PTR-FW-01
+        step("Queue handle, retire and reuse its slot, deliver stale completion, then verify replacement task")
+        val source = """use fw_pool.*
+fn main():
+    var pool = task_pool_new_with_id(21)
+    val h_old = pool.acquire_checked(10, 100, 1, 0xAA)
+    val rel_rc = pool.release_checked(h_old)
+    val h_new = pool.acquire_checked(20, 200, 2, 0xBB)
+    val same_slot = if h_new.slot_idx == h_old.slot_idx: 1 else: 0
+    val bumped_gen = if h_new.generation == h_old.generation + 1: 1 else: 0
+    # Deliver queued stale completion for h_old after slot reuse.
+    val stale_cpl_rc = pool.complete_checked(h_old, 0x281, 0x11)
+    val stale_cpl_name = cross_pool_check_name(stale_cpl_rc)
+    val stale_rel_rc = pool.release_checked(h_old)
+    val repl_cid_before = pool.lookup_cid_checked(h_new)
+    val repl_lba_before = pool.lookup_lba_checked(h_new)
+    val repl_data_before = pool.lookup_data_checked(h_new)
+    val repl_phase_before = pool.lookup_phase_checked(h_new)
+    val accepted_before = pool.completions_accepted
+    # Deliver genuine completion for h_new, then a duplicate completion (exact-once).
+    val fresh_cpl_rc = pool.complete_checked(h_new, 0, 0xCC)
+    val dup_cpl_rc = pool.complete_checked(h_new, 0x281, 0xDD)
+    val dup_cpl_name = cross_pool_check_name(dup_cpl_rc)
+    val accepted_after = pool.completions_accepted
+    val rejected_after = pool.completions_rejected
+    val repl_data_after = pool.lookup_data_checked(h_new)
+    val repl_status_after = pool.lookup_status_checked(h_new)
+    print("REL_RC={rel_rc}")
+    print("SAME_SLOT={same_slot}")
+    print("BUMPED_GEN={bumped_gen}")
+    print("STALE_CPL_NAME={stale_cpl_name}")
+    print("STALE_REL_NAME={cross_pool_check_name(stale_rel_rc)}")
+    print("REPL_BEFORE={repl_cid_before}:{repl_lba_before}:{repl_data_before}:{repl_phase_before}")
+    print("ACCEPTED_BEFORE={accepted_before}")
+    print("FRESH_CPL_RC={fresh_cpl_rc}")
+    print("DUP_CPL_NAME={dup_cpl_name}")
+    print("ACCEPTED_AFTER={accepted_after}")
+    print("REJECTED_AFTER={rejected_after}")
+    print("REPL_AFTER={repl_data_after}:{repl_status_after}")
+"""
+        val (out, err, code) = _run_fw_pool_probe("stale_completion", source)
+        expect(code).to_equal(0)
+        expect(out).to_contain("REL_RC=0")
+        expect(out).to_contain("SAME_SLOT=1")
+        expect(out).to_contain("BUMPED_GEN=1")
+        expect(out).to_contain("STALE_CPL_NAME=stale_generation")
+        expect(out).to_contain("STALE_REL_NAME=stale_generation")
+        expect(out).to_contain("REPL_BEFORE=20:200:187:0")
+        expect(out).to_contain("ACCEPTED_BEFORE=0")
+        expect(out).to_contain("FRESH_CPL_RC=0")
+        expect(out).to_contain("DUP_CPL_NAME=already_completed")
+        expect(out).to_contain("ACCEPTED_AFTER=1")
+        expect(out).to_contain("REJECTED_AFTER=2")
+        expect(out).to_contain("REPL_AFTER=204:0")
+
+    it "rejects cross-pool handles with matching slot and generation as wrong_pool without touching peer pool":
+        # @req PTR-FW-01
+        step("Allocate slot 0 gen 0 in two distinct pools and present pool A handle to pool B")
+        val source = """use fw_pool.*
+fn main():
+    var pool_a = task_pool_new_with_id(101)
+    var pool_b = task_pool_new_with_id(202)
+    val ha = pool_a.acquire_checked(11, 500, 1, 0xA1)
+    val hb = pool_b.acquire_checked(22, 600, 2, 0xB2)
+    val matching_coords = if ha.slot_idx == hb.slot_idx and ha.generation == hb.generation and ha.pool_incarnation == hb.pool_incarnation: 1 else: 0
+    val chk_name = cross_pool_check_name(pool_b.check_cross_handle(ha))
+    val valid_on_b = if pool_b.valid_checked(ha): 1 else: 0
+    val cid_on_b = pool_b.lookup_cid_checked(ha)
+    val phase_rc = cross_pool_check_name(pool_b.set_phase_checked(ha, 6))
+    val cpl_rc = cross_pool_check_name(pool_b.complete_checked(ha, 0x281, 0xFF))
+    val rel_rc = cross_pool_check_name(pool_b.release_checked(ha))
+    val b_untouched = if pool_b.valid_checked(hb) and pool_b.lookup_cid_checked(hb) == 22 and pool_b.lookup_lba_checked(hb) == 600 and pool_b.lookup_data_checked(hb) == 0xB2 and pool_b.lookup_phase_checked(hb) == 0 and pool_b.live_count() == 1: 1 else: 0
+    print("MATCHING_COORDS={matching_coords}")
+    print("CHK_NAME={chk_name}")
+    print("VALID_ON_B={valid_on_b}")
+    print("CID_ON_B={cid_on_b}")
+    print("PHASE_RC={phase_rc}")
+    print("CPL_RC={cpl_rc}")
+    print("REL_RC={rel_rc}")
+    print("B_UNTOUCHED={b_untouched}")
+"""
+        val (out, err, code) = _run_fw_pool_probe("cross_pool", source)
+        expect(code).to_equal(0)
+        expect(out).to_contain("MATCHING_COORDS=1")
+        expect(out).to_contain("CHK_NAME=wrong_pool")
+        expect(out).to_contain("VALID_ON_B=0")
+        expect(out).to_contain("CID_ON_B=-1")
+        expect(out).to_contain("PHASE_RC=wrong_pool")
+        expect(out).to_contain("CPL_RC=wrong_pool")
+        expect(out).to_contain("REL_RC=wrong_pool")
+        expect(out).to_contain("B_UNTOUCHED=1")
+
+    it "rejects pre-reset handles as retired_pool and permanently retires generation-exhausted slots without wrap":
+        # @req PTR-FW-01
+        step("Reset a pool to bump incarnation, then saturate a small-counter bounded pool to terminal slot retirement")
+        val source = """use fw_pool.*
+fn main():
+    var pool = task_pool_new_with_id(303)
+    val h_pre = pool.acquire_checked(1, 10, 1, 0x10)
+    pool.reset()
+    val inc_after_reset = pool.incarnation
+    val live_after_reset = pool.live_count()
+    val h_post = pool.acquire_checked(2, 20, 1, 0x20)
+    val pre_chk = cross_pool_check_name(pool.check_cross_handle(h_pre))
+    val pre_cpl = cross_pool_check_name(pool.complete_checked(h_pre, 0, 0x99))
+    val pre_rel = cross_pool_check_name(pool.release_checked(h_pre))
+    val post_intact = if pool.valid_checked(h_post) and pool.lookup_cid_checked(h_post) == 2 and pool.lookup_data_checked(h_post) == 0x20: 1 else: 0
+
+    # Small bounded counter: cap=2 slots, max_gen=3 (generations 0, 1, 2 valid; 3 = permanently retired).
+    var sat = task_pool_new_bounded(404, 2, 3)
+    val s0 = sat.acquire_checked(30, 300, 1, 1)
+    val _r0 = sat.release_checked(s0)
+    val s1 = sat.acquire_checked(31, 301, 1, 2)
+    val _r1 = sat.release_checked(s1)
+    val s2 = sat.acquire_checked(32, 302, 1, 3)
+    val _r2 = sat.release_checked(s2)
+    val slot0_retired = if sat.is_slot_retired(0): 1 else: 0
+    val slot0_gen = sat.gen[0]
+    val usable_after_slot0 = sat.usable_capacity()
+    val s2_chk = cross_pool_check_name(sat.check_cross_handle(s2))
+    # Next acquire must skip permanently retired slot 0 and allocate slot 1.
+    val next_h = sat.acquire_checked(40, 400, 1, 4)
+    val next_slot = next_h.slot_idx
+    val _rn0 = sat.release_checked(next_h)
+    val n1 = sat.acquire_checked(41, 401, 1, 5)
+    val _rn1 = sat.release_checked(n1)
+    val n2 = sat.acquire_checked(42, 402, 1, 6)
+    val _rn2 = sat.release_checked(n2)
+    val usable_exhausted = sat.usable_capacity()
+    val retired_total = sat.retired_slots
+    val after_exhaust = sat.acquire_checked(43, 403, 1, 7)
+    val exhaust_valid = if cross_pool_handle_is_valid(after_exhaust): 1 else: 0
+    val sat_post_allocs = sat.post_init_allocs
+    print("INC_AFTER_RESET={inc_after_reset}")
+    print("LIVE_AFTER_RESET={live_after_reset}")
+    print("PRE_CHK={pre_chk}")
+    print("PRE_CPL={pre_cpl}")
+    print("PRE_REL={pre_rel}")
+    print("POST_INTACT={post_intact}")
+    print("SLOT0_RETIRED={slot0_retired}")
+    print("SLOT0_GEN={slot0_gen}")
+    print("USABLE_AFTER_SLOT0={usable_after_slot0}")
+    print("S2_CHK={s2_chk}")
+    print("NEXT_SLOT={next_slot}")
+    print("USABLE_EXHAUSTED={usable_exhausted}")
+    print("RETIRED_TOTAL={retired_total}")
+    print("EXHAUST_VALID={exhaust_valid}")
+    print("SAT_POST_ALLOCS={sat_post_allocs}")
+"""
+        val (out, err, code) = _run_fw_pool_probe("reset_and_exhaustion", source)
+        expect(code).to_equal(0)
+        expect(out).to_contain("INC_AFTER_RESET=2")
+        expect(out).to_contain("LIVE_AFTER_RESET=0")
+        expect(out).to_contain("PRE_CHK=retired_pool")
+        expect(out).to_contain("PRE_CPL=retired_pool")
+        expect(out).to_contain("PRE_REL=retired_pool")
+        expect(out).to_contain("POST_INTACT=1")
+        expect(out).to_contain("SLOT0_RETIRED=1")
+        expect(out).to_contain("SLOT0_GEN=3")
+        expect(out).to_contain("USABLE_AFTER_SLOT0=1")
+        expect(out).to_contain("S2_CHK=slot_retired")
+        expect(out).to_contain("NEXT_SLOT=1")
+        expect(out).to_contain("USABLE_EXHAUSTED=0")
+        expect(out).to_contain("RETIRED_TOTAL=2")
+        expect(out).to_contain("EXHAUST_VALID=0")
+        expect(out).to_contain("SAT_POST_ALLOCS=0")
+
+    it "keeps HIL write path fail-closed when task-pool acquisition returns an invalid handle":
+        # @req PTR-FW-01
+        step("Verify hil.spl guards me.pool.acquire with me.pool.valid before DRAM/FTL writes")
+        val hil_src = file_read_regular_no_follow_bounded("examples/09_embedded/simpleos_nvme_fw/fw/hil.spl", 32768).unwrap()
+        val guard_pos = hil_src.index_of("if not me.pool.valid(h):") ?? -1
+        val wb_pos = hil_src.index_of("me.wb.alloc(cmd.nblocks)") ?? -1
+        expect(guard_pos > 0).to_equal(true)
+        expect(wb_pos > guard_pos).to_equal(true)
+        expect(hil_src).to_contain("status = SC_NS_NOT_READY")
