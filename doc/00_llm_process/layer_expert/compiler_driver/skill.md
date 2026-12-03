@@ -359,3 +359,21 @@ age-based. Do not reintroduce `file_lock` in `src/app/compiler_entrypoint/`,
   (native_module_witness_facts, native_source_interface_index). Unit archives
   require llvm-ar (`library_unit_archiver_v1`; binutils `ar`/`lib.exe` refused)
   and are built at `<archive>.tmp.<pid>` then renamed — write-once, lockless.
+
+## Seed `run`: JIT admission decides the engine (2026-12-03)
+
+- Default `simple run` on the seed is JIT with a WHOLE-MODULE drop to the AST
+  tree-walker on any admission failure (`exec_core.rs` `run_file_jit_inner`).
+  The "raw interpreter" benchmark numbers are a forced mode
+  (`SIMPLE_EXECUTION_MODE=interpret SIMPLE_NO_JIT=1`), not what `run` does.
+- A script with no `fn main` is demoted (`jit-bail:no-main-fn`) and runs 7-16x
+  slower than its `fn main` twin. `SIMPLE_JIT_SCRIPT_ENTRY=1` synthesizes
+  `main` (opt-in); it refuses when a global binding follows a statement.
+- Do not flip that default before the JIT error paths match the interpreter:
+  on the JIT an out-of-bounds index and a division by zero print a value and
+  exit 0, `opt!` on None continues, and `assert`/`panic` exit 134 instead of
+  101/1. Plan: `doc/03_plan/compiler/jit/script_entry_jit_admission_2026-12-03.md`.
+- Peak RSS of two byte-identical seed copies differed by 5 MB; treat RSS
+  deltas under ~6 MB between binaries as noise.
+- A sparse worktree needs `tools/counterpart/` for the seed build, and `cc` on
+  this host is gcc: build with `CC=clang CXX=clang++`.

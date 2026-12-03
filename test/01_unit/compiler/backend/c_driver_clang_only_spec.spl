@@ -1,5 +1,6 @@
 use std.spec.*
-use compiler.backend.runtime_compiler.{CDriverProbeV1, c_driver_classify_v1, c_compiler_select_v1, c_compiler_candidates_v1, cxx_driver_for_c_driver_v1, windows_c_compiler_candidates_v1, windows_clang_env_dirs_v1, cc_probe_exit_is_transient_v1}
+use std.io_runtime.{host_os, process_run, file_write, file_read, file_delete}
+use compiler.backend.runtime_compiler.{CDriverProbeV1, c_driver_admit_v1, c_driver_version_cached_v1, c_driver_classify_v1, c_compiler_select_v1, c_compiler_candidates_v1, cxx_driver_for_c_driver_v1, windows_c_compiler_candidates_v1, windows_clang_env_dirs_v1, cc_probe_exit_is_transient_v1}
 
 # CLAUDE.md Critical Rule: "Never use GCC. Toolchain is clang + lld (mold ...)".
 # The hosted native link path used to fall back to `/usr/bin/gcc` and bare `cc`
@@ -142,3 +143,32 @@ describe "clang-only C driver selection":
         expect(cc_probe_exit_is_transient_v1(3221225794)).to_equal(true)
         expect(cc_probe_exit_is_transient_v1(1)).to_equal(false)
         expect(cc_probe_exit_is_transient_v1(0)).to_equal(false)
+
+if host_os() == "linux" or host_os() == "macos" or host_os() == "darwin":
+    describe "hosted entry-object compiler identity":
+        it "reuses the discovered tool banner and preserves its vendor suffix":
+            # @req REQ-SSPEC-COMPILER
+            step("create an isolated counting compiler wrapper")
+            val (created, _mkerr, mkcode) = process_run("mktemp", ["-d"])
+            expect(mkcode).to_equal(0)
+            val root = created.trim()
+            val wrapper = root + "/tool"
+            val log = root + "/calls"
+            val body = "#!/bin/sh\necho call >> " + "\"" + log + "\"" + "\nprintf 'clang version 18\\nTarget: host\\nThread model: posix\\nVendor build 7\\n'\n"
+            expect(file_write(wrapper, body)).to_equal(true)
+            val (_out, _err, mode) = process_run("chmod", ["700", wrapper])
+            expect(mode).to_equal(0)
+            step("admit the wrapper and read the full entry-cache identity")
+            expect(c_driver_admit_v1(wrapper).is_ok()).to_equal(true)
+            expect(c_driver_version_cached_v1(wrapper)).to_equal("clang version 18\nTarget: host\nThread model: posix\nVendor build 7")
+            expect(file_read(log).trim()).to_equal("call")
+            step("reject a wrapper whose clang marker appears only after line three")
+            val opaque = root + "/opaque"
+            expect(file_write(opaque, "#!/bin/sh\nprintf 'opaque\\nwrapper\\nbanner\\nclang version 18\\n'\n")).to_equal(true)
+            val (_opaque_out, _opaque_err, opaque_mode) = process_run("chmod", ["700", opaque])
+            expect(opaque_mode).to_equal(0)
+            expect(c_driver_admit_v1(opaque).is_err()).to_equal(true)
+            file_delete(opaque)
+            file_delete(log)
+            file_delete(wrapper)
+            process_run("rmdir", [root])

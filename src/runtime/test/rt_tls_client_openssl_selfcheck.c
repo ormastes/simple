@@ -144,17 +144,17 @@ static void *serve_once(void *raw) {
         atomic_fetch_add(&failures, 1);
         goto done;
     }
+#ifdef SO_NOSIGPIPE
+    {
+        int enabled = 1;
+        (void)setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE,
+                         &enabled, sizeof(enabled));
+    }
+#endif
     if (server->trickle) {
         const uint8_t record_header[] = {0x16, 0x03, 0x03, 0x40, 0x00};
         uint8_t zero = 0;
         size_t i;
-#ifdef SO_NOSIGPIPE
-        {
-            int enabled = 1;
-            (void)setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE,
-                             &enabled, sizeof(enabled));
-        }
-#endif
         for (i = 0; i < sizeof(record_header); ++i) {
             if (send_without_sigpipe(client, &record_header[i], 1) != 1) goto done;
             usleep(200000);
@@ -370,6 +370,9 @@ int main(int argc, char **argv) {
         }
     } else {
         check(handle < 0, "invalid certificate identity rejected");
+        if (handle > 0) {
+            (void)rt_tls_client_close(handle);
+        }
         if (server.trickle) {
             check(now_ms() - connect_started_ms <= 1500,
                   "trickled handshake respects one absolute deadline");

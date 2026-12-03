@@ -85,11 +85,14 @@ use compiler.backend.linker.elf.elf_boot_link.{elf_boot_link_archives_policy}
 use compiler.backend.linker.boot_layout.boot_layout_plan.{BootLayoutPlan, boot_layout_from_text, boot_layout_from_file, boot_layout_add_defsym}
 use compiler.backend.linker.reloc_engine.{RelocArch}
 use compiler.backend.linker.internal_elf_hosted_target.{internal_elf_hosted_target_sysroot_v1}
+@when(os = "windows" or feature = "coff"):
 use compiler.backend.linker.coff.coff_link.{
     CoffLinkRequest,
     coff_link_amd64_retained_image_policy_full,
     coff_link_arm64_retained_image_policy_full,
     coff_link_default_libraries, coff_link_arm64_default_libraries}
+@end
+use compiler.backend.linker.coff_feature.{COFF_NOT_BUILT_ERROR}
 use compiler.backend.linker.coff.coff_directives.{
     CoffExportDirective, coff_parse_export_directive}
 use compiler.backend.linker.coff.pe_image_writer.{
@@ -101,7 +104,9 @@ use compiler.backend.linker.crt_discovery.*
 
 # Import helpers (SMF linking, self-contained, binary utils)
 use compiler.backend.linker.linker_wrapper_helpers.{SelfContainedConfig}
+@when(os = "windows" or feature = "coff"):
 use compiler.backend.linker.msvc.{MsvcConfig, MsvcLinker, find_visual_studio, find_link_exe, find_msvc_crt_paths, find_msvc_crt_paths_for_arch, msvc_lib_arch_dir, LLD_LINK_INSTALL_HINT}
+@end
 use compiler.backend.linker.linker_wrapper_helpers.{SMFE_MAGIC, SMFE_TRAILER_SIZE, SMFE_VERSION}
 use compiler.backend.linker.linker_wrapper_helpers.{link_to_smf, link_to_self_contained}
 use compiler.backend.linker.linker_wrapper_helpers.{detect_self_contained, find_runtime_binary, find_runtime_lib_dir}
@@ -3023,6 +3028,7 @@ fn link_native_windows_with_engine(object_files: [text], output: text, config: N
     val argument_error = _native_windows_strict_extra_args_error_impl(config.extra_flags, config.allow_duplicate_definitions, allow_unresolved)
     if argument_error != "": return Err(argument_error)
     if requested_linker_override().trim().lower() == "internal":
+        @when(os = "windows" or feature = "coff"):
         val target_arch = _windows_link_arch(config)
         val arm64_target = target_arch == "aarch64" or target_arch == "arm64"
         if not arm64_target and target_arch != "x86_64" and target_arch != "amd64":
@@ -3149,6 +3155,9 @@ fn link_native_windows_with_engine(object_files: [text], output: text, config: N
         if not internal_link_publish_bytes(output, linked.unwrap()):
             return Err("internal engine: could not publish {output}")
         return Ok(NativeLinkSuccessV1(output: output, engine_id: "internal:coff"))
+        @else:
+        return Err("internal engine: " + COFF_NOT_BUILT_ERROR)
+        @end
     # Windows GNU ABI (target-decided, see windows_link_flavor_for_config):
     # clang driver + GNU-style lld.
     if _is_mingw_link(config):
@@ -3162,6 +3171,7 @@ fn _link_native_msvc(object_files: [text], output: text, config: NativeLinkConfi
 
 fn _link_native_msvc_with_engine(object_files: [text], output: text, config: NativeLinkConfig) -> Result<NativeLinkSuccessV1, text>:
     """Link using MSVC toolchain (link.exe or lld-link)."""
+    @when(os = "windows" or feature = "coff"):
     var msvc_config: MsvcConfig = MsvcConfig.default()
     if native_tool_strict_requested_v1():
         msvc_config.link_exe = native_tool_strict_resolve_v1("linker")?
@@ -3276,6 +3286,9 @@ fn _link_native_msvc_with_engine(object_files: [text], output: text, config: Nat
             Ok(NativeLinkSuccessV1(output: output, engine_id: native_link_engine_id_for_path_v1(executed_path)))
         case Err(e):
             Err("Windows MSVC linking failed: {e.message}")
+    @else:
+    Err(COFF_NOT_BUILT_ERROR)
+    @end
 
 fn native_msvc_extra_args(extra_flags: [text]) -> [text]:
     """Drop Unix rpath options before invoking an MSVC/COFF linker."""
@@ -3294,6 +3307,7 @@ fn native_msvc_extra_args(extra_flags: [text]) -> [text]:
             index = index + 1
     result
 
+@when(os = "windows" or feature = "coff"):
 fn _find_msvc_lib_paths() -> [text]:
     """Find MSVC CRT and Windows SDK library paths."""
     use compiler.backend.linker.msvc.{find_msvc_crt_paths}
@@ -3302,3 +3316,4 @@ fn _find_msvc_lib_paths() -> [text]:
 fn _find_msvc_lib_paths_for_arch(arch: text) -> [text]:
     """Find MSVC CRT and Windows SDK library paths for the target architecture."""
     find_msvc_crt_paths_for_arch(msvc_lib_arch_dir(arch))
+@end

@@ -76,3 +76,26 @@ Gates: `scripts/check/check-startup-perf-budget.shs`,
 `check-coupling-budget.shs`. Lint/parse cost root cause + mitigations:
 `doc/08_tracking/bug/lint_timeout_hwir_zca_rows_2026-08-17.md`. Benchmarks:
 `doc/10_metrics/startup/cross_language_startup_benchmark_2026-08-18.md`.
+
+## 2026-12-03 seed start cost under load (SMF loader vs Java row)
+
+- **`simple x.smf` runs the Rust seed's loader** (`exec_core.rs`
+  `run_smf_with_args`), not `99.loader` `MappedSmf`/`SegmentMapper`. Tuning the
+  pure-Simple loader cannot move a number measured on the seed.
+- **Huge pages were the load-sensitive cost.** mimalloc's Linux default
+  (`allow_large_os_pages=2`) madvises a 1 GiB arena `MADV_HUGEPAGE`; with
+  THP `enabled=always`, `defrag=madvise` a hello-world start went from 9.9 ms to
+  43.6 ms CPU (P50, load 33-36). `vendor/libmimalloc-sys/build.rs` now defines
+  `MI_DEFAULT_ALLOW_LARGE_OS_PAGES=0` on Linux; test
+  `mimalloc_does_not_request_huge_pages_by_default` (`compiler/src/mem_trace.rs`)
+  pins it. `MIMALLOC_ALLOW_LARGE_OS_PAGES=0|2` selects either behaviour on any
+  seed without a rebuild. Peak RSS of one binary swings 15-26 MiB with it, so
+  RSS does not identify a binary.
+- **Next costs, unfixed:** file-log setup in the cwd on every start (3.66 ms
+  P50, 45.6 ms P90; `SIMPLE_LOG_FILE=0`), and a prefetch `fork` even for an
+  8 KiB input (`--no-prefetch`). `--startup-metrics` prints the phase table.
+- **Measuring on a busy host:** interleave the arms in shuffled order per round,
+  report the median of per-round ratios with a bootstrap CI plus the ratio of
+  P10s (quiet-host estimate). CPU time is not load-proof here: page-fault work
+  inflates it. Method and numbers:
+  `doc/09_report/release_1_0_0_perf_benchmark_2026-11-30.md` § 2a.

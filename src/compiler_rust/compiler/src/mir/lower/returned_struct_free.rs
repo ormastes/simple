@@ -45,8 +45,12 @@
 //! a singleton, which that call refuses), then frees the payload's outer
 //! block behind the heap-tag check.
 //!
+//! Fresh call-argument temporaries (`f(g(x))`): a fresh struct passed by
+//! value to a parameter the callee copies on entry and never keeps
+//! ([`compute_entry_copy_params`]) is freed by the caller after the call.
+//!
 //! Bug: doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md
-//! ("Fix (2026-12-01, Lane T)" section).
+//! ("Fix (2026-12-01, Lane T)" and "Fresh call argument temporary" sections).
 
 use std::collections::{HashMap, HashSet};
 
@@ -76,6 +80,15 @@ pub(crate) struct StructReturnReleases {
     /// mention is a field chain ending in a primitive scalar: the listed inner
     /// blocks are freed with the outer one (see `compute_fresh_inner_fields`).
     pub inner_locals: HashMap<usize, String>,
+    /// Fresh call-argument temporaries: the consuming `Call` expression (by
+    /// address) -> `(argument expression address, argument position)` of each
+    /// argument that is a direct call to a fresh-struct function and lands in
+    /// a parameter the callee copies on entry and never keeps
+    /// ([`compute_entry_copy_params`]). The temporary is freed after the
+    /// consuming call returns.
+    pub arg_temp_consumers: HashMap<usize, Vec<(usize, usize)>>,
+    /// The argument expressions (by address) listed in `arg_temp_consumers`.
+    pub arg_temp_sources: HashSet<usize>,
 }
 
 /// Functions whose every result is a fresh struct block of the recorded
@@ -269,6 +282,146 @@ fn def_returns_fresh_wrapped(
         .all(|p| fresh_struct_leaf(def, p, shape.payload, param_copied, &payload_ptrs))
 }
 
+/// By-value struct parameters whose incoming block the callee provably never
+/// keeps: `name -> [Some(param type) | None]` per parameter position.
+///
+/// A fresh struct passed to such a parameter (`f(g(x))`) is dead once `f`
+/// returns, so the caller may free it. Position `i` of `name` is admitted
+/// only when, for EVERY co-compiled definition of `name`:
+///
+/// * the definition is a plain summarizable free function (the
+///   [`compute_fresh_struct_returns`] gate: no generics, `self`, attributes,
+///   suspension; `excluded` names are out), and all definitions agree on the
+///   parameter count and on this parameter's type;
+/// * the parameter is a value struct (`value_struct`, the site-J copy gate)
+///   and keeps its site-J entry copy (`param_copied`): the callee replaces
+///   the incoming handle with a private deep copy before any body code runs,
+///   so the body never sees the caller's block;
+/// * every mention of the parameter is the root of a field chain, a result
+///   leaf, or a bare argument to a direct call whose own parameter keeps its
+///   entry copy. This is narrower than the entry-copy argument needs (a
+///   stored or captured parameter is still the copy); it keeps the admitted
+///   callees to the shapes the proof was measured on.
+pub(crate) fn compute_entry_copy_params(
+    functions: &[HirFunction],
+    excluded: &dyn Fn(&str) -> bool,
+    value_struct: &dyn Fn(TypeId) -> bool,
+    param_copied: &dyn Fn(&HirFunction, usize) -> bool,
+) -> HashMap<String, Vec<Option<TypeId>>> {
+    let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+    for func in functions {
+        by_name.entry(func.name.as_str()).or_default().push(func);
+    }
+    // Phase 1: parameters that keep their entry copy in every definition.
+    let mut kept: HashMap<&str, Vec<Option<TypeId>>> = HashMap::new();
+    for (name, defs) in &by_name {
+        if !borrow_summary_name_ok(name) || excluded(name) {
+            continue;
+        }
+        let nparams = defs[0].params.len();
+        if defs
+            .iter()
+            .any(|d| d.params.len() != nparams || !borrow_summary_def_ok(d) || d.params.iter().any(|p| p.name == "self"))
+        {
+            continue;
+        }
+        let flags: Vec<Option<TypeId>> = (0..nparams)
+            .map(|i| {
+                let ty = defs[0].params[i].ty;
+                (value_struct(ty) && defs.iter().all(|d| d.params[i].ty == ty && param_copied(d, i))).then_some(ty)
+            })
+            .collect();
+        if flags.iter().any(Option::is_some) {
+            kept.insert(name, flags);
+        }
+    }
+    // Phase 2: drop a parameter some definition mentions in any other way.
+    let mut out = HashMap::new();
+    for (name, flags) in &kept {
+        let defs = &by_name[name];
+        let flags: Vec<Option<TypeId>> = flags
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| ty.filter(|_| defs.iter().all(|d| param_mentions_private(d, i, &kept))))
+            .collect();
+        if flags.iter().any(Option::is_some) {
+            out.insert((*name).to_string(), flags);
+        }
+    }
+    out
+}
+
+/// Every mention of parameter `i` of `def` is a field chain, a result leaf,
+/// or a bare argument at a position where the (direct) callee keeps its own
+/// entry copy (`kept`).
+fn param_mentions_private(def: &HirFunction, i: usize, kept: &HashMap<&str, Vec<Option<TypeId>>>) -> bool {
+    let mut exempt: HashSet<*const HirExpr> = HashSet::new();
+    if let Some(leaves) = return_leaves(&def.body) {
+        exempt.extend(
+            leaves
+                .into_iter()
+                .filter(|l| matches!(l.kind, HirExprKind::Local(idx) if idx == i))
+                .map(|l| l as *const HirExpr),
+        );
+    }
+    visit_exprs(&def.body, &mut |e| {
+        let HirExprKind::Call { func, args } = &e.kind else {
+            return;
+        };
+        let HirExprKind::Global(callee) = &func.kind else {
+            return;
+        };
+        let Some(flags) = kept.get(callee.as_str()).filter(|f| f.len() == args.len()) else {
+            return;
+        };
+        for (pos, a) in args.iter().enumerate() {
+            if matches!(a.kind, HirExprKind::Local(idx) if idx == i) && flags[pos] == Some(a.ty) {
+                exempt.insert(a as *const HirExpr);
+            }
+        }
+    });
+    !local_escapes_except(
+        &def.body,
+        i,
+        &EscapeExempt {
+            exprs: exempt,
+            let_stmt: None,
+        },
+    )
+}
+
+/// Call `f` on every expression of `stmts` that runs in the function's own
+/// frame: the same traversal as [`visit_lists`], so lambda, generator, future
+/// and actor bodies are not entered.
+fn visit_exprs<'a>(stmts: &'a [HirStmt], f: &mut dyn FnMut(&'a HirExpr)) {
+    fn walk<'a>(e: &'a HirExpr, f: &mut dyn FnMut(&'a HirExpr)) {
+        f(e);
+        match &e.kind {
+            // Their statement lists are reached through `visit_lists`.
+            HirExprKind::Block(_)
+            | HirExprKind::UnsafeBlock { .. }
+            | HirExprKind::Lambda { .. }
+            | HirExprKind::GeneratorCreate { .. }
+            | HirExprKind::FutureCreate { .. }
+            | HirExprKind::ActorSpawn { .. } => {}
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                for c in children {
+                    walk(c, f);
+                }
+            }
+        }
+    }
+    visit_lists(stmts, &mut |list| {
+        for stmt in list {
+            for e in stmt_direct_exprs(stmt) {
+                walk(e, f);
+            }
+        }
+    });
+}
+
 /// The first `Let` of `idx`, searching nested lists and block expressions
 /// (not deferred bodies such as lambdas).
 pub(super) fn find_let(stmts: &[HirStmt], idx: usize) -> Option<&HirStmt> {
@@ -455,6 +608,7 @@ pub(crate) fn compute_struct_return_releases(
     fresh: &HashMap<String, TypeId>,
     wrapped: &HashMap<String, TypeId>,
     inner: &HashMap<String, Vec<(usize, TypeId)>>,
+    entry_copy_params: &HashMap<String, Vec<Option<TypeId>>>,
 ) -> StructReturnReleases {
     let mut plan = StructReturnReleases::default();
     if fresh.is_empty() && wrapped.is_empty() {
@@ -474,6 +628,33 @@ pub(crate) fn compute_struct_return_releases(
         &|e| fresh_call_name(e, fresh).is_some() || fresh_call_name(e, wrapped).is_some(),
         &mut plan.discarded_calls,
     );
+    // Fresh call-argument temporaries: `f(g(x))` with `g` fresh and `f`'s
+    // parameter an entry copy the callee never keeps. The free runs right
+    // after the consuming call, so `defer` does not matter; suspension and
+    // transient-scope control are excluded like every other release here.
+    if !entry_copy_params.is_empty() && !func.has_suspension && !has_transient_scope_control(&func.body) {
+        visit_exprs(&func.body, &mut |e| {
+            let HirExprKind::Call { func: callee, args } = &e.kind else {
+                return;
+            };
+            let HirExprKind::Global(name) = &callee.kind else {
+                return;
+            };
+            let Some(flags) = entry_copy_params.get(name.as_str()).filter(|f| f.len() == args.len()) else {
+                return;
+            };
+            let temps: Vec<(usize, usize)> = args
+                .iter()
+                .enumerate()
+                .filter(|(pos, a)| flags[*pos] == Some(a.ty) && fresh_call_name(a, fresh).is_some())
+                .map(|(pos, a)| (a as *const HirExpr as usize, pos))
+                .collect();
+            if !temps.is_empty() {
+                plan.arg_temp_sources.extend(temps.iter().map(|(a, _)| *a));
+                plan.arg_temp_consumers.insert(e as *const HirExpr as usize, temps);
+            }
+        });
+    }
     visit_lists(&func.body, &mut |list| {
         // An inlined sspec example in this list: its `return` jumps forward to
         // `rt_bdd_it_end` past `Let`s, so a list-end or exit release here

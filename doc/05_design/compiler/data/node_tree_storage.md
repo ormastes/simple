@@ -102,7 +102,8 @@ layout. Record both binaries (`readlink -f` + `stat -c '%s %y'`):
 SIMPLE_CACHE_SCOPE=nodestore-a /usr/bin/time -f 'wall=%e rss_max_kb=%M' \
   bin/simple build native src/app/cli/main.spl 2>&1 | tail -3
 # MIR shard workers: total RSS = sum of /proc/<pid>/status VmRSS over the process tree,
-# sampled by a PROPOSED gate scripts/check/check-process-tree-rss.shs (NOT present yet) while
+# sampled by scripts/check/check-process-tree-rss.shs (written, selftest-only; no Linux run yet) as
+#   sh scripts/check/check-process-tree-rss.shs -- <the build below>, with
 # SIMPLE_MIR_SHARDING=1 SIMPLE_MIR_SHARD_INTERFACE_HIR=1 bin/simple build native ...
 # value identity: HIR codec blobs and MIR dumps of the fixture set must be byte-identical
 bin/simple test test/02_integration/compiler/data/ast_node_pool_pilot_spec.spl
@@ -124,7 +125,7 @@ Measured on Windows x86_64 via `scripts/check/check-native-container-s123-p5.shs
 
 Root `PeakWorkingSet64` is flat within 0.7 MiB (288.1 vs 288.8 MiB) and wall time within 0.9% (270.2 s vs 267.8 s); `s_val=column` activated with 0 self-check rejections and identical executable output.
 
-**S2 (MIR shard-worker RSS note):** Linux `/proc/<pid>/status` `VmRSS` shard-worker numbers (lines 104-106 above) and `scripts/check/check-process-tree-rss.shs` remain **Linux-host-only (`review-only from Windows`)**; Windows records root `PeakWorkingSet64` and `Win32_Process` descendant `WorkingSetSize` peak above.
+**S2 (MIR shard-worker RSS note):** Linux `/proc/<pid>/status` `VmRSS` shard-worker numbers (section 1.3 above) remain **Linux-host-only**. The sampler `scripts/check/check-process-tree-rss.shs` is written (ppid tree walk over `/proc/*/stat`, `VmRSS`/`VmHWM` from `/proc/<pid>/status`, ERROR on a non-Linux host or 0 samples/workers) and is **review-only from Windows**: only its `--selftest` (fixture `/proc` text) has run; no Linux measurement exists yet and no S2 threshold is defined, so a run records numbers only; Windows records root `PeakWorkingSet64` and `Win32_Process` descendant `WorkingSetSize` peak above.
 
 **S3 & P5 (frozen fixture set `test/05_perf/compiler/native/p5_fixtures/` via Cranelift-built `container_s123_p5_probe.exe`; build `wall_ms=1160075`, `root_peak_ws_bytes=681889792`, `tree_peak_ws_bytes=681889792`):**
 

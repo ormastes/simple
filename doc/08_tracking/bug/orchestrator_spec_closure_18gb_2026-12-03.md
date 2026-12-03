@@ -3,7 +3,7 @@
 - **Date:** 2026-12-03
 - **Status:**
   - `caret_native_loopback_spec`: **fixed** on `release/1.0.0`. The spec's closure went from 838 modules to 172. The P4 child peaks at 4.6 GB in 1:53, down from more than 18 GB at the 900 s timeout.
-  - `host_identity_v1_spec`: **fixed** on `work/orch-validation-reply-cleanup-split-20261203` (owner decision 2026-12-03, "Split cleanup out"). P4 closure 818 -> 186; the P4 child now loads in 1:27 at 5.0 GB, down from more than 18 GB at the 900 s timeout, then stops on a separate P4 interpreter defect before any example (open). See "Fix: host_identity_v1".
+  - `host_identity_v1_spec`: **fixed** on `work/orch-validation-reply-cleanup-split-20261203` (owner decision 2026-12-03, "Split cleanup out"). P4 closure 818 -> 186; the P4 child now loads in 1:27 at 5.0 GB, down from more than 18 GB at the 900 s timeout, then stops on two `final6` interpreter errors that are already fixed in source (#13657, #13468; see "Fix: host_identity_v1").
 - **Area:** module layering in `src/app/orchestrator` and `src/lib/nogc_sync_mut/sosix`. P4's per-module interpreter footprint makes the layering cost visible.
 - **Follows:** `p4_test_runner_rejects_green_spec_no_summary_2026-12-01.md` ("What did not shrink") and `p4_interpreter_orchestrator_rows_runtime_errors_final6_2026-12-01.md`.
 
@@ -131,7 +131,9 @@ P4 `final6` byte copy (exe sha256 `ca27041c…`), `run host_identity_v1_spec`, 1
 | before (lane record) | 818 | >18 GB | 900 s timeout |
 | after | **186** | **5.0 GB** | **1:27** |
 
-The closure and load memory are fixed, but the spec is **not yet green on P4**. The 5.0 GB is the load-phase peak. The run loads all 186 modules, then stops with `Interpret error … invalid operands for <=` before any example runs. On the seed the same spec passes 27/27. The same `invalid operands for <=` error already ended the 2026-12-01 P4 run of `src/app/orchestrator/main.spl` (`orch-p4-evidence-20261201/orch-p4.stderr`), before this change. A P4 probe that keeps only the first `describe` and imports only the untouched `host_identity_public_v1` also stops before any example, at 4.2 GB, but with a different error: `unresolved method call: is_ok (receiver kind result)`. These are P4 interpreter defects, still open, and are not caused by the split.
+The closure and load memory are fixed, but the spec is **not yet green on `final6`**. The 5.0 GB is the load-phase peak. On the seed the same spec passes 27/27. Both `final6` errors are explained by interpreter fixes that landed after `final6` was built (2026-12-01 20:56); see "P4 errors after the split (traced 2026-12-03)" in `p4_interpreter_orchestrator_rows_runtime_errors_final6_2026-12-01.md`:
+- `invalid operands for <=` (before the first `describe`): the module constant `identity_linux_pid_v1: i32 = getpid()` in `host_identity_store_linux_v1` called `io_runtime.getpid`, whose `rt_getpid()` had no arm in `final6` (bound by #13657), so `pid <= 0` compared nil. With that one constant set to a literal, `final6` runs the real spec into its first example.
+- `unresolved method call: is_ok (receiver kind result)`: `final6` has no `Value.Result` method arm (added by #13468). A three-line probe with no orchestrator import reproduces it. The earlier probe did run its first example; it stopped inside it at `24:28`, not before it.
 
 Seed (diagnostic `bin/local/simple` copy), 37 specs that import the reply, its writers or `reply_cleanup_v2`. Pass counts are identical before and after:
 - Green on both: 32. Examples: `host_identity_v1` 27/27, `controller_gateway_v1` 36/36, `controller_authority_issue_v1` 12/12, `host_identity_exchange_v1` 17/17, `server_contexts` 4/4, `controller_workload_store_owned_v2` 6/6.
