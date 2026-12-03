@@ -58,8 +58,8 @@ esac
 "$linker_resolved" --version 2>/dev/null | grep -qi 'clang version' \
   || die "clang-only policy: linker is not Clang: $linker_resolved"
 
-[ -f "$manifest" ] || die "compiler manifest is required"
-[ -f "$journal" ] || die "tool compile journal is required"
+[ -f "$manifest" ] && [ ! -L "$manifest" ] || die "compiler manifest must be a regular non-link file"
+[ -f "$journal" ] && [ ! -L "$journal" ] || die "tool compile journal must be a regular non-link file"
 case "$cache" in
   build/mini_cache_stage4_*) ;;
   *) die "cache must be a contained Stage-4 mini cache" ;;
@@ -104,7 +104,7 @@ verify_file() {
   verify_path=$1
   verify_hash=$2
   verify_label=$3
-  [ -f "$verify_path" ] || die "$verify_label missing"
+  [ -f "$verify_path" ] && [ ! -L "$verify_path" ] || die "$verify_label missing or not a regular non-link file"
   valid_hash "$verify_hash" || die "$verify_label hash invalid"
   [ "$(hash_file "$verify_path")" = "$verify_hash" ] || die "$verify_label hash mismatch"
 }
