@@ -7,7 +7,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from cross_language_hello_build import command, compile_environment, create_project, digest
+from cross_language_hello_build import command, compile_environment, create_project, digest, post_provenance
 
 
 LIBRARY = "src/greeting.spl"
@@ -72,15 +72,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", required=True, type=Path)
     parser.add_argument("--target", required=True)
+    parser.add_argument("--provenance", required=True, type=Path)
     parser.add_argument("--backend", choices=("llvm", "cranelift"), default="cranelift")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[3])
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--diagnostic", action="store_true", help="Report a missed time target without failing the process")
     args = parser.parse_args()
     args.compiler = args.compiler.resolve(strict=True)
+    args.provenance = args.provenance.resolve(strict=True)
     compiler_id = digest(args.compiler)
+    provenance_id = digest(args.provenance)
     with tempfile.TemporaryDirectory() as scratch:
         parent = Path(scratch).resolve()
+        if post_provenance(args.root, args.provenance, args.compiler, parent, args.timeout) != "passed":
+            raise ValueError("compiler failed Stage 3/4 provenance admission")
         shared = parent / "shared"
         (shared / "parse").mkdir(parents=True)
         (shared / "runtime").mkdir()
@@ -90,8 +95,12 @@ def main():
                                               ("edited", "changed", "STORE"))]
         if builds[0][0] != builds[1][0] or builds[2][0][0] == builds[0][0][0] or digest(args.compiler) != compiler_id:
             raise ValueError("library identity or compiler continuity failed")
+        if digest(args.provenance) != provenance_id or post_provenance(
+                args.root, args.provenance, args.compiler, parent, args.timeout) != "passed":
+            raise ValueError("compiler failed post-build provenance verification")
         met = fresh_target_met(builds[1][1])
-        print("fresh_compile_link_target=" + ("PASS" if met else "FAIL"))
+        print("fresh_compile_link_target=" + ("PASS" if met else "FAIL") +
+              f" compiler_sha256={compiler_id} provenance_sha256={provenance_id}")
         if not met and not args.diagnostic:
             raise SystemExit(1)
 

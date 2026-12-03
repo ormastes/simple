@@ -1,6 +1,8 @@
 """Regression checks for the cold-app library-cache trace witness."""
 import os
 import sys
+import subprocess
+import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -9,6 +11,17 @@ from warm_library_companion import fresh_target_met, library_witness, timed_comp
 
 
 class LibraryWitnessTest(unittest.TestCase):
+    def test_unadmitted_executable_cannot_emit_passing_target(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            receipt = Path(scratch) / "unadmitted.env"
+            receipt.write_bytes(b"schema=unadmitted-seed\n")
+            result = subprocess.run([sys.executable, str(Path(__file__).with_name("warm_library_companion.py")),
+                                     "--compiler", sys.executable, "--target", "host", "--provenance", str(receipt)],
+                                    capture_output=True, timeout=120)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"failed Stage 3/4 provenance admission", result.stderr)
+        self.assertNotIn(b"fresh_compile_link_target=PASS", result.stdout)
+
     def test_late_completed_process_fails_deadline(self):
         with patch("warm_library_companion.time.monotonic_ns", side_effect=[100, 500_000_101]):
             result, elapsed = timed_compile([sys.executable, "-c", "print('finished')"], Path.cwd(), os.environ, 5)
