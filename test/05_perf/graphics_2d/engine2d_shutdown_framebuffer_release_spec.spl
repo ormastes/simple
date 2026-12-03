@@ -1,0 +1,268 @@
+# @jit_spec_entry
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_software.spl 20%
+# @tag: perf, engine2d, memory
+"""Engine2D.shutdown gives back a software/cpu framebuffer it alone holds.
+
+The seed JIT never frees the framebuffer of a shut-down engine (todo 611,
+doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md), so an
+engine per frame used to keep one whole surface per frame. `shutdown()` now
+releases it explicitly, and only when the engine is its sole holder.
+
+Positive (JIT): an engine per frame on software, cpu and cpu_simd keeps array
+capacity flat, and the pixels read before shutdown are unchanged.
+
+Negative, each must stay valid (run again with
+`SIMPLE_ARRAY_FREE_QUARANTINE=1`: a read of a freed array exits 139, a second
+free exits 134):
+
+- a second `shutdown()` and a read after shutdown;
+- a damaged-readback frame (the backend's own mirror) kept across shutdown;
+- an offscreen whose framebuffer was lent to a parent by
+  `draw_software_offscreen_opacity_consume`: shutdown must not release it.
+
+The interpreter owns arrays by value and has no capacity counter; capacity
+assertions are skipped there and the line says so.
+
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple test test/05_perf/graphics_2d/engine2d_shutdown_framebuffer_release_spec.spl`
+"""
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_software.{SoftwareBackend}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes, heap_release_sole_u32_array}
+
+extern fn rt_is_jit_runtime() -> bool
+
+val W: i32 = 640
+val H: i32 = 480
+val FRAMES: i64 = 8
+# One 640x480 surface is 2,400 KB of array capacity (8 B per pixel).
+val SURFACE_KB: i64 = 2400
+val MAX_KB_PER_FRAME: i64 = 256
+val RED: u32 = 0xffcc2211u32
+val BLUE: u32 = 0xff1133ddu32
+
+fn frame_color(n: i64) -> u32:
+    if n % 2 == 0: RED else: BLUE
+
+fn oneshot_frame(backend: text, n: i64) -> i64:
+    """One engine, one frame, shutdown. Returns the number of wrong pixels in
+    the frame read before shutdown (corners plus the centre rect)."""
+    var eng = Engine2D.create_with_backend(W, H, backend)
+    val color = frame_color(n)
+    eng.clear(color)
+    eng.draw_rect_filled(100, 100, 50, 50, 0xff00ff00u32)
+    val px = eng.read_pixels()
+    eng.shutdown()
+    var wrong: i64 = 0
+    if px.len() != (W * H).to_i64():
+        wrong = wrong + 1
+    else:
+        if px[0] != color: wrong = wrong + 1
+        if px[W * H - 1] != color: wrong = wrong + 1
+        if px[120 * W + 120] != 0xff00ff00u32: wrong = wrong + 1
+    unsafe(capabilities: [ffi]): heap_release_sole_u32_array(px)
+    wrong
+
+fn oneshot_growth_kb(backend: text) -> i64:
+    """Steady array capacity growth per one-shot frame, in KB. Negative when
+    a frame was wrong."""
+    var wrong: i64 = 0
+    var warm: i64 = 0
+    while warm < 2:
+        wrong = wrong + oneshot_frame(backend, warm)
+        warm = warm + 1
+    val cap0 = heap_array_capacity_bytes()
+    var n: i64 = 0
+    while n < FRAMES:
+        wrong = wrong + oneshot_frame(backend, n)
+        n = n + 1
+    val kb = (heap_array_capacity_bytes() - cap0) / 1024 / FRAMES
+    if wrong > 0:
+        return 0 - wrong
+    kb
+
+fn churn(count: i64) -> i64:
+    """Allocate and release surface-sized arrays so a freed block would be
+    reused. Returns a checksum so the work is not dead."""
+    var sum: i64 = 0
+    var i: i64 = 0
+    while i < count:
+        var a: [u32] = [0x55aa55aau32; W * H]
+        a[i] = 7u32
+        sum = sum + a[i].to_i64() + a[W * H - 1].to_i64() % 3
+        unsafe(capabilities: [ffi]): heap_release_sole_u32_array(a)
+        i = i + 1
+    sum
+
+describe "Engine2D shutdown framebuffer release":
+    it "keeps array capacity flat for an engine per frame on software":
+        val is_jit = rt_is_jit_runtime()
+        val kb = oneshot_growth_kb("software")
+        print "[engine-shutdown-release] backend=software size={W}x{H} jit={is_jit} frames={FRAMES} cap_kb_per_frame={kb} max_kb={MAX_KB_PER_FRAME}"
+        expect(kb >= 0).to_equal(true)
+        if is_jit:
+            expect(kb < MAX_KB_PER_FRAME).to_equal(true)
+        else:
+            print "[engine-shutdown-release] capacity growth not asserted: no array capacity counter off the JIT"
+
+    it "keeps array capacity flat for an engine per frame on cpu":
+        val is_jit = rt_is_jit_runtime()
+        val kb = oneshot_growth_kb("cpu")
+        print "[engine-shutdown-release] backend=cpu size={W}x{H} jit={is_jit} frames={FRAMES} cap_kb_per_frame={kb} max_kb={MAX_KB_PER_FRAME}"
+        expect(kb >= 0).to_equal(true)
+        if is_jit:
+            expect(kb < MAX_KB_PER_FRAME).to_equal(true)
+
+    it "keeps array capacity flat for an engine per frame on cpu_simd":
+        val is_jit = rt_is_jit_runtime()
+        var probe = Engine2D.create_with_backend(W, H, "cpu_simd")
+        val got = probe.selected_backend_name
+        probe.shutdown()
+        val kb = oneshot_growth_kb("cpu_simd")
+        print "[engine-shutdown-release] backend=cpu_simd rendered={got} size={W}x{H} jit={is_jit} frames={FRAMES} cap_kb_per_frame={kb} max_kb={MAX_KB_PER_FRAME}"
+        expect(kb >= 0).to_equal(true)
+        if is_jit:
+            expect(kb < MAX_KB_PER_FRAME).to_equal(true)
+
+    it "releases the surface at shutdown, once, and stays readable after":
+        step("software: capacity drops by one surface at the first shutdown only")
+        var eng = Engine2D.create_with_backend(W, H, "software")
+        eng.clear(RED)
+        val cap_live = heap_array_capacity_bytes()
+        eng.shutdown()
+        val cap_down = heap_array_capacity_bytes()
+        eng.shutdown()
+        val cap_twice = heap_array_capacity_bytes()
+        val after = eng.read_pixels()
+        var after_sum: i64 = 0
+        var i: i64 = 0
+        while i < after.len():
+            after_sum = after_sum + after[i].to_i64()
+            i = i + 1
+        expect(after_sum).to_equal(0)
+        expect(churn(4) > 0).to_equal(true)
+        eng.shutdown()
+
+        step("cpu: the same through the nested software surface")
+        var cpu = Engine2D.create_with_backend(W, H, "cpu")
+        cpu.clear(BLUE)
+        val cpu_live = heap_array_capacity_bytes()
+        cpu.shutdown()
+        val cpu_down = heap_array_capacity_bytes()
+        cpu.shutdown()
+        val cpu_twice = heap_array_capacity_bytes()
+        val cpu_after = cpu.read_pixels()
+        var cpu_sum: i64 = 0
+        i = 0
+        while i < cpu_after.len():
+            cpu_sum = cpu_sum + cpu_after[i].to_i64()
+            i = i + 1
+        expect(cpu_sum).to_equal(0)
+        cpu.shutdown()
+
+        val released_kb = (cap_live - cap_down) / 1024
+        val cpu_released_kb = (cpu_live - cpu_down) / 1024
+        print "[engine-shutdown-release] software released_kb={released_kb} second_shutdown_kb={(cap_down - cap_twice) / 1024} cpu released_kb={cpu_released_kb} second_shutdown_kb={(cpu_down - cpu_twice) / 1024}"
+        if rt_is_jit_runtime():
+            expect(released_kb >= SURFACE_KB - 64).to_equal(true)
+            # A shutdown itself allocates a few hundred bytes of empty arrays.
+            expect(cap_down - cap_twice < 16384 and cap_twice - cap_down < 16384).to_equal(true)
+            expect(cpu_released_kb >= SURFACE_KB - 64).to_equal(true)
+            expect(cpu_down - cpu_twice < 16384 and cpu_twice - cpu_down < 16384).to_equal(true)
+
+    it "leaves a damaged-readback frame the caller kept across shutdown valid":
+        # On the seed JIT of 2026-12-03 this frame is a fresh array, not the
+        # retained mirror (see the backend-level example below), so a release
+        # that wrongly freed the mirror would not trip here on that seed.
+        for backend in ["software", "cpu"]:
+            var eng = Engine2D.create_with_backend(W, H, backend)
+            eng.clear(RED)
+            eng.draw_rect_filled(10, 10, 20, 20, BLUE)
+            val kept = eng.read_pixels_damaged(16)
+            expect(kept.len()).to_equal((W * H).to_i64())
+            eng.shutdown()
+            eng.shutdown()
+            expect(churn(6) > 0).to_equal(true)
+            # An engine per frame after it: its surfaces reuse freed blocks.
+            expect(oneshot_frame(backend, 1)).to_equal(0)
+            var wrong: i64 = 0
+            var i: i64 = 0
+            while i < kept.len():
+                val x = i % W.to_i64()
+                val y = i / W.to_i64()
+                val want = if x >= 10 and x < 30 and y >= 10 and y < 30: BLUE else: RED
+                if kept[i] != want:
+                    wrong = wrong + 1
+                i = i + 1
+            print "[engine-shutdown-release] backend={backend} kept damaged frame wrong_px={wrong}"
+            expect(wrong).to_equal(0)
+
+    it "does not release an offscreen surface that was lent to a parent":
+        var parent = Engine2D.create_with_backend(W, H, "software")
+        parent.clear(0xff000000u32)
+        var child = Engine2D.create_offscreen(64, 64)
+        child.clear(RED)
+        expect(parent.draw_software_offscreen_opacity_consume(8, 8, child, 1000)).to_equal(true)
+        val cap_live = heap_array_capacity_bytes()
+        child.shutdown()
+        val cap_down = heap_array_capacity_bytes()
+        expect(churn(4) > 0).to_equal(true)
+        val px = parent.read_pixels()
+        expect(px[8 * W + 8]).to_equal(RED)
+        expect(px[71 * W + 71]).to_equal(RED)
+        expect(px[72 * W + 72]).to_equal(0xff000000u32)
+        parent.shutdown()
+        print "[engine-shutdown-release] lent offscreen released_kb={(cap_live - cap_down) / 1024}"
+        if rt_is_jit_runtime():
+            # 64x64 is 32 KB: a released child would show as a 32 KB drop.
+            expect(cap_live - cap_down < 16384).to_equal(true)
+
+        step("An offscreen that was never lent is released")
+        var solo = Engine2D.create_offscreen(W, H)
+        solo.clear(BLUE)
+        val solo_px = solo.read_pixels()
+        expect(solo_px[5]).to_equal(BLUE)
+        val solo_live = heap_array_capacity_bytes()
+        solo.shutdown()
+        val solo_kb = (solo_live - heap_array_capacity_bytes()) / 1024
+        print "[engine-shutdown-release] solo offscreen released_kb={solo_kb}"
+        if rt_is_jit_runtime():
+            expect(solo_kb >= SURFACE_KB - 64).to_equal(true)
+
+    it "leaves the backend's own damage mirror alone when the surface is released":
+        # Straight on the backend, whose damaged readback is by contract the
+        # mirror itself: then the second read below updates the array the
+        # first returned, and `aliased` says so. On the seed JIT of 2026-12-03
+        # the mirror is not retained (every damaged read seeds a new array,
+        # host_compositor_draw_ir_frame_residue_2026-12-03.md), so `kept` is
+        # the caller's own; the release must leave it valid either way.
+        var sw = SoftwareBackend.create()
+        expect(sw.init(W, H)).to_equal(true)
+        sw.clear(RED)
+        val kept = sw.read_pixels_damaged(16)
+        sw.draw_rect_filled(0, 0, 4, 4, BLUE)
+        val again = sw.read_pixels_damaged(16)
+        expect(again[0]).to_equal(BLUE)
+        val aliased = kept[0] == BLUE
+        val cap_live = heap_array_capacity_bytes()
+        sw.release_private_framebuffer()
+        sw.release_private_framebuffer()
+        sw.shutdown()
+        val released_kb = (cap_live - heap_array_capacity_bytes()) / 1024
+        expect(churn(6) > 0).to_equal(true)
+        var wrong: i64 = 0
+        var i: i64 = 0
+        while i < kept.len():
+            val x = i % W.to_i64()
+            val y = i / W.to_i64()
+            val want = if aliased and x < 4 and y < 4: BLUE else: RED
+            if kept[i] != want:
+                wrong = wrong + 1
+            i = i + 1
+        print "[engine-shutdown-release] backend mirror kept: aliased={aliased} released_kb={released_kb} wrong_px={wrong}"
+        expect(kept.len()).to_equal((W * H).to_i64())
+        expect(wrong).to_equal(0)
+        if rt_is_jit_runtime():
+            # The surface only: the mirror (another 2,400 KB) stays.
+            expect(released_kb >= SURFACE_KB - 64 and released_kb < SURFACE_KB + 64).to_equal(true)

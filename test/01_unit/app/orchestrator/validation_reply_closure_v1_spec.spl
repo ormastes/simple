@@ -1,0 +1,59 @@
+# Source-boundary pin for the validation reply import closure.
+# OrchestratorValidationReplyV1 carries only its own validation fields. Cleanup
+# owners travel in OrchestratorOwnedReplyV1 (owned_reply_v1.spl), so a module
+# that only builds or reads a validation reply never loads the ~600-module
+# owner subtrees (host service domain, SMUX recovery, controller dispatch).
+# See doc/08_tracking/bug/orchestrator_spec_closure_18gb_2026-12-03.md.
+use std.nogc_sync_mut.io.file_ops.file_read_regular_no_follow_bounded
+
+val OWNER_MODULES_V1 = [
+    "host_service_domain_v3", "runtime_connection_recovery_v5", "controller_dispatch_owner_v3",
+    "controller_local_root_v3", "host_service_auth_setup_v1", "distributed_operation_journal_v2",
+    "file_lock_owned_v2", "stdin_command_v1.StdinCommandOwnerV1", "app.orchestrator.owned_reply_v1",
+    "app.orchestrator.reply_cleanup_v2"]
+
+val VALIDATION_USES_V1 = [
+    "use std.common.contracts.orchestration.resource_set_v1.{decode_resource_set, resource_set_item_identity}",
+    "use std.common.contracts.orchestration.resource_v1.RejectionV1",
+    "use std.common.sdn.value.SdnValue",
+    "use std.common.sdn.encode.sdn_encode_canonical",
+    "use std.common.crypto.sha256.sha256_text",
+    "use std.nogc_sync_mut.sosix.host.file_read_regular_no_follow_bounded"]
+
+fn closure_source_v1(path: text) -> text:
+    file_read_regular_no_follow_bounded(path, 262144).unwrap()
+
+fn closure_use_lines_v1(source: text) -> [text]:
+    var uses: [text] = []
+    for line in source.split("\n"):
+        if line.starts_with("use ") or line.starts_with("pub use "): uses.push(line)
+    uses
+
+fn closure_owner_imports_v1(path: text) -> [text]:
+    var found: [text] = []
+    for line in closure_use_lines_v1(closure_source_v1(path)):
+        for owner in OWNER_MODULES_V1:
+            if line.contains(owner): found.push(line)
+    found
+
+describe "validation reply import closure":
+    it "keeps only exit_code and output on OrchestratorValidationReplyV1":
+        val source = closure_source_v1("src/app/orchestrator/validation.spl")
+        val start = source.index_of("pub struct OrchestratorValidationReplyV1:\n")
+        expect(start >= 0).to_equal(true)
+        val body = source.substring(start, source.index_of("\nfn validation_failure_v1"))
+        expect(body.contains("    exit_code: i64\n")).to_equal(true)
+        expect(body.contains("    output: text\n")).to_equal(true)
+        expect(body.contains("cleanup")).to_equal(false)
+        expect(body.contains("Option<")).to_equal(false)
+
+    it "imports only the decoder, SDN, digest and file-read modules into the validation reply":
+        expect(closure_owner_imports_v1("src/app/orchestrator/validation.spl")).to_equal([])
+        expect(closure_use_lines_v1(closure_source_v1("src/app/orchestrator/validation.spl"))).to_equal(VALIDATION_USES_V1)
+
+    it "keeps the host identity command and its spec imports off the owner subtrees":
+        for path in ["src/app/orchestrator/host_identity_command_v1.spl",
+                "src/app/orchestrator/host_identity_reply_v1.spl",
+                "src/app/orchestrator/host_identity_public_v1.spl",
+                "src/app/orchestrator/host_identity_key_v1.spl"]:
+            expect(closure_owner_imports_v1(path)).to_equal([])

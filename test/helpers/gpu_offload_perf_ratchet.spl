@@ -18,7 +18,7 @@
 # `<lane>_jit_permille` (JIT). A row measured under one engine never judges
 # a run under the other.
 
-use std.io_runtime.{file_exists, file_read}
+use std.io_runtime.{file_exists, file_read, env_get}
 use std.sosix.time.{sosix_time_now_unix_micros}
 
 extern fn rt_is_jit_runtime() -> bool
@@ -96,6 +96,39 @@ fn gpu_perf_verdict(key: text, permille: i64) -> text:
         return "over-budget:" + row + "=" + permille.to_string() + ">" + budget.to_string()
     ""
 
+fn gpu_perf_budget_mode_of(raw: text) -> text:
+    """`ratio` (default, unset or empty) or the raw value; judged by
+    `gpu_perf_judge`, which rejects anything but `ratio` and `absolute`."""
+    if raw == "":
+        return "ratio"
+    raw
+
+fn gpu_perf_budget_mode() -> text:
+    """Mode selected by SIMPLE_GPU_PERF_BUDGET=ratio|absolute (default ratio:
+    absolute rows `<lane>_abs_us` exist only for some lanes, and a missing row
+    fails closed, so an absolute default would fail every lane without one)."""
+    gpu_perf_budget_mode_of(env_get("SIMPLE_GPU_PERF_BUDGET") ?? "")
+
+fn gpu_perf_judge(mode: text, key: text, permille: i64, gpu_us: i64) -> text:
+    """"" when the lane is within budget under `mode`, else the reason.
+    `ratio` judges `permille` against `<lane>_permille`; `absolute` judges the
+    GPU lane's per-frame `gpu_us` against `<lane>_abs_us`. Any other mode is
+    an error string, never a fallback."""
+    if mode == "ratio":
+        return gpu_perf_verdict(key, permille)
+    if mode != "absolute":
+        return "bad-budget-mode:" + mode
+    val ratio_row = gpu_perf_budget_key(key)
+    if ratio_row == "":
+        return "engine-not-measured:" + gpu_perf_engine() + ":" + key
+    val row = ratio_row.slice(0, ratio_row.byte_len() - 9) + "_abs_us"
+    val budget = gpu_perf_budget_permille(row)
+    if budget <= 0:
+        return "budget-missing:" + row
+    if gpu_us > budget:
+        return "over-budget:" + row + "=" + gpu_us.to_string() + ">" + budget.to_string()
+    ""
+
 fn gpu_perf_lane_verdict(lane: text, rendered: text, first_source: text, device_frames: i64, frames: i64) -> text:
     """`exercised`, or `not exercised (<reason>)`, for one (scene, lane) cell.
 
@@ -120,3 +153,4 @@ export gpu_perf_now_us, gpu_perf_budget_permille, gpu_perf_median
 export gpu_perf_engine, gpu_perf_budget_key
 export gpu_perf_ratio_permille, gpu_perf_count_mismatches, gpu_perf_verdict
 export gpu_perf_lane_verdict
+export gpu_perf_judge, gpu_perf_budget_mode, gpu_perf_budget_mode_of

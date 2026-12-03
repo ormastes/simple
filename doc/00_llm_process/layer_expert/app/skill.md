@@ -77,9 +77,10 @@ so the help branch inside `main()` is reached only after the implementation
 closure has loaded: `simple lint --help` cost 533 `.spl` opens / 9.4 s and
 `simple test --help` 10,151 / 74 s before printing `Error: unknown option:
 --help`. Nothing written INSIDE the entry fixes this on the seed — the JIT lane
-flattens the whole import closure before codegen, so `use lazy` is loaded
-eagerly and a function-local `use` becomes an unresolved external that de-JITs
-the module.
+flattens the whole import closure before codegen, so a `use lazy` that the
+entry names anywhere (the help branch included) is loaded eagerly (only one its
+importer never names is deferred, since 2026-12-03), and a function-local
+`use` becomes an unresolved external that de-JITs the module.
 
 What works is choosing a DIFFERENT entry for a help request, in the dispatcher,
 the way the driver already selects among the three `test` runners by args:
