@@ -17,7 +17,7 @@
 | 4 | **Compiled code speed** | Fixed out-of-repo `--backend=llvm` `__simple_main` entry (`_MirToLlvm/{class_def,core_codegen}.spl`, `driver_phase_gates.spl`, `module_path_naming.spl`), fixed `run_parallel` `<< 3` untagged fn ptr bug (`runtime_thread.c`), Cranelift intra-block scalar SSA promotion (`cranelift_codegen_adapter.spl`), `__libc_single_threaded` lock-free fast path (`runtime_native.c`), genuine `mmap` in `rt_file_mmap_read_bytes`, in-place `algorithm_utils.spl` sorts, O(1) `StringBuilder.len()`, byte-indexed `json/{tokenizer,serializer}.spl` | Polyglot native highlights (`after_cross_suite.txt`): `dijkstra_graph` **2.594 ms** Simple vs **2.874 ms** Rust (**faster than Rust**); `smf_mmap_vs_java8_jre` **2.417 ms** vs **2.844 ms** Rust; `word_freq_hash` **4.988 ms** vs `30.493 ms` Node & `31.166 ms` Python; `sort_int64` **8.778 ms** vs `28.869 ms` Node & `18.034 ms` Python; `async_file_io` **3.137 ms** vs `35.676 ms` Node & `20.655 ms` Python; **0 failures across all 17 workloads** | Competitive with or faster than Node/Python on graph, hashing, sorting, and async I/O; beats Rust on `dijkstra_graph` and minimal binary startup (`2.417 ms`). Still behind C/Rust/V8 on tight float/allocation kernels (`nbody` `3081.8 ms`, `binary_trees` `1447.2 ms`, `matmul` `274.5 ms`) due to boxed runtime collection/numeric representation |
 | 5 | **JIT speed** | Dual-31-bit structural rolling hash in `_jit_module_cache_key` (`jit_interpreter.spl`), `CallTerminator` (`fib(28) == 317811`) + `CheckedBinOp`/`Cast`/`Bitcast` in ExecIR (`execir.spl`), dense `mir_interpreter.spl` locals/blocks, execution fast paths (`driver_pipeline_execution.spl`) | `after_interp_jit/receipt.sdn` (`P50`): `run_int_loop` **30 ms** (vs Python **180 ms**); `run_fib` **20 ms** (vs Python **40 ms**); `run_hot_call_jit` **20 ms** (same as Python **20 ms**); `run_array_sum` **30 ms** | Beats CPython 3.12 on `run_int_loop` (`6x`) and `run_fib` (`2x`), and matches `run_hot_call_jit` (`20 ms`). `bun` unavailable on Linux `aarch64`. Full HotSpot C2 speculative GC JIT optimization on long-lived polymorphic OOP graphs remains beyond single-tier ExecIR/JIT scope (requires speculative deopt/Escape Analysis) |
 | 6 | **Raw interpreter speed** | `byte_at(0)` + 2048-slot inline call cache (`eval_calls.spl`), cached `rt_coverage_enabled()` (`eval.spl`), Carbon DOD flat MIR frames (`mir_interpreter.spl`) | `after_interp_jit/receipt.sdn` (`P50`): `run_dict_struct` **10 ms** (matches Python **10 ms**); `startup_hello` **0 ms** (rounded to 10 ms granularity in script) | Inline cache & cached coverage eliminate per-call hash/env traps; raw AST tree-walking interpreter remains slower than CPython bytecode VM on `run_int_loop` (`1020 ms` vs `180 ms`) and `run_fib` (`1630 ms` vs `40 ms`), which JIT mode bridges (`30 ms` / `20 ms`) |
-| 7 | **Loader vs Java** | Measured path is the Rust seed's SMF loader (`exec_core.rs` `run_smf_with_args`), **not** the pure-Simple `MappedSmf` + `SegmentMapper` + `rt_file_view_map_copy_v1` path, which the seed does not run (corrected 2026-12-03, § 2a) | `smf_mmap_vs_java8_jre` (`after_cross_suite.txt`): Simple SMF **14.269 ms** (`27,016 KiB`), Simple native **2.417 ms** (`1,500 KiB`) vs Java 8 JRE **58.313 ms** (`31,688 KiB`) | Original 3-run quiet-box figure: **4.09x** faster than OpenJDK 8 JRE (`14.27 ms` vs `58.31 ms`), native **24.1x**. Re-measured 2026-12-03 with 250 interleaved pairs on a loaded host (§ 2a): **2.18x** [95% CI 1.81, 2.68] as shipped, quiet-box estimate **6.45x** [4.80, 7.54]; **7.25x** [6.79, 7.99] once the seed allocator stops requesting huge pages. RSS is bimodal (15.7–26.4 MiB) for the same reason |
+| 7 | **Loader vs Java** | Measured path is the Rust seed's SMF loader (`exec_core.rs` `run_smf_with_args`), **not** the pure-Simple `MappedSmf` + `SegmentMapper` + `rt_file_view_map_copy_v1` path, which the seed does not run (corrected 2026-12-03, § 2a) | `smf_mmap_vs_java8_jre` (`after_cross_suite.txt`): Simple SMF **14.269 ms** (`27,016 KiB`), Simple native **2.417 ms** (`1,500 KiB`) vs Java 8 JRE **58.313 ms** (`31,688 KiB`) | Original 3-run quiet-box figure: **4.09x** faster than OpenJDK 8 JRE (`14.27 ms` vs `58.31 ms`), native **24.1x**. Re-measured 2026-12-03 with 250 interleaved pairs on a loaded host (§ 2a): **2.18x** [95% CI 1.81, 2.68] as shipped, below the claim; the ratio of 10th percentiles (3.88-6.45 across three runs) is consistent with 4.09x but no quiet-host run was taken; **7.25x** [6.79, 7.99] with the seed allocator's huge pages off, which needs a seed redeploy. RSS is bimodal (15.7–26.4 MiB) for the same reason |
 | 8 | **`nogc_async_mut` I/O & RDMA** | Wired vendored `liburing` (`SPL_HAS_IO_URING`), `io_uring_peek_batch_cqe` + `SINGLE_ISSUER`/`COOP_TASKRUN`/`DEFER_TASKRUN` (`async_linux_uring.c`), O(1) `fd_table` + `eventfd` wakeup (`async_linux_epoll.c`), `g_slots_lock` & `spl_driver_poll_batch_copy` (`async_driver.{h,c}`), `IoDriver` + `scatter_gather.spl` + `async_host` `WorkStealingQueue`/`block_on` parking, `sosix/file_map.spl` 8-byte word stores + `rt_madvise_raw`, 64 KiB `writev` stdout + 4 KiB stdin ring (`runtime_terminal.c`) + `TerminalFrameWriter`, opt-in `dlopen("libibverbs.so.1")` RDMA verbs provider (`rdma_verbs.c`, `rdma.spl`) | `run_io_perf_selfcheck.shs` (C runtime selfcheck & bench): `io_uring` **2,996,255 ops/s** (4000 net ops in `1,335 us`, `file_wake=11 us`); `epoll` **1,688,476 ops/s** (4000 net ops in `2,369 us`, `file_wake=46 us`); `terminal` `108,004 B` ANSI+`writev` in **75 us**; `rdma` `10,000` 4K loopback ops in **1,350 us** (`devs=0 ibv=1 rdmacm=1`). `io_layer_perf_spec.spl`: `mmap_4k=17,261 us`, `uring_batch16=11,134 us`, `io_driver_32=1,469 us`, `native_batch_16=300 us`, `20x24_ansi_frames=10,824 us`, `100_reg_poll_dereg=2,822 us` | Async `io_uring` / `epoll` net+file batching reaches ~`3.0M` / `1.69M` ops/s in core C runtime and beats Node/Python on cross-language `async_file_io` (`3.14 ms` vs `35.68 ms`/`20.66 ms`). Hardware RDMA remains honestly disabled when `devs=0` (`rdma_pd_is_hardware == 0`, `rdma_provider_hardware_ready == false`) |
 
 ---
@@ -59,7 +59,7 @@ Java: `java -cp <dir> BenchLoader` (597-byte class from `gen_java_class.py`,
 default mixed mode). The work is equivalent. The Simple binary is the Rust seed:
 its main process loads the SMF with `read()` in `exec_core.rs`; the only `mmap`
 of the file is in the seed's prefetch child. The seed's own `--startup-metrics`
-puts the load-and-run phase at 0.96 ms (P50).
+puts the load-and-run phase at 0.96 ms (P50, 80 runs, seed `21c946a29b0`).
 
 **Method.** One driver in one `systemd-run --user --scope -p MemoryMax=16G`;
 250 rounds; every round runs all arms once in shuffled order through the same
@@ -83,27 +83,36 @@ load average during the run: 33.4-35.9 on 20 cores; 0 failed samples of 1,000.
 | Java 8 / huge pages off | 7.25 [6.79, 7.99] | 7.99 [7.35, 8.64] | 7.20 [7.07, 7.36] |
 | Java 21 / huge pages off | 4.53 [4.32, 5.05] | 5.22 [4.66, 5.67] | 4.76 [4.61, 4.90] |
 
-**Reading.** The 4.09x claim holds on a quiet host (the P10 interval sits above
-it) and does not hold under load, where the shipped seed keeps a 2.18x lead.
+**Reading.** The 4.09x claim does not hold under load, where the shipped seed
+keeps a 2.18x lead. It is consistent with a quiet host, but no quiet-host run
+was taken: the ratio of P10s is not stable (5.14 [3.61, 7.30], 3.88
+[2.42, 6.71] and 6.45 [4.80, 7.54] in three runs of 300, 200 and 250 pairs),
+and Java's P10 (80 ms) is still well above its minimum (57 ms).
 The seed loses the rest to transparent huge page faults: its allocator
 (mimalloc, Linux default `allow_large_os_pages=2`) madvises a 1 GiB arena with
 `MADV_HUGEPAGE`, and this host runs `transparent_hugepage/enabled=always`,
 `defrag=madvise`. Turning the option off cuts Simple's CPU time 4x and leaves
 Java unchanged (Java 8 CPU P50 71.2 ms with THP disabled vs 69.9 ms, 60 pairs).
-Other measured seed start costs: file-log setup in the working directory
-(3.66 ms P50, 45.6 ms P90; `SIMPLE_LOG_FILE=0` skips it) and a prefetch `fork`
-for the 8 KiB input.
+Other measured seed start costs (seed `21c946a29b0`): file-log setup in the
+working directory (3.66 ms P50, 45.6 ms P90; `SIMPLE_LOG_FILE=0` skips it) and
+a prefetch `fork` for the 8 KiB input.
 
 **Fix.** `src/compiler_rust/vendor/libmimalloc-sys/build.rs` now builds
 mimalloc with `MI_DEFAULT_ALLOW_LARGE_OS_PAGES=0` on Linux
 (`MIMALLOC_ALLOW_LARGE_OS_PAGES=2` restores the old behaviour at run time). The
 "huge pages off" rows use the environment variable on the shipped seed, which
 selects the same option value; they become the default only after a seed
-redeploy. Cost, measured at 30 pairs: the best-case run of a 2.8 s workload
-(`binary_trees` SMF) was 7% slower with huge pages off, its P50 34% faster.
+redeploy. Cost: this row's own best case got slower, 5.59 ms to 6.86 ms (1.23x
+wall, 1.22x CPU at the minimum). At 30 pairs on seed `21c946a29b0`, the
+best-case run of a 2.8 s workload (`binary_trees` SMF) was 7% slower with huge
+pages off and its P50 34% faster.
 
-**Binaries.** Seed `/home/yoon/.cache/simple-interim-seed/f43f68c218e/simple`
-(sha256 `f5e6d28ee6bb...`, 56,124,544 bytes, Rust seed); `/usr/bin/java`
+**Binaries.** Both tables: seed
+`/home/yoon/.cache/simple-interim-seed/f43f68c218e/simple` (sha256
+`f5e6d28ee6bb...`, 56,124,544 bytes, Rust seed). Figures marked `21c946a29b0`:
+the newer seed in the same directory (sha256 `bcb39dd057dc...`, 63,597,496
+bytes), which also printed `allow_large_os_pages: 2`; the two seeds start
+`bench.smf` in the same time (ratio 0.99 [0.88, 1.16], 300 pairs). `/usr/bin/java`
 OpenJDK 1.8.0_502 (sha256 `a06263162b57...`); OpenJDK 21.0.13.1 (sha256
 `ada2cb29ad63...`). Linux aarch64, 4 KiB pages. The driver was a scratch script,
 not `run_suite.shs`; the suite's own row is still 3 sequential runs.
