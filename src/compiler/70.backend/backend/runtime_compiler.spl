@@ -430,6 +430,20 @@ pub fn cxx_driver_for_c_driver_v1(cc: text) -> text:
         return "{dir}clang++-{base.substring(6, base.len())}{ext}"
     cc
 
+var _C_DRIVER_VERSION_CACHE: Dict<text, text> = {}
+
+pub fn c_driver_version_cached_v1(cc: text) -> text:
+    if cc == "":
+        return ""
+    if _C_DRIVER_VERSION_CACHE.contains_key(cc):
+        return _C_DRIVER_VERSION_CACHE[cc]
+    val (out, _err, code) = process_run(cc, ["--version"])
+    if code != 0 or out.trim() == "":
+        return ""
+    val banner = out.trim()
+    _C_DRIVER_VERSION_CACHE[cc] = banner
+    banner
+
 fn _c_driver_probe_v1(name: text, explicit: bool) -> CDriverProbeV1:
     """I/O shell: resolve `name` on PATH, follow symlinks, read its banner."""
     val (out, _err, code) = backend_shell_tuple("command -v {name} 2>/dev/null")
@@ -446,8 +460,18 @@ fn _c_driver_probe_v1(name: text, explicit: bool) -> CDriverProbeV1:
     val (real_out, _real_err, real_code) = backend_shell_tuple("readlink -f '{resolved}' 2>/dev/null")
     if real_code == 0 and real_out.trim() != "":
         resolved = real_out.trim()
-    val (banner_out, _banner_err, _banner_code) = backend_shell_tuple("'{invoked}' --version 2>/dev/null | head -3")
-    CDriverProbeV1(name: name, invoked_path: invoked, resolved_path: resolved, version_banner: banner_out, explicit: explicit)
+    val (banner_out, _banner_err, banner_code) = process_run(invoked, ["--version"])
+    # Keep the classifier's historical three-line view. Entry-object identity
+    # uses all of stdout, including vendor build identifiers on later lines.
+    var first_lines: [text] = []
+    for line in banner_out.split("\n"):
+        if first_lines.len() == 3: break
+        first_lines.push(line)
+    val classification_banner = first_lines.join("\n")
+    if banner_code == 0 and banner_out.trim() != "" and not native_tool_strict_requested_v1():
+        val invocation = if explicit: name else: invoked
+        _C_DRIVER_VERSION_CACHE[invocation] = banner_out.trim()
+    CDriverProbeV1(name: name, invoked_path: invoked, resolved_path: resolved, version_banner: classification_banner, explicit: explicit)
 
 pub fn c_driver_admit_v1(name: text) -> Result<text, text>:
     """Admit an explicitly requested C driver (SIMPLE_CC/CC): clang passes verbatim, GCC is refused."""
