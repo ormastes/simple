@@ -5083,6 +5083,16 @@ int8_t rt_value_is_nil(int64_t value) {
     return value == rt_core_nil() ? 1 : 0;
 }
 
+/* True for an array, false for nil, a scalar or any other heap value. A
+ * tuple is an array carrying RT_CORE_ARRAY_FLAG_TUPLE here (rt_tuple_new) and
+ * is not an array, as in the Rust runtime, whose tuple is its own type. No
+ * invalid-array report: a non-array is an expected answer here. Twin:
+ * rt_value_is_array in runtime/src/value/sffi/value_ops.rs. */
+int8_t rt_value_is_array(int64_t value) {
+    RtCoreArray* array = rt_core_as_registered_array(value);
+    return array && !(array->flags & RT_CORE_ARRAY_FLAG_TUPLE) ? 1 : 0;
+}
+
 int8_t rt_value_is_bool(int64_t value) {
     return value == rt_core_from_special(RT_VALUE_SPECIAL_TRUE) ||
            value == rt_core_from_special(RT_VALUE_SPECIAL_FALSE) ? 1 : 0;

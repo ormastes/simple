@@ -7,7 +7,8 @@
   (fixed by PR #13970; independent review verdict LAND-WITH-FOLLOWUP).
 - **Affects:** seed Cranelift JIT lane; items 5 and 6 touch every lane.
 - **Items 2-7:** resolved on `work/jit-robust-followups-20261203` (see each
-  item). Item 1 and the full-bootstrap half of item 5 stay open.
+  item). Item 1 and the full-bootstrap half of item 5 stay open. Item 8:
+  resolved on `work/jit-pattern-heap-len-20261203`. Items 9-10: open.
 
 Items the fix left open. Line numbers are on the PR #13970 branch.
 
@@ -423,3 +424,79 @@ read 0. Perf, a `while` index loop over `[i64]` in an 81-function module,
 Two other sites still test the module's type name
 (`common_backend.rs` `is_jit_module` for global linkage, `xlate_view::is_jit_module`);
 they are outside this record.
+
+## 8. Array and tuple patterns: three JIT-vs-interpreter divergences
+
+Found after #14018, all present on its base. Each case below printed the
+first value on the JIT and the second on the interpreter.
+
+- (a) `case [x]` / `case [x, y]` on a heap value that is not an array (text,
+  dict, tuple, object, enum, `Some`): `arr1`/`arr2` vs `other`. `case []`
+  matched an empty text or dict. The inlined `rt_array_len` loads the word at
+  offset 8 of any heap object and takes it for a length.
+- (b) `fn tt(t: text)` with `case (x, y)`, `case [x, y]`, `case "ab"` on
+  `"ab"`: `arr2` vs `ab`. Same cause.
+- (c) A nil subject declared `(T, T)?` matched `case (a, b)` (`pair` vs
+  `none`), and a nil `[i64]?` matched `case []`. The optional layer is
+  stripped before the declared shape is read, so no test was emitted.
+
+**Fixed** in `sequence_condition_typed` (hir/lower/expr/control.rs), every lane:
+
+- An array pattern on a subject not declared an array is
+  `rt_value_is_array(v) and rt_array_len(v) == n`. `rt_value_is_array` is new,
+  in both runtimes: the Rust one is the validated header check
+  `rt_array_len_safe` uses; the C one is `rt_core_as_registered_array` minus
+  arrays flagged `RT_CORE_ARRAY_FLAG_TUPLE` (a C-runtime tuple is an array, so
+  `[x, y]` matched `(1, 2)` in a native build). It replaces the four
+  `rt_value_is_nil/int/float/bool` calls, so this path makes one call where it
+  made four.
+- A subject declared `text` makes a tuple or array pattern `false` at compile
+  time.
+- A subject whose declared type has an optional layer over an array or a
+  tuple gets `not rt_value_is_nil(v)` in front of the shape test.
+
+A subject declared as an array keeps the inlined length test alone, and a
+tuple of the pattern's arity has no test; pinned by
+`sequence_patterns_on_declared_sequences_add_no_runtime_probe`
+(hir/lower/tests/control_flow_tests.rs).
+
+Tests (`driver/tests/jit_error_paths_parity.rs`, red before the fix):
+`array_pattern_on_a_non_array_heap_value_falls_through`,
+`empty_and_rest_array_patterns_on_non_array_heap_values_fall_through`,
+`sequence_patterns_on_a_text_subject_fall_through`,
+`sequence_pattern_on_a_nil_optional_subject_falls_through`; native:
+`native_array_patterns_on_untyped_subjects_match_arrays_only`.
+
+Not changed, stated:
+
+- A `[u8]` array through an untyped parameter matches `[x, y]` on the JIT; the
+  interpreter answers `other` (its byte array is not an array value there).
+  Present on base too.
+- Returning `(n, n + 1)` from a `-> (i64, i64)?` function: the interpreter
+  does not match it against `case (a, b)` (it takes `case _`); the JIT does.
+  An Optional representation difference, outside this record.
+- A native build refuses a `match` on an untyped parameter
+  (`[PatternMatch]` requires the interpreter), and on a `text` subject with an
+  array arm.
+
+## 9. OPEN: a closure mutates the iterated array without the body naming it
+
+Item 2's snapshot is taken only when the loop body may change the iterated
+place through its name. A closure created before the loop that captured the
+array and changes it, called from the body without the body naming the array
+(`f()` where `f = \: xs.pop()`), is not seen: the JIT walks the live array and
+stops with `array index out of bounds: index is 3 but length is 3` (exit 1)
+where the interpreter iterates the entry contents and prints 21 (measured on
+this branch, 6 elements, one `pop` per iteration). The case where the closure is handed to a callee together
+with the array is covered
+(`for_loop_over_a_local_a_callee_shrinks_through_a_closure_sees_the_entry_contents`).
+
+## 10. OPEN: `self.items` changed through a method on `self`
+
+`for x in self.items:` with a body that calls a method on `self` which
+changes `self.items` (`self.drop_last()`): the body never names
+`self.items` as a changed place, so no snapshot is taken and the JIT walks the
+live array (item 2, "Not covered"). Measured on this branch with a `Bag` of
+six items and `me drop_last(): self.items.pop()`: the interpreter prints 21,
+the JIT stops with `array index out of bounds: index is 3 but length is 3`
+(exit 1).
