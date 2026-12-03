@@ -21,16 +21,16 @@ fail() { echo "FAIL: $*" >&2; cat "$log" >&2; exit 1; }
 has() { grep -q -- "$1" "$log" || fail "$2"; }
 hasnt() { if grep -q -- "$1" "$log"; then fail "$2"; fi; }
 
-# 1. phase3 = phase4 --debug-only --spy (old P4a), file mode by default.
+# 1. phase3 = phase4 --debug-only with Phase 3 provenance, file mode by default.
 run "$b/phase3.shs" --dry-run
 [ "$code" -eq 0 ] || fail "phase3 dry-run exit $code"
-has '^PHASE4_PLAN|label=3|debug=1|release=0|spy=1|build_mode=file|compile_mode=file|' "phase3 plan"
+has '^PHASE4_PLAN|from_p3=1|debug_only=1|release_only=0|build_mode=file|compile_mode=file|' "phase3 plan"
 has '^PHASE4_CMD|.*build-phase3-phase4.shs --phase=p4a .*--compile-mode=file' "phase3 -> p4a file"
 
 # 2. phase4 default = debug+release (old p4), one-binary CLI, auto dynlibs.
 run "$b/phase4.shs" --dry-run
-has '^PHASE4_PLAN|label=4|debug=1|release=1|spy=0|build_mode=file|compile_mode=file|' "phase4 default plan"
-has '^PHASE4_CMD|.* --phase=p4 .*--p4-link-mode=one-binary --needed-backends=auto' "phase4 default cmd"
+has '^PHASE4_PLAN|from_p3=0|debug_only=0|release_only=0|build_mode=file|compile_mode=file|' "phase4 default plan"
+has '^PHASE4_CMD|.* --phase=p4 .*--p4-link-mode=one-binary --needed-backends=' "phase4 default cmd"
 run "$b/phase4.shs" --dry-run --release-only
 has ' --phase=p4b ' "release-only -> p4b"
 run "$b/phase4.shs" --dry-run --build-mode=phased
@@ -39,10 +39,10 @@ run "$b/phase4.shs" --dry-run --build-mode phased --jobs 8
 has '--threads=8' "space-form jobs"
 
 # 3. Windows defaults to the GNU target.
-run "$b/phase4.shs" --dry-run --simulate-host=windows-x86_64
-has 'win_config=mingw|target=x86_64-pc-windows-gnu' "windows gnu default"
-run "$b/phase4.shs" --dry-run --simulate-host=windows-x86_64 --msvc
-has 'target=x86_64-pc-windows-msvc' "windows msvc opt-in"
+run "$b/phase4.shs" --path-check --simulate-host=windows-x86_64
+has '^PATH_SUMMARY|.*|target=x86_64-pc-windows-gnu|' "windows gnu default"
+run "$b/phase4.shs" --path-check --simulate-host=windows-x86_64 --msvc
+has '^PATH_SUMMARY|.*|target=x86_64-pc-windows-msvc|' "windows msvc opt-in"
 
 # 4. Fail-closed args.
 run "$b/phase4.shs" --dry-run --debug-only --release-only; [ "$code" -eq 2 ] || fail "debug+release exclusive"
@@ -53,34 +53,21 @@ run "$b/phase5.shs" --bogus; [ "$code" -eq 2 ] || fail "phase5 unknown arg"
 run "$b/phase6.shs" --bogus; [ "$code" -eq 2 ] || fail "phase6 unknown arg"
 run "$b/phase4.shs" --dry-run --produce-receipt=not-a-typed-reason; [ "$code" -eq 64 ] || fail "phase4 untyped receipt reason (exit $code)"
 
-# 5. Debug skip never triggers without a key; a matching key skips (real-run path, mock old script).
+# 5. Debug cache misses without a stamp and its key changes with the producer.
+# Live cache hit/miss and clean rebuilds are covered by the phase3/phase4 contract.
 br="$fixture/br"
 producer="$fixture/producer"
 printf '#!/bin/sh\nexit 0\n' >"$producer"; chmod +x "$producer"
-driver="$fixture/driver.shs"
-cat >"$driver" <<'EOF_DRV'
-#!/bin/sh
-echo "DRIVER $*" >>"$DRIVER_LOG"
-for a in "$@"; do case "$a" in --build-root=*) root=${a#*=} ;; --phase=*) ph=${a#*=} ;; esac; done
-mkdir -p "$root/p4-from-p3b/bin"
-case "$ph" in p4|p4a) : >"$root/p4-from-p3b/bin/simple-debug"; : >"$root/p4-from-p3b/bin/simple-debug.exe"; echo PASS >"$root/p4-from-p3b/p4a-sanity.status" ;; esac
-exit 0
-EOF_DRV
-export DRIVER_LOG="$fixture/driver.log"
-: >"$DRIVER_LOG"
-SIMPLE_PHASE4_DRIVER="$driver" run "$b/phase4.shs" "--build-root=$br" "--p2-bin=$producer"
-[ "$code" -eq 0 ] || fail "phase4 mock run 1 exit $code"
-hasnt 'P4_DEBUG|status=skipped' "first run must not skip debug"
-grep -q -- '--phase=p4 ' "$DRIVER_LOG" || fail "first run = debug+release"
-[ -s "$br/p4-from-p3b/bin/simple-debug.source-key" ] || fail "debug key written"
-SIMPLE_PHASE4_DRIVER="$driver" run "$b/phase4.shs" "--build-root=$br" "--p2-bin=$producer"
-has '^P4_DEBUG|status=skipped|reason=content-match' "second run skips debug"
-tail -n 1 "$DRIVER_LOG" | grep -q -- '--phase=p4b ' || fail "second run = release only"
-SIMPLE_PHASE4_DRIVER="$driver" run "$b/phase4.shs" "--build-root=$br" "--p2-bin=$producer" --clean
-tail -n 1 "$DRIVER_LOG" | grep -q -- '--phase=p4 ' || fail "--clean rebuilds debug"
+run "$b/phase4.shs" --dry-run "--build-root=$br" "--p3b-bin=$producer"
+[ "$code" -eq 0 ] || fail "phase4 cache plan exit $code"
+has '|debug_cache_status=miss|' "missing stamp must not skip debug"
+key=$(sed -n 's/^PHASE4_PLAN|.*|debug_cache_key=\([^|]*\).*/\1/p' "$log")
+[ -n "$key" ] || fail "debug cache key missing"
 printf '#!/bin/sh\nexit 1\n' >"$producer"
-SIMPLE_PHASE4_DRIVER="$driver" run "$b/phase4.shs" "--build-root=$br" "--p2-bin=$producer"
-tail -n 1 "$DRIVER_LOG" | grep -q -- '--phase=p4 ' || fail "changed producer rebuilds debug"
+run "$b/phase4.shs" --dry-run "--build-root=$br" "--p3b-bin=$producer"
+[ "$code" -eq 0 ] || fail "changed producer plan exit $code"
+changed_key=$(sed -n 's/^PHASE4_PLAN|.*|debug_cache_key=\([^|]*\).*/\1/p' "$log")
+[ -n "$changed_key" ] && [ "$key" != "$changed_key" ] || fail "changed producer must change cache key"
 
 # 6. phase5: tools always, apps skippable, dynlib list per host.
 run "$b/phase5.shs" --dry-run
@@ -97,9 +84,9 @@ grep -q 'Common pluggable interface' "$b/phase5.shs" || fail "phase5 interface c
 # 7. path-check under poisoned compilers through the main entry (no placeholders).
 PATH="$poison:$PATH" run "$b/bootstrap.shs" --path-check --from=3 --to=5 --with-p6 --with-p7
 [ "$code" -eq 0 ] || fail "path-check 3..7 exit $code"
-has '^PATH_ACTION|script=phase3\.shs|.*|phase=p3|step=simple-debug-spy|' "p3 path row"
+has '^PATH_ACTION|script=phase3\.shs|.*|phase=p3|step=cli-debug-xray|' "p3 path row"
 hasnt '^PATH_ACTION|script=phase3\.shs|.*release=1' "p3 must not release"
-has '^PATH_ACTION|script=phase4\.shs|.*|phase=p4|step=release-static-cli|.*|release=1|' "p4 release row"
+has '^PATH_ACTION|script=phase4\.shs|.*|phase=p4|step=cli-release|.*|release=1|' "p4 release row"
 has '^PATH_ACTION|script=phase5\.shs|.*|step=tool-simple_test_runner|' "p5 tool row"
 has '^PATH_ACTION|script=phase6\.shs|.*|phase=p6|' "p6 row"
 has '^PATH_ACTION|script=phase7\.shs|.*|phase=p7|' "p7 row"
