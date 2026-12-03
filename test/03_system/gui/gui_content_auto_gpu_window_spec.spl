@@ -33,6 +33,7 @@ use std.spec.{describe, it, expect}
 use std.spec.step
 use common.window_protocol.geometry.{Size}
 use os.compositor.host_compositor_entry.{HostCompositor}
+use os.compositor.compositor_engine2d.{Engine2dCompositorBackend}
 use os.userlib.ipc_protocol.{COMP_CREATE_WINDOW}
 use std.gc_async_mut.gpu.engine2d.auto_lane.{
     ENGINE2D_AUTO_GUI_OUTPUT_MIN_PIXELS, ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS, engine2d_gui_window_auto_lane
@@ -95,6 +96,12 @@ fn banded_cache() -> GuiContentEngineCache:
     cache.auto_gpu_min_pixels = (CONTENT_W * CONTENT_H).to_i64()
     cache.auto_gpu_min_window_pixels = (CONTENT_W * CONTENT_H).to_i64()
     cache
+fn render_auto_sized(cache: GuiContentEngineCache, w: i32, h: i32, revision: i64) -> GuiContentBackendFrame:
+    var c = cache
+    var s = UISession.new(gui_tree())
+    s.dispatch(UIEvent.Resize(w, h))
+    c.render_selected(s, "1", "", 0, 0, w, h, revision, revision, [], "auto")
+
 
 fn render_auto(cache: GuiContentEngineCache, revision: i64) -> GuiContentBackendFrame:
     var c = cache
@@ -248,3 +255,79 @@ describe "Unpinned GUI windows: CPU first frame, deferred Vulkan device (D1)":
         expect(engine2d_gui_window_auto_lane(3840, 2160, small_w, small_h, out, win)).to_equal("software")
         step("The same maximized window on a 2560x1440 output is out of the band")
         expect(engine2d_gui_window_auto_lane(2560, 1440, big_w, big_h, out, win)).to_equal("software")
+
+    it "builds no device per size step during a resize; the device starts once the size repeats":
+        # @req REQ-2D-OFFLOAD-002
+        if not vulkan_live():
+            print "[lane] gui-auto-gpu resize: not exercised (probe not initialized)"
+        else:
+            val _theme = install_default_host_wm_theme()
+            var cache = banded_cache()
+            cache.set_output_size(400, 300)
+            cache.auto_gpu_min_window_pixels = 1
+            val _f1 = render_auto(cache, 1)
+            expect(cache.start_deferred_devices()).to_equal(1)
+            val on = render_auto(cache, 2)
+            expect(on.readback.source).to_equal("device_readback")
+            val created0 = cache.engines_created
+            step("Six frames at six sizes: one CPU engine per size, no device, nothing pending")
+            var k: i64 = 0
+            while k < 6:
+                val w = (160 + k * 7).to_i32()
+                val h = (90 + k * 5).to_i32()
+                val got = render_auto_sized(cache, w, h, 10 + k)
+                expect(got.resolved_backend).to_equal("cpu")
+                expect(cache.pending_device_count()).to_equal(0)
+                expect(cache.start_deferred_devices()).to_equal(0)
+                k = k + 1
+            print "[lane] gui-auto-gpu resize: exercised created {created0} -> {cache.engines_created} released={cache.engines_released}"
+            expect(cache.engines_created).to_equal(created0 + 6)
+            expect(cache.live_count()).to_equal(1)
+            step("The size repeats: the window is scheduled, the device starts, then device frames")
+            val settled = render_auto_sized(cache, 195, 115, 20)
+            expect(settled.resolved_backend).to_equal("cpu")
+            expect(cache.pending_device_count()).to_equal(1)
+            expect(cache.start_deferred_devices()).to_equal(1)
+            val dev = render_auto_sized(cache, 195, 115, 21)
+            expect(dev.readback.source).to_equal("device_readback")
+            expect(cache.engines_created).to_equal(created0 + 7)
+            cache.release_all()
+            reset_wm_chrome_theme()
+
+    it "moves a hosted compositor GUI window onto the device after the deferred start":
+        # @req REQ-2D-OFFLOAD-002
+        if not vulkan_live():
+            print "[lane] gui-auto-gpu compositor: not exercised (probe not initialized)"
+        else:
+            val _theme = install_default_host_wm_theme()
+            val oracle = software_oracle()
+            var comp = HostCompositor.new_headless(Size.wh(320, 240))
+            comp.apply_bridge_request(
+                1, 10, COMP_CREATE_WINDOW.to_i64(), 0, "GUI", 20, 20, 160, 120,
+                "", 99, "wm.gui")
+            expect(comp.attach_window_gui_tree(1, gui_tree())).to_equal(true)
+            comp.gui_content_engines.auto_gpu_min_pixels = 1
+            comp.gui_content_engines.auto_gpu_min_window_pixels = 1
+            val executor = Engine2dCompositorBackend.create_named(320, 240, "software")
+            step("Frame 1 through the compositor: the window's CPU engine, request auto")
+            comp.dirty.add_full_screen(320, 240)
+            expect(comp.render_frame_engine2d(executor)).to_equal(true)
+            val r1 = comp.gui_content_receipts[0]
+            expect(r1.selected_backend).to_equal("auto")
+            expect(r1.resolved_backend).to_equal("cpu")
+            expect(r1.frame_checksum).to_equal(oracle.frame.checksum)
+            step("After present the host starts the device; no other damage arrives")
+            expect(comp.start_deferred_gui_devices()).to_equal(1)
+            expect(comp.render_frame_engine2d(executor)).to_equal(true)
+            val r2 = comp.gui_content_receipts[0]
+            print "[lane] gui-auto-gpu compositor: exercised r1={r1.resolved_backend}/{r1.readback_source} r2={r2.resolved_backend}/{r2.readback_source}"
+            expect(r2.resolved_backend).to_equal("vulkan")
+            expect(r2.readback_source).to_equal("device_readback")
+            expect(r2.gpu_fallback_reason).to_equal("")
+            expect(r2.frame_checksum).to_equal(oracle.frame.checksum)
+            comp.dirty.add_full_screen(320, 240)
+            expect(comp.render_frame_engine2d(executor)).to_equal(true)
+            expect(comp.gui_content_receipts[0].readback_source).to_equal("device_readback")
+            comp.release_gui_content_engines()
+            executor.shutdown()
+            reset_wm_chrome_theme()

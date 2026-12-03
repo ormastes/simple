@@ -774,6 +774,8 @@ pub class GuiContentEngineCache:
 
     fn _auto_gpu_lane(width: i32, height: i32) -> text:
         """The band's lane for an unpinned window; measured on Linux only."""
+        if self.auto_gpu_min_pixels <= 0:
+            return "software"
         if not engine2d_auto_lane_platform_measured(platform_name()):
             return "software"
         engine2d_gui_window_auto_lane(
@@ -811,6 +813,8 @@ pub class GuiContentEngineCache:
     me start_deferred_devices() -> i64:
         """Start the device of every pending window (off the frame path: the
         host calls this after present). Returns how many devices started."""
+        if self.auto_pending.len() == 0:
+            return 0
         var ids: [text] = []
         for id in self.auto_pending:
             ids.push(id)
@@ -845,11 +849,19 @@ pub class GuiContentEngineCache:
             val start_now = (same_size and self.backends[index] == "cpu" and
                              _gui_text_list_has(self.auto_pending, window_id))
             if not start_now or not self._start_deferred_device(index):
+                # A window whose size changed this frame (a resize, or a device
+                # at the old size) is served on CPU and is not scheduled: the
+                # device starts only once a size repeats (or for a new window),
+                # so a live resize never builds a device per size step.
+                val resized = index >= 0 and not same_size
                 val cpu = self._render_retained(
                     session, window_id, parent_window_id, offset_x, offset_y,
                     width, height, scene_revision, content_revision, images, "cpu")
-                if (cpu.fallback_reason == "" and not _gui_text_list_has(self.auto_latched, window_id) and
-                    not _gui_text_list_has(self.auto_pending, window_id)):
+                if resized:
+                    if _gui_text_list_has(self.auto_pending, window_id):
+                        self.auto_pending = _gui_text_list_without(self.auto_pending, window_id)
+                elif (cpu.fallback_reason == "" and not _gui_text_list_has(self.auto_latched, window_id) and
+                      not _gui_text_list_has(self.auto_pending, window_id)):
                     self.auto_pending.push(window_id)
                 return cpu
         val first = self._render_retained(
