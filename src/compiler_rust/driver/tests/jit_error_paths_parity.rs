@@ -433,3 +433,15 @@ fn out_of_bounds_read_in_a_module_translated_on_workers_is_an_error() {
         "array index out of bounds: index is 7 but length is 3",
     );
 }
+
+/// `t.get(i)` is not `t[i]`: outside the tuple it answers nil on both
+/// engines. It shares the runtime reader `t[i]` uses and must not inherit
+/// its error.
+#[test]
+fn tuple_get_past_the_end_stays_nil_on_both_engines() {
+    assert_success_parity(
+        "tuple_get.spl",
+        "fn main():\n    val t = (1, 2, 3)\n    val k = 9\n    val j = 1\n    val v = t.get(k)\n    if v == nil:\n        print \"none\"\n    print t.get(j)\n",
+        "none\n2\n",
+    );
+}
