@@ -1,0 +1,50 @@
+#!/bin/sh
+# Tests the real probe process contract using deterministic stand-ins, not a
+# substitute for qualifying the actual native CLI.
+set -eu
+probe=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)/phase-c-fullcli-dispatch-probe.shs
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT HUP INT TERM
+mkdir -p "$scratch/cli" "$scratch/essentials"
+cli="$scratch/cli/simple"
+case "${1:-}" in
+  linked)
+    cat >"$cli" <<'EOF'
+#!/bin/sh
+[ "$#" -eq 2 ] && [ "$1" = duplicate-check ] && [ "$2" = --help ] || exit 9
+[ -z "$PATH" ] && [ -z "$SIMPLE_TOOL_DIR" ] || exit 9
+printf '%s\n' 'Usage: simple duplicate-check [options]'
+EOF
+    ;;
+  slim)
+    cat >"$cli" <<'EOF'
+#!/bin/sh
+printf '%s\n' 'CORE-E-OPTIONAL-TOOL: not installed'
+exit 2
+EOF
+    ;;
+  wrong-help)
+    cat >"$cli" <<'EOF'
+#!/bin/sh
+printf '%s\n' 'Usage: simple --help'
+EOF
+    ;;
+  ambiguous)
+    cat >"$cli" <<'EOF'
+#!/bin/sh
+printf '%s\n' 'Usage: simple duplicate-check [options]'
+EOF
+    : >"$scratch/essentials/simple_duplicate_check"
+    ;;
+  *) exit 2 ;;
+esac
+chmod +x "$cli"
+status=0
+sh "$probe" "$cli" >"$scratch/result" 2>&1 || status=$?
+case "$1" in
+  linked) [ "$status" -eq 0 ]; grep -Fq 'full_cli_dispatch=qualified' "$scratch/result" ;;
+  slim) [ "$status" -eq 1 ]; grep -Fq 'full_cli_dispatch=command_failed' "$scratch/result" ;;
+  wrong-help) [ "$status" -eq 1 ]; grep -Fq 'full_cli_dispatch=wrong_help' "$scratch/result" ;;
+  ambiguous) [ "$status" -eq 1 ]; grep -Fq 'full_cli_dispatch=ambiguous_optional_tool' "$scratch/result" ;;
+esac
+printf '%s\n' "PASS: $1"

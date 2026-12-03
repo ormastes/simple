@@ -87,7 +87,7 @@ Existing canonical design: [registry and package distribution](../../05_design/i
 
 - Lane: manual_completion.
 - Status: blocked.
-- Acceptance/evidence: Run test/03_system/app/pkg/feature/package_manager_signed_offline_manual_spec.spl --assert-ran with its signed fixture; report scenario evidence and mirror scan.
+- Acceptance/evidence: Run test/03_system/app/pkg/feature/fixtures/package_manager_signed_offline_manual_spec.spl --assert-ran with its signed fixture; report scenario evidence and mirror scan.
 - Dependency: Source-matched Windows AOT FullCLI and fixture needed.
 
 ### 13. (hosted-origin) Configure approved trusted HTTPS registry origin
@@ -230,3 +230,26 @@ Release base `d368380e638`. The 26 existing acceptance rows retain 3 closed, 14 
 - Item 26: opt-in monotonic planning/apply timing and benchmark distributions; failures do not fabricate measurements. Actual native timing and stage counters remain.
 
 Modern SSpec scenarios and mirrored manuals accompany the implementation slices. Independent Python fixture oracles and lane static guards passed; execute the changed SSpecs, maintenance scans and affected core/MCP/package checks when a source-matched admitted FullCLI exists. No hosted publication, release promotion, live request or native measurement is claimed.
+
+## Fourth parallel implementation wave
+
+Release integration base `09ea1b18139`. Implementation slices and verification readiness are tracked separately: blocked acceptance is not closed, and unfinished broad implementation gates remain open.
+
+- Items 2 and 4: bounded MI delivery, actual receipt chronology and lifecycle deadline; five unit and three integration modern SSpec cases. Four independent oracle tests passed. Execute the pinned native GDB receipt bundle and affected compiler/MCP context after FullCLI admission.
+- Item 5: 46 COFF scenarios include emitted CALL target decoding for weak/strong symbol selection with or without GC and no operand modification from padding; native execution deferred.
+- Items 9 and 10: exact canonical Git recovery roots and distinct retained local publication directory identities. Execute five recovery and six publication cases with admitted Linux FullCLI.
+- Items 11 and 12: standard manual persisted retry bytes and no-replace verification; signed offline manual moved to explicit fixtures path with independently pinned expected metadata and installed byte evidence. Run seven standard and one signed offline scenarios and maintenance scan.
+- Items 13?15 and 17: complete hosted serving route preflight before immutable writes/readback; independent operator-approved origin and actual native pre/post activation and live proof remain mandatory.
+- Item 16: authenticated preflight-derived catalog successor plan with exact idempotent replay and unsigned snapshot integration. Durable writer and authenticated registration remain.
+- Item 19: independently pinned producer summary binds exact attempt and artifact to retained bytes; authenticated acquisition/provider evidence still required.
+- Item 20: bounded retained staged-member readback matches independently bound member receipt; exclusive extraction and rollback still required.
+- Item 21: exact complete ten-file retained promotion batch; real protected publisher integration remains.
+- Item 22: explicit prior preference lock and new immutable output lock; frozen replay semantics preserved. Native signed preference and graph replay remain.
+- Item 23: active graph roots reported only after physical member hashes and pointer recheck. No deletion authority; lease/GC implementation remains.
+- Item 24: bounded read-only local PAX path/size metadata parser; strict USTAR unchanged. Framing/member association and transport remain.
+
+The modern unit/integration scenarios and mirrored manuals are authored; static and independent fixture checks are not native qualification. No public registry mutation, release tag or production publication is claimed.
+
+- Items 1, 3 and 8: the implicit exact FullCLI entry now includes mandatory tools_full provider selection; slim and explicit-source behavior unchanged. Phase C checks the real linked duplicate-check help before command-owner receipt, with four passing independent shell fixtures. Four modern source-selection cases and generated manuals cover implicit and explicit seven-root Stage4 ordinary native builds while preserving the focused six-root guard. Stage4 link receipt is bound to exact journal and executable; direct wrapper fixture passed. Actual Linux matrix, producer and affected context verification remain deferred.
+- Item 25: opt-in Apple Silicon native Mach-O, codesign and exact active closure/Hello SSpec alongside Windows/Linux. Header oracle and wrong-host refusal passed independently; actual macOS acceptance unrun and blocked on Darwin retained file metadata provider support for streaming-stored archives.
+- Item 26: opt-in retained Windows process handle CPU, peak working-set and I/O metrics for controlled benchmark, cold/warm distributions. Independent measurement self-check and benchmark self-check passed; actual native workload and package-internal counters remain.

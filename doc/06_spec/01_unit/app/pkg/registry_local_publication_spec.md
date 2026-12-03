@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 5 | 5 | 0 | 0 |
+| 6 | 6 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -24,7 +24,7 @@ Linux filesystem qualification is pending an admitted runtime. Hosted publicatio
 | Design | doc/05_design/infra/registry_local_publication_v1.md |
 | Research | N/A |
 | Source | `test/01_unit/app/pkg/registry_local_publication_spec.spl` |
-| Updated | 2026-12-02 |
+| Updated | 2026-12-03 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Overview
@@ -43,6 +43,46 @@ Run the focused scenario file with the admitted Linux FullCLI and `--mode=interp
 ## Scenarios
 
 ### protected local registry publication
+
+#### requires distinct nonempty retained root identities when forming operator approval
+
+- Prepare signed metadata and separate local root directories
+- Form approval only for two distinct retained identities
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 23 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Prepare signed metadata and separate local root directories")
+val roots = _local_fixture_roots().unwrap()
+val fixture = _publication_fixture()
+val now = fixture.approval.signing_scope.now_unix_seconds
+val window = PackageLocalPublicationWindowV1(not_before_unix_seconds: now, expires_unix_seconds: now + 60)
+val empty = PackageRegistryPublicationStateV1.Uninitialized
+val plan = _publication_plan(fixture, empty)
+var public_owner = retained_directory_open_trusted_v1(roots.public_root).unwrap()
+var private_owner = retained_directory_open_trusted_v1(roots.private_root).unwrap()
+val public_identity = public_owner.stage_identity_v1().unwrap()
+val private_identity = private_owner.stage_identity_v1().unwrap()
+expect(public_owner.close()).to_be(true)
+expect(private_owner.close()).to_be(true)
+step("Form approval only for two distinct retained identities")
+expect(package_local_publication_approval_bytes_v1(roots, window, fixture.approval, empty,
+    public_identity, private_identity, plan.immutable_set_sha256).is_ok()).to_be(true)
+expect(package_local_publication_approval_bytes_v1(roots, window, fixture.approval, empty,
+    public_identity, public_identity, plan.immutable_set_sha256).unwrap_err()).to_equal("local_root_identities_invalid_or_equal")
+expect(package_local_publication_approval_bytes_v1(roots, window, fixture.approval, empty,
+    [], private_identity, plan.immutable_set_sha256).unwrap_err()).to_equal("local_root_identities_invalid_or_equal")
+expect(package_local_publication_approval_bytes_v1(roots, window, fixture.approval, empty,
+    public_identity, [], plan.immutable_set_sha256).unwrap_err()).to_equal("local_root_identities_invalid_or_equal")
+expect(file_exists(roots.public_root + "/snapshot.sdn")).to_be(false)
+```
+
+</details>
 
 #### binds hosted readback to the approved writer and rejects a local-only receipt before writes
 
@@ -331,8 +371,8 @@ expect(file_read_under_root_bytes(roots.public_root, "snapshot.sdn", 1048576).un
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 5 |
-| Active scenarios | 5 |
+| Total scenarios | 6 |
+| Active scenarios | 6 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

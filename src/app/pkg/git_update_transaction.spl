@@ -105,8 +105,17 @@ fn _git_update_verified_target(path: text, source: text, commit: text) -> Result
 fn _git_update_read_lock(project: text) -> Result<[u8], text>:
     file_read_regular_no_follow_bounded_bytes(project + "/package.lock.sdn", 4194304)
 
-fn _git_update_require_sync(project: text) -> Result<(), text>:
+fn _git_update_real_roots(project: text) -> Result<(), text>:
     if host_os() == "windows": return Err("Git update transaction requires POSIX symlink views")
+    # Use exact real workspace/view parents before examining or replacing views.
+    val packages = project + "/packages"
+    if (file_canonicalize(project) ?? "") != project or not dir_is_real_no_follow(project) or
+            (file_canonicalize(packages) ?? "") != packages or not dir_is_real_no_follow(packages):
+        return Err("Git update requires canonical real workspace and package directories")
+    Ok(())
+
+fn _git_update_require_sync(project: text) -> Result<(), text>:
+    _git_update_real_roots(project)?
     if not directory_fsync(project) or not directory_fsync(project + "/packages"):
         return Err("Git update requires durable workspace directory synchronization")
     Ok(())
@@ -234,6 +243,7 @@ pub fn recover_workspace_git_update(project: text) -> Result<GitUpdateRecoveryRe
     # observation becomes the next transaction and can be recovered separately.
     if not path_entry_present(project + "/" + GIT_UPDATE_JOURNAL)?:
         return Ok(GitUpdateRecoveryResult.NoPendingUpdate)
+    _git_update_real_roots(project)?
     val lock = _git_update_writer_lock(project)?
     val outcome = recover_git_update_under_writer_lock(project)
     if not file_unlock(lock):

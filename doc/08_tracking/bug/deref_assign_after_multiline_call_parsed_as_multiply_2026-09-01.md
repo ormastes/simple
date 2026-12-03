@@ -89,6 +89,36 @@ Both defects fixed in one pass; neither `.spl` site was rewritten.
    module to the interpreter. That silent fallback is exactly why this was
    invisible everywhere except a freestanding kernel.
 
+## Superseded 2026-11-29: the parser half (updated 2026-12-03)
+
+Fix 1 above (the `indent_required` rule for a leading `*`) no longer exists.
+Owner decision 2026-11-29
+(`parser_same_indent_leading_operator_continuation_2026-08-17.md`): a line that
+starts with any binary operator at the SAME indent as the previous expression
+line continues that expression. So a bare `*p = v` directly after an
+expression line is `expr * p = v` again, by design, and is rejected. The
+sanctioned spelling is `(*p) = v`; `interrupt.spl:349,350` and `arena.spl:148`
+were rewritten to it, and `multiline_shapes_test.rs`
+`deref_assign_after_multiline_call_parses` pins both the accepted and the
+rejected form. A bare `*p = v` that follows a block header (`bump.spl:121`,
+after `case Some(ptr):`) is unaffected.
+
+That change did not update
+`compiler/src/mir/lower/tests/deref_lvalue_tests.rs`
+`deref_assignment_after_multiline_call_lowers_to_mir`, whose fixture still
+used the bare form. It failed in the PARSER (`UnexpectedToken ... found
+Assign`) from 2026-11-29 on, and was carried as the "1 failed" of
+`cargo test -p simple-compiler --lib mir::` in
+`native_struct_arg_per_call_leak_2026-12-01.md`,
+`generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md` and
+`seed_jit_class_instance_never_freed_2026-12-01.md`. Fixed 2026-12-03 on
+`work/fix-mir-deref-test-stale-20261203`: the fixture uses `(*p) = s` /
+`(*q) = s` and now also asserts that they add exactly two `Store`
+instructions over a control function without them, so the test covers
+what it was written for (fix 2, the MIR `Deref` lvalue arm) through the
+spelling the kernel source really uses. No compiler change; no owner decision
+needed, because the decision was already made.
+
 ## Not taken here
 
 Not fixed in this change, which owns the inline-asm clobber grammar. Recorded

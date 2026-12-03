@@ -48,6 +48,12 @@ when it is free.
 # @req REQ-TESTRUNNER-DAEMON-BACKLOG-BYPASS
 """
 
+use std.io_runtime.{file_exists}
+use std.io_runtime.{file_delete}
+use std.io_runtime.{file_rename}
+use std.io_runtime.{thread_sleep}
+use std.io_runtime.{time_now_unix_micros}
+
 # Any pending request at all is at least one full spec runtime of serial
 # head-of-line blocking, because the daemon runs exactly one worker. There is
 # no depth at which queueing becomes cheaper than the direct lane, so the
@@ -101,3 +107,85 @@ val LIGHT_DAEMON_CLAIM_WAIT_MS: i64 = 2000
 
 fn daemon_claim_wait_expired(waited_ms: i64) -> bool:
     waited_ms >= LIGHT_DAEMON_CLAIM_WAIT_MS
+
+# How often a waiting client checks that the daemon serving its CLAIMED request
+# is still alive. The response is published by the daemon alone, so once the
+# daemon is gone no amount of waiting produces one.
+val LIGHT_DAEMON_LIVENESS_PROBE_MS: i64 = 500
+
+val DAEMON_WAIT_RESPONSE: i64 = 0
+val DAEMON_WAIT_WITHDRAWN: i64 = 1
+val DAEMON_WAIT_DAEMON_DIED: i64 = 2
+val DAEMON_WAIT_DEADLINE: i64 = 3
+
+fn daemon_await_response(req_path: text, resp_path: text, deadline_micros: i64,
+        daemon_pid: text, pid_alive: fn(text) -> bool) -> i64:
+    """Wait for the daemon's answer to one submitted request.
+
+    DAEMON_WAIT_RESPONSE: `resp_path` exists; the caller reads and deletes it.
+    DAEMON_WAIT_WITHDRAWN: nobody claimed the request inside the claim window
+    and this client renamed its own `.req` away; it never ran, so the caller
+    may run it directly.
+    DAEMON_WAIT_DAEMON_DIED: the request was claimed and the daemon recorded
+    in the lock when it was submitted (`daemon_pid`) is no longer alive.
+    DAEMON_WAIT_DEADLINE: `deadline_micros` passed with a live daemon.
+
+    Until 2026-12-03 the wait watched only the response file and the deadline.
+    A daemon that died after claiming (it shares the process group of the
+    client that started it, so a `timeout` expiry or a stopped job on that
+    client kills it) left its other client asleep for the rest of the spec
+    budget: measured 293 s after the daemon's death with `--timeout 300`. The
+    default budget is 900 s, so an outer `timeout 900` ends such a client
+    before it prints any verdict. The worker runs in
+    its own process group and may outlive the daemon, so a claimed request is
+    reported, never rerun (same rule as the claim protocol in light_daemon).
+    `pid_alive` is injected so a spec can drive this without a daemon."""
+    val submitted_micros = time_now_unix_micros()
+    var next_probe_micros = submitted_micros + LIGHT_DAEMON_LIVENESS_PROBE_MS * 1000
+    var claimed = false
+    while time_now_unix_micros() < deadline_micros:
+        if file_exists(resp_path):
+            return DAEMON_WAIT_RESPONSE
+        if not claimed:
+            # The worker claims by renaming our `.req` away. Unclaimed after
+            # the claim window means it is busy with another spec; every
+            # further millisecond in the queue is taken from this spec's own
+            # budget. Withdraw (rename our own `.req`) and run directly with
+            # the full budget. Rename is atomic, so exactly one of the
+            # worker's claim and our withdrawal wins.
+            if not file_exists(req_path):
+                claimed = true
+            elif daemon_claim_wait_expired((time_now_unix_micros() - submitted_micros) / 1000):
+                val withdrawn_path = "{req_path}.withdrawn"
+                if file_rename(req_path, withdrawn_path):
+                    file_delete(withdrawn_path)
+                    return DAEMON_WAIT_WITHDRAWN
+                claimed = true
+        if claimed and daemon_pid != "" and time_now_unix_micros() >= next_probe_micros:
+            next_probe_micros = time_now_unix_micros() + LIGHT_DAEMON_LIVENESS_PROBE_MS * 1000
+            if not pid_alive(daemon_pid):
+                # The daemon publishes the response before it can exit, so a
+                # response written just before it died is still delivered.
+                if file_exists(resp_path):
+                    return DAEMON_WAIT_RESPONSE
+                return DAEMON_WAIT_DAEMON_DIED
+        # Poll every 10 ms: the response lands only when the served spec
+        # finishes (typically seconds away), so a fine poll costs ~100
+        # in-process file stats per second of runtime and cuts the old
+        # 100 ms loop's up-to-100 ms pickup latency to ~10 ms.
+        thread_sleep(10)
+    DAEMON_WAIT_DEADLINE
+
+# The daemon that claimed the request died before answering. That proves
+# nothing about the spec (its worker may not even have started), and it is not
+# a timeout: report the MEASURED wait, fail the lane closed, and let sweep
+# tooling route `reason=daemon-died` to the daemon owner.
+fn daemon_died_verdict_line(path: text, elapsed_ms: i64, budget_ms: i64) -> text:
+    "SPEC FILE VERDICT: {path} declared>=1 executed=0 passed=0 failed=0 dropped=1 timeout=0 inconclusive=1 reason=daemon-died elapsed_ms={elapsed_ms} budget_ms={budget_ms}"
+
+fn daemon_claim_marker_path(req_path: text) -> text:
+    """Name the daemon renames a claimed request to. Mirrors
+    light_request_inflight_path in app.test_daemon.light_protocol, which is
+    private to the daemon package; daemon_response_wait_spec pins the two
+    together."""
+    "{req_path}.inflight"

@@ -19,7 +19,7 @@ Execution evidence is pending an admitted runtime.
 """
 use std.spec.*
 use std.spec.step
-use std.nogc_sync_mut.archive.zip_reader.{RetainedZipLimits, RetainedZipMember, RetainedZipMemberDigest, inspect_retained_flat_zip, verify_retained_flat_zip_payloads, bind_retained_flat_zip_members}
+use std.nogc_sync_mut.archive.zip_reader.{RetainedZipLimits, RetainedZipMember, RetainedZipMemberDigest, inspect_retained_flat_zip, verify_retained_flat_zip_payloads, bind_retained_flat_zip_members, verify_retained_zip_member_readback}
 use std.nogc_sync_mut.io.retained_file.{retained_file_open, retained_file_read_exact_at}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_remove}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
@@ -256,3 +256,28 @@ describe "Authenticated retained ZIP member readback evidence":
         changed[65571] = 1u8
         val changed_digest = "f53e1586d4b19aec0873deafcff7b9af5916ce89de08e9598601f9d67bbff96a"
         expect(_bind(changed, ["a.bin", "b.sha"], limits, 65733u64, changed_digest).unwrap_err()).to_equal("ZIP_RETAINED_PAYLOAD_CRC")
+
+fn _readback(bytes: [u8], expected: RetainedZipMemberDigest) -> Result<bool, text>:
+    val root = secure_temp_dir(".", "retained-member-readback-").unwrap()
+    val path = root + "/member.bin"
+    var writer = retained_file_open(path, bytes.len() as u64, true).unwrap()
+    expect(writer.write(bytes).unwrap()).to_equal(true)
+    expect(writer.close()).to_equal(true)
+    var reader = retained_file_open(path, bytes.len() as u64).unwrap()
+    expect(reader.read_exact(1).unwrap()).to_equal([bytes[0]])
+    val result = verify_retained_zip_member_readback(reader, expected)
+    expect(reader.position).to_equal(1u64)
+    expect(reader.close()).to_equal(true)
+    expect(file_remove(path)).to_equal(true)
+    expect(dir_remove(root, false)).to_equal(true)
+    result
+
+describe "Private staging member readback":
+    it "checks exact retained member content without moving its cursor":
+        step("Bind the standard archive to its independent SHA-256")
+        val receipts = _bind(_fixture(), ["a.bin", "b.sha"], _limits(), 199u64, "99f84d0081959e7dc537427a4921f31cfd50272788331ce93d81ca6f42a303f4").unwrap()
+        step("Read back the separate physical member with exact digest")
+        val bytes = [_fixture()[35], _fixture()[36], _fixture()[37]]
+        expect(_readback(bytes, receipts[0]).unwrap()).to_equal(true)
+        step("Refuse incomplete readback")
+        expect(_readback([bytes[0]], receipts[0]).unwrap_err()).to_equal("ZIP_RETAINED_MEMBER_READBACK_SIZE")

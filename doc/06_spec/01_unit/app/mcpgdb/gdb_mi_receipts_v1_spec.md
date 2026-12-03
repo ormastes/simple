@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 4 | 4 | 0 | 0 |
+| 5 | 5 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -24,7 +24,7 @@ Evidence class: host-fixture. These scenarios call the production receipt valida
 | Design | doc/05_design/app/mcp/mcpgdb.md |
 | Research | doc/01_research/app/mcp/mcpgdb_local.md |
 | Source | `test/01_unit/app/mcpgdb/gdb_mi_receipts_v1_spec.spl` |
-| Updated | 2026-12-02 |
+| Updated | 2026-12-03 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Overview
@@ -149,12 +149,43 @@ for header in ["01^done", "11^done", "+1^done", "-1^done", " 1^done", "1^done_ex
 
 </details>
 
+#### bounds the probe on a genuine nondecreasing monotonic clock
+
+- Accept zero and samples strictly within the five-second window
+   - Expected: mcpgdb_gdb_mi_deadline_open_v1(0, 0, 0) is true
+   - Expected: mcpgdb_gdb_mi_deadline_open_v1(123, 222, 5122) is true
+- Refuse expired, missing or backwards samples even before the poll limit
+   - Expected: mcpgdb_gdb_mi_deadline_open_v1(123, 222, 5123) is false
+   - Expected: mcpgdb_gdb_mi_deadline_open_v1(-1, 0, 0) is false
+   - Expected: mcpgdb_gdb_mi_deadline_open_v1(123, 222, 221) is false
+   - Expected: mcpgdb_gdb_mi_deadline_open_v1(123, 122, 124) is false
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 8 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Accept zero and samples strictly within the five-second window")
+expect(mcpgdb_gdb_mi_deadline_open_v1(0, 0, 0)).to_equal(true)
+expect(mcpgdb_gdb_mi_deadline_open_v1(123, 222, 5122)).to_equal(true)
+step("Refuse expired, missing or backwards samples even before the poll limit")
+expect(mcpgdb_gdb_mi_deadline_open_v1(123, 222, 5123)).to_equal(false)
+expect(mcpgdb_gdb_mi_deadline_open_v1(-1, 0, 0)).to_equal(false)
+expect(mcpgdb_gdb_mi_deadline_open_v1(123, 222, 221)).to_equal(false)
+expect(mcpgdb_gdb_mi_deadline_open_v1(123, 122, 124)).to_equal(false)
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 4 |
-| Active scenarios | 4 |
+| Total scenarios | 5 |
+| Active scenarios | 5 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

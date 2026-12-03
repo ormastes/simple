@@ -121,6 +121,10 @@ Seed tests (`cargo test --release -p simple-compiler`): the new file 2/2,
 failed, `deref_assignment_after_multiline_call_lowers_to_mir`, which fails in
 the PARSER (`UnexpectedToken expected expression found Assign`, before MIR
 lowering runs), so this change cannot reach it; not re-run on the base seed.
+(2026-12-03: stale test fixture, bare same-indent `*p = s` after the owner
+decision of 2026-11-29; fixed, see
+`deref_assign_after_multiline_call_parsed_as_multiply_2026-09-01.md`
+§ "Superseded 2026-11-29".)
 
 ## Remaining
 

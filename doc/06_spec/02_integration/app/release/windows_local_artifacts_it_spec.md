@@ -24,7 +24,7 @@ The synthetic compiler bytes and release receipts are fixtures. Admission, archi
 | Design | doc/05_design/infra/archived_candidate_preflight.md |
 | Research | doc/01_research/local/release_process_hardening.md |
 | Source | `test/02_integration/app/release/windows_local_artifacts_it_spec.spl` |
-| Updated | 2026-12-02 |
+| Updated | 2026-12-03 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Overview
@@ -136,6 +136,15 @@ expect(preflight_error(preflight_archived_windows_candidate(root, candidate.vers
    - Expected: retained_file_read_exact_at(owner, 0u64, original.len()).unwrap() equals `original`
    - Expected: retained_file_identity_unchanged(owner).unwrap() is true
    - Expected: owner.close() is true
+- Retain the complete ordered inventory simultaneously and verify the exact bytes before handoff
+   - Expected: batch.names equals `windows_rc1_staged_promotion_names()`
+   - Expected: batch.owners.len() equals `10`
+   - Expected: retained_file_read_exact_at(batch.owners[index], 0u64, bytes.len()).unwrap() equals `bytes`
+   - Expected: verify_windows_rc1_retained_batch(root, candidate.version, candidate.attempt, recorded.state_digest, plan, batch).is_ok() is true
+   - Expected: verify_windows_rc1_retained_batch(root, candidate.version, candidate.attempt, pending.state_digest, plan, batch).is_err() is true
+   - Expected: batch.close() is true
+   - Expected: batch.close() is false
+   - Expected: verify_windows_rc1_retained_batch(root, candidate.version, candidate.attempt, recorded.state_digest, plan, batch).is_err() is true
 - Reject a same-size staged artifact substitution without changing the selected source
    - Expected: substituted.len() equals `selected.len()`
    - Expected: file_write_bytes(staging_dir + "/simple.exe", substituted) is true
@@ -145,7 +154,7 @@ expect(preflight_error(preflight_archived_windows_candidate(root, candidate.vers
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 64 lines folded for reproduction.
+Runnable source: 79 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -203,6 +212,19 @@ for name in [WINDOWS_RC1_PACKAGE_NAME, "artifacts.sha256", "qualification.json"]
     expect(retained_file_read_exact_at(owner, 0u64, original.len()).unwrap()).to_equal(original)
     expect(retained_file_identity_unchanged(owner).unwrap()).to_equal(true)
     expect(owner.close()).to_equal(true)
+step("Retain the complete ordered inventory simultaneously and verify the exact bytes before handoff")
+var batch = open_verified_windows_rc1_staged_batch(root, candidate.version, candidate.attempt, recorded.state_digest,
+    "x86_64-pc-windows-msvc", staging_dir, plan).unwrap()
+expect(batch.names).to_equal(windows_rc1_staged_promotion_names())
+expect(batch.owners.len()).to_equal(10)
+for index in 0..batch.names.len():
+    val bytes = file_read_under_root_bytes(artifacts, batch.names[index], 65536).unwrap()
+    expect(retained_file_read_exact_at(batch.owners[index], 0u64, bytes.len()).unwrap()).to_equal(bytes)
+expect(verify_windows_rc1_retained_batch(root, candidate.version, candidate.attempt, recorded.state_digest, plan, batch).is_ok()).to_equal(true)
+expect(verify_windows_rc1_retained_batch(root, candidate.version, candidate.attempt, pending.state_digest, plan, batch).is_err()).to_equal(true)
+expect(batch.close()).to_equal(true)
+expect(batch.close()).to_equal(false)
+expect(verify_windows_rc1_retained_batch(root, candidate.version, candidate.attempt, recorded.state_digest, plan, batch).is_err()).to_equal(true)
 step("Reject a same-size staged artifact substitution without changing the selected source")
 val selected = file_read_under_root_bytes(artifacts, "simple.exe", 65536).unwrap()
 val substituted = text_to_bytes_linear("Isolated fixture simple.exe\n")
@@ -212,6 +234,8 @@ expect(preflight_error(verify_windows_rc1_staged_promotion(root, candidate.versi
     "x86_64-pc-windows-msvc", staging_dir, plan))).to_contain("checksum records are stale")
 expect(open_verified_windows_rc1_staged_artifact(root, candidate.version, candidate.attempt, recorded.state_digest,
     "x86_64-pc-windows-msvc", staging_dir, plan, "simple.exe").is_err()).to_equal(true)
+expect(open_verified_windows_rc1_staged_batch(root, candidate.version, candidate.attempt, recorded.state_digest,
+    "x86_64-pc-windows-msvc", staging_dir, plan).is_err()).to_equal(true)
 expect(file_read_under_root_bytes(artifacts, "simple.exe", 65536).unwrap()).to_equal(selected)
 ```
 

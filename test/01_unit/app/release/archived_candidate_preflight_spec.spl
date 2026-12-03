@@ -5,8 +5,8 @@
 ## Overview
 
 Read-only admission, exact archive and provider metadata checks. Provider
-responses in these scenarios are synthetic. They do not establish a live
-authenticated acquisition or provider attempt provenance.
+responses in these scenarios are synthetic. The independently pinned summary
+checks model a reviewed producer step without establishing live authentication.
 
 ## Examples
 
@@ -24,7 +24,7 @@ to accept the matching fixtures and refuse the mismatches listed below.
 use std.spec.*
 use std.nogc_sync_mut.http_client.bounded_response_v1.{BoundedHttpReadV1}
 use app.pkg.archive_integrity.{package_bytes_sha256}
-use app.release.archived_candidate_preflight.{ArchivedCandidateIdentity, ArchivedCandidateAcquisition, check_archived_candidate_identity, check_archived_candidate_qualification, check_archived_candidate_provider_metadata, plan_archived_candidate_provider_reads, plan_archived_candidate_metadata_targets, check_archived_candidate_provider_archive}
+use app.release.archived_candidate_preflight.{ArchivedCandidateIdentity, ArchivedCandidateAcquisition, check_archived_candidate_identity, check_archived_candidate_qualification, check_archived_candidate_provider_metadata, plan_archived_candidate_provider_reads, plan_archived_candidate_metadata_targets, check_archived_candidate_provider_archive, check_archived_candidate_attempt_summary, check_archived_candidate_attempt_archive}
 use app.release.policy.{CandidateManifest, ReleaseAdmission, candidate_identity}
 use app.release.support_policy.{parse_support_policy, required_support_json}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
@@ -94,6 +94,14 @@ fn _provider_artifact() -> text:
         "\",\"expired\":false,\"workflow_run\":{\"id\":42,\"head_sha\":\"" + COMMIT +
         "\",\"head_branch\":\"candidate/v1.0.0-rc.1/a002\",\"repository_id\":10,\"head_repository_id\":10}}"
 
+# Independently hashed synthetic bytes matching the reviewed candidate.yml summary.
+val FIXTURE_SUMMARY_SHA = "50ac3a2cf19f4a9a1ed3829d7b78d132c144dea1484937c41d6928899fe16819"
+val FIXTURE_ZIP_SUMMARY_SHA = "12596fc1ffc565659bdec089979e330fe3b1265759cccd4a06640a322200f7ca"
+fn _attempt_summary() -> text:
+    "## Immutable candidate artifact identity\n\n- artifact-id: 7\n- artifact-digest: " + ARCHIVE +
+        "\n- artifact-name: candidate-1.0.0-rc.1-a002-" + COMMIT +
+        "\n- workflow-run-id: 42\n- workflow-run-attempt: 2\n"
+
 fn _check_provider(run_record: text, artifact_record: text) -> bool:
     check_archived_candidate_provider_metadata(_candidate(), _pins("7"), run_record, artifact_record).is_ok()
 
@@ -159,6 +167,25 @@ describe "Archived Windows candidate preflight":
         expect(_check_provider(run_record, artifact_record.replace("\"size_in_bytes\":120", "\"size_in_bytes\":120.0"))).to_equal(false)
         expect(_check_provider(run_record, artifact_record.replace("\"expired\":false", "\"expired\":\"false\""))).to_equal(false)
         expect(_check_provider(run_record, artifact_record.replace("\"expired\":false,", ""))).to_equal(false)
+
+    it "requires independently pinned producer evidence for the exact rerun attempt":
+        step("Verify the exact producer summary and its independently computed digest")
+        val candidate = _candidate()
+        val pins = _pins("7")
+        val summary = _attempt_summary()
+        val bytes = text_to_bytes_linear(summary)
+        expect(package_bytes_sha256(bytes).unwrap()).to_equal(FIXTURE_SUMMARY_SHA)
+        expect(check_archived_candidate_attempt_summary(candidate, pins, FIXTURE_SUMMARY_SHA, bytes).is_ok()).to_equal(true)
+        step("Reject evidence whose bytes differ from its independent pin")
+        expect(check_archived_candidate_attempt_summary(candidate, pins, EVIDENCE, bytes).is_err()).to_equal(true)
+        expect(check_archived_candidate_attempt_summary(candidate, pins, FIXTURE_SUMMARY_SHA, []).is_err()).to_equal(true)
+        expect(check_archived_candidate_attempt_summary(candidate, pins, "", bytes).is_err()).to_equal(true)
+        step("Reject wrong attempt or artifact even when the summary digest matches those bytes")
+        for wrong in [summary.replace("attempt: 2", "attempt: 1"), summary.replace("artifact-id: 7", "artifact-id: 8"),
+                      summary.replace(ARCHIVE, EVIDENCE), summary.replace("run-id: 42", "run-id: 43"),
+                      summary + "- workflow-run-attempt: 3\n", summary.replace("\n", "\r\n")]:
+            val wrong_bytes = text_to_bytes_linear(wrong)
+            expect(check_archived_candidate_attempt_summary(candidate, pins, package_bytes_sha256(wrong_bytes).unwrap(), wrong_bytes).is_err()).to_equal(true)
 
     it "plans exact repository scoped reads only from approved candidate coordinates":
         step("Derive the attempt, artifact and archive resource from the validated pins")
@@ -227,6 +254,12 @@ describe "Archived Windows candidate preflight":
         expect(file.read_exact(4).unwrap()).to_equal([80u8, 75u8, 3u8, 4u8])
         expect(check_archived_candidate_provider_archive(_candidate(), pins, run, artifact, file).is_ok()).to_equal(true)
         expect(file.position).to_equal(4u64)
+        step("Bind the same retained bytes to the independent producer attempt evidence")
+        val summary = _attempt_summary().replace(ARCHIVE, FIXTURE_ARCHIVE_SHA)
+        val summary_bytes = text_to_bytes_linear(summary)
+        expect(check_archived_candidate_attempt_archive(_candidate(), pins, run, artifact, FIXTURE_ZIP_SUMMARY_SHA, summary_bytes, file).is_ok()).to_equal(true)
+        expect(file.position).to_equal(4u64)
+        expect(check_archived_candidate_attempt_archive(_candidate(), pins, run, artifact, EVIDENCE, summary_bytes, file).is_err()).to_equal(true)
         expect(check_archived_candidate_provider_archive(_candidate(), pins, run,
             artifact.replace("\"id\":7", "\"id\":8"), file).is_err()).to_equal(true)
         expect(file.close()).to_equal(true)
@@ -239,6 +272,7 @@ describe "Archived Windows candidate preflight":
         expect(changed_output.close()).to_equal(true)
         var changed_file = retained_file_open(path, 120u64).unwrap()
         expect(check_archived_candidate_provider_archive(_candidate(), pins, run, artifact, changed_file).is_err()).to_equal(true)
+        expect(check_archived_candidate_attempt_archive(_candidate(), pins, run, artifact, FIXTURE_ZIP_SUMMARY_SHA, summary_bytes, changed_file).is_err()).to_equal(true)
         expect(changed_file.close()).to_equal(true)
         expect(file_remove(path)).to_equal(true)
         expect(dir_remove(root, false)).to_equal(true)

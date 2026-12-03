@@ -39,9 +39,9 @@ So the channel already exists. No new Draw IR command kind is needed.
    serialized into the op that uses it. Other kinds return `null`.
 3. **Snapshot.** After `open_html` (scripts done, no rAF), one
    `eval_script("__simple_canvas_snapshot()")` returns every canvas in
-   document order (`width`, `height`, ops). `page_canvas_bridge.spl` replays
-   the ops on a fresh `CanvasContext2D` (public API only; no
-   `canvas_api.spl` change), reads `get_image_data`, and builds one resource
+   document order (`width`, `height`, ops). `page_canvas_replay.spl` replays
+   the ops on a fresh `CanvasContext2D` (public API only), reads
+   the dense ARGB bitmap (`to_argb_pixels`), and builds one resource
    per drawn canvas.
 4. **Device scale.** Chrome keeps the bitmap at `width x height` and the
    compositor upscales it bilinearly (measured: an integer `fillRect` edge at
@@ -51,9 +51,11 @@ So the channel already exists. No new Draw IR command kind is needed.
    `(w*k) x (h*k)` resource. The scaled command is then `(w*k) x (h*k)`
    too, so both backends only do a 1:1 SRC_OVER blit of identical bytes.
    At k = 1 the bitmap is used as is.
-5. **Entry.** `simple_web_page_canvas_render_at_device_scale(html, w, h, k,
-   backend)` runs the session, builds the resources, and calls the existing
-   readback-at-device-scale entry with them.
+5. **Entries.** BrowserSession's own renders (`render`, `render_to_pixels`,
+   `simple_web_render_html_with_scripts_to_rgba_pixels`) add the snapshot
+   resources at 1x. For HTML-only callers (`web_render_page_ppm.spl`),
+   `page_canvas_bridge.spl` runs a session, then a `_with_images` entry that
+   also feeds the `SIMPLE_WEB_GPU_PAINT` route. All gate on `<canvas`.
 
 ## Byte identity, CPU vs Vulkan
 
@@ -69,8 +71,9 @@ byte on the probe page (`page_canvas_render_chrome_spec.spl`).
   order, so it is correct only if it is not inserted before an existing canvas.
 - CSS that resizes a canvas off its bitmap aspect falls to the executor's
   nearest crop, not bilinear.
-- `_web_draw_ir_choose_route` (`SIMPLE_WEB_GPU_PAINT=1`) still passes no
-  images, so a scripted canvas is not painted on that route (the layout gets
-  no resource, so it emits no command and nothing is skipped).
+- measureText sums ASCII hmtx advances that Simple installs in JS
+  (`__simple_canvas_metrics`); other code points measure upem / 2.
 - Edge AA inside the bitmap is `CanvasContext2D`'s, not Skia's. Earlier
   canvas PRs measured the residual.
+- A canvas page re-replays its ops and skips the document cache per frame;
+  `simple_web_layout_render_html_readback` (gpu-first presenter) takes no images.

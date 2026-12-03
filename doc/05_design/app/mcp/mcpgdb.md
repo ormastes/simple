@@ -73,8 +73,12 @@ provider environment rather than ambient Python/GDB configuration.
 Offline acceptance talks to the actual bundled server: initialize/tools-list,
 the required catalogue, fresh workspace/session outcomes, an explicit backend
 probe and EOF. The backend probe must execute the existing GDB MI owner and
-retain token replies1^done,2^done,3^exit, GNU GDB output, actual native exit0 and
-owned-process cleanup. It does not attach or start an inferior. Ordinary errors,
+retain token replies1^done,2^done,3^exit, GNU GDB version console output
+before the first result and configuration console output before the second,
+actual native exit0 and owned-process cleanup. Delivery, drain and exit share
+a nondecreasing monotonic five-second deadline with a bounded poll count.
+The fixed ASCII commands use bounded partial stdin writes, and transcript
+limits apply to bytes, not Unicode character counts. It does not attach or start an inferior. Ordinary errors,
 timeouts and unknown status are distinct failures, not substitute success.
 
 This scope does not qualify persistent debugging, POSIX state roundtrips,
