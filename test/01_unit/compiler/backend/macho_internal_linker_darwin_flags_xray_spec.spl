@@ -1,0 +1,266 @@
+# @cover src/compiler/70.backend/linker/macho/native_adapter.spl
+# @cover src/compiler/70.backend/linker/macho/export_trie.spl
+# @cover src/compiler/70.backend/linker/macho/hosted_image.spl
+# @cover src/compiler/70.backend/linker/_LinkerWrapper/native_linking.spl
+use std.spec.*
+use std.io_runtime.{host_os, host_arch, process_run, file_write_bytes, file_delete, file_exists, file_read, dir_remove_all, env_get_nullable, env_set, env_remove_process, getpid}
+use compiler.backend.linker.native_config.{NativeLinkConfig}
+use compiler.backend.linker.linker_wrapper.{internal_link_macho_native}
+use compiler.backend.linker.macho.native_adapter.{native_macho_plan_v1}
+use compiler.backend.linker.macho.export_trie.{macho_encode_exports_trie, macho_exports_trie}
+use compiler.backend.linker.macho.hosted_image.{macho_hosted_image, macho_hosted_dead_strip_live}
+use compiler.backend.linker.macho.hosted_fixups.{MachOHostedFixups, macho_hosted_slots}
+use compiler.backend.linker.macho.layout.{MachOLayout, macho_layout}
+use compiler.backend.linker.macho.input.{MachOInput, macho_checked_object, macho_cstring}
+use compiler.backend.linker.macho.symbols.{macho_definitions}
+use compiler.backend.linker.macho_inspect.{macho_inspect}
+use compiler.backend.linker.macho_parser.{macho_parse_object}
+use compiler.backend.linker.reloc_engine.{RelocArch}
+use compiler.backend.native.macho_writer.{
+    MachOWriter, MachOSection, macho_writer_aarch64, macho_add_section,
+    macho_add_symbol, new_macho_text_section, new_macho_data_section,
+    new_macho_func_symbol, new_macho_extern_symbol, write_macho64}
+
+fn _i64_to_u8_bytes(vals: [i64]) -> [u8]:
+    var out: [u8] = []
+    for v in vals:
+        out.push((v & 255) as u8)
+    out
+
+fn _u32_le(bytes: [u8], at: i64) -> i64:
+    (bytes[at] as i64) | ((bytes[at + 1] as i64) << 8) | ((bytes[at + 2] as i64) << 16) | ((bytes[at + 3] as i64) << 24)
+
+fn _u64_le(bytes: [u8], at: i64) -> i64:
+    _u32_le(bytes, at) | (_u32_le(bytes, at + 4) << 32)
+
+fn _find_lc_main_stacksize(bytes: [u8]) -> i64:
+    val ncmds = _u32_le(bytes, 16)
+    var at = 32
+    var idx = 0
+    while idx < ncmds:
+        val cmd = _u32_le(bytes, at)
+        val cmdsize = _u32_le(bytes, at + 4)
+        if cmd == 0x80000028:
+            return _u64_le(bytes, at + 16)
+        at = at + cmdsize
+        idx = idx + 1
+    -1
+
+fn _has_load_command(bytes: [u8], target_cmd: i64) -> bool:
+    val ncmds = _u32_le(bytes, 16)
+    var at = 32
+    var idx = 0
+    while idx < ncmds:
+        val cmd = _u32_le(bytes, at)
+        val cmdsize = _u32_le(bytes, at + 4)
+        if cmd == target_cmd:
+            return true
+        at = at + cmdsize
+        idx = idx + 1
+    false
+
+fn _has_section(bytes: [u8], segname: text, sectname: text) -> bool:
+    val parsed = macho_parse_object(bytes)
+    if parsed.is_err():
+        return false
+    for seg in parsed.unwrap().segments:
+        if seg.segname == segname:
+            for sec in seg.sections:
+                if sec.sectname == sectname:
+                    return true
+    false
+
+describe "Mach-O internal linker Darwin flags, XRay sections, and export trie":
+    it "parses -stack_size and multiple -U flags in native_macho_plan_v1":
+        var cfg = NativeLinkConfig.default()
+        cfg.pie = true
+        cfg.target_triple = "aarch64-apple-darwin"
+        cfg.linker_abi = "darwin"
+        cfg.extra_flags = [
+            "-platform_version", "macos", "15.0.0", "15.0.0",
+            "--macho-signing-identifier", "test.xray.bin",
+            "-stack_size", "0x4000000",
+            "-U", "_rt_heap_set_external_ptr_checker",
+            "-U", "___simple_darwin_xray_edge_v1"
+        ]
+        val plan_res = native_macho_plan_v1("aarch64", cfg, "/tmp/test_xray_bin")
+        expect(plan_res.is_ok()).to_equal(true)
+        val plan = plan_res.unwrap()
+        expect(plan.request.stack_size).to_equal(67108864)
+        expect(plan.request.weak_undefined_symbols.len()).to_equal(2)
+        expect(plan.request.weak_undefined_symbols[0]).to_equal("_rt_heap_set_external_ptr_checker")
+        expect(plan.request.weak_undefined_symbols[1]).to_equal("___simple_darwin_xray_edge_v1")
+
+    it "round-trips multiple exported symbols through macho_encode_exports_trie":
+        val exports = [
+            ("___simple_darwin_xray_host_edge_v1", 0x4120),
+            ("___simple_darwin_xray_edge_v1", 0x4200),
+            ("_main", 0x4000)
+        ]
+        val trie = macho_encode_exports_trie(exports)
+        val decoded_res = macho_exports_trie(trie, 0, trie.len(), 1)
+        expect(decoded_res.is_ok()).to_equal(true)
+        val decoded = decoded_res.unwrap()
+        expect(decoded.len()).to_equal(3)
+        var found: {text: i64} = {}
+        for item in decoded:
+            found[item.name] = item.address
+        expect(found["___simple_darwin_xray_host_edge_v1"]).to_equal(0x4120)
+        expect(found["___simple_darwin_xray_edge_v1"]).to_equal(0x4200)
+        expect(found["_main"]).to_equal(0x4000)
+
+    it "admits weak_undefined_symbols in macho_hosted_slots":
+        var w = macho_writer_aarch64()
+        w = macho_add_section(w, new_macho_text_section([0xc0, 0x03, 0x5f, 0xd6]))
+        w = macho_add_symbol(w, new_macho_func_symbol("main", 1, 0))
+        w = macho_add_symbol(w, new_macho_extern_symbol("rt_heap_set_external_ptr_checker"))
+        val obj = macho_checked_object(_i64_to_u8_bytes(write_macho64(w))).unwrap()
+        val inputs = [MachOInput(name: "test.o", object: obj)]
+        val defs = macho_definitions(inputs, true).unwrap()
+        val slots_res = macho_hosted_slots(
+            inputs, defs, [], true, None, true, "_main", [],
+            ["_rt_heap_set_external_ptr_checker"])
+        expect(slots_res.is_ok()).to_equal(true)
+        val slots = slots_res.unwrap()
+        expect(slots.len()).to_equal(1)
+        expect(slots[0].name).to_equal("_rt_heap_set_external_ptr_checker")
+        expect(slots[0].weak_unresolved).to_equal(true)
+
+    it "writes LC_MAIN stacksize and __xray_fn_slots section in macho_hosted_image":
+        var w = macho_writer_aarch64()
+        w = macho_add_section(w, new_macho_text_section([0xc0, 0x03, 0x5f, 0xd6]))
+        var slot_data: [i64] = []
+        for _i in 0..32:
+            slot_data.push(0x31)
+        val slot_sec = MachOSection(
+            sect_name: "__xray_fn_slots",
+            seg_name: "__DATA",
+            data: slot_data,
+            alignment: 3,
+            sect_type: 0,
+            attributes: 0,
+            relocations: []
+        )
+        w = macho_add_section(w, slot_sec)
+        w = macho_add_symbol(w, new_macho_func_symbol("main", 1, 0))
+        val obj = macho_checked_object(_i64_to_u8_bytes(write_macho64(w))).unwrap()
+        val inputs = [MachOInput(name: "xray.o", object: obj)]
+        val layout = macho_layout(inputs, 1048576, 0x4000, true, 0, []).unwrap()
+        expect(layout.xray_slots_size).to_equal(32)
+        val fixups = MachOHostedFixups(
+            targets: {}, bound_sites: {}, binds: [], rebases: [],
+            slot_values: [], weak_slots: [])
+        val payload: [u8] = [0u8; layout.data_file_end]
+        val img_res = macho_hosted_image(
+            payload, layout, [], fixups, 0x100004000, true, 0xf0000, 0xf0000,
+            "test.xray.img", [], 1048576, 0x4000000, [("_main", 0x4000)], true, "_main")
+        expect(img_res.is_ok()).to_equal(true)
+        val img = img_res.unwrap()
+        expect(_find_lc_main_stacksize(img)).to_equal(67108864)
+        expect(_has_section(img, "__TEXT", "__text")).to_equal(true)
+        expect(_has_section(img, "__DATA", "__xray_fn_slots")).to_equal(true)
+        expect(_has_load_command(img, 2)).to_equal(true)
+        expect(_has_load_command(img, 11)).to_equal(true)
+
+    it "emits hosted Darwin image accepted by nm and codesign":
+        var w = macho_writer_aarch64()
+        w = macho_add_section(w, new_macho_text_section([0xc0, 0x03, 0x5f, 0xd6]))
+        w = macho_add_symbol(w, new_macho_func_symbol("main", 1, 0))
+        val obj = macho_checked_object(_i64_to_u8_bytes(write_macho64(w))).unwrap()
+        val inputs = [MachOInput(name: "stub.o", object: obj)]
+        val layout = macho_layout(inputs, 1048576, 0x4000, true, 0, []).unwrap()
+        val fixups = MachOHostedFixups(
+            targets: {}, bound_sites: {}, binds: [], rebases: [],
+            slot_values: [], weak_slots: [])
+        var payload: [u8] = [0u8; layout.data_file_end]
+        payload[0x4000] = 0xc0u8
+        payload[0x4001] = 0x03u8
+        payload[0x4002] = 0x5fu8
+        payload[0x4003] = 0xd6u8
+        val img_res = macho_hosted_image(
+            payload, layout, [], fixups, 0x100004000, true, 0xf0000, 0xf0000,
+            "test.darwin.stub", [], 1048576, 0x4000000,
+            [("_main", 0x4000), ("___simple_darwin_xray_host_edge_v1", 0x4000)],
+            true, "_main")
+        expect(img_res.is_ok()).to_equal(true)
+        val img = img_res.unwrap()
+        expect(_has_section(img, "__TEXT", "__text")).to_equal(true)
+        expect(_has_load_command(img, 2)).to_equal(true)
+        expect(_has_load_command(img, 11)).to_equal(true)
+        if host_os() == "macos":
+            val tmp_path = "/tmp/macho_hosted_stub_{getpid()}.bin"
+            expect(file_write_bytes(tmp_path, img)).to_equal(true)
+            val (nm_out, _nm_err, nm_code) = process_run("/usr/bin/nm", [tmp_path])
+            expect(nm_code).to_equal(0)
+            expect(nm_out).to_contain("_main")
+            expect(nm_out).to_contain("___simple_darwin_xray_host_edge_v1")
+            val (_cs_out, _cs_err, cs_code) = process_run("/usr/bin/codesign", ["--verify", "--strict", tmp_path])
+            expect(cs_code).to_equal(0)
+            val (_re_out, _re_err, re_code) = process_run("/usr/bin/codesign", ["-f", "-s", "-", tmp_path])
+            expect(re_code).to_equal(0)
+            file_delete(tmp_path)
+
+    it "decodes bounded NUL-terminated archive names via macho_cstring":
+        val raw: [u8] = [95u8, 120u8, 114u8, 97u8, 121u8, 0u8, 99u8]
+        expect(macho_cstring(raw, 0, 7)).to_equal("_xray")
+
+    it "roots retained_symbols and darwin xray exports in macho_hosted_dead_strip_live":
+        var w = macho_writer_aarch64()
+        w = macho_add_section(w, new_macho_text_section([0xc0, 0x03, 0x5f, 0xd6]))
+        w = macho_add_section(w, new_macho_text_section([0xc0, 0x03, 0x5f, 0xd6]))
+        w = macho_add_section(w, new_macho_text_section([0xc0, 0x03, 0x5f, 0xd6]))
+        w = macho_add_section(w, new_macho_text_section([0xc0, 0x03, 0x5f, 0xd6]))
+        w = macho_add_symbol(w, new_macho_func_symbol("main", 1, 0))
+        w = macho_add_symbol(w, new_macho_func_symbol("__simple_darwin_xray_host_edge_v1", 2, 0))
+        w = macho_add_symbol(w, new_macho_func_symbol("extra_retained", 3, 0))
+        w = macho_add_symbol(w, new_macho_func_symbol("dead_unused", 4, 0))
+        val obj = macho_checked_object(_i64_to_u8_bytes(write_macho64(w))).unwrap()
+        val inputs = [MachOInput(name: "dead.o", object: obj)]
+        val defs = macho_definitions(inputs, true).unwrap()
+        val live = macho_hosted_dead_strip_live(
+            inputs, defs, "_main", ["_extra_retained"], true, true).unwrap()
+        expect(live[0][0]).to_equal(true)
+        expect(live[0][1]).to_equal(true)
+        expect(live[0][2]).to_equal(true)
+        expect(live[0][3]).to_equal(false)
+
+    it "publishes native_link_tool_identity.receipt and keeps retained_symbols in internal_link_macho_native":
+        if (host_os() != "macos" and host_os() != "darwin") or host_arch() != "aarch64":
+            return
+        var w = macho_writer_aarch64()
+        w = macho_add_section(w, new_macho_text_section([0xc0, 0x03, 0x5f, 0xd6]))
+        w = macho_add_section(w, new_macho_text_section([0xc0, 0x03, 0x5f, 0xd6]))
+        w = macho_add_symbol(w, new_macho_func_symbol("main", 1, 0))
+        w = macho_add_symbol(w, new_macho_func_symbol("retained_hook", 2, 0))
+        val pid = getpid()
+        val obj_path = "/tmp/macho_internal_link_obj_{pid}.o"
+        val out_path = "/tmp/macho_internal_link_out_{pid}"
+        val cache_dir = "/tmp/macho_internal_link_cache_{pid}"
+        expect(file_write_bytes(obj_path, _i64_to_u8_bytes(write_macho64(w)))).to_equal(true)
+        val prev_cache = env_get_nullable("SIMPLE_NATIVE_BUILD_CACHE_DIR")
+        env_set("SIMPLE_NATIVE_BUILD_CACHE_DIR", cache_dir)
+        var cfg = NativeLinkConfig.default()
+        cfg.runtime_path = "none"
+        cfg.strip_output = true
+        cfg.retained_symbols = ["_retained_hook"]
+        cfg.extra_flags = ["-Wl,-dead_strip"]
+        val link_res = internal_link_macho_native("macos", "aarch64", cfg, [obj_path], out_path)
+        if prev_cache != nil:
+            env_set("SIMPLE_NATIVE_BUILD_CACHE_DIR", prev_cache.unwrap())
+        else:
+            env_remove_process("SIMPLE_NATIVE_BUILD_CACHE_DIR")
+        expect(link_res.is_ok()).to_equal(true)
+        val receipt_path = cache_dir + "/native_link_tool_identity.receipt"
+        expect(file_exists(receipt_path)).to_equal(true)
+        val receipt_txt = file_read(receipt_path)
+        expect(receipt_txt).to_contain("simple-darwin-link-tool-identity-v1")
+        expect(receipt_txt).to_contain("policy=darwin-dead-strip-v1")
+        val (nm_out, _nm_err, nm_code) = process_run("/usr/bin/nm", [out_path])
+        expect(nm_code).to_equal(0)
+        expect(nm_out).to_contain("_main")
+        expect(nm_out).to_contain("_retained_hook")
+        val (_cs_out, _cs_err, cs_code) = process_run("/usr/bin/codesign", ["--verify", "--strict", out_path])
+        expect(cs_code).to_equal(0)
+        file_delete(obj_path)
+        file_delete(out_path)
+        dir_remove_all(cache_dir)
