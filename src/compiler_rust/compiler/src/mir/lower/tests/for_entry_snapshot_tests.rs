@@ -201,3 +201,17 @@ fn tuple_index_reader_depends_on_the_lane_and_the_index() {
     assert_eq!(tuple_calls("1", false), (1, 0));
     assert_eq!(tuple_calls("k", false), (1, 0));
 }
+
+// ---- callees that only read the array --------------------------------------
+
+/// Handing the array to a function that only reads that parameter (directly
+/// or through another such function) is a read: no copy. One that writes it
+/// through an index is not.
+#[test]
+fn body_that_hands_its_array_to_a_reader_walks_it_in_place() {
+    let readers = "fn peek(b: [i64], i: i64) -> i64:\n    b[i]\n\nfn peek2(b: [i64]) -> i64:\n    peek(b, 0) + b.len()\n\nfn poke(b: [i64]) -> i64:\n    b.push(1)\n    0\n\n";
+    let with = |body: &str| format!("{readers}{}", loop_over("p", body));
+    assert_eq!(jit_copy_free(&with("        acc = acc + x + peek(p, 0)\n")), (0, 0));
+    assert_eq!(jit_copy_free(&with("        acc = acc + x + peek2(p)\n")), (0, 0));
+    assert_eq!(jit_copy_free(&with("        acc = acc + x + poke(p)\n")), (1, 1));
+}

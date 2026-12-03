@@ -2614,6 +2614,50 @@ impl Lowerer {
                 },
                 ty: TypeId::BOOL,
             });
+        } else {
+            // A tuple pattern matches a tuple of its own arity. Without the
+            // test a pattern longer than the tuple read past its end: the
+            // element came back nil and the arm was taken with nil bindings
+            // (`case (a, b, c)` on a 2-tuple printed "three"), and once the
+            // read is an error the program stopped where the interpreter
+            // takes the next arm. A subject whose declared type is a tuple of
+            // this arity needs no test. Otherwise ask the value: a runtime
+            // tuple by `rt_tuple_len`, an array that flowed into a tuple slot
+            // by `rt_array_len`.
+            // Bug: doc/08_tracking/bug/jit_tuple_pattern_no_arity_test_2026-12-03.md
+            let has_rest = patterns.iter().any(|p| matches!(p, Pattern::Rest));
+            let fixed = patterns.len() - usize::from(has_rest);
+            let declared_arity = match self.module.types.get(resolved_seq_ty) {
+                Some(HirType::Tuple(types)) => Some(types.len()),
+                Some(HirType::LabeledTuple(fields)) => Some(fields.len()),
+                _ => None,
+            };
+            let statically_fits = declared_arity.is_some_and(|n| if has_rest { n >= fixed } else { n == fixed });
+            if !statically_fits {
+                let op = if has_rest { BinOp::GtEq } else { BinOp::Eq };
+                let len_test = |name: &str| HirExpr {
+                    kind: HirExprKind::Binary {
+                        op,
+                        left: Box::new(HirExpr {
+                            kind: HirExprKind::BuiltinCall {
+                                name: name.to_string(),
+                                args: vec![slot.clone()],
+                            },
+                            ty: TypeId::I64,
+                        }),
+                        right: Box::new(Self::seq_i64_const(fixed as i64)),
+                    },
+                    ty: TypeId::BOOL,
+                };
+                combined = Some(HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: BinOp::Or,
+                        left: Box::new(len_test("rt_tuple_len")),
+                        right: Box::new(len_test("rt_array_len")),
+                    },
+                    ty: TypeId::BOOL,
+                });
+            }
         }
 
         for ((elem_expr, sub), elem_ty) in slots.iter().zip(slot_types) {

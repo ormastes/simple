@@ -445,3 +445,48 @@ fn tuple_get_past_the_end_stays_nil_on_both_engines() {
         "none\n2\n",
     );
 }
+
+/// A tuple pattern matches a tuple of its own arity. A pattern longer than
+/// the tuple read past its end: nil on the old JIT (so `(x, y, 0)` fell
+/// through by luck and `(a, b, c)` was taken with nil bindings), an error
+/// once the read is checked. Both engines take the arm of the right arity.
+/// Bug: doc/08_tracking/bug/jit_tuple_pattern_no_arity_test_2026-12-03.md
+#[test]
+fn tuple_pattern_longer_than_a_typed_tuple_falls_through() {
+    assert_success_parity(
+        "tuple_pattern_typed.spl",
+        "fn main():\n    val t = (1, 2)\n    match t:\n        case (x, y, 0): print \"triple\"\n        case (x, y): print \"pair\"\n",
+        "pair\n",
+    );
+}
+
+#[test]
+fn tuple_pattern_longer_than_an_untyped_tuple_falls_through() {
+    assert_success_parity(
+        "tuple_pattern_untyped.spl",
+        "fn anyt(n: i64):\n    if n > 0:\n        return (1, 2, 3)\n    (1, 2)\nfn main():\n    val t = anyt(0)\n    match t:\n        case (a, b, c): print \"three\"\n        case (a, b): print \"two\"\n        case _: print \"other\"\n    val u = anyt(1)\n    match u:\n        case (a, b): print \"two\"\n        case (a, b, c): print a + b + c\n        case _: print \"other\"\n",
+        "two\n6\n",
+    );
+}
+
+/// Tuple patterns of the right arity are unchanged: a literal element, a
+/// destructuring `val`, a `for` over pairs and over a dict.
+#[test]
+fn tuple_patterns_of_the_right_arity_are_unchanged() {
+    assert_success_parity(
+        "tuple_pattern_ok.spl",
+        "fn pair(n: i64) -> (i64, i64):\n    (n, n + 1)\nfn main():\n    val t = pair(1)\n    match t:\n        case (1, b): print b\n        case _: print \"other\"\n    val (x, y) = pair(5)\n    print x + y\n    for (i, v) in [(1, 2), (3, 4)]:\n        print i + v\n    val d = {\"a\": 1, \"b\": 2}\n    for (k, v) in d:\n        print k\n",
+        "2\n11\n3\n7\na\nb\n",
+    );
+}
+
+/// A body that hands its array to a function that only reads it, and leaves
+/// by `break`, walks the array in place and still sees every element.
+#[test]
+fn for_loop_whose_body_hands_its_array_to_a_reader_is_unchanged() {
+    assert_success_parity(
+        "for_reader_callee.spl",
+        "fn peek(xs: [i64], i: i64) -> i64:\n    xs[i]\nfn main():\n    val xs = [5, 6, 7, 8]\n    var s = 0\n    for x in xs:\n        s = s + x + peek(xs, 0)\n        if x == 7:\n            break\n    print s\n",
+        "33\n",
+    );
+}

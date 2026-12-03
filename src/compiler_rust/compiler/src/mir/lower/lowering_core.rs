@@ -292,6 +292,9 @@ pub(super) struct ExampleScope {
     pub(super) exit: crate::mir::BlockId,
     /// `lambda_frames.len()` when the example began; the innermost scope wins.
     pub(super) lambda_depth: usize,
+    /// `for_entry_snapshots.len()` when the example began: a `return` in the
+    /// body releases the snapshots of the loops opened since.
+    pub(super) snapshot_base: usize,
 }
 
 /// Lowers HIR to MIR with explicit state tracking
@@ -3064,6 +3067,12 @@ impl<'a> MirLowerer<'a> {
         } else {
             Default::default()
         };
+        // Which of those borrowed array parameters are only read: a `for`
+        // loop that hands its array to such a callee walks it in place.
+        if self.block_array_release {
+            let read_only = super::array_move::compute_read_only_params(&hir.functions, &self.borrow_summary);
+            self.borrow_summary.set_read_only_params(read_only);
+        }
         // Todo 611: class factories that return a fresh, unaliased instance
         // (same lane and advice gate as the summary above). Classes only:
         // a value struct `copies_as_value_struct` belongs to the

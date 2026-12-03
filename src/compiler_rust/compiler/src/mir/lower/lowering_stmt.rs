@@ -1619,25 +1619,8 @@ impl<'a> MirLowerer<'a> {
 
                 // A `return` out of a `for` body leaves the loop without
                 // passing its exit block: release the entry snapshots of the
-                // loops this frame is inside (not an enclosing function's,
-                // when this is a lambda body).
-                let frame = self.lambda_frames.len();
-                let snapshots: Vec<VReg> = self
-                    .for_entry_snapshots
-                    .iter()
-                    .filter(|(_, depth)| *depth == frame)
-                    .map(|(snapshot, _)| *snapshot)
-                    .collect();
-                for snapshot in snapshots.into_iter().rev() {
-                    self.with_func(|func, current_block| {
-                        let block = func.block_mut(current_block).unwrap();
-                        block.instructions.push(MirInst::Call {
-                            dest: None,
-                            target: CallTarget::from_name("rt_array_free"),
-                            args: vec![snapshot],
-                        });
-                    })?;
-                }
+                // loops this function is inside.
+                self.emit_for_snapshot_releases(0)?;
 
                 // Emit drop instructions for all locals before returning
                 // This ensures proper cleanup in LIFO order (Rust-level memory safety)
@@ -2473,11 +2456,13 @@ impl<'a> MirLowerer<'a> {
                 // out of bounds` once reads were checked) or saw the new
                 // elements. On the JIT lane, walk a private shallow copy when
                 // the body may change the iterated array through its name
-                // (`stmts_may_change_place`); a body that only reads it or
-                // never names it keeps the in-place walk and pays nothing.
+                // (`stmts_may_change_place`); a body that only reads it, hands
+                // it to a function that only reads it, or never names it keeps
+                // the in-place walk and pays nothing.
                 // `rt_array_copy` keeps the element layout the typed readers
                 // below expect. The copy is released where the loop exits
-                // and on a `return` out of the body (`for_entry_snapshots`).
+                // and on a `return` out of the body, from a function, a lambda
+                // or an inlined example (`emit_for_snapshot_releases`).
                 // Text and dict iterables are fresh arrays already. AOT lanes
                 // keep the in-place walk: they have no release for the copy.
                 // Bug: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 2)
@@ -2487,10 +2472,13 @@ impl<'a> MirLowerer<'a> {
                             .type_registry
                             .and_then(|registry| registry.get(iterable.ty))
                             .is_some_and(|ty| matches!(ty, HirType::Array { .. })));
-                let entry_snapshot = if self.block_array_release
-                    && iterable_is_array_place
-                    && super::array_move::stmts_may_change_place(body, iterable)
-                {
+                let body_may_change_iterable = self.block_array_release && iterable_is_array_place && {
+                    let summary = &self.borrow_summary;
+                    super::array_move::stmts_may_change_place(body, iterable, &|callee, pos, nargs| {
+                        summary.reads_param_only(callee, pos, nargs)
+                    })
+                };
+                let entry_snapshot = if body_may_change_iterable {
                     Some(self.with_func(|func, current_block| {
                         let dest = func.new_vreg();
                         let block = func.block_mut(current_block).unwrap();
@@ -3255,6 +3243,9 @@ impl<'a> MirLowerer<'a> {
             })?),
             None => None,
         };
+        // Entry snapshots of the `for` loops inside this lambda body (the
+        // return value is computed).
+        self.emit_for_snapshot_releases(0)?;
         // The lambda's own defers; its locals are outside the S2 array-release
         // analysis (`array_move.rs` disqualifies lambda bodies) and its
         // return-edge drops would only be scalar no-ops, so neither is emitted.
@@ -3264,6 +3255,33 @@ impl<'a> MirLowerer<'a> {
             block.terminator = Terminator::Return(ret_reg);
         })?;
         self.start_unreachable_block()
+    }
+
+    /// A `return` is about to leave the current frame (the function, a
+    /// lambda body, or an inlined example) from inside `for` loops that walk
+    /// an entry snapshot: release those copies, innermost first. Only the
+    /// snapshots of this lambda depth from stack position `from` on belong to
+    /// the frame being left; the loop exits release the rest.
+    fn emit_for_snapshot_releases(&mut self, from: usize) -> MirLowerResult<()> {
+        let depth = self.lambda_frames.len();
+        let snapshots: Vec<VReg> = self
+            .for_entry_snapshots
+            .iter()
+            .skip(from)
+            .filter(|(_, d)| *d == depth)
+            .map(|(snapshot, _)| *snapshot)
+            .collect();
+        for snapshot in snapshots.into_iter().rev() {
+            self.with_func(|func, current_block| {
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::Call {
+                    dest: None,
+                    target: CallTarget::from_name("rt_array_free"),
+                    args: vec![snapshot],
+                });
+            })?;
+        }
+        Ok(())
     }
 
     /// A `return` inside an inlined BDD example body leaves the EXAMPLE: the
@@ -3283,6 +3301,8 @@ impl<'a> MirLowerer<'a> {
         if let Some(v) = value {
             self.lower_expr(v)?;
         }
+        // Entry snapshots of the `for` loops opened inside this example.
+        self.emit_for_snapshot_releases(scope.snapshot_base)?;
         self.with_func(|func, current_block| {
             let block = func.block_mut(current_block).unwrap();
             block.terminator = Terminator::Jump(scope.exit);
@@ -3313,6 +3333,7 @@ impl<'a> MirLowerer<'a> {
         self.example_scopes.push(super::lowering_core::ExampleScope {
             exit,
             lambda_depth: self.lambda_frames.len(),
+            snapshot_base: self.for_entry_snapshots.len(),
         });
         Ok(())
     }
