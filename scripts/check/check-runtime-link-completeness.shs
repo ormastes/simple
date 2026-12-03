@@ -264,6 +264,28 @@ hosted_win32"
             -o "$WORK_DIR/file-replace.exe" || die "Windows file replace fixture failed to compile"
         TMP="$fixture_tmp" TEMP="$fixture_tmp" "$WORK_DIR/file-replace.exe" ||
             die "Windows file replace fixture failed"
+        "$CC" -std=gnu11 -Isrc/runtime src/runtime/test/rt_file_atomic_write_failure_selfcheck.c \
+            "$WORK_DIR"/obj/*.o -Wl,--gc-sections -lws2_32 -lbcrypt -lpsapi -lmswsock -lwinhttp \
+            -o "$WORK_DIR/atomic-write-failure.exe" || die "Windows atomic write failure fixture failed to link"
+        atomic_fixture=$(mktemp -d "$WORK_DIR/atomic-write-failure.XXXXXX") ||
+            die "Windows atomic write fixture scratch creation failed"
+        atomic_fixture_native=$(host_path_native "$(host_readlink_f "$atomic_fixture")" w) ||
+            die "Windows atomic write fixture scratch path failed"
+        mkdir "$atomic_fixture/trace" "$atomic_fixture/quiet" ||
+            die "Windows atomic write fixture scratch creation failed"
+        SIMPLE_FILE_ATOMIC_WRITE_TRACE=1 "$WORK_DIR/atomic-write-failure.exe" "$atomic_fixture_native/trace" \
+            >"$atomic_fixture/trace.stdout" 2>"$atomic_fixture/trace.stderr" ||
+            die "Windows atomic write failure fixture failed"
+        grep -q '^\[atomic-write\] stage=rename domain=win32 code=[1-9][0-9]*' "$atomic_fixture/trace.stderr" &&
+            grep -Eq '^\[atomic-write\] stage=(parent-create domain=provider code=0|temp-open domain=crt code=[1-9][0-9]*)' "$atomic_fixture/trace.stderr" &&
+            [ "$(grep -c '^\[atomic-write\]' "$atomic_fixture/trace.stderr")" = 2 ] ||
+            die "Windows atomic write failure trace missing or duplicated"
+        SIMPLE_FILE_ATOMIC_WRITE_TRACE=0 "$WORK_DIR/atomic-write-failure.exe" "$atomic_fixture_native/quiet" \
+            >"$atomic_fixture/quiet.stdout" 2>"$atomic_fixture/quiet.stderr" ||
+            die "Windows quiet atomic write failure fixture failed"
+        if grep -q '^\[atomic-write\]' "$atomic_fixture/quiet.stderr"; then
+            die "Windows atomic write emitted trace without opt-in"
+        fi
     fi
     if [ "$WINDOWS_PROCESS_FIXTURES" = 1 ]; then
         "$CC" -std=gnu11 -Isrc/runtime src/runtime/test/rt_process_async_stdio_windows_selfcheck.c \

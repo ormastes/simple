@@ -33,6 +33,7 @@
 
 #if defined(_WIN32)
 
+#include <errno.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -143,6 +144,7 @@ static inline int rt_win_rename_posix_replace(const wchar_t* wide_old, const wch
     size_t total = sizeof(RtWinFileRenameInfoEx) + name_bytes;
     RtWinFileRenameInfoEx* info = (RtWinFileRenameInfoEx*)calloc(1, total);
     int ok = 0;
+    DWORD failure = ERROR_NOT_ENOUGH_MEMORY;
     if (info) {
         info->Flags = RT_WIN_FILE_RENAME_FLAG_REPLACE_IF_EXISTS |
             RT_WIN_FILE_RENAME_FLAG_POSIX_SEMANTICS;
@@ -152,9 +154,11 @@ static inline int rt_win_rename_posix_replace(const wchar_t* wide_old, const wch
         ok = SetFileInformationByHandle(source,
             (FILE_INFO_BY_HANDLE_CLASS)RT_WIN_FILE_RENAME_INFO_EX_CLASS,
             info, (DWORD)total) != 0;
+        if (!ok) failure = GetLastError();
         free(info);
     }
     CloseHandle(source);
+    if (!ok) SetLastError(failure);
     return ok;
 }
 
@@ -169,7 +173,21 @@ static inline int rt_win_rename_posix_replace(const wchar_t* wide_old, const wch
  * both before the call. Falls back to plain CRT rename() only when a path
  * cannot be widened (never silently for the "destination exists" case, which
  * is the entire reason this helper exists). Returns nonzero on success. */
-static inline int rt_win_long_path_rename(const char* old_path, const char* new_path) {
+typedef enum RtWinRenameErrorDomain {
+    RT_WIN_RENAME_ERROR_NONE = 0,
+    RT_WIN_RENAME_ERROR_CRT,
+    RT_WIN_RENAME_ERROR_WIN32
+} RtWinRenameErrorDomain;
+
+typedef struct RtWinRenameError {
+    RtWinRenameErrorDomain domain;
+    unsigned long code;
+} RtWinRenameError;
+
+/* Capture the failing operation before free/CloseHandle can overwrite it.
+ * Ordinary callers retain the existing bool-only wrapper. */
+static inline int rt_win_long_path_rename_with_error(const char* old_path,
+        const char* new_path, RtWinRenameError* failure) {
     wchar_t* wide_old = rt_win_long_path_widen(old_path);
     wchar_t* wide_new = wide_old ? rt_win_long_path_widen(new_path) : NULL;
     if (wide_old && wide_new) {
@@ -177,14 +195,31 @@ static inline int rt_win_long_path_rename(const char* old_path, const char* new_
         DWORD flags = (attrs != INVALID_FILE_ATTRIBUTES &&
                        (attrs & FILE_ATTRIBUTE_DIRECTORY)) ? 0 : MOVEFILE_REPLACE_EXISTING;
         BOOL ok = MoveFileExW(wide_old, wide_new, flags);
-        if (!ok && flags != 0 && GetLastError() == ERROR_ACCESS_DENIED) {
-            ok = rt_win_rename_posix_replace(wide_old, wide_new);
+        if (!ok) {
+            DWORD code = GetLastError();
+            if (flags != 0 && code == ERROR_ACCESS_DENIED) {
+                ok = rt_win_rename_posix_replace(wide_old, wide_new);
+                if (!ok) code = GetLastError();
+            }
+            if (!ok && failure) {
+                failure->domain = RT_WIN_RENAME_ERROR_WIN32;
+                failure->code = code;
+            }
         }
         free(wide_old); free(wide_new);
         return ok != 0;
     }
     free(wide_old); free(wide_new);
-    return rename(old_path, new_path) == 0;
+    int ok = rename(old_path, new_path) == 0;
+    if (!ok && failure) {
+        failure->domain = RT_WIN_RENAME_ERROR_CRT;
+        failure->code = (unsigned long)errno;
+    }
+    return ok;
+}
+
+static inline int rt_win_long_path_rename(const char* old_path, const char* new_path) {
+    return rt_win_long_path_rename_with_error(old_path, new_path, NULL);
 }
 
 /* Read-only fopen replacement that opens with FILE_SHARE_DELETE.
