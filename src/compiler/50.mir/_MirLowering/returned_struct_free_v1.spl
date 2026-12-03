@@ -497,6 +497,14 @@ fn rsf_name_eligible_v1(name: text) -> bool:
         return false
     true
 
+fn rsf_operand_local_id_v1(op: MirOperand) -> i64:
+    """Local id of a Copy/Move operand, -1 for a constant."""
+    match op.kind:
+        case MirOperandKind.Copy(local): local.id
+        case MirOperandKind.Move(local): local.id
+        case _: -1
+
+
 impl MirLowering:
     fn rsf_layout_is_generic_v1(layout_key: text, bare_name: text) -> bool:
         """True when struct layout metadata records type parameters for this layout."""
@@ -813,6 +821,7 @@ impl MirLowering:
         self.fresh_wrapped_returns = {}
         self.fresh_wrapped_enum = {}
         self.fresh_wrapped_inner = {}
+        self.entry_copy_params = {}
         # The literal-object release (todo 611) stands down for the same
         # late-use producers as the returned-struct pass below.
         self.literal_object_release_blocked = self.verification_capture_enabled or module.aop_advices.len() > 0 or aop_advices_requested() > 0 or module.mock_decls.len() > 0
@@ -859,6 +868,236 @@ impl MirLowering:
         self.compute_fresh_inner_fields_v1(module)
         self.compute_fresh_wrapped_returns_v1(module)
         self.compute_fresh_wrapped_inner_v1(module)
+        self.compute_entry_copy_params_v1(module)
+
+    fn rsf_direct_callee_link_v1(callee: HirExpr) -> text:
+        """Link name of a direct call to a function symbol (no `fresh_*` map restriction); "" otherwise."""
+        var sym = SymbolId(id: -1)
+        var sym_name = ""
+        match callee.kind:
+            case HirExprKind.Var(symbol):
+                sym = symbol
+            case HirExprKind.NamedVar(symbol, name):
+                sym = symbol
+                sym_name = name
+            case _:
+                return ""
+        if sym.id < 0:
+            return ""
+        val info_opt: HirSymbol? = self.symbols.get_symbol_raw(sym.id)
+        if val info = info_opt:
+            val sym_info: HirSymbol = info
+            if sym_info.kind != SymbolKind.Function:
+                return ""
+        else:
+            return ""
+        val source_name = if sym_name != "": sym_name else: self.bootstrap_resolved_call_name(sym)
+        self.provider_callable_symbol_name(sym, source_name)
+
+    fn rsf_body_has_calls_v1(body: HirBlock) -> bool:
+        """Any Call / MethodCall in `body`: user code may run."""
+        var work: [HirNode] = hir_children_of_block(body)
+        var index = 0
+        while index < work.len():
+            val node: HirNode = work[index]
+            index = index + 1
+            match node:
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.Call(_, _, _) | HirExprKind.MethodCall(_, _, _, _):
+                            return true
+                        case _: ()
+                case _: ()
+            for child in hir_children_of(node):
+                work = work.push(child)
+        false
+
+    fn rsf_param_mentions_private_v1(fn_def: HirFunction, param_idx: i64, layout: text, kept: Dict<text, [text]>) -> bool:
+        """Every mention of the parameter is a field chain root, a result leaf, or a bare argument at a
+        position where the (direct) callee keeps its own entry copy (twin of seed `param_mentions_private`)."""
+        val sid = fn_def.params[param_idx].symbol.id
+        var exempt: i64 = 0
+        for leaf in rsf_collect_return_leaves_v1(fn_def.body) ?? []:
+            match leaf.kind:
+                case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                    if symbol.id == sid:
+                        exempt = exempt + 1
+                case _: ()
+        var work: [HirNode] = hir_children_of_block(fn_def.body)
+        var index = 0
+        while index < work.len():
+            val node: HirNode = work[index]
+            index = index + 1
+            match node:
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.Call(callee, call_args, _):
+                            val callee_link = self.rsf_direct_callee_link_v1(callee)
+                            if callee_link != "" and kept.has(callee_link) and kept[callee_link].len() == call_args.len():
+                                val callee_layouts = kept[callee_link]
+                                var pos = 0
+                                while pos < call_args.len():
+                                    val call_arg = call_args[pos]
+                                    if not call_arg.has_name and callee_layouts[pos] == layout:
+                                        match call_arg.value.kind:
+                                            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                                                if symbol.id == sid:
+                                                    exempt = exempt + 1
+                                            case _: ()
+                                    pos = pos + 1
+                        case _: ()
+                case _: ()
+            for child in hir_children_of(node):
+                work = work.push(child)
+        rsf_escape_scan_v1(fn_def.body, sid, -1) == exempt
+
+    me compute_entry_copy_params_v1(module: HirModule):
+        """By-value struct parameters whose incoming block the callee never keeps (twin of seed
+        `compute_entry_copy_params`): link name -> per-position layout key, "" where not admitted.
+        Admitted only when EVERY co-compiled definition is a plain function that keeps its site-J
+        entry copy and mentions the parameter only as a field chain, a result leaf, or a bare argument
+        to another copying parameter. Stricter than the seed in one place: a read-only leaf shape (only
+        field reads, no user code) is never admitted, because the seed elides that copy for typed
+        scalar fields and this HIR cannot always tell."""
+        self.entry_copy_params = {}
+        if self.fresh_struct_returns.len() == 0:
+            return
+        val fn_values: [HirFunction] = module.functions.values()
+        var defs_by_link: Dict<text, [HirFunction]> = {}
+        var link_order: [text] = []
+        var bare_owner: Dict<text, text> = {}
+        var bad_links: Dict<text, bool> = {}
+        var fi = 0
+        while fi < fn_values.len():
+            val fn_opt: HirFunction? = fn_values[fi]
+            fi = fi + 1
+            if val fn_def = fn_opt:
+                val link_name = self.provider_callable_symbol_name(fn_def.symbol, fn_def.name)
+                if bare_owner.has(fn_def.name) and bare_owner[fn_def.name] != link_name:
+                    bad_links[link_name] = true
+                    bad_links[bare_owner[fn_def.name]] = true
+                bare_owner[fn_def.name] = link_name
+                if not rsf_name_eligible_v1(fn_def.name) or self.global_symbol_ids.contains(fn_def.symbol.id):
+                    bad_links[link_name] = true
+                    continue
+                if not defs_by_link.has(link_name):
+                    link_order.push(link_name)
+                    defs_by_link[link_name] = []
+                var defs_here = defs_by_link[link_name]
+                defs_here.push(fn_def)
+                defs_by_link[link_name] = defs_here
+        # Phase 1: parameters that keep their entry copy in every definition.
+        var kept: Dict<text, [text]> = {}
+        for link_name in link_order:
+            if bad_links.has(link_name):
+                continue
+            val defs = defs_by_link[link_name]
+            val nparams = defs[0].params.len()
+            var defs_ok = true
+            for d in defs:
+                if d.params.len() != nparams or not self.rsf_def_shape_eligible_v1(d):
+                    defs_ok = false
+            if not defs_ok:
+                continue
+            var layouts: [text] = []
+            var any_kept = false
+            var pi = 0
+            while pi < nparams:
+                val layout = self.rsf_value_struct_layout_key_v1(defs[0].params[pi].type_)
+                var admitted = layout != ""
+                if admitted:
+                    for d in defs:
+                        if self.rsf_value_struct_layout_key_v1(d.params[pi].type_) != layout or not self.rsf_param_keeps_entry_copy_v1(d, pi, layout):
+                            admitted = false
+                        elif rsf_escape_scan_v1(d.body, d.params[pi].symbol.id, -1) == 0 and not self.rsf_body_has_calls_v1(d.body):
+                            admitted = false
+                layouts.push(if admitted: layout else: "")
+                if admitted:
+                    any_kept = true
+                pi = pi + 1
+            if any_kept:
+                kept[link_name] = layouts
+        # Phase 2: drop a parameter some definition mentions in any other way.
+        for link_name in link_order:
+            if not kept.has(link_name):
+                continue
+            val defs = defs_by_link[link_name]
+            val layouts = kept[link_name]
+            var final_layouts: [text] = []
+            var any_final = false
+            var pi = 0
+            while pi < layouts.len():
+                var keep_it = layouts[pi] != ""
+                if keep_it:
+                    for d in defs:
+                        if not self.rsf_param_mentions_private_v1(d, pi, layouts[pi], kept):
+                            keep_it = false
+                final_layouts.push(if keep_it: layouts[pi] else: "")
+                if keep_it:
+                    any_final = true
+                pi = pi + 1
+            if any_final:
+                self.entry_copy_params[link_name] = final_layouts
+
+    me release_struct_arg_temps_v1(resolved_name: text, args: [HirCallArg], positions: [i64], regs: [i64], producers: [text], result: LocalId):
+        """The direct call `resolved_name(args)` lowered to `result`. Free each fresh struct temporary
+        (`f(g(x))`) it consumed: the callee copied the argument on entry and never kept the incoming
+        block (`entry_copy_params`), and the unnamed temporary has no other holder. Freed only when the
+        plain call arm emitted `Call <callee>` into exactly `result` with the temporary's own register
+        at the planned position and nowhere else. Inner blocks freed with it are `fresh_inner_fields` of
+        the producer intersected with the fields the entry copy duplicated."""
+        if positions.len() == 0 or not self.arg_temp_enabled or resolved_name == "" or result.id < 0:
+            return
+        if not self.entry_copy_params.has(resolved_name):
+            return
+        if self.last_plain_struct_call_name != resolved_name or self.last_plain_struct_call_local != result.id:
+            return
+        val flags = self.entry_copy_params[resolved_name]
+        if flags.len() != args.len():
+            return
+        val insts = self.builder.instructions
+        var operands: [MirOperand] = []
+        var found = false
+        var k = insts.len() - 1
+        var scanned = 0
+        while k >= 0 and scanned < 96 and not found:
+            match insts[k].kind:
+                case MirInstKind.Call(dest, callee, call_args):
+                    if dest.? and (dest ?? LocalId(id: -1)).id == result.id:
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(callee_name), _):
+                                if callee_name == resolved_name:
+                                    operands = call_args
+                                    found = true
+                            case _: ()
+                case _: ()
+            k = k - 1
+            scanned = scanned + 1
+        if not found or operands.len() != args.len():
+            return
+        var ti = 0
+        while ti < positions.len():
+            val pos = positions[ti]
+            val reg = regs[ti]
+            val producer = producers[ti]
+            ti = ti + 1
+            if pos < 0 or pos >= operands.len() or rsf_operand_local_id_v1(operands[pos]) != reg:
+                continue
+            var uses = 0
+            for operand in operands:
+                if rsf_operand_local_id_v1(operand) == reg:
+                    uses = uses + 1
+            if uses != 1:
+                continue
+            val layout = self.fresh_struct_returns.get(producer) ?? ""
+            if layout == "" or flags[pos] != layout:
+                continue
+            val copied = self.rsf_entry_copy_inner_indices_v1(layout)
+            var inner: [i64] = []
+            for field_index in self.fresh_inner_fields.get(producer) ?? []:
+                if copied.contains(field_index):
+                    inner.push(field_index)
+            self.emit_guarded_struct_free_with_inner_v1(LocalId(id: reg), inner)
 
     fn rsf_expr_fresh_call_link_v1(expr: HirExpr) -> text:
         """Resolved link name if `expr` is a direct Call targeting `fresh_struct_returns`."""
@@ -1346,6 +1585,7 @@ impl MirLowering:
         self.returned_struct_release_frames = []
         self.literal_object_release_syms = {}
         self.last_literal_object_local = -1
+        self.arg_temp_enabled = self.free_returned_structs and self.entry_copy_params.len() > 0 and not fn_.has_suspension and not fn_.is_async and not self.rsf_has_transient_scope_control_v1(fn_.body)
         val scan_returns = self.free_returned_structs and (self.fresh_struct_returns.len() > 0 or self.fresh_wrapped_returns.len() > 0)
         val scan_literals = self.free_literal_object_locals and not self.literal_object_release_blocked
         if not scan_returns and not scan_literals:

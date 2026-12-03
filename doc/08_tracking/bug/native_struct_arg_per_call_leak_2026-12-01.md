@@ -857,3 +857,32 @@ drop_ok (3,3)->(3,5) (make_ok, make_some literal inner; make_ok_local stays 1),
 drop_relay (1,1)->(1,2), read_ok/read_ok_cast/read_some (2,2)->(2,4) (two exits,
 outer+inner each), read_in_loop (1,1)->(1,2). Negatives stay outer-only (1,1):
 drop_ok_local, drop_relay_leak, drop_param_inner, read_inner_escapes. MIR level only.
+
+## Arg temp free twin (2026-12-03, pure-Simple)
+
+Pure-Simple twin of seed PR #13941 (`f(g(x))`: free the fresh struct temporary after
+the call when the callee copies the parameter on entry and never keeps it). Only #13941
+is mirrored; the in-place literal / callee exit free / heap-Err work of #13963 is not.
+
+- `compute_entry_copy_params_v1` (`returned_struct_free_v1.spl`): link name -> per-position
+  layout key. Every co-compiled definition must pass `rsf_def_shape_eligible_v1`, agree on
+  the parameter layout, keep its site-J entry copy (`rsf_param_keeps_entry_copy_v1`), and
+  mention the parameter only as a field chain, a result leaf, or a bare argument to another
+  copying parameter (`rsf_param_mentions_private_v1`, via `rsf_escape_scan_v1`).
+- Stricter than the seed in one place: a read-only leaf shape (field reads only, no call or
+  method call) is never admitted. The seed elides that copy when the field types are scalar;
+  this HIR often carries no field types, so the twin cannot always tell (the `leaf` fixture
+  still copies here) and refuses to guess.
+- Call arm (`switch_operators_calls.spl`): each argument that is a plain fresh-struct call is
+  recorded (HIR position, register, producer); after the call, `release_struct_arg_temps_v1`
+  frees it only when `Call <callee>` was emitted into exactly the call result with that
+  register at that position and nowhere else, then `emit_guarded_struct_free_with_inner_v1`
+  with `fresh_inner_fields(producer)` intersected with `rsf_entry_copy_inner_indices_v1`.
+  The seed's poison-on-double-lowering rule has no twin: the twin keeps no per-expression
+  register map, it records at the one lowering of the argument and re-verifies against the
+  emitted `Call` (a second lowering yields a different register and fails the check).
+- Per function gate `arg_temp_enabled` (saved/restored around inlined lambdas): no suspension,
+  not async, no transient-scope control. Named-argument calls free nothing.
+- Spec: `test/01_unit/compiler/50.mir/returned_struct_arg_temp_free_spec.spl` (15 examples:
+  7 positive, 8 negative, same fixture as the seed's `returned_struct_arg_temp_free.rs`).
+  MIR level only; no Stage 2 build.

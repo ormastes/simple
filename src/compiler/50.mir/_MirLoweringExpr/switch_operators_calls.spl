@@ -11167,6 +11167,11 @@ impl MirLowering:
         # alone read f64 == f64 afterwards).
         var int_literal_coerced_arg_indices: [i64] = []
         var mut_ref_writebacks: [MirMutRefArgWriteback] = []
+        # Fresh struct call-argument temporaries (`f(g(x))`), freed after the call by
+        # release_struct_arg_temps_v1: HIR position, register and producer link of each.
+        var arg_temp_positions: [i64] = []
+        var arg_temp_regs: [i64] = []
+        var arg_temp_producers: [text] = []
         for arg in args:
             val current_arg_index = if named_slots.len() > 0: named_slots[direct_arg_index] else: direct_arg_index
             direct_arg_index = direct_arg_index + 1
@@ -11244,6 +11249,12 @@ impl MirLowering:
                 # Before option_scalar_payload_of below erases the evidence.
                 if val optional_refusal = self.call_arg_optional_into_non_optional_message(direct_name, current_arg_index, mir_hir_type_at_v1(call_param_types, current_arg_index), arg_value, arg_local):
                     self.error_fatal(optional_refusal, Some(arg_value.span))
+            if is_direct and not has_named_arguments and named_slots.len() == 0 and self.arg_temp_enabled:
+                val arg_temp_producer = self.rsf_expr_fresh_call_link_v1(arg_value)
+                if arg_temp_producer != "" and self.is_plain_fresh_struct_call_v1(arg_value, arg_local):
+                    arg_temp_positions.push(direct_arg_index - 1)
+                    arg_temp_regs.push(arg_local.id)
+                    arg_temp_producers.push(arg_temp_producer)
             arg_source_locals[arg_operands.len()] = arg_local.id
             var boundary_transfer_mode = MirTransferMode.Copy
             var boundary_transfer_payload = MirTransferPayload.InlineCopy
@@ -11598,6 +11609,7 @@ impl MirLowering:
             if not self.verification_capture_enabled:
                 self.last_plain_struct_call_name = resolved_name
                 self.last_plain_struct_call_local = final_call_result.id
+            self.release_struct_arg_temps_v1(resolved_name, args, arg_temp_positions, arg_temp_regs, arg_temp_producers, final_call_result)
             return final_call_result
 
         # Field-method fallback can supply the projected callable so its

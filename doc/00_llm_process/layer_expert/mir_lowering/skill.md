@@ -1221,3 +1221,15 @@ moves this proof with it. Tests:
 - Measured: 8,000,000 instances cost 576 MB with the release off and nothing
   with it on. Not ported: seed Fix 2 to Fix 6 and the array release S1 to S3.
   See `doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md`.
+
+## Fresh struct call-argument temporaries, pure-Simple twin (2026-12-03)
+
+Twin of seed #13941. `compute_entry_copy_params_v1` (`returned_struct_free_v1.spl`) admits a
+by-value struct parameter only when every definition keeps its site-J entry copy and mentions
+it as a field chain, a result leaf, or a bare argument to another copying parameter; a
+read-only leaf shape is refused (this HIR often lacks field types, so elision cannot be ruled
+out). The direct call arm records each plain fresh-call argument (position, register,
+producer) and `release_struct_arg_temps_v1` frees it after the call only if the emitted `Call`
+carries that register at that position exactly once. Spec:
+`test/01_unit/compiler/50.mir/returned_struct_arg_temp_free_spec.spl`. Bug doc: "Arg temp free
+twin" in `doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`.
