@@ -74,16 +74,29 @@ OCI containers and has no item 7 content, so it is not updated here.
 - TODO 341 is still `open`.
 - `test/03_system/seven_items_pending/item07_containers_spec.spl` holds eight
   `fail("NOT_IMPLEMENTED")` bodies, S7-I07-AC01 through AC08.
-- There is no typed planner-to-MIR lowering beyond literal membership, no
-  aggregate-key `Ord` dispatch, and no adaptive-container resource benchmark.
-  `--explain-collection-plan` still reports an `unconnected` MIR boundary.
+- `--explain-collection-plan` still emits `guard.typed_mir=unconnected`
+  (`src/app/optimize/collection_plan_cli.spl:183`). This was re-checked on
+  2026-12-03.
+- Not re-audited on 2026-12-03 (source: the 2026-10-25 reconciliation and the
+  sys_test plan): there is no typed planner-to-MIR lowering beyond literal
+  membership, no aggregate-key `Ord` dispatch, and no adaptive-container
+  resource benchmark.
 - No admitted pure-Simple CLI exists on this host. `bin/simple` is the Rust
   seed (`--version` prints the seed warning), and there is no `bin/release/`.
   The self-hosted P4 rebuild belongs to another lane.
-- Source changes since 2026-10-25 touch these paths:
-  `c413a8b7b5d` (an unknown feedback site no longer matches the first profile),
-  `35baf4317e8` (AdaptiveTextMap presence), and nil-reader cleanups. None of
-  them is a gate item.
+- Notable source changes since 2026-10-25 on the collection paths:
+  - `25483f637d4` (W6 unified explain: `data_policy_explain`, `.sprof`
+    ingestion, collection-site counter specs);
+  - `3b704e2dc16` (C6 SortedArrayMap);
+  - `263fe5e1122` (`.sprof` tag 260);
+  - `c413a8b7b5d` (an unknown feedback site no longer matches the first
+    profile);
+  - `35baf4317e8` (AdaptiveTextMap presence);
+  - nil-reader cleanups.
+
+  None of these closes a gate item. Typed MIR is still `unconnected`.
+- Running `item07_containers_spec.spl --tag in-development` on the seed gives
+  8/8 FAIL, each with `NOT_IMPLEMENTED S7-I07-ACnn`.
 
 Because the shared gate is not met, no platform row can close.
 
@@ -101,7 +114,8 @@ These runs are diagnostic only. They do not count toward the row. Run details:
 - Each run was a separate `systemd-run --user --scope -p MemoryMax=8G -p
   MemorySwapMax=0 timeout 1800 <seed> test --no-session-daemon <spec>`. Runs
   were serial, and each started only when available memory was at least 30G.
-- Max RSS is the `/usr/bin/time -v` figure for the test-runner process tree.
+- Max RSS is the `/usr/bin/time -v` figure, which is the largest single
+  process in the tree, not the sum of the tree.
 
 | Spec | Result | Wall | Max RSS |
 |---|---|---|---|
@@ -113,9 +127,9 @@ These runs are diagnostic only. They do not count toward the row. Run details:
 | `test/01_unit/lib/nogc_sync_mut/src/collections/adaptive_profile_admission_spec.spl` | 5/5 pass | 6 s | 305 MB |
 | `test/03_system/app/optimize/feature/sprof_loader_spec.spl` | 23/23 pass | 1 s | 308 MB |
 | `test/02_integration/compiler/profile_switchable_attribute_it_spec.spl` | 8/8 pass | 5 s | 299 MB |
-| `test/02_integration/compiler/profile_switchable_capture_arguments_it_spec.spl` | BLOCKED (0/1). `admit_source_matched_pure_simple_runtime()` refuses the seed, so the child exec path is empty (`exec: : Permission denied`, rc 126). | 4 s | 299 MB |
-| `test/03_system/app/compiler/feature/profile_switchable_container_algorithms_spec.spl` | BLOCKED (0/11). Every case fails with "no qualified pure-Simple runtime admitted", as designed. | 3 s | 310 MB |
-| `test/02_integration/compiler/profile_switchable_cli_feedback_it_spec.spl` (`SIMPLE_BIN=<seed>`) | FAIL on the seed (0/1). The seed's Rust `run` has no `--collection-profile-out` (no match in `src/compiler_rust`), so no `.sprof` is written and every capture and replay assertion is empty. This is a seed capability gap. The case needs the pure-Simple CLI. | 6 s | 309 MB |
+| `test/02_integration/compiler/profile_switchable_capture_arguments_it_spec.spl` | BLOCKED (0/1). `SIMPLE_QUALIFIED_RUNTIME` was unset, so `admit_source_matched_pure_simple_runtime()` admitted nothing and the child exec path was empty (`exec: : Permission denied`, rc 126). | 4 s | 299 MB |
+| `test/03_system/app/compiler/feature/profile_switchable_container_algorithms_spec.spl` | BLOCKED (0/11), as designed. Run 1 had `SIMPLE_QUALIFIED_RUNTIME` unset: every case reports "no qualified pure-Simple runtime admitted". Run 2 set it to the pinned seed: every case reports "is the Rust bootstrap seed; this lane forbids seed evidence" (`MissingEvidence`). The seed-banner refusal therefore works. | 3 s | 310 MB |
+| `test/02_integration/compiler/profile_switchable_cli_feedback_it_spec.spl` (`SIMPLE_BIN=<seed>`) | FAIL on the seed (0/1). The probe was rerun by hand under the same cap with `--collection-profile-out=build/cap_manual.sprof`. It exits rc 0 and prints `COLLECTION_PROFILE_CLI: PASS` along with the in-process hash switches after load, but **no `.sprof` file is written**. The flag is parsed only by the pure-Simple CLI (`src/app/io/collection_profile_run.spl`) and has no match in `src/compiler_rust`, so the seed ignores it. All file-dependent assertions are therefore empty. This is a seed capability gap. The case needs the pure-Simple CLI. | 6 s | 309 MB |
 | `test/02_integration/compiler/profile_switchable_native_feedback_it_spec.spl` (`SIMPLE_BIN=<seed>`) | FAIL / UNVERIFIED on the seed. Case 1 (a collection flag with no value is rejected before compiling) FAILs: the seed's `native-build` does not emit `requires an argument`. Case 2 (embedding measured auto storage) hit the runner's 900 s child budget (`reason=child-timeout`) during a seed `native-build --backend=llvm --entry-closure` (peak about 2.2 GB). Both are seed limits. The cases need the pure-Simple CLI. | 901 s | 2.3 GB |
 
 What the seed run shows:
@@ -125,6 +139,10 @@ What the seed run shows:
 - These are the interpreter-level slices of REQ-PSC-001, -002, -004, -005 and
   -006.
 - None of it is admitted evidence.
+- **No NFR-PSC measurement was run on Linux.** Scaling, allocation,
+  warm-latency and peak-RSS receipts need the adaptive resource benchmark that
+  row 341 still owes. Seed numbers would not count in any case. The RSS and
+  wall figures in the table above are runner costs, not NFR receipts.
 - None of the 343 closing evidence exists yet:
   - capture and replay through `simple run`;
   - the interpreter-versus-native differential;

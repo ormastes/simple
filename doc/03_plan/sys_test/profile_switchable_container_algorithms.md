@@ -18,10 +18,12 @@ Verified against `origin/release/1.0.0` and its git log on 2026-10-25. Docs-only
 Item 7 is **not DONE** on any host.
 
 **2026-12-03:** The status above still holds. On a Linux aarch64 host, the Rust
-seed ran 12 of the specs as a diagnostic. The interpreter-level unit, loader
-and attribute specs pass. The system spec and the capture-arguments spec
-correctly refuse the seed. The CLI and native feedback specs cannot run on the
-seed. No result is admitted. The receipts and the per-platform resume plans
+seed ran 13 of the specs as a diagnostic. The interpreter-level unit, loader
+and attribute specs pass. The system spec refuses the seed when
+`SIMPLE_QUALIFIED_RUNTIME` points at it, through the banner check. The CLI and
+native feedback specs cannot run on the seed. The umbrella `item07_containers_spec`
+fails 8/8 with NOT_IMPLEMENTED. No NFR receipt was taken, and no result is
+admitted. The receipts and the per-platform resume plans
 (TODO 342-346) are in
 [the platform qualification doc](../../08_tracking/todo/profile_switchable_container_platform_qualification_2026-09-28.md).
 
