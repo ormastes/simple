@@ -952,6 +952,84 @@ pub fn engine2d_sfnt_text_advance_px(text_val: text, font_size: f64, font_path: 
         i = i + 1
     (total as f64) * font_size / (slot.upem as f64)
 
+pub class SfntOutlinePaths:
+    xs: [f64]
+    ys: [f64]
+    starts: [i32]
+    closed: [bool]
+
+# reason: flattened glyph outlines of a run (device space, optional affine CTM) for stroking
+# @allow(primitive_api)
+pub fn engine2d_sfnt_text_outline(x: f64, baseline_y: f64, text_val: text, font_size: f64, font_path: text, use_ctm: bool, m00: f64, m01: f64, m02: f64, m10: f64, m11: f64, m12: f64) -> SfntOutlinePaths:
+    var xs: [f64] = []
+    var ys: [f64] = []
+    var starts: [i32] = []
+    var closed: [bool] = []
+    if text_val.len() == 0 or font_size <= 0.0:
+        return SfntOutlinePaths(xs: xs, ys: ys, starts: starts, closed: closed)
+    val resolved = engine2d_sfnt_resolve_path(font_path)
+    val slot_idx = _e2d_sfnt_load_slot(resolved)
+    if slot_idx < 0:
+        return SfntOutlinePaths(xs: xs, ys: ys, starts: starts, closed: closed)
+    val slot = _e2d_sfnt_cache[slot_idx]
+    val scale = font_size / (slot.upem as f64)
+    val cps = text_codepoints(text_val)
+    var gids: [i64] = [0i64; cps.len()]
+    sfnt_glyf_cmap_ids_into(slot.font, cps, gids)
+    var pen_x: f64 = 0.0
+    var gi: i64 = 0
+    while gi < cps.len():
+        val gid = gids[gi]
+        if gid >= 0:
+            match sfnt_glyf_parse_outline(slot.font, gid as u32):
+                Some(outline):
+                    var cx: f64 = 0.0
+                    var cy: f64 = 0.0
+                    var oi: i64 = 0
+                    while oi < outline.commands.len():
+                        val cmd = outline.commands[oi]
+                        if cmd.verb == SFNT_GLYF_CLOSE:
+                            if closed.len() > 0:
+                                closed[closed.len() - 1] = true
+                        else:
+                            val lx1 = x + pen_x + cmd.x1 * scale
+                            val ly1 = baseline_y - cmd.y1 * scale
+                            val px1 = _e2d_sfnt_xform_x(lx1, ly1, use_ctm, m00, m01, m02)
+                            val py1 = _e2d_sfnt_xform_y(lx1, ly1, use_ctm, m10, m11, m12)
+                            if cmd.verb == SFNT_GLYF_MOVE:
+                                starts.push(xs.len() as i32)
+                                closed.push(false)
+                                xs.push(px1)
+                                ys.push(py1)
+                                cx = px1
+                                cy = py1
+                            elif cmd.verb == SFNT_GLYF_LINE:
+                                xs.push(px1)
+                                ys.push(py1)
+                                cx = px1
+                                cy = py1
+                            elif cmd.verb == SFNT_GLYF_QUAD:
+                                val lx2 = x + pen_x + cmd.x2 * scale
+                                val ly2 = baseline_y - cmd.y2 * scale
+                                val px2 = _e2d_sfnt_xform_x(lx2, ly2, use_ctm, m00, m01, m02)
+                                val py2 = _e2d_sfnt_xform_y(lx2, ly2, use_ctm, m10, m11, m12)
+                                val dev = _e2d_abs_f64(0.5 * (cx + px2) - px1) + _e2d_abs_f64(0.5 * (cy + py2) - py1)
+                                val steps: i64 = if dev < 1.0: 4 elif dev < 6.0: 8 elif dev < 24.0: 16 else: 24
+                                var step: i64 = 1
+                                while step <= steps:
+                                    val t = (step as f64) / (steps as f64)
+                                    val it = 1.0 - t
+                                    xs.push(it * it * cx + 2.0 * it * t * px1 + t * t * px2)
+                                    ys.push(it * it * cy + 2.0 * it * t * py1 + t * t * py2)
+                                    step = step + 1
+                                cx = px2
+                                cy = py2
+                        oi = oi + 1
+                None: ()
+        pen_x = pen_x + (_e2d_sfnt_glyph_advance_fu(slot, gid) as f64) * scale
+        gi = gi + 1
+    SfntOutlinePaths(xs: xs, ys: ys, starts: starts, closed: closed)
+
 fn _e2d_sfnt_glyph_advance_fu(slot: _E2dSfntSlot, gid: i64) -> i64:
     if slot.hmtx_off < 0 or slot.num_hm <= 0:
         return slot.upem / 2

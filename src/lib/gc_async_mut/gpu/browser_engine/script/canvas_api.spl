@@ -45,7 +45,7 @@ use std.gc_async_mut.gpu.browser_engine.webgpu_context.{
     webgpu_diagnose_wgsl, webgpu_shader_module_diagnostic
 }
 use std.gc_async_mut.gpu.engine2d.helpers.path_coverage.{Engine2dPathPoly, engine2d_path_row_band, engine2d_path_band_pixel_coverage, engine2d_path_band_pixel_signed_area}
-use std.gc_async_mut.gpu.engine2d.engine.{engine2d_sfnt_rasterize_run, engine2d_sfnt_ascender_px, engine2d_sfnt_descender_px, engine2d_sfnt_text_advance_px}
+use std.gc_async_mut.gpu.engine2d.engine.{engine2d_sfnt_rasterize_run, engine2d_sfnt_ascender_px, engine2d_sfnt_descender_px, engine2d_sfnt_text_advance_px, engine2d_sfnt_text_outline}
 use std.common.render_scene.scene.{RenderScene, SceneCommand}
 
 fn _canvas_to_i32(v: f64) -> i32:
@@ -482,6 +482,7 @@ pub class CanvasContext2D:
 
     me stroke_text(txt: text, x: f64, y: f64):
         self._commands.push("strokeText {x} {y} {self.stroke_color} {self.font} {txt}")
+        self._raster_stroke_text(txt, x, y)
 
     me begin_path():
         self._commands.push("beginPath")
@@ -1189,6 +1190,17 @@ pub class CanvasContext2D:
                 self._stroke_join(pieces, px[j], py[j], ux, uy, ex / elen, ey / elen, hw)
             si = si + 1
 
+    # A zero-length dash: round cap = disc, square cap = square aligned with the line.
+    me _stroke_dot(pieces: [Engine2dPathPoly], x: f64, y: f64, ux: f64, uy: f64, hw: f64):
+        if self.line_cap == "round":
+            pieces.push(_canvas_sector(x, y, hw, 1.0, 0.0, 1.0, 6.283185307179586))
+        elif self.line_cap == "square":
+            val nx = 0.0 - uy
+            val ny = ux
+            pieces.push(Engine2dPathPoly(
+                xs: [x + (ux + nx) * hw, x + (ux - nx) * hw, x + (0.0 - ux - nx) * hw, x + (nx - ux) * hw],
+                ys: [y + (uy + ny) * hw, y + (uy - ny) * hw, y + (0.0 - uy - ny) * hw, y + (ny - uy) * hw]))
+
     me _dash_total(scale: f64) -> f64:
         var t = 0.0
         for v in self.line_dash:
@@ -1245,7 +1257,10 @@ pub class CanvasContext2D:
                     if idx % 2 == 0:
                         run_x.push(qx)
                         run_y.push(qy)
-                        self._stroke_collect(pieces, run_x, run_y, false, hw)
+                        if rem <= 0.0 and run_x.len() == 2 and run_x[0] == qx and run_y[0] == qy:
+                            self._stroke_dot(pieces, qx, qy, ux, uy, hw)
+                        else:
+                            self._stroke_collect(pieces, run_x, run_y, false, hw)
                         run_x = []
                         run_y = []
                     else:
@@ -1676,22 +1691,11 @@ pub class CanvasContext2D:
                 rgba[0], rgba[1], rgba[2], rgba[3]
             )
 
-    # fillText with the page renderer's SFNT rasterizer (engine2d_sfnt_rasterize_run):
-    # textAlign shifts by the run advance, textBaseline by the rounded font ascent/descent
-    # (Chrome: top = em ascent = size - descent, middle = (em ascent - descent) / 2,
-    # bottom = -descent). Glyph coverage composites through the masked blend, so
-    # globalAlpha, clip and gradients apply. Origin goes through the transform; scale/rotation
-    # of the glyphs themselves is not applied yet.
-    me _raster_fill_text(txt: text, x: f64, y: f64, color_css: text, font_desc: text):
+    # strokeText: glyph outlines (CTM applied) through the same stroker as stroke().
+    me _raster_stroke_text(txt: text, x: f64, y: f64):
         if txt.len() == 0:
             return
-        val rgba = self._paint_rgba(color_css)
-        if (rgba[3] as i32) <= 0:
-            return
-        val st = _canvas_font_style(font_desc)
-        val det = self._m[0] * self._m[3] - self._m[1] * self._m[2]
-        val scale = (if det < 0.0: 0.0 - det else: det).sqrt()
-        val size = st[0] * scale
+        val st = _canvas_font_style(self.font)
         val path = _canvas_font_path(st[1] > 0.5, st[2] as i32)
         val adv = engine2d_sfnt_text_advance_px(txt, st[0], path)
         var dx = 0.0
@@ -1708,9 +1712,43 @@ pub class CanvasContext2D:
             dy = (em_asc - desc) / 2.0
         elif self.text_baseline == "bottom" or self.text_baseline == "ideographic":
             dy = 0.0 - desc
-        val ox = self._tx(x + dx, y + dy)
-        val oy = self._ty(x + dx, y + dy)
-        val rb = engine2d_sfnt_rasterize_run(ox, oy, txt, 0xFF000000u32, size, path, false, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+        val o = engine2d_sfnt_text_outline(x + dx, y + dy, txt, st[0], path, true, self._m[0], self._m[2], self._m[4], self._m[1], self._m[3], self._m[5])
+        if o.xs.len() > 0:
+            self._raster_stroke_contours(o.xs, o.ys, o.starts, o.closed)
+
+    # fillText with the page renderer's SFNT rasterizer (engine2d_sfnt_rasterize_run):
+    # textAlign shifts by the run advance, textBaseline by the rounded font ascent/descent
+    # (Chrome: top = em ascent = size - descent, middle = (em ascent - descent) / 2,
+    # bottom = -descent). Glyph coverage composites through the masked blend, so
+    # globalAlpha, clip and gradients apply. Origin goes through the transform; scale/rotation
+    # of the glyphs themselves is not applied yet.
+    me _raster_fill_text(txt: text, x: f64, y: f64, color_css: text, font_desc: text):
+        if txt.len() == 0:
+            return
+        val rgba = self._paint_rgba(color_css)
+        if (rgba[3] as i32) <= 0:
+            return
+        val st = _canvas_font_style(font_desc)
+        val path = _canvas_font_path(st[1] > 0.5, st[2] as i32)
+        val adv = engine2d_sfnt_text_advance_px(txt, st[0], path)
+        var dx = 0.0
+        if self.text_align == "center":
+            dx = 0.0 - adv / 2.0
+        elif self.text_align == "end" or self.text_align == "right":
+            dx = 0.0 - adv
+        val desc = (engine2d_sfnt_descender_px(st[0], path) + 0.5).floor()
+        val em_asc = st[0] - desc
+        var dy = 0.0
+        if self.text_baseline == "top" or self.text_baseline == "hanging":
+            dy = em_asc
+        elif self.text_baseline == "middle":
+            dy = (em_asc - desc) / 2.0
+        elif self.text_baseline == "bottom" or self.text_baseline == "ideographic":
+            dy = 0.0 - desc
+        var rb = engine2d_sfnt_rasterize_run(self._tx(x + dx, y + dy), self._ty(x + dx, y + dy), txt, 0xFF000000u32, st[0], path, false, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+        if self._m[0] != 1.0 or self._m[1] != 0.0 or self._m[2] != 0.0 or self._m[3] != 1.0:
+            # Rotation / skew / scale: rasterize the outline with the CTM applied.
+            rb = engine2d_sfnt_rasterize_run(x + dx, y + dy, txt, 0xFF000000u32, st[0], path, true, self._m[0], self._m[2], self._m[4], self._m[1], self._m[3], self._m[5])
         if rb.width <= 0 or rb.height <= 0:
             return
         val x0 = _canvas_clamp_i32(rb.x, 0, self.width)
