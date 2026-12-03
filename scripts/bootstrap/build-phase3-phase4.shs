@@ -78,7 +78,7 @@ Options:
   --runtime-path=<DIR>           Runtime directory containing libsimple_runtime.a
   --p2-bin=<FILE>                Compatible minimal producer (Phase 2 or later; bind actual provenance)
   --p3a-bin=<FILE>               Existing qualified P3a (required for --phase=p3b)
-  --p3b-cache-from=<DIR>         Copy a stopped Linux P3b build cache into the fresh build root
+  --p3b-cache-from=<DIR>         Reuse a stopped P3b cache in a fresh root (Windows verifies parser HIR)
   --p3a-sha256=<HEX>             Exact P3a bytes; caller verifies source/runtime/Hello provenance
   --p3b-bin=<FILE>               Existing Phase 3b compiler binary (when running --phase=p4|p4a|p4b)
   --mem-guard=<FILE>             Optional mem-guard-watchdog.sh script to wrap builds
@@ -657,8 +657,12 @@ if [ "$PHASE" = p3b ]; then
   [ "${#P3A_SHA256}" -eq 64 ] || { echo 'ERROR: P3a SHA-256 must have 64 digits' >&2; exit 2; }
 fi
 
-if [ -n "$P3B_CACHE_FROM" ] && { [ "$PHASE" != p3b ] || [ "$(uname -s)" != Linux ]; }; then
-  echo 'ERROR: --p3b-cache-from requires Linux and --phase=p3b' >&2; exit 2
+p3b_host=$(uname -s)
+if [ -n "$P3B_CACHE_FROM" ]; then
+  case "$p3b_host" in Linux|MINGW*|MSYS*|CYGWIN*) ;; *) echo "ERROR: unsupported P3b cache host" >&2; exit 2 ;; esac
+fi
+if [ -n "$P3B_CACHE_FROM" ] && [ "$PHASE" != p3b ]; then
+  echo 'ERROR: --p3b-cache-from requires --phase=p3b' >&2; exit 2
 fi
 
 PATH_ACTION_COUNT=0
@@ -790,6 +794,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "NATIVE_HOST_MATCH=true"
   echo "WIN_CONFIG=$WIN_DISPLAY"
   echo "PHASE=$PHASE"
+  [ "$PHASE" != p3b ] || echo "P3B_CACHE_FROM=${P3B_CACHE_FROM:-fresh}"
   echo "COMPILE_MODE=$COMPILE_MODE"
   echo "LINK_MODE=$LINK_MODE"
   echo "P4_LINK_MODE=$P4_LINK_MODE"
@@ -1527,7 +1532,17 @@ case "$PHASE" in
     [ "$(bootstrap_stage3_hash_file "$P3A_BIN")" = "$P3A_SHA256" ] || { echo 'ERROR: P3a digest mismatch before build' >&2; exit 2; }
     # An explicit output outside the fresh root could overwrite the producer.
     [ "$P3B_BIN" = "$P3B_DIR/simple${EXE_EXT}" ] || { echo 'ERROR: standalone P3b output must remain in its fresh build root' >&2; exit 2; }
-    if [ -n "$P3B_CACHE_FROM" ]; then
+    case "$p3b_host" in MINGW*|MSYS*|CYGWIN*) p3b_windows=1 ;; *) p3b_windows=0 ;; esac
+    if [ "$p3b_windows" -eq 1 ]; then
+      if [ -z "$P3B_CACHE_FROM" ]; then
+        mkdir -p "$(dirname -- "$BUILD_ROOT")"
+        mkdir -- "$BUILD_ROOT"
+      fi
+      if ! python "$SCRIPT_DIR/p3b-windows-cache.py" "$P3B_DIR/cache" "$P3B_CACHE_FROM" "$SOURCE_ROOT" "$P3A_SHA256" "$STAGE3_RESOLVED_TARGET" "$BACKEND" "$LINK_MODE" "$COMPILE_MODE" "$WIN_CONFIG" "$P3A_BIN" "$BUILD_ROOT"; then
+        [ -z "$P3B_CACHE_FROM" ] || exit 2
+        echo "WARNING: could not record cache identity for future Windows P3b continuation" >&2
+      fi
+    elif [ -n "$P3B_CACHE_FROM" ]; then
       [ -d "$P3B_CACHE_FROM" ] || { echo 'ERROR: P3b cache source must be a directory' >&2; exit 2; }
       p3b_cache_source=$(resolve_abs_lexical "$P3B_CACHE_FROM") || exit 2
       p3b_build_root=$(resolve_abs_lexical "$BUILD_ROOT") || exit 2
