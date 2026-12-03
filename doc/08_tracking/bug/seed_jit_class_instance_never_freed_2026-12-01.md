@@ -1164,6 +1164,111 @@ array release S1 to S3. Closures and array literals do not run on this lane
 MIR-shape only. No spec makes the fail-closed paths fire (revoked lend, lend
 count mismatch, non-literal factory result).
 
+## Pure-Simple twin, slice 3 (2026-12-03, todo 611): method lends, transitive lends, forwarding factories
+
+Slice 2 kept every instance that was a method receiver or a method argument,
+and every instance passed to a callee that passed it on. Slice 3 ports the
+receiver half of Fix 2, the method-argument half of Fix 3 (seed #13847,
+#13868) and forwarding factories to `returned_struct_free_v1.spl`, behind the
+same `free_literal_object_locals`.
+
+- **Method lends.** `object_borrow_params` also holds instance methods, keyed
+  by link name, with `self` as entry 0. `p.m(..)` and `q.m(.., p, ..)` are
+  lends when HIR resolved the call to one `InstanceMethod` and the entry
+  there borrows. `me` methods are admitted for classes.
+- **Transitive lends.** A parameter is borrowed when every bare mention of it
+  is a lend to a borrowed parameter. The summary is a greatest fixpoint, so
+  direct and mutual recursion are admitted.
+- **Forwarding factories.** A factory result may be the direct call of
+  another factory, or a local bound once to one. The local may be lent
+  before it is returned. Least fixpoint.
+- **Same names.** A method no longer disables a free function of the same
+  name (the slice-2 review note). Two classes with one method name are
+  judged separately.
+- **Lowering re-checks.** The `InstanceMethod` arm records the direct call it
+  emitted. The `MethodCall` dispatch confirms each lend against that record
+  or revokes the release. A lend inside a summarized body (a borrowed
+  parameter, a factory result local) that does not lower as the plain call
+  is a fatal `internal: object borrow proof failed` error, because callers
+  already rely on the summary.
+- **Fixed on the way.** `lower_block` drops the statements after a `return`.
+  A lend there was counted and never confirmed, so
+  `val p = Pt(..); return take(p); take(p)` was a fatal `internal:` error in
+  slice 2. The skip is now recorded and the count check accepts it.
+
+Evidence. Pure-Simple compiler source executed by the seed
+`bin/local/simple` (54,272,768 bytes, 2026-12-03 09:04:52, sha256 prefix
+`ea197a5440096eb5`), `MemoryMax=12G`, `SIMPLE_TIMEOUT_SECONDS=2400`. Red runs:
+the committed spec files on the base `82c2471fa81`. Green runs: this branch.
+
+- MIR shape, `test/01_unit/compiler/50.mir/object_method_lend_release_spec.spl`:
+  red 6 of 15 on the base (0 frees where 8, 3, 1, 4 and 16 are expected),
+  green 18 of 18. Zero frees for a receiver whose method captures, parks in a
+  global, pushes to a list, boxes or aliases `self`; for an argument its
+  method stores or captures; for defaulted and named arguments; for
+  trait-typed, generic and `mut` parameters; for a store two forwarding
+  calls away; for static, conditional and global-forwarding "factories"; for
+  a receiver that is also returned, captured or listed; for overloaded and
+  generic methods and functions; and for a method that reaches a storing
+  method without naming `self`.
+- Executed code, `test/01_unit/compiler/backend/k1_jit_object_method_lend_release_exec_spec.spl`:
+  red 2 of 3 on the base (0 frees where 16 are expected; the checksum is
+  already right there), green 3 of 3. Eight instances are churned per
+  iteration. Seven others are returned or stored by a method before the churn
+  and read after it: returned by `keep`, returned through a forwarding
+  callee, self-stored, stored by a `me` method, stored by a method named like
+  a borrowing one (`Box.add` and `Pt.add`), stored at the bottom of a
+  recursion behind a forwarding callee, returned at the bottom of a recursive
+  method.
+- Memory safety: the exec spec passes with `SIMPLE_MEM_HARDEN=1` at 100,000
+  and at 1,000,000 iterations (exit 0, no `SIMPLE_MEM_HARDEN:` line, checksum
+  equal). The slice-1 and slice-2 exec specs pass with it too.
+- Positive control (`OBJ_RELEASE_CONTROL=1`, the `rt_free` of `main` doubled
+  in the MIR): with `SIMPLE_MEM_HARDEN=1` the child exits 86 after
+  `SIMPLE_MEM_HARDEN: double free of block ... (size 16 bytes)`; plain, glibc
+  aborts with `double free or corruption (fasttop)`.
+- Memory at 2,000,000 iterations (16,000,000 instances), run order on, off,
+  off, on. The figure is the cgroup `memory.peak` of the run's scope (the
+  whole runner, compiler included):
+
+  | lowering | cgroup peak | wall |
+  |---|---|---|
+  | release on | 2,192,760,832 and 2,230,038,528 bytes | 164 s and 176 s |
+  | release off (`OBJ_RELEASE_OFF=1`) | 3,424,780,288 and 3,313,184,768 bytes | 177 s and 171 s |
+  | release on, 100,000 iterations | 2,273,280,000 bytes | 168 s |
+  | release off, 100,000 iterations | 2,235,437,056 bytes | 160 s |
+
+  Off grows by about 1.1 GB from 100,000 to 2,000,000 iterations; on does
+  not grow. Wall time is the seed interpreting the compiler and shows no
+  difference. `/usr/bin/time -v` is not usable here: its maximum RSS came
+  out as 277 MB or 2.6 GB for the same off run, depending on which process
+  it attributed.
+- Reruns on this branch, all green: `literal_object_local_release_spec`
+  16 of 16, the slice-1 exec spec 3 of 3 with HARDEN,
+  `object_lend_factory_release_spec` 24 of 24, the slice-2 exec spec 6 of 6
+  plain and with HARDEN, `returned_struct_free_spec` 11 of 11,
+  `returned_struct_nested_free_spec` 9 of 9, `returned_result_free_spec`
+  13 of 13, `returned_struct_arg_temp_free_spec` 15 of 15. No timeout.
+- Pins moved on purpose, each a shape this slice releases: slice 1
+  `esc_receiver` 0 to 1 (total 7 to 8); slice 2 `k_method`, `k_me`,
+  `k_forward`, `k_receiver`, `k_me_receiver` 0 to 1 (total 28 to 33); the
+  slice-2 exec fixture 26 to 27 frees with the same checksum. The storing
+  twins of these shapes are negatives in the slice-3 spec.
+
+Not ported: conditional factories (an `if` expression of two literals as the
+result), static and method factories, Fix 4 to Fix 6, and the array release
+S1 to S3. Left open:
+
+- A method named like a builtin collection method may not be resolved as an
+  `InstanceMethod` by HIR; one of nine such names in the spec is kept. It
+  only leaks. Which resolution it gets was not traced.
+- Closures and array literals still do not run on this lane, so those
+  negatives are MIR-shape only.
+- A trait method called on the concrete class (`p.area()`) lowers as the
+  direct call of that body and is a lend. That case is MIR-shape only.
+- The fail-closed paths (revoked lend, `object borrow proof failed`) are not
+  made to fire by any spec.
+
 ## Not covered (still leaks)
 
 These shapes still leak (todo 611, narrowed 2026-12-03):
