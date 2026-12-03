@@ -88,6 +88,11 @@ needed.
   `InterpModuleIndex.scope_owner`. That Dict is shared by reference with
   every EvalContext for the module, so a repeat call costs one lookup and no
   allocation.
+- **Trap: write through the field.** On the Rust seed, a typed rebind
+  `val c: Dict<text, text> = ctx.scope_owner` does not alias the field, so
+  writes through `c` are lost. The first version did this: 200 calls made
+  200 scope walks and ran +24% slower than base. Writing through
+  `ctx.scope_owner` made 1 walk.
 
 The first-provider-wins `fn_owner` map is only the fallback, for names the
 caller's scope does not bind. Before this change it decided every imported
