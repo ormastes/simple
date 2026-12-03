@@ -1433,6 +1433,14 @@ pub(crate) fn extract_reachable_module_paths(
 
     let mut deps = Vec::new();
     visit_ast_nodes(&module.items, &mut |item| match item {
+        // Nameless `use lazy M` / `M.*` / `M as a` is dynamic-by-design: it adds no
+        // static edge, matching driver_entry_closure_core.spl. A named
+        // `use lazy M.{a, b}` stays a static edge.
+        Node::UseStmt(UseStmt {
+            is_lazy: true,
+            target,
+            ..
+        }) if !matches!(target, ImportTarget::Group(_)) => {}
         Node::UseStmt(UseStmt { path, target, .. }) => push_dep(
             &mut deps,
             resolvers,
@@ -1503,6 +1511,39 @@ pub(crate) fn extract_reachable_module_paths(
 mod cfg_use_discovery_tests {
     use super::*;
     use simple_common::target::TargetArch;
+
+    #[test]
+    fn nameless_use_lazy_adds_no_closure_edge_but_named_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = safe_canonicalize(dir.path());
+        for m in ["eager_m", "lazy_plain", "lazy_glob", "lazy_alias", "lazy_named"] {
+            std::fs::write(root.join(format!("{m}.spl")), "pub fn f() -> i64:
+    1
+").unwrap();
+        }
+        let entry = root.join("entry.spl");
+        let src = "use eager_m.f
+use lazy lazy_plain
+use lazy lazy_glob.*
+use lazy lazy_alias as la
+use lazy lazy_named.{f}
+fn main() -> i64:
+    0
+";
+        std::fs::write(&entry, src).unwrap();
+        let module = simple_parser::Parser::new(src).parse().expect("parse");
+        let mut resolvers = vec![crate::module_resolver::ModuleResolver::new(root.clone(), root.clone())];
+        let deps: Vec<String> =
+            extract_reachable_module_paths(&module, &entry, &mut resolvers, std::slice::from_ref(&root), &root)
+                .into_iter()
+                .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
+                .collect();
+        assert!(deps.contains(&"eager_m".to_string()), "{deps:?}");
+        assert!(deps.contains(&"lazy_named".to_string()), "named lazy must stay a static edge: {deps:?}");
+        for skipped in ["lazy_plain", "lazy_glob", "lazy_alias"] {
+            assert!(!deps.contains(&skipped.to_string()), "{skipped} leaked into closure: {deps:?}");
+        }
+    }
 
     #[test]
     fn cfg_gated_top_level_use_excludes_other_arch_dependencies_from_closure() {

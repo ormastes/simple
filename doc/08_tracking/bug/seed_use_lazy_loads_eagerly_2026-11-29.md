@@ -8,6 +8,7 @@
   `interpreter_module/module_evaluator/evaluation_helpers.rs`)
 - **Status:** fixed on the interpreter lane (branch
   `work/seed-use-lazy-defer-20261129`). JIT lane: unnamed imports deferred (2026-12-03), see below.
+  Native-build discovery lane: nameless `use lazy` adds no closure edge (2026-12-03), see below.
 
 ## Symptom
 
@@ -211,6 +212,16 @@ Peak working set / peak commit, same session, fixture as above:
 
 Location gap fixed in the second review round: the strict top-level loop now
 sets each item's span, so the error reads `lm_broken.spl:3:5`, like eager.
+
+## Native-build closure (2026-12-03, `work/seed-use-lazy-deferred`)
+
+`native_project/discovery.rs::extract_reachable_module_paths` (the native-build
+reachable-file closure) treated every `UseStmt` as an edge, so a nameless
+`use lazy M` still pulled M. It now skips `is_lazy` imports whose target is not
+a `Group` (`M`, `M.*`, `M as a`), exactly the pure-Simple contract in
+`driver_entry_closure_core.spl`; named `use lazy M.{a, b}` stays a static edge.
+Test: `cfg_use_discovery_tests::nameless_use_lazy_adds_no_closure_edge_but_named_does`
+(`cargo test --release -p simple-compiler --lib nameless_use_lazy`).
 
 ## Still open
 
