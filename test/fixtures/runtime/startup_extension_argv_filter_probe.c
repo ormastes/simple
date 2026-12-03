@@ -56,7 +56,18 @@ int main(void) {
     char *tail_expected[] = {"app", "--", "--startup-extension",
         "a", "b", "c", "d", "e", "f", "g", NULL};
     if (!check(1, app_only, 1, app_only) || allocations || comparisons) return 12;
-    if (!check(3, equals, 2, user) || comparisons == 0) return 1;
+    /* A wide-argv adapter can supply a count without a vector. An empty
+     * published view still has its own accessible NULL terminator. */
+    if (!check(3, NULL, 0, none) || !check(-1, none, 0, none) ||
+        allocations || comparisons) return 13;
+    char *partial[] = {"app", NULL, "last", NULL};
+    char **owned = NULL;
+    char **visible = NULL;
+    if (simple_runtime_filter_startup_args(3, partial, &owned, &visible) != 3 ||
+        visible[1] != NULL || visible[2] != partial[2] || visible[3] != NULL)
+        return 14;
+    unsigned before_equals = comparisons;
+    if (!check(3, equals, 2, user) || comparisons == before_equals) return 1;
     if (!check(4, split, 2, user)) return 2;
     if (!check(5, repeated, 2, user)) return 3;
     if (!check(3, terminated, 3, terminated)) return 4;
@@ -67,10 +78,14 @@ int main(void) {
     if (!check(2, missing_split, 1, app_only)) return 9;
     unsigned before_large = allocations;
     if (!check(11, tail, 10, tail_expected) || allocations == before_large) return 10;
+    if (simple_runtime_filter_startup_args(11, tail, &owned, &visible) != 10 ||
+        !owned || simple_runtime_filter_startup_args(1, visible, &owned, &visible) != 1 ||
+        owned || visible[0] != tail[0] || visible[1] != NULL)
+        return 15;
     /* Filtered views leave the original vector for pre-main loading. */
     if (strcmp(tail[1], "--startup-extension=a.so") != 0 ||
         strcmp(tail[2], "--") != 0 || strcmp(tail[3], "--startup-extension") != 0)
         return 11;
-    puts("PASS startup extension argv filtering: app-only zero allocations and option comparisons; token and ownership controls passed");
+    puts("PASS startup extension argv filtering: empty and app-only views bypass options; token and ownership controls passed");
     return 0;
 }

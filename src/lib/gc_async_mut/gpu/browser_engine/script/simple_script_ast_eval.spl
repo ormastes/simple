@@ -621,7 +621,11 @@ pub fn ss_ast_call_fn_index(mut host: SimpleScriptAstHost, mut store: SimpleScri
 
 fn _ss_eval_expr_list(mut host: SimpleScriptAstHost, mut store: SimpleScriptAstStore, xs: [Expr], mut frame: SimpleScriptExecFrame, depth: i64) -> [SimpleScriptVal]:
     var out: [SimpleScriptVal] = []
-    for x in xs: out.push(ss_ast_eval_expr(host, store, x, frame, depth + 1))
+    for x in xs:
+        if store.depth_exceeded: return out
+        val xv = ss_ast_eval_expr(host, store, x, frame, depth + 1)
+        if store.depth_exceeded: return out
+        out.push(xv)
     out
 
 fn ss_ast_eval_expr(mut host: SimpleScriptAstHost, mut store: SimpleScriptAstStore, expr: Expr, mut frame: SimpleScriptExecFrame, depth: i64) -> SimpleScriptVal:
@@ -637,28 +641,44 @@ fn ss_ast_eval_expr(mut host: SimpleScriptAstHost, mut store: SimpleScriptAstSto
                 val interps = interps_opt.unwrap()
                 if interps.len() > 0: return SimpleScriptVal.from_text(_ss_eval_interpolated_text(host, store, tmpl, interps, frame, depth + 1))
             return SimpleScriptVal.from_text(tmpl)
-        case ExprKind.ArrayLit(xs): return SimpleScriptVal.from_list(_ss_eval_expr_list(host, store, xs, frame, depth))
-        case ExprKind.TupleLit(xs): return SimpleScriptVal.from_tuple(_ss_eval_expr_list(host, store, xs, frame, depth))
+        case ExprKind.ArrayLit(xs):
+            val items = _ss_eval_expr_list(host, store, xs, frame, depth)
+            if store.depth_exceeded: return SimpleScriptVal.none()
+            return SimpleScriptVal.from_list(items)
+        case ExprKind.TupleLit(xs):
+            val items = _ss_eval_expr_list(host, store, xs, frame, depth)
+            if store.depth_exceeded: return SimpleScriptVal.none()
+            return SimpleScriptVal.from_tuple(items)
         case ExprKind.ArrayRepeat(val_e, cnt_e):
             val v = ss_ast_eval_expr(host, store, val_e, frame, depth + 1)
-            val cnt = ss_ast_eval_expr(host, store, cnt_e, frame, depth + 1).as_int()
+            if store.depth_exceeded: return SimpleScriptVal.none()
+            val cnt_v = ss_ast_eval_expr(host, store, cnt_e, frame, depth + 1)
+            if store.depth_exceeded: return SimpleScriptVal.none()
+            val cnt = cnt_v.as_int()
             var out: [SimpleScriptVal] = []
             var ri: i64 = 0
             while ri < cnt and not store.depth_exceeded:
                 if not store.charge_step(): break
                 out.push(v)
                 ri = ri + 1
+            if store.depth_exceeded: return SimpleScriptVal.none()
             return SimpleScriptVal.from_list(out)
         case ExprKind.DictLit(pairs):
             var keys: [text] = []
             var vals: [SimpleScriptVal] = []
             for kv in pairs:
+                if store.depth_exceeded: return SimpleScriptVal.none()
                 var kname = ""
                 match kv.0.kind:
                     case ExprKind.Ident(idn): kname = idn
-                    case _: kname = ss_ast_eval_expr(host, store, kv.0, frame, depth + 1).as_text()
+                    case _:
+                        val kv0 = ss_ast_eval_expr(host, store, kv.0, frame, depth + 1)
+                        if store.depth_exceeded: return SimpleScriptVal.none()
+                        kname = kv0.as_text()
+                val vv = ss_ast_eval_expr(host, store, kv.1, frame, depth + 1)
+                if store.depth_exceeded: return SimpleScriptVal.none()
                 keys.push(kname)
-                vals.push(ss_ast_eval_expr(host, store, kv.1, frame, depth + 1))
+                vals.push(vv)
             return store.alloc_map(keys, vals)
         case ExprKind.Ident(name):
             if not frame.is_module:
@@ -676,6 +696,7 @@ fn ss_ast_eval_expr(mut host: SimpleScriptAstHost, mut store: SimpleScriptAstSto
             return SimpleScriptVal.none()
         case ExprKind.Unary(op, inner):
             val v = ss_ast_eval_expr(host, store, inner, frame, depth + 1)
+            if store.depth_exceeded: return SimpleScriptVal.none()
             match op:
                 case UnaryOp.Neg: return if v.kind == "float": SimpleScriptVal.from_float(-v.as_float()) else: SimpleScriptVal.from_int(-v.as_int())
                 case UnaryOp.Not: return SimpleScriptVal.from_bool(not v.is_truthy())
@@ -687,21 +708,36 @@ fn ss_ast_eval_expr(mut host: SimpleScriptAstHost, mut store: SimpleScriptAstSto
             match op:
                 case BinOp.And:
                     if not lv.is_truthy(): return SimpleScriptVal.from_bool(false)
-                    return SimpleScriptVal.from_bool(ss_ast_eval_expr(host, store, r, frame, depth + 1).is_truthy())
+                    val rv = ss_ast_eval_expr(host, store, r, frame, depth + 1)
+                    if store.depth_exceeded: return SimpleScriptVal.none()
+                    return SimpleScriptVal.from_bool(rv.is_truthy())
                 case BinOp.Or:
                     if lv.is_truthy(): return SimpleScriptVal.from_bool(true)
-                    return SimpleScriptVal.from_bool(ss_ast_eval_expr(host, store, r, frame, depth + 1).is_truthy())
-                case _: return ss_eval_binop(op, lv, ss_ast_eval_expr(host, store, r, frame, depth + 1))
+                    val rv = ss_ast_eval_expr(host, store, r, frame, depth + 1)
+                    if store.depth_exceeded: return SimpleScriptVal.none()
+                    return SimpleScriptVal.from_bool(rv.is_truthy())
+                case _:
+                    val rv = ss_ast_eval_expr(host, store, r, frame, depth + 1)
+                    if store.depth_exceeded: return SimpleScriptVal.none()
+                    return ss_eval_binop(op, lv, rv)
         case ExprKind.NullCoalesce(l, r):
             val lv = ss_ast_eval_expr(host, store, l, frame, depth + 1)
-            return if lv.kind != "none": lv else: ss_ast_eval_expr(host, store, r, frame, depth + 1)
-        case ExprKind.ExistsCheck(inner): return SimpleScriptVal.from_bool(ss_ast_eval_expr(host, store, inner, frame, depth + 1).kind != "none")
+            if store.depth_exceeded: return SimpleScriptVal.none()
+            if lv.kind != "none": return lv
+            val rv = ss_ast_eval_expr(host, store, r, frame, depth + 1)
+            if store.depth_exceeded: return SimpleScriptVal.none()
+            return rv
+        case ExprKind.ExistsCheck(inner):
+            val iv = ss_ast_eval_expr(host, store, inner, frame, depth + 1)
+            if store.depth_exceeded: return SimpleScriptVal.none()
+            return SimpleScriptVal.from_bool(iv.kind != "none")
         case ExprKind.OptionalChain(recv_e, prop):
             val recv = ss_ast_eval_expr(host, store, recv_e, frame, depth + 1)
-            if recv.kind == "none": return SimpleScriptVal.none()
+            if store.depth_exceeded or recv.kind == "none": return SimpleScriptVal.none()
             return if recv.kind == "map": store.map_get(recv.node_id, prop) else: host.ss_get_prop(recv, prop, store)
         case ExprKind.Field(recv_e, prop):
             val recv = ss_ast_eval_expr(host, store, recv_e, frame, depth + 1)
+            if store.depth_exceeded: return SimpleScriptVal.none()
             if recv.kind == "map":
                 if prop == "len" or prop == "length":
                     val mid = recv.node_id
@@ -710,7 +746,9 @@ fn ss_ast_eval_expr(mut host: SimpleScriptAstHost, mut store: SimpleScriptAstSto
             return host.ss_get_prop(recv, prop, store)
         case ExprKind.Index(recv_e, idx_e):
             val arr = ss_ast_eval_expr(host, store, recv_e, frame, depth + 1)
+            if store.depth_exceeded: return SimpleScriptVal.none()
             val kv = ss_ast_eval_expr(host, store, idx_e, frame, depth + 1)
+            if store.depth_exceeded: return SimpleScriptVal.none()
             if arr.kind == "list" or arr.kind == "tuple":
                 val idx = kv.as_int()
                 if idx >= 0 and idx < arr.items.len(): return arr.items[idx]
@@ -764,13 +802,18 @@ fn ss_ast_eval_expr(mut host: SimpleScriptAstHost, mut store: SimpleScriptAstSto
                 var bv: [SimpleScriptVal] = []
                 if _ss_pattern_match(host, store, arm.pattern, subj, frame, depth + 1, bn, bv):
                     _ss_bind_vars(store, frame, bn, bv)
-                    if arm.has_guard and not ss_ast_eval_expr(host, store, arm.guard, frame, depth + 1).is_truthy(): continue
+                    if arm.has_guard:
+                        val gv = ss_ast_eval_expr(host, store, arm.guard, frame, depth + 1)
+                        if store.depth_exceeded: return SimpleScriptVal.none()
+                        if not gv.is_truthy(): continue
                     return ss_ast_exec_stmts(host, store, arm.body.stmts, frame, depth + 1)
             return SimpleScriptVal.none()
         case ExprKind.Call(callee_e, call_args):
             var args: [SimpleScriptVal] = []
-            for ca in call_args: args.push(ss_ast_eval_expr(host, store, ca.value, frame, depth + 1))
-            if store.depth_exceeded: return SimpleScriptVal.none()
+            for ca in call_args:
+                if store.depth_exceeded: return SimpleScriptVal.none()
+                args.push(ss_ast_eval_expr(host, store, ca.value, frame, depth + 1))
+                if store.depth_exceeded: return SimpleScriptVal.none()
             match callee_e.kind:
                 case ExprKind.Ident(cname):
                     if val Some(fv) = _ss_frame_get_var(store, frame, cname):
@@ -782,18 +825,21 @@ fn ss_ast_eval_expr(mut host: SimpleScriptAstHost, mut store: SimpleScriptAstSto
                     return SimpleScriptVal.none()
                 case _:
                     val fv = ss_ast_eval_expr(host, store, callee_e, frame, depth + 1)
+                    if store.depth_exceeded: return SimpleScriptVal.none()
                     if fv.kind == "fn": return ss_ast_call_fn_index(host, store, fv.int_val, args, depth + 1)
                     return SimpleScriptVal.none()
         case ExprKind.MethodCall(recv_e, method, call_args):
             val recv = ss_ast_eval_expr(host, store, recv_e, frame, depth + 1)
+            if store.depth_exceeded: return SimpleScriptVal.none()
             var args: [SimpleScriptVal] = []
             var arg_names: [text] = []
             for ca in call_args:
+                if store.depth_exceeded: return SimpleScriptVal.none()
                 args.push(ss_ast_eval_expr(host, store, ca.value, frame, depth + 1))
+                if store.depth_exceeded: return SimpleScriptVal.none()
                 match ca.value.kind:
                     case ExprKind.Ident(an): arg_names.push(an)
                     case _: arg_names.push("")
-            if store.depth_exceeded: return SimpleScriptVal.none()
             if recv.kind == "map":
                 val mval = store.map_get(recv.node_id, method)
                 if mval.kind == "fn": return ss_ast_call_fn_index(host, store, mval.int_val, args, depth + 1)
@@ -808,6 +854,7 @@ fn ss_ast_eval_expr(mut host: SimpleScriptAstHost, mut store: SimpleScriptAstSto
                         return SimpleScriptVal.from_bool(_ss_find_key_rev(store.map_keys_store[mid], args[0].as_text()) >= 0)
                 return SimpleScriptVal.none()
             val mres: (SimpleScriptVal, SimpleScriptVal?) = host.ss_eval_dom_method(recv, method, args, arg_names, store)
+            if store.depth_exceeded: return SimpleScriptVal.none()
             val mwrite: SimpleScriptVal? = mres.1
             if mwrite.?: ss_ast_write_target(host, store, recv_e, mwrite.unwrap(), frame, depth + 1)
             return mres.0
@@ -826,15 +873,20 @@ fn ss_ast_eval_expr(mut host: SimpleScriptAstHost, mut store: SimpleScriptAstSto
             return SimpleScriptVal.none()
 
 fn _ss_exec_return(mut host: SimpleScriptAstHost, mut store: SimpleScriptAstStore, oe: Expr?, mut frame: SimpleScriptExecFrame, depth: i64) -> SimpleScriptVal:
+    val rv = if oe.?: ss_ast_eval_expr(host, store, oe.unwrap(), frame, depth + 1) else: SimpleScriptVal.none()
+    if store.depth_exceeded: return SimpleScriptVal.none()
     frame.returned = true
-    frame.ret_val = if oe.?: ss_ast_eval_expr(host, store, oe.unwrap(), frame, depth + 1) else: SimpleScriptVal.none()
+    frame.ret_val = rv
     frame.ret_val
 
 fn _ss_run_assign(mut host: SimpleScriptAstHost, mut store: SimpleScriptAstStore, target: Expr, op_opt: AssignOp?, rhs: Expr, mut frame: SimpleScriptExecFrame, depth: i64) -> SimpleScriptVal:
     val rv = ss_ast_eval_expr(host, store, rhs, frame, depth + 1)
     if store.depth_exceeded: return SimpleScriptVal.none()
     var next_v = rv
-    if op_opt.?: next_v = _ss_eval_assign_op(op_opt.unwrap(), ss_ast_eval_expr(host, store, target, frame, depth + 1), rv)
+    if op_opt.?:
+        val old_v = ss_ast_eval_expr(host, store, target, frame, depth + 1)
+        if store.depth_exceeded: return SimpleScriptVal.none()
+        next_v = _ss_eval_assign_op(op_opt.unwrap(), old_v, rv)
     ss_ast_write_target(host, store, target, next_v, frame, depth + 1)
     next_v
 
@@ -843,9 +895,13 @@ fn ss_ast_exec_stmt(mut host: SimpleScriptAstHost, mut store: SimpleScriptAstSto
     if store.depth_exceeded: return SimpleScriptVal.none()
     match stmt.kind:
         case StmtKind.Expr(e): return ss_ast_eval_expr(host, store, e, frame, depth + 1)
-        case StmtKind.Val(name, _, e): _ss_frame_set_var(store, frame, name, ss_ast_eval_expr(host, store, e, frame, depth + 1), true)
+        case StmtKind.Val(name, _, e):
+            val v = ss_ast_eval_expr(host, store, e, frame, depth + 1)
+            if store.depth_exceeded: return SimpleScriptVal.none()
+            _ss_frame_set_var(store, frame, name, v, true)
         case StmtKind.Var(name, _, oe):
             val v = if oe.?: ss_ast_eval_expr(host, store, oe.unwrap(), frame, depth + 1) else: SimpleScriptVal.none()
+            if store.depth_exceeded: return SimpleScriptVal.none()
             _ss_frame_set_var(store, frame, name, v, true)
         case StmtKind.Assign(target, op_opt, rhs): val _ = _ss_run_assign(host, store, target, op_opt, rhs, frame, depth)
         case StmtKind.While(cond, body):
