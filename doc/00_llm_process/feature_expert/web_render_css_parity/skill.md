@@ -7602,3 +7602,21 @@ Follow-ups: Draw IR route (Vulkan parity), dashes, pattern fills, clip for clear
 - **Spec:** `inline_cross_node_kerning_chrome159_spec` (crop of the Chrome 159 frame, x 206..229, y 10..25, red channel): red (period glyph and underline off, e.g. `x=221 y=15 got 255 want 175`) -> kerning only: 2 px left (underline end) -> green. cpu_simd only: the software raster lane draws 5x7 bitmap glyphs and is not a Chrome-parity lane.
 - **Results (px over tol 8 vs Chrome 159 CPU, interim seed f43f68c218e):** 1x overview 11 -> 0; every other 1x frame byte-identical. 4x (all frames change, all improve): overview 721 -> 581, html 981 -> 933, css-layout 1623 -> 1591, css-paint 673 -> 614, forms-media 4178 -> 4112, animation 775 -> 639, evidence 131 -> 61, tab-bar 1259 -> 1116. Vulkan == cpu_simd at 1x and 4x (see PR).
 - **Traps:** a `Style` array element is a value: `_xnode_kern_pair` copies, edits and stores back (`styles[left] = st`). `font_size_milli` is 0 for an integer size: use `font_milli_of(font_size, font_size_milli)`, never test it `> 0`. `resolved_font_width` (int) is NOT `(milli + 500) / 1000` (108.500 -> 108); underline/run extents are integer layout boxes ~1 px longer than the exact width, so exact-end code guards the difference.
+
+## 2026-12-03 canvas 2D PR 4: setLineDash / getLineDash / lineDashOffset (Chrome 159 CPU raster)
+
+`stroke()` now honours `set_line_dash` / `get_line_dash` / `set_line_dash_offset`. The flattened contour (device space; dash lengths and offset scale by sqrt(|det|) like the line width) is split into dash runs before the outline is built; each run goes through `_stroke_collect` as an open polyline, so caps apply to every dash and joins survive inside a run. An odd-length array is stored repeated (getLineDash returns the repeated form, as Chrome does), negative or non-finite values are ignored, and dash + offset are saved/restored (12 stack entries per save now). A closed contour is walked as its perimeter from its first vertex. Zero-length dashes (dots with round caps) are not drawn yet.
+
+Probe `canvas_chrome/canvas_dash_probe.html` (200x40, 40x40 cells at x4); spec `canvas_dash_chrome_spec.spl`. px off (alpha |diff| > 8 of 1600) and max diff:
+
+| cell | before (solid stroke) | after |
+|---|---|---|
+| dashed line [6,4], lw 4 | 114 (255) | 31 (27) |
+| dashed arc [5,3.5], lw 3.5 | 239 (255) | 136 (120) |
+| dash offset 3 | 118 (255) | 38 (27) |
+| round caps [4,9], lw 5 | 107 (255) | 36 (40) |
+| odd array [5,3,2] | 68 (255) | 0 (0) |
+
+The arc cell keeps 136 px off: dashes line up to within about a pixel but the last dash at the start seam and the phase (Chrome measures the conic, we measure a 0.02 px chord polyline) differ. Wall time of the 5-cell probe 10.2 s (solid) -> about the same order; dashing adds only a polyline walk. Canvas specs run on the final tree: dash 7/7, clip_grad 8/8, stroke 10/10, path_fill 6/6, `canvas_api_spec` 65/71 (same 6 pre-existing failures).
+
+Page `<canvas>` Vulkan parity is NOT done here: a page canvas paints transparent and there is no script-to-frame bridge or Draw IR image resource channel (another lane owns it).

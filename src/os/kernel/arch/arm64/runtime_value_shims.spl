@@ -21,6 +21,8 @@ extern fn rt_mmio_read_u64(addr: u64) -> u64
 extern fn rt_mmio_write_u64(addr: u64, value: u64)
 extern fn rt_value_unbox_int(value: i64) -> i64
 extern fn rt_string_to_int(value: i64) -> i64
+extern fn rt_arm64_array_items_ptr(arr_ptr: u64) -> u64
+extern fn rt_arm64_array_len_ptr(arr_ptr: u64) -> i64
 
 val A64_TAG_MASK: i64 = 7
 val A64_TAG_INT: i64 = 0
@@ -43,10 +45,16 @@ fn _a64_heap_ptr(v: i64, heap_type: u64) -> u64:
     p
 
 fn _a64_array_len(p: u64) -> i64:
-    (rt_mmio_read_u32(p + 8) as u64) as i64
+    rt_arm64_array_len_ptr(p)
+
+fn _a64_array_items_base(p: u64) -> u64:
+    rt_arm64_array_items_ptr(p)
 
 fn _a64_item_at(p: u64, i: i64) -> i64:
-    rt_mmio_read_u64(p + A64_ARRAY_ITEMS + (i as u64) * 8) as i64
+    val base = _a64_array_items_base(p)
+    if base == 0:
+        return 0
+    rt_mmio_read_u64(base + (i as u64) * 8) as i64
 
 fn _a64_raw_or_encoded_int(v: i64) -> i64:
     if (v & A64_TAG_MASK) == A64_TAG_INT:
@@ -123,7 +131,7 @@ fn rt_array_data_ptr(array: i64) -> i64:
     val p = _a64_heap_ptr(array, A64_HEAP_ARRAY)
     if p == 0:
         return 0
-    (p + A64_ARRAY_ITEMS) as i64
+    _a64_array_items_base(p) as i64
 
 @export("C")
 fn rt_array_is_byte_packed(array: i64) -> i64:
@@ -137,11 +145,12 @@ fn rt_array_fill_span(array: i64, offset: i64, count: i64, value: i64) -> i64:
         return -1
     if count == 0:
         return 0
-    if offset + count > ((rt_mmio_read_u32(p + 8) as u64) as i64):
+    val base = _a64_array_items_base(p)
+    if base == 0 or offset + count > _a64_array_len(p):
         return -1
     var i: i64 = 0
     while i < count:
-        rt_mmio_write_u64(p + A64_ARRAY_ITEMS + ((offset + i) as u64) * 8, value as u64)
+        rt_mmio_write_u64(base + ((offset + i) as u64) * 8, value as u64)
         i = i + 1
     0
 
