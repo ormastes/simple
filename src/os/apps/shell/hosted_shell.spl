@@ -149,11 +149,14 @@ impl HostedShell:
 
     me feed_remote_input(input: text) -> bool:
         """Feed transport text into the hosted shell and execute complete lines."""
-        for ch in input:
-            self.input_buffer = "{self.input_buffer}{ch}"
-            if self.check_input():
-                if not self.process_pending():
-                    return false
+        val max_in: i64 = 65536
+        if input != "" and self.input_buffer.byte_len() < max_in:
+            val remain = max_in - self.input_buffer.byte_len()
+            val piece = if input.byte_len() > remain: input.slice(0, remain) else: input
+            self.input_buffer = "{self.input_buffer}{piece}"
+        while self.check_input():
+            if not self.process_pending():
+                return false
         self.running
 
     me take_remote_output() -> text:
@@ -169,10 +172,13 @@ impl HostedShell:
         val nl = _host_find_char(self.input_buffer, "\n")
         if nl >= 0:
             val line = self.input_buffer.slice(0, nl + 1)
-            self.input_buffer = self.input_buffer.slice(nl + 1, self.input_buffer.len())
+            self.input_buffer = self.input_buffer.slice(nl + 1, self.input_buffer.byte_len())
             val cmd_line = line.trim()
             if cmd_line != "":
-                self.history = self.history.push(cmd_line)
+                val max_hist: i64 = 1000
+                if self.history.len() >= max_hist:
+                    self.history = self.history.slice(max_hist / 2, self.history.len())
+                self.history.push(cmd_line)
                 self._write_inline("\n")
                 self.execute(cmd_line)
             else:
@@ -183,25 +189,40 @@ impl HostedShell:
     fn parse_command(input: text) -> [text]:
         shell_parse_command(input)
 
+    me _append_output_bounded(s: text):
+        val max_out: i64 = 262144
+        val cur_b = self.output_buffer.byte_len()
+        val add_b = s.byte_len()
+        if cur_b + add_b <= max_out:
+            self.output_buffer = "{self.output_buffer}{s}"
+        else:
+            val combined = "{self.output_buffer}{s}"
+            val c_len = combined.byte_len()
+            val keep_start = if c_len > max_out: c_len - max_out else: 0
+            self.output_buffer = combined.slice(keep_start, c_len)
+
     me _write_inline(s: text):
         if self.capture_mode:
-            self.capture_lines = self.capture_lines.push(s)
+            self.capture_lines.push(s)
         else:
-            self.output_buffer = "{self.output_buffer}{s}"
+            self._append_output_bounded(s)
 
     me _write_line(line: text):
         if self.capture_mode:
-            self.capture_lines = self.capture_lines.push(line)
+            self.capture_lines.push(line)
         else:
-            self.output_buffer = "{self.output_buffer}{line}\n"
-        self.output_lines = self.output_lines.push(line)
+            self._append_output_bounded("{line}\n")
+        val max_lines: i64 = 4096
+        if self.output_lines.len() >= max_lines:
+            self.output_lines = self.output_lines.slice(max_lines / 2, self.output_lines.len())
+        self.output_lines.push(line)
 
     me _write_error(msg: text):
         val esc = "\u{001b}"
         if self.capture_mode:
-            self.capture_lines = self.capture_lines.push(msg)
+            self.capture_lines.push(msg)
         else:
-            self.output_buffer = "{self.output_buffer}{esc}[31m{msg}{esc}[0m\n"
+            self._append_output_bounded("{esc}[31m{msg}{esc}[0m\n")
 
     fn _get_env(key: text) -> text:
         for pair in self.env:
@@ -210,17 +231,15 @@ impl HostedShell:
         ""
 
     me _set_env(key: text, value: text):
-        var new_env: [(text, text)] = []
-        var found = false
-        for pair in self.env:
-            if pair.0 == key:
-                new_env = new_env.push((key, value))
-                found = true
-            else:
-                new_env = new_env.push(pair)
-        if not found:
-            new_env = new_env.push((key, value))
-        self.env = new_env
+        var i: i64 = 0
+        val n = self.env.len()
+        while i < n:
+            if self.env[i].0 == key:
+                self.env[i] = (key, value)
+                shell_host_export(key, value)
+                return
+            i = i + 1
+        self.env.push((key, value))
         shell_host_export(key, value)
 
     fn _resolve_path(path: text) -> text:
@@ -229,7 +248,7 @@ impl HostedShell:
         if path == "~":
             return self._get_env("HOME")
         if path.starts_with("~/"):
-            return "{self._get_env("HOME")}{path.slice(1, path.len())}"
+            return "{self._get_env("HOME")}{path.slice(1, path.byte_len())}"
         if path == "..":
             return shell_parent_path(self.cwd)
         if path == ".":
@@ -238,36 +257,43 @@ impl HostedShell:
         path_normalize(full)
 
     me _expand_cmd_substitution(s: text) -> text:
-        var result = ""
-        var i = 0
-        while i < s.len():
+        var parts: [text] = []
+        var i: i64 = 0
+        val slen = s.byte_len()
+        while i < slen:
             val ch = s.slice(i, i + 1)
-            if ch == "$" and i + 1 < s.len() and s.slice(i + 1, i + 2) == "(":
+            if ch == "$" and i + 1 < slen and s.slice(i + 1, i + 2) == "(":
                 var depth = 1
                 var j = i + 2
-                while j < s.len() and depth > 0:
+                while j < slen and depth > 0:
                     val jch = s.slice(j, j + 1)
                     if jch == "(":
                         depth = depth + 1
                     elif jch == ")":
                         depth = depth - 1
                     j = j + 1
+                if depth != 0:
+                    parts.push(s.slice(i, slen))
+                    break
                 val inner = s.slice(i + 2, j - 1)
                 val output = self.execute_capture(inner)
-                result = "{result}{output}"
+                parts.push(output)
                 i = j
             elif ch == "`":
                 var j = i + 1
-                while j < s.len() and s.slice(j, j + 1) != "`":
+                while j < slen and s.slice(j, j + 1) != "`":
                     j = j + 1
+                if j >= slen:
+                    parts.push(s.slice(i, slen))
+                    break
                 val inner = s.slice(i + 1, j)
                 val output = self.execute_capture(inner)
-                result = "{result}{output}"
+                parts.push(output)
                 i = j + 1
             else:
-                result = "{result}{ch}"
+                parts.push(ch)
                 i = i + 1
-        result
+        parts.join("")
 
     me execute_capture(cmd: text) -> text:
         val trimmed = cmd.trim()
