@@ -31,3 +31,7 @@ Those required checks are tracked in
 The compiled native probe additionally requires parser-call delta zero on
 consume and one on publish/reparse, a valid target receipt, and AST literal 73.
 Trace lines and a directory mount alone never count as semantic hydration.
+
+The disabled-storage scenario captures a real parsed module, clears the shared
+cache root and attempts to store it with an absolute source path. The storage
+owner must decline the publish. The original environment is restored.
