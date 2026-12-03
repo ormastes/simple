@@ -10545,6 +10545,81 @@ fn suffix_index_keeps_leading_underscore_of_private_helper() {
 }
 
 #[test]
+fn suffix_of_dot_escaped_private_method_never_splits_inside_dot_escape() {
+    use super::imports::{build_suffix_index, resolve_by_suffix, suffix_of};
+    let priv_method = "lib__common__exec_contract__profile_key__ProfileTable_dot__index_of".to_string();
+    assert_eq!(suffix_of(&priv_method), Some("ProfileTable_dot__index_of"));
+    assert_eq!(
+        suffix_of("pkg__mod__Owner_dot___priv"),
+        Some("Owner_dot___priv")
+    );
+    assert_eq!(suffix_of("a_dot_b__Foo"), Some("Foo"));
+    assert_eq!(suffix_of("ProfileTable_dot__index_of"), None);
+    assert_eq!(suffix_of("_dot__foo"), None);
+
+    let mut all = std::collections::HashMap::new();
+    all.insert("ProfileTable._index_of".to_string(), vec![priv_method]);
+    let index = build_suffix_index(&all);
+    assert!(index.get("index_of").is_none());
+    assert!(index.get("_index_of").is_none());
+    assert_eq!(resolve_by_suffix("str.last_index_of", &index), None);
+}
+
+#[test]
+fn mangle_mir_preserves_text_last_index_of_even_with_profile_table_import() {
+    let mut mir = crate::mir::MirModule::new();
+    let mut func = crate::mir::MirFunction::new(
+        "main".to_string(),
+        crate::hir::TypeId::VOID,
+        simple_parser::Visibility::Private,
+    );
+    func.blocks[0].instructions.push(crate::mir::MirInst::MethodCallStatic {
+        dest: Some(crate::mir::VReg(1)),
+        receiver: crate::mir::VReg(0),
+        func_name: "str.last_index_of".to_string(),
+        args: vec![],
+    });
+    func.blocks[0].instructions.push(crate::mir::MirInst::MethodCallStatic {
+        dest: Some(crate::mir::VReg(2)),
+        receiver: crate::mir::VReg(0),
+        func_name: "last_index_of".to_string(),
+        args: vec![],
+    });
+    func.blocks[0].terminator = crate::mir::Terminator::Return(None);
+    mir.functions.push(func);
+
+    let priv_method = "lib__common__exec_contract__profile_key__ProfileTable_dot__index_of".to_string();
+    let import_map = std::collections::HashMap::from([
+        ("ProfileTable._index_of".to_string(), priv_method.clone()),
+    ]);
+    let suffix_index = std::collections::HashMap::from([
+        ("index_of".to_string(), vec!["other__mod__index_of".to_string()]),
+        ("of".to_string(), vec!["other__mod__of".to_string()]),
+        ("ProfileTable_dot__index_of".to_string(), vec![priv_method]),
+    ]);
+    super::mangle::mangle_mir(
+        &mut mir,
+        "lib__nogc_sync_mut__io__disk_bound",
+        true,
+        &import_map,
+        &std::collections::HashSet::new(),
+        &std::collections::HashMap::new(),
+        &suffix_index,
+    );
+
+    match (&mir.functions[0].blocks[0].instructions[0], &mir.functions[0].blocks[0].instructions[1]) {
+        (
+            crate::mir::MirInst::MethodCallStatic { func_name: qual, .. },
+            crate::mir::MirInst::MethodCallStatic { func_name: bare, .. },
+        ) => {
+            assert_eq!(qual, "str.last_index_of");
+            assert_eq!(bare, "last_index_of");
+        }
+        other => panic!("expected static method calls, got {other:?}"),
+    }
+}
+
+#[test]
 fn core_c_vector_provider_pin_is_validated_and_scoped_to_the_loader_tu() {
     use super::tools::{
         core_c_vector_provider_pin, core_c_vector_provider_pin_define,
