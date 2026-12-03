@@ -569,6 +569,9 @@ measurement executed in this zero-build lane).
 - **Twin does not yet port Lane W (`Result<Struct, E>` / `Option<Struct>` wrapper + payload release, `rt_enum_release_fresh`).**
 - Generic `fn gen<T>(x: T) -> T: x` returns an alias of a struct argument:
   `generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md`.
+- ~~Nested-of-nested inner leak (`Top.mid.leaf`, one level of inner frees
+  only)~~: fixed in the seed, see "Two-level inner free" below. Pure-Simple
+  twin not ported.
 
 ## Lane N: nested inner free (2026-12-03) -- NOT implemented, design + tests only
 
@@ -1045,3 +1048,56 @@ the re-counted expectations; every negative passed), green after.
 (`deref_assignment_after_multiline_call_lowers_to_mir`, unrelated, as
 before; fixed since by #13958). Pure-Simple twin: none of the three is
 ported.
+
+## Two-level inner free (2026-12-03, seed)
+
+`Top(mid: Mid(leaf: Leaf(v: n), k: n), n: n)` returned fresh leaked its
+innermost block: the inner-free plan was a flat `(field index, type)` list,
+so only `Top.mid` was freed with `Top`. One block per dropped or
+scalar-read `make_top(i)`, two per `relay_top(make_top(i))` (the relay
+result's and the temporary's `leaf`).
+
+The plan is now a tree, `returned_struct_free::InnerFree { index, ty,
+nested }`:
+
+- literal leaf (`literal_inner_fields`): an inline struct literal of the
+  field's value-struct type is listed, and so are its own inline literal
+  fields, at every level. Each such block is built in place or deep-copied
+  at site F, so only its enclosing block holds it;
+- relay leaf and entry copies (`entry_copy_deep_value_fields`): the tree
+  of `struct_deep_fields`, the same `AggregateFieldCopy.nested` tree the
+  entry copy's `AggregateCopy` copies, so every listed level is a fresh
+  block of the copy;
+- every intersection (result leaves, overloads, the arg-temp
+  `fresh_inner_fields ∩ entry copy`) is recursive (`intersect_inner`);
+- `emit_guarded_struct_free_with_inner` recurses: each field's own listed
+  sub-fields are freed (behind their own heap-tag checks) before the field.
+
+The caller proofs are unchanged and already depth-independent: every mention
+is a field chain ending in a primitive scalar, so `r.mid.leaf` (bound,
+stashed, passed) or `r.mid` (returned, pushed) keeps every inner level.
+Intended count change: `returned_struct_free.rs` `drop_aliases` 2 -> 3 (its
+entry copy of `h: Holder` now also frees `h.m.inner`).
+
+Tests: `compiler/tests/returned_struct_deep_inner_free.rs` (5 positive, 3
+negative groups; red first: 6 failed / 2 passed on the base lowering).
+
+Evidence (seed `native-build` via `SIMPLE_NATIVE_BUILD_RUST=1`, cranelift, C
+runtime, aarch64). Base `ebdabc4367b` (seed sha256
+`6f657eac070a36d5`) vs this change (`36da2fe3b1aae3ba`), 2M iterations,
+live blocks from an `LD_PRELOAD` malloc shim (live set, 0 unknown/double
+frees in every row), max RSS from `/usr/bin/time`:
+
+| probe | live blocks base -> new | max RSS base -> new | wall base -> new |
+|---|---|---|---|
+| `make_top(i)` dropped | 2,000,008 -> 8 | 145 -> 1.1 MB | 0.87 -> 0.54 s |
+| `val r = make_top(i)`, `r.mid.leaf.v` | 2,000,008 -> 8 | 145 -> 1.1 MB | 0.82 -> 0.47 s |
+| `val r = relay_top(make_top(i))`, `r.mid.k` | 4,000,008 -> 8 | 289 -> 1.3 MB | 1.87 -> 0.89 s |
+
+UAF probe (`uaf1.spl`, 20,000 iterations, 8 kept allocations between each
+free and the next read): dropped / scalar-read / relayed / arg-temp /
+`Ok`-wrapped two-level results, plus a leaf read out and stashed, a `Mid`
+returned through its parent, and a relay that stashes `t.mid.leaf`. Output is
+byte-identical on base and new seeds in plain native, `SIMPLE_MEM_HARDEN=1`
+and `MALLOC_CHECK_=3 MALLOC_PERTURB_=165`; the shim reports 220,000 more
+frees (11 per iteration), 0 unknown frees.

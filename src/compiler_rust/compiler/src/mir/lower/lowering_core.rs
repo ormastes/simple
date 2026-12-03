@@ -406,7 +406,7 @@ pub struct MirLowerer<'a> {
     pub(super) fresh_wrapped_returns: HashMap<String, TypeId>,
     /// `fresh_struct_returns` members whose result's listed inner value-struct
     /// fields are inline literals only it holds (`compute_fresh_inner_fields`).
-    pub(super) fresh_inner_fields: HashMap<String, Vec<(usize, TypeId)>>,
+    pub(super) fresh_inner_fields: HashMap<String, Vec<super::returned_struct_free::InnerFree>>,
     /// By-value struct parameters whose incoming block the callee never
     /// keeps (`returned_struct_free::compute_entry_copy_params`): a fresh
     /// struct passed there is freed by the caller after the call.
@@ -575,7 +575,7 @@ struct ParamCopyFree {
     copy: VReg,
     ty: TypeId,
     /// Deep-copied inner value-struct fields freed with the outer block.
-    inner: Vec<(usize, TypeId)>,
+    inner: Vec<super::returned_struct_free::InnerFree>,
 }
 
 impl<'a> MirLowerer<'a> {
@@ -1314,8 +1314,9 @@ impl<'a> MirLowerer<'a> {
 
     /// Field slots of struct `ty` that `copy_if_value_type` deep-copies into
     /// a block of their own (the `AggregateCopy::deep_fields` word indices),
-    /// with each field's type.
-    pub(super) fn entry_copy_deep_value_fields(&self, ty: TypeId) -> Vec<(usize, TypeId)> {
+    /// with each field's type and, below it, the slots of that block the
+    /// same copy deep-copies (`AggregateFieldCopy::nested`).
+    pub(super) fn entry_copy_deep_value_fields(&self, ty: TypeId) -> Vec<super::returned_struct_free::InnerFree> {
         let Some(registry) = self.type_registry else {
             return Vec::new();
         };
@@ -1327,9 +1328,27 @@ impl<'a> MirLowerer<'a> {
         };
         let mut path = vec![name];
         let deep = Self::struct_deep_fields(registry, &self.type_value_kinds, fields, &mut path);
-        deep.iter()
-            .filter_map(|d| fields.get(d.word_index as usize).map(|(_, fty)| (d.word_index as usize, *fty)))
-            .collect()
+        fn tree(
+            registry: &crate::hir::TypeRegistry,
+            fields: &[(String, TypeId)],
+            deep: &[crate::mir::AggregateFieldCopy],
+        ) -> Vec<super::returned_struct_free::InnerFree> {
+            deep.iter()
+                .filter_map(|d| {
+                    let (_, fty) = fields.get(d.word_index as usize)?;
+                    let nested = match registry.get(*fty) {
+                        Some(crate::hir::HirType::Struct { fields: sub, .. }) => tree(registry, sub, &d.nested),
+                        _ => Vec::new(),
+                    };
+                    Some(super::returned_struct_free::InnerFree {
+                        index: d.word_index as usize,
+                        ty: *fty,
+                        nested,
+                    })
+                })
+                .collect()
+        }
+        tree(registry, fields, &deep)
     }
 
     /// `true` when `copy_if_value_type` copies a value of type `ty`: a

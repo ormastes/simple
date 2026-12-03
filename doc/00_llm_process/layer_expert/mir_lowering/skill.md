@@ -1258,6 +1258,18 @@ twin" in `doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`.
 Tests: `struct_literal_inline_field_in_place.rs`,
 `struct_param_copy_exit_free.rs`, `returned_result_free.rs`.
 
+## Inner-free plans are trees (seed, 2026-12-03)
+
+`fresh_inner_fields`, `entry_copy_deep_value_fields` and `ParamCopyFree::inner`
+hold `returned_struct_free::InnerFree { index, ty, nested }`, not flat
+`(index, type)` pairs. Literal leaves list every level of inline literal
+(`literal_inner_fields`); entry copies list the `AggregateFieldCopy.nested`
+tree of `struct_deep_fields`. Combine plans only with `intersect_inner`
+(recursive); `Vec::contains` on trees silently drops whole fields.
+`emit_guarded_struct_free_with_inner` frees children first. Caller proofs
+(scalar field chains) are depth-independent. Tests:
+`returned_struct_deep_inner_free.rs`.
+
 
 ## 2026-12-03 — pure-Simple twin, slice 2: factory results, lends, loop exits (todo 611)
 

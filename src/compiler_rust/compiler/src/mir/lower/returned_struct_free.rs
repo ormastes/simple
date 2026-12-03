@@ -696,7 +696,7 @@ pub(crate) fn compute_struct_return_releases(
     func: &HirFunction,
     fresh: &HashMap<String, TypeId>,
     wrapped: &HashMap<String, TypeId>,
-    inner: &HashMap<String, Vec<(usize, TypeId)>>,
+    inner: &HashMap<String, Vec<InnerFree>>,
     entry_copy_params: &HashMap<String, Vec<Option<TypeId>>>,
 ) -> StructReturnReleases {
     let mut plan = StructReturnReleases::default();
@@ -884,21 +884,67 @@ fn wrapped_read_exempt(body: &[HirStmt], l: usize) -> HashSet<*const HirExpr> {
     out
 }
 
+/// An inner value-struct field block freed with the block that holds it:
+/// word `index` of the owner, of type `ty`, and the blocks `nested` below it,
+/// freed first (`emit_guarded_struct_free_with_inner`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InnerFree {
+    pub index: usize,
+    pub ty: TypeId,
+    pub nested: Vec<InnerFree>,
+}
+
+/// The fields listed in both `a` and `b`, and below each the sub-fields
+/// listed in both.
+pub(crate) fn intersect_inner(a: &[InnerFree], b: &[InnerFree]) -> Vec<InnerFree> {
+    a.iter()
+        .filter_map(|x| {
+            b.iter().find(|y| y.index == x.index && y.ty == x.ty).map(|y| InnerFree {
+                index: x.index,
+                ty: x.ty,
+                nested: intersect_inner(&x.nested, &y.nested),
+            })
+        })
+        .collect()
+}
+
+/// Fields of a struct literal whose initializer is itself an inline struct
+/// literal of exactly the field's value-struct type, and below each the same
+/// for that literal's own fields. Such a block is built in place
+/// (`is_inline_struct_literal_block`) or, failing that, snapshotted by a deep
+/// site-F copy: either way only the enclosing block holds it.
+pub(crate) fn literal_inner_fields(fields: &[HirExpr], value_struct: &dyn Fn(TypeId) -> bool) -> Vec<InnerFree> {
+    fields
+        .iter()
+        .enumerate()
+        .filter_map(|(index, f)| match &f.kind {
+            HirExprKind::StructInit { ty, fields: sub } if *ty == f.ty && value_struct(f.ty) => Some(InnerFree {
+                index,
+                ty: f.ty,
+                nested: literal_inner_fields(sub, value_struct),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Inner value-struct fields of a `fresh` callee's result that only the
 /// result block holds: every result leaf of every definition is a struct
 /// literal written directly as the result (never a local, so nothing in the
 /// callee can have read the inner block out), and field `i` of each is itself
 /// an inline struct literal of a value-struct type (`value_struct`, the site-F
 /// copy gate: `lower_struct_init_expr` snapshots it into a block of its own,
-/// and the literal it copies has no other holder). One level only.
+/// and the literal it copies has no other holder). Every level of inline
+/// literal is listed ([`literal_inner_fields`]); a relay leaf lists the
+/// entry copy's deep-copied fields at every level.
 pub(crate) fn compute_fresh_inner_fields(
     functions: &[HirFunction],
     fresh: &HashMap<String, TypeId>,
     value_struct: &dyn Fn(TypeId) -> bool,
-    entry_copy_inner: &dyn Fn(TypeId) -> Vec<(usize, TypeId)>,
+    entry_copy_inner: &dyn Fn(TypeId) -> Vec<InnerFree>,
     wrapped: Option<&dyn Fn(TypeId) -> Option<WrappedStruct>>,
-) -> HashMap<String, Vec<(usize, TypeId)>> {
-    let mut out: HashMap<String, Vec<(usize, TypeId)>> = HashMap::new();
+) -> HashMap<String, Vec<InnerFree>> {
+    let mut out: HashMap<String, Vec<InnerFree>> = HashMap::new();
     let mut rejected: HashSet<String> = HashSet::new();
     for def in functions {
         let Some(&ret) = fresh.get(def.name.as_str()) else {
@@ -932,7 +978,7 @@ pub(crate) fn compute_fresh_inner_fields(
             if leaves.is_empty() {
                 return None;
             }
-            let mut common: Option<Vec<(usize, TypeId)>> = None;
+            let mut common: Option<Vec<InnerFree>> = None;
             let leaf_ptrs: HashSet<*const HirExpr> = leaves.iter().map(|l| *l as *const HirExpr).collect();
             for leaf in leaves {
                 // Relay shape: the leaf is a by-value parameter. `fresh` already
@@ -950,7 +996,7 @@ pub(crate) fn compute_fresh_inner_fields(
                         let here = entry_copy_inner(ret);
                         common = Some(match common {
                             None => here,
-                            Some(c) => c.into_iter().filter(|x| here.contains(x)).collect(),
+                            Some(c) => intersect_inner(&c, &here),
                         });
                         continue;
                     }
@@ -962,15 +1008,10 @@ pub(crate) fn compute_fresh_inner_fields(
                 if *ty != ret {
                     return None;
                 }
-                let here: Vec<(usize, TypeId)> = fields
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, f)| matches!(f.kind, HirExprKind::StructInit { ty, .. } if ty == f.ty) && value_struct(f.ty))
-                    .map(|(i, f)| (i, f.ty))
-                    .collect();
+                let here = literal_inner_fields(fields, value_struct);
                 common = Some(match common {
                     None => here,
-                    Some(c) => c.into_iter().filter(|x| here.contains(x)).collect(),
+                    Some(c) => intersect_inner(&c, &here),
                 });
             }
             common
@@ -979,7 +1020,7 @@ pub(crate) fn compute_fresh_inner_fields(
             Some(f) if !f.is_empty() => {
                 // Overloads under one name must all agree.
                 let entry = out.entry(def.name.clone()).or_insert_with(|| f.clone());
-                entry.retain(|x| f.contains(x));
+                *entry = intersect_inner(entry, &f);
                 if entry.is_empty() {
                     out.remove(&def.name);
                     rejected.insert(def.name.clone());
