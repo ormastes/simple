@@ -1,4 +1,5 @@
 #include "coff_object.h"
+#include "coff_module_private.h"
 #include <llvm-c/Analysis.h>
 #include <llvm-c/Core.h>
 #include <llvm-c/IRReader.h>
@@ -23,9 +24,9 @@ static BOOL CALLBACK initialize_x86(PINIT_ONCE once, PVOID arg, PVOID *context) 
 
 void simple_llvm_coff_free(void *object) { free(object); }
 
-int simple_llvm_coff_object(const char *ir, size_t length, const char *triple,
+int simple_coff_with_module(const char *ir, size_t length, const char *triple,
                             const char *cpu, const char *features,
-                            void **object, size_t *object_size) {
+                            void **object, size_t *object_size, simple_coff_emitter emit) {
     if (!object || !object_size) return 0;
     *object = NULL;
     *object_size = 0;
@@ -40,12 +41,7 @@ int simple_llvm_coff_object(const char *ir, size_t length, const char *triple,
     LLVMContextRef context = LLVMContextCreate();
     LLVMMemoryBufferRef input = LLVMCreateMemoryBufferWithMemoryRangeCopy(ir, length, "simple");
     LLVMModuleRef module = NULL;
-    LLVMTargetMachineRef machine = NULL;
-    LLVMTargetDataRef layout = NULL;
-    LLVMMemoryBufferRef output = NULL;
     char *message = NULL;
-    char *layout_text = NULL;
-    LLVMTargetRef target;
     if (LLVMParseIRInContext2(context, input, &module, &message)) goto cleanup;
     if (strcmp(LLVMGetTarget(module), triple)) goto cleanup;
     if (LLVMVerifyModule(module, LLVMReturnStatusAction, NULL)) goto cleanup;
@@ -57,6 +53,23 @@ int simple_llvm_coff_object(const char *ir, size_t length, const char *triple,
                 goto cleanup;
         }
     }
+    emit(module, triple, cpu, features, object, object_size);
+cleanup:
+    if (message) LLVMDisposeMessage(message);
+    if (module) LLVMDisposeModule(module);
+    LLVMDisposeMemoryBuffer(input);
+    LLVMContextDispose(context);
+    return *object != NULL;
+}
+
+static void emit_default(LLVMModuleRef module, const char *triple, const char *cpu,
+                         const char *features, void **object, size_t *object_size) {
+    LLVMTargetMachineRef machine = NULL;
+    LLVMTargetDataRef layout = NULL;
+    LLVMMemoryBufferRef output = NULL;
+    char *message = NULL;
+    char *layout_text = NULL;
+    LLVMTargetRef target;
     if (LLVMGetTargetFromTriple(triple, &target, &message)) goto cleanup;
     machine = LLVMCreateTargetMachine(target, triple, cpu, features, LLVMCodeGenLevelNone,
                                       LLVMRelocDefault, LLVMCodeModelDefault);
@@ -79,8 +92,11 @@ cleanup:
     if (layout) LLVMDisposeTargetData(layout);
     if (machine) LLVMDisposeTargetMachine(machine);
     if (message) LLVMDisposeMessage(message);
-    if (module) LLVMDisposeModule(module);
-    LLVMDisposeMemoryBuffer(input);
-    LLVMContextDispose(context);
-    return *object != NULL;
+}
+
+int simple_llvm_coff_object(const char *ir, size_t length, const char *triple,
+                            const char *cpu, const char *features,
+                            void **object, size_t *object_size) {
+    return simple_coff_with_module(ir, length, triple, cpu, features, object, object_size,
+                                   emit_default);
 }
