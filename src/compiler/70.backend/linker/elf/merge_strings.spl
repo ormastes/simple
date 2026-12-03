@@ -30,27 +30,29 @@ struct ElfMergePlan:
     metadata_compatible: bool
     section_entries: {text: [i64]} = {}   # "obj:sec" -> entry indices, input order
 
-fn _same_bytes(pool: [u8], at: i64, value: [u8]) -> bool:
-    if at < 0 or at + value.len() > pool.len():
+fn _same_bytes(pool: [u8], at: i64, raw: [u8], src_start: i64, length: i64) -> bool:
+    if at < 0 or at + length > pool.len():
         return false
     var i: i64 = 0
-    while i < value.len():
-        if pool[at + i] != value[i]:
+    while i < length:
+        if (pool[at + i] as i64) != ((raw[src_start + i] as i64) & 0xff):
             return false
         i = i + 1
     true
 
-fn _fragment_hash(value: [u8], entsize: i64, strings: bool) -> i64:
+fn _fragment_hash(raw: [u8], src_start: i64, length: i64, entsize: i64, strings: bool) -> i64:
     var hash: i64 = (5381 * 33 + entsize) & 0xffffffff
     if strings:
         hash = (hash * 33 + 1) & 0xffffffff
-    for byte in value:
-        hash = (hash * 33 + (byte as i64)) & 0xffffffff
+    var i: i64 = 0
+    while i < length:
+        hash = (hash * 33 + ((raw[src_start + i] as i64) & 0xff)) & 0xffffffff
+        i = i + 1
     hash
 
-fn _find_fragment(pool: [u8], starts: [i64], value: [u8], alignment: i64) -> i64:
+fn _find_fragment(pool: [u8], starts: [i64], raw: [u8], src_start: i64, length: i64, alignment: i64) -> i64:
     for at in starts:
-        if at % alignment == 0 and _same_bytes(pool, at, value):
+        if at % alignment == 0 and _same_bytes(pool, at, raw, src_start, length):
             return at
     -1
 
@@ -136,45 +138,51 @@ fn elf_merge_sections(objects: [ElfObject], live: [[bool]]) -> Result<ElfMergePl
                     plan_strings = strings
                 else if plan_entsize != entsize or plan_strings != strings:
                     metadata_compatible = false
+                var listed: [i64] = []
                 var begin: i64 = 0
                 var cursor: i64 = 0
                 while cursor < sec.sh_size:
                     val at_end = if strings:
-                        _merge_string_unit_ends(obj.raw, sec.sh_addr, cursor, entsize)
+                        if entsize == 1:
+                            (obj.raw[sec.sh_addr + cursor] as i64) == 0
+                        else:
+                            _merge_string_unit_ends(obj.raw, sec.sh_addr, cursor, entsize)
                     else:
                         cursor - begin + 1 == entsize
                     if at_end:
-                        # Narrow byte by byte: elf_boot_link parses [i64] object
-                        # bytes, and a raw slice of those extends into the [u8]
-                        # pool as a silent no-op under `simple run` (empty pool,
-                        # every merge reference at offset 0 — the arm64 kernel).
-                        var value: [u8] = []
-                        var vb = sec.sh_addr + begin
-                        while vb <= sec.sh_addr + cursor:
-                            value.push(obj.raw[vb] as u8)
-                            vb = vb + 1
-                        val hash = _fragment_hash(value, entsize, strings)
-                        var candidates: [i64] = []
+                        val src_start = sec.sh_addr + begin
+                        val entity_len = cursor - begin + 1
+                        val hash = _fragment_hash(obj.raw, src_start, entity_len, entsize, strings)
+                        var output: i64 = -1
                         if buckets.has(hash):
-                            candidates = buckets[hash]
-                        var output = _find_fragment(data, candidates, value, entity_alignment)
+                            output = _find_fragment(data, buckets[hash], obj.raw, src_start, entity_len, entity_alignment)
                         if output < 0:
                             output = _align_up(data.len(), entity_alignment)
                             while data.len() < output:
                                 data.push(0u8)
-                            buckets[hash] = candidates.push(output)
-                            data.extend(value)
-                        val entry_key = "{oi}:{si}"
-                        var listed: [i64] = []
-                        if section_entries.has(entry_key): listed = section_entries[entry_key]
+                            if buckets.has(hash):
+                                var candidates = buckets[hash]
+                                candidates.push(output)
+                                buckets[hash] = candidates
+                            else:
+                                buckets[hash] = [output]
+                            # Narrow byte by byte on miss: elf_boot_link parses [i64] object
+                            # bytes, and a raw slice of those extends into the [u8]
+                            # pool as a silent no-op under `simple run`.
+                            var vb = src_start
+                            val vend = src_start + entity_len
+                            while vb < vend:
+                                data.push(obj.raw[vb] as u8)
+                                vb = vb + 1
                         listed.push(entries.len())
-                        section_entries[entry_key] = listed
                         entries.push(ElfMergeEntry(obj_idx: oi, section_idx: si,
-                            input_offset: begin, size: cursor - begin + 1, output_offset: output))
+                            input_offset: begin, size: entity_len, output_offset: output))
                         begin = cursor + 1
                     cursor = cursor + 1
                 if strings and begin != sec.sh_size:
                     return Err("object {oi}: merge-string section {elf_section_name(obj, si)} is not NUL terminated")
+                if listed.len() > 0:
+                    section_entries["{oi}:{si}"] = listed
             si = si + 1
         oi = oi + 1
     Ok(ElfMergePlan(data: data, entries: entries, has_sections: has_sections,

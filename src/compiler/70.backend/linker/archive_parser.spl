@@ -87,6 +87,12 @@ fn ar_read_be_u32(bytes: [u8], offset: i64) -> i64:
     val b3 = bytes[offset + 3] as i64
     (b0 * 16777216) + (b1 * 65536) + (b2 * 256) + b3
 
+"""Read a big-endian u64 from bytes at offset, return as i64."""
+fn ar_read_be_u64(bytes: [u8], offset: i64) -> i64:
+    val hi = ar_read_be_u32(bytes, offset)
+    val lo = ar_read_be_u32(bytes, offset + 4)
+    (hi << 32) | lo
+
 """Parse a decimal ASCII integer from bytes[offset .. offset+AR_SIZE_LEN], skipping spaces."""
 pub fn ar_parse_size(bytes: [u8], offset: i64) -> i64:
     var result: i64 = 0
@@ -118,16 +124,34 @@ Extract text from bytes[offset .. offset+max_len], stopping at first space (0x20
 NUL (0x00), or newline (0x0A).
 """
 fn ar_bytes_to_text_raw(bytes: [u8], offset: i64, max_len: i64) -> text:
-    var result = ""
+    val limit = if offset + max_len < bytes.len(): offset + max_len else: bytes.len()
     var i = offset
-    val end = offset + max_len
-    while i < end:
+    var ascii_clean = true
+    while i < limit:
         val b = bytes[i] as i64
         if b == 0x20 or b == 0x00 or b == 0x0A:
-            return result
-        result = result + ar_byte_to_char(b)
+            break
+        if b < 32 or b > 126:
+            ascii_clean = false
         i = i + 1
-    result
+    if i <= offset:
+        return ""
+    if ascii_clean:
+        match linker_name_text(bytes[offset:i], "ar header name"):
+            case Ok(v): return v
+            case Err(_): pass
+    var clean: [u8] = []
+    var j = offset
+    while j < i:
+        val b = bytes[j] as i64
+        if b >= 32 and b <= 126:
+            clean.push(b as u8)
+        else:
+            clean.push(0x3F as u8)
+        j = j + 1
+    match linker_name_text(clean, "ar header name"):
+        case Ok(v): v
+        case Err(_): ""
 
 """Look up a long name in the extended name table starting at byte offset n."""
 fn ar_lookup_extended_name(name_table: text, n: i64) -> text:
@@ -173,18 +197,11 @@ fn ar_name_table_text(bytes: [u8], offset: i64, size: i64) -> text:
 fn ar_parse_decimal_text(s: text) -> i64:
     var result: i64 = 0
     var i = 0
-    while i < s.len():
-        val ch = s[i:i + 1]
-        if ch == "0": result = result * 10 + 0
-        elif ch == "1": result = result * 10 + 1
-        elif ch == "2": result = result * 10 + 2
-        elif ch == "3": result = result * 10 + 3
-        elif ch == "4": result = result * 10 + 4
-        elif ch == "5": result = result * 10 + 5
-        elif ch == "6": result = result * 10 + 6
-        elif ch == "7": result = result * 10 + 7
-        elif ch == "8": result = result * 10 + 8
-        elif ch == "9": result = result * 10 + 9
+    val slen = s.byte_len()
+    while i < slen:
+        val b = s.byte_at(i)
+        if b >= 48 and b <= 57:
+            result = result * 10 + (b - 48)
         i = i + 1
     result
 
@@ -215,23 +232,24 @@ Name field is bytes[offset .. offset+16]:
 pub fn ar_parse_name(bytes: [u8], offset: i64, name_table: text?) -> text:
     val raw = ar_bytes_to_text_raw(bytes, offset, AR_NAME_SIZE)
 
-    # Special names: "/" (symbol index) or "//" (extended name table)
-    if raw == "/" or raw == "//":
+    # Special names: "/" (symbol index), "//" (extended name table), "/SYM64/" (64-bit symbol index)
+    if raw == "/" or raw == "//" or raw == "/SYM64/":
         return raw
 
     # Extended name reference: "/N" where N is a decimal offset
-    if raw.len() >= 2 and raw[0:1] == "/":
-        val rest = raw[1..]
-        # Verify rest is all digits
-        var all_digits = rest.len() > 0
-        var di = 0
-        while di < rest.len():
-            val c = rest[di:di + 1]
-            if c < "0" or c > "9":
+    val rlen = raw.byte_len()
+    if rlen >= 2 and raw.byte_at(0) == 47:
+        var all_digits = true
+        var ext_offset: i64 = 0
+        var di = 1
+        while di < rlen:
+            val b = raw.byte_at(di)
+            if b < 48 or b > 57:
                 all_digits = false
+                break
+            ext_offset = ext_offset * 10 + (b - 48)
             di = di + 1
         if all_digits:
-            val ext_offset = ar_parse_decimal_text(rest)
             match name_table:
                 case Some(nt):
                     return ar_lookup_extended_name(nt, ext_offset)
@@ -285,30 +303,10 @@ pub fn ar_parse(bytes: [u8]) -> Result<ArReader, text>:
     if not ar_check_magic(bytes):
         return Err("Not a valid ar archive: bad magic")
 
-    # First pass: locate the "//" extended name table member if present
+    # Single-pass parse: GNU/MSVC archives place "//" before any "/N" entries.
+    # Only members seen before an out-of-order "//" are patched afterward.
     var name_table: text? = None
-    var scan_offset = AR_MAGIC_SIZE
-    while scan_offset + AR_HEADER_SIZE <= bytes.len():
-        val fmag0 = bytes[scan_offset + AR_FMAG_OFFSET] as i64
-        val fmag1 = bytes[scan_offset + AR_FMAG_OFFSET + 1] as i64
-        if fmag0 != AR_FMAG_0 or fmag1 != AR_FMAG_1:
-            # Not a valid header — stop first-pass scan
-            scan_offset = bytes.len()
-        else:
-            val raw_name = ar_bytes_to_text_raw(bytes, scan_offset, AR_NAME_SIZE)
-            val size = ar_parse_size(bytes, scan_offset + AR_SIZE_OFFSET)
-            val data_off = scan_offset + AR_HEADER_SIZE
-
-            if raw_name == "//":
-                name_table = ar_name_table_text(bytes, data_off, size)
-
-            # Advance: data + 1-byte padding if size is odd
-            var next = data_off + size
-            if size % 2 != 0:
-                next = next + 1
-            scan_offset = next
-
-    # Second pass: parse all members
+    var deferred_ext: [i64] = []
     var members: [ArMember] = []
     var offset = AR_MAGIC_SIZE
 
@@ -318,6 +316,11 @@ pub fn ar_parse(bytes: [u8]) -> Result<ArReader, text>:
             return Err(hdr_result.unwrap_err())
 
         val member = hdr_result.unwrap()
+        if member.name == "//" and name_table.is_none():
+            name_table = Some(ar_name_table_text(bytes, member.data_offset, member.size))
+        elif name_table.is_none() and member.name != "/" and member.name != "/SYM64/" and
+                member.name.starts_with("/"):
+            deferred_ext.push(members.len())
         members.push(member)
 
         # Advance past member data + 1-byte padding if size is odd
@@ -325,6 +328,21 @@ pub fn ar_parse(bytes: [u8]) -> Result<ArReader, text>:
         if member.size % 2 != 0:
             next = next + 1
         offset = next
+
+    if deferred_ext.len() > 0:
+        match name_table:
+            case Some(nt):
+                for mi in deferred_ext:
+                    val cur = members[mi]
+                    val resolved = ar_parse_name(bytes, cur.data_offset - AR_HEADER_SIZE, Some(nt))
+                    members[mi] = ArMember(
+                        name: resolved,
+                        size: cur.size,
+                        data_offset: cur.data_offset,
+                        data_size: cur.data_size,
+                    )
+            case None:
+                pass
 
     Ok(ArReader(
         members: members,
@@ -364,55 +382,71 @@ pub fn ar_list_names(reader: ArReader) -> [text]:
 # Symbol index parser
 # ============================================================================
 
+fn _ar_parse_symbol_table_bytes(data: [u8], entry_width: i64) -> ArSymbolIndex?:
+    if data.len() < entry_width:
+        return None
+
+    val count = if entry_width == 8: ar_read_be_u64(data, 0) else: ar_read_be_u32(data, 0)
+    if count <= 0:
+        return ArSymbolIndex(symbols: [])
+
+    if count > (data.len() - entry_width) / entry_width:
+        return None
+    val offsets_end = entry_width + count * entry_width
+
+    # Read NUL-terminated symbol names using native slice index_of instead of
+    # per-character string concatenation, reading offsets directly from data.
+    var symbols: [ArSymbolEntry] = []
+    var si = 0
+    var str_pos = offsets_end
+    val data_len = data.len()
+    while si < count and str_pos < data_len:
+        val name_start = str_pos
+        var window: i64 = 128
+        var nul_pos: i64 = -1
+        while nul_pos < 0:
+            val stop = if str_pos + window < data_len: str_pos + window else: data_len
+            val rel = data[str_pos:stop].index_of(0u8)
+            if rel >= 0:
+                nul_pos = str_pos + rel
+            elif stop == data_len:
+                nul_pos = data_len
+            else:
+                str_pos = stop
+                window = window * 4
+        var sym_name = ""
+        if nul_pos > name_start:
+            match linker_name_text(data[name_start:nul_pos], "archive symbol index"):
+                case Ok(v): sym_name = v
+                case Err(_): sym_name = ar_name_table_text(data, name_start, nul_pos - name_start)
+        str_pos = nul_pos + 1
+
+        val member_off = if entry_width == 8:
+            ar_read_be_u64(data, entry_width + si * 8)
+        else:
+            ar_read_be_u32(data, entry_width + si * 4)
+        symbols.push(ArSymbolEntry(
+            name: sym_name,
+            member_offset: member_off,
+        ))
+        si = si + 1
+
+    ArSymbolIndex(symbols: symbols)
+
 """
-Parse the GNU symbol index from the "/" special member.
-Format: 4-byte big-endian count, count×4-byte big-endian member offsets,
+Parse the GNU/SysV symbol index from "/" (32-bit BE) or "/SYM64/" (64-bit BE).
+Format: 4/8-byte big-endian count, count×4/8-byte big-endian member offsets,
 followed by count NUL-terminated symbol name strings.
 Returns nil if no symbol index member is present.
 """
 pub fn ar_parse_symbol_index(reader: ArReader) -> ArSymbolIndex?:
-    val sym_opt = ar_find_member(reader, "/")
-    match sym_opt:
+    match ar_find_member(reader, "/"):
         case Some(member):
-            val data = ar_member_data(reader, member)
-            if data.len() < 4:
-                return None
-
-            val count = ar_read_be_u32(data, 0)
-            if count <= 0:
-                return ArSymbolIndex(symbols: [])
-
-            val offsets_end = 4 + count * 4
-            if data.len() < offsets_end:
-                return None
-
-            # Read member offsets
-            var offsets: [i64] = []
-            var oi = 0
-            while oi < count:
-                val off = ar_read_be_u32(data, 4 + oi * 4)
-                offsets.push(off)
-                oi = oi + 1
-
-            # Read NUL-terminated symbol names
-            var symbols: [ArSymbolEntry] = []
-            var si = 0
-            var str_pos = offsets_end
-            while si < count and str_pos < data.len():
-                var sym_name = ""
-                while str_pos < data.len() and data[str_pos] != 0:
-                    sym_name = sym_name + ar_byte_to_char(data[str_pos] as i64)
-                    str_pos = str_pos + 1
-                # Skip the NUL terminator
-                str_pos = str_pos + 1
-
-                val member_off = offsets[si]
-                symbols.push(ArSymbolEntry(
-                    name: sym_name,
-                    member_offset: member_off,
-                ))
-                si = si + 1
-
-            ArSymbolIndex(symbols: symbols)
+            return _ar_parse_symbol_table_bytes(ar_member_data(reader, member), 4)
+        case None:
+            pass
+    match ar_find_member(reader, "/SYM64/"):
+        case Some(member):
+            return _ar_parse_symbol_table_bytes(ar_member_data(reader, member), 8)
         case None:
             None
