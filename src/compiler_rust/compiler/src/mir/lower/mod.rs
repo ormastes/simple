@@ -49,6 +49,17 @@ pub fn lower_to_mir(hir: &HirModule) -> MirLowerResult<MirModule> {
         .lower_module(hir)
 }
 
+/// [`lower_to_mir`] for the JIT sandbox: no returned-struct or literal-local
+/// `rt_free` releases (the sandbox import allow-list has no `rt_free`).
+pub fn lower_to_mir_sandbox(hir: &HirModule) -> MirLowerResult<MirModule> {
+    MirLowerer::new()
+        .with_struct_releases(false)
+        .with_refined_types(&hir.refined_types)
+        .with_type_registry(&hir.types)
+        .with_trait_infos(&hir.trait_infos)
+        .lower_module(hir)
+}
+
 /// [`lower_to_mir`] for the in-process JIT lane: additionally emits the S1
 /// block-end `rt_array_free` of proven-unique scalar array locals
 /// (`array_move.rs`, doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md).

@@ -569,6 +569,16 @@ measurement executed in this zero-build lane).
 - **Twin does not yet port Lane W (`Result<Struct, E>` / `Option<Struct>` wrapper + payload release, `rt_enum_release_fresh`).**
 - Generic `fn gen<T>(x: T) -> T: x` returns an alias of a struct argument:
   `generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md`.
+- ~~Nested-of-nested inner leak (`Top.mid.leaf`, one level of inner frees
+  only)~~: fixed in the seed, see "Two-level inner free" below. Pure-Simple
+  twin not ported.
+- ~~Named literal local in a loop (`val p = Memo(..)`, 2 blocks per
+  iteration)~~: fixed in the seed for field reads and lends to copying /
+  read-only-leaf callees, see "Named literal local" below. Pure-Simple twin
+  not ported.
+- A callee that binds its parameter (`var x = m`) keeps both its entry copy
+  and the `x` copy (4 blocks per call for `Memo`), and its caller's literal
+  is not lent: open.
 
 ## Lane N: nested inner free (2026-12-03) -- NOT implemented, design + tests only
 
@@ -1045,6 +1055,160 @@ the re-counted expectations; every negative passed), green after.
 (`deref_assignment_after_multiline_call_lowers_to_mir`, unrelated, as
 before; fixed since by #13958). Pure-Simple twin: none of the three is
 ported.
+
+<<<<<<< HEAD
+## Two-level inner free (2026-12-03, seed)
+
+`Top(mid: Mid(leaf: Leaf(v: n), k: n), n: n)` returned fresh leaked its
+innermost block: the inner-free plan was a flat `(field index, type)` list,
+so only `Top.mid` was freed with `Top`. One block per dropped or
+scalar-read `make_top(i)`, two per `relay_top(make_top(i))` (the relay
+result's and the temporary's `leaf`).
+
+The plan is now a tree, `returned_struct_free::InnerFree { index, ty,
+nested }`:
+
+- literal leaf (`literal_inner_fields`): an inline struct literal of the
+  field's value-struct type is listed, and so are its own inline literal
+  fields, at every level. Each such block is built in place or deep-copied
+  at site F, so only its enclosing block holds it;
+- relay leaf and entry copies (`entry_copy_deep_value_fields`): the tree
+  of `struct_deep_fields`, the same `AggregateFieldCopy.nested` tree the
+  entry copy's `AggregateCopy` copies, so every listed level is a fresh
+  block of the copy;
+- every intersection (result leaves, overloads, the arg-temp
+  `fresh_inner_fields ∩ entry copy`) is recursive (`intersect_inner`);
+- `emit_guarded_struct_free_with_inner` recurses: each field's own listed
+  sub-fields are freed (behind their own heap-tag checks) before the field.
+
+The caller proofs are unchanged and already depth-independent: every mention
+is a field chain ending in a primitive scalar, so `r.mid.leaf` (bound,
+stashed, passed) or `r.mid` (returned, pushed) keeps every inner level.
+Intended count change: `returned_struct_free.rs` `drop_aliases` 2 -> 3 (its
+entry copy of `h: Holder` now also frees `h.m.inner`).
+
+Tests: `compiler/tests/returned_struct_deep_inner_free.rs` (5 positive, 3
+negative groups; red first: 6 failed / 2 passed on the base lowering).
+
+Evidence (seed `native-build` via `SIMPLE_NATIVE_BUILD_RUST=1`, cranelift, C
+runtime, aarch64). Base `ebdabc4367b` (seed sha256
+`6f657eac070a36d5`) vs this change (`36da2fe3b1aae3ba`), 2M iterations,
+live blocks from an `LD_PRELOAD` malloc shim (live set, 0 unknown/double
+frees in every row), max RSS from `/usr/bin/time`:
+
+| probe | live blocks base -> new | max RSS base -> new | wall base -> new |
+|---|---|---|---|
+| `make_top(i)` dropped | 2,000,008 -> 8 | 145 -> 1.1 MB | 0.87 -> 0.54 s |
+| `val r = make_top(i)`, `r.mid.leaf.v` | 2,000,008 -> 8 | 145 -> 1.1 MB | 0.82 -> 0.47 s |
+| `val r = relay_top(make_top(i))`, `r.mid.k` | 4,000,008 -> 8 | 289 -> 1.3 MB | 1.87 -> 0.89 s |
+
+UAF probe (`uaf1.spl`, 20,000 iterations, 8 kept allocations between each
+free and the next read): dropped / scalar-read / relayed / arg-temp /
+`Ok`-wrapped two-level results, plus a leaf read out and stashed, a `Mid`
+returned through its parent, and a relay that stashes `t.mid.leaf`. Output is
+byte-identical on base and new seeds in plain native, `SIMPLE_MEM_HARDEN=1`
+and `MALLOC_CHECK_=3 MALLOC_PERTURB_=165`; the shim reports 220,000 more
+frees (11 per iteration), 0 unknown frees.
+
+## Named literal local (2026-12-03, seed)
+
+`val p = Memo(.., inner: Inner(..))` in a loop body leaked both blocks every
+iteration on native: nothing freed a literal-bound struct local. The todo-611
+object block release (`array_move` `block_release_locals`) does cover such
+locals, but only on the JIT lane (`lower_to_mir_jit`, `block_array_release`).
+
+The literal now joins the returned-struct `release_locals`
+(`StructReturnReleases::literal_locals`, `compute_struct_return_releases`):
+
+- the single `Let` binds a `StructInit` of exactly the slot's value-struct
+  type (`copies_as_value_struct`), and lowering confirms the stored register
+  is the `MirInst::StructInit` just emitted (not an `@inject` constructor);
+- the same proof as a fresh call result: no escape (`local_escapes_except`),
+  every mention after the `Let` in its own list; freed at list fall-through
+  (each loop iteration) and before each later `return`; `break`/`continue`
+  edges leak;
+- a bare argument is a lend, not an escape, at a position in
+  `literal_lend_params`: `entry_copy_params` (the callee deep-copies on entry
+  and never keeps the incoming block) or the new
+  `compute_leaf_borrow_params` (non-`mut`, read-only leaf with the entry copy
+  elided in every definition: it only reads non-value-type fields, stores
+  nothing and runs no user code). Each lend is confirmed by
+  `confirm_param_copy_lends`; an unconfirmed or not-yet-lowered lend keeps
+  the block;
+- inline inner literal blocks (`literal_inner_fields`, every level) are freed
+  with it only when every other mention is a scalar field chain.
+
+The JIT lane keeps one mechanism per slot: a slot the todo-611 object
+release already proved (`block_release_locals`, which also frees owned
+fresh text / array fields) stays with that path, so field-read-only
+literals behave there exactly as before; only slots it does not cover (a
+lend) get this release, and `struct_release_ready` then makes the
+block-release check skip them. A module with AOP advice releases no
+literal local (advice may wrap a lend's callee), like the other releases.
+
+Not admitted (nothing freed, `struct_literal_local_release.rs` pins it):
+returned, stored, captured, aliased (`val q = p`), reassigned, a method
+receiver, passed to a storing, `mut` or generic parameter, a class literal.
+Intended count change: `returned_struct_free.rs` `result_in_field` 0 -> 1
+(the holder literal `h`, outer only; the stored call result is not freed).
+
+Tests: `compiler/tests/struct_literal_local_release.rs` (5 positive, 2
+negative groups; red first: 6 failed / 1 passed on the item-1 lowering).
+
+Evidence (same lane and shim as above; base `6f657eac070a36d5`, this change
+`fcfcf236429ff208`; 2M iterations):
+
+| probe | live blocks base -> new | max RSS base -> new | wall base -> new |
+|---|---|---|---|
+| `val p = Memo(.., inner: Inner(..))`, `p.length + p.inner.v` | 4,000,010 -> 10 | 289 -> 1.1 MB | 0.93 -> 0.32 s |
+| same, `reader(p)` (read-only leaf borrow) | 4,000,010 -> 10 | 289 -> 1.3 MB | 0.83 -> 0.31 s |
+| same, `summ(p)` (callee copies on entry) | 4,000,010 -> 10 | 289 -> 1.3 MB | 1.38 -> 0.65 s |
+| `val p = Top(mid: Mid(leaf: Leaf(..)))`, `p.mid.leaf.v` | 6,000,008 -> 8 | 577 -> 1.1 MB | 1.31 -> 0.45 s |
+| same as row 1, callee does `var x = m` (control) | 12,000,010 -> 12,000,010 | 1,154 -> 1,154 MB | 2.96 -> 2.95 s |
+
+The control row is a callee-side leak (the callee's entry copy and its
+`var x = m` copy, 4 of the 6 blocks), plus the caller's literal: a bound
+parameter is not a lend, so the caller keeps it. Not addressed.
+
+UAF probe (`uaf2.spl`, 20,000 iterations, 8 kept allocations between each
+free and the next read): literals lent to leaf / copying callees, a leaf
+callee handing out the text field, inner read out (`val k = p.inner`,
+`push(p.inner)`), stored by a copying callee, aliased through a `mut` relay
+and a generic identity held in a variable across iterations, a method
+receiver, field and inner stores into a `var`, a two-level literal with its
+leaf pushed, early `return` after lends, `continue`/`break` after the `Let`.
+Output is byte-identical on base and new seeds in plain native,
+`SIMPLE_MEM_HARDEN=1`, `MALLOC_CHECK_=3 MALLOC_PERTURB_=165` and the seed JIT
+lane (`SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1`); shim: 138,658 more
+frees, 0 unknown frees.
+
+Sabotage control, one seed (`6c8d0214689d1564`): every bare call argument
+counts as a lend, and the relay inner rule skips its scalar-mention check.
+`uaf2` crashes in all five modes (the `mut` relay / generic alias is read
+after the literal was freed); `uaf1`'s stash sum is corrupted in all modes
+(`400060000` -> `8354880655296` plain).
+
+JIT sandbox: its import allow-list (`LANGUAGE_RUNTIME`) has no `rt_free`, so
+the first literal local in a sandbox module made it uncompilable
+(`benign_corpus_runs_with_an_empty_allow_list`, corpus `t`). The sandbox now
+lowers through `lower_to_mir_sandbox` (`MirLowerer::with_struct_releases(false)`),
+which turns off the `returned_struct_free` releases planned per module:
+fresh returns, wrapped returns, arg temporaries, entry-copy lends and literal
+locals. The #13383 field-read-only entry-copy exit free is NOT gated and
+still emits `rt_free` (no corpus entry has that shape; open). Adding
+`rt_free` to the allow-list would let sandboxed code free arbitrary
+pointers. Final seed with the sandbox, AOP, and JIT todo-611 gates: sha256
+`94eb843afc64f073` (probe rows re-verified: `l_read` / `l_leaf` / `l_pass`
+4,000,010 -> 10 live, `l_deep` 6,000,008 -> 8 live, `n_drop` / `n_read`
+2,000,008 -> 8 live, `n_relay` 4,000,008 -> 8 live, `l_copy` control
+12,000,010 unchanged, 0 bad frees; `uaf1` and `uaf2` byte-identical in all 5
+modes).
+
+Cross-language workloads (`native-build`, Rust lane): all 34 `bench.spl`
+binaries are byte-identical on base and new seeds (identical output too).
+That shows no collateral change, not coverage: no workload uses a
+literal-bound struct local or a two-level inner literal. No Stage 2 build
+ran on this seed.
 
 ## Pure-Simple twin of #13963 (2026-12-03) -- MIR level only
 

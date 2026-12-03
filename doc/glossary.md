@@ -601,19 +601,62 @@ source -> shared lexer -> shared treesitter(CST) -> shared parser(AST/HIR)
 - Full compiler driver now calls `parse_full_frontend` instead of inlining phase 2 logic.
 
 
-## Boostrap
-Bootstrap made by 5 step. 
-1. seed: which is written in C++ and can compile Seed Simple Grammar with clang/LLVM.
-It impled with C++20 Clang-20.
-2. core: Pure simple implementation of simple. It can compile core grammar simple code.
-  2-1. core1: it is compiled by seed.
-  2-2. core2: it is compiled by core1
-It impled with seed simple grammar.
-3. full: It is simple with all feature. It can compile full grammar simple code.
-  3-1. full1: it is compiler by core2
-  3-2. full2: it is compiled by full1
-It impled with core simple grammar.
-Development is cmake/ninja based.
+## Bootstrap
+The 7-phase pure-Simple self-hosting build chain orchestrated by
+`scripts/bootstrap/bootstrap.shs` (with thin platform launchers
+`bootstrap.sh`, `bootstrap.ps1`, and `bootstrap.cmd`) over
+`scripts/bootstrap/phase1.shs`..`phase7.shs`. Writes `<output>/summary.sdn`
+(`simple-bootstrap-summary-v1`). Full bootstrap (`--full`) runs **Phase 1→5**;
+the default range runs **Phase 4→5** (reusing an existing compiler); `--from=N`
+and `--to=N` select any sub-range (`--with-p6` / `--with-p7` opt into optional
+phases). Windows defaults to GNU ABI (`--mingw` / `llvm-mingw` UCRT, never
+GCC); `--msvc` (`clang-cl`) is opt-in.
+
+**Stage N → Phase N terminology mapping:**
+- **Phase 1** (`phase1.shs`, formerly *Stage 1 / seed*): Builds the Rust seed
+  compiler (`src/compiler_rust`) and runtime archives (`phase1-seed.env`),
+  receipt-free.
+- **Phase 2** (`phase2.shs`, formerly *Stage 2* + *Stage 3* provenance tail):
+  Builds and admits the receipt-free Stage-2 trust root from a frozen source
+  packet, verifies Stage-2 compiler tests, and optionally runs the P2-tail
+  provenance-bound Stage-3 self-host check when `--produce-receipt=<typed-reason>`
+  (`//bootstrap:stage3`) is given.
+- **Phase 3** (`phase3.shs`, protected): Thin debug-only wrapper invoking
+  `phase4.shs --debug-only` with Phase 3 provenance (`SIMPLE_PHASE4_FROM_P3=1`).
+- **Phase 4** (`phase4.shs`, protected, formerly *Stage 4*): Runs **P4a**
+  (debug compiler `simple-debug`, debug backend dynlibs, `G-P4A-DYN-SPY-SANITY`,
+  and the P4a GPU provider dynload registry gate
+  `scripts/check/check-gpu-provider-dynload-registry.shs`, skipped on a
+  content-keyed cache hit when not invoked from P3) followed by **P4b** (static
+  host-CPU `simple` with `--link-mode=one-binary` and
+  `src/compositions/backends_host_only`, release backend dynlibs selected by
+  `--needed-backends=auto|all|none|csv`, Stage-5 tools including
+  `simple_test_runner`, and in-CLI `simple lint` check). Defaults to
+  `--build-mode=file` (`--build-mode=phased` maps to sharded HIR/MIR). Validates
+  `//bootstrap:stage4` receipts when supplied.
+- **Phase 5** (`phase5.shs`, protected, formerly *Stage 5 tools + essential apps*):
+  Verifies the 4 mandatory Stage-5 tools (`simple_test_runner`,
+  `simple_build_runner`, `simple_mcp_server`, `simple_lsp_mcp_server`) and
+  builds/checks the 4 base essential apps (`devhub`, `caret`,
+  `postgres_mimic_server`, `simple_web_server`; `t32`/`spipe`/`obsidian` MCP
+  servers excluded), owns the authoritative per-host backend dynlib list
+  (`--list-backends`), and writes `<output>/essentials/STATUS`
+  (`<name>: ok|failed|not-built: <reason>`).
+- **Phase 6** (`phase6.shs`, optional `--with-p6`): Advisory Cranelift backend
+  check via `scripts/check/check-cranelift-aot-aggregates.shs`; exits `75` with
+  `SKIP: <reason>` when host arch is unsupported or prerequisites are absent.
+- **Phase 7** (`phase7.shs`, optional `--with-p7`): Advisory pure-Simple linker
+  relink comparison; currently exits `75` with
+  `SKIP: pure-Simple linker not implemented (todo 804)`.
+
+**Compatibility status:** `scripts/bootstrap/bootstrap-from-scratch.sh` remains
+hash-sealed in `config/check/bootstrap_protected_scripts.sdn` as the
+transitional engine delegated to by `phase1.shs`/`phase2.shs` and existing
+callers until end-to-end verification and zero-caller retirement.
+(Historical note: an earlier C++20/CMake 5-step `seed -> core1/core2 -> full1/full2`
+concept was superseded by the Rust-seed to pure-Simple self-hosted chain above.)
+See `doc/07_guide/tooling/bootstrap_options.md`,
+`doc/07_guide/tooling/phase3_phase4_shared_build.md`, and `.claude/rules/bootstrap.md`.
 
 ## SStack
 SStack (Superpowers + GSD + GStack) is the unified development pipeline orchestrator.

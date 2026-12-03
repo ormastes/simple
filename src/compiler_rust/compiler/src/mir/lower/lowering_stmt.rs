@@ -634,6 +634,25 @@ impl<'a> MirLowerer<'a> {
                     {
                         self.struct_release_ready.insert(local_idx);
                     }
+                    // ...or the block of a struct literal: the register is the
+                    // `StructInit` just emitted (not an `@inject` constructor
+                    // call or any other lowering of the literal). On the JIT
+                    // lane a slot the todo-611 object release already proved
+                    // stays with that path (it also frees owned text/array
+                    // fields), so its behaviour there is unchanged.
+                    if vreg == raw_vreg
+                        && self.struct_return_releases.literal_locals.contains_key(&local_idx)
+                        && !(self.block_array_release && self.array_move_sites.block_release_locals.contains(&local_idx))
+                        && self.with_func(|func, current_block| {
+                            func.block_mut(current_block).is_some_and(|block| {
+                                matches!(block.instructions.last(),
+                                    Some(MirInst::StructInit { dest, type_id, .. })
+                                        if *dest == vreg && *type_id == effective_declared_ty)
+                            })
+                        })?
+                    {
+                        self.struct_release_ready.insert(local_idx);
+                    }
 
                     // Never two release mechanisms for one slot: a local the
                     // returned-struct pass frees is not also block-released.
@@ -3476,10 +3495,10 @@ impl<'a> MirLowerer<'a> {
                 continue;
             };
             let copied = self.entry_copy_deep_value_fields(arg.ty);
-            let inner: Vec<(usize, TypeId)> = self
+            let inner = self
                 .fresh_inner_fields
                 .get(producer)
-                .map(|fields| fields.iter().filter(|f| copied.contains(f)).copied().collect())
+                .map(|fields| super::returned_struct_free::intersect_inner(fields, &copied))
                 .unwrap_or_default();
             self.emit_guarded_struct_free_with_inner(reg, arg.ty, &inner)?;
         }
@@ -3506,7 +3525,12 @@ impl<'a> MirLowerer<'a> {
     /// `inner` are the payload struct's solely-owned inner value-struct
     /// fields (`fresh_inner_fields` of the callee), freed with the payload's
     /// outer block; `wrapper_ty` names the `Result`/`Option` type.
-    fn emit_wrapped_release(&mut self, value: VReg, wrapper_ty: TypeId, inner: &[(usize, TypeId)]) -> MirLowerResult<()> {
+    fn emit_wrapped_release(
+        &mut self,
+        value: VReg,
+        wrapper_ty: TypeId,
+        inner: &[super::returned_struct_free::InnerFree],
+    ) -> MirLowerResult<()> {
         let shape = self.wrapped_value_struct(wrapper_ty);
         let err_gated = shape.is_none_or(|s| s.err_gated);
         let ok_disc = Self::enum_variant_discriminant("Ok");
@@ -3634,6 +3658,26 @@ impl<'a> MirLowerer<'a> {
     }
 
     fn emit_struct_release_of_local(&mut self, local_index: usize) -> MirLowerResult<()> {
+        // A literal local is released only once every planned lend of it has
+        // lowered as the plain call the proof assumed (a lend not lowered yet,
+        // e.g. after an early `return`, keeps the block).
+        let literal_inner = self.struct_return_releases.literal_locals.get(&local_index).cloned();
+        if literal_inner.is_some()
+            && (self.param_copy_lend_bad.contains(&local_index)
+                || self
+                    .struct_return_releases
+                    .literal_lends
+                    .iter()
+                    .filter(|(_, l, ..)| *l == local_index)
+                    .any(|(call, ..)| {
+                        !self
+                            .param_copy_lends
+                            .get(call)
+                            .is_some_and(|sites| sites.iter().any(|site| site.0 == local_index && site.3))
+                    }))
+        {
+            return Ok(());
+        }
         let value = self.with_func(|func, current_block| {
             let nparams = func.params.len();
             let ty = if local_index < nparams {
@@ -3669,13 +3713,16 @@ impl<'a> MirLowerer<'a> {
             })?;
             self.emit_wrapped_release(value, wrapper_ty, &inner)
         } else {
-            let inner = self
-                .struct_return_releases
-                .inner_locals
-                .get(&local_index)
-                .and_then(|n| self.fresh_inner_fields.get(n))
-                .cloned()
-                .unwrap_or_default();
+            let inner = match literal_inner {
+                Some(inner) => inner,
+                None => self
+                    .struct_return_releases
+                    .inner_locals
+                    .get(&local_index)
+                    .and_then(|n| self.fresh_inner_fields.get(n))
+                    .cloned()
+                    .unwrap_or_default(),
+            };
             let ty = self.with_func(|func, _| {
                 let nparams = func.params.len();
                 if local_index < nparams {
@@ -3689,16 +3736,17 @@ impl<'a> MirLowerer<'a> {
     }
 
     /// [`Self::emit_guarded_struct_free`] of an outer struct block that first
-    /// frees the listed inner value-struct field blocks (`(field index, type)`
-    /// from `fresh_inner_fields`), each behind its own heap-tag check. The
-    /// field words are read only when the outer handle is a heap block. With
-    /// no inner fields, or no registry name for `outer_ty` (the field load
-    /// needs the owner's layout), this is the outer-only free.
+    /// frees the listed inner value-struct field blocks (`InnerFree`, from
+    /// `fresh_inner_fields`), each behind its own heap-tag check and each
+    /// after its own listed sub-fields (recursively). The field words are
+    /// read only when the outer handle is a heap block. With no inner fields,
+    /// or no registry name for `outer_ty` (the field load needs the owner's
+    /// layout), this is the outer-only free.
     pub(super) fn emit_guarded_struct_free_with_inner(
         &mut self,
         value: VReg,
         outer_ty: TypeId,
-        inner: &[(usize, TypeId)],
+        inner: &[super::returned_struct_free::InnerFree],
     ) -> MirLowerResult<()> {
         let owner_name = self
             .type_registry
@@ -3737,7 +3785,8 @@ impl<'a> MirLowerer<'a> {
             (free_block, join)
         })?;
         self.set_current_block(free_block)?;
-        for &(index, field_type) in inner {
+        for f in inner {
+            let (index, field_type) = (f.index, f.ty);
             let owner = owner_name.clone();
             let field = self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
@@ -3751,7 +3800,7 @@ impl<'a> MirLowerer<'a> {
                 });
                 dest
             })?;
-            self.emit_guarded_struct_free(field)?;
+            self.emit_guarded_struct_free_with_inner(field, field_type, &f.nested)?;
         }
         self.with_func(|func, current_block| {
             let mask = func.new_vreg();

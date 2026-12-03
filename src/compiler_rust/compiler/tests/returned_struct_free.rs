@@ -291,11 +291,12 @@ fn dropped_relay_result_is_freed() {
 #[test]
 fn dropped_alias_results_not_freed() {
     // global, field, array element, a mixed branch, a call leaf (not proven in
-    // v1), a stored local, and a class: none of the RESULTS is freed. The 2
-    // frees are `drop_aliases`'s own entry copy of `h` (outer + its
-    // deep-copied `m` block), lent only to `get_field`, which copies on
-    // entry (`struct_param_copy_exit_free.rs`).
-    assert_eq!(frees_in("drop_aliases"), 2);
+    // v1), a stored local, and a class: none of the RESULTS is freed. The 3
+    // frees are `drop_aliases`'s own entry copy of `h` (outer, its
+    // deep-copied `m` block and `m.inner` below it), lent only to
+    // `get_field`, which copies on entry (`struct_param_copy_exit_free.rs`,
+    // `returned_struct_deep_inner_free.rs`).
+    assert_eq!(frees_in("drop_aliases"), 3);
 }
 
 #[test]
@@ -397,7 +398,6 @@ fn escaping_results_not_freed() {
     for name in [
         "result_returned",
         "result_in_array",
-        "result_in_field",
         "result_passed",
         "result_captured",
         "result_rebound",
@@ -407,6 +407,10 @@ fn escaping_results_not_freed() {
     ] {
         assert_eq!(frees_in(name), 0, "{name} must not free the call result");
     }
+    // The one free is the holder literal `h` itself (outer block only:
+    // `h.m = r` replaces its inner, `struct_literal_local_release.rs`), never
+    // the call result stored into it.
+    assert_eq!(frees_in("result_in_field"), 1, "result_in_field must not free the call result");
 }
 
 #[test]
