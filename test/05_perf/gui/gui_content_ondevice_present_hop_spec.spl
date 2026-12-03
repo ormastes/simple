@@ -1,0 +1,425 @@
+# @jit_spec_entry
+# @req REQ-2D-OFFLOAD-002
+# @cover src/lib/gc_async_mut/ui/gui_content_renderer.spl 10%
+# @cover src/lib/gc_async_mut/gpu/engine2d/engine.spl 5%
+# @tag: perf, gui, engine2d, vulkan, gpu_offload, rss
+"""A GUI content window reaches a same-device consumer without a host copy.
+
+Replan item R8; design
+`doc/03_plan/ui/gpu_offload/ondevice_present_path_2026-12-01.md`. The
+primitive handover is proven by `gpu_offload_ondevice_present_spec.spl`; this
+spec drives the product hop: `GuiContentEngineCache.render_device_resident`
+(producer: the window's retained Vulkan engine, no present, no readback, a
+pixel-free frame) and `composite_device_frame` (consumer: a second Vulkan
+engine standing in for the compositor surface).
+
+It requires
+
+- no host round trip on the hop: neither `vulkan_readback_count()` nor
+  `vulkan_present_host_refresh_count()` moves, while today's pixel hop
+  (`render_selected` + `draw_image_blend`)
+  moves them on the same engines (the control that the counters see it);
+- 0 px: an on-demand readback of the consumer equals the software round trip
+  of the same widget scene, with the checkbox toggled every frame;
+- declines fail closed and leave the consumer untouched: a CPU or `auto`
+  selection, a CPU consumer, a stale frame, a released producer;
+- the software fallback is the same frame, pixel for pixel, whether or not
+  the cache has served device frames;
+- no growth over a churn of steady device frames (array capacity and RSS
+  bounded), and `engines_created == engines_released + live_count` after
+  resizes that release and re-create the window's engine.
+
+Real window present is not exercised: no ICD on the GPU host exposes a window
+surface (todo row 518). The consumer here is an offscreen Vulkan engine.
+
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/gui/gui_content_ondevice_present_hop_spec.spl`
+`ODP_CHURN_FRAMES=<n>` lengthens the churn; `ODP_4K=1` adds the 3840x2160
+timing pass (medians of 5, arms alternated).
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{file_read, env_get}
+use common.ui.builder.{build_tree, column, row, label, button, checkbox}
+use common.ui.widget.{UIEvent}
+use nogc_sync_mut.ui.session.{UISession}
+use os.compositor.host_wm_theme_bootstrap.{install_default_host_wm_theme}
+use common.ui.wm_chrome_theme.{reset_wm_chrome_theme}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan.{
+    vulkan_readback_count, vulkan_present_host_refresh_count
+}
+use std.gc_async_mut.ui.gui_content_renderer.{
+    GuiContentEngineCache, gui_session_content_frame_on_backend
+}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes, heap_release_sole_u32_array}
+use test.helpers.gpu_offload_perf_ratchet.{
+    gpu_perf_now_us, gpu_perf_median, gpu_perf_count_mismatches
+}
+
+extern fn rt_is_jit_runtime() -> bool
+
+val W: i32 = 1280
+val H: i32 = 800
+# The consumer is larger than the content and places it at an offset, as a
+# compositor does.
+val PAD_X: i32 = 16
+val PAD_Y: i32 = 40
+val BACKGROUND: u32 = 0xFF204060u32
+val TITLE: u32 = 0xFF3B82F6u32
+val FRAMES: i64 = 6
+val CHURN_FRAMES: i64 = 40
+# Measured 316 KB per steady frame, the same as the pixel hop without its frame.
+val MAX_CAPACITY_KB_PER_FRAME: i64 = 1024
+val RECREATE_FRAMES: i64 = 6
+val MAX_RSS_KB_PER_FRAME: i64 = 2000
+
+fn _rss_kb() -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with("VmRSS:"):
+            return line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+    -1
+
+fn scene_session(checked: bool, w: i32, h: i32) -> UISession:
+    var session = UISession.new(build_tree(column("root", [
+        label("title", "Settings"),
+        row("actions", [button("ok", "OK", "accept"), button("cancel", "Cancel", "reject")]),
+        checkbox("remember", "Remember me", checked),
+    ])))
+    session.dispatch(UIEvent.Resize(w, h))
+    session
+
+fn draw_consumer_base(eng: Engine2D, w: i32):
+    var e = eng
+    e.clear(BACKGROUND)
+    e.draw_rect_filled(0, 0, w + 2 * PAD_X, PAD_Y - 8, TITLE)
+
+fn software_content(checked: bool, w: i32, h: i32) -> [u32]:
+    var s = scene_session(checked, w, h)
+    gui_session_content_frame_on_backend(s, "1", "", 0, 0, w, h, 1, 1, [], "software").frame.pixels
+
+fn software_round_trip(content: [u32], w: i32, h: i32) -> [u32]:
+    var target = Engine2D.create_with_backend(w + 2 * PAD_X, h + 2 * PAD_Y, "software")
+    draw_consumer_base(target, w)
+    target.draw_image_blend(PAD_X, PAD_Y, w, h, content)
+    val out = target.read_pixels()
+    target.shutdown()
+    out
+
+fn churn_frames() -> i64:
+    val raw = env_get("ODP_CHURN_FRAMES")
+    if raw != "":
+        return raw.to_int() ?? CHURN_FRAMES
+    CHURN_FRAMES
+
+fn vulkan_ready() -> bool:
+    val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+    expect(is_jit).to_equal(true)
+    if not backend_probe_initialized(Engine2D.probe_backend_viable("vulkan")):
+        print "[ondevice-hop] vulkan: not exercised (probe not initialized)"
+        return false
+    true
+
+describe "GUI content window on-device present hop":
+    it "hands the frame to a same-device consumer with no host copy at 0 px":
+        # @req REQ-2D-OFFLOAD-002
+        val _theme = install_default_host_wm_theme()
+        if vulkan_ready():
+            step("Software round trips are the pixel oracle")
+            val content_on = software_content(true, W, H)
+            val content_off = software_content(false, W, H)
+            val oracle_on = software_round_trip(content_on, W, H)
+            val oracle_off = software_round_trip(content_off, W, H)
+            expect(gpu_perf_count_mismatches(oracle_on, oracle_off) > 0).to_equal(true)
+            val made = Engine2D.create_requested_backend(W + 2 * PAD_X, H + 2 * PAD_Y, "vulkan")
+            expect(made.is_ok()).to_equal(true)
+            if val Ok(live) = made:
+                var consumer = live
+                var cache = GuiContentEngineCache.empty()
+                var hop_readbacks: i64 = 0
+                var hop_refreshes: i64 = 0
+                var control_copies: i64 = 0
+                var device_mismatches: i64 = 0
+                var content_mismatches: i64 = 0
+                var control_mismatches: i64 = 0
+                var declined: i64 = 0
+                var n: i64 = 0
+                while n < FRAMES:
+                    val on = (n % 2) == 0
+                    step("Device hop: render, composite and finalize on the device")
+                    var s = scene_session(on, W, H)
+                    val r0 = vulkan_readback_count()
+                    val p0 = vulkan_present_host_refresh_count()
+                    val frame = cache.render_device_resident(s, "1", W, H, n + 1, n + 1, [], "vulkan")
+                    draw_consumer_base(consumer, W)
+                    val handed = cache.composite_device_frame(frame, consumer, PAD_X, PAD_Y)
+                    consumer = handed.engine
+                    consumer.submit_batch()
+                    val finalized = consumer.finalize_compute_frame_no_readback()
+                    hop_readbacks = hop_readbacks + (vulkan_readback_count() - r0)
+                    hop_refreshes = hop_refreshes + (vulkan_present_host_refresh_count() - p0)
+                    if frame.decline_reason != "" or handed.decline_reason != "":
+                        declined = declined + 1
+                        print "[ondevice-hop] decline frame={frame.decline_reason} composite={handed.decline_reason}"
+                    expect(frame.provenance).to_equal("device_resident")
+                    expect(frame.resolved_backend).to_equal("vulkan")
+                    expect(frame.device_identity > 0).to_equal(true)
+                    expect(handed.composited).to_equal(true)
+                    expect(finalized).to_equal(true)
+                    if val Some(receipt) = consumer.latest_vulkan_frame_receipt():
+                        expect(receipt.present_mode).to_equal("device-retained")
+                        expect(receipt.no_readback).to_equal(true)
+                        expect(receipt.readback_bytes).to_equal(0)
+                        expect(receipt.cpu_fallback_used).to_equal(false)
+                        expect(receipt.device_identity).to_equal(frame.device_identity)
+                    else:
+                        expect("consumer receipt").to_equal("present")
+                    step("Readback on demand proves both device frames")
+                    val r1 = vulkan_readback_count()
+                    val proof = consumer.read_pixels_with_source()
+                    val content = cache.read_device_frame(frame)
+                    expect(vulkan_readback_count() - r1).to_equal(2)
+                    expect(proof.source).to_equal("device_readback")
+                    expect(content.source).to_equal("device_readback")
+                    device_mismatches = device_mismatches + gpu_perf_count_mismatches(
+                        proof.pixels, if on: oracle_on else: oracle_off)
+                    content_mismatches = content_mismatches + gpu_perf_count_mismatches(
+                        content.pixels, if on: content_on else: content_off)
+                    unsafe(capabilities: [ffi]):
+                        heap_release_sole_u32_array(proof.pixels)
+                        heap_release_sole_u32_array(content.pixels)
+                    step("Control: today's pixel hop copies to the host on the same engines")
+                    var s2 = scene_session(on, W, H)
+                    val r2 = vulkan_readback_count()
+                    val p2 = vulkan_present_host_refresh_count()
+                    val pixel_frame = cache.render_selected(
+                        s2, "1", "", 0, 0, W, H, n + 1, n + 1, [], "vulkan")
+                    draw_consumer_base(consumer, W)
+                    consumer.draw_image_blend(PAD_X, PAD_Y, W, H, pixel_frame.frame.pixels)
+                    consumer.submit_batch()
+                    expect(consumer.finalize_compute_frame_no_readback()).to_equal(true)
+                    control_copies = control_copies + (vulkan_readback_count() - r2) + (
+                        vulkan_present_host_refresh_count() - p2)
+                    expect(pixel_frame.gpu_fallback_reason).to_equal("")
+                    val control = consumer.read_pixels_with_source()
+                    control_mismatches = control_mismatches + gpu_perf_count_mismatches(
+                        control.pixels, if on: oracle_on else: oracle_off)
+                    unsafe(capabilities: [ffi]):
+                        heap_release_sole_u32_array(control.pixels)
+                        heap_release_sole_u32_array(pixel_frame.frame.pixels)
+                    n = n + 1
+                print "[ondevice-hop] vulkan {W}x{H}: frames={FRAMES} hop_readbacks={hop_readbacks} hop_present_refreshes={hop_refreshes} control_host_copies={control_copies} device_mismatches={device_mismatches} content_mismatches={content_mismatches} control_mismatches={control_mismatches} declined={declined}"
+                expect(declined).to_equal(0)
+                expect(hop_readbacks).to_equal(0)
+                expect(hop_refreshes).to_equal(0)
+                expect(control_copies >= FRAMES).to_equal(true)
+                expect(device_mismatches).to_equal(0)
+                expect(content_mismatches).to_equal(0)
+                expect(control_mismatches).to_equal(0)
+                expect(cache.engines_created).to_equal(1)
+                cache.release_all()
+                consumer.shutdown()
+        reset_wm_chrome_theme()
+
+    it "declines fail closed and the software fallback is unchanged":
+        # @req REQ-2D-OFFLOAD-002
+        val _theme = install_default_host_wm_theme()
+        if vulkan_ready():
+            var cache = GuiContentEngineCache.empty()
+            step("A CPU, auto or unknown selection hands nothing over and creates no engine")
+            for backend in ["cpu", "software", "auto", "", "cuda_vulkan"]:
+                var s = scene_session(true, W, H)
+                val frame = cache.render_device_resident(s, "1", W, H, 1, 1, [], backend)
+                expect(frame.decline_reason != "").to_equal(true)
+                expect(frame.provenance).to_equal("not_rendered")
+            expect(cache.engines_created).to_equal(0)
+            step("Software fallback before any device frame")
+            var s_before = scene_session(true, W, H)
+            val before = cache.render_selected(s_before, "9", "", 0, 0, W, H, 1, 1, [], "cpu")
+            val reference = software_content(true, W, H)
+            expect(before.frame.pixels.len()).to_equal((W * H).to_i64())
+            step("A CPU consumer is declined and left untouched")
+            var s_dev = scene_session(true, W, H)
+            val first = cache.render_device_resident(s_dev, "1", W, H, 2, 2, [], "vulkan")
+            expect(first.decline_reason).to_equal("")
+            var cpu_consumer = Engine2D.create_with_backend(W, H, "software")
+            cpu_consumer.clear(BACKGROUND)
+            val cpu_before = cpu_consumer.read_pixels()
+            val on_cpu = cache.composite_device_frame(first, cpu_consumer, 0, 0)
+            cpu_consumer = on_cpu.engine
+            expect(on_cpu.composited).to_equal(false)
+            expect(on_cpu.decline_reason).to_equal("consumer-not-on-device:software")
+            expect(gpu_perf_count_mismatches(cpu_consumer.read_pixels(), cpu_before)).to_equal(0)
+            cpu_consumer.shutdown()
+            val made = Engine2D.create_requested_backend(W, H, "vulkan")
+            expect(made.is_ok()).to_equal(true)
+            if val Ok(live) = made:
+                var consumer = live
+                step("A frame superseded by a newer one is stale")
+                var s_new = scene_session(false, W, H)
+                val second = cache.render_device_resident(s_new, "1", W, H, 3, 3, [], "vulkan")
+                expect(second.decline_reason).to_equal("")
+                consumer.clear(BACKGROUND)
+                val stale = cache.composite_device_frame(first, consumer, 0, 0)
+                consumer = stale.engine
+                expect(stale.composited).to_equal(false)
+                expect(stale.decline_reason).to_equal("stale-frame")
+                expect(cache.read_device_frame(first).source).to_equal("not_rendered")
+                step("A released producer is declined")
+                cache.release("1")
+                val released = cache.composite_device_frame(second, consumer, 0, 0)
+                consumer = released.engine
+                expect(released.composited).to_equal(false)
+                expect(released.decline_reason).to_equal("producer-engine-released")
+                step("The declined consumer still holds only its own clear")
+                consumer.submit_batch()
+                val untouched = consumer.read_pixels_with_source()
+                var wrong: i64 = 0
+                for px in untouched.pixels:
+                    if px != BACKGROUND:
+                        wrong = wrong + 1
+                expect(wrong).to_equal(0)
+                consumer.shutdown()
+            step("Software fallback after device frames: the same pixels and checksum")
+            var s_after = scene_session(true, W, H)
+            val after = cache.render_selected(s_after, "9", "", 0, 0, W, H, 1, 1, [], "cpu")
+            expect(gpu_perf_count_mismatches(after.frame.pixels, before.frame.pixels)).to_equal(0)
+            expect(gpu_perf_count_mismatches(after.frame.pixels, reference)).to_equal(0)
+            expect(after.frame.checksum).to_equal(before.frame.checksum)
+            expect(after.gpu_fallback_reason).to_equal("")
+            print "[ondevice-hop] software fallback {W}x{H}: checksum={after.frame.checksum} resolved={after.resolved_backend}"
+            cache.release_all()
+            expect(cache.engines_created).to_equal(cache.engines_released)
+        reset_wm_chrome_theme()
+
+    it "keeps host and engine counts flat over a churn of device frames":
+        # @req REQ-2D-OFFLOAD-002
+        val _theme = install_default_host_wm_theme()
+        if vulkan_ready():
+            val frames = churn_frames()
+            val content_on = software_content(true, W, H)
+            val oracle_on = software_round_trip(content_on, W, H)
+            val made = Engine2D.create_requested_backend(W + 2 * PAD_X, H + 2 * PAD_Y, "vulkan")
+            expect(made.is_ok()).to_equal(true)
+            if val Ok(live) = made:
+                var consumer = live
+                var cache = GuiContentEngineCache.empty()
+                var failed: i64 = 0
+                var cap0: i64 = 0
+                var rss0: i64 = 0
+                val warm: i64 = 12
+                var n: i64 = 0
+                while n < warm + frames:
+                    if n == warm:
+                        cap0 = heap_array_capacity_bytes()
+                        rss0 = _rss_kb()
+                    val w = W
+                    var s = scene_session((n % 2) == 0, w, H)
+                    val frame = cache.render_device_resident(s, "1", w, H, n + 1, n + 1, [], "vulkan")
+                    draw_consumer_base(consumer, W)
+                    val handed = cache.composite_device_frame(frame, consumer, PAD_X, PAD_Y)
+                    consumer = handed.engine
+                    consumer.submit_batch()
+                    if not handed.composited or not consumer.finalize_compute_frame_no_readback():
+                        failed = failed + 1
+                    n = n + 1
+                val cap_kb = (heap_array_capacity_bytes() - cap0) / 1024 / frames
+                val rss_kb = (_rss_kb() - rss0) / frames
+                step("Resizes release the window's engine and create a new one")
+                val cap1 = heap_array_capacity_bytes()
+                var k: i64 = 0
+                while k < RECREATE_FRAMES:
+                    val w = if (k % 2) == 0: W - 16 else: W
+                    var s = scene_session((k % 2) == 0, w, H)
+                    val frame = cache.render_device_resident(s, "1", w, H, 5000 + k, 5000 + k, [], "vulkan")
+                    draw_consumer_base(consumer, W)
+                    val handed = cache.composite_device_frame(frame, consumer, PAD_X, PAD_Y)
+                    consumer = handed.engine
+                    consumer.submit_batch()
+                    if not handed.composited or not consumer.finalize_compute_frame_no_readback():
+                        failed = failed + 1
+                    k = k + 1
+                # Printed, not bounded: an engine re-creation grows array
+                # capacity by tens of MB on the pixel path too
+                # (doc/08_tracking/bug/gui_content_engine_recreate_array_capacity_growth_2026-12-03.md).
+                val recreate_kb = (heap_array_capacity_bytes() - cap1) / 1024 / RECREATE_FRAMES
+                step("Values after the churn: the last frame is still exact")
+                var s_last = scene_session(true, W, H)
+                val last = cache.render_device_resident(s_last, "1", W, H, 9000, 9000, [], "vulkan")
+                draw_consumer_base(consumer, W)
+                val handed_last = cache.composite_device_frame(last, consumer, PAD_X, PAD_Y)
+                consumer = handed_last.engine
+                consumer.submit_batch()
+                expect(consumer.finalize_compute_frame_no_readback()).to_equal(true)
+                val proof = consumer.read_pixels_with_source()
+                val mismatches = gpu_perf_count_mismatches(proof.pixels, oracle_on)
+                print "[ondevice-hop] churn vulkan {W}x{H}: frames={frames} failed={failed} capacity_kb_per_frame={cap_kb} rss_kb_per_frame={rss_kb} recreate_capacity_kb_per_engine={recreate_kb} engines_created={cache.engines_created} engines_released={cache.engines_released} live={cache.live_count()} mismatches={mismatches}"
+                expect(failed).to_equal(0)
+                expect(mismatches).to_equal(0)
+                expect(cache.engines_created).to_equal(1 + RECREATE_FRAMES)
+                expect(cache.engines_created).to_equal(cache.engines_released + cache.live_count())
+                expect(cache.live_count()).to_equal(1)
+                expect(cap_kb < MAX_CAPACITY_KB_PER_FRAME).to_equal(true)
+                if env_get("SIMPLE_ARRAY_FREE_QUARANTINE") != "1":
+                    expect(rss_kb < MAX_RSS_KB_PER_FRAME).to_equal(true)
+                cache.release_all()
+                consumer.shutdown()
+        reset_wm_chrome_theme()
+
+    it "is faster than the pixel hop at 3840x2160":
+        # @req REQ-2D-OFFLOAD-002
+        val _theme = install_default_host_wm_theme()
+        if env_get("ODP_4K") != "1":
+            print "[ondevice-hop] 4K timing: not exercised (set ODP_4K=1)"
+        elif vulkan_ready():
+            val w: i32 = 3840
+            val h: i32 = 2160
+            val made = Engine2D.create_requested_backend(w + 2 * PAD_X, h + 2 * PAD_Y, "vulkan")
+            expect(made.is_ok()).to_equal(true)
+            if val Ok(live) = made:
+                var consumer = live
+                var cache = GuiContentEngineCache.empty()
+                var host_samples: [i64] = []
+                var device_samples: [i64] = []
+                var n: i64 = 0
+                while n < 6:
+                    var arm: i64 = 0
+                    while arm < 2:
+                        var s = scene_session((n % 2) == 0, w, h)
+                        if ((n + arm) % 2) == 1:
+                            val t0 = gpu_perf_now_us()
+                            val frame = cache.render_device_resident(s, "1", w, h, n + 1, n + 1, [], "vulkan")
+                            draw_consumer_base(consumer, w)
+                            val handed = cache.composite_device_frame(frame, consumer, PAD_X, PAD_Y)
+                            consumer = handed.engine
+                            consumer.submit_batch()
+                            val ok = consumer.finalize_compute_frame_no_readback()
+                            val elapsed = gpu_perf_now_us() - t0
+                            expect(handed.composited and ok).to_equal(true)
+                            if n > 0:
+                                device_samples.push(elapsed)
+                        else:
+                            val t1 = gpu_perf_now_us()
+                            val pixel_frame = cache.render_selected(
+                                s, "1", "", 0, 0, w, h, n + 1, n + 1, [], "vulkan")
+                            draw_consumer_base(consumer, w)
+                            consumer.draw_image_blend(PAD_X, PAD_Y, w, h, pixel_frame.frame.pixels)
+                            consumer.submit_batch()
+                            val ok = consumer.finalize_compute_frame_no_readback()
+                            val elapsed = gpu_perf_now_us() - t1
+                            expect(ok).to_equal(true)
+                            expect(pixel_frame.gpu_fallback_reason).to_equal("")
+                            unsafe(capabilities: [ffi]):
+                                heap_release_sole_u32_array(pixel_frame.frame.pixels)
+                            if n > 0:
+                                host_samples.push(elapsed)
+                        arm = arm + 1
+                    n = n + 1
+                val host_us = gpu_perf_median(host_samples)
+                val device_us = gpu_perf_median(device_samples)
+                print "[ondevice-hop] timing vulkan {w}x{h}: pixel_hop_median={host_us}us device_hop_median={device_us}us"
+                expect(device_us < host_us).to_equal(true)
+                cache.release_all()
+                consumer.shutdown()
+        reset_wm_chrome_theme()
