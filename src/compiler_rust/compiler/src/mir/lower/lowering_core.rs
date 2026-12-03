@@ -1330,8 +1330,19 @@ impl<'a> MirLowerer<'a> {
             .and_then(|(_, payload)| payload.as_ref())
             .filter(|fields| fields.len() == 1)
             .map(|fields| fields[0])?;
+        // The declared `Err` payload; anything but a single never-heap scalar
+        // makes the caller gate its payload free on the variant.
+        let err_scalar = variants
+            .iter()
+            .find(|(name, _)| name == "Err")
+            .and_then(|(_, payload)| payload.as_ref())
+            .is_some_and(|fields| fields.len() == 1 && super::returned_struct_free::scalar_payload(fields[0]));
         self.copies_as_value_struct(payload)
-            .then_some(super::returned_struct_free::WrappedStruct { payload, is_option })
+            .then_some(super::returned_struct_free::WrappedStruct {
+                payload,
+                is_option,
+                err_gated: !is_option && !err_scalar,
+            })
     }
 
     /// Build the recursive deep-copy descriptor for a struct's fields. A field

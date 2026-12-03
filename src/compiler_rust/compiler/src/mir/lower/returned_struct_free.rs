@@ -193,6 +193,13 @@ fn fresh_struct_leaf(
 pub(crate) struct WrappedStruct {
     pub payload: TypeId,
     pub is_option: bool,
+    /// A `Result` whose declared `Err` payload is not a [`scalar_payload`]
+    /// (text, a struct, `u64`, ...), so an `Err` payload word may be a heap
+    /// handle. The caller then frees the payload only inside a
+    /// `rt_enum_check_variant(.., Ok)` branch (`emit_wrapped_release`), and
+    /// the callee summary admits any `Err(x)` leaf: its payload is never
+    /// read, freed or interpreted as the `Ok` struct.
+    pub err_gated: bool,
 }
 
 /// A builtin wrapper constructor leaf: `Ok(x)`, `Some(x)`, `Err(x)`.
@@ -209,7 +216,7 @@ fn wrapper_ctor(e: &HirExpr) -> Option<(&str, &[HirExpr])> {
 /// Payload types whose boxed form is never a heap handle (`BoxInt` shifts,
 /// `bool` is a special), so a heap-tag check on the payload word can only
 /// match an `Ok`/`Some` struct block.
-fn scalar_payload(ty: TypeId) -> bool {
+pub(super) fn scalar_payload(ty: TypeId) -> bool {
     matches!(
         ty,
         TypeId::BOOL | TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32
@@ -219,7 +226,10 @@ fn scalar_payload(ty: TypeId) -> bool {
 /// Functions whose every result is a freshly built `Result`/`Option` whose
 /// `Ok`/`Some` payload is a fresh struct block (same leaf rule as
 /// [`compute_fresh_struct_returns`]) and whose `Err` payload is a scalar
-/// (`None` carries nil). The wrapper BOX may still be shared -- `rt_enum_new`
+/// (`None` carries nil), or anything at all when the wrapper type is
+/// `err_gated` (the caller's payload free is then behind a variant test and
+/// never touches an `Err` payload, which is left to its other holders). The
+/// wrapper BOX may still be shared -- `rt_enum_new`
 /// interns boxes by payload and keeps unit-payload singletons -- so the
 /// caller frees it only through the fail-closed `rt_enum_release_fresh`.
 /// `wrapped(ty)` names the builtin wrapper types with a value-struct payload.
@@ -271,7 +281,7 @@ fn def_returns_fresh_wrapped(
         match wrapper_ctor(leaf) {
             Some(("Ok", [x])) if !shape.is_option => payloads.push(x),
             Some(("Some", [x])) if shape.is_option => payloads.push(x),
-            Some(("Err", [x])) if !shape.is_option && scalar_payload(x.ty) => {}
+            Some(("Err", [x])) if !shape.is_option && (shape.err_gated || scalar_payload(x.ty)) => {}
             None if shape.is_option && matches!(leaf.kind, HirExprKind::Nil) => {}
             _ => return false,
         }

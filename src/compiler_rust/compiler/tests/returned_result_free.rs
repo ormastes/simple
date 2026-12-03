@@ -8,7 +8,11 @@
 //! Callee side: every result leaf is `Ok(<fresh struct>)` / `Some(<fresh
 //! struct>)` (the #13447 freshness rule for the payload), `Err(<scalar>)` or
 //! `None`. A scalar `Err`/`None` payload is never heap-tagged, so the payload
-//! free can only fire on the `Ok`/`Some` struct.
+//! free can only fire on the `Ok`/`Some` struct. A `Result` whose declared
+//! `Err` type may be a heap handle (`Result<S, text>`) is admitted with any
+//! `Err(..)` leaf: the caller reads the variant while the box is alive and
+//! frees the payload only in the `Ok` branch (`*_err_gated_*` tests); the
+//! `Err` payload itself is never read as a struct and never freed.
 //!
 //! Caller side: the call is a dropped statement, or `val r = f(..)` where
 //! every other mention of `r` is `r.is_ok()`/`is_err()`/`is_some()`/
@@ -79,6 +83,35 @@ fn ok_text_err(n: i64) -> Result<Memo, text>:
         return Err("neg")
     Ok(Memo(content: "t", length: n, inner: Inner(v: n)))
 
+fn ok_struct_err(n: i64) -> Result<Memo, Memo>:
+    if n < 0:
+        return Err(G_MEMO)
+    Ok(Memo(content: "s", length: n, inner: Inner(v: n)))
+
+# Heap Err type, but the Ok payload is an alias: nothing may be freed.
+fn global_text_err(n: i64) -> Result<Memo, text>:
+    if n < 0:
+        return Err("neg")
+    Ok(G_MEMO)
+
+val G_NUM_TEXT: Result<i64, text> = Err("shared")
+val G_NUM_I64: Result<i64, i64> = Err(0 - 7)
+
+fn fallible_text(n: i64) -> Result<i64, text>:
+    G_NUM_TEXT
+
+fn fallible_i64(n: i64) -> Result<i64, i64>:
+    G_NUM_I64
+
+# A `?` exit hands back whatever the inner call returned.
+fn via_try_text(n: i64) -> Result<Memo, text>:
+    val k = fallible_text(n)?
+    Ok(Memo(content: "v", length: k, inner: Inner(v: k)))
+
+fn via_try_i64(n: i64) -> Result<Memo, i64>:
+    val k = fallible_i64(n)?
+    Ok(Memo(content: "v", length: k, inner: Inner(v: k)))
+
 fn ok_via_call(n: i64) -> Result<Memo, i64>:
     make_ok(n)
 
@@ -103,11 +136,33 @@ fn drop_aliases() -> i64:
     ok_global(1)
     res_global()
     ok_stashed(1)
-    ok_text_err(1)
+    global_text_err(1)
     ok_via_call(1)
     some_cell(1)
     nested(1)
     0
+
+fn drop_via_try_text() -> i64:
+    via_try_text(1)
+    0
+
+fn drop_via_try_i64() -> i64:
+    via_try_i64(1)
+    0
+
+fn drop_text_err() -> i64:
+    ok_text_err(1)
+    0
+
+fn drop_struct_err() -> i64:
+    ok_struct_err(1)
+    0
+
+fn read_text_err(n: i64) -> i64:
+    val r = ok_text_err(n)
+    if r.is_err():
+        return 0
+    r.unwrap().length
 
 # ---- callers: only is_*/unwrap().field reads ------------------------------
 
@@ -196,7 +251,7 @@ fn try_propagated() -> Result<i64, i64>:
 
 fn read_aliases() -> i64:
     val a = ok_global(1)
-    val b = ok_text_err(1)
+    val b = global_text_err(1)
     val c = some_cell(1)
     val d = nested(1)
     val e = generic_ok(G_MEMO)
@@ -247,9 +302,8 @@ fn dropped_fresh_wrapped_results_are_freed() {
 
 #[test]
 fn dropped_alias_wrapped_results_not_freed() {
-    // a global payload, a global wrapper, a stored payload, a text Err (heap
-    // payload on the Err side), a call leaf, a class payload, a nested
-    // wrapper.
+    // a global payload, a global wrapper, a stored payload, a global payload
+    // beside a text Err, a call leaf, a class payload, a nested wrapper.
     let mir = lowered();
     assert_eq!(releases(&mir, "drop_aliases"), (0, 0));
 }
@@ -310,3 +364,111 @@ fn read() -> i64:
     assert_eq!(calls_in(&mir, "read", "rt_enum_release_fresh"), 0);
 }
 
+
+// ---- heap `Err` payload: the payload free is gated on the variant ------------
+
+fn func<'m>(mir: &'m simple_compiler::mir::MirModule, name: &str) -> &'m simple_compiler::mir::MirFunction {
+    let funcs: Vec<_> = mir.functions.iter().filter(|f| f.name == name).collect();
+    assert_eq!(funcs.len(), 1, "fixture must lower exactly one {name}");
+    funcs[0]
+}
+
+fn is_call(i: &MirInst, callee: &str) -> bool {
+    matches!(i, MirInst::Call { target, .. } if target.name() == callee)
+}
+
+/// Blocks reachable from `start` (inclusive) that contain an `rt_free`.
+fn free_blocks_reachable(f: &simple_compiler::mir::MirFunction, start: simple_compiler::mir::BlockId) -> usize {
+    let mut seen = vec![start];
+    let mut work = vec![start];
+    let mut n = 0;
+    while let Some(id) = work.pop() {
+        let block = f.blocks.iter().find(|b| b.id == id).expect("block");
+        if block.instructions.iter().any(|i| is_call(i, "rt_free")) {
+            n += 1;
+        }
+        for succ in block.terminator.successors() {
+            if !seen.contains(&succ) {
+                seen.push(succ);
+                work.push(succ);
+            }
+        }
+    }
+    n
+}
+
+#[test]
+fn dropped_err_gated_results_are_freed() {
+    let mir = lowered();
+    // wrapper + outer payload block + its inline inner block
+    assert_eq!(releases(&mir, "drop_text_err"), (1, 2));
+    assert_eq!(releases(&mir, "drop_struct_err"), (1, 2));
+    // `return` inside the `if` plus the fall-through tail.
+    assert_eq!(releases(&mir, "read_text_err"), (2, 4));
+}
+
+/// The safety property the counts cannot see: with a heap `Err` type the
+/// payload word of an `Err` may be heap-tagged, so every payload `rt_free`
+/// must sit behind `rt_enum_check_variant(r, 0, Ok)`, evaluated BEFORE
+/// `rt_enum_release_fresh` can free the box.
+#[test]
+fn err_gated_payload_free_is_reachable_only_through_the_ok_branch() {
+    let mir = lowered();
+    for name in ["drop_text_err", "drop_struct_err"] {
+        let f = func(&mir, name);
+        let block = f
+            .blocks
+            .iter()
+            .find(|b| b.instructions.iter().any(|i| is_call(i, "rt_enum_release_fresh")))
+            .expect("release block");
+        let pos = |callee: &str| block.instructions.iter().position(|i| is_call(i, callee));
+        let (check, payload, release) = (
+            pos("rt_enum_check_variant").expect("variant test in the release block"),
+            pos("rt_enum_payload").expect("payload read in the release block"),
+            pos("rt_enum_release_fresh").unwrap(),
+        );
+        assert!(check < release && payload < release, "{name}: the box is read after it may be freed");
+        assert!(!block.instructions.iter().any(|i| is_call(i, "rt_free")));
+        let MirInst::Call { dest: Some(is_ok), args, .. } = &block.instructions[check] else {
+            panic!("variant test has no result");
+        };
+        let ok_disc = simple_runtime::value::hash_variant_discriminant("Ok") as i64;
+        assert!(
+            block
+                .instructions
+                .iter()
+                .any(|i| matches!(i, MirInst::ConstInt { dest, value } if *dest == args[2] && *value == ok_disc)),
+            "{name}: the gate must test the Ok variant"
+        );
+        let simple_compiler::mir::Terminator::Branch { cond, then_block, else_block } = &block.terminator else {
+            panic!("{name}: release block must branch on the variant");
+        };
+        assert_eq!(cond, is_ok);
+        assert_eq!(free_blocks_reachable(f, *then_block), 2, "{name}: Ok branch frees outer + inner");
+        assert_eq!(free_blocks_reachable(f, *else_block), 0, "{name}: Err branch must free nothing");
+    }
+}
+
+#[test]
+fn scalar_err_results_keep_the_ungated_release() {
+    let mir = lowered();
+    for name in ["drop_ok", "read_ok", "read_some"] {
+        let n = func(&mir, name)
+            .blocks
+            .iter()
+            .flat_map(|b| b.instructions.iter())
+            .filter(|i| is_call(i, "rt_enum_release_fresh"))
+            .count();
+        assert!(n > 0);
+    }
+    assert_eq!(calls_in(&mir, "drop_ok", "rt_enum_check_variant"), 0);
+}
+
+/// A callee with a `?` exit returns the inner call's own `Result` on that
+/// path, which is not a wrapper this callee built.
+#[test]
+fn callee_with_a_try_exit_is_not_released() {
+    let mir = lowered();
+    assert_eq!(releases(&mir, "drop_via_try_text"), (0, 0));
+    assert_eq!(releases(&mir, "drop_via_try_i64"), (0, 0));
+}
