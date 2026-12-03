@@ -23,18 +23,20 @@ static const char* simple_contract_kind_name(int64_t kind) {
 void simple_contract_check(int64_t condition, int64_t kind,
                            const uint8_t* func_name, int64_t func_name_len) {
     if (condition != 0) return;
-    fprintf(stderr, "%s violation in function '%.*s': contract condition failed\n",
+    fprintf(stderr, "%s%s violation in function '%.*s': contract condition failed\n",
+            kind == 5 ? "assertion failed: " : "",
             simple_contract_kind_name(kind),
             func_name && func_name_len > 0 ? (int)func_name_len : 9,
             func_name && func_name_len > 0 ? (const char*)func_name : "<unknown>");
-    abort();
+    exit(1);
 }
 
 void simple_contract_check_msg(int64_t condition, int64_t kind,
                                const uint8_t* func_name, int64_t func_name_len,
                                const uint8_t* message, int64_t message_len) {
     if (condition != 0) return;
-    fprintf(stderr, "%s violation in function '%.*s': contract condition failed",
+    fprintf(stderr, "%s%s violation in function '%.*s': contract condition failed",
+            kind == 5 ? "assertion failed: " : "",
             simple_contract_kind_name(kind),
             func_name && func_name_len > 0 ? (int)func_name_len : 9,
             func_name && func_name_len > 0 ? (const char*)func_name : "<unknown>");
@@ -42,5 +44,5 @@ void simple_contract_check_msg(int64_t condition, int64_t kind,
         fprintf(stderr, " (%.*s)", (int)message_len, (const char*)message);
     }
     fputc('\n', stderr);
-    abort();
+    exit(1);
 }

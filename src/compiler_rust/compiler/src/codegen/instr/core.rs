@@ -12,7 +12,7 @@ use crate::mir::VReg;
 
 use super::helpers::{
     adapted_call, call_runtime_1, call_runtime_1_void, call_runtime_2, call_runtime_2_void, call_runtime_3,
-    call_runtime_4, create_string_constant, declare_named_bytes,
+    call_runtime_4, create_string_constant, declare_named_bytes, emit_runtime_error_report, jit_reports_runtime_errors,
 };
 use super::methods;
 use super::{InstrContext, InstrResult};
@@ -333,6 +333,24 @@ pub(crate) fn compile_binop<M: Module>(
         && crate::codegen::jit_sandbox::sandbox_state_addr(ctx.func).is_some()
     {
         crate::codegen::jit_sandbox::emit_div_zero_guard(builder, ctx.module.isa().default_call_conv(), rhs);
+    } else if !is_float && matches!(op, BinOp::Div | BinOp::Mod) && jit_reports_runtime_errors(ctx) {
+        // A zero divisor is a runtime error, as on the interpreter. Without
+        // the check aarch64 `sdiv`/`udiv` answer 0 and the program runs on,
+        // and a divisor folded to a constant 0 traps with SIGILL.
+        // Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
+        let trap_block = builder.create_block();
+        let ok_block = builder.create_block();
+        builder.set_cold_block(trap_block);
+        let is_zero = builder.ins().icmp_imm(IntCC::Equal, rhs, 0);
+        builder.ins().brif(is_zero, trap_block, &[], ok_block, &[]);
+        builder.switch_to_block(trap_block);
+        builder.seal_block(trap_block);
+        let is_modulo = builder.ins().iconst(types::I64, i64::from(op == BinOp::Mod));
+        if emit_runtime_error_report(ctx, builder, "rt_trap_div_zero", &[is_modulo]) {
+            builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(15));
+        }
+        builder.switch_to_block(ok_block);
+        builder.seal_block(ok_block);
     }
     let lhs_type = builder.func.dfg.value_type(lhs);
 

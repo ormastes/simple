@@ -13074,6 +13074,26 @@ void rt_typed_words_byte_write_trap(void) {
     spl_panic("typed word write: a [u8] array cannot be written through a word-typed array parameter ([i64]/[u64]/[u32])");
 }
 
+/* Cold-branch entries for the JIT's inlined `a[i]` read and integer `/`, `%`:
+ * an out-of-range index and a zero divisor are runtime errors, reported as the
+ * interpreter reports them, exit 1. Same text and status as the Rust twins.
+ * Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md */
+void rt_trap_index_oob(int64_t array, int64_t index) {
+    int64_t len = rt_array_len_safe(array);
+    fprintf(stderr, "error: semantic: array index out of bounds: index is %lld but length is %lld\n",
+            (long long)index, (long long)len);
+    exit(1);
+}
+
+void rt_trap_div_zero(int64_t is_modulo) {
+    if (is_modulo != 0) {
+        fprintf(stderr, "error: semantic: modulo by zero\n");
+    } else {
+        fprintf(stderr, "error[E2001]: division by zero\n  = help: check the divisor before dividing\n");
+    }
+    exit(1);
+}
+
 static inline __attribute__((always_inline)) int64_t* rt_typed_words_slot_at(
         SplArray* a, int64_t idx, RtCoreArray** out_array) {
     RtCoreArray* array = rt_core_array_ptr_hot(a);

@@ -1300,8 +1300,15 @@ fn test_force_unwrap_on_optional_does_not_gain_try_early_return() {
         repr.contains("rt_unwrap_or_self"),
         "force unwrap lost payload normalization: {repr}"
     );
+    // An absent value is a runtime error (`rt_panic`), never the `?` early
+    // return: the only `Return` is the statement's own.
     assert!(
-        !repr.contains("rt_is_none"),
+        repr.contains("rt_is_none") && repr.contains("force unwrap failed"),
+        "force unwrap of an absent value must stop with a runtime error: {repr}"
+    );
+    assert_eq!(
+        repr.matches("Return(").count(),
+        1,
         "force unwrap incorrectly gained `?` propagation: {repr}"
     );
 }

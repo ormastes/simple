@@ -369,10 +369,24 @@ age-based. Do not reintroduce `file_lock` in `src/app/compiler_entrypoint/`,
 - A script with no `fn main` is demoted (`jit-bail:no-main-fn`) and runs 7-16x
   slower than its `fn main` twin. `SIMPLE_JIT_SCRIPT_ENTRY=1` synthesizes
   `main` (opt-in); it refuses when a global binding follows a statement.
-- Do not flip that default before the JIT error paths match the interpreter:
-  on the JIT an out-of-bounds index and a division by zero print a value and
-  exit 0, `opt!` on None continues, and `assert`/`panic` exit 134 instead of
-  101/1. Plan: `doc/03_plan/compiler/jit/script_entry_jit_admission_2026-12-03.md`.
+- JIT error paths (out-of-bounds index, integer division by zero, `opt!` on
+  nil/None/Err, `assert`, `panic`) report the interpreter's text and exit 1
+  since the fix for `jit_error_paths_diverge_from_interpreter_2026-12-03`
+  (parity tests: `driver/tests/jit_error_paths_parity.rs`). Flipping the
+  script-entry default is still the owner's call. Plan:
+  `doc/03_plan/compiler/jit/script_entry_jit_admission_2026-12-03.md`.
+- The index and zero-divisor checks are emitted for the ordinary JIT only
+  (`jit_reports_runtime_errors` in `codegen/instr/helpers.rs`), not for AOT
+  objects, sandboxed modules or the FAM array ABI. Measured cost: nbody,
+  binary_trees, a division loop and a `!` loop within about 2%; a tight
+  `[i64]` sum loop moved -7%..+14% across eight source variants although the
+  check adds no instruction to the in-bounds path (the temporaries only sit
+  two registers later). The cause of that spread is not established; the
+  numbers and the gdb recipe for dumping JIT code (`kill -INT` the run,
+  `frame 1`, `x/90i $pc-100`) are in the bug record.
+- A parity test for a JIT behaviour must set `SIMPLE_JIT_STRICT=1
+  SIMPLE_JIT_STRICT_ALL=1`: otherwise a JIT compile error demotes the module
+  to the interpreter and the comparison passes vacuously.
 - Peak RSS of two byte-identical seed copies differed by 5 MB; treat RSS
   deltas under ~6 MB between binaries as noise.
 - A sparse worktree needs `tools/counterpart/` for the seed build, and `cc` on

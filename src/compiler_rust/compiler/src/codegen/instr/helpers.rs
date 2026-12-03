@@ -520,6 +520,43 @@ pub(crate) fn resolve_runtime_func<M: Module>(ctx: &InstrContext<'_, M>, func_na
         .unwrap_or_else(|| panic!("missing runtime fn '{}' in {}", func_name, ctx.func.name))
 }
 
+/// True when this function is compiled by the in-process JIT for an ordinary
+/// (unsandboxed) run: the lane whose runtime errors must match the
+/// interpreter's report and exit code. AOT objects and sandboxed modules keep
+/// their own conventions (a sandbox leaves through its trap codes), and so
+/// does the freestanding FAM array ABI, which the hosted JIT never selects
+/// (its unit tests drive it through a `JITModule`).
+/// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
+pub(crate) fn jit_reports_runtime_errors<M: Module>(ctx: &InstrContext<'_, M>) -> bool {
+    std::any::type_name::<M>().contains("JITModule")
+        && !ctx.fam_arrays
+        && crate::codegen::jit_sandbox::sandbox_state_addr(ctx.func).is_none()
+}
+
+/// Call a diverging runtime error reporter (`rt_trap_*`, which prints and
+/// exits 1) in the current (cold) block. Returns false, having terminated the
+/// block with a bare trap, when the module did not declare the reporter:
+/// still a stop, never a value. On true the caller terminates the block.
+pub(crate) fn emit_runtime_error_report<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    func_name: &str,
+    args: &[cranelift_codegen::ir::Value],
+) -> bool {
+    let func_id = ctx
+        .func_ids
+        .get(func_name)
+        .copied()
+        .or_else(|| ctx.runtime_funcs.get(func_name).copied());
+    let Some(func_id) = func_id else {
+        builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(15));
+        return false;
+    };
+    let func_ref = ctx.module.declare_func_in_func(func_id, builder.func);
+    adapted_call(builder, func_ref, args);
+    true
+}
+
 /// Call a runtime function with no arguments (arity-0, void return).
 /// The function may be a pre-declared runtime import or a local definition.
 #[inline]

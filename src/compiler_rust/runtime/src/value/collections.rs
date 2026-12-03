@@ -2531,6 +2531,53 @@ pub extern "C" fn rt_typed_words_byte_write_trap() {
     typed_words_byte_write_trap();
 }
 
+/// Cold-branch entry for the JIT's inlined `a[i]` read: an index outside the
+/// array is a runtime error, reported as the interpreter reports it
+/// (`interpreter/expr/collections.rs`), exit 1. The read used to yield nil
+/// and the program ran on.
+/// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
+#[no_mangle]
+pub extern "C" fn rt_trap_index_oob(array: RuntimeValue, index: i64) {
+    let len = rt_array_len_safe(array);
+    eprintln!("error: semantic: array index out of bounds: index is {index} but length is {len}");
+    crate::sandbox_exit::before_fatal();
+    std::process::exit(1);
+}
+
+/// Out-of-line `a[i]` readers (`rt_index_get` on an array, `rt_typed_f64_at`)
+/// report the same error while seed-JIT code runs (`rt_is_jit_runtime`); every
+/// other lane keeps the reader's absent value.
+#[cold]
+fn report_index_oob_under_jit(array: RuntimeValue, index: i64) {
+    if super::sffi::config::rt_is_jit_runtime() {
+        rt_trap_index_oob(array, index);
+    }
+}
+
+/// `rt_any_div` / `rt_any_mod` on a zero integer divisor: the interpreter's
+/// error while seed-JIT code runs, the lanes' shared answer 0 otherwise.
+#[cold]
+fn report_div_zero_under_jit(is_modulo: i64) {
+    if super::sffi::config::rt_is_jit_runtime() {
+        rt_trap_div_zero(is_modulo);
+    }
+}
+
+/// Cold-branch entry for the JIT's integer `/` and `%`: a zero divisor is a
+/// runtime error with the interpreter's report and exit 1. Compiled code used
+/// to answer 0 (aarch64 `sdiv`) or die on SIGILL/SIGFPE.
+/// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
+#[no_mangle]
+pub extern "C" fn rt_trap_div_zero(is_modulo: i64) {
+    if is_modulo != 0 {
+        eprintln!("error: semantic: modulo by zero");
+    } else {
+        eprintln!("error[E2001]: division by zero\n  = help: check the divisor before dividing");
+    }
+    crate::sandbox_exit::before_fatal();
+    std::process::exit(1);
+}
+
 /// Write a u32 element into a `[u32]`-style runtime array without generic index dispatch.
 #[no_mangle]
 pub extern "C" fn rt_typed_words_u32_set(array: RuntimeValue, index: i64, value: i64) -> bool {
@@ -2708,6 +2755,7 @@ pub extern "C" fn rt_typed_f64_at(array: RuntimeValue, index: i64) -> f64 {
                 let len = (*arr).len as i64;
                 let idx = normalize_index(index, len);
                 if idx < 0 || idx >= len {
+                    report_index_oob_under_jit(array, index);
                     return 0.0;
                 }
                 return (*arr).f64_at(idx as usize);
@@ -5254,11 +5302,16 @@ pub extern "C" fn rt_any_mul(left: RuntimeValue, right: RuntimeValue) -> Runtime
 
 /// Runtime tag dispatch for `any / any`. Int/int keeps integer division;
 /// any float operand promotes both sides to f64. Integer division by zero
-/// yields 0 rather than trapping (no diagnostic channel here).
+/// yields 0 on every lane (the three-lane contract pinned by
+/// test/01_unit/runtime/runtime_any_ops_contract_test.shs), except while
+/// seed-JIT code runs, where it is the interpreter's runtime error.
 #[no_mangle]
 pub extern "C" fn rt_any_div(left: RuntimeValue, right: RuntimeValue) -> RuntimeValue {
     if any_binop_is_float(left, right) {
         return RuntimeValue::from_float(any_as_f64(left) / any_as_f64(right));
+    }
+    if right.as_int() == 0 {
+        report_div_zero_under_jit(0);
     }
     RuntimeValue::from_int(left.as_int().checked_div(right.as_int()).unwrap_or(0))
 }
@@ -5268,6 +5321,9 @@ pub extern "C" fn rt_any_div(left: RuntimeValue, right: RuntimeValue) -> Runtime
 pub extern "C" fn rt_any_mod(left: RuntimeValue, right: RuntimeValue) -> RuntimeValue {
     if any_binop_is_float(left, right) {
         return RuntimeValue::from_float(any_as_f64(left) % any_as_f64(right));
+    }
+    if right.as_int() == 0 {
+        report_div_zero_under_jit(1);
     }
     RuntimeValue::from_int(left.as_int().checked_rem(right.as_int()).unwrap_or(0))
 }
@@ -7656,7 +7712,19 @@ pub extern "C" fn rt_for_iterable(collection: RuntimeValue) -> RuntimeValue {
 pub extern "C" fn rt_index_get(collection: RuntimeValue, index: RuntimeValue) -> RuntimeValue {
     match collection.heap_type() {
         Some(HeapObjectType::Array) => match index.as_index_i64() {
-            Some(idx) => rt_array_get(collection, idx),
+            Some(idx) => {
+                let value = rt_array_get(collection, idx);
+                if value.is_nil() {
+                    // A nil element is legal; an index outside the array is
+                    // the interpreter's runtime error on a JIT run.
+                    let len = rt_array_len(collection);
+                    let normalized = normalize_index(idx, len);
+                    if normalized < 0 || normalized >= len {
+                        report_index_oob_under_jit(collection, idx);
+                    }
+                }
+                value
+            }
             None => RuntimeValue::NIL,
         },
         Some(HeapObjectType::Tuple) => match index.as_index_i64() {
