@@ -53,21 +53,46 @@ fn deref_assignment_emits_a_store() {
 fn deref_assignment_after_multiline_call_lowers_to_mir() {
     // The exact shape at src/os/kernel/arch/riscv64/interrupt.spl:347-350:
     // a call whose argument list spans lines, immediately followed by two
-    // deref assignments. Exercises the parser fix and the MIR fix together.
+    // deref assignments. They are parenthesized, as in that file: since the
+    // owner decision of 2026-11-29 a bare same-indent `*p = s` after an
+    // expression line continues it as `compute(v) * p = s` and is rejected
+    // (pinned by parser/src/multiline_shapes_test.rs). See
+    // doc/08_tracking/bug/
+    // parser_same_indent_leading_operator_continuation_2026-08-17.md.
     let src = "\
 fn store2(p: rawptr<i64>, q: rawptr<i64>, v: i64):
     val s = compute(
         v)
-    *p = s
-    *q = s
+    (*p) = s
+    (*q) = s
+
+fn control(p: rawptr<i64>, q: rawptr<i64>, v: i64):
+    val s = compute(
+        v)
 
 fn compute(v: i64) -> i64:
     v
 ";
-    let result = compile_to_mir(src);
-    assert!(
-        result.is_ok(),
-        "deref assignments after a multi-line call must lower to MIR, got: {:?}",
-        result.err()
+    let mir = match compile_to_mir(src) {
+        Ok(mir) => mir,
+        Err(err) => panic!("deref assignments after a multi-line call must lower to MIR, got: {:?}", err),
+    };
+    let stores_in = |name: &str| {
+        mir.functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("`{name}` function must be present in the lowered module"))
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter(|inst| matches!(inst, MirInst::Store { .. }))
+            .count()
+    };
+    // `control` is `store2` without the two deref assignments, so the
+    // difference is exactly what they lowered to.
+    assert_eq!(
+        stores_in("store2"),
+        stores_in("control") + 2,
+        "`(*p) = s` and `(*q) = s` must each lower to a Store"
     );
 }
