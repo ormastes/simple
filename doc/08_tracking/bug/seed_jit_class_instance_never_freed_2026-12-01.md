@@ -1050,8 +1050,7 @@ self-hosted binary is deployed on this host, so there is no run by one.
 - MIR shape, `test/01_unit/compiler/50.mir/literal_object_local_release_spec.spl`:
   red 3 of 7 (the four release cases read `expected 0 to equal 1`), green
   15 of 15 with one case per escape shape and a module-level `val` that
-  another function reads (zero frees, module total 5). Was: green
-  14 of 14 before those two additions.
+  another function reads (zero frees, module total 5).
 - Executed code, `test/01_unit/compiler/backend/k1_jit_literal_object_release_exec_spec.spl`:
   the module is lowered with the release on and run natively by the Cranelift
   JIT lane. `main` returns a checksum over 200,000 churned `Pt` and `Sv`
