@@ -1,4 +1,7 @@
 """Internal capability carried by the hosted native link configuration."""
+use compiler.backend.linker.coff.coff_object.{coff_parse_object, COFF_MACHINE_AMD64, COFF_STORAGE_CLASS_EXTERNAL}
+use std.io_runtime.{file_read_bytes}
+
 pub enum HostedStartupExtensionPolicy:
     Enabled
     Disabled
@@ -13,5 +16,34 @@ impl HostedStartupExtensionPolicy:
         match self:
             case Enabled: ""
             case Disabled:
+                if target == "x86_64-pc-windows-msvc": return ""
                 val name = if target == "": "host default" else: target
                 "hosted startup extension suppression is unqualified for {name}"
+
+pub fn strict_windows_startup_initializers(user_objects: [text]) -> Result<[text], text>:
+    var names: [text] = []
+    for path in user_objects:
+        val coff = match coff_parse_object(file_read_bytes(path)):
+            case Ok(value): value
+            case Err(reason): return Err("cannot qualify startup in {path}: {reason}")
+        if coff.machine != COFF_MACHINE_AMD64:
+            return Err("startup extension suppression requires AMD64 COFF application objects")
+        for section in coff.sections:
+            if section.name == ".drectve" or section.name.starts_with(".CRT$"):
+                return Err("startup extension suppression cannot qualify application section {section.name} in {path}")
+        for symbol in coff.symbols:
+            val name = symbol.name
+            if name.starts_with("___module_init"):
+                return Err("startup extension suppression cannot qualify decorated initializer {name} in {path}")
+            if name == "__simple_startup_before_main" or name == "__simple_check_disabled_startup_extensions_v1":
+                return Err("startup extension suppression conflicts with application symbol {name} in {path}")
+            if symbol.section_number > 0 and (name == "main" or name == "spl_init_args" or
+                    name == "__simple_runtime_init" or name == "__simple_runtime_shutdown"):
+                return Err("startup extension suppression cannot replace application owner {name} in {path}")
+            if name == "__module_init" or name.starts_with("__module_init_"):
+                if symbol.section_number > 0 and symbol.storage_class == COFF_STORAGE_CLASS_EXTERNAL:
+                    if not names.contains(name): names.push(name)
+                elif symbol.section_number != 0 or symbol.storage_class != COFF_STORAGE_CLASS_EXTERNAL:
+                    return Err("startup extension suppression cannot qualify initializer {name} in {path}")
+    names.sort()
+    Ok(names)
