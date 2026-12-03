@@ -395,6 +395,16 @@ age-based. Do not reintroduce `file_lock` in `src/app/compiler_entrypoint/`,
   length. A `text` subject never matches (decided at compile time); an
   optional array/tuple subject gets a nil test. Declared arrays and tuples
   lower unchanged. Same record, item 8.
+- A tuple pattern matches only a tuple: a subject declared as an array never
+  matches (compile time), an untyped one is `rt_tuple_len(v) == n and not
+  rt_value_is_array(v)` (C `rt_tuple_len` answers for any array). Same
+  record, item 11. Item 12: the interpreter does not match `[u8]` against an
+  array pattern; the JIT is right.
+- HIR keeps every lambda local in the function's local table (`lower_lambda`
+  restores only the name map, it does not truncate), so each lambda local has
+  a function-wide index and its type. Truncating made the `for` counter, later
+  parent locals and sibling/nested lambda locals share indices.
+  `doc/08_tracking/bug/jit_lambda_loop_return_element_2026-12-03.md`.
 - A JIT loop back edge no longer calls `rt_pool_safepoint` off the pool: the
   function reads `rt_pool_worker_active()` once at the top of its entry block
   and each back edge tests that value (`compile_jit_safepoint`,

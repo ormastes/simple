@@ -9,6 +9,7 @@
 - **Items 2-7:** resolved on `work/jit-robust-followups-20261203` (see each
   item). Item 1 and the full-bootstrap half of item 5 stay open. Item 8:
   resolved on `work/jit-pattern-heap-len-20261203`. Items 9-10: open.
+  Item 11: resolved on `work/jit-divergences-r2-20261203`. Items 12-15: open.
 
 Items the fix left open. Line numbers are on the PR #13970 branch.
 
@@ -545,7 +546,7 @@ Not changed, stated:
 
 - A `[u8]` array through an untyped parameter matches `[x, y]` on the JIT; the
   interpreter answers `other` (its byte array is not an array value there).
-  Present on base too.
+  Present on base too. The interpreter is the wrong side: item 12.
 - Returning `(n, n + 1)` from a `-> (i64, i64)?` function: the interpreter
   does not match it against `case (a, b)` (it takes `case _`); the JIT does.
   An Optional representation difference, outside this record.
@@ -574,3 +575,94 @@ live array (item 2, "Not covered"). Measured on this branch with a `Bag` of
 six items and `me drop_last(): self.items.pop()`: the interpreter prints 21,
 the JIT stops with `array index out of bounds: index is 3 but length is 3`
 (exit 1).
+
+## 11. FIXED: a length-2 array matched `case (a, b)` on the JIT
+
+`sequence_condition_typed` (hir/lower/expr/control.rs) tested a tuple pattern
+on a subject not declared as a tuple of its arity with
+`rt_tuple_len(v) == n or rt_array_len_safe(v) == n`. The second reader made a
+length-2 array, declared `[i64]` or untyped, match `case (a, b)`; the
+interpreter's `match_sequence_pattern` takes only `Value::Tuple` and goes on to
+`case [a, b]` (`tup2` vs `arr2`). The same held for `if val (a, b) = xs`. On a
+native build `rt_tuple_len` alone was enough to match: the C runtime keeps a
+tuple as an array flagged `RT_CORE_ARRAY_FLAG_TUPLE`, and its `rt_tuple_len`
+answers the length of every registered array (`V([1, 2])` matched `V((a, b))`).
+
+**Fixed** (branch `work/jit-divergences-r2-20261203`), every lane:
+
+- A subject declared as an array makes a tuple pattern `false` at compile
+  time, as a `text` subject already did.
+- Any other subject not declared as a tuple of the pattern's arity is
+  `rt_tuple_len(v) == n and not rt_value_is_array(v)`. The second call runs
+  only when the length matches; it is false for every tuple (Rust) and for a
+  flagged tuple (C, #14043), so it removes plain arrays on the native lane.
+  `rt_tuple_len` in C is unchanged: `system_env_core.spl` and `enum_wire.spl`
+  call it.
+- A subject declared as a tuple of the pattern's arity still has no test.
+
+Checked unchanged on the JIT: dict entries (`for p in d`) and `enumerate()`
+pairs are runtime tuples (`rt_tuple_len` 2) and still match `case (k, v)`.
+
+Tests, red before the fix: `tuple_pattern_matches_only_a_tuple` (parity),
+`native_tuple_pattern_matches_only_a_tuple`,
+`tuple_patterns_match_only_tuples` (HIR shape,
+hir/lower/tests/control_flow_tests.rs).
+
+Not changed, stated: `val (a, b) = xs` and `for (c, d) in [[3, 4]]` over
+arrays bind on the interpreter (3, 7) and give `0.0` and `0` on the JIT. They
+are irrefutable bindings and do not go through this condition; separate
+divergence, not fixed here.
+
+## 12. OPEN (interpreter): a `[u8]` array does not match an array pattern
+
+`case [x, y]` on a `[u8]` value answers `other` on the interpreter, for an
+untyped subject and for one declared `[u8]`; the JIT matches it (`arr2`). The
+JIT is right: `[u8]` is an array type (doc/07_guide/language/type_system.md,
+`val bytes: [u8] = [0, 1, 2]`), and `[f64]`, `[u32]` and text arrays match on
+both engines. Cause: the interpreter keeps a byte array as
+`Value::ByteArray` / `Value::FrozenByteArray` (value.rs), and
+`match_sequence_pattern` (interpreter_patterns.rs:105) accepts only
+`Value::Array`. The binding half (`bind_sequence_pattern`,
+interpreter_helpers/patterns.rs) needs the same case. The JIT is not changed.
+`val [p, q] = bs` over a `[u8]` fails on both engines (`variable p not found`
+on the interpreter, an unresolved `p` in JIT codegen); separate.
+
+## 13. OPEN (native): an untyped call between two lambdas boxes the argument twice
+
+```simple
+val outer = \k:
+    val inner = \j:
+        var s = 0
+        for x in xs:
+            s = s + j
+        s
+    inner(k)
+print outer(2)        # xs = [1, 2, 3, 4]
+```
+
+The interpreter prints 8. A native build prints 64 on this branch and 32 on
+base (`ebdabc4367b`; base's value also came from the lambda slot sharing fixed
+here). `inner(k)` is an `IndirectCall` with `param_types: [any]` and
+`signature_declared: false`. `main`'s call to `outer` declares `fn(i64) -> i64`,
+so `k` arrives boxed, and the untyped call boxes it again on the way into
+`inner` (`j` reads 2 << 3 = 16). The strict JIT refuses this boundary
+(`first_unsupported_lambda`, codegen/jit.rs: "ANY means no encoding is
+correct"); the native lane compiles it. With both lambdas bound as
+`fn(i64) -> i64` the native output is 8. Not fixed here.
+
+## 14. Reported by review, not reproduced: `f64` accumulator in a lambda gives 0.0
+
+The #14055 review reported a lambda summing into `var s = 0.0` and
+returning 0.0 instead of 15.0, on both head and base. The program was not
+recorded. Shapes tried on this branch give 15.0 on the JIT and the
+interpreter: `\k:` and `\:` over a captured `[f64]` in `main` and in a small
+function. Base hangs on the JIT for both (the lambda slot sharing fixed here).
+Open until the reviewer's program is recorded.
+
+## 15. OPEN: `if val (a, b) = o` with `o` from a `-> (i64, i64)?` function
+
+Reported by the #14055 review: the JIT printed 0 where the interpreter printed
+`miss`. On this branch, with `o = pair(3)` (a present value), the JIT prints
+7 and the interpreter prints `miss`, so the interpreter looks wrong here.
+This is the Optional-representation difference listed under item 8 ("Not
+changed, stated"). Not fixed here.
