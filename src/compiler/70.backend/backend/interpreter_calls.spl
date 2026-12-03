@@ -8,6 +8,7 @@
 
 use compiler.hir.hir.*
 use compiler.hir.hir_types.{HirSymbol, HirModule, SymbolId}
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.backend_types.{BackendError, Value}
@@ -295,6 +296,18 @@ pub fn interp_build_module_index(m: HirModule) -> InterpModuleIndex:
         ready: true
     )
 
+fn interp_scope_binding_owner(m: HirModule, name: text) -> text:
+    """Defining module of the symbol `m`'s module scope binds `name` to, or
+    "" when `name` is unbound there or carries no owner."""
+    val roots: Dict<text, i64> = m.symbols.root_scope_symbols
+    if not roots.has(name):
+        return ""
+    val sid: i64 = roots[name]
+    if val sym_ = m.symbols.get_symbol_raw(sid):
+        val sym: HirSymbol = sym_
+        return sym.defining_module ?? ""
+    ""
+
 impl InterpreterBackendImpl:
     fn resolve_function_by_name(name: text, ctx: EvalContext) -> HirFunction?:
         if ctx.fn_by_name.has(name):
@@ -327,11 +340,57 @@ impl InterpreterBackendImpl:
         built
 
     fn provider_context_for(name: text, ctx: EvalContext) -> EvalContext?:
-        """Context of the imported module that defines `name`, sharing the caller's env."""
-        if not ctx.has_fn_owner or not ctx.fn_owner.has(name):
+        """Context of the imported module that defines `name`, sharing the caller's env.
+
+        The calling module's own scope decides, as the HIR resolver did: the
+        module-scope binding of `name` names its defining module. Only a name
+        that binding does not answer falls back to the first provider that
+        defines it (`fn_owner`), which depends on load order."""
+        if not ctx.has_fn_owner:
+            return None
+        if val scoped = self.scoped_owner_module(name, ctx):
+            return Some(self.module_context(scoped, ctx))
+        if not ctx.fn_owner.has(name):
             return None
         val owner: HirModule = ctx.fn_owner[name]
         Some(self.module_context(owner, ctx))
+
+    fn scoped_owner_module(name: text, ctx: EvalContext) -> HirModule?:
+        """The loaded module that defines function `name` as the caller's own
+        module scope binds it: an explicit or glob import binds it to the
+        exporting module, and a re-export (`pub use` / `export use`) is
+        followed through that module's own binding. Cached per (calling
+        module, name) on the shared env, so the walk runs once per pair."""
+        val key = "{ctx.module.name}#{name}"
+        if ctx.env.scope_owner.has(key):
+            val cached: text = ctx.env.scope_owner[key]
+            if cached == "" or not ctx.env.modules_by_name.has(cached):
+                return None
+            val cached_mod: HirModule = ctx.env.modules_by_name[cached]
+            return Some(cached_mod)
+        var owner_name = ""
+        var at: HirModule = ctx.module
+        var hops = 0
+        while hops < 8:
+            val bound_raw = interp_scope_binding_owner(at, name)
+            if bound_raw == "":
+                break
+            # `defining_module` and `HirModule.name` (often the source path)
+            # meet only after owner-name normalization.
+            val bound_to = hir_symbol_owner_module(bound_raw)
+            if bound_to == hir_symbol_owner_module(at.name) or not ctx.env.modules_by_name.has(bound_to):
+                break
+            val next_mod: HirModule = ctx.env.modules_by_name[bound_to]
+            if self.ensure_module_index(next_mod, ctx).fn_by_name.has(name):
+                owner_name = bound_to
+                break
+            at = next_mod
+            hops = hops + 1
+        ctx.env.cache_scope_owner(key, owner_name)
+        if owner_name == "":
+            return None
+        val found: HirModule = ctx.env.modules_by_name[owner_name]
+        Some(found)
 
     fn module_context(owner: HirModule, ctx: EvalContext) -> EvalContext:
         """Context that evaluates in `owner`, reusing pre-indexed module tables in O(1)."""

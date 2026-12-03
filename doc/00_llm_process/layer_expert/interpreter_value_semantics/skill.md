@@ -65,3 +65,28 @@ array push and array indexing stay flat. A missing key read with `self.d[k]`
 gives `nil`, so in safe code index an array by a dense id instead. The JS
 `ObjectStore` does this (`obj_slots_by_id`, with a short-object scan in
 `find_prop_slot`). Bug: `doc/08_tracking/bug/seed_dict_field_get_linear_in_size_2026-12-01.md`.
+
+## Bare cross-module calls resolve in the caller's scope (2026-12-03)
+
+In the pure-Simple HIR interpreter (`src/compiler/70.backend/backend/`), a
+bare call `f()` that the calling module does not define itself goes to
+`provider_context_for`. That function first asks `scoped_owner_module`. It
+reads the caller's module-scope binding (`symbols.root_scope_symbols[f]`),
+which HIR lowering filled from the import, and follows the bound symbol's
+`defining_module`. If that module does not define `f` itself, it follows that
+module's own binding (a `pub use` / `export use` re-export), for at most 8
+hops. The answer is cached once per `(calling module, f)` in
+`Environment.scope_owner`.
+
+The first-provider-wins `fn_owner` map is only the fallback, for names the
+caller's scope does not bind. Before this change it decided every imported
+call, so the result depended on load order. Known gaps:
+
+- an aliased import (`use m.{f as g}`)
+- imported struct construction (`try_construct_struct` still uses `fn_owner`)
+- a `Value.Function` passed across modules, which resolves in the module that
+  invokes it
+
+Pinned in `interpreter_backend_cross_module_spec` ("bare-call resolution
+follows the caller's imports"). Bug:
+`doc/08_tracking/bug/p4_interpreter_orchestrator_rows_runtime_errors_final6_2026-12-01.md`.
