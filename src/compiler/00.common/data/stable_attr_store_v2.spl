@@ -1,0 +1,1787 @@
+# Handle-backed node attribute store with transactional live backing migration (M2/M6).
+#
+# Supports all 6 placements behind one typed API:
+#   - Embedded (`direct`)
+#   - Column (`column`)
+#   - ArrayIndex (`array_index`)
+#   - SparseHash (`sparse_hash`)
+#   - ArrayPointer (`array_ptr` — generational slab handle surviving array growth)
+#   - HashPointer (`hash_ptr` — logical key -> generational slab handle index;
+#     cached handle deref bypasses hash lookup while rehash/delete/reinsert never
+#     aliases a retired handle to a new occupant)
+#
+# Keeps three versions strictly distinct:
+#   - `slot_generation` (per-slot; bumps on retire; exhausts into permanent retirement)
+#   - `owner_incarnation` (bumps ONLY on `reset()`)
+#   - `representation_epoch` (bumps ONLY on committed physical backing switch)
+# Plus `semantic_revision` (bumps ONLY on logical set/retire/reset, never on pure
+# layout conversion).
+#
+# `AttrHandleV2` intentionally omits `representation_epoch` so handle equality and
+# canonical map keys stay invariant across backing switches.
+
+use compiler.common.data.attribute_schema_v1.{
+    AttrPlacementV1, attr_placement_from_token_v1, attr_placement_token_v1
+}
+use compiler.common.data.representation_migration.{
+    MigrationReceiptV1, MigrationBudgetGuardV1,
+    migration_budget_guard_new_v1, migration_guard_check_v1,
+    migration_guard_record_op_v1, migration_guard_record_switch_v1
+}
+
+var _NEXT_STORE_OWNER_ID_V2: i64 = 1
+
+fn _alloc_owner_id_v2() -> i64:
+    val id = _NEXT_STORE_OWNER_ID_V2
+    _NEXT_STORE_OWNER_ID_V2 = _NEXT_STORE_OWNER_ID_V2 + 1
+    id
+
+# Stable logical handle across backing switches (no representation_epoch field).
+struct AttrHandleV2:
+    owner_id: i64
+    owner_incarnation: i64
+    logical_node: i64
+    slot_index: i64
+    slot_generation: i64
+
+pub fn attr_handle_equal_v2(a: AttrHandleV2, b: AttrHandleV2) -> bool:
+    a.owner_id == b.owner_id and a.owner_incarnation == b.owner_incarnation and a.logical_node == b.logical_node and a.slot_index == b.slot_index and a.slot_generation == b.slot_generation
+
+pub fn attr_handle_key_v2(h: AttrHandleV2) -> text:
+    "{h.owner_id}:{h.owner_incarnation}:{h.logical_node}:{h.slot_index}:{h.slot_generation}"
+
+enum HandleAccessErrorV2:
+    WrongOwner
+    RetiredOwner
+    StaleHandle
+    GenerationExhausted
+    Absent
+    NegativeNode
+    SnapshotExpired
+
+pub fn handle_access_error_token_v2(err: HandleAccessErrorV2) -> text:
+    match err:
+        case WrongOwner: "wrong_owner"
+        case RetiredOwner: "retired_owner"
+        case StaleHandle: "stale"
+        case GenerationExhausted: "generation_exhausted"
+        case Absent: "absent"
+        case NegativeNode: "negative_node"
+        case SnapshotExpired: "snapshot_expired"
+
+struct SnapshotLeaseV2:
+    lease_id: i64
+    owner_id: i64
+    owner_incarnation: i64
+    representation_epoch: i64
+    placement_token: text
+
+struct RetainedSnapshotI64V2:
+    epoch: i64
+    placement_token: text
+    nodes: [i64]
+    values: [i64]
+    slot_indices: [i64]
+    slot_gens: [i64]
+
+struct RetainedSnapshotTextV2:
+    epoch: i64
+    placement_token: text
+    nodes: [i64]
+    values: [text]
+    slot_indices: [i64]
+    slot_gens: [i64]
+
+fn _checksum_i64_entries(nodes: [i64], vals: [i64]) -> i64:
+    var acc: i64 = 0
+    var i = 0
+    while i < nodes.len():
+        val n = nodes[i]
+        val v = vals[i]
+        val v_mod = v % 1000003
+        val term = ((n + 3) * (v_mod + 19) + (n * 7) + 11) % 1000000000039
+        acc = (acc + term) % 1000000000039
+        i = i + 1
+    if acc < 0:
+        acc = acc + 1000000000039
+    acc
+
+fn _checksum_text_entries(nodes: [i64], vals: [text]) -> i64:
+    var acc: i64 = 0
+    var i = 0
+    while i < nodes.len():
+        val n = nodes[i]
+        val s = vals[i]
+        val slen = s.len()
+        val term = ((n + 3) * (slen * 31 + 17) + (n * 13) + 5) % 1000000000039
+        acc = (acc + term) % 1000000000039
+        i = i + 1
+    if acc < 0:
+        acc = acc + 1000000000039
+    acc
+
+# ===========================================================================
+# Concrete non-erased i64 store (`StableAttrI64StoreV2`)
+# ===========================================================================
+
+class StableAttrI64StoreV2:
+    attr: text
+    owner_id: i64
+    owner_incarnation: i64
+    representation_epoch: i64
+    semantic_revision: i64
+    placement: AttrPlacementV1
+    max_generation: i64
+    capacity: i64
+    resize_count: i64
+    rehash_count: i64
+    hash_probe_count: i64
+    user_setter_calls: i64
+    exhausted_slot_count: i64
+    present: i64
+    # Generational slot directory (canonical handle identity across all 6 backings)
+    slab_gens: [i64]
+    slab_live: [bool]
+    slab_nodes: [i64]
+    slab_retired: [bool]
+    slab_free: [i64]
+    # Physical value backings (only the active placement backing is populated)
+    embedded_vals: [i64]
+    embedded_live: [bool]
+    col_vals: [i64]
+    col_live: [bool]
+    slab_vals: [i64]
+    node_to_slot: [i64]
+    hash_vals: Dict<i64, i64>
+    key_to_slot: Dict<i64, i64>
+    # Migration safety: physical pins, snapshot leases, retained snapshots, budget guard
+    physical_pins: [i64]
+    next_pin_id: i64
+    active_leases: [SnapshotLeaseV2]
+    next_lease_id: i64
+    retained_snapshots: [RetainedSnapshotI64V2]
+    retired_epochs: [i64]
+    max_retained_epochs: i64
+    guard_enabled: bool
+    obs_ops: i64
+    budget_guard: MigrationBudgetGuardV1
+
+pub fn stable_attr_i64_store_with_owner_v2(
+    attr: text,
+    owner_id: i64,
+    placement: AttrPlacementV1,
+    max_generation: i64
+) -> StableAttrI64StoreV2:
+    val effective_max_gen = if max_generation > 0: max_generation else: 1000000
+    val empty_h: Dict<i64, i64> = {}
+    val empty_k: Dict<i64, i64> = {}
+    StableAttrI64StoreV2(
+        attr: attr,
+        owner_id: owner_id,
+        owner_incarnation: 1,
+        representation_epoch: 1,
+        semantic_revision: 0,
+        placement: placement,
+        max_generation: effective_max_gen,
+        capacity: 4,
+        resize_count: 0,
+        rehash_count: 0,
+        hash_probe_count: 0,
+        user_setter_calls: 0,
+        exhausted_slot_count: 0,
+        present: 0,
+        slab_gens: [],
+        slab_live: [],
+        slab_nodes: [],
+        slab_retired: [],
+        slab_free: [],
+        embedded_vals: [],
+        embedded_live: [],
+        col_vals: [],
+        col_live: [],
+        slab_vals: [],
+        node_to_slot: [],
+        hash_vals: empty_h,
+        key_to_slot: empty_k,
+        physical_pins: [],
+        next_pin_id: 1,
+        active_leases: [],
+        next_lease_id: 1,
+        retained_snapshots: [],
+        retired_epochs: [],
+        max_retained_epochs: 4,
+        guard_enabled: false,
+        obs_ops: 0,
+        budget_guard: migration_budget_guard_new_v1(0, 0, 1000000, 4)
+    )
+
+pub fn stable_attr_i64_store_v2(attr: text, placement: AttrPlacementV1) -> StableAttrI64StoreV2:
+    stable_attr_i64_store_with_owner_v2(attr, _alloc_owner_id_v2(), placement, 1000000)
+
+pub fn stable_attr_i64_store_for_token_v2(attr: text, token: text) -> Result<StableAttrI64StoreV2, text>:
+    val placement = attr_placement_from_token_v1(token)?
+    Ok(stable_attr_i64_store_v2(attr, placement))
+
+impl StableAttrI64StoreV2:
+    fn placement_token() -> text:
+        attr_placement_token_v1(self.placement)
+
+    fn len() -> i64:
+        self.present
+
+    fn retained_snapshot_count() -> i64:
+        self.retained_snapshots.len()
+
+    fn retired_epoch_count() -> i64:
+        self.retired_epochs.len()
+
+    fn is_slot_permanently_retired(slot_index: i64) -> bool:
+        if slot_index < 0 or slot_index >= self.slab_retired.len():
+            return false
+        self.slab_retired[slot_index]
+
+    me set_max_retained_epochs(cap: i64):
+        self.max_retained_epochs = cap
+        self.budget_guard = MigrationBudgetGuardV1(
+            min_obs_ops: self.budget_guard.min_obs_ops,
+            cooldown_ops: self.budget_guard.cooldown_ops,
+            max_switches: self.budget_guard.max_switches,
+            max_retained_epochs: cap,
+            switches_done: self.budget_guard.switches_done,
+            ops_since_last_switch: self.budget_guard.ops_since_last_switch
+        )
+
+    me set_budget_guard(guard: MigrationBudgetGuardV1):
+        self.budget_guard = guard
+        self.max_retained_epochs = guard.max_retained_epochs
+        self.guard_enabled = true
+
+    fn _uses_hash_index() -> bool:
+        match self.placement:
+            case SparseHash: true
+            case HashPointer: true
+            case _: false
+
+    fn _slot_of_node(node: i64) -> i64:
+        if node < 0:
+            return -1
+        if self._uses_hash_index():
+            if self.key_to_slot.contains_key(node):
+                val s: i64 = self.key_to_slot[node]
+                return s
+            return -1
+        if node < self.node_to_slot.len():
+            return self.node_to_slot[node]
+        -1
+
+    me _set_node_slot(node: i64, slot: i64):
+        if self._uses_hash_index():
+            if slot < 0:
+                if self.key_to_slot.contains_key(node):
+                    self.key_to_slot.remove(node)
+            else:
+                self.key_to_slot[node] = slot
+            return
+        while self.node_to_slot.len() <= node:
+            self.node_to_slot.push(-1)
+        self.node_to_slot[node] = slot
+
+    fn _read_from_current_backing(node: i64, slot: i64) -> i64:
+        match self.placement:
+            case Embedded: self.embedded_vals[node]
+            case Column: self.col_vals[node]
+            case ArrayIndex: self.slab_vals[slot]
+            case ArrayPointer: self.slab_vals[slot]
+            case HashPointer: self.slab_vals[slot]
+            case SparseHash: self.hash_vals[node]
+
+    me _write_to_current_backing(node: i64, slot: i64, value: i64):
+        match self.placement:
+            case Embedded:
+                while self.embedded_vals.len() <= node:
+                    self.embedded_vals.push(0)
+                    self.embedded_live.push(false)
+                self.embedded_vals[node] = value
+                self.embedded_live[node] = true
+            case Column:
+                while self.col_vals.len() <= node:
+                    self.col_vals.push(0)
+                    self.col_live.push(false)
+                self.col_vals[node] = value
+                self.col_live[node] = true
+            case SparseHash:
+                self.hash_vals[node] = value
+            case _:
+                while self.slab_vals.len() <= slot:
+                    self.slab_vals.push(0)
+                self.slab_vals[slot] = value
+
+    me _clear_from_current_backing(node: i64, slot: i64):
+        match self.placement:
+            case Embedded:
+                if node < self.embedded_live.len():
+                    self.embedded_live[node] = false
+                    self.embedded_vals[node] = 0
+            case Column:
+                if node < self.col_live.len():
+                    self.col_live[node] = false
+                    self.col_vals[node] = 0
+            case SparseHash:
+                if self.hash_vals.contains_key(node):
+                    self.hash_vals.remove(node)
+            case _:
+                if slot >= 0 and slot < self.slab_vals.len():
+                    self.slab_vals[slot] = 0
+
+    fn _validate_handle(h: AttrHandleV2) -> Result<i64, HandleAccessErrorV2>:
+        if h.owner_id != self.owner_id:
+            return Err(HandleAccessErrorV2.WrongOwner)
+        if h.owner_incarnation != self.owner_incarnation:
+            return Err(HandleAccessErrorV2.RetiredOwner)
+        if h.logical_node < 0:
+            return Err(HandleAccessErrorV2.NegativeNode)
+        if h.slot_index < 0 or h.slot_index >= self.slab_gens.len():
+            return Err(HandleAccessErrorV2.StaleHandle)
+        if self.slab_retired[h.slot_index]:
+            return Err(HandleAccessErrorV2.GenerationExhausted)
+        if not self.slab_live[h.slot_index]:
+            return Err(HandleAccessErrorV2.StaleHandle)
+        if self.slab_gens[h.slot_index] != h.slot_generation:
+            return Err(HandleAccessErrorV2.StaleHandle)
+        if self.slab_nodes[h.slot_index] != h.logical_node:
+            return Err(HandleAccessErrorV2.StaleHandle)
+        Ok(h.slot_index)
+
+    me _record_obs_op():
+        self.obs_ops = self.obs_ops + 1
+        self.budget_guard = migration_guard_record_op_v1(self.budget_guard, 1)
+
+    fn has(node: i64) -> bool:
+        if node < 0:
+            return false
+        match self.placement:
+            case Embedded:
+                node < self.embedded_live.len() and self.embedded_live[node]
+            case Column:
+                node < self.col_live.len() and self.col_live[node]
+            case SparseHash:
+                self.hash_vals.contains_key(node)
+            case HashPointer:
+                if self.key_to_slot.contains_key(node):
+                    val s: i64 = self.key_to_slot[node]
+                    return s >= 0 and s < self.slab_live.len() and self.slab_live[s]
+                false
+            case _:
+                val s = self._slot_of_node(node)
+                s >= 0 and s < self.slab_live.len() and self.slab_live[s]
+
+    me get(node: i64) -> Result<i64, HandleAccessErrorV2>:
+        if node < 0:
+            return Err(HandleAccessErrorV2.NegativeNode)
+        self._record_obs_op()
+        match self.placement:
+            case Embedded:
+                if node < self.embedded_live.len() and self.embedded_live[node]:
+                    return Ok(self.embedded_vals[node])
+            case Column:
+                if node < self.col_live.len() and self.col_live[node]:
+                    return Ok(self.col_vals[node])
+            case SparseHash:
+                self.hash_probe_count = self.hash_probe_count + 1
+                if self.hash_vals.contains_key(node):
+                    val hv: i64 = self.hash_vals[node]
+                    return Ok(hv)
+            case HashPointer:
+                self.hash_probe_count = self.hash_probe_count + 1
+                if self.key_to_slot.contains_key(node):
+                    val s: i64 = self.key_to_slot[node]
+                    if s >= 0 and s < self.slab_live.len() and self.slab_live[s]:
+                        return Ok(self.slab_vals[s])
+            case _:
+                val s = self._slot_of_node(node)
+                if s >= 0 and s < self.slab_live.len() and self.slab_live[s]:
+                    return Ok(self.slab_vals[s])
+        Err(HandleAccessErrorV2.Absent)
+
+    # Cached handle dereference: on HashPointer / ArrayPointer bypasses key->slot hash lookup.
+    me get_handle(h: AttrHandleV2) -> Result<i64, HandleAccessErrorV2>:
+        val slot = self._validate_handle(h)?
+        self._record_obs_op()
+        Ok(self._read_from_current_backing(h.logical_node, slot))
+
+    # Pure read-only handle check without mutating observation counters.
+    fn peek_handle(h: AttrHandleV2) -> Result<i64, HandleAccessErrorV2>:
+        val slot = self._validate_handle(h)?
+        Ok(self._read_from_current_backing(h.logical_node, slot))
+
+    fn handle_for(node: i64) -> Result<AttrHandleV2, HandleAccessErrorV2>:
+        if node < 0:
+            return Err(HandleAccessErrorV2.NegativeNode)
+        val s = self._slot_of_node(node)
+        if s < 0 or s >= self.slab_live.len() or not self.slab_live[s]:
+            return Err(HandleAccessErrorV2.Absent)
+        Ok(AttrHandleV2(
+            owner_id: self.owner_id,
+            owner_incarnation: self.owner_incarnation,
+            logical_node: node,
+            slot_index: s,
+            slot_generation: self.slab_gens[s]
+        ))
+
+    me set(node: i64, value: i64) -> Result<AttrHandleV2, HandleAccessErrorV2>:
+        if node < 0:
+            return Err(HandleAccessErrorV2.NegativeNode)
+        val existing = self._slot_of_node(node)
+        if existing >= 0 and existing < self.slab_live.len() and self.slab_live[existing]:
+            self._write_to_current_backing(node, existing, value)
+            self.semantic_revision = self.semantic_revision + 1
+            self.user_setter_calls = self.user_setter_calls + 1
+            self._record_obs_op()
+            return Ok(AttrHandleV2(
+                owner_id: self.owner_id,
+                owner_incarnation: self.owner_incarnation,
+                logical_node: node,
+                slot_index: existing,
+                slot_generation: self.slab_gens[existing]
+            ))
+        var slot: i64 = -1
+        if self.slab_free.len() > 0:
+            slot = self.slab_free[self.slab_free.len() - 1]
+            val _popped = self.slab_free.pop()
+        else:
+            slot = self.slab_gens.len()
+            self.slab_gens.push(1)
+            self.slab_live.push(false)
+            self.slab_nodes.push(-1)
+            self.slab_retired.push(false)
+            self.slab_vals.push(0)
+            if self.slab_gens.len() > self.capacity:
+                self.capacity = self.capacity * 2
+                self.resize_count = self.resize_count + 1
+        self.slab_live[slot] = true
+        self.slab_nodes[slot] = node
+        self._set_node_slot(node, slot)
+        self._write_to_current_backing(node, slot, value)
+        self.present = self.present + 1
+        self.semantic_revision = self.semantic_revision + 1
+        self.user_setter_calls = self.user_setter_calls + 1
+        self._record_obs_op()
+        Ok(AttrHandleV2(
+            owner_id: self.owner_id,
+            owner_incarnation: self.owner_incarnation,
+            logical_node: node,
+            slot_index: slot,
+            slot_generation: self.slab_gens[slot]
+        ))
+
+    me set_handle(h: AttrHandleV2, value: i64) -> Result<bool, HandleAccessErrorV2>:
+        val slot = self._validate_handle(h)?
+        self._write_to_current_backing(h.logical_node, slot, value)
+        self.semantic_revision = self.semantic_revision + 1
+        self.user_setter_calls = self.user_setter_calls + 1
+        self._record_obs_op()
+        Ok(true)
+
+    me _retire_slot(node: i64, slot: i64):
+        self._clear_from_current_backing(node, slot)
+        self._set_node_slot(node, -1)
+        self.slab_live[slot] = false
+        self.slab_nodes[slot] = -1
+        if self.slab_gens[slot] >= self.max_generation:
+            self.slab_retired[slot] = true
+            self.exhausted_slot_count = self.exhausted_slot_count + 1
+        else:
+            self.slab_gens[slot] = self.slab_gens[slot] + 1
+            self.slab_free.push(slot)
+        self.present = self.present - 1
+        self.semantic_revision = self.semantic_revision + 1
+        self.user_setter_calls = self.user_setter_calls + 1
+        self._record_obs_op()
+
+    me retire(node: i64) -> Result<bool, HandleAccessErrorV2>:
+        if node < 0:
+            return Err(HandleAccessErrorV2.NegativeNode)
+        val slot = self._slot_of_node(node)
+        if slot < 0 or slot >= self.slab_live.len() or not self.slab_live[slot]:
+            return Err(HandleAccessErrorV2.Absent)
+        self._retire_slot(node, slot)
+        Ok(true)
+
+    me retire_handle(h: AttrHandleV2) -> Result<bool, HandleAccessErrorV2>:
+        val slot = self._validate_handle(h)?
+        self._retire_slot(h.logical_node, slot)
+        Ok(true)
+
+    # Bumps owner_incarnation and semantic_revision; invalidates all previous handles & leases.
+    me reset():
+        self.owner_incarnation = self.owner_incarnation + 1
+        self.semantic_revision = self.semantic_revision + 1
+        self.present = 0
+        self.slab_gens = []
+        self.slab_live = []
+        self.slab_nodes = []
+        self.slab_retired = []
+        self.slab_free = []
+        self.embedded_vals = []
+        self.embedded_live = []
+        self.col_vals = []
+        self.col_live = []
+        self.slab_vals = []
+        self.node_to_slot = []
+        val empty_h: Dict<i64, i64> = {}
+        val empty_k: Dict<i64, i64> = {}
+        self.hash_vals = empty_h
+        self.key_to_slot = empty_k
+        self.active_leases = []
+        self.retained_snapshots = []
+
+    # Physical address pin guards (FFI/DMA/GPU interior address borrows).
+    me acquire_physical_pin() -> i64:
+        val pin_id = self.next_pin_id
+        self.next_pin_id = self.next_pin_id + 1
+        self.physical_pins.push(pin_id)
+        pin_id
+
+    me release_physical_pin(pin_id: i64) -> bool:
+        var kept: [i64] = []
+        var removed = false
+        for id in self.physical_pins:
+            if id == pin_id and not removed:
+                removed = true
+            else:
+                kept.push(id)
+        self.physical_pins = kept
+        removed
+
+    fn has_physical_pin() -> bool:
+        self.physical_pins.len() > 0
+
+    # Snapshot read leases & bounded epoch reclamation.
+    fn _active_lease_count_for_epoch(epoch: i64) -> i64:
+        var count: i64 = 0
+        for lease in self.active_leases:
+            if lease.representation_epoch == epoch:
+                count = count + 1
+        count
+
+    fn _has_active_lease(lease_id: i64, incarnation: i64) -> bool:
+        for lease in self.active_leases:
+            if lease.lease_id == lease_id and lease.owner_incarnation == incarnation:
+                return true
+        false
+
+    me acquire_snapshot_lease() -> SnapshotLeaseV2:
+        val lease = SnapshotLeaseV2(
+            lease_id: self.next_lease_id,
+            owner_id: self.owner_id,
+            owner_incarnation: self.owner_incarnation,
+            representation_epoch: self.representation_epoch,
+            placement_token: self.placement_token()
+        )
+        self.next_lease_id = self.next_lease_id + 1
+        self.active_leases.push(lease)
+        lease
+
+    me release_snapshot_lease(lease_id: i64) -> bool:
+        var kept: [SnapshotLeaseV2] = []
+        var removed = false
+        for lease in self.active_leases:
+            if lease.lease_id == lease_id and not removed:
+                removed = true
+            else:
+                kept.push(lease)
+        self.active_leases = kept
+        # Reclaim any retained snapshots whose epoch now has zero active leases.
+        var still_retained: [RetainedSnapshotI64V2] = []
+        for snap in self.retained_snapshots:
+            if self._active_lease_count_for_epoch(snap.epoch) > 0:
+                still_retained.push(snap)
+            else:
+                self.retired_epochs.push(snap.epoch)
+        self.retained_snapshots = still_retained
+        removed
+
+    fn read_snapshot_v2(lease: SnapshotLeaseV2, logical_node: i64) -> Result<i64, HandleAccessErrorV2>:
+        if lease.owner_id != self.owner_id:
+            return Err(HandleAccessErrorV2.WrongOwner)
+        if not self._has_active_lease(lease.lease_id, lease.owner_incarnation):
+            return Err(HandleAccessErrorV2.SnapshotExpired)
+        if logical_node < 0:
+            return Err(HandleAccessErrorV2.NegativeNode)
+        if lease.representation_epoch == self.representation_epoch:
+            val slot = self._slot_of_node(logical_node)
+            if slot < 0 or slot >= self.slab_live.len() or not self.slab_live[slot]:
+                return Err(HandleAccessErrorV2.Absent)
+            return Ok(self._read_from_current_backing(logical_node, slot))
+        for snap in self.retained_snapshots:
+            if snap.epoch == lease.representation_epoch:
+                var i = 0
+                while i < snap.nodes.len():
+                    if snap.nodes[i] == logical_node:
+                        return Ok(snap.values[i])
+                    i = i + 1
+                return Err(HandleAccessErrorV2.Absent)
+        Err(HandleAccessErrorV2.SnapshotExpired)
+
+    fn live_checksum() -> i64:
+        var nodes: [i64] = []
+        var vals: [i64] = []
+        var s = 0
+        while s < self.slab_live.len():
+            if self.slab_live[s]:
+                val n = self.slab_nodes[s]
+                nodes.push(n)
+                vals.push(self._read_from_current_backing(n, s))
+            s = s + 1
+        _checksum_i64_entries(nodes, vals)
+
+    # Transactional live backing switch preserving all handle identities,
+    # keeping semantic_revision and user_setter_calls untouched.
+    me switch_backing_v2(
+        target_placement: AttrPlacementV1,
+        simulate_oom: bool,
+        cancel_before_publish: bool,
+        inject_corrupt: bool
+    ) -> Result<MigrationReceiptV1, text>:
+        if self.has_physical_pin():
+            return Err("pinned-address-blocks-switch")
+        val current_epoch = self.representation_epoch
+        val needs_retain = self._active_lease_count_for_epoch(current_epoch) > 0
+        if needs_retain and self.retained_snapshots.len() >= self.max_retained_epochs:
+            return Err("retired-retention-cap-exceeded")
+        if self.guard_enabled:
+            val retained_check = if needs_retain: self.retained_snapshots.len() else: 0
+            match migration_guard_check_v1(self.budget_guard, self.obs_ops, retained_check):
+                case Err(reason): return Err(reason)
+                case Ok(_): pass
+        if simulate_oom:
+            return Err("oom-during-stage")
+
+        # Stage live entries off-to-the-side while preserving exact (slot, gen, node, value).
+        var staged_nodes: [i64] = []
+        var staged_vals: [i64] = []
+        var staged_slots: [i64] = []
+        var staged_gens: [i64] = []
+        var s = 0
+        while s < self.slab_live.len():
+            if self.slab_live[s]:
+                val n = self.slab_nodes[s]
+                val v = self._read_from_current_backing(n, s)
+                staged_nodes.push(n)
+                staged_vals.push(v)
+                staged_slots.push(s)
+                staged_gens.push(self.slab_gens[s])
+            s = s + 1
+        val live_sum = _checksum_i64_entries(staged_nodes, staged_vals)
+
+        # Build the candidate physical backing off-to-the-side.
+        var new_embedded_vals: [i64] = []
+        var new_embedded_live: [bool] = []
+        var new_col_vals: [i64] = []
+        var new_col_live: [bool] = []
+        var new_slab_vals: [i64] = []
+        var new_node_to_slot: [i64] = []
+        var new_hash_vals: Dict<i64, i64> = {}
+        var new_key_to_slot: Dict<i64, i64> = {}
+
+        var si = 0
+        while si < self.slab_gens.len():
+            new_slab_vals.push(0)
+            si = si + 1
+
+        var target_uses_hash = false
+        match target_placement:
+            case SparseHash: target_uses_hash = true
+            case HashPointer: target_uses_hash = true
+            case _: target_uses_hash = false
+
+        var idx = 0
+        while idx < staged_nodes.len():
+            val n = staged_nodes[idx]
+            val v = staged_vals[idx]
+            val sl = staged_slots[idx]
+            if target_uses_hash:
+                new_key_to_slot[n] = sl
+            else:
+                while new_node_to_slot.len() <= n:
+                    new_node_to_slot.push(-1)
+                new_node_to_slot[n] = sl
+            match target_placement:
+                case Embedded:
+                    while new_embedded_vals.len() <= n:
+                        new_embedded_vals.push(0)
+                        new_embedded_live.push(false)
+                    new_embedded_vals[n] = v
+                    new_embedded_live[n] = true
+                case Column:
+                    while new_col_vals.len() <= n:
+                        new_col_vals.push(0)
+                        new_col_live.push(false)
+                    new_col_vals[n] = v
+                    new_col_live[n] = true
+                case SparseHash:
+                    new_hash_vals[n] = v
+                case _:
+                    new_slab_vals[sl] = v
+            idx = idx + 1
+
+        # Optional fault injection to test fail-closed validation.
+        if inject_corrupt:
+            if staged_nodes.len() >= 2:
+                val n0 = staged_nodes[0]
+                val n1 = staged_nodes[1]
+                val v0 = staged_vals[0]
+                val v1 = staged_vals[1]
+                val s0 = staged_slots[0]
+                val s1 = staged_slots[1]
+                match target_placement:
+                    case Embedded:
+                        new_embedded_vals[n0] = v1
+                        new_embedded_vals[n1] = v0
+                    case Column:
+                        new_col_vals[n0] = v1
+                        new_col_vals[n1] = v0
+                    case SparseHash:
+                        new_hash_vals[n0] = v1
+                        new_hash_vals[n1] = v0
+                    case _:
+                        new_slab_vals[s0] = v1
+                        new_slab_vals[s1] = v0
+            elif staged_nodes.len() == 1:
+                val n0 = staged_nodes[0]
+                match target_placement:
+                    case Embedded: new_embedded_live[n0] = false
+                    case Column: new_col_live[n0] = false
+                    case SparseHash: new_hash_vals.remove(n0)
+                    case HashPointer: new_key_to_slot.remove(n0)
+                    case _: new_node_to_slot[n0] = -1
+            else:
+                match target_placement:
+                    case Embedded:
+                        new_embedded_vals.push(999)
+                        new_embedded_live.push(true)
+                    case Column:
+                        new_col_vals.push(999)
+                        new_col_live.push(true)
+                    case SparseHash:
+                        new_hash_vals[0] = 999
+                    case HashPointer:
+                        new_key_to_slot[0] = 0
+                    case _:
+                        new_node_to_slot.push(0)
+
+        if cancel_before_publish:
+            return Err("cancelled-before-publish")
+
+        # Fail-closed validation: verify staged count, every live row, and checksum.
+        var staged_backing_count: i64 = 0
+        match target_placement:
+            case Embedded:
+                var ci = 0
+                while ci < new_embedded_live.len():
+                    if new_embedded_live[ci]:
+                        staged_backing_count = staged_backing_count + 1
+                    ci = ci + 1
+            case Column:
+                var ci = 0
+                while ci < new_col_live.len():
+                    if new_col_live[ci]:
+                        staged_backing_count = staged_backing_count + 1
+                    ci = ci + 1
+            case SparseHash:
+                staged_backing_count = new_hash_vals.len()
+            case HashPointer:
+                staged_backing_count = new_key_to_slot.len()
+            case _:
+                var ci = 0
+                while ci < new_node_to_slot.len():
+                    if new_node_to_slot[ci] >= 0:
+                        staged_backing_count = staged_backing_count + 1
+                    ci = ci + 1
+
+        if staged_backing_count != self.present:
+            return Err("corrupt-staged-candidate")
+
+        var check_nodes: [i64] = []
+        var check_vals: [i64] = []
+        var vi = 0
+        while vi < staged_nodes.len():
+            val n = staged_nodes[vi]
+            val expected_v = staged_vals[vi]
+            val expected_sl = staged_slots[vi]
+            val expected_g = staged_gens[vi]
+            if self.slab_gens[expected_sl] != expected_g or self.slab_nodes[expected_sl] != n:
+                return Err("corrupt-staged-candidate")
+            # Verify slot index mapping in staged target.
+            var mapped_sl: i64 = -1
+            if target_uses_hash:
+                if new_key_to_slot.contains_key(n):
+                    mapped_sl = new_key_to_slot[n]
+            else:
+                if n < new_node_to_slot.len():
+                    mapped_sl = new_node_to_slot[n]
+            if mapped_sl != expected_sl:
+                return Err("corrupt-staged-candidate")
+            # Read value back from staged target backing.
+            var present_in_target = false
+            var actual_v: i64 = 0
+            match target_placement:
+                case Embedded:
+                    if n < new_embedded_live.len() and new_embedded_live[n]:
+                        present_in_target = true
+                        actual_v = new_embedded_vals[n]
+                case Column:
+                    if n < new_col_live.len() and new_col_live[n]:
+                        present_in_target = true
+                        actual_v = new_col_vals[n]
+                case SparseHash:
+                    if new_hash_vals.contains_key(n):
+                        present_in_target = true
+                        actual_v = new_hash_vals[n]
+                case _:
+                    if mapped_sl >= 0 and mapped_sl < new_slab_vals.len():
+                        present_in_target = true
+                        actual_v = new_slab_vals[mapped_sl]
+            if not present_in_target or actual_v != expected_v:
+                return Err("corrupt-staged-candidate")
+            check_nodes.push(n)
+            check_vals.push(actual_v)
+            vi = vi + 1
+
+        val staged_sum = _checksum_i64_entries(check_nodes, check_vals)
+        if staged_sum != live_sum:
+            return Err("corrupt-staged-candidate")
+
+        # Publish atomically: retain old snapshot if leased, install new backing & bump epoch.
+        val old_repr = self.placement_token()
+        val new_repr = attr_placement_token_v1(target_placement)
+        if needs_retain:
+            self.retained_snapshots.push(RetainedSnapshotI64V2(
+                epoch: current_epoch,
+                placement_token: old_repr,
+                nodes: staged_nodes,
+                values: staged_vals,
+                slot_indices: staged_slots,
+                slot_gens: staged_gens
+            ))
+        else:
+            self.retired_epochs.push(current_epoch)
+
+        self.embedded_vals = new_embedded_vals
+        self.embedded_live = new_embedded_live
+        self.col_vals = new_col_vals
+        self.col_live = new_col_live
+        self.slab_vals = new_slab_vals
+        self.node_to_slot = new_node_to_slot
+        self.hash_vals = new_hash_vals
+        self.key_to_slot = new_key_to_slot
+        self.placement = target_placement
+        self.representation_epoch = current_epoch + 1
+        if target_uses_hash:
+            self.rehash_count = self.rehash_count + 1
+        self.budget_guard = migration_guard_record_switch_v1(self.budget_guard)
+
+        Ok(MigrationReceiptV1(
+            old_epoch: current_epoch,
+            new_epoch: self.representation_epoch,
+            old_repr: old_repr,
+            new_repr: new_repr,
+            element_count: self.present,
+            checksum: live_sum,
+            committed: true,
+            reason: "committed"
+        ))
+
+# ===========================================================================
+# Concrete non-erased text store (`StableAttrTextStoreV2`)
+# ===========================================================================
+
+class StableAttrTextStoreV2:
+    attr: text
+    owner_id: i64
+    owner_incarnation: i64
+    representation_epoch: i64
+    semantic_revision: i64
+    placement: AttrPlacementV1
+    max_generation: i64
+    capacity: i64
+    resize_count: i64
+    rehash_count: i64
+    hash_probe_count: i64
+    user_setter_calls: i64
+    exhausted_slot_count: i64
+    present: i64
+    slab_gens: [i64]
+    slab_live: [bool]
+    slab_nodes: [i64]
+    slab_retired: [bool]
+    slab_free: [i64]
+    embedded_vals: [text]
+    embedded_live: [bool]
+    col_vals: [text]
+    col_live: [bool]
+    slab_vals: [text]
+    node_to_slot: [i64]
+    hash_vals: Dict<i64, text>
+    key_to_slot: Dict<i64, i64>
+    physical_pins: [i64]
+    next_pin_id: i64
+    active_leases: [SnapshotLeaseV2]
+    next_lease_id: i64
+    retained_snapshots: [RetainedSnapshotTextV2]
+    retired_epochs: [i64]
+    max_retained_epochs: i64
+
+pub fn stable_attr_text_store_with_owner_v2(
+    attr: text,
+    owner_id: i64,
+    placement: AttrPlacementV1,
+    max_generation: i64
+) -> StableAttrTextStoreV2:
+    val effective_max_gen = if max_generation > 0: max_generation else: 1000000
+    val empty_h: Dict<i64, text> = {}
+    val empty_k: Dict<i64, i64> = {}
+    StableAttrTextStoreV2(
+        attr: attr,
+        owner_id: owner_id,
+        owner_incarnation: 1,
+        representation_epoch: 1,
+        semantic_revision: 0,
+        placement: placement,
+        max_generation: effective_max_gen,
+        capacity: 4,
+        resize_count: 0,
+        rehash_count: 0,
+        hash_probe_count: 0,
+        user_setter_calls: 0,
+        exhausted_slot_count: 0,
+        present: 0,
+        slab_gens: [],
+        slab_live: [],
+        slab_nodes: [],
+        slab_retired: [],
+        slab_free: [],
+        embedded_vals: [],
+        embedded_live: [],
+        col_vals: [],
+        col_live: [],
+        slab_vals: [],
+        node_to_slot: [],
+        hash_vals: empty_h,
+        key_to_slot: empty_k,
+        physical_pins: [],
+        next_pin_id: 1,
+        active_leases: [],
+        next_lease_id: 1,
+        retained_snapshots: [],
+        retired_epochs: [],
+        max_retained_epochs: 4
+    )
+
+pub fn stable_attr_text_store_v2(attr: text, placement: AttrPlacementV1) -> StableAttrTextStoreV2:
+    stable_attr_text_store_with_owner_v2(attr, _alloc_owner_id_v2(), placement, 1000000)
+
+pub fn stable_attr_text_store_for_token_v2(attr: text, token: text) -> Result<StableAttrTextStoreV2, text>:
+    val placement = attr_placement_from_token_v1(token)?
+    Ok(stable_attr_text_store_v2(attr, placement))
+
+impl StableAttrTextStoreV2:
+    fn placement_token() -> text:
+        attr_placement_token_v1(self.placement)
+
+    fn len() -> i64:
+        self.present
+
+    fn _uses_hash_index() -> bool:
+        match self.placement:
+            case SparseHash: true
+            case HashPointer: true
+            case _: false
+
+    fn _slot_of_node(node: i64) -> i64:
+        if node < 0:
+            return -1
+        if self._uses_hash_index():
+            if self.key_to_slot.contains_key(node):
+                val s: i64 = self.key_to_slot[node]
+                return s
+            return -1
+        if node < self.node_to_slot.len():
+            return self.node_to_slot[node]
+        -1
+
+    me _set_node_slot(node: i64, slot: i64):
+        if self._uses_hash_index():
+            if slot < 0:
+                if self.key_to_slot.contains_key(node):
+                    self.key_to_slot.remove(node)
+            else:
+                self.key_to_slot[node] = slot
+            return
+        while self.node_to_slot.len() <= node:
+            self.node_to_slot.push(-1)
+        self.node_to_slot[node] = slot
+
+    fn _read_from_current_backing(node: i64, slot: i64) -> text:
+        match self.placement:
+            case Embedded: self.embedded_vals[node]
+            case Column: self.col_vals[node]
+            case ArrayIndex: self.slab_vals[slot]
+            case ArrayPointer: self.slab_vals[slot]
+            case HashPointer: self.slab_vals[slot]
+            case SparseHash: self.hash_vals[node]
+
+    me _write_to_current_backing(node: i64, slot: i64, value: text):
+        match self.placement:
+            case Embedded:
+                while self.embedded_vals.len() <= node:
+                    self.embedded_vals.push("")
+                    self.embedded_live.push(false)
+                self.embedded_vals[node] = value
+                self.embedded_live[node] = true
+            case Column:
+                while self.col_vals.len() <= node:
+                    self.col_vals.push("")
+                    self.col_live.push(false)
+                self.col_vals[node] = value
+                self.col_live[node] = true
+            case SparseHash:
+                self.hash_vals[node] = value
+            case _:
+                while self.slab_vals.len() <= slot:
+                    self.slab_vals.push("")
+                self.slab_vals[slot] = value
+
+    me _clear_from_current_backing(node: i64, slot: i64):
+        match self.placement:
+            case Embedded:
+                if node < self.embedded_live.len():
+                    self.embedded_live[node] = false
+                    self.embedded_vals[node] = ""
+            case Column:
+                if node < self.col_live.len():
+                    self.col_live[node] = false
+                    self.col_vals[node] = ""
+            case SparseHash:
+                if self.hash_vals.contains_key(node):
+                    self.hash_vals.remove(node)
+            case _:
+                if slot >= 0 and slot < self.slab_vals.len():
+                    self.slab_vals[slot] = ""
+
+    fn _validate_handle(h: AttrHandleV2) -> Result<i64, HandleAccessErrorV2>:
+        if h.owner_id != self.owner_id:
+            return Err(HandleAccessErrorV2.WrongOwner)
+        if h.owner_incarnation != self.owner_incarnation:
+            return Err(HandleAccessErrorV2.RetiredOwner)
+        if h.logical_node < 0:
+            return Err(HandleAccessErrorV2.NegativeNode)
+        if h.slot_index < 0 or h.slot_index >= self.slab_gens.len():
+            return Err(HandleAccessErrorV2.StaleHandle)
+        if self.slab_retired[h.slot_index]:
+            return Err(HandleAccessErrorV2.GenerationExhausted)
+        if not self.slab_live[h.slot_index]:
+            return Err(HandleAccessErrorV2.StaleHandle)
+        if self.slab_gens[h.slot_index] != h.slot_generation:
+            return Err(HandleAccessErrorV2.StaleHandle)
+        if self.slab_nodes[h.slot_index] != h.logical_node:
+            return Err(HandleAccessErrorV2.StaleHandle)
+        Ok(h.slot_index)
+
+    fn has(node: i64) -> bool:
+        if node < 0:
+            return false
+        val s = self._slot_of_node(node)
+        s >= 0 and s < self.slab_live.len() and self.slab_live[s]
+
+    me get(node: i64) -> Result<text, HandleAccessErrorV2>:
+        if node < 0:
+            return Err(HandleAccessErrorV2.NegativeNode)
+        if self._uses_hash_index():
+            self.hash_probe_count = self.hash_probe_count + 1
+        val s = self._slot_of_node(node)
+        if s >= 0 and s < self.slab_live.len() and self.slab_live[s]:
+            return Ok(self._read_from_current_backing(node, s))
+        Err(HandleAccessErrorV2.Absent)
+
+    fn get_handle(h: AttrHandleV2) -> Result<text, HandleAccessErrorV2>:
+        val slot = self._validate_handle(h)?
+        Ok(self._read_from_current_backing(h.logical_node, slot))
+
+    me set(node: i64, value: text) -> Result<AttrHandleV2, HandleAccessErrorV2>:
+        if node < 0:
+            return Err(HandleAccessErrorV2.NegativeNode)
+        val existing = self._slot_of_node(node)
+        if existing >= 0 and existing < self.slab_live.len() and self.slab_live[existing]:
+            self._write_to_current_backing(node, existing, value)
+            self.semantic_revision = self.semantic_revision + 1
+            self.user_setter_calls = self.user_setter_calls + 1
+            return Ok(AttrHandleV2(
+                owner_id: self.owner_id,
+                owner_incarnation: self.owner_incarnation,
+                logical_node: node,
+                slot_index: existing,
+                slot_generation: self.slab_gens[existing]
+            ))
+        var slot: i64 = -1
+        if self.slab_free.len() > 0:
+            slot = self.slab_free[self.slab_free.len() - 1]
+            val _popped = self.slab_free.pop()
+        else:
+            slot = self.slab_gens.len()
+            self.slab_gens.push(1)
+            self.slab_live.push(false)
+            self.slab_nodes.push(-1)
+            self.slab_retired.push(false)
+            self.slab_vals.push("")
+            if self.slab_gens.len() > self.capacity:
+                self.capacity = self.capacity * 2
+                self.resize_count = self.resize_count + 1
+        self.slab_live[slot] = true
+        self.slab_nodes[slot] = node
+        self._set_node_slot(node, slot)
+        self._write_to_current_backing(node, slot, value)
+        self.present = self.present + 1
+        self.semantic_revision = self.semantic_revision + 1
+        self.user_setter_calls = self.user_setter_calls + 1
+        Ok(AttrHandleV2(
+            owner_id: self.owner_id,
+            owner_incarnation: self.owner_incarnation,
+            logical_node: node,
+            slot_index: slot,
+            slot_generation: self.slab_gens[slot]
+        ))
+
+    me set_handle(h: AttrHandleV2, value: text) -> Result<bool, HandleAccessErrorV2>:
+        val slot = self._validate_handle(h)?
+        self._write_to_current_backing(h.logical_node, slot, value)
+        self.semantic_revision = self.semantic_revision + 1
+        self.user_setter_calls = self.user_setter_calls + 1
+        Ok(true)
+
+    me retire(node: i64) -> Result<bool, HandleAccessErrorV2>:
+        if node < 0:
+            return Err(HandleAccessErrorV2.NegativeNode)
+        val slot = self._slot_of_node(node)
+        if slot < 0 or slot >= self.slab_live.len() or not self.slab_live[slot]:
+            return Err(HandleAccessErrorV2.Absent)
+        self._clear_from_current_backing(node, slot)
+        self._set_node_slot(node, -1)
+        self.slab_live[slot] = false
+        self.slab_nodes[slot] = -1
+        if self.slab_gens[slot] >= self.max_generation:
+            self.slab_retired[slot] = true
+            self.exhausted_slot_count = self.exhausted_slot_count + 1
+        else:
+            self.slab_gens[slot] = self.slab_gens[slot] + 1
+            self.slab_free.push(slot)
+        self.present = self.present - 1
+        self.semantic_revision = self.semantic_revision + 1
+        self.user_setter_calls = self.user_setter_calls + 1
+        Ok(true)
+
+    me reset():
+        self.owner_incarnation = self.owner_incarnation + 1
+        self.semantic_revision = self.semantic_revision + 1
+        self.present = 0
+        self.slab_gens = []
+        self.slab_live = []
+        self.slab_nodes = []
+        self.slab_retired = []
+        self.slab_free = []
+        self.embedded_vals = []
+        self.embedded_live = []
+        self.col_vals = []
+        self.col_live = []
+        self.slab_vals = []
+        self.node_to_slot = []
+        val empty_h: Dict<i64, text> = {}
+        val empty_k: Dict<i64, i64> = {}
+        self.hash_vals = empty_h
+        self.key_to_slot = empty_k
+        self.active_leases = []
+        self.retained_snapshots = []
+
+    me acquire_physical_pin() -> i64:
+        val pin_id = self.next_pin_id
+        self.next_pin_id = self.next_pin_id + 1
+        self.physical_pins.push(pin_id)
+        pin_id
+
+    me release_physical_pin(pin_id: i64) -> bool:
+        var kept: [i64] = []
+        var removed = false
+        for id in self.physical_pins:
+            if id == pin_id and not removed:
+                removed = true
+            else:
+                kept.push(id)
+        self.physical_pins = kept
+        removed
+
+    fn has_physical_pin() -> bool:
+        self.physical_pins.len() > 0
+
+    fn _active_lease_count_for_epoch(epoch: i64) -> i64:
+        var count: i64 = 0
+        for lease in self.active_leases:
+            if lease.representation_epoch == epoch:
+                count = count + 1
+        count
+
+    me acquire_snapshot_lease() -> SnapshotLeaseV2:
+        val lease = SnapshotLeaseV2(
+            lease_id: self.next_lease_id,
+            owner_id: self.owner_id,
+            owner_incarnation: self.owner_incarnation,
+            representation_epoch: self.representation_epoch,
+            placement_token: self.placement_token()
+        )
+        self.next_lease_id = self.next_lease_id + 1
+        self.active_leases.push(lease)
+        lease
+
+    me release_snapshot_lease(lease_id: i64) -> bool:
+        var kept: [SnapshotLeaseV2] = []
+        var removed = false
+        for lease in self.active_leases:
+            if lease.lease_id == lease_id and not removed:
+                removed = true
+            else:
+                kept.push(lease)
+        self.active_leases = kept
+        var still_retained: [RetainedSnapshotTextV2] = []
+        for snap in self.retained_snapshots:
+            if self._active_lease_count_for_epoch(snap.epoch) > 0:
+                still_retained.push(snap)
+            else:
+                self.retired_epochs.push(snap.epoch)
+        self.retained_snapshots = still_retained
+        removed
+
+    fn read_snapshot_v2(lease: SnapshotLeaseV2, logical_node: i64) -> Result<text, HandleAccessErrorV2>:
+        if lease.owner_id != self.owner_id:
+            return Err(HandleAccessErrorV2.WrongOwner)
+        var lease_found = false
+        for active in self.active_leases:
+            if active.lease_id == lease.lease_id and active.owner_incarnation == lease.owner_incarnation:
+                lease_found = true
+        if not lease_found:
+            return Err(HandleAccessErrorV2.SnapshotExpired)
+        if logical_node < 0:
+            return Err(HandleAccessErrorV2.NegativeNode)
+        if lease.representation_epoch == self.representation_epoch:
+            val s = self._slot_of_node(logical_node)
+            if s < 0 or s >= self.slab_live.len() or not self.slab_live[s]:
+                return Err(HandleAccessErrorV2.Absent)
+            return Ok(self._read_from_current_backing(logical_node, s))
+        for snap in self.retained_snapshots:
+            if snap.epoch == lease.representation_epoch:
+                var i = 0
+                while i < snap.nodes.len():
+                    if snap.nodes[i] == logical_node:
+                        return Ok(snap.values[i])
+                    i = i + 1
+                return Err(HandleAccessErrorV2.Absent)
+        Err(HandleAccessErrorV2.SnapshotExpired)
+
+    me switch_backing_v2(
+        target_placement: AttrPlacementV1,
+        simulate_oom: bool,
+        cancel_before_publish: bool,
+        inject_corrupt: bool
+    ) -> Result<MigrationReceiptV1, text>:
+        if self.has_physical_pin():
+            return Err("pinned-address-blocks-switch")
+        val current_epoch = self.representation_epoch
+        val needs_retain = self._active_lease_count_for_epoch(current_epoch) > 0
+        if needs_retain and self.retained_snapshots.len() >= self.max_retained_epochs:
+            return Err("retired-retention-cap-exceeded")
+        if simulate_oom:
+            return Err("oom-during-stage")
+
+        var staged_nodes: [i64] = []
+        var staged_vals: [text] = []
+        var staged_slots: [i64] = []
+        var staged_gens: [i64] = []
+        var s = 0
+        while s < self.slab_live.len():
+            if self.slab_live[s]:
+                val n = self.slab_nodes[s]
+                staged_nodes.push(n)
+                staged_vals.push(self._read_from_current_backing(n, s))
+                staged_slots.push(s)
+                staged_gens.push(self.slab_gens[s])
+            s = s + 1
+        val live_sum = _checksum_text_entries(staged_nodes, staged_vals)
+
+        var new_embedded_vals: [text] = []
+        var new_embedded_live: [bool] = []
+        var new_col_vals: [text] = []
+        var new_col_live: [bool] = []
+        var new_slab_vals: [text] = []
+        var new_node_to_slot: [i64] = []
+        var new_hash_vals: Dict<i64, text> = {}
+        var new_key_to_slot: Dict<i64, i64> = {}
+
+        var si = 0
+        while si < self.slab_gens.len():
+            new_slab_vals.push("")
+            si = si + 1
+
+        var target_uses_hash = false
+        match target_placement:
+            case SparseHash: target_uses_hash = true
+            case HashPointer: target_uses_hash = true
+            case _: target_uses_hash = false
+
+        var idx = 0
+        while idx < staged_nodes.len():
+            val n = staged_nodes[idx]
+            val v = staged_vals[idx]
+            val sl = staged_slots[idx]
+            if target_uses_hash:
+                new_key_to_slot[n] = sl
+            else:
+                while new_node_to_slot.len() <= n:
+                    new_node_to_slot.push(-1)
+                new_node_to_slot[n] = sl
+            match target_placement:
+                case Embedded:
+                    while new_embedded_vals.len() <= n:
+                        new_embedded_vals.push("")
+                        new_embedded_live.push(false)
+                    new_embedded_vals[n] = v
+                    new_embedded_live[n] = true
+                case Column:
+                    while new_col_vals.len() <= n:
+                        new_col_vals.push("")
+                        new_col_live.push(false)
+                    new_col_vals[n] = v
+                    new_col_live[n] = true
+                case SparseHash:
+                    new_hash_vals[n] = v
+                case _:
+                    new_slab_vals[sl] = v
+            idx = idx + 1
+
+        if inject_corrupt:
+            if staged_nodes.len() >= 1:
+                val n0 = staged_nodes[0]
+                val s0 = staged_slots[0]
+                match target_placement:
+                    case Embedded: new_embedded_vals[n0] = "__corrupt__"
+                    case Column: new_col_vals[n0] = "__corrupt__"
+                    case SparseHash: new_hash_vals[n0] = "__corrupt__"
+                    case _: new_slab_vals[s0] = "__corrupt__"
+            else:
+                return Err("corrupt-staged-candidate")
+
+        if cancel_before_publish:
+            return Err("cancelled-before-publish")
+
+        var vi = 0
+        while vi < staged_nodes.len():
+            val n = staged_nodes[vi]
+            val expected_v = staged_vals[vi]
+            val sl = staged_slots[vi]
+            var actual_v = ""
+            var ok_entry = false
+            match target_placement:
+                case Embedded:
+                    if n < new_embedded_live.len() and new_embedded_live[n]:
+                        ok_entry = true
+                        actual_v = new_embedded_vals[n]
+                case Column:
+                    if n < new_col_live.len() and new_col_live[n]:
+                        ok_entry = true
+                        actual_v = new_col_vals[n]
+                case SparseHash:
+                    if new_hash_vals.contains_key(n):
+                        ok_entry = true
+                        actual_v = new_hash_vals[n]
+                case _:
+                    ok_entry = true
+                    actual_v = new_slab_vals[sl]
+            if not ok_entry or actual_v != expected_v:
+                return Err("corrupt-staged-candidate")
+            vi = vi + 1
+
+        val old_repr = self.placement_token()
+        val new_repr = attr_placement_token_v1(target_placement)
+        if needs_retain:
+            self.retained_snapshots.push(RetainedSnapshotTextV2(
+                epoch: current_epoch,
+                placement_token: old_repr,
+                nodes: staged_nodes,
+                values: staged_vals,
+                slot_indices: staged_slots,
+                slot_gens: staged_gens
+            ))
+        else:
+            self.retired_epochs.push(current_epoch)
+
+        self.embedded_vals = new_embedded_vals
+        self.embedded_live = new_embedded_live
+        self.col_vals = new_col_vals
+        self.col_live = new_col_live
+        self.slab_vals = new_slab_vals
+        self.node_to_slot = new_node_to_slot
+        self.hash_vals = new_hash_vals
+        self.key_to_slot = new_key_to_slot
+        self.placement = target_placement
+        self.representation_epoch = current_epoch + 1
+        if target_uses_hash:
+            self.rehash_count = self.rehash_count + 1
+
+        Ok(MigrationReceiptV1(
+            old_epoch: current_epoch,
+            new_epoch: self.representation_epoch,
+            old_repr: old_repr,
+            new_repr: new_repr,
+            element_count: self.present,
+            checksum: live_sum,
+            committed: true,
+            reason: "committed"
+        ))
+
+# ===========================================================================
+# Generic typed store (`StableAttrStoreV2<T>`)
+# ===========================================================================
+
+class StableAttrStoreV2<T>:
+    attr: text
+    owner_id: i64
+    owner_incarnation: i64
+    representation_epoch: i64
+    semantic_revision: i64
+    placement: AttrPlacementV1
+    max_generation: i64
+    present: i64
+    user_setter_calls: i64
+    slab_gens: [i64]
+    slab_live: [bool]
+    slab_nodes: [i64]
+    slab_retired: [bool]
+    slab_free: [i64]
+    embedded_slots: [T?]
+    col_slots: [T?]
+    slab_slots: [T?]
+    node_to_slot: [i64]
+    hash_slots: Dict<i64, T?>
+    key_to_slot: Dict<i64, i64>
+
+pub fn stable_attr_store_with_owner_v2<T>(
+    attr: text,
+    owner_id: i64,
+    placement: AttrPlacementV1,
+    max_generation: i64
+) -> StableAttrStoreV2<T>:
+    val effective_max_gen = if max_generation > 0: max_generation else: 1000000
+    val empty_em: [T?] = []
+    val empty_co: [T?] = []
+    val empty_sl: [T?] = []
+    val empty_hs: Dict<i64, T?> = {}
+    val empty_ks: Dict<i64, i64> = {}
+    StableAttrStoreV2(
+        attr: attr,
+        owner_id: owner_id,
+        owner_incarnation: 1,
+        representation_epoch: 1,
+        semantic_revision: 0,
+        placement: placement,
+        max_generation: effective_max_gen,
+        present: 0,
+        user_setter_calls: 0,
+        slab_gens: [],
+        slab_live: [],
+        slab_nodes: [],
+        slab_retired: [],
+        slab_free: [],
+        embedded_slots: empty_em,
+        col_slots: empty_co,
+        slab_slots: empty_sl,
+        node_to_slot: [],
+        hash_slots: empty_hs,
+        key_to_slot: empty_ks
+    )
+
+pub fn stable_attr_store_v2<T>(attr: text, placement: AttrPlacementV1) -> StableAttrStoreV2<T>:
+    stable_attr_store_with_owner_v2<T>(attr, _alloc_owner_id_v2(), placement, 1000000)
+
+impl StableAttrStoreV2<T>:
+    fn placement_token() -> text:
+        attr_placement_token_v1(self.placement)
+
+    fn len() -> i64:
+        self.present
+
+    fn _uses_hash_index() -> bool:
+        match self.placement:
+            case SparseHash: true
+            case HashPointer: true
+            case _: false
+
+    fn _slot_of_node(node: i64) -> i64:
+        if node < 0:
+            return -1
+        if self._uses_hash_index():
+            if self.key_to_slot.contains_key(node):
+                val s: i64 = self.key_to_slot[node]
+                return s
+            return -1
+        if node < self.node_to_slot.len():
+            return self.node_to_slot[node]
+        -1
+
+    me _set_node_slot(node: i64, slot: i64):
+        if self._uses_hash_index():
+            if slot < 0:
+                if self.key_to_slot.contains_key(node):
+                    self.key_to_slot.remove(node)
+            else:
+                self.key_to_slot[node] = slot
+            return
+        while self.node_to_slot.len() <= node:
+            self.node_to_slot.push(-1)
+        self.node_to_slot[node] = slot
+
+    fn _read_opt(node: i64, slot: i64) -> T?:
+        match self.placement:
+            case Embedded:
+                if node < self.embedded_slots.len(): return self.embedded_slots[node]
+                None
+            case Column:
+                if node < self.col_slots.len(): return self.col_slots[node]
+                None
+            case SparseHash:
+                if self.hash_slots.contains_key(node): return self.hash_slots[node]
+                None
+            case _:
+                if slot >= 0 and slot < self.slab_slots.len(): return self.slab_slots[slot]
+                None
+
+    me _write_opt(node: i64, slot: i64, value: T?):
+        match self.placement:
+            case Embedded:
+                while self.embedded_slots.len() <= node:
+                    self.embedded_slots.push(None)
+                self.embedded_slots[node] = value
+            case Column:
+                while self.col_slots.len() <= node:
+                    self.col_slots.push(None)
+                self.col_slots[node] = value
+            case SparseHash:
+                match value:
+                    case Some(_): self.hash_slots[node] = value
+                    case None:
+                        if self.hash_slots.contains_key(node):
+                            self.hash_slots.remove(node)
+            case _:
+                while self.slab_slots.len() <= slot:
+                    self.slab_slots.push(None)
+                self.slab_slots[slot] = value
+
+    fn _validate_handle(h: AttrHandleV2) -> Result<i64, HandleAccessErrorV2>:
+        if h.owner_id != self.owner_id:
+            return Err(HandleAccessErrorV2.WrongOwner)
+        if h.owner_incarnation != self.owner_incarnation:
+            return Err(HandleAccessErrorV2.RetiredOwner)
+        if h.logical_node < 0:
+            return Err(HandleAccessErrorV2.NegativeNode)
+        if h.slot_index < 0 or h.slot_index >= self.slab_gens.len():
+            return Err(HandleAccessErrorV2.StaleHandle)
+        if self.slab_retired[h.slot_index]:
+            return Err(HandleAccessErrorV2.GenerationExhausted)
+        if not self.slab_live[h.slot_index]:
+            return Err(HandleAccessErrorV2.StaleHandle)
+        if self.slab_gens[h.slot_index] != h.slot_generation:
+            return Err(HandleAccessErrorV2.StaleHandle)
+        if self.slab_nodes[h.slot_index] != h.logical_node:
+            return Err(HandleAccessErrorV2.StaleHandle)
+        Ok(h.slot_index)
+
+    fn get(node: i64) -> Result<T, HandleAccessErrorV2>:
+        if node < 0:
+            return Err(HandleAccessErrorV2.NegativeNode)
+        val s = self._slot_of_node(node)
+        if s >= 0 and s < self.slab_live.len() and self.slab_live[s]:
+            match self._read_opt(node, s):
+                case Some(v): return Ok(v)
+                case None: pass
+        Err(HandleAccessErrorV2.Absent)
+
+    fn get_handle(h: AttrHandleV2) -> Result<T, HandleAccessErrorV2>:
+        val slot = self._validate_handle(h)?
+        match self._read_opt(h.logical_node, slot):
+            case Some(v): Ok(v)
+            case None: Err(HandleAccessErrorV2.Absent)
+
+    me set(node: i64, value: T) -> Result<AttrHandleV2, HandleAccessErrorV2>:
+        if node < 0:
+            return Err(HandleAccessErrorV2.NegativeNode)
+        val existing = self._slot_of_node(node)
+        if existing >= 0 and existing < self.slab_live.len() and self.slab_live[existing]:
+            self._write_opt(node, existing, Some(value))
+            self.semantic_revision = self.semantic_revision + 1
+            self.user_setter_calls = self.user_setter_calls + 1
+            return Ok(AttrHandleV2(
+                owner_id: self.owner_id,
+                owner_incarnation: self.owner_incarnation,
+                logical_node: node,
+                slot_index: existing,
+                slot_generation: self.slab_gens[existing]
+            ))
+        var slot: i64 = -1
+        if self.slab_free.len() > 0:
+            slot = self.slab_free[self.slab_free.len() - 1]
+            val _popped = self.slab_free.pop()
+        else:
+            slot = self.slab_gens.len()
+            self.slab_gens.push(1)
+            self.slab_live.push(false)
+            self.slab_nodes.push(-1)
+            self.slab_retired.push(false)
+            self.slab_slots.push(None)
+        self.slab_live[slot] = true
+        self.slab_nodes[slot] = node
+        self._set_node_slot(node, slot)
+        self._write_opt(node, slot, Some(value))
+        self.present = self.present + 1
+        self.semantic_revision = self.semantic_revision + 1
+        self.user_setter_calls = self.user_setter_calls + 1
+        Ok(AttrHandleV2(
+            owner_id: self.owner_id,
+            owner_incarnation: self.owner_incarnation,
+            logical_node: node,
+            slot_index: slot,
+            slot_generation: self.slab_gens[slot]
+        ))
+
+    me retire(node: i64) -> Result<bool, HandleAccessErrorV2>:
+        if node < 0:
+            return Err(HandleAccessErrorV2.NegativeNode)
+        val slot = self._slot_of_node(node)
+        if slot < 0 or slot >= self.slab_live.len() or not self.slab_live[slot]:
+            return Err(HandleAccessErrorV2.Absent)
+        self._write_opt(node, slot, None)
+        self._set_node_slot(node, -1)
+        self.slab_live[slot] = false
+        self.slab_nodes[slot] = -1
+        if self.slab_gens[slot] >= self.max_generation:
+            self.slab_retired[slot] = true
+        else:
+            self.slab_gens[slot] = self.slab_gens[slot] + 1
+            self.slab_free.push(slot)
+        self.present = self.present - 1
+        self.semantic_revision = self.semantic_revision + 1
+        self.user_setter_calls = self.user_setter_calls + 1
+        Ok(true)
+
+    me switch_backing_v2(target_placement: AttrPlacementV1) -> Result<MigrationReceiptV1, text>:
+        var new_em: [T?] = []
+        var new_co: [T?] = []
+        var new_sl: [T?] = []
+        var new_ns: [i64] = []
+        var new_hs: Dict<i64, T?> = {}
+        var new_ks: Dict<i64, i64> = {}
+        var si = 0
+        while si < self.slab_gens.len():
+            new_sl.push(None)
+            si = si + 1
+        var target_uses_hash = false
+        match target_placement:
+            case SparseHash: target_uses_hash = true
+            case HashPointer: target_uses_hash = true
+            case _: target_uses_hash = false
+        var s = 0
+        while s < self.slab_live.len():
+            if self.slab_live[s]:
+                val n = self.slab_nodes[s]
+                val v = self._read_opt(n, s)
+                if target_uses_hash:
+                    new_ks[n] = s
+                else:
+                    while new_ns.len() <= n:
+                        new_ns.push(-1)
+                    new_ns[n] = s
+                match target_placement:
+                    case Embedded:
+                        while new_em.len() <= n:
+                            new_em.push(None)
+                        new_em[n] = v
+                    case Column:
+                        while new_co.len() <= n:
+                            new_co.push(None)
+                        new_co[n] = v
+                    case SparseHash:
+                        new_hs[n] = v
+                    case _:
+                        new_sl[s] = v
+            s = s + 1
+        val old_epoch = self.representation_epoch
+        val old_repr = self.placement_token()
+        val new_repr = attr_placement_token_v1(target_placement)
+        self.embedded_slots = new_em
+        self.col_slots = new_co
+        self.slab_slots = new_sl
+        self.node_to_slot = new_ns
+        self.hash_slots = new_hs
+        self.key_to_slot = new_ks
+        self.placement = target_placement
+        self.representation_epoch = old_epoch + 1
+        Ok(MigrationReceiptV1(
+            old_epoch: old_epoch,
+            new_epoch: self.representation_epoch,
+            old_repr: old_repr,
+            new_repr: new_repr,
+            element_count: self.present,
+            checksum: self.present,
+            committed: true,
+            reason: "committed"
+        ))
+
+# ===========================================================================
+# Built-in §10 `ptr_switch_probe` (`grow-rehash-retire`) closed-schema JSON
+# ===========================================================================
+
+pub fn ptr_switch_probe_run_v2() -> text:
+    var store = stable_attr_i64_store_v2("probe_attr", AttrPlacementV1.ArrayPointer)
+    # 1. Create node A (id 10) with value 41 on array_ptr, copy handle twice.
+    val h_a = store.set(10, 41).unwrap()
+    val copy1 = h_a
+    val copy2 = h_a
+    # 2. Force backing growth past initial capacity (4 -> 8 -> 16).
+    var filler = 0
+    while filler < 8:
+        val _f = store.set(100 + filler, 1000 + filler).unwrap()
+        filler = filler + 1
+    # 3. Switch backing physically to hash_ptr.
+    val receipt = store.switch_backing_v2(AttrPlacementV1.HashPointer, false, false, false).unwrap()
+    # 4. Read 41 via copy 1 on the new hash_ptr backing.
+    val live_value = store.get_handle(copy1).unwrap()
+    # 5. Retire node A and allocate node B (id 20) with value 99 reusing A's slot.
+    val _ret = store.retire(10).unwrap()
+    val h_b = store.set(20, 99).unwrap()
+    val same_slot = h_b.slot_index == copy1.slot_index
+    val same_slot_str = if same_slot: "true" else: "false"
+    # 6. Dereference copy 2 (must fail as "stale") and handle B (must return 99).
+    var retired_access = "unexpected_ok"
+    match store.get_handle(copy2):
+        case Ok(_): retired_access = "unexpected_ok"
+        case Err(err): retired_access = handle_access_error_token_v2(err)
+    val new_value = store.get_handle(h_b).unwrap()
+    val resize_count = store.resize_count
+    val old_gen = copy1.slot_generation
+    val new_gen = h_b.slot_generation
+    val epoch = receipt.new_epoch
+    val q = "\""
+    "{{" + q + "old_backing" + q + ":" + q + receipt.old_repr + q + "," + q + "new_backing" + q + ":" + q + receipt.new_repr + q + "," + q + "live_value" + q + ":{live_value}," + q + "same_slot" + q + ":{same_slot_str}," + q + "retired_access" + q + ":" + q + retired_access + q + "," + q + "new_value" + q + ":{new_value}," + q + "resize_count" + q + ":{resize_count}," + q + "old_gen" + q + ":{old_gen}," + q + "new_gen" + q + ":{new_gen}," + q + "epoch" + q + ":{epoch}}}"
+
+export AttrHandleV2, attr_handle_equal_v2, attr_handle_key_v2
+export HandleAccessErrorV2, handle_access_error_token_v2
+export SnapshotLeaseV2, RetainedSnapshotI64V2, RetainedSnapshotTextV2
+export StableAttrI64StoreV2, stable_attr_i64_store_v2, stable_attr_i64_store_with_owner_v2, stable_attr_i64_store_for_token_v2
+export StableAttrTextStoreV2, stable_attr_text_store_v2, stable_attr_text_store_with_owner_v2, stable_attr_text_store_for_token_v2
+export StableAttrStoreV2, stable_attr_store_v2, stable_attr_store_with_owner_v2
+export ptr_switch_probe_run_v2

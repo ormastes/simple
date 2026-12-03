@@ -26,6 +26,24 @@ struct RepresentationLeaseV1:
     epoch: i64
     exclusive: bool
 
+struct MigrationReceiptV1:
+    old_epoch: i64
+    new_epoch: i64
+    old_repr: text
+    new_repr: text
+    element_count: i64
+    checksum: i64
+    committed: bool
+    reason: text
+
+struct MigrationBudgetGuardV1:
+    min_obs_ops: i64
+    cooldown_ops: i64
+    max_switches: i64
+    max_retained_epochs: i64
+    switches_done: i64
+    ops_since_last_switch: i64
+
 class MigrationCoordinatorV1:
     root: RepresentationRootV1
     active_plan: MigrationPlanV1?
@@ -34,6 +52,8 @@ class MigrationCoordinatorV1:
     pending_retirement_epochs: [i64]
     next_lease_id: i64
     ever_committed: bool
+    physical_pins: [i64]
+    next_pin_id: i64
 
 fn migration_coordinator_new_v1(initial_repr: text, element_count: i64, checksum: i64) -> MigrationCoordinatorV1:
     MigrationCoordinatorV1(
@@ -48,8 +68,81 @@ fn migration_coordinator_new_v1(initial_repr: text, element_count: i64, checksum
         retired_epochs: [],
         pending_retirement_epochs: [],
         next_lease_id: 1,
-        ever_committed: false
+        ever_committed: false,
+        physical_pins: [],
+        next_pin_id: 1
     )
+
+fn migration_budget_guard_new_v1(
+    min_obs_ops: i64,
+    cooldown_ops: i64,
+    max_switches: i64,
+    max_retained_epochs: i64
+) -> MigrationBudgetGuardV1:
+    MigrationBudgetGuardV1(
+        min_obs_ops: min_obs_ops,
+        cooldown_ops: cooldown_ops,
+        max_switches: max_switches,
+        max_retained_epochs: max_retained_epochs,
+        switches_done: 0,
+        ops_since_last_switch: 0
+    )
+
+fn migration_guard_record_op_v1(guard: MigrationBudgetGuardV1, ops: i64) -> MigrationBudgetGuardV1:
+    val delta = if ops > 0: ops else: 0
+    MigrationBudgetGuardV1(
+        min_obs_ops: guard.min_obs_ops,
+        cooldown_ops: guard.cooldown_ops,
+        max_switches: guard.max_switches,
+        max_retained_epochs: guard.max_retained_epochs,
+        switches_done: guard.switches_done,
+        ops_since_last_switch: guard.ops_since_last_switch + delta
+    )
+
+fn migration_guard_record_switch_v1(guard: MigrationBudgetGuardV1) -> MigrationBudgetGuardV1:
+    MigrationBudgetGuardV1(
+        min_obs_ops: guard.min_obs_ops,
+        cooldown_ops: guard.cooldown_ops,
+        max_switches: guard.max_switches,
+        max_retained_epochs: guard.max_retained_epochs,
+        switches_done: guard.switches_done + 1,
+        ops_since_last_switch: 0
+    )
+
+fn migration_guard_check_v1(
+    guard: MigrationBudgetGuardV1,
+    obs_ops: i64,
+    retained_epochs: i64
+) -> Result<bool, text>:
+    if obs_ops < guard.min_obs_ops:
+        return Err("insufficient-observation-window")
+    if guard.switches_done >= guard.max_switches:
+        return Err("max-switches-reached")
+    if guard.switches_done > 0 and guard.ops_since_last_switch < guard.cooldown_ops:
+        return Err("cooldown-active")
+    if retained_epochs > guard.max_retained_epochs or (guard.max_retained_epochs > 0 and retained_epochs >= guard.max_retained_epochs):
+        return Err("retained-epoch-cap-exceeded")
+    Ok(true)
+
+fn migration_acquire_physical_pin_v1(coord: MigrationCoordinatorV1) -> i64:
+    val pin_id = coord.next_pin_id
+    coord.next_pin_id = coord.next_pin_id + 1
+    coord.physical_pins.push(pin_id)
+    pin_id
+
+fn migration_release_physical_pin_v1(coord: MigrationCoordinatorV1, pin_id: i64) -> bool:
+    var kept: [i64] = []
+    var removed = false
+    for active_id in coord.physical_pins:
+        if active_id == pin_id and not removed:
+            removed = true
+        else:
+            kept.push(active_id)
+    coord.physical_pins = kept
+    removed
+
+fn migration_has_physical_pin_v1(coord: MigrationCoordinatorV1) -> bool:
+    coord.physical_pins.len() > 0
 
 fn migration_acquire_lease_v1(coord: MigrationCoordinatorV1, exclusive: bool) -> RepresentationLeaseV1:
     val lease = RepresentationLeaseV1(
@@ -68,6 +161,8 @@ fn _epoch_has_active_lease(coord: MigrationCoordinatorV1, epoch: i64) -> bool:
     false
 
 fn _has_incompatible_lease(coord: MigrationCoordinatorV1) -> bool:
+    if migration_has_physical_pin_v1(coord):
+        return true
     for lease in coord.leases:
         if lease.exclusive:
             return true
@@ -102,6 +197,8 @@ fn migration_stage_v1(
 ) -> Result<MigrationPlanV1, text>:
     if proposal_epoch != coord.root.epoch:
         return Err("stale-migration-proposal")
+    if migration_has_physical_pin_v1(coord):
+        return Err("incompatible-physical-pin-blocks-migration")
     if _has_incompatible_lease(coord):
         return Err("incompatible-exclusive-lease-blocks-migration")
     if simulate_oom:
@@ -163,6 +260,8 @@ fn migration_validate_v1(coord: MigrationCoordinatorV1) -> Result<MigrationPlanV
             Ok(validated)
 
 fn migration_commit_v1(coord: MigrationCoordinatorV1) -> Result<RepresentationRootV1, text>:
+    if migration_has_physical_pin_v1(coord):
+        return Err("incompatible-physical-pin-blocks-migration")
     if _has_incompatible_lease(coord):
         return Err("incompatible-exclusive-lease-blocks-migration")
     match coord.active_plan:
@@ -170,6 +269,8 @@ fn migration_commit_v1(coord: MigrationCoordinatorV1) -> Result<RepresentationRo
         case Some(plan):
             if plan.stage != MigrationStageV1.Validated:
                 return Err("commit-requires-validated-plan")
+            if plan.proposal_epoch != coord.root.epoch:
+                return Err("stale-commit-epoch")
             val old_epoch = coord.root.epoch
             val next_root = RepresentationRootV1(
                 epoch: old_epoch + 1,
@@ -193,6 +294,23 @@ fn migration_commit_v1(coord: MigrationCoordinatorV1) -> Result<RepresentationRo
                 coord.retired_epochs.push(old_epoch)
             Ok(next_root)
 
+fn migration_commit_receipt_v1(coord: MigrationCoordinatorV1) -> Result<MigrationReceiptV1, text>:
+    val old_epoch = coord.root.epoch
+    val old_repr = coord.root.representation
+    match migration_commit_v1(coord):
+        case Err(reason): Err(reason)
+        case Ok(next_root):
+            Ok(MigrationReceiptV1(
+                old_epoch: old_epoch,
+                new_epoch: next_root.epoch,
+                old_repr: old_repr,
+                new_repr: next_root.representation,
+                element_count: next_root.element_count,
+                checksum: next_root.content_checksum,
+                committed: true,
+                reason: "committed"
+            ))
+
 fn migration_rollback_v1(coord: MigrationCoordinatorV1) -> Result<RepresentationRootV1, text>:
     match coord.active_plan:
         case Some(plan):
@@ -203,6 +321,9 @@ fn migration_rollback_v1(coord: MigrationCoordinatorV1) -> Result<Representation
     Ok(coord.root)
 
 export MigrationStageV1, RepresentationRootV1, MigrationPlanV1
-export RepresentationLeaseV1, MigrationCoordinatorV1
+export RepresentationLeaseV1, MigrationReceiptV1, MigrationBudgetGuardV1, MigrationCoordinatorV1
 export migration_coordinator_new_v1, migration_acquire_lease_v1, migration_release_lease_v1
-export migration_stage_v1, migration_validate_v1, migration_commit_v1, migration_rollback_v1
+export migration_budget_guard_new_v1, migration_guard_record_op_v1, migration_guard_record_switch_v1
+export migration_guard_check_v1
+export migration_acquire_physical_pin_v1, migration_release_physical_pin_v1, migration_has_physical_pin_v1
+export migration_stage_v1, migration_validate_v1, migration_commit_v1, migration_commit_receipt_v1, migration_rollback_v1
