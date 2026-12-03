@@ -76,29 +76,29 @@ fn format_alarm_hm(hour: i32, minute: i32) -> text:
     "{_pad2(hour as i64)}:{_pad2(minute as i64)}"
 
 fn _parse_pos_i32(raw: text) -> i32:
-    if raw.len() == 0:
+    val bytes = raw.bytes()
+    if bytes.len() == 0:
         return -1
     var acc: i32 = 0
-    var i: i32 = 0
-    while i < raw.len():
-        val ch = raw.slice(i, i + 1)
-        var d: i32 = -1
-        if ch == "0": d = 0
-        else if ch == "1": d = 1
-        else if ch == "2": d = 2
-        else if ch == "3": d = 3
-        else if ch == "4": d = 4
-        else if ch == "5": d = 5
-        else if ch == "6": d = 6
-        else if ch == "7": d = 7
-        else if ch == "8": d = 8
-        else if ch == "9": d = 9
-        else: return -1
+    for b in bytes:
+        if b < 48 or b > 57:
+            return -1
         if acc > 200000000:
             return -1
-        acc = acc * 10 + d
-        i = i + 1
+        acc = acc * 10 + ((b - 48) as i32)
     acc
+
+fn _cap_clock_text(s: text, max_chars: i32) -> text:
+    if (s.len() as i32) <= max_chars:
+        return s
+    var parts: [text] = []
+    var count: i32 = 0
+    for ch in s:
+        if count >= max_chars:
+            break
+        parts.push(ch)
+        count = count + 1
+    parts.join("")
 
 # ============================================================================
 # ClockApp
@@ -121,6 +121,7 @@ class ClockApp:
     draft_alarm_minute: i32
     draft_alarm_label: text
     laps: [LapRecord]
+    lap_labels: [text]
     last_lap_total_ms: u64
     timer_ringing: bool
     status_message: text
@@ -158,6 +159,7 @@ class ClockApp:
             draft_alarm_minute: 0,
             draft_alarm_label: "Alarm",
             laps: [],
+            lap_labels: [],
             last_lap_total_ms: 0u64,
             timer_ringing: false,
             status_message: "World Clock ready"
@@ -234,8 +236,10 @@ class ClockApp:
             return false
         if name.len() == 0:
             return false
-        self.cities.push(WorldCity(name: name, tz_label: tz_label, offset_minutes: offset_minutes))
-        self.status_message = "Added city {name}"
+        val safe_name = _cap_clock_text(name, 64)
+        val safe_tz = _cap_clock_text(tz_label, 32)
+        self.cities.push(WorldCity(name: safe_name, tz_label: safe_tz, offset_minutes: offset_minutes))
+        self.status_message = "Added city {safe_name}"
         true
 
     me _sync_clock_ecs():
@@ -259,7 +263,7 @@ class ClockApp:
             return false
         if hour < 0 or hour > 23 or minute < 0 or minute > 59:
             return false
-        val clean_label = if label_text.len() > 0: label_text else: "Alarm #{self.next_alarm_id}"
+        val clean_label = if label_text.len() > 0: _cap_clock_text(label_text, 64) else: "Alarm #{self.next_alarm_id}"
         self.alarms.push(ClockAlarm(
             id: self.next_alarm_id,
             hour: hour,
@@ -268,7 +272,8 @@ class ClockApp:
             enabled: true,
             ringing: false
         ))
-        self.next_alarm_id = self.next_alarm_id + 1
+        if self.next_alarm_id < 2147483647:
+            self.next_alarm_id = self.next_alarm_id + 1
         self.status_message = "Alarm set for {format_alarm_hm(hour, minute)}"
         true
 
@@ -293,17 +298,20 @@ class ClockApp:
         false
 
     me delete_alarm(alarm_id: i32) -> bool:
-        var retained: [ClockAlarm] = []
-        var removed = false
+        var found = false
         for a in self.alarms:
             if a.id == alarm_id:
-                removed = true
-            else:
+                found = true
+                break
+        if not found:
+            return false
+        var retained: [ClockAlarm] = []
+        for a in self.alarms:
+            if a.id != alarm_id:
                 retained.push(a)
-        if removed:
-            self.alarms = retained
-            self.status_message = "Deleted alarm #{alarm_id}"
-        removed
+        self.alarms = retained
+        self.status_message = "Deleted alarm #{alarm_id}"
+        true
 
     me dismiss_alarms():
         var i: i32 = 0
@@ -379,6 +387,7 @@ class ClockApp:
             self.world.stopwatches.dense[slot] = StopwatchState(elapsed_ms: 0u64, running: false)
             self.world.stopwatches.ticks[slot] = self.world.base.now()
         self.laps = []
+        self.lap_labels = []
         self.last_lap_total_ms = 0u64
         self.status_message = "Stopwatch reset"
 
@@ -389,9 +398,12 @@ class ClockApp:
             return false
         val split = if total >= self.last_lap_total_ms: total - self.last_lap_total_ms else: 0u64
         val num = (self.laps.len() as i32) + 1
+        val total_txt = clock_format_ms(total)
+        val split_txt = clock_format_ms(split)
         self.laps.push(LapRecord(lap_number: num, total_ms: total, split_ms: split))
+        self.lap_labels.push("Lap {num}: {total_txt} (+{split_txt})")
         self.last_lap_total_ms = total
-        self.status_message = "Lap {num}: {clock_format_ms(total)}"
+        self.status_message = "Lap {num}: {total_txt}"
         true
 
     # ------------------------------------------------------------------------
@@ -447,18 +459,21 @@ class ClockApp:
     me tick(dt_ms: u64):
         """Advance clock, stopwatch, alarms, and timer by dt_ms via ECS storage."""
         self.world.base.advance()
-        val was_timer_running = self.timer_running()
-        val prev_timer_rem = self.timer_remaining_ms()
+        val now_tick = self.world.base.now()
+        val max_u64: u64 = 18446744073709551615u64
+        val timer_slot = self.world.timers.get_slot(self.timer_entity)
+        var timer_finished_now = false
 
         var sw_i: i32 = 0
         while sw_i < self.world.stopwatches.len():
             val sw: StopwatchState = self.world.stopwatches.dense[sw_i]
             if sw.running:
+                val next_ms = if dt_ms > max_u64 - sw.elapsed_ms: max_u64 else: sw.elapsed_ms + dt_ms
                 self.world.stopwatches.dense[sw_i] = StopwatchState(
-                    elapsed_ms: sw.elapsed_ms + dt_ms,
+                    elapsed_ms: next_ms,
                     running: true
                 )
-                self.world.stopwatches.ticks[sw_i] = self.world.base.now()
+                self.world.stopwatches.ticks[sw_i] = now_tick
             sw_i = sw_i + 1
 
         var tm_i: i32 = 0
@@ -467,27 +482,34 @@ class ClockApp:
             if tm.running:
                 val remaining = tm.remaining_ms
                 val new_remaining = if remaining > dt_ms: remaining - dt_ms else: 0u64
+                if tm_i == timer_slot and remaining > 0u64 and new_remaining == 0u64:
+                    timer_finished_now = true
                 self.world.timers.dense[tm_i] = TimerState(
                     set_ms: tm.set_ms,
                     remaining_ms: new_remaining,
                     running: new_remaining > 0u64
                 )
-                self.world.timers.ticks[tm_i] = self.world.base.now()
+                self.world.timers.ticks[tm_i] = now_tick
             tm_i = tm_i + 1
 
-        if was_timer_running and prev_timer_rem > 0u64 and self.timer_remaining_ms() == 0u64:
+        if timer_finished_now:
             self.timer_ringing = true
             self.status_message = "Timer finished! Ringing!"
 
-        val prev_min = (self.utc_seconds % SECONDS_PER_DAY) / 60
-        self.clock_accum_ms = self.clock_accum_ms + dt_ms
-        val add_secs = (self.clock_accum_ms / 1000u64) as i64
-        if add_secs > 0:
-            self.clock_accum_ms = self.clock_accum_ms % 1000u64
-            self.utc_seconds = (self.utc_seconds + add_secs) % SECONDS_PER_DAY
+        val safe_utc = if self.utc_seconds < 0: 0 else: self.utc_seconds % SECONDS_PER_DAY
+        val prev_min = safe_utc / 60
+        val dt_secs: u64 = dt_ms / 1000u64
+        val dt_rem_ms: u64 = dt_ms % 1000u64
+        val sum_ms: u64 = self.clock_accum_ms + dt_rem_ms
+        val carry_secs: u64 = sum_ms / 1000u64
+        self.clock_accum_ms = sum_ms % 1000u64
+        if dt_secs > 0u64 or carry_secs > 0u64:
+            val full_day = dt_secs >= 86400u64 or (dt_secs == 86399u64 and carry_secs >= 1u64)
+            val mod_add_secs: i64 = (((dt_secs % 86400u64) + carry_secs) % 86400u64) as i64
+            self.utc_seconds = (safe_utc + mod_add_secs) % SECONDS_PER_DAY
             self._sync_clock_ecs()
-            val new_min = (self.utc_seconds % SECONDS_PER_DAY) / 60
-            self._check_alarm_triggers(prev_min, new_min, add_secs >= SECONDS_PER_DAY)
+            val new_min = self.utc_seconds / 60
+            self._check_alarm_triggers(prev_min, new_min, full_day)
 
     me tick_ms(dt_ms: u64):
         """Alias for tick(dt_ms) for interactive millisecond updates."""
@@ -512,7 +534,7 @@ class ClockApp:
             self.active_tab = "timer"
             self.status_message = "Countdown Timer"
         else if action.starts_with("clock.city."):
-            val idx = _parse_pos_i32(action.slice(11, action.len()))
+            val idx = _parse_pos_i32(action.slice(11, action.byte_len()))
             if idx >= 0 and idx < self.cities.len():
                 self.selected_city_idx = idx
                 self._sync_clock_ecs()
@@ -530,11 +552,11 @@ class ClockApp:
         else if action == "alarm.dismiss":
             self.dismiss_alarms()
         else if action.starts_with("alarm.toggle."):
-            val aid = _parse_pos_i32(action.slice(13, action.len()))
+            val aid = _parse_pos_i32(action.slice(13, action.byte_len()))
             if aid > 0:
                 self.toggle_alarm(aid)
         else if action.starts_with("alarm.delete."):
-            val aid = _parse_pos_i32(action.slice(13, action.len()))
+            val aid = _parse_pos_i32(action.slice(13, action.byte_len()))
             if aid > 0:
                 self.delete_alarm(aid)
         else if action == "stopwatch.start":
@@ -566,7 +588,7 @@ class ClockApp:
             val next_s = if cur > 60u64: cur - 60u64 else: 60u64
             self.set_timer_seconds(next_s)
         else if action.starts_with("timer.set."):
-            val secs = _parse_pos_i32(action.slice(10, action.len()))
+            val secs = _parse_pos_i32(action.slice(10, action.byte_len()))
             if secs > 0:
                 self.set_timer_seconds(secs as u64)
 
@@ -607,6 +629,8 @@ class ClockApp:
 
     me build_ui() -> UISession:
         """Build the interactive CutefishOS Clock widget tree."""
+        val cur_time = self.current_time_text()
+        val alarm_ringing = self.any_alarm_ringing()
         val tab_clock_lbl = if self.active_tab == "clock": "[Clock]" else: "Clock"
         val tab_alarm_lbl = if self.active_tab == "alarm": "[Alarm]" else: "Alarm"
         val tab_sw_lbl = if self.active_tab == "stopwatch": "[Stopwatch]" else: "Stopwatch"
@@ -620,22 +644,22 @@ class ClockApp:
         ])
 
         val active_panel = if self.active_tab == "alarm":
-            self._build_alarm_panel()
+            self._build_alarm_panel(alarm_ringing)
         else if self.active_tab == "stopwatch":
             self._build_stopwatch_panel()
         else if self.active_tab == "timer":
             self._build_timer_panel()
         else:
-            self._build_world_clock_panel()
+            self._build_world_clock_panel(cur_time)
 
-        val ring_note = if self.timer_ringing or self.any_alarm_ringing():
+        val ring_note = if self.timer_ringing or alarm_ringing:
             "RINGING"
         else:
             "Tab: {self.active_tab}"
 
         val status = statusbar(
             "clock_status",
-            "{self.current_time_text()}  |  {self.status_message}",
+            "{cur_time}  |  {self.status_message}",
             ring_note
         )
 
@@ -648,14 +672,14 @@ class ClockApp:
         val tree = build_tree_with_title(root, "Clock", "dark")
         UISession.new(tree)
 
-    fn _build_world_clock_panel() -> WidgetNode:
+    fn _build_world_clock_panel(cur_time: text) -> WidgetNode:
         var tz_text = "UTC+0"
         if self.selected_city_idx >= 0 and self.selected_city_idx < self.cities.len():
             val sel = self.cities[self.selected_city_idx]
             tz_text = "{sel.name} ({sel.tz_label})"
 
         var city_nodes: [WidgetNode] = [
-            text_widget("time_display", self.current_time_text()),
+            text_widget("time_display", cur_time),
             text_widget("date_display", self.date_text),
             text_widget("timezone_display", tz_text)
         ]
@@ -672,7 +696,7 @@ class ClockApp:
 
         panel("clock_display", "World Clock", city_nodes)
 
-    fn _build_alarm_panel() -> WidgetNode:
+    fn _build_alarm_panel(alarm_ringing: bool) -> WidgetNode:
         val draft_controls = row("alarm_draft_row", [
             text_widget("alarm_draft_time", "New: {format_alarm_hm(self.draft_alarm_hour, self.draft_alarm_minute)}"),
             button("btn_alarm_h_up", "H+", "alarm.hour.up"),
@@ -683,19 +707,21 @@ class ClockApp:
         ])
 
         var nodes: [WidgetNode] = [draft_controls]
-        if self.any_alarm_ringing():
+        if alarm_ringing:
             nodes.push(button("btn_alarm_dismiss", "Dismiss Ringing Alarm", "alarm.dismiss"))
 
         if self.alarms.len() == 0:
             nodes.push(text_widget("alarm_empty", "No alarms configured"))
         else:
+            var slot: i32 = 0
             for a in self.alarms:
                 val state_tag = if a.ringing: "[RINGING]" else if a.enabled: "[ON]" else: "[OFF]"
-                nodes.push(row("alarm_row_{a.id}", [
-                    text_widget("alarm_text_{a.id}", "{format_alarm_hm(a.hour, a.minute)}  {a.label}  {state_tag}"),
-                    button("btn_alarm_toggle_{a.id}", if a.enabled: "Disable" else: "Enable", "alarm.toggle.{a.id}"),
-                    button("btn_alarm_del_{a.id}", "Delete", "alarm.delete.{a.id}")
+                nodes.push(row("alarm_row_{slot}", [
+                    text_widget("alarm_text_{slot}", "{format_alarm_hm(a.hour, a.minute)}  {a.label}  {state_tag}"),
+                    button("btn_alarm_toggle_{slot}", if a.enabled: "Disable" else: "Enable", "alarm.toggle.{a.id}"),
+                    button("btn_alarm_del_{slot}", "Delete", "alarm.delete.{a.id}")
                 ]))
+                slot = slot + 1
 
         panel("alarms_panel", "Alarms ({self.alarms.len()})", nodes)
 
@@ -711,14 +737,20 @@ class ClockApp:
         ])
 
         var lap_nodes: [WidgetNode] = []
-        if self.laps.len() == 0:
+        val n_laps = self.laps.len()
+        if n_laps == 0:
             lap_nodes.push(text_widget("lap_empty", "No laps recorded"))
         else:
-            for lap in self.laps:
-                lap_nodes.push(text_widget(
-                    "lap_{lap.lap_number}",
+            val has_cache = self.lap_labels.len() == n_laps
+            var i: i64 = 0
+            while i < n_laps:
+                val lap = self.laps[i]
+                val lbl = if has_cache:
+                    self.lap_labels[i]
+                else:
                     "Lap {lap.lap_number}: {clock_format_ms(lap.total_ms)} (+{clock_format_ms(lap.split_ms)})"
-                ))
+                lap_nodes.push(text_widget("lap_{lap.lap_number}", lbl))
+                i = i + 1
 
         val sw_laps = panel("sw_laps", "Lap Times ({self.laps.len()})", lap_nodes)
         panel("stopwatch", "Stopwatch ({state_str})", [

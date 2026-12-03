@@ -12,21 +12,21 @@ use std.sys.pty_shell.{PTY_SHS_SIMPLEOS_COMMAND}
 use std.sys.pty_input_codec.{pty_input_prefix}
 export use std.sys.pty_launch.{PtyLaunchV1, PtyLaunchModeV1, PtyEnvironmentChangeV1}
 
-var _shells: [ShellApp] = []
+var _shells: [ShellApp?] = []
 var _open: [bool] = []
 var _spawned: [bool] = []
 var _running: [bool] = []
 
 fn _valid(handle: i32) -> bool:
-    handle >= 0 and (handle as i64) < _open.len() and _open[handle]
+    handle >= 0 and (handle as i64) < _open.len() and _open[handle] and _shells[handle].is_some()
 
 pub fn open(rows: i32, cols: i32) -> i32:
     if rows <= 0 or cols <= 0:
         return -1
-    _shells = _shells.push(ShellApp.new())
-    _open = _open.push(true)
-    _spawned = _spawned.push(false)
-    _running = _running.push(false)
+    _shells.push(Some(ShellApp.new()))
+    _open.push(true)
+    _spawned.push(false)
+    _running.push(false)
     (_open.len() - 1) as i32
 
 pub fn spawn_v1(handle: i32, program: text) -> Result<i64, text>:
@@ -38,7 +38,10 @@ pub fn spawn_v1(handle: i32, program: text) -> Result<i64, text>:
         return Err("pty handle already spawned")
     _spawned[handle] = true
     _running[handle] = true
-    _shells[handle].show_prompt()
+    if val Some(shell) = _shells[handle]:
+        var s = shell
+        s.show_prompt()
+        _shells[handle] = Some(s)
     Ok(handle as i64)
 
 pub fn spawn(handle: i32, program: text) -> i64:
@@ -47,29 +50,34 @@ pub fn spawn(handle: i32, program: text) -> i64:
 pub fn pty_write(handle: i32, data: text) -> bool:
     if not _valid(handle) or not _running[handle]:
         return false
-    var shell = _shells[handle]
-    val alive = shell.feed_remote_input(data)
-    _shells[handle] = shell
-    if not alive:
-        _running[handle] = false
-    true
+    if val Some(shell) = _shells[handle]:
+        var s = shell
+        val alive = s.feed_remote_input(data)
+        _shells[handle] = Some(s)
+        if not alive:
+            _running[handle] = false
+        return true
+    false
 
 pub fn pty_read(handle: i32, timeout_ms: i32) -> text:
     if not _valid(handle) or timeout_ms < 0:
         return ""
-    _shells[handle].take_remote_output()
+    if val Some(shell) = _shells[handle]:
+        return shell.take_remote_output()
+    ""
 
 pub fn is_running(handle: i32) -> bool:
     _valid(handle) and _running[handle]
 
 # Idempotent like the host providers (rt_pty_close, windows_pty_close_v1): a
 # handle this provider opened answers true again once closed. Only a number it
-# never issued is refused.
+# never issued is refused. Releases ShellApp memory immediately on close.
 pub fn pty_close(handle: i32) -> bool:
     if handle < 0 or (handle as i64) >= _open.len():
         return false
     _open[handle] = false
     _running[handle] = false
+    _shells[handle] = nil
     true
 
 pub fn platform_default_shell() -> text:
