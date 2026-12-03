@@ -1382,3 +1382,17 @@ tree of `struct_deep_fields`. Combine plans only with `intersect_inner`
   and `test/01_unit/compiler/backend/k1_jit_object_method_lend_release_exec_spec.spl`.
   Five slice-2 pins moved on purpose (`k_method`, `k_me`, `k_forward`,
   `k_receiver`, `k_me_receiver`: 0 to 1).
+
+## Literal-bound struct locals released on native (seed, 2026-12-03)
+
+`val p = S(..)` (value struct) joins `StructReturnReleases::release_locals`
+via `literal_locals`; the todo-611 `block_release_locals` path that also
+covers it is JIT-only (`block_array_release`), so native freed nothing.
+Lends: bare args at `literal_lend_params` = `entry_copy_params` +
+`compute_leaf_borrow_params` (non-`mut` read-only leaf), confirmed by
+`confirm_param_copy_lends` (entries share `param_copy_lends`, keyed by local
+index); `emit_struct_release_of_local` skips the free while any lend of the
+local is unconfirmed. Trap: a probe that reads an alias only inside the same
+iteration cannot see a wrong free at list end; hold the alias in an outer
+`var` across iterations (`relay_mut`, generic identity). Tests:
+`struct_literal_local_release.rs`.

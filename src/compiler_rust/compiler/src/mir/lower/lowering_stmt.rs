@@ -634,6 +634,21 @@ impl<'a> MirLowerer<'a> {
                     {
                         self.struct_release_ready.insert(local_idx);
                     }
+                    // ...or the block of a struct literal: the register is the
+                    // `StructInit` just emitted (not an `@inject` constructor
+                    // call or any other lowering of the literal).
+                    if vreg == raw_vreg
+                        && self.struct_return_releases.literal_locals.contains_key(&local_idx)
+                        && self.with_func(|func, current_block| {
+                            func.block_mut(current_block).is_some_and(|block| {
+                                matches!(block.instructions.last(),
+                                    Some(MirInst::StructInit { dest, type_id, .. })
+                                        if *dest == vreg && *type_id == effective_declared_ty)
+                            })
+                        })?
+                    {
+                        self.struct_release_ready.insert(local_idx);
+                    }
 
                     // Never two release mechanisms for one slot: a local the
                     // returned-struct pass frees is not also block-released.
@@ -3639,6 +3654,26 @@ impl<'a> MirLowerer<'a> {
     }
 
     fn emit_struct_release_of_local(&mut self, local_index: usize) -> MirLowerResult<()> {
+        // A literal local is released only once every planned lend of it has
+        // lowered as the plain call the proof assumed (a lend not lowered yet,
+        // e.g. after an early `return`, keeps the block).
+        let literal_inner = self.struct_return_releases.literal_locals.get(&local_index).cloned();
+        if literal_inner.is_some()
+            && (self.param_copy_lend_bad.contains(&local_index)
+                || self
+                    .struct_return_releases
+                    .literal_lends
+                    .iter()
+                    .filter(|(_, l, ..)| *l == local_index)
+                    .any(|(call, ..)| {
+                        !self
+                            .param_copy_lends
+                            .get(call)
+                            .is_some_and(|sites| sites.iter().any(|site| site.0 == local_index && site.3))
+                    }))
+        {
+            return Ok(());
+        }
         let value = self.with_func(|func, current_block| {
             let nparams = func.params.len();
             let ty = if local_index < nparams {
@@ -3674,13 +3709,16 @@ impl<'a> MirLowerer<'a> {
             })?;
             self.emit_wrapped_release(value, wrapper_ty, &inner)
         } else {
-            let inner = self
-                .struct_return_releases
-                .inner_locals
-                .get(&local_index)
-                .and_then(|n| self.fresh_inner_fields.get(n))
-                .cloned()
-                .unwrap_or_default();
+            let inner = match literal_inner {
+                Some(inner) => inner,
+                None => self
+                    .struct_return_releases
+                    .inner_locals
+                    .get(&local_index)
+                    .and_then(|n| self.fresh_inner_fields.get(n))
+                    .cloned()
+                    .unwrap_or_default(),
+            };
             let ty = self.with_func(|func, _| {
                 let nparams = func.params.len();
                 if local_index < nparams {
