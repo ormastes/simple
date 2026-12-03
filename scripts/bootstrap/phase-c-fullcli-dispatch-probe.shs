@@ -1,0 +1,35 @@
+#!/bin/sh
+# Run only under the verifier's bounded command row. No ambient tool can
+# substitute for the exact candidate's in-process optional command.
+set -eu
+[ "$#" -eq 1 ] || { echo 'usage: phase-c-fullcli-dispatch-probe.shs CANDIDATE' >&2; exit 2; }
+[ -x "$1" ] || { echo 'full_cli_dispatch=missing_candidate' >&2; exit 1; }
+cli_dir=$(CDPATH= cd -- "$(dirname -- "$1")" && pwd -P)
+cli="$cli_dir/$(basename -- "$1")"
+# Slim's external optional-tool resolver also searches these sibling paths.
+# Refuse a potentially ambiguous fixture instead of running that external tool.
+for dir in "$cli_dir" "$cli_dir/../essentials" "$cli_dir/../tools"; do
+  for stem in simple_duplicate_check simple-duplicate-check simple-duplicate_check; do
+    for ext in '' .exe; do
+      if [ -e "$dir/$stem$ext" ] || [ -L "$dir/$stem$ext" ]; then
+        echo 'full_cli_dispatch=ambiguous_optional_tool' >&2
+        exit 1
+      fi
+    done
+  done
+done
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT HUP INT TERM
+# Work outside the source checkout; remove optional package and PATH lookup.
+# Native loader dependencies must be in the candidate's own closure.
+if ! (cd "$scratch" && SIMPLE_TOOL_DIR= PATH= SIMPLE_BOOTSTRAP= SIMPLE_BOOTSTRAP_DRIVER= "$cli" duplicate-check --help) >"$scratch/help" 2>&1; then
+  cat "$scratch/help"
+  echo 'full_cli_dispatch=command_failed' >&2
+  exit 1
+fi
+cat "$scratch/help"
+if ! grep -Fq 'Usage: simple duplicate-check' "$scratch/help"; then
+  echo 'full_cli_dispatch=wrong_help' >&2
+  exit 1
+fi
+printf '%s\n' 'full_cli_dispatch=qualified'
