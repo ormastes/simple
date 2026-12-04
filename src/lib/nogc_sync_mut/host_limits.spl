@@ -107,15 +107,31 @@ pub fn host_limit_value(key: text) -> text:
     _hl_ensure_docs()
     host_limits_value_from(key, _hl_doc_defaults, _hl_doc_machine, _hl_doc_user, _hl_env(host_config_env_name(key)))
 
-# Live lookup of a positive integer key, else `default_value`.
-fn host_limit_i64(key: text, default_value: i64) -> i64:
-    val raw = host_limit_value(key)
+fn host_limits_positive_i64(raw: text, default_value: i64) -> i64:
     if raw == "":
         return default_value
     val parsed = raw.to_i64() ?? 0
     if parsed > 0:
         return parsed
     default_value
+
+# Live lookup of a positive integer key, else `default_value`.
+fn host_limit_i64(key: text, default_value: i64) -> i64:
+    host_limits_positive_i64(host_limit_value(key), default_value)
+
+# Same answer as host_limits_cache_reset_v1() + host_limit_i64(key, ...), but
+# it reads the documents fresh and never writes the document cache, so it is
+# safe inside a transient scope: nothing it allocates outlives the call. The
+# native-build slot pool re-reads limits every probe this way (a cached text
+# written inside the scope would dangle once the scope reclaims it).
+# reason: same key/default scalar shape as host_limit_i64
+@allow(primitive_api)
+pub fn host_limit_i64_fresh_v1(key: text, default_value: i64) -> i64:
+    val hostname = host_limits_hostname()
+    val raw = host_limits_value_from(key, _hl_read("config/host/host_config.sdn"),
+        host_limits_machine_text(hostname), _hl_read(host_limits_user_path()),
+        _hl_env(host_config_env_name(key)))
+    host_limits_positive_i64(raw, default_value)
 
 # The free RAM/commit floor every build pool keeps, in KiB. Host key
 # mem_reserve_free_mib, else `default_kib` (callers pass their documented 24 GiB).

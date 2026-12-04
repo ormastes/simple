@@ -1,0 +1,62 @@
+# Slot-pool live host probe (src/app/cli/shard_pool_live_probe_v1.spl) and the
+# cache-free host limit lookup it needs (src/lib/nogc_sync_mut/host_limits.spl).
+#
+# The probe runs inside a transient scope in the natively compiled coordinator,
+# so it must give the same answers as the cached path while writing no global.
+# The RSS proof (bytes leaked per probe, before/after) is native-only and is
+# recorded in
+# doc/08_tracking/bug/compiler_cli_build_row_repeated_full_unit_passes_2026-11-28.md
+
+use std.spec.{step, assert_true}
+use app.io.env_ops.{env_get, env_set}
+use std.nogc_sync_mut.host_limits.{host_limit_i64, host_limit_i64_fresh_v1, host_limits_cache_reset_v1}
+use app.cli.shard_pool_live_probe_v1.{shard_pool_live_probe_v1, shard_pool_live_probe_scope_begin_v1,
+    shard_pool_live_probe_scope_end_v1}
+
+fn cached_limit(key: text, default_value: i64) -> i64:
+    host_limits_cache_reset_v1()
+    host_limit_i64(key, default_value)
+
+describe "slot-pool live probe":
+    describe "host_limit_i64_fresh_v1":
+        it "matches the cached lookup for an env-pinned key":
+            val old = env_get("SIMPLE_HOST_MAX_THREADS") ?? ""
+            val _set = env_set("SIMPLE_HOST_MAX_THREADS", "5")
+            step("SIMPLE_HOST_MAX_THREADS=5 wins over every document layer")
+            expect(host_limit_i64_fresh_v1("max_threads", 0)).to_equal(5)
+            expect(host_limit_i64_fresh_v1("max_threads", 0)).to_equal(cached_limit("max_threads", 0))
+            val _restore = env_set("SIMPLE_HOST_MAX_THREADS", old)
+
+        it "falls back to the consumer default exactly like the cached lookup":
+            val old = env_get("SIMPLE_HOST_MAX_THREADS") ?? ""
+            val _set = env_set("SIMPLE_HOST_MAX_THREADS", "lots")
+            expect(host_limit_i64_fresh_v1("max_threads", 0)).to_equal(cached_limit("max_threads", 0))
+            expect(host_limit_i64_fresh_v1("no_such_host_limit_key", 7)).to_equal(7)
+            val _restore = env_set("SIMPLE_HOST_MAX_THREADS", old)
+
+    describe "shard_pool_live_probe_v1":
+        it "reads max_threads through the fresh lookup":
+            val old = env_get("SIMPLE_HOST_MAX_THREADS") ?? ""
+            val _set = env_set("SIMPLE_HOST_MAX_THREADS", "3")
+            expect(shard_pool_live_probe_v1(1, true).max_threads).to_equal(3)
+            val _restore = env_set("SIMPLE_HOST_MAX_THREADS", old)
+
+        it "keeps commit headroom unknown when the pool start had none":
+            val probe = shard_pool_live_probe_v1(2, false)
+            expect(probe.now_headroom_kib).to_equal(-1)
+            assert_true(probe.eff_cpus > 0)
+
+        it "never reports more available memory than the commit headroom":
+            val probe = shard_pool_live_probe_v1(0, true)
+            if probe.now_headroom_kib >= 0 and probe.avail_kib >= 0:
+                assert_true(probe.avail_kib <= probe.now_headroom_kib)
+
+    describe "probe scope":
+        it "an unopened scope closes as a no-op":
+            assert_true(shard_pool_live_probe_scope_end_v1(false))
+
+        it "an opened scope closes after the scalars are copied out":
+            val opened = shard_pool_live_probe_scope_begin_v1()
+            val threads = shard_pool_live_probe_v1(1, true).eff_cpus
+            assert_true(shard_pool_live_probe_scope_end_v1(opened))
+            assert_true(threads > 0)

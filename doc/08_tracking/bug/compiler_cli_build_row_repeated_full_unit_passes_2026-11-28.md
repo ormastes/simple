@@ -3,7 +3,9 @@
 - **Status:** root cause identified; mitigation shipped (adaptive unit batch cap
   16 -> 64); structural fix still open (shared/warm frontend across unit
   children — see "Options" below and
-  `file_worker_batch_setup_dominates_self_build_2026-11-24.md`).
+  `file_worker_batch_setup_dominates_self_build_2026-11-24.md`). Coordinator
+  linear RSS leak (~2 GB/h while waiting) fixed 2026-12-05, see the last
+  section.
 - **Area:** stage2/stage3 compiler-test matrix row `compiler_cli_build`;
   pure-Simple `native-build` per-file unit lane (`SIMPLE_FILE_WORKERS=1`,
   the default route).
@@ -323,3 +325,92 @@ worker KB, `FAIL_FAST=0`, `STAGE4=0`, ABI policy, CC and target.
 No MIR code change is warranted by this evidence; no window commit is named.
 Next check: sample a live slow child's `/proc/<pid>/stat` (utime vs stime,
 majflt) and the host's swap/PSI while the row runs.
+
+## 2026-12-05: the coordinator DOES carry state — it leaks while it waits
+
+The "not state carried from child to child" line above (PR #14246) holds for
+the unit children; it is wrong for the coordinator. R9 run3 sampled every
+process of the row once a minute (`ps` RSS, 60 s):
+
+- The long-lived coordinator `compiler.snapshot native-build --entry ...`
+  (Stage 2 sha `a044af0f5545`, pid 3467755, 5 h) grew **linearly**: 0.5 ->
+  1.6 -> 2.6 -> 3.8 -> 4.9 -> 6.4 -> 7.4 -> 8.6 -> 9.6 -> 11.8 -> 12.6 GB at
+  30-minute steps. Minute-to-minute the growth is 34,120 KB per sample with
+  almost no jitter (~570 KB/s, ~2.05 GB/h) — per second of waiting, not per
+  child. Its only direct child is one long-lived `--file-worker` (~0.2-0.3 GB);
+  the 22 sampled unit children hang off that worker.
+- CPU 0.6-0.8 % (utime+stime ~1,500 ticks / 30 min): the coordinator is only
+  polling `run_ledger_shards`' slot pool.
+- Ten net steps of +0.1-0.8 GB (sum ~2.9 GB) sit on top of the linear term,
+  each followed by flat samples; two coincide with a unit-child start, the
+  rest do not, and they grow with run time (0.30, 0.40, 0.56, 0.80 GB). Not
+  attributed; the shape fits a doubling table of immortal allocations
+  (`rt_core_register_scoped_immortal`), which stops growing with the leak.
+
+### Root cause
+
+Nothing a natively compiled Simple process allocates outside a transient
+scope is reclaimed. The slot pool's loop allocates on every poll round:
+
+| what (per call) | where | native bytes leaked | rate |
+|---|---|---|---|
+| live host probe: `host_limits_cache_reset_v1` + `host_limit_i64` (re-read and re-parse of `config/host/host_config.sdn` + host + user docs), `host_capacity_probe_v1` (`/proc` + cgroup reads), `host_commit_avail_kib`, `/proc/<pid>/status` of each worker | `run_ledger_shards`, once per `SHARD_POOL_HEADROOM_PROBE_MS` (1 s, cede456debf) | **476,041 B / probe** | ~476 KB/s |
+| fresh `ready_flags` / `ready_codes` / `ready_deadlines` arrays | every ~10 ms round | 335 B / round | ~30 KB/s |
+
+Measured with a natively compiled harness built by the same Stage 2 compiler
+(`a044af0f5545`, harness sha `b2a7032aa65c`), 2,000 probes / 20,000 rounds
+against one live child. 476 KB/s + ~90 rounds/s x 335 B ≈ 506 KB/s
+reconstructs ~89 % of the observed 570 KB/s. Component split (same harness
+family): host-limits lookup with cache reset 190 KB, capacity probe 251 KB,
+commit headroom 20 KB, one `/proc/<pid>/status` read 19 KB.
+
+### Fix
+
+- `shard_pool_live_probe_v1` (`src/app/cli/shard_pool_live_probe_v1.spl`)
+  returns the probe's scalars; `run_ledger_shards` runs it, plus the worker
+  `/proc/<pid>/status` peak, inside a transient scope and copies the scalars
+  out before `transient_scope_end` reclaims everything. The probe writes no
+  global: host limits come from the new `host_limit_i64_fresh_v1`, which reads
+  the documents fresh (same answer as reset + lookup) without writing the
+  `host_limits` document cache — a cached text written inside the scope would
+  dangle after it. If a scope is already live on the thread, the probe runs
+  unscoped (old behaviour).
+- The `ready_*` arrays live across rounds and are reset in place; they are
+  rebuilt only when the live-slot count changes.
+
+| harness mode | before | after |
+|---|---|---|
+| live probe | 476,041 B / probe | 118 B / probe (the `live_private` footprint array) |
+| poll round | 335 B / round | 0 B / round |
+
+Projected coordinator growth: ~2 GB/h -> ~0.4 MB/h. Probe answers are the
+same functions; the round harness returns the identical accumulator in both
+modes. End-to-end proof (coordinator RSS flat across a real row) needs a
+redeployed Stage 2 compiler and was not run here.
+
+Spec: `test/01_unit/app/cli/shard_pool_live_probe_spec.spl` (fresh lookup ==
+cached lookup, probe fields, scope pairing) — red before (unresolved
+imports), 7/7 green after.
+
+### Watchdog over-count (measured, guard not changed)
+
+The row was killed by the process-tree RSS guard at `peak_kib=45326808`
+(cap 41943040) while the scope's cgroup `memory.peak` was 34.5 GB. The guard
+sums `/proc/<pid>/stat` RSS (field 24) of every member at the same instant
+(`scripts/resource/process-tree-rss-watchdog.pl`, linux-proc backend), so a
+page mapped by several members is counted once per member. Fixtures (1 GiB
+each, `MemoryMax=8G` scope):
+
+| fixture | tree RSS sum | PSS sum | cgroup current |
+|---|---|---|---|
+| parent + 2 forked children sharing COW anon | 3,147,876 KiB | 1,048,730 | 1,058,256 |
+| 3 exec'd processes mapping one cached file | 3,150,172 | 1,048,947 | 10,168 |
+| 3 processes, private anon | 3,150,276 | 3,146,120 | 3,155,996 |
+
+The over-count is real, but PSS is not a drop-in replacement: one
+`smaps_rollup` read of an 8 GiB process costs ~56 ms (vs 0.007 ms for
+`stat`), so a 13 GB + 17 GB tree would need ~200 ms per sample against the
+guard's <= 100 ms interval and observation budget. R9's 10.8 GB gap was not
+attributed (no RssAnon/RssFile split was sampled). Left unchanged; a sound
+follow-up is RSS as the fast trigger with a PSS confirmation only when the sum
+crosses the cap (any read failure keeps the RSS verdict).

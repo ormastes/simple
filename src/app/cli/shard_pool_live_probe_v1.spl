@@ -1,0 +1,68 @@
+# Once-per-second live host probe of the native-build slot pool
+# (native_build_main.spl run_ledger_shards).
+#
+# The coordinator is natively compiled and nothing it allocates outside a
+# transient scope is ever reclaimed. The probe reads and parses host config
+# documents, /proc and cgroup files: ~480 KB of garbage per probe, ~2 GB/h
+# while the coordinator only waits on its workers (R9 run3, 2026-12-05:
+# 0.5 GB -> 12.6 GB over 5 h). The caller therefore runs the probe between
+# shard_pool_live_probe_scope_begin_v1 / _end_v1 and copies the scalar fields
+# out before the scope ends; the probe itself writes no global, so nothing
+# survives the scope. See
+# doc/08_tracking/bug/compiler_cli_build_row_repeated_full_unit_passes_2026-11-28.md
+use std.nogc_sync_mut.host_limits.{host_limit_i64_fresh_v1}
+use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_idle_cpu_v1,
+    host_capacity_effective_cpus_v1}
+use std.nogc_sync_mut.sffi.process_memory.{host_commit_avail_kib}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
+use app.io.sysinfo_ops.{cpu_count}
+
+# Plain scalars on purpose: only i64 fields may be copied out before the
+# transient scope that allocated this value ends.
+# reason: KiB / worker-count scalars copied across a transient scope end
+@allow(primitive_api)
+pub struct ShardPoolLiveProbeV1:
+    max_threads: i64
+    eff_cpus: i64
+    idle_cpu: i64
+    cg_spare_kib: i64
+    now_headroom_kib: i64
+    avail_kib: i64
+
+# `own_live`: the pool's live workers. `commit_known`: the pool start read a
+# commit headroom (-1 there keeps now_headroom_kib at -1, as before).
+# reason: worker counts in, KiB/count scalars out
+@allow(primitive_api)
+pub fn shard_pool_live_probe_v1(own_live: i64, commit_known: bool) -> ShardPoolLiveProbeV1:
+    var max_threads = host_limit_i64_fresh_v1("max_threads", 0)
+    if max_threads <= 0:
+        max_threads = host_limit_i64_fresh_v1("max_build_jobs", 0)
+    val cap = host_capacity_probe_v1()
+    val now_headroom = if commit_known: host_commit_avail_kib() else: -1
+    val avail = if cap.mem_available_kib > 0 and (now_headroom < 0 or cap.mem_available_kib < now_headroom):
+        cap.mem_available_kib
+    else:
+        now_headroom
+    ShardPoolLiveProbeV1(
+        max_threads: max_threads,
+        eff_cpus: if cap.cpus > 0: host_capacity_effective_cpus_v1(cap) else: cpu_count(),
+        idle_cpu: host_capacity_idle_cpu_v1(cap, own_live),
+        cg_spare_kib: if cap.cgroup_readable and cap.cgroup_headroom_kib >= 0: cap.cgroup_headroom_kib else: -1,
+        now_headroom_kib: now_headroom,
+        avail_kib: avail)
+
+# True when a scope was opened; the caller must then call
+# shard_pool_live_probe_scope_end_v1 after copying its scalars out. False (a
+# scope is already live on this thread) means run unscoped: same answers, the
+# garbage is just not reclaimed.
+# reason: runtime ABI success flag
+@allow(primitive_api)
+pub fn shard_pool_live_probe_scope_begin_v1() -> bool:
+    transient_scope_begin()
+
+# reason: runtime ABI success flag
+@allow(primitive_api)
+pub fn shard_pool_live_probe_scope_end_v1(opened: bool) -> bool:
+    if not opened:
+        return true
+    transient_scope_end()
