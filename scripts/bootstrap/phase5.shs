@@ -76,7 +76,7 @@ while [ "$#" -gt 0 ]; do
     --msvc|/msvc) win_config=msvc ;;
     --mingw|/mingw) win_config=mingw ;;
     --win-config=*) win_config=${1#*=} ;;
-    --deploy) arg_error "phase5 --deploy is not wired yet; deploy with scripts/bootstrap/bootstrap-deploy-transaction.shs" ;;
+    --deploy) note "--deploy accepted; phase5 does not deploy (run scripts/bootstrap/bootstrap-deploy-transaction.shs)" ;;
     --backend=*|--jobs=*|--threads=*|--release|--no-mcp|--no-deploy-mcp|--force-deploy-mcp|\
     --verbose|--keep-going|--fail-fast|--keep-artifacts|--clean|--fresh-cache|--no-cache|\
     --clean-rebuild|--progress|--progress=*|--progress-interval=*|--progress-log=*|\
@@ -130,37 +130,54 @@ status_tmp="$ess/STATUS.tmp.$$"
 : > "$status_tmp"
 row() { printf '%s: %s\n' "$1" "$2" >> "$status_tmp"; }
 rc=0
+# Test seams: the two check scripts can be replaced by fixtures.
+tools_smoke=${SIMPLE_PHASE5_TOOLS_SMOKE:-$repo_root/scripts/check/check-bootstrap-essential-tools-smoke.shs}
+apps_check=${SIMPLE_PHASE5_APPS_CHECK:-$repo_root/scripts/check/check-bootstrap-essential-apps.shs}
 
 [ -x "$p4_bin" ] || { echo "error: phase5 needs the phase-4 release compiler: $p4_bin" >&2; rm -f "$status_tmp"; exit 2; }
 
+# Tools have no opt-out: --only never drops them.
 for t in $P5_TOOLS; do
   if [ -x "$p4_dir/essentials/$t$ph_exe" ]; then row "$t" ok
-  else row "$t" "failed"; rc=1; fi
+  else row "$t" "not-built: missing $p4_dir/essentials/$t$ph_exe"; rc=1; fi
 done
-if SIMPLE_BINARY='' sh "$repo_root/scripts/check/check-bootstrap-essential-tools-smoke.shs" "$p4_bin"; then
+if SIMPLE_BINARY='' sh "$tools_smoke" "$p4_bin"; then
   row tools-smoke ok
 else
   row tools-smoke failed; rc=1
 fi
 
+any_app=0
+for a in $P5_APPS; do selected "$a" && any_app=1; done
 if [ "$skip_apps" -eq 1 ]; then
   for a in $P5_APPS; do row "$a" "not-built: --skip-apps"; done
+elif [ "$any_app" -eq 0 ]; then
+  for a in $P5_APPS; do row "$a" "not-built: excluded by --only"; done
 elif [ -z "$core" ] || [ ! -f "$core" ]; then
-  for a in $P5_APPS; do row "$a" "not-built: simple-core archive missing (--core-archive / SIMPLE_CORE_ARCHIVE)"; done
-  rc=1
+  # External input not produced by this chain: reported, not a phase failure.
+  for a in $P5_APPS; do
+    if selected "$a"; then row "$a" "not-built: simple-core archive missing (--core-archive / SIMPLE_CORE_ARCHIVE)"
+    else row "$a" "not-built: excluded by --only"; fi
+  done
+  echo "phase5: warning: essential apps not built (simple-core archive missing)" >&2
 else
+  # check-bootstrap-essential-apps.shs builds the app set as one unit; --only
+  # selects which rows are reported, unselected apps are marked excluded.
   apps_out="$ess/apps.$$"
-  if SIMPLE_BINARY='' sh "$repo_root/scripts/check/check-bootstrap-essential-apps.shs" \
+  if SIMPLE_BINARY='' sh "$apps_check" \
       "$p4_bin" "$p4_bin.provenance.env" "$core" "$apps_out" "$repo_root" 2>"$ess/apps.err"; then
-    for a in $P5_APPS; do selected "$a" && row "$a" ok; done
+    app_state=ok
   else
     reason=$(sed -n "s/^essential_apps_error=//p" "$ess/apps.err" 2>/dev/null | tail -n 1)
     case "$reason" in
-      missing_SIMPLE_*) for a in $P5_APPS; do row "$a" "not-built: $reason"; done ;;
-      *) for a in $P5_APPS; do row "$a" "failed${reason:+: $reason}"; done ;;
+      missing_SIMPLE_*) app_state="not-built: $reason" ;;
+      *) app_state="failed${reason:+: $reason}" ;;
     esac
     rc=1
   fi
+  for a in $P5_APPS; do
+    if selected "$a"; then row "$a" "$app_state"; else row "$a" "not-built: excluded by --only"; fi
+  done
 fi
 
 mv -f "$status_tmp" "$ess/STATUS" || exit 1

@@ -318,6 +318,13 @@ grep -q '^BUILD|.*/bin/simple-debug' "$trace_file" && fail "Step B: simple-debug
 grep -Eq '^BUILD\|.*/bin/simple(\.exe)?\|' "$trace_file" || fail "Step B: release simple not built"
 grep -q '^BUILD|.*/essentials/simple_test_runner' "$trace_file" || fail "Step B: simple_test_runner not built"
 grep -q '^LINT|lint .*/src/app/cli/lint_entry\.spl$' "$trace_file" || fail "Step B: in-CLI lint did not run"
+# H3: release provenance.env next to the release simple
+prov="$live_out/p4-from-p3b/bin/simple${exe_suf}.provenance.env"
+[ -f "$prov" ] || prov="$live_out/p4-from-p3b/bin/simple.provenance.env"
+[ -f "$prov" ] || fail "Step B/H3: missing release provenance.env"
+grep -Eq '^binary_sha256=[0-9a-f]{64}$' "$prov" || fail "Step B/H3: provenance lacks binary_sha256"
+grep -q '^producer_sha256=.' "$prov" || fail "Step B/H3: provenance lacks producer_sha256"
+grep -q '^schema=simple-phase4-provenance-v1$' "$prov" || fail "Step B/H3: provenance schema"
 
 # Step C: Modify source file -> P4 cache MISS -> rebuilds debug AND release
 printf 'fn sample() -> i64:\n    2\n' >"$live_fx/src/compiler/sample.spl"
@@ -382,16 +389,25 @@ run_live_p4 --fresh-cache
 grep -q '^BUILD|.*/bin/simple-debug' "$trace_file" || fail "Step F: --fresh-cache must rebuild simple-debug"
 
 # Step G: GPU dynload failure blocks P4b
-SIMPLE_MOCK_GPU_FAIL=1 run_live_p4 --fresh-cache
+export SIMPLE_MOCK_GPU_FAIL=1; run_live_p4 --fresh-cache
 [ "$code" -ne 0 ] || fail "Step G: gpu dynload failure must fail phase4"
 grep -q 'G-P4A-DYN-SPY-SANITY' "$log" || fail "Step G: missing G-P4A-DYN-SPY-SANITY"
 grep -Eq '^BUILD\|.*/bin/simple(\.exe)?\|' "$trace_file" && fail "Step G: gpu failure must block P4b release"
 [ "$(cat "$live_out/p4-from-p3b/p4a-sanity.status")" = "FAIL" ] || fail "Step G: p4a-sanity.status not FAIL"
+# H2: a failed P4a must not leave a debug cache stamp behind
+[ -f "$live_out/p4-from-p3b/debug-build.cache-key" ] && fail "Step G/H2: stale debug cache stamp survived failed P4a"
 
 # Subsequent --release-only must remain blocked while p4a-sanity.status == FAIL
 run_live_p4 --release-only
 [ "$code" -ne 0 ] || fail "Step G2: --release-only must remain blocked after P4a FAIL"
 grep -q 'G-P4A-DYN-SPY-SANITY' "$log" || fail "Step G2: missing G-P4A-DYN-SPY-SANITY"
+
+# H2: next plain P4 after a failed P4a must rebuild debug (no stale cache hit)
+unset SIMPLE_MOCK_GPU_FAIL
+run_live_p4
+[ "$code" -eq 0 ] || fail "Step G3/H2: phase4 after failed P4a exit $code"
+grep -q 'Skipping debug build' "$log" && fail "Step G3/H2: stale stamp caused cache hit after failed P4a"
+grep -q '^BUILD|.*/bin/simple-debug' "$trace_file" || fail "Step G3/H2: simple-debug not rebuilt after failed P4a"
 
 # Step H: Clean --release-only skips debug and builds P4b + runs lint
 rm -rf "$live_out"
