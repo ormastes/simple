@@ -1086,3 +1086,63 @@ fn fresh_struct_array_drop_and_escapes_match_interpreter() {
     assert!(interp.stdout.starts_with("acc="), "{}", interp.stdout);
     assert_eq!(jit.stdout, interp.stdout);
 }
+
+/// A generic `pair<T>` called with a value struct is monomorphized per struct
+/// `T`: the two elements are independent values on JIT/native, as in the
+/// interpreter. `ident<T>` hands back an independent value, and a generic
+/// that mutates a bound copy of its parameter leaves the caller's alone.
+/// Bug: doc/08_tracking/bug/generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md
+#[test]
+fn generic_pair_of_struct_holds_two_values() {
+    assert_success_parity(
+        "generic_pair_struct.spl",
+        "struct Memo:\n    length: i64\n\nfn pair<T>(x: T) -> [T]:\n    [x, x]\n\nfn main():\n    var a = Memo(length: 1)\n    var pr = pair(a)\n    pr[0].length = 33\n    print \"p1={pr[1].length} a={a.length}\"\n",
+        "p1=1 a=1\n",
+    );
+}
+
+#[test]
+fn generic_ident_and_mutating_generic_leave_the_caller_alone() {
+    assert_success_parity(
+        "generic_ident_struct.spl",
+        "struct Memo:\n    length: i64\n\nfn ident<T>(x: T) -> T:\n    x\n\nfn bumped<T>(x: T) -> T:\n    var y = x\n    y.length = 9\n    y\n\nfn main():\n    var a = Memo(length: 1)\n    var r = ident(a)\n    r.length = 7\n    print \"a={a.length} r={r.length}\"\n    var b = bumped(a)\n    print \"a={a.length} b={b.length}\"\n",
+        "a=1 r=7\na=1 b=9\n",
+    );
+}
+
+/// Negatives and bounds: a class `T` stays shared, i64 and text are
+/// unchanged, and one generic called with two struct types is correct for
+/// both (two specializations).
+#[test]
+fn generic_pair_class_scalar_text_and_two_structs() {
+    assert_success_parity(
+        "generic_pair_negatives.spl",
+        "struct Memo:\n    length: i64\n\nstruct Other:\n    n: i64\n    m: i64\n\nclass Box:\n    n: i64\n\nfn pair<T>(x: T) -> [T]:\n    [x, x]\n\nfn main():\n    val b = Box(n: 1)\n    val pb = pair(b)\n    pb[0].n = 5\n    print \"class={pb[1].n} b={b.n}\"\n    val pi = pair(4)\n    print \"ints={pi[0] + pi[1]}\"\n    val pt = pair(\"hi\")\n    print \"text={pt[0]}{pt[1]}\"\n    var a = Memo(length: 1)\n    var o = Other(n: 2, m: 3)\n    var pa = pair(a)\n    var po = pair(o)\n    pa[0].length = 40\n    po[0].n = 50\n    print \"a={pa[1].length} {a.length} o={po[1].n} {o.n} {po[1].m}\"\n",
+        "class=5 b=5\nints=8\ntext=hihi\na=1 1 o=2 2 3\n",
+    );
+}
+
+/// Duplicating a `T` value held in a local, or one that came out of another
+/// generic call, is as independent as duplicating the parameter itself.
+#[test]
+fn generic_pair_of_bound_and_nested_generic_values_holds_two_values() {
+    assert_success_parity(
+        "generic_pair_bound_nested.spl",
+        "struct Memo:\n    length: i64\n\nfn ident<T>(x: T) -> T:\n    x\n\nfn pair<T>(x: T) -> [T]:\n    [x, x]\n\nfn p2<T>(x: T) -> [T]:\n    val y = x\n    [y, y]\n\nfn p3<T>(x: T) -> [T]:\n    var y: T = x\n    [y, y]\n\nfn main():\n    var a = Memo(length: 1)\n    var r2 = p2(a)\n    r2[0].length = 33\n    print \"p2={r2[1].length} a={a.length}\"\n    var r3 = p3(a)\n    r3[0].length = 34\n    print \"p3={r3[1].length} a={a.length}\"\n    var r4 = pair(ident(a))\n    r4[0].length = 35\n    print \"n1={r4[1].length} a={a.length}\"\n    val b = ident(a)\n    var r5 = pair(b)\n    r5[0].length = 36\n    print \"n2={r5[1].length} b={b.length} a={a.length}\"\n",
+        "p2=1 a=1\np3=1 a=1\nn1=1 a=1\nn2=1 b=1 a=1\n",
+    );
+}
+
+/// The #14275 escape matrix with the generic `pair<T>` in place of `pairc`:
+/// every released and escaping shape reads the interpreter's values.
+#[test]
+fn generic_fresh_struct_array_drop_and_escapes_match_interpreter() {
+    let program = "struct Memo:\n    length: i64\n\nclass Node:\n    v: i64\n\nstruct Holder:\n    items: [Memo]\n\nvar KEEP: [Memo] = []\nvar ALL: [[Memo]] = []\n\nfn make(n: i64) -> Memo:\n    Memo(length: n)\n\nfn pairc<T>(x: T) -> [T]:\n    [x, x]\n\nfn lit2(a: i64) -> [Memo]:\n    [Memo(length: a), make(a + 1)]\n\nfn k_ret(m: Memo) -> [Memo]:\n    val r = pairc(m)\n    r\n\nfn k_field(m: Memo) -> i64:\n    val r = pairc(m)\n    val h = Holder(items: r)\n    h.items[1].length\n\nfn k_elem(n: i64) -> Memo:\n    val r = lit2(n)\n    val e = r[1]\n    e\n\nfn k_place(n: i64) -> i64:\n    val m2 = Memo(length: n)\n    val r = [m2, m2]\n    r[0].length = 100\n    r[0].length + r[1].length + m2.length\n\nfn k_class(n: i64) -> i64:\n    val r = [Node(v: n), Node(v: n + 1)]\n    r[0].v + r[1].v\n\nfn main():\n    var a = Memo(length: 3)\n    var acc = 0\n    var i = 0\n    var stash: [Memo] = []\n    while i < 300:\n        val p = pairc(a)\n        p[0].length = i\n        acc = acc + p[0].length + p[1].length + p.len()\n        val q = lit2(i)\n        acc = acc + q[0].length + q[1].length\n        pairc(a)\n        stash = k_ret(a)\n        KEEP = lit2(i)\n        ALL.push(pairc(a))\n        val e = k_elem(i)\n        acc = acc + e.length + k_field(a) + k_place(i) + k_class(i)\n        val junk = [Memo(length: 9), Memo(length: 8), Memo(length: 7)]\n        acc = acc + stash[0].length + KEEP[1].length + ALL[0][1].length + junk.len()\n        i = i + 1\n    print \"acc={acc} a={a.length} all={ALL.len()}\"\n";
+    let interp = run("interpret", "generic_fresh_array_drop.spl", program);
+    let jit = run("jit", "generic_fresh_array_drop.spl", program);
+    assert_ran_on_jit("generic_fresh_array_drop.spl", &jit);
+    assert_eq!(interp.code, Some(0), "interpreter: {}", interp.stderr);
+    assert_eq!(jit.code, Some(0), "jit: {}", jit.stderr);
+    assert_eq!(interp.stdout, "acc=439950 a=3 all=300\n");
+    assert_eq!(jit.stdout, interp.stdout);
+}

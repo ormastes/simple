@@ -1,8 +1,10 @@
 # Generic fn returning its struct argument returns an alias (seed native)
 
 - **Status:** fixed in the Rust seed (JIT + native) 2026-12-01, branch
-  `work/fix-generic-struct-arg-alias-20261201`; pure-Simple twin and one
-  callee-internal case open (see "Remaining")
+  `work/fix-generic-struct-arg-alias-20261201`; callee-internal `pair<T>` fixed
+  2026-12-05 (per-struct instantiation); pure-Simple twin and the unregistered
+  nothing else
+  open (see "Remaining")
 - **Found:** 2026-12-01, while working on
   `native_struct_arg_per_call_leak_2026-12-01.md` (Part 2)
 - **Lane:** Rust seed, `compile --native` (cranelift), default and
@@ -163,7 +165,47 @@ decision of 2026-11-29; fixed, see
   their elements (not added: elements may alias elsewhere). Local `[a, a]` in a
   non-return position still copies every mention.
   Tuple and struct-init sites were probed and have no gap (site F; bind copies).
-  Smallest viable slice (not done, ~3 coupled changes): (a) in
+  **Update 2026-12-05 (owner direction: monomorphize T, share where safe) --
+  DONE for value-struct `T`.** (b) + (c) landed without touching the type
+  checker or the shared HIR:
+  - `specialize_named_call` (`lowering_core.rs`) infers `T` from the argument's
+    static type for a plain call, only when it is a value struct
+    (`copies_as_value_struct`) bound to a non-`mut` parameter declared `T`
+    whose body keeps an entry copy (`site_j_keeps_entry_copy`). The key is
+    exactly (fn, struct `T`), so `name$__spec_N` is deterministic and
+    deduplicated; two struct types give two specializations; i64/f64/text/
+    class/ANY/unknown and generic bounds/const generics keep their old paths.
+    Free fns only (no `self`), not co-compiled duplicates, not a name with a
+    borrow summary.
+  - The drain of `pending_specializations` clones the base HIR (it already did)
+    and `generic_type_subst.rs` retypes the `T` params and every `Local(i)`
+    read of them (and `[elem]` literals / the return type when the result is a
+    fresh array) in that CLONE; lambda bodies are not descended. So
+    `copy_param_if_value_type`, `param_copy_exit_plan`, the `[x, x]` place copy
+    + last-use move and the fresh-array summaries see the concrete struct.
+  - The call-site generic-param copy is skipped for a callee that is such a
+    specialization (`specialization_targets`), so the entry copy is the only
+    copy. `generic_struct_arg_value_semantics_jit` now counts the copy in the
+    specialization.
+  - Caller side (`generic_instantiate.rs`): a single-assignment `val r = g(a)`
+    whose specialization is a fresh-array function types `r` `[Struct]` in a
+    clone of the caller, so the existing fresh-array release (#14275) frees the
+    result. Needs `[Struct]` to be registered in the module's type registry.
+  Evidence: interpreter-vs-JIT parity (`driver/tests/jit_error_paths_parity.rs`
+  `generic_*`, red before: `p1=33`, `p2=33`, `a=40`), MIR specs
+  (`compiler/tests/generic_struct_specialization.rs`). Live blocks `pair` x
+  100,000 native (`LD_PRELOAD` shim, `MALLOC_CHECK_=3` clean): base 300,134
+  (and wrong values) -> 11, identical to `pairc` (11). The #14275 escape matrix
+  with `pair<T>` equals the concrete twin (7,881 live, 15,092 allocs, 7,211
+  frees). HIR lowering registers `[S]` per value struct only in a module with
+  a generic fn returning `[T]` (`ensure_struct_array_types`, module_pass.rs) so
+  MIR can type the instantiated result. Bound locals (`val y = x`) of a
+  substituted value are retyped too. Extra cost: a generic body that binds or
+  stores its struct param now makes the one copy the concrete twin makes.
+  Result shapes other than a bound/discarded call (returned, pushed, passed
+  on) keep the erased typing. The pure-Simple twin has no instantiation
+  (Stage 2 not run).
+  Smallest viable slice (historical, superseded above): (a) in
   `lower_array_expr` (and tuple/struct-init/call-arg sites likewise) copy a
   struct-typed LOCAL operand when it is used again later in the literal and
   move on last use -- fixes the concrete case, independent of generics, ~1
