@@ -31,12 +31,21 @@
 //   LCD), high 16 bits = chain length at the chain's first quad and 0 at its
 //   other members; then the tables at W0 + G + index*768 (R 0..255,
 //   G 256..511, B 512..767).
+// Word 7 bit 30 = gray preblend tables present: 8 x 256 words (Skia's A8
+//   SkMaskGamma G table per luminance bucket, `engine2d_gray_preblend_bucket_tables`)
+//   right after the glyph records and, with the LCD trailer, its G per-glyph
+//   words; the LCD colour tables then start 2048 words later. A gray cell's
+//   coverage goes through the table of the text colour's bucket (canonical
+//   3-bit channels, (54 r + 183 g + 19 b) >> 8, top 3 bits), exactly as
+//   `engine2d_gray_preblend` does on the CPU. Bit 30 clear = bare coverage
+//   (Engine2D.set_gray_preblend(false)) and the legacy layout byte for byte.
 #version 450
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(std430, binding = 0) readonly buffer AtlasBuffer { uint atlas[]; };
 layout(std430, binding = 1) buffer DestinationBuffer { uint dst[]; };
 layout(std430, binding = 2) readonly buffer ParamsBuffer { uint words[]; } p;
 shared uint quad_opaque;
+uint canon3(uint v) { uint b = v >> 5u; return (b << 5u) | (b << 2u) | (b >> 1u); }
 void main() {
     uint lid = gl_LocalInvocationID.x, first = gl_GlobalInvocationID.y;
     uint nw = p.words.length();
@@ -46,6 +55,10 @@ void main() {
     if (aw*ah != ac || dw*dh != dc) return;
     uint gc = p.words[6], trailer_at = 8u + gc * 7u;
     bool trailer = (p.words[7] & 0x80000000u) != 0u;
+    bool gray_pre = (p.words[7] & 0x40000000u) != 0u;
+    uint gray_at = trailer_at + (trailer ? gc : 0u);
+    uint lcd_tables_at = gray_at + (gray_pre ? 2048u : 0u);
+    if (gray_pre && lcd_tables_at > nw) return;
     // Quads this workgroup blends: 1 without a trailer, else the chain length
     // stored at a chain's first quad (0 = an earlier workgroup owns this quad).
     uint chain = 1u;
@@ -67,9 +80,16 @@ void main() {
         if (trailer && trailer_at + glyph < nw) {
             uint t = p.words[trailer_at + glyph] & 0xFFFFu;
             if (t < 4096u) {
-                uint off = 8u + gc * 8u + t * 768u;
+                uint off = lcd_tables_at + t * 768u;
                 if (off + 768u <= nw) tbl = off;
             }
+        }
+        // Gray preblend table of this glyph's luminance bucket.
+        uint gray_tbl = 0u;
+        if (gray_pre) {
+            uint lum = (canon3((color >> 16u) & 255u) * 54u + canon3((color >> 8u) & 255u) * 183u +
+                        canon3(color & 255u) * 19u) >> 8u;
+            gray_tbl = gray_at + (lum >> 5u) * 256u;
         }
         bool lcd = tbl != 0u;
         if (lcd) {
@@ -112,7 +132,9 @@ void main() {
                 // _glsl_blit. Opaque dst: round(s*a/255) + div255r(d*(255-a));
                 // translucent dst: Skia's premultiplied layer value stored
                 // straight; transparent dst or opaque src: the source.
-                uint sa=((cell>>24u)*(color>>24u)+127u)/255u;
+                uint cov=cell>>24u;
+                if(gray_tbl!=0u&&cov!=0u)cov=p.words[gray_tbl+cov];
+                uint sa=(cov*(color>>24u)+127u)/255u;
                 if(sa==0u)continue;
                 uint da=d>>24u,inv=255u-sa;
                 uint cr=(color>>16u)&255u,cg=(color>>8u)&255u,cb=color&255u;

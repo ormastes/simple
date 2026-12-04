@@ -1,7 +1,7 @@
 # Vulkan font-atlas composite companion. Pipeline ownership stays in
 # VulkanSession; this module owns only atlas upload, dispatch, and evidence.
 
-use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, font_atlas_composite_program_version_valid, font_atlas_composite_cache_identity, font_atlas_subrect_pixels, font_destination_origin}
+use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, font_atlas_composite_program_version_valid, font_atlas_composite_cache_identity, font_atlas_subrect_pixels, font_atlas_subrect_pixels_preblended, font_destination_origin}
 use std.common.crypto.sha256.{sha256_u8_hex}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan.{VulkanBackend, VulkanErrorKind, vulkan_classify_error,
     vulkan_counted_submit_and_wait_fence,
@@ -31,7 +31,7 @@ use std.gc_async_mut.gpu.engine2d.backend_vulkan_font_types.{VulkanFontPipelineE
 # cross that edge). Re-exported here because specs import them from this module.
 export use std.gc_async_mut.gpu.engine2d.backend_vulkan_font_types.{VULKAN_TEXT_PATH_CPU_RASTER, VULKAN_TEXT_PATH_NOT_DRAWN}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan_font_spirv.{FONT_ATLAS_COMPOSITE_VULKAN_SPIRV_SHA256}
-use std.gc_async_mut.gpu.engine2d.helpers.lcd_s32_tables.{engine2d_lcd_s32_tables}
+use std.gc_async_mut.gpu.engine2d.helpers.lcd_s32_tables.{engine2d_lcd_s32_tables, engine2d_gray_preblend, engine2d_gray_preblend_bucket_tables}
 use std.gpu.engine2d.backend_software.{SoftwareBackend}
 use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch, FontRenderQuad, FontExecutionPolicy, font_render_batch_atlas_owner_identity, font_render_batch_atlas_cache_identity}
 use std.gpu.engine2d.helpers_text.{text_metrics}
@@ -69,7 +69,11 @@ val VULKAN_FONT_PACKED_MAX_BYTES: i64 = (VULKAN_FONT_PACKED_HEADER_WORDS + VULKA
 val VULKAN_FONT_LCD_TABLE_WORDS: i64 = 768
 val VULKAN_FONT_LCD_MAX_COLORS: i64 = 32
 val VULKAN_FONT_LCD_NO_TABLE: i64 = 65535
-val VULKAN_FONT_PACKED_POOL_BYTES: i64 = VULKAN_FONT_PACKED_MAX_BYTES + (VULKAN_FONT_FRAME_GLYPH_CAP + VULKAN_FONT_LCD_MAX_COLORS * VULKAN_FONT_LCD_TABLE_WORDS) * 4
+# Gray preblend tables (opt-in, header word 7 bit 30): the 8 luminance-bucket
+# coverage tables of `engine2d_gray_preblend_bucket_tables`, after the glyph
+# records and the LCD per-glyph words, before the LCD colour tables.
+val VULKAN_FONT_GRAY_PREBLEND_WORDS: i64 = 2048
+val VULKAN_FONT_PACKED_POOL_BYTES: i64 = VULKAN_FONT_PACKED_MAX_BYTES + (VULKAN_FONT_FRAME_GLYPH_CAP + VULKAN_FONT_GRAY_PREBLEND_WORDS + VULKAN_FONT_LCD_MAX_COLORS * VULKAN_FONT_LCD_TABLE_WORDS) * 4
 val _VULKAN_STORAGE_BUFFER: i64 = 0x80
 
 fn vulkan_font_elapsed_ns(started_ns: i64, finished_ns: i64) -> i64:
@@ -169,6 +173,22 @@ fn _vulkan_font_lcd_table_bytes(key: i64) -> [u8]:
     _vulkan_font_lcd_table_bytes_cache[key] = bytes
     bytes
 
+# The 8 gray preblend tables, serialised once per process (they depend on no
+# colour or batch): every gray-preblended batch appends these same 8 KB.
+var _vulkan_font_gray_preblend_bytes_cache: [u8] = []
+
+fn _vulkan_font_gray_preblend_bytes() -> [u8]:
+    if _vulkan_font_gray_preblend_bytes_cache.len() == VULKAN_FONT_GRAY_PREBLEND_WORDS * 4:
+        return _vulkan_font_gray_preblend_bytes_cache
+    val tables = engine2d_gray_preblend_bucket_tables()
+    if tables.len() != VULKAN_FONT_GRAY_PREBLEND_WORDS: return []
+    var bytes: [u8] = [0u8; VULKAN_FONT_GRAY_PREBLEND_WORDS * 4]
+    var off = 0
+    for entry in tables:
+        off = _vulkan_font_pack_i32_le(bytes, off, entry as i32)
+    _vulkan_font_gray_preblend_bytes_cache = bytes
+    bytes
+
 fn vulkan_font_packed_params(batch: FontRenderBatch, origin_x: i32, origin_y: i32,
                              dst_width: i32, dst_height: i32) -> [u8]:
     val no_chains: [i64] = []
@@ -221,8 +241,11 @@ fn vulkan_font_packed_has_lcd_trailer(packed: [u8]) -> bool:
 # @allow(primitive_api)
 fn vulkan_font_packed_params_lcd(batch: FontRenderBatch, origin_x: i32, origin_y: i32,
                                  dst_width: i32, dst_height: i32, lcd: bool,
-                                 chain_lens: [i64]) -> [u8]:
-    """Packed params for the font batch kernel. With `lcd`, quads that hold an
+                                 chain_lens: [i64], gray_preblend: bool = false) -> [u8]:
+    """Packed params for the font batch kernel. With `gray_preblend`, header
+    word 7 bit 30 is set and the 8 gray preblend tables follow the glyph
+    records (and the LCD per-glyph words), so gray cells take Skia's A8
+    preblend as on the CPU; without it the layout is unchanged. With `lcd`, quads that hold an
     LCD cell get a table index into a trailer of per-colour s32 tables (same
     tables as the CPU composite); no LCD quad means the legacy layout byte for
     byte. More than VULKAN_FONT_LCD_MAX_COLORS distinct LCD colours in one
@@ -287,6 +310,11 @@ fn vulkan_font_packed_params_lcd(batch: FontRenderBatch, origin_x: i32, origin_y
         off = _vulkan_font_pack_i32_le(packed, off, dst_y.?)
         off = _vulkan_font_pack_i32_le(packed, off, q.color as i32)
     _vulkan_font_pack_i32_le(packed, 28, max_pixels as i32)
+    # The bitmap atlas is binary coverage (0 / 255), which every table keeps.
+    val gray = gray_preblend and batch.render_config_identity != VULKAN_BITMAP_FONT_CONFIG_IDENTITY
+    if gray:
+        if max_pixels >= 1073741824: return []
+        packed[31] = (packed[31].to_i64() | 64) as u8
     if trailer:
         packed[31] = (packed[31].to_i64() | 128) as u8
         val chained = chain_lens.len() == glyph_count
@@ -296,11 +324,23 @@ fn vulkan_font_packed_params_lcd(batch: FontRenderBatch, origin_x: i32, origin_y
             val index = if t < 0: VULKAN_FONT_LCD_NO_TABLE else: t
             off = _vulkan_font_pack_i32_le(packed, off, (chain_len * 65536 + index) as i32)
             slot = slot + 1
+    if gray:
+        val gray_bytes = _vulkan_font_gray_preblend_bytes()
+        if gray_bytes.len() != VULKAN_FONT_GRAY_PREBLEND_WORDS * 4: return []
+        packed.extend(gray_bytes)
+    if trailer:
         for key in lcd_colors:
             val table_bytes = _vulkan_font_lcd_table_bytes(key)
             if table_bytes.len() != VULKAN_FONT_LCD_TABLE_WORDS * 4: return []
             packed.extend(table_bytes)
     packed
+
+# The oracle's coverage table for one quad of a packed batch: the gray
+# preblend when the kernel was told to apply it (word 7 bit 30), else bare.
+fn _vulkan_font_oracle_coverage_table(packed: [u8], color: u32) -> [i64]:
+    if packed.len() >= 32 and (packed[31].to_i64() & 64) != 0:
+        return engine2d_gray_preblend(color)
+    []
 
 fn vulkan_font_atlas_replacement_status(old_present: bool, old_freed: bool, fresh_freed: bool) -> text:
     if not old_present or old_freed:
@@ -1598,7 +1638,10 @@ impl VulkanBackend:
             0, 0, 0, false)
 
     me composite_font_batch(origin_x: i32, origin_y: i32,
-                            batch: FontRenderBatch) -> VulkanFontCompositeEvidence:
+                            batch: FontRenderBatch, gray_preblend: bool = true) -> VulkanFontCompositeEvidence:
+        # Gray glyphs through Skia's A8 preblend unless the caller turned it
+        # off (Engine2D.set_gray_preblend, a blurred shadow mask).
+        self.font_gray_preblend = gray_preblend
         if self.completion_unknown or self.cpu_fallback_host_surface:
             return self._font_batch_guard_evidence(batch)
         val clock = default_frame_clock()
@@ -2228,7 +2271,7 @@ impl VulkanBackend:
             # The `runtime-glsl` kernel is the common gray source (one 64-wide
             # group per glyph, no stride loop): it would draw 64 pixels per glyph.
             val lcd_kernel = pipeline.artifact_mode == "precompiled-spirv"
-            val packed = vulkan_font_packed_params_lcd(batch, origin_x, origin_y, width, height, lcd_kernel, self.font_lcd_chain_lens)
+            val packed = vulkan_font_packed_params_lcd(batch, origin_x, origin_y, width, height, lcd_kernel, self.font_lcd_chain_lens, lcd_kernel and self.font_gray_preblend)
             vulkan_timing_add(VK_T_FONT_PACKED_PARAMS, _t_packed)
             val pool_index = self.pending_font_params.len()
             val use_packed_pool = self.frame_batching_enabled and not self.font_oracle_mode
@@ -2342,8 +2385,8 @@ impl VulkanBackend:
                 for q in batch.quads:
                     val dst_x = font_destination_origin(origin_x, q.dst_x, q.width)
                     val dst_y = font_destination_origin(origin_y, q.dst_y, q.height)
-                    val glyph_pixels = font_atlas_subrect_pixels(batch.atlas_pixels, batch.atlas_width, batch.atlas_height,
-                        q.atlas_x, q.atlas_y, q.width, q.height, q.color)
+                    val glyph_pixels = font_atlas_subrect_pixels_preblended(batch.atlas_pixels, batch.atlas_width, batch.atlas_height,
+                        q.atlas_x, q.atlas_y, q.width, q.height, q.color, _vulkan_font_oracle_coverage_table(packed, q.color))
                     oracle.draw_image_blend(dst_x.?, dst_y.?, q.width, q.height, glyph_pixels)
                 packed_oracle_ns = vulkan_font_elapsed_ns(oracle_started, clock.now_micros() * 1000)
             val queue_started = clock.now_micros() * 1000
