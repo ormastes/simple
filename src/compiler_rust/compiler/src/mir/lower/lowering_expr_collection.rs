@@ -507,7 +507,8 @@ impl<'a> MirLowerer<'a> {
                         | HirExprKind::FieldAccess { .. }
                         | HirExprKind::Index { .. }
                 );
-                let reg = if is_place { self.copy_if_value_type(reg, elem.ty)? } else { reg };
+                let moved = self.array_param_moves.contains(&(elem as *const HirExpr));
+                let reg = if is_place && !moved { self.copy_if_value_type(reg, elem.ty)? } else { reg };
                 // Strings, objects, etc. are already RuntimeValues
                 elem_regs.push(reg);
             }

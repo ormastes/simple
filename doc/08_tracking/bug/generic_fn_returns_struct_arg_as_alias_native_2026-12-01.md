@@ -155,8 +155,13 @@ decision of 2026-11-29; fixed, see
   **Update 2026-12-04:** item (a) below is DONE in the seed (`lower_array_expr`
   copies a value struct read from a named place; concrete `pairc` and `[a, a]`
   now match the interpreter on JIT and native; `pair<T>` still aliases). Live
-  blocks `pairc` x 100,000 native: 300,134 -> 500,074 (+2 per call, the element
-  copies are not freed with the array; the array itself was already unfreed).
+  blocks `pairc` x 100,000 native: 300,134 -> 400,074 (+1 per call). The last
+  mention of a by-value param in a returned literal moves the entry copy
+  (`array_literal_param_moves`; bare mention is an escape for
+  `param_copy_exit_plan`, so no exit free of the moved block). The remaining +1
+  is the second element block the correct semantics requires; arrays never free
+  their elements (not added: elements may alias elsewhere). Local `[a, a]` in a
+  non-return position still copies every mention.
   Tuple and struct-init sites were probed and have no gap (site F; bind copies).
   Smallest viable slice (not done, ~3 coupled changes): (a) in
   `lower_array_expr` (and tuple/struct-init/call-arg sites likewise) copy a

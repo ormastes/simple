@@ -429,6 +429,9 @@ pub struct MirLowerer<'a> {
     /// with the parameter's own load at that position; a parameter whose lend
     /// lowered any other way lands in `param_copy_lend_bad`.
     pub(super) param_copy_lends: HashMap<usize, Vec<(usize, String, usize, bool)>>,
+    /// Array-literal elements that move a parameter entry copy instead of
+    /// snapshotting it (`returned_struct_free::array_literal_param_moves`).
+    pub(super) array_param_moves: HashSet<*const HirExpr>,
     pub(super) param_copy_lend_bad: HashSet<usize>,
     /// Planned `val x = m` bindings of an entry-copy parameter (`HirStmt`
     /// address -> parameter) and those whose lowering emitted the copy.
@@ -629,6 +632,7 @@ impl<'a> MirLowerer<'a> {
             literal_lend_params: HashMap::new(),
             arg_temp_regs: HashMap::new(),
             param_copy_lends: HashMap::new(),
+            array_param_moves: HashSet::new(),
             param_copy_lend_bad: HashSet::new(),
             param_copy_binds: HashMap::new(),
             param_copy_binds_ok: HashSet::new(),
@@ -719,6 +723,7 @@ impl<'a> MirLowerer<'a> {
             literal_lend_params: HashMap::new(),
             arg_temp_regs: HashMap::new(),
             param_copy_lends: HashMap::new(),
+            array_param_moves: HashSet::new(),
             param_copy_lend_bad: HashSet::new(),
             param_copy_binds: HashMap::new(),
             param_copy_binds_ok: HashSet::new(),
@@ -3511,6 +3516,9 @@ impl<'a> MirLowerer<'a> {
         // recomputed (not accumulated) or one function's locals would be read
         // as another's.
         self.erased_local_class_types = compute_single_assignment_class_types(func, self.type_registry);
+        self.array_param_moves = super::returned_struct_free::array_literal_param_moves(func, &|i| {
+            self.site_j_keeps_entry_copy(func, i)
+        });
         for (&idx, &ty) in &self.active_local_type_overrides {
             if ty != TypeId::ANY && ty != TypeId::VOID {
                 self.erased_local_class_types.insert(idx, ty);
