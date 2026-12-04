@@ -1342,7 +1342,7 @@ fn real_main() {
     let early_config = early_startup(&mut metrics);
 
     // Start prefetching input files in background (if enabled)
-    let prefetch_handle = start_prefetch(&early_config, &mut metrics);
+    let mut prefetch_handle = start_prefetch(&early_config, &mut metrics);
 
     // Pre-allocate resources based on app type
     let _resources = allocate_resources(&early_config, &mut metrics);
@@ -1409,6 +1409,7 @@ fn real_main() {
                 eprintln!("error: -c requires a code argument");
                 std::process::exit(1);
             }
+            reap_prefetch_in_background(&mut prefetch_handle);
             run_code(&args[1], global_flags.gc_log, global_flags.gc_off)
         }
 
@@ -1421,6 +1422,8 @@ fn real_main() {
             };
 
             if let Some(entry) = COMMAND_TABLE.iter().find(|e| e.name == cmd) {
+                // Table commands never wait on prefetch; reap the child so it cannot linger as a zombie.
+                reap_prefetch_in_background(&mut prefetch_handle);
                 dispatch_command(entry, &ctx)
             } else {
                 // Default: assume it's a file to run
@@ -1946,6 +1949,13 @@ fn handle_check_impl(args: &[String]) -> i32 {
     }
 
     run_check(&files, options)
+}
+
+/// Hand a still-unwaited prefetch child to a reaper thread (no-op if none).
+fn reap_prefetch_in_background(handle: &mut Option<simple_driver::PrefetchHandle>) {
+    if let Some(h) = handle.take() {
+        h.reap_in_background();
+    }
 }
 
 /// Handle default case: file execution

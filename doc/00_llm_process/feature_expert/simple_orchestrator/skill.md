@@ -66,6 +66,18 @@ and churn (`SIMPLEORCH_CHURN_N`). Traps:
   The scripted churn collector's 15-of-10,000 burst was a ~4 s host window,
   not a provider cascade: one injected failure gives exactly one failed
   attempt. See `doc/08_tracking/bug/oci_journal_update_failed_under_churn_2026-12-03.md`.
+- The cause of that window was a host-wide ENOSPC on `/` (2026-12-04). To
+  check a host-side journal failure burst, run
+  `journalctl --since <t0> --until <t1> | grep "No space left"`; on this host
+  rsyslogd logs ENOSPC first.
+- A failed first record must not leave residue. An implicit prepare that
+  `create` makes, followed by a failed PREPARED save, used to leak its PREPARED
+  state for good: destroy rejects PREPARED, and eviction takes DESTROYED only.
+  `_forget_prepared_attempt_v1` now drops it. An explicit `prepare_pod` and an
+  already-durable record keep theirs.
+- Scripted results seem to be consumed in order and once each, so script a
+  repeated inspect twice and put it before the create. This was inferred from
+  the spec fixture, not checked in the executor.
 - Provider op latency (2026-12-04, seed `ea197a54`, diagnostic): the cost was
   pure-Simple recomputation, not I/O. `linux_oci_request_digest_v1` is ~9 ms
   interpreted (17 `sha256_text` calls) and SDN `runtime_bound_intent_decode_v2`

@@ -1020,6 +1020,12 @@ impl LinuxOciRuntimeProviderV1:
         if not self.live_enabled:
             return self._blocked("create", OCI_REASON_PROVIDER_UNAVAILABLE, command.1)
         if not self._save_intent(request, operation_id, "", RUNTIME_PHASE_PREPARED, digest):
+            # No native call was made. Release the prepare this create made
+            # itself for a first record: destroy rejects PREPARED and eviction
+            # takes DESTROYED only, so it could never be reclaimed. A record
+            # that was already durable keeps its loaded state and binding.
+            if index < 0 and saved_intent.operation_id == "":
+                self._forget_prepared_attempt_v1(request)
             return self._rejected("create", "intent-journal-write-failed",
                 runtime_command_empty())
         val run = self._execute(command.1, request)
@@ -1917,6 +1923,23 @@ impl LinuxOciRuntimeProviderV1:
             if key != victim_key: kept_bindings[key] = self.request_bindings[key]
         self.request_bindings = kept_bindings
         true
+
+    # Drops the in-memory PREPARED state and request binding of one attempt.
+    # Only for an implicit prepare whose first journal record failed.
+    me _forget_prepared_attempt_v1(request: LinuxOciRequestV1):
+        var kept_states: [RuntimeStateV1] = []
+        for state in self.states:
+            if state.phase != RUNTIME_PHASE_PREPARED or
+                    state.identity.pod_uid != request.pod_uid or
+                    state.identity.attempt != request.attempt:
+                kept_states.push(state)
+        self.states = kept_states
+        val key = self._binding_key(request)
+        if self.request_bindings.has(key):
+            var kept_bindings: Dict<text, RuntimeBoundIntentV2> = {}
+            for other in self.request_bindings.keys():
+                if other != key: kept_bindings[other] = self.request_bindings[other]
+            self.request_bindings = kept_bindings
 
     fn _find(request_pod_uid: text, request_attempt: i64) -> i64:
         var index = 0

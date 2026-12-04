@@ -78,6 +78,8 @@ int main(int argc, char** argv) {
     if (!text_equal(rt_tagged_add(prefix, rt_value_u64(-1)), "n=18446744073709551615")) return 8;
     if (!text_equal(rt_tagged_add(prefix, rt_value_nil()), "n=")) return 9;
     if (rt_any_add(rt_value_int(5), rt_value_int(3)) != rt_value_int(8)) return 10;
+    if (rt_value_as_float(rt_any_add(rt_value_float(2.5), rt_value_float(0.5))) != 3.0) return 62;
+    if (rt_value_as_float(rt_any_add(rt_value_int(3), rt_value_float(2.5))) != 5.5) return 63;
     if (!text_equal(rt_tagged_add(prefix, rt_value_int(INT64_C(1152921504606846976))), "n=1152921504606846976")) return 11;
     uint64_t wanted_bits = UINT64_C(0x3ff0000000000001), stored_bits;
     double precise, stored;

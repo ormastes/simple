@@ -1,0 +1,91 @@
+"""
+## Purpose and audience
+Purpose: Pin Skia's A8 mask preblend (SkMaskGamma) on gray glyphs at device
+scale 4, against Chrome 159 CPU raster. Skia runs every A8 glyph mask through
+the G table of SkMaskGamma (SkScalerContext.cpp `applyLUTToA8Mask(mask,
+fPreBlend.fG)`), chosen by the text colour's luminance: CanonicalColor (3 bits
+per channel), then gray `(54 r + 183 g + 19 b) >> 8`, top 3 bits; gamma 76/64,
+contrast 51/255 (the LCD tables' constants). Light text is lifted (white:
+coverage^(64/76)); dark text is near identity. Simple used the bare coverage,
+so white 64 px text drew every edge 10-15 levels lighter than Chrome (the
+`Exercise controls` button label on #4f46e5, the largest forms-media 4x
+cluster) and dark text 4-5 levels lighter at high coverage.
+Audience: Engine2D gray glyph composite (`engine2d_gray_preblend`,
+`_engine2d_glyph_quad_over`, `engine2d_font_atlas_subrect_pixels`).
+
+Chrome oracle (Chrome for Testing 159.0.8154.6, `--headless=new --disable-gpu
+--hide-scrollbars --force-device-scale-factor=4 --window-size=400,400
+--screenshot`, 2026-12-04; a 400x144 window leaves a 1 CSS px viewport),
+Liberation Sans 16 px (64 device px, gray: above the LCD cutoff), rows of
+`Exercise controls` 24 CSS px apart: white on #4f46e5 (row 0), #172033 on
+white (row 2), white on black (row 3), #c0c0c0 on black (row 5).
+"""
+
+"""
+Traceability: REQ-WEB-GRAY-GLYPH-A8-PREBLEND-K4-001 - gray glyph coverage takes Skia's luminance-selected A8 preblend.
+"""
+# @tag: unit, browser_engine, text, device_scale, chrome159
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 400
+val CSS_H: i32 = 144
+val DEV_W: i32 = 1600
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>*{{box-sizing:border-box}}body{{margin:0;font:16px/24px sans-serif;background:#fff}}div{{padding-left:8px}}</style></head><body><div style=\"color:#fff;background:#4f46e5\">Exercise controls</div><div style=\"color:#000;background:#fff\">Exercise controls</div><div style=\"color:#172033;background:#fff\">Exercise controls</div><div style=\"color:#fff;background:#000\">Exercise controls</div><div style=\"color:#808080;background:#fff\">Exercise controls</div><div style=\"color:#c0c0c0;background:#000\">Exercise controls</div></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+fn _sample_text(px: [u32], pts: [[i32]], chrome: [[i32]], tol: i32) -> text:
+    var s = ""
+    var i = 0
+    while i < pts.len():
+        val x = pts[i][0]
+        val y = pts[i][1]
+        val got = _rgb(px[y * DEV_W + x])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > tol or d < 0 - tol:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "({x},{y})=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want_text(pts: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < pts.len():
+        s = s + "({pts[i][0]},{pts[i][1]})=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+describe "Gray glyph A8 preblend by text luminance at 4x (Chrome 159)":
+    it "AC-1: white on #4f46e5 edges take the white table (lifted)":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        val pts: [[i32]] = [[70, 30], [43, 37], [146, 37], [251, 37]]
+        val chrome: [[i32]] = [[176, 172, 243], [128, 121, 236], [169, 165, 242], [186, 182, 245]]
+        expect(_sample_text(px, pts, chrome, 2)).to_equal(_want_text(pts, chrome))
+
+    it "AC-2: white on black edges take the white table (lifted)":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        val pts: [[i32]] = [[70, 318], [43, 325], [146, 325], [251, 325]]
+        val chrome: [[i32]] = [[141, 141, 141], [71, 71, 71], [131, 131, 131], [155, 155, 155]]
+        expect(_sample_text(px, pts, chrome, 2)).to_equal(_want_text(pts, chrome))
+
+    it "AC-3: #c0c0c0 on black takes the mid-luminance table":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        val pts: [[i32]] = [[205, 517], [304, 517], [420, 517], [87, 524]]
+        val chrome: [[i32]] = [[87, 87, 87], [90, 90, 90], [96, 96, 96], [123, 123, 123]]
+        expect(_sample_text(px, pts, chrome, 2)).to_equal(_want_text(pts, chrome))
+
+    it "AC-4: dark #172033 on white takes the dark table (near identity)":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        val pts: [[i32]] = [[44, 222], [477, 222], [98, 229], [187, 236]]
+        val chrome: [[i32]] = [[84, 91, 105], [100, 106, 119], [84, 91, 105], [103, 109, 121]]
+        expect(_sample_text(px, pts, chrome, 2)).to_equal(_want_text(pts, chrome))
