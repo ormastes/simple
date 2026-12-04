@@ -101,7 +101,8 @@ separators or `..` and equal comparisons are rejected without publishing.
   not confirmed in cc source). forms-media 4x: the disclosure triangle's lower
   edge crosses the seam at device y 1526 and keeps 5 px over tol 8; the same
   triangle away from a seam matches Skia exactly. Do not tune the triangle to
-  it; mirroring Chrome's tiling is an owner decision.
+  it; the triangle now goes through the ported per-tile clipped fill (see
+  `engine2d_path_fill_tiled_coverage` below).
 - A glyph quad crossing the surface edge must be clipped before the LCD
   composite: an off-surface readback is 0x00000000 and reads as translucent
   (engine_lcd_text_surface_edge_spec). The Vulkan font kernel
