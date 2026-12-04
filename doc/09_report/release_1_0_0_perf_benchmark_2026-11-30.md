@@ -196,11 +196,15 @@ Tracked in `doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`:
    - **Also landed 2026-12-04:** seed prefetch child reaped instead of left as a zombie (`#14167`); test-runner daemon waits 300 ms for a successor's reroute response before reporting `daemon-died` (`#14171`); pure-Simple module evaluator uses the seed's assert wording, and `evaluator.spl` parses again (a local named `mixin` collided with the keyword, so lint had never analysed the file) (`#14172`). `#14060` re-reviewed after merge: no blocking issue, its three MIR specs pass 33/33 on the release tip.
    - **Related non-blocking / out-of-scope gaps noted in follow-ups:** generic `rt_array_get` taken branch and safepoint inline-literal branches (Item 1); `is_jit_module` type-name checks in `common_backend.rs` / `xlate_view` (Item 7); irrefutable `val (a, b) = xs` / `for (c, d) in [[3, 4]]` over arrays (Item 11).
 2. **Native & pure-Simple `50.mir` struct-release gaps (`doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`):**
-   - Pure-Simple `50.mir` twin has not yet ported `#14093` (two-level/recursive inner frees and named literal-bound struct locals), and its existing free passes (`#13560`, `#13573`, `#13924`, `#13933`, `#13974`, `#14060`) remain AOT-LLVM only and MIR-spec verified only (no Stage 2 build or native RSS/UAF run).
-   - Callee binding a struct parameter (`var x = m`) still retains its entry + `x` copies (`12,000,010` live blocks, `1,154 MB` unchanged in 2M probe).
-   - Generic `fn gen<T>(x: T) -> T: x` returning a struct argument alias remains open.
-   - Seed JIT sandbox does not gate `#13383` field-read-only entry-copy exit free (no corpus entry hits it).
-   - Twin `lower_struct_construct_core` shares non-inline struct field initializers (local/global/field) rather than snapshotting like seed site F.
+   - **Closed 2026-12-04:**
+     - `#14210` ports `#14093` to the pure-Simple twin (inner-free trees, literal-bound struct locals; MIR spec red 5/15 -> green 15/15).
+     - `#14205` (seed) frees the callee's entry copy after `val x = m` / `var x = m`. In the `l_copy` probe this cuts live blocks from 12,000,010 to 8,000,010 and max RSS from 1,154 MB to 577 MB, with identical output. A use-after-free control is byte-identical under `SIMPLE_MEM_HARDEN=1` and `MALLOC_PERTURB_`.
+     - `#14204` adds the twin's call-site copy for a struct passed to a generic `T` parameter (twin of `#13438`; spec 6/7 -> 7/7).
+     - `#14194` gates the seed JIT sandbox's `#13383` entry-copy exit free on `struct_releases` (corpus `sp` red -> green).
+   - Twin free passes (`#13560`, `#13573`, `#13924`, `#13933`, `#13974`, `#14060`, `#14204`, `#14210`) remain AOT-LLVM only and MIR-spec verified only (no Stage 2 build or native RSS/UAF run).
+   - Still open after `#14205`: the callee's `x` copy and the caller's literal (a bound parameter is not a lend); 8,000,010 live blocks remain in the probe.
+   - Generic `T` values duplicated inside the erased body (`[x, x]`), `any`/unannotated parameters and closure calls still alias on JIT/native. Fixing them needs a runtime-kind copy or real instantiation, which is a design decision.
+   - Twin `lower_struct_construct_core` shares non-inline struct field initializers (local/global/field) rather than snapshotting like seed site F (owner decision; pinned by `struct_literal_inline_field_in_place_spec`).
 3. **Interpreter cross-module alias resolution (`#14096`):**
    - Aliased imports (`use m.{f as g}`) inside a provider module and aliases beside a same-named own function still require `SymbolId` authority (open design decision).
 4. **Seed redeploy & Stage 2 -> Stage 3 self-bootstrap:**
