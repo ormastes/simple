@@ -19,6 +19,10 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# Both trees must exist: a root missing test/ would otherwise PASS over
+# scripts/ alone (fail-open). The helper roster comes from host.shs itself.
+tree_ok() { [ -d "$1/scripts" ] && [ -d "$1/test" ] && [ -r "$1/scripts/lib/host.shs" ]; }
+
 # scan ROOT OUT -> writes offenders to OUT, prints checked-line count
 scan() {
     _r=$1 _out=$2 _t=$(mktemp -d)
@@ -29,35 +33,73 @@ scan() {
         grep -qE '\[ -[rf] [^]]*host[.]shs' "$f" || echo "$f"
       done | grep -v '^scripts/lib/' | sed 's|.*/||' | sort -u ) > "$_t/migrated" || :
     ( cd "$_r" && grep -rlF 'host.shs' scripts test 2>/dev/null | sort -u ) > "$_t/aware" || :
-    # copier lines: every `cp` line, plus — in a file that stages from a list
-    # (a `required_files` manifest or a generic copy loop `cp "$src/$rel"
-    # "$stage/$rel"`, sparse selftest trees) — the LIST lines only: a
-    # `for VAR in` line and its `\` continuations, and the body of a
-    # `required_files=` quoted block. Invocations/comments never stage a file.
-    ( cd "$_r" && { grep -rnE '(^|[^a-z_])cp[[:space:]]' scripts test 2>/dev/null || :
-        _lf=$(grep -rlE 'required_files|(^|[^a-z_])cp[[:space:]]+(-[A-Za-z]+[[:space:]]+)*"\$[^"]*"[[:space:]]+"\$' scripts test 2>/dev/null || :)
-        [ -z "$_lf" ] || awk '
-            FNR == 1 { cont = 0; inl = 0 }
+    # copier lines: every `cp`/`install` line, plus — in a file that stages
+    # from a list (a `required_files` manifest or a generic copy loop
+    # `cp [--|-opts] "$src/$rel" "$stage/$rel"`, sparse selftest trees) — the
+    # LIST lines only: `for VAR in` / `set --` lines and their `\`
+    # continuations, a `while read ... done <<WORD` heredoc body, and the
+    # assignment block of `required_files` or of any variable the file
+    # iterates (`for x in $VAR`, `set -- $VAR`). Invocations/comments never
+    # stage a file. One tree walk; the list files derive from its output.
+    # (.py tests copy with shutil.copy/copyfile/copy2 — same shape.)
+    ( cd "$_r" && grep -rnE '(^|[^a-z_])(cp|install)[[:space:]]|shutil[.]copy|required_files' scripts test || : ) > "$_t/raw"
+    grep -E '^[^:]*:[0-9]+:((.*[^a-z_])?(cp|install)[[:space:]]|.*shutil[.]copy)' "$_t/raw" > "$_t/lines" || :
+    grep -E 'required_files|(^|[^a-z_])(cp|install)[[:space:]]+((-[A-Za-z-]*|[0-7]{3,4})[[:space:]]+)*"\$[^"]*"[[:space:]]+"\$' "$_t/raw" |
+        cut -d: -f1 | sort -u > "$_t/lf" || :
+    if [ -s "$_t/lf" ]; then
+        ( cd "$_r" && xargs awk '
+            FNR == 1 { cont = 0; inl = 0; hd = ""; split("", lv)
+                while ((getline l < FILENAME) > 0)
+                    if (match(l, /(for[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+in|set[ \t]+--)[ \t].*/)) {
+                        s = substr(l, RSTART)
+                        while (match(s, /[$][{]?[A-Za-z_][A-Za-z0-9_]*/)) {
+                            v = substr(s, RSTART, RLENGTH); sub(/^[$][{]?/, "", v); lv[v] = 1
+                            s = substr(s, RSTART + RLENGTH) } }
+                close(FILENAME) }
+            hd != "" { t = $0; sub(/^[ \t]+/, "", t); if (t == hd) { hd = ""; next }
+                       print FILENAME ":" FNR ":" $0; next }
             /^[ \t]*#/ { next }
             inl { print FILENAME ":" FNR ":" $0; if ($0 ~ /["\047]/) inl = 0; next }
-            cont || /^[ \t]*for[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+in[ \t]/ {
+            cont || /^[ \t]*(for[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+in|set[ \t]+--)[ \t]/ {
                 print FILENAME ":" FNR ":" $0; cont = ($0 ~ /\\$/); next }
-            /required_files=["\047]/ { print FILENAME ":" FNR ":" $0
-                t = $0; sub(/.*required_files=["\047]/, "", t); inl = (t !~ /["\047]/) }' $_lf
-        } ) > "$_t/lines"
+            /done[ \t]*<<-?[ \t]*["\047]?[A-Za-z_]/ { h = $0; sub(/.*done[ \t]*<<-?[ \t]*["\047]?/, "", h)
+                sub(/[^A-Za-z0-9_].*/, "", h); hd = h; next }
+            /^[ \t]*(export[ \t]+)?[A-Za-z_][A-Za-z0-9_]*=["\047]/ {
+                v = $0; sub(/^[ \t]*(export[ \t]+)?/, "", v); sub(/=.*/, "", v)
+                if (v != "required_files" && !(v in lv)) next
+                print FILENAME ":" FNR ":" $0
+                t = $0; sub(/^[^=]*=["\047]/, "", t); inl = (t !~ /["\047]/) }' < "$_t/lf" ) >> "$_t/lines"
+    fi
+    sort -u "$_t/lines" -o "$_t/lines"
+    # helper roster, read from host.shs (not hardcoded)
+    _hr=$(grep -oE '^host_[a-z0-9_]+\(\)' "$_r/scripts/lib/host.shs" | tr -d '()' | tr '\n' ' ')
     # host_* calls inside a QUOTED heredoc: that text is written out and run
     # later by a fresh shell that never sourced host.shs.
     ( cd "$_r" && grep -rlE --include='*.shs' "<<-?[[:space:]]*['\"\\\\]" scripts test 2>/dev/null | grep -v -e '^scripts/lib/' -e '^scripts/check/check-host-shs-standalone-copy[.]shs$' || : ) > "$_t/hd"
     if [ -s "$_t/hd" ]; then
-        ( cd "$_r" && xargs awk '
+        # Call position: line start, after ; & | ( { ` or $(, or after
+        # if/elif/while/until/then/do/!. Masks are exact: a real
+        # `. .../host.shs` / `source` line masks the heredoc; a definition
+        # or `command -v` guard masks only THAT helper.
+        ( cd "$_r" && xargs awk -v HR="$_hr" '
+            BEGIN { n = split(HR, a, " "); for (i = 1; i <= n; i++) helper[a[i]] = 1 }
             FNR == 1 { d = "" }
             d != "" { t = $0; sub(/^\t+/, "", t)
                       if (t == d) { d = ""; next }
-                      if (index($0, "host.shs") || $0 ~ /host_[a-z0-9_]+[ \t]*\(\)/ || $0 ~ /command -v host_/) src = 1
-                      if (!src && $0 ~ /^[^#]*(^|[$][(]|[;&|][ \t]*|^[ \t]*|then[ \t]+|do[ \t]+|!)[ \t]*(host_(unsupported|os|arch|exe_suffix|path_native|path_posix|ncpu|mem_total|mem_free|stat_mtime|stat_size|sed_inplace|readlink_f|symlink|proc_list|kill_pid|sha256_file|timeout))([ \t]|$|[)])/) print FILENAME ":" FNR ": host_* call in quoted heredoc (run by a fresh shell without scripts/lib/host.shs)"
+                      if ($0 ~ /^[ \t]*(\.|source)[ \t]+[^#]*scripts\/lib\/host[.]shs/) src = 1
+                      if (match($0, /host_[a-z0-9_]+[ \t]*\(\)/)) { h = substr($0, RSTART, RLENGTH); sub(/[ \t]*\(\)$/, "", h); safe[h] = 1 }
+                      if (match($0, /command -v host_[a-z0-9_]+/)) { h = substr($0, RSTART + 11, RLENGTH - 11); safe[h] = 1 }
+                      if (src || $0 ~ /^[ \t]*#/) next
+                      s = $0
+                      # `(`/`{` count only as a subshell/group at command start,
+                      # so prose like "size (host_stat_size)" stays clean.
+                      while (match(s, /(^[ \t]*[({]?|[$][(]|`|[;&|][ \t]*[({]?|(if|elif|while|until|then|do|!)[ \t]+)[ \t]*host_[a-z0-9_]+([ \t]|$|[);`])/)) {
+                          m = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
+                          match(m, /host_[a-z0-9_]+/); h = substr(m, RSTART, RLENGTH)
+                          if ((h in helper) && !(h in safe)) { print FILENAME ":" FNR ": host_* call in quoted heredoc (run by a fresh shell without scripts/lib/host.shs)"; break } }
                       next }
             match($0, /<<-?[ \t]*[\047"\\][A-Za-z_][A-Za-z0-9_]*/) {
-                d = substr($0, RSTART, RLENGTH); sub(/^<<-?[ \t]*[\047"\\]/, "", d); src = 0 }' < "$_t/hd" ) >> "$_out"
+                d = substr($0, RSTART, RLENGTH); sub(/^<<-?[ \t]*[\047"\\]/, "", d); src = 0; split("", safe) }' < "$_t/hd" ) >> "$_out"
     fi
     awk -v M="$_t/migrated" -v A="$_t/aware" -v O="$_out" '
         BEGIN { while ((getline l < M) > 0) mig[l] = 1; while ((getline l < A) > 0) aware[l] = 1 }
@@ -84,7 +126,7 @@ selftest() {
     mkdir -p "$_s/scripts/check" "$_s/scripts/lib" "$_s/test"
     printf '#!/bin/sh\n. "$r/scripts/lib/host.shs"\n' > "$_s/scripts/check/mig.shs"
     printf '#!/bin/sh\necho plain\n' > "$_s/scripts/check/plain.shs"
-    printf ': host lib\n' > "$_s/scripts/lib/host.shs"
+    printf 'host_os() { :; }\nhost_arch() { :; }\nhost_ncpu() { :; }\nhost_stat_size() { :; }\nhost_sha256_file() { :; }\n' > "$_s/scripts/lib/host.shs"
     # 1: cp of a migrated script without host.shs -> FAIL
     printf 'cp "$repo/scripts/check/mig.shs" "$tmp/scripts/check/"\n' > "$_s/test/bad_test.shs"
     scan "$_s" "$_s/o1" >/dev/null
@@ -108,7 +150,7 @@ selftest() {
     grep -q 'stage.shs:1:' "$_s/o4" || { echo "selftest: generic cp loop offender not flagged" >&2; exit 2; }
     rm "$_s/scripts/check/stage.shs"
     # 5: sparse selftest tree (mkdir + list copy via variable) -> FAIL
-    printf 'mkdir -p "$st/scripts/lib"\nfor f in scripts/lib/storage.shs \\\n  scripts/check/mig.shs; do cp "$R/$f" "$st/$f"; done\n' > "$_s/scripts/check/sparse.shs"
+    printf 'mkdir -p "$st/scripts/lib"\nfor f in scripts/lib/storage.shs \\\n  scripts/check/mig.shs; do\n  cp "$R/$f" "$st/$f"\ndone\n' > "$_s/scripts/check/sparse.shs"
     scan "$_s" "$_s/o5" >/dev/null
     grep -q 'sparse.shs:3:' "$_s/o5" || { echo "selftest: sparse selftest tree offender not flagged" >&2; exit 2; }
     rm "$_s/scripts/check/sparse.shs"
@@ -126,12 +168,44 @@ selftest() {
     printf 'cp -p "$root/$rel" "$stage/$rel"\nsh "$root/scripts/check/mig.shs" --x\n# scripts/check/mig.shs is copied elsewhere\nrun_child "a" "scripts/check/mig.shs"\ng="$root/scripts/check/mig.shs"\n' > "$_s/scripts/check/inv.shs"
     scan "$_s" "$_s/o7" >/dev/null
     [ ! -s "$_s/o7" ] || { echo "selftest: precision false positive: $(cat "$_s/o7")" >&2; exit 2; }
+    rm "$_s/test/hd_fp_test.shs" "$_s/scripts/check/inv.shs"
+    # 8: copy forms — `cp --`, `install -m 755`, list held in a variable,
+    #    `set --` list, `while read` heredoc list -> each FAIL at the list line
+    printf 'for rel in scripts/check/mig.shs; do\n  cp -- "$R/$rel" "$st/$rel"\ndone\n' > "$_s/scripts/check/c8a.shs"
+    printf 'files="scripts/check/plain.shs\n  scripts/check/mig.shs"\nfor rel in $files; do\n  install -m 755 "$R/$rel" "$st/$rel"\ndone\n' > "$_s/scripts/check/c8b.shs"
+    printf 'set -- scripts/check/mig.shs\nfor rel; do cp "$R/$rel" "$st/$rel"; done\n' > "$_s/scripts/check/c8c.shs"
+    printf "while read rel; do cp \"\$R/\$rel\" \"\$st/\$rel\"; done <<'L'\nscripts/check/mig.shs\nL\n" > "$_s/scripts/check/c8d.shs"
+    printf 'shutil.copyfile(GATE, self.root / "scripts/check/mig.shs")\n' > "$_s/test/c8e_test.py"
+    scan "$_s" "$_s/o8" >/dev/null
+    for want in c8a.shs:1: c8b.shs:2: c8c.shs:1: c8d.shs:2: c8e_test.py:1:; do
+        grep -q "$want" "$_s/o8" || { echo "selftest: copy form $want not flagged" >&2; exit 2; }
+    done
+    rm "$_s"/scripts/check/c8?.shs "$_s/test/c8e_test.py"
+    # 9: heredoc call positions if/backtick/{/( and mask precision: a mere
+    #    mention of host.shs, or a definition of a DIFFERENT helper, masks nothing
+    printf "cat > \"\$w\" <<'EOF'\nif host_os; then :; fi\na=\`host_arch\`\n{ host_ncpu; }\n( host_stat_size f )\nEOF\ncat > \"\$v\" <<'EOF'\necho \"needs host.shs\"\nhost_arch() { :; }\nx=\$(host_os)\nEOF\n" > "$_s/test/hd9_test.shs"
+    scan "$_s" "$_s/o9" >/dev/null
+    for want in hd9_test.shs:2: hd9_test.shs:3: hd9_test.shs:4: hd9_test.shs:5: hd9_test.shs:10:; do
+        grep -q "$want" "$_s/o9" || { echo "selftest: heredoc call $want not flagged" >&2; exit 2; }
+    done
+    rm "$_s/test/hd9_test.shs"
+    # 10: negative pins — an invocation loop with no copy; a heredoc that
+    #     sources host.shs itself -> clean
+    printf 'for s in scripts/check/mig.shs; do\n  sh "$R/$s"\ndone\n' > "$_s/scripts/check/inv10.shs"
+    printf "cat > \"\$w\" <<'EOF'\n. \"\$R/scripts/lib/host.shs\"\nhost_os\nEOF\n" > "$_s/test/hd10_test.shs"
+    scan "$_s" "$_s/o10" >/dev/null
+    [ ! -s "$_s/o10" ] || { echo "selftest: negative pin false positive: $(cat "$_s/o10")" >&2; exit 2; }
+    # 11: fail-closed — a root without test/ (or scripts/) is ERROR, not PASS
+    rm -rf "$_s/test"
+    if tree_ok "$_s"; then echo "selftest: missing test/ not rejected" >&2; exit 2; fi
     rm -rf "$_s"
 }
 
 selftest
-[ "$selftest_only" = 0 ] || { echo "PASS — selftest (7 scans, 18 fixtures)"; exit 0; }
+[ "$selftest_only" = 0 ] || { echo "PASS — selftest (11 scans, 33 fixtures)"; exit 0; }
 
+tree_ok "$root" || { echo "ERROR — nothing was checked ($root lacks scripts/, test/ or scripts/lib/host.shs)"; exit 2; }
+grep -qE '^host_[a-z0-9_]+\(\)' "$root/scripts/lib/host.shs" || { echo "ERROR — nothing was checked (no host_* helpers in $root/scripts/lib/host.shs)"; exit 2; }
 out=$(mktemp)
 checked=$(scan "$root" "$out")
 if [ "${checked:-0}" -eq 0 ]; then
