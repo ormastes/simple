@@ -273,7 +273,11 @@ mod interp_ast_guard {
         structs: HashSet<String>,
         enums: HashMap<String, HashSet<String>>,
         user_methods: HashMap<String, HashSet<String>>,
+        /// Return shapes of free functions whose every definition agrees.
         fn_returns: HashMap<String, AstShape>,
+        /// `(owner module, name)` -> shape, only for names whose co-compiled
+        /// definitions disagree; such a name is absent from `fn_returns`.
+        fn_returns_by_owner: HashMap<(String, String), AstShape>,
         method_returns: HashMap<(String, String), AstShape>,
         struct_fields: HashMap<(String, String), AstShape>,
     }
@@ -285,8 +289,21 @@ mod interp_ast_guard {
             env: HashMap::new(),
             env_undo: Vec::new(),
             widened_vars: HashSet::new(),
+            current_owner: ENTRY_OWNER.to_string(),
         };
         checker.check_top_items(items)
+    }
+
+    /// Owner of a function in an untagged (entry-file) position.
+    const ENTRY_OWNER: &str = "<entry>";
+
+    /// The owning module the flattener stamped on `f`
+    /// (`FLATTEN_MODULE_OWNER_ATTR_PREFIX`); entry-file functions carry none.
+    fn function_owner(f: &FunctionDef) -> &str {
+        f.attributes
+            .iter()
+            .find_map(|a| a.name.strip_prefix(crate::interpreter::FLATTEN_MODULE_OWNER_ATTR_PREFIX))
+            .unwrap_or(ENTRY_OWNER)
     }
 
     fn collect_symbols(items: &[Node]) -> ModuleSymbols {
@@ -337,19 +354,24 @@ mod interp_ast_guard {
             }
         }
 
-        let mut fn_returns = HashMap::new();
+        // Every definition of each free-function name, with its owning module.
+        // `items` is the FLATTENED program, so one bare name can have several
+        // co-compiled definitions with different return types.
+        let mut fn_defs: HashMap<String, Vec<(String, Option<AstShape>)>> = HashMap::new();
         let mut method_returns = HashMap::new();
         let mut struct_fields = HashMap::new();
 
         for item in items {
             match item {
                 Node::Function(f) => {
-                    if let Some(ret) = &f.return_type {
-                        fn_returns.insert(
-                            f.name.clone(),
-                            ast_type_to_shape(ret, &f.generic_params, &structs, &enums),
-                        );
-                    }
+                    let shape = f
+                        .return_type
+                        .as_ref()
+                        .map(|ret| ast_type_to_shape(ret, &f.generic_params, &structs, &enums));
+                    fn_defs
+                        .entry(f.name.clone())
+                        .or_default()
+                        .push((function_owner(f).to_string(), shape));
                 }
                 Node::Struct(s) => {
                     for field in &s.fields {
@@ -398,11 +420,39 @@ mod interp_ast_guard {
             }
         }
 
+        // A name whose definitions all declare the same return shape resolves
+        // globally. A name whose co-compiled definitions disagree resolves only
+        // through the CALLER's own module (a same-owner definition); any other
+        // caller gets `Unknown`, never another module's shape.
+        let mut fn_returns = HashMap::new();
+        let mut fn_returns_by_owner: HashMap<(String, String), AstShape> = HashMap::new();
+        for (name, defs) in fn_defs {
+            let first = defs[0].1.clone();
+            if defs.iter().all(|(_, shape)| *shape == first) {
+                if let Some(shape) = first {
+                    fn_returns.insert(name, shape);
+                }
+                continue;
+            }
+            for (owner, shape) in defs {
+                let shape = shape.unwrap_or(AstShape::Unknown);
+                fn_returns_by_owner
+                    .entry((owner, name.clone()))
+                    .and_modify(|seen| {
+                        if *seen != shape {
+                            *seen = AstShape::Unknown;
+                        }
+                    })
+                    .or_insert(shape);
+            }
+        }
+
         ModuleSymbols {
             structs,
             enums,
             user_methods,
             fn_returns,
+            fn_returns_by_owner,
             method_returns,
             struct_fields,
         }
@@ -523,9 +573,23 @@ mod interp_ast_guard {
         /// the env holds every top-level const/static of the merged program.
         env_undo: Vec<(String, Option<AstShape>)>,
         widened_vars: HashSet<String>,
+        /// Owner module of the function being checked; selects among
+        /// co-compiled same-named callees (`ModuleSymbols::fn_returns_by_owner`).
+        current_owner: String,
     }
 
     impl<'a> ShapeChecker<'a> {
+        fn fn_return_shape(&self, name: &str) -> AstShape {
+            if let Some(shape) = self
+                .symbols
+                .fn_returns_by_owner
+                .get(&(self.current_owner.clone(), name.to_string()))
+            {
+                return shape.clone();
+            }
+            self.symbols.fn_returns.get(name).cloned().unwrap_or(AstShape::Unknown)
+        }
+
         fn scope_mark(&self) -> usize {
             self.env_undo.len()
         }
@@ -565,6 +629,13 @@ mod interp_ast_guard {
         }
 
         fn check_function(&mut self, func: &FunctionDef, extra_generics: &[String]) -> Option<String> {
+            let saved_owner = std::mem::replace(&mut self.current_owner, function_owner(func).to_string());
+            let res = self.check_function_in_owner(func, extra_generics);
+            self.current_owner = saved_owner;
+            res
+        }
+
+        fn check_function_in_owner(&mut self, func: &FunctionDef, extra_generics: &[String]) -> Option<String> {
             let saved_env = self.scope_mark();
             let saved_widened = std::mem::take(&mut self.widened_vars);
 
@@ -1360,7 +1431,7 @@ mod interp_ast_guard {
                         }
                         "Err" => AstShape::Result(Box::new(AstShape::Unknown)),
                         _ if self.symbols.structs.contains(name) => AstShape::Struct(name.clone()),
-                        _ => self.symbols.fn_returns.get(name).cloned().unwrap_or(AstShape::Unknown),
+                        _ => self.fn_return_shape(name),
                     },
                     Expr::Path(parts) if parts.len() == 2 => {
                         self.infer_static_member_shape(&parts[0], &parts[1], Some(args))
