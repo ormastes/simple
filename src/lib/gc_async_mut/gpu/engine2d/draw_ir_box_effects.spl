@@ -1474,7 +1474,7 @@ export engine2d_draw_ir_typed_box_shadows
 export engine2d_draw_ir_typed_corner_radii
 export engine2d_draw_ir_uniform_corner_radius
 export engine2d_oval_fill_aaa_grid
-export engine2d_stroked_rrect_path
+export engine2d_stroked_rrect_path, engine2d_stroked_rrect_corner_blocks
 export engine2d_draw_ir_clamp_uniform_radius
 export engine2d_draw_ir_uniform_corners
 export engine2d_draw_ir_render_typed_border_ring
@@ -3037,6 +3037,37 @@ pub fn engine2d_stroked_rrect_path(l: f64, t: f64, rr: f64, b: f64, rc: f64, hw:
             j = j + 1
         side = side + 1
     (verbs, xs, ys)
+
+# Coverage (0..255) of the four `corner` x `corner` corner blocks (top-left,
+# top-right, bottom-right, bottom-left, each row-major) of a `width` x
+# `height` box stroked as `engine2d_stroked_rrect_path` strokes it: centre
+# line inset hw, radius rc, half width hw. The corners are walked on a
+# 2 corner x 2 corner box holding the same four corners, with the blitter and
+# walker choices Skia makes for the real box (mask vs RLE from its bounds,
+# cross-skip from its point count and height). Untiled: a block that
+# straddles a raster tile edge is not chopped.
+# @allow(primitive_api): device-px geometry and a coverage grid
+pub fn engine2d_stroked_rrect_corner_blocks(width: i32, height: i32, hw: f64, rc: f64, corner: i32) -> [i64]:
+    val p = 2 * corner
+    val pf = p as f64
+    val path = engine2d_stroked_rrect_path(hw, hw, pf - hw, pf - hw, rc, hw)
+    val whole_mask = width <= 32 and ((width + 3) / 4 * 4) * height <= 1024
+    val cov = sfnt_aaa_fill_path_part_coverage(path.0, path.1, path.2, p as i64, p as i64, whole_mask, (path.1.len() as i64) > (height as i64) * 2)
+    var out: [i64] = []
+    var block = 0
+    # cpu-lane-loop-ok: the four corner blocks of one small grid
+    while block < 4:
+        val x0 = if block == 1 or block == 2: corner else: 0
+        val y0 = if block >= 2: corner else: 0
+        var y = 0
+        while y < corner:
+            var x = 0
+            while x < corner:
+                out.push(cov[(y0 + y) * p + x0 + x])
+                x = x + 1
+            y = y + 1
+        block = block + 1
+    out
 
 
 # --- SkEdgeClipper (lines and quads) --------------------------------------
