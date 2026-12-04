@@ -36,6 +36,8 @@ use os.compositor.vulkan_present_damage_gate.{
     hosted_vulkan_present_revision_valid,
     hosted_vulkan_present_identity_valid
 }
+use os.sosix.host.service_contract.{SosixHostConfigurationSnapshot}
+use os.sosix.host.configuration_adapter.{sosix_host_configuration_from_environment}
 
 extern fn rt_env_get(key: text) -> text?
 
@@ -121,6 +123,14 @@ fn _engine2d_compositor_transfer_profile() -> text:
     (rt_env_get("SIMPLE_BULK_UPLOAD") ?? "") + "\0" +
     (rt_env_get("SIMPLE_SPL_GPU_TRANSFER_PATH") ?? "") + "\0" +
     (rt_env_get("SIMPLE_ONE_CALL_READBACK") ?? "")
+
+fn engine2d_compositor_transfer_profile_from_configuration(
+    configuration: SosixHostConfigurationSnapshot
+) -> text:
+    configuration.engine2d_one_call_upload + "\0" +
+    configuration.engine2d_bulk_upload + "\0" +
+    configuration.engine2d_transfer_path + "\0" +
+    configuration.engine2d_one_call_readback
 
 fn _engine2d_compositor_clear_override(owner_id: i32):
     if owner_id > 0 and _engine2d_compositor_override_id != owner_id:
@@ -229,6 +239,12 @@ fn host_gui_content_backend_request_for(raw_request: text, selected_backend: tex
 fn host_wm_render_backend_key() -> text:
     host_wm_render_backend_key_for(0, 0)
 
+fn host_wm_render_backend_key_from_configuration(
+    configuration: SosixHostConfigurationSnapshot
+) -> text:
+    val raw = configuration.gpu_backend.trim()
+    engine2d_backend_request_lane(raw, ENGINE2D_AUTO_WORKLOAD_GUI, 0, 0)
+
 class Engine2dCompositorBackend:
     id: i32
     # ponytail: retained for read-only evidence callers; make private when
@@ -303,6 +319,7 @@ class Engine2dCompositorBackend:
     vulkan_present_bound_adapter_identity: i64 = 0
     last_retained_replay_reason: text = "immediate-mode-no-replay-receipt"
     last_retained_replay_plan_mode: i64 = DAMAGE_PLAN_FULL
+    host_transfer_profile: text = ""
 
     static fn create(engine: Engine2D) -> Engine2dCompositorBackend:
         val id = _engine2d_compositor_next_id
@@ -342,8 +359,19 @@ class Engine2dCompositorBackend:
         val engine = Engine2D.create_with_backend_fast(width, height, backend_name)
         Engine2dCompositorBackend.create(engine)
 
+    static fn create_from_host_configuration(
+        width: i32, height: i32, configuration: SosixHostConfigurationSnapshot
+    ) -> Engine2dCompositorBackend:
+        val backend_name = engine2d_backend_request_lane(
+            configuration.gpu_backend.trim(), ENGINE2D_AUTO_WORKLOAD_GUI, width, height)
+        var backend = Engine2dCompositorBackend.create_named(width, height, backend_name)
+        backend.host_transfer_profile =
+            engine2d_compositor_transfer_profile_from_configuration(configuration)
+        backend
+
     static fn create_from_env(width: i32, height: i32) -> Engine2dCompositorBackend:
-        Engine2dCompositorBackend.create_named(width, height, host_wm_render_backend_key_for(width, height))
+        val configuration = sosix_host_configuration_from_environment()
+        Engine2dCompositorBackend.create_from_host_configuration(width, height, configuration)
 
     static fn create_vulkan_window_present(width: i32, height: i32, vsync: bool = true) -> Result<Engine2dCompositorBackend, text>:
         """Create the persistent same-device DrawIR + visible-window owner."""

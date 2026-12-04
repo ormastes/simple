@@ -579,7 +579,8 @@ measurement executed in this zero-build lane).
 - ~~A callee that binds its parameter (`var x = m`) keeps its entry copy, the
   `x` copy, and the caller's literal~~: all three fixed in the seed, see "Entry
   copy dead after a copying binding" and "Bound local freed, literal lent to a
-  bound-then-dead parameter" below. Pure-Simple twin: not ported.
+  bound-then-dead parameter" below. Pure-Simple twin: ported at MIR level only
+  (see "Pure-Simple twin of #14205 / #14228" below).
 
 ## Lane N: nested inner free (2026-12-03) -- NOT implemented, design + tests only
 
@@ -1356,7 +1357,7 @@ Two existing expectations moved, both as in the seed: `returned_struct_free_spec
 Not mirrored: the seed's JIT sandbox switch (`lower_to_mir_sandbox`
 `struct_releases = false`); the twin is opt-in and default off, so there is
 nothing to switch off. The callee-side `var x = m` entry copy (control row)
-is freed by the seed since 2026-12-04 and stays open in the twin.
+is freed by the seed since 2026-12-04; ported later, see "Pure-Simple twin of #14205 / #14228".
 
 ## Entry copy dead after a copying binding (2026-12-04, seed)
 
@@ -1461,4 +1462,49 @@ Tests: simple-compiler `mir::` 955 passed; the 10 `rt_free`-counting
 integration test files (132 tests) and driver `jit_error_paths_parity` (79)
 pass.
 
-Not done: the pure-Simple twin (MIR level) still has the #14205 behaviour.
+Pure-Simple twin: ported at MIR level only, see "Pure-Simple twin of #14205 / #14228" below.
+
+## Pure-Simple twin of #14205 / #14228 (2026-12-05, MIR level only)
+
+Twin of the seed's three bind items (entry copy dead after `val x = m`, the bound
+local `x` freed, the caller's literal lent to a bound-then-dead parameter), in
+`src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl` (+ one line in
+`mir_lowering_stmts.spl`, fields in `mir_lowering_types.spl`, per-function
+save/restore in `function_lowering.spl`, transient-owner roots). Opt-in and default
+off exactly as before (`free_param_struct_copies` / `free_returned_structs`). MIR
+`rt_free` counts only: no native-build, live-block or RSS measurement was run for the
+twin, and no board/QEMU run.
+
+- **Entry copy (#14205).** `rsf_bind_lets_v1` lists the `Let`s whose initializer is
+  exactly the bare parameter (declared type, when present, the parameter's own
+  value-struct type). `rsf_param_copy_exit_plan_v1` admits `bare == lends + binds`,
+  only in a plain frame (no suspension / async / transient scope) and with no closure
+  in the body (the seed's "a lambda keeps everything" trap; the twin has no HIR
+  `defer`, as noted for #13963). Each bind is planned into
+  `param_copy_lend_planned` and `param_copy_bind_lets`.
+- **Confirmation (fail closed).** The seed confirms `vreg != pre_copy_vreg` and a last
+  `AggregateCopy`. The twin copies field by field, so `maybe_copy_struct_value` records
+  the local it materialised (`last_struct_value_copy_local`) and
+  `confirm_param_bind_let_v1` accepts the Let only when the bound local is exactly
+  that copy of the parameter's own local. An unconfirmed or never-lowered bind keeps
+  the entry copy (`param_copy_lend_bad` / count short).
+- **Bound local (#14228 A).** `scan_literal_struct_let_v1` also admits `val x = m` of a
+  by-value non-`mut` parameter (not `self`/`me`) of the local's own value-struct type,
+  into `literal_struct_release_syms` + `literal_bind_params`, under the literal-local
+  rules (one `Let`, every mention after it in its own list, bare mentions only lends,
+  no closure in the frame). Inner blocks go with it (`rsf_entry_copy_inner_tree_v1`)
+  only when every other mention is a scalar field chain, else outer only.
+  Registration requires the Let to have copied (`bind_copied`).
+- **Bound-then-dead lend (#14228 B).** `rsf_param_mentions_private_v1` exempts the
+  copying bind, so the parameter joins `entry_copy_params` / `literal_lend_params` and a
+  caller's literal local (or a fresh call-argument temporary) is freed after the call.
+
+Spec: `test/01_unit/compiler/50.mir/struct_bind_local_release_spec.spl` (12 cases, the
+seed's 9 `struct_bind_local_release.rs` tests plus the `BIND_SOURCE` shapes; red first:
+12 total, 5 passed, 7 failed on the base; green: 12 passed). Moved counts in existing
+specs are listed in the PR (same intended moves as the seed: `escapes_by_binding`,
+`aliased`).
+
+Not mirrored: the seed's `has_defer` gate (no HIR `defer` node here), and the
+`block_array_release` interaction (no analogue). The `me` receiver is never a bind
+source.
