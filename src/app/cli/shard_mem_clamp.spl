@@ -733,6 +733,45 @@ pub fn shard_pool_spawn_admit_v1(headroom_kib: i64, reserve_kib: i64,
         return false
     shard_pool_tree_admit_v1(tree_worker_budget_kib, est_kib, live_private_kib, live_count)
 
+# Live per-worker estimate (KiB) during a `run_ledger_shards` loop.
+# Before any worker completes (and with no prior persisted peak), keeps the
+# conservative `static_kib * 2` warmup guard so unmeasured cold waves do not
+# over-admit. Once at least one worker completes cleanly in this run
+# (`completed_peak_kib > 0`), its measured full-lifecycle peak (plus the 25%
+# margin in `shard_commit_unmeasured_estimate_kib_v1`) replaces the blind 2x
+# fallback so subsequent workers unlock full multi-core parallelism instead of
+# staying trapped at 1 core for the entire run.
+# reason: live KiB worker estimate combining recorded, completed, and live peaks
+@allow(primitive_api)
+pub fn shard_pool_live_estimate_kib_v1(static_kib: i64, recorded_peak_kib: i64,
+        completed_peak_kib: i64, observed_peak_kib: i64,
+        override_kib: i64, est_cap_kib: i64) -> i64:
+    val effective_recorded = if completed_peak_kib > recorded_peak_kib:
+        completed_peak_kib
+    else:
+        recorded_peak_kib
+    val base = shard_commit_unmeasured_estimate_kib_v1(static_kib, effective_recorded, override_kib)
+    shard_worker_estimate_clamped_kib_v1(shard_commit_estimate_kib_v1(base, observed_peak_kib), est_cap_kib)
+
+# Actual concurrent peer-shard count that admission can currently hold for
+# `SIMPLE_NATIVE_FILE_WORKERS` inside a spawned MIR worker. Prevents a worker
+# from dividing `--threads` across ghost peer shards that live admission
+# refused to launch.
+# reason: pure peer-shard count simulation over KiB memory admission bounds
+@allow(primitive_api)
+pub fn shard_pool_admitted_peer_count_v1(configured_peers: i64, dynamic_window: i64,
+        headroom_kib: i64, reserve_kib: i64, tree_worker_budget_kib: i64,
+        est_kib: i64) -> i64:
+    var limit = if configured_peers > 0: configured_peers else: 1
+    if dynamic_window > 0 and dynamic_window < limit:
+        limit = dynamic_window
+    var live: [i64] = []
+    while live.len() < limit and
+            shard_pool_spawn_admit_v1(headroom_kib, reserve_kib,
+                tree_worker_budget_kib, est_kib, live, live.len()):
+        live = live.push(0)
+    if live.len() < 1: 1 else: live.len()
+
 # Pure model of wave-0 initial pool admission (`run_ledger_shards`): counts how
 # many workers wave 0 admits at startup given window, headroom, tree worker
 # budget, static estimate, recorded peak, and override.

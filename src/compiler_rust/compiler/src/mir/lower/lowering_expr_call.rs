@@ -1193,7 +1193,16 @@ impl<'a> MirLowerer<'a> {
                 self.mark_extern_scalar_out_slots(args, &arg_regs)?;
             } else {
                 // Before boxing: a struct argument is a heap word either way.
-                self.copy_struct_args_for_erased_params(name, args, &mut arg_regs)?;
+                // A plain call routed to a struct instantiation of a generic fn
+                // is copied once, by that body's entry copy (not here too).
+                let copy_callee = if self.private_dup_overloads.contains_key(name.as_str())
+                    || !self.hir_functions_by_name.get(name.as_str()).is_some_and(|f| !f.generic_params.is_empty())
+                {
+                    name.to_string()
+                } else {
+                    self.specialize_named_call(name, args, Some(expr_ty), &[])
+                };
+                self.copy_struct_args_for_erased_params(&copy_callee, args, &mut arg_regs)?;
                 self.box_args_for_any_params(callee, args, &mut arg_regs)?;
             }
 

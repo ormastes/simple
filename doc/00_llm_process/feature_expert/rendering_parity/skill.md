@@ -302,13 +302,28 @@ separators or `..` and equal comparisons are rejected without publishing.
   `examples/06_io/ui/web_render_page_ppm.spl` driver draws form-control
   labels GRAY at 1x when the page has no plain text node (Chrome LCD); the
   spec render API draws LCD on the same page; probe with a plain text node;
-  (b) `<button>` at any left incl. integer: 1x one border column at the
-  right edge (x 149, 46 px per button); 4x 45 px of border AA (144 vs 168,
-  max_delta 24), not a width error; (c) `right:100.25px` select at 4x is 1
+  (b) `<button>` at any left: FIXED, see the next entry; (c) `right:100.25px` select at 4x is 1
   CSS px off (4450 px, base too); (d) select label clip at k > 1 is CSS
   floor, not Chrome's device edge: 99.13 `jAlpha` hook keeps 8 px at 4x.
   Not probed: `position:fixed` controls, and flex / grid / float controls
   placed by the other `box_x_snap` callers.
+- `<button>` (2026-12-05, button_abs_width_and_frame_chrome159_spec, red 1/3
+  -> 3/3) was about 46 px off Chrome at every left. Two causes. (1) 1x width:
+  an abs auto-width button is sized to max-content + the label correction
+  (`form_control_button_label_correction_px` ceils the real-size label:
+  `Alpha` 34.09 -> 35), so 51 px for Chrome's 50.09375, and
+  `absolute_width_frac_milli` returned UNSET because its whole-px sum left
+  the correction out. Counting it there gives frac -906, so the k = 1 snap
+  paints round(left + 50.09375) - left = 50. In-flow buttons were already
+  right (`inline_button_k1_snap_px`). (2) k > 1 corners: Chrome's push
+  button is NativeThemeBase::PaintButton, a fill and an SkStroke of the
+  rrect inset k/2, radius 2k, width k, filled by AAA. That walk is within 1
+  level of Chrome at k = 2, 3 and 4; the 8 x 8 supersampled ring with the
+  8.5 radius fit was 18-24 levels off on every corner.
+  `engine2d_stroked_rrect_corner_blocks` walks the four corners on a
+  6k x 6k proxy box with the real box's blitter flags. Disabled buttons and
+  text fields keep the old path (unmeasured / aliased). Not modelled: a
+  corner straddling a raster tile edge.
 - Uniform rounded border at k > 1 is ONE stroked rrect: Blink
   `GraphicsContext::FillDRRect` strokes a "simple" DRRect (same width on all
   sides, isotropic corners, inner radius = outer - width; here width >= 2

@@ -100,7 +100,8 @@ use app.cli.shard_mem_clamp.{shard_threads_mem_cap, shard_worker_budget_kb,
     shard_worker_estimate_kib_v1, shard_pool_clamp_workers,
     shard_worker_estimate_clamped_kib_v1, native_mir_shard_fallback_action_v1,
     shard_pool_live_tree_worker_budget_kib_v1, shard_pool_spawn_admit_v1,
-    shard_pool_estimate_budget_cap_kib_v1, shard_pool_live_window_target_v1}
+    shard_pool_estimate_budget_cap_kib_v1, shard_pool_live_window_target_v1,
+    shard_pool_live_estimate_kib_v1, shard_pool_admitted_peer_count_v1}
 use std.nogc_sync_mut.sffi.process_memory.{host_commit_avail_kib, host_physmem_total_kib, proc_status_kib}
 use app.io.sysinfo_ops.{process_peak_rss_kb, cpu_count}
 use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_idle_cpu_v1, host_capacity_text_v1,
@@ -1517,6 +1518,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
     val override_kib = shard_mem_available_kb_from_field(env_get(budget_knob) ?? "")
     val recorded_peak = if producer == "": 0 else: native_build_peak_record_read_v1(peak_record)
     var observed_peak_kib: i64 = 0
+    var completed_peak_kib: i64 = recorded_peak
     var persisted_peak_kib: i64 = recorded_peak
     # Commit is measured from the registered host headroom probe only (works
     # in the seed interpreter and native code alike): the pool's commit use
@@ -1621,7 +1623,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
             val effective_headroom = if live_avail_kib > 0: live_avail_kib else: pool_base_headroom
             val host_worker_budget = if effective_headroom < 0: -1 elif effective_headroom > commit_reserve_kib: effective_headroom - commit_reserve_kib else: 0
             val est_cap_kib = shard_pool_estimate_budget_cap_kib_v1(host_worker_budget, tree_worker_budget_kib)
-            val est_kib = shard_worker_estimate_clamped_kib_v1(shard_commit_estimate_kib_v1(shard_commit_unmeasured_estimate_kib_v1(static_kib, recorded_peak, override_kib), observed_peak_kib), est_cap_kib)
+            val est_kib = shard_pool_live_estimate_kib_v1(static_kib, recorded_peak, completed_peak_kib, observed_peak_kib, override_kib, est_cap_kib)
             val dynamic_window = shard_pool_live_window_target_v1(window_size, live_max_threads,
                 live_eff_cpus, live_idle_cpu, pids.len(), live_avail_kib,
                 live_cg_spare_kib, commit_reserve_kib, est_kib)
@@ -1629,6 +1631,10 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 live_cg_spare_kib + commit_reserve_kib
             else:
                 now_headroom
+            if label == "mir-shard":
+                val actual_peers = shard_pool_admitted_peer_count_v1(window_size, dynamic_window,
+                    admit_headroom, commit_reserve_kib, tree_worker_budget_kib, est_kib)
+                env_set("SIMPLE_NATIVE_FILE_WORKERS", "{actual_peers}")
             # Admission (pure arithmetic) before the BLOCKED probe: the probe
             # formats a path, and with a free slot that admission keeps
             # refusing it would run, and leave that string behind, every
@@ -1867,6 +1873,8 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                         next_pending = pending.len()
                 else:
                     done = done + 1
+                    if observed_peak_kib > completed_peak_kib:
+                        completed_peak_kib = observed_peak_kib
                     if label == "file-worker" and failed_workers == 0 and
                             hir_shard_recovery_worker_tail_drained_v1(queue_dir, pids.len(),
                                 pending.len() - next_pending, progress):

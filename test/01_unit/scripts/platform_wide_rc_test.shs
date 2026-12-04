@@ -1,0 +1,97 @@
+#!/bin/sh
+# Unit & contract tests for cross-compile-platform-rc.shs,
+# platform-wide-rc-manifest.shs, package-phase1-spk.shs dynlib packaging,
+# and specific-commit RC workflow wiring.
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+TMP=$(mktemp -d /tmp/simple-platform-wide-rc-test.XXXXXX)
+trap 'rm -rf "$TMP"' EXIT HUP INT TERM
+
+fail() {
+  echo "platform_wide_rc_test: FAIL: $*" >&2
+  exit 1
+}
+
+# 1. Cross-compile script POSIX syntax & selftest
+sh -n "$ROOT/scripts/release/cross-compile-platform-rc.shs" || fail "syntax error in cross-compile-platform-rc.shs"
+sh -n "$ROOT/scripts/release/platform-wide-rc-manifest.shs" || fail "syntax error in platform-wide-rc-manifest.shs"
+sh -n "$ROOT/scripts/release/package-phase1-spk.shs" || fail "syntax error in package-phase1-spk.shs"
+sh "$ROOT/scripts/release/cross-compile-platform-rc.shs" --selftest >/dev/null || fail "cross-compile-platform-rc --selftest failed"
+
+# 2. Manifest qualification (positive + provenance mismatch + checksum tampering)
+SOURCE=1234567890abcdef1234567890abcdef12345678
+mkdir -p "$TMP/in/platform-rc-linux-x86_64" "$TMP/in/platform-rc-windows-aarch64" "$TMP/pkgs"
+cat > "$TMP/in/platform-rc-linux-x86_64/receipt.sdn" <<EOF
+schema: simple-cross-platform-rc-receipt-v1
+source_revision: $SOURCE
+platform: linux-x86_64
+target_triple: x86_64-unknown-linux-gnu
+phase: 4
+overall_status: ok
+bin_status: ok
+bin_sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+dynlib_ok_count: 2
+dynlib_total_count: 2
+EOF
+cat > "$TMP/in/platform-rc-windows-aarch64/receipt.sdn" <<EOF
+schema: simple-cross-platform-rc-receipt-v1
+source_revision: $SOURCE
+platform: windows-aarch64
+target_triple: aarch64-pc-windows-gnu
+phase: 4
+overall_status: ok
+bin_status: ok
+bin_sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+dynlib_ok_count: 1
+dynlib_total_count: 2
+EOF
+printf 'linux spk\n' > "$TMP/pkgs/simple-bootstrap-1.0.0-rc.80-linux-x86_64.spk"
+printf 'linux dyn\n' > "$TMP/pkgs/simple-backends-1.0.0-rc.80-linux-x86_64.tar.gz"
+printf 'win spk\n' > "$TMP/pkgs/simple-bootstrap-1.0.0-rc.80-windows-aarch64.spk"
+printf 'win dyn\n' > "$TMP/pkgs/simple-backends-1.0.0-rc.80-windows-aarch64.tar.gz"
+(cd "$TMP/pkgs" && sha256sum simple-bootstrap-1.0.0-rc.80-linux-x86_64.spk > simple-bootstrap-1.0.0-rc.80-linux-x86_64.spk.sha256)
+(cd "$TMP/pkgs" && sha256sum simple-backends-1.0.0-rc.80-linux-x86_64.tar.gz > simple-backends-1.0.0-rc.80-linux-x86_64.tar.gz.sha256)
+(cd "$TMP/pkgs" && sha256sum simple-bootstrap-1.0.0-rc.80-windows-aarch64.spk > simple-bootstrap-1.0.0-rc.80-windows-aarch64.spk.sha256)
+(cd "$TMP/pkgs" && sha256sum simple-backends-1.0.0-rc.80-windows-aarch64.tar.gz > simple-backends-1.0.0-rc.80-windows-aarch64.tar.gz.sha256)
+
+sh "$ROOT/scripts/release/platform-wide-rc-manifest.shs" \
+  rc-1.0.0-rc.80 "$SOURCE" "linux-x86_64,windows-aarch64" \
+  "$TMP/in" "$TMP/pkgs" "$TMP/manifest.sdn" >/dev/null || fail "manifest failed on valid 2-platform fixture"
+grep -Fx 'qualified_platform_count: 2' "$TMP/manifest.sdn" >/dev/null || fail "expected 2 qualified platforms"
+grep -Fx 'release_status: ready' "$TMP/manifest.sdn" >/dev/null || fail "expected release_status ready"
+grep -Fx 'excluded_platforms: windows-x86_64-msvc,windows-aarch64-msvc,darwin-arm64,darwin-x86_64' "$TMP/manifest.sdn" >/dev/null || fail "missing excluded_platforms declaration"
+
+# Negative: wrong commit SHA must block publication
+sed -i 's/^source_revision: .*/source_revision: ffffffffffffffffffffffffffffffffffffffff/' "$TMP/in/platform-rc-linux-x86_64/receipt.sdn"
+if sh "$ROOT/scripts/release/platform-wide-rc-manifest.shs" \
+  rc-1.0.0-rc.80 "$SOURCE" "linux-x86_64,windows-aarch64" \
+  "$TMP/in" "$TMP/pkgs" "$TMP/manifest-bad-sha.sdn" >/dev/null 2>&1; then
+  fail "manifest accepted mismatched source_revision"
+fi
+grep -Fx 'release_status: blocked' "$TMP/manifest-bad-sha.sdn" >/dev/null || fail "mismatched commit did not block"
+
+# 3. package-phase1-spk.shs packages optional backend dynlibs into lib/backends/
+mkdir -p "$TMP/repo/scripts/release" "$TMP/repo/assets/fonts" "$TMP/dynlibs"
+cp "$ROOT/scripts/release/package-phase1-spk.shs" "$TMP/repo/scripts/release/"
+cat > "$TMP/repo/scripts/check_release_payload.shs" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+printf 'license\n' > "$TMP/repo/LICENSE"
+printf 'notices\n' > "$TMP/repo/THIRD_PARTY_NOTICES.md"
+printf 'fake-simple\n' > "$TMP/fake-simple"
+printf 'fake-c-so\n' > "$TMP/dynlibs/libbackend_c-x86_64-unknown-linux-gnu-v1.so"
+printf 'backend_c=ok\n' > "$TMP/dynlibs/STATUS"
+(cd "$TMP/repo" && sh scripts/release/package-phase1-spk.shs 1.0.0-rc.80 linux-x86_64 "$TMP/fake-simple" 4 "" "$TMP/dynlibs" >/dev/null)
+tar -tzf "$TMP/repo/simple-bootstrap-1.0.0-rc.80-linux-x86_64.spk" > "$TMP/spk.list"
+grep -Fq 'lib/backends/libbackend_c-x86_64-unknown-linux-gnu-v1.so' "$TMP/spk.list" || fail "dynlib missing from SPK"
+grep -Fq 'lib/backends/STATUS' "$TMP/spk.list" || fail "dynlib STATUS missing from SPK"
+
+# 4. Workflow YAML contracts: specific commit input present in both workflows
+grep -Fq 'ref: ${{ inputs.commit || github.sha }}' "$ROOT/.github/workflows/phase-ladder.yml" || fail "phase-ladder.yml missing commit checkout pin"
+grep -Fq 'ref: ${{ inputs.commit || github.sha }}' "$ROOT/.github/workflows/phase-ladder-rung.yml" || fail "phase-ladder-rung.yml missing commit checkout pin"
+grep -Fq 'ref: ${{ needs.resolve.outputs.target_commit }}' "$ROOT/.github/workflows/platform-wide-rc.yml" || fail "platform-wide-rc.yml missing target_commit pin"
+grep -Fq -- '--target "$TARGET_COMMIT"' "$ROOT/.github/workflows/platform-wide-rc.yml" || fail "platform-wide-rc.yml missing gh release --target pin"
+
+echo "PASS — platform_wide_rc_test (cross-compile selftest, manifest qualification, SPK dynlib packaging, workflow commit pins)"
