@@ -1,0 +1,206 @@
+#!/bin/sh
+# Qualify and bind a platform-wide cross-compile RC manifest to one exact
+# source commit, numbered RC tag, packaged SPK (simple bin + backend dynlibs),
+# and standalone backend dynlib archives.
+#
+# Usage:
+#   sh scripts/release/platform-wide-rc-manifest.shs \
+#     <rc-tag> <source-revision> <selected-platforms|all> \
+#     <inputs-dir> <packages-dir> <manifest.sdn>
+set -eu
+
+[ "$#" -eq 6 ] || {
+  echo "usage: $0 <rc-tag> <source-revision> <selected-platforms|all> <inputs-dir> <packages-dir> <manifest.sdn>" >&2
+  exit 2
+}
+
+tag=$1
+source_revision=$2
+selected=$3
+inputs_dir=$4
+packages_dir=$5
+manifest=$6
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+# shellcheck source=../lib/host.shs
+. "$SCRIPT_DIR/../lib/host.shs"
+
+verify_sha256_file() {
+  _vs_file=$1
+  _vs_sha_file=$2
+  [ -f "$_vs_file" ] && [ -s "$_vs_file" ] && [ -f "$_vs_sha_file" ] || return 1
+  _vs_expected=$(awk 'NR == 1 { print $1 }' "$_vs_sha_file")
+  _vs_recorded=$(awk 'NR == 1 { print $2 }' "$_vs_sha_file" | sed 's/^\*//')
+  printf '%s\n' "$_vs_expected" | grep -Eq '^[0-9a-f]{64}$' || return 1
+  if [ -n "$_vs_recorded" ] && [ "$_vs_recorded" != "$(basename -- "$_vs_file")" ]; then
+    return 1
+  fi
+  _vs_actual=$(host_sha256_file "$_vs_file" 2>/dev/null || true)
+  [ "$_vs_actual" = "$_vs_expected" ]
+}
+
+all_platforms="linux-x86_64 linux-aarch64 linux-riscv64 windows-x86_64 windows-aarch64 freebsd-x86_64 freebsd-aarch64 freebsd-riscv64"
+
+printf '%s\n' "$tag" | grep -Eq '^rc-[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*$' || {
+  echo "platform-wide-rc-manifest: tag must be a lowercase numbered RC: $tag" >&2
+  exit 2
+}
+version=$(printf '%s\n' "$tag" | sed 's/^rc-//')
+printf '%s\n' "$source_revision" | grep -Eq '^[0-9a-f]{40}$' || {
+  echo "platform-wide-rc-manifest: source revision must be a full 40-hex commit SHA: $source_revision" >&2
+  exit 2
+}
+
+has_platform() {
+  [ "$selected" = "all" ] && return 0
+  case ",$selected," in *",$1,"*) return 0 ;; *) return 1 ;; esac
+}
+
+line_value() {
+  sed -n "s/^$2: //p" "$1" | tail -1
+}
+
+manifest_dir=$(dirname -- "$manifest")
+mkdir -p "$manifest_dir"
+rows="$manifest.rows.$$"
+tmp="$manifest.tmp.$$"
+trap 'rm -f "$rows" "$tmp"' EXIT HUP INT TERM
+: > "$rows"
+
+qualified=0
+fatal=0
+
+for platform in $all_platforms; do
+  spk_name="simple-bootstrap-$version-$platform.spk"
+  spk_sha_name="$spk_name.sha256"
+  dyn_name="simple-backends-$version-$platform.tar.gz"
+  dyn_sha_name="$dyn_name.sha256"
+  spk="$packages_dir/$spk_name"
+  spk_sha="$packages_dir/$spk_sha_name"
+  dyn="$packages_dir/$dyn_name"
+  dyn_sha="$packages_dir/$dyn_sha_name"
+
+  if ! has_platform "$platform"; then
+    {
+      echo "  - platform: $platform"
+      echo "    selection: not_selected"
+      echo "    status: not_selected"
+      echo "    source_revision: $source_revision"
+      echo "    bin_sha256: none"
+      echo "    dynlib_ok_count: 0"
+      echo "    dynlib_total_count: 0"
+      echo "    spk: none"
+      echo "    spk_sha256: none"
+      echo "    backends_archive: none"
+      echo "    backends_archive_sha256: none"
+    } >> "$rows"
+    continue
+  fi
+
+  receipt="$inputs_dir/platform-rc-$platform/receipt.sdn"
+  if [ ! -f "$receipt" ]; then
+    receipt="$inputs_dir/$platform/receipt.sdn"
+  fi
+  if [ ! -f "$receipt" ] || [ -L "$receipt" ]; then
+    {
+      echo "  - platform: $platform"
+      echo "    selection: selected"
+      echo "    status: missing"
+      echo "    source_revision: $source_revision"
+      echo "    bin_sha256: none"
+      echo "    dynlib_ok_count: 0"
+      echo "    dynlib_total_count: 0"
+      echo "    spk: none"
+      echo "    spk_sha256: none"
+      echo "    backends_archive: none"
+      echo "    backends_archive_sha256: none"
+    } >> "$rows"
+    continue
+  fi
+
+  r_schema=$(line_value "$receipt" schema)
+  r_sha=$(line_value "$receipt" source_revision)
+  r_plat=$(line_value "$receipt" platform)
+  r_overall=$(line_value "$receipt" overall_status)
+  r_bin_status=$(line_value "$receipt" bin_status)
+  r_bin_sha=$(line_value "$receipt" bin_sha256)
+  r_dyn_ok=$(line_value "$receipt" dynlib_ok_count)
+  r_dyn_total=$(line_value "$receipt" dynlib_total_count)
+
+  status="failed"
+  out_spk="none"
+  out_spk_sha="none"
+  out_dyn="none"
+  out_dyn_sha="none"
+
+  if [ "$r_schema" != "simple-cross-platform-rc-receipt-v1" ] ||
+     [ "$r_sha" != "$source_revision" ] ||
+     [ "$r_plat" != "$platform" ]; then
+    status="failed_provenance"
+    fatal=1
+  elif [ "$r_bin_status" = "ok" ] && [ -f "$spk" ] && [ -s "$spk" ] && [ -f "$spk_sha" ]; then
+    s_hash=$(awk 'NR == 1 { print $1 }' "$spk_sha")
+    if verify_sha256_file "$spk" "$spk_sha"; then
+      out_spk="$spk_name"
+      out_spk_sha="$s_hash"
+      if [ -f "$dyn" ] && [ -s "$dyn" ] && [ -f "$dyn_sha" ]; then
+        d_hash=$(awk 'NR == 1 { print $1 }' "$dyn_sha")
+        if verify_sha256_file "$dyn" "$dyn_sha"; then
+          out_dyn="$dyn_name"
+          out_dyn_sha="$d_hash"
+        else
+          status="failed_integrity"
+          fatal=1
+        fi
+      fi
+      if [ "$status" != "failed_integrity" ]; then
+        status="qualified"
+        qualified=$((qualified + 1))
+      fi
+    else
+      status="failed_integrity"
+      fatal=1
+    fi
+  elif [ "$r_overall" = "ok" ] || [ "$r_overall" = "partial" ]; then
+    status="failed_integrity"
+    fatal=1
+  fi
+
+  {
+    echo "  - platform: $platform"
+    echo "    selection: selected"
+    echo "    status: $status"
+    echo "    source_revision: $source_revision"
+    echo "    bin_sha256: ${r_bin_sha:-none}"
+    echo "    dynlib_ok_count: ${r_dyn_ok:-0}"
+    echo "    dynlib_total_count: ${r_dyn_total:-0}"
+    echo "    spk: $out_spk"
+    echo "    spk_sha256: $out_spk_sha"
+    echo "    backends_archive: $out_dyn"
+    echo "    backends_archive_sha256: $out_dyn_sha"
+  } >> "$rows"
+done
+
+release_status="ready"
+if [ "$qualified" -lt 1 ] || [ "$fatal" -ne 0 ]; then
+  release_status="blocked"
+fi
+
+{
+  echo "schema: simple-platform-wide-rc-manifest-v1"
+  echo "channel: rc"
+  echo "tag: $tag"
+  echo "version: $version"
+  echo "source_revision: $source_revision"
+  echo "excluded_platforms: windows-x86_64-msvc,windows-aarch64-msvc,darwin-arm64,darwin-x86_64"
+  echo "qualified_platform_count: $qualified"
+  echo "release_status: $release_status"
+  echo "platforms:"
+  cat "$rows"
+} > "$tmp"
+mv "$tmp" "$manifest"
+cat "$manifest"
+if [ "$release_status" != "ready" ]; then
+  echo "platform-wide-rc-manifest: blocked (qualified=$qualified, fatal=$fatal)" >&2
+  exit 1
+fi

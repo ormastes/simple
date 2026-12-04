@@ -72,7 +72,7 @@ use compiler.backend.linker.smf_enums.{Platform, Arch}
 use compiler.backend.linker.obj_taker.{ObjTaker, ObjTakeResult, objtaker_with_defaults, objtaker_take_object}
 use compiler.backend.linker.platform_defaults.{elf_emulation}
 use compiler.backend.linker._LinkerWrapper.link_command_record.{record_link_command, link_command_record_path}
-use compiler.backend.runtime_compiler.{find_c_compiler, c_driver_admit_v1, hosted_c_compiler_plan, hosted_cross_c_target_args, hosted_mingw_clang_target, windows_link_flavor_for_target}
+use compiler.backend.runtime_compiler.{find_c_compiler, find_c_compiler_for_target, c_driver_admit_v1, hosted_c_compiler_plan, hosted_cross_c_target_args, hosted_mingw_clang_target, windows_link_flavor_for_target}
 
 # Internal ELF engine (lane A7/B3): SIMPLE_LINKER=internal routes here instead
 # of an external linker. Same imports link_engine_external.spl uses for its
@@ -230,17 +230,23 @@ pub fn hosted_native_link_unsupported_arch_error(os: text, arch: text) -> text:
     "Native linking is unsupported on host architecture '" + arch + "' for OS '" + os + "'"
 
 pub fn native_linker_abi_for_target(target: text) -> text:
-    if target.ends_with("-pc-windows-gnu"): return "windows-gnu"
+    if target.ends_with("-pc-windows-gnu") or target.ends_with("-pc-windows-gnullvm") or target.ends_with("-w64-mingw32") or target.ends_with("-w64-windows-gnu"): return "windows-gnu"
     if target.ends_with("-pc-windows-msvc"): return "windows-msvc"
     if target.ends_with("-apple-darwin"): return "darwin"
-    if target.ends_with("-linux-gnu") or target.ends_with("-unknown-freebsd"): return "elf"
+    if target.ends_with("-linux-gnu") or target.ends_with("-linux-gnueabihf") or target.ends_with("-unknown-freebsd"): return "elf"
     ""
 
 pub fn native_effective_link_os(host: text, target: text, linker_abi: text) -> text:
-    if linker_abi == "windows-gnu" or target.ends_with("-pc-windows-gnu"):
+    if linker_abi == "windows-gnu" or target.ends_with("-pc-windows-gnu") or target.ends_with("-pc-windows-gnullvm") or target.ends_with("-w64-mingw32") or target.ends_with("-w64-windows-gnu"):
         return "windows-mingw"
     if linker_abi == "windows-msvc" or target.ends_with("-pc-windows-msvc"):
         return "windows-msvc"
+    if target.ends_with("-unknown-freebsd"):
+        return "freebsd"
+    if target.ends_with("-apple-darwin"):
+        return "darwin"
+    if target.ends_with("-linux-gnu") or target.ends_with("-linux-gnueabihf") or target.ends_with("-linux-musl"):
+        return "linux"
     host
 
 pub fn native_windows_link_os_for_flavor(os: text, flavor: text) -> text:
@@ -412,7 +418,8 @@ fn link_native_unix_with_engine(object_files: [text], output: text, config: Nati
     if trace:
         print "[LINKER] link_native_unix: os={os}, arch={arch}"
 
-    val target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+    val env_target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+    val target = if config.target_triple != "": config.target_triple else: env_target
 
     # SIMPLE_LINKER=internal: route to the matching internal ELF/Mach-O engine
     # instead of find_linker_path/cc. Checked before the cross-cc and
@@ -2817,7 +2824,8 @@ fn link_native_cc(object_files: [text], output: text, config: NativeLinkConfig) 
         print "[linker-wrapper] cc-native-runtime-provider-selection failed: {provider_error}"
         return Err(link_error_detail("cc-native-runtime-provider-selection", provider_error))
 
-    val target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+    val env_target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+    val target = if config.target_triple != "": config.target_triple else: env_target
     val os_name = host_os()
     val arch_name = host_arch()
     # Platform flags and libraries belong to the link TARGET, not to the host
@@ -2852,7 +2860,7 @@ fn link_native_cc(object_files: [text], output: text, config: NativeLinkConfig) 
         return Err("managed C-driver linking requires admitted clang with an absolute linker path")
     if cc == "":
         if hosted_cross:
-            cc = find_c_compiler()
+            cc = find_c_compiler_for_target(target)
             if cc == "":
                 return Err("required cross C compiler '" + compiler_plan.command + "' was not found")
         else:
@@ -2972,11 +2980,14 @@ fn link_native_cc(object_files: [text], output: text, config: NativeLinkConfig) 
         var args: [text] = []
         if link_os == "windows-mingw":
             args.push("--target=" + hosted_mingw_clang_target(target))
+        elif hosted_cross:
+            for target_arg in hosted_cross_c_target_args(target, os_name, arch_name):
+                args.push(target_arg)
         # An explicit SIMPLE_LINKER request wins over this arm's historical
         # default. With neither set, behaviour is byte-identical to before.
         if requested_fuse_ld != "":
             args.push(requested_fuse_ld)
-        elif not hosted_cross:
+        elif not hosted_cross or (link_os == "freebsd" and cc.lower().contains("clang")):
             args.push("-fuse-ld=lld")
         if not config.pie:
             args.push("-no-pie")
