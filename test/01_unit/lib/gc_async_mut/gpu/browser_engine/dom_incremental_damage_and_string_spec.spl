@@ -1,0 +1,382 @@
+# Purpose and audience: executable specification evidence for DOM Phase 3
+# incremental style invalidation, retained damage fast paths, stage execution
+# counters, and lossless UTF-8 / UTF-16 JsString <-> DOMString boundary.
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core_rule_index.spl 85%
+# @cover src/lib/common/ui/render_opt/retained_damage_plan.spl 85%
+# @cover src/lib/common/ui/render_opt/retained_frame_schedule.spl 85%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/script/dom_api.spl 85%
+# @tag: unit, browser_engine, render_opt, dom, js_string, utf16
+
+use std.spec.{describe, context, it, expect}
+use common.ui.render_opt.damage_tiles.DirtyTilePyramid
+use common.ui.render_opt.damage_plan.{DAMAGE_PLAN_LOCAL, DAMAGE_PLAN_NONE}
+use common.ui.render_opt.retained_damage_plan.{
+    RenderDamageClass, RenderBounds, render_bounds, render_bounds_union,
+    RetainedMutationInput, retained_damage_plan_for_mutation
+}
+use common.ui.render_opt.retained_frame_schedule.{
+    StageExecutionCounters, RETAINED_SCHEDULE_EXECUTE,
+    retained_frame_schedule_with_counters
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{
+    extract_css, parse_html, build_child_index, build_selector_context
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_rule_index.{
+    DomMutationKind, DomMutationDescriptor, build_rule_buckets,
+    analyze_rule_buckets_sensitivity, incremental_rule_candidates_for_mutation,
+    evaluate_incremental_style_invalidation, schedule_dom_mutation_frame
+}
+use std.common.js.types.js_string.{
+    JsStringShape, js_string_from_text, js_string_from_units,
+    js_string_length, js_string_unit_at, js_string_equals,
+    js_string_is_well_formed, js_string_to_text_lossy
+}
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.script.dom_api.{
+    DOMString, DomStringLengths, dom_string_from_js, dom_string_to_js,
+    dom_string_from_text, dom_string_from_units, dom_string_to_text_lossy,
+    dom_string_to_text, dom_string_is_well_formed, dom_string_equals,
+    dom_string_units, dom_string_unit_at, dom_string_byte_len,
+    dom_string_unit_len, dom_string_scalar_len, dom_string_lengths,
+    dom_string_concat, dom_string_split_at, dom_string_split,
+    dom_string_normalize, document_create_element,
+    document_create_text_node_dom, node_append_child,
+    node_set_text_content_dom, node_get_text_content_dom,
+    node_set_attribute_dom, node_get_attribute_dom,
+    node_split_text_dom, node_normalize_dom
+}
+
+fn _u(values: [i64]) -> [u16]:
+    var out: [u16] = []
+    for v in values:
+        out.push(v as u16)
+    out
+
+fn _find_node_by_id(nodes: [HNode], want_id: text) -> i32:
+    var i: i32 = 0
+    while i < (nodes.len() as i32):
+        if nodes[i].id_attr == want_id:
+            return i
+        i = i + 1
+    -1
+
+fn _large_unrelated_css(extra_rule: text) -> text:
+    var parts: [text] = []
+    var i = 0
+    while i < 20:
+        parts.push(".unused-{i} {{ color: red; }}")
+        i = i + 1
+    parts.push("#other-id {{ color: blue; }}")
+    parts.push("[data-other] {{ color: green; }}")
+    parts.push(".active {{ background-color: yellow; }}")
+    parts.push("#target-id {{ color: purple; }}")
+    parts.push("[data-state='on'] {{ color: teal; }}")
+    if extra_rule != "":
+        parts.push(extra_rule)
+    parts.join(" ")
+
+fn _pyramid() -> DirtyTilePyramid:
+    DirtyTilePyramid.create(1024, 768, [256, 64, 32], [256, 64, 32])
+
+describe "Incremental style invalidation and conservative fallback":
+
+    it "re-tests only affected class, id, and attribute rule buckets on targeted edits":
+        val css = _large_unrelated_css("")
+        val html = "<html><head><style>" + css + "</style></head><body><div id='target-id' class='active' data-state='on'>x</div></body></html>"
+        val nodes = parse_html(html)
+        val rules = extract_css(html)
+        val child_index = build_child_index(nodes)
+        val ctx = build_selector_context(nodes, child_index)
+        val buckets = build_rule_buckets(rules)
+        val target = _find_node_by_id(nodes, "target-id")
+        expect(target).to_be_greater_than(-1)
+
+        val sens = analyze_rule_buckets_sensitivity(buckets)
+        expect(sens.requires_conservative_fallback).to_equal(false)
+
+        var counters = StageExecutionCounters.create()
+        val bounds = render_bounds(10, 10, 80, 30)
+
+        # Class edit: only `.active` bucket (1 rule) is tested out of 25 total rules.
+        val cls_res = evaluate_incremental_style_invalidation(
+            nodes, ctx, target, buckets,
+            DomMutationDescriptor.class_edit("base", "base active", bounds, bounds, true),
+            counters
+        )
+        expect(cls_res.conservative_fallback).to_equal(false)
+        expect(cls_res.rules_tested).to_equal(1)
+        expect(cls_res.matched_rules.len()).to_equal(1)
+        expect(counters.style_rules_tested).to_equal(1)
+        expect(counters.conservative_fallbacks).to_equal(0)
+
+        # Attribute edit: only `[data-state]` bucket (1 rule) is tested.
+        val attr_res = evaluate_incremental_style_invalidation(
+            nodes, ctx, target, buckets,
+            DomMutationDescriptor.attr_edit("data-state", "off", "on", bounds, bounds, true),
+            counters
+        )
+        expect(attr_res.conservative_fallback).to_equal(false)
+        expect(attr_res.rules_tested).to_equal(1)
+        expect(attr_res.matched_rules.len()).to_equal(1)
+        expect(counters.style_rules_tested).to_equal(2)
+
+        # ID edit: only `#target-id` bucket (1 rule) is tested.
+        val id_res = evaluate_incremental_style_invalidation(
+            nodes, ctx, target, buckets,
+            DomMutationDescriptor.id_edit("missing-id", "target-id", bounds, bounds, true),
+            counters
+        )
+        expect(id_res.conservative_fallback).to_equal(false)
+        expect(id_res.rules_tested).to_equal(1)
+        expect(id_res.matched_rules.len()).to_equal(1)
+        expect(counters.style_rules_tested).to_equal(3)
+
+        # Unindexed attribute edit: 0 rules tested.
+        val noop_attr = evaluate_incremental_style_invalidation(
+            nodes, ctx, target, buckets,
+            DomMutationDescriptor.attr_edit("title", "a", "b", bounds, bounds, true),
+            counters
+        )
+        expect(noop_attr.rules_tested).to_equal(0)
+        expect(counters.style_rules_tested).to_equal(3)
+
+    it "triggers explicit conservative fallback when :has() is present":
+        val css = _large_unrelated_css("section:has(.active) {{ color: black; }}")
+        val html = "<html><head><style>" + css + "</style></head><body><section id='parent'><span id='child' class='active'>hi</span></section></body></html>"
+        val nodes = parse_html(html)
+        val rules = extract_css(html)
+        val child_index = build_child_index(nodes)
+        val ctx = build_selector_context(nodes, child_index)
+        val buckets = build_rule_buckets(rules)
+        val child_idx = _find_node_by_id(nodes, "child")
+        val sens = analyze_rule_buckets_sensitivity(buckets)
+        expect(sens.has_relational_has).to_equal(true)
+        expect(sens.requires_conservative_fallback).to_equal(true)
+        expect(sens.fallback_reason).to_equal("has-pseudo")
+
+        var counters = StageExecutionCounters.create()
+        val bounds = render_bounds(0, 0, 50, 20)
+        val res = evaluate_incremental_style_invalidation(
+            nodes, ctx, child_idx, buckets,
+            DomMutationDescriptor.class_edit("", "active", bounds, bounds),
+            counters
+        )
+        expect(res.conservative_fallback).to_equal(true)
+        expect(res.fallback_reason).to_equal("has-pseudo")
+        expect(counters.conservative_fallbacks).to_equal(1)
+        expect(counters.style_rules_tested).to_be_greater_than(1)
+
+    it "triggers explicit conservative fallback when :nth-child() is present":
+        val css = _large_unrelated_css("li:nth-child(2) {{ color: navy; }}")
+        val html = "<html><head><style>" + css + "</style></head><body><ul><li>1</li><li id='second'>2</li></ul></body></html>"
+        val nodes = parse_html(html)
+        val rules = extract_css(html)
+        val child_index = build_child_index(nodes)
+        val ctx = build_selector_context(nodes, child_index)
+        val buckets = build_rule_buckets(rules)
+        val target = _find_node_by_id(nodes, "second")
+        val sens = analyze_rule_buckets_sensitivity(buckets)
+        expect(sens.has_nth_child).to_equal(true)
+        expect(sens.requires_conservative_fallback).to_equal(true)
+        expect(sens.fallback_reason).to_equal("nth-child-pseudo")
+
+        var counters = StageExecutionCounters.create()
+        val bounds = render_bounds(0, 20, 100, 20)
+        val res = evaluate_incremental_style_invalidation(
+            nodes, ctx, target, buckets,
+            DomMutationDescriptor.class_edit("", "active", bounds, bounds),
+            counters
+        )
+        expect(res.conservative_fallback).to_equal(true)
+        expect(res.fallback_reason).to_equal("nth-child-pseudo")
+        expect(counters.conservative_fallbacks).to_equal(1)
+
+    it "triggers explicit conservative fallback when sibling combinators (+ or ~) are present":
+        val css = _large_unrelated_css("h1 + p {{ color: maroon; }}")
+        val html = "<html><head><style>" + css + "</style></head><body><h1 id='h'>t</h1><p id='p'>b</p></body></html>"
+        val nodes = parse_html(html)
+        val rules = extract_css(html)
+        val child_index = build_child_index(nodes)
+        val ctx = build_selector_context(nodes, child_index)
+        val buckets = build_rule_buckets(rules)
+        val target = _find_node_by_id(nodes, "h")
+        val sens = analyze_rule_buckets_sensitivity(buckets)
+        expect(sens.has_sibling_combinator).to_equal(true)
+        expect(sens.requires_conservative_fallback).to_equal(true)
+        expect(sens.fallback_reason).to_equal("sibling-combinator")
+
+        var counters = StageExecutionCounters.create()
+        val bounds = render_bounds(0, 0, 100, 30)
+        val res = evaluate_incremental_style_invalidation(
+            nodes, ctx, target, buckets,
+            DomMutationDescriptor.attr_edit("data-state", "off", "on", bounds, bounds),
+            counters
+        )
+        expect(res.conservative_fallback).to_equal(true)
+        expect(res.fallback_reason).to_equal("sibling-combinator")
+        expect(counters.conservative_fallbacks).to_equal(1)
+
+describe "Retained damage fast paths and stage execution counters":
+
+    it "classifies isolated opacity changes as CompositorOnly with zero layout or paint runs":
+        val html = "<html><body><div id='layer'>card</div></body></html>"
+        val nodes = parse_html(html)
+        val rules = extract_css(html)
+        val child_index = build_child_index(nodes)
+        val ctx = build_selector_context(nodes, child_index)
+        val buckets = build_rule_buckets(rules)
+        val target = _find_node_by_id(nodes, "layer")
+        val bounds = render_bounds(32, 32, 64, 64)
+        var counters = StageExecutionCounters.create()
+
+        val sched = schedule_dom_mutation_frame(
+            _pyramid(), nodes, ctx, target, buckets,
+            DomMutationDescriptor.opacity_edit(true, bounds, bounds, false),
+            1, 32, 80, 16666667, 1024, 1000, "test-profile", counters
+        )
+        expect(sched.status).to_equal(RETAINED_SCHEDULE_EXECUTE)
+        expect(sched.damage_class == RenderDamageClass.CompositorOnly).to_equal(true)
+        expect(sched.compositor_only).to_equal(true)
+        expect(sched.needs_layout).to_equal(false)
+        expect(sched.needs_paint).to_equal(false)
+        expect(counters.style_rules_tested).to_equal(0)
+        expect(counters.layout_runs).to_equal(0)
+        expect(counters.paint_runs).to_equal(0)
+        expect(counters.compositor_only_frames).to_equal(1)
+
+    it "classifies paint-only style edits as PaintOnly with zero layout runs":
+        val html = "<html><body><div id='box'>card</div></body></html>"
+        val nodes = parse_html(html)
+        val rules = extract_css(html)
+        val child_index = build_child_index(nodes)
+        val ctx = build_selector_context(nodes, child_index)
+        val buckets = build_rule_buckets(rules)
+        val target = _find_node_by_id(nodes, "box")
+        val bounds = render_bounds(64, 64, 64, 64)
+        var counters = StageExecutionCounters.create()
+
+        val sched = schedule_dom_mutation_frame(
+            _pyramid(), nodes, ctx, target, buckets,
+            DomMutationDescriptor.paint_style_edit(bounds),
+            1, 32, 80, 16666667, 1024, 1000, "test-profile", counters
+        )
+        expect(sched.status).to_equal(RETAINED_SCHEDULE_EXECUTE)
+        expect(sched.damage_class == RenderDamageClass.PaintOnly).to_equal(true)
+        expect(sched.needs_layout).to_equal(false)
+        expect(sched.needs_paint).to_equal(true)
+        expect(counters.style_rules_tested).to_equal(0)
+        expect(counters.layout_runs).to_equal(0)
+        expect(counters.paint_runs).to_equal(1)
+        expect(counters.compositor_only_frames).to_equal(0)
+
+    it "unions old and new bounds into damage when moving a translucent element":
+        val old_b = render_bounds(16, 16, 48, 48)
+        val new_b = render_bounds(200, 140, 48, 48)
+        val tiles = _pyramid()
+        val dmg = retained_damage_plan_for_mutation(
+            tiles,
+            RetainedMutationInput.opacity_only(true, old_b, new_b, true),
+            1, 32, 80
+        )
+        expect(dmg.damage_class == RenderDamageClass.CompositorOnly).to_equal(true)
+        expect(dmg.needs_layout).to_equal(false)
+        expect(dmg.source_rect_count).to_equal(2)
+        expect(dmg.union_bounds.x).to_equal(16)
+        expect(dmg.union_bounds.y).to_equal(16)
+        expect(dmg.union_bounds.width).to_equal(232)
+        expect(dmg.union_bounds.height).to_equal(172)
+        expect(dmg.plan.mode).to_equal(DAMAGE_PLAN_LOCAL)
+        # Both vacated (tile 0,0) and newly occupied (tile 3,2) rects are in damage.
+        expect(dmg.plan.rects).to_equal([0, 0, 64, 64, 192, 128, 64, 64])
+
+        var counters = StageExecutionCounters.create()
+        val sched = retained_frame_schedule_with_counters(
+            dmg, 16666667, 1024, 1000, "test-profile", counters
+        )
+        expect(sched.execute_now).to_equal(true)
+        expect(sched.union_bounds.width).to_equal(232)
+        expect(sched.union_bounds.height).to_equal(172)
+        expect(counters.compositor_only_frames).to_equal(1)
+        expect(counters.layout_runs).to_equal(0)
+
+describe "Lossless UTF-8 / UTF-16 JsString <-> DOMString boundary":
+
+    it "exposes exact byte, UTF-16 unit, and scalar lengths for A한😀 without copy":
+        val ds = dom_string_from_text("A한😀")
+        expect(dom_string_is_well_formed(ds)).to_equal(true)
+        val lens = dom_string_lengths(ds)
+        expect(lens.byte_len).to_equal(8)
+        expect(lens.unit_len).to_equal(4)
+        expect(lens.scalar_len).to_equal(3)
+        expect(lens.well_formed).to_equal(true)
+        expect(dom_string_unit_at(ds, 0)).to_equal(0x0041)
+        expect(dom_string_unit_at(ds, 1)).to_equal(0xD55C)
+        expect(dom_string_unit_at(ds, 2)).to_equal(0xD83D)
+        expect(dom_string_unit_at(ds, 3)).to_equal(0xDE00)
+        expect(dom_string_to_text(ds).unwrap()).to_equal("A한😀")
+
+    it "preserves exact UTF-16 code units across set, get, split, and normalize for split-emoji lone surrogates":
+        val orig = dom_string_from_text("A한😀")
+        var div = document_create_element("div")
+        div = node_set_text_content_dom(div, orig)
+        val round_trip = node_get_text_content_dom(div)
+        expect(dom_string_equals(round_trip, orig)).to_equal(true)
+        expect(dom_string_unit_len(round_trip)).to_equal(4)
+
+        # Split inside the surrogate pair of 😀 at UTF-16 unit offset 3.
+        div = node_split_text_dom(div, 0, 3)
+        expect(div.children.len()).to_equal(2)
+        val left_ds = node_get_text_content_dom(div.children[0])
+        val right_ds = node_get_text_content_dom(div.children[1])
+        expect(dom_string_is_well_formed(left_ds)).to_equal(false)
+        expect(dom_string_is_well_formed(right_ds)).to_equal(false)
+        expect(dom_string_unit_len(left_ds)).to_equal(3)
+        expect(dom_string_unit_at(left_ds, 0)).to_equal(0x0041)
+        expect(dom_string_unit_at(left_ds, 1)).to_equal(0xD55C)
+        expect(dom_string_unit_at(left_ds, 2)).to_equal(0xD83D)
+        expect(dom_string_scalar_len(left_ds)).to_equal(2)
+        expect(dom_string_byte_len(left_ds)).to_equal(7)
+        expect(dom_string_unit_len(right_ds)).to_equal(1)
+        expect(dom_string_unit_at(right_ds, 0)).to_equal(0xDE00)
+        expect(dom_string_scalar_len(right_ds)).to_equal(0)
+        expect(dom_string_byte_len(right_ds)).to_equal(3)
+        expect(dom_string_to_text(left_ds).is_err()).to_equal(true)
+        expect(dom_string_to_text(right_ds).is_err()).to_equal(true)
+
+        # Concatenating / normalizing rejoins the split pair back to canonical A한😀.
+        val before_norm_get = node_get_text_content_dom(div)
+        expect(dom_string_is_well_formed(before_norm_get)).to_equal(true)
+        expect(dom_string_equals(before_norm_get, orig)).to_equal(true)
+
+        div = node_normalize_dom(div)
+        expect(div.children.len()).to_equal(1)
+        val after_norm = node_get_text_content_dom(div)
+        expect(dom_string_is_well_formed(after_norm)).to_equal(true)
+        expect(dom_string_equals(after_norm, orig)).to_equal(true)
+        expect(dom_string_to_text_lossy(after_norm)).to_equal("A한😀")
+        expect(dom_string_byte_len(after_norm)).to_equal(8)
+        expect(dom_string_unit_len(after_norm)).to_equal(4)
+        expect(dom_string_scalar_len(after_norm)).to_equal(3)
+
+    it "round-trips lone surrogates on DOM attributes and dom_string_split without polluting attr_names":
+        val lone_hi = dom_string_from_units(_u([0x0041, 0xD83D, 0x007C, 0xDE00]))
+        var el = document_create_element("span")
+        el = node_set_attribute_dom(el, "data-raw", lone_hi)
+        expect(el.attr_names()).to_equal(["data-raw"])
+        val got = node_get_attribute_dom(el, "data-raw").unwrap()
+        expect(dom_string_is_well_formed(got)).to_equal(false)
+        expect(dom_string_equals(got, lone_hi)).to_equal(true)
+        expect(dom_string_unit_at(got, 1)).to_equal(0xD83D)
+        expect(dom_string_unit_at(got, 3)).to_equal(0xDE00)
+
+        val pieces = dom_string_split(got, dom_string_from_text("|"))
+        expect(pieces.len()).to_equal(2)
+        expect(dom_string_unit_at(pieces[0], 0)).to_equal(0x0041)
+        expect(dom_string_unit_at(pieces[0], 1)).to_equal(0xD83D)
+        expect(dom_string_unit_at(pieces[1], 0)).to_equal(0xDE00)
+        val rejoined = dom_string_normalize(dom_string_concat(
+            dom_string_from_units(_u([0xD83D])),
+            dom_string_from_units(_u([0xDE00]))
+        ))
+        expect(dom_string_is_well_formed(rejoined)).to_equal(true)
+        expect(dom_string_to_text_lossy(rejoined)).to_equal("😀")
