@@ -657,7 +657,8 @@ fn array_element_struct_param_copy_not_freed() {
 fn bound_struct_param_copy_is_freed() {
     // `val c = m` deep-copies the parameter (site G), so the bare mention hands
     // nothing out: outer + inner of the entry copy are freed.
-    assert_eq!(frees_in("escapes_by_binding"), 2);
+    // ... and so is the bound copy `c` itself (outer + inner).
+    assert_eq!(frees_in("escapes_by_binding"), 4);
 }
 
 #[test]

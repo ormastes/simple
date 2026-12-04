@@ -202,7 +202,8 @@ Tracked in `doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`:
      - `#14204` adds the twin's call-site copy for a struct passed to a generic `T` parameter (twin of `#13438`; spec 6/7 -> 7/7).
      - `#14194` gates the seed JIT sandbox's `#13383` entry-copy exit free on `struct_releases` (corpus `sp` red -> green).
    - Twin free passes (`#13560`, `#13573`, `#13924`, `#13933`, `#13974`, `#14060`, `#14204`, `#14210`) remain AOT-LLVM only and MIR-spec verified only (no Stage 2 build or native RSS/UAF run).
-   - Still open after `#14205`: the callee's `x` copy and the caller's literal (a bound parameter is not a lend); 8,000,010 live blocks remain in the probe.
+     - `#14228` (seed) frees the callee's bound local `x` and lets the caller's literal be lent to a bound-then-dead parameter. The `l_copy` probe goes from 8,000,010 live blocks to 10 and max RSS from 577 MB to 1.1 MB (seed `eb209e23c1d60ef3` -> `b936ecc643a583fb`, 2M iterations, identical output). A use-after-free control (x mutated then returned, `m` read after the binding, `x` pushed, `m` pushed) is byte-identical under plain, `SIMPLE_MEM_HARDEN=1` and `MALLOC_CHECK_=3 MALLOC_PERTURB_=165`.
+   - Still open after `#14228`: the pure-Simple twin has none of the `#14205` / `#14228` bind handling (MIR level, not ported).
    - Generic `T` values duplicated inside the erased body (`[x, x]`), `any`/unannotated parameters and closure calls still alias on JIT/native. Fixing them needs a runtime-kind copy or real instantiation, which is a design decision.
    - Twin `lower_struct_construct_core` shares non-inline struct field initializers (local/global/field) rather than snapshotting like seed site F (owner decision; pinned by `struct_literal_inline_field_in_place_spec`).
 3. **Interpreter cross-module alias resolution (`#14096`):**
