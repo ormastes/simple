@@ -7911,5 +7911,7 @@ Still open (known gaps against Chrome):
   - a rule stops matching: the skip never clears the declarations it wrote,
     and a rematch writes over the node's old style instead of starting
     from defaults;
-- a relative `font-size` (`2em`) from several matching rules compounds.
+- a relative `font-size` (`2em`) from several matching rules compounds;
+- a quoted `(` or `]` inside an attribute value (`[title="a(b"] > p`)
+  unbalances the selector splitters, which do not track quotes.
 Spec: `test/01_unit/browser_engine/css_style_block_cascade_spec.spl`.
