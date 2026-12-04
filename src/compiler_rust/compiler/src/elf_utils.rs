@@ -623,6 +623,7 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "spl_fonts_call_layout_text" => value::spl_fonts_call_layout_text as *const () as usize,
         "rt_file_write_bytes_array" => value::rt_file_write_bytes_array as *const () as usize,
         "rt_file_atomic_write" => value::rt_file_atomic_write as *const () as usize,
+        "rt_file_atomic_write_last_error" => value::rt_file_atomic_write_last_error as *const () as usize,
         "rt_file_atomic_write_mode" => value::rt_file_atomic_write_mode as *const () as usize,
         "rt_file_atomic_write_bytes_array" => value::rt_file_atomic_write_bytes_array as *const () as usize,
         "rt_pty_open" => value::pty::rt_pty_open as *const () as usize,

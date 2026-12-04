@@ -2446,6 +2446,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_file_write_bytes_array", &[I64, I64], &[I8]), // path/data RuntimeValues -> bool
     RuntimeFuncSpec::new("rt_file_atomic_write", &[I64, I64], &[I64]),     // path/content RuntimeValues -> i64 (0/1)
     RuntimeFuncSpec::new("rt_file_atomic_write_mode", &[I64, I64, I32], &[I64]), // path/content/mode -> i64 (0/1)
+    RuntimeFuncSpec::new("rt_file_atomic_write_last_error", &[], &[I64]), // -> packed domain<<40 | step<<32 | errno, 0 = none
     RuntimeFuncSpec::new("rt_file_atomic_write_bytes_array", &[I64, I64], &[I8]), // path/data RuntimeValues -> bool
     // SimpleOS syscall byte adapters. Every array occupies one RuntimeValue
     // slot so its owner stays live through the consuming runtime call. In

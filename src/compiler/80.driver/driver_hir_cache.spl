@@ -65,7 +65,8 @@ use compiler.hir.target_hir.hir_target_constraints.{HirTargetConstraints, hir_ta
 use compiler.hir.target_hir.hir_guard_read_scan.{hir_guard_reads_from_source}
 use std.common.crypto.sha256.{sha256_text, sha256_runtime_fallback_used}
 use std.common.encoding.utf8.{text_byte_len}
-use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_publish_noreplace, file_atomic_write, file_atomic_write_status}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_publish_noreplace, file_atomic_write, file_atomic_write_status,
+    file_atomic_write_last_error_code, file_atomic_write_error_text}
 use std.nogc_sync_mut.io_runtime.{file_exists, file_read_nullable}
 use std.nogc_sync_mut.io.time_ops.{current_time_ms, sleep_ms}
 use std.nogc_sync_mut.io.process_ops.{eprint}
@@ -1121,19 +1122,31 @@ fn _hir_cache_store_receipt_in_owned_scope(key: text, module: HirModule, warning
     # file_atomic_write_status does the temp write and rename into place. A
     # failed publication is retried once (the writer stages a fresh
     # pid+sequence temp name each call), then reported as io-write with the
-    # refusing half named. The success path is one call, as before.
+    # refusing half named. The success path is one call, as before. A native
+    # refusal also names the writer's failing step and errno (read straight
+    # after the refusal, kept as the integer word: a text built here would be
+    # freed with this store's scratch scope). A refusal the retry masked is
+    # still printed, since the ~0.3% Phase 4 refusals are the evidence sought.
     var write_status = file_atomic_write_status(final_path, content_text)
     if write_status != 0:
         _hir_cache_write_retries = _hir_cache_write_retries + 1
+        var first_error: i64 = 0
+        if write_status == 2:
+            first_error = file_atomic_write_last_error_code()
         write_status = file_atomic_write_status(final_path, content_text)
+        if write_status == 0 and first_error != 0:
+            eprint("[hir-cache] publish retry succeeded after native refusal {file_atomic_write_error_text(first_error)}: {final_path}\n")
     if write_status != 0:
         _hir_cache_disk_total = -1
         if write_status == 1:
             _hir_cache_last_write_class = "codec"
+            _hir_cache_last_write_error = 0
             _hir_cache_note_store_failure("write (codec)", "io-write", final_path)
         else:
             _hir_cache_last_write_class = "native"
-            _hir_cache_note_store_failure("write (native)", "io-write", final_path)
+            _hir_cache_last_write_error = file_atomic_write_last_error_code()
+            _hir_cache_note_store_failure("write (native)", "io-write", final_path,
+                file_atomic_write_error_text(_hir_cache_last_write_error))
         return false
     _hir_cache_stores = _hir_cache_stores + 1
     val final_canon = final_path.replace("\\", "/")
@@ -1265,21 +1278,28 @@ var _hir_cache_store_reason: text = "-"
 # "codec" (UTF-8 payload codec, before any syscall) or "native" (temp
 # write/fsync/rename). "-" when no publication has failed.
 var _hir_cache_last_write_class: text = "-"
+# Packed native failure word (step + errno) of the last failed publication,
+# 0 for a codec refusal; decoded by file_atomic_write_error_text.
+var _hir_cache_last_write_error: i64 = 0
 # A failed publication is retried once before it counts as a store failure.
 var _hir_cache_write_retries: i64 = 0
 
 fn _hir_cache_store_reason_reset_v1():
     _hir_cache_store_reason = "-"
 
-fn _hir_cache_note_store_failure(step: text, reason: text, path: text):
+fn _hir_cache_note_store_failure(step: text, reason: text, path: text, detail: text = ""):
     _hir_cache_store_failures = _hir_cache_store_failures + 1
     # Both private callers pass a literal: the native literal owner persists
     # it beyond hir_cache_store's scratch scope. Concatenating here published
     # a transient string that scope_end freed before summary/classification.
+    # `detail` is only printed below, never stored, for the same reason.
     _hir_cache_last_reason = reason
     _hir_cache_store_reason = reason
     if _hir_cache_store_failures == 1:
-        eprint("[hir-cache] store failed at {step}: {path}; this module will be re-lowered next run (further failures are only counted)\n")
+        var shown: text = step
+        if detail != "":
+            shown = step + " " + detail
+        eprint("[hir-cache] store failed at {shown}: {path}; this module will be re-lowered next run (further failures are only counted)\n")
 
 fn hir_cache_store_failures() -> i64:
     _hir_cache_store_failures
@@ -1309,7 +1329,11 @@ fn hir_cache_last_refusal_is_io_v1() -> bool:
 fn hir_shard_store_refusal_note_v1(path: text) -> text:
     if hir_cache_last_refusal_is_io_v1():
         val cls: text = _hir_cache_last_write_class
-        return "[hir-shard] cache store failed (io-write, {cls} writer, retried once); module will be lowered by the main build: {path}"
+        val detail = file_atomic_write_error_text(_hir_cache_last_write_error)
+        var writer: text = cls + " writer"
+        if detail != "":
+            writer = writer + " " + detail
+        return "[hir-shard] cache store failed (io-write, {writer}, retried once); module will be lowered by the main build: {path}"
     if hir_cache_last_refusal_is_storage_cap_v1():
         return "[hir-shard] cache store refused (over storage cap); module will be lowered by the main build: {path}"
     "[hir-shard] cache store refused (codec, not I/O); module will be lowered by the main build: {path}"
