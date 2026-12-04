@@ -1594,6 +1594,21 @@ impl MirLowering:
         self.lower_result_unwrap(receiver, payload_type, nil_fallback, project_err)
 
     me try_lower_option_method(receiver: HirExpr, method: text, args: [HirCallArg], result_ok_type: HirType?, result_err_type: HirType?, option_method_receiver: bool, prelowered_method_receiver: LocalId) -> LocalId?:
+        # A receiver that carries its producer's presence bit (`d.get(k)`,
+        # `.?`, `.ok`/`.err`) is a DECODED payload-or-nil word: a present 3 IS
+        # the nil word, so rt_is_some/rt_is_none on it cannot answer. Test the
+        # bit, as `== nil`, `.?` and `??` already do.
+        # doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md
+        if (method == "is_some" or method == "is_none") and args.len() == 0 and option_method_receiver:
+            val presence_bit = self.presence_word_bit(prelowered_method_receiver.id)
+            if presence_bit >= 0:
+                if method == "is_some":
+                    return LocalId(id: presence_bit)
+                var b_absent = self.builder
+                val absent = b_absent.emit_unary(MirUnaryOp.Not, mir_operand_copy(LocalId(id: presence_bit)), MirType.bool())
+                self.builder = b_absent
+                return absent
+
         if method == "is_some" and args.len() == 0 and option_method_receiver:
             val receiver_local = prelowered_method_receiver
             val is_some = MirOperand(kind: MirOperandKind.Const(
@@ -1666,16 +1681,30 @@ impl MirLowering:
             elif val receiver_mir_type_uw = self.local_mir_type_of(receiver_local):
                 unwrap_result_type = receiver_mir_type_uw
 
-            var b_uw_chk = self.builder
-            val is_some_uw_op = MirOperand(kind: MirOperandKind.Const(
-                MirConstValue.Str("rt_is_some"),
-                MirType(kind: MirTypeKind.FuncPtr(MirSignature(
-                    params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false
-                )))
-            ), call_origin: MirCallOrigin.Runtime)
-            val is_some_uw_res = b_uw_chk.emit_call(is_some_uw_op, [mir_operand_copy(receiver_local)], MirType.bool())
-            self.builder = b_uw_chk
-            val is_some_uw_local = is_some_uw_res ?? LocalId(id: 0)
+            # A scalar word with a presence bit (`d.get(k)` over ints) is
+            # already its decoded payload: branch on the bit and take the word
+            # as is. rt_is_some read a stored 3 as nil, and the decode below
+            # ran a second time (4 >> 3 == 0). Text and tuple payloads keep
+            # their own recovery path.
+            # doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md
+            var uw_payload_is_tuple = false
+            if val uw_inner_kind = inner_type_uw:
+                match uw_inner_kind.kind:
+                    case HirTypeKind.Tuple(_): uw_payload_is_tuple = true
+                    case _: ()
+            val uw_presence_bit = if unwrap_is_text or uw_payload_is_tuple or self.is_decoded_text_option_local(receiver_local.id): -1 else: self.presence_word_bit(receiver_local.id)
+            var is_some_uw_local = LocalId(id: uw_presence_bit)
+            if uw_presence_bit < 0:
+                var b_uw_chk = self.builder
+                val is_some_uw_op = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_is_some"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                        params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false
+                    )))
+                ), call_origin: MirCallOrigin.Runtime)
+                val is_some_uw_res = b_uw_chk.emit_call(is_some_uw_op, [mir_operand_copy(receiver_local)], MirType.bool())
+                self.builder = b_uw_chk
+                is_some_uw_local = is_some_uw_res ?? LocalId(id: 0)
 
             var b_split_uw = self.builder
             val some_block_uw = b_split_uw.new_block(Some("unwrap_some"))
@@ -1688,15 +1717,17 @@ impl MirLowering:
             var b_some_uw = self.builder
             b_some_uw.switch_to_block(some_block_uw)
             self.builder = b_some_uw
-            var some_val_uw = self.option_payload_or_self(receiver_local)
-            if unwrap_is_text:
-                some_val_uw = self.option_text_value(some_val_uw, unwrap_result_type)
-            elif not is_erased_type_param_unwrap and self.is_runtime_value_local(receiver_local.id) and not self.option_value_locals.contains(receiver_local.id):
-                some_val_uw = self.decode_runtime_value(some_val_uw, unwrap_result_type)
-            elif unwrap_is_bool:
-                some_val_uw = self.option_bool_value(some_val_uw)
-            else:
-                some_val_uw = self.enum_payload_value(some_val_uw, unwrap_result_type)
+            var some_val_uw = receiver_local
+            if uw_presence_bit < 0:
+                some_val_uw = self.option_payload_or_self(receiver_local)
+                if unwrap_is_text:
+                    some_val_uw = self.option_text_value(some_val_uw, unwrap_result_type)
+                elif not is_erased_type_param_unwrap and self.is_runtime_value_local(receiver_local.id) and not self.option_value_locals.contains(receiver_local.id):
+                    some_val_uw = self.decode_runtime_value(some_val_uw, unwrap_result_type)
+                elif unwrap_is_bool:
+                    some_val_uw = self.option_bool_value(some_val_uw)
+                else:
+                    some_val_uw = self.enum_payload_value(some_val_uw, unwrap_result_type)
             if val tuple_payload_uw = inner_type_uw:
                 match tuple_payload_uw.kind:
                     case HirTypeKind.Tuple(_):
@@ -1720,7 +1751,9 @@ impl MirLowering:
             b_none_uw.terminate_goto(merge_block_uw)
             self.builder = b_none_uw
 
-            if is_erased_type_param_unwrap or self.is_runtime_value_local(some_val_uw.id) or self.option_unwrap_payload_is_erased_tagged_v1(receiver, receiver_local, inner_type_uw):
+            # A presence-bit word was decoded by its producer; marking it a
+            # runtime value would make its readers decode it again.
+            if uw_presence_bit < 0 and (is_erased_type_param_unwrap or self.is_runtime_value_local(some_val_uw.id) or self.option_unwrap_payload_is_erased_tagged_v1(receiver, receiver_local, inner_type_uw)):
                 self.mark_runtime_value_local(result_local_uw.id)
             # An array-valued Option (`d.get(k)` over `[T]` values) unwraps to
             # that same runtime array handle.
