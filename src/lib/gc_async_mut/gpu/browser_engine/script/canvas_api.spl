@@ -45,7 +45,12 @@ use std.gc_async_mut.gpu.browser_engine.webgpu_context.{
     webgpu_diagnose_wgsl, webgpu_shader_module_diagnostic
 }
 use std.gc_async_mut.gpu.engine2d.helpers.path_coverage.{Engine2dPathPoly, engine2d_path_row_band, engine2d_path_band_pixel_coverage, engine2d_path_band_pixel_signed_area}
-use std.gc_async_mut.gpu.engine2d.engine.{engine2d_sfnt_rasterize_run, engine2d_sfnt_ascender_px, engine2d_sfnt_descender_px, engine2d_sfnt_text_advance_px, engine2d_sfnt_text_outline}
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects.{engine2d_oval_fill_aaa_grid}
+use std.gc_async_mut.gpu.engine2d_host_io.{file_read_bytes_result}
+use std.common.encoding.sfnt_glyf.{sfnt_gray_glyph_outline_baseline, sfnt_gray_outline_raster, SFNT_GLYPH_SELECTOR_CODEPOINT}
+use std.common.encoding.utf8.{text_codepoints}
+use std.common.char_from_code_pure.{char_from_code}
+use std.gc_async_mut.gpu.engine2d.engine.{engine2d_sfnt_rasterize_run, engine2d_sfnt_ascender_px, engine2d_sfnt_descender_px, engine2d_sfnt_text_advance_px, engine2d_sfnt_text_outline, SfntRasterBitmap}
 use std.common.render_scene.scene.{RenderScene, SceneCommand}
 
 fn _canvas_num(n: f64) -> text:
@@ -262,6 +267,22 @@ fn _canvas_font_style(font_desc: text) -> [f64]:
         fam = 1.0
     [size, bold, fam]
 
+# Bytes of the last canvas font file read (one entry: a page uses few faces and
+# fillText alternates rarely); [] when the file cannot be read.
+var _canvas_blob_path: text = ""
+var _canvas_blob_bytes: [u8] = []
+
+fn _canvas_font_blob(path: text) -> [u8]:
+    if path != _canvas_blob_path:
+        _canvas_blob_path = path
+        _canvas_blob_bytes = []
+        match file_read_bytes_result(path):
+            Ok(b):
+                _canvas_blob_bytes = b
+            Err(_):
+                _canvas_blob_bytes = []
+    _canvas_blob_bytes
+
 # Font file for a style, the same Liberation / DejaVu faces the page renderer resolves
 # (sans-serif = Arial = Liberation Sans, monospace = DejaVu Sans Mono).
 fn _canvas_font_path(bold: bool, fam: i32) -> text:
@@ -461,6 +482,9 @@ pub class CanvasContext2D:
     _path_ys: [f64]
     _path_closed: [bool]
     _path_starts: [i32]
+    # [cx, cy, r, points] in device space when the whole path is one full-circle
+    # arc() under a translate + uniform scale; [] otherwise (see _raster_fill_circle_aaa).
+    _path_circle: [f64]
     line_dash: [f64]
     line_dash_offset: f64
     _clip: [u8]
@@ -472,6 +496,9 @@ pub class CanvasContext2D:
     line_cap: text
     miter_limit: f64
     _m: [f64]
+    # Skia subpixel glyph positioning (quarter-px origins); Chrome on Linux turns it
+    # on when the device scale is > 1. page_canvas_replay sets it from k.
+    text_quarter_phase: bool
 
     me fill_rect(x: f64, y: f64, w: f64, h: f64):
         self._commands.push("fillRect {_canvas_num(x)} {_canvas_num(y)} {_canvas_num(w)} {_canvas_num(h)} {self.fill_color}")
@@ -499,6 +526,7 @@ pub class CanvasContext2D:
         self._path_ys = []
         self._path_closed = []
         self._path_starts = []
+        self._path_circle = []
 
     me move_to(x: f64, y: f64):
         self._commands.push("moveTo {_canvas_num(x)} {_canvas_num(y)}")
@@ -644,6 +672,9 @@ pub class CanvasContext2D:
 
     me _ty(x: f64, y: f64) -> f64:
         self._m[1] * x + self._m[3] * y + self._m[5]
+
+    me set_text_quarter_phase(on: bool):
+        self.text_quarter_phase = on
 
     me set_text_align(a: text):
         if a == "start" or a == "end" or a == "left" or a == "right" or a == "center":
@@ -960,11 +991,20 @@ pub class CanvasContext2D:
             n = 4
         if n > 720:
             n = 720
+        val fresh = self._path_xs.len() == 0
         var k = 0
         while k <= n:
             val a = start + sweep * (k as f64) / (n as f64)
             self._path_add_point(cx + r * a.cos(), cy + r * a.sin())
             k = k + 1
+        # A full circle that is the whole path, under translate + uniform positive
+        # scale, is filled by Skia's AAA walk (_raster_fill_circle_aaa). The point
+        # count pins it: any later segment or contour changes it.
+        val m = self._m
+        if fresh and abs_sweep >= two_pi and m[1] == 0.0 and m[2] == 0.0 and m[0] > 0.0 and m[0] == m[3]:
+            self._path_circle = [self._tx(cx, cy), self._ty(cx, cy), r * m[0], self._path_xs.len() as f64]
+        else:
+            self._path_circle = []
 
     me _path_add_bezier(c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64):
         if self._path_xs.len() == 0:
@@ -1524,7 +1564,59 @@ pub class CanvasContext2D:
         self._clip = mask
 
     me _raster_fill_path_rule(color_css: text, evenodd: bool):
-        self._raster_fill_contours(self._path_xs, self._path_ys, self._path_starts, self._paint_rgba(color_css), evenodd)
+        val rgba = self._paint_rgba(color_css)
+        if self._raster_fill_circle_aaa(rgba):
+            return
+        self._raster_fill_contours(self._path_xs, self._path_ys, self._path_starts, rgba, evenodd)
+
+    # Chrome fills a canvas arc() circle with Skia's analytic AA convex walker
+    # (SkScan_AAAPath) over the arc's conic quarters; exact area coverage of the
+    # flattened polygon is up to ~30/255 off it on the diagonals. The walker is
+    # the one #14094 ported for rrects (engine2d_oval_fill_aaa_grid). Only a path
+    # that is exactly one full circle takes it (fill rule is then irrelevant);
+    # returns false for anything else. Approximation: the grid side is the
+    # circle's bounds rounded out to an even size, which can flip Skia's
+    # mask-vs-RLE blitter choice for bounds near 32 px. The grid is n x n, so a
+    # page-controlled radius larger than the canvas falls back to the polygon
+    # fill instead of allocating a radius-sized grid.
+    me _raster_fill_circle_aaa(rgba: [u8]) -> bool:
+        val c = self._path_circle
+        if c.len() != 4 or self._path_starts.len() != 1 or (self._path_xs.len() as f64) != c[3]:
+            return false
+        val d = c[2] * 2.0
+        if d > ((self.width + self.height) as f64) + 4.0:
+            return false
+        if (rgba[3] as i32) <= 0:
+            return true
+        val gx0 = (c[0] - c[2]).floor() as i32
+        val gy0 = (c[1] - c[2]).floor() as i32
+        val l = c[0] - c[2] - (gx0 as f64)
+        val t = c[1] - c[2] - (gy0 as f64)
+        var n = (if l > t: l + d else: t + d).ceil() as i32
+        if n % 2 != 0:
+            n = n + 1
+        if n < 2:
+            n = 2
+        val grid = engine2d_oval_fill_aaa_grid(l, t, d, n)
+        val x0 = _canvas_clamp_i32(gx0, 0, self.width)
+        val y0 = _canvas_clamp_i32(gy0, 0, self.height)
+        val x1 = _canvas_clamp_i32(gx0 + n, 0, self.width)
+        val y1 = _canvas_clamp_i32(gy0 + n, 0, self.height)
+        if x1 <= x0 or y1 <= y0:
+            return true
+        val bw = x1 - x0
+        val map = self._raster_index_bbox(x0, y0, x1, y1)
+        var y = y0
+        while y < y1:
+            var x = x0
+            while x < x1:
+                val cell = grid[(y - gy0) * n + (x - gx0)]
+                if cell > 0:
+                    val cov = if cell >= 256: 1.0 else: (cell as f64) / 256.0
+                    self._raster_blend_px(map, x0, y0, bw, x, y, rgba, cov)
+                x = x + 1
+            y = y + 1
+        true
 
     me _raster_fill_path(color_css: text):
         self._raster_fill_path_rule(color_css, false)
@@ -1754,10 +1846,63 @@ pub class CanvasContext2D:
             dy = (em_asc - desc) / 2.0
         elif self.text_baseline == "bottom" or self.text_baseline == "ideographic":
             dy = 0.0 - desc
-        var rb = engine2d_sfnt_rasterize_run(self._tx(x + dx, y + dy), self._ty(x + dx, y + dy), txt, 0xFF000000u32, st[0], path, false, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
         if self._m[0] != 1.0 or self._m[1] != 0.0 or self._m[2] != 0.0 or self._m[3] != 1.0:
             # Rotation / skew / scale: rasterize the outline with the CTM applied.
-            rb = engine2d_sfnt_rasterize_run(x + dx, y + dy, txt, 0xFF000000u32, st[0], path, true, self._m[0], self._m[2], self._m[4], self._m[1], self._m[3], self._m[5])
+            val rb = engine2d_sfnt_rasterize_run(x + dx, y + dy, txt, 0xFF000000u32, st[0], path, true, self._m[0], self._m[2], self._m[4], self._m[1], self._m[3], self._m[5])
+            self._raster_blend_glyph_bitmap(rb, rgba)
+            return
+        val ty = self._ty(x + dx, y + dy)
+        if not self.text_quarter_phase:
+            self._raster_blend_glyph_bitmap(engine2d_sfnt_rasterize_run(self._tx(x + dx, y + dy), ty, txt, 0xFF000000u32, st[0], path, false, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0), rgba)
+            return
+        # Skia subpixel glyph positioning (Chrome on Linux at device scale > 1):
+        # each glyph origin is rounded to its nearest quarter px (SkFixed pen
+        # + 1/8, floor), the pen itself advancing unrounded, and the glyph is
+        # the unhinted analytic gray mask (Skia AAA) at that quarter phase,
+        # framed on the baseline. A non-integer size or an unreadable face
+        # falls back to the 4x4 run raster at the same quarter origin.
+        var pen = self._tx(x + dx, y + dy)
+        val blob = _canvas_font_blob(path)
+        val size_i = st[0] as i64
+        val gray_ok = blob.len() > 12 and (size_i as f64) == st[0] and size_i > 0
+        val baseline_i = (ty + 0.5).floor() as i64
+        for cp in text_codepoints(txt):
+            val ch = char_from_code(cp)
+            val q4 = (pen * 4.0 + 0.5).floor()
+            val whole = (q4 / 4.0).floor()
+            val phase_q = (q4 - whole * 4.0) as i64
+            var drawn = false
+            if gray_ok:
+                if val Some(outline) = sfnt_gray_glyph_outline_baseline(blob, SFNT_GLYPH_SELECTOR_CODEPOINT, cp, size_i, 0):
+                    if val Some(g) = sfnt_gray_outline_raster(outline, phase_q):
+                        if g.slg_width > 0 and g.slg_height > 0 and g.slg_gray.len() == g.slg_width * g.slg_height:
+                            self._raster_blend_gray_cells(g.slg_gray, ((whole as i64) + g.slg_bearing_x) as i32, (baseline_i - g.slg_bearing_y - g.slg_height) as i32, g.slg_width as i32, g.slg_height as i32, rgba)
+                        drawn = true
+            if not drawn:
+                self._raster_blend_glyph_bitmap(engine2d_sfnt_rasterize_run(q4 / 4.0, ty, ch, 0xFF000000u32, st[0], path, false, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0), rgba)
+            pen = pen + engine2d_sfnt_text_advance_px(ch, st[0], path)
+
+    # Composite a w x h 8-bit coverage cell at (x0, y0) through the masked blend.
+    me _raster_blend_gray_cells(cells: [u8], x0: i32, y0: i32, w: i32, h: i32, rgba: [u8]):
+        val cx0 = _canvas_clamp_i32(x0, 0, self.width)
+        val cy0 = _canvas_clamp_i32(y0, 0, self.height)
+        val cx1 = _canvas_clamp_i32(x0 + w, 0, self.width)
+        val cy1 = _canvas_clamp_i32(y0 + h, 0, self.height)
+        if cx1 <= cx0 or cy1 <= cy0:
+            return
+        val map = self._raster_index_bbox(cx0, cy0, cx1, cy1)
+        var py = cy0
+        while py < cy1:
+            var px = cx0
+            while px < cx1:
+                val a = cells[(py - y0) * w + (px - x0)] as i32
+                if a > 0:
+                    self._raster_blend_px(map, cx0, cy0, cx1 - cx0, px, py, rgba, (a as f64) / 255.0)
+                px = px + 1
+            py = py + 1
+
+    # Composite one rasterized run's alpha through the masked blend.
+    me _raster_blend_glyph_bitmap(rb: SfntRasterBitmap, rgba: [u8]):
         if rb.width <= 0 or rb.height <= 0:
             return
         val x0 = _canvas_clamp_i32(rb.x, 0, self.width)
@@ -2133,6 +2278,7 @@ pub fn canvas_create(w: i32, h: i32) -> CanvasContext2D:
         _path_ys: [],
         _path_closed: [],
         _path_starts: [],
+        _path_circle: [],
         line_dash: [],
         line_dash_offset: 0.0,
         _clip: [],
@@ -2143,7 +2289,8 @@ pub fn canvas_create(w: i32, h: i32) -> CanvasContext2D:
         line_join: "miter",
         line_cap: "butt",
         miter_limit: 10.0,
-        _m: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        _m: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        text_quarter_phase: false
     )
 
 pub fn canvas_get_context_kind(kind: text) -> text:
