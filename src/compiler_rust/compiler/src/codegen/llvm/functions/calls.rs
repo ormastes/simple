@@ -2210,6 +2210,7 @@ impl LlvmBackend {
             "byte_at" => Some("rt_string_byte_at"),
             "to_text" | "to_string" => Some("rt_to_string"),
             "to_int" | "to_i64" => Some("rt_string_to_int"),
+            "to_int_any_opt" => Some("rt_any_to_int_opt"),
             "parse_int" | "parse_i32" | "parse_i64" => Some("rt_string_parse_int"),
             "to_float" | "to_f64" | "parse_float" | "parse_f64" | "parse_f64_safe" => Some("rt_string_to_float"),
             "concat" => Some("rt_string_concat"),

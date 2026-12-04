@@ -70,3 +70,21 @@ CLI; seeds and stale deployed binaries are diagnostic, not closure evidence.
 JS / DOM strings index UTF-16 code units; Simple `text` keeps its byte-offset and code-point rules.
 The boundary type is decided in `doc/05_design/ui/web/simple_web_shared_execution.md` appendix R.4 b.
 Read [simple_web_shared_execution](../../feature_expert/simple_web_shared_execution/skill.md) first; TODO ids 640 and up.
+
+## text.to_int() is Option (2026-12-04)
+
+Owner decision: text `to_int()` returns `i64?`, the same strict parse as `parse_int`
+(`Some(n)` after trim and optional sign; `None` for empty, junk, or overflow).
+Numeric `to_int`, text `to_i64`/`to_i32`, and `try_parse_int` are unchanged.
+
+- Seed interpreter: `interpreter_method/string.rs` and `interpreter_helpers/method_dispatch.rs`.
+- Seed HIR: a text receiver's `to_int` is typed `i64?` and renamed `parse_int`, so JIT/native reuse
+  `rt_string_parse_int`. An `any` receiver is renamed `to_int_any_opt` (typed ANY) and lowers to
+  `rt_any_to_int_opt` (text -> tagged int or NIL; number -> tagged int). The entry exists in both
+  runtimes (`collections.rs`, `runtime_native.c`); the baremetal stubs do not carry it.
+- Pure-Simple: `50.mir/_MirLoweringExpr/method_calls_literals.spl` (text arm via
+  `mir_text_parse_int_alias_v1`, erased arm via `rt_any_to_int_opt`) and
+  `70.backend/backend/interpreter_control.spl`.
+- Callers write `s.to_int() ?? 0`; a char code is `ch.char_code_at(0)`, never `ch.to_int()`.
+- Specs: `test/01_unit/lib/text_to_int_option_spec.spl`, parity in
+  `src/compiler_rust/driver/tests/jit_error_paths_parity.rs`.

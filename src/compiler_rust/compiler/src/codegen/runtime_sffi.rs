@@ -677,6 +677,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_string_to_float", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_to_int_dynamic", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_any_to_int", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_any_to_int_opt", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_any_cast_int", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_string_index_of", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_string_find", &[I64, I64], &[I64]),
