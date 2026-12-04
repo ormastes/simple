@@ -1,0 +1,323 @@
+"""
+# Incremental DOM Identity Index & Script Bridge Specification
+
+Verifies that `DomIdentityIndex`, `JsDomBridge`, and `SimpleScriptDomVm`
+maintain granular revision counters (`topology_rev`, `attr_rev`, `text_rev`,
+`style_rev`), resolve duplicate-ID renames and removals in document order
+without full rebuilds, and keep `getElementById`, `querySelector`,
+`querySelectorAll`, `getElementsByTagName`, and `getElementsByClassName`
+coherent across 200+ incremental mutations on a 1,024-node document.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{
+    DomDocumentGeneration, DomNodeRoute, DomIdentityIndex,
+    dom_identity_index_build, dom_node_route_text
+}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.js.dom_bridge.{JsDomBridge}
+use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{SimpleScriptDomVm}
+
+fn _build_1024_node_dom() -> BeDomNode:
+    # 1 (doc) + 1 (body) + 14 (sections) + 14 * 72 (divs) = 1024 nodes
+    var doc = BeDomNode.document()
+    doc.node_id = 1
+    var body = BeDomNode.element_with_id(2, "body")
+    var nid: i64 = 3
+    var s: i64 = 0
+    while s < 14:
+        var sec = BeDomNode.element_with_id(nid, "section")
+        nid = nid + 1
+        sec.set_attr("id", "sec-{s}")
+        sec.set_attr("class", "group")
+        var i: i64 = 0
+        while i < 72:
+            val g = s * 72 + i
+            var item = BeDomNode.element_with_id(nid, "div")
+            nid = nid + 1
+            item.set_attr("id", "item-{g}")
+            if (g % 10) == 0:
+                item.set_attr("class", "row special")
+            else:
+                item.set_attr("class", "row")
+            sec.add_child(item)
+            i = i + 1
+        body.add_child(sec)
+        s = s + 1
+    doc.add_child(body)
+    doc
+
+fn _build_parity_dom() -> BeDomNode:
+    val html = (
+        "<html><body>" +
+        "<div id='host' class='card'>initial</div>" +
+        "<span id='dup' class='first'>one</span>" +
+        "<p id='dup' class='second'>two</p>" +
+        "<em id='tail' class='marker'>end</em>" +
+        "</body></html>"
+    )
+    html_tree_builder_build(html)
+
+fn _gen(value: i64) -> DomDocumentGeneration:
+    match DomDocumentGeneration.create(value):
+        Ok(g): g
+        Err(reason): fail("Expected valid generation: {reason}")
+
+describe "Incremental DomIdentityIndex & Bridge Coherence":
+    it "keeps a 1,024-node index coherent across 200+ incremental mutations with only one full build":
+        step("Build a 1,024-node document and install it into SimpleScriptDomVm")
+        val dom = _build_1024_node_dom()
+        var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+        vm.install_document(dom, true)
+
+        step("Execute 40 iterations of 6 incremental DOM mutations interleaved with queries (240+ incremental syncs)")
+        val script = (
+            "val target = document.getElementById(\"item-500\")\n" +
+            "val sec = document.getElementById(\"sec-7\")\n" +
+            "var k = 0\n" +
+            "var hits = 0\n" +
+            "while k < 40:\n" +
+            "    target.setAttribute(\"data-step\", \"{{k}}\")\n" +
+            "    target.classList.add(\"hot\")\n" +
+            "    target.style.setProperty(\"color\", \"red\")\n" +
+            "    target.textContent = \"val-{{k}}\"\n" +
+            "    val child = document.createElement(\"span\")\n" +
+            "    child.setAttribute(\"id\", \"dyn-{{k}}\")\n" +
+            "    child.classList.add(\"dyn-cls\")\n" +
+            "    sec.appendChild(child)\n" +
+            "    if document.getElementById(\"dyn-{{k}}\").tagName == \"SPAN\":\n" +
+            "        hits = hits + 1\n" +
+            "    if document.querySelectorAll(\".hot\").length == 1:\n" +
+            "        hits = hits + 1\n" +
+            "    if document.getElementsByClassName(\"dyn-cls\").length == 1:\n" +
+            "        hits = hits + 1\n" +
+            "    if document.getElementsByTagName(\"span\").length == 1:\n" +
+            "        hits = hits + 1\n" +
+            "    sec.removeChild(child)\n" +
+            "    target.classList.remove(\"hot\")\n" +
+            "    k += 1\n" +
+            "print(hits)\n" +
+            "print(document.getElementById(\"item-500\").textContent)\n" +
+            "print(document.querySelectorAll(\".hot\").length)\n" +
+            "print(document.getElementsByTagName(\"span\").length)\n" +
+            "print(document.querySelector(\"[style]\").id)"
+        )
+        val ok = vm.execute(script)
+        expect(ok).to_equal(true)
+        expect(vm.error).to_equal("")
+        expect(vm.logs).to_equal(["160", "val-39", "0", "0", "item-500"])
+        expect(vm.dom_index_rebuild_count).to_equal(1)
+        expect(vm.dom_index_incremental_count).to_be_greater_than(199)
+        expect(vm.dom_index_valid).to_equal(true)
+        val idx = match vm.dom_index:
+            Some(v): v
+            None: fail("Expected live dom_index on VM")
+        expect(idx.full_rebuild_count).to_equal(1)
+        expect(idx.counters.node_count).to_be_greater_than(1023)
+
+    it "promotes the next duplicate-ID node in document order on rename and removal without full rebuild":
+        step("Install document with three duplicate id='dup' elements and verify initial first-wins lookup")
+        var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+        val html = (
+            "<html><body>" +
+            "<div id='dup' data-ord='first'>1</div>" +
+            "<span id='dup' data-ord='second'>2</span>" +
+            "<p id='dup' data-ord='third'>3</p>" +
+            "</body></html>"
+        )
+        vm.install_document(html_tree_builder_build(html), true)
+
+        step("Rename first 'dup', remove second 'dup' attribute, rename first back to 'dup', and remove first node")
+        val script = (
+            "val d1 = document.getElementById(\"dup\")\n" +
+            "print(d1.getAttribute(\"data-ord\"))\n" +
+            "d1.setAttribute(\"id\", \"renamed-1\")\n" +
+            "val d2 = document.getElementById(\"dup\")\n" +
+            "print(d2.getAttribute(\"data-ord\"))\n" +
+            "d2.removeAttribute(\"id\")\n" +
+            "val d3 = document.getElementById(\"dup\")\n" +
+            "print(d3.getAttribute(\"data-ord\"))\n" +
+            "d1.id = \"dup\"\n" +
+            "print(document.getElementById(\"dup\").getAttribute(\"data-ord\"))\n" +
+            "document.body.removeChild(d1)\n" +
+            "print(document.getElementById(\"dup\").getAttribute(\"data-ord\"))"
+        )
+        val ok = vm.execute(script)
+        expect(ok).to_equal(true)
+        expect(vm.error).to_equal("")
+        expect(vm.logs).to_equal(["first", "second", "third", "first", "third"])
+        expect(vm.dom_index_rebuild_count).to_equal(1)
+        expect(vm.dom_index_valid).to_equal(true)
+
+    it "tracks granular topology, attr, text, and style revisions independently":
+        step("Build index on SimpleScriptDomVm and test isolated text, style, attr, and topology edits")
+        var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+        vm.install_document(_build_parity_dom(), true)
+
+        val ok_init = vm.execute("val host = document.getElementById(\"host\")")
+        expect(ok_init).to_equal(true)
+        val idx0 = match vm.dom_index:
+            Some(v): v
+            None: fail("Expected live dom_index after initial query")
+        expect(idx0.full_rebuild_count).to_equal(1)
+        expect(idx0.topology_rev).to_equal(0)
+        expect(idx0.attr_rev).to_equal(0)
+        expect(idx0.text_rev).to_equal(0)
+        expect(idx0.style_rev).to_equal(0)
+
+        step("Text edit bumps text_rev without bumping topology_rev, attr_rev, or style_rev")
+        val ok_text = vm.execute("host.textContent = \"updated-text\"")
+        expect(ok_text).to_equal(true)
+        val idx1 = vm.dom_index.unwrap()
+        expect(idx1.text_rev).to_equal(1)
+        expect(idx1.topology_rev).to_equal(0)
+        expect(idx1.attr_rev).to_equal(0)
+        expect(idx1.style_rev).to_equal(0)
+
+        step("Style edit bumps style_rev without bumping topology_rev, attr_rev, or text_rev")
+        val ok_style = vm.execute("host.style.color = \"blue\"")
+        expect(ok_style).to_equal(true)
+        val idx2 = vm.dom_index.unwrap()
+        expect(idx2.style_rev).to_equal(1)
+        expect(idx2.topology_rev).to_equal(0)
+        expect(idx2.attr_rev).to_equal(0)
+        expect(idx2.text_rev).to_equal(1)
+
+        step("Attribute and classList edits bump attr_rev without bumping topology_rev or text_rev")
+        val ok_attr = vm.execute("host.setAttribute(\"data-mode\", \"active\"); host.classList.add(\"lit\")")
+        expect(ok_attr).to_equal(true)
+        val idx3 = vm.dom_index.unwrap()
+        expect(idx3.attr_rev).to_equal(2)
+        expect(idx3.topology_rev).to_equal(0)
+        expect(idx3.text_rev).to_equal(1)
+        expect(idx3.style_rev).to_equal(1)
+
+        step("Child appendChild and removeChild bump topology_rev")
+        val ok_topo = vm.execute("val tmp = document.createElement(\"b\"); host.appendChild(tmp); host.removeChild(tmp)")
+        expect(ok_topo).to_equal(true)
+        val idx4 = vm.dom_index.unwrap()
+        expect(idx4.topology_rev).to_equal(2)
+        expect(idx4.full_rebuild_count).to_equal(1)
+        expect(vm.dom_index_rebuild_count).to_equal(1)
+
+    it "keeps JsDomBridge in parity with SimpleScriptDomVm across incremental edits":
+        step("Create matched JsDomBridge and SimpleScriptDomVm over identical DOMs")
+        val bridge_dom = _build_parity_dom()
+        val bridge_idx = dom_identity_index_build(bridge_dom, _gen(1)).unwrap()
+        var bridge = JsDomBridge.new(bridge_dom, bridge_idx)
+
+        var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+        vm.install_document(_build_parity_dom(), true)
+
+        step("Apply matching text, style, attr, class, duplicate-ID, and child mutations on both")
+        val host_r = bridge.route_for_author_id("host").unwrap()
+        val dup1_r = bridge.route_for_author_id("dup").unwrap()
+        val body_r = bridge.query_selector("body").unwrap()
+
+        expect(bridge.set_text_content(host_r, "bridge-text")).to_equal(true)
+        expect(bridge.text_rev()).to_equal(1)
+        expect(bridge.topology_rev()).to_equal(0)
+
+        expect(bridge.set_style_prop(host_r, "display", "flex")).to_equal(true)
+        expect(bridge.style_rev()).to_equal(1)
+        expect(bridge.attr_rev()).to_equal(0)
+        expect(bridge.topology_rev()).to_equal(0)
+
+        expect(bridge.set_attribute(host_r, "data-k", "v1")).to_equal(true)
+        expect(bridge.add_class(host_r, "lit")).to_equal(true)
+        expect(bridge.attr_rev()).to_equal(2)
+        expect(bridge.topology_rev()).to_equal(0)
+
+        expect(bridge.set_attribute(dup1_r, "id", "dup-moved")).to_equal(true)
+        val next_dup_r = bridge.route_for_author_id("dup").unwrap()
+        expect(bridge.node_for_route(next_dup_r).unwrap().tag_name).to_equal("p")
+
+        var added = BeDomNode.element_with_id(9001, "section")
+        added.set_attr("id", "added-sec")
+        added.set_attr("class", "lit")
+        expect(bridge.append_child(body_r, added)).to_equal(true)
+        expect(bridge.topology_rev()).to_equal(1)
+        expect(bridge.query_selector_all(".lit").len()).to_equal(2)
+
+        val added_r = bridge.route_for_author_id("added-sec").unwrap()
+        expect(bridge.remove_child(body_r, added_r)).to_equal(true)
+        expect(bridge.topology_rev()).to_equal(2)
+        expect(bridge.route_for_author_id("added-sec").is_none()).to_equal(true)
+        expect(bridge.query_selector_all(".lit").len()).to_equal(1)
+        expect(bridge.full_rebuild_count()).to_equal(1)
+
+        val vm_ok = vm.execute(
+            "val h = document.getElementById(\"host\")\n" +
+            "h.textContent = \"bridge-text\"\n" +
+            "h.style.setProperty(\"display\", \"flex\")\n" +
+            "h.setAttribute(\"data-k\", \"v1\")\n" +
+            "h.classList.add(\"lit\")\n" +
+            "val d1 = document.getElementById(\"dup\")\n" +
+            "d1.setAttribute(\"id\", \"dup-moved\")\n" +
+            "print(document.getElementById(\"dup\").tagName)\n" +
+            "val s = document.createElement(\"section\")\n" +
+            "s.setAttribute(\"id\", \"added-sec\")\n" +
+            "s.classList.add(\"lit\")\n" +
+            "document.body.appendChild(s)\n" +
+            "print(document.querySelectorAll(\".lit\").length)\n" +
+            "document.body.removeChild(s)\n" +
+            "print(document.querySelectorAll(\".lit\").length)\n" +
+            "print(document.getElementById(\"added-sec\") == nil)"
+        )
+        expect(vm_ok).to_equal(true)
+        expect(vm.error).to_equal("")
+        expect(vm.logs).to_equal(["P", "2", "1", "true"])
+        expect(vm.dom_index_rebuild_count).to_equal(1)
+        val vm_idx = vm.dom_index.unwrap()
+        expect(vm_idx.text_rev).to_equal(bridge.text_rev())
+        expect(vm_idx.style_rev).to_equal(bridge.style_rev())
+        expect(vm_idx.topology_rev).to_equal(bridge.topology_rev())
+
+    it "resolves insertBefore duplicate-ID promotion and replaceChild without full rebuild":
+        step("Insert a new id='dup' element before the existing first 'dup' and verify document-order ownership")
+        var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+        val html = (
+            "<html><body>" +
+            "<span id='dup' data-ord='existing'>existing</span>" +
+            "<div id='anchor'>anchor</div>" +
+            "</body></html>"
+        )
+        vm.install_document(html_tree_builder_build(html), true)
+        val ok = vm.execute(
+            "val existing = document.getElementById(\"dup\")\n" +
+            "val front = document.createElement(\"p\")\n" +
+            "front.setAttribute(\"id\", \"dup\")\n" +
+            "front.setAttribute(\"data-ord\", \"front\")\n" +
+            "document.body.insertBefore(front, existing)\n" +
+            "print(document.getElementById(\"dup\").getAttribute(\"data-ord\"))\n" +
+            "val repl = document.createElement(\"b\")\n" +
+            "repl.setAttribute(\"id\", \"dup\")\n" +
+            "repl.setAttribute(\"data-ord\", \"replaced\")\n" +
+            "document.body.replaceChild(repl, front)\n" +
+            "print(document.getElementById(\"dup\").getAttribute(\"data-ord\"))\n" +
+            "document.body.removeChild(repl)\n" +
+            "print(document.getElementById(\"dup\").getAttribute(\"data-ord\"))"
+        )
+        expect(ok).to_equal(true)
+        expect(vm.error).to_equal("")
+        expect(vm.logs).to_equal(["front", "replaced", "existing"])
+        expect(vm.dom_index_rebuild_count).to_equal(1)
+
+        step("Verify direct DomIdentityIndex _mark_text_mutated and _mark_style_mutated isolation")
+        var idx = dom_identity_index_build(_build_parity_dom(), _gen(1)).unwrap()
+        val prev_topo = idx.topology_rev
+        val prev_attr = idx.attr_rev
+        idx._mark_text_mutated()
+        expect(idx.text_rev).to_equal(1)
+        expect(idx.topology_rev).to_equal(prev_topo)
+        expect(idx.attr_rev).to_equal(prev_attr)
+        expect(idx.style_rev).to_equal(0)
+        idx._mark_style_mutated()
+        expect(idx.style_rev).to_equal(1)
+        expect(idx.topology_rev).to_equal(prev_topo)
+        expect(idx.attr_rev).to_equal(prev_attr)
+        expect(idx.incremental_sync_count).to_equal(2)
+        expect(idx.full_rebuild_count).to_equal(1)

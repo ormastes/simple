@@ -6,12 +6,14 @@ use std.common.script_host.execution_budget.{ScriptExecutionBudget}
 use std.jit.web_jir_executor.{WebJirCallKind}
 use std.gc_async_mut.gpu.browser_simple_parser_host.{
     ParserModule, ParserFunction, Stmt, StmtKind, Expr, ExprKind,
-    Block, MatchArm, Pattern, PatternKind, Interpolation, BinOp, UnaryOp, AssignOp
+    Block, MatchArm, Pattern, PatternKind, Interpolation, BinOp, UnaryOp, AssignOp,
+    Type, TypeKind
 }
 use std.gc_async_mut.gpu.browser_engine.script.simple_script_jir_lower.{
     SimpleScriptJirState, ss_jir_state_new, SsJirFnDesc, SsJirTopLoopResult,
-    SS_JIR_TY_INT, SS_JIR_TY_FLOAT, SS_JIR_TY_BOOL,
-    ss_jir_try_call_fn, ss_jir_try_top_loop
+    SS_JIR_TY_UNSUPPORTED, SS_JIR_TY_NONE, SS_JIR_TY_INT, SS_JIR_TY_FLOAT, SS_JIR_TY_BOOL,
+    ss_jir_try_call_fn, ss_jir_try_top_loop,
+    ss_jir_is_rejected_fn, ss_jir_compiled_param_tys, ss_jir_f64_to_bits, ss_jir_call_compiled_raw
 }
 
 val SIMPLE_SCRIPT_VM_MAX_DEPTH: i64 = 512
@@ -33,9 +35,7 @@ impl SimpleScriptVal:
     static fn from_int(v: i64) -> SimpleScriptVal:
         SimpleScriptVal(kind: "int", text_val: "", int_val: v, float_val: 0.0, bool_val: v != 0, node_id: -1, items: [])
     static fn from_float(v: f64) -> SimpleScriptVal:
-        var s = "{v}"
-        if s.ends_with(".0"): s = s.substring(0, s.byte_len() - 2)
-        SimpleScriptVal(kind: "float", text_val: s, int_val: v.to_i64(), float_val: v, bool_val: v != 0.0, node_id: -1, items: [])
+        SimpleScriptVal(kind: "float", text_val: "", int_val: v.to_i64(), float_val: v, bool_val: v != 0.0, node_id: -1, items: [])
     static fn from_text(t: text) -> SimpleScriptVal:
         SimpleScriptVal(kind: "text", text_val: t, int_val: 0, float_val: 0.0, bool_val: t != "", node_id: -1, items: [])
     static fn dom(node_id: i64) -> SimpleScriptVal:
@@ -61,7 +61,11 @@ impl SimpleScriptVal:
         true
     fn as_text() -> text:
         if self.kind == "int": return "{self.int_val}"
-        if self.kind == "text" or self.kind == "float": return self.text_val
+        if self.kind == "text": return self.text_val
+        if self.kind == "float":
+            var s = "{self.float_val}"
+            if s.ends_with(".0"): s = s.substring(0, s.byte_len() - 2)
+            return s
         if self.kind == "bool": return if self.bool_val: "true" else: "false"
         if self.kind == "none": return ""
         if self.kind == "dom": return "[BeDomNode:{self.node_id}]"
@@ -104,6 +108,19 @@ fn _ss_find_key_rev(xs: [text], key: text) -> i64:
         if xs[i] == key: return i
         i = i - 1
     -1
+
+fn _ss_ast_type_to_jir_hint(t: Type) -> i64:
+    match t.kind:
+        case TypeKind.Named(name, args):
+            if args.len() > 0: return SS_JIR_TY_UNSUPPORTED
+            if name == "i64" or name == "int": return SS_JIR_TY_INT
+            if name == "f64" or name == "float": return SS_JIR_TY_FLOAT
+            if name == "bool": return SS_JIR_TY_BOOL
+            return SS_JIR_TY_UNSUPPORTED
+        case TypeKind.Infer:
+            return SS_JIR_TY_NONE
+        case _:
+            return SS_JIR_TY_UNSUPPORTED
 
 class SimpleScriptAstStore:
     fns: [SimpleScriptFn]
@@ -174,13 +191,27 @@ impl SimpleScriptAstStore:
     me register_fn(f: SimpleScriptFn) -> i64:
         val idx = self.fns.len()
         self.fns.push(f)
+        var p_hints: [i64] = []
+        var r_hint = SS_JIR_TY_NONE
+        if f.ast_fn.?:
+            val pf = f.ast_fn.unwrap()
+            for p in pf.params:
+                if p.has_type_: p_hints.push(_ss_ast_type_to_jir_hint(p.type_))
+                else: p_hints.push(SS_JIR_TY_NONE)
+            if pf.has_return_type:
+                r_hint = _ss_ast_type_to_jir_hint(pf.return_type)
+        else:
+            for _p in f.params:
+                p_hints.push(SS_JIR_TY_NONE)
         self.jir_fn_descs.push(SsJirFnDesc(
             name: f.name,
             params: f.params,
             body_stmts: f.body_stmts,
             body_expr: f.body_expr,
             has_ast: f.has_ast,
-            closure_env_id: f.closure_env_id
+            closure_env_id: f.closure_env_id,
+            param_type_hints: p_hints,
+            ret_type_hint: r_hint
         ))
         if f.name != "" and not f.name.starts_with("__ss_"):
             if self.fn_index.contains_key(f.name):
@@ -590,32 +621,71 @@ pub fn ss_ast_call_fn_index(mut host: SimpleScriptAstHost, mut store: SimpleScri
         if store.budget.steps_remaining <= 0 or store.budget.is_stopped():
             val _ = store.charge_step()
             return SimpleScriptVal.none()
-        if store.jir_state.coordinator.hotspot.config.allow_jit:
-            var arg_kinds: [text] = []
-            var arg_ints: [i64] = []
-            var arg_floats: [f64] = []
-            var arg_bools: [bool] = []
-            for a in args:
-                arg_kinds.push(a.kind)
-                arg_ints.push(a.int_val)
-                arg_floats.push(a.float_val)
-                arg_bools.push(a.bool_val)
-            val (handled, ret_ty, iv, fv, bv, kind, steps_used, _detail) = ss_jir_try_call_fn(
-                store.jir_state,
-                fn_idx,
-                store.jir_fn_descs,
-                store.fn_index,
-                arg_kinds,
-                arg_ints,
-                arg_floats,
-                arg_bools,
-                store.budget.steps_remaining
-            )
-            val applied = _ss_jir_apply_result(store, ret_ty, iv, fv, bv, kind, steps_used)
-            if applied.0:
-                return applied.1
-            if store.depth_exceeded:
-                return SimpleScriptVal.none()
+        if store.jir_state.coordinator.hotspot.config.allow_jit and not ss_jir_is_rejected_fn(store.jir_state, fn_idx):
+            val (is_comp, param_tys) = ss_jir_compiled_param_tys(store.jir_state, fn_idx)
+            if is_comp:
+                if args.len() >= param_tys.len():
+                    var matched = true
+                    var raw_args: [i64] = []
+                    var ai = 0
+                    while ai < param_tys.len():
+                        val want = param_tys[ai]
+                        val a = args[ai]
+                        if want == SS_JIR_TY_INT:
+                            if a.kind != "int":
+                                matched = false
+                                break
+                            raw_args.push(a.int_val)
+                        elif want == SS_JIR_TY_FLOAT:
+                            if a.kind != "float":
+                                matched = false
+                                break
+                            raw_args.push(ss_jir_f64_to_bits(a.float_val))
+                        else:
+                            if a.kind != "bool":
+                                matched = false
+                                break
+                            raw_args.push(if a.bool_val: 1 else: 0)
+                        ai = ai + 1
+                    if matched:
+                        val (handled, ret_ty, iv, fv, bv, kind, steps_used, _detail) = ss_jir_call_compiled_raw(
+                            store.jir_state,
+                            fn_idx,
+                            store.fn_index,
+                            raw_args,
+                            store.budget.steps_remaining
+                        )
+                        val applied = _ss_jir_apply_result(store, ret_ty, iv, fv, bv, kind, steps_used)
+                        if applied.0:
+                            return applied.1
+                        if store.depth_exceeded:
+                            return SimpleScriptVal.none()
+            else:
+                var arg_kinds: [text] = []
+                var arg_ints: [i64] = []
+                var arg_floats: [f64] = []
+                var arg_bools: [bool] = []
+                for a in args:
+                    arg_kinds.push(a.kind)
+                    arg_ints.push(a.int_val)
+                    arg_floats.push(a.float_val)
+                    arg_bools.push(a.bool_val)
+                val (handled, ret_ty, iv, fv, bv, kind, steps_used, _detail) = ss_jir_try_call_fn(
+                    store.jir_state,
+                    fn_idx,
+                    store.jir_fn_descs,
+                    store.fn_index,
+                    arg_kinds,
+                    arg_ints,
+                    arg_floats,
+                    arg_bools,
+                    store.budget.steps_remaining
+                )
+                val applied = _ss_jir_apply_result(store, ret_ty, iv, fv, bv, kind, steps_used)
+                if applied.0:
+                    return applied.1
+                if store.depth_exceeded:
+                    return SimpleScriptVal.none()
         return ss_ast_call_fn_struct(host, store, store.fns[fn_idx], args, depth)
     SimpleScriptVal.none()
 
