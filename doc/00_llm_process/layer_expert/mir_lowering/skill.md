@@ -1360,18 +1360,19 @@ tree of `struct_deep_fields`. Combine plans only with `intersect_inner`
     direct call of a factory of the same symbol, and a local bound to one.
 - Trap: `lower_block` does not lower the statements after a `return`,
   `break` or `continue`. A lend there is counted by the HIR scan and never
-  confirmed. `object_proof_suffix_skipped` records the skip, and the count
-  check of a released local then accepts fewer confirmations in that whole
-  function (a relaxation of the slice-2 check). By reading, slice 2 reports
-  `val p = Pt(..); return take(p); take(p)` as a failed proof; that was not
-  run. The spec pins the new behaviour (`k_dead_local`).
-- Guard: a method body with a direct call of a method symbol (no receiver)
-  is never summarized (`rsf_body_calls_symbol_in_v1`), since `self` could be
-  handed on with no mention. Whether the frontend can produce that call was
-  not established: in the spec `stash()` inside a method emitted no call.
-- Trap: a method named like a builtin may not be `InstanceMethod` in HIR. In
-  the spec one of `len`, `is_empty`, `get`, `contains`, `push`, `first`,
-  `slice`, `map`, `unwrap` is kept for that reason. It only leaks.
+  confirmed. (Follow-up 2026-12-04) `note_object_lends_skipped_v1` counts,
+  per released sym (`object_lend_symbol`), the lends inside each dropped
+  suffix into `object_lend_skipped`; the end-of-function backstop accepts a
+  shortfall of exactly that sym's own skipped lends, never another sym's
+  (spec pins `k_dead_local` and a direct backstop case).
+- (Follow-up 2026-12-04) A receiver-less call `stash()` in a method lowers to
+  `Call(Error)` in HIR (probed), a body hazard, so such a method is never
+  summarized; the dead `rsf_body_calls_symbol_in_v1` guard was deleted.
+- Trap: `len` is in `am_call_name_intercepted` (the free call `len(x)`), so
+  `rsf_name_eligible_v1` refused a user method `len` — HIR does resolve
+  `b.len()` on a class as `InstanceMethod`. (Follow-up 2026-12-04) instance
+  methods use `rsf_instance_method_name_eligible_v1`, which admits `len`;
+  builtin `.len()` on arrays/text never resolves to a user method.
 - Trap: a method and a free function of one name have different link names
   (`app.main.Pt.sum`, `app.main.sum`). Two methods with one link name
   (overloads) drop each other.
