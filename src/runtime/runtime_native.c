@@ -9098,6 +9098,17 @@ int64_t rt_any_to_int(int64_t value) {
     return rt_value_unbox_int(value);
 }
 
+/* Erased-receiver text-aware `.to_int()` (owner decision 2026-12-04): TAGGED
+ * result matching the interpreter. Text -> the tagged int or NIL (None) like
+ * rt_string_parse_int; any other tagged value -> its tagged int (a float
+ * truncates). `.to_i64()` keeps rt_any_to_int. Twin: Rust runtime
+ * value/collections.rs rt_any_to_int_opt. */
+int64_t rt_string_parse_int(int64_t string);
+int64_t rt_any_to_int_opt(int64_t value) {
+    if (rt_core_as_string(value)) return rt_string_parse_int(value);
+    return rt_value_int(rt_any_to_int(value));
+}
+
 /* `v as <int>` with `v: any`: rt_any_to_int, except TEXT takes the CAST
  * contract of rt_value_as_int (one code point -> that code point, longer text
  * -> lenient parse) instead of the `.to_i64()` parse. `char_at` has no static
