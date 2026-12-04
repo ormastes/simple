@@ -1,5 +1,7 @@
 #!/bin/sh
 set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 script_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/simple-native-continuation-test.XXXXXX")
 mkdir -p "$tmp/scripts" "$tmp/source" "$tmp/artifacts"
@@ -7,13 +9,13 @@ cp "$script_root/continue-provisional-native-tests.shs" "$tmp/scripts/"
 sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 printf '{"state":"terminal","exit_code":3,"threads_each":40,"admitted":false,"producer_sha256":"%s"}\n' "$sha" >"$tmp/terminal.json"
 printf 'producer_sha256=%s\nruntime_snapshot_sha256=%s\n' "$sha" "$sha" >"$tmp/receipt"
-case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) suffix=.exe ;; *) suffix= ;; esac
+suffix=$(host_exe_suffix 2>/dev/null) || suffix=
 for backend in llvm cranelift; do
   for product in full-cli test-runner; do
     mkdir -p "$tmp/artifacts/phase4/binaries/$backend/$product/bin"
     case "$product" in full-cli) name=simple ;; *) name=simple_test_runner ;; esac
     printf 'original product\n' >"$tmp/artifacts/phase4/binaries/$backend/$product/bin/$name$suffix"
-    product_sha=$(sha256sum "$tmp/artifacts/phase4/binaries/$backend/$product/bin/$name$suffix" | cut -d ' ' -f 1)
+    product_sha=$(host_sha256_file "$tmp/artifacts/phase4/binaries/$backend/$product/bin/$name$suffix" || :)
     printf 'phase4_%s_%s_status=SUCCEEDED\nphase4_%s_%s=%s\n' "$backend" "$product" "$backend" "$product" "$product_sha" >>"$tmp/receipt"
   done
 done
@@ -23,12 +25,12 @@ cat >"$tmp/scripts/verify-provisional-run.shs" <<'VERIFY'
 #!/bin/sh
 set -eu
 for arg in "$@"; do case "$arg" in --root=*) root=${arg#*=} ;; --receipt=*) receipt=${arg#*=} ;; esac; done
-case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) suffix=.exe ;; *) suffix= ;; esac
+suffix=$(host_exe_suffix 2>/dev/null) || suffix=
 for backend in llvm cranelift; do
   for product in full-cli test-runner; do
     case "$product" in full-cli) name=simple ;; *) name=simple_test_runner ;; esac
     expected=$(sed -n "s/^phase4_${backend}_${product}=//p" "$receipt")
-    actual=$(sha256sum "$root/phase4/binaries/$backend/$product/bin/$name$suffix" | cut -d ' ' -f 1)
+    actual=$(host_sha256_file "$root/phase4/binaries/$backend/$product/bin/$name$suffix" || :)
     [ "$expected" = "$actual" ] || exit 1
   done
 done
