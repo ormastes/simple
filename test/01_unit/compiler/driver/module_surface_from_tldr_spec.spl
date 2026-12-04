@@ -357,3 +357,56 @@ describe "TLDR fail-closed guards and multiline const / pub impl support":
         expect(surf.unwrap().impls.len()).to_equal(1)
         expect(par_had_error_get()).to_equal(false)
         expect(par_had_error_mirror_get()).to_equal(false)
+
+# Extern-only module: a bodyless extern without `->` returns Unit, so its
+# summary carries the whole contract (no body inference involved).
+val SOURCE_EXTERN_NO_ARROW: text = """
+extern fn rt_probe_free(handle: i64)
+extern fn rt_probe_len(handle: i64) -> i64
+pub extern fn rt_probe_reset()
+
+pub fn probe_len(handle: i64) -> i64:
+    rt_probe_len(handle)
+"""
+
+# Mixed: an extern no-arrow fn next to an untyped non-extern fn, whose return
+# type is inferred from its body and therefore not carried by the summary.
+val SOURCE_EXTERN_AND_UNTYPED: text = """
+extern fn rt_probe_free(handle: i64)
+
+pub fn untyped_helper(x: i64):
+    rt_probe_free(x)
+"""
+
+describe "TLDR summary admits extern fns without a return arrow":
+    it "builds the surface and matches the source-parsed surface exactly":
+        val rows = tldr_summary_entries_v1("test.extern_noarrow", SOURCE_EXTERN_NO_ARROW)
+        val stub = module_surface_tldr_stub_module_v1("test.extern_noarrow", rows)
+        expect(stub.is_some()).to_equal(true)
+        val parsed = parse_and_build_module(SOURCE_EXTERN_NO_ARROW, "test/extern_noarrow.spl")
+        expect(module_surface_canonical_digest_v1(stub.unwrap())).to_equal(module_surface_canonical_digest_v1(parsed))
+        val source_file = SourceFile(path: "test/extern_noarrow.spl", module_name: "test.extern_noarrow", content: SOURCE_EXTERN_NO_ARROW)
+        val source_surface = module_surface_from_owner(ModuleSurfaceParserOwner.new(parsed), source_file, 0).unwrap()
+        val tldr_result = module_surface_from_tldr_v1("test.extern_noarrow", rows)
+        expect(tldr_result.is_some()).to_equal(true)
+        val tldr_surface = tldr_result.unwrap()
+        expect(tldr_surface.semantic_hash0).to_equal(source_surface.semantic_hash0)
+        expect(tldr_surface.semantic_hash1).to_equal(source_surface.semantic_hash1)
+        expect(tldr_surface.semantic_hash2).to_equal(source_surface.semantic_hash2)
+        expect(tldr_surface.semantic_hash3).to_equal(source_surface.semantic_hash3)
+        var source_shapes: [text] = []
+        for c in source_surface.callable_values:
+            source_shapes.push("{c.name}->{c.return_type_name} ret={c.has_return_type} pub={c.is_public}")
+        var tldr_shapes: [text] = []
+        for c in tldr_surface.callable_values:
+            tldr_shapes.push("{c.name}->{c.return_type_name} ret={c.has_return_type} pub={c.is_public}")
+        # Summary rows are ordered by name, the source by position: compare as sets.
+        expect(tldr_shapes.len()).to_equal(source_shapes.len())
+        for shape in source_shapes:
+            expect(tldr_shapes.contains(shape)).to_equal(true)
+        expect(tldr_surface.callable_names.contains("rt_probe_free")).to_equal(true)
+
+    it "still fails closed when a non-extern fn lacks a return arrow":
+        val rows = tldr_summary_entries_v1("test.extern_mixed", SOURCE_EXTERN_AND_UNTYPED)
+        expect(module_surface_tldr_stub_source_v1(rows).is_none()).to_equal(true)
+        expect(module_surface_from_tldr_v1("test.extern_mixed", rows).is_none()).to_equal(true)
