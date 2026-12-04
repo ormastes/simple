@@ -604,6 +604,26 @@ impl HirLowering:
                 case _:
                     return
 
+    # True when `rhs` is an arrow-update call (`x->m(a)`, no `?`) whose method
+    # is declared to return unit, so there is no result to store.
+    me arrow_update_returns_unit(rhs: HirExpr) -> bool:
+        if not rhs.arrow_update:
+            return false
+        match rhs.kind:
+            case HirExprKind.MethodCall(receiver, method, _, resolution):
+                val method_sym = self.resolve_method_call_arity_symbol_id(resolution, receiver, method)
+                if method_sym < 0:
+                    return false
+                if val fn_ty = self.symbols.get_symbol_type_raw(method_sym):
+                    match fn_ty.kind:
+                        case HirTypeKind.Function(_, ret, _):
+                            match ret.kind:
+                                case HirTypeKind.Unit: return true
+                                case _: return false
+                        case _: return false
+            case _: ()
+        false
+
     me lower_hir_assignment_kind(target: Expr, op: AssignOp?, value: Expr, span: Span) -> HirStmtKind:
         val discard = match target.kind:
             case ExprKind.Ident(name): name == "_"
@@ -635,6 +655,8 @@ impl HirLowering:
                     if accessor_pure_receiver_path(acc_base_e):
                         val acc_hir_base = self.lower_hir_expr(acc_base_e)
                         val acc_rhs = self.lower_hir_expr(value)
+                        if self.arrow_update_returns_unit(acc_rhs):
+                            return HirStmtKind.Expr(acc_rhs)
                         if val acc_call = self.lower_accessor_write(acc_hir_base, acc_name, acc_rhs, hir_op, span):
                             return acc_call
                         val acc_lhs = self.lower_hir_expr(target)
@@ -644,6 +666,10 @@ impl HirLowering:
         val lhs = self.lower_hir_expr(target)
         self.flag_immutable_view_write(lhs, span)
         val rhs = self.lower_hir_expr(value)
+        # `x->m(a)` with a unit-returning (in-place) `m` keeps the already
+        # mutated place: run the call once, store nothing (seed parity, #14125).
+        if self.arrow_update_returns_unit(rhs):
+            return HirStmtKind.Expr(rhs)
         # Preserve the optional operator through the declared optional slot:
         # absence means a plain write; presence means a compound assignment.
         HirStmtKind.Assign(lhs, hir_op, rhs)
