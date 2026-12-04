@@ -10,6 +10,7 @@ use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gpu.engine2d.color.{color_a, color_b, color_g, color_r, rgba}
 use std.gc_async_mut.gpu.engine2d.gradient_tiles.{rounded_rect_coverage256}
 use std.common.math.math.{math_cos, math_sin, MATH_PI}
+use std.common.encoding.sfnt_glyf.{sfnt_aaa_fill_path_part_coverage}
 
 val _E2D_BOX_MAX_STYLE_VALUE_BYTES: i64 = 65536
 val _E2D_BOX_MAX_SHADOW_LAYERS: i32 = 24
@@ -2712,8 +2713,657 @@ fn engine2d_draw_ir_render_aa_rrect_fill(
     eng = _e2d_corner_table_blend(eng, color, _rrf_block(cells, 2 * n, r), r, 256u32, x + width - r, y + height - r, false, false)
     _e2d_corner_table_blend(eng, color, _rrf_block(cells, 3 * n, r), r, 256u32, x, y + height - r, false, false)
 
+# ---------------------------------------------------------------------------
+# Stroked rounded border (Blink GraphicsContext::FillDRRect, "simple" DRRect).
+# A border of one width, one colour and isotropic corners whose inner radius
+# is the outer one minus the width is painted as ONE stroked rrect: the
+# outer rrect inset by width / 2, radius r - width / 2, stroke width `width`
+# (butt cap, miter join). Skia's CPU raster runs SkStroke (each conic corner
+# offset into quads, SkPathStroker::conicStroke) and fills the two contours
+# with analytic AA in one non-convex nonzero walk (SkScan_AAAPath). Two
+# separate rrect fills (outer minus inner) differ on every corner pixel.
+# ---------------------------------------------------------------------------
+
+# SK_ScalarRoot2Over2 as f32: SkPath::addRRect's conic weight.
+val _E2D_STROKE_CONIC_W: f64 = 0.7071067690849304
+
+fn _e2d_sf(v: f64) -> f64:
+    ((v as f32) as f64)
+
+# Whether `engine2d_draw_ir_render_stroked_rrect_border` owns this border:
+# Blink's IsSimpleDRRect (same width on every side, isotropic corners, inner
+# radius = outer - width, i.e. outer radius > width here) and one colour.
+# A width of 1 device px is a hairline (`SkDrawTreatAsHairline`), not a stroke.
+# @allow(primitive_api): device-px widths, colours and box size
+pub fn engine2d_draw_ir_stroked_rrect_border(widths: [i32], colors: [u32], width: i32, height: i32, corners: Engine2dDrawIrCornerRadii) -> bool:
+    val w = widths[0]
+    if w < 2 or widths[1] != w or widths[2] != w or widths[3] != w:
+        return false
+    if colors[1] != colors[0] or colors[2] != colors[0] or colors[3] != colors[0]:
+        return false
+    if ((colors[0] >> 24) & 0xFFu32) == 0u32:
+        return false
+    val raw: [i32] = [corners.top_left, corners.top_right, corners.bottom_right, corners.bottom_left]
+    # cpu-lane-loop-ok: the four corner radii
+    for r0 in raw:
+        val r = _e2d_box_corner_radius(r0, width, height)
+        if r <= w:
+            return false
+        # A clamped radius is exact only for a uniform pill (CSS scales all
+        # four radii by one factor) whose short side is even.
+        if r != r0 and (raw[0] != raw[1] or raw[0] != raw[2] or raw[0] != raw[3] or (r * 2 != width and r * 2 != height)):
+            return false
+    true
+
+# Conic point, tangent (SkConic::evalAt / evalTangentAt) and the stroke's
+# offset point at t (SkPathStroker::conicPerpRay / setRayPts):
+# [on_x, on_y, tangent_x, tangent_y, curve_x, curve_y]; `flip` +1 outer, -1 inner.
+fn _e2d_conic_perp(c: [f64], t: f64, flip: f64, hw: f64) -> [f64]:
+    val w = c[6]
+    val u = 1.0 - t
+    val den = u * u + 2.0 * w * t * u + t * t
+    val ptx = _e2d_sf((u * u * c[0] + 2.0 * w * t * u * c[2] + t * t * c[4]) / den)
+    val pty = _e2d_sf((u * u * c[1] + 2.0 * w * t * u * c[3] + t * t * c[5]) / den)
+    var dx = 0.0
+    var dy = 0.0
+    if (t == 0.0 and c[0] == c[2] and c[1] == c[3]) or (t == 1.0 and c[2] == c[4] and c[3] == c[5]):
+        dx = c[4] - c[0]
+        dy = c[5] - c[1]
+    else:
+        val p20x = c[4] - c[0]
+        val p20y = c[5] - c[1]
+        val cx = w * (c[2] - c[0])
+        val cy = w * (c[3] - c[1])
+        val ax = w * p20x - p20x
+        val ay = w * p20y - p20y
+        val bx = p20x - cx - cx
+        val by = p20y - cy - cy
+        dx = (ax * t + bx) * t + cx
+        dy = (ay * t + by) * t + cy
+    if dx == 0.0 and dy == 0.0:
+        dx = c[4] - c[0]
+        dy = c[5] - c[1]
+    val len = (dx * dx + dy * dy).sqrt()
+    if len > 0.0:
+        dx = _e2d_sf(dx * hw / len)
+        dy = _e2d_sf(dy * hw / len)
+    else:
+        dx = hw
+        dy = 0.0
+    [_e2d_sf(ptx + flip * dy), _e2d_sf(pty - flip * dx), dx, dy, ptx, pty]
+
+# pt_to_tangent_line: squared distance from p to the ray s + tangent * t, t in [0, 1].
+fn _e2d_pt_tan_dist(px: f64, py: f64, sx: f64, sy: f64, tx: f64, ty: f64) -> f64:
+    val numer = tx * (px - sx) + ty * (py - sy)
+    val denom = tx * tx + ty * ty
+    val t = numer / denom
+    if t >= 0.0 and t <= 1.0:
+        val hx = sx + tx * t - px
+        val hy = sy + ty * t - py
+        return hx * hx + hy * hy
+    (px - sx) * (px - sx) + (py - sy) * (py - sy)
+
+fn _e2d_quad_at(q: [f64], t: f64) -> [f64]:
+    val u = 1.0 - t
+    [u * u * q[0] + 2.0 * t * u * q[2] + t * t * q[4], u * u * q[1] + 2.0 * t * u * q[3] + t * t * q[5]]
+
+# sharp_angle: the stroke quad's two control legs point the same way.
+fn _e2d_quad_sharp(q: [f64]) -> bool:
+    (q[2] - q[0]) * (q[2] - q[4]) + (q[3] - q[1]) * (q[3] - q[5]) > 0.0
+
+# SkFindUnitQuadRoots via valid_unit_divide: roots strictly inside (0, 1).
+fn _e2d_unit_div(numer: f64, denom: f64) -> [f64]:
+    var n = numer
+    var d = denom
+    if n < 0.0:
+        n = -n
+        d = -d
+    if d == 0.0 or n == 0.0 or n >= d:
+        return []
+    val r = _e2d_sf(n / d)
+    if r == 0.0:
+        return []
+    [r]
+
+fn _e2d_unit_quad_roots(a: f64, b: f64, c: f64) -> [f64]:
+    if a == 0.0:
+        return _e2d_unit_div(-c, b)
+    val dr = b * b - 4.0 * a * c
+    if dr < 0.0:
+        return []
+    val r = _e2d_sf(dr.sqrt())
+    val q = if b < 0.0: -(b - r) / 2.0 else: -(b + r) / 2.0
+    var roots = _e2d_unit_div(q, a)
+    # cpu-lane-loop-ok: a few clipped stroke values (at most 21)
+    for v in _e2d_unit_div(c, q):
+        roots.push(v)
+    if roots.len() == 2:
+        if roots[0] > roots[1]:
+            return [roots[1], roots[0]]
+        if roots[0] == roots[1]:
+            return [roots[0]]
+    roots
+
+# SkPathStroker::strokeCloseEnough: 1 quad, 0 split. `ray` = conicPerpRay at
+# the mid t (offset point, curve point); tolerance `inv` = 1 / (4 resScale).
+fn _e2d_stroke_close_enough(q: [f64], ray: [f64], inv: f64) -> i32:
+    val mid = _e2d_quad_at(q, 0.5)
+    val ddx = ray[0] - mid[0]
+    val ddy = ray[1] - mid[1]
+    if ddx * ddx + ddy * ddy <= inv * inv:
+        return if _e2d_quad_sharp(q): 0 else: 1
+    val xmin = q[0].min(q[2]).min(q[4])
+    val xmax = q[0].max(q[2]).max(q[4])
+    val ymin = q[1].min(q[3]).min(q[5])
+    val ymax = q[1].max(q[3]).max(q[5])
+    if ray[0] + inv < xmin or ray[0] - inv > xmax or ray[1] + inv < ymin or ray[1] - inv > ymax:
+        return 0
+    val vx = ray[4] - ray[0]
+    val vy = ray[5] - ray[1]
+    val r0 = vx * (q[1] - ray[1]) - vy * (q[0] - ray[0])
+    val r1 = vx * (q[3] - ray[1]) - vy * (q[2] - ray[0])
+    val r2 = vx * (q[5] - ray[1]) - vy * (q[4] - ray[0])
+    val roots = _e2d_unit_quad_roots(r2 + r0 - 2.0 * r1, 2.0 * (r1 - r0), r0)
+    if roots.len() != 1:
+        return 0
+    val qp = _e2d_quad_at(q, roots[0])
+    val err = inv * (1.0 - (roots[0] - 0.5).abs() * 2.0)
+    val ex = ray[0] - qp[0]
+    val ey = ray[1] - qp[1]
+    if ex * ex + ey * ey <= err * err:
+        return if _e2d_quad_sharp(q): 0 else: 1
+    0
+
+# SkPathStroker::conicStroke over [t0, t1] of one side: segments of 5 values
+# [kind, x1, y1, x2, y2] (kind 2 quad: control, end; kind 1 line: end).
+# `s` / `e` carry a parent's start / end (offset point + tangent) or [].
+fn _e2d_conic_stroke(c: [f64], flip: f64, hw: f64, t0: f64, t1: f64, s: [f64], e: [f64], depth: i32) -> [f64]:
+    val inv = 0.25
+    val sp = if s.len() >= 4: s else: _e2d_conic_perp(c, t0, flip, hw)
+    val ep = if e.len() >= 4: e else: _e2d_conic_perp(c, t1, flip, hw)
+    val ax = sp[2]
+    val ay = sp[3]
+    val bx = ep[2]
+    val by = ep[3]
+    val denom = _e2d_sf(ax * by - ay * bx)
+    # intersectRay (kCtrlPt): 0 split, 1 quad, 2 degenerate.
+    var kind = 2
+    var cx = 0.0
+    var cy = 0.0
+    if denom != 0.0:
+        val abx = sp[0] - ep[0]
+        val aby = sp[1] - ep[1]
+        val na = _e2d_sf(bx * aby - by * abx)
+        val nb = _e2d_sf(ax * aby - ay * abx)
+        if (na >= 0.0) == (nb >= 0.0):
+            val d1 = _e2d_pt_tan_dist(sp[0], sp[1], ep[0], ep[1], bx, by)
+            val d2 = _e2d_pt_tan_dist(ep[0], ep[1], sp[0], sp[1], ax, ay)
+            kind = if d1.max(d2) <= inv * inv: 2 else: 0
+        else:
+            val ra = _e2d_sf(na / denom)
+            cx = _e2d_sf(sp[0] + ax * ra)
+            cy = _e2d_sf(sp[1] + ay * ra)
+            kind = 1
+    if kind == 1:
+        val q: [f64] = [sp[0], sp[1], cx, cy, ep[0], ep[1]]
+        kind = _e2d_stroke_close_enough(q, _e2d_conic_perp(c, (t0 + t1) * 0.5, flip, hw), inv)
+    if kind == 1:
+        return [2.0, cx, cy, ep[0], ep[1]]
+    if kind == 2 or depth >= 33:
+        return [1.0, ep[0], ep[1], 0.0, 0.0]
+    val tm = (t0 + t1) * 0.5
+    val none: [f64] = []
+    var out = _e2d_conic_stroke(c, flip, hw, t0, tm, sp, none, depth + 1)
+    # cpu-lane-loop-ok: a few clipped stroke values (at most 21)
+    for v in _e2d_conic_stroke(c, flip, hw, tm, t1, none, ep, depth + 1):
+        out.push(v)
+    out
+
+# The four corner conics of the stroke's centre rrect (the box inset by hw,
+# radius r - hw), SkPath::addRRect CW order: TL, TR, BR, BL. 7 values each
+# (p0, p1, p2, weight).
+fn _e2d_stroke_corner_conic(corner: i32, l: f64, t: f64, rr: f64, b: f64, rc: f64) -> [f64]:
+    val w = _E2D_STROKE_CONIC_W
+    if corner == 0:
+        return [l, t + rc, l, t, l + rc, t, w]
+    if corner == 1:
+        return [rr - rc, t, rr, t, rr, t + rc, w]
+    if corner == 2:
+        return [rr, b - rc, rr, b, rr - rc, b, w]
+    [l + rc, b, l, b, l, b - rc, w]
+
+# Closed path of one corner block: outer offset quads forward, the block edge
+# over to the inner contour, inner quads backward, the other block edge back
+# (both block edges lie on integer px). Points relative to (ox, oy), as
+# (verbs, xs, ys) for `sfnt_aaa_fill_path_part_coverage`.
+fn _e2d_corner_stroke_path(c: [f64], hw: f64, ox: f64, oy: f64) -> ([i64], [f64], [f64]):
+    val none: [f64] = []
+    val outer = _e2d_conic_stroke(c, 1.0, hw, 0.0, 1.0, none, none, 0)
+    val inner = _e2d_conic_stroke(c, -1.0, hw, 0.0, 1.0, none, none, 0)
+    val o0 = _e2d_conic_perp(c, 0.0, 1.0, hw)
+    val i0 = _e2d_conic_perp(c, 0.0, -1.0, hw)
+    var verbs: [i64] = [0]
+    var xs: [f64] = [o0[0] - ox]
+    var ys: [f64] = [o0[1] - oy]
+    var k = 0
+    # cpu-lane-loop-ok: the few stroke quads of one corner
+    while k < outer.len():
+        if outer[k] == 2.0:
+            verbs.push(2)
+            xs.push(outer[k + 1] - ox)
+            ys.push(outer[k + 2] - oy)
+            xs.push(outer[k + 3] - ox)
+            ys.push(outer[k + 4] - oy)
+        else:
+            verbs.push(1)
+            xs.push(outer[k + 1] - ox)
+            ys.push(outer[k + 2] - oy)
+        k = k + 5
+    # Inner end points: start, then each segment's end.
+    var ipx: [f64] = [i0[0]]
+    var ipy: [f64] = [i0[1]]
+    k = 0
+    # cpu-lane-loop-ok: the inner stroke segments of one corner
+    while k < inner.len():
+        if inner[k] == 2.0:
+            ipx.push(inner[k + 3])
+            ipy.push(inner[k + 4])
+        else:
+            ipx.push(inner[k + 1])
+            ipy.push(inner[k + 2])
+        k = k + 5
+    val m = ipx.len() - 1
+    verbs.push(1)
+    xs.push(ipx[m] - ox)
+    ys.push(ipy[m] - oy)
+    var j = m - 1
+    # cpu-lane-loop-ok: the inner stroke quads of one corner, reversed
+    while j >= 0:
+        val s = j * 5
+        if inner[s] == 2.0:
+            verbs.push(2)
+            xs.push(inner[s + 1] - ox)
+            ys.push(inner[s + 2] - oy)
+        else:
+            verbs.push(1)
+        xs.push(ipx[j] - ox)
+        ys.push(ipy[j] - oy)
+        j = j - 1
+    (verbs, xs, ys)
+
+# --- SkEdgeClipper (lines and quads) --------------------------------------
+# Chrome rasterises a page in 256 x 256 tiles that overlap by one border
+# texel (cc TilingData, border_texels 1): tile i owns device px
+# [254 i + (i > 0), 254 i + 255) and is rastered under the clip
+# [254 i, 254 i + 256). A path not contained in that clip gets its edges
+# clipped (SkEdgeClipper: a quad is chopped at the clip line, so its
+# forward-differenced chords restart there), which moves the AA of a corner
+# that straddles a tile edge. Segments: 7 values [kind, x0, y0, x1, y1, x2, y2]
+# (kind 1 line x0..x1, kind 2 quad x0..x2).
+
+val _E2D_TILE_PITCH: i32 = 254
+
+fn _e2d_tile_index(p: i32) -> i32:
+    if p <= 0:
+        return 0
+    (p - 1) / _E2D_TILE_PITCH
+
+# SkChopQuadAt: the 5 points (10 values) of the quad split at t.
+fn _e2d_chop_quad(q: [f64], t: f64) -> [f64]:
+    val p01x = _e2d_sf(q[0] + (q[2] - q[0]) * t)
+    val p01y = _e2d_sf(q[1] + (q[3] - q[1]) * t)
+    val p12x = _e2d_sf(q[2] + (q[4] - q[2]) * t)
+    val p12y = _e2d_sf(q[3] + (q[5] - q[3]) * t)
+    [q[0], q[1], p01x, p01y, _e2d_sf(p01x + (p12x - p01x) * t), _e2d_sf(p01y + (p12y - p01y) * t), p12x, p12y, q[4], q[5]]
+
+# SkChopQuadAtXExtrema / YExtrema (`axis` 0 x, 1 y): 1 or 2 monotonic quads.
+fn _e2d_quad_mono(q: [f64], axis: i32) -> [[f64]]:
+    val a = q[axis]
+    var b = q[2 + axis]
+    val c = q[4 + axis]
+    val ab = a - b
+    val bc = if ab < 0.0: c - b else: b - c
+    if ab == 0.0 or bc < 0.0:
+        val t = _e2d_unit_div(a - b, a - b - b + c)
+        if t.len() == 1:
+            var d = _e2d_chop_quad(q, t[0])
+            d[2 + axis] = d[4 + axis]
+            d[6 + axis] = d[4 + axis]
+            return [[d[0], d[1], d[2], d[3], d[4], d[5]], [d[4], d[5], d[6], d[7], d[8], d[9]]]
+        b = if (a - b).abs() < (b - c).abs(): a else: c
+    var m: [f64] = [q[0], q[1], q[2], q[3], q[4], q[5]]
+    m[2 + axis] = b
+    [m]
+
+# chopMonoQuadAt: t where the monotonic quad's `axis` coordinate is `target`.
+fn _e2d_mono_quad_t(q: [f64], axis: i32, target: f64) -> [f64]:
+    val c0 = q[axis]
+    val c1 = q[2 + axis]
+    val c2 = q[4 + axis]
+    val roots = _e2d_unit_quad_roots(c0 - c1 - c1 + c2, 2.0 * (c1 - c0), c0 - target)
+    if roots.len() == 0:
+        return []
+    [roots[0]]
+
+fn _e2d_seg_vline(x: f64, y0: f64, y1: f64, reverse: bool) -> [f64]:
+    if reverse:
+        return [1.0, x, y1, x, y0, 0.0, 0.0]
+    [1.0, x, y0, x, y1, 0.0, 0.0]
+
+fn _e2d_seg_quad(p: [f64], reverse: bool) -> [f64]:
+    if reverse:
+        return [2.0, p[4], p[5], p[2], p[3], p[0], p[1]]
+    [2.0, p[0], p[1], p[2], p[3], p[4], p[5]]
+
+# SkEdgeClipper::clipMonoQuad (can cull to the right).
+fn _e2d_clip_mono_quad(src: [f64], cl: f64, ct: f64, cr: f64, cb: f64) -> [f64]:
+    var out: [f64] = []
+    var reverse = src[1] > src[5]
+    var p: [f64] = if reverse: [src[4], src[5], src[2], src[3], src[0], src[1]] else: [src[0], src[1], src[2], src[3], src[4], src[5]]
+    if p[5] <= ct or p[1] >= cb:
+        return out
+    # chop_quad_in_Y
+    if p[1] < ct:
+        val t = _e2d_mono_quad_t(p, 1, ct)
+        if t.len() == 1:
+            val d = _e2d_chop_quad(p, t[0])
+            p = [d[4], ct, d[6], d[7].max(ct), d[8], d[9]]
+        else:
+            p = [p[0], p[1].max(ct), p[2], p[3].max(ct), p[4], p[5].max(ct)]
+    if p[5] > cb:
+        val t = _e2d_mono_quad_t(p, 1, cb)
+        if t.len() == 1:
+            val d = _e2d_chop_quad(p, t[0])
+            p = [d[0], d[1], d[2], d[3].min(cb), d[4], cb]
+        else:
+            p = [p[0], p[1].min(cb), p[2], p[3].min(cb), p[4], p[5].min(cb)]
+    if p[0] > p[4]:
+        p = [p[4], p[5], p[2], p[3], p[0], p[1]]
+        reverse = not reverse
+    if p[4] <= cl:
+        return _e2d_seg_vline(cl, p[1], p[5], reverse)
+    if p[0] >= cr:
+        return out
+    if p[0] < cl:
+        val t = _e2d_mono_quad_t(p, 0, cl)
+        if t.len() == 1:
+            val d = _e2d_chop_quad(p, t[0])
+            # cpu-lane-loop-ok: a few clipped stroke values (at most 21)
+            for v in _e2d_seg_vline(cl, d[1], d[5], reverse):
+                out.push(v)
+            p = [cl, d[5], d[6].max(cl), d[7], d[8], d[9]]
+        else:
+            return _e2d_seg_vline(cl, p[1], p[5], reverse)
+    if p[4] > cr:
+        val t = _e2d_mono_quad_t(p, 0, cr)
+        if t.len() == 1:
+            val d = _e2d_chop_quad(p, t[0])
+            # cpu-lane-loop-ok: a few clipped stroke values (at most 21)
+            for v in _e2d_seg_quad([d[0], d[1], d[2].min(cr), d[3], cr, d[5]], reverse):
+                out.push(v)
+            # cpu-lane-loop-ok: a few clipped stroke values (at most 21)
+            for v in _e2d_seg_vline(cr, d[5], d[9], reverse):
+                out.push(v)
+        else:
+            # cpu-lane-loop-ok: a few clipped stroke values (at most 21)
+            for v in _e2d_seg_quad([p[0], p[1], p[2].min(cr), p[3], p[4].min(cr), p[5]], reverse):
+                out.push(v)
+    else:
+        # cpu-lane-loop-ok: a few clipped stroke values (at most 21)
+        for v in _e2d_seg_quad(p, reverse):
+            out.push(v)
+    out
+
+# SkLineClipper::ClipLine (can cull to the right).
+fn _e2d_clip_line(x0: f64, y0: f64, x1: f64, y1: f64, cl: f64, ct: f64, cr: f64, cb: f64) -> [f64]:
+    val lo_y = y0.min(y1)
+    val hi_y = y0.max(y1)
+    if hi_y <= ct or lo_y >= cb:
+        return []
+    # x at a horizontal, in double, pinned to the segment's x range.
+    var ax = x0
+    var ay = y0
+    var bx = x1
+    var by = y1
+    val dy = y1 - y0
+    if y0 < y1:
+        if ay < ct:
+            ax = if dy.abs() < 0.000244140625: (x0 + x1) * 0.5 else: _e2d_sf((x0 + (ct - y0) * (x1 - x0) / dy).max(x0.min(x1)).min(x0.max(x1)))
+            ay = ct
+        if by > cb:
+            bx = if dy.abs() < 0.000244140625: (x0 + x1) * 0.5 else: _e2d_sf((x0 + (cb - y0) * (x1 - x0) / dy).max(x0.min(x1)).min(x0.max(x1)))
+            by = cb
+    else:
+        if by < ct:
+            bx = if dy.abs() < 0.000244140625: (x0 + x1) * 0.5 else: _e2d_sf((x0 + (ct - y0) * (x1 - x0) / dy).max(x0.min(x1)).min(x0.max(x1)))
+            by = ct
+        if ay > cb:
+            ax = if dy.abs() < 0.000244140625: (x0 + x1) * 0.5 else: _e2d_sf((x0 + (cb - y0) * (x1 - x0) / dy).max(x0.min(x1)).min(x0.max(x1)))
+            ay = cb
+    val reverse = not (x0 < x1)
+    val lx = if reverse: bx else: ax
+    val ly = if reverse: by else: ay
+    val rx = if reverse: ax else: bx
+    val ry = if reverse: ay else: by
+    if rx <= cl:
+        return [1.0, cl, ay, cl, by, 0.0, 0.0]
+    if lx >= cr:
+        return []
+    # Sorted left -> right; at most 3 points.
+    var px: [f64] = []
+    var py: [f64] = []
+    val dx = rx - lx
+    if lx < cl:
+        px.push(cl)
+        py.push(ly)
+        px.push(cl)
+        py.push(if dx.abs() < 0.000244140625: (ly + ry) * 0.5 else: _e2d_sf((ly + (cl - lx) * (ry - ly) / dx).max(ly.min(ry)).min(ly.max(ry))))
+    else:
+        px.push(lx)
+        py.push(ly)
+    if rx > cr:
+        px.push(cr)
+        py.push(if dx.abs() < 0.000244140625: (ly + ry) * 0.5 else: _e2d_sf((ly + (cr - lx) * (ry - ly) / dx).max(ly.min(ry)).min(ly.max(ry))))
+        px.push(cr)
+        py.push(ry)
+    else:
+        px.push(rx)
+        py.push(ry)
+    var out: [f64] = []
+    var i = 0
+    # cpu-lane-loop-ok: at most 3 clipped pieces of one line
+    while i + 1 < px.len():
+        if reverse:
+            val j = px.len() - 1 - i
+            out.push(1.0)
+            out.push(px[j])
+            out.push(py[j])
+            out.push(px[j - 1])
+            out.push(py[j - 1])
+        else:
+            out.push(1.0)
+            out.push(px[i])
+            out.push(py[i])
+            out.push(px[i + 1])
+            out.push(py[i + 1])
+        out.push(0.0)
+        out.push(0.0)
+        i = i + 1
+    out
+
+# A closed (verbs, xs, ys) path clipped to [cl, cr) x [ct, cb): every
+# clipped segment as an open contour (verb 4 move without implicit close).
+fn _e2d_path_clip_open(path: ([i64], [f64], [f64]), cl: f64, ct: f64, cr: f64, cb: f64) -> ([i64], [f64], [f64]):
+    var segs: [f64] = []
+    var cx = path.1[0]
+    var cy = path.2[0]
+    var p = 1
+    var vi = 1
+    # cpu-lane-loop-ok: the few segments of one corner path
+    while vi <= path.0.len():
+        # The last pass is the implicit close back to the start point.
+        val closing = vi == path.0.len()
+        val verb: i64 = if closing: 1 else: path.0[vi]
+        if verb == 2:
+            val q: [f64] = [cx, cy, path.1[p], path.2[p], path.1[p + 1], path.2[p + 1]]
+            # cpu-lane-loop-ok: monotonic pieces of one stroke quad (at most 4)
+            for my in _e2d_quad_mono(q, 1):
+                for mq in _e2d_quad_mono(my, 0):
+                    for v in _e2d_clip_mono_quad(mq, cl, ct, cr, cb):
+                        segs.push(v)
+            cx = path.1[p + 1]
+            cy = path.2[p + 1]
+            p = p + 2
+        else:
+            val nx = if closing: path.1[0] else: path.1[p]
+            val ny = if closing: path.2[0] else: path.2[p]
+            if ny != cy:
+                # cpu-lane-loop-ok: a few clipped stroke values (at most 21)
+                for v in _e2d_clip_line(cx, cy, nx, ny, cl, ct, cr, cb):
+                    segs.push(v)
+            cx = nx
+            cy = ny
+            if not closing:
+                p = p + 1
+        vi = vi + 1
+    var verbs: [i64] = []
+    var xs: [f64] = []
+    var ys: [f64] = []
+    var k = 0
+    # cpu-lane-loop-ok: the clipped segments of one corner path
+    while k < segs.len():
+        verbs.push(4)
+        xs.push(segs[k + 1])
+        ys.push(segs[k + 2])
+        if segs[k] == 2.0:
+            verbs.push(2)
+            xs.push(segs[k + 3])
+            ys.push(segs[k + 4])
+            xs.push(segs[k + 5])
+            ys.push(segs[k + 6])
+        else:
+            verbs.push(1)
+            xs.push(segs[k + 3])
+            ys.push(segs[k + 4])
+        k = k + 7
+    (verbs, xs, ys)
+
+# Points the whole stroked path holds (SkPath::countPoints): per contour a
+# move, the non-empty sides, and two per quad / one per line of the corners.
+fn _e2d_stroke_segment_points(segs: [f64]) -> i64:
+    var n: i64 = 0
+    var k = 0
+    # cpu-lane-loop-ok: the stroke segments of one corner
+    while k < segs.len():
+        n = n + (if segs[k] == 2.0: 2 else: 1)
+        k = k + 5
+    n
+
+# Paint a border `engine2d_draw_ir_stroked_rrect_border` accepted.
+fn engine2d_draw_ir_render_stroked_rrect_border(
+    engine: Engine2D, x: i32, y: i32, width: i32, height: i32,
+    bw: i32, color: u32, corners: Engine2dDrawIrCornerRadii
+) -> Engine2D:
+    var eng = engine
+    if width <= 0 or height <= 0 or not _e2d_box_i32((x as i64) + (width as i64)) or
+            not _e2d_box_i32((y as i64) + (height as i64)):
+        return eng
+    val radii: [i32] = [
+        _e2d_box_corner_radius(corners.top_left, width, height),
+        _e2d_box_corner_radius(corners.top_right, width, height),
+        _e2d_box_corner_radius(corners.bottom_right, width, height),
+        _e2d_box_corner_radius(corners.bottom_left, width, height)
+    ]
+    # Straight sides: whole device px of full coverage between the corners.
+    eng = _e2d_box_ring_side(eng, x + radii[0], y, width - radii[0] - radii[1], bw, color)
+    eng = _e2d_box_ring_side(eng, x + width - bw, y + radii[1], bw, height - radii[1] - radii[2], color)
+    eng = _e2d_box_ring_side(eng, x + radii[3], y + height - bw, width - radii[3] - radii[2], bw, color)
+    eng = _e2d_box_ring_side(eng, x, y + radii[0], bw, height - radii[0] - radii[3], color)
+    val hw = (bw as f64) * 0.5
+    val l = (x as f64) + hw
+    val t = (y as f64) + hw
+    val rr = ((x + width) as f64) - hw
+    val b = ((y + height) as f64) - hw
+    # The whole path's blitter / walker choice: bounds = the border box.
+    val whole_mask = width <= 32 and ((width + 3) / 4 * 4) * height <= 1024
+    var conics: [[f64]] = []
+    var pts: i64 = 0
+    var corner = 0
+    # cpu-lane-loop-ok: the four corners of one box
+    while corner < 4:
+        val c = _e2d_stroke_corner_conic(corner, l, t, rr, b, (radii[corner] as f64) - hw)
+        conics.push(c)
+        val none: [f64] = []
+        pts = pts + _e2d_stroke_segment_points(_e2d_conic_stroke(c, 1.0, hw, 0.0, 1.0, none, none, 0)) +
+            _e2d_stroke_segment_points(_e2d_conic_stroke(c, -1.0, hw, 0.0, 1.0, none, none, 0))
+        corner = corner + 1
+    var sides: i64 = 0
+    if width - radii[0] - radii[1] > 0: sides = sides + 1
+    if height - radii[1] - radii[2] > 0: sides = sides + 1
+    if width - radii[3] - radii[2] > 0: sides = sides + 1
+    if height - radii[0] - radii[3] > 0: sides = sides + 1
+    pts = pts + 2 + 2 * sides
+    val ca = (color >> 24) & 0xFFu32
+    val rgb = color & 0x00FFFFFFu32
+    corner = 0
+    # cpu-lane-loop-ok: the four corner blocks of one box
+    while corner < 4:
+        val r = radii[corner]
+        val bx = if corner == 0 or corner == 3: 0 else: width - r
+        val by = if corner < 2: 0 else: height - r
+        if y + by < eng.h and y + by + r > 0:
+            val gx = x + bx
+            val gy = y + by
+            val path = _e2d_corner_stroke_path(conics[corner], hw, gx as f64, gy as f64)
+            val tx0 = _e2d_tile_index(gx)
+            val tx1 = _e2d_tile_index(gx + r - 1)
+            val ty0 = _e2d_tile_index(gy)
+            val ty1 = _e2d_tile_index(gy + r - 1)
+            var cov: [i64] = []
+            if tx0 == tx1 and ty0 == ty1 and gx >= tx0 * _E2D_TILE_PITCH and gx + r <= tx0 * _E2D_TILE_PITCH + 256 and
+                    gy >= ty0 * _E2D_TILE_PITCH and gy + r <= ty0 * _E2D_TILE_PITCH + 256:
+                # One tile's clip holds the whole block: its edges are not chopped.
+                cov = sfnt_aaa_fill_path_part_coverage(path.0, path.1, path.2, r as i64, r as i64, whole_mask, pts > (height as i64) * 2)
+            else:
+                cov = [0; r * r]
+                var ty = ty0
+                # cpu-lane-loop-ok: the (at most 2 x 2) raster tiles one corner block straddles
+                while ty <= ty1:
+                    var tx = tx0
+                    # cpu-lane-loop-ok: the tile columns one corner block straddles (at most 2)
+                    while tx <= tx1:
+                        val cl = tx * _E2D_TILE_PITCH
+                        val ct = ty * _E2D_TILE_PITCH
+                        val box_in = x >= cl and x + width <= cl + 256 and y >= ct and y + height <= ct + 256
+                        val part = if box_in: path else: _e2d_path_clip_open(path, (cl - gx) as f64, (ct - gy) as f64, (cl + 256 - gx) as f64, (ct + 256 - gy) as f64)
+                        val row_lo = if y > ct: y else: ct
+                        val row_hi = if y + height < ct + 256: y + height else: ct + 256
+                        val rows = row_hi - row_lo
+                        val tc = sfnt_aaa_fill_path_part_coverage(part.0, part.1, part.2, r as i64, r as i64, whole_mask, pts > (rows as i64) * 2)
+                        var i = 0
+                        # cpu-lane-loop-ok: one corner block, r^2 pixels
+                        while i < r * r:
+                            if _e2d_tile_index(gx + i % r) == tx and _e2d_tile_index(gy + i / r) == ty:
+                                cov[i] = tc[i]
+                            i = i + 1
+                        tx = tx + 1
+                    ty = ty + 1
+            var pixels: [u32] = [0u32; r * r]
+            var i = 0
+            # cpu-lane-loop-ok: one corner block, r^2 pixels
+            while i < r * r:
+                val a = cov[i] as u32
+                if a > 0u32:
+                    pixels[i] = (((a * ca + 127u32) / 255u32) << 24) | rgb
+                i = i + 1
+            eng.draw_image_blend(gx, gy, r, r, pixels)
+        corner = corner + 1
+    eng
+
 export engine2d_draw_ir_hairline_rrect_border
 export engine2d_draw_ir_render_hairline_rrect_border
 export engine2d_draw_ir_render_shrunk_rrect_background
 export engine2d_rrect_fill_aaa_corner_cells
 export engine2d_draw_ir_render_aa_rrect_fill
+export engine2d_draw_ir_stroked_rrect_border
+export engine2d_draw_ir_render_stroked_rrect_border
