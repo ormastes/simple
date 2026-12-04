@@ -430,6 +430,10 @@ pub struct MirLowerer<'a> {
     /// lowered any other way lands in `param_copy_lend_bad`.
     pub(super) param_copy_lends: HashMap<usize, Vec<(usize, String, usize, bool)>>,
     pub(super) param_copy_lend_bad: HashSet<usize>,
+    /// Planned `val x = m` bindings of an entry-copy parameter (`HirStmt`
+    /// address -> parameter) and those whose lowering emitted the copy.
+    pub(super) param_copy_binds: HashMap<usize, usize>,
+    pub(super) param_copy_binds_ok: HashSet<usize>,
     /// Registers of the planned fresh call-argument temporaries
     /// (`struct_return_releases.arg_temp_sources`), by expression address;
     /// `None` once a node lowered twice or not through the plain call arm.
@@ -626,6 +630,8 @@ impl<'a> MirLowerer<'a> {
             arg_temp_regs: HashMap::new(),
             param_copy_lends: HashMap::new(),
             param_copy_lend_bad: HashSet::new(),
+            param_copy_binds: HashMap::new(),
+            param_copy_binds_ok: HashSet::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             trait_infos: None,
@@ -714,6 +720,8 @@ impl<'a> MirLowerer<'a> {
             arg_temp_regs: HashMap::new(),
             param_copy_lends: HashMap::new(),
             param_copy_lend_bad: HashSet::new(),
+            param_copy_binds: HashMap::new(),
+            param_copy_binds_ok: HashSet::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             trait_infos: None,
@@ -3637,6 +3645,8 @@ impl<'a> MirLowerer<'a> {
         let mut freed_param_copies: Vec<ParamCopyFree> = Vec::new();
         self.param_copy_lends.clear();
         self.param_copy_lend_bad.clear();
+        self.param_copy_binds.clear();
+        self.param_copy_binds_ok.clear();
         for (i, param) in func.params.iter().enumerate() {
             if self.site_j_keeps_entry_copy(func, i) {
                 if let Some((incoming, copy)) = self.copy_param_if_value_type(i, param.ty)? {
@@ -3649,6 +3659,9 @@ impl<'a> MirLowerer<'a> {
                     } else {
                         Vec::new()
                     };
+                    for bind in &plan.binds {
+                        self.param_copy_binds.insert(*bind, i);
+                    }
                     for (call, callee, pos) in plan.lends {
                         self.param_copy_lends
                             .entry(call)
@@ -3736,7 +3749,17 @@ impl<'a> MirLowerer<'a> {
             .filter(|(_, _, _, confirmed)| !confirmed)
             .map(|(param, ..)| *param)
             .collect();
-        freed_param_copies.retain(|c| !unconfirmed.contains(&c.param) && !self.param_copy_lend_bad.contains(&c.param));
+        // ...and every planned binding emitted its copy.
+        let unbound: HashSet<usize> = self
+            .param_copy_binds
+            .iter()
+            .filter(|(stmt, _)| !self.param_copy_binds_ok.contains(stmt))
+            .map(|(_, param)| *param)
+            .collect();
+        freed_param_copies.retain(|c| {
+            !unconfirmed.contains(&c.param) && !unbound.contains(&c.param) && !self.param_copy_lend_bad.contains(&c.param)
+        });
+        self.param_copy_binds.clear();
         self.param_copy_lends.clear();
         self.emit_param_copy_frees(&freed_param_copies)?;
 

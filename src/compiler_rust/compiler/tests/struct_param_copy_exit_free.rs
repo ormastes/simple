@@ -209,7 +209,7 @@ fn inner_block_read_out_is_kept() {
 #[test]
 fn returned_stored_aliased_or_captured_param_keeps_its_copy() {
     // Only the dropped relay result is freed in each.
-    for name in ["returned", "stored", "aliased", "captured"] {
+    for name in ["returned", "stored", "captured"] {
         assert_eq!(
             frees_in(name),
             2,
@@ -268,4 +268,101 @@ fn read_in_transient(m: Memo) -> i64:
     assert_eq!(frees_in_source(src, "lend_in_transient"), 0);
     // #13383 outer-only free, unchanged.
     assert_eq!(frees_in_source(src, "read_in_transient"), 1);
+}
+
+// ---- a parameter bound to a local: the binding deep-copies --------------------
+
+const BIND_SOURCE: &str = r#"
+struct Inner:
+    v: i64
+
+struct Memo:
+    content: text
+    length: i64
+    inner: Inner
+
+var STASH: [Memo] = []
+
+fn relay(x: Memo) -> Memo:
+    x
+
+fn mutp(mut m: Memo) -> i64:
+    m.length = 7
+    m.length
+
+fn bound_var(m: Memo) -> i64:
+    var x = m
+    x.length = x.length + 1
+    x.length
+
+fn bound_val_read_after(m: Memo) -> i64:
+    val x = m
+    x.length + m.length + m.inner.v
+
+fn bound_returned(m: Memo) -> Memo:
+    var x = m
+    x.length = 9
+    x
+
+fn bound_twice(m: Memo) -> i64:
+    val a = m
+    val b = m
+    a.length + b.length
+
+fn bound_then_relay(m: Memo) -> i64:
+    val x = m
+    relay(m)
+    x.length
+
+fn bound_inner_out(m: Memo) -> i64:
+    val x = m
+    STASH.push(m)
+    x.length
+
+fn bound_captured(m: Memo) -> i64:
+    val x = m
+    val f = \: m.length
+    f() + x.length
+
+fn bound_mut_param(mut m: Memo) -> i64:
+    var x = m
+    x.length = 1
+    m.length
+
+fn bound_reassigned(m: Memo) -> i64:
+    var x = m
+    x = m
+    x.length
+
+fn bound_to_mut(m: Memo) -> i64:
+    val x = m
+    mutp(m)
+"#;
+
+#[test]
+fn param_bound_to_a_copying_local_frees_its_entry_copy() {
+    // outer + inner of the entry copy; the bound copy `x` is not freed here.
+    for name in ["bound_var", "bound_returned", "bound_twice"] {
+        assert_eq!(frees_in_source(BIND_SOURCE, name), 2, "{name}");
+    }
+    // `m.inner.v` / `m.length` are scalar field reads: still outer + inner.
+    assert_eq!(frees_in_source(BIND_SOURCE, "bound_val_read_after"), 2);
+    // dropped relay result (2) + the entry copy (2)
+    assert_eq!(frees_in_source(BIND_SOURCE, "bound_then_relay"), 4);
+}
+
+#[test]
+fn param_bound_but_also_escaping_keeps_its_copy() {
+    for name in ["bound_inner_out", "bound_captured", "bound_reassigned", "bound_to_mut"] {
+        assert_eq!(frees_in_source(BIND_SOURCE, name), 0, "{name}");
+    }
+    // `mut` parameter: aliases the caller by contract, never copied nor freed.
+    assert_eq!(frees_in_source(BIND_SOURCE, "bound_mut_param"), 0);
+}
+
+#[test]
+fn aliased_by_a_copying_binding_frees_the_entry_copy() {
+    // `val k = m` deep-copies; `m` is then lent to `relay`. Dropped relay
+    // result (2) + the entry copy (2).
+    assert_eq!(frees_in("aliased"), 4);
 }

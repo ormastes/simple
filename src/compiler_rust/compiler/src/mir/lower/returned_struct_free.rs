@@ -419,6 +419,11 @@ pub(super) struct ParamCopyExitPlan {
     /// callee copies on entry and never keeps ([`compute_entry_copy_params`]).
     /// Lowering must confirm each one as a plain call to that callee.
     pub lends: Vec<(usize, String, usize)>,
+    /// `val x = m` / `var x = m` statements (by `HirStmt` address) whose bare
+    /// initializer is the parameter and whose local has the parameter's own
+    /// type: the binding deep-copies (site G), so the entry copy is dead after
+    /// it. Lowering must confirm each emitted a copy.
+    pub binds: Vec<usize>,
     /// Every other mention is a field chain ending in a primitive scalar, so
     /// no inner value-struct block of the copy is handed out or replaced.
     pub scalar_only: bool,
@@ -465,6 +470,29 @@ pub(super) fn param_copy_exit_plan(
             }
         }
     });
+    // A binding `val x = m` of the bare parameter to a local of the same
+    // value-struct type deep-copies it (site G): `x` is a private block, so
+    // the bare mention hands nothing out.
+    let mut binds = Vec::new();
+    visit_lists(&def.body, &mut |list| {
+        for s in list {
+            if let HirStmt::Let {
+                local_index,
+                ty: let_ty,
+                value: Some(v),
+            } = s
+            {
+                if *local_index != i
+                    && *let_ty == ty
+                    && v.ty == ty
+                    && matches!(v.kind, HirExprKind::Local(idx) if idx == i)
+                {
+                    exempt.insert(v as *const HirExpr);
+                    binds.push(s as *const HirStmt as usize);
+                }
+            }
+        }
+    });
     let escapes = local_escapes_except(
         &def.body,
         i,
@@ -476,15 +504,16 @@ pub(super) fn param_copy_exit_plan(
     if escapes {
         return None;
     }
-    // The newer shapes (a lend, an inner free) stay off where a deferred or
-    // suspended body, or a transient scope ended in this body, could still
-    // own or read the copy after the exit free.
+    // The newer shapes (a lend, a bind, an inner free) stay off where a
+    // deferred or suspended body, or a transient scope ended in this body,
+    // could still own or read the copy after the exit free.
     let plain_frame = !def.has_suspension && !has_defer(&def.body) && !has_transient_scope_control(&def.body);
-    if !lends.is_empty() && !plain_frame {
+    if (!lends.is_empty() || !binds.is_empty()) && !plain_frame {
         return None;
     }
     Some(ParamCopyExitPlan {
         lends,
+        binds,
         scalar_only: plain_frame && mentions_scalar_except(&def.body, i, &exempt),
     })
 }
