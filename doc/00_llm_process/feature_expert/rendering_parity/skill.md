@@ -201,6 +201,19 @@ separators or `..` and equal comparisons are rejected without publishing.
   SkAnalyticCubicEdge forward differencing, Y-extrema chop). Not circles: the
   chord snapping makes it top/bottom asymmetric
   (media_volume_icon_path_aaa_chrome159_spec). Animation 1x went 4 -> 0.
+- Video timeline track (4 CSS px, x 16 .. w-16) is an rrect of radius 2 CSS
+  px filled by Skia's convex AAA walk, not a stadium with exact x and 8
+  sub-rows: at k=4 Chrome's end columns are top/bottom asymmetric (13 31 3e
+  4a 48 39 2b 0d down the first column). `_mcc_append_aaa_track` takes
+  `engine2d_rrect_fill_aaa_corner_cells` on the whole-device-px box
+  (media_controls_paint_chrome159_spec AC-9; AC-6 1x still exact). The audio
+  track keeps the stadium: its left end (129.27 CSS px) is not on a whole
+  device px. 2026-12-04, seed bec67a7cec4, catalog 4x animation 13 -> 6 px
+  (the 6 are the list discs, also on css-paint's 7).
+- tab-bar 4x 7 px (unfixed): two copies of one concave glyph junction in a
+  dark (#172033) button label at device (1631..1632, 193..195) and
+  (2093..2095, 193..195): Chrome's inner corner pixel is up to 37 levels
+  darker than Simple's (8b vs b0); gray glyph AAA of a concave outline.
 - Uniform rounded border at k > 1 is ONE stroked rrect: Blink
   `GraphicsContext::FillDRRect` strokes a "simple" DRRect (same width on all
   sides, isotropic corners, inner radius = outer - width; here width >= 2
