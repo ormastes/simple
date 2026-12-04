@@ -1458,7 +1458,9 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   lowered function right after `end_function()` (`_MirLowering/function_lowering.spl`) and
   emits `rt_string_free(L)` before a self-append copy-back `L = Copy(<rt_strcat_tagged result>)`.
 - Proof, all on the finished MIR: `L` is a `LocalKind.Var` `Opaque("str")` local; every write
-  is a strcat result or a text-literal `Const` through a single-use temp; every read outside
+  is a strcat result or a text-literal `Const` through a single-use temp defined earlier in the
+  SAME block (a hoisted def would be stored, and freed, every iteration); every read outside a
+  `MirCallOrigin.Runtime` call to
   `rt_strcat_tagged` / `rt_string_char_count` / `rt_string_len` / `rt_text_eq_any` is an
   escape, and no release site may be reachable (CFG, back edges included) from an escape.
   Unmodelled instruction/terminator kinds leave the function unchanged.
@@ -1466,6 +1468,8 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   conversion that may return its argument) is automatically an escape -- add a call to the
   allowlist only if it neither returns nor retains its argument.
 - `StringBuilderOpt` treats `rt_string_free(s)` inside a chain as part of the chain and drops it.
-- Not handled: params, fields, globals, call-seeded accumulators. Spec
+- Not handled: params, fields, globals, call-seeded accumulators, lambda bodies (separate
+  `end_function()` in `lower_lambda_value_for_type`). Class methods are covered (same call
+  site) but only observed on boot path `""` in the spec harness. Spec
   `test/01_unit/compiler/mir/text_accum_release_spec.spl`; record
   `doc/08_tracking/bug/native_text_concat_reassign_leak_2026-12-04.md`.

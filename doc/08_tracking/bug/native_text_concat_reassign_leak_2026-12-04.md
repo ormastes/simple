@@ -51,7 +51,7 @@ What is covered:
 | Loop accumulation, chains `out = out + a + b`, `+=` | yes |
 | Conditional appends, several sites per loop | yes |
 | Interpolation accumulators `s = "{s}{x},"` | yes |
-| Class methods (`fn`/`me`) with a local accumulator | yes: one call site, `function_lowering.spl` after `end_function()` |
+| Class methods (`fn`/`me`) with a local accumulator | yes: same call site, `function_lowering.spl` after `end_function()`. Observed on boot path `""` only: under `SIMPLE_BOOTSTRAP=1` the spec harness lowers no class module |
 | Accumulator inside a lambda body | **no**: lambdas finish at a separate `end_function()` (`switch_operators_calls.spl`, `lower_lambda_value_for_type`); not wired |
 | Parameter accumulator (`fn f(out: text)`), or `var out = param` | **no**: the entry value belongs to the caller |
 | Field `self.out = self.out + x` / `k.name = k.name + x` | **no**: not a local |
