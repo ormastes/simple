@@ -49,6 +49,12 @@ imports `std.spec.{step, fail}` and `sha256_text`.
 `use std.io.file_read_text` -> `use std.io.{file_read_text}` in the five `agent_source_return_v3`
 specs. 74 spec files under `test/` use the dotted form; the others were not run here.
 
+2026-12-05: `test/01_unit/compiler/hir/module_surface_promote_field_batching_spec.spl` hit the
+same miss with the BRACE form (`use std.spec` + `use std.io.{file_read}`), 0/5 on seed
+simple-local-20261202-carbon. Worked around with an explicit spec-local
+`use std.common.types.{Capacity}` (5/5); library call sites keep the typed `Capacity` API.
+Revert that import too once the seed is fixed.
+
 ## To fix
 
 Find why the seed's dotted single-symbol `use` path does not register the imported module's transitive
