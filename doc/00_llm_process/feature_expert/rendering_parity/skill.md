@@ -305,8 +305,7 @@ separators or `..` and equal comparisons are rejected without publishing.
   (b) `<button>` at any left: FIXED, see the next entry; (c) `right:100.25px` select at 4x is 1
   CSS px off (4450 px, base too); (d) select label clip at k > 1 is CSS
   floor, not Chrome's device edge: 99.13 `jAlpha` hook keeps 8 px at 4x.
-  Not probed: `position:fixed` controls, and flex / grid / float controls
-  placed by the other `box_x_snap` callers.
+  Probed 2026-12-05 (after the `<button>` entry below): fixed, flex, grid, float.
 - `<button>` (2026-12-05, button_abs_width_and_frame_chrome159_spec, red 1/3
   -> 3/3) was about 46 px off Chrome at every left. Two causes. (1) 1x width:
   an abs auto-width button is sized to max-content + the label correction
@@ -324,6 +323,30 @@ separators or `..` and equal comparisons are rejected without publishing.
   6k x 6k proxy box with the real box's blitter flags. Disabled buttons and
   text fields keep the old path (unmeasured / aliased). Not modelled: a
   corner straddling a raster tile edge.
+- Form-control text in FIXED and FLEX placements (2026-12-05). Same pen rule
+  as abs. Two sites never recorded it: the post-pass branch that keeps a
+  viewport-fixed box's main-pass x (`g_abs_fixed_x`), and the flex item
+  placement (`exact_left_milli - draw_x` went only to `box_line_start_err`).
+  Both now call `abs_control_pen_origin_record`
+  (form_control_text_fixed_flex_left_chrome159_spec, red 0/5 -> 5/5).
+  Probe at 1x: one fixed select 229 -> 0 px; flex select/input/textarea after
+  a 99.5 / 99.12 item or with margin-left 99.25 1872 -> 0. Gaps left, with
+  evidence, not fixed:
+  (a) Chrome paints a LATER fixed input/select, and a fixed `<textarea>`
+  even alone, GRAYSCALE (compositing). Two fixed divs, or a fixed div then a
+  fixed input, stay LCD. The rule is not derived. Simple draws LCD.
+  (b) flex `gap:0.5px`, container `padding-left:99.5px`, and a float after
+  a `width:99.5px` float drop the whole fraction, for plain divs too. Box at
+  x 99, not 100, at 1x; 396 not 398 device px at 4x.
+  (c) `grid-template-columns: 99.25px auto` is rejected outright, because
+  `normalized_grid_track_list` takes whole-px tracks only. The grid then
+  falls back and the item sits at x 0.
+  (d) at 4x, a flex item after a `99.12px` sibling pens from 99.12, not
+  Chrome's device LayoutUnit 99.1171875. Widths are not on the 1/(64 k) grid.
+  (e) a grid `<button>` ignores `justify-items:start` and does not stretch
+  to the row height. That is button sizing, the fenced button lane.
+  The ppm driver's gray-label trap (residual (a) above) also hits a page
+  whose only text is inside abs controls: keep a plain `x` node on probes.
 - Uniform rounded border at k > 1 is ONE stroked rrect: Blink
   `GraphicsContext::FillDRRect` strokes a "simple" DRRect (same width on all
   sides, isotropic corners, inner radius = outer - width; here width >= 2

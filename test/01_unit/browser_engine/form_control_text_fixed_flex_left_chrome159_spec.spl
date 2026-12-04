@@ -1,0 +1,128 @@
+"""
+## Purpose and audience
+Purpose: Pin where Chrome 159 starts the text of a `position: fixed` form
+control and of a form control placed as a flex item at a fractional left,
+against Chrome pixels at 1x. As for an absolute control
+(form_control_text_fractional_left_chrome159_spec), Chrome pens the select
+label / text input value / textarea text from the box's exact LayoutUnit
+left, each glyph on its quarter phase. The engine recorded that pen only for
+absolute boxes placed against a positioned containing block: a fixed box
+placed against the viewport, and a flex item after a fractional sibling or
+margin, kept the snapped box's whole-px pen, so the label drew one phase
+pattern off.
+Audience: web renderer layout (fixed placement, flex item placement) and
+Draw-IR form-control text producers.
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=1`, window 300x100 / 300x160). Each fixed page
+holds ONE fixed control: Chrome paints a later fixed control (and a fixed
+`<textarea>`) grayscale, a compositing choice outside this spec.
+Values are device (r,g,b).
+
+| case | row | columns = Chrome rgb |
+|------|-----|----------------------|
+| fixed select left 99.25 | 26, 23 | 124=(231,194,134) 137=(29,37,89); 133=(37,89,171) |
+| fixed input left 99.5 | 16 | 109=(191,239,255) 114=(47,103,191) 125=(199,239,255) |
+| flex select after a 99.5 px item | 13 | 118=(179,224,239) 123=(44,97,179) 134=(186,224,239) |
+| flex input, margin-left 99.25 | 54, 51 | 115=(247,207,143) 128=(31,39,95); 108=(31,87,167) |
+| flex textarea after a 99.5 px item | 94, 104 | 111=(207,135,55) 114=(23,79,167); 117=(103,191,239) |
+
+Base (be3ee00801d): fixed select 124@26 = (209,149,67); fixed input
+114@16 = (63,31,71); flex select 123@13 = (59,29,67); flex input
+115@54 = (223,159,71); flex textarea 114@94 = (0,0,47).
+Tolerance: 8 per channel, the catalog's mismatch threshold.
+"""
+
+"""
+Traceability: REQ-WEB-FORM-CONTROL-TEXT-FRACTIONAL-LEFT-002 — a fixed or flex-placed select label, text input value or textarea text starts at the box's exact (LayoutUnit) left, not the pixel-snapped box.
+"""
+# @tag: unit, browser_engine, text, form_controls, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 300
+
+val HEAD: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} select{{padding:8px;border:1px solid #94a3b8;border-radius:5px}} input,textarea{{width:80px}} textarea{{height:30px}} .f{{position:fixed}} .r{{height:45px;display:flex;align-items:flex-start}}</style></head><body>"
+
+val PAGE_FIXED_SELECT: text = HEAD + "<select class=\"f\" style=\"left:99.25px;top:10px\"><option>Alpha</option></select><div style=\"position:absolute;top:70px;left:5px\">x</div></body></html>"
+
+val PAGE_FIXED_INPUT: text = HEAD + "<input class=\"f\" value=\"Alpha\" style=\"left:99.5px;top:10px\"><div style=\"position:absolute;top:70px;left:5px\">x</div></body></html>"
+
+val PAGE_FLEX: text = HEAD + "<div class=\"r\"><div style=\"width:99.5px;flex:none\"></div><select><option>Alpha</option></select></div><div class=\"r\"><input value=\"Alpha\" style=\"margin-left:99.25px\"></div><div class=\"r\"><div style=\"width:99.5px;flex:none\"></div><textarea>Alpha</textarea></div><div style=\"position:absolute;top:140px;left:5px\">x</div></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# "col=(r,g,b)" for each listed column: Chrome's value when every channel is
+# within 8, else ours.
+fn _row_text(px: [u32], y: i32, cols: [i32], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < cols.len():
+        val got = _rgb(px[y * CSS_W + cols[i]])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > 8 or d < -8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "{cols[i]}=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want_text(cols: [i32], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < cols.len():
+        s = s + "{cols[i]}=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+describe "Fixed form-control text at a fractional left starts at Chrome's exact pen (Chrome 159, 1x)":
+    it "AC-1: a fixed select at left 99.25 draws its label a quarter px right of the snapped box":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_FIXED_SELECT, CSS_W, 100, 1, "cpu_simd")
+        expect(px.len()).to_equal((CSS_W * 100) as i64)
+        val cols: [i32] = [124, 137]
+        val chrome: [[i32]] = [[231, 194, 134], [29, 37, 89]]
+        expect(_row_text(px, 26, cols, chrome)).to_equal(_want_text(cols, chrome))
+        val cols2: [i32] = [133]
+        val chrome2: [[i32]] = [[37, 89, 171]]
+        expect(_row_text(px, 23, cols2, chrome2)).to_equal(_want_text(cols2, chrome2))
+
+    it "AC-2: a fixed text input at left 99.5 draws its value half a px left of the box":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_FIXED_INPUT, CSS_W, 100, 1, "cpu_simd")
+        val cols: [i32] = [109, 114, 125]
+        val chrome: [[i32]] = [[191, 239, 255], [47, 103, 191], [199, 239, 255]]
+        expect(_row_text(px, 16, cols, chrome)).to_equal(_want_text(cols, chrome))
+
+describe "Flex-item form-control text at a fractional left starts at Chrome's exact pen (Chrome 159, 1x)":
+    it "AC-3: a select after a 99.5 px flex item draws its label from 99.5":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_FLEX, CSS_W, 160, 1, "cpu_simd")
+        expect(px.len()).to_equal((CSS_W * 160) as i64)
+        val cols: [i32] = [118, 123, 134]
+        val chrome: [[i32]] = [[179, 224, 239], [44, 97, 179], [186, 224, 239]]
+        expect(_row_text(px, 13, cols, chrome)).to_equal(_want_text(cols, chrome))
+
+    it "AC-4: a text input with margin-left 99.25 draws its value from 99.25":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_FLEX, CSS_W, 160, 1, "cpu_simd")
+        val cols: [i32] = [115, 128]
+        val chrome: [[i32]] = [[247, 207, 143], [31, 39, 95]]
+        expect(_row_text(px, 54, cols, chrome)).to_equal(_want_text(cols, chrome))
+        val cols2: [i32] = [108]
+        val chrome2: [[i32]] = [[31, 87, 167]]
+        expect(_row_text(px, 51, cols2, chrome2)).to_equal(_want_text(cols2, chrome2))
+
+    it "AC-5: a textarea after a 99.5 px flex item draws its text from 99.5":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_FLEX, CSS_W, 160, 1, "cpu_simd")
+        val cols: [i32] = [111, 114]
+        val chrome: [[i32]] = [[207, 135, 55], [23, 79, 167]]
+        expect(_row_text(px, 94, cols, chrome)).to_equal(_want_text(cols, chrome))
+        val cols2: [i32] = [117]
+        val chrome2: [[i32]] = [[103, 191, 239]]
+        expect(_row_text(px, 104, cols2, chrome2)).to_equal(_want_text(cols2, chrome2))
