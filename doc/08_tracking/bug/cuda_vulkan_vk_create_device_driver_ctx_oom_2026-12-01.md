@@ -147,8 +147,9 @@ Verified on the GB10 (seed `bin/local/simple`), every run under
   allocation, so it cannot exercise the driver path.
 - `ulimit -v` 1.5-2G: the runtime allocator aborts during startup (rc 134),
   again before any GPU call.
-- `ulimit -v` 2.5-12G: `cuInit` returns `CUDA_ERROR_OUT_OF_MEMORY` (2); at 3G it
-  returns `CUDA_ERROR_OPERATING_SYSTEM` (304) and `vkCreateInstance` reports
+- `ulimit -v` 2.5-12G: the cuda lanes fail with no device. The cuInit status was
+  read at two limits: 8G returns `CUDA_ERROR_OUT_OF_MEMORY` (2); 3G returns
+  `CUDA_ERROR_OPERATING_SYSTEM` (304), where `vkCreateInstance` also reports
   `ERROR_INCOMPATIBLE_DRIVER`. No hang (whole run ~4-6 s, `cuInit` is cached in a
   `OnceLock`, so no retry), no crash, and `create_with_priority` lands on
   `vulkan` or `cpu`. 60 failed creates kept the fd count flat.
@@ -159,9 +160,9 @@ Verified on the GB10 (seed `bin/local/simple`), every run under
   (`cuda_runtime_unavailable_reason`, `backend_cuda.spl`; cuda_vulkan checks
   `cuda_available()` before the interop probe). 304 is now named.
 - Persistent `cuCtxCreate` OOM (injected 100000x): the named `cuda` create
-  returns Err after 48 attempts / 9150 ms backoff (9.2 s wall); the next 11
-  `cuda` / `cuda_vulkan` creates take 3.6 s in total (shared budget spent); fds
-  stay flat (41 -> 41) after the one-time shared Vulkan session open (~29 fds,
+  returns Err after 48 attempts / 9150 ms backoff (9.2 s wall); the next 10
+  `cuda` / `cuda_vulkan` creates (after a warm-up create) take 153 ms in total (shared budget spent); fds
+  stay flat (47 -> 47) after the one-time shared Vulkan session open (~29 fds,
   kept for the process); `create_with_priority(["cuda", "cuda_vulkan"])` is `cpu`.
   fd count is a proxy for driver handles, not a device-side census.
 

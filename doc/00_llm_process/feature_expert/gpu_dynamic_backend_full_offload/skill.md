@@ -36,3 +36,16 @@ Provider-fixture PASS is not physical device evidence. The 2026-08-26 CUDA
 RTX A6000 profile passed exact readback but remained CPU-selected. Native Metal,
 production GUI/Web/WM, genuine DB kernels, and Stage4 SSpec/docgen remain open.
 
+
+## Memory-exhaustion traps (todo 512, 2026-12-04)
+
+- A memcg limit (`systemd-run -p MemoryMax`) SIGKILLs the interpreter while it
+  loads; it never makes a driver allocation fail. Use `ulimit -v 8388608` inside
+  the cgroup to make `cuInit` return `CUDA_ERROR_OUT_OF_MEMORY` (2) on the GB10.
+- `cuInit` is cached in a `OnceLock` in the seed runtime: a failed cuInit is final
+  for the process, so it is reported (`cuda_runtime_unavailable_reason`), never retried.
+- Persistent ctx OOM: inject with `cuda_ctx_inject_oom_for_spec`; the first named
+  create spends the 10 s budget, later creates are fast.
+- The first `cuda_vulkan` create opens the shared Vulkan session (~29 fds, kept);
+  take any fd-leak baseline after it.
+- Spec: `test/02_integration/gpu/gpu_create_memory_exhaustion_spec.spl`.
