@@ -2154,6 +2154,92 @@ impl MirLowering:
                     work = work.push(child)
         count
 
+    me compute_array_literal_moves_v1(fn_: HirFunction):
+        """By-value struct parameters whose entry copy a returned array literal may MOVE instead of
+        snapshotting again (twin of seed `array_literal_param_moves`, #14249). `fn pairc(x: Memo) -> [Memo]:
+        [x, x]` needs two blocks: the first `x` is snapshotted and the LAST one hands the entry copy itself to
+        the array. Sound only when nothing else can read the entry copy afterwards: the literal is a return
+        leaf, every mention of the parameter in the body is inside it, the last mentioning element is the
+        bare parameter of its own type, the parameter keeps its site-J entry copy, and no closure, suspension
+        or hazard could hold it. The bare mention is an escape for the exit free, so the moved block is never
+        freed by it. Decided from HIR alone; `lower_array_lit` reads the set."""
+        self.array_literal_move_syms = {}
+        if fn_.has_suspension or fn_.is_async or fn_.params.len() == 0:
+            return
+        if rsf_body_has_lambda_v1(fn_.body) or rsf_has_body_hazard_v1(fn_.body):
+            return
+        val leaves_opt = rsf_collect_return_leaves_v1(fn_.body)
+        if not leaves_opt.?:
+            return
+        val leaves: [HirExpr] = leaves_opt ?? []
+        var pi = 0
+        while pi < fn_.params.len():
+            val param = fn_.params[pi]
+            val psid = param.symbol.id
+            pi = pi + 1
+            if param.is_mutable or param.name == "self" or param.name == "me":
+                continue
+            val layout = self.rsf_value_struct_layout_key_v1(param.type_)
+            if layout == "" or not self.rsf_param_keeps_entry_copy_v1(fn_, pi - 1, layout):
+                continue
+            val in_body = rsf_count_symbol_mentions_block_v1(fn_.body, psid)
+            for leaf in leaves:
+                match leaf.kind:
+                    case HirExprKind.ArrayLit(elems, _):
+                        if elems.len() > 64:
+                            continue
+                        # Every mention must be a direct bare element of this literal (a nested literal or
+                        # field chain holding the parameter keeps the copy).
+                        var in_literal = 0
+                        var direct_only = true
+                        var ei = 0
+                        while ei < elems.len():
+                            val n = rsf_count_symbol_mentions_expr_v1(elems[ei], psid)
+                            in_literal = in_literal + n
+                            if n > 0:
+                                val el = elems[ei]
+                                if rsf_bare_symbol_v1(el) != psid:
+                                    direct_only = false
+                            ei = ei + 1
+                        if direct_only and in_literal > 0 and in_literal == in_body:
+                            self.array_literal_move_syms[psid] = true
+                    case _: ()
+
+    fn array_literal_elem_moves_v1(elements: [HirExpr], index: i64) -> bool:
+        """The element at `index` is the LAST bare mention of a parameter in `array_literal_move_syms`."""
+        val bare = rsf_bare_symbol_v1(elements[index])
+        if bare < 0 or not self.array_literal_move_syms.has(bare):
+            return false
+        var j = index + 1
+        while j < elements.len():
+            if rsf_bare_symbol_v1(elements[j]) == bare:
+                return false
+            j = j + 1
+        true
+
+    me copy_array_literal_place_element_v1(elem: HirExpr, local: LocalId, moves_entry: bool) -> LocalId:
+        """A value struct read from a named PLACE (local, global, field, index) stored in an array literal
+        is snapshotted, as the interpreter does: `[x, x]` holds two blocks, not one pointer twice (seed
+        `lower_array_expr` + `copy_if_value_type`, #14249). Fresh values (calls, literals) are not places and
+        nothing else reaches them; classes, scalars and text decline in `maybe_copy_struct_value`. The last
+        bare mention of a parameter in `array_literal_move_syms` (`moves_entry`) keeps its entry copy instead."""
+        match elem.kind:
+            case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _):
+                if moves_entry:
+                    return local
+                var struct_sym = self.struct_value_syms.get(local.id)
+                if struct_sym == None and elem.has_type_:
+                    val declared_layout = self.rsf_value_struct_layout_key_v1(elem.type_)
+                    if declared_layout != "":
+                        struct_sym = Some(declared_layout)
+                if struct_sym == None:
+                    return local
+                if val copied = self.maybe_copy_struct_value(local, struct_sym, true):
+                    return copied
+                local
+            case _:
+                local
+
     me compute_struct_return_releases_v1(fn_: HirFunction):
         """Precompute Case (b) `val r = fresh()` locals eligible for scope/exit `rt_free`."""
         self.returned_struct_release_syms = {}
