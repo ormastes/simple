@@ -1,0 +1,45 @@
+#!/bin/sh
+set -eu
+
+root_dir=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+cd "$root_dir"
+. "$root_dir/scripts/lib/host.shs"
+
+rt="$root_dir/src/runtime"
+rc_spl="$root_dir/src/compiler/70.backend/backend/runtime_compiler.spl"
+sources=$(awk '/^pub fn runtime_core_c_sources_v1/ {f=1} f && /^    \["/ {print; exit}' "$rc_spl" |
+    sed 's/^    \[\(.*\)\]$/\1/' | tr -d '" ' | tr ',' ' ')
+[ -n "$sources" ] || { echo "ERROR: core-C source list not found in $rc_spl" >&2; exit 2; }
+
+if [ -n "${BUILD_DIR:-}" ]; then
+    build_dir=$BUILD_DIR
+    mkdir -p "$build_dir"
+else
+    build_dir=$(mktemp -d)
+    trap 'rm -rf "$build_dir"' EXIT INT TERM
+fi
+
+_rt_os=$(host_os 2>/dev/null || printf unknown)
+extra_sources=""
+if [ "$_rt_os" = linux ]; then
+    extra_sources="hosted_cocoa hosted_win32"
+fi
+
+objs=""
+for name in $sources $extra_sources; do
+    out="$build_dir/$name.o"
+    "${CC:-cc}" -c -O2 -std=gnu11 -fPIC -I"$rt" -I"$rt/platform" \
+        -DSIMPLE_ABI_VERSION=1 -DSIMPLE_ABI_VERSION_DEFERRED=0 \
+        -DSIMPLE_RUNTIME_TIMESTAMP_OWNER=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 \
+        -DSIMPLE_CORE_C_STANDALONE=1 -o "$out" "$rt/$name.c"
+    objs="$objs $out"
+done
+
+test_obj="$build_dir/rwlock_and_tagged_tls_c_provider_test.o"
+"${CC:-cc}" -c -O2 -std=gnu11 -Wall -Wextra -Werror -fPIC -I"$rt" -I"$rt/platform" \
+    -o "$test_obj" "$root_dir/test/01_unit/runtime/rwlock_and_tagged_tls_c_provider_test.c"
+
+test_exe="$build_dir/rwlock_and_tagged_tls_c_provider_test"
+# shellcheck disable=SC2086
+"${CC:-cc}" $objs "$test_obj" -o "$test_exe" -lpthread -ldl -lm
+"$test_exe"
