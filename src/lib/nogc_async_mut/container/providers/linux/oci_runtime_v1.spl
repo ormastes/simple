@@ -956,7 +956,15 @@ impl LinuxOciRuntimeProviderV1:
         if (self.scripted and not self.persist_scripted_journal) or not self.live_enabled:
             return self._create_owned(request)
         # Serialize competing creates through reconciliation and the native call,
-        # not just the final record write. The lock file is retained permanently.
+        # not just the final record write. The lock file (like `<journal>.lock`)
+        # is retained permanently on purpose: every rt_file_lock lane (Rust
+        # runtime, C runtime, interpreter) is open(O_CREAT) + flock with no
+        # post-lock check that the path still names the locked inode. Unlinking
+        # a lock file while a waiter holds an fd to it lets that waiter and a
+        # newcomer (who creates a fresh inode) both "hold" the lock. The journal
+        # tombstone is never removed either, so no point exists after which no
+        # other process can open this path. Pruning needs an inode-revalidating
+        # lock primitive first; see oci_journal_update_failed_under_churn_2026-12-03.md.
         val lease = file_lock(self._journal_path(request) + ".create.lock", 5)
         if lease < 0:
             return self._rejected("create", "create-owner-lock-unavailable", runtime_command_empty())
@@ -981,6 +989,13 @@ impl LinuxOciRuntimeProviderV1:
         val current = self.states[state_index]
         self._load_persisted_intent(request, digest)
         val saved_intent = self._durable_intent_for(request, digest)
+        # True only when this create prepared the attempt itself and no durable
+        # record exists. Every rejection before the native call then releases
+        # that prepare through _refused_before_native_v1: destroy rejects
+        # PREPARED and eviction takes DESTROYED only, so it would otherwise
+        # hold a state and a binding slot forever. A durable record (or an
+        # explicit prepare_pod) always keeps its state: recover reconciles it.
+        val owns_implicit_prepare = index < 0 and saved_intent.operation_id == ""
         if saved_intent.phase == RUNTIME_PHASE_DESTROYED:
             return self._rejected("create", "attempt-already-destroyed",
                 runtime_command_empty())
@@ -1015,19 +1030,16 @@ impl LinuxOciRuntimeProviderV1:
         val profile = if self.containment_policy.?: Some(self.containment_policy.unwrap().profile) else: None
         val command = _build_create_command_profile_v1(self.engine, self.state_dir, request,
             operation_id, self.provider_generation, self.node_boot_id, profile)
+        var refused: RuntimeOperationV1? = None
         if command.0 != "":
-            return self._rejected("create", command.0, runtime_command_empty())
-        if not self.live_enabled:
-            return self._blocked("create", OCI_REASON_PROVIDER_UNAVAILABLE, command.1)
-        if not self._save_intent(request, operation_id, "", RUNTIME_PHASE_PREPARED, digest):
-            # No native call was made. Release the prepare this create made
-            # itself for a first record: destroy rejects PREPARED and eviction
-            # takes DESTROYED only, so it could never be reclaimed. A record
-            # that was already durable keeps its loaded state and binding.
-            if index < 0 and saved_intent.operation_id == "":
-                self._forget_prepared_attempt_v1(request)
-            return self._rejected("create", "intent-journal-write-failed",
-                runtime_command_empty())
+            refused = Some(self._rejected("create", command.0, runtime_command_empty()))
+        elif not self.live_enabled:
+            refused = Some(self._blocked("create", OCI_REASON_PROVIDER_UNAVAILABLE, command.1))
+        elif not self._save_intent(request, operation_id, "", RUNTIME_PHASE_PREPARED, digest):
+            refused = Some(self._rejected("create", "intent-journal-write-failed",
+                runtime_command_empty()))
+        if refused.?:
+            return self._refused_before_native_v1(request, owns_implicit_prepare, refused.unwrap())
         val run = self._execute(command.1, request)
         if not run.matched:
             return self._create_failure_with_recovery(request,
@@ -1924,8 +1936,18 @@ impl LinuxOciRuntimeProviderV1:
         self.request_bindings = kept_bindings
         true
 
+    # The single exit of _create_owned for a rejection before any native call
+    # and before any durable record (command build error, blocked lane, failed
+    # first PREPARED save): an implicit prepare it owns is released first.
+    me _refused_before_native_v1(request: LinuxOciRequestV1, owns_implicit_prepare: bool,
+            refused: RuntimeOperationV1) -> RuntimeOperationV1:
+        if owns_implicit_prepare:
+            self._forget_prepared_attempt_v1(request)
+        refused
+
     # Drops the in-memory PREPARED state and request binding of one attempt.
-    # Only for an implicit prepare whose first journal record failed.
+    # Only for an implicit prepare with no durable record that create refused
+    # before any native call.
     me _forget_prepared_attempt_v1(request: LinuxOciRequestV1):
         var kept_states: [RuntimeStateV1] = []
         for state in self.states:
