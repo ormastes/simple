@@ -61,7 +61,18 @@ and churn (`SIMPLEORCH_CHURN_N`). Traps:
   only: an op that saves nothing (recover) leaves the previous value in place.
   `intent-journal-update-failed` carries it as a `: <step>` suffix.
   `intent-journal-write-failed` stays byte-exact, because
-  `pipeline_runner.spl:380` matches it. Errno is still not surfaced.
+  `pipeline_runner.spl:380` matches it.
+- Errno is surfaced since 2026-12-05. On `write-failed` / `stage-write-failed`,
+  `_journal_reject` keeps the atomic-write failure word
+  (`file_atomic_write_last_error_code`, #14221).
+  `last_journal_failure_detail_v1()` renders it through
+  `oci_journal_failure_text_v1`, e.g. `write-failed (step=write errno=28 (ENOSPC:
+  no space left on device))`. The update-failed reason carries that detail.
+  A failed create's PREPARED save keeps the byte-exact reason and puts the
+  detail in the refusal's `stderr`.
+  - The errno depends on the lane. The C runtime records the errno. The Rust
+    interpreter's mode writer records `provider/0` for `temp-open`, because
+    `tempfile` hides the OS error. So the spec pins only the step.
   Spec: `test/01_unit/lib/nogc_async_mut/container/providers/linux/oci_journal_failure_step_spec.spl`.
   The scripted churn collector's 15-of-10,000 burst was a ~4 s host window,
   not a provider cascade: one injected failure gives exactly one failed
