@@ -34,12 +34,12 @@ Three facts keep a general drop-on-reassign from being a one-line fix:
 `text_accum_release_v1(func)` runs once per lowered function, on the finished MIR. It emits `rt_string_free(L)` immediately before a self-append copy-back `L = Copy/Move(<rt_strcat_tagged result>)` only when all of these hold:
 
 1. **Plain local.** `L` is a `LocalKind.Var` local typed `Opaque("str")`. Params, the return slot and temps never qualify.
-2. **Fresh writes.** Every write of `L` is an `rt_strcat_tagged` result or a text literal `Const`, each through a temp that nothing else uses. A literal is refused by `rt_string_free` (interned/shared, raw pointer or unregistered), so a free of one is a no-op.
-3. **No escape before a later append.** A read of `L` that is not an argument of `rt_strcat_tagged`, `rt_string_char_count`, `rt_string_len` or `rt_text_eq_any` is an escape. Examples: a copy to another name, a call argument, a store, a closure capture, `Ret`, `rt_interp_cstr`.
+2. **Fresh writes.** Every write of `L` is an `rt_strcat_tagged` result or a text literal `Const`, each through a temp that nothing else uses and that is defined earlier in the same block. A concat or literal hoisted out of a loop would be stored on every iteration, so it is refused. A literal is refused by `rt_string_free` (interned/shared, raw pointer or unregistered), so a free of one is a no-op.
+3. **No escape before a later append.** A read of `L` that is not an argument of a runtime-origin (`MirCallOrigin.Runtime`) call to `rt_strcat_tagged`, `rt_string_char_count`, `rt_string_len` or `rt_text_eq_any` is an escape. A user function with one of these names never counts. Examples: a copy to another name, a call argument, a store, a closure capture, `Ret`, `rt_interp_cstr`.
    - `L` is disqualified when any release site can run after an escape: later in the same block, or in any block reachable from it, back edges included.
    - So `print(out)` inside the loop disables the release.
    - `consume(out)`, `sha256(out)` or `return out` after the loop do not: the escaped final value is never freed.
-4. **Fail closed.** An unmodelled instruction or terminator kind leaves the whole function unchanged.
+4. **Fail closed.** An unmodelled instruction or terminator kind leaves the whole function unchanged. Modelled: the scalar, memory, aggregate, call, `LoadGlobal`/`StoreGlobal`/`GlobalAddr`, `Drop` (counted as an escape) and `ResultMatchSemantic` (every operand counted as a read) kinds.
 5. **Initialised.** The copy-back's block reads `L` earlier through an allowlisted call, so `L` is initialised wherever the free runs.
 
 Why this cannot double-free or dangle: every value a release frees entered `L` fresh and was only read in place since, so it has no other holder. It leaves `L` at that release and never re-enters, so it cannot be freed twice.
@@ -51,6 +51,8 @@ What is covered:
 | Loop accumulation, chains `out = out + a + b`, `+=` | yes |
 | Conditional appends, several sites per loop | yes |
 | Interpolation accumulators `s = "{s}{x},"` | yes |
+| Class methods (`fn`/`me`) with a local accumulator | yes: one call site, `function_lowering.spl` after `end_function()` |
+| Accumulator inside a lambda body | **no**: lambdas finish at a separate `end_function()` (`switch_operators_calls.spl`, `lower_lambda_value_for_type`); not wired |
 | Parameter accumulator (`fn f(out: text)`), or `var out = param` | **no**: the entry value belongs to the caller |
 | Field `self.out = self.out + x` / `k.name = k.name + x` | **no**: not a local |
 | Module global | **no** |
@@ -61,7 +63,9 @@ Anything not handled keeps today's leak and is never miscompiled.
 
 `StringBuilderOpt` (`60.mir_opt`, still opt-in via `SIMPLE_MIR_STRING_BUILDER_OPT=1`, and not run at the default bootstrap level since `optimize_mir_level` returns at level <= 0) now accepts `rt_string_free(s)` inside a chain as the accumulator release. It drops the release with the chain, so the builder rewrite still applies to lowered code.
 
-Hot path: one `rt_string_free` call per append: a registry erase plus `free`. It replaces retaining the whole prefix. Compile time: three linear passes per function, plus a block-graph walk per escape. It returns at once when a function has no text `Var` local.
+Hot path: one `rt_string_free` call per append: a registry erase plus `free`. It replaces retaining the whole prefix.
+
+Compile time: one shape pass per function, cached and reused by three further linear walks. It returns at once when a function has no text `Var` local, or no copy of a concat result into one. Only then does it build the successor map once and walk the block graph, once per escape of a local that has a release site.
 
 ## Evidence
 
@@ -72,6 +76,8 @@ All runs used the Rust seed `/home/yoon/dev/simple/bin/local/simple` (seed rev `
 - Before the pass: 8 examples, 4 failures. The 4 release examples fail with `expected 0 to equal 1/2`; the 4 keep examples pass.
 - After the pass: 10/10 pass. Two examples were added with the reachability rule: escape after the last append, and the LLVM IR check.
 - The LLVM IR example translates through `MirToLlvm` and counts 2 `call i64 @rt_string_free(i64 ...)`: the existing temp drop plus the release.
+- Same-block rule, hand-edited MIR. The pass is undone and the copy-back's concat is moved to the entry block, so one value would be stored every iteration. The first version of the pass released it, a double free: 12 examples, 2 failures (this one and the class-method example). The final pass gives 0 releases there. The unhoisted control still re-derives 1 release.
+- The class-method example (`fn render` releases; `me fill`, a `self.buf` field accumulator, does not) needs a caller, because methods are lowered only when called. It checks boot path `""` only. Under `SIMPLE_BOOTSTRAP=1` this harness lowers no function of a module that declares a class: 4 lowering errors, "unresolved method call". The pass cannot cause these errors: it runs after `end_function()` and never records an error.
 
 **Mutations (each restored afterwards):**
 
@@ -84,10 +90,11 @@ All runs used the Rust seed `/home/yoon/dev/simple/bin/local/simple` (seed rev `
 
 | Spec | Result |
 |---|---|
-| `string_builder_opt_spec` | 7 + 11 examples. New example: "drops the accumulator release that lowering put before the copy-back". The real-lowered chain example still rewrites with 0 frees. Before the sb change it failed. |
-| `string_temp_drop_spec` | 11/11. The self-interpolation example now pins exactly one proven accumulator release plus temporaries only. |
-| `string_builder_append_behavior_spec`, `string_builder_owner_collision_spec` | green |
-| The text-concat lowering specs listed in the PR body | green |
+| `string_builder_opt_spec` | 19/19 on the final pass. New example: "drops the accumulator release that lowering put before the copy-back". The real-lowered chain example still rewrites with 0 frees. Before the sb change it failed. |
+| `string_temp_drop_spec` | 12/12 on the final pass. The self-interpolation example now pins exactly one proven accumulator release plus temporaries only. |
+| `string_builder_append_behavior_spec`, `string_builder_owner_collision_spec` | green (first version of the pass) |
+| `tagged_text_concat_reassignment`, `compound_plus_assign_call_rhs`, `interpolation_array_render`, `mir_chained_text_methods`, `if_expr_text_merge_slot_type`, `tagged_text_extern_raw_operand`, `scalar_compound_reassign_not_array_merge` | green (first version of the pass) |
+| `numeric_interpolation_abi_spec` (3 of 6 fail), `array_move_lowering_spec` (2 of 60 fail) | **pre-existing**: identical failures with the pass call disabled |
 
 **Native fixture:** `test/fixtures/compiler/text_accum_release_native.spl`.
 
@@ -122,10 +129,10 @@ Top offenders on the compiler build path, by expected size:
 
 | Site | Expected size | Covered by this fix |
 |---|---|---|
-| `src/compiler/80.driver/sif/sif.spl:80-83` `out = out + line + "\n"` (whole SIF text per module) | module interface | yes (reads: concat + return) |
-| `src/compiler/80.driver/sif/sif_origin.spl:44` `_so_digest` acc, `:57` serialize | all origin records per module | yes (`sha256_text(acc)` is after the loop) |
-| `src/lib/nogc_sync_mut/io/buffer.spl:409-423` `_bytes_to_text` per byte | one buffer/line | yes |
-| `src/compiler/80.driver/driver_build/native_group_warm_route.spl:516-547` `content` | group route, capped at `NATIVE_GROUP_WARM_ROUTE_MAX_BYTES_V1` | yes, by the rules. Not dumped. |
+| `src/compiler/80.driver/sif/sif.spl:80-83` `out = out + line + "\n"` (whole SIF text per module) | module interface | expected by rule (reads: concat + return); not dumped |
+| `src/compiler/80.driver/sif/sif_origin.spl:44` `_so_digest` acc, `:57` serialize | all origin records per module | expected by rule (`sha256_text(acc)` is after the loop); not dumped |
+| `src/lib/nogc_sync_mut/io/buffer.spl:409-423` `_bytes_to_text` per byte | one buffer/line | expected by rule; not dumped |
+| `src/compiler/80.driver/driver_build/native_group_warm_route.spl:516-547` `content` | group route, capped at `NATIVE_GROUP_WARM_ROUTE_MAX_BYTES_V1` | expected by rule; not dumped |
 | `src/compiler/80.driver/parse_dialect_identity_v1.spl:162` per-char word | one word | no: `words.append(current)` inside the loop. Bounded per word. |
 | `src/compiler/80.driver/cache/tldr_summary_v1.spl:267,328`, `native_interface_slice.spl:351`, `native_prelower_object_key.spl:171` | one statement's continuation lines | bounded |
 | `driver_native_surface_inspection_v1.spl`, `build_outcome.spl`, `llvm_support_matrix.spl` | diagnostics/reports | bounded |
