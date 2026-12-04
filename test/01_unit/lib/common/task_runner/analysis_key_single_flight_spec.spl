@@ -39,10 +39,11 @@ use std.common.task_runner.contracts.{
     task_runner_identity_v1, task_runner_attempt_error_v1
 }
 use std.common.task_runner.analysis_single_flight.{
-    AnalysisSingleFlightV1, AnalysisFlightEntryV1,
+    AnalysisSingleFlightV1, AnalysisFlightEntryV1, NegativeDependencyWitnessV1,
     analysis_single_flight_new_v1, attach_waiter, detach_waiter,
-    commit_flight, supersede_flight_lease, pin_flight_by_build,
-    unpin_flight_by_build, analysis_flight_find_v1
+    commit_flight, commit_flight_with_owner_v1, supersede_flight_lease,
+    pin_flight_by_build, unpin_flight_by_build, analysis_flight_find_v1,
+    analysis_flight_telemetry_v1, cancel_flight_lease_v1, crash_flight_lease_v1
 }
 use app.buildrunner.task_context.{
     BuildRunnerTaskContextV1, build_runner_context_encode_v1,
@@ -518,3 +519,83 @@ describe "Shared analysis identity, lease separation, and single-flight coordina
             val final_entry = analysis_flight_find_v1(stale_after.table, "snap-24", digest).unwrap()
             expect(final_entry.result_digest).to_equal(fresh_digest)
             expect(final_entry.lease_generation).to_equal(2)
+
+        it "tracks coalescing telemetry, rejects wrong-owner commits, and cleanly releases waiters on cancel or bounded crash retry (B-T5)":
+            val key = sample_analysis_key_v1("snap-bt5", "src/compiler/codegen.spl")
+            val digest = analysis_key_digest_v1(key).unwrap()
+            var table = analysis_single_flight_new_v1()
+
+            step("Coalesce 3 waiters onto 1 leader and verify telemetry counters")
+            val a1 = attach_waiter(table, "snap-bt5", digest, "w-1", "owner-1", false)
+            table = a1.table
+            val a2 = attach_waiter(table, "snap-bt5", digest, "w-2", "owner-2", false)
+            table = a2.table
+            val a3 = attach_waiter(table, "snap-bt5", digest, "w-3", "owner-3", false)
+            table = a3.table
+            val a4 = attach_waiter(table, "snap-bt5", digest, "w-4", "owner-4", true)
+            table = a4.table
+            val tel1 = analysis_flight_telemetry_v1(table)
+            expect(tel1.started_flights).to_equal(1)
+            expect(tel1.coalesced_waiters).to_equal(3)
+
+            step("Reject commit from a mismatched owner on the active generation")
+            val wrong_owner = commit_flight_with_owner_v1(
+                table, "snap-bt5", digest, 1, "rogue-owner", sha256_text("bad-out"),
+                NegativeDependencyWitnessV1(absent_paths: []))
+            expect(wrong_owner.accepted).to_equal(false)
+            expect(wrong_owner.reason).to_equal("owner-mismatch")
+            table = wrong_owner.table
+            expect(analysis_flight_telemetry_v1(table).owner_mismatch_rejections).to_equal(1)
+
+            step("Bounded crash recovery retries once (gen 1 -> gen 2) keeping coalesced waiters and clearing partial state")
+            val retry1 = crash_flight_lease_v1(table, "snap-bt5", digest, 1, "owner-retry-1", 1)
+            expect(retry1.accepted).to_equal(true)
+            expect(retry1.retried).to_equal(true)
+            expect(retry1.released_waiter_ids.len()).to_equal(0)
+            table = retry1.table
+            val after_retry = analysis_flight_find_v1(table, "snap-bt5", digest).unwrap()
+            expect(after_retry.lease_generation).to_equal(2)
+            expect(after_retry.owner_id).to_equal("owner-retry-1")
+            expect(after_retry.retry_count).to_equal(1)
+            expect(after_retry.waiter_ids).to_equal(["w-1", "w-2", "w-3", "w-4"])
+            expect(after_retry.result_digest).to_equal("")
+
+            step("Stale crash/commit from gen 1 cannot disrupt or overwrite gen 2")
+            val stale_crash = crash_flight_lease_v1(table, "snap-bt5", digest, 1, "owner-stale", 1)
+            expect(stale_crash.accepted).to_equal(false)
+            expect(stale_crash.reason).to_equal("stale-lease-generation")
+            table = stale_crash.table
+            val stale_commit = commit_flight_with_owner_v1(
+                table, "snap-bt5", digest, 1, "owner-1", sha256_text("stale-pub"),
+                NegativeDependencyWitnessV1(absent_paths: []))
+            expect(stale_commit.accepted).to_equal(false)
+            expect(stale_commit.reason).to_equal("stale-lease-generation")
+            table = stale_commit.table
+            expect(analysis_flight_telemetry_v1(table).stale_commit_rejections).to_equal(2)
+
+            step("Exhausting max_retries on gen 2 crash releases all waiters cleanly without partial publication")
+            val exhausted = crash_flight_lease_v1(table, "snap-bt5", digest, 2, "owner-retry-2", 1)
+            expect(exhausted.accepted).to_equal(true)
+            expect(exhausted.retried).to_equal(false)
+            expect(exhausted.reason).to_equal("crashed")
+            expect(exhausted.released_waiter_ids).to_equal(["w-1", "w-2", "w-3", "w-4"])
+            table = exhausted.table
+            val crashed_entry = analysis_flight_find_v1(table, "snap-bt5", digest).unwrap()
+            expect(crashed_entry.status).to_equal("crashed")
+            expect(crashed_entry.waiter_ids.len()).to_equal(0)
+            expect(crashed_entry.pinned_by_build).to_equal(false)
+            expect(crashed_entry.result_digest).to_equal("")
+            expect(analysis_flight_telemetry_v1(table).released_waiters).to_equal(4)
+
+            step("Restarting at gen 3 and cancelling releases attached waiters cleanly")
+            val restarted = attach_waiter(table, "snap-bt5", digest, "w-next", "owner-3", false)
+            expect(restarted.accepted).to_equal(true)
+            expect(restarted.deduplicated).to_equal(false)
+            table = restarted.table
+            expect(analysis_flight_find_v1(table, "snap-bt5", digest).unwrap().lease_generation).to_equal(3)
+            val cancelled = cancel_flight_lease_v1(table, "snap-bt5", digest, 3)
+            expect(cancelled.accepted).to_equal(true)
+            expect(cancelled.released_waiter_ids).to_equal(["w-next"])
+            val cancelled_entry = analysis_flight_find_v1(cancelled.table, "snap-bt5", digest).unwrap()
+            expect(cancelled_entry.status).to_equal("cancelled")
+            expect(cancelled_entry.waiter_ids.len()).to_equal(0)

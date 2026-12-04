@@ -50,10 +50,22 @@ use std.common.task_runner.{
 }
 use std.nogc_sync_mut.task_runner.negative_dependency_fs.{
     negative_dependency_witness_fs_valid_v1,
+    negative_dependency_membership_index_v1,
+    negative_dependency_membership_from_inventory_v1,
+    negative_dependency_witness_indexed_valid_with_stats_v1,
+    negative_dependency_witness_indexed_valid_v1,
+    negative_dependency_content_valid_with_stats_v1,
+    negative_dependency_content_valid_v1,
     attach_waiter_fs_v1,
+    attach_waiter_indexed_v1,
     analysis_flight_cache_lookup_v1,
+    analysis_flight_cache_lookup_indexed_v1,
     task_runner_cache_ready,
-    task_runner_resume_fs_v1
+    task_runner_cache_ready_with_stats_v1,
+    task_runner_cache_ready_indexed_v1,
+    task_runner_cache_ready_indexed_with_stats_v1,
+    task_runner_resume_fs_v1,
+    task_runner_resume_indexed_v1
 }
 
 fn witness_task_fixture_v1() -> BuildTaskV1:
@@ -257,4 +269,91 @@ describe "Negative-dependency absence witnesses (ED-T12)":
 
             step("Fresh worker scheduling via task_runner_ready remains ready to recompute the invalidated task")
             expect(task_runner_ready(base_state)).to_equal([0])
+            dir_remove_all(root)
+
+    context "Indexed immutable-membership negative-dependency validation (B-T3)":
+        it "validates unchanged closures with zero FS probes and invalidates when a new import appears or content changes with same length":
+            val root = cwd_process() + "/build/test/negative-dependency-witness/indexed"
+            dir_remove_all(root)
+            val snap_root = root + "/snap-gen1"
+            expect(dir_create_all(snap_root + "/src/pkg")).to_equal(true)
+            val entry_src = snap_root + "/src/pkg/main.spl"
+            val initial_body = "pub fn entry() -> i64: 1\n"
+            expect(file_write_exact(entry_src, initial_body)).to_equal(true)
+
+            val manifest_1 = "src/pkg/main.spl|sha256_" + sha256_text(initial_body) + "|" + initial_body.len().to_text()
+            val inv_digest_1 = sha256_text(manifest_1)
+            val index_1 = negative_dependency_membership_from_inventory_v1(snap_root, inv_digest_1, manifest_1)
+            expect(index_1.valid).to_equal(true)
+
+            val absent_a = snap_root + "/src/pkg/__init__.spl"
+            val absent_b = snap_root + "/src/pkg/override.spl"
+            val absent_c = snap_root + "/simple.sdn"
+            val witness = negative_dependency_witness_canonical_v1([absent_a, absent_b, absent_c]).unwrap()
+
+            step("Unchanged immutable generation validates all 3 absent imports via index with 0 FS probes")
+            val (ok_1, stats_1) = negative_dependency_witness_indexed_valid_with_stats_v1(witness, index_1)
+            expect(ok_1).to_equal(true)
+            expect(stats_1.index_hits).to_equal(3)
+            expect(stats_1.fs_probes).to_equal(0)
+            expect(stats_1.invalidations).to_equal(0)
+
+            step("Multi-task cache readiness reuses indexed membership with 0 FS probes and deduplicates live FS probes")
+            val t0 = BuildTaskV1(id: "t0", attempt: 1, phase: "analysis", producer_digest: sha256_text("p"), source_digest: sha256_text("s0"), toolchain_digest: sha256_text("t"), dependencies: [], program: "simple", args: ["check"], inputs: [], outputs: ["o0"], cache_key: sha256_text("k0"), timeout_ms: 1000, memory_limit_bytes: 1024, links: [])
+            val t1 = BuildTaskV1(id: "t1", attempt: 1, phase: "analysis", producer_digest: sha256_text("p"), source_digest: sha256_text("s1"), toolchain_digest: sha256_text("t"), dependencies: [], program: "simple", args: ["check"], inputs: [], outputs: ["o1"], cache_key: sha256_text("k1"), timeout_ms: 1000, memory_limit_bytes: 1024, links: [])
+            val t2 = BuildTaskV1(id: "t2", attempt: 1, phase: "analysis", producer_digest: sha256_text("p"), source_digest: sha256_text("t"), toolchain_digest: sha256_text("t"), dependencies: [], program: "simple", args: ["check"], inputs: [], outputs: ["o2"], cache_key: sha256_text("k2"), timeout_ms: 1000, memory_limit_bytes: 1024, links: [])
+            val run3 = BuildRunV1(tasks: [t0, t1, t2], hosts: [BuildHostV1(id: "local", transport: "local", endpoint: "", workspace: ".", worker_program: "worker", worker_digest: sha256_text("w"), slots: 1)], keep_going: true, max_attempts: 1)
+            var state3 = task_runner_start(run3)
+            state3 = task_runner_bind_negative_witness_v1(state3, "t0", witness)
+            state3 = task_runner_bind_negative_witness_v1(state3, "t1", witness)
+            state3 = task_runner_bind_negative_witness_v1(state3, "t2", witness)
+
+            val (idx_ready, idx_stats) = task_runner_cache_ready_indexed_with_stats_v1(state3, index_1)
+            expect(idx_ready).to_equal([0, 1, 2])
+            expect(idx_stats.fs_probes).to_equal(0)
+            expect(idx_stats.index_hits).to_equal(9)
+
+            val (fs_ready, fs_stats) = task_runner_cache_ready_with_stats_v1(state3)
+            expect(fs_ready).to_equal([0, 1, 2])
+            expect(fs_stats.fs_probes).to_equal(3)
+            expect(fs_stats.index_hits).to_equal(6)
+
+            step("Commit single-flight analysis and verify indexed cache hit")
+            val analysis_key = sha256_text("indexed-analysis-key")
+            val result_digest = sha256_text("indexed-analysis-out")
+            var table = analysis_single_flight_new_v1()
+            table = attach_waiter_indexed_v1(table, "snap-gen1", analysis_key, "ide-1", "worker-1", index_1, false).table
+            table = commit_flight_with_witness(table, "snap-gen1", analysis_key, 1, result_digest, witness).table
+            expect(analysis_flight_cache_lookup_indexed_v1(table, "snap-gen1", analysis_key, index_1).unwrap()).to_equal(result_digest)
+
+            step("Next generation where src/pkg/override.spl appears immediately invalidates without FS probes")
+            val manifest_2 = manifest_1 + "\nsrc/pkg/override.spl|sha256_" + sha256_text("pub fn override(): 2\n") + "|21"
+            val index_2 = negative_dependency_membership_from_inventory_v1(snap_root, sha256_text(manifest_2), manifest_2)
+            expect(index_2.valid).to_equal(true)
+            val (ok_2, stats_2) = negative_dependency_witness_indexed_valid_with_stats_v1(witness, index_2)
+            expect(ok_2).to_equal(false)
+            expect(stats_2.fs_probes).to_equal(0)
+            expect(stats_2.invalidations).to_equal(1)
+            expect(analysis_flight_cache_lookup_indexed_v1(table, "snap-gen1", analysis_key, index_2).is_none()).to_equal(true)
+            expect(task_runner_cache_ready_indexed_v1(state3, index_2)).to_equal([])
+
+            step("Paths outside covered_roots fall back to live FS probe, and tampered inventory fails closed")
+            val outside_witness = negative_dependency_witness_canonical_v1([root + "/outside/missing.spl"]).unwrap()
+            val (outside_ok, outside_stats) = negative_dependency_witness_indexed_valid_with_stats_v1(outside_witness, index_1)
+            expect(outside_ok).to_equal(true)
+            expect(outside_stats.fs_probes).to_equal(1)
+            val bad_index = negative_dependency_membership_from_inventory_v1(snap_root, sha256_text("wrong"), manifest_1)
+            expect(bad_index.valid).to_equal(false)
+
+            step("Same-length edit with restored mtime is detected via SHA-256 content validation")
+            var expected_digests: Dict<text, text> = {}
+            expected_digests[entry_src] = sha256_text(initial_body)
+            expect(negative_dependency_content_valid_v1(index_1, expected_digests, true)).to_equal(true)
+            val same_len_edit = "pub fn entry() -> i64: 9\n"
+            expect(same_len_edit.len()).to_equal(initial_body.len())
+            expect(file_write_exact(entry_src, same_len_edit)).to_equal(true)
+            val (content_ok, content_stats) = negative_dependency_content_valid_with_stats_v1(index_1, expected_digests, true)
+            expect(content_ok).to_equal(false)
+            expect(content_stats.content_checks).to_equal(1)
+            expect(content_stats.invalidations).to_equal(1)
             dir_remove_all(root)

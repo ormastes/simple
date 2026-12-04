@@ -5,16 +5,69 @@ use std.io_runtime.{
     file_write, getpid
 }
 use std.spec.*
-use app.io.env_ops.{env_get, env_set}
+use app.io.env_ops.{env_get, env_set, cwd}
 use app.startup.launch_metadata.{launch_metadata_for_native_build,
     launch_metadata_sidecar_path, render_launch_metadata_sidecar}
 use std.common.crypto.sha256.{sha256_text}
+use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1}
+use std.scv.compile_snapshot.{ScvCompileSnapshotV1}
 use app.cli.native_build_warm_receipt.{
     NATIVE_BUILD_WARM_CANDIDATE_ENV, native_build_warm_candidate_publish,
+    native_build_warm_candidate_publish_with_snapshot_v1,
+    native_build_warm_snapshot_open_v1,
     native_build_warm_artifact_restore,
     native_build_warm_output_complete, native_build_warm_receipt_finish,
-    native_build_warm_receipt_prepare
+    native_build_warm_receipt_finish_with_counters_v1,
+    native_build_warm_receipt_prepare,
+    native_build_warm_receipt_prepare_with_snapshot_v1
 }
+use compiler.driver.driver_build.native_file_worker_incremental_v1.{FileWorkerIncRowV1,
+    file_worker_inc_manifest_encode_v2}
+use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{
+    FileWorkerIncSnapshotV1,
+    file_worker_inc_prepare_with_snapshot_v1,
+    file_worker_inc_finish_with_snapshot_v1,
+    file_worker_inc_commit_v1,
+    file_worker_inc_source_digest_v1,
+    file_worker_inc_iface_digest_v1
+}
+use compiler.driver.cache.macro_forward_candidate_contract_v1.{macro_forward_candidate_unknown_v1}
+use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_record_source_v1,
+    native_file_worker_deps_publish_v1}
+
+fn make_test_scv_authority(snap_root: text, rev_id: text, manifest: text) -> CompilerSourceAuthorityV1:
+    val _made = dir_create_all(snap_root)
+    val _written = file_write(snap_root + "/SCV_COMPILE_INVENTORY", manifest)
+    val inv_digest = sha256_text(manifest)
+    val src_inv_digest = sha256_text("source-inv-" + rev_id + "-" + inv_digest)
+    val commit_id = "commit-" + rev_id
+    val tree_id = "tree-" + rev_id
+    val count = if manifest == "": 0 else: manifest.split("\n").len()
+    val _e1 = env_set("SIMPLE_SCV_SNAPSHOT_ROOT", snap_root)
+    val _e2 = env_set("SIMPLE_SCV_REVISION_ID", rev_id)
+    val _e3 = env_set("SIMPLE_SCV_COMMIT_ID", commit_id)
+    val _e4 = env_set("SIMPLE_SCV_TREE_ID", tree_id)
+    val _e5 = env_set("SIMPLE_SCV_INVENTORY_DIGEST", inv_digest)
+    val _e6 = env_set("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", src_inv_digest)
+    val _e7 = env_set("SIMPLE_SCV_INVENTORY_GENERATION", "1")
+    val _e8 = env_set("SIMPLE_SCV_SOURCE_DRIFTED", "0")
+    CompilerSourceAuthorityV1(
+        valid: true,
+        reason: "ok",
+        snapshot: ScvCompileSnapshotV1(
+            valid: true,
+            reason: "ok",
+            revision_id: rev_id,
+            commit_id: commit_id,
+            tree_id: tree_id,
+            inventory_digest: inv_digest,
+            inventory_count: count,
+            snapshot_root: snap_root,
+            provenance_path: "",
+            receipt_path: "",
+            source_drifted: false),
+        source_inventory_digest: src_inv_digest,
+        inventory_generation: 1)
 
 describe "native-build exact final-artifact receipt":
     it "accepts only complete zero-miss frontend and HIR evidence":
@@ -67,6 +120,8 @@ describe "native-build exact final-artifact receipt":
         val old_scv_commit = env_get("SIMPLE_SCV_COMMIT_ID") ?? ""
         val old_scv_tree = env_get("SIMPLE_SCV_TREE_ID") ?? ""
         val old_scv_inventory = env_get("SIMPLE_SCV_INVENTORY_DIGEST") ?? ""
+        val old_scv_src_inv = env_get("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST") ?? ""
+        val old_scv_gen = env_get("SIMPLE_SCV_INVENTORY_GENERATION") ?? ""
         val old_scv_drift = env_get("SIMPLE_SCV_SOURCE_DRIFTED") ?? ""
         val old_index_digest = env_get("SIMPLE_PACKAGE_INDEX_DIGEST") ?? ""
         val old_index_producer = env_get("SIMPLE_PACKAGE_INDEX_PRODUCER_DIGEST") ?? ""
@@ -98,7 +153,8 @@ describe "native-build exact final-artifact receipt":
             "--cache-dir", root + "/cache", "--backend-plugin",
             backend_plugin_path, "--output", output_path
         ]
-        val cold = native_build_warm_receipt_prepare(args, binary_path)
+        val authority = make_test_scv_authority(root + "/scv_snap", "rev-test-2", "")
+        val cold = native_build_warm_receipt_prepare(args, binary_path, "", Some(authority))
         expect(cold.eligible).to_equal(true)
         expect(cold.hit).to_equal(false)
         env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, cold.candidate_path)
@@ -108,7 +164,7 @@ describe "native-build exact final-artifact receipt":
         expect(native_build_warm_receipt_finish(
             cold, complete, true, true)).to_equal(true)
 
-        val warm = native_build_warm_receipt_prepare(args, binary_path)
+        val warm = native_build_warm_receipt_prepare(args, binary_path, "", Some(authority))
         expect(warm.hit).to_equal(true)
         expect(file_delete(output_path)).to_equal(true)
         expect(native_build_warm_artifact_restore(warm)).to_equal(true)
@@ -120,37 +176,37 @@ describe "native-build exact final-artifact receipt":
         expect(file_write(sidecar, "stale launch metadata\n")).to_equal(true)
         expect(native_build_warm_artifact_restore(warm)).to_equal(true)
         expect(file_read(sidecar)).to_equal(metadata)
-        val with_smf = native_build_warm_receipt_prepare(args + ["--emit-smf"], binary_path)
+        val with_smf = native_build_warm_receipt_prepare(args + ["--emit-smf"], binary_path, "", Some(authority))
         expect(with_smf.eligible).to_equal(false)
 
         val object_args = args + ["--emit-object"]
-        val cold_object = native_build_warm_receipt_prepare(object_args, binary_path)
+        val cold_object = native_build_warm_receipt_prepare(object_args, binary_path, "", Some(authority))
         expect(cold_object.hit).to_equal(false)
         env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, cold_object.candidate_path)
         expect(native_build_warm_candidate_publish([source_path])).to_equal(true)
         expect(native_build_warm_receipt_finish(
             cold_object, complete, true, true)).to_equal(true)
-        val warm_object = native_build_warm_receipt_prepare(object_args, binary_path)
+        val warm_object = native_build_warm_receipt_prepare(object_args, binary_path, "", Some(authority))
         expect(warm_object.hit).to_equal(true)
         expect(native_build_warm_artifact_restore(warm_object)).to_equal(true)
         expect(file_exists(sidecar)).to_equal(false)
 
         expect(file_write(source_path, "fn main(): 1\n")).to_equal(true)
-        val changed_source = native_build_warm_receipt_prepare(args, binary_path)
+        val changed_source = native_build_warm_receipt_prepare(args, binary_path, "", Some(authority))
         expect(changed_source.hit).to_equal(false)
         expect(file_write(source_path, "fn main(): 0\n")).to_equal(true)
 
-        val exact_again = native_build_warm_receipt_prepare(args, binary_path)
+        val exact_again = native_build_warm_receipt_prepare(args, binary_path, "", Some(authority))
         expect(exact_again.hit).to_equal(true)
 
         # Runtime sources are outside the Simple entry closure. A same-length
         # header edit must invalidate a linked executable, even when all
         # object/closure receipts still name the same files.
         expect(file_write(runtime_header, "#define VALUE 2\n")).to_equal(true)
-        val changed_runtime = native_build_warm_receipt_prepare(args, binary_path)
+        val changed_runtime = native_build_warm_receipt_prepare(args, binary_path, "", Some(authority))
         expect(changed_runtime.eligible).to_equal(true)
         expect(changed_runtime.hit).to_equal(false)
-        expect(native_build_warm_receipt_prepare(object_args, binary_path).hit).to_equal(true)
+        expect(native_build_warm_receipt_prepare(object_args, binary_path, "", Some(authority)).hit).to_equal(true)
         env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, changed_runtime.candidate_path)
         expect(native_build_warm_candidate_publish([source_path])).to_equal(true)
         expect(file_write(runtime_header, "#define VALUE 3\n")).to_equal(true)
@@ -160,9 +216,9 @@ describe "native-build exact final-artifact receipt":
         expect(file_write(runtime_header, "#define VALUE 1\n")).to_equal(true)
         val added_header = runtime_root + "/added.h"
         expect(file_write(added_header, "#define EXTRA 1\n")).to_equal(true)
-        expect(native_build_warm_receipt_prepare(args, binary_path).hit).to_equal(false)
+        expect(native_build_warm_receipt_prepare(args, binary_path, "", Some(authority)).hit).to_equal(false)
         expect(file_delete(added_header)).to_equal(true)
-        expect(native_build_warm_receipt_prepare(args, binary_path).hit).to_equal(true)
+        expect(native_build_warm_receipt_prepare(args, binary_path, "", Some(authority)).hit).to_equal(true)
 
         # The admitted graph generation is part of the artifact identity.
         # A new generation with unchanged source/object paths still needs the
@@ -176,7 +232,7 @@ describe "native-build exact final-artifact receipt":
         env_set("SIMPLE_PACKAGE_INDEX_PRODUCER_DIGEST", sha256_text("producer-a"))
         env_set("SIMPLE_PACKAGE_INDEX_VARIANT_DIGEST", sha256_text("variant-a"))
         env_set("SIMPLE_PACKAGE_INDEX_ROOT_GENERATION", "root-a")
-        val changed_index = native_build_warm_receipt_prepare(args, binary_path)
+        val changed_index = native_build_warm_receipt_prepare(args, binary_path, "", Some(authority))
         expect(changed_index.eligible).to_equal(true)
         expect(changed_index.hit).to_equal(false)
         expect(native_build_warm_artifact_restore(exact_again)).to_equal(false)
@@ -184,19 +240,19 @@ describe "native-build exact final-artifact receipt":
         expect(native_build_warm_candidate_publish([source_path])).to_equal(true)
         expect(native_build_warm_receipt_finish(
             changed_index, complete, true, true)).to_equal(true)
-        val indexed_warm = native_build_warm_receipt_prepare(args, binary_path)
+        val indexed_warm = native_build_warm_receipt_prepare(args, binary_path, "", Some(authority))
         expect(indexed_warm.hit).to_equal(true)
         expect(file_write(index_dir + "/CURRENT", index_b)).to_equal(true)
         # Even an unchanged process environment cannot outlive CURRENT.
         expect(native_build_warm_artifact_restore(indexed_warm)).to_equal(false)
-        val moved_pointer = native_build_warm_receipt_prepare(args, binary_path)
+        val moved_pointer = native_build_warm_receipt_prepare(args, binary_path, "", Some(authority))
         expect(moved_pointer.eligible).to_equal(false)
         env_set("SIMPLE_PACKAGE_INDEX_DIGEST", index_b)
-        val next_index = native_build_warm_receipt_prepare(args, binary_path)
+        val next_index = native_build_warm_receipt_prepare(args, binary_path, "", Some(authority))
         expect(next_index.eligible).to_equal(true)
         expect(next_index.hit).to_equal(false)
         env_set("SIMPLE_PACKAGE_INDEX_VARIANT_DIGEST", "")
-        expect(native_build_warm_receipt_prepare(args, binary_path).eligible).to_equal(false)
+        expect(native_build_warm_receipt_prepare(args, binary_path, "", Some(authority)).eligible).to_equal(false)
         env_set("SIMPLE_PACKAGE_INDEX_VARIANT_DIGEST", sha256_text("variant-a"))
         env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, next_index.candidate_path)
         expect(native_build_warm_candidate_publish([source_path])).to_equal(true)
@@ -205,12 +261,12 @@ describe "native-build exact final-artifact receipt":
             next_index, complete, true, true)).to_equal(false)
         expect(file_write(index_dir + "/CURRENT", index_b)).to_equal(true)
         env_set("SIMPLE_PACKAGE_INDEX_REBUILD_PENDING", "1")
-        val pending_index = native_build_warm_receipt_prepare(args, binary_path)
+        val pending_index = native_build_warm_receipt_prepare(args, binary_path, "", Some(authority))
         expect(pending_index.eligible).to_equal(false)
         expect(pending_index.hit).to_equal(false)
         env_set("SIMPLE_PACKAGE_INDEX_REBUILD_PENDING", "0")
         env_set("SIMPLE_PACKAGE_INDEX_COLD_INIT", "1")
-        val cold_index = native_build_warm_receipt_prepare(args, binary_path)
+        val cold_index = native_build_warm_receipt_prepare(args, binary_path, "", Some(authority))
         expect(cold_index.eligible).to_equal(false)
         expect(cold_index.hit).to_equal(false)
         env_set("SIMPLE_PACKAGE_INDEX_COLD_INIT", "0")
@@ -218,21 +274,21 @@ describe "native-build exact final-artifact receipt":
         env_set("SIMPLE_PACKAGE_INDEX_PRODUCER_DIGEST", "")
         env_set("SIMPLE_PACKAGE_INDEX_VARIANT_DIGEST", "")
         env_set("SIMPLE_PACKAGE_INDEX_ROOT_GENERATION", "")
-        expect(native_build_warm_receipt_prepare(args, binary_path).eligible).to_equal(false)
+        expect(native_build_warm_receipt_prepare(args, binary_path, "", Some(authority)).eligible).to_equal(false)
         expect(file_delete(index_dir + "/CURRENT")).to_equal(true)
-        expect(native_build_warm_receipt_prepare(args, binary_path).hit).to_equal(true)
+        expect(native_build_warm_receipt_prepare(args, binary_path, "", Some(authority)).hit).to_equal(true)
 
         # Provider replacement at the same selected path is a cache miss even
         # when compiler, argv, source closure, and output path are unchanged.
         expect(file_write(backend_plugin_path, "provider-build-43\n")).to_equal(true)
-        val changed_provider = native_build_warm_receipt_prepare(args, binary_path)
+        val changed_provider = native_build_warm_receipt_prepare(args, binary_path, "", Some(authority))
         expect(changed_provider.hit).to_equal(false)
         expect(file_write(backend_plugin_path, "provider-build-42\n")).to_equal(true)
-        val exact_provider_again = native_build_warm_receipt_prepare(args, binary_path)
+        val exact_provider_again = native_build_warm_receipt_prepare(args, binary_path, "", Some(authority))
         expect(exact_provider_again.hit).to_equal(true)
 
         expect(file_delete(exact_again.artifact_path)).to_equal(true)
-        val missing_artifact = native_build_warm_receipt_prepare(args, binary_path)
+        val missing_artifact = native_build_warm_receipt_prepare(args, binary_path, "", Some(authority))
         expect(missing_artifact.hit).to_equal(false)
 
         # Re-promote, then prove content corruption also refuses reuse.
@@ -240,10 +296,10 @@ describe "native-build exact final-artifact receipt":
         expect(native_build_warm_candidate_publish([source_path])).to_equal(true)
         expect(native_build_warm_receipt_finish(
             missing_artifact, complete, true, true)).to_equal(true)
-        val promoted_again = native_build_warm_receipt_prepare(args, binary_path)
+        val promoted_again = native_build_warm_receipt_prepare(args, binary_path, "", Some(authority))
         expect(promoted_again.hit).to_equal(true)
         expect(file_write(promoted_again.artifact_path, "corrupt\n")).to_equal(true)
-        val corrupt_artifact = native_build_warm_receipt_prepare(args, binary_path)
+        val corrupt_artifact = native_build_warm_receipt_prepare(args, binary_path, "", Some(authority))
         expect(corrupt_artifact.hit).to_equal(true)
         expect(native_build_warm_artifact_restore(corrupt_artifact)).to_equal(false)
         expect(file_read(output_path)).to_equal("output-fixture\n")
@@ -259,6 +315,8 @@ describe "native-build exact final-artifact receipt":
         env_set("SIMPLE_SCV_COMMIT_ID", old_scv_commit)
         env_set("SIMPLE_SCV_TREE_ID", old_scv_tree)
         env_set("SIMPLE_SCV_INVENTORY_DIGEST", old_scv_inventory)
+        env_set("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", old_scv_src_inv)
+        env_set("SIMPLE_SCV_INVENTORY_GENERATION", old_scv_gen)
         env_set("SIMPLE_SCV_SOURCE_DRIFTED", old_scv_drift)
         env_set("SIMPLE_PACKAGE_INDEX_DIGEST", old_index_digest)
         env_set("SIMPLE_PACKAGE_INDEX_PRODUCER_DIGEST", old_index_producer)
@@ -271,12 +329,12 @@ describe "native-build exact final-artifact receipt":
         val _cleaned = dir_remove_all(root)
 
     it "restores before worker startup and keeps the worker as fail-closed fallback":
-        val source = file_read("src/app/cli/native_build_main.spl")
+        val source = file_read("src/app/cli/native_build_main.spl").replace("\r\n", "\n")
         val hit_branch = source.index_of("if warm_receipt.hit:")
         val restore_call = source.index_of(
             "native_build_warm_artifact_restore(warm_receipt)")
         val worker_call = source.index_of(
-            "process_run_timeout_live(simple_bin, worker_args")
+            "process_run_timeout_live(simple_bin, worker_args, worker_timeout_ms)")
         expect(hit_branch > 0).to_equal(true)
         expect(restore_call > hit_branch).to_equal(true)
         expect(worker_call > hit_branch).to_equal(true)
@@ -284,29 +342,33 @@ describe "native-build exact final-artifact receipt":
         expect(source).to_contain(
             "exact final artifact restored; worker skipped")
         expect(source).to_contain(
-            "if shard_count > 0:\n        run_parse_shards")
+            "if shard_count > 0:")
         expect(source).to_contain(
-            "if hir_shard_count > 1:")
+            "run_parse_shards(forwarded_args, shard_count")
+        expect(source).to_contain(
+            "if hir_shard_count > 0:")
         expect(source).to_contain(
             "native_build_warm_receipt_finish(\n        warm_receipt, stdout, code == 0, output_ok)")
         expect(source).to_contain(
-            "env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, \"\")")
+            "env_unset(NATIVE_BUILD_WARM_CANDIDATE_ENV)")
+        expect(source).to_contain(
+            "native_build_env_restore_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_warm_candidate)")
 
     it "publishes candidates only to the real worker":
-        val source = file_read("src/app/cli/native_build_main.spl")
-        val parse_at = source.index_of("run_parse_shards(args, shard_count")
-        val hir_at = source.index_of("run_hir_shards(args, hir_shard_count")
+        val source = file_read("src/app/cli/native_build_main.spl").replace("\r\n", "\n")
+        val parse_at = source.index_of("run_parse_shards(forwarded_args, shard_count")
+        val hir_at = source.index_of("native_build_hir_ledger_run_v1(forwarded_args, hir_shard_count")
         val publish_at = source.index_of(
             "env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, warm_receipt.candidate_path)")
         val worker_at = source.index_of(
-            "process_run_timeout_live(simple_bin, worker_args")
+            "process_run_timeout_live(simple_bin, worker_args, worker_timeout_ms)")
         expect(parse_at > 0).to_equal(true)
         expect(hir_at > parse_at).to_equal(true)
         expect(publish_at > hir_at).to_equal(true)
         expect(worker_at > publish_at).to_equal(true)
 
     it "invalidates corrupt stale or incomplete authority and retains no source bodies":
-        val receipt = file_read("src/app/cli/native_build_warm_receipt.spl")
+        val receipt = file_read("src/app/cli/native_build_warm_receipt.spl").replace("\r\n", "\n")
         expect(receipt).to_contain("_warm_digest_text(payload) != checksum")
         expect(receipt).to_contain("file_hash_sha256_or_shell(path) != digest")
         expect(receipt).to_contain("if not promoted:\n        val _invalidated = file_delete(state.receipt_path)")
@@ -317,8 +379,8 @@ describe "native-build exact final-artifact receipt":
         expect(receipt.contains("file_read(source_path)")).to_equal(false)
 
     it "binds normalized command compiler source object runtime and link inputs":
-        val receipt = file_read("src/app/cli/native_build_warm_receipt.spl")
-        val targets = file_read("src/app/io/_CliCompile/compile_targets.spl")
+        val receipt = file_read("src/app/cli/native_build_warm_receipt.spl").replace("\r\n", "\n")
+        val targets = file_read("src/app/io/_CliCompile/compile_targets.spl").replace("\r\n", "\n")
         expect(receipt).to_contain("_warm_canonical_args(args)")
         expect(receipt).to_contain("value.len().to_text()")
         expect(receipt).to_contain("not _warm_has_explicit_output(args)")
@@ -338,7 +400,7 @@ describe "native-build exact final-artifact receipt":
         expect(receipt).to_contain('_warm_arg_value(args, "--backend-plugin")')
         expect(receipt).to_contain('arg.starts_with("--backend-plugin=")')
         expect(receipt).to_contain('paths.push(backend_plugin)')
-        expect(receipt).to_contain("simple-native-warm-receipt-v4")
+        expect(receipt).to_contain("simple-native-warm-receipt-v6")
         expect(receipt).to_contain('"scv=" + scv_binding')
         expect(receipt).to_contain(
             "for entry in _warm_sort_text(dir_list_or_empty(runtime) ?? [])")
@@ -347,3 +409,180 @@ describe "native-build exact final-artifact receipt":
         expect(receipt).to_contain("source_path + \"\\t\" + digest")
         expect(targets).to_contain("elif preclosed_identities.len() > 0:")
         expect(targets).to_contain("native_build_warm_candidate_publish(native_action_inputs)")
+
+    it "reuses admitted generation snapshots with zero redundant source hashes and invalidates on same-length edits (B-T2/B-T3)":
+        val root = cwd().replace("\\", "/") + "/build/test_tmp/native-warm-snapshot-" + getpid().to_text()
+        val _cleaned0 = dir_remove_all(root)
+        val snap_root = root + "/snap_gen1"
+        expect(dir_create_all(snap_root + "/src")).to_equal(true)
+        expect(dir_create_all(root + "/cache")).to_equal(true)
+        val binary_path = root + "/simple"
+        val plugin_path = root + "/backend.so"
+        val output_path = root + "/out"
+        val runtime_root = root + "/project/src/runtime"
+        expect(dir_create_all(runtime_root)).to_equal(true)
+        expect(file_write(binary_path, "compiler-bin-v1\n")).to_equal(true)
+        expect(file_write(plugin_path, "plugin-v1\n")).to_equal(true)
+        expect(file_write(output_path, "linked-exe-v1\n")).to_equal(true)
+        expect(file_write(runtime_root + "/runtime.c", "#define RT 1\n")).to_equal(true)
+
+        # Build a 20-module witnessed generation snapshot
+        var manifest_rows: [text] = []
+        var source_paths: [text] = []
+        var build_cache_entries: [text] = []
+        var selected_digests: Dict<text, text> = {}
+        var source_texts: Dict<text, text> = {}
+        var idx = 0
+        while idx < 20:
+            val rel = if idx < 10: "src/mod_0" + idx.to_text() + ".spl" else: "src/mod_" + idx.to_text() + ".spl"
+            val sp = snap_root + "/" + rel
+            val body = "pub fn fn_" + idx.to_text() + "() -> i64: " + idx.to_text() + "\n"
+            expect(file_write(sp, body)).to_equal(true)
+            val dig = sha256_text(body)
+            manifest_rows.push(rel + "|sha256_" + dig + "|" + body.len().to_text())
+            source_paths.push(sp)
+            selected_digests[sp] = dig
+            source_texts[sp] = body
+            val obj = root + "/cache/obj_" + idx.to_text() + ".o"
+            expect(file_write(obj, "obj-" + idx.to_text())).to_equal(true)
+            expect(file_write(obj + ".capsule-receipt", "native-capsule-result-v1\nok\n")).to_equal(true)
+            build_cache_entries.push("  { source: \"" + sp + "\", fingerprint: { hash: \"f\", size: 1, modified_time: 0 }, dependencies: [], outputs: [\"" + obj + "\"], deps_iface: \"\" }")
+            idx = idx + 1
+        val manifest_text = manifest_rows.join("\n")
+        expect(file_write(root + "/cache/build_cache.sdn", "version: 1\nentries: [\n" + build_cache_entries.join("\n") + "\n]\n")).to_equal(true)
+
+        val old_frontend = env_get("SIMPLE_FRONTEND_CACHE") ?? ""
+        val old_hir = env_get("SIMPLE_HIR_CACHE") ?? ""
+        val old_candidate = env_get(NATIVE_BUILD_WARM_CANDIDATE_ENV) ?? ""
+        val old_project = env_get("SIMPLE_PROJECT_ROOT") ?? ""
+        val old_cache = env_get("SIMPLE_CACHE") ?? ""
+        val old_scv_root = env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? ""
+        val old_scv_rev = env_get("SIMPLE_SCV_REVISION_ID") ?? ""
+        val old_scv_commit = env_get("SIMPLE_SCV_COMMIT_ID") ?? ""
+        val old_scv_tree = env_get("SIMPLE_SCV_TREE_ID") ?? ""
+        val old_scv_inv = env_get("SIMPLE_SCV_INVENTORY_DIGEST") ?? ""
+        val old_scv_src_inv = env_get("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST") ?? ""
+        val old_scv_gen = env_get("SIMPLE_SCV_INVENTORY_GENERATION") ?? ""
+        val old_scv_drift = env_get("SIMPLE_SCV_SOURCE_DRIFTED") ?? ""
+        val old_idx_dig = env_get("SIMPLE_PACKAGE_INDEX_DIGEST") ?? ""
+
+        env_set("SIMPLE_FRONTEND_CACHE", "1")
+        env_set("SIMPLE_HIR_CACHE", "1")
+        env_set("SIMPLE_PROJECT_ROOT", root + "/project")
+        env_set("SIMPLE_CACHE", root + "/machine-cache")
+        env_set("SIMPLE_PACKAGE_INDEX_DIGEST", "")
+
+        val auth1 = make_test_scv_authority(snap_root, "rev-snap-1", manifest_text)
+        val reader1 = native_build_warm_snapshot_open_v1(auth1)
+        expect(reader1.valid).to_equal(true)
+        expect(reader1.witnessed_digests.len()).to_equal(20)
+
+        val args = [
+            "--entry-closure", "--source", snap_root, "--entry", source_paths[0],
+            "--cache-dir", root + "/cache", "--backend-plugin", plugin_path,
+            "--output", output_path
+        ]
+        val cold = native_build_warm_receipt_prepare_with_snapshot_v1(
+            args, binary_path, "", Some(auth1), Some(reader1))
+        expect(cold.eligible).to_equal(true)
+        expect(cold.hit).to_equal(false)
+        expect(cold.counters.snapshot_manifest_reads).to_equal(0)
+
+        env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, cold.candidate_path)
+        val (pub_ok, pub_counters) = native_build_warm_candidate_publish_with_snapshot_v1(
+            source_paths, reader1.witnessed_digests)
+        expect(pub_ok).to_equal(true)
+        expect(pub_counters.witnessed_source_hits).to_equal(20)
+        expect(pub_counters.disk_source_hashes).to_equal(0)
+
+        val (fin_ok, fin_counters) = native_build_warm_receipt_finish_with_counters_v1(
+            cold, "[frontend-cache] hits=20 misses=0 parses=0\n[hir-cache] hits=20 misses=0 stores=0 refused=0 io_failed=0 reason=- dir=/tmp/hir\n", true, true)
+        expect(fin_ok).to_equal(true)
+        expect(fin_counters.witnessed_source_hits).to_equal(20)
+        expect(fin_counters.disk_source_hashes).to_equal(0)
+
+        val warm = native_build_warm_receipt_prepare_with_snapshot_v1(
+            args, binary_path, "", Some(auth1), Some(reader1))
+        expect(warm.hit).to_equal(true)
+        expect(warm.counters.snapshot_manifest_reads).to_equal(0)
+        expect(warm.counters.witnessed_source_hits).to_equal(20)
+        expect(warm.counters.disk_source_hashes).to_equal(0)
+
+        # Also verify file_worker_inc_prepare_with_snapshot_v1 & finish reuse witnessed digests (0 disk source hashes/iface reads)
+        val inc_dir = root + "/inc_cache"
+        val fw_queue = root + "/fw_queue"
+        expect(dir_create_all(inc_dir + "/obj")).to_equal(true)
+        expect(dir_create_all(fw_queue)).to_equal(true)
+        val fw_obj = root + "/fw_mod0.o"
+        expect(file_write(fw_obj, "fw-obj-bytes")).to_equal(true)
+        expect(file_write(fw_queue + "/inventory", "inventory\nmod0\n")).to_equal(true)
+        expect(file_write(fw_queue + "/" + sha256_text("mod0") + ".object", fw_obj + "\n1\n0\n\n")).to_equal(true)
+        expect(native_file_worker_record_source_v1(fw_queue, "mod0", source_paths[0]).unwrap()).to_equal(source_paths[0])
+        expect(native_file_worker_deps_publish_v1(fw_queue, source_paths[0], [])).to_equal(true)
+        var fw_selected: Dict<text, text> = {}
+        fw_selected[source_paths[0]] = selected_digests[source_paths[0]]
+        val fw_snap = FileWorkerIncSnapshotV1(
+            generation_digest: auth1.snapshot.inventory_digest,
+            snapshot_root: snap_root,
+            source_digests: selected_digests,
+            source_texts: source_texts)
+        val fw_fin = file_worker_inc_finish_with_snapshot_v1(
+            inc_dir, "prod-1", fw_queue, fw_queue, output_path, 0, "",
+            fw_selected, "scope-1", auth1.snapshot.inventory_digest, fw_snap)
+        expect(fw_fin.finish.rebuilt).to_equal(1)
+        expect(fw_fin.counters.witnessed_source_hits).to_equal(1)
+        expect(fw_fin.counters.witnessed_iface_hits).to_equal(1)
+        expect(fw_fin.counters.disk_source_hashes).to_equal(0)
+        expect(fw_fin.counters.disk_iface_reads).to_equal(0)
+        expect(file_worker_inc_commit_v1(inc_dir, "prod-1", output_path, true)).to_equal(true)
+
+        val fw_prep = file_worker_inc_prepare_with_snapshot_v1(
+            inc_dir, "prod-1", [source_paths[0]], fw_selected,
+            "scope-1", auth1.snapshot.inventory_digest, "", fw_snap)
+        expect(fw_prep.reused).to_equal(1)
+        expect(fw_prep.counters.witnessed_source_hits).to_equal(1)
+        expect(fw_prep.counters.witnessed_iface_hits).to_equal(1)
+        expect(fw_prep.counters.disk_source_hashes).to_equal(0)
+        expect(fw_prep.counters.disk_iface_reads).to_equal(0)
+
+        # Scope-changed short-circuit skips all source hashes in prepare
+        val fw_prep_changed_scope = file_worker_inc_prepare_with_snapshot_v1(
+            inc_dir, "prod-1", [source_paths[0]], fw_selected,
+            "scope-2", auth1.snapshot.inventory_digest, "", fw_snap)
+        expect(fw_prep_changed_scope.reused).to_equal(0)
+        expect(fw_prep_changed_scope.counters.disk_source_hashes).to_equal(0)
+        expect(fw_prep_changed_scope.counters.witnessed_source_hits).to_equal(0)
+
+        # B-T3: New generation with same-length body edit (e.g. restored mtime) invalidates immediately
+        val snap_root2 = root + "/snap_gen2"
+        expect(dir_create_all(snap_root2 + "/src")).to_equal(true)
+        val edited_body = "pub fn fn_0() -> i64: 9\n"
+        expect(edited_body.len()).to_equal(source_texts[source_paths[0]].len())
+        expect(file_write(snap_root2 + "/src/mod_00.spl", edited_body)).to_equal(true)
+        manifest_rows[0] = "src/mod_00.spl|sha256_" + sha256_text(edited_body) + "|" + edited_body.len().to_text()
+        val auth2 = make_test_scv_authority(snap_root2, "rev-snap-2", manifest_rows.join("\n"))
+        val reader2 = native_build_warm_snapshot_open_v1(auth2)
+        val args2 = [
+            "--entry-closure", "--source", snap_root2, "--entry", snap_root2 + "/src/mod_00.spl",
+            "--cache-dir", root + "/cache", "--backend-plugin", plugin_path,
+            "--output", output_path
+        ]
+        val invalidated = native_build_warm_receipt_prepare_with_snapshot_v1(
+            args2, binary_path, "", Some(auth2), Some(reader2))
+        expect(invalidated.hit).to_equal(false)
+
+        env_set("SIMPLE_FRONTEND_CACHE", old_frontend)
+        env_set("SIMPLE_HIR_CACHE", old_hir)
+        env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_candidate)
+        env_set("SIMPLE_PROJECT_ROOT", old_project)
+        env_set("SIMPLE_CACHE", old_cache)
+        env_set("SIMPLE_SCV_SNAPSHOT_ROOT", old_scv_root)
+        env_set("SIMPLE_SCV_REVISION_ID", old_scv_rev)
+        env_set("SIMPLE_SCV_COMMIT_ID", old_scv_commit)
+        env_set("SIMPLE_SCV_TREE_ID", old_scv_tree)
+        env_set("SIMPLE_SCV_INVENTORY_DIGEST", old_scv_inv)
+        env_set("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", old_scv_src_inv)
+        env_set("SIMPLE_SCV_INVENTORY_GENERATION", old_scv_gen)
+        env_set("SIMPLE_SCV_SOURCE_DRIFTED", old_scv_drift)
+        env_set("SIMPLE_PACKAGE_INDEX_DIGEST", old_idx_dig)
+        val _cleaned = dir_remove_all(root)
