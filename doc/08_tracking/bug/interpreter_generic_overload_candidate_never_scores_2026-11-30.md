@@ -1081,3 +1081,29 @@ run through the module-static path (final design in the Fix section above).
     - p7: 39281 / 39266, 42375 / 40359, 40438 / 40641. Means 40698 / 40089
       (-1.5%; pair deltas -15, -2016, +203: within noise).
       `mir_hash=483848787` on all six.
+
+#### Round-4 review fixes (2026-12-05, same branch)
+
+- `it` bodies: `exec_block_closure_into` had no pre-scan, so a nested `fn`
+  declared before a block enum could not see it (the enumblock7 seed gives
+  `captured=90001`). It now binds the block's enums before running the body,
+  as `exec_block` does. Test `it_block_nested_fn_declared_before_the_enum_sees_it`
+  (want 11).
+- Bind once: `bind_block_enum_statics` returns early when the table already
+  holds this declaration (same span), so the pre-scan and the statement no
+  longer each clone the table. Unit test
+  `rebinding_the_same_declaration_keeps_the_table` (`Arc::ptr_eq`).
+- `capture_block_enum_shadows` skips enums that have no statics.
+- The doc comment of `recursing_declaration_does_not_grow_the_table` is back
+  on that test.
+- Early `Opt.X` variant use before the declaration stays half-hoisted; filed
+  as `block_enum_use_before_declaration_half_hoisted_2026-12-05` (P3, proposes
+  making use-before-declaration an error) rather than hoisting variants.
+- Seed `C:/dev/keep/seeds/simple-local-20261205-enumblock8.exe` (bootstrap
+  profile, built at `8654b160c71`, sha256 prefix `59468157d1597bb1`). The first
+  run was stopped by the host for low memory after the seed build; the rerun
+  completed.
+  - Suites: block scope 22/22, flattened lane 20/20, lib filter 61/61.
+  - r4 probe `it_hoist`: `captured=11`.
+  - Perf, 1 round, CPU ms, lazyjit / enumblock8: group of 2 10625 / 9000
+    (0.85x); p7 60125 / 59391 (-1.2%; wall 81603 / 84088, host loaded).
