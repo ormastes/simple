@@ -66,6 +66,16 @@ and churn (`SIMPLEORCH_CHURN_N`). Traps:
   The scripted churn collector's 15-of-10,000 burst was a ~4 s host window,
   not a provider cascade: one injected failure gives exactly one failed
   attempt. See `doc/08_tracking/bug/oci_journal_update_failed_under_churn_2026-12-03.md`.
+- Provider op latency (2026-12-04, seed `ea197a54`, diagnostic): the cost was
+  pure-Simple recomputation, not I/O. `linux_oci_request_digest_v1` is ~9 ms
+  interpreted (17 `sha256_text` calls) and SDN `runtime_bound_intent_decode_v2`
+  ~9.5 ms; create/recover/destroy ran 12/3/10 digests and 4/3/9 decodes. Each
+  public op now hashes once and threads `known_digest` to the journal helpers,
+  and `_decode_bound_intent_v1` skips the parse only when the bytes read from
+  disk equal the cached binding's canonical encoding (the read is never skipped).
+  Churn op p50 ~182 -> ~41 ms. The 5 ms p95 budget cannot be met with the
+  durable journal on this ext4 host: 6 fsyncs per attempt at 3.6-5.4 ms each.
+  Pin: `oci_request_binding_spec` "re-reads the journal under a warm binding cache".
 
 **Corrected 2026-09-07:** an earlier revision of this file said M2+ was blocked
 because `src/lib/nogc_async_mut/kernel_plugin/` is absent. The directory is
