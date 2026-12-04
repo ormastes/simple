@@ -1,0 +1,122 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+#
+# Regression: `text.parse_i64()` (and parse_int / parse_i32 / to_int) returns
+# a FLAT nullable tagged word at the runtime ABI -- `rt_string_parse_int`
+# yields `n << 3` or RT_NIL (3), never an Option box. A `!` / `.unwrap()` /
+# `??` on it must decode the tag. The P4 `final5` binary (compiled by a
+# producer that predates 39faf6bdd6a) emitted `rt_unwrap_or_self` with no
+# decode after `val owner_pid = parts[2].parse_i64()`, so `owner_pid!` was
+# 8 * pid and the SCV reaper deleted live staging dirs.
+# See doc/08_tracking/bug/parse_i64_bind_unwrap_tagged_word_2026-12-04.md.
+#
+# optional_join_parse_i64_spec.spl covers if/elif/match JOINS; this spec
+# covers the DIRECT-BIND shapes the reaper and the lease reclaimer use.
+#
+# Evidence class: on this host `bin/simple test` runs the interpreter lane,
+# which never had the defect, so these rows are green there. The native
+# evidence (a release-lineage native build of the same shapes) is recorded
+# in the bug doc.
+
+use std.spec.*
+use std.io_runtime.{process_run, env_get}
+
+val BANG_NONE_FIXTURE: text = "test/fixture/spec/parse_i64_bang_none_fixture.spl"
+
+fn simple_binary() -> text:
+    for name in ["SIMPLE_TEST_BINARY", "SIMPLE_BINARY", "SIMPLE_BIN"]:
+        val configured = env_get(name) ?? ""
+        if configured != "":
+            return configured
+    "bin/simple"
+
+fn probe_pid(pid: i64) -> i64:
+    pid
+
+fn reaper_shape(name: text) -> i64:
+    val parts = name.split(".")
+    if parts.len() >= 4:
+        val owner_pid = parts[2].parse_i64()
+        if owner_pid != nil and owner_pid! > 0:
+            return probe_pid(owner_pid!)
+    -1
+
+fn lease_shape(identity: text) -> i64:
+    val owner_fields = identity.split(":")
+    val owner_pid = owner_fields[1].parse_i64()
+    if owner_pid.is_none() or owner_pid! <= 0:
+        return -1
+    val owner_start = owner_fields[2].parse_i64()
+    if owner_start.is_none() or owner_start! <= 0:
+        return -2
+    owner_pid! * 1000 + owner_start!
+
+fn typed_join(flag: bool, raw: text) -> i64:
+    val v: i64? = if flag: raw.parse_i64() else: nil
+    v ?? -1
+
+fn loop_sum(items: [text]) -> i64:
+    var acc = 0
+    for s in items:
+        val v = s.parse_i64()
+        if v != nil:
+            acc = acc + v!
+    acc
+
+fn reassigned(raw_a: text, raw_b: text) -> i64:
+    var v = raw_a.parse_i64()
+    v = raw_b.parse_i64()
+    v ?? -1
+
+describe "text parse_i64 bound to a val, then force-unwrapped":
+    it "yields the parsed value, not the tagged word, for the reaper and lease shapes":
+        val p = "12345".parse_i64()
+        expect(p!).to_equal(12345)
+        expect("12345".parse_i64()!).to_equal(12345)
+        expect("12345".parse_i64().unwrap()).to_equal(12345)
+        expect("12345".parse_i64() ?? -1).to_equal(12345)
+        expect(reaper_shape(".tmp.4242.live")).to_equal(4242)
+        expect(lease_shape("pid:7:9")).to_equal(7009)
+        expect(loop_sum(["1", "2", "30"])).to_equal(33)
+        expect(typed_join(true, "21")).to_equal(21)
+        expect(reassigned("1", "64")).to_equal(64)
+        if val q = "55".parse_i64():
+            expect(q).to_equal(55)
+        else:
+            expect("if val missed a present parse").to_equal("")
+
+    it "keeps boundary values exact":
+        expect("0".parse_i64()!).to_equal(0)
+        expect("3".parse_i64()!).to_equal(3)
+        expect("-7".parse_i64()!).to_equal(-7)
+        expect("9223372036854775807".parse_i64()!).to_equal(9223372036854775807)
+
+    it "reads malformed text as None, never as 0 or -1":
+        expect("x".parse_i64().is_none()).to_equal(true)
+        expect("".parse_i64().is_none()).to_equal(true)
+        expect("12a".parse_i64().is_none()).to_equal(true)
+        expect("9223372036854775808".parse_i64().is_none()).to_equal(true)
+        expect("x".parse_i64() ?? 77).to_equal(77)
+        expect(reaper_shape(".tmp.notapid.x")).to_equal(-1)
+        expect(lease_shape("pid:bad:9")).to_equal(-1)
+        expect(lease_shape("pid:7:bad")).to_equal(-2)
+        expect(typed_join(true, "bad")).to_equal(-1)
+        expect(typed_join(false, "21")).to_equal(-1)
+
+    it "raises on force-unwrap of a failed parse":
+        val out = process_run(simple_binary(), ["run", BANG_NONE_FIXTURE])
+        expect(out.0 + out.1).to_contain("before-unwrap")
+        expect(out.0 + out.1).not_to_contain("after-unwrap")
+        expect(out.2 != 0).to_equal(true)
+
+    it "applies the same contract to parse_int, parse_i32, and text to_int":
+        val a = "43".parse_int()
+        val b = "44".parse_i32()
+        val c = "45".to_int()
+        expect(a!).to_equal(43)
+        expect(b!).to_equal(44)
+        expect(c!).to_equal(45)
+        expect("x".parse_int().is_none()).to_equal(true)
+        expect("x".to_int().is_none()).to_equal(true)
