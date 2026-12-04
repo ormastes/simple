@@ -16,3 +16,9 @@
    commands (`npm install ...`), so these lines are counted as copier lines. That
    only affects the reported count, not the verdict, because a hit also needs a
    migrated basename plus `scripts/`.
+4. **Sparse-checkout workflow lists are not cross-checked against host.shs
+   sourcing.** A `.github/workflows/*.yml` job whose `sparse-checkout:` list omits
+   `scripts/lib` but runs a script that sources `scripts/lib/host.shs` aborts under
+   `set -eu` on CI. Missed by the gate on #14305
+   (`runtime-file-copy-mode.yml`, fixed there). Severity: medium (CI break, not a
+   false PASS of a local copy).
