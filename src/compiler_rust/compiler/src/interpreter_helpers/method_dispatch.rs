@@ -264,8 +264,14 @@ pub(crate) fn call_method_on_value_with_args(
                     None => Value::Int(-1),
                 });
             }
-            "to_i64" | "to_int" => {
+            "to_i64" => {
                 return Ok(s.trim().parse::<i64>().map(Value::Int).unwrap_or(Value::Nil));
+            }
+            "to_int" => {
+                return Ok(match s.trim().parse::<i64>() {
+                    Ok(n) => Value::some(Value::Int(n)),
+                    Err(_) => Value::none(),
+                });
             }
             _ => {}
         },

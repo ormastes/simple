@@ -431,7 +431,15 @@ if let Value::Str(ref s) = recv_val {
                 Err(_) => return Ok(Value::none()),
             }
         }
-        "to_int" | "to_i64" | "to_i32" | "to_i16" | "to_i8" => {
+        // Owner decision 2026-12-04: text `to_int` is Option-returning
+        // (`i64?`), exactly like `parse_int`. Numeric `to_int` is unaffected.
+        "to_int" => {
+            match s.trim().parse::<i64>() {
+                Ok(n) => return Ok(Value::some(Value::Int(n))),
+                Err(_) => return Ok(Value::none()),
+            }
+        }
+        "to_i64" | "to_i32" | "to_i16" | "to_i8" => {
             // There is no separate runtime `char` value: `for ch in text`
             // yields a single-character `Value::Str`, and `char` is erased to
             // `text` below the HIR type layer (see hir/type_registry.rs's
