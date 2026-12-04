@@ -218,3 +218,76 @@ describe "Linux OCI provider journal failure residue":
         expect(created.status).to_equal(RUNTIME_STATUS_OK)
         expect(created.state.phase).to_equal(RUNTIME_PHASE_CREATED)
         expect(dir_remove_all(dir)).to_equal(true)
+
+fn blocked_dir() -> text:
+    match secure_temp_dir("/tmp", "simpleorch-blocked-prepare-"):
+        case Ok(path): path
+        case Err(_): ""
+
+fn blocked_provider(dir: text) -> LinuxOciRuntimeProviderV1:
+    LinuxOciRuntimeProviderV1.new("linux", OCI_ENGINE_PODMAN, dir, BOOT, 1, false)
+
+describe "Linux OCI provider rejection before native create":
+
+    # An unavailable host lane is a typed BLOCKED result and must not mutate
+    # the state table. A create that prepared the attempt itself and has no
+    # durable record releases that prepare; nothing else could reclaim it.
+    it "releases the implicit prepare of a blocked create":
+        val dir = blocked_dir()
+        expect(dir).to_not_equal("")
+        val provider = blocked_provider(dir)
+        val blocked = provider.create(step_request(20))
+        expect(blocked.status).to_equal(RUNTIME_STATUS_BLOCKED)
+        expect(blocked.reason).to_equal(OCI_REASON_PROVIDER_UNAVAILABLE)
+        expect(provider.retained_state_count()).to_equal(0)
+        expect(provider.request_bindings.len()).to_equal(0)
+        expect(provider.state_for(step_request(20)).phase).to_equal(RUNTIME_PHASE_UNKNOWN)
+        expect(file_exists(step_journal(dir, 20))).to_equal(false)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "keeps state capacity after more blocked implicit creates than it retains":
+        val dir = blocked_dir()
+        expect(dir).to_not_equal("")
+        val provider = blocked_provider(dir)
+        var index = 0
+        var blocked = 0
+        while index < OCI_MAX_RETAINED_RECORDS + 4:
+            if provider.create(step_request(100 + index)).status == RUNTIME_STATUS_BLOCKED:
+                blocked = blocked + 1
+            index = index + 1
+        expect(blocked).to_equal(OCI_MAX_RETAINED_RECORDS + 4)
+        expect(provider.retained_state_count()).to_equal(0)
+        expect(provider.request_bindings.len()).to_equal(0)
+        val fresh = provider.prepare_pod(step_request(99))
+        expect(fresh.status).to_equal(RUNTIME_STATUS_OK)
+        expect(fresh.state.phase).to_equal(RUNTIME_PHASE_PREPARED)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "keeps an explicit prepare when the following create is blocked":
+        val dir = blocked_dir()
+        expect(dir).to_not_equal("")
+        val provider = blocked_provider(dir)
+        expect(provider.prepare_pod(step_request(21)).status).to_equal(RUNTIME_STATUS_OK)
+        expect(provider.create(step_request(21)).status).to_equal(RUNTIME_STATUS_BLOCKED)
+        expect(provider.retained_state_count()).to_equal(1)
+        expect(provider.request_bindings.len()).to_equal(1)
+        expect(provider.state_for(step_request(21)).phase).to_equal(RUNTIME_PHASE_PREPARED)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "keeps a durable record's loaded state when a later create is blocked":
+        val dir = blocked_dir()
+        expect(dir).to_not_equal("")
+        val r = step_request(22)
+        val earlier = blocked_provider(dir)
+        expect(earlier.persist_intent(r, r.operation_id)).to_equal(true)
+        val bytes = file_read(step_journal(dir, 22))
+        expect(bytes).to_not_equal("")
+        val provider = blocked_provider(dir)
+        val blocked = provider.create(r)
+        expect(blocked.status).to_equal(RUNTIME_STATUS_BLOCKED)
+        expect(provider.retained_state_count()).to_equal(1)
+        expect(provider.request_bindings.len()).to_equal(1)
+        expect(provider.state_for(r).phase).to_equal(RUNTIME_PHASE_PREPARED)
+        expect(provider.intent_for(r).operation_id).to_equal(r.operation_id)
+        expect(file_read(step_journal(dir, 22))).to_equal(bytes)
+        expect(dir_remove_all(dir)).to_equal(true)

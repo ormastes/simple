@@ -1,7 +1,7 @@
 # Linux OCI provider: `intent-journal-update-failed` on 15 of 10,000 churn attempts
 
 Date: 2026-12-03
-Status: PARTIAL — the provider residue leak is FIXED; the trigger was EXTERNAL (host-wide ENOSPC on `/` at 09:43:17). See "Root cause 2026-12-04" and "Still open".
+Status: PARTIAL — the provider residue leak is FIXED for every rejection before the native call (2026-12-04 follow-up); the trigger was EXTERNAL (host-wide ENOSPC on `/` at 09:43:17); lock files are retained by design. See "Follow-up 2026-12-04" and "Still open".
 Component: `src/lib/nogc_async_mut/container/providers/linux/oci_runtime_v1.spl`
 (`_write_intent_journal`, `_save_intent`)
 Found by: `test/02_integration/lib/container/oci_scripted_churn_collector_spec.spl`
@@ -327,9 +327,87 @@ seconds.
   new `rt_*` extern. The ENOSPC trigger is corroborated by rsyslogd on the
   same volume, not measured in this process.
 - **Per-attempt files grow without bound.** Each attempt leaves `.lock` and
-  `.create.lock`, and nothing prunes them.
-- **Other rejections leave the same residue.** After an implicit prepare,
-  `create` can also be rejected by `previous-native-workload-missing`
-  (`:1010`), a command-build error (`:1018`) or the blocked lane (`:1021`).
-  Each of these leaves the same unreclaimable PREPARED state. None of them
-  was part of this incident.
+  `.create.lock`, and nothing prunes them. Retained by design until the lock
+  primitive can revalidate its inode; see "Lock files" below.
+- **`previous-native-workload-missing` keeps its state.** It fires only when
+  the durable record is past PREPARED or carries a native ID, so a native
+  create may have happened and the state is kept (see below). Whether
+  destroy can then reclaim that in-memory state was not established here.
+  It is bounded by durable journal records, not by failed attempts.
+
+## Follow-up 2026-12-04: every pre-native rejection, and lock files
+
+### Per-site decision in `_create_owned` (line numbers on this change)
+
+One predicate, `owns_implicit_prepare = index < 0 and saved_intent.operation_id == ""`
+(`oci_runtime_v1.spl:998`): this create prepared the attempt itself and no
+durable record exists. The three pre-native rejections now leave through one
+exit, `_refused_before_native_v1` (`:1042`, defined `:1942`), which calls
+`_forget_prepared_attempt_v1` (`:1951`) only under that predicate.
+
+| Site | Decision | Why |
+|---|---|---|
+| `attempt-already-destroyed` (durable DESTROYED) | keep | Durable record. Also unreachable after an implicit prepare: `_prepare_pod_owned` rejects it first. |
+| `recover` result / `previous-native-workload-missing` (`:1025`) | keep | Only reached when `saved_intent.operation_id != ""`: a durable record exists, and recover may have inspected the engine. `previous-native-workload-missing` further requires a phase past PREPARED or a native ID. Never released. |
+| command-build error (`command.0 != ""`) | release | No durable record, no native call. By code reading only, no example: `validate` repeats the builder's request checks and rejects runc outright, and both containment-policy constructors (`new_with_containment_policy_v1`, `scripted_with_containment_policy_v1`) fix the engine to podman, so `containment-podman-required` is unreachable through them. No fixture was found that reaches this site. |
+| blocked lane (`not live_enabled`) | release | No durable record, no native call. Matches the existing contract above `create`: a BLOCKED result "cannot mutate the state table". |
+| failed first PREPARED save | release | Unchanged from #14179, now through the same exit. |
+| everything from `_execute` on | keep | The PREPARED record is durable before any native call. |
+
+An explicit `prepare_pod` (`index >= 0`, e.g. `pipeline_runner.spl:501`) keeps
+its state on every path, as before.
+
+### Evidence (Rust seed `bin/local/simple`, sha256 `1d9d1ae141b9…`, diagnostic; no self-hosted binary deployed on this host)
+
+Every run was serial under `systemd-run --user --scope -p MemoryMax=8G
+-p MemorySwapMax=0`, `SIMPLE_TIMEOUT_SECONDS=0`, host available memory 73-77G,
+load 8-10. Four examples were added to `oci_journal_failure_step_spec`:
+
+- releases the implicit prepare of a blocked create (state count, binding
+  count, `state_for`, no journal written);
+- capacity: `OCI_MAX_RETAINED_RECORDS + 4` blocked implicit creates leave 0
+  states and 0 bindings, and a fresh `prepare_pod` is OK;
+- negative: an explicit prepare followed by a blocked create stays PREPARED;
+- negative: a durable record reopened on a non-live provider keeps its
+  PREPARED state, binding and journal bytes after a blocked create.
+
+- **Red (base):** 9/11. The capacity example blocks only 256 of 260 creates,
+  then `prepare_pod` returns `state-capacity-exhausted`.
+- **Green:** 11/11.
+- **Mutation:** dropping `saved_intent.operation_id == ""` from the predicate
+  fails "keeps a durable record's loaded state when its retry cannot journal"
+  (10/11), so the durable-record guard is still load-bearing.
+
+| Spec | base | fix |
+|---|---|---|
+| `oci_journal_failure_step_spec` | 9/11, 6.97 s / 6.79 s | 11/11, 6.33 s / 6.33 s |
+| `oci_runtime_v1_spec` | 27/27, 23.02 s | 27/27, 22.61 s |
+| `oci_request_binding_spec` | 15/15, 3.62 s | 15/15, 3.55 s |
+| `pipeline_runner_spec` | 8/8, 9.42 s | 8/8, 9.90 s |
+
+Peak RSS was 305-306 MB on both sides. The change adds no I/O; the release
+path runs only on a refused create.
+
+### Lock files: retained by design
+
+`.lock` and `.create.lock` are not removed, and no delete was added. Removal
+is unsafe under the current lock primitive:
+
+- Every `rt_file_lock` lane is `open(O_CREAT)` + `flock` with no post-lock
+  check that the path still names the locked inode: the Rust runtime
+  (`value/sffi/file_io/file_ops.rs` `rt_file_lock`), the C runtime
+  (`runtime_native.c` `rt_file_lock`) and the interpreter
+  (`interpreter_extern/file_io.rs` `rt_file_lock`).
+- Unlink-while-held then breaks mutual exclusion. A waiter that already
+  opened the old inode acquires it after the holder unlinks and unlocks, while
+  a newcomer creates a fresh inode at the same path and locks that. Both
+  "hold" the lock.
+- The journal's DESTROYED tombstone is never removed, so no point exists at
+  which no other process (a restarted provider, recover) can open the lock
+  path. Destroy-complete eviction only drops in-memory state.
+- The lockless-by-default rule (`concurrency_architecture.md`) argues against
+  adding a second lock to guard the first.
+
+Pruning needs an inode-revalidating lock (lock, then `fstat(fd)` against
+`stat(path)`, retry on mismatch) in all three runtimes, plus a tombstone
+retention policy. The rationale is recorded at `oci_runtime_v1.spl:959`.
