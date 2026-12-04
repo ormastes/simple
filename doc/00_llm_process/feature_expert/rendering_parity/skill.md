@@ -155,6 +155,23 @@ separators or `..` and equal comparisons are rejected without publishing.
 - Trap: never revert a source file to measure base while a gate runs in the
   background from the same worktree; `src/lib` is read as source at every
   process start, so pages rendered in that window mix base and head.
+- Uniform rounded border ring at k>1 (all widths >= 2 and equal, one colour,
+  each inner radius = outer - width: Blink `IsSimpleDRRect`) is ONE stroked
+  rrect, not outer-minus-inner fills: SkStroke quads per quarter (midpoint
+  within 1/4 device px: `_e2d_stroke_quad_level`), filled non-convex by the AAA
+  walker (`sfnt_aaa_path_coverage`, SafeRLE, no mask blitter). Trap: Chrome's
+  software raster is TILED (cc TilingData 256 px with a 1 px border:
+  interiors [254k+1, 254k+255), clip one px past the interior); a path
+  crossing a tile line is chopped there by SkEdgeClipper, which changes the
+  AA of the nearby pixels. An untiled libskia harness was 10 px off Chrome on
+  an r=48 corner crossing y=512, the 254/1 tiled harness 0 (max delta 1);
+  the port's `clip` argument replays it. 2026-12-04, seed f43f68c218e, base
+  4165f2dbdf6, tol-8 px 4x: tab-bar 518 -> 336 (rest is the text tie),
+  forms-media 672 -> 501, animation 488 -> 379, html 230 -> 220, overview
+  263 -> 259, evidence 57 -> 53, css-layout / css-paint equal; 1x counts
+  identical. Chrome-GPU column raised (tab-bar 375 -> 601; Ganesh is untiled).
+  stroked_rrect_border_aaa_4x_chrome159_spec. Non-uniform rings keep the old
+  per-side painter; the paint_primitives software twin is unchanged.
 - Mid-line pen origins are LayoutUnit sums; milli-px carries drift about half a
   milli per item unless snapped (inline_pen_origin_layout_unit_drift_chrome159_spec).
 

@@ -10,6 +10,7 @@ use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gpu.engine2d.color.{color_a, color_b, color_g, color_r, rgba}
 use std.gc_async_mut.gpu.engine2d.gradient_tiles.{rounded_rect_coverage256}
 use std.common.math.math.{math_cos, math_sin, MATH_PI}
+use std.common.encoding.sfnt_glyf.{sfnt_aaa_path_coverage}
 
 val _E2D_BOX_MAX_STYLE_VALUE_BYTES: i64 = 65536
 val _E2D_BOX_MAX_SHADOW_LAYERS: i32 = 24
@@ -1050,6 +1051,8 @@ fn engine2d_draw_ir_render_typed_border_ring(
     val r_tr = _e2d_box_corner_radius(corners.top_right, width, height)
     val r_br = _e2d_box_corner_radius(corners.bottom_right, width, height)
     val r_bl = _e2d_box_corner_radius(corners.bottom_left, width, height)
+    if _e2d_box_simple_drrect(widths, colors, [r_tl, r_tr, r_br, r_bl]):
+        return _e2d_box_stroked_rrect_ring(eng, x, y, width, height, tw, colors[0], [r_tl, r_tr, r_br, r_bl])
     val r_left = if r_tl > r_bl: r_tl else: r_bl
     val r_right = if r_tr > r_br: r_tr else: r_br
     val r_top = if r_tl > r_tr: r_tl else: r_tr
@@ -1074,6 +1077,202 @@ fn engine2d_draw_ir_render_typed_border_ring(
     eng = _e2d_box_ring_side(eng, x + skip_x0, y + height - bw, skip_x1 - skip_x0, bw, colors[2])
     eng = _e2d_box_ring_side(eng, x, y + skip_y0, lw, skip_y1 - skip_y0, colors[3])
     _e2d_box_ring_side(eng, x + width - rw, y + skip_y0, rw, skip_y1 - skip_y0, colors[1])
+
+# Blink's IsSimpleDRRect (graphics_context.cc): every side one width, one
+# colour, and each corner's inner radius its outer radius minus that width
+# (circular corners, so r == 0 or r >= width here). GraphicsContext::FillDRRect
+# then draws the border as a stroked rrect (inset half the width), which
+# Skia's raster device fills as the SkStroke outline -- outer contour of the
+# corner radius r, inner contour of r - width -- with analytic AA.
+fn _e2d_box_simple_drrect(widths: [i32], colors: [u32], radii: [i32]) -> bool:
+    val bw = widths[0]
+    if bw < 2 or widths[1] != bw or widths[2] != bw or widths[3] != bw:
+        return false
+    if colors[1] != colors[0] or colors[2] != colors[0] or colors[3] != colors[0]:
+        return false
+    if ((colors[0] >> 24) & 0xFFu32) == 0u32:
+        return false
+    var rounded = false
+    for r in radii:
+        if r > 0 and r < bw:
+            return false
+        if r > 0:
+            rounded = true
+    rounded
+
+# The stroked-rrect ring of `_e2d_box_simple_drrect`. SkStroke emits the
+# outline as the outer contour (radius r) and the reversed inner one (r - bw),
+# each corner quarter cut into quads -- ends on the offset circle, control at
+# the meet of the end tangents -- until a quad's midpoint is within 1/4 device
+# px of it (SkPathStroker::strokeCloseEnough, `_e2d_stroke_quad_level`). The
+# path is not convex, so SkScan_AAAPath fills it with its non-convex walk into
+# a SafeRLEAdditiveBlitter (`sfnt_aaa_path_coverage`). Each corner block is
+# walked on its own quarter of that outline (the cut runs along whole pixel
+# lines, so the block's pixels see the same edges); the straight sides are
+# whole device px. The exact area under the arc polyline (`_e2d_box_ring_strip`)
+# was up to 16 levels off Chrome on the AA fringe.
+fn _e2d_box_stroked_rrect_ring(engine: Engine2D, x: i32, y: i32, width: i32, height: i32, bw: i32, color: u32, radii: [i32]) -> Engine2D:
+    var eng = engine
+    val tl = radii[0]
+    val tr = radii[1]
+    val br = radii[2]
+    val bl = radii[3]
+    var c = 0
+    # cpu-lane-loop-ok: the four corner blocks of one border ring
+    while c < 4:
+        val r = radii[c]
+        if r > 0:
+            val ox = if c == 1 or c == 2: width - r else: 0
+            val oy = if c == 2 or c == 3: height - r else: 0
+            val cov = _e2d_stroked_corner_cov(r, bw, c == 1 or c == 2, c == 2 or c == 3, x + ox, y + oy)
+            var table: [i32] = [0; r * r]
+            var i = 0
+            # cpu-lane-loop-ok: one corner block, r^2 pixels
+            while i < r * r:
+                table[i] = cov[i] as i32
+                i = i + 1
+            eng = _e2d_corner_table_blend(eng, color, table, r, 255u32, x + ox, y + oy, false, false)
+        c = c + 1
+    # Straight sides between the corner blocks; a square corner (r == 0) is
+    # owned by the top / bottom side.
+    eng = _e2d_box_ring_side(eng, x + tl, y, width - tl - tr, bw, color)
+    eng = _e2d_box_ring_side(eng, x + bl, y + height - bw, width - bl - br, bw, color)
+    val l0 = if tl > bw: tl else: bw
+    val l1 = if bl > bw: bl else: bw
+    val r0 = if tr > bw: tr else: bw
+    val r1 = if br > bw: br else: bw
+    eng = _e2d_box_ring_side(eng, x, y + l0, bw, height - l0 - l1, color)
+    _e2d_box_ring_side(eng, x + width - bw, y + r0, bw, height - r0 - r1, color)
+
+# Quads per corner quarter, as a power of two, that SkStroke cuts a stroke
+# contour of device radius `rr` into (strokeCloseEnough: midpoint within 1/4
+# device px; a quad with control at the tangents' meet bulges
+# rr ((cos h + 1 / cos h) / 2 - 1) at its middle for half-angle h).
+fn _e2d_stroke_quad_level(rr: f64) -> i32:
+    var level = 0
+    var half = 0.7853981633974483
+    # cpu-lane-loop-ok: at most 5 halvings of one quarter arc
+    while level < 5:
+        val ch = math_cos(half)
+        if rr * ((ch + 1.0 / ch) * 0.5 - 1.0) <= 0.25:
+            return level
+        half = half * 0.5
+        level = level + 1
+    level
+
+# Angle (0..pi/2) of the point at parameter t of the quarter-circle conic
+# (1, 0) (1, 1) (0, 1), weight 1/sqrt(2): SkStroke splits the conic at t.
+fn _e2d_quarter_conic_angle(t: f64) -> f64:
+    val w = 0.7071067811865476
+    val a = (1.0 - t) * (1.0 - t)
+    val b = 2.0 * w * t * (1.0 - t)
+    val d = t * t
+    val den = a + b + d
+    val qx = (a + b) / den
+    val qy = (b + d) / den
+    qy.atan2(qx)
+
+# Coverage (0..255, r x r, row major) of the stroked ring's corner quarter in
+# its r x r block. Built top-left (centre (r, r), outer arc from (0, r) to
+# (r, 0), inner arc of r - bw back) and mirrored into place before the walk,
+# so every corner is filled in its own orientation.
+fn _e2d_stroked_corner_cov(r: i32, bw: i32, flip_x: bool, flip_y: bool, gx: i32, gy: i32) -> [i64]:
+    val rf = r.to_f64()
+    val ri = (r - bw).to_f64()
+    var pv: [i64] = []
+    var px: [f64] = []
+    var py: [f64] = []
+    val lo = _e2d_stroke_quad_level(rf)
+    val li = _e2d_stroke_quad_level(ri)
+    # Outer contour: angle pi (left) to 3 pi / 2 (up), y down.
+    _e2d_arc_push(pv, px, py, rf, rf, rf, lo, false, true, flip_x, flip_y, rf)
+    _e2d_pt_push(pv, px, py, 1, rf, bw.to_f64(), flip_x, flip_y, rf)
+    if ri > 0.0:
+        _e2d_arc_push(pv, px, py, rf, rf, ri, li, true, false, flip_x, flip_y, rf)
+    else:
+        _e2d_pt_push(pv, px, py, 1, rf, rf, flip_x, flip_y, rf)
+    _e2d_pt_push(pv, px, py, 1, bw.to_f64(), rf, flip_x, flip_y, rf)
+    # Chrome rasterizes software tiles of 256 device px with a 1 px border
+    # (cc TilingData: interiors [254 k + 1, 254 k + 255), first [0, 255)),
+    # each under a rect clip one px past its interior; a corner block crossed
+    # by a tile line is filled per tile with its edges chopped at that clip
+    # (SkEdgeClipper), which moves the AA.
+    val tx0 = _e2d_raster_tile(gx)
+    val ty0 = _e2d_raster_tile(gy)
+    val tx1 = _e2d_raster_tile(gx + r - 1)
+    val ty1 = _e2d_raster_tile(gy + r - 1)
+    if gx < 0 or gy < 0 or (tx0 == tx1 and ty0 == ty1):
+        return sfnt_aaa_path_coverage(pv, px, py, r as i64, r as i64, [])
+    var out: [i64] = [0; r * r]
+    var ty = ty0
+    # cpu-lane-loop-ok: at most 2 x 2 tiles over one corner block
+    while ty <= ty1:
+        val t0 = _e2d_raster_tile_lo(ty) - gy
+        val t1 = _e2d_raster_tile_lo(ty + 1) - gy
+        var tx = tx0
+        while tx <= tx1:
+            val l0 = _e2d_raster_tile_lo(tx) - gx
+            val l1 = _e2d_raster_tile_lo(tx + 1) - gx
+            val clip: [f64] = [(if tx > 0: l0 - 1 else: l0).to_f64(), (if ty > 0: t0 - 1 else: t0).to_f64(), (l1 + 1).to_f64(), (t1 + 1).to_f64()]
+            val cov = sfnt_aaa_path_coverage(pv, px, py, r as i64, r as i64, clip)
+            var yy = if t0 > 0: t0 else: 0
+            val ye = if t1 < r: t1 else: r
+            while yy < ye:
+                var xx = if l0 > 0: l0 else: 0
+                val xe = if l1 < r: l1 else: r
+                while xx < xe:
+                    out[yy * r + xx] = cov[yy * r + xx]
+                    xx = xx + 1
+                yy = yy + 1
+            tx = tx + 1
+        ty = ty + 1
+    out
+
+# cc raster tile index of device coordinate v >= 0 (interiors above).
+fn _e2d_raster_tile(v: i32) -> i32:
+    if v < 255: 0 else: (v - 1) / 254
+
+fn _e2d_raster_tile_lo(k: i32) -> i32:
+    if k == 0: 0 else: 254 * k + 1
+
+fn _e2d_pt_push(mut pv: [i64], mut px: [f64], mut py: [f64], verb: i64, ax: f64, ay: f64, flip_x: bool, flip_y: bool, size: f64):
+    val fx = if flip_x: size - ax else: ax
+    val fy = if flip_y: size - ay else: ay
+    pv.push(verb)
+    px.push(((fx as f32) as f64))
+    py.push(((fy as f32) as f64))
+
+# One quarter arc of radius rr about (cx, cy) from angle pi to 3 pi / 2
+# (`reverse`: back), as 2^level quads; `first` starts the contour.
+fn _e2d_arc_push(mut pv: [i64], mut px: [f64], mut py: [f64], cx: f64, cy: f64, rr: f64, level: i32, reverse: bool, first: bool, flip_x: bool, flip_y: bool, size: f64):
+    var n = 1
+    var k = 0
+    # cpu-lane-loop-ok: at most 5 doublings
+    while k < level:
+        n = n * 2
+        k = k + 1
+    var angles: [f64] = []
+    var i = 0
+    # cpu-lane-loop-ok: the 2^level + 1 split points of one quarter
+    while i <= n:
+        val t = i.to_f64() / n.to_f64()
+        val th = _e2d_quarter_conic_angle(if reverse: 1.0 - t else: t)
+        angles.push(MATH_PI + th)
+        i = i + 1
+    if first:
+        _e2d_pt_push(pv, px, py, 0, cx + rr * math_cos(angles[0]), cy + rr * math_sin(angles[0]), flip_x, flip_y, size)
+    else:
+        _e2d_pt_push(pv, px, py, 1, cx + rr * math_cos(angles[0]), cy + rr * math_sin(angles[0]), flip_x, flip_y, size)
+    i = 0
+    # cpu-lane-loop-ok: the 2^level quads of one quarter
+    while i < n:
+        val a0 = angles[i]
+        val a1 = angles[i + 1]
+        val m = (a0 + a1) * 0.5
+        val cr = rr / math_cos((a1 - a0) * 0.5)
+        _e2d_pt_push(pv, px, py, 2, cx + cr * math_cos(m), cy + cr * math_sin(m), flip_x, flip_y, size)
+        _e2d_pt_push(pv, px, py, 3, cx + rr * math_cos(a1), cy + rr * math_sin(a1), flip_x, flip_y, size)
+        i = i + 1
 
 fn _e2d_box_ring_side(engine: Engine2D, x: i32, y: i32, w: i32, h: i32, color: u32) -> Engine2D:
     var eng = engine

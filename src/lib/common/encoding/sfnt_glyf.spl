@@ -2123,6 +2123,172 @@ fn _aaa_push_quad(e: [i64], n: i64, p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x:
     if fb < 0.0: fb = 0.0 - fb
     if _aaa_set_quad(e, (n + 2) * 24, p0x, p0y, p1x, if fa < fb: p0y else: p2y, p2x, p2y): n + 1 else: n
 
+# --- SkEdgeClipper (clip rect c = [left, top, right, bottom], cull right) ----
+# Chrome rasterizes software tiles (256 px, 1 px border), each under a rect clip,
+# so a path crossing a tile line is chopped there before the edges are built.
+
+fn _aaa_f32(v: f64) -> f64:
+    ((v as f32) as f64)
+
+# valid_unit_divide: numer / denom in (0, 1), or -1.0.
+fn _aaa_unit_div(numer: f64, denom: f64) -> f64:
+    var nu = numer
+    var de = denom
+    if nu < 0.0:
+        nu = 0.0 - nu
+        de = 0.0 - de
+    if de == 0.0 or nu == 0.0 or nu >= de: return -1.0
+    val r = _aaa_f32(nu / de)
+    if r == 0.0: return -1.0
+    r
+
+# chopMonoQuadAt: the first SkFindUnitQuadRoots root, or -1.0.
+fn _aaa_mono_root(c0: f64, c1: f64, c2: f64, target: f64) -> f64:
+    val a = _aaa_f32(_aaa_f32(_aaa_f32(c0 - c1) - c1) + c2)
+    val b = _aaa_f32(2.0 * _aaa_f32(c1 - c0))
+    val c = _aaa_f32(c0 - target)
+    if a == 0.0: return _aaa_unit_div(0.0 - c, b)
+    val dr = b * b - 4.0 * a * c
+    if dr < 0.0: return -1.0
+    val r = _aaa_f32(dr.sqrt())
+    val q = if b < 0.0: (0.0 - _aaa_f32(b - r)) / 2.0 else: (0.0 - _aaa_f32(b + r)) / 2.0
+    val r0 = _aaa_unit_div(q, a)
+    val r1 = _aaa_unit_div(c, q)
+    if r0 < 0.0: return r1
+    if r1 < 0.0: return r0
+    if r1 < r0: r1 else: r0
+
+fn _aaa_lerp(a: f64, b: f64, t: f64) -> f64:
+    _aaa_f32(a + _aaa_f32(_aaa_f32(b - a) * t))
+
+# SkChopQuadAt: 5 points as [x0, y0, .., x4, y4].
+fn _aaa_chop_quad(p: [f64], t: f64) -> [f64]:
+    val ax = _aaa_lerp(p[0], p[2], t)
+    val ay = _aaa_lerp(p[1], p[3], t)
+    val cx = _aaa_lerp(p[2], p[4], t)
+    val cy = _aaa_lerp(p[3], p[5], t)
+    [p[0], p[1], ax, ay, _aaa_lerp(ax, cx, t), _aaa_lerp(ay, cy, t), cx, cy, p[4], p[5]]
+
+fn _aaa_vline(e: [i64], n: i64, x: f64, y0: f64, y1: f64, reverse: bool) -> i64:
+    if reverse: return _aaa_push_line(e, n, x, y1, x, y0)
+    _aaa_push_line(e, n, x, y0, x, y1)
+
+fn _aaa_add_quad(e: [i64], n: i64, p: [f64], reverse: bool) -> i64:
+    val ok = if reverse: _aaa_set_quad(e, (n + 2) * 24, p[4], p[5], p[2], p[3], p[0], p[1]) else: _aaa_set_quad(e, (n + 2) * 24, p[0], p[1], p[2], p[3], p[4], p[5])
+    if ok: n + 1 else: n
+
+# SkEdgeClipper::clipMonoQuad (the quad is monotonic in x and y).
+# ponytail: no SkChopQuadAtX/YExtrema pass; the only caller feeds quarter-arc
+# quads, which are monotonic. Add the extrema chop for a general path.
+fn _aaa_clip_quad(e: [i64], n0: i64, q: [f64], c: [f64]) -> i64:
+    var n = n0
+    var reverse = q[1] > q[5]
+    var p: [f64] = if reverse: [q[4], q[5], q[2], q[3], q[0], q[1]] else: [q[0], q[1], q[2], q[3], q[4], q[5]]
+    if p[5] <= c[1] or p[1] >= c[3]: return n
+    if p[1] < c[1]:
+        val t = _aaa_mono_root(p[1], p[3], p[5], c[1])
+        if t >= 0.0:
+            val m = _aaa_chop_quad(p, t)
+            p = [m[4], c[1], m[6], if m[7] < c[1]: c[1] else: m[7], p[4], p[5]]
+        else:
+            var i = 1
+            while i < 6:
+                if p[i] < c[1]: p[i] = c[1]
+                i = i + 2
+    if p[5] > c[3]:
+        val t = _aaa_mono_root(p[1], p[3], p[5], c[3])
+        if t >= 0.0:
+            val m = _aaa_chop_quad(p, t)
+            p = [p[0], p[1], m[2], if m[3] > c[3]: c[3] else: m[3], m[4], c[3]]
+        else:
+            var i = 1
+            while i < 6:
+                if p[i] > c[3]: p[i] = c[3]
+                i = i + 2
+    if p[0] > p[4]:
+        p = [p[4], p[5], p[2], p[3], p[0], p[1]]
+        reverse = not reverse
+    if p[4] <= c[0]: return _aaa_vline(e, n, c[0], p[1], p[5], reverse)
+    if p[0] >= c[2]: return n
+    if p[0] < c[0]:
+        val t = _aaa_mono_root(p[0], p[2], p[4], c[0])
+        if t < 0.0: return _aaa_vline(e, n, c[0], p[1], p[5], reverse)
+        val m = _aaa_chop_quad(p, t)
+        n = _aaa_vline(e, n, c[0], m[1], m[5], reverse)
+        p = [c[0], m[5], if m[6] < c[0]: c[0] else: m[6], m[7], p[4], p[5]]
+    if p[4] > c[2]:
+        val t = _aaa_mono_root(p[0], p[2], p[4], c[2])
+        if t >= 0.0:
+            val m = _aaa_chop_quad(p, t)
+            n = _aaa_add_quad(e, n, [m[0], m[1], if m[2] > c[2]: c[2] else: m[2], m[3], c[2], m[5]], reverse)
+            return _aaa_vline(e, n, c[2], m[5], m[9], reverse)
+        return _aaa_add_quad(e, n, [p[0], p[1], if p[2] > c[2]: c[2] else: p[2], p[3], if p[4] > c[2]: c[2] else: p[4], p[5]], reverse)
+    _aaa_add_quad(e, n, p, reverse)
+
+fn _aaa_pin(v: f64, a: f64, b: f64) -> f64:
+    val lo = if a < b: a else: b
+    val hi = if a < b: b else: a
+    if v < lo: lo elif v > hi: hi else: v
+
+fn _aaa_nearly_zero(v: f64) -> bool:
+    (if v < 0.0: 0.0 - v else: v) <= 1.0 / 4096.0
+
+# SkLineClipper::ClipLine with canCullToTheRight.
+fn _aaa_clip_line(e: [i64], n0: i64, x0: f64, y0: f64, x1: f64, y1: f64, c: [f64]) -> i64:
+    var n = n0
+    val top_y = if y0 < y1: y0 else: y1
+    val bot_y = if y0 < y1: y1 else: y0
+    if bot_y <= c[1] or top_y >= c[3]: return n
+    var t: [f64] = [x0, y0, x1, y1]
+    val dy = _aaa_f32(y1 - y0)
+    val i0 = if y0 < y1: 0 else: 2
+    val i1 = 2 - i0
+    if t[i0 + 1] < c[1]:
+        t[i0] = if _aaa_nearly_zero(dy): _aaa_f32((x0 + x1) * 0.5) else: _aaa_f32(_aaa_pin(x0 + (c[1] - y0) * (x1 - x0) / (y1 - y0), x0, x1))
+        t[i0 + 1] = c[1]
+    if t[i1 + 1] > c[3]:
+        t[i1] = if _aaa_nearly_zero(dy): _aaa_f32((x0 + x1) * 0.5) else: _aaa_f32(_aaa_pin(x0 + (c[3] - y0) * (x1 - x0) / (y1 - y0), x0, x1))
+        t[i1 + 1] = c[3]
+    val j0 = if x0 < x1: 0 else: 2
+    val j1 = 2 - j0
+    if t[j1] <= c[0]: return _aaa_push_line(e, n, c[0], t[1], c[0], t[3])
+    if t[j0] >= c[2]: return n
+    var r: [f64] = []
+    val dx = _aaa_f32(t[2] - t[0])
+    if t[j0] < c[0]:
+        r.push(c[0])
+        r.push(t[j0 + 1])
+        r.push(c[0])
+        r.push(_aaa_pin(if _aaa_nearly_zero(dx): _aaa_f32((t[1] + t[3]) * 0.5) else: _aaa_f32(t[1] + (c[0] - t[0]) * (t[3] - t[1]) / (t[2] - t[0])), t[1], t[3]))
+    else:
+        r.push(t[j0])
+        r.push(t[j0 + 1])
+    if t[j1] > c[2]:
+        r.push(c[2])
+        r.push(_aaa_pin(if _aaa_nearly_zero(dx): _aaa_f32((t[1] + t[3]) * 0.5) else: _aaa_f32(t[1] + (c[2] - t[0]) * (t[3] - t[1]) / (t[2] - t[0])), t[1], t[3]))
+        r.push(c[2])
+        r.push(t[j1 + 1])
+    else:
+        r.push(t[j1])
+        r.push(t[j1 + 1])
+    val m = r.len() / 2
+    var k = 0
+    while k + 1 < m:
+        if x0 < x1:
+            n = _aaa_push_line(e, n, r[k * 2], r[k * 2 + 1], r[k * 2 + 2], r[k * 2 + 3])
+        else:
+            n = _aaa_push_line(e, n, r[(m - 1 - k) * 2], r[(m - 1 - k) * 2 + 1], r[(m - 2 - k) * 2], r[(m - 2 - k) * 2 + 1])
+        k = k + 1
+    n
+
+fn _aaa_edge_line(e: [i64], n: i64, ax: f64, ay: f64, bx: f64, by: f64, clip: [f64]) -> i64:
+    if clip.len() == 0: return _aaa_push_line(e, n, ax, ay, bx, by)
+    _aaa_clip_line(e, n, ax, ay, bx, by, clip)
+
+fn _aaa_edge_quad(e: [i64], n: i64, p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64, clip: [f64]) -> i64:
+    if clip.len() == 0: return _aaa_push_quad(e, n, p0x, p0y, p1x, p1y, p2x, p2y)
+    _aaa_clip_quad(e, n, [p0x, p0y, p1x, p1y, p2x, p2y], clip)
+
 # --- blitter -----------------------------------------------------------------
 
 fn _aaa_so(o: [i64], i: i64, aa: i64):
@@ -3339,6 +3505,30 @@ fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, t
             val by = (((command.y2 * scale) as f32) as f64)
             px.push((((sx * ((((bx + phase) as f32) as f64)) + cx) as f32) as f64))
             py.push((((top - by) as f32) as f64))
+    _aaa_mask_points(pv, px, py, moves, aw, h, rec, true, [])
+
+# A path already in device px (verbs `pv`: 0 move, 1 line, 2 quad control,
+# 3 quad end; y down) filled into an aw x h plane, no mask blitter: a piece of
+# a larger non-convex path that Skia fills with SafeRLEAdditiveBlitter (the
+# stroked rrect border ring). `clip` is [] or a device rect [l, t, r, b] in
+# plane px: the edges are chopped at it like SkEdgeClipper (one Chrome raster
+# tile). Returns aw * h coverage bytes (0..255).
+# reason: device-px path points and plane size; consumed by
+# gpu/engine2d/draw_ir_box_effects.spl.
+# @allow(primitive_api)
+pub fn sfnt_aaa_path_coverage(pv: [i64], px: [f64], py: [f64], aw: i64, h: i64, clip: [f64]) -> [i64]:
+    var moves = 0
+    for v in pv:
+        if v == 0: moves = moves + 1
+    val o = _aaa_mask_points(pv, px, py, moves, aw, h, [], false, clip)
+    var out: [i64] = [0; aw * h]
+    var y: i64 = 0
+    while y < h:
+        out.write_span(o, y * aw, o[7] + y * (aw + 32), aw)
+        y = y + 1
+    out
+
+fn _aaa_mask_points(pv: [i64], px: [f64], py: [f64], moves: i64, aw: i64, h: i64, rec: [i64], allow_mask: bool, clip: [f64]) -> [i64]:
     val np = pv.len()
     var o: [i64] = [0; 8 + aw + (aw + 32) * h]
     o[0] = aw
@@ -3353,8 +3543,8 @@ fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, t
     val irr = _ceil_glyf(px.max())
     val irb = _ceil_glyf(py.max())
     val irw = irr - irl
-    val use_mask = irw <= 32 and ((irw + 3) / 4 * 4) * (irb - irt) <= 1024
-    val convex = moves == 1 and _aaa_convex(px, py, np)
+    val use_mask = allow_mask and irw <= 32 and ((irw + 3) / 4 * 4) * (irb - irt) <= 1024
+    val convex = allow_mask and moves == 1 and _aaa_convex(px, py, np)
     if use_mask and moves == 1:
         val r = _aaa_rect(pv, px, py, np)
         if r.len() == 4 and _ceil_glyf(r[2]) - _floor_glyf(r[0]) >= 3:
@@ -3374,7 +3564,7 @@ fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, t
     o[4] = irl
     o[5] = irr
     # Edges (SkEdgeBuilder order, implicit close per contour).
-    var e: [i64] = [0; (np + 4) * 24]
+    var e: [i64] = [0; (np * 3 + 8) * 24]
     var n = 0
     var sx = 0.0
     var sy = 0.0
@@ -3384,7 +3574,7 @@ fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, t
     var k = 0
     while k < np:
         if pv[k] == 0:
-            if open: n = _aaa_push_line(e, n, qx, qy, sx, sy)
+            if open: n = _aaa_edge_line(e, n, qx, qy, sx, sy, clip)
             sx = px[k]
             sy = py[k]
             qx = sx
@@ -3392,16 +3582,16 @@ fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, t
             open = true
             k = k + 1
         elif pv[k] == 1:
-            n = _aaa_push_line(e, n, qx, qy, px[k], py[k])
+            n = _aaa_edge_line(e, n, qx, qy, px[k], py[k], clip)
             qx = px[k]
             qy = py[k]
             k = k + 1
         else:
-            n = _aaa_push_quad(e, n, qx, qy, px[k], py[k], px[k + 1], py[k + 1])
+            n = _aaa_edge_quad(e, n, qx, qy, px[k], py[k], px[k + 1], py[k + 1], clip)
             qx = px[k + 1]
             qy = py[k + 1]
             k = k + 2
-    if open: n = _aaa_push_line(e, n, qx, qy, sx, sy)
+    if open: n = _aaa_edge_line(e, n, qx, qy, sx, sy, clip)
     if n == 0: return o
     # Sort by (upper_y, x, dx), stable, then link head..tail. Path order is
     # only runs-sorted, so a plain insertion sort is quadratic in the edge
@@ -3509,8 +3699,13 @@ fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, t
     if use_mask:
         left_b = _aaa_max(left_b, irl << 16)
         right_b = _aaa_min(right_b, irr << 16)
-    val start_y = _aaa_max(irt, 0)
-    val stop_y = _aaa_min(irb, h)
+    var start_y = _aaa_max(irt, 0)
+    var stop_y = _aaa_min(irb, h)
+    if clip.len() == 4:
+        left_b = _aaa_max(left_b, (clip[0] as i64) << 16)
+        right_b = _aaa_min(right_b, (clip[2] as i64) << 16)
+        start_y = _aaa_max(start_y, clip[1] as i64)
+        stop_y = _aaa_min(stop_y, clip[3] as i64)
     if convex and n >= 2:
         _aaa_walk_convex(e, o, stop_y, left_b, right_b)
     else:
