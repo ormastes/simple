@@ -726,9 +726,13 @@ only its statics are keyed by owner.
   the declaring scope. They never enter `functions` and they end with the
   scope's env. No owner key is needed: a lexical local cannot collide across
   scopes.
-  - Each static captures its scope twice. The first capture makes the letrec
-    binding local, so self-recursion stays inside the block. The second makes
-    sibling statics visible from the block.
+  - The whole static group travels with the scope (env key
+    `block_enum_group_key`, a `Value::Tuple` of the statics). A call to a
+    block static (`call_value_as_callable`) rebinds the group against the
+    callee's captured scope (`bind_block_enum_group`), so every hop of a
+    sibling chain, and recursion, resolves to the same group. (Superseded
+    first version: a two-pass snapshot; Fable review found siblings unbound
+    from the second hop on, see "Fable review fixes" below.)
   - `Opt.m(..)` on an `EnumType` receiver dispatches a lexical `Opt__m` first
     (`interpreter_method/mod.rs`).
   - `Opt__m(..)` reaches it through the existing Priority 3.9 lexical-local
@@ -741,8 +745,9 @@ only its statics are keyed by owner.
     - `it_block_enum_statics_shadow_module_enum`: 1010110 instead of 101110.
   - `two_functions_with_same_named_local_enums_keep_their_own_statics` already
     passed before the fix; it is a guard.
-  - Two guards added after the fix: sibling calls and recursion inside a
-    function-local and an `it`-local enum.
+  - Two more added after the fix (sibling calls and recursion inside a
+    function-local and an `it`-local enum) also fail on the base release
+    source.
 - Not covered:
   - An instance method of a block-local enum (`Opt.Yes.tag()`) is not found
     (E1013). This is also true on the base. When a module-level `Opt` exists,
@@ -751,8 +756,6 @@ only its statics are keyed by owner.
     `GLOBAL_ENUMS` tables, which are never scoped.
   - Overloaded statics of a block-local enum: the last one by name wins, as
     before. No overload scoring.
-  - A static called from inside a sibling static (two hops) is unbound in its
-    frame and falls through to the module table.
 - Pure Simple: not affected in this form.
   - The core parser's `parse_statement` (`10.frontend/core/parser_stmts.spl`)
     has no `enum` statement arm; `TOK_KW_ENUM` is consumed only by module-level
@@ -839,3 +842,59 @@ only its statics are keyed by owner.
   - Parity within noise. The absolute time is about 1.8x the usual 31-33 s
     because the host was heavily loaded (concurrent cargo builds); base and
     new were interleaved under the same load.
+
+#### Fable review fixes (2026-12-04, same branch)
+
+The Fable review blocked the first version. These are its findings and what
+changed.
+
+- P1, sibling chain. Inside a function-local `Opt`, `cnt(n) = Opt.cnt(n-1) +
+  Opt.c()` failed with "function `Opt__c` not found". The `a -> b -> c` chain
+  failed the same way. With a module-level `Opt` that also declares `c`, the
+  chain ran the module's `c`.
+  - Cause: the two-pass snapshot left siblings unbound from the second hop on.
+  - Fix: the scope now carries the whole static group (see the mechanism
+    above), and every call rebinds it.
+  - Probe `C:/dev/lanes/enum-block-probes/r1.spl` (`chain`, expected
+    3111), comparing lazyjit (base), enumblock (first fix) and enumblock2:
+    - lazyjit: `3111 top=1`.
+    - enumblock: `18010110 top=9000`.
+    - enumblock2: `3111 top=9000`.
+    - The base gets the chain right only by clobbering the module `Opt` (`top=1`).
+  - Probe `r0.spl` (no module `Opt`):
+    - lazyjit: "variable `Opt` not found".
+    - enumblock: "function `Opt__c` not found".
+    - enumblock2: `3111`.
+- The "falls through to the module table" note is gone. Two-hop calls now
+  resolve to the block group.
+- Tests added to `interpreter_enum_static_block_scope.rs`:
+  - Recursion with a sibling call, plus a 3-link chain, for a function-local
+    enum and an `it`-local enum, each with and without a module namesake.
+  - On the base release source, 3 of the 4 fail: `it_block_recursion_and_chain`
+    with 0, `it_block_recursion_and_chain_beside_module_namesake` with 5007000,
+    and `function_local_recursion_calls_sibling_at_every_level` with an error.
+  - `function_local_recursion_and_chain_beside_module_namesake` passes on the
+    base, because the base clobbers the module `Opt`.
+  - On the first fix, the probes above show both function-local shapes failing.
+- P3, macro-emitted enums. Verified as a regression of the first fix: a
+  macro's `emit` block runs its nodes in an expansion-local env, so the
+  statics died with it (`Opt__make()` -> E1002; base `make=7`).
+  - Fix: `publish_emitted_enum_statics` (`macro/expansion.rs`) puts them in the
+    module table, as the base did, for both `emit` blocks and bare macro
+    statements.
+  - Test: `macro_emitted_enum_statics_stay_module_visible`.
+- P3, no-class variant fallback. That branch now answers only from
+  `owner_module_enum`. A miss there is E1014, never a bare-name
+  `GLOBAL_ENUMS` hit.
+  - No test reaches the miss. `resolve_class_in_scope` returns `None` for an
+    in-scope class name only when `owner_module_enum` already answered.
+- P3, the `Enum.m` dispatch builds `Enum__m` once. `mangled_static_name_from`
+  takes the prebuilt name.
+- P3, a stdlib enum's statics after a selective clear.
+  - Flattened lane: still reachable. Pinned by
+    `tests/interpreter_enum_static_selective_clear.rs`.
+  - Runtime-import lane: NOT reachable. On the second entry run, the cached
+    `bval` resolves `Opt__make` from `<entry>` and gets the other enum's
+    static (`(Ok(0), Ok(1))`). The base release source gives the identical
+    result, so this branch did not cause it. It stays open, and no failing
+    test was added.
