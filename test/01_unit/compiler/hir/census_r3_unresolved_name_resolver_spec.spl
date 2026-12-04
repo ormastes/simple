@@ -160,3 +160,25 @@ describe "census r3 unresolved-name resolver gaps":
         expect(census_r3_undecl_count(lowering.diagnostic_messages)).to_equal(0)
         expect(lowering.errors.len()).to_equal(0)
         expect(hir.symbols.lookup("pair_of") != nil).to_equal(true)
+
+    it "treats lowercase any as a builtin spelling without chasing the owner":
+        expect(hir_dependency_is_builtin_type("any")).to_equal(true)
+        expect(hir_dependency_is_builtin_type("Any")).to_equal(true)
+        val log = census_r3_logger()
+        val owner_source = "pub fn json_get(obj: any, key: text) -> any?:\n    nil"
+        val consumer_source = "use compiler.census_any_owner.\{json_get\}\nfn consume() -> i64:\n    val _ = json_get(nil, \"k\")\n    1"
+        val owner = parse_full_frontend(owner_source, "compiler/census_any_owner.spl", "compiler.census_any_owner", log)
+        val consumer = parse_full_frontend(consumer_source, "compiler/census_any_consumer.spl", "compiler.census_any_consumer", log)
+        var modules: Dict<text, Module> = {}
+        modules["compiler.census_any_owner"] = owner
+        val result = module_surfaces_from_modules(modules, [
+            SourceFile(path: "compiler/census_any_owner.spl", content: owner_source, module_name: "compiler.census_any_owner")
+        ])
+        expect(result.is_ok()).to_equal(true)
+        var lowering = hirlowering_for_module("compiler/census_any_consumer.spl", result.unwrap())
+        val hir = lowering.lower_module(consumer)
+        expect(census_r3_undecl_count(lowering.diagnostic_messages)).to_equal(0)
+        expect(lowering.payload_origin_miss_memo_lookup(hir_payload_origin_miss_key("compiler.census_any_owner", "any"))).to_equal(false)
+        for recovered in lowering.diagnostic_recovered:
+            expect(recovered).to_equal(true)
+        expect(hir.symbols.lookup("json_get") != nil).to_equal(true)
