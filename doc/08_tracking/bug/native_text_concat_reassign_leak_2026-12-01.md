@@ -1,6 +1,10 @@
 # Native `out = out + x` keeps every intermediate text resident (quadratic builder memory)
 
-**Status:** MITIGATED IN COMPILER PASS (OPT-IN / PENDING NATIVE REBUILD). `StringBuilderOpt`
+**Status (2026-12-04):** class fix in default MIR lowering (source, MIR-verified; native RSS pending rebuild):
+`text_accum_release_v1` frees the replaced value of a proven-unique text accumulator at each
+self-append; see `native_text_concat_reassign_leak_2026-12-04.md`. The "drop-on-reassign is
+unsound" analysis below still holds for the general case; the 12-04 fix is the proven-unique subset.
+**Earlier status:** MITIGATED IN COMPILER PASS (OPT-IN / PENDING NATIVE REBUILD). `StringBuilderOpt`
 (`src/compiler/60.mir_opt/mir_opt/string_builder_opt.spl`) is extended to rewrite
 left-associative `rt_strcat_tagged` chains (`out = out + row + "\n"`,
 `out = out + a + b + c`) in addition to 2-instruction append pairs, gated behind

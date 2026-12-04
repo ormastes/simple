@@ -1,0 +1,341 @@
+# Release the replaced value of a uniquely owned text accumulator (TODO 510).
+#
+# Bug: doc/08_tracking/bug/native_text_concat_reassign_leak_2026-12-04.md.
+# In native code `out = out + piece` lowers to
+#
+#     c1 = rt_strcat_tagged(out, piece)   # fresh allocation
+#     ...                                 # optional chain steps / temp frees
+#     out = Copy c_k
+#
+# and nothing freed the value `out` held before, so a loop of n appends kept
+# every prefix alive: O(n^2) bytes. A general drop-on-reassign is unsound
+# (text values are Copy words; `val a = out` aliases), so this pass proves,
+# per function and on the finished MIR, that a local L is the ONLY holder of
+# each value it ever holds, and only then emits `rt_string_free(L)` directly
+# before each copy-back `L = Copy/Move(c_k)` that re-reads L in its block:
+#
+#   1. L is a LocalKind.Var local typed Opaque("str") (params, the return
+#      slot and temps never qualify: a param's value belongs to the caller).
+#   2. Every write of L is `L = Copy/Move(t)` or `Const(L, Str)`, where t is
+#      defined exactly once, by `rt_strcat_tagged` (always a fresh
+#      allocation) or by a `Const` text literal, and t has no other use.
+#      A literal is refused by rt_string_free (interned/shared, raw pointer or
+#      unregistered), so freeing it is a no-op, never a corruption.
+#   3. A read of L that is not an argument of an allowlisted runtime call
+#      that copies or only inspects the bytes (TAR_BORROWING_CALLS) is an
+#      ESCAPE: a Copy/Move into another local, a call argument, a store, a
+#      capture, a cast, a `Ret`, a conversion that may return its argument
+#      unchanged (rt_interp_cstr, rt_to_string). L is disqualified when any
+#      release site can run after an escape (same block later, or any block
+#      reachable from it, back edges included). So `print(out)` inside the
+#      loop disables it, while `sha256(out)` / `return out` after the loop
+#      do not: the escaped value is never freed by this pass.
+#   4. An instruction or terminator kind this pass does not model may mention
+#      any local: the function is left unchanged (fail closed).
+#   5. The site re-reads L in an allowlisted call earlier in the same block,
+#      so L is initialised on every path that reaches the free.
+#
+# With 2 and 3, every value a release frees was created for L alone and was
+# only read in place since, so it has no other holder: freeing it cannot
+# dangle, and since each fresh value enters L once and leaves it at the next
+# release, nothing is freed twice. Handles loop accumulation, `+=`,
+# conditional appends, several sites, and interpolation accumulators.
+# Not handled (left leaking, never miscompiled): parameter accumulators,
+# fields, module globals, accumulators seeded from a call/param, and any
+# accumulator that is printed, pushed, passed or aliased where a later append
+# can still run.
+# StringBuilderOpt (60.mir_opt, opt-in) recognises the release as part of the
+# chain it rewrites and drops it there.
+
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.{MirFunction, MirBlock}
+use compiler.mir.mir_types.{MirLocal}
+use compiler.common.diagnostics.span.{Span}
+
+val TAR_CONCAT_FN: text = "rt_strcat_tagged"
+val TAR_FREE_FN: text = "rt_string_free"
+# Runtime calls that read a text argument's bytes and never return or retain
+# it: rt_strcat_tagged copies both operands into a fresh string; the others
+# return a scalar.
+val TAR_BORROWING_CALLS: [text] = ["rt_strcat_tagged", "rt_string_char_count", "rt_string_len", "rt_text_eq_any"]
+
+fn tar_callee_name(op: MirOperand) -> text:
+    match op.kind:
+        case Const(value, _):
+            match value:
+                case Str(name): name
+                case _: ""
+        case _: ""
+
+fn tar_operand_local(op: MirOperand) -> i64:
+    match op.kind:
+        case Copy(local): local.id
+        case Move(local): local.id
+        case _: -1
+
+fn tar_opt_dest(dest: LocalId?) -> i64:
+    if val d = dest:
+        return d.id
+    -1
+
+fn tar_const_is_str(value: MirConstValue) -> bool:
+    match value:
+        case Str(_): true
+        case _: false
+
+struct TarInstShape:
+    """`modelled` false = unknown kind (fail closed). `borrowing` = the reads
+    are arguments of a TAR_BORROWING_CALLS call. `concat` = rt_strcat_tagged."""
+    modelled: bool
+    def_id: i64
+    reads: [i64]
+    borrowing: bool
+    concat: bool
+    str_const: bool
+    copy_src: i64
+
+fn tar_shape(def_id: i64, reads: [i64]) -> TarInstShape:
+    TarInstShape(modelled: true, def_id: def_id, reads: reads, borrowing: false, concat: false, str_const: false, copy_src: -1)
+
+fn tar_ops(ops: [MirOperand]) -> [i64]:
+    var out: [i64] = []
+    for op in ops:
+        val id = tar_operand_local(op)
+        if id >= 0:
+            out.push(id)
+    out
+
+fn tar_inst_shape(inst: MirInst) -> TarInstShape:
+    match inst.kind:
+        case Const(dest, value, _):
+            var s = tar_shape(dest.id, [])
+            s.str_const = tar_const_is_str(value)
+            s
+        case Copy(dest, src):
+            var s = tar_shape(dest.id, [src.id])
+            s.copy_src = src.id
+            s
+        case Move(dest, src):
+            var s = tar_shape(dest.id, [src.id])
+            s.copy_src = src.id
+            s
+        case BinOp(dest, _, l, r): tar_shape(dest.id, tar_ops([l, r]))
+        case CheckedBinOp(dest, _, l, r): tar_shape(dest.id, tar_ops([l, r]))
+        case UnaryOp(dest, _, o): tar_shape(dest.id, tar_ops([o]))
+        case Cast(dest, o, _): tar_shape(dest.id, tar_ops([o]))
+        case Bitcast(dest, o, _): tar_shape(dest.id, tar_ops([o]))
+        case Alloc(dest, _): tar_shape(dest.id, [])
+        case Load(dest, p): tar_shape(dest.id, tar_ops([p]))
+        case Store(p, v): tar_shape(-1, tar_ops([p, v]))
+        case GetField(dest, b, _): tar_shape(dest.id, tar_ops([b]))
+        case SetField(b, _, v): tar_shape(-1, tar_ops([b, v]))
+        case Aggregate(dest, _, ops): tar_shape(dest.id, tar_ops(ops))
+        case GetElementPtr(dest, b, idx):
+            var all: [MirOperand] = [b]
+            for x in idx:
+                all.push(x)
+            tar_shape(dest.id, tar_ops(all))
+        case Intrinsic(dest, _, args): tar_shape(tar_opt_dest(dest), tar_ops(args))
+        case CallIndirect(dest, p, args, _):
+            var all: [MirOperand] = [p]
+            for x in args:
+                all.push(x)
+            tar_shape(tar_opt_dest(dest), tar_ops(all))
+        case Call(dest, func, args):
+            var all: [MirOperand] = [func]
+            for x in args:
+                all.push(x)
+            var s = tar_shape(tar_opt_dest(dest), tar_ops(all))
+            val name = tar_callee_name(func)
+            s.borrowing = tar_operand_local(func) < 0 and TAR_BORROWING_CALLS.contains(name)
+            s.concat = name == TAR_CONCAT_FN
+            s
+        case DebugValue(_, _): tar_shape(-1, [])
+        case _: TarInstShape(modelled: false, def_id: -1, reads: [], borrowing: false, concat: false, str_const: false, copy_src: -1)
+
+fn tar_term_reads(term: MirTerminator) -> [i64]?:
+    """Locals a terminator reads; None for an unmodelled terminator."""
+    match term:
+        case Goto(_): Some([])
+        case Unreachable: Some([])
+        case Abort(_): Some([])
+        case If(cond, _, _): Some(tar_ops([cond]))
+        case Switch(value, _, _): Some(tar_ops([value]))
+        case Ret(value):
+            if val v = value:
+                return Some(tar_ops([v]))
+            Some([])
+        case _: None
+
+fn tar_local_is_text_var(l: MirLocal) -> bool:
+    var is_var = false
+    match l.kind:
+        case LocalKind.Var: is_var = true
+        case _: ()
+    if not is_var:
+        return false
+    match l.type_.kind:
+        case Opaque(name): name == "str"
+        case _: false
+
+fn tar_bump(counts: Dict<i64, i64>, id: i64) -> Dict<i64, i64>:
+    var c = counts
+    c[id] = (c.get(id) ?? 0) + 1
+    c
+
+fn tar_successors(term: MirTerminator) -> [i64]:
+    match term:
+        case Goto(target): [target.id]
+        case If(_, then_, else_): [then_.id, else_.id]
+        case Switch(_, cases, default):
+            var out: [i64] = []
+            for sc in cases:
+                out.push(sc.target.id)
+            out.push(default.id)
+            out
+        case _: []
+
+struct TarSite:
+    block_id: i64
+    index: i64
+    local_id: i64
+
+fn tar_free_inst(target: i64, span: Span?) -> MirInst:
+    val free_fn = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str(TAR_FREE_FN),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+    ), call_origin: MirCallOrigin.Runtime)
+    # WORKAROUND(stage2-optmerge-void): bind the empty dest to a typed local (see string_builder_opt.spl apply).
+    val no_dest: LocalId? = None
+    MirInst(kind: MirInstKind.Call(no_dest, free_fn, [mir_operand_copy(LocalId(id: target))]), span: span)
+
+fn tar_site_reachable(func: MirFunction, sites: [TarSite], local_id: i64, block_id: i64, index: i64) -> bool:
+    """True when a release site of `local_id` can execute after position
+    (block_id, index): later in the same block, or in any block reachable
+    from its successors (including block_id itself through a back edge)."""
+    var site_blocks: Dict<i64, bool> = {}
+    for site in sites:
+        if site.local_id == local_id:
+            if site.block_id == block_id and site.index > index:
+                return true
+            site_blocks[site.block_id] = true
+    var succ_of: Dict<i64, [i64]> = {}
+    for block in func.blocks:
+        succ_of[block.id.id] = tar_successors(block.terminator)
+    var seen: Dict<i64, bool> = {}
+    var work: [i64] = succ_of.get(block_id) ?? []
+    var wi = 0
+    while wi < work.len():
+        val b = work[wi]
+        wi = wi + 1
+        if seen.contains(b):
+            continue
+        seen[b] = true
+        if site_blocks.contains(b):
+            return true
+        for nb in succ_of.get(b) ?? []:
+            if not seen.contains(nb):
+                work.push(nb)
+    false
+
+fn text_accum_release_v1(func: MirFunction) -> MirFunction:
+    """Emit `rt_string_free(L)` before each self-append copy-back of a text
+    local proven to be the only holder of its values (rules in the header).
+    Returns `func` unchanged when nothing qualifies."""
+    var candidates: Dict<i64, bool> = {}
+    var candidate_ids: [i64] = []
+    for l in func.locals:
+        if tar_local_is_text_var(l):
+            candidates[l.id.id] = true
+            candidate_ids.push(l.id.id)
+    if candidate_ids.len() == 0:
+        return func
+    # Per-local facts over the whole function. An escape is any read of a
+    # candidate that is not an argument of a TAR_BORROWING_CALLS call.
+    var def_count: Dict<i64, i64> = {}
+    var use_count: Dict<i64, i64> = {}
+    var fresh_def: Dict<i64, bool> = {}
+    var escapes: [TarSite] = []
+    for block in func.blocks:
+        var idx = 0
+        for inst in block.instructions:
+            val s = tar_inst_shape(inst)
+            if not s.modelled:
+                return func
+            if s.def_id >= 0:
+                def_count = tar_bump(def_count, s.def_id)
+                if s.concat or s.str_const:
+                    fresh_def[s.def_id] = true
+            for r in s.reads:
+                use_count = tar_bump(use_count, r)
+                if candidates.contains(r) and not s.borrowing:
+                    escapes.push(TarSite(block_id: block.id.id, index: idx, local_id: r))
+            idx = idx + 1
+        match tar_term_reads(block.terminator):
+            case Some(reads):
+                for r in reads:
+                    use_count = tar_bump(use_count, r)
+                    if candidates.contains(r):
+                        escapes.push(TarSite(block_id: block.id.id, index: block.instructions.len(), local_id: r))
+            case None:
+                return func
+    # Every write of a candidate must store a fresh, otherwise-unused value.
+    var bad: Dict<i64, bool> = {}
+    for block in func.blocks:
+        for inst in block.instructions:
+            val s = tar_inst_shape(inst)
+            if s.def_id >= 0 and candidates.contains(s.def_id):
+                if s.str_const:
+                    ()
+                elif s.copy_src >= 0:
+                    val t = s.copy_src
+                    val t_fresh = fresh_def.contains(t) and (def_count.get(t) ?? 0) == 1 and (use_count.get(t) ?? 0) == 1
+                    if not t_fresh or candidates.contains(t):
+                        bad[s.def_id] = true
+                else:
+                    bad[s.def_id] = true
+    # Release sites: a copy-back `L = Copy/Move(concat result)` after a
+    # borrowing read of L in the same block (L is initialised there).
+    var concat_dest: Dict<i64, bool> = {}
+    for block in func.blocks:
+        for inst in block.instructions:
+            val s = tar_inst_shape(inst)
+            if s.concat and s.def_id >= 0:
+                concat_dest[s.def_id] = true
+    var sites: [TarSite] = []
+    for block in func.blocks:
+        var read_here: Dict<i64, bool> = {}
+        var idx = 0
+        for inst in block.instructions:
+            val s = tar_inst_shape(inst)
+            val target = s.def_id
+            if target >= 0 and candidates.contains(target) and not bad.contains(target) and s.copy_src >= 0 and concat_dest.contains(s.copy_src) and read_here.contains(target):
+                sites.push(TarSite(block_id: block.id.id, index: idx, local_id: target))
+            if s.borrowing:
+                for r in s.reads:
+                    read_here[r] = true
+            idx = idx + 1
+    if sites.len() == 0:
+        return func
+    # An escaped value may be held elsewhere: no release may run after it.
+    for e in escapes:
+        if not bad.contains(e.local_id) and tar_site_reachable(func, sites, e.local_id, e.block_id, e.index):
+            bad[e.local_id] = true
+    var changed = false
+    var blocks: [MirBlock] = []
+    for block in func.blocks:
+        var insts: [MirInst] = []
+        var idx = 0
+        for inst in block.instructions:
+            for site in sites:
+                if site.block_id == block.id.id and site.index == idx and not bad.contains(site.local_id):
+                    insts.push(tar_free_inst(site.local_id, inst.span))
+                    changed = true
+            insts.push(inst)
+            idx = idx + 1
+        blocks.push(MirBlock(id: block.id, label: block.label, instructions: insts, terminator: block.terminator))
+    if not changed:
+        return func
+    MirFunction(..func, blocks: blocks)
+
+export text_accum_release_v1
