@@ -131,6 +131,7 @@ var _stdlib_src_fingerprint_memo: text = "@@unset@@"
 # fingerprint. Both hash large files (the compiler exe is ~60 MB, ~0.4 s per
 # sha256) and were recomputed on every call: twice per staged-codegen batch
 # (cache config + cache scope), i.e. ~190 batches x 2 in a stage-3 build.
+var _compiler_exe_hash_path_memo: text = "@@unset@@"
 var _compiler_exe_hash_memo: text = "@@unset@@"
 var _running_image_hash_memo: text = "@@unset@@"
 var _dynlib_closure_term_memo_v1: text = "@@unset@@"
@@ -462,6 +463,75 @@ pub fn native_build_frontend_portable_source_digest_v1(source_root: text,
     _frontend_portable_digest_memo_v1 = identity
     identity
 
+fn _native_build_bin_fp_cache_dir_v1() -> text:
+    val override_dir = sosix_env_get_nullable("SIMPLE_BIN_FP_CACHE_DIR") ?? ""
+    if override_dir != "":
+        return override_dir.replace("\\", "/")
+    if host_is_windows_host():
+        val local_app = sosix_env_get_nullable("LOCALAPPDATA") ?? ""
+        if local_app != "":
+            return local_app.replace("\\", "/") + "/Simple/cache/bin-fp-v1"
+        val tmp = sosix_env_get_nullable("TEMP") ?? sosix_env_get_nullable("TMP") ?? ""
+        if tmp != "":
+            return tmp.replace("\\", "/") + "/simple-bin-fp-v1"
+    val xdg = sosix_env_get_nullable("XDG_CACHE_HOME") ?? ""
+    if xdg != "":
+        return xdg.replace("\\", "/") + "/simple/bin-fp-v1"
+    "/tmp/simple-bin-fp-v1"
+
+fn _native_build_cached_binary_sha256_v1(path: text) -> text:
+    val norm = path.replace("\\", "/")
+    if _compiler_exe_hash_path_memo == norm and native_build_canonical_sha256_v1(_compiler_exe_hash_memo):
+        return _compiler_exe_hash_memo
+    val use_memo = process_runtime_is_aot_native_v1()
+    val cache_dir = if use_memo: _native_build_bin_fp_cache_dir_v1() else: ""
+    val memo_path = if cache_dir != "": cache_dir + "/" + sha256_text(norm) + ".memo" else: ""
+    val seal_path = if memo_path != "": memo_path + ".sha256" else: ""
+    val ref_ns = if use_memo: rt_time_now_unix_micros() * 1000 else: 0
+    var stat_buffer: i64 = 0
+    if use_memo and memo_path != "":
+        stat_buffer = spl_fp_stat_buffer_new_v1()
+        if spl_fp_stat_into_v1(norm, stat_buffer):
+            val seal_opt = file_read_regular_no_follow_bounded(seal_path, 128)
+            val memo_opt = file_read_regular_no_follow_bounded(memo_path, 4096)
+            if seal_opt != nil and memo_opt != nil:
+                val memo_text = memo_opt.unwrap()
+                if sha256_text(memo_text) == seal_opt.unwrap().strip():
+                    val lines = memo_text.split("\n")
+                    if lines.len() >= 3 and lines[0] == "simple-bin-fp-memo-v1":
+                        val saved_ref = lines[1].to_i64() ?? 0
+                        val row_line = lines[2]
+                        val row_text = memo_text
+                        val header_len = lines[0].byte_len() + 1 + lines[1].byte_len() + 1
+                        if saved_ref > 0 and row_line != "":
+                            val why = spl_fp_memo_distrust_v1(row_text, row_text.byte_len(), saved_ref, header_len,
+                                spl_fp_stat_field_v1(stat_buffer, 0), spl_fp_stat_field_v1(stat_buffer, 1),
+                                spl_fp_stat_field_v1(stat_buffer, 2), spl_fp_stat_field_v1(stat_buffer, 3),
+                                spl_fp_stat_field_v1(stat_buffer, 4), spl_fp_stat_field_v1(stat_buffer, 5))
+                            if why == 0:
+                                val cached = spl_fp_memo_digest_v1(row_text, row_text.byte_len(), header_len)
+                                if native_build_canonical_sha256_v1(cached):
+                                    spl_fp_stat_buffer_free_v1(stat_buffer)
+                                    return cached
+    if val digest = rt_file_hash_sha256(norm):
+        if native_build_canonical_sha256_v1(digest):
+            if stat_buffer != 0 and memo_path != "":
+                if dir_create_all(cache_dir) and spl_fp_stat_into_v1(norm, stat_buffer):
+                    val row = spl_fp_memo_row_v1(norm,
+                        spl_fp_stat_field_v1(stat_buffer, 0), spl_fp_stat_field_v1(stat_buffer, 1),
+                        spl_fp_stat_field_v1(stat_buffer, 2), spl_fp_stat_field_v1(stat_buffer, 3),
+                        spl_fp_stat_field_v1(stat_buffer, 4), spl_fp_stat_field_v1(stat_buffer, 5),
+                        digest)
+                    val payload = "simple-bin-fp-memo-v1\n{ref_ns}\n{row}\n"
+                    if file_atomic_write(memo_path, payload):
+                        file_atomic_write(seal_path, sha256_text(payload))
+            if stat_buffer != 0:
+                spl_fp_stat_buffer_free_v1(stat_buffer)
+            return digest
+    if stat_buffer != 0:
+        spl_fp_stat_buffer_free_v1(stat_buffer)
+    ""
+
 fn native_build_compiler_executable_hash() -> text:
     if _compiler_exe_hash_memo == "@@unset@@":
         _compiler_exe_hash_memo = _native_build_compiler_executable_hash_uncached()
@@ -497,9 +567,10 @@ fn _native_build_compiler_executable_hash_uncached() -> text:
     val candidates = native_build_compiler_exe_candidates_v1(simple_bin, argv0)
     for candidate in candidates:
         if rt_file_exists(candidate):
-            if val hash = rt_file_hash_sha256(candidate):
-                if hash.len() == 64:
-                    return hash
+            val hash = _native_build_cached_binary_sha256_v1(candidate)
+            if hash.len() == 64:
+                _compiler_exe_hash_path_memo = candidate.replace("\\", "/")
+                return hash
     # Fail loud: an empty identity disables cross-run cache reuse.
     eprint("[native-build] compiler executable hash unavailable (SIMPLE_BINARY='{simple_bin}' argv0='{argv0}'); frontend caches are per-process this run\n")
     ""
@@ -770,9 +841,9 @@ fn native_build_running_image_hash() -> text:
         val image_path = native_build_select_running_image_path_v1(
             proc_self_exists, is_windows, raw_platform, win_path, mac_path)
         if image_path != "" and rt_file_exists(image_path):
-            if val image_hash = rt_file_hash_sha256(image_path):
-                if native_build_canonical_sha256_v1(image_hash):
-                    _running_image_hash_memo = image_hash
+            val image_hash = _native_build_cached_binary_sha256_v1(image_path)
+            if native_build_canonical_sha256_v1(image_hash):
+                _running_image_hash_memo = image_hash
     _running_image_hash_memo
 
 # A dynlib compiler (Phase 3 `--link-mode=dynlib`: a thin exe with RUNPATH

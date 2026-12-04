@@ -375,20 +375,27 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
     c_parts.push("}\n")
     val c_source = c_parts.join("")
 
+    val use_msvc = _is_msvc_cc(cc)
     val rt_cache_disabled = (env_get("SIMPLE_RT_OBJ_CACHE") ?? "") == "0"
     val cacheable_entry = (init_names.len() == 0 and not xray_thread_context_v1 and
         not xray_startup_consumer_v1 and not native_tool_strict_requested_v1() and
-        not _is_windows() and not rt_cache_disabled)
+        not rt_cache_disabled)
     var entry_cache_dir = ""
     var entry_cache_obj = ""
     if cacheable_entry:
         val cc_ver = c_driver_version_cached_v1(cc)
         if cc_ver != "":
             val target_flags = entry_point_c_target_args(target_triple).join("|")
-            val entry_key_material = "{cc}\n{cc_ver}\nopt={opt_level}|ext={ext}|target={target_flags}\n{c_source}"
+            val entry_mode = if use_msvc: "msvc" else: "gnu"
+            val entry_key_material = "{cc}\n{cc_ver}\nmode={entry_mode}|os={host_os()}|opt={opt_level}|ext={ext}|target={target_flags}\n{c_source}"
             val entry_key = sha256_text(startup_extensions.cache_material(entry_key_material)).substring(0, 40)
             val cache_root_env = (env_get("SIMPLE_RT_OBJ_CACHE_DIR") ?? "").trim()
-            val cache_base = if cache_root_env != "": cache_root_env else: "{tmp_dir}/simple-rt-objcache"
+            val cache_base = if cache_root_env != "":
+                cache_root_env
+            elif _is_windows() and (env_get("LOCALAPPDATA") ?? "") != "":
+                (env_get("LOCALAPPDATA") ?? "").replace("\\", "/") + "/Simple/cache/runtime-objects-v1"
+            else:
+                "{tmp_dir}/simple-rt-objcache"
             entry_cache_dir = "{cache_base}/entry-{entry_key}"
             entry_cache_obj = "{entry_cache_dir}/simple_entry{ext}"
             if file_exists(entry_cache_obj) and _entry_stage_cached_object_v1(entry_cache_obj, entry_o):
@@ -402,7 +409,6 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
         file_hash_sha256(entry_c)
     else: None
 
-    val use_msvc = _is_msvc_cc(cc)
     var comp_args: [text] = []
     if use_msvc:
         var msvc_opt = "/Ox"
