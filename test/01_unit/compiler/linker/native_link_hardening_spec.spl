@@ -29,7 +29,7 @@ use compiler.backend.linker.linker_wrapper.{
 }
 use compiler.backend.build_native_types.{BuildLinkConfig, BuildOutputFormat, native_link_config_from_build}
 use compiler.backend.llvm_native_link.{NativeLinkOptions}
-use compiler.backend.llvm_native_link_orchestrator.{llvm_hosted_allow_duplicate_definitions, llvm_hosted_runtime_compile_bundle, llvm_darwin_link_input_snapshot_path}
+use compiler.backend.llvm_native_link_orchestrator.{llvm_hosted_allow_duplicate_definitions, llvm_stage4_entry_authority_error_v1, llvm_hosted_runtime_compile_bundle, llvm_darwin_link_input_snapshot_path}
 use compiler.backend.runtime_compiler.{hosted_c_compiler_plan}
 use compiler.backend.linker.mold.{find_requested_linker, find_size_linker_path, requested_linker_override}
 use compiler.backend.linker.msvc.{MsvcConfig, msvc_strip_unix_rpath_args}
@@ -941,3 +941,37 @@ describe "Windows machine-policy SDK dependencies on ordinary native links":
                         if argument == library: occurrences = occurrences + 1
                     expect(occurrences).to_equal(1)
                 expect(args.contains("/SUBSYSTEM:" + subsystem)).to_equal(true)
+
+# The cold-entry driver path republishes SIMPLE_NATIVE_BUILD_ENTRY as the frozen
+# SCV snapshot copy (driver_source_pipeline_loading.spl), so a Stage4 link saw
+# "<snapshot>/src/app/cli/main.spl" and refused a P4 build after all 1940
+# objects compiled (p4clean lane, 2026-12-04).
+fn stage4_test_snapshot_root() -> text:
+    "/w/build/scv/snapshots/scv-revision-v2-abc"
+
+describe "Stage4 compiler entry authority":
+    it "admits the relative authorized entry with closure":
+        expect(llvm_stage4_entry_authority_error_v1("src/app/cli/main.spl", "1", "")).to_equal("")
+        expect(llvm_stage4_entry_authority_error_v1("src/app/os/main.spl", "1", stage4_test_snapshot_root())).to_equal("")
+
+    it "admits the frozen snapshot copy of an authorized entry":
+        val root = stage4_test_snapshot_root()
+        expect(llvm_stage4_entry_authority_error_v1(root + "/src/app/cli/main.spl", "1", root)).to_equal("")
+        expect(llvm_stage4_entry_authority_error_v1(root + "/src/app/os/main.spl", "1", root + "/")).to_equal("")
+
+    it "rejects an authorized suffix outside the frozen snapshot":
+        val err = llvm_stage4_entry_authority_error_v1("/x/src/app/cli/main.spl", "1", stage4_test_snapshot_root())
+        expect(err.contains("authorized compiler entry")).to_equal(true)
+        expect(err.contains("entry='/x/src/app/cli/main.spl'")).to_equal(true)
+        expect(llvm_stage4_entry_authority_error_v1("/x/src/app/cli/main.spl", "1", "") != "").to_equal(true)
+
+    it "rejects a snapshot entry when no snapshot root is published":
+        val root = stage4_test_snapshot_root()
+        expect(llvm_stage4_entry_authority_error_v1(root + "/src/app/cli/main.spl", "1", "") != "").to_equal(true)
+
+    it "rejects other entries and a missing entry closure":
+        val root = stage4_test_snapshot_root()
+        expect(llvm_stage4_entry_authority_error_v1(root + "/src/app/cli/bootstrap_main.spl", "1", root) != "").to_equal(true)
+        val closure_err = llvm_stage4_entry_authority_error_v1("src/app/cli/main.spl", "0", root)
+        expect(closure_err.contains("closure='0'")).to_equal(true)
+        expect(llvm_stage4_entry_authority_error_v1(root + "/src/app/cli/main.spl", "", root) != "").to_equal(true)
