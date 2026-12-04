@@ -231,10 +231,38 @@ separators or `..` and equal comparisons are rejected without publishing.
   track keeps the stadium: its left end (129.27 CSS px) is not on a whole
   device px. 2026-12-04, seed bec67a7cec4, catalog 4x animation 13 -> 6 px
   (the 6 are the list discs, also on css-paint's 7).
-- tab-bar 4x 7 px (unfixed): two copies of one concave glyph junction in a
-  dark (#172033) button label at device (1631..1632, 193..195) and
-  (2093..2095, 193..195): Chrome's inner corner pixel is up to 37 levels
-  darker than Simple's (8b vs b0); gray glyph AAA of a concave outline.
+- Gray glyph points use FreeType's SIZE SCALE, not the milli-px size
+  (2026-12-05): FT_Set_Char_Size takes the 26.6 size and scales a unit by
+  FT_MulFix(u, x_scale), x_scale = FT_DivFix(size26_6, upem) (16.16).
+  `x_milli` is the 26.6 size rounded to milli-px, so it drops up to half a
+  milli (3413/64 = 53.328125 -> 53.328). At a 13.3333 px label at k=4,
+  Liberation Sans `m` control y 1012 became 1686 where FreeType has 1687
+  (1012 x 3413 / 2048 = 1686.5, ties away). That moved an arch chord end
+  across a quarter-row tie: the tab-bar `Forms`/`Animation` junction pixels
+  were up to 37 levels light, and forms-media's input "S" too.
+  `SfntLcdOutline.slo_ft_scale` holds x_scale / 2^22, which is exact in f64.
+  `sfnt_gray_outline_raster` feeds it to `_aaa_device_points`
+  (gray_glyph_ft_scale_26_6_size_k4_chrome159_spec). The frame
+  still uses slo_scale, and the LCD lane is unchanged; its light-hinted
+  points already equal FreeType's, which was checked for 13.33 px `A`.
+  Seed bec67a7cec4, base
+  5f73c81b490, px over tol 8: tab-bar 4x 7 -> 0, forms-media 4x 3 -> 0.
+  Every 4x catalog page now has max_delta <= 8. 1x is byte-identical.
+  Probe: a clang++ program against `libskia.a` + `libfreetype2.a` from the
+  same out dir (`-I third_party/externals/freetype/include
+  -I third_party/freetype2/include/freetype-no-type1`). FT_Load_Glyph
+  (NO_HINTING), FT_Outline_Translate by the quarter phase, decompose into an
+  SkPath, then drawPath AA into an A8 bitmap. That matches Chrome's
+  junction cells; FT_Outline_Get_Bitmap (ftgrays) does not. Chrome's A8
+  glyph is the AAA path fill: its stem top row is a quarter-snapped 0x40,
+  where ftgrays gives 0x2c. Moving the two FreeType points down 1/64 px in
+  the probe gave Simple's mask cell for cell, which proved the AAA port
+  exact before any edit.
+- forms-media 1x 1 px (unfixed): blue fringe 0xe0 vs Chrome 0xef at device
+  (111, 247), one px left of the select label `A` foot (bottom row). Cause
+  not established. Checked only: Liberation Sans `A` light-hinted points at
+  13.33 px (26.6 size 853) equal FreeType's; the label's own size was not
+  confirmed, and no LCD probe was run.
 - Uniform rounded border at k > 1 is ONE stroked rrect: Blink
   `GraphicsContext::FillDRRect` strokes a "simple" DRRect (same width on all
   sides, isotropic corners, inner radius = outer - width; here width >= 2
