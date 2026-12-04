@@ -300,6 +300,16 @@ Test: `cfg_use_discovery_tests::nameless_use_lazy_adds_no_closure_edge_but_named
   | large eager closure + named small lazy | 232-242 MB / 2.05-2.14 s | 232 MB / 2.06-2.11 s |
   | large eager closure + unnamed small lazy | 232-244 MB / 2.08-2.14 s | 232-242 MB / 2.02-2.19 s |
 
+  Re-measured 2026-12-04 with the lazy-tree scan (step 2), seed
+  `simple-local-20261203-lazyjitfix.exe` vs `...-lazyjit.exe`, 3 interleaved
+  rounds on a loaded host (peak RSS / CPU): unused probe base
+  16.2-21.0 MB / 62-125 ms, new 21.3-25.7 MB / 344-375 ms (the scan reads
+  the deferred tree as text; it stays deferred, nothing is flattened or
+  compiled); nested probe base 83.0-83.8 MB / 0.64-0.80 s, new
+  83.9-87.8 MB / 0.91-1.69 s. `p7_mir_off.spl`: base 36.6-58.8 s CPU, new
+  33.6-58.8 s CPU, `mir_hash=483848787` on all six runs, 1362-1366 MB RSS
+  on both.
+
   The nested probe keeps ~50-65 MB over no import: HIR reading the lazy
   target for signature types. `SIMPLE_NATIVE_BUILD_RUST_TRACE=1` counts are
   identical to base when the import is loaded in place (8577 items / 7466
