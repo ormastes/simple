@@ -10,7 +10,7 @@ use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gpu.engine2d.color.{color_a, color_b, color_g, color_r, rgba}
 use std.gc_async_mut.gpu.engine2d.gradient_tiles.{rounded_rect_coverage256}
 use std.common.math.math.{math_cos, math_sin, MATH_PI}
-use std.common.encoding.sfnt_glyf.{sfnt_aaa_fill_path_part_coverage}
+use std.common.encoding.sfnt_glyf.{sfnt_aaa_fill_path_coverage, sfnt_aaa_fill_path_part_coverage, sfnt_aaa_fill_clipped_coverage, sfnt_aaa_path_is_convex}
 
 val _E2D_BOX_MAX_STYLE_VALUE_BYTES: i64 = 65536
 val _E2D_BOX_MAX_SHADOW_LAYERS: i32 = 24
@@ -3104,7 +3104,7 @@ fn _e2d_seg_quad(p: [f64], reverse: bool) -> [f64]:
     [2.0, p[0], p[1], p[2], p[3], p[4], p[5]]
 
 # SkEdgeClipper::clipMonoQuad (can cull to the right).
-fn _e2d_clip_mono_quad(src: [f64], cl: f64, ct: f64, cr: f64, cb: f64) -> [f64]:
+fn _e2d_clip_mono_quad(src: [f64], cl: f64, ct: f64, cr: f64, cb: f64, can_cull: bool) -> [f64]:
     var out: [f64] = []
     var reverse = src[1] > src[5]
     var p: [f64] = if reverse: [src[4], src[5], src[2], src[3], src[0], src[1]] else: [src[0], src[1], src[2], src[3], src[4], src[5]]
@@ -3131,6 +3131,8 @@ fn _e2d_clip_mono_quad(src: [f64], cl: f64, ct: f64, cr: f64, cb: f64) -> [f64]:
     if p[4] <= cl:
         return _e2d_seg_vline(cl, p[1], p[5], reverse)
     if p[0] >= cr:
+        if not can_cull:
+            return _e2d_seg_vline(cr, p[1], p[5], reverse)
         return out
     if p[0] < cl:
         val t = _e2d_mono_quad_t(p, 0, cl)
@@ -3163,7 +3165,7 @@ fn _e2d_clip_mono_quad(src: [f64], cl: f64, ct: f64, cr: f64, cb: f64) -> [f64]:
     out
 
 # SkLineClipper::ClipLine (can cull to the right).
-fn _e2d_clip_line(x0: f64, y0: f64, x1: f64, y1: f64, cl: f64, ct: f64, cr: f64, cb: f64) -> [f64]:
+fn _e2d_clip_line(x0: f64, y0: f64, x1: f64, y1: f64, cl: f64, ct: f64, cr: f64, cb: f64, can_cull: bool) -> [f64]:
     val lo_y = y0.min(y1)
     val hi_y = y0.max(y1)
     if hi_y <= ct or lo_y >= cb:
@@ -3196,6 +3198,8 @@ fn _e2d_clip_line(x0: f64, y0: f64, x1: f64, y1: f64, cl: f64, ct: f64, cr: f64,
     if rx <= cl:
         return [1.0, cl, ay, cl, by, 0.0, 0.0]
     if lx >= cr:
+        if not can_cull:
+            return [1.0, cr, ay, cr, by, 0.0, 0.0]
         return []
     # Sorted left -> right; at most 3 points.
     var px: [f64] = []
@@ -3241,37 +3245,47 @@ fn _e2d_clip_line(x0: f64, y0: f64, x1: f64, y1: f64, cl: f64, ct: f64, cr: f64,
 
 # A closed (verbs, xs, ys) path clipped to [cl, cr) x [ct, cb): every
 # clipped segment as an open contour (verb 4 move without implicit close).
-fn _e2d_path_clip_open(path: ([i64], [f64], [f64]), cl: f64, ct: f64, cr: f64, cb: f64) -> ([i64], [f64], [f64]):
+# `can_cull`: SkEdgeBuilder drops an edge wholly right of the clip only for a
+# non-convex path; a convex path keeps it as a vertical at the clip's right.
+fn _e2d_path_clip_open(path: ([i64], [f64], [f64]), cl: f64, ct: f64, cr: f64, cb: f64, can_cull: bool) -> ([i64], [f64], [f64]):
     var segs: [f64] = []
     var cx = path.1[0]
     var cy = path.2[0]
+    var sx = cx
+    var sy = cy
     var p = 1
     var vi = 1
     # cpu-lane-loop-ok: the few segments of one corner path
     while vi <= path.0.len():
-        # The last pass is the implicit close back to the start point.
-        val closing = vi == path.0.len()
+        # A move or the end first closes the open contour back to its start.
+        val closing = vi == path.0.len() or path.0[vi] == 0
         val verb: i64 = if closing: 1 else: path.0[vi]
         if verb == 2:
             val q: [f64] = [cx, cy, path.1[p], path.2[p], path.1[p + 1], path.2[p + 1]]
             # cpu-lane-loop-ok: monotonic pieces of one stroke quad (at most 4)
             for my in _e2d_quad_mono(q, 1):
                 for mq in _e2d_quad_mono(my, 0):
-                    for v in _e2d_clip_mono_quad(mq, cl, ct, cr, cb):
+                    for v in _e2d_clip_mono_quad(mq, cl, ct, cr, cb, can_cull):
                         segs.push(v)
             cx = path.1[p + 1]
             cy = path.2[p + 1]
             p = p + 2
         else:
-            val nx = if closing: path.1[0] else: path.1[p]
-            val ny = if closing: path.2[0] else: path.2[p]
+            val nx = if closing: sx else: path.1[p]
+            val ny = if closing: sy else: path.2[p]
             if ny != cy:
                 # cpu-lane-loop-ok: a few clipped stroke values (at most 21)
-                for v in _e2d_clip_line(cx, cy, nx, ny, cl, ct, cr, cb):
+                for v in _e2d_clip_line(cx, cy, nx, ny, cl, ct, cr, cb, can_cull):
                     segs.push(v)
             cx = nx
             cy = ny
             if not closing:
+                p = p + 1
+            elif vi < path.0.len():
+                cx = path.1[p]
+                cy = path.2[p]
+                sx = cx
+                sy = cy
                 p = p + 1
         vi = vi + 1
     var verbs: [i64] = []
@@ -3383,7 +3397,7 @@ fn engine2d_draw_ir_render_stroked_rrect_border(
                         val cl = tx * _E2D_TILE_PITCH
                         val ct = ty * _E2D_TILE_PITCH
                         val box_in = x >= cl and x + width <= cl + 256 and y >= ct and y + height <= ct + 256
-                        val part = if box_in: path else: _e2d_path_clip_open(path, (cl - gx) as f64, (ct - gy) as f64, (cl + 256 - gx) as f64, (ct + 256 - gy) as f64)
+                        val part = if box_in: path else: _e2d_path_clip_open(path, (cl - gx) as f64, (ct - gy) as f64, (cl + 256 - gx) as f64, (ct + 256 - gy) as f64, true)
                         val row_lo = if y > ct: y else: ct
                         val row_hi = if y + height < ct + 256: y + height else: ct + 256
                         val rows = row_hi - row_lo
@@ -3408,6 +3422,60 @@ fn engine2d_draw_ir_render_stroked_rrect_border(
         corner = corner + 1
     eng
 
+# Coverage (0..255, w x h, row-major) of one closed device-px path (lines and
+# quads, any number of contours) in grid-local coordinates, the grid's
+# top-left at device px (gx, gy), filled the way Chrome's tiled CPU raster
+# fills it: one AAA fill when a single tile's clip [254 i, 254 i + 256) holds
+# the grid; otherwise, per straddled tile, the path's edges clipped to that
+# tile's clip (SkEdgeClipper) and walked with every choice Skia makes from the
+# WHOLE path (convex vs general walk, mask vs RLE blitter, cross-skip) and its
+# bounds intersected with the clip, each pixel taken from the tile that owns it.
+# reason: device-px path coordinates and a coverage grid; consumed by
+# engine2d/draw_ir_adv.spl (every DrawIR `path-fill`).
+# @allow(primitive_api)
+pub fn engine2d_path_fill_tiled_coverage(path: ([i64], [f64], [f64]), gx: i32, gy: i32, w: i32, h: i32) -> [i64]:
+    val tx0 = _e2d_tile_index(gx)
+    val tx1 = _e2d_tile_index(gx + w - 1)
+    val ty0 = _e2d_tile_index(gy)
+    val ty1 = _e2d_tile_index(gy + h - 1)
+    # ponytail: a cubic is filled untiled (the tile clipper chops lines and
+    # quads only); port SkEdgeClipper's cubic chop when a cubic path-fill lands.
+    if path.0.contains(3) or (tx0 == tx1 and ty0 == ty1 and gx >= tx0 * _E2D_TILE_PITCH and gx + w <= tx0 * _E2D_TILE_PITCH + 256 and
+            gy >= ty0 * _E2D_TILE_PITCH and gy + h <= ty0 * _E2D_TILE_PITCH + 256):
+        return sfnt_aaa_fill_path_coverage(path.0, path.1, path.2, w as i64, h as i64)
+    val whole_mask = w <= 32 and ((w + 3) / 4 * 4) * h <= 1024
+    # Skia decides convexity on the unclipped path; a convex path keeps the
+    # edges right of the clip (as verticals), a non-convex one culls them.
+    val whole_convex = sfnt_aaa_path_is_convex(path.0, path.1, path.2)
+    val wl = path.1.min().floor() as i64
+    val wt = path.2.min().floor() as i64
+    val wr = path.1.max().ceil() as i64
+    val wb = path.2.max().ceil() as i64
+    var cov: [i64] = [0; w * h]
+    var ty = ty0
+    # cpu-lane-loop-ok: the raster tile rows one path straddles
+    while ty <= ty1:
+        var tx = tx0
+        # cpu-lane-loop-ok: the raster tile columns one path straddles
+        while tx <= tx1:
+            val cl = (tx * _E2D_TILE_PITCH - gx) as i64
+            val ct = (ty * _E2D_TILE_PITCH - gy) as i64
+            val box: [i64] = [wl.max(cl), wt.max(ct), wr.min(cl + 256), wb.min(ct + 256)]
+            val part = _e2d_path_clip_open(path, cl as f64, ct as f64, (cl + 256) as f64, (ct + 256) as f64, not whole_convex)
+            if part.0.len() > 0 and box[0] < box[2] and box[1] < box[3]:
+                val skip = (path.1.len() as i64) > (box[3] - box[1]) * 2
+                val tc = sfnt_aaa_fill_clipped_coverage(part.0, part.1, part.2, w as i64, h as i64, whole_mask, whole_convex, skip, box)
+                var i = 0
+                # cpu-lane-loop-ok: one path's coverage grid
+                while i < w * h:
+                    if _e2d_tile_index(gx + i % w) == tx and _e2d_tile_index(gy + i / w) == ty:
+                        cov[i] = tc[i]
+                    i = i + 1
+            tx = tx + 1
+        ty = ty + 1
+    cov
+
+export engine2d_path_fill_tiled_coverage
 export engine2d_draw_ir_hairline_rrect_border
 export engine2d_draw_ir_render_hairline_rrect_border
 export engine2d_draw_ir_render_shrunk_rrect_background
