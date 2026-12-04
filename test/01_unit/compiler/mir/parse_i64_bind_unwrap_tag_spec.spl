@@ -1,4 +1,5 @@
 # @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
 # @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
 # @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
 # @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
@@ -6,19 +7,19 @@
 # Regression: `text.parse_i64()` (and parse_int / parse_i32 / to_int) returns
 # a FLAT nullable tagged word at the runtime ABI -- `rt_string_parse_int`
 # yields `n << 3` or RT_NIL (3), never an Option box. A `!` / `.unwrap()` /
-# `??` on it must decode the tag. The P4 `final5` binary (compiled by a
-# producer that predates 39faf6bdd6a) emitted `rt_unwrap_or_self` with no
-# decode after `val owner_pid = parts[2].parse_i64()`, so `owner_pid!` was
-# 8 * pid and the SCV reaper deleted live staging dirs.
+# `??` on it must decode the tag. The P4 `final5` binary was compiled by a
+# producer that predates 39faf6bdd6a: `join_untyped_optional_arms` flagged
+# `if c: s.parse_i64() else: nil` as a canonical handle with no conversion,
+# so `owner_pid!` was 8 * pid (native repro: 98760 for "12345") and the SCV
+# reaper deleted live staging dirs.
 # See doc/08_tracking/bug/parse_i64_bind_unwrap_tagged_word_2026-12-04.md.
 #
-# optional_join_parse_i64_spec.spl covers if/elif/match JOINS; this spec
-# covers the DIRECT-BIND shapes the reaper and the lease reclaimer use.
+# optional_join_parse_i64_spec.spl covers the if/elif/match join matrix; this
+# spec pins the exact reaper / lease shapes plus direct binds.
 #
 # Evidence class: on this host `bin/simple test` runs the interpreter lane,
 # which never had the defect, so these rows are green there. The native
-# evidence (a release-lineage native build of the same shapes) is recorded
-# in the bug doc.
+# red -> green across producers is recorded in the bug doc.
 
 use std.spec.*
 use std.io_runtime.{process_run, env_get}
@@ -34,6 +35,14 @@ fn simple_binary() -> text:
 
 fn probe_pid(pid: i64) -> i64:
     pid
+
+fn reaper_join(name: text) -> i64:
+    # The exact final5 source shape (be698e8279c retention_v1:38-39).
+    val parts = name.split(".")
+    val owner_pid = if parts.len() >= 4: parts[2].parse_i64() else: nil
+    if owner_pid != nil and owner_pid! > 0:
+        return probe_pid(owner_pid!)
+    -1
 
 fn reaper_shape(name: text) -> i64:
     val parts = name.split(".")
@@ -78,6 +87,7 @@ describe "text parse_i64 bound to a val, then force-unwrapped":
         expect("12345".parse_i64().unwrap()).to_equal(12345)
         expect("12345".parse_i64() ?? -1).to_equal(12345)
         expect(reaper_shape(".tmp.4242.live")).to_equal(4242)
+        expect(reaper_join(".tmp.12345.x")).to_equal(12345)
         expect(lease_shape("pid:7:9")).to_equal(7009)
         expect(loop_sum(["1", "2", "30"])).to_equal(33)
         expect(typed_join(true, "21")).to_equal(21)
@@ -100,6 +110,8 @@ describe "text parse_i64 bound to a val, then force-unwrapped":
         expect("9223372036854775808".parse_i64().is_none()).to_equal(true)
         expect("x".parse_i64() ?? 77).to_equal(77)
         expect(reaper_shape(".tmp.notapid.x")).to_equal(-1)
+        expect(reaper_join(".tmp.bad.x")).to_equal(-1)
+        expect(reaper_join(".tmp.x")).to_equal(-1)
         expect(lease_shape("pid:bad:9")).to_equal(-1)
         expect(lease_shape("pid:7:bad")).to_equal(-2)
         expect(typed_join(true, "bad")).to_equal(-1)
