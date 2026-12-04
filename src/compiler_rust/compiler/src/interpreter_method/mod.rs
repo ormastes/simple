@@ -1588,7 +1588,16 @@ pub(crate) fn evaluate_method_call(
                 // table (`bind_block_enum_statics`), and run like a module static.
                 if let Some((def, table)) = crate::interpreter::block_enum_static(env, enum_name, method) {
                     let mut frame = crate::interpreter::block_enum_frame(&table);
-                    return super::interpreter_call::exec_function_with_captured_env(&def, args, env, &mut frame, functions, classes, enums, impl_methods);
+                    return super::interpreter_call::exec_function_with_captured_env(
+                        &def,
+                        args,
+                        env,
+                        &mut frame,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    );
                 }
                 let local = format!("{enum_name}__{method}");
                 // A static of the enum is registered as `Enum__m`: dispatch it like

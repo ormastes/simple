@@ -120,19 +120,20 @@ fn capture_one_scope_shadow<'a>(name: &'a str, shadows: &mut Vec<(&'a str, Optio
 }
 
 /// A block-local enum binds its statics in the scope's block-enum table
-/// (`bind_block_enum_statics`); the table ends with the block, so an
-/// enclosing scope's enum of the same name comes back.
+/// (`bind_block_enum_statics`) when the block starts, so a nested `fn`
+/// declared before the enum statement sees them too. The table ends with the
+/// block, so an enclosing scope's enum of the same name comes back.
 fn capture_block_enum_shadows<'a>(
     enum_def: &simple_parser::ast::EnumDef,
     shadows: &mut Vec<(&'a str, Option<Value>)>,
     env: &mut Env,
 ) {
     let key = crate::interpreter::BLOCK_ENUMS;
-    if shadows.iter().any(|(seen, _)| *seen == key) || !enum_def.methods.iter().any(|m| m.is_static || !m.params.iter().any(|p| p.name == "self")) {
-        return;
+    if !shadows.iter().any(|(seen, _)| *seen == key) {
+        shadows.push((key, env.get(key).cloned()));
+        env.enter_block_local(key.to_owned());
     }
-    shadows.push((key, env.get(key).cloned()));
-    env.enter_block_local(key.to_owned());
+    crate::interpreter::bind_block_enum_statics(enum_def, env);
 }
 
 fn capture_block_scope_shadows<'a>(block: &'a Block, env: &mut Env) -> Vec<(&'a str, Option<Value>)> {
@@ -209,6 +210,21 @@ pub(crate) fn exec_block(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Control, CompileError> {
+    // Block-scoped names end with the block on every exit, an error included.
+    let shadows = capture_block_scope_shadows(block, env);
+    let result = exec_block_statements(block, env, functions, classes, enums, impl_methods);
+    restore_block_scope_shadows(shadows, env);
+    result
+}
+
+fn exec_block_statements(
+    block: &Block,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Control, CompileError> {
     // Catch module-init hangs and deep call chains that bypass loop-level checks.
     check_timeout!();
 
@@ -217,7 +233,6 @@ pub(crate) fn exec_block(
 
     // Enter block scope for tail injection tracking
     let _scope_depth = enter_block_scope();
-    let shadows = capture_block_scope_shadows(block, env);
 
     for stmt in &block.statements {
         super::interpreter_state::set_current_node_span(stmt.span().map(Into::into));
@@ -229,7 +244,6 @@ pub(crate) fn exec_block(
                 for tail_block in tail_blocks {
                     exec_block(&tail_block, env, functions, classes, enums, impl_methods)?;
                 }
-                restore_block_scope_shadows(shadows, env);
                 return Ok(flow);
             }
         }
@@ -241,7 +255,6 @@ pub(crate) fn exec_block(
         exec_block(&tail_block, env, functions, classes, enums, impl_methods)?;
     }
 
-    restore_block_scope_shadows(shadows, env);
     Ok(Control::Next)
 }
 
@@ -358,9 +371,32 @@ pub(crate) fn exec_block_fn_with_target(
     impl_methods: &ImplMethods,
     tail_expected_target: Option<Type>,
 ) -> Result<(Control, Option<Value>), CompileError> {
+    // Block-scoped names end with the block on every exit, an error included.
+    let shadows = capture_block_scope_shadows(block, env);
+    let result = exec_block_fn_statements(
+        block,
+        env,
+        functions,
+        classes,
+        enums,
+        impl_methods,
+        tail_expected_target,
+    );
+    restore_block_scope_shadows(shadows, env);
+    result
+}
+
+fn exec_block_fn_statements(
+    block: &Block,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+    tail_expected_target: Option<Type>,
+) -> Result<(Control, Option<Value>), CompileError> {
     // Enter block scope for tail injection tracking
     let _scope_depth = enter_block_scope();
-    let shadows = capture_block_scope_shadows(block, env);
 
     let len = block.statements.len();
     let mut last_expr_value: Option<Value> = None;
@@ -388,7 +424,6 @@ pub(crate) fn exec_block_fn_with_target(
                         for tail_block in tail_blocks {
                             exec_block(&tail_block, env, functions, classes, enums, impl_methods)?;
                         }
-                        restore_block_scope_shadows(shadows, env);
                         return Ok((other, None));
                     }
                 }
@@ -424,7 +459,6 @@ pub(crate) fn exec_block_fn_with_target(
                         for tail_block in tail_blocks {
                             exec_block(&tail_block, env, functions, classes, enums, impl_methods)?;
                         }
-                        restore_block_scope_shadows(shadows, env);
                         return Ok((other, None));
                     }
                 }
@@ -447,7 +481,6 @@ pub(crate) fn exec_block_fn_with_target(
                         for tail_block in tail_blocks {
                             exec_block(&tail_block, env, functions, classes, enums, impl_methods)?;
                         }
-                        restore_block_scope_shadows(shadows, env);
                         return Ok((other, None));
                     }
                 }
@@ -467,7 +500,6 @@ pub(crate) fn exec_block_fn_with_target(
                 for tail_block in tail_blocks {
                     exec_block(&tail_block, env, functions, classes, enums, impl_methods)?;
                 }
-                restore_block_scope_shadows(shadows, env);
                 return Ok((flow, None));
             }
         }
@@ -479,6 +511,5 @@ pub(crate) fn exec_block_fn_with_target(
         exec_block(&tail_block, env, functions, classes, enums, impl_methods)?;
     }
 
-    restore_block_scope_shadows(shadows, env);
     Ok((Control::Next, last_expr_value))
 }

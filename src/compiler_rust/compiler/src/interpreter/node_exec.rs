@@ -557,10 +557,7 @@ pub(crate) fn block_enum_static(
 
 /// [`block_enum_static`] for a mangled `Enum__m` name. Every `__` is tried as
 /// the separator, so an enum or static whose own name contains `__` resolves.
-pub(crate) fn block_enum_static_named(
-    env: &Env,
-    name: &str,
-) -> Option<(Arc<FunctionDef>, Arc<crate::value::DictMap>)> {
+pub(crate) fn block_enum_static_named(env: &Env, name: &str) -> Option<(Arc<FunctionDef>, Arc<crate::value::DictMap>)> {
     if !env.is_local(BLOCK_ENUMS) {
         return None;
     }
@@ -4735,7 +4732,10 @@ mod block_enum_static_cost_tests {
         let Some(Value::Dict(shared)) = frame.get(BLOCK_ENUMS) else {
             panic!("frame carries no block-enum table");
         };
-        assert!(Arc::ptr_eq(shared, &table), "the frame must share the table, not copy it");
+        assert!(
+            Arc::ptr_eq(shared, &table),
+            "the frame must share the table, not copy it"
+        );
         frame.len()
     }
 
@@ -4748,6 +4748,37 @@ mod block_enum_static_cost_tests {
 
     /// A declaring function that recurses re-runs its enum declaration in
     /// every activation; each frame still holds one entry for the enum.
+    /// A block that fails part-way still ends its block enums: the outer
+    /// scope's table is back when the error reaches it.
+    #[test]
+    fn failing_block_restores_the_outer_table() {
+        let mut env = Env::new();
+        bind_block_enum_statics(&enum_with_statics(2), &mut env);
+        let Some(Value::Dict(outer)) = env.get(BLOCK_ENUMS).cloned() else {
+            panic!("no outer table");
+        };
+        let source = "fn f():
+    enum Opt:
+        A
+        static fn s0() -> i64:
+            42
+    no_such_name
+";
+        let module = simple_parser::Parser::new(source).parse().expect("parse");
+        let Some(Node::Function(f)) = module.items.into_iter().next() else {
+            panic!("fn");
+        };
+        let (mut functions, mut classes) = (HashMap::new(), HashMap::new());
+        let (enums, impl_methods) = (HashMap::new(), HashMap::new());
+        let result =
+            crate::interpreter::exec_block(&f.body, &mut env, &mut functions, &mut classes, &enums, &impl_methods);
+        assert!(result.is_err(), "the block must fail");
+        let Some(Value::Dict(after)) = env.get(BLOCK_ENUMS) else {
+            panic!("outer table lost");
+        };
+        assert!(Arc::ptr_eq(&outer, after), "the inner enum outlived its failing block");
+    }
+
     #[test]
     fn recursing_declaration_does_not_grow_the_table() {
         let e = enum_with_statics(4);

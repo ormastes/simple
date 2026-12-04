@@ -221,7 +221,10 @@ fn local_opt_chain(pad: usize) -> String {
     static fn b() -> i64:
         Opt__c() + 10";
     let indent = " ".repeat(pad);
-    body.lines().map(|line| format!("{indent}{line}")).collect::<Vec<_>>().join("\n")
+    body.lines()
+        .map(|line| format!("{indent}{line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// `main` checks, after a local `Opt` ran, that the module `Opt` still answers.
@@ -281,7 +284,10 @@ fn function_local_recursion_calls_sibling_at_every_level() {
 
 #[test]
 fn function_local_recursion_and_chain_beside_module_namesake() {
-    assert_eq!(eval(&function_local_chain(MODULE_OPT_CHAIN, MODULE_OPT_CHAIN_UNTOUCHED)), 0);
+    assert_eq!(
+        eval(&function_local_chain(MODULE_OPT_CHAIN, MODULE_OPT_CHAIN_UNTOUCHED)),
+        0
+    );
 }
 
 #[test]
@@ -575,4 +581,96 @@ main = captured
 "
     );
     assert_eq!(eval(&source), 121);
+}
+
+#[test]
+fn lambda_with_parameter_keeps_block_enum() {
+    let source = format!(
+        "{MODULE_OPT_BIG}
+fn apply(f, v: i64) -> i64:
+    f(v)
+
+fn local() -> i64:
+    enum Opt:
+        Yes
+        No
+        static fn c() -> i64:
+            1
+    val f1 = \\x: x + Opt.c()
+    val f2 = \\x: x + Opt__c()
+    var h = 0
+    if true:
+        val h1 = \\x: x + Opt.c()
+        h = h1(0)
+    val ys = [1, 2].map(\\x: x + Opt.c())
+    val zs = [1, 2].filter(\\x: x == Opt.c())
+    f1(0) * 100000 + f2(0) * 10000 + apply(f1, 0) * 1000 + (ys[0] + ys[1]) * 100 + zs.len() * 10 + h
+
+fn main() -> i64:
+    local()
+"
+    );
+    assert_eq!(eval(&source), 111511);
+}
+
+#[test]
+fn nested_fn_declared_before_the_enum_sees_it() {
+    let source = format!(
+        "{MODULE_OPT_BIG}
+fn local() -> i64:
+    fn before() -> i64:
+        Opt.c()
+    enum Opt:
+        Yes
+        No
+        static fn c() -> i64:
+            1
+    fn after() -> i64:
+        Opt.c()
+    before() * 10 + after()
+
+fn main() -> i64:
+    if Opt.c() != 9000:
+        return 1
+    local()
+"
+    );
+    assert_eq!(eval(&source), 11);
+}
+
+/// Pins current behaviour, not the lexical ideal: a static resolves OTHER
+/// block enums through the block-enum table of its call site. `Other.get()`
+/// called inside the inner block sees the inner `Opt` (2); lexical scoping
+/// would give the outer `Opt` (1) and 1131. The static's own group is always
+/// its declaration's.
+#[test]
+fn static_resolves_other_block_enums_by_call_site() {
+    let source = format!(
+        "{MODULE_OPT_BIG}
+fn local() -> i64:
+    enum Opt:
+        Yes
+        No
+        static fn c() -> i64:
+            1
+    enum Other:
+        A
+        static fn get() -> i64:
+            Opt.c()
+    var r = Other.get()
+    if true:
+        enum Opt:
+            P
+            Q
+            static fn c() -> i64:
+                2
+        r = r * 10 + Other.get()
+        r = r * 10 + Opt.c()
+    r * 10 + Other.get()
+
+fn main() -> i64:
+    local()
+"
+    );
+    assert_eq!(eval(&source), 1221);
 }

@@ -67,7 +67,12 @@ pub(super) fn eval_control_expr(
                 // which loses their defining owner and recreates the stage-4
                 // stale-arena-index class of bug on lambda global writes.
                 let used = collect_lambda_free_vars(body, params);
-                let used: HashSet<String> = used.iter().map(|s| s.to_string()).collect();
+                let mut used: HashSet<String> = used.iter().map(|s| s.to_string()).collect();
+                // A block-local enum `Opt` is not a free variable of `Opt.c()`:
+                // keep the scope's block-enum table whenever it has one.
+                if env.is_local(crate::interpreter::BLOCK_ENUMS) {
+                    used.insert(crate::interpreter::BLOCK_ENUMS.to_string());
+                }
                 env.project_preserving_bindings(&used)
             };
             crate::interpreter::interpreter_module::stamp_closure_origin(&mut captured);

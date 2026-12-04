@@ -1773,7 +1773,16 @@ pub(crate) fn evaluate_identifier_user_call(
     if name.contains("__") {
         if let Some((def, table)) = crate::interpreter::block_enum_static_named(env, name) {
             let mut frame = crate::interpreter::block_enum_frame(&table);
-            return core::exec_function_with_captured_env(&def, args, env, &mut frame, functions, classes, enums, impl_methods);
+            return core::exec_function_with_captured_env(
+                &def,
+                args,
+                env,
+                &mut frame,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            );
         }
     }
 

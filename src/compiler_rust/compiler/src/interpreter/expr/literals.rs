@@ -394,7 +394,9 @@ pub(super) fn eval_literal_expr(
             // A block-local enum seen from one of its statics' frames, which
             // carry only the block-enum table.
             if crate::interpreter::block_enum_visible(env, name) {
-                return Ok(Some(Value::EnumType { enum_name: name.clone() }));
+                return Ok(Some(Value::EnumType {
+                    enum_name: name.clone(),
+                }));
             }
             // `Opt__m` of a visible block-local enum `Opt`, as a value: it closes
             // over the block-enum table only, as its calls do.
