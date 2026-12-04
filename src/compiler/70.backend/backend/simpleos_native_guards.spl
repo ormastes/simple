@@ -20,6 +20,7 @@ use std.nogc_sync_mut.io_runtime.{env_get, file_exists, file_read, file_read_byt
 use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1}
 use compiler.backend.linker.elf_inspect.{elf_parse_header, elf_read_u16_le, elf_read_u32_le, elf_read_u64_le, ELF32_SHDR_SIZE, ELF64_SHDR_SIZE, SHT_SYMTAB, SHT_STRTAB, ElfSectionHeader}
 use compiler.backend.linker.elf_parser.{elf_parse_string_table, elf_strtab_get, SHN_UNDEF, STB_WEAK, STT_SECTION, ELF32_SYM_SIZE, ELF64_SYM_SIZE}
+use compiler.backend.linker.coff.coff_object.{coff_parse_object}
 use compiler.backend.simpleos_native_symbols.{simpleos_rt_symbol_is_optional_backend, simpleos_undefined_rt_symbols, simpleos_undefined_simple_module_symbols, simpleos_defined_symbols_any_binding}
 use compiler.backend.simpleos_native_trivial_body.{simpleos_trivial_body_rt_symbols}
 fn simpleos_entry_key(output: text) -> text:
@@ -311,10 +312,36 @@ pub fn simpleos_elf_weak_empty_names_v1(obj_path: text) -> [text]?:
         return Some(names)
     None
 
+fn _coff_scan_symtab_names_v1(obj_path: text) -> (bool, [text]):
+    val bytes_res = file_read_bytes_result(obj_path)
+    val data = match bytes_res:
+        case Ok(v): v
+        case Err(_): return (false, [])
+    if data.len() < 20:
+        return (false, [])
+    if data[0] == 0x7F and data[1] == 0x45 and data[2] == 0x4C and data[3] == 0x46:
+        return (false, [])
+    val parsed = coff_parse_object(data)
+    match parsed:
+        case Err(_): (false, [])
+        case Ok(obj):
+            var seen: {text: bool} = {}
+            var names: [text] = []
+            for sym in obj.symbols:
+                if sym.is_external() and sym.is_defined():
+                    val name = sym.name
+                    if name != "" and not seen.has(name):
+                        seen[name] = true
+                        names.push(name)
+            (true, names)
+
 fn _extract_defined_strong_names_v1(obj: text) -> [text]:
-    val (ok, names) = _elf_scan_symtab_names_v1(obj, false)
-    if ok:
-        return names
+    val (elf_ok, elf_names) = _elf_scan_symtab_names_v1(obj, false)
+    if elf_ok:
+        return elf_names
+    val (coff_ok, coff_names) = _coff_scan_symtab_names_v1(obj)
+    if coff_ok:
+        return coff_names
     var out: [text] = []
     for symbol in extract_symbols_nm(obj):
         out.push(symbol.name)

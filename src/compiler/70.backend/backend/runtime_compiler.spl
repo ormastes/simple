@@ -10,21 +10,24 @@
 #       case Ok(paths): link_with(paths)
 #       case Err(msg): report_error(msg)
 
-use compiler.backend.io_compat.{backend_shell_tuple}
+use compiler.backend.io_compat.{backend_shell_tuple, backend_tool_on_path}
 use compiler.common.mir_target_context.{mir_target_context_normalize_arch}
 use compiler.backend.runtime_mingw_archive.{runtime_mingw_archive_inputs_v1}
 use compiler.backend.runtime_object_cache_windows.{runtime_windows_cache_toolchain_v1,
     runtime_windows_cached_compile_v1, runtime_windows_cache_publish_batch_v1,
-    runtime_windows_revalidate_cached_deps_v1}
+    runtime_windows_revalidate_cached_deps_v1, runtime_windows_settled_sha256_v1,
+    runtime_windows_bundle_key_v1, runtime_windows_bundle_warm_lookup_v1,
+    runtime_windows_bundle_publish_v1}
 use compiler.backend.runtime_xray_context_policy_v1.{runtime_xray_context_validate_v1, runtime_xray_context_cache_suffix_v1, runtime_xray_context_flags_v1}
 use common.types.{Enabled}
 use compiler.backend.runtime_tagged_callback_owner_v1.{runtime_tagged_callback_owner_v1}
 use compiler.backend.runtime_c_compile_pool_v1.{runtime_c_compile_workers_v1, runtime_c_compile_parallel_batch_v1, runtime_c_cache_publish_object_v1}
 use compiler.backend.runtime_object_cache_posix.{runtime_posix_cache_fingerprint_command_v1}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
-use std.io_runtime.{host_arch, host_os, env_get_nullable, file_copy, file_exists, file_delete, file_read, file_write, file_hash_sha256_or_empty, process_run}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{host_arch, host_os, env_get_nullable, file_copy, file_exists, file_delete, file_read, file_write, file_hash_sha256_or_empty, process_run, file_size_raw, time_now_unix_micros, dir_create_all}
 use std.nogc_sync_mut.io_runtime.{rename_path}
-use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_modified_time, file_is_regular_no_follow, file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
 use std.nogc_sync_mut.io.disk_bound.{disk_bound_enforce, disk_bound_cap_bytes, disk_bound_mark_dir_used, disk_bound_keep_newest_dirs}
 use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1, native_tool_strict_resolve_v1}
@@ -467,11 +470,36 @@ pub fn c_driver_version_cached_v1(cc: text) -> text:
         return ""
     if _C_DRIVER_VERSION_CACHE.contains_key(cc):
         return _C_DRIVER_VERSION_CACHE[cc]
+    val norm_cc = cc.replace("\\", "/")
+    val (settled, size, mtime_s, _) = _cc_stat_settled_v1(cc)
+    val use_disk = (settled and not native_tool_strict_requested_v1() and
+        (env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE") ?? "") != "1")
+    val cache_dir = if use_disk: _cc_probe_cache_dir_v1() else: ""
+    val cache_file = if cache_dir != "": "{cache_dir}/banner-{sha256_text(norm_cc)}.v1" else: ""
+    if cache_file != "" and file_is_regular_no_follow(cache_file):
+        val read_res = file_read_regular_no_follow_bounded(cache_file, 16384)
+        if read_res.is_ok():
+            val lines = read_res.unwrap().replace("\r\n", "\n").split("\n")
+            if lines.len() >= 5 and lines[0] == "simple-cc-banner-v1" and lines[1] == norm_cc:
+                val c_size = lines[2].to_int() ?? -1
+                val c_mtime = lines[3].to_int() ?? -1
+                if c_size == size and c_mtime == mtime_s:
+                    var rest: [text] = []
+                    var ri = 4
+                    while ri < lines.len():
+                        rest.push(lines[ri])
+                        ri = ri + 1
+                    val cached_banner = rest.join("\n").trim()
+                    if cached_banner != "":
+                        _C_DRIVER_VERSION_CACHE[cc] = cached_banner
+                        return cached_banner
     val (out, _err, code) = process_run(cc, ["--version"])
     if code != 0 or out.trim() == "":
         return ""
     val banner = out.trim()
     _C_DRIVER_VERSION_CACHE[cc] = banner
+    if cache_file != "" and dir_create_all(cache_dir):
+        val _wrote = file_atomic_write(cache_file, "simple-cc-banner-v1\n{norm_cc}\n{size}\n{mtime_s}\n{banner}\n")
     banner
 
 fn _c_driver_probe_v1(name: text, explicit: bool) -> CDriverProbeV1:
@@ -600,6 +628,42 @@ fn _find_c_compiler_for_target_uncached(target: text) -> text:
 
     _find_c_compiler_unix()
 
+var _CC_VERIFY_INPROC_CACHE_V1: Dict<text, bool> = {}
+var _WINDOWS_CLANG_IS_MSVC_MEMO_V1: Dict<text, bool> = {}
+
+fn _cc_probe_cache_dir_v1() -> text:
+    val override_dir = env_get_nullable("SIMPLE_TOOL_PROBE_CACHE_DIR") ?? ""
+    if override_dir != "":
+        return override_dir.replace("\\", "/")
+    if _is_windows():
+        val local_data = env_get_nullable("LOCALAPPDATA") ?? ""
+        if local_data != "":
+            return local_data.replace("\\", "/") + "/Simple/cache/cc-probe-v1"
+    val xdg = env_get_nullable("XDG_CACHE_HOME") ?? ""
+    if xdg != "":
+        return xdg.replace("\\", "/") + "/simple/cc-probe-v1"
+    val home = env_get_nullable("HOME") ?? ""
+    if home != "":
+        return home.replace("\\", "/") + "/.cache/simple/cc-probe-v1"
+    ""
+
+fn _cc_stat_settled_v1(path: text) -> (bool, i64, i64, i64):
+    val size = file_size_raw(path)
+    val mtime_s = file_modified_time(path)
+    val now_s = time_now_unix_micros() / 1000000
+    val norm = path.replace("\\", "/")
+    val slash = norm.rfind("/")
+    val dir_mtime = if slash > 0: file_modified_time(norm.substring(0, slash)) else: 0
+    val settled = (size > 0 and mtime_s > 0 and now_s > 0 and (now_s - mtime_s) >= 3 and
+        (slash <= 0 or dir_mtime <= 0 or (now_s - dir_mtime) >= 3))
+    (settled, size, mtime_s, dir_mtime)
+
+fn _cc_verify_env_sig_v1() -> text:
+    var parts: [text] = []
+    for k in ["PATH", "INCLUDE", "LIB", "LIBPATH", "SDKROOT", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir", "VCINSTALLDIR", "CC", "SIMPLE_CC", "SIMPLE_LINKER_FLAVOR", "SIMPLE_WINDOWS_ABI", "CPATH", "C_INCLUDE_PATH"]:
+        parts.push("{k}={env_get_nullable(k) ?? ''}")
+    sha256_text(parts.join("\n"))
+
 fn _cc_verify_compiles(cc: text) -> bool:
     """VERIFY a hosted C compiler by compiling a translation unit that requires
     the C library headers, checking exit status AND the produced object file.
@@ -609,6 +673,29 @@ fn _cc_verify_compiles(cc: text) -> bool:
     crashed on every input with no output at all (Git-for-Windows DLLs
     shadowing MSYS2's), and the llc bug this lane started from was the same
     exists-but-never-executed probe shape. Never assume; execute."""
+    val env_sig = _cc_verify_env_sig_v1()
+    val norm_cc = cc.replace("\\", "/")
+    val (settled, size, mtime_s, dir_mtime) = _cc_stat_settled_v1(cc)
+    val probe_cache_allowed = (not native_tool_strict_requested_v1() and
+        (env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE") ?? "") != "1" and
+        (env_get_nullable("SIMPLE_CC_VERIFY_EVERY") ?? "") != "1" and
+        settled)
+    val memo_key = "{norm_cc}|{env_sig}|{size}|{mtime_s}|{dir_mtime}"
+    if probe_cache_allowed and _CC_VERIFY_INPROC_CACHE_V1.contains_key(memo_key):
+        return _CC_VERIFY_INPROC_CACHE_V1[memo_key]
+    val cache_dir = if probe_cache_allowed: _cc_probe_cache_dir_v1() else: ""
+    val cache_file = if cache_dir != "": "{cache_dir}/verify-{sha256_text(norm_cc + '|' + env_sig)}.v1" else: ""
+    if cache_file != "" and file_is_regular_no_follow(cache_file):
+        val read_res = file_read_regular_no_follow_bounded(cache_file, 4096)
+        if read_res.is_ok():
+            val lines = read_res.unwrap().replace("\r\n", "\n").split("\n")
+            if lines.len() >= 6 and lines[0] == "simple-cc-verify-v1" and lines[1] == norm_cc and lines[2] == env_sig:
+                val c_size = lines[3].to_int() ?? -1
+                val c_mtime = lines[4].to_int() ?? -1
+                val c_dir_mtime = lines[5].to_int() ?? -1
+                if c_size == size and c_mtime == mtime_s and c_dir_mtime == dir_mtime:
+                    _CC_VERIFY_INPROC_CACHE_V1[memo_key] = true
+                    return true
     val tmp = _get_temp_dir()
     # getpid(), NOT the bare extern rt_getpid(): `rt_getpid` is not declared
     # `extern fn` anywhere in this file, so under native codegen `{pid}`
@@ -666,6 +753,11 @@ fn _cc_verify_compiles(cc: text) -> bool:
         print "[CC-VERIFY] {cc}: stderr={err}"
     file_delete(src)
     file_delete(obj)
+    if ok and probe_cache_allowed:
+        _CC_VERIFY_INPROC_CACHE_V1[memo_key] = true
+        if cache_file != "" and dir_create_all(cache_dir):
+            val payload = "simple-cc-verify-v1\n{norm_cc}\n{env_sig}\n{size}\n{mtime_s}\n{dir_mtime}\n"
+            val _wrote = file_atomic_write(cache_file, payload)
     ok
 
 # reason: Windows C-driver probe helper exported for unit specs
@@ -771,8 +863,34 @@ fn _windows_home_llvm_mingw_dirs() -> [text]:
     windows_llvm_mingw_home_bin_dirs_v1(_msys_drive_path(home), out.split("\n"))
 
 fn _windows_clang_is_msvc(cc: text) -> bool:
+    val norm_cc = cc.replace("\\", "/")
+    val (settled, size, mtime_s, _) = _cc_stat_settled_v1(cc)
+    val use_cache = (settled and not native_tool_strict_requested_v1() and
+        (env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE") ?? "") != "1")
+    val memo_key = "{norm_cc}|{size}|{mtime_s}"
+    if use_cache and _WINDOWS_CLANG_IS_MSVC_MEMO_V1.contains_key(memo_key):
+        return _WINDOWS_CLANG_IS_MSVC_MEMO_V1[memo_key]
+    val cache_dir = if use_cache: _cc_probe_cache_dir_v1() else: ""
+    val cache_file = if cache_dir != "": "{cache_dir}/triple-{sha256_text(norm_cc)}.v1" else: ""
+    if cache_file != "" and file_is_regular_no_follow(cache_file):
+        val read_res = file_read_regular_no_follow_bounded(cache_file, 2048)
+        if read_res.is_ok():
+            val lines = read_res.unwrap().replace("\r\n", "\n").split("\n")
+            if lines.len() >= 5 and lines[0] == "simple-clang-triple-v1" and lines[1] == norm_cc:
+                val c_size = lines[2].to_int() ?? -1
+                val c_mtime = lines[3].to_int() ?? -1
+                if c_size == size and c_mtime == mtime_s and (lines[4] == "1" or lines[4] == "0"):
+                    val ans = lines[4] == "1"
+                    _WINDOWS_CLANG_IS_MSVC_MEMO_V1[memo_key] = ans
+                    return ans
     val (out, err, code) = _cc_probe_run_retrying(cc, ["-dumpmachine"], false)
-    code == 0 and windows_clang_triple_is_msvc_v1(out)
+    val is_msvc = code == 0 and windows_clang_triple_is_msvc_v1(out)
+    if use_cache and code == 0:
+        _WINDOWS_CLANG_IS_MSVC_MEMO_V1[memo_key] = is_msvc
+        if cache_file != "" and dir_create_all(cache_dir):
+            val flag = if is_msvc: "1" else: "0"
+            val _wrote = file_atomic_write(cache_file, "simple-clang-triple-v1\n{norm_cc}\n{size}\n{mtime_s}\n{flag}\n")
+    is_msvc
 
 # reason: Windows C-driver probe helper exported for unit specs
 @allow(primitive_api)
@@ -864,23 +982,50 @@ fn _find_c_compiler_windows_for_target(target: text) -> text:
     print "[cc-detect] set SIMPLE_CC to override, or SIMPLE_COMPILER_TRACE=1 for per-candidate exit codes"
     ""
 
-fn _first_verified_windows_compiler(candidate: text, gnu_lane: bool) -> text:
-    """Return the first executable reported by `where` that really compiles.
+fn _windows_tools_on_path_v1(candidate: text) -> [text]:
+    """In-process Windows PATH walk preserving PATHEXT and PATH order (zero cmd.exe / where spawns)."""
+    val path_env = env_get_nullable("PATH") ?? ""
+    if path_env == "" or candidate == "":
+        return []
+    val pathext_raw = env_get_nullable("PATHEXT") ?? ".COM;.EXE;.BAT;.CMD"
+    var exts: [text] = [""]
+    val has_ext = candidate.lower().ends_with(".exe") or candidate.lower().ends_with(".cmd") or candidate.lower().ends_with(".bat") or candidate.lower().ends_with(".com")
+    if not has_ext:
+        exts = []
+        for raw_ext in pathext_raw.split(";"):
+            val trimmed = raw_ext.trim()
+            if trimmed != "":
+                exts.push(trimmed.lower())
+        if exts.len() == 0:
+            exts = [".exe", ".cmd", ".bat", ".com"]
+    var out: [text] = []
+    var seen: Dict<text, bool> = {}
+    for raw_dir in path_env.split(";"):
+        val dir = _windows_strip_trailing_slashes_v1(raw_dir.trim())
+        if dir == "":
+            continue
+        for ext in exts:
+            val full = dir + "/" + candidate + ext
+            val norm = full.replace("\\", "/")
+            val key = norm.lower()
+            if seen.contains_key(key):
+                continue
+            if file_exists(norm):
+                seen[key] = true
+                out.push(norm)
+    out
 
-    `where` may report multiple installations. Verifying the bare candidate
-    name only retries the first PATH hit and can never reach a later healthy
-    toolchain when the first executable has a missing DLL.
+fn _first_verified_windows_compiler(candidate: text, gnu_lane: bool) -> text:
+    """Return the first executable found on PATH that really compiles.
+
+    In-process PATH walk avoids spawning `cmd.exe /c where` while preserving
+    every candidate on PATH when an earlier entry is rejected.
     On the GNU lane an MSVC-flavoured clang (`-dumpmachine` ends in -msvc) is
     skipped; if nothing else works, returns "msvc:<path>" so the caller can
     name it instead of producing a broken GNU link."""
-    val (out, err, code) = _cc_probe_run_retrying("where {candidate} 2>nul", [], true)
-    if code != 0:
-        return ""
+    val matches = _windows_tools_on_path_v1(candidate)
     var msvc_hit = ""
-    for path in out.split("\n"):
-        val resolved = path.trim()
-        if resolved == "":
-            continue
+    for resolved in matches:
         if gnu_lane and _windows_clang_is_msvc(resolved):
             if msvc_hit == "":
                 msvc_hit = resolved
@@ -1305,14 +1450,7 @@ fn _find_archive_tool_v1() -> text:
     val path_env = env_get_nullable("PATH") ?? ""
     if _AR_TOOL_CACHE.contains_key(path_env):
         return _AR_TOOL_CACHE[path_env]
-    var tool = ""
-    for candidate in ["llvm-ar", "ar"]:
-        val (out, _err, code) = backend_shell_tuple("command -v {candidate} 2>/dev/null")
-        if code == 0:
-            val resolved = out.trim().split("\n")[0].trim()
-            if resolved != "":
-                tool = resolved
-                break
+    val tool = backend_tool_on_path(["llvm-ar", "ar"])
     if tool != "":
         _AR_TOOL_CACHE[path_env] = tool
     tool
@@ -1515,21 +1653,13 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
                 print "[RT-COMPILE] warm cache hit ({warm_paths.len()} entries) dir={cache_dir}"
             return Ok(warm_paths)
         case None: ()
-    val nested_owners = runtime_bundle_duplicate_owner_sources_v1(rt_dir, sources)
-    if nested_owners.len() > 0:
-        val nested_list = nested_owners.join("; ")
-        return Err("runtime bundle '{runtime_profile}' would define its exports twice ({nested_list}) in {rt_dir}; the runtime source dir carries a stale stage2 process-tree shadow include -- point SIMPLE_PROJECT_ROOT (or cwd) at a checkout whose src/runtime matches this compiler")
-    val objects = runtime_object_paths_v1(sources, object_prefix, ext)
-    var object_count = 0
     var windows_cache_root = ""
     var windows_toolchain = ""
     var windows_compiler_digest = ""
-    var windows_pending_keys: [text] = []
-    var windows_pending_objects: [text] = []
-    var windows_verified_deps: Dict<text, text> = {}
-    var windows_published_any = false
-    var posix_cache_hit_any = false
-    var posix_published_any = false
+    var windows_bundle_key = ""
+    val use_win_mingw_archive = (mingw_archive_application_objects.is_some() and runtime_profile == "core-c-bootstrap" and
+        not use_msvc and not alloc_observer and vector_pin == "" and
+        (env_get_nullable("SIMPLE_RT_ARCHIVE") ?? "") != "0")
     # Both Windows drivers (clang-cl and llvm-mingw clang.exe) use the content
     # cache; the toolchain identity is "" (uncached) for any other compiler.
     if _is_windows() and not native_tool_strict_requested_v1() and (env_get_nullable("SIMPLE_RT_OBJ_CACHE") ?? "") != "0":
@@ -1539,8 +1669,54 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
             if local_data != "": windows_cache_root = local_data + "/Simple/cache/runtime-objects-v1"
         if windows_cache_root != "":
             windows_cache_root = _msys_drive_path(windows_cache_root)
-            windows_compiler_digest = file_hash_sha256_or_empty(cc)
+            windows_compiler_digest = runtime_windows_settled_sha256_v1(windows_cache_root, cc)
             windows_toolchain = runtime_windows_cache_toolchain_v1(windows_cache_root, cc)
+            if windows_toolchain != "" and windows_compiler_digest != "":
+                val norm_rt_dir = (rt_path_absolute(rt_dir) ?? rt_dir).replace("\\", "/")
+                val riscv_vec_opt = env_get_nullable("SIMPLE_RUNTIME_RISCV64_VECTOR") ?? ""
+                val rust_thread_owner = runtime_thread_rust_owner_v1(runtime_owner, include_dynload, core_c_profile, if use_msvc: true else: _is_windows(), target)
+                val bundle_opts: [text] = [
+                    "v1", "profile=" + runtime_profile, "core_c={core_c_profile}",
+                    "use_msvc={use_msvc}", "opt={opt_level}", "dyn={include_dynload}",
+                    "legacy={include_stage4_legacy_compat}", "legacy_owner={legacy_owner}",
+                    "alloc_observer={alloc_observer}", "runtime_owner=" + runtime_owner,
+                    "abi=" + abi_policy, "abi_defs=" + abi_defines.join(","),
+                    "target=" + target, "ext=" + ext, "rt_dir=" + norm_rt_dir,
+                    "host_os=" + host_os(), "host_arch=" + host_arch(),
+                    "vector_pin=" + vector_pin, "xray={xray_thread_context_v1}",
+                    "liburing={use_vendored_liburing}", "riscv_vec=" + riscv_vec_opt,
+                    "rust_thread_owner={rust_thread_owner}",
+                    runtime_vector_provider_pin_cache_sig_v1(vector_pin)
+                ]
+                windows_bundle_key = runtime_windows_bundle_key_v1(windows_cache_root, windows_compiler_digest, windows_toolchain, bundle_opts, sources)
+                if trace:
+                    print "[RT-COMPILE] windows_bundle_key={windows_bundle_key} digest_len={windows_compiler_digest.len()} tc_len={windows_toolchain.len()}"
+                if windows_bundle_key != "":
+                    val warm_win = runtime_windows_bundle_warm_lookup_v1(windows_cache_root, windows_bundle_key, ext, sources)
+                    if trace:
+                        print "[RT-COMPILE] windows_bundle_warm_lookup count={warm_win.len()}/{sources.len()}"
+                    if warm_win.len() == sources.len():
+                        if trace:
+                            print "[RT-COMPILE] Windows bundle warm cache hit ({warm_win.len()} entries)"
+                        if use_win_mingw_archive:
+                            val packed_warm = runtime_mingw_archive_inputs_v1(windows_cache_root, cc, windows_toolchain,
+                                windows_compiler_digest, target, sources, warm_win, object_prefix + "core_c_mingw.a", mingw_archive_application_objects.unwrap())
+                            if packed_warm.is_some():
+                                return Ok(packed_warm.unwrap())
+                        return Ok(warm_win)
+    val nested_owners = runtime_bundle_duplicate_owner_sources_v1(rt_dir, sources)
+    if nested_owners.len() > 0:
+        val nested_list = nested_owners.join("; ")
+        return Err("runtime bundle '{runtime_profile}' would define its exports twice ({nested_list}) in {rt_dir}; the runtime source dir carries a stale stage2 process-tree shadow include -- point SIMPLE_PROJECT_ROOT (or cwd) at a checkout whose src/runtime matches this compiler")
+    val objects = runtime_object_paths_v1(sources, object_prefix, ext)
+    var object_count = 0
+    var windows_pending_keys: [text] = []
+    var windows_pending_objects: [text] = []
+    var windows_bundle_keys: [text] = []
+    var windows_verified_deps: Dict<text, text> = {}
+    var windows_published_any = false
+    var posix_cache_hit_any = false
+    var posix_published_any = false
     if trace:
         print "[RT-COMPILE] object cache dir={cache_dir}"
     val rt_parallel_workers = runtime_c_compile_workers_v1(sources.len())
@@ -1710,6 +1886,7 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
                 comp_err = result.stderr
                 comp_code = result.exit_code
                 windows_pending_key = result.pending_key
+                windows_bundle_keys.push(result.content_key)
                 for dep in result.cached_deps:
                     if not windows_verified_deps.contains_key(dep.path):
                         windows_verified_deps[dep.path] = dep.sha256
@@ -1806,6 +1983,12 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
     if not runtime_windows_revalidate_cached_deps_v1(windows_verified_deps):
         cleanup_runtime_objects(objects)
         return Err("runtime C cache dependency changed during compilation")
+    if windows_toolchain != "" and windows_bundle_key != "" and windows_bundle_keys.len() == sources.len():
+        val _bundle_wrote = runtime_windows_bundle_publish_v1(windows_cache_root, windows_bundle_key, ext, windows_bundle_keys, windows_verified_deps)
+        if trace:
+            print "[RT-COMPILE] windows_bundle_publish={_bundle_wrote}"
+    elif trace and windows_toolchain != "":
+        print "[RT-COMPILE] skip bundle publish key='{windows_bundle_key}' keys={windows_bundle_keys.len()}/{sources.len()} deps={windows_verified_deps.len()}"
     # Bounded store: sweep oldest objects past SIMPLE_RT_OBJ_CACHE_MAX_BYTES
     # (default 2 GiB; 542 MB measured for one toolchain, 2026-10-26).
     if windows_toolchain != "" and windows_published_any:
