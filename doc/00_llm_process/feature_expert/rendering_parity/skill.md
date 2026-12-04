@@ -321,6 +321,15 @@ separators or `..` and equal comparisons are rejected without publishing.
 - Traps: a bare `<audio controls>` page paints nothing at 1x (put a block
   before it); in the interim seed `text.to_int().unwrap_or(..)` returned wrong
   values in a tool ("280" -> 35), parse digits by hand in probes.
+- Chrome's tiled CPU raster is already ported: `draw_ir_box_effects.spl`
+  (`_E2D_TILE_PITCH` 254, `_e2d_path_clip_open` = SkEdgeClipper). Any AAA
+  path that can straddle a tile seam goes through it; the `path-fill`
+  disclosure triangle now uses `engine2d_path_fill_tiled_coverage`, whose
+  clipped parts keep Skia's CONVEX walk (`sfnt_aaa_fill_convex_clipped_coverage`;
+  the non-convex part walk left the upper edge 3-7 levels off). Its points
+  are 1/1024 px, rounded: on the 1/64 grid the 1x tip (0.86 x 675/64 =
+  580.5/64) lost half a step and one pixel went 9 levels off
+  (disclosure_triangle_tile_seam_4x_chrome159_spec, disclosure_chevron_aa_1x).
 
 ## Pixel-compare resolution rule (owner, 2026-11-15)
 

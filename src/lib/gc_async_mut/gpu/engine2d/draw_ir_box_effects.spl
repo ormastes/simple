@@ -10,7 +10,7 @@ use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gpu.engine2d.color.{color_a, color_b, color_g, color_r, rgba}
 use std.gc_async_mut.gpu.engine2d.gradient_tiles.{rounded_rect_coverage256}
 use std.common.math.math.{math_cos, math_sin, MATH_PI}
-use std.common.encoding.sfnt_glyf.{sfnt_aaa_fill_path_part_coverage}
+use std.common.encoding.sfnt_glyf.{sfnt_aaa_fill_path_coverage, sfnt_aaa_fill_path_part_coverage, sfnt_aaa_fill_convex_clipped_coverage}
 
 val _E2D_BOX_MAX_STYLE_VALUE_BYTES: i64 = 65536
 val _E2D_BOX_MAX_SHADOW_LAYERS: i32 = 24
@@ -3408,6 +3408,48 @@ fn engine2d_draw_ir_render_stroked_rrect_border(
         corner = corner + 1
     eng
 
+# Coverage (0..255, w x h, row-major) of one closed CONVEX device-px polygon in
+# grid-local coordinates, the grid's top-left at device px (gx, gy), filled
+# the way Chrome's tiled CPU raster fills it: one AAA fill when a single
+# tile's clip [254 i, 254 i + 256) holds the grid; otherwise, per straddled
+# tile, the path's edges clipped to that tile's clip (SkEdgeClipper) and
+# filled by the convex walk, each pixel taken from the tile that owns it. The
+# mask / RLE choice is the whole path's, as SkScan makes it.
+# reason: device-px path coordinates and a coverage grid; consumed by
+# engine2d/draw_ir_adv.spl (the `path-fill` disclosure triangle).
+# @allow(primitive_api)
+pub fn engine2d_path_fill_tiled_coverage(path: ([i64], [f64], [f64]), gx: i32, gy: i32, w: i32, h: i32) -> [i64]:
+    val tx0 = _e2d_tile_index(gx)
+    val tx1 = _e2d_tile_index(gx + w - 1)
+    val ty0 = _e2d_tile_index(gy)
+    val ty1 = _e2d_tile_index(gy + h - 1)
+    if tx0 == tx1 and ty0 == ty1 and gx >= tx0 * _E2D_TILE_PITCH and gx + w <= tx0 * _E2D_TILE_PITCH + 256 and
+            gy >= ty0 * _E2D_TILE_PITCH and gy + h <= ty0 * _E2D_TILE_PITCH + 256:
+        return sfnt_aaa_fill_path_coverage(path.0, path.1, path.2, w as i64, h as i64)
+    val whole_mask = w <= 32 and ((w + 3) / 4 * 4) * h <= 1024
+    var cov: [i64] = [0; w * h]
+    var ty = ty0
+    # cpu-lane-loop-ok: the raster tile rows one path straddles
+    while ty <= ty1:
+        var tx = tx0
+        # cpu-lane-loop-ok: the raster tile columns one path straddles
+        while tx <= tx1:
+            val cl = tx * _E2D_TILE_PITCH
+            val ct = ty * _E2D_TILE_PITCH
+            val part = _e2d_path_clip_open(path, (cl - gx) as f64, (ct - gy) as f64, (cl + 256 - gx) as f64, (ct + 256 - gy) as f64)
+            if part.0.len() > 0:
+                val tc = sfnt_aaa_fill_convex_clipped_coverage(part.0, part.1, part.2, w as i64, h as i64, whole_mask)
+                var i = 0
+                # cpu-lane-loop-ok: one path's coverage grid
+                while i < w * h:
+                    if _e2d_tile_index(gx + i % w) == tx and _e2d_tile_index(gy + i / w) == ty:
+                        cov[i] = tc[i]
+                    i = i + 1
+            tx = tx + 1
+        ty = ty + 1
+    cov
+
+export engine2d_path_fill_tiled_coverage
 export engine2d_draw_ir_hairline_rrect_border
 export engine2d_draw_ir_render_hairline_rrect_border
 export engine2d_draw_ir_render_shrunk_rrect_background
