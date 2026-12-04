@@ -82,6 +82,26 @@ separators or `..` and equal comparisons are rejected without publishing.
   no-GPU. The other 127 are Simple's: LCD stem pixels one LCD16 step (7
   levels) from Chrome CPU, where Chrome CPU is only 3-5 off GPU. Cause not
   located yet (preblend for non-black text vs raster at that glyph/phase).
+- Native symbols that Chrome draws as Skia paths (the select chevron, the
+  check mark, the media icons) must go through SkStroke + the AAA fill port
+  (`sfnt_aaa_fill_path_coverage`), not an exact-area strip: Skia's ramp is
+  left/right asymmetric. The k>1 select chevron is NativeThemeBase's 2 device
+  px stroke of (0,-2k)->(4k,2k)->(8k,-2k), miter join, butt caps
+  (`_fcc_stroke2_path`); a linked Skia probe reproduces Chrome's block with
+  zero difference (select_chevron_stroke_aaa_4x_chrome159_spec).
+- To tell a raster difference from a geometry one, link a probe against
+  `/home/yoon/skia-n2/skia/out/simple-upstream-ganesh-vulkan/libskia.a`
+  (clang++ -I that tree, -lpthread -ldl) and draw the same path. Chrome 159's
+  AAA source differs from that tree only in clamps and `isKnownToBeConvex`.
+- Chrome CPU raster is TILED: a path crossing a tile seam is drawn twice,
+  each copy clipped to its tile, and SkEdgeClipper's re-derived edge moves the
+  AA ramp by up to 0.07 px. Fitted with the Skia probe on forms-media 4x:
+  upper copy clipped at device y 1526, lower copy at 1524, shown from 1526
+  (0 px over tol 8; consistent with 256 px cc tiles and a 1-texel border,
+  not confirmed in cc source). forms-media 4x: the disclosure triangle's lower
+  edge crosses the seam at device y 1526 and keeps 5 px over tol 8; the same
+  triangle away from a seam matches Skia exactly. Do not tune the triangle to
+  it; mirroring Chrome's tiling is an owner decision.
 - A glyph quad crossing the surface edge must be clipped before the LCD
   composite: an off-surface readback is 0x00000000 and reads as translucent
   (engine_lcd_text_surface_edge_spec). The Vulkan font kernel
