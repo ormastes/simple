@@ -36,7 +36,8 @@ use std.gc_async_mut.gpu.browser_engine.style_block_parse.{
     extract_style_blocks, extract_keyframes, parse_css_rules,
     collect_css_vars, resolve_css_vars_in_rules}
 use std.gc_async_mut.gpu.browser_engine.style_block_resolve.{
-    selector_matches_in_chain, sb_selector_specificity}
+    selector_matches_in_chain, sb_selector_specificity, SbCompiledSelector,
+    sb_compile_selector}
 use std.gc_async_mut.gpu.browser_engine.style_property_id.{
     declaration_from_name_value, apply_declarations, property_id_from_name,
     PROPERTY_ID_UNKNOWN}
@@ -106,7 +107,8 @@ pub fn apply_css_rules_to_tree_linear(root: BeDomNode, rules: [CssRule]) -> BeDo
         id_buckets: {},
         class_buckets: {},
         universal: all_universal,
-        specificities: sb_rule_specificities(rules))
+        specificities: sb_rule_specificities(rules),
+        compiled: sb_compile_rule_selectors(rules))
     apply_rules_to_node_indexed(root, rules, idx, [], [], [], 1, 1, w0_stats)
 
 fn sb_rule_specificities(rules: [CssRule]) -> [i64]:
@@ -117,19 +119,27 @@ fn sb_rule_specificities(rules: [CssRule]) -> [i64]:
         i = i + 1
     out
 
+fn sb_compile_rule_selectors(rules: [CssRule]) -> [SbCompiledSelector]:
+    var out: [SbCompiledSelector] = []
+    var i = 0
+    while i < rules.len():
+        out.push(sb_compile_selector(rules[i].selector))
+        i = i + 1
+    out
+
 # The candidates that match, in cascade order: ascending specificity, then
 # ascending source index. `candidates` arrive in ascending source index, so
 # the insertion below is stable for equal specificity.
-fn sb_matched_rules_in_cascade_order(rules: [CssRule], specificities: [i64], candidates: [i32], chain: [BeDomNode], chain_nth: [i32], chain_count: [i32]) -> [i32]:
+fn sb_matched_rules_in_cascade_order(idx: SelectorRuleIndex, candidates: [i32], chain: [BeDomNode], chain_nth: [i32], chain_count: [i32]) -> [i32]:
     var out: [i32] = []
     var ci = 0
     while ci < candidates.len():
         val c = candidates[ci]
         ci = ci + 1
-        if selector_matches_in_chain(rules[c].selector, chain, chain_nth, chain_count):
+        if selector_matches_in_chain(idx.compiled[c], chain, chain_nth, chain_count):
             var pos = out.len()
             out.push(c)
-            while pos > 0 and specificities[out[pos - 1]] > specificities[c]:
+            while pos > 0 and idx.specificities[out[pos - 1]] > idx.specificities[c]:
                 out[pos] = out[pos - 1]
                 pos = pos - 1
             out[pos] = c
@@ -157,6 +167,8 @@ pub class SelectorRuleIndex:
     universal: [i32]
     # Packed (a,b,c) specificity per rule index, see sb_selector_specificity.
     specificities: [i64]
+    # Each rule's selector, split once (see sb_compile_selector).
+    compiled: [SbCompiledSelector]
 
 pub fn selector_bucket_discriminant(selector: text) -> [text]:
     """Returns [kind, key] where kind is one of "id"/"class"/"tag"/"universal"."""
@@ -184,7 +196,8 @@ pub fn build_selector_rule_index(rules: [CssRule]) -> SelectorRuleIndex:
         id_buckets: {},
         class_buckets: {},
         universal: [],
-        specificities: sb_rule_specificities(rules))
+        specificities: sb_rule_specificities(rules),
+        compiled: sb_compile_rule_selectors(rules))
     var i = 0
     while i < rules.len():
         val kind_key = selector_bucket_discriminant(rules[i].selector)
@@ -295,7 +308,7 @@ fn apply_rules_to_node_indexed(node: BeDomNode, rules: [CssRule], idx: SelectorR
     val node_id = be_dom_get_id(node)
     val node_classes = be_dom_get_classes(node)
     val candidates = selector_index_candidates(idx, tag, node_id, node_classes)
-    val matched = sb_matched_rules_in_cascade_order(rules, idx.specificities, candidates, chain, chain_nth, chain_count)
+    val matched = sb_matched_rules_in_cascade_order(idx, candidates, chain, chain_nth, chain_count)
 
     # W0 wiring (T1): route every matched declaration whose property has a
     # known PropertyId through the real apply_declarations, alongside (not

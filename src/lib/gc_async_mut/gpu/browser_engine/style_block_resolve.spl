@@ -72,12 +72,19 @@ pub fn simple_selector_matches(selector: text, node: BeDomNode, nth: i32, siblin
     # looks inside `(...)` or `[...]`, so a `.` or `#` in a functional
     # pseudo-class argument stays part of that pseudo-class. `*` adds no
     # condition beyond being an element.
-    val tokens = sb_compound_tokens(sel)
-    if tokens.len() > 1:
-        for tok in tokens:
-            if not simple_selector_matches(tok, node, nth, sibling_count):
-                return false
-        return true
+    sb_compound_tokens_match(sb_compound_tokens(sel), node, nth, sibling_count)
+
+fn sb_compound_tokens_match(tokens: [text], node: BeDomNode, nth: i32, sibling_count: i32) -> bool:
+    if tokens.len() == 0:
+        return false
+    for tok in tokens:
+        if not sb_simple_token_matches(tok, node, nth, sibling_count):
+            return false
+    true
+
+# One simple selector: `*`, a type, `#id`, `.class`, `[attr]`, or one
+# pseudo-class (functional pseudo-classes take a selector-list argument).
+fn sb_simple_token_matches(sel: text, node: BeDomNode, nth: i32, sibling_count: i32) -> bool:
     if sel == "*":
         return node.is_element()
     if sel == ":root":
@@ -420,35 +427,52 @@ fn sb_simple_selector_specificity(tok: text) -> i64:
 # then each combinator walks to the parent (`>`), any ancestor (` `), the
 # previous element sibling (`+`) or any previous element sibling (`~`),
 # backtracking over the alternatives.
-pub fn selector_matches_in_chain(selector: text, chain: [BeDomNode], chain_nth: [i32], chain_count: [i32]) -> bool:
+pub class SbCompiledSelector:
+    # Complex-selector parts: compounds alternating with combinators.
+    parts: [text]
+    # tokens[k]: the top-level simple selectors of parts[k] ([] for a
+    # combinator), split once here instead of on every match.
+    tokens: [[text]]
+
+# Splits a selector once so the per-node cascade does not re-scan it. A
+# combinator with no compound on one side (`div >`, `+ p`) makes the
+# selector invalid (Chrome drops the rule): it compiles to no parts.
+pub fn sb_compile_selector(selector: text) -> SbCompiledSelector:
     val trimmed = selector.trim()
-    # A combinator with no compound on one side (`div >`, `+ p`) makes the
-    # selector invalid; Chrome drops the rule.
-    if trimmed.len() == 0 or sb_is_combinator(trimmed.slice(0, 1)) or sb_is_combinator(trimmed.slice(trimmed.byte_len() - 1, trimmed.byte_len())):
-        return false
-    val parts = sb_complex_parts(trimmed)
-    if parts.len() == 0 or chain.len() == 0:
+    var parts: [text] = []
+    var tokens: [[text]] = []
+    if trimmed.len() > 0 and not sb_is_combinator(trimmed.slice(0, 1)) and not sb_is_combinator(trimmed.slice(trimmed.byte_len() - 1, trimmed.byte_len())):
+        parts = sb_complex_parts(trimmed)
+        for part in parts:
+            if sb_is_combinator(part):
+                tokens.push([])
+            else:
+                tokens.push(sb_compound_tokens(part))
+    SbCompiledSelector(parts: parts, tokens: tokens)
+
+pub fn selector_matches_in_chain(selector: SbCompiledSelector, chain: [BeDomNode], chain_nth: [i32], chain_count: [i32]) -> bool:
+    if selector.parts.len() == 0 or chain.len() == 0:
         return false
     val d = chain.len() - 1
-    sb_parts_match_at(parts, parts.len() - 1, chain, chain_nth, chain_count, d, chain[d], chain_nth[d], chain_count[d])
+    sb_parts_match_at(selector, selector.parts.len() - 1, chain, chain_nth, chain_count, d, chain[d], chain_nth[d], chain_count[d])
 
-fn sb_parts_match_at(parts: [text], k: i64, chain: [BeDomNode], chain_nth: [i32], chain_count: [i32], d: i64, node: BeDomNode, nth: i32, sibling_count: i32) -> bool:
-    if not simple_selector_matches(parts[k], node, nth, sibling_count):
+fn sb_parts_match_at(cs: SbCompiledSelector, k: i64, chain: [BeDomNode], chain_nth: [i32], chain_count: [i32], d: i64, node: BeDomNode, nth: i32, sibling_count: i32) -> bool:
+    if not sb_compound_tokens_match(cs.tokens[k], node, nth, sibling_count):
         return false
     if k == 0:
         return true
-    val comb = parts[k - 1]
+    val comb = cs.parts[k - 1]
     val prev = k - 2
     if prev < 0:
         return false
     if comb == ">":
         if d == 0:
             return false
-        return sb_parts_match_at(parts, prev, chain, chain_nth, chain_count, d - 1, chain[d - 1], chain_nth[d - 1], chain_count[d - 1])
+        return sb_parts_match_at(cs, prev, chain, chain_nth, chain_count, d - 1, chain[d - 1], chain_nth[d - 1], chain_count[d - 1])
     if comb == " ":
         var e = d - 1
         while e >= 0:
-            if sb_parts_match_at(parts, prev, chain, chain_nth, chain_count, e, chain[e], chain_nth[e], chain_count[e]):
+            if sb_parts_match_at(cs, prev, chain, chain_nth, chain_count, e, chain[e], chain_nth[e], chain_count[e]):
                 return true
             e = e - 1
         return false
@@ -459,12 +483,12 @@ fn sb_parts_match_at(parts: [text], k: i64, chain: [BeDomNode], chain_nth: [i32]
     if comb == "+":
         if nth - 2 >= siblings.len():
             return false
-        return sb_parts_match_at(parts, prev, chain, chain_nth, chain_count, d, siblings[nth - 2], nth - 1, sibling_count)
+        return sb_parts_match_at(cs, prev, chain, chain_nth, chain_count, d, siblings[nth - 2], nth - 1, sibling_count)
     if comb == "~":
         var j = nth - 1
         while j >= 1:
             if j - 1 < siblings.len():
-                if sb_parts_match_at(parts, prev, chain, chain_nth, chain_count, d, siblings[j - 1], j, sibling_count):
+                if sb_parts_match_at(cs, prev, chain, chain_nth, chain_count, d, siblings[j - 1], j, sibling_count):
                     return true
             j = j - 1
         return false
