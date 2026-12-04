@@ -1276,14 +1276,20 @@ impl ExecCore {
         let mut first_parses = first.parsed;
         let mut deferred_lazy_names = HashSet::new();
         match scanned {
-            Some(Some(names)) => deferred_lazy_names = names,
+            Some(Ok(names)) => deferred_lazy_names = names,
             // An effect no name shows. If the reload fails (a deferred module
             // that does not parse), keep the deferred AST, as an unused
             // `use lazy` must not fail the run; the guard below still reloads
-            // (and reports the error) if a kept item names an import.
-            Some(None) => match reload_eagerly(std::mem::take(&mut first_parses)) {
+            // (and reports the error) if a kept item names a name the scan
+            // read or an import binds.
+            Some(Err(names)) => match reload_eagerly(std::mem::take(&mut first_parses)) {
                 Ok(eager) => ast = eager,
-                Err(_) => deferred_lazy_names = first.binding_names,
+                Err(err) => {
+                    if trace {
+                        eprintln!("[rust-jit] use lazy eager reload failed, deferral kept: {err}");
+                    }
+                    deferred_lazy_names = names;
+                }
             },
             None if defers => ast = reload_eagerly(std::mem::take(&mut first_parses))?,
             None => {}

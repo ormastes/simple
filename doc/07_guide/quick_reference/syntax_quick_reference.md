@@ -303,9 +303,11 @@ use lazy app.tools.heavy.*          # glob
     on a builtin type: a primitive such as `text`, `Option`, `Result`, an
     array or a tuple), a decorated method or a non-method member; a decorated
     default method in a trait its module declares; a `literal fn`; an inline
-    `mod x:` body; a global initializer that calls a function; a column-0
+    `mod x:` body; a global initializer (`val`, `let`, ... or a bare
+    `NAME = value`, its continuation lines included) that calls a function; a column-0
     line the scan does not recognise (a bodiless `mod a.b` only declares `b`;
-    a top-level statement, a decorator and an attribute such as `@init` or
+    any other top-level statement (a call, `print`, a compound assignment),
+    a decorator and an attribute such as `@init` or
     `@export` are skipped, since none of them runs at load on the JIT lane); a
     deprecated `std.ffi` import; an unreadable file; or `use` lines that do
     not parse. If that eager load fails (a deferred module that does not
@@ -314,7 +316,8 @@ use lazy app.tools.heavy.*          # glob
     scanned).
 
   A nested module's lazy target is still read for signature types. On the
-  JIT lane no module's top-level statements run, deferred or not.
+  JIT lane a module's top-level statements other than bare `NAME = value`
+  globals do not run, deferred or not.
 - Native and compile lanes need the whole closure up front and still load
   `use lazy` eagerly.
 - Seed limits: the load is triggered by a failed name lookup, so a local or

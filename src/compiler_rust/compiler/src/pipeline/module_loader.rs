@@ -123,7 +123,7 @@ fn resolve_parts_from_root(root: &Path, parts: &[String], use_stmt: &UseStmt) ->
 // `use` — thousands of `openat(..., O_DIRECTORY)` (many ENOENT) for a single load.
 // Negatives are cached too (empty vec), so a missing variant dir is probed once.
 thread_local! {
-    static PIPELINE_DIR_LISTING_CACHE: RefCell<HashMap<PathBuf, Vec<(String, PathBuf)>>> =
+    static PIPELINE_DIR_LISTING_CACHE: RefCell<HashMap<PathBuf, Rc<Vec<(String, PathBuf)>>>> =
         RefCell::new(HashMap::new());
 }
 
@@ -131,7 +131,7 @@ thread_local! {
 /// `interpreter_module::path_resolution::cached_read_dir`. Returns an empty vec
 /// for missing/unreadable dirs (and caches that), matching the previous
 /// `fs::read_dir(dir).ok()` behaviour where any error meant "no entries".
-fn cached_read_dir(dir: &Path) -> Vec<(String, PathBuf)> {
+fn cached_read_dir(dir: &Path) -> Rc<Vec<(String, PathBuf)>> {
     if let Some(entries) = PIPELINE_DIR_LISTING_CACHE.with(|cache| cache.borrow().get(dir).cloned()) {
         return entries;
     }
@@ -143,9 +143,10 @@ fn cached_read_dir(dir: &Path) -> Vec<(String, PathBuf)> {
             entries.push((name, entry.path()));
         }
     }
+    let entries = Rc::new(entries);
 
     PIPELINE_DIR_LISTING_CACHE.with(|cache| {
-        cache.borrow_mut().insert(dir.to_path_buf(), entries.clone());
+        cache.borrow_mut().insert(dir.to_path_buf(), Rc::clone(&entries));
     });
     entries
 }
@@ -202,7 +203,7 @@ fn resolve_numbered_parts_from_root(root: &Path, parts: &[String], use_stmt: &Us
             if let Some(alias_file) = layered_alias_child_file(&current, part) {
                 return Some(alias_file);
             }
-            for (name, path) in cached_read_dir(&current) {
+            for (name, path) in cached_read_dir(&current).iter() {
                 if !p_is_dir(&path) {
                     continue;
                 }
@@ -241,7 +242,7 @@ fn resolve_numbered_parts_from_root(root: &Path, parts: &[String], use_stmt: &Us
         }
 
         let mut matched = None;
-        for (name, path) in cached_read_dir(&current) {
+        for (name, path) in cached_read_dir(&current).iter() {
             if !p_is_dir(&path) {
                 continue;
             }
@@ -251,7 +252,7 @@ fn resolve_numbered_parts_from_root(root: &Path, parts: &[String], use_stmt: &Us
             let prefix = &name[..dot];
             let suffix = &name[dot + 1..];
             if suffix == part && !prefix.is_empty() && prefix.len() <= 3 && prefix.chars().all(|c| c.is_ascii_digit()) {
-                matched = Some(path);
+                matched = Some(path.clone());
                 break;
             }
             let nested = path.join(part);
@@ -479,7 +480,27 @@ fn resolve_parts_with_search_roots(base: &Path, parts: &[String], use_stmt: &Use
     None
 }
 
+/// [`resolve_from_stdlib_root_uncached`], memoised per `(root, parts,
+/// target)` while a [`ResolveUseCacheScope`] is open. The resolve-use memo
+/// is keyed on the importing directory, but every importer's ancestor climb
+/// probes the same stdlib roots for a `std.*` path; this answers each root
+/// once. Same soundness argument as `RESOLVE_USE_CACHE`: nothing writes the
+/// filesystem the probes read while the scope is open.
 fn resolve_from_stdlib_root(root: &Path, parts: &[String], use_stmt: &UseStmt) -> Option<PathBuf> {
+    let key: ResolveUseKey = (root.to_path_buf(), parts.to_vec(), format!("{:?}", use_stmt.target));
+    if let Some(hit) = STDLIB_ROOT_CACHE.with(|cache| cache.borrow().as_ref().and_then(|map| map.get(&key).cloned())) {
+        return hit;
+    }
+    let resolved = resolve_from_stdlib_root_uncached(root, parts, use_stmt);
+    STDLIB_ROOT_CACHE.with(|cache| {
+        if let Some(map) = cache.borrow_mut().as_mut() {
+            map.insert(key, resolved.clone());
+        }
+    });
+    resolved
+}
+
+fn resolve_from_stdlib_root_uncached(root: &Path, parts: &[String], use_stmt: &UseStmt) -> Option<PathBuf> {
     for stdlib_subpath in &[
         "src/lib",
         "src/std",
@@ -2240,15 +2261,23 @@ fn lazy_binding_names(use_stmt: &UseStmt) -> Option<Vec<&str>> {
 }
 
 /// The top-level names of the part of the deferred `use lazy` trees that
-/// `closure` (the modules the load flattened) lacks, or `None` when some
-/// module there must be loaded although nothing names it (see
-/// [`scan_lazy_tree_file`]). Text only: a deferred module is never parsed.
-fn scan_deferred_lazy_trees(imports: &[(UseStmt, PathBuf)], closure: &HashSet<PathBuf>) -> Option<HashSet<String>> {
+/// `closure` (the modules the load flattened) lacks: `Ok`, or `Err` with the
+/// names of the files it could read when some module there must be loaded
+/// although nothing names it (see [`scan_lazy_tree_file`]). Text only: a
+/// deferred module is never parsed.
+fn scan_deferred_lazy_trees(
+    imports: &[(UseStmt, PathBuf)],
+    closure: &HashSet<PathBuf>,
+) -> Result<HashSet<String>, HashSet<String>> {
     // Files in one directory share most imports: resolve each once.
     let _resolve_scope = ResolveUseCacheScope::enter();
+    let mut complete = true;
     let mut work = Vec::new();
     for (use_stmt, dir) in imports {
-        work.extend(lazy_use_target_files(use_stmt, dir)?);
+        match lazy_use_target_files(use_stmt, dir) {
+            Some(files) => work.extend(files),
+            None => complete = false,
+        }
     }
     let mut names = HashSet::new();
     let mut seen_spelled: HashSet<PathBuf> = HashSet::new();
@@ -2261,11 +2290,20 @@ fn scan_deferred_lazy_trees(imports: &[(UseStmt, PathBuf)], closure: &HashSet<Pa
         if closure.contains(&path) || !seen.insert(path.clone()) {
             continue;
         }
-        let (file_names, imports) = scan_lazy_tree_file(&path)?;
+        // An unscannable file forces the reload; the walk goes on so that,
+        // if the reload fails, the names of the rest still guard the prune.
+        let Some((file_names, imports)) = scan_lazy_tree_file(&path) else {
+            complete = false;
+            continue;
+        };
         names.extend(file_names);
         work.extend(imports);
     }
-    Some(names)
+    if complete {
+        Ok(names)
+    } else {
+        Err(names)
+    }
 }
 
 /// The runtime SFFI function names (`runtime_sffi::spec_for`, as a set): a
@@ -2293,8 +2331,9 @@ struct ScannedBlock {
 /// of a type it does not declare (with the default methods of a trait the
 /// module declares), and the files its `use` / `export` / `common use` lines
 /// resolve to (package siblings included, as the eager load takes them). A
-/// top-level statement, decorator or root attribute is skipped: on the JIT
-/// lane none of them runs at load. `None` (load eagerly) when the module has
+/// top-level statement other than a bare `NAME = value` global, a decorator
+/// or a root attribute is skipped: on the JIT lane none of them runs at load.
+/// `None` (load eagerly) when the module has
 /// an item with an effect no name shows -- a function body named like a
 /// runtime function (codegen-emitted calls bind to it), a foreign impl of a
 /// trait it does not declare or with
@@ -2485,9 +2524,19 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
             // `export a, b` / `export a from m` is a (re-)export, no declaration.
             "use" | "common" => in_use = push_use_line(trimmed, &mut use_src, &mut use_depth),
             _ if saw_export => in_use = push_use_line(trimmed, &mut use_src, &mut use_depth),
-            // A top-level statement: the JIT lane never runs one.
+            // A bare `NAME = value` binds a module global whose initializer
+            // runs at load, as a `val` one does (measured on the JIT lane).
+            _ if after_kw.trim_start().strip_prefix('=').is_some_and(|rhs| !rhs.starts_with('=')) => {
+                names.push(kw.to_string());
+                if calls_something(after_kw) {
+                    return None;
+                }
+                in_global_init = true;
+            }
+            // Any other top-level statement (a call, `print`, `if`, a
+            // compound assignment, ...): the JIT lane never runs one.
             "print" | "if" | "elif" | "else" | "for" | "while" | "match" | "loop" | "return" | "assert" | "pass" => {}
-            // (An assignment's target joins the names, in case it binds one.)
+            // (A statement's leading name joins the names, in case it binds one.)
             _ if after_kw.trim_start().starts_with(['(', '.', '[', '='])
                 || ["+=", "-=", "*=", "/="].iter().any(|op| after_kw.trim_start().starts_with(op)) =>
             {
@@ -2652,14 +2701,16 @@ impl DeferredLazyLoad {
 
     /// Every name the unloaded imports would have brought in: the binding
     /// names and each top-level name of the part of their trees the closure
-    /// lacks (read as text). `None` when that part holds an item with an
-    /// effect no name shows (a foreign `impl` the guard cannot follow, a
-    /// root function, ...), or one the scan cannot read: the caller must
-    /// reload eagerly.
-    pub fn deferred_names(&self) -> Option<HashSet<String>> {
-        let mut names = scan_deferred_lazy_trees(&self.deferred, &self.closure)?;
-        names.extend(self.binding_names.iter().cloned());
-        Some(names)
+    /// lacks (read as text). `Err` (with the names it could read) when that
+    /// part holds an item with an effect no name shows (a foreign `impl` the
+    /// guard cannot follow, a root function, ...), or one the scan cannot
+    /// read: the caller must reload eagerly.
+    pub fn deferred_names(&self) -> Result<HashSet<String>, HashSet<String>> {
+        let with_bindings = |mut names: HashSet<String>| {
+            names.extend(self.binding_names.iter().cloned());
+            names
+        };
+        scan_deferred_lazy_trees(&self.deferred, &self.closure).map(with_bindings).map_err(with_bindings)
     }
 }
 
@@ -4099,6 +4150,8 @@ type ResolveUseKey = (PathBuf, Vec<String>, String);
 thread_local! {
     static RESOLVE_USE_CACHE: RefCell<Option<HashMap<ResolveUseKey, Option<(PathBuf, bool)>>>> = const { RefCell::new(None) };
     static RESOLVE_USE_CACHE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// See [`resolve_from_stdlib_root`]; lives exactly as long as `RESOLVE_USE_CACHE`.
+    static STDLIB_ROOT_CACHE: RefCell<Option<HashMap<ResolveUseKey, Option<PathBuf>>>> = const { RefCell::new(None) };
 }
 
 struct ResolveUseCacheScope;
@@ -4108,6 +4161,7 @@ impl ResolveUseCacheScope {
         RESOLVE_USE_CACHE_DEPTH.with(|depth| {
             if depth.get() == 0 {
                 RESOLVE_USE_CACHE.with(|cache| *cache.borrow_mut() = Some(HashMap::new()));
+                STDLIB_ROOT_CACHE.with(|cache| *cache.borrow_mut() = Some(HashMap::new()));
             }
             depth.set(depth.get() + 1);
         });
@@ -4121,6 +4175,7 @@ impl Drop for ResolveUseCacheScope {
             depth.set(depth.get() - 1);
             if depth.get() == 0 {
                 RESOLVE_USE_CACHE.with(|cache| *cache.borrow_mut() = None);
+                STDLIB_ROOT_CACHE.with(|cache| *cache.borrow_mut() = None);
             }
         });
     }
@@ -4523,7 +4578,7 @@ mod tests {
         let plain = temp.path().join("plain.spl");
         fs::write(&plain, "fn main() -> i64:\n    0\n").unwrap();
         let again = load_module_with_imports_deferring_unnamed_lazy(&plain, &mut HashSet::new()).unwrap();
-        assert!(again.deferred_names().is_some_and(|names| names.is_empty()), "each load starts from an empty log");
+        assert!(again.deferred_names().is_ok_and(|names| names.is_empty()), "each load starts from an empty log");
     }
 
     /// The JIT `use lazy` tree scan: each form with an effect no name shows,
@@ -4560,7 +4615,8 @@ mod tests {
                 "trait Sized2:\n    fn base(self) -> i64\n    fn twice(self) -> i64:\n        self.base() * 2\nimpl Sized2 for Pt:\n    fn base(self) -> i64:\n        self.x\n",
                 vec!["Sized2", "base", "base", "twice"],
             ),
-            ("top-level statements (never run on the JIT)", "print \"loaded\"\nsetup()\n", vec!["setup"]),
+            ("top-level statements (never run on the JIT)", "print \"loaded\"\nsetup()\nG += 1\n", vec!["setup", "G"]),
+            ("bare global with a plain value", "G = 5\nH = [\n    1,\n]\n", vec!["G", "H"]),
             ("effect decorator and plain attribute", "@unsafe\n@inline\nfn f() -> i64:\n    1\n", vec!["f"]),
             ("decorated class", "@my_hook\nclass K:\n    x: i64\n", vec!["K"]),
             (
@@ -4588,6 +4644,8 @@ mod tests {
             ("a line that is not Simple", "this is not ( valid simple\n"),
             ("calling initializer", "val REG = register_all()\n"),
             ("calling initializer continuation", "val REG = [\n    register_all(),\n]\n"),
+            ("bare global calling initializer", "G = side()\n"),
+            ("bare global calling initializer continuation", "G = [\n    side(),\n]\n"),
             ("literal fn", "literal fn _km(s: text) -> i64:\n    0\n"),
             ("unparsable use", "use a.{a_fn,\n"),
             ("deprecated std.ffi", "use std.ffi.libc.{puts}\n"),
@@ -4619,7 +4677,7 @@ mod tests {
 
         let eager = load_module_with_imports(&entry, &mut HashSet::new()).expect("eager load");
         let first = load_module_with_imports_deferring_unnamed_lazy(&entry, &mut HashSet::new()).expect("deferring load");
-        let deferred = first.deferred_names().as_ref().map(HashSet::len);
+        let deferred = first.deferred_names().as_ref().ok().map(HashSet::len);
         assert_eq!(deferred, Some(3), "`hv` and its source `heavy_value` + `heavy`; mid names heavy_value, so its tree is in the closure");
         let reloaded =
             load_module_with_imports_reusing_parses(&entry, &mut HashSet::new(), first.parsed).expect("reload");
@@ -4631,7 +4689,7 @@ mod tests {
         fs::write(&named, "use mid.{mid_on}\n\nfn main() -> i64:\n    mid_on()\n").unwrap();
         let eager = load_module_with_imports(&named, &mut HashSet::new()).expect("eager load");
         let split = load_module_with_imports_deferring_unnamed_lazy(&named, &mut HashSet::new()).expect("split load");
-        assert!(split.deferred_names().is_some_and(|names| names.is_empty()));
+        assert!(split.deferred_names().is_ok_and(|names| names.is_empty()));
         assert_eq!(format!("{:?}", split.module), format!("{eager:?}"));
     }
 

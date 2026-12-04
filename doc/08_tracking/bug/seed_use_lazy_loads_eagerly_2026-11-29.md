@@ -276,10 +276,14 @@ Test: `cfg_use_discovery_tests::nameless_use_lazy_adds_no_closure_edge_but_named
      -- e.g. `impl Hash for text` in `src/lib/nogc_sync_mut/src/hash.spl`), a
      decorated method or non-method member (in a trait: a decorated
      method), an inline `mod x:` body, a `literal fn`, a global initializer
-     that calls a function, a column-0 line the scan does not recognise, an
-     unreadable file, `use` lines that do not parse, or a `std.ffi` path. A
-     top-level statement is skipped: the JIT lane never runs one, deferred or
-     not (an eagerly imported module's top-level `print` does not run). If
+     (`val` / `let` / ... or a bare `NAME = value`, continuation lines
+     included) that calls a function, a column-0 line the scan does not
+     recognise, an unreadable file, `use` lines that do not parse, or a
+     `std.ffi` path. Any other top-level statement (a call, `print`, a
+     compound assignment) is skipped: measured on an eagerly imported,
+     never-named module, `side()` and `G += side()` do not run on the JIT
+     lane, but `G = side()` (and `G = [` / `side(),` / `]`) does, like a
+     `val` (Fable round 3: the bare form was first classed as a statement). If
      the scan-forced reload fails (a deferred module that does not parse),
      the deferred closure is kept, so an unused broken `use lazy` does not
      fail the run (Fable re-review: `this is not ( valid simple` demoted the

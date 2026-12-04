@@ -271,3 +271,33 @@ fn jit_unused_lazy_module_with_unreadable_top_level_stays_deferred() {
     let eager = write(dir.path(), "eager.spl", "use brk.{broken}\n\nfn main() -> i64:\n    3\n");
     assert!(run_jit(&eager).is_err(), "eager import of the broken module fails the JIT load");
 }
+
+/// Stdout of `simple run <entry>` on the JIT lane.
+fn jit_stdout(entry: &Path) -> String {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_simple"))
+        .env("SIMPLE_EXECUTION_MODE", "jit")
+        .arg("run")
+        .arg(entry)
+        .output()
+        .expect("run simple");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A bare column-0 `NAME = value` global runs its initializer at load, as a
+/// `val` does: one that calls a function (directly or on a continuation
+/// line) makes the unused lazy module load, as the eager closure does.
+#[test]
+fn jit_lazy_module_bare_global_calling_initializer_is_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let side = "fn side() -> i64:\n    print \"RAN\"\n    1\n\n";
+    write(dir.path(), "g_one.spl", &format!("{side}G = side()\n\npub fn um() -> i64:\n    0\n"));
+    write(dir.path(), "g_cont.spl", &format!("{side}G = [\n    side(),\n]\n\npub fn um() -> i64:\n    0\n"));
+    for module in ["g_one", "g_cont"] {
+        let main = "\n\nfn main() -> i64:\n    print \"main\"\n    0\n";
+        let eager = write(dir.path(), &format!("{module}_eager.spl"), &format!("use {module}.{{um}}{main}"));
+        let lazy = write(dir.path(), &format!("{module}_lazy.spl"), &format!("use lazy {module}.{{um}}{main}"));
+        let want = jit_stdout(&eager);
+        assert!(want.contains("RAN"), "{module}: the eager closure runs the initializer: {want:?}");
+        assert_eq!(jit_stdout(&lazy), want, "{module}: the lazy module is loaded like the eager one");
+    }
+}

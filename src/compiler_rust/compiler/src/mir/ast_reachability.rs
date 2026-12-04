@@ -58,6 +58,9 @@ fn imported_owner(f: &FunctionDef, entry: &str, owners: &mut HashMap<String, boo
         .or_insert_with(|| crate::interpreter::normalize_path_key(Path::new(raw)).to_string_lossy() != entry)
 }
 
+// The JIT `use lazy` tree scan (`scan_lazy_tree_file` in
+// pipeline/module_loader.rs) mirrors these roots as text: a new root (an
+// `@init` that runs at load, say) must be added there too.
 fn is_root(f: &FunctionDef) -> bool {
     f.name == "main"
         || f.name.starts_with("__module_init")
