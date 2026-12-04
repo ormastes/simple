@@ -580,7 +580,6 @@ measurement executed in this zero-build lane).
   `x` copy: the entry copy is fixed in the seed (see "Entry copy dead after a
   copying binding" below); the `x` copy and the caller's literal (a bound
   parameter is not a lend) are not freed: open.
-  is not lent: open.
 
 ## Lane N: nested inner free (2026-12-03) -- NOT implemented, design + tests only
 
