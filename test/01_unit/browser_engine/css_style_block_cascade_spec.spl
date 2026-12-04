@@ -39,7 +39,9 @@ use std.spec.*
 use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
 use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
 use std.gc_async_mut.gpu.browser_engine.style_block.{
-    process_style_blocks, selector_bucket_discriminant}
+    process_style_blocks, selector_bucket_discriminant,
+    apply_css_rules_to_tree_with_w0_stats, apply_css_rules_to_tree_linear}
+use std.gc_async_mut.gpu.browser_engine.style_block_parse.{parse_css_rules}
 use std.gc_async_mut.gpu.browser_engine.style_block_resolve.{sb_selector_specificity}
 use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_get_id, be_dom_get_children}
 
@@ -57,6 +59,14 @@ fn bg_in(css: text, body: text, id: text) -> text:
     if val node = find_by_id(root, id):
         return node.style.background_color
     "<missing>"
+
+fn bg_of(root: BeDomNode, id: text) -> text:
+    if val node = find_by_id(root, id):
+        return node.style.background_color
+    "<missing>"
+
+fn rule_text(selector: text, bg: text) -> text:
+    selector + "\{background-color:" + bg + "}\n"
 
 describe "style-block cascade: specificity, then source order":
     it "AC-1: a type selector beats a later bare * (0,0,1 over 0,0,0)":
@@ -147,3 +157,16 @@ describe "style-block rule index: bucket key from top-level simple selectors":
         expect(bg_in("#cb:not(.b)\{background-color:ib}\n", body, "cb")).to_equal("ib")
         expect(bg_in("div:not(:is(.b, #zz))\{background-color:nest}\n", body, "cb")).to_equal("nest")
         expect(bg_in("div:not(:is(.b, #zz))\{background-color:nest}\n", body, "cc")).to_equal("base")
+
+    it "AC-18: the indexed path and the linear reference path cascade identically":
+        val css = rule_text("*", "base") + rule_text("*:not(.x)", "nx") + rule_text("div:not(.x)", "dn") + rule_text(".u *", "u") + rule_text("h1 + p", "adj") + rule_text("section", "sec")
+        val page = "<!doctype html><html><head></head><body><div id='nx'>n</div><div id='hx' class='x'>h</div><div class='u'><section id='su'>s</section></div><h1>t</h1><p id='pa'>p</p></body></html>"
+        val rules = parse_css_rules(css)
+        var stats: Dict<text, i64> = {}
+        val indexed = apply_css_rules_to_tree_with_w0_stats(html_tree_builder_build(page), rules, stats)
+        val linear = apply_css_rules_to_tree_linear(html_tree_builder_build(page), rules)
+        for id in ["nx", "hx", "su", "pa"]:
+            expect(bg_of(indexed, id)).to_equal(bg_of(linear, id))
+        expect(bg_of(indexed, "nx")).to_equal("dn")
+        expect(bg_of(indexed, "su")).to_equal("u")
+        expect(bg_of(indexed, "pa")).to_equal("nx")
