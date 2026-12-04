@@ -152,7 +152,9 @@ pub fn ide_native_upgrade_backend(state: IdeNativeState, lane: text) -> IdeNativ
     first frame is presented). Fail-closed: unless the frame really rendered
     on `lane` with no CPU fallback, the window goes back to a software engine
     and stays there. Like `ide_native_rerender`, `state.last_frame` is not
-    released; a host adopts the result with `ide_native_host_adopt`."""
+    released; a host adopts the result with `ide_native_host_adopt`. The one
+    exception to "`ide_native_*` never releases": the refused frame is a
+    temporary nothing else holds, and it is released here."""
     if lane == state.backend:
         return state
     var attempt = state
@@ -399,8 +401,10 @@ pub fn run_ide_native_gui(session: EditSession, profile: text, backend: text, ac
         _ide_release_frame_engine(state)
         _ = renderer.close()
         return 1
-    if lane != state.backend:
+    val upgraded_unpinned = lane != state.backend
+    if upgraded_unpinned:
         state = ide_native_host_adopt(state, ide_native_upgrade_backend(state, lane))
+        _ = _ide_present(renderer, state.last_frame)
 
     if capture_png != "":
         _ = save_argb_png(capture_png, state.last_frame.pixels, state.last_frame.width, state.last_frame.height)
@@ -417,6 +421,11 @@ pub fn run_ide_native_gui(session: EditSession, profile: text, backend: text, ac
         print "[ide] UI access ready on http://{addr}/api/test/ready"
 
     while state.running and renderer.is_open():
+        # A device that later falls back to CPU (the engine owner already
+        # released it) keeps an upgraded window on software from then on,
+        # instead of restarting the device on every input.
+        if upgraded_unpinned and state.backend != "software" and state.last_frame.cpu_fallback_used:
+            state.backend = "software"
         var dirty = false
         var ev = renderer.poll_event()
         while ev.kind != GUI_EVT_NONE:
