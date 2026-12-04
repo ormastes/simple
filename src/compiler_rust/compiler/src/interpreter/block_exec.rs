@@ -1,5 +1,6 @@
 // Block execution logic with tail injection support
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::collections::HashMap;
 use simple_parser::ast::{Block, ClassDef, Expr, FunctionDef, Node, Type};
@@ -48,8 +49,8 @@ use super::interpreter_helpers::handle_method_call_with_self_update;
 /// declares a handful of names, so the scan is shorter than hashing one.
 /// `restore_block_scope_shadows` takes `AsRef<str>` so both this borrowed form
 /// and the owned form built by the pattern-`while` binding path still fit it.
-pub(crate) fn capture_node_scope_shadows<'a>(nodes: &'a [Node], env: &mut Env) -> Vec<(&'a str, Option<Value>)> {
-    let mut shadows: Vec<(&'a str, Option<Value>)> = Vec::new();
+pub(crate) fn capture_node_scope_shadows<'a>(nodes: &'a [Node], env: &mut Env) -> Vec<(Cow<'a, str>, Option<Value>)> {
+    let mut shadows: Vec<(Cow<'a, str>, Option<Value>)> = Vec::new();
     for stmt in nodes {
         match stmt {
             // The overwhelmingly common declaration is a single identifier
@@ -74,6 +75,7 @@ pub(crate) fn capture_node_scope_shadows<'a>(nodes: &'a [Node], env: &mut Env) -
             },
             Node::Const(const_stmt) => capture_one_scope_shadow(&const_stmt.name, &mut shadows, env),
             Node::Static(static_stmt) => capture_one_scope_shadow(&static_stmt.name, &mut shadows, env),
+            Node::Enum(enum_def) => capture_block_enum_shadows(enum_def, &mut shadows, env),
             _ => {}
         }
     }
@@ -83,8 +85,8 @@ pub(crate) fn capture_node_scope_shadows<'a>(nodes: &'a [Node], env: &mut Env) -
 /// Capture one declared name. Only the FIRST declaration of a name in a block
 /// matters: it reflects the value visible from the enclosing scope before this
 /// block started executing, which is what the original `seen` set enforced.
-fn capture_one_scope_shadow<'a>(name: &'a str, shadows: &mut Vec<(&'a str, Option<Value>)>, env: &mut Env) {
-    if shadows.iter().any(|(seen, _)| *seen == name) {
+fn capture_one_scope_shadow<'a>(name: &'a str, shadows: &mut Vec<(Cow<'a, str>, Option<Value>)>, env: &mut Env) {
+    if shadows.iter().any(|(seen, _)| seen == name) {
         return;
     }
     crate::perf_counters::bump(&crate::perf_counters::BLOCK_SHADOW_NAMES, 1);
@@ -114,11 +116,32 @@ fn capture_one_scope_shadow<'a>(name: &'a str, shadows: &mut Vec<(&'a str, Optio
             }
         }
     }
-    shadows.push((name, prior_value));
+    shadows.push((Cow::Borrowed(name), prior_value));
     env.enter_block_local(name.to_owned());
 }
 
-fn capture_block_scope_shadows<'a>(block: &'a Block, env: &mut Env) -> Vec<(&'a str, Option<Value>)> {
+/// The `Enum__m` statics a block-local enum binds (`bind_block_enum_statics`)
+/// end with the block: an enclosing block enum's same-named static comes
+/// back, and a static nothing enclosing bound is removed. A name bound by
+/// something else (a module function) is left alone.
+fn capture_block_enum_shadows<'a>(
+    enum_def: &simple_parser::ast::EnumDef,
+    shadows: &mut Vec<(Cow<'a, str>, Option<Value>)>,
+    env: &mut Env,
+) {
+    let statics = enum_def.methods.iter().filter(|method| method.is_static || !method.params.iter().any(|p| p.name == "self"));
+    for method in statics {
+        let name = format!("{}__{}", enum_def.name, method.name);
+        let prior_value = env.get(&name).cloned();
+        if (prior_value.is_some() && !env.is_local(&name)) || shadows.iter().any(|(seen, _)| *seen == name) {
+            continue;
+        }
+        env.enter_block_local(name.clone());
+        shadows.push((Cow::Owned(name), prior_value));
+    }
+}
+
+fn capture_block_scope_shadows<'a>(block: &'a Block, env: &mut Env) -> Vec<(Cow<'a, str>, Option<Value>)> {
     capture_node_scope_shadows(&block.statements, env)
 }
 

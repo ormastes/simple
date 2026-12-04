@@ -484,6 +484,13 @@ pub(crate) fn block_enum_group_key(enum_name: &str) -> String {
     format!("\u{1}enum_statics:{enum_name}")
 }
 
+/// Local-only marker of a block enum's captured scope: a frame cloned from it
+/// may resolve the scope's static group (`block_enum_static`).
+const BLOCK_ENUM_SCOPE_MARK: &str = "\u{1}enum_scope";
+
+/// Frame entry naming the captured scope of the block static now running.
+const BLOCK_ENUM_ANCHOR: &str = "\u{1}enum_anchor";
+
 /// Bind the statics of an enum declared in a function body or block as
 /// `Enum__m` LEXICAL locals of that scope. They never enter the module-wide
 /// function table: under the bare name they clobbered a module-level enum's
@@ -491,11 +498,12 @@ pub(crate) fn block_enum_group_key(enum_name: &str) -> String {
 /// Calls reach them first (`evaluate_identifier_user_call` Priority 3.9, and
 /// the `Enum.m(..)` dispatch on an `EnumType` receiver).
 ///
-/// The whole static group is carried with the scope under
-/// [`block_enum_group_key`]. A snapshot cannot hold itself, so a static's
-/// captured scope holds its siblings without their own scope; the call
-/// (`bind_block_enum_group`) rebinds the group against the callee's captured
-/// scope, so every hop of a sibling chain, and recursion, sees the group.
+/// The statics close over ONE scope, captured once per declaration, that
+/// carries the group under [`block_enum_group_key`]. A scope cannot hold
+/// statics closing over itself, so a call into a static only records that
+/// scope in its frame ([`enter_block_enum_static`], O(1)); a sibling, or the
+/// static itself, is then resolved from the group on demand
+/// ([`block_enum_static`]).
 pub(crate) fn bind_block_enum_statics(e: &simple_parser::ast::EnumDef, env: &mut Env) {
     let statics: Vec<Value> = e
         .methods
@@ -503,47 +511,80 @@ pub(crate) fn bind_block_enum_statics(e: &simple_parser::ast::EnumDef, env: &mut
         .filter(|method| method.is_static || !method.params.iter().any(|p| p.name == "self"))
         .map(|method| Value::Function {
             name: format!("{}__{}", e.name, method.name),
-            def: Arc::new(method.clone()),
-            captured_env: Arc::new(Env::new()),
+            def: Arc::new(FunctionDef { is_static: true, ..method.clone() }),
+            captured_env: Env::shared_empty(),
         })
         .collect();
     if statics.is_empty() {
         return;
     }
-    // Marked local before the capture: a call gates the group rebind on the
-    // callee's name being local to its captured scope.
+    let mut scope = crate::interpreter::interpreter_module::capture_env_with_origin(env);
+    scope.mark_local(BLOCK_ENUM_SCOPE_MARK);
+    scope.mark_local(BLOCK_ENUM_ANCHOR);
+    let key = block_enum_group_key(&e.name);
+    scope.mark_local(key.clone());
+    scope.insert(key, Value::Tuple(statics.clone()));
+    // An earlier same-named block enum's statics stay visible to the
+    // declaring scope until now; this group answers for them in its scope.
     for member in &statics {
         if let Value::Function { name, .. } = member {
-            env.mark_local(name.clone());
+            if scope.is_local(name) {
+                scope.remove(name);
+            }
         }
     }
-    let key = block_enum_group_key(&e.name);
-    env.mark_local(key.clone());
-    env.insert(key, Value::Tuple(statics));
-    let scope = Arc::new(crate::interpreter::interpreter_module::capture_env_with_origin(env));
-    bind_block_enum_group(&e.name, &scope, env);
+    let scope = Arc::new(scope);
+    for member in statics {
+        if let Value::Function { name, def, .. } = member {
+            env.mark_local(name.clone());
+            env.insert(name.clone(), Value::Function { name, def, captured_env: Arc::clone(&scope) });
+        }
+    }
 }
 
-/// Bind every static of the block-local enum `enum_name` that `scope` carries
-/// into `frame` as a lexical local closing over `scope`. No-op when `scope`
-/// declares no such enum.
-pub(crate) fn bind_block_enum_group(enum_name: &str, scope: &Arc<Env>, frame: &mut Env) {
-    let Some(Value::Tuple(group)) = scope.get(&block_enum_group_key(enum_name)) else {
-        return;
-    };
-    for member in group {
-        if let Value::Function { name, def, .. } = member {
-            frame.mark_local(name.clone());
-            frame.insert(
-                name.clone(),
-                Value::Function {
-                    name: name.clone(),
-                    def: Arc::clone(def),
-                    captured_env: Arc::clone(scope),
-                },
-            );
-        }
+/// When the callee (`def`, closing over `scope`) is a block-enum static,
+/// record `scope` in its `frame` (one entry per call) and answer true.
+pub(crate) fn enter_block_enum_static(def: &Arc<FunctionDef>, scope: &Arc<Env>, frame: &mut Env) -> bool {
+    if !def.is_static || !scope.is_local(BLOCK_ENUM_SCOPE_MARK) {
+        return false;
     }
+    let anchor = Value::Function { name: String::new(), def: Arc::clone(def), captured_env: Arc::clone(scope) };
+    frame.insert_str(BLOCK_ENUM_ANCHOR, anchor);
+    true
+}
+
+/// The static `method` of the block-local enum `enum_name` as seen from
+/// `env`: a lexical binding of the declaring scope, or a member of the group
+/// of the static whose frame `env` is, closing over that group's scope.
+pub(crate) fn block_enum_static(env: &Env, enum_name: &str, method: &str) -> Option<Value> {
+    if !env.is_local(BLOCK_ENUM_SCOPE_MARK) {
+        return None;
+    }
+    let Some(Value::Tuple(group)) = env.get(&block_enum_group_key(enum_name)) else {
+        return None;
+    };
+    let Some(Value::Function { captured_env: scope, .. }) = env.get(BLOCK_ENUM_ANCHOR) else {
+        return None;
+    };
+    group.iter().find_map(|member| match member {
+        Value::Function { name, def, .. } if def.name == method => Some(Value::Function {
+            name: name.clone(),
+            def: Arc::clone(def),
+            captured_env: Arc::clone(scope),
+        }),
+        _ => None,
+    })
+}
+
+/// [`block_enum_static`] for a mangled `Enum__m` name that `env` does not bind
+/// lexically. Every `__` is tried as the separator, so an enum or static whose
+/// own name contains `__` resolves.
+pub(crate) fn block_enum_static_named(env: &Env, name: &str) -> Option<Value> {
+    if !env.is_local(BLOCK_ENUM_SCOPE_MARK) || (env.is_local(name) && env.get(name).is_some()) {
+        return None;
+    }
+    name.match_indices("__")
+        .find_map(|(at, _)| block_enum_static(env, &name[..at], &name[at + 2..]))
 }
 
 pub(crate) fn exec_node(
@@ -4676,5 +4717,52 @@ mod pure_place_expr_tests {
             index(ident("a"), Box::new(Expr::String("k".to_string()))),
             "f"
         )));
+    }
+}
+
+/// A call into a block-enum static costs O(1) in the enum's static count:
+/// the captured scope holds the group as one entry, and entering a static
+/// adds one frame entry from which every sibling resolves.
+#[cfg(test)]
+mod block_enum_static_cost_tests {
+    use super::*;
+
+    fn enum_with_statics(count: usize) -> simple_parser::ast::EnumDef {
+        let statics: String = (0..count).map(|i| format!("    static fn s{i}() -> i64:\n        {i}\n")).collect();
+        let source = format!("enum Opt:\n    A\n    B\n{statics}");
+        let module = simple_parser::Parser::new(&source).parse().expect("parse");
+        module
+            .items
+            .into_iter()
+            .find_map(|node| match node {
+                Node::Enum(e) => Some(e),
+                _ => None,
+            })
+            .expect("enum")
+    }
+
+    /// (scope entries, entries one call adds to the callee frame)
+    fn call_cost(count: usize) -> (usize, usize) {
+        let mut env = Env::new();
+        bind_block_enum_statics(&enum_with_statics(count), &mut env);
+        let Some(Value::Function { def, captured_env, .. }) = env.get("Opt__s0").cloned() else {
+            panic!("Opt__s0 not bound");
+        };
+        let mut frame = Env::clone(&captured_env);
+        let before = frame.len();
+        assert!(enter_block_enum_static(&def, &captured_env, &mut frame));
+        for i in 0..count {
+            let member = block_enum_static(&frame, "Opt", &format!("s{i}"));
+            assert!(matches!(member, Some(Value::Function { captured_env: ref scope, .. }) if Arc::ptr_eq(scope, &captured_env)));
+        }
+        (captured_env.len(), frame.len() - before)
+    }
+
+    #[test]
+    fn entering_a_static_is_independent_of_the_group_size() {
+        let (small_scope, small_added) = call_cost(2);
+        let (large_scope, large_added) = call_cost(18);
+        assert_eq!((small_added, large_added), (1, 1));
+        assert_eq!(small_scope, large_scope);
     }
 }

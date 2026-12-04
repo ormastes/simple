@@ -391,6 +391,10 @@ pub(super) fn eval_literal_expr(
                 }
                 return Ok(Some(val.clone()));
             }
+            // A sibling of the block-local enum static whose frame this is.
+            if let Some(member) = crate::interpreter::block_enum_static_named(env, name) {
+                return Ok(Some(member));
+            }
             // Then check functions for top-level function definitions
             // Return as Value::Function for first-class function usage
             if let Some(func) = crate::interpreter::interpreter_call::caller_bound_function(name, functions) {

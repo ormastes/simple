@@ -1138,10 +1138,19 @@ pub(super) fn eval_call_expr(
                         // (`resolve_class_in_scope` answers `None` for exactly
                         // that), so `Name.Variant` is that enum's variant. Only the
                         // enum the caller sees answers: a bare-name registry hit
-                        // could be any module's enum, and a miss is E1014.
-                        let scoped = crate::interpreter::owner_module_enum(class_name);
-                        if let Some(variant) = scoped.and_then(|def| enum_variant_value(&def, class_name, field)) {
-                            return Ok(Some(variant));
+                        // could be any module's enum. A name it does not declare is
+                        // an unknown variant of that enum; no such enum is E1014.
+                        if let Some(scoped) = crate::interpreter::owner_module_enum(class_name) {
+                            if let Some(variant) = enum_variant_value(&scoped, class_name, field) {
+                                return Ok(Some(variant));
+                            }
+                            let ctx = ErrorContext::new()
+                                .with_code(codes::METHOD_NOT_FOUND)
+                                .with_help("check that this variant or method is defined on this enum");
+                            return Err(CompileError::semantic_with_context(
+                                format!("unknown variant or method '{}' on enum {}", field, class_name),
+                                ctx,
+                            ));
                         }
                         // E1014 - Unknown Class
                         let available_classes: Vec<&str> = classes.keys().map(|s| s.as_str()).collect();

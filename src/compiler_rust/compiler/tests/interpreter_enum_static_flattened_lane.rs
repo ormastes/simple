@@ -335,6 +335,23 @@ fn main() -> i64:
 }
 
 #[test]
+fn unknown_variant_of_imported_enum_beside_class_names_the_enum() {
+    let main = "use pkg.k.{kval}
+use pkg.b.{Opt}
+
+fn main() -> i64:
+    if kval() != 9:
+        return 9
+    val v = Opt.Bogus
+    0
+";
+    for lane in [Lane::Flattened, Lane::RuntimeImport] {
+        let error = run(lane, main).expect_err("Opt.Bogus must not evaluate");
+        assert!(error.contains("Bogus") && error.contains("enum Opt"), "{error}");
+    }
+}
+
+#[test]
 fn entry_enum_with_impl_dispatches_method_and_static() {
     let main = "use pkg.k.{kval}
 

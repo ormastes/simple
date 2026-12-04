@@ -224,7 +224,18 @@ fn local_opt_chain(pad: usize) -> String {
     body.lines().map(|line| format!("{indent}{line}")).collect::<Vec<_>>().join("\n")
 }
 
-fn function_local_chain(module: &str) -> String {
+/// `main` checks, after a local `Opt` ran, that the module `Opt` still answers.
+const MODULE_OPT_CHAIN_UNTOUCHED: &str = "    if Opt.c() != 9000:
+        return 5
+    if Opt__c() != 9000:
+        return 6
+    if Opt.cnt(3) != 5000:
+        return 7
+    if Opt.a() != 7000:
+        return 8
+";
+
+fn function_local_chain(module: &str, top_checks: &str) -> String {
     format!(
         "{module}
 fn local() -> i64:
@@ -240,7 +251,10 @@ fn local() -> i64:
     0
 
 fn main() -> i64:
-    local()
+    val r = local()
+    if r != 0:
+        return r
+{top_checks}    0
 ",
         local_opt_chain(4)
     )
@@ -262,12 +276,12 @@ main = captured
 
 #[test]
 fn function_local_recursion_calls_sibling_at_every_level() {
-    assert_eq!(eval(&function_local_chain("")), 0);
+    assert_eq!(eval(&function_local_chain("", "")), 0);
 }
 
 #[test]
 fn function_local_recursion_and_chain_beside_module_namesake() {
-    assert_eq!(eval(&function_local_chain(MODULE_OPT_CHAIN)), 0);
+    assert_eq!(eval(&function_local_chain(MODULE_OPT_CHAIN, MODULE_OPT_CHAIN_UNTOUCHED)), 0);
 }
 
 #[test]
@@ -296,4 +310,211 @@ fn main() -> i64:
     Opt__make()
 ";
     assert_eq!(eval(source), 7);
+}
+
+/// A module `Opt` whose statics answer with large numbers.
+const MODULE_OPT_BIG: &str = "enum Opt:
+    Yes
+    No
+    static fn c() -> i64:
+        9000
+    static fn make() -> i64:
+        7000
+    static fn even(n: i64) -> i64:
+        8000
+    static fn odd(n: i64) -> i64:
+        8500
+";
+
+#[test]
+fn closure_and_escaped_static_keep_their_scope() {
+    let source = format!(
+        "{MODULE_OPT_BIG}
+fn mk():
+    enum Opt:
+        Yes
+        No
+        static fn c() -> i64:
+            1
+        static fn make() -> i64:
+            Opt.c() + 10
+    val f = \\: Opt.make() + Opt__c() * 100
+    f
+
+fn mk2():
+    enum Opt:
+        Yes
+        No
+        static fn c() -> i64:
+            2
+        static fn make() -> i64:
+            Opt.c() + 20
+    Opt__make
+
+fn main() -> i64:
+    val f = mk()
+    val g = mk2()
+    if f() != 111:
+        return 1
+    if g() != 22:
+        return 2
+    if Opt.make() != 7000 or Opt__c() != 9000:
+        return 3
+    if f() != 111:
+        return 4
+    0
+"
+    );
+    assert_eq!(eval(&source), 0);
+}
+
+#[test]
+fn escaped_recursive_static_runs_in_another_scope_with_its_own_enum() {
+    let source = "fn apply(f) -> i64:
+    f()
+
+fn mk2():
+    enum Opt:
+        Yes
+        No
+        static fn c() -> i64:
+            2
+        static fn make() -> i64:
+            Opt.c() + 20
+        static fn deep(n: i64) -> i64:
+            if n == 0:
+                return Opt.make()
+            Opt.deep(n - 1) + 1
+    Opt__deep
+
+fn user() -> i64:
+    enum Opt:
+        Yes
+        No
+        static fn c() -> i64:
+            5
+        static fn make() -> i64:
+            Opt.c() + 50
+    val g = mk2()
+    g(3) * 1000 + apply(Opt__make) * 10 + (Opt.c() - 5)
+
+fn main() -> i64:
+    user()
+";
+    assert_eq!(eval(source), 25550);
+}
+
+#[test]
+fn mutually_recursive_statics_across_two_functions_local_enums() {
+    let source = format!(
+        "{MODULE_OPT_BIG}
+fn first(d: i64) -> i64:
+    enum Opt:
+        Yes
+        No
+        static fn c() -> i64:
+            1
+        static fn even(n: i64) -> i64:
+            if n == 0:
+                return Opt.c()
+            Opt.odd(n - 1)
+        static fn odd(n: i64) -> i64:
+            if n == 0:
+                return Opt.c() * 10
+            Opt__even(n - 1)
+    val x = Opt.even(5)
+    if d > 0:
+        return x * 1000 + second() * 100 + Opt.even(4)
+    x
+
+fn second() -> i64:
+    enum Opt:
+        Yes
+        No
+        static fn c() -> i64:
+            2
+        static fn even(n: i64) -> i64:
+            first(0) - 10 + Opt.c()
+    Opt.even(1)
+
+fn main() -> i64:
+    if Opt.even(1) != 8000 or Opt.odd(1) != 8500 or Opt.c() != 9000:
+        return 1
+    first(1)
+"
+    );
+    assert_eq!(eval(&source), 10201);
+}
+
+#[test]
+fn enum_name_containing_double_underscore() {
+    let source = format!(
+        "{MODULE_OPT_BIG}
+fn local() -> i64:
+    enum My__E:
+        A
+        B
+        static fn c() -> i64:
+            1
+        static fn make() -> i64:
+            My__E.c() + 10
+        static fn twice() -> i64:
+            My__E__make() * 2
+    fn Opt__helper() -> i64:
+        3
+    My__E.make() * 100 + My__E.twice() * 10 + Opt__helper()
+
+fn main() -> i64:
+    if Opt.make() != 7000:
+        return 1
+    local()
+"
+    );
+    assert_eq!(eval(&source), 1100 + 220 + 3);
+}
+
+#[test]
+fn inner_block_enum_ends_with_its_block() {
+    let source = format!(
+        "{MODULE_OPT_BIG}
+fn local() -> i64:
+    enum Opt:
+        Yes
+        No
+        static fn c() -> i64:
+            1
+        static fn make() -> i64:
+            Opt.c() + 10
+    var r = Opt.make()
+    if true:
+        enum Opt:
+            A
+            B
+            static fn c() -> i64:
+                2
+            static fn make() -> i64:
+                Opt.c() + 20
+        r = r * 100 + Opt.make()
+    r * 100 + Opt.make()
+
+fn only_inner() -> i64:
+    if true:
+        enum Opt:
+            A
+            B
+            static fn make() -> i64:
+                3
+        if Opt.make() != 3:
+            return 1
+    Opt.make()
+
+fn main() -> i64:
+    if only_inner() != 7000:
+        return 1
+    if Opt.make() != 7000:
+        return 2
+    local()
+"
+    );
+    assert_eq!(eval(&source), 112211);
 }
