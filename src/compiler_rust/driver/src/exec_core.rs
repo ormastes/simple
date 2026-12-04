@@ -1302,17 +1302,15 @@ impl ExecCore {
         // A mainless SCRIPT (module-level statements, no BDD examples) can get
         // the same treatment: without it every such program runs whole on the
         // tree-walk interpreter (fib(28): 3.07 s there vs 0.19 s here).
-        // Opt-in (`SIMPLE_JIT_SCRIPT_ENTRY=1`) until the JIT's error paths
-        // match the interpreter's: today an out-of-bounds index and a division
-        // by zero print a value and exit 0 on the JIT, and `opt!` on None
-        // continues, so default-on would turn a script's loud failure into
-        // silent output.
-        // See doc/08_tracking/bug/jit_array_oob_read_leaks_raw_rt_nil_sentinel_2026-08-07.md
+        // Default-on (owner decision 2026-12-04): `SIMPLE_JIT_SCRIPT_ENTRY=0`
+        // (or `false`/`off`) opts out and runs the script on the interpreter.
+        // The JIT error-path divergences that blocked this are fixed; see
+        // doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
         // and doc/03_plan/compiler/jit/script_entry_jit_admission_2026-12-03.md.
         // A JIT compile error below still falls back to the interpreter,
         // which reloads the module from disk.
         let script_entry = !spec_entry
-            && std::env::var_os("SIMPLE_JIT_SCRIPT_ENTRY").is_some_and(|v| v != "0")
+            && script_entry_enabled(std::env::var_os("SIMPLE_JIT_SCRIPT_ENTRY").as_deref())
             && synthesize_script_main(&mut ast.items);
         if script_entry && trace {
             eprintln!("[jit-script-entry] synthesized main for {}", path.display());
@@ -1596,7 +1594,8 @@ impl ExecCore {
             eprintln!(
                 "[jit-fallback] jit-bail:no-main-fn: {} has no `main`; running on the interpreter \
                  (set SIMPLE_JIT_SPEC_ENTRY=1 to run a spec's module-level examples on the JIT, \
-                 SIMPLE_JIT_SCRIPT_ENTRY=1 to run a script's module-level statements on it)",
+                 this script ran here because SIMPLE_JIT_SCRIPT_ENTRY is 0/false/off, or the \
+                 JIT refused it)",
                 path.display()
             );
             // From here on the program itself runs: a failure is its verdict,
@@ -1830,11 +1829,19 @@ pub(crate) fn synthesize_spec_main(items: &mut Vec<simple_parser::ast::Node>) ->
     wrap_module_statements_into_main(items)
 }
 
+/// `SIMPLE_JIT_SCRIPT_ENTRY`: unset or any value but `0`/`false`/`off` is on.
+fn script_entry_enabled(v: Option<&std::ffi::OsStr>) -> bool {
+    match v.and_then(|v| v.to_str()) {
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"),
+        None => true,
+    }
+}
+
 /// Wrap the module-level executable statements of a `main`-less script into a
 /// synthesized `fn main() -> i64`, so `simple run script.spl` executes on the
 /// JIT instead of bailing with `jit-bail:no-main-fn` to the tree-walk
 /// interpreter (measured 7x-16x slower on loop- and call-heavy scripts).
-/// The caller gates this behind `SIMPLE_JIT_SCRIPT_ENTRY=1`.
+/// The caller gates this behind `script_entry_enabled` (default on).
 ///
 /// Fires only when all of these hold; otherwise the module keeps the
 /// interpreter path unchanged:
@@ -2339,9 +2346,20 @@ fn panic_payload_to_string(payload: &(dyn std::any::Any + Send)) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        interpreter_preference_reason, panic_payload_to_string, should_force_interpreter_for_source,
+        script_entry_enabled, interpreter_preference_reason, panic_payload_to_string, should_force_interpreter_for_source,
         should_prefer_interpreter_for_source, source_uses_cli_args, source_uses_jit_unsafe_graphics_runtime,
     };
+
+    #[test]
+    fn script_entry_is_default_on_and_opt_out() {
+        use std::ffi::OsStr;
+        assert!(script_entry_enabled(None));
+        assert!(script_entry_enabled(Some(OsStr::new("1"))));
+        assert!(script_entry_enabled(Some(OsStr::new(""))));
+        for off in ["0", "false", "off", "OFF", "False"] {
+            assert!(!script_entry_enabled(Some(OsStr::new(off))), "{off}");
+        }
+    }
 
     /// The de-JIT census must NAME the gate that fired, not just return a bool.
     ///

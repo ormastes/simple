@@ -662,6 +662,7 @@ compute_debug_cache_key() {
       break
     fi
   done
+  _cdck_drv=$(host_sha256_file "$script_dir/build-phase3-phase4.shs" 2>/dev/null || printf missing)
   _cdck_tmp="${TMPDIR:-/tmp}/p4-debug-key.$$"
   {
     printf 'schema=simple-phase4-debug-cache-v1\n'
@@ -681,6 +682,7 @@ compute_debug_cache_key() {
     printf 'p4_skip_plugin_builds=%s\n' "${SIMPLE_P4_SKIP_PLUGIN_BUILDS:-0}"
     printf 'p4_dynlib_skip_builtins=%s\n' "${SIMPLE_P4_DYNLIB_SKIP_BUILTINS:-}"
     printf 'stage4_include_plugins=%s\n' "${SIMPLE_STAGE4_INCLUDE_PLUGINS:-0}"
+    printf 'driver_sha256=%s\n' "$_cdck_drv"
   } > "$_cdck_tmp" || return 1
   _cdck_key=$(host_sha256_file "$_cdck_tmp" 2>/dev/null) || { rm -f "$_cdck_tmp"; return 1; }
   rm -f "$_cdck_tmp"
@@ -891,6 +893,9 @@ if [ "$release_only" -eq 0 ]; then
       fi
     fi
   else
+    # Drop the old stamp first: a failed P4a must never leave a stamp that
+    # matches a different (partially rebuilt) simple-debug.
+    rm -f "$p4_debug_stamp"
     build_delegate_args p4a sh "$script_dir/build-phase3-phase4.shs" || exit $?
     run_p4a_gpu_dynload_check || exit $?
     write_debug_cache_stamp || exit 1
@@ -928,6 +933,24 @@ if [ "${SIMPLE_P4_SKIP_ESSENTIALS_CHECK:-0}" != "1" ]; then
     exit 1
   }
 fi
+
+# Provenance next to the release CLI (consumed by phase5 / check-bootstrap-essential-apps.shs).
+write_release_provenance() {
+  _wrp_out="$p4_rel_bin.provenance.env"
+  _wrp_tmp="$_wrp_out.tmp.$$"
+  {
+    printf 'schema=simple-phase4-provenance-v1\n'
+    printf 'binary=%s\n' "$p4_rel_bin"
+    printf 'binary_sha256=%s\n' "$(host_sha256_file "$p4_rel_bin")"
+    printf 'source_head=%s\n' "$(git -C "$source_root" rev-parse HEAD 2>/dev/null || printf unknown)"
+    printf 'source_digest=%s\n' "$debug_source_digest"
+    printf 'producer=%s\n' "$producer_bin"
+    printf 'producer_sha256=%s\n' "$debug_compiler_sha256"
+    printf 'driver_sha256=%s\n' "$(host_sha256_file "$script_dir/build-phase3-phase4.shs" 2>/dev/null || printf missing)"
+    printf 'backend=%s\ntarget=%s\nbuild_mode=%s\nneeded_backends=%s\n' "$backend" "${target_arg:-$p4_target}" "$build_mode" "$resolved_needed_backends"
+  } > "$_wrp_tmp" && mv -f "$_wrp_tmp" "$_wrp_out" || { rm -f "$_wrp_tmp"; return 1; }
+}
+if [ -f "$p4_rel_bin" ]; then write_release_provenance || exit 1; fi
 
 # In-CLI lint gate (src/app/cli/lint_entry.spl)
 if [ "$no_verify" -eq 0 ] && [ "${SIMPLE_P4_SKIP_LINT:-0}" != "1" ] &&

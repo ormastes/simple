@@ -201,6 +201,27 @@ fn describe(user: User) -> text {
 
 Use explicit `return` only for early exit.
 
+Only a function body's FINAL expression is its implicit return. A `match` or `if/else`
+used as a statement (e.g. at the end of an `if` body followed by more code) has its value
+dropped, so it needs an explicit `return`. Lint `DISCARDED-VALUE-001` warns on the
+literal-arm case.
+
+```text
+fn label(ok: bool, k: i64) -> text:
+    if ok:
+        match k:                    # WRONG: value dropped, falls through
+            1: "one"
+            _: "other"
+    "fallback"
+
+fn label(ok: bool, k: i64) -> text:
+    if ok:
+        return match k:             # RIGHT: explicit return
+            1: "one"
+            _: "other"
+    "fallback"
+```
+
 ### Block / closure syntax
 
 ```text
