@@ -19,7 +19,7 @@ use std.gc_async_mut.gpu.engine2d.backend.{RenderBackend, Engine2DExtended, Engi
 use std.gpu.engine2d.color.{color_r, color_g, color_b, color_a, rgba, blend}
 use std.gc_async_mut.gpu.engine2d.css_opacity_group.{css_opacity_group_composite_region, css_opacity_group_alpha8_milli}
 use std.gc_async_mut.gpu.engine2d.backend_emu_adv.{emu_draw_shadow_rect_outside}
-use std.gc_async_mut.gpu.engine2d.helpers.lcd_s32_tables.{engine2d_lcd_s32_tables}
+use std.gc_async_mut.gpu.engine2d.helpers.lcd_s32_tables.{engine2d_lcd_s32_tables, engine2d_gray_preblend, engine2d_gray_preblend_for}
 use std.gpu.engine2d.backend_emu.{
     emu_draw_text_bg,
     emu_draw_ellipse, emu_draw_ellipse_filled,
@@ -473,8 +473,22 @@ fn engine2d_font_quad_clip_to_surface(quad: FontRenderQuad, x: i32, y: i32,
 fn engine2d_font_atlas_subrect_pixels(atlas_pixels: [u32], atlas_width: i32, atlas_height: i32,
                                       atlas_x: i32, atlas_y: i32, width: i32, height: i32,
                                       color: u32) -> [u32]:
-    font_atlas_subrect_pixels(atlas_pixels, atlas_width, atlas_height,
-        atlas_x, atlas_y, width, height, color)
+    # Gray cells through Skia's A8 preblend (engine2d_gray_preblend), as the
+    # glyph-quad memo composites them: the opaque-colour subrect carries the
+    # bare coverage in its alpha.
+    var pixels = font_atlas_subrect_pixels(atlas_pixels, atlas_width, atlas_height,
+        atlas_x, atlas_y, width, height, color | 0xFF000000u32)
+    val pre = engine2d_gray_preblend(color)
+    val rgb = color & 0x00FFFFFFu32
+    val color_alpha = (color >> 24) & 0xFFu32
+    var i: i64 = 0
+    while i < pixels.len():
+        val coverage = (pixels[i] >> 24) & 0xFFu32
+        if coverage != 0u32:
+            val alpha = (pre[coverage.to_i64()].to_u32() * color_alpha + 127u32) / 255u32
+            pixels[i] = if alpha == 0u32: 0u32 else: (alpha << 24) | rgb
+        i = i + 1
+    pixels
 
 # GLYPH-FIX-3 (2026-07-19) ROOT CAUSE WORKAROUND: `FontRenderConfig.default_for_size()`
 # builds `execution_target: "auto"`. `font_render_config_valid()` (font_types.spl)
@@ -562,7 +576,7 @@ var _glyph_quad_memo_lcd: [bool] = []
 # native compare. Empty when a destination pixel is translucent (the LCD
 # composite declines those; the caller falls back to the per-pixel paths).
 fn _engine2d_glyph_quad_patch(composed: [u32], cells: [u32], dst: [u32], w: i64, bg: u32,
-                              color: u32, kind_lcd: bool) -> [u32]:
+                              color: u32, kind_lcd: bool, preblend: bool) -> [u32]:
     val n = composed.len()
     var out: [u32] = [0u32; n]
     out.write_span(composed, 0, 0, n)
@@ -574,6 +588,7 @@ fn _engine2d_glyph_quad_patch(composed: [u32], cells: [u32], dst: [u32], w: i64,
     val src_g = ((color >> 8) & 0xFFu32).to_i64()
     val src_b = (color & 0xFFu32).to_i64()
     val s_rgb: [i64] = if kind_lcd: engine2d_lcd_s32_tables(color) else: []
+    val gray_pre: [i64] = if kind_lcd: [] else: engine2d_gray_preblend_for(color, preblend)
     var solid_ok = false
     if kind_lcd:
         solid_ok = s_rgb[255] == 32 and s_rgb[511] == 32 and s_rgb[767] == 32
@@ -612,7 +627,7 @@ fn _engine2d_glyph_quad_patch(composed: [u32], cells: [u32], dst: [u32], w: i64,
                             val b = db + (((src_b - db) * s_rgb[512 + cb]) >> 5)
                             out[i] = 0xFF000000u32 | (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32()
                     else:
-                        val coverage = (cell >> 24) & 0xFFu32
+                        val coverage = gray_pre[((cell >> 24) & 0xFFu32).to_i64()].to_u32()
                         val alpha = (coverage * color_alpha + 127u32) / 255u32
                         out[i] = if coverage == 0u32 or alpha == 0u32: d else: blend((alpha << 24) | rgb, d)
                 i = i + 1
@@ -620,8 +635,9 @@ fn _engine2d_glyph_quad_patch(composed: [u32], cells: [u32], dst: [u32], w: i64,
     out
 
 # One gray glyph quad composited over an opaque `bg`, pixel for pixel what
-# `font_atlas_subrect_pixels` + `draw_image_blend` paint there: the source is
-# the cell coverage times the color alpha (0 -> the destination stays), then
+# `engine2d_font_atlas_subrect_pixels` + `draw_image_blend` paint there: the
+# source is the cell coverage through Skia's A8 preblend
+# (`engine2d_gray_preblend`) times the color alpha (0 -> the destination stays), then
 # `blend`. The result depends on the coverage byte alone, so it is computed
 # once per distinct coverage. The
 # per-coverage table is kept per (color, bg) across quads: exact-area gray
@@ -630,13 +646,14 @@ fn _engine2d_glyph_quad_patch(composed: [u32], cells: [u32], dst: [u32], w: i64,
 var _glyph_over_tables: Dict<text, [u32]> = {}
 var _glyph_over_table_count: i64 = 0
 
-fn _engine2d_glyph_quad_over(cells: [u32], color: u32, bg: u32) -> [u32]:
+fn _engine2d_glyph_quad_over(cells: [u32], color: u32, bg: u32, preblend: bool) -> [u32]:
     val rgb = color & 0x00FFFFFFu32
     val color_alpha = (color >> 24) & 0xFFu32
-    val table_key = "{color}:{bg}"
+    val table_key = "{color}:{bg}:{preblend}"
     var table: [u32] = [0u32; 256]
     if val Some(hit) = _glyph_over_tables.get(table_key):
         table = hit
+    val pre = engine2d_gray_preblend_for(color, preblend)
     var out: [u32] = [bg; cells.len()]
     var i: i64 = 0
     # cpu-lane-loop-ok: one pass per quad on a memo miss; hits copy spans
@@ -646,7 +663,7 @@ fn _engine2d_glyph_quad_over(cells: [u32], color: u32, bg: u32) -> [u32]:
             val slot = coverage.to_i64()
             var composed = table[slot]
             if composed == 0u32:
-                val alpha = (coverage * color_alpha + 127u32) / 255u32
+                val alpha = (pre[slot].to_u32() * color_alpha + 127u32) / 255u32
                 composed = if alpha == 0u32: bg else: blend((alpha << 24) | rgb, bg)
                 table[slot] = composed
             out[i] = composed
@@ -1605,6 +1622,10 @@ class Engine2D with DrawIrRenderTarget:
     # web lane turns it on. Applies only on CPU-composited backends, whose
     # font composite blends per channel (_draw_font_batch_cpu_suffix).
     lcd_text: bool = false
+    # Gray glyph coverage through Skia's A8 preblend (engine2d_gray_preblend).
+    # Skia drops the preblend for text under a mask filter (SkScalerContext
+    # PreprocessRec: ignorePreBlend), so a blurred text-shadow mask turns it off.
+    gray_preblend: bool = true
     # True between set_mask and clear_mask. A masked blend scales each source
     # alpha, so the glyph-quad memo (which draws pre-composited pixels) is
     # off while a mask is set.
@@ -3614,7 +3635,7 @@ class Engine2D with DrawIrRenderTarget:
         # mix only finds the slot (no product overflows: w, h <= 65536, the
         # rest are below 2^32); the slot's own fields are compared exactly, so
         # two field sets with one mix can never serve each other's pixels.
-        val f_geom = (w * 131072 + h) * 2 + (if lcd: 1 else: 0)
+        val f_geom = ((w * 131072 + h) * 2 + (if lcd: 1 else: 0)) * 2 + (if self.gray_preblend: 1 else: 0)
         val f_color = quad.color as i64
         val f_bg = bg as i64
         val key = (f_geom * 1000003) ^ (ax * 268435399) ^ (ay * 16777213) ^ (f_color * 524287) ^ (f_bg * 134217689)
@@ -3634,7 +3655,7 @@ class Engine2D with DrawIrRenderTarget:
                     quad.width, quad.height, quad.color, uniform)
                 kind_lcd = composed.len() == n
             if composed.len() != n:
-                composed = _engine2d_glyph_quad_over(cells, quad.color, bg)
+                composed = _engine2d_glyph_quad_over(cells, quad.color, bg, self.gray_preblend)
             if _glyph_quad_memo_cells.len() >= _GLYPH_QUAD_MEMO_LIMIT:
                 _glyph_quad_memo_slots = {}
                 _glyph_quad_memo_fields = []
@@ -3656,7 +3677,7 @@ class Engine2D with DrawIrRenderTarget:
                 if not cells_kept:
                     heap_release_sole_u32_array(cells)
             return true
-        val patched = _engine2d_glyph_quad_patch(composed, cells, dst, w, bg, quad.color, kind_lcd)
+        val patched = _engine2d_glyph_quad_patch(composed, cells, dst, w, bg, quad.color, kind_lcd, self.gray_preblend)
         unsafe(capabilities: [ffi]):
             heap_release_sole_u32_array(dst)
             if not cells_kept:
@@ -3736,10 +3757,14 @@ class Engine2D with DrawIrRenderTarget:
             if lcd_drawn:
                 quad_index = quad_index + 1
                 continue
-            val pixels = engine2d_font_atlas_subrect_pixels(
-                batch.atlas_pixels, batch.atlas_width, batch.atlas_height,
-                quad.atlas_x, quad.atlas_y, quad.width, quad.height, quad.color
-            )
+            val pixels = if self.gray_preblend:
+                engine2d_font_atlas_subrect_pixels(
+                    batch.atlas_pixels, batch.atlas_width, batch.atlas_height,
+                    quad.atlas_x, quad.atlas_y, quad.width, quad.height, quad.color)
+            else:
+                font_atlas_subrect_pixels(
+                    batch.atlas_pixels, batch.atlas_width, batch.atlas_height,
+                    quad.atlas_x, quad.atlas_y, quad.width, quad.height, quad.color)
             if _VEC_TEXT_PROBE and _vec_blit_probe_count < 8:
                 _vec_blit_probe_count = _vec_blit_probe_count + 1
                 var pnz = 0
@@ -3758,6 +3783,11 @@ class Engine2D with DrawIrRenderTarget:
                 self.draw_image_blend(dst_x_i64 as i32, dst_y_i64 as i32, quad.width, quad.height, pixels)
             quad_index = quad_index + 1
         quad_index
+
+    me set_gray_preblend(enabled: bool):
+        """Gray glyph coverage through Skia's A8 preblend (default on). Off for
+        a mask-filtered (blurred) text mask, as Skia's ignorePreBlend."""
+        self.gray_preblend = enabled
 
     me set_lcd_text(enabled: bool):
         """Request LCD subpixel text (Chrome's default for text <= 48 device

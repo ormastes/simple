@@ -100,9 +100,28 @@ separators or `..` and equal comparisons are rejected without publishing.
   leg). Remaining forms-media 4x clusters (2025 px): checkbox/radio
   edge AA and checkmark geometry (387 px, `chrome_checkable_spans` 8x8
   supersampled coverage vs Skia analytic AA), the `Exercise controls`
-  white-on-#4f46e5 label (986 px: every glyph edge 10-20 levels heavier than
-  Chrome, same pen; suspect the gray-text gamma/contrast preblend for a light
-  text color), other text.
+  white-on-#4f46e5 label (986 px, same pen; fixed by the A8 preblend below:
+  Simple was LIGHTER than Chrome there, not heavier), other text.
+- Gray (A8) glyphs take Skia's SkMaskGamma preblend, chosen by the text
+  colour's luminance (`engine2d_gray_preblend`, `lcd_s32_tables.spl`; spec
+  gray_glyph_light_text_preblend_k4_chrome159_spec). Skia source
+  (`~/skia-n2/skia/src/core/SkScalerContext.cpp`): MakeRecAndEffects stores
+  CanonicalColor(paint) (3 bits/channel); PreprocessRec makes it gray
+  `(54r + 183g + 19b) >> 8` for kA8; the mask goes through
+  `applyLUTToA8Mask(mask, fPreBlend.fG)`, the same tables (gamma 76/64,
+  contrast 51/255) as LCD. White text is lifted (coverage^(64/76)); table 0
+  (dark) is near identity, but still moved high-coverage dark pixels 4-5
+  levels toward Chrome. A mask filter (blurred text-shadow) ignores the
+  preblend (`Engine2D.set_gray_preblend(false)` in draw_ir_adv). 2026-12-04,
+  seed f43f68c218e, catalog 4x px over tol 8 (base -> head): overview 270 ->
+  263, html 933 -> 230, css-layout 1372 -> 471, css-paint 614 -> 588,
+  forms-media 2025 -> 1025, animation 539 -> 488, evidence 61 -> 57, tab-bar
+  1116 -> 518; 1x identical; Chrome-GPU column (2026-12-03 frames) also
+  dropped on all 8 (e.g. forms-media 1963 -> 913, tab-bar 1048 -> 375). Vulkan / CUDA / Metal gray font kernels and the
+  common `font_atlas_subrect_pixels` used by GPU fallbacks do not apply it yet.
+- Probe trap: a headless window shorter than the browser-UI deficit leaves a
+  ~1 CSS px viewport (`--window-size=400,144` captured one blue row); use a
+  tall window (400x400) and crop.
 - Diagnosis recipe for a 4x page cluster: tile the diff (64 device px),
   crop chrome|simple|diff panels to PNG (`common.image.png_encode`), then
   bisect with a one-line HTML probe per variant (one row per 24 px line) at
