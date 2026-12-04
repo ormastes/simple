@@ -1,0 +1,83 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# MIR lowering: Option methods on a `d.get(k)` int word use its presence bit
+
+`d.get(k)` over `Dict<text, i64>` yields a DECODED payload-or-nil word plus a
+presence bit (`presence_word_locals`, set by `dict_get_preserve_flat_nil`).
+`== nil`, `.?` and `??` already test that bit. `.is_none()`, `.is_some()` and
+`.unwrap()` did not: they called `rt_is_none` / `rt_is_some` on the decoded
+integer, so a stored `3` (== RT_NIL) read as None, and `.unwrap()` decoded the
+already-decoded integer a second time (`4 >> 3 == 0`).
+
+Observed on the P4 hand-linked compiler: `lookup_builtin_tag("print")` (stored
+tag 3) returned Unknown and `run` failed with "function 'print' not found".
+See doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+
+struct OptShape:
+    callees: [text]
+    errors: i64
+
+fn count_of(lst: [text], item: text) -> i64:
+    var n = 0
+    for x in lst:
+        if x == item:
+            n = n + 1
+    n
+
+fn shape_of(src: text, target: text) -> OptShape:
+    val file = "testdata/dict_get_option_method_presence_spec.spl"
+    val parsed = parse_full_frontend(src, file, "dict_get_option_method_presence_spec", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = lowering.lower_module(hir)
+    var callees: [text] = []
+    for function in mir.functions.values():
+        if not (function.name == target or function.name.ends_with("." + target)):
+            continue
+        for block in function.blocks:
+            for instruction in block.instructions:
+                match instruction.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                callees = callees.push(name)
+                            case _: pass
+                    case _: pass
+    OptShape(callees: callees, errors: lowering.errors.len())
+
+val IS_NONE_UNWRAP_SRC = "fn tag_of(name: text) -> i64:\n    var tags: Dict<text, i64> = {}\n    tags[\"print\"] = 3\n    val hit = tags.get(name)\n    if hit.is_none():\n        return -1\n    hit.unwrap()\n"
+
+val IS_SOME_SRC = "fn has_tag(name: text) -> bool:\n    var tags: Dict<text, i64> = {}\n    tags[\"print\"] = 3\n    val hit = tags.get(name)\n    hit.is_some()\n"
+
+describe "Option methods on a dict-get int word":
+    it "tests presence by the bit and unwraps without a second decode":
+        step("lower `val hit = tags.get(name); if hit.is_none(): ...; hit.unwrap()`")
+        val shape = shape_of(IS_NONE_UNWRAP_SRC, "tag_of")
+        # rt_is_none / rt_is_some on the decoded word read a stored 3 as nil.
+        expect(count_of(shape.callees, "rt_is_none")).to_equal(0)
+        expect(count_of(shape.callees, "rt_is_some")).to_equal(0)
+        # The word is already the payload: no rt_unwrap_or_self, and the only
+        # integer decode is the one rt_dict_get's raw word gets.
+        expect(count_of(shape.callees, "rt_unwrap_or_self")).to_equal(0)
+        expect(count_of(shape.callees, "rt_value_as_int_wide")).to_equal(1)
+        expect(shape.errors).to_equal(0)
+
+    it "answers is_some from the presence bit":
+        step("lower `tags.get(name).is_some()` through a val binding")
+        val shape = shape_of(IS_SOME_SRC, "has_tag")
+        expect(count_of(shape.callees, "rt_is_some")).to_equal(0)
+        expect(count_of(shape.callees, "rt_is_none")).to_equal(0)
+        expect(shape.errors).to_equal(0)
