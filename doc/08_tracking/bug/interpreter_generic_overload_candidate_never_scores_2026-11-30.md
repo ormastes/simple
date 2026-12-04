@@ -711,7 +711,7 @@ only its statics are keyed by owner.
 
 #### Block-scoped enum statics
 
-- The gap was real. Probe `C:/dev/lanes/enum-block-probes/p1.spl`: a module
+- The gap was real. Probe: a module
   `enum Opt` with `static fn make() -> 10`, and `f1`/`f2` that each declare a
   local `enum Opt` (`make` -> 1 / 2). The output after calling `f1` and `f2`:
   - `lazyjit` seed: `after top=1 topm=1`. The module `Opt.make()` and
@@ -723,21 +723,27 @@ only its statics are keyed by owner.
   at all, so `Opt.make()` there resolved to the module `Opt`'s static.
 - Fix: `bind_block_enum_statics` (`node_exec.rs`), shared by all three arms,
   binds the statics as `Opt__m` lexical locals (`mark_local` plus `insert`) of
-  the declaring scope. They never enter `functions` and they end with the
-  scope's env. No owner key is needed: a lexical local cannot collide across
-  scopes.
-  - The whole static group travels with the scope (env key
-    `block_enum_group_key`, a `Value::Tuple` of the statics). A call to a
-    block static (`call_value_as_callable`) rebinds the group against the
-    callee's captured scope (`bind_block_enum_group`), so every hop of a
-    sibling chain, and recursion, resolves to the same group. (Superseded
-    first version: a two-pass snapshot; Fable review found siblings unbound
-    from the second hop on, see "Fable review fixes" below.)
-  - `Opt.m(..)` on an `EnumType` receiver dispatches a lexical `Opt__m` first
-    (`interpreter_method/mod.rs`).
-  - `Opt__m(..)` reaches it through the existing Priority 3.9 lexical-local
-    rule. The shared-enum redirect in `evaluate_identifier_user_call` now
-    skips lexical locals.
+  the declaring scope. A statement-level enum never enters `functions`; an
+  enum a macro emits still does (see the second review below). No owner key
+  is needed: a lexical local cannot collide across scopes.
+  - Current design (after the second review): each declaration captures ONE
+    scope that holds the static group as a single entry
+    (`block_enum_group_key`, a `Value::Tuple`). Entering a static records
+    that scope in the callee frame (`enter_block_enum_static`, one entry, the
+    same cost as the letrec self-binding it replaces), and a sibling or the
+    static itself resolves from the group on demand (`block_enum_static`,
+    `block_enum_static_named`). Superseded versions: a two-pass snapshot
+    (siblings unbound from the second hop on), then a whole-group rebind on
+    every call (O(group) per call).
+  - An enum declared in a nested block ends with that block: the block's
+    scope-shadow capture (`interpreter/block_exec.rs`,
+    `capture_block_enum_shadows`) restores an enclosing block enum's statics.
+  - `Opt.m(..)` on an `EnumType` receiver dispatches a lexical `Opt__m` first,
+    then the group (`interpreter_method/mod.rs`).
+  - `Opt__m(..)` reaches a lexical one through the existing Priority 3.9 rule
+    and a group member before the shared-enum redirect
+    (`evaluate_identifier_user_call`); `Opt__m` as a value resolves the same
+    way (`interpreter/expr/literals.rs`).
 - Tests: `tests/interpreter_enum_static_block_scope.rs`, 6 tests.
   - Before the fix, 3 of the first 4 failed:
     - `function_local_enum_statics_do_not_clobber_module_enum` (2).
@@ -853,15 +859,13 @@ changed.
   failed the same way. With a module-level `Opt` that also declares `c`, the
   chain ran the module's `c`.
   - Cause: the two-pass snapshot left siblings unbound from the second hop on.
-  - Fix: the scope now carries the whole static group (see the mechanism
-    above), and every call rebinds it.
-  - Probe `C:/dev/lanes/enum-block-probes/r1.spl` (`chain`, expected
-    3111), comparing lazyjit (base), enumblock (first fix) and enumblock2:
+  - Fix: the scope carries the whole static group (see the mechanism above).
+  - Probe with a module `Opt` (`chain`, expected 3111), comparing lazyjit (base), enumblock (first fix) and enumblock2:
     - lazyjit: `3111 top=1`.
     - enumblock: `18010110 top=9000`.
     - enumblock2: `3111 top=9000`.
     - The base gets the chain right only by clobbering the module `Opt` (`top=1`).
-  - Probe `r0.spl` (no module `Opt`):
+  - The same probe without a module `Opt`:
     - lazyjit: "variable `Opt` not found".
     - enumblock: "function `Opt__c` not found".
     - enumblock2: `3111`.
@@ -884,10 +888,9 @@ changed.
     statements.
   - Test: `macro_emitted_enum_statics_stay_module_visible`.
 - P3, no-class variant fallback. That branch now answers only from
-  `owner_module_enum`. A miss there is E1014, never a bare-name
-  `GLOBAL_ENUMS` hit.
-  - No test reaches the miss. `resolve_class_in_scope` returns `None` for an
-    in-scope class name only when `owner_module_enum` already answered.
+  `owner_module_enum`, never a bare-name `GLOBAL_ENUMS` hit. (The claim made
+  here first, that no test reaches a miss on this path, was wrong; see the
+  second review.)
 - P3, the `Enum.m` dispatch builds `Enum__m` once. `mangled_static_name_from`
   takes the prebuilt name.
 - P3, a stdlib enum's statics after a selective clear.
@@ -903,4 +906,6 @@ changed.
 - Perf, `p7_mir_off.spl` via `measure.ps1`, 3 interleaved runs, CPU ms
   (lazyjit base / enumblock2): 37109 / 36516, 34656 / 34969, 35547 / 34312.
   Means 35771 / 35266. `mir_hash=483848787` on every run, peak RSS ~1364 MB
-  on both. No regression. The host was loaded (wall time varies 37-53 s).
+  on both. No regression on p7, which calls no block-local enum static, so it
+  does not measure the block-static call path; the second review found that
+  path regressed (below). The host was loaded (wall time varies 37-53 s).
