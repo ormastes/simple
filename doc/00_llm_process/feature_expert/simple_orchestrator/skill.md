@@ -74,7 +74,14 @@ and churn (`SIMPLEORCH_CHURN_N`). Traps:
   `create` makes, followed by a failed PREPARED save, used to leak its PREPARED
   state for good: destroy rejects PREPARED, and eviction takes DESTROYED only.
   `_forget_prepared_attempt_v1` now drops it. An explicit `prepare_pod` and an
-  already-durable record keep theirs.
+  already-durable record keep theirs. Since 2026-12-04 every rejection before
+  the native call (blocked lane, command-build error, failed first save) goes
+  through `_refused_before_native_v1` under one predicate
+  (`index < 0 and saved_intent.operation_id == ""`); before that, 256 blocked
+  creates exhausted state capacity for good.
+- `.lock` / `.create.lock` files are never pruned, on purpose: `rt_file_lock`
+  is `open(O_CREAT)+flock` with no inode revalidation in any runtime, so
+  unlinking a held lock lets two processes both hold it.
 - Scripted results seem to be consumed in order and once each, so script a
   repeated inspect twice and put it before the create. This was inferred from
   the spec fixture, not checked in the executor.

@@ -329,10 +329,11 @@ seconds.
 - **Per-attempt files grow without bound.** Each attempt leaves `.lock` and
   `.create.lock`, and nothing prunes them. Retained by design until the lock
   primitive can revalidate its inode; see "Lock files" below.
-- **A durable PREPARED record whose native workload went missing stays
-  resident.** `previous-native-workload-missing` keeps its state (see below);
-  destroy rejects PREPARED, so only a provider restart drops it. It is bounded
-  by durable journal records, not by failed attempts.
+- **`previous-native-workload-missing` keeps its state.** It fires only when
+  the durable record is past PREPARED or carries a native ID, so a native
+  create may have happened and the state is kept (see below). Whether
+  destroy can then reclaim that in-memory state was not established here.
+  It is bounded by durable journal records, not by failed attempts.
 
 ## Follow-up 2026-12-04: every pre-native rejection, and lock files
 
@@ -347,8 +348,8 @@ exit, `_refused_before_native_v1` (`:1042`, defined `:1942`), which calls
 | Site | Decision | Why |
 |---|---|---|
 | `attempt-already-destroyed` (durable DESTROYED) | keep | Durable record. Also unreachable after an implicit prepare: `_prepare_pod_owned` rejects it first. |
-| `recover` result / `previous-native-workload-missing` (`:1025`) | keep | Only reached when `saved_intent.operation_id != ""`: a durable record exists, and recover may have inspected the engine. Never released. |
-| command-build error (`command.0 != ""`) | release | No durable record, no native call. By code reading only: `validate` mirrors every builder check, so no fixture reaches it. |
+| `recover` result / `previous-native-workload-missing` (`:1025`) | keep | Only reached when `saved_intent.operation_id != ""`: a durable record exists, and recover may have inspected the engine. `previous-native-workload-missing` further requires a phase past PREPARED or a native ID. Never released. |
+| command-build error (`command.0 != ""`) | release | No durable record, no native call. By code reading only, no example: `validate` repeats the builder's request checks and rejects runc outright, and both containment-policy constructors (`new_with_containment_policy_v1`, `scripted_with_containment_policy_v1`) fix the engine to podman, so `containment-podman-required` is unreachable through them. No fixture was found that reaches this site. |
 | blocked lane (`not live_enabled`) | release | No durable record, no native call. Matches the existing contract above `create`: a BLOCKED result "cannot mutate the state table". |
 | failed first PREPARED save | release | Unchanged from #14179, now through the same exit. |
 | everything from `_execute` on | keep | The PREPARED record is durable before any native call. |
