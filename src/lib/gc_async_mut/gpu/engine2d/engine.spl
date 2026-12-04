@@ -73,7 +73,7 @@ use std.gc_async_mut.gpu.engine2d.auto_lane.{
     engine2d_backend_request_is_unpinned
 }
 use std.gpu.engine2d.wm_frame_pacing.{FramePacingCounters, make_frame_pacing_counters, tick_once}
-use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_SEMANTICS_VERSION, font_atlas_composite_program_version_valid, font_atlas_subrect_pixels}
+use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_SEMANTICS_VERSION, font_atlas_composite_program_version_valid, font_atlas_subrect_pixels, font_atlas_subrect_pixels_preblended}
 use std.common.crypto.sha256.{sha256_text}
 use std.gpu.engine2d.backend_capability.{BackendCapability, backend_capability_default}
 use std.gc_async_mut.gpu.engine2d_host_io.{env_get, platform_name, file_exists, file_read_bytes_result}
@@ -474,21 +474,9 @@ fn engine2d_font_atlas_subrect_pixels(atlas_pixels: [u32], atlas_width: i32, atl
                                       atlas_x: i32, atlas_y: i32, width: i32, height: i32,
                                       color: u32) -> [u32]:
     # Gray cells through Skia's A8 preblend (engine2d_gray_preblend), as the
-    # glyph-quad memo composites them: the opaque-colour subrect carries the
-    # bare coverage in its alpha.
-    var pixels = font_atlas_subrect_pixels(atlas_pixels, atlas_width, atlas_height,
-        atlas_x, atlas_y, width, height, color | 0xFF000000u32)
-    val pre = engine2d_gray_preblend(color)
-    val rgb = color & 0x00FFFFFFu32
-    val color_alpha = (color >> 24) & 0xFFu32
-    var i: i64 = 0
-    while i < pixels.len():
-        val coverage = (pixels[i] >> 24) & 0xFFu32
-        if coverage != 0u32:
-            val alpha = (pre[coverage.to_i64()].to_u32() * color_alpha + 127u32) / 255u32
-            pixels[i] = if alpha == 0u32: 0u32 else: (alpha << 24) | rgb
-        i = i + 1
-    pixels
+    # glyph-quad memo composites them.
+    font_atlas_subrect_pixels_preblended(atlas_pixels, atlas_width, atlas_height,
+        atlas_x, atlas_y, width, height, color, engine2d_gray_preblend(color))
 
 # GLYPH-FIX-3 (2026-07-19) ROOT CAUSE WORKAROUND: `FontRenderConfig.default_for_size()`
 # builds `execution_target: "auto"`. `font_render_config_valid()` (font_types.spl)
@@ -4032,7 +4020,7 @@ class Engine2D with DrawIrRenderTarget:
                     # W1006 mut-capability failure here silently killed
                     # whole-program JIT (2026-07-18).
                     self.font_backend_dispatches = self.font_backend_dispatches + 1
-                    var evidence = vulkan.composite_font_batch(x, y, batch)
+                    var evidence = vulkan.composite_font_batch(x, y, batch, self.gray_preblend)
                     self.last_vulkan_font_evidence = evidence
                     self.vulkan_backend = Some(vulkan)
                     attempts.push("vulkan:" + evidence.reason)
@@ -4053,7 +4041,7 @@ class Engine2D with DrawIrRenderTarget:
                     # hybrid lane composites through its borrowed Vulkan view.
                     var cv: CudaVulkanBackend = cv_found
                     self.font_backend_dispatches = self.font_backend_dispatches + 1
-                    var evidence = cv.composite_font_batch(x, y, batch)
+                    var evidence = cv.composite_font_batch(x, y, batch, self.gray_preblend)
                     self.last_vulkan_font_evidence = evidence
                     self._store_cuda_vulkan(cv)
                     attempts.push("cuda_vulkan:" + evidence.reason)
