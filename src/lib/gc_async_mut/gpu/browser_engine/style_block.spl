@@ -167,7 +167,8 @@ pub fn sb_cascade_element(node: BeDomNode, rules: [CssRule], idx: SelectorRuleIn
                 if decl.important:
                     any_important = true
     if style_attr.len() == 0 and not any_important:
-        # Common case, no allocation: sheet rules only, early properties first.
+        # Common case (no inline style, no !important): the sheet rules apply
+        # in two passes, early properties first, without the tier lists.
         for early in [true, false]:
             for mi in matched:
                 for decl in rules[mi].declarations:
@@ -256,22 +257,31 @@ fn sb_compiled_bucket(cs: SbCompiledSelector) -> [text]:
 
 # One-entry cache of the last index built, keyed by the selectors in order
 # (the index depends on nothing else). A page restyled again with the same
-# stylesheet skips re-parsing every selector.
+# stylesheet skips re-parsing every selector. The entry is immutable and the
+# single cell is replaced as a whole, so a reader always sees a key together
+# with the index built for it (lockless: no torn key/index pair).
 # ponytail: one entry, rebuilt on any sheet change; key a small LRU by sheet if
 # pages alternate stylesheets.
-var g_sb_index_key: text = ""
-var g_sb_index: [SelectorRuleIndex] = []
+class SbIndexCacheEntry:
+    key: text
+    rule_count: i64
+    index: SelectorRuleIndex
+
+var g_sb_index_cache: [SbIndexCacheEntry] = []
 
 pub fn build_selector_rule_index(rules: [CssRule]) -> SelectorRuleIndex:
-    var key = ""
+    # Length-prefixed, so no selector text can make two lists collide.
+    var sb = StringBuilder.new()
     for rule in rules:
-        # `{` cannot appear in a selector, so it separates them unambiguously.
-        key = key + rule.selector + "\{"
-    if g_sb_index.len() == 1 and g_sb_index_key == key:
-        return g_sb_index[0]
+        sb.push(rule.selector.len().to_string())
+        sb.push(":")
+        sb.push(rule.selector)
+    val key = sb.to_text()
+    val cached = g_sb_index_cache
+    if cached.len() == 1 and cached[0].rule_count == rules.len() and cached[0].key == key:
+        return cached[0].index
     val idx = sb_build_selector_rule_index(rules)
-    g_sb_index_key = key
-    g_sb_index = [idx]
+    g_sb_index_cache = [SbIndexCacheEntry(key: key, rule_count: rules.len(), index: idx)]
     idx
 
 fn sb_build_selector_rule_index(rules: [CssRule]) -> SelectorRuleIndex:
@@ -428,14 +438,24 @@ pub fn process_style_blocks(root: BeDomNode, html: text) -> BeDomNode:
             ri_idx = ri_idx + 1
             all_rules.push(r)
     # The cascade also applies each element's inline `style` attribute, so
-    # it runs with no <style> rules too -- unless the page has no `style=`
-    # at all, where it would write nothing. Inheritance runs LAST, after the
-    # cascade, because a node's own declaration must win over the value it
-    # would otherwise inherit.
-    if all_rules.len() == 0 and not html.contains("style="):
+    # it runs with no <style> rules too -- unless no element carries a style
+    # attribute, where it would write nothing. Inheritance runs LAST, after
+    # the cascade, because a node's own declaration must win over the value
+    # it would otherwise inherit.
+    if all_rules.len() == 0 and not sb_tree_has_style_attr(root):
         return apply_style_inheritance(root)
     val resolved_rules = resolve_css_vars_in_rules(all_rules, all_vars)
     apply_style_inheritance(apply_css_rules_to_tree(root, resolved_rules))
+
+# Checks the parsed DOM, not the HTML text: the tokenizer already folded
+# `STYLE=` and `style = ` to the `style` attribute.
+fn sb_tree_has_style_attr(node: BeDomNode) -> bool:
+    if be_dom_has_attr(node, "style"):
+        return true
+    for kid in be_dom_get_children(node):
+        if sb_tree_has_style_attr(kid):
+            return true
+    false
 
 pub fn process_style_blocks_result(root: BeDomNode, html: text) -> BeDomNode:
     process_style_blocks(root, html)

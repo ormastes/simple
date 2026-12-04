@@ -7901,7 +7901,15 @@ Still open (known gaps against Chrome):
   matched as single compounds;
 - `collect_css_vars` ignores `!important` on custom properties;
 - `style_invalidation` skips a rematch when the element's own bucket keys
-  are unchanged, so an ancestor or sibling change does not re-run
-  combinator rules on it;
+  are unchanged and none is dirty (`apply_rules_to_node_invalidated`), so
+  the incremental restyle can diverge from a full one when:
+  - an ancestor or sibling changes (combinator rules are not re-run);
+  - the element's own inline style, attributes or position change while
+    its tag/id/classes do not (universal-bucket rules: `[attr]`,
+    `:nth-child`, `:empty`, `:has()`);
+  - the stylesheet changes but the same state is reused;
+  - a rule stops matching: the skip never clears the declarations it wrote,
+    and a rematch writes over the node's old style instead of starting
+    from defaults;
 - a relative `font-size` (`2em`) from several matching rules compounds.
 Spec: `test/01_unit/browser_engine/css_style_block_cascade_spec.spl`.
