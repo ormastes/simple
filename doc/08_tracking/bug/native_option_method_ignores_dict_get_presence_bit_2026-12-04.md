@@ -36,7 +36,7 @@ the bootstrap CLI and has no `run` command, so the bug never showed there.
 When the receiver carries a presence bit:
 
 - `.is_some()` returns the bit, and `.is_none()` returns its negation.
-- `.unwrap()` branches on the bit and returns the word unchanged, with no
+- `.unwrap()` on an integer payload branches on the bit and returns the word unchanged, with no
   second decode. The result is not marked as a runtime value.
 
-Text and tuple payloads keep their existing recovery path.
+Other payloads keep their existing recovery path; `.?` may re-box an erased int.
