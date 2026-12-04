@@ -28,7 +28,7 @@
 # measured coverages (`_fcc_hairline_ring`). The Draw IR producer lowers a
 # span to one rect; the staging raster blends it.
 
-use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects.{e2d_disc_alpha_grid, engine2d_oval_fill_aaa_grid, engine2d_oval_fill_aaa_grid_quads, engine2d_convex_poly_fill_aaa_grid, engine2d_rrect_fill_aaa_corner_cells}
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects.{engine2d_oval_fill_aaa_grid, engine2d_oval_fill_aaa_grid_quads, engine2d_convex_poly_fill_aaa_grid, engine2d_rrect_fill_aaa_corner_cells}
 
 val _FCC_ONE: i64 = 64
 val _FCC_SUB: i64 = 8
@@ -603,8 +603,11 @@ pub fn chrome_disc_spans(side: i32, color: u32) -> ChromeSpans:
     val alphas = if side == 4: _FCC_DISC_1X_4 elif side == 5: _FCC_DISC_1X_5 elif side == 6: _FCC_DISC_1X_6 else: _FCC_DISC_1X_7
     _fcc_remember(key, _fcc_append_grid(empty, alphas, 0, 0, side, side, color))
 
-# The `disc` list marker of `side` device px at device scale k > 1: Skia's
-# analytic oval coverage (`e2d_disc_alpha_grid`), origin at the box's top-left.
+# The `disc` list marker of `side` device px at device scale k > 1, origin at
+# the box's top-left. Blink fills it with drawOval, which Skia's raster
+# device rasterizes as SkPath::Oval through SkScan::AntiFillPath's analytic AA
+# walk (`engine2d_oval_fill_aaa_grid`); the exact area under the flattened
+# polyline was up to 56 levels off that walk's edge ramp (19 px disc).
 # reason: side is a device px count; color is an ARGB word.
 # @allow(primitive_api)
 pub fn chrome_disc_spans_device(side: i32, color: u32) -> ChromeSpans:
@@ -615,7 +618,15 @@ pub fn chrome_disc_spans_device(side: i32, color: u32) -> ChromeSpans:
     val empty = ChromeSpans(xs: [], ys: [], ws: [], hs: [], colors: [])
     if side < 1:
         return empty
-    _fcc_remember(key, _fcc_append_grid(empty, e2d_disc_alpha_grid(side), 0, 0, side, side, color))
+    val n = side + side % 2
+    val cells = engine2d_oval_fill_aaa_grid(0.0, 0.0, side.to_f64(), n)
+    var alphas: [i32] = []
+    var i = 0
+    # cpu-lane-loop-ok: cells of one marker disc; bound is (side + 1)^2
+    while i < n * n:
+        alphas.push(if cells[i] > 0: cells[i] - 1 else: 0)
+        i = i + 1
+    _fcc_remember(key, _fcc_append_grid(empty, alphas, 0, 0, n, n, color))
 
 # Chrome 159 at device scale 1, coverage (0..255) of the `<select>` arrow,
 # 10 x 9 from (-1, -3) of the arrow origin, row major. Measured black on white
