@@ -189,3 +189,69 @@ before accepting size savings as shipped behavior.
 TODO726–728, 732, 736, 738, 755–758 and 762 remain open. None of these source changes or
 historical diagnostic results substitutes for current full host/compiler admission, matched
 benchmark correctness or named memory measurements.
+
+
+## Corrected ladder and bounded checkpoint diagnostics — 2026-12-04
+
+The following source and documentation changes are verified in release/1.0.0 at
+`c1d2707de5ec886535657c506e19cfd60b9ba488`. Earlier live-job observations above are historical
+checkpoints, not current admission. These merged changes are independent of subsequent diagnostics.
+
+| Lane | Merged work | Required acceptance |
+|---|---|---|
+| Stage3 cache transport | [#14086](https://github.com/ormastes/simple/pull/14086) restore fresh ladder cache from exact preceding rung | Prove retained objects, actual adopted hits, earlier reuse before provider HIR/MIR work, full native compiler completion. TODO725/739. |
+| Hosted strict startup | [#14087](https://github.com/ormastes/simple/pull/14087) explicit extension-free startup for qualified Windows x64 applications; [#14095](https://github.com/ormastes/simple/pull/14095) argv publication checked against demanded initializer | Actual integrated strict and standard profiles, exact argv/initializer behavior and emitted PE closure; no broad OS/CPU support or speed claim. TODO726–728/762. |
+| Hot file selection | [#14101](https://github.com/ormastes/simple/pull/14101) historical Linux per-file ranking in `compile_hot_file_optimization_2026-12-02.md`; [#14103](https://github.com/ormastes/simple/pull/14103) HIR call arity rows built in one parameter traversal | Historical seed-native lane has 1,716 unique complete file timings, but is not admitted pure-Simple attribution; use top20 as a hypothesis and measure actual admitted cold/warm/edit before/after. TODO738/755–758. |
+| Publication diagnosis | [#14110](https://github.com/ormastes/simple/pull/14110) identify failed atomic file publication stage | Verify actual failure stage and success path without relaxing publication or authority identity. TODO725/762. |
+
+**Corrected Linux ladder:** [run 47112955590](https://github.com/ormastes/simple/actions/runs/47112955590),
+source `0420ce10fabb92ca4660f73a8b7b8132feb39ee1`, target linux-x86_64. Receipt
+`C:/dev/wt-perf/remaining-algorithm-registry-evidence-20261202/linux-corrected-ladder-r2-r4-comparison.sdn`
+corrects the physical-object interpretation:
+
+| Rung / diagnostic artifact ID | Exit | PASS receipts/terminals | Paired current queue objects | Retained physical objects | Actual late native hits |
+|---|---:|---:|---:|---:|---:|
+| R2 / 15768776129 | 124 | 866/866 | 785 | 785 | not supplied |
+| R3 / 15792371564 | 124 | 682/682 | 612 | 785 | 612 |
+| R4 / 15817317399 | 124 | 771/771 | 696 | 785 | 696 |
+
+All 785 retained object names and SHA-256 digests match across R2/R3/R4. There are **zero new
+retained physical objects** in R3 or R4 versus R2. R4 has 84 more current queue pairs than R3,
+not 84 newly retained objects. Transfer identity is correct, but native cache hits are discovered
+after repeated full provider HIR/MIR work. All three attempts timed out; no successor compiler is
+admitted. The partial checkpoint draft remains unmerged, and its prospective acceleration is not
+a source or performance result.
+
+**Six bounded historical checkpoint harness attempts, not six integrated acceptance specs:**
+Windows RC75 root `C:/dev/wt-perf/rc75-checkpoint-45ef5860`: initial `build.log/result.sdn`
+and materialized `closure-build.log/closure-result.sdn` failed with exit 1. The initial source
+selection reported PRECLOSED_ALIAS_IMPORT_MISSING. Independent audited selection then found all 79
+fixture files (`independent-closure-audit.txt`), but `audited-build.log/audited-result.sdn`
+recorded MIR worker access violation 0xC0000005 before a module claim, no executable, 0 of 36
+checkpoint assertions run. These are three failed Windows diagnostic attempts, not evidence that
+the partial checkpoint implementation is correct.
+
+Linux historical P1 root `C:/dev/wt-perf/remaining-algorithm-registry-evidence-20261202`,
+`linux-checkpoint-0420-{build.log,result.sdn}` diagnostic timed out (124). Two further attempts
+in `C:/dev/wt-perf/linux-checkpoint-0420-durable-20261204` retained evidence; producer SHA-256
+`765d694965b856596ce25116f7609f4fa373f72aec81d6690592d984b4af143b` from `provenance.txt`,
+source `0420ce10fabb92ca4660f73a8b7b8132feb39ee1`, 79 fixture files. Durable initial
+`result.sdn` exit 124; resume `result-resume.sdn` exit143 (canonical-resume-refused),
+no canonical admission. In total these three Linux and three Windows attempts exhaust the
+bounded diagnostic allowance. No additional retry is inferred or authorized from this checkpoint.
+
+**Resolved harness identity mismatch, not a cache validation defect:** exact
+`semantic-environment-drift-evidence.sdn` in the durable Linux root compares
+`closure-request-643-275546/request.v1` versus `closure-request-715-164738/request.v1`.
+Selected records are byte-equal and immutable snapshot/source identity equal; changed fields are
+source_inventory_digest, inventory_generation and selection_path. Both invocations explicitly
+requested cold inventory initialization; generation advanced **+1**. Environment was the first
+run-key mismatch, all other components equal, eight prior verified native capsule rows and zero
+canonical adopted rows. Canonical rejection is correct. Future authorized warm continuation must
+omit explicit cold-init on retained valid inventory, use canonical authority refresh and keep
+all identity validation. No source change proven necessary by this mismatch, no seventh
+validation attempt, no environment-key relaxation.
+
+TODO725, 726–728, 738–740, 755–758 and 762 remain open or blocked per their existing statuses.
+Historical diagnostics are neither current host admission, six executed modern acceptance specs,
+nor algorithm/JIT/loader or runtime performance qualification.

@@ -10,7 +10,7 @@ use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gpu.engine2d.color.{color_a, color_b, color_g, color_r, rgba}
 use std.gc_async_mut.gpu.engine2d.gradient_tiles.{rounded_rect_coverage256}
 use std.common.math.math.{math_cos, math_sin, MATH_PI}
-use std.common.encoding.sfnt_glyf.{sfnt_aaa_fill_path_part_coverage}
+use std.common.encoding.sfnt_glyf.{sfnt_aaa_fill_path_coverage, sfnt_aaa_fill_path_part_coverage, sfnt_aaa_fill_clipped_coverage, sfnt_aaa_path_is_convex}
 
 val _E2D_BOX_MAX_STYLE_VALUE_BYTES: i64 = 65536
 val _E2D_BOX_MAX_SHADOW_LAYERS: i32 = 24
@@ -1833,6 +1833,8 @@ fn _e2d_fill_arc_pow2(r: i32) -> i32:
 val _RRF_ONE: i64 = 65536
 val _RRF_MAXS32: i64 = 2147483647
 val _RRF_STRIDE: i32 = 21
+# An x bound no edge reaches (the RLE blitter's device clip).
+val _RRF_UNBOUNDED: i64 = 1099511627776
 
 fn _rrf_abs(v: i64) -> i64:
     if v < 0: 0 - v else: v
@@ -1842,6 +1844,9 @@ fn _rrf_min(a: i64, b: i64) -> i64:
 
 fn _rrf_max(a: i64, b: i64) -> i64:
     if a > b: a else: b
+
+fn _rrf_clamp(v: i64, lo: i64, hi: i64) -> i64:
+    if v < lo: lo elif v > hi: hi else: v
 
 fn _rrf_fmul(a: i64, b: i64) -> i64:
     (a * b) >> 16
@@ -2039,24 +2044,46 @@ fn _rrf_add_quad(mut ed: [i64], p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64
         return trimmed
     ed
 
-# Conic (p0, p1, p2, w) chopped `level` times (SkConic::chopIntoQuadsPOW2),
-# each leaf added as a quad edge.
+# (a - b) * (c - b) <= 0 in f32 (SkGeometry.cpp `between`).
+fn _rrf_between(a: f64, b: f64, c: f64) -> bool:
+    _e2d_sf(_e2d_sf(a - b) * _e2d_sf(c - b)) <= 0.0
+
+# Conic (p0, p1, p2, w) chopped `level` times (SkConic::chopIntoQuadsPOW2 ->
+# subdivide), each leaf added as a quad edge. Every point is f32: Chromium
+# builds Skia with SK_SUPPORT_LEGACY_CONIC_CHOP (skia/config/SkUserConfig.h),
+# so the chop is m = (p0 + 2 w p1 + p2) * (1 / (1 + w)) * 0.5 and the controls
+# (p0 + w p1) * scale, (w p1 + p2) * scale, each step rounded to f32. A
+# control 1 px from the origin comes out at 0.99999994, which truncates to
+# 255/256 px where f64 gave 1.0; that moved the 19 px disc's edge by 1/512 px
+# and one 1/16 px snap bucket.
 fn _rrf_add_conic(mut ed: [i64], p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64, w: f64, level: i32) -> [i64]:
     if level <= 0:
         return _rrf_add_quad(ed, p0x, p0y, p1x, p1y, p2x, p2y)
-    val scale = 1.0 / (1.0 + w)
-    val mx = (p0x + 2.0 * w * p1x + p2x) * scale * 0.5
-    val my = (p0y + 2.0 * w * p1y + p2y) * scale * 0.5
-    val nw = (0.5 + w * 0.5).sqrt()
-    ed = _rrf_add_conic(ed, p0x, p0y, (p0x + w * p1x) * scale, (p0y + w * p1y) * scale, mx, my, nw, level - 1)
-    _rrf_add_conic(ed, mx, my, (w * p1x + p2x) * scale, (w * p1y + p2y) * scale, p2x, p2y, nw, level - 1)
+    val scale = _e2d_sf(1.0 / _e2d_sf(1.0 + w))
+    val wp1x = _e2d_sf(w * p1x)
+    val wp1y = _e2d_sf(w * p1y)
+    val mx = _e2d_sf(_e2d_sf(_e2d_sf(_e2d_sf(p0x + wp1x + wp1x) + p2x) * scale) * 0.5)
+    var my = _e2d_sf(_e2d_sf(_e2d_sf(_e2d_sf(p0y + wp1y + wp1y) + p2y) * scale) * 0.5)
+    val ax = _e2d_sf(_e2d_sf(p0x + wp1x) * scale)
+    var ay = _e2d_sf(_e2d_sf(p0y + wp1y) * scale)
+    val bx = _e2d_sf(_e2d_sf(wp1x + p2x) * scale)
+    var by = _e2d_sf(_e2d_sf(wp1y + p2y) * scale)
+    if _rrf_between(p0y, p1y, p2y):
+        # subdivide(): keep a y-monotonic conic's chopped halves y-monotonic.
+        if not _rrf_between(p0y, my, p2y):
+            my = if (my - p0y).abs() < (my - p2y).abs(): p0y else: p2y
+        if not _rrf_between(p0y, ay, my):
+            ay = p0y
+        if not _rrf_between(my, by, p2y):
+            by = p2y
+    val nw = _e2d_sf(_e2d_sf(0.5 + _e2d_sf(w * 0.5)).sqrt())
+    ed = _rrf_add_conic(ed, p0x, p0y, ax, ay, mx, my, nw, level - 1)
+    _rrf_add_conic(ed, mx, my, bx, by, p2x, p2y, nw, level - 1)
 
 fn _rrf_add_corner(mut ed: [i64], p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64, r: i32) -> [i64]:
     if r <= 0:
         return ed
-    # 1/sqrt(2) as the nearest double (Math.SQRT1_2); one ulp lower flips the
-    # 1/256 px truncation of a chopped control point on some radii.
-    _rrf_add_conic(ed, p0x, p0y, p1x, p1y, p2x, p2y, 0.7071067811865476, _e2d_fill_arc_pow2(r))
+    _rrf_add_conic(ed, p0x, p0y, p1x, p1y, p2x, p2y, _E2D_STROKE_CONIC_W, _e2d_fill_arc_pow2(r))
 
 # Edges of SkPath::addRRect for a w x h box at the origin, radii tl/tr/br/bl.
 fn _rrf_rrect_edges(w: i32, h: i32, tl: i32, tr: i32, br: i32, bl: i32) -> [i64]:
@@ -2141,10 +2168,16 @@ fn _rrf_put(mut acc: [i32], g: [i32], x: i32, y: i32, v: i64, real: bool) -> [i3
     acc
 
 # blit_single_alpha: `alpha` is a full-row coverage; scaled by the strip
-# height unless written directly (run blitter, full row).
+# height unless written directly (a full row: the run blitter's blitV, or the
+# mask blitter's `maskRow[x] = alpha`, which overwrites unscaled).
 fn _rrf_single(mut acc: [i32], g: [i32], x: i32, y: i32, alpha: i64, full: i64) -> [i32]:
-    if g[6] == 0 and full == 255:
-        return _rrf_put(acc, g, x, y, alpha, true)
+    if full == 255:
+        if g[6] == 0:
+            return _rrf_put(acc, g, x, y, alpha, true)
+        val i = _rrf_cell(g, x, y)
+        if i >= 0:
+            acc[i] = alpha as i32
+        return acc
     _rrf_put(acc, g, x, y, _rrf_scale(alpha, full), false)
 
 # A run of `len` pixels at alpha v, visiting only the corner-block columns.
@@ -2401,7 +2434,7 @@ fn _rrf_go_y(mut ed: [i64], e: i32, y: i64) -> [i64]:
 # short side.
 # @allow(primitive_api): device-px box size / corner radii and 0..256 coverage cells
 pub fn engine2d_rrect_fill_aaa_corner_cells(w: i32, h: i32, tl: i32, tr: i32, br: i32, bl: i32) -> [i32]:
-    _rrf_fill(_rrf_rrect_edges(w, h, tl, tr, br, bl), w, h, tl, tr, br, bl)
+    _rrf_fill(_rrf_rrect_edges(w, h, tl, tr, br, bl), w, h, tl, tr, br, bl, 0, w, h)
 
 # Coverage (0..256, 0 = untouched) of an n x n grid (n even) holding a circle
 # of diameter d device px whose bounding box starts at (l, t) in grid px, as
@@ -2410,7 +2443,12 @@ pub fn engine2d_rrect_fill_aaa_corner_cells(w: i32, h: i32, tl: i32, tr: i32, br
 # @allow(primitive_api): device-px geometry and 0..256 coverage cells
 pub fn engine2d_oval_fill_aaa_grid(l: f64, t: f64, d: f64, n: i32) -> [i32]:
     val m = n / 2
-    val c = _rrf_fill(_rrf_oval_edges(l, t, d, _rrf_oval_pow2(d * 0.5)), n, n, m, m, m, m)
+    # The path's whole-px bounds (SkRect::roundOut): Skia's mask-vs-RLE choice
+    # and the walk's x clamp both read them, not the grid.
+    val bl = l.floor() as i32
+    val br = (l + d).ceil() as i32
+    val bh = (t + d).ceil() as i32 - (t.floor() as i32)
+    val c = _rrf_fill(_rrf_oval_edges(l, t, d, _rrf_oval_pow2(d * 0.5)), n, n, m, m, m, m, bl, br, bh)
     _rrf_grid_from_blocks(c, n)
 
 # The four m x m corner blocks of an n x n walk (n = 2m) as one row-major grid.
@@ -2440,22 +2478,35 @@ fn _rrf_oval_pow2(r: f64) -> i32:
 
 # Edges of a circle of diameter d at (l, t): four conic quarters, SkPath::addRRect order.
 fn _rrf_oval_edges(l: f64, t: f64, d: f64, lv: i32) -> [i64]:
-    val r = d * 0.5
-    val rr = l + d
-    val bb = t + d
+    # SkRect::MakeXYWH and SkRect::centerX/Y in f32.
+    val ll = _e2d_sf(l)
+    val tt = _e2d_sf(t)
+    val rr = _e2d_sf(ll + _e2d_sf(d))
+    val bb = _e2d_sf(tt + _e2d_sf(d))
+    val cx = _e2d_sf((ll + rr) * 0.5)
+    val cy = _e2d_sf((tt + bb) * 0.5)
+    val w = _E2D_STROKE_CONIC_W
     var ed: [i64] = []
-    ed = _rrf_add_conic(ed, l + r, t, rr, t, rr, t + r, 0.7071067811865476, lv)
-    ed = _rrf_add_conic(ed, rr, t + r, rr, bb, l + r, bb, 0.7071067811865476, lv)
-    ed = _rrf_add_conic(ed, l + r, bb, l, bb, l, t + r, 0.7071067811865476, lv)
-    _rrf_add_conic(ed, l, t + r, l, t, l + r, t, 0.7071067811865476, lv)
+    ed = _rrf_add_conic(ed, cx, tt, rr, tt, rr, cy, w, lv)
+    ed = _rrf_add_conic(ed, rr, cy, rr, bb, cx, bb, w, lv)
+    ed = _rrf_add_conic(ed, cx, bb, ll, bb, ll, cy, w, lv)
+    _rrf_add_conic(ed, ll, cy, ll, tt, cx, tt, w, lv)
 
 # The AAA walk over prebuilt edges; cells of the w x h box's four corner blocks.
-fn _rrf_fill(edges: [i64], w: i32, h: i32, tl: i32, tr: i32, br: i32, bl: i32) -> [i32]:
+# The path's whole-px bounds are [px_l, px_r) wide and px_h tall: Skia fills
+# through the mask blitter when they fit (MaskAdditiveBlitter::CanHandleRect)
+# and then clamps every strip's edge x into [px_l, px_r] (leftBound /
+# riteBound of aaa_walk_convex_edges, Chrome 159's Skia 8a40104d31d). The
+# RLE blitter's bounds are the device clip, which never binds here.
+fn _rrf_fill(edges: [i64], w: i32, h: i32, tl: i32, tr: i32, br: i32, bl: i32, px_l: i32, px_r: i32, px_h: i32) -> [i32]:
     val cells = tl * tl + tr * tr + br * br + bl * bl
     var out: [i32] = [0; cells]
     if cells == 0 or w <= 0 or h <= 0:
         return out
-    val mask = w <= 32 and ((w + 3) / 4) * 4 * h <= 1024
+    val pw = px_r - px_l
+    val mask = pw <= 32 and ((pw + 3) / 4) * 4 * px_h <= 1024
+    val lb: i64 = if mask: (px_l as i64) << 16 else: 0 - _RRF_UNBOUNDED
+    val rb: i64 = if mask: (px_r as i64) << 16 else: _RRF_UNBOUNDED
     val mask_flag = if mask: 1 else: 0
     val g: [i32] = [w, h, tl, tr, br, bl, mask_flag, cells]
     var acc: [i32] = [0; cells * 2]
@@ -2500,6 +2551,8 @@ fn _rrf_fill(edges: [i64], w: i32, h: i32, tl: i32, tr: i32, br: i32, bl: i32) -
                             ri = order[ci]
                             ci = ci + 1
                     changed = true
+                if changed and walking:
+                    y = _rrf_max(y, _rrf_max(ed[li + 5], ed[ri + 5]))
             if not walking or (y >> 16) >= stop_y:
                 break
             ed = _rrf_go_y(ed, li, y)
@@ -2512,9 +2565,9 @@ fn _rrf_fill(edges: [i64], w: i32, h: i32, tl: i32, tr: i32, br: i32, bl: i32) -
             if _rrf_smooth(ed, li, ri, order, ci, stop_y):
                 bot = _rrf_ceil(bot)
             bot = _rrf_min(bot, stop_y << 16)
-            var left = ed[li + 1]
+            var left = _rrf_clamp(ed[li + 1], lb, rb)
             val dl = ed[li + 2]
-            var rite = ed[ri + 1]
+            var rite = _rrf_clamp(ed[ri + 1], lb, rb)
             val dr = ed[ri + 2]
             if dl == 0 and dr == 0:
                 val full_l = (left + 65535) >> 16
@@ -2560,14 +2613,16 @@ fn _rrf_fill(edges: [i64], w: i32, h: i32, tl: i32, tr: i32, br: i32, bl: i32) -
                 val snap_mask: i64 = 0 - 4096
                 left = left + 2048
                 rite = rite + 2048
+                val min_x = lb + 2048
+                val max_x = rb + 2048
                 var count = ((bot + 65535) >> 16) - (y >> 16)
                 if count > 1:
                     if (y & 65535) != 0:
                         count = count - 1
                         val ny = _rrf_ceil(y + 1)
                         val dy = ny - y
-                        val nl = left + _rrf_fmul(dl, dy)
-                        val nr = rite + _rrf_fmul(dr, dy)
+                        val nl = _rrf_clamp(left + _rrf_fmul(dl, dy), min_x, max_x)
+                        val nr = _rrf_clamp(rite + _rrf_fmul(dr, dy), min_x, max_x)
                         acc = _rrf_trap_row(acc, g, (y >> 16) as i32, left & snap_mask, rite & snap_mask, nl & snap_mask, nr & snap_mask, ed[li + 7], ed[ri + 7], _rrf_partial(dy))
                         left = nl
                         rite = nr
@@ -2575,15 +2630,15 @@ fn _rrf_fill(edges: [i64], w: i32, h: i32, tl: i32, tr: i32, br: i32, bl: i32) -
                     # cpu-lane-loop-ok: full rows of one strip run
                     while count > 1:
                         count = count - 1
-                        val nl = left + dl
-                        val nr = rite + dr
+                        val nl = _rrf_clamp(left + dl, min_x, max_x)
+                        val nr = _rrf_clamp(rite + dr, min_x, max_x)
                         acc = _rrf_trap_row(acc, g, (y >> 16) as i32, left & snap_mask, rite & snap_mask, nl & snap_mask, nr & snap_mask, ed[li + 7], ed[ri + 7], 255)
                         left = nl
                         rite = nr
                         y = y + _RRF_ONE
                 val dy = bot - y
-                val nl = left + _rrf_fmul(dl, dy)
-                val nr = rite + _rrf_fmul(dr, dy)
+                val nl = _rrf_clamp(left + _rrf_fmul(dl, dy), min_x, max_x)
+                val nr = _rrf_clamp(rite + _rrf_fmul(dr, dy), min_x, max_x)
                 acc = _rrf_trap_row(acc, g, (y >> 16) as i32, left & snap_mask, rite & snap_mask, nl & snap_mask, nr & snap_mask, ed[li + 7], ed[ri + 7], _rrf_partial(dy))
                 left = nl - 2048
                 rite = nr - 2048
@@ -3049,7 +3104,7 @@ fn _e2d_seg_quad(p: [f64], reverse: bool) -> [f64]:
     [2.0, p[0], p[1], p[2], p[3], p[4], p[5]]
 
 # SkEdgeClipper::clipMonoQuad (can cull to the right).
-fn _e2d_clip_mono_quad(src: [f64], cl: f64, ct: f64, cr: f64, cb: f64) -> [f64]:
+fn _e2d_clip_mono_quad(src: [f64], cl: f64, ct: f64, cr: f64, cb: f64, can_cull: bool) -> [f64]:
     var out: [f64] = []
     var reverse = src[1] > src[5]
     var p: [f64] = if reverse: [src[4], src[5], src[2], src[3], src[0], src[1]] else: [src[0], src[1], src[2], src[3], src[4], src[5]]
@@ -3076,6 +3131,8 @@ fn _e2d_clip_mono_quad(src: [f64], cl: f64, ct: f64, cr: f64, cb: f64) -> [f64]:
     if p[4] <= cl:
         return _e2d_seg_vline(cl, p[1], p[5], reverse)
     if p[0] >= cr:
+        if not can_cull:
+            return _e2d_seg_vline(cr, p[1], p[5], reverse)
         return out
     if p[0] < cl:
         val t = _e2d_mono_quad_t(p, 0, cl)
@@ -3108,7 +3165,7 @@ fn _e2d_clip_mono_quad(src: [f64], cl: f64, ct: f64, cr: f64, cb: f64) -> [f64]:
     out
 
 # SkLineClipper::ClipLine (can cull to the right).
-fn _e2d_clip_line(x0: f64, y0: f64, x1: f64, y1: f64, cl: f64, ct: f64, cr: f64, cb: f64) -> [f64]:
+fn _e2d_clip_line(x0: f64, y0: f64, x1: f64, y1: f64, cl: f64, ct: f64, cr: f64, cb: f64, can_cull: bool) -> [f64]:
     val lo_y = y0.min(y1)
     val hi_y = y0.max(y1)
     if hi_y <= ct or lo_y >= cb:
@@ -3141,6 +3198,8 @@ fn _e2d_clip_line(x0: f64, y0: f64, x1: f64, y1: f64, cl: f64, ct: f64, cr: f64,
     if rx <= cl:
         return [1.0, cl, ay, cl, by, 0.0, 0.0]
     if lx >= cr:
+        if not can_cull:
+            return [1.0, cr, ay, cr, by, 0.0, 0.0]
         return []
     # Sorted left -> right; at most 3 points.
     var px: [f64] = []
@@ -3186,37 +3245,47 @@ fn _e2d_clip_line(x0: f64, y0: f64, x1: f64, y1: f64, cl: f64, ct: f64, cr: f64,
 
 # A closed (verbs, xs, ys) path clipped to [cl, cr) x [ct, cb): every
 # clipped segment as an open contour (verb 4 move without implicit close).
-fn _e2d_path_clip_open(path: ([i64], [f64], [f64]), cl: f64, ct: f64, cr: f64, cb: f64) -> ([i64], [f64], [f64]):
+# `can_cull`: SkEdgeBuilder drops an edge wholly right of the clip only for a
+# non-convex path; a convex path keeps it as a vertical at the clip's right.
+fn _e2d_path_clip_open(path: ([i64], [f64], [f64]), cl: f64, ct: f64, cr: f64, cb: f64, can_cull: bool) -> ([i64], [f64], [f64]):
     var segs: [f64] = []
     var cx = path.1[0]
     var cy = path.2[0]
+    var sx = cx
+    var sy = cy
     var p = 1
     var vi = 1
     # cpu-lane-loop-ok: the few segments of one corner path
     while vi <= path.0.len():
-        # The last pass is the implicit close back to the start point.
-        val closing = vi == path.0.len()
+        # A move or the end first closes the open contour back to its start.
+        val closing = vi == path.0.len() or path.0[vi] == 0
         val verb: i64 = if closing: 1 else: path.0[vi]
         if verb == 2:
             val q: [f64] = [cx, cy, path.1[p], path.2[p], path.1[p + 1], path.2[p + 1]]
             # cpu-lane-loop-ok: monotonic pieces of one stroke quad (at most 4)
             for my in _e2d_quad_mono(q, 1):
                 for mq in _e2d_quad_mono(my, 0):
-                    for v in _e2d_clip_mono_quad(mq, cl, ct, cr, cb):
+                    for v in _e2d_clip_mono_quad(mq, cl, ct, cr, cb, can_cull):
                         segs.push(v)
             cx = path.1[p + 1]
             cy = path.2[p + 1]
             p = p + 2
         else:
-            val nx = if closing: path.1[0] else: path.1[p]
-            val ny = if closing: path.2[0] else: path.2[p]
+            val nx = if closing: sx else: path.1[p]
+            val ny = if closing: sy else: path.2[p]
             if ny != cy:
                 # cpu-lane-loop-ok: a few clipped stroke values (at most 21)
-                for v in _e2d_clip_line(cx, cy, nx, ny, cl, ct, cr, cb):
+                for v in _e2d_clip_line(cx, cy, nx, ny, cl, ct, cr, cb, can_cull):
                     segs.push(v)
             cx = nx
             cy = ny
             if not closing:
+                p = p + 1
+            elif vi < path.0.len():
+                cx = path.1[p]
+                cy = path.2[p]
+                sx = cx
+                sy = cy
                 p = p + 1
         vi = vi + 1
     var verbs: [i64] = []
@@ -3328,7 +3397,7 @@ fn engine2d_draw_ir_render_stroked_rrect_border(
                         val cl = tx * _E2D_TILE_PITCH
                         val ct = ty * _E2D_TILE_PITCH
                         val box_in = x >= cl and x + width <= cl + 256 and y >= ct and y + height <= ct + 256
-                        val part = if box_in: path else: _e2d_path_clip_open(path, (cl - gx) as f64, (ct - gy) as f64, (cl + 256 - gx) as f64, (ct + 256 - gy) as f64)
+                        val part = if box_in: path else: _e2d_path_clip_open(path, (cl - gx) as f64, (ct - gy) as f64, (cl + 256 - gx) as f64, (ct + 256 - gy) as f64, true)
                         val row_lo = if y > ct: y else: ct
                         val row_hi = if y + height < ct + 256: y + height else: ct + 256
                         val rows = row_hi - row_lo
@@ -3353,6 +3422,60 @@ fn engine2d_draw_ir_render_stroked_rrect_border(
         corner = corner + 1
     eng
 
+# Coverage (0..255, w x h, row-major) of one closed device-px path (lines and
+# quads, any number of contours) in grid-local coordinates, the grid's
+# top-left at device px (gx, gy), filled the way Chrome's tiled CPU raster
+# fills it: one AAA fill when a single tile's clip [254 i, 254 i + 256) holds
+# the grid; otherwise, per straddled tile, the path's edges clipped to that
+# tile's clip (SkEdgeClipper) and walked with every choice Skia makes from the
+# WHOLE path (convex vs general walk, mask vs RLE blitter, cross-skip) and its
+# bounds intersected with the clip, each pixel taken from the tile that owns it.
+# reason: device-px path coordinates and a coverage grid; consumed by
+# engine2d/draw_ir_adv.spl (every DrawIR `path-fill`).
+# @allow(primitive_api)
+pub fn engine2d_path_fill_tiled_coverage(path: ([i64], [f64], [f64]), gx: i32, gy: i32, w: i32, h: i32) -> [i64]:
+    val tx0 = _e2d_tile_index(gx)
+    val tx1 = _e2d_tile_index(gx + w - 1)
+    val ty0 = _e2d_tile_index(gy)
+    val ty1 = _e2d_tile_index(gy + h - 1)
+    # ponytail: a cubic is filled untiled (the tile clipper chops lines and
+    # quads only); port SkEdgeClipper's cubic chop when a cubic path-fill lands.
+    if path.0.contains(3) or (tx0 == tx1 and ty0 == ty1 and gx >= tx0 * _E2D_TILE_PITCH and gx + w <= tx0 * _E2D_TILE_PITCH + 256 and
+            gy >= ty0 * _E2D_TILE_PITCH and gy + h <= ty0 * _E2D_TILE_PITCH + 256):
+        return sfnt_aaa_fill_path_coverage(path.0, path.1, path.2, w as i64, h as i64)
+    val whole_mask = w <= 32 and ((w + 3) / 4 * 4) * h <= 1024
+    # Skia decides convexity on the unclipped path; a convex path keeps the
+    # edges right of the clip (as verticals), a non-convex one culls them.
+    val whole_convex = sfnt_aaa_path_is_convex(path.0, path.1, path.2)
+    val wl = path.1.min().floor() as i64
+    val wt = path.2.min().floor() as i64
+    val wr = path.1.max().ceil() as i64
+    val wb = path.2.max().ceil() as i64
+    var cov: [i64] = [0; w * h]
+    var ty = ty0
+    # cpu-lane-loop-ok: the raster tile rows one path straddles
+    while ty <= ty1:
+        var tx = tx0
+        # cpu-lane-loop-ok: the raster tile columns one path straddles
+        while tx <= tx1:
+            val cl = (tx * _E2D_TILE_PITCH - gx) as i64
+            val ct = (ty * _E2D_TILE_PITCH - gy) as i64
+            val box: [i64] = [wl.max(cl), wt.max(ct), wr.min(cl + 256), wb.min(ct + 256)]
+            val part = _e2d_path_clip_open(path, cl as f64, ct as f64, (cl + 256) as f64, (ct + 256) as f64, not whole_convex)
+            if part.0.len() > 0 and box[0] < box[2] and box[1] < box[3]:
+                val skip = (path.1.len() as i64) > (box[3] - box[1]) * 2
+                val tc = sfnt_aaa_fill_clipped_coverage(part.0, part.1, part.2, w as i64, h as i64, whole_mask, whole_convex, skip, box)
+                var i = 0
+                # cpu-lane-loop-ok: one path's coverage grid
+                while i < w * h:
+                    if _e2d_tile_index(gx + i % w) == tx and _e2d_tile_index(gy + i / w) == ty:
+                        cov[i] = tc[i]
+                    i = i + 1
+            tx = tx + 1
+        ty = ty + 1
+    cov
+
+export engine2d_path_fill_tiled_coverage
 export engine2d_draw_ir_hairline_rrect_border
 export engine2d_draw_ir_render_hairline_rrect_border
 export engine2d_draw_ir_render_shrunk_rrect_background

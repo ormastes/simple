@@ -82,6 +82,27 @@ separators or `..` and equal comparisons are rejected without publishing.
   no-GPU. The other 127 are Simple's: LCD stem pixels one LCD16 step (7
   levels) from Chrome CPU, where Chrome CPU is only 3-5 off GPU. Cause not
   located yet (preblend for non-black text vs raster at that glyph/phase).
+- Native symbols that Chrome draws as Skia paths (the select chevron, the
+  check mark, the media icons) must go through SkStroke + the AAA fill port
+  (`sfnt_aaa_fill_path_coverage`), not an exact-area strip: Skia's ramp is
+  left/right asymmetric. The k>1 select chevron is NativeThemeBase's 2 device
+  px stroke of (0,-2k)->(4k,2k)->(8k,-2k), miter join, butt caps
+  (`_fcc_stroke2_path`); a linked Skia probe reproduces Chrome's block with
+  zero difference (select_chevron_stroke_aaa_4x_chrome159_spec).
+- To tell a raster difference from a geometry one, link a probe against
+  `/home/yoon/skia-n2/skia/out/simple-upstream-ganesh-vulkan/libskia.a`
+  (clang++ -I that tree, -lpthread -ldl) and draw the same path. Chrome 159's
+  AAA source differs from that tree only in clamps and `isKnownToBeConvex`.
+- Chrome CPU raster is TILED: a path crossing a tile seam is drawn twice,
+  each copy clipped to its tile, and SkEdgeClipper's re-derived edge moves the
+  AA ramp by up to 0.07 px. Fitted with the Skia probe on forms-media 4x:
+  upper copy clipped at device y 1526, lower copy at 1524, shown from 1526
+  (0 px over tol 8; consistent with 256 px cc tiles and a 1-texel border,
+  not confirmed in cc source). forms-media 4x: the disclosure triangle's lower
+  edge crosses the seam at device y 1526 and keeps 5 px over tol 8; the same
+  triangle away from a seam matches Skia exactly. Do not tune the triangle to
+  it; the triangle now goes through the ported per-tile clipped fill (see
+  `engine2d_path_fill_tiled_coverage` below).
 - A glyph quad crossing the surface edge must be clipped before the LCD
   composite: an off-surface readback is 0x00000000 and reads as translucent
   (engine_lcd_text_surface_edge_spec). The Vulkan font kernel
@@ -201,6 +222,19 @@ separators or `..` and equal comparisons are rejected without publishing.
   SkAnalyticCubicEdge forward differencing, Y-extrema chop). Not circles: the
   chord snapping makes it top/bottom asymmetric
   (media_volume_icon_path_aaa_chrome159_spec). Animation 1x went 4 -> 0.
+- Video timeline track (4 CSS px, x 16 .. w-16) is an rrect of radius 2 CSS
+  px filled by Skia's convex AAA walk, not a stadium with exact x and 8
+  sub-rows: at k=4 Chrome's end columns are top/bottom asymmetric (13 31 3e
+  4a 48 39 2b 0d down the first column). `_mcc_append_aaa_track` takes
+  `engine2d_rrect_fill_aaa_corner_cells` on the whole-device-px box
+  (media_controls_paint_chrome159_spec AC-9; AC-6 1x still exact). The audio
+  track keeps the stadium: its left end (129.27 CSS px) is not on a whole
+  device px. 2026-12-04, seed bec67a7cec4, catalog 4x animation 13 -> 6 px
+  (the 6 are the list discs, also on css-paint's 7).
+- tab-bar 4x 7 px (unfixed): two copies of one concave glyph junction in a
+  dark (#172033) button label at device (1631..1632, 193..195) and
+  (2093..2095, 193..195): Chrome's inner corner pixel is up to 37 levels
+  darker than Simple's (8b vs b0); gray glyph AAA of a concave outline.
 - Uniform rounded border at k > 1 is ONE stroked rrect: Blink
   `GraphicsContext::FillDRRect` strokes a "simple" DRRect (same width on all
   sides, isotropic corners, inner radius = outer - width; here width >= 2
@@ -288,6 +322,23 @@ separators or `..` and equal comparisons are rejected without publishing.
 - Traps: a bare `<audio controls>` page paints nothing at 1x (put a block
   before it); in the interim seed `text.to_int().unwrap_or(..)` returned wrong
   values in a tool ("280" -> 35), parse digits by hand in probes.
+- Chrome's tiled CPU raster is already ported: `draw_ir_box_effects.spl`
+  (`_E2D_TILE_PITCH` 254, `_e2d_path_clip_open` = SkEdgeClipper). Any AAA
+  path that can straddle a tile seam goes through it; every DrawIR
+  `path-fill` uses `engine2d_path_fill_tiled_coverage`. Skia makes every
+  choice from the WHOLE path, not the clipped part: convex walk only for a
+  single convex contour (`sfnt_aaa_path_is_convex`), and then edges wholly
+  right of the clip stay as verticals; a non-convex path culls them and its
+  general walk fills the open winding to the clip's right. The blitter /
+  walk bounds are the whole path's bounds intersected with the tile clip
+  (`sfnt_aaa_fill_clipped_coverage` `box`): the part's own bounds dropped
+  the open-winding spans (RLE row check), and treating a concave or
+  two-contour path as convex was hundreds of px off
+  (path_fill_tiled_nonconvex_skia_spec, 0 delta vs a Skia per-tile probe).
+  The disclosure triangle's points are 1/1024 px, rounded: on the 1/64 grid
+  the 1x tip (0.86 x 675/64 = 580.5/64) lost half a step and one pixel went
+  9 levels off (disclosure_triangle_tile_seam_4x_chrome159_spec,
+  disclosure_chevron_aa_1x).
 
 ## Pixel-compare resolution rule (owner, 2026-11-15)
 
@@ -313,3 +364,12 @@ and only asserts `diff >= 0` — it violates both rules. Its Chrome capture
 `build/pixel_compare/electron_simple_text.json` is also absent on Windows, so it
 cannot run here. Fix: capture at device scale >= 3.125 (or switch the fixture
 to a bitmap font) and assert a real threshold.
+- Skia oracle for raster AA questions (2026-12-04): a clang++ scratch program
+  against `~/skia-n2/skia/out/simple-upstream-ganesh-vulkan/libskia.a` is
+  Chrome-exact only with Chromium's config: rebuild `SkGeometry.cpp` with
+  `-DSK_SUPPORT_LEGACY_CONIC_CHOP` and take Chrome 159's (8a40104d31d)
+  `aaa_walk_convex_edges`; link with `-fno-rtti`. With that, the 19 px disc
+  equals Chrome in every cell and `engine2d_oval_fill_aaa_grid` /
+  `engine2d_rrect_fill_aaa_corner_cells` are bit-exact against it; the last
+  4x disc pixels (overview 4, html 2, css-layout 6, css-paint 7) went to 0.
+  Detail: web_render_css_parity skill.md, 2026-12-04 AAA walk section.

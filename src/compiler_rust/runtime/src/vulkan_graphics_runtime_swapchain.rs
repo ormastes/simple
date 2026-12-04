@@ -1,8 +1,10 @@
 #[cfg(feature = "vulkan")]
 use super::vulkan_graphics_runtime_core::{
-    alloc_handle, Framebuffer, SemaphorePool, Surface, VulkanDevice, VulkanInstance, VulkanSwapchain, WindowManager,
+    alloc_handle, Framebuffer, SemaphorePool, Surface, VulkanDevice, VulkanInstance, VulkanSwapchain,
     STATE,
 };
+#[cfg(feature = "vulkan-window")]
+use super::vulkan_graphics_runtime_core::WindowManager;
 #[cfg(feature = "vulkan")]
 use std::sync::Arc;
 
@@ -100,7 +102,7 @@ pub extern "C" fn rt_vulkan_destroy_framebuffer(_fb: i64) -> i64 {
 // ============================================================================
 
 #[no_mangle]
-#[cfg(feature = "vulkan")]
+#[cfg(feature = "vulkan-window")]
 pub extern "C" fn rt_vulkan_init_window_present(w: i64, h: i64, vsync: i64) -> i64 {
     if w <= 0 || h <= 0 || w > u32::MAX as i64 || h > u32::MAX as i64 {
         return 0;
@@ -293,6 +295,15 @@ pub extern "C" fn rt_vulkan_init_external_window_present(
     _h: i64,
     _vsync: i64,
 ) -> i64 {
+    0
+}
+
+#[no_mangle]
+#[cfg(all(feature = "vulkan", not(feature = "vulkan-window")))]
+pub extern "C" fn rt_vulkan_init_window_present(_w: i64, _h: i64, _vsync: i64) -> i64 {
+    STATE
+        .lock()
+        .set_error("window presentation requires the runtime 'vulkan-window' feature".to_string());
     0
 }
 
@@ -623,7 +634,9 @@ pub extern "C" fn rt_vulkan_destroy_swapchain(sc: i64) -> i64 {
         return 0;
     }
     drop(removed);
-    if let Some(window) = state.swapchain_windows.remove(&sc) {
+    let _removed_win = state.swapchain_windows.remove(&sc);
+    #[cfg(feature = "vulkan-window")]
+    if let Some(window) = _removed_win {
         if let Some(manager) = state.window_manager.as_ref() {
             let _ = manager.destroy_window(window);
         }
@@ -850,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "vulkan-window"))]
     #[ignore = "requires a live X11 display and presentation-capable Vulkan ICD"]
     fn live_external_xlib_window_is_adopted_without_second_window() {
         let instance = crate::vulkan::VulkanInstance::get_or_init().expect("instance");

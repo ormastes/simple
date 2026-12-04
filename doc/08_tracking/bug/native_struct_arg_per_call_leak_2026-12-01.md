@@ -1216,19 +1216,23 @@ ran on this seed.
 Twin of the three seed items above, in `src/compiler/50.mir/`. Verified with
 MIR-level specs only; no Stage 2 build, native run, RSS or UAF probe.
 
-**1. Inline literal built in place: no twin change needed.** The twin's
-`lower_struct_construct_core` (`_MirLoweringExpr/switch_operators_calls.spl`)
-has no site-F copy at all: every field operand goes straight into the outer
-`Aggregate(Struct)`. Pinned by
-`test/01_unit/compiler/50.mir/struct_literal_inline_field_in_place_spec.spl`
-(green on the base): `make` has 2 struct aggregates with the `Inner` literal's
-own register stored raw, `make_nested` 3 / 2, `make_bound` 2. **Gap, named not
-fixed:** the initialisers the seed still snapshots are shared in the twin.
-`Memo(inner: i)` for a local `i` stores `i`'s block raw (2 aggregates, 1 raw),
-and `Memo(inner: G_INNER)` stores the global's block (1 aggregate). Field and
-param initialisers are stored from the entry copy without a further copy. The
-spec pins these counts so a change is visible; whether the twin should copy
-them like the seed (value semantics) is a separate decision. (2026-12-04: still open and deliberately not changed with the sandbox gate; the seed site F is `lowering_expr_struct.rs` ~line 184, `copy_if_value_type` on declared value-type field initialisers except `is_inline_struct_literal_block`; the twin has no snapshot step at all and would need one added around the field-operand push in `lower_struct_construct_core`, plus a Stage 2 run, so it needs the owner decision above first.)
+**1. Inline literal built in place, site F ported (closed at MIR level, owner
+decision 2026-12-04).** The twin's `lower_struct_construct_core`
+(`_MirLoweringExpr/switch_operators_calls.spl`) now mirrors the seed's site F
+(`lowering_expr_struct.rs`, `copy_if_value_type` except
+`is_inline_struct_literal_block`): every declared value-struct field
+initialiser is snapshotted with `maybe_copy_struct_value` (the deep copy site J
+uses), unless it is an inline literal / constructor of exactly the declared
+type (`rsf_fresh_ctor_layout_key_v1`), which is built in place. Like the seed,
+local, param, global, field, call-result and `if` initialisers are all copied
+(a call result may alias a place). Pinned by
+`test/01_unit/compiler/50.mir/struct_literal_inline_field_in_place_spec.spl`:
+`make` 2 aggregates / 1 raw, `make_nested` 3 / 2, `make_bound` 2 (unchanged);
+`from_local` 3 / 0 (was 2 / 1), `from_param` 3 / 0 (was 2 / 0), `from_global`
+2 / 0 (was 1 / 0), `from_field` 4 / 0 (was 3 / 0), `from_call` 2 / 0 (was 1 /
+0), `value_semantics` (`var i = Inner(v: 1); val m = Memo(inner: i); i.v = 9`)
+3 / 0: `m` stores a reloaded snapshot, never `i`'s block. MIR-level specs only;
+no Stage 2 build, native run, RSS or UAF probe.
 
 **2. Entry copy lent to a copying parameter.** `rsf_param_copy_exit_plan_v1`
 (`returned_struct_free_v1.spl`) replaces `struct_param_copy_escapes_v1`

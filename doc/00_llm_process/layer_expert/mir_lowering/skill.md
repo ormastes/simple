@@ -1497,3 +1497,18 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   `test/01_unit/compiler/50.mir/struct_literal_local_release_spec.spl`; bug doc
   "Pure-Simple twin of #14093" in
   `doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`.
+
+## 2026-12-04 — Option methods must read a presence-bit word's bit
+
+- `d.get(k)` over int values, `.?` and `.ok`/`.err` produce a DECODED
+  payload-or-nil word and record its presence bit in `presence_word_locals`
+  (`presence_word_bit(id)`, copied onto `val` bindings). A present `3` IS the
+  nil word (`RT_NIL`), so no runtime helper can answer presence from the word.
+- Every consumer must test the bit: `== nil`, `.?`, `??` did; `.is_none()`,
+  `.is_some()` and `.unwrap()` in `try_lower_option_method` did not, and
+  `.unwrap()` also decoded the word a second time (`4 >> 3 == 0`). The P4
+  compiler then lost the `print` (3) and `println` (4) builtin tags.
+- A new Option consumer must check `presence_word_bit` first and must not mark
+  the payload as a runtime value. Spec
+  `test/01_unit/compiler/50.mir/dict_get_option_method_presence_spec.spl`; bug
+  `doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md`.

@@ -12,6 +12,7 @@
 #   use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend, probe_cuda_vulkan_2d}
 
 use std.gc_async_mut.gpu.engine2d.backend.{RenderBackend, Engine2DReadback, engine2d_readback, engine2d_readback_with_identity}
+use std.gpu.engine2d.backend_capability.{BackendCapability, backend_capability_default}
 use std.gc_async_mut.gpu.engine2d.backend_probe.{BackendProbeResult, BackendStatus, backend_probe_initialized}
 use std.gc_async_mut.gpu.engine2d.backend_cuda.{CudaBackend, cuda_shared_session_with_retry, cuda_shared_session_error, cuda_device_name, cuda_runtime_unavailable_reason}
 use std.gc_async_mut.cuda.{cuda_available, cuda_init}
@@ -539,6 +540,23 @@ pub class CudaVulkanBackend:
 
     fn device_uuid_identity() -> i64:
         vulkan_sffi_device_uuid_identity()
+
+    fn capability() -> BackendCapability:
+        if self.initialized and not self.frame_poisoned:
+            return self.vk.capability()
+        backend_capability_default()
+
+    me draw_image_blend_checked(x: i32, y: i32, w: i32, h: i32, pixels: [u32], opacity_milli: i32) -> bool:
+        if not self._acquire_for_vk():
+            return false
+        val completed = self.vk.draw_image_blend_checked(x, y, w, h, pixels, opacity_milli)
+        if self.vk.cpu_fallback_used:
+            self._poison_frame("cuda_vulkan.vk-host-fallback:" + self.vk.cpu_fallback_reason)
+            return false
+        if self.vk.completion_unknown:
+            self._poison_frame("cuda_vulkan.checked-image-blend-completion-unknown")
+            return false
+        completed
 
 impl RenderBackend for CudaVulkanBackend:
     fn name() -> text: "cuda_vulkan"

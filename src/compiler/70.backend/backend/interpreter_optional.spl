@@ -140,13 +140,68 @@ impl InterpreterBackendImpl:
         val some_v: Value? = Some(fv)
         Ok(backend_value_option_v1(some_v))
 
+    fn fill_struct_lit_defaults(type_name: text, out: Dict<text, Value>, ctx: EvalContext) -> Result<Dict<text, Value>, BackendError>:
+        if type_name == "":
+            return Ok(out)
+        var decl_fields: [HirField] = []
+        var found_type = false
+        if ctx.has_struct_index:
+            if ctx.struct_by_name.has(type_name):
+                val s: HirStruct = ctx.struct_by_name[type_name]
+                decl_fields = s.fields
+                found_type = true
+            elif ctx.class_by_name.has(type_name):
+                val c: HirClass = ctx.class_by_name[type_name]
+                decl_fields = c.fields
+                found_type = true
+        else:
+            val idx = self.ensure_module_index(ctx.module, ctx)
+            if idx.struct_by_name.has(type_name):
+                val s: HirStruct = idx.struct_by_name[type_name]
+                decl_fields = s.fields
+                found_type = true
+            elif idx.class_by_name.has(type_name):
+                val c: HirClass = idx.class_by_name[type_name]
+                decl_fields = c.fields
+                found_type = true
+        if not found_type:
+            if not ctx.has_type_owner and not ctx.has_fn_owner:
+                return Ok(out)
+            if ctx.has_type_owner and not ctx.type_owner.has(type_name):
+                return Ok(out)
+            if ctx.has_fn_owner:
+                if val scoped = self.scoped_type_owner_module(type_name, ctx):
+                    val scoped_ctx = self.module_context(scoped, ctx)
+                    if scoped_ctx.module.name != ctx.module.name:
+                        return self.fill_struct_lit_defaults(type_name, out, scoped_ctx)
+            if ctx.has_type_owner:
+                val owner: HirModule = ctx.type_owner[type_name]
+                if owner.name != ctx.module.name:
+                    return self.fill_struct_lit_defaults(type_name, out, self.module_context(owner, ctx))
+            elif ctx.fn_owner.has(type_name):
+                val owner: HirModule = ctx.fn_owner[type_name]
+                if owner.name != ctx.module.name:
+                    return self.fill_struct_lit_defaults(type_name, out, self.module_context(owner, ctx))
+            return Ok(out)
+        var res: Dict<text, Value> = {}
+        for k in out.keys():
+            val key: text = k
+            res[key] = out[key]
+        for df in decl_fields:
+            val dfield: HirField = df
+            if dfield.has_default and not res.has(dfield.name):
+                res[dfield.name] = self.eval_expr(dfield.default, ctx)?
+        Ok(res)
+
     fn eval_struct_lit(type_: HirType, fields: [(text, HirExpr)], ctx: EvalContext) -> Result<Value, BackendError>:
         var out: Dict<text, Value> = {}
         for f in fields:
             val fname: text = f[0]
             val fexpr: HirExpr = f[1]
             out[fname] = self.eval_expr(fexpr, ctx)?
-        Ok(backend_value_struct_v1(interp_hir_type_name(type_, ctx), out))
+        val type_name = interp_hir_type_name(type_, ctx)
+        val filled = self.fill_struct_lit_defaults(type_name, out, ctx)?
+        Ok(backend_value_struct_v1(type_name, filled))
 
     fn eval_enum_lit(type_: HirType, variant: text, payload: HirEnumPayload?, ctx: EvalContext) -> Result<Value, BackendError>:
         var values: [Value] = []

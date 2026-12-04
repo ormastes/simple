@@ -60,32 +60,35 @@ fn t32_protocol_trace(message: text):
 # --- Protocol I/O (inlined, zero imports) ---
 
 fn t32_mcp_read_line() -> text:
-    var line = ""
+    var parts: [text] = []
     while true:
         val ch = stdin_read_char()
-        if ch.len() == 0:
-            return line
-        line = line + ch
+        if ch == "":
+            if parts.len() == 0:
+                return ""
+            return parts.join("")
+        parts.push(ch)
         if ch == "\n":
+            val line = parts.join("")
             t32_protocol_debug("read_line via stdin chars len=" + str(line.len()))
             return line
 
 fn t32_mcp_read_chars(count: i64) -> text:
-    var result = ""
+    var parts: [text] = []
     var i = 0
     while i < count:
         val ch = stdin_read_char()
-        if ch.len() == 0:
+        if ch == "":
             break
-        result = result + ch
+        parts.push(ch)
         i = i + 1
-    result
+    parts.join("")
 
 fn t32_read_stdin_message() -> text:
     var content_length = 0
     while true:
         var line = t32_mcp_read_line()
-        if line.len() == 0:
+        if line == "":
             if content_length > 0:
                 break
             return ""
@@ -94,11 +97,17 @@ fn t32_read_stdin_message() -> text:
                 break
             continue
         if line.ends_with("\r\n"):
-            line = strip_last(strip_last(line))
+            line = line.substring(0, line.byte_len() - 2)
         elif line.ends_with("\n"):
-            line = strip_last(line)
+            line = line.substring(0, line.byte_len() - 1)
         elif line.ends_with("\r"):
-            line = strip_last(line)
+            line = line.substring(0, line.byte_len() - 1)
+        if line.byte_len() >= 3 and line.char_code_at(0) == 65279:
+            line = line.substring(3, line.byte_len())
+        if line == "":
+            if content_length > 0:
+                break
+            continue
         t32_protocol_debug("line starts literal={?} " + str(line.starts_with("{")) + " helper={?} " + str(line.starts_with(LB())) + " line=<" + line + ">")
         if line.starts_with(LB()):
             T32_USE_JSON_LINES = true
@@ -153,22 +162,22 @@ fn t32_tool_output_has_key(output: text, key: text) -> bool:
     output.contains(Q() + key + Q() + ":")
 
 fn t32_unknown_gui_status_json() -> text:
-    var gui = LB()
-    gui = gui + jp("message_line", js(""))
-    gui = gui + "," + jp("message_type", js("info"))
-    gui = gui + "," + jp("cursor", js(""))
-    gui = gui + "," + jp("debug", js(""))
-    gui = gui + "," + jp("debugger_activity", js(""))
-    gui = gui + "," + jp("trace", js(""))
-    gui = gui + "," + jp("mode", js(""))
-    gui = gui + "," + jp("system", js(""))
-    gui = gui + "," + jp("task", js(""))
-    gui = gui + "," + jp("cores", js(""))
-    gui = gui + "," + jp("target", js(""))
-    gui = gui + "," + jp("monitor", js(""))
-    gui = gui + "," + jp("target_state", js("unknown"))
-    gui = gui + RB()
-    gui
+    var parts: [text] = [
+        jp("message_line", js("")),
+        jp("message_type", js("info")),
+        jp("cursor", js("")),
+        jp("debug", js("")),
+        jp("debugger_activity", js("")),
+        jp("trace", js("")),
+        jp("mode", js("")),
+        jp("system", js("")),
+        jp("task", js("")),
+        jp("cores", js("")),
+        jp("target", js("")),
+        jp("monitor", js("")),
+        jp("target_state", js("unknown"))
+    ]
+    LB() + parts.join(",") + RB()
 
 fn t32_normalize_tool_output(output: text) -> text:
     val trimmed = output.trim()
@@ -250,14 +259,14 @@ fn t32_is_hex_address(s: text) -> bool:
     var input = s
     # Strip trailing dot (T32 address notation)
     if input.ends_with("."):
-        input = input.substring(0, input.len() - 1)
+        input = input.substring(0, input.byte_len() - 1)
     # Strip 0x/0X prefix
     if input.starts_with("0x") or input.starts_with("0X"):
         start = 2
-    if start >= input.len():
+    if start >= input.byte_len():
         return false
     var i = start
-    while i < input.len():
+    while i < input.byte_len():
         val ch = t32_char_at(input, i)
         val is_digit = (ch >= "0" and ch <= "9")
         val is_upper = (ch >= "A" and ch <= "F")
@@ -318,7 +327,7 @@ fn t32_is_ascii_digits(s: text) -> bool:
     if s == "":
         return false
     var i = 0
-    while i < s.len():
+    while i < s.byte_len():
         val ch = s.substring(i, i + 1)
         if ch < "0" or ch > "9":
             return false
@@ -423,14 +432,14 @@ fn t32_make_tool_schema(name: text, description: text) -> text:
     if name == "t32_sessions_list":
         props = LB() + RB()
     elif name == "t32_session_open":
-        var p = LB()
-        p = p + jp("host", jo2(jp("type", js("string")), jp("description", js("TRACE32 host (e.g. localhost)"))))
-        p = p + "," + jp("port", jo2(jp("type", js("string")), jp("description", js("TRACE32 API port (e.g. 20000)"))))
-        p = p + "," + jp("name", jo2(jp("type", js("string")), jp("description", js("INTERCOM name of the instance"))))
-        p = p + "," + jp("architecture", jo2(jp("type", js("string")), jp("description", js("Target architecture (e.g. ARM, RISCV, TC3xx)"))))
-        p = p + "," + jp("proxy_core", jo2(jp("type", js("string")), jp("description", js("Route all commands through this proxy T32 INTERCOM instance"))))
-        p = p + RB()
-        props = p
+        var p_parts: [text] = [
+            jp("host", jo2(jp("type", js("string")), jp("description", js("TRACE32 host (e.g. localhost)")))),
+            jp("port", jo2(jp("type", js("string")), jp("description", js("TRACE32 API port (e.g. 20000)")))),
+            jp("name", jo2(jp("type", js("string")), jp("description", js("INTERCOM name of the instance")))),
+            jp("architecture", jo2(jp("type", js("string")), jp("description", js("Target architecture (e.g. ARM, RISCV, TC3xx)")))),
+            jp("proxy_core", jo2(jp("type", js("string")), jp("description", js("Route all commands through this proxy T32 INTERCOM instance"))))
+        ]
+        props = LB() + p_parts.join(",") + RB()
         req = "[" + js("host") + "," + js("port") + "]"
     elif name == "t32_session_resume":
         props = jo1(jp("session_id", jo2(jp("type", js("string")), jp("description", js("Session ID to resume")))))
@@ -447,87 +456,79 @@ fn t32_make_tool_schema(name: text, description: text) -> text:
         )
         req = "[" + js("core_id") + "]"
     elif name == "t32_cmd_run":
-        var p = LB()
-        p = p + jp("command", jo2(jp("type", js("string")), jp("description", js("PRACTICE command to execute"))))
-        p = p + "," + jp("session_id", jo2(jp("type", js("string")), jp("description", js("Session ID (optional, uses current)"))))
-        p = p + "," + jp("force", jo2(jp("type", js("string")), jp("description", js("If 'true', bypass blocking pattern detection and execute anyway"))))
-        p = p + "," + jp("observe_windows", jo2(jp("type", js("string")), jp("description", js("Comma-separated TRACE32 window keys to diff before/after execution; semihost_area is always observed"))))
-        p = p + RB()
-        props = p
+        props = jo4(
+            jp("command", jo2(jp("type", js("string")), jp("description", js("PRACTICE command to execute")))),
+            jp("session_id", jo2(jp("type", js("string")), jp("description", js("Session ID (optional, uses current)")))),
+            jp("force", jo2(jp("type", js("string")), jp("description", js("If 'true', bypass blocking pattern detection and execute anyway")))),
+            jp("observe_windows", jo2(jp("type", js("string")), jp("description", js("Comma-separated TRACE32 window keys to diff before/after execution; semihost_area is always observed"))))
+        )
         req = "[" + js("command") + "]"
     elif name == "t32_cmm_run":
-        var p = LB()
-        p = p + jp("script", jo2(jp("type", js("string")), jp("description", js("CMM script path or inline script"))))
-        p = p + "," + jp("wait", jo2(jp("type", js("string")), jp("description", js("If 'true', poll PRACTICE.STATE() until script completes"))))
-        p = p + "," + jp("timeout", jo2(jp("type", js("string")), jp("description", js("Poll timeout in ms (default 30000)"))))
-        p = p + "," + jp("capture_area", jo2(jp("type", js("string")), jp("description", js("If 'true', capture AREA buffer output after script completes"))))
-        p = p + "," + jp("session_id", jo2(jp("type", js("string")), jp("description", js("Session ID (optional, uses current)"))))
-        p = p + "," + jp("force", jo2(jp("type", js("string")), jp("description", js("If 'true', bypass blocking pattern detection and execute anyway"))))
-        p = p + "," + jp("observe_windows", jo2(jp("type", js("string")), jp("description", js("Comma-separated TRACE32 window keys to diff before/after execution; semihost_area is always observed"))))
-        p = p + RB()
-        props = p
+        var p_parts: [text] = [
+            jp("script", jo2(jp("type", js("string")), jp("description", js("CMM script path or inline script")))),
+            jp("wait", jo2(jp("type", js("string")), jp("description", js("If 'true', poll PRACTICE.STATE() until script completes")))),
+            jp("timeout", jo2(jp("type", js("string")), jp("description", js("Poll timeout in ms (default 30000)")))),
+            jp("capture_area", jo2(jp("type", js("string")), jp("description", js("If 'true', capture AREA buffer output after script completes")))),
+            jp("session_id", jo2(jp("type", js("string")), jp("description", js("Session ID (optional, uses current)")))),
+            jp("force", jo2(jp("type", js("string")), jp("description", js("If 'true', bypass blocking pattern detection and execute anyway")))),
+            jp("observe_windows", jo2(jp("type", js("string")), jp("description", js("Comma-separated TRACE32 window keys to diff before/after execution; semihost_area is always observed"))))
+        ]
+        props = LB() + p_parts.join(",") + RB()
         req = "[" + js("script") + "]"
     elif name == "t32_eval":
-        var p = LB()
-        p = p + jp("expression", jo2(jp("type", js("string")), jp("description", js("TRACE32 expression to evaluate"))))
-        p = p + "," + jp("session_id", jo2(jp("type", js("string")), jp("description", js("Session ID (optional, uses current)"))))
-        p = p + "," + jp("observe_windows", jo2(jp("type", js("string")), jp("description", js("Comma-separated TRACE32 window keys to diff before/after evaluation; semihost_area is always observed"))))
-        p = p + RB()
-        props = p
+        props = jo3(
+            jp("expression", jo2(jp("type", js("string")), jp("description", js("TRACE32 expression to evaluate")))),
+            jp("session_id", jo2(jp("type", js("string")), jp("description", js("Session ID (optional, uses current)")))),
+            jp("observe_windows", jo2(jp("type", js("string")), jp("description", js("Comma-separated TRACE32 window keys to diff before/after evaluation; semihost_area is always observed"))))
+        )
         req = "[" + js("expression") + "]"
 
     # Window tools
     elif name == "t32_window_list":
         props = LB() + RB()
     elif name == "t32_window_open":
-        var p = LB()
-        p = p + jp("window", jo2(jp("type", js("string")), jp("description", js("Window key to open (e.g. data_list, register)"))))
-        p = p + "," + jp("observe_windows", jo2(jp("type", js("string")), jp("description", js("Comma-separated TRACE32 window keys to diff before/after opening; semihost_area is always observed"))))
-        p = p + RB()
-        props = p
+        props = jo2(
+            jp("window", jo2(jp("type", js("string")), jp("description", js("Window key to open (e.g. data_list, register)")))),
+            jp("observe_windows", jo2(jp("type", js("string")), jp("description", js("Comma-separated TRACE32 window keys to diff before/after opening; semihost_area is always observed"))))
+        )
         req = "[" + js("window") + "]"
     elif name == "t32_window_capture":
-        var p = LB()
-        p = p + jp("window", jo2(jp("type", js("string")), jp("description", js("Window key to capture"))))
-        p = p + "," + jp("observe_windows", jo2(jp("type", js("string")), jp("description", js("Comma-separated TRACE32 window keys to diff before/after capture; semihost_area is always observed"))))
-        p = p + RB()
-        props = p
+        props = jo2(
+            jp("window", jo2(jp("type", js("string")), jp("description", js("Window key to capture")))),
+            jp("observe_windows", jo2(jp("type", js("string")), jp("description", js("Comma-separated TRACE32 window keys to diff before/after capture; semihost_area is always observed"))))
+        )
         req = "[" + js("window") + "]"
     elif name == "t32_window_describe":
         props = jo1(jp("window", jo2(jp("type", js("string")), jp("description", js("Window key to describe")))))
         req = "[" + js("window") + "]"
     elif name == "t32_screenshot":
-        var p = LB()
-        p = p + jp("window", jo2(jp("type", js("string")), jp("description", js("Window key to screenshot"))))
-        p = p + "," + jp("output_path", jo2(jp("type", js("string")), jp("description", js("Output file path for screenshot"))))
-        p = p + "," + jp("observe_windows", jo2(jp("type", js("string")), jp("description", js("Comma-separated TRACE32 window keys to diff before/after screenshot; semihost_area is always observed"))))
-        p = p + RB()
-        props = p
+        props = jo3(
+            jp("window", jo2(jp("type", js("string")), jp("description", js("Window key to screenshot")))),
+            jp("output_path", jo2(jp("type", js("string")), jp("description", js("Output file path for screenshot")))),
+            jp("observe_windows", jo2(jp("type", js("string")), jp("description", js("Comma-separated TRACE32 window keys to diff before/after screenshot; semihost_area is always observed"))))
+        )
         req = "[" + js("window") + "]"
 
     # Action/Field tools
     elif name == "t32_action_invoke":
-        var p = LB()
-        p = p + jp("action_key", jo2(jp("type", js("string")), jp("description", js("Action key to invoke"))))
-        p = p + "," + jp("args", jo2(jp("type", js("string")), jp("description", js("Optional arguments for action"))))
-        p = p + "," + jp("observe_windows", jo2(jp("type", js("string")), jp("description", js("Comma-separated TRACE32 window keys to diff before/after invocation; semihost_area is always observed"))))
-        p = p + RB()
-        props = p
+        props = jo3(
+            jp("action_key", jo2(jp("type", js("string")), jp("description", js("Action key to invoke")))),
+            jp("args", jo2(jp("type", js("string")), jp("description", js("Optional arguments for action")))),
+            jp("observe_windows", jo2(jp("type", js("string")), jp("description", js("Comma-separated TRACE32 window keys to diff before/after invocation; semihost_area is always observed"))))
+        )
         req = "[" + js("action_key") + "]"
     elif name == "t32_field_get":
-        var p = LB()
-        p = p + jp("field_key", jo2(jp("type", js("string")), jp("description", js("Field key to get"))))
-        p = p + "," + jp("observe_windows", jo2(jp("type", js("string")), jp("description", js("Comma-separated TRACE32 window keys to diff before/after get; semihost_area is always observed"))))
-        p = p + RB()
-        props = p
+        props = jo2(
+            jp("field_key", jo2(jp("type", js("string")), jp("description", js("Field key to get")))),
+            jp("observe_windows", jo2(jp("type", js("string")), jp("description", js("Comma-separated TRACE32 window keys to diff before/after get; semihost_area is always observed"))))
+        )
         req = "[" + js("field_key") + "]"
     elif name == "t32_field_set":
-        var p = LB()
-        p = p + jp("field_key", jo2(jp("type", js("string")), jp("description", js("Field key to set"))))
-        p = p + "," + jp("value", jo2(jp("type", js("string")), jp("description", js("New value for the field"))))
-        p = p + "," + jp("observe_windows", jo2(jp("type", js("string")), jp("description", js("Comma-separated TRACE32 window keys to diff before/after setting; semihost_area is always observed"))))
-        p = p + RB()
-        props = p
+        props = jo3(
+            jp("field_key", jo2(jp("type", js("string")), jp("description", js("Field key to set")))),
+            jp("value", jo2(jp("type", js("string")), jp("description", js("New value for the field")))),
+            jp("observe_windows", jo2(jp("type", js("string")), jp("description", js("Comma-separated TRACE32 window keys to diff before/after setting; semihost_area is always observed"))))
+        )
         req = "[" + js("field_key") + "," + js("value") + "]"
     elif name == "t32_history_tail":
         props = jo1(jp("count", jo2(jp("type", js("string")), jp("description", js("Number of history entries to return (default 20)")))))
@@ -587,40 +588,40 @@ fn t32_make_tool_schema(name: text, description: text) -> text:
         props = jo1(jp("source", jo2(jp("type", js("string")), jp("description", js("CMM source text or file path to parse for dialog elements")))))
         req = "[" + js("source") + "]"
     elif name == "t32_dialog_get":
-        var p = LB()
-        p = p + jp("label", jo2(jp("type", js("string")), jp("description", js("Dialog element label name"))))
-        p = p + "," + jp("type", jo2(jp("type", js("string")), jp("description", js("Value type: boolean, string, or value (auto-detect if omitted)"))))
-        p = p + "," + jp("session_id", jo2(jp("type", js("string")), jp("description", js("Session ID (optional, uses current)"))))
-        p = p + RB()
-        props = p
+        props = jo3(
+            jp("label", jo2(jp("type", js("string")), jp("description", js("Dialog element label name")))),
+            jp("type", jo2(jp("type", js("string")), jp("description", js("Value type: boolean, string, or value (auto-detect if omitted)")))),
+            jp("session_id", jo2(jp("type", js("string")), jp("description", js("Session ID (optional, uses current)"))))
+        )
         req = "[" + js("label") + "]"
     elif name == "t32_dialog_set":
-        var p = LB()
-        p = p + jp("label", jo2(jp("type", js("string")), jp("description", js("Dialog element label name"))))
-        p = p + "," + jp("action", jo2(jp("type", js("string")), jp("description", js("Action: set/select (default), deselect, disable, or enable"))))
-        p = p + "," + jp("mode", jo2(jp("type", js("string")), jp("description", js("Completion mode: sync (default, waits for PRACTICE idle) or async"))))
-        p = p + "," + jp("timeout_ms", jo2(jp("type", js("string")), jp("description", js("Sync wait timeout in milliseconds (default 5000)"))))
-        p = p + "," + jp("session_id", jo2(jp("type", js("string")), jp("description", js("Session ID (optional, uses current)"))))
-        p = p + RB()
-        props = p
+        var p_parts: [text] = [
+            jp("label", jo2(jp("type", js("string")), jp("description", js("Dialog element label name")))),
+            jp("action", jo2(jp("type", js("string")), jp("description", js("Action: set/select (default), deselect, disable, or enable")))),
+            jp("mode", jo2(jp("type", js("string")), jp("description", js("Completion mode: sync (default, waits for PRACTICE idle) or async")))),
+            jp("timeout_ms", jo2(jp("type", js("string")), jp("description", js("Sync wait timeout in milliseconds (default 5000)")))),
+            jp("session_id", jo2(jp("type", js("string")), jp("description", js("Session ID (optional, uses current)"))))
+        ]
+        props = LB() + p_parts.join(",") + RB()
         req = "[" + js("label") + "]"
     elif name == "t32_dialog_click":
-        var p = LB()
-        p = p + jp("label", jo2(jp("type", js("string")), jp("description", js("Button label name to click/execute"))))
-        p = p + "," + jp("capture_area", jo2(jp("type", js("string")), jp("description", js("If 'true', capture AREA buffer output after button handler executes"))))
-        p = p + "," + jp("mode", jo2(jp("type", js("string")), jp("description", js("Completion mode: sync (default, waits for PRACTICE idle) or async"))))
-        p = p + "," + jp("timeout_ms", jo2(jp("type", js("string")), jp("description", js("Sync wait timeout in milliseconds (default 5000)"))))
-        p = p + "," + jp("session_id", jo2(jp("type", js("string")), jp("description", js("Session ID (optional, uses current)"))))
-        p = p + RB()
-        props = p
+        var p_parts: [text] = [
+            jp("label", jo2(jp("type", js("string")), jp("description", js("Button label name to click/execute")))),
+            jp("capture_area", jo2(jp("type", js("string")), jp("description", js("If 'true', capture AREA buffer output after button handler executes")))),
+            jp("mode", jo2(jp("type", js("string")), jp("description", js("Completion mode: sync (default, waits for PRACTICE idle) or async")))),
+            jp("timeout_ms", jo2(jp("type", js("string")), jp("description", js("Sync wait timeout in milliseconds (default 5000)")))),
+            jp("session_id", jo2(jp("type", js("string")), jp("description", js("Session ID (optional, uses current)"))))
+        ]
+        props = LB() + p_parts.join(",") + RB()
         req = "[" + js("label") + "]"
 
-    var schema = LB()
-    schema = schema + jp("type", js("object"))
-    schema = schema + "," + jp("properties", props)
+    var schema_parts: [text] = [
+        jp("type", js("object")),
+        jp("properties", props)
+    ]
     if req != "[]":
-        schema = schema + "," + jp("required", req)
-    schema = schema + RB()
+        schema_parts.push(jp("required", req))
+    val schema = LB() + schema_parts.join(",") + RB()
 
     # Annotations
     var read_only = "false"
@@ -645,12 +646,12 @@ fn t32_make_tool_schema(name: text, description: text) -> text:
         name == "t32_action_invoke" or name == "t32_dialog_click"):
         idempotent = "false"
 
-    var annotations = LB()
-    annotations = annotations + jp("readOnlyHint", read_only)
-    annotations = annotations + "," + jp("destructiveHint", destructive)
-    annotations = annotations + "," + jp("idempotentHint", idempotent)
-    annotations = annotations + "," + jp("openWorldHint", "false")
-    annotations = annotations + RB()
+    val annotations = jo4(
+        jp("readOnlyHint", read_only),
+        jp("destructiveHint", destructive),
+        jp("idempotentHint", idempotent),
+        jp("openWorldHint", "false")
+    )
 
     var tool_obj = jo4(
         jp("name", js(name)),

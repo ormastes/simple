@@ -72,6 +72,27 @@ pub fn llvm_hosted_allow_duplicate_definitions(hosted_os: text, hosted_target: t
     val link_os = native_effective_link_os(hosted_os, hosted_target, native_linker_abi_for_target(hosted_target))
     link_os != "windows" and link_os != "windows-mingw" and link_os != "windows-msvc"
 
+pub fn llvm_stage4_entry_authority_error_v1(entry: text, entry_closure: text, snapshot_root: text) -> text:
+    """Stage4 admits only the CLI/OS compiler entries, built as an entry closure.
+
+    The cold-entry driver path republishes SIMPLE_NATIVE_BUILD_ENTRY as the
+    validated frozen copy `<SIMPLE_SCV_SNAPSHOT_ROOT>/<entry>`
+    (driver_source_pipeline_loading.spl), so that exact spelling is the same
+    authorized entry. A bare suffix match is not: any other absolute path stays
+    refused. Returns "" when authorized, else the refusal naming both values."""
+    var authorized = false
+    val root = snapshot_root.replace("\\", "/")
+    val root_prefix = if root == "" or root.ends_with("/"): root else: root + "/"
+    val normalized_entry = entry.replace("\\", "/")
+    for allowed in ["src/app/cli/main.spl", "src/app/os/main.spl"]:
+        if normalized_entry == allowed:
+            authorized = true
+        elif root_prefix != "" and root_prefix != "/" and normalized_entry == root_prefix + allowed:
+            authorized = true
+    if authorized and entry_closure == "1":
+        return ""
+    "Stage4 strict profile requires an authorized compiler entry with entry closure (entry='{entry}' closure='{entry_closure}')"
+
 pub fn llvm_hosted_runtime_compile_bundle(runtime_bundle: text, native_all: text, hosted_os: text, hosted_target: text, stage4_requested: bool) -> text:
     """A strict (no duplicate forgiveness) hosted link cannot take the ordinary
     composition: runtime.c re-defines ~50 symbols that runtime_native.c and the
@@ -257,14 +278,13 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
         return Err("startup extension suppression is unavailable on the Stage4 capsule")
     if options.xray_thread_context_v1 and stage4_requested:
         return Err("XRAY-E-CONTEXT-RUNTIME: thread hooks reject Stage4 runtime providers")
-    val stage4_entry = env_get("SIMPLE_NATIVE_BUILD_ENTRY") ?? ""
-    val stage4_entry_closure = env_get("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE") ?? ""
-    val stage4_entry_allowed = (
-        stage4_entry == "src/app/cli/main.spl" or
-        stage4_entry == "src/app/os/main.spl"
-    )
-    if stage4_requested and (not stage4_entry_allowed or stage4_entry_closure != "1"):
-        return Err("Stage4 strict profile requires an authorized compiler entry with entry closure")
+    if stage4_requested:
+        val stage4_entry_error = llvm_stage4_entry_authority_error_v1(
+            env_get("SIMPLE_NATIVE_BUILD_ENTRY") ?? "",
+            env_get("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE") ?? "",
+            env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "")
+        if stage4_entry_error != "":
+            return Err(stage4_entry_error)
 
     # Before every SimpleOS route, including the filename-selected ones.
     val requested_target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""

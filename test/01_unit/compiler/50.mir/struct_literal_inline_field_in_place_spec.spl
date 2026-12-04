@@ -6,12 +6,12 @@
 The seed snapshotted every value-struct field initialiser at construction
 (site F) and leaked the source block of an inline literal
 (`Memo(.., inner: Inner(v: n))`); #13963 stores that literal's own block.
-The pure-Simple `lower_struct_construct_core` has no site-F copy at all: every
-field operand goes straight into the outer `Aggregate`. These examples pin
-that, mirroring the seed's `struct_literal_inline_field_in_place.rs`
+The pure-Simple `lower_struct_construct_core` snapshots (site F, owner decision 2026-12-04) every
+declared value-type initialiser except an inline literal, like the seed. These examples pin
+the in-place case, mirroring the seed's `struct_literal_inline_field_in_place.rs`
 positives: one `Aggregate(Struct)` per literal, and the inner literal's own
 register stored raw in the outer one. The last example pins what the twin
-does for the initialisers the seed keeps a copy for (local, parameter, global,
+does for the initialisers the seed copies (local, parameter, global,
 field, call result).
 See doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md
 """
@@ -32,7 +32,7 @@ use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir._MirLowering.returned_struct_free_v1.*
 use compiler.mir.mir_instructions.*
 
-val IN_PLACE_SOURCE = "struct Inner:\n    v: i64\n\nstruct Memo:\n    content: text\n    length: i64\n    inner: Inner\n\nstruct Outer:\n    m: Memo\n    n: i64\n\nstruct Holder:\n    inner: Inner\n\nval G_INNER = Inner(v: 1)\n\nfn mk_inner(n: i64) -> Inner:\n    Inner(v: n)\n\nfn make(n: i64) -> Memo:\n    Memo(content: \"m\", length: n, inner: Inner(v: n))\n\nfn make_nested(n: i64) -> Outer:\n    Outer(m: Memo(content: \"m\", length: n, inner: Inner(v: n)), n: n)\n\nfn make_bound(n: i64) -> i64:\n    val m = Memo(content: \"m\", length: n, inner: Inner(v: n))\n    m.inner.v\n\nfn from_local(n: i64) -> Memo:\n    val i = Inner(v: n)\n    Memo(content: \"m\", length: n, inner: i)\n\nfn from_param(i: Inner) -> Memo:\n    Memo(content: \"m\", length: 1, inner: i)\n\nfn from_global() -> Memo:\n    Memo(content: \"m\", length: 1, inner: G_INNER)\n\nfn from_field(h: Holder) -> Memo:\n    Memo(content: \"m\", length: 1, inner: h.inner)\n\nfn from_call(n: i64) -> Memo:\n    Memo(content: \"m\", length: n, inner: mk_inner(n))\n"
+val IN_PLACE_SOURCE = "struct Inner:\n    v: i64\n\nstruct Memo:\n    content: text\n    length: i64\n    inner: Inner\n\nstruct Outer:\n    m: Memo\n    n: i64\n\nstruct Holder:\n    inner: Inner\n\nval G_INNER = Inner(v: 1)\n\nfn mk_inner(n: i64) -> Inner:\n    Inner(v: n)\n\nfn make(n: i64) -> Memo:\n    Memo(content: \"m\", length: n, inner: Inner(v: n))\n\nfn make_nested(n: i64) -> Outer:\n    Outer(m: Memo(content: \"m\", length: n, inner: Inner(v: n)), n: n)\n\nfn make_bound(n: i64) -> i64:\n    val m = Memo(content: \"m\", length: n, inner: Inner(v: n))\n    m.inner.v\n\nfn from_local(n: i64) -> Memo:\n    val i = Inner(v: n)\n    Memo(content: \"m\", length: n, inner: i)\n\nfn from_param(i: Inner) -> Memo:\n    Memo(content: \"m\", length: 1, inner: i)\n\nfn from_global() -> Memo:\n    Memo(content: \"m\", length: 1, inner: G_INNER)\n\nfn from_field(h: Holder) -> Memo:\n    Memo(content: \"m\", length: 1, inner: h.inner)\n\nfn from_call(n: i64) -> Memo:\n    Memo(content: \"m\", length: n, inner: mk_inner(n))\n\nfn value_semantics() -> Memo:\n    var i = Inner(v: 1)\n    val m = Memo(content: \"m\", length: 1, inner: i)\n    i.v = 9\n    m\n"
 
 var _IN_PLACE_MIR: MirModule? = None
 
@@ -84,13 +84,18 @@ describe "inline struct-literal field built in place (#13963 twin pin)":
     it "builds the inline literal of a bound outer in place":
         expect(struct_aggregates("make_bound")[0]).to_equal(2)
 
-    it "pins the twin's sharing for initialisers the seed copies at site F (known gap)":
-        # The seed snapshots these; the twin stores the source block itself (no site-F copy
-        # anywhere). from_local / from_global therefore share the local's / the global's block
-        # with the new Memo. Recorded in the bug doc as a twin gap, not endorsed: a change here
-        # must update the doc.
-        expect(struct_aggregates("from_local")).to_equal([2, 1])
-        expect(struct_aggregates("from_param")).to_equal([2, 0])
-        expect(struct_aggregates("from_global")).to_equal([1, 0])
-        expect(struct_aggregates("from_field")).to_equal([3, 0])
-        expect(struct_aggregates("from_call")).to_equal([1, 0])
+    it "snapshots the initialisers the seed copies at site F (owner decision 2026-12-04)":
+        # Seed `copy_if_value_type` on every declared value-type initialiser except an inline
+        # literal: each of these gets a snapshot block (an Aggregate stored to a slot and reloaded), and the new Memo stores that
+        # reload, never the source block: no struct Aggregate is stored raw (second count 0), where the
+        # base pinned from_local at [2, 1] and from_global at [1, 0]. from_call keeps its copy like the
+        # seed ("a call result may alias a place").
+        expect(struct_aggregates("from_local")).to_equal([3, 0])
+        expect(struct_aggregates("from_param")).to_equal([3, 0])
+        expect(struct_aggregates("from_global")).to_equal([2, 0])
+        expect(struct_aggregates("from_field")).to_equal([4, 0])
+        expect(struct_aggregates("from_call")).to_equal([2, 0])
+
+    it "gives a bound local a distinct block from the stored field":
+        # `var i = Inner(v: 1); val m = Memo(inner: i); i.v = 9`: m.inner must not be i's block.
+        expect(struct_aggregates("value_semantics")).to_equal([3, 0])

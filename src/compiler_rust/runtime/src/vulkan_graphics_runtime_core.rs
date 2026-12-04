@@ -35,7 +35,7 @@ pub(super) use crate::vulkan::surface::Surface;
 pub(super) use crate::vulkan::swapchain::VulkanSwapchain;
 #[cfg(feature = "vulkan")]
 pub(super) use crate::vulkan::sync::{Fence, Semaphore, SemaphorePool};
-#[cfg(feature = "vulkan")]
+#[cfg(feature = "vulkan-window")]
 pub(super) use crate::vulkan::window::WindowManager;
 
 #[cfg(feature = "vulkan")]
@@ -202,6 +202,7 @@ pub(super) struct VulkanState {
     pub descriptor_set_owners: HashMap<i64, (i64, i64)>,
     pub descriptor_set_buffers: HashMap<i64, HashMap<u32, Arc<VulkanBuffer>>>,
     pub semaphore_pool: Option<SemaphorePool>,
+    #[cfg(feature = "vulkan-window")]
     pub window_manager: Option<WindowManager>,
     pub surfaces: HashMap<i64, Arc<Surface>>,
     pub physical_devices: Vec<VulkanPhysicalDevice>,
@@ -247,6 +248,7 @@ impl VulkanState {
             descriptor_set_owners: HashMap::new(),
             descriptor_set_buffers: HashMap::new(),
             semaphore_pool: None,
+            #[cfg(feature = "vulkan-window")]
             window_manager: None,
             surfaces: HashMap::new(),
             physical_devices: Vec::new(),
@@ -286,6 +288,10 @@ impl VulkanState {
     }
 
     pub fn has_device_resources(&self) -> bool {
+        #[cfg(feature = "vulkan-window")]
+        let has_window_manager = self.window_manager.is_some();
+        #[cfg(not(feature = "vulkan-window"))]
+        let has_window_manager = false;
         self.device_generation_quarantined
             || self.async_compute_session_active
             || !self.buffers.is_empty()
@@ -309,7 +315,7 @@ impl VulkanState {
             || !self.descriptor_set_layouts.is_empty()
             || !self.descriptor_sets.is_empty()
             || !self.surfaces.is_empty()
-            || self.window_manager.is_some()
+            || has_window_manager
     }
 
     pub fn cached_cstr(&mut self, value: String) -> *const c_char {
@@ -530,6 +536,7 @@ pub extern "C" fn rt_vulkan_shutdown() -> i64 {
     state.font_graphics_resources.clear();
     state.graphics_pipelines.clear();
     state.render_passes.clear();
+    #[cfg(feature = "vulkan-window")]
     if let Some(manager) = state.window_manager.as_ref() {
         for window in state.swapchain_windows.values() {
             let _ = manager.destroy_window(*window);
@@ -547,7 +554,10 @@ pub extern "C" fn rt_vulkan_shutdown() -> i64 {
     state.fences.clear();
     state.semaphores.clear();
     state.semaphore_pool = None;
-    state.window_manager = None;
+    #[cfg(feature = "vulkan-window")]
+    {
+        state.window_manager = None;
+    }
     state.physical_devices.clear();
     state.device = None;
     state.selected_device_token = 0;

@@ -1,0 +1,399 @@
+# @req REQ-GPU-CONSISTENCY-001 REQ-GPU-CONSISTENCY-002 REQ-GPU-CONSISTENCY-003
+# @cover src/lib/gc_async_mut/gpu/engine2d/engine.spl 80%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_vulkan.spl 80%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_cuda_vulkan.spl 80%
+# @tag: integration, rendering, gpu_offload, metal, vulkan, parity, consistency
+"""Cross-Backend 4-Way Consistency & Parity Integration Specification.
+
+Verifies bit-exact pixel parity across Software/CPU, Metal, Vulkan, and
+metal-on-vulkan emulation; Metal frame-batching (64-primitive command buffer
+consolidation) and Shape->Text->Shape ordering; and uniform capability and
+checked readback composite rejection across Metal, Vulkan, and CudaVulkan.
+"""
+
+use std.spec.{describe, context, it, expect, fail_test}
+use std.spec.step
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend.{Engine2DReadback, engine2d_readback_with_identity}
+use std.gpu.engine2d.backend_capability.{BackendCapability, Engine2dBackendKind}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{BackendProbeResult, backend_probe_initialized_or_note}
+use std.gc_async_mut.gpu.engine2d.backend_metal.{MetalBackend}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan.{VulkanBackend}
+use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend, probe_cuda_vulkan_2d}
+use std.nogc_sync_mut.io.time_ops.{time_now_micros}
+
+fn make_consistency_patch(w: i32, h: i32) -> [u32]:
+    var px: [u32] = []
+    var y: i32 = 0
+    while y < h:
+        var x: i32 = 0
+        while x < w:
+            val r = ((x * 255) / (if w > 1: w - 1 else: 1)) as u32
+            val g = ((y * 255) / (if h > 1: h - 1 else: 1)) as u32
+            val b = 0x77u32
+            val a = if ((x + y) % 4) == 0: 0xAAu32 else: 0xFFu32
+            px.push((a << 24) | (r << 16) | (g << 8) | b)
+            x = x + 1
+        y = y + 1
+    px
+
+fn count_consistency_mismatches(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return -1
+    var diff: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            diff = diff + 1
+        i = i + 1
+    diff
+
+fn render_4way_composite_scene(eng: Engine2D, patch: [u32]):
+    eng.clear(0xFF0F172Au32)
+    eng.draw_rect_filled(4, 4, 52, 32, 0xFF2563EBu32)
+    eng.draw_rect(4, 4, 52, 32, 0xFFFFFFFFu32)
+    eng.draw_rect_thick(60, 4, 30, 24, 0xFF22C55Eu32, 3)
+    eng.draw_rect_blend(16, 16, 48, 28, 0x80EF4444u32)
+    eng.draw_line(4, 42, 60, 56, 0xFFFACC15u32, 2)
+    eng.draw_circle(96, 42, 16, 0xFF38BDF8u32)
+    eng.draw_circle_filled(96, 42, 10, 0xAAEC4899u32)
+    eng.draw_rounded_rect(6, 58, 54, 28, 8, 0xFF10B981u32)
+    eng.draw_rounded_rect_outline(64, 58, 54, 28, 8, 0xFFF97316u32, 2)
+    eng.draw_triangle_filled(12, 92, 52, 94, 30, 122, 0xCC8B5CF6u32)
+    eng.set_clip(48, 88, 44, 34)
+    eng.draw_gradient_rect(44, 86, 52, 38, 0xFF1D4ED8u32, 0xFF9333EAu32)
+    eng.clear_clip()
+    eng.draw_gradient_rect_h(94, 90, 28, 30, 0xFF06B6D4u32, 0xFF14B8A6u32)
+    eng.draw_image(4, 90, 16, 16, patch)
+    eng.draw_image_blend(22, 92, 16, 16, patch)
+    eng.draw_text(8, 12, "4WAY", 0xFFFFFFFFu32, 14)
+
+fn render_shape_text_shape_order(eng: Engine2D):
+    eng.clear(0xFF101824u32)
+    eng.draw_rect_filled(8, 12, 112, 56, 0xFF1E3A8Au32)
+    eng.draw_text(14, 22, "ORDER", 0xFFFFFFFFu32, 14)
+    eng.draw_rect_filled(36, 20, 30, 26, 0xCCEF4444u32)
+    eng.draw_text(14, 48, "NEXT", 0xFF22C55Eu32, 14)
+
+fn draw_64_primitives_on_metal(b: MetalBackend):
+    b.clear(0xFF0F172Au32)
+    var i: i32 = 0
+    while i < 63:
+        val x = (i % 8) * 15 + 2
+        val y = (i / 8) * 15 + 2
+        val kind = i % 7
+        if kind == 0:
+            b.draw_rect_filled(x, y, 12, 10, 0xFF3B82F6u32)
+        elif kind == 1:
+            b.draw_rect(x, y, 12, 10, 0xFFFFFFFFu32)
+        elif kind == 2:
+            b.draw_line(x, y, x + 11, y + 9, 0xFFFACC15u32, 1)
+        elif kind == 3:
+            b.draw_circle(x + 6, y + 5, 4, 0xFF38BDF8u32)
+        elif kind == 4:
+            b.draw_circle_filled(x + 6, y + 5, 4, 0xAAEC4899u32)
+        elif kind == 5:
+            b.draw_rounded_rect(x, y, 12, 10, 3, 0xFF10B981u32)
+        else:
+            b.draw_gradient_rect(x, y, 12, 10, 0xFF1D4ED8u32, 0xFF9333EAu32)
+        i = i + 1
+
+describe "GPU offload Metal, Vulkan, and Emu cross-backend consistency":
+    context "4-way live pixel-exact parity":
+        it "matches 0 pixels across software, cpu/cpu_simd, metal, vulkan, and metal-on-vulkan":
+            # @req REQ-GPU-CONSISTENCY-001
+            step("Render 128x128 composite scene on software oracle")
+            val patch = make_consistency_patch(16, 16)
+            var sw = Engine2D.create_with_backend(128, 128, "software")
+            render_4way_composite_scene(sw, patch)
+            val _sw_sub = sw.submit_batch()
+            sw.present()
+            val oracle = sw.read_pixels()
+            sw.shutdown()
+            expect(oracle.len()).to_equal(16384)
+
+            step("Verify cpu and available cpu_simd emulation lanes match oracle")
+            match Engine2D.create_requested_backend(128, 128, "cpu"):
+                Err(reason): fail_test("Expected cpu backend to initialize: " + reason)
+                Ok(cpu_eng):
+                    var cpu_live: Engine2D = cpu_eng
+                    render_4way_composite_scene(cpu_live, patch)
+                    val _cpu_sub = cpu_live.submit_batch()
+                    cpu_live.present()
+                    val cpu_px = cpu_live.read_pixels()
+                    cpu_live.shutdown()
+                    expect(count_consistency_mismatches(cpu_px, oracle)).to_equal(0)
+
+            val simd_probe = Engine2D.probe_backend_viable("cpu_simd")
+            if backend_probe_initialized_or_note(simd_probe):
+                match Engine2D.create_requested_backend(128, 128, "cpu_simd"):
+                    Err(reason): fail_test("Expected cpu_simd backend to initialize: " + reason)
+                    Ok(simd_eng):
+                        var simd_live: Engine2D = simd_eng
+                        render_4way_composite_scene(simd_live, patch)
+                        val _simd_sub = simd_live.submit_batch()
+                        simd_live.present()
+                        val simd_px = simd_live.read_pixels()
+                        simd_live.shutdown()
+                        expect(count_consistency_mismatches(simd_px, oracle)).to_equal(0)
+
+            step("Verify live Metal GPU lane when Metal is initialized")
+            var metal_px: [u32] = []
+            var metal_exercised = false
+            val metal_probe = Engine2D.probe_backend_viable("metal")
+            if backend_probe_initialized_or_note(metal_probe):
+                var m_eng = Engine2D.create_with_backend_fast(128, 128, "metal")
+                expect(m_eng.backend_name()).to_equal("metal")
+                render_4way_composite_scene(m_eng, patch)
+                val _m_sub = m_eng.submit_batch()
+                val m_rb = m_eng.read_pixels_with_source()
+                var cpu_reason = ""
+                if val Some(mb) = m_eng.metal_backend:
+                    cpu_reason = mb.cpu_composite_reason_in_frame()
+                m_eng.shutdown()
+                expect(m_rb.source).to_equal("device_readback")
+                expect(cpu_reason).to_equal("")
+                expect(m_rb.backend_handle).to_be_greater_than(0)
+                expect(m_rb.device_identity).to_be_greater_than(0)
+                expect(count_consistency_mismatches(m_rb.pixels, oracle)).to_equal(0)
+                metal_px = m_rb.pixels
+                metal_exercised = true
+                print "[lane] metal: exercised source={m_rb.source} handle={m_rb.backend_handle}"
+            else:
+                print "[lane] metal: not exercised (probe not initialized: {metal_probe.reason})"
+
+            step("Verify live Vulkan GPU lane against software and Metal")
+            val vk_probe = Engine2D.probe_backend_viable("vulkan")
+            if backend_probe_initialized_or_note(vk_probe):
+                match Engine2D.create_requested_backend(128, 128, "vulkan"):
+                    Err(reason): fail_test("Expected initialized vulkan backend: " + reason)
+                    Ok(vk_eng):
+                        var vk_live: Engine2D = vk_eng
+                        expect(vk_live.backend_name()).to_equal("vulkan")
+                        render_4way_composite_scene(vk_live, patch)
+                        val _vk_sub = vk_live.submit_batch()
+                        val vk_rb = vk_live.read_pixels_with_source()
+                        vk_live.shutdown()
+                        expect(vk_rb.source).to_equal("device_readback")
+                        expect(vk_rb.backend_handle).to_be_greater_than(0)
+                        expect(vk_rb.device_identity).to_be_greater_than(0)
+                        expect(count_consistency_mismatches(vk_rb.pixels, oracle)).to_equal(0)
+                        if metal_exercised:
+                            expect(count_consistency_mismatches(vk_rb.pixels, metal_px)).to_equal(0)
+                        print "[lane] vulkan: exercised source={vk_rb.source} handle={vk_rb.backend_handle}"
+            else:
+                print "[lane] vulkan: not exercised (probe not initialized: {vk_probe.reason})"
+
+            step("Verify metal-on-vulkan emulation lane against software and Metal")
+            val mv_probe = Engine2D.probe_backend_viable("metal-on-vulkan")
+            if backend_probe_initialized_or_note(mv_probe):
+                match Engine2D.create_requested_backend(128, 128, "metal-on-vulkan"):
+                    Err(reason): fail_test("Expected initialized metal-on-vulkan backend: " + reason)
+                    Ok(mv_eng):
+                        var mv_live: Engine2D = mv_eng
+                        expect(mv_live.backend_name()).to_equal("metal-on-vulkan")
+                        render_4way_composite_scene(mv_live, patch)
+                        val _mv_sub = mv_live.submit_batch()
+                        val mv_rb = mv_live.read_pixels_with_source()
+                        mv_live.shutdown()
+                        expect(mv_rb.source).to_equal("device_readback")
+                        expect(mv_rb.backend_handle).to_be_greater_than(0)
+                        expect(mv_rb.device_identity).to_be_greater_than(0)
+                        expect(count_consistency_mismatches(mv_rb.pixels, oracle)).to_equal(0)
+                        if metal_exercised:
+                            expect(count_consistency_mismatches(mv_rb.pixels, metal_px)).to_equal(0)
+                        print "[lane] metal-on-vulkan: exercised source={mv_rb.source} handle={mv_rb.backend_handle}"
+            else:
+                print "[lane] metal-on-vulkan: not exercised (probe not initialized: {mv_probe.reason})"
+
+    context "Metal frame-batching and Shape->Text->Shape ordering":
+        it "batches 64 primitives into 1 command buffer with 0 pixel diff":
+            # @req REQ-GPU-CONSISTENCY-002
+            step("Verify uninitialized MetalBackend command buffer counters start at zero")
+            var m_zero = MetalBackend.create()
+            expect(m_zero.current_frame_cmd_buffers()).to_equal(0)
+            expect(m_zero.last_submitted_cmd_buffers()).to_equal(0)
+
+            val metal_probe = Engine2D.probe_backend_viable("metal")
+            if backend_probe_initialized_or_note(metal_probe):
+                step("Draw 64-primitive frame with Metal frame batching enabled")
+                var b_batch = MetalBackend.create()
+                expect(b_batch.init(128, 128)).to_equal(true)
+                b_batch.use_gpu_only()
+                b_batch.set_frame_batching(true)
+                val tb0 = time_now_micros()
+                draw_64_primitives_on_metal(b_batch)
+                val pre_batched = b_batch.current_frame_cmd_buffers()
+                b_batch.present()
+                val tb1 = time_now_micros()
+                val submitted_batched = b_batch.last_submitted_cmd_buffers()
+                val rb_batched = b_batch.read_pixels_with_source()
+                val reason_batched = b_batch.cpu_composite_reason_in_frame()
+                b_batch.shutdown()
+
+                step("Draw identical 64-primitive frame with Metal frame batching disabled")
+                var b_unbatch = MetalBackend.create()
+                expect(b_unbatch.init(128, 128)).to_equal(true)
+                b_unbatch.use_gpu_only()
+                b_unbatch.set_frame_batching(false)
+                val tu0 = time_now_micros()
+                draw_64_primitives_on_metal(b_unbatch)
+                val pre_unbatched = b_unbatch.current_frame_cmd_buffers()
+                b_unbatch.present()
+                val tu1 = time_now_micros()
+                val submitted_unbatched = b_unbatch.last_submitted_cmd_buffers()
+                val rb_unbatched = b_unbatch.read_pixels_with_source()
+                val reason_unbatched = b_unbatch.cpu_composite_reason_in_frame()
+                b_unbatch.shutdown()
+
+                expect(rb_batched.source).to_equal("device_readback")
+                expect(rb_unbatched.source).to_equal("device_readback")
+                expect(reason_batched).to_equal("")
+                expect(reason_unbatched).to_equal("")
+                expect(pre_batched).to_equal(0)
+                expect(pre_unbatched).to_equal(64)
+                expect(submitted_batched).to_equal(1)
+                expect(submitted_unbatched).to_equal(64)
+                expect(count_consistency_mismatches(rb_batched.pixels, rb_unbatched.pixels)).to_equal(0)
+                val batched_us = tb1 - tb0
+                val unbatched_us = tu1 - tu0
+                print "[metal-batch] batched_us={batched_us} unbatched_us={unbatched_us} cmds={submitted_batched} vs {submitted_unbatched}"
+            else:
+                print "[metal-batch] not exercised (probe not initialized: {metal_probe.reason})"
+
+        it "preserves Shape->Text->Shape z-ordering on Metal and Vulkan vs software":
+            # @req REQ-GPU-CONSISTENCY-002
+            step("Render overlapping Shape->Text->Shape sequence on software oracle")
+            var sw = Engine2D.create_with_backend(128, 128, "software")
+            render_shape_text_shape_order(sw)
+            val _sw_sub = sw.submit_batch()
+            sw.present()
+            val oracle = sw.read_pixels()
+            sw.shutdown()
+
+            val metal_probe = Engine2D.probe_backend_viable("metal")
+            if backend_probe_initialized_or_note(metal_probe):
+                match Engine2D.create_requested_backend(128, 128, "metal"):
+                    Err(reason): fail_test("Expected initialized metal backend: " + reason)
+                    Ok(m_eng):
+                        var m_live: Engine2D = m_eng
+                        expect(m_live.backend_name()).to_equal("metal")
+                        render_shape_text_shape_order(m_live)
+                        val _m_sub = m_live.submit_batch()
+                        val m_rb = m_live.read_pixels_with_source()
+                        m_live.shutdown()
+                        expect(m_rb.source).to_equal("device_readback")
+                        expect(count_consistency_mismatches(m_rb.pixels, oracle)).to_equal(0)
+
+            val vk_probe = Engine2D.probe_backend_viable("vulkan")
+            if backend_probe_initialized_or_note(vk_probe):
+                match Engine2D.create_requested_backend(128, 128, "vulkan"):
+                    Err(reason): fail_test("Expected initialized vulkan backend: " + reason)
+                    Ok(vk_eng):
+                        var vk_live: Engine2D = vk_eng
+                        render_shape_text_shape_order(vk_live)
+                        val _vk_sub = vk_live.submit_batch()
+                        val vk_rb = vk_live.read_pixels_with_source()
+                        vk_live.shutdown()
+                        expect(vk_rb.source).to_equal("device_readback")
+                        expect(count_consistency_mismatches(vk_rb.pixels, oracle)).to_equal(0)
+
+    context "Cross-backend capability and checked composite consistency":
+        it "fails closed on uninitialized and poisoned Metal, Vulkan, and CudaVulkan backends":
+            # @req REQ-GPU-CONSISTENCY-003
+            step("Check uninitialized MetalBackend capability and gpu_only readback")
+            var m_uninit = MetalBackend.create()
+            val m_cap = m_uninit.capability()
+            expect(m_cap.kind.to_text()).to_equal("software-emulation")
+            expect(m_cap.device_present).to_equal(false)
+            expect(m_cap.accelerated_ops.len()).to_equal(0)
+            m_uninit.use_gpu_only()
+            expect(m_uninit.read_pixels_with_source().source).to_equal("completion_unknown")
+
+            step("Check uninitialized and completion_unknown VulkanBackend capability")
+            var vk_uninit = VulkanBackend.create()
+            val vk_cap = vk_uninit.capability()
+            expect(vk_cap.kind.to_text()).to_equal("software-emulation")
+            expect(vk_cap.device_present).to_equal(false)
+            expect(vk_cap.accelerated_ops.len()).to_equal(0)
+            vk_uninit.mark_completion_unknown()
+            expect(vk_uninit.capability().kind.to_text()).to_equal("software-emulation")
+            expect(vk_uninit.read_pixels_with_source().source).to_equal("completion_unknown")
+
+            step("Check uninitialized and poisoned CudaVulkanBackend capability and checked blend")
+            val px64: [u32] = [0xFF112233u32; 64]
+            var cv_uninit = CudaVulkanBackend.create()
+            val cv_cap = cv_uninit.capability()
+            expect(cv_cap.kind.to_text()).to_equal("software-emulation")
+            expect(cv_cap.device_present).to_equal(false)
+            expect(cv_cap.accelerated_ops.len()).to_equal(0)
+            cv_uninit._poison_frame("consistency-test")
+            expect(cv_uninit.capability().kind.to_text()).to_equal("software-emulation")
+            expect(cv_uninit.read_pixels_with_source().source).to_equal("completion_unknown")
+            expect(cv_uninit.draw_image_blend_checked(0, 0, 8, 8, px64, 500)).to_equal(false)
+
+        it "reports RealGpu capability and rejects invalid readbacks in draw_ir_composite_readback":
+            # @req REQ-GPU-CONSISTENCY-003
+            val px64: [u32] = [0xFF112233u32; 64]
+            val bad_source_rb = engine2d_readback_with_identity(px64, "cpu_mirror", 123, 1)
+            val bad_handle_rb = engine2d_readback_with_identity(px64, "device_readback", 0, 1)
+            val bad_identity_rb = engine2d_readback_with_identity(px64, "device_readback", 123, 0)
+
+            step("Verify non-GPU software engine rejects backend-checked image blends")
+            var sw = Engine2D.create_with_backend(32, 32, "software")
+            expect(sw.draw_vulkan_image_blend_checked(0, 0, 8, 8, px64, 500)).to_equal(false)
+            expect(sw.draw_metal_image_blend_checked(0, 0, 8, 8, px64, 500)).to_equal(false)
+            expect(sw.draw_cuda_vulkan_image_blend_checked(0, 0, 8, 8, px64, 500)).to_equal(false)
+            sw.shutdown()
+
+            val metal_probe = Engine2D.probe_backend_viable("metal")
+            if backend_probe_initialized_or_note(metal_probe):
+                var m_eng = Engine2D.create_with_backend_fast(64, 64, "metal")
+                expect(m_eng.capability.kind.to_text()).to_equal("real-gpu")
+                expect(m_eng.capability.device_present).to_equal(true)
+                expect(m_eng.capability.accelerated_ops.len()).to_be_greater_than(0)
+                expect(m_eng.draw_ir_composite_readback(0, 0, 8, 8, bad_source_rb, 500)).to_equal(false)
+                expect(m_eng.draw_ir_composite_readback(0, 0, 8, 8, bad_handle_rb, 500)).to_equal(false)
+                expect(m_eng.draw_ir_composite_readback(0, 0, 8, 8, bad_identity_rb, 500)).to_equal(false)
+                m_eng.shutdown()
+
+            val vk_probe = Engine2D.probe_backend_viable("vulkan")
+            if backend_probe_initialized_or_note(vk_probe):
+                match Engine2D.create_requested_backend(64, 64, "vulkan"):
+                    Err(reason): fail_test("Expected initialized vulkan backend: " + reason)
+                    Ok(vk_eng):
+                        var vk_live: Engine2D = vk_eng
+                        expect(vk_live.capability.kind.to_text()).to_equal("real-gpu")
+                        expect(vk_live.capability.device_present).to_equal(true)
+                        expect(vk_live.capability.accelerated_ops.len()).to_be_greater_than(0)
+                        expect(vk_live.draw_ir_composite_readback(0, 0, 8, 8, bad_source_rb, 500)).to_equal(false)
+                        expect(vk_live.draw_ir_composite_readback(0, 0, 8, 8, bad_handle_rb, 500)).to_equal(false)
+                        expect(vk_live.draw_ir_composite_readback(0, 0, 8, 8, bad_identity_rb, 500)).to_equal(false)
+                        vk_live.shutdown()
+
+            val mv_probe = Engine2D.probe_backend_viable("metal-on-vulkan")
+            if backend_probe_initialized_or_note(mv_probe):
+                match Engine2D.create_requested_backend(64, 64, "metal-on-vulkan"):
+                    Err(reason): fail_test("Expected initialized metal-on-vulkan backend: " + reason)
+                    Ok(mv_eng):
+                        var mv_live: Engine2D = mv_eng
+                        expect(mv_live.backend_name()).to_equal("metal-on-vulkan")
+                        expect(mv_live.capability.kind.to_text()).to_equal("real-gpu")
+                        expect(mv_live.draw_ir_composite_readback(0, 0, 8, 8, bad_source_rb, 500)).to_equal(false)
+                        expect(mv_live.draw_ir_composite_readback(0, 0, 8, 8, bad_handle_rb, 500)).to_equal(false)
+                        expect(mv_live.draw_ir_composite_readback(0, 0, 8, 8, bad_identity_rb, 500)).to_equal(false)
+                        mv_live.shutdown()
+
+            val cv_probe = probe_cuda_vulkan_2d()
+            if backend_probe_initialized_or_note(cv_probe):
+                match Engine2D.create_requested_backend(64, 64, "cuda_vulkan"):
+                    Err(reason): fail_test("Expected initialized cuda_vulkan backend: " + reason)
+                    Ok(cv_eng):
+                        var cv_live: Engine2D = cv_eng
+                        expect(cv_live.capability.kind.to_text()).to_equal("real-gpu")
+                        expect(cv_live.capability.device_present).to_equal(true)
+                        expect(cv_live.capability.accelerated_ops.len()).to_be_greater_than(0)
+                        expect(cv_live.draw_ir_composite_readback(0, 0, 8, 8, bad_source_rb, 500)).to_equal(false)
+                        expect(cv_live.draw_ir_composite_readback(0, 0, 8, 8, bad_handle_rb, 500)).to_equal(false)
+                        expect(cv_live.draw_ir_composite_readback(0, 0, 8, 8, bad_identity_rb, 500)).to_equal(false)
+                        cv_live.shutdown()

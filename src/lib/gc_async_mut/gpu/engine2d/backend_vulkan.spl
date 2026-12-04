@@ -19,6 +19,10 @@
 #   use std.gpu.engine2d.backend_vulkan.{VulkanBackend}
 
 use std.gc_async_mut.gpu.engine2d.backend.{RenderBackend, Engine2DExtended, Engine2DReadback, engine2d_readback, engine2d_readback_with_identity}
+use std.gpu.engine2d.backend_capability.{
+    BackendCapability, Engine2dBackendKind, backend_capability_default,
+    OP_GLYPH_ATLAS_BLIT, OP_DRAW_GRADIENT_RECT, OP_DRAW_ROUNDED_RECT, OP_DRAW_IMAGE
+}
 use std.gpu.engine2d.color.{rgba, rgb, color_r, color_g, color_b, color_a, blend_solid}
 use std.gpu.engine2d.glyph.{glyph_height, glyph_advance, render_text_to_buffer}
 use std.gpu.engine2d.helpers_text.{text_blit_buffer}
@@ -1733,6 +1737,12 @@ impl RenderBackend for VulkanBackend:
                 self.mark_cpu_fallback("masked-rect-size-overflow")
                 return
             val masked_pixels: [u32] = [color; w * h]
+            if color_a(color) < 255:
+                # Translucent: SRC_OVER through the blend path, which still
+                # honours the mask (REQ-LIB-GPU-VKMASK-002). A copy would
+                # overwrite the destination with the raw translucent colour.
+                self.draw_image_blend(x, y, w, h, masked_pixels)
+                return
             self.draw_image(x, y, w, h, masked_pixels)
             return
         val pc = _pack_rect_pc(x, y, w, h, color, self.w, self.h, self.clip_x, self.clip_y, self.clip_w, self.clip_h, self.clip_enabled)
@@ -4069,6 +4079,27 @@ impl Engine2DExtended for VulkanBackend:
         if text_buf.is_empty():
             return
         self.draw_image(x, y, text_buf.width, text_buf.height, text_buf.pixels)
+
+impl VulkanBackend:
+    fn capability() -> BackendCapability:
+        if (self.initialized and not self.completion_unknown and
+            not self.cpu_fallback_host_surface and self.d_framebuffer > 0):
+            var ops: [text] = []
+            if self.pipe_gradient != 0 or self.session.pipe_gradient != 0:
+                ops.push(OP_DRAW_GRADIENT_RECT)
+            if self.pipe_rounded_rect != 0 or self.session.pipe_rounded_rect != 0:
+                ops.push(OP_DRAW_ROUNDED_RECT)
+            if self.pipe_blit != 0 or self.session.pipe_blit != 0:
+                ops.push(OP_DRAW_IMAGE)
+            if self.session.pipe_font_atlas != 0:
+                ops.push(OP_GLYPH_ATLAS_BLIT)
+            if ops.len() > 0:
+                return BackendCapability(
+                    kind: Engine2dBackendKind.RealGpu,
+                    device_present: true,
+                    accelerated_ops: ops
+                )
+        backend_capability_default()
 
 # ---------------------------------------------------------------------------
 # Draw-kind census (process-global, instrumentation only)
