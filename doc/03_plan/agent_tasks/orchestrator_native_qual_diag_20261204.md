@@ -168,6 +168,11 @@ guest provision for no new signal.
   `doc/08_tracking/bug/scv_first_chunk_staging_removed_p4_2026-12-01.md`.
   Which value is mis-tagged, and whether `final5` carries 39faf6bdd6a, are
   not established. The clean-P4 tree orders recover before staging.
+  Update 2026-12-04: the mis-tagged value is `parse_i64()` + `!`
+  (`rt_unwrap_or_self` returns the tagged word). The fix is `f763c570503`,
+  which is on `release/1.0.0` and NOT in the clean-P4 tree `fb57212a678`. See
+  the bug doc section "Root cause located". `final5` does not carry
+  39faf6bdd6a: its reaper has no `getpid` call.
 - **F2 MC/DC manifest blows the cap (binary, `final5`; TODO 510).**
   `host_identity_v1_spec`: 10 GiB OOM, 18 GiB OOM (16.8 GB, runner's 16 GB
   per-test limit), 4.5 GB with `SIMPLE_MCDC_INCLUDE=no/such/dir`. Fixed in the
