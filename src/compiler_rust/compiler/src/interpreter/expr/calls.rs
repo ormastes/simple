@@ -15,14 +15,21 @@ use super::super::{
 };
 
 /// `Name.Variant` for an enum `Name` reached through a flat `Name` that is a
-/// class constructor. Scopes, in order: the enum the calling module sees, the
-/// module-local `enums`, `BLOCK_SCOPED_ENUMS`, then the cross-module
-/// `GLOBAL_ENUMS` registry. `None` when no such enum declares `variant`.
+/// class constructor whose class declares no member `variant`. Scopes, in
+/// order: the enum the calling module sees, the module-local `enums`,
+/// `BLOCK_SCOPED_ENUMS`, then the cross-module `GLOBAL_ENUMS` registry.
+/// `None` when no such enum declares `variant`.
 fn enum_variant_of_name(name: &str, variant: &str, enums: &Enums) -> Option<Value> {
     let enum_def = crate::interpreter::owner_module_enum(name)
         .or_else(|| enums.get(name).cloned())
         .or_else(|| BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow().get(name).cloned()))
         .or_else(|| GLOBAL_ENUMS.with(|cell| cell.borrow().get(name).cloned()))?;
+    enum_variant_value(&enum_def, name, variant)
+}
+
+/// The value `Name.variant` denotes for `enum_def`: the unit variant, or the
+/// constructor of a payload variant. `None` when it declares no `variant`.
+fn enum_variant_value(enum_def: &simple_parser::ast::EnumDef, name: &str, variant: &str) -> Option<Value> {
     let declared = enum_def.variants.iter().find(|v| v.name == variant)?;
     if declared.fields.as_ref().is_some_and(|f| !f.is_empty()) {
         Some(Value::EnumVariantConstructor {
@@ -1129,8 +1136,11 @@ pub(super) fn eval_call_expr(
                         // No class in scope: the flat `Name` is another module's
                         // class while the caller sees an enum `Name`
                         // (`resolve_class_in_scope` answers `None` for exactly
-                        // that), so `Name.Variant` is that enum's variant.
-                        if let Some(variant) = enum_variant_of_name(class_name, field, enums) {
+                        // that), so `Name.Variant` is that enum's variant. Only the
+                        // enum the caller sees answers: a bare-name registry hit
+                        // could be any module's enum, and a miss is E1014.
+                        let scoped = crate::interpreter::owner_module_enum(class_name);
+                        if let Some(variant) = scoped.and_then(|def| enum_variant_value(&def, class_name, field)) {
                             return Ok(Some(variant));
                         }
                         // E1014 - Unknown Class

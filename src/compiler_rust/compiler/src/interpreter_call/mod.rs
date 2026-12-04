@@ -399,7 +399,17 @@ fn scoped_static_name(class: &str, method: &str, functions: &HashMap<String, Arc
 /// that name through `evaluate_identifier_user_call` scores every overload, as
 /// `Type__m(..)` does. `None` when no such function is registered.
 pub(crate) fn mangled_static_name(type_name: &str, method_name: &str, functions: &HashMap<String, Arc<FunctionDef>>) -> Option<String> {
-    let plain = format!("{type_name}__{method_name}");
+    mangled_static_name_from(format!("{type_name}__{method_name}"), type_name, method_name, functions)
+}
+
+/// [`mangled_static_name`] for a caller that already built `plain`
+/// (`<type_name>__<method_name>`).
+pub(crate) fn mangled_static_name_from(
+    plain: String,
+    type_name: &str,
+    method_name: &str,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+) -> Option<String> {
     let mangled = if crate::interpreter::enum_name_is_shared(type_name)
         || crate::interpreter::class_name_is_shared(type_name)
         || crate::interpreter::is_shared_enum_static(&plain)
@@ -1522,6 +1532,14 @@ pub(crate) fn call_value_as_callable_once(
             // recursive nested `fn` would fail with `variable <name> not found`
             // unless it is bound here. Only fills a name the captured scope does not
             // already define, so an outer binding of the same name still wins.
+            // A block-local enum's static: rebind its whole static group
+            // against this closure's scope, so siblings and recursion reached
+            // from its body resolve to the same group at every hop.
+            if captured_env.is_local(&fn_name) {
+                if let Some((enum_name, _)) = fn_name.split_once("__") {
+                    crate::interpreter::bind_block_enum_group(enum_name, &captured_env, &mut captured_env_clone);
+                }
+            }
             if !captured_env_clone.contains_key(&fn_name) {
                 captured_env_clone.insert(
                     fn_name.clone(),

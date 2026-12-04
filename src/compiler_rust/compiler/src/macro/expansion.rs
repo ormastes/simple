@@ -240,6 +240,16 @@ fn expand_user_macro_inner(
                     Control::Break(..) | Control::Continue(_) => {}
                     Control::Next => {}
                 }
+                // An emitted enum is a module item: `exec_node` binds its
+                // statics only in `local_env`, which ends with this expansion,
+                // so publish them in the module-wide table as `Enum__m`.
+                if let simple_parser::ast::Node::Enum(e) = &hygienic_node {
+                    for method in &e.methods {
+                        if method.is_static || !method.params.iter().any(|p| p.name == "self") {
+                            functions.insert(format!("{}__{}", e.name, method.name), Arc::new(method.clone()));
+                        }
+                    }
+                }
             }
         }
     }

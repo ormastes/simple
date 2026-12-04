@@ -187,3 +187,113 @@ main = captured
     );
     assert_eq!(eval(&source), 1103);
 }
+
+/// A module-level `Opt` whose `cnt`/`c`/`a`/`b` answer with large numbers, so
+/// any hop that escapes the block group shows in the result.
+const MODULE_OPT_CHAIN: &str = "enum Opt:
+    Yes
+    No
+    static fn c() -> i64:
+        9000
+    static fn cnt(n: i64) -> i64:
+        5000
+    static fn a() -> i64:
+        7000
+    static fn b() -> i64:
+        8000
+";
+
+/// The block-local `Opt`, indented for a function body (`pad` = 4) or an `it`
+/// body (`pad` = 8): `cnt(n)` recurses and calls its sibling `c` at every
+/// level, and `a -> b -> c` is a three-link chain through both spellings.
+fn local_opt_chain(pad: usize) -> String {
+    let body = "enum Opt:
+    Yes
+    No
+    static fn c() -> i64:
+        1
+    static fn cnt(n: i64) -> i64:
+        if n == 0:
+            return 0
+        Opt.cnt(n - 1) + Opt.c()
+    static fn a() -> i64:
+        Opt.b() + 100
+    static fn b() -> i64:
+        Opt__c() + 10";
+    let indent = " ".repeat(pad);
+    body.lines().map(|line| format!("{indent}{line}")).collect::<Vec<_>>().join("\n")
+}
+
+fn function_local_chain(module: &str) -> String {
+    format!(
+        "{module}
+fn local() -> i64:
+{}
+    if Opt.cnt(3) != 3:
+        return 1
+    if Opt__cnt(2) != 2:
+        return 2
+    if Opt.a() != 111:
+        return 3
+    if Opt__a() != 111:
+        return 4
+    0
+
+fn main() -> i64:
+    local()
+",
+        local_opt_chain(4)
+    )
+}
+
+fn it_block_chain(module: &str) -> String {
+    format!(
+        "{module}
+var captured = 0
+describe \"g\":
+    it \"x\":
+{}
+        captured = Opt.cnt(3) * 1000 + Opt.a()
+main = captured
+",
+        local_opt_chain(8)
+    )
+}
+
+#[test]
+fn function_local_recursion_calls_sibling_at_every_level() {
+    assert_eq!(eval(&function_local_chain("")), 0);
+}
+
+#[test]
+fn function_local_recursion_and_chain_beside_module_namesake() {
+    assert_eq!(eval(&function_local_chain(MODULE_OPT_CHAIN)), 0);
+}
+
+#[test]
+fn it_block_recursion_and_chain() {
+    assert_eq!(eval(&it_block_chain("")), 3111);
+}
+
+#[test]
+fn it_block_recursion_and_chain_beside_module_namesake() {
+    assert_eq!(eval(&it_block_chain(MODULE_OPT_CHAIN)), 3111);
+}
+
+#[test]
+fn macro_emitted_enum_statics_stay_module_visible() {
+    let source = "macro mk() -> (returns result: i64):
+    emit result:
+        enum Opt:
+            Yes
+            No
+            static fn make() -> i64:
+                7
+
+mk!()
+
+fn main() -> i64:
+    Opt__make()
+";
+    assert_eq!(eval(source), 7);
+}
