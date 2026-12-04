@@ -2,8 +2,8 @@
 
 **Status:** fix in review (`work/hir-cache-publish-fix-20261204`): the fatal
 classification is removed and the refusing half is now reported. The failing
-syscall/errno is still unknown. The probe below could not reach it from
-outside the process, and the failure is transient for identical input.
+syscall/errno is still unknown. `strace -f` cannot run the sharded build (see
+the probe below). An in-process route is still untried.
 
 **Renamed.** This was requested as
 `hir_shard_cache_publication_io_refusal_stale_state_2026-12-04.md`. The
@@ -142,7 +142,14 @@ none reached the HIR pass:
    coordinator supervises its workers through ptrace, so a worker that is
    already traced cannot start. **`strace -f` cannot run P4 HIR sharding at
    all.**
-3. `LD_PRELOAD` is not an option either. The HIR worker environment is a
+3. **Untried in-process route.** The coordinator also lowers modules in
+   process. The wa4 main-path `io-write` came at done=16, elapsed 1298 s,
+   before the shard fatal at about 1457 s, and the coordinator's own stderr
+   reaches the log. Tracing only the coordinator (no `-f`) avoids the worker
+   ptrace conflict. That needs a `--p3b-bin` wrapper, which the workers
+   re-exec as well, and only the initial thread is traced, so it was not
+   attempted here.
+4. `LD_PRELOAD` is not an option either. The HIR worker environment is a
    strict allowlist (`worker_hir_environment_key_admitted_v1`), and
    `ptrace_scope=1` / `perf_event_paranoid=4` rule out attaching.
 
@@ -151,12 +158,15 @@ Environment facts recorded inside the scope: `ulimit -n` 500000, `ulimit -u`
 (`/dev/nvme0n1p2`, 2.5T free). EMFILE, ENOSPC and EXDEV are therefore not
 plausible, and no environment or limit change is indicated.
 
-**The failure is transient for identical input.** run1's first `io-write`
-was key `dc1ff8937ce7...parser-v4.hir`, at elapsed 1122 s (about 20:13 on
+**The same key was published later.** run1's first `io-write` was key
+`dc1ff8937ce7...parser-v4.hir`, at elapsed 1122 s (about 20:13 on
 2026-12-03). That exact key is present in the run1-3 cache dir with mtime
-`2026-12-03 22:34:06`, so the same content was published successfully later
-in the same run. A deterministic codec rejection of that blob (for example
-invalid UTF-8) is therefore ruled out. What remains is a transient native
+`2026-12-03 22:34:06`, so an entry under the same key was published 2h20m
+later in the same run, probably by another process. The bytes are not
+proven equal, and this does not show that an immediate same-process retry
+succeeds. It makes a deterministic, content-determined codec rejection
+unlikely. The non-fatal fallback is what unblocks P4; the retry is a cheap
+extra. What remains is a transient native
 refusal, or a nondeterministic in-process one (an allocation failure in the
 UTF-8 round trip of `file_atomic_write_encoded_text`, or a null handle at the
 `rt_file_atomic_write` text crossing). strace could not have split the
@@ -181,7 +191,16 @@ in-process family anyway.
   `hir_shard_store_refusal_note_v1` names the class and the retry. A single
   publication failure can no longer cancel the pool.
 - `file_ops.spl`: `file_atomic_write_status` (0 ok, 1 codec, 2 native) keeps
-  the split that `file_atomic_write` collapses to `false`.
+  the split that `file_atomic_write` collapses to `false`. It uses explicit
+  returns (no nested `match` value join). The same shapes, built natively
+  with the P3b builder (`--backend=llvm`), print the expected class and
+  retry count.
+- **Visibility limit:** a shard worker's stderr is not transported on this
+  host. No worker `[hir-shard] ...` note appears in any of the four P4 logs,
+  so the worker-side note is not visible there. The class is visible through
+  the main build: after the fallback it re-lowers and re-stores the same key,
+  and if that publication also fails, its summary and first-failure line
+  carry `io_class=`.
 - **Not covered:** errno. `rt_file_atomic_write` returns a bool in both
   runtimes, and a new or changed `rt_*` would also need a Rust-seed twin
   (rt dual-implementation gate). If the next P4 run reports
@@ -196,5 +215,5 @@ I/O), a negative case (a tampered entry is still rejected on load) and the
 lowering contract. `hir_cache_store_failure_reported_spec`,
 `cache_relaunch_eviction_reuse_spec` and `hir_cache_concurrent_store_spec`
 still pass. `test/02_integration/compiler/driver/hir_shard_scope_reclaim_spec.spl`
-is updated to the new contract (a blocked entry builds, runs and logs the
-note). It needs a rebuilt pure-Simple `SIMPLE_BINARY` and was not run here.
+is updated to the new contract (a blocked entry builds and runs, and the main
+summary names `io_class=native`). It needs a rebuilt pure-Simple `SIMPLE_BINARY` and was not run here.
