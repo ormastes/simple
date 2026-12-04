@@ -677,6 +677,16 @@ impl<'a> MirLowerer<'a> {
                         self.struct_release_ready.insert(local_idx);
                     }
 
+                    // ...or a fresh array of structs: the register is the
+                    // result of the plain fresh-array call, or the `ArrayLit`
+                    // just emitted for the literal, stored with no copy.
+                    if vreg == raw_vreg
+                        && self.struct_return_releases.array_locals.contains_key(&local_idx)
+                        && self.fresh_array_stored(val, vreg)?
+                    {
+                        self.struct_release_ready.insert(local_idx);
+                    }
+
                     // Never two release mechanisms for one slot: a local the
                     // returned-struct pass frees is not also block-released.
                     if self.block_array_release
@@ -1863,6 +1873,18 @@ impl<'a> MirLowerer<'a> {
                             .unwrap_or_default();
                         self.emit_guarded_struct_free_with_inner(vreg, expr.ty, &inner)?;
                     }
+                    self.last_expr_value = None;
+                    return Ok(());
+                }
+                // The same for a discarded fresh-array call: nothing holds the
+                // array or its elements.
+                if self
+                    .struct_return_releases
+                    .discarded_array_calls
+                    .contains(&(stmt as *const HirStmt as usize))
+                    && self.is_plain_fresh_array_call(expr, vreg)
+                {
+                    self.emit_fresh_array_release(vreg, true)?;
                     self.last_expr_value = None;
                     return Ok(());
                 }
@@ -3443,6 +3465,173 @@ impl<'a> MirLowerer<'a> {
                 .is_some_and(|(n, r)| n == name && *r == result)
     }
 
+    /// `expr` is a direct call to a fresh-array function (`fresh_array_returns`)
+    /// that lowered through the plain call arm into exactly `result`.
+    pub(super) fn is_plain_fresh_array_call(&self, expr: &HirExpr, result: VReg) -> bool {
+        let HirExprKind::Call { func, .. } = &expr.kind else {
+            return false;
+        };
+        let HirExprKind::Global(name) = &func.kind else {
+            return false;
+        };
+        self.fresh_array_returns.get(name) == Some(&expr.ty)
+            && self
+                .last_plain_call
+                .as_ref()
+                .is_some_and(|(n, r)| n == name && *r == result)
+    }
+
+    /// The initializer `val` of a planned fresh-array local was stored as
+    /// `vreg`: the plain call's result, or the `ArrayLit` of this literal.
+    fn fresh_array_stored(&mut self, val: &HirExpr, vreg: VReg) -> MirLowerResult<bool> {
+        match &val.kind {
+            HirExprKind::Call { .. } => Ok(self.is_plain_fresh_array_call(val, vreg)),
+            HirExprKind::Array(_) => self.with_func(|func, current_block| {
+                func.block_mut(current_block).is_some_and(|block| {
+                    block
+                        .instructions
+                        .iter()
+                        .rev()
+                        .any(|i| matches!(i, MirInst::ArrayLit { dest, .. } if *dest == vreg))
+                })
+            }),
+            _ => Ok(false),
+        }
+    }
+
+    /// Free the fresh array held in `array` when it dies: with `elements`,
+    /// first each element's outer block (behind the heap-tag check; the array
+    /// alone holds them), then the buffer through `rt_array_free`.
+    ///
+    /// ```text
+    ///   i = 0
+    /// head:  if i < rt_array_len(array) goto body else done
+    /// body:  e = rt_array_get(array, i); guarded rt_free(e); i += 1; goto head
+    /// done:  rt_array_free(array)
+    /// ```
+    pub(super) fn emit_fresh_array_release(&mut self, array: VReg, elements: bool) -> MirLowerResult<()> {
+        if elements {
+            let (index_local, head, body, done) = self.with_func(|func, current_block| {
+                let index_local = func.params.len() + func.locals.len();
+                func.locals.push(crate::mir::function::MirLocal {
+                    name: "__array_release_index".to_string(),
+                    ty: TypeId::I64,
+                    kind: crate::mir::effects::LocalKind::Local,
+                    is_ghost: false,
+                });
+                let (head, body, done) = (func.new_block(), func.new_block(), func.new_block());
+                let addr = func.new_vreg();
+                let zero = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::LocalAddr {
+                    dest: addr,
+                    local_index: index_local,
+                });
+                block.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
+                block.instructions.push(MirInst::Store {
+                    addr,
+                    value: zero,
+                    ty: TypeId::I64,
+                });
+                block.terminator = Terminator::Jump(head);
+                (index_local, head, body, done)
+            })?;
+            self.set_current_block(head)?;
+            self.with_func(|func, current_block| {
+                let addr = func.new_vreg();
+                let index = func.new_vreg();
+                let len = func.new_vreg();
+                let more = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::LocalAddr {
+                    dest: addr,
+                    local_index: index_local,
+                });
+                block.instructions.push(MirInst::Load {
+                    dest: index,
+                    addr,
+                    ty: TypeId::I64,
+                });
+                block.instructions.push(MirInst::Call {
+                    dest: Some(len),
+                    target: CallTarget::from_name("rt_array_len"),
+                    args: vec![array],
+                });
+                block.instructions.push(MirInst::BinOp {
+                    dest: more,
+                    op: BinOp::Lt,
+                    left: index,
+                    right: len,
+                });
+                block.terminator = Terminator::Branch {
+                    cond: more,
+                    then_block: body,
+                    else_block: done,
+                };
+            })?;
+            self.set_current_block(body)?;
+            let element = self.with_func(|func, current_block| {
+                let addr = func.new_vreg();
+                let index = func.new_vreg();
+                let element = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::LocalAddr {
+                    dest: addr,
+                    local_index: index_local,
+                });
+                block.instructions.push(MirInst::Load {
+                    dest: index,
+                    addr,
+                    ty: TypeId::I64,
+                });
+                block.instructions.push(MirInst::Call {
+                    dest: Some(element),
+                    target: CallTarget::from_name("rt_array_get"),
+                    args: vec![array, index],
+                });
+                element
+            })?;
+            self.emit_guarded_struct_free(element)?;
+            self.with_func(|func, current_block| {
+                let addr = func.new_vreg();
+                let index = func.new_vreg();
+                let one = func.new_vreg();
+                let next = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::LocalAddr {
+                    dest: addr,
+                    local_index: index_local,
+                });
+                block.instructions.push(MirInst::Load {
+                    dest: index,
+                    addr,
+                    ty: TypeId::I64,
+                });
+                block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
+                block.instructions.push(MirInst::BinOp {
+                    dest: next,
+                    op: BinOp::Add,
+                    left: index,
+                    right: one,
+                });
+                block.instructions.push(MirInst::Store {
+                    addr,
+                    value: next,
+                    ty: TypeId::I64,
+                });
+                block.terminator = Terminator::Jump(head);
+            })?;
+            self.set_current_block(done)?;
+        }
+        self.with_func(|func, current_block| {
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                dest: None,
+                target: CallTarget::from_name("rt_array_free"),
+                args: vec![array],
+            });
+        })
+    }
+
     /// A planned fresh call-argument temporary (`arg_temp_sources`) just
     /// lowered to `reg`: keep the register only when it is the result of the
     /// plain call to the fresh-struct (not wrapped) callee. A second lowering
@@ -3723,6 +3912,9 @@ impl<'a> MirLowerer<'a> {
             block.instructions.push(MirInst::Load { dest: value, addr, ty });
             value
         })?;
+        if let Some(owned) = self.struct_return_releases.array_locals.get(&local_index).copied() {
+            return self.emit_fresh_array_release(value, owned);
+        }
         if self.struct_return_releases.wrapped_locals.contains(&local_index) {
             let inner = self
                 .struct_return_releases

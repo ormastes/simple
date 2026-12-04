@@ -107,6 +107,131 @@ pub(crate) struct StructReturnReleases {
     /// deep-copied inner blocks go with it (decided at release time from
     /// `entry_copy_deep_value_fields`, which this module cannot see).
     pub bind_locals: HashMap<usize, bool>,
+    /// `release_locals` members whose single `Let` binds a FRESH ARRAY of
+    /// structs: an array literal, or a direct call to a function in
+    /// `fresh_array_returns`. The flag is true when every element is a block
+    /// the array alone holds, so each element's outer block is freed with the
+    /// buffer; false frees the buffer only (class elements, or a literal with
+    /// an element that may alias). Every other mention of the local is a
+    /// `.len()` or a scalar field read through an index
+    /// ([`array_read_exempt`]). Lowering confirms the stored register is the
+    /// `ArrayLit` or plain call result just emitted.
+    pub array_locals: HashMap<usize, bool>,
+    /// (a) for arrays: `HirStmt::Expr` statements (by address) that are a
+    /// direct call to a fresh-array function whose value nothing reads.
+    pub discarded_array_calls: HashSet<usize>,
+}
+
+/// What `compute_struct_return_releases` needs to know about a type: the
+/// struct element type of an array type, and whether that struct is a value
+/// struct (copied on a place read, so the literal's elements are private).
+pub(crate) type ArrayElemInfo<'a> = &'a dyn Fn(TypeId) -> Option<(TypeId, bool)>;
+
+/// The element of the array literal `e` (a non-empty `[a, b, ..]` of exactly
+/// the struct element type) is a block the array alone holds. A struct
+/// literal and a fresh-struct call create one; a value struct read from a
+/// named place is snapshotted by `lower_array_expr`.
+fn array_element_owned(el: &HirExpr, elem_ty: TypeId, fresh_structs: &HashMap<String, TypeId>) -> bool {
+    if el.ty != elem_ty {
+        return false;
+    }
+    match &el.kind {
+        HirExprKind::StructInit { ty, .. } => *ty == elem_ty,
+        HirExprKind::Local(_) | HirExprKind::Global(_) | HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. } => true,
+        HirExprKind::Call { .. } => fresh_call_name(el, fresh_structs).is_some(),
+        _ => false,
+    }
+}
+
+/// Functions whose every result is a fresh array literal of owned value-struct
+/// elements (`[x, x]`, `[Memo(..), make(n)]`). An array a function builds by
+/// `push`, returns from a field or global, or reads from a parameter is not
+/// listed: its buffer and elements may have other holders.
+pub(crate) fn compute_fresh_array_returns(
+    functions: &[HirFunction],
+    excluded: &dyn Fn(&str) -> bool,
+    array_elem: ArrayElemInfo<'_>,
+    fresh_structs: &HashMap<String, TypeId>,
+) -> HashMap<String, TypeId> {
+    let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+    for func in functions {
+        by_name.entry(func.name.as_str()).or_default().push(func);
+    }
+    let mut fresh = HashMap::new();
+    'names: for (name, defs) in &by_name {
+        if !borrow_summary_name_ok(name) || excluded(name) {
+            continue;
+        }
+        let ret = defs[0].return_type;
+        let Some((elem_ty, true)) = array_elem(ret) else {
+            continue;
+        };
+        for def in defs {
+            if def.return_type != ret || !borrow_summary_def_ok(def) || def.params.iter().any(|p| p.name == "self") {
+                continue 'names;
+            }
+            let Some(leaves) = return_leaves(&def.body) else {
+                continue 'names;
+            };
+            let all_owned_literals = leaves.iter().all(|leaf| match &leaf.kind {
+                HirExprKind::Array(elems) => {
+                    !elems.is_empty()
+                        && array_elem(leaf.ty).map(|(e, _)| e) == Some(elem_ty)
+                        && elems.iter().all(|el| array_element_owned(el, elem_ty, fresh_structs))
+                }
+                _ => false,
+            });
+            if !all_owned_literals {
+                continue 'names;
+            }
+        }
+        fresh.insert((*name).to_string(), ret);
+    }
+    fresh
+}
+
+/// The mentions of the array local `l` a release may ignore: `l.len()` and a
+/// scalar field read (or write) through an index, `l[i].f.g`, ending in a
+/// primitive. Those read the buffer or one element block in place and hand
+/// nothing out; any other mention (a bare `l[i]`, another method, a bare `l`)
+/// stays an escape for `local_escapes_except`.
+fn array_read_exempt(body: &[HirStmt], l: usize) -> HashSet<*const HirExpr> {
+    fn primitive(ty: TypeId) -> bool {
+        matches!(
+            ty,
+            TypeId::BOOL
+                | TypeId::I8
+                | TypeId::I16
+                | TypeId::I32
+                | TypeId::I64
+                | TypeId::U8
+                | TypeId::U16
+                | TypeId::U32
+        )
+    }
+    let mut out = HashSet::new();
+    visit_exprs(body, &mut |e| match &e.kind {
+        HirExprKind::MethodCall {
+            receiver, method, args, ..
+        } if method == "len" && args.is_empty() && matches!(receiver.kind, HirExprKind::Local(i) if i == l) => {
+            out.insert(&**receiver as *const HirExpr);
+        }
+        HirExprKind::FieldAccess { .. } if primitive(e.ty) => {
+            let mut base = e;
+            while let HirExprKind::FieldAccess { receiver, .. } = &base.kind {
+                base = receiver;
+            }
+            if let HirExprKind::Index { receiver, index } = &base.kind {
+                if matches!(receiver.kind, HirExprKind::Local(i) if i == l)
+                    && !super::array_move::expr_mentions_local(index, l)
+                {
+                    out.insert(&**receiver as *const HirExpr);
+                }
+            }
+        }
+        _ => {}
+    });
+    out
 }
 
 /// Functions whose every result is a fresh struct block of the recorded
@@ -770,6 +895,8 @@ pub(crate) fn compute_struct_return_releases(
     entry_copy_params: &HashMap<String, Vec<Option<TypeId>>>,
     literal_value_struct: &dyn Fn(TypeId) -> bool,
     lend_params: &HashMap<String, Vec<Option<TypeId>>>,
+    fresh_arrays: &HashMap<String, TypeId>,
+    array_elem: ArrayElemInfo<'_>,
 ) -> StructReturnReleases {
     let mut plan = StructReturnReleases::default();
     let nparams = func.params.len();
@@ -786,6 +913,14 @@ pub(crate) fn compute_struct_return_releases(
         &|e| fresh_call_name(e, fresh).is_some() || fresh_call_name(e, wrapped).is_some(),
         &mut plan.discarded_calls,
     );
+    if releases_ok && !fresh_arrays.is_empty() {
+        collect_discarded_calls(
+            &func.body,
+            func.return_type == TypeId::VOID,
+            &|e| fresh_call_name(e, fresh_arrays).is_some(),
+            &mut plan.discarded_array_calls,
+        );
+    }
     // Fresh call-argument temporaries: `f(g(x))` with `g` fresh and `f`'s
     // parameter an entry copy the callee never keeps. The free runs right
     // after the consuming call, so `defer` does not matter; suspension and
@@ -833,6 +968,40 @@ pub(crate) fn compute_struct_return_releases(
                     let Some(local) = func.locals.get(l - nparams) else {
                         continue;
                     };
+                    // A fresh array of structs: a non-empty array literal, or a
+                    // direct call to a `fresh_arrays` function. The flag says
+                    // whether the elements are the array's alone.
+                    let local_elem = array_elem(local.ty);
+                    let array_owned = match (&v.kind, local_elem) {
+                        (HirExprKind::Call { .. }, Some((le, _)))
+                            if fresh_call_name(v, fresh_arrays).is_some() && array_elem(v.ty).map(|x| x.0) == Some(le) =>
+                        {
+                            Some(true)
+                        }
+                        (HirExprKind::Array(elems), Some((le, value))) if !elems.is_empty() && array_elem(v.ty).map(|x| x.0) == Some(le) => {
+                            Some(value && elems.iter().all(|el| array_element_owned(el, le, fresh)))
+                        }
+                        _ => None,
+                    };
+                    if let Some(owned) = array_owned {
+                        let ex = EscapeExempt {
+                            exprs: array_read_exempt(&func.body, l),
+                            let_stmt: Some(stmt as *const HirStmt),
+                        };
+                        let total: usize = func.body.iter().map(|s| count_mentions_stmt(s, l)).sum();
+                        let later: usize = list[i + 1..].iter().map(|s| count_mentions_stmt(s, l)).sum();
+                        if local_escapes_except(&func.body, l, &ex) || total != later + 1 {
+                            continue;
+                        }
+                        plan.release_locals.insert(l);
+                        plan.array_locals.insert(l, owned);
+                        let mut rets = Vec::new();
+                        collect_returns(&list[i + 1..], &mut rets);
+                        for r in rets {
+                            plan.exit_releases.entry(r).or_default().push(l);
+                        }
+                        continue;
+                    }
                     // `val x = m` of a by-value parameter of the local's own
                     // value-struct type: a copying binding (lowering confirms).
                     let bind_param = matches!(v.kind, HirExprKind::Local(idx)
