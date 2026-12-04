@@ -527,6 +527,10 @@ pub(crate) fn bind_block_enum_statics(e: &simple_parser::ast::EnumDef, env: &mut
             if scope.is_local(name) {
                 scope.remove(name);
             }
+            // The declaring block tracks the name to end it with the block
+            // (`capture_block_enum_shadows`); the scope copied into every call
+            // does not need that.
+            scope.exit_block_local(name);
         }
     }
     scope.mark_local(BLOCK_ENUM_ANCHOR);
