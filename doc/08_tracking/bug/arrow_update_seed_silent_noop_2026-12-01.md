@@ -98,5 +98,5 @@ Two gaps against the seed fix (#14125), now closed in HIR lowering:
 - value position (`val y = x->m(a)`) lowered to `Error`; it now lowers to
   `{ x = x.m(a); x }`. The temp-bound form (`xs[i + 1]->m(a)`) also passed the
   literal flat node `0` as its block tail; the tail is now the place.
-Spec: `test/01_unit/compiler/20.hir/arrow_update_lowering_spec.spl` (7 examples;
+Spec: `test/01_unit/compiler/20.hir/arrow_update_lowering_spec.spl` (8 examples, incl. `val y = x->m()?`;
 2 of the original 5 failed before the fix). Status stays verification-pending.
