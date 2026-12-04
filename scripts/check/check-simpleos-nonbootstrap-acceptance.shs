@@ -3,6 +3,8 @@
 # This script consumes an admitted self-hosted runtime and existing evidence.
 # It never builds a compiler, selects a seed, or falls back to another runtime.
 set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
@@ -208,7 +210,7 @@ canonical_paths() {
 publish_canonical_owner_receipts() {
     phase=live-canonical-receipt-publication
     require_receipt_authority
-    trust_before="$(sha256sum "$TRUST_CONFIG" | awk '{print $1}')"
+    trust_before="$(host_sha256_file "$TRUST_CONFIG" || :)"
     CASE_MANIFEST="$LIVE_CAPTURE_ROOT/cases.manifest"
     : >"$CASE_MANIFEST"
     binding_rows | while IFS="$(printf '\t')" read -r req owner; do
@@ -256,7 +258,7 @@ publish_canonical_owner_receipts() {
             done
         done
     done
-    [ "$(sha256sum "$TRUST_CONFIG" | awk '{print $1}')" = "$trust_before" ] ||
+    [ "$(host_sha256_file "$TRUST_CONFIG" || :)" = "$trust_before" ] ||
         fail "trust-config-mutated-during-publication"
     completed=$((completed + 1))
 }
@@ -306,12 +308,12 @@ validate_case_manifest() {
         [ "$(field_value producer_gate)" = "$gate" ] &&
         [ "$(field_value producer_exit_code)" = "$producer_exit" ] &&
         [ "$(field_value run_id)" = "$RUN_ID" ] &&
-        [ "$(field_value artifact_sha256)" = "$(sha256sum "$artifact" | awk '{print $1}')" ] &&
-        [ "$(field_value source_sha256)" = "$(sha256sum "$source" | awk '{print $1}')" ] &&
-        [ "$(field_value image_sha256)" = "$(sha256sum "$image" | awk '{print $1}')" ] &&
-        [ "$(field_value binary_sha256)" = "$(sha256sum "$binary" | awk '{print $1}')" ] &&
-        [ "$(field_value config_sha256)" = "$(sha256sum "$config" | awk '{print $1}')" ] &&
-        [ "$(field_value capture_ledger_sha256)" = "$(sha256sum "$ledger" | awk '{print $1}')" ] ||
+        [ "$(field_value artifact_sha256)" = "$(host_sha256_file "$artifact" || :)" ] &&
+        [ "$(field_value source_sha256)" = "$(host_sha256_file "$source" || :)" ] &&
+        [ "$(field_value image_sha256)" = "$(host_sha256_file "$image" || :)" ] &&
+        [ "$(field_value binary_sha256)" = "$(host_sha256_file "$binary" || :)" ] &&
+        [ "$(field_value config_sha256)" = "$(host_sha256_file "$config" || :)" ] &&
+        [ "$(field_value capture_ledger_sha256)" = "$(host_sha256_file "$ledger" || :)" ] ||
             fail "runner-capture-binding-mismatch:$req:$evidence_case"
         registry_row="$(case_registry_rows | awk -F '|' -v r="$req" -v c="$evidence_case" '$1 == r && $2 == c {print}')"
         [ -n "$registry_row" ] || fail "case-registry-row-absent:$req:$evidence_case"
@@ -335,7 +337,7 @@ validate_case_manifest() {
     # Equal bytes reached through different paths are ambiguous and fail closed.
     for field in 8 9 10 11; do
         cut -d '|' -f"$field" "$manifest" | while IFS= read -r snapshot; do
-            printf '%s|%s\n' "$(sha256sum "$snapshot" | awk '{print $1}')" "$snapshot"
+            printf '%s|%s\n' "$(host_sha256_file "$snapshot" || :)" "$snapshot"
         done >"${TMPDIR:-/tmp}/simpleos-snapshot-shares.$$"
         awk -F '|' '!seen[$1]++ {path[$1]=$2; next} path[$1] != $2 {bad=1} END {exit bad}' \
             "${TMPDIR:-/tmp}/simpleos-snapshot-shares.$$" || fail "ambiguous-snapshot-byte-share:field-$field"
@@ -420,13 +422,13 @@ capture_case_row() {
     [ -f "$image" ] && [ ! -L "$image" ] || fail "case-real-image-invalid:$req:$evidence_case:$image"
     binary="$SIMPLE_BIN"; config="$TRUST_CONFIG"
     captured="$(date +%s)000000"
-    ah="$(sha256sum "$artifact" | awk '{print $1}')"; gh="$(sha256sum "$gate_capture" | awk '{print $1}')"
-    shash="$(sha256sum "$source" | awk '{print $1}')"; ih="$(sha256sum "$image" | awk '{print $1}')"
-    bh="$(sha256sum "$binary" | awk '{print $1}')"; ch="$(sha256sum "$config" | awk '{print $1}')"
+    ah="$(host_sha256_file "$artifact" || :)"; gh="$(host_sha256_file "$gate_capture" || :)"
+    shash="$(host_sha256_file "$source" || :)"; ih="$(host_sha256_file "$image" || :)"
+    bh="$(host_sha256_file "$binary" || :)"; ch="$(host_sha256_file "$config" || :)"
     ledger="$case_dir/capture-ledger.v1"
     printf 'run_id=%s\nnonce=%s:%s:%s\nrequirement_id=%s\nevidence_case=%s\nproducer_gate=%s\ngate_capture_sha256=%s\nartifact_sha256=%s\nproducer_exit_code=%s\n' \
         "$RUN_ID" "$RUN_ID" "$req" "$evidence_case" "$req" "$evidence_case" "$gate" "$gh" "$ah" "$producer_exit" >"$ledger"
-    lh="$(sha256sum "$ledger" | awk '{print $1}')"
+    lh="$(host_sha256_file "$ledger" || :)"
     descriptor="$case_dir/descriptor"
     printf 'requirement_id=%s\nevidence_case=%s\ncase_semantics=%s\nproducer_gate=%s\nproducer_exit_code=%s\nrun_id=%s\nscenario_owner=%s\nscenario_oracle=%s\ntarget=%s\ntarget_abi=%s\nenvironment=%s\nfilesystem=%s\nprotocol_profile=%s\nexact_argv=%s\ncaptured_unix_us=%s\nartifact_sha256=%s\nsource_sha256=%s\nimage_sha256=%s\nbinary_sha256=%s\nconfig_sha256=%s\ncapture_ledger_sha256=%s\n' \
         "$req" "$evidence_case" "$semantics" "$gate" "$producer_exit" "$RUN_ID" "$scenario_owner" "$scenario_oracle" "$target" "$target_abi" "$environment" "$filesystem" "$protocol_profile" "$exact_argv" "$captured" "$ah" "$shash" "$ih" "$bh" "$ch" "$lh" >"$descriptor"
@@ -528,12 +530,12 @@ self_test() {
             base="$tmp/$req-$evidence_case"; mkdir -p "$base"
             printf 'case-specific-output:%s:%s\n' "$req" "$evidence_case" >"$base/artifact"
             for kind in source image binary config; do printf '%s:%s:%s\n' "$kind" "$req" "$evidence_case" >"$base/$kind"; done
-            ah="$(sha256sum "$base/artifact" | awk '{print $1}')"
-            shash="$(sha256sum "$base/source" | awk '{print $1}')"; ih="$(sha256sum "$base/image" | awk '{print $1}')"
-            bh="$(sha256sum "$base/binary" | awk '{print $1}')"; ch="$(sha256sum "$base/config" | awk '{print $1}')"
+            ah="$(host_sha256_file "$base/artifact" || :)"
+            shash="$(host_sha256_file "$base/source" || :)"; ih="$(host_sha256_file "$base/image" || :)"
+            bh="$(host_sha256_file "$base/binary" || :)"; ch="$(host_sha256_file "$base/config" || :)"
             printf 'run_id=selftest-run\nrequirement_id=%s\nevidence_case=%s\nartifact_sha256=%s\nproducer_exit_code=0\n' \
                 "$req" "$evidence_case" "$ah" >"$base/ledger"
-            lh="$(sha256sum "$base/ledger" | awk '{print $1}')"
+            lh="$(host_sha256_file "$base/ledger" || :)"
             now_us="$(date +%s)000000"
             printf 'requirement_id=%s\nevidence_case=%s\ncase_semantics=%s\nproducer_gate=%s\nproducer_exit_code=0\nrun_id=selftest-run\ncaptured_unix_us=%s\nartifact_sha256=%s\nsource_sha256=%s\nimage_sha256=%s\nbinary_sha256=%s\nconfig_sha256=%s\ncapture_ledger_sha256=%s\n' \
                 "$req" "$evidence_case" "$test_semantics" "$test_gate" "$now_us" "$ah" "$shash" "$ih" "$bh" "$ch" "$lh" >"$base/descriptor"
