@@ -39,6 +39,7 @@ use compiler.backend.linker.archive_response_file.{
     archive_command_build, archive_is_system_ar}
 use compiler.backend.linker.linker_wrapper.{NativeLinkConfig}
 use compiler.backend.llvm_capability.{find_archive_portable}
+use compiler.backend.runtime_compiler.{compile_runtime_objects, cleanup_runtime_objects, find_c_compiler_for_target}
 use compiler.backend.llvm_native_link.{NativeLinkOptions}
 use compiler.common.config.{Logger}
 use compiler.driver.driver_build.go_to_end.{go_to_end_enabled_v1}
@@ -402,7 +403,17 @@ pub fn driver_aot_emit_shared_library_v1(
     var shared_config = NativeLinkConfig.default()
     shared_config.pie = false
     shared_config.verbose = ctx.options.verbose
+    shared_config.strip_output = ctx.options.strip_output
     shared_config.target_triple = native_target
+    shared_config.libraries = ctx.options.native_libraries
+    shared_config.library_paths = ctx.options.native_library_paths
+    shared_config.extra_flags = ctx.options.native_linker_flags
+    val env_lib_paths = env_get_nullable("SIMPLE_LINK_LIBRARY_PATHS") ?? ""
+    if env_lib_paths != "":
+        for lp in env_lib_paths.split(":"):
+            val trimmed = lp.trim()
+            if trimmed != "" and not shared_config.library_paths.contains(trimmed):
+                shared_config.library_paths = shared_config.library_paths.push(trimmed)
     shared_config.runtime_path = env_get_nullable("SIMPLE_RUNTIME_PATH") ?? ""
     shared_config.runtime_bundle = env_get_nullable("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
     if not driver_native_collection_link_inputs_current_v1(
@@ -412,28 +423,49 @@ pub fn driver_aot_emit_shared_library_v1(
             CompileResult.CodegenError("native collection link input changed before shared link"))
     # XRay PR5b: only --xray builds call into driver_xray_link.
     var shared_link_objects = object_files
+    var compiled_rt_objects: [text] = []
+    if (shared_config.runtime_bundle == "core-c-bootstrap" or shared_config.runtime_bundle == "core-c") and
+            shared_config.runtime_path == "":
+        val rt_cc = find_c_compiler_for_target(native_target)
+        val rt_opt = if ctx.options.release: 2 else: 0
+        match compile_runtime_objects(ctx.options.verbose, rt_opt, true, rt_cc, false,
+                shared_config.runtime_bundle, "c", false, None, native_target):
+            case Ok(rt_objs):
+                compiled_rt_objects = rt_objs
+                for rt_obj in rt_objs:
+                    shared_link_objects.push(rt_obj)
+                shared_config.runtime_path = "none"
+                shared_config.runtime_bundle = ""
+            case Err(rt_err):
+                return driver_native_collection_link_cleanup_error_v1(
+                    collection_link_input_dir,
+                    CompileResult.CodegenError("shared-library runtime compile failed: {rt_err}"))
     if ctx.options.xray_enabled:
-        match xray_link_with_runtime_v1(object_files, true, effective_backend, native_target):
+        match xray_link_with_runtime_v1(shared_link_objects, true, effective_backend, native_target):
             case Ok(linked): shared_link_objects = linked
             case Err(xray_error):
+                cleanup_runtime_objects(compiled_rt_objects)
                 return driver_native_collection_link_cleanup_error_v1(
                     collection_link_input_dir, CompileResult.CodegenError(xray_error))
         if llvm_xray_shared_needed:
             match xray_llvm_link_objects_v1(shared_link_objects, true, effective_backend, native_target, true):
                 case Ok(linked): shared_link_objects = linked
                 case Err(xray_error):
+                    cleanup_runtime_objects(compiled_rt_objects)
                     return driver_native_collection_link_cleanup_error_v1(
                         collection_link_input_dir, CompileResult.CodegenError(xray_error))
     val (provider_directory, provider_object) = match driver_source_provider_shared_object_v1(
             provider_entry, native_target, output):
         case Ok(value): value
         case Err(reason):
+            cleanup_runtime_objects(compiled_rt_objects)
             return driver_native_collection_link_cleanup_error_v1(
                 collection_link_input_dir, CompileResult.CodegenError(reason))
     if provider_object != "":
         shared_link_objects.push(provider_object)
     val shared_res = native_shared_link_with_receipt_v1(shared_link_objects, output, shared_config)
     driver_source_provider_link_cleanup_v1(provider_directory)
+    cleanup_runtime_objects(compiled_rt_objects)
     match shared_res:
         case Ok(_):
             log.info("Native shared library written to {output}")
