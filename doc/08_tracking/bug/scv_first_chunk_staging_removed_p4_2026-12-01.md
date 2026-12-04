@@ -61,3 +61,28 @@ is missing. Which of the two conditions it is has not been separated.
 
 These are separate from `scv_chunk_publication_concurrent_reader_2026-10-05.md`,
 which is a publication race on an existing final path.
+
+## Reaper confirmed: owner PID parsed as 8x (2026-12-04, DIAGNOSTIC P4)
+
+Same binary (`final5`, exe sha256 `ca27041c…7f84`), fresh `release/1.0.0`
+worktree at `209a01688b9`, empty chunk store. Tracing `kill` and `getdents64`
+as well shows the removal is the dead-PID staging reaper reading our own
+directory:
+
+```
+mkdirat(".../snapshots/.tmp.3875870.-4a24da034c1c", 0700) = 0
+getdents64(<snapshots>) ...                    # scan of snapshots/
+kill(31006960, 0) = -1 ESRCH                   # 31006960 == 8 * 3875870
+unlinkat(".../snapshots/.tmp.3875870.-4a24da034c1c", AT_REMOVEDIR) = 0
+```
+
+The owner PID taken from the `.tmp.<pid>.` name reaches `kill` as `pid << 3`
+(a tagged-integer value never untagged), so `owner_pid != self_pid` and
+`process_exists` is false, and the process reaps its own staging directory.
+In this binary the reaper scan runs AFTER the staging mkdir, so its self-PID
+guard (39faf6bdd6a) is defeated by the 8x value. Current source runs
+`scv_compile_snapshot_recover_v1` BEFORE `secure_temp_dir_raw`, which removes
+this trigger; the 8x parse itself is a native tagged-int defect and is not
+proven fixed (check on the clean P4, TODO 508). `ORCH_SCV_PRESEED=1`'s
+one-chunk seed still works around it on `final5` (re-verified: admission
+passes and the run reaches HIR).

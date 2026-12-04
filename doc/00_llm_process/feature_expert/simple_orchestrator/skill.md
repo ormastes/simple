@@ -889,3 +889,23 @@ remote enrollment, operator key-policy enrollment, agent workspace close) has an
   imports and visibility). After touching these types, grep each owner field name and check the receiver by hand.
 - Static closure: `host_identity_v1_spec` 753 -> 153 (P4: 818 -> 186, loads at 5.0 GB in 1:27 instead of >18 GB at a 900 s timeout; P4 then stops on a separate `invalid operands for <=` interpreter defect), `host_identity_profile_v1_spec` 759 -> 161.
   Record: `doc/08_tracking/bug/orchestrator_spec_closure_18gb_2026-12-03.md`.
+
+## Native qualification pre-run traps (2026-12-04, DIAGNOSTIC P4 `final5`)
+
+Results: `doc/03_plan/agent_tasks/orchestrator_native_qual_diag_20261204.md`.
+- `final5` fails every `test`/`run`/`native-build` in a fresh worktree with
+  `SCV-E-ADMISSION: snapshot-chunk-publish-failed:src/app/__init__.spl`: its staging
+  reaper calls `kill(8*pid, 0)` on its own `.tmp.<pid>.` dir and removes it. Pre-seed the
+  `src/app/__init__.spl` chunk (same as `ORCH_SCV_PRESEED=1`); try the clean P4 without it.
+- The runner exports `SIMPLE_MCDC_MODE=on`; on `final5` the quadratic MC/DC manifest
+  OOMs even a unit spec at 10 and 18 GiB. `SIMPLE_MCDC_INCLUDE=no/such/dir` is the
+  diagnostic knob (4.5 GB for `host_identity_v1_spec`).
+- The runner classifies a memory kill (`TERMINATED: Memory limit exceeded`, rc 5,
+  `outcome=NOT_RUN`) as `NOT_RUN`, which does not fail the run. Read the logs, not the
+  exit code, before calling a row clean.
+- `ORCH_QUAL_PEER_SCOPE=0` fails the runner selftest (case 7). To keep the whole row
+  under one cap, set `ORCH_QUAL_MEM_MAX=0` inside an outer scope instead, and never run
+  the ssh phase that way: the peer build's own scope leaves the outer cgroup.
+- 103 of the 108 `test/03_system` specs in the qualification list have no `# @cover`
+  header and are refused before execution (`COVER ADMISSION FAILED`, rc 2) by the
+  P4 test runner; `--no-cover-check` is diagnostic only and the runner never passes it.
