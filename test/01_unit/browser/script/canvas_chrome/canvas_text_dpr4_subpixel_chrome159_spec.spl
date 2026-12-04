@@ -1,0 +1,107 @@
+# Canvas fillText at device scale > 1 matches Chrome 159's CPU raster: Chrome
+# on Linux positions canvas glyphs at quarter px (Skia subpixel positioning,
+# unhinted) when the device scale is > 1, so the 1x canvas bitmap it upscales
+# differs from the one it paints at DPR 1 (its own dpr1 frame, bilinear-
+# upscaled, is 4718 px off its dpr4 frame inside canvas #a). page_canvas_replay
+# turns CanvasContext2D.text_quarter_phase on for k > 1; each glyph then gets
+# the analytic gray glyph (Skia AAA, baseline anchored) at its quarter phase.
+# Page:    test/01_unit/browser/script/canvas_chrome/two_canvas_probe.html
+# Fixture: two_canvas_probe.chrome159_dpr4.png (Chrome 159 --headless=new
+#          --disable-gpu --force-device-scale-factor=4).
+# Measured (interim seed f43f68c218e), device px over tol 8 in the text boxes:
+#   4x4 supersampled run at exact pen (before): "Simple" + "ok" = 4924
+#   quarter-px origins, 4x4 run raster: 4531
+#   + analytic gray glyph, baseline-anchored frame: 96 (TEXT_PX_OFF_CEILING)
+# Wiki: doc/00_llm_process/feature_expert/web_render_css_parity/skill.md
+#       "2026-12-04 canvas 4x vs Chrome CPU".
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+use std.common.image.png_decode.{decode_png_to_argb}
+use std.gc_async_mut.gpu.browser_engine.script.canvas_api.{canvas_create}
+use std.gc_async_mut.gpu.browser_engine.script.page_canvas_bridge.{simple_web_page_canvas_render_pixels_at_device_scale}
+
+val PAGE: text = "test/01_unit/browser/script/canvas_chrome/two_canvas_probe.html"
+val CHROME4: text = "test/01_unit/browser/script/canvas_chrome/two_canvas_probe.chrome159_dpr4.png"
+val CSS_W: i32 = 210
+val CSS_H: i32 = 100
+val TEXT_PX_OFF_CEILING: i32 = 96
+
+fn chan(p: u32, shift: i32) -> i32:
+    ((p >> shift) & 0xFFu32) as i32
+
+fn absd(a: i32, b: i32) -> i32:
+    if a > b: a - b else: b - a
+
+# Device px over tol 8 in css box (x0,y0)-(x1,y1) at k = 4.
+fn off_in(a: [u32], b: [u32], x0: i32, y0: i32, x1: i32, y1: i32) -> i32:
+    val w = CSS_W * 4
+    var n = 0
+    var y = y0 * 4
+    while y < y1 * 4:
+        var x = x0 * 4
+        while x < x1 * 4:
+            val p = a[y * w + x]
+            val q = b[y * w + x]
+            if absd(chan(p, 16), chan(q, 16)) > 8 or absd(chan(p, 8), chan(q, 8)) > 8 or absd(chan(p, 0), chan(q, 0)) > 8:
+                n = n + 1
+            x = x + 1
+        y = y + 1
+    n
+
+# Ink box (alpha >= 64) and ink sum of a w x h canvas: [x0, y0, x1, y1, sum].
+fn ink(px: [u32], w: i32, h: i32) -> [i32]:
+    var bx0 = w
+    var by0 = h
+    var bx1 = 0
+    var by1 = 0
+    var sum = 0
+    var y = 0
+    while y < h:
+        var x = 0
+        while x < w:
+            val a = chan(px[y * w + x], 24)
+            sum = sum + a
+            if a >= 64:
+                if x < bx0:
+                    bx0 = x
+                if y < by0:
+                    by0 = y
+                if x + 1 > bx1:
+                    bx1 = x + 1
+                if y + 1 > by1:
+                    by1 = y + 1
+            x = x + 1
+        y = y + 1
+    [bx0, by0, bx1, by1, sum]
+
+fn draw(word: text, quarter: bool) -> [i32]:
+    var ctx = canvas_create(80, 40)
+    ctx.set_text_quarter_phase(quarter)
+    ctx.set_font("20px sans-serif")
+    ctx.set_fill_style("#000000")
+    ctx.fill_text(word, 5.0, 28.0)
+    ink(ctx.to_argb_pixels(), 80, 40)
+
+describe "canvas fillText at device scale 4 (Chrome 159 subpixel glyph positioning)":
+    it "text px off vs Chrome 159 at 4x stays under the ceiling":
+        val sim = simple_web_page_canvas_render_pixels_at_device_scale(file_read(PAGE), CSS_W, CSS_H, 4, "cpu_simd")
+        val chrome = decode_png_to_argb(file_read_bytes(CHROME4)).unwrap().pixels
+        # "Simple" (bold 20px at canvas (10,40)) and "ok" (12px, right/top at (116,4)), canvas #a at css (8,8).
+        val off = off_in(sim, chrome, 8, 8, 128, 52)
+        print "canvas_text_dpr4_px_off={off}"
+        expect(off <= TEXT_PX_OFF_CEILING).to_equal(true)
+
+    it "quarter-phase glyphs keep the run raster's ink box and ink (within 1 px / 5%)":
+        val a = draw("Simple", false)
+        val b = draw("Simple", true)
+        expect(absd(a[0], b[0]) <= 1 and absd(a[1], b[1]) <= 1 and absd(a[2], b[2]) <= 1 and absd(a[3], b[3]) <= 1).to_equal(true)
+        expect(absd(a[4], b[4]) * 20 <= a[4]).to_equal(true)
+
+    it "a non-ASCII glyph is selected by codepoint, not by its first UTF-8 byte":
+        val a = draw("é", false)
+        val b = draw("é", true)
+        # 'é' tops out well below 'Ã' (what byte 0xC3 would select).
+        expect(absd(a[1], b[1]) <= 1 and absd(a[3], b[3]) <= 1).to_equal(true)
+        expect(absd(a[4], b[4]) * 10 <= a[4]).to_equal(true)

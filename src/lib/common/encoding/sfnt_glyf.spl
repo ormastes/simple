@@ -1723,7 +1723,7 @@ class SfntLcdOutline:
 # text_layout/font_renderer.spl, so it must be public.
 # @allow(primitive_api)
 pub fn sfnt_lcd_glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, x_milli: i64) -> Option<SfntLcdOutline>:
-    _glyph_outline(blob, selector_kind, selector_value, size_px, x_milli, false)
+    _glyph_outline(blob, selector_kind, selector_value, size_px, x_milli, false, false)
 
 # The same outline for a GRAYSCALE glyph above the LCD cutoff: unhinted, framed
 # like `sfnt_render_glyph_into` (`_gray_frame`, baseline anchored), so the
@@ -1733,9 +1733,20 @@ pub fn sfnt_lcd_glyph_outline(blob: [u8], selector_kind: i64, selector_value: i6
 # text_layout/font_renderer.spl.
 # @allow(primitive_api)
 pub fn sfnt_gray_glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, x_milli: i64) -> Option<SfntLcdOutline>:
-    _glyph_outline(blob, selector_kind, selector_value, size_px, x_milli, true)
+    _glyph_outline(blob, selector_kind, selector_value, size_px, x_milli, true, false)
 
-fn _glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, x_milli: i64, gray: bool) -> Option<SfntLcdOutline>:
+# `sfnt_gray_glyph_outline` framed on the baseline at EVERY size. Below
+# _SFNT_GRAY_BASELINE_ANCHOR_MIN_PX the default gray frame hangs from the ink
+# top, so the ink lands up to ~0.5 px above the baseline; a caller that places
+# the cell at `baseline - bearing_y - height` itself (canvas fillText at device
+# scale > 1) needs the anchored frame. Cached under its own key (`|a`).
+# reason: SFNT selector/size scalars are the font-table domain; consumed by
+# browser_engine/script/canvas_api.spl.
+# @allow(primitive_api)
+pub fn sfnt_gray_glyph_outline_baseline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, x_milli: i64) -> Option<SfntLcdOutline>:
+    _glyph_outline(blob, selector_kind, selector_value, size_px, x_milli, true, true)
+
+fn _glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, x_milli: i64, gray: bool, anchor_all: bool) -> Option<SfntLcdOutline>:
     if size_px <= 0 or size_px > SFNT_RASTER_MAX_SIZE_PX:
         return None
     if x_milli < 0 or x_milli > SFNT_RASTER_MAX_SIZE_PX * 1000:
@@ -1784,7 +1795,8 @@ fn _glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: 
     var bearing_y = _round_glyf_metric(bounds.top * scale)
     var draw_commands = commands
     if gray:
-        val frame = _gray_frame(bounds, scale, size_px)
+        # _gray_frame anchors on the baseline from _SFNT_GRAY_BASELINE_ANCHOR_MIN_PX up.
+        val frame = _gray_frame(bounds, scale, if anchor_all and size_px < _SFNT_GRAY_BASELINE_ANCHOR_MIN_PX: _SFNT_GRAY_BASELINE_ANCHOR_MIN_PX else: size_px)
         height = frame.height
         raster_top = 0.0 - frame.top
         bearing_y = frame.bearing_y
@@ -1820,7 +1832,7 @@ fn _glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: 
         slo_left: bounds.left, slo_right: bounds.right,
         slo_height: height, slo_raster_top: raster_top, slo_bearing_y: bearing_y,
         slo_advance: _round_glyf_metric(horizontal[0] as f64 * scale * x_ratio), slo_area: area,
-        slo_key: "{fid}|{glyph_id}|{size_px}|{x_milli}|{gray}"))
+        slo_key: "{fid}|{glyph_id}|{size_px}|{x_milli}|{gray}" + (if anchor_all: "|a" else: "")))
 
 # --- Skia analytic AA LCD mask (SkScan_AAAPath) ---------------------------------
 # Chrome 159 renders an LCD glyph (SkScalerContext::GenerateImageFromPath) by
