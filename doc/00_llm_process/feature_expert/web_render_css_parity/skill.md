@@ -7863,3 +7863,24 @@ px over tol 8 vs Chrome 159 CPU raster (seed f43f68c218e, same Chrome fixtures):
 - **Catalog (seed bec67a7cec4, px over tol 8, base 259e2b2e2df -> head, same Chrome frames):** 4x overview 4 -> 0, html 2 -> 0, css-layout 6 -> 0, css-paint 7 -> 0, forms-media 17 -> 12, animation 13 -> 7, evidence 0, tab-bar 7; 1x px identical (forms-media 1, rest 0). 1x css-layout / animation frames change by 1..3 levels on 6 / a few pill-corner pixels (all within tol; css-layout sum of |d| +5, animation -9).
 - **Spec:** `list_disc_marker_aa_4x_chrome159_spec` AC-3 (walk == oracle grid, 0 cells off) and AC-4 (0 disc pixels over tol 8): red on base (2 failed), green now.
 - **Trap:** Chrome-config means Chromium's SkUserConfig, not Skia's default build. Check `skia/config/SkUserConfig.h` for `SK_SUPPORT_LEGACY_*` before trusting a libskia oracle.
+
+## 2026-12-04: style-block path cascade now matches Chrome
+
+`style_block.process_style_blocks` (the DOM `<style>` applicator, not the
+renderer) used to apply rules in source order, accept any ancestor for
+` `/`+`/`~`, and bucket `*:not(.x)` / `div:not(.x)` under the class key
+`x)`, silently dropping the rule. Now:
+- cascade = importance, then packed (a,b,c) specificity
+  (`style_block_resolve.sb_selector_specificity`, a*1e6+b*1e3+c), then
+  source order; `!important` is stripped by `parse_declarations` into
+  `CssDecl.important`; `color` and `font-size` are applied first so `em`
+  resolves against the winning size;
+- combinators match right to left over the real ancestor chain and
+  siblings (`selector_matches_in_chain`); dangling combinators are invalid;
+- compounds split on top-level simple selectors only
+  (`style_block.sb_compound_tokens`), so `.`/`#` inside `(...)`/`[...]`
+  never pick a bucket key or a match branch.
+Open: `style_invalidation.spl` still uses the parent-only legacy
+`selector_matches` and source order; complex arguments inside
+`:not()/:is()/:has()` are matched as compounds only. Spec:
+`test/01_unit/browser_engine/css_style_block_cascade_spec.spl`.
