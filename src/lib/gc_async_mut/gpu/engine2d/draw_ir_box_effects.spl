@@ -1526,6 +1526,8 @@ export engine2d_draw_ir_typed_corner_radii
 export engine2d_draw_ir_uniform_corner_radius
 export e2d_disc_alpha_grid
 export engine2d_oval_fill_aaa_grid
+export engine2d_oval_fill_aaa_grid_quads
+export engine2d_convex_poly_fill_aaa_grid
 export engine2d_draw_ir_clamp_uniform_radius
 export engine2d_draw_ir_uniform_corners
 export engine2d_draw_ir_render_typed_border_ring
@@ -2460,8 +2462,20 @@ pub fn engine2d_rrect_fill_aaa_corner_cells(w: i32, h: i32, tl: i32, tr: i32, br
 # media-controls kebab dots, whose sub-pixel phase a whole-px box cannot hold.
 # @allow(primitive_api): device-px geometry and 0..256 coverage cells
 pub fn engine2d_oval_fill_aaa_grid(l: f64, t: f64, d: f64, n: i32) -> [i32]:
+    engine2d_oval_fill_aaa_grid_quads(l, t, d, n, _rrf_oval_pow2(d * 0.5))
+
+# Same walk with each conic quarter cut into 2^level quads given by the
+# caller: SkStroke emits a stroked circle's outer and inner contours as quads
+# whose split comes from its own tolerance, not from computeQuadPOW2.
+# @allow(primitive_api): device-px geometry, a halving count and 0..256 coverage cells
+pub fn engine2d_oval_fill_aaa_grid_quads(l: f64, t: f64, d: f64, n: i32, level: i32) -> [i32]:
     val m = n / 2
-    val c = _rrf_fill(_rrf_oval_edges(l, t, d), n, n, m, m, m, m)
+    val c = _rrf_fill(_rrf_oval_edges(l, t, d, level), n, n, m, m, m, m)
+    _rrf_grid_from_blocks(c, n)
+
+# The four m x m corner blocks of an n x n walk (n = 2m) as one row-major grid.
+fn _rrf_grid_from_blocks(c: [i32], n: i32) -> [i32]:
+    val m = n / 2
     var out: [i32] = [0; n * n]
     var y = 0
     # cpu-lane-loop-ok: reassemble the four m x m blocks of one small grid
@@ -2474,17 +2488,35 @@ pub fn engine2d_oval_fill_aaa_grid(l: f64, t: f64, d: f64, n: i32) -> [i32]:
         y = y + 1
     out
 
-# Edges of a circle of diameter d at (l, t): four conic quarters, SkPath::addRRect order.
-fn _rrf_oval_edges(l: f64, t: f64, d: f64) -> [i64]:
-    val r = d * 0.5
-    val rr = l + d
-    val bb = t + d
+# Coverage (0..256, 0 = untouched) of an n x n grid (n even) holding the
+# convex polygon (xs, ys) in grid px, filled with the same convex AAA walk.
+# @allow(primitive_api): device-px vertices and 0..256 coverage cells
+pub fn engine2d_convex_poly_fill_aaa_grid(xs: [f64], ys: [f64], n: i32) -> [i32]:
+    var ed: [i64] = []
+    val count = xs.len()
+    var i = 0
+    # cpu-lane-loop-ok: the sides of one small convex polygon
+    while i < count:
+        val j = (i + 1) % count
+        ed = _rrf_add_line(ed, xs[i], ys[i], xs[j], ys[j])
+        i = i + 1
+    _rrf_grid_from_blocks(_rrf_fill(ed, n, n, n / 2, n / 2, n / 2, n / 2), n)
+
+# Skia computeQuadPOW2 (tolerance 0.25) of a circle quarter of radius r.
+fn _rrf_oval_pow2(r: f64) -> i32:
     var err = (1.0 - 0.7071067811865476) / (4.0 * (1.0 + 0.7071067811865476)) * r * 1.4142135623730951
     var lv = 0
     # cpu-lane-loop-ok: Skia computeQuadPOW2, at most 5 halvings
     while err > 0.25 and lv < 5:
         err = err * 0.25
         lv = lv + 1
+    lv
+
+# Edges of a circle of diameter d at (l, t): four conic quarters, SkPath::addRRect order.
+fn _rrf_oval_edges(l: f64, t: f64, d: f64, lv: i32) -> [i64]:
+    val r = d * 0.5
+    val rr = l + d
+    val bb = t + d
     var ed: [i64] = []
     ed = _rrf_add_conic(ed, l + r, t, rr, t, rr, t + r, 0.7071067811865476, lv)
     ed = _rrf_add_conic(ed, rr, t + r, rr, bb, l + r, bb, 0.7071067811865476, lv)
