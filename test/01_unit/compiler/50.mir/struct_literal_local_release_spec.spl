@@ -1,0 +1,404 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+"""
+# Nested inner free and literal-bound struct local release (seed #14093 twin)
+
+Pure-Simple MIR twin of the seed's `returned_struct_deep_inner_free.rs` and
+`struct_literal_local_release.rs`.
+
+Part (a): the inner-free plan is a tree, so `Top(mid: Mid(leaf: Leaf(..)))`
+returned fresh frees outer + mid + leaf (children first), not just outer + mid.
+A leaf that is read out, or shared, keeps the levels at and below it.
+
+Part (b): `val p = Memo(.., inner: Inner(..))` joins the release set. It is freed
+at list fall-through and before later returns when every mention is a field
+chain or a bare lend to a parameter the callee copies on entry or only reads
+scalars through; the inline inner blocks go with it only when every other
+mention is a scalar field chain. Escaping shapes free nothing.
+
+Opt-in: `free_returned_structs` (AOT LLVM lane). Not mirrored from the seed:
+the JIT sandbox `struct_releases` switch (the twin is opt-in, default off).
+See doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val DEEP_SOURCE = """struct Leaf:
+    v: i64
+
+struct Mid:
+    leaf: Leaf
+    k: i64
+
+struct Top:
+    mid: Mid
+    n: i64
+
+val G_LEAF = Leaf(v: 7)
+
+var STASH_LEAF: [Leaf] = []
+
+var STASH_MID: [Mid] = []
+
+fn helper(x: i64) -> i64:
+    x
+
+fn make_top(n: i64) -> Top:
+    Top(mid: Mid(leaf: Leaf(v: n), k: n), n: n)
+
+fn make_top_ok(n: i64) -> Result<Top, i64>:
+    if n < 0:
+        return Err(-1)
+    Ok(Top(mid: Mid(leaf: Leaf(v: n), k: n), n: n))
+
+fn relay_top(t: Top) -> Top:
+    t
+
+fn relay_top_leak(t: Top) -> Top:
+    STASH_LEAF.push(t.mid.leaf)
+    t
+
+fn make_top_param_leaf(l: Leaf) -> Top:
+    Top(mid: Mid(leaf: l, k: 1), n: 1)
+
+fn make_top_global_leaf() -> Top:
+    Top(mid: Mid(leaf: G_LEAF, k: 1), n: 1)
+
+fn make_top_shared_leaf(n: i64) -> Top:
+    val l = Leaf(v: n)
+    STASH_LEAF.push(l)
+    Top(mid: Mid(leaf: l, k: n), n: n)
+
+fn sum_top(t: Top) -> i64:
+    t.n + t.mid.leaf.v + helper(1)
+
+fn drop_make() -> i64:
+    make_top(1)
+    0
+
+fn read_deep() -> i64:
+    val r = make_top(2)
+    r.mid.leaf.v + r.n
+
+fn drop_relay_fresh() -> i64:
+    relay_top(make_top(3))
+    0
+
+fn arg_temp() -> i64:
+    sum_top(make_top(4))
+
+fn drop_ok() -> i64:
+    make_top_ok(5)
+    0
+
+fn leaf_stashed() -> i64:
+    val r = make_top(6)
+    val k = r.mid.leaf
+    STASH_LEAF.push(k)
+    0
+
+fn mid_returned() -> Mid:
+    val r = make_top(7)
+    r.mid
+
+fn mid_passed() -> i64:
+    val r = make_top(8)
+    STASH_MID.push(r.mid)
+    0
+
+fn drop_relay_leak_fresh() -> i64:
+    relay_top_leak(make_top(9))
+    0
+
+fn drop_param_leaf(l: Leaf) -> i64:
+    make_top_param_leaf(l)
+    0
+
+fn drop_global_leaf() -> i64:
+    make_top_global_leaf()
+    0
+
+fn drop_shared_leaf() -> i64:
+    make_top_shared_leaf(10)
+    0
+"""
+
+val LITERAL_SOURCE = """struct Inner:
+    v: i64
+
+struct Memo:
+    content: text
+    length: i64
+    inner: Inner
+
+struct Leaf:
+    v: i64
+
+struct Mid:
+    leaf: Leaf
+    k: i64
+
+struct Top:
+    mid: Mid
+    n: i64
+
+class CMemo:
+    n: i64
+
+impl Memo:
+    fn total() -> i64:
+        self.length + self.inner.v
+
+var STASH_M: [Memo] = []
+
+var STASH_I: [Inner] = []
+
+fn helper(x: i64) -> i64:
+    x
+
+fn reader(m: Memo) -> i64:
+    m.length + m.inner.v
+
+fn summ(m: Memo) -> i64:
+    m.length + m.inner.v + helper(1)
+
+fn keep_memo(m: Memo) -> i64:
+    STASH_M.push(m)
+    m.length
+
+fn relay_mut(mut x: Memo) -> Memo:
+    x
+
+fn gen<T>(x: T) -> T:
+    x
+
+fn lit_loop_read(n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < n:
+        val p = Memo(content: "m", length: i, inner: Inner(v: i))
+        acc = acc + p.length + p.inner.v
+        i = i + 1
+    acc
+
+fn lit_read() -> i64:
+    val p = Memo(content: "m", length: 1, inner: Inner(v: 2))
+    p.length
+
+fn lit_loop_pass_copying(n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < n:
+        val p = Memo(content: "m", length: i, inner: Inner(v: i))
+        acc = acc + summ(p)
+        i = i + 1
+    acc
+
+fn lit_loop_pass_leaf(n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < n:
+        val p = Memo(content: "m", length: i, inner: Inner(v: i))
+        acc = acc + reader(p) + reader(p)
+        i = i + 1
+    acc
+
+fn lit_deep() -> i64:
+    val p = Top(mid: Mid(leaf: Leaf(v: 3), k: 4), n: 5)
+    p.mid.leaf.v + p.n
+
+fn lit_field_store() -> i64:
+    var p = Memo(content: "m", length: 1, inner: Inner(v: 2))
+    p.length = 7
+    p.length + p.inner.v
+
+fn lit_early_return(n: i64) -> i64:
+    val p = Memo(content: "m", length: n, inner: Inner(v: n))
+    if n > 3:
+        return p.length
+    p.inner.v
+
+fn lit_inner_read_out() -> i64:
+    val p = Memo(content: "m", length: 1, inner: Inner(v: 2))
+    val k = p.inner
+    STASH_I.push(k)
+    p.length
+
+fn lit_inner_pushed() -> i64:
+    val p = Memo(content: "m", length: 1, inner: Inner(v: 2))
+    STASH_I.push(p.inner)
+    p.length
+
+fn lit_returned() -> Memo:
+    val p = Memo(content: "m", length: 1, inner: Inner(v: 2))
+    p
+
+fn lit_stored() -> i64:
+    val p = Memo(content: "m", length: 1, inner: Inner(v: 2))
+    STASH_M.push(p)
+    0
+
+fn lit_captured() -> i64:
+    val p = Memo(content: "m", length: 1, inner: Inner(v: 2))
+    val f = \: p.length
+    f()
+
+fn lit_aliased() -> i64:
+    val p = Memo(content: "m", length: 1, inner: Inner(v: 2))
+    val q = p
+    q.length
+
+fn lit_reassigned() -> i64:
+    var p = Memo(content: "m", length: 1, inner: Inner(v: 2))
+    p = Memo(content: "n", length: 3, inner: Inner(v: 4))
+    p.length
+
+fn lit_receiver() -> i64:
+    val p = Memo(content: "m", length: 1, inner: Inner(v: 2))
+    p.total()
+
+fn lit_to_storing() -> i64:
+    val p = Memo(content: "m", length: 1, inner: Inner(v: 2))
+    keep_memo(p)
+
+fn lit_to_mut() -> i64:
+    val p = Memo(content: "m", length: 1, inner: Inner(v: 2))
+    relay_mut(p).length
+
+fn lit_to_generic() -> i64:
+    val p = Memo(content: "m", length: 1, inner: Inner(v: 2))
+    gen(p).length
+
+fn lit_class() -> i64:
+    val c = CMemo(n: 1)
+    c.n
+"""
+
+fn lower_source_mir(src: text, enabled: bool) -> MirModule:
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_param_struct_copies = enabled
+    mir_lowering.free_returned_structs = enabled
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.lower_module(hir)
+
+var _DEEP_MIR: MirModule? = nil
+var _LITERAL_MIR: MirModule? = nil
+
+fn deep_mir() -> MirModule:
+    if not _DEEP_MIR.?:
+        _DEEP_MIR = Some(lower_source_mir(DEEP_SOURCE, true))
+    _DEEP_MIR.unwrap()
+
+fn literal_mir() -> MirModule:
+    if not _LITERAL_MIR.?:
+        _LITERAL_MIR = Some(lower_source_mir(LITERAL_SOURCE, true))
+    _LITERAL_MIR.unwrap()
+
+fn rt_free_calls_in(mir: MirModule, mir_function_name: text) -> i64:
+    """Calls to rt_free in the named function; -1 when missing."""
+    var count = -1
+    for function in mir.functions.values():
+        if function.name == mir_function_name or function.name.ends_with(".{mir_function_name}") or function.name.ends_with("__{mir_function_name}"):
+            count = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == "rt_free":
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+describe "two-level inner free for fresh returned structs":
+    it "frees every level of a dropped or scalar-read two-level literal":
+        val mir = deep_mir()
+        expect(rt_free_calls_in(mir, "drop_make")).to_equal(3)
+        expect(rt_free_calls_in(mir, "read_deep")).to_equal(3)
+
+    it "frees every level of a relay result and the temporary it copied":
+        # relay result (outer, mid, leaf) + the make_top temporary (outer, mid, leaf)
+        expect(rt_free_calls_in(deep_mir(), "drop_relay_fresh")).to_equal(6)
+
+    it "frees every level of an argument temporary and a wrapped payload":
+        val mir = deep_mir()
+        expect(rt_free_calls_in(mir, "arg_temp")).to_equal(3)
+        expect(rt_free_calls_in(mir, "drop_ok")).to_equal(3)
+
+    it "keeps a level that is read out":
+        val mir = deep_mir()
+        expect(rt_free_calls_in(mir, "leaf_stashed")).to_equal(1)
+        expect(rt_free_calls_in(mir, "mid_returned")).to_equal(1)
+        expect(rt_free_calls_in(mir, "mid_passed")).to_equal(1)
+
+    it "keeps the leaf a relay stashes":
+        # relay result: outer only; the temporary's copy: outer + mid + leaf
+        expect(rt_free_calls_in(deep_mir(), "drop_relay_leak_fresh")).to_equal(4)
+
+    it "frees nothing below a leaf that comes from a parameter, a global or a shared local":
+        val mir = deep_mir()
+        expect(rt_free_calls_in(mir, "drop_param_leaf")).to_equal(2)
+        expect(rt_free_calls_in(mir, "drop_global_leaf")).to_equal(2)
+        expect(rt_free_calls_in(mir, "drop_shared_leaf")).to_equal(2)
+
+    it "emits no free when the lowering is not opted in":
+        val off = lower_source_mir(DEEP_SOURCE, false)
+        expect(rt_free_calls_in(off, "drop_make")).to_equal(0)
+
+describe "literal-bound struct local release":
+    it "frees outer and inner at fall-through, every loop iteration":
+        val mir = literal_mir()
+        expect(rt_free_calls_in(mir, "lit_loop_read")).to_equal(2)
+        expect(rt_free_calls_in(mir, "lit_read")).to_equal(2)
+
+    it "frees a literal lent to a copying or read-only-leaf callee":
+        val mir = literal_mir()
+        expect(rt_free_calls_in(mir, "lit_loop_pass_copying")).to_equal(2)
+        expect(rt_free_calls_in(mir, "lit_loop_pass_leaf")).to_equal(2)
+
+    it "frees every inline level of a nested literal":
+        expect(rt_free_calls_in(literal_mir(), "lit_deep")).to_equal(3)
+
+    it "frees a literal whose scalar field is stored":
+        expect(rt_free_calls_in(literal_mir(), "lit_field_store")).to_equal(2)
+
+    it "frees on an early return and on fall-through":
+        expect(rt_free_calls_in(literal_mir(), "lit_early_return")).to_equal(4)
+
+    it "keeps the inner block when it is read out":
+        val mir = literal_mir()
+        expect(rt_free_calls_in(mir, "lit_inner_read_out")).to_equal(1)
+        expect(rt_free_calls_in(mir, "lit_inner_pushed")).to_equal(1)
+
+    it "frees nothing when the literal escapes":
+        val mir = literal_mir()
+        for name in ["lit_returned", "lit_stored", "lit_captured", "lit_aliased", "lit_reassigned", "lit_receiver", "lit_to_storing", "lit_to_mut", "lit_to_generic", "lit_class"]:
+            expect(rt_free_calls_in(mir, name)).to_equal(0)
+
+    it "emits no free when the lowering is not opted in":
+        val off = lower_source_mir(LITERAL_SOURCE, false)
+        expect(rt_free_calls_in(off, "lit_loop_read")).to_equal(0)

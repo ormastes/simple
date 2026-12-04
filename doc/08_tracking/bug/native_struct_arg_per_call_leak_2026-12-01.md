@@ -571,11 +571,11 @@ measurement executed in this zero-build lane).
   `generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md`.
 - ~~Nested-of-nested inner leak (`Top.mid.leaf`, one level of inner frees
   only)~~: fixed in the seed, see "Two-level inner free" below. Pure-Simple
-  twin not ported.
+  twin ported at MIR level only (see "Pure-Simple twin of #14093" below).
 - ~~Named literal local in a loop (`val p = Memo(..)`, 2 blocks per
   iteration)~~: fixed in the seed for field reads and lends to copying /
   read-only-leaf callees, see "Named literal local" below. Pure-Simple twin
-  not ported.
+  ported at MIR level only (see "Pure-Simple twin of #14093" below).
 - A callee that binds its parameter (`var x = m`) keeps its entry copy and the
   `x` copy: the entry copy is fixed in the seed (see "Entry copy dead after a
   copying binding" below); the `x` copy and the caller's literal (a bound
@@ -1057,7 +1057,6 @@ the re-counted expectations; every negative passed), green after.
 before; fixed since by #13958). Pure-Simple twin: none of the three is
 ported.
 
-<<<<<<< HEAD
 ## Two-level inner free (2026-12-03, seed)
 
 `Top(mid: Mid(leaf: Leaf(v: n), k: n), n: n)` returned fresh leaked its
@@ -1292,6 +1291,68 @@ counts as (releases, frees):
 - `drop_aliases` and `read_aliases` now use `global_text_err`.
 - `err_text_reused` is now a live negative and stays (0,0).
 - Red first: 2 of 16 failed; green 16/16.
+
+## Pure-Simple twin of #14093 (2026-12-04, MIR level only)
+
+Twin of the seed's two-level inner free and named literal local (this doc's
+"Two-level inner free" and "Named literal local" sections). The twin is
+opt-in as before: `free_returned_structs` (AOT LLVM). MIR counts only; no
+native-build / live-block measurement was run for the twin.
+
+**(a) Inner-free tree.** Every inner-free plan (`fresh_inner_fields`,
+`fresh_wrapped_inner`, `returned_struct_inner_syms`, the entry-copy plan) is
+now a tree, stored as a flat `[i64]` of `rsf_tree_node_v1` nodes
+`[index, child word count, ..children]` (no recursive struct; no type per
+node, because emission only loads the word at `index` of the block it frees).
+`rsf_leaf_inner_indices_v1` lists each inline literal field and its own inline
+literal fields at every level; `rsf_entry_copy_inner_tree_v1` lists every level
+`copy_struct_value_recursive` deep-copies (same per-field rule, copy chain as
+cycle guard); `rsf_intersect_indices_v1` intersects recursively;
+`emit_guarded_struct_free_with_inner_v1` and `emit_param_copy_frees_v1`
+free each field's sub-fields first, each behind its own heap-tag guard.
+`rsf_entry_copy_inner_indices_v1` keeps its old top-level-indices meaning.
+
+**(b) Literal-bound struct local.** `scan_literal_struct_let_v1` admits
+`val p = Memo(..)` (value struct, `rsf_fresh_ctor_layout_key_v1`, so classes
+are out) when the escape scan finds no escape, every bare mention is a lend,
+and every mention is after the single `Let` in its own list. Lend positions are
+`literal_lend_params` = `entry_copy_params` plus read-only-leaf borrows
+(`rsf_param_is_leaf_borrow_v1`: non-`mut`, no `mut`/`me`/async sibling, not a
+strict-nogc short param, `struct_param_read_only_leaf_v1` in every definition).
+Lowering registers the literal only when the binding holds the aggregate the
+literal just emitted (`last_literal_object_local`, read before
+`maybe_register_literal_object_let_v1` zeroes it), plans its lends as
+`param_copy_lend_*` entries, and `emit_object_release_for_sym_v1` frees it on
+an edge only when every planned lend lowered as the plain call
+(`param_copy_lends_confirmed_v1`). Inline inner literal blocks go with it only
+when every field chain is a scalar chain. `compute_entry_copy_params_v1` no
+longer needs a `fresh_struct_returns` member (as the seed): a module with only
+literal locals scans.
+
+Fail-closed gates, as the seed: no free in a module with AOP advice, mocks or
+verification capture; a slot the todo-611 literal-object release already
+admitted stays with it (`free_literal_object_locals` turns this release off);
+`break`/`continue` edges leak.
+
+Spec `test/01_unit/compiler/50.mir/struct_literal_local_release_spec.spl`
+(15 examples, the seed's fixtures and counts): `drop_make` 3, `read_deep` 3,
+`drop_relay_fresh` 6, `arg_temp` 3, `drop_ok` 3, `leaf_stashed` /
+`mid_returned` / `mid_passed` 1, `drop_relay_leak_fresh` 4;
+`lit_loop_read` 2, `lit_loop_pass_copying` 2, `lit_loop_pass_leaf` 2,
+`lit_deep` 3, `lit_field_store` 2, `lit_early_return` 4, inner read out 1,
+every escaping shape 0. Red first: 10 of 15 failed on the base lowering.
+Two existing expectations moved, both as in the seed: `returned_struct_free_spec`
+`result_in_field` 0 -> 1 (the holder literal `h`, outer only), and
+`returned_result_free_spec` `fresh_wrapped_inner` is now the tree `[2, 0]`
+(was `[2]`). Re-run green: `returned_result_free` 16/16,
+`returned_struct_free` 11/11, `returned_struct_nested_free` 9/9,
+`returned_struct_arg_temp_free` 15/15, `struct_literal_inline_field_in_place`
+4/4, `struct_param_copy_free_on_exit` 13/13.
+
+Not mirrored: the seed's JIT sandbox switch (`lower_to_mir_sandbox`
+`struct_releases = false`); the twin is opt-in and default off, so there is
+nothing to switch off. The callee-side `var x = m` entry copy (control row)
+is freed by the seed since 2026-12-04 and stays open in the twin.
 
 ## Entry copy dead after a copying binding (2026-12-04, seed)
 

@@ -1473,3 +1473,27 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   site) but only observed on boot path `""` in the spec harness. Spec
   `test/01_unit/compiler/mir/text_accum_release_spec.spl`; record
   `doc/08_tracking/bug/native_text_concat_reassign_leak_2026-12-04.md`.
+
+## Nested inner free and literal-bound struct local, pure-Simple twin of #14093 (2026-12-04)
+
+- Inner-free plans are trees, encoded as a flat `[i64]` of
+  `rsf_tree_node_v1` nodes (`[index, child word count, ..children]`; helpers
+  `rsf_tree_split_v1`, `rsf_tree_children_v1`, `rsf_intersect_indices_v1`).
+  Emission recurses (`emit_guarded_struct_free_with_inner_v1`,
+  `emit_param_copy_frees_v1`); a sub-field is freed before its owner, each behind
+  its own heap-tag guard. Never list a level the entry copy did not duplicate:
+  `rsf_entry_copy_inner_tree_v1` mirrors `copy_struct_value_recursive`.
+- `val p = Memo(..)` joins the release set (`scan_literal_struct_let_v1`,
+  `maybe_register_literal_struct_let_v1`). Lends use `literal_lend_params`
+  (entry-copy positions plus read-only-leaf borrows), planned in
+  `param_copy_lend_*` at the `Let` (after the per-function reset) and confirmed
+  per call; the release edge checks `param_copy_lends_confirmed_v1`. Traps: read
+  `last_literal_object_local` before `maybe_register_literal_object_let_v1`
+  zeroes it; the leaf-borrow predicate is positive, never "not
+  `site_j_keeps_struct_entry_copy_v1`" (that also admits `mut` siblings and short
+  params); `compute_entry_copy_params_v1` must not require a fresh return.
+- AOT LLVM only (`free_returned_structs`); `free_literal_object_locals` (JIT,
+  todo 611) turns this release off. Spec
+  `test/01_unit/compiler/50.mir/struct_literal_local_release_spec.spl`; bug doc
+  "Pure-Simple twin of #14093" in
+  `doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`.
