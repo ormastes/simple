@@ -24,7 +24,8 @@ counted frame), `doc/10_metrics/ui/gpu_offload/`:
   ties); the 2026-12-03 re-run below, after the software cuts, has the text
   page winning and the sparse and list pages tying. The 4K GUI window is
   faster on vulkan too; compositor GUI content windows have their own band (`engine2d_gui_window_auto_lane`,
-  decision D1, below), which ships off, so the GUI workload is unchanged.
+  decision D1, below), which ships on since 2026-12-04 (todo 863); the GUI
+  workload of `engine2d_auto_lane` is unchanged.
 - `web_jit_size_sweep_2026-12-01.md` and
   `web_small_page_font_evidence_cut_2026-12-01.md` — web pages: at 320x200
   every GPU lane ties or loses; at 1280x720 and 1920x1080 vulkan is
@@ -87,33 +88,45 @@ fn engine2d_backend_request_lane(requested: text, workload: text, width: i32, he
 
 
 # GUI content windows on a 4K output (decision D1, gpu offload replan
-# 2026-12-01): an unpinned window may render on vulkan only when the
+# 2026-12-01): an unpinned window renders on vulkan only when the
 # compositor's OUTPUT is 3840x2160 pixels or more and the window itself is
 # large, never on a cuda lane, and only behind a CPU first frame with the
 # device started afterwards (`GuiContentEngineCache.render_selected`).
-# Measured 2026-12-03 with 3840x2160 content (gpu_4k_sweep_probe, seed JIT,
-# 0 px in every run): steady vulkan is 0.38-0.43x software on both forms, but
-# the IDE frame is 0.70-1.69x (retained) and ~1.0x (one-shot), so the D1 bar
-# (<= 0.5x on two forms AND the IDE frame) is not met: the band is opt-in
-# (SIMPLE_GUI_AUTO_GPU=4k) and off by default until the IDE frame is fast
-# enough.
+# The band ships ON since 2026-12-04 (todo 863; SIMPLE_GUI_AUTO_GPU unset =
+# "4k", "off" turns it off). Measured on seed sha256 1d9d1ae141b9cf55 (tree
+# ec01b85fe68, vulkan,cuda), GB10, gpu_4k_sweep_probe under the JIT, 5
+# alternated rounds x 10 frames, 0 px, device_readback, load 7-43. Steady
+# vulkan/software at 3840x2160: IDE frame (retained) 7.7-8.2 vs 22.5-25.0 ms
+# (~0.34x), GUI form 43-46 vs 249-256 ms (~0.17x), second form 48-56 vs
+# 276-278 ms (~0.18x), so the D1 bar (<= 0.5x on both forms AND the IDE
+# frame) is met. With the band on the first frame is still the CPU frame
+# (form 278-290 ms, second form 297-312 ms, as with the band off); the device
+# then starts after present in 316-334 ms (688 ms once with no ICD pinned,
+# still the NVIDIA device). 2026-12-03 (old seed): IDE 0.70-1.69x, band off.
 val ENGINE2D_AUTO_GUI_OUTPUT_MIN_PIXELS: i64 = 8294400
 # Smallest window in the band: 3840x1920. Only full-4K content (8,294,400 px)
 # was measured faster; a maximized hosted window on a 3840x2160 output has
 # 3832x2020 content (7,740,640 px: 48 px top work-area inset, 56 px taskbar,
 # 8 px frame, 36 px title), so the floor admits a maximized window with ~5 %
-# slack for chrome and keeps every unmeasured smaller window (< 89 % of the
-# output) on CPU.
+# slack for chrome and keeps every smaller window (< 89 % of the output) on
+# CPU. 2026-12-04 sweep: vulkan beats software at every size down to 320x200
+# and is <= 0.5x on all three scenes in every round from 2560x1440 up
+# (1920x1080: IDE 0.47x median, 0.56x in one round). The floor stays at a
+# maximized window anyway: the deferred device start (316-334 ms) runs on the
+# compositor loop after present, and a window only rebuilds its device once a
+# new size repeats, so a lower floor would add that stall at the end of every
+# large-window resize.
 val ENGINE2D_AUTO_GUI_WINDOW_MIN_PIXELS: i64 = 7372800
 
 fn engine2d_gui_window_auto_gpu_min_pixels(setting: text) -> Result<i64, text>:
-    """The minimum OUTPUT size for a SIMPLE_GUI_AUTO_GPU value: "" / "off" =
-    0 (off, every window on software), "4k" = 3840x2160 pixels (vulkan
-    only). Any other value is an error, never a silent default."""
+    """The minimum OUTPUT size for a SIMPLE_GUI_AUTO_GPU value: "" (unset,
+    the shipped default) / "4k" = 3840x2160 pixels (vulkan only); "off" = 0
+    (every window on software). Any other value is an error, never a silent
+    default."""
     val s = setting.trim().lower()
-    if s == "" or s == "off":
+    if s == "off":
         return Ok(0)
-    if s == "4k":
+    if s == "" or s == "4k":
         return Ok(ENGINE2D_AUTO_GUI_OUTPUT_MIN_PIXELS)
     Err("SIMPLE_GUI_AUTO_GPU=" + setting + " is not one of: 4k, off")
 
