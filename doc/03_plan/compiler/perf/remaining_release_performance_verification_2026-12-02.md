@@ -1,6 +1,6 @@
 # Remaining release performance verification — execution and acceptance
 
-Status: **in progress / not qualified**. The user resumed remaining work and directed accepted changes to release/1.0.0. The earlier rebuild deferral is lifted for the current host lane. Implement remaining source and differentiating tests in parallel now; the host rebuild is independent. Admit the actual host before integrated verification and benchmark claims; do not run competing full builds or assume cross-target qualification. This plan supplements [the top-20 outcome report](compile_hot_file_wave_results_2026-12-02.md), not a replacement for its evidence.
+Status: **in progress / not qualified**. The user resumed remaining work and directed accepted changes to release/1.0.0. The earlier rebuild deferral is lifted for the current host lane. Implement remaining source and differentiating tests in parallel now; the host rebuild is independent. Admit the actual host before integrated verification and benchmark claims; do not run competing full builds or assume cross-target qualification. This plan supplements [the top-20 outcome report](compile_hot_file_wave_results_2026-12-02.md), not a replacement for its evidence. See also the 2026-12-04 decision document and implementation/qualification plan in [Simple build and web JavaScript performance](build_and_web_js_performance_2026-12-04.md).
 
 ## Execution ownership and dependencies
 

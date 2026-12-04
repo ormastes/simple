@@ -5,6 +5,7 @@ Engine: `src/lib/nogc_sync_mut/js/engine/` (`JsInterpreter`, used by the browser
 Read first: `doc/05_design/ui/web/simple_web_shared_execution.md` (owner decisions D01 to D14; D02 binds this roadmap) and `doc/05_design/compiler/jit/shared_hotspot_execution_service.md` (the shared hot-spot service and the seed IR entry, section 8).
 Goal set by the owner: at most 2x slower than Chromium V8.
 Status 2026-12-01: steps 1 to 5 are merged. The first bytecode increment (steps 6 and 7) is in review: inside compiled functions a loop is about 73x slower than a cold V8 run and a call about 140x to 220x; code the compiler does not accept yet stays on the tree-walker at 150x to 1,700x.
+Status 2026-12-04: PRs #13687 (default bytecode), #13724 / #13764 (shared JIR compiling tier, resolving todo 575), #14068 (bounded JIR inlining), and #14073 (object shapes, inline caches, DOM indexes) landed on release/1.0.0. See the updated analysis, implementation design, test matrix, and qualification plan in doc/03_plan/compiler/perf/build_and_web_js_performance_2026-12-04.md.
 
 ## Where the time goes
 
