@@ -1,0 +1,120 @@
+"""
+## Purpose and audience
+Purpose: Pin the horizontal device edges of an inline element's background
+and of a text underline at device scale 4. Blink lays out zoomed, so both
+come from the run's exact device rect (pen origin + shaped width in
+LayoutUnits), not from k x the whole-CSS-px box:
+
+- the `<mark>` background is a pixel-snapped box: device columns
+  [round(left), round(right)), each edge rounded on its own
+  (`a <mark>mark</mark>`: rect 53.375..195.59375 -> columns 53..195);
+- the underline is the exact fractional rect, anti-aliased: an end column the
+  rule only partly covers takes that coverage (`working anchor` at
+  409.09375..839.5625 -> column 409 at 232/256, column 839 at 144/256).
+
+Simple painted k x the whole-CSS-px box (52..195, and 408..843 fully opaque).
+On the overview catalog page this was every 4x mismatch but four pixels
+(mark right edge 144 px, underline ends 42 px).
+Audience: web renderer Draw IR inline boxes (`_html_draw_ir_inline_box_device`)
+and underline rules (`_html_draw_ir_underline_commands`).
+
+Chrome oracle (Google Chrome for Testing 159.0.8154.6, `--headless=new
+--disable-gpu --hide-scrollbars --force-device-scale-factor=4
+--window-size=400,280 --screenshot`, 2026-12-04; `getBoundingClientRect` x 4
+of each `mark` / `a`):
+
+| line | mark rect           | mark cols | a rect                | rule row | rule ends (red) |
+|------|---------------------|-----------|-----------------------|----------|-----------------|
+| 0    | 53.375..195.59375   | 53..195   | 409.09375..839.5625   | 78       | 409=23 839=111  |
+| 1    | 88.96875..423.3125  | 89..422   | 583.4375..775.59375   | 170      | 583=111 775=103 |
+| 2    | 448.25..590.46875   | 448..589  | 803.96875..1234.4375  | 270      | 803=247 1234=143|
+
+Simple before: mark cols 52..195, 88..423, 448..591; rules 408..843,
+584..779, 804..1239, every column opaque.
+"""
+
+"""
+Traceability: REQ-WEB-INLINE-DEVICE-EDGES-4X-001 - inline backgrounds snap the exact device rect; underlines paint it anti-aliased.
+"""
+# @tag: unit, browser_engine, text, inline, device_scale, chrome159
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val K: i32 = 4
+val CSS_W: i32 = 400
+val CSS_H: i32 = 80
+val DEV_W: i32 = 1600
+# The catalog gate's per-channel tolerance.
+val TOL: i32 = 8
+
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;font:16px/1.5 sans-serif;color:#172033;background:#fff}}p{{margin:0}}</style></head><body><p>a <mark>mark</mark>, and a <a href=\"#x\">working anchor</a>.</p><p>ab <mark>marked text</mark>, and <a href=\"#x\">anchor</a>.</p><p>Paragraph with <mark>mark</mark>, and a <a href=\"#x\">working anchor</a>.</p></body></html>"
+
+fn _red(px: [u32], x: i32, y: i32) -> i32:
+    ((px[y * DEV_W + x] >> 16u32) & 0xFFu32) as i32
+
+fn _is_mark(p: u32) -> bool:
+    (p & 0xFFFFFFu32) == 0xFFFF00u32
+
+# "<left>..<right>" columns of pure mark yellow in line `line` (96 device rows).
+fn _mark_cols(px: [u32], line: i32) -> text:
+    var l = 100000
+    var r = -1
+    var y = line * 96
+    while y < line * 96 + 96:
+        var x = 0
+        while x < DEV_W:
+            if _is_mark(px[y * DEV_W + x]):
+                if x < l:
+                    l = x
+                if x > r:
+                    r = x
+            x = x + 1
+        y = y + 1
+    "{l}..{r}"
+
+# The red channel at x, or Chrome's value when within TOL (a readable failure).
+fn _near(px: [u32], x: i32, y: i32, chrome: i32) -> i32:
+    val got = _red(px, x, y)
+    val d = got - chrome
+    if d <= TOL and d >= 0 - TOL: chrome else: got
+
+describe "Inline box and underline device edges at 4x (Chrome 159)":
+    it "AC-1: a mark background snaps each edge of its exact device rect":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, K, "cpu_simd")
+        expect(px.len()).to_equal(DEV_W * CSS_H * K)
+        expect(_mark_cols(px, 0)).to_equal("53..195")
+        expect(_mark_cols(px, 1)).to_equal("89..422")
+        expect(_mark_cols(px, 2)).to_equal("448..589")
+
+    it "AC-2: an underline paints its exact device rect with partial end columns":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, K, "cpu_simd")
+        expect(_near(px, 408, 78, 255)).to_equal(255)
+        expect(_near(px, 409, 78, 23)).to_equal(23)
+        expect(_near(px, 600, 78, 0)).to_equal(0)
+        expect(_near(px, 839, 78, 111)).to_equal(111)
+        expect(_near(px, 840, 78, 255)).to_equal(255)
+        expect(_near(px, 583, 170, 111)).to_equal(111)
+        expect(_near(px, 775, 170, 103)).to_equal(103)
+        expect(_near(px, 776, 170, 255)).to_equal(255)
+        expect(_near(px, 803, 270, 247)).to_equal(247)
+        expect(_near(px, 1234, 270, 143)).to_equal(143)
+        expect(_near(px, 1235, 270, 255)).to_equal(255)
+
+# Links whose ends carry a descender (Chrome 159 at k=4, same capture): the
+# skip-ink cut reaches past the exact rule end, so the last span is clamped to
+# it (`going` ends at 167; `play` ends at 201 with 95, 202 clear).
+val PAGE_DESC: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;font:16px/1.5 sans-serif;color:#172033;background:#fff}}p{{margin:0}}</style></head><body><p>x <a href=\"#x\">going</a> y</p><p>ab <a href=\"#x\">play</a>.</p></body></html>"
+
+describe "Underline ends under a descender at 4x (Chrome 159)":
+    it "AC-3: the clamped last span keeps Chrome's partial end column":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_DESC, CSS_W, CSS_H, K, "cpu_simd")
+        expect(_near(px, 86, 78, 255)).to_equal(255)
+        expect(_near(px, 87, 78, 0)).to_equal(0)
+        expect(_near(px, 167, 78, 0)).to_equal(0)
+        expect(_near(px, 168, 78, 255)).to_equal(255)
+        expect(_near(px, 197, 174, 255)).to_equal(255)
+        expect(_near(px, 198, 174, 0)).to_equal(0)
+        expect(_near(px, 201, 174, 95)).to_equal(95)
+        expect(_near(px, 202, 174, 255)).to_equal(255)

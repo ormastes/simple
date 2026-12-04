@@ -227,6 +227,34 @@ separators or `..` and equal comparisons are rejected without publishing.
   10 fixed, all <= 10 levels on a gradient corner at y ~1530), css-paint
   262 -> 262, forms-media 672 -> 501, animation 459 -> 350, evidence
   57 -> 53, tab-bar 518 -> 336; 1x all identical.
+- Inline box / underline x edges at k > 1 (2026-12-04): both come from the
+  run's exact DEVICE rect (k x (pen origin + resolved width), milli), not
+  k x the whole-CSS-px box. An inline background (`<mark>`) is pixel-snapped,
+  each edge rounded on its own: [round(l), round(r)) (53.375..195.59 ->
+  53..195; `_html_draw_ir_inline_box_device_x`, via `device-x-offset` +
+  `device-extra-width`; only a box without horizontal padding/border that
+  starts at its sole run). An underline is NOT snapped: the exact rect is
+  anti-aliased, a partly covered end column takes floor(coverage x 256) as
+  alpha (409.09375 -> column 409 at 232; `_html_draw_ir_underline_edge`).
+  Wrapped runs and runs with edge spaces keep the old k x CSS box
+  (inline_box_underline_device_edges_4x_chrome159_spec). Seed f43f68c218e,
+  catalog 4x px over tol 8 (base cb625e2d45c -> head): overview 190 -> 4,
+  the other 7 frames and all of 1x byte-identical.
+- Open (css-layout 4x, 70 px): the `absolute` badge pill's LEFT cap differs
+  from Chrome's own right cap near the top/bottom tangents (rows 907-910,
+  1031-1033, up to 63 levels), while Simple's convex AAA walk equals the right
+  cap. Bisected: the asymmetry appears only when a NESTED `section` with a
+  blurred `box-shadow` sits later inside the outer section (removing the
+  inventory section, or giving it `box-shadow:none`, makes Chrome's caps
+  symmetric; a tall spacer or a shadowless nested section does not trigger
+  it). The same pill copied to a probe page at the same page-aligned tile
+  phase is symmetric, and a pill whose cap a tile edge cuts (x 508) is
+  chopped the same way. Chrome's left-cap row-907 ramp is linear from
+  x 3127 (as if chopped there); a tile x-phase other than 0 under the nested
+  shadow is unconfirmed (a pill-row probe overlapping page content was
+  inconclusive). Root cause open; not ported. The nested section's top
+  corners (y 1509-1551, <= 27 levels, cluster starting at x 3382) are the
+  other residual, cause not established.
 - Traps: a bare `<audio controls>` page paints nothing at 1x (put a block
   before it); in the interim seed `text.to_int().unwrap_or(..)` returned wrong
   values in a tool ("280" -> 35), parse digits by hand in probes.
