@@ -408,6 +408,9 @@ pub struct MirLowerer<'a> {
     /// Functions of the module being lowered whose every result is a fresh
     /// struct block (all lanes); see `returned_struct_free`.
     pub(super) fresh_struct_returns: HashMap<String, TypeId>,
+    /// Functions whose every result is a fresh array literal of owned
+    /// value-struct elements (all lanes); see `returned_struct_free`.
+    pub(super) fresh_array_returns: HashMap<String, TypeId>,
     /// Functions whose every result is a fresh `Result`/`Option` around a
     /// fresh struct block (all lanes); see `returned_struct_free`.
     pub(super) fresh_wrapped_returns: HashMap<String, TypeId>,
@@ -626,6 +629,7 @@ impl<'a> MirLowerer<'a> {
             temp_object_releases: Default::default(),
             temp_object_regs: HashMap::new(),
             fresh_struct_returns: HashMap::new(),
+            fresh_array_returns: HashMap::new(),
             fresh_wrapped_returns: HashMap::new(),
             fresh_inner_fields: HashMap::new(),
             entry_copy_params: HashMap::new(),
@@ -717,6 +721,7 @@ impl<'a> MirLowerer<'a> {
             temp_object_releases: Default::default(),
             temp_object_regs: HashMap::new(),
             fresh_struct_returns: HashMap::new(),
+            fresh_array_returns: HashMap::new(),
             fresh_wrapped_returns: HashMap::new(),
             fresh_inner_fields: HashMap::new(),
             entry_copy_params: HashMap::new(),
@@ -1392,6 +1397,19 @@ impl<'a> MirLowerer<'a> {
         };
         self.type_value_kinds.get(name) == Some(&true)
             && matches!(registry.get(ty), Some(crate::hir::HirType::Struct { fields, .. }) if !fields.is_empty())
+    }
+
+    /// `ty` is an array of structs: its element type, and whether that struct is
+    /// a value struct ([`Self::copies_as_value_struct`]), so a literal snapshots
+    /// the places it reads and owns every element. `None` for any other array
+    /// (scalars, text, ANY, generic templates).
+    pub(super) fn struct_array_elem(&self, ty: TypeId) -> Option<(TypeId, bool)> {
+        let registry = self.type_registry?;
+        let Some(crate::hir::HirType::Array { element, .. }) = registry.get(ty) else {
+            return None;
+        };
+        matches!(registry.get(*element), Some(crate::hir::HirType::Struct { is_generic_template: false, .. }))
+            .then(|| (*element, self.copies_as_value_struct(*element)))
     }
 
     /// `ty` is the builtin `Result<S, E>` / `Option<S>` (by name, with its
@@ -3179,7 +3197,7 @@ impl<'a> MirLowerer<'a> {
         // Returned-struct release (all lanes): functions whose every result
         // is a fresh struct block. AOP advice can wrap a call and return
         // something else, so a module with advice frees nothing.
-        (self.fresh_struct_returns, self.fresh_wrapped_returns, self.entry_copy_params, self.literal_lend_params) = if hir.aop_advices.is_empty() && self.struct_releases {
+        (self.fresh_struct_returns, self.fresh_array_returns, self.fresh_wrapped_returns, self.entry_copy_params, self.literal_lend_params) = if hir.aop_advices.is_empty() && self.struct_releases {
             let this = &self;
             // Same exclusions as the S2 summary, plus co-compiled same-name
             // private definitions (`$dupN` dispatch).
@@ -3193,13 +3211,21 @@ impl<'a> MirLowerer<'a> {
                     || crate::codegen::instr::calls::sffi_alias_target(name).is_some()
                     || crate::interpreter::PRELUDE_UNSHADOWABLE.contains(&name)
             };
+            let fresh_structs = super::returned_struct_free::compute_fresh_struct_returns(
+                &hir.functions,
+                &excluded,
+                &|ty| this.copies_as_value_struct(ty),
+                &|def, i| this.site_j_keeps_entry_copy(def, i),
+            );
+            let fresh_arrays = super::returned_struct_free::compute_fresh_array_returns(
+                &hir.functions,
+                &excluded,
+                &|ty| this.struct_array_elem(ty),
+                &fresh_structs,
+            );
             (
-                super::returned_struct_free::compute_fresh_struct_returns(
-                    &hir.functions,
-                    &excluded,
-                    &|ty| this.copies_as_value_struct(ty),
-                    &|def, i| this.site_j_keeps_entry_copy(def, i),
-                ),
+                fresh_structs,
+                fresh_arrays,
                 super::returned_struct_free::compute_fresh_wrapped_returns(
                     &hir.functions,
                     &excluded,
@@ -3220,7 +3246,7 @@ impl<'a> MirLowerer<'a> {
                 ),
             )
         } else {
-            (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
+            (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
         };
         self.literal_releases = hir.aop_advices.is_empty() && self.struct_releases;
         // A literal local may be lent to an entry-copy position or a leaf
@@ -3563,6 +3589,8 @@ impl<'a> MirLowerer<'a> {
                 &self.entry_copy_params,
                 &|ty| self.literal_releases && self.copies_as_value_struct(ty),
                 &self.literal_lend_params,
+                &self.fresh_array_returns,
+                &|ty| if self.literal_releases { self.struct_array_elem(ty) } else { None },
             );
         self.arg_temp_regs.clear();
         self.temp_object_regs.clear();

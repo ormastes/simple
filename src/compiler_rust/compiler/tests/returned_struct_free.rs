@@ -397,7 +397,6 @@ fn field_read_result_in_loop_body_is_freed_each_iteration() {
 fn escaping_results_not_freed() {
     for name in [
         "result_returned",
-        "result_in_array",
         "result_passed",
         "result_captured",
         "result_rebound",
@@ -411,6 +410,12 @@ fn escaping_results_not_freed() {
     // `h.m = r` replaces its inner, `struct_literal_local_release.rs`), never
     // the call result stored into it.
     assert_eq!(frees_in("result_in_field"), 1, "result_in_field must not free the call result");
+    // `[r]` snapshots the place `r` (`lower_array_expr`), so `xs` holds a private
+    // copy; its death frees that copy in the element loop (one `rt_free`) and the
+    // buffer. `r` itself is read by that copy and stays unfreed: with the copy's
+    // free counted, any free of `r` would make this 2.
+    // `fresh_array_local_release.rs`.
+    assert_eq!(frees_in("result_in_array"), 1, "result_in_array frees only the array's own element copy");
 }
 
 #[test]
