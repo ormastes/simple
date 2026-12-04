@@ -819,3 +819,19 @@ while wiring it:
   re-creating a content engine grows about 59 MB
   (`doc/08_tracking/bug/gui_content_engine_recreate_array_capacity_growth_2026-12-03.md`).
 - The window swapchain executor is not switched over (todo row 518).
+
+## Metal on a non-Apple host keeps its reason (2026-12-04)
+
+Linux-side Metal prep: `MetalBackend` already reports Unavailable
+"Metal requires macOS or iOS" (`probe_metal`), but Engine2D dropped it —
+`create_requested_backend("metal")` said only `backend unavailable: metal` and
+`probe_backend_viable("metal")` said Failed `init_failed: fell back to cpu`.
+Both now carry Metal's own result (`backend unavailable: metal: <reason>`;
+the viability probe returns `probe_metal()` when it is not initialized), so a
+GUI `backend-unavailable:` frame and a perf spec's "not exercised" note name
+the OS. Spec: `test/01_unit/lib/gc_async_mut/gpu/engine2d/metal_unavailable_reason_spec.spl`.
+Prep already on release before this: 16 MSL kernels whose param structs
+match every dispatch's `metal_host_alloc` size (census 2026-12-04), metal
+first in the probe order, the Carbon MTL-W0..L4 lanes, and WM alpha (#9850).
+Mac-only follow-up (device run of the Ok branch, a measured metal perf lane):
+todo 871.
