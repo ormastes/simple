@@ -898,3 +898,9 @@ changed.
     static (`(Ok(0), Ok(1))`). The base release source gives the identical
     result, so this branch did not cause it. It stays open, and no failing
     test was added.
+- Seed after the review fixes: `C:/dev/keep/seeds/simple-local-20261204-enumblock2.exe`
+  (bootstrap profile, built at `54909ad11b5`, sha256 prefix `977694ce4cdb13b1`).
+- Perf, `p7_mir_off.spl` via `measure.ps1`, 3 interleaved runs, CPU ms
+  (lazyjit base / enumblock2): 37109 / 36516, 34656 / 34969, 35547 / 34312.
+  Means 35771 / 35266. `mir_hash=483848787` on every run, peak RSS ~1364 MB
+  on both. No regression. The host was loaded (wall time varies 37-53 s).
