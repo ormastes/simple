@@ -727,14 +727,16 @@ only its statics are keyed by owner.
   enum a macro emits still does (see the second review below). No owner key
   is needed: a lexical local cannot collide across scopes.
   - Current design (after the second review): each declaration captures ONE
-    scope that holds the static group as a single entry
-    (`block_enum_group_key`, a `Value::Tuple`). Entering a static records
-    that scope in the callee frame (`enter_block_enum_static`, one entry, the
-    same cost as the letrec self-binding it replaces), and a sibling or the
-    static itself resolves from the group on demand (`block_enum_static`,
+    scope that holds the static group as a single Arc-shared entry
+    (`block_enum_group_key`, a `Value::Dict` keyed by static name), so a
+    callee frame copied from it shares the group. Entering a static records
+    that scope in the callee frame (`enter_block_enum_static`, one entry in
+    place of the letrec self-binding), and a sibling or the static itself
+    resolves from the group on demand (`block_enum_static`,
     `block_enum_static_named`). Superseded versions: a two-pass snapshot
-    (siblings unbound from the second hop on), then a whole-group rebind on
-    every call (O(group) per call).
+    (siblings unbound from the second hop on), a whole-group rebind on every
+    call, and a `Value::Tuple` group deep-copied with every frame. The last
+    two cost O(group) per call; see "Second review fixes" for the numbers.
   - An enum declared in a nested block ends with that block: the block's
     scope-shadow capture (`interpreter/block_exec.rs`,
     `capture_block_enum_shadows`) restores an enclosing block enum's statics.
@@ -909,3 +911,76 @@ changed.
   on both. No regression on p7, which calls no block-local enum static, so it
   does not measure the block-static call path; the second review found that
   path regressed (below). The host was loaded (wall time varies 37-53 s).
+
+#### Second review fixes (2026-12-04, same branch)
+
+The Fable re-review blocked again. Findings and what changed:
+
+- P1, block-static call cost. The first fix rebound the whole group on every
+  call (group of 2: 1.9x lazyjit, group of 18: 4.0x on 600k calls).
+  - Step 1 (`5fcfe9a0e46` before rebase): one captured scope per declaration
+    holds the group; a call records one anchor entry. Measured 1.8x / 2.3x:
+    the group was still a `Value::Tuple`, deep-copied with every callee frame.
+    That commit's message calls the call O(1); it was not.
+  - Step 2: the group is an Arc-shared `Value::Dict` keyed by static name,
+    and the scope drops its inherited dirty set.
+  - Step 3: the scope drops the declaring block's per-member block-local
+    tracking (N entries copied into every frame).
+  - Guard: `block_enum_static_cost_tests::entering_a_static_is_independent_of_the_group_size`
+    (`node_exec.rs`) asserts that a frame copy shares the group (`Arc::ptr_eq`;
+    the Tuple version fails it), that entering adds one frame entry, and that
+    the scope size is equal for 2 and 18 statics.
+  - Perf, `measure.ps1`, 3 interleaved runs, CPU ms, lazyjit / final seed.
+    Probes are the reviewer's: 300k calls of `Opt.add` that calls a sibling,
+    with 2 and 18 statics.
+    - group of 2: 7156 / 9875, 6969 / 9734, 7281 / 10375. Means 7135 / 9995
+      (1.40x).
+    - group of 18: 8562 / 10375, 9062 / 10297, 8984 / 10688. Means 8869 /
+      10453 (1.18x).
+    - p7 (`p7_mir_off.spl`, no block static): 35844 / 36297, 40453 / 40109,
+      41078 / 39469. Means 39125 / 38625. `mir_hash=483848787` on all six.
+  - **The target (within noise) is NOT met.** The per-call cost no longer
+    grows with the group (2 -> 18 adds ~0.5 s on both seeds), but a block
+    static is a lexical closure call and costs more than the module-function
+    call lazyjit makes (by clobbering the module statics). Reference points,
+    same host, both seeds equal: a module-level enum static loop 5.8 s, the
+    same loop through a nested `fn` closure 8.4 s. The remaining gap is that
+    closure-call path, not this change; closing it needs a cheaper
+    closure-call path or routing block statics through module-function
+    dispatch. Still open.
+- P2, `use pkg.k.{kval}` (class `Opt`) plus `use pkg.b.{Opt}` (enum):
+  `Opt.Bogus` now fails with "unknown variant or method 'Bogus' on enum Opt"
+  (base: "method `Bogus` not found on type `Opt`"). Test
+  `unknown_variant_of_imported_enum_beside_class_names_the_enum`
+  (`interpreter_enum_static_flattened_lane.rs`), failing before the fix.
+- P2, doc honesty: "no regression" is now qualified to p7; the
+  "never enter functions" claim is corrected for macro-emitted enums.
+  - Macro gap filed (not fixed): `mk!()` inside a function still publishes
+    `Opt__make` to the module table (same as base). Bug shard
+    `macro_emit_enum_in_function_clobbers_module_statics_2026-12-04`.
+  - Improvement over base: a nested `fn` inside an `emit` block that calls the
+    emitted enum's static gets `r=7 top=7000` (base: `top=7`, clobbered).
+- P3, `enum My__E`: the dispatch carries the enum name and member separately;
+  a mangled name tries every `__` split. Test
+  `enum_name_containing_double_underscore`, failing before the fix.
+- P3 tests: the namesake chain test also asserts the module `Opt` (top 9000);
+  new tests for closure capture plus an escaped static, an escaped recursive
+  static run in another scope with its own `Opt`, and mutual recursion across
+  two functions' local enums (these three fail on the base seed).
+- P3, an inner-block enum ended with its function instead of its block
+  (112222). Fixed by `capture_block_enum_shadows`; test
+  `inner_block_enum_ends_with_its_block`, failing before the fix.
+- Guards added after the advisor review (pass on this head, not run on the
+  pre-fix head): a block static that calls another scope's same-named static
+  passed as a value and then its own sibling (511), and an inner-block enum
+  inside an `it` body (121).
+- JIT lane: block-local enums are ignored there (`b` probe: JIT 70707000,
+  interpreter 112211, both seeds). Filed, not fixed:
+  `jit_lane_ignores_block_local_enum_statics_2026-12-04`.
+- Tests: `interpreter_enum_static_block_scope` 18/18,
+  `interpreter_enum_static_flattened_lane` 20/20, 16 other related suites
+  green, lib filter 58/58. `interpreter_flattened_module_globals` keeps its 4
+  pre-existing failures.
+- Seed: `C:/dev/keep/seeds/simple-local-20261204-enumblock4.exe`
+  (bootstrap profile, built at `0a7e05cdc94`, sha256 prefix
+  `682fe7ca31ec98f5`).
