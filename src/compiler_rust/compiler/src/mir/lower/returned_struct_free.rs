@@ -1349,3 +1349,85 @@ fn mentions_scalar_except(body: &[HirStmt], l: usize, exempt: &HashSet<*const Hi
     });
     all
 }
+
+/// Array-literal elements that may MOVE a by-value struct parameter's entry
+/// copy instead of snapshotting it again.
+///
+/// `fn pairc(x: Memo) -> [Memo]: [x, x]` needs two distinct blocks. The entry
+/// copy of `x` is already a private block, so the first `x` is snapshotted and
+/// the LAST one hands the entry copy itself to the array. That is only sound
+/// when nothing else can read the entry copy afterwards: the literal is a
+/// return leaf (not in a loop, nothing runs after it), every mention of the
+/// parameter in the whole body is inside this literal, the last mentioning
+/// element is the bare parameter, and no closure, generator, future, actor or
+/// `defer` could hold the parameter. The bare mention is an escape for
+/// [`param_copy_exit_plan`], so the exit free never releases the moved block.
+pub(super) fn array_literal_param_moves(
+    def: &HirFunction,
+    keeps_entry_copy: &dyn Fn(usize) -> bool,
+) -> HashSet<*const HirExpr> {
+    let mut moves = HashSet::new();
+    let Some(leaves) = super::array_move::return_leaves(&def.body) else {
+        return moves;
+    };
+    let mut deferred_body = has_defer(&def.body) || def.has_suspension;
+    visit_exprs(&def.body, &mut |e| {
+        if matches!(
+            e.kind,
+            HirExprKind::Lambda { .. }
+                | HirExprKind::GeneratorCreate { .. }
+                | HirExprKind::FutureCreate { .. }
+                | HirExprKind::ActorSpawn { .. }
+        ) {
+            deferred_body = true;
+        }
+    });
+    if deferred_body {
+        return moves;
+    }
+    fn count(e: &HirExpr, i: usize, n: &mut usize) {
+        if matches!(e.kind, HirExprKind::Local(idx) if idx == i) {
+            *n += 1;
+        }
+        let mut children = Vec::new();
+        expr_children(e, &mut children);
+        for c in children {
+            count(c, i, n);
+        }
+    }
+    for leaf in leaves {
+        let HirExprKind::Array(elems) = &leaf.kind else {
+            continue;
+        };
+        for (i, p) in def.params.iter().enumerate() {
+            if !keeps_entry_copy(i) || elems.len() > 64 {
+                continue;
+            }
+            let mut in_literal = 0;
+            for el in elems {
+                count(el, i, &mut in_literal);
+            }
+            let mut in_body = 0;
+            visit_exprs(&def.body, &mut |e| {
+                if matches!(e.kind, HirExprKind::Local(idx) if idx == i) {
+                    in_body += 1;
+                }
+            });
+            let last = elems.iter().rposition(|el| {
+                let mut n = 0;
+                count(el, i, &mut n);
+                n > 0
+            });
+            if in_literal == 0 || in_literal != in_body {
+                continue;
+            }
+            if let Some(last) = last {
+                let el = &elems[last];
+                if matches!(el.kind, HirExprKind::Local(idx) if idx == i) && el.ty == p.ty {
+                    moves.insert(el as *const HirExpr);
+                }
+            }
+        }
+    }
+    moves
+}

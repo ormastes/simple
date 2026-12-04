@@ -495,6 +495,20 @@ impl<'a> MirLowerer<'a> {
                 };
                 elem_regs.push(boxed);
             } else {
+                // A value struct read from a NAMED PLACE is snapshotted, as the
+                // interpreter does: `[x, x]` must hold two blocks, not one
+                // pointer twice. Fresh values (calls, literals) are not places
+                // and nothing else reaches them. Class/scalar/text decline in
+                // `copy_if_value_type`.
+                let is_place = matches!(
+                    elem.kind,
+                    HirExprKind::Local(_)
+                        | HirExprKind::Global(_)
+                        | HirExprKind::FieldAccess { .. }
+                        | HirExprKind::Index { .. }
+                );
+                let moved = self.array_param_moves.contains(&(elem as *const HirExpr));
+                let reg = if is_place && !moved { self.copy_if_value_type(reg, elem.ty)? } else { reg };
                 // Strings, objects, etc. are already RuntimeValues
                 elem_regs.push(reg);
             }
