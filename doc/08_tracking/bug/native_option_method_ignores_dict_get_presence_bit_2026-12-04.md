@@ -40,3 +40,39 @@ When the receiver carries a presence bit:
   second decode. The result is not marked as a runtime value.
 
 Other payloads keep their existing recovery path; `.?` may re-box an erased int.
+
+## Follow-up (2026-12-05): `var` bindings
+
+The first fix copied the bit only onto `val` bindings. A `var x = d.get(k)`
+dropped it, so `x.is_none()`, `x.is_some()`, `x == nil` and `x ?? d` called
+`rt_is_none` / `rt_is_some` on the decoded word (a stored 3 read as None), and
+`x.unwrap()` decoded the word a second time. Reassigning `x = 5` stored an
+`rt_enum_new` handle into a slot whose earlier readers expected a decoded
+word.
+
+Fix (`mir_lowering_stmts.spl`):
+
+- The Let copy path gives each presence-word binding its own bool slot, set
+  from the initializer's bit. A `val y = x` snapshots the bit and does not
+  alias `x`'s slot.
+- `assign_presence_word_var` handles every plain write to such a `var` and
+  writes both the word and the slot:
+  - from another presence word: copies the word and the bit;
+  - `nil`: writes 3 and `false`;
+  - a provably scalar value: writes the raw word and `true`;
+  - any other optional: classifies it once at the write.
+- The slot is an ordinary mutable local, so loop back-edges and `if` merges
+  read the current value's presence.
+
+Spec: 11 `var` cases in
+`test/01_unit/compiler/50.mir/dict_get_option_method_presence_spec.spl`:
+- `is_none`/`unwrap`, `is_some`, `== nil` and `??`;
+- reassignment from `d.get`, from an int, from `nil` and from an unknown optional;
+- a loop body, one `if` arm, and a `val` snapshot.
+
+All checks are MIR-shape checks. There is no native execution of a stored-3
+case yet.
+
+Still open: a `var` bound without a bit (`var x: i64? = nil`) and later
+assigned `d.get(k)` loses the bit at that write. `ensure_option_handle` sends
+the decoded word to `normalize_option_handle`, so a stored 3 reads as None.
