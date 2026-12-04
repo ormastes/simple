@@ -1,0 +1,88 @@
+"""
+## Purpose and audience
+Purpose: Pin where Chrome 159 cuts a `<select>` label at device scale 4.
+Blink clips the label to the menulist control clip
+(LayoutFlexibleBox::ControlClipRect) and snaps that rect in DEVICE px
+(zoom-for-DSF lays out in device px): each edge is round(4 x exact), halves
+up, where exact is the select's LayoutUnit left plus border, padding and the
+4 px inline start (left) or that plus the content width minus the 20 px
+arrow (right). The engine clipped at whole CSS px (floor left, ceil right),
+so a select at a fractional left kept up to 3 device columns of ink Chrome
+cuts: a probe of nine 90 px selects at lefts 99 .. 99.88 was 205 px off.
+Audience: Draw-IR select label producer and the device-scale pass.
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=4`, window 300x370). First / last label ink
+column per left: 99 448/655, 99.03 448/655, 99.13 449/656, 99.25 449/656,
+99.37 449/656, 99.5 450/657, 99.62 450/657, 99.75 451/658, 99.88 452/659.
+Values are the device red channel.
+
+| case | cell = Chrome | base (eff2569fa66) |
+|------|---------------|--------------------|
+| left 99.13, `j` hook | (448,419)=239 (449,419)=0 | 0 |
+| left 99.03, `W` end | (658,223)=239 | 0 |
+| left 99.37, `W` end | (660,679)=239 | 0 |
+| left 99.88, `j` hook | (451,1331)=239 (452,1331)=0 | 0 |
+
+Tolerance: 8 per channel, the catalog's mismatch threshold.
+"""
+
+"""
+Traceability: REQ-WEB-SELECT-LABEL-CLIP-DEVICE-EDGE-001 — at device scale k > 1 a select label's control clip edges are round(k x exact LayoutUnit edge), not whole CSS px.
+"""
+# @tag: unit, browser_engine, form_controls, chrome159
+# @cover src/lib/common/ui/draw_ir_device_scale.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 300
+val CSS_H: i32 = 370
+val DEV_W: i32 = 1200
+
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} select{{position:absolute;width:90px;padding:8px;border:1px solid #94a3b8;border-radius:5px}}</style></head><body><select style=\"left:99px;top:5px\"><option>jjjWWWWWWWWWW</option></select><select style=\"left:99.03px;top:43px\"><option>jjjWWWWWWWWWW</option></select><select style=\"left:99.13px;top:81px\"><option>jjjWWWWWWWWWW</option></select><select style=\"left:99.25px;top:119px\"><option>jjjWWWWWWWWWW</option></select><select style=\"left:99.37px;top:157px\"><option>jjjWWWWWWWWWW</option></select><select style=\"left:99.5px;top:195px\"><option>jjjWWWWWWWWWW</option></select><select style=\"left:99.62px;top:233px\"><option>jjjWWWWWWWWWW</option></select><select style=\"left:99.75px;top:271px\"><option>jjjWWWWWWWWWW</option></select><select style=\"left:99.88px;top:309px\"><option>jjjWWWWWWWWWW</option></select><div style=\"position:absolute;top:350px;left:5px\">x</div></body></html>"
+
+# "(x,y)=r" for each cell: Chrome's red value when every channel is within 8,
+# else ours.
+fn _cells(px: [u32], xs: [i32], ys: [i32], chrome: [i32]) -> text:
+    var s = ""
+    var i = 0
+    while i < xs.len():
+        val p = px[ys[i] * DEV_W + xs[i]]
+        val r = ((p >> 16u32) & 0xFFu32) as i32
+        val g = ((p >> 8u32) & 0xFFu32) as i32
+        val b = (p & 0xFFu32) as i32
+        val close = (r - chrome[i]).abs() <= 8 and (g - chrome[i]).abs() <= 8 and (b - chrome[i]).abs() <= 8
+        val shown = if close: chrome[i] else: r
+        s = s + "({xs[i]},{ys[i]})={shown} "
+        i = i + 1
+    s
+
+fn _want(xs: [i32], ys: [i32], chrome: [i32]) -> text:
+    var s = ""
+    var i = 0
+    while i < xs.len():
+        s = s + "({xs[i]},{ys[i]})={chrome[i]} "
+        i = i + 1
+    s
+
+fn _render() -> [u32]:
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+
+describe "A select label's control clip snaps to Chrome's device edges (Chrome 159, 4x)":
+    it "AC-1: the left edge rounds up (99.13 cuts at 449, 99.88 at 452)":
+        val px = _render()
+        expect(px.len()).to_equal((DEV_W * CSS_H * 4) as i64)
+        val xs: [i32] = [448, 449, 451, 452]
+        val ys: [i32] = [419, 419, 1331, 1331]
+        val chrome: [i32] = [239, 0, 239, 0]
+        expect(_cells(px, xs, ys, chrome)).to_equal(_want(xs, ys, chrome))
+
+    it "AC-2: the right edge rounds down (99.03 ends at 656, 99.37 at 657)":
+        val px = _render()
+        val xs: [i32] = [658, 660]
+        val ys: [i32] = [223, 679]
+        val chrome: [i32] = [239, 239]
+        expect(_cells(px, xs, ys, chrome)).to_equal(_want(xs, ys, chrome))

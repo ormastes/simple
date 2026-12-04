@@ -1512,3 +1512,27 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   the payload as a runtime value. Spec
   `test/01_unit/compiler/50.mir/dict_get_option_method_presence_spec.spl`; bug
   `doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md`.
+## 2026-12-04 — pure-Simple twin, slice 5: owned nested class-literal fields (todo 611)
+
+- A released literal-bound local (`val o = Outer(inner: Pt(..), n: ..)`) also
+  frees a field whose named initializer is a class literal of the field's
+  declared class type, through the existing `returned_struct_inner_syms` +
+  `emit_guarded_struct_free_with_inner_v1` path (inner guarded `rt_free`
+  inside the outer guard, on every release edge).
+- Scan: `rsf_literal_owned_object_fields_v1`, only when the local has zero
+  bare mentions (no lend, method call, alias: the borrow summary proves where
+  the BLOCK goes, not where `o.f` goes). Every outermost chain through `f`
+  must be exactly `o.f.g` with `g` scalar (`rsf_layout_field_is_scalar_v1`);
+  any other chain drops `f`. Classes only (`rsf_class_layout_key_v1`): a value
+  struct is copied on store. Positional arguments and repeated names: kept.
+- Lowering confirmation: `lower_struct_construct_core` resets
+  `last_literal_object_local` before each field value and records the fields
+  whose stored operand IS the nested literal's own `Aggregate(Struct)` dest
+  (`last_literal_object_owned_indices/_names`, consumed by
+  `maybe_register_literal_object_let_v1`). Unconfirmed = leak, never a free.
+- One level only: `Deep(mid: Outer(inner: Pt(..)))` frees `mid`, not
+  `mid.inner`. Array and string fields are not ported: array literals do not
+  run on the Cranelift JIT lane (`rt_array_push` signature refused,
+  `rt_value_int_wide` unbound; probed 2026-12-04).
+- Specs: `test/01_unit/compiler/50.mir/literal_object_owned_field_release_spec.spl`
+  and `test/01_unit/compiler/backend/k1_jit_literal_object_owned_field_release_exec_spec.spl`.

@@ -17,7 +17,7 @@ use std.common.layout.text_metrics.{codepoint_cells, text_cell_width}
 use std.common.encoding.utf8.{text_codepoints}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, renderer_default_style}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int, grid_track_fr_micro, build_child_index, attr_present}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{text_pen_origin_reset, text_rest_pen_origin_reset, text_rest_pen_origin_restore, text_rest_pen_origin_record, g_text_rest_pen_origin_milli, box_frac_w_set, absolute_width_frac_milli, g_table_column_edge_frac_milli, text_pen_origin_restore, text_pen_origin_record, g_text_pen_origin_milli, inline_pen_err, inline_pen_err_carry_px, inline_item_width_err_milli, inline_item_width_err_milli_with_lead, INLINE_PEN_ERR_UNKNOWN, box_device_dx_record, form_control_tag, layout_unit_ceil_milli, layout_unit_round_milli, nowrap_collapsed_lead_reset, nowrap_collapsed_lead_record, nowrap_collapsed_lead_milli_at, nowrap_collapsed_lead_px_at, nowrap_collapsed_lead_table_milli, nowrap_collapsed_lead_table_px, nowrap_collapsed_lead_restore, nowrap_collapsed_post_width_px, lead_space_exact_milli}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{text_pen_origin_reset, text_rest_pen_origin_reset, text_rest_pen_origin_restore, text_rest_pen_origin_record, g_text_rest_pen_origin_milli, box_frac_w_set, absolute_width_frac_milli, g_table_column_edge_frac_milli, text_pen_origin_restore, text_pen_origin_record, g_text_pen_origin_milli, inline_pen_err, inline_pen_err_carry_px, inline_item_width_err_milli, inline_item_width_err_milli_with_lead, INLINE_PEN_ERR_UNKNOWN, box_device_dx_record, box_device_dx_at, form_control_tag, layout_unit_ceil_milli, layout_unit_round_milli, nowrap_collapsed_lead_reset, nowrap_collapsed_lead_record, nowrap_collapsed_lead_milli_at, nowrap_collapsed_lead_px_at, nowrap_collapsed_lead_table_milli, nowrap_collapsed_lead_table_px, nowrap_collapsed_lead_restore, nowrap_collapsed_post_width_px, lead_space_exact_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{box_device_extra_h_at, box_device_inline_dy_record, button_label_centre_device_dy_record, text_line_rest_record, form_control_label_device_dy, form_control_line_frac_milli, absolute_margin_t, absolute_containing_width, inline_sole_text_run, box_frac_w_reset, item_frac_w_hand_over, box_frac_w_take, box_frac_w_at, BOX_FRAC_W_UNSET, flex_item_text_frac_delta_milli_px, text_run_exact_width_milli_px, box_device_extra_h_reset, box_device_top_px, box_device_extra_h_record, box_device_extra_w_record, select_device_extra_w, input_type_is_column_sized, form_control_device_extra_h, block_margin_milli, style_with_resolved_percent_margins, style_with_resolved_percent_padding, percent_padding_extra_w, vertical_margin_px_in, cursor_advance_px, cursor_advance_frac, text_device_dy_reset, text_device_dy_first_table, text_device_dy_rest_table, text_device_dy_restore, box_device_top_reset, box_device_top_record, box_device_top_record_milli, box_device_top_table, box_device_top_restore, box_device_top_shift, layout_device_scale, summary_marker_inline_milli, summary_marker_inline_milli_k1, textarea_value_device_lines_record}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{authored_height_frac_milli, layout_root_font_px, svg_exact_content_size_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{line_h_frac_milli, inline_element_union_text_line_h, text_line_frac_record, text_line_steps_table, text_line_steps_restore}
@@ -2405,6 +2405,23 @@ fn absolute_box_snap(nodes: [HNode], styles: [Style], child_index: HtmlChildInde
     box_device_top_record(n, c, g_origin_frac_milli)
     [ax + sx, ay + sy]
 
+# Device scale k > 1, a box placed by `right` with `left` auto: when its own
+# layout changes its device width (a form control sizes itself in device px:
+# a select of 72.25 CSS px is 289 device px, not 4 x 73), its device left
+# moves the other way by as much, so the right edge stays where `right` puts
+# it (Chrome 159: a `right:100px` select at k = 4 spans 511..799, not
+# 508..796). The whole subtree moves with it (`box_device_dx_total`).
+fn abs_right_anchor_device_dx(nodes: [HNode], c: i32, cst: Style):
+    if layout_device_scale() <= 1 or not cst.left_auto or not cst.right_inset_set():
+        return
+    # A `<button>` takes its device width from its exact label width as well
+    # (`absolute_box_snap`), which is not measured against `right` here.
+    if nodes[c].tag == "button" or not form_control_tag(nodes[c].tag):
+        return
+    val extra = box_device_extra_w_at(c)
+    if extra != 0:
+        box_device_dx_record(nodes.len() as i32, c, box_device_dx_at(c) - extra)
+
 # Content width the abspos child `cst` of box `i` sizes against: the width of
 # its containing block's padding box less `st`'s (the parent's) horizontal
 # padding, which `absolute_outer_width` / `absolute_child_style` add back.
@@ -2607,8 +2624,11 @@ fn abspos_containing_block_pass(nodes: [HNode], styles: [Style], child_index: Ht
                 val rtl = if a >= 0: sa.direction_rtl else: absolute_containing_block_rtl(nodes, styles, i)
                 if not rs.left_auto and not (rs.right_inset_set() and definite_w and rtl):
                     tx = cx + rs.left_px + box_x_snap(n, i, rs.left_milli) + absolute_margin_l(ms, cw)
+                    abs_control_pen_origin_record(nodes, n, i)
                 elif rs.right_inset_set():
                     tx = cx + cw - bw[i] - rs.right_px - absolute_margin_r(ms, cw) + absolute_auto_inset_shift(rs.left_auto, rs.left_px) + box_x_snap(n, i, absolute_auto_inset_shift(rs.left_auto, rs.left_milli) - rs.right_milli)
+                    abs_right_anchor_device_dx(nodes, i, rs)
+                    abs_control_pen_origin_record(nodes, n, i)
                 if not rs.top_auto:
                     ty = cy + rs.top_px + _abs_cb_y_snap(n, i, rs.top_milli) + absolute_margin_t(ms)
                 elif rs.bottom_inset_set() and ch > 0:
@@ -2679,6 +2699,20 @@ fn box_x_snap(n: i32, c: i32, fx: i32) -> i32:
         err_x = (err_x * k - dx * 1000) / k
     box_line_start_err_record(n, c, err_x)
     sx
+
+# An absolutely placed form control's text starts at the box's exact left,
+# not the whole px `box_x_snap` moved the box to: Chrome 159 pens a select
+# label / text input value at the LayoutUnit left + frame (+ inner start), each
+# glyph on its quarter phase (form_control_text_fractional_left_chrome159_spec).
+# The in-flow twin is the inline loop's `run_pen_origin` record; this one
+# forwards the snap remainder (at k > 1, what is left after the device column).
+# Same tag sets as the inline site: any `<input>` at k = 1 (a button-type
+# label sized to its box reads this pen), column-sized ones at k > 1.
+fn abs_control_pen_origin_record(nodes: [HNode], n: i32, c: i32):
+    val tag = nodes[c].tag
+    val any_input = layout_device_scale() == 1 or input_type_is_column_sized(attr_value(nodes[c].attrs_raw, "type"))
+    if tag == "select" or tag == "textarea" or (tag == "input" and any_input):
+        text_pen_origin_record(n, c, box_line_start_err_at(c) as i32)
 
 # A box placed at whole px: clears what `box_x_snap` and its width record may
 # have left from an earlier layout pass of the same box (lazy tables: free

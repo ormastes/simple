@@ -7366,6 +7366,34 @@ impl MirLowering:
                             if self.errors.len() != errors_before: return None
                             return result
                         case _: ()
+                case HirTypeKind.Bool:
+                    # `.?` flowing into a declared `bool` struct field is the
+                    # presence predicate (mirroring `lower_expr_for_slot` in
+                    # mir_lowering_stmts.spl). Falling through to plain
+                    # `lower_expr` stored the raw 8-byte-aligned payload handle
+                    # (LSB 0 -> false) or RT_NIL 3 (LSB 1 -> true), inverting
+                    # `HostCapacityV1(cgroup_readable: cgroup_table.?)` and
+                    # trapping MIR fork admission at live=1 on Linux.
+                    match expression.kind:
+                        case HirExprKind.ExistsCheck(exists_base):
+                            var bool_payload = false
+                            if exists_base.has_type_:
+                                match exists_base.type_.kind:
+                                    case HirTypeKind.Optional(base_payload):
+                                        match base_payload.kind:
+                                            case HirTypeKind.Bool: bool_payload = true
+                                            case _: ()
+                                    case _: ()
+                            if expression.has_type_:
+                                match expression.type_.kind:
+                                    case HirTypeKind.Optional(exists_payload):
+                                        match exists_payload.kind:
+                                            case HirTypeKind.Bool: bool_payload = true
+                                            case _: ()
+                                    case _: ()
+                            if not bool_payload:
+                                return Some(self.lower_cond_operand(expression))
+                        case _: ()
                 case _: ()
             # `x: f64` initialised from an int literal is a float constant.
             if val float_literal = self.lower_int_literal_for_float_slot(expression, expected):
@@ -7415,6 +7443,11 @@ impl MirLowering:
         otherwise falls back to positional order. Yields a pointer to the
         constructed storage (see backend translate_aggregate Struct branch)."""
         self.last_literal_object_local = -1
+        self.last_literal_object_owned_indices = []
+        self.last_literal_object_owned_names = []
+        # todo 611 slice 5: fields that store a nested literal's own dest raw.
+        var owned_field_indices: [i64] = []
+        var owned_field_names: [text] = []
         # `Port(raw)` on a constrained unit: the compiled twin of the
         # interpreter's boundary check. Only a side-effect-free operand is
         # re-lowered for the check (the construction lowers it again below).
@@ -7700,6 +7733,7 @@ impl MirLowering:
             # lane, so every field operand carried the same packed word as
             # LocalId.id (%l0x13_00000004).
             var v_opt: LocalId? = None
+            self.last_literal_object_local = -1
             if function_slot:
                 val declared_slot = self.declared_field_type_in_current_table(struct_name, fi, field_hir_types[fi])
                 if not lambda_abi_type_resolved(declared_slot):
@@ -7711,6 +7745,7 @@ impl MirLowering:
                 val declared = if fi < field_hir_types.len(): Some(field_hir_types[fi]) else: None
                 v_opt = self.lower_struct_array_initializer_v1(chosen, struct_name, fi, declared)
             var v: LocalId = v_opt ?? LocalId(id: 0)
+            val field_nested_dest = self.last_literal_object_local
             if not v_opt.?:
                 # A nil here is often the initializer's own failure already
                 # reported with its exact span (e.g. lower_struct_array_initializer_v1
@@ -7796,6 +7831,11 @@ impl MirLowering:
                             v = site_f_copy
                             site_f_copied = true
                 val field_operand = if chosen_moves and not site_f_copied: mir_operand_move(v) else: mir_operand_copy(v)
+                if self.free_literal_object_locals and field_nested_dest >= 0 and v.id == field_nested_dest and fi < field_hir_types.len():
+                    if self.rsf_object_type_symbol_v1(field_hir_types[fi]) >= 0:
+                        owned_field_indices.push(fi)
+                        owned_field_names.push(want)
+                        self.consume_temp_object_mark_v1(v.id)
                 ops = ops.push(field_operand)
                 val arg_struct = self.struct_value_syms.get(v.id)
                 field_type_names.push(arg_struct ?? "")
@@ -7824,6 +7864,8 @@ impl MirLowering:
             struct_ty)
         self.builder = b
         self.last_literal_object_local = dest.id
+        self.last_literal_object_owned_indices = owned_field_indices
+        self.last_literal_object_owned_names = owned_field_names
         if self.free_literal_object_locals:
             self.literal_object_dest_locals[dest.id] = true
             self.note_plain_literal_object_v1(dest, symbol.id)

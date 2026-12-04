@@ -842,9 +842,9 @@ fn _html_draw_ir_text_raster_props(nodes: [HNode], styles: [Style], i: i32, prop
 # SELECT_ARROW_WIDTH_PX. Paint snaps it to whole px (LayoutUnit round, ties
 # up: Chrome 159 lefts 99, 99.25, 99.5, 99.75 cut at 112, 112, 113, 113).
 # Only the x edges are measured (select_label_control_clip_chrome159_spec);
-# y keeps the ancestor clip. At k > 1 the edges are k x CSS px, so the CSS
-# clip takes floor / ceil and never cuts ink Chrome keeps; Chrome's device
-# edges (round(k x exact)) are not modelled there. An rtl select is unclipped.
+# y keeps the ancestor clip. At k > 1 the CSS clip takes floor / ceil and
+# `_html_draw_ir_select_label_device_clip_x` moves each select edge to
+# Chrome's device edge. An rtl select is unclipped.
 fn _html_draw_ir_select_label_clip(
     nodes: [HNode], styles: [Style], boxes: LayoutResult, i: i32, clip_rect: DrawIrRect
 ) -> DrawIrRect:
@@ -856,12 +856,10 @@ fn _html_draw_ir_select_label_clip(
     val ss = styles[sel]
     if ss.direction_rtl:
         return clip_rect
-    val content_w = boxes.bw[sel] - ss.border_l - ss.border_r - ss.pad_l - ss.pad_r
-    val left_milli = ((boxes.bx[sel] + ss.border_l + ss.pad_l + SELECT_LABEL_INLINE_START_PX) as i64) * 1000 + (text_pen_origin_at(boxes.pen_origin_milli, sel) as i64)
-    val right_milli = left_milli + ((content_w - SELECT_ARROW_WIDTH_PX) as i64) * 1000
+    val edges = _html_draw_ir_select_label_clip_milli(nodes, styles, boxes, sel)
     val exact = layout_device_scale() <= 1
-    val x0 = _html_draw_ir_select_clip_floor_milli(left_milli + (if exact: 500 else: 0))
-    val x1 = _html_draw_ir_select_clip_floor_milli(right_milli + (if exact: 500 else: 999))
+    val x0 = _html_draw_ir_select_clip_floor_milli(edges[0] + (if exact: 500 else: 0))
+    val x1 = _html_draw_ir_select_clip_floor_milli(edges[1] + (if exact: 500 else: 999))
     var cx0 = clip_rect.x
     var cx1 = clip_rect.x + clip_rect.width
     if x0 > cx0:
@@ -871,6 +869,40 @@ fn _html_draw_ir_select_label_clip(
     if cx1 < cx0:
         cx1 = cx0
     draw_ir_rect_bounds(cx0, clip_rect.y, cx1 - cx0, clip_rect.height)
+
+# Exact (milli CSS px) left and right of select `sel`'s label control clip:
+# the content box from the inline start padding to the arrow.
+fn _html_draw_ir_select_label_clip_milli(nodes: [HNode], styles: [Style], boxes: LayoutResult, sel: i32) -> [i64]:
+    val ss = styles[sel]
+    val content_w = boxes.bw[sel] - ss.border_l - ss.border_r - ss.pad_l - ss.pad_r
+    val left_milli = ((boxes.bx[sel] + ss.border_l + ss.pad_l + SELECT_LABEL_INLINE_START_PX) as i64) * 1000 + (text_pen_origin_at(boxes.pen_origin_milli, sel) as i64)
+    [left_milli, left_milli + ((content_w - SELECT_ARROW_WIDTH_PX) as i64) * 1000]
+
+# Device scale k > 1: `device-clip-x` = "dl,dr", the device px each x edge of
+# a select label's clip (`clip_rect`, from `_html_draw_ir_select_label_clip`)
+# moves from k x its CSS edge to Chrome's device edge. Chrome snaps the
+# control clip in device px: round(k x exact), halves up (Chrome 159, k = 4,
+# lefts 99.03 / 99.13 / 99.37 / 99.88 cut the label at 448 / 449 / 449 / 452
+# and end it at 656 / 657 / 657 / 660). Only an edge the select sets moves;
+# "" when neither does.
+fn _html_draw_ir_select_label_device_clip_x(
+    nodes: [HNode], styles: [Style], boxes: LayoutResult, i: i32, clip_rect: DrawIrRect
+) -> text:
+    val k = layout_device_scale()
+    if k <= 1 or not clip_rect.present:
+        return ""
+    var sel = nodes[i].parent as i32
+    if sel >= 0 and nodes[sel].tag == "option":
+        sel = nodes[sel].parent as i32
+    if sel < 0 or nodes[sel].tag != "select" or styles[sel].direction_rtl:
+        return ""
+    val edges = _html_draw_ir_select_label_clip_milli(nodes, styles, boxes, sel)
+    val kk = k as i64
+    val x0 = _html_draw_ir_select_clip_floor_milli(edges[0])
+    val x1 = _html_draw_ir_select_clip_floor_milli(edges[1] + 999)
+    val dl = if clip_rect.x == x0: _html_draw_ir_select_clip_floor_milli(edges[0] * kk + 500) - k * x0 else: 0
+    val dr = if clip_rect.x + clip_rect.width == x1: _html_draw_ir_select_clip_floor_milli(edges[1] * kk + 500) - k * x1 else: 0
+    if dl == 0 and dr == 0: "" else: "{dl},{dr}"
 
 fn _html_draw_ir_select_clip_floor_milli(v: i64) -> i32:
     val q = v / 1000
@@ -968,6 +1000,9 @@ fn _html_draw_ir_command(
         if run_pen_origin != 0:
             computed_style.push(draw_ir_style_prop("pen-origin-milli", "{run_pen_origin}"))
         clip_rect = _html_draw_ir_select_label_clip(nodes, styles, boxes, i, clip_rect)
+        val select_device_clip_x = _html_draw_ir_select_label_device_clip_x(nodes, styles, boxes, i, clip_rect)
+        if select_device_clip_x != "":
+            computed_style.push(draw_ir_style_prop("device-clip-x", select_device_clip_x))
         computed_style = _html_draw_ir_text_raster_props(nodes, styles, i, computed_style)
         # `_html_draw_ir_command` is the only text-command builder reachable
         # from the Draw IR tree; `ellipsize_text_for_width` is otherwise only

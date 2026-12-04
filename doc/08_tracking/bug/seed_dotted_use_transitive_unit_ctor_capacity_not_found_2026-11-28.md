@@ -49,8 +49,31 @@ imports `std.spec.{step, fail}` and `sha256_text`.
 `use std.io.file_read_text` -> `use std.io.{file_read_text}` in the five `agent_source_return_v3`
 specs. 74 spec files under `test/` use the dotted form; the others were not run here.
 
+2026-12-05: `test/01_unit/compiler/hir/module_surface_promote_field_batching_spec.spl` hit the
+same miss with the BRACE form (`use std.spec` + `use std.io.{file_read}`), 0/5 on seed
+simple-local-20261202-carbon. Worked around with an explicit spec-local
+`use std.common.types.{Capacity}` (5/5); library call sites keep the typed `Capacity` API.
+Revert that import too once the seed is fixed.
+
 ## To fix
 
 Find why the seed's dotted single-symbol `use` path does not register the imported module's transitive
 `unit` constructors (the `use std.common.types.{Capacity}` of `external_text.spl`), then revert the
 five brace imports.
+
+## Seed fix (2026-12-05)
+
+Root cause: `register_definitions` (`interpreter_module/module_evaluator/evaluation_helpers.rs`)
+had no `Node::Unit` arm, so a module loaded lazily (not flattened into the entry) never registered
+its `unit` constructors. Fix adds the arm, keyed by `lazy_class_identity` like Class/Struct (a
+same-named struct of another module is not clobbered or auto-unwrapped), and counts single-base
+units as class owners (`module_loader.rs` `declared_classes`). Fable-reviewed (LAND).
+
+Evidence on a patched debug seed (lane build, not yet deployed):
+- Rust: `lazily_loaded_module_exports_unit_constructor`, `lazily_loaded_unit_does_not_clobber_same_named_struct` 2/2.
+- `test/01_unit/compiler/runtime/transitive_unit_ctor_import_spec.spl`: ERROR on
+  simple-local-20261202-carbon ("function Capacity not found"), 1/1 on the patched seed.
+
+Remaining: redeploy the seed, then revert the five brace imports and the spec-local
+`Capacity` import in `module_surface_promote_field_batching_spec.spl`, and close with
+close_evidence.

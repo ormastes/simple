@@ -21,14 +21,14 @@ use compiler.backend.linker.linker_wrapper.*
 # Split into modules:
 #   linker_wrapper_helpers.spl — SMF linking, self-contained linking, binary helpers
 
-use std.io_runtime.{ShellResult, shell, shell_output, file_exists, file_copy, file_delete, file_size_raw, file_read_bytes, file_write, env_get, host_os, host_arch, process_run, cwd}
+use std.io_runtime.{ShellResult, shell, shell_output, file_exists, file_copy, file_delete, file_size_raw, file_read_bytes, file_write, env_get, host_os, host_arch, process_run, process_run_bounded, cwd}
 use std.log.{debug, info}
 use compiler.backend.linker._LinkerWrapper.link_command_record.{record_link_command}
 use compiler.backend.linker.msvc_response_file.{msvc_response_body}
 use std.string_builder.{StringBuilder}
 use compiler.backend.linker.managed_native_args_v1.{managed_native_extra_args_error_v1, managed_native_input_args_error_v1}
 use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1, native_tool_strict_resolve_v1}
-use compiler.backend.runtime_compiler.{find_c_compiler, hosted_mingw_clang_target}
+use compiler.backend.runtime_compiler.{find_c_compiler, find_c_compiler_for_target, hosted_c_compiler_plan, hosted_cross_c_target_args, hosted_mingw_clang_target}
 
 use compiler.backend.linker.lld_sffi.{LldResult, lld_elf_link}
 use compiler.backend.linker.mold.{MoldBackend, MoldConfig, find_linker_path, linker_type_for_path, LinkerType, execute_linker, create_temp_dir, cleanup_temp_dir, linker_file_size}
@@ -90,8 +90,10 @@ fn _mingw_run_response_v1(cc: text, args: [text], output: text) -> (text, text, 
     process_run(cc, ["--rsp-quoting=windows", "@" + mingw_driver_path(response_path)])
 
 fn _mingw_driver_is_clang(cc: text) -> bool:
-    cc.ends_with("/clang") or cc.ends_with("/clang.exe") or
-        cc.ends_with("\\clang") or cc.ends_with("\\clang.exe")
+    cc == "clang" or cc == "clang.exe" or
+        cc.ends_with("/clang") or cc.ends_with("/clang.exe") or
+        cc.ends_with("\\clang") or cc.ends_with("\\clang.exe") or
+        cc.ends_with("-clang") or cc.ends_with("-clang.exe")
 
 pub fn mingw_link_driver_select(env_cc: text, discovered_cc: text) -> text:
     """Pick the clang driver for a Windows GNU link. Pure.
@@ -247,8 +249,8 @@ fn _link_native_mingw(object_files: [text], output: text, config: NativeLinkConf
 pub fn link_to_shared(object_files: [text], output: text, config: NativeLinkConfig) -> Result<text, text>:
     """Link object files into a shared library (.so/.dylib/.dll).
 
-    Uses platform-appropriate flags:
-    - Linux: -shared -fPIC -> .so
+    Uses platform-appropriate flags keyed on the effective link target OS:
+    - Linux / FreeBSD: -shared -fPIC -> .so
     - macOS: -dynamiclib -> .dylib
     - Windows MSVC: /DLL -> .dll + .lib
     - Windows MinGW: -shared -> .dll
@@ -257,21 +259,26 @@ pub fn link_to_shared(object_files: [text], output: text, config: NativeLinkConf
     if object_files.len() == 0:
         return Err("No object files to link into shared library")
 
-    val os = host_os()
+    val env_target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+    val target = if config.target_triple != "": config.target_triple else: env_target
+    val effective_os = native_effective_link_os(host_os(), target, config.linker_abi)
 
     # Shared/DLL links obey the same named runtime authority as executables.
     # Validate before platform dispatch so MSVC, MinGW, and Unix cannot silently
     # omit or replace an explicit provider bundle.
-    val msvc_runtime = os == "windows" and windows_link_flavor_for_config(config) == "msvc"
+    val msvc_runtime = effective_os == "windows-msvc" or
+        (effective_os == "windows" and windows_link_flavor_for_config(config) == "msvc")
     val provider_error = native_runtime_provider_selection_error_for_config_platform(
         config, msvc_runtime)
     if provider_error != "":
         return Err(provider_error)
 
-    if os == "windows":
+    if effective_os == "windows-mingw":
+        return _link_shared_mingw(object_files, output, config)
+    if effective_os == "windows-msvc" or effective_os == "windows":
         return _link_shared_windows(object_files, output, config)
 
-    # Unix-like: Linux, macOS, FreeBSD
+    # Unix-like: Linux, macOS, FreeBSD (native or cross)
     _link_shared_unix(object_files, output, config)
 
 pub fn shared_unix_link_args(object_files: [text], output: text, config: NativeLinkConfig, os: text, brew_prefix: text) -> [text]:
@@ -345,29 +352,62 @@ pub fn shared_unix_link_args(object_files: [text], output: text, config: NativeL
     args = args.push(output)
     args
 
+fn _shared_has_fuse_ld(flags: [text]) -> bool:
+    for flag in flags:
+        if flag.starts_with("-fuse-ld="):
+            return true
+    false
+
 fn _link_shared_unix(object_files: [text], output: text, config: NativeLinkConfig) -> Result<text, text>:
-    """Link a shared library on Unix-like systems using cc."""
-    val os = host_os()
-    val brew_prefix = macos_homebrew_prefix(env_get("HOMEBREW_PREFIX") ?? "", host_arch())
-    val args = shared_unix_link_args(object_files, output, config, os, brew_prefix)
-    val sb = StringBuilder(parts: ["cc"])
-    for arg in args:
-        sb.push(" ")
-        sb.push(arg)
-    val cmd = sb.to_text()
+    """Link a shared library on Unix-like systems using the target's C compiler driver."""
+    val host = host_os()
+    val arch = host_arch()
+    val env_target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
+    val target = if config.target_triple != "": config.target_triple else: env_target
+    val link_os = native_effective_link_os(host, target, config.linker_abi)
+    val brew_prefix = if link_os == "macos" or link_os == "darwin":
+        macos_homebrew_prefix(env_get("HOMEBREW_PREFIX") ?? "", arch)
+    else:
+        ""
+    val compiler_plan = hosted_c_compiler_plan(target, host, arch)
+    if not compiler_plan.supported:
+        return Err("Shared library target '" + target + "' is unsupported on '" + arch + "-" + host + "'")
 
+    var cc = ""
+    if native_tool_strict_requested_v1():
+        cc = native_tool_strict_resolve_v1("cc")?
+    else:
+        cc = env_get("SIMPLE_CC") ?? ""
+        if cc == "" and compiler_plan.requires_cross:
+            cc = env_get("CC") ?? ""
+        if cc == "":
+            cc = find_c_compiler_for_target(target)
+        if cc == "":
+            return Err("Shared library linking requires a clang C driver (no compiler found for target '" + target + "')")
+
+    var args: [text] = []
+    for target_arg in hosted_cross_c_target_args(target, host, arch):
+        args = args.push(target_arg)
+    if link_os != "macos" and link_os != "darwin" and cc.lower().contains("clang") and not _shared_has_fuse_ld(config.extra_flags):
+        args = args.push("-fuse-ld=lld")
+    for a in shared_unix_link_args(object_files, output, config, link_os, brew_prefix):
+        args = args.push(a)
+
+    val cmd_text = record_link_command(output, cc, args, config.verbose)
     if config.verbose:
-        print "[linker-wrapper] shared library command: {cmd}"
+        print "[linker-wrapper] shared library command: {cmd_text}"
 
-    val link = shell(cmd)
-    if link.exit_code == 0:
+    val (stdout, stderr, code) = process_run_bounded(cc, args, 0, 67108864)
+    if code == 0:
         if config.verbose:
             val size = linker_file_size(output)
             print "[linker-wrapper] Shared library: {output} ({size} bytes)"
         Ok(output)
     else:
-        val err_msg = if link.stderr != "": link.stderr else: "Unknown linking error"
-        Err("Shared library linking failed: {err_msg}")
+        var err_msg = "{stderr}{stdout}"
+        if err_msg.trim() == "":
+            err_msg = "(no linker output; exit code {code})"
+        Err("Shared library linking failed: {err_msg}\ncommand: {cmd_text}")
 
 fn _link_shared_windows(object_files: [text], output: text, config: NativeLinkConfig) -> Result<text, text>:
     """Link a shared library on Windows. The GNU/MSVC arm is decided from the
@@ -569,7 +609,8 @@ fn _link_shared_mingw(object_files: [text], output: text, config: NativeLinkConf
             return Err("Windows GNU shared linking requires bootstrap-owned clang through CC")
     else:
         val cc = env_get("CC")
-        val discovered_cc = if cc == "": find_c_compiler() else: ""
+        val simple_cc = env_get("SIMPLE_CC") ?? ""
+        val discovered_cc = if cc == "": (if simple_cc != "": simple_cc else: find_c_compiler_for_target(config.target_triple)) else: ""
         link_cc = mingw_link_driver_select(cc, discovered_cc)
         if link_cc == "":
             return Err(mingw_link_driver_error(cc, discovered_cc))

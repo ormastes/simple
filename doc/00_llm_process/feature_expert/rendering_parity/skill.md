@@ -280,9 +280,50 @@ separators or `..` and equal comparisons are rejected without publishing.
   every other page at 1x and all 8 at 4x stay 0. Probe trap: Skia's own
   `drawString` LCD goes through FT_Render_Glyph (FreeType Harmony LCD) and
   does NOT match Chrome (crossbar 0e0e0e vs 000000); use the path route.
-  Probe trap 2: the abs-positioned fractional-left selects in the probe page
-  render at other pen phases than Chrome (1598 px over tol 8 on head; not
-  investigated, base not measured), a separate gap.
+- Form-control text at a fractional ABSOLUTE left (2026-12-05). Chrome
+  does not pixel-snap a select label / text input value / textarea value:
+  pen = LayoutUnit left (CSS length truncated onto 1/(64 k) CSS px) + frame
+  (+ inner start 4 for select), then the quarter glyph phase. Ruler proof
+  (an abs span at an on-grid left is pixel-identical to the select row):
+  1x select 99.12 == span 112.109375 / 112.12, not 112.125 (LU round); 4x
+  select 99.03 == span 112.02734375 (1/256 floor), not 112.03125. Simple
+  snapped the abs box (`box_x_snap`, halves up) and only recorded the
+  remainder as `box_line_start_err`, which the control text paths never read
+  (they read `pen_origin_milli`; the inline loop records it for in-flow
+  controls). Fix: `abs_control_pen_origin_record` (layout_engine) forwards
+  the snap remainder as the control's pen origin; `_decl_inset_exact_milli`
+  takes the device LayoutUnit grid like margins (px / em / rem / bare only;
+  other units keep the 1/64 floor). At k = 1 every abs `<input>` gets the
+  pen (a button-type label sized to its box reads it, as in-flow), at k > 1
+  only column-sized ones, matching the inline site
+  (form_control_text_fractional_left_chrome159_spec, red 0/8 -> 8/8). Probe
+  (4 abs selects at 99/99.25/99.5/99.75): 1x 1598 -> 0 px; it predates
+  #14284 (pre-#14284 base e0a759b533e: 2225 px). Residuals, separate gaps: (a) the
+  `examples/06_io/ui/web_render_page_ppm.spl` driver draws form-control
+  labels GRAY at 1x when the page has no plain text node (Chrome LCD); the
+  spec render API draws LCD on the same page; probe with a plain text node;
+  (b) `<button>` at any left: FIXED, see the next entry; (c) `right:100.25px` select at 4x is 1
+  CSS px off (4450 px, base too); (d) select label clip at k > 1 is CSS
+  floor, not Chrome's device edge: 99.13 `jAlpha` hook keeps 8 px at 4x.
+  Not probed: `position:fixed` controls, and flex / grid / float controls
+  placed by the other `box_x_snap` callers.
+- `<button>` (2026-12-05, button_abs_width_and_frame_chrome159_spec, red 1/3
+  -> 3/3) was about 46 px off Chrome at every left. Two causes. (1) 1x width:
+  an abs auto-width button is sized to max-content + the label correction
+  (`form_control_button_label_correction_px` ceils the real-size label:
+  `Alpha` 34.09 -> 35), so 51 px for Chrome's 50.09375, and
+  `absolute_width_frac_milli` returned UNSET because its whole-px sum left
+  the correction out. Counting it there gives frac -906, so the k = 1 snap
+  paints round(left + 50.09375) - left = 50. In-flow buttons were already
+  right (`inline_button_k1_snap_px`). (2) k > 1 corners: Chrome's push
+  button is NativeThemeBase::PaintButton, a fill and an SkStroke of the
+  rrect inset k/2, radius 2k, width k, filled by AAA. That walk is within 1
+  level of Chrome at k = 2, 3 and 4; the 8 x 8 supersampled ring with the
+  8.5 radius fit was 18-24 levels off on every corner.
+  `engine2d_stroked_rrect_corner_blocks` walks the four corners on a
+  6k x 6k proxy box with the real box's blitter flags. Disabled buttons and
+  text fields keep the old path (unmeasured / aliased). Not modelled: a
+  corner straddling a raster tile edge.
 - Uniform rounded border at k > 1 is ONE stroked rrect: Blink
   `GraphicsContext::FillDRRect` strokes a "simple" DRRect (same width on all
   sides, isotropic corners, inner radius = outer - width; here width >= 2
@@ -296,6 +337,30 @@ separators or `..` and equal comparisons are rejected without publishing.
   `_engine2d_draw_ir_render_borders` (1x frames byte-identical); the raster
   lane twin in `simple_web_html_layout_renderer_paint_primitives.spl` keeps
   the ring model, so a 2px rounded border at 1x still differs.
+- Select label clip at k > 1 (2026-12-05, closes residual (d) above;
+  select_label_clip_device_edge_4x_chrome159_spec, red 0/2 -> 2/2): Blink
+  snaps the menulist control clip in DEVICE px, each x edge round(k x exact
+  LayoutUnit edge), halves up. Measured at 4x on nine 90 px selects at lefts
+  99 .. 99.88: first ink 448 448 449 449 449 450 450 451 452, last ink 655
+  655 656 656 656 657 657 658 659. The Draw IR clip stays whole CSS px
+  (floor / ceil); `_html_draw_ir_select_label_device_clip_x` adds
+  `device-clip-x` = "dl,dr", which `_dir_scale_command` adds to the scaled
+  clip after `device-clip`, only for an edge the select sets. Probe 205 -> 0
+  px at 4x.
+- Right-anchored form control at k > 1 (2026-12-05, closes residual (c)
+  above; select_right_inset_device_left_4x_chrome159_spec, red 0/1 -> 1/1):
+  Chrome's device left is the right edge minus the DEVICE width (a 72.25 px
+  select is 289 device px: `right:100px` spans 511..799). The containing-block
+  pass (`abspos_containing_block_pass`) placed it from the whole CSS width
+  (73) and the control then shrank by 3 device px, so it sat 3 px left.
+  `abs_right_anchor_device_dx` moves the box's device dx by minus its
+  device extra width (select, input, textarea; not `<button>`). Probe of four
+  right-inset selects: 17825 -> 0 px at 4x. One select whose containing
+  block is its parent already matched (shifting it broke it), so that path
+  is unchanged; a textarea there is unmeasured. Residuals: a right-anchored
+  `type=submit` label sits in the right column but 37 px of glyph phase
+  differ; the mixed probe (input / textarea / submit) is still ~29900 px
+  off at 4x and 2603 at 1x (same at 1x on base), undiagnosed.
 - Chrome raster tiles (measured 2026-12-04): 256 x 256 with ONE border
   texel, pitch 254. Tile i owns device px [254i + (i>0), 254i + 255) and is
   rastered under clip [254i, 254i + 256); a path not contained in that clip

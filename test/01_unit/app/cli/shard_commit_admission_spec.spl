@@ -5,6 +5,7 @@
 use std.spec
 use app.cli.shard_mem_clamp.{shard_commit_estimate_kib_v1, shard_commit_spawn_admit_v1, shard_commit_live_footprint_v1}
 use app.cli.shard_mem_clamp.{shard_commit_unmeasured_estimate_kib_v1, shard_worker_estimate_kib_v1, shard_worker_exit_hint_v1}
+use app.cli.shard_mem_clamp.{shard_pool_live_estimate_kib_v1, shard_pool_admitted_peer_count_v1}
 
 fn warmup_admitted(headroom: i64, reserve: i64, est: i64, window: i64) -> i64:
     var live: [i64] = []
@@ -76,3 +77,19 @@ describe "measured commit admission":
         expect(shard_commit_live_footprint_v1(90000000, 60000000, 3)).to_equal([10000000, 10000000, 10000000])
         expect(shard_commit_live_footprint_v1(90000000, 95000000, 2)).to_equal([0, 0])
         expect(shard_commit_live_footprint_v1(90000000, 60000000, 0)).to_equal([])
+
+describe "multi-core post-completion peak calibration and peer count":
+    it "replaces the 2x unmeasured warmup estimate once a worker completes cleanly":
+        # Before any worker finishes, 26.4 GiB static doubles to 52.8 GiB.
+        expect(shard_pool_live_estimate_kib_v1(26424115, 0, 0, 20831684, 0, 87267580)).to_equal(52848230)
+        # Once worker 0 completes at 20.8 GiB, completed_peak_kib + 25% (~26.0 GiB)
+        # replaces the blind 52.8 GiB guess so 3 workers fit in 87.2 GiB free.
+        val calibrated = shard_pool_live_estimate_kib_v1(26424115, 0, 20831684, 20831684, 0, 87267580)
+        expect(calibrated).to_equal(26039605)
+        expect(shard_pool_admitted_peer_count_v1(3, 3, 112433404, 25165824, -1, calibrated)).to_equal(3)
+
+    it "reports the actual admitted peer count instead of ghost peers":
+        # When 52.8 GiB est only fits 1 worker in 87.2 GiB headroom, peer_shards=1
+        # so the lone worker gets all --threads llc workers instead of threads/3.
+        expect(shard_pool_admitted_peer_count_v1(3, 1, 112433404, 25165824, -1, 52848230)).to_equal(1)
+        expect(shard_pool_admitted_peer_count_v1(8, 8, 112433404, 25165824, -1, 6000000)).to_equal(8)

@@ -2037,6 +2037,7 @@ pub fn load_and_merge_module(
         .filter_map(|item| match item {
             Node::Class(c) => Some(c.name.as_str()),
             Node::Struct(s) => Some(s.name.as_str()),
+            Node::Unit(u) if u.base_types.len() == 1 => Some(u.name.as_str()),
             _ => None,
         })
         .collect();
@@ -2193,6 +2194,73 @@ mod tests {
         assert_eq!(total_modules_loaded(), 1);
         load_and_merge_module(&use_stmt, Some(&entry), &mut functions, &mut classes, &mut enums).unwrap();
         assert_eq!(total_modules_loaded(), 1);
+        clear_module_cache();
+    }
+
+    /// A `unit Name: T` declared in a lazily loaded module exports a constructor
+    /// and its record class, so `Name(value: x)` resolves in a transitively
+    /// loaded importer. Bug: seed_dotted_use_transitive_unit_ctor_capacity_not_found_2026-11-28.
+    #[test]
+    fn lazily_loaded_module_exports_unit_constructor() {
+        clear_module_cache();
+        let temp = tempfile::tempdir().unwrap();
+        let entry = temp.path().join("entry.spl");
+        let units = temp.path().join("units_mod.spl");
+        fs::write(&entry, "").unwrap();
+        fs::write(&units, "unit Cap: i64\n").unwrap();
+        let mut functions = HashMap::new();
+        let mut classes = HashMap::new();
+        let mut enums = HashMap::new();
+
+        let value = load_and_merge_module(
+            &use_stmt_with_path(&["units_mod"], ImportTarget::Glob),
+            Some(&entry),
+            &mut functions,
+            &mut classes,
+            &mut enums,
+        )
+        .unwrap();
+        let exports = match value {
+            Value::Dict(exports) => exports,
+            other => panic!("expected module exports dict, got {:?}", other),
+        };
+        assert!(matches!(exports.get("Cap"), Some(Value::Constructor { .. })));
+        assert!(classes.contains_key("Cap"), "unit record class must merge into the importer");
+        clear_module_cache();
+    }
+
+    #[test]
+    fn lazily_loaded_unit_does_not_clobber_same_named_struct() {
+        clear_module_cache();
+        let temp = tempfile::tempdir().unwrap();
+        let entry = temp.path().join("entry.spl");
+        fs::write(&entry, "").unwrap();
+        fs::write(temp.path().join("struct_mod.spl"), "struct Dup:
+    value: f64
+    tag: text
+").unwrap();
+        fs::write(temp.path().join("unit_mod.spl"), "unit Dup: i64
+").unwrap();
+        let mut functions = HashMap::new();
+        let mut classes = HashMap::new();
+        let mut enums = HashMap::new();
+        for module in ["struct_mod", "unit_mod"] {
+            load_and_merge_module(
+                &use_stmt_with_path(&[module], ImportTarget::Glob),
+                Some(&entry),
+                &mut functions,
+                &mut classes,
+                &mut enums,
+            )
+            .unwrap();
+        }
+        let unit_identity = classes
+            .values()
+            .find(|c| c.fields.len() == 1 && c.name != "Dup")
+            .map(|c| c.name.clone())
+            .expect("second Dup owner must get an owner-exact identity");
+        assert!(crate::interpreter_unit::is_record_unit_class(&unit_identity));
+        assert!(!crate::interpreter_unit::is_record_unit_class("Dup"), "struct Dup must not auto-unwrap");
         clear_module_cache();
     }
 

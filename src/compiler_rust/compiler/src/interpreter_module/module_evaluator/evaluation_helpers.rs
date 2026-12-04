@@ -350,6 +350,31 @@ pub(super) fn register_definitions(
                     }
                 }
             }
+            // `unit Name: T [as sfx]` is a constructible `Name { value: T }` record
+            // (same registration as the entry path, interpreter_eval.rs `Node::Unit`).
+            // Without this arm a lazily loaded module never exported its unit
+            // constructor, so `Name(value: x)` in a transitively imported module
+            // failed "function `Name` not found" unless the entry flattened it
+            // (brace import). Bug: seed_dotted_use_transitive_unit_ctor_capacity_not_found_2026-11-28.
+            Node::Unit(u) => {
+                crate::interpreter_unit::register_standalone_unit_locals(u);
+                if let Some(mut class) = crate::interpreter_unit::unit_constructor_class(u) {
+                    // Same owner identity as the Class/Struct arms: a same-named
+                    // class/struct of another module must not be overwritten in
+                    // the flat table or treated as an auto-unwrapping record unit.
+                    let identity = lazy_class_identity(&u.name, module_ident.as_ref());
+                    class.name = identity.clone();
+                    crate::interpreter_unit::register_record_unit_class(&identity);
+                    let arc_class = Arc::new(class);
+                    local_classes.insert(u.name.clone(), Arc::clone(&arc_class));
+                    global_classes.insert(identity.clone(), arc_class);
+                    let ctor = Value::Constructor { class_name: identity };
+                    exports.insert(u.name.clone(), ctor.clone());
+                    env.insert(u.name.clone(), ctor);
+                } else {
+                    env.insert(u.name.clone(), Value::Nil);
+                }
+            }
             Node::Impl(impl_block) => {
                 // Add impl block methods to the corresponding class/struct/enum
                 let type_name = crate::hir::lower::Lowerer::impl_target_type_name(&impl_block.target_type);
