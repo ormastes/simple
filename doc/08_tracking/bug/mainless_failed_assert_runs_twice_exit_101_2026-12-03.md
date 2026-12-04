@@ -93,3 +93,9 @@ that is case 4 of `jit_error_paths_diverge_from_interpreter_2026-12-03.md`.
   here.
 - JIT trap code is untouched (owned by `work/jit-error-paths-parity-20261203`).
 - The pure-Simple interpreter was not examined.
+
+## Update 2026-12-04
+
+Re-checked with the JIT script entry default-on: a mainless failed `assert`
+prints `start` once and exits 1 with the interpreter's message
+(`jit_error_paths_parity`, 75 cases pass). Does not block default-on.

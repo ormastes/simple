@@ -176,3 +176,33 @@ examples; 3 fail on the base binary, 4 pass on the new one). Unit tests:
 - Classes B to E.
 - The forced-interpret row itself (option 5).
 - Any pure-Simple measurement (option 6).
+
+## Default-on (2026-12-04, owner decision)
+
+`SIMPLE_JIT_SCRIPT_ENTRY` is now on by default. Unset or `1` = on; `0`,
+`false`, `off` = interpreter (`script_entry_enabled`, `exec_core.rs`). The
+fallback is unchanged: a module the JIT refuses (comprehension, late global
+binding, compile error) still runs whole on the interpreter. Blockers cleared:
+the error-path bug (#13970, #14018, #14043, #14055, #14102, #14127) and the
+mainless failed-assert double run (fixed 2026-12-03; with the JIT entry an
+`assert` failure exits 1 with the interpreter's text, covered by
+`jit_error_paths_parity`).
+
+Admission evidence (seed built from this branch, sha256 `50f3a977e6aa...de936d5`,
+aarch64, shared box): 331 mainless `.spl` under `examples/` and `scripts/`
+(filtered: no `fn main`, no network/process/file-mutation/GUI/sleep tokens),
+run with `SIMPLE_JIT_SCRIPT_ENTRY=0` vs default, comparing stdout, first
+non-marker stderr line and exit code. 330 identical (67 ran on the JIT, 263
+were refused or demoted and ran on the interpreter both ways). One difference,
+`examples/10_tooling/trace32_tools/cmm_lsp/test_dbg2.spl`: it hit the 30 s
+timeout and truncated at a different point; three repeat runs with the
+interpreter alone gave three different outputs. It was demoted to the
+interpreter, so it is nondeterminism, not a JIT divergence. 24 random
+`test/01_unit` specs through `simple test`: outcome and exit code identical
+(spec files have module-level examples, so they take the spec-entry rule, not
+this one). Tests: `driver/tests/jit_script_entry_default.rs`,
+`exec_core::tests::script_entry_is_default_on_and_opt_out`, and the ratchet
+spec above (flipped to the new default).
+
+User-CPU median of 5 (same binary, `SIMPLE_JIT_SCRIPT_ENTRY=0` -> default):
+Park-Miller loop 2 M iterations 1.23 s -> 0.02 s; fib(28) 1.69 s -> 0.01 s.
