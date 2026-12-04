@@ -1,5 +1,7 @@
 #!/bin/sh
 set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 script_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/simple-managed-completion.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
@@ -51,9 +53,9 @@ SH
 chmod +x "$index_program"
 image_receipt="$tmp/manager-images.env"
 printf 'format=SIMPLE-PHASE2-MANAGER-IMAGES-1\nbuilder_program=%s\nbuilder_sha256=%s\ngroup_program=%s\ngroup_sha256=%s\nindex_program=%s\nindex_sha256=%s\n' \
-  "$builder_program" "$(sha256sum "$builder_program" | cut -d ' ' -f 1)" \
-  "$group_program" "$(sha256sum "$group_program" | cut -d ' ' -f 1)" \
-  "$index_program" "$(sha256sum "$index_program" | cut -d ' ' -f 1)" \
+  "$builder_program" "$(host_sha256_file "$builder_program" || :)" \
+  "$group_program" "$(host_sha256_file "$group_program" || :)" \
+  "$index_program" "$(host_sha256_file "$index_program" || :)" \
   >"$image_receipt"
 printf 'source_authority_sha256=%s\nruntime_snapshot_sha256=%s\ntool_authority_sha256=%s\n' \
   "$producer_sha" "$producer_sha" "$producer_sha" >>"$image_receipt"
@@ -68,15 +70,15 @@ done
     'binary_count=14' 'suite_count=6' \
     "source_authority_sha256=$producer_sha" "runtime_snapshot_sha256=$producer_sha" "tool_authority_sha256=$producer_sha" \
     "producer_sha256=$producer_sha" \
-    "module_inventory_sha256=$(sha256sum "$inventory" | cut -d ' ' -f 1)" \
+    "module_inventory_sha256=$(host_sha256_file "$inventory" || :)" \
     'module_inventory_count=1' 'phase3_module_inventory_count=1' \
     'phase4_module_inventory_count=1' \
-    "excluded_inventory_sha256=$(sha256sum "$excluded_inventory" | cut -d ' ' -f 1)" \
+    "excluded_inventory_sha256=$(host_sha256_file "$excluded_inventory" || :)" \
     'excluded_inventory_count=1' \
-    "module_role_policy_sha256=$(sha256sum "$module_role_policy" | cut -d ' ' -f 1)"
+    "module_role_policy_sha256=$(host_sha256_file "$module_role_policy" || :)"
   printf 'phase_admission_poll_ms=1000\nphase_admission_lifetime_ms=6000\n'
   sh "$script_root/lib/managed-phase-evidence.shs" "$root" "$builder_program" 1000 6000
-  case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) exe_suffix=.exe ;; *) exe_suffix= ;; esac
+  exe_suffix=$(host_exe_suffix 2>/dev/null) || exe_suffix=
   for backend in llvm cranelift; do
     for binary in bootstrap full-cli interpreter mcp lsp test-runner phase3-bootstrap; do
       case "$binary" in
@@ -95,7 +97,7 @@ done
       printf 'terminal\n' >"$job/state/receipts/$binary-$backend.sdn"
       printf '%s=%s\n' "${phase}_${backend}_${binary}" "$binary_sha"
       printf '%s=%s\n' "${phase}_${backend}_${binary}_manager_receipt_sha256" \
-        "$(sha256sum "$job/state/receipts/$binary-$backend.sdn" | cut -d ' ' -f 1)"
+        "$(host_sha256_file "$job/state/receipts/$binary-$backend.sdn" || :)"
     done
     for suite in compiler loader interpreter; do
       job="$root/phase4/tests/$backend/$suite"
@@ -105,15 +107,15 @@ done
       printf 'manifest\n' >"$job/manifest.sdn"
       printf 'terminal\n' >"$job/state/receipts/test-$suite-$backend.sdn"
       printf 'format=SIMPLE-MANAGED-PHASE4-SUITE-1\nsuite=%s\nbackend=%s\nstatus=PASS\nexpected=3\ntotal=3\npassed=3\nfailed=0\nexit_code=0\ncli_sha256=%s\ninterpreter_sha256=%s\nspec_sha256=%s\nsource_authority_sha256=%s\nruntime_snapshot_sha256=%s\ntool_authority_sha256=%s\nstdout_sha256=%s\nstderr_sha256=%s\n' \
-        "$suite" "$backend" "$binary_sha" "$binary_sha" "$(sha256sum "$spec" | cut -d ' ' -f 1)" \
+        "$suite" "$backend" "$binary_sha" "$binary_sha" "$(host_sha256_file "$spec" || :)" \
         "$producer_sha" "$producer_sha" "$producer_sha" "$producer_sha" "$producer_sha" >"$job/suite/result.env"
       for log in stdout stderr invocations; do
         printf 'producer' >"$job/suite/$log.log"
       done
       printf 'invocations_sha256=%s\n' "$producer_sha" >>"$job/suite/result.env"
       printf 'environment_identity=%s\n' "$producer_sha" >>"$job/suite/result.env"
-      printf 'phase4_%s_test_%s_result_sha256=%s\n' "$backend" "$suite" "$(sha256sum "$job/suite/result.env" | cut -d ' ' -f 1)"
-      printf 'phase4_%s_test_%s_manager_receipt_sha256=%s\n' "$backend" "$suite" "$(sha256sum "$job/state/receipts/test-$suite-$backend.sdn" | cut -d ' ' -f 1)"
+      printf 'phase4_%s_test_%s_result_sha256=%s\n' "$backend" "$suite" "$(host_sha256_file "$job/suite/result.env" || :)"
+      printf 'phase4_%s_test_%s_manager_receipt_sha256=%s\n' "$backend" "$suite" "$(host_sha256_file "$job/state/receipts/test-$suite-$backend.sdn" || :)"
     done
   done
   for phase in phase3 phase4; do
@@ -139,7 +141,7 @@ done
           *) printf '%s/%s/%s\n' "$phase" "$backend" "$proof" >"$path" ;;
         esac
         printf '%s=%s\n' "${phase}_${backend}_${proof}_sha256" \
-          "$(sha256sum "$path" | cut -d ' ' -f 1)"
+          "$(host_sha256_file "$path" || :)"
       done
       index_job="$root/$phase/index/$backend"
       mkdir -p "$index_job/inputs" "$index_job/output" "$index_job/state"
@@ -170,7 +172,7 @@ cp "$suite_result" "$tmp/good-suite"
 for change in 'total=0' 'total=1' 'passed=2' 'failed=1' 'expected=1' "interpreter_sha256=$producer_sha"; do
   key=${change%%=*}
   sed "s/^$key=.*/$change/" "$tmp/good-suite" >"$suite_result"
-  changed_sha=$(sha256sum "$suite_result" | cut -d ' ' -f 1)
+  changed_sha=$(host_sha256_file "$suite_result" || :)
   sed "s/^phase4_llvm_test_interpreter_result_sha256=.*/phase4_llvm_test_interpreter_result_sha256=$changed_sha/" "$tmp/good" >"$receipt"
   if verify >/dev/null 2>&1; then echo "FAIL: incomplete/misbound suite admitted: $change" >&2; exit 1; fi
 done
@@ -244,7 +246,7 @@ fi
 mv "$tmp/phase3-ledger" "$phase3_ledger"
 phase4_completion="$root/phase4/modules/llvm/state/completion.json"
 printf '{"status":"RUNNING"}\n' >"$phase4_completion"
-new_sha=$(sha256sum "$phase4_completion" | cut -d ' ' -f 1)
+new_sha=$(host_sha256_file "$phase4_completion" || :)
 sed "s/^phase4_llvm_group_completion_sha256=.*/phase4_llvm_group_completion_sha256=$new_sha/" \
   "$tmp/good" >"$receipt"
 if verify >/dev/null 2>&1; then
