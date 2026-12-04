@@ -240,8 +240,20 @@ separators or `..` and equal comparisons are rejected without publishing.
   (inline_box_underline_device_edges_4x_chrome159_spec). Seed f43f68c218e,
   catalog 4x px over tol 8 (base cb625e2d45c -> head): overview 190 -> 4,
   the other 7 frames and all of 1x byte-identical.
-- Open, cause measured (css-layout 4x, 70 px; 2026-12-04, seed f43f68c218e,
-  Chrome 159): 64 of the 70 px come from Chrome COMPOSITING the
+- **Chrome reference flag (owner 2026-12-04):** every Chrome CPU reference
+  capture adds `--disable-prefer-compositing-to-lcd-text`
+  (`check-chrome-catalog-pixel-diff.shs`, both the viewport probe and the
+  capture; the three-way gate's CPU frames come from it; the canvas fixture
+  headers name it). Chrome CPU raster stays THE reference; the flag only keeps
+  an `overflow:auto` scroller in the page raster. Measured seed f43f68c218e on
+  release 286f3f83cd8, px over tol 8 (old -> flag): css-layout 4x 70 -> 6 (the
+  6 are the list discs). Every other catalog frame at 1x, 4x and 3840x2160,
+  and the page_canvas / two_canvas fixtures, are byte-identical with the flag.
+  The GPU leg of the three-way gate (`chrome_web_bench.mjs gpu`) does NOT take
+  it: it is compared, never the reference. Any new Chrome CPU capture must
+  carry the flag, or css-layout 4x is back to 70 px.
+- RESOLVED by the flag above (css-layout 4x, 70 px; 2026-12-04, seed f43f68c218e,
+  Chrome 159): 64 of the 70 px came from Chrome COMPOSITING the
   `overflow:auto` `.scroll` box at k=4. With the scroller composited, the
   badge pill and the nested section's border land in a cc layer whose
   254-pitch tile grid starts at that layer's ink left. For css-layout that is

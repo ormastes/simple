@@ -1,5 +1,7 @@
 #!/bin/sh
 set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 
 root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 helper="$root/scripts/os/prepare_qemu_nonce_media.shs"
@@ -13,17 +15,17 @@ dd if=/dev/zero bs=1 count=$((118 - ${#placeholder})) >> "$tmp/base.img" 2>/dev/
 sh "$root/scripts/os/build_simpleos_fs_exec_probe.shs" arm64 \
     "$tmp/probe.elf" "$tmp/probe.manifest" >/dev/null
 cat "$tmp/probe.elf" >> "$tmp/base.img"
-base_hash="$(sha256sum "$tmp/base.img" | awk '{print $1}')"
+base_hash="$(host_sha256_file "$tmp/base.img" || :)"
 
 result="$(sh "$helper" "$tmp/base.img" "$tmp/run.img" 'linux-arm64:abc_123')"
 [ "$result" = "$tmp/run.img" ]
-[ "$(sha256sum "$tmp/base.img" | awk '{print $1}')" = "$base_hash" ]
+[ "$(host_sha256_file "$tmp/base.img" || :)" = "$base_hash" ]
 grep -aFq 'SIMPLEOS_QEMU_NONCE=linux-arm64:abc_123' "$tmp/run.img"
 grep -aFq 'linux-arm64:abc_123' "$tmp/run.img"
 grep -Fqx 'readback=pass' "$tmp/run.img.fs-exec-receipt"
 grep -Eq '^elf_sha256=[0-9a-f]{64}$' "$tmp/run.img.fs-exec-receipt"
 [ "$(sed -n 's/^image_sha256=//p' "$tmp/run.img.fs-exec-receipt")" = \
-  "$(sha256sum "$tmp/run.img" | awk '{print $1}')" ]
+  "$(host_sha256_file "$tmp/run.img" || :)" ]
 expected_elf="$tmp/expected-patched.elf"
 cp "$tmp/probe.elf" "$expected_elf"
 expected_slot="$(LC_ALL=C grep -aob "$payload_placeholder" "$expected_elf" | cut -d: -f1)"
@@ -33,7 +35,7 @@ dd if="$tmp/expected-nonce" of="$expected_elf" bs=1 seek="$expected_slot" count=
 expected_extent="$(sed -n 's/^elf_size=//p' "$tmp/run.img.fs-exec-receipt")"
 head -c "$expected_extent" "$expected_elf" > "$tmp/expected-patched-extent.elf"
 [ "$(sed -n 's/^elf_sha256=//p' "$tmp/run.img.fs-exec-receipt")" = \
-  "$(sha256sum "$tmp/expected-patched-extent.elf" | awk '{print $1}')" ]
+  "$(host_sha256_file "$tmp/expected-patched-extent.elf" || :)" ]
 if grep -aFq "$payload_placeholder" "$tmp/run.img"; then
     echo "nonce helper left filesystem child placeholder" >&2
     exit 1
@@ -85,14 +87,14 @@ if sh "$helper" "$tmp/base.img" "$tmp/base.img" nonce >/dev/null 2>&1; then
     echo "nonce helper accepted in-place mutation" >&2
     exit 1
 fi
-[ "$(sha256sum "$tmp/base.img" | awk '{print $1}')" = "$base_hash" ]
+[ "$(host_sha256_file "$tmp/base.img" || :)" = "$base_hash" ]
 
 # Reproduce the production image scale that exposed the old byte-at-a-time
 # whole-tail copy. The payload deliberately remains near the front so a broken
 # implementation would copy almost the entire sparse 128 MiB image.
 cp "$tmp/base.img" "$tmp/perf-base.img"
 dd if=/dev/zero of="$tmp/perf-base.img" bs=1048576 count=0 seek=128 2>/dev/null
-perf_base_hash="$(sha256sum "$tmp/perf-base.img" | awk '{print $1}')"
+perf_base_hash="$(host_sha256_file "$tmp/perf-base.img" || :)"
 perf_limit="${SIMPLEOS_QEMU_NONCE_PERF_MAX_SECONDS:-20}"
 case "$perf_limit" in ''|*[!0-9]*) echo "invalid perf limit: $perf_limit" >&2; exit 1 ;; esac
 perf_start="$(date +%s)"
@@ -101,7 +103,7 @@ perf_end="$(date +%s)"
 perf_elapsed=$((perf_end - perf_start))
 [ "$perf_result" = "$tmp/perf-run.img" ]
 [ "$(wc -c < "$tmp/perf-run.img" | tr -d ' ')" -eq 134217728 ]
-[ "$(sha256sum "$tmp/perf-base.img" | awk '{print $1}')" = "$perf_base_hash" ]
+[ "$(host_sha256_file "$tmp/perf-base.img" || :)" = "$perf_base_hash" ]
 grep -Fqx 'readback=pass' "$tmp/perf-run.img.fs-exec-receipt"
 if [ "$perf_elapsed" -gt "$perf_limit" ]; then
     echo "nonce helper 128MiB perf gate exceeded: ${perf_elapsed}s > ${perf_limit}s" >&2

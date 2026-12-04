@@ -1,6 +1,6 @@
 # `n.to_hex()` on an i64 resolves to the free `to_hex(color: Color)`
 
-Status: open (seed interpreter method resolution). Worked around in
+Status: FIXED in seed `bec67a7cec4` (seed interpreter method resolution). Worked around in
 `test/01_unit/lib/common/web/browser_session_spec.spl` (`_browser_image_hex`
 formats hex digits by hand).
 
@@ -83,3 +83,25 @@ Fix (seed, needs redeploy, owner decision): in `try_exec_ufcs_method`, reject
 the candidate when `func.params[0]` has a declared type that does not accept
 `recv_val`; and route int `to_hex/to_bin/to_oct` on the chained-receiver path
 to the builtin. Not fixed here: Rust seed change.
+
+## Resolution 2026-12-04 (commit `bec67a7cec4`, seed redeploy)
+
+- `ufcs_receiver_accepted` (`interpreter_call/mod.rs`) is applied at all three UFCS
+  fallbacks (`interpreter_method/mod.rs` x2 via `try_exec_ufcs_method`, and
+  `interpreter_helpers/method_dispatch.rs`). A primitive receiver (int, float, bool,
+  text) is rejected when `params[0]` is declared as a known class or enum that it is
+  not. The gate does not check untyped, generic, trait or alias `params[0]`, or an
+  aggregate receiver; that narrower scope is deliberate.
+- In the nested-call dispatcher, Int/UInt `to_hex`/`to_bin`/`to_oct` now reach the
+  builtin.
+- Red to green:
+  - `test/01_unit/lib/int_to_hex_ufcs_spec.spl` passes 2 of 3 on f43f68c218e and on
+    the pre-fix release build, with the chained case failing on `undefined field 'r'`.
+    It passes 3 of 3 on the new seed.
+  - The Rust tests `ufcs_receiver_type_gate_tests` fail 3 of 4 with the gate disabled
+    (same message) and pass 4 of 4 with the gate on.
+  - The original shape (`_browser_image_hex`, importing only
+    `browser_session_runtime.*`) fails on f43f68c218e and passes on the new seed.
+- The test-side workarounds in `browser_session_spec.spl` and
+  `simple_web_browser_engine_security_spec.spl` can now be removed. They are left as
+  is in this change.

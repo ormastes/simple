@@ -1,0 +1,110 @@
+#!/bin/sh
+# check-cli-load-trace.shs — runtime load-trace of the CLI per command: which .spl modules
+# and which backend-plugin libraries a command actually opens (DSL plugin plan M0/M8 item
+# "runtime load-trace of cli/main"). Needs a DEPLOYED full CLI and strace (Linux).
+#
+# Per command: `strace -f -e trace=openat <binary> <args>`; a unit is a successful openat of
+#   *.spl            -> module
+#   *backend_*.so|.dylib|.dll -> plugin library (the V1 provider naming, e.g. backend_cuda-v1.so)
+# Gate: a plugin whose name matches --forbid (ERE, default: the GPU providers) must NOT load
+# for the traced command. The receipt (--out, SDN) is the committed evidence under
+# doc/10_metrics/perf/.
+#
+# Usage: check-cli-load-trace.shs --binary <simple> [--commands '<a>;<b>'] [--forbid <ERE>] [--out <sdn>]
+#        check-cli-load-trace.shs --log <strace.log> --label <cmd> [--forbid <ERE>]   (parse a captured log)
+#        check-cli-load-trace.shs --selftest
+# Verdict (last stdout line): PASS — <n> command(s) traced, 0 forbidden plugin load(s)  exit 0
+#   FAIL — ... exit 1 / ERROR — nothing was checked (<reason>) exit 2 (no strace, no binary, empty trace).
+set -u
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+SELF=$ROOT/scripts/check/check-cli-load-trace.shs
+err_exit() { printf 'ERROR — nothing was checked (%s)\n' "$1"; exit 2; }
+FORBID='backend_(cuda|rocm|hip|vulkan|opencl)'
+DEFAULT_COMMANDS='--version;--help;check --help;test --help'
+
+# summarize <log> <label> -> `label<TAB>modules<TAB>plugins<TAB>forbidden<TAB>plugin names`; rc 2 on an empty trace
+summarize() {
+    awk -v label="$2" -v forbid="$FORBID" '
+        /^[0-9]+[ \t]+/ { sub(/^[0-9]+[ \t]+/, "") }
+        /openat\(/ && !/= -1 / {
+            if (match($0, /"[^"]*"/) == 0) next
+            p = substr($0, RSTART + 1, RLENGTH - 2); events++
+            if (p ~ /\.spl$/) { if (!(p in m)) { m[p] = 1; nm++ } }
+            else if (p ~ /backend_[A-Za-z0-9_-]+\.(so|dylib|dll)$/) {
+                b = p; sub(/.*\//, "", b)
+                if (!(b in pl)) { pl[b] = 1; np++; names = names (names == "" ? "" : ",") b; if (b ~ forbid) nf++ }
+            }
+        }
+        END { if (events == 0) exit 2; printf "%s\t%d\t%d\t%d\t%s\n", label, nm, np, nf, names }' "$1"
+}
+
+selftest() {
+    t=$(mktemp -d) || err_exit "mktemp failed"; trap 'rm -rf "$t"' EXIT HUP INT TERM
+    printf '100 openat(AT_FDCWD, "/r/src/app/cli/main.spl", O_RDONLY) = 3\n100 openat(AT_FDCWD, "/r/src/x.spl", O_RDONLY) = 4\n101 openat(AT_FDCWD, "/p/backend_llvm-v1.so", O_RDONLY) = 5\n100 openat(AT_FDCWD, "/r/missing.spl", O_RDONLY) = -1 ENOENT\n' > "$t/clean.log"
+    printf '100 openat(AT_FDCWD, "/r/a.spl", O_RDONLY) = 3\n100 openat(AT_FDCWD, "/p/backend_cuda-v1.so", O_RDONLY) = 5\n' > "$t/gpu.log"
+    : > "$t/empty.log"
+    r=$(sh "$SELF" --log "$t/clean.log" --label ok 2>&1); rc=$?
+    [ "$rc" = 0 ] && printf '%s' "$r" | grep -q 'ok: 2 module(s), 1 plugin(s)' || { echo "selftest FAIL: clean trace must PASS with 2 modules/1 plugin (rc=$rc): $r"; exit 1; }
+    r=$(sh "$SELF" --log "$t/gpu.log" --label gpu 2>&1); rc=$?
+    [ "$rc" = 1 ] || { echo "selftest FAIL: GPU provider load must FAIL (rc=$rc)"; exit 1; }
+    r=$(sh "$SELF" --log "$t/gpu.log" --label gpu --forbid 'backend_nothing' 2>&1); rc=$?
+    [ "$rc" = 0 ] || { echo "selftest FAIL: --forbid override must allow it (rc=$rc)"; exit 1; }
+    r=$(sh "$SELF" --log "$t/empty.log" --label e 2>&1); rc=$?
+    [ "$rc" = 2 ] || { echo "selftest FAIL: empty trace must be ERROR (rc=$rc)"; exit 1; }
+    r=$(sh "$SELF" --binary "$t/no-such-binary" 2>&1); rc=$?
+    [ "$rc" = 2 ] || { echo "selftest FAIL: missing binary must be ERROR (rc=$rc)"; exit 1; }
+    # Fake strace that writes a valid log but exits 1 (the traced command failed): must be ERROR.
+    mkdir -p "$t/bin"
+    printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && o=$2; shift; done\nprintf "1 openat(AT_FDCWD, \\"/r/a.spl\\", O_RDONLY) = 3\n" > "$o"\nexit 1\n' > "$t/bin/strace"
+    chmod +x "$t/bin/strace"; : > "$t/fakecli"; chmod +x "$t/fakecli"
+    r=$(PATH="$t/bin:$PATH" sh "$SELF" --binary "$t/fakecli" --commands '--version' 2>&1); rc=$?
+    [ "$rc" = 2 ] || { echo "selftest FAIL: traced command exiting 1 must be ERROR (rc=$rc): $r"; exit 1; }
+    echo "selftest ok (6 fixtures)"
+}
+
+BINARY=''; LOG=''; LABEL=''; OUT=''; COMMANDS=$DEFAULT_COMMANDS
+while [ $# -gt 0 ]; do
+    case $1 in
+        --binary) BINARY=${2:-}; shift ;;
+        --commands) COMMANDS=${2:-}; shift ;;
+        --forbid) FORBID=${2:-}; shift ;;
+        --out) OUT=${2:-}; shift ;;
+        --log) LOG=${2:-}; shift ;;
+        --label) LABEL=${2:-}; shift ;;
+        --selftest) selftest || exit 1; printf 'PASS — selftest only, no command traced\n'; exit 0 ;;
+        *) err_exit "unknown option $1" ;;
+    esac
+    shift
+done
+
+w=$(mktemp -d) || err_exit "mktemp failed"; trap 'rm -rf "$w"' EXIT HUP INT TERM
+: > "$w/rows"
+if [ -n "$LOG" ]; then
+    [ -f "$LOG" ] || err_exit "log $LOG not found"
+    summarize "$LOG" "${LABEL:-log}" >> "$w/rows" || err_exit "trace $LOG holds no openat event"
+else
+    [ -n "$BINARY" ] || BINARY=${SIMPLE_BIN:-$ROOT/bin/simple}
+    [ -x "$BINARY" ] || err_exit "no executable CLI at $BINARY (needs a deployed full CLI)"
+    command -v strace >/dev/null 2>&1 || err_exit "strace is not installed (Linux host required)"
+    set -f; old_ifs=$IFS; IFS=";"; set -- $COMMANDS; IFS=$old_ifs  # globbing stays off through the loop
+    for cmd in "$@"; do
+        # shellcheck disable=SC2086
+        timeout 300 strace -f -e trace=openat -s 4096 -o "$w/log" "$BINARY" $cmd >/dev/null 2>&1 < /dev/null
+        rc=$?
+        [ "$rc" = 0 ] || err_exit "'$cmd' exited rc=$rc (124/137 = killed, >=128 = signal); a failed or truncated run is not a measurement"
+        summarize "$w/log" "$cmd" >> "$w/rows" || err_exit "trace of '$cmd' holds no openat event"
+    done
+fi
+
+n=$(wc -l < "$w/rows" | tr -d ' ')
+[ "$n" -gt 0 ] || err_exit "no command traced"
+if [ -n "$OUT" ]; then
+    { printf 'cli_load_trace |command, modules, plugins, forbidden_plugins, plugin_names|\n'
+      awk -F'\t' '{ printf "    \"%s\", %s, %s, %s, \"%s\"\n", $1, $2, $3, $4, $5 }' "$w/rows"; } > "$OUT" || err_exit "cannot write $OUT"
+fi
+awk -F'\t' '{ printf "%s: %d module(s), %d plugin(s) [%s]\n", $1, $2, $3, $5 }' "$w/rows"
+bad=$(awk -F'\t' '{ s += $4 } END { print s + 0 }' "$w/rows")
+if [ "$bad" -gt 0 ]; then
+    printf 'FAIL — %s command(s) traced, %s forbidden plugin load(s) matching /%s/\n' "$n" "$bad" "$FORBID"; exit 1
+fi
+printf 'PASS — %s command(s) traced, 0 forbidden plugin load(s)\n' "$n"

@@ -1,7 +1,16 @@
 # css-layout 4x residual: Chrome's composited-scroller layer moves the tile grid
 
-**Status:** OPEN, root cause measured; not ported (docs-only).
-**Severity:** Low. Parity only: 64 of the 70 px over tolerance on catalog
+**Status:** RESOLVED 2026-12-04 by the reference capture flag (owner decision),
+not by a port. The catalog gate's Chrome CPU capture now passes
+`--disable-prefer-compositing-to-lcd-text`, so Chrome keeps the `.scroll` box in
+the page's own raster, as Simple does. Measured with seed f43f68c218e on release
+286f3f83cd8 (Simple frames byte-identical, px over tolerance 8, old flags ->
+flag): css-layout 4x **70 -> 6**; the 6 left are the list discs, a separate gap.
+The other seven 4x Chrome frames, all eight 1x frames, the 3840x2160 frames and
+both canvas fixtures (page_canvas, two_canvas) are byte-identical with the flag.
+The layerization port below stays unneeded unless Chrome's default compositing
+becomes the reference again.
+**Severity:** Low (was). Parity only: 64 of the 70 px over tolerance on catalog
 css-layout at DPR 4. 1x is unaffected.
 **Affected:** the Simple web renderer's per-tile edge clipping
 (`src/lib/gc_async_mut/gpu/engine2d/draw_ir_box_effects.spl`, `_E2D_TILE_PITCH`,
@@ -153,7 +162,7 @@ Porting a css-layout-specific offset would overfit, so it was not done.
 ## Reproduce
 
 ```sh
-# catalog flags (see scripts/check/check-chrome-catalog-pixel-diff.shs) +/- the flag
+# catalog flags (scripts/check/check-chrome-catalog-pixel-diff.shs; the flag is ON there since 2026-12-04) +/- the flag
 chrome --headless=new --disable-gpu --hide-scrollbars --no-sandbox --no-first-run \
   --no-default-browser-check --disable-extensions [--disable-prefer-compositing-to-lcd-text] \
   --force-device-scale-factor=4 --user-data-dir=<fresh> --window-size=900,960 \

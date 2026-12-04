@@ -99,6 +99,14 @@ pub(crate) struct StructReturnReleases {
     /// Lowering must confirm each (`confirm_param_copy_lends`) before the
     /// local is released.
     pub literal_lends: Vec<(usize, usize, String, usize)>,
+    /// `literal_locals` members whose single `Let` is `val x = m` / `var x = m`
+    /// of a by-value, non-`mut` parameter of the local's own value-struct type:
+    /// the binding deep-copies (site G), so `x` is a private block. Lowering
+    /// confirms the `Let` emitted that `AggregateCopy`. The flag is true when
+    /// every other mention is a scalar field chain (or a lend), so the copy's
+    /// deep-copied inner blocks go with it (decided at release time from
+    /// `entry_copy_deep_value_fields`, which this module cannot see).
+    pub bind_locals: HashMap<usize, bool>,
 }
 
 /// Functions whose every result is a fresh struct block of the recorded
@@ -397,6 +405,29 @@ fn param_mentions_private(def: &HirFunction, i: usize, kept: &HashMap<&str, Vec<
         for (pos, a) in args.iter().enumerate() {
             if matches!(a.kind, HirExprKind::Local(idx) if idx == i) && flags[pos] == Some(a.ty) {
                 exempt.insert(a as *const HirExpr);
+            }
+        }
+    });
+    // A binding `val x = m` / `var x = m` of the bare parameter to a local of
+    // the parameter's own type copies the block (site G) and `x` is not the
+    // parameter: the incoming block is still never kept, the entry copy `m`
+    // is only ever read through the binding.
+    let ty = def.params[i].ty;
+    visit_lists(&def.body, &mut |list| {
+        for s in list {
+            if let HirStmt::Let {
+                local_index,
+                ty: let_ty,
+                value: Some(v),
+            } = s
+            {
+                if *local_index != i
+                    && *let_ty == ty
+                    && v.ty == ty
+                    && matches!(v.kind, HirExprKind::Local(idx) if idx == i)
+                {
+                    exempt.insert(v as *const HirExpr);
+                }
             }
         }
     });
@@ -795,13 +826,19 @@ pub(crate) fn compute_struct_return_releases(
             match stmt {
                 HirStmt::Let {
                     local_index,
+                    ty: let_ty,
                     value: Some(v),
-                    ..
                 } if releases_ok && *local_index >= nparams => {
                     let l = *local_index;
                     let Some(local) = func.locals.get(l - nparams) else {
                         continue;
                     };
+                    // `val x = m` of a by-value parameter of the local's own
+                    // value-struct type: a copying binding (lowering confirms).
+                    let bind_param = matches!(v.kind, HirExprKind::Local(idx)
+                            if idx < nparams && !func.params[idx].is_mutable() && func.params[idx].ty == v.ty)
+                        && *let_ty == v.ty
+                        && literal_value_struct(v.ty);
                     let is_wrapped = fresh_call_name(v, wrapped).is_some();
                     // A struct literal of exactly the slot's value-struct type:
                     // the block its `StructInit` allocates has no other holder
@@ -811,14 +848,16 @@ pub(crate) fn compute_struct_return_releases(
                         HirExprKind::StructInit { ty, fields } if *ty == v.ty && literal_value_struct(v.ty) => Some(fields),
                         _ => None,
                     };
-                    if (fresh_call_name(v, fresh).is_none() && !is_wrapped && literal_fields.is_none()) || local.ty != v.ty {
+                    if (fresh_call_name(v, fresh).is_none() && !is_wrapped && literal_fields.is_none() && !bind_param)
+                        || local.ty != v.ty
+                    {
                         continue;
                     }
                     let mut lends = Vec::new();
                     let ex = EscapeExempt {
                         exprs: if is_wrapped {
                             wrapped_read_exempt(&func.body, l)
-                        } else if literal_fields.is_some() {
+                        } else if literal_fields.is_some() || bind_param {
                             literal_lend_exempt(&func.body, l, v.ty, lend_params, &mut lends)
                         } else {
                             HashSet::new()
@@ -850,6 +889,11 @@ pub(crate) fn compute_struct_return_releases(
                             Vec::new()
                         };
                         plan.literal_locals.insert(l, inner);
+                        plan.literal_lends
+                            .extend(lends.into_iter().map(|(call, callee, pos)| (call, l, callee, pos)));
+                    } else if bind_param {
+                        plan.literal_locals.insert(l, Vec::new());
+                        plan.bind_locals.insert(l, mentions_scalar_except(&func.body, l, &ex.exprs));
                         plan.literal_lends
                             .extend(lends.into_iter().map(|(call, callee, pos)| (call, l, callee, pos)));
                     } else if is_wrapped {
