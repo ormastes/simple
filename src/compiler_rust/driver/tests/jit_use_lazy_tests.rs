@@ -272,15 +272,16 @@ fn jit_unused_lazy_module_with_unreadable_top_level_stays_deferred() {
     assert!(run_jit(&eager).is_err(), "eager import of the broken module fails the JIT load");
 }
 
-/// Stdout of `simple run <entry>` on the JIT lane.
-fn jit_stdout(entry: &Path) -> String {
+/// Stdout and (traced) stderr of `simple run <entry>` on the JIT lane.
+fn jit_run(entry: &Path) -> (String, String) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_simple"))
         .env("SIMPLE_EXECUTION_MODE", "jit")
+        .env("SIMPLE_NATIVE_BUILD_RUST_TRACE", "1")
         .arg("run")
         .arg(entry)
         .output()
         .expect("run simple");
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
 /// A bare or `export`ed column-0 `NAME = value` global runs its initializer
@@ -309,8 +310,17 @@ fn jit_lazy_module_bare_global_calling_initializer_is_loaded() {
         let main = "\n\nfn main() -> i64:\n    print \"main\"\n    0\n";
         let eager = write(dir.path(), &format!("{module}_eager.spl"), &format!("use {module}.{{um}}{main}"));
         let lazy = write(dir.path(), &format!("{module}_lazy.spl"), &format!("use lazy {module}.{{um}}{main}"));
-        let want = jit_stdout(&eager);
-        assert!(want.contains("RAN"), "{module}: the eager closure runs the initializer: {want:?}");
-        assert_eq!(jit_stdout(&lazy), want, "{module}: the lazy module is loaded like the eager one");
+        let (want, _) = jit_run(&eager);
+        let (got, trace) = jit_run(&lazy);
+        assert!(
+            trace.lines().any(|line| line.contains("use lazy scan eager:") && line.contains(&format!("{module}.spl"))),
+            "{module}: the scan loads the lazy module eagerly: {trace}"
+        );
+        // The JIT does not compile `|>`: that run falls back to the
+        // interpreter, whose unused `use lazy` stays deferred by design.
+        if module != "g_pipe" {
+            assert!(want.contains("RAN"), "{module}: the eager closure runs the initializer: {want:?}");
+            assert_eq!(got, want, "{module}: the lazy module is loaded like the eager one");
+        }
     }
 }

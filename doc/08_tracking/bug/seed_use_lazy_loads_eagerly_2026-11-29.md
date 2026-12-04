@@ -386,7 +386,9 @@ Test: `cfg_use_discovery_tests::nameless_use_lazy_adds_no_closure_edge_but_named
   | stdlib-root calls / answered by the new memo | 1524 / 725 (48%) |
   | first-time path probes (`fs_probe` cache misses) | 10093 |
 
-  The memo halves the stdlib-root calls, but the time is in the ~10k
+  These are best-case figures (warm cache, lightly loaded host); the round-4
+  reviewer measured the same scan at 341-1696 ms on a loaded host. The memo
+  halves the stdlib-root calls, but the time is in the ~10k
   first-time path probes needed to resolve the tree's distinct imports
   (~14 us each), which the eager load pays too; repeated probes were already
   free (`fs_probe` caches every path). So the unused probe stays ~+0.15-0.25
