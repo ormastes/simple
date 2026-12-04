@@ -171,6 +171,9 @@ pub class HotspotService:
     recoveries: [RecoveryCapability]
     keys: [ProfileKey]
     slot_by_key_tag: Dict<text, i64>
+    slot_by_fn_index: Dict<i64, i64>
+    slot_to_version_idx: [i64]
+    last_hit_slot: [i64]
     profiles: ProfileTable
     calls_by_slot: [i64]
     backedges_by_slot: [i64]
@@ -192,6 +195,9 @@ pub class HotspotService:
             recoveries: [],
             keys: [],
             slot_by_key_tag: {},
+            slot_by_fn_index: {},
+            slot_to_version_idx: [],
+            last_hit_slot: [-1],
             profiles: ProfileTable(keys: [], counters: []),
             calls_by_slot: [],
             backedges_by_slot: [],
@@ -208,6 +214,14 @@ pub class HotspotService:
         )
 
     fn _find_slot(key: ProfileKey) -> i64:
+        val ls = self.last_hit_slot[0]
+        if ls >= 0 and ls < self.keys.len() and profile_key_equal(self.keys[ls], key):
+            return ls
+        val fk = key.function_index as i64
+        if self.slot_by_fn_index.has(fk):
+            val fidx = self.slot_by_fn_index[fk]
+            if fidx >= 0 and fidx < self.keys.len() and profile_key_equal(self.keys[fidx], key):
+                return fidx
         val tag = _hotspot_key_tag(key)
         if self.slot_by_key_tag.has(tag):
             val idx = self.slot_by_key_tag[tag]
@@ -248,7 +262,12 @@ pub class HotspotService:
         self.backedges_by_slot.push(0)
         self.native_entries_by_slot.push(0)
         self.tiers.push(SharedExecTier.Interpreted)
+        self.slot_to_version_idx.push(-1)
+        val fk = key.function_index as i64
+        if not self.slot_by_fn_index.has(fk):
+            self.slot_by_fn_index[fk] = slot
         self.slot_by_key_tag[_hotspot_key_tag(key)] = slot
+        self.last_hit_slot[0] = slot
         self.e0_unit_count = self.e0_unit_count + 1
         ""
 
@@ -409,11 +428,20 @@ pub class HotspotService:
     # Atomically publish a compiled code version (`Unpublished -> Current`),
     # superseding any earlier `Current` version for the same identity.
     me publish(key: ProfileKey, compiled_module_id: i64, compiled_fn_index: i64) -> CodeVersion:
-        for index in 0..self.versions.len():
-            var v = self.versions[index]
-            if profile_key_equal(v.key, key) and _version_is_current(v.state):
-                v.state = CodeVersionState.Superseded
-                self.versions[index] = v
+        val slot = self._find_slot(key)
+        if slot >= 0 and slot < self.slot_to_version_idx.len():
+            val prev_vi = self.slot_to_version_idx[slot]
+            if prev_vi >= 0 and prev_vi < self.versions.len():
+                var pv = self.versions[prev_vi]
+                if profile_key_equal(pv.key, key) and _version_is_current(pv.state):
+                    pv.state = CodeVersionState.Superseded
+                    self.versions[prev_vi] = pv
+        else:
+            for index in 0..self.versions.len():
+                var v = self.versions[index]
+                if profile_key_equal(v.key, key) and _version_is_current(v.state):
+                    v.state = CodeVersionState.Superseded
+                    self.versions[index] = v
         val version_id = self.next_version_id
         self.next_version_id = self.next_version_id + 1u64
         val version = CodeVersion(
@@ -439,25 +467,48 @@ pub class HotspotService:
                 self.versions = trimmed
             else:
                 self.versions = kept
+            var si = 0
+            while si < self.slot_to_version_idx.len():
+                self.slot_to_version_idx[si] = -1
+                si = si + 1
+            for vi in 0..self.versions.len():
+                val vs = self._find_slot(self.versions[vi].key)
+                if vs >= 0 and vs < self.slot_to_version_idx.len() and _version_is_current(self.versions[vi].state):
+                    self.slot_to_version_idx[vs] = vi
+        val new_vidx = self.versions.len()
         self.versions.push(version)
-        val slot = self._find_slot(key)
         if slot >= 0:
             self.tiers[slot] = SharedExecTier.SandboxedJit
+            if slot < self.slot_to_version_idx.len():
+                self.slot_to_version_idx[slot] = new_vidx
+            self.last_hit_slot[0] = slot
         self.e1_compiled_count = self.e1_compiled_count + 1
         version
 
     me record_native_entry(key: ProfileKey):
         val slot = self._find_slot(key)
         if slot >= 0:
+            self.last_hit_slot[0] = slot
             self.native_entries_by_slot[slot] = self.native_entries_by_slot[slot] + 1
+            self.e2_native_entry_count = self.e2_native_entry_count + 1
+            if slot < self.slot_to_version_idx.len():
+                val vidx = self.slot_to_version_idx[slot]
+                if vidx >= 0 and vidx < self.versions.len():
+                    var v = self.versions[vidx]
+                    if profile_key_equal(v.key, key) and _version_is_current(v.state):
+                        v.native_entries = v.native_entries + 1
+                        self.versions[vidx] = v
+                        return
         else:
             self.profiles.record(key, ProfileCounterKind.NativeEntries, 1)
-        self.e2_native_entry_count = self.e2_native_entry_count + 1
+            self.e2_native_entry_count = self.e2_native_entry_count + 1
         for index in 0..self.versions.len():
             var v = self.versions[index]
             if profile_key_equal(v.key, key) and _version_is_current(v.state):
                 v.native_entries = v.native_entries + 1
                 self.versions[index] = v
+                if slot >= 0 and slot < self.slot_to_version_idx.len():
+                    self.slot_to_version_idx[slot] = index
                 return
 
     me record_failure(key: ProfileKey, reason: text):
@@ -498,6 +549,8 @@ pub class HotspotService:
                 self.versions[index] = v
         val slot = self._find_slot(key)
         if slot >= 0:
+            if slot < self.slot_to_version_idx.len():
+                self.slot_to_version_idx[slot] = -1
             val fallback = if self.config.allow_bytecode and self.get_hotness(key) >= self.config.bytecode_threshold:
                 SharedExecTier.Bytecode
             else:
@@ -520,6 +573,8 @@ pub class HotspotService:
                 v.reason = "epoch-invalidated"
                 self.versions[index] = v
         for slot in 0..self.tiers.len():
+            if slot < self.slot_to_version_idx.len():
+                self.slot_to_version_idx[slot] = -1
             if shared_exec_tier_code(self.tiers[slot]) >= 2:
                 self.tiers[slot] = if self.config.allow_bytecode:
                     SharedExecTier.Bytecode

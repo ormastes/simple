@@ -38,8 +38,10 @@ use std.nogc_sync_mut.ptr.raw.{spl_bits_to_f64, spl_f64_to_bits}
 use std.nogc_sync_mut.js.engine.bytecode_tier.{
     JsCode, JsBytecodeCache,
     JS_BC_WIDTH, JS_BC_LOADK, JS_BC_MOVE, JS_BC_BIN, JS_BC_JMP, JS_BC_JMPF, JS_BC_JMPT,
-    JS_BC_CALL, JS_BC_RET, JS_BC_UN, JS_BC_ADD_K, JS_BC_SUB_K,
-    JS_BC_LT_JMPF, JS_BC_LT_K_JMPF, JS_BC_STEP_LOCAL,
+    JS_BC_CALL, JS_BC_RET, JS_BC_UN, JS_BC_GETM, JS_BC_SETM, JS_BC_GETI,
+    JS_BC_ADD_K, JS_BC_SUB_K,
+    JS_BC_LT_JMPF, JS_BC_LT_K_JMPF, JS_BC_STEP_LOCAL, JS_BC_GETG,
+    JS_BC_THIS, JS_BC_NEW, JS_BC_ARRAY, JS_BC_OBJ, JS_BC_OBJ_PROP,
     JS_BC_TAG_VAL, JS_BC_TAG_NUM, JS_BC_TAG_BOOL, JS_BC_TAG_UNDEF, JS_BC_TAG_NULL, JS_BC_TAG_INT,
     JS_BC_FAST_NONE, JS_BC_FAST_ADD, JS_BC_FAST_SUB, JS_BC_FAST_MUL,
     JS_BC_FAST_LT, JS_BC_FAST_LE, JS_BC_FAST_GT, JS_BC_FAST_GE,
@@ -62,6 +64,8 @@ val JS_JIR_MAX_GROUP_FNS: i64 = 12
 val JS_JIR_MAX_BC_INSTS: i64 = 1500
 val JS_JIR_MAX_METAS: i64 = 512
 val JS_JIR_MAX_ANALYSES: i64 = 1024
+val JS_BC_JIR_TRAP: i64 = 999
+val _JS_JIR_EMPTY_RAW_ARGS: [i64] = []
 
 class JsJirCodeAnalysis:
     fn_id: i64
@@ -69,6 +73,7 @@ class JsJirCodeAnalysis:
     inst_count: i64
     eligible_shape: bool
     supported_ops: bool
+    needs_scalarize: bool
     wants_f64: bool
     wants_int_only: bool
     has_backward_jump: bool
@@ -83,6 +88,7 @@ class JsJirMeta:
     param_count: i64
     dep_names: [text]
     dep_fn_ids: [i64]
+    required_proto_epoch: i64
     osr_pc: i64
     osr_live_regs: [i64]
     osr_live_is_bool: [bool]
@@ -97,6 +103,7 @@ class JsJirState:
     fn_to_analysis: [i64]
     analysis_builds: i64
     analysis_cache_hits: i64
+    runtime_guard: [i64]
 
 @allow(primitive_api) # reason: constructs internal JS JIR tier coordinator state
 pub fn js_jir_state_new() -> JsJirState:
@@ -109,7 +116,8 @@ pub fn js_jir_state_new() -> JsJirState:
         analysis_cache: [],
         fn_to_analysis: [],
         analysis_builds: 0,
-        analysis_cache_hits: 0
+        analysis_cache_hits: 0,
+        runtime_guard: [0, 0]
     )
 
 fn _js_jir_slot_normal(fn_id: i64) -> i64:
@@ -191,7 +199,7 @@ fn _js_jir_is_eligible_shape(code: JsCode) -> bool:
         return false
     if code.param_count < 0 or code.param_count > JIR_MAX_CALL_ARGS:
         return false
-    if code.register_count <= 0 or code.register_count > 128:
+    if code.register_count <= 0 or code.register_count > 256:
         return false
     val n = code.ops.len() / JS_BC_WIDTH
     if n <= 0 or n > JS_JIR_MAX_BC_INSTS:
@@ -231,7 +239,7 @@ fn _js_jir_compute_reachable(code: JsCode) -> [bool]:
         reach[pc] = true
         val at = pc * JS_BC_WIDTH
         val op = code.ops[at]
-        if op == JS_BC_RET:
+        if op == JS_BC_RET or op == JS_BC_JIR_TRAP:
             pass_dn
         elif op == JS_BC_JMP:
             queue.push(code.ops[at + 1])
@@ -255,6 +263,7 @@ fn _js_jir_build_code_analysis(fn_id: i64, code: JsCode, code_hash: u64) -> JsJi
             inst_count: n,
             eligible_shape: false,
             supported_ops: false,
+            needs_scalarize: false,
             wants_f64: false,
             wants_int_only: false,
             has_backward_jump: _js_jir_has_backward_jump(code),
@@ -273,6 +282,7 @@ fn _js_jir_build_code_analysis(fn_id: i64, code: JsCode, code_hash: u64) -> JsJi
     var call_pcs: [i64] = []
     var has_back = false
     var supported = true
+    var needs_scalarize = false
     var wants_f64 = false
     var wants_int_only = false
     var pc = 0
@@ -294,7 +304,7 @@ fn _js_jir_build_code_analysis(fn_id: i64, code: JsCode, code_hash: u64) -> JsJi
             if tgt <= pc: has_back = true
             if tgt >= 0 and tgt < n: is_leader[tgt] = true
             if pc + 1 < n: is_leader[pc + 1] = true
-        elif op == JS_BC_RET:
+        elif op == JS_BC_RET or op == JS_BC_JIR_TRAP:
             if pc + 1 < n: is_leader[pc + 1] = true
 
         if reach[pc] and supported:
@@ -307,8 +317,8 @@ fn _js_jir_build_code_analysis(fn_id: i64, code: JsCode, code_hash: u64) -> JsJi
                     if not _js_jir_is_safe_i64(code.const_ints[kb]):
                         wants_f64 = true
                 elif kt != JS_BC_TAG_BOOL:
-                    supported = false
-            elif op == JS_BC_MOVE or op == JS_BC_JMP or op == JS_BC_JMPF or op == JS_BC_JMPT or op == JS_BC_RET:
+                    needs_scalarize = true
+            elif op == JS_BC_MOVE or op == JS_BC_JMP or op == JS_BC_JMPF or op == JS_BC_JMPT or op == JS_BC_RET or op == JS_BC_JIR_TRAP:
                 pass_dn
             elif op == JS_BC_BIN:
                 val d = code.ops[at + 4]
@@ -345,10 +355,16 @@ fn _js_jir_build_code_analysis(fn_id: i64, code: JsCode, code_hash: u64) -> JsJi
             elif op == JS_BC_CALL:
                 val b = code.ops[at + 2]
                 val d = code.ops[at + 4]
-                if b >= 0 or d < 0 or d > JIR_MAX_CALL_ARGS:
+                if d < 0 or d > JIR_MAX_CALL_ARGS:
                     supported = false
+                elif b >= 0:
+                    needs_scalarize = true
                 else:
                     call_pcs.push(pc)
+            elif (op == JS_BC_NEW or op == JS_BC_OBJ or op == JS_BC_OBJ_PROP or
+                    op == JS_BC_ARRAY or op == JS_BC_GETI or op == JS_BC_GETM or
+                    op == JS_BC_SETM or op == JS_BC_GETG):
+                needs_scalarize = true
             else:
                 supported = false
         pc = pc + 1
@@ -360,6 +376,7 @@ fn _js_jir_build_code_analysis(fn_id: i64, code: JsCode, code_hash: u64) -> JsJi
         inst_count: n,
         eligible_shape: true,
         supported_ops: supported,
+        needs_scalarize: needs_scalarize,
         wants_f64: wants_f64,
         wants_int_only: wants_int_only,
         has_backward_jump: has_back,
@@ -789,77 +806,145 @@ class JsJirFnBuilder:
         out_b
 
 fn _js_jir_compute_live_at_pc(code: JsCode, start_pc: i64, masks: [i64]) -> (bool, [i64], [bool]):
-    # Conservative forward scan from start_pc: collect all registers read before unconditional overwrite,
-    # or referenced in any reachable block from start_pc. Up to JIR_MAX_CALL_ARGS = 6.
+    # True backward CFG liveness from start_pc: live_in[pc] = use[pc] U (live_out[pc] \ def[pc]).
     val n = code.ops.len() / JS_BC_WIDTH
-    var seen_pc: [bool] = []
+    val rc = code.register_count
+    if start_pc < 0 or start_pc >= n or rc <= 0:
+        return (false, [], [])
+    var reach: [bool] = []
     var i = 0
     while i < n:
-        seen_pc.push(false)
+        reach.push(false)
         i = i + 1
     var queue: [i64] = [start_pc]
-    var read_regs: [bool] = []
-    var r = 0
-    while r < code.register_count:
-        read_regs.push(false)
-        r = r + 1
     while queue.len() > 0:
         val pc = queue[queue.len() - 1]
         queue.pop()
-        if pc < 0 or pc >= n or seen_pc[pc]:
+        if pc < 0 or pc >= n or reach[pc]:
             continue
-        seen_pc[pc] = true
+        reach[pc] = true
         val at = pc * JS_BC_WIDTH
         val op = code.ops[at]
-        if op == JS_BC_MOVE:
-            read_regs[code.ops[at + 2]] = true
-            queue.push(pc + 1)
-        elif op == JS_BC_BIN:
-            read_regs[code.ops[at + 2]] = true
-            read_regs[code.ops[at + 3]] = true
-            queue.push(pc + 1)
-        elif op == JS_BC_ADD_K or op == JS_BC_SUB_K or op == JS_BC_UN:
-            read_regs[code.ops[at + 2]] = true
-            queue.push(pc + 1)
-        elif op == JS_BC_STEP_LOCAL:
-            read_regs[code.ops[at + 2]] = true
-            queue.push(pc + 1)
-        elif op == JS_BC_JMP:
+        if op == JS_BC_JMP:
             queue.push(code.ops[at + 1])
         elif op == JS_BC_JMPF or op == JS_BC_JMPT:
-            read_regs[code.ops[at + 1]] = true
             queue.push(code.ops[at + 2])
             queue.push(pc + 1)
-        elif op == JS_BC_LT_JMPF:
-            read_regs[code.ops[at + 1]] = true
-            read_regs[code.ops[at + 2]] = true
+        elif op == JS_BC_LT_JMPF or op == JS_BC_LT_K_JMPF:
             queue.push(code.ops[at + 3])
             queue.push(pc + 1)
-        elif op == JS_BC_LT_K_JMPF:
-            read_regs[code.ops[at + 1]] = true
-            queue.push(code.ops[at + 3])
-            queue.push(pc + 1)
-        elif op == JS_BC_CALL:
-            val c_base = code.ops[at + 3]
-            val d_cnt = code.ops[at + 4]
-            var ai = 0
-            while ai < d_cnt:
-                read_regs[c_base + ai] = true
-                ai = ai + 1
-            queue.push(pc + 1)
-        elif op == JS_BC_RET:
-            read_regs[code.ops[at + 1]] = true
-        elif op == JS_BC_LOADK:
+        elif op == JS_BC_RET or op == JS_BC_JIR_TRAP:
+            pass_dn
+        elif (op == JS_BC_LOADK or op == JS_BC_MOVE or op == JS_BC_BIN or op == JS_BC_ADD_K
+                or op == JS_BC_SUB_K or op == JS_BC_STEP_LOCAL or op == JS_BC_UN
+                or (op == JS_BC_CALL and code.ops[at + 2] < 0)):
             queue.push(pc + 1)
         else:
             return (false, [], [])
 
+    var live_in: [bool] = []
+    val total = n * rc
+    var ti = 0
+    while ti < total:
+        live_in.push(false)
+        ti = ti + 1
+    var out_buf: [bool] = []
+    var ri = 0
+    while ri < rc:
+        out_buf.push(false)
+        ri = ri + 1
+
+    var changed = true
+    var iter = 0
+    val max_iters = n + rc + 16
+    while changed and iter < max_iters:
+        changed = false
+        iter = iter + 1
+        var pc = n - 1
+        while pc >= 0:
+            if not reach[pc]:
+                pc = pc - 1
+                continue
+            val at = pc * JS_BC_WIDTH
+            val op = code.ops[at]
+            var s0 = -1
+            var s1 = -1
+            if op == JS_BC_JMP:
+                s0 = code.ops[at + 1]
+            elif op == JS_BC_JMPF or op == JS_BC_JMPT:
+                s0 = pc + 1
+                s1 = code.ops[at + 2]
+            elif op == JS_BC_LT_JMPF or op == JS_BC_LT_K_JMPF:
+                s0 = pc + 1
+                s1 = code.ops[at + 3]
+            elif op != JS_BC_RET and op != JS_BC_JIR_TRAP:
+                s0 = pc + 1
+
+            var def0 = -1
+            var def1 = -1
+            var u0 = -1
+            var u1 = -1
+            var call_base = -1
+            var call_cnt = 0
+            if op == JS_BC_LOADK:
+                def0 = code.ops[at + 1]
+            elif op == JS_BC_MOVE or op == JS_BC_ADD_K or op == JS_BC_SUB_K or op == JS_BC_UN:
+                def0 = code.ops[at + 1]
+                u0 = code.ops[at + 2]
+            elif op == JS_BC_BIN:
+                def0 = code.ops[at + 1]
+                u0 = code.ops[at + 2]
+                u1 = code.ops[at + 3]
+            elif op == JS_BC_STEP_LOCAL:
+                def0 = code.ops[at + 2]
+                def1 = code.ops[at + 1]
+                u0 = code.ops[at + 2]
+            elif op == JS_BC_JMPF or op == JS_BC_JMPT or op == JS_BC_LT_K_JMPF or op == JS_BC_RET:
+                u0 = code.ops[at + 1]
+            elif op == JS_BC_LT_JMPF:
+                u0 = code.ops[at + 1]
+                u1 = code.ops[at + 2]
+            elif op == JS_BC_CALL:
+                def0 = code.ops[at + 1]
+                call_base = code.ops[at + 3]
+                call_cnt = code.ops[at + 4]
+
+            var r = 0
+            while r < rc:
+                var ov = false
+                if s0 >= 0 and s0 < n and live_in[s0 * rc + r]:
+                    ov = true
+                if not ov and s1 >= 0 and s1 < n and live_in[s1 * rc + r]:
+                    ov = true
+                out_buf[r] = ov
+                r = r + 1
+
+            if def0 >= 0 and def0 < rc: out_buf[def0] = false
+            if def1 >= 0 and def1 < rc: out_buf[def1] = false
+            if u0 >= 0 and u0 < rc: out_buf[u0] = true
+            if u1 >= 0 and u1 < rc: out_buf[u1] = true
+            var ai = 0
+            while ai < call_cnt:
+                val cr = call_base + ai
+                if cr >= 0 and cr < rc: out_buf[cr] = true
+                ai = ai + 1
+
+            val base_idx = pc * rc
+            r = 0
+            while r < rc:
+                if live_in[base_idx + r] != out_buf[r]:
+                    live_in[base_idx + r] = out_buf[r]
+                    changed = true
+                r = r + 1
+            pc = pc - 1
+
     var live: [i64] = []
     var live_bool: [bool] = []
+    val start_off = start_pc * rc
     var k = 0
-    while k < code.register_count:
-        if read_regs[k]:
-            if masks[k] == (JS_JIR_TY_NUM | JS_JIR_TY_BOOL):
+    while k < rc:
+        if live_in[start_off + k]:
+            if masks[k] == (JS_JIR_TY_NUM | JS_JIR_TY_BOOL) or masks[k] == JS_JIR_TY_NONE:
                 return (false, [], [])
             live.push(k)
             live_bool.push(masks[k] == JS_JIR_TY_BOOL)
@@ -1293,6 +1378,10 @@ fn _js_jir_emit_fn_body(
             b.finish_block(jir_ret(ret_slot))
             block_ended = true
 
+        elif op == JS_BC_JIR_TRAP:
+            b.finish_block(jir_trap(WEB_JIR_TRAP_DEOPT))
+            block_ended = true
+
         if not block_ended:
             val next_pc = pc + 1
             if next_pc < n and (analysis.is_leader[next_pc] or (is_osr and next_pc == osr_pc)):
@@ -1344,7 +1433,10 @@ fn _js_jir_find_meta(state: JsJirState, fn_id: i64) -> JsJirMeta?:
         return None
     Some(state.metas[idx])
 
-fn _js_jir_deps_still_valid(meta: JsJirMeta, global_bindings: Dict<text, JsValue>) -> bool:
+fn _js_jir_deps_still_valid(meta: JsJirMeta, global_bindings: Dict<text, JsValue>, runtime_guard: [i64]) -> bool:
+    if meta.required_proto_epoch >= 0:
+        if runtime_guard.len() < 2 or runtime_guard[1] != 0 or runtime_guard[0] != meta.required_proto_epoch:
+            return false
     var i = 0
     while i < meta.dep_names.len():
         val name = meta.dep_names[i]
@@ -1361,12 +1453,1284 @@ fn _js_jir_deps_still_valid(meta: JsJirMeta, global_bindings: Dict<text, JsValue
         i = i + 1
     true
 
+val _JS_SCAL_UNREACH: i64 = 0
+val _JS_SCAL_ENTRY_UNDEF: i64 = 1
+val _JS_SCAL_SCALAR: i64 = 2
+val _JS_SCAL_CONFLICT: i64 = 3
+val _JS_SCAL_SITE_BASE: i64 = 100
+val _JS_SCAL_ARR_BASE: i64 = 1000
+val _JS_SCAL_ELEM_BASE: i64 = 2000
+
+class _JsBcCodeBuilder:
+    ops: [i64]
+    consts: [JsValue]
+    const_tags: [i64]
+    const_nums: [f64]
+    const_ints: [i64]
+    exprs: [JsExpression]
+    names: [text]
+    total_regs: i64
+
+    static fn from_code(code: JsCode) -> _JsBcCodeBuilder:
+        var consts: [JsValue] = []
+        var const_tags: [i64] = []
+        var const_nums: [f64] = []
+        var const_ints: [i64] = []
+        var i = 0
+        while i < code.const_tags.len():
+            consts.push(code.consts[i])
+            const_tags.push(code.const_tags[i])
+            const_nums.push(code.const_nums[i])
+            const_ints.push(code.const_ints[i])
+            i = i + 1
+        var exprs: [JsExpression] = []
+        i = 0
+        while i < code.exprs.len():
+            exprs.push(code.exprs[i])
+            i = i + 1
+        var names: [text] = []
+        i = 0
+        while i < code.names.len():
+            names.push(code.names[i])
+            i = i + 1
+        _JsBcCodeBuilder(
+            ops: [],
+            consts: consts,
+            const_tags: const_tags,
+            const_nums: const_nums,
+            const_ints: const_ints,
+            exprs: exprs,
+            names: names,
+            total_regs: code.register_count
+        )
+
+    me add_name(s: text) -> i64:
+        var i = 0
+        while i < self.names.len():
+            if self.names[i] == s:
+                return i
+            i = i + 1
+        self.names.push(s)
+        self.names.len() - 1
+
+    me add_const_int(iv: i64) -> i64:
+        var i = 0
+        while i < self.const_tags.len():
+            if self.const_tags[i] == JS_BC_TAG_INT and self.const_ints[i] == iv:
+                return i
+            i = i + 1
+        self.consts.push(JsValue.Number(v: iv.to_f64()))
+        self.const_tags.push(JS_BC_TAG_INT)
+        self.const_nums.push(iv.to_f64())
+        self.const_ints.push(iv)
+        self.const_tags.len() - 1
+
+    me add_const_from(src: JsCode, k_idx: i64) -> i64:
+        val kt = src.const_tags[k_idx]
+        if kt == JS_BC_TAG_INT or kt == JS_BC_TAG_BOOL:
+            val iv = src.const_ints[k_idx]
+            var i = 0
+            while i < self.const_tags.len():
+                if self.const_tags[i] == kt and self.const_ints[i] == iv:
+                    return i
+                i = i + 1
+        elif kt == JS_BC_TAG_NUM:
+            val bits = spl_f64_to_bits(src.const_nums[k_idx])
+            var i = 0
+            while i < self.const_tags.len():
+                if self.const_tags[i] == JS_BC_TAG_NUM and spl_f64_to_bits(self.const_nums[i]) == bits:
+                    return i
+                i = i + 1
+        self.consts.push(src.consts[k_idx])
+        self.const_tags.push(kt)
+        self.const_nums.push(src.const_nums[k_idx])
+        self.const_ints.push(src.const_ints[k_idx])
+        self.const_tags.len() - 1
+
+    me emit_op(op: i64, a: i64, b: i64, c: i64, d: i64, e: i64) -> i64:
+        val pc = self.ops.len() / JS_BC_WIDTH
+        self.ops.push(op)
+        self.ops.push(a)
+        self.ops.push(b)
+        self.ops.push(c)
+        self.ops.push(d)
+        self.ops.push(e)
+        pc
+
+    me pc() -> i64:
+        self.ops.len() / JS_BC_WIDTH
+
+    me patch_jump(inst_pc: i64, word_off: i64, target_pc: i64):
+        self.ops[inst_pc * JS_BC_WIDTH + word_off] = target_pc
+
+    fn build(base: JsCode, keep_uses_this: bool) -> JsCode:
+        JsCode(
+            ops: self.ops,
+            consts: self.consts,
+            const_tags: self.const_tags,
+            const_nums: self.const_nums,
+            const_ints: self.const_ints,
+            exprs: self.exprs,
+            names: self.names,
+            quasis: base.quasis,
+            sub_codes: base.sub_codes,
+            sub_code_indices: base.sub_code_indices,
+            sub_is_arrow: base.sub_is_arrow,
+            uncompiled_names: base.uncompiled_names,
+            uncompiled_params: base.uncompiled_params,
+            uncompiled_bodies: base.uncompiled_bodies,
+            uncompiled_arrows: base.uncompiled_arrows,
+            try_starts: base.try_starts,
+            try_ends: base.try_ends,
+            try_catch_pcs: base.try_catch_pcs,
+            try_catch_regs: base.try_catch_regs,
+            try_catch_is_cell: base.try_catch_is_cell,
+            try_finally_pcs: base.try_finally_pcs,
+            try_kind_regs: base.try_kind_regs,
+            try_val_regs: base.try_val_regs,
+            try_target_regs: base.try_target_regs,
+            try_outer_indices: base.try_outer_indices,
+            register_count: self.total_regs,
+            param_count: base.param_count,
+            fn_length: base.fn_length,
+            captured_param_regs: base.captured_param_regs,
+            captured_param_indices: base.captured_param_indices,
+            upvalue_count: base.upvalue_count,
+            is_script: base.is_script,
+            is_arrow: base.is_arrow,
+            uses_this: keep_uses_this and base.uses_this,
+            args_cache_reg: base.args_cache_reg
+        )
+
+fn _js_jir_validate_inline_callee(tcode: JsCode, arg_cnt: i64, is_ctor: bool) -> (bool, [bool], i64):
+    if tcode.is_script or tcode.upvalue_count > 0 or tcode.try_starts.len() > 0:
+        return (false, [], 0)
+    if tcode.captured_param_regs.len() > 0 or tcode.args_cache_reg >= 0:
+        return (false, [], 0)
+    if (not is_ctor) and tcode.uses_this:
+        return (false, [], 0)
+    if arg_cnt != tcode.param_count or tcode.register_count <= 0 or tcode.register_count > 48:
+        return (false, [], 0)
+    val n = tcode.ops.len() / JS_BC_WIDTH
+    if n <= 0:
+        return (false, [], 0)
+    val reach = _js_jir_compute_reachable(tcode)
+    var reach_cnt = 0
+    var pc = 0
+    while pc < n:
+        if reach[pc]:
+            reach_cnt = reach_cnt + 1
+            if reach_cnt > 40:
+                return (false, [], 0)
+            val at = pc * JS_BC_WIDTH
+            val op = tcode.ops[at]
+            if op == JS_BC_JMP:
+                if tcode.ops[at + 1] <= pc:
+                    return (false, [], 0)
+            elif op == JS_BC_JMPF or op == JS_BC_JMPT:
+                if tcode.ops[at + 2] <= pc:
+                    return (false, [], 0)
+            elif op == JS_BC_LT_JMPF or op == JS_BC_LT_K_JMPF:
+                if tcode.ops[at + 3] <= pc:
+                    return (false, [], 0)
+            elif op == JS_BC_THIS:
+                if not is_ctor:
+                    return (false, [], 0)
+            elif op == JS_BC_GETM or op == JS_BC_SETM:
+                pass_dn
+            elif (op == JS_BC_LOADK or op == JS_BC_MOVE or op == JS_BC_BIN or op == JS_BC_ADD_K
+                    or op == JS_BC_SUB_K or op == JS_BC_STEP_LOCAL or op == JS_BC_UN or op == JS_BC_RET):
+                pass_dn
+            else:
+                return (false, [], 0)
+        pc = pc + 1
+
+    if is_ctor:
+        # Track THIS_TAG=2 vs SAFE_PRIM_OR_UNDEF=1 vs UNKNOWN=0 vs CONFLICT=-1 forward through acyclic DAG.
+        val rc = tcode.register_count
+        var reg_st: [i64] = []
+        var ti = 0
+        while ti < n * rc:
+            reg_st.push(-2) # UNREACH
+            ti = ti + 1
+        var r0 = 0
+        while r0 < rc:
+            reg_st[r0] = if r0 < tcode.param_count: 0 else: 1
+            r0 = r0 + 1
+        pc = 0
+        while pc < n:
+            if not reach[pc]:
+                pc = pc + 1
+                continue
+            val off = pc * rc
+            var cur: [i64] = []
+            var r = 0
+            while r < rc:
+                cur.push(reg_st[off + r])
+                r = r + 1
+            val at = pc * JS_BC_WIDTH
+            val op = tcode.ops[at]
+            if op == JS_BC_THIS:
+                cur[tcode.ops[at + 1]] = 2
+            elif op == JS_BC_MOVE:
+                cur[tcode.ops[at + 1]] = cur[tcode.ops[at + 2]]
+            elif op == JS_BC_LOADK:
+                val kb = tcode.ops[at + 2]
+                val kt = tcode.const_tags[kb]
+                if kt == JS_BC_TAG_INT or kt == JS_BC_TAG_NUM or kt == JS_BC_TAG_BOOL or kt == JS_BC_TAG_UNDEF or kt == JS_BC_TAG_NULL:
+                    cur[tcode.ops[at + 1]] = 1
+                else:
+                    cur[tcode.ops[at + 1]] = 0
+            elif op == JS_BC_BIN:
+                if cur[tcode.ops[at + 2]] == 2 or cur[tcode.ops[at + 3]] == 2:
+                    return (false, [], 0)
+                cur[tcode.ops[at + 1]] = 1
+            elif op == JS_BC_ADD_K or op == JS_BC_SUB_K or op == JS_BC_UN:
+                if cur[tcode.ops[at + 2]] == 2:
+                    return (false, [], 0)
+                cur[tcode.ops[at + 1]] = 1
+            elif op == JS_BC_STEP_LOCAL:
+                if cur[tcode.ops[at + 2]] == 2:
+                    return (false, [], 0)
+                cur[tcode.ops[at + 2]] = 1
+                if tcode.ops[at + 1] >= 0:
+                    cur[tcode.ops[at + 1]] = 1
+            elif op == JS_BC_GETM:
+                if cur[tcode.ops[at + 2]] == 2:
+                    return (false, [], 0)
+                cur[tcode.ops[at + 1]] = 0
+            elif op == JS_BC_SETM:
+                val vr = tcode.ops[at + 1]
+                val obr = tcode.ops[at + 2]
+                if cur[vr] == 2:
+                    return (false, [], 0)
+                if cur[obr] != 2:
+                    return (false, [], 0)
+            elif op == JS_BC_JMPF or op == JS_BC_JMPT or op == JS_BC_LT_K_JMPF:
+                if cur[tcode.ops[at + 1]] == 2:
+                    return (false, [], 0)
+            elif op == JS_BC_LT_JMPF:
+                if cur[tcode.ops[at + 1]] == 2 or cur[tcode.ops[at + 2]] == 2:
+                    return (false, [], 0)
+            elif op == JS_BC_RET:
+                val rr = tcode.ops[at + 1]
+                if cur[rr] != 1 and cur[rr] != 2:
+                    return (false, [], 0)
+            var s0 = -1
+            var s1 = -1
+            if op == JS_BC_JMP: s0 = tcode.ops[at + 1]
+            elif op == JS_BC_JMPF or op == JS_BC_JMPT:
+                s0 = pc + 1
+                s1 = tcode.ops[at + 2]
+            elif op == JS_BC_LT_JMPF or op == JS_BC_LT_K_JMPF:
+                s0 = pc + 1
+                s1 = tcode.ops[at + 3]
+            elif op != JS_BC_RET:
+                s0 = pc + 1
+            if s0 >= 0 and s0 < n:
+                val soff0 = s0 * rc
+                r = 0
+                while r < rc:
+                    val prev = reg_st[soff0 + r]
+                    val nv = cur[r]
+                    if prev == -2: reg_st[soff0 + r] = nv
+                    elif prev != nv: reg_st[soff0 + r] = -1
+                    r = r + 1
+            if s1 >= 0 and s1 < n:
+                val soff1 = s1 * rc
+                r = 0
+                while r < rc:
+                    val prev = reg_st[soff1 + r]
+                    val nv = cur[r]
+                    if prev == -2: reg_st[soff1 + r] = nv
+                    elif prev != nv: reg_st[soff1 + r] = -1
+                    r = r + 1
+            pc = pc + 1
+    (true, reach, reach_cnt)
+
+fn _js_jir_code_uses_aggregates(code: JsCode) -> bool:
+    val n = code.ops.len() / JS_BC_WIDTH
+    var pc = 0
+    while pc < n:
+        val op = code.ops[pc * JS_BC_WIDTH]
+        if (op == JS_BC_GETM or op == JS_BC_SETM or op == JS_BC_OBJ or op == JS_BC_OBJ_PROP
+                or op == JS_BC_NEW or op == JS_BC_ARRAY or op == JS_BC_GETI or op == JS_BC_GETG):
+            return true
+        pc = pc + 1
+    false
+
+fn _js_jir_inline_phase(
+    code: JsCode,
+    bc_cache: JsBytecodeCache,
+    global_bindings: Dict<text, JsValue>,
+    orig_osr_pc: i64
+) -> (bool, JsCode, i64, [text], [i64]):
+    val n = code.ops.len() / JS_BC_WIDTH
+    val rc = code.register_count
+    if n <= 0 or rc <= 0:
+        return (false, code, orig_osr_pc, [], [])
+    var has_candidate = false
+    var pc = 0
+    while pc < n:
+        val op = code.ops[pc * JS_BC_WIDTH]
+        if op == JS_BC_NEW or op == JS_BC_CALL or op == JS_BC_GETG:
+            has_candidate = true
+            break
+        pc = pc + 1
+    if not has_candidate:
+        return (false, code, orig_osr_pc, [], [])
+
+    val reach = _js_jir_compute_reachable(code)
+
+    # Identify all valid GETG sites first
+    var getg_pc_to_site: [i64] = []
+    pc = 0
+    while pc < n:
+        getg_pc_to_site.push(-1)
+        pc = pc + 1
+    var site_fids: [i64] = []
+    var site_names: [text] = []
+    var site_used_non_inline: [bool] = []
+    pc = 0
+    while pc < n:
+        if reach[pc] and code.ops[pc * JS_BC_WIDTH] == JS_BC_GETG:
+            val at = pc * JS_BC_WIDTH
+            val e_idx = code.ops[at + 5]
+            var gname = ""
+            if e_idx >= 0 and e_idx < code.names.len():
+                gname = code.names[e_idx]
+            var tfid = -1
+            if gname != "" and global_bindings.has(gname):
+                match global_bindings[gname]:
+                    JsValue.Function(fid):
+                        if fid >= 0 and fid < bc_cache.states.len() and bc_cache.states[fid] >= 2:
+                            tfid = fid
+                    _: pass_dn
+            if tfid >= 0:
+                val sid = site_fids.len()
+                site_fids.push(tfid)
+                site_names.push(gname)
+                site_used_non_inline.push(false)
+                getg_pc_to_site[pc] = sid
+        pc = pc + 1
+
+    # Flow-sensitive forward tracking of GETG values across CFG (-3=UNREACH, -1=NON_GETG, -2=CONFLICT, >=0=site_id)
+    var in_gf: [i64] = []
+    var ti = 0
+    while ti < n * rc:
+        in_gf.push(-3)
+        ti = ti + 1
+    var r = 0
+    while r < rc:
+        in_gf[r] = -1
+        r = r + 1
+
+    var changed = true
+    var iter = 0
+    while changed and iter < n + rc + 16:
+        changed = false
+        iter = iter + 1
+        pc = 0
+        while pc < n:
+            if not reach[pc]:
+                pc = pc + 1
+                continue
+            val off = pc * rc
+            if in_gf[off] == -3:
+                pc = pc + 1
+                continue
+            var cur: [i64] = []
+            r = 0
+            while r < rc:
+                cur.push(in_gf[off + r])
+                r = r + 1
+            val at = pc * JS_BC_WIDTH
+            val op = code.ops[at]
+            if op == JS_BC_GETG:
+                val dst = code.ops[at + 1]
+                val sid = getg_pc_to_site[pc]
+                cur[dst] = if sid >= 0: sid else: -1
+            elif op == JS_BC_MOVE:
+                cur[code.ops[at + 1]] = cur[code.ops[at + 2]]
+            elif op == JS_BC_LOADK or op == JS_BC_ADD_K or op == JS_BC_SUB_K or op == JS_BC_UN or op == JS_BC_BIN or op == JS_BC_GETM or op == JS_BC_GETI or op == JS_BC_CALL or op == JS_BC_NEW or op == JS_BC_ARRAY or op == JS_BC_OBJ or op == JS_BC_THIS:
+                cur[code.ops[at + 1]] = -1
+            elif op == JS_BC_STEP_LOCAL:
+                cur[code.ops[at + 2]] = -1
+                if code.ops[at + 1] >= 0:
+                    cur[code.ops[at + 1]] = -1
+            var s0 = -1
+            var s1 = -1
+            if op == JS_BC_JMP: s0 = code.ops[at + 1]
+            elif op == JS_BC_JMPF or op == JS_BC_JMPT:
+                s0 = pc + 1
+                s1 = code.ops[at + 2]
+            elif op == JS_BC_LT_JMPF or op == JS_BC_LT_K_JMPF:
+                s0 = pc + 1
+                s1 = code.ops[at + 3]
+            elif op != JS_BC_RET and op != JS_BC_JIR_TRAP:
+                s0 = pc + 1
+            if s0 >= 0 and s0 < n:
+                val soff0 = s0 * rc
+                r = 0
+                while r < rc:
+                    val pv = in_gf[soff0 + r]
+                    val nv = cur[r]
+                    val jv = if pv == -3: nv elif pv == nv: pv else: -2
+                    if pv != jv:
+                        in_gf[soff0 + r] = jv
+                        changed = true
+                    r = r + 1
+            if s1 >= 0 and s1 < n:
+                val soff1 = s1 * rc
+                r = 0
+                while r < rc:
+                    val pv = in_gf[soff1 + r]
+                    val nv = cur[r]
+                    val jv = if pv == -3: nv elif pv == nv: pv else: -2
+                    if pv != jv:
+                        in_gf[soff1 + r] = jv
+                        changed = true
+                    r = r + 1
+            pc = pc + 1
+
+    # Select inline sites (NEW or CALL b>=0 with valid GETG, or CALL b<0 where callee uses aggregates)
+    var inline_fid: [i64] = []
+    var inline_is_new: [bool] = []
+    var skip_getg_pc: [bool] = []
+    var dep_names: [text] = []
+    var dep_fids: [i64] = []
+    var inline_count = 0
+    pc = 0
+    while pc < n:
+        inline_fid.push(-1)
+        inline_is_new.push(false)
+        skip_getg_pc.push(false)
+        pc = pc + 1
+
+    # Helper check for non-inline uses of any GETG register
+    pc = 0
+    while pc < n:
+        if reach[pc]:
+            val off = pc * rc
+            val at = pc * JS_BC_WIDTH
+            val op = code.ops[at]
+            if op == JS_BC_NEW or op == JS_BC_CALL:
+                val is_n = op == JS_BC_NEW
+                val b = code.ops[at + 2]
+                val c_base = code.ops[at + 3]
+                val d_cnt = code.ops[at + 4]
+                val e_idx = code.ops[at + 5]
+                var resolved_fid = -1
+                var resolved_name = ""
+                var used_sid = -1
+                if b >= 0:
+                    val sid = in_gf[off + b]
+                    if sid >= 0:
+                        used_sid = sid
+                        resolved_fid = site_fids[sid]
+                        resolved_name = site_names[sid]
+                elif e_idx >= 0 and e_idx < code.exprs.len():
+                    match code.exprs[e_idx]:
+                        JsExpression.Identifier(cname):
+                            resolved_name = cname
+                            if global_bindings.has(cname):
+                                match global_bindings[cname]:
+                                    JsValue.Function(tfid):
+                                        resolved_fid = tfid
+                                    _: pass_dn
+                        _: pass_dn
+                if resolved_fid >= 0 and resolved_fid < bc_cache.states.len() and bc_cache.states[resolved_fid] >= 2:
+                    val tcode = bc_cache.codes[bc_cache.states[resolved_fid] - 2]
+                    val should_try = is_n or (b >= 0) or _js_jir_code_uses_aggregates(tcode)
+                    if should_try:
+                        val (ok_t, _, _) = _js_jir_validate_inline_callee(tcode, d_cnt, is_n)
+                        if ok_t:
+                            inline_fid[pc] = resolved_fid
+                            inline_is_new[pc] = is_n
+                            inline_count = inline_count + 1
+                            var ds = false
+                            for dn in dep_names:
+                                if dn == resolved_name:
+                                    ds = true
+                            if not ds:
+                                dep_names.push(resolved_name)
+                                dep_fids.push(resolved_fid)
+                        elif used_sid >= 0:
+                            site_used_non_inline[used_sid] = true
+                # Also mark any args holding GETG sites as non-inline uses
+                var ai = 0
+                while ai < d_cnt:
+                    val asid = in_gf[off + c_base + ai]
+                    if asid >= 0:
+                        site_used_non_inline[asid] = true
+                    ai = ai + 1
+            elif op == JS_BC_MOVE:
+                pass_dn
+            else:
+                # Any other op reading a GETG site marks it used outside
+                var ur0 = -1
+                var ur1 = -1
+                if op == JS_BC_BIN or op == JS_BC_LT_JMPF or op == JS_BC_GETI:
+                    ur0 = code.ops[at + 2]
+                    ur1 = code.ops[at + 3]
+                    if op == JS_BC_LT_JMPF:
+                        ur0 = code.ops[at + 1]
+                        ur1 = code.ops[at + 2]
+                elif op == JS_BC_ADD_K or op == JS_BC_SUB_K or op == JS_BC_UN or op == JS_BC_GETM:
+                    ur0 = code.ops[at + 2]
+                elif op == JS_BC_SETM or op == JS_BC_OBJ_PROP:
+                    ur0 = code.ops[at + 1]
+                    ur1 = code.ops[at + 2]
+                elif op == JS_BC_JMPF or op == JS_BC_JMPT or op == JS_BC_LT_K_JMPF or op == JS_BC_RET:
+                    ur0 = code.ops[at + 1]
+                elif op == JS_BC_STEP_LOCAL:
+                    ur0 = code.ops[at + 2]
+                elif op == JS_BC_ARRAY:
+                    var ab = code.ops[at + 2]
+                    var ac = code.ops[at + 3]
+                    var ai = 0
+                    while ai < ac:
+                        val asid = in_gf[off + ab + ai]
+                        if asid >= 0:
+                            site_used_non_inline[asid] = true
+                        ai = ai + 1
+                if ur0 >= 0 and ur0 < rc and in_gf[off + ur0] >= 0:
+                    site_used_non_inline[in_gf[off + ur0]] = true
+                if ur1 >= 0 and ur1 < rc and in_gf[off + ur1] >= 0:
+                    site_used_non_inline[in_gf[off + ur1]] = true
+        pc = pc + 1
+
+    if inline_count == 0:
+        return (false, code, orig_osr_pc, [], [])
+
+    pc = 0
+    while pc < n:
+        if reach[pc]:
+            val op = code.ops[pc * JS_BC_WIDTH]
+            if op == JS_BC_GETG:
+                val sid = getg_pc_to_site[pc]
+                if sid >= 0 and not site_used_non_inline[sid]:
+                    skip_getg_pc[pc] = true
+            elif op == JS_BC_MOVE:
+                val src = code.ops[pc * JS_BC_WIDTH + 2]
+                val sid = in_gf[pc * rc + src]
+                if sid >= 0 and not site_used_non_inline[sid]:
+                    skip_getg_pc[pc] = true
+        pc = pc + 1
+
+    var b = _JsBcCodeBuilder.from_code(code)
+    var orig_start_pc: [i64] = []
+    pc = 0
+    while pc < n:
+        orig_start_pc.push(-1)
+        pc = pc + 1
+    var patch_inst_pcs: [i64] = []
+    var patch_word_offs: [i64] = []
+    var patch_old_tgts: [i64] = []
+
+    pc = 0
+    while pc < n:
+        orig_start_pc[pc] = b.pc()
+        if not reach[pc]:
+            pc = pc + 1
+            continue
+        if skip_getg_pc[pc]:
+            pc = pc + 1
+            continue
+        val at = pc * JS_BC_WIDTH
+        val op = code.ops[at]
+        val a = code.ops[at + 1]
+        val bv = code.ops[at + 2]
+        val c = code.ops[at + 3]
+        val d = code.ops[at + 4]
+        val e = code.ops[at + 5]
+        if inline_fid[pc] >= 0:
+            val tfid = inline_fid[pc]
+            val is_n = inline_is_new[pc]
+            val tcode = bc_cache.codes[bc_cache.states[tfid] - 2]
+            val cbase = b.total_regs
+            b.total_regs = b.total_regs + tcode.register_count
+            var ai = 0
+            while ai < d:
+                val _m = b.emit_op(JS_BC_MOVE, cbase + ai, c + ai, 0, 0, 0)
+                ai = ai + 1
+            if is_n:
+                val _o = b.emit_op(JS_BC_OBJ, a, 0, 0, 0, 0)
+            val treach = _js_jir_compute_reachable(tcode)
+            val tn = tcode.ops.len() / JS_BC_WIDTH
+            var last_tpc = -1
+            var tpc = 0
+            while tpc < tn:
+                if treach[tpc]:
+                    last_tpc = tpc
+                tpc = tpc + 1
+            var t_start: [i64] = []
+            tpc = 0
+            while tpc < tn:
+                t_start.push(-1)
+                tpc = tpc + 1
+            var tp_insts: [i64] = []
+            var tp_offs: [i64] = []
+            var tp_tgts: [i64] = []
+            var ret_jmps: [i64] = []
+            tpc = 0
+            while tpc < tn:
+                t_start[tpc] = b.pc()
+                if not treach[tpc]:
+                    tpc = tpc + 1
+                    continue
+                val tat = tpc * JS_BC_WIDTH
+                val top = tcode.ops[tat]
+                val ta = tcode.ops[tat + 1]
+                val tb = tcode.ops[tat + 2]
+                val tc = tcode.ops[tat + 3]
+                val td = tcode.ops[tat + 4]
+                val te = tcode.ops[tat + 5]
+                if top == JS_BC_THIS:
+                    val _t = b.emit_op(JS_BC_MOVE, cbase + ta, a, 0, 0, 0)
+                elif top == JS_BC_RET:
+                    if not is_n:
+                        val _r = b.emit_op(JS_BC_MOVE, a, cbase + ta, 0, 0, 0)
+                    if tpc < last_tpc:
+                        val rjp = b.emit_op(JS_BC_JMP, -1, 0, 0, 0, 0)
+                        ret_jmps.push(rjp)
+                elif top == JS_BC_LOADK:
+                    val nk = b.add_const_from(tcode, tb)
+                    val _k = b.emit_op(JS_BC_LOADK, cbase + ta, nk, 0, 0, 0)
+                elif top == JS_BC_MOVE:
+                    val _mv = b.emit_op(JS_BC_MOVE, cbase + ta, cbase + tb, 0, 0, 0)
+                elif top == JS_BC_BIN:
+                    val nn = if te >= 0 and te < tcode.names.len(): b.add_name(tcode.names[te]) else: 0
+                    val _bn = b.emit_op(JS_BC_BIN, cbase + ta, cbase + tb, cbase + tc, td, nn)
+                elif top == JS_BC_ADD_K or top == JS_BC_SUB_K:
+                    val nk = b.add_const_from(tcode, tc)
+                    val _ak = b.emit_op(top, cbase + ta, cbase + tb, nk, td, te)
+                elif top == JS_BC_STEP_LOCAL:
+                    val out_r = if ta >= 0: cbase + ta else: -1
+                    val _sl = b.emit_op(JS_BC_STEP_LOCAL, out_r, cbase + tb, tc, td, te)
+                elif top == JS_BC_UN:
+                    val nn = if te >= 0 and te < tcode.names.len(): b.add_name(tcode.names[te]) else: 0
+                    val _un = b.emit_op(JS_BC_UN, cbase + ta, cbase + tb, tc, td, nn)
+                elif top == JS_BC_GETM or top == JS_BC_SETM:
+                    val nn = b.add_name(tcode.names[te])
+                    val _gm = b.emit_op(top, cbase + ta, cbase + tb, 0, 0, nn)
+                elif top == JS_BC_JMP:
+                    val ip = b.emit_op(JS_BC_JMP, -1, 0, 0, 0, 0)
+                    tp_insts.push(ip)
+                    tp_offs.push(1)
+                    tp_tgts.push(ta)
+                elif top == JS_BC_JMPF or top == JS_BC_JMPT:
+                    val ip = b.emit_op(top, cbase + ta, -1, 0, 0, 0)
+                    tp_insts.push(ip)
+                    tp_offs.push(2)
+                    tp_tgts.push(tb)
+                elif top == JS_BC_LT_JMPF:
+                    val ip = b.emit_op(JS_BC_LT_JMPF, cbase + ta, cbase + tb, -1, td, te)
+                    tp_insts.push(ip)
+                    tp_offs.push(3)
+                    tp_tgts.push(tc)
+                elif top == JS_BC_LT_K_JMPF:
+                    val nk = b.add_const_from(tcode, tb)
+                    val ip = b.emit_op(JS_BC_LT_K_JMPF, cbase + ta, nk, -1, td, te)
+                    tp_insts.push(ip)
+                    tp_offs.push(3)
+                    tp_tgts.push(tc)
+                tpc = tpc + 1
+            val after_pc = b.pc()
+            var pi = 0
+            while pi < tp_insts.len():
+                b.patch_jump(tp_insts[pi], tp_offs[pi], t_start[tp_tgts[pi]])
+                pi = pi + 1
+            for rjp in ret_jmps:
+                b.patch_jump(rjp, 1, after_pc)
+        elif op == JS_BC_JMP:
+            val ip = b.emit_op(JS_BC_JMP, -1, 0, 0, 0, 0)
+            patch_inst_pcs.push(ip)
+            patch_word_offs.push(1)
+            patch_old_tgts.push(a)
+        elif op == JS_BC_JMPF or op == JS_BC_JMPT:
+            val ip = b.emit_op(op, a, -1, c, d, e)
+            patch_inst_pcs.push(ip)
+            patch_word_offs.push(2)
+            patch_old_tgts.push(bv)
+        elif op == JS_BC_LT_JMPF or op == JS_BC_LT_K_JMPF:
+            val ip = b.emit_op(op, a, bv, -1, d, e)
+            patch_inst_pcs.push(ip)
+            patch_word_offs.push(3)
+            patch_old_tgts.push(c)
+        else:
+            val _em = b.emit_op(op, a, bv, c, d, e)
+        pc = pc + 1
+
+    var pi = 0
+    while pi < patch_inst_pcs.len():
+        val tgt = patch_old_tgts[pi]
+        val mapped_tgt = if tgt >= 0 and tgt < n: orig_start_pc[tgt] else: b.pc()
+        b.patch_jump(patch_inst_pcs[pi], patch_word_offs[pi], mapped_tgt)
+        pi = pi + 1
+    val new_osr = if orig_osr_pc >= 0 and orig_osr_pc < n: orig_start_pc[orig_osr_pc] else: -1
+    (true, b.build(code, false), new_osr, dep_names, dep_fids)
+
+fn _js_jir_scal_add_prop(site_props: [[text]], sid: i64, prop: text) -> i64:
+    var i = 0
+    while i < site_props[sid].len():
+        if site_props[sid][i] == prop:
+            return i
+        i = i + 1
+    if site_props[sid].len() >= 30:
+        return -1
+    site_props[sid].push(prop)
+    site_props[sid].len() - 1
+
+fn _js_jir_scalarize_phase(
+    code: JsCode,
+    runtime_has_accessors: bool,
+    orig_osr_pc: i64
+) -> (bool, JsCode, i64, bool):
+    val n = code.ops.len() / JS_BC_WIDTH
+    val rc = code.register_count
+    if n <= 0 or rc <= 0:
+        return (false, code, orig_osr_pc, false)
+    val reach = _js_jir_compute_reachable(code)
+    var has_aggr = false
+    var pc = 0
+    while pc < n:
+        if reach[pc]:
+            val op = code.ops[pc * JS_BC_WIDTH]
+            if (op == JS_BC_OBJ or op == JS_BC_OBJ_PROP or op == JS_BC_ARRAY
+                    or op == JS_BC_GETI or op == JS_BC_GETM or op == JS_BC_SETM):
+                has_aggr = true
+            elif op == JS_BC_LOADK:
+                val kt = code.const_tags[code.ops[pc * JS_BC_WIDTH + 2]]
+                if kt != JS_BC_TAG_INT and kt != JS_BC_TAG_NUM and kt != JS_BC_TAG_BOOL:
+                    has_aggr = true
+        pc = pc + 1
+    if not has_aggr:
+        return (true, code, orig_osr_pc, false)
+    if runtime_has_accessors:
+        return (false, code, orig_osr_pc, false)
+
+    # Enumerate allocation sites (OBJ), array sites (ARRAY), and element-load sites (GETI)
+    var obj_pc_to_sid: [i64] = []
+    var arr_pc_to_aid: [i64] = []
+    var geti_pc_to_gid: [i64] = []
+    var site_props: [[text]] = []
+    var site_mutated_setm: [bool] = []
+    var arr_sites: [[i64]] = []
+    var arr_init_masks: [[i64]] = []
+    var geti_arr: [i64] = []
+    var geti_snap_reg: [i64] = []
+    pc = 0
+    while pc < n:
+        obj_pc_to_sid.push(-1)
+        arr_pc_to_aid.push(-1)
+        geti_pc_to_gid.push(-1)
+        if reach[pc]:
+            val op = code.ops[pc * JS_BC_WIDTH]
+            if op == JS_BC_OBJ:
+                if site_props.len() >= 48:
+                    return (false, code, orig_osr_pc, false)
+                obj_pc_to_sid[pc] = site_props.len()
+                site_props.push([])
+                site_mutated_setm.push(false)
+            elif op == JS_BC_ARRAY:
+                if arr_sites.len() >= 24:
+                    return (false, code, orig_osr_pc, false)
+                arr_pc_to_aid[pc] = arr_sites.len()
+                arr_sites.push([])
+                arr_init_masks.push([])
+            elif op == JS_BC_GETI:
+                if geti_arr.len() >= 32:
+                    return (false, code, orig_osr_pc, false)
+                geti_pc_to_gid[pc] = geti_arr.len()
+                geti_arr.push(-1)
+                geti_snap_reg.push(-1)
+        pc = pc + 1
+
+    val num_sites = site_props.len()
+    # Forward dataflow over CFG for abstract register kinds, definite init masks, and const ints/nums
+    var in_kind: [i64] = []
+    var in_const: [i64] = []
+    var in_init: [i64] = []
+    var ti = 0
+    while ti < n * rc:
+        in_kind.push(_JS_SCAL_UNREACH)
+        in_const.push(-2)
+        ti = ti + 1
+    ti = 0
+    while ti < n * num_sites:
+        in_init.push(-1) # -1 = unreached top for bitwise-AND join
+        ti = ti + 1
+    var r = 0
+    while r < rc:
+        in_kind[r] = if r < code.param_count: _JS_SCAL_SCALAR else: _JS_SCAL_ENTRY_UNDEF
+        in_const[r] = -1
+        r = r + 1
+    var s = 0
+    while s < num_sites:
+        in_init[s] = 0
+        s = s + 1
+
+    var changed = true
+    var iter = 0
+    while changed and iter < n + rc + 20:
+        changed = false
+        iter = iter + 1
+        pc = 0
+        while pc < n:
+            if not reach[pc]:
+                pc = pc + 1
+                continue
+            val off = pc * rc
+            if in_kind[off] == _JS_SCAL_UNREACH:
+                pc = pc + 1
+                continue
+            var cur_k: [i64] = []
+            var cur_c: [i64] = []
+            r = 0
+            while r < rc:
+                cur_k.push(in_kind[off + r])
+                cur_c.push(in_const[off + r])
+                r = r + 1
+            var cur_i: [i64] = []
+            val ioff = pc * num_sites
+            s = 0
+            while s < num_sites:
+                val iv = in_init[ioff + s]
+                cur_i.push(if iv == -1: 0 else: iv)
+                s = s + 1
+
+            val at = pc * JS_BC_WIDTH
+            val op = code.ops[at]
+            val a = code.ops[at + 1]
+            val bv = code.ops[at + 2]
+            val c = code.ops[at + 3]
+            val d = code.ops[at + 4]
+            val e = code.ops[at + 5]
+            if op == JS_BC_LOADK:
+                val kt = code.const_tags[bv]
+                if kt == JS_BC_TAG_INT or kt == JS_BC_TAG_NUM or kt == JS_BC_TAG_BOOL:
+                    cur_k[a] = _JS_SCAL_SCALAR
+                    cur_c[a] = bv
+                else:
+                    cur_k[a] = _JS_SCAL_ENTRY_UNDEF
+                    cur_c[a] = -1
+            elif op == JS_BC_MOVE:
+                cur_k[a] = cur_k[bv]
+                cur_c[a] = cur_c[bv]
+            elif op == JS_BC_BIN:
+                if cur_k[bv] != _JS_SCAL_SCALAR or cur_k[c] != _JS_SCAL_SCALAR:
+                    return (false, code, orig_osr_pc, false)
+                cur_k[a] = _JS_SCAL_SCALAR
+                cur_c[a] = -1
+            elif op == JS_BC_ADD_K or op == JS_BC_SUB_K or op == JS_BC_UN:
+                if cur_k[bv] != _JS_SCAL_SCALAR:
+                    return (false, code, orig_osr_pc, false)
+                cur_k[a] = _JS_SCAL_SCALAR
+                cur_c[a] = -1
+            elif op == JS_BC_STEP_LOCAL:
+                if cur_k[bv] != _JS_SCAL_SCALAR:
+                    return (false, code, orig_osr_pc, false)
+                cur_k[bv] = _JS_SCAL_SCALAR
+                cur_c[bv] = -1
+                if a >= 0:
+                    cur_k[a] = _JS_SCAL_SCALAR
+                    cur_c[a] = -1
+            elif op == JS_BC_CALL:
+                if bv >= 0:
+                    return (false, code, orig_osr_pc, false)
+                var ai = 0
+                while ai < d:
+                    if cur_k[c + ai] != _JS_SCAL_SCALAR:
+                        return (false, code, orig_osr_pc, false)
+                    ai = ai + 1
+                cur_k[a] = _JS_SCAL_SCALAR
+                cur_c[a] = -1
+            elif op == JS_BC_OBJ:
+                val sid = obj_pc_to_sid[pc]
+                cur_k[a] = _JS_SCAL_SITE_BASE + sid
+                cur_c[a] = -1
+                cur_i[sid] = 0
+            elif op == JS_BC_OBJ_PROP or op == JS_BC_SETM:
+                if op == JS_BC_OBJ_PROP and d != 0:
+                    return (false, code, orig_osr_pc, false)
+                val obj_k = cur_k[bv]
+                if obj_k < _JS_SCAL_SITE_BASE or obj_k >= _JS_SCAL_ARR_BASE:
+                    return (false, code, orig_osr_pc, false)
+                if cur_k[a] != _JS_SCAL_SCALAR:
+                    return (false, code, orig_osr_pc, false)
+                val sid = obj_k - _JS_SCAL_SITE_BASE
+                if op == JS_BC_SETM:
+                    site_mutated_setm[sid] = true
+                if e < 0 or e >= code.names.len():
+                    return (false, code, orig_osr_pc, false)
+                val pidx = _js_jir_scal_add_prop(site_props, sid, code.names[e])
+                if pidx < 0:
+                    return (false, code, orig_osr_pc, false)
+                cur_i[sid] = cur_i[sid] | (1 << pidx)
+            elif op == JS_BC_ARRAY:
+                if c <= 0 or c > 16:
+                    return (false, code, orig_osr_pc, false)
+                val aid = arr_pc_to_aid[pc]
+                var elems: [i64] = []
+                var einits: [i64] = []
+                var ai = 0
+                while ai < c:
+                    val ek = cur_k[bv + ai]
+                    if ek < _JS_SCAL_SITE_BASE or ek >= _JS_SCAL_ARR_BASE:
+                        return (false, code, orig_osr_pc, false)
+                    val esid = ek - _JS_SCAL_SITE_BASE
+                    elems.push(esid)
+                    einits.push(cur_i[esid])
+                    ai = ai + 1
+                arr_sites[aid] = elems
+                arr_init_masks[aid] = einits
+                cur_k[a] = _JS_SCAL_ARR_BASE + aid
+                cur_c[a] = -1
+            elif op == JS_BC_GETI:
+                val ak = cur_k[bv]
+                if ak < _JS_SCAL_ARR_BASE or ak >= _JS_SCAL_ELEM_BASE:
+                    return (false, code, orig_osr_pc, false)
+                if cur_k[c] != _JS_SCAL_SCALAR:
+                    return (false, code, orig_osr_pc, false)
+                val aid = ak - _JS_SCAL_ARR_BASE
+                val gid = geti_pc_to_gid[pc]
+                geti_arr[gid] = aid
+                cur_k[a] = _JS_SCAL_ELEM_BASE + gid
+                cur_c[a] = -1
+            elif op == JS_BC_GETM:
+                val okind = cur_k[bv]
+                if e < 0 or e >= code.names.len():
+                    return (false, code, orig_osr_pc, false)
+                val prop = code.names[e]
+                if okind >= _JS_SCAL_SITE_BASE and okind < _JS_SCAL_ARR_BASE:
+                    val sid = okind - _JS_SCAL_SITE_BASE
+                    val pidx = _js_jir_scal_add_prop(site_props, sid, prop)
+                    if pidx < 0:
+                        return (false, code, orig_osr_pc, false)
+                    if (cur_i[sid] & (1 << pidx)) == 0:
+                        return (false, code, orig_osr_pc, false)
+                elif okind >= _JS_SCAL_ELEM_BASE:
+                    val gid = okind - _JS_SCAL_ELEM_BASE
+                    val aid = geti_arr[gid]
+                    val esites = arr_sites[aid]
+                    val einits = arr_init_masks[aid]
+                    var ei = 0
+                    while ei < esites.len():
+                        val esid = esites[ei]
+                        if site_mutated_setm[esid]:
+                            return (false, code, orig_osr_pc, false)
+                        val pidx = _js_jir_scal_add_prop(site_props, esid, prop)
+                        if pidx < 0 or (einits[ei] & (1 << pidx)) == 0:
+                            return (false, code, orig_osr_pc, false)
+                        ei = ei + 1
+                elif okind >= _JS_SCAL_ARR_BASE and okind < _JS_SCAL_ELEM_BASE and prop == "length":
+                    pass_dn
+                else:
+                    return (false, code, orig_osr_pc, false)
+                cur_k[a] = _JS_SCAL_SCALAR
+                cur_c[a] = -1
+            elif op == JS_BC_JMPF or op == JS_BC_JMPT or op == JS_BC_LT_K_JMPF or op == JS_BC_RET:
+                if cur_k[a] != _JS_SCAL_SCALAR:
+                    return (false, code, orig_osr_pc, false)
+            elif op == JS_BC_LT_JMPF:
+                if cur_k[a] != _JS_SCAL_SCALAR or cur_k[bv] != _JS_SCAL_SCALAR:
+                    return (false, code, orig_osr_pc, false)
+            elif op != JS_BC_JMP and op != JS_BC_JIR_TRAP:
+                return (false, code, orig_osr_pc, false)
+
+            var s0 = -1
+            var s1 = -1
+            if op == JS_BC_JMP: s0 = a
+            elif op == JS_BC_JMPF or op == JS_BC_JMPT:
+                s0 = pc + 1
+                s1 = bv
+            elif op == JS_BC_LT_JMPF or op == JS_BC_LT_K_JMPF:
+                s0 = pc + 1
+                s1 = c
+            elif op != JS_BC_RET and op != JS_BC_JIR_TRAP:
+                s0 = pc + 1
+            if s0 >= 0 and s0 < n:
+                val soff0 = s0 * rc
+                r = 0
+                while r < rc:
+                    val pk = in_kind[soff0 + r]
+                    val nk = cur_k[r]
+                    val jk = if pk == _JS_SCAL_UNREACH: nk elif pk == nk: pk else: _JS_SCAL_CONFLICT
+                    if pk != jk:
+                        in_kind[soff0 + r] = jk
+                        changed = true
+                    val pc_v = in_const[soff0 + r]
+                    val nc_v = cur_c[r]
+                    val jc_v = if pc_v == -2: nc_v elif pc_v == nc_v: pc_v else: -1
+                    if pc_v != jc_v:
+                        in_const[soff0 + r] = jc_v
+                        changed = true
+                    r = r + 1
+                val sioff0 = s0 * num_sites
+                s = 0
+                while s < num_sites:
+                    val pi_v = in_init[sioff0 + s]
+                    val ni_v = cur_i[s]
+                    val ji_v = if pi_v == -1: ni_v else: (pi_v & ni_v)
+                    if pi_v != ji_v:
+                        in_init[sioff0 + s] = ji_v
+                        changed = true
+                    s = s + 1
+            if s1 >= 0 and s1 < n:
+                val soff1 = s1 * rc
+                r = 0
+                while r < rc:
+                    val pk = in_kind[soff1 + r]
+                    val nk = cur_k[r]
+                    val jk = if pk == _JS_SCAL_UNREACH: nk elif pk == nk: pk else: _JS_SCAL_CONFLICT
+                    if pk != jk:
+                        in_kind[soff1 + r] = jk
+                        changed = true
+                    val pc_v = in_const[soff1 + r]
+                    val nc_v = cur_c[r]
+                    val jc_v = if pc_v == -2: nc_v elif pc_v == nc_v: pc_v else: -1
+                    if pc_v != jc_v:
+                        in_const[soff1 + r] = jc_v
+                        changed = true
+                    r = r + 1
+                val sioff1 = s1 * num_sites
+                s = 0
+                while s < num_sites:
+                    val pi_v = in_init[sioff1 + s]
+                    val ni_v = cur_i[s]
+                    val ji_v = if pi_v == -1: ni_v else: (pi_v & ni_v)
+                    if pi_v != ji_v:
+                        in_init[sioff1 + s] = ji_v
+                        changed = true
+                    s = s + 1
+            pc = pc + 1
+
+    # Check sites used inside arrays have no SETM and check which fields are constant vs dynamically read
+    for elems in arr_sites:
+        for esid in elems:
+            if site_mutated_setm[esid]:
+                return (false, code, orig_osr_pc, false)
+
+    # Track per-(site, prop) constant writes & whether dynamically written/read
+    var field_reg_map: [[i64]] = []
+    var field_const_k: [[i64]] = [] # -2=unseen, -1=varying/non-const, >=0=const_idx
+    var field_dyn_read: [[bool]] = []
+    s = 0
+    while s < num_sites:
+        var regs_s: [i64] = []
+        var const_s: [i64] = []
+        var dread_s: [bool] = []
+        var p = 0
+        while p < site_props[s].len():
+            regs_s.push(-1)
+            const_s.push(-2)
+            dread_s.push(false)
+            p = p + 1
+        field_reg_map.push(regs_s)
+        field_const_k.push(const_s)
+        field_dyn_read.push(dread_s)
+        s = s + 1
+
+    pc = 0
+    while pc < n:
+        if reach[pc]:
+            val off = pc * rc
+            val at = pc * JS_BC_WIDTH
+            val op = code.ops[at]
+            val a = code.ops[at + 1]
+            val bv = code.ops[at + 2]
+            val e = code.ops[at + 5]
+            if op == JS_BC_OBJ_PROP or op == JS_BC_SETM:
+                val sid = in_kind[off + bv] - _JS_SCAL_SITE_BASE
+                val pidx = _js_jir_scal_add_prop(site_props, sid, code.names[e])
+                val vc = in_const[off + a]
+                val prev_c = field_const_k[sid][pidx]
+                if op == JS_BC_SETM or vc < 0:
+                    field_const_k[sid][pidx] = -1
+                elif prev_c == -2:
+                    field_const_k[sid][pidx] = vc
+                elif prev_c != vc:
+                    field_const_k[sid][pidx] = -1
+        pc = pc + 1
+
+    # Any dynamically-read (non-const-array-elem or varying field) needs a scalar field register
+    var b = _JsBcCodeBuilder.from_code(code)
+    var gid = 0
+    while gid < geti_arr.len():
+        if geti_arr[gid] >= 0:
+            geti_snap_reg[gid] = b.total_regs
+            b.total_regs = b.total_regs + 1
+        gid = gid + 1
+
+    pc = 0
+    while pc < n:
+        if reach[pc]:
+            val off = pc * rc
+            val at = pc * JS_BC_WIDTH
+            val op = code.ops[at]
+            if op == JS_BC_GETM:
+                val bv = code.ops[at + 2]
+                val e = code.ops[at + 5]
+                val prop = code.names[e]
+                val okind = in_kind[off + bv]
+                if okind >= _JS_SCAL_SITE_BASE and okind < _JS_SCAL_ARR_BASE:
+                    val sid = okind - _JS_SCAL_SITE_BASE
+                    val pidx = _js_jir_scal_add_prop(site_props, sid, prop)
+                    if field_const_k[sid][pidx] < 0 or site_mutated_setm[sid]:
+                        field_dyn_read[sid][pidx] = true
+                        if field_reg_map[sid][pidx] < 0:
+                            field_reg_map[sid][pidx] = b.total_regs
+                            b.total_regs = b.total_regs + 1
+                elif okind >= _JS_SCAL_ELEM_BASE:
+                    val egid = okind - _JS_SCAL_ELEM_BASE
+                    val aid = geti_arr[egid]
+                    for esid in arr_sites[aid]:
+                        val pidx = _js_jir_scal_add_prop(site_props, esid, prop)
+                        if field_const_k[esid][pidx] < 0:
+                            field_dyn_read[esid][pidx] = true
+                            if field_reg_map[esid][pidx] < 0:
+                                field_reg_map[esid][pidx] = b.total_regs
+                                b.total_regs = b.total_regs + 1
+        pc = pc + 1
+
+    var orig_start_pc: [i64] = []
+    pc = 0
+    while pc < n:
+        orig_start_pc.push(-1)
+        pc = pc + 1
+    var patch_inst_pcs: [i64] = []
+    var patch_word_offs: [i64] = []
+    var patch_old_tgts: [i64] = []
+
+    pc = 0
+    while pc < n:
+        orig_start_pc[pc] = b.pc()
+        if not reach[pc]:
+            pc = pc + 1
+            continue
+        val off = pc * rc
+        val at = pc * JS_BC_WIDTH
+        val op = code.ops[at]
+        val a = code.ops[at + 1]
+        val bv = code.ops[at + 2]
+        val c = code.ops[at + 3]
+        val d = code.ops[at + 4]
+        val e = code.ops[at + 5]
+        if op == JS_BC_OBJ or op == JS_BC_ARRAY:
+            pc = pc + 1
+            continue
+        elif op == JS_BC_LOADK:
+            val kt = code.const_tags[bv]
+            if kt == JS_BC_TAG_INT or kt == JS_BC_TAG_NUM or kt == JS_BC_TAG_BOOL:
+                val _k = b.emit_op(JS_BC_LOADK, a, bv, c, d, e)
+            pc = pc + 1
+            continue
+        elif op == JS_BC_MOVE:
+            if in_kind[off + bv] == _JS_SCAL_SCALAR:
+                val _m = b.emit_op(JS_BC_MOVE, a, bv, 0, 0, 0)
+            pc = pc + 1
+            continue
+        elif op == JS_BC_OBJ_PROP or op == JS_BC_SETM:
+            val sid = in_kind[off + bv] - _JS_SCAL_SITE_BASE
+            val pidx = _js_jir_scal_add_prop(site_props, sid, code.names[e])
+            if field_dyn_read[sid][pidx]:
+                val _w = b.emit_op(JS_BC_MOVE, field_reg_map[sid][pidx], a, 0, 0, 0)
+            pc = pc + 1
+            continue
+        elif op == JS_BC_GETI:
+            val gid2 = geti_pc_to_gid[pc]
+            val _s = b.emit_op(JS_BC_MOVE, geti_snap_reg[gid2], c, 0, 0, 0)
+            pc = pc + 1
+            continue
+        elif op == JS_BC_GETM:
+            val prop = code.names[e]
+            val okind = in_kind[off + bv]
+            if okind >= _JS_SCAL_SITE_BASE and okind < _JS_SCAL_ARR_BASE:
+                val sid = okind - _JS_SCAL_SITE_BASE
+                val pidx = _js_jir_scal_add_prop(site_props, sid, prop)
+                if field_const_k[sid][pidx] >= 0 and not site_mutated_setm[sid]:
+                    val _ck = b.emit_op(JS_BC_LOADK, a, field_const_k[sid][pidx], 0, 0, 0)
+                else:
+                    val _fr = b.emit_op(JS_BC_MOVE, a, field_reg_map[sid][pidx], 0, 0, 0)
+            elif okind >= _JS_SCAL_ARR_BASE and okind < _JS_SCAL_ELEM_BASE:
+                val aid = okind - _JS_SCAL_ARR_BASE
+                val lk = b.add_const_int(arr_sites[aid].len())
+                val _ln = b.emit_op(JS_BC_LOADK, a, lk, 0, 0, 0)
+            else:
+                val egid = okind - _JS_SCAL_ELEM_BASE
+                val aid = geti_arr[egid]
+                val snap_r = geti_snap_reg[egid]
+                val esites = arr_sites[aid]
+                var end_jmps: [i64] = []
+                var ei = 0
+                while ei < esites.len():
+                    val ck = b.add_const_int(ei)
+                    val br_pc = b.emit_op(JS_BC_LT_K_JMPF, snap_r, ck, -1, JS_BC_CMP_EQ3, 0)
+                    val esid = esites[ei]
+                    val pidx = _js_jir_scal_add_prop(site_props, esid, prop)
+                    if field_const_k[esid][pidx] >= 0:
+                        val _c = b.emit_op(JS_BC_LOADK, a, field_const_k[esid][pidx], 0, 0, 0)
+                    else:
+                        val _m = b.emit_op(JS_BC_MOVE, a, field_reg_map[esid][pidx], 0, 0, 0)
+                    val ej = b.emit_op(JS_BC_JMP, -1, 0, 0, 0, 0)
+                    end_jmps.push(ej)
+                    b.patch_jump(br_pc, 3, b.pc())
+                    ei = ei + 1
+                val _tr = b.emit_op(JS_BC_JIR_TRAP, 0, 0, 0, 0, 0)
+                val end_pc = b.pc()
+                for ej in end_jmps:
+                    b.patch_jump(ej, 1, end_pc)
+            pc = pc + 1
+            continue
+        elif op == JS_BC_JMP:
+            val ip = b.emit_op(JS_BC_JMP, -1, 0, 0, 0, 0)
+            patch_inst_pcs.push(ip)
+            patch_word_offs.push(1)
+            patch_old_tgts.push(a)
+        elif op == JS_BC_JMPF or op == JS_BC_JMPT:
+            val ip = b.emit_op(op, a, -1, c, d, e)
+            patch_inst_pcs.push(ip)
+            patch_word_offs.push(2)
+            patch_old_tgts.push(bv)
+        elif op == JS_BC_LT_JMPF or op == JS_BC_LT_K_JMPF:
+            val ip = b.emit_op(op, a, bv, -1, d, e)
+            patch_inst_pcs.push(ip)
+            patch_word_offs.push(3)
+            patch_old_tgts.push(c)
+        else:
+            val _o = b.emit_op(op, a, bv, c, d, e)
+        pc = pc + 1
+
+    var pi = 0
+    while pi < patch_inst_pcs.len():
+        val tgt = patch_old_tgts[pi]
+        val mapped_tgt = if tgt >= 0 and tgt < n: orig_start_pc[tgt] else: b.pc()
+        b.patch_jump(patch_inst_pcs[pi], patch_word_offs[pi], mapped_tgt)
+        pi = pi + 1
+    val new_osr = if orig_osr_pc >= 0 and orig_osr_pc < n: orig_start_pc[orig_osr_pc] else: -1
+    (true, b.build(code, false), new_osr, true)
+
+fn _js_jir_scalarize_and_inline(
+    code: JsCode,
+    bc_cache: JsBytecodeCache,
+    global_bindings: Dict<text, JsValue>,
+    runtime_has_accessors: bool,
+    orig_osr_pc: i64
+) -> (bool, JsCode, i64, [text], [i64], bool):
+    val (inlined, code1, osr1, deps_n, deps_f) = _js_jir_inline_phase(code, bc_cache, global_bindings, orig_osr_pc)
+    val (ok_s, code2, osr2, did_scal) = _js_jir_scalarize_phase(code1, runtime_has_accessors, osr1)
+    if not ok_s:
+        return (false, code, orig_osr_pc, [], [], false)
+    (true, code2, osr2, deps_n, deps_f, inlined or did_scal)
+
 fn _js_jir_collect_closure(
     mut state: JsJirState,
     entry_fid: i64,
     bc_cache: JsBytecodeCache,
-    global_bindings: Dict<text, JsValue>
-) -> (bool, bool, [i64], [JsCode], [JsJirCodeAnalysis], [[i64]], [text], [i64]):
+    global_bindings: Dict<text, JsValue>,
+    orig_osr_pc: i64
+) -> (bool, bool, [i64], [JsCode], [JsJirCodeAnalysis], [[i64]], [text], [i64], i64, bool, i64):
     var group_fids: [i64] = [entry_fid]
     var group_codes: [JsCode] = []
     var group_analyses: [JsJirCodeAnalysis] = []
@@ -1374,20 +2738,51 @@ fn _js_jir_collect_closure(
     var dep_names: [text] = []
     var dep_fids: [i64] = []
     var any_f64 = false
+    var mapped_osr_pc = orig_osr_pc
+    var orig_entry_rc = 0
+    var used_scalarize = false
+    val has_acc = state.runtime_guard.len() >= 2 and state.runtime_guard[1] != 0
     var qi = 0
     while qi < group_fids.len():
         if group_fids.len() > JS_JIR_MAX_GROUP_FNS:
-            return (false, false, [], [], [], [], [], [])
+            return (false, false, [], [], [], [], [], [], -1, false, 0)
         val fid = group_fids[qi]
         if fid < 0 or fid >= bc_cache.states.len():
-            return (false, false, [], [], [], [], [], [])
+            return (false, false, [], [], [], [], [], [], -1, false, 0)
         val st = bc_cache.states[fid]
         if st < 2:
-            return (false, false, [], [], [], [], [], [])
-        val code = bc_cache.codes[st - 2]
-        val analysis = _js_jir_get_analysis(state, fid, code)
+            return (false, false, [], [], [], [], [], [], -1, false, 0)
+        var code = bc_cache.codes[st - 2]
+        if qi == 0:
+            orig_entry_rc = code.register_count
+        var analysis = _js_jir_get_analysis(state, fid, code)
         if not analysis.supported_ops:
-            return (false, false, [], [], [], [], [], [])
+            return (false, false, [], [], [], [], [], [], -1, false, 0)
+        if analysis.needs_scalarize:
+            val in_osr = if qi == 0: orig_osr_pc else: -1
+            val (ok_si, code_t, new_osr, s_names, s_fids, did_si) = _js_jir_scalarize_and_inline(
+                code, bc_cache, global_bindings, has_acc, in_osr
+            )
+            if not ok_si:
+                return (false, false, [], [], [], [], [], [], -1, false, 0)
+            code = code_t
+            if qi == 0:
+                mapped_osr_pc = new_osr
+            if did_si:
+                used_scalarize = true
+            var di = 0
+            while di < s_names.len():
+                var seen_d = false
+                for dn in dep_names:
+                    if dn == s_names[di]:
+                        seen_d = true
+                if not seen_d:
+                    dep_names.push(s_names[di])
+                    dep_fids.push(s_fids[di])
+                di = di + 1
+            analysis = _js_jir_build_code_analysis(fid, code, _js_jir_code_hash(code))
+            if not analysis.supported_ops or analysis.needs_scalarize:
+                return (false, false, [], [], [], [], [], [], -1, false, 0)
         if analysis.wants_f64:
             any_f64 = true
 
@@ -1414,10 +2809,10 @@ fn _js_jir_collect_closure(
                                 _: pass_dn
                     _: pass_dn
                 if resolved_fid < 0 or resolved_fid >= bc_cache.states.len() or bc_cache.states[resolved_fid] < 2:
-                    return (false, false, [], [], [], [], [], [])
+                    return (false, false, [], [], [], [], [], [], -1, false, 0)
                 val target_code = bc_cache.codes[bc_cache.states[resolved_fid] - 2]
                 if d_cnt != target_code.param_count:
-                    return (false, false, [], [], [], [], [], [])
+                    return (false, false, [], [], [], [], [], [], -1, false, 0)
                 # Record dep for dynamic guard
                 var dep_seen = false
                 for dn in dep_names:
@@ -1437,8 +2832,8 @@ fn _js_jir_collect_closure(
     if any_f64:
         for ga in group_analyses:
             if ga.wants_int_only:
-                return (false, false, [], [], [], [], [], [])
-    (true, any_f64, group_fids, group_codes, group_analyses, group_calls, dep_names, dep_fids)
+                return (false, false, [], [], [], [], [], [], -1, false, 0)
+    (true, any_f64, group_fids, group_codes, group_analyses, group_calls, dep_names, dep_fids, mapped_osr_pc, used_scalarize, orig_entry_rc)
 
 fn _js_jir_compile_group(
     mut state: JsJirState,
@@ -1448,8 +2843,8 @@ fn _js_jir_compile_group(
     osr_pc: i64,
     steps_budget: i64
 ) -> bool:
-    val (ok_col, is_f64, group_fids, group_codes, group_analyses, group_calls, dep_names, dep_fids) = _js_jir_collect_closure(
-        state, entry_fid, bc_cache, global_bindings
+    val (ok_col, is_f64, group_fids, group_codes, group_analyses, group_calls, dep_names, dep_fids, mapped_osr_pc, used_scalarize, orig_entry_rc) = _js_jir_collect_closure(
+        state, entry_fid, bc_cache, global_bindings, osr_pc
     )
     if not ok_col:
         state.coordinator.mark_rejected(_js_jir_slot_normal(entry_fid), "not-lowerable")
@@ -1490,12 +2885,17 @@ fn _js_jir_compile_group(
     var osr_live_regs: [i64] = []
     var osr_live_bool: [bool] = []
     var include_osr = false
-    if osr_pc >= 0:
-        val (ok_osr, l_regs, l_bool) = _js_jir_compute_live_at_pc(group_codes[0], osr_pc, reg_masks_final[0])
+    if osr_pc >= 0 and mapped_osr_pc >= 0:
+        val (ok_osr, l_regs, l_bool) = _js_jir_compute_live_at_pc(group_codes[0], mapped_osr_pc, reg_masks_final[0])
         if ok_osr:
-            osr_live_regs = l_regs
-            osr_live_bool = l_bool
-            include_osr = true
+            var all_orig_regs = true
+            for lr in l_regs:
+                if lr < 0 or lr >= orig_entry_rc:
+                    all_orig_regs = false
+            if all_orig_regs:
+                osr_live_regs = l_regs
+                osr_live_bool = l_bool
+                include_osr = true
 
     val num_ty = if is_f64: JIR_TYPE_F64 else: JIR_TYPE_I64
     var mod_idx_by_fn_id: Dict<i64, i64> = {}
@@ -1542,7 +2942,7 @@ fn _js_jir_compile_group(
             osr_p_tys.push(if lb: JIR_TYPE_BOOL else: num_ty)
         val osr_sig_idx = signatures.len()
         signatures.push(JirSignature(params: osr_p_tys, result: if r_bool0: JIR_TYPE_BOOL else: num_ty))
-        match _js_jir_emit_fn_body(group_codes[0], group_analyses[0], osr_sig_idx, is_f64, reg_masks_final[0], r_bool0, group_calls[0], mod_idx_by_fn_id, osr_pc, osr_live_regs, osr_live_bool):
+        match _js_jir_emit_fn_body(group_codes[0], group_analyses[0], osr_sig_idx, is_f64, reg_masks_final[0], r_bool0, group_calls[0], mod_idx_by_fn_id, mapped_osr_pc, osr_live_regs, osr_live_bool):
             Some(osr_jf):
                 val osr_mod_idx = jir_funcs.len()
                 jir_funcs.push(osr_jf)
@@ -1586,6 +2986,7 @@ fn _js_jir_compile_group(
         val fid = group_fids[gi]
         while state.fn_to_meta.len() <= fid:
             state.fn_to_meta.push(-1)
+        val req_epoch = if used_scalarize and state.runtime_guard.len() >= 1: state.runtime_guard[0] else: -1
         val new_meta = JsJirMeta(
             fn_id: fid,
             is_f64: is_f64,
@@ -1593,6 +2994,7 @@ fn _js_jir_compile_group(
             param_count: group_codes[gi].param_count,
             dep_names: dep_names,
             dep_fn_ids: dep_fids,
+            required_proto_epoch: req_epoch,
             osr_pc: if gi == 0 and include_osr: osr_pc else: -1,
             osr_live_regs: if gi == 0 and include_osr: osr_live_regs else: [],
             osr_live_is_bool: if gi == 0 and include_osr: osr_live_bool else: []
@@ -1619,9 +3021,40 @@ pub fn js_jir_try_call(
     # Returns (handled_or_error, value, kind, steps_used, error_detail)
     if not state.coordinator.hotspot.config.allow_jit:
         return (false, JsValue.Undefined, WebJirCallKind.Fallback, 0, "")
+    val slot_id = _js_jir_slot_normal(fn_id)
+    if state.coordinator.is_compiled(slot_id):
+        if fn_id >= 0 and fn_id < state.fn_to_meta.len():
+            val m_idx = state.fn_to_meta[fn_id]
+            if m_idx >= 0 and m_idx < state.metas.len():
+                val meta = state.metas[m_idx]
+                if meta.fn_id == fn_id:
+                    if (meta.dep_names.len() > 0 or meta.required_proto_epoch >= 0) and not _js_jir_deps_still_valid(meta, global_bindings, state.runtime_guard):
+                        state.coordinator.invalidate_fn(slot_id, "global-or-proto-invalidated")
+                        state.coordinator.invalidate_fn(_js_jir_slot_osr(fn_id), "global-or-proto-invalidated")
+                        return (false, JsValue.Undefined, WebJirCallKind.Fallback, 0, "")
+                    var raw_args: [i64] = _JS_JIR_EMPTY_RAW_ARGS
+                    if meta.param_count > 0:
+                        val (ok_args, built_args) = _js_jir_marshal_args(arg_vals, meta.param_count, meta.is_f64)
+                        if not ok_args:
+                            return (false, JsValue.Undefined, WebJirCallKind.Fallback, 0, "")
+                        raw_args = built_args
+                    val res = state.coordinator.call_fn(slot_id, raw_args, steps_remaining, 0)
+                    match res.kind:
+                        WebJirCallKind.Ok:
+                            val v = if meta.ret_is_bool:
+                                JsValue.Boolean(v: res.raw_value != 0)
+                            elif meta.is_f64:
+                                JsValue.Number(v: spl_bits_to_f64(res.raw_value))
+                            else:
+                                JsValue.Number(v: res.raw_value as f64)
+                            return (true, v, WebJirCallKind.Ok, res.steps_used, "")
+                        WebJirCallKind.Fallback:
+                            return (false, JsValue.Undefined, WebJirCallKind.Fallback, res.steps_used, res.detail)
+                        _:
+                            return (true, JsValue.Undefined, res.kind, res.steps_used, res.detail)
+
     if fn_id < 0 or fn_id >= bc_cache.states.len() or bc_cache.states[fn_id] < 2:
         return (false, JsValue.Undefined, WebJirCallKind.Fallback, 0, "")
-    val slot_id = _js_jir_slot_normal(fn_id)
     if state.coordinator.is_rejected(slot_id):
         return (false, JsValue.Undefined, WebJirCallKind.Fallback, 0, "")
 
@@ -1643,13 +3076,16 @@ pub fn js_jir_try_call(
 
     match _js_jir_find_meta(state, fn_id):
         Some(meta):
-            if not _js_jir_deps_still_valid(meta, global_bindings):
-                state.coordinator.invalidate_fn(slot_id, "global-callee-rebound")
-                state.coordinator.invalidate_fn(_js_jir_slot_osr(fn_id), "global-callee-rebound")
+            if (meta.dep_names.len() > 0 or meta.required_proto_epoch >= 0) and not _js_jir_deps_still_valid(meta, global_bindings, state.runtime_guard):
+                state.coordinator.invalidate_fn(slot_id, "global-or-proto-invalidated")
+                state.coordinator.invalidate_fn(_js_jir_slot_osr(fn_id), "global-or-proto-invalidated")
                 return (false, JsValue.Undefined, WebJirCallKind.Fallback, 0, "")
-            val (ok_args, raw_args) = _js_jir_marshal_args(arg_vals, meta.param_count, meta.is_f64)
-            if not ok_args:
-                return (false, JsValue.Undefined, WebJirCallKind.Fallback, 0, "")
+            var raw_args: [i64] = _JS_JIR_EMPTY_RAW_ARGS
+            if meta.param_count > 0:
+                val (ok_args, built_args) = _js_jir_marshal_args(arg_vals, meta.param_count, meta.is_f64)
+                if not ok_args:
+                    return (false, JsValue.Undefined, WebJirCallKind.Fallback, 0, "")
+                raw_args = built_args
             val res = state.coordinator.call_fn(slot_id, raw_args, steps_remaining, 0)
             match res.kind:
                 WebJirCallKind.Ok:
@@ -1704,9 +3140,9 @@ pub fn js_jir_try_osr(
         Some(meta):
             if meta.osr_pc != loop_pc or meta.osr_live_regs.len() == 0:
                 return (false, JsValue.Undefined, WebJirCallKind.Fallback, 0, "")
-            if not _js_jir_deps_still_valid(meta, global_bindings):
-                state.coordinator.invalidate_fn(slot_id, "global-callee-rebound")
-                state.coordinator.invalidate_fn(osr_slot_id, "global-callee-rebound")
+            if (meta.dep_names.len() > 0 or meta.required_proto_epoch >= 0) and not _js_jir_deps_still_valid(meta, global_bindings, state.runtime_guard):
+                state.coordinator.invalidate_fn(slot_id, "global-or-proto-invalidated")
+                state.coordinator.invalidate_fn(osr_slot_id, "global-or-proto-invalidated")
                 return (false, JsValue.Undefined, WebJirCallKind.Fallback, 0, "")
             var raw_args: [i64] = []
             var li = 0

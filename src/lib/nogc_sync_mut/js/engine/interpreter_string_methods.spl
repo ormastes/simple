@@ -7,6 +7,7 @@ use std.nogc_sync_mut.js.engine.bytecode_tier.{JsCode, js_compile_function, js_c
 use std.js.engine.interpreter_types.{is_truthy, JS_SCOPE_STEP_COST, JS_MAX_CALL_NESTING, JS_REENTRY_WEIGHT, JS_UNIT_DIRECT_BYTES, Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val, js_remainder, js_to_int32, js_to_uint32}
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.js.engine.runtime_ids.{NATIVE_PROTO_METHOD, NATIVE_STATIC_METHOD}
+use std.js.engine.runtime.{NATIVE_STRING_CONSTRUCTOR}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{js_coroutine_kind, JS_CO_NONE, js_body_is_strict}
 use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter}
@@ -899,6 +900,10 @@ impl JsInterpreter:
         false
 
     me _ensure_bc_ic_base(code_idx: i64, instr_count: i64) -> i64:
+        if code_idx >= 0 and code_idx < self.bc_ic_code_base.len():
+            val fast_existing = self.bc_ic_code_base[code_idx]
+            if fast_existing >= 0:
+                return fast_existing
         while self.bc_ic_code_base.len() <= code_idx:
             self.bc_ic_code_base.push(-1)
         val existing = self.bc_ic_code_base[code_idx]
@@ -1205,6 +1210,8 @@ impl JsInterpreter:
     me _bytecode_run_entry(entry_code_idx: i64, entry_fn_id: i64, arg_vals: [JsValue], entry_this: JsValue, entry_is_new: bool) -> JsBrowserResult<JsValue>:
         val global_scope = self.global_env
         if self.jir_state.coordinator.hotspot.config.allow_jit and entry_fn_id >= 0 and not entry_is_new and self.env_stack.frames.len() > 0:
+            self.jir_state.runtime_guard[0] = self.object_store.proto_epoch
+            self.jir_state.runtime_guard[1] = if self.has_accessors: 1 else: 0
             val gframe0 = self.env_stack.frames[global_scope]
             val (jir_done, jir_val, jir_kind, jir_used, _) = js_jir_try_call(
                 self.jir_state, entry_fn_id, self.bytecode, gframe0.bindings, arg_vals, self.execution_steps_remaining
@@ -1522,6 +1529,31 @@ impl JsInterpreter:
                         r_tags[a] = JS_BC_TAG_NUM
                         r_nums[a] = js_remainder(x, y)
                         continue
+                elif d == JS_BC_FAST_ADD and (t1 == JS_BC_TAG_VAL or t2 == JS_BC_TAG_VAL):
+                    if t1 == JS_BC_TAG_VAL and t2 == JS_BC_TAG_INT:
+                        match r_vals[b]:
+                            JsValue.String(sv):
+                                r_tags[a] = JS_BC_TAG_VAL
+                                r_vals[a] = JsValue.String(v: sv + "{r_ints[c]}")
+                                continue
+                            _: pass_dn
+                    elif t1 == JS_BC_TAG_INT and t2 == JS_BC_TAG_VAL:
+                        match r_vals[c]:
+                            JsValue.String(sv):
+                                r_tags[a] = JS_BC_TAG_VAL
+                                r_vals[a] = JsValue.String(v: "{r_ints[b]}" + sv)
+                                continue
+                            _: pass_dn
+                    elif t1 == JS_BC_TAG_VAL and t2 == JS_BC_TAG_VAL:
+                        match r_vals[b]:
+                            JsValue.String(s1):
+                                match r_vals[c]:
+                                    JsValue.String(s2):
+                                        r_tags[a] = JS_BC_TAG_VAL
+                                        r_vals[a] = JsValue.String(v: s1 + s2)
+                                        continue
+                                    _: pass_dn
+                            _: pass_dn
                 elif (d == JS_BC_FAST_EQ3 or d == JS_BC_FAST_NE3) and (t1 != JS_BC_TAG_VAL and t2 != JS_BC_TAG_VAL and t1 != JS_BC_TAG_NUM and t2 != JS_BC_TAG_NUM):
                     var eq = false
                     if t1 == t2:
@@ -1951,6 +1983,19 @@ impl JsInterpreter:
                             _: pass_dn
                 elif op == JS_BC_CALLM and b >= 0:
                     recv_val = _bc_box(r_tags, r_nums, r_ints, r_vals, base + b)
+                    var fast_arr_push_done = false
+                    match recv_val:
+                        JsValue.Array(arr_id):
+                            if d == 1 and names[e] == "push" and not self.has_accessors and self._bc_is_plain_fast_obj(arr_id):
+                                val pushed_v = _bc_box(r_tags, r_nums, r_ints, r_vals, base + c)
+                                val new_arr_len = self.object_store.push_plain_array_elem(arr_id, pushed_v)
+                                if new_arr_len >= 0:
+                                    r_tags[base + a] = JS_BC_TAG_INT
+                                    r_ints[base + a] = new_arr_len
+                                    fast_arr_push_done = true
+                        _: pass_dn
+                    if fast_arr_push_done:
+                        continue
                     match recv_val:
                         JsValue.Object(obj_id):
                             if self._bc_is_plain_fast_obj(obj_id):
@@ -2022,6 +2067,17 @@ impl JsInterpreter:
                                             callee_ready = true
                                     _: pass_dn
 
+                if op == JS_BC_CALL and callee_ready and not is_new_op and d == 1 and target_fid >= 0 and self._lookup_native_id(target_fid) == NATIVE_STRING_CONSTRUCTOR:
+                    val s_src = base + c
+                    if r_tags[s_src] == JS_BC_TAG_INT:
+                        r_tags[base + a] = JS_BC_TAG_VAL
+                        r_vals[base + a] = JsValue.String(v: r_ints[s_src].to_text())
+                        continue
+                    elif r_tags[s_src] != JS_BC_TAG_VAL:
+                        r_tags[base + a] = JS_BC_TAG_VAL
+                        r_vals[base + a] = JsValue.String(v: js_to_string(_bc_box(r_tags, r_nums, r_ints, r_vals, s_src)))
+                        continue
+
                 if target_fid >= 0 and (self.bound_function_ids.len() == 0 or not self._bc_is_bound_fn(target_fid)) and self._lookup_native_id(target_fid) == 0:
                     if not is_new_op or (not self.functions[target_fid].is_arrow and self._find_class_proto(target_fid) < 0 and self._class_parent_fn(target_fid) < 0 and self._builtin_error_ctor_proto(target_fid) < 0):
                         target_ci = self._bytecode_index(target_fid)
@@ -2033,6 +2089,8 @@ impl JsInterpreter:
                         while jai < d:
                             jir_cargs.push(_bc_box(r_tags, r_nums, r_ints, r_vals, base + c + jai))
                             jai = jai + 1
+                        self.jir_state.runtime_guard[0] = self.object_store.proto_epoch
+                        self.jir_state.runtime_guard[1] = if self.has_accessors: 1 else: 0
                         val gframe_c = self.env_stack.frames[global_scope]
                         val (cj_done, cj_val, cj_kind, cj_used, _) = js_jir_try_call(
                             self.jir_state, target_fid, self.bytecode, gframe_c.bindings, jir_cargs, steps
@@ -2415,10 +2473,16 @@ impl JsInterpreter:
                             JsValue.Array(aid):
                                 if self._bc_is_plain_fast_obj(aid) and self.object_store._slot_lists_complete() and aid >= 1 and aid < self.object_store.obj_slots_by_id.len():
                                     val kstr = "{idx}"
-                                    if idx < self.object_store.obj_slots_by_id[aid].len():
+                                    val slen = self.object_store.obj_slots_by_id[aid].len()
+                                    if idx < slen:
                                         val cand_slot = self.object_store.obj_slots_by_id[aid][idx]
                                         if self.object_store.prop_obj_ids[cand_slot] == aid and self.object_store.prop_keys[cand_slot] == kstr:
                                             _bc_unbox(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1], self.object_store.prop_values[cand_slot])
+                                            fast_gi = true
+                                    if not fast_gi and idx + 1 < slen:
+                                        val cand_slot2 = self.object_store.obj_slots_by_id[aid][idx + 1]
+                                        if self.object_store.prop_obj_ids[cand_slot2] == aid and self.object_store.prop_keys[cand_slot2] == kstr:
+                                            _bc_unbox(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1], self.object_store.prop_values[cand_slot2])
                                             fast_gi = true
                                     if not fast_gi:
                                         val fslot = self.object_store.find_prop_slot(aid, kstr)
@@ -2476,12 +2540,20 @@ impl JsInterpreter:
                             JsValue.Array(aid):
                                 if self._bc_is_plain_fast_obj(aid) and self.object_store._slot_lists_complete() and aid >= 1 and aid < self.object_store.obj_slots_by_id.len():
                                     val kstr = "{idx}"
-                                    if idx < self.object_store.obj_slots_by_id[aid].len():
+                                    val slen = self.object_store.obj_slots_by_id[aid].len()
+                                    if idx < slen:
                                         val cand_slot = self.object_store.obj_slots_by_id[aid][idx]
                                         if (self.object_store.prop_obj_ids[cand_slot] == aid
                                                 and self.object_store.prop_keys[cand_slot] == kstr
                                                 and (self.object_store.prop_enumerables[cand_slot] or self.object_store.prop_configurables[cand_slot])):
                                             self.object_store.update_slot(cand_slot, rhs_v)
+                                            fast_si = true
+                                    if not fast_si and idx + 1 < slen:
+                                        val cand_slot2 = self.object_store.obj_slots_by_id[aid][idx + 1]
+                                        if (self.object_store.prop_obj_ids[cand_slot2] == aid
+                                                and self.object_store.prop_keys[cand_slot2] == kstr
+                                                and (self.object_store.prop_enumerables[cand_slot2] or self.object_store.prop_configurables[cand_slot2])):
+                                            self.object_store.update_slot(cand_slot2, rhs_v)
                                             fast_si = true
                                     if not fast_si:
                                         val fslot = self.object_store.find_prop_slot(aid, kstr)
@@ -2718,12 +2790,22 @@ impl JsInterpreter:
                 val dst = base + ops[at + 1]
                 val first = base + ops[at + 2]
                 val cnt = ops[at + 3]
-                val arr_id = self.create_object()
-                var ai = 0
-                while ai < cnt:
-                    self.set_object_property(arr_id, "{ai}", _bc_box(r_tags, r_nums, r_ints, r_vals, first + ai))
-                    ai = ai + 1
-                self.set_object_property(arr_id, "length", JsValue.Number(v: cnt.to_f64()))
+                var arr_id = -1
+                if not self.has_accessors and not self.has_buffer_views and cnt <= 32:
+                    var arr_elems: [JsValue] = []
+                    var ai = 0
+                    while ai < cnt:
+                        arr_elems.push(_bc_box(r_tags, r_nums, r_ints, r_vals, first + ai))
+                        ai = ai + 1
+                    arr_id = self.object_store.init_plain_array(arr_elems)
+                if arr_id < 0:
+                    arr_id = self.create_object()
+                    self.object_store.invalidate_object_shape(arr_id)
+                    var ai = 0
+                    while ai < cnt:
+                        self.set_object_property(arr_id, "{ai}", _bc_box(r_tags, r_nums, r_ints, r_vals, first + ai))
+                        ai = ai + 1
+                    self.set_object_property(arr_id, "length", JsValue.Number(v: cnt.to_f64()))
                 r_tags[dst] = JS_BC_TAG_VAL
                 r_vals[dst] = JsValue.Array(id: arr_id)
 
@@ -2738,7 +2820,11 @@ impl JsInterpreter:
                 val kind = ops[at + 4]
                 if obj_id >= 0:
                     if kind == 0:
-                        self.set_object_property(obj_id, names[ops[at + 5]], val_v)
+                        val prop_k = names[ops[at + 5]]
+                        if not self.has_accessors and self._bc_is_plain_fast_obj(obj_id):
+                            if self.object_store.set_plain_shaped_property(obj_id, prop_k, val_v):
+                                continue
+                        self.set_object_property(obj_id, prop_k, val_v)
                     elif kind == 1:
                         val kv = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 3])
                         self.set_object_property(obj_id, _bc_computed_key(kv), val_v)
@@ -3014,6 +3100,8 @@ impl JsInterpreter:
                 return Err(js_script_error("InternalError: unknown bytecode instruction {op}"))
 
             if osr_tgt >= 0 and self.jir_state.coordinator.hotspot.config.allow_jit:
+                self.jir_state.runtime_guard[0] = self.object_store.proto_epoch
+                self.jir_state.runtime_guard[1] = if self.has_accessors: 1 else: 0
                 val gframe_osr = self.env_stack.frames[global_scope]
                 val (osr_done, osr_val, osr_kind, osr_used, _) = js_jir_try_osr(
                     self.jir_state, fn_id, osr_tgt, self.bytecode, gframe_osr.bindings,
