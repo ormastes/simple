@@ -194,3 +194,72 @@ Expected row effect: small (about 7% of no-summary fallback events in both
 lanes measured). The ranked next levers are the untyped-`fn` gate (needs a
 summary-side return contract, a design change), admitting extern-only
 no-arrow summaries, and a warm parent per worker (load_sources once).
+
+## Update 2026-12-04 (later): load_sources is already shared; MIR regressed
+
+**Extern-only no-arrow summaries are admitted** (PR #14214): a sig starting
+with `extern fn ` or `pub extern fn ` without `->` no longer refuses the
+summary (bodyless extern = Unit). 10 R9 `full-cli` summaries were blocked only
+by such rows. Non-extern untyped fns are still refused (owner call, unchanged).
+
+**The "re-load all sources per child" premise is stale.** `a0f12d15c9c`
+(`perf(driver): share the preclosed alias walk across unit children`,
+`driver_preclosed_alias_index_v1.spl`) already persists the alias walk; every
+child after the first logs `[preclosed-alias] index hit rows=4375`. Measured
+`phase=load_sources` per child (grep over row logs):
+
+| lane | alias index hits | children | mean | median |
+|---|---|---|---|---|
+| pinned-f43f68c218ef (11-27) | 0 | 63 | 114 s | 110 s |
+| pinned-7e773bd04faf (11-29) | 0 | 53 | 101 s | 100 s |
+| pinned-f3cf72db4299 (11-29) | 0 | 179 | 110 s | 101 s |
+| R9 (12-04, batch 64) | 7 of 8 | 8 | 12-14 s warm (64 s cold first) | |
+
+A warm parent or persisted source index would now save at most ~12 s x ~66
+children ~= 13 min, so it was not built (byte-identity risk for no gain).
+
+**Where an R9 child goes now** (batch 64, 1 worker, children 5-8):
+load 12-14 s, parse/TLDR fallback 90 s, HIR ~100 s, MIR + codegen ~520 s;
+child total ~720 s. The HIR cache works: after child 4, children lower only
+7-18 modules (`[hir-shard] done lowered=14 claimed=64`, `hits=531..575`).
+The dominant term is **per-module MIR lowering**: 196 `[mir-slow]` events
+(>= 2 s) over 232 modules in children 5-8, median 7.8 s, p10 6.5 s, sum
+1,644 s; codegen of an 8-module batch is only 3-6 s. Per child there is also
+~25 s of `mir_setup:enum_inventory` (twice the `load_sources` residual).
+
+**This looks like a MIR regression since November, not a design floor.**
+In the November lanes only ~10% of lowered modules crossed the 2 s
+`[mir-slow]` threshold (f43f68c218ef: 96 slow of ~976 modules, median 2.65 s;
+f3cf72db4299: median 2.70 s); in R9 84% do, median 7.8 s. On the modules that
+are slow in both, R9 is ~2x slower: 71 shared modules 596 s vs 309 s
+(f3cf72db4299), 44 shared 415 s vs 195 s (f43f68c218ef). The host load was
+5-7 on 20 cores, so not contention. Unknowns: R9 runs the row with
+`--backend=llvm --low-memory`; the November command line was not recovered
+from the logs, and the compiler under test differs (R9 pins 53a2456158e8).
+Next step: bisect `lower_module_transient_scoped` cost between the Nov pins
+and 53a2456158e8 on one module (e.g. `compiler.frontend.core.error`, 6.3 s in
+R9), seed-side, before any structural change.
+
+**Worker degradation.** The row runs 1 serial worker:
+`pool admits 0 worker(s) under the tree headroom (hir_workers=0
+mir_workers=2); raw free memory covers one worker + coordinator`
+(`native_build_main.spl:2450`, policy `file_worker_pool_refusal.spl:517`).
+Children peak ~9.5 GiB (`[mir] rss_mib=9537`, `[codegen] rss_mib=9577`);
+the row's tree watchdog cap is `--max-rss-kib=25158508` (24 GiB). Two
+workers would halve the row; not changed here (admission policy, OOM
+history).
+
+**Projection** (4,207 modules / 64 = ~66 children, 1 worker): 7 children in
+~75 min so far; at the ~640-720 s measured per child the row needs
+**~11.7-13.2 h**, and that is a lower bound (late `compiler.mir` units are
+heavier, 2026-11-24 doc). R9's row timeout is **72,000 s (20 h)**
+(`run-process-group-timeout.shs ... 72000`), so it should fit. With 2 workers:
+~6-7 h. Restoring November MIR speed (~2x) would take ~250-300 s off each
+child (~5 h off the row at 1 worker).
+
+**Unrelated finding:** `module_surface_from_tldr_spec.spl` case
+`treats cfg-attributed declarations exactly like the source surface` fails on
+the seed (sha256 1d9d1ae141b9cf55) before and after #14214: summary-built
+surfaces order `callable_names` by name (`[helper, scale]`), source-built ones
+by position (`[scale, helper]`). Semantic hashes and digests agree, so the
+order is not part of the identity, but the spec asserts it.
