@@ -511,6 +511,9 @@ fn try_exec_ufcs_method(
     let Some(func) = crate::interpreter::interpreter_call::caller_bound_function(method, functions) else {
         return Ok(None);
     };
+    if !crate::interpreter::interpreter_call::ufcs_receiver_accepted(&func, recv_val, classes, enums) {
+        return Ok(None);
+    }
     crate::interpreter::interpreter_call::gate_private_call(&func.name, &func)?;
     if let Some(rest) = func.params.get(1..) {
         crate::interpreter::interpreter_call::reject_bool_literal_args_for_slice(rest, args)
@@ -2871,5 +2874,51 @@ fn check() -> i64:
 main = check()
 "#;
         assert_eq!(run(src), 0);
+    }
+}
+
+#[cfg(test)]
+mod ufcs_receiver_type_gate_tests {
+    //! ufcs_to_hex_resolves_color_free_fn_2026-12-03: `x.m()` falls back to a
+    //! free `fn m(p0, ..)` by name; a primitive receiver must not bind to a
+    //! `p0` declared as a class it is not (it used to fail later with
+    //! "undefined field 'r'"), on both the direct and the chained path.
+    use crate::interpreter::evaluate_module;
+    use simple_parser::Parser;
+
+    const PRELUDE: &str = "class Color:\n    r: i64\n\nfn tint(c: Color) -> i64:\n    c.r\n\nfn to_hex(c: Color) -> text:\n    \"#color\"\n\n";
+
+    fn run(body: &str) -> Result<i32, String> {
+        let src = format!("{PRELUDE}{body}");
+        let module = Parser::new(&src).parse().expect("parse");
+        evaluate_module(&module.items).map_err(|e| format!("{e:?}"))
+    }
+
+    #[test]
+    fn int_receiver_does_not_bind_class_typed_free_fn() {
+        let err = run("fn probe() -> i64:\n    val n: i64 = 5\n    n.tint()\nmain = probe()\n")
+            .expect_err("an i64 receiver must not bind tint(c: Color)");
+        assert!(!err.contains("undefined field"), "bound the int as Color: {err}");
+    }
+
+    #[test]
+    fn chained_int_receiver_does_not_bind_class_typed_free_fn() {
+        let err = run("fn probe() -> i64:\n    val n: i64 = -5\n    n.abs().tint()\nmain = probe()\n")
+            .expect_err("a chained i64 receiver must not bind tint(c: Color)");
+        assert!(!err.contains("undefined field"), "bound the int as Color: {err}");
+    }
+
+    #[test]
+    fn class_receiver_still_binds_free_fn() {
+        let got = run("fn probe() -> i64:\n    val c = Color(r: 9)\n    c.tint()\nmain = probe()\n");
+        assert_eq!(got, Ok(9));
+    }
+
+    #[test]
+    fn int_to_hex_reaches_builtin_direct_and_chained() {
+        let got = run(
+            "fn probe() -> i64:\n    val n: i64 = 255\n    val a = n.to_hex()\n    val b = (0 - n).abs().to_hex()\n    val c = n.abs().to_bin()\n    val d = n.abs().to_oct()\n    if a == \"ff\" and b == \"ff\" and c == \"11111111\" and d == \"377\":\n        return 1\n    0\nmain = probe()\n",
+        );
+        assert_eq!(got, Ok(1));
     }
 }

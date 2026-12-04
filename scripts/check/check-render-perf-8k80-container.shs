@@ -1,6 +1,8 @@
 #!/bin/sh
 # Parent-authoritative receipt checker for the non-physical 8K80 campaign.
 set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-$ROOT/build/render_perf/8k80_container}"
@@ -13,9 +15,7 @@ sha256_stream() {
     fi
 }
 sha256_file() {
-    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
-    else shasum -a 256 "$1" | awk '{print $1}'
-    fi
+    host_sha256_file "$1" || :
 }
 replace_in_file() {
     expression=$1 file=$2 temporary="${2}.replace.$$"
@@ -472,7 +472,7 @@ run_artifacts() {
       echo p50_ns="$(d p50_ns)"; echo p95_ns="$(d p95_ns)"; echo max_rss_kib="$(cat "$run/draw.time")"; echo checksum="$(d checksum)"
       echo readback_source=cpu-framebuffer-outside-timing; echo readback_count="$(d readback_pixels)"; echo mismatches="$(d full_frame_mismatches)"; echo completion="$(d completion)"
       [ "$(d seed_fallback)" = false ] && echo fallback=none || echo fallback=used
-    } | sed "s/^source_hash=.*/source_hash=$source_hash/;s/^artifact_hash=.*/artifact_hash=$(sha256sum "$draw_bin" | awk '{print $1}')/;s/^run_id=.*/run_id=$(date -u +%Y%m%dT%H%M%SZ)-$$/" > "$run/draw.receipt"
+    } | sed "s/^source_hash=.*/source_hash=$source_hash/;s/^artifact_hash=.*/artifact_hash=$(host_sha256_file "$draw_bin" || :)/;s/^run_id=.*/run_id=$(date -u +%Y%m%dT%H%M%SZ)-$$/" > "$run/draw.receipt"
     actual_run_id=$(value "$run/draw.receipt" run_id)
     {
       fixture_common producer "$A5_SEMANTIC_WORKLOAD_HASH"
@@ -480,10 +480,10 @@ run_artifacts() {
       echo device_hash="$(printf '%s' "$(raw_value "$run/producer.out" producer_receipt_device_identity)" | sha256sum | awk '{print $1}')"
       echo container_image_hash="$container_hash"; echo container_gpu_admission=submit-readback-pass
       for k in status reason requested_backend selected_backend readback_source workload_identity semantic_owner draw_ir_owner surface_width surface_height damage_x damage_y damage_width damage_height seed_mode timing_scope timed_submit_api backend_handle device_identity revision_start revision_end checksum_start checksum_end checksum_oracle checksum_parity completion_known fallback_used warmup_count sample_count device_submit_count device_fence_count p50_ns p95_ns preparation_ns timed_readback_bytes; do echo "producer_receipt_$k=$(raw_value "$run/producer.out" "producer_receipt_$k")"; done
-    } | sed "s/^source_hash=.*/source_hash=$source_hash/;s/^artifact_hash=.*/artifact_hash=$(sha256sum "$producer_bin" | awk '{print $1}')/;s/^run_id=.*/run_id=$actual_run_id/" > "$run/producer.receipt"
+    } | sed "s/^source_hash=.*/source_hash=$source_hash/;s/^artifact_hash=.*/artifact_hash=$(host_sha256_file "$producer_bin" || :)/;s/^run_id=.*/run_id=$actual_run_id/" > "$run/producer.receipt"
     mkdir "$run/publish"
     cp "$provenance" "$run/publish/compiler-provenance.env"
-    printf '%s\n' "compiler_path=$compiler" "compiler_hash=$(sha256sum "$compiler" | awk '{print $1}')" "source_hash=$source_hash" > "$run/publish/compiler-identity.env"
+    printf '%s\n' "compiler_path=$compiler" "compiler_hash=$(host_sha256_file "$compiler" || :)" "source_hash=$source_hash" > "$run/publish/compiler-identity.env"
     cp "$run"/draw.build.out "$run"/draw.build.err "$run"/draw.build.time "$run"/draw.build.meta "$run"/producer.build.out "$run"/producer.build.err "$run"/producer.build.time "$run"/producer.build.meta "$run"/window-producer.build.out "$run"/window-producer.build.err "$run"/window-producer.build.time "$run"/window-producer.build.meta "$run"/draw.out "$run"/draw.err "$run"/draw.time "$run"/producer.out "$run"/producer.err "$run"/producer.time "$run"/container-image.env "$run/publish/"
     cp "$window_producer_bin" "$run/publish/strict_semantic_vulkan_window_producer"
     (cd "$run/publish" && sha256sum strict_semantic_vulkan_window_producer > strict_semantic_vulkan_window_producer.sha256)

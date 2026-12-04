@@ -7829,3 +7829,24 @@ px over tol 8 vs Chrome 159 CPU raster (seed f43f68c218e, same Chrome fixtures):
 - **Catalog (seed runs, px over tol 8, before -> after):** 1x overview 0, html 0, css-layout 0, css-paint 0, forms-media 1, animation 0, evidence 0, tab-bar 0 (all 8 frames byte-identical); 4x overview 190, html 2, css-layout 70, css-paint 7, forms-media **51 -> 17**, animation 13, evidence 0, tab-bar 7 (7 frames byte-identical).
 - **Left:** forms-media 4x 17 px are other elements (3 px max 40 at (461,540), the rest 1-2 px stragglers at y 964..2855); forms-media 1x 1 px = the LCD fringe left of the select label's `A` (text lane, not touched).
 - **Trap:** the session scratchpad is shared by sibling lanes; a plain `$S/base4` held another lane's frames. Use a lane-unique subdirectory.
+
+## 2026-12-04 Chrome reference capture adds `--disable-prefer-compositing-to-lcd-text` (`work/chrome-lcd-text-flag-20261204`)
+
+- **Owner decision:** every Chrome CPU reference capture for the render catalog gate passes `--disable-prefer-compositing-to-lcd-text`. Chrome CPU raster stays THE reference. Without the flag Chrome composites css-layout's `overflow:auto` `.scroll` box as a cc layer at k=4, and that layer's 254-pitch tile grid (anchored at the inventory shadow's ink left) seams through the badge pill cap and the nested section's top corners (`doc/08_tracking/bug/css_layout_4x_composited_scroller_tile_origin_2026-12-04.md`, now RESOLVED by the flag).
+- **Where:** `scripts/check/check-chrome-catalog-pixel-diff.shs` (viewport probe + capture). `check-chrome-gpu-three-way.shs` gets its CPU frames from that script; its GPU leg (`chrome_web_bench.mjs gpu`) keeps its own flags (compared, never the reference). The canvas fixture headers (`canvas_chrome/page_canvas_render_chrome_spec.spl`, `two_canvas_render_chrome_spec.spl`) name the flag. Not changed: `chrome_web_bench.mjs nogpu` (perf timing only), `vulkan_cpu_chrome_bench.spl` / `run-simple-browser-vulkan-cpu-chrome-compare.shs` (macOS perf bench, not `--disable-gpu`), Electron/Tauri and geometry/DOM lanes (not Chrome CPU pixel references).
+- **Measured (seed f43f68c218e runs on release 286f3f83cd8; no pure-Simple full-CLI binary is deployed here, `bin/simple` is the seed; px over tol 8, old flags -> flag; Simple frames byte-identical):**
+
+  | page | 1x | 4x |
+  |---|---|---|
+  | overview | 0 -> 0 | 4 -> 4 |
+  | html | 0 -> 0 | 2 -> 2 |
+  | css-layout | 0 -> 0 | **70 -> 6** |
+  | css-paint | 0 -> 0 | 7 -> 7 |
+  | forms-media | 1 -> 1 | 17 -> 17 |
+  | animation | 0 -> 0 | 13 -> 13 |
+  | evidence | 0 -> 0 | 0 -> 0 |
+  | tab-bar | 0 -> 0 | 7 -> 7 |
+
+  Only the css-layout 4x Chrome frame changes; the other 15 catalog frames and the 3840x2160 captures are byte-identical. page_canvas 4x and two_canvas 4x/1x Chrome captures are byte-identical with the flag, so the committed fixtures stand (specs: page_canvas px off 0, two_canvas k4 0 / k1 0, seed runs with the nvidia ICD). Baselines: all rows already 0.00 pct; measured px recorded as comment lines; three-way rows unchanged (`simple_cpu_vs_gpu` reads no Chrome CPU frame).
+- **Left:** css-layout 4x 6 px = the list discs (separate gap).
+- **Trap:** the gate prints `mismatch_pct` to 2 decimals, so a 64 px change at 4x is invisible in it; compare px with `pixel_diff.spl --pair --ref-viewport-rows <H*K>`, and `cmp` the Chrome frames to see which pages the flag touches.
