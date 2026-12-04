@@ -34,10 +34,10 @@ use std.gc_async_mut.gpu.browser_engine.style.custom_properties.{has_var_referen
 use std.gc_async_mut.gpu.browser_engine.style.animation.{Keyframe, CSSValue, CSSDeclaration}
 use std.gc_async_mut.gpu.browser_engine.style_block_parse.{
     extract_style_blocks, extract_keyframes, parse_css_rules,
-    collect_css_vars, resolve_css_vars_in_rules}
+    collect_css_vars, resolve_css_vars_in_rules, parse_declarations}
 use std.gc_async_mut.gpu.browser_engine.style_block_resolve.{
     selector_matches_in_chain, sb_selector_specificity, SbCompiledSelector,
-    sb_compile_selector}
+    sb_compile_selector, sb_element_children}
 use std.gc_async_mut.gpu.browser_engine.style_property_id.{
     declaration_from_name_value, apply_declarations, property_id_from_name,
     PROPERTY_ID_UNKNOWN}
@@ -90,7 +90,7 @@ fn apply_css_rules_to_tree(root: BeDomNode, rules: [CssRule]) -> BeDomNode:
 # just style_property_id.spl's own isolated unit tests.
 pub fn apply_css_rules_to_tree_with_w0_stats(root: BeDomNode, rules: [CssRule], mut w0_stats: Dict<text, i64>) -> BeDomNode:
     val idx = build_selector_rule_index(rules)
-    apply_rules_to_node_indexed(root, rules, idx, [], [], [], 1, 1, w0_stats)
+    sb_apply_rules_from_root(root, rules, idx, w0_stats)
 
 pub fn apply_css_rules_to_tree_linear(root: BeDomNode, rules: [CssRule]) -> BeDomNode:
     """Reference (pre-index) linear-scan path, kept for equivalence testing
@@ -109,7 +109,14 @@ pub fn apply_css_rules_to_tree_linear(root: BeDomNode, rules: [CssRule]) -> BeDo
         universal: all_universal,
         specificities: sb_rule_specificities(rules),
         compiled: sb_compile_rule_selectors(rules))
-    apply_rules_to_node_indexed(root, rules, idx, [], [], [], 1, 1, w0_stats)
+    sb_apply_rules_from_root(root, rules, idx, w0_stats)
+
+fn sb_apply_rules_from_root(root: BeDomNode, rules: [CssRule], idx: SelectorRuleIndex, mut w0_stats: Dict<text, i64>) -> BeDomNode:
+    var chain: [BeDomNode] = []
+    var chain_nth: [i32] = []
+    var chain_count: [i32] = []
+    var chain_kids: [[BeDomNode]] = []
+    apply_rules_to_node_indexed(root, rules, idx, chain, chain_nth, chain_count, chain_kids, 1, 1, w0_stats)
 
 fn sb_rule_specificities(rules: [CssRule]) -> [i64]:
     var out: [i64] = []
@@ -130,13 +137,13 @@ fn sb_compile_rule_selectors(rules: [CssRule]) -> [SbCompiledSelector]:
 # The candidates that match, in cascade order: ascending specificity, then
 # ascending source index. `candidates` arrive in ascending source index, so
 # the insertion below is stable for equal specificity.
-fn sb_matched_rules_in_cascade_order(idx: SelectorRuleIndex, candidates: [i32], chain: [BeDomNode], chain_nth: [i32], chain_count: [i32]) -> [i32]:
+fn sb_matched_rules_in_cascade_order(idx: SelectorRuleIndex, candidates: [i32], chain: [BeDomNode], chain_nth: [i32], chain_count: [i32], chain_kids: [[BeDomNode]]) -> [i32]:
     var out: [i32] = []
     var ci = 0
     while ci < candidates.len():
         val c = candidates[ci]
         ci = ci + 1
-        if selector_matches_in_chain(idx.compiled[c], chain, chain_nth, chain_count):
+        if selector_matches_in_chain(idx.compiled[c], chain, chain_nth, chain_count, chain_kids):
             var pos = out.len()
             out.push(c)
             while pos > 0 and idx.specificities[out[pos - 1]] > idx.specificities[c]:
@@ -144,6 +151,59 @@ fn sb_matched_rules_in_cascade_order(idx: SelectorRuleIndex, candidates: [i32], 
                 pos = pos - 1
             out[pos] = c
     out
+
+# Applies the cascade to one element, chain[last] (see
+# selector_matches_in_chain for the chain arrays), and returns it styled.
+# Shared by the full restyle here and by style_invalidation's incremental
+# restyle, so both resolve identically. Order of writes (the last one wins):
+#   1. sheet rules, normal, by specificity then source order;
+#   2. the inline `style` attribute, normal;
+#   3. sheet rules, `!important`, by specificity then source order;
+#   4. the inline `style` attribute, `!important`.
+# `color` and `font-size` run through all four tiers before the other
+# properties, because `em` and `currentColor` resolve against them.
+pub fn sb_cascade_element(node: BeDomNode, rules: [CssRule], idx: SelectorRuleIndex, chain: [BeDomNode], chain_nth: [i32], chain_count: [i32], chain_kids: [[BeDomNode]], mut w0_stats: Dict<text, i64>) -> BeDomNode:
+    val candidates = selector_index_candidates(idx, be_dom_get_tag(node), be_dom_get_id(node), be_dom_get_classes(node))
+    val matched = sb_matched_rules_in_cascade_order(idx, candidates, chain, chain_nth, chain_count, chain_kids)
+    val inline_decls = parse_declarations(be_dom_get_attr(node, "style"))
+    var ordered: [CssDecl] = []
+    var phase = 0
+    while phase < 8:
+        val early_pass = phase < 4
+        val tier = phase % 4
+        val important_pass = tier >= 2
+        if tier == 0 or tier == 2:
+            var mi = 0
+            while mi < matched.len():
+                val rule = rules[matched[mi]]
+                mi = mi + 1
+                for decl in rule.declarations:
+                    if sb_is_early_property(decl.property) == early_pass and decl.important == important_pass:
+                        ordered.push(decl)
+        else:
+            for decl in inline_decls:
+                if sb_is_early_property(decl.property) == early_pass and decl.important == important_pass:
+                    ordered.push(decl)
+        phase = phase + 1
+
+    # W0 wiring (T1): route every applied declaration whose property has a
+    # known PropertyId through the real apply_declarations, alongside (not
+    # instead of) the text-keyed node.set_style write. `w0_hot` is a
+    # per-node scratch ComputedStyleHot that is never read back -- the DOM
+    # style text values remain the single source of truth for rendering.
+    # Sabotaging apply_declarations to a no-op must make w0_stats["touched"]
+    # stop growing, which is what the cascade-level spec asserts.
+    var w0_hot = computed_style_hot_from(renderer_default_style())
+    var styled = node
+    for decl in ordered:
+        styled.set_style(decl.property, decl.value)
+        if property_id_from_name(decl.property) != PROPERTY_ID_UNKNOWN:
+            val w0_decl = declaration_from_name_value(decl.property, decl.value, decl.important)
+            w0_hot = apply_declarations(w0_hot, [w0_decl], w0_stats)
+    styled
+
+fn sb_is_early_property(property: text) -> bool:
+    property == "color" or property == "font-size"
 
 # =========================================================================
 # Selector index — buckets rules by a cheap discriminant (id / first class /
@@ -280,11 +340,10 @@ pub fn selector_index_candidates(idx: SelectorRuleIndex, tag: text, id: text, cl
         si = si + 1
     out
 
-# `ancestors`, `ancestor_nth` and `ancestor_count` describe the node's
-# ancestor path, root first: each ancestor, its 1-based element index among
-# its siblings, and its sibling element count. The matcher walks them for
-# descendant, child and sibling combinators.
-fn apply_rules_to_node_indexed(node: BeDomNode, rules: [CssRule], idx: SelectorRuleIndex, ancestors: [BeDomNode], ancestor_nth: [i32], ancestor_count: [i32], nth: i32, sibling_count: i32, mut w0_stats: Dict<text, i64>) -> BeDomNode:
+# The chain arrays are one shared stack for the whole walk: each element
+# pushes itself (and, before its children, its element-children list) and
+# pops on the way out, so no per-node copy of the ancestor path is made.
+fn apply_rules_to_node_indexed(node: BeDomNode, rules: [CssRule], idx: SelectorRuleIndex, mut chain: [BeDomNode], mut chain_nth: [i32], mut chain_count: [i32], mut chain_kids: [[BeDomNode]], nth: i32, sibling_count: i32, mut w0_stats: Dict<text, i64>) -> BeDomNode:
     if be_dom_get_is_text(node):
         return node
 
@@ -292,77 +351,30 @@ fn apply_rules_to_node_indexed(node: BeDomNode, rules: [CssRule], idx: SelectorR
     if tag == "style" or tag == "link" or tag == "meta" or tag == "title" or tag == "head":
         return node
 
-    var chain: [BeDomNode] = []
-    var chain_nth: [i32] = []
-    var chain_count: [i32] = []
-    var ai = 0
-    while ai < ancestors.len():
-        chain.push(ancestors[ai])
-        chain_nth.push(ancestor_nth[ai])
-        chain_count.push(ancestor_count[ai])
-        ai = ai + 1
     chain.push(node)
     chain_nth.push(nth)
     chain_count.push(sibling_count)
+    val styled = sb_cascade_element(node, rules, idx, chain, chain_nth, chain_count, chain_kids, w0_stats)
 
-    val node_id = be_dom_get_id(node)
-    val node_classes = be_dom_get_classes(node)
-    val candidates = selector_index_candidates(idx, tag, node_id, node_classes)
-    val matched = sb_matched_rules_in_cascade_order(idx, candidates, chain, chain_nth, chain_count)
-
-    # W0 wiring (T1): route every matched declaration whose property has a
-    # known PropertyId through the real apply_declarations, alongside (not
-    # instead of) the existing text-keyed node.set_style write. `w0_hot` is
-    # a per-node scratch ComputedStyleHot that is never read back -- the DOM
-    # style text values below remain the single source of truth for
-    # rendering. Sabotaging apply_declarations to a no-op must make
-    # w0_stats["touched"] stop growing, which is what the cascade-level spec
-    # asserts.
-    var w0_hot = computed_style_hot_from(renderer_default_style())
-
-    # Cascade: `color` and `font-size` first (other values resolve `em` and
-    # `currentColor` against them), then the rest. Within each, normal
-    # declarations in cascade order, then `!important` ones in cascade
-    # order, so the last write wins exactly as importance > specificity >
-    # source order decides.
-    var phase = 0
-    while phase < 4:
-        val early_pass = phase < 2
-        val important_pass = phase == 1 or phase == 3
-        var mi = 0
-        while mi < matched.len():
-            val rule = rules[matched[mi]]
-            mi = mi + 1
-            var dc_idx = 0
-            while dc_idx < rule.declarations.len():
-                val decl = rule.declarations[dc_idx]
-                dc_idx = dc_idx + 1
-                val early = decl.property == "color" or decl.property == "font-size"
-                if early == early_pass and decl.important == important_pass:
-                    node.set_style(decl.property, decl.value)
-                    if property_id_from_name(decl.property) != PROPERTY_ID_UNKNOWN:
-                        val w0_decl = declaration_from_name_value(decl.property, decl.value, decl.important)
-                        w0_hot = apply_declarations(w0_hot, [w0_decl], w0_stats)
-        phase = phase + 1
-
-    var child_nth = 1
     val sb_kids = be_dom_get_children(node)
-    var child_count = 0
-    var count_idx = 0
-    while count_idx < sb_kids.len():
-        if not be_dom_get_is_text(sb_kids[count_idx]):
-            child_count = child_count + 1
-        count_idx = count_idx + 1
+    val element_kids = sb_element_children(node)
+    chain_kids.push(element_kids)
+    val child_count = element_kids.len()
+    var child_nth = 1
     var new_kids: [BeDomNode] = []
     var sc_idx = 0
     while sc_idx < sb_kids.len():
-        var child = sb_kids[sc_idx]
+        val child = sb_kids[sc_idx]
         sc_idx = sc_idx + 1
-        val updated_child = apply_rules_to_node_indexed(child, rules, idx, chain, chain_nth, chain_count, child_nth, child_count, w0_stats)
+        val updated_child = apply_rules_to_node_indexed(child, rules, idx, chain, chain_nth, chain_count, chain_kids, child_nth, child_count, w0_stats)
         new_kids.push(updated_child)
         if not be_dom_get_is_text(child):
             child_nth = child_nth + 1
-    be_dom_set_children(node, new_kids)
+    val _k = chain_kids.pop()
+    val _c = chain.pop()
+    val _n = chain_nth.pop()
+    val _s = chain_count.pop()
+    be_dom_set_children(styled, new_kids)
 
 # =========================================================================
 # Public API: process HTML with <style> blocks
@@ -387,14 +399,12 @@ pub fn process_style_blocks(root: BeDomNode, html: text) -> BeDomNode:
             val r = rules[ri_idx]
             ri_idx = ri_idx + 1
             all_rules.push(r)
-    # Inheritance runs LAST, after both the inline-style pass (done by the tree
-    # builder) and the rule cascade, because a node's own declaration must win
-    # over the value it would otherwise inherit. It runs even when there are no
-    # <style> blocks: inline styles and StyleProps defaults still propagate.
-    if all_rules.len() > 0:
-        val resolved_rules = resolve_css_vars_in_rules(all_rules, all_vars)
-        return apply_style_inheritance(apply_css_rules_to_tree(root, resolved_rules))
-    apply_style_inheritance(root)
+    # The cascade runs even with no <style> rules, because it also applies
+    # each element's inline `style` attribute. Inheritance runs LAST, after
+    # the cascade, because a node's own declaration must win over the value
+    # it would otherwise inherit.
+    val resolved_rules = resolve_css_vars_in_rules(all_rules, all_vars)
+    apply_style_inheritance(apply_css_rules_to_tree(root, resolved_rules))
 
 pub fn process_style_blocks_result(root: BeDomNode, html: text) -> BeDomNode:
     process_style_blocks(root, html)
@@ -457,22 +467,6 @@ pub fn sb_split_selector_list(s: text) -> [text]:
     if seg_start < len:
         parts.push(s.slice(seg_start, len))
     parts
-
-pub fn sb_find_top_level_child_combinator(s: text) -> i64:
-    # See sb_split_char above.
-    var idx = 0
-    var paren_depth = 0
-    val len = s.byte_len()
-    while idx < len:
-        val ch = s.slice(idx, idx + 1)
-        if ch == "(":
-            paren_depth = paren_depth + 1
-        elif ch == ")" and paren_depth > 0:
-            paren_depth = paren_depth - 1
-        elif ch == ">" and paren_depth == 0:
-            return idx
-        idx = idx + 1
-    999999999
 
 pub fn sb_split_ws(s: text) -> [text]:
     # See sb_split_char above.
@@ -583,7 +577,8 @@ pub fn sb_find_matching_paren(s: text, open: i64) -> i64:
 # Splits a complex selector into [compound, combinator, compound, ...].
 # Combinators are " " (descendant), ">", "+" and "~", recognised only at
 # the top level, never inside `(...)` or `[...]`. A leading combinator (a
-# relative `:has(> .x)` argument) is dropped.
+# relative `:has(> .x)` argument) is dropped. Two combinators in a row make
+# the selector invalid and return no parts.
 pub fn sb_complex_parts(selector: text) -> [text]:
     var parts: [text] = []
     var comb = ""
@@ -609,6 +604,9 @@ pub fn sb_complex_parts(selector: text) -> [text]:
                 parts.push(selector.slice(seg_start, idx))
                 comb = ""
             if ch == ">" or ch == "+" or ch == "~":
+                if comb.len() > 0:
+                    # Two combinators in a row (`div > > p`): invalid.
+                    return []
                 comb = ch
             seg_start = idx + 1
         idx = idx + 1
