@@ -507,6 +507,13 @@ fn rsf_name_eligible_v1(name: text) -> bool:
         return false
     true
 
+fn rsf_instance_method_name_eligible_v1(name: text) -> bool:
+    """rsf_name_eligible_v1 for an instance method. `len` is intercepted only as
+    the free call `len(x)`; `p.len()` resolved to a user method lowers as the
+    plain call of that method (builtin `.len()` never resolves to one, and the
+    lowering re-check confirms every lend)."""
+    name == "len" or rsf_name_eligible_v1(name)
+
 fn rsf_factory_method_name_ok_v1(method: text) -> bool:
     """Method names eligible for static/instance factory summaries (excludes
     builtin/protocol/conversion names that codegen may intercept)."""
@@ -2300,26 +2307,6 @@ impl MirLowering:
             return false
         true
 
-    fn rsf_body_calls_symbol_in_v1(body: HirBlock, symbol_ids: Dict<i64, bool>) -> bool:
-        """`body` holds a direct call whose callee is one of `symbol_ids`."""
-        var work: [HirNode] = hir_children_of_block(body)
-        var index = 0
-        while index < work.len():
-            val node: HirNode = work[index]
-            index = index + 1
-            match node:
-                case HirNode.Expr(expr):
-                    match expr.kind:
-                        case HirExprKind.Call(callee, _, _):
-                            val callee_sym = rsf_bare_symbol_v1(callee)
-                            if callee_sym >= 0 and symbol_ids.has(callee_sym):
-                                return true
-                        case _: ()
-                case _: ()
-            for child in hir_children_of(node):
-                work = work.push(child)
-        false
-
     fn rsf_symbol_is_class_v1(symbol_id: i64) -> bool:
         val sym_opt: HirSymbol? = self.symbols.get_symbol_raw(symbol_id)
         if val sym = sym_opt:
@@ -2330,8 +2317,11 @@ impl MirLowering:
     fn rsf_object_lend_count_v1(body: HirBlock, target_id: i64, object_symbol: i64) -> i64:
         """Bare mentions of `target_id` in `body` that are lends (see
         rsf_call_lend_positions_v1)."""
+        self.rsf_object_lend_count_work_v1(hir_children_of_block(body), target_id, object_symbol)
+
+    fn rsf_object_lend_count_work_v1(work_init: [HirNode], target_id: i64, object_symbol: i64) -> i64:
         var count: i64 = 0
-        var work: [HirNode] = hir_children_of_block(body)
+        var work: [HirNode] = work_init
         var index = 0
         while index < work.len():
             val node: HirNode = work[index]
@@ -2452,7 +2442,6 @@ impl MirLowering:
         var seen_names: Dict<text, bool> = {}
         var seen_links: Dict<text, bool> = {}
         var candidates: [HirFunction] = []
-        var method_symbol_ids: Dict<i64, bool> = {}
         var fi = 0
         while fi < fn_values.len():
             val fn_opt: HirFunction? = fn_values[fi]
@@ -2461,8 +2450,7 @@ impl MirLowering:
                 val bare_name = fn_def.name
                 val link_name = self.provider_callable_symbol_name(fn_def.symbol, bare_name).replace("::", ".")
                 if fn_def.is_method and not fn_def.is_static:
-                    method_symbol_ids[fn_def.symbol.id] = true
-                    if seen_links.has(link_name) or not rsf_name_eligible_v1(bare_name) or self.global_symbol_ids.contains(fn_def.symbol.id) or not self.rsf_method_shape_eligible_v1(fn_def):
+                    if seen_links.has(link_name) or not rsf_instance_method_name_eligible_v1(bare_name) or self.global_symbol_ids.contains(fn_def.symbol.id) or not self.rsf_method_shape_eligible_v1(fn_def):
                         bad_links[link_name] = true
                     else:
                         candidates = candidates.push(fn_def)
@@ -2487,10 +2475,7 @@ impl MirLowering:
             val link_name = self.provider_callable_symbol_name(fn_def.symbol, fn_def.name).replace("::", ".")
             val instance_method = fn_def.is_method and not fn_def.is_static
             val any_method = fn_def.is_method or fn_def.is_static
-            # A method body that calls a method without a receiver may pass
-            # `self` on with no mention of it: never summarized.
-            val implicit_self_call = instance_method and self.rsf_body_calls_symbol_in_v1(fn_def.body, method_symbol_ids)
-            if not implicit_self_call and not bad_links.has(link_name) and (any_method or not bad_names.has(fn_def.name)):
+            if not bad_links.has(link_name) and (any_method or not bad_names.has(fn_def.name)):
                 var borrows: [i64] = []
                 var bares: [i64] = []
                 var pi = 0
@@ -2709,7 +2694,8 @@ impl MirLowering:
             if self.fresh_object_returns.has(own_link):
                 self.current_fresh_object_symbol = self.fresh_object_returns[own_link]
         self.object_borrow_proof_syms = {}
-        self.object_proof_suffix_skipped = false
+        self.object_lend_symbol = {}
+        self.object_lend_skipped = {}
         self.last_plain_method_call_name = ""
         if self.object_borrow_proof_lends.len() > 0:
             val proof_link = self.provider_callable_symbol_name(fn_.symbol, fn_.name).replace("::", ".")
@@ -2758,6 +2744,7 @@ impl MirLowering:
             self.factory_object_release_syms[sid] = factory_link
         if lends > 0:
             self.object_lend_expected[sid] = lends
+            self.object_lend_symbol[sid] = object_symbol
             self.object_lend_confirmed[sid] = 0
 
     me emit_object_release_for_sym_v1(sid: i64):
@@ -2868,19 +2855,36 @@ impl MirLowering:
             self.error_fatal("internal: object release proof failed after a release was emitted (todo 611): {reason}", None)
         self.object_release_revoked_syms[sid] = true
 
+    me note_object_lends_skipped_v1(stmts: [HirStmt], start_idx: i64, has_val: bool, val_expr: HirExpr):
+        """lower_block drops `stmts[start_idx..]` (and the tail) as unreachable:
+        record, per released sym, the counted lends inside it."""
+        if self.object_lend_symbol.len() == 0:
+            return
+        var work: [HirNode] = []
+        var i = start_idx
+        while i < stmts.len():
+            work = work.push(HirNode.Stmt(stmts[i]))
+            i = i + 1
+        if has_val:
+            work = work.push(HirNode.Expr(val_expr))
+        for sid in self.object_lend_symbol.keys():
+            val skipped = self.rsf_object_lend_count_work_v1(work, sid, self.object_lend_symbol[sid])
+            if skipped > 0:
+                self.object_lend_skipped[sid] = (self.object_lend_skipped.get(sid) ?? 0) + skipped
+
     me check_object_release_proofs_v1():
         """End of function: every counted lend of a released sym was confirmed.
-        A lend in an unreachable statement suffix is never lowered, so fewer
-        confirmations are accepted when lower_block dropped one. The lends of a
-        borrowed parameter or a factory result are checked one by one as they
-        are lowered (revoke_object_release_v1), not counted here."""
+        A lend in an unreachable statement suffix is never lowered: a sym may
+        fall short only by its own lends lower_block dropped (object_lend_skipped).
+        The lends of a borrowed parameter or a factory result are checked one
+        by one as they are lowered (revoke_object_release_v1), not counted here."""
         if self.object_lend_expected.len() == 0:
             return
         for sid in self.object_lend_expected.keys():
             if not self.object_borrow_proof_syms.has(sid) and self.object_release_emitted_syms.has(sid) and not self.object_release_revoked_syms.has(sid):
                 val confirmed = self.object_lend_confirmed[sid]
                 val expected = self.object_lend_expected[sid]
-                if confirmed > expected or (confirmed < expected and not self.object_proof_suffix_skipped):
+                if confirmed > expected or confirmed + (self.object_lend_skipped.get(sid) ?? 0) < expected:
                     self.error_fatal("internal: object release proof failed (todo 611): {confirmed} of {expected} lends confirmed", None)
 
     fn rsf_local_is_fresh_object_v1(local: LocalId) -> bool:
