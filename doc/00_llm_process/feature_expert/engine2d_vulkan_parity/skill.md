@@ -267,3 +267,39 @@ of a comparison use the same font at the same size.
   2. Styled rects ~316 ms: borders 92, background 87, shadow 48. The
      background remainder is bulk fills, e.g. ~12 ms for one 900x760 visible
      fill.
+
+## Gray glyph A8 preblend on the GPU kernels (2026-12-04)
+
+- #14174 put Skia's A8 preblend (`engine2d_gray_preblend`, 8 luminance-bucket
+  tables, gamma 76/64, contrast 51/255) on the CPU gray composites only. The
+  GPU kernels drew bare coverage: 64 px gray text on Vulkan differed from
+  cpu_simd by 134-171 px per line (`engine2d_vulkan_gray_preblend_parity_spec`).
+- **Vulkan** (`shaders/font_atlas_batch.comp`): header word 7 **bit 30** marks
+  the 8 x 256 tables (`engine2d_gray_preblend_bucket_tables`). They sit after
+  the glyph records and the LCD per-glyph words, and before the LCD colour
+  tables. The shader picks the bucket from the colour with the CPU's integer
+  maths: canonical 3-bit channels, then `(54r+183g+19b)>>8>>5`. With bit 30
+  clear the layout is byte-identical to before. The table bytes are serialised
+  once per process and appended to each batch's params (8 KB).
+  `composite_font_batch(..., gray_preblend)` carries `Engine2D.set_gray_preblend`.
+  The oracle mode uses `font_atlas_subrect_pixels_preblended` (common).
+  SPIR-V is re-pinned (`check-font-atlas-batch-spirv-pinned.shs`).
+- **CUDA**: the ordered kernel `simple_font_lcd_batch_v1_u32` takes a 14th
+  arg, the device gray tables (uploaded once per context; null means bare
+  coverage). Non-LCD gray text on CUDA now goes through this kernel with its
+  LCD branch off. Before this change the per-quad v1 kernel declined, and
+  every such draw fell back to the host (target `cpu`).
+  - PTX regen: `nvcc 13.0.88 --ptx -arch=compute_75 -ccbin /usr/bin/clang-18`.
+    nvcc 13 refuses clang >= 21; never use gcc. This recipe reproduced the old
+    pin byte for byte before the edit.
+- **Metal**: the packed MSL uses the same word 7 bit 30 and table layout.
+  `metal_font_packed_parity_spec` proves the packing equals Vulkan's. The
+  per-quad Metal kernel has no tables, so preblended text goes to the host.
+  This path has NOT been run on a Metal device; the MSL is only syntax-checked
+  under a C++ shim.
+- Still bare coverage: the runtime-glsl Vulkan kernel, the legacy per-quad
+  Vulkan kernel, the CUDA v1 per-quad kernel (used now only for preblend-off
+  fallback), OpenCL and ROCm.
+- Catalog evidence (seed `f43f68c218e`, nvidia ICD): the 8 pages through
+  `check-chrome-catalog-pixel-diff.shs --simple-only`, at 1x (900x760) and 4x,
+  are `cmp`-identical between vulkan and cpu_simd.
