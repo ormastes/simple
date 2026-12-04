@@ -518,3 +518,61 @@ fn main() -> i64:
     );
     assert_eq!(eval(&source), 112211);
 }
+
+#[test]
+fn static_calls_another_scopes_same_named_static_then_its_own_sibling() {
+    let source = format!(
+        "{MODULE_OPT_BIG}
+fn other():
+    enum Opt:
+        Yes
+        No
+        static fn c() -> i64:
+            300
+        static fn make() -> i64:
+            Opt.c() + 200
+    Opt__make
+
+fn local(f) -> i64:
+    enum Opt:
+        Yes
+        No
+        static fn c() -> i64:
+            1
+        static fn mix(g) -> i64:
+            g() + Opt.c() + Opt__c() * 10
+    Opt.mix(f)
+
+fn main() -> i64:
+    local(other())
+"
+    );
+    assert_eq!(eval(&source), 511);
+}
+
+#[test]
+fn it_block_inner_block_enum_ends_with_its_block() {
+    let source = format!(
+        "{MODULE_OPT_BIG}
+var captured = 0
+describe \"g\":
+    it \"x\":
+        enum Opt:
+            Yes
+            No
+            static fn make() -> i64:
+                1
+        var r = Opt.make()
+        if true:
+            enum Opt:
+                A
+                B
+                static fn make() -> i64:
+                    2
+            r = r * 10 + Opt.make()
+        captured = r * 10 + Opt.make()
+main = captured
+"
+    );
+    assert_eq!(eval(&source), 121);
+}
