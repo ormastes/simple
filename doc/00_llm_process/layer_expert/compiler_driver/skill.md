@@ -367,7 +367,7 @@ age-based. Do not reintroduce `file_lock` in `src/app/compiler_entrypoint/`,
   The "raw interpreter" benchmark numbers are a forced mode
   (`SIMPLE_EXECUTION_MODE=interpret SIMPLE_NO_JIT=1`), not what `run` does.
 - A script with no `fn main` is demoted (`jit-bail:no-main-fn`) and runs 7-16x
-  slower than its `fn main` twin. `SIMPLE_JIT_SCRIPT_ENTRY=1` synthesizes
+  slower than its `fn main` twin. `SIMPLE_JIT_SCRIPT_ENTRY` (default ON since 2026-12-04; `=0`/`false`/`off` opts out) synthesizes
   `main` (opt-in); it refuses when a global binding follows a statement.
 - JIT error paths (out-of-bounds index, integer division by zero, `opt!` on
   nil/None/Err, `assert`, `panic`) report the interpreter's text and exit 1
