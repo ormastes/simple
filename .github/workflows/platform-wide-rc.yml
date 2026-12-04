@@ -1,0 +1,527 @@
+name: Platform-Wide Cross-Compile RC
+
+# Build a platform-wide RC on a specific commit containing BOTH the `simple`
+# compiler binary and cross-compiled backend plugin dynamic libraries for every
+# supported platform EXCEPT Windows MSVC config and macOS:
+#   linux-x86_64, linux-aarch64, linux-riscv64,
+#   windows-x86_64 (MinGW UCRT), windows-aarch64 (MinGW UCRT),
+#   freebsd-x86_64, freebsd-aarch64, freebsd-riscv64
+# (plus optional linux-i686, linux-armv7 when requested).
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "Exact commit SHA to build and publish this platform-wide RC from (empty = ref HEAD)"
+        type: string
+        default: ""
+      platforms:
+        description: "all, or comma-separated non-MSVC/non-Mac platforms"
+        type: string
+        default: all
+      backends:
+        description: "Backend dynlibs to cross-compile: auto, all, none, or comma-separated names (e.g. c,wasm,vulkan)"
+        type: string
+        default: auto
+      host_rc_tag:
+        description: "RC tag providing the initial linux-aarch64 bootstrap producer (empty = newest linux-aarch64 RC)"
+        type: string
+        default: ""
+      build_host_from_commit:
+        description: "Build a fresh linux-aarch64 host compiler from the target commit before cross-compiling all platforms"
+        type: boolean
+        default: true
+      build_threads:
+        description: "Worker threads per lane"
+        type: choice
+        options: ['1', '2', '4', '8']
+        default: '4'
+      publish:
+        description: "Publish qualified platform SPKs + backend dynlibs as the next numbered RC"
+        type: boolean
+        default: true
+      rc_tag:
+        description: "Optional exact next numbered RC tag (must equal the next available tag)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: platform-wide-rc-${{ inputs.commit || github.sha }}-${{ inputs.platforms || 'all' }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve target commit & matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      target_commit: ${{ steps.plan.outputs.target_commit }}
+      platforms_json: ${{ steps.plan.outputs.platforms_json }}
+      platforms_csv: ${{ steps.plan.outputs.platforms_csv }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate commit, selftest cross script, and emit matrix
+        id: plan
+        env:
+          INPUT_COMMIT: ${{ inputs.commit }}
+          INPUT_PLATFORMS: ${{ inputs.platforms || 'all' }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_COMMIT" ]; then
+            TARGET_COMMIT=$(git rev-parse --verify "${INPUT_COMMIT}^{commit}")
+          else
+            TARGET_COMMIT=$(git rev-parse HEAD)
+          fi
+          printf '%s\n' "$TARGET_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
+          git checkout --detach "$TARGET_COMMIT"
+          sh scripts/release/cross-compile-platform-rc.shs --selftest
+
+          DEFAULT_PLATFORMS="linux-x86_64,linux-aarch64,linux-riscv64,windows-x86_64,windows-aarch64,freebsd-x86_64,freebsd-aarch64,freebsd-riscv64"
+          if [ "$INPUT_PLATFORMS" = "all" ] || [ -z "$INPUT_PLATFORMS" ]; then
+            PLATFORMS_CSV="$DEFAULT_PLATFORMS"
+          else
+            PLATFORMS_CSV="$INPUT_PLATFORMS"
+          fi
+          # Validate every requested platform through cross-compile-platform-rc.shs
+          # (explicitly refuses Windows MSVC config and macOS).
+          for p in $(printf '%s' "$PLATFORMS_CSV" | tr ',' ' '); do
+            sh scripts/release/cross-compile-platform-rc.shs \
+              --platform "$p" --compiler /bin/true --out "/tmp/dry-$p" --backends none --dry-run >/dev/null
+          done
+          PLATFORMS_JSON=$(python3 -c 'import json, sys; print(json.dumps([x.strip() for x in sys.argv[1].split(",") if x.strip()]))' "$PLATFORMS_CSV")
+          echo "target_commit=$TARGET_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "platforms_csv=$PLATFORMS_CSV" >> "$GITHUB_OUTPUT"
+          echo "platforms_json=$PLATFORMS_JSON" >> "$GITHUB_OUTPUT"
+          echo "Target commit: $TARGET_COMMIT"
+          echo "Platforms: $PLATFORMS_CSV"
+
+  host-compiler:
+    name: Prepare host compiler (linux-aarch64)
+    needs: resolve
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve.outputs.target_commit }}
+          persist-credentials: false
+      - name: Install host LLVM/clang/lld tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm libunwind-dev file
+      - name: Configure swap for self-hosted compiler build
+        if: inputs.build_host_from_commit != false
+        run: |
+          sudo swapoff -a || :
+          sudo rm -f /mnt/swapfile /mnt/ladder.swap /ladder.swap
+          root_avail_bytes=$(df -B1 --output=avail / | tail -1 | tr -dc 0-9)
+          avail=$((root_avail_bytes / 1073741824))
+          size=$((avail - 20))
+          [ "$size" -gt 32 ] && size=32
+          [ "$size" -ge 16 ] || { echo "insufficient disk for swap (${avail} GiB free)" >&2; exit 1; }
+          sudo fallocate -l "${size}G" /ladder.swap
+          sudo chmod 600 /ladder.swap
+          sudo mkswap /ladder.swap
+          sudo swapon /ladder.swap
+          free -g
+      - name: Restore host compiler incremental cache
+        if: inputs.build_host_from_commit != false
+        uses: actions/cache/restore@v4
+        with:
+          path: build/platform-rc/host-cache
+          key: platform-rc-host-v1-linux-aarch64-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+          restore-keys: |
+            platform-rc-host-v1-linux-aarch64-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-
+            platform-rc-host-v1-linux-aarch64-
+      - name: Download qualified linux-aarch64 RC producer
+        id: producer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_HOST_RC_TAG: ${{ inputs.host_rc_tag }}
+        run: |
+          set -euo pipefail
+          rc_dir="$RUNNER_TEMP/host-rc"
+          mkdir -p "$rc_dir/dl" "$rc_dir/extract"
+          if [ -n "$INPUT_HOST_RC_TAG" ]; then
+            tags="$INPUT_HOST_RC_TAG"
+          else
+            tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
+              --jq '[.[].tagName | select(test("^rc-1\\.0\\.0-rc\\.[0-9]+$"))]' \
+              | python3 -c 'import json, re, sys; xs=json.load(sys.stdin); xs.sort(key=lambda t: int(re.search(r"(\d+)$", t).group(1)), reverse=True); print("\n".join(xs))')
+          fi
+          picked_tag=""
+          spk_path=""
+          for tag in $tags; do
+            asset=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq '.assets[].name | select(test("^simple-bootstrap-.*-linux-aarch64\\.spk$"))' | head -n 1 || true)
+            if [ -n "$asset" ]; then
+              gh release download "$tag" --repo "$GITHUB_REPOSITORY" -p "$asset" -p "$asset.sha256" -D "$rc_dir/dl"
+              (cd "$rc_dir/dl" && sha256sum -c "$asset.sha256")
+              picked_tag="$tag"
+              spk_path="$rc_dir/dl/$asset"
+              break
+            fi
+          done
+          [ -n "$spk_path" ] || { echo "no linux-aarch64 RC package found" >&2; exit 1; }
+          tar -xzf "$spk_path" -C "$rc_dir/extract"
+          bin=$(find "$rc_dir/extract" -type f -name 'simple-runtime' | head -n 1)
+          [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple' | head -n 1)
+          [ -n "$bin" ] || { echo "missing simple binary inside $spk_path" >&2; exit 1; }
+          chmod +x "$bin"
+          "$bin" --version
+          echo "rc_tag=$picked_tag" >> "$GITHUB_OUTPUT"
+          echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
+      - name: Build fresh host compiler from target commit
+        if: inputs.build_host_from_commit != false
+        run: |
+          set -euo pipefail
+          sh scripts/release/cross-compile-platform-rc.shs \
+            --platform linux-aarch64 \
+            --compiler "${{ steps.producer.outputs.rc_bin }}" \
+            --out build/platform-rc/host-out \
+            --cache-dir build/platform-rc/host-cache \
+            --skip-dynlibs \
+            --threads "${{ inputs.build_threads || '4' }}" \
+            --verify
+          cp build/platform-rc/host-out/bin/simple build/platform-rc/host-compiler
+          chmod +x build/platform-rc/host-compiler
+      - name: Use downloaded RC directly when build_host_from_commit=false
+        if: inputs.build_host_from_commit == false
+        run: |
+          mkdir -p build/platform-rc
+          cp "${{ steps.producer.outputs.rc_bin }}" build/platform-rc/host-compiler
+          chmod +x build/platform-rc/host-compiler
+      - name: Verify host compiler Hello World
+        run: |
+          set -euo pipefail
+          mkdir -p build/platform-rc/hello-smoke "$RUNNER_TEMP/hello-smoke"
+          printf 'fn main():\n    print "platform-wide-rc-host-ok"\n' > build/platform-rc/hello-smoke/hello.spl
+          build/platform-rc/host-compiler --version
+          SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1 SIMPLE_SCV_FREEZE_FALLBACK=1 \
+            build/platform-rc/host-compiler native-build \
+            --target aarch64-unknown-linux-gnu --backend llvm --runtime-bundle core-c-bootstrap \
+            --cache-dir "$RUNNER_TEMP/hello-smoke/cache" \
+            build/platform-rc/hello-smoke/hello.spl -o "$RUNNER_TEMP/hello-smoke/hello"
+          out=$("$RUNNER_TEMP/hello-smoke/hello")
+          test "$out" = "platform-wide-rc-host-ok"
+          rm -rf build/platform-rc/hello-smoke
+          sha256sum build/platform-rc/host-compiler > build/platform-rc/host-compiler.sha256
+          printf '%s\n' "${{ needs.resolve.outputs.target_commit }}" > build/platform-rc/host-compiler.commit
+      - name: Save host compiler incremental cache
+        if: success() && inputs.build_host_from_commit != false
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: build/platform-rc/host-cache
+          key: platform-rc-host-v1-linux-aarch64-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+      - name: Upload host compiler artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: platform-rc-host-compiler
+          path: |
+            build/platform-rc/host-compiler
+            build/platform-rc/host-compiler.sha256
+            build/platform-rc/host-compiler.commit
+          retention-days: 7
+          if-no-files-found: error
+
+  cross-build:
+    name: Cross-compile ${{ matrix.platform }}
+    needs: [resolve, host-compiler]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.resolve.outputs.platforms_json) }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve.outputs.target_commit }}
+          persist-credentials: false
+      - name: Download host compiler
+        uses: actions/download-artifact@v7
+        with:
+          name: platform-rc-host-compiler
+          path: build/platform-rc/host
+      - name: Install clang/lld and target cross toolchain
+        id: tc
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm libunwind-dev file xz-utils
+          extra_args=""
+          case "$PLATFORM" in
+            linux-x86_64)
+              sudo apt-get install -y -qq libc6-dev-amd64-cross libgcc-13-dev-amd64-cross
+              ;;
+            linux-riscv64)
+              sudo apt-get install -y -qq libc6-dev-riscv64-cross libgcc-13-dev-riscv64-cross qemu-user-static
+              ;;
+            linux-i686)
+              sudo apt-get install -y -qq libc6-dev-i386-cross libgcc-13-dev-i386-cross
+              ;;
+            linux-armv7)
+              sudo apt-get install -y -qq libc6-dev-armhf-cross libgcc-13-dev-armhf-cross
+              ;;
+            windows-x86_64|windows-aarch64)
+              echo "need_mingw=true" >> "$GITHUB_OUTPUT"
+              ;;
+            freebsd-x86_64|freebsd-aarch64|freebsd-riscv64)
+              echo "need_freebsd=true" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+      - name: Cache llvm-mingw UCRT (Linux arm64 host)
+        if: steps.tc.outputs.need_mingw == 'true'
+        id: mingw_cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/toolchains/llvm-mingw
+          key: llvm-mingw-20261202-ucrt-ubuntu-22.04-aarch64-v1
+      - name: Install llvm-mingw UCRT (Linux arm64 host)
+        if: steps.tc.outputs.need_mingw == 'true' && steps.mingw_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/toolchains/llvm-mingw /tmp/dl
+          url="https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-ubuntu-22.04-aarch64.tar.xz"
+          curl -fL --retry 3 -o /tmp/dl/llvm-mingw.tar.xz "$url"
+          tar -xf /tmp/dl/llvm-mingw.tar.xz -C /tmp/toolchains/llvm-mingw --strip-components=1
+          rm -f /tmp/dl/llvm-mingw.tar.xz
+          /tmp/toolchains/llvm-mingw/bin/clang --version | head -n 2
+      - name: Cache FreeBSD 14.4 sysroot
+        if: steps.tc.outputs.need_freebsd == 'true'
+        id: fbsd_cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/toolchains/freebsd-${{ matrix.platform }}
+          key: freebsd-14.4-sysroot-${{ matrix.platform }}-v1
+      - name: Install FreeBSD 14.4 base.txz sysroot
+        if: steps.tc.outputs.need_freebsd == 'true' && steps.fbsd_cache.outputs.cache-hit != 'true'
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          case "$PLATFORM" in
+            freebsd-x86_64)  fb_dir="amd64/amd64" ;;
+            freebsd-aarch64) fb_dir="arm64/aarch64" ;;
+            freebsd-riscv64) fb_dir="riscv/riscv64" ;;
+            *) echo "unexpected FreeBSD platform $PLATFORM" >&2; exit 2 ;;
+          esac
+          mkdir -p "/tmp/toolchains/freebsd-$PLATFORM" /tmp/dl
+          fetched=0
+          for base_url in \
+            "https://download.freebsd.org/releases/${fb_dir}/14.4-RELEASE" \
+            "https://archive.freebsd.org/old-releases/${fb_dir}/14.2-RELEASE"; do
+            if curl -fL --retry 2 -o /tmp/dl/MANIFEST "$base_url/MANIFEST" && \
+               curl -fL --retry 2 -o /tmp/dl/base.txz "$base_url/base.txz"; then
+              fetched=1
+              break
+            fi
+          done
+          [ "$fetched" -eq 1 ] || { echo "failed to download FreeBSD base.txz for $PLATFORM" >&2; exit 1; }
+          want=$(awk '$1 == "base.txz" {print $2}' /tmp/dl/MANIFEST)
+          got=$(sha256sum /tmp/dl/base.txz | awk '{print $1}')
+          [ -n "$want" ] && [ "$got" = "$want" ] || { echo "FreeBSD base.txz SHA-256 mismatch ($got != $want)" >&2; exit 1; }
+          tar -xf /tmp/dl/base.txz -C "/tmp/toolchains/freebsd-$PLATFORM" ./usr/include ./usr/lib ./lib 2>/dev/null || true
+          rm -rf "/tmp/toolchains/freebsd-$PLATFORM/usr/lib/debug" /tmp/dl/base.txz /tmp/dl/MANIFEST
+      - name: Configure swap for cross-compile
+        run: |
+          sudo swapoff -a || :
+          sudo rm -f /mnt/swapfile /mnt/ladder.swap /ladder.swap
+          root_avail_bytes=$(df -B1 --output=avail / | tail -1 | tr -dc 0-9)
+          avail=$((root_avail_bytes / 1073741824))
+          size=$((avail - 20))
+          [ "$size" -gt 32 ] && size=32
+          [ "$size" -ge 16 ] || { echo "insufficient disk for swap (${avail} GiB free)" >&2; exit 1; }
+          sudo fallocate -l "${size}G" /ladder.swap
+          sudo chmod 600 /ladder.swap
+          sudo mkswap /ladder.swap
+          sudo swapon /ladder.swap
+          free -g
+      - name: Restore cross-build incremental cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/platform-rc/cache-${{ matrix.platform }}
+          key: platform-rc-cross-v1-${{ matrix.platform }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+          restore-keys: |
+            platform-rc-cross-v1-${{ matrix.platform }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-
+            platform-rc-cross-v1-${{ matrix.platform }}-
+      - name: Cross-compile simple binary and backend dynlibs
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          BUILD_HOST_FROM_COMMIT: ${{ inputs.build_host_from_commit }}
+          INPUT_BACKENDS: ${{ inputs.backends || 'auto' }}
+          BUILD_THREADS: ${{ inputs.build_threads || '4' }}
+        run: |
+          set -euo pipefail
+          chmod +x build/platform-rc/host/host-compiler
+          set -- \
+            --platform "$PLATFORM" \
+            --compiler build/platform-rc/host/host-compiler \
+            --out "build/platform-rc/out-$PLATFORM" \
+            --cache-dir "build/platform-rc/cache-$PLATFORM" \
+            --backends "$INPUT_BACKENDS" \
+            --threads "$BUILD_THREADS" \
+            --verify
+          if [ "$PLATFORM" = "linux-aarch64" ] && [ "$BUILD_HOST_FROM_COMMIT" = "true" ]; then
+            set -- "$@" --reuse-bin build/platform-rc/host/host-compiler
+          fi
+          case "$PLATFORM" in
+            windows-*)
+              set -- "$@" --llvm-mingw /tmp/toolchains/llvm-mingw
+              ;;
+            freebsd-*)
+              set -- "$@" --freebsd-sysroot "/tmp/toolchains/freebsd-$PLATFORM"
+              ;;
+          esac
+          sh scripts/release/cross-compile-platform-rc.shs "$@"
+      - name: Save cross-build incremental cache
+        if: success()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: build/platform-rc/cache-${{ matrix.platform }}
+          key: platform-rc-cross-v1-${{ matrix.platform }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+      - name: Upload cross-compiled platform artifacts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: platform-rc-${{ matrix.platform }}
+          path: |
+            build/platform-rc/out-${{ matrix.platform }}/bin
+            build/platform-rc/out-${{ matrix.platform }}/lib
+            build/platform-rc/out-${{ matrix.platform }}/PHASE
+            build/platform-rc/out-${{ matrix.platform }}/receipt.sdn
+            build/platform-rc/out-${{ matrix.platform }}/logs
+          retention-days: 14
+          if-no-files-found: warn
+
+  publish:
+    name: Package & publish platform-wide RC
+    needs: [resolve, cross-build]
+    if: always() && needs.resolve.result == 'success' && inputs.publish != false
+    concurrency:
+      group: numbered-prerelease-publish-${{ github.repository }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve.outputs.target_commit }}
+          persist-credentials: false
+      - name: Download platform artifacts
+        uses: actions/download-artifact@v7
+        with:
+          pattern: platform-rc-*
+          path: build/platform-rc/in
+      - name: Select next numbered RC tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.rc_tag }}
+        run: |
+          set -euo pipefail
+          BASE=$(sed 's/-.*$//' VERSION)
+          BASE_DOTS=$(printf '%s\n' "$BASE" | sed 's/\./\\./g')
+          LAST=$(gh release list --limit 100 --json tagName --jq '.[].tagName' \
+            | sed -n "s/^rc-$BASE_DOTS-rc\\.\\([0-9][0-9]*\\)$/\\1/p" | sort -n | tail -1)
+          if [ -z "$LAST" ]; then LAST=0; fi
+          TAG="rc-$BASE-rc.$((LAST + 1))"
+          if [ -n "$REQUESTED_TAG" ] && [ "$REQUESTED_TAG" != "$TAG" ]; then
+            echo "requested RC tag must be the next available immutable tag: $TAG" >&2
+            exit 1
+          fi
+          mkdir -p build/platform-rc
+          set +e
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>build/platform-rc/tag-ref.stderr
+          api_status=$?
+          set -e
+          if [ "$api_status" -eq 0 ]; then
+            echo "RC tag already exists: $TAG" >&2
+            exit 1
+          fi
+          if ! grep -Eq 'HTTP 404|Not Found' build/platform-rc/tag-ref.stderr; then
+            cat build/platform-rc/tag-ref.stderr >&2
+            exit 1
+          fi
+          VERSION=$(printf '%s\n' "$TAG" | sed 's/^rc-//')
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Package platform SPKs (simple bin + backend dynlibs) and backend archives
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+          PLATFORMS_CSV: ${{ needs.resolve.outputs.platforms_csv }}
+        run: |
+          set -euo pipefail
+          echo "| platform | bin | dynlibs | spk |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          for platform in $(printf '%s' "$PLATFORMS_CSV" | tr ',' ' '); do
+            dir="build/platform-rc/in/platform-rc-$platform"
+            [ -f "$dir/receipt.sdn" ] || continue
+            bin_status=$(sed -n 's/^bin_status: //p' "$dir/receipt.sdn" | tail -1)
+            dyn_ok=$(sed -n 's/^dynlib_ok_count: //p' "$dir/receipt.sdn" | tail -1)
+            dyn_tot=$(sed -n 's/^dynlib_total_count: //p' "$dir/receipt.sdn" | tail -1)
+            phase=$(cat "$dir/PHASE" 2>/dev/null || echo 4)
+            exe=""
+            case "$platform" in windows-*) exe=".exe" ;; esac
+            bin="$dir/bin/simple$exe"
+            if [ "$bin_status" = "ok" ] && [ -s "$bin" ]; then
+              sh scripts/release/package-phase1-spk.shs "$VERSION" "$platform" "$bin" "$phase" "" "$dir/lib"
+              if ls "$dir/lib"/*.so "$dir/lib"/*.dll >/dev/null 2>&1; then
+                bdir="simple-backends-${VERSION}-${platform}"
+                rm -rf "$bdir" && mkdir -p "$bdir"
+                cp "$dir/lib"/*.so "$dir/lib"/*.dll "$dir/lib"/STATUS "$dir/receipt.sdn" "$bdir/" 2>/dev/null || true
+                tar czf "${bdir}.tar.gz" "$bdir"
+                sha256sum "${bdir}.tar.gz" > "${bdir}.tar.gz.sha256"
+              fi
+              echo "| $platform | ok | ${dyn_ok:-0}/${dyn_tot:-0} | simple-bootstrap-${VERSION}-${platform}.spk |" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "| $platform | ${bin_status:-failed} | ${dyn_ok:-0}/${dyn_tot:-0} | not packaged |" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+      - name: Qualify platform-wide RC manifest
+        id: policy
+        env:
+          RC_TAG: ${{ steps.tag.outputs.tag }}
+          TARGET_COMMIT: ${{ needs.resolve.outputs.target_commit }}
+          PLATFORMS_CSV: ${{ needs.resolve.outputs.platforms_csv }}
+        run: |
+          sh scripts/release/platform-wide-rc-manifest.shs \
+            "$RC_TAG" "$TARGET_COMMIT" "$PLATFORMS_CSV" \
+            build/platform-rc/in . build/platform-rc/platform-wide-rc-manifest.sdn
+      - name: Retain platform-wide RC manifest
+        if: always() && hashFiles('build/platform-rc/platform-wide-rc-manifest.sdn') != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: platform-wide-rc-manifest-${{ github.run_id }}
+          path: build/platform-rc/platform-wide-rc-manifest.sdn
+          retention-days: 90
+      - name: Publish platform-wide RC prerelease
+        if: steps.policy.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          TARGET_COMMIT: ${{ needs.resolve.outputs.target_commit }}
+        run: |
+          set -euo pipefail
+          assets="build/platform-rc/platform-wide-rc-manifest.sdn"
+          for f in simple-bootstrap-*.spk simple-bootstrap-*.spk.sha256 simple-backends-*.tar.gz simple-backends-*.tar.gz.sha256; do
+            [ -f "$f" ] && assets="$assets $f"
+          done
+          # shellcheck disable=SC2086
+          gh release create "$TAG" --prerelease --target "$TARGET_COMMIT" \
+            --title "$TAG (platform-wide cross-compile RC)" \
+            --notes "Platform-wide cross-compile RC (simple binary + cross-compiled backend dynlibs; excludes Windows MSVC config and macOS) from exact commit $TARGET_COMMIT. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            $assets
