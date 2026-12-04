@@ -1256,6 +1256,13 @@ fn _ss_jir_scan_expr(
                     if not out_names.contains(n): out_names.push(n)
                 _: pass_dn
             for a in args: _ss_jir_scan_expr(a.value, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
+        ExprKind.DictLit(pairs):
+            for kv in pairs: _ss_jir_scan_expr(kv.1, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
+        ExprKind.Index(recv, idx):
+            _ss_jir_scan_expr(recv, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
+            _ss_jir_scan_expr(idx, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
+        ExprKind.Field(recv, _):
+            _ss_jir_scan_expr(recv, param_idx_by_name, shadowed, out_names, has_loop, body_param_uses)
         _: pass_dn
 
 fn _ss_jir_scan_stmts(
@@ -1925,11 +1932,17 @@ fn _ss_jir_compile_group_impl(
     var param_tys_by_name: Dict<text, [i64]> = {}
     var ret_ty_by_name: Dict<text, i64> = {}
     var mod_idx_by_name: Dict<text, i64> = {}
+    var eff_stmts_by_gi: [[Stmt]] = []
     var gi = 0
     while gi < group_indices.len():
         val fi = group_indices[gi]
         val fd = fn_descs[fi]
         val an = group_analyses[gi]
+        if not fd.body_expr.? and _ss_jir_stmts_have_dict(fd.body_stmts):
+            var sr_id_ctr: [i64] = [0]
+            eff_stmts_by_gi.push(_ss_jir_sr_rewrite_list(fd.body_stmts, {}, {}, sr_id_ctr, true))
+        else:
+            eff_stmts_by_gi.push(fd.body_stmts)
         mod_idx_by_name[fd.name] = gi
         var pt: [i64] = []
         if gi == 0:
@@ -2001,12 +2014,13 @@ fn _ss_jir_compile_group_impl(
                     return (false, SS_JIR_TY_NONE)
                 out_rt[0] = ert
             else:
-                _ss_jir_propagate_stmts(fd.body_stmts, fd.name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, out_rt, flags)
+                val f_stmts = eff_stmts_by_gi[gi]
+                _ss_jir_propagate_stmts(f_stmts, fd.name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, out_rt, flags)
                 if flags[1]:
                     state.coordinator.mark_rejected(reject_slot, "stmt-ty-conflict")
                     return (false, SS_JIR_TY_NONE)
-                if out_rt[0] == SS_JIR_TY_NONE and fd.body_stmts.len() > 0:
-                    match fd.body_stmts[fd.body_stmts.len() - 1].kind:
+                if out_rt[0] == SS_JIR_TY_NONE and f_stmts.len() > 0:
+                    match f_stmts[f_stmts.len() - 1].kind:
                         StmtKind.Expr(te):
                             val trt = _ss_jir_propagate_expr(te, fd.name, cur_param_idx_by_name, env_tys, seen_tys, ret_ty_by_name, param_tys_by_name, flags)
                             if flags[1]:
@@ -2060,12 +2074,13 @@ fn _ss_jir_compile_group_impl(
                 state.coordinator.mark_rejected(reject_slot, "strict-expr-ty-rejected")
                 return (false, SS_JIR_TY_NONE)
         else:
-            if not _ss_jir_infer_stmt_list(fd.body_stmts, env_tys, ret_ty_by_name, param_tys_by_name, strict_rt, seen_tys):
+            val f_stmts = eff_stmts_by_gi[gi]
+            if not _ss_jir_infer_stmt_list(f_stmts, env_tys, ret_ty_by_name, param_tys_by_name, strict_rt, seen_tys):
                 state.coordinator.mark_rejected(reject_slot, "strict-stmt-ty-rejected")
                 return (false, SS_JIR_TY_NONE)
             if strict_rt[0] == SS_JIR_TY_NONE:
-                if fd.body_stmts.len() > 0:
-                    match fd.body_stmts[fd.body_stmts.len() - 1].kind:
+                if f_stmts.len() > 0:
+                    match f_stmts[f_stmts.len() - 1].kind:
                         StmtKind.Expr(te):
                             val trt = _ss_jir_infer_expr_ty(te, env_tys, ret_ty_by_name, param_tys_by_name, seen_tys)
                             if trt != rty:
@@ -2112,7 +2127,7 @@ fn _ss_jir_compile_group_impl(
                 return (false, SS_JIR_TY_NONE)
             b.finish_block(jir_ret(er))
         else:
-            if not _ss_jir_emit_stmts(b, fd.body_stmts, rty):
+            if not _ss_jir_emit_stmts(b, eff_stmts_by_gi[gi], rty):
                 state.coordinator.mark_rejected(reject_slot, "lower-body-stmts")
                 return (false, SS_JIR_TY_NONE)
             if not b.all_returned:
@@ -2328,7 +2343,11 @@ fn _ss_jir_collect_vars_expr(e: Expr, reads: [text], writes: [text], locals: [te
             true
         ExprKind.DictLit(pairs):
             for kv in pairs:
-                if not _ss_jir_collect_vars_expr(kv.0, reads, writes, locals): return false
+                match kv.0.kind:
+                    ExprKind.Ident(_): pass_dn
+                    ExprKind.StringLit(_, interps_opt):
+                        if interps_opt.? and interps_opt.unwrap().len() > 0: return false
+                    _: return false
                 if not _ss_jir_collect_vars_expr(kv.1, reads, writes, locals): return false
             true
         ExprKind.If(c, tb, eb):
@@ -2418,6 +2437,585 @@ fn _ss_jir_collect_vars_stmts(stmts: [Stmt], reads: [text], writes: [text], loca
                 ok_all = false
     ok_all
 
+fn _ss_jir_sr_dict_key_text(e: Expr) -> text?:
+    match e.kind:
+        ExprKind.Ident(k):
+            if k != "": return Some(k)
+            None
+        ExprKind.StringLit(k, interps_opt):
+            if (not interps_opt.? or interps_opt.unwrap().len() == 0) and k != "": return Some(k)
+            None
+        _: None
+
+fn _ss_jir_sr_str_lit_key(e: Expr) -> text?:
+    match e.kind:
+        ExprKind.StringLit(k, interps_opt):
+            if (not interps_opt.? or interps_opt.unwrap().len() == 0) and k != "": return Some(k)
+            None
+        _: None
+
+fn _ss_jir_sr_check_expr_uses(e: Expr, vname: text, keys: [text], flags: [bool]):
+    # flags[0] = invalid_escape_or_reassign
+    if flags[0]: return
+    match e.kind:
+        ExprKind.Ident(n):
+            if n == vname:
+                flags[0] = true
+        ExprKind.Index(recv, idx):
+            match recv.kind:
+                ExprKind.Ident(rn):
+                    if rn == vname:
+                        val k_opt = _ss_jir_sr_str_lit_key(idx)
+                        if k_opt.? and keys.contains(k_opt.unwrap()):
+                            return
+                        flags[0] = true
+                        return
+                _: pass_dn
+            _ss_jir_sr_check_expr_uses(recv, vname, keys, flags)
+            _ss_jir_sr_check_expr_uses(idx, vname, keys, flags)
+        ExprKind.Field(recv, fld):
+            match recv.kind:
+                ExprKind.Ident(rn):
+                    if rn == vname:
+                        if keys.contains(fld):
+                            return
+                        flags[0] = true
+                        return
+                _: pass_dn
+            _ss_jir_sr_check_expr_uses(recv, vname, keys, flags)
+        ExprKind.Unary(_, inner) | ExprKind.ForceUnwrap(inner) | ExprKind.ExistsCheck(inner) | ExprKind.Cast(inner, _) | ExprKind.OptionalChain(inner, _):
+            _ss_jir_sr_check_expr_uses(inner, vname, keys, flags)
+        ExprKind.Binary(_, l, r) | ExprKind.NullCoalesce(l, r):
+            _ss_jir_sr_check_expr_uses(l, vname, keys, flags)
+            _ss_jir_sr_check_expr_uses(r, vname, keys, flags)
+        ExprKind.ArrayLit(xs) | ExprKind.TupleLit(xs):
+            for x in xs: _ss_jir_sr_check_expr_uses(x, vname, keys, flags)
+        ExprKind.DictLit(pairs):
+            for kv in pairs: _ss_jir_sr_check_expr_uses(kv.1, vname, keys, flags)
+        ExprKind.Assign(t, _, rhs):
+            var target_ok = false
+            match t.kind:
+                ExprKind.Index(recv, idx):
+                    match recv.kind:
+                        ExprKind.Ident(rn):
+                            if rn == vname:
+                                val k_opt = _ss_jir_sr_str_lit_key(idx)
+                                if k_opt.? and keys.contains(k_opt.unwrap()):
+                                    target_ok = true
+                                else:
+                                    flags[0] = true
+                                    return
+                        _: pass_dn
+                ExprKind.Field(recv, fld):
+                    match recv.kind:
+                        ExprKind.Ident(rn):
+                            if rn == vname:
+                                if keys.contains(fld):
+                                    target_ok = true
+                                else:
+                                    flags[0] = true
+                                    return
+                        _: pass_dn
+                _: pass_dn
+            if not target_ok:
+                _ss_jir_sr_check_expr_uses(t, vname, keys, flags)
+            _ss_jir_sr_check_expr_uses(rhs, vname, keys, flags)
+        ExprKind.If(c, tb, eb):
+            _ss_jir_sr_check_expr_uses(c, vname, keys, flags)
+            _ss_jir_sr_check_stmts_uses(tb.stmts, vname, keys, flags)
+            if eb.?: _ss_jir_sr_check_stmts_uses(eb.unwrap().stmts, vname, keys, flags)
+        ExprKind.IfChain(arms, eb):
+            for arm in arms:
+                _ss_jir_sr_check_expr_uses(arm.cond, vname, keys, flags)
+                _ss_jir_sr_check_stmts_uses(arm.then_.stmts, vname, keys, flags)
+            if eb.?: _ss_jir_sr_check_stmts_uses(eb.unwrap().stmts, vname, keys, flags)
+        ExprKind.Block(blk):
+            _ss_jir_sr_check_stmts_uses(blk.stmts, vname, keys, flags)
+        ExprKind.Call(callee, args):
+            match callee.kind:
+                ExprKind.Ident(_): pass_dn
+                _: _ss_jir_sr_check_expr_uses(callee, vname, keys, flags)
+            for a in args: _ss_jir_sr_check_expr_uses(a.value, vname, keys, flags)
+        ExprKind.Range(s_o, e_o, _, _):
+            if s_o.?: _ss_jir_sr_check_expr_uses(s_o.unwrap(), vname, keys, flags)
+            if e_o.?: _ss_jir_sr_check_expr_uses(e_o.unwrap(), vname, keys, flags)
+        ExprKind.IntLit(_) | ExprKind.FloatLit(_) | ExprKind.FloatLexeme(_) | ExprKind.BoolLit(_) | ExprKind.NilLit:
+            pass_dn
+        ExprKind.StringLit(_, interps_opt):
+            if interps_opt.?:
+                for itp in interps_opt.unwrap(): _ss_jir_sr_check_expr_uses(itp.expr, vname, keys, flags)
+        _:
+            flags[0] = true
+
+fn _ss_jir_sr_check_stmts_uses(stmts: [Stmt], vname: text, keys: [text], flags: [bool]):
+    for st in stmts:
+        if flags[0]: return
+        match st.kind:
+            StmtKind.Expr(e): _ss_jir_sr_check_expr_uses(e, vname, keys, flags)
+            StmtKind.Val(n, _, e):
+                if n == vname:
+                    flags[0] = true
+                    return
+                _ss_jir_sr_check_expr_uses(e, vname, keys, flags)
+            StmtKind.Var(n, _, oe):
+                if n == vname:
+                    flags[0] = true
+                    return
+                if oe.?: _ss_jir_sr_check_expr_uses(oe.unwrap(), vname, keys, flags)
+            StmtKind.Assign(t, _, rhs):
+                var target_ok = false
+                match t.kind:
+                    ExprKind.Index(recv, idx):
+                        match recv.kind:
+                            ExprKind.Ident(rn):
+                                if rn == vname:
+                                    val k_opt = _ss_jir_sr_str_lit_key(idx)
+                                    if k_opt.? and keys.contains(k_opt.unwrap()):
+                                        target_ok = true
+                                    else:
+                                        flags[0] = true
+                                        return
+                            _: pass_dn
+                    ExprKind.Field(recv, fld):
+                        match recv.kind:
+                            ExprKind.Ident(rn):
+                                if rn == vname:
+                                    if keys.contains(fld):
+                                        target_ok = true
+                                    else:
+                                        flags[0] = true
+                                        return
+                            _: pass_dn
+                    _: pass_dn
+                if not target_ok:
+                    _ss_jir_sr_check_expr_uses(t, vname, keys, flags)
+                _ss_jir_sr_check_expr_uses(rhs, vname, keys, flags)
+            StmtKind.While(c, b):
+                _ss_jir_sr_check_expr_uses(c, vname, keys, flags)
+                _ss_jir_sr_check_stmts_uses(b.stmts, vname, keys, flags)
+            StmtKind.For(vn, it, b):
+                if vn == vname:
+                    flags[0] = true
+                    return
+                _ss_jir_sr_check_expr_uses(it, vname, keys, flags)
+                _ss_jir_sr_check_stmts_uses(b.stmts, vname, keys, flags)
+            StmtKind.Return(oe):
+                if oe.?: _ss_jir_sr_check_expr_uses(oe.unwrap(), vname, keys, flags)
+            StmtKind.Break(_) | StmtKind.Continue(_):
+                pass_dn
+            _:
+                flags[0] = true
+
+fn _ss_jir_sr_rewrite_expr(e: Expr, sr_map: Dict<text, Dict<text, text>>) -> Expr:
+    var out = e
+    match e.kind:
+        ExprKind.Index(recv, idx):
+            match recv.kind:
+                ExprKind.Ident(rn):
+                    if sr_map.has(rn):
+                        val k_opt = _ss_jir_sr_str_lit_key(idx)
+                        if k_opt.?:
+                            val fmap = sr_map[rn]
+                            if fmap.has(k_opt.unwrap()):
+                                out.kind = ExprKind.Ident(fmap[k_opt.unwrap()])
+                                return out
+                _: pass_dn
+            out.kind = ExprKind.Index(_ss_jir_sr_rewrite_expr(recv, sr_map), _ss_jir_sr_rewrite_expr(idx, sr_map))
+            out
+        ExprKind.Field(recv, fld):
+            match recv.kind:
+                ExprKind.Ident(rn):
+                    if sr_map.has(rn):
+                        val fmap = sr_map[rn]
+                        if fmap.has(fld):
+                            out.kind = ExprKind.Ident(fmap[fld])
+                            return out
+                _: pass_dn
+            out.kind = ExprKind.Field(_ss_jir_sr_rewrite_expr(recv, sr_map), fld)
+            out
+        ExprKind.Unary(op, inner):
+            out.kind = ExprKind.Unary(op, _ss_jir_sr_rewrite_expr(inner, sr_map))
+            out
+        ExprKind.Binary(op, l, r):
+            out.kind = ExprKind.Binary(op, _ss_jir_sr_rewrite_expr(l, sr_map), _ss_jir_sr_rewrite_expr(r, sr_map))
+            out
+        ExprKind.Assign(t, op_opt, rhs):
+            out.kind = ExprKind.Assign(_ss_jir_sr_rewrite_expr(t, sr_map), op_opt, _ss_jir_sr_rewrite_expr(rhs, sr_map))
+            out
+        ExprKind.If(c, tb, eb):
+            var tb2 = tb
+            tb2.stmts = _ss_jir_sr_rewrite_list(tb.stmts, sr_map, {}, [0], false)
+            var eb2: Block? = None
+            if eb.?:
+                var ebv = eb.unwrap()
+                ebv.stmts = _ss_jir_sr_rewrite_list(ebv.stmts, sr_map, {}, [0], false)
+                eb2 = Some(ebv)
+            out.kind = ExprKind.If(_ss_jir_sr_rewrite_expr(c, sr_map), tb2, eb2)
+            out
+        ExprKind.IfChain(arms, eb):
+            var arms2: [IfArm] = []
+            for arm in arms:
+                var a2 = arm
+                a2.cond = _ss_jir_sr_rewrite_expr(arm.cond, sr_map)
+                var tb2 = arm.then_
+                tb2.stmts = _ss_jir_sr_rewrite_list(arm.then_.stmts, sr_map, {}, [0], false)
+                a2.then_ = tb2
+                arms2.push(a2)
+            var eb2: Block? = None
+            if eb.?:
+                var ebv = eb.unwrap()
+                ebv.stmts = _ss_jir_sr_rewrite_list(ebv.stmts, sr_map, {}, [0], false)
+                eb2 = Some(ebv)
+            out.kind = ExprKind.IfChain(arms2, eb2)
+            out
+        ExprKind.Call(callee, args):
+            var args2: [CallArg] = []
+            for a in args:
+                var a2 = a
+                a2.value = _ss_jir_sr_rewrite_expr(a.value, sr_map)
+                args2.push(a2)
+            out.kind = ExprKind.Call(callee, args2)
+            out
+        _:
+            out
+
+fn _ss_jir_sr_clone_map(m: Dict<text, Dict<text, text>>) -> Dict<text, Dict<text, text>>:
+    var c: Dict<text, Dict<text, text>> = {}
+    for k in m.keys():
+        c[k] = m[k]
+    c
+
+fn _ss_jir_sr_rewrite_list(
+    stmts: [Stmt],
+    parent_map: Dict<text, Dict<text, text>>,
+    forbidden: Dict<text, bool>,
+    id_ctr: [i64],
+    allow_top_scalar: bool
+) -> [Stmt]:
+    var sr_map = _ss_jir_sr_clone_map(parent_map)
+    var out: [Stmt] = []
+    var i = 0
+    while i < stmts.len():
+        val st = stmts[i]
+        var st_out = st
+        var replaced = false
+        match st.kind:
+            StmtKind.Val(vn, _, rhs_e):
+                if allow_top_scalar and not vn.starts_with("__ss_sr_") and not forbidden.has(vn) and not sr_map.has(vn):
+                    match rhs_e.kind:
+                        ExprKind.DictLit(pairs):
+                            if pairs.len() >= 1 and pairs.len() <= 8:
+                                var keys: [text] = []
+                                var vals: [Expr] = []
+                                var ok_pairs = true
+                                for kv in pairs:
+                                    val k_opt = _ss_jir_sr_dict_key_text(kv.0)
+                                    if not k_opt.? or keys.contains(k_opt.unwrap()):
+                                        ok_pairs = false
+                                        break
+                                    val kname = k_opt.unwrap()
+                                    var self_ref: [bool] = [false]
+                                    _ss_jir_sr_check_expr_uses(kv.1, vn, [], self_ref)
+                                    if self_ref[0]:
+                                        ok_pairs = false
+                                        break
+                                    keys.push(kname)
+                                    vals.push(kv.1)
+                                if ok_pairs:
+                                    var tail: [Stmt] = []
+                                    var j = i + 1
+                                    while j < stmts.len():
+                                        tail.push(stmts[j])
+                                        j = j + 1
+                                    var use_flags: [bool] = [false]
+                                    _ss_jir_sr_check_stmts_uses(tail, vn, keys, use_flags)
+                                    if not use_flags[0]:
+                                        val uid = id_ctr[0]
+                                        id_ctr[0] = uid + 1
+                                        var fmap: Dict<text, text> = {}
+                                        var ki = 0
+                                        while ki < keys.len():
+                                            val sr_v = "__ss_sr_{uid}_{ki}"
+                                            fmap[keys[ki]] = sr_v
+                                            val rw_val = _ss_jir_sr_rewrite_expr(vals[ki], sr_map)
+                                            var synth_st = st
+                                            synth_st.kind = StmtKind.Var(sr_v, None, Some(rw_val))
+                                            out.push(synth_st)
+                                            ki = ki + 1
+                                        sr_map[vn] = fmap
+                                        replaced = true
+                        _: pass_dn
+                if not replaced:
+                    match st.kind:
+                        StmtKind.Val(v2, t2, e2):
+                            st_out.kind = StmtKind.Val(v2, t2, _ss_jir_sr_rewrite_expr(e2, sr_map))
+                        _: pass_dn
+                    out.push(st_out)
+            StmtKind.Var(vn, ty_opt, oe):
+                if allow_top_scalar and not vn.starts_with("__ss_sr_") and not forbidden.has(vn) and not sr_map.has(vn) and oe.?:
+                    val rhs_e = oe.unwrap()
+                    match rhs_e.kind:
+                        ExprKind.DictLit(pairs):
+                            if pairs.len() >= 1 and pairs.len() <= 8:
+                                var keys: [text] = []
+                                var vals: [Expr] = []
+                                var ok_pairs = true
+                                for kv in pairs:
+                                    val k_opt = _ss_jir_sr_dict_key_text(kv.0)
+                                    if not k_opt.? or keys.contains(k_opt.unwrap()):
+                                        ok_pairs = false
+                                        break
+                                    var self_ref: [bool] = [false]
+                                    _ss_jir_sr_check_expr_uses(kv.1, vn, [], self_ref)
+                                    if self_ref[0]:
+                                        ok_pairs = false
+                                        break
+                                    keys.push(k_opt.unwrap())
+                                    vals.push(kv.1)
+                                if ok_pairs:
+                                    var tail: [Stmt] = []
+                                    var j = i + 1
+                                    while j < stmts.len():
+                                        tail.push(stmts[j])
+                                        j = j + 1
+                                    var use_flags: [bool] = [false]
+                                    _ss_jir_sr_check_stmts_uses(tail, vn, keys, use_flags)
+                                    if not use_flags[0]:
+                                        val uid = id_ctr[0]
+                                        id_ctr[0] = uid + 1
+                                        var fmap: Dict<text, text> = {}
+                                        var ki = 0
+                                        while ki < keys.len():
+                                            val sr_v = "__ss_sr_{uid}_{ki}"
+                                            fmap[keys[ki]] = sr_v
+                                            val rw_val = _ss_jir_sr_rewrite_expr(vals[ki], sr_map)
+                                            var synth_st = st
+                                            synth_st.kind = StmtKind.Var(sr_v, None, Some(rw_val))
+                                            out.push(synth_st)
+                                            ki = ki + 1
+                                        sr_map[vn] = fmap
+                                        replaced = true
+                        _: pass_dn
+                if not replaced:
+                    val oe2: Expr? = if oe.?: Some(_ss_jir_sr_rewrite_expr(oe.unwrap(), sr_map)) else: None
+                    st_out.kind = StmtKind.Var(vn, ty_opt, oe2)
+                    out.push(st_out)
+            StmtKind.Expr(e):
+                st_out.kind = StmtKind.Expr(_ss_jir_sr_rewrite_expr(e, sr_map))
+                out.push(st_out)
+            StmtKind.Assign(t, op_opt, rhs):
+                st_out.kind = StmtKind.Assign(_ss_jir_sr_rewrite_expr(t, sr_map), op_opt, _ss_jir_sr_rewrite_expr(rhs, sr_map))
+                out.push(st_out)
+            StmtKind.While(c, b):
+                var b2 = b
+                b2.stmts = _ss_jir_sr_rewrite_list(b.stmts, sr_map, forbidden, id_ctr, true)
+                st_out.kind = StmtKind.While(_ss_jir_sr_rewrite_expr(c, sr_map), b2)
+                out.push(st_out)
+            StmtKind.For(vn, it, b):
+                var b2 = b
+                b2.stmts = _ss_jir_sr_rewrite_list(b.stmts, sr_map, forbidden, id_ctr, true)
+                st_out.kind = StmtKind.For(vn, _ss_jir_sr_rewrite_expr(it, sr_map), b2)
+                out.push(st_out)
+            StmtKind.Return(oe):
+                val oe2: Expr? = if oe.?: Some(_ss_jir_sr_rewrite_expr(oe.unwrap(), sr_map)) else: None
+                st_out.kind = StmtKind.Return(oe2)
+                out.push(st_out)
+            _:
+                out.push(st_out)
+        i = i + 1
+    out
+
+fn _ss_jir_expr_has_dict(e: Expr) -> bool:
+    match e.kind:
+        ExprKind.DictLit(_): true
+        ExprKind.Unary(_, inner): _ss_jir_expr_has_dict(inner)
+        ExprKind.Binary(_, l, r) | ExprKind.Assign(l, _, r): _ss_jir_expr_has_dict(l) or _ss_jir_expr_has_dict(r)
+        ExprKind.If(c, tb, eb):
+            if _ss_jir_expr_has_dict(c) or _ss_jir_stmts_have_dict(tb.stmts): return true
+            if eb.?: return _ss_jir_stmts_have_dict(eb.unwrap().stmts)
+            false
+        ExprKind.IfChain(arms, eb):
+            for arm in arms:
+                if _ss_jir_expr_has_dict(arm.cond) or _ss_jir_stmts_have_dict(arm.then_.stmts): return true
+            if eb.?: return _ss_jir_stmts_have_dict(eb.unwrap().stmts)
+            false
+        ExprKind.Block(blk): _ss_jir_stmts_have_dict(blk.stmts)
+        _: false
+
+fn _ss_jir_stmts_have_dict(stmts: [Stmt]) -> bool:
+    for st in stmts:
+        match st.kind:
+            StmtKind.Val(_, _, e):
+                if _ss_jir_expr_has_dict(e): return true
+            StmtKind.Var(_, _, oe):
+                if oe.? and _ss_jir_expr_has_dict(oe.unwrap()): return true
+            StmtKind.Expr(e):
+                if _ss_jir_expr_has_dict(e): return true
+            StmtKind.While(c, b):
+                if _ss_jir_expr_has_dict(c) or _ss_jir_stmts_have_dict(b.stmts): return true
+            StmtKind.For(_, it, b):
+                if _ss_jir_expr_has_dict(it) or _ss_jir_stmts_have_dict(b.stmts): return true
+            StmtKind.Assign(_, _, r):
+                if _ss_jir_expr_has_dict(r): return true
+            _: pass_dn
+    false
+
+fn _ss_jir_scalarize_loop_stmt(loop_stmt: Stmt, ext_names: [text]) -> Stmt:
+    if not _ss_jir_stmts_have_dict([loop_stmt]):
+        return loop_stmt
+    var forb: Dict<text, bool> = {}
+    for en in ext_names:
+        forb[en] = true
+    var id_ctr: [i64] = [0]
+    val res = _ss_jir_sr_rewrite_list([loop_stmt], {}, forb, id_ctr, true)
+    if res.len() == 1: res[0] else: loop_stmt
+
+fn _ss_jir_step_const_int(rhs: Expr) -> i64?:
+    match rhs.kind:
+        ExprKind.IntLit(v):
+            if v > 0: return Some(v)
+            None
+        _: None
+
+fn _ss_jir_match_while_counter_step(st: Stmt, cnt_name: text) -> i64?:
+    var target_opt: Expr? = None
+    var op_opt: AssignOp? = None
+    var rhs_opt: Expr? = None
+    match st.kind:
+        StmtKind.Assign(t, oo, r):
+            target_opt = Some(t)
+            op_opt = oo
+            rhs_opt = Some(r)
+        StmtKind.Expr(e):
+            match e.kind:
+                ExprKind.Assign(t, oo, r):
+                    target_opt = Some(t)
+                    op_opt = oo
+                    rhs_opt = Some(r)
+                _: return None
+        _: return None
+    val t = target_opt.unwrap()
+    val rhs = rhs_opt.unwrap()
+    match t.kind:
+        ExprKind.Ident(vn):
+            if vn != cnt_name: return None
+            if op_opt.?:
+                match op_opt.unwrap():
+                    AssignOp.Add: return _ss_jir_step_const_int(rhs)
+                    _: return None
+            match rhs.kind:
+                ExprKind.Binary(op, l, r):
+                    match op:
+                        BinOp.Add:
+                            match l.kind:
+                                ExprKind.Ident(ln):
+                                    if ln == cnt_name: return _ss_jir_step_const_int(r)
+                                    None
+                                _: None
+                        _: None
+                _: None
+        _: None
+
+fn _ss_jir_stmt_writes_name(st: Stmt, target_name: text) -> bool:
+    var r: [text] = []
+    var w: [text] = []
+    var l: [text] = []
+    val ok = _ss_jir_collect_vars_stmts([st], r, w, l)
+    not ok or w.contains(target_name)
+
+fn _ss_jir_stmts_have_continue(stmts: [Stmt]) -> bool:
+    for st in stmts:
+        match st.kind:
+            StmtKind.Continue(_): return true
+            StmtKind.Expr(e):
+                match e.kind:
+                    ExprKind.If(_, tb, eb):
+                        if _ss_jir_stmts_have_continue(tb.stmts): return true
+                        if eb.? and _ss_jir_stmts_have_continue(eb.unwrap().stmts): return true
+                    ExprKind.IfChain(arms, eb):
+                        for arm in arms:
+                            if _ss_jir_stmts_have_continue(arm.then_.stmts): return true
+                        if eb.? and _ss_jir_stmts_have_continue(eb.unwrap().stmts): return true
+                    _: pass_dn
+            _: pass_dn
+    false
+
+fn _ss_jir_match_while_counter(
+    cond: Expr,
+    body_stmts: [Stmt],
+    w0: text,
+    w1: text,
+    ext_names: [text],
+    ext_kinds: [text],
+    ext_ints: [i64]
+) -> (bool, text, text, i64):
+    # Returns (ok, acc_name, cnt_name, cnt_end)
+    if _ss_jir_stmts_have_continue(body_stmts) or body_stmts.len() == 0:
+        return (false, "", "", 0)
+    var is_lt = false
+    var is_le = false
+    var lhs_name = ""
+    var lim_expr_opt: Expr? = None
+    match cond.kind:
+        ExprKind.Binary(op, l, r):
+            match l.kind:
+                ExprKind.Ident(ln): lhs_name = ln
+                _: return (false, "", "", 0)
+            match op:
+                BinOp.Lt: is_lt = true
+                BinOp.LtEq: is_le = true
+                _: return (false, "", "", 0)
+            lim_expr_opt = Some(r)
+        _: return (false, "", "", 0)
+    var cnt_name = ""
+    var acc_name = ""
+    if lhs_name == w0 and w1 != w0:
+        cnt_name = w0
+        acc_name = w1
+    elif lhs_name == w1 and w0 != w1:
+        cnt_name = w1
+        acc_name = w0
+    else:
+        return (false, "", "", 0)
+    # Require cnt written exactly once at top level of body_stmts via += step
+    var step_val: i64 = -1
+    var found_step = false
+    for st in body_stmts:
+        val s_opt = _ss_jir_match_while_counter_step(st, cnt_name)
+        if s_opt.?:
+            if found_step:
+                return (false, "", "", 0)
+            found_step = true
+            step_val = s_opt.unwrap()
+        elif _ss_jir_stmt_writes_name(st, cnt_name):
+            return (false, "", "", 0)
+    if not found_step or step_val <= 0:
+        return (false, "", "", 0)
+    # Resolve init value and limit
+    var init_idx = -1
+    var ei = 0
+    while ei < ext_names.len():
+        if ext_names[ei] == cnt_name:
+            init_idx = ei
+            break
+        ei = ei + 1
+    if init_idx < 0 or ext_kinds[init_idx] != "int":
+        return (false, "", "", 0)
+    val c0 = ext_ints[init_idx]
+    val lim_opt = _ss_jir_eval_top_bound_int(lim_expr_opt, 0, acc_name, cnt_name, ext_names, ext_kinds, ext_ints)
+    if not lim_opt.?:
+        return (false, "", "", 0)
+    val lim_v = lim_opt.unwrap()
+    val diff = lim_v - c0
+    var iters: i64 = 0
+    if is_lt:
+        if diff > 0:
+            iters = (diff + step_val - 1) / step_val
+    elif is_le:
+        if diff >= 0:
+            iters = (diff / step_val) + 1
+    (true, acc_name, cnt_name, c0 + iters * step_val)
+
 @allow(primitive_api) # reason: transports top-level loop JIR execution outcome and optional for-loop index writeback
 pub struct SsJirTopLoopResult:
     handled: bool
@@ -2483,8 +3081,14 @@ fn _ss_jir_top_stmts_scan(stmts: [Stmt], forbidden_assign: text) -> (bool, bool)
     var has_break = false
     for st in stmts:
         match st.kind:
-            StmtKind.Val(_, _, _) | StmtKind.Var(_, _, _) | StmtKind.Return(_) | StmtKind.For(_, _, _):
+            StmtKind.Return(_) | StmtKind.For(_, _, _):
                 has_unsafe = true
+            StmtKind.Val(vn, _, e):
+                if not vn.starts_with("__ss_sr_") or _ss_jir_top_expr_has_unsafe(e, forbidden_assign):
+                    has_unsafe = true
+            StmtKind.Var(vn, _, oe):
+                if not vn.starts_with("__ss_sr_") or not oe.? or _ss_jir_top_expr_has_unsafe(oe.unwrap(), forbidden_assign):
+                    has_unsafe = true
             StmtKind.Break(_):
                 has_break = true
             StmtKind.Continue(_):
@@ -2636,14 +3240,16 @@ pub fn ss_jir_try_top_loop(
 ) -> SsJirTopLoopResult:
     if not state.coordinator.hotspot.config.allow_jit:
         return _ss_jir_top_loop_noop()
+    val opt_loop_stmt = _ss_jir_scalarize_loop_stmt(loop_stmt, ext_names)
     var is_for_or_while = false
     var is_for = false
     var for_vn = ""
     var for_s_opt: Expr? = None
     var for_e_opt: Expr? = None
     var for_inc = false
+    var while_cond_opt: Expr? = None
     var body_stmts_chk: [Stmt] = []
-    match loop_stmt.kind:
+    match opt_loop_stmt.kind:
         StmtKind.For(vn, it, body):
             match it.kind:
                 ExprKind.Range(s_o, e_o, inc, st_o):
@@ -2658,6 +3264,7 @@ pub fn ss_jir_try_top_loop(
                 _: pass_dn
         StmtKind.While(cond, body):
             is_for_or_while = true
+            while_cond_opt = Some(cond)
             body_stmts_chk = body.stmts
             if _ss_jir_top_expr_has_unsafe(cond, ""):
                 return _ss_jir_top_loop_noop()
@@ -2672,8 +3279,8 @@ pub fn ss_jir_try_top_loop(
     var reads: [text] = []
     var writes: [text] = []
     var loop_locals: [text] = []
-    val ok_loop_vars = _ss_jir_collect_vars_stmts([loop_stmt], reads, writes, loop_locals)
-    if not ok_loop_vars or writes.len() != 1:
+    val ok_loop_vars = _ss_jir_collect_vars_stmts([opt_loop_stmt], reads, writes, loop_locals)
+    if not ok_loop_vars or writes.len() == 0 or writes.len() > 2:
         return _ss_jir_top_loop_noop()
 
     var tail_reads: [text] = []
@@ -2683,24 +3290,38 @@ pub fn ss_jir_try_top_loop(
     if not ok_tail_vars or not _ss_jir_tail_stmts_safe(tail_stmts):
         return _ss_jir_top_loop_noop()
 
-    val acc_name = writes[0]
+    var acc_name = ""
     var for_vn_out = ""
     var has_for_val = false
     var for_var_end: i64 = 0
-    if is_for:
-        if has_break or for_vn == acc_name or tail_reads.contains(for_vn):
+    if writes.len() == 1:
+        acc_name = writes[0]
+        if is_for:
+            if has_break or for_vn == acc_name or tail_reads.contains(for_vn):
+                return _ss_jir_top_loop_noop()
+            val sv_opt = _ss_jir_eval_top_bound_int(for_s_opt, 0, acc_name, for_vn, ext_names, ext_kinds, ext_ints)
+            val ev_opt = _ss_jir_eval_top_bound_int(for_e_opt, 0, acc_name, for_vn, ext_names, ext_kinds, ext_ints)
+            if not sv_opt.? or not ev_opt.? or not for_e_opt.?:
+                return _ss_jir_top_loop_noop()
+            val sv = sv_opt.unwrap()
+            val ev = ev_opt.unwrap()
+            val ran_any = if for_inc: ev >= sv else: ev > sv
+            if ran_any:
+                for_vn_out = for_vn
+                has_for_val = true
+                for_var_end = if for_inc: ev else: ev - 1
+    else:
+        if is_for or has_break or not while_cond_opt.?:
             return _ss_jir_top_loop_noop()
-        val sv_opt = _ss_jir_eval_top_bound_int(for_s_opt, 0, acc_name, for_vn, ext_names, ext_kinds, ext_ints)
-        val ev_opt = _ss_jir_eval_top_bound_int(for_e_opt, 0, acc_name, for_vn, ext_names, ext_kinds, ext_ints)
-        if not sv_opt.? or not ev_opt.? or not for_e_opt.?:
+        val (ok_wc, wc_acc, wc_cnt, wc_end) = _ss_jir_match_while_counter(
+            while_cond_opt.unwrap(), body_stmts_chk, writes[0], writes[1], ext_names, ext_kinds, ext_ints
+        )
+        if not ok_wc:
             return _ss_jir_top_loop_noop()
-        val sv = sv_opt.unwrap()
-        val ev = ev_opt.unwrap()
-        val ran_any = if for_inc: ev >= sv else: ev > sv
-        if ran_any:
-            for_vn_out = for_vn
-            has_for_val = true
-            for_var_end = if for_inc: ev else: ev - 1
+        acc_name = wc_acc
+        for_vn_out = wc_cnt
+        has_for_val = true
+        for_var_end = wc_end
 
     var p_names: [text] = []
     for r in reads:
@@ -2756,7 +3377,7 @@ pub fn ss_jir_try_top_loop(
         synth_descs.push(SsJirFnDesc(
             name: synth_name,
             params: p_names,
-            body_stmts: [loop_stmt, ret_stmt],
+            body_stmts: [opt_loop_stmt, ret_stmt],
             body_expr: None,
             has_ast: true,
             closure_env_id: -1,

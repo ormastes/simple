@@ -367,3 +367,35 @@ describe "Web Script Engines Native AgentScript & Performance":
         expect(jir_fmt.0).to_equal(true)
         expect(jir_fmt.1).to_equal(["4", "3.5", "4|3.5"])
         expect(jir_fmt.1).to_equal(ast_fmt.1)
+
+    it "promotes JS pair20k_mono, poly4_20k, and array-push/object workloads natively with zero deopts or scans":
+        # @req REQ-WEB-PERF-001
+        step("Warm up JS pair20k_mono, poly4_20k, and stepCalc array-push bytecode path")
+        val logger = JsLogger.new("web-script-perf-pair-poly", LogLevel.Error)
+        var interp = JsInterpreter.new(logger)
+        interp.execution_step_budget = 60000000
+        val setup_src =
+            "function Pair(x, y) { this.x = x; this.y = y; } " +
+            "function runPair() { var s = 0; for (var i = 0; i < 20000; i = i + 1) { var p = new Pair(i, i + 1); s = s + p.x + p.y; } return s; } " +
+            "function readX(o) { return o.x; } " +
+            "function runPoly() { var a = [ { x: 1 }, { a: 1, x: 2 }, { b: 1, c: 2, x: 3 }, { d: 1, e: 2, f: 3, x: 4 } ]; var s = 0; for (var i = 0; i < 20000; i = i + 1) { s = s + readX(a[i & 3]); } return s; } " +
+            "function stepCalc(seed, n) { var acc = 0; var arr = []; for (var i = 0; i < n; i++) { var v = (i * 3 + seed) % 17; if (v > 5) { acc += v * 2 - 1; } else { acc += v + 1; } arr.push(v); } var obj = { total: acc, tag: 'ok-' + String(arr.length) }; return obj.tag + ':' + String(obj.total); }"
+        val call_src = "var r = runPair() + ':' + runPoly() + ':' + stepCalc(4, 25);"
+        val _ = interp.execute(JsParser.new(setup_src, logger).parse_program().unwrap())
+        val cp = JsParser.new(call_src, logger).parse_program().unwrap()
+        val _ = interp.execute(cp)
+        val calls_pre = interp.jir_state.coordinator.jit_native_calls
+        val pre_pair = _js_fn_entries(interp, "runPair")
+        val pre_poly = _js_fn_entries(interp, "runPoly")
+        val t0 = time_now_unix_micros()
+        val res = interp.execute(cp)
+        val dt_warm = time_now_unix_micros() - t0
+        expect(res.is_ok()).to_equal(true)
+        expect(js_to_string(interp.lookup_global_value("r").unwrap())).to_equal("400000000:50000:ok-25:369")
+        expect(interp.jir_state.coordinator.jit_native_calls > calls_pre).to_equal(true)
+        expect(interp.jir_state.coordinator.jit_deopt_count).to_equal(0)
+        expect(interp.object_store.scan_ops).to_equal(0)
+        expect(_js_fn_entries(interp, "runPair") > pre_pair and pre_pair > 0).to_equal(true)
+        expect(_js_fn_entries(interp, "runPoly") > pre_poly and pre_poly > 0).to_equal(true)
+        expect(dt_warm < 2000000).to_equal(true)
+        interp.close()

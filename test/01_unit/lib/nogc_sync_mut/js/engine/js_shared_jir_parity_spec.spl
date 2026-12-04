@@ -355,3 +355,54 @@ describe "JS bytecode -> shared JIR v1 parity and fail-closed gates":
                 expect("parse3: {e.message}").to_equal("")
         expect(interp.jir_state.analysis_cache_hits).to_be_greater_than(hits_first)
         interp.close()
+
+    it "scalarizes Pair constructors, object literals, and polymorphic readX arrays in JIR with fail-closed guards":
+        _expect_jir_parity(
+            "function Pair(x, y) { this.x = x; this.y = y; } function runPair() { var s = 0; for (var i = 0; i < 20000; i = i + 1) { var p = new Pair(i, i + 1); s = s + p.x + p.y; } return s; } var r = '' + runPair();",
+            "400000000",
+            true
+        )
+        _expect_jir_parity(
+            "function runLit() { var s = 0; for (var i = 0; i < 200; i = i + 1) { var p = { x: i, y: i + 1 }; s = s + p.x + p.y; } return s; } var r = '' + runLit();",
+            "40000",
+            true
+        )
+        _expect_jir_parity(
+            "function readX(o) { return o.x; } function runPoly() { var a = [ { x: 1 }, { a: 1, x: 2 }, { b: 1, c: 2, x: 3 }, { d: 1, e: 2, f: 3, x: 4 } ]; var s = 0; for (var i = 0; i < 20000; i = i + 1) { s = s + readX(a[i & 3]); } return s; } var r = '' + runPoly();",
+            "50000",
+            true
+        )
+        # Out-of-bounds element access traps via WEB_JIR_TRAP_DEOPT after OSR promotion and matches bytecode
+        val oob_src = "function readX(o) { return o.x; } function runOob() { var a = [ { x: 1 }, { x: 2 } ]; var s = 0; for (var i = 0; i < 60; i = i + 1) { var e = a[i < 40 ? (i & 1) : 99]; s = s + (e ? readX(e) : 10); } return s; } var r = '' + runOob();"
+        val (bc_oob, _, _, _, _, _) = _run_js(oob_src, false, 0)
+        val (jir_oob, _, _, _, _, _) = _run_js(oob_src, true, 0)
+        expect(bc_oob).to_equal("260")
+        expect(jir_oob).to_equal(bc_oob)
+        # Dynamic readX OOB via literal array directly inside OSR loop (deopt at i=40)
+        val direct_oob_src = "function runOob2() { var a = [ { x: 3 }, { x: 5 } ]; var s = 0; for (var i = 0; i < 60; i = i + 1) { s = s + a[i < 40 ? (i & 1) : 99].x; } return s; } var r = '' + runOob2();"
+        val (bc_oob2, _, _, _, _, _) = _run_js(direct_oob_src, false, 0)
+        val (jir_oob2, _, _, _, deopt_oob2, _) = _run_js(direct_oob_src, true, 0)
+        expect(jir_oob2).to_equal(bc_oob2)
+        expect(deopt_oob2 > 0).to_equal(true)
+        # Escaping constructor instance and overriding constructor return fall back safely
+        _expect_jir_parity(
+            "function Pair(x, y) { this.x = x; this.y = y; } function mk() { var p = new Pair(3, 4); return p; } function test() { var t = 0; for (var i = 0; i < 10; i++) { t += mk().x; } return t; } var r = '' + test();",
+            "30",
+            false
+        )
+        _expect_jir_parity(
+            "function Prim(x) { this.x = x; return 99; } function runPrim() { var s = 0; for (var i = 0; i < 10; i++) { s += new Prim(i).x; } return s; } var r = '' + runPrim();",
+            "45",
+            false
+        )
+        _expect_jir_parity(
+            "var ext_cnt = 0; function Ext(x) { this.x = x; ext_cnt += 1; } function runExt() { var s = 0; for (var i = 0; i < 10; i++) { s += new Ext(i).x; } return s + ext_cnt; } var r = '' + runExt();",
+            "55",
+            false
+        )
+        # Prototype accessor invalidation mid-session preserves setter semantics
+        _expect_jir_parity(
+            "function Pair(x, y) { this.x = x; this.y = y; } function runPair() { var s = 0; for (var i = 0; i < 100; i = i + 1) { var p = new Pair(i, i + 1); s = s + p.x + p.y; } return s; } runPair(); Object.defineProperty(Pair.prototype, 'x', { set: function(v) { this._x = v * 2; }, get: function() { return this._x; } }); var r = '' + runPair();",
+            "14950",
+            false
+        )

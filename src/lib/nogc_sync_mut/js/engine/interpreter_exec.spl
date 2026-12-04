@@ -12,8 +12,133 @@ use std.js.engine.interpreter_types.{JS_MAX_NESTING, Environment, EnvironmentSta
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.bytecode_tier.{js_compile_script}
+use std.nogc_sync_mut.js.engine.js_jir_lower.{js_jir_try_call}
+use std.jit.web_jir_executor.{WebJirCallKind}
 use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter, _js_is_polyfilled_builtin}
+
+val _EXEC_EMPTY_ARGS: [JsValue] = []
+
+fn _js_expr_exact_sig(expr: JsExpression, budget: [i64]) -> text:
+    if budget[0] <= 0:
+        return ""
+    budget[0] = budget[0] - 1
+    match expr:
+        JsExpression.Literal(v):
+            match v:
+                JsValue.Number(n): "N({n})"
+                JsValue.String(s): "S({s.len()}:{s})"
+                JsValue.Boolean(b): if b: "B1" else: "B0"
+                JsValue.Undefined: "U"
+                JsValue.Null: "Z"
+                _: ""
+        JsExpression.Identifier(name): "I({name.len()}:{name})"
+        JsExpression.Binary(op, l, r):
+            val ls = _js_expr_exact_sig(l, budget)
+            if ls == "": return ""
+            val rs = _js_expr_exact_sig(r, budget)
+            if rs == "": return ""
+            "({op},{ls},{rs})"
+        JsExpression.Unary(op, inner):
+            val ins = _js_expr_exact_sig(inner, budget)
+            if ins == "": return ""
+            "U({op},{ins})"
+        JsExpression.Call(callee, args):
+            if args.len() > 6: return ""
+            val cs = _js_expr_exact_sig(callee, budget)
+            if cs == "": return ""
+            var out = "C({cs},{args.len()}"
+            var ai = 0
+            while ai < args.len():
+                val asig = _js_expr_exact_sig(args[ai], budget)
+                if asig == "": return ""
+                out = out + "," + asig
+                ai = ai + 1
+            out + ")"
+        JsExpression.Member(obj, prop):
+            val os = _js_expr_exact_sig(obj, budget)
+            if os == "": return ""
+            "M({os},{prop.len()}:{prop})"
+        _: ""
+
+fn _js_stmt_exact_sig(stmt: JsStatement, budget: [i64]) -> text:
+    if budget[0] <= 0:
+        return ""
+    budget[0] = budget[0] - 1
+    match stmt:
+        JsStatement.VarHoist(names):
+            var out = "VH({names.len()}"
+            for n in names:
+                out = out + ",{n.len()}:{n}"
+            out + ")"
+        JsStatement.VarDecl(name, init):
+            val es = _js_expr_exact_sig(init, budget)
+            if es == "": return ""
+            "VD({name.len()}:{name},{es})"
+        JsStatement.ExprStmt(expr):
+            val es = _js_expr_exact_sig(expr, budget)
+            if es == "": return ""
+            "ES({es})"
+        _: ""
+
+fn _js_program_exact_sig(program: [JsStatement]) -> text:
+    if program.len() == 0 or program.len() > 4:
+        return ""
+    var budget: [i64] = [32]
+    var out = "P{program.len()}:"
+    var i = 0
+    while i < program.len():
+        val ss = _js_stmt_exact_sig(program[i], budget)
+        if ss == "": return ""
+        out = out + ss + ";"
+        i = i + 1
+    out
+
+fn _js_match_fast_call(expr: JsExpression) -> (bool, bool, text, text, [JsValue]):
+    # Returns (matched, has_prefix, prefix, fn_name, literal_args)
+    var has_prefix = false
+    var prefix = ""
+    var call_expr = expr
+    match expr:
+        JsExpression.Binary(op, l, r):
+            if op != "+":
+                return (false, false, "", "", _EXEC_EMPTY_ARGS)
+            match l:
+                JsExpression.Literal(lv):
+                    match lv:
+                        JsValue.String(sv):
+                            has_prefix = true
+                            prefix = sv
+                            call_expr = r
+                        _: return (false, false, "", "", _EXEC_EMPTY_ARGS)
+                _: return (false, false, "", "", _EXEC_EMPTY_ARGS)
+        _: pass_dn
+    match call_expr:
+        JsExpression.Call(callee, args):
+            if args.len() > 6:
+                return (false, false, "", "", _EXEC_EMPTY_ARGS)
+            var fn_name = ""
+            match callee:
+                JsExpression.Identifier(cname):
+                    fn_name = cname
+                _: return (false, false, "", "", _EXEC_EMPTY_ARGS)
+            if fn_name == "eval" or fn_name == "this" or fn_name == "arguments":
+                return (false, false, "", "", _EXEC_EMPTY_ARGS)
+            var arg_vals: [JsValue] = []
+            if args.len() > 0:
+                var ai = 0
+                while ai < args.len():
+                    match args[ai]:
+                        JsExpression.Literal(av):
+                            match av:
+                                JsValue.Number(_): arg_vals.push(av)
+                                JsValue.Boolean(_): arg_vals.push(av)
+                                _: return (false, false, "", "", _EXEC_EMPTY_ARGS)
+                        _: return (false, false, "", "", _EXEC_EMPTY_ARGS)
+                    ai = ai + 1
+            return (true, has_prefix, prefix, fn_name, arg_vals)
+        _:
+            return (false, false, "", "", _EXEC_EMPTY_ARGS)
 
 fn _stmt_is_lexical_decl(stmt: JsStatement) -> bool:
     match stmt:
@@ -70,11 +195,87 @@ impl JsInterpreter:
         var result = JsValue.Undefined
         var compiled_ran = false
         if self.bytecode.enabled:
-            match js_compile_script(program):
-                Some(script_code):
+            if self.jir_state.coordinator.hotspot.config.allow_jit and self.env_stack.frames.len() > 0 and (program.len() == 1 or program.len() == 2):
+                var idx_stmt = 0
+                var hoist_ok = true
+                if program.len() == 2:
+                    match program[0]:
+                        JsStatement.VarHoist(hnames):
+                            idx_stmt = 1
+                            for hn in hnames:
+                                if hn == "this" or hn == "arguments" or self._is_unforgeable_host_global(hn) or self._host_global_attached(hn):
+                                    hoist_ok = false
+                                    break
+                        _: hoist_ok = false
+                if hoist_ok:
+                    var is_var_decl = false
+                    var bind_name = ""
+                    var rhs_opt: Option<JsExpression> = None
+                    match program[idx_stmt]:
+                        JsStatement.VarDecl(vname, init_e):
+                            if vname != "this" and vname != "arguments" and not self.env_stack.has_global_lexical(vname) and not self.env_stack.global_const.has(vname) and not self._is_unforgeable_host_global(vname) and not self._host_global_attached(vname):
+                                is_var_decl = true
+                                bind_name = vname
+                                rhs_opt = Some(init_e)
+                        JsStatement.ExprStmt(ex):
+                            if program.len() == 1:
+                                rhs_opt = Some(ex)
+                        _: pass_dn
+                    if val Some(rhs_e) = rhs_opt:
+                        val (matched_fc, has_pfx, pfx, fn_name, arg_vals) = _js_match_fast_call(rhs_e)
+                        if matched_fc and not self.env_stack.has_global_lexical(fn_name) and not self._host_global_attached(fn_name):
+                            val gframe = self.env_stack.frames[self.global_env]
+                            if gframe.bindings.has(fn_name):
+                                match gframe.bindings[fn_name]:
+                                    JsValue.Function(fid):
+                                        if fid >= 0 and self.jir_state.coordinator.is_compiled(fid * 2):
+                                            self.jir_state.runtime_guard[0] = self.object_store.proto_epoch
+                                            self.jir_state.runtime_guard[1] = if self.has_accessors: 1 else: 0
+                                            val (jir_done, jir_val, jir_kind, jir_used, _) = js_jir_try_call(
+                                                self.jir_state, fid, self.bytecode, gframe.bindings, arg_vals, self.execution_steps_remaining
+                                            )
+                                            if jir_used > 0:
+                                                val rem_steps = self.execution_steps_remaining - jir_used
+                                                self.execution_steps_remaining = if rem_steps > 0: rem_steps else: 0
+                                            if jir_done:
+                                                match jir_kind:
+                                                    WebJirCallKind.Ok:
+                                                        val out_v = if has_pfx: JsValue.String(v: pfx + js_to_string(jir_val)) else: jir_val
+                                                        if is_var_decl:
+                                                            self._define_global_var(bind_name, out_v, true)
+                                                        return Ok(out_v)
+                                                    WebJirCallKind.StackOverflow:
+                                                        self.control_return = false
+                                                        self.control_thrown = false
+                                                        self.thrown_value = JsValue.Undefined
+                                                        return Err(js_script_error("Uncaught: RangeError: Maximum call stack size exceeded"))
+                                                    _:
+                                                        self.execution_steps_remaining = 0
+                                                        if not self.execution_limit_hit:
+                                                            self.logger.warn("Script execution step limit reached")
+                                                            self.execution_limit_hit = true
+                                                        self.control_return = false
+                                                        self.control_thrown = false
+                                                        self.thrown_value = JsValue.Undefined
+                                                        return Err(js_script_error("RangeError: Script execution step limit reached"))
+                                    _: pass_dn
+            val sig = _js_program_exact_sig(program)
+            if sig != "" and self.bc_script_cache_sigs.has(sig):
+                val cached_idx = self.bc_script_cache_sigs[sig]
+                if cached_idx >= 0 and cached_idx < self.bytecode.codes.len():
                     compiled_ran = true
-                    result = self._bytecode_run_script(script_code)?
-                None: pass_dn
+                    result = self._bytecode_run(cached_idx, _EXEC_EMPTY_ARGS)?
+            if not compiled_ran:
+                match js_compile_script(program):
+                    Some(script_code):
+                        compiled_ran = true
+                        if sig != "" and self.bc_script_cache_sigs.len() < 4096:
+                            val code_idx = self._register_bc_code(script_code)
+                            self.bc_script_cache_sigs[sig] = code_idx
+                            result = self._bytecode_run(code_idx, _EXEC_EMPTY_ARGS)?
+                        else:
+                            result = self._bytecode_run_script(script_code)?
+                    None: pass_dn
         if not compiled_ran:
             var i = 0
             val len = program.len()

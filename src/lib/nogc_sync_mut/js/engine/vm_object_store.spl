@@ -329,7 +329,95 @@ impl ObjectStore:
         obj_id
 
     me alloc_array() -> i64:
-        self.alloc_object()
+        val id = self.alloc_object()
+        self.obj_shape_ids[id] = -1
+        id
+
+    me init_plain_array(elems: [JsValue]) -> i64:
+        if elems.len() > 32 or not self._slot_lists_complete():
+            return -1
+        val aid = self.alloc_array()
+        while self.obj_slots_by_id.len() <= aid:
+            self.obj_slots_by_id.push([])
+            self.obj_slot_counts.push(0)
+        var ei = 0
+        val cnt = elems.len()
+        while ei < cnt:
+            val ns = self.prop_obj_ids.len()
+            val ek = "{ei}"
+            self._push_slot(aid, ek, elems[ei], true)
+            self.obj_slots_by_id[aid].push(ns)
+            self.prop_slot_indexed = ns + 1
+            if cnt + 1 > OBJ_SHORT_SLOT_LIMIT:
+                self.prop_slot_index[_prop_slot_key(aid, ek)] = ns
+            ei = ei + 1
+        val ls = self.prop_obj_ids.len()
+        self._push_slot(aid, "length", JsValue.Number(v: cnt.to_f64()), true)
+        self.obj_slots_by_id[aid].push(ls)
+        val total_cnt = cnt + 1
+        self.obj_slot_counts[aid] = total_cnt
+        self.prop_slot_indexed = ls + 1
+        if total_cnt > OBJ_SHORT_SLOT_LIMIT:
+            self.prop_slot_index[_prop_slot_key(aid, "length")] = ls
+        aid
+
+    me push_plain_array_elem(aid: i64, value: JsValue) -> i64:
+        if aid < 1 or aid >= self.obj_shape_ids.len():
+            return -1
+        if self.obj_is_special[aid] or self.obj_is_proto[aid]:
+            return -1
+        if not self._slot_lists_complete() or aid >= self.obj_slots_by_id.len():
+            return -1
+        val scnt = self.obj_slot_counts[aid]
+        if scnt <= 0:
+            return -1
+        var len_slot = -1
+        val s0 = self.obj_slots_by_id[aid][0]
+        if self.prop_obj_ids[s0] == aid and self.prop_keys[s0] == "length":
+            len_slot = s0
+        else:
+            val slast = self.obj_slots_by_id[aid][scnt - 1]
+            if self.prop_obj_ids[slast] == aid and self.prop_keys[slast] == "length":
+                len_slot = slast
+            else:
+                len_slot = self.find_prop_slot(aid, "length")
+        if len_slot < 0 or self.prop_obj_ids[len_slot] != aid:
+            return -1
+        if not (self.prop_enumerables[len_slot] or self.prop_configurables[len_slot]):
+            return -1
+        var cur_len: i64 = -1
+        match self.prop_values[len_slot]:
+            JsValue.Number(lf):
+                if lf >= 0.0 and lf < 2147483647.0:
+                    val iv = lf.to_i64()
+                    if iv.to_f64() == lf:
+                        cur_len = iv
+            _: pass_dn
+        if cur_len < 0:
+            return -1
+        val kstr = "{cur_len}"
+        if self.find_prop_slot(aid, kstr) >= 0:
+            return -1
+        val new_slot = self.prop_obj_ids.len()
+        self._push_slot(aid, kstr, value, true)
+        self.obj_slots_by_id[aid].push(new_slot)
+        val new_count = scnt + 1
+        self.obj_slot_counts[aid] = new_count
+        self.prop_slot_indexed = new_slot + 1
+        self.obj_shape_ids[aid] = -1
+        if new_count == OBJ_SHORT_SLOT_LIMIT + 1:
+            var bi = 0
+            while bi < new_count:
+                val bs = self.obj_slots_by_id[aid][bi]
+                self.prop_slot_index[_prop_slot_key(aid, self.prop_keys[bs])] = bs
+                bi = bi + 1
+        elif new_count > OBJ_SHORT_SLOT_LIMIT + 1:
+            self.prop_slot_index[_prop_slot_key(aid, kstr)] = new_slot
+        val new_len = cur_len + 1
+        self.prop_values[len_slot] = JsValue.Number(v: new_len.to_f64())
+        self.prop_ref_tags[len_slot] = 0
+        self.prop_ref_ids[len_slot] = 0
+        new_len
 
     # --- Reachability-based reclamation ---
 
