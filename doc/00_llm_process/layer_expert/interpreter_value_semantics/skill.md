@@ -119,18 +119,24 @@ call, so the result depended on load order.
   in (`function_value_owner`). `call_function` runs an owned value in its
   owner first, so a callback passed to another module is no longer that
   module's same-named function. None means "resolve where invoked".
-- **Aliases: partly.** HIR defines `use m.{f as g}` under the scope key `g`
-  and then renames the symbol to `f`, so the NamedVar at the call site says
-  `f`. In the entry module that already works, because the global for `f`
-  carries `m`. Two cases are still open:
-  - an alias inside a provider module, where `f` is not a scope key and the
-    call falls back to load order;
-  - an alias beside an own function named `f`, where the own function wins.
-
-  Only the NamedVar's SymbolId separates them. Using it as the authority is
-  an open design decision, since the backend avoids that id on stage4.
+- **Aliases follow the call site's SymbolId (2026-12-04).** HIR defines
+  `use m.{f as g}` under the scope key `g` and then renames the symbol to
+  `f`, so the NamedVar at the call site says `f` while its `symbol.id` is
+  the import binding (`defining_module` = `m`). `alias_target_module` reads
+  that id through the calling module's own symbol table
+  (`symbols.get_symbol_raw`, rejected unless the symbol's name equals the
+  call-site name) and runs the call in `m`. Two places use it: the NamedVar
+  fallback (`function_value_owner`, covering an alias inside a provider
+  module) and the Call fast path, which pays one int compare
+  (`named_fn.symbol.id != cs_sym.id`) to notice that a same-named own
+  function is not the callee. An alias beside a same-named own function is
+  therefore split correctly both ways: `use m.{f as g}` + own `fn f` gives
+  `g()` -> `m.f`, `f()` -> own; own `fn g` + `use m.{f as g}` keeps the own
+  `g`, as HIR does (the own declaration replaces the scope key). Residual:
+  the stage4 hazard (NamedVar `symbol.id` unreadable there) is unverified
+  for this path.
 
 Pinned in `interpreter_backend_cross_module_spec` ("bare-call resolution
 follows the caller's imports" and "cross-module names follow the declaring
-scope"). Bug:
+scope" and "aliases follow SymbolId authority"). Bug:
 `doc/08_tracking/bug/p4_interpreter_orchestrator_rows_runtime_errors_final6_2026-12-01.md`.

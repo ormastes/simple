@@ -316,6 +316,21 @@ fn interp_scope_binding_owner(m: HirModule, name: text) -> text:
         return sym.defining_module ?? ""
     ""
 
+fn interp_alias_is_sole_binding(name: text, owner: HirModule, m: HirModule) -> bool:
+    """True when no other import binding in `m`'s module scope is a symbol
+    named `name` defined outside `owner`, and `m` declares no function of
+    that name (one scan, run on the first alias call only)."""
+    val owner_name = hir_symbol_owner_module(owner.name)
+    for sid_ in m.symbols.root_scope_symbols.values():
+        val sid: i64 = sid_
+        if val sym_ = m.symbols.get_symbol_raw(sid):
+            val sym: HirSymbol = sym_
+            if sym.name == name:
+                val def_raw = sym.defining_module ?? ""
+                if def_raw == "" or hir_symbol_owner_module(def_raw) != owner_name:
+                    return false
+    true
+
 fn interp_cache_scope_owner(cache: ModuleByNameMap, name: text, owner: HirModule):
     """Record `owner` in a module's shared `scope_owner` Dict."""
     cache[name] = owner
@@ -397,15 +412,54 @@ impl InterpreterBackendImpl:
         ctx.env.cache_scope_binding(ctx.module.name, name, None, false)
         None
 
-    fn function_value_owner(name: text, ctx: EvalContext) -> HirModule?:
-        """Module a function value named `name` in `ctx` belongs to: the
-        calling module for its own function, else the module its scope binds
-        the name to. None leaves resolution to where the value is invoked."""
+    fn alias_target_module(name: text, sid: i64, ctx: EvalContext) -> HirModule?:
+        """The loaded module another module defines the call-site symbol `sid`
+        in, when `ctx.module` reaches it through an import alias
+        (`use m.{f as g}`). HIR keeps the physical name `f` on the call site and
+        only the scope key says `g`, so the name cannot identify the binding;
+        the call site's SymbolId can. None for an own or unresolvable symbol."""
+        if sid < 0:
+            return None
+        if val sym_ = ctx.module.symbols.get_symbol_raw(sid):
+            val sym: HirSymbol = sym_
+            if sym.name != name:
+                return None
+            val owner_raw = sym.defining_module ?? ""
+            if owner_raw == "":
+                return None
+            val owner_name = hir_symbol_owner_module(owner_raw)
+            if owner_name != hir_symbol_owner_module(ctx.module.name) and ctx.env.modules_by_name.has(owner_name):
+                val owner_mod: HirModule = ctx.env.modules_by_name[owner_name]
+                return Some(owner_mod)
+        None
+
+    fn function_value_owner(name: text, sid: i64, ctx: EvalContext) -> HirModule?:
+        """Module a function value named `name` (call-site symbol `sid`) in
+        `ctx` belongs to: the calling module for its own function, else the
+        module its scope binds the name to, else the module its SymbolId says
+        an import alias reaches. None leaves resolution to where the value is
+        invoked."""
         if ctx.fn_by_name.has(name):
+            val own_fn: HirFunction = ctx.fn_by_name[name]
+            if own_fn.symbol.id == sid:
+                return Some(ctx.module)
+            if val aliased_own = self.alias_target_module(name, sid, ctx):
+                return Some(aliased_own)
             return Some(ctx.module)
         if not ctx.has_fn_owner:
             return None
-        self.scoped_owner_module(name, ctx)
+        if val scoped = self.scoped_owner_module(name, ctx):
+            return Some(scoped)
+        val aliased = self.alias_target_module(name, sid, ctx)
+        if val aliased_mod = aliased:
+            # An alias of `name` is the only binding for it in this module's
+            # scope: later calls skip the SymbolId walk through the
+            # `scope_owner` cache. Two aliases of one physical name from
+            # different modules stay on the SymbolId path.
+            if interp_alias_is_sole_binding(name, aliased_mod, ctx.module):
+                interp_cache_scope_owner(ctx.scope_owner, name, aliased_mod)
+                ctx.env.cache_scope_binding(ctx.module.name, name, Some(aliased_mod), false)
+        aliased
 
     fn scoped_type_owner_module(name: text, ctx: EvalContext) -> HirModule?:
         """`scoped_owner_module` for a struct or class name: the loaded module
