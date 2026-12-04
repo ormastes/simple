@@ -22,6 +22,9 @@
 #   PASS       rc 0, outcome OK (or legacy, no outcome=), executed>0, passed>0, failed=0
 #   BLOCKED    outcome=BLOCKED with failed=0 (a `pending("BLOCKED: ...")` fixture gate)
 #   NOT_RUN    outcome=NOT_RUN (platform mismatch / all examples skipped)
+#   FAIL_OOM   killed for memory: the runner printed `TERMINATED: Memory limit
+#              exceeded` (it reports that as outcome=NOT_RUN, rc 5), or rc 137
+#              (SIGKILL, the cgroup OOM killer)                -> counts as FAIL
 #   FAIL       failed>0, outcome=ERROR, or any other non-zero exit
 #   CRASH      rc 124 (timeout) or rc >= 128 (signal)          -> counts as FAIL
 #   NO_VERDICT rc 0 but no `SPEC FILE VERDICT:` line           -> counts as FAIL
@@ -29,6 +32,9 @@
 #
 # Exit: 0 = no FAIL (BLOCKED / NOT_RUN are reported distinctly and do not fail),
 #       1 = at least one FAIL-class verdict, 2 = script error (nothing trusted).
+# Each spec row carries `peak_rss_kb=<n>`: the largest single-process max RSS
+# GNU time saw for the spec (not the cgroup total; `unknown` when GNU time is
+# absent or was itself killed), plus the runner's TERMINATED line on FAIL_OOM.
 # The last stdout line is always the verdict: `PASS — ...`, `BLOCKED — ...`,
 # `FAIL — ...` or `ERROR — ...`.
 #
@@ -60,6 +66,7 @@ set -u
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
+. "$SCRIPT_DIR/../lib/host.shs"
 LIST=""
 OUT_DIR=""
 PEER=""
@@ -81,9 +88,10 @@ PEER_BUILD_TIMEOUT="${ORCH_QUAL_PEER_BUILD_TIMEOUT:-14400}"
 # ~75 s per unit (~20 h for 976 modules). So the default takes 60% of the
 # memory available at start, never below 30G; UNVERIFIED above 30G.
 default_mem_max() {
-    dm_kb=$(sed -n 's/^MemAvailable: *\([0-9]*\) kB/\1/p' /proc/meminfo 2>/dev/null)
-    case "$dm_kb" in ''|*[!0-9]*) echo 30G; return ;; esac
-    dm_g=$((dm_kb * 6 / 10 / 1048576))
+    # host_mem_free: MemAvailable in MiB (scripts/lib/host.shs).
+    dm_mib=$(host_mem_free 2>/dev/null)
+    case "$dm_mib" in ''|*[!0-9]*|0) echo 30G; return ;; esac
+    dm_g=$((dm_mib * 6 / 10 / 1024))
     if [ "$dm_g" -lt 30 ]; then dm_g=30; fi
     echo "${dm_g}G"
 }
@@ -131,6 +139,13 @@ verdict_field() {
     printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2>\{0,1\}=//p" | head -n 1
 }
 
+oom_line() {
+    # oom_line <logfile>: prints the runner's memory-kill line; status 1 if none.
+    ol_line=$(grep -m 1 'TERMINATED: Memory limit exceeded' "$1" 2>/dev/null)
+    [ -n "$ol_line" ] || return 1
+    printf '%s\n' "$ol_line" | sed 's/^[[:space:]]*//'
+}
+
 is_uint() {
     case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac
 }
@@ -139,6 +154,9 @@ classify() {
     # classify <rc> <logfile> -> class on stdout
     c_rc="$1"
     c_line=$(verdict_line "$2")
+    # A memory kill is a FAIL, never NOT_RUN: the runner labels its own
+    # TERMINATED memory verdict outcome=NOT_RUN (rc 5), so check it first.
+    if oom_line "$2" >/dev/null || [ "$c_rc" -eq 137 ]; then echo FAIL_OOM; return; fi
     if [ "$c_rc" -eq 124 ] || [ "$c_rc" -ge 128 ]; then echo CRASH; return; fi
     if [ -z "$c_line" ]; then
         if [ "$c_rc" -eq 0 ]; then echo NO_VERDICT; else echo FAIL; fi
@@ -190,7 +208,7 @@ selftest() {
     : > "$ST/root/src/app/orchestrator/main.spl"
     mkdir -p "$ST/root/$(dirname "$INTENT_FIXTURE")"
     : > "$ST/root/$INTENT_FIXTURE"
-    for st_n in pass fail blocked crash silent vacuous notrun timeout ssh; do
+    for st_n in pass fail blocked crash silent vacuous notrun timeout oom killed ssh; do
         : > "$ST/root/t/${st_n}_spec.spl"
     done
     git -C "$ST/root" init -q && git -C "$ST/root" add -A &&
@@ -225,6 +243,14 @@ case "$2" in
     */vacuous_spec.spl) echo "$v outcome=OK declared>=1 executed=0 passed=0 failed=0"; exit 0 ;;
     */notrun_spec.spl) echo "$v outcome=NOT_RUN declared>=0 executed=0 passed=0 failed=0 skipped=1 reason=platform-os-mismatch"; exit 0 ;;
     */timeout_spec.spl) exit 124 ;;
+    # The runner's own memory kill, exactly as measured 2026-12-04: rc 5 with
+    # an outcome=NOT_RUN verdict line.
+    */oom_spec.spl)
+        echo "  TERM  $2 (79842ms)"
+        echo "        Error: TERMINATED: Memory limit exceeded (10240MiB effective cap from an ancestor cgroup; 16GB requested) (unverified)"
+        echo "$v outcome=NOT_RUN declared>=0 executed=0 passed=0 failed=0 in_development=0 blocked=0 dropped=0"; exit 5 ;;
+    # The cgroup OOM killer took the whole runner: SIGKILL, no verdict line.
+    */killed_spec.spl) exit 137 ;;
 esac
 exit 64
 FAKE
@@ -247,7 +273,7 @@ FAKE
     selftest_expect "$ST/out.txt" '^PASS — ' "case2"
 
     # 3. every FAIL-class verdict fails the run and is named.
-    for st_c in fail:FAIL crash:CRASH silent:NO_VERDICT vacuous:VACUOUS timeout:CRASH; do
+    for st_c in fail:FAIL crash:CRASH silent:NO_VERDICT vacuous:VACUOUS timeout:CRASH oom:FAIL_OOM killed:FAIL_OOM; do
         st_spec=${st_c%%:*}; st_class=${st_c##*:}
         printf 'cited t/pass_spec.spl\ncited t/%s_spec.spl\n' "$st_spec" > "$ST/l3"
         # shellcheck disable=SC2086
@@ -255,6 +281,20 @@ FAKE
         selftest_expect "$ST/out/last-run.txt" "^$st_class t/${st_spec}_spec.spl" "case3 $st_spec"
         selftest_expect "$ST/out.txt" '^FAIL — ' "case3 $st_spec"
     done
+
+    # 3b. a row where every spec was killed for memory fails (it used to exit 0
+    #     as not_run), names the TERMINATED line, and keeps NOT_RUN distinct.
+    printf 'cited t/oom_spec.spl\ninventory t/killed_spec.spl\n' > "$ST/l3b"
+    # shellcheck disable=SC2086
+    selftest_run 1 "all-oom row must fail" $st_common --no-ssh --list "$ST/l3b" "$ST/fake"
+    selftest_expect "$ST/out/last-run.txt" '^FAIL_OOM t/oom_spec.spl rc=5 peak_rss_kb=[0-9a-z]* | Error: TERMINATED: Memory limit exceeded (10240MiB' "case3b oom"
+    selftest_expect "$ST/out/last-run.txt" '^FAIL_OOM t/killed_spec.spl rc=137 peak_rss_kb=[0-9a-z]* | killed rc=137' "case3b killed"
+    selftest_expect "$ST/out.txt" '^FAIL — .*pass=0 fail=2 blocked=0 not_run=0 oom=2' "case3b"
+    printf 'cited t/oom_spec.spl\ninventory t/notrun_spec.spl\n' > "$ST/l3c"
+    # shellcheck disable=SC2086
+    selftest_run 1 "oom beside not-run" $st_common --no-ssh --list "$ST/l3c" "$ST/fake"
+    selftest_expect "$ST/out/last-run.txt" '^NOT_RUN t/notrun_spec.spl' "case3c"
+    selftest_expect "$ST/out.txt" '^FAIL — .*fail=1 blocked=0 not_run=1 oom=1' "case3c"
 
     # 4. a listed path that does not exist, and an empty selection, are ERRORs.
     printf 'cited t/pass_spec.spl\ncited t/missing_spec.spl\n' > "$ST/l4"
@@ -369,7 +409,7 @@ setup_wrap() {
     WRAP="systemd-run --user --scope -q -p MemoryMax=$MEM_MAX"
 }
 
-N_PASS=0; N_FAIL=0; N_BLOCKED=0; N_NOT_RUN=0; N_TOTAL=0
+N_PASS=0; N_FAIL=0; N_BLOCKED=0; N_NOT_RUN=0; N_OOM=0; N_TOTAL=0
 FAIL_NAMES=""
 
 record() {
@@ -380,18 +420,30 @@ record() {
         PASS) N_PASS=$((N_PASS + 1)) ;;
         BLOCKED) N_BLOCKED=$((N_BLOCKED + 1)) ;;
         NOT_RUN) N_NOT_RUN=$((N_NOT_RUN + 1)) ;;
+        FAIL_OOM) N_OOM=$((N_OOM + 1)); N_FAIL=$((N_FAIL + 1)); FAIL_NAMES="$FAIL_NAMES $2" ;;
         *) N_FAIL=$((N_FAIL + 1)); FAIL_NAMES="$FAIL_NAMES $2" ;;
     esac
 }
 
+# GNU time reports the peak RSS; any other `time` (or none) leaves it unknown.
+PEAK_TIME=""
+if /usr/bin/time --version 2>&1 | grep -q 'GNU'; then PEAK_TIME=/usr/bin/time; fi
+
 LOG_SEQ=0
 run_spec() {
-    # run_spec <spec>; honours the caller's environment. Sets RS_RC and RS_LOG.
+    # run_spec <spec>; honours the caller's environment. Sets RS_RC, RS_LOG
+    # and RS_PEAK (max RSS in kB, or `unknown`).
     LOG_SEQ=$((LOG_SEQ + 1))
     RS_LOG="$OUT_DIR/logs/$(printf '%03d' "$LOG_SEQ")-$(basename "$1" .spl).log"
+    rs_peak_file="$RS_LOG.peak"
+    rm -f "$rs_peak_file"
+    rs_time=""
+    [ -z "$PEAK_TIME" ] || rs_time="$PEAK_TIME -q -f %M -o $rs_peak_file"
     # shellcheck disable=SC2086
-    SIMPLE_CACHE_SCOPE="$CACHE_SCOPE" $WRAP timeout "$SPEC_TIMEOUT" "$BIN" test "$1" > "$RS_LOG" 2>&1
+    SIMPLE_CACHE_SCOPE="$CACHE_SCOPE" $WRAP $rs_time timeout "$SPEC_TIMEOUT" "$BIN" test "$1" > "$RS_LOG" 2>&1
     RS_RC=$?
+    RS_PEAK=$(tail -n 1 "$rs_peak_file" 2>/dev/null)
+    is_uint "$RS_PEAK" || RS_PEAK=unknown
 }
 
 run_and_record() {
@@ -399,7 +451,11 @@ run_and_record() {
     rr_class=$(classify "$RS_RC" "$RS_LOG")
     rr_line=$(verdict_line "$RS_LOG")
     [ -n "$rr_line" ] || rr_line="(no SPEC FILE VERDICT line)"
-    record "$rr_class" "$1" "rc=$RS_RC | $rr_line"
+    if [ "$rr_class" = "FAIL_OOM" ]; then
+        rr_oom=$(oom_line "$RS_LOG") || rr_oom="killed rc=$RS_RC (SIGKILL; no runner TERMINATED line)"
+        rr_line="$rr_oom | $rr_line"
+    fi
+    record "$rr_class" "$1" "rc=$RS_RC peak_rss_kb=$RS_PEAK | $rr_line"
 }
 
 # --- SSH round trip --------------------------------------------------------
@@ -811,7 +867,7 @@ if [ "$DO_GUEST" -eq 1 ]; then
     run_guest_wrapper
 fi
 
-SUMMARY="$N_TOTAL verdict(s): pass=$N_PASS fail=$N_FAIL blocked=$N_BLOCKED not_run=$N_NOT_RUN (runner $BIN, source $SRC_ID; details $RESULTS)"
+SUMMARY="$N_TOTAL verdict(s): pass=$N_PASS fail=$N_FAIL blocked=$N_BLOCKED not_run=$N_NOT_RUN oom=$N_OOM (runner $BIN, source $SRC_ID; details $RESULTS)"
 if [ "$N_TOTAL" -eq 0 ]; then
     echo "ERROR — nothing was checked (0 verdicts)" | tee -a "$RESULTS"
     exit 2
