@@ -21,8 +21,8 @@
 # ## Examples
 
 use std.spec.*
-use std.io_runtime.{dir_remove_all}
-use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, package_chmod}
+use std.io_runtime.{dir_remove_all, file_read}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, package_chmod, file_exists}
 use std.nogc_sync_mut.io.dir_ops.{dir_create}
 use std.nogc_sync_mut.sffi.fs.{file_atomic_write_mode}
 use std.common.contracts.container.runtime_v1.*
@@ -110,5 +110,80 @@ describe "Linux OCI provider journal failure step":
         val refused = provider.create(step_request(4))
         expect(refused.reason).to_equal("intent-journal-write-failed")
         expect(provider.last_journal_failure_v1()).to_equal("lock-unavailable")
+        expect(provider.executor_call_count()).to_equal(0)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+describe "Linux OCI provider journal failure residue":
+
+    # Churn 2026-12-03: during a ~4 s host-wide ENOSPC window every create's
+    # first journal record failed (`stage-write-failed`) and each left its
+    # implicitly prepared state behind. Destroy rejects PREPARED and eviction
+    # takes DESTROYED only, so those states could never be reclaimed (78
+    # retained states against 64 intents at the end of the 10k run).
+    it "releases the implicit prepare of a create whose first journal record fails":
+        val dir = step_dir()
+        expect(dir).to_not_equal("")
+        val provider = step_provider(dir)
+        expect(provider.scripted_reload_v1(step_script(dir, 5))).to_equal(true)
+        val journal = step_journal(dir, 5)
+        expect(file_atomic_write_mode(journal + ".create.lock", "", 0o600)).to_equal(true)
+        expect(file_atomic_write_mode(journal + ".lock", "", 0o600)).to_equal(true)
+        val before = provider.retained_state_count()
+        expect(package_chmod(dir, 0o500)).to_equal(0)
+        val refused = provider.create(step_request(5))
+        expect(package_chmod(dir, 0o700)).to_equal(0)
+        expect(refused.reason).to_equal("intent-journal-write-failed")
+        expect(provider.last_journal_failure_v1()).to_equal("stage-write-failed")
+        expect(provider.executor_call_count()).to_equal(0)
+        expect(provider.retained_state_count()).to_equal(before)
+        expect(provider.state_for(step_request(5)).phase).to_equal(RUNTIME_PHASE_UNKNOWN)
+        expect(file_exists(journal)).to_equal(false)
+        # Space is back: the same attempt creates and destroys normally.
+        val created = provider.create(step_request(5))
+        expect(created.status).to_equal(RUNTIME_STATUS_OK)
+        expect(created.state.phase).to_equal(RUNTIME_PHASE_CREATED)
+        expect(provider.destroy(step_request(5), false).state.phase).to_equal(RUNTIME_PHASE_DESTROYED)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "keeps an explicit prepare when the following create cannot journal":
+        val dir = step_dir()
+        expect(dir).to_not_equal("")
+        val provider = step_provider(dir)
+        expect(provider.scripted_reload_v1(step_script(dir, 6))).to_equal(true)
+        val journal = step_journal(dir, 6)
+        expect(file_atomic_write_mode(journal + ".create.lock", "", 0o600)).to_equal(true)
+        expect(file_atomic_write_mode(journal + ".lock", "", 0o600)).to_equal(true)
+        expect(provider.prepare_pod(step_request(6)).status).to_equal(RUNTIME_STATUS_OK)
+        val prepared = provider.retained_state_count()
+        expect(package_chmod(dir, 0o500)).to_equal(0)
+        val refused = provider.create(step_request(6))
+        expect(package_chmod(dir, 0o700)).to_equal(0)
+        expect(refused.reason).to_equal("intent-journal-write-failed")
+        expect(provider.retained_state_count()).to_equal(prepared)
+        expect(provider.state_for(step_request(6)).phase).to_equal(RUNTIME_PHASE_PREPARED)
+        expect(provider.create(step_request(6)).status).to_equal(RUNTIME_STATUS_OK)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "does not reclaim past a corrupt or foreign journal":
+        val dir = step_dir()
+        expect(dir).to_not_equal("")
+        val provider = step_provider(dir)
+        expect(provider.scripted_reload_v1(step_script(dir, 7))).to_equal(true)
+        val garbage = step_journal(dir, 7)
+        expect(file_atomic_write_mode(garbage, "not-a-journal\n", 0o600)).to_equal(true)
+        val corrupt = provider.create(step_request(7))
+        expect(corrupt.status).to_not_equal(RUNTIME_STATUS_OK)
+        expect(file_read(garbage)).to_equal("not-a-journal\n")
+        expect(provider.executor_call_count()).to_equal(0)
+        # A journal written by another boot for the same attempt is foreign.
+        expect(provider.scripted_reload_v1(step_script(dir, 8))).to_equal(true)
+        val other = LinuxOciRuntimeProviderV1.scripted("linux", OCI_ENGINE_PODMAN, dir,
+            "boot-other", 1, [], 5000, true)
+        expect(other.persist_intent(step_request(8), "op-8")).to_equal(true)
+        val foreign_bytes = file_read(step_journal(dir, 8))
+        expect(foreign_bytes).to_not_equal("")
+        val foreign = provider.create(step_request(8))
+        expect(foreign.status).to_not_equal(RUNTIME_STATUS_OK)
+        expect(file_read(step_journal(dir, 8))).to_equal(foreign_bytes)
         expect(provider.executor_call_count()).to_equal(0)
         expect(dir_remove_all(dir)).to_equal(true)

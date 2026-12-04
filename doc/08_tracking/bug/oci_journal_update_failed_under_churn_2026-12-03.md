@@ -1,7 +1,7 @@
 # Linux OCI provider: `intent-journal-update-failed` on 15 of 10,000 churn attempts
 
 Date: 2026-12-03
-Status: OPEN (trigger is external and unidentified; the provider cascade is ruled out and step diagnostics are fixed — see "Investigation 2026-12-03")
+Status: FIXED (provider residue) / trigger EXTERNAL — host-wide ENOSPC on `/` at 09:43:17; see "Root cause 2026-12-04"
 Component: `src/lib/nogc_async_mut/container/providers/linux/oci_runtime_v1.spl`
 (`_write_intent_journal`, `_save_intent`)
 Found by: `test/02_integration/lib/container/oci_scripted_churn_collector_spec.spl`
@@ -212,3 +212,102 @@ host. It SIGTERMs any `bin/simple run` that stays CPU-hot for more than
 Run long churns with `SIMPLE_TIMEOUT_SECONDS=0` in the victim's
 environment, which opts that process out of the CPU guard; the RSS guard
 still applies.
+
+## Root cause 2026-12-04
+
+### Trigger: host-wide ENOSPC on `/`, corroborated
+
+The host journal holds 5,404 rsyslogd lines `OS error: No space left on
+device` for `/var/log/auth.log` and `/var/log/syslog`, all stamped
+`Dec 03 09:43:17`. They are the only ENOSPC lines on Dec 3 and Dec 4
+(`journalctl --since "2026-12-03 00:00" | grep "No space left"`). The
+timestamp falls inside the 09:43:05-09:43:45 burst estimate above.
+`/var/log` and `/tmp` are both on `/dev/nvme0n1p2` (`findmnt -T /var/log`,
+`df /tmp`), so the churn's state directory sat on the volume that was full.
+This matches the failure pattern: creating an empty lock file needs only an
+inode (6% used), while staged data writes need blocks. `sar -F` was not
+collected, so the size of the transient fill and the process behind it are
+still unknown. The disk shows 2.5T free now.
+
+### Failing steps (inferred: the 10k run predates the step diagnostics)
+
+- **Attempt 4229.** The CREATED update is not a first record. It failed at
+  `file_atomic_write_mode(path, ...)` -> `write-failed`
+  (`oci_runtime_v1.spl:1800`), or at the barrier (`:1803`). Its DESTROYED
+  update failed the same way.
+- **Attempts 4230-4243.** The PREPARED first record failed at the staged write
+  -> `stage-write-failed` (`:1798`). The create made no native call.
+- **The follow-ons' destroys (22 ms, no executor call)** were never journal
+  failures. They returned `invalid-state-for-destroy-prepared` (`:1360`).
+
+The provider failed closed during the window, which is correct. These 15
+failures would recur by design under the same ENOSPC. No retry was added, and
+neither fsync nor atomic rename was relaxed.
+
+### Provider defect: a failed first record leaked its prepared state
+
+`create` on an unprepared attempt prepares it implicitly. That pushes a
+PREPARED state (`:945`) and a request binding (`:940`). When the PREPARED save
+then failed, `_save_intent` popped only its intent and `create` returned
+`intent-journal-write-failed` with the state and binding still held. Nothing
+can ever reclaim that state:
+
+- destroy rejects PREPARED (`:1356-1361`);
+- `_evict_oldest_destroyed` (`:1889`) takes DESTROYED entries only.
+
+That residue is the 78 retained states against 64 intents at the end of the
+10k run. On a long-lived provider it grows without limit. Once 256 accumulate
+(`OCI_MAX_RETAINED_RECORDS`), every new prepare returns
+`state-capacity-exhausted` (`:926`), permanently, even after the disk
+recovers.
+
+**Fix.** When `_create_owned` made the prepare itself (`index < 0`) and no
+durable record existed before the save (`saved_intent.operation_id == ""`), a
+failed PREPARED save now drops that attempt's PREPARED state and binding
+through `_forget_prepared_attempt_v1` (`:1024-1028`, `:1929`). Disk stays
+authoritative, so even if bytes reached disk (`dir-fsync-failed`), the next
+operation re-reads and reconciles them. The fix does not apply in two cases:
+
+- After an explicit `prepare_pod`, the PREPARED state is kept, because
+  recover reconciles from that binding.
+- An already-durable record keeps its loaded state and binding.
+
+### Evidence (Rust seed `bin/local/simple`, sha256 `1d9d1ae141b9…`; no self-hosted binary is deployed on this host)
+
+Spec: `test/01_unit/lib/nogc_async_mut/container/providers/linux/oci_journal_failure_step_spec.spl`.
+The 0500 directory with pre-created lock files reproduces the ENOSPC shape:
+lock files open, data writes fail.
+
+- **Red (base):** 5/6. "releases the implicit prepare..." fails with
+  `expected 1 to equal 0` and `expected prepared to equal unknown`.
+- **Green:** 6/6.
+- **Negative cases kept green:**
+  - an explicit prepare keeps its PREPARED state;
+  - garbage journal bytes are rejected, the bytes are unchanged, and there are
+    0 executor calls;
+  - a journal from another boot is rejected, the bytes are unchanged, and
+    there are 0 executor calls.
+
+Regressions and A/B timing. Every run used the same seed, under
+`systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=0` with
+`SIMPLE_TIMEOUT_SECONDS=0`, serially, with host load at 17-24. Wall time is in
+seconds.
+
+| Spec | base | fix |
+|---|---|---|
+| `oci_journal_failure_step_spec` run 1 | 5/6, 6.21 s | 6/6, 5.86 s |
+| `oci_journal_failure_step_spec` run 2 | 5/6, 3.09 s | 6/6, 2.65 s |
+| churn N=300 (fix ran first) | 0 failures, 55.99 s, p95 200 ms | 0 failures, 81.27 s, p95 249 ms |
+| churn N=300 (base ran first) | 0 failures, 46.26 s, p95 113 ms | 0 failures, 41.31 s, p95 79 ms |
+| `pipeline_runner_resume_spec` | 7/7, 70.71 s | 6/7 then 7/7, 51.97 s |
+| `oci_runtime_v1_spec` | — | 27/27 |
+| `oci_request_binding_spec` | — | 15/15 |
+| `pipeline_runner_spec` | — | 8/8 |
+
+- Peak RSS was 304-306 MB on both sides in every run.
+- The churn timing gap follows run order, not the side. The new code runs
+  only after a failed PREPARED save, which a clean churn never reaches.
+  Retained states stay at 64/64 on both sides.
+- The one resume failure on the fix side came from the live rootless-Podman
+  SIGKILL mid-wait example (`native-wait-failed`). The create journal path is
+  not involved, and the example passed when re-run.
