@@ -578,6 +578,12 @@ pub struct MirLowerer<'a> {
     pub(super) pending_specializations: Vec<PendingSpecialization>,
     /// Cache of specialization key -> emitted specialized MIR function name.
     pub(super) specialization_cache: HashMap<SpecializationKey, String>,
+    /// Specialization name -> its `T` bindings, for the call-site copy decision
+    /// (a param the specialized body retypes to a value struct copies on entry).
+    pub(super) specialization_targets: HashMap<String, HashMap<String, TypeId>>,
+    /// Specialization name -> (element, array) types its result is refined to
+    /// (`generic_instantiate`): the body returns a fresh `[elem]` literal.
+    pub(super) spec_array_refine: HashMap<String, (TypeId, TypeId)>,
     /// Active type parameter -> concrete TypeId bindings while lowering a specialized body.
     pub(super) active_type_param_targets: HashMap<String, TypeId>,
     /// Active const generic parameter -> integer value bindings while lowering a specialized body.
@@ -685,6 +691,8 @@ impl<'a> MirLowerer<'a> {
             hir_functions_by_name: HashMap::new(),
             pending_specializations: Vec::new(),
             specialization_cache: HashMap::new(),
+            specialization_targets: HashMap::new(),
+            spec_array_refine: HashMap::new(),
             active_type_param_targets: HashMap::new(),
             active_const_generic_values: HashMap::new(),
             active_local_type_overrides: HashMap::new(),
@@ -777,6 +785,8 @@ impl<'a> MirLowerer<'a> {
             hir_functions_by_name: HashMap::new(),
             pending_specializations: Vec::new(),
             specialization_cache: HashMap::new(),
+            specialization_targets: HashMap::new(),
+            spec_array_refine: HashMap::new(),
             active_type_param_targets: HashMap::new(),
             active_const_generic_values: HashMap::new(),
             active_local_type_overrides: HashMap::new(),
@@ -1576,6 +1586,14 @@ impl<'a> MirLowerer<'a> {
             return Ok(());
         };
         let any_mut_param = callee.params.iter().any(|p| p.is_mutable());
+        // A `$__spec_N` whose `T` is a value struct retypes those parameters,
+        // so its entry copy (`copy_param_if_value_type`) is the only copy.
+        let spec_struct_params: HashMap<usize, TypeId> = match self.specialization_targets.get(callee_name) {
+            Some(targets) => super::generic_type_subst::struct_param_types(callee, targets, &|ty| {
+                self.copies_as_value_struct(ty)
+            }),
+            None => HashMap::new(),
+        };
         // Argument index of every erased, non-`mut` parameter whose body can
         // observe a copy (`self` is not an argument but is local 0).
         let candidates: Vec<usize> = callee
@@ -1588,7 +1606,8 @@ impl<'a> MirLowerer<'a> {
                 // A declared type parameter (`x: T`, incl. an impl/class `T`).
                 // `any` and unannotated parameters also erase to ANY but are
                 // left as they were.
-                p.ty == TypeId::ANY
+                !spec_struct_params.contains_key(local_idx)
+                    && p.ty == TypeId::ANY
                     && p
                         .type_name_hint
                         .as_deref()
@@ -2832,6 +2851,8 @@ impl<'a> MirLowerer<'a> {
         self.hir_functions_by_name.clear();
         self.pending_specializations.clear();
         self.specialization_cache.clear();
+        self.specialization_targets.clear();
+        self.spec_array_refine.clear();
         self.active_type_param_targets.clear();
         self.active_const_generic_values.clear();
         self.active_local_type_overrides.clear();
@@ -3298,6 +3319,13 @@ impl<'a> MirLowerer<'a> {
         while let Some(spec) = self.pending_specializations.pop() {
             if let Some(mut hir_func) = self.hir_functions_by_name.get(&spec.base_name).cloned() {
                 hir_func.name = spec.spec_name;
+                // `T` bound to a value struct: retype the cloned body's `T`
+                // parameters (the shared erased HIR is untouched).
+                let struct_params = super::generic_type_subst::struct_param_types(&hir_func, &spec.type_targets, &|ty| {
+                    self.copies_as_value_struct(ty)
+                });
+                let refine = self.spec_array_refine.get(&hir_func.name).copied();
+                super::generic_type_subst::substitute_param_types(&mut hir_func, &struct_params, refine);
                 let prev_targets = std::mem::replace(&mut self.active_type_param_targets, spec.type_targets);
                 let prev_consts = std::mem::replace(&mut self.active_const_generic_values, spec.const_values);
                 let prev_locals = std::mem::replace(&mut self.active_local_type_overrides, spec.local_type_overrides);
@@ -3537,6 +3565,16 @@ impl<'a> MirLowerer<'a> {
             }
         } else {
             func
+        };
+        // Instantiate generic calls whose `T` is a value struct (clone only
+        // when one applies), before any plan below reads the tree.
+        let instantiated;
+        let func = match self.instantiate_generic_calls(func) {
+            Some(f) => {
+                instantiated = f;
+                &instantiated
+            }
+            None => func,
         };
         // Per-function: local indices are function-scoped, so this MUST be
         // recomputed (not accumulated) or one function's locals would be read
@@ -4070,6 +4108,7 @@ impl<'a> MirLowerer<'a> {
         let spec_name = format!("{}$__spec_{}", base_name, self.specialization_cache.len());
         self.specialization_cache.insert(key, spec_name.clone());
         self.available_functions.insert(spec_name.clone());
+        self.specialization_targets.insert(spec_name.clone(), type_targets.clone());
         if let Some(params) = self.function_param_types.get(base_name).cloned() {
             self.function_param_types.insert(spec_name.clone(), params);
         }
@@ -4154,7 +4193,28 @@ impl<'a> MirLowerer<'a> {
             HashMap::new()
         };
 
-        let should_specialize = !generic_args.is_empty()
+        // A plain call of a generic fn instantiates `T` when it is a value
+        // struct, so the concrete-type copy machinery applies to it.
+        // i64/f64/text/class/ANY keep the single erased body.
+        let inferred = self.infer_value_struct_targets(&base_func, args, true);
+        let has_inferred = !inferred.is_empty();
+        let mut type_targets = type_targets;
+        let mut local_overrides = local_overrides;
+        if has_inferred && generic_args.is_empty() && base_func.generic_bounds.is_empty() && const_values.is_empty() {
+            // The key is exactly (fn, struct `T`): one specialization per
+            // struct type however the call is reached, and no override for a
+            // parameter the body now types itself.
+            let retyped = super::generic_type_subst::struct_param_types(&base_func, &inferred, &|ty| {
+                self.copies_as_value_struct(ty)
+            });
+            local_overrides.retain(|idx, _| !retyped.contains_key(idx));
+            type_targets = inferred;
+        } else {
+            type_targets.extend(inferred);
+        }
+
+        let should_specialize = has_inferred
+            || !generic_args.is_empty()
             || !base_func.generic_bounds.is_empty()
             || !const_values.is_empty()
             || !local_overrides.is_empty()
@@ -4167,6 +4227,50 @@ impl<'a> MirLowerer<'a> {
             return base_name.to_string();
         }
         self.queue_specialization(base_name, type_targets, const_values, local_overrides)
+    }
+
+    /// `T -> struct` bindings read off the static types of a plain call's
+    /// arguments, for the non-`mut` parameters declared `T` whose body keeps an
+    /// entry copy (`site_j_keeps_entry_copy`; otherwise a specialization would
+    /// change nothing). Empty when the callee is not a free generic fn, has
+    /// co-compiled duplicates or a borrow summary (it must not be redirected),
+    /// or the argument types disagree.
+    pub(super) fn infer_value_struct_targets(
+        &mut self,
+        base_func: &HirFunction,
+        args: &[HirExpr],
+        recover: bool,
+    ) -> HashMap<String, TypeId> {
+        let mut targets: HashMap<String, TypeId> = HashMap::new();
+        if base_func.generic_params.is_empty()
+            || base_func.params.first().is_some_and(|p| p.name == "self")
+            || self.private_dup_overloads.contains_key(base_func.name.as_str())
+            || self.borrow_summary.contains(&base_func.name)
+        {
+            return targets;
+        }
+        let mut useful = false;
+        for (i, param) in base_func.params.iter().enumerate() {
+            let (Some(arg), Some(hint)) = (args.get(i), param.type_name_hint.as_deref()) else {
+                continue;
+            };
+            if param.ty != TypeId::ANY || param.is_mutable() || !base_func.generic_params.iter().any(|g| g == hint) {
+                continue;
+            }
+            let arg_ty = if recover { self.recover_receiver_type(arg).unwrap_or(arg.ty) } else { arg.ty };
+            if !self.copies_as_value_struct(arg_ty) {
+                continue;
+            }
+            if targets.insert(hint.to_string(), arg_ty).is_some_and(|prev| prev != arg_ty) {
+                return HashMap::new();
+            }
+            useful |= self.site_j_keeps_entry_copy(base_func, i);
+        }
+        if useful {
+            targets
+        } else {
+            HashMap::new()
+        }
     }
 
     pub(super) fn lower_const_generic_expr(&mut self, name: &str) -> MirLowerResult<VReg> {
