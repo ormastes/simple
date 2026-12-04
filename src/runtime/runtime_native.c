@@ -859,6 +859,12 @@ int64_t rt_cli_run_file(int64_t path, int64_t args, uint8_t gc_log, uint8_t gc_o
     return 1;
 }
 
+int64_t rt_cli_run_tests(int64_t args, int64_t gc_log, int64_t gc_off) {
+    (void)args; (void)gc_log; (void)gc_off;
+    fprintf(stderr, "simple: legacy rt_cli_run_tests requires hosted interpreter support\n");
+    return 1;
+}
+
 /* Raw mmap for the SMF loader (src/compiler/99.loader/smf_mmap_native.spl).
    Exactly the runtime.c-not-an-archive-member case documented above: the only
    definition is platform/unix_common.h:365, reached solely through
