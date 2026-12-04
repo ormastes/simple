@@ -72,13 +72,19 @@ describe "Linux OCI provider journal failure step":
         expect(package_chmod(dir, 0o500)).to_equal(0)
         val refused = provider.destroy(step_request(1), false)
         expect(package_chmod(dir, 0o700)).to_equal(0)
-        expect(refused.reason).to_equal("intent-journal-update-failed: write-failed")
+        # The reason carries the native step of the refused write. The errno is
+        # lane-dependent: the C runtime records errno=13 (EACCES); the Rust
+        # interpreter's mode writer records provider/0 for temp-open, since
+        # tempfile hides the OS error. The ENOSPC decoding is pinned below.
+        expect(refused.reason).to_start_with("intent-journal-update-failed: write-failed (step=temp-open ")
         expect(provider.last_journal_failure_v1()).to_equal("write-failed")
+        expect(provider.last_journal_failure_detail_v1()).to_start_with("write-failed (step=temp-open ")
         # No cascade: with the condition lifted the same attempt completes.
         val retried = provider.destroy(step_request(1), false)
         expect(retried.status).to_equal(RUNTIME_STATUS_OK)
         expect(retried.state.phase).to_equal(RUNTIME_PHASE_DESTROYED)
         expect(provider.last_journal_failure_v1()).to_equal("")
+        expect(provider.last_journal_failure_detail_v1()).to_equal("")
         expect(dir_remove_all(dir)).to_equal(true)
 
     it "names stage-write-failed on the first record while keeping the write-failed reason":
@@ -94,6 +100,9 @@ describe "Linux OCI provider journal failure step":
         expect(package_chmod(dir, 0o700)).to_equal(0)
         expect(refused.reason).to_equal("intent-journal-write-failed")
         expect(provider.last_journal_failure_v1()).to_equal("stage-write-failed")
+        # The byte-exact reason stays; the refusal's stderr names step + errno.
+        expect(refused.stderr).to_start_with("stage-write-failed (step=temp-open ")
+        expect(provider.last_journal_failure_detail_v1()).to_equal(refused.stderr)
         expect(provider.executor_call_count()).to_equal(0)
         # A fresh attempt on the same provider is not poisoned.
         expect(provider.scripted_reload_v1(step_script(dir, 3))).to_equal(true)
@@ -110,8 +119,27 @@ describe "Linux OCI provider journal failure step":
         val refused = provider.create(step_request(4))
         expect(refused.reason).to_equal("intent-journal-write-failed")
         expect(provider.last_journal_failure_v1()).to_equal("lock-unavailable")
+        # No atomic write ran, so no stale errno word is attached.
+        expect(provider.last_journal_failure_detail_v1()).to_equal("lock-unavailable")
+        expect(refused.stderr).to_equal("lock-unavailable")
         expect(provider.executor_call_count()).to_equal(0)
         expect(dir_remove_all(dir)).to_equal(true)
+
+describe "Linux OCI journal failure text":
+
+    # The Dec 3 churn burst was a host ENOSPC; the packed word below is what
+    # the runtime records for a refused write(2): domain 4 (crt errno) << 40,
+    # step 10 ("write") << 32, errno 28.
+    it "formats a failed save as step plus errno name":
+        val enospc = (4 << 40) | (10 << 32) | 28
+        expect(oci_journal_failure_text_v1("write-failed", enospc)).to_equal(
+            "write-failed (step=write errno=28 (ENOSPC: no space left on device))")
+        expect(oci_journal_failure_text_v1("stage-write-failed", enospc)).to_equal(
+            "stage-write-failed (step=write errno=28 (ENOSPC: no space left on device))")
+
+    it "keeps the bare step when no native failure word was recorded":
+        expect(oci_journal_failure_text_v1("dir-fsync-failed", 0)).to_equal("dir-fsync-failed")
+        expect(oci_journal_failure_text_v1("", 0)).to_equal("")
 
 describe "Linux OCI provider journal failure residue":
 

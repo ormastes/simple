@@ -62,7 +62,8 @@ use std.common.contracts.container.runtime_v1.{RuntimeIdentityV1,
 use std.nogc_sync_mut.io.process_ops.{process_run_timeout, process_run_bounded,
     process_run_bounded_admitted_v1, process_run_bounded_observed_v1}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_publish_noreplace, file_remove, directory_fsync, file_is_regular_no_follow,
-    file_read_regular_no_follow_bounded, file_lock, file_unlock}
+    file_read_regular_no_follow_bounded, file_lock, file_unlock,
+    file_atomic_write_last_error_code, file_atomic_write_error_text}
 use std.nogc_sync_mut.sffi.fs.{file_atomic_write_mode}
 
 pub const OCI_ENGINE_PODMAN: text = "podman"
@@ -159,6 +160,10 @@ pub class LinuxOciRuntimeProviderV1:
     var executor_calls: i64
     # Step of the most recent failed journal save, "" after a durable one.
     var journal_failure_step: text = ""
+    # Packed atomic-write failure word (file_atomic_write_last_error_code) of
+    # that save when its step was an atomic write; 0 otherwise.
+    # @allow(primitive_api) packed runtime failure word, decoded only for diagnostics
+    var journal_failure_word: i64 = 0
 
 impl LinuxOciRuntimeProviderV1:
     pub static fn new(platform: text, engine: text, state_dir: text,
@@ -1036,8 +1041,11 @@ impl LinuxOciRuntimeProviderV1:
         elif not self.live_enabled:
             refused = Some(self._blocked("create", OCI_REASON_PROVIDER_UNAVAILABLE, command.1))
         elif not self._save_intent(request, operation_id, "", RUNTIME_PHASE_PREPARED, digest):
-            refused = Some(self._rejected("create", "intent-journal-write-failed",
-                runtime_command_empty()))
+            # The reason stays byte-exact (pipeline_runner matches it); the
+            # failed step and errno travel in stderr.
+            refused = Some(self._rejected_with_output("create", runtime_state_empty(),
+                runtime_command_empty(), "intent-journal-write-failed", "",
+                self.last_journal_failure_detail_v1(), -1))
         if refused.?:
             return self._refused_before_native_v1(request, owns_implicit_prepare, refused.unwrap())
         val run = self._execute(command.1, request)
@@ -1548,9 +1556,15 @@ impl LinuxOciRuntimeProviderV1:
     pub fn last_journal_failure_v1() -> text:
         self.journal_failure_step
 
+    # The failed step plus the native step and errno of the refused atomic
+    # write when there was one, e.g. "write-failed (step=write errno=28
+    # (ENOSPC: no space left on device))"; the bare step otherwise.
+    pub fn last_journal_failure_detail_v1() -> text:
+        oci_journal_failure_text_v1(self.journal_failure_step, self.journal_failure_word)
+
     fn _journal_update_failed_reason() -> text:
         if self.journal_failure_step == "": return "intent-journal-update-failed"
-        "intent-journal-update-failed: " + self.journal_failure_step
+        "intent-journal-update-failed: " + self.last_journal_failure_detail_v1()
 
     pub fn retained_scripted_result_count() -> i64:
         self.scripted_results.len()
@@ -1979,13 +1993,19 @@ impl LinuxOciRuntimeProviderV1:
         _empty_intent()
 
     # Records the failing step for `last_journal_failure_v1` and fails closed.
+    # A write step keeps this thread's atomic-write failure word: nothing
+    # between the refused file_atomic_write_mode and here writes a file.
     me _journal_reject(step: text) -> bool:
         self.journal_failure_step = step
+        self.journal_failure_word = 0
+        if step == "write-failed" or step == "stage-write-failed":
+            self.journal_failure_word = file_atomic_write_last_error_code()
         false
 
     me _save_intent(request: LinuxOciRequestV1, operation_id: text,
             native_id: text, phase: text, known_digest: text = "") -> bool:
         self.journal_failure_step = ""
+        self.journal_failure_word = 0
         val digest = if known_digest != "": known_digest else: _request_digest_or_empty_v1(request)
         while not self.request_bindings.has(self._binding_key(request)) and
                 self.request_bindings.len() >= OCI_MAX_RETAINED_RECORDS:
@@ -2426,6 +2446,16 @@ pub fn rootless_capability_error(evidence: RootlessCapabilityEvidenceV1) -> text
     if not _has_required_controllers(evidence.cgroup_subtree_control):
         return "rootless-cgroup-delegation-unavailable"
     ""
+
+# Journal diagnostic text: the failed save step, plus the decoded atomic-write
+# failure word (native step + errno name) when one was recorded.
+# reason: packed atomic-write failure word from file_atomic_write_last_error_code
+@allow(primitive_api)
+pub fn oci_journal_failure_text_v1(step: text, word: i64) -> text:
+    if step == "": return ""
+    val native = file_atomic_write_error_text(word)
+    if native == "": return step
+    step + " (" + native + ")"
 
 pub fn native_inspect_definitively_not_found(engine: text, exit_code: i64,
         stderr: text) -> bool:
