@@ -1,0 +1,113 @@
+#!/bin/sh
+# check-backend-plugin-produced-exports.shs — the dynamic symbols a PRODUCED backend
+# provider plugin exports must equal what its build manifest promises.
+#
+# DSL plugin plan M0 "CUDA produced-export check" (todo dsl_plugin_m0_m8_cross_host_remaining).
+# The manifest (config/build/backends_<x>.sdn) names `entry:` and `output:`. The contract is:
+#   expected = every `@export("C") fn NAME` in the entry source + every non-static `simple_*` function
+#              DEFINED in the C shim (src/compiler/70.backend/backend_plugin/abi/provider_portable_source_entry_v1.c)
+#   actual   = defined dynamic symbols of the produced artifact (`nm -D --defined-only`)
+# FAIL: an expected name is missing, or an unexpected `simple_*` name is exported.
+#
+# Usage: check-backend-plugin-produced-exports.shs --manifest <sdn> [--plugin <so>] [--target <//g:n>]
+#        check-backend-plugin-produced-exports.shs --selftest
+# Verdict (last stdout line): PASS — ... exit 0 / FAIL — ... exit 1 / ERROR — nothing was checked (...) exit 2.
+# A missing artifact (host cannot produce it) or an entry with no @export is ERROR, never PASS.
+set -u
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+SELF=$ROOT/scripts/check/check-backend-plugin-produced-exports.shs
+err_exit() { printf 'ERROR — nothing was checked (%s)\n' "$1"; exit 2; }
+
+selftest() {
+    t=$(mktemp -d) || err_exit "mktemp failed"; trap 'rm -rf "$t"' EXIT HUP INT TERM
+    mkdir -p "$t/src/p" "$t/build" "$t/src/compiler/70.backend/backend_plugin/abi"
+    printf "extern int emit_x(void);
+static int hidden(void) {
+}
+int64_t simple_portable_source_reserve_v1(int64_t c, int32_t d) {
+}
+SIMPLE_BACKEND_PLUGIN_EXPORT const void *simple_backend_plugin_v1(void) {
+}
+" > "$t/src/compiler/70.backend/backend_plugin/abi/provider_portable_source_entry_v1.c"
+    printf '@export("C")\nfn simple_portable_source_emit_v1(a: i64) -> i32:\n    0\nfn helper():\n    0\n' > "$t/src/p/entry.spl"
+    printf 'target //b:x:\n    kind: shared\n    entry: src/p/entry.spl\n    output: build/x.so\n' > "$t/m.sdn"
+    : > "$t/build/x.so"
+    printf '#!/bin/sh\ncat "$NM_FIXTURE"\n' > "$t/nm"; chmod +x "$t/nm"
+    printf '0000 T simple_backend_plugin_v1
+0005 T simple_portable_source_reserve_v1
+0010 T simple_portable_source_emit_v1
+0020 t local_static
+0030 U puts
+' > "$t/good"
+    printf '0000 T simple_backend_plugin_v1
+0010 T simple_portable_source_emit_v1
+' > "$t/missing"
+    printf '0000 T simple_backend_plugin_v1
+0005 T simple_portable_source_reserve_v1
+0010 T simple_portable_source_emit_v1
+0040 T simple_stray_v9
+' > "$t/extra"
+    n=0
+    expect() { # <want_rc> <fixture> <manifest> <plugin> <label>
+        out=$(NM="$t/nm" NM_FIXTURE="$t/$2" CHECK_ROOT="$t" sh "$SELF" --manifest "$t/$3" ${4:+--plugin "$4"} 2>&1); rc=$?
+        if [ "$rc" != "$1" ]; then printf 'selftest FAIL: %s (rc=%s want %s): %s\n' "$5" "$rc" "$1" "$(printf '%s' "$out" | tail -1)"; exit 1; fi
+        n=$((n + 1))
+    }
+    expect 0 good m.sdn "" "complete export set must PASS"
+    expect 1 missing m.sdn "" "missing simple_portable_source_reserve_v1 must FAIL"
+    expect 1 extra m.sdn "" "unexpected simple_* export must FAIL"
+    expect 2 good m.sdn "$t/absent.so" "absent artifact must be ERROR"
+    printf 'target //b:x:\n    entry: src/p/entry.spl\n' > "$t/noout.sdn"
+    expect 2 good noout.sdn "" "manifest without output must be ERROR"
+    printf 'fn plain():\n    0\n' > "$t/src/p/entry.spl"
+    expect 2 good m.sdn "" "entry with no @export must be ERROR"
+    printf 'selftest ok (%s fixtures)\n' "$n"
+}
+
+MANIFEST=''; PLUGIN=''; TARGET=''
+while [ $# -gt 0 ]; do
+    case $1 in
+        --manifest) MANIFEST=${2:-}; shift ;;
+        --plugin) PLUGIN=${2:-}; shift ;;
+        --target) TARGET=${2:-}; shift ;;
+        --selftest) selftest || exit 1; printf 'PASS — selftest only, no plugin checked\n'; exit 0 ;;
+        *) err_exit "unknown option $1" ;;
+    esac
+    shift
+done
+BASE=${CHECK_ROOT:-$ROOT}
+[ -f "$MANIFEST" ] || err_exit "manifest '$MANIFEST' not found"
+# First `target` block (or --target): its entry/output.
+blk=$(awk -v want="$TARGET" '
+    /^target / { on = (want == "" || index($0, "target " want ":") == 1); next }
+    /^[^ \t]/ { on = 0 }
+    on && /^[ \t]+(entry|output):/ { sub(/^[ \t]+/, ""); print }' "$MANIFEST")
+ENTRY=$(printf '%s\n' "$blk" | sed -n 's/^entry:[[:space:]]*//p' | head -1)
+OUTPUT=$(printf '%s\n' "$blk" | sed -n 's/^output:[[:space:]]*//p' | head -1)
+[ -n "$ENTRY" ] && [ -n "$OUTPUT" ] || err_exit "manifest target has no entry:/output:"
+[ -n "$PLUGIN" ] || PLUGIN=$BASE/$OUTPUT
+[ -f "$PLUGIN" ] || err_exit "produced plugin $PLUGIN does not exist (build it on a host that can: see manifest)"
+[ -f "$BASE/$ENTRY" ] || err_exit "entry source $ENTRY not found"
+NM=${NM:-nm}
+command -v "$NM" >/dev/null 2>&1 || [ -x "$NM" ] || err_exit "$NM not available"
+w=$(mktemp -d) || err_exit "mktemp failed"; trap 'rm -rf "$w"' EXIT HUP INT TERM
+SHIM=$BASE/src/compiler/70.backend/backend_plugin/abi/provider_portable_source_entry_v1.c
+[ -f "$SHIM" ] || err_exit "shim source $SHIM not found"
+# Shim exports = non-static, non-extern function DEFINITIONS named simple_* in the C shim.
+awk '/^(static|extern)/ { next } /simple_[a-z0-9_]+[(].*[{][ \t]*$/ { s = $0; sub(/[(].*/, "", s); sub(/.*[ \t*]/, "", s); if (s ~ /^simple_/) print s }' "$SHIM" > "$w/shim"
+[ -s "$w/shim" ] || err_exit "no exported function found in $SHIM"
+grep -q '^@export("C")' "$BASE/$ENTRY" || err_exit "entry $ENTRY declares no @export(\"C\") function"
+{ cat "$w/shim"
+  awk '/^@export\("C"\)/ { want = 1; next }
+       want && /^(pub )?fn / { s = $0; sub(/^(pub )?fn /, "", s); sub(/\(.*/, "", s); print s }
+       { want = 0 }' "$BASE/$ENTRY"
+} | sort -u > "$w/expected"
+"$NM" -D --defined-only "$PLUGIN" > "$w/nm" 2>/dev/null || "$NM" -gU "$PLUGIN" > "$w/nm" 2>/dev/null || err_exit "$NM could not read $PLUGIN"
+awk 'NF >= 3 && $(NF-1) ~ /^[TDBRW]$/ { s = $NF; sub(/^_/, "", s); print s }' "$w/nm" | sort -u > "$w/actual"
+missing=$(comm -23 "$w/expected" "$w/actual" | tr '\n' ' ')
+extra=$(comm -13 "$w/expected" "$w/actual" | grep '^simple_' | tr '\n' ' ')
+n=$(wc -l < "$w/expected" | tr -d ' ')
+if [ -n "$missing" ] || [ -n "$extra" ]; then
+    printf 'FAIL — %s expected export(s) checked in %s: missing [%s] unexpected [%s]\n' "$n" "$PLUGIN" "${missing% }" "${extra% }"; exit 1
+fi
+printf 'PASS — %s expected export(s) checked, 0 missing, 0 unexpected in %s\n' "$n" "$PLUGIN"
