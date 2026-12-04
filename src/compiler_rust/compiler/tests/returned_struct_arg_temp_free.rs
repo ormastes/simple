@@ -310,12 +310,15 @@ fn mut_param_callee_not_freed() {
 
 #[test]
 fn storing_callee_not_freed() {
-    // `keep` stores, `rebind` binds, `capture` captures the parameter, and
+    // `keep` stores, `capture` captures the parameter, and
     // `to_mut` hands it to an aliasing parameter. Each still makes its entry
     // copy; the admission rule is deliberately narrower than that.
-    for f in ["arg_keep", "arg_rebind", "arg_to_mut", "arg_capture"] {
+    for f in ["arg_keep", "arg_to_mut", "arg_capture"] {
         assert_eq!(frees_in(f), 0, "{f}");
     }
+    // `rebind` only binds the parameter (`val k = m`): the callee deep-copies
+    // at the binding, so the incoming block is never kept (bound-then-dead).
+    assert_eq!(frees_in("arg_rebind"), 2);
 }
 
 #[test]

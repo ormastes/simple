@@ -341,21 +341,28 @@ fn bound_to_mut(m: Memo) -> i64:
 
 #[test]
 fn param_bound_to_a_copying_local_frees_its_entry_copy() {
-    // outer + inner of the entry copy; the bound copy `x` is not freed here.
-    for name in ["bound_var", "bound_returned", "bound_twice"] {
-        assert_eq!(frees_in_source(BIND_SOURCE, name), 2, "{name}");
-    }
+    // outer + inner of the entry copy; a returned `x` is not freed here.
+    assert_eq!(frees_in_source(BIND_SOURCE, "bound_returned"), 2);
+    // entry copy (2) + the bound copy `x` (2, struct_bind_local_release.rs);
+    // `bound_twice` binds two copies.
+    assert_eq!(frees_in_source(BIND_SOURCE, "bound_var"), 4);
+    assert_eq!(frees_in_source(BIND_SOURCE, "bound_twice"), 6);
     // `m.inner.v` / `m.length` are scalar field reads: still outer + inner.
-    assert_eq!(frees_in_source(BIND_SOURCE, "bound_val_read_after"), 2);
-    // dropped relay result (2) + the entry copy (2)
-    assert_eq!(frees_in_source(BIND_SOURCE, "bound_then_relay"), 4);
+    assert_eq!(frees_in_source(BIND_SOURCE, "bound_val_read_after"), 4);
+    // dropped relay result (2) + the entry copy (2) + `x` (2)
+    assert_eq!(frees_in_source(BIND_SOURCE, "bound_then_relay"), 6);
 }
 
 #[test]
 fn param_bound_but_also_escaping_keeps_its_copy() {
-    for name in ["bound_inner_out", "bound_captured", "bound_reassigned", "bound_to_mut"] {
-        assert_eq!(frees_in_source(BIND_SOURCE, name), 0, "{name}");
+    // The entry copy is kept (0 frees from it); only the private bound copy
+    // `x` is freed (2) where `x` itself does not escape.
+    for name in ["bound_inner_out", "bound_to_mut"] {
+        assert_eq!(frees_in_source(BIND_SOURCE, name), 2, "{name}");
     }
+    // A lambda frame keeps everything; a reassigned `x` is not provably private.
+    assert_eq!(frees_in_source(BIND_SOURCE, "bound_captured"), 0);
+    assert_eq!(frees_in_source(BIND_SOURCE, "bound_reassigned"), 0);
     // `mut` parameter: aliases the caller by contract, never copied nor freed.
     assert_eq!(frees_in_source(BIND_SOURCE, "bound_mut_param"), 0);
 }
@@ -363,6 +370,6 @@ fn param_bound_but_also_escaping_keeps_its_copy() {
 #[test]
 fn aliased_by_a_copying_binding_frees_the_entry_copy() {
     // `val k = m` deep-copies; `m` is then lent to `relay`. Dropped relay
-    // result (2) + the entry copy (2).
-    assert_eq!(frees_in("aliased"), 4);
+    // result (2) + the entry copy (2) + the bound copy `k` (2).
+    assert_eq!(frees_in("aliased"), 6);
 }
