@@ -65,7 +65,7 @@ use compiler.hir.target_hir.hir_target_constraints.{HirTargetConstraints, hir_ta
 use compiler.hir.target_hir.hir_guard_read_scan.{hir_guard_reads_from_source}
 use std.common.crypto.sha256.{sha256_text, sha256_runtime_fallback_used}
 use std.common.encoding.utf8.{text_byte_len}
-use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_publish_noreplace, file_atomic_write}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_publish_noreplace, file_atomic_write, file_atomic_write_status}
 use std.nogc_sync_mut.io_runtime.{file_exists, file_read_nullable}
 use std.nogc_sync_mut.io.time_ops.{current_time_ms, sleep_ms}
 use std.nogc_sync_mut.io.process_ops.{eprint}
@@ -142,7 +142,7 @@ fn _hir_cache_launch_storage_state_reset_v1():
 # True when the LAST store refusal was the storage cap (not codec, not I/O):
 # the module is correct in memory and is lowered again by its consumer.
 fn hir_cache_last_refusal_is_storage_cap_v1() -> bool:
-    val r: text = _hir_cache_last_reason
+    val r: text = _hir_cache_store_reason
     r == "over-storage-cap"
 # Store-side refusals (codec refused the module, or the write-time self-check
 # failed) and I/O failures (write/rename). `reason` keeps the LAST refusal so
@@ -934,6 +934,7 @@ fn hir_cache_promote_diagnostic_owner_v1() -> bool:
     transient_promote(_hir_cache_last_reason)
 
 fn hir_cache_store(key: text, module: HirModule, warnings: [text], parser_classification: text = "", library_mode: text = "") -> bool:
+    _hir_cache_store_reason_reset_v1()
     if key == "" or not hir_cache_enabled():
         return false
     # Eligibility initializes the immutable frontend scope memo before scratch
@@ -1007,6 +1008,7 @@ fn hir_encoded_body_decode_v1(encoded: HirEncodedBodyV1) -> HirModule?:
 # later same-name/path mutation.
 fn hir_cache_store_in_owned_scope(key: text, module: HirModule, warnings: [text],
         parser_classification: text = "", library_mode: text = "") -> bool:
+    _hir_cache_store_reason_reset_v1()
     if _hir_cache_store_cap_refused_v1(key, parser_classification != ""):
         return false
     val encoded = hir_encoded_body_v1(module)
@@ -1018,6 +1020,7 @@ fn hir_cache_store_in_owned_scope(key: text, module: HirModule, warnings: [text]
 # exact graph; no independently mutable module can be substituted.
 fn hir_cache_store_encoded_in_owned_scope(key: text, encoded: HirEncodedBodyV1,
         warnings: [text], parser_classification: text = "", library_mode: text = "") -> bool:
+    _hir_cache_store_reason_reset_v1()
     if _hir_cache_store_cap_refused_v1(key, parser_classification != ""):
         return false
     if encoded.blob == "" and encoded.digest == "":
@@ -1115,11 +1118,22 @@ fn _hir_cache_store_receipt_in_owned_scope(key: text, module: HirModule, warning
             _hir_cache_cap_refused = true
         _hir_cache_note_store_failure("admission", "over-storage-cap", final_path)
         return false
-    # file_atomic_write does the temp write and rename into place; a failed
-    # write or rename is reported as io-write.
-    if not file_atomic_write(final_path, content_text):
+    # file_atomic_write_status does the temp write and rename into place. A
+    # failed publication is retried once (the writer stages a fresh
+    # pid+sequence temp name each call), then reported as io-write with the
+    # refusing half named. The success path is one call, as before.
+    var write_status = file_atomic_write_status(final_path, content_text)
+    if write_status != 0:
+        _hir_cache_write_retries = _hir_cache_write_retries + 1
+        write_status = file_atomic_write_status(final_path, content_text)
+    if write_status != 0:
         _hir_cache_disk_total = -1
-        _hir_cache_note_store_failure("write", "io-write", final_path)
+        if write_status == 1:
+            _hir_cache_last_write_class = "codec"
+            _hir_cache_note_store_failure("write (codec)", "io-write", final_path)
+        else:
+            _hir_cache_last_write_class = "native"
+            _hir_cache_note_store_failure("write (native)", "io-write", final_path)
         return false
     _hir_cache_stores = _hir_cache_stores + 1
     val final_canon = final_path.replace("\\", "/")
@@ -1241,6 +1255,21 @@ fn _hir_cache_sdn_quote_bounded_v1(value: text) -> text:
 # `store_failures=`), and its first occurrence is reported. A codec refusal or
 # a failed self-check is not an I/O failure and is counted as `refused=`.
 var _hir_cache_store_failures: i64 = 0
+# Refusal reason of the CURRENT store only. Every store entry resets it to "-",
+# because several early refusals (parser record invalid, ...) set no reason of
+# their own and used to be classified by an older store's `io-write`.
+# `_hir_cache_last_reason` stays the last failure for the end-of-build summary.
+# Only literals are assigned (no transient-scope lifetime).
+var _hir_cache_store_reason: text = "-"
+# Which half of the atomic writer refused the last failed publication:
+# "codec" (UTF-8 payload codec, before any syscall) or "native" (temp
+# write/fsync/rename). "-" when no publication has failed.
+var _hir_cache_last_write_class: text = "-"
+# A failed publication is retried once before it counts as a store failure.
+var _hir_cache_write_retries: i64 = 0
+
+fn _hir_cache_store_reason_reset_v1():
+    _hir_cache_store_reason = "-"
 
 fn _hir_cache_note_store_failure(step: text, reason: text, path: text):
     _hir_cache_store_failures = _hir_cache_store_failures + 1
@@ -1248,27 +1277,47 @@ fn _hir_cache_note_store_failure(step: text, reason: text, path: text):
     # it beyond hir_cache_store's scratch scope. Concatenating here published
     # a transient string that scope_end freed before summary/classification.
     _hir_cache_last_reason = reason
+    _hir_cache_store_reason = reason
     if _hir_cache_store_failures == 1:
         eprint("[hir-cache] store failed at {step}: {path}; this module will be re-lowered next run (further failures are only counted)\n")
 
 fn hir_cache_store_failures() -> i64:
     _hir_cache_store_failures
 
-# True when the LAST store refusal was an I/O write/rename failure (disk-full
-# class: the cache genuinely cannot serve this build). Codec refusals
-# (encode reject, selfcheck, decode/reencode roundtrip refusal) are fail-closed EVIDENCE
-# gates, not I/O failures: the module is still correct in memory and the
-# main build lowers it on the cache miss. Shard lanes use this to treat a
-# codec refusal as "not stored" (UNCACHED) instead of a worker failure --
-# the store's own contract is "a cache that cannot store is a slow build,
-# not a wrong one" (see hir_cache_store_in_owned_scope).
+fn hir_cache_store_write_retries_v1() -> i64:
+    _hir_cache_write_retries
+
+fn hir_cache_last_write_failure_class_v1() -> text:
+    _hir_cache_last_write_class
+
+# True when the CURRENT store's refusal was an I/O write/rename failure.
+# Codec refusals (encode reject, selfcheck, decode/reencode roundtrip refusal)
+# are fail-closed EVIDENCE gates, not I/O failures: the module is still
+# correct in memory and the main build lowers it on the cache miss. Since
+# 2026-12-04 a shard worker treats an I/O refusal the same way (UNCACHED, see
+# hir_shard_store_refusal_note_v1): the store's own contract is "a cache that
+# cannot store is a slow build, not a wrong one".
 fn hir_cache_last_refusal_is_io_v1() -> bool:
-    val r: text = _hir_cache_last_reason
+    val r: text = _hir_cache_store_reason
     r == "io-write" or r == "io-rename"
+
+# One stderr line naming why a shard worker could not publish a module, after
+# the store already retried the write once. The module finishes PASS+UNCACHED
+# and is lowered by the main build. Before 2026-12-04 an `io-write` here was a
+# fatal infrastructure error: one refusal cancelled the whole HIR pool (P4
+# cli-debug-xray, 1705 modules BLOCKED, link skipped).
+fn hir_shard_store_refusal_note_v1(path: text) -> text:
+    if hir_cache_last_refusal_is_io_v1():
+        val cls: text = _hir_cache_last_write_class
+        return "[hir-shard] cache store failed (io-write, {cls} writer, retried once); module will be lowered by the main build: {path}"
+    if hir_cache_last_refusal_is_storage_cap_v1():
+        return "[hir-shard] cache store refused (over storage cap); module will be lowered by the main build: {path}"
+    "[hir-shard] cache store refused (codec, not I/O); module will be lowered by the main build: {path}"
 
 fn _hir_cache_refuse(reason: text):
     _hir_cache_refused = _hir_cache_refused + 1
     _hir_cache_last_reason = reason
+    _hir_cache_store_reason = reason
 
 # Store-rate visibility. The summary prints only at the END of a build, and a
 # Stage 3 run that is killed in HIR never reaches it, so `codec` and
@@ -1469,6 +1518,7 @@ fn hir_cache_summary() -> text:
     val refused = _hir_cache_refused
     val failures = _hir_cache_store_failures
     val reason = _hir_cache_last_reason
+    val io_class: text = _hir_cache_last_write_class
     val selfchecked = _hir_cache_selfchecked
     val selfcheck_failed = _hir_cache_selfcheck_failed
     val dir = hir_cache_dir()
@@ -1477,7 +1527,7 @@ fn hir_cache_summary() -> text:
     val base = "[hir-cache] hits={hits} misses={misses} stores={stores} refused={refused} io_failed={failures} reason={reason} dir={dir} rejected={rejected} selfcheck={selfcheck} selfchecked={selfchecked} selfcheck_failed={selfcheck_failed}"
     if failures == 0:
         return base
-    base + " store_failures={failures}"
+    base + " store_failures={failures} io_class={io_class}"
 
 # ===== HIR sharding ==========================================================
 #
@@ -1857,6 +1907,7 @@ export hir_cache_store_in_owned_scope, hir_cache_store_encoded_in_owned_scope
 export hir_cache_clear_last_warnings, hir_cache_promote_diagnostic_owner_v1
 export hir_cache_hits, hir_cache_misses, hir_cache_stores, hir_cache_summary
 export hir_cache_store_failures, hir_cache_last_refusal_is_io_v1
+export hir_cache_store_write_retries_v1, hir_cache_last_write_failure_class_v1, hir_shard_store_refusal_note_v1
 export hir_cache_refused, hir_cache_io_failed, hir_cache_rejected, hir_cache_rejected_summary
 export HirCacheEntry, hir_cache_entry_parse, hir_cache_entry_encode, hir_cache_entry_encode_body
 export hir_cache_body_checksum, hir_cache_header
