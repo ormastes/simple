@@ -109,6 +109,14 @@ pub(crate) fn bind_pattern(pattern: &Pattern, value: &Value, env: &mut Env) -> b
 
 // === Helper functions to reduce duplication in interpreter.rs ===
 
+fn arrow_update_result_replaces(recv: &Value, result: &Value) -> bool {
+    match (recv, result) {
+        (_, Value::Nil) => false,
+        (Value::Object { .. } | Value::ClassInstance(_), Value::Object { .. } | Value::ClassInstance(_)) => true,
+        _ => std::mem::discriminant(recv) == std::mem::discriminant(result),
+    }
+}
+
 /// Handle functional update expression: target.&method(args)
 /// Returns Ok(Some(new_value)) if successfully processed, Ok(None) if not applicable
 #[allow(clippy::too_many_arguments)] // reason: ABI-locked or codegen entry signature; refactoring would break caller contract
@@ -162,15 +170,61 @@ pub(crate) fn handle_functional_update(
             generic_args: vec![],
         };
         let result = evaluate_expr(&method_call, env, functions, classes, enums, impl_methods)?;
-        let new_value = match (&recv_val, &result) {
-            (Value::Array(_), Value::Array(_)) => result,
-            (Value::Dict(_), Value::Dict(_)) => result,
-            (Value::Str(_), Value::Str(_)) => result,
-            (Value::Tuple(_), Value::Tuple(_)) => result,
-            (Value::Object { .. }, Value::Object { .. }) => result,
-            _ => env.get(name).cloned().unwrap_or(recv_val),
+        // `x->m(a)` is `x = x.m(a)`. A source `class` value is a
+        // `Value::ClassInstance`, which the old allowlist missed, so the
+        // result was silently dropped (bug arrow_update_seed_silent_noop_2026_12_01).
+        // A Nil result (in-place mutator such as `arr->push(v)`) keeps the
+        // binding the mutating call already updated.
+        let new_value = if arrow_update_result_replaces(&recv_val, &result) {
+            result
+        } else {
+            env.get(name).cloned().unwrap_or(recv_val)
         };
         Ok(Some((name.clone(), new_value)))
+    } else if let Expr::FieldAccess { .. } = target {
+        // Field place `h.acc->m(a)`: assign `h.acc = h.acc.m(a)` through the
+        // ordinary assignment path, then report the root binding.
+        let mut root = target;
+        while let Expr::FieldAccess { receiver, .. } = root {
+            root = receiver.as_ref();
+        }
+        let Expr::Identifier(root_name) = root else {
+            return Err(CompileError::semantic_with_context(
+                "functional update target must be an identifier or a field of one".to_string(),
+                ErrorContext::new().with_code(codes::INVALID_PATTERN),
+            ));
+        };
+        // const/val rules for the place are the ordinary assignment path's.
+        let old_field = evaluate_expr(target, env, functions, classes, enums, impl_methods)?;
+        let method_call = Expr::MethodCall {
+            receiver: Box::new(target.clone()),
+            method: method.to_string(),
+            args: args.to_vec(),
+            generic_args: vec![],
+        };
+        // Persists in-place mutation of the field (e.g. `h.items->push(v)`).
+        let (result, update) =
+            handle_method_call_with_self_update(&method_call, env, functions, classes, enums, impl_methods)?;
+        if let Some((n, v)) = update {
+            env.insert(n, v);
+        }
+        if arrow_update_result_replaces(&old_field, &result) {
+            // Assign through the ordinary path; the value is bound to a
+            // private temp so the method is not evaluated a second time.
+            const TMP: &str = "__arrow_update_result";
+            env.insert(TMP.to_string(), result);
+            let assign = simple_parser::ast::AssignmentStmt {
+                span: simple_parser::token::Span { start: 0, end: 0, line: 0, column: 0 },
+                target: target.clone(),
+                op: simple_parser::ast::AssignOp::Assign,
+                value: Expr::Identifier(TMP.to_string()),
+            };
+            let assigned = crate::interpreter::exec_assignment(&assign, env, functions, classes, enums, impl_methods);
+            env.remove(TMP);
+            assigned?;
+        }
+        let root_value = env.get(root_name).cloned().unwrap_or(Value::Nil);
+        Ok(Some((root_name.clone(), root_value)))
     } else {
         let ctx = ErrorContext::new()
             .with_code(codes::INVALID_PATTERN)
@@ -1107,6 +1161,19 @@ pub(crate) fn handle_method_call_with_self_update(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<(Value, Option<(String, Value)>), CompileError> {
+    // Statement-position `x->m(a)` reaches here from every block executor
+    // (loop bodies, tail statements, closures); without this arm they fell
+    // through to a plain method call and dropped the result.
+    if let Expr::FunctionalUpdate { target, method, args } = value_expr {
+        let update = handle_functional_update(target, method, args, env, functions, classes, enums, impl_methods)?;
+        // Value position (`let y = x->m(a)`, tail, argument) yields the
+        // updated place, matching `x = x.m(a)` followed by reading `x`.
+        let value = match (&update, target.as_ref()) {
+            (Some((_, v)), Expr::Identifier(_)) => v.clone(),
+            _ => evaluate_expr(target, env, functions, classes, enums, impl_methods)?,
+        };
+        return Ok((value, update));
+    }
     if let Expr::MethodCall { receiver, .. } = value_expr {
         if let Some(name) = crate::interpreter::expr::receiver_root_identifier(receiver) {
             // A receiver named by a pending `use lazy` of this module loads
