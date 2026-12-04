@@ -1333,7 +1333,63 @@ fn _html_draw_ir_inline_element_box(nodes: [HNode], styles: [Style], boxes: Layo
     val st = styles[i]
     if st.pad_t != 0 or st.pad_b != 0 or st.border_t != 0 or st.border_b != 0:
         return box
-    _html_draw_ir_inline_box_device(box, st, boxes, inline_sole_text_run(nodes, styles, i), 0)
+    val run = inline_sole_text_run(nodes, styles, i)
+    _html_draw_ir_inline_box_device_x(_html_draw_ir_inline_box_device(box, st, boxes, run, 0), nodes, styles, boxes, i, run)
+
+# Horizontally, at k > 1 Blink paints the box pixel-snapped from its run's
+# exact DEVICE rect (pen origin + shaped width, laid out zoomed): columns
+# [round(left), round(right)), each edge rounded on its own (Chrome 159,
+# `a <mark>mark</mark>` at k=4: 53.375..195.59375 -> 53..195), not k x the
+# whole-CSS-px box (52..195; inline_box_underline_device_edges_4x_chrome159_spec).
+# Only a box with no horizontal padding or border that starts at its run and
+# is that run's width; any other box keeps k x its CSS box.
+fn _html_draw_ir_inline_box_device_x(box: DrawIrCommand, nodes: [HNode], styles: [Style], boxes: LayoutResult, i: i32, run: i32) -> DrawIrCommand:
+    if run < 0:
+        return box
+    val st = styles[i]
+    if st.pad_l != 0 or st.pad_r != 0 or st.border_l != 0 or st.border_r != 0:
+        return box
+    val tst = styles[run]
+    val w: i64 = tst.resolved_font_width_milli as i64
+    if w <= 0 or nodes[run].text_data != nodes[run].text_trimmed or box.x != boxes.bx[run]:
+        return box
+    val css_w: i64 = (box.width as i64) * 1000
+    if css_w - w >= 1000 or w - css_w >= 1000:
+        return box
+    val k: i64 = layout_device_scale() as i64
+    val pen: i64 = text_pen_origin_at(boxes.pen_origin_milli, run) as i64
+    val left = _html_draw_ir_round_milli(k * pen)
+    val right = _html_draw_ir_round_milli(k * (pen + w))
+    val extra_w = (right - left - k * (box.width as i64)) as i32
+    var out = _html_draw_ir_add_device_dx(box, left as i32)
+    if extra_w != 0:
+        var style = out.computed_style
+        style.push(draw_ir_style_prop("device-extra-width", extra_w.to_text()))
+        out.computed_style = style
+    out
+
+# round(v / 1000), halves up (LayoutUnit::Round).
+fn _html_draw_ir_round_milli(v: i64) -> i64:
+    if v >= 0: (v + 500) / 1000 else: 0 - ((499 - v) / 1000)
+
+# Adds `dx` device px to the command's `device-x-offset` (the device pass reads
+# the first one), or gives it one.
+fn _html_draw_ir_add_device_dx(command: DrawIrCommand, dx: i32) -> DrawIrCommand:
+    if dx == 0:
+        return command
+    var out = command
+    var style: [DrawIrStyleProp] = []
+    var done = false
+    for prop in command.computed_style:  # cpu-lane-loop-ok: one pass over THIS command's style props
+        if not done and prop.key == "device-x-offset":
+            style.push(draw_ir_style_prop("device-x-offset", ((prop.value.to_i64() as i32) + dx).to_text()))
+            done = true
+        else:
+            style.push(prop)
+    if not done:
+        style.push(draw_ir_style_prop("device-x-offset", dx.to_text()))
+    out.computed_style = style
+    out
 
 fn _html_draw_ir_image_index(
     image_index: Dict<text, i32>, image_uri: text

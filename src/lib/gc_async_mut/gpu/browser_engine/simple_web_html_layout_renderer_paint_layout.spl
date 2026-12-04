@@ -560,6 +560,12 @@ fn _html_draw_ir_underline_commands(
                 val icepts = browser_face_skip_ink_intercepts_milli(st.font_family, st.bold, st.font_style_italic, run.text_value, (font_milli * k) as i64, band_top, band_top + dev_t_milli)
                 cuts = _html_draw_ir_skip_ink_cuts(icepts, text_codepoints(run.text_value), origin, dilation, (st.letter_spacing_milli * k) as i64, (st.word_spacing_milli * k) as i64)
             val rule_l = run.x * k
+            # Exact device run box (milli device px) of a one-line,
+            # edge-space-free node at k > 1: its device pen origin plus k x
+            # the resolved exact width.
+            val exact_device_ends = k > 1 and runs.len() == 1 and st.resolved_font_width_milli > 0 and node.text_data == node.text_trimmed
+            val device_origin: i64 = ((run.x * k) as i64) * 1000 + _html_draw_ir_prop_i64(run.computed_style, "pen-origin-milli") * (k as i64) + _html_draw_ir_prop_i64(run.computed_style, "device-x-offset") * 1000
+            val device_w: i64 = (st.resolved_font_width_milli as i64) * (k as i64)
             # Exact run box (milli px) of a one-line, edge-space-free node at
             # 1x: its pen origin plus the resolved exact width.
             val exact_ends = k == 1 and runs.len() == 1 and st.resolved_font_width_milli > 0 and node.text_data == node.text_trimmed
@@ -592,15 +598,68 @@ fn _html_draw_ir_underline_commands(
                         if a1 > 0:
                             out.push(draw_ir_rect_clipped(run.component_id + "::uedge_r", r_px, run.y + css_top, 1, thickness, border_color_at_coverage(color, a1), run.clip_rect))
                 if k > 1:
-                    var props: [DrawIrStyleProp] = [
-                        draw_ir_style_prop("device-rect", "{sl - rule_l},{dev_top - k * css_top},{sw},{dev_thickness}")
-                    ]
+                    var device_y: [DrawIrStyleProp] = []
                     for prop in run.computed_style:  # cpu-lane-loop-ok: copies the run's device line offset; bound is the run's prop list
                         if prop.key == "device-y-offset":
+                            device_y.push(prop)
+                    val dy = dev_top - k * css_top
+                    if exact_device_ends:
+                        # Chrome paints the rule over the run's exact device
+                        # rect, anti-aliased: an end column it only partly
+                        # covers takes floor(coverage x 256) as alpha (`working
+                        # anchor` at k=4, 409.09375..839.5625: column 409 at
+                        # 232, 839 at 144; inline_box_underline_device_edges_4x_chrome159_spec).
+                        # The skip-ink spans are cut inside the whole-px box,
+                        # which can reach past the exact ends: clamp to them,
+                        # and a span left with nothing paints nothing.
+                        val a0: i64 = if sl == rule_l: device_origin else: (sl as i64) * 1000
+                        val b0: i64 = if sl + sw == rule_l + run.width * k: device_origin + device_w else: ((sl + sw) as i64) * 1000
+                        val a: i64 = if a0 < device_origin: device_origin else: a0
+                        val b: i64 = if b0 > device_origin + device_w: device_origin + device_w else: b0
+                        val c0 = ((a + 999) / 1000) as i32
+                        val c1 = (b / 1000) as i32
+                        if b <= a:
+                            pass
+                        elif c0 > c1:
+                            # Both ends inside one column.
+                            out.push(_html_draw_ir_underline_edge(run, rule_l, c1, dy, css_top, thickness, dev_thickness, color, b - a, device_y))
+                        else:
+                            if (c0 as i64) * 1000 > a:
+                                out.push(_html_draw_ir_underline_edge(run, rule_l, c0 - 1, dy, css_top, thickness, dev_thickness, color, (c0 as i64) * 1000 - a, device_y))
+                            if (c1 as i64) * 1000 < b:
+                                out.push(_html_draw_ir_underline_edge(run, rule_l, c1, dy, css_top, thickness, dev_thickness, color, b - (c1 as i64) * 1000, device_y))
+                            if c1 > c0:
+                                var props: [DrawIrStyleProp] = [draw_ir_style_prop("device-rect", "{c0 - rule_l},{dy},{c1 - c0},{dev_thickness}")]
+                                for prop in device_y:  # cpu-lane-loop-ok: at most one device line offset
+                                    props.push(prop)
+                                rule.computed_style = props
+                                out.push(rule)
+                    else:
+                        var props: [DrawIrStyleProp] = [
+                            draw_ir_style_prop("device-rect", "{sl - rule_l},{dy},{sw},{dev_thickness}")
+                        ]
+                        for prop in device_y:  # cpu-lane-loop-ok: at most one device line offset
                             props.push(prop)
-                    rule.computed_style = props
-                out.push(rule)
+                        rule.computed_style = props
+                        out.push(rule)
+                else:
+                    out.push(rule)
     out
+
+# One partly covered end column of a k > 1 underline: `cover_milli` of the
+# column, drawn at floor(cover x 256) alpha (Skia's 8-bit AA rect coverage).
+fn _html_draw_ir_underline_edge(
+    run: DrawIrCommand, rule_l: i32, col: i32, dy: i32, css_top: i32, thickness: i32,
+    dev_thickness: i32, color: u32, cover_milli: i64, device_y: [DrawIrStyleProp]
+) -> DrawIrCommand:
+    val alpha_raw = (cover_milli * 256 / 1000) as i32
+    val alpha = if alpha_raw > 255: 255 else: alpha_raw
+    var edge = draw_ir_rect_clipped(run.component_id + "::uedge{col}", run.x, run.y + css_top, run.width, thickness, border_color_at_coverage(color, alpha), run.clip_rect)
+    var props: [DrawIrStyleProp] = [draw_ir_style_prop("device-rect", "{col - rule_l},{dy},1,{dev_thickness}")]
+    for prop in device_y:  # cpu-lane-loop-ok: at most one device line offset
+        props.push(prop)
+    edge.computed_style = props
+    edge
 
 fn _html_draw_ir_prop_i64(style: [DrawIrStyleProp], key: text) -> i64:
     for prop in style:  # cpu-lane-loop-ok: one lookup in a text run's prop list; bound is that list

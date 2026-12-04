@@ -227,6 +227,52 @@ separators or `..` and equal comparisons are rejected without publishing.
   10 fixed, all <= 10 levels on a gradient corner at y ~1530), css-paint
   262 -> 262, forms-media 672 -> 501, animation 459 -> 350, evidence
   57 -> 53, tab-bar 518 -> 336; 1x all identical.
+- Inline box / underline x edges at k > 1 (2026-12-04): both come from the
+  run's exact DEVICE rect (k x (pen origin + resolved width), milli), not
+  k x the whole-CSS-px box. An inline background (`<mark>`) is pixel-snapped,
+  each edge rounded on its own: [round(l), round(r)) (53.375..195.59 ->
+  53..195; `_html_draw_ir_inline_box_device_x`, via `device-x-offset` +
+  `device-extra-width`; only a box without horizontal padding/border that
+  starts at its sole run). An underline is NOT snapped: the exact rect is
+  anti-aliased, a partly covered end column takes floor(coverage x 256) as
+  alpha (409.09375 -> column 409 at 232; `_html_draw_ir_underline_edge`).
+  Wrapped runs and runs with edge spaces keep the old k x CSS box
+  (inline_box_underline_device_edges_4x_chrome159_spec). Seed f43f68c218e,
+  catalog 4x px over tol 8 (base cb625e2d45c -> head): overview 190 -> 4,
+  the other 7 frames and all of 1x byte-identical.
+- Open, cause measured (css-layout 4x, 70 px; 2026-12-04, seed f43f68c218e,
+  Chrome 159): 64 of the 70 px come from Chrome COMPOSITING the
+  `overflow:auto` `.scroll` box at k=4. With the scroller composited, the
+  badge pill and the nested section's border land in a cc layer whose
+  254-pitch tile grid starts at that layer's ink left. For css-layout that is
+  the inventory section's blurred shadow, `4 * (left - 1.5 * blur)` = x 72.
+  A seam at x 3122 then chops the pill's left cap. The corners also vanish
+  with the flag below; the same mechanism is presumed (no y origin measured).
+  - **Proof:** with `--disable-prefer-compositing-to-lcd-text`,
+    Chrome vs Simple is 6 px (only the discs).
+  - **Predictive:** fitted on the default and blur 12/16/18 captures, the rule
+    then called these sweeps before capture. Moving the inventory 14 px left moved the cut to the RIGHT cap only;
+    -4 px cut both caps; +6 px cut neither. Blur 13-15 and >= 28 is clean,
+    16-24 is dirty.
+  - **Not ported:** which layer a chunk joins and what bounds it (Blink
+    PaintArtifactCompositor overlap/merge) is not established. The origin rule
+    did not transfer to two minimal pages with a composited scroller plus a
+    shadowed box. An `overflow:hidden` inventory is an unexplained
+    counterexample (0 px where 34 is predicted). A css-layout-specific offset
+    would overfit.
+  - **Trigger matrix, probes, rejected hypotheses and port outline:**
+    `doc/08_tracking/bug/css_layout_4x_composited_scroller_tile_origin_2026-12-04.md`.
+  - **Probe trick:** diff Chrome against Chrome with and without that flag at
+    tolerance 0 to see what layerization touched.
+  other residual, cause not established.
+- Canvas text (Chrome on Linux): quarter-px glyph origins at EVERY device
+  scale (Blink `WebFontRenderStyle::ApplyToSkFont` forces `setSubpixel`
+  unless hinting is full); light autohint (kSlight, y only) at DSF 1, none
+  at DSF > 1 (gfx `font_render_params_linux.cc` drops hinting when it turns
+  subpixel positioning on). `text_light_hint` in `canvas_api.spl`; two_canvas
+  1x 375 -> 0. A stroked path (check mark, radio ring) is ONE SkStroke path
+  through one AAA fill: summing convex parts or subtracting an inner oval
+  left 17 px a part at 4x (`engine2d_stroked_rrect_path`, `_fcc_mark_path`).
 - Traps: a bare `<audio controls>` page paints nothing at 1x (put a block
   before it); in the interim seed `text.to_int().unwrap_or(..)` returned wrong
   values in a tool ("280" -> 35), parse digits by hand in probes.

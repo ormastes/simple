@@ -1,0 +1,132 @@
+# Canvas fillText at device scale 1 matches Chrome 159's CPU raster: Chrome on
+# Linux draws canvas glyphs at quarter-px origins (Skia subpixel positioning)
+# at EVERY device scale, and at device scale 1 it also hints them with
+# FreeType's light autohinter (y only). Source, Chromium 159.0.8154.6:
+#   ui/gfx/font_render_params_linux.cc:267-272  subpixel_positioning =
+#     device_scale_factor > 1; if so hinting = HINTING_NONE (else fontconfig's
+#     hintslight stays);
+#   third_party/blink/renderer/platform/fonts/web_font_render_style.cc:106-110
+#     ApplyToSkFont force-enables SkFont::setSubpixel unless hinting is kFull;
+#   Skia src/ports/SkFontHost_FreeType.cpp:960-962 SkFontHinting::kSlight ->
+#     FT_LOAD_TARGET_LIGHT ("This implies FORCE_AUTOHINT"); the host's fontconfig
+#     hintstyle is 1 = hintslight (`fc-match -v sans-serif`);
+#   Skia src/core/SkGlyph.cpp:692-705 HalfAxisSampleFreq: subpixel + kX axis
+#     rounds x to 1/4 px, y by 1/2 (baseline snapped to a whole px).
+# page_canvas_replay turns text_quarter_phase on at every k and
+# text_light_hint on at k == 1; the glyph is then the light-autohinted outline
+# (sfnt_lcd_glyph_outline, the outline the page's 1x text uses) filled by the
+# analytic gray raster at its quarter phase.
+# Page:    test/01_unit/browser/script/canvas_chrome/two_canvas_probe.html
+# Fixture: two_canvas_probe.chrome159_dpr1.png (Chrome 159 --headless=new
+#          --disable-gpu --force-device-scale-factor=1).
+# Measured (interim seed f43f68c218e, seed runs), device px over tol 8 in the
+# canvas #a text boxes at 1x:
+#   whole-run 4x4 raster at the exact pen (before): 375 in canvas #a
+#     (canvas_a_off(false, false); two_canvas frame: "Simple" 310, "ok" 62, 3 other)
+#   hinted, whole-px origins, unrounded advances: 192
+#   unhinted analytic glyphs, quarter-px origins (the k > 1 path): 231 in canvas #a (AC-2)
+#   hinted, quarter-px origins: 0
+# Wiki: doc/00_llm_process/feature_expert/web_render_css_parity/skill.md
+#       "2026-12-04 canvas 1x text: quarter-px origins + light autohint".
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+use std.common.image.png_decode.{decode_png_to_argb}
+use std.gc_async_mut.gpu.browser_engine.script.canvas_api.{canvas_create, canvas_measure_text}
+use std.gc_async_mut.gpu.browser_engine.script.page_canvas_bridge.{simple_web_page_canvas_render_pixels_at_device_scale}
+
+val PAGE: text = "test/01_unit/browser/script/canvas_chrome/two_canvas_probe.html"
+val CHROME1: text = "test/01_unit/browser/script/canvas_chrome/two_canvas_probe.chrome159_dpr1.png"
+val CSS_W: i32 = 210
+val CSS_H: i32 = 100
+
+fn chan(p: u32, shift: i32) -> i32:
+    ((p >> shift) & 0xFFu32) as i32
+
+fn absd(a: i32, b: i32) -> i32:
+    if a > b: a - b else: b - a
+
+fn off_px(p: u32, q: u32) -> bool:
+    absd(chan(p, 16), chan(q, 16)) > 8 or absd(chan(p, 8), chan(q, 8)) > 8 or absd(chan(p, 0), chan(q, 0)) > 8
+
+# Device px over tol 8 in the 1x box (x0,y0)-(x1,y1), both frames CSS_W wide.
+fn off_in(a: [u32], b: [u32], x0: i32, y0: i32, x1: i32, y1: i32) -> i32:
+    var n = 0
+    var y = y0
+    while y < y1:
+        var x = x0
+        while x < x1:
+            if off_px(a[y * CSS_W + x], b[y * CSS_W + x]):
+                n = n + 1
+            x = x + 1
+        y = y + 1
+    n
+
+# Canvas #a of the probe replayed on a bare CanvasContext2D (120 x 70), then
+# compared with Chrome's frame at its css origin (8, 8).
+fn canvas_a_off(quarter: bool, hint: bool) -> i32:
+    var ctx = canvas_create(120, 70)
+    ctx.set_text_quarter_phase(quarter)
+    ctx.set_text_light_hint(hint)
+    ctx.set_fill_style("#fb8c00")
+    ctx.fill_rect(0.0, 0.0, 120.0, 70.0)
+    ctx.set_font("bold 20px sans-serif")
+    ctx.set_fill_style("#1a237e")
+    ctx.fill_rect(10.0, 50.0, canvas_measure_text(ctx, "Simple"), 6.0)
+    ctx.fill_text("Simple", 10.0, 40.0)
+    ctx.set_text_align("right")
+    ctx.set_text_baseline("top")
+    ctx.set_font("12px sans-serif")
+    ctx.fill_text("ok", 116.0, 4.0)
+    val px = ctx.to_argb_pixels()
+    val chrome = decode_png_to_argb(file_read_bytes(CHROME1)).unwrap().pixels
+    var n = 0
+    var y = 0
+    while y < 70:
+        var x = 0
+        while x < 120:
+            if off_px(px[y * 120 + x], chrome[(y + 8) * CSS_W + x + 8]):
+                n = n + 1
+            x = x + 1
+        y = y + 1
+    n
+
+describe "canvas fillText at device scale 1 (Chrome 159: quarter-px origins, light autohint)":
+    it "AC-1: two_canvas text px off vs Chrome 159 at 1x is 0":
+        val sim = simple_web_page_canvas_render_pixels_at_device_scale(file_read(PAGE), CSS_W, CSS_H, 1, "cpu_simd")
+        val chrome = decode_png_to_argb(file_read_bytes(CHROME1)).unwrap().pixels
+        # "Simple" (bold 20px at canvas (10,40)) and "ok" (12px, right/top at (116,4)), canvas #a at css (8,8).
+        val off = off_in(sim, chrome, 8, 8, 128, 52)
+        print "canvas_text_dpr1_px_off={off}"
+        expect(off).to_equal(0)
+
+    it "AC-2: the light hint is what closes it (unhinted quarter-px glyphs stay off)":
+        val hinted = canvas_a_off(true, true)
+        val unhinted = canvas_a_off(true, false)
+        print "canvas_a_dpr1_px_off hinted={hinted} unhinted={unhinted}"
+        expect(hinted).to_equal(0)
+        expect(unhinted > 100).to_equal(true)
+
+    it "AC-3: page text in the same frame is unchanged by hinted canvas text":
+        val head = "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{margin:0;background:#fff}p{margin:0;font:bold 20px sans-serif}</style></head><body><p>Simple ok</p><canvas id=\"c\" width=\"120\" height=\"40\"></canvas><script>var c = document.getElementById('c').getContext('2d'); c.font = 'bold 20px sans-serif'; c.fillStyle = '#000';"
+        val with_text = simple_web_page_canvas_render_pixels_at_device_scale(head + " c.fillText('Simple ok', 2, 30);</script></body></html>", CSS_W, CSS_H, 1, "cpu_simd")
+        val without = simple_web_page_canvas_render_pixels_at_device_scale(head + "</script></body></html>", CSS_W, CSS_H, 1, "cpu_simd")
+        # The <p> line box: rows 0..23.
+        var page_ink = 0
+        var y = 0
+        while y < 24:
+            var x = 0
+            while x < CSS_W:
+                if (with_text[y * CSS_W + x] & 0xFFFFFFu32) != 0xFFFFFFu32:
+                    page_ink = page_ink + 1
+                x = x + 1
+            y = y + 1
+        expect(page_ink > 50).to_equal(true)
+        expect(off_in(with_text, without, 0, 0, CSS_W, 24)).to_equal(0)
+        var same = true
+        var i = 0
+        while i < 24 * CSS_W:
+            if with_text[i] != without[i]:
+                same = false
+            i = i + 1
+        expect(same).to_equal(true)

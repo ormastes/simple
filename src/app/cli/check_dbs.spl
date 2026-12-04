@@ -18,8 +18,10 @@ use std.database.feature.{load_feature_database}
 use std.database.todo.{load_todo_database}
 use std.database.task.{load_task_database}
 use std.database.checker.{DbIssue, count_by_severity, format_issue}
+use std.cli.cli_util (get_cli_args)
 use std.io_runtime.{file_exists}
 use app.bug.workaround_store.{load_workarounds, refresh_workarounds, WorkaroundScanV1}
+use app.bug.workaround_index.{WorkaroundCompleteness}
 use app.bug.workaround_query.{workaround_issues, workaround_issue}
 use app.bug.workaround_autoretire.{workaround_closure_bypass_findings_v1, workaround_closure_bypass_message_v1}
 use app.bug.workaround_revert.{workaround_revert_candidates, revert_candidate_message}
@@ -165,7 +167,21 @@ fn print_json_output(all_issues: [DbIssue]):
 # Main entry point
 # ============================================================================
 
-fn run_check_dbs(args: [text]) -> i64:
+# reason: CLI command handler over raw argv returning a process exit code
+@allow(primitive_api)
+pub fn run_check_dbs(args: [text]) -> i64:
+    if args.contains("--refresh-workarounds"):
+        if args.len() != 1:
+            eprint("check-dbs: --refresh-workarounds cannot be combined with other arguments")
+            return 2
+        match refresh_workarounds(WorkaroundScanV1.Incremental, []):
+            case Ok(index):
+                if index.complete != WorkaroundCompleteness.Complete:
+                    eprint("workarounds: incomplete coverage; run simple check-dbs --fullscan bugs")
+                return 0
+            case Err(reason):
+                eprint("workarounds: refresh failed: {reason}")
+                return 1
     var json_mode = false
     var strict_mode = false
     var fullscan = false
@@ -277,3 +293,16 @@ fn run_check_dbs(args: [text]) -> i64:
 # ============================================================================
 # Exports
 # ============================================================================
+
+# Standalone `simple_check_dbs` / `simple run src/app/cli/check_dbs.spl` entry:
+# forwards argv (minus the program path) to run_check_dbs.
+fn main() -> i64:
+    val all_args = get_cli_args()
+    var forwarded: [text] = []
+    var i = 0
+    if all_args.len() > 0 and (all_args[0].ends_with("check_dbs.spl") or all_args[0].ends_with("simple_check_dbs") or all_args[0].ends_with("simple_check_dbs.exe")):
+        i = 1
+    while i < all_args.len():
+        forwarded.push(all_args[i])
+        i = i + 1
+    run_check_dbs(forwarded)
