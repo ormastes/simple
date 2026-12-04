@@ -1251,7 +1251,7 @@ noop_stubs!(
 // gpu_vulkan module defines the real twelve, and these duplicates forced
 // `-z muldefs` on every GPU link (Blocker 8,
 // linux_gb10_n2_qualification_executable_blockers_2026-11-18.md).
-#[cfg(not(feature = "vulkan"))]
+#[cfg(all(not(feature = "vulkan"), not(target_os = "macos")))]
 noop_stubs!(
     rt_vk_available,
     rt_vk_device_create,
@@ -1268,12 +1268,12 @@ noop_stubs!(
 );
 
 // Keep the real one-argument Vulkan ABI in the aggregate archive.
-#[cfg(feature = "vulkan")]
+#[cfg(any(feature = "vulkan", target_os = "macos"))]
 #[used]
 static RT_VK_DEVICE_CREATE_FOR_WINDOW_PROVIDER: extern "C" fn(u64) -> u64 =
     simple_runtime::value::rt_vk_device_create_for_window;
 
-#[cfg(not(feature = "vulkan"))]
+#[cfg(all(not(feature = "vulkan"), not(target_os = "macos")))]
 #[no_mangle]
 pub extern "C" fn rt_vk_device_create_for_window(_window_handle: u64) -> u64 {
     0

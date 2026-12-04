@@ -2766,7 +2766,7 @@ static void rt_secure_temp_dir_diag(const char* stage, const char* detail) {
 }
 #endif
 
-int64_t rt_secure_temp_dir(const uint8_t* parent_ptr, uint64_t parent_len,
+SPL_RUNTIME_NATIVE_TWIN int64_t rt_secure_temp_dir(const uint8_t* parent_ptr, uint64_t parent_len,
                            const uint8_t* prefix_ptr, uint64_t prefix_len) {
     char parent[RT_TEXT_PATH_MAX], prefix[128], path[RT_TEXT_PATH_MAX];
     if (!rt_text_arg_to_path(parent_ptr, parent_len, parent, sizeof(parent)) ||
@@ -2809,7 +2809,7 @@ int64_t rt_secure_temp_dir(const uint8_t* parent_ptr, uint64_t parent_len,
     return rt_string_new((const uint8_t*)path, (uint64_t)strlen(path));
 }
 
-int64_t rt_file_publish_noreplace(const uint8_t* staged_ptr, uint64_t staged_len,
+SPL_RUNTIME_NATIVE_TWIN int64_t rt_file_publish_noreplace(const uint8_t* staged_ptr, uint64_t staged_len,
                                   const uint8_t* destination_ptr, uint64_t destination_len) {
     char staged[RT_TEXT_PATH_MAX], destination[RT_TEXT_PATH_MAX];
     if (!rt_text_arg_to_path(staged_ptr, staged_len, staged, sizeof(staged)) ||

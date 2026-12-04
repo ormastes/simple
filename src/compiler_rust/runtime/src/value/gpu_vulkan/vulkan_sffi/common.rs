@@ -3,8 +3,10 @@
 #[cfg(feature = "vulkan")]
 use crate::vulkan::{
     ComputePipeline, DescriptorPool, DescriptorSet, DescriptorSetLayout, Framebuffer, GraphicsPipeline, RenderPass,
-    ShaderModule, Surface, VulkanBuffer, VulkanDevice, VulkanError, VulkanSwapchain, WindowManager,
+    ShaderModule, Surface, VulkanBuffer, VulkanDevice, VulkanError, VulkanSwapchain,
 };
+#[cfg(feature = "vulkan-window")]
+use crate::vulkan::WindowManager;
 #[cfg(feature = "vulkan")]
 use parking_lot::Mutex;
 #[cfg(feature = "vulkan")]
@@ -30,6 +32,9 @@ pub struct CommandBufferState {
     pub resource_guards: Vec<Arc<dyn Any + Send + Sync>>,
 }
 
+#[cfg(feature = "vulkan-window")]
+pub(super) static WINDOW_MANAGER: Mutex<Option<Arc<Mutex<WindowManager>>>> = Mutex::new(None);
+
 #[cfg(feature = "vulkan")]
 lazy_static::lazy_static! {
     /// Global device handle registry
@@ -40,9 +45,6 @@ lazy_static::lazy_static! {
 
     /// Global pipeline handle registry
     pub static ref PIPELINE_REGISTRY: Mutex<HashMap<u64, Arc<ComputePipeline>>> = Mutex::new(HashMap::new());
-
-    /// Global window manager (singleton)
-    pub(super) static ref WINDOW_MANAGER: Mutex<Option<Arc<Mutex<WindowManager>>>> = Mutex::new(None);
 
     /// Global window handle to surface mapping
     pub(super) static ref WINDOW_SURFACES: Mutex<HashMap<u64, Arc<Surface>>> = Mutex::new(HashMap::new());
