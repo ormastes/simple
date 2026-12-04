@@ -26,7 +26,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_f
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{input_auto_content_w, input_button_label_text, input_button_label_exact_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{input_button_label_width_milli_px, inline_control_device_delta_milli, css_flex_row_shrink_frozen, css_style_constraint_space, css_style_min_max_bounds}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{absolute_percent_inset_style, percent_inset_part_px, relative_percent_inset_style, relative_offset_y}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{lay_in_place, lay_begin_pass, lay_abort_pass, lay_finish_result, lay_bx_at, lay_by_at, lay_bw_at, lay_bh_at, lay_set_bx, lay_set_by, lay_set_bw, lay_set_bh, lay_set_xy, lay_set_wraps, lay_wrap_len_at, lay_wrap_starts_at, lay_wrap_ends_at}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{lay_in_place, lay_begin_pass, lay_abort_pass, lay_finish_result, lay_bx_at, lay_by_at, lay_bw_at, lay_bh_at, lay_set_bx, lay_set_by, lay_set_bw, lay_set_bh, lay_set_xy, lay_set_wraps, lay_wrap_len_at, lay_wrap_starts_at, lay_wrap_ends_at, lay_iw_set}
 fn _le_bx(bx: [i32], idx: i32) -> i32:
     if lay_in_place(): lay_bx_at(idx) else: bx[idx]
 
@@ -707,6 +707,8 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
     while c >= 0:
         val kst = style_with_resolved_percent_min_max(style_with_resolved_percent_margins(style_with_resolved_percent_padding(styles[c], iw), iw, 0), iw, content_height_limit)
         if kst.position_absolute or simple_web_style_hot_is_display_none(computed_style_hot_from(kst)):
+            if nodes[c].tag == "::marker" and kst.display == "marker":
+                g_lay_saw_marker = true
             base = base.push(-1)
             grow = grow.push(0)
             shrink = shrink.push(0)
@@ -1536,6 +1538,9 @@ fn layout_sparse_blocks(
         if retained.nowrap_collapsed_lead_px.len() > 0: retained.nowrap_collapsed_lead_px + [] else: []
     )
     abs_fixed_placed_reset()
+    float_ctx_reset()
+    box_line_start_err_reset()
+    box_frac_w_reset()
     g_lay_saw_marker = false
     g_lay_saw_button = false
     g_lay_saw_fixed_cb = false
@@ -1553,9 +1558,19 @@ fn layout_sparse_blocks(
             return LayoutSelectedResult(layout: retained, fault: "sparse-bad-block")
         val bst = styles[blk]
         if ((bst.display != "block" and bst.display != "list-item") or
-            bst.position_absolute or bst.position_fixed or bst.float_mode != 0):
+            bst.position_absolute or bst.position_fixed or bst.position_relative or bst.float_mode != 0):
             lay_abort_pass()
-            return LayoutSelectedResult(layout: retained, fault: "sparse-nonflow-block")
+            return LayoutSelectedResult(layout: retained, fault: if bst.position_relative: "sparse-relative-block" else: "sparse-nonflow-block")
+        var iw_bfs: [i32] = [blk]
+        var iw_i = 0
+        while iw_i < iw_bfs.len() and iw_i < n:
+            val sub_k = iw_bfs[iw_i]
+            iw_i = iw_i + 1
+            lay_iw_set(sub_k, -1)
+            var ch_k = child_index.first_child[sub_k]
+            while ch_k >= 0:
+                iw_bfs.push(ch_k)
+                ch_k = child_index.next_sibling[ch_k]
         var p = nodes[blk].parent as i32
         while p > 0 and styles[p].display == "contents":
             p = nodes[p].parent as i32
@@ -1889,6 +1904,8 @@ fn grid_item_placements(
     while grid_child >= 0:
         val grid_child_style = styles[grid_child]
         if simple_web_style_hot_is_display_none(computed_style_hot_from(grid_child_style)):
+            if nodes[grid_child].tag == "::marker" and grid_child_style.display == "marker":
+                g_lay_saw_marker = true
             placements.push(-1)
             placements.push(-1)
             placements.push(-1)
@@ -3746,6 +3763,8 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         while grid_child >= 0:
             val grid_child_style = styles[grid_child]
             if simple_web_style_hot_is_display_none(computed_style_hot_from(grid_child_style)):
+                if nodes[grid_child].tag == "::marker" and grid_child_style.display == "marker":
+                    g_lay_saw_marker = true
                 lay_set_bw(grid_child, 0)
                 lay_set_bh(grid_child, 0)
                 grid_placement_index = grid_placement_index + 4
@@ -5260,6 +5279,8 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             # ponytail: a column percent basis needs a definite height; it stays auto.
             val cst = if styles[flex_c].position_absolute: abs_percent_inset_style_cb(nodes, styles, i, flex_c, st, styles[flex_c], iw, content_height_limit, viewport_w, viewport_h, [], []) else: relative_percent_inset_style(style_with_resolved_percent_min_max(style_with_resolved_percent_margins(style_with_resolved_percent_padding(styles[flex_c], iw), iw, 0), iw, content_height_limit), iw, content_height_limit, false)
             if simple_web_style_hot_is_display_none(computed_style_hot_from(cst)):
+                if nodes[flex_c].tag == "::marker" and cst.display == "marker":
+                    g_lay_saw_marker = true
                 # No flex item (whitespace-only text included): no gap either.
                 lay_set_bw(flex_c, 0)
                 lay_set_bh(flex_c, 0)
@@ -5504,6 +5525,8 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         # own against the padding box in absolute_child_style.
         val cst = if styles[c].position_absolute: abs_percent_inset_style_cb(nodes, styles, i, c, st, styles[c], iw, content_height_limit, viewport_w, viewport_h, [], []) else: relative_percent_inset_style(style_with_resolved_percent_padding(styles[c], iw), iw, if st.height_px > 0: content_height_limit else: 0, st.direction_rtl)
         if simple_web_style_hot_is_display_none(computed_style_hot_from(cst)):
+            if nodes[c].tag == "::marker" and cst.display == "marker":
+                g_lay_saw_marker = true
             lay_set_bx(c, ix + inline_x)
             lay_set_by(c, cy)
             lay_set_bw(c, 0)
