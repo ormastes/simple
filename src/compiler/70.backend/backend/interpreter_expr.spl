@@ -57,7 +57,7 @@ impl InterpreterBackendImpl:
                 itrace("[EE] NamedVar fallback")
             # Stamp the module this scope resolves the name in, so the
             # value runs there wherever it is invoked.
-            val nv_fv: FunctionValue = FunctionValue(symbol: symbol, name: name, owner: self.function_value_owner(name, ctx))
+            val nv_fv: FunctionValue = FunctionValue(symbol: symbol, name: name, owner: self.function_value_owner(name, symbol.id, ctx))
             if interp_trace_enabled():
                 itrace("[EE] NamedVar fv_nil={nv_fv == nil}")
             val nv_fn_value: Value = Value.Function(nv_fv)
@@ -324,7 +324,7 @@ impl InterpreterBackendImpl:
                 # builtins directly from the HIR callee (iteration 18).
                 val callee_kind_v: HirExprKind = call_callee_t.kind
                 match callee_kind_v:
-                    case HirExprKind.NamedVar(_cs, cname):
+                    case HirExprKind.NamedVar(cs_sym, cname):
                         val cname_t: text = cname
                         if interp_trace_enabled():
                             itrace("[EE] Call builtin fast-path name={cname_t}")
@@ -352,7 +352,16 @@ impl InterpreterBackendImpl:
                         if cf_named_hit.?:
                             if interp_trace_enabled():
                                 itrace("[EE] Call user-fn fast-path name={cname_t}")
-                            return self.dispatch_hir_call(cf_named_hit.unwrap(), arg_values, ctx)
+                            val named_fn: HirFunction = cf_named_hit.unwrap()
+                            # One int compare on the hot path: a call site whose
+                            # SymbolId is not this function's names an import
+                            # alias of a same-named function elsewhere.
+                            if named_fn.symbol.id != cs_sym.id:
+                                if val alias_mod = self.alias_target_module(cname_t, cs_sym.id, ctx):
+                                    val alias_ctx = self.module_context(alias_mod, ctx)
+                                    if val alias_fn = self.resolve_function_by_name(cname_t, alias_ctx):
+                                        return self.dispatch_hir_call(alias_fn, arg_values, alias_ctx)
+                            return self.dispatch_hir_call(named_fn, arg_values, ctx)
                         # Struct/class construction (bug doc iteration 21, target
                         # (b)): `P(x: 5)` lowers to a Call whose callee names a
                         # declared struct/class. After builtin + user-fn misses,
