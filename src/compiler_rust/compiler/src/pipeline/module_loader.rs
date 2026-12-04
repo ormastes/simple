@@ -2505,6 +2505,18 @@ fn check_initializer(
     literal
 }
 
+/// Whether every constructor `needs` names is a hook-free struct or class
+/// of the module and every bare name a function of it.
+fn initializer_needs_met(
+    needs: &InitializerNeeds,
+    plain_types: &HashSet<String>,
+    hooked_types: &HashSet<String>,
+    functions: &HashSet<String>,
+) -> bool {
+    needs.constructors.iter().all(|name| plain_types.contains(name) && !hooked_types.contains(name))
+        && needs.functions.iter().all(|name| functions.contains(name))
+}
+
 /// What [`scan_lazy_tree_file`] reads from one module.
 struct ScannedFile {
     names: Vec<String>,
@@ -2546,12 +2558,17 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
     let mut initializer_needs: Vec<(usize, InitializerNeeds)> = Vec::new();
     // This module's functions, and its structs and classes with no
     // construction hook (`new`, `__init__`, `init`, `constructor`, a
-    // decorator): `T(...)` of one builds a record and runs nothing.
+    // decorator, a field default that is not a literal): `T(...)` of one
+    // builds a record and runs nothing.
     let mut functions: HashSet<String> = HashSet::new();
     let mut plain_types: HashSet<String> = HashSet::new();
     let mut hooked_types: HashSet<String> = HashSet::new();
     // The struct or class whose body is being read.
     let mut type_body: Option<String> = None;
+    // Inside its body: a field default still open on the next lines.
+    let mut field_default_open = false;
+    // What a type's literal field defaults need (a hook if unmet).
+    let mut type_needs: Vec<(String, InitializerNeeds)> = Vec::new();
     let mut decorator_pending = false;
     let mut names: Vec<String> = Vec::new();
     // Set by an item with an effect no name shows; the scan goes on, so that
@@ -2581,10 +2598,12 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
     let mut in_docstring = false;
     // The first line that forced `eager` (1-based), for the trace.
     let mut eager_line = None;
+    let mut last_line = 0;
     for (index, raw_line) in source.lines().enumerate() {
         if eager && eager_line.is_none() {
             eager_line = Some(index);
         }
+        last_line = index + 1;
         let was_in_docstring = in_docstring;
         let code = strip_comment_outside_quotes(raw_line, &mut in_docstring);
         if was_in_docstring {
@@ -2603,17 +2622,51 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
             // part of the value; in a `trait` / `impl` block, a member line
             // declares a method (anything else in an impl: load eagerly).
             if let Some(type_name) = type_body.as_ref().filter(|_| raw_line.starts_with([' ', '\t'])) {
-                let mut member = trimmed;
-                while let Some((word, after)) = next_word(member) {
-                    match word {
-                        "pub" | "priv" | "internal" | "static" | "async" | "unsafe" | "mut" | "fn" | "me" => member = after,
-                        _ => break,
+                let indent = raw_line.len() - raw_line.trim_start().len();
+                // A field default is evaluated when the type is constructed:
+                // one that is not a literal makes `T(...)` run code.
+                let mut default = None;
+                if indent == *member_indent.get_or_insert(indent) {
+                    field_default_open = false;
+                    let mut member = trimmed;
+                    let mut method = false;
+                    while let Some((word, after)) = next_word(member) {
+                        match word {
+                            "pub" | "priv" | "internal" | "static" | "async" | "unsafe" | "mut" | "val" | "var"
+                            | "let" | "const" => member = after,
+                            "fn" | "me" => {
+                                method = true;
+                                member = after;
+                            }
+                            _ => break,
+                        }
                     }
+                    if trimmed.starts_with('@')
+                        || next_word(member).is_some_and(|(name, _)| CONSTRUCTION_HOOKS.contains(&name))
+                    {
+                        hooked_types.insert(type_name.clone());
+                    }
+                    if !method {
+                        default = member
+                            .char_indices()
+                            .find(|&(at, c)| {
+                                c == '='
+                                    && !member[at + 1..].starts_with(['=', '>'])
+                                    && !member[..at].ends_with(['<', '>', '!', '='])
+                            })
+                            .map(|(at, _)| &member[at + 1..]);
+                        field_default_open = default.is_some();
+                    }
+                } else if field_default_open {
+                    default = Some(trimmed);
                 }
-                if trimmed.starts_with('@')
-                    || next_word(member).is_some_and(|(name, _)| CONSTRUCTION_HOOKS.contains(&name))
-                {
-                    hooked_types.insert(type_name.clone());
+                if let Some(value) = default {
+                    let mut needs = InitializerNeeds::default();
+                    if !initializer_is_literal(value, &literal_globals, &mut needs) {
+                        hooked_types.insert(type_name.clone());
+                    } else if !needs.constructors.is_empty() || !needs.functions.is_empty() {
+                        type_needs.push((type_name.clone(), needs));
+                    }
                 }
             }
             if let Some(current) = block.as_mut().filter(|_| raw_line.starts_with([' ', '\t'])) {
@@ -2644,6 +2697,7 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
         in_global_init = false;
         blocks.extend(block.take());
         type_body = None;
+        field_default_open = false;
         member_indent = None;
         if trimmed.starts_with('"') {
             // A module docstring.
@@ -2789,7 +2843,7 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
         }
     }
     if eager && eager_line.is_none() {
-        eager_line = Some(source.lines().count());
+        eager_line = Some(last_line);
     }
     blocks.extend(block);
     // A construction hook may also sit in an `impl` or `extend` of the type.
@@ -2800,9 +2854,20 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
             }
         }
     }
+    // A field default that constructs a hooked type is a hook too.
+    loop {
+        let hooked_before = hooked_types.len();
+        for (type_name, needs) in &type_needs {
+            if !initializer_needs_met(needs, &plain_types, &hooked_types, &functions) {
+                hooked_types.insert(type_name.clone());
+            }
+        }
+        if hooked_types.len() == hooked_before {
+            break;
+        }
+    }
     for (line, needs) in &initializer_needs {
-        let met = needs.constructors.iter().all(|name| plain_types.contains(name) && !hooked_types.contains(name))
-            && needs.functions.iter().all(|name| functions.contains(name));
+        let met = initializer_needs_met(needs, &plain_types, &hooked_types, &functions);
         if !met {
             eager = true;
             eager_line.get_or_insert(*line);
@@ -4911,6 +4976,11 @@ mod tests {
             ),
             ("nested constructors", "struct P:\n    x: i64\nstruct W:\n    p: P\nval G = W(p: P(1))\n", vec!["P", "W", "G"]),
             (
+                "constructors of types with literal field defaults and a method body",
+                "struct P:\n    x: i64 = 0\nclass W:\n    p: P = P()\n    fn go(self) -> i64:\n        val y = side()\n        y\nval G = W()\n",
+                vec!["P", "W", "G"],
+            ),
+            (
                 "literal initializers in every declaration form",
                 "val A = -1\nexport B = \"s\\\"q\"\npub val C = [1.5, (2, 'x'), {\"k\": None}]\nconst D: i64 = 0x1F\nE = A\nvar F = [\n    true,\n    nil,\n]\n",
                 vec!["A", "B", "C", "D", "E", "F"],
@@ -4945,6 +5015,18 @@ mod tests {
             ("bare global calling initializer", "G = side()\n"),
             ("bare global calling initializer continuation", "G = [\n    side(),\n]\n"),
             ("constructor of an imported type", "val G = Imported(1)\n"),
+            (
+                "nested constructor of a struct with a calling field default",
+                "struct A:\n    x: i64 = side()\nstruct H:\n    a: A\nG = H(a: A())\n",
+            ),
+            ("constructor in a list, of a struct with a calling field default", "struct H:\n    x: i64 = side()\nA = 3\nG = [A, H()]\n"),
+            ("constructor on a continuation line", "struct H:\n    x: i64 = side()\nG = [1,\n    H()]\n"),
+            ("constructor of a class with a calling field default", "class A:\n    x: i64 = side()\nG = [A()]\n"),
+            ("field default continuing onto a calling line", "struct H:\n    x: [i64] = [\n        side(),\n    ]\nG = H()\n"),
+            (
+                "field default constructing a hooked type",
+                "struct A:\n    x: i64 = side()\nstruct H:\n    a: A = A()\nG = H()\n",
+            ),
             ("constructor of a class with a `new` hook", "class H:\n    x: i64\n    fn new(x: i64) -> H:\n        H(x: x)\nval G = H(1)\n"),
             ("constructor of a struct with an impl `__init__`", "struct H:\n    x: i64\nimpl H:\n    fn __init__(self):\n        pass\nval G = H(1)\n"),
             ("constructor of a decorated struct", "@my_hook\nstruct H:\n    x: i64\nval G = H(1)\n"),

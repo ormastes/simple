@@ -306,7 +306,14 @@ fn jit_lazy_module_bare_global_calling_initializer_is_loaded() {
         "g_pipe.spl",
         &format!("G = 3 |> sidep\nfn sidep(x: i64) -> i64:\n    print \"RAN\"\n    x\n{um}"),
     );
-    for module in ["g_one", "g_cont", "g_export", "g_static", "g_pipe"] {
+    // A plain constructor of the module stays a literal, unless a field
+    // default runs code when the record is built.
+    write(
+        dir.path(),
+        "g_fdef.spl",
+        &format!("{side}struct A:\n    x: i64 = side()\nstruct H:\n    a: A\nG = H(a: A())\n{um}"),
+    );
+    for module in ["g_one", "g_cont", "g_export", "g_static", "g_pipe", "g_fdef"] {
         let main = "\n\nfn main() -> i64:\n    print \"main\"\n    0\n";
         let eager = write(dir.path(), &format!("{module}_eager.spl"), &format!("use {module}.{{um}}{main}"));
         let lazy = write(dir.path(), &format!("{module}_lazy.spl"), &format!("use lazy {module}.{{um}}{main}"));

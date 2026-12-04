@@ -378,12 +378,13 @@ Test: `cfg_use_discovery_tests::nameless_use_lazy_adds_no_closure_edge_but_named
   `mir_hash=483848787` on all six p7 runs. Wall-clock phases were unusable
   that day (other phases of the same runs swing 0.5-11 s), so the scan now
   reports its own breakdown under `SIMPLE_NATIVE_BUILD_RUST_TRACE=1`
-  (`[rust-jit] use lazy scan ...`). Unused probe, 5 warm runs:
+  (`[rust-jit] use lazy scan ...`). Unused probe, 5 warm runs (the total range also covers the 3 rounds of
+  the round-5 build):
 
   | part of the scan | value |
   |---|---|
   | files scanned | 148 |
-  | total | 193-274 ms |
+  | total (best case, warm) | 193-286 ms |
   | import resolution (419 `resolve_use_to_path` calls) | 132-153 ms |
   | `canonicalize` | 7-17 ms |
   | reading, the line scan and `use` parsing | 46-104 ms |
