@@ -734,3 +734,21 @@ with owner `""` — many bindings match by name only. Spec:
 Fix for a newly surfaced error: bind the extern in `interpreter_run_abi.spl`
 (pass-through to the std raw facade, pattern `interpreter_io_runtime_abi`),
 never restore the nil fall-through.
+
+## 2026-12-05 — interpreter extern owner is a source PATH, not a module name
+
+`call_hir_function` hands `interpreter_run_abi` the extern's
+`HirSymbol.defining_module`, which HIR lowering fills from `module_filename`:
+the declaring file's path (`src/lib/common/text_bytes.spl`, or an absolute
+workspace path). Module-gated ABI arms compare dotted names, so before
+`interpreter_abi_owner_module` (folds `.spl` owners through
+`hir_symbol_owner_module`) every gated arm missed. That was nil on the P4
+interpreter (N1 `rt_bytes_to_text`, N3 `invalid operands for + at :0:0`) and an
+unbound-extern error after 61005e7ef69. Trap: specs that call
+`interpreter_run_abi` with a hand-typed dotted owner prove nothing about the
+live path. Use the path spelling, as in
+`test/01_unit/compiler/backend/interpreter_abi_path_owner_spec.spl`. The Rust
+seed does not run this dispatch, so a seed control does not rule it out.
+To see the real owner, use gdb with a breakpoint on
+`compiler.backend.interpreter_run_abi.interpreter_run_abi` and
+`write(1, rt_string_data($x1), rt_string_len($x1))`.
