@@ -557,7 +557,7 @@ Both "Still open" items above are fixed.
 - Not covered: a same-named enum and an in-file `impl` of an enum declared by
   ANOTHER module still key by the bare name (as for classes). The flattened
   lane (`node_exec.rs` / `interpreter_eval.rs` enum registration) still keys
-  enum statics by the bare name; this change covers the runtime-import lane. (Module-level flattened registration in `interpreter_eval.rs` fixed 2026-12-03, see the follow-up below; block-scoped enum registration in `node_exec.rs` / `block_execution.rs` still keys by the bare name.)
+  enum statics by the bare name; this change covers the runtime-import lane. (Module-level flattened registration in `interpreter_eval.rs` fixed 2026-12-03, see the follow-up below; block-scoped enum registration in `node_exec.rs` / `block_execution.rs` still keys by the bare name. Block scope: fixed 2026-12-03, see "Block-scoped enum statics" below.)
 - Seed evidence (`<seed> run`, multi-module probes in
   `C:/dev/lanes/enum-owner-key-probes/src/pkg`, interpreter mode). genscore seed
   (before) vs `simple-local-20261201-enumkey.exe` (after, bootstrap profile,
@@ -573,7 +573,7 @@ Both "Still open" items above are fixed.
     cargo tests exercise the runtime-import lane, where the same shape passes.
     Enum statics there (`interpreter_eval.rs` ~957, `interpreter/node_exec.rs`
     ~1063, `interpreter_call/block_execution.rs`) still key by the bare name.
-    Fixed 2026-12-03 for `interpreter_eval.rs` (module-level flattened lane keyed by owner; see the follow-up below); `node_exec.rs` and `block_execution.rs` still open.
+    Fixed 2026-12-03 for `interpreter_eval.rs` (module-level flattened lane keyed by owner; see the follow-up below); `node_exec.rs` and `block_execution.rs` fixed 2026-12-03 (see "Block-scoped enum statics" below).
 - p7 MIR probe (interpreter lane, cwd = this worktree, 3 interleaved runs):
   genscore CPU 38.2/37.6/36.1 s (mean 37.3), enumkey 36.0/35.7/37.2 s (mean
   36.3), RSS 1305 MB on both. Parity.
@@ -628,7 +628,7 @@ only its statics are keyed by owner.
     scoring.
   - Flattened lane: the census is complete before the second pass, so the
     position of the `impl` no longer matters.
-- Class and enum sharing one name (gap 3). The censuses stay independent and
+- Class and enum sharing one name (gap 3; NOT fully closed by #13866, see "Review defects of #13866" below). The censuses stay independent and
   neither type is renamed. Only the static keys separate:
   - Enum loaded after the class: `enum_static_key` also yields the owner key
     when another module's class holds the name.
@@ -646,7 +646,7 @@ only its statics are keyed by owner.
   - Statics of an `impl` of an enum declared by ANOTHER module (they still key
     by the bare name).
   - Statics added by an `impl` of a class whose static key moved.
-  - Block-scoped enums (`node_exec.rs`, `block_execution.rs`); no probe
+  - Block-scoped enums (`node_exec.rs`, `block_execution.rs`; fixed 2026-12-03, see below); no probe
     reaches them.
 - Tests: `tests/interpreter_enum_static_flattened_lane.rs` (15; the first 12 existed before the fix, 3 third-module cases were added after it). Each test runs
   its case on both lanes and asserts `(flattened, runtime-import)`.
@@ -706,3 +706,136 @@ only its statics are keyed by owner.
   - enumkey: 33.8, 33.5 s.
   - enumflat: 33.7, 32.1 s.
   - `mir_hash=483848787`.
+
+### Block-scoped enum statics, and review defects of #13866 (2026-12-03, `work/enum-statics-block-scope-20261203`)
+
+#### Block-scoped enum statics
+
+- The gap was real. Probe `C:/dev/lanes/enum-block-probes/p1.spl`: a module
+  `enum Opt` with `static fn make() -> 10`, and `f1`/`f2` that each declare a
+  local `enum Opt` (`make` -> 1 / 2). The output after calling `f1` and `f2`:
+  - `lazyjit` seed: `after top=1 topm=1`. The module `Opt.make()` and
+    `Opt__make()` ran the last function-local `make`.
+  - `enumblock` seed: `after top=10 topm=10`.
+- Root cause: `node_exec.rs`'s `Node::Enum` arm inserted each static into the
+  module-wide `functions` table under the bare `Opt__m`, and never removed it.
+  `block_execution.rs` (BDD `it` bodies, block closures) registered no statics
+  at all, so `Opt.make()` there resolved to the module `Opt`'s static.
+- Fix: `bind_block_enum_statics` (`node_exec.rs`), shared by all three arms,
+  binds the statics as `Opt__m` lexical locals (`mark_local` plus `insert`) of
+  the declaring scope. They never enter `functions` and they end with the
+  scope's env. No owner key is needed: a lexical local cannot collide across
+  scopes.
+  - Each static captures its scope twice. The first capture makes the letrec
+    binding local, so self-recursion stays inside the block. The second makes
+    sibling statics visible from the block.
+  - `Opt.m(..)` on an `EnumType` receiver dispatches a lexical `Opt__m` first
+    (`interpreter_method/mod.rs`).
+  - `Opt__m(..)` reaches it through the existing Priority 3.9 lexical-local
+    rule. The shared-enum redirect in `evaluate_identifier_user_call` now
+    skips lexical locals.
+- Tests: `tests/interpreter_enum_static_block_scope.rs`, 6 tests.
+  - Before the fix, 3 of the first 4 failed:
+    - `function_local_enum_statics_do_not_clobber_module_enum` (2).
+    - `nested_function_sees_enclosing_local_enum_statics` (2).
+    - `it_block_enum_statics_shadow_module_enum`: 1010110 instead of 101110.
+  - `two_functions_with_same_named_local_enums_keep_their_own_statics` already
+    passed before the fix; it is a guard.
+  - Two guards added after the fix: sibling calls and recursion inside a
+    function-local and an `it`-local enum.
+- Not covered:
+  - An instance method of a block-local enum (`Opt.Yes.tag()`) is not found
+    (E1013). This is also true on the base. When a module-level `Opt` exists,
+    the instance method resolves to the module enum's method.
+  - Variant lookups still use the bare-name `BLOCK_SCOPED_ENUMS` /
+    `GLOBAL_ENUMS` tables, which are never scoped.
+  - Overloaded statics of a block-local enum: the last one by name wins, as
+    before. No overload scoring.
+  - A static called from inside a sibling static (two hops) is unbound in its
+    frame and falls through to the module table.
+- Pure Simple: not affected in this form.
+  - The core parser's `parse_statement` (`10.frontend/core/parser_stmts.spl`)
+    has no `enum` statement arm; `TOK_KW_ENUM` is consumed only by module-level
+    declaration parsers. A function body therefore cannot declare an enum.
+  - The `ENUM_NAME_OWNERS` / `SHARED_ENUM_STATICS` machinery that #13866 added
+    is seed-only, so the review defects below have no pure-Simple counterpart.
+  - Still open: the core interpreter keys enum statics by the bare
+    `Type__member` (`eval_access.spl` `func_table_lookup`). Structs use the
+    owner-keyed `struct_member_decl`; enums do not. That is the broader
+    same-named-enum gap, not changed here. This was checked by reading the
+    code; no pure-Simple full-CLI binary is available on this host to run it.
+
+#### Review defects of #13866 (gap 3 was not fully closed)
+
+- P1, entry enum beside an imported class.
+  - Symptom: `Opt.make(5)` ran the class static (30) while `Opt__make(5)`
+    ran the enum's (1).
+  - Cause: `record_flattened_owner_enum` skips untagged (entry) enums, so
+    `owner_module_enum` missed `<entry>`. The enum census does record
+    `<entry>`.
+  - Fix: a new `record_entry_owner_enum` records them under `<entry>` in
+    `FLATTEN_OWNER_ENUMS`, matching the census.
+  - That exposed a second miss on the runtime-import lane. Its fix:
+    `mangled_static_name` now scopes when the bare name is in
+    `SHARED_ENUM_STATICS`.
+  - Test: `entry_declared_enum_beside_imported_class_runs_its_own_static`,
+    `(Ok(2), Ok(2))` before the fix.
+- P1, `Opt.Yes` on an imported enum beside a class failed with "class `Opt` not
+  found in this scope".
+  - Cause: `resolve_class_in_scope` correctly answers `None` when the caller's
+    `Opt` is an enum. The `Value::Constructor` field-access arm
+    (`interpreter/expr/calls.rs`) then went straight to E1014, and only its
+    class-found branch tried the enum variant.
+  - Fix: both branches now use one helper, `enum_variant_of_name`.
+  - Test: `imported_enum_variant_beside_class_loaded_first`, which errors on
+    both lanes before the fix.
+  - Guards added after the fix: a payload variant (`Opt.Some(3)`), and an entry
+    enum with an `impl` static and an instance method.
+- P2, owner state across entries.
+  - Cause: `clear_module_cache_selective` kept `ENUM_NAME_OWNERS` and
+    `SHARED_ENUM_STATICS`, and `FLATTEN_OWNER_ENUMS` was never cleared.
+  - Fix: `retain_enum_owners`, applied with the class-owner predicate (stdlib
+    kept on a selective clear, `<entry>` dropped on an entry clear). It also
+    drops shared static names whose type no longer has two declarers.
+    `clear_module_cache` clears `FLATTEN_OWNER_ENUMS`.
+  - Lib tests `selective_clear_drops_non_stdlib_enum_owner_state` and
+    `entry_clear_drops_shared_statics_the_entry_made_shared` both fail before
+    the fix.
+  - Still open: a non-entry module that a previous entry loaded is retained in
+    the owner census until a selective or full clear, exactly as class owners
+    are.
+
+#### Verification (after rebase onto `origin/release/1.0.0`)
+
+- Green with `--test-threads=1`:
+  - `interpreter_enum_static_block_scope` 6/6.
+  - `interpreter_enum_static_flattened_lane` 19/19.
+  - `interpreter_enum_static_owner_key` 6/6.
+  - Filtered lib tests (`census enum_static module_cache owner_enum
+    untagged_enum` plus the 2 new tests): 35/35.
+- Green before the final rebase:
+  - `interpreter_imported_enum_static_overload` 3/3.
+  - `interpreter_dup_class_static_mangled_call` 7/7.
+  - `interpreter_generic_fn_class_arg` 31/31.
+  - `same_name_class_owner_identity` 16/16.
+  - `class_identity_kind_propagation` 32/32.
+  - `enum_variant_arity` 11/11.
+  - `flatten_facade_reexport_owner_binding` 4/4.
+  - `interpreter_same_name_type_regressions` 2/2.
+  - `bdd_block_local_shadows_module_global` 2/2.
+  - `call_arg_single_evaluation` 13/13.
+  - `interpreter_private_fn_cross_module_collision` 6/6.
+  - `same_name_fn_binding` 3/3.
+- `interpreter_flattened_module_globals` has the same 4 pre-existing failures
+  recorded above.
+- `simple-compiler` warning count is unchanged (9).
+- Seed: `C:/dev/keep/seeds/simple-local-20261203-enumblock.exe`, bootstrap
+  profile, built at `d492c5c40e2`, sha256 prefix 9613a7ec9bded23b.
+- No HIR/MIR file is touched.
+- p7 MIR probe (interpreter lane, cwd = this worktree, 3 interleaved runs, CPU):
+  - lazyjit: 57.95, 57.83, 59.53 s (mean 58.4).
+  - enumblock: 57.91, 59.75, 60.00 s (mean 59.2, +1.3 %).
+  - `mir_hash=483848787` on all runs; RSS about 1353 MB on both.
+  - Parity within noise. The absolute time is about 1.8x the usual 31-33 s
+    because the host was heavily loaded (concurrent cargo builds); base and
+    new were interleaved under the same load.
