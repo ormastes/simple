@@ -135,6 +135,8 @@ Record: `doc/10_metrics/ui/gpu_offload/rebaseline_seed_a02ac5ab_2026-12-03.md`.
 
 Web auto band 1280x720 to 1920x1080 has no clear vulkan win on seed a02ac5ab after the software text and readback cuts: sparse page loses at 1920x1080 (1.25-1.53x, already before the cuts), text page ties (0.81-1.07x), list page ties or loses; owner decision whether unpinned web stays on software at every size. Owner lane: unassigned
 
+Closed 2026-12-04 by owner decision: unpinned web pages stay on software at every size; the web auto band was removed from `src/lib/gc_async_mut/gpu/engine2d/auto_lane.spl`. Pinned backends (request or `SIMPLE_2D_BACKEND`) are unchanged.
+
 Record: `doc/10_metrics/ui/gpu_offload/web_4k_small_page_2026-12-03.md` ("In-band sizes after the cuts"). The 4K
 end of the band was measured in the same lane and stays at 1920x1080
 (`test/05_perf/gui/offload_4k/gpu_offload_web_4k_perf_spec.spl`).
