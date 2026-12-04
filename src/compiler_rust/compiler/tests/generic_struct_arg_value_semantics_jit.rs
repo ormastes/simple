@@ -142,7 +142,8 @@ fn aggregate_copies_in(mir: &mir::MirModule, func_name: &str) -> usize {
         .count()
 }
 
-/// The copy is made exactly where it is observable: one per struct argument
+/// The copy is made exactly where it is observable (the specialization's entry
+/// copy for a struct `T`): one per struct argument
 /// to a generic callee that mentions the parameter, none when the callee's
 /// body never mentions it (the #13342 read-only-leaf elision), none for a
 /// class argument.
@@ -151,7 +152,17 @@ fn generic_struct_argument_copy_is_placed_only_where_observable() {
     let ast = Parser::new(ELISION_SOURCE).parse().expect("source must parse");
     let hir_module = hir::lower(&ast).expect("source must lower to HIR");
     let mir_module = mir::lower_to_mir(&hir_module).expect("source must lower to MIR");
-    let gen = aggregate_copies_in(&mir_module, "call_gen");
+    // A struct `T` is instantiated (`gen$__spec_N`): its entry copy is the one
+    // copy, and the caller makes none.
+    let gen = aggregate_copies_in(&mir_module, "call_gen")
+        + mir_module
+            .functions
+            .iter()
+            .filter(|f| f.name.starts_with("gen$__spec_"))
+            .flat_map(|f| f.blocks.iter())
+            .flat_map(|b| b.instructions.iter())
+            .filter(|i| matches!(i, mir::MirInst::AggregateCopy { .. }))
+            .count();
     let unused = aggregate_copies_in(&mir_module, "call_unused");
     assert_eq!(
         gen,

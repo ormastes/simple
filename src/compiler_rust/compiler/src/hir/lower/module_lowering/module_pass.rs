@@ -13,6 +13,43 @@ use crate::hir::types::{
     VerificationMode,
 };
 
+
+/// Register `[S]` for each declared value struct `S` when a generic fn returns
+/// `[T]` (erased `[ANY]`), so MIR lowering can type the result of an
+/// instantiated call `[S]` (it holds the registry read-only and cannot create
+/// a type). Appended after every existing id, only for modules with such a
+/// function, and only for a struct no `[S]` array already exists for.
+/// doc/08_tracking/bug/generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md
+fn ensure_struct_array_types(module: &mut HirModule) {
+    let returns_erased_array = |f: &HirFunction| {
+        !f.generic_params.is_empty()
+            && matches!(module.types.get(f.return_type), Some(HirType::Array { element, size: None }) if *element == TypeId::ANY)
+    };
+    if !module.functions.iter().any(returns_erased_array) {
+        return;
+    }
+    let have: std::collections::HashSet<TypeId> = module
+        .types
+        .iter()
+        .filter_map(|(_, t)| match t {
+            HirType::Array { element, size: None } => Some(*element),
+            _ => None,
+        })
+        .collect();
+    let mut structs: Vec<TypeId> = module
+        .types
+        .iter()
+        .filter(|(id, t)| {
+            matches!(t, HirType::Struct { fields, is_generic_template: false, .. } if !fields.is_empty())
+                && !have.contains(id)
+        })
+        .map(|(id, _)| id)
+        .collect();
+    structs.sort_by_key(|id| id.0);
+    for element in structs {
+        module.types.register(HirType::Array { element, size: None });
+    }
+}
 /// Turn a genuinely unresolvable `use` into a hard compile error.
 ///
 /// `load_imported_types` fails for two very different reasons and only one of
@@ -2820,6 +2857,7 @@ impl Lowerer {
         self.method_return_types.retain(|_, ty| *ty != TypeId::ANY);
         self.judge_pending_uninferred_uses()?;
         super::super::lenient_global_diag::record_batch_for_link_diagnostics(&self.lenient_globals);
+        ensure_struct_array_types(&mut self.module);
         Ok((self.module, self.method_return_types))
     }
 
@@ -3121,6 +3159,8 @@ impl Lowerer {
             });
         }
 
+        let mut module = module;
+        ensure_struct_array_types(&mut module);
         let mut output =
             super::super::LoweringOutput::with_lifetime(module, warnings, lifetime_lean4, lifetime_violations);
         // Carry out the attribution index for names that `lenient_types`
