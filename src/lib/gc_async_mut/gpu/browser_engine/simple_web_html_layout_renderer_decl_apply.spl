@@ -3137,12 +3137,10 @@ fn _css_calc_clamp(x: f64) -> i64:
         return 0 - CSS_CALC_INFINITY
     x as i64
 
-# The CSS <number> at `start` of `s` (lower-case) as [value, end], scaled by
-# 10^`frac` (3 = milli, 6 = micro) and truncated:
-# `[+-]? (D+ (. D+)? | . D+) ([eE] [+-]? D+)?`. `end == start` when there is
-# none. `e` is an exponent only before `[+-]?digit`, so `1em` and `2ex` keep
-# their unit. The magnitude clamps at 10^(12 + frac).
-fn _css_number_scaled_at(s: text, start: i64, frac: i64) -> [i64]:
+# The CSS <number> at `start` of `s` (lower-case) exactly, as [signed
+# mantissa, decimal exponent, end]: the value is mantissa * 10^exponent, with
+# the first 15 significant digits kept. `end == start` when there is none.
+fn _css_number_parts_at(s: text, start: i64) -> [i64]:
     val n = s.byte_len()
     var i = start
     var negative = false
@@ -3171,7 +3169,7 @@ fn _css_number_scaled_at(s: text, start: i64, frac: i64) -> [i64]:
             any_digit = true
             i = i + 1
     if not any_digit:
-        return [0, start]
+        return [0, 0, start]
     if i < n and _css_ch(s, i) == "e":
         var j = i + 1
         var exp_negative = false
@@ -3186,6 +3184,21 @@ fn _css_number_scaled_at(s: text, start: i64, frac: i64) -> [i64]:
                 j = j + 1
             scale = scale + (if exp_negative: 0 - e else: e)
             i = j
+    [if negative: 0 - mant else: mant, scale, i]
+
+# The CSS <number> at `start` of `s` (lower-case) as [value, end], scaled by
+# 10^`frac` (3 = milli, 6 = micro) and truncated:
+# `[+-]? (D+ (. D+)? | . D+) ([eE] [+-]? D+)?`. `end == start` when there is
+# none. `e` is an exponent only before `[+-]?digit`, so `1em` and `2ex` keep
+# their unit. The magnitude clamps at 10^(12 + frac).
+fn _css_number_scaled_at(s: text, start: i64, frac: i64) -> [i64]:
+    val parts = _css_number_parts_at(s, start)
+    if parts[2] == start:
+        return [0, start]
+    val negative = parts[0] < 0
+    val mant = if negative: 0 - parts[0] else: parts[0]
+    val scale = parts[1]
+    val i = parts[2]
     var limit: i64 = 1000000000000
     var f = 0
     while f < frac:  # cpu-lane-loop-ok: at most 6 steps
@@ -3672,10 +3685,64 @@ fn _css_calc_dropped(tok: text) -> bool:
 fn _css_milli_slot(exact: i64) -> i32:
     if exact > 2147483647 or exact < -2147483647: 0 else: exact as i32
 
+# Device scale k of the layout pass now running (1 outside it), set by the
+# layout's `layout_device_scale_set`. Blink lays out zoomed at
+# --force-device-scale-factor=k, so a LayoutUnit is 1/(64 k) CSS px.
+var g_css_layout_unit_device_scale: i64 = 1
+
+# reason: k is a dimensionless integer device-pixel ratio, not a unit-bearing quantity.
+# @allow(primitive_api)
+pub fn css_layout_unit_device_scale_set(k: i32):
+    g_css_layout_unit_device_scale = if k > 1: k as i64 else: 1
+
+# A plain px / em / rem / bare length token (trimmed, lower-case) as signed
+# milli-px on Chrome's LayoutUnit grid at the current device scale, taken
+# from the EXACT number rather than a milli-px parse. Blink converts the
+# float px value with LayoutUnit(float), truncating toward zero; measured on
+# Chrome 159: 8.484375px stays 543/64, -8.495px is -543/64, and at k=4
+# 8.4883px is 2173/256. The milli result is that LayoutUnit truncated toward
+# zero (543/64 -> 8484). CSS_LENGTH_NONE when `t` is not such a length.
+fn _css_length_layout_unit_milli(t: text, font_px: i32) -> i64:
+    val num = _css_number_parts_at(t, 0)
+    if num[2] == 0:
+        return CSS_LENGTH_NONE
+    val unit_milli = _css_unit_milli_px(1000, t.substring(num[2], t.byte_len()), font_px, true)
+    if unit_milli == CSS_LENGTH_NONE:
+        return CSS_LENGTH_NONE
+    val mant = if num[0] < 0: 0 - num[0] else: num[0]
+    val max_px = (CSS_LENGTH_MAX_MILLI / 1000) as f64
+    var e = if num[1] < 0: 0 - num[1] else: num[1]
+    var px: f64 = 0.0
+    if mant == 0 or (e > 22 and num[1] < 0):
+        px = 0.0
+    elif e > 22:
+        px = max_px
+    else:
+        # mantissa < 10^15 and 10^e (e <= 22) are exact doubles, so the one
+        # division is the correctly rounded decimal: an on-grid value is exact.
+        var p10: f64 = 1.0
+        while e > 0:  # cpu-lane-loop-ok: at most 22 steps
+            p10 = p10 * 10.0
+            e = e - 1
+        val number = if num[1] < 0: (mant as f64) / p10 else: (mant as f64) * p10
+        px = number * ((unit_milli / 1000) as f64)
+    if px > max_px:
+        px = max_px
+    val grid = 64 * g_css_layout_unit_device_scale
+    val units = (px * (grid as f64)) as i64
+    val milli = units * 1000 / grid
+    if num[0] < 0: 0 - milli else: milli
+
 # A signed margin length (calc() included) as milli-px with its magnitude
-# floored to the 1/64 px LayoutUnit, or INSET_NOT_LENGTH.
+# truncated to the LayoutUnit grid, or INSET_NOT_LENGTH. A plain length is
+# exact on the device grid (`_css_length_layout_unit_milli`); a calc() still
+# floors its milli-px value to the 1/64 CSS px grid.
 fn _decl_signed_margin_exact_milli(tok: text, font_px: i32) -> i64:
-    val v = css_length_milli(tok, font_px, true)
+    val t = tok.trim().lower()
+    if not t.starts_with("calc("):
+        val exact = _css_length_layout_unit_milli(t, font_px)
+        return if exact == CSS_LENGTH_NONE: INSET_NOT_LENGTH else: exact
+    val v = css_length_milli(t, font_px, true)
     if v == CSS_LENGTH_NONE:
         return INSET_NOT_LENGTH
     if v < 0: 0 - _css_layout_unit_floor_milli(0 - v) else: _css_layout_unit_floor_milli(v)

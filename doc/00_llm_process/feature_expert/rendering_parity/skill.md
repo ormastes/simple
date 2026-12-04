@@ -187,8 +187,15 @@ separators or `..` and equal comparisons are rejected without publishing.
   Auto table column edges are distributed on that grid
   (`table_column_edge_frac_milli`, 345 px table -> 158.4140625 CSS px, not
   158.40625); a 1/32 device px shift flips quarter-tie glyph phases
-  (table_column_edge_device_layout_unit_4x_chrome159_spec). Other milli -> LU
-  floors (e.g. `_decl_signed_margin_exact_milli`) still use the CSS grid.
+  (table_column_edge_device_layout_unit_4x_chrome159_spec). Horizontal margins
+  and outline-offset now take that grid too, from the EXACT number: Chrome 159
+  truncates the float length toward zero onto 1/(64 k) CSS px (8.484375px stays
+  543/64; -8.495px is -543/64; 8.4883px at k=4 is 2173/256). A milli-px parse
+  before the floor lost a step. `_css_length_layout_unit_milli` parses
+  mantissa/exponent to one double; k comes from `layout_device_scale_set` via
+  `css_layout_unit_device_scale_set` (margin_layout_unit_exact_parse_chrome159_spec;
+  catalog 1x and 4x byte-identical). calc() margins, text-indent and vertical
+  margins still floor milli-px to the CSS grid.
 - Media volume icon is the Material `volume_up` SVG path through Skia AAA with
   cubic edges (`sfnt_aaa_fill_path_coverage`, verbs 0 move / 1 line / 3 cubic;
   SkAnalyticCubicEdge forward differencing, Y-extrema chop). Not circles: the

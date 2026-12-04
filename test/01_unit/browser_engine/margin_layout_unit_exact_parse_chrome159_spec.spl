@@ -1,0 +1,124 @@
+"""
+## Purpose and audience
+Purpose: Pin horizontal margins and `outline-offset` to Chrome's LayoutUnit
+conversion of the EXACT authored length. Blink keeps a margin as a float px
+value and converts it with `LayoutUnit(float)`, which truncates toward zero
+onto the 1/64 px grid; at `--force-device-scale-factor=k` it lays out zoomed,
+so the grid is 1/(64 k) CSS px. Simple parsed the number to integer milli-px
+first (3 fraction digits) and floored that, so an on-grid value lost a step:
+8.484375px (543/64) became 542/64, 8.46875px (542/64) became 541/64, and at
+k=4 every value was floored to the CSS 1/64 grid instead of 1/256.
+Audience: web renderer declaration application
+(`_decl_signed_margin_exact_milli`, margin-left/right, margin-inline-*,
+outline-offset).
+
+Chrome oracle (Chrome for Testing 159.0.8154.6, `--headless=new --no-sandbox
+--disable-gpu --dump-dom`, `getBoundingClientRect().left` of a block with the
+margin, 2026-12-04):
+
+| margin-left        | k=1        | k=4         |
+|--------------------|------------|-------------|
+| 8.484375px         | 8.484375   | 8.484375    |
+| 8.46875px          | 8.46875    | 8.46875     |
+| 8.495px            | 8.484375   | 8.4921875   |
+| -8.495px           | -8.484375  | -8.4921875  |
+| 8.4883px           | 8.484375   | 8.48828125  |
+| 0.53em (16px font) | 8.46875    | 8.4765625   |
+
+`-8.495px` -> -8.484375 at k=1 is truncation toward zero (floor would give
+-8.5). Computed `outline-offset: 8.484375px` is `8px` at k=1 and `8.25px` at
+k=4 (whole device px); the renderer keeps the exact remainder in
+`outline_offset_milli` for that device pass. A Style slot is milli-px, so an
+exact value is stored as the truncated milli of the LayoutUnit (543/64 ->
+8484); each case also checks the LayoutUnit count it rounds back to.
+"""
+
+"""
+Traceability: REQ-WEB-MARGIN-LAYOUT-UNIT-EXACT-PARSE-001 - a horizontal margin and outline-offset length takes Chrome's LayoutUnit of the exact authored value (1/(64 k) CSS px at device scale k, truncated toward zero).
+"""
+# @tag: unit, browser_engine, css, layout_unit, device_scale, chrome159
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{renderer_default_style}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_declarations.{apply_decls}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{layout_device_scale_set}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_decl_apply.{
+    _decl_signed_margin_exact_milli, _decl_horizontal_margin_px, _decl_horizontal_margin_milli
+}
+
+# The LayoutUnit count (grid units per CSS px) a stored milli-px value rounds
+# back to.
+fn _lu(milli: i64, grid: i64) -> i64:
+    if milli < 0: 0 - ((0 - milli) * grid + 500) / 1000 else: (milli * grid + 500) / 1000
+
+# The signed exact milli-px a `margin-left` declaration leaves in the Style
+# (`margin_l_milli` carries the whole exact value when it is fractional).
+fn _margin_left_milli(decl: text) -> i64:
+    val st = apply_decls(renderer_default_style(), decl, 16)
+    st.margin_l_milli as i64
+
+# The signed exact milli-px an `outline-offset` declaration leaves.
+fn _outline_offset_milli(decl: text) -> i64:
+    val st = apply_decls(renderer_default_style(), decl, 16)
+    (st.outline_offset_px as i64) * 1000 + (st.outline_offset_milli as i64)
+
+describe "Horizontal margin LayoutUnit of the exact length (Chrome 159, k=1)":
+    it "AC-1: 8.484375px (543/64, on the grid) keeps its step":
+        layout_device_scale_set(1)
+        expect(_decl_signed_margin_exact_milli("8.484375px", 16)).to_equal(8484)
+        expect(_lu(_decl_signed_margin_exact_milli("8.484375px", 16), 64)).to_equal(543)
+        expect(_decl_horizontal_margin_px("8.484375px", 16)).to_equal(8)
+        expect(_decl_horizontal_margin_milli("8.484375px", 16)).to_equal(8484)
+        expect(_margin_left_milli("margin-left: 8.484375px")).to_equal(8484)
+
+    it "AC-2: 8.46875px (542/64) keeps its step":
+        layout_device_scale_set(1)
+        expect(_lu(_decl_signed_margin_exact_milli("8.46875px", 16), 64)).to_equal(542)
+        expect(_margin_left_milli("margin-left: 8.46875px")).to_equal(8468)
+
+    it "AC-3: a negative margin truncates its magnitude toward zero":
+        layout_device_scale_set(1)
+        expect(_lu(_decl_signed_margin_exact_milli("-8.484375px", 16), 64)).to_equal(-543)
+        expect(_margin_left_milli("margin-left: -8.484375px")).to_equal(-8484)
+        expect(_lu(_decl_signed_margin_exact_milli("-8.495px", 16), 64)).to_equal(-543)
+        expect(_decl_horizontal_margin_px("-8.484375px", 16)).to_equal(-8)
+
+    it "AC-4: off-grid and em lengths still truncate onto the 1/64 grid":
+        layout_device_scale_set(1)
+        expect(_lu(_decl_signed_margin_exact_milli("8.495px", 16), 64)).to_equal(543)
+        expect(_lu(_decl_signed_margin_exact_milli("8.4883px", 16), 64)).to_equal(543)
+        expect(_lu(_decl_signed_margin_exact_milli("0.53em", 16), 64)).to_equal(542)
+        expect(_decl_horizontal_margin_milli("0.4em", 16)).to_equal(6390)
+        expect(_decl_horizontal_margin_milli("24px", 16)).to_equal(0)
+
+    it "AC-5: outline-offset keeps the exact remainder":
+        layout_device_scale_set(1)
+        expect(_outline_offset_milli("outline-offset: 8.484375px")).to_equal(8484)
+        expect(_outline_offset_milli("outline-offset: -8.484375px")).to_equal(-8484)
+
+describe "Horizontal margin on the device LayoutUnit grid (Chrome 159, k=4)":
+    it "AC-6: margins take the 1/256 CSS px grid":
+        layout_device_scale_set(4)
+        val on_grid = _decl_signed_margin_exact_milli("8.484375px", 16)
+        val off_css_grid = _decl_signed_margin_exact_milli("8.4883px", 16)
+        val tie = _decl_signed_margin_exact_milli("8.495px", 16)
+        val negative = _decl_signed_margin_exact_milli("-8.495px", 16)
+        val em = _decl_signed_margin_exact_milli("0.53em", 16)
+        val style_milli = _margin_left_milli("margin-left: 8.4883px")
+        layout_device_scale_set(1)
+        expect(_lu(on_grid, 256)).to_equal(2172)
+        expect(_lu(off_css_grid, 256)).to_equal(2173)
+        expect(off_css_grid).to_equal(8488)
+        expect(_lu(tie, 256)).to_equal(2174)
+        expect(_lu(negative, 256)).to_equal(-2174)
+        expect(_lu(em, 256)).to_equal(2170)
+        expect(style_milli).to_equal(8488)
+
+    it "AC-7: outline-offset keeps the exact remainder at k=4":
+        layout_device_scale_set(4)
+        val offset = _outline_offset_milli("outline-offset: 8.4883px")
+        layout_device_scale_set(1)
+        expect(offset).to_equal(8488)
+
+    it "AC-8: back at k=1 the CSS grid applies again":
+        layout_device_scale_set(1)
+        expect(_lu(_decl_signed_margin_exact_milli("8.4883px", 16), 64)).to_equal(543)
