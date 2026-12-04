@@ -4,7 +4,7 @@
   16 -> 64); structural fix still open (shared/warm frontend across unit
   children — see "Options" below and
   `file_worker_batch_setup_dominates_self_build_2026-11-24.md`). Coordinator
-  linear RSS leak (~2 GB/h while waiting) fixed 2026-12-05, see the last
+  linear RSS leak (~2 GB/h while waiting): ~89 % of it removed 2026-12-05, see the last
   section.
 - **Area:** stage2/stage3 compiler-test matrix row `compiler_cli_build`;
   pure-Simple `native-build` per-file unit lane (`SIMPLE_FILE_WORKERS=1`,
@@ -373,8 +373,11 @@ commit headroom 20 KB, one `/proc/<pid>/status` read 19 KB.
   global: host limits come from the new `host_limit_i64_fresh_v1`, which reads
   the documents fresh (same answer as reset + lookup) without writing the
   `host_limits` document cache — a cached text written inside the scope would
-  dangle after it. If a scope is already live on the thread, the probe runs
-  unscoped (old behaviour).
+  dangle after it. The scope is not opened under the `hir-shard` label (that
+  pool ticks in-process HIR owners and the scope owner is process-global). If
+  the scope cannot be opened or closed, the probe still runs and the pool
+  prints one `live host probe ran without a transient scope` line — look for
+  it in the next row log; its absence is the in-situ proof the scope engaged.
 - The `ready_*` arrays live across rounds and are reset in place; they are
   rebuilt only when the live-slot count changes.
 
@@ -383,20 +386,25 @@ commit headroom 20 KB, one `/proc/<pid>/status` read 19 KB.
 | live probe | 476,041 B / probe | 118 B / probe (the `live_private` footprint array) |
 | poll round | 335 B / round | 0 B / round |
 
-Projected coordinator growth: ~2 GB/h -> ~0.4 MB/h. Probe answers are the
-same functions; the round harness returns the identical accumulator in both
-modes. End-to-end proof (coordinator RSS flat across a real row) needs a
+This removes the measured ~89 % of the linear term. The remaining ~64 KB/s
+(~230 MB/h) of the linear term and the step term (~0.6 GB/h in run3) are not
+attributed, so "flat" is not claimed. With `SIMPLE_HOST_MAX_THREADS=1000000`
+pinned, both probe modes accumulate the same 2,001 x 1,000,000 over 2,001
+probes, i.e. the fresh lookup answers correctly across 2,000 scope cycles; the
+round harness returns the identical accumulator in both modes. End-to-end
+proof (coordinator RSS across a real row, identical objects) needs a
 redeployed Stage 2 compiler and was not run here.
 
 Spec: `test/01_unit/app/cli/shard_pool_live_probe_spec.spl` (fresh lookup ==
 cached lookup, probe fields, scope pairing) — red before (unresolved
-imports), 7/7 green after.
+imports), green after (6/6).
 
 ### Watchdog over-count (measured, guard not changed)
 
 The row was killed by the process-tree RSS guard at `peak_kib=45326808`
-(cap 41943040) while the scope's cgroup `memory.peak` was 34.5 GB. The guard
-sums `/proc/<pid>/stat` RSS (field 24) of every member at the same instant
+(cap 41943040, `observation_selected_count=8`) while the scope's cgroup
+`memory.peak` was 34.5 GB. The guard sums `/proc/<pid>/stat` RSS (field 24)
+of every member at the same instant
 (`scripts/resource/process-tree-rss-watchdog.pl`, linux-proc backend), so a
 page mapped by several members is counted once per member. Fixtures (1 GiB
 each, `MemoryMax=8G` scope):
@@ -407,10 +415,15 @@ each, `MemoryMax=8G` scope):
 | 3 exec'd processes mapping one cached file | 3,150,172 | 1,048,947 | 10,168 |
 | 3 processes, private anon | 3,150,276 | 3,146,120 | 3,155,996 |
 
-The over-count is real, but PSS is not a drop-in replacement: one
-`smaps_rollup` read of an 8 GiB process costs ~56 ms (vs 0.007 ms for
-`stat`), so a 13 GB + 17 GB tree would need ~200 ms per sample against the
-guard's <= 100 ms interval and observation budget. R9's 10.8 GB gap was not
-attributed (no RssAnon/RssFile split was sampled). Left unchanged; a sound
-follow-up is RSS as the fast trigger with a PSS confirmation only when the sum
-crosses the cap (any read failure keeps the RSS verdict).
+In run3's 60 s samples the tree sum never exceeded cgroup `memory.current`
+(ratio max 1.00, median 0.91); the 10.8 GB gap appeared within the last
+minute, while the unit child was in `mir_setup:struct_prescan`. Candidates,
+not attributed: (a) a `fork()` of the ~17-20 GB unit child (fork paths exist
+in `src/runtime/runtime_fork.c`) whose COW pages count twice; (b) file pages
+mapped by several members or charged to another cgroup (the file-map fixture
+shows the same gap, and PSS would not close it against the cgroup figure);
+(c) members outside the scope's cgroup. The separating datum is per-pid
+RssAnon/RssFile and the member list at the peak, which no sampler recorded.
+PSS is also expensive: one `smaps_rollup` read of an 8 GiB process costs
+~56 ms (vs 0.007 ms for `stat`), ~200 ms for a 13 GB + 17 GB tree against the
+guard's <= 100 ms interval. Guard left unchanged.
