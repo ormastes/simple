@@ -672,7 +672,7 @@ on the interpreter, an unresolved `p` in JIT codegen); separate.
 Test: `u8_array_patterns_and_let_destructuring_match_on_both_engines`
 (`driver/tests/jit_error_paths_parity.rs`).
 
-## 13. OPEN (native): an untyped call between two lambdas boxes the argument twice
+## 13. FIXED (native): an untyped call between two lambdas returned its result boxed twice
 
 ```simple
 val outer = \k:
@@ -685,15 +685,26 @@ val outer = \k:
 print outer(2)        # xs = [1, 2, 3, 4]
 ```
 
-The interpreter prints 8. A native build prints 64 on this branch and 32 on
-base (`ebdabc4367b`; base's value also came from the lambda slot sharing fixed
-here). `inner(k)` is an `IndirectCall` with `param_types: [any]` and
-`signature_declared: false`. `main`'s call to `outer` declares `fn(i64) -> i64`,
-so `k` arrives boxed, and the untyped call boxes it again on the way into
-`inner` (`j` reads 2 << 3 = 16). The strict JIT refuses this boundary
-(`first_unsupported_lambda`, codegen/jit.rs: "ANY means no encoding is
-correct"); the native lane compiles it. With both lambdas bound as
-`fn(i64) -> i64` the native output is 8. Not fixed here.
+The interpreter prints 8. A native build printed 64 (32 on the old base).
+
+**Root cause (the first analysis was wrong about the argument).** The argument
+is boxed once. The RESULT was boxed twice: `inner(k)` is an undeclared
+`IndirectCall` (`signature_declared: false`), so MIR gave it `return_type: ANY`
+and codegen left the callee's tagged answer undecoded. The call expression is
+typed with the lambda body type (`i64`), so `outer`'s `Return` took the vreg as
+a raw `i64`, and `outer`'s boxed entry boxed the still-tagged word again
+(`2 << 3 = 16`, and the loop's 8 became 64). Reduced: `\k: val inner = \j: ...; inner(k)`
+printed 16 for 2 even with no loop.
+
+**Fix** (`mir/lower/lowering_expr_call.rs`, indirect-call branch): when the
+signature is undeclared, the callee result is `ANY`, and the call expression's
+type is a raw scalar, record that scalar as the `IndirectCall::return_type`, so
+codegen decodes the result exactly once. Declared (typed) signatures are not
+touched, so typed lambda/function calls emit identical code.
+
+Evidence: new test `native_untyped_lambda_call_boxes_argument_once` (failed with
+`64`, now `8`); `jit_error_paths_parity` 75/75, `interpreter_jit` 119/119,
+`simple-compiler --lib mir::` 955/955.
 
 ## 14. Reported by review, not reproduced: `f64` accumulator in a lambda gives 0.0
 
