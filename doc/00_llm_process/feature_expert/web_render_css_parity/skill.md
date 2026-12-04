@@ -7864,23 +7864,41 @@ px over tol 8 vs Chrome 159 CPU raster (seed f43f68c218e, same Chrome fixtures):
 - **Spec:** `list_disc_marker_aa_4x_chrome159_spec` AC-3 (walk == oracle grid, 0 cells off) and AC-4 (0 disc pixels over tol 8): red on base (2 failed), green now.
 - **Trap:** Chrome-config means Chromium's SkUserConfig, not Skia's default build. Check `skia/config/SkUserConfig.h` for `SK_SUPPORT_LEGACY_*` before trusting a libskia oracle.
 
-## 2026-12-04: style-block path cascade now matches Chrome
+## 2026-12-04: style-block path cascade moved closer to Chrome (not full parity)
 
 `style_block.process_style_blocks` (the DOM `<style>` applicator, not the
 renderer) used to apply rules in source order, accept any ancestor for
 ` `/`+`/`~`, and bucket `*:not(.x)` / `div:not(.x)` under the class key
-`x)`, silently dropping the rule. Now:
-- cascade = importance, then packed (a,b,c) specificity
-  (`style_block_resolve.sb_selector_specificity`, a*1e6+b*1e3+c), then
-  source order; `!important` is stripped by `parse_declarations` into
-  `CssDecl.important`; `color` and `font-size` are applied first so `em`
-  resolves against the winning size;
-- combinators match right to left over the real ancestor chain and
-  siblings (`selector_matches_in_chain`); dangling combinators are invalid;
+`x)`, silently dropping the rule. What it does now:
+- one cascade per element, `style_block.sb_cascade_element`, shared by the
+  full restyle and by `style_invalidation`'s incremental restyle. Write
+  order: sheet normal (packed (a,b,c) specificity from
+  `style_block_resolve.sb_selector_specificity`, then source order), inline
+  `style` normal, sheet `!important`, inline `!important`. `color` and
+  `font-size` go through all four tiers first so `em` resolves against the
+  winning size. `parse_declarations` strips `!important` into
+  `CssDecl.important`. The cascade also runs when there are no `<style>`
+  rules, so inline styles always apply;
+- combinators match right to left over the real ancestor chain
+  (`selector_matches_in_chain`). The walk keeps one push/pop stack of
+  ancestors plus each parent's element-children list, so there is no
+  per-node copy and no per-match sibling rebuild. Single-compound selectors
+  take a fast path. A dangling or doubled combinator (`div >`, `div > > p`)
+  makes the selector invalid;
 - compounds split on top-level simple selectors only
   (`style_block.sb_compound_tokens`), so `.`/`#` inside `(...)`/`[...]`
-  never pick a bucket key or a match branch.
-Open: `style_invalidation.spl` still uses the parent-only legacy
-`selector_matches` and source order; complex arguments inside
-`:not()/:is()/:has()` are matched as compounds only. Spec:
-`test/01_unit/browser_engine/css_style_block_cascade_spec.spl`.
+  never pick a bucket key or a match branch. `:before`, `:after`,
+  `:first-line` and `:first-letter` count as pseudo-elements (0,0,1).
+
+Still open (known gaps against Chrome):
+- escaped class/id names (`.a\:b`) are not unescaped;
+- a selector list with one invalid member keeps its valid members (Chrome
+  drops the whole rule);
+- `:not()`, `:is()` and `:has()` arguments with combinators are scored but
+  matched as single compounds;
+- `collect_css_vars` ignores `!important` on custom properties;
+- `style_invalidation` skips a rematch when the element's own bucket keys
+  are unchanged, so an ancestor or sibling change does not re-run
+  combinator rules on it;
+- a relative `font-size` (`2em`) from several matching rules compounds.
+Spec: `test/01_unit/browser_engine/css_style_block_cascade_spec.spl`.
