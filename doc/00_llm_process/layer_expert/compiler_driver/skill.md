@@ -366,14 +366,15 @@ age-based. Do not reintroduce `file_lock` in `src/app/compiler_entrypoint/`,
   tree-walker on any admission failure (`exec_core.rs` `run_file_jit_inner`).
   The "raw interpreter" benchmark numbers are a forced mode
   (`SIMPLE_EXECUTION_MODE=interpret SIMPLE_NO_JIT=1`), not what `run` does.
-- A script with no `fn main` is demoted (`jit-bail:no-main-fn`) and runs 7-16x
-  slower than its `fn main` twin. `SIMPLE_JIT_SCRIPT_ENTRY` (default ON since 2026-12-04; `=0`/`false`/`off` opts out) synthesizes
-  `main` (opt-in); it refuses when a global binding follows a statement.
+- A script with no `fn main` used to be demoted (`jit-bail:no-main-fn`) and run
+  7-16x slower than its `fn main` twin. `SIMPLE_JIT_SCRIPT_ENTRY` (default ON
+  since 2026-12-04; `=0`/`false`/`off` opts out) synthesizes `main`; it
+  refuses when a global binding follows a statement.
 - JIT error paths (out-of-bounds index, integer division by zero, `opt!` on
-  nil/None/Err, `assert`, `panic`) report the interpreter's text and exit 1
-  since the fix for `jit_error_paths_diverge_from_interpreter_2026-12-03`
-  (parity tests: `driver/tests/jit_error_paths_parity.rs`). Flipping the
-  script-entry default is still the owner's call. Plan:
+  nil/None/Err, `assert`, `panic`) report failure and exit 1 since the fix for
+  `jit_error_paths_diverge_from_interpreter_2026-12-03` (parity tests:
+  `driver/tests/jit_error_paths_parity.rs`,
+  `driver/tests/jit_script_entry_default.rs`). Plan:
   `doc/03_plan/compiler/jit/script_entry_jit_admission_2026-12-03.md`.
 - The index and zero-divisor checks are emitted for the ordinary JIT only
   (`jit_reports_runtime_errors` in `codegen/instr/helpers.rs`), not for AOT

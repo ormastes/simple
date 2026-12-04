@@ -706,18 +706,52 @@ Evidence: new test `native_untyped_lambda_call_boxes_argument_once` (failed with
 `64`, now `8`); `jit_error_paths_parity` 75/75, `interpreter_jit` 119/119,
 `simple-compiler --lib mir::` 955/955.
 
-## 14. Reported by review, not reproduced: `f64` accumulator in a lambda gives 0.0
+## 14. FIXED (native only): `f64` accumulator in a lambda printed garbage
 
-The #14055 review reported a lambda summing into `var s = 0.0` and
-returning 0.0 instead of 15.0, on both head and base. The program was not
-recorded. Shapes tried on this branch give 15.0 on the JIT and the
-interpreter: `\k:` and `\:` over a captured `[f64]` in `main` and in a small
-function, plus untyped array parameter, `while`, `for i in 0..len`, `return s`
-inside `if`, and `init` parameter forms. Base hangs on the JIT for the captured
-forms (the lambda slot sharing fixed on `work/jit-divergences-r2-20261203`).
-Pinned by `f64_lambda_accumulator_matches_on_both_engines`
-(`driver/tests/jit_error_paths_parity.rs`). Open until the reviewer's program
-is recorded.
+The #14055 review's program (recovered from its transcript, `l4_f64`):
+
+```
+fn mix():
+    val fs = [1.5, 2.5, 3.5]
+    val f = \k:
+        var s = 0.0
+        for v in fs:
+            s = s + v * k
+        s
+    val z: i64 = 42
+    val w: text = "hi"
+    for q in [1, 2]:
+        print q
+    print f(2.0)
+    print z
+    print w
+    val r = fs.reduce(0.0, \acc, x: acc + x)
+    print r
+fn main():
+    mix()
+```
+
+Expected `1 2 15.0 42 hi 7.5`. The reviewer saw the JIT print `0.0` for
+`f(2.0)` on #14055 head and base. On seed `ec01b85fe68` the interpreter and the
+JIT both print the right answer (not reproduced there: the JIT lane was fixed
+by the lambda slot sharing work); the NATIVE lane (`compile --native`) still
+failed: `f(2.0)` printed a denormal and the `reduce` line `<value:0x...>`.
+
+Root cause: `rt_any_add` in the C runtime (`src/runtime/runtime_native.c`) had
+no float lane. MIR lowers `ANY + float` (an untyped lambda parameter, and the
+`acc + x` of an untyped `reduce` lambda) to `rt_any_add` on two tagged words;
+the C version only did string concat or a raw `left + right`, adding the float
+tags/payload bits. The Rust runtime's `rt_any_add` and the C `rt_any_sub/mul/
+div/mod` (`runtime_any_ops.c`) already had the lane.
+
+Fix: float lane in the C `rt_any_add` (either operand float -> add as f64,
+box with `rt_value_float`). Before/after native: `15.0`/`7.5` replace the
+garbage; minimal `\k: k + 1.0` with `f(2.0)` gives `3.0`.
+
+Pinned by `f64_lambda_accumulator_reviewer_program_matches_on_both_engines`
+and `native_f64_lambda_accumulator_adds_floats_through_any`
+(`driver/tests/jit_error_paths_parity.rs`), plus the earlier
+`f64_lambda_accumulator_matches_on_both_engines`.
 
 ## 15. FIXED: `if val (a, b) = o` with `o` from a `-> (i64, i64)?` function
 

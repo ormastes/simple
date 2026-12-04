@@ -23,6 +23,16 @@ pub struct PrefetchHandle {
 }
 
 impl PrefetchHandle {
+    /// Reap the prefetch child on a detached thread so it never lingers as a
+    /// zombie when the caller does not need to block on completion.
+    pub fn reap_in_background(self) {
+        let _ = std::thread::Builder::new()
+            .name("prefetch-reaper".into())
+            .spawn(move || {
+                let _ = self.wait();
+            });
+    }
+
     /// Wait for prefetch operation to complete
     pub fn wait(self) -> io::Result<()> {
         #[cfg(unix)]
@@ -287,6 +297,34 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_reap_in_background_leaves_no_zombie() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file.write_all(b"reap").unwrap();
+        temp_file.flush().unwrap();
+
+        let handle = prefetch_file(temp_file.path()).unwrap();
+        let pid = handle.child_pid.unwrap();
+        handle.reap_in_background();
+
+        // Observe without waiting ourselves (a waitpid here would reap the
+        // child and pass even with no reaper): an unreaped exited child stays
+        // in /proc as state Z; once the reaper thread waits, its entry goes.
+        let stat = format!("/proc/{}/stat", pid);
+        let mut reaped = false;
+        for _ in 0..500 {
+            match std::fs::read_to_string(&stat) {
+                Err(_) => {
+                    reaped = true;
+                    break;
+                }
+                Ok(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        assert!(reaped, "prefetch child {} was not reaped", pid);
+    }
 
     #[test]
     fn test_prefetch_single_file() {
