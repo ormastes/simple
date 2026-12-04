@@ -8,7 +8,12 @@
 
 use compiler.backend.io_compat.{backend_shell_tuple, backend_tool_on_path}
 use std.nogc_sync_mut.io.process_ops.{process_run}
-use std.io_runtime.{host_os}
+use std.io_runtime.{host_os, env_get_nullable, file_exists, file_read_nullable, file_write, file_delete, file_rename, dir_create_all, getpid, time_now_unix_micros}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.contracts.sosix.descriptor_stat_v1.{DESCRIPTOR_STAT_BYTES_V1}
+use std.nogc_sync_mut.io.descriptor_stat_v1.{descriptor_stat_snapshot_into_v1, descriptor_stat_word_v1}
+use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_free}
+use std.nogc_sync_mut.sffi.fs.{file_open, file_close}
 
 # ============================================================================
 # Version Constants
@@ -156,17 +161,156 @@ fn _parse_tool_version_output(out: text, err: text, code: i64) -> LlvmVersionInf
         return parse_llvm_version(err)
     LlvmVersionInfo.unknown()
 
+var _TOOL_VERSION_PROC_MEMO: Dict<text, LlvmVersionInfo> = {}
+
+val _TOOL_VERSION_MEMO_SCHEMA = "simple-tool-ver-memo-v1"
+val _TOOL_VERSION_RACY_MARGIN_NS: i64 = 2000000000
+
+fn _tool_ver_cache_base_v1() -> text:
+    val local_app = (env_get_nullable("LOCALAPPDATA") ?? "").trim()
+    if local_app != "":
+        return local_app.replace("\\", "/") + "/Simple/cache/tool-version-v1"
+    val tmp = (env_get_nullable("TMPDIR") ?? env_get_nullable("TMP") ?? env_get_nullable("TEMP") ?? "").trim()
+    if tmp != "":
+        return tmp.replace("\\", "/") + "/simple-tool-version-v1"
+    "/tmp/simple-tool-version-v1"
+
+fn _tool_ver_stat_v1(path: text) -> [i64]:
+    val fd = file_open(path, 0)
+    if fd < 0:
+        return []
+    val buf = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_alloc(DESCRIPTOR_STAT_BYTES_V1)
+    if buf == 0:
+        file_close(fd)
+        return []
+    val st = unsafe(capabilities: [ffi, raw_ptr]):
+        descriptor_stat_snapshot_into_v1(fd as i64, buf)
+    file_close(fd)
+    if st != 0:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_free(buf)
+        return []
+    val kind = unsafe(capabilities: [ffi, raw_ptr]):
+        descriptor_stat_word_v1(buf, 9) as i64
+    if kind != 1:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_free(buf)
+        return []
+    val dev = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 0) as i64
+    val ino_lo = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 1) as i64
+    val ino_hi = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 2) as i64
+    val sz = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 3) as i64
+    val mtime = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 7) as i64
+    val ctime = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 8) as i64
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_free(buf)
+    [dev, ino_lo, ino_hi, sz, mtime, ctime]
+
+fn _tool_ver_stat_line_v1(stat_words: [i64]) -> text:
+    "{stat_words[0]}\t{stat_words[1]}\t{stat_words[2]}\t{stat_words[3]}\t{stat_words[4]}\t{stat_words[5]}"
+
+fn _tool_ver_memo_load_v1(path: text, stat_words: [i64]) -> LlvmVersionInfo:
+    if stat_words.len() != 6 or (env_get_nullable("SIMPLE_RT_OBJ_CACHE") ?? "") == "0":
+        return LlvmVersionInfo.unknown()
+    val norm = path.replace("\\", "/")
+    val norm_key = sha256_text(norm)
+    if norm_key.len() != 64:
+        return LlvmVersionInfo.unknown()
+    val base = _tool_ver_cache_base_v1()
+    val memo_path = "{base}/{norm_key}.v1"
+    val seal_path = "{memo_path}.sha256"
+    val body = file_read_nullable(memo_path) ?? ""
+    val seal = file_read_nullable(seal_path) ?? ""
+    if body == "" or seal.len() != 64:
+        return LlvmVersionInfo.unknown()
+    if sha256_text(body) != seal:
+        return LlvmVersionInfo.unknown()
+    val lines = body.split("\n")
+    if lines.len() < 8:
+        return LlvmVersionInfo.unknown()
+    if lines[0] != _TOOL_VERSION_MEMO_SCHEMA or lines[1] != norm:
+        return LlvmVersionInfo.unknown()
+    val ref_ns = parse_int_safe(lines[2])
+    if ref_ns <= 0:
+        return LlvmVersionInfo.unknown()
+    val horizon = ref_ns - _TOOL_VERSION_RACY_MARGIN_NS
+    if stat_words[4] >= horizon or stat_words[5] >= horizon:
+        return LlvmVersionInfo.unknown()
+    if lines[3] != _tool_ver_stat_line_v1(stat_words):
+        return LlvmVersionInfo.unknown()
+    val major = parse_int_safe(lines[4])
+    val minor = parse_int_safe(lines[5])
+    val patch = parse_int_safe(lines[6])
+    val raw = lines[7]
+    if major <= 0:
+        return LlvmVersionInfo.unknown()
+    LlvmVersionInfo(major: major, minor: minor, patch: patch, raw: raw)
+
+fn _tool_ver_memo_store_v1(path: text, ref_ns: i64, stat_words: [i64], ver: LlvmVersionInfo):
+    if stat_words.len() != 6 or not ver.is_known():
+        return
+    if (env_get_nullable("SIMPLE_RT_OBJ_CACHE") ?? "") == "0":
+        return
+    val norm = path.replace("\\", "/")
+    val norm_key = sha256_text(norm)
+    if norm_key.len() != 64:
+        return
+    val stat_line = _tool_ver_stat_line_v1(stat_words)
+    val body = "{_TOOL_VERSION_MEMO_SCHEMA}\n{norm}\n{ref_ns}\n{stat_line}\n{ver.major}\n{ver.minor}\n{ver.patch}\n{ver.raw}\n"
+    val seal = sha256_text(body)
+    if seal.len() != 64:
+        return
+    val base = _tool_ver_cache_base_v1()
+    if not dir_create_all(base):
+        return
+    val memo_path = "{base}/{norm_key}.v1"
+    val seal_path = "{memo_path}.sha256"
+    val pid = getpid()
+    val tmp = "{memo_path}.{pid}.tmp"
+    val seal_tmp = "{seal_path}.{pid}.tmp"
+    if not file_write(tmp, body):
+        val _d = file_delete(tmp)
+        return
+    if not file_write(seal_tmp, seal):
+        val _d1 = file_delete(tmp)
+        val _d2 = file_delete(seal_tmp)
+        return
+    if not file_rename(tmp, memo_path):
+        val _d1 = file_delete(tmp)
+        val _d2 = file_delete(seal_tmp)
+        return
+    if not file_rename(seal_tmp, seal_path):
+        val _d2 = file_delete(seal_tmp)
+
 fn detect_tool_version_at(path: text) -> LlvmVersionInfo:
     """Detect LLVM/Clang version directly from an already-resolved tool path."""
     if path == "":
         return LlvmVersionInfo.unknown()
+    if _TOOL_VERSION_PROC_MEMO.contains_key(path):
+        return _TOOL_VERSION_PROC_MEMO[path]
+    val ref_ns = time_now_unix_micros() * 1000
+    val stat_words = _tool_ver_stat_v1(path)
+    val cached = _tool_ver_memo_load_v1(path, stat_words)
+    if cached.is_known():
+        _TOOL_VERSION_PROC_MEMO[path] = cached
+        return cached
+    var ver = LlvmVersionInfo.unknown()
     if host_os() == "windows":
-        val lower = path.lower()
-        if lower.ends_with(".bat") or lower.ends_with(".cmd"):
+        val low = path.to_lower()
+        if low.ends_with(".bat") or low.ends_with(".cmd"):
             val (out, err, code) = backend_shell_tuple("\"{path}\" --version 2>&1")
-            return _parse_tool_version_output(out, err, code)
-    val (out, err, code) = process_run(path, ["--version"])
-    _parse_tool_version_output(out, err, code)
+            ver = _parse_tool_version_output(out, err, code)
+        else:
+            val (out, err, code) = process_run(path, ["--version"])
+            ver = _parse_tool_version_output(out, err, code)
+    else:
+        val (out, err, code) = process_run(path, ["--version"])
+        ver = _parse_tool_version_output(out, err, code)
+    if ver.is_known():
+        _TOOL_VERSION_PROC_MEMO[path] = ver
+        _tool_ver_memo_store_v1(path, ref_ns, stat_words, ver)
+    ver
 
 fn _detect_version_for_candidates(candidates: [text]) -> LlvmVersionInfo:
     for candidate in candidates:
@@ -187,7 +331,7 @@ fn detect_opt_version() -> LlvmVersionInfo:
 
 fn detect_clang_version() -> LlvmVersionInfo:
     """Detect clang version from clang --version output."""
-    _detect_version_for_candidates(["clang-19", "clang-18", "clang-17", "clang-16", "clang"])
+    _detect_version_for_candidates(["clang-23", "clang-22", "clang-21", "clang-20", "clang-19", "clang-18", "clang-17", "clang-16", "clang"])
 
 fn detect_libllvm_version() -> LlvmVersionInfo:
     """Detect libLLVM version if available.

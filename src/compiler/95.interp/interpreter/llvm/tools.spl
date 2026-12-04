@@ -7,10 +7,15 @@
 # Portable: uses `where` on Windows, `command -v` on Unix.
 
 use compiler.backend.io_compat.{backend_shell_tuple, backend_tool_on_path}
-use std.nogc_sync_mut.io.file_ops.{file_write, file_delete, file_read_bytes, file_exists}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_delete, file_read_bytes, file_exists, file_read_text, file_is_regular_no_follow, file_modified_time}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
 use std.nogc_sync_mut.io.process_ops.{process_run}
-use std.io_runtime.{host_os}
+use std.io_runtime.{host_os, dir_create_all, dir_list_optional, file_rename, file_size_raw, time_now_unix_micros}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.contracts.sosix.descriptor_stat_v1.{DESCRIPTOR_STAT_BYTES_V1}
+use std.nogc_sync_mut.io.descriptor_stat_v1.{descriptor_stat_snapshot_into_v1, descriptor_stat_word_v1}
+use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_free}
+use std.nogc_sync_mut.sffi.fs.{file_open, file_close}
 use std.nogc_sync_mut.io.native_tool_authority_v1.{
     native_tool_strict_requested_v1, native_tool_strict_resolve_v1}
 use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
@@ -52,6 +57,76 @@ pub fn tool_probe_locations(base_name: text) -> [text]:
         out.push("{prefix}/bin/{base_name}")
     out
 
+val _TOOL_RUNS_MEMO_SCHEMA_V1 = "simple-tool-runs-stat-v2"
+val _TOOL_RUNS_RACY_MARGIN_NS_V1: i64 = 3000000000
+var _TOOL_RUNS_MEMO_SIGS_V1: [text] = []
+var _TOOL_RUNS_MEMO_VALS_V1: [bool] = []
+
+fn _tool_runs_cache_root_v1() -> text:
+    val explicit = rt_env_get("SIMPLE_RT_OBJ_CACHE_DIR") ?? ""
+    if explicit != "":
+        return explicit.replace("\\", "/")
+    val explicit_alt = rt_env_get("SIMPLE_RUNTIME_OBJECT_CACHE_DIR") ?? ""
+    if explicit_alt != "":
+        return explicit_alt.replace("\\", "/")
+    if host_os() == "windows":
+        val local_app = rt_env_get("LOCALAPPDATA") ?? ""
+        if local_app != "":
+            return local_app.replace("\\", "/") + "/Simple/cache/runtime-objects-v1"
+    ""
+
+fn _tool_runs_stat_meta_v1(cmd: text) -> (text, i64, i64):
+    if cmd == "":
+        return ("", 0, 0)
+    if host_os() == "windows":
+        if not file_is_regular_no_follow(cmd):
+            return ("", 0, 0)
+        val sz = file_size_raw(cmd)
+        val mt_s = file_modified_time(cmd)
+        if sz < 0 or mt_s < 0:
+            return ("", 0, 0)
+        val mt_ns = mt_s * 1000000000
+        return ("0\t0\t0\t{sz}\t{mt_ns}\t{mt_ns}", mt_ns, mt_ns)
+    val fd = file_open(cmd, 0)
+    if fd < 0:
+        return ("", 0, 0)
+    val buf = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_alloc(DESCRIPTOR_STAT_BYTES_V1)
+    if buf == 0:
+        file_close(fd)
+        return ("", 0, 0)
+    val st = unsafe(capabilities: [ffi, raw_ptr]):
+        descriptor_stat_snapshot_into_v1(fd as i64, buf)
+    file_close(fd)
+    if st != 0:
+        unsafe(capabilities: [ffi, raw_ptr]): rt_free(buf)
+        return ("", 0, 0)
+    val kind = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 9) as i64
+    val dev = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 0) as i64
+    val ino_lo = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 1) as i64
+    val ino_hi = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 2) as i64
+    val sz = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 3) as i64
+    val mtime = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 7) as i64
+    val ctime = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 8) as i64
+    unsafe(capabilities: [ffi, raw_ptr]): rt_free(buf)
+    if kind != 1:
+        return ("", 0, 0)
+    ("{dev}\t{ino_lo}\t{ino_hi}\t{sz}\t{mtime}\t{ctime}", mtime, ctime)
+
+fn _tool_runs_parse_pos_i64_v1(s: text) -> i64:
+    if s == "":
+        return -1
+    var acc: i64 = 0
+    var i = 0
+    while i < s.len():
+        val ch = s.substring(i, i + 1)
+        val d = if ch == "0": 0 elif ch == "1": 1 elif ch == "2": 2 elif ch == "3": 3 elif ch == "4": 4 elif ch == "5": 5 elif ch == "6": 6 elif ch == "7": 7 elif ch == "8": 8 elif ch == "9": 9 else: -1
+        if d < 0:
+            return -1
+        acc = acc * 10 + d
+        i = i + 1
+    acc
+
 fn _tool_runs(cmd: text) -> bool:
     """Execute the candidate and require exit 0 from `--version`.
 
@@ -61,8 +136,62 @@ fn _tool_runs(cmd: text) -> bool:
     (2026-08-31). Any probe here must run the binary, never just stat it.
     Uses process_run directly (no shell) to avoid cmd.exe quoting issues.
     """
+    val cache_disabled = (rt_env_get("SIMPLE_RT_OBJ_CACHE") ?? "") == "0"
+    val norm = cmd.replace("\\", "/")
+    val ref_ns = time_now_unix_micros() * 1000
+    val now_horizon = ref_ns - _TOOL_RUNS_RACY_MARGIN_NS_V1
+    val (raw_sig, mt_ns, ct_ns) = if not cache_disabled: _tool_runs_stat_meta_v1(norm) else: ("", 0, 0)
+    val stat_sig = if raw_sig != "" and mt_ns < now_horizon and ct_ns < now_horizon: raw_sig else: ""
+    if stat_sig != "":
+        val mem_key = "{norm}\t{stat_sig}"
+        var mi = 0
+        while mi < _TOOL_RUNS_MEMO_SIGS_V1.len():
+            if _TOOL_RUNS_MEMO_SIGS_V1[mi] == mem_key:
+                return _TOOL_RUNS_MEMO_VALS_V1[mi]
+            mi = mi + 1
+        val croot = _tool_runs_cache_root_v1()
+        val norm_hash = sha256_text(norm)
+        if croot != "" and norm_hash.len() == 64:
+            val mpath = "{croot}/keys/tool-runs-{norm_hash}.v1"
+            val spath = mpath + ".sha256"
+            if file_exists(mpath) and file_exists(spath):
+                val body = file_read_text(mpath)
+                val seal = file_read_text(spath).trim()
+                if body != "" and seal.len() == 64 and sha256_text(body) == seal:
+                    val lines = body.split("\n")
+                    if lines.len() >= 5 and lines[0] == _TOOL_RUNS_MEMO_SCHEMA_V1 and lines[1] == norm:
+                        val saved_ref = _tool_runs_parse_pos_i64_v1(lines[2])
+                        val saved_horizon = saved_ref - _TOOL_RUNS_RACY_MARGIN_NS_V1
+                        if saved_ref > 0 and mt_ns < saved_horizon and ct_ns < saved_horizon and lines[3] == stat_sig and (lines[4] == "1" or lines[4] == "0"):
+                            val ok_val = lines[4] == "1"
+                            _TOOL_RUNS_MEMO_SIGS_V1.push(mem_key)
+                            _TOOL_RUNS_MEMO_VALS_V1.push(ok_val)
+                            return ok_val
     val (out, err, code) = process_run(cmd, ["--version"])
-    code == 0
+    val ok = code == 0
+    if not cache_disabled and stat_sig != "":
+        _TOOL_RUNS_MEMO_SIGS_V1.push("{norm}\t{stat_sig}")
+        _TOOL_RUNS_MEMO_VALS_V1.push(ok)
+        val croot = _tool_runs_cache_root_v1()
+        val norm_hash = sha256_text(norm)
+        if croot != "" and norm_hash.len() == 64 and dir_create_all(croot + "/keys"):
+            val ok_tok = if ok: "1" else: "0"
+            val body = "{_TOOL_RUNS_MEMO_SCHEMA_V1}\n{norm}\n{ref_ns}\n{stat_sig}\n{ok_tok}\n"
+            val seal = sha256_text(body)
+            if seal.len() == 64:
+                val mpath = "{croot}/keys/tool-runs-{norm_hash}.v1"
+                val spath = mpath + ".sha256"
+                val pid = getpid()
+                val tmp = "{mpath}.{pid}.tmp"
+                val stmp = "{spath}.{pid}.tmp"
+                if file_write(tmp, body) and file_write(stmp, seal):
+                    if file_rename(tmp, mpath):
+                        if not file_rename(stmp, spath):
+                            val _d = file_delete(stmp)
+                    else:
+                        val _d1 = file_delete(tmp)
+                        val _d2 = file_delete(stmp)
+    ok
 
 fn _tool_path_is_absolute(path: text) -> bool:
     """POSIX `/...`, Windows `C:\\...` / `C:/...` or a UNC `\\\\host\\...` path."""
@@ -490,14 +619,45 @@ fn _probe_candidate_paths(paths: [text], require_file_exists: bool, prev_failed:
         had_existing_candidate: failed.len() > 0
     )
 
+fn _win_home_llvm_mingw_tool_dirs_v1() -> [text]:
+    var home = (rt_env_get("USERPROFILE") ?? "").trim()
+    if home == "":
+        home = (rt_env_get("HOME") ?? "").trim()
+    if home == "":
+        return []
+    val norm_home = home.replace("\\", "/")
+    val tc_root = "{norm_home}/.simple/toolchains"
+    var names: [text] = []
+    match dir_list_optional(tc_root):
+        case Some(entries):
+            for e in entries:
+                val n = e.replace("\r", "").trim()
+                if n.starts_with("llvm-mingw-") and n.ends_with("-ucrt-x86_64"):
+                    var i = 0
+                    while i < names.len() and names[i] > n:
+                        i = i + 1
+                    names.insert(i, n)
+        case None:
+            ()
+    var dirs: [text] = []
+    for n in names:
+        dirs.push("{tc_root}/{n}/bin")
+    dirs
+
 fn _find_tool_discover_outcome(candidates: [text]) -> ToolProbeOutcome:
     """Uncached discovery body returning hit path or failed existing candidate(s)."""
     var failed: [text] = []
+    val on_windows = host_os() == "windows"
     # Env-provided dirs first (see _env_tool_dirs docstring). With
     # SIMPLE_LLVM_BIN or SIMPLE_LLVM_MINGW_ROOT set and the tool present there,
     # no `where`/`command -v` process is ever spawned.
+    var env_dirs = _env_tool_dirs()
+    if on_windows:
+        val mingw_root = (rt_env_get("SIMPLE_MINGW_ROOT") ?? "").trim()
+        if mingw_root != "":
+            env_dirs.push(mingw_root.replace("\\", "/") + "/bin")
     var env_paths: [text] = []
-    for dir in _env_tool_dirs():
+    for dir in env_dirs:
         for candidate in candidates:
             env_paths.push(dir + "/" + candidate)
             env_paths.push(dir + "/" + candidate + ".exe")
@@ -506,7 +666,6 @@ fn _find_tool_discover_outcome(candidates: [text]) -> ToolProbeOutcome:
         return env_res
     failed = env_res.failed_candidates
 
-    val on_windows = host_os() == "windows"
     for candidate in candidates:
         # /usr/bin and the POSIX `command -v` probe are meaningless under
         # cmd.exe; on Windows only `where` below applies.
@@ -549,6 +708,17 @@ fn _find_tool_discover_outcome(candidates: [text]) -> ToolProbeOutcome:
                 if where_res.found_path != "":
                     return where_res
                 failed = where_res.failed_candidates
+
+    if on_windows:
+        var win_home_paths: [text] = []
+        for dir in _win_home_llvm_mingw_tool_dirs_v1():
+            for candidate in candidates:
+                win_home_paths.push(dir + "/" + candidate + ".exe")
+                win_home_paths.push(dir + "/" + candidate)
+        val win_home_res = _probe_candidate_paths(win_home_paths, true, failed)
+        if win_home_res.found_path != "":
+            return win_home_res
+        failed = win_home_res.failed_candidates
 
     # Homebrew keg-only fallback (macOS): probe absolute prefixes for the
     # unversioned tool name (last candidate in the fallback chain).

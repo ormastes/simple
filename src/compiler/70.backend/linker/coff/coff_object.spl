@@ -226,6 +226,72 @@ fn _coff_relocations(data: [u8], offset: i64, count: i64, symbol_count: i64) -> 
         i = i + 1
     Ok(result)
 
+fn coff_scan_symbols_only(data: [u8]) -> Result<[CoffSymbol], text>:
+    """Scan only the COFF symbol table without copying section payloads or relocations."""
+    if data.len() < COFF_HEADER_SIZE: return Err("COFF object is shorter than its 20-byte header")
+    val header = pe_coff_header_v1(data)
+    val bigobj = header.bigobj
+    if _coff_u16(data, 0) == 0 and _coff_u16(data, 2) == 0xffff and not bigobj:
+        return Err("invalid COFF bigobj signature, version, or class identifier")
+    val machine = header.machine
+    if machine != COFF_MACHINE_AMD64 and machine != COFF_MACHINE_ARM64 and
+            machine != COFF_MACHINE_I386 and machine != COFF_MACHINE_UNKNOWN:
+        return Err("unsupported COFF machine {machine}")
+    if bigobj and _coff_u16(data, 4) < 2:
+        return Err("COFF bigobj version must be at least 2")
+    val header_size = header.header_size
+    val symbol_size = header.symbol_size
+    val section_count = header.section_count
+    val symbol_table_offset = header.symbol_table_offset
+    val symbol_count = header.symbol_count
+    val optional_header_size = header.optional_header_size
+    if section_count < 0 or symbol_table_offset < 0 or symbol_count < 0:
+        return Err("truncated COFF header")
+    if symbol_count == 0 and symbol_table_offset != 0:
+        return Err("COFF symbol-table pointer must be zero when the symbol count is zero")
+    if optional_header_size != 0:
+        return Err("COFF object unexpectedly contains a {optional_header_size}-byte optional header")
+    val section_table_end = header_size + section_count * COFF_SECTION_HEADER_SIZE
+    if section_table_end > data.len(): return Err("COFF section table is out of bounds")
+    val symbol_table_end = symbol_table_offset + symbol_count * symbol_size
+    if symbol_count > 0 and (symbol_table_offset < section_table_end or symbol_table_end + 4 > data.len()):
+        return Err("COFF symbol table is out of bounds")
+    val string_table = symbol_table_end
+    if symbol_count > 0:
+        val string_table_size = _coff_u32(data, string_table)
+        if string_table_size < 4 or string_table + string_table_size > data.len():
+            return Err("COFF string table is out of bounds")
+
+    var symbols: [CoffSymbol] = []
+    var symbol_index: i64 = 0
+    while symbol_index < symbol_count:
+        val base = symbol_table_offset + symbol_index * symbol_size
+        val name_result = _coff_symbol_name(data, base, string_table)
+        if name_result.is_err(): return Err(name_result.unwrap_err())
+        val value = _coff_u32(data, base + 8)
+        val section_number = if bigobj: _coff_i32(data, base + 12) else: _coff_i16(data, base + 12)
+        val symbol_type = _coff_u16(data, base + (if bigobj: 16 else: 14))
+        val storage_class = data[base + (if bigobj: 18 else: 16)] as i64
+        val auxiliary_count = data[base + (if bigobj: 19 else: 17)] as i64
+        if symbol_index + auxiliary_count >= symbol_count:
+            return Err("COFF symbol {symbol_index} auxiliary records exceed table size {symbol_count}")
+        var weak_default_index: i64 = -1
+        var weak_characteristics: i64 = 0
+        if storage_class == COFF_STORAGE_CLASS_WEAK_EXTERNAL:
+            if section_number != 0 or auxiliary_count != 1:
+                return Err("weak external COFF symbol '{name_result.unwrap()}' must be undefined with one auxiliary record")
+            weak_default_index = _coff_u32(data, base + symbol_size)
+            weak_characteristics = _coff_u32(data, base + symbol_size + 4)
+            if weak_default_index < 0 or weak_default_index >= symbol_count:
+                return Err("weak external COFF symbol '{name_result.unwrap()}' fallback index is out of bounds")
+        symbols = symbols.push(CoffSymbol(name: name_result.unwrap(), value: value,
+            section_number: section_number, symbol_type: symbol_type,
+            storage_class: storage_class, auxiliary_count: auxiliary_count,
+            table_index: symbol_index, weak_default_index: weak_default_index,
+            weak_characteristics: weak_characteristics))
+        symbol_index = symbol_index + 1 + auxiliary_count
+    Ok(symbols)
+
 fn coff_parse_object(data: [u8]) -> Result<CoffObject, text>:
     """Parse one raw compiler-produced COFF object and reject malformed ranges."""
     if data.len() < COFF_HEADER_SIZE: return Err("COFF object is shorter than its 20-byte header")
@@ -662,7 +728,7 @@ export COFF_REL_ARM64_SECREL_LOW12A, COFF_REL_ARM64_SECREL_HIGH12A
 export COFF_REL_ARM64_SECREL_LOW12L
 export COFF_REL_ARM64_SECTION, COFF_REL_ARM64_ADDR64
 export COFF_REL_ARM64_BRANCH19, COFF_REL_ARM64_BRANCH14, COFF_REL_ARM64_REL32
-export coff_parse_object, coff_symbol_at_table_index, coff_symbol_resolution_name
+export coff_parse_object, coff_scan_symbols_only, coff_symbol_at_table_index, coff_symbol_resolution_name
 export coff_is_bigobj
 export coff_is_weak_alias, coff_weak_primary_map
 export coff_weak_primary_searches_library_for_fallback, coff_symbol_is_relocated

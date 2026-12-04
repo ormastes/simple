@@ -2,12 +2,13 @@
 # referenced standalone runtime members. The Windows object CAS already
 # authenticates private copies and publishes immutable blobs atomically.
 @when(os = "windows" or feature = "coff"):
+use std.common.string_core.{string_rfind}
 use compiler.backend.linker.coff.coff_object.{coff_parse_object, CoffObject, COFF_MACHINE_AMD64}
 use compiler.backend.runtime_object_cache.{runtime_object_cache_digest_valid_v1,
     runtime_object_cache_material_v1, runtime_object_cache_key_v1,
     runtime_object_cache_lookup_v1, runtime_object_cache_publish_v1}
 use compiler.backend.runtime_object_cache_windows.{runtime_windows_settled_sha256_v1}
-use std.io_runtime.{file_copy, file_hash_sha256_or_empty, process_run}
+use std.io_runtime.{file_copy, file_delete, file_exists, file_hash_sha256_or_empty, process_run}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
 use std.nogc_sync_mut.io_runtime.{dir_remove_all, file_read_bytes}
 
@@ -83,7 +84,7 @@ pub fn runtime_mingw_archive_inputs_v1(root: text, compiler: text, toolchain: te
     if root == "" or sources.len() != objects.len(): return None
     if not sources.contains("runtime_native") or not sources.contains("runtime_prof_sample"): return None
     val cc = compiler.replace("\\", "/")
-    val separator = cc.rfind("/")
+    val separator = string_rfind(cc, "/")
     if separator < 0: return None
     # Use the same LLVM distribution that compiled the objects. A missing
     # sibling archiver leaves the caller's ordinary loose-object link intact.
@@ -146,4 +147,99 @@ pub fn runtime_mingw_archive_inputs_v1(root: text, compiler: text, toolchain: te
     Some(eager.push(destination))
     @else:
     None
+    @end
+
+pub fn runtime_mingw_app_conflicts_with_lazy_v1(application_objects: [text], lazy_syms: [text]) -> bool:
+    @when(os = "windows" or feature = "coff"):
+    if lazy_syms.len() == 0:
+        return false
+    var lazy_set: {text: bool} = {}
+    for s in lazy_syms:
+        lazy_set[s] = true
+    for app_path in application_objects:
+        val parsed = coff_parse_object(file_read_bytes(app_path))
+        match parsed:
+            case Err(_): return true
+            case Ok(obj):
+                if obj.machine != COFF_MACHINE_AMD64:
+                    return true
+                for section in obj.sections:
+                    if section.name == ".drectve":
+                        return true
+                for provider in _mingw_provider_names(obj):
+                    if lazy_set.has(provider):
+                        return true
+    false
+    @else:
+    true
+    @end
+
+pub struct RuntimeMingwBundleArchivePlanV1:
+    ok_flag: text
+    eager_basenames: [text]
+    lazy_syms: [text]
+
+pub fn runtime_mingw_build_bundle_archive_v1(compiler: text, sources: [text], objects: [text],
+        archive_dest: text) -> RuntimeMingwBundleArchivePlanV1:
+    val failed = RuntimeMingwBundleArchivePlanV1(ok_flag: "", eager_basenames: [], lazy_syms: [])
+    @when(os = "windows" or feature = "coff"):
+    if sources.len() != objects.len() or not sources.contains("runtime_native") or not sources.contains("runtime_prof_sample"):
+        return failed
+    val cc = compiler.replace("\\", "/")
+    val separator = string_rfind(cc, "/")
+    if separator < 0:
+        return failed
+    val archiver = cc[0:separator] + "/llvm-ar.exe"
+    if not runtime_object_cache_digest_valid_v1(file_hash_sha256_or_empty(archiver)):
+        return failed
+    var providers: {text: bool} = {}
+    providers["main"] = true
+    providers["__simple_startup_before_main"] = true
+    var eager_basenames: [text] = []
+    var lazy_objs: [text] = []
+    var lazy_names: [text] = []
+    var lazy_syms: [text] = []
+    var args: [text] = ["rcsD", archive_dest]
+    for eager_pass in [true, false]:
+        var i = 0
+        while i < sources.len():
+            val source = sources[i]
+            if _mingw_eager_owner(source) == eager_pass:
+                val bname = source.replace("/", "_") + ".o"
+                val obj_path = objects[i]
+                val parsed = coff_parse_object(file_read_bytes(obj_path))
+                match parsed:
+                    case Err(_): return failed
+                    case Ok(obj):
+                        if obj.machine != COFF_MACHINE_AMD64:
+                            return failed
+                        for section in obj.sections:
+                            if section.name == ".drectve":
+                                return failed
+                        val lazy = not eager_pass
+                        if lazy:
+                            if not _mingw_lazy_member(obj):
+                                return failed
+                            args.push(obj_path)
+                            lazy_objs.push(obj_path)
+                            lazy_names.push(bname)
+                        else:
+                            eager_basenames.push(bname)
+                        for provider in _mingw_provider_names(obj):
+                            if lazy:
+                                if providers.has(provider):
+                                    return failed
+                                lazy_syms.push(provider)
+                            providers[provider] = true
+            i = i + 1
+    if lazy_objs.len() == 0:
+        return failed
+    if file_exists(archive_dest):
+        val _del = file_delete(archive_dest)
+    val (_, _, status) = process_run(archiver, args)
+    if status != 0:
+        return failed
+    RuntimeMingwBundleArchivePlanV1(ok_flag: "ok", eager_basenames: eager_basenames, lazy_syms: lazy_syms)
+    @else:
+    failed
     @end
