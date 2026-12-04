@@ -1026,3 +1026,38 @@ run through the module-static path (final design in the Fix section above).
 - Interleaved suites and probes on `enumblock5`: 16 related suites plus lib
   filter green; `interpreter_flattened_module_globals` keeps its 4
   pre-existing failures; all reviewer probes match (interpreter mode).
+
+#### Round-3 review fixes (2026-12-05, same branch)
+
+- P1, a lambda with parameters dropped the block enum (`\x: x + Opt.c()` ran
+  the module `Opt`: 9000; also `map`, `filter` and an inner-block lambda).
+  Selective lambda capture (`interpreter/expr/control.rs`) copies only free
+  variables, and the hidden table is not one. It now keeps `BLOCK_ENUMS`
+  whenever the scope has it (one `is_local` per lambda creation).
+  Test `lambda_with_parameter_keeps_block_enum` (111511; 1000809300 on the
+  `enumblock6` seed).
+- P2, a nested `fn` declared BEFORE the enum statement captured the scope
+  without the table (9000; base 1). A block's enums are now bound when the
+  block starts (`capture_block_enum_shadows`, the scope-shadow pre-scan), so
+  every closure created in the block sees them. Consequence: a call to
+  `Opt.m()` earlier in the same block than the `enum` statement also reaches
+  the block enum, as for a hoisted declaration. Test
+  `nested_fn_declared_before_the_enum_sees_it` (11; 90001 on `enumblock6`).
+- P3, a static resolves OTHER block enums through its call site's table, not
+  its declaration's (a static's own group is always its declaration's).
+  Making it lexical needs a table that refers to itself; not done. Pinned by
+  `static_resolves_other_block_enums_by_call_site` (1221; lexical would be
+  1131).
+- P3, `exec_block` and `exec_block_fn_with_target` skipped restoring block
+  shadows when a statement failed. Both now capture, run, and restore on
+  every exit (`exec_block_statements`, `exec_block_fn_statements`). Unit test
+  `failing_block_restores_the_outer_table` (`node_exec.rs`) fails on the old
+  `block_exec.rs` ("the inner enum outlived its failing block").
+- rustfmt applied to the changed hunks; the new test file is fully formatted.
+- Verified before the final rebase (code `687b569f567` minus the rebase onto
+  newer `origin/release/1.0.0`): `interpreter_enum_static_block_scope`
+  21/21, `interpreter_enum_static_flattened_lane` 20/20, lib
+  `block_enum_static_cost` 3/3.
+- **Not done:** the seed rebuild (`enumblock7`), the suites on it, the
+  probes and the 3-round perf were stopped by the host under memory pressure
+  during the seed build (another session's large build was running).
