@@ -1,0 +1,101 @@
+"""
+## Purpose and audience
+Purpose: Pin the CSS universal selector. Owner decision 2026-12-03: CSS
+follows Chrome, so a bare `*` is the universal selector. It matches every
+element and adds nothing to specificity (0,0,0). That means `*.c` weighs the
+same as `.c`, and any type or class selector beats a bare `*` whatever the
+source order.
+Audience: browser-engine CSS maintainers.
+
+The expected values come from Selectors Level 4 section 17 (specificity) and
+the cascade's source-order rule. They were derived, not measured in a
+browser.
+
+Renderer path (`simple_web_layout_debug_layout_by_id`). The sheet sets only
+`width` on block boxes inside a 400 px slot, so each expected value is the
+winning declaration, with no layout arithmetic:
+
+| id | element   | competing rules (source order)                     | width |
+|----|-----------|----------------------------------------------------|-------|
+| a  | `div`     | `*{width:300px}` only                              | 300   |
+| b  | `section` | `section{width:200px}` then `*{width:300px}`       | 200   |
+| c  | `div.c`   | `*.c{width:120px}` then `.c{width:100px}`          | 100   |
+| d  | `div.d`   | `.d{width:150px}` then `*.d{width:160px}`          | 160   |
+| e  | `div` in `.u` | `*{width:300px}` then `.u *{width:250px}`      | 250   |
+| f  | `div.f`   | `.f{width:90px}` then `*{width:300px}`             | 90    |
+
+Style-block path (`style_block.process_style_blocks`): this applicator
+resolves the cascade by source order only, so it pins only the cases where
+specificity and source order agree. Each case reads the computed
+`font-size`:
+- a bare `*` matches;
+- `*.c`, `*#i` and `*:first-child` match like `.c`, `#i` and `:first-child`;
+- `.d` followed by `*.d` lets the later `*.d` win.
+"""
+
+"""
+Traceability: REQ-BROWSER-ENGINE-CSS-UNIVERSAL-SELECTOR-001 — a bare `*` selector is the universal selector: it matches every element with specificity (0,0,0), as in Chrome.
+"""
+# @cover src/lib/gc_async_mut/gpu/browser_engine/style_block_resolve.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_debug_layout_by_id
+}
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.style_block.{process_style_blocks}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_get_id, be_dom_get_children}
+
+val VW: i32 = 900
+val VH: i32 = 2000
+val SHEET: text = "body{margin:0;font:16px/1.5 sans-serif}.s{position:relative;width:400px;height:600px;overflow:hidden}\nsection{width:200px}\n*{width:300px}\n*.c{width:120px}\n.c{width:100px}\n.d{width:150px}\n*.d{width:160px}\n.u *{width:250px}\n.f{width:90px}\n"
+val BODY: text = "<div id=\"a\">aa</div><section id=\"b\">bb</section><div id=\"c\" class=\"c\">cc</div><div id=\"d\" class=\"d\">dd</div><div class=\"u\"><div id=\"e\">ee</div></div><div id=\"f\" class=\"f\">ff</div>"
+val PAGE: text = "<html><head><style>" + SHEET + "</style></head><body><div class=\"s\">" + BODY + "</div></body></html>"
+
+val SB_CSS: text = "*{font-size:30px}\n.d{font-size:15px}\n*.d{font-size:16px}\n*.c{font-size:12px}\n*#i{font-size:13px}\n*:first-child{font-size:14px}\n"
+val SB_BODY: text = "<p id='k'>kk</p><div id='a'>aa</div><div id='c' class='c'>cc</div><div id='d' class='d'>dd</div><div id='i'>ii</div>"
+val SB_PAGE: text = "<!doctype html><html><head><style>" + SB_CSS + "</style></head><body>" + SB_BODY + "</body></html>"
+
+fn width_of(id: text) -> text:
+    simple_web_layout_debug_layout_by_id(PAGE, VW, VH, id, "w")
+
+fn find_by_id(node: BeDomNode, wanted: text) -> BeDomNode?:
+    if be_dom_get_id(node) == wanted:
+        return node
+    for kid in be_dom_get_children(node):
+        if val found = find_by_id(kid, wanted):
+            return found
+    nil
+
+fn sb_font_size(id: text) -> f64:
+    val root = process_style_blocks(html_tree_builder_build(SB_PAGE), SB_PAGE)
+    if val node = find_by_id(root, id):
+        return node.style.font_size
+    -1.0
+
+describe "CSS universal selector, renderer path":
+    it "AC-1: a bare * matches an element no other rule targets":
+        expect(width_of("a")).to_equal("300")
+
+    it "AC-2: a type or class selector beats a later bare * (0,0,1 / 0,1,0 over 0,0,0)":
+        expect(width_of("b")).to_equal("200")
+        expect(width_of("f")).to_equal("90")
+
+    it "AC-3: *.c weighs the same as .c, so source order decides":
+        expect(width_of("c")).to_equal("100")
+        expect(width_of("d")).to_equal("160")
+
+    it "AC-4: * as a descendant subject matches and outranks a bare *":
+        expect(width_of("e")).to_equal("250")
+
+describe "CSS universal selector, style-block path":
+    it "AC-5: a bare * matches every element":
+        expect(sb_font_size("a")).to_equal(30.0)
+
+    it "AC-6: * before a class, id or pseudo-class adds no condition":
+        expect(sb_font_size("c")).to_equal(12.0)
+        expect(sb_font_size("i")).to_equal(13.0)
+        expect(sb_font_size("k")).to_equal(14.0)
+
+    it "AC-7: *.d after .d wins on source order (equal specificity)":
+        expect(sb_font_size("d")).to_equal(16.0)
