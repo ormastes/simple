@@ -298,7 +298,7 @@ mod tests {
     use std::io::Write;
     use tempfile::NamedTempFile;
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_reap_in_background_leaves_no_zombie() {
         let mut temp_file = NamedTempFile::new().unwrap();
@@ -309,16 +309,19 @@ mod tests {
         let pid = handle.child_pid.unwrap();
         handle.reap_in_background();
 
-        // Once the reaper thread has waited, the pid no longer exists as our child (ECHILD).
+        // Observe without waiting ourselves (a waitpid here would reap the
+        // child and pass even with no reaper): an unreaped exited child stays
+        // in /proc as state Z; once the reaper thread waits, its entry goes.
+        let stat = format!("/proc/{}/stat", pid);
         let mut reaped = false;
-        for _ in 0..200 {
-            let mut status: libc::c_int = 0;
-            let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-            if r == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
-                reaped = true;
-                break;
+        for _ in 0..500 {
+            match std::fs::read_to_string(&stat) {
+                Err(_) => {
+                    reaped = true;
+                    break;
+                }
+                Ok(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(reaped, "prefetch child {} was not reaped", pid);
     }
