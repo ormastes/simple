@@ -2,9 +2,15 @@
 
 use app.io.mod.{process_spawn_async, process_is_running, process_kill}
 use std.nogc_async_mut.env.shebang.{process_run_script as process_run}
-use std.common.json.parser.{json_parse}
-use std.common.json.object_ops.{json_object_get, json_object_has}
-use std.common.json.types.{json_get_type, json_to_string}
+use std.common.json.value.{
+    JsonValue,
+    json_value_parse_opt,
+    json_value_type,
+    json_value_get,
+    json_value_has,
+    json_value_field,
+    json_value_as_text
+}
 
 struct OpencodeCliResponse:
     content: text
@@ -26,12 +32,13 @@ struct OpencodeInvocation:
     path: text
     args: [text]
 
-fn _json_text(object: any, key: text) -> text:
-    json_to_string(json_object_get(object, key)) ?? ""
+fn _json_text(object: JsonValue, key: text) -> text:
+    json_value_as_text(json_value_field(object, key)) ?? ""
 
-fn _json_string_field_valid(object: any, key: text) -> bool:
-    not json_object_has(object, key) or
-        json_get_type(json_object_get(object, key)) == "string"
+fn _json_string_field_valid(object: JsonValue, key: text) -> bool:
+    match json_value_get(object, key):
+        case Some(value): json_value_type(value) == "string"
+        case None: true
 
 fn _error_response(error: text, model: text, session_id: text, raw: text) -> OpencodeCliResponse:
     OpencodeCliResponse(
@@ -80,8 +87,8 @@ pub fn parse_opencode_response(raw: text, model: text) -> OpencodeCliResponse:
     val trimmed = raw.trim()
     if trimmed == "":
         return _error_response("empty response", model, "", raw)
-    val parsed = json_parse(trimmed)
-    if parsed.is_none():
+    val parsed_opt = json_value_parse_opt(trimmed)
+    if parsed_opt.is_none():
         if trimmed.starts_with("{") or trimmed.starts_with("[") or
            trimmed.ends_with("}") or trimmed.ends_with("]"):
             return _error_response("malformed response", model, "", raw)
@@ -96,7 +103,8 @@ pub fn parse_opencode_response(raw: text, model: text) -> OpencodeCliResponse:
             is_error: false,
             raw: raw
         )
-    if json_get_type(parsed) != "object":
+    val parsed = parsed_opt.unwrap()
+    if json_value_type(parsed) != "object":
         return _error_response("malformed response", model, "", raw)
     for field in ["content", "message", "text", "error", "sessionID"]:
         if not _json_string_field_valid(parsed, field):
@@ -107,9 +115,9 @@ pub fn parse_opencode_response(raw: text, model: text) -> OpencodeCliResponse:
             provider_error, model, _json_text(parsed, "sessionID"), raw
         )
     val has_content = (
-        json_object_has(parsed, "content") or
-        json_object_has(parsed, "message") or
-        json_object_has(parsed, "text")
+        json_value_has(parsed, "content") or
+        json_value_has(parsed, "message") or
+        json_value_has(parsed, "text")
     )
     if not has_content:
         return _error_response("malformed response", model, "", raw)
