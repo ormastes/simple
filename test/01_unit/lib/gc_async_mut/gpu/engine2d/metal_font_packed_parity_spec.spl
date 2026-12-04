@@ -63,8 +63,10 @@ use std.gc_async_mut.gpu.engine2d.backend_vulkan_font.{
     VULKAN_FONT_PACKED_GLYPH_WORDS,
     VULKAN_FONT_PACKED_HEADER_WORDS,
     vulkan_font_dispatch_groups,
-    vulkan_font_packed_params
+    vulkan_font_packed_params,
+    vulkan_font_packed_params_lcd
 }
+use std.gc_async_mut.gpu.engine2d.helpers.lcd_s32_tables.{engine2d_gray_preblend}
 use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch, FontRenderQuad}
 
 fn two_glyph_batch() -> FontRenderBatch:
@@ -154,3 +156,39 @@ describe "Metal font packed-batch parity with Vulkan":
         val oversized = FontRenderBatch(valid: true, program_version: 1, atlas_width: 8, atlas_height: 8,
             atlas_generation: 1, atlas_pixels: [0xFFFFFFFFu32; 64], quads: quads)
         expect(metal_font_packed_params(oversized, 0, 0, 16, 12).len()).to_equal(0)
+
+    it "packs the gray preblend tables exactly as Vulkan does":
+        # @req REQ-SSPEC-UNIT
+        step("Pack one two-glyph batch with the gray preblend through both backends")
+        val batch = two_glyph_batch()
+        val no_chains: [i64] = []
+        val metal_words = metal_font_packed_params(batch, 0, 0, 16, 12, true)
+        val vulkan_bytes = vulkan_font_packed_params_lcd(batch, 0, 0, 16, 12, false, no_chains, true)
+        step("22 layout words, then the 8 x 256 table words")
+        expect(metal_words.len()).to_equal(22 + 2048)
+        expect(vulkan_bytes.len()).to_equal((22 + 2048) * 4)
+        var index = 0
+        var mismatches = 0
+        while index < metal_words.len():
+            val base = index * 4
+            val rebuilt = (vulkan_bytes[base].to_i64()) |
+                (vulkan_bytes[base + 1].to_i64() << 8) |
+                (vulkan_bytes[base + 2].to_i64() << 16) |
+                (vulkan_bytes[base + 3].to_i64() << 24)
+            if rebuilt != metal_words[index].to_i64():
+                mismatches = mismatches + 1
+            index = index + 1
+        expect(mismatches).to_equal(0)
+        step("Word 7 keeps the dispatch width under the bit 30 flag")
+        expect((metal_words[7] & 0x3FFFFFFFu32).to_i64()).to_equal(8)
+        expect((metal_words[7] >> 30).to_i64()).to_equal(1)
+        step("Bucket 7 (white text) is the CPU's white table")
+        val white = engine2d_gray_preblend(0xFFFFFFFFu32)
+        var off = 0
+        var c: i64 = 0
+        while c < 256:
+            if metal_words[22 + 7 * 256 + c].to_i64() != white[c]:
+                off = off + 1
+            c = c + 1
+        expect(off).to_equal(0)
+        expect(white[128] > 128).to_equal(true)

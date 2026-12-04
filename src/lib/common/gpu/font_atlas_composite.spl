@@ -190,9 +190,13 @@ fn font_atlas_composite_metal_packed_source() -> text:
     Identical word layout: 8 header words, then 7 words per glyph. One
     dispatch composites every glyph of a frame, y = glyph index. MSL has no
     `buffer.length()`, so the word count is bound separately at buffer(3)
-    and carries the same bounds guarantee the GLSL gets for free.
+    and carries the same bounds guarantee the GLSL gets for free. Word 7
+    bit 30 = the 8 gray preblend tables (2048 words) follow the glyph
+    records, as in the Vulkan packed kernel: gray coverage goes through the
+    table of the text colour's luminance bucket.
     """
     "#include <metal_stdlib>\nusing namespace metal;\n" +
+    "static inline uint canon3(uint v) { uint b = v >> 5u; return (b << 5u) | (b << 2u) | (b >> 1u); }\n" +
     "kernel void simple_font_atlas_composite_v1_u32(\n" +
     "    device const uint* atlas [[buffer(0)]],\n" +
     "    device uint* dst [[buffer(1)]],\n" +
@@ -215,7 +219,12 @@ fn font_atlas_composite_metal_packed_source() -> text:
     "    if (si>=ac || dx<0 || dy<0 || dx>=int(dw) || dy>=int(dh)) { return; }\n" +
     "    uint di=uint(dy)*dw+uint(dx);\n" +
     "    if (di>=dc) { return; }\n" +
-    "    uint sa=((atlas[si]>>24u)*(color>>24u)+127u)/255u;\n" +
+    "    uint cov=atlas[si]>>24u, gray_at=8u+words[6]*7u;\n" +
+    "    if((words[7]&0x40000000u)!=0u&&cov!=0u&&gray_at+2048u<=word_count){\n" +
+    "        uint lum=(canon3((color>>16u)&255u)*54u+canon3((color>>8u)&255u)*183u+canon3(color&255u)*19u)>>8u;\n" +
+    "        cov=words[gray_at+(lum>>5u)*256u+cov];\n" +
+    "    }\n" +
+    "    uint sa=(cov*(color>>24u)+127u)/255u;\n" +
     "    if(sa==0u){return;}\n" +
     "    uint d=dst[di],da=d>>24u,dwgt=da*(255u-sa)/255u,oa=sa+dwgt;\n" +
     "    uint r=(((color>>16u)&255u)*sa+((d>>16u)&255u)*dwgt)/oa;\n" +
