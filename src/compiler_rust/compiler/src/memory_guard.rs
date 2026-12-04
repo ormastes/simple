@@ -177,7 +177,9 @@ impl MemoryGuard {
         if INITIALIZED.swap(true, Ordering::SeqCst) {
             return; // already initialized
         }
-        validate_lib_scope();
+        if stats_enabled() {
+            validate_lib_scope();
+        }
     }
 }
 

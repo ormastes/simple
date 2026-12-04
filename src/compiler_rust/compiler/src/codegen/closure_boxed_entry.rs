@@ -452,14 +452,14 @@ fn unbox_arg(
             coerce(b, f, want)
         }
         TypeId::BOOL => {
-            let raw = call1(b, h.unbox_int, tagged);
+            let raw = super::instr::helpers::unbox_i64_inline_with_ref(b, h.unbox_int, tagged);
             let flag = b
                 .ins()
                 .icmp_imm(cranelift_codegen::ir::condcodes::IntCC::NotEqual, raw, 0);
             coerce(b, flag, want)
         }
         t if is_raw_scalar(t) => {
-            let raw = call1(b, h.unbox_int, tagged);
+            let raw = super::instr::helpers::unbox_i64_inline_with_ref(b, h.unbox_int, tagged);
             coerce(b, raw, want)
         }
         // Heap-shaped or unknown: the tagged word IS the value.
@@ -486,16 +486,7 @@ fn box_result(
             };
             call1(b, h.box_float, f)
         }
-        TypeId::BOOL => {
-            // Full-width 0/1 through rt_value_bool — never a bare i8 in a slot
-            // the caller reads as a 64-bit RuntimeValue.
-            let widened = if vt == types::I64 {
-                val
-            } else {
-                b.ins().uextend(types::I64, val)
-            };
-            call1(b, h.box_bool, widened)
-        }
+        TypeId::BOOL => super::instr::helpers::box_bool_inline_val(b, val),
         t if is_raw_scalar(t) => {
             let widened = match vt {
                 types::I8 | types::I16 | types::I32 => b.ins().sextend(types::I64, val),
@@ -506,7 +497,7 @@ fn box_result(
                 }
                 _ => val,
             };
-            call1(b, h.box_int, widened)
+            super::instr::helpers::box_i64_inline_with_ref(b, h.box_int, widened)
         }
         _ => coerce(b, val, types::I64),
     }

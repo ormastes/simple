@@ -144,7 +144,7 @@ fn as_f32(v: &Value) -> Result<f32, CompileError> {
 /// `file:line:col`, and the documented span contract for this diagnostic is
 /// the literal `line N` phrase (gap 3, error-location reporting;
 /// doc/08_tracking/bug/compiler_interpreter_integration_real_gaps_found_2026-09-06.md).
-pub(super) fn division_by_zero_error(message: &'static str, help: &'static str) -> CompileError {
+pub(crate) fn division_by_zero_error(message: &'static str, help: &'static str) -> CompileError {
     let message = match crate::interpreter::get_current_node_span() {
         Some(span) => format!("{message} (at line {}, column {})", span.line, span.column),
         None => message.to_string(),

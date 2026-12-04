@@ -564,6 +564,10 @@ fn mark_block_locals(block: &Block, env: &mut Env) {
 static INTERPRETER_CALL_TRACE: LazyLock<Option<String>> =
     LazyLock::new(|| std::env::var("SIMPLE_INTERPRETER_CALL_TRACE").ok());
 
+pub(crate) fn is_call_trace_active() -> bool {
+    INTERPRETER_CALL_TRACE.is_some()
+}
+
 fn trace_interpreter_call_enter(func: &FunctionDef) -> Option<Instant> {
     let filter = INTERPRETER_CALL_TRACE.as_deref()?;
     if filter == "1" || filter == "all" || func.name.contains(filter) {
@@ -802,8 +806,22 @@ pub(crate) fn execute_function_body(
 
     // Save current CONST_NAMES and IMMUTABLE_VARS, clear for function scope
     // Use std::mem::take to swap+clear in one step (avoids clone allocation)
-    let saved_const_names = CONST_NAMES.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-    let saved_immutable_vars = IMMUTABLE_VARS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    let saved_const_names = CONST_NAMES.with(|cell| {
+        let mut r = cell.borrow_mut();
+        if r.is_empty() {
+            HashSet::new()
+        } else {
+            std::mem::take(&mut *r)
+        }
+    });
+    let saved_immutable_vars = IMMUTABLE_VARS.with(|cell| {
+        let mut r = cell.borrow_mut();
+        if r.is_empty() {
+            HashSet::new()
+        } else {
+            std::mem::take(&mut *r)
+        }
+    });
     if let Some(traced) = crate::interpreter::const_trace_target() {
         if saved_const_names.contains(traced) {
             eprintln!(
@@ -933,8 +951,16 @@ pub(crate) fn execute_function_body(
             );
         }
     }
-    CONST_NAMES.with(|cell| *cell.borrow_mut() = saved_const_names);
-    IMMUTABLE_VARS.with(|cell| *cell.borrow_mut() = saved_immutable_vars);
+    CONST_NAMES.with(|cell| {
+        if !saved_const_names.is_empty() || !cell.borrow().is_empty() {
+            *cell.borrow_mut() = saved_const_names;
+        }
+    });
+    IMMUTABLE_VARS.with(|cell| {
+        if !saved_immutable_vars.is_empty() || !cell.borrow().is_empty() {
+            *cell.borrow_mut() = saved_immutable_vars;
+        }
+    });
     if simple_runtime::value::heap::rt_mem_attr_enabled() != 0 {
         if let Some(owner) = &saved_exec_module {
             simple_runtime::value::heap::set_current_owner(owner.as_ref());

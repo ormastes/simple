@@ -5012,8 +5012,7 @@ pub extern "C" fn rt_tuple_free(tuple: RuntimeValue) {
 /// same literal site can share a single boxed string. Callers MUST only pass
 /// static literal data (rodata) — never a reusable heap buffer, whose address
 /// could be recycled with different content.
-static STRING_LITERAL_INTERN: OnceLock<std::sync::Mutex<std::collections::HashMap<(usize, u64), u64>>> =
-    OnceLock::new();
+static STRING_LITERAL_INTERN: OnceLock<parking_lot::RwLock<ahash::AHashMap<(usize, u64), u64>>> = OnceLock::new();
 
 #[no_mangle]
 pub extern "C" fn rt_string_new_literal(bytes: *const u8, len: u64) -> RuntimeValue {
@@ -5022,19 +5021,19 @@ pub extern "C" fn rt_string_new_literal(bytes: *const u8, len: u64) -> RuntimeVa
         return rt_string_new(bytes, len);
     }
     let key = (bytes as usize, len);
-    let map = STRING_LITERAL_INTERN.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    if let Ok(guard) = map.lock() {
-        if let Some(&raw) = guard.get(&key) {
-            return RuntimeValue::from_raw(raw);
-        }
+    let map = STRING_LITERAL_INTERN.get_or_init(|| parking_lot::RwLock::new(ahash::AHashMap::new()));
+    if let Some(&raw) = map.read().get(&key) {
+        return RuntimeValue::from_raw(raw);
+    }
+    let mut guard = map.write();
+    if let Some(&raw) = guard.get(&key) {
+        return RuntimeValue::from_raw(raw);
     }
     let value = rt_string_new_uncached_untracked(bytes, len);
     // Owned by the intern table from here on: every later evaluation of this
     // literal site returns this same object, so rt_string_free must refuse it.
     mark_string_shared(value);
-    if let Ok(mut guard) = map.lock() {
-        guard.insert(key, value.to_raw());
-    }
+    guard.insert(key, value.to_raw());
     value
 }
 
@@ -5175,6 +5174,19 @@ pub extern "C" fn rt_string_concat(a: RuntimeValue, b: RuntimeValue) -> RuntimeV
     }
 
     let total_len = len_a as u64 + len_b as u64;
+    if total_len == 0 {
+        return short_string_cache()[0];
+    }
+    if total_len == 1 {
+        let byte = unsafe {
+            if len_a == 1 {
+                *rt_string_data(a)
+            } else {
+                *rt_string_data(b)
+            }
+        };
+        return short_string_cache()[byte as usize + 1];
+    }
 
     unsafe {
         let Some(ptr) = alloc_runtime_string(total_len) else {
@@ -5206,6 +5218,9 @@ pub extern "C" fn rt_string_concat(a: RuntimeValue, b: RuntimeValue) -> RuntimeV
 /// Runtime dispatch for `any + any`.
 #[no_mangle]
 pub extern "C" fn rt_any_add(left: RuntimeValue, right: RuntimeValue) -> RuntimeValue {
+    if ((left.to_raw() | right.to_raw()) & super::tags::TAG_MASK) == super::tags::TAG_INT {
+        return RuntimeValue::from_int(left.as_int().wrapping_add(right.as_int()));
+    }
     if matches!(left.heap_type(), Some(HeapObjectType::String))
         || matches!(right.heap_type(), Some(HeapObjectType::String))
     {
@@ -5298,6 +5313,9 @@ fn any_as_f64(v: RuntimeValue) -> f64 {
 /// UnboxInt on a float box computes on raw bits).
 #[no_mangle]
 pub extern "C" fn rt_any_sub(left: RuntimeValue, right: RuntimeValue) -> RuntimeValue {
+    if ((left.to_raw() | right.to_raw()) & super::tags::TAG_MASK) == super::tags::TAG_INT {
+        return RuntimeValue::from_int(left.as_int().wrapping_sub(right.as_int()));
+    }
     if any_binop_is_float(left, right) {
         return RuntimeValue::from_float(any_as_f64(left) - any_as_f64(right));
     }
@@ -5307,6 +5325,9 @@ pub extern "C" fn rt_any_sub(left: RuntimeValue, right: RuntimeValue) -> Runtime
 /// Runtime tag dispatch for `any * any`.
 #[no_mangle]
 pub extern "C" fn rt_any_mul(left: RuntimeValue, right: RuntimeValue) -> RuntimeValue {
+    if ((left.to_raw() | right.to_raw()) & super::tags::TAG_MASK) == super::tags::TAG_INT {
+        return RuntimeValue::from_int(left.as_int().wrapping_mul(right.as_int()));
+    }
     if any_binop_is_float(left, right) {
         return RuntimeValue::from_float(any_as_f64(left) * any_as_f64(right));
     }

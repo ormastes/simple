@@ -223,8 +223,25 @@ pub(super) fn unregistered(addr: usize, kind: u8) {
     }
 }
 
+pub(super) const RT_DICT_FLAG_SCOPE_WATCHED: u16 = 1;
+
 fn indexed_kind(kind: u8) -> bool {
-    kind == HeapObjectType::Dict as u8 || kind == HeapObjectType::String as u8 || kind == HeapObjectType::Int as u8
+    kind == HeapObjectType::Dict as u8
+}
+
+#[inline]
+pub(super) fn dict_is_scope_watched(dict: *mut RuntimeDict) -> bool {
+    unsafe { ((*dict).header.reserved & RT_DICT_FLAG_SCOPE_WATCHED) != 0 }
+}
+
+fn mark_dict_scope_watched(dict_addr: usize) {
+    // SAFETY: `dict_addr` is validated live in `admitted`, and `HeapHeader.reserved`
+    // is a 2-byte aligned field at offset 2 updated with relaxed atomic OR so concurrent
+    // non-allocating `rt_dict_scope_read_*` readers do not allocate or block.
+    unsafe {
+        let reserved_ptr = (dict_addr as *const u8).add(2) as *const std::sync::atomic::AtomicU16;
+        (*reserved_ptr).fetch_or(RT_DICT_FLAG_SCOPE_WATCHED, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 pub(super) fn cleared() {
@@ -376,7 +393,10 @@ pub extern "C" fn rt_dict_scope_read_bound_v1() -> i64 {
 
 #[no_mangle]
 pub extern "C" fn rt_dict_scope_read_owner_v1(dict: RuntimeValue, fuel: i64) -> i64 {
-    read(dict, None, None, fuel, |_, _, entry, _| Some(entry.owner))
+    read(dict, None, None, fuel, |_, addr, entry, _| {
+        mark_dict_scope_watched(addr);
+        Some(entry.owner)
+    })
 }
 
 #[no_mangle]
@@ -423,14 +443,16 @@ pub extern "C" fn rt_dict_scope_read_slot_v1(
             return if field == 0 { Some(0) } else { None };
         }
         let key_addr = address(key)?;
-        let key_entry = registry.slots[registry.find(key_addr, fuel)?];
-        if key_entry.kind != HeapObjectType::String as u8
-            || (key_entry.bytes as usize) < std::mem::size_of::<RuntimeString>()
-        {
+        if *fuel <= 0 {
+            return None;
+        }
+        *fuel -= 1;
+        let key_bytes = super::heap::try_read_registered_object_meta(key_addr, HeapObjectType::String)?;
+        if (key_bytes as usize) < std::mem::size_of::<RuntimeString>() {
             return None;
         }
         let text = unsafe { &*(key_addr as *const RuntimeString) };
-        if text.len > key_entry.bytes as u64 - std::mem::size_of::<RuntimeString>() as u64 {
+        if text.len > key_bytes as u64 - std::mem::size_of::<RuntimeString>() as u64 {
             return None;
         }
         let value = unsafe { *dict.data.add(slot as usize * 2 + 1) };
@@ -438,10 +460,12 @@ pub extern "C" fn rt_dict_scope_read_slot_v1(
             (value.to_raw() as i64) >> 3
         } else {
             let value_addr = address(value)?;
-            let value_entry = registry.slots[registry.find(value_addr, fuel)?];
-            if value_entry.kind != HeapObjectType::Int as u8
-                || value_entry.bytes as usize != std::mem::size_of::<HeapInt>()
-            {
+            if *fuel <= 0 {
+                return None;
+            }
+            *fuel -= 1;
+            let value_bytes = super::heap::try_read_registered_object_meta(value_addr, HeapObjectType::Int)?;
+            if value_bytes as usize != std::mem::size_of::<HeapInt>() {
                 return None;
             }
             unsafe { (*(value_addr as *const HeapInt)).value }

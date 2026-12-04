@@ -592,7 +592,13 @@ pub(crate) fn compile_builtin_method<M: Module>(
             // MIR lowering already inserts BoxInt for integer push args.
             // Re-wrapping here double-boxes those values and corrupts pushed
             // bytes on the freestanding x86_64 lane.
-            let push_result = call_runtime_2(ctx, builder, "rt_array_push", receiver_val, arg_val);
+            let push_result = if let Some(inlined) =
+                super::helpers::emit_inline_array_push(ctx, builder, receiver_val, arg_val, true)
+            {
+                inlined
+            } else {
+                call_runtime_2(ctx, builder, "rt_array_push", receiver_val, arg_val)
+            };
             Some(push_result)
         }
         ("Array", "len") | ("array", "len") | ("Array", "length") | ("array", "length") => {

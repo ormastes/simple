@@ -726,6 +726,22 @@ pub extern "C" fn rt_heap_set_external_ptr_checker(checker: usize) {
     EXTERNAL_HEAP_PTR_CHECKER.store(checker, std::sync::atomic::Ordering::Release);
 }
 
+pub(super) fn try_read_registered_object_meta(addr: usize, expected_kind: HeapObjectType) -> Option<u32> {
+    if addr < MIN_VALID_HEAP_ADDR || addr & 0x7 != 0 {
+        return None;
+    }
+    let shard = heap_registry_shard(addr);
+    let registry = shard.set.try_lock().ok()?;
+    if !registry.contains(&addr) {
+        return None;
+    }
+    let header = unsafe { &*(addr as *const HeapHeader) };
+    if header.object_type != expected_kind {
+        return None;
+    }
+    Some(header.size)
+}
+
 #[inline]
 pub fn is_registered_heap_ptr(ptr: *mut HeapHeader) -> bool {
     let addr = ptr as usize;
