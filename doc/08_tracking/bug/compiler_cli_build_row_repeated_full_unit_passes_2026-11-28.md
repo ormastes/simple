@@ -223,17 +223,20 @@ load 12-14 s, parse/TLDR fallback 90 s, HIR ~100 s, MIR + codegen ~520 s;
 child total ~720 s. The HIR cache works: after child 4, children lower only
 7-18 modules (`[hir-shard] done lowered=14 claimed=64`, `hits=531..575`).
 The dominant term is **per-module MIR lowering**: 196 `[mir-slow]` events
-(>= 2 s) over 232 modules in children 5-8, median 7.8 s, p10 6.5 s, sum
-1,644 s; codegen of an 8-module batch is only 3-6 s. Per child there is also
-~25 s of `mir_setup:enum_inventory` (twice the `load_sources` residual).
+(>= 2 s) over 232 modules in children 5-8 (snapshot at child 8 start; child 8
+later added more), median 7.8 s, p10 6.5 s, sum 1,644 s; codegen of an
+8-module batch is only 3-6 s. Per child there is also ~25 s of
+`mir_setup:enum_inventory` (twice the `load_sources` residual).
 
 **This looks like a MIR regression since November, not a design floor.**
-In the November lanes only ~10% of lowered modules crossed the 2 s
-`[mir-slow]` threshold (f43f68c218ef: 96 slow of ~976 modules, median 2.65 s;
-f3cf72db4299: median 2.70 s); in R9 84% do, median 7.8 s. On the modules that
-are slow in both, R9 is ~2x slower: 71 shared modules 596 s vs 309 s
-(f3cf72db4299), 44 shared 415 s vs 195 s (f43f68c218ef). The host load was
-5-7 on 20 cores, so not contention. Unknowns: R9 runs the row with
+In the November lanes 10-19% of lowered modules crossed the 2 s
+`[mir-slow]` threshold (f43f68c218ef, batch 16: 96 slow of ~976, median
+2.65 s; f3cf72db4299, batch 16: ~16%, median 2.70 s; 7e773bd04faf, batch 64
+like R9: 641 slow, ~19%, median 3.29 s); in R9 84% do, median 7.8 s. On the
+modules that are slow in both, R9 is ~2x slower: 71 shared modules 596 s vs
+309 s (f3cf72db4299), 44 shared 415 s vs 195 s (f43f68c218ef), 40 shared
+398 s vs 171 s (7e773bd04faf, same batch size, 2.3x). The host load was 5-7
+on 20 cores, so not contention. Unknowns: R9 runs the row with
 `--backend=llvm --low-memory`; the November command line was not recovered
 from the logs, and the compiler under test differs (R9 pins 53a2456158e8).
 Next step: bisect `lower_module_transient_scoped` cost between the Nov pins
@@ -244,18 +247,19 @@ R9), seed-side, before any structural change.
 `pool admits 0 worker(s) under the tree headroom (hir_workers=0
 mir_workers=2); raw free memory covers one worker + coordinator`
 (`native_build_main.spl:2450`, policy `file_worker_pool_refusal.spl:517`).
-Children peak ~9.5 GiB (`[mir] rss_mib=9537`, `[codegen] rss_mib=9577`);
-the row's tree watchdog cap is `--max-rss-kib=25158508` (24 GiB). Two
-workers would halve the row; not changed here (admission policy, OOM
-history).
+Warm children report ~9.5 GiB (`[mir] rss_mib=9537`), but child 1 peaked at
+16.3 GiB and November children reached 18-19 GiB, against the row's tree
+watchdog cap `--max-rss-kib=25158508` (24 GiB). Two workers at those peaks
+would exceed the cap, so the serial degradation is justified as configured;
+raising it needs a larger cap or lower per-child peak, not a policy flip.
 
-**Projection** (4,207 modules / 64 = ~66 children, 1 worker): 7 children in
-~75 min so far; at the ~640-720 s measured per child the row needs
-**~11.7-13.2 h**, and that is a lower bound (late `compiler.mir` units are
-heavier, 2026-11-24 doc). R9's row timeout is **72,000 s (20 h)**
-(`run-process-group-timeout.shs ... 72000`), so it should fit. With 2 workers:
-~6-7 h. Restoring November MIR speed (~2x) would take ~250-300 s off each
-child (~5 h off the row at 1 worker).
+**Projection** (R9 inventory 4,269 modules / 64 = ~67 children, 1 worker):
+measured children so far run 640-950 s (child 8: ~950 s), so the row needs
+**~12-17.5 h**, still a lower bound (late `compiler.mir` units are heavier,
+2026-11-24 doc). R9's row timeout is **72,000 s (20 h)**
+(`run-process-group-timeout.shs ... 72000`): it should fit, with little
+margin at the upper end. Restoring November MIR speed (~2x) would take
+~250-450 s off each child (~5-8 h off the row at 1 worker).
 
 **Unrelated finding:** `module_surface_from_tldr_spec.spl` case
 `treats cfg-attributed declarations exactly like the source surface` fails on
