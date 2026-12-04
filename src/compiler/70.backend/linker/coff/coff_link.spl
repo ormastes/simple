@@ -2061,14 +2061,21 @@ fn _coff_machine_name(machine: i64) -> text:
     else: "AMD64"
 
 fn _coff_synthetic_absolutes(objects: [CoffObject], machine: i64) -> CoffObject:
-    """Absolute zero symbols lld-link always defines so the MSVC CRT load-config
-    and enclave tables link without /guard:cf (Driver.cpp addAbsolute rows)."""
+    """Absolute symbols used by MSVC load-config and enclave tables without /guard:cf."""
     var defined_names: {text: bool} = {}
+    var guard_flags: i64 = 0
     for object in objects:
+        var feature_bits: i64 = 0
         for symbol in object.symbols:
+            if symbol.name == "@feat.00" and symbol.is_absolute():
+                feature_bits = symbol.value
             if symbol.name != "" and symbol.is_external() and
                     (symbol.is_defined() or symbol.is_absolute()):
                 defined_names[symbol.name] = true
+        # The last absolute @feat.00 describes this selected object. MSVC's
+        # GuardCF feature bit contributes IMAGE_GUARD_CF_INSTRUMENTED even
+        # when the link does not build CFG function tables.
+        if (feature_bits & 0x800) != 0: guard_flags = 0x100
     var symbols: [CoffSymbol] = []
     var table_index: i64 = 0
     for base_name in ["__guard_fids_count", "__guard_fids_table", "__guard_flags",
@@ -2077,7 +2084,8 @@ fn _coff_synthetic_absolutes(objects: [CoffObject], machine: i64) -> CoffObject:
             "__guard_eh_cont_table"]:
         val name = _coff_decorate(machine, base_name)
         if defined_names.has(name): continue
-        symbols = symbols.push(CoffSymbol(name: name, value: 0, section_number: -1,
+        val value = if base_name == "__guard_flags": guard_flags else: 0
+        symbols = symbols.push(CoffSymbol(name: name, value: value, section_number: -1,
             symbol_type: 0, storage_class: COFF_STORAGE_CLASS_EXTERNAL,
             auxiliary_count: 0, table_index: table_index, weak_default_index: -1,
             weak_characteristics: 0))
