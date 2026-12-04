@@ -576,9 +576,10 @@ measurement executed in this zero-build lane).
   iteration)~~: fixed in the seed for field reads and lends to copying /
   read-only-leaf callees, see "Named literal local" below. Pure-Simple twin
   ported at MIR level only (see "Pure-Simple twin of #14093" below).
-- A callee that binds its parameter (`var x = m`) keeps both its entry copy
-  and the `x` copy (4 blocks per call for `Memo`), and its caller's literal
-  is not lent: open.
+- A callee that binds its parameter (`var x = m`) keeps its entry copy and the
+  `x` copy: the entry copy is fixed in the seed (see "Entry copy dead after a
+  copying binding" below); the `x` copy and the caller's literal (a bound
+  parameter is not a lend) are not freed: open.
 
 ## Lane N: nested inner free (2026-12-03) -- NOT implemented, design + tests only
 
@@ -1056,7 +1057,6 @@ the re-counted expectations; every negative passed), green after.
 before; fixed since by #13958). Pure-Simple twin: none of the three is
 ported.
 
-<<<<<<< HEAD
 ## Two-level inner free (2026-12-03, seed)
 
 `Top(mid: Mid(leaf: Leaf(v: n), k: n), n: n)` returned fresh leaked its
@@ -1351,5 +1351,49 @@ Two existing expectations moved, both as in the seed: `returned_struct_free_spec
 
 Not mirrored: the seed's JIT sandbox switch (`lower_to_mir_sandbox`
 `struct_releases = false`); the twin is opt-in and default off, so there is
-nothing to switch off. The seed's callee-side `var x = m` leak (control row)
-stays open in both.
+nothing to switch off. The callee-side `var x = m` entry copy (control row)
+is freed by the seed since 2026-12-04 and stays open in the twin.
+
+## Entry copy dead after a copying binding (2026-12-04, seed)
+
+`fn bind(m: Memo): var x = m; ...` kept the site-J entry copy of `m` for the
+whole call although the binding (site G, `copy_if_value_type`) deep-copies it
+and `x` is a private block. `param_copy_exit_plan` now exempts a `Let` whose
+initializer is exactly the bare parameter and whose declared and initializer
+types are the parameter's own type (`ParamCopyExitPlan::binds`). The entry
+copy is then freed on exit like a field-read-only copy (outer, plus the inner
+blocks when every other mention is a scalar field chain).
+
+Fail-closed: lowering confirms each planned binding (`param_copy_binds`,
+`param_copy_binds_ok`): the `Let` must have emitted an `AggregateCopy`
+(register changed across `copy_if_value_type`); a binding never lowered or
+lowered without a copy keeps the entry copy. Same frame gate as lends (no
+suspension, `defer` or transient-scope control). Unchanged and still kept:
+`mut` parameters, other bare mentions (returned, stored, captured, pushed,
+`x = m` reassignment, `mut`/non-copying callee argument), generic parameters.
+`x` itself is not freed.
+
+Tests: `compiler/tests/struct_param_copy_exit_free.rs` (`BIND_SOURCE`, 3 new
+tests; red first: 2 failed / 9 passed). Intended count changes:
+`aliased` 2 -> 4 (it moved from the keep list), and
+`class_identity_kind_propagation` `escapes_by_binding` 0 -> 2.
+
+Evidence (seed `native-build` via `SIMPLE_NATIVE_BUILD_RUST=1`, aarch64, 2M
+iterations, `val p = Memo(.., inner: Inner(..))` literal in the caller, callee
+`var x = m; x.length = x.length + 1; x.length`; live blocks from an
+`LD_PRELOAD` malloc counter shim, max RSS from `/usr/bin/time`). Base seed
+sha256 `daea86fb935f58d7` (release/1.0.0 `8e66df0a23e`) vs this change
+`946ae9bf67f9607a`:
+
+| probe | live blocks base -> new | max RSS base -> new | wall base -> new |
+|---|---|---|---|
+| `l_copy` shape (callee `var x = m`) | 12,000,010 -> 8,000,010 | 1,154 -> 577 MB | 3.17 -> 2.39 s (one run each) |
+
+Output identical (`total=2000001000000`). The remaining 8M blocks per 2M
+calls are the caller's literal (2) and `x` (2). UAF probe (20,000 iterations,
+8 kept allocations between each free and the next read; `x` mutated then
+returned, `m` read after the binding, `x` stashed): byte-identical on both
+seeds in plain, `SIMPLE_MEM_HARDEN=1` and `MALLOC_CHECK_=3 MALLOC_PERTURB_=165`.
+Tests: simple-compiler `mir::` 955 passed; the 9 `rt_free`-counting
+integration test files (123 tests) and driver `jit_error_paths_parity` (79)
+pass.

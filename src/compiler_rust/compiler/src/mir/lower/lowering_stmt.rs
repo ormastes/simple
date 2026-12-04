@@ -619,11 +619,17 @@ impl<'a> MirLowerer<'a> {
                     // transfer directly into the binding; copying those
                     // results can reinterpret an aggregate return value as an
                     // aliased heap handle during staged bootstrap.
+                    let pre_copy_vreg = vreg;
                     let vreg = if Self::hir_expr_is_place(&val.kind) {
                         self.copy_if_value_type(vreg, effective_declared_ty)?
                     } else {
                         vreg
                     };
+                    // A planned `val x = m` of an entry-copy parameter is
+                    // confirmed only when this binding really deep-copied.
+                    if vreg != pre_copy_vreg && self.param_copy_binds.contains_key(&(stmt as *const HirStmt as usize)) {
+                        self.param_copy_binds_ok.insert(stmt as *const HirStmt as usize);
+                    }
 
                     // Returned-struct release (b): the slot holds exactly the
                     // block a fresh-struct callee returned through the plain
