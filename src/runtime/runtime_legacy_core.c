@@ -143,6 +143,41 @@ int64_t rt_madvise_raw(int64_t addr, int64_t length, int64_t advice) {
 #endif
 }
 
+int64_t rt_msync_flags(int64_t addr, int64_t length, int64_t flags) {
+    if (!addr || length <= 0) return -1;
+#if defined(_WIN32)
+    (void)flags;
+    return FlushViewOfFile((void*)(uintptr_t)addr, (SIZE_T)length) ? 0 : -1;
+#elif defined(__simpleos__)
+    (void)flags;
+    return -1;
+#else
+    return (int64_t)msync((void*)(uintptr_t)addr, (size_t)length, (int)flags);
+#endif
+}
+
+int64_t rt_mlock(int64_t addr, int64_t length) {
+    if (!addr || length <= 0) return -1;
+#if defined(_WIN32)
+    return VirtualLock((void*)(uintptr_t)addr, (SIZE_T)length) ? 0 : -1;
+#elif defined(__simpleos__)
+    return -1;
+#else
+    return (int64_t)mlock((void*)(uintptr_t)addr, (size_t)length);
+#endif
+}
+
+int64_t rt_munlock(int64_t addr, int64_t length) {
+    if (!addr || length <= 0) return -1;
+#if defined(_WIN32)
+    return VirtualUnlock((void*)(uintptr_t)addr, (SIZE_T)length) ? 0 : -1;
+#elif defined(__simpleos__)
+    return -1;
+#else
+    return (int64_t)munlock((void*)(uintptr_t)addr, (size_t)length);
+#endif
+}
+
 int64_t spl_thread_cpu_count(void) {
     return rt_thread_available_parallelism();
 }
