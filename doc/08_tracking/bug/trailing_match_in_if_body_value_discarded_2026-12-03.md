@@ -113,3 +113,16 @@ fall-through for existing code):
 `_browser_dom_shifted_digit_key` (~line 1857) and its caller
 `browser_dom_keyboard_key` (~line 1879), introduced by PR #14016. It can be
 re-inlined as `return match ...` if desired, but no change is needed.
+
+## Resolution (2026-12-04)
+
+Diagnostic added as lint rule `discarded_value` (code `DISCARDED-VALUE-001`,
+warning): `src/compiler/35.semantics/lint/discarded_value.spl`, wrapper
+`src/compiler/90.tools/lint/rules/discarded_value_rule.spl`, spec
+`test/01_unit/compiler/lint/discarded_value_spec.spl`. It is a conservative
+text heuristic: it fires only when every branch of a statement `match` or
+`if/elif/else` is a single-line literal (string, number, true/false), all
+enclosing blocks up to the `fn` are if/elif/else/for/while blocks, and more
+code follows. A construct followed by an enclosing `else`/`elif` is skipped
+(it may be the final value). Case 2 (typed non-literal arms) and the
+syntax-reference doc note are not done.

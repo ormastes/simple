@@ -1,0 +1,73 @@
+"""
+## Purpose and audience
+
+Regression guard for bug
+`trailing_match_in_if_body_value_discarded_2026-12-03`. Only a function body's
+final expression is its value, so a literal-valued `match` or `if/else` in
+statement position followed by more code is silently dropped.
+DISCARDED-VALUE-001 warns on it and stays quiet on final expressions,
+statement arms (assignments, returns) and bound or returned values. For
+compiler engineers changing lint rules.
+"""
+use compiler.semantics.lint.discarded_value.{check_discarded_value}
+use compiler.tools.lint.static_rules.{static_lint_rule_table}
+
+fn dv_count(src: text) -> i64:
+    check_discarded_value(src, "probe.spl").len()
+
+describe "DISCARDED-VALUE-001 discarded statement value":
+    it "flags the bug-record repro (match last in an if body, more code follows)":
+        val src = "fn f(k: i64, s: bool) -> text:\n    if k >= 48 and k <= 57:\n        if not s:\n            return \"plain\"\n        match k:\n            48: \")\"\n            49: \"!\"\n            _: \"(\"\n    \"fallback\"\n"
+        val fs = check_discarded_value(src, "probe.spl")
+        expect(fs.len()).to_equal(1)
+        expect(fs[0].code).to_equal("DISCARDED-VALUE-001")
+        expect(fs[0].line_num).to_equal(5)
+
+    it "flags the if/else variant of the repro":
+        val src = "fn g(k: i64, s: bool) -> text:\n    if k >= 48 and k <= 57:\n        if not s:\n            return \"plain\"\n        if k == 49:\n            \"!\"\n        else:\n            \"(\"\n    \"fallback\"\n"
+        expect(dv_count(src)).to_equal(1)
+
+    it "does not flag a match that is the function's final expression":
+        expect(dv_count("fn m(k: i64) -> text:\n    match k:\n        49: \"!\"\n        _: \"x\"\n")).to_equal(0)
+
+    it "does not flag an if/else that is the function's final expression":
+        expect(dv_count("fn d(k: i64) -> text:\n    if k == 49:\n        \"!\"\n    else:\n        \"x\"\n")).to_equal(0)
+
+    it "does not flag a statement match whose arms are assignments or returns":
+        val assign = "fn a(k: i64) -> text:\n    var r = \"\"\n    match k:\n        49: r = \"!\"\n        _: r = \"x\"\n    r\n"
+        expect(dv_count(assign)).to_equal(0)
+        val rets = "fn b(k: i64) -> text:\n    match k:\n        49: return \"!\"\n        _: return \"x\"\n    \"fallback\"\n"
+        expect(dv_count(rets)).to_equal(0)
+
+    it "does not flag returned or bound matches":
+        expect(dv_count("fn h(k: i64) -> text:\n    if k > 0:\n        return match k:\n            49: \"!\"\n            _: \"x\"\n    \"fallback\"\n")).to_equal(0)
+        expect(dv_count("fn h(k: i64) -> text:\n    val r = match k:\n        49: \"!\"\n        _: \"x\"\n    r\n")).to_equal(0)
+
+    it "does not flag a match nested in an arm body of an outer match":
+        val src = "fn n(k: i64, j: i64) -> text:\n    val r = match k:\n        1:\n            match j:\n                1: \"a\"\n                _: \"b\"\n        _: \"c\"\n    r\n"
+        expect(dv_count(src)).to_equal(0)
+
+    it "does not flag a match that ends an if branch whose else follows":
+        val src = "fn p(k: i64, c: bool) -> text:\n    if c:\n        match k:\n            1: \"a\"\n            _: \"b\"\n    else:\n        \"z\"\n"
+        expect(dv_count(src)).to_equal(0)
+
+    it "does not flag arms that are calls or names":
+        expect(dv_count("fn q(k: i64):\n    match k:\n        1: foo()\n        _: bar()\n    done()\n")).to_equal(0)
+        expect(dv_count("fn q(k: i64):\n    match k:\n        1: x\n        _: y\n    done()\n")).to_equal(0)
+
+    it "does not flag a final match followed only by the next function":
+        expect(dv_count("fn a(k: i64) -> text:\n    match k:\n        1: \"x\"\n        _: \"y\"\n\nfn b() -> text:\n    \"z\"\n")).to_equal(0)
+        expect(dv_count("impl T:\n    fn a(k: i64) -> text:\n        match k:\n            1: \"x\"\n            _: \"y\"\n\n    fn b() -> text:\n        \"z\"\n")).to_equal(0)
+
+    it "does not flag a nested if/else inside a bound if-expression":
+        expect(dv_count("fn r(a: bool, b: bool) -> text:\n    val x = if a:\n        \"p\"\n    else:\n        if b:\n            \"q\"\n        else:\n            \"s\"\n    x\n")).to_equal(0)
+
+    it "does not flag comments or docstrings":
+        expect(dv_count("fn c():\n    # match k:\n    #     1: \"a\"\n    1\n")).to_equal(0)
+
+    it "is registered in the static lint rule table":
+        var found = false
+        for rule in static_lint_rule_table():
+            if rule.id() == "discarded_value":
+                found = true
+        expect(found).to_equal(true)
