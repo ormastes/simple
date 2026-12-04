@@ -69,6 +69,16 @@ Feature wikis: [cache_identity](../../feature_expert/cache_identity/skill.md),
    they diverge. Do not add a field and defer the proof.
 6. **Developer machines never write remote-main.** There is deliberately no flag
    or env var that can flip it; keep it that way.
+7. **A cache that cannot store is a slow build, never a failed one (2026-12-04).**
+   An HIR publication is retried once at the write; a persistent refusal stays
+   `io-write` with `io_class=codec|native`, and a shard worker finishes the
+   module PASS+UNCACHED (`hir_shard_store_refusal_note_v1`). Do not reintroduce
+   a fatal branch on `hir_cache_last_refusal_is_io_v1()`: one refusal cancelled
+   the whole P4 HIR pool (1705 BLOCKED). The refusal reason is per store
+   (`_hir_cache_store_reason`, reset at every store entry); never classify a
+   store by `_hir_cache_last_reason`. **Trap:** `strace -f` cannot run HIR
+   sharding — workers `PTRACE_TRACEME` and exit 127 when already traced.
+   See `doc/08_tracking/bug/hir_shard_cache_publication_io_refusal_2026-12-04.md`.
 
 ## Verification for this layer
 
