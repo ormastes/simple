@@ -117,6 +117,13 @@ pub(crate) struct StructReturnReleases {
     /// ([`array_read_exempt`]). Lowering confirms the stored register is the
     /// `ArrayLit` or plain call result just emitted.
     pub array_locals: HashMap<usize, bool>,
+    /// `array_locals` members declared by an array literal whose owned
+    /// elements all carry the same inner value-struct blocks that only the
+    /// element holds (every element is a struct literal, or a fresh-struct
+    /// call, listing the field): the element type and the blocks freed below
+    /// each element's outer block. Only recorded when every mention of the
+    /// local is a `.len()` / scalar read, so no inner block is read out.
+    pub array_inner: HashMap<usize, (TypeId, Vec<InnerFree>)>,
     /// (a) for arrays: `HirStmt::Expr` statements (by address) that are a
     /// direct call to a fresh-array function whose value nothing reads.
     pub discarded_array_calls: HashSet<usize>,
@@ -190,6 +197,39 @@ pub(crate) fn compute_fresh_array_returns(
     fresh
 }
 
+/// The inner value-struct blocks every element of the array literal `elems`
+/// holds alone: the intersection over the elements of what each lists. A
+/// struct literal lists its inline struct-literal fields; a fresh-struct call
+/// lists its callee's summary (`compute_fresh_inner_fields`); any other
+/// element (a place snapshot, whose inner blocks are not proven private)
+/// lists none, which empties the intersection.
+fn array_literal_inner(
+    elems: &[HirExpr],
+    elem_ty: TypeId,
+    fresh: &HashMap<String, TypeId>,
+    inner: &HashMap<String, Vec<InnerFree>>,
+    value_struct: &dyn Fn(TypeId) -> bool,
+) -> Vec<InnerFree> {
+    let mut acc: Option<Vec<InnerFree>> = None;
+    for el in elems {
+        let mine = match &el.kind {
+            HirExprKind::StructInit { ty, fields } if *ty == elem_ty && value_struct(elem_ty) => {
+                literal_inner_fields(fields, value_struct)
+            }
+            HirExprKind::Call { .. } => fresh_call_name(el, fresh)
+                .and_then(|n| inner.get(n))
+                .cloned()
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        acc = Some(match acc {
+            None => mine,
+            Some(prev) => intersect_inner(&prev, &mine),
+        });
+    }
+    acc.unwrap_or_default()
+}
+
 /// The mentions of the array local `l` a release may ignore: `l.len()` and a
 /// scalar field read (or write) through an index, `l[i].f.g`, ending in a
 /// primitive. Those read the buffer or one element block in place and hand
@@ -231,7 +271,51 @@ fn array_read_exempt(body: &[HirStmt], l: usize) -> HashSet<*const HirExpr> {
         }
         _ => {}
     });
+    // `for e in l:` where the loop variable only reads scalars through the
+    // element (`e.f`, never bare, bound, passed, returned or captured): the
+    // element block is borrowed for the iteration and the array is read in
+    // place, so the loop hands nothing out.
+    visit_lists(body, &mut |list| {
+        for stmt in list {
+            let HirStmt::For {
+                pattern_local: Some(v),
+                iterable,
+                body: loop_body,
+                ..
+            } = stmt
+            else {
+                continue;
+            };
+            if matches!(iterable.kind, HirExprKind::Local(i) if i == l)
+                && *v != l
+                && mentions_scalar_except(loop_body, *v, &HashSet::new())
+                && !local_escapes_except(loop_body, *v, &EscapeExempt::default())
+            {
+                out.insert(iterable as *const HirExpr);
+            }
+        }
+    });
     out
+}
+
+/// `break` / `continue` statements in `stmts` that leave the list they sit
+/// in: nested through `if` arms, never through a loop (a loop nested in the
+/// list owns its own `break` / `continue`).
+fn collect_loop_exits(stmts: &[HirStmt], out: &mut Vec<usize>) {
+    for s in stmts {
+        match s {
+            HirStmt::Break | HirStmt::Continue => out.push(s as *const HirStmt as usize),
+            HirStmt::If {
+                then_block, else_block, ..
+            } => {
+                collect_loop_exits(then_block, out);
+                if let Some(b) = else_block {
+                    collect_loop_exits(b, out);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Functions whose every result is a fresh struct block of the recorded
@@ -995,8 +1079,17 @@ pub(crate) fn compute_struct_return_releases(
                         }
                         plan.release_locals.insert(l);
                         plan.array_locals.insert(l, owned);
+                        if let (true, HirExprKind::Array(elems), Some((le, _))) = (owned, &v.kind, local_elem) {
+                            let inner = array_literal_inner(elems, le, fresh, inner, literal_value_struct);
+                            if !inner.is_empty() {
+                                plan.array_inner.insert(l, (le, inner));
+                            }
+                        }
                         let mut rets = Vec::new();
                         collect_returns(&list[i + 1..], &mut rets);
+                        // A `break` / `continue` after the `Let` that leaves
+                        // this list jumps past the list-end release.
+                        collect_loop_exits(&list[i + 1..], &mut rets);
                         for r in rets {
                             plan.exit_releases.entry(r).or_default().push(l);
                         }

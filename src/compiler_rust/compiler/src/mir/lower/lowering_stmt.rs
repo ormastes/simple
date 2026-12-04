@@ -1884,7 +1884,7 @@ impl<'a> MirLowerer<'a> {
                     .contains(&(stmt as *const HirStmt as usize))
                     && self.is_plain_fresh_array_call(expr, vreg)
                 {
-                    self.emit_fresh_array_release(vreg, true)?;
+                    self.emit_fresh_array_release(vreg, true, None)?;
                     self.last_expr_value = None;
                     return Ok(());
                 }
@@ -3509,7 +3509,12 @@ impl<'a> MirLowerer<'a> {
     /// body:  e = rt_array_get(array, i); guarded rt_free(e); i += 1; goto head
     /// done:  rt_array_free(array)
     /// ```
-    pub(super) fn emit_fresh_array_release(&mut self, array: VReg, elements: bool) -> MirLowerResult<()> {
+    pub(super) fn emit_fresh_array_release(
+        &mut self,
+        array: VReg,
+        elements: bool,
+        inner: Option<&(TypeId, Vec<super::returned_struct_free::InnerFree>)>,
+    ) -> MirLowerResult<()> {
         if elements {
             let (index_local, head, body, done) = self.with_func(|func, current_block| {
                 let index_local = func.params.len() + func.locals.len();
@@ -3591,7 +3596,10 @@ impl<'a> MirLowerer<'a> {
                 });
                 element
             })?;
-            self.emit_guarded_struct_free(element)?;
+            match inner {
+                Some((elem_ty, blocks)) => self.emit_guarded_struct_free_with_inner(element, *elem_ty, blocks)?,
+                None => self.emit_guarded_struct_free(element)?,
+            }
             self.with_func(|func, current_block| {
                 let addr = func.new_vreg();
                 let index = func.new_vreg();
@@ -3913,7 +3921,8 @@ impl<'a> MirLowerer<'a> {
             value
         })?;
         if let Some(owned) = self.struct_return_releases.array_locals.get(&local_index).copied() {
-            return self.emit_fresh_array_release(value, owned);
+            let inner = self.struct_return_releases.array_inner.get(&local_index).cloned();
+            return self.emit_fresh_array_release(value, owned, inner.as_ref());
         }
         if self.struct_return_releases.wrapped_locals.contains(&local_index) {
             let inner = self
