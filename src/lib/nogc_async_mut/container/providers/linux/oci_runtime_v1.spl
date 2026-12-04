@@ -899,14 +899,17 @@ impl LinuxOciRuntimeProviderV1:
     # Reserve the logical attempt before any native side effect.  This is the
     # synchronous half of prepare_pod; the native engine is still untouched.
     me prepare_pod(request: LinuxOciRequestV1) -> RuntimeOperationV1:
+        self._prepare_pod_owned(request, _request_digest_or_empty_v1(request))
+
+    me _prepare_pod_owned(request: LinuxOciRequestV1, digest: text) -> RuntimeOperationV1:
         val valid = self.validate(request)
         if not valid.accepted:
             return self._rejected("prepare_pod", valid.reason, runtime_command_empty())
-        val binding_error = self._request_binding_error(request)
+        val binding_error = self._request_binding_error(request, false, digest)
         if binding_error != "":
             return self._rejected("prepare_pod", binding_error, runtime_command_empty())
-        self._load_persisted_intent(request)
-        val durable = self._durable_intent_for(request)
+        self._load_persisted_intent(request, digest)
+        val durable = self._durable_intent_for(request, digest)
         if durable.operation_id != "" and not self._has_bound_intent(request):
             return self._rejected("prepare_pod", "intent-binding-required", runtime_command_empty())
         if durable.phase == RUNTIME_PHASE_DESTROYED:
@@ -937,7 +940,7 @@ impl LinuxOciRuntimeProviderV1:
         if not self._remember_request_binding(request, RuntimeIntentV1(pod_uid: id.pod_uid,
                 attempt: id.attempt, provider_generation: id.provider_generation,
                 operation_id: id.operation_id, engine: id.engine, native_id: "",
-                node_boot_id: id.node_boot_id, phase: RUNTIME_PHASE_PREPARED)):
+                node_boot_id: id.node_boot_id, phase: RUNTIME_PHASE_PREPARED), digest):
             return self._rejected("prepare_pod", "intent-request-digest-invalid", runtime_command_empty())
         self.states.push(state)
         self._ok("prepare_pod", state,
@@ -965,18 +968,19 @@ impl LinuxOciRuntimeProviderV1:
         val valid = self.validate(request)
         if not valid.accepted:
             return self._rejected("create", valid.reason, runtime_command_empty())
-        val binding_error = self._request_binding_error(request)
+        val digest = _request_digest_or_empty_v1(request)
+        val binding_error = self._request_binding_error(request, false, digest)
         if binding_error != "":
             return self._rejected("create", binding_error, runtime_command_empty())
         val index = self._find(request.pod_uid, request.attempt)
         if index < 0:
-            val prepared = self.prepare_pod(request)
+            val prepared = self._prepare_pod_owned(request, digest)
             if prepared.status != RUNTIME_STATUS_OK:
                 return prepared
         val state_index = self._find(request.pod_uid, request.attempt)
         val current = self.states[state_index]
-        self._load_persisted_intent(request)
-        val saved_intent = self._durable_intent_for(request)
+        self._load_persisted_intent(request, digest)
+        val saved_intent = self._durable_intent_for(request, digest)
         if saved_intent.phase == RUNTIME_PHASE_DESTROYED:
             return self._rejected("create", "attempt-already-destroyed",
                 runtime_command_empty())
@@ -1015,7 +1019,7 @@ impl LinuxOciRuntimeProviderV1:
             return self._rejected("create", command.0, runtime_command_empty())
         if not self.live_enabled:
             return self._blocked("create", OCI_REASON_PROVIDER_UNAVAILABLE, command.1)
-        if not self._save_intent(request, operation_id, "", RUNTIME_PHASE_PREPARED):
+        if not self._save_intent(request, operation_id, "", RUNTIME_PHASE_PREPARED, digest):
             return self._rejected("create", "intent-journal-write-failed",
                 runtime_command_empty())
         val run = self._execute(command.1, request)
@@ -1047,7 +1051,7 @@ impl LinuxOciRuntimeProviderV1:
             return self._rejected_with_output("create", created, command.1,
                 "state-evicted-during-create", run.stdout, run.stderr, run.exit_code)
         self.states[created_index] = created
-        if not self._save_intent(request, operation_id, native_id, RUNTIME_PHASE_CREATED):
+        if not self._save_intent(request, operation_id, native_id, RUNTIME_PHASE_CREATED, digest):
             val update_failure = self._journal_update_failed_reason()
             val cleanup = self.destroy(request, true)
             var failed = self._rejected_with_output("create", created, command.1,
@@ -1306,13 +1310,14 @@ impl LinuxOciRuntimeProviderV1:
         val valid = self.validate(request)
         if not valid.accepted:
             return self._rejected("destroy", valid.reason, runtime_command_empty())
-        val binding_error = self._request_binding_error(request, true)
+        val digest = _request_digest_or_empty_v1(request)
+        val binding_error = self._request_binding_error(request, true, digest)
         if binding_error != "":
             return self._rejected("destroy", binding_error, runtime_command_empty())
-        self._load_persisted_intent(request)
+        self._load_persisted_intent(request, digest)
         val cached_index = self._find(request.pod_uid, request.attempt)
         if cached_index < 0:
-            val durable = self._durable_intent_for(request)
+            val durable = self._durable_intent_for(request, digest)
             if durable.phase == RUNTIME_PHASE_DESTROYED:
                 val identity = RuntimeIdentityV1(pod_uid: durable.pod_uid,
                     attempt: durable.attempt,
@@ -1324,7 +1329,7 @@ impl LinuxOciRuntimeProviderV1:
                 return self._ok("destroy", destroyed,
                     RuntimeCommandV1(operation: "destroy", program: "", args: []),
                     "idempotent durable destroyed workload")
-        val current_result = self._current_for(request, "destroy")
+        val current_result = self._current_for(request, "destroy", digest)
         if current_result.status != RUNTIME_STATUS_OK:
             return current_result
         val index = self._find(request.pod_uid, request.attempt)
@@ -1333,7 +1338,7 @@ impl LinuxOciRuntimeProviderV1:
             val saved = self._intent_for(request.pod_uid, request.attempt)
             if saved.phase != RUNTIME_PHASE_DESTROYED and
                     not self._save_intent(request, current.identity.operation_id,
-                        current.identity.native_id, RUNTIME_PHASE_DESTROYED):
+                        current.identity.native_id, RUNTIME_PHASE_DESTROYED, digest):
                 return self._rejected("destroy", self._journal_update_failed_reason(),
                     runtime_command_empty())
             return self._ok("destroy", current,
@@ -1368,7 +1373,7 @@ impl LinuxOciRuntimeProviderV1:
             identity: current.identity, exit_code: current.exit_code, reason: "destroyed")
         self.states[index] = destroyed
         if not self._save_intent(request, current.identity.operation_id,
-                current.identity.native_id, RUNTIME_PHASE_DESTROYED):
+                current.identity.native_id, RUNTIME_PHASE_DESTROYED, digest):
             return self._rejected_with_output("destroy", destroyed, command.1,
                 self._journal_update_failed_reason(), run.stdout, run.stderr, run.exit_code)
         self._compact_destroyed()
@@ -1378,15 +1383,16 @@ impl LinuxOciRuntimeProviderV1:
         val valid = self.validate(request)
         if not valid.accepted:
             return self._rejected("recover", valid.reason, runtime_command_empty())
-        val binding_error = self._request_binding_error(request, true)
+        val digest = _request_digest_or_empty_v1(request)
+        val binding_error = self._request_binding_error(request, true, digest)
         if binding_error != "":
             return self._rejected("recover", binding_error, runtime_command_empty())
         if self.engine == OCI_ENGINE_RUNC:
             return self._rejected("recover", "runc-recovery-requires-identity-labels",
                 runtime_command_empty())
-        self._load_persisted_intent(request)
+        self._load_persisted_intent(request, digest)
         val index = self._find(request.pod_uid, request.attempt)
-        var saved_intent = self._durable_intent_for(request)
+        var saved_intent = self._durable_intent_for(request, digest)
         if saved_intent.operation_id == "":
             # A prepared-only attempt has no intent row yet: prepare_pod records
             # the request binding (identity with an empty native ID, phase
@@ -1477,7 +1483,7 @@ impl LinuxOciRuntimeProviderV1:
                     # its independently reconciled exact ID before success. The
                     # existing writer rejects conflicts and never promotes V1.
                     if self._has_bound_intent(request) and not self._save_intent(request,
-                            expected_operation_id, recovered.identity.native_id, recovered.phase):
+                            expected_operation_id, recovered.identity.native_id, recovered.phase, digest):
                         return self._rejected_with_output("recover", current, command.1,
                             "recovered-intent-publication-uncertain", run.stdout, run.stderr, run.exit_code)
                 if index >= 0:
@@ -1644,7 +1650,7 @@ impl LinuxOciRuntimeProviderV1:
         val content = match file_read_regular_no_follow_bounded(path, 8192):
             case Ok(value): value
             case Err(_): return Err("intent-file-unreadable")
-        val bound = runtime_bound_intent_decode_v2(content)?
+        val bound = self._decode_bound_intent_v1(request, content)?
         val row = bound.identity
         if row.pod_uid != request.pod_uid or row.attempt != request.attempt or
                 row.provider_generation != self.provider_generation or
@@ -1652,9 +1658,24 @@ impl LinuxOciRuntimeProviderV1:
             return Err("intent-scope-mismatch")
         Ok(bound)
 
+    # Decode accepts only canonical bytes and the codec is injective, so bytes
+    # equal to the cached binding's encoding decode to exactly that binding.
+    # The disk read is never skipped; only the parse of unchanged bytes is.
+    fn _decode_bound_intent_v1(request: LinuxOciRequestV1, content: text) -> Result<RuntimeBoundIntentV2, text>:
+        val key = self._binding_key(request)
+        if self.request_bindings.has(key):
+            val cached = self.request_bindings[key]
+            match runtime_bound_intent_encode_v2(cached):
+                case Ok(encoded):
+                    if encoded == content: return Ok(cached)
+                case Err(_): pass
+        runtime_bound_intent_decode_v2(content)
+
+    # `known_digest` is the caller's already computed digest of this same `request`
+    # ("" = compute here). One public operation hashes its request once.
     fn _request_binding_error(request: LinuxOciRequestV1,
-            allow_legacy: bool = false) -> text:
-        val digest = match linux_oci_request_digest_v1(request):
+            allow_legacy: bool = false, known_digest: text = "") -> text:
+        val digest = match _request_digest_v1(request, known_digest):
             case Ok(value): value
             case Err(reason): return reason
         val key = self._binding_key(request)
@@ -1696,8 +1717,9 @@ impl LinuxOciRuntimeProviderV1:
             case Ok(_): true
             case Err(_): false
 
-    me _remember_request_binding(request: LinuxOciRequestV1, intent: RuntimeIntentV1) -> bool:
-        match linux_oci_request_digest_v1(request):
+    me _remember_request_binding(request: LinuxOciRequestV1, intent: RuntimeIntentV1,
+            known_digest: text = "") -> bool:
+        match _request_digest_v1(request, known_digest):
             case Ok(digest):
                 self.request_bindings[self._binding_key(request)] = RuntimeBoundIntentV2(
                     identity: intent, request_digest: digest)
@@ -1706,7 +1728,8 @@ impl LinuxOciRuntimeProviderV1:
 
     # Returns "" when the record is durable, else the step that failed, so a
     # journal failure under host load names its step instead of only a bool.
-    fn _write_intent_journal(request: LinuxOciRequestV1, legacy: bool = false) -> text:
+    fn _write_intent_journal(request: LinuxOciRequestV1, legacy: bool = false,
+            known_digest: text = "") -> text:
         val intent = self._intent_for(request.pod_uid, request.attempt)
         if legacy:
             if self._legacy_reconciliation_error(request, intent) != "": return "legacy-transition-rejected"
@@ -1725,7 +1748,7 @@ impl LinuxOciRuntimeProviderV1:
             elif not directory_fsync(self.state_dir): step = "dir-fsync-failed"
             file_unlock(lock)
             return step
-        val digest = match linux_oci_request_digest_v1(request):
+        val digest = match _request_digest_v1(request, known_digest):
             case Ok(value): value
             case Err(_): return "request-digest-invalid"
         val bound = RuntimeBoundIntentV2(identity: intent, request_digest: digest)
@@ -1733,14 +1756,14 @@ impl LinuxOciRuntimeProviderV1:
             case Ok(value): value
             case Err(_): return "encode-failed"
         if self.scripted and not self.persist_scripted_journal:
-            if self._remember_request_binding(request, intent): return ""
+            if self._remember_request_binding(request, intent, digest): return ""
             return "binding-remember-failed"
         if self.state_dir == "": return "state-dir-unset"
         val path = self._journal_path(request)
         val lock = file_lock(path + ".lock", 5)
         if lock < 0: return "lock-unavailable"
         # Re-read while holding the stable writer lock, before publication.
-        var allowed = self._request_binding_error(request) == ""
+        var allowed = self._request_binding_error(request, false, digest) == ""
         var first_publication = false
         match self._read_bound_intent(request):
             case Ok(previous):
@@ -1774,14 +1797,14 @@ impl LinuxOciRuntimeProviderV1:
         if step == "" and not directory_fsync(self.state_dir): step = "dir-fsync-failed"
         file_unlock(lock)
         if step != "": return step
-        if self._remember_request_binding(request, intent): return ""
+        if self._remember_request_binding(request, intent, digest): return ""
         "binding-remember-failed"
 
 
-    fn _read_persisted_intent(request: LinuxOciRequestV1) -> RuntimeIntentV1:
+    fn _read_persisted_intent(request: LinuxOciRequestV1, known_digest: text = "") -> RuntimeIntentV1:
         match self._read_bound_intent(request):
             case Ok(bound):
-                val digest = match linux_oci_request_digest_v1(request):
+                val digest = match _request_digest_v1(request, known_digest):
                     case Ok(value): value
                     case Err(_): return _empty_intent()
                 match runtime_bound_intent_match_v2(bound, digest, request.operation_id):
@@ -1805,8 +1828,8 @@ impl LinuxOciRuntimeProviderV1:
                         case Err(_): return _empty_intent()
                 _empty_intent()
 
-    me _load_persisted_intent(request: LinuxOciRequestV1):
-        val loaded = self._read_persisted_intent(request)
+    me _load_persisted_intent(request: LinuxOciRequestV1, known_digest: text = ""):
+        val loaded = self._read_persisted_intent(request, known_digest)
         if loaded.operation_id == "": return
         var index = 0
         while index < self.intents.len():
@@ -1830,7 +1853,7 @@ impl LinuxOciRuntimeProviderV1:
                     if bound.identity.operation_id != loaded.operation_id or
                             bound.identity.native_id != loaded.native_id or
                             bound.identity.phase != loaded.phase: return
-                    val digest = match linux_oci_request_digest_v1(request):
+                    val digest = match _request_digest_v1(request, known_digest):
                         case Ok(value): value
                         case Err(_): return
                     match runtime_bound_intent_match_v2(bound, digest, request.operation_id):
@@ -1839,9 +1862,9 @@ impl LinuxOciRuntimeProviderV1:
             case Err(_): pass
         self.intents.push(loaded)
 
-    fn _durable_intent_for(request: LinuxOciRequestV1) -> RuntimeIntentV1:
+    fn _durable_intent_for(request: LinuxOciRequestV1, known_digest: text = "") -> RuntimeIntentV1:
         # Disk is re-read by binding checks; prefer its phase over stale cache.
-        val persisted = self._read_persisted_intent(request)
+        val persisted = self._read_persisted_intent(request, known_digest)
         if persisted.operation_id != "": return persisted
         self._intent_for(request.pod_uid, request.attempt)
 
@@ -1916,16 +1939,17 @@ impl LinuxOciRuntimeProviderV1:
         false
 
     me _save_intent(request: LinuxOciRequestV1, operation_id: text,
-            native_id: text, phase: text) -> bool:
+            native_id: text, phase: text, known_digest: text = "") -> bool:
         self.journal_failure_step = ""
+        val digest = if known_digest != "": known_digest else: _request_digest_or_empty_v1(request)
         while not self.request_bindings.has(self._binding_key(request)) and
                 self.request_bindings.len() >= OCI_MAX_RETAINED_RECORDS:
             if not self._evict_oldest_destroyed(request.pod_uid, request.attempt):
                 return self._journal_reject("binding-capacity-exhausted")
         val previous_intent = self._intent_for(request.pod_uid, request.attempt)
         val legacy = previous_intent.operation_id != "" and not self._has_bound_intent(request)
-        if self._request_binding_error(request, legacy) != "": return self._journal_reject("binding-rejected")
-        val retained = self._durable_intent_for(request)
+        if self._request_binding_error(request, legacy, digest) != "": return self._journal_reject("binding-rejected")
+        val retained = self._durable_intent_for(request, digest)
         if retained.operation_id != "":
             if retained.operation_id != operation_id: return self._journal_reject("retained-operation-mismatch")
             if retained.phase == RUNTIME_PHASE_DESTROYED and phase != RUNTIME_PHASE_DESTROYED:
@@ -1951,7 +1975,7 @@ impl LinuxOciRuntimeProviderV1:
                     attempt: request.attempt, provider_generation: self.provider_generation,
                     operation_id: operation_id, engine: self.engine,
                     native_id: native_id, node_boot_id: self.node_boot_id, phase: phase)
-                val step = self._write_intent_journal(request, legacy)
+                val step = self._write_intent_journal(request, legacy, digest)
                 if step == "": return true
                 self.intents[index] = previous
                 return self._journal_reject(step)
@@ -1964,13 +1988,13 @@ impl LinuxOciRuntimeProviderV1:
             if not self._remember_request_binding(request, RuntimeIntentV1(pod_uid: request.pod_uid,
                     attempt: request.attempt, provider_generation: self.provider_generation,
                     operation_id: operation_id, engine: self.engine, native_id: native_id,
-                    node_boot_id: self.node_boot_id, phase: phase)):
+                    node_boot_id: self.node_boot_id, phase: phase), digest):
                 return self._journal_reject("binding-remember-failed")
         self.intents.push(RuntimeIntentV1(pod_uid: request.pod_uid,
             attempt: request.attempt, provider_generation: self.provider_generation,
             operation_id: operation_id, engine: self.engine,
             native_id: native_id, node_boot_id: self.node_boot_id, phase: phase))
-        val step = self._write_intent_journal(request, legacy)
+        val step = self._write_intent_journal(request, legacy, digest)
         if step == "": return true
         self.intents.pop()
         if installed_binding:
@@ -2098,19 +2122,20 @@ impl LinuxOciRuntimeProviderV1:
         self.operation_sequence = self.operation_sequence + 1
         prefix + "-" + self.operation_sequence.to_text()
 
-    fn _current_for(request: LinuxOciRequestV1, operation: text) -> RuntimeOperationV1:
+    fn _current_for(request: LinuxOciRequestV1, operation: text, known_digest: text = "") -> RuntimeOperationV1:
         val valid = self.validate(request)
         if not valid.accepted:
             return self._rejected(operation, valid.reason, runtime_command_empty())
+        val digest = if known_digest != "": known_digest else: _request_digest_or_empty_v1(request)
         val allow_legacy = operation == "inspect" or operation == "stop" or operation == "destroy"
-        val binding_error = self._request_binding_error(request, allow_legacy)
+        val binding_error = self._request_binding_error(request, allow_legacy, digest)
         if binding_error != "":
             return self._rejected(operation, binding_error, runtime_command_empty())
-        self._load_persisted_intent(request)
+        self._load_persisted_intent(request, digest)
         val index = self._find(request.pod_uid, request.attempt)
         if index < 0:
             return self._rejected(operation, "attempt-not-prepared", runtime_command_empty())
-        val durable = self._durable_intent_for(request)
+        val durable = self._durable_intent_for(request, digest)
         if durable.phase == RUNTIME_PHASE_DESTROYED:
             self.states[index] = _state_from_intent(durable, RUNTIME_PHASE_DESTROYED, "destroyed")
         val state = self.states[index]
@@ -2154,6 +2179,17 @@ impl LinuxOciRuntimeProviderV1:
 impl RuntimeProviderV1 for LinuxOciRuntimeProviderV1:
     me fn probe() -> RuntimeProbeV1:
         self._probe()
+
+# The request digest, or the caller's already computed digest of the same
+# request. "" never names a valid digest, so it always means "compute".
+fn _request_digest_v1(request: LinuxOciRequestV1, known_digest: text) -> Result<text, text>:
+    if known_digest != "": return Ok(known_digest)
+    linux_oci_request_digest_v1(request)
+
+fn _request_digest_or_empty_v1(request: LinuxOciRequestV1) -> text:
+    match linux_oci_request_digest_v1(request):
+        case Ok(value): value
+        case Err(_): ""
 
 fn _empty_intent() -> RuntimeIntentV1:
     RuntimeIntentV1(pod_uid: "", attempt: 0, provider_generation: 0,

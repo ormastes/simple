@@ -132,6 +132,26 @@ describe "OCI request payload binding before execution":
             expect(oci_binding_read_v1(path)).to_equal(bytes)
         expect(dir_remove_all(directory)).to_equal(true)
 
+    it "re-reads the journal under a warm binding cache and never trusts cached bytes":
+        val directory = oci_binding_dir_v1()
+        val path = directory + "/runtime-intent-bound-1-1-7"
+        val provider = LinuxOciRuntimeProviderV1.new("linux", OCI_ENGINE_PODMAN,
+            directory, "boot-1", 7, false)
+        expect(provider.persist_intent(oci_binding_request_v1(), "create-bound")).to_equal(true)
+        val canonical = oci_binding_read_v1(path)
+        expect(canonical).to_equal(oci_binding_bytes_v1(oci_binding_intent_v1()))
+        # The cached binding encodes to `canonical`; one extra byte on disk must
+        # still be parsed and refused, not answered from the cache.
+        expect(file_atomic_write_mode(path, canonical + "\n", 0o600)).to_equal(true)
+        expect(provider.persist_intent(oci_binding_request_v1(), "create-bound")).to_equal(false)
+        expect(provider.create(oci_binding_request_v1()).status).to_equal(RUNTIME_STATUS_REJECTED)
+        expect(oci_binding_read_v1(path)).to_equal(canonical + "\n")
+        # A different canonical record for the same key is decoded from disk.
+        expect(file_atomic_write_mode(path, oci_binding_bytes_v1(oci_binding_intent_v1("b".repeat(64), "destroyed")), 0o600)).to_equal(true)
+        expect(provider.intent_for(oci_binding_request_v1()).phase).to_equal("destroyed")
+        expect(provider.create(oci_binding_request_v1()).reason).to_equal("attempt-already-destroyed")
+        expect(dir_remove_all(directory)).to_equal(true)
+
     it "refuses a dangling journal link before exact scripted create can execute":
         val directory = oci_binding_dir_v1()
         val path = directory + "/runtime-intent-bound-1-1-7"
