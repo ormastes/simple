@@ -2381,24 +2381,48 @@ struct ScannedBlock {
     opaque: bool,
 }
 
+/// What a literal global initializer leans on that is declared elsewhere in
+/// its module, checked once the whole module is read (it may come later).
+#[derive(Default)]
+struct InitializerNeeds {
+    /// `T(...)`: `T` must be a plain struct or class of this module.
+    constructors: Vec<String>,
+    /// A bare name as a constructor argument: a function of this module.
+    functions: Vec<String>,
+}
+
 /// Whether a global initializer (or one of its continuation lines) is only
 /// literals: numbers, strings without interpolation, `true` / `false` /
-/// `None` / `nil`, a unary minus, list / tuple / dict brackets, and names
-/// in `literal_globals`. Any other text may run code at load (a call with
-/// or without parentheses, a pipe, a method, a lambda, an operator), so the
-/// scan loads the module eagerly: an allowlist, as call shapes have no end.
-fn initializer_is_literal(text: &str, literal_globals: &HashSet<String>) -> bool {
+/// `None` / `nil`, a unary minus, list / tuple / dict brackets, names in
+/// `literal_globals`, and `T(...)` constructors whose arguments are these,
+/// labels, or bare function names (recorded in `needs`). Any other text may
+/// run code at load (a call with or without parentheses, a pipe, a method, a
+/// lambda, an operator), so the scan loads the module eagerly: an
+/// allowlist, as call shapes have no end.
+fn initializer_is_literal(text: &str, literal_globals: &HashSet<String>, needs: &mut InitializerNeeds) -> bool {
     let bytes = text.as_bytes();
     let mut i = 0;
     // After a value, `(` or `.` would call or project it.
     let mut after_value = false;
+    // Open brackets; `C` is a constructor's argument list.
+    let mut open: Vec<u8> = Vec::new();
     while i < bytes.len() {
         let c = bytes[i];
         match c {
             b' ' | b'\t' => i += 1,
             b'(' | b'.' if after_value => return false,
-            b',' | b':' | b'[' | b']' | b'(' | b')' | b'{' | b'}' => {
-                after_value = matches!(c, b']' | b')' | b'}');
+            b'(' | b'[' | b'{' => {
+                open.push(c);
+                after_value = false;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                open.pop();
+                after_value = true;
+                i += 1;
+            }
+            b',' | b':' => {
+                after_value = false;
                 i += 1;
             }
             b'-' if !after_value => i += 1,
@@ -2431,15 +2455,54 @@ fn initializer_is_literal(text: &str, literal_globals: &HashSet<String>) -> bool
                     i += 1;
                 }
                 let word = &text[start..i];
-                if !matches!(word, "true" | "false" | "True" | "False" | "None" | "nil") && !literal_globals.contains(word) {
+                let next = text[i..].trim_start();
+                let in_constructor = open.last() == Some(&b'C');
+                if next.starts_with('(') && word.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    needs.constructors.push(word.to_string());
+                    i += text[i..].find('(').map_or(0, |at| at + 1);
+                    open.push(b'C');
+                    after_value = false;
+                    continue;
+                }
+                if in_constructor && next.starts_with(':') && !next.starts_with("::") {
+                    // A named argument's label.
+                } else if matches!(word, "true" | "false" | "True" | "False" | "None" | "nil")
+                    || literal_globals.contains(word)
+                {
+                    after_value = true;
+                } else if in_constructor {
+                    needs.functions.push(word.to_string());
+                    after_value = true;
+                } else {
                     return false;
                 }
-                after_value = true;
             }
             _ => return false,
         }
     }
     true
+}
+
+/// The member names that make `T(...)` run code: the interpreter calls a
+/// class's `new` or `__init__` when constructing it
+/// (`interpreter_call/core/class_instantiation.rs`); `init` and
+/// `constructor` are the root attributes' names (`mir/reachability.rs`).
+const CONSTRUCTION_HOOKS: &[&str] = &["new", "__init__", "init", "constructor"];
+
+/// [`initializer_is_literal`] for the initializer text on `line`, keeping
+/// what it needs from the rest of the module.
+fn check_initializer(
+    text: &str,
+    literal_globals: &HashSet<String>,
+    line: usize,
+    needs: &mut Vec<(usize, InitializerNeeds)>,
+) -> bool {
+    let mut line_needs = InitializerNeeds::default();
+    let literal = initializer_is_literal(text, literal_globals, &mut line_needs);
+    if !line_needs.constructors.is_empty() || !line_needs.functions.is_empty() {
+        needs.push((line, line_needs));
+    }
+    literal
 }
 
 /// What [`scan_lazy_tree_file`] reads from one module.
@@ -2479,6 +2542,17 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
     // Globals of this module whose initializer is a literal: naming one keeps
     // an initializer literal.
     let mut literal_globals: HashSet<String> = HashSet::new();
+    // What those initializers need from the rest of the module, by line.
+    let mut initializer_needs: Vec<(usize, InitializerNeeds)> = Vec::new();
+    // This module's functions, and its structs and classes with no
+    // construction hook (`new`, `__init__`, `init`, `constructor`, a
+    // decorator): `T(...)` of one builds a record and runs nothing.
+    let mut functions: HashSet<String> = HashSet::new();
+    let mut plain_types: HashSet<String> = HashSet::new();
+    let mut hooked_types: HashSet<String> = HashSet::new();
+    // The struct or class whose body is being read.
+    let mut type_body: Option<String> = None;
+    let mut decorator_pending = false;
     let mut names: Vec<String> = Vec::new();
     // Set by an item with an effect no name shows; the scan goes on, so that
     // the names are complete if the eager reload then fails.
@@ -2528,6 +2602,20 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
             // A body or continuation line; under a global initializer it is
             // part of the value; in a `trait` / `impl` block, a member line
             // declares a method (anything else in an impl: load eagerly).
+            if let Some(type_name) = type_body.as_ref().filter(|_| raw_line.starts_with([' ', '\t'])) {
+                let mut member = trimmed;
+                while let Some((word, after)) = next_word(member) {
+                    match word {
+                        "pub" | "priv" | "internal" | "static" | "async" | "unsafe" | "mut" | "fn" | "me" => member = after,
+                        _ => break,
+                    }
+                }
+                if trimmed.starts_with('@')
+                    || next_word(member).is_some_and(|(name, _)| CONSTRUCTION_HOOKS.contains(&name))
+                {
+                    hooked_types.insert(type_name.clone());
+                }
+            }
             if let Some(current) = block.as_mut().filter(|_| raw_line.starts_with([' ', '\t'])) {
                 let indent = raw_line.len() - raw_line.trim_start().len();
                 if indent == *member_indent.get_or_insert(indent) && !trimmed.starts_with('"') {
@@ -2550,11 +2638,12 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
                     }
                 }
             }
-            eager |= in_global_init && !initializer_is_literal(trimmed, &literal_globals);
+            eager |= in_global_init && !check_initializer(trimmed, &literal_globals, index + 1, &mut initializer_needs);
             continue;
         }
         in_global_init = false;
         blocks.extend(block.take());
+        type_body = None;
         member_indent = None;
         if trimmed.starts_with('"') {
             // A module docstring.
@@ -2574,7 +2663,10 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
             };
             rest = skip_balanced_parens(after).trim_start();
         }
+        // (A decorator line applies to the next item.)
+        let decorated = rest.len() != trimmed.len() || std::mem::take(&mut decorator_pending);
         if rest.is_empty() {
+            decorator_pending = true;
             continue;
         }
         let mut saw_export = false;
@@ -2604,11 +2696,23 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
                     // A body named like a runtime function takes the calls
                     // codegen emits to it (a root of the JIT prune too).
                     eager |= !saw_extern && runtime_function_names().contains(name);
+                    functions.insert(name.to_string());
                     names.push(name.to_string());
                 }
             }
-            "type" | "alias" | "class" | "struct" | "enum" | "bitfield" | "actor" | "unit" | "macro" | "mixin"
-            | "newtype" => names.extend(next_word(after_kw).map(|(name, _)| name.to_string())),
+            "class" | "struct" => {
+                if let Some((name, _)) = next_word(after_kw) {
+                    if decorated {
+                        hooked_types.insert(name.to_string());
+                    }
+                    plain_types.insert(name.to_string());
+                    type_body = Some(name.to_string());
+                    names.push(name.to_string());
+                }
+            }
+            "type" | "alias" | "enum" | "bitfield" | "actor" | "unit" | "macro" | "mixin" | "newtype" => {
+                names.extend(next_word(after_kw).map(|(name, _)| name.to_string()))
+            }
             "trait" => {
                 let name = next_word(after_kw).map(|(name, _)| name.to_string());
                 names.extend(name.clone());
@@ -2619,7 +2723,7 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
                 let lhs = lhs.split(':').next().unwrap_or(lhs);
                 let declared = lhs.split(|c: char| !is_simple_ident_char(c)).filter(|w| !w.is_empty()).map(str::to_string);
                 let declared: Vec<String> = declared.collect();
-                if initializer_is_literal(rhs, &literal_globals) {
+                if check_initializer(rhs, &literal_globals, index + 1, &mut initializer_needs) {
                     literal_globals.extend(declared.iter().cloned());
                 } else {
                     eager = true;
@@ -2662,7 +2766,7 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
             // JIT lane).
             _ if after_kw.trim_start().strip_prefix('=').is_some_and(|rhs| !rhs.starts_with('=')) => {
                 let rhs = after_kw.trim_start().trim_start_matches('=');
-                if initializer_is_literal(rhs, &literal_globals) {
+                if check_initializer(rhs, &literal_globals, index + 1, &mut initializer_needs) {
                     literal_globals.insert(kw.to_string());
                 } else {
                     eager = true;
@@ -2688,6 +2792,22 @@ fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
         eager_line = Some(source.lines().count());
     }
     blocks.extend(block);
+    // A construction hook may also sit in an `impl` or `extend` of the type.
+    for scanned in &blocks {
+        if let Some(target) = scanned.target.as_ref().filter(|target| plain_types.contains(*target)) {
+            if scanned.opaque || scanned.methods.iter().any(|method| CONSTRUCTION_HOOKS.contains(&method.as_str())) {
+                hooked_types.insert(target.clone());
+            }
+        }
+    }
+    for (line, needs) in &initializer_needs {
+        let met = needs.constructors.iter().all(|name| plain_types.contains(name) && !hooked_types.contains(name))
+            && needs.functions.iter().all(|name| functions.contains(name));
+        if !met {
+            eager = true;
+            eager_line.get_or_insert(*line);
+        }
+    }
     // An impl of a type this module declares is reached through that type's
     // name. A foreign one is reached only through the names of its methods
     // and, for a trait the module declares, the trait's default methods: the
@@ -4785,6 +4905,12 @@ mod tests {
             ("top-level statements (never run on the JIT)", "print \"loaded\"\nsetup()\nG += 1\n", vec!["setup", "G"]),
             ("bare global with a plain value", "G = 5\nH = [\n    1,\n]\n", vec!["G", "H"]),
             (
+                "constructor of a plain struct of this module (declared later), with literals, literal globals and functions",
+                "val A = 2\nvar G = H(side, A)\nvar N = H(op: side, x: -1)\nstruct H:\n    op: fn() -> i64\n    x: i64\nfn side() -> i64:\n    1\n",
+                vec!["A", "G", "N", "H", "side"],
+            ),
+            ("nested constructors", "struct P:\n    x: i64\nstruct W:\n    p: P\nval G = W(p: P(1))\n", vec!["P", "W", "G"]),
+            (
                 "literal initializers in every declaration form",
                 "val A = -1\nexport B = \"s\\\"q\"\npub val C = [1.5, (2, 'x'), {\"k\": None}]\nconst D: i64 = 0x1F\nE = A\nvar F = [\n    true,\n    nil,\n]\n",
                 vec!["A", "B", "C", "D", "E", "F"],
@@ -4818,6 +4944,13 @@ mod tests {
             ("calling initializer continuation", "val REG = [\n    register_all(),\n]\n"),
             ("bare global calling initializer", "G = side()\n"),
             ("bare global calling initializer continuation", "G = [\n    side(),\n]\n"),
+            ("constructor of an imported type", "val G = Imported(1)\n"),
+            ("constructor of a class with a `new` hook", "class H:\n    x: i64\n    fn new(x: i64) -> H:\n        H(x: x)\nval G = H(1)\n"),
+            ("constructor of a struct with an impl `__init__`", "struct H:\n    x: i64\nimpl H:\n    fn __init__(self):\n        pass\nval G = H(1)\n"),
+            ("constructor of a decorated struct", "@my_hook\nstruct H:\n    x: i64\nval G = H(1)\n"),
+            ("constructor with a call argument", "struct H:\n    x: i64\nfn side() -> i64:\n    1\nval G = H(side())\n"),
+            ("nested constructor of an imported type", "struct H:\n    x: i64\nval G = H(Imported(1))\n"),
+            ("constructor with a function from elsewhere", "struct H:\n    x: i64\nval G = H(elsewhere)\n"),
             ("exported global calling initializer", "export G = side()\n"),
             ("exported global calling initializer continuation", "export G = [\n    side(),\n]\n"),
             ("paren-less static call", "G = Holder.make\n"),
