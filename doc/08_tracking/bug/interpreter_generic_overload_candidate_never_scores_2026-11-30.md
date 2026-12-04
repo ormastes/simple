@@ -1058,6 +1058,26 @@ run through the module-static path (final design in the Fix section above).
   newer `origin/release/1.0.0`): `interpreter_enum_static_block_scope`
   21/21, `interpreter_enum_static_flattened_lane` 20/20, lib
   `block_enum_static_cost` 3/3.
-- **Not done:** the seed rebuild (`enumblock7`), the suites on it, the
-  probes and the 3-round perf were stopped by the host under memory pressure
-  during the seed build (another session's large build was running).
+- Seed `C:/dev/keep/seeds/simple-local-20261204-enumblock7.exe` (bootstrap
+  profile, built at `e7d67f26033`, sha256 prefix `17a45997f6a4ac63`). A first
+  run was stopped by the host under memory pressure during the seed build;
+  the rerun (2 cargo jobs, 1 test thread, one seed at a time, aborting if
+  cargo fails) completed.
+  - Suites: block scope 21/21, flattened lane 20/20, lib filter 60/60, 17
+    of the 18 suites green. `interpreter_flattened_module_globals` keeps its
+    4 pre-existing failures. `class_identity_kind_propagation` has 1 new
+    failure, `array_element_struct_param_copy_not_freed` (MIR free count 1,
+    want 0): it checks MIR free placement, this branch changes no MIR code,
+    and it appeared with upstream `dc86104b29a` (MIR: free a fresh `[S]`
+    local/discarded call result), brought in by the rebase.
+  - Round-3 probes (interpreter mode): q1 `f0=1 f1=1 f2=1 apply=1 loop s=22
+    ifblock h1=1 map=[2, 3] filter=[1]`; p1 `nestedfn=11 top=9000`; q5
+    `1231` (call-site, as pinned). All round-2 probes unchanged.
+  - Perf, 3 interleaved runs, CPU ms, lazyjit / enumblock7:
+    - group of 2: 7078 / 7141, 7219 / 6672, 7172 / 7094. Means 7156 / 6969
+      (0.97x).
+    - group of 18: 9016 / 6750, 8984 / 6672, 9062 / 7062. Means 9021 / 6828
+      (0.76x).
+    - p7: 39281 / 39266, 42375 / 40359, 40438 / 40641. Means 40698 / 40089
+      (-1.5%; pair deltas -15, -2016, +203: within noise).
+      `mir_hash=483848787` on all six.
