@@ -324,13 +324,21 @@ separators or `..` and equal comparisons are rejected without publishing.
   values in a tool ("280" -> 35), parse digits by hand in probes.
 - Chrome's tiled CPU raster is already ported: `draw_ir_box_effects.spl`
   (`_E2D_TILE_PITCH` 254, `_e2d_path_clip_open` = SkEdgeClipper). Any AAA
-  path that can straddle a tile seam goes through it; the `path-fill`
-  disclosure triangle now uses `engine2d_path_fill_tiled_coverage`, whose
-  clipped parts keep Skia's CONVEX walk (`sfnt_aaa_fill_convex_clipped_coverage`;
-  the non-convex part walk left the upper edge 3-7 levels off). Its points
-  are 1/1024 px, rounded: on the 1/64 grid the 1x tip (0.86 x 675/64 =
-  580.5/64) lost half a step and one pixel went 9 levels off
-  (disclosure_triangle_tile_seam_4x_chrome159_spec, disclosure_chevron_aa_1x).
+  path that can straddle a tile seam goes through it; every DrawIR
+  `path-fill` uses `engine2d_path_fill_tiled_coverage`. Skia makes every
+  choice from the WHOLE path, not the clipped part: convex walk only for a
+  single convex contour (`sfnt_aaa_path_is_convex`), and then edges wholly
+  right of the clip stay as verticals; a non-convex path culls them and its
+  general walk fills the open winding to the clip's right. The blitter /
+  walk bounds are the whole path's bounds intersected with the tile clip
+  (`sfnt_aaa_fill_clipped_coverage` `box`): the part's own bounds dropped
+  the open-winding spans (RLE row check), and treating a concave or
+  two-contour path as convex was hundreds of px off
+  (path_fill_tiled_nonconvex_skia_spec, 0 delta vs a Skia per-tile probe).
+  The disclosure triangle's points are 1/1024 px, rounded: on the 1/64 grid
+  the 1x tip (0.86 x 675/64 = 580.5/64) lost half a step and one pixel went
+  9 levels off (disclosure_triangle_tile_seam_4x_chrome159_spec,
+  disclosure_chevron_aa_1x).
 
 ## Pixel-compare resolution rule (owner, 2026-11-15)
 

@@ -3903,7 +3903,7 @@ fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, t
 # browser_engine/media_control_chrome.spl.
 # @allow(primitive_api)
 pub fn sfnt_aaa_fill_path_coverage(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64) -> [i64]:
-    _sfnt_aaa_fill_path(verbs, xs, ys, w, h, -1, -1, -1)
+    _sfnt_aaa_fill_path(verbs, xs, ys, w, h, -1, -1, -1, [])
 
 # The same fill of one closed PART of a larger non-convex path (e.g. one
 # corner block of a stroked rrect, closed along integer block edges), with
@@ -3914,21 +3914,51 @@ pub fn sfnt_aaa_fill_path_coverage(verbs: [i64], xs: [f64], ys: [f64], w: i64, h
 # engine2d/draw_ir_box_effects.spl (stroked rounded borders).
 # @allow(primitive_api)
 pub fn sfnt_aaa_fill_path_part_coverage(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, whole_mask: bool, whole_skip_cross: bool) -> [i64]:
-    _sfnt_aaa_fill_path(verbs, xs, ys, w, h, if whole_mask: 1 else: 0, if whole_skip_cross: 1 else: 0, -1)
+    _sfnt_aaa_fill_path(verbs, xs, ys, w, h, if whole_mask: 1 else: 0, if whole_skip_cross: 1 else: 0, -1, [])
 
-# The fill of a CONVEX path whose edges were clipped to one raster tile
-# (SkEdgeClipper pieces, verb 4): Skia keeps the path's convex walk for the
-# clipped edges and the whole path's mask / RLE blitter choice.
+# The fill of a path whose edges were clipped to one raster tile
+# (SkEdgeClipper pieces, verb 4), with every choice Skia makes from the WHOLE
+# path and the tile clip: `whole_mask` (mask vs RLE blitter), `whole_convex`
+# (convex walk; else the general walk, whose right edges past the clip were
+# culled), `whole_skip_cross` (point count > 2 x clipped row count) and `box`
+# = [left, top, right, bottom], the whole path's integer bounds intersected
+# with the tile clip (the RLE row / mask bounds and the walked rows).
 # reason: device-px path coordinates and a coverage grid; consumed by
-# engine2d/draw_ir_box_effects.spl (the tiled `path-fill` triangle).
+# engine2d/draw_ir_box_effects.spl (the tiled `path-fill`).
 # @allow(primitive_api)
-pub fn sfnt_aaa_fill_convex_clipped_coverage(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, whole_mask: bool) -> [i64]:
-    _sfnt_aaa_fill_path(verbs, xs, ys, w, h, if whole_mask: 1 else: 0, -1, 1)
+pub fn sfnt_aaa_fill_clipped_coverage(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, whole_mask: bool, whole_convex: bool, whole_skip_cross: bool, box: [i64]) -> [i64]:
+    _sfnt_aaa_fill_path(verbs, xs, ys, w, h, if whole_mask: 1 else: 0, if whole_skip_cross: 1 else: 0, if whole_convex: 1 else: 0, box)
+
+# Whether Skia takes the convex AAA walk for this WHOLE path (one contour and
+# convex), decided before any tile clip, the same test `_sfnt_aaa_fill_path`
+# derives for an unclipped path.
+# reason: device-px path points; consumed by engine2d/draw_ir_box_effects.spl
+# (the tiled `path-fill`).
+# @allow(primitive_api)
+pub fn sfnt_aaa_path_is_convex(verbs: [i64], xs: [f64], ys: [f64]) -> bool:
+    var moves = 0
+    # cpu-lane-loop-ok: the verbs of one path
+    for verb in verbs:
+        if verb == 0 or verb == 4:
+            moves = moves + 1
+    if moves != 1 or xs.len() != ys.len() or xs.len() == 0:
+        return false
+    var px: [f64] = []
+    var py: [f64] = []
+    var i = 0
+    # cpu-lane-loop-ok: the points of one path
+    while i < xs.len():
+        px.push(_aaa_f32(xs[i]))
+        py.push(_aaa_f32(ys[i]))
+        i = i + 1
+    _aaa_convex(px, py, px.len())
 
 # mask_mode / skip_mode: -1 derive from this path, else 0 / 1 as given.
-# convex_mode: -1 derive (whole single-contour paths only), 1 take the convex
-# walk (a convex path whose edges were clipped to a raster tile).
-fn _sfnt_aaa_fill_path(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, mask_mode: i64, skip_mode: i64, convex_mode: i64) -> [i64]:
+# convex_mode: -1 derive (whole single-contour paths only), 1 / 0 take the
+# convex / general walk as the whole path decided (edges clipped to a tile).
+# box: [] or [left, top, right, bottom] replacing this path's own integer
+# bounds (a tile part: the whole path's bounds intersected with the clip).
+fn _sfnt_aaa_fill_path(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, mask_mode: i64, skip_mode: i64, convex_mode: i64, box: [i64]) -> [i64]:
     var out: [i64] = [0; w * h]
     if w <= 0 or h <= 0 or xs.len() != ys.len():
         return out
@@ -3983,6 +4013,11 @@ fn _sfnt_aaa_fill_path(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, mask_
     val irw = irr - irl
     val use_mask = if mask_mode >= 0: mask_mode == 1 else: irw <= 32 and ((irw + 3) / 4 * 4) * (irb - irt) <= 1024
     val convex = convex_mode == 1 or (mask_mode < 0 and moves == 1 and _aaa_convex(px, py, np))
+    # The blitter / walk bounds: this path's, or the given whole-path box.
+    val bxl = if box.len() == 4: box[0] else: irl
+    val bxt = if box.len() == 4: box[1] else: irt
+    val bxr = if box.len() == 4: box[2] else: irr
+    val bxb = if box.len() == 4: box[3] else: irb
     var filled = false
     if use_mask and moves == 1 and cubics == 0 and mask_mode < 0:
         val r = _aaa_rect(pv, px, py, np)
@@ -3999,8 +4034,8 @@ fn _sfnt_aaa_fill_path(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, mask_
             o[6] = -1
             o[7] = 24 + aw + (aw + 32) * h
         o[3] = if convex: 0 else: 1
-        o[4] = irl
-        o[5] = irr
+        o[4] = bxl
+        o[5] = bxr
         # Edges in SkEdgeBuilder order, implicit close per contour; a cubic
         # may chop into three.
         var e: [i64] = [0; (np * 3 + 4) * 24]
@@ -4072,13 +4107,13 @@ fn _sfnt_aaa_fill_path(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, mask_
                 e[order[i - 1] + 21] = order[i]
                 e[order[i] + 20] = order[i - 1]
                 i = i + 1
-            var left_b = 0
-            var right_b = aw << 16
+            var left_b = if box.len() == 4: _aaa_max(0, bxl << 16) else: 0
+            var right_b = if box.len() == 4: _aaa_min(aw << 16, bxr << 16) else: aw << 16
             if use_mask:
-                left_b = _aaa_max(left_b, irl << 16)
-                right_b = _aaa_min(right_b, irr << 16)
-            val start_y = _aaa_max(irt, 0)
-            val stop_y = _aaa_min(irb, h)
+                left_b = _aaa_max(left_b, bxl << 16)
+                right_b = _aaa_min(right_b, bxr << 16)
+            val start_y = _aaa_max(bxt, 0)
+            val stop_y = _aaa_min(bxb, h)
             if convex and n >= 2:
                 _aaa_walk_convex(e, o, stop_y, left_b, right_b)
             else:
