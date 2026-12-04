@@ -6,12 +6,17 @@
 # 5. rt_path_* externs bound in interpreter_run_abi (Cluster: path_absolute/path_* unbound)
 # 6. eval_struct_lit populates defaulted struct fields (local and imported via type_owner)
 # 7. eval_index_expr and assign_compound_place support negative indexing on Array/Tuple/String
+# 8. HirUnaryOp.Ref / RefMut / Deref with RefStore write-through
 #
 # @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
 # @cover src/compiler/70.backend/backend/interpreter_calls.spl
 # @cover src/compiler/70.backend/backend/interpreter_control.spl
 # @cover src/compiler/70.backend/backend/interpreter_optional.spl
 # @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+# @cover src/compiler/70.backend/backend/interpreter_compare.spl
+# @cover src/compiler/70.backend/backend/objects.spl
+# @cover src/compiler/70.backend/backend/env.spl
 
 use std.spec.{describe, it, expect}
 use compiler.backend.interpreter.{InterpreterBackendImpl}
@@ -371,3 +376,120 @@ describe "Interpreter negative indexing":
 
         val arr_oob_place = HirExpr(kind: HirExprKind.Index(_neg_var("arr", sp), _neg_int(-4, sp)), has_type_: false, type_: _unit_type(sp), span: sp)
         expect(backend.assign_compound_place(arr_oob_place, None, Value.Int(77), ctx, sp).is_err()).to_equal(true)
+
+fn _unary_expr(op: HirUnaryOp, operand: HirExpr, sp: Span) -> HirExpr:
+    HirExpr(kind: HirExprKind.Unary(op, operand), has_type_: false, type_: _unit_type(sp), span: sp)
+
+fn _field_expr(base: HirExpr, name: text, sp: Span) -> HirExpr:
+    HirExpr(kind: HirExprKind.Field(base, name, None), has_type_: false, type_: _unit_type(sp), span: sp)
+
+describe "Interpreter Ref, RefMut, and Deref":
+    it "reads live owner through &x and rejects mutation or &mut reborrow of immutable ref":
+        val sp = Span.default()
+        val backend = InterpreterBackendImpl.new()
+        val mod = HirModule(name: "ref_imm_mod", path: "ref_imm_mod.spl", symbols: SymbolTable.new())
+        val ctx = EvalContext(env: Environment.new(), module: mod, backend: backend, names: {}, fn_by_name: {}, has_fn_index: false, strict_mem: false)
+        ctx.env.define("x", Value.Int(10))
+
+        val r_res = backend.eval_expr(_unary_expr(HirUnaryOp.Ref, _neg_var("x", sp), sp), ctx)
+        expect(r_res.is_ok()).to_equal(true)
+        ctx.env.define("r", r_res.unwrap())
+
+        expect(backend.eval_expr(_unary_expr(HirUnaryOp.Deref, _neg_var("r", sp), sp), ctx)).to_equal(Ok(Value.Int(10)))
+        ctx.env.assign("x", Value.Int(25))
+        expect(backend.eval_expr(_unary_expr(HirUnaryOp.Deref, _neg_var("r", sp), sp), ctx)).to_equal(Ok(Value.Int(25)))
+
+        val mut_write = backend.exec_assign_stmt(_unary_expr(HirUnaryOp.Deref, _neg_var("r", sp), sp), None, _neg_int(99, sp), sp, ctx)
+        expect(mut_write.is_err()).to_equal(true)
+
+        val mut_reborrow = backend.eval_expr(_unary_expr(HirUnaryOp.RefMut, _neg_var("r", sp), sp), ctx)
+        expect(mut_reborrow.is_err()).to_equal(true)
+
+    it "writes through &mut x on *r = 42, *r += 8, and &mut r reborrow":
+        val sp = Span.default()
+        val backend = InterpreterBackendImpl.new()
+        val mod = HirModule(name: "ref_mut_mod", path: "ref_mut_mod.spl", symbols: SymbolTable.new())
+        val ctx = EvalContext(env: Environment.new(), module: mod, backend: backend, names: {}, fn_by_name: {}, has_fn_index: false, strict_mem: false)
+        ctx.env.define("x", Value.Int(5))
+
+        val r = backend.eval_expr(_unary_expr(HirUnaryOp.RefMut, _neg_var("x", sp), sp), ctx).unwrap()
+        ctx.env.define("r", r)
+
+        expect(backend.exec_assign_stmt(_unary_expr(HirUnaryOp.Deref, _neg_var("r", sp), sp), None, _neg_int(42, sp), sp, ctx).is_ok()).to_equal(true)
+        expect(ctx.env.lookup("x")).to_equal(Some(Value.Int(42)))
+
+        expect(backend.exec_assign_stmt(_unary_expr(HirUnaryOp.Deref, _neg_var("r", sp), sp), Some(HirAssignOp.Add), _neg_int(8, sp), sp, ctx).is_ok()).to_equal(true)
+        expect(ctx.env.lookup("x")).to_equal(Some(Value.Int(50)))
+
+        val r2 = backend.eval_expr(_unary_expr(HirUnaryOp.RefMut, _neg_var("r", sp), sp), ctx).unwrap()
+        ctx.env.define("r2", r2)
+        expect(backend.exec_assign_stmt(_unary_expr(HirUnaryOp.Deref, _neg_var("r2", sp), sp), None, _neg_int(77, sp), sp, ctx).is_ok()).to_equal(true)
+        expect(ctx.env.lookup("x")).to_equal(Some(Value.Int(77)))
+
+    it "persists cross-scope &mut struct field and indexed element mutations to caller":
+        val sp = Span.default()
+        val backend = InterpreterBackendImpl.new()
+        val mod = HirModule(name: "ref_struct_mod", path: "ref_struct_mod.spl", symbols: SymbolTable.new())
+        val ctx = EvalContext(env: Environment.new(), module: mod, backend: backend, names: {}, fn_by_name: {}, has_fn_index: false, strict_mem: false)
+        val owner_val = Value.Struct("BuildActionCoordinatorV1", {
+            "cancelled": Value.Bool(false),
+            "runtime": Value.Array([Value.Int(0), Value.Int(1)])
+        })
+        ctx.env.define("owner", owner_val)
+
+        val borrowed = backend.eval_expr(_unary_expr(HirUnaryOp.RefMut, _neg_var("owner", sp), sp), ctx).unwrap()
+        ctx.env.push_scope()
+        ctx.env.define("coordinator", borrowed)
+
+        val bool_true = HirExpr(kind: HirExprKind.BoolLit(true), has_type_: false, type_: _unit_type(sp), span: sp)
+        expect(backend.exec_assign_stmt(_field_expr(_neg_var("coordinator", sp), "cancelled", sp), None, bool_true, sp, ctx).is_ok()).to_equal(true)
+
+        val rt_idx = HirExpr(kind: HirExprKind.Index(_field_expr(_neg_var("coordinator", sp), "runtime", sp), _neg_int(0, sp)), has_type_: false, type_: _unit_type(sp), span: sp)
+        expect(backend.exec_assign_stmt(rt_idx, None, _neg_int(99, sp), sp, ctx).is_ok()).to_equal(true)
+        ctx.env.pop_scope()
+
+        val updated_owner = ctx.env.lookup("owner").unwrap()
+        var cancelled_flag = false
+        var rt0: i64 = -1
+        match updated_owner:
+            case Value.Struct(_, sf):
+                match sf["cancelled"]:
+                    case Value.Bool(b): cancelled_flag = b
+                    case _: ()
+                match sf["runtime"]:
+                    case Value.Array(elems):
+                        match elems[0]:
+                            case Value.Int(n): rt0 = n
+                            case _: ()
+                    case _: ()
+            case _: ()
+        expect(cancelled_flag).to_equal(true)
+        expect(rt0).to_equal(99)
+
+    it "writes back mutating array builtin methods through &mut reference":
+        val sp = Span.default()
+        val backend = InterpreterBackendImpl.new()
+        val mod = HirModule(name: "ref_arr_mod", path: "ref_arr_mod.spl", symbols: SymbolTable.new())
+        val ctx = EvalContext(env: Environment.new(), module: mod, backend: backend, names: {}, fn_by_name: {}, has_fn_index: false, strict_mem: false)
+        ctx.env.define("xs", Value.Array([Value.Int(1), Value.Int(2)]))
+
+        val borrowed = backend.eval_expr(_unary_expr(HirUnaryOp.RefMut, _neg_var("xs", sp), sp), ctx).unwrap()
+        ctx.env.push_scope()
+        ctx.env.define("r", borrowed)
+        val push_arg = HirCallArg(has_name: false, name: "", value: _neg_int(3, sp), span: sp)
+        expect(backend.eval_builtin_method(_neg_var("r", sp), "push", [push_arg], ctx, sp)).to_equal(Ok(Value.Array([Value.Int(1), Value.Int(2), Value.Int(3)])))
+        ctx.env.pop_scope()
+
+        expect(ctx.env.lookup("xs")).to_equal(Some(Value.Array([Value.Int(1), Value.Int(2), Value.Int(3)])))
+
+    it "returns clear errors for Transpose and Deref on non-reference values":
+        val sp = Span.default()
+        val backend = InterpreterBackendImpl.new()
+        val mod = HirModule(name: "ref_err_mod", path: "ref_err_mod.spl", symbols: SymbolTable.new())
+        val ctx = EvalContext(env: Environment.new(), module: mod, backend: backend, names: {}, fn_by_name: {}, has_fn_index: false, strict_mem: false)
+
+        val tr_res = backend.eval_unaryop(HirUnaryOp.Transpose, Value.Int(1), sp)
+        expect(tr_res).to_equal(Err(BackendError.not_implemented("transpose (') not implemented")))
+
+        val deref_non_ref = backend.eval_expr(_unary_expr(HirUnaryOp.Deref, _neg_int(5, sp), sp), ctx)
+        expect(deref_non_ref.is_err()).to_equal(true)

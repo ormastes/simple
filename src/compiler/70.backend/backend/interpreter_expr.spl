@@ -80,7 +80,7 @@ impl InterpreterBackendImpl:
                 case HirExprKind.Field(base, field, _):
                     val fld_base_t: HirExpr = base
                     val fld_name_t: text = field
-                    val base_val = self.eval_expr(fld_base_t, ctx)?
+                    val base_val = self.deref_value(self.eval_expr(fld_base_t, ctx)?, ctx)
                     # Task #112: a CLASS instance is a `Value.Object(handle)`.
                     # Its arm MUST precede the `Value.Struct` arm: `Value.Struct`
                     # is struct-shadowed (`struct Struct`) so its TEST compiles
@@ -246,21 +246,21 @@ impl InterpreterBackendImpl:
                 val bin_op_t: HirBinOp = op
                 val bin_left_t: HirExpr = left
                 val bin_right_t: HirExpr = right
-                val lv = self.eval_expr(bin_left_t, ctx)?
+                val lv = self.deref_value(self.eval_expr(bin_left_t, ctx)?, ctx)
                 match bin_op_t:
                     case HirBinOp.And:
                         if not lv.is_truthy():
                             return Ok(Value.Bool(false))
-                        val rv_and = self.eval_expr(bin_right_t, ctx)?
+                        val rv_and = self.deref_value(self.eval_expr(bin_right_t, ctx)?, ctx)
                         return Ok(Value.Bool(rv_and.is_truthy()))
                     case HirBinOp.Or:
                         if lv.is_truthy():
                             return Ok(Value.Bool(true))
-                        val rv_or = self.eval_expr(bin_right_t, ctx)?
+                        val rv_or = self.deref_value(self.eval_expr(bin_right_t, ctx)?, ctx)
                         return Ok(Value.Bool(rv_or.is_truthy()))
                     case _:
                         pass
-                val rv = self.eval_expr(bin_right_t, ctx)?
+                val rv = self.deref_value(self.eval_expr(bin_right_t, ctx)?, ctx)
                 if interp_trace_enabled():
                     itrace("[EE] Binary lv_nil={lv == nil} rv_nil={rv == nil}")
                 val bo_res = self.eval_binop_expr(bin_op_t, lv, rv, bin_left_t, bin_right_t, expr.span)
@@ -271,8 +271,22 @@ impl InterpreterBackendImpl:
             case HirExprKind.Unary(op, operand):
                 if interp_trace_enabled():
                     itrace("[EE] Unary arm")
-                val v = self.eval_expr(operand, ctx)?
-                self.eval_unaryop(op, v, expr.span)
+                val op_t: HirUnaryOp = op
+                match op_t:
+                    case HirUnaryOp.Ref:
+                        return self.eval_ref_expr(operand, false, ctx, expr.span)
+                    case HirUnaryOp.RefMut:
+                        return self.eval_ref_expr(operand, true, ctx, expr.span)
+                    case HirUnaryOp.Deref:
+                        val rv = self.eval_expr(operand, ctx)?
+                        match rv:
+                            case Value.Ref(_, _):
+                                return Ok(self.deref_value(rv, ctx))
+                            case _:
+                                return Err(BackendError.type_error("cannot dereference non-reference value", Some(expr.span)))
+                    case _:
+                        val v = self.deref_value(self.eval_expr(operand, ctx)?, ctx)
+                        return self.eval_unaryop(op_t, v, expr.span)
 
             case HirExprKind.If(cond, then_, else_):
                 if interp_trace_enabled():
@@ -387,7 +401,7 @@ impl InterpreterBackendImpl:
                         val admitted = resolve_builtin_collection_operation(receiver, method_name, args)
                         if admitted.is_none() or admitted.unwrap() != resolution:
                             return Err(BackendError.type_error("invalid builtin collection identity", Some(expr.span)))
-                        val source = self.eval_expr(receiver, ctx)?
+                        val source = self.deref_value(self.eval_expr(receiver, ctx)?, ctx)
                         val callback = self.eval_expr(args[0].value, ctx)?
                         match source:
                             case Value.Array(elements):
