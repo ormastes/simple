@@ -938,14 +938,28 @@ fi
 write_release_provenance() {
   _wrp_out="$p4_rel_bin.provenance.env"
   _wrp_tmp="$_wrp_out.tmp.$$"
+  _wrp_bin_sha=$(host_sha256_file "$p4_rel_bin" 2>/dev/null || true)
+  if [ -z "$_wrp_bin_sha" ]; then
+    echo "ERROR: [P4b:provenance] cannot hash release binary $p4_rel_bin; refusing to write provenance.env" >&2
+    rm -f "$_wrp_out"
+    return 1
+  fi
+  # Record the inputs that built THIS release binary (P4b runs on every path,
+  # including --release-only where the debug cache key is never computed).
+  _wrp_src=$(compute_source_tree_digest) || { echo "ERROR: [P4b:provenance] cannot compute source digest" >&2; return 1; }
+  if [ -f "$producer_bin" ]; then
+    _wrp_prod=$(host_sha256_file "$producer_bin" 2>/dev/null || printf "unreadable:$producer_bin")
+  else
+    _wrp_prod="missing:$producer_bin"
+  fi
   {
     printf 'schema=simple-phase4-provenance-v1\n'
     printf 'binary=%s\n' "$p4_rel_bin"
-    printf 'binary_sha256=%s\n' "$(host_sha256_file "$p4_rel_bin")"
+    printf 'binary_sha256=%s\n' "$_wrp_bin_sha"
     printf 'source_head=%s\n' "$(git -C "$source_root" rev-parse HEAD 2>/dev/null || printf unknown)"
-    printf 'source_digest=%s\n' "$debug_source_digest"
+    printf 'source_digest=%s\n' "$_wrp_src"
     printf 'producer=%s\n' "$producer_bin"
-    printf 'producer_sha256=%s\n' "$debug_compiler_sha256"
+    printf 'producer_sha256=%s\n' "$_wrp_prod"
     printf 'driver_sha256=%s\n' "$(host_sha256_file "$script_dir/build-phase3-phase4.shs" 2>/dev/null || printf missing)"
     printf 'backend=%s\ntarget=%s\nbuild_mode=%s\nneeded_backends=%s\n' "$backend" "${target_arg:-$p4_target}" "$build_mode" "$resolved_needed_backends"
   } > "$_wrp_tmp" && mv -f "$_wrp_tmp" "$_wrp_out" || { rm -f "$_wrp_tmp"; return 1; }

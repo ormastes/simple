@@ -342,7 +342,7 @@ run_live_p4
 [ "$code" -eq 0 ] || fail "Step C2: live phase4 after producer change exit $code"
 grep -q 'Skipping debug build' "$log" && fail "Step C2: changed producer must not cache-hit"
 key_c2=$(sed -n 's/^cache_key=//p' "$live_out/p4-from-p3b/debug-build.cache-key")
-[ -n "$key_c2" ] && [ "$key_c" != "$key_c2" ] || fail "changed producer must change cache key"
+[ -n "$key_c2" ] && [ "$key_c" != "$key_c2" ] || fail "Step C2: changed producer must change cache key"
 
 # Step D: Change --needed-backends=all -> cache MISS -> rebuilds debug & builds real backend_c dynlib (never llvm_lib)
 : >"$trace_file"
@@ -424,6 +424,32 @@ run_live_p4 --release-only
 grep -q '^BUILD|.*/bin/simple-debug' "$trace_file" && fail "Step H: --release-only must not build simple-debug"
 grep -Eq '^BUILD\|.*/bin/simple(\.exe)?\|' "$trace_file" || fail "Step H: --release-only did not build release simple"
 grep -q '^LINT|lint .*/src/app/cli/lint_entry\.spl$' "$trace_file" || fail "Step H: --release-only did not run lint"
+
+# Step H1: --release-only provenance records the inputs that built the release
+# binary (fresh source digest + the actual producer), not the debug-cache ones.
+h_prov="$live_out/p4-from-p3b/bin/simple${exe_suf}.provenance.env"
+[ -f "$h_prov" ] || h_prov="$live_out/p4-from-p3b/bin/simple.provenance.env"
+[ -f "$h_prov" ] || fail "Step H1: --release-only missing provenance.env"
+grep -Eq '^source_digest=[0-9a-f]{64}$' "$h_prov" || fail "Step H1: --release-only provenance source_digest not a sha256"
+h_prod_sha=$(sha256sum "$live_fx/mock-p3b${exe_suf}" | cut -d' ' -f1)
+grep -q "^producer_sha256=$h_prod_sha\$" "$h_prov" || fail "Step H1: --release-only provenance producer_sha256 is not the release producer's sha"
+
+# Step H2: an empty binary_sha256 fails closed instead of writing provenance.env
+h_fake="$fixture/fake-sha-bin"; mkdir -p "$h_fake"
+h_real_sha=$(command -v sha256sum)
+cat >"$h_fake/sha256sum" <<EOF_SHA
+#!/bin/sh
+case "\$1" in */bin/simple|*/bin/simple.exe) exit 1 ;; esac
+exec "$h_real_sha" "\$@"
+EOF_SHA
+chmod +x "$h_fake/sha256sum"
+rm -rf "$live_out"
+PATH="$h_fake:$PATH" run_live_p4 --release-only
+[ "$code" -ne 0 ] || fail "Step H2: empty binary_sha256 must fail phase4"
+for h_p in "$live_out"/p4-from-p3b/bin/*.provenance.env; do
+  [ -f "$h_p" ] && grep -q '^binary_sha256=$' "$h_p" && fail "Step H2: wrote provenance with empty binary_sha256"
+done
+rm -rf "$live_out"
 
 # Step I: In-CLI lint failure fails closed
 SIMPLE_MOCK_LINT_FAIL=1 run_live_p4 --release-only
