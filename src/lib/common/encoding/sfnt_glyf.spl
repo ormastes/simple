@@ -1714,6 +1714,11 @@ pub fn sfnt_render_glyph_lcd_milli(blob: [u8], selector_kind: i64, selector_valu
 class SfntLcdOutline:
     slo_commands: [SfntGlyfCommand]
     slo_scale: f64
+    # FreeType's x_scale (FT_DivFix(size26_6, upem), 16.16) / 2^22, exact in
+    # f64: the gray AAA points are FT_MulFix(u, x_scale) in 26.6
+    # (`_aaa_device_points` per_px 1). slo_scale is the milli-px size, which
+    # drops up to half a milli of the 26.6 size (53.328 for 3413/64).
+    slo_ft_scale: f64
     slo_left: f64
     slo_right: f64
     slo_height: i64
@@ -1796,6 +1801,10 @@ fn _glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: 
         Some(value): value
         None: return None
     val scale = if gray_frac: x_milli as f64 / (1000 * units_per_em) as f64 else: size_px as f64 / units_per_em as f64
+    # FT_Set_Char_Size at the 26.6 size (`x_milli` is it rounded to milli-px,
+    # so this recovers it), then x_scale = FT_DivFix(size26_6, upem).
+    val ft_size64 = if gray_frac: (x_milli * 64 + 500) / 1000 else: size_px * 64
+    val ft_scale = ((ft_size64 * 65536 + units_per_em / 2) / units_per_em) as f64 / 4194304.0
     var height = _ceil_glyf_dimension((bounds.bottom - bounds.top) * scale)
     var raster_top = -bounds.bottom * scale
     var bearing_y = _round_glyf_metric(bounds.top * scale)
@@ -1834,7 +1843,7 @@ fn _glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: 
         raster_top = 0.0 - (bottom_px + height) as f64
         bearing_y = bottom_px
     Some(SfntLcdOutline(
-        slo_commands: draw_commands, slo_scale: scale,
+        slo_commands: draw_commands, slo_scale: scale, slo_ft_scale: ft_scale,
         slo_left: bounds.left, slo_right: bounds.right,
         slo_height: height, slo_raster_top: raster_top, slo_bearing_y: bearing_y,
         slo_advance: _round_glyf_metric(horizontal[0] as f64 * scale * x_ratio), slo_area: area,
@@ -4524,7 +4533,8 @@ pub fn sfnt_gray_outline_raster(outline: SfntLcdOutline, phase_q: i64) -> Option
     val frame = sfnt_gray_outline_frame(outline, phase_q)
     if frame.len() != 4:
         return None
-    val scale = outline.slo_scale
+    # Points through FreeType's 16.16 scale (gray_glyph_ft_scale_26_6_size_k4_chrome159_spec).
+    val scale = outline.slo_ft_scale
     val phase = phase_q as f64 / 4.0
     val width = frame[0]
     val height = frame[1]
