@@ -328,6 +328,24 @@ fn rsf_has_try_catch_v1(body: HirBlock) -> bool:
             work = work.push(child)
     false
 
+fn rsf_body_has_lambda_v1(body: HirBlock) -> bool:
+    """A closure anywhere in the frame (seed: a lambda keeps every bind-related free off)."""
+    var work: [HirNode] = hir_children_of_block(body)
+    var index = 0
+    while index < work.len():
+        val node: HirNode = work[index]
+        index = index + 1
+        match node:
+            case HirNode.Expr(expr):
+                match expr.kind:
+                    case HirExprKind.Lambda(_, _, _):
+                        return true
+                    case _: ()
+            case _: ()
+        for child in hir_children_of(node):
+            work = work.push(child)
+    false
+
 fn rsf_collect_expr_leaves_v1(expr: HirExpr, leaves: [HirExpr]) -> [HirExpr]?:
     """Split a return value expression into its leaf expressions (`If`/`IfChain`/`Block`)."""
     if rsf_is_if_expr_v1(expr.kind):
@@ -1090,7 +1108,38 @@ impl MirLowering:
                 case _: ()
             for child in hir_children_of(node):
                 work = work.push(child)
+        # A binding `val x = m` of the bare parameter to a local of its own type copies the block (site G):
+        # the incoming block is still never kept (seed #14228 B, bound-then-dead).
+        exempt = exempt + self.rsf_bind_lets_v1(fn_def.body, sid, layout).len()
         rsf_escape_scan_v1(fn_def.body, sid, -1) == exempt
+
+    fn rsf_bind_lets_v1(body: HirBlock, sid: i64, layout: text) -> [i64]:
+        """Let symbols `x` of `val x = m` / `var x = m` whose initializer is exactly the bare parameter `sid`
+        and whose declared type, when present, is the parameter's own value-struct type (seed
+        `ParamCopyExitPlan::binds`). The binding deep-copies, so `x` is a private block."""
+        var out: [i64] = []
+        if layout == "":
+            return out
+        var work: [HirNode] = hir_children_of_block(body)
+        var index = 0
+        while index < work.len():
+            val node: HirNode = work[index]
+            index = index + 1
+            match node:
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Let(symbol, _, init):
+                            if symbol.id != sid and rsf_bare_symbol_v1(init) == sid:
+                                var type_ok = true
+                                if rsf_let_type_present_v1(stmt.kind):
+                                    type_ok = self.rsf_let_type_matches_v1(rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1()), layout)
+                                if type_ok:
+                                    out.push(symbol.id)
+                        case _: ()
+                case _: ()
+            for child in hir_children_of(node):
+                work = work.push(child)
+        out
 
     me compute_entry_copy_params_v1(module: HirModule):
         """By-value struct parameters whose incoming block the callee never keeps (twin of seed
@@ -1271,9 +1320,18 @@ impl MirLowering:
         and before later returns (seed `literal_locals`): one `Let`, every mention after it in its own list, no
         escape, and every bare mention a lend (`literal_lend_params`; confirmed at lowering). The inline inner
         literal blocks go with it only when every other mention is a scalar field chain."""
-        val layout = self.rsf_fresh_ctor_layout_key_v1(init_expr)
+        var layout = self.rsf_fresh_ctor_layout_key_v1(init_expr)
+        var bind_param = -1
         if layout == "":
-            return
+            # `val x = m` of a by-value, non-`mut` parameter of the local's own value-struct type
+            # (seed #14228 `bind_param`): the binding deep-copies, so `x` is a private block. Lowering
+            # confirms the Let really copied (`maybe_register_literal_struct_let_v1`).
+            bind_param = self.rsf_bind_param_sid_v1(fn_, init_expr)
+            if bind_param < 0:
+                return
+            layout = self.rsf_param_layout_v1(fn_, bind_param)
+            if layout == "" or rsf_body_has_lambda_v1(fn_.body):
+                return
         if rsf_let_type_present_v1(stmt.kind):
             val declared: HirType = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
             if not self.rsf_let_type_matches_v1(declared, layout):
@@ -1294,11 +1352,60 @@ impl MirLowering:
         if lends > 0:
             self.literal_struct_lend_count[sid] = lends
         if self.rsf_field_chains_all_scalar_v1(fn_.body, sid, layout):
-            val inner = self.rsf_leaf_inner_indices_v1(init_expr, layout)
-            if inner.len() > 0:
-                self.returned_struct_inner_syms[sid] = inner
+            if bind_param >= 0:
+                # The copy deep-copies every value-struct level of the parameter (seed `entry_copy_deep_value_fields`).
+                val bind_inner = self.rsf_entry_copy_inner_tree_v1(layout)
+                if bind_inner.len() > 0:
+                    self.returned_struct_inner_syms[sid] = bind_inner
+            else:
+                val inner = self.rsf_leaf_inner_indices_v1(init_expr, layout)
+                if inner.len() > 0:
+                    self.returned_struct_inner_syms[sid] = inner
+        if bind_param >= 0:
+            self.literal_bind_params[sid] = bind_param
 
-    me maybe_register_literal_struct_let_v1(sym_id: i64, init_local: LocalId, bound_local: LocalId, literal_dest: i64):
+    fn rsf_bind_param_sid_v1(fn_: HirFunction, init_expr: HirExpr) -> i64:
+        """Symbol of the by-value, non-`mut` parameter `init_expr` bare-names, else -1 (seed `bind_param`)."""
+        val psid = rsf_bare_symbol_v1(init_expr)
+        if psid < 0:
+            return -1
+        for p in fn_.params:
+            if p.symbol.id == psid:
+                if p.is_mutable or p.name == "self" or p.name == "me":
+                    return -1
+                return psid
+        -1
+
+    fn rsf_param_layout_v1(fn_: HirFunction, psid: i64) -> text:
+        for p in fn_.params:
+            if p.symbol.id == psid:
+                return self.rsf_value_struct_layout_key_v1(p.type_)
+        ""
+
+    me confirm_param_bind_let_v1(sym_id: i64, init_local: LocalId, bound_local: LocalId) -> bool:
+        """The Let of `sym_id` just lowered. True when it bound a fresh private copy of the bare parameter
+        (`maybe_copy_struct_value` materialised exactly the bound local from the parameter's own local, seed
+        `vreg != pre_copy_vreg` + `AggregateCopy` of the loaded parameter). Counts a planned entry-copy bind
+        (`param_copy_bind_lets`) as confirmed, or marks its parameter bad: the entry copy is then kept."""
+        val copied = bound_local.id >= 0 and bound_local.id != init_local.id and self.last_struct_value_copy_local == bound_local.id
+        self.last_struct_value_copy_local = -1
+        var from_param = -1
+        if self.literal_bind_params.has(sym_id):
+            from_param = self.literal_bind_params[sym_id]
+        elif self.param_copy_bind_lets.has(sym_id):
+            from_param = self.param_copy_bind_lets[sym_id]
+        if from_param < 0:
+            return false
+        val ok = copied and init_local.id == self.find_local(from_param).id
+        if self.param_copy_bind_lets.has(sym_id):
+            val psid = self.param_copy_bind_lets[sym_id]
+            if ok:
+                self.param_copy_lend_confirmed[psid] = (self.param_copy_lend_confirmed.get(psid) ?? 0) + 1
+            else:
+                self.param_copy_lend_bad[psid] = true
+        ok
+
+    me maybe_register_literal_struct_let_v1(sym_id: i64, init_local: LocalId, bound_local: LocalId, literal_dest: i64, bind_copied: bool = false):
         """Register an admitted literal local with the release frame when its binding holds the aggregate the
         literal just emitted (`lower_struct_construct_core`'s dest), never an `@inject` constructor call or
         any other lowering. Its lends become planned `param_copy_lend_*` entries, confirmed per call."""
@@ -1307,7 +1414,11 @@ impl MirLowering:
         # One mechanism per slot: the todo-611 object release owns a slot it already admitted.
         if self.literal_object_release_syms.has(sym_id) or self.factory_object_release_syms.has(sym_id):
             return
-        if bound_local.id < 0 or bound_local.id != init_local.id or init_local.id != literal_dest:
+        if self.literal_bind_params.has(sym_id):
+            # `val x = m` of a parameter: released only when this Let really deep-copied the parameter.
+            if not bind_copied:
+                return
+        elif bound_local.id < 0 or bound_local.id != init_local.id or init_local.id != literal_dest:
             return
         if self.returned_struct_release_frames.len() == 0:
             return
@@ -1425,12 +1536,19 @@ impl MirLowering:
         var lends: i64 = 0
         if layout != "" and self.arg_temp_enabled:
             lends = self.rsf_param_copy_lend_count_v1(fn_.body, sid, layout)
-        if bare != lends:
-            return (false, [])
-        if lends > 0:
-            self.param_copy_lend_planned[sid] = lends
-            self.param_copy_lend_layout[sid] = layout
         val plain_frame = not fn_.has_suspension and not fn_.is_async and not self.rsf_has_transient_scope_control_v1(fn_.body)
+        # `val x = m` (seed #14205 `binds`): the binding deep-copies, so the bare mention hands nothing
+        # out. Only in a plain frame without a closure; lowering confirms each binding emitted a copy.
+        var binds: [i64] = []
+        if plain_frame and layout != "" and not rsf_body_has_lambda_v1(fn_.body):
+            binds = self.rsf_bind_lets_v1(fn_.body, sid, layout)
+        if bare != lends + binds.len():
+            return (false, [])
+        if lends + binds.len() > 0:
+            self.param_copy_lend_planned[sid] = lends + binds.len()
+            self.param_copy_lend_layout[sid] = layout
+        for bind_sym in binds:
+            self.param_copy_bind_lets[bind_sym] = sid
         var inner: [i64] = []
         if plain_frame and layout != "" and self.rsf_field_chains_all_scalar_v1(fn_.body, sid, layout):
             inner = self.rsf_entry_copy_inner_tree_v1(layout)
@@ -2045,6 +2163,8 @@ impl MirLowering:
         self.returned_struct_release_frames = []
         self.literal_struct_release_syms = {}
         self.literal_struct_lend_count = {}
+        self.literal_bind_params = {}
+        self.last_struct_value_copy_local = -1
         self.literal_object_release_syms = {}
         self.last_literal_object_local = -1
         self.arg_temp_enabled = self.free_returned_structs and self.entry_copy_params.len() > 0 and not fn_.has_suspension and not fn_.is_async and not self.rsf_has_transient_scope_control_v1(fn_.body)
@@ -2408,8 +2528,9 @@ impl MirLowering:
     me maybe_register_struct_return_let_v1(sym_id: i64, init_expr: HirExpr, init_local: LocalId, bound_local: LocalId):
         # maybe_register_literal_object_let_v1 consumes the literal dest, so read it first.
         val literal_dest = self.last_literal_object_local
+        val bind_copied = self.confirm_param_bind_let_v1(sym_id, init_local, bound_local)
         self.maybe_register_literal_object_let_v1(sym_id, init_local, bound_local)
-        self.maybe_register_literal_struct_let_v1(sym_id, init_local, bound_local, literal_dest)
+        self.maybe_register_literal_struct_let_v1(sym_id, init_local, bound_local, literal_dest, bind_copied)
         if not self.free_returned_structs or not self.returned_struct_release_syms.has(sym_id):
             return
         # A wrapped call result is copied into its binding (the Result/Option handle word is the
