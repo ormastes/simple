@@ -2259,14 +2259,24 @@ fn scan_deferred_lazy_trees(roots: &[PathBuf], closure: &HashSet<PathBuf>) -> Op
     Some(names)
 }
 
+/// An `impl` / `extend` block read by [`scan_lazy_tree_file`].
+struct ScannedImpl {
+    target: String,
+    trait_name: Option<String>,
+    methods: Vec<String>,
+}
+
 /// One module of a deferred `use lazy` tree, read as text: its column-0
-/// declared names and the files its `use` / `export` / `common use` lines
-/// resolve to (package siblings included, as the eager load takes them).
-/// `None` (load eagerly) when the module has an item with an effect no name
-/// shows -- an `impl` / trait impl / `extend` of a type it does not declare,
-/// a `literal fn`, a top-level statement, a global initializer that calls
-/// something -- or when the scan cannot tell: an unreadable file, `use` lines
-/// that do not parse, or a column-0 line it does not recognise.
+/// declared names, the method names of each `impl` / trait impl / `extend`
+/// of a type it does not declare, and the files its `use` / `export` /
+/// `common use` lines resolve to (package siblings included, as the eager
+/// load takes them). `None` (load eagerly) when the module has an item with
+/// an effect no name shows -- a foreign impl with a method the runtime calls
+/// by convention (`__*`, `iter`, `eq`, `to_string`, ...) or of a trait it
+/// does not declare, a `literal fn`, a top-level statement, a global
+/// initializer that calls something -- or when the scan cannot tell: an
+/// unreadable file, `use` lines that do not parse, an impl member that is not
+/// a method, or a column-0 line it does not recognise.
 fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
     let raw = fs::read_to_string(path).ok()?.replace('\r', "");
     let source = if raw.contains("@when") {
@@ -2284,7 +2294,10 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
         })
     };
     let mut names: Vec<String> = Vec::new();
-    let mut impl_targets: Vec<String> = Vec::new();
+    let mut impls: Vec<ScannedImpl> = Vec::new();
+    // The `impl` / `extend` block being read, and its member indentation.
+    let mut in_impl = false;
+    let mut member_indent: Option<usize> = None;
     // The module's import lines, one statement per line, parsed at the end.
     let mut use_src = String::new();
     let mut use_depth = 0i32;
@@ -2316,13 +2329,34 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
         }
         if raw_line.starts_with([' ', '\t']) || trimmed.starts_with([')', ']', '}']) {
             // A body or continuation line; under a global initializer it is
-            // part of the value.
+            // part of the value; in an `impl` block, a member line declares a
+            // method (anything else there: load eagerly).
+            if in_impl && raw_line.starts_with([' ', '\t']) {
+                let indent = raw_line.len() - raw_line.trim_start().len();
+                if indent == *member_indent.get_or_insert(indent) && !trimmed.starts_with('"') {
+                    let mut rest = trimmed;
+                    while let Some((word, after)) = next_word(rest) {
+                        match word {
+                            "pub" => rest = skip_balanced_parens(after),
+                            "priv" | "internal" | "async" | "static" | "unsafe" | "mut" => rest = after,
+                            _ => break,
+                        }
+                    }
+                    let (kw, after_kw) = next_word(rest)?;
+                    if !matches!(kw, "fn" | "me") {
+                        return None;
+                    }
+                    impls.last_mut()?.methods.push(next_word(after_kw)?.0.to_string());
+                }
+            }
             if in_global_init && calls_something(trimmed) {
                 return None;
             }
             continue;
         }
         in_global_init = false;
+        in_impl = false;
+        member_indent = None;
         if trimmed.starts_with(['@', '"']) {
             // A decorator (its item is classified on its own line) or a
             // module docstring.
@@ -2364,8 +2398,12 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
                 let header = header.trim_start().strip_prefix('<').map_or(header, |generic| {
                     generic.split_once('>').map_or("", |(_, after)| after)
                 });
-                let target = header.rsplit_once(" for ").map_or(header, |(_, target)| target);
-                impl_targets.push(next_word(target)?.0.to_string());
+                let (trait_name, target) = match header.rsplit_once(" for ") {
+                    Some((trait_part, target)) => (Some(next_word(trait_part)?.0.to_string()), target),
+                    None => (None, header),
+                };
+                impls.push(ScannedImpl { target: next_word(target)?.0.to_string(), trait_name, methods: Vec::new() });
+                in_impl = true;
             }
             // `export a, b` / `export a from m` is a (re-)export, no declaration.
             "use" | "common" => in_use = push_use_line(trimmed, &mut use_src, &mut use_depth),
@@ -2374,9 +2412,23 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
             _ => return None,
         }
     }
-    if impl_targets.iter().any(|target| !names.contains(target)) {
-        return None;
+    // An impl of a type this module declares is reached through that type's
+    // name. A foreign one is reached only through its methods' names -- the
+    // same rule the JIT prune keeps methods by -- unless the runtime can call
+    // one without its name (an operator, `for`, interpolation, ...) or the
+    // trait is declared elsewhere (it may be such a protocol).
+    let mut method_names = Vec::new();
+    for scanned in impls.iter().filter(|scanned| !names.contains(&scanned.target)) {
+        if scanned.trait_name.as_ref().is_some_and(|name| !names.contains(name))
+            || scanned.methods.iter().any(|method| {
+                method.starts_with("__") || crate::mir::ast_reachability::IMPLICIT_METHODS.contains(&method.as_str())
+            })
+        {
+            return None;
+        }
+        method_names.extend(scanned.methods.iter().cloned());
     }
+    names.extend(method_names);
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut use_stmts = Vec::new();
     for item in simple_parser::Parser::new(&use_src).parse().ok()?.items {
@@ -4357,10 +4409,22 @@ mod tests {
         let (names, imports) = scan("decls.spl", decls).expect("declarations only");
         assert_eq!(names, ["f", "Pt", "LIMIT", "TABLE"]);
         assert!(imports.is_empty());
+        // A foreign impl is reached only through its methods' names, which
+        // join the guard set.
+        for (label, src, want) in [
+            ("foreign impl", "impl Pt:\n    \"\"\"doc\"\"\"\n    fn dbl(self) -> i64:\n        self.x * 2\n\n    me bump():\n        pass\n", vec!["dbl", "bump"]),
+            ("foreign trait impl", "trait Show:\n    fn show(self) -> text\nimpl Show for Pt:\n    fn show(self) -> text:\n        \"p\"\n", vec!["Show", "show"]),
+            ("foreign extend", "extend Pt:\n    pub static fn twice(v: i64) -> i64:\n        v * 2\n", vec!["twice"]),
+        ] {
+            let (names, _) = scan(&format!("{}.spl", label.replace(' ', "_")), src).expect(label);
+            assert_eq!(names, want, "{label}");
+        }
         for (label, src) in [
-            ("foreign impl", "impl Pt:\n    fn dbl(self) -> i64:\n        self.x * 2\n"),
-            ("foreign trait impl", "trait Show:\n    fn show(self) -> text\nimpl Show for Pt:\n    fn show(self) -> text:\n        \"p\"\n"),
-            ("foreign extend", "extend Pt:\n    fn dbl(self) -> i64:\n        self.x * 2\n"),
+            ("foreign impl of an undeclared trait", "impl Show for Pt:\n    fn show(self) -> text:\n        \"p\"\n"),
+            ("foreign impl of a runtime-called method", "impl Pt:\n    fn to_string(self) -> text:\n        \"p\"\n"),
+            ("foreign impl of a dunder method", "impl Pt:\n    fn __add__(self, o: Pt) -> Pt:\n        self\n"),
+            ("foreign impl with a decorated method", "impl Pt:\n    @inline\n    fn dbl(self) -> i64:\n        2\n"),
+            ("foreign impl with a non-method member", "impl Pt:\n    val SCALE = 2\n"),
             ("top-level statement", "print \"loaded\"\n"),
             ("calling initializer", "val REG = register_all()\n"),
             ("calling initializer continuation", "val REG = [\n    register_all(),\n]\n"),

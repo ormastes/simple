@@ -245,15 +245,23 @@ Test: `cfg_use_discovery_tests::nameless_use_lazy_adds_no_closure_edge_but_named
      (`scan_deferred_lazy_trees`; comma imports and the package siblings a
      lazy `__init__.spl` pulls in are followed as the eager load does; a
      deprecated `std.ffi` path is not resolved, since resolving it prints and
-     may exit). Its column-0 declared names join the log. An `impl`, trait
-     impl or `extend` of a type its module does not declare, a `literal fn`,
-     a top-level statement, a global initializer that calls a function, a
-     column-0 line the scan does not recognise, an unreadable file, `use`
-     lines that do not parse, or a `std.ffi` path has an effect no name shows
-     or cannot be followed; each is pinned by
-     `module_loader::tests::lazy_tree_scan_flags_unnamed_effects` (Fable review of
-     #13923: an impl-only module returned `Function 'Pt.dbl' not found`), so
-     the closure is reloaded eagerly.
+     may exit). Its column-0 declared names join the log, and so do the
+     method names of every `impl`, trait impl or `extend` of a type its module
+     does not declare: such a method is reached only by its bare name, the
+     rule the JIT prune keeps methods by (Fable review of #13923: an
+     impl-only module returned `Function 'Pt.dbl' not found`; forcing the
+     eager load on every foreign impl instead was measured and rejected: the
+     unused probe's tree has `impl AbstractChar for char` in
+     `src/lib/common/encoding/external_text.spl`, and it went back to
+     234-240 MB / 2.7-4.2 s CPU). A foreign impl of a trait its module does
+     not declare or with a method the runtime calls by convention (`__*`,
+     `IMPLICIT_METHODS`), a decorated method or non-method member, a
+     `literal fn`, a top-level statement, a global initializer that calls a
+     function, a column-0 line the scan does not recognise, an unreadable
+     file, `use` lines that do not parse, or a `std.ffi` path has an effect
+     no name shows or cannot be followed, so the closure is reloaded eagerly.
+     Each case is pinned by
+     `module_loader::tests::lazy_tree_scan_flags_unnamed_effects`.
   3. Guard, in the AST prune that already runs
      (`mir::retain_reachable_ast_functions_naming`, one scan): if a kept item
      other than a `use` statement names a logged name (another module calls

@@ -99,7 +99,7 @@ fn keys_of(name: &str) -> Vec<String> {
 /// `for`/`+`/interpolation, drop, indexing, ...) without the name appearing in
 /// the AST. Always kept, as are `__*` names and anything in a trait, mixin,
 /// actor or trait impl.
-const IMPLICIT_METHODS: &[&str] = &[
+pub(crate) const IMPLICIT_METHODS: &[&str] = &[
     "to_string", "str", "fmt", "debug", "format", "repr", "iter", "into_iter", "next", "has_next", "drop", "close",
     "finalize", "dispose", "eq", "hash", "cmp", "compare", "len", "get", "set", "index", "contains", "call", "clone",
     "default", "new", "init", "unwrap", "equals", "from", "from_raw", "add_scalar", "sub_scalar", "mul_scalar",

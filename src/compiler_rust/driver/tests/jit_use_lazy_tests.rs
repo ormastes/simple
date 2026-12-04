@@ -217,3 +217,25 @@ fn jit_lazy_foreign_impl_behind_comma_import_or_package_sibling_is_loaded() {
     assert_eq!(run_jit(&pkg_eager), Ok(8), "the eager closure takes the package sibling");
     assert_eq!(run_jit(&pkg_lazy), Ok(8), "a foreign impl in a lazy package's sibling is loaded");
 }
+
+/// A foreign impl is reached only through its methods' names, the rule the
+/// JIT prune itself keeps methods by. When nothing names them, the lazy
+/// module stays deferred: it eagerly imports a module that does not parse,
+/// so any load of it fails the run.
+#[test]
+fn jit_lazy_foreign_impl_nobody_calls_stays_deferred() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "pt.spl", PT);
+    write(dir.path(), "lazy_broken.spl", BROKEN);
+    write(
+        dir.path(),
+        "qx_ext.spl",
+        &format!("use pt.{{Pt}}\nuse lazy_broken.{{broken}}\n\n{PT_DBL_IMPL}\npub fn qx_marker() -> i64:\n    0\n"),
+    );
+    let entry = write(
+        dir.path(),
+        "entry.spl",
+        "use pt.{pt_make}\nuse lazy qx_ext.{qx_marker}\n\nfn main() -> i64:\n    pt_make(4).x\n",
+    );
+    assert_eq!(run_jit(&entry), Ok(4), "an uncalled foreign impl does not force the load");
+}

@@ -288,16 +288,19 @@ use lazy app.tools.heavy.*          # glob
   the module name; a glob, including the single-segment `use lazy m`, always
   counts. Otherwise it is not flattened, lowered or compiled, and the whole
   closure is loaded eagerly instead when any of these holds:
-  - code that `main` can reach names one of those names, or a top-level name
+  - code that `main` can reach names one of those names, a top-level name
     declared anywhere in the part of the lazy target's import tree the closure
-    does not already hold;
+    does not already hold, or a method of an `impl`, trait impl or `extend`
+    there of a type its module does not declare (the JIT keeps methods by the
+    same bare-name rule);
   - that part of the tree (read as text, never parsed; comma imports and
     the package siblings a lazy `__init__.spl` pulls in are followed as the
-    eager load does) has an `impl`, trait impl or `extend` of a type its
-    module does not declare, a `literal fn`, a top-level
-    statement, a global initializer that calls a function, a column-0 line the
-    scan does not recognise, an unreadable file, or `use` lines that do not
-    parse;
+    eager load does) has such a foreign impl of a trait its module does not
+    declare, or with a method the runtime calls by convention (`__*`, `iter`,
+    `eq`, `to_string`, ...), a decorated method or a non-method member; a
+    `literal fn`; a top-level statement; a global initializer that calls a
+    function; a column-0 line the scan does not recognise; a deprecated
+    `std.ffi` import; an unreadable file; or `use` lines that do not parse;
   - there is no `main`, or `SIMPLE_JIT_AST_PRUNE=0`.
 
   A nested module's lazy target is still read for signature types. A deferred
