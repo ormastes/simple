@@ -340,9 +340,12 @@ separators or `..` and equal comparisons are rejected without publishing.
   (73) and the control then shrank by 3 device px, so it sat 3 px left.
   `abs_right_anchor_device_dx` moves the box's device dx by minus its
   device extra width (select, input, textarea; not `<button>`). Probe of four
-  right-inset selects: 17825 -> 0 px at 4x. A box whose containing block is
-  its parent was already right. Residual: a right-anchored `type=submit`
-  label is now at the right column but 37 px of glyph phase differ.
+  right-inset selects: 17825 -> 0 px at 4x. One select whose containing
+  block is its parent already matched (shifting it broke it), so that path
+  is unchanged; a textarea there is unmeasured. Residuals: a right-anchored
+  `type=submit` label sits in the right column but 37 px of glyph phase
+  differ; the mixed probe (input / textarea / submit) is still ~29900 px
+  off at 4x and 2603 at 1x (same at 1x on base), undiagnosed.
 - Chrome raster tiles (measured 2026-12-04): 256 x 256 with ONE border
   texel, pitch 254. Tile i owns device px [254i + (i>0), 254i + 255) and is
   rastered under clip [254i, 254i + 256); a path not contained in that clip
