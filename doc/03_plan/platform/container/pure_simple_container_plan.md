@@ -415,7 +415,7 @@ Each default is what the lanes assume. Default, owner may override.
   - W2 reads `SystemRoot` (#12033).
   - The N1 cgroup parent (#12034).
   - Storage reaches the host through SOSIX (#12039).
-  - N4 SimpleOS containment mapping, source only (`doc/08_tracking/bug/container_n4_qemu_board_unverified_2026-11-26.md`).
+  - N4 SimpleOS containment mapping, source only (`doc/08_tracking/bug/simpleos_container_n4_qemu_board_unverified_2026-11-26.md`).
   - Seed alias fix and strict braced-`use` check, opt-in via `SIMPLE_STRICT_USE=1` (#12067), plus 5 census sites fixed (#12085).
   - Variant gate counts export lists (#12068).
   - Same-id race fixed: a view-exists loser keeps the winner's view (#12069), and the view dir is claimed with an exclusive mkdir (#12070).

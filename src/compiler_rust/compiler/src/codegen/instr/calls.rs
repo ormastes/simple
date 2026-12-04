@@ -4440,6 +4440,7 @@ pub fn sffi_alias_target(name: &str) -> Option<&'static str> {
         "len" | "length" => Some("rt_len"),
         "to_text" | "to_string" | "str" => Some("rt_to_string"),
         "to_int" | "to_i64" => Some("rt_string_to_int"),
+        "to_int_any_opt" => Some("rt_any_to_int_opt"),
         "parse_int" | "parse_i32" | "parse_i64" => Some("rt_string_parse_int"),
         "to_float" | "to_f64" | "parse_float" | "parse_f64" | "parse_f64_safe" => Some("rt_string_to_float"),
         _ => None,
@@ -5196,6 +5197,7 @@ pub fn compile_call<M: Module>(
                 // the interpreter. `to_int`/`to_i64` stay on the bare-i64 symbol:
                 // they are specified to be total and yield 0 on failure.
                 "to_int" | "to_i64" => Some("rt_string_to_int"),
+                "to_int_any_opt" => Some("rt_any_to_int_opt"),
                 "parse_int" | "parse_i32" | "parse_i64" => Some("rt_string_parse_int"),
                 "to_float" | "to_f64" | "parse_float" | "parse_f64" | "parse_f64_safe" => Some("rt_string_to_float"),
                 // `index_of` is receiver-polymorphic (array or text): routing it

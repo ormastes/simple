@@ -927,6 +927,35 @@ fn native_untyped_lambda_call_boxes_argument_once() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "8\n");
 }
 
+/// Item 14: the #14055 review's program (`l4_f64`). A float accumulator in a
+/// lambda whose parameter is untyped adds through `rt_any_add`; the C runtime's
+/// version had no float lane and printed a denormal instead of 15.0 / 7.5.
+const ITEM14_PROGRAM: &str = "fn mix():\n    val fs = [1.5, 2.5, 3.5]\n    val f = \\k:\n        var s = 0.0\n        for v in fs:\n            s = s + v * k\n        s\n    val z: i64 = 42\n    val w: text = \"hi\"\n    for q in [1, 2]:\n        print q\n    print f(2.0)\n    print z\n    print w\n    val r = fs.reduce(0.0, \\acc, x: acc + x)\n    print r\nfn main():\n    mix()\n";
+
+#[test]
+fn f64_lambda_accumulator_reviewer_program_matches_on_both_engines() {
+    assert_success_parity("f64_lambda_acc_l4.spl", ITEM14_PROGRAM, "1\n2\n15.0\n42\nhi\n7.5\n");
+}
+
+#[test]
+fn native_f64_lambda_accumulator_adds_floats_through_any() {
+    let dir = tempdir().expect("tempdir");
+    let source = dir.path().join("native_f64_lambda_acc.spl");
+    fs::write(&source, ITEM14_PROGRAM).expect("write source");
+    let binary = dir.path().join("native_f64_lambda_acc");
+    Command::new(assert_cmd::cargo::cargo_bin!("simple"))
+        .current_dir(project_root())
+        .arg("compile")
+        .arg(&source)
+        .arg("--native")
+        .arg("-o")
+        .arg(&binary)
+        .assert()
+        .success();
+    let output = Command::new(&binary).output().expect("run native binary");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n2\n15.0\n42\nhi\n7.5\n");
+}
+
 /// Item 9: a closure created before the loop that captured and mutates the
 /// iterated array, invoked in the body without naming the array (directly,
 /// through a helper, or from a stored slot), still yields the entry contents.
@@ -1004,5 +1033,16 @@ fn text_to_int_is_option_on_both_engines() {
         "text_to_int_option.spl",
         "fn main():\n    val a = \"42\".to_int()\n    val b = \"abc\".to_int()\n    val c = \"\".to_int()\n    val d = \"-7\".to_int()\n    val e = \"  9 \".to_int()\n    val f = \"99999999999999999999\".to_int()\n    print \"{a.is_some()} {b.is_none()} {c.is_none()} {d ?? 0} {e ?? 0} {f.is_none()}\"\n    print \"{(\"x\".to_int() ?? 5) + (\"3\".to_int() ?? 5)}\"\n    val g = 2.7\n    print \"{g.to_int()}\"\n",
         "true true true -7 9 true\n8\n2\n",
+    );
+}
+
+/// Erased (`any`) receivers: text parses to `Some(n)`/`None`, numbers still
+/// truncate to an int, identically on the interpreter and the JIT.
+#[test]
+fn any_receiver_to_int_is_option_for_text_on_both_engines() {
+    assert_success_parity(
+        "any_to_int_option.spl",
+        "fn conv(x: any) -> i64:\n    x.to_int() ?? 7\n\nfn m(x: any) -> text:\n    match x.to_int():\n        case Some(n): \"some {n}\"\n        case None: \"none\"\n\nfn main():\n    print conv(\"12\")\n    print conv(\"x1\")\n    print conv(5.9)\n    print m(\"12\")\n    print m(\"x1\")\n",
+        "12\n7\n5\nsome 12\nnone\n",
     );
 }

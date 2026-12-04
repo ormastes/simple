@@ -5881,6 +5881,14 @@ int64_t rt_any_add(int64_t left, int64_t right) {
     if (rt_core_as_string(left) || rt_core_as_string(right)) {
         return rt_string_concat(left, right);
     }
+    /* Float lane, as in rt_any_sub/mul (runtime_any_ops.c) and the Rust
+     * runtime's rt_any_add: without it two tagged floats were added as raw
+     * words, yielding a denormal (jit_error_paths_followups item 14). */
+    if (rt_value_is_float(left) || rt_value_is_float(right)) {
+        double l = rt_value_is_float(left) ? rt_value_as_float(left) : (double)rt_value_as_int(left);
+        double r = rt_value_is_float(right) ? rt_value_as_float(right) : (double)rt_value_as_int(right);
+        return rt_value_float(l + r);
+    }
     return left + right;
 }
 
@@ -9352,6 +9360,17 @@ int64_t rt_any_to_int(int64_t value) {
     if (rt_core_as_string(value)) return rt_string_to_int(value);
     if (rt_value_is_float(value)) return (int64_t)rt_value_as_float(value);
     return rt_value_unbox_int(value);
+}
+
+/* Erased-receiver text-aware `.to_int()` (owner decision 2026-12-04): TAGGED
+ * result matching the interpreter. Text -> the tagged int or NIL (None) like
+ * rt_string_parse_int; any other tagged value -> its tagged int (a float
+ * truncates). `.to_i64()` keeps rt_any_to_int. Twin: Rust runtime
+ * value/collections.rs rt_any_to_int_opt. */
+int64_t rt_string_parse_int(int64_t string);
+int64_t rt_any_to_int_opt(int64_t value) {
+    if (rt_core_as_string(value)) return rt_string_parse_int(value);
+    return rt_value_int(rt_any_to_int(value));
 }
 
 /* `v as <int>` with `v: any`: rt_any_to_int, except TEXT takes the CAST

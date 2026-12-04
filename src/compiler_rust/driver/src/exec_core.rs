@@ -2965,6 +2965,11 @@ mod execution_mode_validation_tests {
         .unwrap();
         let core = super::ExecCore::new();
         let _env = jit_env_lock();
+        // Pin this in-process test to the `jit-bail:no-main-fn` interpreter arm:
+        // under default-on script entry, the JIT contract check terminates the
+        // process via `std::process::exit(1)` (covered out-of-process by
+        // `driver/tests/jit_script_entry_default.rs`).
+        let _script_entry = ScopedEnvVar::set("SIMPLE_JIT_SCRIPT_ENTRY", "0");
         for lane in ["default", "interpreted"] {
             if lane == "default" && !core.execution_mode.is_jit() {
                 continue; // SIMPLE_EXECUTION_MODE overrides the lane under test
@@ -3046,6 +3051,28 @@ mod execution_mode_validation_tests {
     pub(super) fn jit_env_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    struct ScopedEnvVar {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl ScopedEnvVar {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for ScopedEnvVar {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
     }
 
     /// Every documented spelling must parse, and must parse to the lane its
