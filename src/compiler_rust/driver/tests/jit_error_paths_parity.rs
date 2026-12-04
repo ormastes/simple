@@ -1046,3 +1046,25 @@ fn any_receiver_to_int_is_option_for_text_on_both_engines() {
         "12\n7\n5\nsome 12\nnone\n",
     );
 }
+
+/// A struct local used twice in one array literal is two independent values.
+/// The array-literal lowering stored the same pointer twice on JIT/native.
+/// Bug: doc/08_tracking/bug/generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md
+#[test]
+fn array_literal_of_struct_local_twice_holds_two_values() {
+    assert_success_parity(
+        "array_lit_struct_twice.spl",
+        "struct Memo:\n    length: i64\n\nfn pairc(x: Memo) -> [Memo]:\n    [x, x]\n\nfn main():\n    var a = Memo(length: 1)\n    var pc = pairc(a)\n    pc[0].length = 33\n    print \"c1={pc[1].length} a={a.length}\"\n    var lit = [a, a]\n    lit[0].length = 9\n    print \"l1={lit[1].length} a={a.length}\"\n",
+        "c1=1 a=1\nl1=1 a=1\n",
+    );
+}
+
+/// Negatives: a class element stays shared, scalars are unchanged.
+#[test]
+fn array_literal_class_stays_shared_and_ints_unchanged() {
+    assert_success_parity(
+        "array_lit_class_int.spl",
+        "class Box:\n    n: i64\n\nfn main():\n    val b = Box(n: 1)\n    val arr = [b, b]\n    arr[0].n = 5\n    print \"class={arr[1].n} b={b.n}\"\n    val i = 4\n    val xs = [i, i]\n    print \"ints={xs[0] + xs[1]}\"\n",
+        "class=5 b=5\nints=8\n",
+    );
+}

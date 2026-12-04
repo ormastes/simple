@@ -152,6 +152,12 @@ decision of 2026-11-29; fixed, see
   `type_targets` is consulted only for `T.method` resolution (`:4225`), so
   `copy_param_if_value_type` (`:1492`) and the static lend/bind plans still
   see ANY.
+  **Update 2026-12-04:** item (a) below is DONE in the seed (`lower_array_expr`
+  copies a value struct read from a named place; concrete `pairc` and `[a, a]`
+  now match the interpreter on JIT and native; `pair<T>` still aliases). Live
+  blocks `pairc` x 100,000 native: 300,134 -> 500,074 (+2 per call, the element
+  copies are not freed with the array; the array itself was already unfreed).
+  Tuple and struct-init sites were probed and have no gap (site F; bind copies).
   Smallest viable slice (not done, ~3 coupled changes): (a) in
   `lower_array_expr` (and tuple/struct-init/call-arg sites likewise) copy a
   struct-typed LOCAL operand when it is used again later in the literal and
