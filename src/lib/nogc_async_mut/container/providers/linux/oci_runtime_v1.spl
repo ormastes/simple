@@ -1347,6 +1347,26 @@ impl LinuxOciRuntimeProviderV1:
                 return self._ok("destroy", destroyed,
                     RuntimeCommandV1(operation: "destroy", program: "", args: []),
                     "idempotent durable destroyed workload")
+        # A durable record of a created workload with no live cached state
+        # (a restart, or the PREPARED residue of a create refused as
+        # previous-native-workload-missing): inspect the exact native ID
+        # first. A live workload is installed by recover and destroyed
+        # natively below; only a definitive not-found is reclaimed.
+        # The disk re-read runs only without a live cached state, so the
+        # ordinary destroy path pays nothing extra.
+        val no_live_state = cached_index < 0 or
+            self.states[cached_index].phase == RUNTIME_PHASE_PREPARED
+        val recorded = if no_live_state: self._durable_intent_for(request, digest) else: _empty_intent()
+        if recorded.operation_id != "" and recorded.phase != RUNTIME_PHASE_DESTROYED and
+                (recorded.phase != RUNTIME_PHASE_PREPARED or recorded.native_id != ""):
+            val recovery = self.recover(request)
+            if recovery.status != RUNTIME_STATUS_OK:
+                if recovery.reason == "native-recover-not-found":
+                    return self._reclaim_missing_native_v1(request, recorded, digest)
+                return RuntimeOperationV1(status: recovery.status, operation: "destroy",
+                    command: recovery.command, state: recovery.state,
+                    exit_code: recovery.exit_code, stdout: recovery.stdout,
+                    stderr: recovery.stderr, reason: recovery.reason)
         val current_result = self._current_for(request, "destroy", digest)
         if current_result.status != RUNTIME_STATUS_OK:
             return current_result
@@ -1396,6 +1416,31 @@ impl LinuxOciRuntimeProviderV1:
                 self._journal_update_failed_reason(), run.stdout, run.stderr, run.exit_code)
         self._compact_destroyed()
         self._ok("destroy", destroyed, command.1, "destroyed")
+
+    # Retires an attempt whose recorded native workload the engine reports
+    # definitively absent. The DESTROYED tombstone is published first, so a
+    # failed save changes no state and a retry reclaims again. Lock files
+    # stay: deleting one races a concurrent flock holder.
+    me _reclaim_missing_native_v1(request: LinuxOciRequestV1, recorded: RuntimeIntentV1,
+            digest: text) -> RuntimeOperationV1:
+        if not self._save_intent(request, recorded.operation_id, recorded.native_id,
+                RUNTIME_PHASE_DESTROYED, digest):
+            return self._rejected("destroy", self._journal_update_failed_reason(),
+                runtime_command_empty())
+        val destroyed = _state_from_intent(recorded, RUNTIME_PHASE_DESTROYED, "destroyed")
+        val index = self._find(request.pod_uid, request.attempt)
+        if index >= 0:
+            self.states[index] = destroyed
+        else:
+            while self.states.len() >= OCI_MAX_RETAINED_RECORDS:
+                if not self._evict_oldest_destroyed(request.pod_uid, request.attempt):
+                    return self._rejected("destroy", "state-capacity-exhausted",
+                        runtime_command_empty())
+            self.states.push(destroyed)
+        self._compact_destroyed()
+        self._ok("destroy", destroyed,
+            RuntimeCommandV1(operation: "destroy", program: "", args: []),
+            "reclaimed missing native workload")
 
     me recover(request: LinuxOciRequestV1) -> RuntimeOperationV1:
         val valid = self.validate(request)
