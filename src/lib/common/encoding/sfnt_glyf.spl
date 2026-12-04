@@ -2123,6 +2123,272 @@ fn _aaa_push_quad(e: [i64], n: i64, p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x:
     if fb < 0.0: fb = 0.0 - fb
     if _aaa_set_quad(e, (n + 2) * 24, p0x, p0y, p1x, if fa < fb: p0y else: p2y, p2x, p2y): n + 1 else: n
 
+# --- cubic edges (SkAnalyticCubicEdge) ---------------------------------------
+# A cubic edge record reuses the 24 slots: 7 steps left (Skia's -fCurveCount),
+# 8 curve shift | (down shift << 8), 10 CDDDy, 11 Cy, 12 CDx, 13 CDy, 14 CDDx,
+# 15 CDDy, 16 CLastX, 17 CLastY, 18 Cx (the walker's keepContinuous stores fX
+# there), 19 snapped y, 22 kind 2, 23 CDDDx.
+
+fn _aaa_abs(v: i64) -> i64:
+    if v < 0: 0 - v else: v
+
+# SkEdge.cpp cubic_delta_from_line (16/512 for 1/27).
+fn _aaa_cubic_delta(a: i64, b: i64, c: i64, d: i64) -> i64:
+    val one = ((a * 8 - b * 15 + 6 * c + d) * 19) >> 9
+    val two = ((a + 6 * b - c * 15 + d * 8) * 19) >> 9
+    _aaa_max(_aaa_abs(one), _aaa_abs(two))
+
+# SkFDot6Div.
+fn _aaa_fdot6_div(a: i64, b: i64) -> i64:
+    if a >= -32768 and a <= 32767:
+        return (a * 65536) / b
+    var r = (a * 65536) / b
+    if r > 2147483647: r = 2147483647
+    if r < -2147483648: r = -2147483648
+    r
+
+# SkAnalyticEdge::updateLine.
+fn _aaa_update_line(e: [i64], b: i64, ax: i64, ay: i64, bx: i64, by: i64, slope: i64) -> bool:
+    var x0 = ax
+    var y0 = ay
+    var x1 = bx
+    var y1 = by
+    if y0 > y1:
+        x0 = bx
+        y0 = by
+        x1 = ax
+        y1 = ay
+        e[b + 9] = 0 - e[b + 9]
+    val dx = (x1 - x0) >> 10
+    val dy = (y1 - y0) >> 10
+    if dy == 0: return false
+    val abs_slope = _aaa_abs(slope >> 10)
+    e[b] = x0
+    e[b + 1] = slope
+    e[b + 2] = x0
+    e[b + 3] = y0
+    e[b + 4] = y0
+    e[b + 5] = y1
+    if dx == 0 or slope == 0:
+        e[b + 6] = 2147483647
+    elif abs_slope < 1024:
+        e[b + 6] = if abs_slope == 0: 0 else: 4194304 / abs_slope
+    else:
+        e[b + 6] = _aaa_abs(_aaa_quick_div(dy, dx))
+    true
+
+# SkAnalyticCubicEdge::updateCubic.
+fn _aaa_update_cubic(e: [i64], b: i64) -> bool:
+    var success = false
+    var count = e[b + 7]
+    var oldx = e[b + 18]
+    var oldy = e[b + 11]
+    var sy = e[b + 19]
+    val ddshift = e[b + 8] & 255
+    val dshift = e[b + 8] >> 8
+    val last_y = e[b + 17]
+    var newx: i64 = 0
+    var newy: i64 = 0
+    var going = true
+    # cpu-lane-loop-ok: forward-difference steps of one cubic edge; at most 64
+    while going:
+        count = count - 1
+        if count > 0:
+            newx = oldx + (e[b + 12] >> dshift)
+            e[b + 12] = e[b + 12] + (e[b + 14] >> ddshift)
+            e[b + 14] = e[b + 14] + e[b + 23]
+            newy = oldy + (e[b + 13] >> dshift)
+            e[b + 13] = e[b + 13] + (e[b + 15] >> ddshift)
+            e[b + 15] = e[b + 15] + e[b + 10]
+        else:
+            newx = e[b + 16]
+            newy = last_y
+        if newy < oldy: newy = oldy
+        var nsy = ((newy + 8192) >> 14) << 14
+        if last_y < nsy:
+            nsy = last_y
+            count = 0
+        val dyf = (nsy - sy) >> 10
+        val slope = if dyf == 0: 2147483647 else: _aaa_fdot6_div((newx - oldx) >> 10, dyf)
+        success = _aaa_update_line(e, b, oldx, sy, newx, nsy, slope)
+        oldx = newx
+        oldy = newy
+        sy = nsy
+        going = count > 0 and not success
+    e[b + 18] = newx
+    e[b + 11] = newy
+    e[b + 19] = sy
+    e[b + 7] = count
+    success
+
+# The next chord of a quad or cubic edge.
+fn _aaa_update_edge(e: [i64], b: i64) -> bool:
+    if e[b + 22] == 2: _aaa_update_cubic(e, b) else: _aaa_update_quad(e, b)
+
+# SkAnalyticCubicEdge::setCubic (kDefaultAccuracy 2) for one y-monotone cubic.
+fn _aaa_set_cubic(e: [i64], b: i64, p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64, p3x: f64, p3y: f64) -> bool:
+    var x0 = ((((p0x * 256.0) as f32) as f64)) as i64
+    var y0 = ((((p0y * 256.0) as f32) as f64)) as i64
+    var x1 = ((((p1x * 256.0) as f32) as f64)) as i64
+    var y1 = ((((p1y * 256.0) as f32) as f64)) as i64
+    var x2 = ((((p2x * 256.0) as f32) as f64)) as i64
+    var y2 = ((((p2y * 256.0) as f32) as f64)) as i64
+    var x3 = ((((p3x * 256.0) as f32) as f64)) as i64
+    var y3 = ((((p3y * 256.0) as f32) as f64)) as i64
+    var w = 1
+    if y0 > y3:
+        val tx0 = x0
+        x0 = x3
+        x3 = tx0
+        val tx1 = x1
+        x1 = x2
+        x2 = tx1
+        val ty0 = y0
+        y0 = y3
+        y3 = ty0
+        val ty1 = y1
+        y1 = y2
+        y2 = ty1
+        w = -1
+    if ((y0 + 32) >> 6) == ((y3 + 32) >> 6): return false
+    # diff_to_shift(dx, dy, 2) + 1 over the off-curve points.
+    val ddx = _aaa_cubic_delta(x0, x1, x2, x3)
+    val ddy = _aaa_cubic_delta(y0, y1, y2, y3)
+    var dist = ((if ddx > ddy: ddx + ddy / 2 else: ddy + ddx / 2) + 16) >> 5
+    var bits = 0
+    # cpu-lane-loop-ok: bit length of one distance; at most 32
+    while dist > 0:
+        dist = dist >> 1
+        bits = bits + 1
+    var shift = (bits >> 1) + 1
+    if shift > 6: shift = 6
+    var up = 6
+    var down = shift + up - 10
+    if down < 0:
+        down = 0
+        up = 10 - shift
+    val mul: i64 = 1 << up
+    val bx = 3 * (x1 - x0) * mul
+    val cx = 3 * (x0 - x1 - x1 + x2) * mul
+    val dx = (x3 + 3 * (x1 - x2) - x0) * mul
+    val by = 3 * (y1 - y0) * mul
+    val cy = 3 * (y0 - y1 - y1 + y2) * mul
+    val dy = (y3 + 3 * (y1 - y2) - y0) * mul
+    # setCubic: every term >>= kDefaultAccuracy, then the y ends snap.
+    e[b + 7] = 1 << shift
+    e[b + 8] = shift | (down << 8)
+    e[b + 9] = w
+    e[b + 18] = (x0 * 1024) >> 2
+    e[b + 11] = ((((y0 * 1024) >> 2) + 8192) >> 14) << 14
+    e[b + 12] = (bx + (cx >> shift) + (dx >> (2 * shift))) >> 2
+    e[b + 13] = (by + (cy >> shift) + (dy >> (2 * shift))) >> 2
+    e[b + 14] = (2 * cx + ((3 * dx) >> (shift - 1))) >> 2
+    e[b + 15] = (2 * cy + ((3 * dy) >> (shift - 1))) >> 2
+    e[b + 23] = ((3 * dx) >> (shift - 1)) >> 2
+    e[b + 10] = ((3 * dy) >> (shift - 1)) >> 2
+    e[b + 16] = (x3 * 1024) >> 2
+    e[b + 17] = ((((y3 * 1024) >> 2) + 8192) >> 14) << 14
+    e[b + 19] = e[b + 11]
+    e[b + 22] = 2
+    _aaa_update_cubic(e, b)
+
+fn _aaa_f32(v: f64) -> f64:
+    ((v as f32) as f64)
+
+# Skia valid_unit_divide: numer / denom when it is in (0, 1).
+fn _aaa_unit_divide(numer: f64, denom: f64) -> f64:
+    var nu = numer
+    var de = denom
+    if nu < 0.0:
+        nu = 0.0 - nu
+        de = 0.0 - de
+    if de == 0.0 or nu == 0.0 or nu >= de: return -1.0
+    val r = _aaa_f32(nu / de)
+    if r == 0.0: return -1.0
+    r
+
+# SkFindCubicExtrema (SkFindUnitQuadRoots in f32, the discriminant in f64).
+fn _aaa_cubic_extrema(a: f64, b: f64, c: f64, d: f64) -> [f64]:
+    val qa = _aaa_f32(_aaa_f32(d - a) + _aaa_f32(3.0 * _aaa_f32(b - c)))
+    val qb = _aaa_f32(2.0 * _aaa_f32(_aaa_f32(_aaa_f32(a - b) - b) + c))
+    val qc = _aaa_f32(b - a)
+    var roots: [f64] = []
+    if qa == 0.0:
+        val r = _aaa_unit_divide(0.0 - qc, qb)
+        if r > 0.0: roots.push(r)
+        return roots
+    val disc = qb * qb - 4.0 * qa * qc
+    if disc < 0.0: return roots
+    val rr = _aaa_f32(disc.sqrt())
+    val q = if qb < 0.0: _aaa_f32(_aaa_f32(0.0 - _aaa_f32(qb - rr)) / 2.0) else: _aaa_f32(_aaa_f32(0.0 - _aaa_f32(qb + rr)) / 2.0)
+    val r0 = _aaa_unit_divide(q, qa)
+    if r0 > 0.0: roots.push(r0)
+    val r1 = _aaa_unit_divide(qc, q)
+    if r1 > 0.0: roots.push(r1)
+    if roots.len() == 2:
+        if roots[0] > roots[1]:
+            roots = [roots[1], roots[0]]
+        elif roots[0] == roots[1]:
+            roots = [roots[0]]
+    roots
+
+# skvx unchecked_mix in f32: (b - a) * t + a.
+fn _aaa_mix(a: f64, b: f64, t: f64) -> f64:
+    _aaa_f32(_aaa_f32(_aaa_f32(b - a) * t) + a)
+
+# SkChopCubicAt of (x or y) coordinates at one t: 7 values.
+fn _aaa_chop1(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> [f64]:
+    val ab = _aaa_mix(p0, p1, t)
+    val bc = _aaa_mix(p1, p2, t)
+    val cd = _aaa_mix(p2, p3, t)
+    val abc = _aaa_mix(ab, bc, t)
+    val bcd = _aaa_mix(bc, cd, t)
+    [p0, ab, abc, _aaa_mix(abc, bcd, t), bcd, cd, p3]
+
+# SkChopCubicAt at t0 <= t1 in one pass: 10 values.
+fn _aaa_chop2(p0: f64, p1: f64, p2: f64, p3: f64, t0: f64, t1: f64) -> [f64]:
+    if t1 == 1.0:
+        val a = _aaa_chop1(p0, p1, p2, p3, t0)
+        return [a[0], a[1], a[2], a[3], a[4], a[5], a[6], p3, p3, p3]
+    val ab0 = _aaa_mix(p0, p1, t0)
+    val bc0 = _aaa_mix(p1, p2, t0)
+    val cd0 = _aaa_mix(p2, p3, t0)
+    val abc0 = _aaa_mix(ab0, bc0, t0)
+    val bcd0 = _aaa_mix(bc0, cd0, t0)
+    val ab1 = _aaa_mix(p0, p1, t1)
+    val bc1 = _aaa_mix(p1, p2, t1)
+    val cd1 = _aaa_mix(p2, p3, t1)
+    val abc1 = _aaa_mix(ab1, bc1, t1)
+    val bcd1 = _aaa_mix(bc1, cd1, t1)
+    [p0, ab0, abc0, _aaa_mix(abc0, bcd0, t0), _aaa_mix(abc0, bcd0, t1), _aaa_mix(abc1, bcd1, t0), _aaa_mix(abc1, bcd1, t1), bcd1, cd1, p3]
+
+# SkEdgeBuilder: SkChopCubicAtYExtrema (y extrema flattened), then one
+# SkAnalyticCubicEdge per piece. Returns the new edge count.
+fn _aaa_push_cubic(e: [i64], n: i64, p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64, p3x: f64, p3y: f64) -> i64:
+    val ts = _aaa_cubic_extrema(p0y, p1y, p2y, p3y)
+    var xs: [f64] = [p0x, p1x, p2x, p3x]
+    var ys: [f64] = [p0y, p1y, p2y, p3y]
+    if ts.len() == 1:
+        xs = _aaa_chop1(p0x, p1x, p2x, p3x, ts[0])
+        ys = _aaa_chop1(p0y, p1y, p2y, p3y, ts[0])
+        ys[2] = ys[3]
+        ys[4] = ys[3]
+    elif ts.len() == 2:
+        xs = _aaa_chop2(p0x, p1x, p2x, p3x, ts[0], ts[1])
+        ys = _aaa_chop2(p0y, p1y, p2y, p3y, ts[0], ts[1])
+        ys[2] = ys[3]
+        ys[4] = ys[3]
+        ys[5] = ys[6]
+        ys[7] = ys[6]
+    var m = n
+    var i: i64 = 0
+    # cpu-lane-loop-ok: the y-monotone pieces of one cubic; at most 3
+    while i + 3 < xs.len():
+        if _aaa_set_cubic(e, (m + 2) * 24, xs[i], ys[i], xs[i + 1], ys[i + 1], xs[i + 2], ys[i + 2], xs[i + 3], ys[i + 3]):
+            m = m + 1
+        i = i + 3
+    m
+
 # --- blitter -----------------------------------------------------------------
 
 fn _aaa_so(o: [i64], i: i64, aa: i64):
@@ -2945,7 +3211,7 @@ fn _aaa_walk(e: [i64], o: [i64], start_y: i64, stop_y: i64, left_clip: i64, righ
                 while true:
                     e[curr + 18] = e[curr]
                     e[curr + 19] = e[curr + 3]
-                    if not _aaa_update_quad(e, curr): break
+                    if not _aaa_update_edge(e, curr): break
                     cur_x = e[curr]
                     if not (e[curr + 5] <= next_y and e[curr + 7] > 0): break
             val lo = e[curr + 5]
@@ -3048,9 +3314,12 @@ fn _aaa_walk(e: [i64], o: [i64], start_y: i64, stop_y: i64, left_clip: i64, righ
 
 # Advance a convex-walker edge past `y`; false = the edge is exhausted.
 fn _aaa_advance(e: [i64], c: i64) -> bool:
-    e[c + 7] > 0 and _aaa_update_quad(e, c)
+    e[c + 7] > 0 and _aaa_update_edge(e, c)
 
 fn _aaa_smooth1(e: [i64], t: i64, n: i64) -> bool:
+    if e[t + 22] == 2 and e[t + 7] > 0:
+        val dd = e[t + 8] & 255
+        return (_aaa_abs(e[t + 12]) >> 1) >= (_aaa_abs(e[t + 14]) >> dd) and (_aaa_abs(e[t + 13]) >> 1) >= (_aaa_abs(e[t + 15]) >> dd) and ((e[t + 13] - (e[t + 15] >> dd)) >> (e[t + 8] >> 8)) >= 65536
     if e[t + 7] > 0:
         return ((if (e[t + 12]) < 0: 0 - (e[t + 12]) else: (e[t + 12])) >> 1) >= (if (e[t + 14]) < 0: 0 - (e[t + 14]) else: (e[t + 14])) and ((if (e[t + 13]) < 0: 0 - (e[t + 13]) else: (e[t + 13])) >> 1) >= (if (e[t + 15]) < 0: 0 - (e[t + 15]) else: (e[t + 15])) and ((e[t + 13] - e[t + 15]) >> e[t + 8]) >= 65536
     (if ((if (e[n + 1] - e[t + 1]) > 2147483647: 2147483647 else: (if (e[n + 1] - e[t + 1]) < -2147483648: -2147483648 else: (e[n + 1] - e[t + 1])))) < 0: 0 - ((if (e[n + 1] - e[t + 1]) > 2147483647: 2147483647 else: (if (e[n + 1] - e[t + 1]) < -2147483648: -2147483648 else: (e[n + 1] - e[t + 1])))) else: ((if (e[n + 1] - e[t + 1]) > 2147483647: 2147483647 else: (if (e[n + 1] - e[t + 1]) < -2147483648: -2147483648 else: (e[n + 1] - e[t + 1]))))) <= 65536 and e[n + 5] - e[n + 4] >= 65536
@@ -3528,6 +3797,171 @@ fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, t
             _aaa_walk(e, o, start_y, stop_y, left_b, right_b, np > (irb - irt) * 2, rec)
     _aaa_flush(o)
     o
+
+# Skia analytic AA fill (SkScan::AAAFillPath, nonzero winding) of a device-px
+# path of lines and cubics into a w x h coverage grid (0..255, row-major,
+# origin at device (0, 0)): Chrome's raster of an SVG icon path, e.g. the
+# media controls' `volume_up` (media_control_chrome.spl). `verbs`: 0 move
+# (1 point), 1 line (1 point), 3 cubic (3 points); every contour is closed.
+# The same edge builder, blitter choice (mask / RLE, convex / non-convex
+# walk) and walker as the glyph mask (`_lcd_aaa_mask` at one sample per px).
+# reason: device-px path coordinates and a coverage grid; consumed by
+# browser_engine/media_control_chrome.spl.
+# @allow(primitive_api)
+pub fn sfnt_aaa_fill_path_coverage(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64) -> [i64]:
+    var out: [i64] = [0; w * h]
+    if w <= 0 or h <= 0 or xs.len() != ys.len():
+        return out
+    # Point kinds as `_lcd_aaa_mask` records them (0 move, 1 line end,
+    # 2 control) so `_aaa_convex` / `_aaa_rect` read the same lists.
+    var pv: [i64] = []
+    var px: [f64] = []
+    var py: [f64] = []
+    var moves = 0
+    var cubics = 0
+    var p = 0
+    # cpu-lane-loop-ok: the verbs of one icon path
+    for verb in verbs:
+        val take = if verb == 3: 3 else: 1
+        if p + take > xs.len(): return out
+        if verb == 0:
+            moves = moves + 1
+            pv.push(0)
+        elif verb == 1:
+            pv.push(1)
+        else:
+            cubics = cubics + 1
+            pv.push(2)
+            pv.push(2)
+            pv.push(1)
+        var t = 0
+        while t < take:
+            px.push(_aaa_f32(xs[p + t]))
+            py.push(_aaa_f32(ys[p + t]))
+            t = t + 1
+        p = p + take
+    val np = pv.len()
+    if np == 0: return out
+    val aw = w
+    var o: [i64] = [0; 8 + aw + (aw + 32) * h]
+    o[0] = aw
+    o[1] = h
+    o[5] = aw
+    o[6] = -1
+    o[7] = 24 + aw
+    val irl = _floor_glyf(px.min())
+    val irt = _floor_glyf(py.min())
+    val irr = _ceil_glyf(px.max())
+    val irb = _ceil_glyf(py.max())
+    val irw = irr - irl
+    val use_mask = irw <= 32 and ((irw + 3) / 4 * 4) * (irb - irt) <= 1024
+    val convex = moves == 1 and _aaa_convex(px, py, np)
+    var filled = false
+    if use_mask and moves == 1 and cubics == 0:
+        val r = _aaa_rect(pv, px, py, np)
+        if r.len() == 4 and _ceil_glyf(r[2]) - _floor_glyf(r[0]) >= 3:
+            o[3] = 1
+            _aaa_fat_rect(o, r)
+            filled = true
+    if not filled:
+        if use_mask:
+            o = [0; 8 + aw + (aw + 32) * h * 2]
+            o[0] = aw
+            o[1] = h
+            o[2] = 1
+            o[6] = -1
+            o[7] = 24 + aw + (aw + 32) * h
+        o[3] = if convex: 0 else: 1
+        o[4] = irl
+        o[5] = irr
+        # Edges in SkEdgeBuilder order, implicit close per contour; a cubic
+        # may chop into three.
+        var e: [i64] = [0; (np * 3 + 4) * 24]
+        var n = 0
+        var sx = 0.0
+        var sy = 0.0
+        var qx = 0.0
+        var qy = 0.0
+        var open = false
+        var k = 0
+        # cpu-lane-loop-ok: the points of one icon path
+        while k < np:
+            if pv[k] == 0:
+                if open: n = _aaa_push_line(e, n, qx, qy, sx, sy)
+                sx = px[k]
+                sy = py[k]
+                qx = sx
+                qy = sy
+                open = true
+                k = k + 1
+            elif pv[k] == 1:
+                n = _aaa_push_line(e, n, qx, qy, px[k], py[k])
+                qx = px[k]
+                qy = py[k]
+                k = k + 1
+            else:
+                n = _aaa_push_cubic(e, n, qx, qy, px[k], py[k], px[k + 1], py[k + 1], px[k + 2], py[k + 2])
+                qx = px[k + 2]
+                qy = py[k + 2]
+                k = k + 3
+        if open: n = _aaa_push_line(e, n, qx, qy, sx, sy)
+        if n > 0:
+            # Sort by (upper_y, x, dx), stable, then link head..tail.
+            var order: [i64] = []
+            var i = 0
+            # cpu-lane-loop-ok: insertion sort of one icon's edges (tens)
+            while i < n:
+                val b = (i + 2) * 24
+                var j = order.len()
+                order.push(b)
+                while j > 0:
+                    val a = order[j - 1]
+                    val later = e[a + 4] > e[b + 4] or (e[a + 4] == e[b + 4] and (e[a] > e[b] or (e[a] == e[b] and e[a + 1] > e[b + 1])))
+                    if not later: break
+                    order[j] = a
+                    j = j - 1
+                order[j] = b
+                i = i + 1
+            e[4] = -2147483648
+            e[5] = -2147483648
+            e[6] = 2147483647
+            e[20] = -1
+            e[21] = order[0]
+            e[28] = 2147483647
+            e[29] = 2147483647
+            e[30] = 2147483647
+            e[44] = order[n - 1]
+            e[45] = -1
+            e[order[0] + 20] = 0
+            e[order[n - 1] + 21] = 24
+            i = 1
+            while i < n:
+                e[order[i - 1] + 21] = order[i]
+                e[order[i] + 20] = order[i - 1]
+                i = i + 1
+            var left_b = 0
+            var right_b = aw << 16
+            if use_mask:
+                left_b = _aaa_max(left_b, irl << 16)
+                right_b = _aaa_min(right_b, irr << 16)
+            val start_y = _aaa_max(irt, 0)
+            val stop_y = _aaa_min(irb, h)
+            if convex and n >= 2:
+                _aaa_walk_convex(e, o, stop_y, left_b, right_b)
+            else:
+                val no_rec: [i64] = []
+                _aaa_walk(e, o, start_y, stop_y, left_b, right_b, np > (irb - irt) * 2, no_rec)
+    _aaa_flush(o)
+    val base = o[7]
+    var y: i64 = 0
+    # cpu-lane-loop-ok: copies the coverage plane of one icon (w x h)
+    while y < h:
+        var x: i64 = 0
+        while x < w:
+            out[y * w + x] = o[base + y * (aw + 32) + x]
+            x = x + 1
+        y = y + 1
+    out
 
 # Metrics of the cell `sfnt_lcd_outline_raster` builds at `phase_q`, without
 # the raster: [width, height, bearing_x, bearing_y], or [] where the raster
