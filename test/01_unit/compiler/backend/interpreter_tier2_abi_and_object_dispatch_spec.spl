@@ -5,11 +5,13 @@
 # 4. eval_builtin_method resolves Value.Object class name via ObjectStore instead of "object" (Cluster 1)
 # 5. rt_path_* externs bound in interpreter_run_abi (Cluster: path_absolute/path_* unbound)
 # 6. eval_struct_lit populates defaulted struct fields (local and imported via type_owner)
+# 7. eval_index_expr and assign_compound_place support negative indexing on Array/Tuple/String
 #
 # @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
 # @cover src/compiler/70.backend/backend/interpreter_calls.spl
 # @cover src/compiler/70.backend/backend/interpreter_control.spl
 # @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
 
 use std.spec.{describe, it, expect}
 use compiler.backend.interpreter.{InterpreterBackendImpl}
@@ -334,3 +336,38 @@ describe "Interpreter String * Int repetition":
         expect(backend.eval_binop(HirBinOp.Mul, Value.Int(3), Value.String("x"), sp, false, false)).to_equal(Ok(Value.String("xxx")))
         expect(backend.eval_binop(HirBinOp.Mul, Value.String("ab"), Value.Int(0), sp, false, false)).to_equal(Ok(Value.String("")))
         expect(backend.eval_binop(HirBinOp.Mul, Value.String("ab"), Value.Int(-2), sp, false, false)).to_equal(Ok(Value.String("")))
+
+fn _neg_int(n: i64, sp: Span) -> HirExpr:
+    HirExpr(kind: HirExprKind.IntLit(n, None), has_type_: false, type_: _unit_type(sp), span: sp)
+
+fn _neg_var(name: text, sp: Span) -> HirExpr:
+    HirExpr(kind: HirExprKind.NamedVar(SymbolId.new(1), name), has_type_: false, type_: _unit_type(sp), span: sp)
+
+describe "Interpreter negative indexing":
+    it "reads and writes negative indices on Array, Tuple, and String with bounds checks":
+        val sp = Span.default()
+        val backend = InterpreterBackendImpl.new()
+        val mod = HirModule(name: "neg_idx_mod", path: "neg_idx_mod.spl", symbols: SymbolTable.new())
+        val ctx = EvalContext(env: Environment.new(), module: mod, backend: backend, names: {}, fn_by_name: {}, has_fn_index: false, strict_mem: false)
+        ctx.env.define("arr", Value.Array([Value.Int(10), Value.Int(20), Value.Int(30)]))
+        ctx.env.define("tup", Value.Tuple([Value.Int(1), Value.Int(2), Value.Int(3)]))
+        ctx.env.define("txt", Value.String("abc"))
+
+        expect(backend.eval_index_expr(_neg_var("arr", sp), _neg_int(-1, sp), sp, ctx)).to_equal(Ok(Value.Int(30)))
+        expect(backend.eval_index_expr(_neg_var("arr", sp), _neg_int(-3, sp), sp, ctx)).to_equal(Ok(Value.Int(10)))
+        expect(backend.eval_index_expr(_neg_var("arr", sp), _neg_int(-4, sp), sp, ctx).is_err()).to_equal(true)
+
+        expect(backend.eval_index_expr(_neg_var("tup", sp), _neg_int(-1, sp), sp, ctx)).to_equal(Ok(Value.Int(3)))
+        expect(backend.eval_index_expr(_neg_var("tup", sp), _neg_int(-3, sp), sp, ctx)).to_equal(Ok(Value.Int(1)))
+        expect(backend.eval_index_expr(_neg_var("tup", sp), _neg_int(-4, sp), sp, ctx).is_err()).to_equal(true)
+
+        expect(backend.eval_index_expr(_neg_var("txt", sp), _neg_int(-1, sp), sp, ctx)).to_equal(Ok(Value.String("c")))
+        expect(backend.eval_index_expr(_neg_var("txt", sp), _neg_int(-3, sp), sp, ctx)).to_equal(Ok(Value.String("a")))
+        expect(backend.eval_index_expr(_neg_var("txt", sp), _neg_int(-4, sp), sp, ctx).is_err()).to_equal(true)
+
+        val arr_last_place = HirExpr(kind: HirExprKind.Index(_neg_var("arr", sp), _neg_int(-1, sp)), has_type_: false, type_: _unit_type(sp), span: sp)
+        expect(backend.assign_compound_place(arr_last_place, None, Value.Int(99), ctx, sp).is_ok()).to_equal(true)
+        expect(ctx.env.lookup("arr")).to_equal(Some(Value.Array([Value.Int(10), Value.Int(20), Value.Int(99)])))
+
+        val arr_oob_place = HirExpr(kind: HirExprKind.Index(_neg_var("arr", sp), _neg_int(-4, sp)), has_type_: false, type_: _unit_type(sp), span: sp)
+        expect(backend.assign_compound_place(arr_oob_place, None, Value.Int(77), ctx, sp).is_err()).to_equal(true)
