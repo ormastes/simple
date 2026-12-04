@@ -51,9 +51,46 @@ describe "DISCARDED-VALUE-001 discarded statement value":
         val src = "fn p(k: i64, c: bool) -> text:\n    if c:\n        match k:\n            1: \"a\"\n            _: \"b\"\n    else:\n        \"z\"\n"
         expect(dv_count(src)).to_equal(0)
 
-    it "does not flag arms that are calls or names":
+    it "does not flag arms that are calls, method calls or print":
         expect(dv_count("fn q(k: i64):\n    match k:\n        1: foo()\n        _: bar()\n    done()\n")).to_equal(0)
-        expect(dv_count("fn q(k: i64):\n    match k:\n        1: x\n        _: y\n    done()\n")).to_equal(0)
+        expect(dv_count("fn q(k: i64, o: Obj):\n    match k:\n        1: o.run()\n        _: o.stop(1)\n    done()\n")).to_equal(0)
+        expect(dv_count("fn q(k: i64):\n    match k:\n        1: print \"a\"\n        _: print \"b\"\n    done()\n")).to_equal(0)
+        expect(dv_count("fn q(k: i64):\n    if k > 0:\n        foo()\n    else:\n        bar()\n    done()\n")).to_equal(0)
+        expect(dv_count("fn q(k: i64):\n    match k:\n        1: foo()\n        _: 2\n    done()\n")).to_equal(0)
+
+    it "does not flag statement keyword, assignment or index arms":
+        expect(dv_count("fn q(k: i64):\n    for i in k:\n        match i:\n            1: continue\n            _: pass\n    done()\n")).to_equal(0)
+        expect(dv_count("fn q(k: i64):\n    var r = 0\n    match k:\n        1: r += 1\n        _: r = 2\n    done()\n")).to_equal(0)
+        expect(dv_count("fn q(k: i64, a: [i64]):\n    match k:\n        1: a[0]\n        _: a[1]\n    done()\n")).to_equal(0)
+        expect(dv_count("fn q(k: i64):\n    match k:\n        1: pass_do_nothing\n        _: pass_do_nothing\n    done()\n")).to_equal(0)
+
+    it "flags name arms":
+        expect(dv_count("fn q(k: i64, x: i64, y: i64):\n    match k:\n        1: x\n        _: y\n    done()\n")).to_equal(1)
+
+    it "flags field-access arms":
+        expect(dv_count("fn q(k: i64, p: P):\n    if k > 0:\n        p.name\n    else:\n        p.other.name\n    done()\n")).to_equal(1)
+
+    it "flags f-string and interpolated-string arms":
+        expect(dv_count("fn q(k: i64, n: i64):\n    match k:\n        1: f\"a{{n}}\"\n        _: \"b{{n}}\"\n    done()\n")).to_equal(1)
+
+    it "flags arithmetic and comparison arms":
+        expect(dv_count("fn q(k: i64, a: i64, b: i64):\n    match k:\n        1: a + 1\n        _: a == b\n    done()\n")).to_equal(1)
+        expect(dv_count("fn q(k: i64, a: i64, b: i64):\n    if k > 0:\n        a * 2 - b\n    else:\n        a < b and b != 3\n    done()\n")).to_equal(1)
+
+    it "flags array, tuple and named struct literal arms":
+        expect(dv_count("fn q(k: i64):\n    match k:\n        1: [1, 2]\n        _: [3]\n    done()\n")).to_equal(1)
+        expect(dv_count("fn q(k: i64, a: i64):\n    match k:\n        1: (a, 2)\n        _: (3, a)\n    done()\n")).to_equal(1)
+        expect(dv_count("fn q(k: i64, a: i64):\n    match k:\n        1: Point(x: 1, y: a)\n        _: Point(x: 2, y: 3)\n    done()\n")).to_equal(1)
+
+    it "does not flag a struct literal built from a call or positional args":
+        expect(dv_count("fn q(k: i64):\n    match k:\n        1: Point(x: foo())\n        _: Point(x: 2)\n    done()\n")).to_equal(0)
+        expect(dv_count("fn q(k: i64):\n    match k:\n        1: Point(1, 2)\n        _: Point(3, 4)\n    done()\n")).to_equal(0)
+
+    it "keeps the guards for pure-value arms: final value, bound value, multi-line arm":
+        expect(dv_count("fn q(k: i64, x: i64, y: i64) -> i64:\n    match k:\n        1: x\n        _: y\n")).to_equal(0)
+        expect(dv_count("fn q(k: i64, x: i64, y: i64) -> i64:\n    val r = match k:\n        1: x\n        _: y\n    r\n")).to_equal(0)
+        expect(dv_count("fn q(k: i64, x: i64, y: i64):\n    match k:\n        1:\n            foo()\n            x\n        _: y\n    done()\n")).to_equal(0)
+        expect(dv_count("fn q(k: i64, c: bool, x: i64, y: i64) -> i64:\n    if c:\n        match k:\n            1: x\n            _: y\n    else:\n        0\n")).to_equal(0)
 
     it "does not flag a final match followed only by the next function":
         expect(dv_count("fn a(k: i64) -> text:\n    match k:\n        1: \"x\"\n        _: \"y\"\n\nfn b() -> text:\n    \"z\"\n")).to_equal(0)

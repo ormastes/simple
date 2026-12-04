@@ -126,3 +126,20 @@ enclosing blocks up to the `fn` are if/elif/else/for/while blocks, and more
 code follows. A construct followed by an enclosing `else`/`elif` is skipped
 (it may be the final value). Case 2 (typed non-literal arms) and the
 syntax-reference doc note are not done.
+
+### Phase 2 (2026-12-04): pure-value arms
+
+Case 2 is now covered for arms that are clearly values: names, field access
+(`p.name`), f-string / interpolated strings, arithmetic or comparison of
+literals and names, array and tuple literals, and struct literals with named
+args. Calls, method calls, `print`, assignments, `return`, `break`/`continue`,
+`pass*` placeholders, indexing and multi-line arms never fire. The existing
+guards (final expression, bound/returned value, arm-body nesting, following
+`else`/`elif`) are unchanged. Spec grew from 13 to 21 cases (the old "calls or names" case was split: names now flag).
+
+Repo scan (seed run, all 20,860 tracked `src/**/*.spl`, vendor excluded): the
+first widened pass produced exactly 1 hit,
+`src/compiler/70.backend/backend/interpreter_aop_weave.spl:300`, a false
+positive (`case Ok(_): pass_do_nothing` is a deliberate no-op placeholder
+name). The rule now skips names starting with `pass`; the scan then reports 0
+hits. No new real bug found in `src/`.
