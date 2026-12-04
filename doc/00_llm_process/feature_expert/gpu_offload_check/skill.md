@@ -827,7 +827,7 @@ Linux-side Metal prep: `MetalBackend` already reports Unavailable
 `create_requested_backend("metal")` said only `backend unavailable: metal` and
 `probe_backend_viable("metal")` said Failed `init_failed: fell back to cpu`.
 Both now carry Metal's own result (`backend unavailable: metal: <reason>`;
-the viability probe returns `probe_metal()` when it is not initialized), so a
+the viability probe returns `probe_metal()` off Apple hosts), so a
 GUI `backend-unavailable:` frame and a perf spec's "not exercised" note name
 the OS. Spec: `test/01_unit/lib/gc_async_mut/gpu/engine2d/metal_unavailable_reason_spec.spl`.
 Prep already on release before this: 16 MSL kernels whose param structs
