@@ -1,7 +1,7 @@
 # Linux OCI provider: `intent-journal-update-failed` on 15 of 10,000 churn attempts
 
 Date: 2026-12-03
-Status: FIXED (provider residue) / trigger EXTERNAL — host-wide ENOSPC on `/` at 09:43:17; see "Root cause 2026-12-04"
+Status: PARTIAL — the provider residue leak is FIXED; the trigger was EXTERNAL (host-wide ENOSPC on `/` at 09:43:17). See "Root cause 2026-12-04" and "Still open".
 Component: `src/lib/nogc_async_mut/container/providers/linux/oci_runtime_v1.spl`
 (`_write_intent_journal`, `_save_intent`)
 Found by: `test/02_integration/lib/container/oci_scripted_churn_collector_spec.spl`
@@ -266,7 +266,8 @@ durable record existed before the save (`saved_intent.operation_id == ""`), a
 failed PREPARED save now drops that attempt's PREPARED state and binding
 through `_forget_prepared_attempt_v1` (`:1024-1028`, `:1929`). Disk stays
 authoritative, so even if bytes reached disk (`dir-fsync-failed`), the next
-operation re-reads and reconciles them. The fix does not apply in two cases:
+operation re-reads and reconciles them. That case was established by reading
+the code; no example exercises it. The fix does not apply in two cases:
 
 - After an explicit `prepare_pod`, the PREPARED state is kept, because
   recover reconciles from that binding.
@@ -280,7 +281,12 @@ lock files open, data writes fail.
 
 - **Red (base):** 5/6. "releases the implicit prepare..." fails with
   `expected 1 to equal 0` and `expected prepared to equal unknown`.
-- **Green:** 6/6.
+- **Green:** 7/7. A seventh example was added after the A/B table below, and
+  the fix passes 7/7.
+- **The durable-record guard is load-bearing.** If the
+  `saved_intent.operation_id == ""` condition is removed, the seventh example
+  ("keeps a durable record's loaded state...") fails 6/7: the state is lost and
+  the retried create is rejected.
 - **Negative cases kept green:**
   - an explicit prepare keeps its PREPARED state;
   - garbage journal bytes are rejected, the bytes are unchanged, and there are
@@ -311,3 +317,19 @@ seconds.
 - The one resume failure on the fix side came from the live rootless-Podman
   SIGKILL mid-wait example (`native-wait-failed`). The create journal path is
   not involved, and the example passed when re-run.
+
+### Still open
+
+- **Under ENOSPC the provider still fails these attempts, by design.** It
+  fails closed, and a new ENOSPC window will produce the same failures. The
+  fix removes the residue, not the failures.
+- **The churn process's own errno was never observed.** Surfacing it needs a
+  new `rt_*` extern. The ENOSPC trigger is corroborated by rsyslogd on the
+  same volume, not measured in this process.
+- **Per-attempt files grow without bound.** Each attempt leaves `.lock` and
+  `.create.lock`, and nothing prunes them.
+- **Other rejections leave the same residue.** After an implicit prepare,
+  `create` can also be rejected by `previous-native-workload-missing`
+  (`:1010`), a command-build error (`:1018`) or the blocked lane (`:1021`).
+  Each of these leaves the same unreclaimable PREPARED state. None of them
+  was part of this incident.

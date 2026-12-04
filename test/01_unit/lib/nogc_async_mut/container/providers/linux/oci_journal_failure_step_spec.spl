@@ -187,3 +187,34 @@ describe "Linux OCI provider journal failure residue":
         expect(file_read(step_journal(dir, 8))).to_equal(foreign_bytes)
         expect(provider.executor_call_count()).to_equal(0)
         expect(dir_remove_all(dir)).to_equal(true)
+
+    it "keeps a durable record's loaded state when its retry cannot journal":
+        val dir = step_dir()
+        expect(dir).to_not_equal("")
+        val r = step_request(9)
+        val journal = step_journal(dir, 9)
+        # A previous process journaled PREPARED and never reached the engine.
+        val earlier = step_provider(dir)
+        expect(earlier.persist_intent(r, r.operation_id)).to_equal(true)
+        expect(file_atomic_write_mode(journal + ".create.lock", "", 0o600)).to_equal(true)
+        val name = match linux_oci_container_name(r.pod_uid, r.attempt):
+            case Ok(value): value
+            case Err(_): ""
+        val inspect = build_inspect_command(OCI_ENGINE_PODMAN, dir, name).1
+        val missing = ScriptedCommandResultV1(operation: inspect.operation,
+            program: inspect.program, args: inspect.args,
+            stdout: "", stderr: "Error: no such container " + name, exit_code: 125)
+        val provider = step_provider(dir)
+        val base_script = step_script(dir, 9)
+        expect(provider.scripted_reload_v1([missing, missing, base_script[0], base_script[1]])).to_equal(true)
+        expect(package_chmod(dir, 0o500)).to_equal(0)
+        val refused = provider.create(r)
+        expect(package_chmod(dir, 0o700)).to_equal(0)
+        expect(refused.reason).to_equal("intent-journal-write-failed")
+        expect(provider.last_journal_failure_v1()).to_equal("write-failed")
+        expect(provider.state_for(r).phase).to_equal(RUNTIME_PHASE_PREPARED)
+        # The durable record and its binding still reconcile the retry.
+        val created = provider.create(r)
+        expect(created.status).to_equal(RUNTIME_STATUS_OK)
+        expect(created.state.phase).to_equal(RUNTIME_PHASE_CREATED)
+        expect(dir_remove_all(dir)).to_equal(true)
