@@ -758,6 +758,27 @@ separators or `..` and equal comparisons are rejected without publishing.
   `type=submit` label sits in the right column but 37 px of glyph phase
   differ; the mixed probe (input / textarea / submit) is still ~29900 px
   off at 4x and 2603 at 1x (same at 1x on base), undiagnosed.
+- Right-anchored control in a positioned PARENT (2026-12-05, closes the
+  mixed-probe residual above; right_anchor_mixed_controls_chrome159_spec, red
+  0/2 -> 3/3): when the containing block is the parent the main pass places
+  the box from `absolute_outer_width`, whose shrink-to-fit arm measured the
+  control's TEXT max-content (an input's is 0, a select's its label), not the
+  control's intrinsic width, so the box sat that difference right of Chrome
+  (input 177 px, textarea 135, select 21 at 1x). Now an auto-width input /
+  textarea uses `text_control_auto_outer_w` and a select widest option +
+  arrow + frame (min = max content for a control), and the main pass calls
+  `abs_right_anchor_device_dx` after the control's layout (the containing-
+  block pass skips this box). The "select in a relative div already
+  matched" note above was a probe whose label width hid the error. Submit
+  label at k > 1: Chrome pens it from the EXACT left (right edge minus
+  k x (label + frame)), the box from right minus its rounded device width,
+  so the label sits (device_w - exact)/k left of the box column
+  (`_html_draw_ir_right_anchored_label_pen_milli`). Probe `rt2`: 29839 ->
+  0 px at 4x, 2603 -> 630 at 1x. Left: every 1x input / submit label (also
+  in flow, also left-anchored) is ~160-190 px off per control, and a
+  fractional abs control in a positioned parent needs its text pen recorded
+  in the main pass (PR #14302's scope; with it the right-anchored input /
+  textarea rows go to 0 at 4x).
 - Chrome raster tiles (measured 2026-12-04): 256 x 256 with ONE border
   texel, pitch 254. Tile i owns device px [254i + (i>0), 254i + 255) and is
   rastered under clip [254i, 254i + 256); a path not contained in that clip
