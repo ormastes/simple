@@ -29,10 +29,36 @@ scan() {
         grep -qE '\[ -[rf] [^]]*host[.]shs' "$f" || echo "$f"
       done | grep -v '^scripts/lib/' | sed 's|.*/||' | sort -u ) > "$_t/migrated" || :
     ( cd "$_r" && grep -rlF 'host.shs' scripts test 2>/dev/null | sort -u ) > "$_t/aware" || :
+    # copier lines: every `cp` line, plus — in a file that stages from a list
+    # (a `required_files` manifest or a generic copy loop `cp "$src/$rel"
+    # "$stage/$rel"`, sparse selftest trees) — the LIST lines only: a
+    # `for VAR in` line and its `\` continuations, and the body of a
+    # `required_files=` quoted block. Invocations/comments never stage a file.
     ( cd "$_r" && { grep -rnE '(^|[^a-z_])cp[[:space:]]' scripts test 2>/dev/null || :
-        for f in $(grep -rlF 'required_files' scripts test 2>/dev/null || :); do
-            grep -nH '' "$f"
-        done; } ) > "$_t/lines"
+        _lf=$(grep -rlE 'required_files|(^|[^a-z_])cp[[:space:]]+(-[A-Za-z]+[[:space:]]+)*"\$[^"]*"[[:space:]]+"\$' scripts test 2>/dev/null || :)
+        [ -z "$_lf" ] || awk '
+            FNR == 1 { cont = 0; inl = 0 }
+            /^[ \t]*#/ { next }
+            inl { print FILENAME ":" FNR ":" $0; if ($0 ~ /["\047]/) inl = 0; next }
+            cont || /^[ \t]*for[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+in[ \t]/ {
+                print FILENAME ":" FNR ":" $0; cont = ($0 ~ /\\$/); next }
+            /required_files=["\047]/ { print FILENAME ":" FNR ":" $0
+                t = $0; sub(/.*required_files=["\047]/, "", t); inl = (t !~ /["\047]/) }' $_lf
+        } ) > "$_t/lines"
+    # host_* calls inside a QUOTED heredoc: that text is written out and run
+    # later by a fresh shell that never sourced host.shs.
+    ( cd "$_r" && grep -rlE --include='*.shs' "<<-?[[:space:]]*['\"\\\\]" scripts test 2>/dev/null | grep -v -e '^scripts/lib/' -e '^scripts/check/check-host-shs-standalone-copy[.]shs$' || : ) > "$_t/hd"
+    if [ -s "$_t/hd" ]; then
+        ( cd "$_r" && xargs awk '
+            FNR == 1 { d = "" }
+            d != "" { t = $0; sub(/^\t+/, "", t)
+                      if (t == d) { d = ""; next }
+                      if (index($0, "host.shs") || $0 ~ /host_[a-z0-9_]+[ \t]*\(\)/ || $0 ~ /command -v host_/) src = 1
+                      if (!src && $0 ~ /^[^#]*(^|[$][(]|[;&|][ \t]*|^[ \t]*|then[ \t]+|do[ \t]+|!)[ \t]*(host_(unsupported|os|arch|exe_suffix|path_native|path_posix|ncpu|mem_total|mem_free|stat_mtime|stat_size|sed_inplace|readlink_f|symlink|proc_list|kill_pid|sha256_file|timeout))([ \t]|$|[)])/) print FILENAME ":" FNR ": host_* call in quoted heredoc (run by a fresh shell without scripts/lib/host.shs)"
+                      next }
+            match($0, /<<-?[ \t]*[\047"\\][A-Za-z_][A-Za-z0-9_]*/) {
+                d = substr($0, RSTART, RLENGTH); sub(/^<<-?[ \t]*[\047"\\]/, "", d); src = 0 }' < "$_t/hd" ) >> "$_out"
+    fi
     awk -v M="$_t/migrated" -v A="$_t/aware" -v O="$_out" '
         BEGIN { while ((getline l < M) > 0) mig[l] = 1; while ((getline l < A) > 0) aware[l] = 1 }
         {
@@ -75,11 +101,36 @@ selftest() {
     c=$(scan "$_s" "$_s/o3")
     [ ! -s "$_s/o3" ] || { echo "selftest: false positive: $(cat "$_s/o3")" >&2; exit 2; }
     [ "$c" -gt 0 ] || { echo "selftest: clean fixture checked 0 lines" >&2; exit 2; }
+    rm "$_s/test/ok_test.shs"
+    # 4: generic copy loop staging a list that names a migrated script -> FAIL
+    printf 'for rel in scripts/check/mig.shs scripts/check/plain.shs; do\n  cp -p "$root/$rel" "$stage/$rel"\ndone\n' > "$_s/scripts/check/stage.shs"
+    scan "$_s" "$_s/o4" >/dev/null
+    grep -q 'stage.shs:1:' "$_s/o4" || { echo "selftest: generic cp loop offender not flagged" >&2; exit 2; }
+    rm "$_s/scripts/check/stage.shs"
+    # 5: sparse selftest tree (mkdir + list copy via variable) -> FAIL
+    printf 'mkdir -p "$st/scripts/lib"\nfor f in scripts/lib/storage.shs \\\n  scripts/check/mig.shs; do cp "$R/$f" "$st/$f"; done\n' > "$_s/scripts/check/sparse.shs"
+    scan "$_s" "$_s/o5" >/dev/null
+    grep -q 'sparse.shs:3:' "$_s/o5" || { echo "selftest: sparse selftest tree offender not flagged" >&2; exit 2; }
+    rm "$_s/scripts/check/sparse.shs"
+    # 6: host_* call inside a quoted heredoc written to a fixture script -> FAIL;
+    #    unquoted heredoc (expanded by the sourcing parent) -> clean
+    printf "cat > \"\$tmp/v.shs\" <<'EOF'\nh=\$(host_sha256_file f || :)\nEOF\n" > "$_s/test/hd_test.shs"
+    printf 'cat > "$tmp/u.shs" <<EOF\nh=$(host_sha256_file f || :)\nEOF\n' > "$_s/test/hd_ok_test.shs"
+    scan "$_s" "$_s/o6" >/dev/null
+    grep -q 'hd_test.shs:2: host_\* call in quoted heredoc' "$_s/o6" || { echo "selftest: quoted-heredoc host_* call not flagged" >&2; exit 2; }
+    ! grep -q 'hd_ok_test.shs' "$_s/o6" || { echo "selftest: unquoted heredoc false positive" >&2; exit 2; }
+    rm "$_s/test/hd_test.shs" "$_s/test/hd_ok_test.shs"
+    # 7: precision — receipt keys / C identifiers / a heredoc defining its own
+    #    host_os() / an invocation line in a generic-cp file -> all clean
+    printf "cat > \"\$o\" <<'EOF'\nhost_os: linux\nunsigned host_out[2];\nEOF\ncat > \"\$tmp/w.shs\" <<'EOF'\nhost_os() { uname; }\nx=\$(host_os)\nEOF\ncat <<'EOF'\n  1. size (host_stat_size)\nEOF\ncat > \"\$w\" <<'EOF'\nif command -v host_sha256_file >/dev/null; then\n  a=\$(host_sha256_file f)\nfi\nEOF\n" > "$_s/test/hd_fp_test.shs"
+    printf 'cp -p "$root/$rel" "$stage/$rel"\nsh "$root/scripts/check/mig.shs" --x\n# scripts/check/mig.shs is copied elsewhere\nrun_child "a" "scripts/check/mig.shs"\ng="$root/scripts/check/mig.shs"\n' > "$_s/scripts/check/inv.shs"
+    scan "$_s" "$_s/o7" >/dev/null
+    [ ! -s "$_s/o7" ] || { echo "selftest: precision false positive: $(cat "$_s/o7")" >&2; exit 2; }
     rm -rf "$_s"
 }
 
 selftest
-[ "$selftest_only" = 0 ] || { echo "PASS — selftest (3 scans, 6 fixtures)"; exit 0; }
+[ "$selftest_only" = 0 ] || { echo "PASS — selftest (7 scans, 18 fixtures)"; exit 0; }
 
 out=$(mktemp)
 checked=$(scan "$root" "$out")
