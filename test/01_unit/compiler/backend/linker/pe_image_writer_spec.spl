@@ -148,3 +148,27 @@ describe "internal PE32+ image writer":
     it "aligns headers, sections, and images upward":
         expect(pe_align_up(513, 512)).to_equal(1024)
         expect(pe_align_up(4096, 4096)).to_equal(4096)
+
+    it "copies a multiblock section without overwriting its adjacent raw padding":
+        step("Place 513 nonuniform bytes between an executable section and virtual-only BSS")
+        var payload: [u8] = [0u8; 513]
+        for i in 0..513:
+            payload[i] = ((i + 37) % 251) as u8
+        val data = PeImageSection(name: ".rdata", virtual_address: 0x2000,
+            virtual_size: 800, data: payload, characteristics: 0x40000040)
+        val bss = PeImageSection(name: ".bss", virtual_address: 0x3000,
+            virtual_size: 90, data: [], characteristics: 0xc0000080)
+        val bytes = pe_write_amd64_console([_tiny_text_section(), data, bss], 0x1000).unwrap()
+        val sections = pe_inspect(bytes).unwrap().sections
+        step("Read the initialized bytes and zero padding through the emitted section table")
+        val start = sections[1].raw_pointer
+        expect(bytes[sections[0].raw_pointer] as i64).to_equal(0xc3)
+        expect(bytes[start - 1] as i64).to_equal(0)
+        expect(sections[1].raw_size).to_equal(1024)
+        for i in 0..513:
+            expect(bytes[start + i] as i64).to_equal((i + 37) % 251)
+        for i in 513..1024:
+            expect(bytes[start + i] as i64).to_equal(0)
+        expect(bytes.len()).to_equal(start + 1024)
+        expect(sections[2].raw_pointer).to_equal(0)
+        expect(sections[2].raw_size).to_equal(0)
