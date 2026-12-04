@@ -87,6 +87,30 @@ separators or `..` and equal comparisons are rejected without publishing.
   (engine_lcd_text_surface_edge_spec). The Vulkan font kernel
   (`shaders/font_atlas_batch.comp`, quad-level gate) still drops such quads to
   gray.
+- Gray glyphs (k=4 body text, 64 device px, above the LCD cutoff) must take
+  their quarter phase from whole font-unit pens, not milli pens: a unit is
+  31.25 milli there, so a pen on an exact quarter tie (`e` of
+  `<code>button</code> values`, 526.375 device px) read 526.374... and rounded
+  DOWN where Chrome (SkFixed + 1/8, floor) rounds up
+  (`font_renderer.spl` `_lcd_apply_pen_phases`, `gray_units`;
+  gray_glyph_unit_pen_tie_k4_chrome159_spec). 2026-12-04, seed f43f68c218e,
+  catalog 4x px: forms-media 4085 -> 2025, overview 581 -> 270, others and
+  all of 1x identical; Chrome-GPU column overview 695 -> 383, forms-media
+  4021 -> 1963 (vs 2026-12-03 GPU frames: no X display here for a fresh GPU
+  leg). Remaining forms-media 4x clusters (2025 px): checkbox/radio
+  edge AA and checkmark geometry (387 px, `chrome_checkable_spans` 8x8
+  supersampled coverage vs Skia analytic AA), the `Exercise controls`
+  white-on-#4f46e5 label (986 px: every glyph edge 10-20 levels heavier than
+  Chrome, same pen; suspect the gray-text gamma/contrast preblend for a light
+  text color), other text.
+- Diagnosis recipe for a 4x page cluster: tile the diff (64 device px),
+  crop chrome|simple|diff panels to PNG (`common.image.png_encode`), then
+  bisect with a one-line HTML probe per variant (one row per 24 px line) at
+  `--force-device-scale-factor=4`. A whole-glyph outline pair one quarter px
+  apart is a pen-phase tie; compute the exact pen in font units to confirm.
+- Trap: never revert a source file to measure base while a gate runs in the
+  background from the same worktree; `src/lib` is read as source at every
+  process start, so pages rendered in that window mix base and head.
 - Mid-line pen origins are LayoutUnit sums; milli-px carries drift about half a
   milli per item unless snapped (inline_pen_origin_layout_unit_drift_chrome159_spec).
 
