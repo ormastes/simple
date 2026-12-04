@@ -916,3 +916,8 @@ Results: `doc/03_plan/agent_tasks/orchestrator_native_qual_diag_20261204.md`.
 - 103 of the 108 `test/03_system` specs in the qualification list have no `# @cover`
   header and are refused before execution (`COVER ADMISSION FAILED`, rc 2) by the
   P4 test runner; `--no-cover-check` is diagnostic only and the runner never passes it.
+- Trap (2026-12-05, P4 `takeover12`): `simple test` runs its `run` child in its OWN sibling
+  `systemd-run` scope, copying the ancestor's `MemoryMax`/`swap.max`. An outer scope's
+  `memory.peak` therefore excludes the spec child; read GNU time's `%M` or the child scope.
+- Trap: on an rc 124 lane timeout the runner's `peak_rss_kb` is the `simple test` parent
+  (~1.5 GB) while the child was seen at 7.1 GB; treat it as unknown, not as the spec's peak.

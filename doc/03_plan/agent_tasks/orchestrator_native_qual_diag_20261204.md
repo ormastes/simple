@@ -272,11 +272,11 @@ process. `oom_kill` was 0 for every run below unless stated.
 ### The six previously capped rows
 
 On P4 `final5`/`final6` each of these was OOM-killed or errored at 10-18 GiB.
-On `takeover12` every one now finishes at about 2 GB.
+On `takeover12` every one finishes under the 8G cap: largest process 1.6-4.9 GB (pipeline_runner 4.9 GB), none OOM-killed.
 
 | row | spec | verdict | proc / cgroup peak | wall | cause |
 |---|---|---|---|---|---|
-| pipeline_runner | `test/02_integration/app/ci/pipeline_runner_spec.spl` | **FAIL** 6/8 | 4.89 GB / 1.97 GB | 222 s | (a) `cleanup_container_runtime_state` on a regular-file path reports cleanup success (expected `create failed; runtime-state-cleanup-failed`); (b) native-container job receipt is `BLOCKED`, attempt 0, exit -1, although `probe_container_lane()` on the same binary says `available=true reason=podman present, its rootless user namespace maps subordinate ids` (so not host privilege) |
+| pipeline_runner | `test/02_integration/app/ci/pipeline_runner_spec.spl` | **FAIL** 6/8 | 4.89 GB / 1.97 GB | 222 s | (a) `cleanup_container_runtime_state` on a regular-file path reports cleanup success (expected `create failed; runtime-state-cleanup-failed`); (b) native-container job receipt is `BLOCKED`, attempt 0, exit -1, although `probe_container_lane()` on the same binary says `available=true reason=podman present, its rootless user namespace maps subordinate ids`. Host privilege was also checked: `podman run --rm --memory 64m --cpus 0.5 busybox:1.36` inside the same kind of 8G scope printed `mem=67108864 cpu=50000 100000`, rc 0, so cgroup delegation for the limits works and this is not host privilege |
 | oci_runtime_v1 | `test/01_unit/lib/nogc_async_mut/container/providers/linux/oci_runtime_v1_spec.spl` | **FAIL** 7 pass, then file error | 1.75 GB / 1.97 GB | 173 s | `run`: `Interpret error ...: invalid operands for + at :0:0` after example 8 (seed 27/27 on 2026-12-03, per the TODO 194 doc; not re-run at 5f73c81b) |
 | oci_restart_recover_live | `test/02_integration/lib/container/oci_restart_recover_live_spec.spl` | **FAIL** 0/1 | 1.98 GB / 1.97 GB | 196 s | `run`: `panic: path_absolute: cannot make '/proc/self/exe' absolute: current directory unreadable` — `rt_path_absolute` (`-> text?`) returns nil for an absolute path. Tree skew: the interpreter `rt_path_*` arms landed in 19fe45a9aab, after the binary source 0353b6db094 (seed 4/4 on 2026-12-03) |
 | caret_controller_cli_acceptance | `test/03_system/app/orchestrator/feature/caret_controller_cli_acceptance_spec.spl` | **BLOCKED** 6/6 (fixture) | 1.93 GB / 1.99 GB | 200 s | `compiled llm_caret + simple_orchestrator acceptance inputs unset: SIMPLE_CARET_ACCEPTANCE_BINARY, ..._SHA256, SIMPLE_ORCHESTRATOR_ACCEPTANCE_BINARY, ..._SHA256, ..._ARTIFACT_ROOT`. The final6 `field access on non-struct value` is gone |
@@ -296,10 +296,13 @@ stricter).
 | binary | test child | tree | verdict |
 |---|---|---|---|
 | P4 final5/final6 (2026-12-01) | 11.05 GB, then 3.29 GB after the manifest fix | 6.37 GB (test-db side lane 6.3 GB) | 2/2 |
-| `takeover12` (this run) | **0.97 GB** (runner `peak_rss=968144KiB`) | **2.05 GB** cgroup peak, 1.51 GB largest process | 2/2, `outcome=OK`, 124 s |
+| `takeover12` (this run) | **0.97 GB** (runner `peak_rss=968144KiB`) | outer scope 2.05 GB (excludes the child, which runs in a sibling scope) plus child 0.97 GB: upper bound **about 3.0 GB** | 2/2, `outcome=OK`, 124 s |
 
-The large orchestrator closures that needed ~18 GB now peak at 1.6-2.1 GB
-(table above). The "near 3 GB" acceptance is met on this binary. The row stays
+The six capped rows that needed ~18 GB now finish under 8G (largest process
+1.6-4.9 GB), but other orchestrator specs reach 5.7-7.6 GB (cited and inventory
+tables below), and the specs that hit the lane timeout did not report their
+child peak. The "near 3 GB" acceptance for tiny_spec is met on this binary
+(upper bound about 3.0 GB). The row stays
 open: the binary is diagnostic, and the `text_accum_release_v1` class fix is
 not in its source, so that fix's native RSS is still unmeasured.
 
@@ -347,7 +350,10 @@ saw.
 | `host_identity_v1_spec` | FAIL rc 1 | 1,692,404 | 195 s | N1 (`unwrap of Err`, `host-identity-public-encoding`) |
 | `server_ssh_v1_spec` | FAIL rc 1 | 1,539,372 | 175 s | child error not captured |
 
-`CRASH` here is the runner's class for rc 124 (timeout), not a signal. No
+`CRASH` here is the runner's class for rc 124 (timeout), not a signal. For a
+timed-out spec the reported `peak_rss_kb` (~1.52 GB) is the test PARENT only:
+the `run` child's peak is lost (one was seen live at 7.1 GB and still growing),
+so a timeout may hide an approach to the 8G cap (N7). No
 spec was OOM-killed (on final5, 21 of 35 were). No crash at address 0.
 
 **488 inventory (census, NOT complete): 6 of 127 run** (unit lines first, one
@@ -363,7 +369,8 @@ One failing cited spec already makes 488 FAIL, so this is a census only.
 | `controller_authority_host_action_v1_spec` | CRASH rc 124 | 1,519,704 | 992 s |
 | `controller_authority_issue_v1_spec` | CRASH rc 124 | 1,524,128 | 993 s |
 
-All 6 OOM-killed at 10 GiB on final5. On takeover12 none is OOM-killed, but
+All 6 OOM-killed at 10 GiB on final5. On takeover12 none is OOM-killed
+(the CRASH rows' `peak_rss_kb` is the test parent only, see N7), but
 the interpreter is too slow for the runner's 900 s aggregate lane budget
 (N6 below). 121 specs were not run.
 
@@ -376,8 +383,8 @@ compiled peer, so the ssh round trip was NOT RUN.
 
 **487 Caret SSH inspect request** — request half: **FAIL (timeout).**
 `caret_configured_ssh_gateway_spec` run directly hit
-`aggregate-lane-timeout budget_ms=900302` (rc 124, 978 s, 1.52 GB). It no
-longer OOMs (final5: 18.87 GB). The round-trip half is blocked as 489.
+`aggregate-lane-timeout budget_ms=900302` (rc 124, 978 s; 1.52 GB is the test parent, the child peak was not captured).
+It was not OOM-killed at 8G (final5: OOM at 18.87 GB). The round-trip half is blocked as 489.
 
 **485 / 486 guest** (`check-linux-orchestrator-host-qemu.shs --run-specs`,
 `QEMU_MEM=6G` so QEMU fits inside the 8G scope, `ORCH_SPEC_TIMEOUT=900`,
@@ -423,13 +430,20 @@ privilege was refused: KVM, podman and the guest all worked.
   success** (pipeline_runner example 2): the retained-path branch is not
   taken. Not isolated.
 
-- **N6 900 s aggregate lane timeout is now the dominant class.** 10 of the
-  15 runner-driven specs (cited + inventory) plus the 487 spec stop at
+- **N6 900 s aggregate lane timeout is now the dominant class.** 9 of the
+  15 runner-driven specs (4 cited, 5 inventory) plus the 487 spec stop at
   `aggregate-lane-timeout budget_ms=~900300` with no OOM. One child was seen
   live at 7.1 GB and still CPU-bound at 13 min. Seed wall times for these specs were not
   measured in this run. This is the interpreter-throughput side of the P4
   binary, not a spec failure. Compare with the seed per spec before raising
   the budget.
+
+- **N7 (harness) the runner's `peak_rss_kb` under-reports on a lane
+  timeout.** It reports ~1.52 GB, the `simple test` parent, while the `run`
+  child (in its own sibling scope) was seen live at 7.1 GB; on rc 124 the
+  child's rusage never reaches GNU time. #14200 added `peak_rss_kb` to make
+  memory verdicts trustworthy, so on a timeout the field should say
+  `unknown` or read the child scope's `memory.peak`.
 
 N3-N5 may also be tree skew: four interpreter-ABI commits landed between the
 binary source 0353b6db094 and 5f73c81b490 (0672fac55db, 499091aad37,
