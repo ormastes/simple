@@ -641,6 +641,71 @@ impl MirLowering:
             return false
         true
 
+    me copy_struct_arg_for_generic_param_v1(callee_symbol: SymbolId, arg_index: i64, arg_value: HirExpr, arg_local: LocalId) -> LocalId:
+        """Site J at the CALL site for a generic parameter, twin of the seed's
+        copy_struct_args_for_erased_params (PR #13438). A type parameter erases
+        the callee's entry copy: `fn gen<T>(x: T) -> T: x` returned the
+        caller's own storage. The caller knows the argument type, so it copies
+        a value-struct argument bound to a callee `T` parameter. Fails closed
+        (no copy) unless the callee HIR is in this module and unique by name,
+        the parameter is declared `T` (never `any`/unannotated), non-`mut`,
+        and not a read-only leaf. Class, scalar and text arguments, fresh
+        constructor arguments, indirect calls and named arguments are left
+        alone."""
+        if callee_symbol.id < 0 or arg_index < 0:
+            return arg_local
+        # Cheap gate before scanning the module: the declared slot is a type parameter.
+        val slots: [HirType] = self.resolved_call_hir_param_types(callee_symbol)
+        if arg_index >= slots.len():
+            return arg_local
+        match slots[arg_index].kind:
+            case HirTypeKind.TypeParam(_, _): ()
+            case _: return arg_local
+        var callee: HirFunction? = None
+        var same_name_count = 0
+        var index = 0
+        val module_functions: [HirFunction] = self.lower_emit_fn_values
+        while index < module_functions.len():
+            val candidate: HirFunction = module_functions[index]
+            index = index + 1
+            if candidate.symbol.id == callee_symbol.id:
+                callee = Some(candidate)
+        if not callee.?:
+            return arg_local
+        val fn_: HirFunction = callee.unwrap()
+        if fn_.is_method or fn_.is_extern or arg_index >= fn_.params.len():
+            return arg_local
+        # Co-compiled same-name definitions: the body read here may not be the callee's.
+        for other in module_functions:
+            if other.name == fn_.name:
+                same_name_count = same_name_count + 1
+        if same_name_count != 1:
+            return arg_local
+        val param = fn_.params[arg_index]
+        match param.type_.kind:
+            case HirTypeKind.TypeParam(_, _): ()
+            case _: return arg_local
+        if param.is_mutable:
+            return arg_local
+        var any_mut_param = fn_.is_mutable or fn_.is_async
+        for p in fn_.params:
+            if p.is_mutable:
+                any_mut_param = true
+        if not any_mut_param and struct_param_read_only_leaf_v1(fn_.body, param.symbol.id, self.symbols):
+            return arg_local
+        # A fresh constructor result has no other name yet: nothing to alias.
+        if self.rsf_fresh_ctor_layout_key_v1(arg_value) != "":
+            return arg_local
+        var layout_key = ""
+        if self.struct_value_syms.has(arg_local.id):
+            layout_key = self.struct_value_syms[arg_local.id]
+        elif arg_value.has_type_:
+            layout_key = self.rsf_value_struct_layout_key_v1(arg_value.type_)
+        if layout_key == "" or self.class_type_names.has(layout_key):
+            return arg_local
+        val copied = self.maybe_copy_struct_value(arg_local, Some(layout_key), true)
+        copied ?? arg_local
+
     fn rsf_param_keeps_entry_copy_v1(fn_: HirFunction, param_idx: i64, expected_layout: text) -> bool:
         val param = fn_.params[param_idx]
         var fn_has_mut_param = fn_.is_mutable or fn_.is_async

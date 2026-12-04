@@ -148,12 +148,20 @@ decision of 2026-11-29; fixed, see
   `struct_param_copy_escapes` would rarely allow it anyway). Same cost as the
   concrete path (see Cost).
 - **Stage 2 not run** for this change (box busy).
-- **Pure-Simple twin (not probed; needs a Stage 2 build).** Same shape:
-  `src/compiler/50.mir/_MirLowering/function_lowering.spl:1188` copies only a
-  parameter whose HIR type is `Named(struct)`; a `T` parameter is
-  `HirTypeKind.TypeParam` and falls to `case _` (`:1284`), and the call
-  lowering (`src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl:10699`,
-  `lower_call`) makes no caller-side copy.
+- **Pure-Simple twin: MIR-level fix landed, Stage 2 not run.** The call-site
+  copy is `copy_struct_arg_for_generic_param_v1`
+  (`src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl`), called from
+  the direct-call argument loop of `lower_call`
+  (`src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl`). Same
+  rule and fail-closed limits as the seed: callee HIR visible in this module
+  (`lower_emit_fn_values`) and unique by name, parameter declared `T`
+  (`HirTypeKind.TypeParam`, never `any`/unannotated), not `mut`, read-only-leaf
+  elision kept, class/scalar/text untouched; no copy for named args, indirect
+  calls, methods, externs or thread-boundary calls. One deliberate difference:
+  a fresh struct-literal/constructor argument is not copied (nothing aliases it).
+  Spec: `test/01_unit/compiler/50.mir/generic_struct_arg_call_site_copy_spec.spl`
+  (MIR Aggregate count; red 6/7 before, 7/7 after). Native execution of
+  `gen(a)` is unverified until a Stage 2 build.
 
 ## Not the fix
 
