@@ -10,6 +10,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_te
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout.{LayoutResult, style_text_advance, style_space_advance, style_line_h, style_text_line_advance_width_with, text_line_aligned_x, text_line_needs_paint_width, text_rtl_run_starts_box, text_line_box_dx, text_line_box_w, style_run_byte_advances, compute_style_wrap_ranges, compute_wrap_ranges, ellipsize_text_for_width}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{font_milli_round_px, spaced_advances_milli, spaced_extra_milli, spaced_glyph_xs_milli, backdrop_blur_milli, HNode, font_milli_of, web_argb, attr_value, parse_color, parse_color_any, parse_int, decl_get, svg_number_milli, svg_view_box_milli, simple_web_backdrop_admission, _wsc_on, _wsc_now_us, _wlay_add, attr_present, web_font_style_trace_enabled}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, SIMPLE_WEB_STICKY_TOP_AUTO, _html_text_language, split_top_level_commas, text_indent_exact_milli, text_indent_round_px}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_types.{renderer_default_style}
 use std.gc_async_mut.gpu.browser_engine.simple_web_css_box_effects.{parse_box_shadow_layers}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_primitives.{radial_gradient_box_paintable, radial_gradient_box_geometry, BackgroundGradientLayer, background_gradient_layers_paintable, background_gradient_layers, background_gradient_box_rects, linear_gradient_line_q10_at_angle, background_gradient_clip_shape, border_dash_runs, border_dash_aa_runs, border_color_at_coverage, border_dot_row_spans, border_rounded_dash_spans, _rounded_dash_style, _rounded_solid_sides, ClipRect, clip_intersect, clamp_corner_radius}
 use std.gc_async_mut.gpu.browser_engine.simple_web_bidi_text.{apply_text_transform_for_paint, bidi_visual_text_for_style}
@@ -48,6 +49,8 @@ fn _html_draw_ir_clamp_i64(value: i64, low: i64, high: i64) -> i64:
     value
 
 fn _html_draw_ir_wm_fallback_color(node: HNode, st: Style) -> u32:
+    if not node.attrs_raw.contains("data-wm-theme-fallback"):
+        return st.bg
     val wm_fallback = attr_value(
         node.attrs_raw, "data-wm-theme-fallback").trim().lower()
     if wm_fallback != "solid-material":
@@ -77,7 +80,153 @@ fn _text_decoration_line_text(st: Style) -> text:
     out
 
 
+val _STYLE_PROPS_CACHE_SLOTS: i32 = 128
+var _style_props_cache_ready: bool = false
+var _style_props_cache_set: [bool] = []
+var _style_props_cache_hash: [i64] = []
+var _style_props_cache_st: [Style] = []
+var _style_props_cache_vals: [[DrawIrStyleProp]] = []
+var _style_props_cache_clock: i32 = 0
+
+fn _style_props_cache_ensure():
+    if _style_props_cache_ready:
+        return
+    val empty_st = renderer_default_style()
+    var i: i32 = 0
+    while i < _STYLE_PROPS_CACHE_SLOTS:
+        _style_props_cache_set.push(false)
+        _style_props_cache_hash.push(0)
+        _style_props_cache_st.push(empty_st)
+        var empty_props: [DrawIrStyleProp] = []
+        _style_props_cache_vals.push(empty_props)
+        i = i + 1
+    _style_props_cache_ready = true
+
+fn _style_props_cache_sig(st: Style) -> i64:
+    var h: i64 = (st.bg as i64) * 1000003 + (st.fg as i64) * 131 + (st.font_size as i64) * 977
+    h = h * 31 + (st.display.byte_len() as i64) + (st.font_family.byte_len() as i64) * 17
+    h = h * 31 + (st.width_px as i64) * 7 + (st.height_px as i64) * 13 + (st.margin_t as i64) * 19 + (st.margin_b as i64) * 23
+    h = h * 31 + (st.pad_l as i64) * 29 + (st.pad_t as i64) * 37 + (st.pad_r as i64) * 41 + (st.pad_b as i64) * 43
+    h = h * 31 + (st.border_l as i64) * 47 + (st.border_t as i64) * 53 + (st.border_radius_px as i64) * 59
+    h = h * 31 + (if st.bold: 3 else: 1) + (if st.font_style_italic: 5 else: 0) + (st.z_index as i64) * 61
+    h = h * 31 + (st.text_align.byte_len() as i64) * 67 + (st.line_height_px as i64) * 71
+    h = h * 31 + (st.box_geometry_raw_tokens.len() as i64) * 73
+    if h < 0: 0 - h else: h
+
+fn _style_props_template_eq(a: Style, b: Style) -> bool:
+    if a.bg != b.bg or a.fg != b.fg or a.display != b.display:
+        return false
+    if a.font_size != b.font_size or a.font_size_milli != b.font_size_milli or a.line_height_px != b.line_height_px:
+        return false
+    if a.font_family != b.font_family or a.resolved_font_identity != b.resolved_font_identity:
+        return false
+    if a.bold != b.bold or a.font_style_italic != b.font_style_italic or a.direction_rtl != b.direction_rtl:
+        return false
+    if a.width_px != b.width_px or a.height_px != b.height_px or a.min_width_px != b.min_width_px or a.max_width_px != b.max_width_px or a.min_height_px != b.min_height_px or a.max_height_px != b.max_height_px:
+        return false
+    if a.pad_l != b.pad_l or a.pad_t != b.pad_t or a.pad_r != b.pad_r or a.pad_b != b.pad_b:
+        return false
+    if a.margin_l != b.margin_l or a.margin_t != b.margin_t or a.margin_r != b.margin_r or a.margin_b != b.margin_b:
+        return false
+    if a.border_l != b.border_l or a.border_t != b.border_t or a.border_r != b.border_r or a.border_b != b.border_b:
+        return false
+    if a.border_style_l != b.border_style_l or a.border_style_t != b.border_style_t or a.border_style_r != b.border_style_r or a.border_style_b != b.border_style_b:
+        return false
+    if a.border_radius_px != b.border_radius_px or a.border_radius_tl_px != b.border_radius_tl_px or a.border_radius_tr_px != b.border_radius_tr_px or a.border_radius_br_px != b.border_radius_br_px or a.border_radius_bl_px != b.border_radius_bl_px:
+        return false
+    if a.border_color_t != b.border_color_t or a.border_color_r != b.border_color_r or a.border_color_b != b.border_color_b or a.border_color_l != b.border_color_l:
+        return false
+    if a.outline_w != b.outline_w or a.outline_color != b.outline_color or a.outline_offset_px != b.outline_offset_px or a.outline_offset_milli != b.outline_offset_milli:
+        return false
+    if a.z_index != b.z_index or a.visibility_hidden != b.visibility_hidden or a.content_visibility_hidden != b.content_visibility_hidden:
+        return false
+    if a.position_sticky != b.position_sticky or a.position_absolute != b.position_absolute or a.position_relative != b.position_relative:
+        return false
+    if a.left_px != b.left_px or a.top_px != b.top_px or a.right_px != b.right_px or a.bottom_px != b.bottom_px:
+        return false
+    if a.text_align != b.text_align or a.text_align_last != b.text_align_last or a.text_justify != b.text_justify:
+        return false
+    if a.flex_direction != b.flex_direction or a.flex_wrap != b.flex_wrap or a.justify_content != b.justify_content or a.align_items != b.align_items or a.align_self != b.align_self:
+        return false
+    if a.grid_template_columns != b.grid_template_columns or a.grid_template_rows != b.grid_template_rows or a.grid_column != b.grid_column or a.grid_row != b.grid_row:
+        return false
+    if a.background_gradient_from != b.background_gradient_from or a.background_gradient_to != b.background_gradient_to or a.background_gradient_angle_deg != b.background_gradient_angle_deg or a.background_gradient_is_radial != b.background_gradient_is_radial:
+        return false
+    if a.background_clip != b.background_clip or a.background_attachment != b.background_attachment or a.background_repeat != b.background_repeat or a.background_size_w_px != b.background_size_w_px or a.background_size_h_px != b.background_size_h_px or a.background_position_x_px != b.background_position_x_px or a.background_position_y_px != b.background_position_y_px or a.bg_layers_raw != b.bg_layers_raw or a.background_origin != b.background_origin:
+        return false
+    if a.box_shadow_color != b.box_shadow_color or a.box_shadow_x_px != b.box_shadow_x_px or a.box_shadow_y_px != b.box_shadow_y_px or a.box_shadow_blur_px != b.box_shadow_blur_px:
+        return false
+    if a.letter_spacing_px != b.letter_spacing_px or a.word_spacing_px != b.word_spacing_px or a.caret_color != b.caret_color or a.accent_color != b.accent_color or a.cursor != b.cursor or a.hyphens != b.hyphens or a.line_break != b.line_break or a.overflow_wrap != b.overflow_wrap or a.resize != b.resize or a.table_layout != b.table_layout or a.border_collapse != b.border_collapse or a.border_spacing_x_px != b.border_spacing_x_px or a.border_spacing_y_px != b.border_spacing_y_px or a.caption_side != b.caption_side or a.vertical_align != b.vertical_align or a.tab_size != b.tab_size or a.unicode_bidi != b.unicode_bidi or a.word_break != b.word_break or a.writing_mode != b.writing_mode or a.text_orientation != b.text_orientation or a.text_combine_upright != b.text_combine_upright:
+        return false
+    if a.text_decoration_color != b.text_decoration_color or a.text_decoration_underline != b.text_decoration_underline or a.text_decoration_overline != b.text_decoration_overline or a.text_decoration_line_through != b.text_decoration_line_through or a.text_indent_px != b.text_indent_px or a.text_overflow_ellipsis != b.text_overflow_ellipsis or a.text_shadow_color != b.text_shadow_color or a.text_shadow_x_px != b.text_shadow_x_px or a.text_shadow_y_px != b.text_shadow_y_px or a.text_transform != b.text_transform or a.text_decoration_style != b.text_decoration_style or a.text_decoration_thickness_px != b.text_decoration_thickness_px or a.text_underline_offset_px != b.text_underline_offset_px or a.text_underline_position != b.text_underline_position:
+        return false
+    if a.font_size_adjust != b.font_size_adjust or a.font_palette != b.font_palette or a.font_feature_settings != b.font_feature_settings or a.font_language_override != b.font_language_override or a.font_variation_settings != b.font_variation_settings or a.font_variant != b.font_variant or a.font_variant_alternates != b.font_variant_alternates or a.font_variant_caps != b.font_variant_caps or a.font_variant_east_asian != b.font_variant_east_asian or a.font_variant_emoji != b.font_variant_emoji or a.font_variant_ligatures != b.font_variant_ligatures or a.font_variant_numeric != b.font_variant_numeric or a.font_variant_position != b.font_variant_position or a.font_kerning != b.font_kerning or a.font_optical_sizing != b.font_optical_sizing or a.font_stretch != b.font_stretch or a.font_width != b.font_width or a.font_synthesis != b.font_synthesis or a.font_synthesis_small_caps != b.font_synthesis_small_caps or a.font_synthesis_position != b.font_synthesis_position or a.font_synthesis_style != b.font_synthesis_style or a.font_synthesis_weight != b.font_synthesis_weight:
+        return false
+    if a.transition_property != b.transition_property or a.transition_duration_ms != b.transition_duration_ms or a.transition_delay_ms != b.transition_delay_ms or a.transition_timing_function != b.transition_timing_function or a.animation_name != b.animation_name or a.animation_duration_ms != b.animation_duration_ms or a.animation_delay_ms != b.animation_delay_ms or a.animation_timing_function != b.animation_timing_function or a.animation_iteration_count != b.animation_iteration_count or a.animation_direction != b.animation_direction or a.animation_fill_mode != b.animation_fill_mode or a.animation_play_state != b.animation_play_state:
+        return false
+    if a.transform_origin != b.transform_origin or a.transform_box != b.transform_box or a.transform_style != b.transform_style or a.transform_raw != b.transform_raw or a.translate_raw != b.translate_raw or a.scale_raw != b.scale_raw or a.rotate_raw != b.rotate_raw:
+        return false
+    if a.box_geometry_unresolved != b.box_geometry_unresolved or a.image_rendering != b.image_rendering or a.object_fit != b.object_fit or a.object_position != b.object_position:
+        return false
+    if a.will_change != b.will_change or a.color_adjust != b.color_adjust or a.forced_color_adjust != b.forced_color_adjust or a.print_color_adjust != b.print_color_adjust or a.orphans != b.orphans or a.widows != b.widows:
+        return false
+    if a.background_gradient_stop_colors.len() != 0 or b.background_gradient_stop_colors.len() != 0 or a.background_gradient_stop_positions.len() != 0 or b.background_gradient_stop_positions.len() != 0:
+        return false
+    if a.box_geometry_raw_tokens != b.box_geometry_raw_tokens:
+        return false
+    if a.backdrop_filter_raw != "" or b.backdrop_filter_raw != "" or a.box_shadow_raw != "" or b.box_shadow_raw != "":
+        return false
+    true
+
 fn _html_draw_ir_style_props(node: HNode, st: Style) -> [DrawIrStyleProp]:
+    val trace_on = web_font_style_trace_enabled()
+    val has_wm_theme = node.attrs_raw.contains("data-wm-theme-")
+    val can_cache = (
+        not trace_on and
+        not has_wm_theme and
+        st.backdrop_filter_raw == "" and
+        st.box_shadow_raw == "" and
+        st.background_gradient_stop_colors.len() == 0 and
+        st.background_gradient_stop_positions.len() == 0 and
+        node.tag != "hr" and node.tag != "fieldset"
+    )
+    if can_cache:
+        _style_props_cache_ensure()
+        val sig = _style_props_cache_sig(st)
+        val s0 = ((sig % 64) as i32) * 2
+        val s1 = s0 + 1
+        var hit = -1
+        if _style_props_cache_set[s0] and _style_props_cache_hash[s0] == sig and _style_props_template_eq(_style_props_cache_st[s0], st):
+            hit = s0
+        elif _style_props_cache_set[s1] and _style_props_cache_hash[s1] == sig and _style_props_template_eq(_style_props_cache_st[s1], st):
+            hit = s1
+        if hit >= 0:
+            var cached = _style_props_cache_vals[hit]
+            cached[4] = draw_ir_style_prop("tag", node.tag)
+            cached[5] = draw_ir_style_prop("id", node.id_attr)
+            cached[6] = draw_ir_style_prop("class", node.class_attr)
+            return cached
+        val built = _html_draw_ir_style_props_uncached(node, st, trace_on, false)
+        val victim = if not _style_props_cache_set[s0]:
+            s0
+        elif not _style_props_cache_set[s1]:
+            s1
+        else:
+            val v = s0 + (_style_props_cache_clock & 1)
+            _style_props_cache_clock = _style_props_cache_clock + 1
+            v
+        _style_props_cache_set[victim] = true
+        _style_props_cache_hash[victim] = sig
+        _style_props_cache_st[victim] = st
+        _style_props_cache_vals[victim] = built
+        var out = built
+        out[4] = draw_ir_style_prop("tag", node.tag)
+        out[5] = draw_ir_style_prop("id", node.id_attr)
+        out[6] = draw_ir_style_prop("class", node.class_attr)
+        return out
+    _html_draw_ir_style_props_uncached(node, st, trace_on, has_wm_theme)
+
+fn _html_draw_ir_style_props_uncached(node: HNode, st: Style, trace_on: bool, has_wm_theme: bool) -> [DrawIrStyleProp]:
     # Level-gated consumption-site trace (default off), joining the
     # SIMPLE_TRACE_FONT_STYLE family already landed in
     # simple_web_html_layout_renderer_core.spl. This is the CONSUMER named in
@@ -87,18 +236,18 @@ fn _html_draw_ir_style_props(node: HNode, st: Style) -> [DrawIrStyleProp]:
     # node's identity next to the Style it was PAIRED WITH answers whether the
     # marker node receives a wrong Style, or a different node's Style entry
     # (an index/ordering mismatch in the paint-order/visible-node filters).
-    if web_font_style_trace_enabled():
+    if trace_on:
         val trace_id: text = attr_value(node.attrs_raw, "id")
         val trace_class: text = attr_value(node.attrs_raw, "class")
         val trace_is_marker: bool = trace_id.contains("vector-font-evidence")
         if trace_is_marker or st.font_family.contains("Bungee") or st.resolved_font_identity.contains("Bungee"):
             print "draw_ir_style_props_pairing tag={node.tag} id={trace_id} class={trace_class} marker={trace_is_marker} font_family={st.font_family} font_size={st.font_size} identity={st.resolved_font_identity}"
-    val wm_fallback = attr_value(node.attrs_raw, "data-wm-theme-fallback")
+    val wm_fallback = if has_wm_theme: attr_value(node.attrs_raw, "data-wm-theme-fallback") else: ""
     val wm_solid_fallback = wm_fallback == "solid-material"
-    val material_mode_attr = attr_value(node.attrs_raw, "data-wm-theme-material-mode")
+    val material_mode_attr = if has_wm_theme: attr_value(node.attrs_raw, "data-wm-theme-material-mode") else: ""
     val material_mode = material_mode_attr == "engine2d-cpu-composited-material-v1"
-    val declared_fallback_attr = attr_value(node.attrs_raw, "data-wm-theme-bg")
-    val declared_fallback_color = parse_color_any(declared_fallback_attr)
+    val declared_fallback_attr = if has_wm_theme: attr_value(node.attrs_raw, "data-wm-theme-bg") else: ""
+    val declared_fallback_color = if declared_fallback_attr != "": parse_color_any(declared_fallback_attr) else: 0u32
     val declared_fallback_opaque = (
         declared_fallback_attr != "" and
         ((declared_fallback_color >> 24) & 255u32) == 255u32
@@ -119,13 +268,21 @@ fn _html_draw_ir_style_props(node: HNode, st: Style) -> [DrawIrStyleProp]:
     )
     val typed_stops_valid = typed_stops_absent or typed_stops_present
     val raw_layers_empty = st.bg_layers_raw == ""
-    val backdrop = simple_web_backdrop_admission(st.backdrop_filter_raw)
+    val need_backdrop = backdrop_requested or material_mode
+    var backdrop_admitted = false
+    var realized_blur = 0
+    var realized_saturation = 0
+    if need_backdrop:
+        val backdrop = simple_web_backdrop_admission(st.backdrop_filter_raw)
+        backdrop_admitted = backdrop.admitted
+        realized_blur = backdrop.realized_blur_px
+        realized_saturation = backdrop.realized_saturation_milli
     # The CPU material path supports a translucent base with at most one
     # normalized linear-gradient layer. Extra/radial stacks remain fail-closed
     # on the opaque command fallback instead of overstating layered parity.
     val material_ready = (
         material_mode and wm_solid_fallback and
-        declared_fallback_opaque and backdrop.admitted and
+        declared_fallback_opaque and backdrop_admitted and
         bg_alpha > 0u32 and bg_alpha < 255u32 and
         raw_layers_empty and typed_stops_valid
     )
@@ -134,9 +291,7 @@ fn _html_draw_ir_style_props(node: HNode, st: Style) -> [DrawIrStyleProp]:
         # admission re-derivation disagreeing with compute_styles_with_material
         # is exactly how a realized material executes zero cpu-composited
         # commands (witness-unconverted). Name the failing conjunct.
-        print "[web-paint] material-not-ready mode={material_mode} solid={wm_solid_fallback} declared_opaque={declared_fallback_opaque} declared_attr_len={declared_fallback_attr.len()} backdrop_admitted={backdrop.admitted} backdrop_len={st.backdrop_filter_raw.len()} bg_alpha={bg_alpha} layers_empty={raw_layers_empty} stops_valid={typed_stops_valid} gf={st.background_gradient_from} gt={st.background_gradient_to}"
-    val realized_blur = backdrop.realized_blur_px
-    val realized_saturation = backdrop.realized_saturation_milli
+        print "[web-paint] material-not-ready mode={material_mode} solid={wm_solid_fallback} declared_opaque={declared_fallback_opaque} declared_attr_len={declared_fallback_attr.len()} backdrop_admitted={backdrop_admitted} backdrop_len={st.backdrop_filter_raw.len()} bg_alpha={bg_alpha} layers_empty={raw_layers_empty} stops_valid={typed_stops_valid} gf={st.background_gradient_from} gt={st.background_gradient_to}"
     # GAP-2: project the N-stop / angled / radial gradient model onto flat
     # Draw IR props. Without these the stop-list branch in
     # engine2d/draw_ir_adv.spl (`_engine2d_draw_ir_gradient_stop_count >= 2`)
@@ -145,25 +300,26 @@ fn _html_draw_ir_style_props(node: HNode, st: Style) -> [DrawIrStyleProp]:
     # (decl_apply), so the legacy 2-color "background-image" prop below
     # renders it as "none" and the element painted no pixels at all.
     val gradient_stop_count = st.background_gradient_stop_colors.len()
-    # Accumulate through StringBuilder rather than `raw = raw + piece`: this
-    # runs once per gradient-bearing node per frame, and repeated `+` on text
-    # recopies the whole accumulated prefix on every stop.
-    var gradient_stops_builder = StringBuilder.new()
-    var gsi = 0
-    while gsi < gradient_stop_count:
-        if gsi > 0:
+    val has_stop_positions = st.background_gradient_stop_positions.len() > 0
+    var gradient_stops_raw = ""
+    if gradient_stop_count > 0 or has_stop_positions:
+        # Accumulate through StringBuilder rather than `raw = raw + piece`: this
+        # runs once per gradient-bearing node per frame, and repeated `+` on text
+        # recopies the whole accumulated prefix on every stop.
+        var gradient_stops_builder = StringBuilder.new()
+        var gsi = 0
+        while gsi < gradient_stop_count:
+            if gsi > 0:
+                gradient_stops_builder.push(",")
+            gradient_stops_builder.push("{st.background_gradient_stop_colors[gsi]}")
+            gsi = gsi + 1
+        gsi = 0
+        while gsi < st.background_gradient_stop_positions.len():
             gradient_stops_builder.push(",")
-        gradient_stops_builder.push("{st.background_gradient_stop_colors[gsi]}")
-        gsi = gsi + 1
-    gsi = 0
-    while gsi < st.background_gradient_stop_positions.len():
-        gradient_stops_builder.push(",")
-        gradient_stops_builder.push("{st.background_gradient_stop_positions[gsi]}")
-        gsi = gsi + 1
-    val gradient_stops_raw = gradient_stops_builder.build()
-    val shadow_parse = parse_box_shadow_layers(
-        st.box_shadow_raw, st.fg
-    )
+            gradient_stops_builder.push("{st.background_gradient_stop_positions[gsi]}")
+            gsi = gsi + 1
+        gradient_stops_raw = gradient_stops_builder.build()
+    val has_shadow_raw = st.box_shadow_raw != "" and st.box_shadow_raw != "none"
     val eff_style_l = _html_draw_ir_effective_border_style(node, st.border_style_l, st.border_l)
     val eff_style_t = _html_draw_ir_effective_border_style(node, st.border_style_t, st.border_t)
     val eff_style_r = _html_draw_ir_effective_border_style(node, st.border_style_r, st.border_r)
@@ -386,36 +542,44 @@ fn _html_draw_ir_style_props(node: HNode, st: Style) -> [DrawIrStyleProp]:
     # Engine2D cannot mistake a partial typed projection for authoritative
     # paint data. The parser preserves CSS source order; consumers paint the
     # admitted layers in the order required by their box-paint phases.
-    if shadow_parse.valid and shadow_parse.layers.len() <= 24:
+    if not has_shadow_raw:
         props.push(draw_ir_style_prop(
             "box-shadow-layer-schema", "web-box-shadow-layers-v1"
         ))
-        var shadow_index = 0
-        # cpu-lane-loop-ok: emits the typed box-shadow layer props; the enclosing if caps shadow_parse.layers.len() at 24, so the bound is a literal constant, not an element count - detector false positive
-        while shadow_index < shadow_parse.layers.len():
-            val shadow_layer = shadow_parse.layers[shadow_index]
-            val shadow_prefix = "box-shadow-layer-{shadow_index}"
+    else:
+        val shadow_parse = parse_box_shadow_layers(
+            st.box_shadow_raw, st.fg
+        )
+        if shadow_parse.valid and shadow_parse.layers.len() <= 24:
             props.push(draw_ir_style_prop(
-                "{shadow_prefix}-kind", shadow_layer.kind
+                "box-shadow-layer-schema", "web-box-shadow-layers-v1"
             ))
-            props.push(draw_ir_style_prop(
-                "{shadow_prefix}-offset-x", "{shadow_layer.offset_x_px}"
-            ))
-            props.push(draw_ir_style_prop(
-                "{shadow_prefix}-offset-y", "{shadow_layer.offset_y_px}"
-            ))
-            props.push(draw_ir_style_prop(
-                "{shadow_prefix}-blur-radius",
-                "{shadow_layer.blur_radius_px}"
-            ))
-            props.push(draw_ir_style_prop(
-                "{shadow_prefix}-spread-radius",
-                "{shadow_layer.spread_radius_px}"
-            ))
-            props.push(draw_ir_style_prop(
-                "{shadow_prefix}-color", "{shadow_layer.color_rgba}"
-            ))
-            shadow_index = shadow_index + 1
+            var shadow_index = 0
+            # cpu-lane-loop-ok: emits the typed box-shadow layer props; the enclosing if caps shadow_parse.layers.len() at 24, so the bound is a literal constant, not an element count - detector false positive
+            while shadow_index < shadow_parse.layers.len():
+                val shadow_layer = shadow_parse.layers[shadow_index]
+                val shadow_prefix = "box-shadow-layer-{shadow_index}"
+                props.push(draw_ir_style_prop(
+                    "{shadow_prefix}-kind", shadow_layer.kind
+                ))
+                props.push(draw_ir_style_prop(
+                    "{shadow_prefix}-offset-x", "{shadow_layer.offset_x_px}"
+                ))
+                props.push(draw_ir_style_prop(
+                    "{shadow_prefix}-offset-y", "{shadow_layer.offset_y_px}"
+                ))
+                props.push(draw_ir_style_prop(
+                    "{shadow_prefix}-blur-radius",
+                    "{shadow_layer.blur_radius_px}"
+                ))
+                props.push(draw_ir_style_prop(
+                    "{shadow_prefix}-spread-radius",
+                    "{shadow_layer.spread_radius_px}"
+                ))
+                props.push(draw_ir_style_prop(
+                    "{shadow_prefix}-color", "{shadow_layer.color_rgba}"
+                ))
+                shadow_index = shadow_index + 1
     if backdrop_requested:
         props.push(draw_ir_style_prop(
             "backdrop-filter-fallback-material-hash", ""
@@ -534,6 +698,30 @@ fn _html_draw_ir_add_device_dy(command: DrawIrCommand, dy: i32) -> DrawIrCommand
     out.computed_style = style
     out
 
+var _resolved_text_memo_idx: Dict<text, i32> = {}
+var _resolved_text_memo_valid: [bool] = []
+var _resolved_text_memo_adv: [[i32]] = []
+var _resolved_text_memo_w: [i32] = []
+var _resolved_text_memo_lh: [i32] = []
+var _resolved_text_memo_shaped: [bool] = []
+var _resolved_text_memo_grun: [DrawIrGlyphRunPayload] = []
+var _resolved_text_memo_dy: [i32] = []
+var _resolved_text_memo_props: [[DrawIrStyleProp]] = []
+var _draw_ir_fam_memo: Dict<text, text> = {}
+var _draw_ir_face_units_memo: Dict<text, [i64]> = {}
+
+fn _html_draw_ir_merge_text_props(computed_style: [DrawIrStyleProp], tail_props: [DrawIrStyleProp]) -> [DrawIrStyleProp]:
+    var merged: [DrawIrStyleProp] = []
+    # cpu-lane-loop-ok: per-node style-prop merge that drops the four font-* keys the resolved font metrics supersede; bound is this node's own declared prop list
+    for prop in computed_style:
+        if (prop.key != "font-family" and prop.key != "font-identity" and
+            prop.key != "font-size" and prop.key != "font-shaping"):
+            merged.push(prop)
+    # cpu-lane-loop-ok: appends the resolved font-metric props onto the merged list; bound is the small fixed prop set
+    for tp in tail_props:
+        merged.push(tp)
+    merged
+
 fn _html_draw_ir_resolved_text_command(
     nodes: [HNode], i: i32, node: HNode, st: Style, cid: text,
     tx: i32, ty: i32, txt: text, computed_style: [DrawIrStyleProp],
@@ -543,6 +731,42 @@ fn _html_draw_ir_resolved_text_command(
         return draw_ir_text_styled_clipped(
             cid, tx, ty, txt, st.fg, computed_style, clip_rect
         )
+    val fkey = "{st.font_family}\t{st.bold}\t{st.font_style_italic}"
+    val metric_family = if _draw_ir_fam_memo.has(fkey):
+        _draw_ir_fam_memo[fkey]
+    else:
+        val mf = browser_font_family_for_style(st.font_family, st.bold, st.font_style_italic)
+        _draw_ir_fam_memo[fkey] = mf
+        mf
+    val lo = (st.font_language_override ?? "").trim()
+    val lo_active = lo != "" and lo.lower() != "normal"
+    val lang = if _draw_ir_pass_has_lang or lo_active:
+        _html_text_language(nodes, i, st)
+    else:
+        "und"
+    val size_milli = font_milli_of(st.font_size, st.font_size_milli)
+    val device_k = layout_device_scale()
+    val can_memo = txt.len() <= 64
+    val rkey = if can_memo:
+        "{metric_family}\t{size_milli}\t{st.font_size}\t{lang}\t{st.letter_spacing_milli}\t{st.word_spacing_milli}\t{device_k}\t{fkey}\t{txt}"
+    else:
+        ""
+    if can_memo and _resolved_text_memo_idx.has(rkey):
+        val mi = _resolved_text_memo_idx[rkey]
+        if not _resolved_text_memo_valid[mi]:
+            return draw_ir_text_styled_clipped(
+                cid, tx, ty, txt, st.fg, computed_style, clip_rect
+            )
+        val merged = _html_draw_ir_merge_text_props(computed_style, _resolved_text_memo_props[mi])
+        var cmd = draw_ir_text_styled_clipped(
+            cid, tx, ty + _resolved_text_memo_dy[mi], txt, st.fg, merged, clip_rect
+        )
+        cmd.width = _resolved_text_memo_w[mi]
+        cmd.height = _resolved_text_memo_lh[mi]
+        cmd.advance_widths = _resolved_text_memo_adv[mi]
+        if _resolved_text_memo_shaped[mi]:
+            cmd.glyph_run = _resolved_text_memo_grun[mi]
+        return cmd
     # Compose-stage font resolve (round 13 target C). This is the SECOND
     # `resolve_font_metrics_with_language` per #text node -- style resolves the
     # same family/size over the node's metric text during the cascade
@@ -552,8 +776,7 @@ fn _html_draw_ir_resolved_text_command(
     # gate as every counter around it and reads no clock when unarmed.
     val _cr_t0 = if _wsc_on: _wsc_now_us() else: 0
     val metrics = resolve_font_metrics_with_language_milli(
-        browser_font_family_for_style(st.font_family, st.bold, st.font_style_italic), txt, font_milli_of(st.font_size, st.font_size_milli),
-        _html_text_language(nodes, i, st)
+        metric_family, txt, size_milli, lang
     )
     if _wsc_on:
         _wlay_add(8, _wsc_now_us() - _cr_t0, 1)
@@ -592,37 +815,46 @@ fn _html_draw_ir_resolved_text_command(
         # gaps go there too (shaped_run_spacing_chrome159_spec AC-7).
         if shaped_run:
             glyph_run.xs = spaced_glyph_xs_milli(glyph_run.xs, glyph_run.clusters, run_cps, st.letter_spacing_milli, st.word_spacing_milli)
-    var resolved = if shaped_run:
-        draw_ir_text_shaped_font(
-            cid, tx, ty, txt, st.fg,
-            metrics.family, metrics.identity, cp_advances, run_width,
-            metrics.line_height, st.font_size, glyph_run
-        )
-    else:
-        draw_ir_text_resolved_font(
-            cid, tx, ty, txt, st.fg,
-            metrics.family, metrics.identity, cp_advances, run_width,
-            metrics.line_height, st.font_size
-        )
-    if resolved.computed_style.len() == 0:
+    var valid_adv = (
+        metrics.identity != "" and cp_advances.len() > 0 and
+        run_width > 0 and metrics.line_height > 0 and st.font_size > 0
+    )
+    if valid_adv:
+        var adv_sum: i64 = 0
+        for av in cp_advances:
+            if av < 0:
+                valid_adv = false
+                break
+            val a64 = av as i64
+            if adv_sum > 2147483647 - a64:
+                valid_adv = false
+                break
+            adv_sum = adv_sum + a64
+        if valid_adv and adv_sum != (run_width as i64):
+            valid_adv = false
+    if not valid_adv:
+        if can_memo and _resolved_text_memo_valid.len() < 2048:
+            _resolved_text_memo_idx[rkey] = _resolved_text_memo_valid.len() as i32
+            _resolved_text_memo_valid.push(false)
+            _resolved_text_memo_adv.push([])
+            _resolved_text_memo_w.push(0)
+            _resolved_text_memo_lh.push(0)
+            _resolved_text_memo_shaped.push(false)
+            _resolved_text_memo_grun.push(glyph_run)
+            _resolved_text_memo_dy.push(0)
+            _resolved_text_memo_props.push([])
         return draw_ir_text_styled_clipped(
             cid, tx, ty, txt, st.fg, computed_style, clip_rect
         )
-    var merged: [DrawIrStyleProp] = []
-    # cpu-lane-loop-ok: per-node style-prop merge that drops the four font-* keys the resolved font metrics supersede; bound is this node's own declared prop list
-    for prop in computed_style:
-        if (prop.key != "font-family" and prop.key != "font-identity" and
-            prop.key != "font-size" and prop.key != "font-shaping"):
-            merged.push(prop)
-    # cpu-lane-loop-ok: appends the resolved font-metric props onto the merged list; bound is the small fixed prop set returned by draw_ir_text_shaped_font / _resolved_font
-    for prop in resolved.computed_style:
-        # `line-height` stays the computed CSS value (style_line_h answers the
-        # face normal metric for `normal`); the face metric must not replace
-        # an author `line-height: 20px`.
-        if prop.key != "line-height":
-            merged.push(prop)
+    var tail_props: [DrawIrStyleProp] = [
+        draw_ir_style_prop("font-family", metrics.family),
+        draw_ir_style_prop("font-identity", metrics.identity),
+        draw_ir_style_prop("font-size", st.font_size.to_string())
+    ]
+    if shaped_run:
+        tail_props.push(draw_ir_style_prop("font-shaping", "selected-pure-simple"))
     # Declare the wire arity of `advance_widths` for the Engine2D gate.
-    merged.push(draw_ir_style_prop("font-advance-arity", "codepoint"))
+    tail_props.push(draw_ir_style_prop("font-advance-arity", "codepoint"))
     # Device scale k > 1: `advance_widths` are whole CSS px and the device pass
     # multiplies them by k, which would start every glyph on a multiple of k
     # device px. Chrome keeps the fractional CSS pen and scales it (`a b c` at
@@ -631,11 +863,9 @@ fn _html_draw_ir_resolved_text_command(
     # round(k x exact CSS pen) (unhinted linear advances; measured equal to
     # Chrome at all 13 word starts of a 450 px line). The device pass swaps them
     # in and re-anchors the run width (`_dir_anchor_device_advances`).
-    val device_k = layout_device_scale()
     if device_k > 1 and not shaped_run:
         val device_metrics = resolve_font_metrics_with_language_milli(
-            browser_font_family_for_style(st.font_family, st.bold, st.font_style_italic), txt, font_milli_of(st.font_size, st.font_size_milli) * device_k,
-            _html_text_language(nodes, i, st)
+            metric_family, txt, size_milli * device_k, lang
         )
         var device_advances = _html_draw_ir_codepoint_advances(txt, device_metrics.advances)
         if device_metrics.valid and device_advances.len() == cp_advances.len():
@@ -644,7 +874,7 @@ fn _html_draw_ir_resolved_text_command(
             var device_csv = ""
             for da in device_advances:  # cpu-lane-loop-ok: one pass over THIS text command's per-codepoint advances; bound is its codepoint count
                 device_csv = if device_csv == "": da.to_text() else: device_csv + "," + da.to_text()
-            merged.push(draw_ir_style_prop("device-advance-widths", device_csv))
+            tail_props.push(draw_ir_style_prop("device-advance-widths", device_csv))
     # A shaped run's glyph xs are whole CSS px. Chrome starts each glyph on its
     # exact pen: floor(k x pen) device px at k > 1 (ड़ुँ's candrabindu at 8.768
     # px: device 35, not k x 8 = 32), and on the nearest quarter px at 1x, for
@@ -666,30 +896,53 @@ fn _html_draw_ir_resolved_text_command(
             pens_csv = if pens_csv == "": q.to_text() else: pens_csv + "," + q.to_text()
         # The device pass strips both keys; `device-glyph-xs` replaces the
         # scaled xs, `glyph-pen-q4` reaches the 1x stager.
-        merged.push(draw_ir_style_prop(if device_k > 1: "device-glyph-xs" else: "glyph-pen-q4", pens_csv))
+        tail_props.push(draw_ir_style_prop(if device_k > 1: "device-glyph-xs" else: "glyph-pen-q4", pens_csv))
     # The selected-run stager hangs a shaped run from the SHAPING face's ascent
     # (hhea, rounded at the size it paints), while layout put the command top
     # one primary-font ascent above the line's baseline (Chrome's baseline is
     # the union of the strut and the used faces). Move the command by the
     # difference so the glyphs land on that baseline: 16px Liberation Sans over
     # Noto Sans Arabic is 14 - 22 = -8 px; at k=4 the device part is 58 - 88.
-    if shaped_run and metrics.used_face_units.len() == 4 and metrics.used_face_units != browser_face_line_units(st.font_family, st.bold, st.font_style_italic):
-        val size_milli = font_milli_of(st.font_size, st.font_size_milli)
-        val css_primary = browser_face_ascent_descent_milli_px(st.font_family, st.bold, st.font_style_italic, size_milli)
-        val css_used = sfnt_line_metric_units_ascent_descent_px(metrics.used_face_units, st.font_size.to_i64())
-        if css_primary.len() == 2 and css_used.len() == 2:
-            val css_dy = css_primary[0] - (css_used[0] as i32)
-            resolved.y = resolved.y + css_dy
-            if device_k > 1:
-                val device_px = font_milli_round_px(size_milli * device_k)
-                val dev_primary = browser_face_ascent_descent_milli_px(st.font_family, st.bold, st.font_style_italic, device_px * 1000)
-                val dev_used = sfnt_line_metric_units_ascent_descent_px(metrics.used_face_units, device_px.to_i64())
-                if dev_primary.len() == 2 and dev_used.len() == 2:
-                    val extra = dev_primary[0] - (dev_used[0] as i32) - device_k * css_dy
-                    if extra != 0:
-                        merged.push(draw_ir_style_prop("device-y-offset", extra.to_text()))
-    resolved.computed_style = merged
-    resolved.clip_rect = clip_rect
+    var css_dy: i32 = 0
+    if shaped_run and metrics.used_face_units.len() == 4:
+        val primary_face_units = if _draw_ir_face_units_memo.has(fkey):
+            _draw_ir_face_units_memo[fkey]
+        else:
+            val pfu = browser_face_line_units(st.font_family, st.bold, st.font_style_italic)
+            _draw_ir_face_units_memo[fkey] = pfu
+            pfu
+        if metrics.used_face_units != primary_face_units:
+            val css_primary = browser_face_ascent_descent_milli_px(st.font_family, st.bold, st.font_style_italic, size_milli)
+            val css_used = sfnt_line_metric_units_ascent_descent_px(metrics.used_face_units, st.font_size.to_i64())
+            if css_primary.len() == 2 and css_used.len() == 2:
+                css_dy = css_primary[0] - (css_used[0] as i32)
+                if device_k > 1:
+                    val device_px = font_milli_round_px(size_milli * device_k)
+                    val dev_primary = browser_face_ascent_descent_milli_px(st.font_family, st.bold, st.font_style_italic, device_px * 1000)
+                    val dev_used = sfnt_line_metric_units_ascent_descent_px(metrics.used_face_units, device_px.to_i64())
+                    if dev_primary.len() == 2 and dev_used.len() == 2:
+                        val extra = dev_primary[0] - (dev_used[0] as i32) - device_k * css_dy
+                        if extra != 0:
+                            tail_props.push(draw_ir_style_prop("device-y-offset", extra.to_text()))
+    if can_memo and _resolved_text_memo_valid.len() < 2048:
+        _resolved_text_memo_idx[rkey] = _resolved_text_memo_valid.len() as i32
+        _resolved_text_memo_valid.push(true)
+        _resolved_text_memo_adv.push(cp_advances)
+        _resolved_text_memo_w.push(run_width)
+        _resolved_text_memo_lh.push(metrics.line_height)
+        _resolved_text_memo_shaped.push(shaped_run)
+        _resolved_text_memo_grun.push(glyph_run)
+        _resolved_text_memo_dy.push(css_dy)
+        _resolved_text_memo_props.push(tail_props)
+    val merged = _html_draw_ir_merge_text_props(computed_style, tail_props)
+    var resolved = draw_ir_text_styled_clipped(
+        cid, tx, ty + css_dy, txt, st.fg, merged, clip_rect
+    )
+    resolved.width = run_width
+    resolved.height = metrics.line_height
+    resolved.advance_widths = cp_advances
+    if shaped_run:
+        resolved.glyph_run = glyph_run
     resolved
 
 # `background-gradient-radial-geometry`: the resolved CSS radial gradient
@@ -804,7 +1057,16 @@ fn _html_draw_ir_gradient_layers_tiled(layers: [BackgroundGradientLayer], px: i3
 # Chrome promotes a `position:fixed` box to its own layer and paints LCD text
 # there only over an opaque background: grayscale when no element from the
 # text up to the fixed box (inclusive) has an opaque background.
+var _draw_ir_pass_has_fixed: bool = true
+var _draw_ir_pass_has_lang: bool = true
+
+fn _html_draw_ir_set_pass_flags(has_fixed: bool, has_lang: bool = true):
+    _draw_ir_pass_has_fixed = has_fixed
+    _draw_ir_pass_has_lang = has_lang
+
 fn _html_draw_ir_fixed_gray_text(nodes: [HNode], styles: [Style], i: i32) -> bool:
+    if not _draw_ir_pass_has_fixed:
+        return false
     var j = nodes[i].parent
     while j >= 0:  # cpu-lane-loop-ok: ancestor walk, bounded by tree depth
         if ((styles[j].bg >> 24) & 255u32) == 255u32:

@@ -1369,21 +1369,70 @@ pub fn filter_rules_for_dom(rules: Rules, nodes: [HNode]) -> Rules:
     val rule_count = rules.group_parts.len()
     if rule_count == 0:
         return rules
+    var wanted_tags: Dict<text, bool> = {}
+    var wanted_ids_lower: Dict<text, bool> = {}
+    var wanted_classes_lower: Dict<text, bool> = {}
+    var wr = 0
+    while wr < rule_count:
+        for grp in rules.group_parts[wr]:
+            for part in grp:
+                if part != "" and part != ">" and part != "+" and part != "~" and part != " ":
+                    val origin = _selector_strip_generated_origin(part)
+                    if origin != "" and origin != "*":
+                        val base = selector_bucket_base(origin)
+                        if base != "" and base != "*" and not base.contains("\\"):
+                            val toks = _compound_base_tokens(base)
+                            if toks[0] != "":
+                                wanted_tags[toks[0].lower()] = true
+                            if toks[1] != "" and toks[2] != "":
+                                wanted_ids_lower[toks[2].lower()] = true
+                            var wci = 3
+                            while wci < toks.len():
+                                if toks[wci] != "":
+                                    wanted_classes_lower[toks[wci].lower()] = true
+                                wci = wci + 1
+        wr = wr + 1
     var present_tags: Dict<text, bool> = {}
     var present_ids: Dict<text, bool> = {}
     var present_ids_lower: Dict<text, bool> = {}
     var present_classes: Dict<text, bool> = {}
     var present_classes_lower: Dict<text, bool> = {}
-    for nd in nodes:  # cpu-lane-loop-ok: collects tags, ids, and class tokens once per style pass
+    var rem_tags = wanted_tags.len()
+    var rem_ids = wanted_ids_lower.len()
+    var rem_classes = wanted_classes_lower.len()
+    var seen_tags: Dict<text, bool> = {}
+    var seen_classes: Dict<text, bool> = {}
+    for nd in nodes:  # cpu-lane-loop-ok: collects wanted tags, ids, and class tokens once per style pass with early exit when all sheet targets are satisfied
+        if rem_tags == 0 and rem_ids == 0 and rem_classes == 0:
+            break
         if nd.tag != "#text" and nd.tag != "#comment":
-            present_tags[nd.tag.lower()] = true
-            if nd.id_attr != "":
-                present_ids[nd.id_attr] = true
-                present_ids_lower[nd.id_attr.lower()] = true
-            for cls in nd.class_words:
-                if cls != "":
-                    present_classes[cls] = true
-                    present_classes_lower[cls.lower()] = true
+            if rem_tags > 0 and not seen_tags.has(nd.tag):
+                seen_tags[nd.tag] = true
+                val tl = nd.tag.lower()
+                if wanted_tags.has(tl) and not present_tags.has(tl):
+                    present_tags[tl] = true
+                    rem_tags = rem_tags - 1
+            if rem_ids > 0 and nd.id_attr != "":
+                val id_v = nd.id_attr
+                val id_l = id_v.lower()
+                if wanted_ids_lower.has(id_l):
+                    if not present_ids.has(id_v):
+                        present_ids[id_v] = true
+                    if not present_ids_lower.has(id_l):
+                        present_ids_lower[id_l] = true
+                        rem_ids = rem_ids - 1
+            if rem_classes > 0 and nd.class_words.len() > 0:
+                for cls in nd.class_words:
+                    if cls != "" and not seen_classes.has(cls):
+                        seen_classes[cls] = true
+                        val cl = cls.lower()
+                        if wanted_classes_lower.has(cl):
+                            present_classes[cls] = true
+                            if not present_classes_lower.has(cl):
+                                present_classes_lower[cl] = true
+                                rem_classes = rem_classes - 1
+                                if rem_classes == 0:
+                                    break
     var out_groups: [[[text]]] = []
     var out_specs: [[i32]] = []
     var out_decls: [text] = []

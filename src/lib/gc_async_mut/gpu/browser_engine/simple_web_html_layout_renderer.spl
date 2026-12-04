@@ -11,7 +11,11 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_geometry
 }
 use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
 use std.gc_async_mut.gpu.engine2d.css_opacity_group.{css_opacity_group_surface_id}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_engine.{web_html_layout_tree, web_styles_with_painted_percent_padding}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_engine.{web_html_layout_tree, web_styles_with_painted_percent_padding, layout_sparse_blocks}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{layout_device_scale, box_device_dx_any}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{HNode, HtmlChildIndex, SelectorContext, build_selector_context, hnode_apply_attr_in_place, hnode_toggle_class_in_place, hnode_set_style_prop_in_place, hnode_set_text_in_place}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{SparseStylePatchResult, recompute_sparse_node_styles}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_layout.{_html_draw_ir_rebuild_node_commands, _html_draw_ir_doc_bottom_y, _html_draw_ir_image_index_by_uri, _html_draw_ir_k1_extra_w}
 # `min_i64` is defined in several closure modules and the native import map leaves the
 # bare call unresolved even with an explicit import (doc/08_tracking/bug/
 # native_project_ambiguous_bare_name_ignores_explicit_import_2026-10-20.md); compare inline.
@@ -24,6 +28,7 @@ use common.ui.draw_ir.{
     DRAW_IR_COMMAND_RECT,
     DRAW_IR_RASTER_ALIASED_PIXEL_CENTER,
     DRAW_IR_RASTER_COVERAGE_AA,
+    DRAW_IR_SCHEMA_VERSION,
     DrawIrBatch,
     DrawIrCommand,
     DrawIrStyleProp,
@@ -32,6 +37,7 @@ use common.ui.draw_ir.{
     DrawIrSourceInfo,
     draw_ir_batch_with_source,
     draw_ir_batch_with_source_v4,
+    draw_ir_commands_schema,
     draw_ir_composition,
     draw_ir_composition_v4,
     draw_ir_embed_composition,
@@ -39,6 +45,7 @@ use common.ui.draw_ir.{
     draw_ir_fractional_rect,
     draw_ir_affine2d,
     draw_ir_affine_rect,
+    draw_ir_next_composition_generation,
     draw_ir_style_prop,
     draw_ir_rect_bounds,
     draw_ir_rect_intersection,
@@ -235,6 +242,10 @@ class SimpleWebLayoutDrawIrResult:
     box_geometry_rejection_reason: text = ""
     # The strict fractional producer emits no commands when this is nonempty.
     fractional_scene_rejection_reason: text = ""
+    command_owner_nodes: [i32] = []
+    # reason: internal renderer session flag indicating vector font rasterization mode
+    @allow(primitive_api)
+    vector_fonts: bool = true
 
 fn _animation_progress(
     st: Style, animation_time_ms: i64, timing: TimingFunction
@@ -883,7 +894,9 @@ fn _simple_web_layout_compose_retained(
             cpu_material_nodes: cpu_material_nodes,
             solid_material_nodes: solid_material_nodes,
             box_geometry_rejection_reason: box_geometry_reason,
-            fractional_scene_rejection_reason: fractional_reason
+            fractional_scene_rejection_reason: fractional_reason,
+            command_owner_nodes: [],
+            vector_fonts: vector_fonts
         )
     # One ancestor clip cache per render, shared by the visibility mask and the
     # compose pass below. Both used to build their own from identical inputs.
@@ -915,13 +928,16 @@ fn _simple_web_layout_compose_retained(
     var opacity_supported = (
         opacity_found and opacity_command_roots.len() == commands.len()
     )
-    val opacity_bounds = _simple_web_opacity_root_bounds(
-        commands,
-        if opacity_supported: opacity_command_roots else: [-1; commands.len()],
-        command_owner_nodes,
-        if opacity_supported: opacity_root_parent else: [-1; nodes.len()],
-        styles, nodes.len(), width, height
-    )
+    val opacity_bounds = if opacity_supported:
+        _simple_web_opacity_root_bounds(
+            commands,
+            opacity_command_roots,
+            command_owner_nodes,
+            opacity_root_parent,
+            styles, nodes.len(), width, height
+        )
+    else:
+        _SimpleWebOpacityRootBounds(x: [], y: [], w: [], h: [], translate: [], painted: [], group: [])
     var command_roots = opacity_command_roots
     var paint_commands = commands
     if opacity_supported and opacity_root_count > 1:
@@ -975,7 +991,7 @@ fn _simple_web_layout_compose_retained(
     val opacity_nest_texts = if opacity_supported:
         _simple_web_opacity_nest_texts(opacity_root_parent, opacity_bounds, styles)
     else:
-        [""; nodes.len()]
+        []
     var run_root = -1
     var run_commands: [DrawIrCommand] = [canvas]
     var segment_index = 0
@@ -1157,7 +1173,9 @@ fn _simple_web_layout_compose_retained(
         material_counts: material_counts,
         cpu_material_nodes: cpu_material_nodes,
         solid_material_nodes: solid_material_nodes,
-        box_geometry_rejection_reason: box_geometry_reason
+        box_geometry_rejection_reason: box_geometry_reason,
+        command_owner_nodes: if batches.len() == 1 and not opacity_found and child_witnesses.len() == 0: command_owner_nodes else: [],
+        vector_fonts: vector_fonts
     )
 
 # Comparability gate for the Draw IR display list, the exact analogue of
@@ -1355,9 +1373,6 @@ fn _simple_web_layout_compose_document(
         nodes, child_index, styles
     )
     _web_budget_rearm(render_start_us + budget_us * 9 / 10)
-    val node_count = nodes.len() as i32
-    val empty_starts = empty_i32_lists(node_count)
-    val empty_ends = empty_i32_lists(node_count)
     layout_set_images(images)
     val raw_boxes = web_html_layout_tree(
         nodes,
@@ -1369,13 +1384,13 @@ fn _simple_web_layout_compose_document(
         width,
         width,
         height,
-        zero_i32_list(node_count),
-        zero_i32_list(node_count),
-        zero_i32_list(node_count),
-        zero_i32_list(node_count),
-        empty_starts,
-        empty_ends,
-        neg_one_i32_list(node_count)
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        []
     )
     layout_set_images([])
     if depth == 0:
@@ -2080,3 +2095,541 @@ pub fn simple_web_layout_render_html_gpu_frame(html: text, width: i32, height: i
     var painted = paint(nodes, styles, boxes.bx, boxes.by, boxes.bw, boxes.bh, wrap_cache, fb, width, height, widget_mode)
     painted = _web_paint_iframes(nodes, styles, boxes.bx, boxes.by, boxes.bw, boxes.bh, rules, painted, width, height, 0)
     WebGpuPaintFrame(fb: painted, fill_ops: fill_ops, width: width, height: height, base: base, cpu_paint_pixels: width * height)
+
+# reason: internal sparse DOM mutation payload carrying resolved HNode index
+@allow(primitive_api)
+pub struct SimpleWebSparseUpdate:
+    node_index: i32
+    id_attr: text
+    kind: text
+    name: text
+    value: text
+
+    static fn set_text_by_id(id_attr: text, value: text) -> SimpleWebSparseUpdate:
+        SimpleWebSparseUpdate(node_index: -1, id_attr: id_attr, kind: "set_text", name: "", value: value)
+
+    static fn set_attr_by_id(id_attr: text, name: text, value: text) -> SimpleWebSparseUpdate:
+        SimpleWebSparseUpdate(node_index: -1, id_attr: id_attr, kind: "set_attr", name: name, value: value)
+
+    static fn toggle_class_by_id(id_attr: text, cls: text) -> SimpleWebSparseUpdate:
+        SimpleWebSparseUpdate(node_index: -1, id_attr: id_attr, kind: "toggle_class", name: cls, value: "")
+
+    static fn set_style_prop_by_id(id_attr: text, prop: text, value: text) -> SimpleWebSparseUpdate:
+        SimpleWebSparseUpdate(node_index: -1, id_attr: id_attr, kind: "set_style_prop", name: prop, value: value)
+
+# reason: internal sparse render-session cache flags and layout bounds
+@allow(primitive_api)
+pub struct SimpleWebSparseCache:
+    valid: bool
+    unfiltered_rules: Rules
+    rule_buckets: RuleBuckets?
+    selector_ctx: SelectorContext?
+    id_index: Dict<text, i32>
+    clip_cache: PaintClipCache?
+    doc_bottom_y: i32
+    has_any_fixed: bool
+    has_any_lang: bool
+    scrollbar_lowering: bool
+    widget_mode: bool
+    has_percent_padding: bool
+    owner_head: [i32]
+    cmd_next: [i32]
+
+pub fn simple_web_sparse_cache_empty() -> SimpleWebSparseCache:
+    SimpleWebSparseCache(
+        valid: false,
+        unfiltered_rules: Rules(group_parts: [], group_specificities: [], decls: [], important_decls: []),
+        rule_buckets: None,
+        selector_ctx: None,
+        id_index: {},
+        clip_cache: None,
+        doc_bottom_y: 0,
+        has_any_fixed: false,
+        has_any_lang: false,
+        scrollbar_lowering: false,
+        widget_mode: false,
+        has_percent_padding: false,
+        owner_head: [],
+        cmd_next: []
+    )
+
+# reason: internal sparse patch outcome flags for incremental style/layout/paint dispatch
+@allow(primitive_api)
+pub struct SimpleWebSparsePatchOutcome:
+    result: SimpleWebLayoutDrawIrResult
+    cache: SimpleWebSparseCache
+    damage_rects: [i64]
+    style_updated: bool
+    layout_updated: bool
+    used_full_fallback: bool
+
+fn _simple_web_sparse_init_cache(
+    prev: SimpleWebLayoutDrawIrResult,
+    nodes: [HNode],
+    styles: [Style],
+    child_index: HtmlChildIndex,
+    width: i32,
+    height: i32
+) -> SimpleWebSparseCache:
+    val unfiltered_rules = extract_css_vw(prev.document_html, width, false)
+    val rule_buckets = build_rule_buckets(unfiltered_rules)
+    val selector_ctx = build_selector_context(nodes, child_index)
+    val n = nodes.len() as i32
+    var id_index: Dict<text, i32> = {}
+    val widget_mode = simple_web_layout_uses_legacy_widget_chrome(prev.document_html)
+    var has_any_fixed = false
+    var has_any_lang = false
+    var scrollbar_lowering = false
+    var has_percent_padding = false
+    var i: i32 = 0
+    while i < n:
+        val nd = nodes[i]
+        val st = styles[i]
+        if nd.id_attr != "" and not id_index.contains_key(nd.id_attr):
+            id_index[nd.id_attr] = i
+        if st.position_fixed:
+            has_any_fixed = true
+        if not has_any_lang:
+            val sattrs = nd.attrs_raw
+            if sattrs.len() >= 4 and sattrs.contains("lang"):
+                has_any_lang = true
+        if st.overflow_auto_y and not widget_mode:
+            scrollbar_lowering = true
+        if st.pad_l_pct != 0 or st.pad_t_pct != 0 or st.pad_r_pct != 0 or st.pad_b_pct != 0:
+            has_percent_padding = true
+        i = i + 1
+    val boxes = prev.hit_index.boxes
+    val clip_cache = build_ancestor_clip_cache(nodes, styles, boxes.bx, boxes.by, boxes.bw, boxes.bh, width, height)
+    val doc_bottom_y = _html_draw_ir_doc_bottom_y(boxes, clip_cache.default_clip)
+    val cmd_n = prev.composition.batches[0].commands.len() as i32
+    var owner_head: [i32] = [-1; n]
+    var cmd_next: [i32] = [-1; cmd_n]
+    var ci = cmd_n - 1
+    while ci >= 1:
+        val own = prev.command_owner_nodes[ci - 1]
+        if own >= 0 and own < n:
+            cmd_next[ci] = owner_head[own]
+            owner_head[own] = ci
+        ci = ci - 1
+    SimpleWebSparseCache(
+        valid: true,
+        unfiltered_rules: unfiltered_rules,
+        rule_buckets: Some(rule_buckets),
+        selector_ctx: Some(selector_ctx),
+        id_index: id_index,
+        clip_cache: Some(clip_cache),
+        doc_bottom_y: doc_bottom_y,
+        has_any_fixed: has_any_fixed,
+        has_any_lang: has_any_lang,
+        scrollbar_lowering: scrollbar_lowering,
+        widget_mode: widget_mode,
+        has_percent_padding: has_percent_padding,
+        owner_head: owner_head,
+        cmd_next: cmd_next
+    )
+
+fn _simple_web_compose_from_mutated_nodes(
+    prev: SimpleWebLayoutDrawIrResult,
+    nodes: [HNode],
+    unfiltered_rules: Rules,
+    width: i32,
+    height: i32,
+    animation_time_ms: i64,
+    scroll_y: i32,
+    overlay: BrowserTextInputOverlay,
+    animation_instances: [BrowserCssAnimationInstance],
+    images: [SimpleOsHostGpuImageResource]
+) -> SimpleWebLayoutDrawIrResult:
+    val env_override = _web_render_budget_ms_env_override()
+    val area_floor_ms = (width as i64) * (height as i64) / 16
+    val default_budget_ms = if area_floor_ms > WEB_RENDER_BUDGET_MS: area_floor_ms else: WEB_RENDER_BUDGET_MS
+    _web_budget_begin(if env_override > 0: env_override else: default_budget_ms)
+    val rules = filter_rules_for_dom(unfiltered_rules, nodes)
+    val child_index = prev.hit_index.child_index
+    var material_entries: [text] = ["", ""]
+    var material_counts: [i64] = [0, 0]
+    var cpu_material_nodes: [i32] = []
+    var solid_material_nodes: [i32] = []
+    val base_styles = compute_styles_with_material(
+        nodes, rules, child_index, false, prev.vector_fonts,
+        material_entries, material_counts,
+        cpu_material_nodes, solid_material_nodes, width, height
+    )
+    var styles = base_styles
+    var animation_schedule = _SimpleWebAnimationSchedule(animation_end_ms: -1, animation_next_ms: -1)
+    var animation_property_work_count: i64 = 0
+    if prev.animation_registry.entries.len() > 0:
+        val animation_frame_index = _simple_web_animation_frame_index(
+            styles, nodes, child_index, prev.animation_registry, animation_instances, false
+        )
+        animation_schedule = _simple_web_layout_animation_schedule(
+            styles, animation_time_ms, animation_instances, animation_frame_index
+        )
+        if animation_time_ms >= 0:
+            val animation_apply = _apply_css_animations(
+                nodes, styles, prev.animation_registry, animation_time_ms,
+                animation_instances, animation_frame_index
+            )
+            styles = animation_apply.styles
+            animation_property_work_count = animation_apply.property_work_count
+    styles = simple_web_resolve_collapsed_table_borders(nodes, child_index, styles)
+    layout_set_images(images)
+    val raw_boxes = web_html_layout_tree(
+        nodes, styles, child_index, 0, 0, 0, width, width, height,
+        [], [], [], [], [], [], []
+    )
+    layout_set_images([])
+    _simple_web_layout_compose_retained(
+        prev.document_html, nodes, rules, child_index, base_styles, styles,
+        raw_boxes, prev.animation_registry, animation_schedule, animation_time_ms,
+        animation_property_work_count, material_entries, material_counts,
+        cpu_material_nodes, solid_material_nodes, width, height, prev.vector_fonts,
+        scroll_y, prev.element_scroll.requested_id != "",
+        prev.element_scroll.requested_id, prev.element_scroll.requested_top,
+        overlay, images, 0
+    )
+
+fn _simple_web_sparse_push_damage_rect(mut rects: [i64], cmd: DrawIrCommand):
+    if cmd.width > 0 and cmd.height > 0:
+        rects.push(cmd.x.to_i64())
+        rects.push(cmd.y.to_i64())
+        rects.push(cmd.width.to_i64())
+        rects.push(cmd.height.to_i64())
+
+fn simple_web_layout_apply_sparse_updates(
+    prev: SimpleWebLayoutDrawIrResult,
+    prior_cache: SimpleWebSparseCache,
+    updates: [SimpleWebSparseUpdate],
+    overlay: BrowserTextInputOverlay,
+    animation_instances: [BrowserCssAnimationInstance],
+    images: [SimpleOsHostGpuImageResource]
+) -> SimpleWebSparsePatchOutcome:
+    val width = prev.hit_index.width
+    val height = prev.hit_index.height
+    val child_index = prev.hit_index.child_index
+    var nodes = prev.hit_index.nodes + []
+    val n = nodes.len() as i32
+    val cache = if (
+        prior_cache.valid and prior_cache.rule_buckets.is_some() and
+        prior_cache.selector_ctx.is_some() and prior_cache.clip_cache.is_some() and
+        prior_cache.owner_head.len() as i32 == n and
+        prior_cache.cmd_next.len() == prev.composition.batches[0].commands.len()
+    ):
+        prior_cache
+    else:
+        _simple_web_sparse_init_cache(prev, nodes, prev.hit_index.styles, child_index, width, height)
+    val prev_boxes = prev.hit_index.boxes
+    var dirty_nodes: [i32] = []
+    var text_only_flags: [bool] = []
+    var dirty_slot: Dict<i32, i32> = {}
+    var mut_fallback = false
+    var ui = 0
+    while ui < updates.len():
+        val up = updates[ui]
+        ui = ui + 1
+        val target_idx = if up.node_index >= 0:
+            up.node_index
+        elif cache.id_index.contains_key(up.id_attr):
+            cache.id_index[up.id_attr]
+        else:
+            -1
+        if target_idx <= 0 or target_idx >= n:
+            mut_fallback = true
+            continue
+        if up.kind == "set_text":
+            val t_idx = if nodes[target_idx].tag == "#text":
+                target_idx
+            else:
+                val c = child_index.first_child[target_idx]
+                if c >= 0 and c < n and nodes[c].tag == "#text" and child_index.next_sibling[c] < 0:
+                    c
+                else:
+                    -1
+            if t_idx <= 0:
+                mut_fallback = true
+                continue
+            val tp = nodes[t_idx].parent
+            if tp >= 0:
+                val ptag = nodes[tp].tag
+                if ptag == "style" or ptag == "script" or ptag == "title" or ptag == "textarea":
+                    mut_fallback = true
+            nodes[t_idx] = hnode_set_text_in_place(nodes[t_idx], up.value)
+            if not dirty_slot.contains_key(t_idx):
+                dirty_slot[t_idx] = dirty_nodes.len() as i32
+                dirty_nodes.push(t_idx)
+                text_only_flags.push(true)
+        elif up.kind == "set_attr":
+            val lname = up.name.lower()
+            if lname == "id" or lname == "lang":
+                mut_fallback = true
+            nodes[target_idx] = hnode_apply_attr_in_place(nodes[target_idx], up.name, up.value)
+            if not dirty_slot.contains_key(target_idx):
+                dirty_slot[target_idx] = dirty_nodes.len() as i32
+                dirty_nodes.push(target_idx)
+                text_only_flags.push(false)
+            else:
+                text_only_flags[dirty_slot[target_idx]] = false
+        elif up.kind == "toggle_class":
+            nodes[target_idx] = hnode_toggle_class_in_place(nodes[target_idx], up.name)
+            if not dirty_slot.contains_key(target_idx):
+                dirty_slot[target_idx] = dirty_nodes.len() as i32
+                dirty_nodes.push(target_idx)
+                text_only_flags.push(false)
+            else:
+                text_only_flags[dirty_slot[target_idx]] = false
+        elif up.kind == "set_style_prop":
+            nodes[target_idx] = hnode_set_style_prop_in_place(nodes[target_idx], up.name, up.value)
+            if not dirty_slot.contains_key(target_idx):
+                dirty_slot[target_idx] = dirty_nodes.len() as i32
+                dirty_nodes.push(target_idx)
+                text_only_flags.push(false)
+            else:
+                text_only_flags[dirty_slot[target_idx]] = false
+        else:
+            mut_fallback = true
+    val fast_eligible = (
+        not mut_fallback and
+        not prev.render_degraded and
+        prev.fractional_scene_rejection_reason == "" and
+        prev.composition.batches.len() == 1 and
+        prev.command_owner_nodes.len() > 0 and
+        prev.composition.batches[0].commands.len() == prev.command_owner_nodes.len() + 1 and
+        prev.resolved_scroll_y == 0 and
+        prev.element_scroll.resolved_top == 0 and
+        prev.animation_registry.entries.len() == 0 and
+        layout_device_scale() == 1 and
+        not box_device_dx_any() and
+        prev.hit_index.boxes.device_top.len() == 0 and
+        overlay.target_key == "" and
+        not cache.widget_mode and
+        not cache.has_percent_padding and
+        not cache.scrollbar_lowering and
+        prev.hit_index.styles.len() as i32 == n and
+        prev.hit_index.boxes.bx.len() as i32 == n
+    )
+    if not fast_eligible:
+        val full = _simple_web_compose_from_mutated_nodes(
+            prev, nodes, cache.unfiltered_rules, width, height, -1, 0, overlay, animation_instances, images
+        )
+        return SimpleWebSparsePatchOutcome(
+            result: full, cache: simple_web_sparse_cache_empty(),
+            damage_rects: [], style_updated: true, layout_updated: true, used_full_fallback: true
+        )
+    val rule_buckets = cache.rule_buckets.unwrap()
+    val selector_ctx = cache.selector_ctx.unwrap()
+    val clip_cache = cache.clip_cache.unwrap()
+    var styles = prev.hit_index.styles + []
+    val sp = recompute_sparse_node_styles(
+        nodes, selector_ctx, cache.unfiltered_rules, rule_buckets,
+        child_index, styles, dirty_nodes, text_only_flags, prev.vector_fonts, width, height
+    )
+    if sp.fallback_full:
+        val full = _simple_web_compose_from_mutated_nodes(
+            prev, nodes, cache.unfiltered_rules, width, height, -1, 0, overlay, animation_instances, images
+        )
+        return SimpleWebSparsePatchOutcome(
+            result: full, cache: simple_web_sparse_cache_empty(),
+            damage_rects: [], style_updated: true, layout_updated: true, used_full_fallback: true
+        )
+    var seen_paint: Dict<i32, bool> = {}
+    var paint_dirty: [i32] = []
+    for p_idx in sp.paint_dirty:
+        val st = styles[p_idx]
+        if (st.opacity_pct < 100 or st.outline_w > 0 or st.pad_l_pct != 0 or st.pad_t_pct != 0 or
+            st.pad_r_pct != 0 or st.pad_b_pct != 0 or st.overflow_auto_y or st.overflow_hidden or
+            st.overflow_scroll_y or _html_draw_ir_k1_extra_w(nodes, p_idx) != 0):
+            val full = _simple_web_compose_from_mutated_nodes(
+                prev, nodes, cache.unfiltered_rules, width, height, -1, 0, overlay, animation_instances, images
+            )
+            return SimpleWebSparsePatchOutcome(
+                result: full, cache: simple_web_sparse_cache_empty(),
+                damage_rects: [], style_updated: true, layout_updated: true, used_full_fallback: true
+            )
+        if not seen_paint.contains_key(p_idx):
+            seen_paint[p_idx] = true
+            paint_dirty.push(p_idx)
+    var next_boxes = prev.hit_index.boxes
+    var layout_updated = false
+    if sp.layout_dirty.len() > 0:
+        var seen_blk: Dict<i32, bool> = {}
+        var blocks: [i32] = []
+        var li = 0
+        while li < sp.layout_dirty.len():
+            var cur = sp.layout_dirty[li]
+            li = li + 1
+            while cur > 0 and (nodes[cur].tag == "#text" or (styles[cur].display != "block" and styles[cur].display != "list-item")):
+                val cst = styles[cur]
+                if (cst.position_absolute or cst.position_fixed or cst.float_mode != 0 or
+                    cst.opacity_pct < 100 or cst.overflow_hidden or cst.overflow_auto_y or cst.overflow_scroll_y):
+                    cur = -1
+                    break
+                cur = nodes[cur].parent as i32
+            if cur <= 0:
+                val full = _simple_web_compose_from_mutated_nodes(
+                    prev, nodes, cache.unfiltered_rules, width, height, -1, 0, overlay, animation_instances, images
+                )
+                return SimpleWebSparsePatchOutcome(
+                    result: full, cache: simple_web_sparse_cache_empty(),
+                    damage_rects: [], style_updated: true, layout_updated: true, used_full_fallback: true
+                )
+            if not seen_blk.contains_key(cur):
+                seen_blk[cur] = true
+                blocks.push(cur)
+        val lay_res = layout_sparse_blocks(nodes, styles, child_index, next_boxes, blocks, width, height)
+        if lay_res.fault != "":
+            val full = _simple_web_compose_from_mutated_nodes(
+                prev, nodes, cache.unfiltered_rules, width, height, -1, 0, overlay, animation_instances, images
+            )
+            return SimpleWebSparsePatchOutcome(
+                result: full, cache: simple_web_sparse_cache_empty(),
+                damage_rects: [], style_updated: true, layout_updated: true, used_full_fallback: true
+            )
+        next_boxes = lay_res.layout
+        layout_updated = true
+        for blk in blocks:
+            var bfs: [i32] = [blk]
+            var bi = 0
+            while bi < bfs.len():
+                if bi >= 128:
+                    val full = _simple_web_compose_from_mutated_nodes(
+                        prev, nodes, cache.unfiltered_rules, width, height, -1, 0, overlay, animation_instances, images
+                    )
+                    return SimpleWebSparsePatchOutcome(
+                        result: full, cache: simple_web_sparse_cache_empty(),
+                        damage_rects: [], style_updated: true, layout_updated: true, used_full_fallback: true
+                    )
+                val sub_i = bfs[bi]
+                bi = bi + 1
+                val sst = styles[sub_i]
+                if (sst.opacity_pct < 100 or sst.outline_w > 0 or sst.overflow_hidden or
+                    sst.overflow_auto_y or sst.overflow_scroll_y or _html_draw_ir_k1_extra_w(nodes, sub_i) != 0):
+                    val full = _simple_web_compose_from_mutated_nodes(
+                        prev, nodes, cache.unfiltered_rules, width, height, -1, 0, overlay, animation_instances, images
+                    )
+                    return SimpleWebSparsePatchOutcome(
+                        result: full, cache: simple_web_sparse_cache_empty(),
+                        damage_rects: [], style_updated: true, layout_updated: true, used_full_fallback: true
+                    )
+                val geom_changed = (
+                    next_boxes.bx[sub_i] != prev_boxes.bx[sub_i] or
+                    next_boxes.by[sub_i] != prev_boxes.by[sub_i] or
+                    next_boxes.bw[sub_i] != prev_boxes.bw[sub_i] or
+                    next_boxes.bh[sub_i] != prev_boxes.bh[sub_i] or
+                    next_boxes.wrap_starts[sub_i] != prev_boxes.wrap_starts[sub_i] or
+                    next_boxes.wrap_ends[sub_i] != prev_boxes.wrap_ends[sub_i]
+                )
+                val pen_changed = (
+                    nodes[sub_i].tag == "#text" and
+                    next_boxes.pen_origin_milli.len() > sub_i and
+                    (prev_boxes.pen_origin_milli.len() <= sub_i or next_boxes.pen_origin_milli[sub_i] != prev_boxes.pen_origin_milli[sub_i])
+                )
+                if (geom_changed or pen_changed) and not seen_paint.contains_key(sub_i):
+                    seen_paint[sub_i] = true
+                    paint_dirty.push(sub_i)
+                var ch = child_index.first_child[sub_i]
+                while ch >= 0:
+                    bfs.push(ch)
+                    ch = child_index.next_sibling[ch]
+    val prev_comp = prev.composition
+    val prev_batch = prev_comp.batches[0]
+    var next_cmds = prev_batch.commands + []
+    var damage_rects: [i64] = []
+    var rebuilt_cmds: [DrawIrCommand] = []
+    val image_index_by_uri = _html_draw_ir_image_index_by_uri(images)
+    for u in paint_dirty:
+        val new_cmds = _html_draw_ir_rebuild_node_commands(
+            nodes, styles, next_boxes, width, height, prev.vector_fonts,
+            images, image_index_by_uri, clip_cache, cache.doc_bottom_y,
+            cache.has_any_fixed, cache.has_any_lang, u
+        )
+        var old_slots: [i32] = []
+        var sl = cache.owner_head[u]
+        while sl >= 0:
+            old_slots.push(sl)
+            sl = cache.cmd_next[sl]
+        if new_cmds.len() != old_slots.len():
+            val full = _simple_web_compose_from_mutated_nodes(
+                prev, nodes, cache.unfiltered_rules, width, height, -1, 0, overlay, animation_instances, images
+            )
+            return SimpleWebSparsePatchOutcome(
+                result: full, cache: simple_web_sparse_cache_empty(),
+                damage_rects: [], style_updated: true, layout_updated: true, used_full_fallback: true
+            )
+        var ki = 0
+        while ki < old_slots.len():
+            val slot = old_slots[ki]
+            val old_cmd = next_cmds[slot]
+            val new_cmd = new_cmds[ki]
+            _simple_web_sparse_push_damage_rect(damage_rects, old_cmd)
+            _simple_web_sparse_push_damage_rect(damage_rects, new_cmd)
+            next_cmds[slot] = new_cmd
+            rebuilt_cmds.push(new_cmd)
+            ki = ki + 1
+    if prev_batch.schema == DRAW_IR_SCHEMA_VERSION_V4 or draw_ir_commands_schema(rebuilt_cmds) != DRAW_IR_SCHEMA_VERSION:
+        val full = _simple_web_compose_from_mutated_nodes(
+            prev, nodes, cache.unfiltered_rules, width, height, -1, 0, overlay, animation_instances, images
+        )
+        return SimpleWebSparsePatchOutcome(
+            result: full, cache: simple_web_sparse_cache_empty(),
+            damage_rects: [], style_updated: true, layout_updated: true, used_full_fallback: true
+        )
+    val next_batch = DrawIrBatch(
+        schema: DRAW_IR_SCHEMA_VERSION,
+        batch_id: prev_batch.batch_id,
+        backend_target: prev_batch.backend_target,
+        source: prev_batch.source,
+        embedding: prev_batch.embedding,
+        commands: next_cmds
+    )
+    val next_comp = DrawIrComposition(
+        schema: DRAW_IR_SCHEMA_VERSION,
+        composition_id: prev_comp.composition_id,
+        scene_key: prev_comp.scene_key,
+        backend_target: prev_comp.backend_target,
+        batches: [next_batch],
+        generation: draw_ir_next_composition_generation()
+    )
+    val next_res = SimpleWebLayoutDrawIrResult(
+        composition: next_comp,
+        render_degraded: prev.render_degraded,
+        degrade_reason: prev.degrade_reason,
+        material_fallback: prev.material_fallback,
+        material_witness: prev.material_witness,
+        animation_end_ms: prev.animation_end_ms,
+        animation_next_ms: prev.animation_next_ms,
+        animation_property_work_count: prev.animation_property_work_count,
+        hit_index: SimpleWebLayoutHitIndex(
+            nodes: nodes,
+            styles: styles,
+            child_index: child_index,
+            boxes: next_boxes,
+            width: width,
+            height: height,
+            input_text_hits: prev.hit_index.input_text_hits
+        ),
+        resolved_input_view_start_byte: prev.resolved_input_view_start_byte,
+        resolved_scroll_y: prev.resolved_scroll_y,
+        max_scroll_y: prev.max_scroll_y,
+        element_scroll: prev.element_scroll,
+        document_html: prev.document_html,
+        rules: prev.rules,
+        base_styles: styles,
+        raw_boxes: next_boxes,
+        animation_registry: prev.animation_registry,
+        material_entries: prev.material_entries,
+        material_counts: prev.material_counts,
+        cpu_material_nodes: prev.cpu_material_nodes,
+        solid_material_nodes: prev.solid_material_nodes,
+        box_geometry_rejection_reason: prev.box_geometry_rejection_reason,
+        fractional_scene_rejection_reason: prev.fractional_scene_rejection_reason,
+        command_owner_nodes: prev.command_owner_nodes,
+        vector_fonts: prev.vector_fonts
+    )
+    SimpleWebSparsePatchOutcome(
+        result: next_res,
+        cache: cache,
+        damage_rects: damage_rects,
+        style_updated: dirty_nodes.len() > 0,
+        layout_updated: layout_updated,
+        used_full_fallback: false
+    )
