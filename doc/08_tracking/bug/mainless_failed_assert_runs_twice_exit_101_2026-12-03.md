@@ -97,5 +97,13 @@ that is case 4 of `jit_error_paths_diverge_from_interpreter_2026-12-03.md`.
 ## Update 2026-12-04
 
 Re-checked with the JIT script entry default-on: a mainless failed `assert`
-prints `start` once and exits 1 with the interpreter's message
-(`jit_error_paths_parity`, 75 cases pass). Does not block default-on.
+synthesizes `main` and runs on the Cranelift JIT, printing `start` once and
+exiting 1 via `simple_contract_check` (`assertion failed: Assertion violation
+in function 'main': contract condition failed`; covered by
+`driver/tests/jit_script_entry_default.rs::mainless_failed_assert_runs_once_and_exits_one_on_default_jit`,
+while `jit_error_paths_parity` covers `fn main` `assert` parity, 76 cases
+pass). Does not block default-on. Because the JIT contract check exits the
+process via `std::process::exit(1)`, the in-process `--lib` unit test
+`exec_core::execution_mode_validation_tests::no_main_failed_assert_runs_once_and_is_an_error`
+pins `SIMPLE_JIT_SCRIPT_ENTRY=0` to continue covering the `jit-bail:no-main-fn`
+interpreter arm.

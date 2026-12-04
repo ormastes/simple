@@ -51,3 +51,17 @@ fn opt_out_runs_the_interpreter() {
         assert!(err.contains("[jit-fallback] jit-bail:no-main-fn"), "{off}: {err}");
     }
 }
+
+const FAILED_ASSERT_PROG: &str = "print \"start\"\nassert 1 == 2\nprint \"end\"\n";
+
+#[test]
+fn mainless_failed_assert_runs_once_and_exits_one_on_default_jit() {
+    let (code, out, err) = run(None, FAILED_ASSERT_PROG);
+    assert_eq!(code, Some(1), "stderr: {err}");
+    assert_eq!(out, "start\n", "expected single start line; stdout: {out:?}, stderr: {err}");
+    assert!(err.contains("assertion failed"), "stderr: {err}");
+    assert!(
+        !err.contains("[jit-fallback]") && !err.contains("[engine-demotion]") && !err.contains("interpreter crashed"),
+        "expected direct JIT exit(1) without fallback or crash: {err}"
+    );
+}
