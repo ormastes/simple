@@ -23,7 +23,7 @@ use std.sffi.coverage.{coverage_enabled}
 use std.io_runtime.{getpid}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.common.mem_infra.config.{resolve_mem_infra, mem_infra_env_assignments}
-use app.io.cli_ops.{cli_file_exists, _cli_eprint, _cli_print_raw}
+use app.io.cli_ops.{cli_current_exe_path, cli_file_exists, _cli_eprint, _cli_print_raw}
 use app.io.cli_compile.{cli_compile, cli_native_build}
 use app.io.cli_commands.{cli_run_code, cli_run_file, cli_run_repl,
     cli_run_verify,
@@ -43,8 +43,6 @@ use app.cli.command_registry.{
 use app.build.cli_entry.{handle_build}
 use app.cli.check.{run_check}
 use app.cli.check_options.{check_cli_handoff_args}
-use lazy app.test_runner_new.test_runner_main.{run_test_cli}
-use lazy app.test_runner_new.json_wrapper.{run_test_json_wrapper, test_json_requested, test_json_worker_requested}
 use plugins.backend_registry.full_static_backend_registry.{
     install_full_static_backends_for_k1_policy_v1}
 use compiler.driver.bootstrap_k1_selected.{
@@ -538,36 +536,12 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
         val watch_args = _cli_args_from(filtered_args, 1)
         return cli_run_file("src/app/watch/main.spl", watch_args, flags.gc_log, flags.gc_off)
     elif str_eq(first, "test"):
-        val test_args = _cli_args_from(filtered_args, 1)
-        val json_worker = test_json_worker_requested(test_args)
-        if test_json_requested(test_args) and not json_worker:
-            return run_test_json_wrapper(test_args)
-        # Recursion guard: refuse nested `bin/simple test` invocations.
-        # test_entry.spl applies the same guard for the lightweight path;
-        # this site covers the standard `bin/simple test` dispatch path.
-        val _depth_str = env_get("SIMPLE_TEST_DEPTH")
-        val _depth = if _depth_str == "" or _depth_str == nil: 0 else: _depth_str.to_int() ?? 0
-        if _depth >= 1 and not json_worker:
-            print "ERROR: simple test recursion guard triggered (SIMPLE_TEST_DEPTH={_depth_str})"
-            print "  Nested `bin/simple test` invocations are not allowed."
-            print "  A spec or script is calling `bin/simple test` from inside a test run."
-            return 1
-        if _depth < 1:
-            # UNVERIFIED workaround (2026-07-30): pure-Simple native codegen collapses a
-            # non-literal `text` extern-arg (here, `.to_text()`'s result) into a garbage
-            # scalar instead of a real (ptr,len) pair, crashing rt_env_set (see
-            # doc/05_design/compiler/codegen/pure_simple_text_extern_abi_fix_plan.md and
-            # doc/08_tracking/bug/pure_simple_text_extern_abi_audit_2026-07-30.md for the
-            # general defect — not fixed here). Under `_depth < 1` the next depth is
-            # always 1, so a literal is exact, not an approximation; literals survive
-            # this codegen path correctly (confirmed by this call's own `key` argument
-            # arriving intact while the `.to_text()` value came through as 0x11).
-            # Keep it unconditional: routing any sub-case back through `.to_text()`
-            # would just reinstate the crash for a negative SIMPLE_TEST_DEPTH.
-            # Requires a full pure-Simple bootstrap rebuild to take effect; NOT yet
-            # verified end-to-end.
-            env_set("SIMPLE_TEST_DEPTH", "1")
-        return run_test_cli()
+        # Provider route: the native sibling simple_test_runner (Stage-5 tool) owns the --json
+        # wrapper and SIMPLE_TEST_DEPTH guard; the core closure does not import the runner.
+        # The standalone runner needs a compiler binary: default it to this executable.
+        if (env_get("SIMPLE_BINARY") ?? "") == "":
+            env_set("SIMPLE_BINARY", cli_current_exe_path())
+        return optional_tool_dispatch_v1("test", _cli_args_from(filtered_args, 1))
     elif str_eq(first, "test-daemon"):
         return optional_tool_dispatch_v1("test-daemon", _cli_args_from(filtered_args, 1))
     elif str_eq(first, "watch-daemon"):
