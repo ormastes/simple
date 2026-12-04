@@ -1,0 +1,59 @@
+"""
+## Purpose and audience
+Purpose: Pin that `app.cli.main` (via `_CliMain.main_and_help`) exposes every route
+`app.cli.bootstrap_main` exposes, so the bootstrap entry can be retired. Shared
+routes are implemented once and imported by both entries; neither entry may keep
+a private copy.
+Audience: CLI and bootstrap maintainers.
+"""
+
+# @req: REQ-APP-CLI-SINGLE-MAIN-001
+
+use std.spec.*
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn read_source(path: text) -> text:
+    rt_file_read_text(path) ?? ""
+
+describe "main.spl is a superset of bootstrap_main.spl routes":
+    it "routes inspect-native-surfaces to the shared handler":
+        val help = read_source("src/app/cli/_CliMain/main_and_help.spl")
+        expect(help).to_contain("str_eq(raw_args[0], \"inspect-native-surfaces\")")
+        expect(help).to_contain("return run_bootstrap_surface_inspection_v1([\"simple\"] + raw_args)")
+        expect(help).to_contain("use app.cli.bootstrap_surface_inspection_route_v1.{{run_bootstrap_surface_inspection_v1}}")
+
+    it "defines the shared handler once, in the route module, and bootstrap_main imports it":
+        val route = read_source("src/app/cli/bootstrap_surface_inspection_route_v1.spl")
+        val boot = read_source("src/app/cli/bootstrap_main.spl")
+        expect(route).to_contain("pub fn run_bootstrap_surface_inspection_v1(")
+        expect(route).to_contain("pub fn bootstrap_coordinator_publish_authority_v1(")
+        expect(boot.contains("fn run_bootstrap_surface_inspection_v1(")).to_equal(false)
+        expect(boot.contains("fn bootstrap_coordinator_publish_authority_v1(")).to_equal(false)
+        expect(boot).to_contain("use app.cli.bootstrap_surface_inspection_route_v1.{{")
+
+    it "routes the internal coordinator worker entries through the shared routing helpers":
+        val help = read_source("src/app/cli/_CliMain/main_and_help.spl")
+        expect(help).to_contain("bootstrap_internal_worker_run_v1(process_args, worker_marker)")
+        expect(help).to_contain("return run_parse_shard(worker_payload)")
+        expect(help).to_contain("return run_native_build_worker_entry(worker_payload)")
+
+    it "dispatches compile, native-build and --version":
+        val help = read_source("src/app/cli/_CliMain/main_and_help.spl")
+        expect(help).to_contain("elif str_eq(first, \"compile\"):")
+        expect(help).to_contain("str_eq(args[0], \"native-build\")")
+        expect(help).to_contain("str_eq(first, \"--version\")")
+
+    it "handles every command name bootstrap_main dispatches on (except the marked-run guard)":
+        val boot = read_source("src/app/cli/bootstrap_main.spl")
+        val help = read_source("src/app/cli/_CliMain/main_and_help.spl")
+        val parts = boot.split("first == \"")
+        var i = 1
+        var checked = 0
+        while i < parts.len():
+            val name = parts[i].split("\"")[0]
+            if name != "run":
+                expect(help).to_contain("\"" + name + "\"")
+                checked = checked + 1
+            i = i + 1
+        expect(checked).to_be_greater_than(1)
