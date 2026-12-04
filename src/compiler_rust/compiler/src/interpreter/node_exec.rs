@@ -527,7 +527,7 @@ pub(crate) fn block_enum_frame(table: &Arc<crate::value::DictMap>) -> Env {
 
 /// Whether `env` sees a block-local enum named `name` with statics.
 pub(crate) fn block_enum_visible(env: &Env, name: &str) -> bool {
-    matches!(env.get(BLOCK_ENUMS), Some(Value::Dict(table)) if table.contains_key(name))
+    env.is_local(BLOCK_ENUMS) && matches!(env.get(BLOCK_ENUMS), Some(Value::Dict(table)) if table.contains_key(name))
 }
 
 /// The static `method` of the block-local enum `enum_name` visible from `env`,
@@ -537,6 +537,12 @@ pub(crate) fn block_enum_static(
     enum_name: &str,
     method: &str,
 ) -> Option<(Arc<FunctionDef>, Arc<crate::value::DictMap>)> {
+    // Every frame that sees the table holds it as a local (the declaring
+    // scope, frames copied from it, a static's frame): the cheap test
+    // answers a miss for every module enum dispatch.
+    if !env.is_local(BLOCK_ENUMS) {
+        return None;
+    }
     let Some(Value::Dict(table)) = env.get(BLOCK_ENUMS) else {
         return None;
     };
@@ -555,7 +561,7 @@ pub(crate) fn block_enum_static_named(
     env: &Env,
     name: &str,
 ) -> Option<(Arc<FunctionDef>, Arc<crate::value::DictMap>)> {
-    if !env.contains_key(BLOCK_ENUMS) {
+    if !env.is_local(BLOCK_ENUMS) {
         return None;
     }
     name.match_indices("__")
