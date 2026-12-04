@@ -98,8 +98,8 @@ separators or `..` and equal comparisons are rejected without publishing.
   all of 1x identical; Chrome-GPU column overview 695 -> 383, forms-media
   4021 -> 1963 (vs 2026-12-03 GPU frames: no X display here for a fresh GPU
   leg). Remaining forms-media 4x clusters (2025 px): checkbox/radio
-  edge AA and checkmark geometry (387 px, `chrome_checkable_spans` 8x8
-  supersampled coverage vs Skia analytic AA), the `Exercise controls`
+  edge AA and checkmark geometry (387 px; fixed 2026-12-04, see the
+  checkbox / radio bullet below), the `Exercise controls`
   white-on-#4f46e5 label (986 px, same pen; fixed by the A8 preblend below:
   Simple was LIGHTER than Chrome there, not heavier), other text.
 - Gray (A8) glyphs take Skia's SkMaskGamma preblend, chosen by the text
@@ -122,6 +122,31 @@ separators or `..` and equal comparisons are rejected without publishing.
 - Probe trap: a headless window shorter than the browser-UI deficit leaves a
   ~1 CSS px viewport (`--window-size=400,144` captured one blue row); use a
   tall window (400x400) and crop.
+- Checkbox / radio at k>1 (`chrome_checkable_spans`, enabled states): Blink
+  scales the canvas by the zoom (`ThemePainterDefault::ApplyZoomToRect`) and
+  `NativeThemeBase::PaintCheckboxRadioCommon` draws in CSS px: white bg rrect
+  inset 0.2, 1 px ring stroke inset 0.5, radius 2 (checkbox) / side/2 (radio);
+  checked checkbox = accent rrect + 0.16 x side butt/miter check stroke;
+  checked radio = accent dot inset 0.2 x side. Skia fills all of them with AAA
+  (current Skia has no supersampling fallback). Two traps: (1) a STROKED
+  circle's contours come from SkStroke as quads, each quarter split while the
+  quad midpoint is > 1/(4 resScale) local px = 1/4 device px off
+  (`strokeCloseEnough`): at r=26 that is 2 quads/quarter, not the fill's
+  computeQuadPOW2 count (4) -- using the fill count left Chrome's ring 0.3 px
+  heavier on some arcs (radio 136 -> 17 misses with the stroke count,
+  `engine2d_oval_fill_aaa_grid_quads`). (2) The check mark through the convex
+  AAA walk (`engine2d_convex_poly_fill_aaa_grid`, two convex halves split at
+  the join) matches Chrome; exact polygon area was ~10 levels light on every
+  edge (62 -> 17 misses). k=1 keeps the measured tables. 2026-12-04, seed
+  f43f68c218e, Chrome 159 CPU: checked checkbox 105 -> 17 px off, checked
+  radio 282 -> 17, unchecked 79 -> 3 / 144 -> 6
+  (checkable_analytic_aa_4x_chrome159_spec). Catalog 4x (rebased on 83de86fea33, after the
+  A8 preblend): forms-media 1025 -> 672 px, 1x frame byte-identical (first
+  measurement on 080ff912181: 2025 -> 1672, other 7 frames byte-identical);
+  Chrome-GPU column forms-media 913 -> 1188 (three-way row raised with a
+  note, owner CPU-reference rule). Disabled parts still use the 8x8 supersampled shapes.
+  Chrome on this host needs `--no-sandbox` (`CHROME_NO_SANDBOX=1` for the
+  gate) or it aborts with "No usable sandbox".
 - Diagnosis recipe for a 4x page cluster: tile the diff (64 device px),
   crop chrome|simple|diff panels to PNG (`common.image.png_encode`), then
   bisect with a one-line HTML probe per variant (one row per 24 px line) at
