@@ -1,0 +1,289 @@
+# Discarded statement value lint
+#
+# DISCARDED-VALUE-001: a `match` or `if/else` whose branches are all literal
+# values, in statement position, followed by more code            WARNING
+#
+# Why this exists
+# ---------------
+# Only a function body's FINAL expression is its implicit return. A value
+# `match` (or `if/else`) sitting as a statement - for example the last line of
+# an `if` body that is followed by more code - has its value silently dropped.
+# Bug: doc/08_tracking/bug/trailing_match_in_if_body_value_discarded_2026-12-03.md
+#
+# Lint has no type information, so the rule is deliberately conservative:
+# it fires only when EVERY branch is a single-line literal (string, number,
+# true/false), every enclosing block up to the `fn` header is an
+# `if`/`elif`/`else`/`for`/`while` block (so the construct is not an arm body
+# or a bound/returned expression), and more code follows it. Arms that are
+# statements, `return`, assignments or calls never fire. A construct followed
+# by `else`/`elif` of an enclosing `if` may be the function's final value and
+# is skipped.
+#
+# Text-heuristic (no AST dependency), like not_dot_question.spl.
+
+# reason: finding fields mirror StaticLintFinding (text code/message, i64 line)
+@allow(primitive_api)
+pub struct DiscardedValueFinding:
+    code: text
+    severity: text
+    message: text
+    note: text
+    line_num: i64
+
+fn _dv_indent(line: text) -> i64:
+    var n = 0
+    val len = line.byte_len()
+    while n < len and line.substring(n, n + 1) == " ":
+        n = n + 1
+    n
+
+fn _dv_skippable(line: text) -> bool:
+    val t = line.trim()
+    t == "" or t.starts_with("#")
+
+fn _dv_triple_quote_count(line: text) -> i64:
+    var count = 0
+    var i = 0
+    val len = line.byte_len()
+    while i + 3 <= len:
+        if line.substring(i, i + 3) == "\"\"\"":
+            count = count + 1
+            i = i + 3
+        else:
+            i = i + 1
+    count
+
+# Docstring lines are blanked so their text is never parsed as code.
+fn _dv_clean(lines: [text]) -> [text]:
+    var out: [text] = []
+    var in_doc = false
+    for line in lines:
+        val quotes = _dv_triple_quote_count(line)
+        if in_doc:
+            if quotes > 0 and quotes % 2 == 1:
+                in_doc = false
+            out.push("")
+        elif quotes > 0 and quotes % 2 == 1:
+            in_doc = true
+            out.push("")
+        else:
+            out.push(line)
+    out
+
+fn _dv_is_digit(ch: text) -> bool:
+    ch >= "0" and ch <= "9"
+
+fn _dv_is_literal(value: text) -> bool:
+    val t = value.trim()
+    val len = t.byte_len()
+    if t == "true" or t == "false":
+        return true
+    if len >= 2 and t.starts_with("\"") and t.ends_with("\"") and not t.starts_with("\"\"\""):
+        var i = 1
+        while i < len - 1:
+            val ch = t.substring(i, i + 1)
+            if ch == "\\":
+                i = i + 2
+                continue
+            if ch == "\"":
+                return false
+            i = i + 1
+        return true
+    var start = 0
+    if len > 1 and t.starts_with("-"):
+        start = 1
+    if start >= len or not _dv_is_digit(t.substring(start, start + 1)):
+        return false
+    var j = start
+    while j < len:
+        val ch = t.substring(j, j + 1)
+        if not (_dv_is_digit(ch) or ch == "." or ch == "_"):
+            return false
+        j = j + 1
+    not t.ends_with(".")
+
+# Value text of a `pattern: value` arm line ("" when the line has no inline value).
+fn _dv_arm_value(trimmed: text) -> text:
+    var body = trimmed
+    if body.starts_with("case "):
+        body = body.substring(5, body.byte_len())
+    val len = body.byte_len()
+    var in_str = false
+    var i = 0
+    while i < len:
+        val ch = body.substring(i, i + 1)
+        if ch == "\\" and in_str:
+            i = i + 2
+            continue
+        if ch == "\"":
+            in_str = not in_str
+        elif ch == ":" and not in_str and i > 0 and i + 1 < len and body.substring(i + 1, i + 2) == " ":
+            return body.substring(i + 1, len).trim()
+        i = i + 1
+    ""
+
+# Index just past the block that belongs to the header at `i` (indent `ind`).
+fn _dv_block_end(lines: [text], i: i64, ind: i64) -> i64:
+    var j = i + 1
+    while j < lines.len() and (_dv_skippable(lines[j]) or _dv_indent(lines[j]) > ind):
+        j = j + 1
+    j
+
+fn _dv_next_stmt(lines: [text], from: i64) -> i64:
+    var j = from
+    while j < lines.len():
+        if not _dv_skippable(lines[j]):
+            return j
+        j = j + 1
+    -1
+
+fn _dv_is_fn_header(t: text) -> bool:
+    var s = t
+    var changed = true
+    while changed:
+        changed = false
+        for m in ["pub ", "static ", "me ", "async ", "export "]:
+            if s.starts_with(m):
+                s = s.substring(m.byte_len(), s.byte_len())
+                changed = true
+    s.starts_with("fn ") and s.ends_with(":")
+
+fn _dv_is_block_header(t: text) -> bool:
+    t.ends_with(":") and (t.starts_with("if ") or t.starts_with("elif ") or t == "else:" or t.starts_with("for ") or t.starts_with("while "))
+
+# The `if` header that owns the `else`/`elif` at line `j`: true only for a
+# statement-position `if` (a bound `val x = if ...` has no keyword-led header).
+fn _dv_owner_is_statement_if(lines: [text], j: i64) -> bool:
+    val ind = _dv_indent(lines[j])
+    var k = j - 1
+    while k >= 0:
+        if not _dv_skippable(lines[k]) and _dv_indent(lines[k]) <= ind:
+            if _dv_indent(lines[k]) < ind:
+                return false
+            val t = lines[k].trim()
+            if t.starts_with("if ") and t.ends_with(":"):
+                return true
+            if not (t.starts_with("elif ") and t.ends_with(":")):
+                return false
+        k = k - 1
+    false
+
+# Indent of the enclosing `fn` header when every block between it and line `i`
+# is an if/elif/else/for/while block; -1 otherwise.
+fn _dv_plain_fn_indent(lines: [text], i: i64) -> i64:
+    var cur = _dv_indent(lines[i])
+    var j = i - 1
+    while j >= 0 and cur > 0:
+        if not _dv_skippable(lines[j]) and _dv_indent(lines[j]) < cur:
+            val t = lines[j].trim()
+            if _dv_is_fn_header(t):
+                return _dv_indent(lines[j])
+            if not _dv_is_block_header(t) or ((t == "else:" or t.starts_with("elif ")) and not _dv_owner_is_statement_if(lines, j)):
+                return -1
+            cur = _dv_indent(lines[j])
+        j = j - 1
+    -1
+
+# More code follows the construct that ends at `end` (indent `ind`), and the
+# next line is not an else/elif that could make an enclosing `if` the final value.
+fn _dv_code_follows(lines: [text], end: i64, ind: i64, fn_indent: i64) -> bool:
+    val next = _dv_next_stmt(lines, end)
+    if next < 0 or _dv_indent(lines[next]) <= fn_indent:
+        return false
+    val t = lines[next].trim()
+    if _dv_indent(lines[next]) < ind and (t.starts_with("else") or t.starts_with("elif ")):
+        return false
+    true
+
+fn _dv_match_all_literal(lines: [text], i: i64, end: i64, ind: i64) -> bool:
+    var arms = 0
+    var arm_indent = -1
+    var j = i + 1
+    while j < end:
+        if not _dv_skippable(lines[j]):
+            val a = _dv_indent(lines[j])
+            if arm_indent < 0:
+                arm_indent = a
+            if a != arm_indent:
+                return false
+            if not _dv_is_literal(_dv_arm_value(lines[j].trim())):
+                return false
+            arms = arms + 1
+        j = j + 1
+    arms >= 2
+
+# Single-line literal body of the branch headed at `i`; -1 when it is not one.
+fn _dv_branch_literal_end(lines: [text], i: i64, ind: i64) -> i64:
+    val end = _dv_block_end(lines, i, ind)
+    var count = 0
+    var j = i + 1
+    while j < end:
+        if not _dv_skippable(lines[j]):
+            count = count + 1
+            if not _dv_is_literal(lines[j].trim()):
+                return -1
+        j = j + 1
+    if count == 1:
+        return end
+    -1
+
+# End index of an if/elif/else chain whose every branch is one literal and that
+# has a final else; -1 otherwise.
+fn _dv_if_chain_end(lines: [text], i: i64, ind: i64) -> i64:
+    var head = i
+    while true:
+        val end = _dv_branch_literal_end(lines, head, ind)
+        if end < 0:
+            return -1
+        val next = _dv_next_stmt(lines, end)
+        if next < 0 or _dv_indent(lines[next]) != ind:
+            return -1
+        val t = lines[next].trim()
+        if t == "else:":
+            return _dv_branch_literal_end(lines, next, ind)
+        if t.starts_with("elif ") and t.ends_with(":"):
+            head = next
+        else:
+            return -1
+    -1
+
+pub fn check_discarded_value_lines(
+    raw_lines: [text], file_path: text
+) -> [DiscardedValueFinding]:
+    """Flag literal-valued match / if-else statements whose value is dropped (DISCARDED-VALUE-001)."""
+    val lines = _dv_clean(raw_lines)
+    var findings: [DiscardedValueFinding] = []
+    var i = 0
+    while i < lines.len():
+        if _dv_skippable(lines[i]):
+            i = i + 1
+            continue
+        val t = lines[i].trim()
+        val ind = _dv_indent(lines[i])
+        var kind = ""
+        var end = -1
+        if t.starts_with("match ") and t.ends_with(":"):
+            end = _dv_block_end(lines, i, ind)
+            if _dv_match_all_literal(lines, i, end, ind):
+                kind = "match"
+        elif t.starts_with("if ") and t.ends_with(":"):
+            end = _dv_if_chain_end(lines, i, ind)
+            if end >= 0:
+                kind = "if/else"
+        val fn_indent = _dv_plain_fn_indent(lines, i)
+        if kind != "" and fn_indent >= 0 and _dv_code_follows(lines, end, ind, fn_indent):
+            findings.push(DiscardedValueFinding(
+                code: "DISCARDED-VALUE-001",
+                severity: "WARNING",
+                message: "value of this `{kind}` is discarded: only a function body's final expression is its value",
+                note: "use `return {kind} ...` or bind it with `val`; if the value is intentionally unused, remove the construct",
+                line_num: i + 1
+            ))
+            i = end
+            continue
+        i = i + 1
+    findings
+
+pub fn check_discarded_value(source: text, file_path: text) -> [DiscardedValueFinding]:
+    """Entrypoint for callers that do not own a line snapshot."""
+    check_discarded_value_lines(source.split("\n"), file_path)
