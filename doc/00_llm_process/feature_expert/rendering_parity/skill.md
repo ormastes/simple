@@ -221,6 +221,19 @@ separators or `..` and equal comparisons are rejected without publishing.
   SkAnalyticCubicEdge forward differencing, Y-extrema chop). Not circles: the
   chord snapping makes it top/bottom asymmetric
   (media_volume_icon_path_aaa_chrome159_spec). Animation 1x went 4 -> 0.
+- Video timeline track (4 CSS px, x 16 .. w-16) is an rrect of radius 2 CSS
+  px filled by Skia's convex AAA walk, not a stadium with exact x and 8
+  sub-rows: at k=4 Chrome's end columns are top/bottom asymmetric (13 31 3e
+  4a 48 39 2b 0d down the first column). `_mcc_append_aaa_track` takes
+  `engine2d_rrect_fill_aaa_corner_cells` on the whole-device-px box
+  (media_controls_paint_chrome159_spec AC-9; AC-6 1x still exact). The audio
+  track keeps the stadium: its left end (129.27 CSS px) is not on a whole
+  device px. 2026-12-04, seed bec67a7cec4, catalog 4x animation 13 -> 6 px
+  (the 6 are the list discs, also on css-paint's 7).
+- tab-bar 4x 7 px (unfixed): two copies of one concave glyph junction in a
+  dark (#172033) button label at device (1631..1632, 193..195) and
+  (2093..2095, 193..195): Chrome's inner corner pixel is up to 37 levels
+  darker than Simple's (8b vs b0); gray glyph AAA of a concave outline.
 - Uniform rounded border at k > 1 is ONE stroked rrect: Blink
   `GraphicsContext::FillDRRect` strokes a "simple" DRRect (same width on all
   sides, isotropic corners, inner radius = outer - width; here width >= 2
@@ -333,3 +346,12 @@ and only asserts `diff >= 0` — it violates both rules. Its Chrome capture
 `build/pixel_compare/electron_simple_text.json` is also absent on Windows, so it
 cannot run here. Fix: capture at device scale >= 3.125 (or switch the fixture
 to a bitmap font) and assert a real threshold.
+- Skia oracle for raster AA questions (2026-12-04): a clang++ scratch program
+  against `~/skia-n2/skia/out/simple-upstream-ganesh-vulkan/libskia.a` is
+  Chrome-exact only with Chromium's config: rebuild `SkGeometry.cpp` with
+  `-DSK_SUPPORT_LEGACY_CONIC_CHOP` and take Chrome 159's (8a40104d31d)
+  `aaa_walk_convex_edges`; link with `-fno-rtti`. With that, the 19 px disc
+  equals Chrome in every cell and `engine2d_oval_fill_aaa_grid` /
+  `engine2d_rrect_fill_aaa_corner_cells` are bit-exact against it; the last
+  4x disc pixels (overview 4, html 2, css-layout 6, css-paint 7) went to 0.
+  Detail: web_render_css_parity skill.md, 2026-12-04 AAA walk section.
