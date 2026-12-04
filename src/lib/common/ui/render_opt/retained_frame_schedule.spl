@@ -2,7 +2,9 @@
 # Combines correctness admission with measured frame-budget admission without
 # changing DrawIR or silently dropping an over-budget frame.
 
-use common.ui.render_opt.retained_damage_plan.RetainedDamagePlanReceipt
+use common.ui.render_opt.retained_damage_plan.{
+    RetainedDamagePlanReceipt, RenderDamageClass, RenderBounds
+}
 use common.ui.render_opt.damage_plan.DamagePlan
 use common.ui.render_opt.damage_budget.{
     DamageBudgetReceipt, admit_damage_plan_budget,
@@ -15,6 +17,33 @@ val RETAINED_SCHEDULE_REJECT_STATE: i64 = 2
 val RETAINED_SCHEDULE_DEFER_BUDGET: i64 = 3
 val RETAINED_SCHEDULE_REJECT_PROFILE: i64 = 4
 
+# reason: per-stage execution counters enabling exact SSpec verification of fast paths
+# @allow(primitive_api)
+class StageExecutionCounters:
+    style_rules_tested: i64
+    layout_runs: i64
+    paint_runs: i64
+    compositor_only_frames: i64
+    conservative_fallbacks: i64
+
+    static fn create() -> StageExecutionCounters:
+        StageExecutionCounters(
+            style_rules_tested: 0,
+            layout_runs: 0,
+            paint_runs: 0,
+            compositor_only_frames: 0,
+            conservative_fallbacks: 0
+        )
+
+    me reset():
+        self.style_rules_tested = 0
+        self.layout_runs = 0
+        self.paint_runs = 0
+        self.compositor_only_frames = 0
+        self.conservative_fallbacks = 0
+
+# reason: scheduling receipt with damage classification and union bounds metadata
+# @allow(primitive_api)
 class RetainedFrameSchedule:
     status: i64
     state_accepted: bool
@@ -29,6 +58,11 @@ class RetainedFrameSchedule:
     # Preserve the canonical planner output for the executor.  Receipt fields
     # remain available independently, but consumers must not rebuild tiles.
     plan: DamagePlan
+    damage_class: RenderDamageClass = RenderDamageClass.None
+    needs_layout: bool = false
+    needs_paint: bool = false
+    compositor_only: bool = false
+    union_bounds: RenderBounds = RenderBounds(x: 0, y: 0, width: 0, height: 0)
 
 fn _schedule(status: i64, state_accepted: bool, execute_now: bool,
              reason: text, damage: RetainedDamagePlanReceipt,
@@ -41,7 +75,12 @@ fn _schedule(status: i64, state_accepted: bool, execute_now: bool,
         maximum_pixels: budget.maximum_pixels,
         predicted_ns: budget.predicted_ns,
         budget_basis: budget.budget_basis,
-        plan: damage.plan)
+        plan: damage.plan,
+        damage_class: damage.damage_class,
+        needs_layout: damage.needs_layout,
+        needs_paint: damage.needs_paint,
+        compositor_only: damage.compositor_only,
+        union_bounds: damage.union_bounds)
 
 fn retained_frame_schedule(damage: RetainedDamagePlanReceipt,
                            frame_budget_ns: i64,
@@ -71,7 +110,32 @@ fn retained_frame_schedule(damage: RetainedDamagePlanReceipt,
         RETAINED_SCHEDULE_EXECUTE, true, true,
         "execute-damage-plan", damage, budget)
 
-export RetainedFrameSchedule, retained_frame_schedule
+# reason: executes frame scheduling and records stage execution counters without running layout on paint/compositor-only changes
+# @allow(primitive_api)
+fn retained_frame_schedule_with_counters(damage: RetainedDamagePlanReceipt,
+                                         frame_budget_ns: i64,
+                                         measured_row_width: i64,
+                                         measured_row_p95_ns: i64,
+                                         budget_basis: text,
+                                         mut counters: StageExecutionCounters) -> RetainedFrameSchedule:
+    val sched = retained_frame_schedule(
+        damage, frame_budget_ns, measured_row_width,
+        measured_row_p95_ns, budget_basis)
+    counters.style_rules_tested = counters.style_rules_tested + damage.style_rules_tested
+    if damage.conservative_fallback:
+        counters.conservative_fallbacks = counters.conservative_fallbacks + 1
+    if sched.execute_now:
+        if damage.compositor_only or damage.damage_class == RenderDamageClass.CompositorOnly:
+            counters.compositor_only_frames = counters.compositor_only_frames + 1
+        elif damage.damage_class == RenderDamageClass.PaintOnly:
+            counters.paint_runs = counters.paint_runs + 1
+        elif damage.damage_class == RenderDamageClass.LayoutAndPaint or damage.damage_class == RenderDamageClass.Full:
+            counters.layout_runs = counters.layout_runs + 1
+            counters.paint_runs = counters.paint_runs + 1
+    sched
+
+export StageExecutionCounters, RetainedFrameSchedule
+export retained_frame_schedule, retained_frame_schedule_with_counters
 export RETAINED_SCHEDULE_IDLE, RETAINED_SCHEDULE_EXECUTE,
        RETAINED_SCHEDULE_REJECT_STATE, RETAINED_SCHEDULE_DEFER_BUDGET,
        RETAINED_SCHEDULE_REJECT_PROFILE

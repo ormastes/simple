@@ -37,6 +37,13 @@ use std.gc_async_mut.gpu.browser_engine.dom.{
     DOM_EXTRA_MANAGED_BIT, be_dom_has_class_token,
     be_dom_find_by_id, be_dom_query_selector, be_dom_query_selector_all
 }
+use std.common.js.types.js_string.{
+    JsString, JsStringShape, js_string_from_text, js_string_from_units,
+    js_string_length, js_string_unit_at, js_string_concat, js_string_slice,
+    js_string_equals, js_string_index_of, js_string_to_text_lossy,
+    js_string_is_well_formed, js_string_to_text, js_string_units,
+    js_string_byte_len, js_string_scalar_len
+}
 use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{DomIdentityIndex, DomNodeRoute}
 use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
     be_dom_get_tag, be_dom_get_text_content, be_dom_get_children,
@@ -285,6 +292,9 @@ pub fn node_remove_attribute(node: BeDomNode, name: text) -> BeDomNode:
     """Remove an attribute from the node. Returns the mutated node."""
     var next = node
     next.remove_attr(name)
+    val side_key = _dom_attr_units_key(name)
+    if next.has_attr(side_key):
+        next.remove_attr(side_key)
     next
 
 # =========================================================================
@@ -466,3 +476,326 @@ pub fn node_children(node: BeDomNode) -> [BeDomNode]:
 pub fn node_tag_name(node: BeDomNode) -> text:
     """Return the tag name of the node."""
     be_dom_get_tag(node)
+
+# =========================================================================
+# Lossless UTF-8 / UTF-16 JsString <-> DOMString Boundary
+# =========================================================================
+
+val DOM_JS_TEXT_UNITS_KEY: text = "\u0000simple-dom-js-units"
+val DOM_JS_ATTR_UNITS_PREFIX: text = "\u0000simple-dom-attr-units:"
+
+fn _dom_attr_units_key(name: text) -> text:
+    DOM_JS_ATTR_UNITS_PREFIX + name
+
+pub struct DOMString:
+    value: JsString
+
+# reason: DOM/JS boundary byte, UTF-16 code-unit, and Unicode scalar lengths
+# @allow(primitive_api)
+pub struct DomStringLengths:
+    byte_len: i64
+    unit_len: i64
+    scalar_len: i64
+    well_formed: bool
+
+pub fn dom_string_from_js(js: JsString) -> DOMString:
+    """Zero-copy wrap of JsString as DOMString."""
+    DOMString(value: js)
+
+pub fn dom_string_to_js(ds: DOMString) -> JsString:
+    """Zero-copy unwrap of DOMString to JsString."""
+    ds.value
+
+pub fn dom_string_from_text(t: text) -> DOMString:
+    """Wrap validated UTF-8 text as DOMString without copying well-formed bytes."""
+    DOMString(value: js_string_from_text(t))
+
+# reason: UTF-16 code units are the ECMAScript/DOMString element type
+# @allow(primitive_api)
+pub fn dom_string_from_units(units: [u16]) -> DOMString:
+    """Build DOMString from exact UTF-16 code units (preserving lone surrogates)."""
+    DOMString(value: js_string_from_units(units))
+
+pub fn dom_string_to_text_lossy(ds: DOMString) -> text:
+    """Zero-copy text when well-formed; U+FFFD replacement on lone surrogates."""
+    js_string_to_text_lossy(ds.value)
+
+pub fn dom_string_to_text(ds: DOMString) -> Result<text, text>:
+    """Return exact text when well-formed, or Err when ill-formed."""
+    js_string_to_text(ds.value)
+
+# reason: DOMString well-formedness predicate
+# @allow(primitive_api)
+pub fn dom_string_is_well_formed(ds: DOMString) -> bool:
+    js_string_is_well_formed(ds.value)
+
+# reason: DOMString code-unit equality predicate
+# @allow(primitive_api)
+pub fn dom_string_equals(a: DOMString, b: DOMString) -> bool:
+    js_string_equals(a.value, b.value)
+
+# reason: UTF-16 code units are the ECMAScript/DOMString element type
+# @allow(primitive_api)
+pub fn dom_string_units(ds: DOMString) -> [u16]:
+    js_string_units(ds.value)
+
+# reason: UTF-16 code-unit indexed access
+# @allow(primitive_api)
+pub fn dom_string_unit_at(ds: DOMString, index: i64) -> i64:
+    js_string_unit_at(ds.value, index)
+
+# reason: byte length at the UTF-8/UTF-16 DOM boundary
+# @allow(primitive_api)
+pub fn dom_string_byte_len(ds: DOMString) -> i64:
+    js_string_byte_len(ds.value)
+
+# reason: UTF-16 code-unit length at the DOMString boundary
+# @allow(primitive_api)
+pub fn dom_string_unit_len(ds: DOMString) -> i64:
+    js_string_length(ds.value)
+
+# reason: Unicode scalar count at the DOMString boundary
+# @allow(primitive_api)
+pub fn dom_string_scalar_len(ds: DOMString) -> i64:
+    js_string_scalar_len(ds.value)
+
+pub fn dom_string_lengths(ds: DOMString) -> DomStringLengths:
+    """Expose byte, UTF-16 code-unit, and Unicode scalar lengths without redundant copies."""
+    DomStringLengths(
+        byte_len: js_string_byte_len(ds.value),
+        unit_len: js_string_length(ds.value),
+        scalar_len: js_string_scalar_len(ds.value),
+        well_formed: js_string_is_well_formed(ds.value)
+    )
+
+pub fn dom_string_concat(a: DOMString, b: DOMString) -> DOMString:
+    """Concatenate two DOMStrings, rejoining split surrogate pairs automatically."""
+    DOMString(value: js_string_concat(a.value, b.value))
+
+# reason: UTF-16 code-unit slice
+# @allow(primitive_api)
+pub fn dom_string_slice(ds: DOMString, start_unit: i64, end_unit: i64) -> DOMString:
+    DOMString(value: js_string_slice(ds.value, start_unit, end_unit))
+
+# reason: splits DOMString at a UTF-16 code-unit offset
+# @allow(primitive_api)
+pub fn dom_string_split_at(ds: DOMString, offset_units: i64) -> [DOMString]:
+    """Split DOMString at a UTF-16 code-unit offset, preserving lone surrogates."""
+    val total = js_string_length(ds.value)
+    var cut = offset_units
+    if cut < 0:
+        cut = 0
+    if cut > total:
+        cut = total
+    [
+        DOMString(value: js_string_slice(ds.value, 0, cut)),
+        DOMString(value: js_string_slice(ds.value, cut, total))
+    ]
+
+pub fn dom_string_split(ds: DOMString, sep: DOMString) -> [DOMString]:
+    """Split DOMString by code-unit separator, preserving lone surrogates in every piece."""
+    val total = js_string_length(ds.value)
+    val sep_len = js_string_length(sep.value)
+    if sep_len == 0:
+        var chars: [DOMString] = []
+        var i: i64 = 0
+        while i < total:
+            chars.push(DOMString(value: js_string_slice(ds.value, i, i + 1)))
+            i = i + 1
+        return chars
+    var parts: [DOMString] = []
+    var pos: i64 = 0
+    while pos <= total:
+        val hit = js_string_index_of(ds.value, sep.value, pos)
+        if hit < 0:
+            parts.push(DOMString(value: js_string_slice(ds.value, pos, total)))
+            break
+        parts.push(DOMString(value: js_string_slice(ds.value, pos, hit)))
+        pos = hit + sep_len
+    parts
+
+pub fn dom_string_normalize(ds: DOMString) -> DOMString:
+    """Canonicalize DOMString representation (rejoining any adjacent surrogate pairs)."""
+    match ds.value.shape:
+        JsStringShape.IllFormed:
+            DOMString(value: js_string_from_units(ds.value.units))
+        _:
+            ds
+
+fn _hex_digit(n: i64) -> text:
+    if n == 0: return "0"
+    if n == 1: return "1"
+    if n == 2: return "2"
+    if n == 3: return "3"
+    if n == 4: return "4"
+    if n == 5: return "5"
+    if n == 6: return "6"
+    if n == 7: return "7"
+    if n == 8: return "8"
+    if n == 9: return "9"
+    if n == 10: return "A"
+    if n == 11: return "B"
+    if n == 12: return "C"
+    if n == 13: return "D"
+    if n == 14: return "E"
+    "F"
+
+fn _hex_val_byte(b: i64) -> i64:
+    if b >= 48 and b <= 57: return b - 48
+    if b >= 65 and b <= 70: return b - 65 + 10
+    if b >= 97 and b <= 102: return b - 97 + 10
+    -1
+
+fn _encode_u16_units(units: [u16]) -> text:
+    var parts: [text] = []
+    var i = 0
+    while i < units.len():
+        val u = units[i] as i64
+        val d0 = (u >> 12) & 0xF
+        val d1 = (u >> 8) & 0xF
+        val d2 = (u >> 4) & 0xF
+        val d3 = u & 0xF
+        parts.push(_hex_digit(d0) + _hex_digit(d1) + _hex_digit(d2) + _hex_digit(d3))
+        i = i + 1
+    parts.join(",")
+
+fn _decode_u16_units(raw: text) -> [u16]:
+    if raw == "":
+        return []
+    val parts = raw.split(",")
+    var out: [u16] = []
+    var i = 0
+    while i < parts.len():
+        val tok = parts[i]
+        if tok.byte_len() > 0:
+            var acc: i64 = 0
+            var j = 0
+            while j < tok.byte_len():
+                val d = _hex_val_byte(tok.byte_at(j))
+                if d >= 0:
+                    acc = (acc * 16) + d
+                j = j + 1
+            out.push(acc as u16)
+        i = i + 1
+    out
+
+pub fn document_create_text_node_dom(content: DOMString) -> BeDomNode:
+    """Create a #text node preserving exact UTF-16 code units (including lone surrogates)."""
+    if js_string_is_well_formed(content.value):
+        return BeDomNode.text(content.value.wf)
+    var node = BeDomNode.text(js_string_to_text_lossy(content.value))
+    node.set_attr(DOM_JS_TEXT_UNITS_KEY, _encode_u16_units(content.value.units))
+    node
+
+pub fn node_set_text_content_dom(node: BeDomNode, content: DOMString) -> BeDomNode:
+    """Set text content from DOMString without lossy UTF-8 re-encoding on unpaired surrogates."""
+    var next = node
+    val text_node = document_create_text_node_dom(content)
+    next.children = [text_node]
+    next
+
+pub fn node_get_text_content_dom(node: BeDomNode) -> DOMString:
+    """Read concatenated DOMString across node/descendants, preserving lone surrogates."""
+    if node.tag_name == "#text":
+        val units_opt = node.get_attr_opt(DOM_JS_TEXT_UNITS_KEY)
+        match units_opt:
+            Some(encoded):
+                return DOMString(value: js_string_from_units(_decode_u16_units(encoded)))
+            None:
+                return DOMString(value: js_string_from_text(node.data))
+    var acc = js_string_from_text("")
+    var i = 0
+    while i < node.children.len():
+        val child_ds = node_get_text_content_dom(node.children[i])
+        acc = js_string_concat(acc, child_ds.value)
+        i = i + 1
+    DOMString(value: acc)
+
+pub fn node_set_attribute_dom(node: BeDomNode, name: text, value: DOMString) -> BeDomNode:
+    """Set an attribute from DOMString without losing unpaired surrogates."""
+    var next = node
+    val side_key = _dom_attr_units_key(name)
+    if js_string_is_well_formed(value.value):
+        next.set_attr(name, value.value.wf)
+        if next.has_attr(side_key):
+            next.remove_attr(side_key)
+        return next
+    next.set_attr(name, js_string_to_text_lossy(value.value))
+    next.set_attr(side_key, _encode_u16_units(value.value.units))
+    next
+
+pub fn node_get_attribute_dom(node: BeDomNode, name: text) -> DOMString?:
+    """Get an attribute as DOMString, preserving exact UTF-16 code units."""
+    if not be_dom_has_attr(node, name):
+        return None
+    val side_key = _dom_attr_units_key(name)
+    val units_opt = node.get_attr_opt(side_key)
+    match units_opt:
+        Some(encoded):
+            return Some(DOMString(value: js_string_from_units(_decode_u16_units(encoded))))
+        None:
+            return Some(DOMString(value: js_string_from_text(be_dom_get_attr(node, name))))
+
+# reason: UTF-16 code-unit offset for DOM Text.splitText
+# @allow(primitive_api)
+pub fn node_split_text_dom(parent: BeDomNode, child_idx: i32, offset_units: i64) -> BeDomNode:
+    """Split a #text child at `offset_units` UTF-16 code units into two #text children."""
+    var next = parent
+    val idx_i64 = child_idx.to_i64()
+    if idx_i64 < 0 or idx_i64 >= next.children.len():
+        return next
+    val target = next.children[idx_i64]
+    if target.tag_name != "#text":
+        return next
+    val ds = node_get_text_content_dom(target)
+    val halves = dom_string_split_at(ds, offset_units)
+    var left_node = document_create_text_node_dom(halves[0])
+    var right_node = document_create_text_node_dom(halves[1])
+    left_node.parent_id = next.node_id
+    right_node.parent_id = next.node_id
+    var new_kids: [BeDomNode] = []
+    var i: i64 = 0
+    while i < next.children.len():
+        if i == idx_i64:
+            new_kids.push(left_node)
+            new_kids.push(right_node)
+        else:
+            new_kids.push(next.children[i])
+        i = i + 1
+    next.children = new_kids
+    next
+
+pub fn node_normalize_dom(node: BeDomNode) -> BeDomNode:
+    """Merge adjacent #text children (rejoining split surrogate pairs) and drop empty #text nodes."""
+    var next = node
+    var out_kids: [BeDomNode] = []
+    var has_pending = false
+    var pending = js_string_from_text("")
+    var i = 0
+    while i < next.children.len():
+        val ch = next.children[i]
+        if ch.tag_name == "#text":
+            val ch_ds = node_get_text_content_dom(ch)
+            if js_string_length(ch_ds.value) > 0:
+                if has_pending:
+                    pending = js_string_concat(pending, ch_ds.value)
+                else:
+                    pending = ch_ds.value
+                    has_pending = true
+        else:
+            if has_pending:
+                var merged = document_create_text_node_dom(DOMString(value: pending))
+                merged.parent_id = next.node_id
+                out_kids.push(merged)
+                has_pending = false
+                pending = js_string_from_text("")
+            var norm_child = node_normalize_dom(ch)
+            norm_child.parent_id = next.node_id
+            out_kids.push(norm_child)
+        i = i + 1
+    if has_pending:
+        var merged = document_create_text_node_dom(DOMString(value: pending))
+        merged.parent_id = next.node_id
+        out_kids.push(merged)
+    next.children = out_kids
+    next
