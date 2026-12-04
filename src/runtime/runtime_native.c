@@ -5881,6 +5881,14 @@ int64_t rt_any_add(int64_t left, int64_t right) {
     if (rt_core_as_string(left) || rt_core_as_string(right)) {
         return rt_string_concat(left, right);
     }
+    /* Float lane, as in rt_any_sub/mul (runtime_any_ops.c) and the Rust
+     * runtime's rt_any_add: without it two tagged floats were added as raw
+     * words, yielding a denormal (jit_error_paths_followups item 14). */
+    if (rt_value_is_float(left) || rt_value_is_float(right)) {
+        double l = rt_value_is_float(left) ? rt_value_as_float(left) : (double)rt_value_as_int(left);
+        double r = rt_value_is_float(right) ? rt_value_as_float(right) : (double)rt_value_as_int(right);
+        return rt_value_float(l + r);
+    }
     return left + right;
 }
 
