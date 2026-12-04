@@ -161,3 +161,23 @@ stage2 binary has no test/run command. Vulkan-vs-software masked-scene
 readback parity (`native_shader_backend_readback_matrix_spec.spl`) likewise
 awaits the admitted compiler. Status: fix-implemented-verification-pending
 (no new source change this lane).
+
+## 2026-12-04 Windows run (seed simple-local-20261202-carbon)
+
+`backend_vulkan_mask_plane_spec.spl` was RUN: 24/26 before, 25/26 after.
+
+- Fixed (REQ-LIB-GPU-VKMASK-002): a later refactor dropped the translucent
+  arm that ba79ea67293 had ahead of the mask arm, so a masked translucent
+  rect went through `draw_image` (copy) and overwrote the destination with
+  the raw colour. The masked arm of `_draw_rect_filled_impl` now sends
+  `color_a < 255` to `draw_image_blend`, which still honours the stencil.
+- Still RED (REQ-LIB-GPU-VKMASK-026, thick-run overlap): the routing is now
+  right, but the overlap pixel is `0xC0112234` against the oracle's
+  `0xBF112233`, and the first fallback reason is `image-blend-host-fallback`
+  against the oracle's `image-copy-host-fallback`. The value comes from
+  `blend_solid` (Chrome's solid-fill rule, used by `_emu_blend_over`), which
+  replaced the straight-alpha formula that the oracle comment assumes.
+  Owner decision needed: re-derive the oracle from `blend_solid`, or treat
+  the RGB drift on an identical-colour overlap as a blend bug.
+
+Status unchanged: fix-implemented-verification-pending.
