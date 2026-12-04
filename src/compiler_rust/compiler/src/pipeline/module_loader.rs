@@ -1,7 +1,7 @@
 //! Module loading and import resolution utilities.
 
 use crate::fs_probe::{p_exists, p_is_dir, p_is_file};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -480,17 +480,28 @@ fn resolve_parts_with_search_roots(base: &Path, parts: &[String], use_stmt: &Use
     None
 }
 
-/// [`resolve_from_stdlib_root_uncached`], memoised per `(root, parts,
-/// target)` while a [`ResolveUseCacheScope`] is open. The resolve-use memo
+/// [`resolve_from_stdlib_root_uncached`], memoised per `(root, parts)` while a
+/// [`ResolveUseCacheScope`] is open. The resolve-use memo
 /// is keyed on the importing directory, but every importer's ancestor climb
 /// probes the same stdlib roots for a `std.*` path; this answers each root
 /// once. Same soundness argument as `RESOLVE_USE_CACHE`: nothing writes the
 /// filesystem the probes read while the scope is open.
 fn resolve_from_stdlib_root(root: &Path, parts: &[String], use_stmt: &UseStmt) -> Option<PathBuf> {
-    let key: ResolveUseKey = (root.to_path_buf(), parts.to_vec(), format!("{:?}", use_stmt.target));
+    // The answer does not depend on the import target.
+    let key: ResolveUseKey = (root.to_path_buf(), parts.to_vec(), String::new());
+    LAZY_SCAN_COUNTERS.with(|c| {
+        let mut counters = c.get();
+        counters.stdlib_root_calls += 1;
+        c.set(counters);
+    });
     if let Some(hit) = STDLIB_ROOT_CACHE.with(|cache| cache.borrow().as_ref().and_then(|map| map.get(&key).cloned())) {
         return hit;
     }
+    LAZY_SCAN_COUNTERS.with(|c| {
+        let mut counters = c.get();
+        counters.stdlib_root_misses += 1;
+        c.set(counters);
+    });
     let resolved = resolve_from_stdlib_root_uncached(root, parts, use_stmt);
     STDLIB_ROOT_CACHE.with(|cache| {
         if let Some(map) = cache.borrow_mut().as_mut() {
@@ -2271,6 +2282,11 @@ fn scan_deferred_lazy_trees(
 ) -> Result<HashSet<String>, HashSet<String>> {
     // Files in one directory share most imports: resolve each once.
     let _resolve_scope = ResolveUseCacheScope::enter();
+    let started = std::time::Instant::now();
+    let stat_misses = crate::fs_probe::STAT_MISSES.load(std::sync::atomic::Ordering::Relaxed);
+    LAZY_SCAN_COUNTERS.with(|c| c.set(LazyScanCounters::default()));
+    let mut canonicalize_time = std::time::Duration::ZERO;
+    let mut files = 0usize;
     let mut complete = true;
     let mut work = Vec::new();
     for (use_stmt, dir) in imports {
@@ -2286,24 +2302,57 @@ fn scan_deferred_lazy_trees(
         if !seen_spelled.insert(path.clone()) {
             continue;
         }
+        let canonicalizing = std::time::Instant::now();
         let path = path.canonicalize().unwrap_or(path);
+        canonicalize_time += canonicalizing.elapsed();
         if closure.contains(&path) || !seen.insert(path.clone()) {
             continue;
         }
+        files += 1;
         // An unscannable file forces the reload; the walk goes on so that,
         // if the reload fails, the names of the rest still guard the prune.
-        let Some((file_names, imports)) = scan_lazy_tree_file(&path) else {
+        let Some(scanned) = scan_lazy_tree_file(&path) else {
             complete = false;
             continue;
         };
-        names.extend(file_names);
-        work.extend(imports);
+        complete &= !scanned.eager;
+        names.extend(scanned.names);
+        work.extend(scanned.imports);
+    }
+    if std::env::var("SIMPLE_NATIVE_BUILD_RUST_TRACE").ok().as_deref() == Some("1") {
+        let counters = LAZY_SCAN_COUNTERS.with(Cell::get);
+        let total = started.elapsed();
+        eprintln!(
+            "[rust-jit] use lazy scan files={files} complete={complete} total_ms={:.1} resolve_ms={:.1} resolves={} \
+             stdlib_root_calls={} stdlib_root_misses={} stat_misses={} canonicalize_ms={:.1} read_and_lines_ms={:.1}",
+            total.as_secs_f64() * 1e3,
+            counters.resolve_time.as_secs_f64() * 1e3,
+            counters.resolves,
+            counters.stdlib_root_calls,
+            counters.stdlib_root_misses,
+            crate::fs_probe::STAT_MISSES.load(std::sync::atomic::Ordering::Relaxed) - stat_misses,
+            canonicalize_time.as_secs_f64() * 1e3,
+            total.saturating_sub(counters.resolve_time + canonicalize_time).as_secs_f64() * 1e3,
+        );
     }
     if complete {
         Ok(names)
     } else {
         Err(names)
     }
+}
+
+/// Where the lazy-tree scan spends its time, for its trace line.
+#[derive(Clone, Copy, Default)]
+struct LazyScanCounters {
+    resolve_time: std::time::Duration,
+    resolves: u32,
+    stdlib_root_calls: u32,
+    stdlib_root_misses: u32,
+}
+
+thread_local! {
+    static LAZY_SCAN_COUNTERS: Cell<LazyScanCounters> = Cell::new(LazyScanCounters::default());
 }
 
 /// The runtime SFFI function names (`runtime_sffi::spec_for`, as a set): a
@@ -2326,6 +2375,14 @@ struct ScannedBlock {
     opaque: bool,
 }
 
+/// What [`scan_lazy_tree_file`] reads from one module.
+struct ScannedFile {
+    names: Vec<String>,
+    imports: Vec<PathBuf>,
+    /// The module must be loaded although nothing names it.
+    eager: bool,
+}
+
 /// One module of a deferred `use lazy` tree, read as text: its column-0
 /// declared names, the method names of each `impl` / trait impl / `extend`
 /// of a type it does not declare (with the default methods of a trait the
@@ -2333,7 +2390,7 @@ struct ScannedBlock {
 /// resolve to (package siblings included, as the eager load takes them). A
 /// top-level statement other than a bare `NAME = value` global, a decorator
 /// or a root attribute is skipped: on the JIT lane none of them runs at load.
-/// `None` (load eagerly) when the module has
+/// `eager` (load eagerly; the names are still read) when the module has
 /// an item with an effect no name shows -- a function body named like a
 /// runtime function (codegen-emitted calls bind to it), a foreign impl of a
 /// trait it does not declare or with
@@ -2342,8 +2399,8 @@ struct ScannedBlock {
 /// fn`, a global initializer that calls something -- or when the scan cannot
 /// tell: an unreadable file, `use` lines that do not parse, a foreign impl
 /// member that is not a plain method, an inline `mod` body, or a column-0
-/// line it does not recognise.
-fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
+/// line it does not recognise. `None` only for an unreadable file.
+fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
     let raw = read_module_source_text_cached(path).ok()?;
     let source = if raw.contains("@when") {
         crate::pipeline::cfg_strip::strip_os_when_blocks(&raw, &crate::pipeline::cfg_strip::cfg_target()).ok()?
@@ -2360,6 +2417,9 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
         })
     };
     let mut names: Vec<String> = Vec::new();
+    // Set by an item with an effect no name shows; the scan goes on, so that
+    // the names are complete if the eager reload then fails.
+    let mut eager = false;
     let mut blocks: Vec<ScannedBlock> = Vec::new();
     // The `trait` / `impl` / `extend` block being read, and its member indentation.
     let mut block: Option<ScannedBlock> = None;
@@ -2422,9 +2482,7 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
                     }
                 }
             }
-            if in_global_init && calls_something(trimmed) {
-                return None;
-            }
+            eager |= in_global_init && calls_something(trimmed);
             continue;
         }
         in_global_init = false;
@@ -2441,7 +2499,12 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
         // (nor a `__module_init*` one), so it shows no effect.
         let mut rest = trimmed;
         while let Some(after_at) = rest.strip_prefix('@') {
-            rest = skip_balanced_parens(next_word(after_at)?.1).trim_start();
+            let Some((_, after)) = next_word(after_at) else {
+                eager = true;
+                rest = "";
+                break;
+            };
+            rest = skip_balanced_parens(after).trim_start();
         }
         if rest.is_empty() {
             continue;
@@ -2464,19 +2527,15 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
             }
         }
         let Some((kw, after_kw)) = next_word(rest) else {
-            if saw_export {
-                continue;
-            }
-            return None;
+            eager |= !saw_export;
+            continue;
         };
         match kw {
             "fn" | "me" => {
                 if let Some((name, _)) = next_word(after_kw) {
                     // A body named like a runtime function takes the calls
                     // codegen emits to it (a root of the JIT prune too).
-                    if !saw_extern && runtime_function_names().contains(name) {
-                        return None;
-                    }
+                    eager |= !saw_extern && runtime_function_names().contains(name);
                     names.push(name.to_string());
                 }
             }
@@ -2491,9 +2550,7 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
                 let (lhs, rhs) = after_kw.split_once('=').unwrap_or((after_kw, ""));
                 let lhs = lhs.split(':').next().unwrap_or(lhs);
                 names.extend(lhs.split(|c: char| !is_simple_ident_char(c)).filter(|w| !w.is_empty()).map(str::to_string));
-                if calls_something(rhs) {
-                    return None;
-                }
+                eager |= calls_something(rhs);
                 in_global_init = true;
             }
             "impl" | "extend" => {
@@ -2501,20 +2558,23 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
                 let header = header.trim_start().strip_prefix('<').map_or(header, |generic| {
                     generic.split_once('>').map_or("", |(_, after)| after)
                 });
-                let (trait_name, target) = match header.rsplit_once(" for ") {
-                    Some((trait_part, target)) => (Some(next_word(trait_part)?.0.to_string()), target),
-                    None => (None, header),
+                // `None` for an empty trait or target part: a header not read here.
+                let trait_name = match header.rsplit_once(" for ") {
+                    Some((trait_part, _)) => next_word(trait_part).map(|(name, _)| Some(name.to_string())),
+                    None => Some(None),
                 };
-                block = Some(ScannedBlock {
-                    target: Some(match target.trim_start().chars().next() {
-                        Some('[') => "[]".to_string(),
-                        Some('(') => "()".to_string(),
-                        _ => next_word(target)?.0.to_string(),
-                    }),
-                    trait_name,
-                    methods: Vec::new(),
-                    opaque: false,
-                });
+                let target = header.rsplit_once(" for ").map_or(header, |(_, target)| target);
+                let target = match target.trim_start().chars().next() {
+                    Some('[') => Some("[]".to_string()),
+                    Some('(') => Some("()".to_string()),
+                    _ => next_word(target).map(|(name, _)| name.to_string()),
+                };
+                match (trait_name, target) {
+                    (Some(trait_name), Some(target)) => {
+                        block = Some(ScannedBlock { target: Some(target), trait_name, methods: Vec::new(), opaque: false })
+                    }
+                    _ => eager = true,
+                }
             }
             // `mod a.b` names a submodule the flattening load does not open;
             // an inline `mod a:` body is not read here.
@@ -2528,9 +2588,7 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
             // runs at load, as a `val` one does (measured on the JIT lane).
             _ if after_kw.trim_start().strip_prefix('=').is_some_and(|rhs| !rhs.starts_with('=')) => {
                 names.push(kw.to_string());
-                if calls_something(after_kw) {
-                    return None;
-                }
+                eager |= calls_something(after_kw);
                 in_global_init = true;
             }
             // Any other top-level statement (a call, `print`, `if`, a
@@ -2543,7 +2601,7 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
                 names.push(kw.to_string())
             }
             // A `literal fn`, or a form not known here.
-            _ => return None,
+            _ => eager = true,
         }
     }
     blocks.extend(block);
@@ -2576,22 +2634,21 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
         let methods: Vec<&String> =
             scanned.methods.iter().chain(trait_block.into_iter().flat_map(|declared| &declared.methods)).collect();
         let convention_safe = own_trait == Some(true) && BUILTINS.contains(&target.as_str());
-        if scanned.opaque
+        eager |= scanned.opaque
             || trait_block.is_some_and(|declared| declared.opaque)
             || own_trait == Some(false)
             || (!convention_safe
                 && methods.iter().any(|method| {
                     method.starts_with("__") || crate::mir::ast_reachability::IMPLICIT_METHODS.contains(&method.as_str())
-                }))
-        {
-            return None;
-        }
+                }));
         method_names.extend(methods.into_iter().cloned());
     }
     names.extend(method_names);
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut use_stmts = Vec::new();
-    for item in simple_parser::Parser::new(&use_src).parse().ok()?.items {
+    let parsed_uses = simple_parser::Parser::new(&use_src).parse().ok();
+    eager |= parsed_uses.is_none();
+    for item in parsed_uses.into_iter().flat_map(|module| module.items) {
         match item {
             Node::UseStmt(use_stmt) => use_stmts.push(use_stmt),
             Node::ExportUseStmt(export_use) if !export_use.path.segments.is_empty() => use_stmts.push(UseStmt {
@@ -2626,9 +2683,12 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
     }
     let mut imports = Vec::new();
     for use_stmt in &use_stmts {
-        imports.extend(lazy_use_target_files(use_stmt, dir)?);
+        match lazy_use_target_files(use_stmt, dir) {
+            Some(files) => imports.extend(files),
+            None => eager = true,
+        }
     }
-    Some((names, imports))
+    Some(ScannedFile { names, imports, eager })
 }
 
 /// The files the eager load of `use_stmt` (in a module under `dir`) reads:
@@ -2643,7 +2703,15 @@ fn lazy_use_target_files(use_stmt: &UseStmt, dir: &Path) -> Option<Vec<PathBuf>>
     if segments.next().is_some_and(|s| s == "std") && segments.next().is_some_and(|s| s == "ffi") {
         return None;
     }
-    let Some(resolved) = resolve_use_to_path(use_stmt, dir) else {
+    let resolving = std::time::Instant::now();
+    let resolved = resolve_use_to_path(use_stmt, dir);
+    LAZY_SCAN_COUNTERS.with(|c| {
+        let mut counters = c.get();
+        counters.resolve_time += resolving.elapsed();
+        counters.resolves += 1;
+        c.set(counters);
+    });
+    let Some(resolved) = resolved else {
         return Some(Vec::new());
     };
     let mut files = Vec::new();
@@ -4548,6 +4616,22 @@ mod tests {
         );
     }
 
+    /// A deferred tree that must load eagerly still reports every name it
+    /// read: if the eager reload then fails, the guard keeps them.
+    #[test]
+    fn deferred_names_keep_tree_names_when_a_reload_is_needed() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("broken.spl"), "this is ((( garbage ]]\nfn y() -> i64:\n    1\nfn z() -> i64:\n    2\n").unwrap();
+        let entry = temp.path().join("main.spl");
+        fs::write(&entry, "use lazy broken.{y as why}\n\nfn main() -> i64:\n    0\n").unwrap();
+        clear_module_source_text_cache();
+
+        let load = load_module_with_imports_deferring_unnamed_lazy(&entry, &mut HashSet::new()).expect("deferring load");
+        let mut names: Vec<_> = load.deferred_names().expect_err("the unreadable line forces a reload").into_iter().collect();
+        names.sort();
+        assert_eq!(names, ["broken", "why", "y", "z"], "binding names and the tree's own `z`");
+    }
+
     /// The JIT lane sees every deferred `use lazy`, including a nested
     /// module's, whose bare `UseStmt` does not survive flattening.
     #[test]
@@ -4592,7 +4676,7 @@ mod tests {
         let scan = |name: &str, src: &str| {
             let file = temp.path().join(name);
             fs::write(&file, src).unwrap();
-            scan_lazy_tree_file(&file)
+            scan_lazy_tree_file(&file).filter(|scanned| !scanned.eager).map(|scanned| (scanned.names, scanned.imports))
         };
         let decls = "\"\"\"doc\"\"\"\n@inline\npub fn f() -> i64:\n    g(1)\nstruct Pt:\n    x: i64\nimpl Pt:\n    fn dbl(self) -> i64:\n        self.x * 2\nimpl Show for Pt:\n    fn show(self) -> text:\n        \"p\"\nval LIMIT = 5\nval TABLE = [\n    1,\n]\nexport f\n";
         let (names, imports) = scan("decls.spl", decls).expect("declarations only");
@@ -4653,6 +4737,12 @@ mod tests {
             assert!(scan(&format!("{}.spl", label.replace(' ', "_")), src).is_none(), "{label}");
         }
         assert!(scan_lazy_tree_file(&temp.path().join("missing.spl")).is_none(), "unreadable file");
+        // A module that must load eagerly still yields its names (the guard
+        // keeps them if that reload fails).
+        fs::write(temp.path().join("broken.spl"), "this is ((( garbage ]]\nfn y() -> i64:\n    1\n").unwrap();
+        let broken = scan_lazy_tree_file(&temp.path().join("broken.spl")).expect("readable");
+        assert!(broken.eager);
+        assert_eq!(broken.names, ["y"]);
 
         let (_, imports) = scan("multi.spl", "use a.a_fn, b.b_fn\n").expect("comma import");
         let mut imported: Vec<_> = imports.iter().filter_map(|p| p.file_name()?.to_str()).collect();
