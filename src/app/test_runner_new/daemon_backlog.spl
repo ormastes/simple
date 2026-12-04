@@ -112,6 +112,10 @@ fn daemon_claim_wait_expired(waited_ms: i64) -> bool:
 # is still alive. The response is published by the daemon alone, so once the
 # daemon is gone no amount of waiting produces one.
 val LIGHT_DAEMON_LIVENESS_PROBE_MS: i64 = 500
+# A successor daemon claims a request before it publishes its reroute response,
+# so a dead recorded pid is re-checked for a response for this long (10 ms
+# steps, no locks) before the wait concludes daemon-died.
+val LIGHT_DAEMON_DEATH_GRACE_MS: i64 = 300
 
 val DAEMON_WAIT_RESPONSE: i64 = 0
 val DAEMON_WAIT_WITHDRAWN: i64 = 1
@@ -166,6 +170,15 @@ fn daemon_await_response(req_path: text, resp_path: text, deadline_micros: i64,
             if not pid_alive(daemon_pid):
                 # The daemon publishes the response before it can exit, so a
                 # response written just before it died is still delivered.
+                if file_exists(resp_path):
+                    return DAEMON_WAIT_RESPONSE
+                # A successor daemon may have claimed the request and not yet
+                # published its reroute response: give it a bounded grace.
+                val grace_end_micros = time_now_unix_micros() + LIGHT_DAEMON_DEATH_GRACE_MS * 1000
+                while time_now_unix_micros() < grace_end_micros:
+                    if file_exists(resp_path):
+                        return DAEMON_WAIT_RESPONSE
+                    thread_sleep(10)
                 if file_exists(resp_path):
                     return DAEMON_WAIT_RESPONSE
                 return DAEMON_WAIT_DAEMON_DIED
