@@ -185,7 +185,9 @@ nil, and every unit child fell back to parsing that module's source (e.g.
 `compiler.hir.hir_definitions`, imported by most compiler modules: 97 of 179
 children in the v-f3cf lane). Measured on today's R9 cache: 55 of 1,140
 `full-cli` and 11 of 251 `test-runner` summaries fail the byte parse. Counts
-are now byte widths; seed probe on `hir_definitions`: 0/5 -> 5/5 summaries
+are now byte widths (companion files shared the bug and are fixed too); seed
+probe (`bin/local/simple` sha256 1d9d1ae141b9cf55, `scratchpad/probe/ensure_probe.spl`)
+on `hir_definitions`: 0/5 -> 5/5 summaries
 read back, 99 -> 20 ms for 5 warm `ensure` calls.
 
 Expected row effect: small (about 7% of no-summary fallback events in both
