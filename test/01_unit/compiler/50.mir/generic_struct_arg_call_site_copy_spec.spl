@@ -1,0 +1,93 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+"""
+# A struct argument bound to a generic T parameter is copied at the call site
+
+A type parameter erases to an erased word, so the callee entry copy (Bug #167,
+function_lowering.spl) never sees that `x: T` holds a struct, and
+`fn gen<T>(x: T) -> T: x` returned the caller's own storage. The caller knows
+the argument type, so it copies there. Twin of the seed's
+`copy_struct_args_for_erased_params` (PR #13438): only a non-`mut` parameter
+declared with a callee type parameter, read-only-leaf elision kept, the callee
+HIR must be visible in this module and unique by name; a concrete `Memo`
+parameter keeps its callee entry copy, scalars/classes are never copied.
+See doc/08_tracking/bug/generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use std.spec.step
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val GEN_SOURCE = "struct Memo:\n    content: text\n    length: i64\n\nclass Box:\n    n: i64\n\nfn gen<T>(x: T) -> T:\n    x\n\nfn gen_leaf<T>(x: T) -> i64:\n    1\n\nfn gen_any(x) -> i64:\n    1\n\nfn concrete(x: Memo) -> Memo:\n    x\n\nfn call_generic(a: Memo) -> Memo:\n    gen(a)\n\nfn call_concrete(a: Memo) -> Memo:\n    concrete(a)\n\nfn call_int(n: i64) -> i64:\n    gen(n)\n\nfn call_class(b: Box) -> Box:\n    gen(b)\n\nfn call_leaf(a: Memo) -> i64:\n    gen_leaf(a)\n\nfn call_any(a: Memo) -> i64:\n    gen_any(a)\n\nfn call_fresh() -> Memo:\n    gen(Memo(content: \"c\", length: 1))\n"
+
+fn gen_mir() -> MirModule:
+    val ast = parse_full_frontend(GEN_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: GEN_SOURCE, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.lower_module(hir)
+
+var _GEN_MIR: MirModule? = None
+
+fn gen_fixture() -> MirModule:
+    if not _GEN_MIR.?:
+        _GEN_MIR = Some(gen_mir())
+    _GEN_MIR.unwrap()
+
+# Every caller here has one Aggregate from its own `a: Memo` entry copy (Bug #167),
+# so a call-site copy shows as exactly +1 over that baseline.
+fn aggregate_count(mir: MirModule, mir_function_name: text) -> i64:
+    """Aggregate (struct rebuild = copy) instructions in the named function; -1 when missing."""
+    var count = -1
+    for function in mir.functions.values():
+        if function.name == mir_function_name or function.name.ends_with(".{mir_function_name}") or function.name.ends_with("__{mir_function_name}"):
+            count = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Aggregate(_, _, _):
+                            count = count + 1
+                        case _: ()
+    count
+
+describe "generic struct argument call-site copy (#13438 twin)":
+    it "copies a struct argument passed to a generic T parameter":
+        step("fn gen<T>(x: T) -> T: x, called as gen(a) with a: Memo")
+        expect(aggregate_count(gen_fixture(), "call_generic")).to_equal(2)
+
+    it "does not copy for a concrete struct parameter (callee entry copy owns it)":
+        expect(aggregate_count(gen_fixture(), "call_concrete")).to_equal(1)
+
+    it "does not copy a scalar argument":
+        expect(aggregate_count(gen_fixture(), "call_int")).to_equal(0)
+
+    it "does not copy a class argument":
+        expect(aggregate_count(gen_fixture(), "call_class")).to_equal(0)
+
+    it "keeps the read-only-leaf elision (callee never reads the parameter)":
+        expect(aggregate_count(gen_fixture(), "call_leaf")).to_equal(1)
+
+    it "does not copy for an unannotated (any) parameter":
+        expect(aggregate_count(gen_fixture(), "call_any")).to_equal(1)
+
+    it "does not copy a fresh struct literal argument (no alias to break)":
+        expect(aggregate_count(gen_fixture(), "call_fresh")).to_equal(1)
