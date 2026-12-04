@@ -140,7 +140,7 @@ sh scripts/build/run-build.shs --executor=direct --program="$compiler" -- \
   --target aarch64-unknown-linux-gnu --backend cranelift \
   --runtime-bundle core-c-bootstrap --runtime-path "$runtime" \
   --source src/compiler --source src/app --source src/lib --source src/plugins \
-  --entry-closure --entry src/app/cli/bootstrap_main.spl \
+  --entry-closure --entry src/app/cli/main.spl \
   --threads 2 --cache-dir "$private_cache" --mode dynload --output "$candidate"
 
 # The existing BuildRunner owns manifest validation, admission and execution.
@@ -388,7 +388,7 @@ leaders (#4441), and #4525, which makes per-module lowering the standalone drive
 - #4525 is in compiler source, so it only applies once Stage 2 is rebuilt. With
   the frozen Stage 2 today, the per-file lane is reached by running the Stage 3
   native-build with `SIMPLE_BOOTSTRAP` and `SIMPLE_BOOTSTRAP_STAGE3` unset
-  (entry `src/app/cli/bootstrap_main.spl`, `--entry-closure`, `--threads 80`).
+  (entry `src/app/cli/main.spl`, `--entry-closure`, `--threads 80`).
 - Measured 2026-10-25 (frozen Stage 2, 9-module closure, 8 threads): 9 objects,
   first at 160 s, last at 174 s, binary runs correctly.
 - Under `SIMPLE_BOOTSTRAP=1` without `SIMPLE_BOOTSTRAP_STAGE3`, HIR sharding
