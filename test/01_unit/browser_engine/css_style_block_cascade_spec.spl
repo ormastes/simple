@@ -41,11 +41,11 @@ use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_bui
 use std.gc_async_mut.gpu.browser_engine.style_block.{
     process_style_blocks, selector_bucket_discriminant,
     apply_css_rules_to_tree_with_w0_stats, apply_css_rules_to_tree_linear,
-    build_selector_rule_index}
+    build_selector_rule_index, selector_index_candidates, CssRule, CssDecl}
 use std.gc_async_mut.gpu.browser_engine.style_block_parse.{parse_css_rules}
 use std.gc_async_mut.gpu.browser_engine.style_block_resolve.{sb_selector_specificity}
 use std.gc_async_mut.gpu.browser_engine.style_invalidation.{
-    new_invalidation_state, apply_css_rules_to_tree_invalidated}
+    new_invalidation_state, apply_css_rules_to_tree_invalidated, invalidation_reset_counter}
 use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_get_id, be_dom_get_children}
 
 fn find_by_id(node: BeDomNode, wanted: text) -> BeDomNode?:
@@ -217,6 +217,11 @@ describe "style-block cascade: dependent values and invalid selectors":
         val root = process_style_blocks(html_tree_builder_build(page), page)
         expect(bg_of(root, "ns")).to_equal("inl")
         expect(bg_of(root, "nn")).to_equal("")
+        # The attribute name is case-insensitive and `=` may have spaces.
+        val upper = "<!doctype html><html><head></head><body><div id='nu' STYLE='background-color:up'>a</div></body></html>"
+        expect(bg_of(process_style_blocks(html_tree_builder_build(upper), upper), "nu")).to_equal("up")
+        val spaced = "<!doctype html><html><head></head><body><div id='nq' style = 'background-color:sp'>a</div></body></html>"
+        expect(bg_of(process_style_blocks(html_tree_builder_build(spaced), spaced), "nq")).to_equal("sp")
 
     it "AC-25: two combinators in a row make the selector invalid":
         val body = "<div><p id='gp'>p</p></div>"
@@ -251,3 +256,40 @@ describe "style-block incremental restyle agrees with the full restyle":
         expect(bg_in(rule_text(".rc", "one"), body, "rc")).to_equal("one")
         expect(bg_in(rule_text(".rc", "two"), body, "rc")).to_equal("two")
         expect(bg_in(rule_text("#rc", "three"), body, "rc")).to_equal("three")
+
+    it "AC-29: the selector index cache never confuses two selector lists that concatenate alike":
+        val decl = [CssDecl(property: "color", value: "red")]
+        val first = [CssRule(selector: ".a\{.b", declarations: decl), CssRule(selector: ".c", declarations: decl)]
+        val second = [CssRule(selector: ".a", declarations: decl), CssRule(selector: ".b\{.c", declarations: decl)]
+        val _warm = build_selector_rule_index(first)
+        expect(selector_index_candidates(build_selector_rule_index(second), "div", "", ["a"])).to_equal([0])
+        val shorter = [CssRule(selector: ".a", declarations: decl)]
+        expect(build_selector_rule_index(shorter).compiled.len()).to_equal(1)
+
+    it "AC-30: the no-inline, no-!important path writes what the tiered path writes":
+        val css = rule_text("*", "base") + ".k\{color:red;font-size:20px;margin:1px}\n" + "div.k\{font-size:2em;padding:3px}\n" + "#t1, #t2\{border-style:solid}\n"
+        val page = "<!doctype html><html><head><style>" + css + "</style></head><body><div id='t1' class='k'>a</div><div id='t2' class='k' style='outline-style:dotted'>b</div></body></html>"
+        val root = process_style_blocks(html_tree_builder_build(page), page)
+        if val fast = find_by_id(root, "t1"):
+            if val tiered = find_by_id(root, "t2"):
+                expect(fast.style.color).to_equal(tiered.style.color)
+                expect(fast.style.font_size).to_equal(tiered.style.font_size)
+                expect(fast.style.background_color).to_equal(tiered.style.background_color)
+                expect(fast.style.padding_top).to_equal(tiered.style.padding_top)
+                expect(fast.style.margin_left).to_equal(tiered.style.margin_left)
+                expect(fast.style.border_top_style).to_equal(tiered.style.border_top_style)
+                expect(fast.style.font_size).to_equal(40.0)
+        expect(find_by_id(root, "t2").is_some()).to_equal(true)
+
+    it "AC-31: a second incremental pass with nothing dirty skips every rematch and keeps the styles":
+        val css = rule_text("*", "base") + rule_text(".f", "green") + rule_text(".u *", "u")
+        val page = "<!doctype html><html><head></head><body><div id='f' class='f'>f</div><div class='u'><span id='su'>s</span></div></body></html>"
+        val rules = parse_css_rules(css)
+        val idx = build_selector_rule_index(rules)
+        var state = new_invalidation_state()
+        val once = apply_css_rules_to_tree_invalidated(html_tree_builder_build(page), rules, idx, state)
+        invalidation_reset_counter(state)
+        val twice = apply_css_rules_to_tree_invalidated(once, rules, idx, state)
+        expect(state.rematch_count).to_equal(0)
+        expect(bg_of(twice, "f")).to_equal("green")
+        expect(bg_of(twice, "su")).to_equal("u")
