@@ -2275,7 +2275,7 @@ struct ScannedImpl {
 /// load takes them). `None` (load eagerly) when the module has an item with
 /// an effect no name shows -- a foreign impl of a trait it does not declare
 /// or with a method the runtime calls by convention (`__*`, `iter`, `eq`,
-/// `to_string`, ...; allowed for its own trait on a primitive), a `literal
+/// `to_string`, ...; allowed for its own trait on a builtin type), a `literal
 /// fn`, a top-level statement, a global initializer that calls something --
 /// or when the scan cannot tell: an unreadable file, `use` lines that do not
 /// parse, a foreign impl member that is not a plain method, an inline `mod`
@@ -2410,7 +2410,11 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
                     None => (None, header),
                 };
                 impls.push(ScannedImpl {
-                    target: next_word(target)?.0.to_string(),
+                    target: match target.trim_start().chars().next() {
+                        Some('[') => "[]".to_string(),
+                        Some('(') => "()".to_string(),
+                        _ => next_word(target)?.0.to_string(),
+                    },
                     trait_name,
                     methods: Vec::new(),
                     opaque: false,
@@ -2435,16 +2439,16 @@ fn scan_lazy_tree_file(path: &Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
     // member is not a plain method, when its trait is declared elsewhere (it
     // may be a runtime protocol), or when the runtime may call a method
     // without its name (`__*`, `iter`, `eq`, `to_string`, ...) -- except a
-    // module-declared trait on a primitive, whose values the runtime handles
-    // natively.
-    const PRIMITIVES: &[&str] = &[
+    // module-declared trait on a builtin type (primitive, `Option`, `Result`,
+    // array, tuple), whose values the runtime handles natively.
+    const BUILTINS: &[&str] = &[
         "text", "str", "char", "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "isize",
-        "usize",
+        "usize", "Option", "Result", "[]", "()",
     ];
     let mut method_names = Vec::new();
     for scanned in impls.iter().filter(|scanned| !names.contains(&scanned.target)) {
         let own_trait = scanned.trait_name.as_ref().map(|name| names.contains(name));
-        let convention_safe = own_trait == Some(true) && PRIMITIVES.contains(&scanned.target.as_str());
+        let convention_safe = own_trait == Some(true) && BUILTINS.contains(&scanned.target.as_str());
         if scanned.opaque
             || own_trait == Some(false)
             || (!convention_safe
@@ -4444,6 +4448,11 @@ mod tests {
             ("foreign trait impl", "trait Show:\n    fn show(self) -> text\nimpl Show for Pt:\n    fn show(self) -> text:\n        \"p\"\n", vec!["Show", "show"]),
             ("foreign extend", "extend Pt:\n    pub static fn twice(v: i64) -> i64:\n        v * 2\n", vec!["twice"]),
             ("own trait on a primitive", "trait Hash:\n    fn hash() -> i64\nimpl Hash for text:\n    fn hash() -> i64:\n        0\n", vec!["Hash", "hash"]),
+            (
+                "own trait on builtin generics, arrays and tuples",
+                "trait Hash:\n    fn hash() -> i64\nimpl<T> Hash for Option<T> where T: Hash:\n    fn hash() -> i64:\n        0\nimpl<T> Hash for [T] where T: Hash:\n    fn hash() -> i64:\n        0\nimpl<A, B> Hash for (A, B) where A: Hash, B: Hash:\n    fn hash() -> i64:\n        0\n",
+                vec!["Hash", "hash", "hash", "hash"],
+            ),
             ("local impl with a decorated method", "class Pt:\n    x: i64\nimpl Pt:\n    @inline\n    fn close():\n        pass\n", vec!["Pt"]),
             ("submodule declaration", "mod math.special\n", vec!["special"]),
         ] {

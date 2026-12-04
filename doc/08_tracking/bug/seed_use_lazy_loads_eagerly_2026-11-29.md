@@ -255,7 +255,8 @@ Test: `cfg_use_discovery_tests::nameless_use_lazy_adds_no_closure_edge_but_named
      `src/lib/common/encoding/external_text.spl`, and it went back to
      234-240 MB / 2.7-4.2 s CPU). A foreign impl of a trait its module does
      not declare or with a method the runtime calls by convention (`__*`,
-     `IMPLICIT_METHODS`; allowed for a module-declared trait on a primitive,
+     `IMPLICIT_METHODS`; allowed for a module-declared trait on a builtin
+     type -- primitive, `Option`, `Result`, array, tuple --
      e.g. `impl Hash for text` in `src/lib/nogc_sync_mut/src/hash.spl`), a
      decorated method or non-method member, an inline `mod x:` body, a
      `literal fn`, a top-level statement, a global initializer that calls a
