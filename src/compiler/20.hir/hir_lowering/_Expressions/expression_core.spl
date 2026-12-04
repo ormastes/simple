@@ -1232,6 +1232,21 @@ impl HirLowering:
             var marked = self.lower_hir_expr(Expr(kind: e.kind, span: e.span, explicit_call_types: e.explicit_call_types))
             marked.bracket_slice = true
             return marked
+        # Value position `val y = x->m(a)`: the parser's `x = x.m(a)` becomes
+        # `{ x = x.m(a); x }`, yielding the updated place (seed parity, #14125).
+        # The place is var-rooted and already stabilized, so re-reading it is
+        # side-effect free; the method still runs exactly once.
+        if hir_expr_kind_disc(e.kind) == hir_expr_kind_disc(ExprKind.Assign(e, None, e)):
+            match e.kind:
+                case ExprKind.Assign(av_target, av_op, av_value):
+                    val av_target_e: Expr = av_target
+                    val av_value_e: Expr = av_value
+                    if not av_op.? and av_value_e.arrow_update:
+                        val av_stmt = HirStmt(kind: self.lower_hir_assignment_kind(av_target_e, av_op, av_value_e, e.span), span: e.span)
+                        val av_place = self.lower_hir_expr(av_target_e)
+                        val av_block = HirBlock(stmts: [av_stmt], has: true, value: av_place, span: e.span)
+                        return HirExpr(kind: HirExprKind.Block(av_block), has_type_: av_place.has_type_, type_: av_place.type_, span: e.span)
+                case _: ()
         if e.arrow_update:
             # `x->m()` lowers exactly as `x.m()`; the marker only lets the
             # checker name `->` on a receiver/return type mismatch.

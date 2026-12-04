@@ -1,0 +1,103 @@
+# @req arrow_update_seed_silent_noop_2026_12_01
+# Tracks: doc/08_tracking/bug/arrow_update_seed_silent_noop_2026-12-01.md
+# Pure-Simple parity with the seed fix (PR #14125): `x->m(a)` must store the
+# method result back into the place in HIR, keep the target when the method
+# returns unit, and yield the updated place in value position.
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+val DECLS = "class Acc:\n" +
+    "    v: i64\n" +
+    "impl Acc:\n" +
+    "    fn mma(self, a: i64, b: i64) -> Acc:\n" +
+    "        Acc(v: self.v + a * b)\n" +
+    "    me bump(n: i64):\n" +
+    "        self.v = self.v + n\n" +
+    "class Holder:\n" +
+    "    acc: Acc\n"
+
+fn expr_shape(e: HirExpr) -> text:
+    val mark = if e.arrow_update: "!" else: ""
+    match e.kind:
+        case HirExprKind.Var(_): "Var"
+        case HirExprKind.NamedVar(_, _): "Var"
+        case HirExprKind.While(_, body, _): "While[" + block_shape(body) + "]"
+        case HirExprKind.Field(_, name, _): "Field(" + name + ")"
+        case HirExprKind.MethodCall(_, m, _, _): "Call" + mark + "(" + m + ")"
+        case HirExprKind.Block(b): "Block[" + block_shape(b) + "]"
+        case HirExprKind.Index(_, _): "Index"
+        case HirExprKind.Error: "Error"
+        case _: "Other"
+
+fn stmt_shape(s: HirStmt) -> text:
+    match s.kind:
+        case HirStmtKind.Expr(e): "Expr " + expr_shape(e)
+        case HirStmtKind.Let(_, _, init): "Let " + expr_shape(init)
+        case HirStmtKind.Assign(t, _, v): "Assign " + expr_shape(t) + " = " + expr_shape(v)
+        case HirStmtKind.Block(b): "Block[" + block_shape(b) + "]"
+        case _: "Other"
+
+fn block_shape(b: HirBlock) -> text:
+    var out = ""
+    for s in b.stmts:
+        out = out + stmt_shape(s) + "; "
+    if b.has:
+        out = out + "-> " + expr_shape(b.value)
+    out
+
+# Lowers `fn probe()` with `body` and returns [hard error count, body shape].
+fn lower_probe(body: text) -> [text]:
+    val src = DECLS + "\nfn probe():\n" + body
+    val parsed = parse_full_frontend(src, "testdata/arrow_update.spl", "arrow_update", Logger(level: 0))
+    var lowering = HirLowering.with_filename("testdata/arrow_update.spl")
+    val module = lowering.lower_module(parsed)
+    var hard = 0
+    for rec in lowering.diagnostic_recovered:
+        if not rec:
+            hard = hard + 1
+    var shape = ""
+    for f in module.functions.values():
+        if f.name == "probe":
+            shape = block_shape(f.body)
+    ["{hard}", shape]
+
+describe "arrow update HIR lowering":
+    it "stores a value-returning method result into an identifier":
+        val r = lower_probe("    var q = Acc(v: 0)\n    q->mma(2, 3)\n")
+        expect(r[0]).to_equal("0")
+        expect(r[1]).to_contain("Assign Var = Call!(mma)")
+
+    it "stores into a field place":
+        val r = lower_probe("    var h = Holder(acc: Acc(v: 1))\n    h.acc->mma(2, 3)\n")
+        expect(r[0]).to_equal("0")
+        expect(r[1]).to_contain("Assign Field(acc) = Call!(mma)")
+
+    it "stores inside a loop body":
+        val r = lower_probe("    var acc = Acc(v: 0)\n    var i = 0\n    while i < 3:\n        acc->mma(i, 2)\n        i = i + 1\n")
+        expect(r[0]).to_equal("0")
+        expect(r[1]).to_contain("Assign Var = Call!(mma)")
+
+    it "keeps the target when the method returns unit":
+        val r = lower_probe("    var q = Acc(v: 0)\n    q->bump(2)\n")
+        expect(r[0]).to_equal("0")
+        expect(r[1]).to_contain("Expr Call!(bump)")
+        expect(r[1]).to_not_contain("= Call!(bump)")
+
+    it "yields the updated place in value position":
+        val r = lower_probe("    var acc = Acc(v: 1)\n    val y = acc->mma(2, 3)\n")
+        expect(r[0]).to_equal("0")
+        expect(r[1]).to_contain("Let Block[Assign Var = Call!(mma); -> Var]")
+
+    it "yields the updated place for an index target":
+        val r = lower_probe("    var xs = [Acc(v: 1)]\n    var i = 0\n    val y = xs[i]->mma(2, 3)\n")
+        expect(r[0]).to_equal("0")
+        expect(r[1]).to_contain("Let Block[Assign Index = Call!(mma); -> Index]")
+
+    it "yields the updated place for a stabilized (temp-bound) index target":
+        val r = lower_probe("    var xs = [Acc(v: 1)]\n    var i = 0\n    val y = xs[i + 0]->mma(2, 3)\n")
+        expect(r[0]).to_equal("0")
+        expect(r[1]).to_contain("Assign Index = Call!(mma); -> Index]")

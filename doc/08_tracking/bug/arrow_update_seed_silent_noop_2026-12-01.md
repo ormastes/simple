@@ -87,3 +87,16 @@ root cause; the rc 139 did not reproduce on the fixed seed). Spec:
 Self-hosted parity: the pure-Simple frontend carries `arrow_update` on `Expr`
 (`src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl:1235`) but
 no lowering writes the result back yet; that gap is unchanged by this fix.
+
+## Pure-Simple compiler parity (2026-12-04)
+
+The pure-Simple parser already desugars `x->m(a)` to `x = x.m(a)`, so the
+statement forms (identifier, field place, loop body) already stored the result.
+Two gaps against the seed fix (#14125), now closed in HIR lowering:
+- a unit-returning (in-place) method stored unit into the place; it now lowers
+  to the call alone and keeps the mutated target;
+- value position (`val y = x->m(a)`) lowered to `Error`; it now lowers to
+  `{ x = x.m(a); x }`. The temp-bound form (`xs[i + 1]->m(a)`) also passed the
+  literal flat node `0` as its block tail; the tail is now the place.
+Spec: `test/01_unit/compiler/20.hir/arrow_update_lowering_spec.spl` (7 examples;
+2 of the original 5 failed before the fix). Status stays verification-pending.
