@@ -1,0 +1,95 @@
+#!/bin/sh
+# Flag scripts that source scripts/lib/host.shs but are copied ALONE into a
+# temp tree by a test or hermetic lane (a `cp` line or a `required_files`
+# entry naming the script) when that copier never mentions host.shs.
+# Such a copy runs without host.shs: `. missing` is fatal under dash, and
+# under bash the host_* helpers are silently undefined.
+#   sh scripts/check/check-host-shs-standalone-copy.shs [--root DIR] [--selftest]
+# Verdict (last stdout line): PASS — n copier line(s) checked ... exit 0 /
+# FAIL — ... exit 1 / ERROR — nothing was checked exit 2.
+set -eu
+
+root=.
+selftest_only=0
+while [ $# -gt 0 ]; do
+    case $1 in
+        --root) root=$2; shift 2 ;;
+        --selftest) selftest_only=1; shift ;;
+        *) echo "usage: $0 [--root DIR] [--selftest]" >&2; exit 2 ;;
+    esac
+done
+
+# scan ROOT OUT -> writes offenders to OUT, prints checked-line count
+scan() {
+    _r=$1 _out=$2 _t=$(mktemp -d)
+    : > "$_out"
+    # migrated = sources host.shs unguarded; a loader that tests [ -r / [ -f
+    # on host.shs first degrades gracefully when copied alone.
+    ( cd "$_r" && for f in $(grep -rlE --include='*.shs' '^[^#]*[.] .*scripts/lib/host[.]shs' scripts test 2>/dev/null || :); do
+        grep -qE '\[ -[rf] [^]]*host[.]shs' "$f" || echo "$f"
+      done | grep -v '^scripts/lib/' | sed 's|.*/||' | sort -u ) > "$_t/migrated" || :
+    ( cd "$_r" && grep -rlF 'host.shs' scripts test 2>/dev/null | sort -u ) > "$_t/aware" || :
+    ( cd "$_r" && { grep -rnE '(^|[^a-z_])cp[[:space:]]' scripts test 2>/dev/null || :
+        for f in $(grep -rlF 'required_files' scripts test 2>/dev/null || :); do
+            grep -nH '' "$f"
+        done; } ) > "$_t/lines"
+    awk -v M="$_t/migrated" -v A="$_t/aware" -v O="$_out" '
+        BEGIN { while ((getline l < M) > 0) mig[l] = 1; while ((getline l < A) > 0) aware[l] = 1 }
+        {
+            split($0, p, ":"); file = p[1]
+            if (file in aware) next
+            n++
+            line = substr($0, length(p[1]) + length(p[2]) + 3)   # content only, not the file:line: prefix
+            for (b in mig) {
+                i = index(line, b)
+                if (!i) continue
+                pre = substr(line, i - 1, 1); post = substr(line, i + length(b), 1)
+                if (pre ~ /[A-Za-z0-9_.-]/ || post ~ /[A-Za-z0-9_-]/) continue
+                if (index(line, "scripts/") == 0) continue   # a temp-tree stub, not a repo script
+                print p[1] ":" p[2] ": copies host.shs-sourcing " b " without scripts/lib/host.shs" >> O
+            }
+        }
+        END { print n + 0 }' "$_t/lines"
+    rm -rf "$_t"
+}
+
+selftest() {
+    _s=$(mktemp -d)
+    mkdir -p "$_s/scripts/check" "$_s/scripts/lib" "$_s/test"
+    printf '#!/bin/sh\n. "$r/scripts/lib/host.shs"\n' > "$_s/scripts/check/mig.shs"
+    printf '#!/bin/sh\necho plain\n' > "$_s/scripts/check/plain.shs"
+    printf ': host lib\n' > "$_s/scripts/lib/host.shs"
+    # 1: cp of a migrated script without host.shs -> FAIL
+    printf 'cp "$repo/scripts/check/mig.shs" "$tmp/scripts/check/"\n' > "$_s/test/bad_test.shs"
+    scan "$_s" "$_s/o1" >/dev/null
+    grep -q 'bad_test.shs:1: copies host.shs-sourcing mig.shs' "$_s/o1" || { echo "selftest: cp offender not flagged" >&2; exit 2; }
+    # 2: required_files entry without host.shs -> FAIL
+    rm "$_s/test/bad_test.shs"
+    printf 'required_files="\nscripts/check/mig.shs\n"\n' > "$_s/test/herm.shs"
+    scan "$_s" "$_s/o2" >/dev/null
+    grep -q 'herm.shs:2:' "$_s/o2" || { echo "selftest: required_files offender not flagged" >&2; exit 2; }
+    # 3: copier that also stages host.shs -> clean; unmigrated copy -> clean; prefix name -> clean
+    printf 'required_files="\nscripts/check/mig.shs\nscripts/lib/host.shs\n"\n' > "$_s/test/herm.shs"
+    printf '#!/bin/sh\n[ -r "$r/scripts/lib/host.shs" ] && . "$r/scripts/lib/host.shs"\n' > "$_s/scripts/check/guarded.shs"
+    printf 'cp scripts/check/plain.shs scripts/check/xmig.shs scripts/check/guarded.shs "$tmp"\ncp "$tmp/.stub/mig.shs" "$tmp/x"\n' > "$_s/test/ok_test.shs"
+    c=$(scan "$_s" "$_s/o3")
+    [ ! -s "$_s/o3" ] || { echo "selftest: false positive: $(cat "$_s/o3")" >&2; exit 2; }
+    [ "$c" -gt 0 ] || { echo "selftest: clean fixture checked 0 lines" >&2; exit 2; }
+    rm -rf "$_s"
+}
+
+selftest
+[ "$selftest_only" = 0 ] || { echo "PASS — selftest (3 scans, 6 fixtures)"; exit 0; }
+
+out=$(mktemp)
+checked=$(scan "$root" "$out")
+if [ "${checked:-0}" -eq 0 ]; then
+    rm -f "$out"; echo "ERROR — nothing was checked"; exit 2
+fi
+if [ -s "$out" ]; then
+    cat "$out"; k=$(wc -l < "$out" | tr -d ' '); rm -f "$out"
+    echo "FAIL — $checked copier line(s) checked, $k standalone copy(ies) of host.shs-sourcing scripts"
+    exit 1
+fi
+rm -f "$out"
+echo "PASS — $checked copier line(s) checked, 0 standalone copies of host.shs-sourcing scripts"

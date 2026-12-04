@@ -22,6 +22,9 @@ class SfntGlyfCommand:
     y1: f64
     x2: f64
     y2: f64
+    # The (x2, y2) end (or a MOVE's point) is a TrueType implied on-curve
+    # midpoint of two off-curve controls, not a stored point.
+    mid: bool
 
 class SfntGlyfOutline:
     commands: [SfntGlyfCommand]
@@ -67,7 +70,10 @@ fn _active_has(active: [u32], glyph_id: u32) -> bool:
     false
 
 fn _command(verb: i64, x1: f64, y1: f64, x2: f64, y2: f64) -> SfntGlyfCommand:
-    SfntGlyfCommand(verb: verb, x1: x1, y1: y1, x2: x2, y2: y2)
+    SfntGlyfCommand(verb: verb, x1: x1, y1: y1, x2: x2, y2: y2, mid: false)
+
+fn _command_mid(verb: i64, x1: f64, y1: f64, x2: f64, y2: f64, mid: bool) -> SfntGlyfCommand:
+    SfntGlyfCommand(verb: verb, x1: x1, y1: y1, x2: x2, y2: y2, mid: mid)
 
 fn _append_transformed(dst: [SfntGlyfCommand], src: [SfntGlyfCommand], xx: f64, xy: f64, yx: f64, yy: f64, dx: f64, dy: f64) -> [SfntGlyfCommand]:
     var out = dst
@@ -75,11 +81,11 @@ fn _append_transformed(dst: [SfntGlyfCommand], src: [SfntGlyfCommand], xx: f64, 
         if command.verb == SFNT_GLYF_CLOSE:
             out = out.push(command)
         else:
-            out = out.push(_command(command.verb,
+            out = out.push(_command_mid(command.verb,
                 xx * command.x1 + xy * command.y1 + dx,
                 yx * command.x1 + yy * command.y1 + dy,
                 xx * command.x2 + xy * command.y2 + dx,
-                yx * command.x2 + yy * command.y2 + dy))
+                yx * command.x2 + yy * command.y2 + dy, command.mid))
     out
 
 # Composite component points: FreeType transforms and rounds them to font units.
@@ -224,7 +230,7 @@ fn _parse_simple_slice(blob: [u8], start: i64, end: i64, contour_count: i64, mut
             else:
                 move_x = (xs[contour_start] as f64 + xs[contour_end] as f64) / 2.0
                 move_y = (ys[contour_start] as f64 + ys[contour_end] as f64) / 2.0
-        commands = commands.push(_command(SFNT_GLYF_MOVE, move_x, move_y, 0.0, 0.0))
+        commands = commands.push(_command_mid(SFNT_GLYF_MOVE, move_x, move_y, 0.0, 0.0, not first_on and not last_on))
         while point <= contour_end:
             val x = xs[point] as f64
             val y = ys[point] as f64
@@ -243,7 +249,7 @@ fn _parse_simple_slice(blob: [u8], start: i64, end: i64, contour_count: i64, mut
                     commands = commands.push(_command(SFNT_GLYF_QUAD, x, y, next_x, next_y))
                     point = point + 1
                 else:
-                    commands = commands.push(_command(SFNT_GLYF_QUAD, x, y, (x + next_x) / 2.0, (y + next_y) / 2.0))
+                    commands = commands.push(_command_mid(SFNT_GLYF_QUAD, x, y, (x + next_x) / 2.0, (y + next_y) / 2.0, true))
             point = point + 1
         commands = commands.push(_command(SFNT_GLYF_CLOSE, 0.0, 0.0, 0.0, 0.0))
         contour_start = contour_end + 1
@@ -1461,7 +1467,7 @@ fn _scale_commands_x(commands: [SfntGlyfCommand], ratio: f64) -> [SfntGlyfComman
         if c.verb == SFNT_GLYF_CLOSE:
             out = out.push(c)
         else:
-            out = out.push(_command(c.verb, c.x1 * ratio, c.y1, c.x2 * ratio, c.y2))
+            out = out.push(_command_mid(c.verb, c.x1 * ratio, c.y1, c.x2 * ratio, c.y2, c.mid))
     out
 
 var _af_face_memo: Dict<text, [i64]> = {}
@@ -1723,7 +1729,7 @@ class SfntLcdOutline:
 # text_layout/font_renderer.spl, so it must be public.
 # @allow(primitive_api)
 pub fn sfnt_lcd_glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, x_milli: i64) -> Option<SfntLcdOutline>:
-    _glyph_outline(blob, selector_kind, selector_value, size_px, x_milli, false)
+    _glyph_outline(blob, selector_kind, selector_value, size_px, x_milli, false, false)
 
 # The same outline for a GRAYSCALE glyph above the LCD cutoff: unhinted, framed
 # like `sfnt_render_glyph_into` (`_gray_frame`, baseline anchored), so the
@@ -1733,9 +1739,20 @@ pub fn sfnt_lcd_glyph_outline(blob: [u8], selector_kind: i64, selector_value: i6
 # text_layout/font_renderer.spl.
 # @allow(primitive_api)
 pub fn sfnt_gray_glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, x_milli: i64) -> Option<SfntLcdOutline>:
-    _glyph_outline(blob, selector_kind, selector_value, size_px, x_milli, true)
+    _glyph_outline(blob, selector_kind, selector_value, size_px, x_milli, true, false)
 
-fn _glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, x_milli: i64, gray: bool) -> Option<SfntLcdOutline>:
+# `sfnt_gray_glyph_outline` framed on the baseline at EVERY size. Below
+# _SFNT_GRAY_BASELINE_ANCHOR_MIN_PX the default gray frame hangs from the ink
+# top, so the ink lands up to ~0.5 px above the baseline; a caller that places
+# the cell at `baseline - bearing_y - height` itself (canvas fillText at device
+# scale > 1) needs the anchored frame. Cached under its own key (`|a`).
+# reason: SFNT selector/size scalars are the font-table domain; consumed by
+# browser_engine/script/canvas_api.spl.
+# @allow(primitive_api)
+pub fn sfnt_gray_glyph_outline_baseline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, x_milli: i64) -> Option<SfntLcdOutline>:
+    _glyph_outline(blob, selector_kind, selector_value, size_px, x_milli, true, true)
+
+fn _glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, x_milli: i64, gray: bool, anchor_all: bool) -> Option<SfntLcdOutline>:
     if size_px <= 0 or size_px > SFNT_RASTER_MAX_SIZE_PX:
         return None
     if x_milli < 0 or x_milli > SFNT_RASTER_MAX_SIZE_PX * 1000:
@@ -1784,7 +1801,8 @@ fn _glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: 
     var bearing_y = _round_glyf_metric(bounds.top * scale)
     var draw_commands = commands
     if gray:
-        val frame = _gray_frame(bounds, scale, size_px)
+        # _gray_frame anchors on the baseline from _SFNT_GRAY_BASELINE_ANCHOR_MIN_PX up.
+        val frame = _gray_frame(bounds, scale, if anchor_all and size_px < _SFNT_GRAY_BASELINE_ANCHOR_MIN_PX: _SFNT_GRAY_BASELINE_ANCHOR_MIN_PX else: size_px)
         height = frame.height
         raster_top = 0.0 - frame.top
         bearing_y = frame.bearing_y
@@ -1820,7 +1838,7 @@ fn _glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: 
         slo_left: bounds.left, slo_right: bounds.right,
         slo_height: height, slo_raster_top: raster_top, slo_bearing_y: bearing_y,
         slo_advance: _round_glyf_metric(horizontal[0] as f64 * scale * x_ratio), slo_area: area,
-        slo_key: "{fid}|{glyph_id}|{size_px}|{x_milli}|{gray}"))
+        slo_key: "{fid}|{glyph_id}|{size_px}|{x_milli}|{gray}" + (if anchor_all: "|a" else: "")))
 
 # --- Skia analytic AA LCD mask (SkScan_AAAPath) ---------------------------------
 # Chrome 159 renders an LCD glyph (SkScalerContext::GenerateImageFromPath) by
@@ -2122,6 +2140,272 @@ fn _aaa_push_quad(e: [i64], n: i64, p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x:
     if fa < 0.0: fa = 0.0 - fa
     if fb < 0.0: fb = 0.0 - fb
     if _aaa_set_quad(e, (n + 2) * 24, p0x, p0y, p1x, if fa < fb: p0y else: p2y, p2x, p2y): n + 1 else: n
+
+# --- cubic edges (SkAnalyticCubicEdge) ---------------------------------------
+# A cubic edge record reuses the 24 slots: 7 steps left (Skia's -fCurveCount),
+# 8 curve shift | (down shift << 8), 10 CDDDy, 11 Cy, 12 CDx, 13 CDy, 14 CDDx,
+# 15 CDDy, 16 CLastX, 17 CLastY, 18 Cx (the walker's keepContinuous stores fX
+# there), 19 snapped y, 22 kind 2, 23 CDDDx.
+
+fn _aaa_abs(v: i64) -> i64:
+    if v < 0: 0 - v else: v
+
+# SkEdge.cpp cubic_delta_from_line (16/512 for 1/27).
+fn _aaa_cubic_delta(a: i64, b: i64, c: i64, d: i64) -> i64:
+    val one = ((a * 8 - b * 15 + 6 * c + d) * 19) >> 9
+    val two = ((a + 6 * b - c * 15 + d * 8) * 19) >> 9
+    _aaa_max(_aaa_abs(one), _aaa_abs(two))
+
+# SkFDot6Div.
+fn _aaa_fdot6_div(a: i64, b: i64) -> i64:
+    if a >= -32768 and a <= 32767:
+        return (a * 65536) / b
+    var r = (a * 65536) / b
+    if r > 2147483647: r = 2147483647
+    if r < -2147483648: r = -2147483648
+    r
+
+# SkAnalyticEdge::updateLine.
+fn _aaa_update_line(e: [i64], b: i64, ax: i64, ay: i64, bx: i64, by: i64, slope: i64) -> bool:
+    var x0 = ax
+    var y0 = ay
+    var x1 = bx
+    var y1 = by
+    if y0 > y1:
+        x0 = bx
+        y0 = by
+        x1 = ax
+        y1 = ay
+        e[b + 9] = 0 - e[b + 9]
+    val dx = (x1 - x0) >> 10
+    val dy = (y1 - y0) >> 10
+    if dy == 0: return false
+    val abs_slope = _aaa_abs(slope >> 10)
+    e[b] = x0
+    e[b + 1] = slope
+    e[b + 2] = x0
+    e[b + 3] = y0
+    e[b + 4] = y0
+    e[b + 5] = y1
+    if dx == 0 or slope == 0:
+        e[b + 6] = 2147483647
+    elif abs_slope < 1024:
+        e[b + 6] = if abs_slope == 0: 0 else: 4194304 / abs_slope
+    else:
+        e[b + 6] = _aaa_abs(_aaa_quick_div(dy, dx))
+    true
+
+# SkAnalyticCubicEdge::updateCubic.
+fn _aaa_update_cubic(e: [i64], b: i64) -> bool:
+    var success = false
+    var count = e[b + 7]
+    var oldx = e[b + 18]
+    var oldy = e[b + 11]
+    var sy = e[b + 19]
+    val ddshift = e[b + 8] & 255
+    val dshift = e[b + 8] >> 8
+    val last_y = e[b + 17]
+    var newx: i64 = 0
+    var newy: i64 = 0
+    var going = true
+    # cpu-lane-loop-ok: forward-difference steps of one cubic edge; at most 64
+    while going:
+        count = count - 1
+        if count > 0:
+            newx = oldx + (e[b + 12] >> dshift)
+            e[b + 12] = e[b + 12] + (e[b + 14] >> ddshift)
+            e[b + 14] = e[b + 14] + e[b + 23]
+            newy = oldy + (e[b + 13] >> dshift)
+            e[b + 13] = e[b + 13] + (e[b + 15] >> ddshift)
+            e[b + 15] = e[b + 15] + e[b + 10]
+        else:
+            newx = e[b + 16]
+            newy = last_y
+        if newy < oldy: newy = oldy
+        var nsy = ((newy + 8192) >> 14) << 14
+        if last_y < nsy:
+            nsy = last_y
+            count = 0
+        val dyf = (nsy - sy) >> 10
+        val slope = if dyf == 0: 2147483647 else: _aaa_fdot6_div((newx - oldx) >> 10, dyf)
+        success = _aaa_update_line(e, b, oldx, sy, newx, nsy, slope)
+        oldx = newx
+        oldy = newy
+        sy = nsy
+        going = count > 0 and not success
+    e[b + 18] = newx
+    e[b + 11] = newy
+    e[b + 19] = sy
+    e[b + 7] = count
+    success
+
+# The next chord of a quad or cubic edge.
+fn _aaa_update_edge(e: [i64], b: i64) -> bool:
+    if e[b + 22] == 2: _aaa_update_cubic(e, b) else: _aaa_update_quad(e, b)
+
+# SkAnalyticCubicEdge::setCubic (kDefaultAccuracy 2) for one y-monotone cubic.
+fn _aaa_set_cubic(e: [i64], b: i64, p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64, p3x: f64, p3y: f64) -> bool:
+    var x0 = ((((p0x * 256.0) as f32) as f64)) as i64
+    var y0 = ((((p0y * 256.0) as f32) as f64)) as i64
+    var x1 = ((((p1x * 256.0) as f32) as f64)) as i64
+    var y1 = ((((p1y * 256.0) as f32) as f64)) as i64
+    var x2 = ((((p2x * 256.0) as f32) as f64)) as i64
+    var y2 = ((((p2y * 256.0) as f32) as f64)) as i64
+    var x3 = ((((p3x * 256.0) as f32) as f64)) as i64
+    var y3 = ((((p3y * 256.0) as f32) as f64)) as i64
+    var w = 1
+    if y0 > y3:
+        val tx0 = x0
+        x0 = x3
+        x3 = tx0
+        val tx1 = x1
+        x1 = x2
+        x2 = tx1
+        val ty0 = y0
+        y0 = y3
+        y3 = ty0
+        val ty1 = y1
+        y1 = y2
+        y2 = ty1
+        w = -1
+    if ((y0 + 32) >> 6) == ((y3 + 32) >> 6): return false
+    # diff_to_shift(dx, dy, 2) + 1 over the off-curve points.
+    val ddx = _aaa_cubic_delta(x0, x1, x2, x3)
+    val ddy = _aaa_cubic_delta(y0, y1, y2, y3)
+    var dist = ((if ddx > ddy: ddx + ddy / 2 else: ddy + ddx / 2) + 16) >> 5
+    var bits = 0
+    # cpu-lane-loop-ok: bit length of one distance; at most 32
+    while dist > 0:
+        dist = dist >> 1
+        bits = bits + 1
+    var shift = (bits >> 1) + 1
+    if shift > 6: shift = 6
+    var up = 6
+    var down = shift + up - 10
+    if down < 0:
+        down = 0
+        up = 10 - shift
+    val mul: i64 = 1 << up
+    val bx = 3 * (x1 - x0) * mul
+    val cx = 3 * (x0 - x1 - x1 + x2) * mul
+    val dx = (x3 + 3 * (x1 - x2) - x0) * mul
+    val by = 3 * (y1 - y0) * mul
+    val cy = 3 * (y0 - y1 - y1 + y2) * mul
+    val dy = (y3 + 3 * (y1 - y2) - y0) * mul
+    # setCubic: every term >>= kDefaultAccuracy, then the y ends snap.
+    e[b + 7] = 1 << shift
+    e[b + 8] = shift | (down << 8)
+    e[b + 9] = w
+    e[b + 18] = (x0 * 1024) >> 2
+    e[b + 11] = ((((y0 * 1024) >> 2) + 8192) >> 14) << 14
+    e[b + 12] = (bx + (cx >> shift) + (dx >> (2 * shift))) >> 2
+    e[b + 13] = (by + (cy >> shift) + (dy >> (2 * shift))) >> 2
+    e[b + 14] = (2 * cx + ((3 * dx) >> (shift - 1))) >> 2
+    e[b + 15] = (2 * cy + ((3 * dy) >> (shift - 1))) >> 2
+    e[b + 23] = ((3 * dx) >> (shift - 1)) >> 2
+    e[b + 10] = ((3 * dy) >> (shift - 1)) >> 2
+    e[b + 16] = (x3 * 1024) >> 2
+    e[b + 17] = ((((y3 * 1024) >> 2) + 8192) >> 14) << 14
+    e[b + 19] = e[b + 11]
+    e[b + 22] = 2
+    _aaa_update_cubic(e, b)
+
+fn _aaa_f32(v: f64) -> f64:
+    ((v as f32) as f64)
+
+# Skia valid_unit_divide: numer / denom when it is in (0, 1).
+fn _aaa_unit_divide(numer: f64, denom: f64) -> f64:
+    var nu = numer
+    var de = denom
+    if nu < 0.0:
+        nu = 0.0 - nu
+        de = 0.0 - de
+    if de == 0.0 or nu == 0.0 or nu >= de: return -1.0
+    val r = _aaa_f32(nu / de)
+    if r == 0.0: return -1.0
+    r
+
+# SkFindCubicExtrema (SkFindUnitQuadRoots in f32, the discriminant in f64).
+fn _aaa_cubic_extrema(a: f64, b: f64, c: f64, d: f64) -> [f64]:
+    val qa = _aaa_f32(_aaa_f32(d - a) + _aaa_f32(3.0 * _aaa_f32(b - c)))
+    val qb = _aaa_f32(2.0 * _aaa_f32(_aaa_f32(_aaa_f32(a - b) - b) + c))
+    val qc = _aaa_f32(b - a)
+    var roots: [f64] = []
+    if qa == 0.0:
+        val r = _aaa_unit_divide(0.0 - qc, qb)
+        if r > 0.0: roots.push(r)
+        return roots
+    val disc = qb * qb - 4.0 * qa * qc
+    if disc < 0.0: return roots
+    val rr = _aaa_f32(disc.sqrt())
+    val q = if qb < 0.0: _aaa_f32(_aaa_f32(0.0 - _aaa_f32(qb - rr)) / 2.0) else: _aaa_f32(_aaa_f32(0.0 - _aaa_f32(qb + rr)) / 2.0)
+    val r0 = _aaa_unit_divide(q, qa)
+    if r0 > 0.0: roots.push(r0)
+    val r1 = _aaa_unit_divide(qc, q)
+    if r1 > 0.0: roots.push(r1)
+    if roots.len() == 2:
+        if roots[0] > roots[1]:
+            roots = [roots[1], roots[0]]
+        elif roots[0] == roots[1]:
+            roots = [roots[0]]
+    roots
+
+# skvx unchecked_mix in f32: (b - a) * t + a.
+fn _aaa_mix(a: f64, b: f64, t: f64) -> f64:
+    _aaa_f32(_aaa_f32(_aaa_f32(b - a) * t) + a)
+
+# SkChopCubicAt of (x or y) coordinates at one t: 7 values.
+fn _aaa_chop1(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> [f64]:
+    val ab = _aaa_mix(p0, p1, t)
+    val bc = _aaa_mix(p1, p2, t)
+    val cd = _aaa_mix(p2, p3, t)
+    val abc = _aaa_mix(ab, bc, t)
+    val bcd = _aaa_mix(bc, cd, t)
+    [p0, ab, abc, _aaa_mix(abc, bcd, t), bcd, cd, p3]
+
+# SkChopCubicAt at t0 <= t1 in one pass: 10 values.
+fn _aaa_chop2(p0: f64, p1: f64, p2: f64, p3: f64, t0: f64, t1: f64) -> [f64]:
+    if t1 == 1.0:
+        val a = _aaa_chop1(p0, p1, p2, p3, t0)
+        return [a[0], a[1], a[2], a[3], a[4], a[5], a[6], p3, p3, p3]
+    val ab0 = _aaa_mix(p0, p1, t0)
+    val bc0 = _aaa_mix(p1, p2, t0)
+    val cd0 = _aaa_mix(p2, p3, t0)
+    val abc0 = _aaa_mix(ab0, bc0, t0)
+    val bcd0 = _aaa_mix(bc0, cd0, t0)
+    val ab1 = _aaa_mix(p0, p1, t1)
+    val bc1 = _aaa_mix(p1, p2, t1)
+    val cd1 = _aaa_mix(p2, p3, t1)
+    val abc1 = _aaa_mix(ab1, bc1, t1)
+    val bcd1 = _aaa_mix(bc1, cd1, t1)
+    [p0, ab0, abc0, _aaa_mix(abc0, bcd0, t0), _aaa_mix(abc0, bcd0, t1), _aaa_mix(abc1, bcd1, t0), _aaa_mix(abc1, bcd1, t1), bcd1, cd1, p3]
+
+# SkEdgeBuilder: SkChopCubicAtYExtrema (y extrema flattened), then one
+# SkAnalyticCubicEdge per piece. Returns the new edge count.
+fn _aaa_push_cubic(e: [i64], n: i64, p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64, p3x: f64, p3y: f64) -> i64:
+    val ts = _aaa_cubic_extrema(p0y, p1y, p2y, p3y)
+    var xs: [f64] = [p0x, p1x, p2x, p3x]
+    var ys: [f64] = [p0y, p1y, p2y, p3y]
+    if ts.len() == 1:
+        xs = _aaa_chop1(p0x, p1x, p2x, p3x, ts[0])
+        ys = _aaa_chop1(p0y, p1y, p2y, p3y, ts[0])
+        ys[2] = ys[3]
+        ys[4] = ys[3]
+    elif ts.len() == 2:
+        xs = _aaa_chop2(p0x, p1x, p2x, p3x, ts[0], ts[1])
+        ys = _aaa_chop2(p0y, p1y, p2y, p3y, ts[0], ts[1])
+        ys[2] = ys[3]
+        ys[4] = ys[3]
+        ys[5] = ys[6]
+        ys[7] = ys[6]
+    var m = n
+    var i: i64 = 0
+    # cpu-lane-loop-ok: the y-monotone pieces of one cubic; at most 3
+    while i + 3 < xs.len():
+        if _aaa_set_cubic(e, (m + 2) * 24, xs[i], ys[i], xs[i + 1], ys[i + 1], xs[i + 2], ys[i + 2], xs[i + 3], ys[i + 3]):
+            m = m + 1
+        i = i + 3
+    m
 
 # --- blitter -----------------------------------------------------------------
 
@@ -2945,7 +3229,7 @@ fn _aaa_walk(e: [i64], o: [i64], start_y: i64, stop_y: i64, left_clip: i64, righ
                 while true:
                     e[curr + 18] = e[curr]
                     e[curr + 19] = e[curr + 3]
-                    if not _aaa_update_quad(e, curr): break
+                    if not _aaa_update_edge(e, curr): break
                     cur_x = e[curr]
                     if not (e[curr + 5] <= next_y and e[curr + 7] > 0): break
             val lo = e[curr + 5]
@@ -3048,9 +3332,12 @@ fn _aaa_walk(e: [i64], o: [i64], start_y: i64, stop_y: i64, left_clip: i64, righ
 
 # Advance a convex-walker edge past `y`; false = the edge is exhausted.
 fn _aaa_advance(e: [i64], c: i64) -> bool:
-    e[c + 7] > 0 and _aaa_update_quad(e, c)
+    e[c + 7] > 0 and _aaa_update_edge(e, c)
 
 fn _aaa_smooth1(e: [i64], t: i64, n: i64) -> bool:
+    if e[t + 22] == 2 and e[t + 7] > 0:
+        val dd = e[t + 8] & 255
+        return (_aaa_abs(e[t + 12]) >> 1) >= (_aaa_abs(e[t + 14]) >> dd) and (_aaa_abs(e[t + 13]) >> 1) >= (_aaa_abs(e[t + 15]) >> dd) and ((e[t + 13] - (e[t + 15] >> dd)) >> (e[t + 8] >> 8)) >= 65536
     if e[t + 7] > 0:
         return ((if (e[t + 12]) < 0: 0 - (e[t + 12]) else: (e[t + 12])) >> 1) >= (if (e[t + 14]) < 0: 0 - (e[t + 14]) else: (e[t + 14])) and ((if (e[t + 13]) < 0: 0 - (e[t + 13]) else: (e[t + 13])) >> 1) >= (if (e[t + 15]) < 0: 0 - (e[t + 15]) else: (e[t + 15])) and ((e[t + 13] - e[t + 15]) >> e[t + 8]) >= 65536
     (if ((if (e[n + 1] - e[t + 1]) > 2147483647: 2147483647 else: (if (e[n + 1] - e[t + 1]) < -2147483648: -2147483648 else: (e[n + 1] - e[t + 1])))) < 0: 0 - ((if (e[n + 1] - e[t + 1]) > 2147483647: 2147483647 else: (if (e[n + 1] - e[t + 1]) < -2147483648: -2147483648 else: (e[n + 1] - e[t + 1])))) else: ((if (e[n + 1] - e[t + 1]) > 2147483647: 2147483647 else: (if (e[n + 1] - e[t + 1]) < -2147483648: -2147483648 else: (e[n + 1] - e[t + 1]))))) <= 65536 and e[n + 5] - e[n + 4] >= 65536
@@ -3305,6 +3592,77 @@ fn _aaa_fat_row(o: [i64], l: i64, r: i64, y: i64, pl: f64, pr: f64, pv: f64):
         x = x + 1
     _aaa_real(o, r - 1, y, _aaa_scalar_alpha((((pr * pv) as f32) as f64)))
 
+# Scaled outline points (font units x scale, device px, y up), four per
+# command: x1, y1, x2, y2. A gray glyph (per_px 1) comes from FreeType, which
+# scales every stored point into 26.6 fixed point (FT_MulFix: nearest 1/64 px,
+# ties away from zero) and only then, in FT_Outline_Decompose, makes each
+# implied on-curve point as (control + control) / 2 in 26.6 (C division,
+# toward zero); Skia reads that back as SkPath points. Off the 1/64 grid
+# (18 / 19 / 20 px text at k = 4: a font unit is 2.25 / 2.375 / 2.5 64ths) a
+# chord end can land in the next quarter row and shade a crest a whole step
+# off; at 24 px (3 64ths a unit) only implied points are off it. The LCD path
+# (per_px 4) keeps the f32 product it was fitted with.
+fn _aaa_device_points(commands: [SfntGlyfCommand], scale: f64, per_px: i64) -> [f64]:
+    var out: [f64] = []
+    val n = commands.len()
+    var k = 0
+    if per_px != 1:
+        # cpu-lane-loop-ok: one pass over one glyph's commands
+        while k < n:
+            val c = commands[k]
+            out.push(((c.x1 * scale) as f32) as f64)
+            out.push(((c.y1 * scale) as f32) as f64)
+            out.push(((c.x2 * scale) as f32) as f64)
+            out.push(((c.y2 * scale) as f32) as f64)
+            k = k + 1
+        return out
+    var move_at = 0
+    var move_x: i64 = 0
+    var move_y: i64 = 0
+    # cpu-lane-loop-ok: one pass over one glyph's commands
+    while k < n:
+        val c = commands[k]
+        var x1 = _ft_mul_26_6(c.x1, scale)
+        var y1 = _ft_mul_26_6(c.y1, scale)
+        var x2 = _ft_mul_26_6(c.x2, scale)
+        var y2 = _ft_mul_26_6(c.y2, scale)
+        if c.verb == SFNT_GLYF_MOVE:
+            move_at = k
+            if c.mid:
+                # First and last points are both off-curve: the start is
+                # their midpoint (the contour's first and last QUAD controls).
+                var last = k + 1
+                # cpu-lane-loop-ok: to the end of one contour
+                while last + 1 < n and commands[last + 1].verb != SFNT_GLYF_CLOSE and commands[last + 1].verb != SFNT_GLYF_MOVE:
+                    last = last + 1
+                if k + 1 < n and commands[k + 1].verb == SFNT_GLYF_QUAD and commands[last].verb == SFNT_GLYF_QUAD:
+                    x1 = _ft_half(_ft_mul_26_6(commands[k + 1].x1, scale) + _ft_mul_26_6(commands[last].x1, scale))
+                    y1 = _ft_half(_ft_mul_26_6(commands[k + 1].y1, scale) + _ft_mul_26_6(commands[last].y1, scale))
+            move_x = x1
+            move_y = y1
+        elif c.verb == SFNT_GLYF_QUAD:
+            val wraps = k + 1 >= n or commands[k + 1].verb == SFNT_GLYF_CLOSE or commands[k + 1].verb == SFNT_GLYF_MOVE
+            if c.mid and not wraps and commands[k + 1].verb == SFNT_GLYF_QUAD:
+                x2 = _ft_half(x1 + _ft_mul_26_6(commands[k + 1].x1, scale))
+                y2 = _ft_half(y1 + _ft_mul_26_6(commands[k + 1].y1, scale))
+            elif wraps and commands[move_at].mid and c.x2 == commands[move_at].x1 and c.y2 == commands[move_at].y1:
+                x2 = move_x
+                y2 = move_y
+        out.push((x1 as f64) / 64.0)
+        out.push((y1 as f64) / 64.0)
+        out.push((x2 as f64) / 64.0)
+        out.push((y2 as f64) / 64.0)
+        k = k + 1
+    out
+
+# FT_MulFix of one font-unit coordinate by the scale, in 26.6 (ties away from 0).
+fn _ft_mul_26_6(u: f64, scale: f64) -> i64:
+    (u * scale * 64.0).round() as i64
+
+# (a + b) / 2 in 26.6 with C integer division (toward zero).
+fn _ft_half(s: i64) -> i64:
+    if s >= 0: s / 2 else: 0 - ((0 - s) / 2)
+
 # Skia AAA fill of `commands` (font units, y up) into an A8 mask of `aw` x `h`
 # samples at `per_px` samples per pixel, as GenerateImageFromPath does. LCD
 # (per_px 4): x' = 4 (x*scale + phase) - 4 (x0 + 1). Gray A8 (per_px 1):
@@ -3320,7 +3678,10 @@ fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, t
     var px: [f64] = []
     var py: [f64] = []
     var moves = 0
+    val dp = _aaa_device_points(commands, scale, per_px)
+    var ci = -1
     for command in commands:
+        ci = ci + 1
         if command.verb == SFNT_GLYF_CLOSE: continue
         if command.verb == SFNT_GLYF_MOVE:
             pv.push(0)
@@ -3329,14 +3690,14 @@ fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, t
             pv.push(1)
         else:
             pv.push(2)
-        val ax = (((command.x1 * scale) as f32) as f64)
-        val ay = (((command.y1 * scale) as f32) as f64)
+        val ax = dp[ci * 4]
+        val ay = dp[ci * 4 + 1]
         px.push((((sx * ((((ax + phase) as f32) as f64)) + cx) as f32) as f64))
         py.push((((top - ay) as f32) as f64))
         if command.verb == SFNT_GLYF_QUAD:
             pv.push(3)
-            val bx = (((command.x2 * scale) as f32) as f64)
-            val by = (((command.y2 * scale) as f32) as f64)
+            val bx = dp[ci * 4 + 2]
+            val by = dp[ci * 4 + 3]
             px.push((((sx * ((((bx + phase) as f32) as f64)) + cx) as f32) as f64))
             py.push((((top - by) as f32) as f64))
     val np = pv.len()
@@ -3528,6 +3889,202 @@ fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, t
             _aaa_walk(e, o, start_y, stop_y, left_b, right_b, np > (irb - irt) * 2, rec)
     _aaa_flush(o)
     o
+
+# Skia analytic AA fill (SkScan::AAAFillPath, nonzero winding) of a device-px
+# path of lines and cubics into a w x h coverage grid (0..255, row-major,
+# origin at device (0, 0)): Chrome's raster of an SVG icon path, e.g. the
+# media controls' `volume_up` (media_control_chrome.spl). `verbs`: 0 move
+# (1 point), 1 line (1 point), 2 quad (2 points), 3 cubic (3 points); every
+# contour is closed, except one begun by 4 (an open move: a clip-edge piece
+# as SkEdgeClipper hands it to the edge builder). The same edge builder, blitter choice (mask / RLE,
+# convex / non-convex walk) and walker as the glyph mask (`_lcd_aaa_mask` at
+# one sample per px).
+# reason: device-px path coordinates and a coverage grid; consumed by
+# browser_engine/media_control_chrome.spl.
+# @allow(primitive_api)
+pub fn sfnt_aaa_fill_path_coverage(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64) -> [i64]:
+    _sfnt_aaa_fill_path(verbs, xs, ys, w, h, -1, -1)
+
+# The same fill of one closed PART of a larger non-convex path (e.g. one
+# corner block of a stroked rrect, closed along integer block edges), with
+# the blitter and walker choices Skia makes for the WHOLE path: `whole_mask`
+# (mask vs RLE blitter, from the whole path's bounds) and `whole_skip_cross`
+# (point count > 2 x row count). The part always takes the non-convex walk.
+# reason: device-px path coordinates and a coverage grid; consumed by
+# engine2d/draw_ir_box_effects.spl (stroked rounded borders).
+# @allow(primitive_api)
+pub fn sfnt_aaa_fill_path_part_coverage(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, whole_mask: bool, whole_skip_cross: bool) -> [i64]:
+    _sfnt_aaa_fill_path(verbs, xs, ys, w, h, if whole_mask: 1 else: 0, if whole_skip_cross: 1 else: 0)
+
+# mask_mode / skip_mode: -1 derive from this path, else 0 / 1 as given.
+fn _sfnt_aaa_fill_path(verbs: [i64], xs: [f64], ys: [f64], w: i64, h: i64, mask_mode: i64, skip_mode: i64) -> [i64]:
+    var out: [i64] = [0; w * h]
+    if w <= 0 or h <= 0 or xs.len() != ys.len():
+        return out
+    # Point kinds as `_lcd_aaa_mask` records them (0 move, 1 line end,
+    # 2 control) so `_aaa_convex` / `_aaa_rect` read the same lists.
+    var pv: [i64] = []
+    var px: [f64] = []
+    var py: [f64] = []
+    var moves = 0
+    var cubics = 0
+    var p = 0
+    # cpu-lane-loop-ok: the verbs of one icon path
+    for verb in verbs:
+        val take = if verb == 3: 3 elif verb == 2: 2 else: 1
+        if p + take > xs.len(): return out
+        if verb == 0:
+            moves = moves + 1
+            pv.push(0)
+        elif verb == 4:
+            # open move: a clipped edge piece, no implicit close
+            moves = moves + 1
+            pv.push(5)
+        elif verb == 1:
+            pv.push(1)
+        elif verb == 2:
+            pv.push(2)
+            pv.push(1)
+        else:
+            cubics = cubics + 1
+            pv.push(2)
+            pv.push(2)
+            pv.push(1)
+        var t = 0
+        while t < take:
+            px.push(_aaa_f32(xs[p + t]))
+            py.push(_aaa_f32(ys[p + t]))
+            t = t + 1
+        p = p + take
+    val np = pv.len()
+    if np == 0: return out
+    val aw = w
+    var o: [i64] = [0; 8 + aw + (aw + 32) * h]
+    o[0] = aw
+    o[1] = h
+    o[5] = aw
+    o[6] = -1
+    o[7] = 24 + aw
+    val irl = _floor_glyf(px.min())
+    val irt = _floor_glyf(py.min())
+    val irr = _ceil_glyf(px.max())
+    val irb = _ceil_glyf(py.max())
+    val irw = irr - irl
+    val use_mask = if mask_mode >= 0: mask_mode == 1 else: irw <= 32 and ((irw + 3) / 4 * 4) * (irb - irt) <= 1024
+    val convex = mask_mode < 0 and moves == 1 and _aaa_convex(px, py, np)
+    var filled = false
+    if use_mask and moves == 1 and cubics == 0 and mask_mode < 0:
+        val r = _aaa_rect(pv, px, py, np)
+        if r.len() == 4 and _ceil_glyf(r[2]) - _floor_glyf(r[0]) >= 3:
+            o[3] = 1
+            _aaa_fat_rect(o, r)
+            filled = true
+    if not filled:
+        if use_mask:
+            o = [0; 8 + aw + (aw + 32) * h * 2]
+            o[0] = aw
+            o[1] = h
+            o[2] = 1
+            o[6] = -1
+            o[7] = 24 + aw + (aw + 32) * h
+        o[3] = if convex: 0 else: 1
+        o[4] = irl
+        o[5] = irr
+        # Edges in SkEdgeBuilder order, implicit close per contour; a cubic
+        # may chop into three.
+        var e: [i64] = [0; (np * 3 + 4) * 24]
+        var n = 0
+        var sx = 0.0
+        var sy = 0.0
+        var qx = 0.0
+        var qy = 0.0
+        var open = false
+        var k = 0
+        # cpu-lane-loop-ok: the points of one icon path
+        while k < np:
+            if pv[k] == 0 or pv[k] == 5:
+                if open: n = _aaa_push_line(e, n, qx, qy, sx, sy)
+                sx = px[k]
+                sy = py[k]
+                qx = sx
+                qy = sy
+                open = pv[k] == 0
+                k = k + 1
+            elif pv[k] == 1:
+                n = _aaa_push_line(e, n, qx, qy, px[k], py[k])
+                qx = px[k]
+                qy = py[k]
+                k = k + 1
+            elif pv[k + 1] == 1:
+                # quad: control (kind 2) then end (kind 1)
+                n = _aaa_push_quad(e, n, qx, qy, px[k], py[k], px[k + 1], py[k + 1])
+                qx = px[k + 1]
+                qy = py[k + 1]
+                k = k + 2
+            else:
+                n = _aaa_push_cubic(e, n, qx, qy, px[k], py[k], px[k + 1], py[k + 1], px[k + 2], py[k + 2])
+                qx = px[k + 2]
+                qy = py[k + 2]
+                k = k + 3
+        if open: n = _aaa_push_line(e, n, qx, qy, sx, sy)
+        if n > 0:
+            # Sort by (upper_y, x, dx), stable, then link head..tail.
+            var order: [i64] = []
+            var i = 0
+            # cpu-lane-loop-ok: insertion sort of one icon's edges (tens)
+            while i < n:
+                val b = (i + 2) * 24
+                var j = order.len()
+                order.push(b)
+                while j > 0:
+                    val a = order[j - 1]
+                    val later = e[a + 4] > e[b + 4] or (e[a + 4] == e[b + 4] and (e[a] > e[b] or (e[a] == e[b] and e[a + 1] > e[b + 1])))
+                    if not later: break
+                    order[j] = a
+                    j = j - 1
+                order[j] = b
+                i = i + 1
+            e[4] = -2147483648
+            e[5] = -2147483648
+            e[6] = 2147483647
+            e[20] = -1
+            e[21] = order[0]
+            e[28] = 2147483647
+            e[29] = 2147483647
+            e[30] = 2147483647
+            e[44] = order[n - 1]
+            e[45] = -1
+            e[order[0] + 20] = 0
+            e[order[n - 1] + 21] = 24
+            i = 1
+            while i < n:
+                e[order[i - 1] + 21] = order[i]
+                e[order[i] + 20] = order[i - 1]
+                i = i + 1
+            var left_b = 0
+            var right_b = aw << 16
+            if use_mask:
+                left_b = _aaa_max(left_b, irl << 16)
+                right_b = _aaa_min(right_b, irr << 16)
+            val start_y = _aaa_max(irt, 0)
+            val stop_y = _aaa_min(irb, h)
+            if convex and n >= 2:
+                _aaa_walk_convex(e, o, stop_y, left_b, right_b)
+            else:
+                val no_rec: [i64] = []
+                val skip_cross = if skip_mode >= 0: skip_mode == 1 else: np > (irb - irt) * 2
+                _aaa_walk(e, o, start_y, stop_y, left_b, right_b, skip_cross, no_rec)
+    _aaa_flush(o)
+    val base = o[7]
+    var y: i64 = 0
+    # cpu-lane-loop-ok: copies the coverage plane of one icon (w x h)
+    while y < h:
+        var x: i64 = 0
+        while x < w:
+            out[y * w + x] = o[base + y * (aw + 32) + x]
+            x = x + 1
+        y = y + 1
+    out
 
 # Metrics of the cell `sfnt_lcd_outline_raster` builds at `phase_q`, without
 # the raster: [width, height, bearing_x, bearing_y], or [] where the raster
@@ -3824,18 +4381,21 @@ fn _gray_aaa_convex_at(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: 
     var px: [f64] = []
     var py: [f64] = []
     var moves = 0
+    val dp = _aaa_device_points(commands, scale, 1)
+    var ci = -1
     for command in commands:
+        ci = ci + 1
         if command.verb == SFNT_GLYF_CLOSE: continue
         if command.verb == SFNT_GLYF_MOVE:
             moves = moves + 1
             if moves > 1: return false
-        val ax = (((command.x1 * scale) as f32) as f64)
-        val ay = (((command.y1 * scale) as f32) as f64)
+        val ax = dp[ci * 4]
+        val ay = dp[ci * 4 + 1]
         px.push((((1.0 * ((((ax + phase) as f32) as f64)) + cx) as f32) as f64))
         py.push((((top - ay) as f32) as f64))
         if command.verb == SFNT_GLYF_QUAD:
-            val bx = (((command.x2 * scale) as f32) as f64)
-            val by = (((command.y2 * scale) as f32) as f64)
+            val bx = dp[ci * 4 + 2]
+            val by = dp[ci * 4 + 3]
             px.push((((1.0 * ((((bx + phase) as f32) as f64)) + cx) as f32) as f64))
             py.push((((top - by) as f32) as f64))
     moves == 1 and _aaa_convex(px, py, px.len())

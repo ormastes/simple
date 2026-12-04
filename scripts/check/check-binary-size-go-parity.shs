@@ -1,6 +1,8 @@
 #!/bin/sh
 # Registry-owned semantic validator for binary-size-go-parity evidence.
 set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 LC_ALL=C
 export LC_ALL
 
@@ -105,8 +107,8 @@ eq_field "$MEASUREMENT" target_format measurement ELF
 eq_field "$MEASUREMENT" final_verdict measurement PASS
 simple_sha=$(sha_field "$MEASUREMENT" simple_artifact_sha256 measurement)
 go_sha=$(sha_field "$MEASUREMENT" go_artifact_sha256 measurement)
-[ "$simple_sha" = "$(sha256sum "$SIMPLE_BINARY" | awk '{print $1}')" ] || fail simple-artifact-hash
-[ "$go_sha" = "$(sha256sum "$GO_BINARY" | awk '{print $1}')" ] || fail go-artifact-hash
+[ "$simple_sha" = "$(host_sha256_file "$SIMPLE_BINARY" || :)" ] || fail simple-artifact-hash
+[ "$go_sha" = "$(host_sha256_file "$GO_BINARY" || :)" ] || fail go-artifact-hash
 simple_bytes=$(positive_field "$MEASUREMENT" simple_stripped_bytes measurement)
 go_bytes=$(positive_field "$MEASUREMENT" go_stripped_bytes measurement)
 [ "$simple_bytes" = "$(wc -c < "$SIMPLE_BINARY" | tr -d ' ')" ] || fail simple-byte-count
@@ -114,8 +116,8 @@ go_bytes=$(positive_field "$MEASUREMENT" go_stripped_bytes measurement)
 decimal_le "$simple_bytes" "$go_bytes" || fail simple-larger-than-go
 if [ "$measurement_schema" = simple.binary-size-go-parity/v2 ]; then
     for f in "$SIMPLE_UNSTRIPPED" "$GO_UNSTRIPPED" "$GO_COMPILER" "$STRIP_TOOL" "$SIMPLE_VERSION" "$GO_VERSION"; do [ -f "$f" ] && [ ! -L "$f" ] || fail missing-v2-evidence-blob; done
-    eq_field "$MEASUREMENT" simple_unstripped_sha256 measurement "$(sha256sum "$SIMPLE_UNSTRIPPED" | awk '{print $1}')"
-    eq_field "$MEASUREMENT" go_unstripped_sha256 measurement "$(sha256sum "$GO_UNSTRIPPED" | awk '{print $1}')"
+    eq_field "$MEASUREMENT" simple_unstripped_sha256 measurement "$(host_sha256_file "$SIMPLE_UNSTRIPPED" || :)"
+    eq_field "$MEASUREMENT" go_unstripped_sha256 measurement "$(host_sha256_file "$GO_UNSTRIPPED" || :)"
     eq_field "$MEASUREMENT" simple_unstripped_bytes measurement "$(wc -c < "$SIMPLE_UNSTRIPPED" | tr -d ' ')"
     eq_field "$MEASUREMENT" go_unstripped_bytes measurement "$(wc -c < "$GO_UNSTRIPPED" | tr -d ' ')"
 fi
@@ -166,7 +168,7 @@ compiler_path=$(field "$COMPILE_TRACE" simple_compiler_path) || fail compile-tra
 case "$compiler_path" in /*/bin/release/*) ;; *) fail non-absolute-release-simple-compiler ;; esac
 case "$compiler_path" in *compiler_rust*|*rust*seed*|*bootstrap*simple*) fail rust-seed-compiler-path ;; esac
 compiler_sha=$(sha_field "$COMPILE_TRACE" simple_compiler_sha256 compile-trace)
-[ "$compiler_sha" = "$(sha256sum "$SIMPLE_COMPILER" | awk '{print $1}')" ] || fail compiler-artifact-hash
+[ "$compiler_sha" = "$(host_sha256_file "$SIMPLE_COMPILER" || :)" ] || fail compiler-artifact-hash
 eq_field "$COMPILE_TRACE" simple_compiler_kind compile-trace pure-simple-stage4
 eq_field "$COMPILE_TRACE" stage4_admitted compile-trace true
 if [ "$trace_schema" = simple.binary-size-compile-trace/v3 ]; then zero_fields='simple_compile_exit go_compile_exit'; else zero_fields='rust_seed_process_count cargo_process_count rustc_process_count simple_compile_exit go_compile_exit'; fi
@@ -201,11 +203,11 @@ if [ "$trace_schema" = simple.binary-size-compile-trace/v2 ] || [ "$trace_schema
         eq_field "$COMPILE_TRACE" go_command compile-trace "$go_path build -trimpath -o go.unstripped test/05_perf/fixtures/binary_size_go_parity/workload.go"
         eq_field "$COMPILE_TRACE" strip_command compile-trace "$strip_path --strip-all"
     fi
-    eq_field "$COMPILE_TRACE" go_compiler_sha256 compile-trace "$(sha256sum "$GO_COMPILER" | awk '{print $1}')"
-    if [ "$trace_schema" = simple.binary-size-compile-trace/v3 ]; then eq_field "$COMPILE_TRACE" strip_tool_sha256 compile-trace "$(sha256sum "$STRIP_TOOL" | awk '{print $1}')"; fi
+    eq_field "$COMPILE_TRACE" go_compiler_sha256 compile-trace "$(host_sha256_file "$GO_COMPILER" || :)"
+    if [ "$trace_schema" = simple.binary-size-compile-trace/v3 ]; then eq_field "$COMPILE_TRACE" strip_tool_sha256 compile-trace "$(host_sha256_file "$STRIP_TOOL" || :)"; fi
     [ -s "$SIMPLE_VERSION" ] && [ -s "$GO_VERSION" ] || fail empty-version-capture
-    eq_field "$COMPILE_TRACE" simple_version_sha256 compile-trace "$(sha256sum "$SIMPLE_VERSION" | awk '{print $1}')"
-    eq_field "$COMPILE_TRACE" go_version_sha256 compile-trace "$(sha256sum "$GO_VERSION" | awk '{print $1}')"
+    eq_field "$COMPILE_TRACE" simple_version_sha256 compile-trace "$(host_sha256_file "$SIMPLE_VERSION" || :)"
+    eq_field "$COMPILE_TRACE" go_version_sha256 compile-trace "$(host_sha256_file "$GO_VERSION" || :)"
     if [ "$trace_schema" = simple.binary-size-compile-trace/v3 ]; then
         _version_work=$(mktemp -d) || fail version-replay-temp
         env -i LC_ALL=C PATH=/usr/bin:/bin SIMPLE_LIB="$ROOT/src" "$SIMPLE_COMPILER" --version >"$_version_work/simple" 2>&1 || fail simple-version-replay
@@ -235,8 +237,8 @@ for provenance_sha_key in producer_sha256 provenance_helper_sha256 parent_compil
 done
 producer_path=$(field "$STAGE4_PROVENANCE" producer_path) || fail stage4-provenance-producer-path
 helper_path=$(field "$STAGE4_PROVENANCE" provenance_helper_path) || fail stage4-provenance-helper-path
-[ "$(sha_field "$STAGE4_PROVENANCE" producer_sha256 stage4-provenance)" = "$(sha256sum "$ROOT/scripts/bootstrap/bootstrap-from-scratch.sh" | awk '{print $1}')" ] || fail stage4-provenance-producer-hash
-[ "$(sha_field "$STAGE4_PROVENANCE" provenance_helper_sha256 stage4-provenance)" = "$(sha256sum "$ROOT/scripts/check/lib/stage4-candidate-provenance.shs" | awk '{print $1}')" ] || fail stage4-provenance-helper-hash
+[ "$(sha_field "$STAGE4_PROVENANCE" producer_sha256 stage4-provenance)" = "$(host_sha256_file "$ROOT/scripts/bootstrap/bootstrap-from-scratch.sh" || :)" ] || fail stage4-provenance-producer-hash
+[ "$(sha_field "$STAGE4_PROVENANCE" provenance_helper_sha256 stage4-provenance)" = "$(host_sha256_file "$ROOT/scripts/check/lib/stage4-candidate-provenance.shs" || :)" ] || fail stage4-provenance-helper-hash
 case "$producer_path" in */scripts/bootstrap/bootstrap-from-scratch.sh) ;; *) fail stage4-provenance-producer-path ;; esac
 case "$helper_path" in */scripts/check/lib/stage4-candidate-provenance.shs) ;; *) fail stage4-provenance-helper-path ;; esac
 case "$(field "$STAGE4_PROVENANCE" output_path)" in *compiler_rust*|*rust*seed*|*bootstrap*simple*) fail stage4-provenance-rust-seed-output ;; esac
@@ -257,7 +259,7 @@ eq_field "$STAGE4_PROVENANCE" source_revision stage4-provenance "$(stage4_source
 live_provenance="${compiler_path}.provenance.env"
 [ -f "$compiler_path" ] && [ ! -L "$compiler_path" ] || fail live-stage4-compiler-missing
 [ -f "$live_provenance" ] && [ ! -L "$live_provenance" ] || fail live-stage4-provenance-missing
-[ "$(sha256sum "$compiler_path" | awk '{print $1}')" = "$compiler_sha" ] || fail live-stage4-compiler-hash
+[ "$(host_sha256_file "$compiler_path" || :)" = "$compiler_sha" ] || fail live-stage4-compiler-hash
 cmp -s "$live_provenance" "$STAGE4_PROVENANCE" || fail live-stage4-provenance-copy-mismatch
 stage4_verify_candidate_provenance "$live_provenance" "$compiler_path" "$ROOT" || fail canonical-stage4-verification
 

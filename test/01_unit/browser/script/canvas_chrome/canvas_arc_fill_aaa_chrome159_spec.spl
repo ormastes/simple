@@ -1,0 +1,158 @@
+# A filled full-circle canvas arc() is rasterized the way Chrome 159's CPU
+# raster fills it: Skia's analytic-AA (AAA) convex walker over the arc's
+# conic quarters, not exact area coverage of a flattened polygon.
+# Page:    test/01_unit/browser/script/canvas_chrome/page_canvas_probe.html
+#          (canvas 100x60 at css (12,10); arc(70, 20, 14, 0, 2*PI) fill #e53935).
+# Fixture: page_canvas_probe.chrome159_dpr4.png (Chrome 159 --headless=new
+#          --disable-gpu --force-device-scale-factor=4), the canvas bitmap is
+#          100x60 and Chrome upscales it bilinearly to the device box.
+# Measured (interim seed f43f68c218e), device px over tol 8 inside the arc box:
+#   exact-area polygon fill (before): 1906
+#   premultiplied store unpremultiplied once (no dark fringe): 268
+#   + AAA walker (engine2d_oval_fill_aaa_grid): 0 (ARC_PX_OFF_CEILING)
+# Wiki: doc/00_llm_process/feature_expert/web_render_css_parity/skill.md
+#       "2026-12-04 canvas arc fill = Skia AAA".
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+use std.common.image.png_decode.{decode_png_to_argb}
+use std.gc_async_mut.gpu.browser_engine.script.canvas_api.{canvas_create}
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects.{engine2d_oval_fill_aaa_grid}
+use std.gc_async_mut.gpu.browser_engine.script.page_canvas_bridge.{simple_web_page_canvas_render_pixels_at_device_scale}
+use std.gc_async_mut.gpu.browser_engine.script.page_canvas_replay.{page_canvas_resources_from_snapshot}
+
+val PAGE: text = "test/01_unit/browser/script/canvas_chrome/page_canvas_probe.html"
+val CHROME: text = "test/01_unit/browser/script/canvas_chrome/page_canvas_probe.chrome159_dpr4.png"
+val CSS_W: i32 = 160
+val CSS_H: i32 = 100
+val K: i32 = 4
+val ARC_PX_OFF_CEILING: i32 = 0
+
+fn chan(p: u32, shift: i32) -> i32:
+    ((p >> shift) & 0xFFu32) as i32
+
+fn absd(a: i32, b: i32) -> i32:
+    if a > b: a - b else: b - a
+
+# Device px over tol 8 inside the arc's box (canvas 54..86 x 4..36 -> css +12/+10).
+fn arc_px_off(a: [u32], b: [u32]) -> i32:
+    val w = CSS_W * K
+    var n = 0
+    var y = (10 + 4) * K
+    while y < (10 + 36) * K:
+        var x = (12 + 54) * K
+        while x < (12 + 86) * K:
+            val p = a[y * w + x]
+            val q = b[y * w + x]
+            if absd(chan(p, 16), chan(q, 16)) > 8 or absd(chan(p, 8), chan(q, 8)) > 8 or absd(chan(p, 0), chan(q, 0)) > 8:
+                n = n + 1
+            x = x + 1
+        y = y + 1
+    n
+
+describe "canvas arc fill = Skia AAA convex walk (Chrome 159 CPU raster)":
+    it "a full circle at integer phase gets the AAA cells, opaque colour":
+        var ctx = canvas_create(40, 40)
+        ctx.set_fill_style("#000000")
+        ctx.begin_path()
+        ctx.arc_with_direction(20.0, 20.0, 14.0, 0.0, 6.283185307179586, false)
+        ctx.fill_with_rule("nonzero")
+        val px = ctx.to_argb_pixels()
+        val grid = engine2d_oval_fill_aaa_grid(0.0, 0.0, 28.0, 28)
+        var mismatches = 0
+        var y = 0
+        while y < 28:
+            var x = 0
+            while x < 28:
+                val want = (grid[y * 28 + x] * 255 + 128) / 256
+                val got = chan(px[(6 + y) * 40 + (6 + x)], 24)
+                if absd(want, got) > 1:
+                    mismatches = mismatches + 1
+                x = x + 1
+            y = y + 1
+        expect(mismatches).to_equal(0)
+
+    it "a circle at fractional phase is centred on its centre and keeps its area":
+        var ctx = canvas_create(40, 40)
+        ctx.set_fill_style("#000000")
+        ctx.begin_path()
+        ctx.arc_with_direction(20.5, 20.3, 7.5, 0.0, 6.283185307179586, false)
+        ctx.fill_with_rule("nonzero")
+        val px = ctx.to_argb_pixels()
+        var sum = 0
+        var mx = 0.0
+        var my = 0.0
+        var y = 0
+        while y < 40:
+            var x = 0
+            while x < 40:
+                val a = chan(px[y * 40 + x], 24)
+                sum = sum + a
+                mx = mx + (a as f64) * ((x as f64) + 0.5)
+                my = my + (a as f64) * ((y as f64) + 0.5)
+                x = x + 1
+            y = y + 1
+        # A misplaced sub-pixel phase (l / t) moves the centroid by up to 1 px.
+        val cx = mx / (sum as f64)
+        val cy = my / (sum as f64)
+        expect((cx - 20.5).abs() < 0.05 and (cy - 20.3).abs() < 0.05).to_equal(true)
+        # pi * 7.5^2 = 176.71 px of coverage, x 255 = 45062; Skia's quad
+        # flattening and quarter-row snap leave the walk ~2% under it (44031).
+        expect(absd(sum, 45062) * 100 <= 45062 * 3).to_equal(true)
+
+    it "a page-sized radius does not allocate a radius-sized grid (falls back, still fills)":
+        var ctx = canvas_create(40, 40)
+        ctx.set_fill_style("#000000")
+        ctx.begin_path()
+        ctx.arc_with_direction(20.0, 20.0, 50000.0, 0.0, 6.283185307179586, false)
+        ctx.fill_with_rule("nonzero")
+        val px = ctx.to_argb_pixels()
+        expect(chan(px[0], 24)).to_equal(255)
+        expect(chan(px[20 * 40 + 20], 24)).to_equal(255)
+
+    it "a circle centred far off the canvas paints nothing and builds no grid":
+        var ctx = canvas_create(40, 40)
+        ctx.set_fill_style("#000000")
+        ctx.begin_path()
+        ctx.arc_with_direction(3000000000.0, 20.0, 5.0, 0.0, 6.283185307179586, false)
+        ctx.fill_with_rule("nonzero")
+        val px = ctx.to_argb_pixels()
+        var ink = 0
+        for p in px:
+            ink = ink + chan(p, 24)
+        expect(ink).to_equal(0)
+
+    it "a half arc closed by a line is not a circle and keeps the exact-area fill":
+        var ctx = canvas_create(40, 40)
+        ctx.set_fill_style("#000000")
+        ctx.begin_path()
+        ctx.arc_with_direction(20.0, 20.0, 14.0, 0.0, 3.141592653589793, false)
+        ctx.close_path()
+        ctx.fill_with_rule("nonzero")
+        val px = ctx.to_argb_pixels()
+        # Row above the centre is untouched (the half disc is the lower half).
+        expect(chan(px[15 * 40 + 20], 24)).to_equal(0)
+        expect(chan(px[25 * 40 + 20], 24)).to_equal(255)
+
+    it "canvas resources unpremultiply the premultiplied store (no dark AA fringe)":
+        # A half-covered red pixel over transparency is stored premultiplied
+        # (0x80 red, alpha 0x80); the resource must carry straight red.
+        val snap = "#canvas|2|1\nfs|c;#ff0000\nfillRect|0|0|0.5|1\n"
+        val r1 = page_canvas_resources_from_snapshot(snap, 1)
+        expect(r1.len()).to_equal(1)
+        val p1 = r1[0].pixels[0]
+        expect(chan(p1, 24) >= 120 and chan(p1, 24) <= 136).to_equal(true)
+        expect(chan(p1, 16)).to_equal(255)
+        val r4 = page_canvas_resources_from_snapshot(snap, 4)
+        # Device px 1 of row 1 samples bitmap x = -0.125 (edge clamped): px 0 only.
+        val p4 = r4[0].pixels[8 + 1]
+        expect(chan(p4, 16)).to_equal(255)
+
+    it "arc px off vs Chrome 159 at 4x stays under the AAA ceiling":
+        val sim = simple_web_page_canvas_render_pixels_at_device_scale(file_read(PAGE), CSS_W, CSS_H, K, "cpu_simd")
+        val chrome = decode_png_to_argb(file_read_bytes(CHROME)).unwrap()
+        expect(sim.len()).to_equal(CSS_W * K * CSS_H * K)
+        val off = arc_px_off(sim, chrome.pixels)
+        print "canvas_arc_aaa_px_off={off}"
+        expect(off <= ARC_PX_OFF_CEILING).to_equal(true)

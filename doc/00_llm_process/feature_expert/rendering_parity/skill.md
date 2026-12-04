@@ -152,11 +152,77 @@ separators or `..` and equal comparisons are rejected without publishing.
   bisect with a one-line HTML probe per variant (one row per 24 px line) at
   `--force-device-scale-factor=4`. A whole-glyph outline pair one quarter px
   apart is a pen-phase tie; compute the exact pen in font units to confirm.
+- Gray glyph outline points (k>1, per_px 1) must be FreeType's 26.6 points,
+  not the exact f32 product: FT_MulFix rounds each stored point to 1/64 px
+  (ties away from 0), and FT_Outline_Decompose makes an implied on-curve
+  point as (control + control) / 2 in 26.6 (C division, toward 0). Off-grid
+  points move chord ends across quarter rows (18/19/20 px bold headings were
+  100-190 px a line off; 24 px only through implied midpoints, which round
+  the wrong way if you just round them). `SfntGlyfCommand.mid` marks implied
+  points; `_aaa_device_points` (`sfnt_glyf.spl`) builds them
+  (gray_glyph_ft_26_6_points_k4_chrome159_spec). The LCD lane (per_px 4) is
+  untouched; 1x frames stay byte-identical. Probe trick: one bold line per
+  size (16 / 18 / 18.72 / 19 / 20 / 24 px) — a size-dependent miss count
+  that vanishes where a font unit is a whole 64th points at point quantization.
+- The k>1 `disc` list marker is Blink drawOval -> SkScan::AntiFillPath's AAA
+  walk (`engine2d_oval_fill_aaa_grid`, alpha = cell - 1), not exact area under
+  the flattened polyline (list_disc_marker_aa_4x_chrome159_spec AC-2: 22 px
+  -> 1 per 19 px disc). Chrome's disc is left/right asymmetric by up to 10
+  levels and the port is symmetric: 1 px left per disc. Discs at 12/13/15/18/
+  24/32 px faces are misplaced (whole outline red), a separate gap.
+- 2026-12-04 (seed f43f68c218e, base 4165f2dbdf6 with the A8 preblend and
+  checkbox AA -> head, catalog 4x px): overview 263 -> 194, html 230 -> 12,
+  css-layout 471 -> 70, css-paint 588 -> 333, forms-media 672 -> 222, animation
+  488 -> 151, evidence 57 -> 4, tab-bar 518 -> 189; 1x identical. Left on
+  html / css-layout: rounded-box edges (the `absolute` badge pill's left end
+  34 px, section corners at css-layout y 1472-1536 30 px and html y 1984
+  10 px) and 1 px per disc.
 - Trap: never revert a source file to measure base while a gate runs in the
   background from the same worktree; `src/lib` is read as source at every
   process start, so pages rendered in that window mix base and head.
 - Mid-line pen origins are LayoutUnit sums; milli-px carries drift about half a
   milli per item unless snapped (inline_pen_origin_layout_unit_drift_chrome159_spec).
+- Device-scale LayoutUnit (2026-12-04): with `--force-device-scale-factor=k`
+  Blink lays out zoomed, so a LayoutUnit is 1/64 DEVICE px = 1/(64k) CSS px.
+  Auto table column edges are distributed on that grid
+  (`table_column_edge_frac_milli`, 345 px table -> 158.4140625 CSS px, not
+  158.40625); a 1/32 device px shift flips quarter-tie glyph phases
+  (table_column_edge_device_layout_unit_4x_chrome159_spec). Other milli -> LU
+  floors (e.g. `_decl_signed_margin_exact_milli`) still use the CSS grid.
+- Media volume icon is the Material `volume_up` SVG path through Skia AAA with
+  cubic edges (`sfnt_aaa_fill_path_coverage`, verbs 0 move / 1 line / 3 cubic;
+  SkAnalyticCubicEdge forward differencing, Y-extrema chop). Not circles: the
+  chord snapping makes it top/bottom asymmetric
+  (media_volume_icon_path_aaa_chrome159_spec). Animation 1x went 4 -> 0.
+- Uniform rounded border at k > 1 is ONE stroked rrect: Blink
+  `GraphicsContext::FillDRRect` strokes a "simple" DRRect (same width on all
+  sides, isotropic corners, inner radius = outer - width; here width >= 2
+  device px and radius > width) as the box inset by w/2, radius r - w/2,
+  stroke width w. Skia CPU: SkPathStroker::conicStroke offsets each conic
+  corner into quads (tolerance 1/4 device px, split in conic t, not angle),
+  then one non-convex nonzero AAA walk over both contours
+  (`engine2d_draw_ir_render_stroked_rrect_border`, per-corner part path
+  through `sfnt_aaa_fill_path_part_coverage`, quad verb 2, open-move verb 4;
+  rrect_stroke_border_4x_chrome159_spec). 1x never reaches
+  `_engine2d_draw_ir_render_borders` (1x frames byte-identical); the raster
+  lane twin in `simple_web_html_layout_renderer_paint_primitives.spl` keeps
+  the ring model, so a 2px rounded border at 1x still differs.
+- Chrome raster tiles (measured 2026-12-04): 256 x 256 with ONE border
+  texel, pitch 254. Tile i owns device px [254i + (i>0), 254i + 255) and is
+  rastered under clip [254i, 254i + 256); a path not contained in that clip
+  has its edges chopped there (SkEdgeClipper; inferred from source, the
+  pitch is measured: clusters at y 255 / 1017 / 1271 / 1525 / 2033). A
+  corner straddling a tile edge moved 40+ levels until clipped per tile
+  (`_e2d_path_clip_open`). Any other AAA fill that crosses a tile edge
+  (rrect fills, glyphs) is still unclipped.
+  2026-12-04, seed f43f68c218e, catalog 4x px over tol 8 (base -> head):
+  overview 263 -> 259, html 230 -> 220, css-layout 471 -> 471 (10 new,
+  10 fixed, all <= 10 levels on a gradient corner at y ~1530), css-paint
+  262 -> 262, forms-media 672 -> 501, animation 459 -> 350, evidence
+  57 -> 53, tab-bar 518 -> 336; 1x all identical.
+- Traps: a bare `<audio controls>` page paints nothing at 1x (put a block
+  before it); in the interim seed `text.to_int().unwrap_or(..)` returned wrong
+  values in a tool ("280" -> 35), parse digits by hand in probes.
 
 ## Pixel-compare resolution rule (owner, 2026-11-15)
 

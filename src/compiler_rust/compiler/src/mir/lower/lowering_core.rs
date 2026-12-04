@@ -3650,6 +3650,11 @@ impl<'a> MirLowerer<'a> {
         for (i, param) in func.params.iter().enumerate() {
             if self.site_j_keeps_entry_copy(func, i) {
                 if let Some((incoming, copy)) = self.copy_param_if_value_type(i, param.ty)? {
+                    // The exit free is a struct release: the sandbox lane
+                    // (`with_struct_releases(false)`) has no `rt_free` import.
+                    if !self.struct_releases {
+                        continue;
+                    }
                     let Some(plan) = super::returned_struct_free::param_copy_exit_plan(func, i, &self.entry_copy_params)
                     else {
                         continue;

@@ -1195,8 +1195,9 @@ the first literal local in a sandbox module made it uncompilable
 lowers through `lower_to_mir_sandbox` (`MirLowerer::with_struct_releases(false)`),
 which turns off the `returned_struct_free` releases planned per module:
 fresh returns, wrapped returns, arg temporaries, entry-copy lends and literal
-locals. The #13383 field-read-only entry-copy exit free is NOT gated and
-still emits `rt_free` (no corpus entry has that shape; open). Adding
+locals. The #13383 field-read-only entry-copy exit free is now gated on the
+same flag (2026-12-04; corpus `sp` in `benign_corpus_runs_with_an_empty_allow_list`
+was red with `import 'rt_free' is not in the import allow-list`, green after). Adding
 `rt_free` to the allow-list would let sandboxed code free arbitrary
 pointers. Final seed with the sandbox, AOP, and JIT todo-611 gates: sha256
 `94eb843afc64f073` (probe rows re-verified: `l_read` / `l_leaf` / `l_pass`
@@ -1228,7 +1229,7 @@ fixed:** the initialisers the seed still snapshots are shared in the twin.
 and `Memo(inner: G_INNER)` stores the global's block (1 aggregate). Field and
 param initialisers are stored from the entry copy without a further copy. The
 spec pins these counts so a change is visible; whether the twin should copy
-them like the seed (value semantics) is a separate decision.
+them like the seed (value semantics) is a separate decision. (2026-12-04: still open and deliberately not changed with the sandbox gate; the seed site F is `lowering_expr_struct.rs` ~line 184, `copy_if_value_type` on declared value-type field initialisers except `is_inline_struct_literal_block`; the twin has no snapshot step at all and would need one added around the field-operand push in `lower_struct_construct_core`, plus a Stage 2 run, so it needs the owner decision above first.)
 
 **2. Entry copy lent to a copying parameter.** `rsf_param_copy_exit_plan_v1`
 (`returned_struct_free_v1.spl`) replaces `struct_param_copy_escapes_v1`
