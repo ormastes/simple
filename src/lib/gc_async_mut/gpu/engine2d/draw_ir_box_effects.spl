@@ -2410,15 +2410,8 @@ pub fn engine2d_rrect_fill_aaa_corner_cells(w: i32, h: i32, tl: i32, tr: i32, br
 # media-controls kebab dots, whose sub-pixel phase a whole-px box cannot hold.
 # @allow(primitive_api): device-px geometry and 0..256 coverage cells
 pub fn engine2d_oval_fill_aaa_grid(l: f64, t: f64, d: f64, n: i32) -> [i32]:
-    engine2d_oval_fill_aaa_grid_quads(l, t, d, n, _rrf_oval_pow2(d * 0.5))
-
-# Same walk with each conic quarter cut into 2^level quads given by the
-# caller: SkStroke emits a stroked circle's outer and inner contours as quads
-# whose split comes from its own tolerance, not from computeQuadPOW2.
-# @allow(primitive_api): device-px geometry, a halving count and 0..256 coverage cells
-pub fn engine2d_oval_fill_aaa_grid_quads(l: f64, t: f64, d: f64, n: i32, level: i32) -> [i32]:
     val m = n / 2
-    val c = _rrf_fill(_rrf_oval_edges(l, t, d, level), n, n, m, m, m, m)
+    val c = _rrf_fill(_rrf_oval_edges(l, t, d, _rrf_oval_pow2(d * 0.5)), n, n, m, m, m, m)
     _rrf_grid_from_blocks(c, n)
 
 # The four m x m corner blocks of an n x n walk (n = 2m) as one row-major grid.
@@ -2435,20 +2428,6 @@ fn _rrf_grid_from_blocks(c: [i32], n: i32) -> [i32]:
             x = x + 1
         y = y + 1
     out
-
-# Coverage (0..256, 0 = untouched) of an n x n grid (n even) holding the
-# convex polygon (xs, ys) in grid px, filled with the same convex AAA walk.
-# @allow(primitive_api): device-px vertices and 0..256 coverage cells
-pub fn engine2d_convex_poly_fill_aaa_grid(xs: [f64], ys: [f64], n: i32) -> [i32]:
-    var ed: [i64] = []
-    val count = xs.len()
-    var i = 0
-    # cpu-lane-loop-ok: the sides of one small convex polygon
-    while i < count:
-        val j = (i + 1) % count
-        ed = _rrf_add_line(ed, xs[i], ys[i], xs[j], ys[j])
-        i = i + 1
-    _rrf_grid_from_blocks(_rrf_fill(ed, n, n, n / 2, n / 2, n / 2, n / 2), n)
 
 # Skia computeQuadPOW2 (tolerance 0.25) of a circle quarter of radius r.
 fn _rrf_oval_pow2(r: f64) -> i32:
@@ -2937,6 +2916,74 @@ fn _e2d_corner_stroke_path(c: [f64], hw: f64, ox: f64, oy: f64) -> ([i64], [f64]
         ys.push(ipy[j] - oy)
         j = j - 1
     (verbs, xs, ys)
+
+# SkStroke of a closed rrect centre line [l, rr] x [t, b], one corner radius
+# rc for all four corners (an oval when rc is half of both sides, as
+# SkPath::addRRect turns such an rrect into addOval), half width hw: the
+# outer contour forward, then the inner one reversed as its own contour
+# (SkPathStroker::finishContour, close). Conic corners are offset by
+# `_e2d_conic_stroke`, whose tolerance is 1/4 device px, so the geometry is
+# in device px. (verbs, xs, ys) for `sfnt_aaa_fill_path_coverage`.
+# @allow(primitive_api): device-px geometry
+pub fn engine2d_stroked_rrect_path(l: f64, t: f64, rr: f64, b: f64, rc: f64, hw: f64) -> ([i64], [f64], [f64]):
+    val none: [f64] = []
+    var verbs: [i64] = []
+    var xs: [f64] = []
+    var ys: [f64] = []
+    var side = 0
+    # cpu-lane-loop-ok: the outer (0) and the inner (1) contour
+    while side < 2:
+        val flip = if side == 0: 1.0 else: -1.0
+        # The contour in stroker order: segments of 5 values [kind, cx, cy,
+        # ex, ey] (kind 2 quad, 1 line) and their end points from the start.
+        val p0 = _e2d_conic_perp(_e2d_stroke_corner_conic(0, l, t, rr, b, rc), 0.0, flip, hw)
+        var segs: [f64] = []
+        var corner = 0
+        # cpu-lane-loop-ok: the four corner conics
+        while corner < 4:
+            val c = _e2d_stroke_corner_conic(corner, l, t, rr, b, rc)
+            if corner > 0:
+                # The straight edge to this corner (zero length on an oval).
+                val s = _e2d_conic_perp(c, 0.0, flip, hw)
+                segs.push(1.0)
+                segs.push(s[0])
+                segs.push(s[1])
+                segs.push(0.0)
+                segs.push(0.0)
+            # cpu-lane-loop-ok: the few stroke quads of one corner
+            for v in _e2d_conic_stroke(c, flip, hw, 0.0, 1.0, none, none, 0):
+                segs.push(v)
+            corner = corner + 1
+        var ex: [f64] = [p0[0]]
+        var ey: [f64] = [p0[1]]
+        var k = 0
+        # cpu-lane-loop-ok: the stroke segments of one contour
+        while k < segs.len():
+            ex.push(if segs[k] == 2.0: segs[k + 3] else: segs[k + 1])
+            ey.push(if segs[k] == 2.0: segs[k + 4] else: segs[k + 2])
+            k = k + 5
+        val m = ex.len() - 1
+        verbs.push(0)
+        xs.push(if side == 0: ex[0] else: ex[m])
+        ys.push(if side == 0: ey[0] else: ey[m])
+        var j = 0
+        # cpu-lane-loop-ok: the stroke segments of one contour (inner reversed)
+        while j < m:
+            val g = if side == 0: j else: m - 1 - j
+            val s = g * 5
+            if segs[s] == 2.0:
+                verbs.push(2)
+                xs.push(segs[s + 1])
+                ys.push(segs[s + 2])
+            else:
+                verbs.push(1)
+            val to = if side == 0: g + 1 else: g
+            xs.push(ex[to])
+            ys.push(ey[to])
+            j = j + 1
+        side = side + 1
+    (verbs, xs, ys)
+
 
 # --- SkEdgeClipper (lines and quads) --------------------------------------
 # Chrome rasterises a page in 256 x 256 tiles that overlap by one border

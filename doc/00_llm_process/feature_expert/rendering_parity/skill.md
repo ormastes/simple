@@ -255,6 +255,14 @@ separators or `..` and equal comparisons are rejected without publishing.
   inconclusive). Root cause open; not ported. The nested section's top
   corners (y 1509-1551, <= 27 levels, cluster starting at x 3382) are the
   other residual, cause not established.
+- Canvas text (Chrome on Linux): quarter-px glyph origins at EVERY device
+  scale (Blink `WebFontRenderStyle::ApplyToSkFont` forces `setSubpixel`
+  unless hinting is full); light autohint (kSlight, y only) at DSF 1, none
+  at DSF > 1 (gfx `font_render_params_linux.cc` drops hinting when it turns
+  subpixel positioning on). `text_light_hint` in `canvas_api.spl`; two_canvas
+  1x 375 -> 0. A stroked path (check mark, radio ring) is ONE SkStroke path
+  through one AAA fill: summing convex parts or subtracting an inner oval
+  left 17 px a part at 4x (`engine2d_stroked_rrect_path`, `_fcc_mark_path`).
 - Traps: a bare `<audio controls>` page paints nothing at 1x (put a block
   before it); in the interim seed `text.to_int().unwrap_or(..)` returned wrong
   values in a tool ("280" -> 35), parse digits by hand in probes.
