@@ -2129,6 +2129,7 @@ pub struct SimpleWebSparseCache:
     doc_bottom_y: i32
     has_any_fixed: bool
     has_any_lang: bool
+    has_any_float: bool
     scrollbar_lowering: bool
     widget_mode: bool
     has_percent_padding: bool
@@ -2146,6 +2147,7 @@ pub fn simple_web_sparse_cache_empty() -> SimpleWebSparseCache:
         doc_bottom_y: 0,
         has_any_fixed: false,
         has_any_lang: false,
+        has_any_float: false,
         scrollbar_lowering: false,
         widget_mode: false,
         has_percent_padding: false,
@@ -2179,6 +2181,7 @@ fn _simple_web_sparse_init_cache(
     val widget_mode = simple_web_layout_uses_legacy_widget_chrome(prev.document_html)
     var has_any_fixed = false
     var has_any_lang = false
+    var has_any_float = false
     var scrollbar_lowering = false
     var has_percent_padding = false
     var i: i32 = 0
@@ -2189,6 +2192,8 @@ fn _simple_web_sparse_init_cache(
             id_index[nd.id_attr] = i
         if st.position_fixed:
             has_any_fixed = true
+        if st.float_mode != 0:
+            has_any_float = true
         if not has_any_lang:
             val sattrs = nd.attrs_raw
             if sattrs.len() >= 4 and sattrs.contains("lang"):
@@ -2201,16 +2206,19 @@ fn _simple_web_sparse_init_cache(
     val boxes = prev.hit_index.boxes
     val clip_cache = build_ancestor_clip_cache(nodes, styles, boxes.bx, boxes.by, boxes.bw, boxes.bh, width, height)
     val doc_bottom_y = _html_draw_ir_doc_bottom_y(boxes, clip_cache.default_clip)
-    val cmd_n = prev.composition.batches[0].commands.len() as i32
-    var owner_head: [i32] = [-1; n]
-    var cmd_next: [i32] = [-1; cmd_n]
-    var ci = cmd_n - 1
-    while ci >= 1:
-        val own = prev.command_owner_nodes[ci - 1]
-        if own >= 0 and own < n:
-            cmd_next[ci] = owner_head[own]
-            owner_head[own] = ci
-        ci = ci - 1
+    var owner_head: [i32] = []
+    var cmd_next: [i32] = []
+    if prev.composition.batches.len() == 1 and prev.command_owner_nodes.len() + 1 == prev.composition.batches[0].commands.len():
+        val cmd_n = prev.composition.batches[0].commands.len() as i32
+        owner_head = [-1; n]
+        cmd_next = [-1; cmd_n]
+        var ci = cmd_n - 1
+        while ci >= 1:
+            val own = prev.command_owner_nodes[ci - 1]
+            if own >= 0 and own < n:
+                cmd_next[ci] = owner_head[own]
+                owner_head[own] = ci
+            ci = ci - 1
     SimpleWebSparseCache(
         valid: true,
         unfiltered_rules: unfiltered_rules,
@@ -2221,6 +2229,7 @@ fn _simple_web_sparse_init_cache(
         doc_bottom_y: doc_bottom_y,
         has_any_fixed: has_any_fixed,
         has_any_lang: has_any_lang,
+        has_any_float: has_any_float,
         scrollbar_lowering: scrollbar_lowering,
         widget_mode: widget_mode,
         has_percent_padding: has_percent_padding,
@@ -2296,13 +2305,65 @@ fn _simple_web_sparse_push_damage_rect(mut rects: [i64], cmd: DrawIrCommand):
         rects.push(cmd.width.to_i64())
         rects.push(cmd.height.to_i64())
 
+fn _simple_web_sparse_full_fallback(
+    prev: SimpleWebLayoutDrawIrResult,
+    nodes: [HNode],
+    unfiltered_rules: Rules,
+    width: i32,
+    height: i32,
+    animation_time_ms: i64,
+    scroll_y: i32,
+    overlay: BrowserTextInputOverlay,
+    animation_instances: [BrowserCssAnimationInstance],
+    images: [SimpleOsHostGpuImageResource]
+) -> SimpleWebSparsePatchOutcome:
+    val full = _simple_web_compose_from_mutated_nodes(
+        prev, nodes, unfiltered_rules, width, height, animation_time_ms, scroll_y, overlay, animation_instances, images
+    )
+    SimpleWebSparsePatchOutcome(
+        result: full, cache: simple_web_sparse_cache_empty(),
+        damage_rects: [], style_updated: true, layout_updated: true, used_full_fallback: true
+    )
+
+fn _simple_web_sparse_breaks_stacking(old_st: Style, st: Style) -> bool:
+    (
+        old_st.z_index != st.z_index or
+        old_st.display != st.display or
+        old_st.position_relative != st.position_relative or
+        old_st.position_absolute != st.position_absolute or
+        old_st.position_fixed != st.position_fixed or
+        old_st.position_sticky != st.position_sticky or
+        (old_st.transform_raw != "") != (st.transform_raw != "") or
+        old_st.opacity_pct < 100
+    )
+
+fn _simple_web_sparse_margins_changed(a: Style, b: Style) -> bool:
+    (
+        a.margin_l != b.margin_l or a.margin_r != b.margin_r or
+        a.margin_t != b.margin_t or a.margin_b != b.margin_b or
+        a.margin_l_milli != b.margin_l_milli or a.margin_r_milli != b.margin_r_milli or
+        a.margin_t_milli != b.margin_t_milli or a.margin_b_milli != b.margin_b_milli or
+        a.margin_l_auto != b.margin_l_auto or a.margin_r_auto != b.margin_r_auto or
+        a.margin_t_auto != b.margin_t_auto or a.margin_b_auto != b.margin_b_auto or
+        a.margin_l_pct != b.margin_l_pct or a.margin_r_pct != b.margin_r_pct
+    )
+
+fn _simple_web_sparse_vmargin_changed(a: Style, b: Style) -> bool:
+    (
+        a.margin_t != b.margin_t or a.margin_b != b.margin_b or
+        a.margin_t_milli != b.margin_t_milli or a.margin_b_milli != b.margin_b_milli or
+        a.margin_t_auto != b.margin_t_auto or a.margin_b_auto != b.margin_b_auto
+    )
+
 fn simple_web_layout_apply_sparse_updates(
     prev: SimpleWebLayoutDrawIrResult,
     prior_cache: SimpleWebSparseCache,
     updates: [SimpleWebSparseUpdate],
     overlay: BrowserTextInputOverlay,
     animation_instances: [BrowserCssAnimationInstance],
-    images: [SimpleOsHostGpuImageResource]
+    images: [SimpleOsHostGpuImageResource],
+    animation_time_ms: i64 = -1,
+    scroll_y: i32 = 0
 ) -> SimpleWebSparsePatchOutcome:
     val width = prev.hit_index.width
     val height = prev.hit_index.height
@@ -2313,6 +2374,7 @@ fn simple_web_layout_apply_sparse_updates(
         prior_cache.valid and prior_cache.rule_buckets.is_some() and
         prior_cache.selector_ctx.is_some() and prior_cache.clip_cache.is_some() and
         prior_cache.owner_head.len() as i32 == n and
+        prev.composition.batches.len() == 1 and
         prior_cache.cmd_next.len() == prev.composition.batches[0].commands.len()
     ):
         prior_cache
@@ -2394,13 +2456,16 @@ fn simple_web_layout_apply_sparse_updates(
         prev.composition.batches.len() == 1 and
         prev.command_owner_nodes.len() > 0 and
         prev.composition.batches[0].commands.len() == prev.command_owner_nodes.len() + 1 and
+        cache.owner_head.len() as i32 == n and
         prev.resolved_scroll_y == 0 and
+        scroll_y == 0 and
         prev.element_scroll.resolved_top == 0 and
         prev.animation_registry.entries.len() == 0 and
         layout_device_scale() == 1 and
         not box_device_dx_any() and
         prev.hit_index.boxes.device_top.len() == 0 and
         overlay.target_key == "" and
+        not cache.has_any_float and
         not cache.widget_mode and
         not cache.has_percent_padding and
         not cache.scrollbar_lowering and
@@ -2408,12 +2473,8 @@ fn simple_web_layout_apply_sparse_updates(
         prev.hit_index.boxes.bx.len() as i32 == n
     )
     if not fast_eligible:
-        val full = _simple_web_compose_from_mutated_nodes(
-            prev, nodes, cache.unfiltered_rules, width, height, -1, 0, overlay, animation_instances, images
-        )
-        return SimpleWebSparsePatchOutcome(
-            result: full, cache: simple_web_sparse_cache_empty(),
-            damage_rects: [], style_updated: true, layout_updated: true, used_full_fallback: true
+        return _simple_web_sparse_full_fallback(
+            prev, nodes, cache.unfiltered_rules, width, height, animation_time_ms, scroll_y, overlay, animation_instances, images
         )
     val rule_buckets = cache.rule_buckets.unwrap()
     val selector_ctx = cache.selector_ctx.unwrap()
@@ -2424,26 +2485,20 @@ fn simple_web_layout_apply_sparse_updates(
         child_index, styles, dirty_nodes, text_only_flags, prev.vector_fonts, width, height
     )
     if sp.fallback_full:
-        val full = _simple_web_compose_from_mutated_nodes(
-            prev, nodes, cache.unfiltered_rules, width, height, -1, 0, overlay, animation_instances, images
-        )
-        return SimpleWebSparsePatchOutcome(
-            result: full, cache: simple_web_sparse_cache_empty(),
-            damage_rects: [], style_updated: true, layout_updated: true, used_full_fallback: true
+        return _simple_web_sparse_full_fallback(
+            prev, nodes, cache.unfiltered_rules, width, height, animation_time_ms, scroll_y, overlay, animation_instances, images
         )
     var seen_paint: Dict<i32, bool> = {}
     var paint_dirty: [i32] = []
     for p_idx in sp.paint_dirty:
+        val old_st = prev.hit_index.styles[p_idx]
         val st = styles[p_idx]
         if (st.opacity_pct < 100 or st.outline_w > 0 or st.pad_l_pct != 0 or st.pad_t_pct != 0 or
             st.pad_r_pct != 0 or st.pad_b_pct != 0 or st.overflow_auto_y or st.overflow_hidden or
-            st.overflow_scroll_y or _html_draw_ir_k1_extra_w(nodes, p_idx) != 0):
-            val full = _simple_web_compose_from_mutated_nodes(
-                prev, nodes, cache.unfiltered_rules, width, height, -1, 0, overlay, animation_instances, images
-            )
-            return SimpleWebSparsePatchOutcome(
-                result: full, cache: simple_web_sparse_cache_empty(),
-                damage_rects: [], style_updated: true, layout_updated: true, used_full_fallback: true
+            st.overflow_scroll_y or _html_draw_ir_k1_extra_w(nodes, p_idx) != 0 or
+            _simple_web_sparse_breaks_stacking(old_st, st)):
+            return _simple_web_sparse_full_fallback(
+                prev, nodes, cache.unfiltered_rules, width, height, animation_time_ms, scroll_y, overlay, animation_instances, images
             )
         if not seen_paint.contains_key(p_idx):
             seen_paint[p_idx] = true
@@ -2451,6 +2506,17 @@ fn simple_web_layout_apply_sparse_updates(
     var next_boxes = prev.hit_index.boxes
     var layout_updated = false
     if sp.layout_dirty.len() > 0:
+        var any_vmargin_changed = false
+        for l_idx in sp.layout_dirty:
+            val old_lst = prev.hit_index.styles[l_idx]
+            val lst = styles[l_idx]
+            if (lst.opacity_pct < 100 or lst.outline_w > 0 or lst.overflow_hidden or
+                lst.overflow_auto_y or lst.overflow_scroll_y or _simple_web_sparse_breaks_stacking(old_lst, lst)):
+                return _simple_web_sparse_full_fallback(
+                    prev, nodes, cache.unfiltered_rules, width, height, animation_time_ms, scroll_y, overlay, animation_instances, images
+                )
+            if _simple_web_sparse_vmargin_changed(old_lst, lst):
+                any_vmargin_changed = true
         var seen_blk: Dict<i32, bool> = {}
         var blocks: [i32] = []
         var li = 0
@@ -2465,24 +2531,24 @@ fn simple_web_layout_apply_sparse_updates(
                     break
                 cur = nodes[cur].parent as i32
             if cur <= 0:
-                val full = _simple_web_compose_from_mutated_nodes(
-                    prev, nodes, cache.unfiltered_rules, width, height, -1, 0, overlay, animation_instances, images
+                return _simple_web_sparse_full_fallback(
+                    prev, nodes, cache.unfiltered_rules, width, height, animation_time_ms, scroll_y, overlay, animation_instances, images
                 )
-                return SimpleWebSparsePatchOutcome(
-                    result: full, cache: simple_web_sparse_cache_empty(),
-                    damage_rects: [], style_updated: true, layout_updated: true, used_full_fallback: true
+            val old_bst = prev.hit_index.styles[cur]
+            val bst = styles[cur]
+            if (old_bst.position_relative or bst.position_relative or
+                _simple_web_sparse_margins_changed(old_bst, bst) or
+                (any_vmargin_changed and (bst.pad_t + bst.border_t == 0 or bst.pad_b + bst.border_b == 0))):
+                return _simple_web_sparse_full_fallback(
+                    prev, nodes, cache.unfiltered_rules, width, height, animation_time_ms, scroll_y, overlay, animation_instances, images
                 )
             if not seen_blk.contains_key(cur):
                 seen_blk[cur] = true
                 blocks.push(cur)
         val lay_res = layout_sparse_blocks(nodes, styles, child_index, next_boxes, blocks, width, height)
         if lay_res.fault != "":
-            val full = _simple_web_compose_from_mutated_nodes(
-                prev, nodes, cache.unfiltered_rules, width, height, -1, 0, overlay, animation_instances, images
-            )
-            return SimpleWebSparsePatchOutcome(
-                result: full, cache: simple_web_sparse_cache_empty(),
-                damage_rects: [], style_updated: true, layout_updated: true, used_full_fallback: true
+            return _simple_web_sparse_full_fallback(
+                prev, nodes, cache.unfiltered_rules, width, height, animation_time_ms, scroll_y, overlay, animation_instances, images
             )
         next_boxes = lay_res.layout
         layout_updated = true
@@ -2491,24 +2557,16 @@ fn simple_web_layout_apply_sparse_updates(
             var bi = 0
             while bi < bfs.len():
                 if bi >= 128:
-                    val full = _simple_web_compose_from_mutated_nodes(
-                        prev, nodes, cache.unfiltered_rules, width, height, -1, 0, overlay, animation_instances, images
-                    )
-                    return SimpleWebSparsePatchOutcome(
-                        result: full, cache: simple_web_sparse_cache_empty(),
-                        damage_rects: [], style_updated: true, layout_updated: true, used_full_fallback: true
+                    return _simple_web_sparse_full_fallback(
+                        prev, nodes, cache.unfiltered_rules, width, height, animation_time_ms, scroll_y, overlay, animation_instances, images
                     )
                 val sub_i = bfs[bi]
                 bi = bi + 1
                 val sst = styles[sub_i]
                 if (sst.opacity_pct < 100 or sst.outline_w > 0 or sst.overflow_hidden or
                     sst.overflow_auto_y or sst.overflow_scroll_y or _html_draw_ir_k1_extra_w(nodes, sub_i) != 0):
-                    val full = _simple_web_compose_from_mutated_nodes(
-                        prev, nodes, cache.unfiltered_rules, width, height, -1, 0, overlay, animation_instances, images
-                    )
-                    return SimpleWebSparsePatchOutcome(
-                        result: full, cache: simple_web_sparse_cache_empty(),
-                        damage_rects: [], style_updated: true, layout_updated: true, used_full_fallback: true
+                    return _simple_web_sparse_full_fallback(
+                        prev, nodes, cache.unfiltered_rules, width, height, animation_time_ms, scroll_y, overlay, animation_instances, images
                     )
                 val geom_changed = (
                     next_boxes.bx[sub_i] != prev_boxes.bx[sub_i] or
@@ -2548,12 +2606,8 @@ fn simple_web_layout_apply_sparse_updates(
             old_slots.push(sl)
             sl = cache.cmd_next[sl]
         if new_cmds.len() != old_slots.len():
-            val full = _simple_web_compose_from_mutated_nodes(
-                prev, nodes, cache.unfiltered_rules, width, height, -1, 0, overlay, animation_instances, images
-            )
-            return SimpleWebSparsePatchOutcome(
-                result: full, cache: simple_web_sparse_cache_empty(),
-                damage_rects: [], style_updated: true, layout_updated: true, used_full_fallback: true
+            return _simple_web_sparse_full_fallback(
+                prev, nodes, cache.unfiltered_rules, width, height, animation_time_ms, scroll_y, overlay, animation_instances, images
             )
         var ki = 0
         while ki < old_slots.len():
@@ -2566,12 +2620,8 @@ fn simple_web_layout_apply_sparse_updates(
             rebuilt_cmds.push(new_cmd)
             ki = ki + 1
     if prev_batch.schema == DRAW_IR_SCHEMA_VERSION_V4 or draw_ir_commands_schema(rebuilt_cmds) != DRAW_IR_SCHEMA_VERSION:
-        val full = _simple_web_compose_from_mutated_nodes(
-            prev, nodes, cache.unfiltered_rules, width, height, -1, 0, overlay, animation_instances, images
-        )
-        return SimpleWebSparsePatchOutcome(
-            result: full, cache: simple_web_sparse_cache_empty(),
-            damage_rects: [], style_updated: true, layout_updated: true, used_full_fallback: true
+        return _simple_web_sparse_full_fallback(
+            prev, nodes, cache.unfiltered_rules, width, height, animation_time_ms, scroll_y, overlay, animation_instances, images
         )
     val next_batch = DrawIrBatch(
         schema: DRAW_IR_SCHEMA_VERSION,
