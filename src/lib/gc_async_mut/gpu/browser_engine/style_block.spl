@@ -284,23 +284,53 @@ pub fn build_selector_rule_index(rules: [CssRule]) -> SelectorRuleIndex:
     g_sb_index_cache = [SbIndexCacheEntry(key: key, rule_count: rules.len(), index: idx)]
     idx
 
+# What the index needs from one selector text, computed once. The last
+# sheet's facts are kept by selector text (one cell, an immutable dict
+# replaced as a whole), so an edited sheet re-parses only the selectors that
+# changed. The dict holds only the last sheet's selectors, so it stays small.
+class SbSelectorFacts:
+    compiled: SbCompiledSelector
+    specificity: i64
+    kind: text
+    key: text
+
+var g_sb_selector_facts: [Dict<text, SbSelectorFacts>] = []
+
+fn sb_selector_facts(selector: text) -> SbSelectorFacts:
+    val cs = sb_compile_selector(selector)
+    val kind_key = sb_compiled_bucket(cs)
+    SbSelectorFacts(compiled: cs, specificity: sb_compiled_specificity(cs), kind: kind_key[0], key: kind_key[1])
+
 fn sb_build_selector_rule_index(rules: [CssRule]) -> SelectorRuleIndex:
+    val prev_cell = g_sb_selector_facts
+    var next: Dict<text, SbSelectorFacts> = {}
+    var facts: [SbSelectorFacts] = []
+    var compiled: [SbCompiledSelector] = []
+    var specificities: [i64] = []
+    for rule in rules:
+        var f = SbSelectorFacts(compiled: SbCompiledSelector(parts: [], tokens: []), specificity: 0, kind: "universal", key: "")
+        if next.contains_key(rule.selector):
+            f = next[rule.selector]
+        elif prev_cell.len() == 1 and prev_cell[0].contains_key(rule.selector):
+            f = prev_cell[0][rule.selector]
+        else:
+            f = sb_selector_facts(rule.selector)
+        next[rule.selector] = f
+        facts.push(f)
+        compiled.push(f.compiled)
+        specificities.push(f.specificity)
+    g_sb_selector_facts = [next]
     var idx = SelectorRuleIndex(
         tag_buckets: {},
         id_buckets: {},
         class_buckets: {},
         universal: [],
-        specificities: [],
-        compiled: [])
-    # Each selector is parsed once; specificity and bucket come from it.
+        specificities: specificities,
+        compiled: compiled)
     var i = 0
     while i < rules.len():
-        val cs = sb_compile_selector(rules[i].selector)
-        idx.compiled.push(cs)
-        idx.specificities.push(sb_compiled_specificity(cs))
-        val kind_key = sb_compiled_bucket(cs)
-        val kind = kind_key[0]
-        val key = kind_key[1]
+        val kind = facts[i].kind
+        val key = facts[i].key
         if kind == "id":
             if idx.id_buckets.contains_key(key):
                 var arr = idx.id_buckets[key]
