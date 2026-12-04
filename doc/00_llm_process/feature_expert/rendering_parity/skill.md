@@ -326,3 +326,12 @@ and only asserts `diff >= 0` — it violates both rules. Its Chrome capture
 `build/pixel_compare/electron_simple_text.json` is also absent on Windows, so it
 cannot run here. Fix: capture at device scale >= 3.125 (or switch the fixture
 to a bitmap font) and assert a real threshold.
+- Skia oracle for raster AA questions (2026-12-04): a clang++ scratch program
+  against `~/skia-n2/skia/out/simple-upstream-ganesh-vulkan/libskia.a` is
+  Chrome-exact only with Chromium's config: rebuild `SkGeometry.cpp` with
+  `-DSK_SUPPORT_LEGACY_CONIC_CHOP` and take Chrome 159's (8a40104d31d)
+  `aaa_walk_convex_edges`; link with `-fno-rtti`. With that, the 19 px disc
+  equals Chrome in every cell and `engine2d_oval_fill_aaa_grid` /
+  `engine2d_rrect_fill_aaa_corner_cells` are bit-exact against it; the last
+  4x disc pixels (overview 4, html 2, css-layout 6, css-paint 7) went to 0.
+  Detail: web_render_css_parity skill.md, 2026-12-04 AAA walk section.
