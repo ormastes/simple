@@ -188,16 +188,12 @@ Tracked in `doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`:
 
 ---
 
-## 6. Consolidated Open Items (as of 2026-12-03)
+## 6. Consolidated Open Items (as of 2026-12-04)
 
 1. **JIT error-path follow-ups (`doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md`):**
-   - **Item 5 (full-bootstrap half):** `!` lowering and exit-1 verification through a full bootstrap (C runtime already clang-23.1.0 + selfcheck verified; host 35-48 GB disk was under the 70 GB bar).
-   - **Item 9:** Closure created before `for x in xs` that mutates `xs` without the loop body naming `xs` (JIT walks live array -> `array index out of bounds`, exit 1).
-   - **Item 10:** `for x in self.items` whose body mutates `self.items` via `self.method()` (JIT walks live array -> `array index out of bounds`, exit 1).
-   - **Item 12 (interpreter):** `[u8]` (`Value::ByteArray` / `Value::FrozenByteArray`) does not match `case [x, y]` in interpreter (`val [p, q] = bs` also fails on both engines).
-   - **Item 13 (native):** Untyped call between two lambdas double-boxes `i64` arguments (prints `64` on native vs `8` on interpreter; strict JIT refuses).
-   - **Item 14:** Unreproduced review report of `f64` accumulator in a lambda returning `0.0` instead of `15.0` (awaiting recorded repro).
-   - **Item 15:** `if val (a, b) = o` on `-> (i64, i64)?` (JIT prints `7`, interpreter prints `miss`; Optional representation difference).
+   - **Item 5 (full-bootstrap half):** `!` lowering and exit-1 verification through a full bootstrap (C runtime already clang-23.1.0 + selfcheck verified; host 35-48 GB disk was under the 70 GB bar). Still open 2026-12-04: `bootstrap-from-scratch.sh --stop-after-stage3` refuses with `reason-receipt-required`, so it needs a fresh Stage 2 run with `--produce-stage3-receipt=<reason>` and then `--resume-stage3-from-admitted`, and Stage 3's memory admission refuses while any other `native-build` runs on the host.
+   - **Closed 2026-12-04 (items 9-15, each marked FIXED in the follow-ups doc):** 9 closure mutating the iterated array and 10 `self.items` mutated through a method (`#14102`); 11 length-2 array matching `case (a, b)`; 12 `[u8]` array patterns (`#14102`); 13 native untyped lambda-to-lambda result boxed twice; 14 `f64` lambda accumulator, which turned out to be native-only: C `rt_any_add` had no float lane, fixed with its pure-Simple `core_string.spl` twin (`#14176`); 15 `if val (a, b) = o` on an optional pair (`#14102`).
+   - **Also landed 2026-12-04:** seed prefetch child reaped instead of left as a zombie (`#14167`); test-runner daemon waits 300 ms for a successor's reroute response before reporting `daemon-died` (`#14171`); pure-Simple module evaluator uses the seed's assert wording, and `evaluator.spl` parses again (a local named `mixin` collided with the keyword, so lint had never analysed the file) (`#14172`). `#14060` re-reviewed after merge: no blocking issue, its three MIR specs pass 33/33 on the release tip.
    - **Related non-blocking / out-of-scope gaps noted in follow-ups:** generic `rt_array_get` taken branch and safepoint inline-literal branches (Item 1); `is_jit_module` type-name checks in `common_backend.rs` / `xlate_view` (Item 7); irrefutable `val (a, b) = xs` / `for (c, d) in [[3, 4]]` over arrays (Item 11).
 2. **Native & pure-Simple `50.mir` struct-release gaps (`doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`):**
    - Pure-Simple `50.mir` twin has not yet ported `#14093` (two-level/recursive inner frees and named literal-bound struct locals), and its existing free passes (`#13560`, `#13573`, `#13924`, `#13933`, `#13974`, `#14060`) remain AOT-LLVM only and MIR-spec verified only (no Stage 2 build or native RSS/UAF run).
