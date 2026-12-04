@@ -17,6 +17,7 @@ pub(crate) mod arg_eval;
 pub(crate) mod lambda;
 
 // Core function execution logic
+pub(crate) mod fast_fn;
 pub(crate) mod function_exec;
 
 // Class instantiation and initialization

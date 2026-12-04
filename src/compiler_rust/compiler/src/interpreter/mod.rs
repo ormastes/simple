@@ -52,6 +52,7 @@ pub use interpreter_state::{
     // Stack overflow detection
     is_stack_overflow_detection_enabled,
     push_call_depth,
+    recursion_depth_budget,
     set_max_recursion_depth,
     set_stack_overflow_detection_enabled,
     reset_recursion_depth,

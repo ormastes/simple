@@ -575,6 +575,14 @@ pub(super) fn exec_while(
             return Ok(ctrl);
         }
 
+        if let Some(ctrl) = try_exec_array_push_int_while_loop(while_stmt, env, functions)? {
+            return Ok(ctrl);
+        }
+
+        if let Some(ctrl) = try_exec_string_concat_while_loop(while_stmt, env)? {
+            return Ok(ctrl);
+        }
+
         // Runs LAST of the shape matchers, so every shape the specialised matchers
         // above already recognise keeps its existing, cheaper path untouched. This
         // one generalises the assigned value to an integer expression tree, which
@@ -2115,6 +2123,368 @@ fn try_exec_direct_int_while_loop(while_stmt: &WhileStmt, env: &mut Env) -> Resu
     Ok(Some(Control::Next))
 }
 
+fn while_loop_eligible(while_stmt: &WhileStmt) -> bool {
+    !while_stmt.is_suspend
+        && while_stmt.let_pattern.is_none()
+        && while_stmt.label.is_none()
+        && while_stmt.invariants.is_empty()
+        && !is_coverage_enabled()
+        && !crate::interpreter::is_execution_limit_enabled()
+}
+
+fn var_is_mutable_in_env(name: &str) -> bool {
+    !CONST_NAMES.with(|cell| cell.borrow().contains(name))
+        && !IMMUTABLE_VARS.with(|cell| cell.borrow().contains(name))
+}
+
+fn lower_and_check_inline_steps(
+    raw_steps: Vec<InlineIntStep>,
+    env: &Env,
+    target_var: &str,
+    index: &str,
+    forbidden_var: &str,
+) -> Option<Vec<InlineIntStep>> {
+    let mut lowered = Vec::with_capacity(raw_steps.len());
+    for step in raw_steps {
+        match step {
+            InlineIntStep::Push(operand) => {
+                if inline_operand_is_env_var(&operand, forbidden_var)
+                    || inline_operand_len_receiver_conflicts(&operand, target_var, index)
+                    || inline_operand_len_receiver_conflicts(&operand, forbidden_var, index)
+                    || inline_operand_dict_receiver_conflicts(&operand, target_var, index)
+                    || inline_operand_dict_receiver_conflicts(&operand, forbidden_var, index)
+                {
+                    return None;
+                }
+                let ok = lower_stable_inline_operand(operand, env, target_var, index).ok()?;
+                lowered.push(InlineIntStep::Push(ok));
+            }
+            InlineIntStep::Apply(op) => lowered.push(InlineIntStep::Apply(op)),
+        }
+    }
+    Some(lowered)
+}
+
+#[inline(always)]
+fn eval_inline_int_steps(
+    steps: &[InlineIntStep],
+    stack: &mut [i64; INLINE_INT_STACK_MAX],
+    target: i64,
+    index: i64,
+) -> Result<i64, CompileError> {
+    let mut sp = 0usize;
+    for step in steps {
+        match step {
+            InlineIntStep::Push(operand) => {
+                stack[sp] = eval_inline_operand(operand, target, index);
+                sp += 1;
+            }
+            InlineIntStep::Apply(op) => {
+                let rhs = stack[sp - 1];
+                let lhs = stack[sp - 2];
+                sp -= 1;
+                stack[sp - 1] = match op {
+                    InlineIntArith::Add => lhs.wrapping_add(rhs),
+                    InlineIntArith::Sub => lhs.wrapping_sub(rhs),
+                    InlineIntArith::Mul => lhs.wrapping_mul(rhs),
+                    InlineIntArith::Mod => {
+                        if rhs == 0 {
+                            return Err(crate::interpreter::expr::division_by_zero_error(
+                                "modulo by zero",
+                                "cannot perform modulo by zero",
+                            ));
+                        }
+                        lhs.wrapping_rem(rhs)
+                    }
+                };
+            }
+        }
+    }
+    Ok(stack[0])
+}
+
+fn compile_expr_steps(
+    expr: &Expr,
+    index: &str,
+    env: &Env,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+) -> Option<Vec<InlineIntStep>> {
+    let mut raw = Vec::new();
+    emit_inline_int_expr(expr, None, index, env, functions, 0, &mut raw)?;
+    inline_int_steps_max_depth(&raw)?;
+    Some(raw)
+}
+
+fn try_exec_array_push_int_while_loop(
+    while_stmt: &WhileStmt,
+    env: &mut Env,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+) -> Result<Option<Control>, CompileError> {
+    if !while_loop_eligible(while_stmt) {
+        return Ok(None);
+    }
+
+    let Some((index, end)) = parse_simple_index_less_than(&while_stmt.condition) else {
+        return Ok(None);
+    };
+    let (state_assign, push_node, increment_node) = match while_stmt.body.statements.as_slice() {
+        [push_node, inc_node] => (None, push_node, inc_node),
+        [Node::Assignment(state_assign), push_node, inc_node] => (Some(state_assign), push_node, inc_node),
+        _ => return Ok(None),
+    };
+
+    let state_target_and_expr = if let Some(assign) = state_assign {
+        if assign.op != AssignOp::Assign {
+            return Ok(None);
+        }
+        let Expr::Identifier(state_var) = &assign.target else {
+            return Ok(None);
+        };
+        Some((state_var.as_str(), &assign.value))
+    } else {
+        None
+    };
+
+    let Node::Expression(Expr::MethodCall {
+        receiver,
+        method,
+        args,
+        generic_args,
+    }) = push_node
+    else {
+        return Ok(None);
+    };
+    if !generic_args.is_empty()
+        || method != "push"
+        || args.len() != 1
+        || args[0].name.is_some()
+        || args[0].label.is_some()
+    {
+        return Ok(None);
+    }
+    let Expr::Identifier(arr_name) = receiver.as_ref() else {
+        return Ok(None);
+    };
+    let Node::Assignment(inc_assign) = increment_node else {
+        return Ok(None);
+    };
+    if inc_assign.op != AssignOp::Assign
+        || !matches!(&inc_assign.target, Expr::Identifier(name) if name == &index)
+        || !is_increment_by_one(&inc_assign.value, &index)
+    {
+        return Ok(None);
+    }
+
+    let state_name = state_target_and_expr.map(|(s, _)| s).unwrap_or("\0");
+    if arr_name == &index
+        || arr_name == state_name
+        || state_name == index
+        || inline_operand_is_env_var(&end, arr_name)
+        || inline_operand_is_env_var(&end, state_name)
+        || inline_operand_len_receiver_conflicts(&end, arr_name, &index)
+        || inline_operand_len_receiver_conflicts(&end, state_name, &index)
+        || inline_operand_dict_receiver_conflicts(&end, arr_name, &index)
+        || inline_operand_dict_receiver_conflicts(&end, state_name, &index)
+        || !var_is_mutable_in_env(arr_name)
+        || !var_is_mutable_in_env(&index)
+        || (state_target_and_expr.is_some() && !var_is_mutable_in_env(state_name))
+    {
+        return Ok(None);
+    }
+
+    let Some(raw_push) = compile_expr_steps(&args[0].value, &index, env, functions) else {
+        return Ok(None);
+    };
+    let Some(push_steps) = lower_and_check_inline_steps(raw_push, env, state_name, &index, arr_name) else {
+        return Ok(None);
+    };
+    let state_steps = if let Some((_, state_expr)) = state_target_and_expr {
+        let Some(raw_state) = compile_expr_steps(state_expr, &index, env, functions) else {
+            return Ok(None);
+        };
+        let Some(steps) = lower_and_check_inline_steps(raw_state, env, state_name, &index, arr_name) else {
+            return Ok(None);
+        };
+        Some(steps)
+    } else {
+        None
+    };
+
+    let mut index_val = match fast_path_get(env, &index) {
+        Some(Value::Int(value)) => *value,
+        _ => return Ok(None),
+    };
+    let mut state_val = if state_steps.is_some() {
+        match fast_path_get(env, state_name) {
+            Some(Value::Int(value)) => *value,
+            _ => return Ok(None),
+        }
+    } else {
+        0
+    };
+    let mut arr_arc = match fast_path_get(env, arr_name) {
+        Some(Value::Array(arr)) => Arc::clone(arr),
+        _ => return Ok(None),
+    };
+    let Ok(end_val) = eval_stable_inline_operand(&end, env, state_val, index_val) else {
+        return Ok(None);
+    };
+
+    if index_val < end_val {
+        let count = (end_val as i128 - index_val as i128) as usize;
+        let vec: &mut Vec<Value> = &mut *Arc::make_mut(&mut arr_arc);
+        vec.reserve(count.min(1_000_000));
+        let mut stack = [0i64; INLINE_INT_STACK_MAX];
+        let mut iterations = 0u64;
+        while index_val < end_val {
+            if iterations & 0x3ff == 0 && crate::interpreter::is_timeout_exceeded() {
+                if state_steps.is_some() {
+                    fast_path_store(env, state_name.to_string(), Value::Int(state_val));
+                }
+                fast_path_store(env, arr_name.clone(), Value::Array(arr_arc));
+                fast_path_store(env, index, Value::Int(index_val));
+                return Err(CompileError::TimeoutExceeded {
+                    timeout_secs: crate::interpreter::timeout_limit_secs(),
+                });
+            }
+            let next_state = match &state_steps {
+                Some(steps) => match eval_inline_int_steps(steps, &mut stack, state_val, index_val) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        fast_path_store(env, state_name.to_string(), Value::Int(state_val));
+                        fast_path_store(env, arr_name.clone(), Value::Array(arr_arc));
+                        fast_path_store(env, index, Value::Int(index_val));
+                        return Err(e);
+                    }
+                },
+                None => state_val,
+            };
+            let pushed = match eval_inline_int_steps(&push_steps, &mut stack, next_state, index_val) {
+                Ok(v) => v,
+                Err(e) => {
+                    if state_steps.is_some() {
+                        fast_path_store(env, state_name.to_string(), Value::Int(state_val));
+                    }
+                    fast_path_store(env, arr_name.clone(), Value::Array(arr_arc));
+                    fast_path_store(env, index, Value::Int(index_val));
+                    return Err(e);
+                }
+            };
+            state_val = next_state;
+            vec.push(Value::Int(pushed));
+            index_val = index_val.wrapping_add(1);
+            iterations = iterations.wrapping_add(1);
+        }
+        if state_steps.is_some() {
+            fast_path_store(env, state_name.to_string(), Value::Int(state_val));
+        }
+        fast_path_store(env, arr_name.clone(), Value::Array(arr_arc));
+        fast_path_store(env, index, Value::Int(index_val));
+    }
+    Ok(Some(Control::Next))
+}
+
+fn try_exec_string_concat_while_loop(while_stmt: &WhileStmt, env: &mut Env) -> Result<Option<Control>, CompileError> {
+    if while_stmt.is_suspend
+        || while_stmt.let_pattern.is_some()
+        || while_stmt.label.is_some()
+        || !while_stmt.invariants.is_empty()
+        || is_coverage_enabled()
+        || crate::interpreter::is_execution_limit_enabled()
+    {
+        return Ok(None);
+    }
+
+    let Some((index, end)) = parse_simple_index_less_than(&while_stmt.condition) else {
+        return Ok(None);
+    };
+    let [assign_node, increment_node] = while_stmt.body.statements.as_slice() else {
+        return Ok(None);
+    };
+    let Node::Assignment(assign) = assign_node else {
+        return Ok(None);
+    };
+    if assign.op != AssignOp::Assign {
+        return Ok(None);
+    }
+    let Expr::Identifier(target) = &assign.target else {
+        return Ok(None);
+    };
+    let Expr::Binary {
+        op: BinOp::Add,
+        left,
+        right,
+    } = &assign.value
+    else {
+        return Ok(None);
+    };
+    let Expr::Identifier(lhs_name) = left.as_ref() else {
+        return Ok(None);
+    };
+    if lhs_name != target {
+        return Ok(None);
+    }
+    let Expr::String(piece) = right.as_ref() else {
+        return Ok(None);
+    };
+    let Node::Assignment(inc_assign) = increment_node else {
+        return Ok(None);
+    };
+    if inc_assign.op != AssignOp::Assign
+        || !matches!(&inc_assign.target, Expr::Identifier(name) if name == &index)
+        || !is_increment_by_one(&inc_assign.value, &index)
+    {
+        return Ok(None);
+    }
+
+    if target == &index
+        || inline_operand_is_env_var(&end, target)
+        || inline_operand_len_receiver_conflicts(&end, target, &index)
+        || inline_operand_dict_receiver_conflicts(&end, target, &index)
+        || CONST_NAMES.with(|cell| cell.borrow().contains(target) || cell.borrow().contains(&index))
+        || IMMUTABLE_VARS.with(|cell| cell.borrow().contains(target) || cell.borrow().contains(&index))
+    {
+        return Ok(None);
+    }
+
+    let index_val = match fast_path_get(env, &index) {
+        Some(Value::Int(value)) => *value,
+        _ => return Ok(None),
+    };
+    let start_str = match fast_path_get(env, target) {
+        Some(Value::Str(s)) => Arc::clone(s),
+        _ => return Ok(None),
+    };
+    let Ok(end_val) = eval_stable_inline_operand(&end, env, 0, index_val) else {
+        return Ok(None);
+    };
+
+    if index_val < end_val {
+        let count_i128 = end_val as i128 - index_val as i128;
+        if count_i128 > 4_000_000 {
+            return Ok(None);
+        }
+        let count = count_i128 as usize;
+        let extra_bytes = match count.checked_mul(piece.len()) {
+            Some(b) if b <= 64 * 1024 * 1024 => b,
+            _ => return Ok(None),
+        };
+        let mut buf = String::with_capacity(start_str.len() + extra_bytes);
+        buf.push_str(start_str.as_str());
+        for iter in 0..count {
+            if iter & 0xfff == 0 && crate::interpreter::is_timeout_exceeded() {
+                return Err(CompileError::TimeoutExceeded {
+                    timeout_secs: crate::interpreter::timeout_limit_secs(),
+                });
+            }
+            buf.push_str(piece);
+        }
+        fast_path_store(env, target.clone(), Value::text(buf));
+        fast_path_store(env, index, Value::Int(end_val));
+    }
+    Ok(Some(Control::Next))
+}
+
 fn parse_direct_int_while_loop(while_stmt: &WhileStmt) -> Option<DirectIntWhileLoop> {
     let (index, end) = parse_simple_index_less_than(&while_stmt.condition)?;
     let [assignment_node, increment_node] = while_stmt.body.statements.as_slice() else {
@@ -2523,6 +2893,7 @@ enum InlineIntArith {
     Add,
     Sub,
     Mul,
+    Mod,
 }
 
 #[derive(Clone)]
@@ -2543,6 +2914,7 @@ fn inline_int_arith(op: &BinOp) -> Option<InlineIntArith> {
         BinOp::Add => Some(InlineIntArith::Add),
         BinOp::Sub => Some(InlineIntArith::Sub),
         BinOp::Mul => Some(InlineIntArith::Mul),
+        BinOp::Mod => Some(InlineIntArith::Mod),
         _ => None,
     }
 }
@@ -2879,26 +3251,14 @@ fn try_exec_inline_int_expr_while_loop(
                 timeout_secs: crate::interpreter::timeout_limit_secs(),
             });
         }
-        let mut sp = 0usize;
-        for step in steps.iter() {
-            match step {
-                InlineIntStep::Push(operand) => {
-                    stack[sp] = eval_inline_operand(operand, target, index);
-                    sp += 1;
-                }
-                InlineIntStep::Apply(op) => {
-                    let rhs = stack[sp - 1];
-                    let lhs = stack[sp - 2];
-                    sp -= 1;
-                    stack[sp - 1] = match op {
-                        InlineIntArith::Add => lhs.wrapping_add(rhs),
-                        InlineIntArith::Sub => lhs.wrapping_sub(rhs),
-                        InlineIntArith::Mul => lhs.wrapping_mul(rhs),
-                    };
-                }
+        target = match eval_inline_int_steps(&steps, &mut stack, target, index) {
+            Ok(v) => v,
+            Err(e) => {
+                fast_path_store(env, loop_shape.target, Value::Int(target));
+                fast_path_store(env, loop_shape.index, Value::Int(index));
+                return Err(e);
             }
-        }
-        target = stack[0];
+        };
         index = index.wrapping_add(1);
         iterations = iterations.wrapping_add(1);
     }

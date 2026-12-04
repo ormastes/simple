@@ -1204,6 +1204,85 @@ fn compile_inline_array_header_ptr<M: Module>(
     Ok(true)
 }
 
+/// Inline fast path for `rt_array_push(array, value)` when called directly via MIR `Call`.
+fn compile_inline_array_push<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    dest: &Option<VReg>,
+    args: &[VReg],
+) -> InstrResult<bool> {
+    if args.len() != 2 {
+        return Ok(false);
+    }
+    let array = coerce_vreg_to_i64(ctx, builder, args[0]);
+    let value = coerce_vreg_to_i64(ctx, builder, args[1]);
+    let Some(res) = super::helpers::emit_inline_array_push(ctx, builder, array, value, dest.is_some()) else {
+        return Ok(false);
+    };
+    if let Some(d) = dest {
+        ctx.vreg_values.insert(*d, res);
+    }
+    Ok(true)
+}
+
+/// Inline fast path for `rt_any_add`/`rt_any_sub`/`rt_any_mul` when both operands are `TAG_INT`.
+fn compile_inline_any_int_binop<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    dest: &Option<VReg>,
+    args: &[VReg],
+    sffi_name: &str,
+) -> InstrResult<bool> {
+    if args.len() != 2 {
+        return Ok(false);
+    }
+    let Some(dest) = dest else {
+        return Ok(false);
+    };
+    let Some(&runtime_id) = ctx.runtime_funcs.get(sffi_name) else {
+        return Ok(false);
+    };
+    let lhs = coerce_vreg_to_i64(ctx, builder, args[0]);
+    let rhs = coerce_vreg_to_i64(ctx, builder, args[1]);
+
+    let both = builder.ins().bor(lhs, rhs);
+    let tag = builder.ins().band_imm(both, 7);
+    let both_int = builder.ins().icmp_imm(IntCC::Equal, tag, 0);
+
+    let fast_block = builder.create_block();
+    let slow_block = builder.create_block();
+    let done_block = builder.create_block();
+    builder.append_block_param(done_block, types::I64);
+    builder.set_cold_block(slow_block);
+    builder.ins().brif(both_int, fast_block, &[], slow_block, &[]);
+
+    builder.switch_to_block(fast_block);
+    builder.seal_block(fast_block);
+    let l = builder.ins().sshr_imm(lhs, 3);
+    let r = builder.ins().sshr_imm(rhs, 3);
+    let raw = match sffi_name {
+        "rt_any_add" => builder.ins().iadd(l, r),
+        "rt_any_sub" => builder.ins().isub(l, r),
+        "rt_any_mul" => builder.ins().imul(l, r),
+        _ => unreachable!(),
+    };
+    let boxed = super::helpers::box_i64_inline_ctx(ctx, builder, raw);
+    builder.ins().jump(done_block, &[boxed]);
+
+    builder.switch_to_block(slow_block);
+    builder.seal_block(slow_block);
+    let runtime_ref = ctx.module.declare_func_in_func(runtime_id, builder.func);
+    let adapted = adapt_args_to_signature(builder, runtime_ref, vec![lhs, rhs]);
+    let call = adapted_call(builder, runtime_ref, &adapted);
+    let slow_res = builder.inst_results(call)[0];
+    builder.ins().jump(done_block, &[slow_res]);
+
+    builder.switch_to_block(done_block);
+    builder.seal_block(done_block);
+    ctx.vreg_values.insert(*dest, builder.block_params(done_block)[0]);
+    Ok(true)
+}
+
 fn compile_inline_array_get<M: Module>(
     ctx: &mut InstrContext<'_, M>,
     builder: &mut FunctionBuilder,
@@ -2447,6 +2526,36 @@ fn compile_inline_typed_words_i64_at<M: Module>(
     let result = builder.block_params(done_block)[0];
     builder.seal_block(done_block);
     ctx.vreg_values.insert(*dest, result);
+    Ok(true)
+}
+
+/// Inline fast path for `rt_typed_words_i64_push(array, value)` on unpacked arrays when
+/// `value` fits in inline 61-bit tagged integer range and `len < capacity`.
+fn compile_inline_typed_words_i64_push<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    dest: &Option<VReg>,
+    args: &[VReg],
+) -> InstrResult<bool> {
+    if args.len() != 2 {
+        return Ok(false);
+    }
+    let array = coerce_vreg_to_i64(ctx, builder, args[0]);
+    let value = coerce_vreg_to_i64(ctx, builder, args[1]);
+    let Some(res) = super::helpers::emit_inline_array_push_impl(
+        ctx,
+        builder,
+        "rt_typed_words_i64_push",
+        array,
+        value,
+        true,
+        dest.is_some(),
+    ) else {
+        return Ok(false);
+    };
+    if let Some(d) = dest {
+        ctx.vreg_values.insert(*d, res);
+    }
     Ok(true)
 }
 
@@ -4594,6 +4703,14 @@ pub fn compile_call<M: Module>(
     if sffi_name == "rt_array_header_ptr" && compile_inline_array_header_ptr(ctx, builder, dest, args)? {
         return Ok(());
     }
+    if sffi_name == "rt_array_push" && compile_inline_array_push(ctx, builder, dest, args)? {
+        return Ok(());
+    }
+    if matches!(sffi_name, "rt_any_add" | "rt_any_sub" | "rt_any_mul")
+        && compile_inline_any_int_binop(ctx, builder, dest, args, sffi_name)?
+    {
+        return Ok(());
+    }
     if sffi_name == "rt_array_get" && compile_inline_array_get(ctx, builder, dest, args)? {
         return Ok(());
     }
@@ -4681,6 +4798,9 @@ pub fn compile_call<M: Module>(
         return Ok(());
     }
     if sffi_name == "rt_typed_words_i64_at" && compile_inline_typed_words_i64_at(ctx, builder, dest, args)? {
+        return Ok(());
+    }
+    if sffi_name == "rt_typed_words_i64_push" && compile_inline_typed_words_i64_push(ctx, builder, dest, args)? {
         return Ok(());
     }
     if sffi_name == "rt_typed_words_u64_at" && compile_inline_typed_words_at(ctx, builder, dest, args, 8)? {

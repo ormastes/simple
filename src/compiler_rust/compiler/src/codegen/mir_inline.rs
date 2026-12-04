@@ -2,7 +2,16 @@ use std::collections::HashMap;
 
 use crate::mir::{BlockId, CallTarget, LocalKind, MirBlock, MirFunction, MirInst, MirModule, Terminator, VReg};
 
-pub fn inline_small_pure_functions(mir: &MirModule, functions: Vec<MirFunction>) -> Vec<MirFunction> {
+pub fn inline_small_pure_functions(_mir: &MirModule, functions: Vec<MirFunction>) -> Vec<MirFunction> {
+    let mut functions = inline_in_pool(functions);
+    devirtualize_closure_calls(&mut functions);
+    let mut functions = inline_in_pool(functions);
+    inline_outlined_lambda_calls(&mut functions);
+    eliminate_dead_closures(&mut functions);
+    functions
+}
+
+fn inline_in_pool(functions: Vec<MirFunction>) -> Vec<MirFunction> {
     // Build a name→index map for candidate callees; no body clones yet.
     let candidate_indices: HashMap<String, usize> = functions
         .iter()
@@ -42,12 +51,291 @@ pub fn inline_small_pure_functions(mir: &MirModule, functions: Vec<MirFunction>)
     pool.into_iter().map(|opt| opt.unwrap()).collect()
 }
 
+/// Shared SSA/slot binding tracker for `ClosureCreate` provenance within one `MirFunction`.
+struct ClosureBindings {
+    /// `(block_id, inst_idx, func_name, captures)` per `ClosureCreate` dest VReg.
+    creates: HashMap<VReg, (BlockId, usize, String, Vec<VReg>)>,
+    vreg_copy: HashMap<VReg, VReg>,
+    vreg_load_slot: HashMap<VReg, usize>,
+    addr_slot: HashMap<VReg, usize>,
+    slot_store_vals: HashMap<usize, Vec<VReg>>,
+    bad_slots: std::collections::HashSet<usize>,
+    vreg_defs: HashMap<VReg, usize>,
+}
+
+impl ClosureBindings {
+    fn collect(func: &MirFunction) -> Self {
+        let mut creates = HashMap::new();
+        let mut vreg_copy = HashMap::new();
+        let mut vreg_load_slot = HashMap::new();
+        let mut addr_slot = HashMap::new();
+        let mut slot_store_vals: HashMap<usize, Vec<VReg>> = HashMap::new();
+        let mut bad_slots = std::collections::HashSet::new();
+        let mut vreg_defs = HashMap::new();
+
+        for block in &func.blocks {
+            for (inst_idx, inst) in block.instructions.iter().enumerate() {
+                if let Some(d) = inst.dest() {
+                    *vreg_defs.entry(d).or_insert(0) += 1;
+                }
+                match inst {
+                    MirInst::ClosureCreate {
+                        dest,
+                        func_name,
+                        captures,
+                        ..
+                    } => {
+                        creates.insert(*dest, (block.id, inst_idx, func_name.clone(), captures.clone()));
+                    }
+                    MirInst::Copy { dest, src } => {
+                        vreg_copy.insert(*dest, *src);
+                    }
+                    MirInst::LocalAddr { dest, local_index } => {
+                        addr_slot.insert(*dest, *local_index);
+                    }
+                    MirInst::Store { addr, value, .. } => {
+                        if let Some(&slot) = addr_slot.get(addr) {
+                            slot_store_vals.entry(slot).or_default().push(*value);
+                        }
+                    }
+                    MirInst::Load { dest, addr, .. } => {
+                        if let Some(&slot) = addr_slot.get(addr) {
+                            vreg_load_slot.insert(*dest, slot);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for block in &func.blocks {
+            for inst in &block.instructions {
+                match inst {
+                    MirInst::Load { .. } | MirInst::Store { .. } | MirInst::LocalAddr { .. } => {}
+                    _ => {
+                        for u in inst.uses() {
+                            if let Some(&slot) = addr_slot.get(&u) {
+                                bad_slots.insert(slot);
+                            }
+                        }
+                    }
+                }
+            }
+            for u in block.terminator.uses() {
+                if let Some(&slot) = addr_slot.get(&u) {
+                    bad_slots.insert(slot);
+                }
+            }
+        }
+        for (slot, vals) in &slot_store_vals {
+            if vals.len() != 1 {
+                bad_slots.insert(*slot);
+            }
+        }
+
+        Self {
+            creates,
+            vreg_copy,
+            vreg_load_slot,
+            addr_slot,
+            slot_store_vals,
+            bad_slots,
+            vreg_defs,
+        }
+    }
+
+    fn resolve(&self, start: VReg) -> Option<&(BlockId, usize, String, Vec<VReg>)> {
+        let mut cur = start;
+        for _ in 0..16 {
+            if self.vreg_defs.get(&cur).copied().unwrap_or(0) > 1 {
+                return None;
+            }
+            if let Some(info) = self.creates.get(&cur) {
+                return Some(info);
+            }
+            if let Some(&src) = self.vreg_copy.get(&cur) {
+                cur = src;
+                continue;
+            }
+            if let Some(&slot) = self.vreg_load_slot.get(&cur) {
+                if self.bad_slots.contains(&slot) {
+                    return None;
+                }
+                if let Some(vals) = self.slot_store_vals.get(&slot) {
+                    if vals.len() == 1 {
+                        cur = vals[0];
+                        continue;
+                    }
+                }
+            }
+            return None;
+        }
+        None
+    }
+}
+
+/// Rewrite `MirInst::IndirectCall` to direct `MirInst::Call` when the callee VReg
+/// resolves unambiguously to a single `MirInst::ClosureCreate` in the same function
+/// (through `Copy` or single-store non-escaped local slots).
+fn devirtualize_closure_calls(functions: &mut [MirFunction]) {
+    #[derive(Clone)]
+    struct LambdaSig {
+        params: Vec<crate::hir::TypeId>,
+        return_type: crate::hir::TypeId,
+    }
+    let lambda_sigs: HashMap<String, LambdaSig> = functions
+        .iter()
+        .filter(|f| !f.blocks.is_empty() && crate::codegen::closure_boxed_entry::is_outlined_lambda(f))
+        .map(|f| {
+            (
+                f.name.clone(),
+                LambdaSig {
+                    params: f.params.iter().map(|p| p.ty).collect(),
+                    return_type: f.return_type,
+                },
+            )
+        })
+        .collect();
+    if lambda_sigs.is_empty() {
+        return;
+    }
+
+    for func in functions.iter_mut() {
+        let bindings = ClosureBindings::collect(func);
+
+        let is_signed_or_int = |ty: crate::hir::TypeId| {
+            matches!(
+                ty,
+                crate::hir::TypeId::I8
+                    | crate::hir::TypeId::I16
+                    | crate::hir::TypeId::I32
+                    | crate::hir::TypeId::I64
+                    | crate::hir::TypeId::U8
+                    | crate::hir::TypeId::U16
+                    | crate::hir::TypeId::U32
+            )
+        };
+
+        // Pre-plan rewrites per block so we don't call func.new_vreg() while borrowing func.blocks.
+        #[derive(Clone)]
+        struct RewriteSite {
+            block_idx: usize,
+            inst_idx: usize,
+            func_name: String,
+            dest: Option<VReg>,
+            callee: VReg,
+            args: Vec<VReg>,
+            box_arg_flags: Vec<bool>,
+            unbox_ret: bool,
+        }
+        let mut sites = Vec::new();
+        for (block_idx, block) in func.blocks.iter().enumerate() {
+            for (inst_idx, inst) in block.instructions.iter().enumerate() {
+                let MirInst::IndirectCall {
+                    dest,
+                    callee,
+                    param_types,
+                    return_type,
+                    args,
+                    ..
+                } = inst
+                else {
+                    continue;
+                };
+                let Some((_, _, func_name, _)) = bindings.resolve(*callee) else {
+                    continue;
+                };
+                let Some(sig) = lambda_sigs.get(func_name) else {
+                    continue;
+                };
+                if sig.params.len() != 1 + args.len() {
+                    continue;
+                }
+                let mut box_arg_flags = Vec::with_capacity(args.len());
+                let mut compatible = true;
+                for (i, &target_ty) in sig.params[1..].iter().enumerate() {
+                    let caller_ty = param_types.get(i).copied().unwrap_or(crate::hir::TypeId::ANY);
+                    if caller_ty == target_ty {
+                        box_arg_flags.push(false);
+                    } else if target_ty == crate::hir::TypeId::ANY && is_signed_or_int(caller_ty) {
+                        box_arg_flags.push(true);
+                    } else {
+                        compatible = false;
+                        break;
+                    }
+                }
+                if !compatible {
+                    continue;
+                }
+                let unbox_ret = if dest.is_none() || *return_type == sig.return_type || *return_type == crate::hir::TypeId::VOID {
+                    false
+                } else if sig.return_type == crate::hir::TypeId::ANY && *return_type == crate::hir::TypeId::I64 {
+                    true
+                } else {
+                    continue;
+                };
+                sites.push(RewriteSite {
+                    block_idx,
+                    inst_idx,
+                    func_name: func_name.clone(),
+                    dest: *dest,
+                    callee: *callee,
+                    args: args.clone(),
+                    box_arg_flags,
+                    unbox_ret,
+                });
+            }
+        }
+
+        // Apply in reverse order per block so inst_idx remains valid.
+        for site in sites.into_iter().rev() {
+            let mut extra = Vec::new();
+            let mut call_args = Vec::with_capacity(1 + site.args.len());
+            call_args.push(site.callee);
+            for (arg, need_box) in site.args.into_iter().zip(site.box_arg_flags.into_iter()) {
+                if need_box {
+                    let boxed = func.new_vreg();
+                    extra.push(MirInst::BoxInt {
+                        dest: boxed,
+                        value: arg,
+                    });
+                    call_args.push(boxed);
+                } else {
+                    call_args.push(arg);
+                }
+            }
+            if site.unbox_ret {
+                let raw_ret = func.new_vreg();
+                extra.push(MirInst::Call {
+                    dest: Some(raw_ret),
+                    target: CallTarget::from_name(&site.func_name),
+                    args: call_args,
+                });
+                if let Some(orig_dest) = site.dest {
+                    extra.push(MirInst::UnboxInt {
+                        dest: orig_dest,
+                        value: raw_ret,
+                    });
+                }
+            } else {
+                extra.push(MirInst::Call {
+                    dest: site.dest,
+                    target: CallTarget::from_name(&site.func_name),
+                    args: call_args,
+                });
+            }
+            let insts = &mut func.blocks[site.block_idx].instructions;
+            insts.splice(site.inst_idx..=site.inst_idx, extra);
+        }
+    }
+}
+
 fn is_inline_candidate(func: &MirFunction) -> bool {
     if func.blocks.is_empty()
         || func.name == "main"
         || func.name.starts_with("rt_")
         || func.generator_states.is_some()
         || func.async_states.is_some()
+        || crate::codegen::closure_boxed_entry::is_outlined_lambda(func)
     {
         return false;
     }
@@ -89,7 +377,10 @@ fn is_supported_inline_inst(inst: &MirInst) -> bool {
             | MirInst::BinOp { .. }
             | MirInst::UnaryOp { .. }
             | MirInst::Cast { .. }
+            | MirInst::BoxInt { .. }
+            | MirInst::UnboxInt { .. }
             | MirInst::Call { .. }
+            | MirInst::IndirectCall { .. }
             | MirInst::MethodCallStatic { .. }
             | MirInst::LocalAddr { .. }
             | MirInst::Load { .. }
@@ -379,10 +670,35 @@ fn remap_inst(
             from_ty: *from_ty,
             to_ty: *to_ty,
         },
+        MirInst::BoxInt { dest, value } => MirInst::BoxInt {
+            dest: remap_vreg(caller, *dest, vreg_map),
+            value: remap_vreg(caller, *value, vreg_map),
+        },
+        MirInst::UnboxInt { dest, value } => MirInst::UnboxInt {
+            dest: remap_vreg(caller, *dest, vreg_map),
+            value: remap_vreg(caller, *value, vreg_map),
+        },
         MirInst::Call { dest, target, args } => MirInst::Call {
             dest: dest.map(|v| remap_vreg(caller, v, vreg_map)),
             target: target.clone(),
             args: args.iter().map(|v| remap_vreg(caller, *v, vreg_map)).collect(),
+        },
+        MirInst::IndirectCall {
+            dest,
+            callee,
+            param_types,
+            return_type,
+            args,
+            effect,
+            signature_declared,
+        } => MirInst::IndirectCall {
+            dest: dest.map(|v| remap_vreg(caller, v, vreg_map)),
+            callee: remap_vreg(caller, *callee, vreg_map),
+            param_types: param_types.clone(),
+            return_type: *return_type,
+            args: args.iter().map(|v| remap_vreg(caller, *v, vreg_map)).collect(),
+            effect: *effect,
+            signature_declared: *signature_declared,
         },
         MirInst::MethodCallStatic {
             dest,
@@ -454,6 +770,525 @@ fn remap_terminator(
 
 fn remap_vreg(caller: &mut MirFunction, source: VReg, map: &mut HashMap<VReg, VReg>) -> VReg {
     *map.entry(source).or_insert_with(|| caller.new_vreg())
+}
+
+fn is_inlineable_outlined_lambda(func: &MirFunction) -> Option<Vec<usize>> {
+    if func.blocks.is_empty()
+        || func.generator_states.is_some()
+        || func.async_states.is_some()
+        || !crate::codegen::closure_boxed_entry::is_outlined_lambda(func)
+    {
+        return None;
+    }
+    let meta = func
+        .outlined_bodies
+        .values()
+        .find(|m| m.is_lambda && m.name == func.name)?;
+    let inst_count: usize = func.blocks.iter().map(|b| b.instructions.len()).sum();
+    if func.blocks.len() > 8 || inst_count > 48 || has_back_edge(func) {
+        return None;
+    }
+    let cap_locals: std::collections::HashSet<usize> = meta.lambda_capture_local_indices.iter().copied().collect();
+    if cap_locals.contains(&0) {
+        return None;
+    }
+    let declared = func.params.len() + func.locals.len();
+    for block in &func.blocks {
+        if !is_supported_inline_terminator(&block.terminator) {
+            return None;
+        }
+        let mut cap_addrs: std::collections::HashSet<VReg> = std::collections::HashSet::new();
+        for inst in &block.instructions {
+            if !is_supported_inline_inst(inst) {
+                return None;
+            }
+            match inst {
+                MirInst::LocalAddr { dest, local_index } => {
+                    if *local_index == 0 {
+                        return None;
+                    }
+                    if cap_locals.contains(local_index) {
+                        cap_addrs.insert(*dest);
+                    } else if *local_index >= declared {
+                        return None;
+                    }
+                }
+                MirInst::EndScope { local_index } => {
+                    if *local_index == 0 || cap_locals.contains(local_index) || *local_index >= declared {
+                        return None;
+                    }
+                }
+                MirInst::Load { addr, .. } if cap_addrs.contains(addr) => {}
+                other => {
+                    for u in other.uses() {
+                        if cap_addrs.contains(&u) {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        for u in block.terminator.uses() {
+            if cap_addrs.contains(&u) {
+                return None;
+            }
+        }
+    }
+    Some(meta.lambda_capture_local_indices.clone())
+}
+
+/// Reverse-postorder immediate dominators for checking `ClosureCreate` dominance across blocks.
+fn compute_dominates(func: &MirFunction) -> HashMap<BlockId, BlockId> {
+    let idx: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let mut visited = std::collections::HashSet::new();
+    let mut post = Vec::new();
+    let mut stack = vec![(func.entry_block, false)];
+    while let Some((id, expanded)) = stack.pop() {
+        if expanded {
+            post.push(id);
+            continue;
+        }
+        if !visited.insert(id) {
+            continue;
+        }
+        stack.push((id, true));
+        if let Some(&bi) = idx.get(&id) {
+            for succ in func.blocks[bi].terminator.successors() {
+                if !visited.contains(&succ) && idx.contains_key(&succ) {
+                    stack.push((succ, false));
+                }
+            }
+        }
+    }
+    post.reverse();
+    let rpo_num: HashMap<BlockId, usize> = post.iter().enumerate().map(|(i, b)| (*b, i)).collect();
+    let mut preds: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+    for block in &func.blocks {
+        for succ in block.terminator.successors() {
+            preds.entry(succ).or_default().push(block.id);
+        }
+    }
+    let mut idom = HashMap::new();
+    idom.insert(func.entry_block, func.entry_block);
+    let intersect = |mut a: BlockId, mut b: BlockId, idom: &HashMap<BlockId, BlockId>| -> Option<BlockId> {
+        for _ in 0..(post.len() * 2 + 4) {
+            if a == b {
+                return Some(a);
+            }
+            let (na, nb) = (*rpo_num.get(&a)?, *rpo_num.get(&b)?);
+            if na > nb {
+                a = *idom.get(&a)?;
+            } else {
+                b = *idom.get(&b)?;
+            }
+        }
+        None
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &post {
+            if b == func.entry_block {
+                continue;
+            }
+            let Some(bp) = preds.get(&b) else { continue };
+            let mut new_idom = None;
+            for &p in bp {
+                if !idom.contains_key(&p) {
+                    continue;
+                }
+                new_idom = Some(match new_idom {
+                    None => p,
+                    Some(cur) => match intersect(p, cur, &idom) {
+                        Some(v) => v,
+                        None => return idom,
+                    },
+                });
+            }
+            if let Some(n) = new_idom {
+                if idom.get(&b) != Some(&n) {
+                    idom.insert(b, n);
+                    changed = true;
+                }
+            }
+        }
+    }
+    idom
+}
+
+fn block_dominates(idom: &HashMap<BlockId, BlockId>, a: BlockId, mut b: BlockId, limit: usize) -> bool {
+    for _ in 0..=limit {
+        if a == b {
+            return true;
+        }
+        match idom.get(&b) {
+            Some(&p) if p != b => b = p,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Inline devirtualized direct calls to outlined lambdas when the closure argument
+/// traces cleanly back to a dominating `ClosureCreate`, substituting captured VRegs directly.
+fn inline_outlined_lambda_calls(functions: &mut [MirFunction]) {
+    let candidates: HashMap<String, (usize, Vec<usize>)> = functions
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, f)| is_inlineable_outlined_lambda(f).map(|caps| (f.name.clone(), (idx, caps))))
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+
+    let mut pool: Vec<Option<MirFunction>> = functions.iter().cloned().map(Some).collect();
+    for i in 0..pool.len() {
+        let Some(caller_ref) = pool[i].as_ref() else { continue };
+        let has_lambda_call = caller_ref.blocks.iter().any(|b| {
+            b.instructions
+                .iter()
+                .any(|inst| matches!(inst, MirInst::Call { target, .. } if candidates.contains_key(target.name())))
+        });
+        if !has_lambda_call {
+            continue;
+        }
+
+        let mut caller = pool[i].take().unwrap();
+        let mut inlines_done = 0usize;
+        const MAX_LAMBDA_INLINES: usize = 128;
+        const MAX_CALLER_BLOCKS: usize = 512;
+
+        loop {
+            if inlines_done >= MAX_LAMBDA_INLINES || caller.blocks.len() > MAX_CALLER_BLOCKS {
+                break;
+            }
+            let bindings = ClosureBindings::collect(&caller);
+            let idom = compute_dominates(&caller);
+            let block_limit = caller.blocks.len();
+
+            let mut matched: Option<(usize, usize, Option<VReg>, Vec<VReg>, usize, Vec<VReg>, Vec<usize>)> = None;
+            'scan: for (block_idx, block) in caller.blocks.iter().enumerate() {
+                for (inst_idx, inst) in block.instructions.iter().enumerate().rev() {
+                    let MirInst::Call { dest, target, args } = inst else {
+                        continue;
+                    };
+                    let Some((callee_idx, cap_locals)) = candidates.get(target.name()) else {
+                        continue;
+                    };
+                    let Some(&closure_arg) = args.first() else {
+                        continue;
+                    };
+                    let Some((create_block, create_inst, create_fn, captures)) = bindings.resolve(closure_arg) else {
+                        continue;
+                    };
+                    if create_fn != target.name() || captures.len() != cap_locals.len() {
+                        continue;
+                    }
+                    let dominates_site = if *create_block == block.id {
+                        *create_inst < inst_idx
+                    } else {
+                        block_dominates(&idom, *create_block, block.id, block_limit)
+                    };
+                    if !dominates_site {
+                        continue;
+                    }
+                    if !captures
+                        .iter()
+                        .all(|cap| bindings.vreg_defs.get(cap).copied().unwrap_or(0) == 1)
+                    {
+                        continue;
+                    }
+                    matched = Some((
+                        block_idx,
+                        inst_idx,
+                        *dest,
+                        args.clone(),
+                        *callee_idx,
+                        captures.clone(),
+                        cap_locals.clone(),
+                    ));
+                    break 'scan;
+                }
+            }
+
+            let Some((block_index, call_pos, call_dest, call_args, callee_idx, captures, cap_locals)) = matched else {
+                break;
+            };
+            let Some(callee) = pool[callee_idx].as_ref().cloned() else {
+                break;
+            };
+            if callee.name == caller.name || callee.params.len() != call_args.len() {
+                break;
+            }
+            inline_lambda_call(
+                &mut caller,
+                block_index,
+                call_pos,
+                call_dest,
+                call_args,
+                &callee,
+                &cap_locals,
+                &captures,
+            );
+            inlines_done += 1;
+        }
+        pool[i] = Some(caller);
+    }
+
+    for (dst, src) in functions.iter_mut().zip(pool.into_iter()) {
+        *dst = src.unwrap();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inline_lambda_call(
+    caller: &mut MirFunction,
+    block_index: usize,
+    call_pos: usize,
+    call_dest: Option<VReg>,
+    call_args: Vec<VReg>,
+    callee: &MirFunction,
+    cap_locals: &[usize],
+    captures: &[VReg],
+) {
+    let implicit_before = crate::codegen::shared::implicit_local_param_slots(caller);
+    let capture_vregs: HashMap<usize, VReg> = cap_locals.iter().copied().zip(captures.iter().copied()).collect();
+
+    // Detect if any non-capture callee param/local actually needs a stack slot in caller.
+    let mut non_elided_local_needed = false;
+    for block in &callee.blocks {
+        let mut idx = 0usize;
+        while idx < block.instructions.len() {
+            if let Some(MirInst::LocalAddr { local_index, .. }) = block.instructions.get(idx) {
+                if capture_vregs.contains_key(local_index) {
+                    idx += 1;
+                    continue;
+                }
+            }
+            if remap_param_load(caller, &block.instructions, idx, &mut HashMap::new(), &call_args, &callee.params)
+                .is_some()
+            {
+                idx += 2;
+                continue;
+            }
+            if matches!(
+                block.instructions.get(idx),
+                Some(MirInst::LocalAddr { .. } | MirInst::EndScope { .. })
+            ) {
+                non_elided_local_needed = true;
+            }
+            idx += 1;
+        }
+    }
+
+    let original_terminator = caller.blocks[block_index].terminator.clone();
+    let continuation_instructions = caller.blocks[block_index].instructions[call_pos + 1..].to_vec();
+    let continuation = caller.new_block();
+    caller.block_mut(continuation).unwrap().instructions = continuation_instructions;
+    caller.block_mut(continuation).unwrap().terminator = original_terminator;
+
+    let mut local_map = HashMap::new();
+    if non_elided_local_needed {
+        // Keep new slots strictly past `implicit_before` and `params + locals`.
+        let base_new = implicit_before + caller.params.len() + caller.locals.len();
+        for (idx, local) in callee.params.iter().chain(callee.locals.iter()).enumerate() {
+            let mut cloned = local.clone();
+            cloned.kind = LocalKind::Local;
+            caller.locals.push(cloned);
+            local_map.insert(idx, base_new + idx);
+        }
+    }
+
+    let mut block_map = HashMap::new();
+    for block in &callee.blocks {
+        block_map.insert(block.id, caller.new_block());
+    }
+    let mut reachable = std::collections::HashSet::from([callee.entry_block]);
+    let mut pending = vec![callee.entry_block];
+    while let Some(id) = pending.pop() {
+        let Some(block) = callee.blocks.iter().find(|b| b.id == id) else { continue };
+        for succ in block.terminator.successors() {
+            if reachable.insert(succ) {
+                pending.push(succ);
+            }
+        }
+    }
+
+    let mut vreg_map = HashMap::new();
+    for block in &callee.blocks {
+        let new_block = block_map[&block.id];
+        let mut instructions = Vec::new();
+        if non_elided_local_needed && block.id == callee.entry_block {
+            for (idx, arg) in call_args.iter().copied().enumerate().skip(1) {
+                if let Some(&slot) = local_map.get(&idx) {
+                    let addr = caller.new_vreg();
+                    instructions.push(MirInst::LocalAddr {
+                        dest: addr,
+                        local_index: slot,
+                    });
+                    instructions.push(MirInst::Store {
+                        addr,
+                        value: arg,
+                        ty: callee.params[idx].ty,
+                    });
+                }
+            }
+        }
+        let mut cap_addrs: HashMap<VReg, VReg> = HashMap::new();
+        let mut idx = 0usize;
+        while idx < block.instructions.len() {
+            if let Some(MirInst::LocalAddr { dest, local_index }) = block.instructions.get(idx) {
+                if let Some(&cap_vreg) = capture_vregs.get(local_index) {
+                    cap_addrs.insert(*dest, cap_vreg);
+                    idx += 1;
+                    continue;
+                }
+            }
+            if let Some(MirInst::Load { dest, addr, .. }) = block.instructions.get(idx) {
+                if let Some(&cap_vreg) = cap_addrs.get(addr) {
+                    instructions.push(MirInst::Copy {
+                        dest: remap_vreg(caller, *dest, &mut vreg_map),
+                        src: cap_vreg,
+                    });
+                    idx += 1;
+                    continue;
+                }
+            }
+            if let Some(inst) = remap_param_load(
+                caller,
+                &block.instructions,
+                idx,
+                &mut vreg_map,
+                &call_args,
+                &callee.params,
+            ) {
+                instructions.push(inst);
+                idx += 2;
+                continue;
+            }
+            instructions.push(remap_inst(caller, &block.instructions[idx], &mut vreg_map, &local_map));
+            idx += 1;
+        }
+        let terminator = remap_terminator(
+            caller,
+            &mut instructions,
+            &block.terminator,
+            &mut vreg_map,
+            &block_map,
+            call_dest.filter(|_| reachable.contains(&block.id)),
+            continuation,
+        );
+        let target = caller.block_mut(new_block).unwrap();
+        target.instructions = instructions;
+        target.terminator = terminator;
+    }
+
+    let entry = block_map[&callee.entry_block];
+    let block = &mut caller.blocks[block_index];
+    block.instructions.truncate(call_pos);
+    block.terminator = Terminator::Jump(entry);
+}
+
+/// Remove unused `ClosureCreate` allocations and dead stores/loads into their
+/// non-escaped temporary local slots once lambda calls are devirtualized and inlined.
+fn eliminate_dead_closures(functions: &mut [MirFunction]) {
+    for func in functions.iter_mut() {
+        // Identify local slots that ever receive a ClosureCreate value (transitively via Copy/Load)
+        // and whose LocalAddr never escapes outside Load/Store.
+        let bindings = ClosureBindings::collect(func);
+        let mut closure_slots: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for (slot, vals) in &bindings.slot_store_vals {
+            if !bindings.bad_slots.contains(slot) && vals.iter().any(|v| bindings.resolve(*v).is_some()) {
+                closure_slots.insert(*slot);
+            }
+        }
+        // Check transitive closure-holding slots (e.g. inline `f` param slot storing reloaded closure).
+        let mut expanded = true;
+        while expanded {
+            expanded = false;
+            for block in &func.blocks {
+                let mut local_addrs = HashMap::new();
+                for inst in &block.instructions {
+                    match inst {
+                        MirInst::LocalAddr { dest, local_index } => {
+                            local_addrs.insert(*dest, *local_index);
+                        }
+                        MirInst::Store { addr, value, .. } => {
+                            if let Some(&dst_slot) = local_addrs.get(addr) {
+                                if !bindings.bad_slots.contains(&dst_slot) && bindings.resolve(*value).is_some() {
+                                    if closure_slots.insert(dst_slot) {
+                                        expanded = true;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        loop {
+            let mut use_counts: HashMap<VReg, usize> = HashMap::new();
+            let mut loaded_slots: std::collections::HashSet<usize> = std::collections::HashSet::new();
+            let mut addr_slots: HashMap<VReg, usize> = HashMap::new();
+            for block in &func.blocks {
+                for inst in &block.instructions {
+                    match inst {
+                        MirInst::LocalAddr { dest, local_index } => {
+                            addr_slots.insert(*dest, *local_index);
+                        }
+                        MirInst::Load { addr, .. } => {
+                            if let Some(&slot) = addr_slots.get(addr) {
+                                loaded_slots.insert(slot);
+                            }
+                        }
+                        _ => {}
+                    }
+                    for u in inst.uses() {
+                        *use_counts.entry(u).or_insert(0) += 1;
+                    }
+                }
+                for u in block.terminator.uses() {
+                    *use_counts.entry(u).or_insert(0) += 1;
+                }
+            }
+
+            let mut changed = false;
+            for block in &mut func.blocks {
+                let before = block.instructions.len();
+                block.instructions.retain(|inst| match inst {
+                    MirInst::ClosureCreate { dest, .. } | MirInst::Copy { dest, .. } => {
+                        use_counts.get(dest).copied().unwrap_or(0) > 0
+                    }
+                    MirInst::Load { dest, addr, .. } => {
+                        if let Some(&slot) = addr_slots.get(addr) {
+                            !closure_slots.contains(&slot) || use_counts.get(dest).copied().unwrap_or(0) > 0
+                        } else {
+                            true
+                        }
+                    }
+                    MirInst::LocalAddr { dest, local_index } => {
+                        !closure_slots.contains(local_index) || use_counts.get(dest).copied().unwrap_or(0) > 0
+                    }
+                    MirInst::Store { addr, .. } => {
+                        if let Some(&slot) = addr_slots.get(addr) {
+                            !(closure_slots.contains(&slot) && !loaded_slots.contains(&slot))
+                        } else {
+                            true
+                        }
+                    }
+                    _ => true,
+                });
+                if block.instructions.len() != before {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -730,5 +1565,137 @@ mod tests {
             .filter(|inst| matches!(inst, MirInst::Copy { dest, .. } if *dest == result))
             .count();
         assert_eq!(result_writes, 1);
+    }
+
+    #[test]
+    fn closure_devirtualize_inlines_lambda_and_removes_dead_closure_create() {
+        // An outlined lambda taking `(closure, x)` and reading 1 capture slot is called via `apply(f, i)`.
+        // After devirtualization + inlining + dead closure cleanup, neither IndirectCall nor ClosureCreate remains.
+        let mut lambda = MirFunction::new("caller_outlined_1".to_string(), TypeId::I64, Visibility::Private);
+        lambda.params.push(MirLocal {
+            name: "__closure".to_string(),
+            ty: TypeId::ANY,
+            kind: LocalKind::Parameter,
+            is_ghost: false,
+        });
+        lambda.params.push(MirLocal {
+            name: "x".to_string(),
+            ty: TypeId::I64,
+            kind: LocalKind::Parameter,
+            is_ghost: false,
+        });
+        lambda.outlined_bodies.insert(
+            lambda.entry_block,
+            crate::mir::OutlinedBody {
+                name: "caller_outlined_1".to_string(),
+                live_ins: vec![],
+                frame_slots: None,
+                is_lambda: true,
+                lambda_capture_local_indices: vec![7],
+                lambda_returns_bool: false,
+            },
+        );
+        let addr_x = lambda.new_vreg();
+        let x_val = lambda.new_vreg();
+        let addr_cap = lambda.new_vreg();
+        let cap_val = lambda.new_vreg();
+        let sum = lambda.new_vreg();
+        lambda.blocks[0].instructions = vec![
+            MirInst::LocalAddr { dest: addr_x, local_index: 1 },
+            MirInst::Load { dest: x_val, addr: addr_x, ty: TypeId::I64 },
+            MirInst::LocalAddr { dest: addr_cap, local_index: 7 },
+            MirInst::Load { dest: cap_val, addr: addr_cap, ty: TypeId::I64 },
+            MirInst::BinOp { dest: sum, op: crate::hir::BinOp::Add, left: x_val, right: cap_val },
+        ];
+        lambda.blocks[0].terminator = Terminator::Return(Some(sum));
+
+        let mut caller = MirFunction::new("caller".to_string(), TypeId::I64, Visibility::Private);
+        let cap = caller.new_vreg();
+        let clo = caller.new_vreg();
+        let slot_addr = caller.new_vreg();
+        let clo_loaded = caller.new_vreg();
+        let arg = caller.new_vreg();
+        let res = caller.new_vreg();
+        caller.locals.push(MirLocal {
+            name: "f".to_string(),
+            ty: TypeId::ANY,
+            kind: LocalKind::Local,
+            is_ghost: false,
+        });
+        caller.blocks[0].instructions = vec![
+            MirInst::ConstInt { dest: cap, value: 7 },
+            MirInst::ClosureCreate {
+                dest: clo,
+                func_name: "caller_outlined_1".to_string(),
+                closure_size: 16,
+                capture_offsets: vec![8],
+                capture_types: vec![TypeId::I64],
+                captures: vec![cap],
+                body_block: None,
+                lambda_params: vec![],
+                return_type: TypeId::I64,
+            },
+            MirInst::LocalAddr { dest: slot_addr, local_index: 0 },
+            MirInst::Store { addr: slot_addr, value: clo, ty: TypeId::ANY },
+            MirInst::Load { dest: clo_loaded, addr: slot_addr, ty: TypeId::ANY },
+            MirInst::ConstInt { dest: arg, value: 35 },
+            MirInst::IndirectCall {
+                dest: Some(res),
+                callee: clo_loaded,
+                param_types: vec![TypeId::I64],
+                return_type: TypeId::I64,
+                args: vec![arg],
+                effect: crate::mir::Effect::Compute,
+                signature_declared: true,
+            },
+        ];
+        caller.blocks[0].terminator = Terminator::Return(Some(res));
+
+        let mut module = MirModule::new();
+        module.functions.push(lambda);
+        module.functions.push(caller);
+
+        let functions = inline_small_pure_functions(&module, module.functions.clone());
+        let caller = functions.iter().find(|f| f.name == "caller").unwrap();
+        let has_closure_or_indirect = caller.blocks.iter().flat_map(|b| b.instructions.iter()).any(|inst| {
+            matches!(
+                inst,
+                MirInst::ClosureCreate { .. } | MirInst::IndirectCall { .. } | MirInst::Call { .. }
+            )
+        });
+        assert!(!has_closure_or_indirect, "expected closure and call inlined away");
+    }
+
+    #[test]
+    fn returned_closure_is_not_removed_by_dead_closure_cleanup() {
+        let mut creator = MirFunction::new("make_adder".to_string(), TypeId::ANY, Visibility::Private);
+        let cap = creator.new_vreg();
+        let clo = creator.new_vreg();
+        creator.blocks[0].instructions = vec![
+            MirInst::ConstInt { dest: cap, value: 5 },
+            MirInst::ClosureCreate {
+                dest: clo,
+                func_name: "make_adder_outlined_0".to_string(),
+                closure_size: 16,
+                capture_offsets: vec![8],
+                capture_types: vec![TypeId::I64],
+                captures: vec![cap],
+                body_block: None,
+                lambda_params: vec![],
+                return_type: TypeId::I64,
+            },
+        ];
+        creator.blocks[0].terminator = Terminator::Return(Some(clo));
+
+        let mut module = MirModule::new();
+        module.functions.push(creator);
+        let functions = inline_small_pure_functions(&module, module.functions.clone());
+        let creator = functions.iter().find(|f| f.name == "make_adder").unwrap();
+        let has_closure = creator
+            .blocks
+            .iter()
+            .flat_map(|b| b.instructions.iter())
+            .any(|inst| matches!(inst, MirInst::ClosureCreate { .. }));
+        assert!(has_closure, "escaped closure creation must be preserved");
     }
 }

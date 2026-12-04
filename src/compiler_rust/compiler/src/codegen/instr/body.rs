@@ -1009,8 +1009,52 @@ pub fn compile_function_body<M: Module>(
             let get_capture_ref = module.declare_func_in_func(get_capture_id, builder.func);
             for (idx, local_index) in meta.lambda_capture_local_indices.iter().enumerate() {
                 let idx_val = builder.ins().iconst(types::I32, idx as i64);
-                let cap_call = adapted_call(&mut builder, get_capture_ref, &[closure_param, idx_val]);
-                let val = builder.inst_results(cap_call)[0];
+                let val = if !fam_arrays && !baremetal {
+                    let hdr_block = builder.create_block();
+                    let load_block = builder.create_block();
+                    let slow_block = builder.create_block();
+                    let done_block = builder.create_block();
+                    builder.set_cold_block(slow_block);
+                    builder.append_block_param(done_block, types::I64);
+
+                    let tag = builder.ins().band_imm(closure_param, 7);
+                    let is_heap = builder.ins().icmp_imm(IntCC::Equal, tag, 1);
+                    let ptr_bits = builder.ins().band_imm(closure_param, !7i64);
+                    let non_null = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, ptr_bits, 4096);
+                    let ok_ptr = builder.ins().band(is_heap, non_null);
+                    builder.ins().brif(ok_ptr, hdr_block, &[], slow_block, &[]);
+
+                    builder.switch_to_block(hdr_block);
+                    builder.seal_block(hdr_block);
+                    let obj_type = builder.ins().load(types::I8, MemFlags::new(), ptr_bits, 0);
+                    let obj_type64 = builder.ins().uextend(types::I64, obj_type);
+                    let is_closure = builder.ins().icmp_imm(IntCC::Equal, obj_type64, 6);
+                    let cap_cnt = builder.ins().load(types::I32, MemFlags::new(), ptr_bits, 16);
+                    let cap_cnt64 = builder.ins().uextend(types::I64, cap_cnt);
+                    let in_bounds = builder.ins().icmp_imm(IntCC::UnsignedGreaterThan, cap_cnt64, idx as i64);
+                    let ok_hdr = builder.ins().band(is_closure, in_bounds);
+                    builder.ins().brif(ok_hdr, load_block, &[], slow_block, &[]);
+
+                    builder.switch_to_block(load_block);
+                    builder.seal_block(load_block);
+                    let cap_val = builder
+                        .ins()
+                        .load(types::I64, MemFlags::new(), ptr_bits, 24 + (idx as i32) * 8);
+                    builder.ins().jump(done_block, &[cap_val]);
+
+                    builder.switch_to_block(slow_block);
+                    builder.seal_block(slow_block);
+                    let cap_call = adapted_call(&mut builder, get_capture_ref, &[closure_param, idx_val]);
+                    let slow_val = builder.inst_results(cap_call)[0];
+                    builder.ins().jump(done_block, &[slow_val]);
+
+                    builder.switch_to_block(done_block);
+                    builder.seal_block(done_block);
+                    builder.block_params(done_block)[0]
+                } else {
+                    let cap_call = adapted_call(&mut builder, get_capture_ref, &[closure_param, idx_val]);
+                    builder.inst_results(cap_call)[0]
+                };
                 let var = if let Some(&var) = variables.get(local_index) {
                     var
                 } else if let Some(&var) = extra_variables.get(local_index) {

@@ -1614,14 +1614,10 @@ pub fn compile_instruction<M: Module>(
                 let promoted = builder.ins().fpromote(types::F64, val);
                 val = builder.ins().bitcast(types::I64, MemFlags::new(), promoted);
             }
-            // int61 truncation (2026-08-09): the old inline `val << 3` had NO
-            // range check, so any |v| >= 2^60 sign-extended back to a DIFFERENT
-            // number (2^60 flipped sign, i64::MAX read as -1, 2^62 as 0).
-            // rt_value_int keeps the bit-identical `v << 3` immediate for
-            // everything that fits the 61-bit payload and heap-boxes only what
-            // does not, so in-range behaviour is unchanged. Mirrors BoxFloat.
-            // doc/08_tracking/bug/int61_bit_truncation_jit_scalars_and_native_container_boxing_2026-08-09.md
-            let boxed = helpers::call_runtime_1(ctx, builder, "rt_value_int", val);
+            // Fast inline tag-shift (val << 3) for 61-bit ints; cold fallback to
+            // rt_value_int when |v| >= 2^60 so wide ints still heap-box without FFI
+            // overhead on the common path.
+            let boxed = helpers::box_i64_inline_ctx(ctx, builder, val);
             ctx.vreg_values.insert(*dest, boxed);
         }
 
@@ -1660,23 +1656,12 @@ pub fn compile_instruction<M: Module>(
                 // Missing VReg, use default 0
                 builder.ins().iconst(types::I64, 0)
             });
-            let three = builder.ins().iconst(types::I64, 3);
-            // int61 truncation (2026-08-09): the inline select chain cannot
-            // decode a heap-boxed WIDE int (BoxInt now routes |v| >= 2^60 through
-            // rt_value_int) — a wide box carries TAG_HEAP and would take the
-            // passthrough arm, yielding a raw pointer. rt_value_unbox_int
-            // implements the identical decision table (wide box -> value,
-            // TAG_INT -> >>3, tagged true/false -> 1/0, everything else verbatim)
-            // and is total on any input, including a raw untagged i64.
-            let unboxed = helpers::call_runtime_1(ctx, builder, "rt_value_unbox_int", val);
-            // Provenance, captured BEFORE the decode destroys it. A stored 3 is
-            // the TAGGED word 24 and a miss is the TAGGED word 3; after
-            // rt_value_unbox_int both are the raw word 3, so the discrimination
-            // is only available here, on `val`. Carry it as an i8 SSA flag.
-            // See InstrContext::nil_tainted.
             let is_nil = builder
                 .ins()
                 .icmp_imm(cranelift_codegen::ir::condcodes::IntCC::Equal, val, 3);
+            // Fast inline untag (val >> 3) when low 3 bits == TAG_INT (0), cold
+            // fallback to rt_value_unbox_int for heap boxes, bools, floats, or passthrough.
+            let unboxed = helpers::unbox_i64_inline_ctx(ctx, builder, val);
             ctx.nil_tainted.insert(*dest, (ctx.mir_block_id, is_nil));
             ctx.vreg_values.insert(*dest, unboxed);
         }

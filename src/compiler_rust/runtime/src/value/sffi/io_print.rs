@@ -507,10 +507,53 @@ pub extern "C" fn rt_perf_dump_sdn() -> RuntimeValue {
     crate::value::collections::rt_string_new(EMPTY.as_ptr(), EMPTY.len() as u64)
 }
 
+#[inline]
+fn format_u64_to_runtime_string(mut n: u64) -> RuntimeValue {
+    let mut buf = [0u8; 24];
+    let mut i = buf.len();
+    if n == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while n > 0 {
+            i -= 1;
+            buf[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    let slice = &buf[i..];
+    unsafe { crate::value::collections::rt_string_new(slice.as_ptr(), slice.len() as u64) }
+}
+
+#[inline]
+fn format_i64_to_runtime_string(n: i64) -> RuntimeValue {
+    if n >= 0 {
+        return format_u64_to_runtime_string(n as u64);
+    }
+    let mut buf = [0u8; 24];
+    let mut i = buf.len();
+    let mut mag = n.wrapping_neg() as u64;
+    while mag > 0 {
+        i -= 1;
+        buf[i] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+    }
+    i -= 1;
+    buf[i] = b'-';
+    let slice = &buf[i..];
+    unsafe { crate::value::collections::rt_string_new(slice.as_ptr(), slice.len() as u64) }
+}
+
 /// Convert a RuntimeValue to a string RuntimeValue.
 /// This is used for f-string interpolation in native compiled code.
 #[no_mangle]
 pub extern "C" fn rt_value_to_string(v: RuntimeValue) -> RuntimeValue {
+    if v.tag() == tags::TAG_INT {
+        return format_i64_to_runtime_string(v.as_int());
+    }
+    if v.heap_type() == Some(crate::value::heap::HeapObjectType::String) {
+        return v;
+    }
     let s = value_to_display_string(v);
     let bytes = s.as_bytes();
     unsafe { crate::value::collections::rt_string_new(bytes.as_ptr(), bytes.len() as u64) }
@@ -524,8 +567,7 @@ pub extern "C" fn rt_value_to_string(v: RuntimeValue) -> RuntimeValue {
 /// through this helper instead of `rt_value_to_string`.
 #[no_mangle]
 pub extern "C" fn rt_raw_u64_to_string(raw: i64) -> RuntimeValue {
-    let s = (raw as u64).to_string();
-    unsafe { crate::value::collections::rt_string_new(s.as_ptr(), s.len() as u64) }
+    format_u64_to_runtime_string(raw as u64)
 }
 
 /// Convert a raw native signed `i64` payload to a string RuntimeValue.
@@ -539,8 +581,7 @@ pub extern "C" fn rt_raw_u64_to_string(raw: i64) -> RuntimeValue {
 /// large-magnitude signed literals/values print correctly in compiled code.
 #[no_mangle]
 pub extern "C" fn rt_raw_i64_to_string(raw: i64) -> RuntimeValue {
-    let s = raw.to_string();
-    unsafe { crate::value::collections::rt_string_new(s.as_ptr(), s.len() as u64) }
+    format_i64_to_runtime_string(raw)
 }
 
 /// Convert a flat (non-boxed) `i64?`/`u64?` optional payload to a string

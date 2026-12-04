@@ -740,15 +740,7 @@ fn box_for_closure_boundary<M: Module>(
             };
             call_runtime_1(ctx, builder, "rt_value_float", f)
         }
-        TypeId::BOOL => {
-            // Full-width 0/1, never a bare i8 in a 64-bit RuntimeValue slot.
-            let widened = if vt == types::I64 {
-                val
-            } else {
-                builder.ins().uextend(types::I64, val)
-            };
-            call_runtime_1(ctx, builder, "rt_value_bool", widened)
-        }
+        TypeId::BOOL => super::helpers::box_bool_inline_val(builder, val),
         TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64 => {
             let widened = match vt {
                 types::I8 | types::I16 | types::I32 => builder.ins().sextend(types::I64, val),
@@ -759,7 +751,7 @@ fn box_for_closure_boundary<M: Module>(
                 }
                 _ => val,
             };
-            call_runtime_1(ctx, builder, "rt_value_int", widened)
+            super::helpers::box_i64_inline_ctx(ctx, builder, widened)
         }
         // An unknown static type is usually already a tagged word, but the
         // Cranelift value type is authoritative when lowering left a concrete
@@ -793,14 +785,14 @@ fn unbox_from_closure_boundary<M: Module>(
         }
         TypeId::F64 => call_runtime_1(ctx, builder, "rt_value_as_float", tagged),
         TypeId::BOOL => {
-            let raw = call_runtime_1(ctx, builder, "rt_value_unbox_int", tagged);
+            let raw = super::helpers::unbox_i64_inline_ctx(ctx, builder, tagged);
             builder.ins().icmp_imm(IntCC::NotEqual, raw, 0)
         }
         TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::U8 | TypeId::U16 | TypeId::U32 => {
-            let raw = call_runtime_1(ctx, builder, "rt_value_unbox_int", tagged);
+            let raw = super::helpers::unbox_i64_inline_ctx(ctx, builder, tagged);
             builder.ins().ireduce(type_id_to_cranelift(ty), raw)
         }
-        TypeId::I64 | TypeId::U64 => call_runtime_1(ctx, builder, "rt_value_unbox_int", tagged),
+        TypeId::I64 | TypeId::U64 => super::helpers::unbox_i64_inline_ctx(ctx, builder, tagged),
         _ => tagged,
     }
 }
@@ -3561,6 +3553,12 @@ fn try_compile_builtin_method_call<M: Module>(
             );
         }
         call_args.push(val);
+    }
+
+    if runtime_func == "rt_array_push" && call_args.len() == 2 {
+        if let Some(inlined) = super::helpers::emit_inline_array_push(ctx, builder, call_args[0], call_args[1], true) {
+            return Ok(Some(inlined));
+        }
     }
 
     let call = adapted_call(builder, func_ref, &call_args);

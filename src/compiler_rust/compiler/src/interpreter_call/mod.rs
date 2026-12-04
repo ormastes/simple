@@ -1958,13 +1958,21 @@ pub(crate) fn evaluate_identifier_user_call(
         // Arguments the Priority-4 overload probe already evaluated are reused,
         // never evaluated a second time (see `pre_evaluated`).
         let pre = pre_evaluated.take();
+        let has_advice = core::aop_runtime::has_advice();
+        if !has_advice && pre.is_none() && dsl.is_none() {
+            if let core::fast_fn::FastCallOutcome::Executed(fast_res) =
+                core::fast_fn::try_exec_fast_fn(&func, args, env, functions, classes, enums, impl_methods)?
+            {
+                return bdd::finish_spec_dsl_def(args, dsl, Ok(fast_res));
+            }
+        }
         let run = |env: &mut Env, functions: &mut HashMap<String, Arc<FunctionDef>>, classes: &mut HashMap<String, Arc<ClassDef>>| match pre {
             Some((values, places)) => core::exec_function_with_values_and_writeback(
                 &func, values, places, args, env, functions, classes, enums, impl_methods,
             ),
             None => core::exec_function(&func, args, env, functions, classes, enums, impl_methods, None),
         };
-        let call_res = if core::aop_runtime::has_advice() {
+        let call_res = if has_advice {
             core::aop_runtime::run_before(&func, env, functions, classes, enums, impl_methods)?;
             let result = run(env, functions, classes)?;
             core::aop_runtime::run_after(&func, &result, env, functions, classes, enums, impl_methods)?;

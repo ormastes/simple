@@ -445,15 +445,10 @@ pub(crate) fn compile_fstring_format<M: Module>(
     dest: VReg,
     parts: &[FStringPart],
 ) -> InstrResult<()> {
-    let string_new_id = ctx.runtime_funcs["rt_string_new"];
-    let string_new_ref = ctx.module.declare_func_in_func(string_new_id, builder.func);
     let string_concat_id = ctx.runtime_funcs["rt_string_concat"];
     let string_concat_ref = ctx.module.declare_func_in_func(string_concat_id, builder.func);
 
-    let null_ptr = builder.ins().iconst(types::I64, 0);
-    let zero_len = builder.ins().iconst(types::I64, 0);
-    let empty_call = adapted_call(builder, string_new_ref, &[null_ptr, zero_len]);
-    let mut result = builder.inst_results(empty_call)[0];
+    let mut result: Option<cranelift_codegen::ir::Value> = None;
 
     for part in parts {
         let part_str = match part {
@@ -488,10 +483,27 @@ pub(crate) fn compile_fstring_format<M: Module>(
             }
         };
 
-        let concat_call = adapted_call(builder, string_concat_ref, &[result, part_str]);
-        result = builder.inst_results(concat_call)[0];
+        result = Some(match result {
+            None => part_str,
+            Some(prev) => {
+                let concat_call = adapted_call(builder, string_concat_ref, &[prev, part_str]);
+                builder.inst_results(concat_call)[0]
+            }
+        });
     }
 
-    ctx.vreg_values.insert(dest, result);
+    let final_str = match result {
+        Some(val) => val,
+        None => {
+            let string_new_id = ctx.runtime_funcs["rt_string_new"];
+            let string_new_ref = ctx.module.declare_func_in_func(string_new_id, builder.func);
+            let null_ptr = builder.ins().iconst(types::I64, 0);
+            let zero_len = builder.ins().iconst(types::I64, 0);
+            let empty_call = adapted_call(builder, string_new_ref, &[null_ptr, zero_len]);
+            builder.inst_results(empty_call)[0]
+        }
+    };
+
+    ctx.vreg_values.insert(dest, final_str);
     Ok(())
 }

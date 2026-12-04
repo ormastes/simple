@@ -1325,6 +1325,16 @@ pub fn push_call_depth(function_name: &str) -> Result<RecursionGuard, crate::err
     })
 }
 
+/// Snapshot current recursion depth and limit when stack overflow detection is active.
+pub fn recursion_depth_budget() -> Option<(usize, usize)> {
+    if !is_stack_overflow_detection_enabled() || field_access_debug_enabled() {
+        return None;
+    }
+    let depth = RECURSION_DEPTH.load(std::sync::atomic::Ordering::Relaxed);
+    let limit = MAX_RECURSION_DEPTH.load(std::sync::atomic::Ordering::Relaxed) as usize;
+    Some((depth, limit))
+}
+
 // Delegate to simple_common::fault_detection for cross-crate compatibility.
 pub use simple_common::fault_detection::set_stack_overflow_detection_enabled;
 pub use simple_common::fault_detection::is_stack_overflow_detection_enabled;

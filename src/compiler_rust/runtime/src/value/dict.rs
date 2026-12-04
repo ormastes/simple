@@ -129,7 +129,8 @@ unsafe fn dict_grow(d: *mut RuntimeDict) -> bool {
     let _mutation = super::dict_scope_read::mutation(d);
     let old_capacity = (*d).capacity;
     let old_data = (*d).data;
-    let new_capacity = (old_capacity * 2).max(8);
+    let new_capacity = old_capacity.saturating_mul(2).max(8).next_power_of_two();
+    let new_mask = new_capacity - 1;
     let new_data = dict_alloc_slots(new_capacity);
     if new_data.is_null() {
         return false;
@@ -146,7 +147,7 @@ unsafe fn dict_grow(d: *mut RuntimeDict) -> bool {
         let v = *old_data.add(i * 2 + 1);
         let hash = hash_value(k);
         for probe in 0..new_capacity {
-            let idx = ((hash + probe) % new_capacity) as usize;
+            let idx = ((hash + probe) & new_mask) as usize;
             if (*new_data.add(idx * 2)).is_nil() {
                 *new_data.add(idx * 2) = k;
                 *new_data.add(idx * 2 + 1) = v;
@@ -166,7 +167,7 @@ unsafe fn dict_grow(d: *mut RuntimeDict) -> bool {
 /// Allocate a new dictionary with the given capacity
 #[no_mangle]
 pub extern "C" fn rt_dict_new(capacity: u64) -> RuntimeValue {
-    let capacity = capacity.max(8); // Minimum capacity
+    let capacity = capacity.max(8).next_power_of_two(); // Power-of-2 capacity enables fast mask probing
     let size = std::mem::size_of::<RuntimeDict>();
     let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
 
@@ -262,15 +263,17 @@ pub extern "C" fn rt_dict_get(dict: RuntimeValue, key: RuntimeValue) -> RuntimeV
 
         let hash = hash_value(key);
         let data_ptr = (*d).data as *const RuntimeValue;
+        let mask = capacity - 1;
+        let non_float_key = !key.is_float();
 
         // Linear probing
         for i in 0..capacity {
-            let idx = ((hash + i) % capacity) as usize;
+            let idx = ((hash + i) & mask) as usize;
             let k = *data_ptr.add(idx * 2);
             if k.is_nil() {
                 return RuntimeValue::NIL;
             }
-            if keys_equal(k, key) {
+            if (non_float_key && k.to_raw() == key.to_raw()) || keys_equal(k, key) {
                 return *data_ptr.add(idx * 2 + 1);
             }
         }
@@ -299,13 +302,15 @@ pub extern "C" fn rt_dict_contains(dict: RuntimeValue, key: RuntimeValue) -> boo
 
         let hash = hash_value(key);
         let data_ptr = (*d).data as *const RuntimeValue;
+        let mask = capacity - 1;
+        let non_float_key = !key.is_float();
         for i in 0..capacity {
-            let idx = ((hash + i) % capacity) as usize;
+            let idx = ((hash + i) & mask) as usize;
             let stored_key = *data_ptr.add(idx * 2);
             if stored_key.is_nil() {
                 return false;
             }
-            if keys_equal(stored_key, key) {
+            if (non_float_key && stored_key.to_raw() == key.to_raw()) || keys_equal(stored_key, key) {
                 return true;
             }
         }
@@ -320,7 +325,11 @@ pub extern "C" fn rt_dict_set(dict: RuntimeValue, key: RuntimeValue, value: Runt
         return false;
     }
     let d = as_typed_ptr!(mut dict, HeapObjectType::Dict, RuntimeDict, false);
-    let _mutation = super::dict_scope_read::mutation(d);
+    let _mutation = if super::dict_scope_read::dict_is_scope_watched(d) {
+        Some(super::dict_scope_read::mutation(d))
+    } else {
+        None
+    };
     unsafe {
         // Grow at 3/4 load so linear probing stays effective and an insert
         // can never hit a full table (the old fixed-capacity behavior
@@ -335,12 +344,14 @@ pub extern "C" fn rt_dict_set(dict: RuntimeValue, key: RuntimeValue, value: Runt
 
         let hash = hash_value(key);
         let data_ptr = (*d).data;
+        let mask = capacity - 1;
+        let non_float_key = !key.is_float();
 
         // Linear probing
         for i in 0..capacity {
-            let idx = ((hash + i) % capacity) as usize;
+            let idx = ((hash + i) & mask) as usize;
             let k = *data_ptr.add(idx * 2);
-            if k.is_nil() || keys_equal(k, key) {
+            if k.is_nil() || (non_float_key && k.to_raw() == key.to_raw()) || keys_equal(k, key) {
                 if k.is_nil() {
                     // New key: append to the insertion order. A replaced
                     // key keeps its stamp, so it keeps its position.
@@ -366,7 +377,11 @@ pub extern "C" fn rt_dict_set_i64_raw(dict: RuntimeValue, key: i64, value: i64) 
 #[no_mangle]
 pub extern "C" fn rt_dict_clear(dict: RuntimeValue) -> bool {
     let d = as_typed_ptr!(mut dict, HeapObjectType::Dict, RuntimeDict, false);
-    let _mutation = super::dict_scope_read::mutation(d);
+    let _mutation = if super::dict_scope_read::dict_is_scope_watched(d) {
+        Some(super::dict_scope_read::mutation(d))
+    } else {
+        None
+    };
     unsafe {
         let capacity = (*d).capacity;
         let data_ptr = (*d).data;
@@ -441,7 +456,11 @@ pub extern "C" fn rt_dict_remove(dict: RuntimeValue, key: RuntimeValue) -> Runti
         return RuntimeValue::NIL;
     }
     let d = as_typed_ptr!(mut dict, HeapObjectType::Dict, RuntimeDict, RuntimeValue::NIL);
-    let _mutation = super::dict_scope_read::mutation(d);
+    let _mutation = if super::dict_scope_read::dict_is_scope_watched(d) {
+        Some(super::dict_scope_read::mutation(d))
+    } else {
+        None
+    };
     unsafe {
         let capacity = (*d).capacity;
         if capacity == 0 {
@@ -451,16 +470,18 @@ pub extern "C" fn rt_dict_remove(dict: RuntimeValue, key: RuntimeValue) -> Runti
         let hash = hash_value(key);
         let data_ptr = (*d).data;
         let seq = dict_seq(data_ptr, capacity);
+        let mask = capacity - 1;
+        let non_float_key = !key.is_float();
 
         // Find the key using linear probing
         for i in 0..capacity {
-            let idx = ((hash + i) % capacity) as usize;
+            let idx = ((hash + i) & mask) as usize;
             let k = *data_ptr.add(idx * 2);
             if k.is_nil() {
                 // Key not found
                 return RuntimeValue::NIL;
             }
-            if keys_equal(k, key) {
+            if (non_float_key && k.to_raw() == key.to_raw()) || keys_equal(k, key) {
                 // Found the key - get the value to return
                 let value = *data_ptr.add(idx * 2 + 1);
 
@@ -474,7 +495,7 @@ pub extern "C" fn rt_dict_remove(dict: RuntimeValue, key: RuntimeValue) -> Runti
                 let mut current_idx = idx;
                 loop {
                     // Move to next slot
-                    current_idx = ((current_idx as u64 + 1) % capacity) as usize;
+                    current_idx = ((current_idx as u64 + 1) & mask) as usize;
 
                     let rehash_key = *data_ptr.add(current_idx * 2);
 
@@ -495,7 +516,7 @@ pub extern "C" fn rt_dict_remove(dict: RuntimeValue, key: RuntimeValue) -> Runti
                     // Re-insert it (will find correct position via linear probing)
                     let rehash_hash = hash_value(rehash_key);
                     for probe in 0..capacity {
-                        let probe_idx = ((rehash_hash + probe) % capacity) as usize;
+                        let probe_idx = ((rehash_hash + probe) & mask) as usize;
                         let probe_key = *data_ptr.add(probe_idx * 2);
                         if probe_key.is_nil() {
                             *data_ptr.add(probe_idx * 2) = rehash_key;
